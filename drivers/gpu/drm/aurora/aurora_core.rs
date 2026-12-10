@@ -806,6 +806,78 @@ mod tests {
         uat::PgTable::free_pt_pages(core::ptr::null_mut(), pt.take_freed_pt());
     }
 
+    /// `MAP_ZERO`/`MAP_SCRATCH` over whole 32 MiB slots link one constant table per kind and
+    /// write no leaf; a partial slot, or one an op clears in part, gets a table of its own with
+    /// the same leaves; clearing a whole slot drops the link and frees nothing; and in a batch an
+    /// empty slot an unmap clears in part gets a table first, so a constant write fills it.
+    #[test]
+    fn test_pt_const_slots() {
+        const PG: u64 = 0x4000;
+        const SLOT: u64 = 1 << 25;
+        let ro = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ;
+        let rw = ro | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE;
+        let zero = uat::encode_user_pte(0x4000_0000, ro);
+        let scratch = uat::encode_user_pte(0x4000_4000, rw);
+        let mut pt = ok!(uat::PgTable::new(core::ptr::null_mut()));
+        let base = 0x10_0000_0000u64;
+        let size = 2 * SLOT + 2 * PG;
+        let before = pt.pt_pages;
+        ok!(pt.prepare_const(base, size, uat::CONST_ZERO, zero));
+        pt.write_const(base, size, uat::CONST_ZERO);
+        /* One L2, the constant table and the third slot's own table. */
+        assert_eq!(pt.pt_pages, before + 3);
+        let c = pt.l3_dma_of(base);
+        assert_ne!(c, 0);
+        assert_eq!(pt.l3_dma_of(base + SLOT), c);
+        assert_ne!(pt.l3_dma_of(base + 2 * SLOT), c);
+        assert_eq!(pt.lookup(base + 5 * PG), zero);
+        assert_eq!(pt.lookup(base + 2 * SLOT + PG), zero);
+        assert_eq!(pt.lookup(base + 2 * SLOT + 2 * PG), 0);
+
+        /* Clearing part of a constant slot first gives it its own copy. */
+        ok!(pt.prepare_clear(base + SLOT + PG, PG, false));
+        assert_ne!(pt.l3_dma_of(base + SLOT), c);
+        assert_eq!(pt.pt_pages, before + 4);
+        assert_eq!(pt.lookup(base + SLOT), zero);
+        assert_eq!(pt.clear_range(base + SLOT + PG, PG), 1);
+        assert_eq!(pt.lookup(base + SLOT + PG), 0);
+        assert_eq!(pt.lookup(base + SLOT + 2 * PG), zero);
+
+        /* A whole constant slot drops its link; nothing is freed. */
+        assert_eq!(pt.clear_range(base, SLOT), 2048);
+        assert_eq!(pt.l3_dma_of(base), 0);
+        assert_eq!(pt.lookup(base), 0);
+        pt.reclaim_empty(base, 3 * SLOT);
+        assert!(pt.take_freed_pt().is_empty());
+
+        /* Another kind relinks a whole slot; a kind keeps its leaf. */
+        ok!(pt.prepare_const(base, SLOT, uat::CONST_SCRATCH, scratch));
+        pt.write_const(base, SLOT, uat::CONST_SCRATCH);
+        assert_eq!(pt.lookup(base + PG), scratch);
+        ok!(pt.prepare_const(base, SLOT, uat::CONST_ZERO, zero));
+        pt.write_const(base, SLOT, uat::CONST_ZERO);
+        assert_eq!(pt.l3_dma_of(base), c);
+        assert!(pt
+            .prepare_const(base, SLOT, uat::CONST_ZERO, scratch)
+            .is_err());
+
+        /* In a batch, an unmap clearing part of an empty slot owns it first. */
+        let b2 = base + 8 * SLOT;
+        ok!(pt.prepare_clear(b2 + PG, PG, true));
+        let own = pt.l3_dma_of(b2);
+        assert_ne!(own, 0);
+        ok!(pt.prepare_const(b2, SLOT, uat::CONST_ZERO, zero));
+        pt.write_const(b2, SLOT, uat::CONST_ZERO);
+        assert_eq!(pt.l3_dma_of(b2), own);
+        assert_eq!(pt.clear_range(b2 + PG, PG), 1);
+        assert_eq!(pt.lookup(b2), zero);
+        assert_eq!(pt.lookup(b2 + PG), 0);
+
+        /* 2048 linked, 2047 and 2 in the second and third slots, 2047 in the fourth. */
+        assert_eq!(pt.unmap_range(base, 16 * SLOT), 3 * 2048);
+        uat::PgTable::free_pt_pages(core::ptr::null_mut(), pt.take_freed_pt());
+    }
+
     #[test]
     fn test_pt_prepare_write_clear_reclaim() {
         let mut pt = ok!(uat::PgTable::new(core::ptr::null_mut()));

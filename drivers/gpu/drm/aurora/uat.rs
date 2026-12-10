@@ -160,7 +160,27 @@ pub(crate) struct PgTable {
     /// Emptied tables kept for reuse (`keep_spare`): every entry zero, cleaned, and invalidated
     /// from the TLB since they were unlinked.
     spare: KVec<(*mut u8, u64)>,
+    /// The constant tables (`ConstL3`) of `MAP_ZERO` and `MAP_SCRATCH`, made on first use.
+    const_l3: [Option<ConstL3>; 2],
 }
+
+/// An L3 table every entry of which is one user leaf, `MAP_ZERO`'s or `MAP_SCRATCH`'s. A sparse
+/// op links it from every whole 32 MiB slot it covers (`write_const`), so that such a slot costs
+/// one L2 entry instead of 2048 leaves and their cleans. Filled and cleaned once, never written
+/// again, never freed before its `PgTable`. A slot that links one has a null `l3_cpu`, its
+/// `l3_dma`, and 2048 mapped entries; `get_l3` gives it a table of its own, holding the same
+/// leaves, before anything writes or clears part of it.
+#[derive(Clone, Copy)]
+struct ConstL3 {
+    cpu: *mut u64,
+    dma: u64,
+    pte: u64,
+}
+
+/// `PgTable::const_l3` index of `MAP_ZERO`'s table.
+pub(crate) const CONST_ZERO: usize = 0;
+/// `PgTable::const_l3` index of `MAP_SCRATCH`'s table.
+pub(crate) const CONST_SCRATCH: usize = 1;
 
 /// Emptied tables a client VM keeps for reuse: one 1 GiB range's L3 tables, so that mapping and
 /// unmapping a range again allocates, zeroes and cleans no table.
@@ -215,7 +235,28 @@ impl PgTable {
             l2,
             freed_pt: KVec::new(),
             spare,
+            const_l3: [None; 2],
         })
+    }
+
+    /// The constant table slot `(tbl, dma)` links, if it links one.
+    fn const_of(consts: &[Option<ConstL3>; 2], tbl: *mut u64, dma: u64) -> Option<ConstL3> {
+        if !tbl.is_null() || dma == 0 {
+            return None;
+        }
+        consts.iter().flatten().find(|c| c.dma == dma).copied()
+    }
+
+    /// A table page whose every entry is `pte`, written back to memory.
+    fn alloc_filled_pt_page(&mut self, pte: u64) -> Result<(*mut u8, u64)> {
+        let (cpu, dma) = self.alloc_pt_page()?;
+        let tbl = cpu.cast::<u64>();
+        for j in 0..PT_ENTRIES {
+            // SAFETY: `j < PT_ENTRIES` and `tbl` is a valid L3 page.
+            unsafe { core::ptr::write_volatile(tbl.add(j), pte) };
+        }
+        shim::clean_range(cpu, PAGE_SIZE);
+        Ok((cpu, dma))
     }
 
     /// A zeroed table page, written back to memory: a spare one, or a new one.
@@ -387,12 +428,18 @@ impl PgTable {
             }
             self.prealloc_l2(l1)?;
         }
-        let need_alloc = self.l2[l1].as_ref().ok_or(ENOMEM)?.l3_cpu[l2_idx].is_null();
-        if need_alloc {
+        let entry = self.l2[l1].as_ref().ok_or(ENOMEM)?;
+        if entry.l3_cpu[l2_idx].is_null() {
             if !create {
                 return Ok(core::ptr::null_mut());
             }
-            let (cpu, dma) = self.alloc_pt_page()?;
+            /* A slot that links a constant table gets its own copy, at the point of coherency
+             * before it replaces the shared one. */
+            let shared = Self::const_of(&self.const_l3, entry.l3_cpu[l2_idx], entry.l3_dma[l2_idx]);
+            let (cpu, dma) = match shared {
+                Some(c) => self.alloc_filled_pt_page(c.pte)?,
+                None => self.alloc_pt_page()?,
+            };
             let entry = self.l2[l1].as_mut().ok_or(ENOMEM)?;
             let pte = (dma & PTE_ADDR_MASK) | PTE_VALID | PTE_TABLE;
             // SAFETY: `l2_idx < PT_ENTRIES` and `entry.cpu` is a valid L2 page.
@@ -403,7 +450,11 @@ impl PgTable {
             }
             entry.l3_cpu[l2_idx] = cpu.cast::<u64>();
             entry.l3_dma[l2_idx] = dma;
-            entry.l3_mapped[l2_idx] = 0;
+            entry.l3_mapped[l2_idx] = if shared.is_some() {
+                PT_ENTRIES as u16
+            } else {
+                0
+            };
         }
         Ok(self.l2[l1].as_ref().ok_or(ENOMEM)?.l3_cpu[l2_idx])
     }
@@ -413,11 +464,18 @@ impl PgTable {
     /// no leaf entry: on error, tables allocated so far stay linked and empty until
     /// `reclaim_empty` frees them.
     pub(crate) fn prepare(&mut self, va: u64, size: u64) -> Result {
+        self.prepare_slots(va, size, true)
+    }
+
+    /// `prepare`, giving the 32 MiB slots `[va, va + size)` covers whole an L3 table only with
+    /// `whole`.
+    fn prepare_slots(&mut self, va: u64, size: u64, whole: bool) -> Result {
         let mask = (PAGE_SIZE as u64) - 1;
         let end = va.checked_add(size).ok_or(EINVAL)?;
         if size == 0 || (va & mask) != 0 || (size & mask) != 0 {
             return Err(EINVAL);
         }
+        let slot = 1u64 << L2_SHIFT;
         let mut cur = va;
         while cur < end {
             if cur != va && shim::cond_resched_or_fatal() {
@@ -425,8 +483,65 @@ impl PgTable {
             }
             let l1 = ((cur >> L1_SHIFT) as usize) & (self.l1_count - 1);
             let l2 = ((cur >> L2_SHIFT) as usize) & (PT_ENTRIES - 1);
-            self.get_l3(l1, l2, true)?;
-            cur = (cur | ((1u64 << L2_SHIFT) - 1)) + 1;
+            let start = cur & !(slot - 1);
+            if whole || start < va || end - start < slot {
+                self.get_l3(l1, l2, true)?;
+            } else {
+                self.prealloc_l2(l1)?;
+            }
+            cur = start + slot;
+        }
+        Ok(())
+    }
+
+    /// `prepare` for a `MAP_ZERO` or `MAP_SCRATCH` op, whose every leaf is `pte` (`write_const`):
+    /// constant table `kind` (made and filled on first use), the L2 tables of the range, and an
+    /// L3 table of its own for each slot the range covers only in part. A whole slot needs none.
+    pub(crate) fn prepare_const(&mut self, va: u64, size: u64, kind: usize, pte: u64) -> Result {
+        match self.const_l3.get(kind).ok_or(EINVAL)? {
+            /* One leaf per kind, for the life of the table. */
+            Some(c) if c.pte != pte => return Err(EINVAL),
+            Some(_) => {}
+            None => {
+                let (cpu, dma) = self.alloc_filled_pt_page(pte)?;
+                let cpu = cpu.cast::<u64>();
+                self.const_l3[kind] = Some(ConstL3 { cpu, dma, pte });
+            }
+        }
+        self.prepare_slots(va, size, false)
+    }
+
+    /// Before a `VM_BIND` batch clears `[va, va + size)` (`clear_range`, which clears part of a
+    /// slot only in a table of the slot's own): each slot the range covers only in part gets a
+    /// table of its own if it links a constant table, or, with `own_empty`, if it has none (an
+    /// earlier op of the batch may link one there). At most two slots; whole ones need nothing.
+    pub(crate) fn prepare_clear(&mut self, va: u64, size: u64, own_empty: bool) -> Result {
+        let mask = (PAGE_SIZE as u64) - 1;
+        let end = va.checked_add(size).ok_or(EINVAL)?;
+        if size == 0 || (va & mask) != 0 || (size & mask) != 0 {
+            return Err(EINVAL);
+        }
+        let slot = 1u64 << L2_SHIFT;
+        let first = va & !(slot - 1);
+        let last = (end - 1) & !(slot - 1);
+        for start in [first, last] {
+            /* A whole slot needs nothing. When `last` is `first`, the second pass finds a table. */
+            if start >= va && end - start >= slot {
+                continue;
+            }
+            let l1 = ((start >> L1_SHIFT) as usize) & (self.l1_count - 1);
+            let l2 = ((start >> L2_SHIFT) as usize) & (PT_ENTRIES - 1);
+            let needs = match self.l2[l1].as_ref() {
+                None => own_empty,
+                Some(e) => {
+                    e.l3_cpu[l2].is_null()
+                        && (own_empty
+                            || Self::const_of(&self.const_l3, e.l3_cpu[l2], e.l3_dma[l2]).is_some())
+                }
+            };
+            if needs {
+                self.get_l3(l1, l2, true)?;
+            }
         }
         Ok(())
     }
@@ -441,15 +556,37 @@ impl PgTable {
         prot: u32,
         phys: impl Fn(usize) -> u64,
     ) {
-        self.write_leaves(va, size, |i| encode_user_pte(phys(i), prot));
+        self.write_leaves(va, size, None, |i| encode_user_pte(phys(i), prot));
+    }
+
+    /// Map every page of `[va, va + size)`, which `prepare_const` covered, to the leaf of
+    /// constant table `kind`: a whole slot without a table of its own links the constant table
+    /// (one L2 entry), any other slot gets the leaf written into its table, as `write_user`
+    /// writes it. Never fails and never stops on a signal.
+    pub(crate) fn write_const(&mut self, va: u64, size: u64, kind: usize) {
+        let Some(c) = self.const_l3.get(kind).copied().flatten() else {
+            kernel::pr_warn_once!("drm_aurora: constant page-table write without its table\n");
+            return;
+        };
+        self.write_leaves(va, size, Some(c), |_| c.pte);
     }
 
     /// Write leaf entries `pte(i)` over `[va, va + size)`, which `prepare` has covered: each L3
     /// table's run of entries at once, cleaned once without a barrier (the caller's barrier and
-    /// TLB invalidation follow). Never fails and never stops on a signal.
-    fn write_leaves(&mut self, va: u64, size: u64, pte: impl Fn(usize) -> u64) {
+    /// TLB invalidation follow). With `link`, a whole slot without a table of its own links that
+    /// constant table instead, its L2 entries cleaned once per L2 table. Never fails and never
+    /// stops on a signal.
+    fn write_leaves(
+        &mut self,
+        va: u64,
+        size: u64,
+        link: Option<ConstL3>,
+        pte: impl Fn(usize) -> u64,
+    ) {
         let total_pages = (size / (PAGE_SIZE as u64)) as usize;
         let mut idx = 0usize;
+        /* The L2 entries linked and not yet cleaned: L2 table, first and last index. */
+        let mut linked: Option<(usize, usize, usize)> = None;
         while idx < total_pages {
             if idx != 0 {
                 shim::cond_resched();
@@ -459,6 +596,26 @@ impl PgTable {
             let l2 = ((cur >> L2_SHIFT) as usize) & (PT_ENTRIES - 1);
             let l3 = ((cur >> L3_SHIFT) as usize) & (PT_ENTRIES - 1);
             let run = (PT_ENTRIES - l3).min(total_pages - idx);
+            if let (Some(c), Some(entry)) = (link, self.l2[l1].as_mut()) {
+                if run == PT_ENTRIES && entry.l3_cpu[l2].is_null() {
+                    if entry.l3_dma[l2] != c.dma {
+                        let desc = (c.dma & PTE_ADDR_MASK) | PTE_VALID | PTE_TABLE;
+                        // SAFETY: `l2 < PT_ENTRIES` and `entry.cpu` is a valid L2 page.
+                        unsafe { core::ptr::write_volatile(entry.cpu.add(l2), desc) };
+                        entry.l3_dma[l2] = c.dma;
+                        entry.l3_mapped[l2] = PT_ENTRIES as u16;
+                        linked = match linked {
+                            Some((t, lo, _)) if t == l1 => Some((t, lo, l2)),
+                            other => {
+                                self.clean_l2_entries(other);
+                                Some((l1, l2, l2))
+                            }
+                        };
+                    }
+                    idx += run;
+                    continue;
+                }
+            }
             let tbl = match self.l2[l1].as_ref() {
                 Some(entry) => entry.l3_cpu[l2],
                 None => core::ptr::null_mut(),
@@ -488,6 +645,18 @@ impl PgTable {
                 shim::clean_range_nodsb(unsafe { tbl.add(l3).cast::<u8>() }, run * 8);
             }
             idx += run;
+        }
+        self.clean_l2_entries(linked);
+    }
+
+    /// Clean L2 entries `lo..=hi` of L2 table `l1`, `(l1, lo, hi)`, without a barrier.
+    fn clean_l2_entries(&self, run: Option<(usize, usize, usize)>) {
+        let Some((l1, lo, hi)) = run else {
+            return;
+        };
+        if let (true, Some(entry)) = (self.clean_tables, self.l2[l1].as_ref()) {
+            // SAFETY: `lo <= hi < PT_ENTRIES`: entries `lo..=hi` lie within the L2 page.
+            shim::clean_range_nodsb(unsafe { entry.cpu.add(lo).cast::<u8>() }, (hi - lo + 1) * 8);
         }
     }
 
@@ -539,7 +708,7 @@ impl PgTable {
             self.reclaim_empty(va, size);
             return Err(e);
         }
-        self.write_leaves(va, size, |i| {
+        self.write_leaves(va, size, None, |i| {
             encode_fw_pte(phys + (i as u64) * (PAGE_SIZE as u64), attrs)
         });
         shim::dsb_sy();
@@ -565,7 +734,7 @@ impl PgTable {
             self.reclaim_empty(va, size);
             return Err(e);
         }
-        self.write_leaves(va, size, |i| encode_fw_pte(pages[i], attrs));
+        self.write_leaves(va, size, None, |i| encode_fw_pte(pages[i], attrs));
         shim::dsb_sy();
         Ok(())
     }
@@ -654,6 +823,24 @@ impl PgTable {
             };
             let tbl = entry.l3_cpu[l2];
             if tbl.is_null() {
+                if entry.l3_dma[l2] == 0 {
+                    continue;
+                }
+                /* The slot links a constant table: a whole one drops the link. `prepare_clear`
+                 * gave a slot cleared in part a table of its own. */
+                if run != PT_ENTRIES {
+                    kernel::pr_warn_once!("drm_aurora: partial clear of a constant slot\n");
+                    continue;
+                }
+                // SAFETY: `l2 < PT_ENTRIES` and `entry.cpu` is a valid L2 page.
+                unsafe { core::ptr::write_volatile(entry.cpu.add(l2), 0) };
+                if self.clean_tables {
+                    // SAFETY: inside the L2 page.
+                    shim::clean_range_nodsb(unsafe { entry.cpu.add(l2).cast::<u8>() }, 8);
+                }
+                entry.l3_dma[l2] = 0;
+                unmapped += u64::from(entry.l3_mapped[l2]);
+                entry.l3_mapped[l2] = 0;
                 continue;
             }
             let mut cleared = 0u16;
@@ -734,7 +921,7 @@ impl PgTable {
         };
         let tbl = entry.l3_cpu[l2];
         if tbl.is_null() {
-            return 0;
+            return Self::const_of(&self.const_l3, tbl, entry.l3_dma[l2]).map_or(0, |c| c.pte);
         }
         // SAFETY: `l3 < PT_ENTRIES` and `tbl` is a valid L3 page.
         unsafe { core::ptr::read_volatile(tbl.add(l3)) }
@@ -770,6 +957,10 @@ impl Drop for PgTable {
         Self::free_pt_pages(self.dev, pending);
         let spare = core::mem::take(&mut self.spare);
         Self::free_pt_pages(self.dev, spare);
+        /* Slots that link a constant table have a null `l3_cpu`: freed once, here. */
+        for c in self.const_l3.iter_mut().filter_map(Option::take) {
+            shim::dma_free(self.dev, PAGE_SIZE, c.cpu.cast::<u8>(), c.dma);
+        }
         for slot in self.l2.iter_mut() {
             if let Some(entry) = slot.take() {
                 for (i, &tbl) in entry.l3_cpu.iter().enumerate() {

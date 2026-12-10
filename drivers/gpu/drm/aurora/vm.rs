@@ -33,7 +33,10 @@ use crate::fw::{
 use crate::gem::{self, AuroraBo};
 use crate::shim::{self, PinnedPages};
 use crate::target::{target_arena_end, target_arena_start, VaArena};
-use crate::uat::{PgTable, Uat, PTE_GPU_FW_SHARED_RW, PTE_GPU_SHARED_RO, PTE_GPU_SHARED_RW};
+use crate::uat::{
+    encode_user_pte, PgTable, Uat, CONST_SCRATCH, CONST_ZERO, PTE_GPU_FW_SHARED_RW,
+    PTE_GPU_SHARED_RO, PTE_GPU_SHARED_RW,
+};
 
 const DEFAULT_KERNEL_HOLE_START: u64 = 0x70_0000_0000;
 const DEFAULT_KERNEL_HOLE_END: u64 = 0x71_0000_0000;
@@ -1730,19 +1733,38 @@ impl Vm {
         dropped.reserve(removable.saturating_add(later), GFP_KERNEL)?;
         g.mappings.reserve(inserts, GFP_KERNEL_ACCOUNT)?;
 
-        resolved
-            .iter()
-            .filter(|(op, _, _)| {
-                op.op != uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_UNMAP
-            })
-            .try_for_each(|(op, _, _)| {
-                /* A batch can be killed between its ops here, before anything is written;
-                 * the write pass below never stops (stock pgtable.rs:1225-1263). */
-                if shim::cond_resched_or_fatal() {
-                    return Err(EINTR);
+        /* `MAP_ZERO` and `MAP_SCRATCH` map every page to one leaf: whole 32 MiB slots link a
+         * constant table of it (`PgTable::write_const`). An unmap that clears part of a slot needs
+         * a table of the slot's own; in a batch, an earlier op may link a constant table there. */
+        let zero_pte = encode_user_pte(
+            self.uat.zero_page_dma,
+            uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ,
+        );
+        let scratch_pte = encode_user_pte(
+            self.scratch_page_dma,
+            uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ
+                | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE,
+        );
+        let batch = resolved.len() > 1;
+        resolved.iter().try_for_each(|(op, _, _)| {
+            /* A batch can be killed between its ops here, before anything is written;
+             * the write pass below never stops (stock pgtable.rs:1225-1263). */
+            if shim::cond_resched_or_fatal() {
+                return Err(EINTR);
+            }
+            match op.op {
+                uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_UNMAP => {
+                    g.pt.prepare_clear(op.va, op.size, batch)
                 }
-                g.pt.prepare(op.va, op.size)
-            })?;
+                uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_ZERO => {
+                    g.pt.prepare_const(op.va, op.size, CONST_ZERO, zero_pte)
+                }
+                uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_SCRATCH => {
+                    g.pt.prepare_const(op.va, op.size, CONST_SCRATCH, scratch_pte)
+                }
+                _ => g.pt.prepare(op.va, op.size),
+            }
+        })?;
 
         /* Stock requires downgrading GPU-cached user leaves to uncached + TLBI before clearing or
          * overwriting them (`unmap_gpuva`, mmu.rs:1112-1160; remap hole, :1020-1045). Runs only
@@ -1795,20 +1817,13 @@ impl Vm {
                     g.pt.write_user(op.va, op.size, prot, |_| pages[0]);
                     Some((prot, true))
                 }
+                /* Read-only zero page; read-write scratch page; never GPU-cached. */
                 uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_ZERO => {
-                    let ro = (op.prot
-                        & !(uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE | cached_bit))
-                        | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ;
-                    let zero = self.uat.zero_page_dma;
-                    g.pt.write_user(op.va, op.size, ro, |_| zero);
+                    g.pt.write_const(op.va, op.size, CONST_ZERO);
                     None
                 }
                 uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_SCRATCH => {
-                    let rw = (op.prot & !cached_bit)
-                        | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ
-                        | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE;
-                    let scratch = self.scratch_page_dma;
-                    g.pt.write_user(op.va, op.size, rw, |_| scratch);
+                    g.pt.write_const(op.va, op.size, CONST_SCRATCH);
                     None
                 }
                 _ => {
