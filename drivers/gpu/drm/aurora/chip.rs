@@ -191,7 +191,7 @@ pub(crate) struct M5Board {
 
 /// The main-domain state frequencies of every T6050 board, MHz (stock g17/fw/m5/initdata.rs:3643
 /// `J714_GPU_PERF_STATES`, 3704 `J716C_GPU_PERF_STATES`, 3722 `J775D_GPU_PERF_STATES`).
-const M5_STATE_MHZ: [u32; 14] = [
+pub(crate) const M5_STATE_MHZ: [u32; 14] = [
     0, 338, 486, 636, 796, 888, 988, 1084, 1182, 1278, 1374, 1470, 1578, 1620,
 ];
 

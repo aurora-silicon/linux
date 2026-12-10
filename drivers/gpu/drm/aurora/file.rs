@@ -22,6 +22,7 @@ use kernel::uapi;
 use crate::chip::{ChipSpec, MAX_QUEUE_POOL};
 use crate::driver::{AuroraDrmDevice, AuroraDrmDriver, AuroraRegData};
 use crate::fence::{EngineTime, ENGINE_COMPUTE, ENGINE_RENDER, ENGINE_TILING};
+use crate::fw::Firmware;
 use crate::gem::{self, AuroraBo};
 use crate::queue::Queue;
 use crate::vm::Vm;
@@ -215,6 +216,8 @@ pub(crate) struct AuroraFile {
     /// does not read; render and compute on G17P, whose render ticks span the whole pass;
     /// and tiling too on M5.
     engines: &'static [(&'static CStr, usize)],
+    /// The device's firmware, for the state frequency fdinfo prints.
+    fw: Arc<Firmware>,
 }
 
 impl drm::file::DriverFile for AuroraFile {
@@ -227,7 +230,8 @@ impl drm::file::DriverFile for AuroraFile {
             (c"compute", ENGINE_COMPUTE),
             (c"tiling", ENGINE_TILING),
         ];
-        let (quota, spec) = device.registration_data_with(|reg| (reg.quota.clone(), reg.spec));
+        let (quota, spec, fw) =
+            device.registration_data_with(|reg| (reg.quota.clone(), reg.spec, reg.fw.clone()));
         let engines = if spec.is_classic() {
             &[]
         } else if spec.is_m5_family() {
@@ -245,6 +249,7 @@ impl drm::file::DriverFile for AuroraFile {
                 usage,
                 mem,
                 engines,
+                fw,
             }),
             GFP_KERNEL,
         )
@@ -267,6 +272,11 @@ impl drm::file::DriverFile for AuroraFile {
         for &(name, engine) in self.engines {
             emit(name, self.usage.ns(engine));
         }
+    }
+
+    /// One clock drives every engine (stock `file.rs:747-750`).
+    fn engine_frequency(&self) -> Option<(Option<u64>, u64)> {
+        self.fw.engine_frequency()
     }
 }
 

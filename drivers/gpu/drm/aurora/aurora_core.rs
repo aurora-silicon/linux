@@ -2591,6 +2591,35 @@ mod tests {
         assert_eq!(shim::counter_to_ns(5, 0), 0);
     }
 
+    /// fdinfo's state frequency, as stock reads it (`g17/telemetry.rs`, `g17/stats.rs`): a 0x1b
+    /// report names the state in words 1 and 3, gated cores run at no state, and a stale state
+    /// gives no current frequency.
+    #[test]
+    fn test_m5_state_frequency() {
+        use crate::fw::{pstate_report, state_frequency, PSTATE_GATED, PSTATE_STALE, PSTATE_VALID};
+        let mhz = &crate::chip::M5_STATE_MHZ[..];
+        assert_eq!(pstate_report([0x1b, 13, 13], 13), Some(Some(13)));
+        assert_eq!(pstate_report([0x1b, 13, 12], 13), Some(None));
+        assert_eq!(pstate_report([0x1b, 0, 0], 13), Some(None));
+        assert_eq!(pstate_report([0x1b, 14, 14], 13), Some(None));
+        assert_eq!(pstate_report([0x19, 13, 13], 13), None);
+        let max = 1_620_000_000;
+        let valid = PSTATE_VALID << 8;
+        assert_eq!(state_frequency(mhz, valid | 13), Some((Some(max), max)));
+        assert_eq!(
+            state_frequency(mhz, valid | 1),
+            Some((Some(338_000_000), max))
+        );
+        assert_eq!(
+            state_frequency(mhz, (PSTATE_STALE << 8) | 13),
+            Some((None, max))
+        );
+        assert_eq!(state_frequency(mhz, 0), Some((None, max)));
+        let gated = (PSTATE_STALE << 8) | 13 | PSTATE_GATED;
+        assert_eq!(state_frequency(mhz, gated), Some((Some(0), max)));
+        assert_eq!(state_frequency(&[0; 14], valid | 13), None);
+    }
+
     /// An M5 compute command gets its ticks from the completion record that names its kick (the
     /// low 40 bits of its timestamp), not from another command's.
     #[test]

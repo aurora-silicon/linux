@@ -1245,6 +1245,99 @@ struct KilledCookies {
     head: usize,
 }
 
+/// Words of a statistics-ring record and records in the ring (stock `g17/fw/channels.rs:30-34`
+/// `EVENT_WORDS`, `STATISTICS_SLOTS`).
+const STATS_RECORD_BYTES: usize = 18 * 4;
+const STATS_RECORDS: u32 = 256;
+/// The SKSM statistics ring from its ring state: status A + 0xafac0 and + 0x280 (stock
+/// `g17/fw/initdata.rs:366-376` `status::STATS_RING`, `STATS_STATE`; `initdata.rs` points firmware
+/// at both).
+const STATS_RING_FROM_STATE: usize = 0xafac0 - 0x280;
+
+/// Statuses of a reported performance state (stock `g17/telemetry.rs:12-14`).
+const PSTATE_UNAVAILABLE: u32 = 0;
+pub(crate) const PSTATE_VALID: u32 = 1;
+pub(crate) const PSTATE_STALE: u32 = 2;
+/// [`FwPstate::view`]: the cores read power-gated, so the GPU runs at state 0 (off).
+pub(crate) const PSTATE_GATED: u32 = 1 << 10;
+/// [`FwPstate::cutoff`] without a cutoff.
+const STATS_NO_CUTOFF: u32 = u32::MAX;
+
+/// The performance state firmware reports in its statistics records, for fdinfo, kept as stock's
+/// `Telemetry` keeps it (`g17/telemetry.rs`, `g17/channel.rs` `Rings`).
+struct FwPstate {
+    /// Bits 7:0: the state; 9:8: its status (`PSTATE_*`); [`PSTATE_GATED`].
+    view: AtomicU32,
+    /// The cores read powered at the last observation (stock `Rings::statistics_powered`).
+    powered: AtomicBool,
+    /// Ring index up to which the records were queued before the cores powered up again: they
+    /// are not taken (stock `Rings::statistics_cutoff`).
+    cutoff: AtomicU32,
+}
+
+impl FwPstate {
+    const fn new() -> Self {
+        Self {
+            view: AtomicU32::new(PSTATE_UNAVAILABLE << 8),
+            powered: AtomicBool::new(true),
+            cutoff: AtomicU32::new(STATS_NO_CUTOFF),
+        }
+    }
+
+    fn update(&self, f: impl Fn(u32) -> u32) {
+        let mut v = self.view.load(Ordering::Acquire);
+        while let Err(now) =
+            self.view
+                .compare_exchange_weak(v, f(v), Ordering::AcqRel, Ordering::Acquire)
+        {
+            v = now;
+        }
+    }
+
+    /// End the epoch: a state that was valid is stale (stock `Telemetry::invalidate`), and with
+    /// `gated` the cores run at no state (`Telemetry::gate`).
+    fn end_epoch(&self, gated: bool) {
+        self.update(|v| {
+            let status = (v >> 8) & 3;
+            let status = if status == PSTATE_UNAVAILABLE {
+                status
+            } else {
+                PSTATE_STALE
+            };
+            (v & 0xff) | (status << 8) | if gated { PSTATE_GATED } else { 0 }
+        });
+    }
+}
+
+/// The state a statistics record reports, from its words 0, 1 and 3: `None` for a record that
+/// is not a performance state report (tag 0x1b), `Some(None)` for a report stock does not use
+/// (its two state words differ, or the state is not in `1..=max_pstate`), and `Some(Some(state))`
+/// (stock `Telemetry::record`, `g17/telemetry.rs:264-275`).
+pub(crate) fn pstate_report(words: [u32; 3], max_pstate: u32) -> Option<Option<u32>> {
+    let [tag, state, check] = words;
+    (tag == 0x1b).then_some((state == check && state != 0 && state <= max_pstate).then_some(state))
+}
+
+/// What fdinfo prints for the state frequencies `mhz` (state 0 off) and the state `view` holds:
+/// the frequency the GPU runs at, while known, and the highest, in Hz (stock `Reader::frequency`,
+/// `StateFrequencies`, `g17/stats.rs:33-80`). `None` without a frequency.
+pub(crate) fn state_frequency(mhz: &[u32], view: u32) -> Option<(Option<u64>, u64)> {
+    let max = u64::from(*mhz.iter().max().filter(|&&m| m != 0)?) * 1_000_000;
+    let (status, state) = if view & PSTATE_GATED != 0 {
+        (PSTATE_VALID, 0)
+    } else {
+        ((view >> 8) & 3, view & 0xff)
+    };
+    let hz = mhz
+        .get(state as usize)
+        .filter(|&&m| m != 0)
+        .map_or(0, |&m| u64::from(m) * 1_000_000);
+    Some((
+        (status == PSTATE_VALID && (hz != 0 || state == 0)).then_some(hz),
+        max,
+    ))
+}
+
 #[pin_data(PinnedDrop)]
 pub(crate) struct Firmware {
     raw_dev: *mut bindings::device,
@@ -1272,6 +1365,10 @@ pub(crate) struct Firmware {
     sec_event_state_ptr: AtomicU64,
     sec_event_ring_ptr: AtomicU64,
     stats_state_ptr: AtomicU64,
+    /// The frequency of each performance state the statistics records name, MHz; `None` where
+    /// they are not read.
+    state_mhz: Option<&'static [u32]>,
+    pstate: FwPstate,
     priv_cpu_ptr: AtomicU64,
     priv_gpu_va: AtomicU64,
     classic_sched_ctx_va: AtomicU64,
@@ -1454,6 +1551,14 @@ impl Firmware {
                 sec_event_state_ptr: AtomicU64::new(0),
                 sec_event_ring_ptr: AtomicU64::new(0),
                 stats_state_ptr: AtomicU64::new(0),
+                /* Stock reads the state on firmwares that report it, V26A428 (`g17/stats.rs:122-
+                 * 129`), from the M5 board's state table (`g17/mod.rs:2738-2742`). */
+                state_mhz: if spec.is_m5_family() {
+                    Some(&crate::chip::M5_STATE_MHZ[..])
+                } else {
+                    None
+                },
+                pstate: FwPstate::new(),
                 priv_cpu_ptr: AtomicU64::new(0),
                 priv_gpu_va: AtomicU64::new(0),
                 classic_sched_ctx_va: AtomicU64::new(0),
@@ -2532,6 +2637,10 @@ impl Firmware {
             unsafe { owned.data.priv_cluster.cpu.add(pri_status_a_off + 0x280) } as usize as u64,
             Ordering::Release,
         );
+        /* A firmware (re)start ends the statistics epoch (stock `observe_statistics_power`). */
+        self.pstate.cutoff.store(STATS_NO_CUTOFF, Ordering::Relaxed);
+        self.pstate.powered.store(true, Ordering::Relaxed);
+        self.pstate.end_epoch(false);
         self.priv_cpu_ptr.store(
             owned.data.priv_cluster.cpu as usize as u64,
             Ordering::Release,
@@ -2868,7 +2977,11 @@ impl Firmware {
                         u32::from_le(core::ptr::read_volatile(&raw const (*stats_st).consumer));
                     let sp =
                         u32::from_le(core::ptr::read_volatile(&raw const (*stats_st).producer));
-                    if sc != sp && sp < 256 {
+                    if sc != sp && sp < STATS_RECORDS {
+                        if self.state_mhz.is_some() && sc < STATS_RECORDS {
+                            self.observe_stats_power();
+                            self.note_stats_records(stats_st.cast::<u8>(), sc, sp);
+                        }
                         core::ptr::write_volatile(&raw mut (*stats_st).consumer, sp.to_le());
                         shim::clean_range(
                             stats_st.cast::<u8>(),
@@ -2878,6 +2991,85 @@ impl Firmware {
                 }
             }
         }
+    }
+
+    /// Observe whether the GPU cores are powered (`sgx + 0xe01000`, stock `g17/mod.rs:1186-1198`
+    /// `observe_statistics_power` and `Rings::observe_statistics_power`, `g17/channel.rs:166-
+    /// 206`). Gated cores run at no state. When they power up again the state is stale until the
+    /// next report, and the records queued before that are not taken.
+    fn observe_stats_power(&self) {
+        if self.sgx_base.is_null() || self.sgx_size <= 0xe01004 {
+            return;
+        }
+        // SAFETY: bounds checked above.
+        let pwr = unsafe { core::ptr::read_volatile(self.sgx_base.add(0xe01000).cast::<u32>()) };
+        let powered = pwr & 0xf != 0;
+        if self.pstate.powered.swap(powered, Ordering::AcqRel) && powered {
+            return;
+        }
+        self.pstate.end_epoch(!powered);
+        if powered {
+            let st = self.stats_state_ptr.load(Ordering::Acquire) as usize as *mut FwRingState;
+            if !st.is_null() {
+                shim::flush_inval_range(st.cast::<u8>(), core::mem::size_of::<FwRingState>());
+                // SAFETY: `st` is a valid device-lifetime `FwRingState`.
+                let producer =
+                    u32::from_le(unsafe { core::ptr::read_volatile(&raw const (*st).producer) });
+                if producer < STATS_RECORDS {
+                    self.pstate.cutoff.store(producer, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    /// Take the performance state reports among the statistics records `[from, to)`, as stock's
+    /// `Rings::consume_report` does (`g17/channel.rs:323-352`), leaving out the records queued
+    /// before the last power-up and those drained while the cores read gated.
+    ///
+    /// # Safety
+    ///
+    /// `state` is the SKSM statistics ring state, `from` and `to` below [`STATS_RECORDS`].
+    unsafe fn note_stats_records(&self, state: *const u8, from: u32, to: u32) {
+        let max_pstate = self
+            .state_mhz
+            .map_or(0, |m| m.len().saturating_sub(1) as u32);
+        // SAFETY: the ring follows its state in `priv_cluster` (`STATS_RING_FROM_STATE`).
+        let ring = unsafe { state.add(STATS_RING_FROM_STATE) };
+        let mut i = from;
+        while i != to {
+            if self.pstate.cutoff.load(Ordering::Relaxed) == i {
+                self.pstate.cutoff.store(STATS_NO_CUTOFF, Ordering::Relaxed);
+            }
+            if self.pstate.cutoff.load(Ordering::Relaxed) == STATS_NO_CUTOFF
+                && self.pstate.powered.load(Ordering::Acquire)
+            {
+                // SAFETY: record `i < STATS_RECORDS` of the ring.
+                let words = [0, 1, 3].map(|w| unsafe {
+                    let rec = ring.add(i as usize * STATS_RECORD_BYTES).cast::<u32>();
+                    u32::from_le(core::ptr::read_volatile(rec.add(w)))
+                });
+                match pstate_report(words, max_pstate) {
+                    Some(Some(state)) => self.pstate.update(|_| (PSTATE_VALID << 8) | state),
+                    Some(None) => self
+                        .pstate
+                        .update(|v| (v & !(3 << 8)) | (PSTATE_UNAVAILABLE << 8)),
+                    None => {}
+                }
+            }
+            i = (i + 1) % STATS_RECORDS;
+        }
+        if self.pstate.cutoff.load(Ordering::Relaxed) == to {
+            self.pstate.cutoff.store(STATS_NO_CUTOFF, Ordering::Relaxed);
+        }
+    }
+
+    /// The frequency the GPU runs at, while known, and its highest, in Hz, for fdinfo's
+    /// `drm-curfreq-*` and `drm-maxfreq-*` (stock `StatsSnapshot::engine_frequency`, `stats.rs:
+    /// 135-139`, which observes the cores' power at each read too).
+    pub(crate) fn engine_frequency(&self) -> Option<(Option<u64>, u64)> {
+        let mhz = self.state_mhz?;
+        self.observe_stats_power();
+        state_frequency(mhz, self.pstate.view.load(Ordering::Acquire))
     }
 
     /// SKSM firmware event 7 (`abi::decode_sksm_event7`). The first one of a boot is logged in
