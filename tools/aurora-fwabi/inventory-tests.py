@@ -5,7 +5,8 @@
 Control: tools/aurora-fwabi/inventory.py over this tree marks every GPU
 binding, every AVE facts entry and the DCP 27.2 table GENERATED, every
 kernel rule finds at least one site, no PLANNED row lacks an owner, every rule names
-its input (ipsw, kdk, live or none; live or none exactly for CANNOT), and no source line is
+its input (ipsw, kdk, live or none; live or none exactly for CANNOT), every
+DRIVER_OWN name is a row no check proves, and no source line is
 claimed by two rules (a site counted twice skews the coverage totals).
 With a synthetic aura tree, aura_generated() takes the fw_versions rows whose
 release aura's own check binds to a restore image, and none at all when that
@@ -172,6 +173,9 @@ def main():
     bad = [a for a, _, _, _, status, _, source in inv.RULES
            if source not in ('ipsw', 'kdk', 'live', 'none') or (status == 'CANNOT') != (source in ('live', 'none'))]
     assert not bad, f'rules whose input is unknown or disagrees with CANNOT: {bad}'
+    own = {(path, sym) for path, why in inv.DRIVER_OWN.items() for names in why.values() for sym in names}
+    cannot = {(r['path'], r['symbol']) for r in rows if r['status'] == 'CANNOT' and r['input'] == 'none'}
+    assert own <= cannot, f'DRIVER_OWN names that are no row, or that a check proves: {sorted(own - cannot)}'
     claims = defaultdict(set)
     for r in rows:
         for n in r['lines']:
