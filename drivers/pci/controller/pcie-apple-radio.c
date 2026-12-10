@@ -855,7 +855,16 @@ static void apple_radio_ports_restore(struct apple_radio_sleep *s)
 		struct apple_radio_port *o = &s->other[i];
 		int ret = apple_radio_port_relink(o);
 
-		/* A DART whose port is not clocked again stays gated, unread. */
+		/*
+		 * A DART whose port is not clocked again stays gated, unread. Nor is
+		 * the DART of a port whose link was down at the sleep: the port is not
+		 * trained again, and a read of its DART raises an SError.
+		 */
+		if (!ret && !o->up) {
+			dev_info(s->pcie->dev, "port %pOF was down before the deep sleep: its DART stays gated\n",
+				 o->port->np);
+			continue;
+		}
 		if (!ret)
 			ret = apple_dart_host_resume(o->dart);
 		if (ret) {
