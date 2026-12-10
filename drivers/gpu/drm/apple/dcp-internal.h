@@ -311,6 +311,8 @@ struct dcp_panel {
 	u32 edr_ceiling;
 	/// calibrated colour target from the raw ADT; NULL if not given
 	const struct dcp_color_space *color_target;
+	/// panel gamut parsed from the raw ADT; UNSPECIFIED if absent
+	enum dcp_panel_gamut gamut;
 };
 
 /*

@@ -751,19 +751,31 @@ static bool trampoline_buffer_lifecycle_v27(struct apple_dcp *dcp, int tag,
 	return true;
 }
 
-static bool trampoline_ideal_screen_space_v27(struct apple_dcp *dcp, int tag,
-					    void *out, void *in)
+static u32 dcp_v27_ideal_screen_space(const char *dt_gamut,
+				      enum dcp_panel_gamut adt_gamut)
 {
-	const char *gamut;
-	u32 space = 1;
-
-	if (!of_property_read_string(dcp->dev->of_node,
-				     "apple,artwork-display-gamut", &gamut)) {
-		if (!strcmp(gamut, "P3"))
-			space = 2;
-		else if (!strcmp(gamut, "AdobeRGB"))
-			space = 3;
+	if (dt_gamut) {
+		if (!strcmp(dt_gamut, "P3"))
+			return 2;
+		if (!strcmp(dt_gamut, "AdobeRGB"))
+			return 3;
+		return 1;
 	}
+	if (adt_gamut == DCP_PANEL_GAMUT_DISPLAY_P3)
+		return 2;
+	return 1;
+}
+
+static bool trampoline_ideal_screen_space_v27(struct apple_dcp *dcp, int tag,
+					      void *out, void *in)
+{
+	const char *gamut = NULL;
+	u32 space;
+
+	if (of_property_read_string(dcp->dev->of_node,
+				    "apple,artwork-display-gamut", &gamut))
+		gamut = NULL;
+	space = dcp_v27_ideal_screen_space(gamut, dcp->panel.gamut);
 	*(__le32 *)out = cpu_to_le32(space);
 	return true;
 }
