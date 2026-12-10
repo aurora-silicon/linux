@@ -193,7 +193,7 @@
 		status = "okay";
 	};
 
-	apcie1_piodma: dma-controller@595010000 {
+	apcie1_piodma: dma@595010000 {
 		compatible = "apple,t8122-pcie-piodma", "apple,pcie-piodma";
 		reg = <0x5 0x95010000 0x0 0x4000>,
 		      <0x5 0x95014000 0x0 0x4000>,

@@ -37,6 +37,7 @@
 #include "dcp-display-metadata.h"
 #include "dcp-metadata-epoch.h"
 #include "dcp-180hz.h"
+#include "dcp-refresh.h"
 #include "iomfb.h"
 #include "iomfb_h17p.h"
 #include "iomfb_v27.h"
@@ -202,6 +203,22 @@ struct dcp_channel {
 	/* Header of each pending AP command record, as dcp_push() wrote it */
 	struct dcp_packet_header header[DCP_MAX_CALL_DEPTH];
 	u16 end[DCP_MAX_CALL_DEPTH];
+	/*
+	 * True for a frame that holds an AP command waiting for its ack, false
+	 * for a firmware callback waiting for ours. An ack from the firmware
+	 * only completes the former, dcp_ack() only answers the latter.
+	 */
+	bool command[DCP_MAX_CALL_DEPTH];
+	/*
+	 * Callback records are copied once into a private slot in @cb_shadow
+	 * for their call depth and handled only from that copy: the
+	 * firmware can rewrite shared memory at any time. A callback's reply
+	 * is built in the copy and written back once, to @cb_reply (in the
+	 * shared record), when the callback is acked. NULL for command frames.
+	 */
+	u8 *cb_shadow;
+	void *cb_reply[DCP_MAX_CALL_DEPTH];
+	u32 cb_reply_len[DCP_MAX_CALL_DEPTH];
 
 	/* Current depth of the call stack. Less than DCP_MAX_CALL_DEPTH */
 	u8 depth;
@@ -260,6 +277,11 @@ struct dcp_brightness {
 	struct delayed_work fade_work;
 	unsigned long fade_start;
 	u32 level;
+	/*
+	 * Level 0 was requested: the swap switches the backlight off (bl_power
+	 * 0), as the poweroff swap does.
+	 */
+	bool off;
 	u32 fade_from;
 	u32 fade_to;
 	bool fading;
@@ -289,6 +311,8 @@ struct dcp_panel {
 	u32 edr_ceiling;
 	/// calibrated colour target from the raw ADT; NULL if not given
 	const struct dcp_color_space *color_target;
+	/// panel gamut parsed from the raw ADT; UNSPECIFIED if absent
+	enum dcp_panel_gamut gamut;
 };
 
 /*
@@ -385,6 +409,12 @@ enum dcp_iomfb_method_profile {
 	DCP_IOMFB_METHODS_J613_EXT26,
 };
 
+struct dcp_expected_reg {
+	const char *name;
+	u64 start;
+	u64 size;
+};
+
 struct apple_dcp_hw_data {
 	u8 firmware_dma_bits;
 	u32 num_dptx_ports;
@@ -397,6 +427,14 @@ struct apple_dcp_hw_data {
 	/* Bootloader property marking this DCP as running under iBoot. */
 	const char *iboot_handoff;
 	enum dcp_firmware_version firmware_compat;
+	/*
+	 * How this processor generation numbers its firmware 27 methods. A
+	 * processor with a variant other than the common one runs firmware 27
+	 * (with that variant's table) when the loader reports a 27 or later
+	 * build, ahead of its @firmware_compat pin; a build with no table for
+	 * the variant is not started (dcp_check_firmware_version()).
+	 */
+	enum dcp_v27_variant v27_variant;
 	/* Firmware-visible clock aperture, independent of the AP PMGR window. */
 	const struct resource *firmware_clock;
 	u32 firmware_display_windows;
@@ -471,11 +509,6 @@ struct apple_dcp_hw_data {
 	 */
 	bool fw27_xrgb_alpha_only;
 	bool fw27_xrgb_x_alpha;
-	/* Firmware 27 panel path decodes PQ with sRGB*100 saturation (#4171). */
-	bool no_fw27_panel_pq;
-	/* A firmware 27 sleep in progress, and how it ended */
-	bool v27_sleep_protocol;
-	bool v27_sleep_recovery;
 	/*
 	 * Firmware 27 sleep with the DCP stopped at its own suspend (T6030), see
 	 * dcp_v27_early_suspend(). Needs @s2r_layout.
@@ -566,6 +599,29 @@ struct apple_dcp_hw_data {
 	 * internal T8140 H17P; see dcp_surface_element_geometry().
 	 */
 	bool surface_element_geometry;
+	/* Failure to probe or bind leaves an unusable pipe instead of failing DRM bind. */
+	bool ext_failsafe;
+	/* Desktop external processor: route powers fixed PHY and settles converter rails. */
+	bool desktop_external;
+	/* Non-native 14.7 / idle-only external session policy (T6030 dcpext). */
+	bool ext_session_14_7;
+	/* Register windows that firmware maps by index; validated against DT at probe. */
+	const struct dcp_expected_reg *expected_regs;
+	size_t num_expected_regs;
+	/* Firmware-27 sleep transport admitted when the method table is complete. */
+	bool v27_sleep_transport;
+	/* Firmware-27 dual-pipe logical peer reservation on external processors. */
+	bool v27_dual_pipe_peer;
+	/* External processor holds the internal DCP's pipe/power while active. */
+	bool ext_holds_int_pipe;
+	/* Apply firmware-27 Type-C route only after the PHY finishes its mode change. */
+	bool typec_route_after_phy;
+	/* Firmware-27 external processor without an apple,clock-ids provider table. */
+	bool fw27_no_clock_ids;
+	/* Allocate a RAM page for the PMGR bandwidth scratch window on 14.7. */
+	bool bw_scratch_ram;
+	/* Number of per-dcp-index entries in @s2r_layout (0 = single layout). */
+	u8 s2r_indexed_layouts;
 };
 
 static inline bool dcp_camera_indicator_unsupported(const struct apple_dcp_hw_data *hw)
@@ -603,16 +659,6 @@ struct dcp_desktop_state {
 	/* RX records an unsupported callback until the modeset RPC has drained. */
 	bool modeset_active;
 	bool modeset_callback_error;
-	/* An adaptive swap that timed out keeps fixed refresh until the next boot. */
-	bool vrr_failed;
-	/*
-	 * Adaptive sync of a VRR timing installed by this pipe alone: the
-	 * minimum rates for VRR_ENABLED on and off (16.16 Hz), and the one
-	 * the firmware was last given.  Zero when not installed that way.
-	 */
-	u32 vrr_min_on, vrr_min_off, vrr_min_sent;
-	/* The frame's colour matrix, sent after an adaptive sync update. */
-	struct iomfb_set_matrix_req matrix;
 	u32 present_id;
 	bool present_pending;
 	/*
@@ -1132,6 +1178,15 @@ struct apple_dcp {
 	bool typec_hpd_held;
 	bool use_timestamps;
 	bool vrr_enabled;
+	/*
+	 * The adaptive sync minimum of a VRR timing on a panel that takes
+	 * VRR_ENABLED live (dcp_vrr_live()), see dcp_vrr_update().
+	 */
+	struct dcp_vrr_floor vrr_floor;
+	/* An adaptive swap that timed out keeps fixed refresh until the next boot. */
+	bool vrr_failed;
+	/* The frame's colour matrix, sent after an adaptive sync update. */
+	struct iomfb_set_matrix_req vrr_matrix;
 	struct {
 		/* Pins the AV service and tracks HDR10 metadata for its link. */
 		spinlock_t lock;
@@ -1269,6 +1324,13 @@ struct apple_dcp {
 	bool v27_blm_swap_pending;
 	unsigned int v27_blm_rem;
 	unsigned long v27_blm_next;
+	/*
+	 * The standing frame was shown with EDR: dcp_edr_prepare_v27() has put
+	 * EDR state in a swap since the last frame presented with EDR off. A
+	 * settle of such a frame leaves the mini-LED backlight above the level
+	 * the panel shows (iomfb_v27_blm_on_displayed()).
+	 */
+	bool v27_blm_edr;
 	u64 v27_blm_swaps;
 	/* Messages from the coprocessor are held in the mailbox for sleep. */
 	bool rx_held;
@@ -1653,6 +1715,8 @@ struct apple_dcp {
 	/* Lets a test answer IOMFB method calls in place of the firmware. */
 	void (*test_push)(struct apple_dcp *dcp, const struct dcp_method_entry *call,
 			  dcp_callback_t cb, void *cookie);
+#endif
+#if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST) || IS_ENABLED(CONFIG_DRM_APPLE_PARSER_KUNIT_TEST)
 	/* Lets a test intercept or fail mailbox sends in dcp_send_message_ret(). */
 	int (*test_send)(struct apple_dcp *dcp, u8 endpoint, u64 message);
 #endif
@@ -1980,6 +2044,7 @@ int iomfb_queue(struct apple_dcp *dcp, struct iomfb_transaction *transaction);
 void iomfb_queue_crc_h17p(struct apple_dcp *dcp, u32 swap_id);
 
 void dcp_drm_crtc_page_flip(struct apple_dcp *dcp, ktime_t now);
+void dcp_drm_crtc_no_swap(struct apple_dcp *dcp, ktime_t now);
 void dcp_handle_hotplug_actions(struct apple_dcp *dcp, unsigned int action);
 bool dcp_external_hotplug(struct apple_dcp *dcp, bool connected);
 void dcp_announce_arm(struct apple_dcp *dcp);
@@ -2063,11 +2128,6 @@ extern int fw27_panel_boot_mode;
 extern int notify_clients_form;
 
 /*
- * The desktop 26.6 panel takes VRR_ENABLED on its live mode, through the
- * adaptive sync minimum rate (see dcp_vrr_update()).  The external
- * processors ignore a new minimum on a live mode.
- */
-/*
  * Desktop 26.x swaps that the watchdog follows: adaptive ones, and those on a
  * loader mode the takeover adopted until one of them completes.
  */
@@ -2097,23 +2157,31 @@ static inline bool dcp_fw_swap_has_edr(struct apple_dcp *dcp)
 }
 
 /*
- * Whether the firmware decodes PQ surfaces on its EDR panel path.
- * On T6030 firmware 27.2, ST 2084 surfaces are decoded with the sRGB curve
- * scaled by ~100x (clipping PQ >= 100 nits to full panel brightness), even
- * after UPPipe A007 colour-manager mode updates. Gate panel PQ/EDR only on
- * SoCs marked with no_fw27_panel_pq so working firmware 27 panels (e.g. T6050)
- * and firmware 26.x panels are unaffected.
+ * Firmware whose internal panel takes VRR_ENABLED on its live mode, through
+ * the adaptive sync minimum rate (see dcp_vrr_update()): desktop 26.6 and
+ * 13.5.  The external processors ignore a new minimum on a live mode.  Both
+ * report the range of the panel's ProMotion timing as two zero fields, for
+ * the panel's own 24 Hz to nominal range (see dcp_modes_replace()).
  */
-static inline bool dcp_fw_panel_decodes_pq(struct apple_dcp *dcp)
+static inline bool dcp_fw_vrr_live(const struct apple_dcp *dcp)
 {
-	return !(dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
-		 dcp->hw.no_fw27_panel_pq);
+	return dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||
+	       dcp->fw_compat == DCP_FIRMWARE_V_13_5;
 }
 
 static inline bool dcp_vrr_live(struct apple_dcp *dcp)
 {
-	return dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP && dcp->main_display &&
-	       dcp_has_panel(dcp);
+	return dcp_fw_vrr_live(dcp) && dcp->main_display && dcp_has_panel(dcp);
+}
+
+/*
+ * Adaptive sync is armed on a panel that takes VRR_ENABLED live.  The swap
+ * watchdog follows its swaps: one that does not complete restores fixed
+ * refresh (dcp_swap_watchdog()).
+ */
+static inline bool dcp_vrr_live_armed(struct apple_dcp *dcp)
+{
+	return READ_ONCE(dcp->vrr_enabled) && dcp_vrr_live(dcp);
 }
 
 static inline bool dcp_v27_idle_cache_supported(struct apple_dcp *dcp)

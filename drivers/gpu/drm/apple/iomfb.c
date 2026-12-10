@@ -380,6 +380,71 @@ static u8 dcp_pop_depth(u8 *depth)
 	return val;
 }
 
+/*
+ * Callback records arrive in a DCP_CB_AREA window of each receive channel.
+ * Each outstanding callback owns a private slot until its reply is acked.
+ * A nested callback can therefore use any valid offset in the shared window.
+ */
+#define DCP_CB_AREA 0x8000
+
+/*
+ * Bytes after a record that are zeroed in the copy before its handler runs,
+ * so that a handler whose fixed structures reach past the declared lengths
+ * reads zeros rather than what earlier records left there. The largest
+ * structures a callback handler reads or writes are the dictionary
+ * passthrough request and reply; the tail covers either, starting at the
+ * header, which is where a record with zero declared lengths puts them.
+ */
+#define DCP_CB_TAIL 0x2000
+#define DCP_CB_FRAME_SIZE (DCP_CB_AREA + DCP_CB_TAIL)
+#define DCP_CB_SHADOW_SIZE (DCP_MAX_CALL_DEPTH * DCP_CB_FRAME_SIZE)
+static_assert(sizeof(struct dcp_packet_header) +
+	      sizeof(struct dcp_dict_passthrough_req) <= DCP_CB_TAIL);
+static_assert(sizeof(struct dcp_packet_header) +
+	      sizeof(struct dcp_dict_passthrough_resp) <= DCP_CB_TAIL);
+
+static void dcp_cb_shadow_free(void *buf)
+{
+	kvfree(buf);
+}
+
+static int dcp_cb_shadow_alloc(struct apple_dcp *dcp)
+{
+	struct dcp_channel *channels[] = {
+		&dcp->ch_cb, &dcp->ch_oobcb, &dcp->ch_async, &dcp->ch_oobasync,
+	};
+	u8 *buf;
+	int ret;
+
+	if (dcp->ch_cb.cb_shadow)
+		return 0;
+	buf = kvzalloc(ARRAY_SIZE(channels) * DCP_CB_SHADOW_SIZE, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	ret = devm_add_action_or_reset(dcp->dev, dcp_cb_shadow_free, buf);
+	if (ret)
+		return ret;
+	for (unsigned int i = 0; i < ARRAY_SIZE(channels); i++)
+		channels[i]->cb_shadow = buf + i * DCP_CB_SHADOW_SIZE;
+	return 0;
+}
+
+/* Write the reply of the callback at @depth back to its shared record, once. */
+static void dcp_cb_reply_commit(struct dcp_channel *ch, u8 depth)
+{
+	void *reply;
+
+	if (depth >= DCP_MAX_CALL_DEPTH)
+		return;
+	reply = ch->cb_reply[depth];
+	if (!reply)
+		return;
+	if (ch->cb_reply_len[depth])
+		memcpy(reply, ch->output[depth], ch->cb_reply_len[depth]);
+	ch->cb_reply[depth] = NULL;
+	ch->cb_reply_len[depth] = 0;
+}
+
 /* Older firmware and the H17G method profile retain their existing transport. */
 static u64 ext26_scanout_bytes(struct iomfb_scanout_h17p *scanout);
 
@@ -847,7 +912,7 @@ int iomfb_queue_callback(struct apple_dcp *dcp, dcp_callback_t callback,
 		list_add_tail(&item->link, &dcp->iomfb.callbacks);
 		dcp->iomfb.callback_count++;
 		/* Stop takes this lock before cancelling work, closing enqueue/stop. */
-		schedule_work(&dcp->iomfb.callback_work);
+		queue_work(system_highpri_wq, &dcp->iomfb.callback_work);
 	}
 	spin_unlock_irqrestore(&dcp->iomfb.callback_lock, flags);
 	if (ret)
@@ -942,6 +1007,11 @@ void iomfb_reset_transport(struct apple_dcp *dcp)
 	dcp->ch_oobcb.depth = 0;
 	dcp->ch_async.depth = 0;
 	dcp->ch_oobasync.depth = 0;
+	/* Frames discarded here never send their callback replies. */
+	memset(dcp->ch_cb.cb_reply, 0, sizeof(dcp->ch_cb.cb_reply));
+	memset(dcp->ch_oobcb.cb_reply, 0, sizeof(dcp->ch_oobcb.cb_reply));
+	memset(dcp->ch_async.cb_reply, 0, sizeof(dcp->ch_async.cb_reply));
+	memset(dcp->ch_oobasync.cb_reply, 0, sizeof(dcp->ch_oobasync.cb_reply));
 	dcp->present_state_h17p.pending = false;
 	dcp->present_state_h17p.accepted = false;
 	mutex_unlock(&dcp->iomfb.lock);
@@ -1023,6 +1093,15 @@ void iomfb_queue_stop(struct apple_dcp *dcp)
 	mutex_unlock(&dcp->iomfb.lock);
 }
 
+#define IOMFB_POLL_MIN_US	100
+#define IOMFB_POLL_MAX_US	2000
+
+static unsigned int iomfb_poll_sleep(unsigned int delay_us)
+{
+	usleep_range(delay_us, delay_us * 2);
+	return min_t(unsigned int, delay_us * 2, IOMFB_POLL_MAX_US);
+}
+
 /*
  * Wait until every queued transaction, including a present's completion, has
  * finished.  A stopped or crashed queue has nothing left to deliver.
@@ -1030,6 +1109,7 @@ void iomfb_queue_stop(struct apple_dcp *dcp)
 bool iomfb_queue_drain(struct apple_dcp *dcp, unsigned long timeout)
 {
 	unsigned long deadline = jiffies + timeout;
+	unsigned int delay_us = IOMFB_POLL_MIN_US;
 	bool idle;
 
 	if (!iomfb_uses_queue(dcp))
@@ -1045,7 +1125,7 @@ bool iomfb_queue_drain(struct apple_dcp *dcp, unsigned long timeout)
 			return true;
 		if (time_after(jiffies, deadline))
 			return false;
-		usleep_range(2000, 4000);
+		delay_us = iomfb_poll_sleep(delay_us);
 	}
 }
 
@@ -1097,6 +1177,7 @@ static void iomfb_queue_report_locked(struct apple_dcp *dcp)
 int iomfb_queue_settle(struct apple_dcp *dcp, unsigned long timeout)
 {
 	unsigned long deadline = jiffies + timeout;
+	unsigned int delay_us = IOMFB_POLL_MIN_US;
 	bool idle, expired;
 
 	for (;;) {
@@ -1118,7 +1199,7 @@ int iomfb_queue_settle(struct apple_dcp *dcp, unsigned long timeout)
 			return 0;
 		if (expired)
 			return -ETIMEDOUT;
-		usleep_range(2000, 4000);
+		delay_us = iomfb_poll_sleep(delay_us);
 	}
 }
 
@@ -1719,6 +1800,9 @@ void iomfb_v27_blm_on_present(struct apple_dcp *dcp,
 
 	if (!dcp_v27_blm_settle_supported(dcp))
 		return;
+	/* A frame presented with EDR off may be settled again. */
+	if (!dcp->output_edr && !dcp->edr_hm)
+		WRITE_ONCE(dcp->v27_blm_edr, false);
 	armed = valid && fb && iova && iomfb_v27_idle_surface_span(surf, NULL);
 	if (armed)
 		drm_framebuffer_get(fb);
@@ -1753,13 +1837,21 @@ void iomfb_v27_blm_on_present(struct apple_dcp *dcp,
 		cancel_delayed_work(&dcp->v27_idle_cache_work);
 }
 
+/*
+ * Arm the settle for the frame the firmware just displayed, but not for a
+ * frame shown with EDR (dcp->v27_blm_edr): re-presenting it after the EDR
+ * headroom has come back to 1.0 leaves the mini-LED backlight above the
+ * level the frame needs for as long as it stands. Such a frame is left to
+ * the firmware, as before the settle; the next frame presented with EDR
+ * off is settled again.
+ */
 void iomfb_v27_blm_on_displayed(struct apple_dcp *dcp)
 {
 	unsigned long delay = msecs_to_jiffies(DCP_V27_IDLE_CACHE_DELAY_MS);
 	struct drm_framebuffer *old_active = NULL;
 	unsigned long flags;
 
-	if (!dcp_v27_blm_settle_supported(dcp))
+	if (!dcp_v27_blm_settle_supported(dcp) || READ_ONCE(dcp->v27_blm_edr))
 		return;
 	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
 	if (!dcp->v27_idle_closed && dcp->v27_blm_pending_valid) {
@@ -2588,7 +2680,8 @@ void iomfb_v27_idle_cache_work(struct work_struct *work)
 	 * even when idle cache is disabled or unavailable).
 	 */
 	if (dcp_v27_blm_settle_supported(dcp) && dcp->v27_blm_rem &&
-	    dcp->v27_blm_valid && dcp->v27_blm_fb) {
+	    dcp->v27_blm_valid && dcp->v27_blm_fb &&
+	    !READ_ONCE(dcp->v27_blm_edr)) {
 		unsigned long target =
 			dcp->v27_blm_rem == DCP_V27_PCC_STABILITY_THRESHOLD ?
 			dcp->v27_idle_deadline : dcp->v27_blm_next;
@@ -3042,12 +3135,25 @@ static int dcp_push_context(struct apple_dcp *dcp, enum dcp_context_id context,
 	u8 depth;
 	u16 offset;
 
-	if (iomfb_uses_queue(dcp) &&
-	    (!ch || ch->depth >= DCP_MAX_CALL_DEPTH ||
-	     (u64)sizeof(header) + in_len + out_len > 0x8000 ||
-	     dcp_packet_start(ch, ch->depth) >
+	/*
+	 * Every transport: a full call stack has no slot for this frame, and
+	 * pushing anyway writes past the channel's per-depth arrays. Firmware
+	 * that stopped answering (a desktop 26.6 external DCP in its suspend
+	 * power-off) otherwise stacks up its unanswered calls until that
+	 * happens. Without the queue the call is refused and nothing else
+	 * changes: its caller times out as it does for any unanswered call.
+	 */
+	if (!ch || ch->depth >= DCP_MAX_CALL_DEPTH ||
+	    (u64)sizeof(header) + in_len + out_len > 0x8000 ||
+	    dcp_packet_start(ch, ch->depth) >
 		0x8000 - ALIGN(sizeof(header) + in_len + out_len,
-			       DCP_PACKET_ALIGNMENT))) {
+			       DCP_PACKET_ALIGNMENT)) {
+		if (!iomfb_uses_queue(dcp)) {
+			dev_err_ratelimited(dcp->dev,
+					    "IOMFB call %.4s refused: call stack %u deep, %u+%u bytes\n",
+					    call->tag, ch ? ch->depth : 0, in_len, out_len);
+			return -EBUSY;
+		}
 		dev_err(dcp->dev, "invalid IOMFB command envelope\n");
 		WRITE_ONCE(dcp->crashed, true);
 		return -EINVAL;
@@ -3074,8 +3180,11 @@ static int dcp_push_context(struct apple_dcp *dcp, enum dcp_context_id context,
 	ch->callbacks[depth] = cb;
 	ch->cookies[depth] = cookie;
 	ch->output[depth] = out + sizeof(header) + in_len;
+	ch->cb_reply[depth] = NULL;
+	ch->cb_reply_len[depth] = 0;
 	ch->header[depth] = header;
 	ch->end[depth] = offset + ALIGN(data_len, DCP_PACKET_ALIGNMENT);
+	ch->command[depth] = true;
 
 	if (dcp_is_ext26(dcp))
 		dma_wmb();
@@ -3219,6 +3328,11 @@ void dcp_ack(struct apple_dcp *dcp, enum dcp_context_id context)
 {
 	struct dcp_channel *ch = dcp_get_channel(dcp, context);
 
+	/* A reset may have discarded the callback before a deferred ack. */
+	if (!ch || !ch->depth || ch->depth > DCP_MAX_CALL_DEPTH ||
+	    ch->command[ch->depth - 1])
+		return;
+
 	/*
 	 * Track the in-flight ACK before popping ch->depth so a concurrent
 	 * iomfb_channels_idle() poll cannot see idle before the ACK is queued
@@ -3226,7 +3340,7 @@ void dcp_ack(struct apple_dcp *dcp, enum dcp_context_id context)
 	 * callback cannot race ch->depth.
 	 */
 	atomic_inc(&dcp->pending_acks);
-	dcp_pop_depth(&ch->depth);
+	dcp_cb_reply_commit(ch, dcp_pop_depth(&ch->depth));
 	if (dcp_is_ext26(dcp))
 		dma_wmb();
 	dcp_send_message(dcp, IOMFB_ENDPOINT,
@@ -4035,31 +4149,44 @@ static bool dcp_external_zero_reply(struct apple_dcp *dcp, int tag,
 	       DCP_IOMFB_METHODS_H17P_EXTERNAL;
 }
 
+/*
+ * @data points at the record in the shared buffer, which the firmware can
+ * rewrite at any time. It is read exactly once, by the copy into the channel's
+ * private window; everything below, including every handler, sees only that
+ * copy. Handlers build their reply in the copy, and dcp_ack() writes the
+ * validated number of reply bytes back to the shared record.
+ */
 static void dcpep_handle_cb(struct apple_dcp *dcp, enum dcp_context_id context,
-			    void *data, u32 length, u16 offset)
+			    const void *data, u32 length, u16 offset)
 {
 	struct device *dev = dcp->dev;
-	struct dcp_packet_header *hdr = data;
-	void *in, *out;
+	struct dcp_packet_header *hdr;
+	void *record, *in, *out, *shared_out;
+	u32 in_len, out_len;
 	int tag;
 	struct dcp_channel *ch = dcp_get_channel(dcp, context);
 	u8 depth;
 	bool handled, zero_reply;
 
-	if ((dcp->fw_compat == DCP_FIRMWARE_H17P ||
-	     dcp->fw_compat == DCP_FIRMWARE_V_27_0 ||
-	     dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP) &&
-	    (length < sizeof(*hdr) || !ch || ch->depth >= DCP_MAX_CALL_DEPTH ||
-	     offset >= 0x8000 || length > 0x8000 - offset)) {
+	/* The record must lie in the channel window before anything reads it. */
+	if (length < sizeof(*hdr) || !ch || !ch->cb_shadow ||
+	    ch->depth >= DCP_MAX_CALL_DEPTH ||
+	    offset >= DCP_CB_AREA || length > DCP_CB_AREA - offset) {
 		dev_err(dev, "invalid IOMFB callback envelope\n");
 		dcp->crashed = true;
 		return;
 	}
 
-	/* The header is read below: check the record lies in the shared buffer first. */
-	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP &&
-	    (length < sizeof(*hdr) || offset >= 0x8000 || length > 0x8000 - offset)) {
-		dev_err(dev, "invalid IOMFB callback envelope\n");
+	record = ch->cb_shadow + ch->depth * DCP_CB_FRAME_SIZE;
+	memcpy(record, data, length);
+	memset(record + length, 0, DCP_CB_TAIL);
+	hdr = record;
+	in_len = hdr->in_len;
+	out_len = hdr->out_len;
+
+	if ((u64)sizeof(*hdr) + in_len + out_len > length) {
+		dev_err(dev, "short IOMFB callback (%u, %u, length %u)\n",
+			in_len, out_len, length);
 		dcp->crashed = true;
 		return;
 	}
@@ -4067,59 +4194,52 @@ static void dcpep_handle_cb(struct apple_dcp *dcp, enum dcp_context_id context,
 	tag = dcp_parse_tag(hdr->tag);
 
 	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP &&
-	    (!iomfb_check_callback_v26_6_desktop(tag, hdr->in_len, hdr->out_len) ||
-	     (u64)sizeof(*hdr) + hdr->in_len + hdr->out_len != length)) {
+	    (!iomfb_check_callback_v26_6_desktop(tag, in_len, out_len) ||
+	     (u64)sizeof(*hdr) + in_len + out_len != length)) {
 		dev_err(dev, "invalid desktop IOMFB callback %d (%u, %u)\n",
-			tag, hdr->in_len, hdr->out_len);
+			tag, in_len, out_len);
 		dcp->crashed = true;
 		return;
 	}
 
 	handled = tag >= 0 && tag < IOMFB_MAX_CB && dcp->cb_handlers &&
 		  dcp->cb_handlers[tag];
-	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP && handled &&
-	    ((u64)sizeof(*hdr) + hdr->in_len + hdr->out_len > length ||
-	     !iomfb_check_callback_v26_6_desktop(tag, hdr->in_len, hdr->out_len))) {
-		dev_err(dev, "short IOMFB callback %d (%u, %u, length %u)\n",
-			tag, hdr->in_len, hdr->out_len, length);
-		dcp->crashed = true;
-		return;
-	}
 	if ((dcp->fw_compat == DCP_FIRMWARE_H17P || dcp->fw_compat == DCP_FIRMWARE_V_27_0) &&
 	    (tag < 0 || tag >= IOMFB_MAX_CB ||
-	     (u64)sizeof(*hdr) + hdr->in_len + hdr->out_len != length ||
+	     (u64)sizeof(*hdr) + in_len + out_len != length ||
 	     (dcp->hw.iomfb_method_profile != DCP_IOMFB_METHODS_H17G &&
 	      handled &&
 	      !(dcp->fw_compat == DCP_FIRMWARE_V_27_0 ?
-		iomfb_v27_callback_size_valid(tag, hdr->in_len, hdr->out_len) :
-		iomfb_check_callback_h17p(dcp, tag, hdr->in_len, hdr->out_len))))) {
+		iomfb_v27_callback_size_valid(tag, in_len, out_len) :
+		iomfb_check_callback_h17p(dcp, tag, in_len, out_len))))) {
 		dev_err(dev, "unqualified IOMFB callback %d (%u, %u)\n",
-			tag, hdr->in_len, hdr->out_len);
+			tag, in_len, out_len);
 		dcp->crashed = true;
 		return;
 	}
 
-	in = data + sizeof(*hdr);
-	out = in + hdr->in_len;
+	in = record + sizeof(*hdr);
+	out = in + in_len;
+	shared_out = (void *)data + sizeof(*hdr) + in_len;
 
-	dcp_trace_panel_setter(dcp, tag, in, hdr->in_len);
+	dcp_trace_panel_setter(dcp, tag, in, in_len);
 
 	if (!handled) {
 		if (dcp_is_ext26(dcp)) {
 			dev_err(dev, "native26 unsupported callback D%03d (%u/%u); session retained\n",
-				tag, hdr->in_len, hdr->out_len);
+				tag, in_len, out_len);
 			WRITE_ONCE(dcp->crashed, true);
 			complete(&dcp->start_done);
 			return;
 		}
 		zero_reply = dcp_external_zero_reply(dcp, tag, context,
-						     hdr->in_len, hdr->out_len);
+						     in_len, out_len);
 		if (!zero_reply &&
 		    (!iomfb_uses_queue(dcp) ||
 		     !test_and_set_bit(tag, dcp->unknown_callbacks)))
 			dev_warn(dev, "received unknown callback %c%c%c%c (%u, %u) context=%u\n",
 				 hdr->tag[3], hdr->tag[2], hdr->tag[1], hdr->tag[0],
-				 hdr->in_len, hdr->out_len, context);
+				 in_len, out_len, context);
 		if (dcp->hw.iomfb_method_profile ==
 		    DCP_IOMFB_METHODS_H17P_EXTERNAL && !zero_reply) {
 			/* Retain the failed session without inventing a successful reply. */
@@ -4138,25 +4258,28 @@ static void dcpep_handle_cb(struct apple_dcp *dcp, enum dcp_context_id context,
 		if (dcp->fw_compat == DCP_FIRMWARE_H17P ||
 		    dcp->fw_compat == DCP_FIRMWARE_V_27_0 ||
 		    dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP) {
-			if (hdr->out_len)
-				memset(out, 0, hdr->out_len);
+			memset(out, 0, out_len);
 			depth = dcp_push_depth(&ch->depth);
 			ch->output[depth] = out;
+			ch->cb_reply[depth] = shared_out;
+			ch->cb_reply_len[depth] = out_len;
 			ch->end[depth] = offset +
 					 ALIGN(length, DCP_PACKET_ALIGNMENT);
+			ch->command[depth] = false;
 			dcp_ack(dcp, context);
 		}
 		return;
 	}
 
-	// TODO: verify that in_len and out_len match our prototypes
-	// for now just clear the out data to have at least consistent results
-	if (hdr->out_len)
-		memset(out, 0, hdr->out_len);
+	/* The reply starts zeroed; only out_len bytes of it go back. */
+	memset(out, 0, out_len);
 
 	depth = dcp_push_depth(&ch->depth);
 	ch->output[depth] = out;
+	ch->cb_reply[depth] = shared_out;
+	ch->cb_reply_len[depth] = out_len;
 	ch->end[depth] = offset + ALIGN(length, DCP_PACKET_ALIGNMENT);
+	ch->command[depth] = false;
 
 	if (dcp->cb_handlers[tag](dcp, tag, out, in))
 		dcp_ack(dcp, context);
@@ -4182,6 +4305,18 @@ static void dcpep_handle_ack(struct apple_dcp *dcp, enum dcp_context_id context)
 	if (ch->depth > DCP_MAX_CALL_DEPTH) {
 		dev_err(dcp->dev, "call stack of context %X is %u deep: ack dropped\n",
 			context, ch->depth);
+		WRITE_ONCE(dcp->crashed, true);
+		return;
+	}
+
+	/*
+	 * Only a command this driver sent can be acked. The innermost frame
+	 * may instead be a callback that is still waiting for our reply; its
+	 * output points into the private copy, not into a command record.
+	 */
+	if (!ch->command[ch->depth - 1]) {
+		dev_err(dcp->dev, "ack for a pending callback on context %X\n",
+			context);
 		WRITE_ONCE(dcp->crashed, true);
 		return;
 	}
@@ -4516,8 +4651,7 @@ int dcp_modes_replace(struct apple_dcp *dcp, struct dcp_parse_ctx *ctx,
 	 * Desktop 26.6 and 13.5 (J314s) publish both range fields as zero for
 	 * an internal ProMotion panel that runs adaptive at up to 120 Hz.
 	 */
-	ctx->zero_vrr_range_fallback = dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||
-				      dcp->fw_compat == DCP_FIRMWARE_V_13_5;
+	ctx->zero_vrr_range_fallback = dcp_fw_vrr_live(dcp);
 	ctx->internal_present_deadline = dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP;
 	if (dcp->fixed_connector_type != DRM_MODE_CONNECTOR_eDP &&
 	    smp_load_acquire(&dcp->dptxport[0].tile_hint)) {
@@ -4793,7 +4927,7 @@ static void dcp_m4_panel_edid(struct apple_dcp *dcp, struct drm_connector *conne
 
 	edid = dcp_panel_edid_snapshot(dcp, &mode, 1, &generation);
 	if (IS_ERR(edid)) {
-		dev_dbg(dcp->dev, "panel EDID generation failed: %pe\n", edid);
+		dev_warn(dcp->dev, "panel EDID generation failed: %pe\n", edid);
 		edid = NULL;
 	}
 	drm_edid_connector_update(connector, edid);
@@ -5496,9 +5630,8 @@ static bool dcp_hdr_output_supported(struct apple_dcp *dcp)
  */
 static bool dcp_panel_edr_supported(struct apple_dcp *dcp)
 {
-	return dcp_fw_swap_has_edr(dcp) && dcp_fw_panel_decodes_pq(dcp) &&
-	       dcp_has_panel(dcp) && dcp->panel.edr_ceiling &&
-	       READ_ONCE(dcp->panel.peak_nits);
+	return dcp_fw_swap_has_edr(dcp) && dcp_has_panel(dcp) &&
+	       dcp->panel.edr_ceiling && READ_ONCE(dcp->panel.peak_nits);
 }
 
 /* The state of the connector on @crtc that @commit sets up. */
@@ -5784,21 +5917,30 @@ static void dcp_hdr_metadata_sync(struct apple_dcp *dcp, struct drm_crtc *crtc,
 
 /*
  * A T6050 external engine leaves a mode black when its firmware compresses it
- * with DSC: on the J716s a USB-C display at 2560x1600@240 and @260, which the
- * firmware lists as DSC required for every color element, while the same
- * display runs uncompressed up to 180 Hz. The J716s ADT gives these engines no
- * clock-ids, so the driver has no provider clock to answer the firmware with.
- * Until that is solved, such an engine never selects a color element the
+ * with DSC: on the J716s (firmware 27.3) a USB-C display at 2560x1600@240 and
+ * @260, which the firmware lists as DSC required for every color element,
+ * while the same display runs uncompressed up to 180 Hz. Why is not known
+ * (#5409). It is not the missing provider clock alone: the T6041 external
+ * engines have no clock-ids either (in the ADT and here, num_firmware_clocks
+ * 0), and a J616s runs a USB-C display at 2560x1440@280 with DSC. So the
+ * check stays on the T6050 external engine, where the black picture was seen,
+ * until the cause is found. Such an engine never selects a color element the
  * firmware lists in DSCRequiredColorElementIDs, the list it sends with each
  * timing of the connected display (dcp_color_request.no_dsc), and offers a
  * timing only when one of its SDR elements is not on it. Over HDMI at
  * 2560x1600@165 that keeps the timing on 8-bit RGB, where 10-bit RGB needs
- * DSC; no link rate, lane count or port type is assumed.
+ * DSC; no link rate or lane count is assumed. The fixed HDMI port is left
+ * out (dcp_unclocked_refuses_dsc()).
  */
 static bool dcp_ext_unclocked(struct apple_dcp *dcp)
 {
-	return !dcp->num_firmware_clocks && dcp->hw.external_processor &&
-	       of_device_is_compatible(dcp->dev->of_node, "apple,t6050-dcpext");
+	return dcp_unclocked_refuses_dsc(!dcp->num_firmware_clocks &&
+					 dcp->hw.external_processor &&
+					 of_device_is_compatible(dcp->dev->of_node,
+								 "apple,t6050-dcpext"),
+					 dcp->fixed_connector_type ==
+						DRM_MODE_CONNECTOR_HDMIA,
+					 dcp->active_typec_route);
 }
 
 static void dcp_crtc_color_request(struct apple_dcp *dcp, struct drm_crtc *crtc,
@@ -5834,6 +5976,7 @@ int dcp_crtc_check_hdr(struct apple_dcp *dcp, struct drm_crtc *crtc,
 	struct dcp_color_request req;
 	struct dcp_color_mode selected;
 	const struct dcp_display_mode *mode;
+	int ret;
 
 	if (!crtc_state || !crtc_state->enable ||
 	    !drm_atomic_crtc_needs_modeset(crtc_state))
@@ -5863,7 +6006,17 @@ int dcp_crtc_check_hdr(struct apple_dcp *dcp, struct drm_crtc *crtc,
 	mode = dcp_find_mode(dcp, dcp_crtc_phys_mode(crtc_state));
 	if (!mode)
 		return -EINVAL;
-	return dcp_select_color_mode(mode, &req, &selected);
+	ret = dcp_select_color_mode(mode, &req, &selected);
+	/*
+	 * A compositor that gets this at startup may never recover (it keeps
+	 * flipping against a mode that was never set), so say why.
+	 */
+	if (ret)
+		drm_dbg_kms(crtc->dev,
+			    "[CRTC:%d:%s] no colour element for timing %u: eotf %u colorspace %u format %u max_bpc %u: %d\n",
+			    crtc->base.id, crtc->name, mode->timing_mode_id, req.eotf,
+			    req.colorspace, req.color_format, req.max_bpc, ret);
+	return ret;
 }
 
 /*
@@ -7565,6 +7718,7 @@ void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 									     crtc->primary);
 		struct drm_crtc_state *new = drm_atomic_get_new_crtc_state(commit, crtc);
 		struct drm_gem_dma_object *obj;
+		ktime_t presented = KTIME_MIN;
 		int ret;
 
 		if (!new || !new->active)
@@ -7572,7 +7726,8 @@ void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 		ret = iomfb_m4_error(dcp);
 		/* The colour matrix goes with this commit's frame, else the one shown. */
 		if (!ret && new->color_mgmt_changed && iomfb_m4_has_ctm(dcp))
-			ret = iomfb_m4_set_ctm(dcp, new->ctm ? new->ctm->data : NULL, !plane);
+			ret = iomfb_m4_set_ctm(dcp, new->ctm ? new->ctm->data : NULL,
+					       !plane, &presented);
 		/* A CRTC-only commit publishes no new framebuffer. */
 		if (!ret && plane) {
 			/* A notch-free mode is scanned out below the notch rows. */
@@ -7580,14 +7735,29 @@ void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 
 			obj = plane->fb ? drm_fb_dma_get_gem_obj(plane->fb, 0) : NULL;
 			ret = obj ? iomfb_m4_present_at(dcp, plane->fb, obj->dma_addr,
-							obj->base.size, dst_y) : -EINVAL;
+							obj->base.size, dst_y, &presented) :
+				    -EINVAL;
 			if (!ret)
 				dcp_notch_scanned_out(dcp, dst_y);
 		}
-		if (ret)
+		if (ret) {
 			dcp_drm_crtc_error(to_apple_crtc(crtc), new, -EIO);
-		else
-			dcp_drm_crtc_vblank(to_apple_crtc(crtc));
+		} else if (presented != KTIME_MIN) {
+			/*
+			 * The flip completed when the firmware's D590 message
+			 * came in, not when this worker got to run: stamp the
+			 * event with that time as it is (no swap_start correction),
+			 * matching iomfb_v26_6_flush().
+			 */
+			dcp->swap_start = KTIME_MIN;
+			dcp_drm_crtc_page_flip(dcp, presented);
+		} else {
+			/*
+			 * No swap was sent (a CRTC-only commit): complete now,
+			 * with the flip sequence as it stands rather than 0.
+			 */
+			dcp_drm_crtc_no_swap(dcp, ktime_get());
+		}
 		return;
 	}
 
@@ -7859,6 +8029,10 @@ int iomfb_start_rtkit(struct apple_dcp *dcp)
 		if (ret)
 			return ret;
 	}
+
+	ret = dcp_cb_shadow_alloc(dcp);
+	if (ret)
+		return ret;
 
 	/*
 	 * Firmware restarted in place after a resume from disk: the arena and

@@ -7,7 +7,7 @@ use crate::g17::{
     job::Packet,
     queue::admission::{RenderLease, Request},
 };
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{fence, Ordering};
 use kernel::{
     prelude::*,
     sync::Arc,
@@ -405,9 +405,12 @@ impl Backend {
         Ok(())
     }
 
-    /// Gives idle render backing back under capacity pressure. Returns whether
-    /// anything was returned, in which case the caller retries at once.
-    fn reclaim_render_capacity(&self) -> Result<bool> {
+    /// Gives idle render and compute backing back under capacity pressure.
+    /// Returns whether backing was actually freed and unmapped, in which case
+    /// the caller may retry immediately; publishing a firmware release without
+    /// freeing anything returns `false` and wakes the event worker so the
+    /// caller waits for consumption instead of spinning.
+    pub(super) fn reclaim_render_capacity(&self) -> Result<bool> {
         let mut deferred = DeferredBatch::reclaim()?;
         // Idle pools go back only while the shared window is short.
         let pools = self.lower_window_short(self.render_lower_span());
@@ -436,13 +439,11 @@ impl Backend {
                     0,
                 )?;
                 if published != 0 {
+                    fence(Ordering::SeqCst);
                     firmware.primary.notify(crate::g17::MSG_CONTROL_NOTIFY)?;
                 }
             }
-            Ok(published != 0
-                || !deferred.render.is_empty()
-                || !deferred.vacated.is_empty()
-                || !deferred.bindings.is_empty())
+            Ok(published != 0)
         })();
         let freed = !deferred.render.is_empty()
             || !deferred.vacated.is_empty()
@@ -450,10 +451,15 @@ impl Backend {
         deferred.finish();
         if freed {
             self.shared.channels.notify();
+            self.shared.renders.notify();
+        }
+        if matches!(result, Ok(true)) {
+            self.shared.queue_events();
         }
         match result {
-            Err(error) if error == EAGAIN => Ok(false),
-            result => result,
+            Err(error) if error == EAGAIN => Ok(freed),
+            Err(error) => Err(error),
+            Ok(_) => Ok(freed),
         }
     }
 

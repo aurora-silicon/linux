@@ -492,6 +492,7 @@
 		      <0x2 0x3d0e0400 0x0 0x78>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 353 IRQ_TYPE_LEVEL_HIGH>;
+		apple,response-vector = <192>;
 		#address-cells = <2>;
 		#size-cells = <0>;
 		interrupt-controller;
@@ -522,6 +523,7 @@
 		      <0x2 0x4a828400 0x0 0x78>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 319 IRQ_TYPE_LEVEL_HIGH>;
+		apple,response-vector = <192>;
 		#address-cells = <2>;
 		#size-cells = <0>;
 		interrupt-controller;
