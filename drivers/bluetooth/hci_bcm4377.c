@@ -659,6 +659,8 @@ struct bcm4377_data {
 	bool quiesced;
 	/* HCI closed: firmware quiesced while Bluetooth is powered off. */
 	bool hci_quiesced;
+	/* UNQUIESCE written; do not clobber with AWAKE until firmware answers. */
+	bool unquiesce_pending;
 	bool wake_armed;
 	bool dark_held;
 
@@ -990,6 +992,8 @@ static void bcm4377_poll_completion_ring(struct bcm4377_data *bcm4377,
 
 	/* Read the published entries after observing the device's head. */
 	dma_rmb();
+	if (tail != head && READ_ONCE(bcm4377->unquiesce_pending))
+		WRITE_ONCE(bcm4377->unquiesce_pending, false);
 	for (i = 0; tail != head && i < ring->n_entries; i++) {
 		bcm4377_handle_completion(bcm4377, ring, tail);
 
@@ -1153,9 +1157,15 @@ static int bcm4377_enqueue(struct bcm4377_data *bcm4377,
 	 * The 4377 chips stop responding to any commands as soon as they
 	 * have been idle for a while. Poking the sleep control register here
 	 * makes them come alive again.
+	 *
+	 * While an UNQUIESCE transition is still in flight, do not overwrite
+	 * BAR0_SLEEP_CONTROL with AWAKE: on BCM4388, writing AWAKE before the
+	 * firmware observes UNQUIESCE clobbers the wake command and causes
+	 * ring creation to time out.
 	 */
-	iowrite32(BCM4377_BAR0_SLEEP_CONTROL_AWAKE,
-		  bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
+	if (!READ_ONCE(bcm4377->unquiesce_pending))
+		iowrite32(BCM4377_BAR0_SLEEP_CONTROL_AWAKE,
+			  bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
 
 	dev_dbg(&bcm4377->pdev->dev,
 		"updating head for transfer queue #%d to %d\n", ring->ring_id,
@@ -1526,6 +1536,8 @@ static int bcm4377_pci_reset(struct bcm4377_data *bcm4377)
 	int ret;
 	int irq;
 
+	WRITE_ONCE(bcm4377->unquiesce_pending, false);
+
 	/*
 	 * The shared high-window radio has no qualified function-reset
 	 * boundary. A controller whose power a sleep cut is already out of
@@ -1890,6 +1902,7 @@ static int bcm4377_hci_open(struct hci_dev *hdev)
 	if (bcm4377->needs_reset) {
 		dev_info(&bcm4377->pdev->dev,
 			 "device marked for reset, reinitializing hardware before open\n");
+		WRITE_ONCE(bcm4377->unquiesce_pending, false);
 		bcm4377->hci_quiesced = false;
 		ret = bcm4377_pci_reset(bcm4377);
 		if (ret)
@@ -1898,10 +1911,12 @@ static int bcm4377_hci_open(struct hci_dev *hdev)
 		bcm4377->cal_loaded = false;
 	} else if (bcm4377->hci_quiesced) {
 		if (!bcm4377_mmio_ready(bcm4377->pdev)) {
+			WRITE_ONCE(bcm4377->unquiesce_pending, false);
 			bcm4377->hci_quiesced = false;
 			bcm4377->needs_reset = true;
 			return -ENODEV;
 		}
+		WRITE_ONCE(bcm4377->unquiesce_pending, true);
 		iowrite32(BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE,
 			  bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
 		ioread32(bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
@@ -1909,6 +1924,7 @@ static int bcm4377_hci_open(struct hci_dev *hdev)
 	}
 
 	ret = bcm4377_hci_open_rings(bcm4377);
+	WRITE_ONCE(bcm4377->unquiesce_pending, false);
 	if (ret && !bcm4377->needs_reset) {
 		dev_warn(&bcm4377->pdev->dev,
 			 "creating rings failed (%d); attempting hardware reset recovery\n",
@@ -1986,9 +2002,11 @@ static int bcm4377_hci_close(struct hci_dev *hdev)
 		bcm4377->sco_ack_ring.enabled = false;
 		bcm4377->hci_acl_event_ring.enabled = false;
 		bcm4377->hci_acl_ack_ring.enabled = false;
+		WRITE_ONCE(bcm4377->unquiesce_pending, false);
 		bcm4377->hci_quiesced = false;
 	} else if (!bcm4377->hci_quiesced && !bcm4377->quiesced &&
 		   bcm4377_mmio_ready(bcm4377->pdev)) {
+		WRITE_ONCE(bcm4377->unquiesce_pending, false);
 		iowrite32(BCM4377_BAR0_SLEEP_CONTROL_QUIESCE,
 			  bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
 		ioread32(bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
@@ -2986,6 +3004,25 @@ static void bcm4377_hci_free_dev(void *data)
 	hci_free_dev(data);
 }
 
+/*
+ * Remote wakeup keeps the controller running in D0 and wakes the host with an
+ * in-band PCIe MSI. That works only while the PCIe link stays up in
+ * suspend-to-idle; firmware-driven sleep (S2R) and hibernation power down the
+ * link, so quiesce the controller cleanly instead of failing enable_irq_wake()
+ * with -EOPNOTSUPP and aborting system sleep.
+ */
+static bool bcm4377_may_wakeup(struct device *dev)
+{
+	return device_may_wakeup(dev) && !pm_suspend_via_firmware() &&
+	       pm_suspend_target_state == PM_SUSPEND_TO_IDLE;
+}
+
+/*
+ * The HCI core asks from its PM_SUSPEND_PREPARE notifier, before
+ * pm_suspend_target_state is set, so this can't tell s2idle from deep sleep.
+ * Programming the event filter before a deep sleep is harmless: only
+ * __bcm4377_suspend() arms the wake IRQ, and it checks the target state.
+ */
 static bool bcm4377_hci_wakeup(struct hci_dev *hdev)
 {
 	struct bcm4377_data *bcm4377 = hci_get_drvdata(hdev);
@@ -3022,7 +3059,7 @@ static void bcm4377_reset_work(struct work_struct *work)
 	 */
 	ret = device_reprobe(&rw->pdev->dev);
 	if (ret == -EPROBE_DEFER)
-		dev_info(&rw->pdev->dev, "reprobe after command timeout deferred\n");
+		dev_info(&rw->pdev->dev, "reprobe deferred until the resume completes\n");
 	else if (ret)
 		dev_err(&rw->pdev->dev, "reprobe after command timeout failed: %d\n", ret);
 
@@ -3037,7 +3074,7 @@ static void bcm4377_reset_work(struct work_struct *work)
  * same way, by rebinding the driver.
  */
 static void bcm4377_queue_rebind(struct bcm4377_data *bcm4377,
-				 const char *why)
+				 const char *why, bool failure)
 {
 	struct hci_dev *hdev = bcm4377->hdev;
 	struct bcm4377_reset_work *rw;
@@ -3057,7 +3094,11 @@ static void bcm4377_queue_rebind(struct bcm4377_data *bcm4377,
 	if (!rw)
 		return;
 
-	bt_dev_err(hdev, "%s, rebinding the driver", why);
+	/* A restore from hibernation is no error: it always starts the controller over. */
+	if (failure)
+		bt_dev_err(hdev, "%s, rebinding the driver", why);
+	else
+		bt_dev_info(hdev, "%s, rebinding the driver", why);
 	rw->pdev = pci_dev_get(bcm4377->pdev);
 	queue_work(bcm4377_reset_wq, &rw->work);
 }
@@ -3084,7 +3125,7 @@ static void bcm4377_hci_reset(struct hci_dev *hdev)
 		bt_dev_warn(hdev, "command timed out while the firmware boots after the sleep; not rebinding");
 		return;
 	}
-	bcm4377_queue_rebind(bcm4377, "controller not responding");
+	bcm4377_queue_rebind(bcm4377, "controller not responding", true);
 }
 
 /*
@@ -3116,7 +3157,7 @@ static void bcm4377_reset_done(struct pci_dev *pdev)
 	irq = pci_irq_vector(pdev, 0);
 	if (irq > 0)
 		enable_irq(irq);
-	bcm4377_queue_rebind(bcm4377, "function reset");
+	bcm4377_queue_rebind(bcm4377, "function reset", true);
 }
 
 static const struct pci_error_handlers bcm4377_err_handler = {
@@ -3411,7 +3452,7 @@ static int bcm4377_recover_power_lost(struct bcm4377_data *bcm4377, bool pci_loc
 		bt_dev_err(hdev, "firmware not back after the sleep: %d", ret);
 		/* A timeout during this boot did not rebind (bcm4377_hci_reset()). */
 		if (!pci_locked)
-			bcm4377_queue_rebind(bcm4377, "firmware not back after the sleep");
+			bcm4377_queue_rebind(bcm4377, "firmware not back after the sleep", true);
 		return ret;
 	}
 	bt_dev_info(hdev, "firmware booted again after the sleep");
@@ -3429,7 +3470,7 @@ static void bcm4377_power_lost_work(struct work_struct *work)
 	bcm4377_recover_power_lost(bcm4377, false);
 }
 
-static int bcm4377_suspend(struct device *dev)
+static int __bcm4377_suspend(struct device *dev, bool wake)
 {
 	struct pci_dev *pdev = to_pci_dev(dev);
 	struct bcm4377_data *bcm4377 = pci_get_drvdata(pdev);
@@ -3477,7 +3518,7 @@ static int bcm4377_suspend(struct device *dev)
 		return ret;
 	}
 
-	if (device_may_wakeup(dev)) {
+	if (wake && bcm4377_may_wakeup(dev)) {
 		ret = enable_irq_wake(pdev->irq);
 		if (ret) {
 			int resume_ret;
@@ -3505,6 +3546,7 @@ static int bcm4377_suspend(struct device *dev)
 
 	hci_req_sync_lock(bcm4377->hdev);
 	if (bcm4377_mmio_ready(pdev)) {
+		WRITE_ONCE(bcm4377->unquiesce_pending, false);
 		iowrite32(BCM4377_BAR0_SLEEP_CONTROL_QUIESCE,
 			  bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
 		/* Flush the posted write before the system goes to sleep. */
@@ -3517,6 +3559,52 @@ static int bcm4377_suspend(struct device *dev)
 	if (ret)
 		bcm4377_resume(dev);
 	return ret;
+}
+
+static int bcm4377_suspend(struct device *dev)
+{
+	return __bcm4377_suspend(dev, true);
+}
+
+/*
+ * Hibernation: nothing wakes the system from an image freeze, and a
+ * controller left running for a wakeup keeps writing to host memory while
+ * the image is created or, in the kernel that loads one, while the image is
+ * restored over that memory. Quiesce the firmware without a wake source.
+ */
+static int bcm4377_freeze(struct device *dev)
+{
+	return __bcm4377_suspend(dev, false);
+}
+
+/*
+ * Restore from hibernation. The rings in the image date from its freeze,
+ * but the controller went on: it ran on through the image write
+ * (test_resume), or the kernel that loaded the image set it up again. The
+ * resume commands would only time out; rebind, and probe sets it up from
+ * scratch, as after a power loss.
+ */
+static int bcm4377_restore(struct device *dev)
+{
+	struct bcm4377_data *bcm4377 = pci_get_drvdata(to_pci_dev(dev));
+	int ret;
+
+	ret = apple_radio_sleep_endpoint_resume(dev);
+	if (ret)
+		return ret;
+
+	if (bcm4377->wake_armed) {
+		disable_irq_wake(bcm4377->pdev->irq);
+		bcm4377->wake_armed = false;
+	}
+	bcm4377->dark_held = false;
+	bcm4377->quiesced = false;
+	bcm4377->resume_powered = false;
+	/* The firmware's rings are not the image's: reset at the close. */
+	bcm4377->needs_reset = true;
+	WRITE_ONCE(bcm4377->setup_retry_blocked, false);
+	bcm4377_queue_rebind(bcm4377, "restored from hibernation", false);
+	return 0;
 }
 
 static bool bcm4377_mmio_ready(struct pci_dev *pdev)
@@ -3625,13 +3713,14 @@ static int bcm4377_resume_power_lost(struct device *dev,
 	bcm4377->dark_held = false;
 	bcm4377->quiesced = false;
 	bcm4377->hci_quiesced = false;
+	WRITE_ONCE(bcm4377->unquiesce_pending, false);
 	bcm4377->resume_powered = false;
 	bcm4377->needs_reset = true;
 	bcm4377->rom_ready = false;
 	ret = bcm4377_prepare_sleep_boot(bcm4377);
 	if (ret) {
 		dev_err(dev, "cannot prepare Bluetooth boot ROM after sleep: %d\n", ret);
-		bcm4377_queue_rebind(bcm4377, "post-sleep boot ROM unavailable");
+		bcm4377_queue_rebind(bcm4377, "post-sleep boot ROM unavailable", true);
 		return ret;
 	}
 	bcm4377->rom_ready = true;
@@ -3676,6 +3765,7 @@ static int bcm4377_resume(struct device *dev)
 				bcm4377->dark_held = true;
 				bcm4377->quiesced = false;
 				bcm4377->hci_quiesced = false;
+				WRITE_ONCE(bcm4377->unquiesce_pending, false);
 				bcm4377->resume_powered = false;
 				bcm4377->needs_reset = true;
 				bcm4377->rom_ready = false;
@@ -3704,6 +3794,7 @@ static int bcm4377_resume(struct device *dev)
 		if (ret) {
 			bcm4377->quiesced = false;
 			bcm4377->hci_quiesced = false;
+			WRITE_ONCE(bcm4377->unquiesce_pending, false);
 			bcm4377->resume_powered = false;
 			dev_err(dev, "cannot check Bluetooth boot ROM after sleep: %d\n", ret);
 			apple_radio_sleep_endpoint_resumed(dev, ret);
@@ -3712,6 +3803,7 @@ static int bcm4377_resume(struct device *dev)
 		if (ready) {
 			bcm4377->quiesced = false;
 			bcm4377->hci_quiesced = false;
+			WRITE_ONCE(bcm4377->unquiesce_pending, false);
 			bcm4377->resume_powered = false;
 			bcm4377->needs_reset = true;
 			bcm4377->rom_ready = true;
@@ -3725,6 +3817,7 @@ static int bcm4377_resume(struct device *dev)
 	if (!bcm4377_mmio_ready(pdev)) {
 		bcm4377->quiesced = false;
 		bcm4377->hci_quiesced = false;
+		WRITE_ONCE(bcm4377->unquiesce_pending, false);
 		bcm4377->resume_powered = false;
 		dev_err(dev,
 			"PCIe device absent or MMIO disabled on resume, skipping BAR0 access\n");
@@ -3735,6 +3828,7 @@ static int bcm4377_resume(struct device *dev)
 	hci_req_sync_lock(bcm4377->hdev);
 	if (bcm4377->quiesced) {
 		if (!bcm4377->hci_quiesced) {
+			WRITE_ONCE(bcm4377->unquiesce_pending, true);
 			iowrite32(BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE,
 				  bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
 			/* The firmware must see UNQUIESCE before the resume commands. */
@@ -3754,6 +3848,10 @@ static int bcm4377_resume(struct device *dev)
 	bcm4377->resume_powered = false;
 
 	ret = hci_resume_dev(bcm4377->hdev);
+	if (READ_ONCE(bcm4377->unquiesce_pending)) {
+		usleep_range(1000, 2000);
+		WRITE_ONCE(bcm4377->unquiesce_pending, false);
+	}
 	apple_radio_sleep_endpoint_resumed(dev, ret);
 	if (!apple_radio_sleep_owned(dev)) {
 		WRITE_ONCE(bcm4377->setup_retry_blocked, false);
@@ -3845,7 +3943,12 @@ static void bcm4377_complete(struct device *dev)
 }
 
 static const struct dev_pm_ops bcm4377_ops = {
-	SYSTEM_SLEEP_PM_OPS(bcm4377_suspend, bcm4377_resume)
+	.suspend = pm_sleep_ptr(bcm4377_suspend),
+	.resume = pm_sleep_ptr(bcm4377_resume),
+	.freeze = pm_sleep_ptr(bcm4377_freeze),
+	.thaw = pm_sleep_ptr(bcm4377_resume),
+	.poweroff = pm_sleep_ptr(bcm4377_freeze),
+	.restore = pm_sleep_ptr(bcm4377_restore),
 	.complete = pm_sleep_ptr(bcm4377_complete),
 	.resume_noirq = bcm4377_resume_noirq,
 };

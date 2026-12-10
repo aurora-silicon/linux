@@ -5,7 +5,10 @@
 #include <linux/math.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/soc/apple/capture-privacy.h>
+#include <linux/soc/apple/display.h>
 #include <linux/string.h>
+#include <linux/sysfs.h>
 #include <linux/unaligned.h>
 
 #include <media/media-device.h>
@@ -555,6 +558,17 @@ static void isp_vb2_buf_queue(struct vb2_buffer *vb)
 	}
 }
 
+static void apple_isp_capture_notify(struct apple_isp *isp)
+{
+	sysfs_notify(&isp->dev->kobj, NULL, "capture_active");
+	if (!isp->capture_indicator_required)
+		return;
+	if (video_is_registered(&isp->vdev))
+		sysfs_notify(&isp->vdev.dev.kobj, NULL, "capture_privacy_indicator");
+	if (video_is_registered(&isp->desk_vdev))
+		sysfs_notify(&isp->desk_vdev.dev.kobj, NULL, "capture_privacy_indicator");
+}
+
 static int apple_isp_start_streaming(struct apple_isp *isp)
 {
 	unsigned long flags;
@@ -615,6 +629,7 @@ static int apple_isp_start_streaming(struct apple_isp *isp)
 	}
 
 	isp_ane_stream_started(isp);
+	apple_isp_capture_notify(isp);
 	return 0;
 
 stop_camera:
@@ -630,6 +645,7 @@ static void apple_isp_stop_streaming(struct apple_isp *isp)
 
 	apple_isp_stop_capture(isp);
 	apple_isp_stop_camera(isp);
+	apple_isp_capture_notify(isp);
 }
 
 static int isp_vb2_start_streaming(struct vb2_queue *q, unsigned int count)
@@ -1263,9 +1279,21 @@ static const struct v4l2_ioctl_ops isp_v4l2_ioctl_ops = {
 	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
 };
 
+static int isp_v4l2_open(struct file *file)
+{
+	struct apple_isp *isp = video_drvdata(file);
+	int ret;
+
+	ret = v4l2_fh_open(file);
+	if (!ret && apple_isp_indicator_unsupported(isp))
+		dev_warn(isp->dev, "privacy indicator unavailable on this display path\n");
+
+	return ret;
+}
+
 static const struct v4l2_file_operations isp_v4l2_fops = {
 	.owner = THIS_MODULE,
-	.open = v4l2_fh_open,
+	.open = isp_v4l2_open,
 	.release = vb2_fop_release,
 	.read = vb2_fop_read,
 	.poll = vb2_fop_poll,
@@ -1410,6 +1438,48 @@ static void isp_init_exposure_ctrls(struct apple_isp *isp)
 					V4L2_CTRL_FLAG_VOLATILE;
 }
 
+/*
+ * Present on the capture nodes of a camera that the board gates on the
+ * display's indicator. During capture, "kernel" requires confirmed coverage
+ * on the built-in panel. See
+ * Documentation/ABI/testing/sysfs-capture-privacy-indicator.
+ */
+static ssize_t capture_privacy_indicator_show(struct device *dev,
+					      struct device_attribute *attr, char *buf)
+{
+	struct apple_isp *isp = video_get_drvdata(to_video_device(dev));
+
+	if (apple_capture_privacy_bypassed() || apple_isp_indicator_unsupported(isp))
+		return sysfs_emit(buf, "none\n");
+
+	if (test_bit(ISP_STATE_STREAMING, &isp->state) &&
+	    !apple_dcp_capture_indicator_visible(READ_ONCE(isp->dcp), APPLE_DCP_CAPTURE_CAMERA))
+		return sysfs_emit(buf, "none\n");
+
+	return sysfs_emit(buf, "kernel\n");
+}
+static DEVICE_ATTR_RO(capture_privacy_indicator);
+
+static struct attribute *apple_isp_owner_attrs[] = {
+	&dev_attr_capture_privacy_indicator.attr,
+	NULL
+};
+
+static const struct attribute_group apple_isp_owner_group = {
+	.attrs = apple_isp_owner_attrs,
+};
+
+static const struct attribute_group *apple_isp_owner_groups[] = {
+	&apple_isp_owner_group,
+	NULL
+};
+
+static bool apple_isp_indicator_owned(struct apple_isp *isp)
+{
+	return isp->capture_indicator_required &&
+	       apple_dcp_capture_owned_of(isp->dev->of_node, "apple,camera-indicator");
+}
+
 int apple_isp_setup_video(struct apple_isp *isp)
 {
 	struct video_device *vdev = &isp->vdev;
@@ -1541,6 +1611,8 @@ int apple_isp_setup_video(struct apple_isp *isp)
 	vdev->lock = &isp->video_lock;
 	strscpy(vdev->name, APPLE_ISP_DEVICE_NAME, sizeof(vdev->name));
 	video_set_drvdata(vdev, isp);
+	if (apple_isp_indicator_owned(isp))
+		vdev->dev.groups = apple_isp_owner_groups;
 
 	err = video_register_device(vdev, VFL_TYPE_VIDEO, 0);
 	if (err) {
@@ -1567,6 +1639,8 @@ int apple_isp_setup_video(struct apple_isp *isp)
 		strscpy(desk_vdev->name, APPLE_ISP_DESK_CARD_NAME,
 			sizeof(desk_vdev->name));
 		video_set_drvdata(desk_vdev, isp);
+		if (apple_isp_indicator_owned(isp))
+			desk_vdev->dev.groups = apple_isp_owner_groups;
 
 		err = video_register_device(desk_vdev, VFL_TYPE_VIDEO, -1);
 		if (err) {

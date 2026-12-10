@@ -765,7 +765,7 @@ def bounce(root):
          ' struct { bool connected, closed, tile_hint; void *service, *atcphy; int linkcfg_completion; u32 tunnel_drive_count, link_rate, pending_link_rate; } dptxport[1];\n'
          ' void *phy, *dev, *active_typec_route;\n'
          ' int dptx_die, dptx_phy, dptx_dfp_port, connector_type;\n'
-         ' bool external, external_link_ready, crashed, rtkit_adopted;\n'
+         ' bool external, external_link_ready, crashed, rtkit_adopted, clamshell;\n'
          ' bool typec_work_enabled, ext_idle_paused;' + ('' if '\n int fw_compat;' in unit else ' int fw_compat;') +
          ' struct { bool fw_14_7_endpoints; } hw;\n'
          ' struct { bool active; } split;\n'
@@ -988,6 +988,7 @@ def poweroff_replug(root):
     """An old disconnect's CRTC-off must not release a replacement link."""
     poweroff = apple_function(root, 'dcp_poweroff')
     assert poweroff, 'dcp_poweroff'
+    crtc_poweroff = apple_function(root, 'dcp_crtc_poweroff') or ''
     keep_dptx = apple_function(root, 'dcp_typec_keep_dptx_on_dpms') or ''
     panel_predicate = apple_function(root, 'dcp_h17g_panel') or ''
     claim = apple_function(root, 'dcp_typec_claim')
@@ -1033,7 +1034,7 @@ struct apple_dcp {
  struct apple_connector *connector;
  struct { bool active; } split;
  bool external_h17p, external_stop_deferred, soft_dpms, typec_output, usb4_output;
- bool typec_cable_connected, typec_crtc_off, external_native, t6040_relinking;
+ bool typec_cable_connected, typec_crtc_off, external_native, ext_relinking;
  bool t6041_dpms, dpms_stop_ok;
  /* The fixed-HDMI standby hold; these Type-C cases never take it. */
  bool hdmi_off_ready, hdmi_crtc_off;
@@ -1053,6 +1054,10 @@ static void dcp_external_crtc_released(struct apple_dcp *d) { (void)d; }
 /* No HDCP channel here, as dcp-hdcp-drv.h is without CONFIG_DRM_APPLE_HDCP. */
 static void dcp_hdcp_quiesce(struct apple_dcp *d) { (void)d; }
 static bool dcp_uses_soft_dpms(struct apple_dcp *d) { return d->soft_dpms; }
+/* The lid-closed hand-over has its own test on hardware; no panel pipe with a Type-C route here. */
+static void dcp_clamshell_crtc(struct apple_dcp *d, bool on) { (void)d; (void)on; }
+/* No resume from disk in this control. */
+static bool dcp_hib_gated(const struct apple_dcp *d) { (void)d; return false; }
 static bool dcp_t6041_dpms_capable(struct apple_dcp *d) { return d->t6041_dpms; }
 /* The T8140 display power cycle has its own test on hardware; here it only has to be reached. */
 static void iomfb_v27_idle_cache_cancel(struct apple_dcp *d) { (void)d; }
@@ -1078,7 +1083,9 @@ static void dcp_external_retry(struct apple_dcp *d, const char *why, int error, 
 { (void)d; (void)why; (void)error; (void)delay; retries++; }
 static bool gpiod_get_value_cansleep(void *gpio) { (void)gpio; return false; }
 static void disconnected_hpd_event(struct apple_connector *connector) { (void)connector; }
-''' + panel_predicate + '\n' + keep_dptx + '\n' + poweroff + r'''
+/* The T8142 external-display hold is tested on hardware; here it only has to be reached. */
+static void dcp_ext_release(struct apple_dcp *d) { (void)d; }
+''' + panel_predicate + '\n' + keep_dptx + '\n' + crtc_poweroff + '\n' + poweroff + r'''
 static struct apple_dcp dcp;
 static struct apple_connector connector;
 static struct platform_device pdev = { .data = &dcp };
@@ -1363,7 +1370,8 @@ def teardown(root):
     decls.append(block(files['state'], files['state'].index('enum dwc3_apple_state {')) + ';')
     # The glue's PM sleep epoch, for its syscore helper, role switch and the model struct.
     phase = 'enum dwc3_apple_sleep_phase {'
-    decls.append(block(files['apple'], files['apple'].index(phase)) + ';' if phase in files['apple']
+    phase_src = files['state'] if phase in files['state'] else files['apple']
+    decls.append(block(phase_src, phase_src.index(phase)) + ';' if phase in phase_src
                  else 'enum dwc3_apple_sleep_phase { DWC3_APPLE_SLEEP_IDLE, DWC3_APPLE_SLEEP_PREPARING };')
     role = 'static inline enum dwc3_apple_state dwc3_apple_state_for_role('
     if role in files['state']:
@@ -1792,7 +1800,7 @@ struct work_struct { int unused; };
 struct apple_dcp {
     bool external_prepared, quiescing, crashed, external_native, ext_dead;
     enum dcp_firmware_version fw_compat;
-    struct { int iomfb_method_profile; } hw;
+    struct { int iomfb_method_profile; unsigned int ready_timeout_ms; } hw;
     struct work_struct external_audio_work;
 };
 /* This readiness fixture has no AV owner or native audio initializer. */
@@ -2116,13 +2124,13 @@ enum dcp_firmware_version { DCP_FIRMWARE_UNKNOWN, DCP_FIRMWARE_V_12_3, DCP_FIRMW
     DCP_FIRMWARE_V_14_7, DCP_FIRMWARE_V_14_7_TEMPLATE, DCP_FIRMWARE_V_26_6,
     DCP_FIRMWARE_V_26_6_DESKTOP, DCP_FIRMWARE_V_27_0 };
 struct apple_dcp {
-    bool crashed, external, external_native, quiescing, main_display, panel, iomfb_template_pq, vrr_enabled;
+    bool crashed, external, external_native, quiescing, main_display, panel, iomfb_template_pq;
+    bool vrr_enabled, vrr_failed;
     int peer_check; /* what the firmware 27 paired-timing check answers */
     unsigned int nr_typec_routes;
     enum dcp_firmware_version fw_compat;
     struct { int iomfb_method_profile; } hw;
     struct { bool valid; } mode_state;
-    struct { bool vrr_failed; } *desktop;
     struct apple_connector *connector;
     void *dev;
 };
@@ -2154,19 +2162,18 @@ static int __attribute__((unused)) iomfb_v26_6_atomic_check(struct apple_dcp *d,
 static int dcp_crtc_check_hdr(struct apple_dcp *d, struct drm_crtc *c,
     struct drm_atomic_commit *s)
 { (void)d; (void)c; (void)s; return 0; }
-/* The panel of a desktop 26.6 machine takes VRR_ENABLED live. */
-static bool dcp_vrr_live(struct apple_dcp *d)
-{ return d->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP && d->main_display; }
 static bool iomfb_is_m4(struct apple_dcp *d) { (void)d; return false; }
 static bool __attribute__((unused)) dcp_notch_mode_known(struct apple_dcp *d,
     const struct drm_display_mode *m) { (void)d; (void)m; assert(false); return false; }
 static bool dcp_has_panel(struct apple_dcp *d) { return d->panel; }
-/* The firmware 27 paired-timing check (dcp-peer-runtime-v27.inc) runs on firmware 27 only. */
+/* The panels that take VRR_ENABLED live, as production decides. */
+VRR_LIVE_HELPERS/* The firmware 27 paired-timing check (dcp-peer-runtime-v27.inc) runs on firmware 27 only. */
 static unsigned int peer_checks;
 static int dcp_peer_check_v27(struct apple_dcp *d, struct drm_atomic_commit *s,
     struct drm_crtc_state *c)
 { (void)s; (void)c; assert(d->fw_compat == DCP_FIRMWARE_V_27_0); peer_checks++; return d->peer_check; }
 static int iomfb_m4_error(struct apple_dcp *d) { (void)d; assert(false); return -ENODEV; }
+static bool iomfb_m4_has_ctm(struct apple_dcp *d) { (void)d; assert(false); return false; }
 static int iomfb_m4_get_mode(struct apple_dcp *d,struct drm_display_mode *m)
 { (void)d; (void)m; assert(false); return -ENODEV; }
 static unsigned drm_plane_mask(void *p) { (void)p; assert(false); return 0; }
@@ -2185,6 +2192,8 @@ static int __attribute__((unused)) dcp_typec_follow_check(struct apple_dcp *d, s
     struct drm_atomic_commit *s, const struct drm_display_mode *m)
 { (void)d; (void)c; (void)s; (void)m; assert(!"route-follow without Type-C routes"); return -EINVAL; }
 """ + apple_function(root, 'dcp_typec_follows_crtc')
+    prefix = prefix.replace('VRR_LIVE_HELPERS', internal_inline(root, 'dcp_fw_vrr_live') +
+                            internal_inline(root, 'dcp_vrr_live'), 1)
     suffix = r"""
 int main(void)
 {
@@ -2243,6 +2252,7 @@ FW27_VRR    dcp.crashed = true;
     for (unsigned int old_vrr = 0; old_vrr < 3; old_vrr++)
     for (unsigned int vrr = 0; vrr < 2; vrr++) {
         dcp.main_display = panel;
+        dcp.panel = panel;
         state.crtc.enable = enable;
         state.crtc.vrr_enabled = vrr;
         state.crtc.mode_changed = false;
@@ -2260,24 +2270,55 @@ FW27_VRR    dcp.crashed = true;
     /* Adopted desktop 26.6 panel boot mode starts fixed (!dcp.vrr_enabled):
      * enabling VRR_ENABLED triggers one modeset to arm adaptive sync unless vrr_failed. */
     {
-        __typeof__(*dcp.desktop) ds = { .vrr_failed = false };
-        dcp.desktop = &ds;
         dcp.main_display = true;
+        dcp.panel = true;
         dcp.vrr_enabled = false;
+        dcp.vrr_failed = false;
         state.crtc.enable = true;
         state.no_old_crtc = false;
         state.old_crtc.vrr_enabled = false;
         state.crtc.vrr_enabled = true;
         state.crtc.mode_changed = false;
         assert(dcp_crtc_atomic_check(&crtc, &state) == 0 && state.crtc.mode_changed);
-        ds.vrr_failed = true;
+        dcp.vrr_failed = true;
         state.crtc.mode_changed = false;
         assert(dcp_crtc_atomic_check(&crtc, &state) == 0 && !state.crtc.mode_changed);
-        dcp.desktop = NULL;
         cases += 2;
     }
+    /* The firmware 13.5 panel takes VRR_ENABLED live as well, and sets the
+     * mode of every enable: a VRR_ENABLED change alone is never a mode set
+     * there, armed or not (GDM enables VRR in its mode set, then Niri turns
+     * it off in a page flip that does not allow one).  Its externals still
+     * apply VRR_ENABLED with a mode set. */
+    dcp.fw_compat = DCP_FIRMWARE_V_13_5;
+    for (unsigned int panel = 0; panel < 2; panel++)
+    for (unsigned int armed = 0; armed < 2; armed++)
+    for (unsigned int failed = 0; failed < 2; failed++)
+    for (unsigned int enable = 0; enable < 2; enable++)
+    for (unsigned int old_vrr = 0; old_vrr < 3; old_vrr++)
+    for (unsigned int vrr = 0; vrr < 2; vrr++) {
+        dcp.main_display = panel;
+        dcp.panel = panel;
+        dcp.vrr_enabled = armed;
+        dcp.vrr_failed = failed;
+        state.crtc.enable = enable;
+        state.crtc.vrr_enabled = vrr;
+        state.crtc.mode_changed = false;
+        state.no_old_crtc = old_vrr == 2;
+        state.old_crtc.vrr_enabled = old_vrr == 1;
+        assert(dcp_crtc_atomic_check(&crtc, &state) == 0);
+        bool expected = !panel && enable && old_vrr != 2 && (old_vrr == 1) != vrr;
+        if (state.crtc.mode_changed != expected) {
+            fprintf(stderr, "13.5 panel=%u armed=%u failed=%u enable=%u old_vrr=%u vrr=%u: mode_changed=%d expected %d\n",
+                    panel, armed, failed, enable, old_vrr, vrr, state.crtc.mode_changed, expected);
+            return 1;
+        }
+        cases++;
+    }
     dcp.main_display = false;
+    dcp.panel = false;
     dcp.vrr_enabled = false;
+    dcp.vrr_failed = false;
     dcp.iomfb_template_pq = false;
     dcp.fw_compat = DCP_FIRMWARE_UNKNOWN;
 """
@@ -2447,7 +2488,12 @@ enum dcp_context_id { DCP_CONTEXT_CB = 0, DCP_CONTEXT_ASYNC = 3 };
 struct device_node { bool external; };
 struct device { struct device_node *of_node; };
 struct dcp_packet_header { char tag[4]; u32 in_len, out_len; };
-struct dcp_channel { unsigned depth; void *output[8]; unsigned end[8]; };
+struct dcp_channel { unsigned depth; void *output[8]; unsigned end[8]; u8 *cb_shadow; void *cb_reply[8]; u32 cb_reply_len[8]; bool command[8]; };
+#define DCP_CB_AREA 0x8000
+#define DCP_CB_TAIL 0x2000
+/* The private callback copy: the window plus its slack. */
+static struct dcp_channel *dcp_shadowed(struct dcp_channel *ch)
+{ static u8 buf[2 * DCP_CB_AREA]; if (!ch->cb_shadow) ch->cb_shadow = buf; return ch; }
 struct apple_dcp {
     struct { int iomfb_method_profile; } hw;
     struct device *dev;
@@ -2462,7 +2508,7 @@ struct apple_dcp {
 static bool machine;
 static unsigned acks, case_tag;
 static struct dcp_channel *dcp_get_channel(struct apple_dcp *d, enum dcp_context_id c)
-{ (void)c; return &d->channel; }
+{ (void)c; return dcp_shadowed(&d->channel); }
 static int dcp_parse_tag(char *p) { (void)p; return case_tag; }
 /* Neither the board nor the node decides the D134 reply any more. */
 static __attribute__((unused)) bool of_machine_is_compatible(const char *n)
@@ -2478,8 +2524,14 @@ static bool iomfb_uses_queue(struct apple_dcp *d) { (void)d; return false; }
 static bool test_and_set_bit(int t, unsigned long *b) { (void)t; (void)b; return false; }
 static void complete(int *p) { *p = 1; }
 static u8 dcp_push_depth(unsigned *d) { return (*d)++; }
+/* As dcp_ack(): pop the callback frame and write its reply back once. */
 static void dcp_ack(struct apple_dcp *d, enum dcp_context_id c)
-{ (void)c; acks++; d->channel.depth--; }
+{
+    struct dcp_channel *ch = &d->channel; unsigned k;
+    (void)c; acks++; k = --ch->depth;
+    if (ch->cb_reply[k]) memcpy(ch->cb_reply[k], ch->output[k], ch->cb_reply_len[k]);
+    ch->cb_reply[k] = 0;
+}
 """
     suffix = r"""
 int main(void)

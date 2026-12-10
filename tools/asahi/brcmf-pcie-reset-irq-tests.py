@@ -44,6 +44,8 @@ typedef uint32_t u32;
 
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define WRITE_ONCE(x, v) ((x) = (v))
+#define smp_store_release(p, v) (*(p) = (v))
+#define wake_up_all(w) ((void)(w))
 #define brcmf_dbg(...) ((void)0)
 #define brcmf_err(...) ((void)0)
 #define pci_err(...) ((void)0)
@@ -71,11 +73,14 @@ typedef uint32_t u32;
 #define CC_WD_ENABLE_MASK 0x70000000U
 #define CC_WD_COUNTER_MASK 0x0fffffffU
 #define PCIE_LINK_STATE_L1 1
+#define BRCMF_PCIE_L1_HOLD_UNASSOC 2
+#define BRCMF_PCIE_L1_HOLD_ALL 3
 
 enum brcmf_bus_state { BRCMF_BUS_DOWN, BRCMF_BUS_UP };
 enum brcmf_pcie_state { BRCMFMAC_PCIE_STATE_DOWN, BRCMFMAC_PCIE_STATE_UP };
 
 struct mutex { int held; };
+struct work_struct { int dummy; };
 struct device { void *drvdata; };
 struct pci_dev {
 	struct device dev;
@@ -96,9 +101,13 @@ struct brcmf_pciedev_info {
 	bool wakeup_created;
 	bool wakeup_capable;
 	bool wowl_irq;
+	bool wowl_deep_hot;
 	bool reset_wanted;
 	bool setup_complete;
-	bool s2idle_l1_suppressed;
+	bool setup_failed;
+	int setup_wait;
+	struct work_struct l1_hold_work;
+	bool link_active;
 	void *clm_fw;
 	void *txcap_fw;
 	void *settings;
@@ -165,7 +174,8 @@ static void device_wakeup_disable(struct device *d) { (void)d; }
 static void device_set_wakeup_capable(struct device *d, bool c) { (void)d; (void)c; }
 static void brcmf_bus_change_state(struct brcmf_bus *b, enum brcmf_bus_state s) { (void)b; (void)s; }
 static void brcmf_bus_cancel_reset_work(struct brcmf_bus *b) { (void)b; reset_work_cancelled = true; }
-static void pcie_aspm_sleep_restore(struct pci_dev *p, int s) { (void)p; (void)s; }
+static bool cancel_work_sync(struct work_struct *w) { (void)w; return false; }
+static int brcmf_pcie_l1_hold_update(struct brcmf_pciedev_info *d, unsigned int m, bool h) { (void)d; (void)m; (void)h; return 0; }
 static void brcmf_pcie_release_scratchbuffers(struct brcmf_pciedev_info *d) { (void)d; }
 static void brcmf_pcie_release_ringbuffers(struct brcmf_pciedev_info *d) { (void)d; }
 static void brcmf_pcie_release_resource(struct brcmf_pciedev_info *d) { (void)d; }

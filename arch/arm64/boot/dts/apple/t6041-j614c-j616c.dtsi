@@ -52,6 +52,7 @@
 		chain@0 {
 			reg = <0>;
 			label = "ext3";
+			apple,dcp = <&dcpext3>;
 			apple,pwrgate-aux;
 			apple,gapf-offset = <0x740>;
 			apple,pwrgate-offsets = <0xfb4 0xfd8>;
@@ -64,6 +65,7 @@
 		chain@1 {
 			reg = <1>;
 			label = "ext2";
+			apple,dcp = <&dcpext2>;
 			apple,pwrgate-aux;
 			apple,gapf-offset = <0xd80>;
 			apple,pwrgate-offsets = <0xb34 0xb58>;
@@ -76,6 +78,7 @@
 		chain@2 {
 			reg = <2>;
 			label = "ext1";
+			apple,dcp = <&dcpext1>;
 			apple,pwrgate-aux;
 			apple,gapf-offset = <0xd00>;
 			apple,pwrgate-offsets = <0x6b4 0x6d8>;
@@ -88,6 +91,7 @@
 		chain@3 {
 			reg = <3>;
 			label = "ext0";
+			apple,dcp = <&dcpext0>;
 			apple,pwrgate-aux;
 			apple,gapf-offset = <0x840>;
 			apple,pwrgate-offsets = <0x234 0x258>;
@@ -135,16 +139,6 @@
 	memory@0 {
 		device_type = "memory";
 		reg = <0 0 0 0>;
-	};
-
-	serial0: serial@429200000 {
-		compatible = "apple,s5l-uart";
-		reg = <0x4 0x29200000 0x0 0x1000>;
-		reg-io-width = <4>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 1559 IRQ_TYPE_LEVEL_HIGH>;
-		clocks = <&clkref>, <&clkref>;
-		clock-names = "uart", "clk_uart_baud0";
 	};
 
 	clk_disp0: clock-disp0 {
@@ -1737,6 +1731,83 @@
 		power-domains = <&ps_apcie_sys_gp>;
 	};
 
+	/* ADT /arm-io/apcie0-piodma. */
+	apcie0_piodma: dma@410030000 {
+		compatible = "apple,t6041-pcie-piodma", "apple,pcie-piodma";
+		reg = <0x4 0x10030000 0x0 0x4000>,
+		      <0x4 0x10034000 0x0 0x4000>,
+		      <0x4 0x10038000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1725 IRQ_TYPE_LEVEL_HIGH>;
+		iommus = <&pcie_dart 17>;
+		status = "okay";
+	};
+
+	/* ADT /arm-io/apcie1-piodma. */
+	apcie1_piodma: dma@411030000 {
+		compatible = "apple,t6041-pcie-piodma", "apple,pcie-piodma";
+		reg = <0x4 0x11030000 0x0 0x4000>,
+		      <0x4 0x11034000 0x0 0x4000>,
+		      <0x4 0x11038000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1734 IRQ_TYPE_LEVEL_HIGH>;
+		iommus = <&apcie1_dart 17>;
+		status = "okay";
+	};
+
+	/*
+	 * ADT /arm-io/spi4 with the panel timing controller (dp855, chip
+	 * select AP GPIO 34) and its three TMP103 panel sensors, the same tree
+	 * as the J616s. The downstream bus stays disabled as on the J616s,
+	 * where the controller refuses AP access to it.
+	 */
+	spi4: spi@429110000 {
+		compatible = "apple,t6041-spi", "apple,t8103-spi";
+		reg = <0x4 0x29110000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1571 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&clkref>;
+		power-domains = <&ps_spi4>;
+		cs-gpios = <&pinctrl 34 GPIO_ACTIVE_LOW>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		tcon: panel-controller@0 {
+			compatible = "parade,dp855";
+			reg = <0>;
+			spi-max-frequency = <1000000>;
+			spi-cs-setup-delay-ns = <20>;
+			spi-cs-hold-delay-ns = <20>;
+
+			i2c {
+				#address-cells = <1>;
+				#size-cells = <0>;
+				status = "disabled";
+
+				temperature-sensor@70 {
+					compatible = "ti,tmp103";
+					reg = <0x70>;
+					read-only;
+					status = "disabled";
+				};
+
+				temperature-sensor@71 {
+					compatible = "ti,tmp103";
+					reg = <0x71>;
+					read-only;
+					status = "disabled";
+				};
+
+				temperature-sensor@72 {
+					compatible = "ti,tmp103";
+					reg = <0x72>;
+					read-only;
+					status = "disabled";
+				};
+			};
+		};
+	};
+
 	pcie0: pcie@1cb0000000 {
 		compatible = "apple,t6041-pcie", "apple,t6020-pcie";
 		reg = <0x1c 0xb0000000 0x0 0x1000000>,
@@ -2745,7 +2816,6 @@
 };
 
 &isp {
-	apple,camera-indicator = <&dcp>;
 	memory-region = <&isp_fw_text>, <&isp_fw_data>, <&isp_heap>;
 	memory-region-names = "text", "data", "heap";
 	apple,platform-id = <5>;
@@ -3003,3 +3073,7 @@
  */
 #include "t604x-usb4-typec.dtsi"
 #include "t6040-usb4-routers.dtsi"
+
+&ps_spi4 {
+	status = "okay";
+};

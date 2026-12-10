@@ -46,11 +46,12 @@ if '--ignore-replug' in sys.argv:
 
 # Who ends a display (its CRTC is released) and who only its link. A new caller has to choose.
 ENDS = {'apple_connector_oob_hotplug', 'dcp_typec_route_prepare', 'dcp_typec_route_apply',
-        'dcp_hybrid_work', 'dcp_tb_release_locked'}
+        'dcp_hybrid_work', 'dcp_tb_release_locked', 'dcp_typec_pipeline_changed'}
 KEEPS = {'dcp_dptx_sink_irq', 'dcp_link_recovery_work', 'dcp_typec_relink_work',
          'dcp_typec_move_starved_locked', 'dcp_typec_move_off_hybrid_locked',
          'dcp_rebalance_deactivate', 'dcp_tb_release_locked', 'dcp_typec_route_unregister',
-         'dcp_fabric_sleep_release', 'dcp_fabric_hdmi_sleep_release', 'dcp_typec_test_link'}
+         'dcp_fabric_sleep_release', 'dcp_fabric_hdmi_sleep_release', 'dcp_typec_test_link',
+         'dcp_typec_clamshell_move'}
 for f, text in src.items():
     starts = [(m.start(), m.group(1))
               for m in re.finditer(r'^\w[\w \t*]*?\b(\w+)\([^;{}]*\)\n\{', text, re.M)]
@@ -164,6 +165,7 @@ struct apple_dcp {
 	struct dcp_relink_state relink;
 	bool typec_cable_connected, typec_crtc_off, external_native, main_display;
 	bool placeholder_retried, ext_backlight, dptx_tunnel, sleep_v27_torn, active;
+	bool desktop_external, ext272_pipe_off;
 	u64 typec_generation, external_retries, tb_generation;
 	u32 typec_unplugs, typec_reconnect_tries, link_recovery_tries;
 	int modesets_done, link_recovery_snap, typec_iomfb_hpd_ready, mode_state;

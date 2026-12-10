@@ -124,7 +124,7 @@ struct ave_start_layout {
 	struct ave_surface_layout ref_e, ref_f;
 	struct ave_surface_layout hevc_transcoded;
 	struct ave_surface_layout mb, coded, meta, row_a, row_b, fixed,
-		neighbour_fw, hevc_extra;
+		neighbour_fw, hevc_extra, lrs_neighbor_mv;
 	struct ave_surface_layout tiles[8];
 	struct ave_address_bank_layout recon, colocated, lfs, lfs_result;
 	struct ave_entropy_layout entropy;
@@ -170,6 +170,7 @@ struct ave_start_layout {
 	u32 codec_2588;
 	u32 bit_depth;
 	u32 ref_compression;
+	u32 pixel_packing; /* u8: 6070 unpacked 16-bit/sample 10-bit input (P010) */
 	u32 coded_h2;
 	u32 h264_profile;
 	u32 h264_level;
@@ -207,7 +208,6 @@ struct ave_start_layout {
 	/* 6070 AVC first-picture setup. */
 	u32 h264_max_mvs_per_2mb;
 	u32 h264_adapt_b;
-	u32 h264_pixel_packing;
 	u32 h264_transform_mode;
 	u32 h264_skip_mode;
 	/* H.264 motion lambdas. Zero leaves inter mode decision unweighted. */
@@ -239,6 +239,7 @@ struct ave_start_layout {
 	u32 hevc_rc_270c;
 	u32 hevc_rc_9604;
 	u32 hevc_rc_9608;
+	u32 hevc_rc_960c;
 	u32 hevc_profile_a;
 	u32 hevc_compat_a;
 	u32 hevc_8bit_a;

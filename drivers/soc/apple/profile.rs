@@ -185,9 +185,32 @@ pub(crate) struct PlatformProfile {
     pub(crate) key_store: KeyStore,
     /// Platforms with reboot-tested owner export and user-before-master saves.
     pub(crate) persistent_enrol: bool,
+    /// The enclave never answers a user-bag `DESIGNATE_KEYBAG`, and that
+    /// unanswered request condemns the SKS endpoint for the rest of the boot
+    /// (`sks_wedged`), taking the whole key store down. Measured on T8112
+    /// (J415, OS firmware 26.6.2): CREATE_KEYBAG returns a handle, then
+    /// DESIGNATE_KEYBAG gets no reply. Such an enclave refuses per-user key
+    /// bags with `EOPNOTSUPP` before any request is sent (see
+    /// [`PlatformProfile::per_user_keybags`]).
+    pub(crate) designate_unanswered: bool,
     /// The `xart_guard` level when the parameter is left at its default (see
     /// [`crate::xart_guard`]).
     pub(crate) xart_guard: u8,
+}
+
+impl PlatformProfile {
+    /// Whether the enclave can create and designate a NEW per-user key bag
+    /// (`userbag_ioctl`, linux#921): a rule of the key store, not of the SoC.
+    /// Both key stores have the user-bag requests, the variant-5 store's and
+    /// the 13.5 store's own shapes (`userbag_sepos13`, run on T8103). An
+    /// enclave with the measured unanswered-DESIGNATE defect is the only
+    /// exception, and a key store added later is refused until its requests
+    /// are written.
+    pub(crate) const fn per_user_keybags(&self) -> bool {
+        match self.key_store {
+            KeyStore::Variant5 | KeyStore::Sepos13 { .. } => !self.designate_unanswered,
+        }
+    }
 }
 
 pub(crate) const T8103: PlatformProfile = PlatformProfile {
@@ -222,6 +245,7 @@ pub(crate) const T8103: PlatformProfile = PlatformProfile {
         cpx_encryption_mode: 2,
     },
     persistent_enrol: true,
+    designate_unanswered: false,
     nonce_session: false,
     // Off: Touch ID setup on a cold-boot SEP rewrites a session record that
     // predates Linux, so the guard would only block it.
@@ -263,6 +287,7 @@ pub(crate) const T6000: PlatformProfile = PlatformProfile {
         cpx_encryption_mode: 2,
     },
     persistent_enrol: true,
+    designate_unanswered: false,
     nonce_session: false,
     // As T8103. On J316s, creating the identity keybag also rewrites a
     // session record that predates Linux.
@@ -297,6 +322,8 @@ pub(crate) const T6020: PlatformProfile = PlatformProfile {
     },
     key_store: KeyStore::Variant5,
     persistent_enrol: true,
+    // Not measured: no M2 Pro/Max has run a user-bag DESIGNATE.
+    designate_unanswered: false,
     nonce_session: false,
     // A warm-attach enclave shared with macOS, as on T8112.
     xart_guard: 1,
@@ -326,6 +353,8 @@ pub(crate) const T6020_SEPOS13: PlatformProfile = PlatformProfile {
 pub(crate) const T8140: PlatformProfile = PlatformProfile {
     key_store: KeyStore::Variant5,
     persistent_enrol: true,
+    // J700 answers the user-bag CREATE and DESIGNATE (variant-5 capture).
+    designate_unanswered: false,
     name: "T8140/J700",
     shmem_capacity: 0x4_0000,
     shmem_first_item: b"CINP",
@@ -398,6 +427,8 @@ pub(crate) const T8112: PlatformProfile = PlatformProfile {
     },
     key_store: KeyStore::Variant5,
     persistent_enrol: true,
+    // J415 never answers a user-bag DESIGNATE_KEYBAG (see the field).
+    designate_unanswered: true,
     nonce_session: false,
     // Guarded from its first Linux boot (2026-10-16): no record refused.
     xart_guard: 1,
@@ -427,6 +458,10 @@ pub(crate) const T8122: PlatformProfile = PlatformProfile {
     dart_window: &DART_HIGH_ALIAS,
     // A warm-attach enclave shared with macOS, as on T8112.
     xart_guard: 1,
+    // The unanswered DESIGNATE is a J415 measurement, not a property of the
+    // T8112 profile this one extends; no M3 (nor the M4/M5 Airs extending
+    // this) has run a user-bag DESIGNATE.
+    designate_unanswered: false,
     ..T8112
 };
 
@@ -539,6 +574,22 @@ pub(crate) const T8142: PlatformProfile = PlatformProfile {
     ..T8132
 };
 
+/// MacBook Pro 14" M6 (J804). The J804 ADT (macOS 27.2) puts the Mesa sensor
+/// (`V3`, `sensor-id` 0x3356) on spi2 at `0x331108000`, 8 MHz, chip select 0,
+/// with power on the NUB GPIO controller (pin 37) and data-ready on AP GPIO
+/// 164. The SEP is a pre-booted `iop-sep,ascwrap-v8` (`sepfw-booted`) behind
+/// a Gen3 DART whose input aperture is the BIT(40) alias (`vm-base-0`
+/// 0x10000004000, `vm-size-0` 0xffff0000): the same SoC side as T8142 with the
+/// sensor bus moved.
+pub(crate) const T8152: PlatformProfile = PlatformProfile {
+    name: "T8152/J804",
+    sensor: SensorProfile {
+        controller_base: 0x3_3110_8000,
+        ..T8142.sensor
+    },
+    ..T8142
+};
+
 static_assert!(T8103.shmem_capacity == 0x30000);
 static_assert!(T6020.shmem_capacity == 0x40000);
 static_assert!(T8140.shmem_capacity == 0x40000);
@@ -565,6 +616,9 @@ static_assert!(T8132.nonce_session && T8132.wide_dma_mask);
 static_assert!(T8142.sensor.controller_base == 0x3a5108000);
 static_assert!(T8142.sensor.expected_id == T8132.sensor.expected_id);
 static_assert!(T8142.nonce_session && T8142.wide_dma_mask);
+static_assert!(T8152.sensor.controller_base == 0x331108000);
+static_assert!(T8152.sensor.expected_id == T8142.sensor.expected_id);
+static_assert!(T8152.nonce_session && T8152.wide_dma_mask);
 
 /// Whether the machine root declares `compatible`.
 ///
@@ -766,6 +820,10 @@ fn select(
     if has(b"apple,t8142") {
         return Ok(&T8142);
     }
+    // The J804 ADT has the V3 sensor (mesa) on spi2 at 0x331108000.
+    if has(b"apple,t8152") {
+        return Ok(&T8152);
+    }
     Err(ENODEV)
 }
 
@@ -846,6 +904,28 @@ mod tests {
         assert!(T6040.xart_guard == 1);
     }
 
+    #[test]
+    fn per_user_keybags_follow_the_key_store_and_the_designate_defect() {
+        // The 13.5 key store's own user-bag requests: run on T8103 (J293);
+        // T6000 and T6020 on the 13.5 store use the same requests.
+        for p in [&T8103, &T6000, &T6020_SEPOS13] {
+            assert!(matches!(p.key_store, KeyStore::Sepos13 { .. }));
+            assert!(!p.designate_unanswered);
+            assert!(p.per_user_keybags());
+        }
+        // The measured unanswered DESIGNATE.
+        assert!(T8112.designate_unanswered);
+        assert!(!T8112.per_user_keybags());
+        // Every other variant-5 enclave.
+        for p in [
+            &T6020, &T8140, &T8122, &T6040, &T6041, &T6050, &T8132, &T8142,
+        ] {
+            assert!(p.key_store == KeyStore::Variant5);
+            assert!(!p.designate_unanswered);
+            assert!(p.per_user_keybags());
+        }
+    }
+
     /// The name of the profile `select` picks for a root `compatible` list.
     fn picked(compatibles: &[&[u8]]) -> Option<&'static str> {
         let has = |c: &[u8]| compatibles.iter().any(|x| *x == c);
@@ -885,6 +965,8 @@ mod tests {
         assert_eq!(picked(&[b"apple,j813", b"apple,t8142"]), Some(T8142.name));
         assert_eq!(picked(&[b"apple,j815", b"apple,t8142"]), Some(T8142.name));
         assert_eq!(picked(&[b"apple,j704", b"apple,t8142"]), Some(T8142.name));
+        assert_eq!(picked(&[b"apple,j804", b"apple,t8152"]), Some(T8152.name));
+        assert_eq!(picked(&[b"apple,t8152"]), Some(T8152.name));
         assert_eq!(picked(&[b"apple,j316s", b"apple,t6000"]), Some(T6000.name));
         assert_eq!(picked(&[b"apple,j413", b"apple,t8112"]), Some(T8112.name));
         assert_eq!(picked(&[b"apple,j713"]), None);
@@ -896,7 +978,6 @@ mod tests {
     fn unprofiled_socs_are_refused() {
         assert_eq!(picked(&[b"apple,j375d", b"apple,t6002"]), None);
         assert_eq!(picked(&[b"apple,j514c", b"apple,t6031"]), None);
-        assert_eq!(picked(&[b"apple,j804", b"apple,t8152"]), None);
         assert_eq!(picked(&[]), None);
     }
 
@@ -908,7 +989,7 @@ mod tests {
     /// profile naming one of the known Mesa revisions.
     #[test]
     fn every_touch_id_mac_gets_a_sensor_the_shared_path_decodes() {
-        let macs: [&[&[u8]]; 26] = [
+        let macs: [&[&[u8]]; 27] = [
             &[b"apple,j313", b"apple,t8103"],
             &[b"apple,j316s", b"apple,t6000"],
             &[b"apple,j316c", b"apple,t6001"],
@@ -935,6 +1016,7 @@ mod tests {
             &[b"apple,j704", b"apple,t8142"],
             &[b"apple,j813", b"apple,t8142"],
             &[b"apple,j815", b"apple,t8142"],
+            &[b"apple,j804", b"apple,t8152"],
         ];
         for compatibles in macs {
             let has = |c: &[u8]| compatibles.iter().any(|x| *x == c);

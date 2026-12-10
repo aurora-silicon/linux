@@ -83,35 +83,61 @@
  */
 #define APR_ENCODE_MAX_INFLIGHT	1
 
+#define APRI_T6031_FIRMWARE_NAME	"apple/prores-t6031-init.bin"
+#define APRI_T6031_FIRMWARE_SIZE	2128
 #define APRI_T6041_FIRMWARE_NAME	"apple/prores-t6041-init.bin"
 #define APRI_T6041_FIRMWARE_SIZE	2728
+/*
+ * The ProRes engine outside the SCODEC block (T6031/T6032 apr1 and apr3,
+ * T6041 apr1) has only its core and wrapper windows. Its own container keeps
+ * the three-block layout with an empty system block, the core rows of the
+ * SCODEC engine and the rows of its own AXI-to-fabric wrapper.
+ */
+#define APRI_T6031_STANDALONE_FIRMWARE_NAME	"apple/prores-t6031-standalone-init.bin"
+#define APRI_T6031_STANDALONE_FIRMWARE_SIZE	1240
+#define APRI_T6041_STANDALONE_FIRMWARE_NAME	"apple/prores-t6041-standalone-init.bin"
+#define APRI_T6041_STANDALONE_FIRMWARE_SIZE	1564
 #define APRI_T6050_FIRMWARE_NAME	"apple/prores-t6050-init.bin"
 #define APRI_T6050_FIRMWARE_SIZE	2880
 #define APRI_T8132_FIRMWARE_NAME	"apple/prores-t8132-init.bin"
 #define APRI_T8132_FIRMWARE_SIZE	2560
 #define APRI_T8142_FIRMWARE_NAME	"apple/prores-t8142-init.bin"
 #define APRI_T8142_FIRMWARE_SIZE	2592
+#define APRI_T8152_FIRMWARE_NAME	"apple/prores-t8152-init.bin"
+#define APRI_T8152_FIRMWARE_SIZE	2136
 #define APRI_SYSTEM_COUNT	82
 #define APRI_CORE_COUNT		80
 #define APRI_WRAPPER_COUNT	62
 #define APRI_CONTROL_COUNT	12
+/*
+ * T6031 and T6032 (M3 Max, M3 Ultra) have T6041's three blocks with fewer
+ * rows in each: 52 system, 65 core and 57 wrapper.
+ */
+#define APRI_T6031_SYSTEM_COUNT		52
+#define APRI_T6031_CORE_COUNT		65
+#define APRI_T6031_WRAPPER_COUNT	57
+#define APRI_T6031_STANDALONE_WRAPPER_COUNT	35
+#define APRI_T6041_STANDALONE_WRAPPER_COUNT	47
 /* T8132 brings up its AXI wrapper with fewer rows than T6041 */
 #define APRI_T8132_WRAPPER_COUNT	48
 /* T8142's AXI-to-fabric wrapper takes 38 rows where T6041 and T6050 take 62. */
 #define APRI_T8142_WRAPPER_COUNT	38
+/* T8152's AXI-to-fabric wrapper is managed by PMGR2 PSD firmware; 0 EL1 rows. */
+#define APRI_T8152_WRAPPER_COUNT	0
 #define APRI_MAX_COUNT		APRI_SYSTEM_COUNT
 
 enum apri_block_index {
 	APRI_SYSTEM_BLOCK,
 	APRI_CORE_BLOCK,
 	APRI_WRAPPER_BLOCK,
-	APRI_CONTROL_BLOCK,	/* T6050 and T8142 */
+	APRI_CONTROL_BLOCK,	/* T6050, T8142 and T8152 */
 	APRI_MAX_BLOCKS,
 };
 
 #define APRI_T6041_BLOCKS	3
 #define APRI_T6050_BLOCKS	4
 #define APRI_T8142_BLOCKS	4
+#define APRI_T8152_BLOCKS	4
 
 /* The fixed shape of one SoC's APRI container. */
 struct apri_layout {
@@ -265,10 +291,14 @@ int apr_build_raw_decode_desc(const struct apr_raw_decode_frame *f, u8 *desc);
 int apr_parse_frame(const u8 *data, size_t bytes, struct apr_prores_info *info);
 int apr_check_output(const u8 *out, size_t capacity, u32 *frame_bytes);
 int apr_parse_raw_frame(const u8 *data, size_t bytes, struct apr_raw_info *info);
+extern const struct apri_layout apri_t6031;
+extern const struct apri_layout apri_t6031_standalone;
 extern const struct apri_layout apri_t6041;
+extern const struct apri_layout apri_t6041_standalone;
 extern const struct apri_layout apri_t6050;
 extern const struct apri_layout apri_t8132;
 extern const struct apri_layout apri_t8142;
+extern const struct apri_layout apri_t8152;
 int apr_parse_init(const struct apri_layout *layout, const u8 *data,
 		   size_t size, struct apr_init_data *init);
 

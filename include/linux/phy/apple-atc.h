@@ -59,6 +59,8 @@ bool apple_atcphy_sleep_finish_done(struct phy *usb2_phy);
 void apple_atcphy_sleep_finish_flush(struct phy *usb2_phy);
 
 /* ACIO owns this transaction; @phy is its shared USB3 lane PHY handle. */
+void apple_atcphy_cio_sleep_plan(struct phy *phy, bool planned);
+bool apple_atcphy_cio_sleep_planned(struct phy *usb2_phy);
 int apple_atcphy_cio_prepare(struct phy *phy);
 int apple_atcphy_cio_off(struct phy *phy);
 int apple_atcphy_cio_on(struct phy *phy);
@@ -94,6 +96,15 @@ static inline bool apple_atcphy_sleep_finish_done(struct phy *usb2_phy)
 
 static inline void apple_atcphy_sleep_finish_flush(struct phy *usb2_phy)
 {
+}
+
+static inline void apple_atcphy_cio_sleep_plan(struct phy *phy, bool planned)
+{
+}
+
+static inline bool apple_atcphy_cio_sleep_planned(struct phy *usb2_phy)
+{
+	return false;
 }
 
 static inline int apple_atcphy_cio_prepare(struct phy *phy)
