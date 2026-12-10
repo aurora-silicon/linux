@@ -3981,7 +3981,7 @@ mod tests {
     #[test]
     fn test_g17p_progress_rule_j700_row() {
         use fence::FwTimes;
-        use fw::{progress_verdict, Progress};
+        use fw::{g17p_progress_verdict, Progress};
         let new_slot = |qid| {
             kernel::sync::Arc::pin_init(
                 fence::StampSlot::new_with_base(qid, 0, core::ptr::null_mut()),
@@ -4004,9 +4004,9 @@ mod tests {
         let (_h1, sh1) = ok!(push(&hang, hang3.as_ptr()));
         assert_eq!(inn.running_start(), Some(7_093_672_330));
         assert_eq!(hang.running_start(), Some(7_093_793_734));
-        let v3 = progress_verdict([
-            (5, inn.running_before(2), inn.vm_failed()),
-            (6, hang.running_before(2), hang.vm_failed()),
+        let v3 = g17p_progress_verdict([
+            (5, 7_093_672_330, inn.running_before(2), inn.vm_failed()),
+            (6, 7_093_793_734, hang.running_before(2), hang.vm_failed()),
         ]);
         assert_eq!(
             v3,
@@ -4033,9 +4033,9 @@ mod tests {
         let hang4: [u64; 2] = [7_096_782_320, 0];
         let (_i3, _) = ok!(push(&inn, inn4.as_ptr()));
         let (_h2, _) = ok!(push(&hang, hang4.as_ptr()));
-        let v4 = progress_verdict([
-            (5, inn.running_before(3), inn.vm_failed()),
-            (6, hang.running_before(3), hang.vm_failed()),
+        let v4 = g17p_progress_verdict([
+            (5, 7_096_786_816, inn.running_before(3), inn.vm_failed()),
+            (6, 7_096_782_320, hang.running_before(3), hang.vm_failed()),
         ]);
         assert_eq!(
             v4,
@@ -4046,7 +4046,7 @@ mod tests {
             })
         );
         /* No running render: the blamed pair's front decides instead. */
-        assert_eq!(progress_verdict([]), None);
+        assert_eq!(g17p_progress_verdict([]), None);
     }
 
     /// The progress rule's cost, accepted: a slow innocent whose render is running at a restart,
@@ -4057,7 +4057,7 @@ mod tests {
     #[test]
     fn test_g17p_progress_rule_slow_innocent() {
         use fence::FwTimes;
-        use fw::{progress_verdict, Progress};
+        use fw::{g17p_progress_verdict, Progress};
         let slot = ok!(kernel::sync::Arc::pin_init(
             fence::StampSlot::new_with_base(1, 0, core::ptr::null_mut()),
             GFP_KERNEL,
@@ -4079,7 +4079,7 @@ mod tests {
         let (_f2, s2) = ok!(push(second.as_ptr()));
         assert!(slot.running_before(8));
         assert_eq!(
-            progress_verdict([(5, slot.running_before(8), false)]),
+            g17p_progress_verdict([(5, 7_096_786_816, slot.running_before(8), false)]),
             Some(Progress {
                 suspects: 1u64 << 5,
                 guilty: 1u64 << 5,
@@ -4092,9 +4092,12 @@ mod tests {
         assert_eq!(slot.mark_g17p_restart(false), (1, 0));
         assert_eq!(slot.retire_hardirq(s2, 1), 1);
         assert!(!slot.running_before(10));
-        /* A VM that had failed before is guilty first, alone. */
+        /* A VM that had failed before is guilty first, alone, even behind another's render. */
         assert_eq!(
-            progress_verdict([(5, true, false), (6, false, true)]),
+            g17p_progress_verdict([
+                (5, 7_093_672_330, true, false),
+                (6, 7_096_786_816, false, true)
+            ]),
             Some(Progress {
                 suspects: (1u64 << 5) | (1u64 << 6),
                 guilty: 1u64 << 6,
@@ -4102,6 +4105,97 @@ mod tests {
             })
         );
         assert!(!slot.vm_failed());
+    }
+
+    /// The J700 integ-11 core's render-shared row (boot 711e0fcd, 2026-12-10): the innocent,
+    /// asid 5, renders on pair queues 0/1, the hang client, asid 6, on 2/3. Gen 3, firmware
+    /// blamed queue 1: both running, asid 5's tiler started at 7954544260 (124681 us before the
+    /// halt), asid 6's at 7954616411 (121675 us). The restart interrupts both. Both clients'
+    /// next renders start as the GPU resumes, the innocent's starved behind the hang's, and
+    /// nothing of either pair runs to its end. Gen 4, firmware blamed queue 3: asid 5 at
+    /// 7957654729 (122091 us), asid 6 at 7957653557 (122140 us). Both pairs were running at
+    /// both restarts with no progress between, so marking every running VM convicted both.
+    /// Stock's suspect is the VM whose render started first, which the others wait behind
+    /// (`culprit`): asid 6 at gen 4, and it alone is guilty.
+    #[test]
+    fn test_g17p_progress_rule_shared_starved() {
+        use fence::FwTimes;
+        use fw::{g17p_progress_verdict, progress_verdict, Progress};
+        let new_slot = |qid| {
+            kernel::sync::Arc::pin_init(
+                fence::StampSlot::new_with_base(qid, 0, core::ptr::null_mut()),
+                GFP_KERNEL,
+            )
+        };
+        let (inn, hang) = (ok!(new_slot(1)), ok!(new_slot(3)));
+        let push = |slot: &fence::StampSlot, p: *const u64| {
+            Value::value(slot.push_full(
+                &mut Value::value(slot.prepare(false))?,
+                None,
+                FwTimes::G17pRender(p),
+            ))
+        };
+        let both = (1u64 << 5) | (1u64 << 6);
+        /* Gen 3, after the render-alone step's two recoveries. */
+        let inn3: [u64; 2] = [7_954_544_260, 0];
+        let hang3: [u64; 2] = [7_954_616_411, 0];
+        let (_i1, si1) = ok!(push(&inn, inn3.as_ptr()));
+        let (_h1, sh1) = ok!(push(&hang, hang3.as_ptr()));
+        let v3 = g17p_progress_verdict([
+            (5, 7_954_544_260, inn.running_before(2), inn.vm_failed()),
+            (6, 7_954_616_411, hang.running_before(2), hang.vm_failed()),
+        ]);
+        assert_eq!(
+            v3,
+            Some(Progress {
+                suspects: both,
+                guilty: 0,
+                failed: 0,
+            })
+        );
+        inn.note_running(2);
+        hang.note_running(2);
+        assert_eq!(inn.mark_g17p_restart(false), (1, 0));
+        assert_eq!(hang.mark_g17p_restart(false), (1, 0));
+        assert_eq!(inn.retire_hardirq(si1, 1), 1);
+        assert_eq!(hang.retire_hardirq(sh1, 1), 1);
+        /* Gen 4: the next renders of both, neither finished. */
+        let inn4: [u64; 2] = [7_957_654_729, 0];
+        let hang4: [u64; 2] = [7_957_653_557, 0];
+        let (_i2, _) = ok!(push(&inn, inn4.as_ptr()));
+        let (_h2, _) = ok!(push(&hang, hang4.as_ptr()));
+        assert!(inn.running_before(3) && hang.running_before(3));
+        /* Every running VM a suspect alike: both convicted, as on the row. */
+        assert_eq!(
+            progress_verdict([(5, true, false), (6, true, false)]).map(|p| p.guilty),
+            Some(both)
+        );
+        assert_eq!(
+            g17p_progress_verdict([
+                (5, 7_957_654_729, inn.running_before(3), inn.vm_failed()),
+                (6, 7_957_653_557, hang.running_before(3), hang.vm_failed()),
+            ]),
+            Some(Progress {
+                suspects: both,
+                guilty: 1u64 << 6,
+                failed: 0,
+            })
+        );
+        /* integ-10b's row (boot 711e0fcd's arm 1): at gen 4 only the hang's render ran. */
+        assert_eq!(
+            g17p_progress_verdict([(6, 7_911_553_213, true, false)]).map(|p| p.guilty),
+            Some(1u64 << 6)
+        );
+        /* The cost: had the starved innocent's render started first at gen 4, it would be the
+         * one convicted, as stock's suspect would be. */
+        assert_eq!(
+            g17p_progress_verdict([
+                (5, 7_957_653_557, true, false),
+                (6, 7_957_654_729, true, false)
+            ])
+            .map(|p| p.guilty),
+            Some(1u64 << 5)
+        );
     }
 
     #[test]

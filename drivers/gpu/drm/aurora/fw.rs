@@ -1936,8 +1936,9 @@ enum Blame {
     None,
 }
 
-/// The progress rule's verdict at a G17P or M5 restart (`progress_verdict`), as ASID bit masks:
-/// the suspected VMs, those guilty among them, and those whose VM had failed before.
+/// The progress rule's verdict at a G17P or M5 restart (`g17p_progress_verdict`,
+/// `progress_verdict`), as ASID bit masks: the suspected VMs, those guilty among them, and those
+/// whose VM had failed before.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Progress {
     pub(crate) suspects: u64,
@@ -1945,9 +1946,9 @@ pub(crate) struct Progress {
     pub(crate) failed: u64,
 }
 
-/// The progress rule at a G17P or M5 restart over the suspected render pairs: each with a
-/// running render (tiler started, fragment end unwritten), and on M5 the blamed pair with work in
-/// flight (`m5_restart_blame`). `(asid, repeated, failed)` for each, `repeated` when the pair was
+/// The progress rule at an M5 restart over the suspected render pairs: each with a running
+/// render (tiler started, fragment end unwritten), and the blamed pair with work in flight
+/// (`m5_restart_blame`). `(asid, repeated, failed)` for each, `repeated` when the pair was
 /// suspected at the previous restart too and none of its work ran to its end since
 /// (`StampSlot::running_before`), `failed` when its VM had failed before. Each such VM is
 /// suspected. Those whose VM had failed come first and alone are guilty, as stock's `culprit`
@@ -1977,6 +1978,44 @@ pub(crate) fn progress_verdict(
     if v.failed != 0 {
         v.guilty = v.failed;
     }
+    (v.suspects != 0).then_some(v)
+}
+
+/// The progress rule at a G17P restart over the render pairs with a running render, `(asid,
+/// tiler start, repeated, failed)` for each, as `progress_verdict` takes them. Each such VM is
+/// suspected, but only one can be guilty, as stock picks its suspect (`culprit`,
+/// g17/runtime/render/recovery.rs:116-132): every VM that had failed before, else the VM whose
+/// render's tiler started first, when one of its pairs was running at the previous restart too
+/// with none of its work run to its end since. A later render waits behind that one: a VM whose
+/// render is starved behind a hang at two restarts in a row is not convicted for it.
+pub(crate) fn g17p_progress_verdict(
+    running: impl IntoIterator<Item = (u32, u64, bool, bool)>,
+) -> Option<Progress> {
+    let mut v = Progress {
+        suspects: 0,
+        guilty: 0,
+        failed: 0,
+    };
+    let mut repeated = 0u64;
+    let mut first: Option<(u64, u32)> = None;
+    for (asid, start, rep, failed) in running {
+        let bit = 1u64 << (asid & 63);
+        v.suspects |= bit;
+        if rep {
+            repeated |= bit;
+        }
+        if failed {
+            v.failed |= bit;
+        }
+        if first.is_none_or(|(s, _)| start < s) {
+            first = Some((start, asid));
+        }
+    }
+    v.guilty = if v.failed != 0 {
+        v.failed
+    } else {
+        first.map_or(0, |(_, asid)| repeated & (1u64 << (asid & 63)))
+    };
     (v.suspects != 0).then_some(v)
 }
 
@@ -7265,10 +7304,11 @@ impl Firmware {
     /// - What completed before the halt retires now.
     /// - A page fault (`fault_asid`) names its VM: guilty (`fault_override`).
     /// - Else every VM with a running render (tiler started, fragment end unwritten) is
-    ///   suspected, by the progress rule (`progress_verdict`). One whose VM failed before
+    ///   suspected, by the progress rule (`g17p_progress_verdict`). One whose VM failed before
     ///   comes first and is guilty, as stock's `culprit` takes a VM an earlier recovery found
-    ///   guilty. Otherwise a VM is guilty only when one of its render pairs had a running render
-    ///   at the previous restart too, with none of the pair's work run to its end in between
+    ///   guilty. Otherwise only the VM whose render's tiler started first can be, as stock picks
+    ///   it, and it is guilty only when one of its render pairs had a running render at the
+    ///   previous restart too, with none of the pair's work run to its end in between
     ///   (`StampSlot::running_before`); the rest are collateral, their work discarded and their
     ///   devices kept.
     /// - Without a running render, the blamed pair's oldest fresh render decides as stock's
@@ -7279,15 +7319,20 @@ impl Firmware {
     ///   VM guilty (`collateral_before`, `note_collateral`, g17/recovery.rs:171-182; the rule in
     ///   `classify`).
     ///
-    /// Not stock: stock takes the running render whose tiler started first as the hang and
-    /// suspects its VM, collateral once (`culprit`, g17/runtime/render/recovery.rs:96-141). On the
-    /// J700 integ-4p8 render-shared row the firmware's blame was right at 4 of its 5 restarts,
-    /// and the earliest tiler start named the innocent at 2 of them (gens 3 and 5): its frames
-    /// were running when the hang restarted the GPU. A render that really hangs never retires,
-    /// so its pair runs a render at each restart without progress in between, while an
-    /// innocent's work runs and retires between restarts; no threshold on tiler starts is
-    /// needed. The cost: a slow innocent whose renders are still running at two restarts in a
-    /// row, its pair retiring nothing in between, is convicted.
+    /// Stock takes the running render whose tiler started first as the hang and suspects its
+    /// VM, collateral once (`culprit`, g17/runtime/render/recovery.rs:96-141); the others wait
+    /// behind it. Not stock: what makes that VM guilty. Stock marks only the pairs it suspected
+    /// (`note_collateral`) and convicts a pair suspected again before any of its work retired;
+    /// here every running pair is marked at each restart (`note_running`), and the suspect is
+    /// guilty when its pair was running at the previous restart too. On the J700 integ-4p8 and
+    /// integ-11 render-shared rows the earliest tiler start named the innocent at gen 3 and the
+    /// hang at gen 4: stock's mark would have left the hang collateral at gen 4 and needed a
+    /// third restart, with the integ-11 row's starved innocent still marked from gen 3 for it
+    /// (its renders never ran to their end beside the hang). A render that really hangs never
+    /// retires, so its pair runs a render at each restart without progress in between, while an
+    /// innocent's work runs and retires between restarts. The cost: a slow innocent whose render
+    /// started first at a restart, and that was running at the previous one with its pair
+    /// retiring nothing in between, is convicted.
     ///
     /// Which pending commands then fail, and which run after the restart, is
     /// `StampSlot::mark_g17p_restart`'s, from the pass records; the firmware's recovery table is
@@ -7355,9 +7400,14 @@ impl Firmware {
                 );
             }
         }
-        let progress = progress_verdict(
-            running().map(|(_, e, _)| (e.asid, e.slot.running_before(restart), e.slot.vm_failed())),
-        );
+        let progress = g17p_progress_verdict(running().map(|(_, e, start)| {
+            (
+                e.asid,
+                start,
+                e.slot.running_before(restart),
+                e.slot.vm_failed(),
+            )
+        }));
         let (verdict, why) = if fault_asid != 0 {
             (Blame::Guilty(fault_asid), "a GPU page fault of its VM")
         } else if let Some(progress) = progress {
@@ -7431,7 +7481,11 @@ impl Firmware {
                 Blame::Running(p) => {
                     for asid in (0..64u32).filter(|a| p.suspects & (1u64 << a) != 0) {
                         let why = if p.guilty & (1u64 << asid) == 0 {
-                            "its render was running"
+                            if p.guilty != 0 {
+                                "its render was running, behind the guilty VM's"
+                            } else {
+                                "its render was running"
+                            }
                         } else if p.failed != 0 {
                             "its VM had failed before this restart"
                         } else {
