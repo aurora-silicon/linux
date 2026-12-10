@@ -4100,6 +4100,80 @@ mod tests {
         assert!(!inline(None, false, UID));
     }
 
+    /// Classic: a backlog worker prepares a VM's render pair (lease, pool, idle wait, zeroing)
+    /// without the pair's lock, marked preparing, so a second queue's KICK on that VM takes the
+    /// lock at once and keeps its render for the worker instead of waiting for the preparation
+    /// (`Vm::ensure_classic_render_ready`). A failed preparation puts the pair back and clears the
+    /// mark; with nothing to prepare the worker only maps, under the lock.
+    #[test]
+    fn test_classic_kick_during_preparation() {
+        use core::sync::atomic::{AtomicBool, Ordering};
+        use vm::{kick_lease, prepare_unlocked};
+        let m = KBox::pin_init(kernel::new_mutex!(None::<u32>), GFP_KERNEL);
+        assert!(m.is_ok());
+        let Ok(m) = m else { return };
+        let preparing = AtomicBool::new(false);
+
+        /* Nothing leased: a KICK looks under the lock and finds no pair. */
+        assert_eq!(kick_lease(&m, &preparing, |s| s.is_some()), Some(false));
+
+        /* A worker prepares: meanwhile the lock is free, and a second queue's KICK keeps its
+         * render instead of waiting. */
+        let mut free = false;
+        let mut kick = Some(true);
+        let r = prepare_unlocked(
+            &m,
+            &preparing,
+            |s| s.is_none(),
+            |taken| {
+                free = m.try_lock().is_some();
+                kick = kick_lease(&m, &preparing, |s| s.is_some());
+                (Some(taken.map_or(1, |t| t + 1)), Ok(()))
+            },
+            |s| if s.is_some() { Ok(()) } else { Err(ENODEV) },
+        );
+        assert!(free);
+        assert_eq!(kick, None);
+        assert_eq!(r, Ok(()));
+        assert!(!preparing.load(Ordering::Acquire));
+        /* Prepared: a KICK uses the pair inline. */
+        assert_eq!(kick_lease(&m, &preparing, |s| *s), Some(Some(1)));
+
+        /* Nothing to prepare: the worker only finishes, under the lock, and marks nothing. */
+        let mut prepared = false;
+        let mut marked = true;
+        let r = prepare_unlocked(
+            &m,
+            &preparing,
+            |s| s.is_none(),
+            |t| {
+                prepared = true;
+                (t, Ok(()))
+            },
+            |_| {
+                marked = preparing.load(Ordering::Acquire);
+                Ok(())
+            },
+        );
+        assert!(!prepared);
+        assert!(!marked);
+        assert_eq!(r, Ok(()));
+
+        /* A failed preparation puts the pair back and clears the mark: the next try goes on
+         * from it. */
+        *m.lock() = None;
+        let r = prepare_unlocked(
+            &m,
+            &preparing,
+            |s| s.is_none(),
+            |_| (Some(5), Err(ENOMEM)),
+            |_| Ok(()),
+        );
+        assert_eq!(r, Err(ENOMEM));
+        assert!(!preparing.load(Ordering::Acquire));
+        assert_eq!(*m.lock(), Some(5));
+    }
+
     /// The backlog worker builds a queue's graphs without holding its lock: a second KICK during
     /// a build takes the lock at once, as stock's submit never waits for its publication worker
     /// (g17/runtime.rs:4838-4896). What was built is put in place under the lock, or handed back

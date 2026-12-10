@@ -239,6 +239,57 @@ pub(crate) struct ClassicRenderPool {
     _charge: gem::MemReservation,
 }
 
+/// The backlog worker's preparation of state behind `lock` without holding it, a VM's Classic
+/// render pair (`Vm::ensure_classic_render_ready`): if `needed` says so under the lock, mark
+/// `preparing` and take the state out; `prepare` it unlocked, which returns what to put back,
+/// also on error; then, under the lock, put it back, `finish` it (the short map) and clear
+/// `preparing`. A KICK that looks meanwhile (`kick_lease`) takes the lock at once, sees the mark
+/// and keeps its render for the worker. With nothing needed, only `finish` runs, under the lock.
+pub(crate) fn prepare_unlocked<T>(
+    lock: &Mutex<Option<T>>,
+    preparing: &AtomicBool,
+    needed: impl FnOnce(Option<&T>) -> bool,
+    prepare: impl FnOnce(Option<T>) -> (Option<T>, Result),
+    finish: impl FnOnce(&mut Option<T>) -> Result,
+) -> Result {
+    let taken = {
+        let mut g = lock.lock();
+        if !needed((*g).as_ref()) {
+            return finish(&mut g);
+        }
+        preparing.store(true, Ordering::Release);
+        g.take()
+    };
+    let (back, res) = prepare(taken);
+    let mut g = lock.lock();
+    if let Some(b) = back {
+        /* Preparers take turns and a KICK puts nothing here while marked: it is empty. */
+        if kernel::warn_on!(g.is_some()) {
+            core::mem::forget(b);
+        } else {
+            *g = Some(b);
+        }
+    }
+    let res = res.and_then(|()| finish(&mut g));
+    preparing.store(false, Ordering::Release);
+    res
+}
+
+/// A KICK's look at a VM's Classic render pair (`Vm::ensure_classic_render_ready`): `None` while
+/// a backlog worker prepares it (`prepare_unlocked`), so the KICK keeps its render for the worker
+/// instead of waiting; else what `f` makes of it, under the lock.
+pub(crate) fn kick_lease<T, R>(
+    lock: &Mutex<Option<T>>,
+    preparing: &AtomicBool,
+    f: impl FnOnce(&mut Option<T>) -> R,
+) -> Option<R> {
+    let mut g = lock.lock();
+    if preparing.load(Ordering::Acquire) {
+        return None;
+    }
+    Some(f(&mut g))
+}
+
 /// Whether the Classic pair a VM of `uid` holds needs nothing prepared before a KICK renders on
 /// it (`Vm::ensure_classic_render_ready`): its pool is made (`pool_owner`: the VM whose data it
 /// may hold, `None` before the pool is made) and mapped here (`mapped`), or holds no VM's data or
@@ -711,6 +762,13 @@ pub(crate) struct Vm {
     classic_compute_state: Mutex<Option<KBox<VmClassicComputeState>>>,
     #[pin]
     pub(crate) classic_render_pipe: Mutex<Option<VmClassicRenderState>>,
+    /// Set, under `classic_render_pipe`, while a backlog worker prepares the pair without that
+    /// lock (`prepare_unlocked`): a KICK keeps its render for the worker instead of waiting.
+    classic_render_preparing: AtomicBool,
+    /// Taken by backlog workers only, for a whole preparation: the VM's queues prepare its pair
+    /// one at a time, and a KICK never waits for this.
+    #[pin]
+    classic_render_prep: Mutex<()>,
     /// Whether the VM holds its render pair, and the claim a KICK took for a pair the backlog
     /// worker leases (`claim_classic_render_at_kick`). A leaf lock but for the quota's, taken
     /// after `classic_render_pipe` where both are held.
@@ -820,6 +878,8 @@ impl Vm {
                 )),
                 classic_compute_state <- new_mutex!(None),
                 classic_render_pipe <- new_mutex!(None),
+                classic_render_preparing: AtomicBool::new(false),
+                classic_render_prep <- new_mutex!(()),
                 classic_render_claim <- new_mutex!(RenderPairClaim {
                     leased: false,
                     kept: None,
@@ -1596,7 +1656,9 @@ impl Vm {
         Self::seed_uma_tables(&rp.uma_state_bo, &rp.uma_list_bo, R_POOL_GVA)?;
         Self::seed_pb_page_list(&rp.pb_pages_fw);
         // SAFETY: `pb_blocks_fw` is a 0x8000-byte and every other object a 16 KiB coherent DMA
-        // allocation; the pair is idle and serialized by the leasing VM's `classic_render_pipe`.
+        // allocation; the pair is idle and only its holder writes it: the leasing VM under its
+        // `classic_render_pipe`, the worker preparing it outside that lock (`prepare_unlocked`),
+        // or the scrub worker that checked it out (`Firmware::run_classic_scrub`).
         unsafe {
             Self::encode_classic_uma_manager(
                 core::slice::from_raw_parts_mut(rp.uma_desc_fw.cpu, PAGE_SIZE),
@@ -1886,7 +1948,9 @@ impl Vm {
     /// `CLASSIC_REINIT_IDLE`, zeroes and maps (`Queue::prebuild`). Beyond stock, whose G16 builds
     /// a VM's render arena in its submit ioctl (`Cache::prepare`, g16/resources.rs:2676-2684), as
     /// SKSM builds its graphs on the worker: a KICK never zeroes or allocates a pair's pool, or
-    /// waits for one.
+    /// waits for one. The worker prepares without the pair's lock, marked preparing
+    /// (`prepare_unlocked`): a KICK of another of the VM's queues meanwhile keeps its render
+    /// instead of waiting for the preparation.
     pub(crate) fn ensure_classic_render_ready(
         &self,
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
@@ -1894,159 +1958,257 @@ impl Vm {
         usage: &Arc<EngineTime>,
         inline: bool,
     ) -> Result<bool> {
-        let leasing = self.classic_render_pipe.lock().is_none();
-        if leasing {
-            if inline {
-                /* No wait for a quarantined pair to drain here: the worker waits. */
-                fw.reclaim_quarantined_classic();
-                if self.classic_render_mapped_pair.load(Ordering::Acquire) != u32::MAX {
+        if inline {
+            return self.lease_classic_render_inline(fw, usage);
+        }
+        /* One preparer at a time per VM: another queue's worker waits here, never a KICK. */
+        let _prep = self.classic_render_prep.lock();
+        if self.classic_render_pipe.lock().is_none() {
+            self.reclaim_before_lease(fw)?;
+        }
+        prepare_unlocked(
+            &self.classic_render_pipe,
+            &self.classic_render_preparing,
+            |st| !st.is_some_and(|st| self.classic_ready_here(st)),
+            |taken| self.prepare_classic_pair(ddev, fw, usage, taken),
+            |guard| self.map_classic_pair(guard),
+        )?;
+        Ok(true)
+    }
+
+    /// Whether the pair `st` this VM holds needs nothing prepared: mapped here, or holding no
+    /// VM's data or this VM's own, which only needs mapping (`classic_ready_inline`).
+    fn classic_ready_here(&self, st: &VmClassicRenderState) -> bool {
+        classic_ready_inline(
+            st.pipe.pool.as_deref().map(ClassicRenderPool::owner),
+            self.classic_render_mapped_pair.load(Ordering::Acquire) == st.pipe.pair_id,
+            self.uid,
+        )
+    }
+
+    /// A KICK's lease (`ensure_classic_render_ready` with `inline`), under the pair's lock: none
+    /// while a worker prepares the pair (`kick_lease`), else a pair with nothing to prepare,
+    /// leased and mapped. False: the render goes to the worker.
+    fn lease_classic_render_inline(
+        &self,
+        fw: &Arc<Firmware>,
+        usage: &Arc<EngineTime>,
+    ) -> Result<bool> {
+        if self.classic_render_pipe.lock().is_none() {
+            /* No wait for a quarantined pair to drain here: the worker waits. Never with the
+             * pair's lock held: a reclaimed pair of this VM's takes it. */
+            fw.reclaim_quarantined_classic();
+            if self.classic_render_mapped_pair.load(Ordering::Acquire) != u32::MAX {
+                return Ok(false);
+            }
+        }
+        kick_lease(
+            &self.classic_render_pipe,
+            &self.classic_render_preparing,
+            |guard| {
+                if guard.is_none() {
+                    /* Never map a second pair over one still mapped. */
+                    if self.classic_render_mapped_pair.load(Ordering::Acquire) != u32::MAX {
+                        return Ok(false);
+                    }
+                    let Some(st) = self.lease_classic_pair(fw, usage, true)? else {
+                        return Ok(false);
+                    };
+                    *guard = Some(st);
+                    self.note_classic_leased();
+                }
+                if !guard.as_ref().is_some_and(|st| self.classic_ready_here(st)) {
                     return Ok(false);
                 }
-            } else {
-                self.reclaim_before_lease(fw)?;
+                self.map_classic_pair(guard)?;
+                Ok(true)
+            },
+        )
+        .unwrap_or(Ok(false))
+    }
+
+    /// Take a render pair for this VM (`Firmware::checkout_classic_render_pipe`; `ready_only`: one
+    /// with nothing to prepare, else `None`) under its claim: on the worker, the one a KICK took
+    /// (`claim_classic_render_at_kick`). `None` leaves the claim for the worker. The pair's
+    /// completion slot is registered with firmware; nothing is mapped.
+    fn lease_classic_pair(
+        &self,
+        fw: &Arc<Firmware>,
+        usage: &Arc<EngineTime>,
+        ready_only: bool,
+    ) -> Result<Option<VmClassicRenderState>> {
+        /* The claim counts against the calling process: on the worker, the one a KICK took. */
+        let kept = self.classic_render_claim.lock().kept.take();
+        let claim = match kept {
+            Some(claim) => claim,
+            None => self.quota.claim(QuotaKind::ClassicRenderPair)?,
+        };
+        let Some(pipe) = fw.checkout_classic_render_pipe(self.uid, ready_only)? else {
+            /* Nothing ready to lease: the worker leases one under this claim. */
+            self.classic_render_claim.lock().kept = Some(claim);
+            return Ok(None);
+        };
+        let pair_id = pipe.pair_id;
+        let slot = match Arc::pin_init(
+            StampSlot::new_with_base(pair_id, pipe.stamp_base, self.status_page_ptr()),
+            GFP_KERNEL,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                fw.return_classic_render_pipe(pipe);
+                return Err(e);
             }
-        }
-        let mut guard = self.classic_render_pipe.lock();
-        if guard.is_none() {
-            /* `reclaim_before_lease` left no pair mapped here, and none can be quarantined while
-             * this queue is attached. Never map a second pair over one still mapped. */
-            if self.classic_render_mapped_pair.load(Ordering::Acquire) != u32::MAX {
-                return Err(EBUSY);
-            }
-            /* The claim counts against the calling process: on the worker, the one a KICK took. */
-            let kept = self.classic_render_claim.lock().kept.take();
-            let claim = match kept {
-                Some(claim) => claim,
-                None => self.quota.claim(QuotaKind::ClassicRenderPair)?,
-            };
-            let Some(pipe) = fw.checkout_classic_render_pipe(self.uid, inline)? else {
-                /* Nothing ready to lease: the worker leases one under this claim. */
-                self.classic_render_claim.lock().kept = Some(claim);
-                return Ok(false);
-            };
-            let pair_id = pipe.pair_id;
-            let slot = match Arc::pin_init(
-                StampSlot::new_with_base(pair_id, pipe.stamp_base, self.status_page_ptr()),
-                GFP_KERNEL,
-            ) {
-                Ok(s) => s,
-                Err(e) => {
-                    fw.return_classic_render_pipe(pipe);
-                    return Err(e);
+        };
+        /* Firmware writes each pass's ticks: they count as the VM's file's busy time. */
+        slot.set_usage(usage.clone());
+        let fs_stamp_cpu = (pipe.rgraph.cpu as usize) + CL_R_FS_USER_STAMP_OFF;
+        let watch = crate::fw::ProgressWatch {
+            timeout_ms: crate::module_parameters::hang_timeout_ms.value(),
+            tiling_stamp_cpu: (pipe.rgraph.cpu as usize) + CL_R_TA_USER_STAMP_OFF,
+            unit: pipe.pair_id,
+            sksm: None,
+        };
+        fw.register_slot(
+            pipe.fs_event_id,
+            slot.clone(),
+            fs_stamp_cpu,
+            self.asid(),
+            pipe.ta_event_id,
+            Some(watch),
+        );
+        Ok(Some(VmClassicRenderState {
+            fw: fw.clone(),
+            pipe,
+            stamp_slot: slot,
+            last_render_had_initbm: false,
+            claim,
+        }))
+    }
+
+    /// The VM holds its pair now: a claim a KICK took meanwhile is not needed.
+    fn note_classic_leased(&self) {
+        let mut c = self.classic_render_claim.lock();
+        c.leased = true;
+        drop(c.kept.take());
+    }
+
+    /// The backlog worker's preparation of this VM's pair, without the pair's lock
+    /// (`prepare_unlocked`): lease one if the VM holds none, make its pool, and zero another
+    /// VM's data once the pair has been idle `CLASSIC_REINIT_IDLE` and outside a recovery.
+    /// Returns the pair to put back, also on error: the next try goes on from it.
+    fn prepare_classic_pair(
+        &self,
+        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
+        fw: &Arc<Firmware>,
+        usage: &Arc<EngineTime>,
+        taken: Option<VmClassicRenderState>,
+    ) -> (Option<VmClassicRenderState>, Result) {
+        let mut st = match taken {
+            Some(st) => st,
+            None => {
+                /* `reclaim_before_lease` left no pair mapped here, and none can be quarantined
+                 * while this queue is attached. Never map a second pair over one still mapped. */
+                if self.classic_render_mapped_pair.load(Ordering::Acquire) != u32::MAX {
+                    return (None, Err(EBUSY));
                 }
-            };
-            /* Firmware writes each pass's ticks: they count as the VM's file's busy time. */
-            slot.set_usage(usage.clone());
-            let fs_stamp_cpu = (pipe.rgraph.cpu as usize) + CL_R_FS_USER_STAMP_OFF;
-            let watch = crate::fw::ProgressWatch {
-                timeout_ms: crate::module_parameters::hang_timeout_ms.value(),
-                tiling_stamp_cpu: (pipe.rgraph.cpu as usize) + CL_R_TA_USER_STAMP_OFF,
-                unit: pipe.pair_id,
-                sksm: None,
-            };
-            fw.register_slot(
-                pipe.fs_event_id,
-                slot.clone(),
-                fs_stamp_cpu,
-                self.asid(),
-                pipe.ta_event_id,
-                Some(watch),
-            );
-            *guard = Some(VmClassicRenderState {
-                fw: fw.clone(),
-                pipe,
-                stamp_slot: slot,
-                last_render_had_initbm: false,
-                claim,
-            });
-            /* Leased: a claim a KICK took meanwhile is not needed. */
-            let mut c = self.classic_render_claim.lock();
-            c.leased = true;
-            drop(c.kept.take());
-        }
-        let st = (*guard).as_mut().ok_or(ENODEV)?;
-        let mapped = self.classic_render_mapped_pair.load(Ordering::Acquire) == st.pipe.pair_id;
-        if inline
-            && !classic_ready_inline(
-                st.pipe.pool.as_deref().map(ClassicRenderPool::owner),
-                mapped,
-                self.uid,
-            )
-        {
-            return Ok(false);
-        }
+                match self.lease_classic_pair(fw, usage, false) {
+                    Ok(Some(st)) => {
+                        self.note_classic_leased();
+                        st
+                    }
+                    Ok(None) => return (None, Err(ENOSPC)),
+                    Err(e) => return (None, Err(e)),
+                }
+            }
+        };
         if st.pipe.pool.is_none() {
-            st.pipe.pool = Some(Self::create_classic_render_pool(
-                ddev,
-                fw,
-                self.spec,
-                st.pipe.pair_id,
-            )?);
+            match Self::create_classic_render_pool(ddev, fw, self.spec, st.pipe.pair_id) {
+                Ok(pool) => st.pipe.pool = Some(pool),
+                Err(e) => return (Some(st), Err(e)),
+            }
         }
-        let pair_id = st.pipe.pair_id;
-        if self.classic_render_mapped_pair.load(Ordering::Acquire) != pair_id {
-            let rp = st.pipe.pool.as_deref().ok_or(ENODEV)?;
-            /* The pair's pages may still hold another VM's data: scrub and re-seed them before
-             * they become visible here. On failure nothing is mapped and the owner is unchanged. */
-            let owner = rp.owner_vm_uid.load(Ordering::Acquire);
-            if owner != self.uid {
-                if owner != 0 {
+        if self.classic_render_mapped_pair.load(Ordering::Acquire) != st.pipe.pair_id {
+            if let Some(rp) = st.pipe.pool.as_deref() {
+                /* The pair's pages may still hold another VM's data: scrub and re-seed them
+                 * before they become visible here. On failure the owner is unchanged. */
+                let owner = rp.owner();
+                if owner != 0 && owner != self.uid {
                     Self::wait_classic_reinit_idle(st.pipe.idle_since);
                     /* Firmware may still use allocator state while it recovers. */
                     Self::wait_classic_recovery(fw);
-                    Self::scrub_classic_render_slots(rp, true)?;
-                }
-                rp.owner_vm_uid.store(self.uid, Ordering::Release);
-            }
-            let map_res: Result<u32> = (|| {
-                let mut g = self.inner.lock();
-                /* Every object lies inside a range of `CLASSIC_RENDER_CLIENT_RANGES`, which
-                 * teardown unmaps: the six pool ranges in order, then one span per pass slot. */
-                for (&range, pages) in CLASSIC_RENDER_CLIENT_RANGES.iter().zip([
-                    rp.pb_heap_pages.as_slice(),
-                    rp.uma_pool_pages.as_slice(),
-                    rp.uma_state_pages.as_slice(),
-                    rp.uma_list_pages.as_slice(),
-                    rp.uma_aux_fw.pages.as_slice(),
-                    rp.pb_pages_fw.pages.as_slice(),
-                ]) {
-                    Self::map_within(&mut g.pt, range, range.0, pages)?;
-                }
-                for (sl, &span) in rp
-                    .slots
-                    .iter()
-                    .zip(CLASSIC_RENDER_CLIENT_RANGES[6..].iter())
-                {
-                    for (base_va, pages) in [
-                        (sl.pre_gva[0], sl.pre0_pages.as_slice()),
-                        (sl.pre_gva[1], sl.pre1_pages.as_slice()),
-                        (sl.pre_gva[2], sl.pre2_pages.as_slice()),
-                        (sl.heap_gva, sl.heap_meta_pages.as_slice()),
-                        (sl.aux_gva, sl.aux_pages.as_slice()),
-                        (sl.scene_list_gva, sl.scene_list_pages.as_slice()),
-                        (sl.tpc_gva, sl.tpc_pages.as_slice()),
-                        (sl.tilemap_gva, sl.tilemap_pages.as_slice()),
-                        (sl.scene_user_gva, sl.scene_user_fw.pages.as_slice()),
-                    ] {
-                        Self::map_within(&mut g.pt, span, base_va, pages)?;
+                    if let Err(e) = Self::scrub_classic_render_slots(rp, true) {
+                        return (Some(st), Err(e));
                     }
-                }
-                Ok(g.binding.asid())
-            })();
-            match map_res {
-                Ok(asid) => self.tlbi_bound(asid),
-                Err(e) => {
-                    /* Remove the partial mapping. The VM keeps the leased pair unmapped: the
-                     * next render maps it again from the start, and when the VM gives the pair
-                     * back nothing of it is left mapped here. */
-                    self.unmap_classic_render_ranges();
-                    return Err(e);
+                    rp.owner_vm_uid.store(self.uid, Ordering::Release);
                 }
             }
-            self.classic_render_mapped_pair
-                .store(pair_id, Ordering::Release);
         }
-        Ok(true)
+        (Some(st), Ok(()))
+    }
+
+    /// Map the pair this VM holds (`guard`) here if it is not yet, under the pair's lock. Its
+    /// pool holds no VM's data, or this VM's own: other data is zeroed first
+    /// (`prepare_classic_pair`). On failure nothing is mapped.
+    fn map_classic_pair(&self, guard: &mut Option<VmClassicRenderState>) -> Result {
+        let st = guard.as_mut().ok_or(ENODEV)?;
+        let pair_id = st.pipe.pair_id;
+        if self.classic_render_mapped_pair.load(Ordering::Acquire) == pair_id {
+            return Ok(());
+        }
+        let rp = st.pipe.pool.as_deref().ok_or(ENODEV)?;
+        match rp.owner() {
+            0 => rp.owner_vm_uid.store(self.uid, Ordering::Release),
+            owner if owner == self.uid => {}
+            _ => return Err(EBUSY),
+        }
+        let map_res: Result<u32> = (|| {
+            let mut g = self.inner.lock();
+            /* Every object lies inside a range of `CLASSIC_RENDER_CLIENT_RANGES`, which
+             * teardown unmaps: the six pool ranges in order, then one span per pass slot. */
+            for (&range, pages) in CLASSIC_RENDER_CLIENT_RANGES.iter().zip([
+                rp.pb_heap_pages.as_slice(),
+                rp.uma_pool_pages.as_slice(),
+                rp.uma_state_pages.as_slice(),
+                rp.uma_list_pages.as_slice(),
+                rp.uma_aux_fw.pages.as_slice(),
+                rp.pb_pages_fw.pages.as_slice(),
+            ]) {
+                Self::map_within(&mut g.pt, range, range.0, pages)?;
+            }
+            for (sl, &span) in rp
+                .slots
+                .iter()
+                .zip(CLASSIC_RENDER_CLIENT_RANGES[6..].iter())
+            {
+                for (base_va, pages) in [
+                    (sl.pre_gva[0], sl.pre0_pages.as_slice()),
+                    (sl.pre_gva[1], sl.pre1_pages.as_slice()),
+                    (sl.pre_gva[2], sl.pre2_pages.as_slice()),
+                    (sl.heap_gva, sl.heap_meta_pages.as_slice()),
+                    (sl.aux_gva, sl.aux_pages.as_slice()),
+                    (sl.scene_list_gva, sl.scene_list_pages.as_slice()),
+                    (sl.tpc_gva, sl.tpc_pages.as_slice()),
+                    (sl.tilemap_gva, sl.tilemap_pages.as_slice()),
+                    (sl.scene_user_gva, sl.scene_user_fw.pages.as_slice()),
+                ] {
+                    Self::map_within(&mut g.pt, span, base_va, pages)?;
+                }
+            }
+            Ok(g.binding.asid())
+        })();
+        match map_res {
+            Ok(asid) => self.tlbi_bound(asid),
+            Err(e) => {
+                /* Remove the partial mapping. The VM keeps the leased pair unmapped: the
+                 * next render maps it again from the start, and when the VM gives the pair
+                 * back nothing of it is left mapped here. */
+                self.unmap_classic_render_ranges();
+                return Err(e);
+            }
+        }
+        self.classic_render_mapped_pair
+            .store(pair_id, Ordering::Release);
+        Ok(())
     }
 
     /// Whether firmware is done with pass slot `rslot`'s last job: both TA and FS completion
