@@ -582,7 +582,10 @@ const GLOBALS_FIXED: &[(usize, u32)] = &[
     (0xe28, 3),
     (0x24, 3000),
     (0x998, 40),
-    (0x99c, 10),
+    // TA progress-check interval: 100 polls, as the M3 runtime uses for long vertex
+    // loops (see g14_v27_2_abi.rs). 10 is about 40 ms, which a render beside a long
+    // compute dispatch can exceed while it waits.
+    (0x99c, 100),
     (0x9a0, 250),
     (CORE_IDLE_OFF_DELAY, SHORT_IDLE_MS),
     (FENDER_IDLE_OFF_DELAY, LONG_IDLE_MS),
