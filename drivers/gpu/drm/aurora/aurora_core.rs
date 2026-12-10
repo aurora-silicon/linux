@@ -3988,9 +3988,99 @@ mod tests {
         assert!(!fw::classic_pipe_reclaimable(false, true, 5, 6));
     }
 
+    /// A command a restart publishes again keeps the watchdog's account of it, and its first
+    /// expiry after the restart is free, as stock keeps a job's timeout data across its replay
+    /// (`take_replay_timeout`, g17/job.rs:618-621). J700 boot 970922e7, conc-fault-c arm 2's
+    /// injector round 1 (round time): the injector's `g16pair hang-compute` reached the head of
+    /// QID 45 at +2.0 s and was renewed for sharing every 2 s, 13 times by +28 s. At +29.6 s
+    /// firmware restarted the GPU for another VM's page fault (`fw event tag=4
+    /// w=[0x0,0x0,0x29,0x0] fault_info=0x84e9260211`, `blamed_qid=41 asid=19`), and published
+    /// again the hang with 3 commands behind it. Its account started over: no `watchdog gave up`
+    /// came before firmware crashed at +56.5 s. Kept, it gives up at +35.6 s.
+    #[test]
+    fn test_sksm_watchdog_replay_keeps_account() {
+        use fence::FwTimes;
+        use fw::{sksm_head_watch, sksm_renewal, HeadWatch, Renewal};
+        use kernel::dma_fence::RawDmaFence;
+        const MS: u64 = 1_000_000;
+        const POLL: u64 = 2000 * MS;
+        /* The restart record's stamp word names the blamed queue: QID 41, the faulting VM's. */
+        assert_eq!(fw::restart_blamed_qid(0x29), 41);
+        let base = 1_000 * MS;
+        let at = |ms: u64| base + ms * MS;
+        /* Expiries from `since` on, the GPU shared throughout, as the 4 set X clients kept it:
+         * the round time of each renewal until the watchdog gives up. */
+        let run = |head: &mut HeadWatch, until: u64| -> Option<u64> {
+            loop {
+                let now = head.next_expiry;
+                if now > at(until) {
+                    return None;
+                }
+                let at_head = (now - head.origin) / MS;
+                if sksm_renewal(head, at_head, 2000, true, None).is_none() {
+                    return Some((now - base) / MS);
+                }
+                head.next_expiry = now + POLL;
+            }
+        };
+        let mut head = sksm_head_watch(at(2000), None, POLL);
+        assert_eq!(run(&mut head, 29_000), None);
+        assert_eq!(head.shared, 13);
+        let account = head.account();
+        assert_eq!(account.origin, at(2000));
+
+        /* The hang is the head of its slot when the restart comes; firmware had not written its
+         * words, so the restart keeps it, and then retires it without running it. */
+        let slot = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(45, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        ));
+        let unrun: [u64; 2] = [0, 0];
+        let (hang, s1) = ok!(slot.push_full(
+            &mut ok!(slot.prepare(true)),
+            None,
+            FwTimes::G17pCompute([0; 2]),
+        ));
+        slot.set_ticks(s1, unrun.as_ptr());
+        slot.set_head_watch(account);
+        assert_eq!(slot.mark_g17p_restart(false), (0, 1));
+        assert_eq!(slot.retire_hardirq(s1, 1), 0);
+        let mut parked: KVec<fence::Parked> = KVec::new();
+        ok!(parked.reserve(fence::STAMP_RING_SIZE, GFP_KERNEL));
+        slot.take_set(&mut parked);
+        let p = ok!(parked.first());
+        assert_eq!(p.fence.raw(), hang.raw());
+        assert_eq!(p.watch, Some(account));
+        /* Published again with it: the watchdog takes it up once. */
+        let mut prep = slot.prepare_replay(&p.fence, true, p.replays + 1, p.watch);
+        ok!(slot.push_full(&mut prep, None, FwTimes::G17pCompute([0; 2])));
+        assert_eq!(slot.take_head_carry(), Some(account));
+        assert_eq!(slot.take_head_carry(), None);
+
+        /* Kept: a free expiry, its 14th sharing renewal, and then it fails at +35.6 s. */
+        let mut kept = sksm_head_watch(at(29_611), Some(account), POLL);
+        let mut first = kept;
+        assert_eq!(
+            sksm_renewal(&mut first, 31_611 - 2000, 2000, true, None),
+            Some(Renewal::Replayed)
+        );
+        assert_eq!(run(&mut kept, 60_000), Some(35_611));
+        assert_eq!(kept.shared, 14);
+        /* Started over, it would have run to +59.6 s, past the firmware crash at +56.5 s. */
+        let mut fresh = sksm_head_watch(at(29_611), None, POLL);
+        assert_eq!(run(&mut fresh, 60_000), Some(59_611));
+        /* A head reached without a restart starts its own account, as before. */
+        let new = sksm_head_watch(at(40_000), None, POLL);
+        assert!(new.origin == at(40_000) && !new.replayed && new.shared == 0);
+        slot.abort_all(ENODATA);
+    }
+
     #[test]
     fn test_sksm_watchdog_rules() {
-        use fw::{sksm_allowance_ms, sksm_renew, HeadWatch};
+        use fw::{sksm_allowance_ms, sksm_renewal, HeadWatch};
+        let sksm_renew = |h: &mut HeadWatch, at: u64, a: u32, shared: bool, b: Option<bool>| {
+            sksm_renewal(h, at, a, shared, b).is_some()
+        };
         /* Stock `allowance_ms`: never below the 2 s default, never above 30 s. */
         assert_eq!(sksm_allowance_ms(0), 2000);
         assert_eq!(sksm_allowance_ms(500), 2000);
@@ -4738,7 +4828,7 @@ mod tests {
         assert_eq!(p1.fence.raw(), f1.raw());
         assert!(slot.kept_since().is_none());
         /* Published again under its own fence, it runs and retires with it. */
-        let mut prep = slot.prepare_replay(&p1.fence, false, p1.replays + 1);
+        let mut prep = slot.prepare_replay(&p1.fence, false, p1.replays + 1, p1.watch);
         first = [100, 200];
         core::hint::black_box(&first);
         let (again, s3) = ok!(slot.push_full(&mut prep, None, FwTimes::G17pRender(first.as_ptr())));
@@ -4755,7 +4845,7 @@ mod tests {
         ok!(taken.reserve(fence::STAMP_RING_SIZE, GFP_KERNEL));
         slot.take_set(&mut taken);
         let px = ok!(taken.first());
-        let mut prep = slot.prepare_replay(&px.fence, false, fence::MAX_REPLAYS);
+        let mut prep = slot.prepare_replay(&px.fence, false, fence::MAX_REPLAYS, px.watch);
         let (again, sy) = ok!(slot.push_full(&mut prep, None, FwTimes::G17pRender(unrun.as_ptr())));
         assert_eq!(again.raw(), fx.raw());
         assert_eq!(slot.mark_g17p_restart(false), (0, 1));
@@ -4766,7 +4856,7 @@ mod tests {
         assert_eq!(error(&fx), ENODATA.to_errno());
         /* A replay push undone leaves the fence to its queue, which ends it. */
         let p2 = ok!(parked.get(1));
-        let mut prep = slot.prepare_replay(&p2.fence, false, p2.replays + 1);
+        let mut prep = slot.prepare_replay(&p2.fence, false, p2.replays + 1, p2.watch);
         let (_, s4) = ok!(slot.push_full(&mut prep, None, FwTimes::G17pRender(unrun.as_ptr())));
         assert!(slot.rollback(s4, EIO));
         assert!(!signalled(&f2));

@@ -430,6 +430,24 @@ struct StampEntry {
     /// G17P compute: its `[start, end]` timestamp words, which firmware writes as it runs it
     /// (`set_ticks`); null until set.
     ticks: *const u64,
+    /// The SKSM watchdog's account of it while it is the oldest pending command
+    /// (`set_head_watch`). It goes with the command when a restart takes it to publish it again
+    /// (`take_set`), as stock keeps a job's renewals across its replay (`Job::timeout_data`,
+    /// g17/job.rs:605-616).
+    watch: Option<WatchAccount>,
+    /// Published again with the account it had (`prepare_replay`), which the watchdog takes up
+    /// once (`take_head_carry`).
+    watch_carried: bool,
+}
+
+/// What the SKSM watchdog has granted a command (`fw::HeadWatch`): when it first reached the head
+/// of its queue, from which its allowance counts, and the renewals it had.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WatchAccount {
+    pub(crate) origin: u64,
+    pub(crate) shared: u8,
+    pub(crate) deferrals: u8,
+    pub(crate) excused: u32,
 }
 
 impl StampEntry {
@@ -449,6 +467,8 @@ impl StampEntry {
             released: false,
             replays: 0,
             ticks: core::ptr::null(),
+            watch: None,
+            watch_carried: false,
         }
     }
 }
@@ -640,6 +660,8 @@ pub(crate) struct Parked {
     pub(crate) timestamps: Option<KVec<TimestampWrite>>,
     /// Its republications so far.
     pub(crate) replays: u8,
+    /// The watchdog's account of it, if it was the oldest pending command (`set_head_watch`).
+    pub(crate) watch: Option<WatchAccount>,
 }
 
 /// `[start, end]` of a G17P compute command's timestamp words, 0 while unwritten.
@@ -657,6 +679,8 @@ pub(crate) struct StampPrep {
     /// A command published again after a restart dropped it (`prepare_replay`): its
     /// republications, this one included; 0 for a new command.
     replays: u8,
+    /// And the watchdog's account it had (`Parked::watch`).
+    watch: Option<WatchAccount>,
 }
 
 struct StampSlotInner {
@@ -1070,17 +1094,26 @@ impl StampSlot {
             is_compute,
             stale: None,
             replays: 0,
+            watch: None,
         })
     }
 
     /// What `push_full` takes to publish again, under its own `fence`, a command a restart
-    /// dropped unexecuted (`take_set`), for the `replays`th time. Allocates nothing.
-    pub(crate) fn prepare_replay(&self, fence: &Fence, is_compute: bool, replays: u8) -> StampPrep {
+    /// dropped unexecuted (`take_set`), for the `replays`th time, with the watchdog's account it
+    /// had (`watch`). Allocates nothing.
+    pub(crate) fn prepare_replay(
+        &self,
+        fence: &Fence,
+        is_compute: bool,
+        replays: u8,
+        watch: Option<WatchAccount>,
+    ) -> StampPrep {
         StampPrep {
             fence: Some(fence.clone()),
             is_compute,
             stale: None,
             replays,
+            watch,
         }
     }
 
@@ -1126,6 +1159,8 @@ impl StampSlot {
                 released: false,
                 replays: prep.replays,
                 ticks: core::ptr::null(),
+                watch: prep.watch,
+                watch_carried: prep.watch.is_some(),
             },
         );
         g.head = g.head.wrapping_add(1);
@@ -1402,6 +1437,7 @@ impl StampSlot {
                 fence,
                 timestamps: e.timestamps.take(),
                 replays: e.replays,
+                watch: e.watch,
             };
             e.unstarted_at_restart = false;
             e.released = false;
@@ -1513,6 +1549,31 @@ impl StampSlot {
     pub(crate) fn head_published(&self) -> Option<u64> {
         let g = self.inner.lock();
         (g.head != g.tail).then(|| g.ring[g.tail & STAMP_RING_MASK].published)
+    }
+
+    /// The SKSM watchdog's account of the oldest pending command, kept with it
+    /// (`StampEntry::watch`).
+    pub(crate) fn set_head_watch(&self, account: WatchAccount) {
+        let mut g = self.inner.lock();
+        if g.head != g.tail {
+            let idx = g.tail & STAMP_RING_MASK;
+            g.ring[idx].watch = Some(account);
+        }
+    }
+
+    /// The account the oldest pending command was published again with after a restart
+    /// (`prepare_replay`), once: the watchdog takes it up instead of starting a new one.
+    pub(crate) fn take_head_carry(&self) -> Option<WatchAccount> {
+        let mut g = self.inner.lock();
+        if g.head == g.tail {
+            return None;
+        }
+        let idx = g.tail & STAMP_RING_MASK;
+        let e = &mut g.ring[idx];
+        if !core::mem::take(&mut e.watch_carried) {
+            return None;
+        }
+        e.watch
     }
 
     /// The latest publication ordinal among the commands this slot retired, and when it last

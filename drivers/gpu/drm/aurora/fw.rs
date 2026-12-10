@@ -1967,45 +1967,111 @@ struct SlotEntry {
 pub(crate) struct HeadWatch {
     /// The head this account is for (`StampSlot::progress_since`); 0 for none.
     since: u64,
-    next_expiry: u64,
+    pub(crate) next_expiry: u64,
+    /// When the command first reached the head, from which its allowance counts: `since`,
+    /// unless a restart published it again (`sksm_head_watch`).
+    pub(crate) origin: u64,
+    /// A restart published it again, and its next expiry renews it without counting.
+    pub(crate) replayed: bool,
     pub(crate) shared: u8,
     pub(crate) deferrals: u8,
     pub(crate) excused: u32,
 }
 
-/// Whether the SKSM watchdog renews a head at an expiry (`Firmware::check_sksm_head`), by stock
-/// G17's rules in their order (`false_timeout`, g17/job.rs:612-660; g17/timeout.rs): it has been
+impl HeadWatch {
+    /// What the account has granted, kept with the command (`StampSlot::set_head_watch`).
+    pub(crate) fn account(&self) -> crate::fence::WatchAccount {
+        crate::fence::WatchAccount {
+            origin: self.origin,
+            shared: self.shared,
+            deferrals: self.deferrals,
+            excused: self.excused,
+        }
+    }
+}
+
+/// The account of a command that became the head of its queue at `since`, its first expiry a
+/// poll later. One a restart took and published again comes with the account it had (`carried`,
+/// `StampSlot::take_head_carry`): its renewals and the time its allowance counts from stay, and
+/// its next expiry is free, as stock keeps a job's timeout data across its replay and lets the
+/// first expiry after it pass (`take_replay_timeout`, g17/job.rs:618-621,
+/// g17/completion.rs:784-824). Starting it over gave a hung command a second allowance and a
+/// second thirty seconds of sharing renewals after every restart.
+pub(crate) fn sksm_head_watch(
+    since: u64,
+    carried: Option<crate::fence::WatchAccount>,
+    poll_ns: u64,
+) -> HeadWatch {
+    let mut head = HeadWatch {
+        since,
+        next_expiry: since.saturating_add(poll_ns),
+        origin: since,
+        ..HeadWatch::default()
+    };
+    if let Some(a) = carried {
+        head.origin = a.origin;
+        head.replayed = true;
+        head.shared = a.shared;
+        head.deferrals = a.deferrals;
+        head.excused = a.excused;
+    }
+    head
+}
+
+/// Why the SKSM watchdog renewed a head (`sksm_renewal`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Renewal {
+    /// Inside the allowance its queue asked for.
+    Allowance,
+    /// The first expiry after a restart published it again.
+    Replayed,
+    /// The GPU is shared.
+    Shared,
+    /// Behind another VM's older command that is inside its own longer allowance.
+    Excused,
+    /// Behind another VM's older command.
+    Deferred,
+    /// Behind another VM's older command, past its deferrals: that one's watchdog settles it.
+    Waiting,
+}
+
+/// Whether the SKSM watchdog renews a head at an expiry (`Firmware::check_sksm_head`), and why,
+/// by stock G17's rules in their order (`false_timeout`, g17/job.rs:612-660; g17/timeout.rs): a
+/// head a restart published again passes its first expiry (`HeadWatch::replayed`); it has been
 /// at the head `at_head_ms` of its queue's `allowance_ms`; the GPU is `shared` by the sharing
 /// rule; `blocker` is another VM's older pending command, `Some(true)` while that one is inside
 /// its own longer allowance. Counts the renewal in `head`.
-pub(crate) fn sksm_renew(
+pub(crate) fn sksm_renewal(
     head: &mut HeadWatch,
     at_head_ms: u64,
     allowance_ms: u32,
     shared: bool,
     blocker: Option<bool>,
-) -> bool {
+) -> Option<Renewal> {
+    if core::mem::take(&mut head.replayed) {
+        return Some(Renewal::Replayed);
+    }
     if at_head_ms < u64::from(allowance_ms) {
         if allowance_ms > SKSM_DEFAULT_ALLOWANCE_MS {
             head.shared = (head.shared + 1).min(SKSM_SHARED_RENEWALS);
         }
-        return true;
+        return Some(Renewal::Allowance);
     }
     if shared && head.shared < SKSM_SHARED_RENEWALS {
         head.shared += 1;
-        return true;
+        return Some(Renewal::Shared);
     }
     match blocker {
-        None => false,
+        None => None,
         Some(true) if head.excused < SKSM_EXCUSE_LIMIT => {
             head.excused += 1;
-            true
+            Some(Renewal::Excused)
         }
         Some(_) if head.deferrals < SKSM_MAX_RENEWALS => {
             head.deferrals += 1;
-            true
+            Some(Renewal::Deferred)
         }
-        Some(_) => true,
+        Some(_) => Some(Renewal::Waiting),
     }
 }
 
@@ -8936,11 +9002,7 @@ impl Firmware {
         let mut head = if e.head.since == since {
             e.head
         } else {
-            HeadWatch {
-                since,
-                next_expiry: since.saturating_add(poll_ns),
-                ..HeadWatch::default()
-            }
+            sksm_head_watch(since, e.slot.take_head_carry(), poll_ns)
         };
         let decided = if now < head.next_expiry {
             None
@@ -8948,7 +9010,7 @@ impl Firmware {
             let own = e.slot.head_published().unwrap_or(0);
             let asid = e.asid;
             let allowance = sksm_allowance_ms(e.slot.allowance_ms());
-            let at_head = now.saturating_sub(since);
+            let at_head = now.saturating_sub(head.origin);
             let shared = if self.spec.is_m5_family() {
                 own != 0 && facts.newest > own && live(facts.newest_at)
             } else {
@@ -8967,15 +9029,36 @@ impl Firmware {
                 .min_by_key(|&(published, _)| published)
                 .map(|(_, o)| {
                     let a = sksm_allowance_ms(o.slot.allowance_ms());
-                    a > SKSM_DEFAULT_ALLOWANCE_MS
+                    let inside = a > SKSM_DEFAULT_ALLOWANCE_MS
                         && o.slot
                             .progress_since()
-                            .is_some_and(|s| now.saturating_sub(s) < u64::from(a) * NS_PER_MS)
+                            .is_some_and(|s| now.saturating_sub(s) < u64::from(a) * NS_PER_MS);
+                    (o.asid, inside)
                 });
             let at_head_ms = at_head / NS_PER_MS;
-            let renew = sksm_renew(&mut head, at_head_ms, allowance, shared, blocker);
-            if renew {
+            let renewal = sksm_renewal(
+                &mut head,
+                at_head_ms,
+                allowance,
+                shared,
+                blocker.map(|(_, inside)| inside),
+            );
+            if let Some(why) = renewal {
                 head.next_expiry = now.saturating_add(poll_ns);
+                e.slot.set_head_watch(head.account());
+                if why != Renewal::Allowance {
+                    let render = e.watch.and_then(|w| w.sksm).is_some_and(|w| w.render);
+                    self.log_sksm_renewal(
+                        why,
+                        render,
+                        asid,
+                        i,
+                        at_head_ms,
+                        allowance,
+                        &head,
+                        blocker.map(|(b, _)| b),
+                    );
+                }
                 None
             } else {
                 let w = e.watch.and_then(|w| w.sksm);
@@ -9034,6 +9117,55 @@ impl Firmware {
             o.slot.time_out_all(ETIMEDOUT);
             o.slot.kick_worker();
         }
+    }
+
+    /// Say why the watchdog renewed a command past its allowance, at each such expiry, so that a
+    /// hang's timeline shows in the log up to its `watchdog gave up` line.
+    #[allow(clippy::too_many_arguments)]
+    fn log_sksm_renewal(
+        &self,
+        why: Renewal,
+        render: bool,
+        asid: u32,
+        qid: usize,
+        at_head_ms: u64,
+        allowance_ms: u32,
+        head: &HeadWatch,
+        blocker: Option<u32>,
+    ) {
+        if self.raw_dev.is_null() {
+            return;
+        }
+        // SAFETY: `raw_dev` is live for `Firmware` lifetime.
+        let dev: &kernel::device::Device =
+            unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+        let reason = match why {
+            Renewal::Allowance => "inside its allowance",
+            Renewal::Replayed => "a restart published it again; its renewals are kept",
+            Renewal::Shared => "the GPU is shared",
+            Renewal::Excused => "behind another VM's older command inside that one's allowance",
+            Renewal::Deferred => "behind another VM's older command",
+            Renewal::Waiting => {
+                "behind another VM's older command, past its deferrals; that one's watchdog settles it"
+            }
+        };
+        dev_info!(
+            dev,
+            "watchdog renewed a {} command of asid {} (QID {}): {} (blocker asid {}); at the head {} ms, allowance {} ms, sharing renewals {}/{}, deferrals {}/{}, excused {}/{}\n",
+            if render { "render" } else { "compute" },
+            asid,
+            qid,
+            reason,
+            blocker.map_or(-1, i64::from),
+            at_head_ms,
+            allowance_ms,
+            head.shared,
+            SKSM_SHARED_RENEWALS,
+            head.deferrals,
+            SKSM_MAX_RENEWALS,
+            head.excused,
+            SKSM_EXCUSE_LIMIT,
+        );
     }
 
     /// Say why the watchdog failed a VM's work (stock `gave_up`, g17/runtime/backend.rs:

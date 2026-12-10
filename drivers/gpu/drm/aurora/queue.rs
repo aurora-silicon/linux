@@ -7285,11 +7285,12 @@ impl Queue {
 
             for (ci, cmd) in cmds.iter().enumerate() {
                 /* A replay's command is published again under the fence it had, its
-                 * republications counted (`Deferred::replay`). */
+                 * republications counted and the watchdog's account of it kept
+                 * (`Deferred::replay`). */
                 let replay = head
                     .as_ref()
                     .and_then(|h| h.replay.get(h.next))
-                    .map(|r| (r.parked.fence.clone(), r.parked.replays));
+                    .map(|r| (r.parked.fence.clone(), r.parked.replays, r.parked.watch));
                 /* It waits for the command it waited for in firmware at its first publication
                  * to end: the head goes back to the backlog kept behind it (`Deferred::gate`).
                  * Once that one failed, it is cancelled with the rest (stock
@@ -8031,9 +8032,9 @@ impl Queue {
 
                     /* The command's fence, allocated before the kick gate; declared before the gate's
                      * guard, so what the push replaces is released after the gate. */
-                    let mut stamp_prep: StampPrep = if let Some((f, n)) = replay.as_ref() {
+                    let mut stamp_prep: StampPrep = if let Some((f, n, w)) = replay.as_ref() {
                         let slot = if is_compute { &comp_slot } else { &rend_slot };
-                        slot.prepare_replay(f, is_compute, n.saturating_add(1))
+                        slot.prepare_replay(f, is_compute, n.saturating_add(1), *w)
                     } else if is_compute {
                         comp_slot.prepare(true)?
                     } else if self.spec.is_classic() {
