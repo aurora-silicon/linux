@@ -5104,8 +5104,7 @@ impl Firmware {
                 if st.is_null() || tx.work_rings[ch].is_null() {
                     return Err(ENODEV);
                 }
-                shim::flush_inval_range(st.cast::<u8>(), core::mem::size_of::<FwRingState>());
-                // SAFETY: `st` is a valid device-lifetime `FwRingState`.
+                // SAFETY: `st` is a valid device-lifetime `FwRingState`, write-combined.
                 let (cons, cons_b) = unsafe {
                     (
                         u32::from_le(core::ptr::read_volatile(&raw const (*st).consumer)),
@@ -5362,7 +5361,6 @@ impl Firmware {
         unsafe {
             core::ptr::write_volatile(&raw mut (*st).producer, next.to_le());
         }
-        shim::clean_range(st.cast::<u8>(), core::mem::size_of::<FwRingState>());
         shim::dsb_sy();
     }
 
@@ -5488,7 +5486,6 @@ impl Firmware {
         for _ in 0..8 {
             // SAFETY: `base` points into live `priv_cluster` (`status_config`, `off_slots + 256` within `priv_cluster`).
             unsafe {
-                shim::flush_inval_range(base.add(off_hist & !63), 128);
                 let g0 = u32::from_le(core::ptr::read_volatile(base.add(off_gen).cast::<u32>()));
                 if (g0 & 1) != 0 {
                     core::hint::spin_loop();
@@ -5525,7 +5522,6 @@ impl Firmware {
                 let slot_ptr = base.add(off_slots + idx);
                 let nv = core::ptr::read_volatile(slot_ptr).wrapping_add(submissions);
                 core::ptr::write_volatile(slot_ptr, nv);
-                shim::clean_range(base.add((off_slots + idx) & !63), 64);
                 shim::dsb_sy();
                 return;
             }

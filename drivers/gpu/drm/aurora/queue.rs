@@ -3263,7 +3263,6 @@ impl SksmComputeGraph {
         unsafe {
             core::ptr::write_volatile(self.graph.cpu.add(off).cast::<u64>(), item_va.to_le());
         }
-        self.graph.clean_range_nodsb(off & !63, 64);
         self.item_prod = (self.item_prod + 1) % SKSM_ITEM_RING_ENTRIES;
     }
 
@@ -3277,14 +3276,12 @@ impl SksmComputeGraph {
                 self.item_prod.to_le(),
             );
         }
-        self.graph.clean_range(SKSM_GRAPH_CURSORS_OFF, 0x80);
         shim::dsb_sy();
     }
 
     fn read_item_done(&self) -> u32 {
         // SAFETY: `SKSM_GRAPH_CURSORS_OFF` is inside `graph`.
         unsafe {
-            shim::flush_inval_range(self.graph.cpu.add(SKSM_GRAPH_CURSORS_OFF), 64);
             u32::from_le(core::ptr::read_volatile(
                 self.graph.cpu.add(SKSM_GRAPH_CURSORS_OFF).cast::<u32>(),
             ))
@@ -4832,7 +4829,6 @@ impl SksmRenderGraph {
         unsafe {
             core::ptr::write_volatile(self.queues.cpu.add(off).cast::<u64>(), item_va.to_le());
         }
-        self.queues.clean_range(off & !63, 64);
         self.ta_item_prod = (self.ta_item_prod + 1) % SKSM_ITEM_RING_ENTRIES;
     }
 
@@ -4843,7 +4839,6 @@ impl SksmRenderGraph {
         unsafe {
             core::ptr::write_volatile(self.queues.cpu.add(off).cast::<u64>(), item_va.to_le());
         }
-        self.queues.clean_range(off & !63, 64);
         self.fs_item_prod = (self.fs_item_prod + 1) % SKSM_ITEM_RING_ENTRIES;
     }
 
@@ -4857,7 +4852,6 @@ impl SksmRenderGraph {
                 self.fs_item_prod.to_le(),
             );
         }
-        self.queues.clean_range(0x9080, 0x80);
         shim::dsb_sy();
     }
 
@@ -4871,7 +4865,6 @@ impl SksmRenderGraph {
                 self.ta_item_prod.to_le(),
             );
         }
-        self.queues.clean_range(0x9000, 0x80);
         shim::dsb_sy();
     }
 
@@ -4888,14 +4881,12 @@ impl SksmRenderGraph {
                 self.ta_item_prod.to_le(),
             );
         }
-        self.queues.clean_range(0x9000, 0x100);
         shim::dsb_sy();
     }
 
     fn read_pair_done(&self) -> (u32, u32) {
         // SAFETY: `0x9000` and `0x9080` lie inside `queues`.
         unsafe {
-            shim::flush_inval_range(self.queues.cpu.add(0x9000), 0x100);
             (
                 u32::from_le(core::ptr::read_volatile(
                     self.queues.cpu.add(0x9000).cast::<u32>(),
