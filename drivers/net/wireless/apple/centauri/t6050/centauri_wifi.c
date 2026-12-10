@@ -3038,23 +3038,51 @@ static int eapol_to_firmware(struct centauri_t6050_wifi *wifi)
 }
 
 /* Restart the interface when this join leaves EAPOL to the other side. */
-static int host_rule_switch(struct centauri_t6050_wifi *wifi)
+/* Configure the stopped interface with EAPOL left to the given side. */
+static int host_rule_start(struct centauri_t6050_wifi *wifi, bool host)
 {
 	int ret;
 
-	if (wifi->host_rule == wifi->host_secured)
+	wifi->host_rule = host;
+	ret = host ? 0 : eapol_to_firmware(wifi);
+	if (!ret)
+		ret = station_configure(wifi, wifi->netdev->dev_addr);
+	wifi->configured = !ret;
+	return ret;
+}
+
+static int host_rule_switch(struct centauri_t6050_wifi *wifi)
+{
+	bool old = wifi->host_rule;
+	int ret, restore;
+
+	if (old == wifi->host_secured)
 		return 0;
 	ret = station_stop(wifi);
 	if (ret)
 		return ret;
-	wifi->host_rule = wifi->host_secured;
 	wifi->configured = false;
-	ret = wifi->host_rule ? 0 : eapol_to_firmware(wifi);
-	if (!ret)
-		ret = station_configure(wifi, wifi->netdev->dev_addr);
-	wifi->configured = !ret;
+	ret = host_rule_start(wifi, wifi->host_secured);
+	/*
+	 * Refused: this join fails, but the interface goes back to how it was,
+	 * for the next one. A transport fault has its recovery on the way; a
+	 * refused restore asks for the same.
+	 */
+	if (ret && !wifi->command_failed && !READ_ONCE(wifi->stopping)) {
+		restore = host_rule_start(wifi, old);
+		if (restore && !wifi->command_failed) {
+			dev_err(&wifi->control->pdev->dev,
+				"Wi-Fi interface restore failed: %d (switch: %d)\n",
+				restore, ret);
+			command_fault(wifi);
+			if (!wifi->pm_prepared)
+				centauri_t6050_fault_report(wifi->control,
+							    "interface restore");
+		}
+	}
 	/* What the old interface still reported is not about this join. */
-	drain(wifi);
+	if (!wifi->command_failed)
+		drain(wifi);
 	wifi->connect_event = false;
 	WRITE_ONCE(wifi->disconnect_event, false);
 	return ret;
@@ -4856,8 +4884,11 @@ out:
 	return ret;
 }
 
-/* Let the EAPOL frames already posted go out before the key encrypts them. */
-static void eapol_flush(struct centauri_t6050_wifi *wifi)
+/*
+ * Let the EAPOL frames already posted go out before the key is in: whether
+ * they all did.
+ */
+static bool eapol_flush(struct centauri_t6050_wifi *wifi)
 {
 	unsigned long deadline = jiffies + msecs_to_jiffies(100);
 	bool pending;
@@ -4871,6 +4902,7 @@ static void eapol_flush(struct centauri_t6050_wifi *wifi)
 		if (pending)
 			usleep_range(500, 1000);
 	} while (pending && time_before(jiffies, deadline));
+	return !pending;
 }
 
 /*
@@ -4899,8 +4931,13 @@ static int wifi_add_key(struct wiphy *wiphy, struct wireless_dev *wdev,
 		ret = -ENOTCONN;
 		goto out;
 	}
-	if (pairwise && !wifi->host_keyed)
-		eapol_flush(wifi);
+	if (pairwise && !wifi->host_keyed && !eapol_flush(wifi)) {
+		/* The port stays closed; the client ends this attempt. */
+		dev_warn(&wifi->control->pdev->dev,
+			 "Wi-Fi key refused: EAPOL frames not sent\n");
+		ret = -ETIMEDOUT;
+		goto out;
+	}
 	memcpy(payload, wifi->bssid, ETH_ALEN);
 	payload[6] = pairwise ? 1 : 2;
 	payload[7] = key_index;
@@ -4920,12 +4957,37 @@ out:
 	return ret;
 }
 
-/* The firmware drops the keys with the association. */
+/*
+ * The firmware drops the keys with the association, and no command is known
+ * that removes one before. So removing the pairwise key closes the port and
+ * leaves the AP; a group key alone cannot be removed.
+ */
 static int wifi_del_key(struct wiphy *wiphy, struct wireless_dev *wdev,
 			int link_id, u8 key_index, bool pairwise,
 			const u8 *mac_addr)
 {
-	return 0;
+	struct centauri_t6050_wifi *wifi =
+		*(struct centauri_t6050_wifi **)wiphy_priv(wiphy);
+	bool leave = false;
+	int ret = 0;
+
+	if (wdev != &wifi->wdev || link_id > 0)
+		return -EOPNOTSUPP;
+	mutex_lock(&wifi->lock);
+	if (!wifi->connected) {
+		/* Its keys went with the association. */
+	} else if (!wifi->host_secured || !pairwise) {
+		ret = -EOPNOTSUPP;
+	} else if (key_index ||
+		   (mac_addr && !ether_addr_equal(mac_addr, wifi->bssid))) {
+		ret = -ENOENT;
+	} else {
+		WRITE_ONCE(wifi->host_keyed, false);
+		leave = true;
+	}
+	mutex_unlock(&wifi->lock);
+	return leave ? wifi_disconnect(wiphy, wdev->netdev,
+				       WLAN_REASON_DEAUTH_LEAVING) : ret;
 }
 
 /* CCMP pairwise key 0 is the only key the station sends with. */
