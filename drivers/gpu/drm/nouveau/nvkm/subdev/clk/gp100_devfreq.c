@@ -56,6 +56,7 @@ struct gp100_devfreq {
 	struct dev_pm_qos_request boost_req;
 	struct delayed_work unboost_work;
 	bool boost_req_added;
+	unsigned int boost_ms;
 	unsigned long boost_hz;
 	unsigned long opp_hz[GP100_DEVFREQ_MAX_OPPS];
 	unsigned int nr_opps;
@@ -467,7 +468,7 @@ gp100_devfreq_boost(struct gp100_devfreq *df)
 
 	dev_pm_qos_update_request(&df->boost_req, df->boost_hz / HZ_PER_KHZ);
 	mod_delayed_work(system_wq, &df->unboost_work,
-			 msecs_to_jiffies(df->profile.polling_ms));
+			 msecs_to_jiffies(df->boost_ms));
 }
 
 int
@@ -607,8 +608,10 @@ gp100_devfreq_init(struct nvkm_clk *base, struct gp100_devfreq **pdevfreq)
 	df->profile.get_cur_freq = gp100_devfreq_get_cur_freq;
 	df->profile.get_dev_status = gp100_devfreq_get_dev_status;
 
-	df->gov_data.upthreshold = 35;
-	df->gov_data.downdifferential = 10;
+	/* TEST ONLY (PASCAL-BOOST experiment, not for merge) */
+	df->gov_data.upthreshold = nvkm_longopt(device->cfgopt, "NvDfUp", 35);
+	df->gov_data.downdifferential = nvkm_longopt(device->cfgopt, "NvDfDown", 10);
+	df->boost_ms = nvkm_longopt(device->cfgopt, "NvDfBoostMs", 0);
 
 	*pdevfreq = df;
 
@@ -627,12 +630,13 @@ gp100_devfreq_init(struct nvkm_clk *base, struct gp100_devfreq **pdevfreq)
 		return 0;
 	}
 
-	if (df->boost_hz &&
+	if (df->boost_hz && df->boost_ms &&
 	    dev_pm_qos_add_request(device->dev, &df->boost_req,
 				   DEV_PM_QOS_MIN_FREQUENCY,
 				   PM_QOS_MIN_FREQUENCY_DEFAULT_VALUE) >= 0)
 		df->boost_req_added = true;
 
+	nvkm_info(subdev, "TEST devfreq up=%u down=%u boost_ms=%u\n", df->gov_data.upthreshold, df->gov_data.downdifferential, df->boost_ms);
 	nvkm_info(subdev, "devfreq enabled (simple_ondemand, core %lu..%lu MHz%s, wake boost %lu MHz)\n",
 		  min_hz / 1000000UL, max_hz / 1000000UL,
 		  df->idle_mclk_enabled ? ", idle MCLK park" : "",
