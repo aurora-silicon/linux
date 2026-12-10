@@ -3410,6 +3410,43 @@ static int dcp_release_crtc(struct drm_crtc *crtc, struct drm_modeset_acquire_ct
 }
 
 /*
+ * A Type-C output whose failed mode sets the hotplug worker recovers: not
+ * the main display, and not an external processor with a recovery of its
+ * own (a retained external pipe is powered on for each mode set by
+ * dcp_external_recover(), a native one retries its mode set through
+ * dcp_external_retry()).
+ */
+static bool dcp_typec_recovers_modeset(struct apple_dcp *dcp)
+{
+	return !dcp->main_display && dcp_is_typec_output(dcp) &&
+	       !dcp_is_retained_external(dcp) && !dcp->external_native;
+}
+
+/*
+ * Such an output whose last mode set timed out or failed. Seen on a USB-C
+ * monitor with a built-in hub that drops off the bus during the mode set
+ * of a wake: the firmware fails that mode set with "prepareLink() failed"
+ * and "Modeset done, but pipe not enabled", and every mode set after it
+ * the same way, since nothing powers the pipe on again.
+ */
+static bool dcp_typec_last_modeset_failed(struct apple_dcp *dcp)
+{
+	return dcp_typec_recovers_modeset(dcp) &&
+	       READ_ONCE(dcp->typec_modeset_failed);
+}
+
+/*
+ * Outputs whose hotplug retrain power-cycles the CRTC rather than only
+ * setting its mode again: a rebuilt T6020 tunnel, and a Type-C output whose
+ * last mode set failed.
+ */
+static bool dcp_retrain_power_cycles(struct apple_dcp *dcp)
+{
+	return dcp_uses_t6020_tunnel_flow(dcp) ||
+	       dcp_typec_last_modeset_failed(dcp);
+}
+
+/*
  * @power_cycle: the firmware powered the pipe down with the lost link, so a
  * modeset alone cannot bring it back. Turn the CRTC off and on instead, which
  * reconnects the DPTX and powers the pipe on before the mode is set.
@@ -3420,6 +3457,7 @@ static int dcp_retrain_active_crtc(struct apple_connector *connector,
 	struct drm_device *dev = connector->base.dev;
 	struct drm_modeset_acquire_ctx ctx;
 	struct drm_crtc *crtc;
+	bool counted = false;
 	int ret;
 
 	DRM_MODESET_LOCK_ALL_BEGIN(dev, ctx, 0, ret);
@@ -3462,6 +3500,19 @@ static int dcp_retrain_active_crtc(struct apple_connector *connector,
 		/* A commit that held the locks first may have set the mode. */
 		ret = READ_ONCE(dcp->mode_state.valid) ? 0 :
 		      dcp_set_crtc_active(crtc, &ctx, false);
+		/*
+		 * Counted once the CRTC is off, not again on a lock backoff.
+		 * DCP_TUNNEL_POWER_CYCLES is the budget of every output that
+		 * power-cycles here, not only of a T6020 tunnel.
+		 */
+		if (!ret && !crtc->state->active && !counted) {
+			counted = true;
+			dcp->tunnel_power_cycles++;
+			dev_info(dcp->dev,
+				 "retrain: power-cycling the CRTC (%u/%u)\n",
+				 dcp->tunnel_power_cycles,
+				 DCP_TUNNEL_POWER_CYCLES);
+		}
 		if (!ret && !crtc->state->active)
 			ret = dcp_set_crtc_active(crtc, &ctx, true);
 	} else if (crtc && crtc->state && crtc->state->active &&
@@ -3932,10 +3983,12 @@ static void dcp_hotplug_retrain_note(struct apple_dcp *dcp, bool connected)
 			dcp->hotplug_disconnect_at = now ?: 1;
 		return;
 	}
-	if (dcp->hotplug_disconnect_at &&
+	/* A connect the link recovery made is not a replug, however long it took. */
+	if (dcp->hotplug_disconnect_at && !READ_ONCE(dcp->link_recovery_unplug) &&
 	    time_after_eq(now, dcp->hotplug_disconnect_at + DCP_HOTPLUG_REPLUG_GAP))
 		dcp_hotplug_retrain_reset(dcp, "replug");
 	dcp->hotplug_disconnect_at = 0;
+	WRITE_ONCE(dcp->link_recovery_unplug, false);
 }
 
 static bool dcp_hotplug_retrain_allowed(struct apple_dcp *dcp)
@@ -4005,6 +4058,28 @@ void dcp_hotplug(struct work_struct *work)
 	 */
 	if (!READ_ONCE(connector->connected) && dcp_ext_relinks(dcp))
 		cancel_delayed_work(&dcp->link_recovery_wq);
+	/*
+	 * The firmware can follow a failed mode set by dropping the display
+	 * itself ("display HPD removed") while the cable stays in. No new HPD
+	 * edge comes then, and the display stays dark until a replug. Connect
+	 * the link again, once, as a replug does: the retrain that answers its
+	 * HPD power-cycles the CRTC (dcp_retrain_power_cycles()).
+	 */
+	if (!notify_only && !READ_ONCE(connector->connected) &&
+	    dcp_typec_last_modeset_failed(dcp) &&
+	    READ_ONCE(dcp->typec_failed_relink) && !dcp_ext_relinks(dcp) &&
+	    !READ_ONCE(dcp->typec_crtc_off) &&
+	    READ_ONCE(dcp->typec_cable_connected)) {
+		/* A reconnect counts against the retrain window too. */
+		bool queued = dcp_hotplug_retrain_allowed(dcp) &&
+			      dcp_link_recovery_queue(dcp);
+
+		if (queued) {
+			WRITE_ONCE(dcp->typec_failed_relink, false);
+			dev_info(dcp->dev,
+				 "link recovery: the display left after a failed mode set\n");
+		}
+	}
 
 	/* An unplugged sink ends its HDCP session; a new link brings another. */
 	if (!READ_ONCE(connector->connected))
@@ -4073,15 +4148,17 @@ void dcp_hotplug(struct work_struct *work)
 		   !READ_ONCE(dcp->ext_relinking) &&
 		   (!dcp_uses_t6020_tunnel_flow(dcp) ||
 		    dcp->tunnel_power_cycles < DCP_TUNNEL_POWER_CYCLES)) {
-		bool power_cycle = dcp_uses_t6020_tunnel_flow(dcp);
-
 		/*
-		 * A rebuilt T6020 tunnel is power cycled here; a link reported
-		 * bad would only have userspace retry the modeset that fails.
+		 * A rebuilt T6020 tunnel, or a Type-C output whose last mode
+		 * set failed, is power cycled here; a link reported bad would
+		 * only have userspace retry the modeset that fails. Once its
+		 * power cycles are spent, a T6020 tunnel is left alone, and
+		 * any other output has its link reported bad as before.
 		 */
-		if (power_cycle)
-			dcp->tunnel_power_cycles++;
-		else
+		bool power_cycle = dcp_retrain_power_cycles(dcp) &&
+				   dcp->tunnel_power_cycles < DCP_TUNNEL_POWER_CYCLES;
+
+		if (!power_cycle)
 			drm_connector_set_link_status_property(&connector->base,
 							       DRM_MODE_LINK_STATUS_BAD);
 
@@ -6679,6 +6756,27 @@ int dcp_crtc_atomic_modeset(struct drm_crtc *crtc,
 
 	action = dcp_mode_finish(&dcp->mode_state, !ret, dcp->connector ?
 				&dcp->connector->connected : NULL);
+	/*
+	 * A Type-C display: a failed mode set arms the recovery in
+	 * dcp_hotplug(), and the mode set that works after it ends the
+	 * recovery and gives its power cycles and reconnects back. The
+	 * hotplugs of a wake come before its mode set, never with the mode
+	 * valid, so dcp_hotplug() would not give the power cycles back. The
+	 * count of completed mode sets drops a reconnect still pending in
+	 * dcp_link_recovery_work(): the display works again.
+	 */
+	if (dcp_typec_recovers_modeset(dcp)) {
+		if (ret) {
+			WRITE_ONCE(dcp->typec_modeset_failed, true);
+			WRITE_ONCE(dcp->typec_failed_relink, true);
+		} else if (READ_ONCE(dcp->typec_modeset_failed)) {
+			WRITE_ONCE(dcp->typec_modeset_failed, false);
+			WRITE_ONCE(dcp->typec_failed_relink, false);
+			dcp->tunnel_power_cycles = 0;
+			dcp->link_recovery_tries = 0;
+			atomic_inc(&dcp->modesets_done);
+		}
+	}
 	/* A successful mode set makes the CRTC owner of this Type-C session. */
 	if (!ret && dcp_is_typec_output(dcp))
 		dcp_typec_claim(dcp);
