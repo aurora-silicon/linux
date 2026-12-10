@@ -1144,10 +1144,11 @@ static int asc_suspend(struct device *dev)
 	/* MSR23: the core loses its state; asc_resume() restarts it. */
 	if (asc->m2m_dev)
 		v4l2_m2m_suspend(asc->m2m_dev);
-	if (asc->msr)
-		msr23_flush_work(asc->msr);
-	if (asc->perf_dev)
+	if (asc->perf_dev) {
+		if (asc->msr)
+			msr23_flush_work(asc->msr);
 		pm_runtime_suspend(asc->perf_dev);
+	}
 	return pm_runtime_force_suspend(dev);
 }
 
