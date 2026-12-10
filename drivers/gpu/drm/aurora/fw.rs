@@ -1269,11 +1269,34 @@ const COMP_RECORD_BYTES: usize = 0x40;
 const COMP_TIME_MASK: u64 = 0x003f_ffff_ffff_ffff;
 
 /// Where the host's walk of the compute completion ring stands (stock
-/// `retirement::walk_completions`): the slot firmware writes next, and every slot's control word
-/// as the walk last read it. Empty until the ring exists.
+/// `retirement::walk_completions`): the slot firmware writes next, every slot's control word as
+/// the walk last read it, and the slots whose times firmware was still writing then, to read
+/// again. Empty until the ring exists.
 struct CompScan {
     next: usize,
     seen: KVec<u64>,
+    unfinished: [Option<usize>; COMP_UNFINISHED],
+}
+
+/// Records of the compute completion ring a walk reads again because firmware was still
+/// writing their times. Older ones are given up when more arrive: their commands then report no
+/// compute ticks, as stock's do when their record never completes.
+const COMP_UNFINISHED: usize = 8;
+
+impl CompScan {
+    const fn empty() -> Self {
+        Self {
+            next: 0,
+            seen: KVec::new(),
+            unfinished: [None; COMP_UNFINISHED],
+        }
+    }
+
+    /// Read slot `at` again on later walks, giving up the oldest such slot if need be.
+    fn read_again(&mut self, at: usize) {
+        self.unfinished.rotate_right(1);
+        self.unfinished[0] = Some(at);
+    }
 }
 
 struct OwnedInitData {
@@ -1806,10 +1829,7 @@ impl Firmware {
                 slots <- new_spinlock_irq!([const { None }; MAX_QIDS as usize]),
                 event_lock <- new_spinlock_irq!(()),
                 comp_records_cpu: AtomicU64::new(0),
-                comp_scan <- new_spinlock_irq!(CompScan {
-                    next: 0,
-                    seen: KVec::new(),
-                }),
+                comp_scan <- new_spinlock_irq!(CompScan::empty()),
             }),
             GFP_KERNEL,
         )?;
@@ -2099,7 +2119,10 @@ impl Firmware {
             .store(zero_page.cpu as usize as u64, Ordering::Release);
         /* The ring starts empty: every slot's control word is 0. */
         let seen = KVec::from_elem(0u64, COMP_RECORDS, GFP_KERNEL)?;
-        *self.comp_scan.lock() = CompScan { next: 0, seen };
+        *self.comp_scan.lock() = CompScan {
+            seen,
+            ..CompScan::empty()
+        };
         self.comp_records_cpu
             .store(comp_ring0.cpu as usize as u64, Ordering::Release);
         self.sksm_csched_va
@@ -3712,8 +3735,9 @@ impl Firmware {
     /// kick's execution times from its record (g17/initdata.rs:1280-1345,
     /// g17/queue/compute/retirement.rs:416-474). A record precedes its kick's stamp, so a walk
     /// before the stamps are read finds the record of every kick they retire. The walk stops at
-    /// the first slot whose control word it has seen, where firmware writes next, or at a record
-    /// whose times firmware is still writing, which the next walk reads again.
+    /// the first slot whose control word it has seen, where firmware writes next. A record whose
+    /// times firmware is still writing is read again by later walks, and the walk goes on past it,
+    /// as stock's does (`fold_reader` leaves such a record unobserved and reads the others).
     fn fold_compute_records(&self) {
         let ring = self.comp_records_cpu.load(Ordering::Acquire) as usize as *mut u8;
         if ring.is_null() {
@@ -3724,32 +3748,51 @@ impl Firmware {
             return;
         }
         let slots = self.slots.lock();
-        for _ in 0..COMP_RECORDS {
-            let at = scan.next;
+        /* `(control, start, end)` of record `at < COMP_RECORDS` as firmware last wrote it. */
+        let read = |at: usize| {
             // SAFETY: `at < COMP_RECORDS`; the ring is a device-lifetime object of
             // `COMP_RECORDS` records.
             let rec = unsafe { ring.add(at * COMP_RECORD_BYTES) };
             shim::flush_inval_range(rec, COMP_RECORD_BYTES);
             // SAFETY: `word < 8` of the record above.
-            let read = |word: usize| unsafe {
-                u64::from_le(core::ptr::read_volatile(rec.cast::<u64>().add(word)))
+            let word = |w: usize| unsafe {
+                u64::from_le(core::ptr::read_volatile(rec.cast::<u64>().add(w)))
             };
-            let control = read(0);
-            if control == scan.seen[at] {
-                break;
-            }
-            let start = read(2) & COMP_TIME_MASK;
-            let end = read(5) & COMP_TIME_MASK;
-            if start == 0 || end == 0 {
-                break;
-            }
-            scan.seen[at] = control;
-            scan.next = (at + 1) % COMP_RECORDS;
+            (word(0), word(2) & COMP_TIME_MASK, word(5) & COMP_TIME_MASK)
+        };
+        let note = |control: u64, start: u64, end: u64| {
             let qid = ((control >> 9) & 0x7f) as usize;
             let kick =
                 (((control >> 8) & 0x00ff_ffff_ff00) | ((control >> 48) & 0xff)) & 0xff_ffff_ffff;
             if let Some(ent) = slots[qid].as_ref() {
                 ent.slot.note_compute_record(kick, start, end);
+            }
+        };
+        for i in 0..COMP_UNFINISHED {
+            let Some(at) = scan.unfinished[i] else {
+                continue;
+            };
+            let (control, start, end) = read(at);
+            if control != scan.seen[at] {
+                /* Firmware reused the slot: the walk reads its new record when it gets there. */
+                scan.unfinished[i] = None;
+            } else if start != 0 && end != 0 {
+                scan.unfinished[i] = None;
+                note(control, start, end);
+            }
+        }
+        for _ in 0..COMP_RECORDS {
+            let at = scan.next;
+            let (control, start, end) = read(at);
+            if control == scan.seen[at] {
+                break;
+            }
+            scan.seen[at] = control;
+            scan.next = (at + 1) % COMP_RECORDS;
+            if start == 0 || end == 0 {
+                scan.read_again(at);
+            } else {
+                note(control, start, end);
             }
         }
     }
