@@ -3195,7 +3195,9 @@ impl Firmware {
         let region_a = self.pool.alloc_raw_wc(0x4000, PTE_FW_SHARED_RW, true)?;
         let fwctl = self.pool.alloc_raw_wc(0x4000, PTE_FW_SHARED_RW, true)?;
         let log_buf = self.pool.alloc(0x10000, PTE_FW_SHARED_RW)?;
-        let bundle = self.pool.alloc(0x34000, PTE_FW_SHARED_RW)?;
+        /* Write-combined, as stock maps its bundle (g17/initdata.rs:1399): each kick's outer work
+         * slot needs no clean. */
+        let bundle = self.pool.alloc_raw_wc(0x34000, PTE_FW_SHARED_RW, true)?;
         let priv_cluster = self.pool.alloc_raw_wc(0x180000, PTE_FW_SHARED_RW, true)?;
         let policy = self.pool.alloc(0x4000, PTE_FW_SHARED_RW)?;
         let qos = self.pool.alloc_raw_wc(0x4000, PTE_FW_SHARED_RW, true)?;
@@ -5781,7 +5783,8 @@ impl Firmware {
         Ok(())
     }
 
-    /// Write one 0x18-byte `SksmWorkSlot` at producer `prod` of `ring`.
+    /// Write one 0x18-byte `SksmWorkSlot` at producer `prod` of `ring`, in the write-combined
+    /// bundle: `publish_work_prod` orders it before the producer.
     ///
     /// # Safety
     /// `ring` is a live 256-slot SKSM work ring and `prod < 256`.
@@ -5803,14 +5806,16 @@ impl Firmware {
             core::ptr::write_volatile(&raw mut (*slot).items_end, items_end.to_le());
             core::ptr::write_volatile(&raw mut (*slot).qid, qid as u8);
             core::ptr::write_volatile(&raw mut (*slot).first, u8::from(first));
-            shim::clean_range(slot.cast::<u8>(), core::mem::size_of::<SksmWorkSlot>());
         }
     }
 
-    /// Publish producer `next` of work ring `ch`. Caller holds `sksm_tx`.
+    /// Publish producer `next` of work ring `ch`, after the slots written before it, as stock
+    /// stores the record, fences, stores the producer and fences (g17/port.rs:383-397). Caller
+    /// holds `sksm_tx`.
     fn publish_work_prod(tx: &mut SksmTxState, ch: usize, next: u32) {
         let st = tx.work_states[ch];
         tx.work_prod[ch] = next;
+        shim::dsb_sy();
         // SAFETY: `st` is the ring's valid device-lifetime `FwRingState` (`try_reserve`).
         unsafe {
             core::ptr::write_volatile(&raw mut (*st).producer, next.to_le());
@@ -5869,7 +5874,6 @@ impl Firmware {
             Self::write_work_slot(tx.work_rings[ch_fs], p_fs, fs_qva, 1, fs_qid, fs_end, first);
             Self::write_work_slot(tx.work_rings[ch_ta], p_ta, ta_qva, 0, ta_qid, ta_end, first);
         }
-        shim::dsb_sy();
         Self::publish_work_prod(&mut tx, ch_fs, (p_fs + 1) & 0xff);
         Self::publish_work_prod(&mut tx, ch_ta, (p_ta + 1) & 0xff);
     }
