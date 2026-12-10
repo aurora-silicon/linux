@@ -2034,7 +2034,7 @@ pub(crate) struct SksmComputeGraph {
     quarantine_claim: Option<QuotaClaim>,
     /// Firmware did not take the quarantined graph's FreeListRelease: it stays in the quarantine
     /// until firmware stops (`leave_quarantine`).
-    held_until_stop: bool,
+    pub(crate) held_until_stop: bool,
 }
 
 /// The bulk of an SKSM compute graph: its USC pool at the QID's fixed GPU VA, with the device
@@ -3840,7 +3840,7 @@ pub(crate) struct SksmRenderGraph {
     /// While quarantined: the claim of the file whose queue left the graph there.
     quarantine_claim: Option<QuotaClaim>,
     /// As for compute (`SksmComputeGraph::held_until_stop`).
-    held_until_stop: bool,
+    pub(crate) held_until_stop: bool,
     /// `ta_qid` and `fs_qid`. Last, so they go back only after every other field is dropped.
     _qids: RenderQids,
 }

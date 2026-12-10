@@ -7285,6 +7285,74 @@ mod tests {
         assert_eq!(fw::render_checkout_slot(rest, 0, 1 << last), Some(last));
     }
 
+    /// A checkout never waits for a FreeListRelease round trip: the quarantine is swept on the
+    /// event work alone, which each event pass queues while a graph waits there that firmware's
+    /// progress may let go (`fw::QuarantineWaiting`), as stock recycles a killed or quarantined
+    /// queue on its event worker (`service_compute_pools`, g17/runtime/events.rs:848). The
+    /// checkout takes a free slot as the pool is, and a claim always finds one: a quarantined
+    /// graph keeps its slot and its claim until both go back.
+    #[test]
+    fn test_sksm_checkout_never_sweeps_quarantine() {
+        use file::QuotaKind;
+        /* Boot 5ac9ae5b, defer: a closed queue's render graph went to the quarantine, and the
+         * next render's checkout ran its FreeListRelease first (up to 200 ms); that first render
+         * took 2.2 ms. Here: slot 0's graph is quarantined undrained, keeping its slot and claim;
+         * the event passes that follow queue the sweep. */
+        let spec = ok!(chip::lookup_by_id(0x8140));
+        let quota = ok!(file::FileQuota::new(spec));
+        let waiting = fw::QuarantineWaiting::new();
+        assert!(!waiting.sweep_due());
+        let quarantined = ok!(quota.claim(QuotaKind::SksmRenderGraph));
+        let mut in_use = 1u32;
+        waiting.entered(false);
+        assert!(waiting.sweep_due());
+        /* The next client's claim and checkout: a free slot as the pool is, slot 0 untouched. */
+        let next = ok!(quota.claim(QuotaKind::SksmRenderGraph));
+        let slot = ok!(fw::render_checkout_slot(in_use, 0, 0));
+        assert_eq!(slot, 1);
+        in_use |= 1 << slot;
+        /* The kill is acknowledged; the sweep lets the graph go: its slot, then its claim. */
+        waiting.left(false);
+        assert!(!waiting.sweep_due());
+        in_use &= !1;
+        drop(quarantined);
+        drop(next);
+        in_use &= !(1 << slot);
+        assert_eq!(in_use, 0);
+        /* A graph firmware did not take the FreeListRelease of stays until firmware stops:
+         * event passes never queue a sweep for it alone. */
+        waiting.entered(true);
+        assert!(!waiting.sweep_due());
+        waiting.entered(false);
+        assert!(waiting.sweep_due());
+        waiting.left(false);
+        assert!(!waiting.sweep_due());
+        waiting.left(true);
+        assert!(!waiting.sweep_due());
+        waiting.entered(false);
+        waiting.clear();
+        assert!(!waiting.sweep_due());
+
+        /* With every other graph in the quarantine, each checkout takes the next free slot, and
+         * one past the pool is refused (ENOSPC), never sweeping, as stock refuses a queue whose
+         * render pairs do not fit. A process alone may claim past the pool. */
+        let mut claims: KVec<file::QuotaClaim> = KVec::new();
+        let mut in_use = 0u32;
+        for _ in 0..fw::SKSM_RENDER_GRAPH_SLOTS {
+            ok!(claims.push(ok!(quota.claim(QuotaKind::SksmRenderGraph)), GFP_KERNEL));
+            let slot = ok!(fw::render_checkout_slot(in_use, 0, 0));
+            in_use |= 1 << slot;
+            if slot % 2 == 0 {
+                waiting.entered(false);
+            }
+        }
+        let all = u32::MAX >> (u32::BITS - fw::SKSM_RENDER_GRAPH_SLOTS as u32);
+        assert_eq!(in_use, all);
+        assert!(quota.claim(QuotaKind::SksmRenderGraph).is_ok());
+        assert_eq!(fw::render_checkout_slot(in_use, 0, 0), None);
+        assert!(waiting.sweep_due());
+    }
+
     /// A pooled graph for the `IdlePool` tests: its retained set (a page whose address and
     /// content must survive the shrink; dropping it counts in `kept`), its bulk (dropping it
     /// counts in `bulk`), and whether firmware has finished with it.

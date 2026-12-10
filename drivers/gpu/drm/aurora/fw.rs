@@ -516,6 +516,48 @@ struct ClassicRenderQuarantine {
     _claim: Option<QuotaClaim>,
 }
 
+/// The SKSM graphs in the quarantine that firmware's progress may let go: every one but those
+/// kept until firmware stops (`held_until_stop`), counted as each enters and leaves it. While any
+/// is there, each event pass queues the event work, which sweeps the quarantine
+/// (`Firmware::reclaim_quarantined_sksm`). The sweep is where a quarantined graph goes back to its
+/// pool, with its FreeListRelease round trip, as stock recycles a killed or quarantined queue on
+/// its event worker's housekeeping pass (`service_compute_pools`, g17/runtime/events.rs:848,
+/// g17/runtime.rs:5252-5269), never in a client's checkout. A checkout takes a free slot as the
+/// pool is, and is refused when none is, as stock refuses a queue whose render pairs do not fit
+/// (`try_reserve_queue_reclaiming`, g17/queue/admission.rs:1357-1390).
+pub(crate) struct QuarantineWaiting(AtomicU32);
+
+impl QuarantineWaiting {
+    pub(crate) const fn new() -> Self {
+        Self(AtomicU32::new(0))
+    }
+
+    /// A graph entered the quarantine.
+    pub(crate) fn entered(&self, held_until_stop: bool) {
+        if !held_until_stop {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// A graph left the quarantine, as it entered it (`held_until_stop` is set only outside it).
+    pub(crate) fn left(&self, held_until_stop: bool) {
+        if !held_until_stop {
+            self.0.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether an event pass queues the sweep. A hint: a graph entering as the pass reads it
+    /// waits for the next pass.
+    pub(crate) fn sweep_due(&self) -> bool {
+        self.0.load(Ordering::Relaxed) != 0
+    }
+
+    /// Firmware stopped and the quarantine was emptied.
+    pub(crate) fn clear(&self) {
+        self.0.store(0, Ordering::Relaxed);
+    }
+}
+
 /// Take every entry of `slots` that `ready` accepts and pass it to `release` with no lock held
 /// (releasing an entry can drop the last reference to a VM, which may need the quarantine and
 /// pool locks). Candidates are found under one lock hold and recorded as bits; each is then
@@ -2300,6 +2342,8 @@ pub(crate) struct Firmware {
     /* Indexed by render slot id, which a quarantined graph keeps (its `in_use` bit stays set). */
     quarantined_sksm_render:
         Mutex<[Option<KBox<crate::queue::SksmRenderGraph>>; SKSM_RENDER_GRAPH_SLOTS]>,
+    /// The quarantined SKSM graphs an event pass sweeps the quarantine for.
+    sksm_quarantine_waiting: QuarantineWaiting,
     /// SKSM queues open, each of which may need a render graph for its first render pair
     /// (`render_pair_demand`).
     sksm_queues: AtomicU32,
@@ -2508,6 +2552,7 @@ impl Firmware {
                 }),
                 quarantined_sksm_comp <- new_mutex!([const { None }; SKSM_COMP_GRAPH_SLOTS]),
                 quarantined_sksm_render <- new_mutex!([const { None }; SKSM_RENDER_GRAPH_SLOTS]),
+                sksm_quarantine_waiting: QuarantineWaiting::new(),
                 sksm_queues: AtomicU32::new(0),
                 render_sibling_owners <- new_mutex!(KVec::new()),
                 sksm_target_arena <- new_mutex!(VaArena::new(
@@ -3997,8 +4042,19 @@ impl Firmware {
             self.stats_draining.store(false, Ordering::Release);
         }
 
-        /* Work waiting on firmware's progress, such as an M5 install, checks again now. */
+        /* Work waiting on firmware's progress, such as an M5 install, checks again now, as
+         * does a quarantined graph that may have drained. */
         self.progress.notify();
+        self.sweep_quarantine_soon();
+    }
+
+    /// Queue the event work to sweep the SKSM quarantine while a graph waits there for
+    /// firmware's progress (`QuarantineWaiting`).
+    fn sweep_quarantine_soon(&self) {
+        if self.sksm_quarantine_waiting.sweep_due() {
+            let w = self.sksm_event_work.load(Ordering::Acquire) as usize as *mut shim::WorkCtx;
+            let _ = shim::work_queue(w);
+        }
     }
 
     /// Run one event pass soon, on a work item, as stock's publication queues its event worker
@@ -4912,6 +4968,7 @@ impl Firmware {
         drop(slots);
         if retired != 0 {
             self.note_m5_busy();
+            self.sweep_quarantine_soon();
         }
         lagging
     }
@@ -7749,7 +7806,10 @@ impl Firmware {
     /// `ContextKill` (`EVENT_TAG_CTX_KILLED`), or, with no kill posted, finished draining or
     /// crossed a full GPU recovery (`reset_generation` advanced); every one once firmware stopped
     /// (`queue::quarantine_settled`). While firmware runs each goes back to its pool, never freed
-    /// (`leave_quarantine`, `queue::quarantine_exit`).
+    /// (`leave_quarantine`, `queue::quarantine_exit`). Runs on the event work, which an event
+    /// pass queues while a graph waits (`QuarantineWaiting`), on the channel-ack work and as a
+    /// recovery ends; never in a client's checkout or QID allocation, which would wait for the
+    /// graph's FreeListRelease round trip (stock `service_compute_pools`).
     pub(crate) fn reclaim_quarantined_sksm(&self) {
         let cur_rgen = self.reset_generation();
         let stopped = self.stopped();
@@ -7773,7 +7833,10 @@ impl Firmware {
                 g.can_reclaim(cur_rgen, stopped, |c| self.was_cookie_killed(c))
                     && !self.channel_ack_pending(&[g.qid], false)
             },
-            |g| crate::queue::SksmComputeGraph::leave_quarantine(g, self, stopped),
+            |g| {
+                self.sksm_quarantine_waiting.left(g.held_until_stop);
+                crate::queue::SksmComputeGraph::leave_quarantine(g, self, stopped)
+            },
         );
         reclaim_ready(
             &self.quarantined_sksm_render,
@@ -7781,18 +7844,21 @@ impl Firmware {
                 g.can_reclaim(cur_rgen, stopped, |c| self.was_cookie_killed(c))
                     && !self.channel_ack_pending(&g.qids(), false)
             },
-            |g| crate::queue::SksmRenderGraph::leave_quarantine(g, self, stopped),
+            |g| {
+                self.sksm_quarantine_waiting.left(g.held_until_stop);
+                crate::queue::SksmRenderGraph::leave_quarantine(g, self, stopped)
+            },
         );
     }
 
     /// Reserve a device-lifetime SKSM Render graph pool slot (`render_checkout_slot`), returning
     /// the graph it holds, if any: warm with a bulk that may go to the next VM as it is, or else
     /// one whose bulk the checkout makes anew (shrunk to its retained set by the idle shrink, or
-    /// with a bulk the scrub worker has not finished, `crate::queue::BulkScrub`).
+    /// with a bulk the scrub worker has not finished, `crate::queue::BulkScrub`). It never sweeps
+    /// the quarantine (`QuarantineWaiting`).
     pub(crate) fn checkout_sksm_render_slot(
         &self,
     ) -> Result<(u32, Option<KBox<crate::queue::SksmRenderGraph>>)> {
-        self.reclaim_quarantined_sksm();
         let mut pool = self.sksm_render_graphs.lock();
         /* `SKSM_RENDER_GRAPH_SLOTS <= u32::BITS`: every occupied slot fits in a `u32`. A warm
          * graph whose bulk is not ready counts as pooled: its bulk is made anew. */
@@ -8073,7 +8139,10 @@ impl Firmware {
     ) {
         let mut q = self.quarantined_sksm_render.lock();
         match q.get_mut(slot_id as usize) {
-            Some(slot @ None) => *slot = Some(g),
+            Some(slot @ None) => {
+                self.sksm_quarantine_waiting.entered(g.held_until_stop);
+                *slot = Some(g);
+            }
             _ => {
                 /* Unreachable while slot ids are unique; never free memory firmware may use. */
                 drop(q);
@@ -8092,7 +8161,10 @@ impl Firmware {
         let idx = g.qid.wrapping_sub(32) as usize;
         let mut q = self.quarantined_sksm_comp.lock();
         match q.get_mut(idx) {
-            Some(slot @ None) => *slot = Some(g),
+            Some(slot @ None) => {
+                self.sksm_quarantine_waiting.entered(g.held_until_stop);
+                *slot = Some(g);
+            }
             _ => {
                 /* Unreachable while QIDs are unique; never free memory firmware may use. */
                 drop(q);
@@ -8355,10 +8427,10 @@ impl Firmware {
     /// clients.
     pub(crate) fn alloc_qid(&self) -> Result<u32> {
         let is_classic = self.spec.is_classic();
+        /* An SKSM QID a quarantined compute graph holds comes back on the event work alone
+         * (`QuarantineWaiting`). */
         if is_classic {
             self.reclaim_quarantined_classic();
-        } else {
-            self.reclaim_quarantined_sksm();
         }
         let floor: u32 = if is_classic { 0 } else { SKSM_COMP_QID_BASE };
         let limit: u32 = if is_classic {
@@ -9254,6 +9326,7 @@ impl Firmware {
                 [const { None }; SKSM_RENDER_GRAPH_SLOTS],
             );
             drop(rend);
+            self.sksm_quarantine_waiting.clear();
         }
         {
             /* Firmware is stopped: nothing can still run in a quarantined pipe. */
