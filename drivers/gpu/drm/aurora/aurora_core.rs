@@ -2951,15 +2951,13 @@ mod tests {
         )
         .unwrap();
         /* G17P leaves a zero-length record for a command it retired without running it. */
-        let ran: [u64; 2] = [1000, 2000];
-        let skipped: [u64; 2] = [3000, 3000];
         let render_skipped: [u64; 2] = [4000, 4000];
         let push = |t: FwTimes, compute: bool| {
             slot.push_full(&mut slot.prepare(compute).unwrap(), None, t)
                 .unwrap()
         };
-        let (f1, _) = push(FwTimes::G17pCompute(ran.as_ptr()), true);
-        let (f2, _) = push(FwTimes::G17pCompute(skipped.as_ptr()), true);
+        let (f1, _) = push(FwTimes::G17pCompute([1000, 2000]), true);
+        let (f2, _) = push(FwTimes::G17pCompute([3000, 3000]), true);
         let (f3, _) = push(FwTimes::G17pRender(render_skipped.as_ptr()), false);
         /* An M5 compute command whose completion record never came has no ticks: never judged. */
         let (f4, s4) = push(FwTimes::M5Compute([0; 2]), true);

@@ -4898,14 +4898,13 @@ impl Queue {
                             g.last_was_compute = true;
                             fence
                         } else {
-                            /* G17P writes the command's ticks into its record slot (`ts_va`); M5's
-                             * come with its completion record (`set_kick` below). */
+                            /* The command's ticks come with its completion record (`set_kick`
+                             * below), on G17P as on M5. */
                             let fw_times = g.sksm_compute.as_ref().map_or(FwTimes::None, |sc| {
                                 if sc.is_m5 {
                                     FwTimes::M5Compute([0; 2])
                                 } else {
-                                    let rslot = (sc.submitted as usize) % SKSM_COMP_REC_SLOTS;
-                                    FwTimes::G17pCompute(sc.ticks(rslot).0.cast::<u64>())
+                                    FwTimes::G17pCompute([0; 2])
                                 }
                             });
                             /* Stock's `parent_retired` (`g17/queue/compute.rs:3355-3360`): no
@@ -4953,9 +4952,7 @@ impl Queue {
                             let emit_cfg = !is_m5 && (is_first || sc.needs_reconfig);
                             sc.needs_reconfig = false;
                             let (prev_ts, kick_ts) = self.fw.qid_next_ts(self.qid);
-                            if is_m5 {
-                                self.stamp_slot.set_kick(stamp_val, kick_ts);
-                            }
+                            self.stamp_slot.set_kick(stamp_val, kick_ts);
                             let parent_ts = sc.kick_parent.take(prev_ts);
                             /* A kick without a parent, or whose parent has retired, pipelines on
                              * it (stock `parent_dependency`, `g17/fw/m5/compute.rs:54-60`). */

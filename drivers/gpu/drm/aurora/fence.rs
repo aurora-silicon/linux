@@ -86,7 +86,7 @@ impl Drop for TimestampWrite {
 
 /// Where a command's start and end ticks come from: a record the queue owns, keeps mapped
 /// while the command can retire, and zeroes before each use (stock
-/// g17/queue/render/memory.rs:799-829), or, for M5 compute, the firmware's completion record.
+/// g17/queue/render/memory.rs:799-829), or, for SKSM compute, the firmware's completion record.
 #[derive(Clone, Copy)]
 pub(crate) enum FwTimes {
     /// None: the command's user timestamp cells get the retirement time.
@@ -95,8 +95,9 @@ pub(crate) enum FwTimes {
     /// `StampSlot::note_compute_record` hands it over (stock takes M5 compute execution times
     /// from that record, g17/queue/compute.rs:1550-1582).
     M5Compute([u64; 2]),
-    /// G17P compute: `[start, end]`.
-    G17pCompute(*const u64),
+    /// G17P compute: as M5 compute (stock takes G17P's from the same ring, with the same
+    /// retirement).
+    G17pCompute([u64; 2]),
     /// G17P render: the pass's `[start, end]`, stock's `[start, start, start, end]`.
     G17pRender(*const u64),
     /// M5 render: `[tiling start, tiling end, fragment start, fragment end]`.
@@ -115,10 +116,10 @@ impl FwTimes {
     fn read(self) -> Option<[u64; 4]> {
         let (p, offs): (*const u8, &[usize]) = match self {
             Self::None => return None,
-            Self::M5Compute([start, end]) => {
+            Self::M5Compute([start, end]) | Self::G17pCompute([start, end]) => {
                 return (start != 0 && end >= start).then_some([start, end, 0, 0]);
             }
-            Self::G17pCompute(p) | Self::G17pRender(p) => (p.cast(), &[0, 8]),
+            Self::G17pRender(p) => (p.cast(), &[0, 8]),
             Self::M5Render(p) => (p.cast(), &[0, 8, 0x10, 0x18]),
             Self::ClassicCompute(p) => (p, &[0, 8]),
             Self::ClassicRender(p) => (p, &[0, 8, 0x20, 0x28]),
@@ -144,7 +145,7 @@ impl FwTimes {
         };
         let stage_ok = |s: u64, e: u64| s != 0 && e >= s;
         let ok = match self {
-            Self::G17pCompute(_) | Self::ClassicCompute(_) => stage_ok(t[0], t[1]),
+            Self::ClassicCompute(_) => stage_ok(t[0], t[1]),
             _ => stage_ok(t[0], t[1]) && stage_ok(t[2], t[3]),
         };
         ok.then_some(t)
@@ -366,8 +367,8 @@ struct StampEntry {
     timestamps: Option<KVec<TimestampWrite>>,
     is_compute: bool,
     fw_times: FwTimes,
-    /// The firmware kick timestamp of an M5 compute command, which its completion record names
-    /// (`set_kick`); 0 until set.
+    /// The firmware kick timestamp of an SKSM compute command, which its completion record
+    /// names (`set_kick`); 0 until set.
     kick: u64,
 }
 
@@ -683,15 +684,19 @@ impl StampSlot {
         }
     }
 
-    /// Give the pending M5 compute command whose kick timestamp ends in the 40 bits `kick` the
+    /// Give the pending SKSM compute command whose kick timestamp ends in the 40 bits `kick` the
     /// `[start, end]` of its completion record. Runs in any context.
     pub(crate) fn note_compute_record(&self, kick: u64, start: u64, end: u64) {
         let mut g = self.inner.lock();
         let mut i = g.tail;
         while i != g.head {
             let e = &mut g.ring[i & STAMP_RING_MASK];
-            if matches!(e.fw_times, FwTimes::M5Compute(_)) && e.kick & 0xff_ffff_ffff == kick {
-                e.fw_times = FwTimes::M5Compute([start, end]);
+            if e.kick & 0xff_ffff_ffff == kick {
+                match e.fw_times {
+                    FwTimes::M5Compute(_) => e.fw_times = FwTimes::M5Compute([start, end]),
+                    FwTimes::G17pCompute(_) => e.fw_times = FwTimes::G17pCompute([start, end]),
+                    _ => {}
+                }
                 return;
             }
             i = i.wrapping_add(1);
