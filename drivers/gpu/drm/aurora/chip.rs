@@ -350,7 +350,50 @@ pub(crate) struct M5Board {
     /// `_STATUS_CONFIG_NEW_WORDS`, g17/fw/m5/initdata.rs:2515, 2525); stock's J873 26B123 layouts
     /// move the fields alone (`G18G_26B123_LAYOUTS`, g18/fw/initdata.rs:4385-4395).
     pub(crate) power_controller_27_2: bool,
+    /// How a common-interface board's firmware boots once its coprocessors run; `None` for the
+    /// M5 Pro's.
+    pub(crate) boot: Option<&'static CommonBoot>,
 }
+
+/// The steps of a common-interface board's firmware boot that differ between the boards: what
+/// macOS 27.0 does on the J813 (stock g17/mod.rs:2849-2929), and what stock does on the J873
+/// (g18/boot/mod.rs:1245-1483, g18/boot/session.rs:184-196).
+#[derive(Debug)]
+pub(crate) struct CommonBoot {
+    /// Clear the gating once both coprocessors run (the J813, g17/mod.rs:2858-2866).
+    pub(crate) clear_gating: bool,
+    /// Hand each coprocessor half of the log buffer, GFX1's first, before its endpoints start
+    /// (the J813, g17/mod.rs:2898-2908).
+    pub(crate) log_buffers: bool,
+    /// Hand GFX its root before GFX1 (the J873, `publish_roots`, g18/boot/mod.rs:1391-1440);
+    /// the J813 hands GFX1 its root first (g17/mod.rs:2917-2929).
+    pub(crate) gfx_root_first: bool,
+    /// Send POWER_ON_DONE once both roots are acknowledged, GFX's first (the J873,
+    /// `retire_openings`, g18/boot/mod.rs:1441-1462), rather than after each root.
+    pub(crate) power_on_done_after_both: bool,
+    /// Once the opening records retired, post IdlePowerOff(0), and then IdlePowerOff(1), which
+    /// lets the firmware power the cores off while idle (the J873, `wake_idle_policy` and
+    /// `set_idle_power_off(true)`, g18/boot/mod.rs:1464-1512, g18/boot/session.rs:189-196).
+    pub(crate) idle_policy_wake: bool,
+}
+
+/// The J813's boot, from macOS 27.0's.
+pub(crate) const J813_BOOT: CommonBoot = CommonBoot {
+    clear_gating: true,
+    log_buffers: true,
+    gfx_root_first: false,
+    power_on_done_after_both: false,
+    idle_policy_wake: false,
+};
+
+/// The J873's boot, stock's.
+pub(crate) const J873_BOOT: CommonBoot = CommonBoot {
+    clear_gating: false,
+    log_buffers: false,
+    gfx_root_first: true,
+    power_on_done_after_both: true,
+    idle_policy_wake: true,
+};
 
 /// The main-domain state frequencies of every T6050 board, MHz (stock g17/fw/m5/initdata.rs:3643
 /// `J714_GPU_PERF_STATES`, 3704 `J716C_GPU_PERF_STATES`, 3722 `J775D_GPU_PERF_STATES`).
@@ -455,6 +498,7 @@ pub(crate) static M5_J714: M5Board = M5Board {
     low_alias_base: 0x70_0000_0000,
     kick_shared: true,
     power_controller_27_2: false,
+    boot: None,
 };
 
 /// J716c ADT perf-states / perf-states-sram: four tables (0 == 3, 1 == 2) (stock
@@ -557,6 +601,7 @@ pub(crate) static M5_J716C: M5Board = M5Board {
     low_alias_base: 0x70_0000_0000,
     kick_shared: true,
     power_controller_27_2: false,
+    boot: None,
 };
 
 /// The eight-cluster operand state (stock `g17/fw/compute.rs:243` `OperandState::EIGHT_BY_TEN`).
@@ -727,6 +772,7 @@ pub(crate) static M5_J775D: M5Board = M5Board {
     low_alias_base: 0x70_0000_0000,
     kick_shared: true,
     power_controller_27_2: false,
+    boot: None,
 };
 
 /// One-table states (MHz, core mV, SRAM mV), the other tables 0 (stock initdata.rs:3683
@@ -829,6 +875,7 @@ const M5_J813_BASE: M5Board = M5Board {
     low_alias_base: 0x72_0000_0000,
     kick_shared: true,
     power_controller_27_2: true,
+    boot: Some(&J813_BOOT),
 };
 
 /// `/arm-io/sgx` `gpu-num-perf-states` on the J704 (stock initdata.rs:3151).
@@ -1096,6 +1143,7 @@ pub(crate) static M5_J873: M5Board = M5Board {
     low_alias_base: 0x70_0000_0000,
     kick_shared: false,
     power_controller_27_2: false,
+    boot: Some(&J873_BOOT),
     ..M5_J813_BASE
 };
 

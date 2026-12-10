@@ -37,6 +37,9 @@ use crate::uat::{
 const FW_ADDR_LOW44_MASK: u64 = 0x0000_0fff_ffff_ffff;
 const CLASSIC_DOORBELL_PREFIX: u64 = 0x0083_0000_0000_0000;
 const CLASSIC_DEVCTL_DB: u64 = 0x0084_0000_0000_0011;
+/// How long a render's IdlePowerOff record may take to retire, ms (stock `RETIRE_POLLS`,
+/// g17/power.rs:490-511).
+const IDLE_POWER_RETIRE_MS: u32 = 20;
 
 /* Classic 27.2 device-lifetime persistent compute pipe offsets (`0x5000` B scratch) */
 pub(crate) const CL_PIPE_SCRATCH_BYTES: usize = 0x5000;
@@ -2509,7 +2512,31 @@ impl Firmware {
             return Err(EIO);
         }
         fw.healthy.store(true, Ordering::Release);
+        if fw
+            .spec
+            .m5
+            .and_then(|board| board.boot)
+            .is_some_and(|boot| boot.idle_policy_wake)
+        {
+            if let Err(e) = fw.sksm_idle_policy_wake() {
+                fw.shutdown();
+                return Err(e);
+            }
+        }
         Ok(fw)
+    }
+
+    /// Post IdlePowerOff(0) and wait for it to retire, then IdlePowerOff(1), which lets the
+    /// firmware power the cores off while idle, and wait for that too: stock's last steps of the
+    /// J873's boot (`wake_idle_policy`, `set_idle_power_off`, g18/boot/mod.rs:1464-1512).
+    fn sksm_idle_policy_wake(&self) -> Result {
+        for allow in [false, true] {
+            let next = self.sksm_post_idle_power(allow, true)?;
+            /* Up to a second for each, as stock polls its control ring (`CONTROL_POLLS`,
+             * g18/boot/mod.rs:211). */
+            self.sksm_wait_idle_power(next, false, 1000)?;
+        }
+        Ok(())
     }
 
     fn reserve_rtkit_iova(&self, size: usize) -> Result<u64> {
@@ -3384,6 +3411,7 @@ impl Firmware {
          * starts each one's endpoints only as it hands it its InitData (stock `Firmware::new`,
          * g17/mod.rs:2849-2856, and `Coprocessor::init`, :684-697). */
         let common26 = self.spec.m5.is_some_and(|board| board.common26);
+        let boot = self.spec.m5.and_then(|board| board.boot);
         let start_eps = |rtk: *mut bindings::apple_rtkit| -> Result {
             // SAFETY: `rtk` is live.
             to_result(unsafe { bindings::apple_rtkit_start_ep(rtk, regs::EP_FIRMWARE) })?;
@@ -3424,9 +3452,9 @@ impl Firmware {
                 }
             }
         }
-        /* 4. Both run: the common interface's firmware has its gating cleared now, as macOS 27.0
-         * clears it on the J813 (stock g17/mod.rs:2858-2866). */
-        if common26 {
+        /* 4. Both run: the J813's firmware has its gating cleared now, as macOS 27.0 clears it
+         * there (stock g17/mod.rs:2858-2866). */
+        if boot.is_some_and(|boot| boot.clear_gating) {
             self.clear_g17_gating();
         }
 
@@ -3490,35 +3518,12 @@ impl Firmware {
         self.uat.sync_and_mirror();
         self.sksm_postboot_hw_setup();
 
-        /* 6. Send InitData to primary (and secondary) + await 0x09 ACK. The common interface's
-         * macOS publishes GFX1's first, then GFX's, each followed by its POWER_ON_DONE (stock
-         * g17/mod.rs:2917-2929). */
-        if common26 {
-            /* Each coprocessor's log buffer, GFX1's first, before any endpoint of theirs starts,
-             * as macOS 27.0 hands them on the J813 (stock g17/mod.rs:2898-2908, with 0x8000 bytes
-             * each, g17/initdata/m5.rs:30-34): the halves of the SKSM log buffer. */
-            let half = log_size / 2;
-            for (rtk, va) in [(rtk_sec, log_va), (Some(rtk_pri), log_va + half as u64)] {
-                let Some(rtk) = rtk else {
-                    continue;
-                };
-                // SAFETY: `rtk` is live.
-                to_result(unsafe {
-                    bindings::apple_rtkit_send_message(
-                        rtk,
-                        regs::EP_CRASHLOG,
-                        regs::rtkit_msg_log_buffer(va, half),
-                        core::ptr::null_mut(),
-                        false,
-                    )
-                })?;
-            }
-            for (rtk, root) in [(rtk_sec, root_va + 0x8000), (Some(rtk_pri), root_va)] {
-                let Some(rtk) = rtk else {
-                    continue;
-                };
-                start_eps(rtk)?;
-                self.send_sksm_initdata(rtk, root, await_ack)?;
+        /* 6. Send InitData to primary (and secondary) + await 0x09 ACK. On the common interface
+         * the J813's macOS publishes GFX1's first, then GFX's, each followed by its POWER_ON_DONE
+         * (stock g17/mod.rs:2917-2929); stock publishes the J873's GFX's first and sends both
+         * POWER_ON_DONEs, GFX's first, once both are acknowledged (g18/boot/mod.rs:1391-1462). */
+        if let Some(boot) = boot {
+            let power_on_done = |rtk: *mut bindings::apple_rtkit| -> Result {
                 // SAFETY: `rtk` is live.
                 to_result(unsafe {
                     bindings::apple_rtkit_send_message(
@@ -3528,7 +3533,47 @@ impl Firmware {
                         core::ptr::null_mut(),
                         false,
                     )
-                })?;
+                })
+            };
+            /* Each coprocessor's log buffer, GFX1's first, before any endpoint of theirs starts,
+             * as macOS 27.0 hands them on the J813 (stock g17/mod.rs:2898-2908, with 0x8000 bytes
+             * each, g17/initdata/m5.rs:30-34): the halves of the SKSM log buffer. */
+            if boot.log_buffers {
+                let half = log_size / 2;
+                for (rtk, va) in [(rtk_sec, log_va), (Some(rtk_pri), log_va + half as u64)] {
+                    let Some(rtk) = rtk else {
+                        continue;
+                    };
+                    // SAFETY: `rtk` is live.
+                    to_result(unsafe {
+                        bindings::apple_rtkit_send_message(
+                            rtk,
+                            regs::EP_CRASHLOG,
+                            regs::rtkit_msg_log_buffer(va, half),
+                            core::ptr::null_mut(),
+                            false,
+                        )
+                    })?;
+                }
+            }
+            let mut roles = [(rtk_sec, root_va + 0x8000), (Some(rtk_pri), root_va)];
+            if boot.gfx_root_first {
+                roles.reverse();
+            }
+            for (rtk, root) in roles {
+                let Some(rtk) = rtk else {
+                    continue;
+                };
+                start_eps(rtk)?;
+                self.send_sksm_initdata(rtk, root, await_ack)?;
+                if !boot.power_on_done_after_both {
+                    power_on_done(rtk)?;
+                }
+            }
+            if boot.power_on_done_after_both {
+                for rtk in [Some(rtk_pri), rtk_sec].into_iter().flatten() {
+                    power_on_done(rtk)?;
+                }
             }
         } else {
             self.send_sksm_initdata(rtk_pri, root_va, await_ack)?;
@@ -5566,11 +5611,10 @@ impl Firmware {
     }
 
     /// Wait for the primary DevCtl ring to have consumed and completed every record up to
-    /// producer `next`, and with `powered` for the G17P cores to be on too: up to 20 ms for the
-    /// record, then up to 250 ms more for the power, in 1 ms ticks (stock g17/power.rs:490-511
+    /// producer `next`, and with `powered` for the G17P cores to be on too: up to `retire_ms` for
+    /// the record, then up to 250 ms more for the power, in 1 ms ticks (stock g17/power.rs:490-511
     /// `wait`, `RETIRE_POLLS` and `POWER_POLLS`).
-    fn sksm_wait_idle_power(&self, next: u32, powered: bool) -> Result {
-        const RETIRE_POLLS: u32 = 20;
+    fn sksm_wait_idle_power(&self, next: u32, powered: bool, retire_ms: u32) -> Result {
         const POWER_POLLS: u32 = 250;
         let ctrl_st = {
             let store = self.init_store.lock();
@@ -5580,7 +5624,7 @@ impl Firmware {
             return Err(ENODEV);
         }
         let mut retired = false;
-        for elapsed in 0..RETIRE_POLLS + POWER_POLLS {
+        for elapsed in 0..retire_ms + POWER_POLLS {
             if self.crashed.load(Ordering::Acquire) != 0 {
                 return Err(EIO);
             }
@@ -5595,7 +5639,7 @@ impl Firmware {
                 };
                 retired = (cons.wrapping_sub(next) & 0xff) < 128
                     && (comp.wrapping_sub(next) & 0xff) < 128;
-                if !retired && elapsed + 1 >= RETIRE_POLLS {
+                if !retired && elapsed + 1 >= retire_ms {
                     break;
                 }
             }
@@ -5622,7 +5666,7 @@ impl Firmware {
         if !hold {
             let res = self
                 .sksm_post_idle_power(true, true)
-                .and_then(|next| self.sksm_wait_idle_power(next, false));
+                .and_then(|next| self.sksm_wait_idle_power(next, false, IDLE_POWER_RETIRE_MS));
             self.render_release_pending
                 .store(res.is_err(), Ordering::Release);
             if let (Err(e), false) = (res, self.raw_dev.is_null()) {
@@ -5639,10 +5683,10 @@ impl Firmware {
                 let powered = self.sksm_render_powered().is_ok();
                 let next = self.sksm_post_idle_power(false, false)?;
                 posted = true;
-                self.sksm_wait_idle_power(next, true)?;
+                self.sksm_wait_idle_power(next, true, IDLE_POWER_RETIRE_MS)?;
                 if !powered {
                     let next = self.sksm_post_idle_power(false, false)?;
-                    self.sksm_wait_idle_power(next, true)?;
+                    self.sksm_wait_idle_power(next, true, IDLE_POWER_RETIRE_MS)?;
                 }
                 if self.sksm_render_powered().is_ok() {
                     return Ok(());
