@@ -75,10 +75,16 @@ def check(facts, texts):
         equal(RUN, name, facts['main_rings'] + facts['extra_rings'].index(ring))
 
     record = facts['queue_record']
-    size = equal(RUN, 'QUEUE_RECORD_BYTES', number(record['bytes']))
+    equal(RUN, 'QUEUE_RECORD_BYTES', number(record['bytes']))
+    run = re.sub(r'//[^\n]*', '', texts[RUN])
+    masks = re.findall(r'let index = \(\([^;]* >> 8\) & (\w+)\) as usize;\s*let at = QUEUE_RECORDS \+ index', run)
     n += 1
-    if size and not re.search(rf'& 0x{record["count"] - 1:x}\b', re.sub(r'//[^\n]*', '', texts[RUN])):
-        errors.append(f'{RUN}: no place masks a record index to {record["count"]} records')
+    if not masks or len(masks) != run.count('QUEUE_RECORDS +'):
+        errors.append(f'{RUN}: not every record lookup masks its index the way this check reads')
+    for mask in masks:
+        n += 1
+        if int(mask, 0) != record['count'] - 1:
+            errors.append(f'{RUN}: a lookup masks the record index with {mask}, macOS has {record["count"]} records')
 
     event = facts['event']
     at, width = event['slot']

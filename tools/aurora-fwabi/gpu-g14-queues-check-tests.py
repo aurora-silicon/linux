@@ -51,6 +51,9 @@ MUTATIONS = {
     'trace-ring': value(chk.RUN, 'TRACE_RING', '14'),
     'statistics-ring': value(chk.RUN, 'STATISTICS_RING', '17'),
     'record-bytes': value(chk.RUN, 'QUEUE_RECORD_BYTES', '0x60'),
+    'record-mask-dispatch': swap(chk.RUN, '(stamps[dm] >> 8) & 0x7f', '(stamps[dm] >> 8) & 0xff'),
+    'record-mask-render': swap(chk.RUN, '(job.expected_stamp >> 8) & 0x7f', '(job.expected_stamp >> 8) & 0xff'),
+    'record-mask-none': swap(chk.RUN, 'let index = ((stamps[dm] >> 8) & 0x7f) as usize', 'let index = (stamps[dm] >> 8) as usize'),
     'record-count': fact('queue_record', 'count', 256),
     'timeout-slot': value(chk.ABI, 'TIMEOUT_SLOT_OFFSET', '0x10'),
     'timeout-kind': swap(chk.ABI, '4 => EventKind::Timeout,', '5 => EventKind::Timeout,'),
@@ -79,7 +82,7 @@ def main():
     errors, n = chk.check(facts, texts)
     print('\n'.join(errors))
     assert not errors, 'a queue, ring or table constant differs from macOS'
-    assert n == 19 and len(chk.BINDINGS) == 12, f'{n} comparisons, {len(chk.BINDINGS)} constants'
+    assert n == 21 and len(chk.BINDINGS) == 12, f'{n} comparisons, {len(chk.BINDINGS)} constants'
     print(f'PASS: {n} comparisons, {len(chk.BINDINGS)} constants')
     return 0
 
