@@ -5638,15 +5638,9 @@ impl Firmware {
         self.pool.alloc(size, pte)
     }
 
-    pub(crate) fn alloc_fw_obj_wc(&self, size: usize, gpu_accessible: bool) -> Result<FwObj> {
-        let pte = if gpu_accessible {
-            PTE_GPU_FW_SHARED_RW
-        } else {
-            PTE_FW_SHARED_RW
-        };
-        self.pool.alloc_raw_wc(size, pte, true)
-    }
-
+    /// `alloc_fw_obj` without the table sync: for a graph's build, which syncs once at its end,
+    /// before firmware can reach any of its objects (`sync_and_tlbi_fw`), as stock maps a range
+    /// with one cache maintenance pass and one invalidation (pgtable.rs:1269-1271).
     pub(crate) fn alloc_fw_obj_nosync(&self, size: usize, gpu_accessible: bool) -> Result<FwObj> {
         let pte = if gpu_accessible {
             PTE_GPU_FW_SHARED_RW
@@ -5656,28 +5650,38 @@ impl Firmware {
         self.pool.alloc_nosync(size, pte)
     }
 
-    /// Allocate a WriteCombined firmware object mapped in TTB1 AND at `lower_gva` in context-0 TTB0
-    /// (used for M5 compute descriptors to prevent dirty-line writebacks over firmware's `+0xfac` accounting).
-    pub(crate) fn alloc_fw_obj_with_lower_wc(&self, size: usize, lower_gva: u64) -> Result<FwObj> {
+    /// A WriteCombined firmware object, without the table sync (`alloc_fw_obj_nosync`).
+    pub(crate) fn alloc_fw_obj_wc_nosync(
+        &self,
+        size: usize,
+        gpu_accessible: bool,
+    ) -> Result<FwObj> {
+        let pte = if gpu_accessible {
+            PTE_GPU_FW_SHARED_RW
+        } else {
+            PTE_FW_SHARED_RW
+        };
+        self.pool.alloc_raw_wc(size, pte, false)
+    }
+
+    /// A WriteCombined firmware object mapped in TTB1 AND at `lower_gva` in context-0 TTB0 (M5
+    /// compute descriptors, so no dirty-line writeback lands over firmware's `+0xfac`
+    /// accounting), without the table sync (`alloc_fw_obj_nosync`).
+    pub(crate) fn alloc_fw_obj_with_lower_wc_nosync(
+        &self,
+        size: usize,
+        lower_gva: u64,
+    ) -> Result<FwObj> {
         let mut obj = self.pool.alloc_raw_wc(size, PTE_GPU_FW_SHARED_RW, false)?;
         self.uat
             .map_lower_fw_pages(lower_gva, &obj.pages, PTE_GPU_FW_SHARED_RW)?;
         obj.lower_va = lower_gva;
-        self.uat.sync_and_mirror();
         Ok(obj)
     }
 
-    /// Allocate a firmware object mapped in TTB1 AND at `lower_gva` in context-0 TTB0
-    /// so the GPU command processor can fetch register lists directly.
-    pub(crate) fn alloc_fw_obj_with_lower(&self, size: usize, lower_gva: u64) -> Result<FwObj> {
-        let mut obj = self.pool.alloc_nosync(size, PTE_GPU_FW_SHARED_RW)?;
-        self.uat
-            .map_lower_fw_pages(lower_gva, &obj.pages, PTE_GPU_FW_SHARED_RW)?;
-        obj.lower_va = lower_gva;
-        self.uat.sync_and_mirror();
-        Ok(obj)
-    }
-
+    /// A firmware object mapped in TTB1 AND at `lower_gva` in context-0 TTB0, so the GPU command
+    /// processor can fetch register lists directly, without the table sync
+    /// (`alloc_fw_obj_nosync`).
     pub(crate) fn alloc_fw_obj_with_lower_nosync(
         &self,
         size: usize,

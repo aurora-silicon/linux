@@ -2466,37 +2466,37 @@ impl SksmComputeGraph {
          * retained set. Objects allocated with a lower-table alias remove that alias themselves
          * when dropped. Nothing is in the client VM yet. */
         let bulk = SksmComputeBulk::new(ddev, &lay)?;
-        let kick_ring = fw.alloc_fw_obj_with_lower(kick_bytes as usize, kick_gva)?;
+        let kick_ring = fw.alloc_fw_obj_with_lower_nosync(kick_bytes as usize, kick_gva)?;
         let desc_slots = lay.desc_slots();
         let descriptors = if is_m5 {
-            fw.alloc_fw_obj_with_lower_wc(desc_bytes as usize, desc_gva)?
+            fw.alloc_fw_obj_with_lower_wc_nosync(desc_bytes as usize, desc_gva)?
         } else {
-            fw.alloc_fw_obj_with_lower(desc_bytes as usize, desc_gva)?
+            fw.alloc_fw_obj_with_lower_nosync(desc_bytes as usize, desc_gva)?
         };
-        let graph = fw.alloc_fw_obj_wc(0xc000, false)?;
-        let support = fw.alloc_fw_obj(if is_m5 { PAGE_SIZE } else { 0xc000 }, false)?;
-        let records = fw.alloc_fw_obj(SKSM_COMP_REC_SLOTS * SKSM_COMP_REC_STRIDE, false)?;
+        let graph = fw.alloc_fw_obj_wc_nosync(0xc000, false)?;
+        let support = fw.alloc_fw_obj_nosync(if is_m5 { PAGE_SIZE } else { 0xc000 }, false)?;
+        let records = fw.alloc_fw_obj_nosync(SKSM_COMP_REC_SLOTS * SKSM_COMP_REC_STRIDE, false)?;
         let m5_ticks = if is_m5 {
-            Some(fw.alloc_fw_obj(SKSM_COMP_REC_SLOTS * 16, true)?)
+            Some(fw.alloc_fw_obj_nosync(SKSM_COMP_REC_SLOTS * 16, true)?)
         } else {
             None
         };
-        let ctx_state = fw.alloc_fw_obj_wc(0xc000, false)?;
+        let ctx_state = fw.alloc_fw_obj_wc_nosync(0xc000, false)?;
         /* Never the scheduler page of a killed context firmware still has for this QID: its
          * commands would retire unexecuted (`KilledSchedPages`, which keeps that page allocated). */
         if fw.killed_sched_page_va(qid) == Some(ctx_state.gpu_va) {
             return Err(EBUSY);
         }
-        let preempt = fw.alloc_fw_obj_with_lower(preempt_bytes as usize, preempt_gva)?;
-        let usage = fw.alloc_fw_obj_with_lower(usage_bytes as usize, usage_gva)?;
-        let operand = fw.alloc_fw_obj_with_lower(operand_bytes as usize, operand_gva)?;
+        let preempt = fw.alloc_fw_obj_with_lower_nosync(preempt_bytes as usize, preempt_gva)?;
+        let usage = fw.alloc_fw_obj_with_lower_nosync(usage_bytes as usize, usage_gva)?;
+        let operand = fw.alloc_fw_obj_with_lower_nosync(operand_bytes as usize, operand_gva)?;
         let context_high = if is_m5 {
             None
         } else {
-            Some(fw.alloc_fw_obj(0x20000, false)?)
+            Some(fw.alloc_fw_obj_nosync(0x20000, false)?)
         };
-        let fl_ctrl = fw.alloc_fw_obj(PAGE_SIZE, false)?;
-        let fl_state = fw.alloc_fw_obj(PAGE_SIZE, false)?;
+        let fl_ctrl = fw.alloc_fw_obj_nosync(PAGE_SIZE, false)?;
+        let fl_state = fw.alloc_fw_obj_nosync(PAGE_SIZE, false)?;
         let retained_charge = charge_retained(
             ddev,
             &[
@@ -3038,14 +3038,15 @@ impl SksmRenderBulk {
             )
         })?;
         let (state_gva, state_bytes) = lay.range(RendObj::State);
-        let state_obj = fw.alloc_fw_obj_with_lower(state_bytes as usize, state_gva)?;
+        let state_obj = fw.alloc_fw_obj_with_lower_nosync(state_bytes as usize, state_gva)?;
         let pb_aux_bo = gem::create_internal_bo(ddev, SKSM_PB_AUX_BYTES, false)?;
         /* TVB parameter blocks, mapped with 32 KiB guard pages in the compact window */
         let tvb_bo = gem::create_internal_bo(ddev, lay.tvb_bytes(), false)?;
         /* Target records for tilemap/layermeta/heapmeta, followed by TPC (+ M5 GTP slices)
          * cleanly past them (below the TVB). */
         let (target_gva, target_rec_bytes) = lay.range(RendObj::TargetRec);
-        let target_rec = fw.alloc_fw_obj_with_lower(target_rec_bytes as usize, target_gva)?;
+        let target_rec =
+            fw.alloc_fw_obj_with_lower_nosync(target_rec_bytes as usize, target_gva)?;
         let target_bo = gem::create_internal_bo(ddev, lay.target_bytes(), false)?;
         /* G17P: the render USC pool with seeded page tables. */
         let rpool_bo = match lay.pool() {
@@ -3873,14 +3874,17 @@ impl SksmRenderGraph {
              * retained set. Objects allocated with a lower alias remove it themselves when
              * dropped. Nothing is in the client VM yet. */
             let bulk = SksmRenderBulk::new(ddev, &fw, &lay)?;
-            let ta_kick_ring = fw.alloc_fw_obj_with_lower(ta_kick_bytes as usize, ta_kick_gva)?;
-            let fs_kick_ring = fw.alloc_fw_obj_with_lower(fs_kick_bytes as usize, fs_kick_gva)?;
-            let descriptors = fw.alloc_fw_obj_with_lower(desc_bytes as usize, desc_gva)?;
-            let queues = fw.alloc_fw_obj_wc(0x1c000, false)?;
-            let ta_support = fw.alloc_fw_obj(PAGE_SIZE, false)?;
-            let fs_support = fw.alloc_fw_obj(PAGE_SIZE, false)?;
-            let records = fw.alloc_fw_obj(SKSM_RENDER_REC_SLOTS * SKSM_RENDER_REC_STRIDE, false)?;
-            let ctx_state = fw.alloc_fw_obj_wc(0xc000, false)?;
+            let ta_kick_ring =
+                fw.alloc_fw_obj_with_lower_nosync(ta_kick_bytes as usize, ta_kick_gva)?;
+            let fs_kick_ring =
+                fw.alloc_fw_obj_with_lower_nosync(fs_kick_bytes as usize, fs_kick_gva)?;
+            let descriptors = fw.alloc_fw_obj_with_lower_nosync(desc_bytes as usize, desc_gva)?;
+            let queues = fw.alloc_fw_obj_wc_nosync(0x1c000, false)?;
+            let ta_support = fw.alloc_fw_obj_nosync(PAGE_SIZE, false)?;
+            let fs_support = fw.alloc_fw_obj_nosync(PAGE_SIZE, false)?;
+            let records =
+                fw.alloc_fw_obj_nosync(SKSM_RENDER_REC_SLOTS * SKSM_RENDER_REC_STRIDE, false)?;
+            let ctx_state = fw.alloc_fw_obj_wc_nosync(0xc000, false)?;
             /* As for compute: never a killed context's page firmware still has for the pair. */
             if fw.killed_sched_page_va(fs_qid) == Some(ctx_state.gpu_va) {
                 return Err(EBUSY);
@@ -3888,8 +3892,9 @@ impl SksmRenderGraph {
 
             /* Parameter Buffer Graph + compact aliases for page_list, metrics, scratch, discard */
             let pb_bytes: usize = if is_m5 { 0xc000 } else { 0x48000 };
-            let pb_graph = fw.alloc_fw_obj(pb_bytes, true)?;
-            let metrics = fw.alloc_fw_obj_with_lower(metrics_bytes as usize, metrics_client_gva)?;
+            let pb_graph = fw.alloc_fw_obj_nosync(pb_bytes, true)?;
+            let metrics =
+                fw.alloc_fw_obj_with_lower_nosync(metrics_bytes as usize, metrics_client_gva)?;
 
             /* TVB parameter blocks mapped with 32 KiB guard pages in compact window */
             let (tvb_blocks, tvb_blk_bytes, tvb_stride) = lay.tvb_geometry();
@@ -3921,8 +3926,8 @@ impl SksmRenderGraph {
             let target_bytes = lay.target_bytes();
 
             /* Render FreeList (slots 129..=255) in 42-bit private window */
-            let fl_ctrl = fw.alloc_fw_obj(PAGE_SIZE, false)?;
-            let fl_state = fw.alloc_fw_obj(PAGE_SIZE, false)?;
+            let fl_ctrl = fw.alloc_fw_obj_nosync(PAGE_SIZE, false)?;
+            let fl_state = fw.alloc_fw_obj_nosync(PAGE_SIZE, false)?;
             let retained_charge = charge_retained(
                 ddev,
                 &[
