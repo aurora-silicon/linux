@@ -4329,6 +4329,26 @@ mod tests {
         assert_eq!(wait(false, false, B, B), W::TimedOut);
     }
 
+    /// SKSM: a command that finds its work ring full is kept for the backlog worker instead of
+    /// waiting in the KICK, as stock's publication waits for work-ring room off its submit
+    /// (g17/runtime.rs:5020-5034); the worker waits for event passes up to the 10 ms the KICK's
+    /// 40 tries 250 us apart took, EAGAIN then.
+    #[test]
+    fn test_sksm_ring_room_on_worker() {
+        use queue::{
+            consume_wait as wait, install_slice_ns as slice, ConsumeWait as W,
+            RING_ROOM_LIMIT_NS as B,
+        };
+        assert_eq!(B, 40 * 250_000);
+        /* Full: a KICK keeps the command; the worker tries again until the bound. */
+        assert_eq!(wait(false, true, 0, B), W::KeepForWorker);
+        assert_eq!(wait(false, false, B - 1, B), W::RetryLater);
+        assert_eq!(wait(false, false, B, B), W::TimedOut);
+        /* It waits for the next event pass at most what is left of the bound. */
+        assert_eq!(slice(0, B), B);
+        assert_eq!(slice(B - 1_000, B), 1_000);
+    }
+
     /// The backlog worker builds a queue's graphs without holding its lock: a second KICK during
     /// a build takes the lock at once, as stock's submit never waits for its publication worker
     /// (g17/runtime.rs:4838-4896). What was built is put in place under the lock, or handed back

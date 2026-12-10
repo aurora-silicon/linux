@@ -4885,6 +4885,21 @@ impl Firmware {
         Err(EAGAIN)
     }
 
+    /// `n` records of room on `ring` if it has them now, else `None`: a command that finds the
+    /// ring full waits for room off the KICK (`Queue::await_fw`).
+    pub(crate) fn try_reserve_room(
+        &self,
+        ring: SubmitRing,
+        n: u32,
+    ) -> Result<Option<RingRoom<'_>>> {
+        if self.crashed.load(Ordering::Acquire) != 0 {
+            return Err(EIO);
+        }
+        Ok(self
+            .try_reserve(ring, n)?
+            .then_some(RingRoom { fw: self, ring, n }))
+    }
+
     fn try_reserve(&self, ring: SubmitRing, n: u32) -> Result<bool> {
         match ring {
             SubmitRing::Classic(ch) => {

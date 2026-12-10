@@ -29,13 +29,13 @@ use crate::driver::AuroraDrmDevice;
 use crate::fence::{self, EngineTime, FwSource, FwTimes, StampPrep, StampSlot, TimestampWrite};
 use crate::file::{AuroraFile, FileQuota, QuotaClaim, QuotaKind};
 use crate::fw::{
-    ClassicClaim, ClassicCompPipe, Firmware, FwObj, PooledGraph, SubmitRing, CL_FW_STAMP_OFF,
-    CL_NOTIFIER_OFF, CL_QINFO_OFF, CL_QSTATE_OFF, CL_RING_OFF, CL_R_FS_FW_STAMP_OFF,
-    CL_R_FS_NOTIFIER_OFF, CL_R_FS_QINFO_OFF, CL_R_FS_QSTATE_OFF, CL_R_FS_RING_OFF,
-    CL_R_FS_USER_STAMP_OFF, CL_R_TA_FW_STAMP_OFF, CL_R_TA_NOTIFIER_OFF, CL_R_TA_QINFO_OFF,
-    CL_R_TA_QSTATE_OFF, CL_R_TA_RING_OFF, CL_R_TA_USER_STAMP_OFF, CL_R_THRESHOLD_OFF,
-    CL_R_WORK_SLOT_STRIDE, CL_THRESHOLD_OFF, CL_USER_STAMP_OFF, CL_WORK_SLOTS, CL_WORK_SLOT_STRIDE,
-    SKSM_GRAPH_IDLE_SHRINK,
+    ClassicClaim, ClassicCompPipe, Firmware, FwObj, PooledGraph, RingRoom, SubmitRing,
+    CL_FW_STAMP_OFF, CL_NOTIFIER_OFF, CL_QINFO_OFF, CL_QSTATE_OFF, CL_RING_OFF,
+    CL_R_FS_FW_STAMP_OFF, CL_R_FS_NOTIFIER_OFF, CL_R_FS_QINFO_OFF, CL_R_FS_QSTATE_OFF,
+    CL_R_FS_RING_OFF, CL_R_FS_USER_STAMP_OFF, CL_R_TA_FW_STAMP_OFF, CL_R_TA_NOTIFIER_OFF,
+    CL_R_TA_QINFO_OFF, CL_R_TA_QSTATE_OFF, CL_R_TA_RING_OFF, CL_R_TA_USER_STAMP_OFF,
+    CL_R_THRESHOLD_OFF, CL_R_WORK_SLOT_STRIDE, CL_THRESHOLD_OFF, CL_USER_STAMP_OFF, CL_WORK_SLOTS,
+    CL_WORK_SLOT_STRIDE, SKSM_GRAPH_IDLE_SHRINK,
 };
 use crate::gem::{self, AuroraBo};
 use crate::qos::QosOwner;
@@ -626,6 +626,10 @@ pub(crate) const fn consume_wait(
 /// waited for it in the KICK did (`Queue::await_consumed`): about half a second.
 pub(crate) const SLOT_REUSE_LIMIT_NS: u64 = 500_000_000;
 
+/// How long a command waits for room on a full submit ring, as the poll that waited for it in
+/// the KICK did (40 tries 250 us apart, `Firmware::reserve_room`): EAGAIN then.
+pub(crate) const RING_ROOM_LIMIT_NS: u64 = 10_000_000;
+
 /// Stock's admission slice: the longest a publication waits for an event pass before it checks
 /// again (`Admission::slice_ms`, g17/preparation.rs:110-115).
 pub(crate) const ADMISSION_SLICE_NS: u64 = 10_000_000;
@@ -642,12 +646,12 @@ pub(crate) const fn install_slice_ns(waited_ns: u64, limit_ns: u64) -> u64 {
     }
 }
 
-/// What a wait for firmware to consume an item slot left (`Queue::await_consumed`).
-enum Consumed {
-    /// Consumed: the command goes on.
-    Ready,
-    /// Not yet: kept for the backlog worker, or requeued by it, on the next event pass's fence;
-    /// without one (no memory for it), shortly.
+/// What a wait for firmware to free something left (`Queue::await_fw`).
+enum Awaited<T> {
+    /// Taken: the command goes on.
+    Ready(T),
+    /// Not yet: kept for the backlog worker, or requeued by it, behind the next event pass's
+    /// fence; without one (no memory for it), shortly.
     Pending(Option<Fence>),
 }
 
@@ -1802,6 +1806,8 @@ pub(crate) struct SksmComputeGraph {
     wn_next: u32,
     /// Since when (ns) a command has waited for a WorkNode (`claim_sksm_wn`).
     wn_since: Option<u64>,
+    /// Since when (ns) a command has waited for room on a full work ring (`Queue::await_fw`).
+    room_since: Option<u64>,
     m5_installed: bool,
     /// The item producer an M5 install was published up to, the reset generation it was
     /// published in and when (ns, `shim::timer_ns`), until firmware consumed it
@@ -2946,6 +2952,7 @@ impl SksmComputeGraph {
             submitted: 0,
             wn_next: 0x40,
             wn_since: None,
+            room_since: None,
             m5_installed: false,
             m5_install_end: None,
             consume_since: None,
@@ -3297,6 +3304,8 @@ pub(crate) struct SksmRenderGraph {
     wn_next: u32,
     /// Since when (ns) a command has waited for a WorkNode (`claim_sksm_wn`).
     wn_since: Option<u64>,
+    /// Since when (ns) a command has waited for room on a full work ring (`Queue::await_fw`).
+    room_since: Option<u64>,
     /// The graph's firmware object ID, the predecessor of each of its renders' IDs
     /// (`cmd::render_object_ids`).
     obj_pred: u32,
@@ -4413,6 +4422,7 @@ impl SksmRenderGraph {
                 submitted: 0,
                 wn_next: 0x40,
                 wn_since: None,
+                room_since: None,
                 obj_pred,
                 cluster_affinity: 0,
                 m5_installed: false,
@@ -5406,14 +5416,59 @@ impl Queue {
         PoolGeometry::g17s(board, blocks)
     }
 
-    /// Wait for firmware to consume what `consumed` checks, an item slot a command reuses, as
-    /// stock's publication waits for room on its item ring: EAGAIN, an event pass queued, and a
-    /// wait for the next one (`item_capacity`, g17/queue/compute.rs:3261-3270;
-    /// g17/runtime.rs:5038-5063). A KICK (`from_kick`) never waits: the command, and the rest of
-    /// the KICK, go to the backlog worker, on the next event pass's fence. The worker requeues the
-    /// command on that fence with the queue's lock released, until firmware consumed it or the
-    /// bound since `since` (`SLOT_REUSE_LIMIT_NS`, as the poll that waited in the KICK) ran out:
-    /// ETIMEDOUT then, retried as before. Returns what is to be stored back in `since`.
+    /// Wait for what firmware frees as it consumes, `take` it: an item slot a command reuses,
+    /// room on a submit ring. As stock's publication waits for room on its item ring and its
+    /// work ring: EAGAIN, an event pass queued, and a wait for the next one (`item_capacity`,
+    /// g17/queue/compute.rs:3261-3270; g17/runtime.rs:5020-5063), where its event worker polls
+    /// the ring's consumption for waiters. A KICK (`from_kick`) never waits: the command, and the
+    /// rest of the KICK, go to the backlog worker, behind the next event pass. The worker requeues
+    /// the command behind it with the queue's lock released, until `take` succeeds or the bound
+    /// `limit_ns` since `since` runs out: `timed_out` then, retried as before. Returns what is to
+    /// be stored back in `since`.
+    fn await_fw<T>(
+        &self,
+        mut take: impl FnMut() -> Result<Option<T>>,
+        since: Option<u64>,
+        from_kick: bool,
+        limit_ns: u64,
+        timed_out: impl FnOnce() -> Error,
+    ) -> (Result<Awaited<T>>, Option<u64>) {
+        loop {
+            /* Sampled before the check: a pass after it wakes the wait below. */
+            let seen = self.fw.progress_observe();
+            match take() {
+                Ok(Some(t)) => return (Ok(Awaited::Ready(t)), None),
+                Ok(None) => {}
+                Err(e) => return (Err(e), since),
+            }
+            if !self.fw.is_healthy() {
+                return (Err(EIO), since);
+            }
+            let now = shim::timer_ns();
+            let start = since.unwrap_or(now);
+            let waited = now.saturating_sub(start);
+            if consume_wait(false, from_kick, waited, limit_ns) == ConsumeWait::TimedOut {
+                /* The next try counts from here. */
+                return (Err(timed_out()), Some(now));
+            }
+            match self
+                .fw
+                .progress_wait(seen, install_slice_ns(waited, limit_ns))
+            {
+                /* A pass ran since the check: check again now. */
+                Ok(None) => continue,
+                Ok(Some(f)) => {
+                    self.fw.request_event_pass();
+                    return (Ok(Awaited::Pending(Some(f))), Some(start));
+                }
+                Err(_) => return (Ok(Awaited::Pending(None)), Some(start)),
+            }
+        }
+    }
+
+    /// `await_fw` for an item slot a command reuses (`slot_consumed`, `rec_consumed`), bounded
+    /// as the poll that waited for it in the KICK (`SLOT_REUSE_LIMIT_NS`); a timeout is logged
+    /// (`what`) and ETIMEDOUT.
     fn await_consumed(
         &self,
         consumed: impl Fn() -> bool,
@@ -5422,45 +5477,41 @@ impl Queue {
         what: &str,
         qid: u32,
         in_flight: u32,
-    ) -> (Result<Consumed>, Option<u64>) {
-        loop {
-            /* Sampled before the check: a pass after it wakes the wait below. */
-            let seen = self.fw.progress_observe();
-            if consumed() {
-                return (Ok(Consumed::Ready), None);
-            }
-            if !self.fw.is_healthy() {
-                return (Err(EIO), since);
-            }
-            let now = shim::timer_ns();
-            let start = since.unwrap_or(now);
-            let waited = now.saturating_sub(start);
-            match consume_wait(false, from_kick, waited, SLOT_REUSE_LIMIT_NS) {
-                ConsumeWait::TimedOut => {
-                    self.fw.log_kick_timeout(
-                        what,
-                        qid,
-                        self.vm.asid(),
-                        in_flight,
-                        (SLOT_REUSE_LIMIT_NS / 1_000_000) as u32,
-                    );
-                    /* Logged once per bound: the next try counts from here. */
-                    return (Err(ETIMEDOUT), Some(now));
-                }
-                _ => match self
-                    .fw
-                    .progress_wait(seen, install_slice_ns(waited, SLOT_REUSE_LIMIT_NS))
-                {
-                    /* A pass ran since the check: check again now. */
-                    Ok(None) => continue,
-                    Ok(Some(f)) => {
-                        self.fw.request_event_pass();
-                        return (Ok(Consumed::Pending(Some(f))), Some(start));
-                    }
-                    Err(_) => return (Ok(Consumed::Pending(None)), Some(start)),
-                },
-            }
-        }
+    ) -> (Result<Awaited<()>>, Option<u64>) {
+        self.await_fw(
+            || Ok(consumed().then_some(())),
+            since,
+            from_kick,
+            SLOT_REUSE_LIMIT_NS,
+            || {
+                self.fw.log_kick_timeout(
+                    what,
+                    qid,
+                    self.vm.asid(),
+                    in_flight,
+                    (SLOT_REUSE_LIMIT_NS / 1_000_000) as u32,
+                );
+                ETIMEDOUT
+            },
+        )
+    }
+
+    /// `await_fw` for `n` records of room on submit ring `ring`, bounded as the wait in the KICK
+    /// was (`RING_ROOM_LIMIT_NS`): EAGAIN then, retried.
+    fn await_room(
+        &self,
+        ring: SubmitRing,
+        n: u32,
+        since: Option<u64>,
+        from_kick: bool,
+    ) -> (Result<Awaited<RingRoom<'_>>>, Option<u64>) {
+        self.await_fw(
+            || self.fw.try_reserve_room(ring, n),
+            since,
+            from_kick,
+            RING_ROOM_LIMIT_NS,
+            || EAGAIN,
+        )
     }
 
     /// M5: install compute channel `sc` (stamp slot `slot`), or configure it again after a GPU
@@ -6641,7 +6692,7 @@ impl Queue {
                                 comp_slot.in_flight() as u32,
                             );
                             sc.consume_since = since;
-                            if let Consumed::Pending(next_pass) = consumed? {
+                            if let Awaited::Pending(next_pass) = consumed? {
                                 /* Kept for the backlog worker, or requeued by it. */
                                 blocked = Some((ci, tmp_cons, next_pass));
                                 return Err(EAGAIN);
@@ -6670,10 +6721,21 @@ impl Queue {
                                     }
                                 }
                             }
-                            room = Some(self.fw.reserve_room(
+                            /* Room on the work ring: off the KICK while it is full. */
+                            let (r, since) = self.await_room(
                                 SubmitRing::Sksm(usize::from(self.policy.prio) * 3 + 2),
                                 1,
-                            )?);
+                                sc.room_since,
+                                ring_prod.is_some(),
+                            );
+                            sc.room_since = since;
+                            match r? {
+                                Awaited::Ready(r) => room = Some(r),
+                                Awaited::Pending(next_pass) => {
+                                    blocked = Some((ci, tmp_cons, next_pass));
+                                    return Err(EAGAIN);
+                                }
+                            }
                         } else {
                             let sr: &mut SksmRenderGraph = g.render_graph(rend_pair)?;
                             if sr.last_reset_gen != prep_rgen {
@@ -6713,7 +6775,7 @@ impl Queue {
                                 rend_slot.in_flight() as u32,
                             );
                             sr.consume_since = since;
-                            if let Consumed::Pending(next_pass) = consumed? {
+                            if let Awaited::Pending(next_pass) = consumed? {
                                 blocked = Some((ci, tmp_cons, next_pass));
                                 return Err(EAGAIN);
                             }
@@ -6736,11 +6798,44 @@ impl Queue {
                                 }
                             }
                             let ring = usize::from(self.policy.prio) * 3;
-                            if sr.is_m5 {
-                                room = Some(self.fw.reserve_room(SubmitRing::Sksm(ring + 2), 2)?);
-                            } else {
-                                room = Some(self.fw.reserve_room(SubmitRing::Sksm(ring + 1), 1)?);
-                                room2 = Some(self.fw.reserve_room(SubmitRing::Sksm(ring), 1)?);
+                            /* Room on the work rings (M5: one, two records; G17P: TA and FS):
+                             * off the KICK while they are full. */
+                            let is_m5 = sr.is_m5;
+                            let (r, since) = self.await_fw(
+                                || {
+                                    if is_m5 {
+                                        return Ok(self
+                                            .fw
+                                            .try_reserve_room(SubmitRing::Sksm(ring + 2), 2)?
+                                            .map(|r| (r, None)));
+                                    }
+                                    let Some(ta) =
+                                        self.fw.try_reserve_room(SubmitRing::Sksm(ring + 1), 1)?
+                                    else {
+                                        return Ok(None);
+                                    };
+                                    Ok(self
+                                        .fw
+                                        .try_reserve_room(SubmitRing::Sksm(ring), 1)?
+                                        .map(|fs| (ta, Some(fs))))
+                                },
+                                sr.room_since,
+                                ring_prod.is_some(),
+                                RING_ROOM_LIMIT_NS,
+                                || EAGAIN,
+                            );
+                            sr.room_since = since;
+                            match r? {
+                                Awaited::Ready((r, r2)) => {
+                                    room = Some(r);
+                                    room2 = r2;
+                                }
+                                Awaited::Pending(next_pass) => {
+                                    blocked = Some((ci, tmp_cons, next_pass));
+                                    return Err(EAGAIN);
+                                }
+                            }
+                            if !sr.is_m5 {
                                 if sr.registered != Some(self.policy.prio) {
                                     /* G17P registers a pair at its first kick of a class under a core
                                      * power hold, held from before the kick gate until its outer slots
