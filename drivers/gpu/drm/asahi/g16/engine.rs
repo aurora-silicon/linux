@@ -3946,14 +3946,18 @@ impl Firmware {
         let scratch = self.engine.scratch.as_deref_mut().ok_or(ENOMEM)?;
         let w = image(&mut scratch.cw)?;
         let q = image(&mut scratch.cq)?;
-        // User results are published coherently after the complete retirement receipt.
-        // The firmware's internal timestamp pair remains enabled.
+        // User results are published coherently after the complete retirement receipt, from
+        // the unit's ITS pair, which the encoder names as the firmware's destination pair.
+        let user_ts = [0u64; 2];
+        // A user pair would take that place on ABIs with `work_ticks`, leaving ITS at the scrub's
+        // 0/0: compute timing would stop and suspect flights would abort after the grace.
+        debug_assert!(self.init.abi.compute().work_ticks.is_none() || user_ts == [0; 2]);
         encode::encode_compute_rt(
             self.init.abi.compute(),
             &refs,
             &cmd.cmd,
             &cmd.attachments,
-            &[0; 2],
+            &user_ts,
             job.vm.slot,
             n,
             1,

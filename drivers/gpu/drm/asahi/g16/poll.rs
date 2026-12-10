@@ -679,13 +679,13 @@ pub(crate) fn stamp_reached(obs: u32, own: u32, tail: u32) -> bool {
     super::recovery::logic::stamp_reached(obs, own, tail)
 }
 
-/// The GPU interval of a retired compute command. 26B123 stores the ticks in the ASC-cached
-/// (`Class::FwCoherent`) work image: once the firmware has served the command, the line can stay
-/// in the ASC's cache, and the host then reads 0/0 until something evicts it. An idle GPU evicts
-/// nothing, so for a normal flight the interval is timing only, never a receipt. A flight still
-/// suspect after a recovery is the exception: the firmware can move the stamps of compute it
-/// cancelled at a restart to their targets without running it, so only its interval proves it ran
-/// (the abort grace bounds that wait). Unwritten, partial and torn reads give no interval.
+/// The GPU interval of a retired compute command, from the unit's uncached ITS pair
+/// (`compute_ticks()`). For a normal flight it is timing only, never a receipt: the service stamp
+/// already proves completion. A flight still suspect after a recovery is the exception: the
+/// firmware can move the stamps of compute it cancelled at a restart to their targets without
+/// running it, so only its interval proves it ran (the abort grace bounds that wait). A pair the
+/// firmware did not write (still the scrub's 0/0), a partial one and a torn read give no
+/// interval.
 pub(crate) fn compute_interval(ticks: Result<(u64, u64)>) -> Option<[u64; 4]> {
     match ticks {
         Ok((start, end)) if start != 0 && end >= start => Some([start, end, 0, 0]),
@@ -1059,41 +1059,16 @@ impl Firmware {
         o.r32(offset)
     }
 
-    /// A compute unit's GPU start and end ticks. 25G83 writes them into the unit's ITS pair;
-    /// ABIs with `work_ticks` leave ITS 0/0 and write them into the work object. Check
-    /// `work_ticks` first when the ABI defines them so 26B123 skips two always-zero WC reads
-    /// per command, invalidating the cacheable `FwCoherent` work lines to PoC before reading
-    /// (`sync_for_cpu`), and falling back to ITS if `work_ticks` holds no interval.
+    /// A compute unit's GPU start and end ticks, from its uncached ITS pair: 25G83 writes its
+    /// internal ticks there, and 26B123 writes them there through the Timestamp operations'
+    /// destination pair (`encode_compute_rt()`), since its own copy in the ASC-cached work image
+    /// can stay invisible to the host. The scrub zeroes the pair before every publication, so a
+    /// command the firmware did not run reads 0/0, never an earlier command's ticks.
     fn compute_ticks(&self, unit: &super::slots::ComputeSlot) -> Result<(u64, u64)> {
-        Self::compute_ticks_with(self.init.abi.compute().work_ticks, unit)
+        Self::unit_ticks(unit)
     }
 
-    fn compute_ticks_with(
-        work_ticks: Option<(usize, usize)>,
-        unit: &super::slots::ComputeSlot,
-    ) -> Result<(u64, u64)> {
-        if let Some((start_off, end_off)) = work_ticks {
-            let w = &unit.work;
-            let lo = start_off.min(end_off);
-            let hi = start_off.max(end_off).checked_add(8).ok_or(EINVAL)?;
-            w.sync_for_cpu(lo, hi - lo)?;
-            // Work tick offsets are 4-byte aligned (not 8-byte), so read hi/lo/hi to avoid tearing.
-            let at = |o: usize| -> Result<u64> {
-                for _ in 0..4 {
-                    let hi1 = w.r32(o + 4)?;
-                    let lo = w.r32(o)?;
-                    let hi2 = w.r32(o + 4)?;
-                    if hi1 == hi2 {
-                        return Ok(u64::from(lo) | (u64::from(hi1) << 32));
-                    }
-                }
-                Err(EIO)
-            };
-            let (start, end) = (at(start_off)?, at(end_off)?);
-            if start != 0 && end >= start {
-                return Ok((start, end));
-            }
-        }
+    fn unit_ticks(unit: &super::slots::ComputeSlot) -> Result<(u64, u64)> {
         Ok((unit.its.r64(0)?, unit.its.r64(8)?))
     }
 
@@ -2204,7 +2179,6 @@ impl Firmware {
         let (mut first, mut last) = (u64::MAX, 0u64);
         let mut cdm_flight_ticks = 0u64;
         let mut cdm_counted = 0u32;
-        let work_ticks = self.init.abi.compute().work_ticks;
         let s = &mut self.engine.stats;
 
         let mut add_interval =
@@ -2280,7 +2254,7 @@ impl Firmware {
                 let Ok(c) = f.job.resources.compute_unit(f.claims.slot[k] as usize) else {
                     return;
                 };
-                if let Ok((start, end)) = Self::compute_ticks_with(work_ticks, c) {
+                if let Ok((start, end)) = Self::unit_ticks(c) {
                     add_interval(start, end, &mut s.cdm_ticks, crate::usage::Engine::Compute);
                     if start != 0 && end >= start {
                         cdm_flight_ticks = cdm_flight_ticks.saturating_add(end - start);
