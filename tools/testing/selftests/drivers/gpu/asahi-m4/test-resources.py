@@ -1621,6 +1621,49 @@ pub mod g16 {
         assert_eq!(p.pick_slot_in_mask_blocks_mode(&vm3,false,0b10,1,0,false),Some(1));
     }
 
+    #[test]fn abandoned_pb_slot_returns_after_a_later_render_retires(){
+        // linux#5523: a passed abort quarantines its allocator slot only until a render
+        // published after it retires normally on another slot, once none is left in flight.
+        let vm1=vm(1);let vm2=vm(2);
+        let factory=g16::object::Factory;let budget=g16::budget::Budget::new().unwrap();
+        let mk_epoch=|owner:&sync::Arc<g16::vm::VmState>,slot:usize|{
+            let e=g16::pools::PbEpoch::new(&factory,owner,g16::budget::Budget::reserve(&budget,1).unwrap().take().unwrap()).unwrap();
+            e.prepare(slot,0x70c0000000,2048).unwrap();e.check_assignment(slot).unwrap();e.expose();
+            e
+        };
+        let mut p=g16::pools::Pools::new(&driver::AsahiDrmDevice(device::Device));
+        // vm2 renders on slot 0; vm1's two renders on slot 1 are in flight behind it.
+        let e0=mk_epoch(&vm2,0);let b0=p.bind(0,false);let s0=p.publish_flight(0);
+        let e1=mk_epoch(&vm1,1);p.bind(1,false);p.hold_alloc(1,&vm1,None,None).unwrap();
+        p.publish_flight(1);p.publish_flight(1);
+        // A recovery aborts the first.
+        p.quarantine_flight(1,Some(e1.clone()));
+        assert_eq!(p.quarantined_mask(),1<<1);
+        assert_eq!(p.stats().quarantined,1);
+        // Published before the abort: its retirement releases nothing.
+        p.retire_flight(0,s0,&e0,b0,true).unwrap();
+        assert_eq!(p.quarantined_mask(),1<<1);
+        // A later render retires while slot 1 still has one in flight: not yet.
+        let e2=mk_epoch(&vm2,2);let b2=p.bind(2,false);let s2=p.publish_flight(2);
+        p.retire_flight(2,s2,&e2,b2,true).unwrap();
+        assert_eq!(p.quarantined_mask(),1<<1);
+        // The second aborts too. Only a render published after that releases the slot.
+        p.quarantine_flight(1,None);
+        assert_eq!(p.pick_slot_in_mask_blocks_mode(&vm1,false,1<<1,1,0,false),None);
+        let e3=mk_epoch(&vm2,0);let b3=p.bind(0,false);let s3=p.publish_flight(0);
+        p.retire_flight(0,s3,&e3,b3,true).unwrap();
+        assert_eq!(p.quarantined_mask(),0);
+        assert_eq!((p.stats().quarantined,p.stats().released),(0,1));
+        // Healthy and displaced again; nothing on it is reused, so it starts a fresh epoch.
+        assert!(p.reusable(1,&vm1).is_none());
+        assert_eq!(p.pick_slot_in_mask_blocks_mode(&vm1,false,1<<1,1,0,false),Some(1));
+        assert!(!p.exhausted());
+        // Released once: a later render changes nothing.
+        let e4=mk_epoch(&vm2,2);let b4=p.bind(2,false);let s4=p.publish_flight(2);
+        p.retire_flight(2,s4,&e4,b4,true).unwrap();
+        assert_eq!(p.stats().released,1);
+    }
+
     #[test]fn multi_active_pools_allow_warm_cross_vm_reuse_and_gate_cold_initbm(){
         let vm1=vm(1);let vm2=vm(2);let vm3=vm(3);
         let factory=g16::object::Factory;let budget=g16::budget::Budget::new().unwrap();
@@ -1707,17 +1750,20 @@ pub mod g16 {
         assert_eq!(p.pick_slot_within(&vm4,false,3),Some(2));
         let e4=mk_epoch(&vm4,2);
         let b=p.bind(2,false);let sq=p.publish_flight(2);p.retire_flight(2, sq,&e4,b,true).unwrap();
+        // Published after the hang, it also releases slot 1 (linux#5523); e2 and e3 stay mapped.
+        assert_eq!(p.quarantined_mask(),0);
+        assert_eq!(sync::Arc::strong_count(&e3),2,"aborted fresh epoch stays retained");
         // Clean retirement on slot 2 displaces surviving slot 0 back to reusable!
         assert!(!p.exhausted_for_within(&vm1,3));
         assert_eq!(p.pick_slot_within(&vm1,false,3),Some(0));
         let e1c=mk_epoch(&vm1,0);
         let b=p.bind(0,false);let sq=p.publish_flight(0);p.retire_flight(0, sq,&e1c,b,true).unwrap();
-        // Subsequent cross-VM render reuses displaced slot 2 (does not consume slot 3).
-        assert_eq!(p.pick_slot_within(&vm2,false,3),Some(2));
+        // Subsequent cross-VM render reuses a displaced slot (does not consume slot 3).
+        assert!(matches!(p.pick_slot_within(&vm2,false,3),Some(1|2)));
         // An unrelated compute hang calling invalidate() does not wedge render either.
         p.invalidate();
         assert!(!p.exhausted());
-        assert_eq!(p.pick_slot_within(&vm2,false,3),Some(2));
+        assert!(matches!(p.pick_slot_within(&vm2,false,3),Some(1|2)));
     }
 
     #[test]fn pb_recovery_slots_survive_four_render_hangs_and_exhaust_cleanly_at_limit(){
@@ -1745,27 +1791,26 @@ pub mod g16 {
             assert!(!p.exhausted_for_mask_mode(&vm1,vm_mask,0,false));
             assert_eq!(p.needed_slots(),(2+i+1).min(total));
         }
-        // Cross-VM switching still works cleanly across surviving spares 18 and 19.
-        let s_a=warm+2;let s_b=warm+3;
+        // The first clean render on a surviving spare, published after the hangs, releases all
+        // four (linux#5523).
+        let s_a=warm+2;
         assert_eq!(p.pick_slot_in_mask_blocks_mode(&vm1,false,vm_mask,0,0,false),Some(s_a));
         let ea=mk_epoch(&vm1,s_a);
         let b=p.bind(s_a,false);let sq=p.publish_flight(s_a);p.retire_flight(s_a, sq,&ea,b,true).unwrap();
-        assert_eq!(p.pick_slot_in_mask_blocks_mode(&vm2,false,vm_mask,0,0,false),Some(s_b));
-        let eb=mk_epoch(&vm2,s_b);
-        let b=p.bind(s_b,false);let sq=p.publish_flight(s_b);p.retire_flight(s_b, sq,&eb,b,true).unwrap();
-        assert_eq!(p.pick_slot_in_mask_blocks_mode(&vm1,false,vm_mask,0,0,false),Some(s_a));
-        // 5th hang quarantines s_a: only s_b survives (reuse-only for VM2; VM1/VM3 exhausted).
+        assert_eq!(p.quarantined_mask(),0);
+        assert_eq!(p.stats().released,4);
+        assert_eq!(p.needed_slots(),2);
+        // A 5th hang, on s_a: the released slots carry every VM on.
         p.publish_flight(s_a);
-        p.quarantine_flight(s_a,None);
-        assert!(!p.exhausted_for_mask_mode(&vm2,vm_mask,0,false));
-        assert_eq!(p.pick_slot_in_mask_blocks_mode(&vm2,false,vm_mask,0,0,false),Some(s_b));
-        assert!(p.exhausted_for_mask_mode(&vm1,vm_mask,0,false));
-        assert!(p.exhausted_for_mask_mode(&vm3,vm_mask,0,false));
         p.invalidate();
-        assert!(p.exhausted_for_mask_mode(&vm2,vm_mask,0,false));
+        p.quarantine_flight(s_a,None);
+        assert_eq!(p.quarantined_mask(),1u32<<s_a);
+        for v in [&vm1,&vm2,&vm3] {
+            assert!(!p.exhausted_for_mask_mode(v,vm_mask,0,false));
+        }
 
-        // Quarantine all but the last global slot leaving slot (PB_SLOTS - 1) fresh:
-        // VM2 claims and reuses it while other VMs report exhaustion until recovery.
+        // Hangs with no render retiring in between hold their slots: with all but the last
+        // global slot quarantined, VM2 claims it, and its clean render releases the others.
         let mut q=g16::pools::Pools::new(&driver::AsahiDrmDevice(device::Device));
         for _ in 0..(total - 1) {
             let slot=q.pick_slot(&vm1,false).unwrap();
@@ -1780,15 +1825,20 @@ pub mod g16 {
         let sq=q.publish_flight(last);
         assert!(!q.exhausted_for(&vm3)); // in-flight: waits for drain first
         q.retire_flight(last, sq,&qlast,qb,true).unwrap();
+        assert_eq!(q.quarantined_mask(),0);
+        assert_eq!(q.stats().released,(total-1) as u64);
         assert!(!q.exhausted());
-        assert!(!q.exhausted_for(&vm2));
-        assert_eq!(q.pick_slot(&vm2,false),Some(last));
-        assert!(q.exhausted_for(&vm1));
-        assert!(q.exhausted_for(&vm3));
-        // Recovery invalidates the last surviving slot's epoch -> global pool exhaustion.
-        q.invalidate();
-        assert!(q.exhausted());
-        assert!(q.exhausted_for(&vm2));
+        assert!(!q.exhausted_for(&vm1));
+        assert!(!q.exhausted_for(&vm3));
+        // Every slot aborted with none left to run a later render: exhausted cleanly.
+        let mut r=g16::pools::Pools::new(&driver::AsahiDrmDevice(device::Device));
+        for _ in 0..total {
+            let slot=r.pick_slot(&vm1,false).unwrap();
+            r.publish_flight(slot);
+            r.quarantine_flight(slot,None);
+        }
+        assert!(r.exhausted());
+        assert!(r.exhausted_for(&vm2));
     }
 
     #[test]fn recovery_invalidate_scrub_survives_in_flight_retirement(){
