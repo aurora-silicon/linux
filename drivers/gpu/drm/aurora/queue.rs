@@ -1593,6 +1593,8 @@ pub(crate) struct SksmComputeGraph {
     m5_install_end: Option<(u32, u64)>,
     /// The profile the queue record holds (`set_policy`).
     policy: SksmPolicy,
+    /// The process the queue record and QueueConfigs name (`set_owner`).
+    owner_pid: u32,
     /// G17P: the outer work rings (one bit per priority class) the queue was published on; its
     /// first work slot on a ring is marked first (stock g17/queue/compute/activation.rs).
     started: u8,
@@ -2219,6 +2221,7 @@ impl SksmComputeGraph {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn checkout_or_create(
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         fw: &Arc<Firmware>,
@@ -2226,6 +2229,7 @@ impl SksmComputeGraph {
         spec: &ChipSpec,
         qid: u32,
         policy: &SksmPolicy,
+        owner_pid: u32,
         stamp_slot: &Arc<StampSlot>,
     ) -> Result<KBox<Self>> {
         if let Some(mut sc) = fw.take_sksm_comp_graph(qid) {
@@ -2245,6 +2249,7 @@ impl SksmComputeGraph {
                 return Err(e);
             }
             sc.set_policy(policy);
+            sc.set_owner(owner_pid);
             stamp_slot.set_base(sc.stamp_base);
             fw.register_slot(
                 qid,
@@ -2256,7 +2261,16 @@ impl SksmComputeGraph {
             );
             return Ok(sc);
         }
-        Self::create(ddev, fw.clone(), vm, spec, qid, policy, stamp_slot)
+        Self::create(
+            ddev,
+            fw.clone(),
+            vm,
+            spec,
+            qid,
+            policy,
+            owner_pid,
+            stamp_slot,
+        )
     }
 
     /// Give the idle retained queue `policy`, as stock does on reuse (g17/fw/queue.rs:352-378,
@@ -2279,6 +2293,22 @@ impl SksmComputeGraph {
         }
     }
 
+    /// Name `owner_pid`'s process in the idle retained queue's record, as stock replaces the
+    /// owner on reuse (g17/fw/m5/queue.rs:74-96 `set_compute_owner`, g17/fw/queue.rs:356-366),
+    /// and configure the queue again, so its QueueConfig names it too.
+    fn set_owner(&mut self, owner_pid: u32) {
+        if self.owner_pid == owner_pid {
+            return;
+        }
+        // SAFETY: `graph.cpu` is 48 KiB coherent DMA memory, the record its first 0xc0 bytes.
+        let rec = unsafe { core::slice::from_raw_parts_mut(self.graph.cpu, 0xc0) };
+        cmd::put_sksm_queue_record_owner(rec, self.is_m5, owner_pid);
+        self.graph.clean_range(0, 0xc0);
+        self.owner_pid = owner_pid;
+        self.needs_reconfig = true;
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn create(
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         fw: Arc<Firmware>,
@@ -2286,6 +2316,7 @@ impl SksmComputeGraph {
         spec: &ChipSpec,
         qid: u32,
         policy: &SksmPolicy,
+        owner_pid: u32,
         stamp_slot: &Arc<StampSlot>,
     ) -> Result<KBox<Self>> {
         let is_m5 = spec.is_m5_family();
@@ -2401,7 +2432,7 @@ impl SksmComputeGraph {
                 work_head_va,
                 scheduler_va,
                 policy,
-                1,
+                owner_pid,
             );
         }
         graph.clean_all();
@@ -2452,6 +2483,7 @@ impl SksmComputeGraph {
             m5_installed: false,
             m5_install_end: None,
             policy: *policy,
+            owner_pid,
             started: 0,
             kick_parent: KickParent::none(),
             kill_cookie: 0,
@@ -2819,6 +2851,8 @@ pub(crate) struct SksmRenderGraph {
     m5_install_end: Option<((u32, u32), u64)>,
     /// The profile the TA and FS queue records hold (`set_policy`).
     policy: SksmPolicy,
+    /// The process the TA and FS queue records and QueueConfigs name (`set_owner`).
+    owner_pid: u32,
     /// The outer work rings (one bit per priority class) the pair was published on; its first
     /// work slots on a ring are marked first (stock g17/queue/render.rs:1598-1610, 1802). On M5
     /// an installation or configuration is the first publication on a ring.
@@ -3565,12 +3599,14 @@ impl SksmRenderGraph {
 
     /// A render graph for `pair`, the owner-local index of the queue's render pair: a pooled one
     /// where the pool has one, else a new one.
+    #[allow(clippy::too_many_arguments)]
     fn checkout_or_create(
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         fw: Arc<Firmware>,
         vm: &Vm,
         spec: &ChipSpec,
         policy: &SksmPolicy,
+        owner_pid: u32,
         render_stamp_slot: &Arc<StampSlot>,
         pair: usize,
     ) -> Result<KBox<Self>> {
@@ -3596,6 +3632,7 @@ impl SksmRenderGraph {
                 return Err(e);
             }
             sr.set_policy(policy);
+            sr.set_owner(owner_pid);
             sr.set_cluster_affinity(affinity);
             render_stamp_slot.set_base(sr.stamp_base);
             fw.register_slot(
@@ -3615,6 +3652,7 @@ impl SksmRenderGraph {
             vm,
             spec,
             policy,
+            owner_pid,
             render_stamp_slot,
         ) {
             Ok(mut sr) => {
@@ -3647,6 +3685,26 @@ impl SksmRenderGraph {
         self.needs_reconfig = true;
     }
 
+    /// Name `owner_pid`'s process in the idle retained pair's TA and FS records, as stock
+    /// replaces a reused queue's owner (g17/fw/m5/queue.rs:74-96, g17/fw/queue.rs:356-366), and
+    /// configure the pair again, so its QueueConfigs name it too.
+    fn set_owner(&mut self, owner_pid: u32) {
+        if self.owner_pid == owner_pid {
+            return;
+        }
+        let stride = if self.is_m5 { 0x80 } else { 0xc0 };
+        for qid in [self.ta_qid, self.fs_qid] {
+            let off = qid as usize * stride;
+            // SAFETY: `queues` is 0x1c000 bytes and every QID's record ends below 0x9000.
+            let rec = unsafe { core::slice::from_raw_parts_mut(self.queues.cpu.add(off), stride) };
+            cmd::put_sksm_queue_record_owner(rec, self.is_m5, owner_pid);
+            self.queues.clean_range(off, stride);
+        }
+        self.owner_pid = owner_pid;
+        self.needs_reconfig = true;
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn create(
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         fw: Arc<Firmware>,
@@ -3654,6 +3712,7 @@ impl SksmRenderGraph {
         vm: &Vm,
         spec: &ChipSpec,
         policy: &SksmPolicy,
+        owner_pid: u32,
         render_stamp_slot: &Arc<StampSlot>,
     ) -> Result<KBox<Self>> {
         let is_m5 = spec.is_m5_family();
@@ -3801,7 +3860,7 @@ impl SksmRenderGraph {
                     work_head_va,
                     scheduler_va,
                     policy,
-                    1,
+                    owner_pid,
                 );
                 cmd::encode_sksm_queue_record(
                     &mut qs[fs_qoff..fs_qoff + qrec_stride],
@@ -3811,7 +3870,7 @@ impl SksmRenderGraph {
                     work_head_va,
                     scheduler_va,
                     policy,
-                    1,
+                    owner_pid,
                 );
             }
             queues.clean_all();
@@ -3887,6 +3946,7 @@ impl SksmRenderGraph {
                 m5_installed: false,
                 m5_install_end: None,
                 policy: *policy,
+                owner_pid,
                 started: 0,
                 registered: None,
                 aux_fb_dirty: [true; SKSM_RENDER_SLOTS_MAX],
@@ -4320,6 +4380,9 @@ pub(crate) struct Queue {
     mem: Arc<gem::FileMem>,
     /// SKSM: the firmware profile of the queue's priority.
     policy: SksmPolicy,
+    /// SKSM: the TGID of the process that created the queue, which its graphs' queue records
+    /// and QueueConfigs name (stock g17/runtime.rs:1701-1702).
+    owner_pid: u32,
     pub(crate) ring_bytes: u32,
     pub(crate) ring_mmap_offset: u64,
     pub(crate) progress_mmap_offset: u64,
@@ -4498,6 +4561,8 @@ impl Queue {
         req_ring_bytes: u32,
     ) -> Result<Arc<Self>> {
         let policy = SksmPolicy::of(priority, spec.is_m5_family())?;
+        let owner_pid =
+            u32::try_from(kernel::current!().group_leader().pid()).map_err(|_| EOVERFLOW)?;
         let ring_bytes = if req_ring_bytes == 0 {
             DEFAULT_RING_BYTES
         } else {
@@ -4618,6 +4683,7 @@ impl Queue {
                 usage: usage.clone(),
                 mem: mem.clone(),
                 policy,
+                owner_pid,
                 ring_bytes,
                 ring_mmap_offset,
                 progress_mmap_offset,
@@ -4931,7 +4997,7 @@ impl Queue {
                     sc.ctx_state.gpu_va,
                     qid,
                     true,
-                    1,
+                    sc.owner_pid,
                     0,
                     u64::MAX,
                     u32::MAX,
@@ -5051,7 +5117,7 @@ impl Queue {
                     scheduler_va,
                     sr.ta_qid,
                     true,
-                    1,
+                    sr.owner_pid,
                     pb_va,
                     sr.pb_token,
                     sr.pb_slot,
@@ -5076,7 +5142,7 @@ impl Queue {
                     scheduler_va,
                     sr.ta_qid,
                     true,
-                    1,
+                    sr.owner_pid,
                     0,
                     u64::MAX,
                     u32::MAX,
@@ -5587,6 +5653,7 @@ impl Queue {
                                 &self.vm,
                                 self.spec,
                                 &self.policy,
+                                self.owner_pid,
                                 &self.render_stamp_slot,
                                 0,
                             )?);
@@ -5922,6 +5989,7 @@ impl Queue {
                                     self.spec,
                                     self.qid,
                                     &self.policy,
+                                    self.owner_pid,
                                     &self.stamp_slot,
                                 )?);
                             }
@@ -6515,7 +6583,7 @@ impl Queue {
                                         scheduler_va,
                                         qos_slot,
                                         is_first || emit_cfg,
-                                        1,
+                                        sc.owner_pid,
                                         0,
                                         u64::MAX,
                                         u32::MAX,
@@ -7496,7 +7564,7 @@ impl Queue {
                                     scheduler_va,
                                     qos_slot,
                                     true,
-                                    1,
+                                    sr.owner_pid,
                                     pb_va,
                                     sr.pb_token,
                                     sr.pb_slot,
@@ -7522,7 +7590,7 @@ impl Queue {
                                     scheduler_va,
                                     qos_slot,
                                     true,
-                                    1,
+                                    sr.owner_pid,
                                     0,
                                     u64::MAX,
                                     u32::MAX,
@@ -8682,6 +8750,7 @@ impl Queue {
             &self.vm,
             self.spec,
             &self.policy,
+            self.owner_pid,
             &slot,
             1,
         )?;
@@ -8763,6 +8832,7 @@ impl Queue {
             self.spec,
             qid,
             &self.policy,
+            self.owner_pid,
             &slot,
         ) {
             Ok(graph) => graph,

@@ -690,14 +690,19 @@ pub(crate) fn encode_sksm_queue_record(
     put_sksm_queue_record_policy(dst, is_m5, policy);
     if is_m5 {
         put_u32(dst, 0x40, u32::MAX);
-        put_u32(dst, 0x44, owner_pid);
         put_u64(dst, 0x70, scheduler_va);
     } else {
         put_u16(dst, 0x36, u16::MAX);
         put_u32(dst, 0x44, u32::MAX);
-        put_u32(dst, 0x48, owner_pid);
         put_u64(dst, 0x9c, scheduler_va);
     }
+    put_sksm_queue_record_owner(dst, is_m5, owner_pid);
+}
+
+/// The QueueRecord's owning process: +0x44 on M5, +0x48 on G17P (stock g17/fw/m5/queue.rs:34,
+/// g17/fw/queue.rs:262).
+pub(crate) fn put_sksm_queue_record_owner(dst: &mut [u8], is_m5: bool, owner_pid: u32) {
+    put_u32(dst, if is_m5 { 0x44 } else { 0x48 }, owner_pid);
 }
 
 /// The words of a QueueRecord that follow its profile: the priority class (twice) and policy,
