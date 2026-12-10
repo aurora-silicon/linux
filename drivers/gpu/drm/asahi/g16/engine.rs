@@ -1601,7 +1601,8 @@ impl Firmware {
                         && f.renders != 0
                         && (f.mesh_output || is_mesh_render)
                         && !Arc::ptr_eq(&f.job.vm, &job.vm))
-                    || (is_compute && f.renders != 0 && !Arc::ptr_eq(&f.job.vm, &job.vm))
+                    // linux#5407 experiment: compute waits for render of any VM, the same VM included.
+                    || (is_compute && f.renders != 0)
             })
             || (is_render && !self.render_can_pipeline(job))
     }
@@ -1800,7 +1801,7 @@ impl Firmware {
                 let cross_vm_render = e
                     .flights
                     .iter()
-                    .any(|f| f.renders != 0 && !Arc::ptr_eq(&f.job.vm, &job.vm));
+                    .any(|f| f.renders != 0);
                 let scs = job.resources.compute_scs() || c.is_rt();
                 let uma_mask = job.resources.compute_uma_mask();
                 let scs_conflict = e
