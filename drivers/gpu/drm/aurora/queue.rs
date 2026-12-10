@@ -5871,13 +5871,23 @@ impl Queue {
                                 );
                                 return Err(E2BIG);
                             }
-                            /* The pair's pass slot is free from here to the publish. */
-                            classic_render = Some(self.vm.lock_classic_render(
+                            /* The pair's pass slot is free from here to the publish. A KICK
+                             * leases only a pair with nothing to prepare, zeroed or its VM's own;
+                             * else it keeps the render, and the rest of the KICK, for the backlog
+                             * worker, which leases and prepares the pair (`prebuild`). */
+                            match self.vm.lock_classic_render(
                                 ddev,
                                 &self.fw,
                                 &self.usage,
                                 wait_ms,
-                            )?);
+                                ring_prod.is_some(),
+                            )? {
+                                Some(locked) => classic_render = Some(locked),
+                                None => {
+                                    blocked = Some((ci, tmp_cons, None));
+                                    return Err(EAGAIN);
+                                }
+                            }
                         }
                     } else if !is_compute {
                         /* Back the target before pushing fences or entering the kick gate: take the
@@ -9107,9 +9117,27 @@ impl Queue {
     /// first compute and render graphs, and a sibling channel or second render pair a KICK took
     /// the claim for. Each is put in place under the lock once built (`build_unlocked`), so a
     /// KICK never waits for a build. What cannot be built is left to the publication, which
-    /// reports it.
+    /// reports it. Classic: the VM's render pair a kept render needs, leased, prepared and
+    /// mapped here (`Vm::ensure_classic_render_ready`), under the claim its KICK took.
     fn prebuild(&self, ddev: &AuroraDrmDevice<kernel::drm::Registered>) {
         let classic = self.spec.is_classic();
+        if classic {
+            let compute = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
+            let renders = {
+                let g = self.inner.lock();
+                g.backlog
+                    .iter()
+                    .flat_map(|d| d.cmds.iter().skip(d.next))
+                    .any(|c| c.pkt_type != compute)
+            };
+            if renders {
+                /* An error is the publication's to report: it leases again (`kick_core`). */
+                let _ = self
+                    .vm
+                    .ensure_classic_render_ready(ddev, &self.fw, &self.usage, false);
+            }
+            return;
+        }
         for _ in 0..4 {
             let built = build_unlocked(
                 &self.inner,
@@ -9118,9 +9146,7 @@ impl Queue {
                     let rest = || g.backlog.iter().flat_map(|d| d.cmds.iter().skip(d.next));
                     let computes = rest().any(|c| c.pkt_type == compute);
                     let renders = rest().any(|c| c.pkt_type != compute);
-                    if classic {
-                        None
-                    } else if computes && g.sksm_compute.is_none() {
+                    if computes && g.sksm_compute.is_none() {
                         Some(Need::Compute)
                     } else if renders && g.sksm_render.is_none() && g.sksm_render_claim.is_some() {
                         Some(Need::Render)

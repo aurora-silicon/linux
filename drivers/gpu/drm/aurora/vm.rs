@@ -239,6 +239,19 @@ pub(crate) struct ClassicRenderPool {
     _charge: gem::MemReservation,
 }
 
+/// Whether the Classic pair a VM of `uid` holds needs nothing prepared before a KICK renders on
+/// it (`Vm::ensure_classic_render_ready`): its pool is made (`pool_owner`: the VM whose data it
+/// may hold, `None` before the pool is made) and mapped here (`mapped`), or holds no VM's data or
+/// this VM's own, which only needs mapping. Making the pool, or zeroing another VM's data, is the
+/// backlog worker's.
+pub(crate) const fn classic_ready_inline(pool_owner: Option<u64>, mapped: bool, uid: u64) -> bool {
+    match pool_owner {
+        None => false,
+        Some(_) if mapped => true,
+        Some(o) => o == 0 || o == uid,
+    }
+}
+
 impl ClassicRenderPool {
     /// The `Vm::uid` of the VM whose data the pool's pages may hold (0: none, zeroed or never
     /// written).
@@ -1866,15 +1879,32 @@ impl Vm {
 
     /// Lazily lease this VM's single Classic 27.2 Render `(TA, FS)` pipe pair from `Firmware`,
     /// initialize that pair's device-lifetime PB/UMA pool once, and map its pages into this VM.
-    fn ensure_classic_render_ready(
+    ///
+    /// `inline` (a KICK): only when nothing is to be prepared, a pair whose pool holds no VM's
+    /// data or this VM's own (`classic_pair_ready`), which the lease only maps; false otherwise,
+    /// having left the claim for the backlog worker, which leases, makes the pool, waits out
+    /// `CLASSIC_REINIT_IDLE`, zeroes and maps (`Queue::prebuild`). Beyond stock, whose G16 builds
+    /// a VM's render arena in its submit ioctl (`Cache::prepare`, g16/resources.rs:2676-2684), as
+    /// SKSM builds its graphs on the worker: a KICK never zeroes or allocates a pair's pool, or
+    /// waits for one.
+    pub(crate) fn ensure_classic_render_ready(
         &self,
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         fw: &Arc<Firmware>,
         usage: &Arc<EngineTime>,
-    ) -> Result {
+        inline: bool,
+    ) -> Result<bool> {
         let leasing = self.classic_render_pipe.lock().is_none();
         if leasing {
-            self.reclaim_before_lease(fw)?;
+            if inline {
+                /* No wait for a quarantined pair to drain here: the worker waits. */
+                fw.reclaim_quarantined_classic();
+                if self.classic_render_mapped_pair.load(Ordering::Acquire) != u32::MAX {
+                    return Ok(false);
+                }
+            } else {
+                self.reclaim_before_lease(fw)?;
+            }
         }
         let mut guard = self.classic_render_pipe.lock();
         if guard.is_none() {
@@ -1889,7 +1919,11 @@ impl Vm {
                 Some(claim) => claim,
                 None => self.quota.claim(QuotaKind::ClassicRenderPair)?,
             };
-            let pipe = fw.checkout_classic_render_pipe(self.uid)?;
+            let Some(pipe) = fw.checkout_classic_render_pipe(self.uid, inline)? else {
+                /* Nothing ready to lease: the worker leases one under this claim. */
+                self.classic_render_claim.lock().kept = Some(claim);
+                return Ok(false);
+            };
             let pair_id = pipe.pair_id;
             let slot = match Arc::pin_init(
                 StampSlot::new_with_base(pair_id, pipe.stamp_base, self.status_page_ptr()),
@@ -1931,6 +1965,16 @@ impl Vm {
             drop(c.kept.take());
         }
         let st = (*guard).as_mut().ok_or(ENODEV)?;
+        let mapped = self.classic_render_mapped_pair.load(Ordering::Acquire) == st.pipe.pair_id;
+        if inline
+            && !classic_ready_inline(
+                st.pipe.pool.as_deref().map(ClassicRenderPool::owner),
+                mapped,
+                self.uid,
+            )
+        {
+            return Ok(false);
+        }
         if st.pipe.pool.is_none() {
             st.pipe.pool = Some(Self::create_classic_render_pool(
                 ddev,
@@ -2002,7 +2046,7 @@ impl Vm {
             self.classic_render_mapped_pair
                 .store(pair_id, Ordering::Release);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Whether firmware is done with pass slot `rslot`'s last job: both TA and FS completion
@@ -2041,14 +2085,19 @@ impl Vm {
     /// bounded by `wait_ms` like every wait on the queue's own work; a timeout fails the kick
     /// before anything is committed. Returns the locked pair and the reset generation it is
     /// clean for.
+    /// `inline` (a KICK): `None` when the pair needs preparing first, which the backlog worker
+    /// does (`ensure_classic_render_ready`).
     pub(crate) fn lock_classic_render(
         &self,
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         fw: &Arc<Firmware>,
         usage: &Arc<EngineTime>,
         wait_ms: u32,
-    ) -> Result<(MutexGuard<'_, Option<VmClassicRenderState>>, u64)> {
-        self.ensure_classic_render_ready(ddev, fw, usage)?;
+        inline: bool,
+    ) -> Result<Option<(MutexGuard<'_, Option<VmClassicRenderState>>, u64)>> {
+        if !self.ensure_classic_render_ready(ddev, fw, usage, inline)? {
+            return Ok(None);
+        }
         let mut polls = 0u32;
         loop {
             if !fw.is_healthy() {
@@ -2064,7 +2113,7 @@ impl Vm {
                 && !Self::classic_pass_slot_retired(&st.pipe, rslot);
             if !busy {
                 let prepared_rgen = Self::classic_render_prepare(rp)?;
-                return Ok((guard, prepared_rgen));
+                return Ok(Some((guard, prepared_rgen)));
             }
             let oldest = st.stamp_slot.oldest_pending();
             let in_flight = st.stamp_slot.in_flight() as u32;

@@ -4064,6 +4064,42 @@ mod tests {
         assert!(shim::fence_wait(h.raw(), 1000).is_ok());
     }
 
+    /// Classic: a KICK leases inline only a render pair with nothing to prepare, zeroed or its
+    /// VM's own, which it only maps; a never-used pair, one without a pool, or one holding another
+    /// VM's data is the backlog worker's to make, zero and map, so a KICK never zeroes or
+    /// allocates a pair (beyond stock's G16, which builds the arena in its submit,
+    /// g16/resources.rs:2676-2684). The worker still never leases another VM's data unzeroed.
+    #[test]
+    fn test_classic_lease_on_worker() {
+        use fw::{
+            classic_pair_pick as pick, classic_pair_ready as ready, pair_lease, PairLease::*,
+        };
+        use vm::classic_ready_inline as inline;
+        const UID: u64 = 7;
+        /* What a KICK may lease: a zeroed pair or its own, never a new or dirty one. */
+        assert_eq!(ready(&[Owned(0)], UID), Some(0));
+        assert_eq!(ready(&[Owned(UID)], UID), Some(0));
+        assert_eq!(ready(&[New], UID), None);
+        assert_eq!(ready(&[Owned(3)], UID), None);
+        assert_eq!(ready(&[Taken, New, Owned(3)], UID), None);
+        assert_eq!(ready(&[New, Owned(3), Owned(0)], UID), Some(2));
+        /* A pipe without a pool is a new pair, not a zeroed one. */
+        assert_eq!(pair_lease(None), New);
+        assert_eq!(pair_lease(Some(0)), Owned(0));
+        assert_eq!(pair_lease(Some(3)), Owned(3));
+        /* The worker takes what a KICK leaves, and zeroes another VM's data first. */
+        assert_eq!(pick(&[New, Owned(3)], UID), Some((0, false)));
+        assert_eq!(pick(&[Owned(3), New], UID), Some((0, true)));
+        assert_eq!(pick(&[Taken, Taken], UID), None);
+        /* A pair the VM holds: a KICK renders on it once its pool is made and mapped here, or
+         * maps it when it holds no data or the VM's own. */
+        assert!(inline(Some(UID), true, UID));
+        assert!(inline(Some(0), false, UID));
+        assert!(inline(Some(UID), false, UID));
+        assert!(!inline(Some(3), false, UID));
+        assert!(!inline(None, false, UID));
+    }
+
     /// The backlog worker builds a queue's graphs without holding its lock: a second KICK during
     /// a build takes the lock at once, as stock's submit never waits for its publication worker
     /// (g17/runtime.rs:4838-4896). What was built is put in place under the lock, or handed back
