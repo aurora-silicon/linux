@@ -315,7 +315,7 @@ impl AuroraFile {
         if args.flags != 0 {
             return Err(EINVAL);
         }
-        args.gpu_timestamp = crate::shim::timer_counter();
+        args.gpu_timestamp = crate::shim::timer_ns();
         Ok(0)
     }
 

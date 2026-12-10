@@ -2527,6 +2527,30 @@ mod tests {
         assert_eq!(usage.ns(ENGINE_RENDER), 3_000_000_000 + ns(freq / 4));
     }
 
+    /// Firmware ticks (24 MHz) and the CPU counter (CNTFRQ, 1 GHz on M5) both reach userspace in
+    /// ns, so a timestamp query and GET_TIME read the same clock.
+    #[test]
+    fn test_timestamps_in_ns() {
+        let hz = fence::COMMAND_TIMESTAMP_HZ;
+        assert_eq!(shim::counter_to_ns(hz, hz), 1_000_000_000);
+        assert_eq!(shim::counter_to_ns(hz / 24, hz), 41_666_666);
+        assert_eq!(
+            shim::counter_to_ns(1_000_000_123, 1_000_000_000),
+            1_000_000_123
+        );
+        /* The same instant, 150 s after the counter started, from either side. */
+        assert_eq!(
+            shim::counter_to_ns(150 * hz, hz),
+            shim::counter_to_ns(150 * 1_000_000_000, 1_000_000_000)
+        );
+        /* A counter many years in does not overflow. */
+        assert_eq!(
+            shim::counter_to_ns(u64::MAX / 2, 1_000_000_000),
+            u64::MAX / 2
+        );
+        assert_eq!(shim::counter_to_ns(5, 0), 0);
+    }
+
     /// An M5 compute command gets its ticks from the completion record that names its kick (the
     /// low 40 bits of its timestamp), not from another command's.
     #[test]

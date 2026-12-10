@@ -148,7 +148,9 @@ impl FwTimes {
 }
 
 /// The rate of the firmware's command ticks (`FwTimes`), the 24 MHz system counter (stock
-/// `cfg::COMMAND_TIMESTAMP_HZ`): a constant, so retirement makes no call to read it.
+/// `cfg::COMMAND_TIMESTAMP_HZ`): a constant, so retirement makes no call to read it. The CPU's
+/// counter counts the same time base at CNTFRQ_EL0, 1 GHz on M5 and A18 Pro (stock
+/// g17/mod.rs:2414-2422), so a firmware tick becomes CPU time only through ns.
 pub(crate) const COMMAND_TIMESTAMP_HZ: u64 = 24_000_000;
 
 /// Engines of a DRM file's busy time (`EngineTime`).
@@ -805,9 +807,12 @@ impl StampSlot {
                 }
                 if let Some(ts_list) = g.ring[idx].timestamps.take() {
                     if failed.is_none() {
-                        let ts_val = if gpu_ts != 0 { gpu_ts } else { 1 };
+                        /* In ns, as GET_TIME (stock `ticks_to_ns`, g17/completion.rs:95-100). */
+                        let ts_val = shim::counter_to_ns(gpu_ts, shim::timer_freq());
                         for tw in ts_list.iter() {
-                            tw.write_hardirq(ticks.map_or(ts_val, |t| t[tw.which]));
+                            tw.write_hardirq(ticks.map_or(ts_val, |t| {
+                                shim::counter_to_ns(t[tw.which], COMMAND_TIMESTAMP_HZ)
+                            }));
                         }
                     }
                     if g.retired_ts_len < STAMP_RING_SIZE {

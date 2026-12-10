@@ -817,6 +817,21 @@ pub(crate) fn retain_module() -> Result {
     Ok(())
 }
 
+/// The system counter now, in ns: the clock of GET_TIME and of the user timestamp cells,
+/// which report nanoseconds as stock's do (file.rs:2347-2377, `get_time`).
+pub(crate) fn timer_ns() -> u64 {
+    counter_to_ns(timer_counter(), timer_freq())
+}
+
+/// `counter` ticks of a `freq` Hz counter in ns.
+pub(crate) const fn counter_to_ns(counter: u64, freq: u64) -> u64 {
+    const NSEC_PER_SEC: u64 = 1_000_000_000;
+    if freq == 0 {
+        return 0;
+    }
+    (counter / freq) * NSEC_PER_SEC + (counter % freq) * NSEC_PER_SEC / freq
+}
+
 #[inline]
 pub(crate) fn timer_counter() -> u64 {
     // SAFETY: reads ARM64 CNTPCT_EL0.

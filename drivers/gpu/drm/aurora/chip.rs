@@ -877,7 +877,9 @@ impl Topology {
             total_system_ram: 0,
             memory_limit: 0,
             client_memory_limit: 0,
-            timestamp_freq_hz: shim::timer_freq(),
+            /* User timestamps and GET_TIME are in ns, as stock reports them
+             * (`command_timestamp_frequency_hz`, file.rs:881). */
+            timestamp_freq_hz: 1_000_000_000,
             runtime_caps: 0,
         };
 
