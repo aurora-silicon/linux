@@ -55,6 +55,10 @@ const RENDER_PROGRAM_SIZE: usize = core::mem::size_of::<uapi::drm_aurora_render_
 /// Most render programs one packet can carry within [`MAX_PKT_BYTES`].
 pub(crate) const MAX_RENDER_PROGRAMS: usize =
     (MAX_PKT_BYTES as usize - HDR_SIZE - RENDER_SIZE - SUB_SIZE) / RENDER_PROGRAM_SIZE;
+const RENDER_PROGRAM_V2_SIZE: usize = core::mem::size_of::<uapi::drm_aurora_render_program_v2>();
+/// Most version-2 render programs one packet can carry within [`MAX_PKT_BYTES`].
+pub(crate) const MAX_RENDER_PROGRAMS_V2: usize =
+    (MAX_PKT_BYTES as usize - HDR_SIZE - RENDER_SIZE - SUB_SIZE) / RENDER_PROGRAM_V2_SIZE;
 
 const _: () = {
     /* Every packet fits the smallest ring a queue can have. */
@@ -67,6 +71,8 @@ const _: () = {
     assert!(MAX_COMPUTE_PROGRAMS >= 1 && MAX_COMPUTE_PROGRAMS <= u16::MAX as usize);
     assert!(RENDER_PROGRAM_SIZE % 8 == 0);
     assert!(MAX_RENDER_PROGRAMS >= 1 && MAX_RENDER_PROGRAMS <= u16::MAX as usize);
+    assert!(RENDER_PROGRAM_V2_SIZE == RENDER_PROGRAM_SIZE + 8);
+    assert!(MAX_RENDER_PROGRAMS_V2 >= 1 && MAX_RENDER_PROGRAMS_V2 <= u16::MAX as usize);
 };
 
 /// What a render or compute packet may ask of the chip (stock `g17/command.rs:850-880` and
@@ -188,6 +194,9 @@ pub(crate) struct PlanResources<'a> {
     pub(crate) priority: u8,
     /// Render packets may carry the sub-block too (`DRM_AURORA_FEAT_RENDER_RESOURCES`).
     pub(crate) render: bool,
+    /// Render packets may carry a version-2 list instead
+    /// (`DRM_AURORA_FEAT_RENDER_RESOURCES_V2`).
+    pub(crate) render_v2: bool,
 }
 
 #[derive(Clone)]
@@ -302,6 +311,32 @@ fn decode_render_resources(
         RenderProgram::from_uapi(&entry)
     });
     res.policy.plan_render(programs, res.priority)
+}
+
+/// Validate one render packet's `DRM_AURORA_SUB_RENDER_PROGRAMS_V2` payload, `count` version-2
+/// render programs (stock's `SET_RENDER_RESOURCES_V2` array, `Programs::parse_v2`), and plan the
+/// render from them with its mesh class: a task stage, else a mesh stage, else none.
+fn decode_render_resources_v2(
+    pkt: &[u8],
+    pay_off: usize,
+    pay_len: usize,
+    count: u16,
+    res: &PlanResources<'_>,
+) -> Result<RenderPlan> {
+    let n = usize::from(count);
+    if n == 0 || n > MAX_RENDER_PROGRAMS_V2 || pay_len != n * RENDER_PROGRAM_V2_SIZE {
+        return Err(EINVAL);
+    }
+    let mut mesh_class = crate::resources::MESH_CLASS_NONE;
+    let programs = (0..n).map(|i| {
+        let entry: uapi::drm_aurora_render_program_v2 =
+            read_pod(pkt, pay_off + i * RENDER_PROGRAM_V2_SIZE).ok_or(EINVAL)?;
+        let (program, class) = RenderProgram::from_uapi_v2(&entry)?;
+        mesh_class = mesh_class.max(class);
+        Ok(program)
+    });
+    let plan = res.policy.plan_render(programs, res.priority)?;
+    Ok(RenderPlan { mesh_class, ..plan })
 }
 
 /// Validate and decode a private kernel-copied command packet. `resources` is the queue's
@@ -421,6 +456,20 @@ pub(crate) fn decode_packet(
                 } else {
                     return Err(EOPNOTSUPP);
                 }
+                out.has_resources = true;
+            }
+            uapi::drm_aurora_sub_type_DRM_AURORA_SUB_RENDER_PROGRAMS_V2 => {
+                let res = resources.ok_or(EOPNOTSUPP)?;
+                if u32::from(hdr.type_) != uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER
+                    || !res.render_v2
+                {
+                    return Err(EOPNOTSUPP);
+                }
+                if out.has_resources {
+                    return Err(EINVAL);
+                }
+                out.render_plan =
+                    decode_render_resources_v2(pkt, pay_off, pay_len, sub.count, res)?;
                 out.has_resources = true;
             }
             _ => return Err(EINVAL),

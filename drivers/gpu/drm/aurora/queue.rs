@@ -4951,6 +4951,7 @@ impl Queue {
                 /* Every M5 takes render programs, its pools built to their plans (stock
                  * `M5_FEATURES`, g17/mod.rs:1332-1337). */
                 render: true,
+                render_v2: false,
             });
         let is_g15_abi = self.spec.is_classic_g15();
         let mut last_fence: Option<Fence> = None;

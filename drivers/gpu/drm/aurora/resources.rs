@@ -13,9 +13,9 @@
 //! `TileStorage::parameters`), `fw/m5/pool_budget.rs` (`RenderBudget::{new, sizes}`,
 //! `Sizes::geometry`), `fw/m5/pool.rs` (`PoolGeometry::g17s`) and `render_resources.rs`
 //! (`M5Policy::{new, plan_compute, plan}`, `Programs::{parse, validate, demands}`), including
-//! every constant. Only the paths without SCS scratch and mesh stages are ported: the UAPI has
-//! no ray-query SCS layout and drm/aurora runs no mesh stage, so `*_scs_requirements` would
-//! never add to a request and `include_mesh` is never reached.
+//! every constant, with the mesh and object stages of `Programs::parse_v2` and
+//! `RenderDemand::include_mesh`. Only the paths without SCS scratch are left out: the UAPI has
+//! no ray-query SCS layout, so `*_scs_requirements` would never add to a request.
 
 use kernel::prelude::*;
 use kernel::uapi;
@@ -218,6 +218,9 @@ impl TileStorage {
 pub(crate) enum RenderProgram {
     Vertex(FragmentStorage),
     Fragment(FragmentStorage, TileStorage),
+    /// A mesh or object stage of a version-2 list: compute-like storage, planned on the tiling
+    /// engine (stock `Programs::demands`, `include_mesh`).
+    Mesh(ComputeStorage),
 }
 
 impl RenderProgram {
@@ -241,6 +244,53 @@ impl RenderProgram {
             (1, 0) => Ok(Self::Fragment(storage, tile)),
             _ => Err(EINVAL),
         }
+    }
+
+    /// One entry of a version-2 list, validated as stock `Programs::parse_v2`
+    /// (g17/render_resources.rs:157-168), with its mesh class: an ordinary program is a version-1
+    /// entry without threads; a mesh or object stage (never both) is a vertex-stage entry with
+    /// threads, which may have threadgroup storage but no auxiliary entries, imageblock or
+    /// multisample storage; TASK goes only with OBJECT.
+    pub(crate) fn from_uapi_v2(entry: &uapi::drm_aurora_render_program_v2) -> Result<(Self, u8)> {
+        const MESH: u32 = uapi::drm_aurora_render_program_flags_DRM_AURORA_RENDER_PROGRAM_MESH;
+        const OBJECT: u32 = uapi::drm_aurora_render_program_flags_DRM_AURORA_RENDER_PROGRAM_OBJECT;
+        const TASK: u32 = uapi::drm_aurora_render_program_flags_DRM_AURORA_RENDER_PROGRAM_TASK;
+        let flags = entry.usage_flags;
+        let e = &entry.legacy;
+        let staged = flags & (MESH | OBJECT) != 0;
+        let task = flags & TASK != 0;
+        if flags & !(MESH | OBJECT | TASK) != 0
+            || flags & (MESH | OBJECT) == MESH | OBJECT
+            || (task && flags & OBJECT == 0)
+            || e.flags != 0
+            || e.stage > 1
+            || (staged
+                && (e.stage != 0
+                    || entry.threads == 0
+                    || e.auxiliary_count != 0
+                    || e.imageblock_bytes != 0
+                    || e.multisample_bytes != 0))
+            || (!staged && entry.threads != 0)
+        {
+            return Err(EINVAL);
+        }
+        if !staged {
+            return Ok((Self::from_uapi(e)?, MESH_CLASS_NONE));
+        }
+        let storage = ComputeStorage {
+            primary_bytes: e.primary_bytes,
+            secondary_bytes: e.secondary_bytes,
+            linked_bytes: e.linked_bytes,
+            minimum_primary_bytes: e.minimum_primary_bytes,
+            threadgroup_bytes: e.threadgroup_bytes,
+            threads: entry.threads,
+        };
+        let class = if task {
+            MESH_CLASS_TASK
+        } else {
+            MESH_CLASS_MESH
+        };
+        Ok((Self::Mesh(storage), class))
     }
 }
 
@@ -273,7 +323,17 @@ pub(crate) struct RenderPlan {
     pub(crate) minimum_bytes: u64,
     pub(crate) ideal_bytes: u64,
     pub(crate) stages: [StagePlan; 2],
+    /// The render's mesh class (stock `Programs::mesh_class`): [`MESH_CLASS_NONE`],
+    /// [`MESH_CLASS_MESH`] or [`MESH_CLASS_TASK`].
+    pub(crate) mesh_class: u8,
 }
+
+/// A render without a mesh stage.
+pub(crate) const MESH_CLASS_NONE: u8 = 0;
+/// A render with a mesh stage, its object stage (if any) the mesh-only passthrough.
+pub(crate) const MESH_CLASS_MESH: u8 = 1;
+/// A render whose object stage is an API task stage feeding its mesh stage.
+pub(crate) const MESH_CLASS_TASK: u8 = 2;
 
 /// One submission's maximum pressure across its linked programs (stock `RenderDemand`).
 /// Different programs may maximize different dimensions.
@@ -398,6 +458,20 @@ impl RenderDemand {
             ideal,
             u64::from(params.pressure),
         )
+    }
+
+    /// Mesh and object stages run on the tiling engine: compute's occupancy arithmetic with the
+    /// tiling-limited core topology, never compute's full enabled core count (stock
+    /// `include_mesh`, which `Programs::demands` gives stock's 96 resident warps and 114688 shared
+    /// bytes, as `include_compute` here takes them).
+    fn include_mesh(&mut self, storage: ComputeStorage) -> Result {
+        let (maximum, total) = (self.maximum, self.total);
+        self.maximum = self.limited_maximum;
+        self.total = self.limited_total;
+        let result = self.include_compute(storage);
+        self.maximum = maximum;
+        self.total = total;
+        result
     }
 
     /// Compute storage is evaluated per dispatch before merging component maxima.
@@ -768,6 +842,10 @@ impl M5Policy {
                     demand.include_fragment(fragment, tile)?;
                     stages[1].include_fragment(fragment, tile)?;
                 }
+                RenderProgram::Mesh(storage) => {
+                    demand.include_mesh(storage)?;
+                    stages[0].include_mesh(storage)?;
+                }
             }
         }
         let stage = |d: &RenderDemand| -> Result<StagePlan> {
@@ -781,6 +859,7 @@ impl M5Policy {
             minimum_bytes,
             ideal_bytes,
             stages: [stage(&stages[0])?, stage(&stages[1])?],
+            mesh_class: MESH_CLASS_NONE,
         })
     }
 

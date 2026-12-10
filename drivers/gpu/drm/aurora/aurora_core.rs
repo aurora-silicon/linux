@@ -4921,6 +4921,72 @@ mod tests {
         assert!(RenderProgram::from_uapi(&entry(1, 0, 1)).is_err());
     }
 
+    /// Version-2 render programs, entry by entry (stock `Programs::parse_v2`,
+    /// g17/render_resources.rs:157-168, and `demands`, 262-273): a mesh or object stage's class,
+    /// the entries stock refuses, and a mesh stage planned on the tiling engine as a compute
+    /// dispatch is, its threadgroup storage in the tiling stage's shared field, which a vertex
+    /// program never sets, the fragment stage unchanged.
+    #[test]
+    fn test_m5_render_programs_v2() {
+        use resources::{RenderProgram, MESH_CLASS_MESH, MESH_CLASS_NONE, MESH_CLASS_TASK};
+        let mesh = uapi::drm_aurora_render_program_flags_DRM_AURORA_RENDER_PROGRAM_MESH;
+        let object = uapi::drm_aurora_render_program_flags_DRM_AURORA_RENDER_PROGRAM_OBJECT;
+        let task = uapi::drm_aurora_render_program_flags_DRM_AURORA_RENDER_PROGRAM_TASK;
+        let entry = |stage, threads, usage_flags, threadgroup_bytes, imageblock_bytes| {
+            uapi::drm_aurora_render_program_v2 {
+                legacy: uapi::drm_aurora_render_program {
+                    stage,
+                    primary_bytes: 256,
+                    secondary_bytes: 0,
+                    linked_bytes: 0,
+                    minimum_primary_bytes: 0,
+                    auxiliary_count: 0,
+                    threadgroup_bytes,
+                    imageblock_bytes,
+                    multisample_bytes: 0,
+                    flags: 0,
+                },
+                threads,
+                usage_flags,
+            }
+        };
+        let class = |e| RenderProgram::from_uapi_v2(&e).map(|(_, c)| c);
+        assert_eq!(class(entry(0, 0, 0, 0, 0)), Ok(MESH_CLASS_NONE));
+        assert_eq!(class(entry(1, 0, 0, 0, 64)), Ok(MESH_CLASS_NONE));
+        assert_eq!(class(entry(0, 32, mesh, 0x4000, 0)), Ok(MESH_CLASS_MESH));
+        assert_eq!(class(entry(0, 3, object, 0, 0)), Ok(MESH_CLASS_MESH));
+        assert_eq!(
+            class(entry(0, 64, object | task, 0, 0)),
+            Ok(MESH_CLASS_TASK)
+        );
+        for bad in [
+            entry(0, 32, mesh | object, 0, 0),
+            entry(0, 32, task, 0, 0),
+            entry(0, 32, mesh | task, 0, 0),
+            /* Stock's bit 0, render ray-query scratch, is not taken. */
+            entry(0, 32, mesh | 1, 0, 0),
+            entry(0, 32, 1 << 4, 0, 0),
+            entry(1, 32, mesh, 0, 0),
+            entry(0, 0, mesh, 0, 0),
+            entry(0, 32, 0, 0, 0),
+            entry(0, 32, mesh, 0, 64),
+            /* An ordinary vertex program has no threadgroup storage. */
+            entry(0, 0, 0, 0x100, 0),
+        ] {
+            assert_eq!(class(bad), Err(EINVAL));
+        }
+
+        let policy = j714s_policy();
+        let empty = policy.plan_render(core::iter::empty(), 2).unwrap();
+        let (staged, _) = RenderProgram::from_uapi_v2(&entry(0, 128, mesh, 0x1_0000, 0)).unwrap();
+        let plan = policy.plan_render([Ok(staged)].into_iter(), 2).unwrap();
+        assert_eq!((plan.stages[0].resource_flags >> 22) & 3, 1);
+        assert_eq!((empty.stages[0].resource_flags >> 22) & 3, 0);
+        assert_eq!(plan.stages[1], empty.stages[1]);
+        assert!(plan.ideal_bytes >= empty.ideal_bytes);
+        assert_eq!(plan.mesh_class, MESH_CLASS_NONE);
+    }
+
     fn j714s_policy() -> resources::M5Policy {
         resources::M5Policy::new(&chip::M5_J714, &[0x3ff, 0x3ff], 10).unwrap()
     }
@@ -5135,6 +5201,7 @@ mod tests {
             policy: &policy,
             priority: 2,
             render: true,
+            render_v2: false,
         };
         let mixed = [
             program(0, 0, 0, 0, 0, 64),
@@ -5317,6 +5384,90 @@ mod tests {
         let n = render_packet(&mut buf[..], &bad, 1);
         assert_eq!(
             ring::decode_packet(&buf[..n], &ring::RenderLimits::KUNIT, Some(&res)).err(),
+            Some(EINVAL)
+        );
+
+        /* Version 2 (DRM_AURORA_SUB_RENDER_PROGRAMS_V2): where the device takes it, ordinary
+         * entries plan as the version-1 list does, a mesh or object stage adds to the tiling
+         * stage, and the plan carries the list's mesh class. Without the feature, EOPNOTSUPP. */
+        let mesh_flag = uapi::drm_aurora_render_program_flags_DRM_AURORA_RENDER_PROGRAM_MESH;
+        let object_flag = uapi::drm_aurora_render_program_flags_DRM_AURORA_RENDER_PROGRAM_OBJECT;
+        let task_flag = uapi::drm_aurora_render_program_flags_DRM_AURORA_RENDER_PROGRAM_TASK;
+        let v2 = |legacy: uapi::drm_aurora_render_program, threads, usage_flags| {
+            uapi::drm_aurora_render_program_v2 {
+                legacy,
+                threads,
+                usage_flags,
+            }
+        };
+        let staged = uapi::drm_aurora_render_program {
+            threadgroup_bytes: 0x4000,
+            ..entry(0, 0)
+        };
+        let entries_v2 = [
+            v2(entries[0], 0, 0),
+            v2(entries[1], 0, 0),
+            v2(staged, 64, mesh_flag),
+            v2(staged, 32, object_flag | task_flag),
+        ];
+        const V2_SIZE: usize = core::mem::size_of::<uapi::drm_aurora_render_program_v2>();
+        let mut bytes_v2 = [0u8; 4 * V2_SIZE];
+        for (i, e) in entries_v2.iter().enumerate() {
+            put_pod(&mut bytes_v2, i * V2_SIZE, e);
+        }
+        let render_packet_v2 = |buf: &mut [u8], entries: &[u8], count: u16| {
+            let n = render_packet(buf, entries, count);
+            let sub = hsz + rsz;
+            buf[sub..sub + 2].copy_from_slice(
+                &(uapi::drm_aurora_sub_type_DRM_AURORA_SUB_RENDER_PROGRAMS_V2 as u16).to_le_bytes(),
+            );
+            n
+        };
+        let res_v2 = ring::PlanResources {
+            render_v2: true,
+            ..res
+        };
+        let n = render_packet_v2(&mut buf[..], &bytes_v2, 4);
+        let cmd =
+            ring::decode_packet(&buf[..n], &ring::RenderLimits::KUNIT, Some(&res_v2)).unwrap();
+        assert!(cmd.has_resources);
+        assert_eq!(cmd.render_plan.mesh_class, resources::MESH_CLASS_TASK);
+        let want = policy
+            .plan_render(
+                entries_v2
+                    .iter()
+                    .map(|e| resources::RenderProgram::from_uapi_v2(e).map(|(p, _)| p)),
+                2,
+            )
+            .unwrap();
+        assert_eq!(
+            cmd.render_plan,
+            resources::RenderPlan {
+                mesh_class: resources::MESH_CLASS_TASK,
+                ..want
+            }
+        );
+        let n = render_packet_v2(&mut buf[..], &bytes_v2[..2 * V2_SIZE], 2);
+        let cmd =
+            ring::decode_packet(&buf[..n], &ring::RenderLimits::KUNIT, Some(&res_v2)).unwrap();
+        assert_eq!(
+            cmd.render_plan,
+            policy
+                .plan_render(entries.iter().map(resources::RenderProgram::from_uapi), 2)
+                .unwrap()
+        );
+        assert_eq!(
+            ring::decode_packet(&buf[..n], &ring::RenderLimits::KUNIT, Some(&res)).err(),
+            Some(EOPNOTSUPP)
+        );
+        let n = render_packet_v2(&mut buf[..], &bytes_v2[..3 * V2_SIZE], 3);
+        let cmd =
+            ring::decode_packet(&buf[..n], &ring::RenderLimits::KUNIT, Some(&res_v2)).unwrap();
+        assert_eq!(cmd.render_plan.mesh_class, resources::MESH_CLASS_MESH);
+        /* A version-1-sized list in a version-2 sub-block is refused. */
+        let n = render_packet_v2(&mut buf[..], &bytes, 2);
+        assert_eq!(
+            ring::decode_packet(&buf[..n], &ring::RenderLimits::KUNIT, Some(&res_v2)).err(),
             Some(EINVAL)
         );
 
