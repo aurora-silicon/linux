@@ -742,12 +742,21 @@ int aurora_shim_mem_add_chunk(void *handle, unsigned int order)
 			   order);
 	if (!page)
 		return -ENOMEM;
+	/*
+	 * A write-combined chunk is cleaned and invalidated here, for its
+	 * uncached mapping and the device at once (aurora_shim_mem_finish ends
+	 * it with dsb sy): the DMA API's own clean of the chunk would be a
+	 * second pass over it, as stock makes only one (dma_map_sgtable of a
+	 * shmem object).
+	 */
 	if (m->flags & AURORA_MEM_WC)
 		aurora_shim_flush_inval_range_nodsb(page_address(page),
 						    PAGE_SIZE << order);
 	if (m->dev) {
-		dma = dma_map_page(m->dev, page, 0, PAGE_SIZE << order,
-				   DMA_BIDIRECTIONAL);
+		dma = dma_map_page_attrs(m->dev, page, 0, PAGE_SIZE << order,
+					 DMA_BIDIRECTIONAL,
+					 m->flags & AURORA_MEM_WC ?
+					 DMA_ATTR_SKIP_CPU_SYNC : 0);
 		if (dma_mapping_error(m->dev, dma)) {
 			__free_pages(page, order);
 			return -ENOMEM;
