@@ -697,6 +697,17 @@ impl ChipSpec {
     pub(crate) fn firmware_cross_waits(&self) -> bool {
         self.is_m5_family() && m5_board().firmware_cross_waits
     }
+
+    /// Firmware compute queues one command queue may spread its compute over: the board's on M5
+    /// (`M5Board::compute_channels`), one elsewhere, as stock takes it for each queue
+    /// (`compute_channels_per_owner`, g17/pairs.rs:69-92).
+    pub(crate) fn compute_channels(&self) -> usize {
+        if self.is_m5_family() {
+            usize::from(m5_board().compute_channels.max(1))
+        } else {
+            1
+        }
+    }
 }
 
 const TIER_CLASSIC: u32 = uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_CLASSIC;

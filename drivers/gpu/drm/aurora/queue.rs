@@ -225,6 +225,13 @@ impl FwWaits {
             && self.fences.iter().any(Option::is_some)
     }
 
+    /// Whether the call's first compute (`compute`) or render kick in reset generation `rgen` is
+    /// still to take waits on other queues' kicks: stock's input sources, which keep a kick on its
+    /// queue's primary compute channel (`fans_out`, g17/runtime.rs:3929-3944).
+    fn pending(&self, compute: bool, rgen: u64) -> bool {
+        self.taken[usize::from(!compute)] != Some(rgen) && self.srcs.iter().any(Option::is_some)
+    }
+
     /// Hand the waits to a deferred kick (`Deferred::waits`), which waits for them instead.
     fn drain_into(&mut self, waits: &mut KVec<Fence>) -> Result {
         if !self.adopted {
@@ -249,6 +256,46 @@ const SKSM_COMP_DESC_SLOTS: usize = SKSM_COMP_WINDOW;
 const SKSM_COMP_REC_SLOTS: usize = 64;
 const SKSM_COMP_DESC_STRIDE: usize = 0x4000;
 const SKSM_COMP_REC_STRIDE: usize = 0x2000;
+
+/// Compute channels one queue holds at most: the most firmware compute queues a board spreads a
+/// queue over (stock `COMPUTE_CHANNELS_MAX`, g17/pairs.rs:31-37).
+const COMPUTE_CHANNELS_MAX: usize = 3;
+/// Compute kicks of a queue in flight on its channels before a new kick may run beside them on
+/// another channel (stock `SIBLING_MIN_IN_FLIGHT`, g17/pairs.rs:115-125).
+const SIBLING_MIN_IN_FLIGHT: usize = 2;
+/// How long a queue keeps to its bound compute channels after no sibling could be bound (stock
+/// `SIBLING_HEADROOM_BACKOFF_NS`, g17/pairs.rs:127-129).
+const SIBLING_HEADROOM_BACKOFF_NS: u64 = 10_000_000;
+
+/// The compute channel of a queue a kick runs on, as stock picks it (`compute_direct`,
+/// g17/runtime.rs:4040-4090), from each channel's commands in flight and the order it last took
+/// a kick in (`chans`, the primary first). A kick stays on the primary unless it fans out
+/// (`fans_out`: no barrier on the queue's earlier compute, no waits on other queues, and a primary
+/// running sustained heavy work) and the primary is busy, and while fewer than
+/// `SIBLING_MIN_IN_FLIGHT` kicks are in flight. Then it takes the least loaded channel, the one
+/// that took a kick longest ago first, or a new sibling (`None`) when every channel is busy and one
+/// may be added (`can_add`, `wants_compute_sibling`, :508-543).
+pub(crate) fn compute_channel(
+    fans_out: bool,
+    chans: &[(usize, u64)],
+    can_add: bool,
+) -> Option<usize> {
+    if !fans_out || chans.first().is_none_or(|c| c.0 == 0) {
+        return Some(0);
+    }
+    if chans.iter().map(|c| c.0).sum::<usize>() < SIBLING_MIN_IN_FLIGHT {
+        return Some(0);
+    }
+    if can_add && chans.iter().all(|c| c.0 > 0) {
+        return None;
+    }
+    chans
+        .iter()
+        .enumerate()
+        .min_by_key(|&(i, c)| (c.0, c.1, i))
+        .map(|(i, _)| i)
+}
+
 /// Renders of one queue in flight before KICK waits for the oldest, each in its own descriptor,
 /// state and target-record slot: stock's depth for a queue on one render pair
 /// (`render_depth_for`, g17/pairs.rs:55-87), 64 on M5, whose scene table has 0x50 entries
@@ -3730,17 +3777,36 @@ fn attach_out_syncs(
     Ok(())
 }
 
+/// An M5 sibling compute channel of a queue: a compute graph on a QID of its own with its own
+/// stamp slot and pool, counted against the file's share of queues, as stock binds a channel
+/// (`try_add_compute_sibling`, g17/runtime.rs:2268-2360). Stock's siblings share the primary's
+/// context page; here each is a whole graph, as a queue's render and compute graphs already are.
+struct ComputeSibling {
+    graph: KBox<SksmComputeGraph>,
+    slot: Arc<StampSlot>,
+    claim: Option<QuotaClaim>,
+}
+
 struct QueueInner {
     cons_bytes: u32,
     classic_comp: Option<KBox<ClassicCompPipe>>,
+    /// The compute graph on the queue's own QID: compute channel 0, the primary.
     sksm_compute: Option<KBox<SksmComputeGraph>>,
+    /// M5: compute channels 1.., bound as the queue's compute fans out.
+    sksm_siblings: KVec<ComputeSibling>,
+    /// Per compute channel, the order it last took a kick in (`compute_channel`).
+    comp_order: [u64; COMPUTE_CHANNELS_MAX],
+    comp_seq: u64,
+    /// No sibling is bound before this time (ns): none could be, a moment ago.
+    sibling_backoff_until: u64,
     sksm_render: Option<KBox<SksmRenderGraph>>,
     /// The compute QID counts against the owning file's share of queues.
     qid_claim: Option<QuotaClaim>,
     /// The render graph counts against the owning file's share of SKSM render graphs.
     sksm_render_claim: Option<QuotaClaim>,
     last_was_compute: bool,
-    last_comp_kick: Option<(u32, u64)>,
+    /// Per compute channel, the QID and kick timestamp of its last kick.
+    last_comp_kick: [Option<(u32, u64)>; COMPUTE_CHANNELS_MAX],
     last_fs_kick: Option<(u32, u64)>,
     pending_render_ts: bool,
     pending_comp_ts: bool,
@@ -3762,6 +3828,20 @@ struct QueueInner {
 
 // SAFETY: pointers refer to pinned GEM shmem vmaps owned by `Queue` for its lifetime.
 unsafe impl Send for QueueInner {}
+
+impl QueueInner {
+    /// The graph of compute channel `ch`: the queue's own for 0, else a sibling's.
+    fn comp_graph(&mut self, ch: usize) -> Result<&mut SksmComputeGraph> {
+        match ch {
+            0 => self.sksm_compute.as_deref_mut().ok_or(ENODEV),
+            _ => self
+                .sksm_siblings
+                .get_mut(ch - 1)
+                .map(|sib| &mut *sib.graph)
+                .ok_or(ENODEV),
+        }
+    }
+}
 
 #[pin_data(PinnedDrop)]
 pub(crate) struct Queue {
@@ -4076,11 +4156,15 @@ impl Queue {
                     /* Set once the queue exists: a failed init returns the pipe below. */
                     classic_comp: None,
                     sksm_compute: None,
+                    sksm_siblings: KVec::new(),
+                    comp_order: [0; COMPUTE_CHANNELS_MAX],
+                    comp_seq: 0,
+                    sibling_backoff_until: 0,
                     sksm_render: None,
                     qid_claim: Some(qid_claim),
                     sksm_render_claim: None,
                     last_was_compute: true,
-                    last_comp_kick: None,
+                    last_comp_kick: [None; COMPUTE_CHANNELS_MAX],
                     last_fs_kick: None,
                     pending_render_ts: false,
                     pending_comp_ts: false,
@@ -4181,20 +4265,22 @@ impl Queue {
         }
     }
 
-    /// M5: install this queue's compute channel, or configure it again after a GPU recovery or
-    /// an owner change, before its next kick. The configuration is published inside the kick gate
-    /// and the item producer it ends at is recorded; firmware consuming it is waited for outside
-    /// the gate, bounded like every wait on the queue's own work. A timeout keeps the recorded
-    /// end, so a later kick waits for that install instead of publishing a second one (stock
-    /// g17/queue/compute.rs:3816-3856, `install_m5`, which records `m5_install` and retries).
-    /// False: a GPU recovery ran meanwhile, and the kick prepares again.
+    /// M5: install compute channel `sc` (stamp slot `slot`), or configure it again after a GPU
+    /// recovery or an owner change, before its next kick. The configuration is published inside
+    /// the kick gate and the item producer it ends at is recorded; firmware consuming it is waited
+    /// for outside the gate, bounded like every wait on the queue's own work. A timeout keeps the
+    /// recorded end, so a later kick waits for that install instead of publishing a second one
+    /// (stock g17/queue/compute.rs:3816-3856, `install_m5`, which records `m5_install` and
+    /// retries). False: a GPU recovery ran meanwhile, and the kick prepares again.
     fn install_m5_compute(
         &self,
         sc: &mut SksmComputeGraph,
+        slot: &StampSlot,
         rgen: u64,
         wait_ms: u32,
     ) -> Result<bool> {
         let prio = self.policy.prio;
+        let qid = sc.qid;
         loop {
             /* An install a recovery has passed since is not waited for: the recovery dropped
              * the queue's unconsumed items, and `needs_reconfig` publishes it again. */
@@ -4220,9 +4306,9 @@ impl Queue {
                 if !done {
                     self.fw.log_kick_timeout(
                         "m5_comp_install",
-                        self.qid,
+                        qid,
                         self.vm.asid(),
-                        self.stamp_slot.in_flight() as u32,
+                        slot.in_flight() as u32,
                         wait_ms,
                     );
                     return Err(ETIMEDOUT);
@@ -4231,7 +4317,7 @@ impl Queue {
                 sc.m5_installed = true;
                 /* Firmware consumed the configuration binding the QID to this graph's scheduler
                  * page: a killed context's page the QID named before can go. */
-                self.fw.release_killed_sched_page(self.qid);
+                self.fw.release_killed_sched_page(qid);
             }
             if !sc.is_m5 || (sc.m5_installed && !sc.needs_reconfig) {
                 return Ok(true);
@@ -4252,7 +4338,7 @@ impl Queue {
                     cfg,
                     sc.kick_gva,
                     sc.kick_ring.gpu_va,
-                    self.qid,
+                    qid,
                     !reconfig,
                     prio,
                     2, /* Compute */
@@ -4262,7 +4348,7 @@ impl Queue {
                     u64::MAX,
                     u32::MAX,
                     sc.ctx_state.gpu_va,
-                    self.qid,
+                    qid,
                     true,
                     1,
                     0,
@@ -4279,13 +4365,13 @@ impl Queue {
             self.fw.submit_sksm_work_slot(
                 &mut room,
                 sc.graph.gpu_va,
-                self.qid,
+                qid,
                 sc.item_prod as u16,
                 !reconfig,
             );
             let _ = self
                 .fw
-                .sksm_submit_m5_compute(self.qid, sc.kick_gva, prio, !reconfig, false);
+                .sksm_submit_m5_compute(qid, sc.kick_gva, prio, !reconfig, false);
             self.fw.published_or_lost(
                 self.fw.ring_sksm_mailbox_doorbell(2, prio),
                 "M5 compute install doorbell refused",
@@ -4668,13 +4754,16 @@ impl Queue {
                 }
                 let first = g.backlog.remove(0).map_err(|_| EINVAL)?;
                 if first.failed {
-                    self.finish_deferred(first, Some(ECANCELED));
+                    self.finish_deferred_in(&g, first, Some(ECANCELED));
                     return Ok(Next::Done);
                 }
                 head = Some(first);
                 g.cons_bytes
             }
         };
+        for sib in g.sksm_siblings.iter() {
+            sib.slot.drain_retired_timestamps();
+        }
         let pending = prod_bytes.wrapping_sub(g.cons_bytes);
         if ring_prod.is_some() && (g.destroyed || pending > self.ring_bytes) {
             let e = if g.destroyed { ENODEV } else { EINVAL };
@@ -4761,7 +4850,9 @@ impl Queue {
         let mut cmds = core::mem::take(&mut g.cmds_scratch);
         let mut pkt_buf = core::mem::take(&mut g.pkt_buf);
         let mut render_wn = SharedWn::new(self.spec.is_m5_family());
-        let mut compute_wn = SharedWn::new(self.spec.is_m5_family());
+        /* One per compute channel: each channel's graph keeps its own WorkNodes. */
+        let mut compute_wn: [SharedWn<'_>; COMPUTE_CHANNELS_MAX] =
+            core::array::from_fn(|_| SharedWn::new(self.spec.is_m5_family()));
         /* The command another VM's Classic work keeps out: its index in the batch, the ring
          * offset the batch was read to, and that work's fence (`ClassicClaim::Blocked`). */
         let mut blocked: Option<(usize, u32, Option<Fence>)> = None;
@@ -4905,13 +4996,52 @@ impl Queue {
                         render_layout = Some(layout);
                     }
 
+                    /* M5: the compute channel the kick runs on (`compute_channel`), with a sibling
+                     * bound where stock adds one. Everything below uses its graph and slot. */
+                    let mut comp_ch = 0usize;
+                    if is_compute && !self.spec.is_classic() && self.spec.compute_channels() > 1 {
+                        let fans_out = cmd.compute.prior_compute == 0
+                            && !fw_waits.pending(true, prep_rgen)
+                            && self.stamp_slot.sustained();
+                        let bound = 1 + g.sksm_siblings.len();
+                        let mut chans = [(0usize, 0u64); COMPUTE_CHANNELS_MAX];
+                        chans[0] = (self.stamp_slot.in_flight(), g.comp_order[0]);
+                        for (i, sib) in g.sksm_siblings.iter().enumerate() {
+                            chans[i + 1] = (sib.slot.in_flight(), g.comp_order[i + 1]);
+                        }
+                        let now = shim::timer_ns();
+                        let can_add =
+                            bound < self.spec.compute_channels() && now >= g.sibling_backoff_until;
+                        comp_ch = match compute_channel(fans_out, &chans[..bound], can_add) {
+                            Some(ch) => ch,
+                            None => match self.bind_compute_sibling(ddev, &mut g) {
+                                Ok(ch) => ch,
+                                Err(_) => {
+                                    /* None could be bound: keep to the bound channels for a
+                                     * while (`sibling_backoff_until` in stock, runtime.rs:4975). */
+                                    g.sibling_backoff_until =
+                                        now.saturating_add(SIBLING_HEADROOM_BACKOFF_NS);
+                                    compute_channel(fans_out, &chans[..bound], false).unwrap_or(0)
+                                }
+                            },
+                        };
+                    }
+                    let (comp_slot, comp_qid) = match comp_ch {
+                        0 => (self.stamp_slot.clone(), self.qid),
+                        ch => {
+                            let sib = g.sksm_siblings.get(ch - 1).ok_or(ENODEV)?;
+                            (sib.slot.clone(), sib.graph.qid)
+                        }
+                    };
+
                     /* Backpressure (run BEFORE enter_kick_gate so blocked waits never hold kick_in_flight
                      * across firmware recovery). A Classic render waited for its pass slot above. */
                     if !self.spec.is_classic() || is_compute {
                         let (slot_ref, cap): (&StampSlot, usize) = if self.spec.is_classic() {
                             (&self.stamp_slot, CL_WORK_SLOTS.saturating_sub(1).max(1))
                         } else if is_compute {
-                            (&self.stamp_slot, SKSM_COMP_WINDOW)
+                            /* Each channel holds stock's window (`COMPUTE_DEPTH` per queue). */
+                            (&*comp_slot, SKSM_COMP_WINDOW)
                         } else {
                             (
                                 &self.render_stamp_slot,
@@ -4953,17 +5083,19 @@ impl Queue {
                         }
                     }
 
-                    /* A compute plan larger than this queue's M5 pool replaces the pool's backing, so
-                     * every compute kick of the queue must retire first (stock `begin_growth` waits
-                     * for an idle queue). Wait here, before the kick gate, like every other host wait. */
+                    /* A compute plan larger than this channel's M5 pool replaces the pool's
+                     * backing, so every compute kick of the channel must retire first (stock
+                     * `begin_growth` waits for an idle queue; each channel has a pool of its own,
+                     * stock's sibling pools taking the plan's size, g17/runtime.rs:2262-2268).
+                     * Wait here, before the kick gate, like every other host wait. */
                     if is_compute && cmd.has_resources {
-                        let held = g.sksm_compute.as_ref().map_or(0, |sc| sc.pool_blocks());
+                        let held = g.comp_graph(comp_ch).map_or(0, |sc| sc.pool_blocks());
                         if held < cmd.compute_plan.geometry.blocks {
-                            while self.stamp_slot.in_flight() > 0 {
+                            while comp_slot.in_flight() > 0 {
                                 if !self.fw.is_healthy() {
                                     return Err(EIO);
                                 }
-                                let Some(cf) = self.stamp_slot.latest_pending() else {
+                                let Some(cf) = comp_slot.latest_pending() else {
                                     break;
                                 };
                                 // SAFETY: `cf.raw()` is a live referenced `struct dma_fence`.
@@ -4978,9 +5110,9 @@ impl Queue {
                                     if ret == 0 {
                                         self.fw.log_kick_timeout(
                                             "m5_comp_pool_grow",
-                                            self.qid,
+                                            comp_qid,
                                             self.vm.asid(),
-                                            self.stamp_slot.in_flight() as u32,
+                                            comp_slot.in_flight() as u32,
                                             wait_ms,
                                         );
                                     }
@@ -5042,10 +5174,12 @@ impl Queue {
                             }
                         }
                         if g.pending_comp_ts {
-                            if self.stamp_slot.in_flight() == 0 {
+                            /* The queue's compute on every channel. */
+                            let pending = self.compute_pending_of(&g);
+                            if pending.iter().all(Option::is_none) {
                                 g.pending_comp_ts = false;
                             } else if cmd.compute.prior_compute != 0 {
-                                if let Some(cf) = self.stamp_slot.latest_pending() {
+                                for cf in pending.iter().flatten() {
                                     // SAFETY: `cf.raw()` is a live referenced `struct dma_fence`.
                                     let ret = unsafe {
                                         bindings::dma_fence_wait_timeout(
@@ -5060,7 +5194,7 @@ impl Queue {
                                                 "ts_comp_wait",
                                                 self.qid,
                                                 self.vm.asid(),
-                                                self.stamp_slot.in_flight() as u32,
+                                                comp_slot.in_flight() as u32,
                                                 wait_ms,
                                             );
                                         }
@@ -5071,9 +5205,8 @@ impl Queue {
                                         });
                                     }
                                 }
-                                if self.stamp_slot.in_flight() == 0 {
-                                    g.pending_comp_ts = false;
-                                }
+                                /* Each channel retires in order: its newest has, so all have. */
+                                g.pending_comp_ts = false;
                             }
                         }
                     }
@@ -5106,11 +5239,11 @@ impl Queue {
                     } else {
                         if g.last_sksm_reset_gen != prep_rgen {
                             g.last_sksm_reset_gen = prep_rgen;
-                            g.last_comp_kick = None;
+                            g.last_comp_kick = [None; COMPUTE_CHANNELS_MAX];
                             g.last_fs_kick = None;
                         }
                         if is_compute {
-                            if g.sksm_compute.is_none() {
+                            if comp_ch == 0 && g.sksm_compute.is_none() {
                                 g.sksm_compute = Some(SksmComputeGraph::checkout_or_create(
                                     ddev,
                                     &self.fw,
@@ -5121,8 +5254,7 @@ impl Queue {
                                     &self.stamp_slot,
                                 )?);
                             }
-                            let sc: &mut SksmComputeGraph =
-                                &mut **g.sksm_compute.as_mut().ok_or(ENODEV)?;
+                            let sc: &mut SksmComputeGraph = g.comp_graph(comp_ch)?;
                             if cmd.has_resources {
                                 /* Size the M5 pool for this packet's plan before its fence exists. */
                                 sc.grow_m5_pool(ddev, &self.vm, &cmd.compute_plan.geometry)?;
@@ -5134,7 +5266,7 @@ impl Queue {
                                  * must not wait on them. */
                                 sc.kick_parent.clear();
                             }
-                            if !self.install_m5_compute(sc, prep_rgen, wait_ms)? {
+                            if !self.install_m5_compute(sc, &comp_slot, prep_rgen, wait_ms)? {
                                 continue 'retry;
                             }
                             let dslot = (sc.submitted as usize) % sc.desc_slots;
@@ -5146,7 +5278,7 @@ impl Queue {
                             let query_access = cmd.compute.compute_flags
                                 & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_NO_QUERY_ACCESS
                                 == 0;
-                            wn_share = compute_wn.take_share(prep_rgen, query_access);
+                            wn_share = compute_wn[comp_ch].take_share(prep_rgen, query_access);
                             if wn_share.is_none() {
                                 wn = Some(alloc_sksm_wn(
                                     &self.fw,
@@ -5201,7 +5333,7 @@ impl Queue {
                     /* The command's fence, allocated before the kick gate; declared before the gate's
                      * guard, so what the push replaces is released after the gate. */
                     let mut stamp_prep: StampPrep = if is_compute {
-                        self.stamp_slot.prepare(true)?
+                        comp_slot.prepare(true)?
                     } else if self.spec.is_classic() {
                         classic_render
                             .as_ref()
@@ -5448,7 +5580,7 @@ impl Queue {
                         } else {
                             /* The command's ticks come with its completion record (`set_kick`
                              * below), on G17P as on M5. */
-                            let fw_times = g.sksm_compute.as_ref().map_or(FwTimes::None, |sc| {
+                            let fw_times = g.comp_graph(comp_ch).map_or(FwTimes::None, |sc| {
                                 if sc.is_m5 {
                                     FwTimes::M5Compute([0; 2])
                                 } else {
@@ -5456,12 +5588,28 @@ impl Queue {
                                 }
                             });
                             /* Stock's `parent_retired` (`g17/queue/compute.rs:3355-3360`): no
-                             * compute command of the queue is left in flight. */
-                            let parent_retired = self.stamp_slot.in_flight() == 0;
+                             * compute command of the channel is left in flight. */
+                            let parent_retired = comp_slot.in_flight() == 0;
+                            /* A kick with a barrier on the queue's earlier compute, which runs on
+                             * the primary, waits for the newest kick of every other channel still
+                             * in flight (stock `compute_direct`, g17/runtime.rs:4090-4126), in the
+                             * completion class (`explicit_dependency`,
+                             * g17/fw/m5/compute.rs:40-46). */
+                            let mut chan_deps = [(0u32, 0u64, 0u64); COMPUTE_CHANNELS_MAX];
+                            let mut chan_deps_len = 0;
+                            if cmd.compute.prior_compute != 0 {
+                                for (ch, sib) in g.sksm_siblings.iter().enumerate() {
+                                    if let (Some((q, ts)), true) =
+                                        (g.last_comp_kick[ch + 1], sib.slot.in_flight() > 0)
+                                    {
+                                        chan_deps[chan_deps_len] = (q, ts, DEP_COMPLETION);
+                                        chan_deps_len += 1;
+                                    }
+                                }
+                            }
                             let (fence, stamp_val) =
-                                self.stamp_slot
-                                    .push_full(&mut stamp_prep, ts_writes, fw_times)?;
-                            let rollback = StampRollback::new(&self.stamp_slot, stamp_val);
+                                comp_slot.push_full(&mut stamp_prep, ts_writes, fw_times)?;
+                            let rollback = StampRollback::new(&comp_slot, stamp_val);
                             /* SKSM Compute (G17P HAL200 / M5 HAL300) */
                             let comp_prior_render = if cmd.compute.prior_render != 0
                                 && self.render_stamp_slot.in_flight() > 0
@@ -5475,8 +5623,7 @@ impl Queue {
                             } else {
                                 None
                             };
-                            let sc: &mut SksmComputeGraph =
-                                &mut **g.sksm_compute.as_mut().ok_or(ENODEV)?;
+                            let sc: &mut SksmComputeGraph = g.comp_graph(comp_ch)?;
                             let wn_turn = match (wn.take(), wn_share.take()) {
                                 (Some(claim), _) => WnTurn::Own(claim),
                                 (None, Some(share)) => WnTurn::Shared(share),
@@ -5490,7 +5637,7 @@ impl Queue {
                                 qos_class,
                                 qos_share,
                             } = self.policy;
-                            let qos_slot = self.qid;
+                            let qos_slot = comp_qid;
                             let scheduler_va = sc.ctx_state.gpu_va;
 
                             let is_first = sc.submitted == 0;
@@ -5502,7 +5649,7 @@ impl Queue {
                             rollback.commit();
                             /* One completion, the compute command, on a WorkNode it may share. */
                             let (wn_held, wn_kicks) = wn_turn.commit(
-                                &self.stamp_slot,
+                                &comp_slot,
                                 stamp_val,
                                 sc.ctx_state.cpu,
                                 prep_rgen,
@@ -5510,11 +5657,11 @@ impl Queue {
                                 COMPUTE_WN_KICKS,
                             );
                             let (wn_word, wn_idx) = (wn_held.word, wn_held.idx);
-                            compute_wn.open = Some(wn_held);
+                            compute_wn[comp_ch].open = Some(wn_held);
                             let emit_cfg = !is_m5 && (is_first || sc.needs_reconfig);
                             sc.needs_reconfig = false;
-                            let (prev_ts, kick_ts) = self.fw.qid_next_ts(self.qid);
-                            self.stamp_slot.set_kick(stamp_val, kick_ts);
+                            let (prev_ts, kick_ts) = self.fw.qid_next_ts(comp_qid);
+                            comp_slot.set_kick(stamp_val, kick_ts);
                             let parent_ts = sc.kick_parent.take(prev_ts);
                             /* A kick without a parent, or whose parent has retired, pipelines on
                              * it (stock `parent_dependency`, `g17/fw/m5/compute.rs:54-60`). */
@@ -5580,7 +5727,7 @@ impl Queue {
                                 /* TTB1 firmware-written timestamp pointers must remain kernel-owned */
                                 ts_start_va: ts_va,
                                 ts_end_va: ts_va + 8,
-                                qid: self.qid,
+                                qid: comp_qid,
                                 context_id: self.vm.asid(),
                                 context_generation: self.vm.asid_generation(),
                                 kick_ts,
@@ -5621,12 +5768,16 @@ impl Queue {
                             }
 
                             /* Write 0x200-byte KickEntry at kick_ring[kick_ts & 0xff] */
-                            let mut comp_deps = [(0u32, 0u64, 0u64); 1 + FW_WAITS];
+                            let mut comp_deps =
+                                [(0u32, 0u64, 0u64); 1 + COMPUTE_CHANNELS_MAX + FW_WAITS];
                             let mut comp_deps_len = 0;
                             if let Some(dep) = comp_prior_render {
                                 comp_deps[0] = dep;
                                 comp_deps_len = 1;
                             }
+                            comp_deps[comp_deps_len..comp_deps_len + chan_deps_len]
+                                .copy_from_slice(&chan_deps[..chan_deps_len]);
+                            comp_deps_len += chan_deps_len;
                             comp_deps_len +=
                                 fw_waits.take(true, prep_rgen, &mut comp_deps[comp_deps_len..]);
                             let ke_off = ((kick_ts & 0xff) as usize) * 0x200;
@@ -5638,7 +5789,7 @@ impl Queue {
                                 );
                                 cmd::encode_sksm_kick_entry(
                                     ke,
-                                    self.qid,
+                                    comp_qid,
                                     prio,
                                     kick_ts,
                                     parent_ts,
@@ -5671,7 +5822,7 @@ impl Queue {
                                         cfg,
                                         sc.kick_gva,
                                         sc.kick_ring.gpu_va,
-                                        self.qid,
+                                        comp_qid,
                                         !is_m5 && is_first,
                                         prio,
                                         2, /* Compute */
@@ -5699,18 +5850,18 @@ impl Queue {
                                 if is_m5 {
                                     let notif =
                                         core::slice::from_raw_parts_mut(rbase.add(0x800), 0x40);
-                                    cmd::encode_sksm_kick_predecessor(notif, self.qid, kick_ts);
+                                    cmd::encode_sksm_kick_predecessor(notif, comp_qid, kick_ts);
                                 } else {
                                     let ann =
                                         core::slice::from_raw_parts_mut(rbase.add(0x800), 0x40);
-                                    cmd::encode_sksm_kick_announce(ann, self.qid, prio, 2, kick_ts);
+                                    cmd::encode_sksm_kick_announce(ann, comp_qid, prio, 2, kick_ts);
                                     if is_first {
                                         /* Names the same parent as the kick entry, as stock's
                                          * `KickPredecessor` does. */
                                         let pred =
                                             core::slice::from_raw_parts_mut(rbase.add(0x400), 0x40);
                                         cmd::encode_sksm_kick_predecessor(
-                                            pred, self.qid, parent_ts,
+                                            pred, comp_qid, parent_ts,
                                         );
                                     }
                                 }
@@ -5741,7 +5892,7 @@ impl Queue {
                                                 ci,
                                                 desc_fw_va,
                                                 sc.graph.gpu_va,
-                                                self.qid,
+                                                comp_qid,
                                             );
                                             ch.clean_range(0x200, 0x200);
                                         } else {
@@ -5754,7 +5905,7 @@ impl Queue {
                                     }
                                 }
                                 self.fw.sksm_qos_publish(
-                                    self.qid,
+                                    comp_qid,
                                     qos_slot,
                                     2,
                                     scheduler_va,
@@ -5777,7 +5928,7 @@ impl Queue {
                                 self.fw.submit_sksm_work_slot(
                                     sk_room,
                                     sc.graph.gpu_va,
-                                    self.qid,
+                                    comp_qid,
                                     sc.item_prod as u16,
                                     sc.started & ring == 0,
                                 );
@@ -5788,7 +5939,7 @@ impl Queue {
                                 );
                             } else {
                                 self.fw.sksm_qos_publish(
-                                    self.qid,
+                                    comp_qid,
                                     qos_slot,
                                     2,
                                     scheduler_va,
@@ -5803,13 +5954,13 @@ impl Queue {
                                 self.fw.submit_sksm_work_slot(
                                     sk_room,
                                     sc.graph.gpu_va,
-                                    self.qid,
+                                    comp_qid,
                                     sc.item_prod as u16,
                                     false,
                                 );
                                 self.fw.published_or_lost(
                                     self.fw.sksm_submit_m5_compute(
-                                        self.qid,
+                                        comp_qid,
                                         sc.kick_gva,
                                         prio,
                                         is_first,
@@ -5823,7 +5974,9 @@ impl Queue {
                                     "compute doorbell refused",
                                 );
                             }
-                            g.last_comp_kick = Some((self.qid, kick_ts));
+                            g.last_comp_kick[comp_ch] = Some((comp_qid, kick_ts));
+                            g.comp_seq += 1;
+                            g.comp_order[comp_ch] = g.comp_seq;
                             /* On M5 another queue of the VM may wait for this command in firmware
                              * once its stream ends with the memory-scoped flush, never while
                              * host-written timestamps of this queue are pending (stock
@@ -5832,11 +5985,11 @@ impl Queue {
                             let visible = cmd.compute.compute_flags
                             & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_VISIBLE_COMPLETION
                                 != 0;
-                            if is_m5 && visible && !self.stamp_slot.host_timestamps_pending() {
+                            if is_m5 && visible && !comp_slot.host_timestamps_pending() {
                                 fence::export_source(
                                     &fence,
                                     FwSource {
-                                        qid: self.qid,
+                                        qid: comp_qid,
                                         ts: kick_ts,
                                         render: false,
                                         vm: self.vm.id,
@@ -6283,11 +6436,16 @@ impl Queue {
                             fw_times,
                         )?;
                         let rollback = StampRollback::new(&self.render_stamp_slot, stamp_val);
-                        let prior_comp_kick = if self.stamp_slot.in_flight() > 0 {
-                            g.last_comp_kick
-                        } else {
-                            None
-                        };
+                        /* The newest kick of each compute channel still in flight. */
+                        let mut prior_comp_kicks = [None; COMPUTE_CHANNELS_MAX];
+                        if self.stamp_slot.in_flight() > 0 {
+                            prior_comp_kicks[0] = g.last_comp_kick[0];
+                        }
+                        for (ch, sib) in g.sksm_siblings.iter().enumerate() {
+                            if sib.slot.in_flight() > 0 {
+                                prior_comp_kicks[ch + 1] = g.last_comp_kick[ch + 1];
+                            }
+                        }
                         let sr: &mut SksmRenderGraph =
                             &mut **g.sksm_render.as_mut().ok_or(ENODEV)?;
                         let wn_turn = match (wn.take(), wn_share.take()) {
@@ -6693,7 +6851,7 @@ impl Queue {
                          * keep full TA-over-3D overlap.
                          * Cross-engine Compute -> TA/FS barriers also ride directly in KickEntry so
                          * GPU-side VkEvent polling compute dispatches never stall the host ioctl. */
-                        let mut ta_deps = [(0u32, 0u64, 0u64); 2 + FW_WAITS];
+                        let mut ta_deps = [(0u32, 0u64, 0u64); 1 + COMPUTE_CHANNELS_MAX + FW_WAITS];
                         let mut ta_deps_len = 0usize;
                         if ordinal > 0
                             && (cmd.render.ta_prior_render != 0
@@ -6705,7 +6863,7 @@ impl Queue {
                         let comp_dep_class = m5_dependency_class(is_m5);
                         let mut ta_waited_comp = false;
                         if cmd.render.ta_prior_compute != 0 {
-                            if let Some((cqid, cts)) = prior_comp_kick {
+                            for &(cqid, cts) in prior_comp_kicks.iter().flatten() {
                                 ta_deps[ta_deps_len] = (cqid, cts, comp_dep_class);
                                 ta_deps_len += 1;
                                 ta_waited_comp = true;
@@ -6714,11 +6872,11 @@ impl Queue {
                         /* Other queues' kicks this KICK waits for in firmware (`FwWaits`); FS
                          * follows TA. */
                         ta_deps_len += fw_waits.take(false, prep_rgen, &mut ta_deps[ta_deps_len..]);
-                        let mut fs_deps: [(u32, u64, u64); 2] =
-                            [(sr.ta_qid, kick_ts, 1u64), (0, 0, 0)];
+                        let mut fs_deps = [(0u32, 0u64, 0u64); 1 + COMPUTE_CHANNELS_MAX];
+                        fs_deps[0] = (sr.ta_qid, kick_ts, 1u64);
                         let mut fs_deps_len = 1usize;
                         if cmd.render.frag_prior_compute != 0 && !ta_waited_comp {
-                            if let Some((cqid, cts)) = prior_comp_kick {
+                            for &(cqid, cts) in prior_comp_kicks.iter().flatten() {
                                 fs_deps[fs_deps_len] = (cqid, cts, comp_dep_class);
                                 fs_deps_len += 1;
                             }
@@ -7056,7 +7214,7 @@ impl Queue {
                      * sweep came first. A Classic render's pair slot was checked above. */
                     if !self.fw.is_healthy() && (is_compute || !self.spec.is_classic()) {
                         if is_compute {
-                            self.stamp_slot.abort_all(EIO);
+                            comp_slot.abort_all(EIO);
                         } else {
                             self.render_stamp_slot.abort_all(EIO);
                         }
@@ -7234,25 +7392,52 @@ impl Queue {
             self.fw.arm_progress_watchdog();
         }
 
-        /* The out-syncs get one fence that covers both engines of the queue, so that they never
-         * signal while the other engine still has work in flight: each engine's latest pending
-         * command, which covers its earlier ones. With both, a kick's output fence, which the
-         * completion pass signals directly (stock's one `ExportFence` per submission). */
-        let pending_comp = self.stamp_slot.latest_pending();
-        let pending_rend = if self.spec.is_classic() {
+        /* The out-syncs get one fence that covers the render engine and every compute channel
+         * of the queue, so that they never signal while another still has work in flight, and
+         * signal in submission order: each one's latest pending command, which covers its
+         * earlier ones. With more than one, a kick's output fence, which the completion pass
+         * signals directly (stock's one `ExportFence` per submission). */
+        let mut pending = self.compute_pending();
+        let mut rend_f = if self.spec.is_classic() {
             self.vm.latest_classic_render_fence()
         } else {
             self.render_stamp_slot.latest_pending()
         };
-        let (comp_f, rend_f) = match last_fence {
-            Some(lf) if last_was_compute => (pending_comp.or(Some(lf)), pending_rend),
-            Some(lf) => (pending_comp, pending_rend.or(Some(lf))),
-            None => (pending_comp, pending_rend),
-        };
-        let final_fence = match (comp_f, rend_f) {
-            (Some(cf), Some(rf)) => {
-                /* Never one engine's fence alone: the out-sync would signal while the other
-                 * engine still runs. The output fence was allocated before the commit. */
+        match last_fence {
+            Some(lf) if last_was_compute => {
+                if pending.iter().all(Option::is_none) {
+                    pending[0] = Some(lf);
+                }
+            }
+            Some(lf) => {
+                if rend_f.is_none() {
+                    rend_f = Some(lf);
+                }
+            }
+            None => {}
+        }
+        let mut all: [Option<Fence>; COMPUTE_CHANNELS_MAX + 1] =
+            [const { None }; COMPUTE_CHANNELS_MAX + 1];
+        for (a, p) in all.iter_mut().zip(pending) {
+            *a = p;
+        }
+        all[COMPUTE_CHANNELS_MAX] = rend_f;
+        let mut leaves = [core::ptr::null_mut(); COMPUTE_CHANNELS_MAX + 1];
+        let mut n = 0;
+        for f in all.iter().flatten() {
+            leaves[n] = f.raw();
+            n += 1;
+        }
+        let final_fence = match n {
+            0 => shim::fence_stub(),
+            1 => all
+                .into_iter()
+                .flatten()
+                .next()
+                .unwrap_or_else(shim::fence_stub),
+            _ => {
+                /* Never one engine's or channel's fence alone: the out-sync would signal while
+                 * another still runs. The output fence was allocated before the commit. */
                 let Some(of) = out.fence.take() else {
                     return self
                         .kick_failed(
@@ -7266,11 +7451,8 @@ impl Queue {
                         )
                         .map(|()| Next::Done);
                 };
-                of.arm(&[cf.raw(), rf.raw()], None)
+                of.arm(&leaves[..n], None)
             }
-            (Some(cf), None) => cf,
-            (None, Some(rf)) => rf,
-            (None, None) => shim::fence_stub(),
         };
         attach_out_syncs(stack_out, stack_out_len, heap_out, anchor_idx, final_fence)?;
         Ok(Next::Done)
@@ -7381,27 +7563,41 @@ impl Queue {
         if let Err(InsertError::IndexOutOfBounds(h) | InsertError::OutOfCapacity(h)) =
             g.backlog.insert_within_capacity(0, h)
         {
-            self.finish_deferred(h, Some(ENOMEM));
+            self.finish_deferred_in(g, h, Some(ENOMEM));
         }
     }
 
     /// End kept kick `d`: its outputs resolve once the queue's work published before has
     /// ended, with `error` if there is one.
     fn finish_deferred(&self, d: Deferred, error: Option<Error>) {
-        let comp = self.stamp_slot.latest_pending();
+        let comp = self.compute_pending();
+        self.resolve_deferred(d, comp, error);
+    }
+
+    /// `finish_deferred` under the queue's lock `g`.
+    fn finish_deferred_in(&self, g: &QueueInner, d: Deferred, error: Option<Error>) {
+        let comp = self.compute_pending_of(g);
+        self.resolve_deferred(d, comp, error);
+    }
+
+    fn resolve_deferred(
+        &self,
+        d: Deferred,
+        comp: [Option<Fence>; COMPUTE_CHANNELS_MAX],
+        error: Option<Error>,
+    ) {
         let rend = if self.spec.is_classic() {
             self.vm.latest_classic_render_fence()
         } else {
             self.render_stamp_slot.latest_pending()
         };
-        shim::out_resolve(
-            &d.out,
-            &[
-                comp.as_ref().map_or(core::ptr::null_mut(), |f| f.raw()),
-                rend.as_ref().map_or(core::ptr::null_mut(), |f| f.raw()),
-            ],
-            error,
-        );
+        /* Every compute channel's newest command and the render engine's, as a KICK's. */
+        let mut leaves = [core::ptr::null_mut(); COMPUTE_CHANNELS_MAX + 1];
+        for (leaf, f) in leaves.iter_mut().zip(comp.iter()) {
+            *leaf = f.as_ref().map_or(core::ptr::null_mut(), |f| f.raw());
+        }
+        leaves[COMPUTE_CHANNELS_MAX] = rend.as_ref().map_or(core::ptr::null_mut(), |f| f.raw());
+        shim::out_resolve(&d.out, &leaves, error);
     }
 
     /// Publish the backlog's kicks that no longer wait, oldest first (the backlog worker,
@@ -7513,7 +7709,7 @@ impl Queue {
         if !published {
             return self.failed.clone();
         }
-        let comp = self.stamp_slot.latest_pending();
+        let comp = self.compute_pending();
         let rend = if self.spec.is_classic() {
             self.vm.latest_classic_render_fence()
         } else {
@@ -7522,13 +7718,213 @@ impl Queue {
         let Some(of) = out.fence.take() else {
             return self.failed.clone();
         };
-        of.arm(
-            &[
-                comp.as_ref().map_or(core::ptr::null_mut(), |f| f.raw()),
-                rend.as_ref().map_or(core::ptr::null_mut(), |f| f.raw()),
-            ],
-            Some(EIO),
-        )
+        let mut leaves = [core::ptr::null_mut(); COMPUTE_CHANNELS_MAX + 1];
+        for (leaf, f) in leaves.iter_mut().zip(comp.iter()) {
+            *leaf = f.as_ref().map_or(core::ptr::null_mut(), |f| f.raw());
+        }
+        leaves[COMPUTE_CHANNELS_MAX] = rend.as_ref().map_or(core::ptr::null_mut(), |f| f.raw());
+        of.arm(&leaves, Some(EIO))
+    }
+
+    /// The newest pending command of each compute channel of `g`, the primary's first.
+    fn compute_pending_of(&self, g: &QueueInner) -> [Option<Fence>; COMPUTE_CHANNELS_MAX] {
+        let mut pending = [const { None }; COMPUTE_CHANNELS_MAX];
+        pending[0] = self.stamp_slot.latest_pending();
+        for (p, sib) in pending[1..].iter_mut().zip(g.sksm_siblings.iter()) {
+            *p = sib.slot.latest_pending();
+        }
+        pending
+    }
+
+    /// `compute_pending_of` the queue, which must not be locked.
+    fn compute_pending(&self) -> [Option<Fence>; COMPUTE_CHANNELS_MAX] {
+        self.compute_pending_of(&self.inner.lock())
+    }
+
+    /// M5: bind a sibling compute channel to the queue, as stock adds one when its compute fans
+    /// out and every bound channel is busy (`try_add_compute_sibling`, g17/runtime.rs:2268-2360):
+    /// a QID of the file's share of queues, a stamp slot for it, and a compute graph on it, the
+    /// QID's pooled one where it has one. Its channel, or why none could be bound.
+    fn bind_compute_sibling(
+        &self,
+        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
+        g: &mut QueueInner,
+    ) -> Result<usize> {
+        g.sksm_siblings.reserve(1, GFP_KERNEL)?;
+        let claim = self.quota.claim(QuotaKind::Queue)?;
+        let qid = self.fw.alloc_qid()?;
+        let slot = match Arc::pin_init(StampSlot::new(qid, self.vm.status_page_ptr()), GFP_KERNEL) {
+            Ok(slot) => slot,
+            Err(e) => {
+                self.fw.free_qid(qid);
+                return Err(e);
+            }
+        };
+        slot.set_usage(self.usage.clone());
+        /* The queue's watchdog allowance, as its primary channel's. */
+        slot.set_allowance(self.stamp_slot.allowance_ms());
+        let graph = match SksmComputeGraph::checkout_or_create(
+            ddev,
+            &self.fw,
+            &self.vm,
+            self.spec,
+            qid,
+            &self.policy,
+            &slot,
+        ) {
+            Ok(graph) => graph,
+            Err(e) => {
+                self.fw.finish_slot(qid);
+                self.fw.free_qid(qid);
+                return Err(e);
+            }
+        };
+        let sib = ComputeSibling {
+            graph,
+            slot,
+            claim: Some(claim),
+        };
+        if let Err(err) = g.sksm_siblings.push_within_capacity(sib) {
+            /* Reserved above. */
+            let mut sib = err.0;
+            if !self.release_sksm_compute(sib.graph, &sib.slot, &mut sib.claim) {
+                self.fw.free_qid(qid);
+            }
+            return Err(ENOMEM);
+        }
+        Ok(g.sksm_siblings.len())
+    }
+
+    /// Give compute channel graph `sc` back once firmware is done with it, as the queue's drop
+    /// does for each of its channels: to the pool when it drained and firmware released its
+    /// state, else into the quarantine with `claim`. `slot` is the channel's stamp slot. True when
+    /// the graph went to the quarantine, which keeps its QID and the VM.
+    fn release_sksm_compute(
+        &self,
+        mut sc: KBox<SksmComputeGraph>,
+        slot: &StampSlot,
+        claim: &mut Option<QuotaClaim>,
+    ) -> bool {
+        let qid = sc.qid;
+        let mut kept = false;
+        let mut drained = sc.is_drained();
+        if !drained && self.fw.is_healthy() {
+            for _ in 0..10000 {
+                if sc.is_drained() {
+                    drained = true;
+                    break;
+                }
+                if !self.fw.is_healthy() {
+                    break;
+                }
+                fsleep(Delta::from_micros(50));
+            }
+        }
+        self.vm.release_sksm_wns_of(slot);
+        sc.stamp_base = slot.current_stamp();
+        /* Released directly only once a channel-error ack of the queue is on the ring
+         * ahead of the release, which firmware then consumes first; otherwise the
+         * quarantine holds the graph until firmware consumed the ack. */
+        self.fw.post_channel_error_acks();
+        let ack_unposted = self.fw.channel_ack_pending(&[qid], true);
+        if self.fw.is_healthy() && drained && !ack_unposted {
+            if sc.submitted > 0 {
+                let sched_ok = self
+                    .fw
+                    .sksm_release_scheduler_state(sc.ctx_state.cpu, sc.ctx_state.gpu_va);
+                let fl_ok = sched_ok && self.fw.sksm_release_freelist(sc.fl_gen, sc.fl_slot);
+                if fl_ok {
+                    self.fw.finish_slot(qid);
+                    /* Re-seed scheduler header & WorkHead and advance fl_gen/wn_next for the
+                     * next VM. */
+                    // SAFETY: `ctx_state` is 48 KiB WriteCombined DMA memory.
+                    unsafe {
+                        seed_sksm_ctx_state_wc(sc.ctx_state.cpu, sc.ctx_state.gpu_va, false);
+                    }
+                    sc.fl_gen = sc.fl_gen.wrapping_add(1).max(1);
+                    sc.wn_next = (sc.wn_next.wrapping_add(64) & !63).max(0x40);
+                    sc.rec_item_end = [None; SKSM_COMP_REC_SLOTS];
+                    sc.desc_item_end = [None; SKSM_COMP_DESC_SLOTS];
+                    sc.needs_reconfig = true;
+                    sc.restore_default_pool();
+                    sc.unbind_vm(&self.vm);
+                    self.fw.return_sksm_comp_graph(sc);
+                    /* This owner published on its own scheduler page (G17P binds it at the
+                     * first kick): a killed predecessor's page can go. */
+                    self.fw.release_killed_sched_page(qid);
+                } else {
+                    /* Release timed out: keep VM/ASID pinned (user BOs go to the scratch page
+                     * once userspace has released the VM and no queue uses it). */
+                    let kill_cookie = match slot.watchdog_kill() {
+                        0 => {
+                            let c = (u64::from(qid) + 1) | (sc.submitted.wrapping_add(1) << 16);
+                            let _ = self.fw.sksm_context_kill(sc.ctx_state.gpu_va, c);
+                            c
+                        }
+                        /* The watchdog killed the context already. */
+                        c => c,
+                    };
+                    self.fw.log_sksm_quarantine(
+                        "compute",
+                        qid,
+                        self.vm.asid(),
+                        true,
+                        sc.submitted,
+                        sc.item_prod,
+                        sc.read_item_done(),
+                    );
+                    sc.kill_cookie = kill_cookie;
+                    sc.quarantine_rgen = self.fw.reset_generation();
+                    sc.pinned_vm = Some(self.vm.clone());
+                    sc.quarantine_claim = claim.take();
+                    kept = true;
+                    self.fw.quarantine_sksm_comp_graph(sc);
+                }
+            } else {
+                self.fw.finish_slot(qid);
+                sc.restore_default_pool();
+                sc.unbind_vm(&self.vm);
+                self.fw.return_sksm_comp_graph(sc);
+            }
+        } else if !self.fw.stopped() {
+            /* Undrained, or firmware cannot take the release because it is unhealthy but
+             * still running. Ask a healthy firmware to stop this compute context before
+             * quarantining so abandoned queues do not accumulate live scheduler state on
+             * RTKit; an unhealthy one keeps the graph until it stops (shutdown). */
+            let kill_cookie = match slot.watchdog_kill() {
+                /* The watchdog killed the context already. */
+                c if c != 0 => c,
+                _ if self.fw.is_healthy() => {
+                    let c = (u64::from(qid) + 1) | (sc.submitted.wrapping_add(1) << 16);
+                    let _ = self.fw.sksm_context_kill(sc.ctx_state.gpu_va, c);
+                    c
+                }
+                _ => 0,
+            };
+            /* Keep VM/ASID pinned (user BOs go to the scratch page once userspace has
+             * released the VM and no queue uses it) so firmware never triggers an
+             * unmapped-ASID recovery storm. */
+            self.fw.log_sksm_quarantine(
+                "compute",
+                qid,
+                self.vm.asid(),
+                drained,
+                sc.submitted,
+                sc.item_prod,
+                sc.read_item_done(),
+            );
+            sc.kill_cookie = kill_cookie;
+            sc.quarantine_rgen = self.fw.reset_generation();
+            sc.pinned_vm = Some(self.vm.clone());
+            sc.quarantine_claim = claim.take();
+            kept = true;
+            self.fw.quarantine_sksm_comp_graph(sc);
+        } else {
+            self.fw.finish_slot(qid);
+            sc.unbind_vm(&self.vm);
+            drop(sc);
+        }
+        kept
     }
 
     /// `QUEUE_DESTROY`: refuse further kicks. As in stock (`file.rs` queue_destroy), the
@@ -7547,11 +7943,12 @@ impl PinnedDrop for Queue {
         // SAFETY: `out_fence` holds only `OutFence::into_raw` pointers, owned by the slot.
         drop(unsafe { shim::OutFence::from_raw(of) });
         /* Claims move into a quarantine with what they count, and are given back otherwise. */
-        let (comp_pipe, sksm_comp, sksm_rend, mut qid_claim, mut rend_claim) = {
+        let (comp_pipe, sksm_comp, sksm_siblings, sksm_rend, mut qid_claim, mut rend_claim) = {
             let mut g = self.inner.lock();
             (
                 g.classic_comp.take(),
                 g.sksm_compute.take(),
+                core::mem::take(&mut g.sksm_siblings),
                 g.sksm_render.take(),
                 g.qid_claim.take(),
                 g.sksm_render_claim.take(),
@@ -7591,132 +7988,21 @@ impl PinnedDrop for Queue {
                     fsleep(Delta::from_millis(1));
                 }
             }
-            if let Some(mut sc) = sksm_comp {
-                let mut drained = sc.is_drained();
-                if !drained && self.fw.is_healthy() {
-                    for _ in 0..10000 {
-                        if sc.is_drained() {
-                            drained = true;
-                            break;
-                        }
-                        if !self.fw.is_healthy() {
-                            break;
-                        }
-                        fsleep(Delta::from_micros(50));
-                    }
+            /* Siblings before the primary, as stock tears a queue's channels down
+             * (`rollback_unpublished_compute`, g17/runtime.rs:1311-1320). */
+            for mut sib in sksm_siblings {
+                let qid = sib.graph.qid;
+                let kept = self.release_sksm_compute(sib.graph, &sib.slot, &mut sib.claim);
+                sib.slot.drain_retired_timestamps();
+                if !kept {
+                    self.fw.free_qid(qid);
                 }
-                self.vm.release_sksm_wns_of(&self.stamp_slot);
-                sc.stamp_base = self.stamp_slot.current_stamp();
-                /* Released directly only once a channel-error ack of the queue is on the ring
-                 * ahead of the release, which firmware then consumes first; otherwise the
-                 * quarantine holds the graph until firmware consumed the ack. */
-                self.fw.post_channel_error_acks();
-                let ack_unposted = self.fw.channel_ack_pending(&[self.qid], true);
-                if self.fw.is_healthy() && drained && !ack_unposted {
-                    if sc.submitted > 0 {
-                        let sched_ok = self
-                            .fw
-                            .sksm_release_scheduler_state(sc.ctx_state.cpu, sc.ctx_state.gpu_va);
-                        let fl_ok =
-                            sched_ok && self.fw.sksm_release_freelist(sc.fl_gen, sc.fl_slot);
-                        if fl_ok {
-                            self.fw.finish_slot(self.qid);
-                            /* Re-seed scheduler header & WorkHead and advance fl_gen/wn_next for the next VM. */
-                            // SAFETY: `ctx_state` is 48 KiB WriteCombined DMA memory.
-                            unsafe {
-                                seed_sksm_ctx_state_wc(
-                                    sc.ctx_state.cpu,
-                                    sc.ctx_state.gpu_va,
-                                    false,
-                                );
-                            }
-                            sc.fl_gen = sc.fl_gen.wrapping_add(1).max(1);
-                            sc.wn_next = (sc.wn_next.wrapping_add(64) & !63).max(0x40);
-                            sc.rec_item_end = [None; SKSM_COMP_REC_SLOTS];
-                            sc.desc_item_end = [None; SKSM_COMP_DESC_SLOTS];
-                            sc.needs_reconfig = true;
-                            sc.restore_default_pool();
-                            sc.unbind_vm(&self.vm);
-                            self.fw.return_sksm_comp_graph(sc);
-                            /* This owner published on its own scheduler page (G17P binds it at the
-                             * first kick): a killed predecessor's page can go. */
-                            self.fw.release_killed_sched_page(self.qid);
-                        } else {
-                            /* Release timed out: keep VM/ASID pinned (user BOs go to the scratch page
-                             * once userspace has released the VM and no queue uses it). */
-                            let kill_cookie = match self.stamp_slot.watchdog_kill() {
-                                0 => {
-                                    let c = (u64::from(self.qid) + 1)
-                                        | (sc.submitted.wrapping_add(1) << 16);
-                                    let _ = self.fw.sksm_context_kill(sc.ctx_state.gpu_va, c);
-                                    c
-                                }
-                                /* The watchdog killed the context already. */
-                                c => c,
-                            };
-                            self.fw.log_sksm_quarantine(
-                                "compute",
-                                self.qid,
-                                self.vm.asid(),
-                                true,
-                                sc.submitted,
-                                sc.item_prod,
-                                sc.read_item_done(),
-                            );
-                            sc.kill_cookie = kill_cookie;
-                            sc.quarantine_rgen = self.fw.reset_generation();
-                            sc.pinned_vm = Some(self.vm.clone());
-                            sc.quarantine_claim = qid_claim.take();
-                            keep_qid_quarantined = true;
-                            quarantined_vm = true;
-                            self.fw.quarantine_sksm_comp_graph(sc);
-                        }
-                    } else {
-                        self.fw.finish_slot(self.qid);
-                        sc.restore_default_pool();
-                        sc.unbind_vm(&self.vm);
-                        self.fw.return_sksm_comp_graph(sc);
-                    }
-                } else if !self.fw.stopped() {
-                    /* Undrained, or firmware cannot take the release because it is unhealthy but
-                     * still running. Ask a healthy firmware to stop this compute context before
-                     * quarantining so abandoned queues do not accumulate live scheduler state on
-                     * RTKit; an unhealthy one keeps the graph until it stops (shutdown). */
-                    let kill_cookie = match self.stamp_slot.watchdog_kill() {
-                        /* The watchdog killed the context already. */
-                        c if c != 0 => c,
-                        _ if self.fw.is_healthy() => {
-                            let c =
-                                (u64::from(self.qid) + 1) | (sc.submitted.wrapping_add(1) << 16);
-                            let _ = self.fw.sksm_context_kill(sc.ctx_state.gpu_va, c);
-                            c
-                        }
-                        _ => 0,
-                    };
-                    /* Keep VM/ASID pinned (user BOs go to the scratch page once userspace has
-                     * released the VM and no queue uses it) so firmware never triggers an
-                     * unmapped-ASID recovery storm. */
-                    self.fw.log_sksm_quarantine(
-                        "compute",
-                        self.qid,
-                        self.vm.asid(),
-                        drained,
-                        sc.submitted,
-                        sc.item_prod,
-                        sc.read_item_done(),
-                    );
-                    sc.kill_cookie = kill_cookie;
-                    sc.quarantine_rgen = self.fw.reset_generation();
-                    sc.pinned_vm = Some(self.vm.clone());
-                    sc.quarantine_claim = qid_claim.take();
-                    keep_qid_quarantined = true;
-                    quarantined_vm = true;
-                    self.fw.quarantine_sksm_comp_graph(sc);
-                } else {
-                    self.fw.finish_slot(self.qid);
-                    sc.unbind_vm(&self.vm);
-                    drop(sc);
-                }
+                quarantined_vm |= kept;
+            }
+            if let Some(sc) = sksm_comp {
+                keep_qid_quarantined =
+                    self.release_sksm_compute(sc, &self.stamp_slot, &mut qid_claim);
+                quarantined_vm |= keep_qid_quarantined;
             }
             if let Some(mut sr) = sksm_rend {
                 let mut drained = sr.is_drained();

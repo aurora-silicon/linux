@@ -3,7 +3,7 @@
 //! Lock-minimal per-QID hard-IRQ stamp-to-fence retirement ring and
 //! avoid-ID hardware flush slot allocator.
 
-use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use kernel::bindings;
 use kernel::dma_fence::{Fence, FenceContexts, FenceObject, FenceOps, RawDmaFence};
 use kernel::drm::gem::{BaseObject, IntoGEMObject};
@@ -525,6 +525,30 @@ pub(crate) struct StampSlot {
     /// failed, cancelled and unexecuted ones do not count (stock clears a pair's collateral mark
     /// only on an executed retirement, g17/queue/render.rs:2976-2998).
     newest_executed: AtomicU64,
+    /// The run of heavy kicks among the compute commands retired with their execution times
+    /// (`heavy_run`), read without the lock as stock reads its channels' (`sustained`).
+    heavy_run: AtomicU8,
+}
+
+/// A compute kick's execution time from which it is worth a sibling channel, in command ticks:
+/// stock's `SIBLING_EXECUTION_NS`, 100 us, where the 5 us of firmware arbitration between QIDs
+/// falls to 5 % of the kick (g17/pairs.rs:93-107).
+const SIBLING_EXECUTION_TICKS: u64 = 100_000 * COMMAND_TIMESTAMP_HZ / 1_000_000_000;
+/// Consecutive heavy kicks after which a channel runs sustained heavy work (stock
+/// `SIBLING_SUSTAINED_KICKS`, g17/pairs.rs:110-113).
+const SIBLING_SUSTAINED_KICKS: u8 = 2;
+
+/// Fold a retired compute kick's execution `[start, end]` into `run`, as stock does (`heavy_run`,
+/// g17/pairs.rs:137-150): a heavy kick adds one, up to twice `SIBLING_SUSTAINED_KICKS`, a short
+/// one takes one away, and a backwards record resets it.
+pub(crate) fn heavy_run(run: u8, start: u64, end: u64) -> u8 {
+    if end < start {
+        0
+    } else if end - start >= SIBLING_EXECUTION_TICKS {
+        run.saturating_add(1).min(SIBLING_SUSTAINED_KICKS * 2)
+    } else {
+        run.saturating_sub(1)
+    }
 }
 
 // SAFETY: All interior state is synchronized by `SpinLockIrq`.
@@ -573,6 +597,7 @@ impl StampSlot {
             watchdog_kill: AtomicU64::new(0),
             collateral: AtomicU64::new(0),
             newest_executed: AtomicU64::new(0),
+            heavy_run: AtomicU8::new(0),
         })
     }
 
@@ -1017,6 +1042,12 @@ impl StampSlot {
         }
     }
 
+    /// Whether the compute commands of this slot run sustained heavy work, the only work whose
+    /// independent kicks stock spreads over sibling channels (`sustained`, g17/pairs.rs:152-156).
+    pub(crate) fn sustained(&self) -> bool {
+        self.heavy_run.load(Ordering::Relaxed) >= SIBLING_SUSTAINED_KICKS
+    }
+
     /// Whether firmware finished the oldest pending command but no retirement has seen it, as
     /// stock polls (`front_finished`, g17/queue/compute.rs:1340-1360; `render_needs_rescan`,
     /// g17/runtime/render.rs:1842-1867): a render or G17P compute command by the ticks or
@@ -1153,6 +1184,12 @@ impl StampSlot {
                     g.failed_unsettled = 0;
                 }
                 let is_compute = g.ring[idx].is_compute;
+                /* A completed compute command's execution times extend the slot's run of heavy
+                 * kicks (stock `heavy_run` on retirement, g17/pairs.rs:137-150). */
+                if let (true, Some(t)) = (is_compute, ticks.as_ref()) {
+                    let run = heavy_run(self.heavy_run.load(Ordering::Relaxed), t[0], t[1]);
+                    self.heavy_run.store(run, Ordering::Relaxed);
+                }
                 let inner = &mut *g;
                 /* Each stage with its own start and end is charged, as stock charges vertex and
                  * fragment apart (g17/completion.rs:1066-1074): firmware need not write the

@@ -3043,6 +3043,60 @@ mod tests {
         assert_eq!(shim::fence_leaves(&f, &mut leaves[1..]), Some(0));
     }
 
+    /// A compute kick's channel, as stock picks it (`compute_direct`, g17/runtime.rs:4040-4090).
+    #[test]
+    fn test_compute_channel() {
+        use queue::compute_channel as pick;
+        /* A kick that does not fan out, or finds the primary idle, stays on it. */
+        assert_eq!(pick(false, &[(5, 1), (0, 0)], true), Some(0));
+        assert_eq!(pick(true, &[(0, 3), (2, 1)], true), Some(0));
+        /* So does one while fewer than two kicks are in flight. */
+        assert_eq!(pick(true, &[(1, 3)], true), Some(0));
+        /* Every channel busy, and one may be added: a new sibling. */
+        assert_eq!(pick(true, &[(2, 3)], true), None);
+        assert_eq!(pick(true, &[(1, 3), (1, 2)], true), None);
+        /* Else the least loaded, the one that took a kick longest ago first. */
+        assert_eq!(pick(true, &[(2, 3), (0, 1)], true), Some(1));
+        assert_eq!(pick(true, &[(1, 3), (1, 2), (1, 4)], false), Some(1));
+        assert_eq!(pick(true, &[(2, 3)], false), Some(0));
+    }
+
+    /// Two retired compute kicks of 100 us or more make a channel's work sustained, with stock's
+    /// hysteresis (`heavy_run`, `sustained`, g17/pairs.rs:137-156).
+    #[test]
+    fn test_compute_heavy_run() {
+        use fence::heavy_run;
+        let heavy = 100_000 * fence::COMMAND_TIMESTAMP_HZ / 1_000_000_000;
+        assert_eq!(heavy_run(0, 10, 10 + heavy - 1), 0);
+        assert_eq!(heavy_run(0, 10, 10 + heavy), 1);
+        assert_eq!(heavy_run(3, 10, 10 + heavy), 4);
+        assert_eq!(heavy_run(4, 10, 10 + heavy), 4);
+        /* A short kick takes one away, a backwards record resets the run. */
+        assert_eq!(heavy_run(4, 10, 11), 3);
+        assert_eq!(heavy_run(3, 20, 10), 0);
+
+        let slot = kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(40, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        )
+        .unwrap();
+        let mut stamps = [0u64; 2];
+        for (i, s) in stamps.iter_mut().enumerate() {
+            let mut prep = slot.prepare(true).unwrap();
+            let (_, stamp) = slot
+                .push_full(&mut prep, None, fence::FwTimes::M5Compute([0; 2]))
+                .unwrap();
+            slot.set_kick(stamp, 0x200 + i as u64);
+            slot.note_compute_record(0x200 + i as u64, 1000, 1000 + heavy);
+            *s = stamp;
+        }
+        assert!(!slot.sustained());
+        assert_eq!(slot.retire_hardirq(stamps[0], 1), 1);
+        assert!(!slot.sustained());
+        assert_eq!(slot.retire_hardirq(stamps[1], 1), 1);
+        assert!(slot.sustained());
+    }
+
     /// A compute command lags its event as stock polls for it (`front_finished`,
     /// g17/queue/compute.rs:1340-1360): on M5 once its stamp covers it, never by its completion
     /// record alone; on G17P once its record is in.
