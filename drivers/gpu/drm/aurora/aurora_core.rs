@@ -1084,8 +1084,21 @@ mod tests {
         for lim in [&m5, &g17p, &classic] {
             assert!(decode(&good, lim).is_ok());
         }
-        let bad: [&dyn Fn(&mut uapi::drm_aurora_pkt_render); 9] = [
-            &|r| r.utile_width_px = 16,
+        /* Utiles stock allows: 16x16, 32x16 and 32x32 (g17/command.rs:850-880). */
+        for (w, h) in [(16, 16), (32, 16), (32, 32)] {
+            let mut r = good;
+            r.utile_width_px = w;
+            r.utile_height_px = h;
+            for lim in [&m5, &g17p, &classic] {
+                assert!(decode(&r, lim).is_ok());
+            }
+        }
+        let bad: [&dyn Fn(&mut uapi::drm_aurora_pkt_render); 10] = [
+            &|r| {
+                r.utile_width_px = 16;
+                r.utile_height_px = 32;
+            },
+            &|r| r.utile_width_px = 8,
             &|r| r.samples = 0,
             &|r| r.samples = 3,
             &|r| r.layers = 0,
