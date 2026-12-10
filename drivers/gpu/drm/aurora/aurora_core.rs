@@ -3581,7 +3581,7 @@ mod tests {
         shim::out_resolve(&out, &[], Some(ECANCELED));
         assert!(signaled(&out));
         assert_eq!(error(&out), ECANCELED.to_errno());
-        /* The render and three compute channels: four children, the most it takes. */
+        /* Three compute channels and two render pairs: five children, the most it takes. */
         let new_slot = |q| {
             kernel::sync::Arc::pin_init(
                 fence::StampSlot::new_with_base(q, 0, core::ptr::null_mut()),
@@ -3589,23 +3589,25 @@ mod tests {
             )
             .unwrap()
         };
-        let slots = [new_slot(20), new_slot(21), new_slot(22)];
+        let slots = [new_slot(20), new_slot(21), new_slot(22), new_slot(23)];
         let (r, sr) = rend.push(false).unwrap();
         let pushed = [
             slots[0].push(true).unwrap(),
             slots[1].push(true).unwrap(),
             slots[2].push(true).unwrap(),
+            slots[3].push(false).unwrap(),
         ];
         let out = shim::OutFence::new().unwrap().arm(
             &[
-                r.raw(),
                 pushed[0].0.raw(),
                 pushed[1].0.raw(),
                 pushed[2].0.raw(),
+                r.raw(),
+                pushed[3].0.raw(),
             ],
             None,
         );
-        assert_eq!(shim::fence_leaves(&out, &mut leaves[..4]), Some(4));
+        assert_eq!(shim::fence_leaves(&out, &mut leaves[..5]), Some(5));
         for (s, (_, st)) in slots.iter().zip(pushed.iter()) {
             assert_eq!(s.retire_hardirq(*st, 1), 1);
             assert!(!signaled(&out));

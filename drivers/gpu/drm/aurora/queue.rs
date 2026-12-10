@@ -260,6 +260,11 @@ const SKSM_COMP_REC_STRIDE: usize = 0x2000;
 /// Compute channels one queue holds at most: the most firmware compute queues a board spreads a
 /// queue over (stock `COMPUTE_CHANNELS_MAX`, g17/pairs.rs:31-37).
 const COMPUTE_CHANNELS_MAX: usize = 3;
+/// Render pairs one queue holds at most (stock `RENDER_PAIRS_MAX`, hw/t8140.rs:445).
+const RENDER_PAIRS_MAX: usize = 2;
+/// The fences a kick's out-syncs cover: the newest command of each compute channel and of each
+/// render pair (`AURORA_OUT_CHILDREN` in shim.c).
+const OUT_LEAVES: usize = COMPUTE_CHANNELS_MAX + RENDER_PAIRS_MAX;
 /// Compute kicks of a queue in flight on its channels before a new kick may run beside them on
 /// another channel (stock `SIBLING_MIN_IN_FLIGHT`, g17/pairs.rs:115-125).
 const SIBLING_MIN_IN_FLIGHT: usize = 2;
@@ -7638,17 +7643,12 @@ impl Queue {
             self.fw.arm_progress_watchdog();
         }
 
-        /* The out-syncs get one fence that covers the render engine and every compute channel
-         * of the queue, so that they never signal while another still has work in flight, and
+        /* The out-syncs get one fence that covers every compute channel and render pair of
+         * the queue, so that they never signal while another still has work in flight, and
          * signal in submission order: each one's latest pending command, which covers its
          * earlier ones. With more than one, a kick's output fence, which the completion pass
          * signals directly (stock's one `ExportFence` per submission). */
-        let mut pending = self.compute_pending();
-        let mut rend_f = if self.spec.is_classic() {
-            self.vm.latest_classic_render_fence()
-        } else {
-            self.render_stamp_slot.latest_pending()
-        };
+        let (mut pending, mut rend) = self.pending();
         match last_fence {
             Some(lf) if last_was_compute => {
                 if pending.iter().all(Option::is_none) {
@@ -7656,19 +7656,20 @@ impl Queue {
                 }
             }
             Some(lf) => {
-                if rend_f.is_none() {
-                    rend_f = Some(lf);
+                if rend.iter().all(Option::is_none) {
+                    rend[0] = Some(lf);
                 }
             }
             None => {}
         }
-        let mut all: [Option<Fence>; COMPUTE_CHANNELS_MAX + 1] =
-            [const { None }; COMPUTE_CHANNELS_MAX + 1];
-        for (a, p) in all.iter_mut().zip(pending) {
+        let mut all: [Option<Fence>; OUT_LEAVES] = [const { None }; OUT_LEAVES];
+        for (a, p) in all
+            .iter_mut()
+            .zip(core::iter::Iterator::chain(pending.into_iter(), rend))
+        {
             *a = p;
         }
-        all[COMPUTE_CHANNELS_MAX] = rend_f;
-        let mut leaves = [core::ptr::null_mut(); COMPUTE_CHANNELS_MAX + 1];
+        let mut leaves = [core::ptr::null_mut(); OUT_LEAVES];
         let mut n = 0;
         for f in all.iter().flatten() {
             leaves[n] = f.raw();
@@ -7816,33 +7817,30 @@ impl Queue {
     /// End kept kick `d`: its outputs resolve once the queue's work published before has
     /// ended, with `error` if there is one.
     fn finish_deferred(&self, d: Deferred, error: Option<Error>) {
-        let comp = self.compute_pending();
-        self.resolve_deferred(d, comp, error);
+        let (comp, rend) = self.pending();
+        self.resolve_deferred(d, comp, rend, error);
     }
 
     /// `finish_deferred` under the queue's lock `g`.
     fn finish_deferred_in(&self, g: &QueueInner, d: Deferred, error: Option<Error>) {
-        let comp = self.compute_pending_of(g);
-        self.resolve_deferred(d, comp, error);
+        self.resolve_deferred(d, self.compute_pending_of(g), self.render_pending(), error);
     }
 
     fn resolve_deferred(
         &self,
         d: Deferred,
         comp: [Option<Fence>; COMPUTE_CHANNELS_MAX],
+        rend: [Option<Fence>; RENDER_PAIRS_MAX],
         error: Option<Error>,
     ) {
-        let rend = if self.spec.is_classic() {
-            self.vm.latest_classic_render_fence()
-        } else {
-            self.render_stamp_slot.latest_pending()
-        };
-        /* Every compute channel's newest command and the render engine's, as a KICK's. */
-        let mut leaves = [core::ptr::null_mut(); COMPUTE_CHANNELS_MAX + 1];
-        for (leaf, f) in leaves.iter_mut().zip(comp.iter()) {
+        /* Every compute channel's and render pair's newest command, as a KICK's. */
+        let mut leaves = [core::ptr::null_mut(); OUT_LEAVES];
+        for (leaf, f) in leaves
+            .iter_mut()
+            .zip(core::iter::Iterator::chain(comp.iter(), rend.iter()))
+        {
             *leaf = f.as_ref().map_or(core::ptr::null_mut(), |f| f.raw());
         }
-        leaves[COMPUTE_CHANNELS_MAX] = rend.as_ref().map_or(core::ptr::null_mut(), |f| f.raw());
         shim::out_resolve(&d.out, &leaves, error);
     }
 
@@ -7955,20 +7953,17 @@ impl Queue {
         if !published {
             return self.failed.clone();
         }
-        let comp = self.compute_pending();
-        let rend = if self.spec.is_classic() {
-            self.vm.latest_classic_render_fence()
-        } else {
-            self.render_stamp_slot.latest_pending()
-        };
+        let (comp, rend) = self.pending();
         let Some(of) = out.fence.take() else {
             return self.failed.clone();
         };
-        let mut leaves = [core::ptr::null_mut(); COMPUTE_CHANNELS_MAX + 1];
-        for (leaf, f) in leaves.iter_mut().zip(comp.iter()) {
+        let mut leaves = [core::ptr::null_mut(); OUT_LEAVES];
+        for (leaf, f) in leaves
+            .iter_mut()
+            .zip(core::iter::Iterator::chain(comp.iter(), rend.iter()))
+        {
             *leaf = f.as_ref().map_or(core::ptr::null_mut(), |f| f.raw());
         }
-        leaves[COMPUTE_CHANNELS_MAX] = rend.as_ref().map_or(core::ptr::null_mut(), |f| f.raw());
         of.arm(&leaves, Some(EIO))
     }
 
@@ -7982,9 +7977,26 @@ impl Queue {
         pending
     }
 
-    /// `compute_pending_of` the queue, which must not be locked.
-    fn compute_pending(&self) -> [Option<Fence>; COMPUTE_CHANNELS_MAX] {
-        self.compute_pending_of(&self.inner.lock())
+    /// The newest pending render of each render pair of the queue, its own first.
+    fn render_pending(&self) -> [Option<Fence>; RENDER_PAIRS_MAX] {
+        let mut pending = [const { None }; RENDER_PAIRS_MAX];
+        pending[0] = if self.spec.is_classic() {
+            self.vm.latest_classic_render_fence()
+        } else {
+            self.render_stamp_slot.latest_pending()
+        };
+        pending
+    }
+
+    /// `compute_pending_of` the queue, which must not be locked, and its `render_pending`.
+    fn pending(
+        &self,
+    ) -> (
+        [Option<Fence>; COMPUTE_CHANNELS_MAX],
+        [Option<Fence>; RENDER_PAIRS_MAX],
+    ) {
+        let comp = self.compute_pending_of(&self.inner.lock());
+        (comp, self.render_pending())
     }
 
     /// M5: bind a sibling compute channel to the queue, as stock adds one when its compute fans

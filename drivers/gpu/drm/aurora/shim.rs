@@ -781,8 +781,8 @@ impl OutFence {
         core::ptr::NonNull::new(p).map(Self)
     }
 
-    /// A fence that ends once the non-null `fences` (at most four, `AURORA_OUT_CHILDREN`: the
-    /// queue's newest render and the newest command of each compute channel) have, carrying
+    /// A fence that ends once the non-null `fences` (at most five, `AURORA_OUT_CHILDREN`: the
+    /// newest command of each compute channel and each render pair of the queue) have, carrying
     /// `error`, or else the first error among them. Cannot fail.
     pub(crate) fn arm(
         self,
@@ -815,7 +815,7 @@ impl OutFence {
     }
 }
 
-/// Resolve `fence`, from [`OutFence::defer`]: it ends once the non-null `fences` (at most four, as
+/// Resolve `fence`, from [`OutFence::defer`]: it ends once the non-null `fences` (at most five, as
 /// for [`OutFence::arm`]) have, carrying `error` unless it took one of theirs first. Once per
 /// fence.
 pub(crate) fn out_resolve(

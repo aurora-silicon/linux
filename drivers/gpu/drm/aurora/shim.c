@@ -1007,10 +1007,10 @@ bool aurora_shim_fence_is_signaled(struct dma_fence *fence)
 }
 
 /*
- * The fences a submission's outputs cover: its queue's newest render and the
- * newest command of each of up to three compute channels.
+ * The fences a submission's outputs cover: the newest command of each of up to
+ * three compute channels and two render pairs of its queue.
  */
-#define AURORA_OUT_CHILDREN 4
+#define AURORA_OUT_CHILDREN 5
 
 /*
  * A kick's output fence: it signals once its children have, the latest
