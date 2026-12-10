@@ -679,6 +679,18 @@ pub(crate) fn stamp_reached(obs: u32, own: u32, tail: u32) -> bool {
     super::recovery::logic::stamp_reached(obs, own, tail)
 }
 
+/// The GPU interval of a retired compute command, for timing only, never a receipt. 26B123
+/// stores the ticks in the ASC-cached (`Class::FwCoherent`) work image: once the firmware has
+/// served the command, the line can stay in the ASC's cache, and the host then reads 0/0 until
+/// something evicts it. An idle GPU evicts nothing. Unwritten, partial and torn reads give no
+/// interval.
+pub(crate) fn compute_interval(ticks: Result<(u64, u64)>) -> Option<[u64; 4]> {
+    match ticks {
+        Ok((start, end)) if start != 0 && end >= start => Some([start, end, 0, 0]),
+        _ => None,
+    }
+}
+
 /// Cursor `c` of a ring of `m` entries passed end `h` of entries from `b`, within tail `t`.
 pub(crate) fn ring_passed(c: u32, b: u32, h: u32, t: u32, m: u32) -> bool {
     super::recovery::logic::ring_passed(c, b, h, t, m)
@@ -1440,20 +1452,11 @@ impl Firmware {
                 if f.job.resources.has_shared_compute_uma() {
                     // The VM-shared manager record is ASC-cached: its COMPLETED word is not
                     // host-readable. The service stamp above, stored after the firmware's last
-                    // access to the command's work, microsequence and manager, and the GPU's end
-                    // tick below are the receipt.
-                    if full {
-                        for m in 0..count {
-                            let k = f.claims.slot[m] as usize;
-                            let unit = f.job.resources.compute_unit(k)?;
-                            let (start, end) = self.compute_ticks(unit)?;
-                            if start == 0 || end < start {
-                                full = false;
-                                break;
-                            }
-                            if m == 0 && count == 1 {
-                                ticks = [start, end, 0, 0];
-                            }
+                    // access to the command's work, microsequence and manager, is the receipt.
+                    if count == 1 {
+                        let unit = f.job.resources.compute_unit(f.claims.slot[0] as usize)?;
+                        if let Some(interval) = compute_interval(self.compute_ticks(unit)) {
+                            ticks = interval;
                         }
                     }
                 } else {
@@ -1470,13 +1473,10 @@ impl Firmware {
                             full = false;
                             break;
                         }
-                        let (start, end) = self.compute_ticks(unit)?;
-                        if start == 0 || end < start {
-                            full = false;
-                            break;
-                        }
                         if m == 0 && count == 1 {
-                            ticks = [start, end, 0, 0];
+                            if let Some(interval) = compute_interval(self.compute_ticks(unit)) {
+                                ticks = interval;
+                            }
                         }
                     }
                 }

@@ -31,6 +31,7 @@ const EINVAL:Error=Error(-22);const EAGAIN:Error=Error(-11);type Result<T=()> = 
 use logic::{Retirement, ABORT_GRACE_NS};
 mod encode { __STAMP_SEED__ __STAMP__ }
 mod hw { pub mod sizes { pub const COMPUTE_PIPES: usize = 16; pub const RENDER_PAIRS: usize = 2; } }
+__COMPUTE_INTERVAL__
 struct Object{cells:BTreeMap<usize,u64>,va:u64,unstable:bool,reads:Cell<u32>,syncs:Cell<u32>}
 impl Default for Object{fn default()->Self{Self{cells:BTreeMap::new(),va:0x1234,unstable:false,reads:Cell::new(0),syncs:Cell::new(0)}}}
 impl Object {
@@ -140,7 +141,10 @@ fn firmware(render:bool,ordinal:u64)->Firmware{
             assert_eq!(f.graph.render[0].fw_stamp[1].reads.get(),0);
             f.engine.flights[0].job.resources.pools.full=false;assert_eq!(f.retired(),Ok(Retirement::Pending));
         }else{
+            // The ticks are timing only; the private manager's COMPLETED word holds the receipt.
             f.engine.flights[0].job.resources.compute[0].its.set(8,0);
+            assert_eq!(f.retired(),Ok(Retirement::Full));
+            f.engine.flights[0].job.resources.compute[0].descriptor.set(manager::COMPLETED,n-1);
             assert_eq!(f.retired(),Ok(Retirement::Pending));
         }
     }}
@@ -194,9 +198,10 @@ fn firmware(render:bool,ordinal:u64)->Firmware{
         assert_eq!(f.retired(),Ok(Retirement::Pending));
     }
 }
-#[test]fn changing_packed_receipt_remains_pending_and_stable_retry_can_retire(){
+#[test]fn torn_tick_read_retires_without_an_interval_and_stable_retry_reads_it(){
     let mut f=firmware(false,1);f.engine.flights[0].job.resources.compute[0].its.unstable=true;
-    assert_eq!(f.retired(),Ok(Retirement::Pending));
+    assert_eq!(f.retired(),Ok(Retirement::Full));
+    assert_eq!(f.engine.retired_ticks,[0;4]);
     f.engine.flights[0].job.resources.compute[0].its.unstable=false;
     assert_eq!(f.retired(),Ok(Retirement::Full));
     assert_eq!(f.engine.retired_ticks,[100,101,0,0]);
@@ -254,9 +259,9 @@ fn firmware(render:bool,ordinal:u64)->Firmware{
     f.engine.flights[0].job.resources.compute[1].descriptor.set(manager::COMPLETED,10);
     assert_eq!(f.retired(),Ok(Retirement::Pending));
     f.engine.flights[0].job.resources.compute[1].descriptor.set(manager::COMPLETED,11);
-    // Missing tail unit ticks keeps the whole batched flight pending.
+    // Missing tail unit ticks are timing only: the batch still retires on its units' receipts.
     f.engine.flights[0].job.resources.compute[2].its.set(8,0);
-    assert_eq!(f.retired(),Ok(Retirement::Pending));
+    assert_eq!(f.retired(),Ok(Retirement::Full));
     f.engine.flights[0].job.resources.compute[2].its.set(8,130);
     assert_eq!(f.retired(),Ok(Retirement::Full));
 }
@@ -411,7 +416,7 @@ fn pair1_render(f:&mut Firmware,n:u64){
     let mut f=firmware(false,22);
     f.engine.flights[0].recovery_suspect=true;
     f.engine.flights[0].recovery_started_ns=10_000_000;
-    f.engine.flights[0].job.resources.compute[0].its.set(8,0);
+    f.engine.flights[0].job.resources.compute[0].descriptor.set(manager::COMPLETED,21);
     CLOCK.with(|c| c.set(100_000_000));
     assert_eq!(f.retired(),Ok(Retirement::Pending));
     assert!(!f.engine.flights[0].doomed);
@@ -668,10 +673,13 @@ fn pair1_render(f:&mut Firmware,n:u64){
     assert_eq!(c.retired(),Ok(Retirement::Full));
     assert_eq!(c.engine.retired_ticks,[300,300,0,0]);
 
+    // A compute end of 0 or before start is no interval: timing only, the flight still retires.
     c.engine.flights[0].job.resources.compute[0].its.set(8,0);
-    assert_eq!(c.retired(),Ok(Retirement::Pending));
+    assert_eq!(c.retired(),Ok(Retirement::Full));
+    assert_eq!(c.engine.retired_ticks,[0;4]);
     c.engine.flights[0].job.resources.compute[0].its.set(8,299);
-    assert_eq!(c.retired(),Ok(Retirement::Pending));
+    assert_eq!(c.retired(),Ok(Retirement::Full));
+    assert_eq!(c.engine.retired_ticks,[0;4]);
 }
 #[test]fn cross_vm_render_hang_recovery_isolates_innocent_client_flight(){
     // VM A (slot 0, ASID 1) hangs/aborts on render n=30 while innocent VM B (slot 1, ASID 2)
@@ -749,8 +757,8 @@ fn pair1_render(f:&mut Firmware,n:u64){
     assert_eq!(f.last_chan_passed.get(),Some(true));
 }
 #[test]fn two_pipe_cross_vm_compute_hang_recovery_isolates_innocent_pipe(){
-    // Pipe 0 VM A (ASID 1) hangs/aborts while co-resident Pipe 1 VM B (ASID 2) proves CDM
-    // execution via hardware ITS ticks and retires Full immediately without blame or false abort.
+    // Pipe 0 VM A (ASID 1) hangs/aborts (its manager never completes) while co-resident Pipe 1
+    // VM B (ASID 2) has a complete receipt and retires Full immediately without blame or false abort.
     CLOCK.with(|c|c.set(100_000_000));
     let mut f=firmware(false,40);
     f.engine.flights[0].compute_pipe=0;
@@ -759,7 +767,7 @@ fn pair1_render(f:&mut Firmware,n:u64){
     f.engine.flights[0].doomed=true;
     f.engine.flights[0].recovery_suspect=true;
     f.engine.flights[0].recovery_started_ns=90_000_000;
-    f.engine.flights[0].job.resources.compute[0].its=Object::default();
+    f.engine.flights[0].job.resources.compute[0].descriptor.set(manager::COMPLETED,39);
 
     let mut innocent=firmware(false,41).engine.flights.remove(0);
     innocent.compute_pipe=1;
@@ -978,7 +986,7 @@ mod queue_proof {
 #[test]fn shared_compute_uma_receipts_never_read_the_cached_manager(){
     // The VM-shared manager is an ASC-cached slot record: its COMPLETED word and counter
     // pointer are not host-readable, so production receipts rely on the service stamp, the
-    // queue/channel receipt and the GPU ticks alone.
+    // queue/channel receipt alone; the GPU ticks (ASC-cached on 26B123) are timing only.
     let mk_uma=|ctr:u64,comp:u64|{
         let mut counter=Object::default();
         counter.set(0,ctr);
@@ -1007,7 +1015,7 @@ mod queue_proof {
     f.engine.flights[0].job.resources.compute_uma.as_mut().unwrap().descriptor.set(manager::COUNTER,0x9999);
     assert_eq!(f.retired_at(0),Ok(Retirement::Full));
     assert_eq!(reads(&f,0),0,"no CPU read of the cached manager or its counter");
-    // Missing service stamp, queue/channel receipt or valid ticks keep it Pending.
+    // Missing service stamp or queue/channel receipt keeps it Pending; ticks never do.
     let target=f.engine.flights[0].target;
     f.graph.compute[0].user_stamp.set(0,u64::from(target.wrapping_sub(0x100)));
     assert_eq!(f.retired_at(0),Ok(Retirement::Pending));
@@ -1016,16 +1024,18 @@ mod queue_proof {
     assert_eq!(f.retired_at(0),Ok(Retirement::Pending));
     f.queue_passed=true;
     f.engine.flights[0].job.resources.compute[0].its.set(0,0);
-    assert_eq!(f.retired_at(0),Ok(Retirement::Pending));
+    assert_eq!(f.retired_at(0),Ok(Retirement::Full),"unwritten ticks");
+    assert_eq!(f.engine.retired_ticks,[0;4]);
     f.engine.flights[0].job.resources.compute[0].its.set(0,102);
-    assert_eq!(f.retired_at(0),Ok(Retirement::Pending),"end before start");
+    assert_eq!(f.retired_at(0),Ok(Retirement::Full),"end before start");
+    assert_eq!(f.engine.retired_ticks,[0;4]);
     f.engine.flights[0].job.resources.compute[0].its.set(0,100);
     assert_eq!(f.retired_at(0),Ok(Retirement::Full));
     assert_eq!(reads(&f,0),0);
 }
 
 '''.replace('__LOGIC__', str(backend/'recovery/logic.rs'))
-for token, path, name in [('__STAMP_SEED__','encode.rs','stamp_seed'),('__STAMP__','encode.rs','stamp'),('__RETIRED__','poll.rs','retired'),('__RETIRED_AT__','poll.rs','retired_at'),('__RETIRED_FLIGHT__','poll.rs','retired_flight'),('__RETIRED_FLIGHT_CLASSES__','poll.rs','retired_flight_classes'),('__RETIRED_SNAPSHOT__','poll.rs','retired_snapshot'),('__RETIRED_SNAPSHOT_AT__','poll.rs','retired_snapshot_at'),('__QUEUE_RING_RECEIPT__','poll.rs','queue_ring_receipt'),('__QUEUE_RING_PASSED__','poll.rs','queue_ring_passed'),('__CHANNEL_RECEIPT__','poll.rs','channel_receipt'),('__LATCH_COMPUTE_CHANNEL_RECEIPTS__','poll.rs','latch_compute_channel_receipts'),('__QUEUE_RECEIPT__','poll.rs','queue_receipt'),('__GRAPH_FW__','graph.rs','graph_fw'),('__QINFO_CACHED__','graph.rs','qinfo_cached')]:
+for token, path, name in [('__STAMP_SEED__','encode.rs','stamp_seed'),('__STAMP__','encode.rs','stamp'),('__RETIRED__','poll.rs','retired'),('__RETIRED_AT__','poll.rs','retired_at'),('__RETIRED_FLIGHT__','poll.rs','retired_flight'),('__RETIRED_FLIGHT_CLASSES__','poll.rs','retired_flight_classes'),('__RETIRED_SNAPSHOT__','poll.rs','retired_snapshot'),('__RETIRED_SNAPSHOT_AT__','poll.rs','retired_snapshot_at'),('__COMPUTE_INTERVAL__','poll.rs','compute_interval'),('__QUEUE_RING_RECEIPT__','poll.rs','queue_ring_receipt'),('__QUEUE_RING_PASSED__','poll.rs','queue_ring_passed'),('__CHANNEL_RECEIPT__','poll.rs','channel_receipt'),('__LATCH_COMPUTE_CHANNEL_RECEIPTS__','poll.rs','latch_compute_channel_receipts'),('__QUEUE_RECEIPT__','poll.rs','queue_receipt'),('__GRAPH_FW__','graph.rs','graph_fw'),('__QINFO_CACHED__','graph.rs','qinfo_cached')]:
     body = function((backend/path).read_text(),name)
     if token in ('__RETIRED_FLIGHT__', '__RETIRED_FLIGHT_CLASSES__', '__RETIRED_SNAPSHOT_AT__'):
         body = body.replace('super::hw::', 'hw::')
