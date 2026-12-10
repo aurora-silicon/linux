@@ -128,6 +128,8 @@ kernel::of_device_table!(
         (of::DeviceId::new(c"apple,agx-t6030"), 0x6030u32),
         (of::DeviceId::new(c"apple,agx-t8132"), 0x8132u32),
         (of::DeviceId::new(c"apple,agx-t8140"), 0x8140u32),
+        /* The M5 (T8142): the J813, J815 and J704 (stock driver.rs:213-216, hw/t8142.rs). */
+        (of::DeviceId::new(c"apple,agx-t8142"), 0x8142u32),
         /* Every T6050 GPU node lists one of these (an M5 Max's starts with
          * "apple,agx-g17c"); the ID registers select the board (stock driver.rs:218-224). */
         (of::DeviceId::new(c"apple,agx-t6050"), 0x6050u32),
@@ -153,7 +155,24 @@ impl platform::Driver for AuroraPlatformDriver {
         let res: Result<Self::Data<'bound>> = (|| {
             let chip_id = *id_info.ok_or(ENODEV)?;
             let mut spec = chip::lookup_by_id(chip_id).ok_or(ENODEV)?;
+            if chip_id == 0x8142 {
+                spec = chip::select_t8142().ok_or(ENODEV)?;
+            }
             let dev = pdev.as_ref();
+            /* The common interface has a 26A428 build (macOS 27.0) and a 26B123 one (27.2), and no
+             * later one: stock identifies the J813's firmware as one of those two and refuses any
+             * other (hw/t8142.rs:89-101, 138-196). */
+            if spec.m5.is_some_and(|board| board.common26)
+                && crate::abi::select_profile(spec, dev.as_raw()).abi_id
+                    == crate::abi::FwAbiId::V27_3
+            {
+                dev_err!(
+                    dev,
+                    "Aurora GPU: no {} InitData for a GPU firmware past macOS 27.2\n",
+                    spec.name
+                );
+                return Err(ENODEV);
+            }
             let raw_dev = dev.as_raw();
             // SAFETY: `pdev` embeds `struct device` at `bindings::platform_device::dev`.
             let raw_pdev =
@@ -227,8 +246,10 @@ impl platform::Driver for AuroraPlatformDriver {
                         ENODEV
                     },
                 )?;
-                chip::select_m5_board(spec);
             }
+            /* The queue code's pool geometry and operand layout follow the probed board (stock
+             * `pool::select_render_pool`, g17/mod.rs:2330). */
+            chip::select_m5_board(spec);
             if let Some(board) = spec.m5 {
                 dev_info!(
                     dev,

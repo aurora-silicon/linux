@@ -1681,6 +1681,22 @@ pub(crate) static CHIPS: [ChipSpec; 8] = [
     ),
 ];
 
+/// The T8142 spec of this Mac: the J704's on a machine whose root node is compatible with
+/// `apple,j704`, the J813's (which the J815 also runs) otherwise (stock `hw::t8142::config`,
+/// hw/t8142.rs:129-135).
+pub(crate) fn select_t8142() -> Option<&'static ChipSpec> {
+    let j704 = kernel::of::root()
+        .and_then(|root| {
+            root.get_property::<kernel::prelude::KVec<u8>>(c"compatible")
+                .ok()
+        })
+        .is_some_and(|list| list.split(|b| *b == 0).any(|s| s == b"apple,j704"));
+    let board = if j704 { &M5_J704 } else { &M5_J813 };
+    CHIPS
+        .iter()
+        .find(|c| c.m5.is_some_and(|b| core::ptr::eq(b, board)))
+}
+
 /// The first spec with `chip_id`: for 0x6050 the M5 Pro's, which [`select_t6050`] refines.
 pub(crate) fn lookup_by_id(chip_id: u32) -> Option<&'static ChipSpec> {
     CHIPS.iter().find(|c| c.chip_id == chip_id)
