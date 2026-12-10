@@ -2,11 +2,15 @@
 /* Fake PM, MMIO and vb2 boundary for unmodified production function bodies. */
 #include <stddef.h>
 #define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
+#ifndef READ_ONCE
 #define READ_ONCE(x) (x)
+#endif
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define dev_err_ratelimited(...) test_log(__VA_ARGS__)
+#define dev_warn_ratelimited(...) test_log(__VA_ARGS__)
 #define lockdep_assert_held(p) assert((p)->held)
 #define MEMREMAP_WC 0
+#define MEMREMAP_WB 1
 #define __iomem
 /* Host memory is coherent; the production write barrier is simulated. */
 #define wmb() ((void)0)
@@ -75,6 +79,7 @@ struct ave_ctx {
 
 struct ave_dev {
 	struct device *dev;
+	struct iommu_domain *domain;
 	struct apple_ave_dma_faults *dma_faults;
 	struct mutex hw_lock;
 	enum ave_fw_state fw_state;
@@ -89,6 +94,7 @@ struct ave_dev {
 	const struct ave_fw_layout *layout;
 	u32 data_crc;
 	struct ave_fw_segment text, data;
+	struct ave_buf ipc, boot_cfg;
 	u64 data_alias;
 	void *dapf;
 	phys_addr_t dapf_phys;
@@ -105,7 +111,35 @@ struct ave_dev {
 	bool mctf_pool_crc_valid;
 	bool witness_unusable;
 	u32 mctf_pool_changed;
+	unsigned int n_darts;
+	bool dart_map_err;
+	void *dart_regs[4];
+	u32 dart_sid[4];
+	u32 dart_sid_mask[4];
+	struct ave_reply expected[AVE_OP_COUNT];
+	struct ave_complete_pending complete_pending;
+	u8 want[AVE_OP_COUNT];
+	int reply_err;
+	struct ave_reply last_reply;
+	u8 msg[256];
+	u32 msg_len;
 };
+
+#include <stdarg.h>
+static inline int scnprintf(char *buf, size_t size, const char *fmt, ...)
+{
+	va_list ap;
+	int n;
+
+	if (!size)
+		return 0;
+	va_start(ap, fmt);
+	n = vsnprintf(buf, size, fmt, ap);
+	va_end(ap);
+	if (n < 0)
+		return 0;
+	return (size_t)n >= size ? (int)(size - 1) : n;
+}
 
 /* ave_session_attach(): the firmware is running; Open is answered. */
 int ave_cmd_start(struct ave_ctx *ctx);
@@ -131,10 +165,12 @@ static int ave_mctf_cmd_start(struct ave_ctx *ctx)
 static void *test_ctrl_addr;
 static void ave_ipc_dump(struct ave_dev *ave, const char *why) {}
 static void ave_fw_dump_log(struct ave_dev *ave) {}
-static int halt_result, close_result;
+static int halt_result, close_result, complete_result, settle_result;
 static unsigned int halts, closes, freed, suspends, resumes, schedules, barriers;
+static unsigned int completes, settles;
 static unsigned int polls, sleep_ms;
 static bool map_fail, ctrl_sticky, stopped_for_sleep;
+static const u64 *(*test_dart_map_tbl)(phys_addr_t phys);
 static int poll_result;
 typedef unsigned long ktime_t;
 static ktime_t ticks;
@@ -193,12 +229,17 @@ static void writeq(u64 v, void *p)
 
 static void *memremap(phys_addr_t p, size_t size, unsigned int mode)
 {
-	return map_fail ? NULL : (void *)p;
+	if (map_fail)
+		return NULL;
+	if (mode == MEMREMAP_WB && test_dart_map_tbl)
+		return (void *)test_dart_map_tbl(p);
+	return (void *)p;
 }
 
 static void memunmap(void *p)
 {
-	barriers++;
+	if (!test_dart_map_tbl)
+		barriers++;
 }
 
 static bool mod_delayed_work(void *wq, struct delayed_work *work, unsigned long delay)
@@ -239,7 +280,8 @@ static int ave_cmd_close(struct ave_ctx *ctx)
 
 static int ave_cmd_complete(struct ave_ctx *ctx, unsigned int n)
 {
-	return 0;
+	completes += n;
+	return complete_result;
 }
 
 static int ave_cmd_flush(struct ave_ctx *ctx)
@@ -249,7 +291,8 @@ static int ave_cmd_flush(struct ave_ctx *ctx)
 
 static int ave_ipc_settle(struct ave_dev *ave, unsigned int ms)
 {
-	return 0;
+	settles++;
+	return settle_result;
 }
 
 static int ave_ipc_poll_once(struct ave_dev *ave)
@@ -363,6 +406,7 @@ static void v4l2_m2m_buf_queue(struct v4l2_m2m_ctx *ctx, struct vb2_v4l2_buffer 
 /* Forward declarations between the extracted, otherwise unchanged callbacks. */
 void ave_fw_mark_broken(struct ave_dev *ave, int err, const char *what);
 void ave_sess_reap(struct ave_dev *ave);
+void ave_sess_reply(struct ave_dev *ave, const struct ave_reply *reply);
 static void ave_reset_drain(struct ave_ctx *ctx);
 int ave_ipc_pump(struct ave_dev *ave, unsigned int wait_ms,
 		 bool (*cond)(struct ave_dev *, void *), void *arg);
@@ -378,4 +422,10 @@ static int ave_fw_crc(const struct ave_fw_segment *segment, u32 *crc, void *copy
 static void ave_fw_release_boot(struct ave_dev *ave)
 {
  assert(!"6070 boot teardown reached a 9003 recovery fixture");
+}
+
+static phys_addr_t (*test_iova_to_phys)(struct iommu_domain *dom, dma_addr_t iova);
+static phys_addr_t iommu_iova_to_phys(struct iommu_domain *dom, dma_addr_t iova)
+{
+	return test_iova_to_phys ? test_iova_to_phys(dom, iova) : 0;
 }

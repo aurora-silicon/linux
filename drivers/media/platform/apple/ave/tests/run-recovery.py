@@ -45,6 +45,8 @@ def main():
     header = (src / 'ave.h').read_text()
     code = (here / 'shim.h').read_text()
     code += '\ntypedef uintptr_t phys_addr_t;\n'
+    code += '#define PHYS_ADDR_MAX (~(phys_addr_t)0)\n'
+    code += '#define READ_ONCE(x) (x)\n'
     code += '#define HZ 1000\n#define time_before(a, b) ((long)((a) - (b)) < 0)\n'
     code += source((src / 'ave-recovery.h').read_text())
     for name in ('AVE_MAX_SLOTS', 'AVE_MAX_REFS', 'AVE_TILE_BUFS',
@@ -68,17 +70,20 @@ def main():
     code += source((src / 'ave-vb2.c').read_text())
     code += (here / 'command-boundary.h').read_text()
     groups = {
+        'ave-abi.c': ('ave_reply_9003',),
         'ave-fw.c': ('ave_fw_vcbar', 'ave_fw_code_base', 'ave_fw_lost', 'ave_fw_mark_broken', 'ave_fw_halt', 'ave_fw_stop_hung', 'ave_fw_shutdown',
                      'ave_fw_runtime_suspend', 'ave_fw_prepare_restart', 'ave_fw_restore_data',
                      'ave_fw_range_valid', 'ave_fw_needs_data_alias', 'ave_dapf_admits', 'ave_fw_read_dapf',
-                     'ave_fw_filter_admits', 'ave_fw_filter_gap', 'ave_fw_check_filter'),
-        'ave-sess.c': ('ave_mctf_pool_crc', 'ave_mctf_pool_check', 'ave_mctf_pool_return', 'ave_sess_domain_unsafe', 'ave_sess_free_bufs', 'ave_sess_destroy', 'ave_sess_reap'),
+                     'ave_fw_filter_admits', 'ave_fw_filter_gap', 'ave_fw_check_filter',
+                     'ave_dart_read_own', 'ave_dart_map_table', 'ave_dart_unmap_table',
+                     'ave_dart_check_buf', 'ave_dart_audit'),
+        'ave-sess.c': ('ave_sess_reply', 'ave_mctf_pool_crc', 'ave_mctf_pool_check', 'ave_mctf_pool_return', 'ave_sess_domain_unsafe', 'ave_sess_free_bufs', 'ave_sess_destroy', 'ave_sess_reap'),
         'ave-v4l2.c': ('ave_return_bufs', 'ave_buf_queue', 'ave_session_index',
                        'ave_session_count', 'ave_session_close', 'ave_session_attach',
                        'ave_session_free',
                        'ave_session_end', 'ave_stop_streaming',
                        'ave_reset_drain', 'ave_job_ready', 'ave_job_fail', 'ave_poll_work'),
-        'ave-ipc.c': ('ave_ipc_pump',),
+        'ave-ipc.c': ('ave_ipc_dispatch', 'ave_ipc_pump'),
         'ave-cmd.c': ('ave_cmd_start', 'ave_cmd_process'),
         'ave-drv.c': ('ave_runtime_resume', 'ave_runtime_suspend', 'ave_suspend', 'ave_resume', 'ave_inject_wedge'),
     }
