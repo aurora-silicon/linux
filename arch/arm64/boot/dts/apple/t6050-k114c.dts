@@ -160,3 +160,61 @@
 };
 
 #include "t6050-max-pmp-tunables.dtsi"
+
+/*
+ * Restore static USB-C / Thunderbolt DP tunnel route on dcpext0 <-> hpm2 (ATC2,
+ * right port) for the Dec 4 m1n1 boot.bin, which does not dynamically populate
+ * empty typec-routes from the ADT. Undoes the t6050-atc3-hdmi.dtsi HDMI override
+ * on dcpext0 and wires typec0 + typec0-dpin0..3 to atc2_xbar.
+ */
+&dcpext0 {
+	/delete-property/ hdmi-hpd-gpios;
+	/delete-property/ hdmi-pwren-gpios;
+	/delete-property/ dp2hdmi-pwren-gpios;
+	/delete-property/ mux-index;
+	/delete-property/ apple,dptx-phy;
+	apple,connector-type = "USB-C";
+	apple,dptx-die = <0>;
+	apple,typec-dptx-phys = <2>;
+	apple,typec-mux-indices = <0>;
+	phys = <&atc2_phy 6>;
+	phy-names = "typec0";
+	mux-controls = <&atc2_xbar 0>, <&atc2_xbar 1>, <&atc2_xbar 2>,
+		       <&atc2_xbar 3>, <&atc2_xbar 4>;
+	mux-control-names = "typec0", "typec0-dpin0", "typec0-dpin1",
+			    "typec0-dpin2", "typec0-dpin3";
+
+	typec-routes {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		route@0 {
+			reg = <0>;
+			mode-switch;
+
+			port {
+				dcpext0_typec: endpoint {
+					remote-endpoint = <&hpm2_dp>;
+				};
+			};
+		};
+	};
+};
+
+&hpm2 {
+	connector {
+		ports {
+			port@2 {
+				reg = <2>;
+
+				hpm2_dp: endpoint {
+					remote-endpoint = <&dcpext0_typec>;
+				};
+			};
+		};
+	};
+};
+
+&atc2_xbar {
+	status = "okay";
+};
