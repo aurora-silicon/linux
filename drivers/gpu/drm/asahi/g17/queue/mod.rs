@@ -164,6 +164,8 @@ struct Pending {
     order: Order,
     destinations: Option<Destinations>,
     footprint: Option<Arc<super::hazard::Footprint>>,
+    /// A compute command's claim, taken before its SUBMIT provisions its backing.
+    claim: Option<super::context::ComputeClaim>,
 }
 
 /// Up to [`MAX_COMMANDS_PER_SUBMISSION`] commands. Keeping each entry behind
@@ -289,7 +291,7 @@ impl<B: Backend> Queue<B> {
         let engine = Engine::of(command);
         let index = engine.index();
         let other = 1 - index;
-        if let Validated::Render { ray_query, .. } = command {
+        let render_claim = if let Validated::Render { ray_query, .. } = command {
             let pages = ray_query
                 .as_deref()
                 .map_or([0, 0], |stages| stages.map(|stage| stage.scratch.pages()));
@@ -297,16 +299,22 @@ impl<B: Backend> Queue<B> {
             if blocks > self.context.render_blocks() {
                 return Err(EINVAL);
             }
-        }
+            // The submission already re-armed the pool before queueing any command;
+            // each packet holds its own claim until dropped.
+            self.backend.claim_render()
+        } else {
+            None
+        };
         let query_access = match command {
             Validated::Compute { query_access, .. } => *query_access,
             Validated::Render { .. } => true,
         };
         self.prune_frontier(index);
         self.prune_frontier(other);
-        if engine == Engine::Compute {
-            let command = entry.command.as_ref().ok_or(EIO)?;
-            self.ensure_compute(command)?;
+        // Taken, and the backing provisioned, before the first command was queued (`submit`).
+        let claim = entry.claim.take();
+        if (engine == Engine::Compute) != claim.is_some() {
+            return Err(EIO);
         }
         // Only convert inputs when no independent host-prefix wait could keep
         // the retained source bookkeeping queued behind an external signal.
@@ -576,6 +584,8 @@ impl<B: Backend> Queue<B> {
             checked_inputs,
             command_inputs,
             producers,
+            claim,
+            render_claim,
             charge,
         )?;
         if !early && has_ordering_host_waits && no_external_waits {
@@ -685,6 +695,7 @@ impl<B: Backend> Queue<B> {
                     order,
                     destinations: Some(destinations),
                     footprint,
+                    claim: None,
                 },
                 GFP_KERNEL_ACCOUNT,
             )?;
@@ -819,6 +830,24 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
             for (publishers, room) in self.publishers.iter_mut().zip(room) {
                 publishers.reserve(room)?;
             }
+            // Re-arm a vacated render pool before any command of the submission is queued:
+            // a cgroup limit or exhausted lower VA refuses SUBMIT, not publication. The claim
+            // stays held until every render command is queued with its own.
+            let _armed = if room[Engine::Render.index()] != 0 {
+                self.backend.provision_render()?
+            } else {
+                None
+            };
+            // Every compute command's backing is provisioned before any command is queued, each
+            // under its claim, so nothing given back for it is freed before the command is
+            // dropped. Provisioning can wait interruptibly and be refused (ENOMEM, ENOSPC): with
+            // nothing queued yet, the outputs stay untouched and the ioctl can be called again.
+            for entry in pending.iter_mut() {
+                if let Some(command @ Validated::Compute { .. }) = &entry.command {
+                    entry.claim = Some(super::context::ComputeClaim::new(&self.context));
+                    self.ensure_compute(command)?;
+                }
+            }
             let mut guards = guards.drain_all();
             let mut work_states = KVec::new();
             // Another queue's compute command may wait for this submission's output fence in
@@ -945,9 +974,10 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
             aggregate.mark_source_enqueued();
             Ok(())
         })();
-        // Queued commands need their outputs to carry the submission's fence. A refusal before
-        // the first one was queued leaves them untouched.
-        if !super::fence::untouched_refusal(enqueued != 0, &result) {
+        // Queued commands need their outputs to carry the submission's fence. A refusal, or a
+        // restart (a compute command's provisioning waits interruptibly), before the first one was
+        // queued leaves them untouched.
+        if !super::fence::untouched(enqueued != 0, &result) {
             outputs.install();
             if outputs.published() {
                 let output_fence = outputs.output_fence();
@@ -976,7 +1006,7 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
         }
         let result = super::fence::submit_result(outputs.published(), result);
         outputs.set_result(result);
-        let output_fence = if super::fence::untouched_refusal(outputs.published(), &result) {
+        let output_fence = if super::fence::untouched(outputs.published(), &result) {
             None
         } else {
             outputs.output_fence()

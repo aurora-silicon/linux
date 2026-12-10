@@ -1756,11 +1756,20 @@ static bool t6030_slc_set(bool enable)
 	return ok;
 }
 
+/*
+ * The wake turns back on only an SLC that was on here: apple-mcc, which owns it, has already
+ * written it back and turned it off before a deep sleep, and turns it back on after.
+ */
 static int t6030_slc_off(void)
 {
+	unsigned int p;
+
 	if (!t6030.slc_multicast[0] || !t6030.slc_multicast[1])
 		return -ENODEV;
-	t6030.slc_disabled = true;
+	t6030.slc_disabled = false;
+	for (p = 0; p < T6030_SLC_PLANES; p++)
+		if (readl(t6030_slc_plane(p) + T6030_SLC_PLANE_STATUS))
+			t6030.slc_disabled = true;
 	return t6030_slc_set(false) ? 0 : -ETIMEDOUT;
 }
 
