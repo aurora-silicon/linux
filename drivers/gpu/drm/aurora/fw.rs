@@ -6039,6 +6039,10 @@ impl Firmware {
             ]
         };
         let is_m5 = self.spec.is_m5_family();
+        /* A HAL300 GPU, the T8152 included, releases with 0x13, as the J813 does (stock
+         * `scheduler_release`, g17/initdata.rs:709-716; g17/fw/m5/queue.rs:213). Stock g18
+         * declares 0x14 for the T8152 (g18/fw/initdata.rs:378) but never sends a release: its
+         * encoder, :742-759, is called only by a test, :5854. */
         let opcode = if is_m5 {
             abi::DEVCTL_M5_SCHED_RELEASE
         } else {
