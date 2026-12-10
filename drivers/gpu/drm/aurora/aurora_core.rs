@@ -211,21 +211,25 @@ mod tests {
             core_uv: core,
             sram_uv: sram,
             cells,
-            sram_cells: &sram_cells[..cells.len()],
+            sram_cells: &*ok!(sram_cells.get(..cells.len())),
         };
-        let aux = aux.map(|(hz, core, floor)| {
-            let n = hz.len();
-            (
-                chip::LoaderOpps {
-                    hz,
-                    core_uv: core,
-                    sram_uv: &aux_zero[..n],
-                    cells: &aux_cells[..n],
-                    sram_cells: &[0; 14][..n],
-                },
-                floor,
-            )
-        });
+        static NO_SRAM_CELLS: [u32; 14] = [0; 14];
+        let aux = match aux {
+            Some((hz, core, floor)) => {
+                let n = hz.len();
+                Some((
+                    chip::LoaderOpps {
+                        hz,
+                        core_uv: core,
+                        sram_uv: &*ok!(aux_zero.get(..n)),
+                        cells: &*ok!(aux_cells.get(..n)),
+                        sram_cells: &*ok!(NO_SRAM_CELLS.get(..n)),
+                    },
+                    floor,
+                ))
+            }
+            None => None,
+        };
         Some(chip::M5PerfRows::with_loader_voltages(
             board,
             board.perf_states?,
@@ -252,15 +256,16 @@ mod tests {
         /* A filled table: this part's voltages, here 5 mV above the board's on table 2, and its
          * CS/AFR states, 10 mV above the board's at state 12. */
         for (i, st) in table.iter().enumerate() {
-            hz[i] = u64::from(st.0) * 1_000_000;
+            *ok!(hz.get_mut(i)) = u64::from(st.0) * 1_000_000;
             for t in 0..4 {
-                core[i][t] = st.1[t] * 1000 + if t == 2 { 5000 } else { 0 };
-                sram[i][t] = st.2[t] * 1000;
+                *ok!((*ok!(core.get_mut(i))).get_mut(t)) =
+                    *ok!(st.1.get(t)) * 1000 + if t == 2 { 5000 } else { 0 };
+                *ok!((*ok!(sram.get_mut(i))).get_mut(t)) = *ok!(st.2.get(t)) * 1000;
             }
         }
         for (i, st) in aux_table.iter().enumerate() {
-            aux_hz[i] = u64::from(st.0) * 1_000_000;
-            aux_core[i][0] = st.1[0] * 1000 + if i == 12 { 10_000 } else { 0 };
+            *ok!(aux_hz.get_mut(i)) = u64::from(st.0) * 1_000_000;
+            (*ok!(aux_core.get_mut(i)))[0] = st.1[0] * 1000 + if i == 12 { 10_000 } else { 0 };
         }
         let r = ok!(m5_max_rows(
             &hz,
@@ -353,17 +358,17 @@ mod tests {
         let mut aux_hz = [0u64; 14];
         let mut aux_core = [[0u32; chip::M5_PERF_TABLES]; 14];
         for (i, st) in table.iter().enumerate() {
-            hz[i] = u64::from(st.0) * 1_000_000;
+            *ok!(hz.get_mut(i)) = u64::from(st.0) * 1_000_000;
             for t in 0..board.perf_tables {
-                core[i][t] = st.1[t] * 1000;
-                sram[i][t] = st.2[t] * 1000;
+                *ok!((*ok!(core.get_mut(i))).get_mut(t)) = *ok!(st.1.get(t)) * 1000;
+                *ok!((*ok!(sram.get_mut(i))).get_mut(t)) = *ok!(st.2.get(t)) * 1000;
             }
         }
         /* The second die's lane 10 mV above the board's at state 11. */
         for (i, st) in aux_table.iter().enumerate() {
-            aux_hz[i] = u64::from(st.0) * 1_000_000;
-            aux_core[i][0] = st.1[0] * 1000;
-            aux_core[i][1] = st.1[1] * 1000 + if i == 11 { 10_000 } else { 0 };
+            *ok!(aux_hz.get_mut(i)) = u64::from(st.0) * 1_000_000;
+            (*ok!(aux_core.get_mut(i)))[0] = st.1[0] * 1000;
+            (*ok!(aux_core.get_mut(i)))[1] = st.1[1] * 1000 + if i == 11 { 10_000 } else { 0 };
         }
         let aux = Some((&aux_hz[..], &aux_core[..], 775_000));
         let r = ok!(m5_board_rows(board, 2, &hz, &core, &sram, &cells, aux));
@@ -443,7 +448,7 @@ mod tests {
         /* Write wrapped across end of 256-byte ring starting at offset 240 */
         let total = hdr.size_bytes as usize;
         for i in 0..total {
-            buf[(240 + i) & 255] = pkt[i];
+            *ok!(buf.get_mut((240 + i) & 255)) = *ok!(pkt.get(i));
         }
         let mut cons = 240u32;
         let mut pkt_buf = [0u8; 256];
@@ -482,8 +487,24 @@ mod tests {
             ..Default::default()
         };
         cmd::encode_classic_compute(&mut buf, None, &p);
-        assert_eq!(u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]), 3);
-        assert_eq!(u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]), 5);
+        assert_eq!(
+            u32::from_le_bytes([
+                *ok!(buf.first()),
+                *ok!(buf.get(1)),
+                *ok!(buf.get(2)),
+                *ok!(buf.get(3))
+            ]),
+            3
+        );
+        assert_eq!(
+            u32::from_le_bytes([
+                *ok!(buf.get(12)),
+                *ok!(buf.get(13)),
+                *ok!(buf.get(14)),
+                *ok!(buf.get(15))
+            ]),
+            5
+        );
     }
 
     #[test]
@@ -561,7 +582,7 @@ mod tests {
         assert_eq!(pt.unmap_range(va, size), 4);
         let freed = pt.take_freed_pt();
         assert_eq!(freed.len(), 2);
-        let kept: [u64; 2] = [freed[0].1, freed[1].1];
+        let kept: [u64; 2] = [ok!(freed.first()).1, ok!(freed.get(1)).1];
         assert!(pt.keep_spare(freed).is_empty());
         assert_eq!(pt.pt_pages, tables - 2);
         ok!(pt.prepare(va, size));
@@ -645,14 +666,14 @@ mod tests {
             let len = 1 + rand((PAGES as u64 - first).min(24));
             let (va, size) = (first * PG, len * PG);
             let removable = maps.count_overlapping(va, size);
-            let covered = (first..first + len).any(|p| model[p as usize].is_some());
+            let covered = (first..first + len).any(|p| (*ok!(model.get(p as usize))).is_some());
             let overlaps = removable != 0;
             assert_eq!(overlaps, covered);
             ok!(dead.reserve(removable + 2, GFP_KERNEL));
             ok!(maps.reserve(2, GFP_KERNEL));
             assert_eq!(maps.clear(va, size, &mut dead), covered);
             for p in first..first + len {
-                model[p as usize] = None;
+                *ok!(model.get_mut(p as usize)) = None;
             }
             if rand(3) != 0 {
                 let bo_offset = rand(64) * PG;
@@ -667,7 +688,7 @@ mod tests {
                     },
                 );
                 for p in first..first + len {
-                    model[p as usize] = Some((id, bo_offset + (p - first) * PG));
+                    *ok!(model.get_mut(p as usize)) = Some((id, bo_offset + (p - first) * PG));
                 }
             }
             maps.trim();
@@ -719,17 +740,17 @@ mod tests {
          * only VMs with a queue hold one. */
         for _ in 0..20_000 {
             let i = rand(VMS as u64) as usize;
-            if (queues[i] == 0 || rand(2) == 0) && total < chip::MAX_QUEUE_POOL {
-                let got = vms[i].attach(|| take(&mut free));
+            if (*ok!(queues.get(i)) == 0 || rand(2) == 0) && total < chip::MAX_QUEUE_POOL {
+                let got = (*ok!(vms.get_mut(i))).attach(|| take(&mut free));
                 assert!(got.is_ok());
-                queues[i] += 1;
+                *ok!(queues.get_mut(i)) += 1;
                 total += 1;
-            } else if queues[i] > 0 {
-                vms[i].detach(false, |a| {
+            } else if *ok!(queues.get(i)) > 0 {
+                (*ok!(vms.get_mut(i))).detach(false, |a| {
                     free |= 1u64 << a;
                     true
                 });
-                queues[i] -= 1;
+                *ok!(queues.get_mut(i)) -= 1;
                 total -= 1;
             }
             let mut held = 0u64;
@@ -746,12 +767,12 @@ mod tests {
             assert_eq!(held | free, ALL);
         }
         for i in 0..VMS {
-            while queues[i] > 0 {
-                vms[i].detach(false, |a| {
+            while *ok!(queues.get(i)) > 0 {
+                (*ok!(vms.get_mut(i))).detach(false, |a| {
                     free |= 1u64 << a;
                     true
                 });
-                queues[i] -= 1;
+                *ok!(queues.get_mut(i)) -= 1;
             }
         }
         assert_eq!(free, ALL);
@@ -769,20 +790,23 @@ mod tests {
         }
         assert_eq!(free, ALL);
         /* A failed bind changes nothing. */
-        assert_eq!(vms[0].attach(|| Err(ENOSPC)).err(), Some(ENOSPC));
-        assert_eq!(vms[0].asid(), 0);
-        assert_eq!(vms[0].detach(false, |_| true), None);
-        /* A quarantine pins the ASID past the last queue. */
-        let a = ok!(vms[1].attach(|| take(&mut free)));
-        assert_eq!(vms[1].detach(true, |_| true), None);
-        assert_eq!(vms[1].asid(), a);
-        /* A TTBAT entry that could not be cleared keeps the ASID until a later detach. */
-        assert_eq!(ok!(vms[1].attach(|| take(&mut free))), a);
-        assert_eq!(vms[1].detach(false, |_| false), None);
-        assert_eq!(vms[1].asid(), a);
-        assert_eq!(ok!(vms[1].attach(|| take(&mut free))), a);
         assert_eq!(
-            vms[1].detach(false, |x| {
+            (*ok!(vms.first_mut())).attach(|| Err(ENOSPC)).err(),
+            Some(ENOSPC)
+        );
+        assert_eq!((*ok!(vms.first())).asid(), 0);
+        assert_eq!((*ok!(vms.first_mut())).detach(false, |_| true), None);
+        /* A quarantine pins the ASID past the last queue. */
+        let a = ok!((*ok!(vms.get_mut(1))).attach(|| take(&mut free)));
+        assert_eq!((*ok!(vms.get_mut(1))).detach(true, |_| true), None);
+        assert_eq!((*ok!(vms.get(1))).asid(), a);
+        /* A TTBAT entry that could not be cleared keeps the ASID until a later detach. */
+        assert_eq!(ok!((*ok!(vms.get_mut(1))).attach(|| take(&mut free))), a);
+        assert_eq!((*ok!(vms.get_mut(1))).detach(false, |_| false), None);
+        assert_eq!((*ok!(vms.get(1))).asid(), a);
+        assert_eq!(ok!((*ok!(vms.get_mut(1))).attach(|| take(&mut free))), a);
+        assert_eq!(
+            (*ok!(vms.get_mut(1))).detach(false, |x| {
                 free |= 1u64 << x;
                 true
             }),
@@ -834,7 +858,12 @@ mod tests {
                 csz,
             );
         }
-        assert!(ring::decode_packet(&pkt[..hsz + csz], &ring::RenderLimits::KUNIT, None).is_err());
+        assert!(ring::decode_packet(
+            &*ok!(pkt.get(..hsz + csz)),
+            &ring::RenderLimits::KUNIT,
+            None
+        )
+        .is_err());
 
         /* An undefined TLV sub-block type (2 was never implemented) is refused */
         let ssz = core::mem::size_of::<uapi::drm_aurora_sub_hdr>();
@@ -876,7 +905,7 @@ mod tests {
         }
         assert_eq!(
             ring::decode_packet(
-                &pkt[..hsz + csz + ssz + rsz],
+                &*ok!(pkt.get(..hsz + csz + ssz + rsz)),
                 &ring::RenderLimits::KUNIT,
                 None
             )
@@ -1029,12 +1058,38 @@ mod tests {
                 g17d: false,
             };
             cmd::encode_sksm_compute_m5(&mut d, &args);
-            let sub_seq = u64::from_le_bytes([d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11]]);
-            let pred = u32::from_le_bytes([d[0xf20], d[0xf21], d[0xf22], d[0xf23]]);
-            let curr = u64::from_le_bytes([
-                d[0xf68], d[0xf69], d[0xf6a], d[0xf6b], d[0xf6c], d[0xf6d], d[0xf6e], d[0xf6f],
+            let sub_seq = u64::from_le_bytes([
+                *ok!(d.get(4)),
+                *ok!(d.get(5)),
+                *ok!(d.get(6)),
+                *ok!(d.get(7)),
+                *ok!(d.get(8)),
+                *ok!(d.get(9)),
+                *ok!(d.get(10)),
+                *ok!(d.get(11)),
             ]);
-            let ord = u32::from_le_bytes([d[0xf70], d[0xf71], d[0xf72], d[0xf73]]);
+            let pred = u32::from_le_bytes([
+                *ok!(d.get(0xf20)),
+                *ok!(d.get(0xf21)),
+                *ok!(d.get(0xf22)),
+                *ok!(d.get(0xf23)),
+            ]);
+            let curr = u64::from_le_bytes([
+                *ok!(d.get(0xf68)),
+                *ok!(d.get(0xf69)),
+                *ok!(d.get(0xf6a)),
+                *ok!(d.get(0xf6b)),
+                *ok!(d.get(0xf6c)),
+                *ok!(d.get(0xf6d)),
+                *ok!(d.get(0xf6e)),
+                *ok!(d.get(0xf6f)),
+            ]);
+            let ord = u32::from_le_bytes([
+                *ok!(d.get(0xf70)),
+                *ok!(d.get(0xf71)),
+                *ok!(d.get(0xf72)),
+                *ok!(d.get(0xf73)),
+            ]);
             assert_eq!(sub_seq, u64::from(exp_ord));
             assert_eq!(pred, exp_pred);
             assert_eq!(curr, u64::from(exp_curr));
@@ -1076,20 +1131,41 @@ mod tests {
         cmd::encode_sksm_compute_m5(&mut d, &margs);
         /* The plan's resource words land in the main program's first resource writes. */
         let reg_value = |d: &[u8], reg: u32| -> Option<u64> {
-            let n = u32::from_le_bytes([d[0x748], d[0x749], d[0x74a], d[0x74b]]) as usize;
+            let n = u32::from_le_bytes([
+                *ok!(d.get(0x748)),
+                *ok!(d.get(0x749)),
+                *ok!(d.get(0x74a)),
+                *ok!(d.get(0x74b)),
+            ]) as usize;
             (0..n).map(|i| 0x40 + i * 12).find_map(|o| {
-                let r = u32::from_le_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]]);
+                let r = u32::from_le_bytes([
+                    *ok!(d.get(o)),
+                    *ok!(d.get(o + 1)),
+                    *ok!(d.get(o + 2)),
+                    *ok!(d.get(o + 3)),
+                ]);
                 let mut v = [0u8; 8];
-                v.copy_from_slice(&d[o + 4..o + 12]);
+                v.copy_from_slice(&*ok!(d.get(o + 4..o + 12)));
                 (r == reg).then_some(u64::from_le_bytes(v))
             })
         };
         assert_eq!(reg_value(&d, 0x0d4a1), Some(0x94b));
         assert_eq!(reg_value(&d, 0x0a599), Some(0x200_0040_0020));
-        assert_eq!(u16::from_le_bytes([d[0x18], d[0x19]]), 39);
-        assert_eq!(u16::from_le_bytes([d[0x1e], d[0x1f]]), 42);
         assert_eq!(
-            u32::from_le_bytes([d[0x748], d[0x749], d[0x74a], d[0x74b]]),
+            u16::from_le_bytes([*ok!(d.get(0x18)), *ok!(d.get(0x19))]),
+            39
+        );
+        assert_eq!(
+            u16::from_le_bytes([*ok!(d.get(0x1e)), *ok!(d.get(0x1f))]),
+            42
+        );
+        assert_eq!(
+            u32::from_le_bytes([
+                *ok!(d.get(0x748)),
+                *ok!(d.get(0x749)),
+                *ok!(d.get(0x74a)),
+                *ok!(d.get(0x74b))
+            ]),
             42
         );
         /* The M5 Pro's operand state (stock g17/fw/compute.rs:223 `TWO_BY_TEN`), then the M5
@@ -1171,7 +1247,7 @@ mod tests {
         ]);
         assert_ne!(hdr & (1u64 << 63), 0);
         assert_eq!(r0 >> 43, 39);
-        let rd64 = |b: &[u8], o: usize| u64::from_le_bytes(ok!(b[o..o + 8].try_into()));
+        let rd64 = |b: &[u8], o: usize| u64::from_le_bytes(ok!((*ok!(b.get(o..o + 8))).try_into()));
         assert_eq!(rd64(&ke, 0x140), 0);
 
         /* The G17D forms (stock g17/fw/m5/compute.rs:106-178): the qualified tuple (preemption
@@ -1193,8 +1269,14 @@ mod tests {
         assert_eq!(reg_value(&d, 0x1a540), Some(0x0000_0001_0000_0001));
         assert_eq!(reg_value(&d, 0x0a731), Some(0));
         assert_eq!(rd64(&d, 0x004), 0);
-        assert_eq!(u32::from_le_bytes(ok!(d[0xf70..0xf74].try_into())), 5);
-        assert_eq!(u32::from_le_bytes(ok!(d[0xf20..0xf24].try_into())), 1);
+        assert_eq!(
+            u32::from_le_bytes(ok!((*ok!(d.get(0xf70..0xf74))).try_into())),
+            5
+        );
+        assert_eq!(
+            u32::from_le_bytes(ok!((*ok!(d.get(0xf20..0xf24))).try_into())),
+            1
+        );
         cmd::encode_sksm_kick_entry(
             &mut ke,
             32,
@@ -1297,7 +1379,7 @@ mod tests {
             ke[0x180], ke[0x181], ke[0x182], ke[0x183], ke[0x184], ke[0x185], ke[0x186], ke[0x187],
         ]);
         assert_eq!(fs_dep, 0xd);
-        let rd64 = |b: &[u8], o: usize| u64::from_le_bytes(ok!(b[o..o + 8].try_into()));
+        let rd64 = |b: &[u8], o: usize| u64::from_le_bytes(ok!((*ok!(b.get(o..o + 8))).try_into()));
         assert_eq!(rd64(&ke, 0x020) & 0xffff_ffff, 0b11);
 
         /* The G17D forms: the fragment kick names its parent's predecessor after the self-parent,
@@ -1445,11 +1527,16 @@ mod tests {
             /* A task-stage render binds the mesh rendering buffer right after 0x10799: one more
              * register (stock `tiling_with_scratch_into`). */
             let ta_regs = |ta: &[u8]| {
-                let n = u32::from_le_bytes([ta[0x768], ta[0x769], ta[0x76a], ta[0x76b]]) as usize;
+                let n = u32::from_le_bytes([
+                    *ok!(ta.get(0x768)),
+                    *ok!(ta.get(0x769)),
+                    *ok!(ta.get(0x76a)),
+                    *ok!(ta.get(0x76b)),
+                ]) as usize;
                 let mut regs: KVec<(u32, u64)> = KVec::new();
                 for i in 0..n {
                     let off = 0x60 + i * 12;
-                    let reg = u32::from_le_bytes(ok!(ta[off..off + 4].try_into()));
+                    let reg = u32::from_le_bytes(ok!((*ok!(ta.get(off..off + 4))).try_into()));
                     ok!(regs.push((reg, rd64(ta, off + 4)), GFP_KERNEL));
                 }
                 regs
@@ -1467,23 +1554,33 @@ mod tests {
             let bound = ta_regs(&ta);
             assert_eq!(bound.len(), plain.len() + 1);
             let at = ok!(bound.iter().position(|&(r, _)| r == 0x10799));
-            assert_eq!(bound[at + 1], (0x1ca48, storage));
+            assert_eq!(*ok!(bound.get(at + 1)), (0x1ca48, storage));
             cmd::encode_sksm_render_m5(&mut ta, &mut fs, &rargs);
-            let n_ta = u32::from_le_bytes([ta[0x768], ta[0x769], ta[0x76a], ta[0x76b]]) as usize;
+            let n_ta = u32::from_le_bytes([
+                *ok!(ta.get(0x768)),
+                *ok!(ta.get(0x769)),
+                *ok!(ta.get(0x76a)),
+                *ok!(ta.get(0x76b)),
+            ]) as usize;
             let mut seg_ctrl = u64::MAX;
             let mut gtp1 = u64::MAX;
             for i in 0..n_ta {
                 let off = 0x60 + i * 12;
-                let reg = u32::from_le_bytes([ta[off], ta[off + 1], ta[off + 2], ta[off + 3]]);
+                let reg = u32::from_le_bytes([
+                    *ok!(ta.get(off)),
+                    *ok!(ta.get(off + 1)),
+                    *ok!(ta.get(off + 2)),
+                    *ok!(ta.get(off + 3)),
+                ]);
                 let val = u64::from_le_bytes([
-                    ta[off + 4],
-                    ta[off + 5],
-                    ta[off + 6],
-                    ta[off + 7],
-                    ta[off + 8],
-                    ta[off + 9],
-                    ta[off + 10],
-                    ta[off + 11],
+                    *ok!(ta.get(off + 4)),
+                    *ok!(ta.get(off + 5)),
+                    *ok!(ta.get(off + 6)),
+                    *ok!(ta.get(off + 7)),
+                    *ok!(ta.get(off + 8)),
+                    *ok!(ta.get(off + 9)),
+                    *ok!(ta.get(off + 10)),
+                    *ok!(ta.get(off + 11)),
                 ]);
                 if reg == 0x1c890 {
                     seg_ctrl = val;
@@ -1499,21 +1596,31 @@ mod tests {
                 assert_eq!(seg_ctrl, 0x0020_0440);
                 assert_ne!(gtp1, 0);
             }
-            let n_fs = u32::from_le_bytes([fs[0x7a8], fs[0x7a9], fs[0x7aa], fs[0x7ab]]) as usize;
+            let n_fs = u32::from_le_bytes([
+                *ok!(fs.get(0x7a8)),
+                *ok!(fs.get(0x7a9)),
+                *ok!(fs.get(0x7aa)),
+                *ok!(fs.get(0x7ab)),
+            ]) as usize;
             let mut has_160a8 = false;
             let mut first_16068 = 0u64;
             for i in 0..n_fs {
                 let off = 0xa0 + i * 12;
-                let reg = u32::from_le_bytes([fs[off], fs[off + 1], fs[off + 2], fs[off + 3]]);
+                let reg = u32::from_le_bytes([
+                    *ok!(fs.get(off)),
+                    *ok!(fs.get(off + 1)),
+                    *ok!(fs.get(off + 2)),
+                    *ok!(fs.get(off + 3)),
+                ]);
                 let val = u64::from_le_bytes([
-                    fs[off + 4],
-                    fs[off + 5],
-                    fs[off + 6],
-                    fs[off + 7],
-                    fs[off + 8],
-                    fs[off + 9],
-                    fs[off + 10],
-                    fs[off + 11],
+                    *ok!(fs.get(off + 4)),
+                    *ok!(fs.get(off + 5)),
+                    *ok!(fs.get(off + 6)),
+                    *ok!(fs.get(off + 7)),
+                    *ok!(fs.get(off + 8)),
+                    *ok!(fs.get(off + 9)),
+                    *ok!(fs.get(off + 10)),
+                    *ok!(fs.get(off + 11)),
                 ]);
                 if reg == 0x160a8 {
                     has_160a8 = true;
@@ -1527,8 +1634,14 @@ mod tests {
             assert_eq!(first_16068 & 0xffff_ffff, 0x0003_6011);
             /* Stencil clear base | 0x300 in fs + 0x1fa8 */
             let zs = u64::from_le_bytes([
-                fs[0x1fa8], fs[0x1fa9], fs[0x1faa], fs[0x1fab], fs[0x1fac], fs[0x1fad], fs[0x1fae],
-                fs[0x1faf],
+                *ok!(fs.get(0x1fa8)),
+                *ok!(fs.get(0x1fa9)),
+                *ok!(fs.get(0x1faa)),
+                *ok!(fs.get(0x1fab)),
+                *ok!(fs.get(0x1fac)),
+                *ok!(fs.get(0x1fad)),
+                *ok!(fs.get(0x1fae)),
+                *ok!(fs.get(0x1faf)),
             ]);
             assert_eq!((zs >> 32) & 0x300, 0x300);
         }
@@ -1654,7 +1767,12 @@ mod tests {
                 rsz,
             );
         }
-        assert!(ring::decode_packet(&rbuf[..hsz + rsz], &ring::RenderLimits::KUNIT, None).is_err());
+        assert!(ring::decode_packet(
+            &*ok!(rbuf.get(..hsz + rsz)),
+            &ring::RenderLimits::KUNIT,
+            None
+        )
+        .is_err());
 
         let bad_msaa = uapi::drm_aurora_pkt_render {
             width_px: 64,
@@ -1671,7 +1789,12 @@ mod tests {
                 rsz,
             );
         }
-        assert!(ring::decode_packet(&rbuf[..hsz + rsz], &ring::RenderLimits::KUNIT, None).is_err());
+        assert!(ring::decode_packet(
+            &*ok!(rbuf.get(..hsz + rsz)),
+            &ring::RenderLimits::KUNIT,
+            None
+        )
+        .is_err());
     }
 
     /// A render's `DRM_AURORA_SUB_ATTACHMENTS` is decoded where a queue runs two render pairs and
@@ -1720,7 +1843,7 @@ mod tests {
                 for a in list {
                     off = put_pod(&mut buf, off, a);
                 }
-                ring::decode_packet(&buf[..off], lim, None)
+                ring::decode_packet(buf.get(..off).ok_or(EFAULT)?, lim, None)
             };
         let two_pairs = ring::RenderLimits::KUNIT;
         let list = [
@@ -1729,7 +1852,7 @@ mod tests {
         ];
         let cmd = ok!(decode(&list, 2, &two_pairs));
         assert_eq!(
-            &cmd.attachments.ranges[..cmd.attachments.count],
+            &*ok!(cmd.attachments.ranges.get(..cmd.attachments.count)),
             &[
                 (0x40_0000_0000, 0x40_0010_0000),
                 (0x40_0100_0000, 0x40_0100_1000)
@@ -1781,7 +1904,7 @@ mod tests {
             };
             let off = put_pod(&mut buf, 0, &hdr);
             put_pod(&mut buf, off, r);
-            ring::decode_packet(&buf[..hsz + rsz], lim, None).map(|_| ())
+            ring::decode_packet(buf.get(..hsz + rsz).ok_or(EFAULT)?, lim, None).map(|_| ())
         };
         let good = uapi::drm_aurora_pkt_render {
             width_px: 64,
@@ -1922,7 +2045,7 @@ mod tests {
             };
             let off = put_pod(&mut buf, 0, &hdr);
             put_pod(&mut buf, off, &c);
-            ring::decode_packet(&buf[..hsz + csz], lim, None).map(|_| ())
+            ring::decode_packet(buf.get(..hsz + csz).ok_or(EFAULT)?, lim, None).map(|_| ())
         };
         let sksm = ring::RenderLimits::KUNIT;
         let classic = ring::RenderLimits {
@@ -1961,7 +2084,7 @@ mod tests {
             };
             let off = put_pod(&mut buf, 0, &hdr);
             put_pod(&mut buf, off, &c);
-            ring::decode_packet(&buf[..hsz + csz], &sksm, None).map(|_| ())
+            ring::decode_packet(buf.get(..hsz + csz).ok_or(EFAULT)?, &sksm, None).map(|_| ())
         };
         assert!(decode_prior(1, 1).is_ok());
         assert_eq!(decode_prior(2, 0).err(), Some(EINVAL));
@@ -2217,7 +2340,14 @@ mod tests {
         assert_eq!(of(LOW, true), (3, 0, 20, 8192));
         assert!(cmd::SksmPolicy::of(REALTIME, false).is_err());
 
-        let word = |r: &[u8], o: usize| u32::from_le_bytes([r[o], r[o + 1], r[o + 2], r[o + 3]]);
+        let word = |r: &[u8], o: usize| {
+            u32::from_le_bytes([
+                *ok!(r.get(o)),
+                *ok!(r.get(o + 1)),
+                *ok!(r.get(o + 2)),
+                *ok!(r.get(o + 3)),
+            ])
+        };
         let medium = ok!(cmd::SksmPolicy::of(MEDIUM, true));
         let high = ok!(cmd::SksmPolicy::of(HIGH, true));
         let mut rec = [0u8; 0x80];
@@ -2291,7 +2421,7 @@ mod tests {
             };
             let off = put_pod(&mut buf, 0, &hdr);
             put_pod(&mut buf, off, &r);
-            ring::decode_packet(&buf[..hsz + rsz], lim, None).map(|_| ())
+            ring::decode_packet(buf.get(..hsz + rsz).ok_or(EFAULT)?, lim, None).map(|_| ())
         };
         let compute = |flags: u32, lim: &ring::RenderLimits| {
             let mut buf = [0u8; 128];
@@ -2308,7 +2438,7 @@ mod tests {
             };
             let off = put_pod(&mut buf, 0, &hdr);
             put_pod(&mut buf, off, &c);
-            ring::decode_packet(&buf[..hsz + csz], lim, None).map(|_| ())
+            ring::decode_packet(buf.get(..hsz + csz).ok_or(EFAULT)?, lim, None).map(|_| ())
         };
         /* (chip, render flags taken, compute flags taken) */
         let tiers = [
@@ -2399,15 +2529,15 @@ mod tests {
                 0xffff_fc20_0005_0000,
             );
             assert_eq!(
-                u64::from_le_bytes(ok!(qbuf[0x18..0x20].try_into())),
+                u64::from_le_bytes(ok!((*ok!(qbuf.get(0x18..0x20))).try_into())),
                 0xffff_fc20_0004_0000 + hdr
             );
             assert_eq!(
-                u64::from_le_bytes(ok!(qbuf[0x78..0x80].try_into())),
+                u64::from_le_bytes(ok!((*ok!(qbuf.get(0x78..0x80))).try_into())),
                 0xffff_fc20_0005_0000
             );
             assert_eq!(
-                u64::from_le_bytes(ok!(qbuf[0x80..0x88].try_into())),
+                u64::from_le_bytes(ok!((*ok!(qbuf.get(0x80..0x88))).try_into())),
                 if is_g15s { 4 } else { 0 }
             );
         }
@@ -2422,14 +2552,14 @@ mod tests {
             hw.fill(0);
             initdata::populate_mmio_regmap(spec, spec.default_sgx_phys, None, &mut hw);
             /* Slot 0 is always populated with a non-zero physical base and FW aperture VA */
-            let base_pa = u64::from_le_bytes(ok!(hw[0x640..0x648].try_into()));
-            let va_start = u64::from_le_bytes(ok!(hw[0x648..0x650].try_into()));
+            let base_pa = u64::from_le_bytes(ok!((*ok!(hw.get(0x640..0x648))).try_into()));
+            let va_start = u64::from_le_bytes(ok!((*ok!(hw.get(0x648..0x650))).try_into()));
             assert_ne!(base_pa, 0);
             assert!(va_start >= initdata::FW_MMIO_APERTURE_42BIT);
             /* Slot 17 (SGX base) must be populated on EVERY Apple Silicon GPU */
             let s17 = 0x640 + 17 * entry_sz;
-            let s17_pa = u64::from_le_bytes(ok!(hw[s17..s17 + 8].try_into()));
-            let s17_sz = u32::from_le_bytes(ok!(hw[s17 + 0x10..s17 + 0x14].try_into()));
+            let s17_pa = u64::from_le_bytes(ok!((*ok!(hw.get(s17..s17 + 8))).try_into()));
+            let s17_sz = u32::from_le_bytes(ok!((*ok!(hw.get(s17 + 0x10..s17 + 0x14))).try_into()));
             assert_eq!(s17_pa, spec.default_sgx_phys);
             assert_ne!(s17_sz, 0);
             /* M5 Pro/Max/Ultra (T6050) MCC slot 3 instances are spaced by 32 MiB (0x200_0000) */
@@ -2438,9 +2568,10 @@ mod tests {
                 for i in 1..s3.count() {
                     assert_eq!(s3.instance(i) - s3.instance(i - 1), 0x200_0000);
                 }
-                let total = u32::from_le_bytes(ok!(hw
-                    [0x640 + 3 * entry_sz + 0x10..0x640 + 3 * entry_sz + 0x14]
-                    .try_into()));
+                let total = u32::from_le_bytes(ok!((*ok!(
+                    hw.get(0x640 + 3 * entry_sz + 0x10..0x640 + 3 * entry_sz + 0x14)
+                ))
+                .try_into()));
                 assert_eq!(total, s3.elem_size * s3.count() as u32);
             }
         }
@@ -2467,8 +2598,8 @@ mod tests {
             (59, 4 * 0x60000),
         ] {
             let o = 0x640 + slot * entry_sz;
-            let pa = u64::from_le_bytes(ok!(hw[o..o + 8].try_into()));
-            let sz = u32::from_le_bytes(ok!(hw[o + 0x10..o + 0x14].try_into()));
+            let pa = u64::from_le_bytes(ok!((*ok!(hw.get(o..o + 8))).try_into()));
+            let sz = u32::from_le_bytes(ok!((*ok!(hw.get(o + 0x10..o + 0x14))).try_into()));
             assert_eq!(
                 pa,
                 ultra.default_sgx_phys + ok!(win(slot as u8)).instance(0)
@@ -2577,8 +2708,12 @@ mod tests {
         let mut rc: KVec<u8> = ok!(KVec::with_capacity(0x1ca0, GFP_KERNEL));
         ok!(rc.resize(0x1ca0, 0, GFP_KERNEL));
         initdata::encode_m5_region_c(&mut rc, 13, 0x1_8244, 3500);
-        let rd32 = |off: usize| -> u32 { u32::from_le_bytes(ok!(rc[off..off + 4].try_into())) };
-        let rd16 = |off: usize| -> u16 { u16::from_le_bytes(ok!(rc[off..off + 2].try_into())) };
+        let rd32 = |off: usize| -> u32 {
+            u32::from_le_bytes(ok!((*ok!(rc.get(off..off + 4))).try_into()))
+        };
+        let rd16 = |off: usize| -> u16 {
+            u16::from_le_bytes(ok!((*ok!(rc.get(off..off + 2))).try_into()))
+        };
         /* Base + common26 (+4 shift at 0x38) + M5 shifts */
         assert_eq!(rd32(0x0024), 0xbb8);
         assert_eq!(rd32(0x0030), 1);
@@ -2591,7 +2726,7 @@ mod tests {
         assert_eq!(rd32(0x0062), 1);
         assert_eq!(rd32(0x0066), 1);
         assert_eq!(rd32(0x006a), 3);
-        assert_eq!(rc[0x006e], 1);
+        assert_eq!(*ok!(rc.get(0x006e)), 1);
         assert_eq!(rd32(0x007c), 1);
         assert_eq!(rd32(0x0088), 0x1_8244);
         assert_eq!(rd32(0x008c), 1300);
@@ -2606,7 +2741,7 @@ mod tests {
         assert_eq!(rd32(0x09d4), 50);
         assert_eq!(rd32(0x09e0), 50);
         assert_eq!(rd32(0x1c30), 250);
-        assert_eq!(rc[0x1c45], 1);
+        assert_eq!(*ok!(rc.get(0x1c45)), 1);
         assert_eq!(rd32(0x1c80), 0x300);
         assert_eq!(rd32(0x1c84), 0x100);
 
@@ -2675,7 +2810,7 @@ mod tests {
             }
             assert_eq!(a & mask, 0);
             assert_eq!(an & mask, 0);
-            for &(b, bn) in ranges[i + 1..].iter() {
+            for &(b, bn) in (*ok!(ranges.get(i + 1..))).iter() {
                 assert!(bn == 0 || a + an <= b || b + bn <= a);
             }
         }
@@ -2785,10 +2920,10 @@ mod tests {
         let ranges = &vm::CLASSIC_RENDER_CLIENT_RANGES;
         assert_eq!(ranges.len(), 6 + vm::CLASSIC_RENDER_SLOTS);
         for s in 0..vm::CLASSIC_RENDER_SLOTS {
-            let (base, size) = ranges[6 + s];
+            let (base, size) = *ok!(ranges.get(6 + s));
             assert!(size >= 0x28_0000 + vm::CLASSIC_TILEMAP_BYTES as u64);
             if s + 1 < vm::CLASSIC_RENDER_SLOTS {
-                assert!(base + size <= ranges[7 + s].0);
+                assert!(base + size <= ok!(ranges.get(7 + s)).0);
             }
         }
     }
@@ -2804,7 +2939,9 @@ mod tests {
             ok!(fresh.resize(l.table_bytes, 0, GFP_KERNEL));
             l.encode_tables(&mut fresh);
             let first_block = gva + l.table_bytes as u64;
-            let rd = |b: &[u8], off: usize| u64::from_le_bytes(ok!(b[off..off + 8].try_into()));
+            let rd = |b: &[u8], off: usize| {
+                u64::from_le_bytes(ok!((*ok!(b.get(off..off + 8))).try_into()))
+            };
             /* Page entry 0 is the first page of block 0 on both formats. */
             assert_eq!(rd(&fresh, 0), first_block);
             /* A previous owner's planted address is undone by a re-seed. */
@@ -2862,20 +2999,31 @@ mod tests {
                 0x10_0200_0000,
                 0x10_0202_0000,
                 0xffff_fe00_0020_0000,
-                &blocks[..n],
+                &*ok!(blocks.get(..n)),
                 0x10_0204_0000,
                 0x10_0206_0000,
                 3,
             );
             out
         };
-        let rd =
-            |b: &[u8], off: usize| u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]]);
+        let rd = |b: &[u8], off: usize| {
+            u32::from_le_bytes([
+                *ok!(b.get(off)),
+                *ok!(b.get(off + 1)),
+                *ok!(b.get(off + 2)),
+                *ok!(b.get(off + 3)),
+            ])
+        };
         let fresh = graph(112);
 
         /* An idle growth of a fresh heap leaves the graph a fresh one of the grown size. */
         let mut g = graph(48);
-        let r = ok!(cmd::encode_sksm_pb_growth(&mut g, 48, &blocks[48..], true));
+        let r = ok!(cmd::encode_sksm_pb_growth(
+            &mut g,
+            48,
+            &*ok!(blocks.get(48..)),
+            true
+        ));
         assert_eq!(
             r,
             cmd::SksmPbGrowth {
@@ -2892,7 +3040,12 @@ mod tests {
         put_u32(&mut g, CTL + 8, 5);
         let mut before = graph(48);
         put_u32(&mut before, CTL + 8, 5);
-        let r = ok!(cmd::encode_sksm_pb_growth(&mut g, 48, &blocks[48..], false));
+        let r = ok!(cmd::encode_sksm_pb_growth(
+            &mut g,
+            48,
+            &*ok!(blocks.get(48..)),
+            false
+        ));
         assert_eq!(
             r,
             cmd::SksmPbGrowth {
@@ -2900,9 +3053,11 @@ mod tests {
                 pages: None
             }
         );
-        assert!(g[..BT + 48 * 8] == before[..BT + 48 * 8]);
-        assert!(g[BT + 48 * 8..BT + 112 * 8] == fresh[BT + 48 * 8..BT + 112 * 8]);
-        assert!(g[BT + 112 * 8..] == before[BT + 112 * 8..]);
+        assert!(*ok!(g.get(..BT + 48 * 8)) == *ok!(before.get(..BT + 48 * 8)));
+        assert!(
+            *ok!(g.get(BT + 48 * 8..BT + 112 * 8)) == *ok!(fresh.get(BT + 48 * 8..BT + 112 * 8))
+        );
+        assert!(*ok!(g.get(BT + 112 * 8..)) == *ok!(before.get(BT + 112 * 8..)));
 
         /* Around the end of the block table: the inventory runs from the read cursor, the new
          * blocks wrap to slot 0, and the page list starts at the oldest retained block. */
@@ -2913,7 +3068,12 @@ mod tests {
         put_u32(&mut g, CTL, 0xd10);
         put_u32(&mut g, CTL + 4, 0xd10);
         put_u32(&mut g, CTL + 8, 0xcd0);
-        let r = ok!(cmd::encode_sksm_pb_growth(&mut g, 64, &blocks[48..], true));
+        let r = ok!(cmd::encode_sksm_pb_growth(
+            &mut g,
+            64,
+            &*ok!(blocks.get(48..)),
+            true
+        ));
         assert_eq!(
             r,
             cmd::SksmPbGrowth {
@@ -2943,7 +3103,7 @@ mod tests {
             (48, 48, 0, 0x4000, EINVAL),
             (48, 48, 0, 0, EINVAL),
         ];
-        cases[5].3 = 0x0f_ffff_8000u64.wrapping_sub(blocks[48]);
+        cases[5].3 = 0x0f_ffff_8000u64.wrapping_sub(*ok!(blocks.get(48)));
         for (total, committed, read, skew, err) in cases {
             let mut g = graph(48);
             put_u32(&mut g, CTL, total);
@@ -2952,7 +3112,7 @@ mod tests {
             let mut want = graph(48);
             want[..].copy_from_slice(&g);
             let mut added = [0u64; 64];
-            for (a, &b) in added.iter_mut().zip(blocks[48..].iter()) {
+            for (a, &b) in added.iter_mut().zip((*ok!(blocks.get(48..))).iter()) {
                 *a = b.wrapping_add(skew);
             }
             assert_eq!(
@@ -2982,7 +3142,7 @@ mod tests {
                 0x10_0200_0000,
                 0x10_0202_0000,
                 0xffff_fe00_0020_0000,
-                &blocks[..nblocks],
+                &*ok!(blocks.get(..nblocks)),
                 0x10_0204_0000,
                 0x10_0206_0000,
                 3,
@@ -2991,8 +3151,8 @@ mod tests {
             ok!(graph.extend_from_slice(&fresh, GFP_KERNEL));
             /* The page list alone (the part the client can write) re-encodes exactly. */
             let (off, len, _) = cmd::sksm_pb_page_list_geometry(is_m5);
-            graph[off..off + len].fill(0xee);
-            cmd::encode_sksm_pb_page_list(&mut graph, is_m5, &blocks[..nblocks]);
+            (*ok!(graph.get_mut(off..off + len))).fill(0xee);
+            cmd::encode_sksm_pb_page_list(&mut graph, is_m5, &*ok!(blocks.get(..nblocks)));
             assert!(graph[..] == fresh[..]);
             /* An owner change re-encodes the whole graph: whatever firmware or the previous
              * owner left anywhere in it, the result is the fresh graph. */
@@ -3004,7 +3164,7 @@ mod tests {
                 0x10_0200_0000,
                 0x10_0202_0000,
                 0xffff_fe00_0020_0000,
-                &blocks[..nblocks],
+                &*ok!(blocks.get(..nblocks)),
                 0x10_0204_0000,
                 0x10_0206_0000,
                 3,
@@ -3059,8 +3219,8 @@ mod tests {
          * `create` leaves them, on the M5 Pro's and the M5 Max's geometry, render pair and
          * compute QID alike, whatever firmware and the previous owner left in them. Only the
          * control's firmware-completed counter differs: it carries the host submitted count. */
-        let rd32 = |b: &[u8], o: usize| u32::from_le_bytes(ok!(b[o..o + 4].try_into()));
-        let rd64 = |b: &[u8], o: usize| u64::from_le_bytes(ok!(b[o..o + 8].try_into()));
+        let rd32 = |b: &[u8], o: usize| u32::from_le_bytes(ok!((*ok!(b.get(o..o + 4))).try_into()));
+        let rd64 = |b: &[u8], o: usize| u64::from_le_bytes(ok!((*ok!(b.get(o..o + 8))).try_into()));
         let state_va = 0xffff_fe00_0030_0000u64;
         for board in [&chip::M5_J714, &chip::M5_J716C] {
             let dir_entries = board.dir_entries() as usize;
@@ -3132,7 +3292,7 @@ mod tests {
                  * directory entry, and moved cursors and counts in the control and the row. */
                 let mut used: KVVec<u8> = ok!(KVVec::with_capacity(lay.table_bytes, GFP_KERNEL));
                 ok!(used.resize(lay.table_bytes, 0xa5, GFP_KERNEL));
-                used[..8].fill(0);
+                (*ok!(used.get_mut(..8))).fill(0);
                 let (mut u_ctrl, mut u_row) = ([0xeeu8; 0x100], [0xeeu8; 0x40]);
                 let submitted = 0x1234_5678u64;
                 lay.encode_tables(&mut used);
@@ -3174,13 +3334,19 @@ mod tests {
             vm::Vm::encode_classic_uma_manager(d, 0xffff_fe00_0040_0000, 35, 0xffff_fe00_0041_0000);
         }
         assert!(fresh[..] == used[..]);
-        let word =
-            |o: usize| u32::from_le_bytes([fresh[o], fresh[o + 1], fresh[o + 2], fresh[o + 3]]);
+        let word = |o: usize| {
+            u32::from_le_bytes([
+                *ok!(fresh.get(o)),
+                *ok!(fresh.get(o + 1)),
+                *ok!(fresh.get(o + 2)),
+                *ok!(fresh.get(o + 3)),
+            ])
+        };
         assert_eq!(
             (word(0x08), word(0x1c), word(0x24), word(0x2c)),
             (35, 16384, 8192, 8192)
         );
-        assert!(fresh[0x98..].iter().all(|&b| b == 0));
+        assert!((*ok!(fresh.get(0x98..))).iter().all(|&b| b == 0));
 
         ok!(fresh.resize(0x8000, 0, GFP_KERNEL));
         ok!(used.resize(0x8000, 0xee, GFP_KERNEL));
@@ -3532,11 +3698,11 @@ mod tests {
         assert!(!sib(true, 1, 1, false));
 
         /* A refused render pair is ENOSPC. */
-        let spec = chip::lookup_by_id(0x8132).unwrap();
-        let quota = file::FileQuota::new(spec).unwrap();
+        let spec = ok!(chip::lookup_by_id(0x8132));
+        let quota = ok!(file::FileQuota::new(spec));
         let mut held: KVec<file::QuotaClaim> = KVec::new();
         while let Ok(c) = quota.claim(file::QuotaKind::ClassicRenderPair) {
-            held.push(c, GFP_KERNEL).unwrap();
+            ok!(held.push(c, GFP_KERNEL));
         }
         assert_eq!(
             quota.claim(file::QuotaKind::ClassicRenderPair).err(),
@@ -3828,9 +3994,9 @@ mod tests {
         let mut last = [None, None];
         for point in 1..=24u64 {
             let i = usize::from(point % 2 == 0);
-            let (f, s) = ok!([&compute, &render][i].push(i == 0));
+            let (f, s) = ok!((*ok!([&compute, &render].get_mut(i))).push(i == 0));
             timeline.add_point(ok!(FenceChain::new()), &f, point);
-            last[i] = Some((f, s));
+            *ok!(last.get_mut(i)) = Some((f, s));
         }
         let head = ok!(timeline.fence_get());
         let point = ok!(ok!(head.chain_find_seqno(24)));
@@ -4048,8 +4214,8 @@ mod tests {
             assert_eq!(fw::sksm_render_pair_of(ta), pair);
             for q in [ta, fs] {
                 let bit = 1u64 << (q % 64);
-                assert_eq!(seen[(q / 64) as usize] & bit, 0);
-                seen[(q / 64) as usize] |= bit;
+                assert_eq!(*ok!(seen.get((q / 64) as usize)) & bit, 0);
+                *ok!(seen.get_mut((q / 64) as usize)) |= bit;
             }
             /* The first 16 pairs keep the QIDs they had when they were the whole pool. */
             if pair < 16 {
@@ -4283,7 +4449,7 @@ mod tests {
             let check = |lower: &[(u64, u64)], bulk: &[(u64, u64)], kept: &[(u64, u64)]| {
                 for (i, &(va, n)) in bulk.iter().enumerate() {
                     if n != 0 {
-                        assert_eq!(lower[i], (va, n));
+                        assert_eq!(*ok!(lower.get(i)), (va, n));
                     }
                 }
                 for &(kva, kn) in kept.iter().filter(|r| r.1 != 0) {
@@ -5058,13 +5224,13 @@ mod tests {
             let gtp = m5.gtp_va(0, true);
             let end = m5.bytes(true);
             for (i, size, align) in sizes {
-                let next = gtp[i + 1..]
+                let next = (*ok!(gtp.get(i + 1..)))
                     .iter()
                     .copied()
                     .find(|&v| v != 0)
                     .unwrap_or(end);
-                assert_eq!(gtp[i] % align, 0);
-                assert!(gtp[i] + size <= next);
+                assert_eq!(*ok!(gtp.get(i)) % align, 0);
+                assert!(*ok!(gtp.get(i)) + size <= next);
             }
         }
     }
@@ -5350,7 +5516,7 @@ mod tests {
         let ssz = core::mem::size_of::<uapi::drm_aurora_sub_hdr>();
         let sub_bytes = ssz + core::mem::size_of_val(progs);
         let total = hsz + csz + sub_bytes;
-        buf[..total].fill(0);
+        (*ok!(buf.get_mut(..total))).fill(0);
         let hdr = uapi::drm_aurora_pkt_hdr {
             type_: uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16,
             flags: 0,
@@ -5778,7 +5944,7 @@ mod tests {
         /* Valid block: folded into the stock plan of the same programs. */
         let n = compute_resources_packet(&mut buf, &mixed, |_| {});
         let cmd = ok!(ring::decode_packet(
-            &buf[..n],
+            &*ok!(buf.get(..n)),
             &ring::RenderLimits::KUNIT,
             Some(&res)
         ));
@@ -5791,7 +5957,7 @@ mod tests {
         assert_eq!(cmd.compute_plan, want);
         /* Device without the feature: EOPNOTSUPP, as before. */
         assert_eq!(
-            ring::decode_packet(&buf[..n], &ring::RenderLimits::KUNIT, None).err(),
+            ring::decode_packet(&*ok!(buf.get(..n)), &ring::RenderLimits::KUNIT, None).err(),
             Some(EOPNOTSUPP)
         );
 
@@ -5802,7 +5968,8 @@ mod tests {
         for edit in bad_edits {
             let n = compute_resources_packet(&mut buf, &mixed, edit);
             assert_eq!(
-                ring::decode_packet(&buf[..n], &ring::RenderLimits::KUNIT, Some(&res)).err(),
+                ring::decode_packet(&*ok!(buf.get(..n)), &ring::RenderLimits::KUNIT, Some(&res))
+                    .err(),
                 Some(EINVAL)
             );
         }
@@ -5810,33 +5977,38 @@ mod tests {
         flagged[1].flags = 1;
         let n = compute_resources_packet(&mut buf, &flagged, |_| {});
         assert_eq!(
-            ring::decode_packet(&buf[..n], &ring::RenderLimits::KUNIT, Some(&res)).err(),
+            ring::decode_packet(&*ok!(buf.get(..n)), &ring::RenderLimits::KUNIT, Some(&res)).err(),
             Some(EINVAL)
         );
         let mut padded = mixed;
         padded[0].pad = 1;
         let n = compute_resources_packet(&mut buf, &padded, |_| {});
         assert_eq!(
-            ring::decode_packet(&buf[..n], &ring::RenderLimits::KUNIT, Some(&res)).err(),
+            ring::decode_packet(&*ok!(buf.get(..n)), &ring::RenderLimits::KUNIT, Some(&res)).err(),
             Some(EINVAL)
         );
         let n = compute_resources_packet(&mut buf, &[program(0, 0, 0, 0, 0, 0)], |_| {});
         assert_eq!(
-            ring::decode_packet(&buf[..n], &ring::RenderLimits::KUNIT, Some(&res)).err(),
+            ring::decode_packet(&*ok!(buf.get(..n)), &ring::RenderLimits::KUNIT, Some(&res)).err(),
             Some(EINVAL)
         );
         /* A demand the stock planner refuses. */
         let n = compute_resources_packet(&mut buf, &[program(0x80_0000, 0, 0, 0, 0, 64)], |_| {});
         assert_eq!(
-            ring::decode_packet(&buf[..n], &ring::RenderLimits::KUNIT, Some(&res)).err(),
+            ring::decode_packet(&*ok!(buf.get(..n)), &ring::RenderLimits::KUNIT, Some(&res)).err(),
             Some(EINVAL)
         );
         /* Sub-block longer than its entries (8 trailing bytes inside the block). */
         let n = compute_resources_packet(&mut buf, &mixed, |h| h.size_bytes += 8);
-        buf[4..8].copy_from_slice(&((n + 8) as u32).to_le_bytes());
-        buf[n..n + 8].fill(0);
+        (*ok!(buf.get_mut(4..8))).copy_from_slice(&((n + 8) as u32).to_le_bytes());
+        (*ok!(buf.get_mut(n..n + 8))).fill(0);
         assert_eq!(
-            ring::decode_packet(&buf[..n + 8], &ring::RenderLimits::KUNIT, Some(&res)).err(),
+            ring::decode_packet(
+                &*ok!(buf.get(..n + 8)),
+                &ring::RenderLimits::KUNIT,
+                Some(&res)
+            )
+            .err(),
             Some(EINVAL)
         );
         /* Two RESOURCES blocks in one packet. */
@@ -5844,10 +6016,15 @@ mod tests {
         let ssz = core::mem::size_of::<uapi::drm_aurora_sub_hdr>();
         let sub_len = ssz + core::mem::size_of::<uapi::drm_aurora_compute_program>();
         let (head, tail) = buf.split_at_mut(n);
-        tail[..sub_len].copy_from_slice(&head[n - sub_len..n]);
-        buf[4..8].copy_from_slice(&((n + sub_len) as u32).to_le_bytes());
+        (*ok!(tail.get_mut(..sub_len))).copy_from_slice(&*ok!(head.get(n - sub_len..n)));
+        (*ok!(buf.get_mut(4..8))).copy_from_slice(&((n + sub_len) as u32).to_le_bytes());
         assert_eq!(
-            ring::decode_packet(&buf[..n + sub_len], &ring::RenderLimits::KUNIT, Some(&res)).err(),
+            ring::decode_packet(
+                &*ok!(buf.get(..n + sub_len)),
+                &ring::RenderLimits::KUNIT,
+                Some(&res)
+            )
+            .err(),
             Some(EINVAL)
         );
 
@@ -5887,7 +6064,7 @@ mod tests {
                     size_bytes: sub_bytes as u32,
                 },
             );
-            buf[off..off + entries.len()].copy_from_slice(entries);
+            (*ok!(buf.get_mut(off..off + entries.len()))).copy_from_slice(entries);
             off + entries.len()
         };
         let entry = |stage, auxiliary_count| uapi::drm_aurora_render_program {
@@ -5911,7 +6088,7 @@ mod tests {
         }
         let n = render_packet(&mut buf[..], &bytes, 2);
         let cmd = ok!(ring::decode_packet(
-            &buf[..n],
+            &*ok!(buf.get(..n)),
             &ring::RenderLimits::KUNIT,
             Some(&res)
         ));
@@ -5925,19 +6102,25 @@ mod tests {
             ..res
         };
         assert_eq!(
-            ring::decode_packet(&buf[..n], &ring::RenderLimits::KUNIT, Some(&compute_only)).err(),
+            ring::decode_packet(
+                &*ok!(buf.get(..n)),
+                &ring::RenderLimits::KUNIT,
+                Some(&compute_only)
+            )
+            .err(),
             Some(EOPNOTSUPP)
         );
         assert_eq!(
-            ring::decode_packet(&buf[..n], &ring::RenderLimits::KUNIT, None).err(),
+            ring::decode_packet(&*ok!(buf.get(..n)), &ring::RenderLimits::KUNIT, None).err(),
             Some(EOPNOTSUPP)
         );
         /* A count that does not match the entries, none, a compute program's entry, and a
          * stage past the fragment one stay invalid. */
         for (len, count) in [(bytes.len(), 1), (bytes.len(), 3), (0, 0)] {
-            let n = render_packet(&mut buf[..], &bytes[..len], count);
+            let n = render_packet(&mut buf[..], &*ok!(bytes.get(..len)), count);
             assert_eq!(
-                ring::decode_packet(&buf[..n], &ring::RenderLimits::KUNIT, Some(&res)).err(),
+                ring::decode_packet(&*ok!(buf.get(..n)), &ring::RenderLimits::KUNIT, Some(&res))
+                    .err(),
                 Some(EINVAL)
             );
         }
@@ -5945,14 +6128,14 @@ mod tests {
         put_pod(&mut cbytes, 0, &program(0, 0, 0, 0, 0, 64));
         let n = render_packet(&mut buf[..], &cbytes, 1);
         assert_eq!(
-            ring::decode_packet(&buf[..n], &ring::RenderLimits::KUNIT, Some(&res)).err(),
+            ring::decode_packet(&*ok!(buf.get(..n)), &ring::RenderLimits::KUNIT, Some(&res)).err(),
             Some(EINVAL)
         );
         let mut bad = [0u8; core::mem::size_of::<uapi::drm_aurora_render_program>()];
         put_pod(&mut bad, 0, &entry(2, 0));
         let n = render_packet(&mut buf[..], &bad, 1);
         assert_eq!(
-            ring::decode_packet(&buf[..n], &ring::RenderLimits::KUNIT, Some(&res)).err(),
+            ring::decode_packet(&*ok!(buf.get(..n)), &ring::RenderLimits::KUNIT, Some(&res)).err(),
             Some(EINVAL)
         );
 
@@ -5987,7 +6170,7 @@ mod tests {
         let render_packet_v2 = |buf: &mut [u8], entries: &[u8], count: u16| {
             let n = render_packet(buf, entries, count);
             let sub = hsz + rsz;
-            buf[sub..sub + 2].copy_from_slice(
+            (*ok!(buf.get_mut(sub..sub + 2))).copy_from_slice(
                 &(uapi::drm_aurora_sub_type_DRM_AURORA_SUB_RENDER_PROGRAMS_V2 as u16).to_le_bytes(),
             );
             n
@@ -5998,7 +6181,7 @@ mod tests {
         };
         let n = render_packet_v2(&mut buf[..], &bytes_v2, 4);
         let cmd = ok!(ring::decode_packet(
-            &buf[..n],
+            &*ok!(buf.get(..n)),
             &ring::RenderLimits::KUNIT,
             Some(&res_v2)
         ));
@@ -6019,7 +6202,7 @@ mod tests {
         );
         let n = render_packet_v2(&mut buf[..], &bytes_v2[..2 * V2_SIZE], 2);
         let cmd = ok!(ring::decode_packet(
-            &buf[..n],
+            &*ok!(buf.get(..n)),
             &ring::RenderLimits::KUNIT,
             Some(&res_v2)
         ));
@@ -6028,12 +6211,12 @@ mod tests {
             ok!(policy.plan_render(entries.iter().map(resources::RenderProgram::from_uapi), 2))
         );
         assert_eq!(
-            ring::decode_packet(&buf[..n], &ring::RenderLimits::KUNIT, Some(&res)).err(),
+            ring::decode_packet(&*ok!(buf.get(..n)), &ring::RenderLimits::KUNIT, Some(&res)).err(),
             Some(EOPNOTSUPP)
         );
         let n = render_packet_v2(&mut buf[..], &bytes_v2[..3 * V2_SIZE], 3);
         let cmd = ok!(ring::decode_packet(
-            &buf[..n],
+            &*ok!(buf.get(..n)),
             &ring::RenderLimits::KUNIT,
             Some(&res_v2)
         ));
@@ -6041,7 +6224,12 @@ mod tests {
         /* A version-1-sized list in a version-2 sub-block is refused. */
         let n = render_packet_v2(&mut buf[..], &bytes, 2);
         assert_eq!(
-            ring::decode_packet(&buf[..n], &ring::RenderLimits::KUNIT, Some(&res_v2)).err(),
+            ring::decode_packet(
+                &*ok!(buf.get(..n)),
+                &ring::RenderLimits::KUNIT,
+                Some(&res_v2)
+            )
+            .err(),
             Some(EINVAL)
         );
 
@@ -6057,7 +6245,7 @@ mod tests {
         let ring_bytes = 2 * uapi::DRM_AURORA_MAX_PKT_BYTES as usize;
         let mut ring_mem: KVec<u8> = ok!(KVec::with_capacity(ring_bytes, GFP_KERNEL));
         ok!(ring_mem.resize(ring_bytes, 0, GFP_KERNEL));
-        ring_mem[..n].copy_from_slice(&buf[..n]);
+        (*ok!(ring_mem.get_mut(..n))).copy_from_slice(&*ok!(buf.get(..n)));
         let mut cons = 0u32;
         let mut pkt_buf: KVec<u8> = ok!(KVec::with_capacity(
             ring::MAX_PKT_BYTES as usize,
@@ -6087,7 +6275,7 @@ mod tests {
         let n = compute_resources_packet(&mut big, &many, |_| {});
         assert!(n > uapi::DRM_AURORA_MAX_PKT_BYTES as usize);
         assert_eq!(
-            ring::decode_packet(&big[..n], &ring::RenderLimits::KUNIT, Some(&res)).err(),
+            ring::decode_packet(&*ok!(big.get(..n)), &ring::RenderLimits::KUNIT, Some(&res)).err(),
             Some(EINVAL)
         );
     }
@@ -6099,10 +6287,10 @@ mod tests {
         let opp = chip::OppTable::load(core::ptr::null_mut(), false, 720);
 
         let rd32 = |buf: &[u8], off: usize| -> u32 {
-            u32::from_le_bytes(ok!(buf[off..off + 4].try_into()))
+            u32::from_le_bytes(ok!((*ok!(buf.get(off..off + 4))).try_into()))
         };
         let rd64 = |buf: &[u8], off: usize| -> u64 {
-            u64::from_le_bytes(ok!(buf[off..off + 8].try_into()))
+            u64::from_le_bytes(ok!((*ok!(buf.get(off..off + 8))).try_into()))
         };
         let mk_buf = |v: &mut KVVec<u8>, va: u64| -> initdata::FwBuf {
             initdata::FwBuf {
