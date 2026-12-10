@@ -204,8 +204,7 @@ def brightness_takeover(root):
     prefix = display.backlight(root).split('static void completed(')[0]
     prefix = prefix.replace('static inline ', 'static inline __attribute__((unused)) ')
     functions = '\n'.join(block(source, marker) for marker in (
-        'static bool dcp_backlight_desktop(', 'static u32 dcp_bl_dac_units(',
-        'static int dcp_get_brightness(',
+        'static bool dcp_backlight_desktop(', 'static int dcp_get_brightness(',
         'void dcp_backlight_presented(', 'static void dcp_backlight_sync_hint(',
         'int dcp_backlight_register(', 'static int dcp_set_brightness(',
         'static bool dcp_backlight_controls_device('))
@@ -229,7 +228,6 @@ def brightness_takeover(root):
 static bool v27_keep_level = true;
 static bool pm_suspend_via_firmware(void) {return false;}
 #define MAX_BRIGHTNESS_PART2 510U
-#define DCP_BL_DAC_UNITS 1000U
 #define BACKLIGHT_PLATFORM 1
 #define BACKLIGHT_SCALE_LINEAR 1
 #define BL_CORE_SUSPENDED 1
@@ -248,7 +246,7 @@ struct backlight_device {struct backlight_properties props;void *data;bool ops_l
 struct apple_dcp {
     int fw_compat;bool quiescing,crashed;
     struct {int iomfb_method_profile;} hw;
-    struct {u32 maximum,nits,mnits,dac;bool update,off;struct backlight_device *bl_dev;
+    struct {u32 maximum,nits,dac;bool update,off;struct backlight_device *bl_dev;
         u32 level,fade_from,fade_to;bool fading;unsigned long fade_start;int fade_work;
         struct dcp_bl_presented presented;} brightness;
     struct {bool lock;struct dcp_backlight_state state;unsigned long fade_start;
@@ -342,24 +340,19 @@ int main(void)
     assert(d.backlight.state.controlled && d.backlight.state.target==450);
     assert(registered.props.brightness==450 && !registered.ops_lock);
     /*
-     * DAC firmware (J414s, 13.5), in millinits: the report of the loader's
-     * level until a present, then the presented level, through a display
-     * power cycle whose power-off report of 0 is not followed by one for the
-     * lit panel.
+     * DAC firmware (J414s, 13.5): the report of the loader's level until a
+     * present, then the presented level, through a display power cycle whose
+     * power-off report of 0 is not followed by one for the lit panel.
      */
-    struct apple_dcp dac={.fw_compat=0,.brightness={.maximum=500,.nits=140,.mnits=140250}};
+    struct apple_dcp dac={.fw_compat=0,.brightness={.maximum=500,.nits=140}};
     struct backlight_device dac_bl={.data=&dac};
-    assert(dcp_get_brightness(&dac_bl)==140250);
-    dcp_backlight_presented(&dac,500000);
-    assert(dcp_get_brightness(&dac_bl)==500000);
-    dcp_backlight_presented(&dac,0);dac.brightness.nits=0;dac.brightness.mnits=0;
+    assert(dcp_get_brightness(&dac_bl)==140);
+    dcp_backlight_presented(&dac,500);
+    assert(dcp_get_brightness(&dac_bl)==500);
+    dcp_backlight_presented(&dac,0);dac.brightness.nits=0;
     assert(dcp_get_brightness(&dac_bl)==0);
-    dcp_backlight_presented(&dac,500000);
-    assert(dcp_get_brightness(&dac_bl)==500000 && !dac.backlight.lock);
-    /* H17G takes whole nits in its swaps and reports the level in them. */
-    struct apple_dcp h17g={.hw={DCP_IOMFB_METHODS_H17G},.brightness={.maximum=500,.nits=140,.mnits=140250}};
-    struct backlight_device h17g_bl={.data=&h17g};
-    assert(dcp_get_brightness(&h17g_bl)==140);
+    dcp_backlight_presented(&dac,500);
+    assert(dcp_get_brightness(&dac_bl)==500 && !dac.backlight.lock);
     /*
      * A crashed processor discards every present: no level is reported, and
      * a new level is refused without changing the requested one.
@@ -647,7 +640,7 @@ def powerlog_framing(root):
 enum epic_subtype { REPORT = 0xc0 };
 struct work_struct { unsigned scheduled; };
 static void __attribute__((unused)) schedule_work(struct work_struct *w) { w->scheduled++; }
-struct apple_dcp {void *dev;int fw_compat;struct {int iomfb_method_profile;} hw;struct {u32 nits,mnits,maximum;void *bl_dev;} brightness;struct work_struct bl_register_wq;};
+struct apple_dcp {void *dev;int fw_compat;struct {int iomfb_method_profile;} hw;struct {u32 nits,maximum;void *bl_dev;} brightness;struct work_struct bl_register_wq;};
 struct apple_epic_service;
 struct apple_dcp_afkep {struct apple_dcp *dcp;unsigned endpoint;struct apple_epic_service *service;};
 struct apple_epic_service_ops {int (*report)(struct apple_epic_service *,enum epic_subtype,const void *,size_t);};
@@ -726,10 +719,6 @@ int main(void)
     memcpy(wire+16,report,sizeof(report));
     afk_recv_compact_message(&ep,3,wire,16+sizeof(report));
     assert(hints==4 && hint==123000 && !service.users);
-    /* DAC firmware keeps the report as the panel's level, also in millinits. */
-    d.fw_compat=0;
-    afk_recv_compact_message(&ep,3,wire,16+sizeof(report));
-    assert(hints==4 && d.brightness.nits==123 && d.brightness.mnits==123000 && !service.users);
     /* Bare and descriptor-wrapped EPIC service-call reports both preserve their header. */
     {
         u8 cwire[16+sizeof(struct epic_compact_desc)+sizeof(struct epic_service_call)+0x10]={0};
