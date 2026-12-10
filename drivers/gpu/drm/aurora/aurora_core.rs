@@ -3119,6 +3119,32 @@ mod tests {
         assert_eq!(usage.ns(ENGINE_RENDER), 3_000_000_000 + ns(freq / 4));
     }
 
+    /// An M5 render whose tiling end firmware did not write still charges its fragment stage, as
+    /// stock charges each stage on its own (g17/completion.rs:1066-1074).
+    #[test]
+    fn test_render_stage_charged_alone() {
+        use fence::{EngineTime, FwTimes, ENGINE_RENDER, ENGINE_TILING};
+        let freq = fence::COMMAND_TIMESTAMP_HZ;
+        let usage = kernel::sync::Arc::new(EngineTime::new(), GFP_KERNEL).unwrap();
+        let slot = kernel::sync::Arc::pin_init(
+            fence::StampSlot::new(3, core::ptr::null_mut()),
+            GFP_KERNEL,
+        )
+        .unwrap();
+        slot.set_usage(usage.clone());
+        let ticks: [u64; 4] = [5000, 0, 6000, 6000 + freq];
+        let (_, stamp) = slot
+            .push_full(
+                &mut slot.prepare(false).unwrap(),
+                None,
+                FwTimes::M5Render(ticks.as_ptr()),
+            )
+            .unwrap();
+        assert_eq!(slot.retire_hardirq(stamp, 1), 1);
+        assert_eq!(usage.ns(ENGINE_TILING), 0);
+        assert_eq!(usage.ns(ENGINE_RENDER), 1_000_000_000);
+    }
+
     /// Firmware ticks (24 MHz) and the CPU counter (CNTFRQ, 1 GHz on M5) both reach userspace in
     /// ns, so a timestamp query and GET_TIME read the same clock.
     #[test]

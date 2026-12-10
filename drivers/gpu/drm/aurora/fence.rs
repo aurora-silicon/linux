@@ -29,7 +29,7 @@ pub(crate) struct TimestampWrite {
     cpu: *mut u8,
     offset: usize,
     is_wb: bool,
-    /// Which firmware tick the cell takes (`FwTimes::read`): 0 and 1 the first stage's
+    /// Which firmware tick the cell takes (`FwTimes::words`): 0 and 1 the first stage's
     /// (tiling or compute) start and end, 2 and 3 the fragment stage's.
     which: usize,
 }
@@ -111,13 +111,26 @@ pub(crate) enum FwTimes {
 }
 
 impl FwTimes {
-    /// `[first stage start, end, fragment start, end]` in timer ticks, or `None` when firmware
-    /// left a stage unset or a stage ends before it starts. Compute fills only the first stage.
-    fn read(self) -> Option<[u64; 4]> {
+    /// Whether every stage of `t` (`words`) has a start and ends after it. Compute has only the
+    /// first stage.
+    fn valid(self, t: &[u64; 4]) -> bool {
+        let stage_ok = |s: u64, e: u64| s != 0 && e >= s;
+        match self {
+            Self::None => false,
+            Self::M5Compute(_) | Self::G17pCompute(_) | Self::ClassicCompute(_) => {
+                stage_ok(t[0], t[1])
+            }
+            _ => stage_ok(t[0], t[1]) && stage_ok(t[2], t[3]),
+        }
+    }
+
+    /// `[first stage start, end, fragment start, end]` in timer ticks as firmware left them, a
+    /// stage it did not write included. Compute fills only the first stage.
+    fn words(self) -> Option<[u64; 4]> {
         let (p, offs): (*const u8, &[usize]) = match self {
             Self::None => return None,
             Self::M5Compute([start, end]) | Self::G17pCompute([start, end]) => {
-                return (start != 0 && end >= start).then_some([start, end, 0, 0]);
+                return Some([start, end, 0, 0]);
             }
             Self::G17pRender(p) => (p.cast(), &[0, 8]),
             Self::M5Render(p) => (p.cast(), &[0, 8, 0x10, 0x18]),
@@ -139,22 +152,15 @@ impl FwTimes {
             };
             *v = u64::from(u32::from_le(lo)) | (u64::from(u32::from_le(hi)) << 32);
         }
-        let t = match self {
+        Some(match self {
             Self::G17pRender(_) => [w[0], w[0], w[0], w[1]],
             _ => w,
-        };
-        let stage_ok = |s: u64, e: u64| s != 0 && e >= s;
-        let ok = match self {
-            Self::ClassicCompute(_) => stage_ok(t[0], t[1]),
-            _ => stage_ok(t[0], t[1]) && stage_ok(t[2], t[3]),
-        };
-        ok.then_some(t)
+        })
     }
 
-    /// Whether `ticks` (`read`) are the zero-length record G17P firmware leaves for a command
-    /// it retired without running it, as on a QID it still has killed (stock
-    /// `retirement::unexecuted`, g17/queue/compute.rs:2497-2507). Only G17P records are
-    /// judged.
+    /// Whether `ticks` (`words`, `valid`) are the zero-length record G17P firmware leaves for a
+    /// command it retired without running it, as on a QID it still has killed (stock
+    /// `retirement::unexecuted`, g17/queue/compute.rs:2497-2507). Only G17P records are judged.
     fn unexecuted(self, ticks: Option<&[u64; 4]>) -> bool {
         match (self, ticks) {
             (Self::G17pCompute(_), Some(t)) => t[0] == t[1],
@@ -203,7 +209,8 @@ impl EngineTime {
         self.ns[engine].fetch_add(ns, core::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Charge a retired command's `ticks` (`FwTimes::read`) for the queue whose marks are
+    /// Charge a retired command's `ticks` (`FwTimes::words`), each stage that has its own start
+    /// and end (`add_union`), for the queue whose marks are
     /// `covered`. Firmware runs several commands of a queue at once, and the sum of their
     /// overlapping stages exceeds the time the engine was busy (three seconds of compute per
     /// second at depth 4). A queue's stages retire in the order they started, so, as stock's
@@ -814,12 +821,14 @@ impl StampSlot {
                  * file's busy time; without them the cells get the retirement time. A G17P
                  * command firmware retired without running it never reports success: it ends
                  * with ENODATA, as stock's retirement poll reports it (`classify_unexecuted`). */
-                let mut ticks = if failed.is_none() {
-                    g.ring[idx].fw_times.read()
+                let fw_times = g.ring[idx].fw_times;
+                let words = if failed.is_none() {
+                    fw_times.words()
                 } else {
                     None
                 };
-                if g.ring[idx].fw_times.unexecuted(ticks.as_ref()) {
+                let mut ticks = words.filter(|t| fw_times.valid(t));
+                if fw_times.unexecuted(ticks.as_ref()) {
                     failed = Some(ENODATA);
                     ticks = None;
                 }
@@ -837,8 +846,13 @@ impl StampSlot {
                 }
                 let is_compute = g.ring[idx].is_compute;
                 let inner = &mut *g;
-                if let (Some(t), Some(usage)) = (ticks.as_ref(), inner.usage.as_ref()) {
-                    usage.charge(is_compute, t, &mut inner.covered);
+                /* Each stage with its own start and end is charged, as stock charges vertex and
+                 * fragment apart (g17/completion.rs:1066-1074): firmware need not write the
+                 * tiling end (stock's `diagnostic_ta_timestamp_upper`). */
+                if let (Some(t), Some(usage)) = (words.as_ref(), inner.usage.as_ref()) {
+                    if failed.is_none() {
+                        usage.charge(is_compute, t, &mut inner.covered);
+                    }
                 }
                 if let Some(ts_list) = g.ring[idx].timestamps.take() {
                     if failed.is_none() {
