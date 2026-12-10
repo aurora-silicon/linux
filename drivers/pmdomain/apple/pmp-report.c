@@ -3547,6 +3547,146 @@ int apple_pmp_report_set_t6030_gfx(struct device *supplier, bool enable)
 	return apple_pmp_report_t6030_gfx(supplier, &enable);
 }
 EXPORT_SYMBOL_GPL(apple_pmp_report_set_t6030_gfx);
+
+/*
+ * The T6031 report may be accessed: its firmware has not crashed (the flag
+ * latches, and the status word may then stay a stale READY), the PMP SRAM is
+ * usable and requests are not deferred for sleep. A crash or a sleep
+ * transition can arrive at any time, so this is checked before every access.
+ */
+static bool apple_pmp_report_t6031_live(const struct apple_pmp_report *rep)
+{
+	return !READ_ONCE(rep->crashed) && !READ_ONCE(rep->defer) && apple_sleep_pmp_sram_ok();
+}
+
+static int apple_pmp_report_t6031_read(const struct apple_pmp_report *rep, u32 off, u64 *val)
+{
+	if (!apple_pmp_report_t6031_live(rep))
+		return -EAGAIN;
+	*val = readq(rep->base + off);
+	return 0;
+}
+
+/*
+ * One T6031 AGX request step, confirmed only by a still READY report, a
+ * latched request and an acknowledgment of the new value:
+ * apple_pmp_report_set_state() returns 0 unacknowledged while requests are
+ * deferred or the firmware has stopped, and an ignored clear finds ACK low.
+ */
+static int apple_pmp_report_t6031_step(struct apple_pmp_report *rep, bool enable)
+{
+	u64 status, ack, req;
+	int ret;
+
+	if (!apple_pmp_report_t6031_live(rep))
+		return -EAGAIN;
+	ret = apple_pmp_report_set_state(rep, 13, enable, false);
+	if (!ret)
+		ret = apple_pmp_report_t6031_read(rep, rep->offsets->status, &status);
+	if (!ret)
+		ret = apple_pmp_report_t6031_read(rep, rep->offsets->actual, &ack);
+	if (!ret)
+		ret = apple_pmp_report_t6031_read(rep, rep->offsets->tgt_read, &req);
+	if (ret)
+		return ret;
+	if (status != PMP_REPORT_READY || !!(ack & BIT_ULL(13)) != enable ||
+	    !!(req & BIT_ULL(13)) != enable)
+		return -EIO;
+	return 0;
+}
+
+/*
+ * Clear the request after a failed enable (error @ret). Without a live report
+ * nothing is touched, and the request state is reported unknown, as it is when
+ * the clear cannot be confirmed.
+ */
+static void apple_pmp_report_t6031_rollback(struct apple_pmp_report *rep, int ret)
+{
+	u64 req, ack;
+	int err;
+
+	err = apple_pmp_report_t6031_live(rep) ?
+	      apple_pmp_report_set_state(rep, 13, false, false) : -EAGAIN;
+	if (!err)
+		err = apple_pmp_report_t6031_read(rep, rep->offsets->tgt_read, &req);
+	if (!err)
+		err = apple_pmp_report_t6031_read(rep, rep->offsets->actual, &ack);
+	if (err)
+		dev_warn(rep->dev, "T6031 AGX request state unknown after %d: rollback not confirmed (%d)\n",
+			 ret, err);
+	else if ((req | ack) & BIT_ULL(13))
+		dev_warn(rep->dev, "T6031 AGX request state unknown after %d: req %#llx, ack %#llx\n",
+			 ret, req, ack);
+}
+
+/**
+ * apple_pmp_report_t6031_gfx() - make the T6031 (M3 Max) PMP see the GPU
+ * @enable: set the AGX request (with a clear-then-set edge), or clear it
+ *
+ * The GPU is powered by its PMGR domain alone, with no RTKit vote, and nothing
+ * else sets its PTD request, so the PMP ignores the GPU's bandwidth demand and
+ * memory stays at its idle floor. AGX is the acknowledged soc-device ID 14
+ * (record 13) of the J516C table. As on T6030, a request made before the
+ * firmware runs is acknowledged without enabling bandwidth scaling, so
+ * enabling clears and sets it again. A failed enable is rolled back to clear;
+ * if that cannot be confirmed, the request state is reported unknown.
+ *
+ * Serialization: callers must not run this concurrently with itself; the one
+ * caller is G15 probe, once its firmware runs. The RCU read lock keeps the
+ * report alive across the entry check, both steps and the rollback, and each
+ * store takes the report lock, but sleep and wake (which set @defer and
+ * replay the request shadow) and a firmware crash are not excluded. Each
+ * register access therefore rechecks that the report is live, and the call
+ * stops with -EAGAIN when it is not.
+ *
+ * Return: 0 once confirmed; -ENODEV off T6031 or without exactly one T6031
+ * report; -EINVAL for an unexpected soc-device table; -EAGAIN when the report
+ * is not live or not READY; or the error of the failed step.
+ */
+int apple_pmp_report_t6031_gfx(bool enable)
+{
+	struct apple_pmp_report *rep, *found = NULL;
+	struct device_node *pmp = NULL;
+	const u8 *table = NULL;
+	int len = 0, ret = -ENODEV;
+	u64 status;
+
+	if (!of_machine_is_compatible("apple,t6031"))
+		return -ENODEV;
+
+	rcu_read_lock();
+	list_for_each_entry_rcu(rep, &apple_pmp_reports, list) {
+		if (rep->offsets != &apple_pmp_offsets_t6031)
+			continue;
+		if (found)
+			goto out;
+		found = rep;
+	}
+	if (!found)
+		goto out;
+	pmp = of_parse_phandle(found->dev->of_node, "apple,pmp", 0);
+	if (pmp && of_device_is_compatible(pmp, "apple,t6031-pmp-v2"))
+		table = of_get_property(pmp, "apple,tunable-soc-device", &len);
+	if (!apple_pmp_devices_valid(table, len > 0 ? len : 0, BIT_ULL(13), BIT_ULL(13), true) ||
+	    memcmp(table + 13 * PMP_SOC_DEVICE_SIZE + 116, "AGX\0\0\0\0\0", 8)) {
+		ret = -EINVAL;
+	} else if (apple_pmp_report_t6031_read(found, found->offsets->status, &status) ||
+		   status != PMP_REPORT_READY) {
+		ret = -EAGAIN;
+	} else {
+		ret = apple_pmp_report_t6031_step(found, false);
+		if (!ret && enable)
+			ret = apple_pmp_report_t6031_step(found, true);
+		if (ret && enable)
+			apple_pmp_report_t6031_rollback(found, ret);
+	}
+	of_node_put(pmp);
+out:
+	rcu_read_unlock();
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_pmp_report_t6031_gfx);
+
 /*
  * One 64-bit store of the whole request word. Never read a request entry
  * back after storing it: the read retires the pending PTD update before the
