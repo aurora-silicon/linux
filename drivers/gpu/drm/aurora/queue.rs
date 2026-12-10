@@ -540,6 +540,21 @@ pub(crate) const fn sibling_bind(from_kick: bool, has_claim: bool) -> SiblingBin
     }
 }
 
+/// Whether a KICK that keeps renders for the backlog worker takes the render-graph claim of its
+/// queue's second render pair (M5 Max, `pairs` > 1): when the queue has claimed that pair but
+/// not bound it (`claimed`, `bound`), so the worker's render may bind it (`bind_render_sibling`),
+/// and holds no such claim yet. A refused claim keeps the KICK: its renders then run on the first
+/// pair.
+pub(crate) const fn render_sibling_claim_at_kick(
+    renders: bool,
+    pairs: usize,
+    claimed: bool,
+    bound: bool,
+    has_claim: bool,
+) -> bool {
+    renders && pairs > 1 && claimed && !bound && !has_claim
+}
+
 /// Renders of one queue in flight before KICK waits for the oldest, each in its own descriptor,
 /// state and target-record slot: stock's depth for a queue on one render pair
 /// (`render_depth_for`, g17/pairs.rs:55-87), 64 on M5, whose scene table has 0x50 entries
@@ -4213,6 +4228,9 @@ struct QueueInner {
     /// A second render pair is claimed for the queue (`Queue::claim_render_sibling`): it is
     /// bound, or may be.
     render_sibling_claimed: bool,
+    /// The render-graph claim a KICK took for that pair, which the backlog worker binds
+    /// (`sibling_bind`); given back once the backlog is empty.
+    render_sibling_quota: Option<QuotaClaim>,
     /// Per render pair, the order it last took a render in (`render_pair`).
     render_order: [u64; RENDER_PAIRS_MAX],
     render_seq: u64,
@@ -4632,6 +4650,7 @@ impl Queue {
                     sksm_render: None,
                     render_sibling: None,
                     render_sibling_claimed: false,
+                    render_sibling_quota: None,
                     render_order: [0; RENDER_PAIRS_MAX],
                     render_seq: 0,
                     qid_claim: Some(qid_claim),
@@ -5312,8 +5331,9 @@ impl Queue {
             Some(prod) => prod,
             None => {
                 let Some(first) = g.backlog.first_mut() else {
-                    /* Nothing kept: a sibling QID claim taken for the worker goes back. */
+                    /* Nothing kept: sibling claims taken for the worker go back. */
                     g.sibling_claim = None;
+                    g.render_sibling_quota = None;
                     return Ok(Next::Idle);
                 };
                 if let Some(f) = first.pending_wait() {
@@ -5574,7 +5594,14 @@ impl Queue {
                                 Footprint::of(cmd).and_then(|f| self.render_overlap(&g, &f, None))
                             }
                             .map(|(pair, _)| pair);
-                            rend_pair = self.pick_render_pair(ddev, &mut g, join);
+                            let Some(pair) =
+                                self.pick_render_pair(ddev, &mut g, join, ring_prod.is_some())
+                            else {
+                                /* The second pair is bound on the backlog worker. */
+                                blocked = Some((ci, tmp_cons, None));
+                                return Err(EAGAIN);
+                            };
+                            rend_pair = pair;
                         }
                         let sr: &mut SksmRenderGraph = g.render_graph(rend_pair)?;
                         if let Err(r) = sr.ensure_targets(ddev, &self.vm, &layout) {
@@ -8225,6 +8252,17 @@ impl Queue {
         {
             g.sibling_claim = self.quota.claim(QuotaKind::Queue).ok();
         }
+        /* The M5 Max's second render pair the worker may bind: its render-graph claim, if the
+         * share has room. */
+        if render_sibling_claim_at_kick(
+            renders && !self.spec.is_classic(),
+            self.spec.render_pairs(),
+            g.render_sibling_claimed,
+            g.render_sibling.is_some(),
+            g.render_sibling_quota.is_some(),
+        ) {
+            g.render_sibling_quota = self.quota.claim(QuotaKind::SksmRenderGraph).ok();
+        }
         g.backlog.reserve(1, GFP_KERNEL)?;
         let fence = out.fence.take().ok_or(ENOMEM)?.defer();
         let was_idle = g.backlog.is_empty();
@@ -8540,15 +8578,19 @@ impl Queue {
 
     /// M5 Max: the render pair a render runs on (`render_pair`). The queue claims its second
     /// pair while it has no render in flight, as stock claims an owner's sibling, and binds it
-    /// when a render first takes it, as stock builds a claimed sibling then (`acquire_for`,
-    /// `claim_sibling`, g17/queue/admission.rs:357-470, 653-703). A second pair that cannot be
-    /// bound gives its claim back, and the render runs on the queue's own.
+    /// when a render first takes it, on the backlog worker, as stock builds a claimed sibling on
+    /// its publication worker (`acquire_for`, `claim_sibling`, g17/queue/admission.rs:357-470,
+    /// 653-703; `ensure_render`, g17/runtime/render/prepare.rs:921-950). A KICK (`from_kick`)
+    /// whose render takes it unbound takes its render-graph claim and gets `None`: the render is
+    /// kept for the worker (`sibling_bind`). A second pair that cannot be bound gives its claim
+    /// back, and the render runs on the queue's own.
     fn pick_render_pair(
         &self,
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         g: &mut QueueInner,
         join: Option<usize>,
-    ) -> usize {
+        from_kick: bool,
+    ) -> Option<usize> {
         let mut pairs = [(0usize, 0u64, false); RENDER_PAIRS_MAX];
         let own = &self.render_stamp_slot;
         pairs[0] = (own.in_flight(), g.render_order[0], own.sustained());
@@ -8563,14 +8605,30 @@ impl Queue {
         }
         let held = if g.render_sibling_claimed { 2 } else { 1 };
         let mut pair = render_pair(&pairs[..held], render_depth(true, RENDER_PAIRS_MAX), join);
-        if pair == 1 && g.render_sibling.is_none() && self.bind_render_sibling(ddev, g).is_err() {
-            self.unclaim_render_sibling();
-            g.render_sibling_claimed = false;
-            pair = 0;
+        if pair == 1 && g.render_sibling.is_none() {
+            let bound = match sibling_bind(from_kick, g.render_sibling_quota.is_some()) {
+                SiblingBind::ClaimAndKeep => {
+                    if g.render_sibling_quota.is_none() {
+                        g.render_sibling_quota = self.quota.claim(QuotaKind::SksmRenderGraph).ok();
+                    }
+                    if g.render_sibling_quota.is_some() {
+                        /* Before the order below: the worker picks again. */
+                        return None;
+                    }
+                    false
+                }
+                SiblingBind::Bind => self.bind_render_sibling(ddev, g).is_ok(),
+                SiblingBind::NoSibling => false,
+            };
+            if !bound {
+                self.unclaim_render_sibling();
+                g.render_sibling_claimed = false;
+                pair = 0;
+            }
         }
         g.render_seq = g.render_seq.wrapping_add(1);
         g.render_order[pair] = g.render_seq;
-        pair
+        Some(pair)
     }
 
     /// Claim a second render pair for the queue while one stays for the first pair of every open
@@ -8597,14 +8655,16 @@ impl Queue {
             .retain(|o| !core::ptr::eq(o.0, me));
     }
 
-    /// Bind the queue's claimed second render pair: a render graph of the file's share for pair
-    /// 1, with a stamp slot of its own, as stock builds a claimed sibling.
+    /// Bind the queue's claimed second render pair on the backlog worker, under the render-graph
+    /// claim a KICK took (`pick_render_pair`): a render graph for pair 1, with a stamp slot of its
+    /// own, as stock builds a claimed sibling.
     fn bind_render_sibling(
         &self,
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         g: &mut QueueInner,
     ) -> Result {
-        let claim = self.quota.claim(QuotaKind::SksmRenderGraph)?;
+        /* The graph counts against the process whose KICK took the claim. */
+        let claim = g.render_sibling_quota.take().ok_or(ENOSPC)?;
         let slot = Arc::pin_init(
             StampSlot::new(self.qid, self.vm.status_page_ptr()),
             GFP_KERNEL,

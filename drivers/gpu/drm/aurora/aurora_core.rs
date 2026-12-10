@@ -3546,6 +3546,28 @@ mod tests {
         assert!(!queue::sibling_claim_at_kick(true, 2, 1, true));
     }
 
+    /// An M5 Max queue's second render pair is bound on the backlog worker, never in a KICK, as
+    /// stock builds a claimed sibling pair on its publication worker (`ensure_render`,
+    /// g17/runtime/render/prepare.rs:921-950): a KICK whose render takes the pair unbound takes
+    /// its render-graph claim and keeps the render; a KICK kept whole takes it too while the pair
+    /// is claimed and unbound.
+    #[test]
+    fn test_render_sibling_from_worker() {
+        use queue::{render_sibling_claim_at_kick as at_kick, sibling_bind, SiblingBind};
+        /* The pick: a KICK claims and keeps, the worker binds under that claim or not at all. */
+        assert_eq!(sibling_bind(true, false), SiblingBind::ClaimAndKeep);
+        assert_eq!(sibling_bind(false, true), SiblingBind::Bind);
+        assert_eq!(sibling_bind(false, false), SiblingBind::NoSibling);
+        /* A kept KICK: renders, two pairs, the second claimed and unbound, no claim yet. */
+        assert!(at_kick(true, 2, true, false, false));
+        assert!(!at_kick(true, 2, true, false, true));
+        assert!(!at_kick(true, 2, true, true, false));
+        assert!(!at_kick(true, 2, false, false, false));
+        assert!(!at_kick(false, 2, true, false, false));
+        /* The M5 Pro and the G17P keep one pair per queue. */
+        assert!(!at_kick(true, 1, true, false, false));
+    }
+
     /// Two retired compute kicks of 100 us or more make a channel's work sustained, with stock's
     /// hysteresis (`heavy_run`, `sustained`, g17/pairs.rs:137-156).
     /// The M5 Pro keeps one render pair per queue at depth 64, and the M5 Max takes two at 32
