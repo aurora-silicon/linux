@@ -3156,7 +3156,6 @@ struct QueueInner {
     sksm_render_claim: Option<QuotaClaim>,
     last_was_compute: bool,
     last_comp_kick: Option<(u32, u64)>,
-    last_comp_visible: bool,
     last_fs_kick: Option<(u32, u64)>,
     pending_render_ts: bool,
     pending_comp_ts: bool,
@@ -3401,7 +3400,6 @@ impl Queue {
                     sksm_render_claim: None,
                     last_was_compute: true,
                     last_comp_kick: None,
-                    last_comp_visible: false,
                     last_fs_kick: None,
                     pending_render_ts: false,
                     pending_comp_ts: false,
@@ -4229,41 +4227,6 @@ impl Queue {
                                 }
                             }
                         }
-                    } else if self.spec.is_m5_family()
-                        && (cmd.render.ta_prior_compute != 0 || cmd.render.frag_prior_compute != 0)
-                        && self.stamp_slot.in_flight() > 0
-                        && !g.last_comp_visible
-                    {
-                        /* On M5 (HAL300), a firmware KickEntry dependency on an in-flight compute kick
-                         * is only coherent when the producer compute kick carried VISIBLE_COMPLETION
-                         * (device-visible cache flush at CDM end). Otherwise wait on the host before
-                         * entering the kick gate so the producer compute writes are globally visible. */
-                        if let Some(cf) = self.stamp_slot.latest_pending() {
-                            // SAFETY: `cf.raw()` is a live referenced `struct dma_fence`.
-                            let ret = unsafe {
-                                bindings::dma_fence_wait_timeout(
-                                    cf.raw(),
-                                    true,
-                                    bindings::__msecs_to_jiffies(wait_ms) as isize,
-                                )
-                            };
-                            if ret <= 0 {
-                                if ret == 0 {
-                                    self.fw.log_kick_timeout(
-                                        "m5_comp_vis_wait",
-                                        self.qid,
-                                        self.vm.asid,
-                                        self.stamp_slot.in_flight() as u32,
-                                        wait_ms,
-                                    );
-                                }
-                                return Err(if ret < 0 {
-                                    Error::from_errno(ret as i32)
-                                } else {
-                                    ETIMEDOUT
-                                });
-                            }
-                        }
                     }
 
                     if self.spec.is_m5_family() {
@@ -4294,7 +4257,6 @@ impl Queue {
                         if g.last_sksm_reset_gen != prep_rgen {
                             g.last_sksm_reset_gen = prep_rgen;
                             g.last_comp_kick = None;
-                            g.last_comp_visible = false;
                             g.last_fs_kick = None;
                         }
                         if is_compute {
@@ -4909,17 +4871,15 @@ impl Queue {
                                 );
                             }
                             g.last_comp_kick = Some((self.qid, kick_ts));
-                            g.last_comp_visible = (cmd.compute.compute_flags
-                            & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_VISIBLE_COMPLETION)
-                            != 0;
                             /* On M5 another queue of the VM may wait for this command in firmware
                              * once its stream ends with the memory-scoped flush, never while
                              * host-written timestamps of this queue are pending (stock
-                             * `source_eligibility`). */
-                            if is_m5
-                                && g.last_comp_visible
-                                && !self.stamp_slot.host_timestamps_pending()
-                            {
+                             * `source_eligibility`). A render of its own queue waits for it in
+                             * firmware either way. */
+                            let visible = cmd.compute.compute_flags
+                            & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_VISIBLE_COMPLETION
+                                != 0;
+                            if is_m5 && visible && !self.stamp_slot.host_timestamps_pending() {
                                 fence::export_source(
                                     &fence,
                                     FwSource {
