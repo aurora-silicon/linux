@@ -88,10 +88,12 @@ void *aurora_shim_dma_alloc(struct device *dev, size_t size, u64 *dma_out);
 void *aurora_shim_pt_alloc(struct device *dev, u64 *dma_out);
 void aurora_shim_dma_free(struct device *dev, size_t size, void *cpu, u64 dma);
 bool aurora_shim_cond_resched_or_fatal(void);
-void *aurora_shim_fw_alloc(struct device *dev, size_t size, u64 *pages_out,
-			   size_t max_pages, void **handle_out);
-void *aurora_shim_fw_alloc_wc(struct device *dev, size_t size, u64 *pages_out,
-			      size_t max_pages, void **handle_out);
+void *aurora_shim_mem_new(struct device *dev, size_t nr_pages,
+			  unsigned int flags);
+int aurora_shim_mem_add_chunk(void *handle, unsigned int order);
+int aurora_shim_mem_finish(void *handle, u64 *pages_out, size_t max_pages,
+			   void **cpu_out);
+long aurora_shim_mem_live(void);
 void aurora_shim_fw_free(void *handle);
 void *aurora_shim_work_alloc(void (*fn)(void *), void *ctx);
 bool aurora_shim_work_queue(void *work_ctx);
@@ -226,6 +228,14 @@ void aurora_shim_gem_set_ro_mmap(struct drm_gem_object *obj)
 	obj->funcs = &aurora_ro_shmem_funcs;
 }
 
+/*
+ * Copy @len bytes from @src (or zeros when @src is NULL) to @off in a shmem GEM
+ * object one page at a time and clean them to the point of coherency, for the
+ * GPU. Unlike a vmap of the whole object, this needs no large kernel mapping,
+ * which can fail under memory pressure for the tens of MiB the driver scrubs
+ * when pooled state changes owner. The pages are pinned for the device SG
+ * table, which the driver keeps for the object's lifetime anyway.
+ */
 /*
  * Copy @len bytes from @src (or zeros when @src is NULL) to @off in a shmem GEM
  * object one page at a time and clean them to the point of coherency, for the
@@ -615,105 +625,173 @@ void aurora_shim_dma_free(struct device *dev, size_t size, void *cpu, u64 dma)
 		kfree(cpu);
 }
 
+/*
+ * Pinned, never user-mapped memory: the driver's one source of the pages it owns
+ * and maps only for the GPU and its firmware, from firmware objects to graph
+ * pools. Nothing maps them into a process or exports them, so they need none of
+ * shmem's page cache, LRU or swap: each comes from the page allocator, zeroed
+ * (__GFP_ZERO, always, so no page reaches the GPU with what a previous owner left
+ * in it), in chunks of up to 2^order pages that the caller asks for one at a time
+ * (aurora_shim_mem_add_chunk; the order and its fallback are the caller's), each
+ * mapped for the device with dma_map_page() for its cache maintenance.
+ *
+ * AURORA_MEM_ACCOUNT charges the pages to the active memory cgroup
+ * (__GFP_ACCOUNT), as the backlog worker sets it to the file's. AURORA_MEM_VMAP
+ * gives the object one kernel mapping, write-combined with AURORA_MEM_WC (whose
+ * pages are cleaned and invalidated first).
+ */
+#define AURORA_MEM_WC		BIT(0)
+#define AURORA_MEM_VMAP		BIT(1)
+#define AURORA_MEM_ACCOUNT	BIT(2)
+
+struct aurora_mem_chunk {
+	struct page *page;
+	dma_addr_t dma;
+	unsigned int order;
+};
+
 struct aurora_fw_mem {
 	struct device *dev;
+	/* Every page of the object, in order, and its DMA address. */
 	struct page **pages;
 	dma_addr_t *dmas;
+	/* The chunks the pages came in, each freed as allocated. */
+	struct aurora_mem_chunk *chunks;
 	void *cpu;
 	size_t nr_pages;
+	size_t filled;
+	size_t nr_chunks;
+	unsigned int flags;
 	bool vmapped;
 };
 
-static void *aurora_shim_fw_alloc_common(struct device *dev, size_t size,
-					 u64 *pages_out, size_t max_pages,
-					 void **handle_out, bool writecombine)
+/* Objects allocated and not yet freed, for the KUnit cases. */
+static atomic_long_t aurora_mem_live = ATOMIC_LONG_INIT(0);
+
+void *aurora_shim_mem_new(struct device *dev, size_t nr_pages,
+			  unsigned int flags)
 {
-	size_t nr_pages = PAGE_ALIGN(size) >> PAGE_SHIFT;
 	struct aurora_fw_mem *m;
-	size_t i, mapped = 0;
 
-	if (!nr_pages || nr_pages > max_pages || !pages_out || !handle_out)
+	if (!nr_pages)
 		return NULL;
-
 	m = kzalloc(sizeof(*m), GFP_KERNEL);
 	if (!m)
 		return NULL;
 	m->dev = dev;
 	m->nr_pages = nr_pages;
+	m->flags = flags;
 	m->pages = kvcalloc(nr_pages, sizeof(*m->pages), GFP_KERNEL);
 	m->dmas = kvcalloc(nr_pages, sizeof(*m->dmas), GFP_KERNEL);
-	if (!m->pages || !m->dmas)
-		goto err_alloc;
-
-	for (i = 0; i < nr_pages; i++) {
-		m->pages[i] = alloc_page(GFP_KERNEL | __GFP_ZERO);
-		if (!m->pages[i])
-			goto err_pages;
-		if (writecombine)
-			aurora_shim_flush_inval_range_nodsb(page_address(m->pages[i]),
-							    PAGE_SIZE);
-		if (dev) {
-			m->dmas[i] = dma_map_page(dev, m->pages[i], 0, PAGE_SIZE,
-						  DMA_BIDIRECTIONAL);
-			if (dma_mapping_error(dev, m->dmas[i])) {
-				__free_page(m->pages[i]);
-				m->pages[i] = NULL;
-				goto err_pages;
-			}
-		} else {
-			m->dmas[i] = (dma_addr_t)page_to_phys(m->pages[i]);
-		}
-		pages_out[i] = (u64)m->dmas[i];
-		mapped = i + 1;
+	m->chunks = kvcalloc(nr_pages, sizeof(*m->chunks), GFP_KERNEL);
+	if (!m->pages || !m->dmas || !m->chunks) {
+		kvfree(m->chunks);
+		kvfree(m->dmas);
+		kvfree(m->pages);
+		kfree(m);
+		return NULL;
 	}
-	if (writecombine)
-		aurora_shim_dsb_sy();
+	atomic_long_inc(&aurora_mem_live);
+	return m;
+}
 
-	if (writecombine) {
-		m->cpu = vmap(m->pages, nr_pages, VM_MAP,
+/*
+ * Add one chunk of 2^@order zeroed pages after those already added. A chunk
+ * larger than a page is tried as the TTM pool tries one (ttm_pool.c
+ * ttm_pool_alloc_page): no emergency reserves, no retries, no warning, so the
+ * caller falls back to a smaller order at once: -ENOMEM.
+ */
+int aurora_shim_mem_add_chunk(void *handle, unsigned int order)
+{
+	struct aurora_fw_mem *m = handle;
+	gfp_t gfp = GFP_KERNEL | __GFP_ZERO;
+	struct page *page;
+	dma_addr_t dma;
+	size_t i, n;
+
+	if (!m || order > MAX_PAGE_ORDER)
+		return -EINVAL;
+	n = (size_t)1 << order;
+	if (n > m->nr_pages - m->filled)
+		return -EINVAL;
+	if (m->flags & AURORA_MEM_ACCOUNT)
+		gfp |= __GFP_ACCOUNT;
+	if (order)
+		gfp |= __GFP_NOMEMALLOC | __GFP_NORETRY | __GFP_NOWARN;
+	page = alloc_pages(gfp, order);
+	if (!page)
+		return -ENOMEM;
+	if (m->flags & AURORA_MEM_WC)
+		aurora_shim_flush_inval_range_nodsb(page_address(page),
+						    PAGE_SIZE << order);
+	if (m->dev) {
+		dma = dma_map_page(m->dev, page, 0, PAGE_SIZE << order,
+				   DMA_BIDIRECTIONAL);
+		if (dma_mapping_error(m->dev, dma)) {
+			__free_pages(page, order);
+			return -ENOMEM;
+		}
+	} else {
+		dma = (dma_addr_t)page_to_phys(page);
+	}
+	m->chunks[m->nr_chunks++] = (struct aurora_mem_chunk){
+		.page = page, .dma = dma, .order = order,
+	};
+	for (i = 0; i < n; i++) {
+		m->pages[m->filled + i] = page + i;
+		m->dmas[m->filled + i] = dma + i * PAGE_SIZE;
+	}
+	m->filled += n;
+	return 0;
+}
+
+/*
+ * Complete an object whose chunks hold all its pages: their DMA addresses go to
+ * @pages_out and, with AURORA_MEM_VMAP, its kernel mapping to @cpu_out (NULL
+ * otherwise). On failure the caller frees it (aurora_shim_fw_free).
+ */
+int aurora_shim_mem_finish(void *handle, u64 *pages_out, size_t max_pages,
+			   void **cpu_out)
+{
+	struct aurora_fw_mem *m = handle;
+	size_t i;
+
+	if (!m || !pages_out || !cpu_out || m->filled != m->nr_pages ||
+	    m->nr_pages > max_pages)
+		return -EINVAL;
+	for (i = 0; i < m->nr_pages; i++)
+		pages_out[i] = (u64)m->dmas[i];
+	if (m->flags & AURORA_MEM_WC)
+		aurora_shim_dsb_sy();
+	*cpu_out = NULL;
+	if (!(m->flags & AURORA_MEM_VMAP))
+		return 0;
+	if (m->flags & AURORA_MEM_WC) {
+		m->cpu = vmap(m->pages, m->nr_pages, VM_MAP,
 			      pgprot_writecombine(PAGE_KERNEL));
 		m->vmapped = true;
-	} else if (nr_pages == 1) {
+	} else if (m->nr_pages == 1) {
 		m->cpu = page_address(m->pages[0]);
 		m->vmapped = false;
 	} else {
-		m->cpu = vmap(m->pages, nr_pages, VM_MAP, PAGE_KERNEL);
+		m->cpu = vmap(m->pages, m->nr_pages, VM_MAP, PAGE_KERNEL);
 		m->vmapped = true;
 	}
-
 	if (!m->cpu)
-		goto err_pages;
-
-	*handle_out = m;
-	return m->cpu;
-
-err_pages:
-	for (i = 0; i < mapped; i++) {
-		if (dev)
-			dma_unmap_page(dev, m->dmas[i], PAGE_SIZE, DMA_BIDIRECTIONAL);
-		__free_page(m->pages[i]);
-	}
-err_alloc:
-	kvfree(m->dmas);
-	kvfree(m->pages);
-	kfree(m);
-	return NULL;
+		return -ENOMEM;
+	*cpu_out = m->cpu;
+	return 0;
 }
 
-void *aurora_shim_fw_alloc(struct device *dev, size_t size, u64 *pages_out,
-			   size_t max_pages, void **handle_out)
+long aurora_shim_mem_live(void)
 {
-	return aurora_shim_fw_alloc_common(dev, size, pages_out, max_pages,
-					   handle_out, false);
+	return atomic_long_read(&aurora_mem_live);
 }
 
-void *aurora_shim_fw_alloc_wc(struct device *dev, size_t size, u64 *pages_out,
-			      size_t max_pages, void **handle_out)
-{
-	return aurora_shim_fw_alloc_common(dev, size, pages_out, max_pages,
-					   handle_out, true);
-}
-
+/*
+ * Free an object of aurora_shim_mem_new(), complete or not, once nothing maps
+ * it for the GPU any more: its kernel mapping, then each chunk as allocated.
+ */
 void aurora_shim_fw_free(void *handle)
 {
 	struct aurora_fw_mem *m = handle;
@@ -723,16 +801,19 @@ void aurora_shim_fw_free(void *handle)
 		return;
 	if (m->vmapped && m->cpu)
 		vunmap(m->cpu);
-	for (i = 0; i < m->nr_pages; i++) {
-		if (!m->pages[i])
-			continue;
+	for (i = 0; i < m->nr_chunks; i++) {
+		struct aurora_mem_chunk *c = &m->chunks[i];
+
 		if (m->dev)
-			dma_unmap_page(m->dev, m->dmas[i], PAGE_SIZE, DMA_BIDIRECTIONAL);
-		__free_page(m->pages[i]);
+			dma_unmap_page(m->dev, c->dma, PAGE_SIZE << c->order,
+				       DMA_BIDIRECTIONAL);
+		__free_pages(c->page, c->order);
 	}
+	kvfree(m->chunks);
 	kvfree(m->dmas);
 	kvfree(m->pages);
 	kfree(m);
+	atomic_long_dec(&aurora_mem_live);
 }
 
 struct aurora_work_ctx {

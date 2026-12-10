@@ -5340,6 +5340,81 @@ mod tests {
         assert_eq!(wait(false, false, B, B), W::TimedOut);
     }
 
+    /// The driver's pinned pages come in chunks of up to 2^`max_order` pages; a chunk larger than
+    /// a page that the allocator refuses caps every later one below its order, down to single
+    /// pages, and only a refused single page fails the object.
+    #[test]
+    fn test_mem_chunk_fallback() {
+        use shim::{chunk_order as order, fill_chunks as fill};
+        assert_eq!(order(1, 6), 0);
+        assert_eq!(order(64, 6), 6);
+        assert_eq!(order(63, 6), 5);
+        assert_eq!(order(100, 0), 0);
+        /* Everything granted: 100 pages in chunks of 64, 32 and 4. */
+        let mut seen = [0u32; 16];
+        let mut n = 0usize;
+        let chunks = fill(100, 6, |o| {
+            if let Some(slot) = seen.get_mut(n) {
+                *slot = o;
+            }
+            n += 1;
+            Ok(())
+        });
+        assert_eq!(chunks, Ok(3));
+        assert_eq!(&seen[..3], &[6, 5, 2]);
+        /* Nothing above order 2: 16 and 8 refused once each, then five chunks of 4. */
+        let mut seen = [0u32; 16];
+        let mut n = 0usize;
+        let chunks = fill(20, 6, |o| {
+            if let Some(slot) = seen.get_mut(n) {
+                *slot = o;
+            }
+            n += 1;
+            if o > 2 {
+                Err(ENOMEM)
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(chunks, Ok(5));
+        assert_eq!(n, 7);
+        assert_eq!(&seen[..7], &[4, 3, 2, 2, 2, 2, 2]);
+        /* A single page refused fails the object; any other error at once. */
+        assert_eq!(fill(3, 6, |_| Err(ENOMEM)), Err(ENOMEM));
+        let mut tries = 0u32;
+        let failed = fill(64, 6, |_| {
+            tries += 1;
+            Err(EINVAL)
+        });
+        assert_eq!(failed, Err(EINVAL));
+        assert_eq!(tries, 1);
+    }
+
+    /// Chunked, accounted pinned pages are zeroed when they are handed out, also right after a
+    /// dirtied object of the same size went back, and every object is freed once.
+    #[test]
+    fn test_mem_alloc_chunks_zeroed() {
+        let opts = shim::MemOpts {
+            map: shim::MemMap::WriteBack,
+            max_order: 6,
+            account: true,
+        };
+        let live = shim::mem_live();
+        let size = 70 * chip::PAGE_SIZE;
+        for _ in 0..2 {
+            let (cpu, pages, handle) = ok!(shim::mem_alloc(core::ptr::null_mut(), size, opts));
+            assert_eq!(shim::mem_live(), live + 1);
+            // SAFETY: `mem_alloc` maps `size` bytes at `cpu` until `fw_free(handle)`.
+            let bytes = unsafe { core::slice::from_raw_parts_mut(cpu, size) };
+            let nonzero = bytes.iter().filter(|&&b| b != 0).count();
+            bytes.fill(0x5a);
+            shim::fw_free(handle);
+            assert_eq!(pages.len(), 70);
+            assert_eq!(nonzero, 0);
+            assert_eq!(shim::mem_live(), live);
+        }
+    }
+
     /// The backlog worker builds a queue's graphs without holding its lock: a second KICK during
     /// a build takes the lock at once, as stock's submit never waits for its publication worker
     /// (g17/runtime.rs:4838-4896). What was built is put in place under the lock, or handed back

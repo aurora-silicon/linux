@@ -83,20 +83,20 @@ extern "C" {
     fn aurora_shim_pt_alloc(dev: *mut bindings::device, dma_out: *mut u64) -> *mut c_void;
     fn aurora_shim_dma_free(dev: *mut bindings::device, size: usize, cpu: *mut c_void, dma: u64);
     fn aurora_shim_cond_resched_or_fatal() -> bool;
-    fn aurora_shim_fw_alloc(
+    fn aurora_shim_mem_new(
         dev: *mut bindings::device,
-        size: usize,
+        nr_pages: usize,
+        flags: c_uint,
+    ) -> *mut FwMemHandle;
+    fn aurora_shim_mem_add_chunk(handle: *mut FwMemHandle, order: c_uint) -> c_int;
+    fn aurora_shim_mem_finish(
+        handle: *mut FwMemHandle,
         pages_out: *mut u64,
         max_pages: usize,
-        handle_out: *mut *mut FwMemHandle,
-    ) -> *mut c_void;
-    fn aurora_shim_fw_alloc_wc(
-        dev: *mut bindings::device,
-        size: usize,
-        pages_out: *mut u64,
-        max_pages: usize,
-        handle_out: *mut *mut FwMemHandle,
-    ) -> *mut c_void;
+        cpu_out: *mut *mut c_void,
+    ) -> c_int;
+    #[cfg(CONFIG_KUNIT = "y")]
+    fn aurora_shim_mem_live() -> core::ffi::c_long;
     fn aurora_shim_fw_free(handle: *mut FwMemHandle);
     fn aurora_shim_work_alloc(
         fn_cb: unsafe extern "C" fn(*mut c_void),
@@ -492,24 +492,74 @@ pub(crate) fn dma_free(dev: *mut bindings::device, size: usize, cpu: *mut u8, dm
     }
 }
 
-pub(crate) fn fw_alloc(
-    dev: *mut bindings::device,
-    size: usize,
-) -> Option<(*mut u8, KVec<u64>, *mut FwMemHandle)> {
-    fw_alloc_inner(dev, size, false)
+/// How the driver's pinned, never user-mapped memory (`mem_alloc`) is mapped in the kernel.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(crate) enum MemMap {
+    /// One cacheable mapping of the whole object.
+    WriteBack,
+    /// One write-combined mapping of the whole object.
+    WriteCombined,
 }
 
-pub(crate) fn fw_alloc_wc(
-    dev: *mut bindings::device,
-    size: usize,
-) -> Option<(*mut u8, KVec<u64>, *mut FwMemHandle)> {
-    fw_alloc_inner(dev, size, true)
+/// What `mem_alloc` allocates: its kernel mapping, its largest chunk (2^`max_order` pages), and
+/// whether its pages are charged to the active memory cgroup (`__GFP_ACCOUNT`).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(crate) struct MemOpts {
+    pub(crate) map: MemMap,
+    pub(crate) max_order: u32,
+    pub(crate) account: bool,
 }
 
-fn fw_alloc_inner(
+/* `aurora_shim_mem_new` flags. */
+const MEM_WC: c_uint = 1 << 0;
+const MEM_VMAP: c_uint = 1 << 1;
+const MEM_ACCOUNT: c_uint = 1 << 2;
+
+/// The order of the next chunk of an object that still needs `left` pages: the largest at most
+/// `cap` whose chunk fits.
+pub(crate) const fn chunk_order(left: usize, cap: u32) -> u32 {
+    let mut order = cap;
+    while order > 0 && (1usize << order) > left {
+        order -= 1;
+    }
+    order
+}
+
+/// Fill an object of `pages` pages with chunks of at most 2^`max_order` pages, each from
+/// `chunk(order)`. A chunk larger than a page that cannot be had (ENOMEM) caps every later one
+/// below its order, down to single pages; a page that cannot be had fails the object (ENOMEM),
+/// as any other error does. Returns how many chunks it took.
+pub(crate) fn fill_chunks(
+    pages: usize,
+    max_order: u32,
+    mut chunk: impl FnMut(u32) -> Result,
+) -> Result<usize> {
+    let mut cap = max_order;
+    let mut left = pages;
+    let mut chunks = 0usize;
+    while left > 0 {
+        let order = chunk_order(left, cap);
+        match chunk(order) {
+            Ok(()) => {
+                left -= 1usize << order;
+                chunks += 1;
+            }
+            Err(e) if e == ENOMEM && order > 0 => cap = order - 1,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(chunks)
+}
+
+/// Pinned memory the driver owns and maps only for the GPU and its firmware, never into a process
+/// nor exported: `size` bytes of zeroed pages from the page allocator in chunks (`fill_chunks`),
+/// each mapped for `dev` (DMA addresses, or physical ones without a device), with the kernel
+/// mapping and accounting `opts` asks for. Returns the kernel mapping, the DMA address of each
+/// page, and the handle `fw_free` frees once nothing maps the pages.
+pub(crate) fn mem_alloc(
     dev: *mut bindings::device,
     size: usize,
-    wc: bool,
+    opts: MemOpts,
 ) -> Option<(*mut u8, KVec<u64>, *mut FwMemHandle)> {
     let nr_pages = size.div_ceil(crate::chip::PAGE_SIZE);
     if nr_pages == 0 {
@@ -519,25 +569,69 @@ fn fw_alloc_inner(
     for _ in 0..nr_pages {
         pages.push(0, GFP_KERNEL).ok()?;
     }
-    let mut handle = core::ptr::null_mut();
-    // SAFETY: `pages` holds `nr_pages` entries and `handle` is a valid stack out-pointer.
-    let cpu = unsafe {
-        if wc {
-            aurora_shim_fw_alloc_wc(dev, size, pages.as_mut_ptr(), nr_pages, &mut handle)
-        } else {
-            aurora_shim_fw_alloc(dev, size, pages.as_mut_ptr(), nr_pages, &mut handle)
-        }
-    };
-    if cpu.is_null() || handle.is_null() {
+    let flags = match opts.map {
+        MemMap::WriteBack => MEM_VMAP,
+        MemMap::WriteCombined => MEM_VMAP | MEM_WC,
+    } | if opts.account { MEM_ACCOUNT } else { 0 };
+    // SAFETY: a new object of `nr_pages` pages, freed below on failure.
+    let handle = unsafe { aurora_shim_mem_new(dev, nr_pages, flags) };
+    if handle.is_null() {
+        return None;
+    }
+    let filled = fill_chunks(nr_pages, opts.max_order, |order| {
+        // SAFETY: `handle` is the live object above; it checks the chunk fits.
+        to_result(unsafe { aurora_shim_mem_add_chunk(handle, order) })
+    });
+    let mut cpu = core::ptr::null_mut();
+    let finished = filled.and_then(|_| {
+        // SAFETY: `pages` holds `nr_pages` entries and `cpu` is a valid stack out-pointer.
+        to_result(unsafe { aurora_shim_mem_finish(handle, pages.as_mut_ptr(), nr_pages, &mut cpu) })
+    });
+    if finished.is_err() {
+        fw_free(handle);
         return None;
     }
     Some((cpu.cast::<u8>(), pages, handle))
 }
 
+/// A firmware object's memory: single zeroed pages with one cacheable kernel mapping, kernel
+/// memory (`mem_alloc`).
+pub(crate) fn fw_alloc(
+    dev: *mut bindings::device,
+    size: usize,
+) -> Option<(*mut u8, KVec<u64>, *mut FwMemHandle)> {
+    let opts = MemOpts {
+        map: MemMap::WriteBack,
+        max_order: 0,
+        account: false,
+    };
+    mem_alloc(dev, size, opts)
+}
+
+/// `fw_alloc` with one write-combined kernel mapping.
+pub(crate) fn fw_alloc_wc(
+    dev: *mut bindings::device,
+    size: usize,
+) -> Option<(*mut u8, KVec<u64>, *mut FwMemHandle)> {
+    let opts = MemOpts {
+        map: MemMap::WriteCombined,
+        max_order: 0,
+        account: false,
+    };
+    mem_alloc(dev, size, opts)
+}
+
+/// Objects of `mem_alloc` not yet freed (`fw_free`).
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) fn mem_live() -> core::ffi::c_long {
+    // SAFETY: reads a counter.
+    unsafe { aurora_shim_mem_live() }
+}
+
 #[inline]
 pub(crate) fn fw_free(handle: *mut FwMemHandle) {
     if !handle.is_null() {
-        // SAFETY: `handle` was returned by `fw_alloc`.
+        // SAFETY: `handle` was returned by `mem_alloc`.
         unsafe { aurora_shim_fw_free(handle) };
     }
 }
