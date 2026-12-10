@@ -1027,6 +1027,8 @@ struct apple_sleep {
 	/* The board's full lists: the SoC's, or with ps_adt those the live ADT marks */
 	struct apple_sleep_words ps_all;
 	struct apple_sleep_words ps_aon_all;
+	/* A ps_adt list the ADT didn't give: deep sleep is refused, s2idle reads no list */
+	bool ps_unread;
 	/* For each word of ps_all and ps_aon_all: at the commit, as the wake found it, late */
 	u32 *ps_commit;
 	u32 *ps_aon_commit;
@@ -8556,6 +8558,9 @@ static int apple_sleep_valid(suspend_state_t state)
 {
 	if (state != PM_SUSPEND_MEM)
 		return 0;
+	/* Without the board's lists a deep sleep can't save or restore its words: not offered. */
+	if (apple_sleep && apple_sleep->ps_unread)
+		return 0;
 	return !apple_sleep || (!apple_sleep->untested && !apple_sleep->fewer_cpus) ||
 	       READ_ONCE(sleep_deep);
 }
@@ -10342,8 +10347,8 @@ static int apple_sleep_probe(struct platform_device *pdev)
 	}
 
 	dev_info(dev, "deep sleep %s: boot object resumes %llu\n",
-		 mem_sleep_current == PM_SUSPEND_MEM ? "is the default" :
-		 "available, not the default", READ_ONCE(s->mbox->resumes));
+		 s->ps_unread ? "is off" : mem_sleep_current == PM_SUSPEND_MEM ?
+		 "is the default" : "available, not the default", READ_ONCE(s->mbox->resumes));
 
 	return 0;
 }

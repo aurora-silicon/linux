@@ -247,72 +247,87 @@ static int sleep_adt_find(struct resource *res)
 	return ret;
 }
 
+/* The DT resources the ADT's words are offsets into, in the order of the lists */
+static const char *const sleep_adt_ps_names[] = { "ps", "ps-aon" };
+
 /*
- * The board's full lists: the SoC's, and on a SoC with ps_adt each one its table leaves
- * empty is every word the ADT marks in that block ("ps", then "ps-aon").
+ * Fills each list the SoC leaves empty with every word @adt (@size bytes, NULL when there is no
+ * ADT) marks in that one of @res. A tree that can't be read, or that marks no word for such a
+ * list, leaves the list empty and refuses deep sleep only: the driver stays bound, and s2idle
+ * reads no list. A failed allocation is the only error.
  */
-static int apple_sleep_ps_lists(struct apple_sleep *s)
+static int sleep_adt_ps_lists(struct apple_sleep *s, const u8 *adt, size_t size,
+			      const struct resource *res)
 {
-	static const char *const names[] = { "ps", "ps-aon" };
 	struct apple_sleep_words *lists[] = { &s->ps_all, &s->ps_aon_all };
-	const struct apple_sleep_soc *soc = s->soc;
-	struct device_node *np = s->dev->of_node;
-	struct device *dev = s->dev;
-	struct resource res[ARRAY_SIZE(names)], adt_res;
-	unsigned int count[ARRAY_SIZE(names)];
-	u32 *words[ARRAY_SIZE(names)] = {};
+	unsigned int count[ARRAY_SIZE(sleep_adt_ps_names)];
+	u32 *words[ARRAY_SIZE(sleep_adt_ps_names)] = {};
 	unsigned int i;
-	void *adt;
 	int ret;
 
-	s->ps_all = soc->ps_all;
-	s->ps_aon_all = soc->ps_aon_all;
-	if (!soc->ps_adt)
-		return 0;
-
-	for (i = 0; i < ARRAY_SIZE(names); i++) {
-		ret = of_property_match_string(np, "reg-names", names[i]);
-		if (ret >= 0)
-			ret = of_address_to_resource(np, ret, &res[i]);
-		if (ret)
-			return dev_err_probe(dev, ret, "no %s registers\n", names[i]);
-	}
-	ret = sleep_adt_find(&adt_res);
-	if (ret)
-		return dev_err_probe(dev, ret,
-				     "no ADT, whose /arm-io/pmgr ps-regs has the power words\n");
-	adt = memremap(adt_res.start, resource_size(&adt_res), MEMREMAP_WB);
-	if (!adt)
-		return -ENOMEM;
-
-	ret = sleep_adt_ps_words(adt, resource_size(&adt_res), res, ARRAY_SIZE(names), words,
-				 count);
-	for (i = 0; !ret && i < ARRAY_SIZE(names); i++) {
+	ret = adt ? sleep_adt_ps_words(adt, size, res, ARRAY_SIZE(lists), words, count) : -ENODEV;
+	for (i = 0; !ret && i < ARRAY_SIZE(lists); i++) {
 		if (lists[i]->count)
 			continue;
 		if (!count[i]) {
 			ret = -ENODATA;
 			break;
 		}
-		words[i] = devm_kcalloc(dev, count[i], sizeof(u32), GFP_KERNEL);
+		words[i] = devm_kcalloc(s->dev, count[i], sizeof(u32), GFP_KERNEL);
 		if (!words[i])
-			ret = -ENOMEM;
+			return -ENOMEM;
 	}
 	if (!ret)
-		ret = sleep_adt_ps_words(adt, resource_size(&adt_res), res, ARRAY_SIZE(names),
-					 words, count);
-	memunmap(adt);
-	if (ret)
-		return dev_err_probe(dev, ret,
-				     "cannot read the power words from the ADT's /arm-io/pmgr ps-regs\n");
+		ret = sleep_adt_ps_words(adt, size, res, ARRAY_SIZE(lists), words, count);
+	if (ret) {
+		s->ps_unread = true;
+		dev_warn(s->dev, "no power words from the ADT's /arm-io/pmgr ps-regs (%pe): deep sleep is refused, s2idle is unaffected\n",
+			 ERR_PTR(ret));
+		return 0;
+	}
 
-	for (i = 0; i < ARRAY_SIZE(names); i++) {
+	for (i = 0; i < ARRAY_SIZE(lists); i++) {
 		if (!words[i])
 			continue;
 		lists[i]->offset = words[i];
 		lists[i]->count = count[i];
-		dev_info(dev, "%u power words in %s, from the ADT\n", count[i], names[i]);
+		dev_info(s->dev, "%u power words in %s, from the ADT\n", count[i],
+			 sleep_adt_ps_names[i]);
 	}
 
 	return 0;
+}
+
+/*
+ * The board's full lists: the SoC's, and on a SoC with ps_adt each one its table leaves
+ * empty is every word the ADT marks in that block ("ps", then "ps-aon").
+ */
+static int apple_sleep_ps_lists(struct apple_sleep *s)
+{
+	struct resource res[ARRAY_SIZE(sleep_adt_ps_names)], adt_res;
+	struct device_node *np = s->dev->of_node;
+	void *adt = NULL;
+	unsigned int i;
+	int ret;
+
+	s->ps_all = s->soc->ps_all;
+	s->ps_aon_all = s->soc->ps_aon_all;
+	if (!s->soc->ps_adt)
+		return 0;
+
+	for (i = 0; i < ARRAY_SIZE(sleep_adt_ps_names); i++) {
+		ret = of_property_match_string(np, "reg-names", sleep_adt_ps_names[i]);
+		if (ret >= 0)
+			ret = of_address_to_resource(np, ret, &res[i]);
+		if (ret)
+			return dev_err_probe(s->dev, ret, "no %s registers\n",
+					     sleep_adt_ps_names[i]);
+	}
+	if (!sleep_adt_find(&adt_res))
+		adt = memremap(adt_res.start, resource_size(&adt_res), MEMREMAP_WB);
+	ret = sleep_adt_ps_lists(s, adt, adt ? resource_size(&adt_res) : 0, res);
+	if (adt)
+		memunmap(adt);
+
+	return ret;
 }
