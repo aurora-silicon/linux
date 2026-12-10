@@ -116,6 +116,14 @@ impl Policy {
         gpu_bound_rx_util_min: None,
         ..Self::DEFAULT
     };
+
+    /// The T6041 (M4 Max) policy: full refill floor and unclamped RT completion receive thread,
+    /// matching [`Policy::M5`] so GPU-bound RTKit completions are not clamped down to E-cores.
+    pub(crate) const T6041: Self = Self {
+        floor_percent: 100,
+        gpu_bound_rx_util_min: None,
+        ..Self::DEFAULT
+    };
 }
 
 struct Detector {

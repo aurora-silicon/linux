@@ -56,6 +56,7 @@ pub(super) const BASE: Config = Config {
     gpu_generation: GpuGen::G16,
     max_mesh_workgroups: 0,
     firmware: fw::variant::Firmware::Identified(&[]),
+    feed_policy: &crate::g17::feed::Policy::T6041,
     core_layout: CoreLayout {
         cores: Some((4, 40)),
         alternate_core_masks: None,

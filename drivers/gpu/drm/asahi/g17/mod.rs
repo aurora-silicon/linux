@@ -42,7 +42,7 @@ mod trace;
 pub(crate) use dependency::inherited_error;
 mod capacity;
 mod event;
-mod feed;
+pub(crate) mod feed;
 mod fence;
 mod freelist;
 pub(crate) mod fw;
@@ -277,6 +277,8 @@ pub(crate) struct Config {
     pub(crate) max_mesh_workgroups: u32,
     /// The firmware builds this SoC runs.
     pub(crate) firmware: fw::variant::Firmware,
+    /// Per-SoC host CPU feed and completion-receive policy.
+    pub(crate) feed_policy: &'static feed::Policy,
     /// Layouts of the command buffers that follow the GPU's core layout.
     pub(crate) core_layout: CoreLayout,
 }
@@ -2414,11 +2416,7 @@ impl Gpu {
         // Firmware command timestamps count the system time base at its own 24 MHz, not at
         // the CPU counter's rate (CNTFRQ_EL0 is 1 GHz on T6040 and T8140).
         let feed = feed::Feed::new(
-            if m5 {
-                &feed::Policy::M5
-            } else {
-                &feed::Policy::DEFAULT
-            },
+            cfg.feed_policy,
             crate::hw::t8140::resources::COMMAND_TIMESTAMP_HZ,
         )?;
         let alternate = cfg.core_layout.cores.is_some_and(|(clusters, cores)| {

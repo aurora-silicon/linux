@@ -50,6 +50,7 @@ pub(crate) const PROBE: Config = Config {
     gpu_generation: GpuGen::G17,
     max_mesh_workgroups: 0,
     firmware: crate::g17::fw::variant::Firmware::Fixed(&crate::g17::fw::variant::V26A428_M5),
+    feed_policy: &crate::g17::feed::Policy::M5,
     core_layout: CoreLayout {
         cores: None,
         alternate_core_masks: None,

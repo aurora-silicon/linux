@@ -65,6 +65,7 @@ pub(crate) const CONFIG: Config = Config {
     sleep_restart: true,
     hib_keep_clients: false,
     firmware: crate::g17::fw::variant::Firmware::Fixed(&crate::g17::fw::variant::V26A428),
+    feed_policy: &crate::g17::feed::Policy::DEFAULT,
     // The layouts the A18 Pro has always run with.
     core_layout: crate::g17::CoreLayout {
         cores: None,
