@@ -1401,6 +1401,17 @@
   },
   {
    "builds": [
+    "26B123",
+    "26B131"
+   ],
+   "file": "drivers/media/platform/apple/ave/ave.h",
+   "kind": "ave-crc",
+   "name": "AVE_FW_TEXT_CRC_T8140_26B123",
+   "value": "0xa945c267",
+   "verdict": "MATCH"
+  },
+  {
+   "builds": [
     "26A428"
    ],
    "file": "drivers/media/platform/apple/ave/ave.h",
