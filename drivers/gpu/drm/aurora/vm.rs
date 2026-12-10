@@ -1489,12 +1489,18 @@ impl Vm {
                 }
             };
             let fs_stamp_cpu = (pipe.rgraph.cpu as usize) + CL_R_FS_USER_STAMP_OFF;
+            let watch = crate::fw::ProgressWatch {
+                timeout_ms: crate::module_parameters::hang_timeout_ms.value(),
+                tiling_stamp_cpu: (pipe.rgraph.cpu as usize) + CL_R_TA_USER_STAMP_OFF,
+                unit: pipe.pair_id,
+            };
             fw.register_slot(
                 pipe.fs_event_id,
                 slot.clone(),
                 fs_stamp_cpu,
                 self.asid,
                 pipe.ta_event_id,
+                Some(watch),
             );
             *guard = Some(VmClassicRenderState {
                 fw: fw.clone(),

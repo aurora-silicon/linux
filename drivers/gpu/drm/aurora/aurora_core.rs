@@ -1752,6 +1752,40 @@ mod tests {
     }
 
     #[test]
+    fn test_progress_since() {
+        let slot = kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(16, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        )
+        .unwrap();
+        /* Idle: nothing to watch. */
+        assert_eq!(slot.progress_since(), None);
+        let before = fence::now_ns();
+        let (_, s1) = slot.push(true).unwrap();
+        let first = slot.progress_since().unwrap();
+        assert!(first >= before);
+        /* A command queued behind a pending one does not move the clock. */
+        let (_, s2) = slot.push(true).unwrap();
+        assert_eq!(slot.progress_since(), Some(first));
+        /* The first one retires: the next one starts about now. */
+        assert_eq!(slot.retire_hardirq(s1, 1), 1);
+        assert!(slot.progress_since().unwrap() >= first);
+        /* A moved stage is progress too; on an idle slot it is nothing. */
+        let later = fence::now_ns();
+        slot.note_progress(later);
+        assert_eq!(slot.progress_since(), Some(later));
+        assert_eq!(slot.retire_hardirq(s2, 1), 1);
+        assert_eq!(slot.progress_since(), None);
+        slot.note_progress(fence::now_ns());
+        assert_eq!(slot.progress_since(), None);
+        /* An aborted slot is idle. */
+        let _ = slot.push(true).unwrap();
+        assert!(slot.progress_since().is_some());
+        slot.abort_all(ETIMEDOUT);
+        assert_eq!(slot.progress_since(), None);
+    }
+
+    #[test]
     fn test_fw_wait_sources() {
         use kernel::dma_fence::RawDmaFence;
         let slot = kernel::sync::Arc::pin_init(

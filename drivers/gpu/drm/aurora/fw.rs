@@ -936,6 +936,18 @@ extern "C" fn report_wedged_work_cb(ctx: *mut c_void) {
     fw.report_wedged();
 }
 
+extern "C" fn progress_watchdog_cb(ctx: *mut c_void) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: `ctx` is `&Firmware`, and `Firmware`'s drop cancels and frees this work first.
+    let fw = unsafe { &*(ctx.cast::<Firmware>()) };
+    fw.check_progress();
+}
+
+/// Classic `priv_cluster` offset of the firmware's recovery phase word (`run_classic_recovery`).
+const CLASSIC_RECOVERY_PHASE_OFF: usize = 0x18000 + 0x5190;
+
 extern "C" fn classic_recovery_work_cb(ctx: *mut c_void) {
     if ctx.is_null() {
         return;
@@ -1192,6 +1204,24 @@ struct SlotEntry {
     aux_qid: u32,
     /// Unique per registration (`register_slot`): tells a QID's owners apart.
     reg_gen: u64,
+    /// How the progress watchdog watches the slot (`check_progress`); `None` for SKSM.
+    watch: Option<ProgressWatch>,
+    /// The tiling stamp the watchdog last read (`ProgressWatch::tiling_stamp_cpu`).
+    tiling_seen: u32,
+}
+
+/// How the progress watchdog watches a Classic slot (`Firmware::check_progress`): a pipe or
+/// pair whose oldest pending command makes no progress for `timeout_ms` fail-stops the GPU, as
+/// stock G16 fail-stops on its administrative completion-stamp deadline (`check_hangs`,
+/// g16/recovery.rs:196-300).
+#[derive(Clone, Copy)]
+pub(crate) struct ProgressWatch {
+    pub(crate) timeout_ms: u32,
+    /// A render pair's tiling (TA) stamp cell, whose moves are progress too, as in stock's
+    /// progress pass (g16/poll.rs:2055-2091); 0 for a compute pipe.
+    pub(crate) tiling_stamp_cpu: usize,
+    /// For the log: the pair's or pipe's id.
+    pub(crate) unit: u32,
 }
 
 struct KilledCookies {
@@ -1256,6 +1286,8 @@ pub(crate) struct Firmware {
     reset_gen: AtomicU64,
     classic_recovery_work: AtomicU64,
     classic_recovery_active: AtomicBool,
+    /// Classic: the progress watchdog (`check_progress`), armed while work is in flight.
+    progress_watchdog: AtomicU64,
     /// Sends the DRM wedged uevent after a fail-stop, in task context (`report_wedged_work_cb`).
     wedged_work: AtomicU64,
     /// Classic: the CPU address of the Globals the p-state ceiling selectors live in, and the
@@ -1440,6 +1472,7 @@ impl Firmware {
                 fw_event_log_last_tick: AtomicU64::new(0),
                 reset_gen: AtomicU64::new(0),
                 classic_recovery_work: AtomicU64::new(0),
+                progress_watchdog: AtomicU64::new(0),
                 wedged_work: AtomicU64::new(0),
                 classic_globals_cpu: AtomicU64::new(0),
                 classic_ceiling: AtomicU32::new(0),
@@ -1555,6 +1588,15 @@ impl Firmware {
         fw.wedged_work.store(ww as usize as u64, Ordering::Release);
 
         if spec.is_classic() {
+            let pw = shim::delayed_work_alloc(
+                progress_watchdog_cb,
+                Arc::as_ptr(&fw).cast::<Firmware>() as *mut c_void,
+            );
+            if pw.is_null() {
+                return Err(ENOMEM);
+            }
+            fw.progress_watchdog
+                .store(pw as usize as u64, Ordering::Release);
             fw.boot_classic(topo, opp, asc)?;
         } else {
             let w = shim::work_alloc(
@@ -4515,6 +4557,21 @@ impl Firmware {
         self.classic_recovery_active.load(Ordering::Acquire)
     }
 
+    /// Classic: the firmware's recovery phase word (`run_classic_recovery`), nonzero while
+    /// firmware runs a recovery of its own; 0 before the rings exist.
+    fn classic_recovery_phase(&self) -> u32 {
+        let priv_cpu = self.priv_cpu_ptr.load(Ordering::Acquire) as usize as *mut u8;
+        if priv_cpu.is_null() || !self.spec.is_classic() {
+            return 0;
+        }
+        // SAFETY: `priv_cluster` covers the phase word and stays valid until `shutdown()`.
+        unsafe {
+            let p = priv_cpu.add(CLASSIC_RECOVERY_PHASE_OFF);
+            shim::flush_inval_range(p, 64);
+            u32::from_le(core::ptr::read_volatile(p.cast::<u32>()))
+        }
+    }
+
     /// Acquire the submission exclusion gate, waiting up to 12 s if firmware recovery is active.
     /// While held, `run_classic_recovery()` will wait for this guard to drop before publishing
     /// SKSM `recovery_target` pointers or writing recovery `phase = 2`.
@@ -4868,7 +4925,7 @@ impl Firmware {
             let is_classic = self.spec.is_classic();
             let is_m5 = self.spec.is_m5_family();
             let (gen_off, phase_off, kind): (usize, usize, &str) = if is_classic {
-                (0x18000 + 0x5180, 0x18000 + 0x5190, "Classic 27.2")
+                (0x18000 + 0x5180, CLASSIC_RECOVERY_PHASE_OFF, "Classic 27.2")
             } else if is_m5 {
                 (0x340 + 0x4ad0, 0x340 + 0x4ae0, "M5 HAL300")
             } else {
@@ -5942,16 +5999,142 @@ impl Firmware {
         user_stamp_cpu: usize,
         asid: u32,
         aux_qid: u32,
+        watch: Option<ProgressWatch>,
     ) {
         if ev < MAX_QIDS && user_stamp_cpu != 0 {
             let reg_gen = self.slot_reg_gen.fetch_add(1, Ordering::Relaxed);
+            let tiling_seen = watch
+                .filter(|w| w.tiling_stamp_cpu != 0)
+                // SAFETY: a watched tiling stamp cell lives as long as the registration.
+                .map_or(0, |w| unsafe {
+                    Self::read_stamp_word(w.tiling_stamp_cpu as *mut u8)
+                });
             self.slots.lock()[ev as usize] = Some(SlotEntry {
                 slot,
                 user_stamp_cpu,
                 asid,
                 aux_qid,
                 reg_gen,
+                watch,
+                tiling_seen,
             });
+        }
+    }
+
+    /// Read a firmware-written stamp word as it is, for the progress watchdog.
+    ///
+    /// # Safety
+    ///
+    /// `p` is a live stamp cell.
+    unsafe fn read_stamp_word(p: *mut u8) -> u32 {
+        shim::flush_inval_range(p, 64);
+        // SAFETY: as the caller guarantees.
+        u32::from_le(unsafe { core::ptr::read_volatile(p.cast::<u32>()) })
+    }
+
+    /// Classic: check the progress watchdog again after the earliest deadline of the work in
+    /// flight. A KICK that published calls this; while the check is pending it does nothing.
+    pub(crate) fn arm_progress_watchdog(&self) {
+        let w =
+            self.progress_watchdog.load(Ordering::Acquire) as usize as *mut shim::DelayedWorkCtx;
+        if !w.is_null() && self.is_healthy() {
+            let ms = crate::module_parameters::hang_timeout_ms.value().max(1);
+            shim::delayed_work_arm(w, ms);
+        }
+    }
+
+    /// The progress watchdog (`progress_watchdog_cb`), in task context. A Classic pipe or pair
+    /// whose oldest pending command made no progress (`StampSlot::progress_since`, and a render
+    /// pair's tiling stamp) within its timeout, while firmware runs no recovery of its own,
+    /// fail-stops the GPU with ETIMEDOUT: every pending fence ends with it and every VM is
+    /// lost, so waiters and KICKs end instead of waiting forever. Stock G16 does the same on its administrative
+    /// completion-stamp deadline, 5 s by default, after a warning naming the stalled class
+    /// (`check_hangs`, g16/recovery.rs:196-300; `g16_deadline_ms` and
+    /// `g16_compute_deadline_ms`, asahi_core.rs:269-276): firmware gives the host no way to
+    /// kill one context on these parts ("No G15 kill controls are written", g16/recovery.rs:
+    /// 1-9). Stock keeps one render deadline for every pair because its renders order across
+    /// pairs (g16/poll.rs:2076-2083); drm/aurora's pairs belong to one VM each and never wait
+    /// on each other, so each pair has its own, as stock gives each compute pipe one
+    /// (g16/recovery.rs:57-59).
+    fn check_progress(&self) {
+        if !self.is_healthy() {
+            return;
+        }
+        let now = crate::fence::now_ns();
+        let mut stalled = None;
+        let mut next: Option<u64> = None;
+        {
+            let mut slots = self.slots.lock();
+            for e in slots.iter_mut().flatten() {
+                let Some(w) = e.watch else {
+                    continue;
+                };
+                if w.tiling_stamp_cpu != 0 {
+                    // SAFETY: a watched tiling stamp cell lives as long as the registration.
+                    let t = unsafe { Self::read_stamp_word(w.tiling_stamp_cpu as *mut u8) };
+                    if t != e.tiling_seen {
+                        e.tiling_seen = t;
+                        e.slot.note_progress(now);
+                    }
+                }
+                let Some(since) = e.slot.progress_since() else {
+                    continue;
+                };
+                let deadline = since.saturating_add(u64::from(w.timeout_ms) * 1_000_000);
+                if now > deadline {
+                    stalled = Some((w, e.asid, e.slot.in_flight()));
+                    break;
+                }
+                next = Some(next.map_or(deadline, |n| n.min(deadline)));
+            }
+        }
+        let w =
+            self.progress_watchdog.load(Ordering::Acquire) as usize as *mut shim::DelayedWorkCtx;
+        if let Some((watch, asid, in_flight)) = stalled {
+            /* A recovery firmware started settles the work itself (stock answers it instead,
+             * g16/recovery.rs:214-224): look again once it is done. */
+            if self.is_classic_recovering() {
+                shim::delayed_work_arm(w, watch.timeout_ms.max(1));
+                return;
+            }
+            if self.classic_recovery_phase() != 0 {
+                /* Firmware began a recovery no event reported yet: answer it now (stock's
+                 * `recovery_pending` reads the phase word too, g16/recovery.rs:166-170). */
+                let rw = self.classic_recovery_work.load(Ordering::Acquire) as usize
+                    as *mut shim::WorkCtx;
+                let _ = shim::work_queue(rw);
+                shim::delayed_work_arm(w, watch.timeout_ms.max(1));
+                return;
+            }
+            if !self.raw_dev.is_null() {
+                // SAFETY: `raw_dev` is live for `Firmware` lifetime.
+                let dev: &kernel::device::Device =
+                    unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+                let what = if watch.tiling_stamp_cpu != 0 {
+                    "render pair"
+                } else {
+                    "compute pipe"
+                };
+                dev_warn!(
+                    dev,
+                    "{} GPU {} {} command has no completion-stamp progress for {} ms (asid {}, {} in flight); execution may still be active\n",
+                    self.spec.name,
+                    what,
+                    watch.unit,
+                    watch.timeout_ms,
+                    asid,
+                    in_flight,
+                );
+            }
+            self.fail_stop_with(
+                ETIMEDOUT,
+                "administrative command deadline exceeded without firmware recovery; retaining owners and fail-stop (not proof of quiescence)",
+            );
+            return;
+        }
+        if let Some(deadline) = next {
+            let ms = deadline.saturating_sub(now).div_ceil(1_000_000).max(1);
+            shim::delayed_work_arm(w, u32::try_from(ms).unwrap_or(u32::MAX));
         }
     }
 
@@ -6178,6 +6361,10 @@ impl Firmware {
          * `Firmware`'s drop frees the work item. */
         shim::delayed_work_cancel(self.sksm_shrink_work());
         shim::delayed_work_cancel(self.channel_ack_work());
+        /* Not healthy any more: the watchdog arms no more, and a check returns at once. */
+        shim::delayed_work_cancel(
+            self.progress_watchdog.load(Ordering::Acquire) as usize as *mut shim::DelayedWorkCtx
+        );
         /* A wedged uevent still being sent ends first; then the device it names is let go
          * (it holds this `Firmware` through its registration data). */
         let ww = self.wedged_work.swap(0, Ordering::AcqRel) as usize as *mut shim::WorkCtx;
@@ -6393,5 +6580,7 @@ impl PinnedDrop for Firmware {
         shim::delayed_work_destroy(sw as usize as *mut shim::DelayedWorkCtx);
         let aw = self.channel_ack_work.swap(0, Ordering::AcqRel);
         shim::delayed_work_destroy(aw as usize as *mut shim::DelayedWorkCtx);
+        let pw = self.progress_watchdog.swap(0, Ordering::AcqRel);
+        shim::delayed_work_destroy(pw as usize as *mut shim::DelayedWorkCtx);
     }
 }

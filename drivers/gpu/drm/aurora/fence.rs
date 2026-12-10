@@ -10,10 +10,16 @@ use kernel::drm::gem::{BaseObject, IntoGEMObject};
 use kernel::prelude::*;
 use kernel::sync::aref::ARef;
 use kernel::sync::{new_spinlock_irq, Arc, SpinLockIrq};
+use kernel::time::{ClockSource, Monotonic};
 use kernel::uapi;
 
 use crate::gem::AuroraBo;
 use crate::shim;
+
+/// Monotonic time in ns (stock g16 `now_ns`, g16/recovery.rs:32-35). Any context.
+pub(crate) fn now_ns() -> u64 {
+    <Monotonic as ClockSource>::ktime_get() as u64
+}
 
 /// Pinned kernel vmap of a user timestamp/query BO cell written in hard-IRQ
 /// before completion fence signaling and unmapped lazily in task context.
@@ -401,6 +407,11 @@ pub(crate) struct StampSlot {
     settled_unfinished: AtomicU64,
     /// `StampSlotInner::retired_stamp`, readable without the IRQ-off lock (`retired_lockless`).
     retired_mirror: AtomicU64,
+    /// When the slot's oldest pending command last made progress (`now_ns`): the first command
+    /// pushed to an idle slot starts about then, the next one when a command ahead of it
+    /// retires (stock renews its deadlines then, g16/engine.rs:3757-3765, g16/poll.rs:
+    /// 1894-1901). Zero while nothing is pending. The progress watchdog reads it.
+    progress_ns: AtomicU64,
 }
 
 // SAFETY: All interior state is synchronized by `SpinLockIrq`.
@@ -440,6 +451,7 @@ impl StampSlot {
             }),
             settled_unfinished: AtomicU64::new(0),
             retired_mirror: AtomicU64::new(base_stamp),
+            progress_ns: AtomicU64::new(0),
         })
     }
 
@@ -545,6 +557,9 @@ impl StampSlot {
         if timestamps.is_some() {
             g.host_ts_through = stamp;
         }
+        if g.head == g.tail {
+            self.progress_ns.store(now_ns(), Ordering::Relaxed);
+        }
         let idx = g.head & STAMP_RING_MASK;
         let mut old = core::mem::replace(
             &mut g.ring[idx],
@@ -581,6 +596,9 @@ impl StampSlot {
             let timestamps = g.ring[idx].timestamps.take();
             g.head = g.head.wrapping_sub(1);
             g.next_stamp = g.next_stamp.wrapping_sub(1);
+            if g.head == g.tail {
+                self.progress_ns.store(0, Ordering::Relaxed);
+            }
             (fence, timestamps)
         };
         /* Task context: the timestamp vmaps may be released here. */
@@ -621,6 +639,23 @@ impl StampSlot {
     pub(crate) fn in_flight(&self) -> usize {
         let g = self.inner.lock();
         g.head.wrapping_sub(g.tail)
+    }
+
+    /// When the oldest pending command last made progress (`progress_ns`), or `None` while
+    /// nothing is pending.
+    pub(crate) fn progress_since(&self) -> Option<u64> {
+        let g = self.inner.lock();
+        let since = self.progress_ns.load(Ordering::Relaxed);
+        (g.head != g.tail && since != 0).then_some(since)
+    }
+
+    /// A stage of the oldest pending command moved (a render's tiling stamp): it made progress
+    /// at `now`, as stock's progress pass renews the deadline (g16/poll.rs:2071-2091).
+    pub(crate) fn note_progress(&self, now: u64) {
+        let g = self.inner.lock();
+        if g.head != g.tail {
+            self.progress_ns.store(now, Ordering::Relaxed);
+        }
     }
 
     pub(crate) fn oldest_pending(&self) -> Option<Fence> {
@@ -756,6 +791,10 @@ impl StampSlot {
             }
             self.retired_mirror
                 .store(g.retired_stamp, Ordering::Release);
+            if retired != 0 {
+                let since = if g.head == g.tail { 0 } else { now_ns() };
+                self.progress_ns.store(since, Ordering::Relaxed);
+            }
         }
 
         /* Signal dma_fences outside our leaf lock */
@@ -795,6 +834,7 @@ impl StampSlot {
                 g.tail = g.tail.wrapping_add(1);
                 count += 1;
             }
+            self.progress_ns.store(0, Ordering::Relaxed);
         }
         for f in to_signal[..count].iter_mut() {
             if let Some(fence) = f.take() {

@@ -1596,6 +1596,7 @@ impl SksmComputeGraph {
                 (sc.support.cpu as usize) + SKSM_SUPPORT_STAMP_OFF,
                 vm.asid,
                 u32::MAX,
+                None,
             );
             return Ok(sc);
         }
@@ -1802,6 +1803,7 @@ impl SksmComputeGraph {
             (g.support.cpu as usize) + SKSM_SUPPORT_STAMP_OFF,
             vm.asid,
             u32::MAX,
+            None,
         );
         g.fw.register_sksm_queue(
             qid,
@@ -2607,6 +2609,7 @@ impl SksmRenderGraph {
                 (sr.fs_support.cpu as usize) + SKSM_SUPPORT_STAMP_OFF,
                 vm.asid,
                 sr.ta_qid,
+                None,
             );
             return Ok(sr);
         }
@@ -2899,6 +2902,7 @@ impl SksmRenderGraph {
             (g.fs_support.cpu as usize) + SKSM_SUPPORT_STAMP_OFF,
             vm.asid,
             ta_qid,
+            None,
         );
         fw.register_sksm_queue(ta_qid, g.ta_qva, (g.queues.cpu as usize) + 0x9000);
         fw.register_sksm_queue(fs_qid, g.fs_qva, (g.queues.cpu as usize) + 0x9080);
@@ -3427,12 +3431,20 @@ impl Queue {
         q.vm.note_queue_attached();
         crate::shim::vma_allow(q.ring_bo.as_raw(), owner_file)?;
         crate::shim::vma_allow(q.progress_bo.as_raw(), owner_file)?;
+        /* The pipe's commands get the queue's own timeout, as stock gives a queue's compute
+         * the allowance it asked for (g17/timeout.rs `allowance_ms`). */
+        let watch = crate::fw::ProgressWatch {
+            timeout_ms: q.wait_timeout_ms(),
+            tiling_stamp_cpu: 0,
+            unit: event_id,
+        };
         q.fw.register_slot(
             event_id,
             q.stamp_slot.clone(),
             user_stamp_cpu,
             q.vm.asid,
             u32::MAX,
+            Some(watch),
         );
         Ok(q)
     }
@@ -6092,6 +6104,9 @@ impl Queue {
             );
         }
         self.resumed_published.store(false, Ordering::Relaxed);
+        if self.spec.is_classic() && last_fence.is_some() {
+            self.fw.arm_progress_watchdog();
+        }
 
         /* Attach cumulative fence covering BOTH Compute and Render engines on this queue
          * so out_syncs never signal early while the other engine still has work in flight.
@@ -6157,6 +6172,9 @@ impl Queue {
         anchor_idx: Option<usize>,
         out: &mut OutArrayLease<'_>,
     ) -> Result {
+        if published && self.spec.is_classic() {
+            self.fw.arm_progress_watchdog();
+        }
         if e == EAGAIN || e == EINTR || e == ERESTARTSYS {
             if published {
                 self.resumed_published.store(true, Ordering::Relaxed);
