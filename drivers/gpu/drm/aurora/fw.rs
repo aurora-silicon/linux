@@ -1326,6 +1326,9 @@ pub(crate) struct FwObj {
     pub(crate) lower_va: u64,
     pub(crate) size: usize,
     pool: Option<Arc<FwPool>>,
+    /// Its kernel mapping is write-combined (`FwPool::alloc_raw_wc`): host stores go to memory,
+    /// and no clean is needed or made (`clean_span`).
+    wc: bool,
 }
 
 // SAFETY: Firmware objects are device-lifetime coherent DMA allocations synchronized by owners.
@@ -1344,6 +1347,7 @@ impl FwObj {
             lower_va: 0,
             size: 0,
             pool: None,
+            wc: false,
         }
     }
 
@@ -1369,24 +1373,55 @@ impl FwObj {
         }
     }
 
+    /// Where a clean of `[off, off + len)` starts: nowhere for a write-combined object, whose
+    /// host stores hold no cache lines, as stock cleans only its cacheable `FwCoherent` objects
+    /// (`FwObject::stored`, g16/object.rs:178-184); nor past the object or without a mapping. A
+    /// publication's `dsb sy` still orders the stores either way.
+    fn clean_span(&self, off: usize, len: usize) -> Option<*mut u8> {
+        if self.wc || self.cpu.is_null() || len == 0 || off.saturating_add(len) > self.size {
+            return None;
+        }
+        // SAFETY: `off + len <= size`, inside the mapping.
+        Some(unsafe { self.cpu.add(off) })
+    }
+
     pub(crate) fn clean_all(&self) {
-        if !self.cpu.is_null() && self.size > 0 {
-            shim::clean_range(self.cpu, self.size);
+        if let Some(p) = self.clean_span(0, self.size) {
+            shim::clean_range(p, self.size);
         }
     }
 
     pub(crate) fn clean_range(&self, off: usize, len: usize) {
-        if !self.cpu.is_null() && off.saturating_add(len) <= self.size {
-            // SAFETY: bounds checked above.
-            unsafe { shim::clean_range(self.cpu.add(off), len) };
+        if let Some(p) = self.clean_span(off, len) {
+            shim::clean_range(p, len);
         }
     }
 
     pub(crate) fn clean_range_nodsb(&self, off: usize, len: usize) {
-        if !self.cpu.is_null() && off.saturating_add(len) <= self.size {
-            // SAFETY: bounds checked above.
-            unsafe { shim::clean_range_nodsb(self.cpu.add(off), len) };
+        if let Some(p) = self.clean_span(off, len) {
+            shim::clean_range_nodsb(p, len);
         }
+    }
+
+    /// KUnit: an object over `size` bytes at `cpu` that owns nothing, write-combined with `wc`.
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn kunit_view(cpu: *mut u8, size: usize, wc: bool) -> Self {
+        Self {
+            handle: core::ptr::null_mut(),
+            cpu,
+            pages: KVec::new(),
+            gpu_va: 0,
+            lower_va: 0,
+            size,
+            pool: None,
+            wc,
+        }
+    }
+
+    /// KUnit: whether `clean_range(off, len)` makes a clean.
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn kunit_cleans(&self, off: usize, len: usize) -> bool {
+        self.clean_span(off, len).is_some()
     }
 }
 
@@ -1531,6 +1566,7 @@ impl FwPool {
             lower_va: 0,
             size,
             pool: Some(self.clone()),
+            wc,
         })
     }
 

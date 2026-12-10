@@ -5711,6 +5711,28 @@ mod tests {
         assert!(!at_kick(true, false, false));
     }
 
+    /// A write-combined firmware object takes no cache maintenance, as stock cleans only its
+    /// cacheable `FwCoherent` objects (`FwObject::stored`, g16/object.rs:178-184); a write-back one
+    /// is still cleaned, within its bounds.
+    #[test]
+    fn test_wc_fw_obj_no_clean() {
+        let mut buf = [0u8; 256];
+        let p = buf.as_mut_ptr();
+        let wb = fw::FwObj::kunit_view(p, 256, false);
+        let wc = fw::FwObj::kunit_view(p, 256, true);
+        assert!(wb.kunit_cleans(0, 256));
+        assert!(wb.kunit_cleans(64, 64));
+        assert!(!wb.kunit_cleans(200, 64));
+        assert!(!wb.kunit_cleans(0, 0));
+        assert!(!wc.kunit_cleans(0, 256));
+        assert!(!wc.kunit_cleans(64, 64));
+        /* Both are safe to call: the write-back view cleans the buffer, the WC one nothing. */
+        wb.clean_all();
+        wb.clean_range_nodsb(0, 64);
+        wc.clean_all();
+        wc.clean_range(0, 64);
+    }
+
     /// A queue's deferred publication runs on a kthread worker of its own at the lowest real-time
     /// priority, bound to no CPU, as stock's submission worker (`asahi_g17_rt_sub_create`,
     /// g17/rt_events.c:310-333: `kthread_create_worker(0, ...)`, `sched_set_fifo_low`), not on a
