@@ -3238,6 +3238,17 @@ void DCP_FW_NAME(iomfb_poweroff)(struct apple_dcp *dcp)
 	dcp_backlight_desktop_power(dcp, false);
 #endif
 	dcp_prepare_clear_swap(dcp, swap);
+#if DCP_FW_DESKTOP_26(DCP_FW_VER)
+	/*
+	 * A firmware that powers off with EDR up, and is stopped by the host
+	 * stop, comes back with the EDR scale but not the boost until the next
+	 * power cycle.  Take EDR to 1.0 with the clear swap.
+	 */
+	if (dcp->edr_hm) {
+		dcp_swap_set_ratio(&swap->swap, edr_scale, 2, 1, 1);
+		dcp_swap_set_ratio(&swap->swap, edr_headroom, 4, 1, 1);
+	}
+#endif
 #endif
 	/* The clear swap takes the panel to 0 (dcp_prepare_clear_swap()). */
 	if (dcp_has_panel(dcp))
