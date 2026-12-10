@@ -6973,6 +6973,7 @@ impl Queue {
                                 sc.fl_state.clean_range_nodsb(0, 64);
                             }
 
+                            let common26 = is_m5 && crate::chip::m5_board().common26;
                             let matrix_ops = is_m5
                                 && (cmd.compute.compute_flags
                                     & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_USES_MATRIX)
@@ -7010,7 +7011,7 @@ impl Queue {
                                 matrix_ops,
                                 resource_control: if cmd.has_resources {
                                     cmd.compute_plan.resource_control()
-                                } else if is_m5 && crate::chip::m5_board().common26 {
+                                } else if common26 {
                                     resources::COMMON26_DEFAULT_RESOURCE_CONTROL
                                 } else {
                                     resources::DEFAULT_RESOURCE_CONTROL
@@ -7021,7 +7022,7 @@ impl Queue {
                                     resources::DEFAULT_RESOURCE_POLICY
                                 },
                                 g17d: is_m5 && crate::chip::m5_board().g17d_forms,
-                                common26: is_m5 && crate::chip::m5_board().common26,
+                                common26,
                             };
 
                             // SAFETY: `desc_off + 0x1000 <= descriptors.size`.
@@ -7077,7 +7078,7 @@ impl Queue {
                                     self.vm.asid(),
                                     is_m5,
                                     is_m5 && crate::chip::m5_board().g17d_forms,
-                                    is_m5 && crate::chip::m5_board().common26,
+                                    common26,
                                     matrix_ops,
                                 );
                             }
@@ -7123,15 +7124,15 @@ impl Queue {
                                         is_first || emit_cfg,
                                     );
                                 }
-                                if is_m5 {
-                                    let notif =
-                                        core::slice::from_raw_parts_mut(rbase.add(0x800), 0x40);
-                                    cmd::encode_sksm_kick_predecessor(notif, comp_qid, kick_ts);
+                                /* The M5 Pro's current-kick notification; the G17P's and the
+                                 * common 26A428 interface's KickAnnounce, as macOS 27.0 publishes
+                                 * it on the J813 (stock g17/queue/compute.rs:3658-3666). */
+                                let rec = core::slice::from_raw_parts_mut(rbase.add(0x800), 0x40);
+                                if is_m5 && !common26 {
+                                    cmd::encode_sksm_kick_predecessor(rec, comp_qid, kick_ts);
                                 } else {
-                                    let ann =
-                                        core::slice::from_raw_parts_mut(rbase.add(0x800), 0x40);
-                                    cmd::encode_sksm_kick_announce(ann, comp_qid, prio, 2, kick_ts);
-                                    if is_first {
+                                    cmd::encode_sksm_kick_announce(rec, comp_qid, prio, 2, kick_ts);
+                                    if !is_m5 && is_first {
                                         /* Names the same parent as the kick entry, as stock's
                                          * `KickPredecessor` does. */
                                         let pred =
@@ -7231,6 +7232,12 @@ impl Queue {
                                     qos_share,
                                 );
                                 sc.append_item(cfg_va);
+                                /* The common 26A428 firmware reads the descriptor from the item
+                                 * ring, after the configuration, as macOS 27.0's compute ring has
+                                 * it on the J813 (stock g17/queue/compute.rs:3566-3571). */
+                                if common26 {
+                                    sc.append_item(desc_fw_va);
+                                }
                                 sc.append_item(ann_va);
                                 sc.publish_item_prod();
                                 sc.rec_item_end[rslot] = Some(sc.item_prod);

@@ -5187,6 +5187,13 @@ impl Firmware {
         {
             return Err(EINVAL);
         }
+        /* The common 26A428 firmware takes work through the doorbell alone: macOS 27.0 on the J813
+         * never writes the M5 Pro's host port (sgx+0x4090/0x4098) or the KSM queue registers
+         * (sgx+0x21068..0x21080), nor holds the gating for them (stock `J813_FORMS`,
+         * g17/mod.rs:353-358; `Regs::submit_m5_work` and the gating holds, regs.rs:715-790). */
+        if self.spec.m5.is_some_and(|board| board.common26) {
+            return Ok(());
+        }
         let tag = 0x0020_0800_0002_1008u64 | (u64::from(qid) << 44);
         let term = (3u64 * (4 - u64::from(prio)) + 0x3fe).wrapping_shl(54);
         let payload = (3u64 << 60) | (ring_low_va & 0x0000_07ff_ffff_ffe0) | term;
