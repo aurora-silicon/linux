@@ -10,6 +10,7 @@
  */
 #include "priv.h"
 
+#include <core/firmware.h>
 #include <subdev/acr.h>
 
 #include <nvif/class.h>
@@ -54,10 +55,44 @@ gp102_nvdec = {
 	},
 };
 
+static bool
+gp102_nvdec_has_companion_fw(struct nvkm_subdev *subdev)
+{
+	static const struct {
+		const char *name;
+		int ver;
+	} req[] = {
+		{ "acr/bl", 1 },
+		{ "acr/ucode_load", 1 },
+		{ "sec2/sig", 2 },
+	};
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(req); i++) {
+		const struct firmware *fw;
+		int ret;
+
+		ret = nvkm_firmware_get(subdev, req[i].name, req[i].ver, &fw);
+		if (ret)
+			return false;
+		nvkm_firmware_put(fw);
+	}
+
+	return true;
+}
+
 static int
 gp102_nvdec_load(struct nvkm_nvdec *nvdec, int ver,
 		 const struct nvkm_nvdec_fwif *fwif)
 {
+	/*
+	 * Fail closed unless the matching user-extracted ACR v1 and SEC2 v2
+	 * firmware are also present; linux-firmware's sec2/sig-1.bin rejects
+	 * GP10x NVDEC in the ACR dependency map.
+	 */
+	if (!gp102_nvdec_has_companion_fw(&nvdec->engine.subdev))
+		return -ENOENT;
+
 	return nvkm_acr_lsfw_load_sig_image_desc_v1(&nvdec->engine.subdev,
 						    &nvdec->falcon,
 						    NVKM_ACR_LSF_NVDEC, "nvdec/",
