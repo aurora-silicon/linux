@@ -14,6 +14,7 @@ mod fw;
 mod gem;
 mod initdata;
 mod power;
+mod qos;
 mod queue;
 mod regs;
 mod resources;
@@ -3489,6 +3490,80 @@ mod tests {
         /* No G17P render record: no pass to read. */
         assert!(slot.g17p_running_start().is_none());
         assert!(slot.g17p_front().is_none());
+    }
+
+    /// The QoS table follows the commands in flight, as stock's accounting does: a data master
+    /// with nothing in flight starts a busy interval (busy start and interval count), a busy one
+    /// only counts the submission, and a queue's last command to leave its slot (retired or
+    /// rolled back) clears the queue's row.
+    #[test]
+    fn test_sksm_qos_busy_intervals() {
+        use qos::{QosOwner, SksmQos};
+        let qos = ok!(kernel::sync::Arc::pin_init(SksmQos::new(), GFP_KERNEL));
+        let mut table = ok!(KVec::from_elem(0u8, 0x1000, GFP_KERNEL));
+        qos.set_table(table.as_mut_ptr());
+        let slot = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(40, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        ));
+        let compute = [QosOwner {
+            qid: 40,
+            qos: 40,
+            dm: 2,
+        }];
+        let u64_at = |t: &KVec<u8>, o: usize| -> u64 {
+            u64::from_le_bytes(ok!(ok!(t.get(o..o + 8)).try_into()))
+        };
+        let row =
+            |t: &KVec<u8>, q: usize| -> [u8; 2] { ok!(ok!(t.get(q * 8..q * 8 + 2)).try_into()) };
+        let publish = |owners: &[QosOwner]| -> u64 {
+            let (_f, stamp) = ok!(slot.push(true));
+            assert!(qos.publish(owners, 0x1234_0000, 3, 0x2000));
+            assert!(slot.set_qos(stamp, &qos, owners));
+            stamp
+        };
+
+        let s1 = publish(&compute);
+        assert_eq!(row(&table, 40), [40, 3]);
+        assert_eq!(u64_at(&table, 0x800 + 40 * 8), 0x1234_0000);
+        assert_eq!(u64_at(&table, 0xe00), 1);
+        assert_eq!(u64_at(&table, 0xe30), 1);
+        ok!(table.get_mut(0xe18..0xe20)).fill(0);
+        /* Busy: counted, no new interval. */
+        let s2 = publish(&compute);
+        assert_eq!(u64_at(&table, 0xe00), 1);
+        assert_eq!(u64_at(&table, 0xe18), 0);
+        assert_eq!(u64_at(&table, 0xe30), 2);
+        assert_eq!(slot.retire_hardirq(s1, 1), 1);
+        assert_eq!(row(&table, 40), [40, 3]);
+        assert_eq!(slot.retire_hardirq(s2, 1), 1);
+        assert_eq!(row(&table, 40), [0xff, 0]);
+        /* Idle again: a new interval; a rollback ends the command and clears the row. */
+        let s3 = publish(&compute);
+        assert_eq!(u64_at(&table, 0xe00), 2);
+        assert!(slot.rollback(s3, ECANCELED));
+        assert_eq!(row(&table, 40), [0xff, 0]);
+        /* A render's fragment and tiling queues start two intervals; owners may not repeat a
+         * queue or a data master. */
+        let render = [
+            QosOwner {
+                qid: 41,
+                qos: 42,
+                dm: 1,
+            },
+            QosOwner {
+                qid: 42,
+                qos: 42,
+                dm: 0,
+            },
+        ];
+        assert!(qos.publish(&render, 0x5678_0000, 3, 0x2000));
+        assert_eq!(u64_at(&table, 0xe00), 4);
+        assert_eq!(u64_at(&table, 0x600 + 42 * 4) & 0xffff_ffff, 2);
+        assert!(!qos.publish(&[compute[0], compute[0]], 0x1234_0000, 3, 0x2000));
+        qos.complete(&render);
+        assert_eq!(row(&table, 41), [0xff, 0]);
+        assert_eq!(row(&table, 42), [0xff, 0]);
     }
 
     #[test]

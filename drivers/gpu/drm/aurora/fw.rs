@@ -26,6 +26,7 @@ use crate::fence::StampSlot;
 use crate::file::QuotaClaim;
 use crate::initdata::{self, FwBuf, InitData};
 use crate::power::{self, Governor};
+use crate::qos::{QosOwner, SksmQos};
 use crate::regs;
 use crate::shim::{self, AppleMbox, IoRegion};
 use crate::target::{target_arena_end, target_arena_start, VaArena, M5_POOL_ARENA_START};
@@ -1575,10 +1576,6 @@ struct SksmTxState {
     work_states: [*mut FwRingState; 12],
     work_rings: [*mut SksmWorkSlot; 12],
     devctl_prod: u32,
-    queue_submitted: [u32; 128],
-    owner_submitted: [u32; 128],
-    dm_submitted: [u64; 4],
-    intervals: u64,
 }
 
 struct QidPool {
@@ -1972,7 +1969,8 @@ pub(crate) struct Firmware {
     classic_sched_ctx_va: AtomicU64,
     sksm_zero_cpu: AtomicU64,
     sksm_csched_va: AtomicU64,
-    sksm_qos_cpu: AtomicU64,
+    /// SKSM: the QoS table and its accounting (`sksm_qos_publish`).
+    sksm_qos: Arc<SksmQos>,
     sksm_pp_cpu: AtomicU64,
     sksm_pb_cpu: AtomicU64,
     sksm_policy_cpu: AtomicU64,
@@ -2170,6 +2168,7 @@ impl Firmware {
             core::ptr::null_mut()
         };
 
+        let sksm_qos = Arc::pin_init(SksmQos::new(), GFP_KERNEL)?;
         let fw = Arc::pin_init(
             pin_init!(Self {
                 raw_dev,
@@ -2209,7 +2208,7 @@ impl Firmware {
                 classic_sched_ctx_va: AtomicU64::new(0),
                 sksm_zero_cpu: AtomicU64::new(0),
                 sksm_csched_va: AtomicU64::new(0),
-                sksm_qos_cpu: AtomicU64::new(0),
+                sksm_qos,
                 sksm_pp_cpu: AtomicU64::new(0),
                 sksm_pb_cpu: AtomicU64::new(0),
                 sksm_policy_cpu: AtomicU64::new(0),
@@ -2336,10 +2335,6 @@ impl Firmware {
                     work_states: [core::ptr::null_mut(); 12],
                     work_rings: [core::ptr::null_mut(); 12],
                     devctl_prod: 1,
-                    queue_submitted: [0; 128],
-                    owner_submitted: [0; 128],
-                    dm_submitted: [0; 4],
-                    intervals: 0,
                 }),
                 qids <- new_spinlock_irq!(QidPool {
                     bitmap: [0; 2],
@@ -2698,8 +2693,7 @@ impl Firmware {
             .store(comp_ring0.cpu as usize as u64, Ordering::Release);
         self.sksm_csched_va
             .store(compute_sched.gpu_va, Ordering::Release);
-        self.sksm_qos_cpu
-            .store(qos.cpu as usize as u64, Ordering::Release);
+        self.sksm_qos.set_table(qos.cpu);
         self.sksm_pp_cpu
             .store(page_pool_desc.cpu as usize as u64, Ordering::Release);
         self.sksm_pb_cpu
@@ -4954,52 +4948,26 @@ impl Firmware {
         shim::dsb_sy();
     }
 
-    /// Publish QoS row and monotonically increasing submission counters before exposing work.
+    /// Publish an SKSM command's queues (`owners`) in the QoS table before its work is exposed,
+    /// and hand them to its stamp entry, which completes them when it leaves `slot`'s ring
+    /// (stock `qos_publish`, g17/port.rs:1036-1077; the completions on retirement and
+    /// cancellation, g17/port.rs:1081-1110).
     pub(crate) fn sksm_qos_publish(
         &self,
-        qid: u32,
-        qos_slot: u32,
-        dm: u32,
+        slot: &StampSlot,
+        stamp: u64,
+        owners: &[QosOwner],
         scheduler_va: u64,
         qos_class: u8,
         qos_share: u32,
     ) {
-        let qos_cpu = self.sksm_qos_cpu.load(Ordering::Acquire) as usize as *mut u8;
-        if qos_cpu.is_null() || qid >= 128 || qos_slot >= 128 || dm >= 3 {
-            return;
+        if self
+            .sksm_qos
+            .publish(owners, scheduler_va, qos_class, qos_share)
+            && !slot.set_qos(stamp, &self.sksm_qos, owners)
+        {
+            self.sksm_qos.complete(owners);
         }
-        let mut tx = self.sksm_tx.lock();
-        let q = qid as usize;
-        let o = qos_slot as usize;
-        let d = dm as usize;
-        let t = shim::timer_counter();
-        tx.queue_submitted[q] = tx.queue_submitted[q].wrapping_add(1);
-        tx.owner_submitted[o] = tx.owner_submitted[o].wrapping_add(1);
-        tx.dm_submitted[d] = tx.dm_submitted[d].wrapping_add(1);
-        tx.intervals = tx.intervals.wrapping_add(1);
-
-        // SAFETY: `qos_cpu` is a 16 KiB coherent DMA allocation; `Qos` is 0xe40 bytes.
-        unsafe {
-            let buf = core::slice::from_raw_parts_mut(qos_cpu, 0x1000);
-            buf[q * 8] = qos_slot as u8;
-            buf[q * 8 + 1] = qos_class;
-            put_u64(buf, 0x800 + o * 8, scheduler_va);
-            put_u32(buf, 0xc00 + o * 4, qos_share);
-            shim::dsb_sy();
-            put_u32(buf, 0x400 + q * 4, tx.queue_submitted[q]);
-            put_u32(buf, 0x600 + o * 4, tx.owner_submitted[o]);
-            put_u64(buf, 0xe08 + d * 8, t);
-            put_u64(buf, 0xe20 + d * 8, tx.dm_submitted[d]);
-            put_u64(buf, 0xe00, tx.intervals);
-            /* Clean only the 6 modified 64-byte cache lines with a single trailing DSB SY */
-            shim::clean_range_nodsb(qos_cpu.add((q * 8) & !63), 64);
-            shim::clean_range_nodsb(qos_cpu.add((0x400 + q * 4) & !63), 64);
-            shim::clean_range_nodsb(qos_cpu.add((0x600 + o * 4) & !63), 64);
-            shim::clean_range_nodsb(qos_cpu.add((0x800 + o * 8) & !63), 64);
-            shim::clean_range_nodsb(qos_cpu.add((0xc00 + o * 4) & !63), 64);
-            shim::clean_range_nodsb(qos_cpu.add(0xe00), 64);
-        }
-        shim::dsb_sy();
     }
 
     /// Issue an M5 host-port compute configuration and/or kick advance with core gating held.

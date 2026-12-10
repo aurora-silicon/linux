@@ -14,6 +14,7 @@ use kernel::time::{ClockSource, Monotonic};
 use kernel::uapi;
 
 use crate::gem::AuroraBo;
+use crate::qos::{QosOwner, SksmQos};
 use crate::shim;
 
 /// The order in which commands were published, across every queue of the device: each command's
@@ -403,6 +404,10 @@ struct StampEntry {
     /// runs it as usual afterwards; retired without its pass record, it did not run and ends
     /// with ENODATA, never success (stock's `classify_unexecuted`, g17/replay.rs:41-46).
     unstarted_at_restart: bool,
+    /// SKSM: the queues the command was published on in the QoS table (`set_qos`), the first
+    /// `qos_owners` of them; they complete when the entry leaves the ring.
+    qos: [QosOwner; 2],
+    qos_owners: u8,
 }
 
 impl StampEntry {
@@ -417,6 +422,8 @@ impl StampEntry {
             kick: 0,
             published: 0,
             unstarted_at_restart: false,
+            qos: [QosOwner::NONE; 2],
+            qos_owners: 0,
         }
     }
 }
@@ -478,6 +485,30 @@ struct StampSlotInner {
     /// charges the file's busy time.
     late_kicks: [u64; LATE_KICKS],
     late_next: usize,
+    /// SKSM: the QoS table this slot's commands were published in (`set_qos`).
+    qos: Option<Arc<SksmQos>>,
+}
+
+impl Drop for StampSlotInner {
+    /// Commands still pending when the slot goes end with it: their QoS owners complete.
+    fn drop(&mut self) {
+        while self.tail != self.head {
+            self.complete_qos(self.tail & STAMP_RING_MASK);
+            self.tail = self.tail.wrapping_add(1);
+        }
+    }
+}
+
+impl StampSlotInner {
+    /// Complete the QoS owners of the entry at `idx`, which leaves the ring.
+    fn complete_qos(&mut self, idx: usize) {
+        let n = core::mem::take(&mut self.ring[idx].qos_owners);
+        if n != 0 {
+            if let Some(qos) = self.qos.as_ref() {
+                qos.complete(&self.ring[idx].qos[..usize::from(n)]);
+            }
+        }
+    }
 }
 
 /// SKSM compute commands remembered after retiring without their completion record.
@@ -603,6 +634,7 @@ impl StampSlot {
                 host_ts_through: 0,
                 late_kicks: [0; LATE_KICKS],
                 late_next: 0,
+                qos: None,
             }),
             settled_unfinished: AtomicU64::new(0),
             retired_mirror: AtomicU64::new(base_stamp),
@@ -754,6 +786,8 @@ impl StampSlot {
                 kick: 0,
                 published: PUBLICATIONS.fetch_add(1, Ordering::Relaxed) + 1,
                 unstarted_at_restart: false,
+                qos: [QosOwner::NONE; 2],
+                qos_owners: 0,
             },
         );
         g.head = g.head.wrapping_add(1);
@@ -778,6 +812,7 @@ impl StampSlot {
             }
             let fence = g.ring[idx].fence.take();
             let timestamps = g.ring[idx].timestamps.take();
+            g.complete_qos(idx);
             g.head = g.head.wrapping_sub(1);
             g.next_stamp = g.next_stamp.wrapping_sub(1);
             if g.head == g.tail {
@@ -837,6 +872,26 @@ impl StampSlot {
         if g.ring[idx].stamp_value == stamp {
             g.ring[idx].kick = kick;
         }
+    }
+
+    /// The newest command, `stamp`, was published in `qos` on `owners` (at most two): they
+    /// complete when it leaves the ring, retired, failed, aborted or rolled back. False, with
+    /// nothing kept, when `stamp` is no longer the newest pending entry.
+    pub(crate) fn set_qos(&self, stamp: u64, qos: &Arc<SksmQos>, owners: &[QosOwner]) -> bool {
+        let mut g = self.inner.lock();
+        if g.head == g.tail || owners.len() > 2 {
+            return false;
+        }
+        let idx = g.head.wrapping_sub(1) & STAMP_RING_MASK;
+        if g.ring[idx].stamp_value != stamp {
+            return false;
+        }
+        if g.qos.is_none() {
+            g.qos = Some(qos.clone());
+        }
+        g.ring[idx].qos[..owners.len()].copy_from_slice(owners);
+        g.ring[idx].qos_owners = owners.len() as u8;
+        true
     }
 
     /// Give the pending SKSM compute command whose kick timestamp ends in the 40 bits `kick` the
@@ -1283,6 +1338,7 @@ impl StampSlot {
                     executed = executed.max(g.ring[idx].published);
                 }
                 g.ring[idx].unstarted_at_restart = false;
+                g.complete_qos(idx);
                 g.tail = g.tail.wrapping_add(1);
                 retired += 1;
             }
@@ -1329,6 +1385,7 @@ impl StampSlot {
                     f.set_error(e);
                     to_signal[count] = Some(f);
                 }
+                g.complete_qos(idx);
                 g.tail = g.tail.wrapping_add(1);
                 count += 1;
             }

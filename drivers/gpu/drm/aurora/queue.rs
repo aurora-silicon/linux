@@ -38,6 +38,7 @@ use crate::fw::{
     SKSM_GRAPH_IDLE_SHRINK,
 };
 use crate::gem::{self, AuroraBo};
+use crate::qos::QosOwner;
 use crate::resources::{self, M5Policy, PoolGeometry, DEFAULT_POOL_BLOCKS};
 use crate::ring::{self, DecodedCmd};
 use crate::shim;
@@ -6794,9 +6795,13 @@ impl Queue {
                                     }
                                 }
                                 self.fw.sksm_qos_publish(
-                                    comp_qid,
-                                    qos_slot,
-                                    2,
+                                    &comp_slot,
+                                    stamp_val,
+                                    &[QosOwner {
+                                        qid: comp_qid as u8,
+                                        qos: qos_slot as u8,
+                                        dm: 2,
+                                    }],
                                     scheduler_va,
                                     qos_class,
                                     qos_share,
@@ -6828,9 +6833,13 @@ impl Queue {
                                 );
                             } else {
                                 self.fw.sksm_qos_publish(
-                                    comp_qid,
-                                    qos_slot,
-                                    2,
+                                    &comp_slot,
+                                    stamp_val,
+                                    &[QosOwner {
+                                        qid: comp_qid as u8,
+                                        qos: qos_slot as u8,
+                                        dm: 2,
+                                    }],
                                     scheduler_va,
                                     qos_class,
                                     qos_share,
@@ -7882,18 +7891,23 @@ impl Queue {
                             sr.ta_kick_ring.clean_range(ke_off, 0x200);
                             shim::dsb_sy();
 
+                            /* Fragment then tiling, as stock publishes a render's two owners
+                             * (`qos_publish_pair`, g17/port.rs:1055-1077). */
                             self.fw.sksm_qos_publish(
-                                sr.fs_qid,
-                                qos_slot,
-                                1,
-                                scheduler_va,
-                                row_qos_class,
-                                qos_share,
-                            );
-                            self.fw.sksm_qos_publish(
-                                sr.ta_qid,
-                                qos_slot,
-                                0,
+                                &rend_slot,
+                                stamp_val,
+                                &[
+                                    QosOwner {
+                                        qid: sr.fs_qid as u8,
+                                        qos: qos_slot as u8,
+                                        dm: 1,
+                                    },
+                                    QosOwner {
+                                        qid: sr.ta_qid as u8,
+                                        qos: qos_slot as u8,
+                                        dm: 0,
+                                    },
+                                ],
                                 scheduler_va,
                                 row_qos_class,
                                 qos_share,
@@ -8035,18 +8049,23 @@ impl Queue {
                             sr.ta_kick_ring.clean_range_nodsb(ke_off, 0x200);
                             sr.fs_kick_ring.clean_range_nodsb(ke_off, 0x200);
                             shim::dsb_sy();
+                            /* Fragment then tiling, as stock publishes a render's two owners
+                             * (`qos_publish_pair`, g17/port.rs:1055-1077). */
                             self.fw.sksm_qos_publish(
-                                sr.fs_qid,
-                                qos_slot,
-                                1,
-                                scheduler_va,
-                                row_qos_class,
-                                qos_share,
-                            );
-                            self.fw.sksm_qos_publish(
-                                sr.ta_qid,
-                                qos_slot,
-                                0,
+                                &rend_slot,
+                                stamp_val,
+                                &[
+                                    QosOwner {
+                                        qid: sr.fs_qid as u8,
+                                        qos: qos_slot as u8,
+                                        dm: 1,
+                                    },
+                                    QosOwner {
+                                        qid: sr.ta_qid as u8,
+                                        qos: qos_slot as u8,
+                                        dm: 0,
+                                    },
+                                ],
                                 scheduler_va,
                                 row_qos_class,
                                 qos_share,
