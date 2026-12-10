@@ -1499,6 +1499,13 @@ pub(crate) fn m5_restart_culprit(
         return M5Restart::Unowned;
     };
     if aux == u32::MAX {
+        /* Not stock: stock marks a blamed compute queue's VM guilty for good (`recovery_guilty`,
+         * g17/status.rs:31), and every later restart then fails its in-flight work as guilty
+         * (g17/recovery.rs:659-669). M5 firmware blamed an innocent's compute queue for another
+         * VM's render hang (the J714s's integ-2 watchdog row, render-shared, gen 2), and stock's
+         * mark would have cost that innocent its device. A compute queue that really hangs is
+         * caught by the SKSM watchdog with a ContextKill (that row's compute steps), so a blamed
+         * compute queue convicts nobody here. */
         M5Restart::Compute
     } else if in_flight == 0 {
         M5Restart::Idle
