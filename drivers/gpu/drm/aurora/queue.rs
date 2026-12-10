@@ -512,23 +512,31 @@ pub(crate) const fn classic_render_claim_at_kick(has_pair: bool, has_claim: bool
     !has_pair && !has_claim
 }
 
-/// Where a sibling channel's QID claim comes from: the one a KICK took for the worker, else a
-/// KICK (`from_kick`) takes it itself; the worker never claims for a process, and binds no
-/// sibling without one. Its count is in `sibling_claim_at_kick`.
+/// What a command does that a sibling not bound yet would run: an M5 compute channel at fan-out
+/// (`bind_compute_sibling`), or an M5 Max queue's second render pair (`bind_render_sibling`).
+/// Binding one builds a graph, which stock does on its publication worker, never in its submit
+/// ioctl (`try_add_compute_sibling` in `compute_packet`, g17/runtime.rs:4838, 4995;
+/// `build_render_pair` of a sibling in `ensure_render`, g17/runtime/render/prepare.rs:921-950).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum SiblingClaim {
-    Kept,
-    Take,
+pub(crate) enum SiblingBind {
+    /// A KICK (`from_kick`): take the sibling's claim, which counts against the calling process,
+    /// and keep the command, and the rest of the KICK, for the backlog worker. A refused claim
+    /// binds no sibling: the command runs on what is bound, as a sibling stock cannot bind
+    /// leaves its owner (g17/runtime.rs:2370-2372).
+    ClaimAndKeep,
+    /// The backlog worker, under the claim a KICK took (`has_claim`): bind the sibling.
+    Bind,
+    /// The backlog worker without one, which never claims for a process: bind no sibling.
     NoSibling,
 }
 
-pub(crate) const fn sibling_claim(has_kept: bool, from_kick: bool) -> SiblingClaim {
-    if has_kept {
-        SiblingClaim::Kept
-    } else if from_kick {
-        SiblingClaim::Take
+pub(crate) const fn sibling_bind(from_kick: bool, has_claim: bool) -> SiblingBind {
+    if from_kick {
+        SiblingBind::ClaimAndKeep
+    } else if has_claim {
+        SiblingBind::Bind
     } else {
-        SiblingClaim::NoSibling
+        SiblingBind::NoSibling
     }
 }
 
@@ -5630,22 +5638,38 @@ impl Queue {
                         let now = shim::timer_ns();
                         let can_add =
                             bound < self.spec.compute_channels() && now >= g.sibling_backoff_until;
-                        comp_ch = match compute_channel(fans_out, &chans[..bound], can_add) {
-                            Some(ch) => ch,
+                        let picked = compute_channel(fans_out, &chans[..bound], can_add);
+                        /* A new sibling: bound on the backlog worker, under a claim the KICK
+                         * takes (`sibling_bind`). */
+                        let chosen = match picked {
+                            Some(ch) => Some(ch),
                             None => {
-                                match self.bind_compute_sibling(ddev, &mut g, ring_prod.is_some()) {
-                                    Ok(ch) => ch,
-                                    Err(_) => {
-                                        /* None could be bound: keep to the bound channels for a
-                                         * while (`sibling_backoff_until` in stock, runtime.rs:4975). */
-                                        g.sibling_backoff_until =
-                                            now.saturating_add(SIBLING_HEADROOM_BACKOFF_NS);
-                                        compute_channel(fans_out, &chans[..bound], false)
-                                            .unwrap_or(0)
+                                match sibling_bind(ring_prod.is_some(), g.sibling_claim.is_some()) {
+                                    SiblingBind::ClaimAndKeep => {
+                                        if g.sibling_claim.is_none() {
+                                            g.sibling_claim =
+                                                self.quota.claim(QuotaKind::Queue).ok();
+                                        }
+                                        if g.sibling_claim.is_some() {
+                                            blocked = Some((ci, tmp_cons, None));
+                                            return Err(EAGAIN);
+                                        }
+                                        None
                                     }
+                                    SiblingBind::Bind => {
+                                        self.bind_compute_sibling(ddev, &mut g).ok()
+                                    }
+                                    SiblingBind::NoSibling => None,
                                 }
                             }
                         };
+                        comp_ch = chosen.unwrap_or_else(|| {
+                            /* None could be bound: keep to the bound channels for a while
+                             * (`sibling_backoff_until` in stock, runtime.rs:4975). */
+                            g.sibling_backoff_until =
+                                now.saturating_add(SIBLING_HEADROOM_BACKOFF_NS);
+                            compute_channel(fans_out, &chans[..bound], false).unwrap_or(0)
+                        });
                     }
                     let (comp_slot, comp_qid) = match comp_ch {
                         0 => (self.stamp_slot.clone(), self.qid),
@@ -8644,23 +8668,19 @@ impl Queue {
         }
     }
 
-    /// M5: bind a sibling compute channel to the queue, as stock adds one when its compute fans
-    /// out and every bound channel is busy (`try_add_compute_sibling`, g17/runtime.rs:2268-2360):
-    /// a QID of the file's share of queues, a stamp slot for it, and a compute graph on it, the
-    /// QID's pooled one where it has one. Its channel, or why none could be bound.
+    /// M5: bind a sibling compute channel to the queue on the backlog worker, as stock adds one
+    /// on its publication worker when its compute fans out and every bound channel is busy
+    /// (`try_add_compute_sibling`, g17/runtime.rs:2268-2360, 4995): under the QID claim a KICK
+    /// took (`sibling_bind`), a QID, a stamp slot for it, and a compute graph on it, the QID's
+    /// pooled one where it has one. Its channel, or why none could be bound.
     fn bind_compute_sibling(
         &self,
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         g: &mut QueueInner,
-        from_kick: bool,
     ) -> Result<usize> {
         g.sksm_siblings.reserve(1, GFP_KERNEL)?;
-        /* The QID counts against the calling process: on the worker, only one a KICK took. */
-        let claim = match sibling_claim(g.sibling_claim.is_some(), from_kick) {
-            SiblingClaim::Kept => g.sibling_claim.take().ok_or(ENOSPC)?,
-            SiblingClaim::Take => self.quota.claim(QuotaKind::Queue)?,
-            SiblingClaim::NoSibling => return Err(ENOSPC),
-        };
+        /* The QID counts against the process whose KICK took the claim. */
+        let claim = g.sibling_claim.take().ok_or(ENOSPC)?;
         let qid = self.fw.alloc_qid()?;
         let slot = match Arc::pin_init(StampSlot::new(qid, self.vm.status_page_ptr()), GFP_KERNEL) {
             Ok(slot) => slot,

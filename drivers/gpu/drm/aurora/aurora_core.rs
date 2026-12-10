@@ -3501,10 +3501,7 @@ mod tests {
     /// bind does, g17/runtime.rs:2370-2372).
     #[test]
     fn test_claims_at_kick() {
-        use queue::{
-            classic_render_claim_at_kick as pair, sibling_claim, sibling_claim_at_kick as sib,
-            SiblingClaim,
-        };
+        use queue::{classic_render_claim_at_kick as pair, sibling_claim_at_kick as sib};
         /* A Classic VM without its pair or a kept claim: the KICK claims, once. */
         assert!(pair(false, false));
         assert!(!pair(false, true));
@@ -3517,11 +3514,6 @@ mod tests {
         assert!(!sib(false, 2, 1, false));
         /* G17P has one compute channel per queue. */
         assert!(!sib(true, 1, 1, false));
-        /* The worker binds a sibling only under a claim a KICK took; a KICK takes its own. */
-        assert_eq!(sibling_claim(true, false), SiblingClaim::Kept);
-        assert_eq!(sibling_claim(true, true), SiblingClaim::Kept);
-        assert_eq!(sibling_claim(false, true), SiblingClaim::Take);
-        assert_eq!(sibling_claim(false, false), SiblingClaim::NoSibling);
 
         /* A refused render pair is ENOSPC. */
         let spec = chip::lookup_by_id(0x8132).unwrap();
@@ -3534,6 +3526,24 @@ mod tests {
             quota.claim(file::QuotaKind::ClassicRenderPair).err(),
             Some(ENOSPC)
         );
+    }
+
+    /// A sibling compute channel is bound on the backlog worker, never in a KICK, as stock adds
+    /// one on its publication worker (`try_add_compute_sibling` in `compute_packet`,
+    /// g17/runtime.rs:4995): the KICK takes its QID claim and keeps the command; the worker binds
+    /// under that claim and claims nothing itself.
+    #[test]
+    fn test_compute_sibling_from_worker() {
+        use queue::{sibling_bind, SiblingBind};
+        /* A KICK claims (if it holds none yet) and keeps the command, whatever it holds. */
+        assert_eq!(sibling_bind(true, false), SiblingBind::ClaimAndKeep);
+        assert_eq!(sibling_bind(true, true), SiblingBind::ClaimAndKeep);
+        /* The worker binds under a KICK's claim, and without one binds nothing. */
+        assert_eq!(sibling_bind(false, true), SiblingBind::Bind);
+        assert_eq!(sibling_bind(false, false), SiblingBind::NoSibling);
+        /* A kept compute KICK of a queue that can still add a channel holds one claim. */
+        assert!(queue::sibling_claim_at_kick(true, 2, 1, false));
+        assert!(!queue::sibling_claim_at_kick(true, 2, 1, true));
     }
 
     /// Two retired compute kicks of 100 us or more make a channel's work sustained, with stock's
