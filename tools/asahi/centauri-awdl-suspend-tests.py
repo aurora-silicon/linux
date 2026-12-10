@@ -35,6 +35,11 @@ PRELUDE = r'''
 #include <stdbool.h>
 #include <stdio.h>
 
+/* Linux's errno; macOS's <errno.h> has no EREMOTEIO. */
+#ifndef EREMOTEIO
+#define EREMOTEIO 121
+#endif
+
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define lockdep_assert_held(l) assert(*(l))
