@@ -61,6 +61,19 @@ static const u32 ane_t6030_power_words[] = {
 	0x498, 0xc008, 0xc000, 0xc010, 0xc018,
 };
 
+static const char * const ane_t6031_reg_names[] = {
+	"engine", "pmgr", "aux-0", "aux-1", "aux-3", "aux-4",
+};
+
+static const u32 ane_t6031_reg_sizes[] = {
+	0x2000000, 0x10000, 0x4000, 0x30000, 0x2000000, 0x4000,
+};
+
+/* All five ANE domains sit in the 0x500 block of the T6031 PMGR. */
+static const u32 ane_t6031_power_words[] = {
+	0x520, 0x5a8, 0x5a0, 0x5b8, 0x5c0,
+};
+
 /* T8112 (M2): the legacy H14 windows: engine, PMGR, power gate set, fuse. */
 static const char * const ane_t8112_reg_names[] = {
 	"engine", "pmgr", "set", "fuse",
@@ -269,12 +282,49 @@ const struct ane_fw_platform ane_t6030_platform = {
 };
 
 /*
- * M3 Max (T6031, also the T6034 package and both dies of T6032): unqualified
- * until its preload pin, DAPF set and power sequencing are verified on
- * hardware.
+ * M3 Max (T6031): H15 engine running the macOS 27.2/27.2.1 (26B123/26B131)
+ * firmware on the shared H16 backend with six ADT reg windows, all five ANE
+ * PMGR domains in the 0x500 block, five DAPF records, and cold restart +
+ * program replay across sleep.
  */
 const struct ane_fw_platform ane_t6031_platform = {
-	.soc = 0xe0,
+	.h16_profiles = ane_t6031_profiles_27_2,
+	.h16_profile_count = ARRAY_SIZE(ane_t6031_profiles_27_2),
+	.h16_mmio = ane_h15_mmio_t8122,
+	.h16_mmio_count = ARRAY_SIZE(ane_h15_mmio_t8122),
+	.dart_params = 0x8,
+	.dapf_dart = 0,
+	.dapf_offset = 0x4000,
+	.dapf_size = SZ_16K,
+	.dapf_count = 5,
+	.soc = 0x6031,
+	.chip_family = 15,
+	.ane_type = 0xe0,
+	.hwx_subtype = 6,
+	.task_generation = 15,
+	.interrupt_count = 1,
+	.irq_role = ANE_FW_IRQ_UNKNOWN,
+	.owner = ANE_FW_OWNER_AP,
+	.reg_names = ane_t6031_reg_names,
+	.reg_sizes = ane_t6031_reg_sizes,
+	.reg_count = ARRAY_SIZE(ane_t6031_reg_names),
+	.wrapper = 0x1400000,
+	.mailbox = 0x1408000,
+	.scratch = 0x1840050,
+	.doorbell = 0x1844000,
+	.irq_status = 0x184c000,
+	.irq_ack = 0x1850000,
+	.power_words = ane_t6031_power_words,
+	.power_count = ARRAY_SIZE(ane_t6031_power_words),
+	.build_name = "27.2/27.2.1 26B123/26B131",
+	.preload_dva = { 0x10000000000, 0x100000c8000 },
+	.preload_size = { 0xc8000, 0x2a4000 },
+	.stream_mask = BIT(0),
+	.sleep_cold = true,
+	.boot_qualified = true,
+	.firmware_preloaded = true,
+	.safe_reset = false,
+	.require_cold_boot = true,
 };
 
 const struct ane_fw_platform ane_h16_platform = {

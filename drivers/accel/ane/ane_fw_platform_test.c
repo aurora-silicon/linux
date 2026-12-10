@@ -4,6 +4,7 @@
 #include <linux/module.h>
 #include <linux/platform_device.h>
 
+#include "ane_fw_cold.h"
 #include "ane_fw_platform.h"
 #include "ane_h16_boot.h"
 #include "ane_h16_preload.h"
@@ -151,13 +152,53 @@ static void ane_t6030_platform_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, p->peer_spill_dsid, 0xeU);
 	KUNIT_EXPECT_TRUE(test, p->sleep_cold);
 	KUNIT_ASSERT_EQ(test, p->h16_profile_count, 2U);
-	KUNIT_EXPECT_PTR_EQ(test, p->h16_profiles[0].preload, &ane_h16_preload_26b123_t6030);
+	KUNIT_EXPECT_STREQ(test, p->h16_profiles[0].identity,
+			   "H15 T6030 27.2 26B123 (iBoot-filled ranges zeroed)");
+	KUNIT_EXPECT_EQ(test, p->h16_profiles[0].preload->patchbay_start, 0x65e8U);
 	KUNIT_EXPECT_STREQ(test, p->h16_profiles[1].identity, "H15 T6030 27.2 26B123 J516s");
 	KUNIT_EXPECT_TRUE(test, p->require_cold_boot);
 	KUNIT_EXPECT_TRUE(test, ane_fw_preload_ranges_valid(p, phys,
 							    p->preload_size,
 							    p->preload_dva));
 	KUNIT_EXPECT_EQ(test, ane_fw_platform_preflight(pdev, p), -ENODEV);
+	platform_device_put(pdev);
+}
+
+/* M3 Max (T6031) H15: six reg windows, 0x500 PMGR domains, five DAPF records, cold sleep. */
+static void ane_t6031_platform_test(struct kunit *test)
+{
+	const struct ane_fw_platform *p = &ane_t6031_platform;
+	struct platform_device *pdev = platform_device_alloc("ane-t6031", -1);
+	u64 phys[] = { 0x100000000, 0x200000000 };
+
+	KUNIT_ASSERT_NOT_NULL(test, pdev);
+	KUNIT_EXPECT_EQ(test, p->soc, 0x6031U);
+	KUNIT_EXPECT_EQ(test, p->chip_family, 15U);
+	KUNIT_EXPECT_EQ(test, p->ane_type, 0xe0U);
+	KUNIT_EXPECT_EQ(test, p->hwx_subtype, 6U);
+	KUNIT_EXPECT_EQ(test, p->reg_count, 6U);
+	KUNIT_EXPECT_EQ(test, p->reg_sizes[1], 0x10000U);
+	KUNIT_EXPECT_STREQ(test, p->reg_names[4], "aux-3");
+	KUNIT_EXPECT_STREQ(test, p->reg_names[5], "aux-4");
+	KUNIT_EXPECT_FALSE(test, p->has_xl);
+	KUNIT_EXPECT_EQ(test, p->dapf_dart, 0U);
+	KUNIT_EXPECT_EQ(test, p->dapf_offset, 0x4000U);
+	KUNIT_EXPECT_EQ(test, p->dapf_count, 5);
+	KUNIT_EXPECT_EQ(test, p->power_count, 5U);
+	KUNIT_EXPECT_EQ(test, p->power_words[0], 0x520U);
+	KUNIT_EXPECT_EQ(test, p->power_words[1], 0x5a8U);
+	KUNIT_EXPECT_EQ(test, p->power_words[4], 0x5c0U);
+	KUNIT_EXPECT_TRUE(test, p->sleep_cold);
+	KUNIT_ASSERT_EQ(test, p->h16_profile_count, 2U);
+	KUNIT_EXPECT_EQ(test, p->h16_profiles[0].preload->patchbay_start, 0x65e8U);
+	KUNIT_EXPECT_STREQ(test, p->h16_profiles[0].identity, "H15 T6031 26B123/26B131");
+	KUNIT_EXPECT_STREQ(test, p->h16_profiles[1].identity, "H15 T6031 27.2 26B123");
+	KUNIT_EXPECT_TRUE(test, p->require_cold_boot);
+	KUNIT_EXPECT_TRUE(test, ane_fw_preload_ranges_valid(p, phys,
+							    p->preload_size,
+							    p->preload_dva));
+	KUNIT_EXPECT_EQ(test, ane_fw_platform_preflight(pdev, p),
+			ane_fw_raw_boot() ? -EINVAL : -ENODEV);
 	platform_device_put(pdev);
 }
 
@@ -199,8 +240,10 @@ static void ane_t8112_platform_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, p->has_xl);
 	KUNIT_EXPECT_TRUE(test, p->sleep_cold);
 	KUNIT_EXPECT_FALSE(test, p->sleep_warm);
-	KUNIT_ASSERT_EQ(test, p->h16_profile_count, 1U);
-	KUNIT_EXPECT_STREQ(test, p->h16_profiles[0].identity, "H14 T8112 27.2 26B123 J473");
+	KUNIT_ASSERT_EQ(test, p->h16_profile_count, 2U);
+	KUNIT_EXPECT_STREQ(test, p->h16_profiles[0].identity,
+			   "H14 T8112 27.2 26B123 (iBoot-filled ranges zeroed)");
+	KUNIT_EXPECT_STREQ(test, p->h16_profiles[1].identity, "H14 T8112 27.2 26B123 J473");
 	KUNIT_EXPECT_EQ(test, p->h16_profiles[0].preload->text_size, 0xd8000U);
 	KUNIT_EXPECT_EQ(test, p->h16_profiles[0].preload->data_size, 0x614000U);
 	KUNIT_EXPECT_TRUE(test, ane_fw_preload_ranges_valid(p, phys, size, dva));
@@ -426,6 +469,7 @@ static struct kunit_case ane_fw_platform_cases[] = {
 #if IS_BUILTIN(CONFIG_DRM_ACCEL_ANE) && IS_BUILTIN(CONFIG_DRM_ACCEL_ANE_FW_KUNIT_TEST)
 	KUNIT_CASE(ane_t8122_platform_test),
 	KUNIT_CASE(ane_t6030_platform_test),
+	KUNIT_CASE(ane_t6031_platform_test),
 	KUNIT_CASE(ane_t8112_platform_test),
 	KUNIT_CASE(ane_t8132_platform_test),
 	KUNIT_CASE(ane_t8132_builds_test),
