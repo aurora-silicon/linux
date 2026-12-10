@@ -147,9 +147,10 @@ mod tests {
 
     #[test]
     fn test_chip_table_coverage() {
-        /* The families of driver.rs `OF_TABLE`; T6050 has three boards, T8142 two. */
-        assert_eq!(chip::CHIPS.len(), 8);
-        for id in [0x6030, 0x8132, 0x8140, 0x6050, 0x8142] {
+        /* The families of driver.rs `OF_TABLE` and the T8152; T6050 has three boards, T8142
+         * two. */
+        assert_eq!(chip::CHIPS.len(), 9);
+        for id in [0x6030, 0x8132, 0x8140, 0x6050, 0x8142, 0x8152] {
             assert!(chip::lookup_by_id(id).is_some());
         }
         /* The J813's spec is the first T8142 one; the J704's is the other (`select_t8142`). */
@@ -160,6 +161,10 @@ mod tests {
         assert!(chip::CHIPS
             .iter()
             .any(|c| c.m5.is_some_and(|b| core::ptr::eq(b, &chip::M5_J704))));
+        assert!(core::ptr::eq(
+            ok!(ok!(chip::lookup_by_id(0x8152)).m5),
+            &chip::M5_J873
+        ));
         assert!(chip::lookup_by_id(0x8103).is_none());
         assert_eq!(ok!(chip::lookup_by_id(0x6050)).gpu_variant, 'S' as u32);
 
@@ -7045,23 +7050,29 @@ mod tests {
     /// diff's addresses, no DT operating points and the board's own rows.
     fn graph_digest(spec: &'static chip::ChipSpec, prof: &'static abi::AbiProfile) -> u64 {
         const BASE: u64 = 0xffff_fc20_0000_0000;
-        let j813 = spec.chip_id == 0x8142;
+        /* The J813's one cluster of ten core slots, eight enabled; the J873's two clusters of six;
+         * the M5 Pro's two of ten. */
+        let (version, counts, clusters, cores, enabled, mask, ram) = match spec.chip_id {
+            0x8142 => (0x0b02_2000, 0x0011_010a, 1, 10, 8, 0x3bd, 16u64 << 30),
+            0x8152 => (0x0c02_2000, 0x0011_0206, 2, 6, 12, 0x3f, 24 << 30),
+            _ => (0x0b03_1100, 0x0011_020a, 2, 10, 20, 0x3ff, 24 << 30),
+        };
         let topo = chip::Topology {
             gpu_revision: 0x11,
-            id_version_raw: if j813 { 0x0b02_2000 } else { 0x0b03_1100 },
-            id_counts_raw: if j813 { 0x0011_010a } else { 0x0011_020a },
+            id_version_raw: version,
+            id_counts_raw: counts,
             num_dies: 1,
-            num_clusters_total: if j813 { 1 } else { 2 },
-            num_cores_per_cluster: 10,
-            num_cores_total: if j813 { 8 } else { 20 },
-            core_masks: core::array::from_fn(|i| match (j813, i) {
-                (true, 0) => 0x3bd,
-                (true, _) => 0,
-                _ => 0x3ff,
+            num_clusters_total: clusters,
+            num_cores_per_cluster: cores,
+            num_cores_total: enabled,
+            /* The M5 Pro's masks fill every slot, as they always have here. */
+            core_masks: core::array::from_fn(|i| match spec.chip_id {
+                0x8142 | 0x8152 if i >= clusters as usize => 0,
+                _ => mask,
             }),
-            total_system_ram: if j813 { 16 << 30 } else { 24 << 30 },
-            memory_limit: if j813 { 16 << 30 } else { 24 << 30 },
-            client_memory_limit: if j813 { 16 << 30 } else { 24 << 30 },
+            total_system_ram: ram,
+            memory_limit: ram,
+            client_memory_limit: ram,
             timestamp_freq_hz: 24_000_000,
             runtime_caps: 0,
         };
@@ -7202,6 +7213,17 @@ mod tests {
         assert_eq!(
             graph_digest(j700, abi::select_profile(j700, core::ptr::null_mut())),
             0xe769_5435_83c2_79de
+        );
+        /* The J873's, stock g18's (G18FirmwareMemory::new_with_uat) at the same addresses with
+         * the pause timeout at +0x2714 2000 us. */
+        let j873 = ok!(chip::lookup_by_id(0x8152));
+        assert_eq!(
+            graph_digest(j873, &abi::PROFILE_HAL300_27_0),
+            0x11a7_2abe_62e9_d0d3
+        );
+        assert_eq!(
+            graph_digest(j873, &abi::PROFILE_HAL300_27_2),
+            0xe7b1_a692_ff41_af4d
         );
     }
 

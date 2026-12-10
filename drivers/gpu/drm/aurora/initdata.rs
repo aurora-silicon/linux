@@ -849,12 +849,7 @@ struct LowAliases {
     completions: u64,
 }
 
-const fn low_aliases(common26: bool) -> LowAliases {
-    let base = if common26 {
-        0x72_0000_0000
-    } else {
-        0x70_0000_0000
-    };
+const fn low_aliases(base: u64) -> LowAliases {
     LowAliases {
         pb: base + 0x0183_8000,
         page_pool: base + 0x0184_0000,
@@ -1455,7 +1450,7 @@ fn populate_m5_hwdata(
     let _ = comp1_va;
     for slot in 0..4usize {
         let base = hw_at((0x2734 + 8) + slot * 0x20);
-        let low_va = low_aliases(common26).completions + (slot as u64) * M5_COMP_STRIDE;
+        let low_va = low_aliases(board.low_alias_base).completions + (slot as u64) * M5_COMP_STRIDE;
         let high_va = comp0_va + (slot as u64) * M5_COMP_STRIDE;
         put_u64(hw, base, low_va);
         put_u64(hw, base + 0x08, high_va);
@@ -1464,7 +1459,9 @@ fn populate_m5_hwdata(
         put_u32(hw, base + 0x18, slot as u32);
     }
     put_u64(hw, hw_at(0x27cc + 8), qos_va);
-    put_u64(hw, hw_at(0x27dc), kick_shared_va);
+    if board.kick_shared {
+        put_u64(hw, hw_at(0x27dc), kick_shared_va);
+    }
     for &(off, val) in board.hw_words {
         put_u32(hw, off, val);
     }
@@ -1504,8 +1501,10 @@ fn populate_m5_hwdata(
             encode_common26_policy(p, tag, board.policy_words, policy_state_va, aon_ptd_va);
             if pol_27_2 {
                 relocate_in_place(p, COMMON26_27_2_POLICY_BANDS);
-                for &(off, val) in COMMON26_27_2_POLICY_WORDS {
-                    put_u32(p, off, val);
+                if board.power_controller_27_2 {
+                    for &(off, val) in COMMON26_27_2_POLICY_WORDS {
+                        put_u32(p, off, val);
+                    }
                 }
             }
         }
@@ -1820,7 +1819,7 @@ pub(crate) fn populate_sksm_bundle(
     let common26 = spec.m5.is_some_and(|board| board.common26);
     let m5_27_2 = is_m5 && m5_uses_27_2_layout(abi_id);
     let layout = sksm_layout_of(spec, abi_id);
-    let low = low_aliases(common26);
+    let low = low_aliases(spec.m5.map_or(0x70_0000_0000, |board| board.low_alias_base));
     let bva = out.bundle.gpu_va;
     let pva = out.priv_cluster.gpu_va;
     let [pri_mc_off, sec_mc_off] = layout.main_config;
@@ -2078,7 +2077,11 @@ pub(crate) fn populate_sksm_bundle(
             (true, true) => Some((
                 COMMON26_27_2_STATUS_CONFIG_SIZE,
                 COMMON26_27_2_STATUS_CONFIG_BANDS,
-                COMMON26_27_2_STATUS_CONFIG_WORDS,
+                if spec.m5.is_some_and(|board| board.power_controller_27_2) {
+                    COMMON26_27_2_STATUS_CONFIG_WORDS
+                } else {
+                    &[]
+                },
             )),
         };
         let link_off = relayout.map_or(link_at, |(_, bands, _)| relocated(bands, link_at));
@@ -2094,8 +2097,11 @@ pub(crate) fn populate_sksm_bundle(
         for &(off, val) in M5_STATUS_CONFIG_WORDS {
             put_u32(priv_buf, pwr_state_off + off, val);
         }
-        if common26 {
+        if let Some(board) = spec.m5.filter(|board| board.common26) {
             encode_common26_status_config(&mut priv_buf[pwr_state_off..pwr_state_off + 0x6d0]);
+            for &(off, val) in board.status_config_words {
+                put_u32(priv_buf, pwr_state_off + off, val);
+            }
         }
         put_u32(priv_buf, pwr_state_off + link_at, 1);
         put_u64(priv_buf, pwr_state_off + link_at + 4, status_b_va + 0xe71c);

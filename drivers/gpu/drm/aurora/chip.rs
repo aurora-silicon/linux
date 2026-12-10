@@ -328,6 +328,23 @@ pub(crate) struct M5Board {
     /// The frequency of each performance state, MHz, which the firmware's statistics name the
     /// GPU's by (stock `state_frequencies`, from the board's states, g17/mod.rs:2664-2690).
     pub(crate) state_mhz: &'static [u32; 14],
+    /// A common-interface board's status-config words where its own differ from the J813
+    /// template's, at their common 26A428 offsets (stock g18's J873 `status_config_defaults`,
+    /// g18/fw/initdata.rs:4555-4593).
+    pub(crate) status_config_words: &'static [(usize, u32)],
+    /// The lower-VM base of the PB and page-pool descriptor tables and the completion rings the
+    /// InitData names: 0x70_0000_0000, or 8 GiB higher where macOS 27.0 keeps them on the J813
+    /// (stock `REGION_VIEW_LOW_ADDRS`, `COMMON26_REGION_VIEW_LOW_ADDRS`,
+    /// g17/fw/m5/initdata.rs:313-317; g18/initdata/mod.rs:69-78).
+    pub(crate) low_alias_base: u64,
+    /// Whether the HW data names the kick-shared page (+0x27dc on the M5 Pro's layout): stock
+    /// g18 leaves the J873's word zero (g18/fw/initdata.rs:4741-4745).
+    pub(crate) kick_shared: bool,
+    /// Whether a common-interface board's 26B123 (macOS 27.2) policy and status config carry the
+    /// accelerator power-controller word the J813's does (stock `COMMON26B123_POLICY_NEW_WORDS`,
+    /// `_STATUS_CONFIG_NEW_WORDS`, g17/fw/m5/initdata.rs:2515, 2525); stock's J873 26B123 layouts
+    /// move the fields alone (`G18G_26B123_LAYOUTS`, g18/fw/initdata.rs:4385-4395).
+    pub(crate) power_controller_27_2: bool,
 }
 
 /// The main-domain state frequencies of every T6050 board, MHz (stock g17/fw/m5/initdata.rs:3643
@@ -429,6 +446,10 @@ pub(crate) static M5_J714: M5Board = M5Board {
     region_c_words: &[],
     handoff: (0xffff, 1),
     state_mhz: &M5_STATE_MHZ,
+    status_config_words: &[],
+    low_alias_base: 0x70_0000_0000,
+    kick_shared: true,
+    power_controller_27_2: false,
 };
 
 /// J716c ADT perf-states / perf-states-sram: four tables (0 == 3, 1 == 2) (stock
@@ -527,6 +548,10 @@ pub(crate) static M5_J716C: M5Board = M5Board {
     region_c_words: &[],
     handoff: (0xffff, 1),
     state_mhz: &M5_STATE_MHZ,
+    status_config_words: &[],
+    low_alias_base: 0x70_0000_0000,
+    kick_shared: true,
+    power_controller_27_2: false,
 };
 
 /// The eight-cluster operand state (stock `g17/fw/compute.rs:243` `OperandState::EIGHT_BY_TEN`).
@@ -693,6 +718,10 @@ pub(crate) static M5_J775D: M5Board = M5Board {
     region_c_words: &[],
     handoff: (0xffff, 1),
     state_mhz: &M5_STATE_MHZ,
+    status_config_words: &[],
+    low_alias_base: 0x70_0000_0000,
+    kick_shared: true,
+    power_controller_27_2: false,
 };
 
 /// One-table states (MHz, core mV, SRAM mV), the other tables 0 (stock initdata.rs:3683
@@ -791,6 +820,10 @@ const M5_J813_BASE: M5Board = M5Board {
     region_c_words: &[],
     handoff: (0, 0),
     state_mhz: &J813_STATE_MHZ,
+    status_config_words: &[],
+    low_alias_base: 0x72_0000_0000,
+    kick_shared: true,
+    power_controller_27_2: true,
 };
 
 /// `/arm-io/sgx` `gpu-num-perf-states` on the J704 (stock initdata.rs:3151).
@@ -911,6 +944,167 @@ const J704_STATE_MHZ: [u32; 14] = {
     mhz
 };
 
+/// `/arm-io/sgx` `perf-states` (MHz, mV) and `perf-states-sram` (mV) of the J873: thirteen states
+/// after the off state (stock g18/fw/initdata.rs:4777-4785 `J873_GPU_PERF_STATES`,
+/// `J873_GPU_PERF_STATES_SRAM_MV`).
+#[rustfmt::skip]
+const J873_GPU_PERF_STATES: [M5PerfState; 14] = one_table([
+    (0, 125, 775), (502, 675, 775), (669, 700, 775), (834, 720, 775),
+    (1002, 755, 775), (1090, 770, 775), (1178, 795, 795), (1266, 810, 810),
+    (1354, 840, 840), (1442, 875, 875), (1530, 915, 915), (1620, 960, 960),
+    (1680, 975, 975), (1735, 990, 990),
+]);
+
+/// `/arm-io/sgx` `gpu-num-perf-states` on the J873 (stock g18/fw/initdata.rs:4787).
+const J873_GPU_NUM_PERF_STATES: u32 = 13;
+
+/// The J873's maximum GPU power, mW, as its 26A428 region C and policy carry it (stock
+/// g18/fw/initdata.rs:5079-5093, `G18G_26A428_REGION_C_CAPTURED_WORDS`).
+const J873_MAX_POWER_MW: u32 = 0x8f16;
+
+/// The J873's relative performance per state from macOS 26A428's own HW data (stock
+/// `G18G_26A428_PERF_RELATIVE_A`, g18/fw/initdata.rs:4793-4800); no auxiliary domain.
+#[rustfmt::skip]
+static J873_RELATIVE_POWER: [[u32; 14]; 2] = [
+    [0, 1_100_735_714, 1_103_989_076, 1_107_351_648, 1_109_719_030, 1_110_992_894,
+     1_112_721_914, 1_114_199_739, 1_116_076_971, 1_117_492_892, 1_119_211_535, 1_120_006_268,
+     1_120_204_862, 1_120_403_456],
+    [0; 14],
+];
+
+/// The J873's HW data words where macOS 26A428 sets them otherwise than the J813 template and the
+/// generic encoding: the core count and its masks, the new 26A428 fields, the low-power flags
+/// (stock `G18G_26A428_HW_CAPTURED_WORDS`, `_HALFWORDS`, g18/fw/initdata.rs:4749-4766; +0x281c
+/// holds the halfword 1 and the low half of +0x281e's 1).
+#[rustfmt::skip]
+const J873_HW_WORDS: &[(usize, u32)] = &[
+    (0x0fa8, 0x8000), (0x0fac, 0), (0x0fb4, 1), (0x0fb8, 1), (0x1044, 12), (0x10a4, 12),
+    (0x10dc, 12), (0x2660, 0), (0x2684, 12), (0x2710, 0), (0x2720, 0), (0x2724, 1),
+    (0x281c, 0x0001_0001), (0x283a, 1), (0x283e, 1),
+];
+
+/// The J873's power-policy words (common 26A428 offsets): its ADT tunables, then the words of
+/// macOS 26A428's own policy where they differ from the J813 template (stock
+/// `G18G_26A428_POLICY_ADT_WORDS`, `_POLICY_CAPTURED_WORDS`, g18/fw/initdata.rs:4932-4997).
+#[rustfmt::skip]
+const J873_POLICY_WORDS: &[(usize, u32)] = &[
+    (0x0b38, 75), (0x0b6c, 0x3f92_e148), (0x0b70, 0x3f92_e148), (0x0b7c, 0x4092_e148),
+    (0x0b80, 0x4092_e148), (0x22d4, J873_PERF_LIMIT), (0x2928, J873_PERF_LIMIT),
+    (0x2e1c, J873_PERF_LIMIT),
+    (0x0048, 0x0000_0514), (0x0088, 0x0000_0514),
+    (0x009c, 1), (0x00a0, 1), (0x00a4, 1), (0x00a8, 1),
+    (0x0104, 0x3f82_8f5c), (0x09f0, 0x470f_1600),
+    (0x09fc, 0xbd11_5e00), (0x0a04, 0x0000_0514),
+    (0x0a08, 0x0000_0514), (0x0a14, 0x0000_8f16),
+    (0x0a48, 0x0000_0514), (0x0abc, 0x0000_0514),
+    (0x0acc, 0x0000_8f16), (0x0b4c, 1),
+    (0x0b84, 0x414a_1af3), (0x0b8c, 0x0000_0514), (0x0ca0, 0),
+    (0x22ac, 0x42c8_0000), (0x22b0, 0x44a2_8000),
+    (0x22b4, 0x0000_06c7), (0x22c8, 0x0000_0064),
+    (0x2320, 0xff00_3f80), (0x234c, 0x3d20_045e),
+    (0x235c, 0x41a7_70a4), (0x236c, 0x0000_0514),
+    (0x2370, 0x0000_0514), (0x23b0, 0x0000_0514),
+    (0x25c8, 0x0000_0020), (0x2810, 0x0514_0000),
+    (0x2854, 0x0514_0000), (0x298c, 0x0004_0000),
+    (0x2a88, 0x7148_0000), (0x2a90, 0x0064_0000),
+    (0x2aa0, 0x0000_8f16), (0x2aa4, 0x0000_8f16),
+    (0x2aa8, 0x0000_8f16), (0x2bd0, 0x0000_0514),
+    (0x2bd4, 0x0000_0514), (0x2bdc, 0x470f_1600),
+    (0x2be0, 0x0000_8f16), (0x2c14, 0x0000_0514),
+    (0x2d60, 0x0000_0514), (0x2f08, 0x0000_000c),
+    (0x2f0c, 0x0000_1388), (0x2f10, 0x0000_07d0),
+    (0x2f14, 0x0000_1388), (0x2fb4, 0x0000_0514),
+    (0x2fb8, 0x0000_0514), (0x2fc8, 0),
+    (0x301c, 0x0000_04b0), (0x3020, 0x0000_0514),
+    (0x3024, 0x0000_0514), (0x3030, 0x0000_0514),
+    (0x3064, 0x0000_0514), (0x30ac, 0),
+    (0x30b0, 0x42c8_0000), (0x30c0, 0xff00_3f80),
+    (0x3d38, 0xff00_3f80), (0x64e0, 0x6730_5452),
+    (0x6520, 1), (0x6c6c, 0x4336_6667),
+    (0x6cac, 0x44e5_c000), (0x6cec, 0x42f0_0000),
+];
+
+/// `gpu-num-perf-states` x 100.
+const J873_PERF_LIMIT: u32 = J873_GPU_NUM_PERF_STATES * 100;
+
+/// Region C where the J873's differs from the J813's: the idle power-off policy word, which
+/// stock keeps 0 so that the idle event does not power the cores down between jobs, the
+/// maximum power and state limits, and `gpu-idleoff-min_conf` (stock
+/// `encode_g18g_26a428_region_c`, g18/fw/initdata.rs:5095-5125).
+const J873_REGION_C_WORDS: [(usize, u32); 6] = [
+    (0x030, 0),
+    (0x088, J873_MAX_POWER_MW),
+    (0x08c, J873_PERF_LIMIT),
+    (0x090, J873_PERF_LIMIT),
+    (0x09c, J873_PERF_LIMIT),
+    (0x7e4, 0x3f4c_cccd),
+];
+
+/// The J873's status-config words: GFX1's power-control inputs and the rest of macOS 26A428's
+/// own status config (stock `G18G_26A428_STATUS_CONFIG_POWER_WORDS`, `_NATIVE_WORDS`,
+/// g18/fw/initdata.rs:4555-4570).
+#[rustfmt::skip]
+const J873_STATUS_CONFIG_WORDS: &[(usize, u32)] = &[
+    (0x1c0, 0), (0x1c4, 1), (0x1c8, 1), (0x1cc, 4), (0x1d0, 1),
+    (0x1d4, 1), (0x1d8, 1), (0x1dc, 1), (0x1e0, 29000),
+    (0x0d8, 0x41a7_70a4), (0x0dc, 0x3d20_045e), (0x12c, 0x8f16),
+    (0x4e8, 0x0001_0001), (0x59c, 1), (0x5a0, 700), (0x5a4, 12),
+    (0x5a8, 5000), (0x5ac, 2000), (0x5b0, 5000), (0x5b4, 0),
+    (0x5b8, 0), (0x618, 0), (0x628, 1300), (0x638, 1200),
+];
+
+/// The compute operand state of two clusters of six cores, in the M5 Pro's terms: one bank of
+/// `(width + 10 x clusters - 10) x 0x1800` bytes (stock g18 `G18ComputeChannelLayout::new`,
+/// g18/fw/compute_memory.rs:30-50). Milestone B ports the HAL400 compute that reads it.
+const OPERAND_TWO_BY_SIX: M5Operand = M5Operand {
+    bank: 0x18000,
+    tail: 0x31800,
+    size: 0x31c00,
+};
+
+/// The M6 (T8152, Mac mini J873): two clusters of six cores, G18G, on the common 26A428
+/// interface (stock `hw/t8152.rs:66-96` `T8152`, `T8152_REGISTRY`; g18/fw/initdata.rs, the J873
+/// encoders it builds the InitData with).
+pub(crate) static M5_J873: M5Board = M5Board {
+    board: "J873",
+    id_variant: 2,
+    clusters: 2,
+    gpu_cores: 12,
+    perf_states: Some(&J873_GPU_PERF_STATES),
+    /* The J813's, which stock's J873 HW data carries over (g18/fw/initdata.rs:4878-4881). */
+    min_parameter_buffer: 0x0018_0000,
+    /* The core type and firmware revision macOS 26A428 sets (stock
+     * `G18G_26A428_HW_CAPTURED_WORDS`, g18/fw/initdata.rs:4755-4762). */
+    core_revision: (0x1b, 4),
+    /* `gpu-idleoff-standby-timer` (stock g18/fw/initdata.rs:5058-5066). */
+    idle_standby_us: 1500,
+    max_power_f32: 0x470f_1600,
+    operand: OPERAND_TWO_BY_SIX,
+    rel_freq: relative_frequency(&J873_STATE_MHZ, 1),
+    state_mhz: &J873_STATE_MHZ,
+    rel_power: Some(&J873_RELATIVE_POWER),
+    perf_state_count: J873_GPU_NUM_PERF_STATES,
+    hw_words: J873_HW_WORDS,
+    policy_words: J873_POLICY_WORDS,
+    region_c_words: &J873_REGION_C_WORDS,
+    status_config_words: J873_STATUS_CONFIG_WORDS,
+    low_alias_base: 0x70_0000_0000,
+    kick_shared: false,
+    power_controller_27_2: false,
+    ..M5_J813_BASE
+};
+
+/// [`J873_GPU_PERF_STATES`]' frequencies, for its relative-frequency curve.
+const J873_STATE_MHZ: [u32; 14] = {
+    let mut mhz = [0; 14];
+    let mut state = 0;
+    while state < 14 {
+        mhz[state] = J873_GPU_PERF_STATES[state].0;
+        state += 1;
+    }
+    mhz
+};
+
 /// [`J813_GPU_PERF_STATES`]' frequencies, for its relative-frequency curve.
 const J813_STATE_MHZ: [u32; 14] = {
     let mut mhz = [0; 14];
@@ -968,7 +1162,7 @@ const _: () = {
 };
 
 /// The boards of `CHIPS`' M5 specs, in the order [`select_m5_board`] indexes them.
-static M5_BOARDS: [&M5Board; 5] = [&M5_J714, &M5_J716C, &M5_J775D, &M5_J813, &M5_J704];
+static M5_BOARDS: [&M5Board; 6] = [&M5_J714, &M5_J716C, &M5_J775D, &M5_J813, &M5_J704, &M5_J873];
 /// Index into `M5_BOARDS` of the probed GPU's board (stock `pool::select_render_pool` keeps the
 /// probed board's pool geometry the same way). The J714 until a probe selects another.
 static M5_BOARD: AtomicUsize = AtomicUsize::new(0);
@@ -1393,6 +1587,63 @@ static MMIO_PROFILE_G17G: MmioProfile = MmioProfile {
     empty_rw_mask: slot_mask(&J813_SLOT_FLAGS),
 };
 
+/// J873: the 26A428 kext's windows (stock g18/fw/initdata.rs:4797-4838
+/// `G18G_26A428_REGISTER_WINDOW_SPECS`); GPU blocks as SGX offsets from 0x5_8000_0000, the always-on
+/// blocks at the J873's rebased addresses.
+#[rustfmt::skip]
+static MMIO_G18G_WINS: [MmioWin; 21] = [
+    w(0, 1, true, false, 0x3_0101_4000, 0x04000, 0, 0),
+    w(3, 1, true, false, 0x2_2010_4000, 0x18000, 0, 0),
+    w(9, 1, true, false, 0x3_003d_0000, 0x04000, 0, 0),
+    w(10, 1, false, false, 0x3_003c_0000, 0x04000, 0, 0),
+    w(14, 1, false, false, 0x3_0028_0000, 0x14f54, 0, 0),
+    w(15, 1, true, false, 0x3_0c84_0000, 0x24000, 0, 0),
+    w(17, 1, true, true, 0x0000_0000, 0x36000, 0, 0),
+    w(22, 1, true, true, 0x0100_0000, 0x08000, 0, 0),
+    w(29, 1, false, true, 0x0000_1800, 0x027f8, 0, 0),
+    w(30, 1, false, true, 0x00ec_2200, 0x000fc, 0, 0),
+    w(31, 1, true, true, 0x00d0_4000, 0x08000, 0, 0x00d0_4000),
+    w(32, 1, true, true, 0x00d0_d000, 0x01000, 0, 0x00d0_d000),
+    w(33, 1, true, true, 0x00d5_0000, 0x10000, 0, 0x00d5_0000),
+    w(34, 1, true, true, 0x00d1_0000, 0x04000, 0, 0x00d1_0000),
+    w(35, 1, true, true, 0x00d2_8000, 0x04000, 0, 0x00d2_8000),
+    w(36, 1, true, true, 0x00d4_0000, 0x04000, 0, 0x00d4_0000),
+    w(37, 1, true, true, 0x00d6_0000, 0x08000, 0, 0x00d6_0000),
+    w(40, 1, true, true, 0x00e0_0000, 0x04000, 0, 0x00e0_0000),
+    w(44, 1, true, true, 0x00de_0000, 0x15000, 0, 0),
+    w(46, 1, true, true, 0x00e3_3800, 0x04000, 0, 0),
+    w(49, 1, false, true, 0x00e1_8000, 0x04000, 0, 0x00e1_8000),
+];
+
+/// The flag every one of the J873's 60 slots carries: 2 for its windows flagged 2 and for the
+/// slots flagged without a window (stock g18/fw/initdata.rs:4840-4846
+/// `G18G_26A428_REGISTER_FLAG_ONLY_SLOTS`).
+const J873_SLOT_FLAGS: [u32; 60] = {
+    let mut flags = [0; 60];
+    let rw = [0, 3, 9, 15, 17, 22, 31, 32, 33, 34, 35, 36, 37, 40, 44, 46];
+    let flag_only = [
+        2, 5, 6, 7, 8, 25, 26, 27, 38, 39, 42, 43, 45, 47, 48, 52, 53, 54, 55, 58,
+    ];
+    let mut i = 0;
+    while i < rw.len() {
+        flags[rw[i]] = 2;
+        i += 1;
+    }
+    i = 0;
+    while i < flag_only.len() {
+        flags[flag_only[i]] = 2;
+        i += 1;
+    }
+    flags
+};
+
+static MMIO_PROFILE_G18G: MmioProfile = MmioProfile {
+    windows: &MMIO_G18G_WINS,
+    max_slots: 60,
+    force_rw_pte: true,
+    empty_rw_mask: slot_mask(&J873_SLOT_FLAGS),
+};
+
 static AON_PTD_EMPTY: [[u32; 3]; 0] = [];
 /// J813's row tagged RT0g (one GPU cluster), as its 25G76 AON block carries (stock
 /// `g17/fw/m5/initdata.rs:1890-1891` `J813_AON_RECORDS`).
@@ -1523,7 +1774,7 @@ const fn sksm_spec(
     }
 }
 
-pub(crate) static CHIPS: [ChipSpec; 8] = [
+pub(crate) static CHIPS: [ChipSpec; 9] = [
     classic_42(
         "Apple G15S (M3 Pro)",
         0x6030,
@@ -1695,6 +1946,32 @@ pub(crate) static CHIPS: [ChipSpec; 8] = [
         &MMIO_PROFILE_G17G,
         &AON_PTD_J704,
         Some(&M5_J704),
+    ),
+    /* The M6 (T8152): GPU variant G of generation 18, HAL generation 400, its secondary root at
+     * 0x40000 of the 42-bit UAT, the J813's AON row (stock hw/t8152.rs:57-66, mmu/t8152.rs:43-47,
+     * g18/fw/initdata.rs:5215-5217). */
+    sksm_spec(
+        "Apple G18G (M6)",
+        0x8152,
+        18,
+        'G',
+        400,
+        TIER_HAL300,
+        CHIP_F_DUAL_ASC
+            | CHIP_F_RAY_TRAVERSAL
+            | CHIP_F_CLEAN_TABLES
+            | CHIP_F_M5_FW_PREP
+            | CHIP_F_SKSM_AWAIT_ACK
+            | CHIP_F_M5_COMPUTE_RESOURCES,
+        5,
+        62,
+        SPARSE_RO_OFFSET_G17,
+        0x40000,
+        J873_MAX_POWER_MW,
+        0x5_8000_0000,
+        &MMIO_PROFILE_G18G,
+        &AON_PTD_G17G,
+        Some(&M5_J873),
     ),
 ];
 
