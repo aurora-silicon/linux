@@ -3680,6 +3680,17 @@ static void apple_drm_resume_outputs(struct apple_drm_private *apple)
 	if (dcp_t6041_s2idle(true))
 		dev_err(apple->drm.dev, "T6041 s2idle display resume failed\n");
 
+	/*
+	 * dpm_complete() walks devices tail-to-head, so apple_platform_complete()
+	 * can run before a dark-held DCP's .complete() if a dark re-suspend
+	 * aborted early. Finish any dark-held DCP restart before restoring CRTCs.
+	 */
+	drm_for_each_crtc(crtc, &apple->drm) {
+		if (t8132_ext_crtc(crtc))
+			continue;
+		dcp_dark_finish(to_apple_crtc(crtc)->dcp);
+	}
+
 	apple->dark_held = false;
 	if (apple->s2r_skipped)
 		return;

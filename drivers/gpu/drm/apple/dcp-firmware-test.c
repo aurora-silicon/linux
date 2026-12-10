@@ -1594,6 +1594,52 @@ static void dcp_ext272_unbound_native_skips_pm(struct kunit *test)
 	x->stopped = true;
 	KUNIT_EXPECT_EQ(test, dcp_ext272_resume(dcp), 0);
 }
+
+/*
+ * On a dark wake, dcp_ext272_resume() keeps the firmware stopped and marks
+ * dark_held; the dark re-suspend skips teardown while keeping wakeup_path set
+ * so genpd leaves the powered-down domains alone.
+ */
+static void dcp_ext272_dark_wake_keeps_stopped(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct dcp_ext272 *x = kunit_kzalloc(test, sizeof(*x), GFP_KERNEL);
+	struct device *dev = kunit_kzalloc(test, sizeof(*dev), GFP_KERNEL);
+	unsigned long dummy_rtk = 1;
+	u32 dummy_reg = 0;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, x);
+	KUNIT_ASSERT_NOT_NULL(test, dev);
+	dcp->dev = dev;
+	dcp->ext272 = x;
+	dcp->rtk = (struct apple_rtkit *)&dummy_rtk;
+	dcp->coproc_reg = (void __iomem *)&dummy_reg;
+	x->running = true;
+	x->stopped = true;
+
+	/* Dark wake: resume holds the firmware off without touching hardware. */
+	pm_suspend_clear_flags();
+	pm_set_dark_wake();
+	KUNIT_EXPECT_EQ(test, dcp_ext272_resume(dcp), 0);
+	KUNIT_EXPECT_TRUE(test, x->dark_held);
+	KUNIT_EXPECT_TRUE(test, x->stopped);
+
+	/* While still in dark wake, dark_finish() is a no-op. */
+	dcp_ext272_dark_finish(dcp);
+	KUNIT_EXPECT_TRUE(test, x->dark_held);
+
+	/* Dark re-suspend: still stopped, re-arms wakeup_path for genpd. */
+	pm_suspend_clear_flags();
+	dev->power.wakeup_path = false;
+	KUNIT_EXPECT_EQ(test, dcp_ext272_suspend(dcp), 0);
+	KUNIT_EXPECT_TRUE(test, dev->power.wakeup_path);
+	KUNIT_EXPECT_TRUE(test, x->stopped);
+
+	/* Unbind clears dark_held. */
+	dcp_ext272_unbind_native(dcp);
+	KUNIT_EXPECT_FALSE(test, x->dark_held);
+}
 #endif
 
 static struct kunit_case dcp_firmware_cases[] = {
@@ -1615,6 +1661,7 @@ static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_ext_idle_legacy_domains_off),
 #if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
 	KUNIT_CASE(dcp_ext272_unbound_native_skips_pm),
+	KUNIT_CASE(dcp_ext272_dark_wake_keeps_stopped),
 #endif
 	{}
 };

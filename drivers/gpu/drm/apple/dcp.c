@@ -111,6 +111,7 @@ static void dcp_ext272_unbind_native(struct apple_dcp *dcp);
 static int dcp_ext272_probe(struct apple_dcp *dcp);
 static int dcp_ext272_suspend(struct apple_dcp *dcp);
 static int dcp_ext272_resume(struct apple_dcp *dcp);
+static void dcp_ext272_dark_finish(struct apple_dcp *dcp);
 
 #define APPLE_DCP_COPROC_CPU_CONTROL	 0x44
 #define APPLE_DCP_COPROC_CPU_CONTROL_RUN BIT(4)
@@ -11521,8 +11522,10 @@ static void dcp_platform_complete(struct device *dev)
 	/* The iBoot interface's display stays powered across system sleep. */
 	if (dcp_is_iboot(dcp) || READ_ONCE(dcp->sleep_cold_stopped))
 		return;
-	if (dcp && dcp->ext272)
+	if (dcp && dcp->ext272) {
+		dcp_ext272_dark_finish(dcp);
 		return;
+	}
 	if (dcp)
 		dcp_v27_dpms_complete(dcp);
 	if (dcp_is_ext26(dcp)) {
@@ -14330,6 +14333,7 @@ static int dcp_s2r_pm_notify(struct notifier_block *nb, unsigned long action, vo
 
 	if (action == PM_POST_SUSPEND) {
 		dcp_s2r_dark_finish(dcp);
+		dcp_ext272_dark_finish(dcp);
 		dcp_v27_dark_replug_owed(dcp);
 		if (dcp_ext_idle_capable(dcp))
 			dcp_ext_idle_kick(dcp);
@@ -14361,7 +14365,7 @@ static int dcp_s2r_pm_register(struct apple_dcp *dcp)
 {
 	int ret;
 
-	if (!dcp_s2r_ext_capable(dcp) && !dcp_j714s_ext(dcp))
+	if (!dcp_s2r_ext_capable(dcp) && !dcp_j714s_ext(dcp) && !dcp->ext272)
 		return 0;
 	dcp->s2r_pm_nb.notifier_call = dcp_s2r_pm_notify;
 	ret = register_pm_notifier(&dcp->s2r_pm_nb);
@@ -14907,6 +14911,16 @@ bool dcp_s2r_firmware_stopped(struct platform_device *pdev)
 
 #include "dcp-v27-sleep.inc"
 #include "dcp-t6030-ext272.inc"
+
+void dcp_dark_finish(struct platform_device *pdev)
+{
+	struct apple_dcp *dcp = platform_get_drvdata(pdev);
+
+	if (!dcp)
+		return;
+	dcp_s2r_dark_finish(dcp);
+	dcp_ext272_dark_finish(dcp);
+}
 
 /*
  * A deep sleep powers a T8132 dcpext down whole (iomfb_m4_ext_stop()), and its
