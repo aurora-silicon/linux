@@ -11572,6 +11572,8 @@ static void dcp_platform_complete(struct device *dev)
  * dcp_s2r_answer_secure_port().
  */
 #define DCP_S2R_D572_TIMEOUT_MS	1000	/* macOS: about 170 ms after A473(0) */
+/* A late power-off's D572 and reply, in D572 timeouts: see dcp_s2r_quiesce(). */
+#define DCP_S2R_LATE_OFF_FACTOR	3
 
 /* T8140's, measured. Its DCPEXT uses the same DCP streams. */
 static const struct dcp_s2r_layout dcp_s2r_t8140 = {
@@ -11951,6 +11953,7 @@ static bool dcp_s2r_capable(struct apple_dcp *dcp)
 /* The same calls on 27.0, under their own tags (A484, A500, ...): iomfb_v27.c. */
 static int dcp_s2r_power(struct apple_dcp *dcp, bool on, bool named_calls, bool oob)
 {
+	KUNIT_STATIC_STUB_REDIRECT(dcp_s2r_power, dcp, on, named_calls, oob);
 #if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
 	if (dcp->s2r_test_ops && on)
 		return dcp->s2r_test_ops->display_on ? dcp->s2r_test_ops->display_on(dcp) : 0;
@@ -12030,6 +12033,8 @@ static int dcp_s2r_quiesce(struct apple_dcp *dcp, u32 *status)
 	/* Off since a refused idle: no second set_power_state(0), whose D572 may never come. */
 	bool display_off = dcp->s2r_refused_off;
 	bool idle_sent = false;
+	unsigned int d572_ms = dcp_s2r_d572_timeout_ms(dcp);
+	bool late = false;
 	s64 power_ms;
 	int ret;
 
@@ -12045,6 +12050,20 @@ static int dcp_s2r_quiesce(struct apple_dcp *dcp, u32 *status)
 
 	/* In band, 3 of 3 on macOS. */
 	ret = dcp_s2r_power(dcp, false, true, false);
+	/*
+	 * set_power_state(0) ends a chain of calls that has one second in all. A firmware
+	 * held up past that (seen with the AP taking interrupts for most of each second)
+	 * still runs the rest of the chain and turns the display off late; its D572(0)
+	 * then says so as on time. Given up here, the live firmware was marked crashed:
+	 * the display stayed frozen and the next sleep stopped it cold mid-call.
+	 */
+	if (ret == -ETIMEDOUT && !READ_ONCE(dcp->crashed) && !dcp_s2r_rtkit_crashed(dcp)) {
+		dev_warn(dcp->dev, "set_power_state(0) not answered in %lld ms: waiting for its D572\n",
+			 ktime_ms_delta(ktime_get(), start));
+		late = true;
+		d572_ms *= DCP_S2R_LATE_OFF_FACTOR;
+		ret = 0;
+	}
 	if (ret) {
 		dev_err(dcp->dev, "no reply to set_power_state(0): %d\n", ret);
 		goto err;
@@ -12052,8 +12071,7 @@ static int dcp_s2r_quiesce(struct apple_dcp *dcp, u32 *status)
 	power_ms = ktime_ms_delta(ktime_get(), start);
 
 	/* Without D572 the display isn't known to be off, and nothing below can undo this. */
-	if (!wait_for_completion_timeout(&dcp->s2r_dart_done,
-					 msecs_to_jiffies(DCP_S2R_D572_TIMEOUT_MS))) {
+	if (!wait_for_completion_timeout(&dcp->s2r_dart_done, msecs_to_jiffies(d572_ms))) {
 		dev_err(dcp->dev, "no D572 %lld ms after set_power_state(0)\n",
 			ktime_ms_delta(ktime_get(), start));
 		ret = -ETIMEDOUT;
@@ -12064,6 +12082,21 @@ static int dcp_s2r_quiesce(struct apple_dcp *dcp, u32 *status)
 		dev_err(dcp->dev, "display DART stream off failed on D572: %d\n", ret);
 		goto err;
 	}
+	/*
+	 * The display is off, but A500 can't be sent while set_power_state(0) is still
+	 * unanswered. Refused here, the firmware runs on with the display off, and the next
+	 * sleep starts from there.
+	 */
+	if (late && iomfb_wait_channels_idle(dcp, d572_ms)) {
+		dev_err(dcp->dev, "set_power_state(0) still unanswered %lld ms after it was sent\n",
+			ktime_ms_delta(ktime_get(), start));
+		display_off = true;
+		ret = -ETIMEDOUT;
+		goto err;
+	}
+	if (late)
+		dev_info(dcp->dev, "display off %lld ms after set_power_state(0)\n",
+			 ktime_ms_delta(ktime_get(), start));
 	dev_dbg(dcp->dev, "display off: set_power_state(0) %lld ms, D572 %lld ms\n", power_ms,
 		ktime_ms_delta(ktime_get(), start));
 	display_off = true;
