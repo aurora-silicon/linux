@@ -294,7 +294,10 @@ struct drm_aurora_queue_destroy {
  * Errors:
  * - EAGAIN, EINTR, ERESTARTSYS: nothing is lost. Call again with the same
  *   arguments (drmIoctl does): the kernel goes on from progress->ring_cons
- *   and attaches the out_syncs when the call completes.
+ *   and attaches the out_syncs when the call completes. EAGAIN also ends a
+ *   call that waited the queue's timeout for earlier work (its own, or
+ *   another client's on a shared engine) or for a GPU recovery; a GPU that
+ *   really hangs ends in EIO.
  * - ENOMEM, ENOSPC: a refusal. No packet of the submission was committed
  *   and no out_sync was changed; userspace may report the error and submit
  *   again. Once anything was committed, these are reported as EIO.

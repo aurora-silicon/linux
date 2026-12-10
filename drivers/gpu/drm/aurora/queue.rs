@@ -5779,6 +5779,14 @@ impl Queue {
         drop(g);
 
         if let Err(e) = res {
+            /* Every ETIMEDOUT here comes from a wait before a commit: on the queue's own work
+             * (backpressure, a Classic pass slot, pool growth, timestamp barriers, M5 installs,
+             * WorkNodes, item consumption), on another VM's Classic work, or on a recovery at the
+             * kick gate. Nothing of that packet was committed and `cons_bytes` covers the earlier
+             * ones, so it is retried as the in-fence slices are (EAGAIN, out-syncs untouched); a
+             * GPU that really hangs ends through recovery or `fail_stop` (EIO). Stock never fails
+             * a submission for a busy GPU: its jobs wait as dependencies. */
+            let e = if e == ETIMEDOUT { EAGAIN } else { e };
             return self.kick_failed(
                 e,
                 resumed || last_fence.is_some(),
