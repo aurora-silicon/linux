@@ -2471,6 +2471,15 @@ static int wifi_scan(struct wiphy *wiphy, struct cfg80211_scan_request *request)
 		ret = -ENETDOWN;
 	} else if (wifi->scan_request || wifi->connecting || wifi->disconnect_pending ||
 		   (wifi->connected && centauri_awdl_data_busy(wifi->awdl))) {
+		/*
+		 * Every scan, user-requested and roaming scans included, is refused
+		 * while an AWDL transfer runs: an off-channel scan takes the radio
+		 * away from the peer and stalls the transfer. The window ends once
+		 * the AWDL data has been idle for CEN_AWDL_PEER_IDLE, and only a
+		 * station that is connected is held back (a scan to find one is not).
+		 * The firmware gives no low-priority scan, so cfg80211's
+		 * NL80211_SCAN_FLAG_LOW_PRIORITY cannot narrow it.
+		 */
 		ret = -EBUSY;
 	} else {
 		WRITE_ONCE(wifi->scan_abort, false);
