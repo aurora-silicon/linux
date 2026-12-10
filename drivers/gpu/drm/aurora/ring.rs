@@ -47,16 +47,17 @@ const _: () = {
     assert!(MAX_COMPUTE_PROGRAMS >= 1 && MAX_COMPUTE_PROGRAMS <= u16::MAX as usize);
 };
 
-/// What a render packet may ask of the chip (stock `g17/command.rs:850-880` for SKSM,
-/// `g16/command.rs:1260-1290` for Classic).
+/// What a render or compute packet may ask of the chip (stock `g17/command.rs:850-880` and
+/// `1012-1020` for SKSM, `g16/command.rs:1260-1290` and `1413-1421` for Classic).
 #[derive(Clone, Copy)]
 pub(crate) struct RenderLimits {
     /// Tile buffer bytes a utile may use: sample size x utile area x samples.
     pub(crate) max_tile_buffer: u32,
     /// 8 samples per pixel (M5).
     pub(crate) samples8: bool,
-    /// Classic: the ISP scissor base is 4-byte aligned, and `ppp_ctrl`, `zls_ctrl` and
-    /// `isp_zls_pixels` carry only the bits stock passes.
+    /// Classic: the ISP scissor base is 4-byte aligned, `ppp_ctrl`, `zls_ctrl` and
+    /// `isp_zls_pixels` carry only the bits stock passes, and a compute stream spans at most
+    /// 2 GiB.
     pub(crate) classic: bool,
 }
 
@@ -105,6 +106,20 @@ impl RenderLimits {
             {
                 return Err(EINVAL);
             }
+        }
+        Ok(())
+    }
+
+    /// A compute stream is a non-empty, 4-byte aligned range, as stock checks it.
+    fn check_compute(&self, c: &uapi::drm_aurora_pkt_compute) -> Result {
+        let (base, end) = (c.cdm_ctrl_stream_base, c.cdm_ctrl_stream_end);
+        if base == 0
+            || base & 3 != 0
+            || end & 3 != 0
+            || end <= base
+            || (self.classic && end - base > 1 << 31)
+        {
+            return Err(EINVAL);
         }
         Ok(())
     }
@@ -266,14 +281,14 @@ pub(crate) fn decode_packet(
         }
         uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE => {
             let c: uapi::drm_aurora_pkt_compute = read_pod(pkt, off).ok_or(EINVAL)?;
-            if c.cdm_ctrl_stream_base == 0
-                || (c.compute_flags & !VALID_COMPUTE_FLAGS) != 0
+            if (c.compute_flags & !VALID_COMPUTE_FLAGS) != 0
                 || c.pad != 0
                 || c.pad1 != 0
                 || c.sampler_count > MAX_SAMPLER_COUNT
             {
                 return Err(EINVAL);
             }
+            limits.check_compute(&c)?;
             out.compute = c;
             off += COMPUTE_SIZE;
         }

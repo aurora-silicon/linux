@@ -386,6 +386,7 @@ mod tests {
         };
         let bad_comp = uapi::drm_aurora_pkt_compute {
             cdm_ctrl_stream_base: 0x10_0000_4000,
+            cdm_ctrl_stream_end: 0x10_0000_8000,
             sampler_count: u32::MAX,
             ..Default::default()
         };
@@ -410,6 +411,7 @@ mod tests {
         let rsz = 40usize;
         let ok_comp = uapi::drm_aurora_pkt_compute {
             cdm_ctrl_stream_base: 0x10_0000_4000,
+            cdm_ctrl_stream_end: 0x10_0000_8000,
             sampler_count: 16,
             ..Default::default()
         };
@@ -1184,6 +1186,52 @@ mod tests {
             let want = if c.m5.is_some() { 65536 } else { 49152 };
             assert_eq!(c.max_tile_buffer_bytes, want);
         }
+    }
+
+    /// A compute stream is a non-empty, 4-byte aligned range (stock g17/command.rs:1012-1020),
+    /// at most 2 GiB on Classic (g16/command.rs:1413-1421).
+    #[test]
+    fn test_compute_stream_bounds_match_stock() {
+        let hsz = core::mem::size_of::<uapi::drm_aurora_pkt_hdr>();
+        let csz = core::mem::size_of::<uapi::drm_aurora_pkt_compute>();
+        let decode = |base: u64, end: u64, lim: &ring::RenderLimits| {
+            let mut buf = [0u8; 128];
+            let hdr = uapi::drm_aurora_pkt_hdr {
+                type_: uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16,
+                flags: 0,
+                size_bytes: (hsz + csz) as u32,
+            };
+            let c = uapi::drm_aurora_pkt_compute {
+                cdm_ctrl_stream_base: base,
+                cdm_ctrl_stream_end: end,
+                ..Default::default()
+            };
+            let off = put_pod(&mut buf, 0, &hdr);
+            put_pod(&mut buf, off, &c);
+            ring::decode_packet(&buf[..hsz + csz], lim, None).map(|_| ())
+        };
+        let sksm = ring::RenderLimits::KUNIT;
+        let classic = ring::RenderLimits {
+            classic: true,
+            ..sksm
+        };
+        let base = 0x10_0000_4000u64;
+        for lim in [&sksm, &classic] {
+            assert!(decode(base, base + 4, lim).is_ok());
+            for (b, e) in [
+                (0, 0x100),
+                (base | 2, base + 0x100),
+                (base, base + 0x102),
+                (base, base),
+                (base + 0x100, base),
+            ] {
+                assert_eq!(decode(b, e, lim).err(), Some(EINVAL));
+            }
+        }
+        let huge = base + (1 << 31) + 4;
+        assert!(decode(base, huge, &sksm).is_ok());
+        assert_eq!(decode(base, huge, &classic).err(), Some(EINVAL));
+        assert!(decode(base, huge - 4, &classic).is_ok());
     }
 
     #[test]

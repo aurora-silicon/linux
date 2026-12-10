@@ -4686,11 +4686,8 @@ impl Queue {
                                 usage_gva: sc.usage_gva,
                                 usage_fw_va: sc.usage.gpu_va,
                                 cdm_base_va: cmd.compute.cdm_ctrl_stream_base,
-                                cdm_end_va: cmd
-                                    .compute
-                                    .cdm_ctrl_stream_end
-                                    .saturating_sub(4)
-                                    .max(cmd.compute.cdm_ctrl_stream_base),
+                                /* Decode checked `end > base`, both 4-byte aligned. */
+                                cdm_end_va: cmd.compute.cdm_ctrl_stream_end - 4,
                                 sampler_heap_va: cmd.compute.sampler_heap,
                                 sampler_count: cmd.compute.sampler_count,
                                 usc_exec_base: self.usc_exec_base,
