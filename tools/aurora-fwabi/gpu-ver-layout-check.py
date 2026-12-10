@@ -9,7 +9,9 @@ driver instantiates. drivers/gpu/drm/asahi/gpu-ver-fields.json gives, for each c
 each covered struct, the offsets and widths of every load and store made to the object by the
 macOS side of that firmware release: the AGX kext of the release's restore-image kernelcache
 (objects it builds or resets) or the ARM GPU firmware of the same restore image (objects it reads,
-e.g. each microsequence op through the interpreter's op pointer).
+e.g. each microsequence op through the interpreter's op pointer, each Run* work command and the
+objects its pointers lead to). Kind 'ptr' marks a load whose value the firmware then uses as the
+base of further accesses.
 
 For each struct in STRUCTS this check computes its layout per combination from the Rust
 definition (repr(C), the packed(1) pointer and U32/U64 types, Pad<N>, Array<N, T> with literal,
@@ -18,7 +20,9 @@ u32; a struct name resolves in its own file first) and proves:
 
   FIT       every access lands on the start of a field of that combination's layout and is no
             wider than the field, or covers whole consecutive fields exactly (a paired access), or
-            lies inside one opaque byte array, or reads the high word of an 8-byte field; an access
+            lies inside one opaque byte array, or reads the high word of an 8-byte field; a 'ptr'
+            access must be 8 bytes at the start of a GPU pointer field (or inside an opaque byte
+            array); an access
             that starts inside a field listed in UNMATCHED (with the reason) may miss, and is then
             not used as evidence;
   GATES     every #[ver] field of the struct and of the structs embedded in it is either needed by
@@ -54,6 +58,16 @@ STRUCTS = {
     'microseq::FinalizeFragment': 'fw/microseq.rs',
     'microseq::StartCompute': 'fw/microseq.rs',
     'microseq::FinalizeCompute': 'fw/microseq.rs',
+    'vertex::RunVertex': 'fw/vertex.rs',
+    'vertex::JobParameters1': 'fw/vertex.rs',
+    'vertex::TilingParameters': 'fw/vertex.rs',
+    'fragment::RunFragment': 'fw/fragment.rs',
+    'fragment::JobParameters1': 'fw/fragment.rs',
+    'fragment::JobParameters2': 'fw/fragment.rs',
+    'compute::RunCompute': 'fw/compute.rs',
+    'compute::JobParameters1': 'fw/compute.rs',
+    'compute::JobParameters2': 'fw/compute.rs',
+    'event::Notifier': 'fw/event.rs',
 }
 # Gated fields no access needs, with the reason: struct -> {field: reason}.
 UNEVIDENCED = {
@@ -65,6 +79,24 @@ UNEVIDENCED = {
         'unk_79': 'last field (V >= V13_0B4): it changes only the op size; no firmware access '
                   'lies in it',
     },
+    'RunVertex': {
+        f: 'trailing (V >= V13_0B4): it changes only the command size; the firmware accesses end at '
+           '0x594 (0x880 on G14X), before it'
+        for f in ('unk_ts', 'unk_5dd_8')
+    },
+    'RunCompute': {
+        'unk_flag': 'accessed as 4 bytes at 0x305 (0x865 on G14X), but with the gate flipped that '
+                    'access lies inside the opaque unk_pad array, so it fits either way; V12 '
+                    'accesses end at 0x2d1, before it',
+        'unk_pad': 'last field (V >= V13_0B4): it changes only the command size; the firmware '
+                   'accesses end at 0x309 (0x869 on G14X), before it',
+    },
+    'NotifierState': {
+        'unk_a8_g14_0': 'trailing Pad<4> (G >= G14, V < V13_0B4): it changes only the object size; '
+                        'the firmware accesses end at 0xbc, before it',
+        'unk_buf': 'last field (V >= V13_0B4): it changes only the object size; the firmware '
+                   'accesses end at 0xa8, before it',
+    },
 }
 # Accesses that do not fit the Rust split of a region, with the reason (they are not evidence):
 # object -> {field: reason}. A listed field excuses the accesses that start inside it and do not fit
@@ -75,6 +107,18 @@ UNMATCHED = {
            '0x64); Rust splits 0x48..0x6c into U64 and u32 fields on other boundaries (the last word, '
            '0x64, happens to cover unk_64 and unk_68 and is kept)'
         for f in ('unk_48', 'unk_54', 'unk_58')
+    },
+    'vertex::JobParameters1': {
+        'unk_118': 'the firmware loads 8 bytes at unk_118 (0x118 on G13, 0xd0 on G14); Rust declares '
+                   'it as u32 followed by padding',
+    },
+    'compute::JobParameters1': {
+        'iogpu_unk_40': 'the firmware loads 8 bytes at 0x60; Rust declares iogpu_unk_40 as u32 '
+                        'followed by padding',
+    },
+    'compute::JobParameters2': {
+        'unk_0_0': 'the firmware stores 8 bytes at 0x0 (V >= V13_0B4); Rust splits them into '
+                   'unk_0_0 (u32) and the start of the opaque unk_0 array',
     },
     'microseq::FinalizeCompute': {
         'has_attachments': 'the firmware loads 8 bytes at 0x5d and at 0x65 (V >= V13_0B4); Rust declares '
@@ -180,13 +224,14 @@ class Model:
         return t
 
     def layout(self, t, g, v, flip=None, pre=''):
-        """(size, align, [(offset, size, path, opaque)]) of type t; flip = (struct, field) negates that
-        field's gate. opaque marks a byte array (one leaf for the whole array)."""
+        """(size, align, [(offset, size, path, kind)]) of type t; flip = (struct, field) negates that
+        field's gate. kind is 'bytes' for a byte array (one leaf for the whole array), 'ptr' for a GPU
+        pointer, '' otherwise."""
         t = self.norm(t)
         if t in PRIM:
-            return PRIM[t][0], PRIM[t][1], [(0, PRIM[t][0], pre, False)]
+            return PRIM[t][0], PRIM[t][1], [(0, PRIM[t][0], pre, 'ptr' if t.startswith('Gpu') else '')]
         if t in self.enums:
-            return 4, 4, [(0, 4, pre, False)]
+            return 4, 4, [(0, 4, pre, '')]
         m = re.fullmatch(r'Pad<(.+)>', t)
         if m:
             return self.count(m[1]), 1, []
@@ -194,7 +239,7 @@ class Model:
         if m:
             n, et = (self.count(m[1]), m[2]) if t.startswith('Array') else (self.count(m[2]), m[1])
             if self.norm(et) in ('u8', 'i8'):
-                return n, 1, [(0, n, pre, True)]
+                return n, 1, [(0, n, pre, 'bytes')]
             sz, al, leaves = self.layout(et, g, v, flip, pre + '[0]')
             return sz * n, al, [(k * sz + o, s, re.sub(r'\[0\]', f'[{k}]', p, count=1) if k else p, q)
                                 for k in range(n) for o, s, p, q in leaves]
@@ -244,16 +289,21 @@ def models(root, gens, vers):
     return get
 
 
-def fits(leaves, off, width):
-    """An access fits when it starts a field and is no wider, or covers whole consecutive fields
-    exactly, or lies inside one opaque byte array, or is the high word of an 8-byte field."""
+def fits(leaves, off, width, kind='ld'):
+    """An access fits when it lies inside one opaque byte array, or (kind 'ptr', a load the firmware
+    uses as a base) starts a GPU pointer field and is 8 bytes wide, or (other kinds) starts a field
+    and is no wider, covers whole consecutive fields exactly, or is the high word of an 8-byte
+    field."""
     starts = {}
     for o, s, _, q in leaves:
-        if q and o <= off and off + width <= o + s:
+        if q == 'bytes' and o <= off and off + width <= o + s:
             return True
-        if s == 8 and width == 4 and off == o + 4:
+        if kind != 'ptr' and s == 8 and width == 4 and off == o + 4:
             return True
-        starts.setdefault(o, s)
+        starts.setdefault(o, (s, q))
+    if kind == 'ptr':
+        return starts.get(off) == (8, 'ptr') and width == 8
+    starts = {o: s for o, (s, _) in starts.items()}
     if off not in starts:
         return False
     if width <= starts[off]:
@@ -291,7 +341,7 @@ def check(root, facts):
         def unmatched(g, v):
             _, _, leaves = model.layout(struct, g, v)
             return [a for a in obj.get(f'{g} {v}', {}).get('access', [])
-                    if holder(leaves, int(a[0], 16)) in listed and not fits(leaves, int(a[0], 16), a[1])]
+                    if holder(leaves, int(a[0], 16)) in listed and not fits(leaves, int(a[0], 16), a[1], a[2])]
 
         def accesses(g, v):
             skip = unmatched(g, v)
@@ -301,7 +351,7 @@ def check(root, facts):
             bad = []
             for g, v in combos:
                 _, _, leaves = model.layout(struct, g, v, flip)
-                bad += [(g, v, a) for a in accesses(g, v) if not fits(leaves, int(a[0], 16), a[1])]
+                bad += [(g, v, a) for a in accesses(g, v) if not fits(leaves, int(a[0], 16), a[1], a[2])]
             return bad
         for g, v, (o, w, kind) in misses():
             errs.append(f'{key} ({g} {v}): {kind} {o} width {w} is not a field of the layout')
@@ -334,13 +384,14 @@ def check(root, facts):
 
 def bindings(root):
     """[(path under drivers/gpu/drm/asahi, '#[ver(')] for each file whose every #[ver] gates a field of a
-    struct in STRUCTS or of a struct embedded in one."""
+    struct in STRUCTS or of a struct embedded in one, or gates an assignment `s.<field> = ...` in that
+    struct's `impl Default` under the field's own condition (it exists exactly when the field does)."""
     gens, vers, _ = agx_versions(root)
     model_of = models(root, gens, vers)
     out = []
     for path in sorted(set(STRUCTS.values())):
         text = (root / 'drivers/gpu/drm/asahi' / path).read_text()
-        covered = set()
+        covered, model = set(), model_of(Path(path).stem)
         for key, p in STRUCTS.items():
             if p == path:
                 mod, struct = split_key(key, p)
@@ -349,6 +400,10 @@ def bindings(root):
         for s in covered:
             m = re.search(rf'pub\(crate\)\s+struct\s+{s}\b[^{{;(]*\{{(.*?)\n\s*\}}', text, re.S)
             inside += len(re.findall(r'#\[ver\(', m[1])) if m else 0
+            m = re.search(rf'impl\s+Default\s+for\s+{s}(?:::ver)?\s*\{{(.*?)\n\s*\}}', text, re.S)
+            if m:
+                conds = {f: c for f, _, c in model.structs[s][0]}
+                inside += sum(conds.get(f) == c for c, f in re.findall(r'#\[ver\((.*?)\)\]\s*s\.(\w+)\s*=', m[1]))
         if inside and inside == len(re.findall(r'#\[ver\(', text)):
             out.append((path, '#[ver('))
     return out

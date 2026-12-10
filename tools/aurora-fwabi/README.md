@@ -108,14 +108,23 @@ that must fail.
   objects (QueueInfo) come from the kernelcache; the seven microsequence ops
   (`microseq::<Op>`) come from the ARM GPU firmware of the same images (the
   interpreter's loads and stores through the op pointer, per opcode; armfw_g13g,
-  armfw_g14g, and armfw_g14c for G14X). Every
+  armfw_g14g, and armfw_g14c for G14X). The Run* work commands (vertex,
+  fragment, compute) and the structs behind command and op pointers (job
+  parameters, tiling parameters, the event notifier) come from the same
+  firmware: the loads and stores its command consumers make through the command
+  pointer and through the pointers loaded from it. Every
   access must start a field of that combination's layout, cover whole
   consecutive fields, lie inside an opaque byte array or read the high word of
-  an 8-byte field, unless it is listed (UNMATCHED, with a reason). Every `#[ver]`
+  an 8-byte field, unless it is listed (UNMATCHED, with a reason); a load the
+  firmware uses as a base (kind `ptr`) must be 8 bytes at a GPU pointer field
+  (or inside an opaque byte array). Every `#[ver]`
   field of a covered struct, and of the structs embedded in it, must be needed by
   the facts (flipping its condition makes an access miss), or it must be listed
   with a reason. A source file whose every `#[ver]` is such a field is bound
-  (today: `fw/workqueue.rs` and `fw/microseq.rs`).
+  (today: `fw/workqueue.rs`, `fw/microseq.rs`, `fw/vertex.rs`,
+  `fw/fragment.rs`, `fw/compute.rs` and `fw/event.rs`). A `#[ver]` on an
+  assignment `s.<field> = ...` in a covered struct's `impl Default` counts when
+  it repeats that field's own condition.
 
 - `gpu-struct-layout-check.py`: the G17 table-model firmware structs against
   `gpu-initdata-fields.json`. It computes each struct's repr(C) layout from

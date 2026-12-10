@@ -2,11 +2,13 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """The classic GPU firmware structs' #[ver] fields must match the kext facts.
 
-Control: gpu-ver-layout-check.py passes on the tree, binds fw/workqueue.rs and fw/microseq.rs
-and needs QueueInfo's unk_84_0 gate and the microseq op gates. Mutations prove it reads both
-sides: a narrower gate, a gate removed, a G14X-only gate change
+Control: gpu-ver-layout-check.py passes on the tree, binds fw/workqueue.rs, fw/microseq.rs,
+fw/vertex.rs, fw/fragment.rs, fw/compute.rs and fw/event.rs and needs QueueInfo's unk_84_0 gate, the microseq
+op gates and the Run* command gates. Mutations prove it reads both sides: a narrower gate, a gate
+removed (also a Run* gate only a pointer load proves), a G14X-only gate change
 (only the G14X firmware facts see it), a wider field (in a kext object and in a firmware op), an
-access no field starts (kext and firmware), a kext access to the listed tail field, a stale
+access no field starts (kext and firmware), a pointer load onto scalar fields, a Default-impl statement gate that differs from its field's
+gate, a kext access to the listed tail field, a stale
 UNMATCHED entry, and a missing instantiated combination must each fail.
 
 Usage: tools/aurora-fwabi/gpu-ver-layout-check-tests.py [--mutation NAME]
@@ -26,6 +28,10 @@ spec.loader.exec_module(chk)
 
 WQ = 'drivers/gpu/drm/asahi/fw/workqueue.rs'
 MS = 'drivers/gpu/drm/asahi/fw/microseq.rs'
+VX = 'drivers/gpu/drm/asahi/fw/vertex.rs'
+EV = 'drivers/gpu/drm/asahi/fw/event.rs'
+EV_STMT = '            #[ver(V >= V13_0B4)]\n            s.unk_buf ='
+RV_GATE = '        #[ver(V >= V13_0B4)]\n        pub(crate) counter: U64,\n\n        pub(crate) vm_slot: u32,\n'
 FC_GATE = '    #[ver(V < V13_0B4)]\n    pub(crate) unk_18: u32,\n    pub(crate) job_params2:'
 SV_G14X = "    pub(crate) job_params1: Option<GpuWeakPointer<vertex::raw::JobParameters1::ver<'a>>>,\n" \
           '    #[ver(G >= G14X)]\n'
@@ -42,6 +48,8 @@ SOURCE_MUTATIONS = {
     'op-g14x': (MS, SV_G14X, SV_G14X.replace('G >= G14X', 'G >= G14X && V < V13_5')),
     'op-width': (MS, '    pub(crate) buffer_slot: u32,\n    pub(crate) unk_44: u32,\n',
                  '    pub(crate) buffer_slot: u32,\n    pub(crate) unk_44: U64,\n'),
+    'stmt-gate': (EV, EV_STMT, EV_STMT.replace('V13_0B4', 'V13_3')),
+    'run-no-gate': (VX, RV_GATE, RV_GATE.replace('        #[ver(V >= V13_0B4)]\n', '', 1)),
 }
 
 
@@ -53,6 +61,7 @@ FACT_MUTATIONS = {
     'fact-access': lambda f: access(f, 'G13 V12_3', 0x3, 4),
     'fact-tail-stored': lambda f: access(f, 'G13 V13_5', 0xb4, 4),
     'fact-op-access': lambda f: access(f, 'G13 V12_3', 0x2, 4, 'microseq::StartCompute', 'ld'),
+    'fact-ptr-scalar': lambda f: access(f, 'G13 V12_3', 0x4, 8, 'vertex::RunVertex', 'ptr'),
     'fact-unmatched-stale': lambda f: [c['access'].remove(a) for c in f['objects']['microseq::FinalizeCompute'].values()
                                        for a in list(c['access']) if a[0] == '0x5d'],
     'fact-combo': lambda f: f.__setitem__('combos', [c for c in f['combos'] if c['gen'] != 'G14X']),
@@ -83,13 +92,14 @@ def main():
     errors, n, proven = chk.check(root, facts)
     print('\n'.join(errors))
     assert not errors, 'the classic GPU firmware structs differ from the kext/firmware facts'
-    assert n >= 575, f'only {n} kext/firmware accesses checked'
-    assert proven >= 22, f'only {proven} #[ver] gates needed by the facts'
-    assert ('fw/workqueue.rs', '#[ver(') in chk.BINDINGS, chk.BINDINGS
-    assert ('fw/microseq.rs', '#[ver(') in chk.BINDINGS, chk.BINDINGS
+    assert n >= 1400, f'only {n} kext/firmware accesses checked'
+    assert proven >= 61, f'only {proven} #[ver] gates needed by the facts'
+    bound = chk.bindings(root)
+    for rs in ('workqueue', 'microseq', 'vertex', 'fragment', 'compute', 'event'):
+        assert (f'fw/{rs}.rs', '#[ver(') in bound, bound
     gens, vers, combos = chk.agx_versions(ROOT)
     assert len(combos) == 5 and ('G14X', 'V13_5') in combos, combos
-    print(f'PASS: {n} kext/firmware accesses, {proven} gates needed; {len(chk.BINDINGS)} files bound')
+    print(f'PASS: {n} kext/firmware accesses, {proven} gates needed; {len(bound)} files bound')
     return 0
 
 
