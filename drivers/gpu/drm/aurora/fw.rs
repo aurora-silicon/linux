@@ -1832,6 +1832,9 @@ pub(crate) struct Firmware {
     /// the timer count of the last retirement it measures the idle time from.
     m5_idle_work: AtomicU64,
     m5_last_busy: AtomicU64,
+    /// G17P: a registration's power release did not retire, so the next render gives the power
+    /// back again (stock `registration_power_release_pending`).
+    render_release_pending: AtomicBool,
     sksm_pb_token: AtomicU64,
     sksm_pblock_cpu: [AtomicU64; MAX_QIDS as usize],
     /// The QueueRecord firmware runs each SKSM QID from, named by a `ChannelErrorAck`.
@@ -2044,6 +2047,7 @@ impl Firmware {
                 stamp_rescan: AtomicU64::new(0),
                 m5_idle_work: AtomicU64::new(0),
                 m5_last_busy: AtomicU64::new(0),
+                render_release_pending: AtomicBool::new(false),
                 sksm_pb_token: AtomicU64::new(1),
                 sksm_pblock_cpu: [const { AtomicU64::new(0) }; MAX_QIDS as usize],
                 sksm_queue_va: [const { AtomicU64::new(0) }; MAX_QIDS as usize],
@@ -5176,14 +5180,16 @@ impl Firmware {
     /// time where the cores were off before the first (a reassertion after a wake), up to three
     /// times; a hold that fails after posting is given back, and one refused by a full ring
     /// posted nothing to give back. Giving back sends `IdlePowerOff(1)` and waits for the record;
-    /// where it does not retire, the next pair's registration gives the power back again (stock
-    /// `registration_power_release_pending`, g17/mod.rs:1356-1364, runtime/render.rs:938-950,
-    /// which logs it).
+    /// where it does not retire, the next render gives the power back again
+    /// (`retry_render_power_release`; stock `registration_power_release_pending`,
+    /// g17/mod.rs:1356-1364, runtime/render.rs:938-950, which logs it).
     pub(crate) fn sksm_devctl_power_hold(&self, hold: bool) -> Result {
         if !hold {
             let res = self
                 .sksm_post_idle_power(true, true)
                 .and_then(|next| self.sksm_wait_idle_power(next, false));
+            self.render_release_pending
+                .store(res.is_err(), Ordering::Release);
             if let (Err(e), false) = (res, self.raw_dev.is_null()) {
                 // SAFETY: `raw_dev` is live for `Firmware` lifetime.
                 let dev: &kernel::device::Device =
@@ -5213,6 +5219,15 @@ impl Firmware {
             let _ = self.sksm_devctl_power_hold(false);
         }
         res
+    }
+
+    /// Give the G17P cores' power back again when a registration's release did not retire, as
+    /// stock's render path does while `registration_power_release_pending` is set
+    /// (g17/runtime/render.rs:938-950). One atomic load otherwise.
+    pub(crate) fn retry_render_power_release(&self) {
+        if self.render_release_pending.load(Ordering::Acquire) {
+            let _ = self.sksm_devctl_power_hold(false);
+        }
     }
 
     /// Hold G17P core power for a render pair's first registration, from before the kick gate

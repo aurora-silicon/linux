@@ -5185,6 +5185,8 @@ impl Queue {
                                      * power hold, held from before the kick gate until its outer slots
                                      * are posted. */
                                     render_power = Some(self.fw.hold_render_power()?);
+                                } else {
+                                    self.fw.retry_render_power_release();
                                 }
                             }
                         }
