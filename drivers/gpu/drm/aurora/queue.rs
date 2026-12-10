@@ -131,6 +131,9 @@ struct FwWaits {
     /// took the waits. After a recovery the next kick of the engine has no parent to follow,
     /// so it takes them again.
     taken: [Option<u64>; 2],
+    /// Whether it holds any wait: a KICK without one, the common case, leaves every method
+    /// below at its first test.
+    adopted: bool,
 }
 
 impl FwWaits {
@@ -139,6 +142,7 @@ impl FwWaits {
             srcs: [None; FW_WAITS],
             fences: [const { None }; FW_WAITS],
             taken: [None; 2],
+            adopted: false,
         }
     }
 
@@ -169,6 +173,7 @@ impl FwWaits {
         for (src, leaf) in srcs[..n].iter().flatten().zip(leaves[..n].iter_mut()) {
             if let Some((i, true)) = fw_wait_merge(&mut self.srcs, *src) {
                 self.fences[i] = leaf.take();
+                self.adopted = true;
             }
         }
         true
@@ -177,7 +182,7 @@ impl FwWaits {
     /// Before a compute (`compute`) or render kick enters the kick gate: drop the waits that
     /// signalled, and wait on the host for kicks a recovery since (`rgen`) may have killed.
     fn settle(&mut self, compute: bool, rgen: u64, wait_ms: u32) -> Result {
-        if self.taken[usize::from(!compute)] == Some(rgen) {
+        if !self.adopted || self.taken[usize::from(!compute)] == Some(rgen) {
             return Ok(());
         }
         for (src, f) in self.srcs.iter_mut().zip(self.fences.iter_mut()) {
@@ -197,7 +202,7 @@ impl FwWaits {
     /// The first compute (`compute`) or render kick of the call in reset generation `rgen`
     /// takes the waits `settle` kept, as KickEntry dependencies appended to `deps`: how many.
     fn take(&mut self, compute: bool, rgen: u64, deps: &mut [(u32, u64, u64)]) -> usize {
-        if self.taken[usize::from(!compute)].replace(rgen) == Some(rgen) {
+        if !self.adopted || self.taken[usize::from(!compute)].replace(rgen) == Some(rgen) {
             return 0;
         }
         let mut n = 0;
@@ -215,17 +220,23 @@ impl FwWaits {
 
     /// Whether no kick of the call took the waits it holds.
     fn untaken(&self) -> bool {
-        self.taken.iter().all(Option::is_none) && self.fences.iter().any(Option::is_some)
+        self.adopted
+            && self.taken.iter().all(Option::is_none)
+            && self.fences.iter().any(Option::is_some)
     }
 
     /// Hand the waits to a deferred kick (`Deferred::waits`), which waits for them instead.
     fn drain_into(&mut self, waits: &mut KVec<Fence>) -> Result {
+        if !self.adopted {
+            return Ok(());
+        }
         for f in self.fences.iter_mut() {
             if let Some(f) = f.take() {
                 waits.push(f, GFP_KERNEL)?;
             }
         }
         self.srcs = [None; FW_WAITS];
+        self.adopted = false;
         Ok(())
     }
 }
@@ -4522,10 +4533,13 @@ impl Queue {
         let mut fw_waits = FwWaits::new();
         let mut waits: KVec<Fence> = KVec::new();
         let firmware_cross_waits = self.spec.firmware_cross_waits();
-        for f in core::iter::Iterator::chain(
-            stack_wait[..stack_wait_len].iter().flatten(),
-            heap_wait.iter(),
-        ) {
+        /* No in-fence (`heap_wait` fills only behind a full `stack_wait`): nothing to sort. */
+        let in_fences = if stack_wait_len == 0 {
+            &[][..]
+        } else {
+            &stack_wait[..stack_wait_len]
+        };
+        for f in core::iter::Iterator::chain(in_fences.iter().flatten(), heap_wait.iter()) {
             let signaled = shim::fence_is_signaled(f.raw());
             if signaled && shim::fence_error(f.raw()) == 0 {
                 continue;
@@ -4548,7 +4562,7 @@ impl Queue {
         self.kick_core(
             ddev,
             Some(prod_bytes),
-            fw_waits,
+            &mut fw_waits,
             waits,
             &mut stack_out,
             stack_out_len,
@@ -4570,7 +4584,7 @@ impl Queue {
         &self,
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         ring_prod: Option<u32>,
-        mut fw_waits: FwWaits,
+        fw_waits: &mut FwWaits,
         mut waits: KVec<Fence>,
         stack_out: &mut [Option<OutSync>; 4],
         stack_out_len: usize,
@@ -7003,55 +7017,60 @@ impl Queue {
          * or a KICK that published no command, whose outputs still come after its in-fences. */
         let mut kept: Option<Result<Fence>> = None;
         let mut requeued: Option<Next> = None;
-        if let Some((ci, cons, blocker)) = blocked.take() {
-            let mut waits = KVec::new();
-            let pushed = blocker.map_or(Ok(()), |f| waits.push(f, GFP_KERNEL).map_err(Error::from));
-            if let Some(mut h) = head.take() {
-                /* `h.next` is that command. Without its blocker's fence it is tried again. */
-                requeued = Some(match waits.last() {
-                    Some(f) if pushed.is_ok() => Next::Wait(f.clone()),
-                    _ => Next::Retry,
-                });
-                h.waits = waits;
-                self.requeue(&mut g, h);
-            } else {
-                kept = Some(
-                    pushed
-                        .and_then(|()| fw_waits.drain_into(&mut waits))
-                        .and_then(|()| {
-                            self.keep(
-                                &mut g,
-                                &cmds[ci..],
-                                cons,
-                                prod_bytes,
-                                waits,
-                                ring_slice,
-                                ring_mask,
-                                &render_limits,
-                                compute_resources.as_ref(),
-                                &mut pkt_buf,
-                                out,
-                            )
-                        }),
-                );
+        /* A KICK that published all it brought, the common case, passes this one test. */
+        let deferring = blocked.is_some() || head.is_some() || fw_waits.adopted;
+        if deferring {
+            if let Some((ci, cons, blocker)) = blocked.take() {
+                let mut waits = KVec::new();
+                let pushed =
+                    blocker.map_or(Ok(()), |f| waits.push(f, GFP_KERNEL).map_err(Error::from));
+                if let Some(mut h) = head.take() {
+                    /* `h.next` is that command. Without its blocker's fence it is tried again. */
+                    requeued = Some(match waits.last() {
+                        Some(f) if pushed.is_ok() => Next::Wait(f.clone()),
+                        _ => Next::Retry,
+                    });
+                    h.waits = waits;
+                    self.requeue(&mut g, h);
+                } else {
+                    kept = Some(
+                        pushed
+                            .and_then(|()| fw_waits.drain_into(&mut waits))
+                            .and_then(|()| {
+                                self.keep(
+                                    &mut g,
+                                    &cmds[ci..],
+                                    cons,
+                                    prod_bytes,
+                                    waits,
+                                    ring_slice,
+                                    ring_mask,
+                                    &render_limits,
+                                    compute_resources.as_ref(),
+                                    &mut pkt_buf,
+                                    out,
+                                )
+                            }),
+                    );
+                }
+            } else if head.is_none() && res.is_ok() && fw_waits.untaken() {
+                let mut waits = KVec::new();
+                kept = Some(fw_waits.drain_into(&mut waits).and_then(|()| {
+                    self.keep(
+                        &mut g,
+                        &[],
+                        prod_bytes,
+                        prod_bytes,
+                        waits,
+                        ring_slice,
+                        ring_mask,
+                        &render_limits,
+                        compute_resources.as_ref(),
+                        &mut pkt_buf,
+                        out,
+                    )
+                }));
             }
-        } else if head.is_none() && res.is_ok() && fw_waits.untaken() {
-            let mut waits = KVec::new();
-            kept = Some(fw_waits.drain_into(&mut waits).and_then(|()| {
-                self.keep(
-                    &mut g,
-                    &[],
-                    prod_bytes,
-                    prod_bytes,
-                    waits,
-                    ring_slice,
-                    ring_mask,
-                    &render_limits,
-                    compute_resources.as_ref(),
-                    &mut pkt_buf,
-                    out,
-                )
-            }));
         }
         cmds.clear();
         g.cmds_scratch = cmds;
@@ -7064,24 +7083,26 @@ impl Queue {
             }
         }
         let last_was_compute = g.last_was_compute;
-        if let Some(next) = requeued {
-            return Ok(next);
-        }
-        /* The backlog's oldest kick: its outputs resolve once it has published, or failed; a wait
-         * on the queue's own work that ran out has it tried again. */
-        if let Some(h) = head.take() {
-            if let Err(e) = res {
-                if [EAGAIN, EINTR, ERESTARTSYS, ETIMEDOUT].contains(&e) {
-                    self.requeue(&mut g, h);
-                    return Ok(Next::Retry);
+        if deferring {
+            if let Some(next) = requeued {
+                return Ok(next);
+            }
+            if let Some(h) = head.take() {
+                /* The backlog's oldest kick: its outputs resolve once it has published, or
+                 * failed; a wait on the queue's own work that ran out has it tried again. */
+                if let Err(e) = res {
+                    if [EAGAIN, EINTR, ERESTARTSYS, ETIMEDOUT].contains(&e) {
+                        self.requeue(&mut g, h);
+                        return Ok(Next::Retry);
+                    }
                 }
+                drop(g);
+                if last_fence.is_some() {
+                    self.fw.arm_progress_watchdog();
+                }
+                self.finish_deferred(h, res.err());
+                return Ok(Next::Done);
             }
-            drop(g);
-            if last_fence.is_some() {
-                self.fw.arm_progress_watchdog();
-            }
-            self.finish_deferred(h, res.err());
-            return Ok(Next::Done);
         }
         drop(g);
         if let Some(kept) = kept {
@@ -7304,7 +7325,7 @@ impl Queue {
             match self.kick_core(
                 &reg,
                 None,
-                FwWaits::new(),
+                &mut FwWaits::new(),
                 KVec::new(),
                 &mut stack_out,
                 0,
