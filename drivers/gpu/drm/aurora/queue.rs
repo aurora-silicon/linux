@@ -49,6 +49,7 @@ use crate::target::{
     target_arena_start, GrownObj, SksmTargetLayout, SksmTargets, TargetRefusal, TpcGeometry,
     DEFAULT_RECORD_STRIDE,
 };
+use crate::template;
 use crate::vm::{
     ClassicRenderLock, QueueAttach, Vm, WnLease, CLASSIC_RENDER_SLOTS, CLASSIC_TILEMAP_BYTES,
     CLASSIC_TPC_BYTES, M5_CANONICAL_RESV_END,
@@ -3502,7 +3503,11 @@ pub(crate) struct SksmRenderGraph {
     ta_kick_gva: u64,
     fs_kick_ring: FwObj,
     fs_kick_gva: u64,
+    /// The TA and FS commands of each ring slot: write-combined on M5, where `template` writes
+    /// them, as stock maps them (g17/queue/render/memory.rs:157-170).
     descriptors: FwObj,
+    /// M5: the pair's command templates (`template::encode`).
+    template: Option<KVBox<template::TemplateSlot>>,
     desc_gva: u64,
     queues: FwObj,
     ta_qva: u64,
@@ -4241,7 +4246,7 @@ impl SksmRenderGraph {
     /// Return every other page this graph maps into a client VM to its freshly created state:
     /// zero the kick rings, descriptors and metrics, and rewrite the PB graph, which the
     /// previous owner could write.
-    fn scrub_retained(&self) {
+    fn scrub_retained(&mut self) {
         if self.is_m5 {
             /* Read-only to the client on M5: the KickEntry the next kick names as its parent
              * (TA and FS entries are both indexed by the TA queue's kick timestamp) stays as
@@ -4257,6 +4262,9 @@ impl SksmRenderGraph {
             zero_fw_obj(&self.fs_kick_ring);
         }
         zero_fw_obj(&self.descriptors);
+        if let Some(t) = self.template.as_deref_mut() {
+            t.forget_slots();
+        }
         zero_fw_obj(&self.metrics);
 
         let mut block_gvas = [0u64; 48];
@@ -4541,7 +4549,17 @@ impl SksmRenderGraph {
                 fw.alloc_fw_obj_with_lower_nosync(ta_kick_bytes as usize, ta_kick_gva)?;
             let fs_kick_ring =
                 fw.alloc_fw_obj_with_lower_nosync(fs_kick_bytes as usize, fs_kick_gva)?;
-            let descriptors = fw.alloc_fw_obj_with_lower_nosync(desc_bytes as usize, desc_gva)?;
+            let (descriptors, template) = if is_m5 {
+                (
+                    fw.alloc_fw_obj_with_lower_wc_nosync(desc_bytes as usize, desc_gva)?,
+                    Some(template::TemplateSlot::new()?),
+                )
+            } else {
+                (
+                    fw.alloc_fw_obj_with_lower_nosync(desc_bytes as usize, desc_gva)?,
+                    None,
+                )
+            };
             let queues = fw.alloc_fw_obj_wc_nosync(0x1c000, false)?;
             let ta_support = fw.alloc_fw_obj_nosync(PAGE_SIZE, false)?;
             let fs_support = fw.alloc_fw_obj_nosync(PAGE_SIZE, false)?;
@@ -4685,6 +4703,7 @@ impl SksmRenderGraph {
                 fs_kick_ring,
                 fs_kick_gva,
                 descriptors,
+                template,
                 desc_gva,
                 queues,
                 ta_qva,
@@ -8883,24 +8902,36 @@ impl Queue {
                             mesh_storage,
                         };
 
-                        // SAFETY: `desc_off + 0x8000 <= descriptors.size`.
-                        let (ta_rce, fs_rce) = unsafe {
-                            let ta_dst = core::slice::from_raw_parts_mut(
-                                sr.descriptors.cpu.add(desc_off),
-                                0x1000,
-                            );
-                            let fs_dst = core::slice::from_raw_parts_mut(
-                                sr.descriptors.cpu.add(desc_off + 0x4000),
-                                0x3000,
-                            );
-                            if is_m5 {
-                                cmd::encode_sksm_render_m5(ta_dst, fs_dst, &rargs)
-                            } else {
+                        let (ta_rce, fs_rce) = if let Some(tpl) = sr.template.as_deref_mut() {
+                            // SAFETY: `desc_off + 0x8000 <= descriptors.size`; the slot's
+                            // commands are the host's until the kick below names them.
+                            let (ta_dst, fs_dst) = unsafe {
+                                let ta = sr.descriptors.cpu.add(desc_off);
+                                (
+                                    &mut *ta.cast::<[u8; template::TA_BYTES]>(),
+                                    &mut *ta
+                                        .add(template::FRAGMENT_OFFSET)
+                                        .cast::<[u8; template::FRAGMENT_BYTES]>(),
+                                )
+                            };
+                            template::encode(ta_dst, fs_dst, rslot, &rargs, tpl).0
+                        } else {
+                            // SAFETY: `desc_off + 0x8000 <= descriptors.size`.
+                            let rce = unsafe {
+                                let ta_dst = core::slice::from_raw_parts_mut(
+                                    sr.descriptors.cpu.add(desc_off),
+                                    0x1000,
+                                );
+                                let fs_dst = core::slice::from_raw_parts_mut(
+                                    sr.descriptors.cpu.add(desc_off + 0x4000),
+                                    0x3000,
+                                );
                                 cmd::encode_sksm_render_g17p(ta_dst, fs_dst, &rargs)
-                            }
+                            };
+                            sr.descriptors.clean_range_nodsb(desc_off, 0x1000);
+                            sr.descriptors.clean_range_nodsb(desc_off + 0x4000, 0x3000);
+                            rce
                         };
-                        sr.descriptors.clean_range_nodsb(desc_off, 0x1000);
-                        sr.descriptors.clean_range_nodsb(desc_off + 0x4000, 0x3000);
 
                         /* Write QueueConfig & Announce/Notification records before item publication */
                         let prev_seed = prev_ts | (u64::from(pass_seq.wrapping_sub(1)) << 40);

@@ -21,6 +21,7 @@ mod resources;
 mod ring;
 mod shim;
 mod target;
+mod template;
 mod uat;
 mod vm;
 
@@ -1789,6 +1790,275 @@ mod tests {
             ]);
             assert_eq!((zs >> 32) & 0x300, 0x300);
         }
+    }
+
+    /// M5 render commands go through templates as stock's (g17/fw/m5/render_template.rs): a
+    /// pass's first render is encoded in full, its next one admits the template once a patched
+    /// copy matched a full encode, and a slot holding it then gets exactly stock's per-render
+    /// fields (`TemplateSlot::patch`, :1619-1846), which give that render's full encode. A slot's
+    /// first use copies the patched template whole; a changed input outside them misses.
+    #[test]
+    fn test_m5_render_template() {
+        use template::{Path, FRAGMENT_BYTES, TA_BYTES};
+        let pkt = |vdm: u64, clear: u32, usc: u32| uapi::drm_aurora_pkt_render {
+            width_px: 1920,
+            height_px: 1080,
+            layers: 1,
+            samples: 1,
+            sample_size_bytes: 8,
+            utile_width_px: 32,
+            utile_height_px: 32,
+            vdm_ctrl_stream_base: vdm,
+            isp_scissor_base: vdm + 0x100,
+            isp_dbias_base: vdm + 0x200,
+            isp_oclqry_base: vdm + 0x300,
+            depth_base: 0x10_0400_0000,
+            stencil_base: 0x10_0500_0000,
+            zls_ctrl: 0x8_c000,
+            depth_clear_value: clear,
+            isp_bgobjvals: clear >> 24,
+            bg: uapi::drm_aurora_usc_stage {
+                usc_offset: usc,
+                rsrc_spec: 0x41,
+                ..Default::default()
+            },
+            eot: uapi::drm_aurora_usc_stage {
+                usc_offset: usc + 0x40,
+                rsrc_spec: 0x42,
+                ..Default::default()
+            },
+            partial_bg: uapi::drm_aurora_usc_stage {
+                usc_offset: usc + 0x80,
+                rsrc_spec: 0x43,
+                ..Default::default()
+            },
+            partial_eot: uapi::drm_aurora_usc_stage {
+                usc_offset: usc + 0xc0,
+                rsrc_spec: 0x44,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        /* Render `n` of the pass in ring slot `slot`: every per-render input moves with `n`. */
+        fn args(p: &uapi::drm_aurora_pkt_render, n: u64, slot: u64) -> cmd::SksmRenderArgs<'_> {
+            cmd::SksmRenderArgs {
+                pkt: p,
+                usc_exec_base: 0x100_0000_0000,
+                context_id: 6,
+                context_generation: 1,
+                pb_slot: 2,
+                cluster_affinity: 0,
+                fl_slot: 129,
+                fl_ctrl_va: 0xffff_fc20_0030_0000,
+                kick_record_va: 0xffff_fc20_0031_0000 + n * 0x100,
+                pb_va: 0xffff_fc20_0032_0000,
+                scene_va: 0xffff_fc20_0032_0480 + n * 0x40,
+                scene_end_va: 0xffff_fc20_0032_2c00,
+                pm_scratch: 0x0204_0040 + n,
+                pm_metric: 0x0202_0041 + n,
+                tilemap_va: 0x10_0210_0000 + n * 0x4000,
+                layermeta_va: 0x10_0210_1000 + n * 0x4000,
+                heapmeta_va: 0x10_0210_2000 + n * 0x4000,
+                tpc_va: 0x10_0218_0000,
+                tpc_size: 0x4000,
+                gtp_va: [0; 8],
+                deflake_va: 0x10_0208_0000 + n * 0x1_0000,
+                ta_status_va: 0x10_0208_4000 + n * 0x40,
+                fs_status_va: 0x10_0208_8000 + n * 0x40,
+                fs_status_fw_va: 0xffff_fc20_0033_8000 + n * 0x40,
+                aux_fb_va: 0x10_0208_c000 + n * 0x100,
+                ta_usage_fw_va: 0xffff_fc20_0033_4000 + n * 0x20,
+                fs_usage_fw_va: 0xffff_fc20_0033_8000 + n * 0x20,
+                timestamp_va: 0xffff_fc20_0034_0000 + n * 0x20,
+                ta_qid: 0,
+                fs_qid: 1,
+                ta_desc_low_va: 0x71_0008_0000 + slot * 0x8000,
+                fs_desc_low_va: 0x71_0008_4000 + slot * 0x8000,
+                ta_stamp_va: 0xffff_fc20_0035_0300,
+                ta_aux_stamp_va: 0xffff_fc20_0035_0308,
+                fs_stamp_va: 0xffff_fc20_0036_0300,
+                fs_aux_stamp_va: 0xffff_fc20_0036_0308,
+                ordinal: n,
+                ta_kick_ts: 0x100 + n,
+                fs_kick_ts: 0x100 + n,
+                pass_seq: n as u8,
+                stamp_val: 0x100 + n as u32,
+                sgx_2104: 0,
+                sgx_210c: 0,
+                num_clusters: 2,
+                fragment_busy: n % 2 == 1,
+                work_state_word: 0x40 + n as u32,
+                ta_ids: 0x5_0000_0007 + (n << 32),
+                fs_ids: 0x5_0000_0006 + (n << 32),
+                stages: resources::RENDER_DEFAULT_STAGES,
+                g17d: false,
+                mesh_class: resources::MESH_CLASS_NONE,
+                mesh_storage: 0,
+            }
+        }
+        /* A ring slot's two commands, filled with `fill`. */
+        let slot_mem = |fill: u8| -> KVec<u8> {
+            let mut v = KVec::new();
+            ok!(v.resize(TA_BYTES + FRAGMENT_BYTES, fill, GFP_KERNEL));
+            v
+        };
+        let encode = |st: &mut KVec<u8>,
+                      slot: usize,
+                      a: &cmd::SksmRenderArgs<'_>,
+                      tpl: &mut template::TemplateSlot|
+         -> Option<Path> {
+            let (t, f) = st.as_mut_slice().split_at_mut(TA_BYTES);
+            Some(template::encode(ok!(t.try_into()), ok!(f.try_into()), slot, a, tpl).1)
+        };
+        let full = |a: &cmd::SksmRenderArgs<'_>| -> KVec<u8> {
+            let mut st = slot_mem(0);
+            let (t, f) = st.as_mut_slice().split_at_mut(TA_BYTES);
+            cmd::encode_sksm_render_m5(t, f, a);
+            st
+        };
+        let (p0, p1, p2) = (
+            pkt(0x10_1000_0000, 0x3f80_0000, 0x400),
+            pkt(0x10_1100_0000, 0x1200_0000, 0x800),
+            pkt(0x10_1200_0000, 0x3f00_0000, 0xc00),
+        );
+        let mut tpl = ok!(template::TemplateSlot::new());
+        let mut s1 = slot_mem(0);
+        /* First render: in full; the next one with the same key admits the template. */
+        assert_eq!(
+            encode(&mut slot_mem(0), 0, &args(&p0, 0, 0), &mut tpl),
+            Some(Path::Full)
+        );
+        assert_eq!(
+            encode(&mut s1, 1, &args(&p1, 1, 1), &mut tpl),
+            Some(Path::Verified)
+        );
+        assert!(s1 == full(&args(&p1, 1, 1)));
+        /* Slot 1 holds it: the per-render fields only, which give the full encode. */
+        let a2 = args(&p2, 2, 1);
+        assert_eq!(encode(&mut s1, 1, &a2, &mut tpl), Some(Path::Patched));
+        let want = full(&a2);
+        assert!(s1 == want);
+        /* What a patch writes: the bytes it sets over both fills. */
+        let (mut z, mut f) = (slot_mem(0), slot_mem(0xff));
+        assert_eq!(encode(&mut z, 1, &a2, &mut tpl), Some(Path::Patched));
+        assert_eq!(encode(&mut f, 1, &a2, &mut tpl), Some(Path::Patched));
+        /* Stock's per-render fields: at fixed offsets, and the values of named registers (the
+         * first entry of each, both of 0x1c880) in the programs, each entry 12 bytes. */
+        let mut stock = slot_mem(0);
+        let mut mark = |at: usize, len: usize| {
+            for b in stock.iter_mut().skip(at).take(len) {
+                *b = 1;
+            }
+        };
+        let fs0 = TA_BYTES;
+        for (at, len) in [
+            (0x04, 8),
+            (0x10, 8),
+            (0x28, 8),
+            (0x760, 8),
+            (0x7a0, 4),
+            (0x7a4, 4),
+            (0x7a8, 8),
+            (0x7b0, 2),
+            (0x7d6, 8),
+            (0x86e, 4),
+            (0x8b6, 4),
+            (0x8be, 4),
+            (0x8c2, 4),
+            (0x8c6, 8),
+            (0x8ce, 8),
+            (0x8fe, 8),
+            (0x906, 8),
+            (0x937, 8),
+            (0x93f, 8),
+            (fs0 + 0x04, 8),
+            (fs0 + 0x20, 8),
+            (fs0 + 0x30, 8),
+            (fs0 + 0x40, 8),
+            (fs0 + 0x90, 1),
+            (fs0 + 0x7a0, 8),
+            (fs0 + 0xec0, 8),
+            (fs0 + 0x15e0, 8),
+            (fs0 + 0x1d00, 8),
+            (fs0 + 0x1d20, 8),
+            (fs0 + 0x1d30, 8),
+            (fs0 + 0x1d40, 8),
+            (fs0 + 0x1d58 + 18 * 16 + 8, 8),
+            (fs0 + 0x1d58 + 21 * 16 + 8, 8),
+            (fs0 + 0x1f7c, 8),
+            (fs0 + 0x1f9c, 8),
+            (fs0 + 0x1fa8, 8),
+            (fs0 + 0x2108, 4),
+            (fs0 + 0x2150, 4),
+            (fs0 + 0x2158, 8),
+            (fs0 + 0x2160, 8),
+            (fs0 + 0x2168, 8),
+            (fs0 + 0x2198, 8),
+            (fs0 + 0x21a0, 8),
+            (fs0 + 0x21d9, 8),
+        ] {
+            mark(at, len);
+        }
+        let programs: [(usize, &[u32]); 5] = [
+            (
+                0x60,
+                &[
+                    0x1c039, 0x1c9c8, 0x1c031, 0x1c9c0, 0x10111, 0x1c9b0, 0x1c880, 0x1c880,
+                    0x10119, 0x1c9b8, 0x1c950, 0x1c079, 0x1c9d8, 0x1ca30, 0x16c39, 0x1c910,
+                    0x1ca10, 0x014a1, 0x0a349, 0x10209, 0x1c9f0, 0x14320, 0x14318,
+                ],
+            ),
+            (
+                fs0 + 0xa0,
+                &[
+                    0x15381, 0x153b9, 0x15371, 0x16098, 0x15301, 0x15309, 0x15311, 0x16429,
+                    0x16060, 0x16461, 0x16090, 0x160e0, 0x01499, 0x0a341, 0x1ca28, 0x10211,
+                    0x10420, 0x14080,
+                ],
+            ),
+            (fs0 + 0x7c0, &[0x15381, 0x153b9]),
+            (fs0 + 0xee0, &[0x15381, 0x153b9, 0x15371, 0x15309]),
+            (fs0 + 0x1600, &[0x15371, 0x15309, 0x153b9]),
+        ];
+        let rd32 = |b: &[u8], o: usize| u32::from_le_bytes(ok!((*ok!(b.get(o..o + 4))).try_into()));
+        for (base, regs) in programs {
+            let count = rd32(&want, base + 0x708) as usize;
+            let mut taken = [false; 32];
+            for i in 0..count {
+                let reg = rd32(&want, base + i * 12);
+                let named = regs
+                    .iter()
+                    .zip(taken.iter_mut())
+                    .find(|(r, t)| **r == reg && !**t);
+                if let Some((_, t)) = named {
+                    *t = true;
+                    mark(base + i * 12 + 4, 8);
+                }
+            }
+            assert!(taken.iter().take(regs.len()).all(|&t| t));
+        }
+        let written = z.iter().zip(f.iter()).map(|(a, b)| u8::from(a == b));
+        assert!(written.eq(stock.iter().copied()));
+        /* Another slot's first use of the template: patched, then copied whole. */
+        let mut s2 = slot_mem(0xee);
+        let a3 = args(&p0, 3, 2);
+        assert_eq!(encode(&mut s2, 2, &a3, &mut tpl), Some(Path::Patched));
+        assert!(s2 == full(&a3));
+        /* Zeroed commands hold no template: the next render of slot 1 is copied whole too. */
+        tpl.forget_slots();
+        let mut s1 = slot_mem(0xee);
+        let a4 = args(&p1, 4, 1);
+        assert_eq!(encode(&mut s1, 1, &a4, &mut tpl), Some(Path::Patched));
+        assert!(s1 == full(&a4));
+        /* A keyed input changes: a new template, encoded in full. */
+        let wide = uapi::drm_aurora_pkt_render {
+            width_px: 2560,
+            ..p1
+        };
+        assert_eq!(
+            encode(&mut s1, 1, &args(&wide, 5, 1), &mut tpl),
+            Some(Path::Full)
+        );
     }
 
     #[test]
