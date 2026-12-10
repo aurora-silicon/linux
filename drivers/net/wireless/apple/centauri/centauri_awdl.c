@@ -28,10 +28,16 @@
 #include "centauri.h"
 #include "centauri_awdl.h"
 
-static bool awdl_enable = true;
+/*
+ * Off by default: awdl0 is a plain Ethernet device, so a network manager
+ * brings it up on its own, and a running AWDL interface beacons and takes
+ * part in the election, which announces the Mac to nearby Apple devices.
+ * A peer-to-peer client (AirDrop) turns it on with apple_centauri.awdl_enable=1.
+ */
+static bool awdl_enable;
 module_param(awdl_enable, bool, 0444);
 MODULE_PARM_DESC(awdl_enable,
-		 "Register the awdl0 peer-to-peer interface on Alpha (default: 1)");
+		 "Register the awdl0 peer-to-peer interface on Alpha (default: 0)");
 
 /* Fall back to our own synchronization after this much parent silence. */
 #define CEN_AWDL_PARENT_TIMEOUT		(5 * HZ)
