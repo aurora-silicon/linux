@@ -56,8 +56,8 @@ MUTATIONS = {
     ),
     # Ignore tiled split port 1 during sleep link withdrawal.
     "skip-split": (
-        "\tif (READ_ONCE(dcp->split.active)) {\n",
-        "\tif (0 && READ_ONCE(dcp->split.active)) {\n",
+        "\tif (READ_ONCE(dcp->split.active)) {\n\t\tret = dcp_s2r_ext_withdraw_port(dcp, 1);\n",
+        "\tif (0 && READ_ONCE(dcp->split.active)) {\n\t\tret = dcp_s2r_ext_withdraw_port(dcp, 1);\n",
     ),
 }
 

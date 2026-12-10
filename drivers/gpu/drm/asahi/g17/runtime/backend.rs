@@ -698,6 +698,14 @@ impl job::Backend for Backend {
         self.compute_capacity(command).map(|_| ())
     }
 
+    fn provision_render(&self) -> Result<Option<crate::g17::freelist::RenderClaim>> {
+        self.provision_render_pool()
+    }
+
+    fn claim_render(&self) -> Option<crate::g17::freelist::RenderClaim> {
+        (!self.context.is_m5()).then(|| self.context.render_claim())
+    }
+
     fn fail_vm(&self, error: Error) {
         self.context.status().record(error);
         let mut deferred = match DeferredBatch::worker() {

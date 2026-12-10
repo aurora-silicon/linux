@@ -996,26 +996,11 @@ static int av_audiosrv_report(struct apple_epic_service *service, u32 idx,
 }
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
-/*
- * The 14.7 external role behind a DP-to-HDMI converter (the J514S HDMI
- * port) also publishes a CEC interface on this endpoint. The host makes no
- * use of CEC; the interface's event reports (group 2: the sink's physical
- * address, link training, link start and stop) are taken and dropped.
- */
-static void av_cec_init(struct apple_epic_service *service, const char *name,
-			const char *class, s64 unit)
-{
-}
-
-static int av_cec_report(struct apple_epic_service *service, enum epic_subtype type,
-			 const void *data, size_t data_size)
+static int av_noop_report(struct apple_epic_service *service,
+			  enum epic_subtype type, const void *data,
+			  size_t data_size)
 {
 	return 0;
-}
-
-static void av_cec_teardown(struct apple_epic_service *service)
-{
-	afk_service_disable(service);
 }
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
@@ -1054,7 +1039,7 @@ static void av_video_teardown(struct apple_epic_service *service)
 	}
 	if (owned)
 		afk_service_put(service);
-	av_cec_teardown(service);
+	afk_service_disable(service);
 }
 
 /*
@@ -1164,7 +1149,7 @@ static const struct apple_epic_service_ops av_desktop_ops[] = {
 		.compact_full = "dcpav-video-interface-epic:0",
 		.singleton = true,
 		.init = av_video_init,
-		.report = av_cec_report,
+		.report = av_noop_report,
 		.teardown = av_video_teardown,
 	},
 	{}
@@ -1188,14 +1173,7 @@ static const struct apple_epic_service_ops avep_ops[] = {
 		.report = av_audiosrv_report,
 		.teardown = av_audiosrv_teardown,
 	},
-#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
-	{
-		.name = "DCPDPCECInterface",
-		.init = av_cec_init,
-		.report = av_cec_report,
-		.teardown = av_cec_teardown,
-	},
-#endif
+	DCP_CEC_CLASSIC_SERVICE_OPS,
 	{}
 };
 
@@ -1204,6 +1182,7 @@ enum av_iboot_service_kind {
 	AV_IBOOT_NONE = 0,
 	AV_IBOOT_AUDIO = 1,
 	AV_IBOOT_VIDEO = 2,
+	AV_IBOOT_CEC = 3,
 };
 
 static void av_iboot_init(struct apple_epic_service *service, const char *name,
@@ -1219,6 +1198,9 @@ static void av_iboot_init(struct apple_epic_service *service, const char *name,
 		av_video_init(service, name, class, unit);
 		if (ib)
 			dcp_iboot_av_started(ib);
+	} else if (name && strstr(name, "dcpav-cec-interface")) {
+		service->cookie = (void *)AV_IBOOT_CEC;
+		dcp_cec_service_init(service, name, class, unit);
 	} else {
 		service->cookie = (void *)AV_IBOOT_NONE;
 	}
@@ -1229,6 +1211,8 @@ static int av_iboot_report(struct apple_epic_service *service, u32 idx,
 {
 	if (service->cookie == (void *)AV_IBOOT_AUDIO)
 		return av_audiosrv_report(service, idx, data, data_size);
+	if (service->cookie == (void *)AV_IBOOT_CEC)
+		return dcp_cec_service_report(service, idx, data, data_size);
 	return 0;
 }
 
@@ -1238,6 +1222,8 @@ static void av_iboot_teardown(struct apple_epic_service *service)
 		av_audiosrv_teardown(service);
 	else if (service->cookie == (void *)AV_IBOOT_VIDEO)
 		av_video_teardown(service);
+	else if (service->cookie == (void *)AV_IBOOT_CEC)
+		dcp_cec_service_teardown(service);
 	else
 		afk_service_disable(service);
 }

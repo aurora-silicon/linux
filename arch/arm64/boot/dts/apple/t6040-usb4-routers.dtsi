@@ -4,10 +4,17 @@
  * PCIe tunnels (t6040-usb4.dtsi): the CIO power domains, the router mailboxes, routers, DARTs
  * and NHIs. For boards whose ADT has acio0-2, dart-acio0-2 and acio-cpu0-2: J614s, J616s, J773s.
  * The loader hands each router its router, adapter and NHI tuning and its DROM over from this
- * machine's ADT (usb4-N aliases). The routers' LSTX pins are in the AOP pin controller, which the
- * board enables (J773s) or the HDMI display gate enables with its chain (J614s, J616s).
+ * machine's ADT (usb4-N aliases).
  */
 &pmgr_cio {
+	status = "okay";
+};
+
+/*
+ * The routers' LSTX pins (pinctrl-0, AOP GPIO 49, 51, 53) are in the AOP pin controller. Its
+ * probe writes no pin register; the display gate only takes it as the HDMI hotplug supplier.
+ */
+&pinctrl_aop {
 	status = "okay";
 };
 

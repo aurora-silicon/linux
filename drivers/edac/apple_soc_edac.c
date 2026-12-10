@@ -153,6 +153,20 @@ static const struct apple_soc_edac_range t8132_error_ranges[] = {
 	{ 29, 1, "ni9" },
 };
 
+/* From the ADT's niN-metadata and macOS's T8132 NI decoder tables */
+static const struct apple_soc_edac_ni t8132_ni[] = {
+	{ 20,  9, 0x0e00, 0x1ffdfff },	/* ni0 */
+	{ 21, 10, 0x0e00, 0x1ffdfff },	/* ni1 */
+	{ 22, 11, 0x1700, 0x1ffdfff },	/* ni2 */
+	{ 23, 12, 0x1700, 0x1ffdfff },	/* ni3 */
+	{ 24, 13, 0x1400, 0x1ffdfff },	/* ni4 */
+	{ 25, 14, 0x0d00, 0x1ffdfff },	/* ni5 */
+	{ 26, 15, 0x1700, 0x1ffdfff },	/* ni6 */
+	{ 27, 16, 0x0d00, 0x1ffdfff },	/* ni7 */
+	{ 28, 17, 0x4158, 0x1 },	/* ni8 */
+	{ 29, 18, 0x4084, 0x1 },	/* ni9 */
+};
+
 static const struct apple_soc_edac_range t8140_error_ranges[] = {
 	{ 4, 1, "pmgr" },
 	{ 5, 9, "sep" },
@@ -164,6 +178,28 @@ static const struct apple_soc_edac_range t8140_error_ranges[] = {
 	{ 23, 1, "ni5" },
 	{ 24, 1, "nsi" },
 	{ 25, 1, "pio" },
+};
+
+/*
+ * T8152: three SEP lines (0-2), two PMGR lines (3-4), four AMCC lines (5-8),
+ * eight DCS lines (9-16), ten NI lines (17-26: six SoC NIs, two AFI MCC NIs,
+ * one AFC MCC NI and one GFX NI), and trailing NSI/CLLT/PIO/PSD/GPCE/IPCE/
+ * MBX-buserr/AXI2AF lines (27-95). AMCC, DCS and the trailing blocks stay
+ * unclaimed, matching the T6041 and T8132 policy.
+ */
+static const struct apple_soc_edac_range t8152_error_ranges[] = {
+	{ 0, 3, "sep" },
+	{ 3, 2, "pmgr" },
+	{ 17, 1, "ni0" },
+	{ 18, 1, "ni1" },
+	{ 19, 1, "ni2" },
+	{ 20, 1, "ni3" },
+	{ 21, 1, "ni4" },
+	{ 22, 1, "ni5" },
+	{ 23, 1, "ni6" },
+	{ 24, 1, "ni7" },
+	{ 25, 1, "ni8" },
+	{ 26, 1, "ni9" },
 };
 
 /* From the ADT's niN-metadata and macOS's NI decoder tables */
@@ -216,6 +252,8 @@ static const struct apple_soc_edac_hw t8122_error_hw = {
 static const struct apple_soc_edac_hw t8132_error_hw = {
 	.ranges = t8132_error_ranges,
 	.nranges = ARRAY_SIZE(t8132_error_ranges),
+	.ni = t8132_ni,
+	.nni = ARRAY_SIZE(t8132_ni),
 	.num_irqs = 34,
 };
 
@@ -225,6 +263,12 @@ static const struct apple_soc_edac_hw t8140_error_hw = {
 	.ni = t8140_ni,
 	.nni = ARRAY_SIZE(t8140_ni),
 	.num_irqs = 26,
+};
+
+static const struct apple_soc_edac_hw t8152_error_hw = {
+	.ranges = t8152_error_ranges,
+	.nranges = ARRAY_SIZE(t8152_error_ranges),
+	.num_irqs = 96,
 };
 
 static const struct apple_soc_edac_hw t6000_event_hw = {
@@ -254,6 +298,11 @@ static const struct apple_soc_edac_hw t8122_event_hw = {
 
 static const struct apple_soc_edac_hw t8132_event_hw = {
 	.num_irqs = 12,
+	.event_log = true,
+};
+
+static const struct apple_soc_edac_hw t8152_event_hw = {
+	.num_irqs = 9,
 	.event_log = true,
 };
 
@@ -985,6 +1034,7 @@ VISIBLE_IF_KUNIT const struct of_device_id apple_soc_edac_of_match[] = {
 	{ .compatible = "apple,t8122-error-handler", .data = &t8122_error_hw },
 	{ .compatible = "apple,t8132-error-handler", .data = &t8132_error_hw },
 	{ .compatible = "apple,t8140-error-handler", .data = &t8140_error_hw },
+	{ .compatible = "apple,t8152-error-handler", .data = &t8152_error_hw },
 	{ .compatible = "apple,t6000-event-log", .data = &t6000_event_hw },
 	{ .compatible = "apple,t6030-event-log", .data = &t6030_event_hw },
 	{ .compatible = "apple,t6031-event-log", .data = &t6031_event_hw },
@@ -993,6 +1043,7 @@ VISIBLE_IF_KUNIT const struct of_device_id apple_soc_edac_of_match[] = {
 	{ .compatible = "apple,t8122-event-log", .data = &t8122_event_hw },
 	{ .compatible = "apple,t8132-event-log", .data = &t8132_event_hw },
 	{ .compatible = "apple,t8140-event-log", .data = &t8140_event_hw },
+	{ .compatible = "apple,t8152-event-log", .data = &t8152_event_hw },
 	{ }
 };
 EXPORT_SYMBOL_IF_KUNIT(apple_soc_edac_of_match);

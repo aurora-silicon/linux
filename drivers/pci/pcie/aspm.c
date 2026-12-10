@@ -2245,15 +2245,16 @@ bool pcie_aspm_support_enabled(void)
 }
 
 /**
- * pcie_aspm_sleep_disable - Temporarily disable ASPM states across system sleep
- * @pdev: PCI device whose upstream link should avoid @state during sleep
+ * pcie_aspm_sleep_disable - Temporarily suppress ASPM states (sleep or runtime hold)
+ * @pdev: PCI device whose upstream link should avoid @state while held
  * @state: ASPM link states to suppress (PCIE_LINK_STATE_L0S | PCIE_LINK_STATE_L1)
  *
  * Temporarily masks @state out of the link's active ASPM configuration via
- * link->aspm_sleep_disable without altering link->aspm_disable,
- * link->aspm_default, or sysfs overrides. Suppressing PCIE_LINK_STATE_L1 also
- * disables L1 PM Substates per PCIe r6.2 sec 5.5.4 while preserving
- * L1SS-only suppression owned by pcie_aspm_l1ss_sleep_begin_locked().
+ * link->aspm_sleep_disable (used across system sleep and for runtime driver
+ * holds) without altering link->aspm_disable, link->aspm_default, or sysfs
+ * overrides. Suppressing PCIE_LINK_STATE_L1 also disables L1 PM Substates
+ * per PCIe r6.2 sec 5.5.4 while preserving L1SS-only suppression owned by
+ * pcie_aspm_l1ss_sleep_begin_locked().
  *
  * Return: 0 on success (including when ASPM is disabled or unavailable),
  * or a negative errno on hardware error.
@@ -2293,13 +2294,13 @@ out_unlock:
 EXPORT_SYMBOL_GPL(pcie_aspm_sleep_disable);
 
 /**
- * pcie_aspm_sleep_restore - Restore ASPM states suppressed across system sleep
+ * pcie_aspm_sleep_restore - Restore ASPM states suppressed by pcie_aspm_sleep_disable()
  * @pdev: PCI device whose upstream link was suppressed
  * @state: ASPM link states previously passed to pcie_aspm_sleep_disable()
  *
- * Clears @state from link->aspm_sleep_disable and re-applies the link's
- * configured ASPM policy (including L1SS when permitted and both link ends
- * are in PCI_D0).
+ * Clears @state from link->aspm_sleep_disable (ending a system-sleep or
+ * runtime driver hold) and re-applies the link's configured ASPM policy
+ * (including L1SS when permitted and both link ends are in PCI_D0).
  */
 void pcie_aspm_sleep_restore(struct pci_dev *pdev, int state)
 {
