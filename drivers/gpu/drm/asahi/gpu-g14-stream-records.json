@@ -1,6 +1,6 @@
 {
  "kind": "gpu-g14-stream-records",
- "comment": "Stream records the macOS GPU driver writes for G14G compute, vertex (TA) and fragment (3D) submissions, per build: the record opcode stored at +0 (Timestamp: 'start_opcode' when its start flag is set; stream_end: the word finishEncode stores at the end), how far the driver advances its stream cursor past the record ('advance', the record size), and the fields it stores to ([offset, size], record offsets; the Start records are built in a stack template copied behind the opcode). Computed from the GPU kernel extension in the restore image's kernelcache by tools/aurora-fwabi (private ingest). Offsets, sizes and opcodes only. Checked by tools/aurora-fwabi/gpu-g14-records-check.py.",
+ "comment": "Stream records the macOS GPU driver writes for G14G compute, vertex (TA) and fragment (3D) submissions and, for G14X, the StartCompute and FinishCompute records of a compute submission, per build: the record opcode stored at +0 (Timestamp: 'start_opcode' when its start flag is set; stream_end: the word finishEncode stores at the end), how far the driver advances its stream cursor past the record ('advance', the record size), and the fields it stores to ([offset, size], record offsets; the Start records are built in a stack template copied behind the opcode). Computed from the GPU kernel extension in the restore image's kernelcache by tools/aurora-fwabi (private ingest). Offsets, sizes and opcodes only. Checked by tools/aurora-fwabi/gpu-g14-records-check.py.",
  "builds": [
   {
    "build": "26B123",
@@ -288,6 +288,91 @@
      "advance": "0x4",
      "fields": [
       ["0x0", 4]
+     ]
+    }
+   }
+  },
+  {
+   "build": "26B123",
+   "gpu": "G14X",
+   "records": {
+    "start_compute": {
+     "opcode": 11,
+     "advance": "0x174",
+     "fields": [
+      ["0x0", 4],
+      ["0x4", 16],
+      ["0x8", 16],
+      ["0x14", 8],
+      ["0x14", 16],
+      ["0x18", 16],
+      ["0x1c", 8],
+      ["0x24", 4],
+      ["0x24", 8],
+      ["0x24", 16],
+      ["0x2c", 4],
+      ["0x30", 4],
+      ["0x34", 4],
+      ["0x34", 16],
+      ["0x38", 4],
+      ["0x3c", 4],
+      ["0x40", 4],
+      ["0x44", 8],
+      ["0x44", 16],
+      ["0x50", 8],
+      ["0x54", 16],
+      ["0x58", 8],
+      ["0x60", 4],
+      ["0x64", 1],
+      ["0x64", 16],
+      ["0x66", 2],
+      ["0x74", 16],
+      ["0x84", 16],
+      ["0x94", 16],
+      ["0xa4", 16],
+      ["0xb4", 16],
+      ["0xc4", 16],
+      ["0xd4", 16],
+      ["0xe4", 16],
+      ["0xf4", 16],
+      ["0x104", 16],
+      ["0x114", 16],
+      ["0x124", 8],
+      ["0x124", 16],
+      ["0x12c", 8],
+      ["0x134", 16],
+      ["0x144", 16],
+      ["0x154", 16],
+      ["0x158", 4],
+      ["0x160", 8],
+      ["0x168", 8],
+      ["0x170", 4]
+     ]
+    },
+    "finish_compute": {
+     "opcode": 12,
+     "advance": "0x84",
+     "fields": [
+      ["0x0", 4],
+      ["0x4", 8],
+      ["0xc", 8],
+      ["0x14", 4],
+      ["0x18", 8],
+      ["0x20", 4],
+      ["0x24", 8],
+      ["0x2c", 8],
+      ["0x34", 4],
+      ["0x38", 16],
+      ["0x48", 16],
+      ["0x58", 4],
+      ["0x5c", 4],
+      ["0x60", 1],
+      ["0x61", 8],
+      ["0x69", 8],
+      ["0x71", 8],
+      ["0x79", 8],
+      ["0x81", 2],
+      ["0x83", 1]
      ]
     }
    }

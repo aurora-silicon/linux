@@ -402,13 +402,15 @@ static void pmp_defer_wait_ready_test(struct kunit *test)
 		.status = 0x18,
 		.defer_requests = true,
 	};
-	struct device dev = {};
+	struct device *dev;
 	struct device_node node = {};
 	struct apple_pmp_report rep = {};
 	u64 regs[4] = {};
 
-	dev.of_node = &node;
-	rep.dev = &dev;
+	dev = kunit_kzalloc(test, sizeof(*dev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dev);
+	dev->of_node = &node;
+	rep.dev = dev;
 	rep.offsets = &offs;
 	rep.base = (__force void __iomem *)regs;
 	rep.defer = true;

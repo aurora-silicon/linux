@@ -2491,9 +2491,10 @@ struct dcp_packet_header { char tag[4]; u32 in_len, out_len; };
 struct dcp_channel { unsigned depth; void *output[8]; unsigned end[8]; u8 *cb_shadow; void *cb_reply[8]; u32 cb_reply_len[8]; bool command[8]; };
 #define DCP_CB_AREA 0x8000
 #define DCP_CB_TAIL 0x2000
-/* The private callback copy: the window plus its slack. */
+#define DCP_CB_FRAME_SIZE (DCP_CB_AREA + DCP_CB_TAIL)
+/* Each call depth has a private record and its tail. */
 static struct dcp_channel *dcp_shadowed(struct dcp_channel *ch)
-{ static u8 buf[2 * DCP_CB_AREA]; if (!ch->cb_shadow) ch->cb_shadow = buf; return ch; }
+{ static u8 buf[DCP_MAX_CALL_DEPTH * DCP_CB_FRAME_SIZE]; if (!ch->cb_shadow) ch->cb_shadow = buf; return ch; }
 struct apple_dcp {
     struct { int iomfb_method_profile; } hw;
     struct device *dev;

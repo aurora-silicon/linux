@@ -25,6 +25,8 @@
 
 &mtp_mt {
 	firmware-name = "apple/tpmtfw-j516c.bin";
+	/* Palm classes flicker onto fingers for single reports. */
+	apple,palm-debounce;
 };
 
 &mesa {
@@ -164,6 +166,11 @@
 	};
 };
 
+&pmp_report {
+	/* SOC/fabric state 2 (class 0x21), DCS state 4 (class 0x25) on CPU/GPU demand. */
+	apple,cpu-memory-floor = <0x21 2 0x25 4>;
+};
+
 /*
  * External display on any of the three USB-C ports: dcpext0 is crossbar state 0
  * of each ATC and its DPTX target is the ATC index. The display gate enables it
@@ -246,6 +253,14 @@
 			};
 		};
 	};
+};
+
+/*
+ * NUB OCLA is an on-chip logic analyzer with no consumer here. The boot
+ * loader leaves it off; let genpd keep it off instead of forcing it on.
+ */
+&ps_nub_ocla {
+	/delete-property/ apple,always-on;
 };
 
 #include "macbook-pro-16-lcd-camera-cutout.dtsi"

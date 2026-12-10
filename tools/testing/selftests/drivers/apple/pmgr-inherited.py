@@ -70,6 +70,9 @@ typedef unsigned long long resource_size_t;
 #define __iomem
 #define WRITE_ONCE(x,v) ((x)=(v))
 #define PD_FLAG_NO_DEV_LINK BIT(0)
+struct list_head { struct list_head *next, *prev; };
+/* The boot census only logs; this test covers admission, not the census. */
+#define apple_pmgr_ps_census_add(ps) ((void)(ps))
 struct device_node {
     struct device_node *parent;
     const char *name, *conflict;

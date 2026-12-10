@@ -124,14 +124,14 @@ def callers():
     room = item(runtime, '    fn reclaim() -> Result<Self>')
     assert 'batch.vacated = KVVec::with_capacity(QIDS' in room, room
     assert 'batch.render = KVVec::with_capacity(crate::hw::t8140::queues::RENDER_SLOTS' in room, room
-    for text, signature in [(runtime, '    fn reclaim_capacity('), (submit, '    fn reclaim_render_capacity(')]:
+    for text, signature in [(runtime, '    fn reclaim_capacity('), (submit, '    pub(super) fn reclaim_render_capacity(')]:
         body = item(text, signature)
         assert 'reclaim_idle_render_pools(' in body, signature
         assert 'DeferredBatch::reclaim()?' in body and 'DeferredBatch::publication()' not in body, signature
         assert 'self.lower_window_short(' in body and 'if pools {' in body, signature
         assert 'self.shared.channels.notify()' in body, signature
         assert 'self.shared.queue_events()' in body, signature
-    render_reclaim = item(submit, '    fn reclaim_render_capacity(')
+    render_reclaim = item(submit, '    pub(super) fn reclaim_render_capacity(')
     assert 'Ok(freed)' in render_reclaim and 'published != 0\n' not in render_reclaim, render_reclaim
     assert 'self.render.len() < self.render.capacity()' in item(runtime, '    pub(super) fn render_backing_room('), 'room rule'
     assert 'self.vacated.len() < self.vacated.capacity()' in item(runtime, '    pub(super) fn vacated_room('), 'vacated room rule'
@@ -351,7 +351,7 @@ fn main() {
 
 def render_reclaim_fixture():
     submit = (ROOT / 'runtime/render/submit.rs').read_text()
-    reclaim_fn = item(submit, '    fn reclaim_render_capacity(')
+    reclaim_fn = item(submit, '    pub(super) fn reclaim_render_capacity(').replace('pub(super) ', '', 1)
     return r'''
 #![allow(dead_code, unused_imports, unused_variables, unused_mut)]
 use std::sync::{Mutex, atomic::{AtomicBool, AtomicUsize, Ordering}};
