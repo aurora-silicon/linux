@@ -128,6 +128,8 @@ void aurora_shim_out_resolve(struct dma_fence *fence,
 struct dma_fence *aurora_shim_out_arm(void *prealloc,
 				      struct dma_fence *const *in, u32 count,
 				      int error);
+void aurora_shim_out_keep(struct dma_fence *fence, u32 vm);
+struct dma_fence *aurora_shim_out_published(struct dma_fence *fence, u32 vm);
 void *aurora_shim_backlog_alloc(void (*fn)(void *), void *ctx);
 void aurora_shim_backlog_kick(void *backlog);
 int aurora_shim_backlog_selftest(int *cpus, int *policy, int *prio, int *online);
@@ -1170,6 +1172,16 @@ struct aurora_out {
 	} cbs[AURORA_OUT_CHILDREN];
 	struct irq_work work;
 	struct llist_node ready;
+	/*
+	 * Kept for a backlog (aurora_shim_out_keep): @published signals once the
+	 * fence is resolved, its commands published or failed, as stock's ready
+	 * fences become ready at publication (g17/runtime/backend.rs:395-410).
+	 * @kept and @resolved change under @lock.
+	 */
+	bool kept;
+	bool resolved;
+	u32 published_vm;
+	struct dma_fence published;
 };
 
 static const struct dma_fence_ops aurora_out_ops;
@@ -1223,6 +1235,25 @@ static const struct dma_fence_ops aurora_out_ops = {
 	.enable_signaling = aurora_out_enable_signaling,
 	.signaled = aurora_out_signaled,
 	.release = aurora_out_release,
+};
+
+static const char *aurora_out_published_name(struct dma_fence *fence)
+{
+	return "aurora-publish";
+}
+
+/* The published fence holds a reference on its output fence, which embeds it. */
+static void aurora_out_published_release(struct dma_fence *fence)
+{
+	struct aurora_out *out = container_of(fence, struct aurora_out, published);
+
+	dma_fence_put(&out->base);
+}
+
+static const struct dma_fence_ops aurora_out_published_ops = {
+	.get_driver_name = aurora_out_driver_name,
+	.get_timeline_name = aurora_out_published_name,
+	.release = aurora_out_published_release,
 };
 
 /* Signal @out, whose children all ended, and put the reference completing it held. */
@@ -1303,9 +1334,54 @@ struct dma_fence *aurora_shim_out_init(void *prealloc, int error)
 	dma_fence_init(&out->base, &aurora_out_ops, &out->lock,
 		       dma_fence_context_alloc(1), 1);
 	out->base.error = error ?: AURORA_OUT_NO_ERROR;
+	out->kept = false;
+	out->resolved = false;
 	/* The guard keeps it pending until it is resolved. */
 	atomic_set(&out->pending, 1);
 	return &out->base;
+}
+
+/*
+ * Output fence @fence (aurora_shim_out_init, not resolved yet, in no syncobj
+ * yet) is its kick's while the kick is kept in a backlog of VM @vm: give it a
+ * published fence, which signals once @fence is resolved, with the error it is
+ * resolved with. Another queue's kick that waits for @fence waits for that
+ * first, holding nothing, then for @fence's commands in firmware, as stock's
+ * publication waits for a source's ready fence (g17/runtime/backend.rs:395-410).
+ */
+void aurora_shim_out_keep(struct dma_fence *fence, u32 vm)
+{
+	struct aurora_out *out = container_of(fence, struct aurora_out, base);
+	unsigned long flags;
+
+	dma_fence_init(&out->published, &aurora_out_published_ops, &out->lock,
+		       dma_fence_context_alloc(1), 1);
+	/* Put by the published fence's release. */
+	dma_fence_get(&out->base);
+	spin_lock_irqsave(&out->lock, flags);
+	out->published_vm = vm;
+	out->kept = true;
+	spin_unlock_irqrestore(&out->lock, flags);
+}
+
+/*
+ * @fence's published fence, with a reference, while @fence is an output fence
+ * of VM @vm kept in a backlog and not resolved yet; NULL otherwise.
+ */
+struct dma_fence *aurora_shim_out_published(struct dma_fence *fence, u32 vm)
+{
+	struct aurora_out *out;
+	struct dma_fence *p = NULL;
+	unsigned long flags;
+
+	if (rcu_access_pointer(fence->ops) != &aurora_out_ops)
+		return NULL;
+	out = container_of(fence, struct aurora_out, base);
+	spin_lock_irqsave(&out->lock, flags);
+	if (out->kept && !out->resolved && out->published_vm == vm)
+		p = dma_fence_get(&out->published);
+	spin_unlock_irqrestore(&out->lock, flags);
+	return p;
 }
 
 /*
@@ -1320,6 +1396,7 @@ void aurora_shim_out_resolve(struct dma_fence *fence,
 	struct aurora_out *out = container_of(fence, struct aurora_out, base);
 	unsigned long flags;
 	unsigned int i, n = 0;
+	bool kept;
 
 	if (error < 0)
 		cmpxchg(&out->base.error, AURORA_OUT_NO_ERROR, error);
@@ -1328,7 +1405,16 @@ void aurora_shim_out_resolve(struct dma_fence *fence,
 	for (i = 0; i < count && n < AURORA_OUT_CHILDREN; i++)
 		if (in[i])
 			out->children[n++] = dma_fence_get(in[i]);
+	out->resolved = true;
+	kept = out->kept;
 	spin_unlock_irqrestore(&out->lock, flags);
+	/* Its children are set: a waiter on the published fence finds them. */
+	if (kept) {
+		if (error < 0)
+			dma_fence_set_error(&out->published, error);
+		dma_fence_signal(&out->published);
+		dma_fence_put(&out->published);
+	}
 	atomic_add(n, &out->pending);
 	for (i = 0; i < n; i++) {
 		out->cbs[i].out = out;

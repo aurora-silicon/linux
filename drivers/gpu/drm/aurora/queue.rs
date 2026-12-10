@@ -129,7 +129,7 @@ fn sksm_render_watch(fs_qid: u32) -> crate::fw::ProgressWatch {
 /// g17/runtime/backend.rs:213-330; g17/queue/compute.rs:3200-3201). Later kicks of an engine
 /// follow those through their parent dependency, which takes the completion class. G17P stock
 /// waits with native wait records in the item ring instead; its kicks keep host waits.
-struct FwWaits {
+pub(crate) struct FwWaits {
     srcs: [Option<FwSource>; FW_WAITS],
     fences: [Option<Fence>; FW_WAITS],
     /// The reset generation in which the call's first compute (`[0]`) and render (`[1]`) kick
@@ -142,7 +142,7 @@ struct FwWaits {
 }
 
 impl FwWaits {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             srcs: [None; FW_WAITS],
             fences: [const { None }; FW_WAITS],
@@ -154,7 +154,7 @@ impl FwWaits {
     /// Wait for `f` in firmware when every fence under it that has not signalled is a kick
     /// another queue of VM `vm` exported (`fence::export_source`) and they fit; otherwise
     /// change nothing and return false, for a host wait.
-    fn adopt(&mut self, f: &Fence, vm: u32) -> bool {
+    pub(crate) fn adopt(&mut self, f: &Fence, vm: u32) -> bool {
         let mut leaves: [Option<Fence>; FW_WAITS] = [const { None }; FW_WAITS];
         let Some(n) = shim::fence_leaves(f, &mut leaves) else {
             return false;
@@ -230,7 +230,7 @@ impl FwWaits {
     }
 
     /// Whether no kick of the call took the waits it holds.
-    fn untaken(&self) -> bool {
+    pub(crate) fn untaken(&self) -> bool {
         self.adopted
             && self.taken.iter().all(Option::is_none)
             && self.fences.iter().any(Option::is_some)
@@ -257,6 +257,86 @@ impl FwWaits {
         self.adopted = false;
         Ok(())
     }
+}
+
+/// Whether every leaf of `f` that firmware cannot take yet is a kick another queue of VM `vm` keeps
+/// in its backlog, not published yet (`shim::out_published`): `f` is then a firmware wait once
+/// those are, whose published fences go to `out`, as stock's publication waits for its sources'
+/// ready fences, holding nothing, then waits for them in firmware ("the existing scheduler
+/// fence(s) become ready after actual publication, not GPU completion", `ready_fences`,
+/// `publication_waits`, g17/runtime/backend.rs:395-410). False, `out` as it was, for a host wait.
+pub(crate) fn publication_waits(f: &Fence, vm: u32, out: &mut KVec<Fence>) -> Result<bool> {
+    let mut leaves: [Option<Fence>; FW_WAITS] = [const { None }; FW_WAITS];
+    let Some(n) = shim::fence_leaves(f, &mut leaves) else {
+        return Ok(false);
+    };
+    let mut published: [Option<Fence>; FW_WAITS] = [const { None }; FW_WAITS];
+    for (p, leaf) in published.iter_mut().zip(leaves[..n].iter().flatten()) {
+        // SAFETY: `leaf` holds a reference.
+        if unsafe { fence::fw_source(leaf.raw()) }.is_some_and(|s| s.vm == vm) {
+            continue;
+        }
+        match shim::out_published(leaf, vm) {
+            Some(r) => *p = Some(r),
+            None => return Ok(false),
+        }
+    }
+    if published.iter().all(Option::is_none) {
+        return Ok(false);
+    }
+    for p in published.into_iter().flatten() {
+        out.push(p, GFP_KERNEL)?;
+    }
+    Ok(true)
+}
+
+/// Before a kept kick's next command publishes, on the worker: what becomes of `inputs`, its
+/// in-fences of other queues of VM `vm` that firmware is to wait for (`Deferred::inputs`). Those
+/// that signalled go, an error noted in `failed`. One whose producer another queue still keeps
+/// puts its published fences among `waits` (`publication_waits`) and stays. Once none does,
+/// each is taken as a firmware wait (`fw_waits`, by the kick's first compute and render
+/// command, `carries`), the inputs staying until the kick has published; an input firmware
+/// cannot take, or whose kick a recovery since (`rgen`) may have killed, or a kick with no
+/// command left to carry it, becomes a host wait among `waits`.
+pub(crate) fn settle_inputs(
+    inputs: &mut KVec<Fence>,
+    waits: &mut KVec<Fence>,
+    failed: &mut bool,
+    carries: bool,
+    fw_waits: &mut FwWaits,
+    vm: u32,
+    rgen: u64,
+) -> Result {
+    inputs.retain(|f| {
+        let signalled = shim::fence_is_signaled(f.raw());
+        *failed |= signalled && shim::fence_error(f.raw()) < 0;
+        !signalled
+    });
+    if inputs.is_empty() {
+        return Ok(());
+    }
+    if carries {
+        let before = waits.len();
+        for f in inputs.iter() {
+            publication_waits(f, vm, waits)?;
+        }
+        if waits.len() > before {
+            return Ok(());
+        }
+        let mut taken = true;
+        for f in inputs.iter() {
+            taken &= fw_waits.adopt(f, vm);
+        }
+        if taken && fw_waits.settled(true, rgen) && fw_waits.settled(false, rgen) {
+            return Ok(());
+        }
+        let mut back = KVec::new();
+        fw_waits.drain_into(&mut back)?;
+    }
+    for f in inputs.drain_all() {
+        waits.push(f, GFP_KERNEL)?;
+    }
+    Ok(())
 }
 
 /// Whether a command needs something allocated first that a KICK leaves to the backlog worker
@@ -5313,6 +5393,10 @@ pub(crate) struct Queue {
 struct Deferred {
     /// Its inputs: in-fences firmware cannot take.
     waits: KVec<Fence>,
+    /// Its inputs firmware takes: in-fences of kicks of other queues of the VM, taken as firmware
+    /// waits at its publication once their kicks are published (`settle_inputs`), as stock's
+    /// publication converts its sources (g17/runtime/backend.rs:213-418).
+    inputs: KVec<Fence>,
     /// What its next command was kept behind, waited for first: another VM's Classic work holding
     /// the shared slot (`Firmware::classic_begin_compute`), or the next firmware event pass. Not
     /// one of its inputs: its error is not the command's (`next_wait`). None for one kept only so
@@ -6384,10 +6468,12 @@ impl Queue {
 
         /* In-fences cost the ioctl nothing: one that has signalled cleanly, or that firmware
          * waits for (`FwWaits`: on the M5 boards that take them, another queue's kick of this
-         * VM), lets the kick publish now; any other keeps it in the backlog until it has
-         * signalled (`Deferred`). */
+         * VM), lets the kick publish now; one whose kick another queue keeps unpublished keeps
+         * this one in the backlog until that kick is published, then firmware waits for it
+         * (`publication_waits`); any other keeps it until it has signalled (`Deferred`). */
         let mut fw_waits = FwWaits::new();
         let mut waits: KVec<Fence> = KVec::new();
+        let mut inputs: KVec<Fence> = KVec::new();
         let firmware_cross_waits = self.spec.firmware_cross_waits();
         /* No in-fence (`heap_wait` fills only behind a full `stack_wait`): nothing to sort. */
         let in_fences = if stack_wait_len == 0 {
@@ -6403,9 +6489,18 @@ impl Queue {
             if !signaled && firmware_cross_waits && fw_waits.adopt(f, self.vm.id) {
                 continue;
             }
-            if let Err(e) = waits.push(f.clone(), GFP_KERNEL) {
+            let sorted = if !signaled && firmware_cross_waits {
+                publication_waits(f, self.vm.id, &mut waits)
+            } else {
+                Ok(false)
+            };
+            let pushed = sorted.and_then(|published| {
+                let to = if published { &mut inputs } else { &mut waits };
+                Ok(to.push(f.clone(), GFP_KERNEL)?)
+            });
+            if let Err(e) = pushed {
                 return self.kick_failed(
-                    e.into(),
+                    e,
                     resumed,
                     &mut stack_out,
                     stack_out_len,
@@ -6420,6 +6515,7 @@ impl Queue {
             Some(prod_bytes),
             &mut fw_waits,
             waits,
+            inputs,
             &mut stack_out,
             stack_out_len,
             heap_out,
@@ -6442,7 +6538,8 @@ impl Queue {
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         ring_prod: Option<u32>,
         fw_waits: &mut FwWaits,
-        mut waits: KVec<Fence>,
+        waits: KVec<Fence>,
+        mut inputs: KVec<Fence>,
         stack_out: &mut [Option<OutSync>; 4],
         stack_out_len: usize,
         heap_out: KVec<OutSync>,
@@ -6471,6 +6568,24 @@ impl Queue {
                     }
                     return Ok(Next::Idle);
                 };
+                if let Some(f) = first.pending_wait() {
+                    return Ok(Next::Wait(f));
+                }
+                /* Its inputs firmware waits for, once their kicks are published. */
+                let carries = first.next < first.cmds.len();
+                if settle_inputs(
+                    &mut first.inputs,
+                    &mut first.waits,
+                    &mut first.failed,
+                    carries,
+                    fw_waits,
+                    self.vm.id,
+                    self.fw.reset_generation(),
+                )
+                .is_err()
+                {
+                    return Ok(Next::Retry);
+                }
                 if let Some(f) = first.pending_wait() {
                     return Ok(Next::Wait(f));
                 }
@@ -6546,7 +6661,8 @@ impl Queue {
         let mut last_fence: Option<Fence> = None;
         /* A KICK that waits, or comes behind kept kicks, is kept whole; past `BACKLOG_KICKS`
          * kept kicks it waits for the oldest instead, as a full in-flight window does. */
-        if ring_prod.is_some() && (!waits.is_empty() || !g.backlog.is_empty()) {
+        if ring_prod.is_some() && (!waits.is_empty() || !inputs.is_empty() || !g.backlog.is_empty())
+        {
             if g.backlog.len() >= BACKLOG_KICKS {
                 /* A replay has no outputs: the oldest kept KICK's. */
                 let oldest = g.backlog.iter().find_map(|d| d.out.clone());
@@ -6570,13 +6686,14 @@ impl Queue {
             }
             let cons = g.cons_bytes;
             let mut pkt_buf = core::mem::take(&mut g.pkt_buf);
-            let kept = fw_waits.drain_into(&mut waits).and_then(|()| {
+            let kept = fw_waits.drain_into(&mut inputs).and_then(|()| {
                 self.keep(
                     &mut g,
                     &[],
                     cons,
                     prod_bytes,
                     waits,
+                    inputs,
                     None,
                     ring_slice,
                     ring_mask,
@@ -9465,14 +9582,16 @@ impl Queue {
                     h.gate = blocker;
                     self.requeue(&mut g, h);
                 } else {
-                    let mut waits = KVec::new();
-                    kept = Some(fw_waits.drain_into(&mut waits).and_then(|()| {
+                    /* The firmware waits it adopted are taken again at its publication. */
+                    let mut inputs = KVec::new();
+                    kept = Some(fw_waits.drain_into(&mut inputs).and_then(|()| {
                         self.keep(
                             &mut g,
                             &cmds[ci..],
                             cons,
                             prod_bytes,
-                            waits,
+                            KVec::new(),
+                            inputs,
                             blocker,
                             ring_slice,
                             ring_mask,
@@ -9492,6 +9611,7 @@ impl Queue {
                         prod_bytes,
                         prod_bytes,
                         waits,
+                        KVec::new(),
                         None,
                         ring_slice,
                         ring_mask,
@@ -9648,6 +9768,7 @@ impl Queue {
         mut cons: u32,
         prod: u32,
         waits: KVec<Fence>,
+        inputs: KVec<Fence>,
         gate: Option<Fence>,
         ring_slice: &[u8],
         ring_mask: u32,
@@ -9720,9 +9841,15 @@ impl Queue {
         }
         g.backlog.reserve(1, GFP_KERNEL)?;
         let fence = out.fence.take().ok_or(ENOMEM)?.defer();
+        /* Another queue's kick of the VM that waits for this one does so in firmware once it is
+         * published (`publication_waits`). */
+        if self.spec.firmware_cross_waits() {
+            shim::out_keep(&fence, self.vm.id);
+        }
         let was_idle = g.backlog.is_empty();
         let kept = Deferred {
             waits,
+            inputs,
             gate,
             failed: false,
             cmds,
@@ -9863,6 +9990,7 @@ impl Queue {
                 &reg,
                 None,
                 &mut FwWaits::new(),
+                KVec::new(),
                 KVec::new(),
                 &mut stack_out,
                 0,
@@ -10077,6 +10205,7 @@ impl Queue {
         let n = cmds.len();
         let d = Deferred {
             waits: KVec::new(),
+            inputs: KVec::new(),
             gate: None,
             failed: false,
             cmds,

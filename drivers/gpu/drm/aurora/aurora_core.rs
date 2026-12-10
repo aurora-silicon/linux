@@ -5146,6 +5146,101 @@ mod tests {
         slot.abort_all(ECANCELED);
     }
 
+    /// A kick that waits for another queue's kick the backlog keeps unpublished (as it keeps one
+    /// past the VM's WorkNodes) waits only for that kick's publication, holding nothing, then in
+    /// firmware, as stock's publication waits for a source's ready fence (`ready_fences`,
+    /// g17/runtime/backend.rs:395-410): never on the host for its completion. It is published
+    /// only after the producer is; a producer cancelled before its publication fails it, as an
+    /// input that failed does.
+    #[test]
+    fn test_kept_producer_is_waited_for_in_firmware() {
+        use kernel::dma_fence::RawDmaFence;
+        use queue::{next_wait, publication_waits, settle_inputs, FwWaits};
+        const VM: u32 = 3;
+        let slot = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(6, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        ));
+        let (child, _) = ok!(slot.push(true));
+        let src = fence::FwSource {
+            qid: 6,
+            ts: 0x41,
+            render: false,
+            vm: VM,
+            gen: 0,
+        };
+        fence::export_source(&child, src);
+        /* The producer's KICK is kept: its outputs get an output fence not resolved yet. */
+        let kept = ok!(shim::OutFence::new()).defer();
+        shim::out_keep(&kept, VM);
+        assert!(shim::out_published(&kept, VM + 1).is_none());
+        /* No kick to wait for in firmware yet: the consumer waits for its publication. */
+        let mut fw = FwWaits::new();
+        assert!(!fw.adopt(&kept, VM));
+        let mut waits = KVec::new();
+        assert!(ok!(publication_waits(&kept, VM, &mut waits)));
+        let published = ok!(waits.as_slice().first()).clone();
+        assert!(!shim::fence_is_signaled(published.raw()));
+        /* On the worker before the producer is published: it waits for that, and adopts
+         * nothing. */
+        let mut inputs = KVec::new();
+        assert!(inputs.push(kept.clone(), GFP_KERNEL).is_ok());
+        let mut failed = false;
+        let mut before = KVec::new();
+        ok!(settle_inputs(
+            &mut inputs,
+            &mut before,
+            &mut failed,
+            true,
+            &mut fw,
+            VM,
+            0
+        ));
+        assert_eq!((before.len(), inputs.len()), (1, 1));
+        assert!(!fw.untaken());
+        /* The producer is published: the consumer waits for its kick in firmware, not on the
+         * host. */
+        shim::out_resolve(&kept, &[child.raw()], None);
+        assert!(shim::fence_is_signaled(published.raw()));
+        assert!(shim::out_published(&kept, VM).is_none());
+        let mut after = KVec::new();
+        ok!(settle_inputs(
+            &mut inputs,
+            &mut after,
+            &mut failed,
+            true,
+            &mut fw,
+            VM,
+            0
+        ));
+        assert!(after.is_empty());
+        assert!(fw.untaken());
+        assert!(!failed);
+        /* With no command left to carry it, the input is a host wait. */
+        let mut fw2 = FwWaits::new();
+        let mut host = KVec::new();
+        ok!(settle_inputs(
+            &mut inputs,
+            &mut host,
+            &mut failed,
+            false,
+            &mut fw2,
+            VM,
+            0
+        ));
+        assert_eq!((host.len(), inputs.len()), (1, 0));
+        /* A producer cancelled before its publication fails the consumer. */
+        let dropped = ok!(shim::OutFence::new()).defer();
+        shim::out_keep(&dropped, VM);
+        let mut waits = KVec::new();
+        assert!(ok!(publication_waits(&dropped, VM, &mut waits)));
+        shim::out_resolve(&dropped, &[], Some(ECANCELED));
+        let mut gate = None;
+        assert!(next_wait(&mut gate, &mut waits, &mut failed).is_none());
+        assert!(failed);
+        slot.abort_all(ECANCELED);
+    }
+
     /// SKSM: with every WorkNode of the VM held, a KICK keeps the command for the backlog worker
     /// instead of waiting, as stock's publication waits for a free work state, holding nothing
     /// (g17/runtime.rs:4280-4292). It waits on the holder nearest done while that is pending,

@@ -158,6 +158,11 @@ extern "C" {
         count: u32,
         error: c_int,
     ) -> *mut bindings::dma_fence;
+    fn aurora_shim_out_keep(fence: *mut bindings::dma_fence, vm: u32);
+    fn aurora_shim_out_published(
+        fence: *mut bindings::dma_fence,
+        vm: u32,
+    ) -> *mut bindings::dma_fence;
     fn aurora_shim_backlog_alloc(
         fn_cb: unsafe extern "C" fn(*mut c_void),
         ctx: *mut c_void,
@@ -1067,6 +1072,28 @@ pub(crate) fn out_resolve(
             error,
         )
     }
+}
+
+/// `fence`, from [`OutFence::defer`], is its KICK's while the KICK is kept in a backlog of VM `vm`:
+/// it gets a published fence, which signals once it is resolved ([`out_resolve`]), with the
+/// error it is resolved with ([`out_published`]). Before `fence` reaches any syncobj.
+pub(crate) fn out_keep(fence: &kernel::dma_fence::Fence, vm: u32) {
+    // SAFETY: `fence` came from `OutFence::defer` and is not resolved yet; once per fence.
+    unsafe { aurora_shim_out_keep(kernel::dma_fence::RawDmaFence::raw(fence), vm) }
+}
+
+/// The published fence of `fence` while it is an output fence of VM `vm` kept in a backlog and
+/// not resolved yet ([`out_keep`]): what a kick waits for before it waits for `fence`'s commands
+/// in firmware, as stock's publication waits for a source's ready fence
+/// (g17/runtime/backend.rs:395-410).
+pub(crate) fn out_published(
+    fence: &kernel::dma_fence::Fence,
+    vm: u32,
+) -> Option<kernel::dma_fence::Fence> {
+    // SAFETY: `fence` holds a reference.
+    let p = unsafe { aurora_shim_out_published(kernel::dma_fence::RawDmaFence::raw(fence), vm) };
+    // SAFETY: a non-null return carries a reference, which moves into the `Fence`.
+    (!p.is_null()).then(|| unsafe { kernel::dma_fence::Fence::from_raw(p) })
 }
 
 /// The context and sequence number of `fence`, which never change.
