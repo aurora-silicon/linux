@@ -6,7 +6,7 @@
 //!   - SKSM HAL300 (27.0/27.2/27.3: M5 Pro/Max/Ultra)
 
 use crate::abi::{
-    self, fill_words, put_u16, put_u32, put_u64, AbiProfile, FwChanEntry, FwDevctlRec,
+    self, fill_words, put_u16, put_u32, put_u64, AbiProfile, FwAbiId, FwChanEntry, FwDevctlRec,
     FwEventRecord, FwRegmapEntry, FwRingState, FwRoot, FwUatLevel, SksmWorkSlot,
 };
 use crate::chip::{
@@ -603,9 +603,133 @@ static M5_STATUS_CONFIG_WORDS: &[(usize, u32)] = &[
     (0x624, 0x0000_0020), (0x628, 0x0000_04b0), (0x638, 0x0000_044c),
 ];
 
+/// Whether an M5 HAL300 firmware profile uses the 27.2+ (26B123) InitData layout
+/// (larger power policy 0x126b0 -> 0x12728 and status config 0x780 -> 0x790).
+#[inline]
+pub(crate) const fn m5_uses_27_2_layout(abi: FwAbiId) -> bool {
+    matches!(abi, FwAbiId::V27_2 | FwAbiId::V27_3)
+}
+
+/// Shared-bundle offset shift for objects packed after the power policy on M5
+/// (0x126b0 -> 0x12728, +0x80 at 0x40 alignment).
+#[inline]
+pub(crate) const fn m5_shared_post_policy_delta(abi: FwAbiId) -> usize {
+    if m5_uses_27_2_layout(abi) {
+        0x80
+    } else {
+        0
+    }
+}
+
+/// Private-cluster offset shift for objects packed after status_config on M5
+/// (0x780 -> 0x790, +0x40 at 0x40 alignment).
+#[inline]
+pub(crate) const fn m5_priv_post_status_cfg_delta(abi: FwAbiId) -> usize {
+    if m5_uses_27_2_layout(abi) {
+        0x40
+    } else {
+        0
+    }
+}
+
+/// Primary StatusA offset inside `priv_cluster` for M5 HAL300.
+#[inline]
+pub(crate) const fn m5_pri_status_a_off(abi: FwAbiId) -> usize {
+    0x00f200 + m5_priv_post_status_cfg_delta(abi)
+}
+
+/// Submission-history ring offsets inside M5 `status_config`
+/// `(period_and_count, generation, slots)`.
+#[inline]
+pub(crate) const fn m5_submission_history_offs(abi: FwAbiId) -> (usize, usize, usize) {
+    if m5_uses_27_2_layout(abi) {
+        (0x74c, 0x75c, 0x760)
+    } else {
+        (0x73c, 0x74c, 0x750)
+    }
+}
+
+/// In-place ascending-delta band relocation (matches stock `g17/fw/m5/initdata.rs`).
+/// Moves bands highest-first so sources never overlap unmoved targets, then zeroes
+/// all gaps not covered by any relocated band.
+fn relocate_in_place(buf: &mut [u8], bands: &[(usize, usize, usize)]) {
+    for &(start, end, delta) in bands.iter().rev() {
+        buf.copy_within(start..end, start + delta);
+    }
+    let mut prev_end = 0usize;
+    for &(start, end, delta) in bands {
+        let dst = start + delta;
+        buf[prev_end..dst].fill(0);
+        prev_end = dst + (end - start);
+    }
+    buf[prev_end..].fill(0);
+}
+
+/* M5 27.2 (26B123) power-policy bands (0x126b0 -> 0x12728; stock `M5_26B123_POLICY_BANDS`). */
+const M5_27_2_POLICY_SIZE: usize = 0x12728;
+const M5_27_2_POLICY_BANDS: &[(usize, usize, usize)] = &[
+    (0x0000, 0x4910, 0x00),
+    (0x4910, 0x491c, 0x10),
+    (0x491c, 0x49b8, 0x14),
+    (0x49b8, 0x4a98, 0x18),
+    (0x4a98, 0x12668, 0x30),
+    (0x12668, 0x126b0, 0x78),
+];
+const M5_27_2_POLICY_WORDS: &[(usize, u32)] = &[(0x492c, 5000), (0x4a14, 1600)];
+
+/* M5 27.2 (26B123) status-config bands (0x780 -> 0x790; stock `M5_26B123_STATUS_CONFIG_BANDS`). */
+const M5_27_2_STATUS_CONFIG_SIZE: usize = 0x790;
+const M5_27_2_STATUS_CONFIG_BANDS: &[(usize, usize, usize)] = &[
+    (0x000, 0x5dc, 0x00),
+    (0x5dc, 0x608, 0x04),
+    (0x608, 0x638, 0x08),
+    (0x638, 0x664, 0x0c),
+    (0x664, 0x780, 0x10),
+];
+const M5_27_2_STATUS_CONFIG_WORDS: &[(usize, u32)] =
+    &[(0x5dc, 0), (0x60c, 5000), (0x640, 0), (0x670, 0)];
+
+/* M5 27.3 (26C5035r) HW-data band insert at 0x2720 (forced-idle timeout, 5000 ms). */
+const M5_HW_DATA_SIZE: usize = 0x2850;
+const M5_27_3_HW_DATA_BANDS: &[(usize, usize, usize)] =
+    &[(0x0000, 0x2720, 0x00), (0x2720, 0x284c, 0x04)];
+const M5_27_3_HW_FORCED_IDLE_TIMEOUT_OFF: usize = 0x2720;
+const M5_27_3_HW_FORCED_IDLE_TIMEOUT_MS: u32 = 5000;
+
+/// Compile-time check that `bands` is contiguous from 0, has non-decreasing deltas,
+/// and expands cleanly to `final_size`.
+const fn bands_valid(bands: &[(usize, usize, usize)], final_size: usize) -> bool {
+    if bands.is_empty() {
+        return false;
+    }
+    let mut prev_end = 0usize;
+    let mut prev_delta = 0usize;
+    let mut i = 0usize;
+    while i < bands.len() {
+        let (start, end, delta) = bands[i];
+        if start != prev_end || end < start || delta < prev_delta {
+            return false;
+        }
+        prev_end = end;
+        prev_delta = delta;
+        i += 1;
+    }
+    prev_end + prev_delta == final_size
+}
+
+const _: () = {
+    assert!(bands_valid(M5_27_2_POLICY_BANDS, M5_27_2_POLICY_SIZE));
+    assert!(bands_valid(
+        M5_27_2_STATUS_CONFIG_BANDS,
+        M5_27_2_STATUS_CONFIG_SIZE
+    ));
+    assert!(bands_valid(M5_27_3_HW_DATA_BANDS, M5_HW_DATA_SIZE));
+};
+
 #[allow(clippy::too_many_arguments)]
 fn populate_m5_hwdata(
     spec: &ChipSpec,
+    abi_id: FwAbiId,
     topo: &Topology,
     opp: &OppTable,
     hw: &mut [u8],
@@ -820,11 +944,25 @@ fn populate_m5_hwdata(
     }
     put_u64(hw, 0x27cc + 8, qos_va);
     put_u64(hw, 0x27dc, kick_shared_va);
+    if abi_id == FwAbiId::V27_3 && hw.len() >= M5_HW_DATA_SIZE {
+        relocate_in_place(&mut hw[..M5_HW_DATA_SIZE], M5_27_3_HW_DATA_BANDS);
+        put_u32(
+            hw,
+            M5_27_3_HW_FORCED_IDLE_TIMEOUT_OFF,
+            M5_27_3_HW_FORCED_IDLE_TIMEOUT_MS,
+        );
+    }
 
-    /* Policy core block (@ bundle + 0x5380, size 0x126b0 on 26A428) */
+    /* Policy core block (@ bundle + 0x5380; size 0x126b0 on 27.0, 0x12728 on 27.2+) */
     let pol = 0x5380usize;
-    if hw.len() >= pol + 0x126b0 {
-        let p = &mut hw[pol..pol + 0x126b0];
+    let pol_27_2 = m5_uses_27_2_layout(abi_id);
+    let pol_size = if pol_27_2 {
+        M5_27_2_POLICY_SIZE
+    } else {
+        0x126b0
+    };
+    if hw.len() >= pol + pol_size {
+        let p = &mut hw[pol..pol + pol_size];
         let max_pct = n_states * 100;
         let max_pwr: u32 = if spec.max_power_budget != 0 {
             spec.max_power_budget
@@ -973,6 +1111,12 @@ fn populate_m5_hwdata(
         }
         put_u64(p, 0x8254, policy_state_va);
         put_u64(p, 0x11a1c, aon_ptd_va);
+        if pol_27_2 {
+            relocate_in_place(p, M5_27_2_POLICY_BANDS);
+            for &(off, val) in M5_27_2_POLICY_WORDS {
+                put_u32(p, off, val);
+            }
+        }
     }
 
     /* RegionC M5 26A428 policy */
@@ -1094,17 +1238,49 @@ pub(crate) fn populate_sksm_bundle(
     out: &mut InitData,
 ) {
     let is_m5 = spec.is_m5_family();
+    let abi_id = out.profile.abi_id;
+    let m5_27_2 = is_m5 && m5_uses_27_2_layout(abi_id);
+    let sh_delta = if is_m5 {
+        m5_shared_post_policy_delta(abi_id)
+    } else {
+        0
+    };
+    let pr_delta = if is_m5 {
+        m5_priv_post_status_cfg_delta(abi_id)
+    } else {
+        0
+    };
     let bva = out.bundle.gpu_va;
     let pva = out.priv_cluster.gpu_va;
-    let pri_mc_off: usize = if is_m5 { 0x2a380 } else { 0x1e5c0 };
-    let sec_mc_off: usize = if is_m5 { 0x2e840 } else { 0x22a80 };
-    let rep_off: usize = if is_m5 { 0x182c0 } else { 0x0c500 };
+    let pri_mc_off: usize = if is_m5 { 0x2a380 + sh_delta } else { 0x1e5c0 };
+    let sec_mc_off: usize = if is_m5 { 0x2e840 + sh_delta } else { 0x22a80 };
+    let rep_off: usize = if is_m5 { 0x182c0 + sh_delta } else { 0x0c500 };
     let policy_off: usize = if is_m5 { 0x05380 } else { 0x05240 };
-    let pri_status_a_off: usize = if is_m5 { 0x00f200 } else { 0x00ee40 };
-    let sec_status_a_off: usize = if is_m5 { 0x0c34c0 } else { 0x0c3100 };
-    let sec_ctrl_off: usize = if is_m5 { 0x177780 } else { 0x1770c0 + 0x300 };
-    let sec_cfg_off: usize = if is_m5 { 0x1777c0 } else { 0x1770c0 + 0x340 };
-    let sec_aux_status_off: usize = if is_m5 { 0x177880 } else { 0x1770c0 + 0x3c0 };
+    let pri_status_a_off: usize = if is_m5 {
+        m5_pri_status_a_off(abi_id)
+    } else {
+        0x00ee40
+    };
+    let sec_status_a_off: usize = if is_m5 {
+        0x0c34c0 + pr_delta
+    } else {
+        0x0c3100
+    };
+    let sec_ctrl_off: usize = if is_m5 {
+        0x177780 + pr_delta
+    } else {
+        0x1770c0 + 0x300
+    };
+    let sec_cfg_off: usize = if is_m5 {
+        0x1777c0 + pr_delta
+    } else {
+        0x1770c0 + 0x340
+    };
+    let sec_aux_status_off: usize = if is_m5 {
+        0x177880 + pr_delta
+    } else {
+        0x1770c0 + 0x3c0
+    };
     let pwr_state_off: usize = if is_m5 { 0x00ea80 } else { 0x00e780 };
 
     const M5_WORK_OFFS: [usize; 12] = [
@@ -1208,6 +1384,7 @@ pub(crate) fn populate_sksm_bundle(
         }
         populate_m5_hwdata(
             spec,
+            abi_id,
             topo,
             opp,
             bundle,
@@ -1243,21 +1420,17 @@ pub(crate) fn populate_sksm_bundle(
 
     for ch in 0..12 {
         let st_va = pva + GRID_OFFS[ch] as u64;
+        let ring_off = work_offs[ch] + sh_delta;
         put_ch(
             bundle,
             pri_mc_off,
             ch,
-            [
-                st_va,
-                st_va + 0x10,
-                st_va + 0x20,
-                bva + work_offs[ch] as u64,
-            ],
+            [st_va, st_va + 0x10, st_va + 0x20, bva + ring_off as u64],
         );
         // SAFETY: offsets are inside `priv_cluster` and `bundle` allocations.
         unsafe {
             out.work_states[ch] = out.priv_cluster.cpu.add(GRID_OFFS[ch]).cast();
-            out.work_rings[ch] = out.bundle.cpu.add(work_offs[ch]).cast();
+            out.work_rings[ch] = out.bundle.cpu.add(ring_off).cast();
         }
     }
     put_ch(
@@ -1287,7 +1460,8 @@ pub(crate) fn populate_sksm_bundle(
     put_ch(bundle, pri_mc_off, 15, [psa + 0x2d2c0, 0, 0, 0]);
 
     for (i, &v) in views.iter().enumerate() {
-        put_u64(bundle, pri_mc_off + 0x254 + i * 8, bva + v);
+        let off = if i >= 3 { v + sh_delta as u64 } else { v };
+        put_u64(bundle, pri_mc_off + 0x254 + i * 8, bva + off);
     }
     put_u64(
         bundle,
@@ -1362,6 +1536,7 @@ pub(crate) fn populate_sksm_bundle(
     if is_m5 {
         let status_b_va = pva + 0x340;
         let cfg_rel = pwr_state_off - 0x340; /* 0xe740 */
+        let link_off = if m5_27_2 { 0x784 } else { 0x774 };
         put_u64(priv_buf, 0x340 + 0x4ac0, out.fwctl.gpu_va);
         put_u64(priv_buf, 0x340 + 0x4ac8, out.fwctl.gpu_va + 0x40);
         put_u32(priv_buf, 0x340 + 0xe714, 1);
@@ -1369,13 +1544,20 @@ pub(crate) fn populate_sksm_bundle(
         put_u64(
             priv_buf,
             0x340 + 0xe720,
-            status_b_va + (cfg_rel + 0x774) as u64,
+            status_b_va + (cfg_rel + link_off) as u64,
         );
         for &(off, val) in M5_STATUS_CONFIG_WORDS {
             put_u32(priv_buf, pwr_state_off + off, val);
         }
         put_u32(priv_buf, pwr_state_off + 0x774, 1);
         put_u64(priv_buf, pwr_state_off + 0x778, status_b_va + 0xe71c);
+        if m5_27_2 && priv_buf.len() >= pwr_state_off + M5_27_2_STATUS_CONFIG_SIZE {
+            let sc = &mut priv_buf[pwr_state_off..pwr_state_off + M5_27_2_STATUS_CONFIG_SIZE];
+            relocate_in_place(sc, M5_27_2_STATUS_CONFIG_BANDS);
+            for &(off, val) in M5_27_2_STATUS_CONFIG_WORDS {
+                put_u32(sc, off, val);
+            }
+        }
         if sec_cfg_off + 0x80 <= priv_buf.len() {
             fill_words(&mut priv_buf[sec_cfg_off..sec_cfg_off + 0x80], G17P_SEC_CFG);
             put_u32(priv_buf, sec_cfg_off + 0x10, 2);
