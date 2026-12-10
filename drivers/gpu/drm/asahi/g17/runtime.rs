@@ -3954,7 +3954,7 @@ impl Backend {
                 let (unused, reserve) = firmware.queues.stock(self.owner, reserve, pages, ring, kit);
                 (unused, reserve, firmware.queues.reserves.iter().any(|reserve| reserve.owner == self.owner))
             }
-            _ => (compute::Vacated::spares(pages, ring, kit), reserve, closed),
+            _ => (compute::Vacated::spares(pages, ring, kit), reserve, false),
         };
         let lost = state.is_none();
         drop(state);
@@ -3962,7 +3962,11 @@ impl Backend {
         if lost {
             return Err(ENODEV);
         }
-        if !current && !closed {
+        // Its commands would be cancelled at publication too (`admission_open`).
+        if closed {
+            return Err(ECANCELED);
+        }
+        if !current {
             return Err(EAGAIN);
         }
         // Every logical queue has room for a reserve; without one, the command must not be queued.

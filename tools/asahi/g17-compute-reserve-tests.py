@@ -30,7 +30,7 @@ owner's spares, and what a queue gives back returns to its owner:
   exactly once.
 
 --mutation allocating-bind / allocating-graph / publication-allocates /
-claim-after-provision / provision-in-enqueue / m5-reset-allocates / reset-fail-silent / free-returned / bind-other-owner / kit-needs-qid /
+claim-after-provision / provision-in-enqueue / m5-reset-allocates / reset-fail-silent / closed-provision-ok / free-returned / bind-other-owner / kit-needs-qid /
 keep-idle / return-before-unmap / submit-no-reclaim / reclaim-unbounded inject a fault and
 must be caught.
 """
@@ -103,6 +103,9 @@ def sources(mutation):
     elif mutation == 'reset-fail-silent':
         files['queue/compute/reserve.rs'] = files['queue/compute/reserve.rs'].replace(
             '(!kernel::warn_on!(pages.reset().is_err())).then_some(pages)', 'pages.reset().is_ok().then_some(pages)', 1)
+    elif mutation == 'closed-provision-ok':
+        files['runtime.rs'] = files['runtime.rs'].replace(
+            '        if closed {\n            return Err(ECANCELED);\n        }\n', '', 1)
     elif mutation == 'free-returned':
         files['runtime.rs'] = files['runtime.rs'].replace(
             '                keep_backing(&self.reserves, &mut vacated);\n', '', 1)
@@ -186,6 +189,10 @@ def structure(files):
         'charged backing from a closed owner cannot be rebound to a different client':
             'self.backing_owner == Some(owner)' in item(files['queue/compute.rs'], 'pub(crate) fn backing_free_for('),
         'SUBMIT provisions before validation returns': 'self.provision_compute(required)' in item(backend, '    fn ensure_compute('),
+        # A closed queue's commands are cancelled at publication (admission_open): its SUBMIT says so.
+        'a queue closed while provisioning fails its SUBMIT with ECANCELED': ordered(
+            provision, 'let closed = self.closed.load(Ordering::Acquire);', '_ => (compute::Vacated::spares(pages, ring, kit), reserve, false),',
+            'if closed {\n            return Err(ECANCELED);\n        }', 'Ok(())'),
         'SUBMIT charges pages and ring to the client, the kit is device memory': ordered(
             provision, 'let charged = super::object::Allocator { dev: &dev, uat: &uat, client };',
             'let device = super::object::Allocator { dev: &dev, uat: &uat, client: None };',
@@ -615,7 +622,7 @@ def check(files):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--mutation', choices=['allocating-bind', 'allocating-graph', 'publication-allocates',
-                                               'claim-after-provision', 'provision-in-enqueue', 'm5-reset-allocates', 'reset-fail-silent', 'free-returned', 'bind-other-owner',
+                                               'claim-after-provision', 'provision-in-enqueue', 'm5-reset-allocates', 'reset-fail-silent', 'closed-provision-ok', 'free-returned', 'bind-other-owner',
                                                'kit-needs-qid', 'keep-idle', 'return-before-unmap',
                                                'submit-no-reclaim', 'reclaim-unbounded', 'kit-kept-bound',
                                                'kit-dropped-for-sibling', 'kit-freed-without-queue'])
