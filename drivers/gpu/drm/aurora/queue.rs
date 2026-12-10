@@ -5068,6 +5068,10 @@ struct Retained {
     /// command takes its place once it retired (`RETAINED`).
     stamp: u64,
     cmd: DecodedCmd,
+    /// The other engine's newest command it waits for in firmware, if any: a replay of it
+    /// waits for that one, and is cancelled once it failed (stock `check_replay_dependencies`
+    /// and `check_firmware_producers`, g17/job.rs:243-250, 289-296).
+    producer: Option<Fence>,
 }
 
 /// Commands a G17P queue keeps (`Retained`), per engine: as many as its slot has in flight at
@@ -5152,7 +5156,7 @@ unsafe impl Send for QueueInner {}
 impl QueueInner {
     /// Keep `cmd`, published on `engine` (`RETAINED_COMPUTE` or `RETAINED_RENDER`) with
     /// `stamp`, until it retires (`Retained`).
-    fn retain(&mut self, engine: usize, stamp: u64, cmd: &DecodedCmd) {
+    fn retain(&mut self, engine: usize, stamp: u64, cmd: &DecodedCmd, producer: Option<Fence>) {
         let Some(n) = RETAINED.get(engine) else {
             return;
         };
@@ -5164,6 +5168,7 @@ impl QueueInner {
             *r = Some(Retained {
                 stamp,
                 cmd: cmd.clone(),
+                producer,
             });
         }
     }
@@ -5290,11 +5295,16 @@ struct Deferred {
     /// A replay (`Queue::settle_restart`): for each command, what a G17P restart dropped
     /// unexecuted, published again under its own fence. Empty for a kept KICK.
     replay: KVec<Replayed>,
+    /// When the replay's commands left their slots (`fence::now_ns`), for its bound
+    /// (`REPLAY_STALL_NS`); 0 for a kept KICK.
+    parked_at: u64,
 }
 
-/// A command of a replay (`Deferred::replay`): what its slot gave back (`StampSlot::take_set`).
+/// A command of a replay (`Deferred::replay`): what its slot gave back (`StampSlot::take_set`),
+/// and the command it waits for in firmware, from its first publication (`Retained`).
 struct Replayed {
     parked: Parked,
+    producer: Option<Fence>,
 }
 
 impl Deferred {
@@ -5350,6 +5360,11 @@ const ABANDON_GRACE_NS: u64 = 2_000_000;
 /// long before the watchdog's first look (`SKSM_POLL_MS`). Stock waits as long for the proof a
 /// compute replay needs (`CONSUMER_WAIT_NS`, g17/runtime/compute_replay.rs:9-10).
 const KEPT_COMPUTE_NS: u64 = 300_000_000;
+
+/// How long a replay may take to publish: past that its commands not yet published fail with
+/// ENODATA, which stays out of the VM status (stock `background_stalled` and
+/// `fail_stalled_replay`, g17/timeout.rs:31-35, g17/queue/render.rs:3343-3358).
+const REPLAY_STALL_NS: u64 = 10_000_000_000;
 
 /// What a pass over the backlog left (`Queue::kick_core`).
 enum Next {
@@ -6431,6 +6446,25 @@ impl Queue {
                     self.finish_deferred_in(&g, first, Some(ECANCELED));
                     return Ok(Next::Done);
                 }
+                /* A replay of a queue its owner closed is cancelled, and one not published
+                 * within its bound fails with ENODATA, without poisoning its VM (stock
+                 * `replay_render_front`, g17/runtime/render/replay.rs:167-199). A failed
+                 * VM fails it with EIO below, as any of its work. */
+                if !first.replay.is_empty() {
+                    let stalled =
+                        fence::now_ns().saturating_sub(first.parked_at) >= REPLAY_STALL_NS;
+                    let error = if g.destroyed || g.worker.is_none() {
+                        Some(ECANCELED)
+                    } else if stalled {
+                        Some(ENODATA)
+                    } else {
+                        None
+                    };
+                    if let Some(e) = error {
+                        self.finish_deferred_in(&g, first, Some(e));
+                        return Ok(Next::Done);
+                    }
+                }
                 head = Some(first);
                 g.cons_bytes
             }
@@ -6586,6 +6620,23 @@ impl Queue {
                     .as_ref()
                     .and_then(|h| h.replay.get(h.next))
                     .map(|r| (r.parked.fence.clone(), r.parked.replays));
+                /* It waits for the command it waited for in firmware at its first publication
+                 * to end: the head goes back to the backlog kept behind it (`Deferred::gate`).
+                 * Once that one failed, it is cancelled with the rest (stock
+                 * `check_replay_dependencies`, `fail_replay` with PRODUCER_FAILED). */
+                if let Some(p) = head
+                    .as_ref()
+                    .and_then(|h| h.replay.get(h.next))
+                    .and_then(|r| r.producer.as_ref())
+                {
+                    if !shim::fence_is_signaled(p.raw()) {
+                        blocked = Some((ci, tmp_cons, Some(p.clone())));
+                        return Err(EAGAIN);
+                    }
+                    if shim::fence_error(p.raw()) < 0 {
+                        return Err(ECANCELED);
+                    }
+                }
                 /* Prepared again from the start if a GPU recovery runs before the kick gate. */
                 let fence = 'retry: loop {
                     let prep_rgen = self.fw.reset_generation();
@@ -7647,6 +7698,13 @@ impl Queue {
                                     }
                                 }
                             }
+                            /* G17P: the render it waits for in firmware, its pair's newest. */
+                            let producer = comp_prior_render
+                                .first()
+                                .copied()
+                                .flatten()
+                                .filter(|_| !self.spec.is_m5_family())
+                                .and_then(|_| self.render_stamp_slot.latest_pending());
                             let sc: &mut SksmComputeGraph = g.comp_graph(comp_ch)?;
                             let wn_turn = match (wn.take(), wn_share.take()) {
                                 (Some(claim), _) => WnTurn::Own(claim),
@@ -8020,7 +8078,7 @@ impl Queue {
                             }
                             g.last_comp_kick[comp_ch] = Some((comp_qid, kick_ts));
                             if !is_m5 {
-                                g.retain(RETAINED_COMPUTE, stamp_val, cmd);
+                                g.retain(RETAINED_COMPUTE, stamp_val, cmd, producer);
                             }
                             g.comp_seq += 1;
                             g.comp_order[comp_ch] = g.comp_seq;
@@ -8490,6 +8548,14 @@ impl Queue {
                                 prior_comp_kicks[ch + 1] = g.last_comp_kick[ch + 1];
                             }
                         }
+                        /* G17P: the compute command it waits for in firmware, its channel's
+                         * newest. */
+                        let producer = (!self.spec.is_m5_family()
+                            && (cmd.render.ta_prior_compute != 0
+                                || cmd.render.frag_prior_compute != 0))
+                            .then_some(prior_comp_kicks.first().copied().flatten())
+                            .flatten()
+                            .and_then(|_| self.stamp_slot.latest_pending());
                         /* The newest FS kick of the queue's other render pair, while it has
                          * renders in flight. */
                         let other_pair = 1 - rend_pair;
@@ -9288,7 +9354,7 @@ impl Queue {
                         let fs_qid_rec = sr.fs_qid;
                         g.last_fs_kick[rend_pair] = Some((fs_qid_rec, kick_ts));
                         if !is_m5 {
-                            g.retain(RETAINED_RENDER, stamp_val, cmd);
+                            g.retain(RETAINED_RENDER, stamp_val, cmd, producer);
                         }
                         g.render_live_seq = g.render_live_seq.wrapping_add(1);
                         let seq = g.render_live_seq;
@@ -9662,6 +9728,7 @@ impl Queue {
             next: 0,
             out: Some(fence.clone()),
             replay: KVec::new(),
+            parked_at: 0,
         };
         if g.backlog.push_within_capacity(kept).is_err() {
             return Err(ENOMEM);
@@ -9937,7 +10004,12 @@ impl Queue {
         let mut cmds: KVec<DecodedCmd> = KVec::new();
         let mut replay: KVec<Replayed> = KVec::new();
         let mut parked: [KVec<Parked>; 2] = [KVec::new(), KVec::new()];
+        /* A set whose oldest command was published again as often as it may be fails, its
+         * successors, which use its output, with it (stock `replay_abandoned`,
+         * g17/queue/render.rs:3137-3150). */
+        let exhausted = set().next().is_some_and(|(_, m)| m.group.exhausted);
         let ready = decision == ReplayDecision::Replay
+            && !exhausted
             && set().all(|(i, m)| g.retained(engine(i), m.stamp).is_some())
             && cmds.reserve(members.len(), GFP_KERNEL).is_ok()
             && replay.reserve(members.len(), GFP_KERNEL).is_ok()
@@ -9951,8 +10023,13 @@ impl Queue {
             for slot in slots {
                 slot.abort_all(ENODATA);
             }
+            let what = if exhausted {
+                "were published again too often and fail"
+            } else {
+                "cannot all run again in order and fail"
+            };
             self.fw
-                .note_restart_replay(self.qid, self.vm.asid(), members.len(), false);
+                .note_restart_replay(self.qid, self.vm.asid(), members.len(), what);
             return None;
         }
         for (slot, out) in slots.iter().zip(parked.iter_mut()) {
@@ -9981,12 +10058,16 @@ impl Queue {
                 p.fence.signal();
                 continue;
             };
+            let producer = r.producer.clone();
             if cmds.push_within_capacity(r.cmd.clone()).is_err() {
                 p.fence.set_error(ENODATA);
                 p.fence.signal();
                 continue;
             }
-            if let Err(back) = replay.push_within_capacity(Replayed { parked: p }) {
+            if let Err(back) = replay.push_within_capacity(Replayed {
+                parked: p,
+                producer,
+            }) {
                 cmds.pop();
                 back.0.parked.fence.set_error(ENODATA);
                 back.0.parked.fence.signal();
@@ -10001,6 +10082,7 @@ impl Queue {
             next: 0,
             out: None,
             replay,
+            parked_at: now,
         };
         if let Err(InsertError::IndexOutOfBounds(d) | InsertError::OutOfCapacity(d)) =
             g.backlog.insert_within_capacity(0, d)
@@ -10009,7 +10091,7 @@ impl Queue {
         }
         drop(g);
         self.fw
-            .note_restart_replay(self.qid, self.vm.asid(), n, true);
+            .note_restart_replay(self.qid, self.vm.asid(), n, "are published again");
         None
     }
 

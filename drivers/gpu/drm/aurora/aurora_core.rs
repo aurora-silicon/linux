@@ -4070,30 +4070,39 @@ mod tests {
             ..G::default()
         };
         /* Renders: run to their end, never touched, or started and dropped. */
-        assert_eq!(group(R::Render([100, 200]), true, true, false), ran);
-        assert_eq!(group(R::Render([0, 0]), true, true, false), abandoned);
+        assert_eq!(group(R::Render([100, 200]), true, true, false, 0), ran);
+        assert_eq!(group(R::Render([0, 0]), true, true, false, 0), abandoned);
         assert_eq!(
-            group(R::Render([7_093_672_330, 0]), true, true, false),
+            group(R::Render([7_093_672_330, 0]), true, true, false, 0),
             lost
         );
         /* Not kept by the restart: published after it, it is never run again. */
-        assert_eq!(group(R::Render([0, 0]), true, false, false), lost);
+        assert_eq!(group(R::Render([0, 0]), true, false, false, 0), lost);
         /* Not retired yet, or failed. */
-        assert_eq!(group(R::Render([0, 0]), false, true, false), live);
+        assert_eq!(group(R::Render([0, 0]), false, true, false, 0), live);
         assert_eq!(
-            group(R::Render([0, 0]), true, true, true),
+            group(R::Render([0, 0]), true, true, true, 0),
             G {
                 innocent: false,
                 ..G::default()
             }
         );
         /* Compute: words that start and end together, or a tick apart, never ran. */
-        assert_eq!(group(R::Compute([10, 20]), true, true, false), ran);
-        assert_eq!(group(R::Compute([5, 5]), true, true, false), abandoned);
-        assert_eq!(group(R::Compute([0, 0]), true, true, false), abandoned);
-        assert_eq!(group(R::Compute([5, 6]), true, true, false), abandoned);
-        assert_eq!(group(R::Compute([10, 0]), true, true, false), lost);
-        assert_eq!(group(R::None, true, true, false), lost);
+        assert_eq!(group(R::Compute([10, 20]), true, true, false, 0), ran);
+        assert_eq!(group(R::Compute([5, 5]), true, true, false, 0), abandoned);
+        assert_eq!(group(R::Compute([0, 0]), true, true, false, 0), abandoned);
+        assert_eq!(group(R::Compute([5, 6]), true, true, false, 0), abandoned);
+        assert_eq!(group(R::Compute([10, 0]), true, true, false, 0), lost);
+        assert_eq!(group(R::None, true, true, false, 0), lost);
+        /* Published again as often as it may be: replaying the set fails it instead. */
+        assert_eq!(
+            group(R::Render([0, 0]), true, true, false, fence::MAX_REPLAYS),
+            G {
+                exhausted: true,
+                ..abandoned
+            }
+        );
+        assert!(!group(R::Render([0, 0]), true, true, false, fence::MAX_REPLAYS - 1).exhausted);
     }
 
     /// Work a G17P restart kept and firmware then retired unexecuted is held for its queue's
@@ -4160,6 +4169,23 @@ mod tests {
         assert_eq!(slot.retire_hardirq(s3, 1), 1);
         assert!(signalled(&f1));
         assert_eq!(error(&f1), 0);
+        /* Dropped again after its last allowed republication: exhausted, so its set fails. */
+        let (fx, sx) = ok!(push(unrun.as_ptr()));
+        assert_eq!(slot.mark_g17p_restart(false), (0, 1));
+        assert_eq!(slot.retire_hardirq(sx, 1), 0);
+        let mut taken: KVec<Parked> = KVec::new();
+        ok!(taken.reserve(fence::STAMP_RING_SIZE, GFP_KERNEL));
+        slot.take_set(&mut taken);
+        let px = ok!(taken.first());
+        let mut prep = slot.prepare_replay(&px.fence, false, fence::MAX_REPLAYS);
+        let (again, sy) = ok!(slot.push_full(&mut prep, None, FwTimes::G17pRender(unrun.as_ptr())));
+        assert_eq!(again.raw(), fx.raw());
+        assert_eq!(slot.mark_g17p_restart(false), (0, 1));
+        assert_eq!(slot.retire_hardirq(sy, 1), 0);
+        assert_eq!(set(&mut members), ReplayDecision::Replay);
+        assert!(ok!(members.first()).group.exhausted);
+        slot.abort_all(ENODATA);
+        assert_eq!(error(&fx), ENODATA.to_errno());
         /* A replay push undone leaves the fence to its queue, which ends it. */
         let p2 = ok!(parked.get(1));
         let mut prep = slot.prepare_replay(&p2.fence, false, p2.replays + 1);

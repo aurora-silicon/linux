@@ -555,6 +555,10 @@ pub(crate) enum RestartRecord {
     None,
 }
 
+/// How often a command firmware dropped unexecuted is published again (stock `MAX_REPLAYS`,
+/// g17/completion.rs:452-453): a set whose oldest command reached it fails with ENODATA.
+pub(crate) const MAX_REPLAYS: u8 = 3;
+
 /// Ticks a G17P compute record of a command a restart cancelled spans at most: stock reads one
 /// that ends no later as unexecuted (`CANCELLED_TICKS` and `unexecuted`,
 /// g17/queue/compute/retirement.rs:150-162).
@@ -562,7 +566,8 @@ const CANCELLED_TICKS: u64 = 1;
 
 /// A pending G17P command as `decide_replay` takes it, after a restart: its `record`, whether
 /// its stamp covers it (firmware retired it), whether the restart kept it to run after it
-/// (`StampEntry::unstarted_at_restart`) and whether it failed. A render ran when both its tiler
+/// (`StampEntry::unstarted_at_restart`), whether it failed, and how often it was published
+/// again (`MAX_REPLAYS`). A render ran when both its tiler
 /// start and fragment end are written (stock `Snapshot::executed`, g17/queue/render/
 /// retirement.rs:122-124); a compute command did not when its words start and end together
 /// (stock `retirement::unexecuted`). Only one the restart kept, with nothing of it written since,
@@ -573,9 +578,11 @@ pub(crate) fn restart_group(
     covered: bool,
     kept: bool,
     failed: bool,
+    replays: u8,
 ) -> ReplayGroup {
     let mut group = ReplayGroup {
         innocent: !failed,
+        exhausted: replays >= MAX_REPLAYS,
         ..ReplayGroup::default()
     };
     if failed || !covered {
@@ -1211,7 +1218,7 @@ impl StampSlot {
             let member = SetMember {
                 published: e.published,
                 stamp: e.stamp_value,
-                group: restart_group(record, covered, kept, e.failed.is_some()),
+                group: restart_group(record, covered, kept, e.failed.is_some(), e.replays),
                 kept_compute: kept
                     && !covered
                     && e.failed.is_none()
@@ -1480,6 +1487,7 @@ impl StampSlot {
                         true,
                         true,
                         false,
+                        0,
                     ) {
                         ReplayGroup {
                             abandoned: true, ..

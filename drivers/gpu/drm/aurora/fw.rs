@@ -6499,31 +6499,22 @@ impl Firmware {
     }
 
     /// G17P: what queue `qid` (of ASID `asid`) did with `n` commands a restart dropped
-    /// unexecuted (`Queue::settle_restart`): `replayed`, or failed with ENODATA.
-    pub(crate) fn note_restart_replay(&self, qid: u32, asid: u32, n: usize, replayed: bool) {
+    /// unexecuted (`Queue::settle_restart`), `what` saying it.
+    pub(crate) fn note_restart_replay(&self, qid: u32, asid: u32, n: usize, what: &str) {
         if self.raw_dev.is_null() {
             return;
         }
         // SAFETY: `raw_dev` is live for `Firmware` lifetime.
         let dev: &kernel::device::Device =
             unsafe { kernel::device::Device::from_raw(self.raw_dev) };
-        if replayed {
-            dev_warn!(
-                dev,
-                "G17P queue {} (asid {}): {} commands a GPU restart dropped unexecuted are published again\n",
-                qid,
-                asid,
-                n,
-            );
-        } else {
-            dev_warn!(
-                dev,
-                "G17P queue {} (asid {}): a GPU restart dropped commands that cannot run again in order; {} fail\n",
-                qid,
-                asid,
-                n,
-            );
-        }
+        dev_warn!(
+            dev,
+            "G17P queue {} (asid {}): {} commands a GPU restart dropped unexecuted {}\n",
+            qid,
+            asid,
+            n,
+            what,
+        );
     }
 
     pub(crate) fn log_kick_timeout(
