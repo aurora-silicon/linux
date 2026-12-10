@@ -484,6 +484,7 @@ impl Firmware {
     /// the flights are leaked.
     pub(crate) fn fail_flights(&mut self, error: Error, done: &mut Completions) {
         let flights = core::mem::take(&mut self.engine.flights);
+        self.engine.pmp_floor.report(false);
         for flight in flights.iter() {
             for job in Iterator::chain(core::iter::once(&flight.job), flight.group.iter()) {
                 push_completion(done, job, Err(error));

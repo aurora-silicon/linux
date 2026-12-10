@@ -2637,8 +2637,14 @@ static int dwc3_apple_pm_notify(struct notifier_block *nb, unsigned long action,
 	}
 	appledwc->sleep_phase = DWC3_APPLE_SLEEP_PREPARING;
 	appledwc->sleep_stay_stopped = stay_stopped;
-	/* A "freeze" is a suspend-to-idle with deep as the default too: the host stays. */
-	appledwc->sleep_deep = !pm_suspend_default_s2idle() && !pm_suspend_no_platform();
+	/*
+	 * A "freeze" is a suspend-to-idle with deep as the default too: the host stays. Unless
+	 * the port's router takes its CIO sleep for it, which powers the PHY down as a deep sleep
+	 * does: the host stops as for one (planned by the router's owner, whose notifier runs
+	 * ahead of this one).
+	 */
+	appledwc->sleep_deep = (!pm_suspend_default_s2idle() && !pm_suspend_no_platform()) ||
+			       apple_atcphy_cio_sleep_planned(appledwc->usb2_phy);
 	/*
 	 * A hibernation image is restored after a reboot, with the controller reset and set up
 	 * by the kernel that loaded the image, if at all: no host is kept across it. It is
@@ -3066,6 +3072,11 @@ static const struct dwc3_apple_hw dwc3_apple_t6030_hw = {
 	.sleep_cio_wait = true,
 };
 
+/* T8122: T6030's CIO wait, without its strict USB3 setup. */
+static const struct dwc3_apple_hw dwc3_apple_t8122_hw = {
+	.sleep_cio_wait = true,
+};
+
 static const struct dwc3_apple_hw dwc3_apple_t6040_hw = {
 	.usb3_pipe_reset = true,
 	/* A USB4 port's PHY says -ENOLINK until the Type-C controller has set CIO up again. */
@@ -3081,6 +3092,7 @@ static const struct of_device_id dwc3_apple_of_match[] = {
 	{ .compatible = "apple,t8132-dwc3", .data = &dwc3_apple_t8132_hw },
 	{ .compatible = "apple,t8140-dwc3", .data = &dwc3_apple_t8140_hw },
 	{ .compatible = "apple,t8142-dwc3", .data = &dwc3_apple_t8142_hw },
+	{ .compatible = "apple,t8122-dwc3", .data = &dwc3_apple_t8122_hw },
 	{ .compatible = "apple,t6030-dwc3", .data = &dwc3_apple_t6030_hw },
 	{ .compatible = "apple,t6040-dwc3", .data = &dwc3_apple_t6040_hw },
 	{ .compatible = "apple,t6050-dwc3", .data = &dwc3_apple_t6050_hw },

@@ -1021,6 +1021,11 @@ struct apple_atcphy {
 	/* T8132: the board wires this port for DisplayPort alt mode */
 	bool t8132_dp_alt;
 	struct atcphy_cio_sleep cio_sleep;
+	/*
+	 * Its router's owner takes the CIO sleep for the suspend-to-idle being entered, as for
+	 * a deep sleep: see apple_atcphy_cio_sleep_plan().
+	 */
+	bool cio_sleep_planned;
 	struct {
 		void __iomem *regs;
 		struct resource *resource;
@@ -10263,15 +10268,45 @@ static struct apple_atcphy *atcphy_from_cio_phy(struct phy *phy)
 	return atcphy->hw->gen == ATCPHY_GENERATION_T8132 ? atcphy : NULL;
 }
 
+/*
+ * Set by the router's owner at PM_SUSPEND_PREPARE, ahead of the USB controller's notifier, and
+ * cleared at PM_POST_SUSPEND: the suspend-to-idle being entered takes the router's CIO sleep, as
+ * a deep sleep does, so the PHY is powered down for it. The controller asks at the same event
+ * (apple_atcphy_cio_sleep_planned()) and stops its host first, as for a deep sleep: the CIO
+ * sleep refuses to power the PHY off under a running host.
+ */
+void apple_atcphy_cio_sleep_plan(struct phy *phy, bool planned)
+{
+	struct apple_atcphy *atcphy = atcphy_from_cio_phy(phy);
+
+	if (!atcphy)
+		return;
+	guard(mutex)(&atcphy->lock);
+	WRITE_ONCE(atcphy->cio_sleep_planned, planned);
+}
+EXPORT_SYMBOL_GPL(apple_atcphy_cio_sleep_plan);
+
+/* Takes no lock: the controller asks under its own spinlock, later in the same notifier chain. */
+bool apple_atcphy_cio_sleep_planned(struct phy *usb2_phy)
+{
+	struct apple_atcphy *atcphy = atcphy_from_usb2_phy(usb2_phy);
+
+	return atcphy && READ_ONCE(atcphy->cio_sleep_planned);
+}
+EXPORT_SYMBOL_GPL(apple_atcphy_cio_sleep_planned);
+
 int apple_atcphy_cio_prepare(struct phy *phy)
 {
 	struct apple_atcphy *atcphy = atcphy_from_cio_phy(phy);
 	struct atcphy_cio_sleep *s;
 
 	/* The same test as its host's, so the two never disagree about a sleep. */
-	if (!atcphy || pm_suspend_target_state != PM_SUSPEND_MEM)
+	if (!atcphy)
 		return -EOPNOTSUPP;
 	guard(mutex)(&atcphy->lock);
+	if (pm_suspend_target_state != PM_SUSPEND_MEM &&
+	    (pm_suspend_target_state != PM_SUSPEND_TO_IDLE || !atcphy->cio_sleep_planned))
+		return -EOPNOTSUPP;
 	s = &atcphy->cio_sleep;
 	if (s->prepared || !atcphy->t8132_common_owned || !atcphy->cio_tunables ||
 	    atcphy->t8132_failed || atcphy->mode_dirty || atcphy->pipe_pending ||

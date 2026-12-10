@@ -150,8 +150,9 @@ static void ane_t6030_platform_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, p->peer_doorbell_value, 0x1U);
 	KUNIT_EXPECT_EQ(test, p->peer_spill_dsid, 0xeU);
 	KUNIT_EXPECT_TRUE(test, p->sleep_cold);
-	KUNIT_ASSERT_EQ(test, p->h16_profile_count, 1U);
-	KUNIT_EXPECT_STREQ(test, p->h16_profiles[0].identity, "H15 T6030 27.2 26B123 J516s");
+	KUNIT_ASSERT_EQ(test, p->h16_profile_count, 2U);
+	KUNIT_EXPECT_PTR_EQ(test, p->h16_profiles[0].preload, &ane_h16_preload_26b123_t6030);
+	KUNIT_EXPECT_STREQ(test, p->h16_profiles[1].identity, "H15 T6030 27.2 26B123 J516s");
 	KUNIT_EXPECT_TRUE(test, p->require_cold_boot);
 	KUNIT_EXPECT_TRUE(test, ane_fw_preload_ranges_valid(p, phys,
 							    p->preload_size,

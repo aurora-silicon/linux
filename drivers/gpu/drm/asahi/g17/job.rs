@@ -129,6 +129,8 @@ pub(crate) struct Packet {
     pub(crate) order: Order,
     pub(crate) completion: Arc<Completion>,
     pub(crate) footprint: Option<Arc<super::hazard::Footprint>>,
+    /// A render command's hold on its context's armed render pool.
+    _render_claim: Option<super::freelist::RenderClaim>,
     /// Number of render passes in the submit ioctl that created this packet.
     pub(crate) batch_renders: u16,
     inputs: KVVec<Fence>,
@@ -175,6 +177,7 @@ impl Packet {
         inputs: KVVec<Fence>,
         shared_inputs: Option<super::sync_input::CommandInputs>,
         producers: Option<Producers>,
+        render_claim: Option<super::freelist::RenderClaim>,
         charge: super::queue::budget::Charge,
     ) -> Result<Arc<Self>> {
         if command.is_none() {
@@ -191,6 +194,7 @@ impl Packet {
             order,
             completion,
             footprint,
+            _render_claim: render_claim,
             batch_renders,
             inputs,
             shared_inputs,
@@ -466,6 +470,12 @@ pub(crate) trait Backend: Send + Sync {
     /// Validate compute sizing without reserving a physical channel. Queued
     /// commands may wait on a host signal submitted after this ioctl returns.
     fn ensure_compute(&self, command: &super::command::Validated) -> Result;
+    /// Re-arm a vacated render pool in the client's SUBMIT ioctl before any command is queued,
+    /// so cgroup/capacity refusals fail SUBMIT rather than publication. The returned claim keeps
+    /// the pool armed until each render command holds its own ([`Self::claim_render`]).
+    fn provision_render(&self) -> Result<Option<super::freelist::RenderClaim>> { Ok(None) }
+    /// Per-command hold on the context's armed render pool ([`Self::provision_render`]).
+    fn claim_render(&self) -> Option<super::freelist::RenderClaim> { None }
     fn render_scs_blocks(&self, pages: [u16; 2]) -> Result<usize> {
         if pages != [0; 2] { return Err(EINVAL); }
         Ok(super::fw::freelist::RENDER_BLOCKS)
