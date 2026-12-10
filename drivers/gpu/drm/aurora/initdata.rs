@@ -680,6 +680,28 @@ const M5_27_2_POLICY_BANDS: &[(usize, usize, usize)] = &[
     (0x12668, 0x126b0, 0x78),
 ];
 const M5_27_2_POLICY_WORDS: &[(usize, u32)] = &[(0x492c, 5000), (0x4a14, 1600)];
+/* The G17D's (M5 Ultra) own 27.2 words: 2500 at 0x4920 and 800 at 0x4928 (26A428 0x4910 and
+ * 0x4918), 1100 at 0x492c, 0 at 0x49e4 (26A428 0x49cc) and 1600 at 0x4a14 (stock
+ * `M5_26B123_POLICY_CONTROLLER_WORDS_G17D`, g17/fw/m5/initdata.rs:3404-3414). */
+const M5_27_2_POLICY_WORDS_G17D: &[(usize, u32)] = &[
+    (0x4920, 2500),
+    (0x4928, 800),
+    (0x492c, 1100),
+    (0x49e4, 0),
+    (0x4a14, 1600),
+];
+
+/// The 27.2 policy words a board takes: the G17D core type's own (HW data core type 0x1a), else
+/// the common ones (stock `M5PolicyMap::controller_words_for`, `controller_words_by_core`,
+/// g17/fw/m5/initdata.rs:3447-3470).
+pub(crate) fn m5_27_2_policy_words(board: &crate::chip::M5Board) -> &'static [(usize, u32)] {
+    const M5_CORE_TYPE_G17D: u32 = 0x1a;
+    if board.core_revision.0 == M5_CORE_TYPE_G17D {
+        M5_27_2_POLICY_WORDS_G17D
+    } else {
+        M5_27_2_POLICY_WORDS
+    }
+}
 
 /* M5 27.2 (26B123) status-config bands (0x780 -> 0x790; stock `M5_26B123_STATUS_CONFIG_BANDS`). */
 const M5_27_2_STATUS_CONFIG_SIZE: usize = 0x790;
@@ -1127,7 +1149,7 @@ fn populate_m5_hwdata(
         put_u64(p, 0x11a1c, aon_ptd_va);
         if pol_27_2 {
             relocate_in_place(p, M5_27_2_POLICY_BANDS);
-            for &(off, val) in M5_27_2_POLICY_WORDS {
+            for &(off, val) in m5_27_2_policy_words(board) {
                 put_u32(p, off, val);
             }
         }

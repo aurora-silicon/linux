@@ -5313,4 +5313,21 @@ mod tests {
         assert_eq!(rd32(&b3, 0x2846), 1);
         assert_eq!(rd32(&b3, 0x284a), 1);
     }
+
+    #[test]
+    fn test_m5_27_2_g17d_policy_words() {
+        /* The G17D core type takes its own 27.2 policy words, every other M5 board the common
+         * ones (stock `M5PolicyMap::controller_words_for`). */
+        let common: &[(usize, u32)] = &[(0x492c, 5000), (0x4a14, 1600)];
+        let g17d: &[(usize, u32)] = &[
+            (0x4920, 2500),
+            (0x4928, 800),
+            (0x492c, 1100),
+            (0x49e4, 0),
+            (0x4a14, 1600),
+        ];
+        assert_eq!(initdata::m5_27_2_policy_words(&chip::M5_J775D), g17d);
+        assert_eq!(initdata::m5_27_2_policy_words(&chip::M5_J714), common);
+        assert_eq!(initdata::m5_27_2_policy_words(&chip::M5_J716C), common);
+    }
 }
