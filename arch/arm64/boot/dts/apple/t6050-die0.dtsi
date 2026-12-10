@@ -952,6 +952,8 @@
 		label = "atc2_usb";
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
+		/* Its USB controller and DARTs stay live through system sleep. */
+		apple,sleep-wakeup-path;
 		power-domains = <&ps_atc2_common>, <&ps_atc2_usb_aon>;
 		status = "disabled";
 	};

@@ -1539,6 +1539,8 @@
 				label = "atc0-usb";
 				#power-domain-cells = <0x00>;
 				#reset-cells = <0x00>;
+				/* Its USB controller and DARTs stay live through system sleep. */
+				apple,sleep-wakeup-path;
 				power-domains = <&ps_atc0_common
 					&ps_atc0_usb_aon>;
 				status = "okay";
@@ -1574,6 +1576,8 @@
 				label = "atc1_usb";
 				#power-domain-cells = <0x00>;
 				#reset-cells = <0x00>;
+				/* Its USB controller and DARTs stay live through system sleep. */
+				apple,sleep-wakeup-path;
 				power-domains = <&ps_atc1_common
 					&ps_atc1_usb_aon>;
 				status = "okay";
@@ -1621,6 +1625,8 @@
 				label = "atc2_usb";
 				#power-domain-cells = <0x00>;
 				#reset-cells = <0x00>;
+				/* Its USB controller and DARTs stay live through system sleep. */
+				apple,sleep-wakeup-path;
 				power-domains = <&ps_atc2_common
 					&ps_atc2_usb_aon>;
 				status = "okay";
