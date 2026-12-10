@@ -7533,7 +7533,10 @@ impl Firmware {
         let is_g15_abi = self.spec.is_classic_g15();
         let event_id = 15 + qid;
         let work_gva = 0x70_0010_0000 + u64::from(qid) * (CL_WORK_TOTAL_BYTES as u64);
-        let fw_scratch = self.alloc_fw_obj_nosync(CL_PIPE_SCRATCH_BYTES, true)?;
+        /* The pipe's stamps, threshold, queue state, ring, notifiers and queue info are
+         * write-combined, as stock g16 maps a pipe's graph (g16/graph.rs:163-176, 254-260); its work
+         * images stay write-back and cleaned per store, as stock's (g16/slots.rs:55-80). */
+        let fw_scratch = self.alloc_fw_obj_wc_nosync(CL_PIPE_SCRATCH_BYTES, true)?;
         let work_obj = self.alloc_fw_obj_with_lower_nosync(CL_WORK_TOTAL_BYTES, work_gva)?;
         self.sync_and_tlbi_fw();
 
@@ -7648,7 +7651,9 @@ impl Firmware {
             } else {
                 (0x58 + 2 * (pair_id - 8), 0x59 + 2 * (pair_id - 8))
             };
-            let rgraph = self.alloc_fw_obj_nosync(CL_R_GRAPH_BYTES, true)?;
+            /* Write-combined, as stock g16 maps a render pair's graph (g16/graph.rs:351-382); the
+             * pass work images stay write-back and cleaned per store (g16/slots.rs:484-521). */
+            let rgraph = self.alloc_fw_obj_wc_nosync(CL_R_GRAPH_BYTES, true)?;
             let rwork_gva = 0x70_0200_0000 + u64::from(pair_id) * (CL_R_WORK_TOTAL_BYTES as u64);
             let rwork = self.alloc_fw_obj_with_lower_nosync(CL_R_WORK_TOTAL_BYTES, rwork_gva)?;
             self.sync_and_tlbi_fw();
