@@ -192,6 +192,14 @@ struct macsmc_hwmon {
 	int die_passive_mc;
 	int die_hot_mc;
 	bool die_limits_valid;
+	/*
+	 * The device tree die zone's latest reading, and the reading its
+	 * previous trend was taken from (die_lock).
+	 */
+	int die_sample;
+	bool die_sample_valid;
+	int die_trend_ref;
+	bool die_trend_ref_valid;
 	/* CPU clusters (policy->cpu) whose higher states these zones own */
 	struct delayed_work cpu_owner_work;
 	cpumask_t cpu_owned;
@@ -2019,6 +2027,87 @@ static const struct thermal_zone_device_ops macsmc_hwmon_die_ops = {
 	.get_temp = macsmc_hwmon_die_get_temp,
 };
 
+/*
+ * The SMC refreshes the die keys about once a second, and each refresh moves
+ * the hottest key by a few tenths of a degree either way. One cooling state
+ * moves the die by several degrees, a second or two after it is set. Compared
+ * reading to reading, step_wise added and removed states at random around the
+ * trip; judged against the trip alone, it kept stepping until the die swung
+ * far past the trip both ways, and released every state at once whenever a
+ * swing reached the trip less its hysteresis. So judge each new reading
+ * against the trip, and step only while it still moves the wrong way:
+ *
+ *  - more than MACSMC_DIE_TREND_URGENT_MC above the trip the trend is raising
+ *    whatever the direction, and step_wise adds one state per poll;
+ *  - more than MACSMC_DIE_TREND_ABOVE_MC above the trip and still rising, it
+ *    is raising, and step_wise adds one state;
+ *  - more than MACSMC_DIE_TREND_BELOW_MC below the trip and still falling, it
+ *    is dropping, and step_wise removes one state, or releases the instances
+ *    once the zone is under the trip less its hysteresis;
+ *  - otherwise, including a poll without a new reading, it is stable and the
+ *    cooling states hold.
+ *
+ * The reading is the one the core took for this update: the zone lock spans
+ * the core's get_temp and the governor's get_trend calls, and only get_trend
+ * moves the reference, so reads of the zone from user space do not change the
+ * trend.
+ */
+#define MACSMC_DIE_TREND_URGENT_MC	5000
+#define MACSMC_DIE_TREND_ABOVE_MC	1000
+#define MACSMC_DIE_TREND_BELOW_MC	3000
+
+static enum thermal_trend macsmc_hwmon_die_trend_rule(int temp, int ref, bool ref_valid,
+						      int trip)
+{
+	s64 t = temp, r = ref;
+
+	if (t > (s64)trip + MACSMC_DIE_TREND_URGENT_MC)
+		return THERMAL_TREND_RAISING;
+	if (!ref_valid || t == r)
+		return THERMAL_TREND_STABLE;
+	if (t > (s64)trip + MACSMC_DIE_TREND_ABOVE_MC)
+		return t > r ? THERMAL_TREND_RAISING : THERMAL_TREND_STABLE;
+	if (t < (s64)trip - MACSMC_DIE_TREND_BELOW_MC)
+		return t < r ? THERMAL_TREND_DROPPING : THERMAL_TREND_STABLE;
+	return THERMAL_TREND_STABLE;
+}
+
+static int macsmc_hwmon_die_of_get_temp(struct thermal_zone_device *tz, int *temp)
+{
+	struct macsmc_hwmon *hwmon = thermal_zone_device_priv(tz);
+	int ret;
+
+	ret = macsmc_hwmon_die_hottest(hwmon, temp);
+
+	guard(mutex)(&hwmon->die_lock);
+	hwmon->die_sample_valid = !ret;
+	if (!ret)
+		hwmon->die_sample = *temp;
+	return ret;
+}
+
+static int macsmc_hwmon_die_get_trend(struct thermal_zone_device *tz,
+				      const struct thermal_trip *trip,
+				      enum thermal_trend *trend)
+{
+	struct macsmc_hwmon *hwmon = thermal_zone_device_priv(tz);
+
+	guard(mutex)(&hwmon->die_lock);
+	if (!hwmon->die_sample_valid)
+		return -ENODATA;
+
+	*trend = macsmc_hwmon_die_trend_rule(hwmon->die_sample, hwmon->die_trend_ref,
+					     hwmon->die_trend_ref_valid, trip->temperature);
+	hwmon->die_trend_ref = hwmon->die_sample;
+	hwmon->die_trend_ref_valid = true;
+	return 0;
+}
+
+static const struct thermal_zone_device_ops macsmc_hwmon_die_of_ops = {
+	.get_temp = macsmc_hwmon_die_of_get_temp,
+	.get_trend = macsmc_hwmon_die_get_trend,
+};
+
 static void macsmc_hwmon_die_unregister(void *data)
 {
 	thermal_zone_device_unregister(data);
@@ -2062,7 +2151,7 @@ static int macsmc_hwmon_die_register(struct macsmc_hwmon *hwmon)
 		/* A cpufreq cooling device can expose states without a power model. */
 		tz = devm_thermal_of_zone_register_with_governor(hwmon->dev,
 								 MACSMC_SOC_DIE_SENSOR_ID, hwmon,
-								 &macsmc_hwmon_die_ops,
+								 &macsmc_hwmon_die_of_ops,
 								 "step_wise");
 		if (!IS_ERR(tz))
 			dev_info(hwmon->dev, "SoC die zone %s (device tree): hottest of%s (%u of %u keys)\n",
