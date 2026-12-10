@@ -1109,6 +1109,7 @@ static void dcp_ext_idle_failed_suspend(struct kunit *test)
 				0);
 
 		v27_dcp->dev = v27_dev;
+		v27_dcp->hw.external_processor = true;
 		mutex_init(&v27_dcp->ext_idle_lock);
 		INIT_DELAYED_WORK(&v27_dcp->ext_idle_wq, dcp_ext_idle_off_work);
 		v27_dcp->ext_idle_initialized = true;
