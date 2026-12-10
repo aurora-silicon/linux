@@ -942,7 +942,10 @@ mod queue_behind_scope {
     __SCS_COMPUTE_CONFLICT__
     __COMPUTE_UMA_CONFLICT__
     __CROSS_VM_RENDER_CONFLICT__
+    thread_local!(static VM_COMPUTE_PIPES: core::cell::Cell<usize> =
+        const { core::cell::Cell::new(sizes::MAX_VM_COMPUTE_PIPES) });
     impl QueueBehindHost {
+        fn vm_compute_pipes(&self) -> usize { VM_COMPUTE_PIPES.with(|p| p.get()) }
         __RENDER_PAIR_FOR__
         __RENDER_HANDOFF_PAIR__
         __NEEDS_ENGINE_DRAIN__
@@ -2047,6 +2050,14 @@ mod queue_behind_scope {
         assert_eq!(host.choose_compute_pipe(&q1, &vm1, no_w, u64::MAX, false, false), Some(0));
         assert_eq!(host.choose_compute_pipe(&q1, &vm1, no_w, u64::MAX, false, true), Some(1));
         assert_eq!(host.choose_compute_pipe(&q2, &vm1, no_w, u64::MAX, false, false), Some(1));
+        // With one compute pipe per VM (G15S, linux#5416) VM1's heavy compute and second queue
+        // stay on its active pipe 0, while VM2 still leases its own pipe beside it.
+        VM_COMPUTE_PIPES.with(|p| p.set(1));
+        assert_eq!(host.choose_compute_pipe(&q1, &vm1, no_w, u64::MAX, false, true), Some(0));
+        assert_eq!(host.choose_compute_pipe(&q2, &vm1, no_w, u64::MAX, false, false), Some(0));
+        assert!(host.has_compute_pipe_for_vm(&vm1, u64::MAX, false));
+        assert_eq!(host.choose_compute_pipe(&q2, &vm2, no_w, u64::MAX, false, false), Some(1));
+        VM_COMPUTE_PIPES.with(|p| p.set(sizes::MAX_VM_COMPUTE_PIPES));
         // Cross-VM compute leases its own disjoint pipe (never shares VM1's active pipe 0).
         assert_eq!(host.choose_compute_pipe(&q2, &vm2, no_w, u64::MAX, false, false), Some(1));
         // Base-only VM2 (only units 0..2, cannot use secondary pipes) waits when pipe 0 is busy by VM1.

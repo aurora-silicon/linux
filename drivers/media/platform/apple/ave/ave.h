@@ -246,6 +246,13 @@ enum ave_opcode {
  */
 #define AVE_FW_TEXT_CRC_T8152_26B123 0x90325b61
 /*
+ * The M6 (T8152) build of macOS 27.2 (26B7124) for the 14-inch MacBook Pro
+ * (J804) and J833ct; 27.2.1 (26B7131) ships it unchanged. Same AppleAVE2FW
+ * 9013.55.1 code, sizes and per-boot word as 26B123: only the image UUID and
+ * build strings differ, so the CRC does.
+ */
+#define AVE_FW_TEXT_CRC_T8152_26B7124 0x535c446a
+/*
  * The M2 Ultra (T6022) build of AppleAVE2FW 6070.11.1, macOS 13.5, with the
  * DATA link cell at TEXT 0x423c zeroed.
  */

@@ -3508,13 +3508,11 @@ static int add_dcp_components(struct device *dev,
 #endif
 
 				/*
-				 * The ATC phy driver is not part of the component
-				 * collection for the Apple display-subsystem so
-				 * ignore it here.
+				 * PHY providers (such as ATC PHYs) are not part of the
+				 * component collection for the Apple display-subsystem, so
+				 * ignore them here.
 				 */
-				if (of_device_is_compatible(port, "apple,t8103-atcphy") ||
-				    of_device_is_compatible(port, "apple,t8122-atcphy") ||
-				    of_device_is_compatible(port, "apple,t8142-atcphy")) {
+				if (of_property_present(port, "#phy-cells")) {
 					of_node_put(port);
 					continue;
 				}
@@ -3870,7 +3868,8 @@ static int __init appledrm_register(void)
 	int ret;
 	if (drm_firmware_drivers_only()) {
 		apple_j613_display_fail();
-		return -ENODEV;
+		/* The ISP still needs the indicator API with no DCP bound. */
+		return 0;
 	}
 
 	/* A refused experimental profile keeps the boot framebuffer available. */
@@ -3926,6 +3925,9 @@ unregister_audio:
 
 static void __exit appledrm_unregister(void)
 {
+	if (drm_firmware_drivers_only())
+		return;
+
 	apple_j613_display_fail();
 #if IS_ENABLED(CONFIG_DRM_APPLE_AUDIO)
 	dcp_audio_unregister();

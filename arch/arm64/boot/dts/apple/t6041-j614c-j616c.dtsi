@@ -1022,11 +1022,15 @@
 		 * 90 C), and they shut down at 118 C after three samples. Each
 		 * zone reads one of the GPU's hotter sensors; which cluster each
 		 * sits on is not known, and under load they read within 1 C.
+		 * sustainable-power matches cpu-die-thermal's 48 W CPU budget,
+		 * as in t6040-gpu-thermal.dtsi, because these zones throttle
+		 * the three CPU clusters.
 		 */
 		gpu0-thermal {
 			polling-delay-passive = <1000>;
 			polling-delay = <5000>;
 			critical-samples = <3>;
+			sustainable-power = <48000>;
 			thermal-sensors = <&smc_hwmon 23>;	/* Tg05 */
 
 			trips {
@@ -1087,6 +1091,7 @@
 			polling-delay-passive = <1000>;
 			polling-delay = <5000>;
 			critical-samples = <3>;
+			sustainable-power = <48000>;
 			thermal-sensors = <&smc_hwmon 39>;	/* Tg1V */
 
 			trips {
@@ -1147,6 +1152,7 @@
 			polling-delay-passive = <1000>;
 			polling-delay = <5000>;
 			critical-samples = <3>;
+			sustainable-power = <48000>;
 			thermal-sensors = <&smc_hwmon 46>;	/* Tg2Q */
 
 			trips {
@@ -1207,6 +1213,7 @@
 			polling-delay-passive = <1000>;
 			polling-delay = <5000>;
 			critical-samples = <3>;
+			sustainable-power = <48000>;
 			thermal-sensors = <&smc_hwmon 54>;	/* Tg3q */
 
 			trips {
@@ -1729,6 +1736,83 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1733 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_apcie_sys_gp>;
+	};
+
+	/* ADT /arm-io/apcie0-piodma. */
+	apcie0_piodma: dma@410030000 {
+		compatible = "apple,t6041-pcie-piodma", "apple,pcie-piodma";
+		reg = <0x4 0x10030000 0x0 0x4000>,
+		      <0x4 0x10034000 0x0 0x4000>,
+		      <0x4 0x10038000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1725 IRQ_TYPE_LEVEL_HIGH>;
+		iommus = <&pcie_dart 17>;
+		status = "okay";
+	};
+
+	/* ADT /arm-io/apcie1-piodma. */
+	apcie1_piodma: dma@411030000 {
+		compatible = "apple,t6041-pcie-piodma", "apple,pcie-piodma";
+		reg = <0x4 0x11030000 0x0 0x4000>,
+		      <0x4 0x11034000 0x0 0x4000>,
+		      <0x4 0x11038000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1734 IRQ_TYPE_LEVEL_HIGH>;
+		iommus = <&apcie1_dart 17>;
+		status = "okay";
+	};
+
+	/*
+	 * ADT /arm-io/spi4 with the panel timing controller (dp855, chip
+	 * select AP GPIO 34) and its three TMP103 panel sensors, the same tree
+	 * as the J616s. The downstream bus stays disabled as on the J616s,
+	 * where the controller refuses AP access to it.
+	 */
+	spi4: spi@429110000 {
+		compatible = "apple,t6041-spi", "apple,t8103-spi";
+		reg = <0x4 0x29110000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1571 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&clkref>;
+		power-domains = <&ps_spi4>;
+		cs-gpios = <&pinctrl 34 GPIO_ACTIVE_LOW>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		tcon: panel-controller@0 {
+			compatible = "parade,dp855";
+			reg = <0>;
+			spi-max-frequency = <1000000>;
+			spi-cs-setup-delay-ns = <20>;
+			spi-cs-hold-delay-ns = <20>;
+
+			i2c {
+				#address-cells = <1>;
+				#size-cells = <0>;
+				status = "disabled";
+
+				temperature-sensor@70 {
+					compatible = "ti,tmp103";
+					reg = <0x70>;
+					read-only;
+					status = "disabled";
+				};
+
+				temperature-sensor@71 {
+					compatible = "ti,tmp103";
+					reg = <0x71>;
+					read-only;
+					status = "disabled";
+				};
+
+				temperature-sensor@72 {
+					compatible = "ti,tmp103";
+					reg = <0x72>;
+					read-only;
+					status = "disabled";
+				};
+			};
+		};
 	};
 
 	pcie0: pcie@1cb0000000 {
@@ -2510,8 +2594,6 @@
 
 &aop_audio {
 	apple,machine-kind = "MacBook Pro";
-	apple,hpai-indicator = <&dcp>;
-	apple,lpai-indicator = <&dcp>;
 };
 
 &i2c1 {
@@ -2741,7 +2823,6 @@
 };
 
 &isp {
-	apple,camera-indicator = <&dcp>;
 	memory-region = <&isp_fw_text>, <&isp_fw_data>, <&isp_heap>;
 	memory-region-names = "text", "data", "heap";
 	apple,platform-id = <5>;
@@ -2999,3 +3080,7 @@
  */
 #include "t604x-usb4-typec.dtsi"
 #include "t6040-usb4-routers.dtsi"
+
+&ps_spi4 {
+	status = "okay";
+};

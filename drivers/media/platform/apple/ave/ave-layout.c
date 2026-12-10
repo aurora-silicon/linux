@@ -88,6 +88,7 @@ const struct ave_fw_layout ave_layout_9003_78_0 = {
 			.hevc_rc_270c = 0x270c,
 			.hevc_rc_9604 = 0x9604,
 			.hevc_rc_9608 = 0x9608,
+			.hevc_rc_960c = 0x960c,
 			.hevc_profile_a = 0x2938,
 			.hevc_compat_a = 0x293d,
 			.hevc_8bit_a = 0x2962,
@@ -187,6 +188,7 @@ const struct ave_fw_layout ave_layout_9003_78_0 = {
 			.hevc_rc_270c = 0x270c,
 			.hevc_rc_9604 = 0x9604,
 			.hevc_rc_9608 = 0x9608,
+			.hevc_rc_960c = 0x960c,
 			.hevc_profile_a = 0x2938,
 			.hevc_compat_a = 0x293d,
 			.hevc_8bit_a = 0x2962,
@@ -461,6 +463,7 @@ const struct ave_fw_layout ave_layout_9003_78_0 = {
 			.hevc_refs = 0x37c4, \
 			.hevc_rc_9604 = 0x9dec, \
 			.hevc_rc_9608 = 0x9df0, \
+			.hevc_rc_960c = 0x9df4, \
 			.hevc_profile_a = 0x3a38, \
 			.hevc_compat_a = 0x3a3d, \
 			.hevc_8bit_a = 0x3a62, \
@@ -1060,7 +1063,8 @@ const struct ave_fw_layout *ave_layout_for_crc(u32 crc)
 	    crc == AVE_FW_TEXT_CRC_T8112_26B123 ||
 	    crc == AVE_FW_TEXT_CRC_T8103_26B123 ||
 	    crc == AVE_FW_TEXT_CRC_T6000_26B123 ||
-	    crc == AVE_FW_TEXT_CRC_T8152_26B123)
+	    crc == AVE_FW_TEXT_CRC_T8152_26B123 ||
+	    crc == AVE_FW_TEXT_CRC_T8152_26B7124)
 		return &ave_layout_26b123;
 	/*
 	 * The M5's macOS 27.2 build (9013.55.1), between 26A428 and the 27.3

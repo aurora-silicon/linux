@@ -722,12 +722,12 @@ static const struct avd_variant avd_t8132_variant = {
 			AVD_CAPABILITY_VP9 |
 			AVD_CAPABILITY_AV1,
 	/*
-	 * The node places the SRAM at code + 0x14000, as on T6040/T6041, so the
-	 * queued transport needs the tier 2 image; tier 1 still decodes over
-	 * the legacy transport.
+	 * T8132 requires the tier 1 firmware image whose tunables match its
+	 * internal AVD SRAM size (tier 2 allocates larger T6040/T6041 AV1
+	 * buffers that overrun T8132 SRAM and fault AFISOCNI2). Current
+	 * avd-fw-v5-t1.bin builds also match the 0x1094000 SRAM aperture.
 	 */
-	.fw_name = "apple/avd-fw-v5-t2.bin",
-	.fw_name_fallback = "apple/avd-fw-v5-t1.bin",
+	.fw_name = "apple/avd-fw-v5-t1.bin",
 	.revision = 4,
 	.vp_slot_offset = 0xc,
 	.submit_offset = 0x40,

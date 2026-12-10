@@ -150,8 +150,9 @@ static void ane_t6030_platform_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, p->peer_doorbell_value, 0x1U);
 	KUNIT_EXPECT_EQ(test, p->peer_spill_dsid, 0xeU);
 	KUNIT_EXPECT_TRUE(test, p->sleep_cold);
-	KUNIT_ASSERT_EQ(test, p->h16_profile_count, 1U);
-	KUNIT_EXPECT_STREQ(test, p->h16_profiles[0].identity, "H15 T6030 27.2 26B123 J516s");
+	KUNIT_ASSERT_EQ(test, p->h16_profile_count, 2U);
+	KUNIT_EXPECT_PTR_EQ(test, p->h16_profiles[0].preload, &ane_h16_preload_26b123_t6030);
+	KUNIT_EXPECT_STREQ(test, p->h16_profiles[1].identity, "H15 T6030 27.2 26B123 J516s");
 	KUNIT_EXPECT_TRUE(test, p->require_cold_boot);
 	KUNIT_EXPECT_TRUE(test, ane_fw_preload_ranges_valid(p, phys,
 							    p->preload_size,
@@ -398,7 +399,20 @@ static void ane_t8152_platform_test(struct kunit *test)
 							    p->preload_dva));
 	KUNIT_ASSERT_NOT_NULL(test, p->next_build);
 	KUNIT_EXPECT_NULL(test, p->next_build->next_build);
-	KUNIT_EXPECT_NOT_NULL(test, p->next_build->text_pin);
+	KUNIT_EXPECT_NOT_NULL(test, p->next_build->text_code_pin);
+	KUNIT_EXPECT_NULL(test, p->next_build->text_pin);
+	/* 26B7124 (J804, J833ct) shares 26B123's layout, with its own code pin */
+	KUNIT_ASSERT_NOT_NULL(test, p->next_build->text_code_pin_alt);
+	KUNIT_EXPECT_NE(test, memcmp(p->next_build->text_code_pin,
+				     p->next_build->text_code_pin_alt,
+				     SHA256_DIGEST_SIZE), 0);
+	KUNIT_EXPECT_NULL(test, p->text_code_pin_alt);
+	KUNIT_EXPECT_LT(test, (u64)p->next_build->text_env[0].offset +
+			p->next_build->text_env[0].size,
+			(u64)p->next_build->text_env[1].offset + 1);
+	KUNIT_EXPECT_LE(test, (u64)p->next_build->text_env[1].offset +
+			p->next_build->text_env[1].size,
+			p->next_build->preload_size[0]);
 	KUNIT_EXPECT_TRUE(test, ane_fw_preload_ranges_valid(p->next_build, phys,
 							    p->next_build->preload_size,
 							    p->next_build->preload_dva));

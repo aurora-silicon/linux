@@ -19,8 +19,15 @@ SoC's renumbering of another table) must also give each method the request
 and reply sizes of the base table's tag for it. The pushed payload sizes are
 dcp-push-sizes.py's check.
 
+--labels checks the driver backend labels of version_utils.h
+(DCP_FIRMWARE_V_<major>_<minor>...): dcp.c's power-off dispatch sends the
+label to a backend source, that source has a table in BINDINGS whose
+interface is in the facts, and the interface's release is the release the
+label names. A label passes only if every step holds. A label whose backend
+has no bound table (the DCPLink sessions) does not pass.
+
 Usage: tools/aurora-fwabi/dcp-fw-gen.py [--facts JSON] [--interface 27.2]
-       [--check FILE [--table dcp_methods_27_2] | --all]
+       [--check FILE [--table dcp_methods_27_2] | --all | --labels]
 """
 import argparse
 import json
@@ -108,6 +115,72 @@ def check(methods, source, table):
     print(f'{table}: all {len(used)} driver tags are methods of the firmware interface ({len(methods)} methods)')
 
 
+def poweroff_calls(dcp_c):
+    """Label -> the backend power-off calls of its case in dcp.c's _dcp_poweroff() switch."""
+    m = re.search(r'\nstatic void _dcp_poweroff\(.*?\n\tswitch \(dcp->fw_compat\) \{\n(.*?)\n\t\}\n', dcp_c, re.S)
+    assert m, 'dcp.c: no _dcp_poweroff() switch on fw_compat'
+    out = {}
+    for labels, body in re.findall(r'((?:\tcase \w+:\n)+)(.*?)\t\tbreak;\n', m[1], re.S):
+        calls = re.findall(r'\b(iomfb_(?:poweroff_\w+|\w+_poweroff))\(dcp\)', body)
+        for label in re.findall(r'case (\w+):', labels):
+            out[label] = calls
+    return out
+
+
+def backend_of(name, sources):
+    """Sources (name -> text) that define the power-off function NAME: directly, through the IOMFB template
+    (#define DCP_FW suffix gives iomfb_poweroff_<suffix>), or through a rename of the template's name."""
+    hits = set()
+    for src, text in sources.items():
+        fw = re.search(r'^#define DCP_FW (\w+)$', text, re.M)
+        renamed = re.findall(r'^#define (iomfb_\w+) (iomfb_\w+)$', text, re.M)
+        if re.search(rf'^void {name}\(struct apple_dcp \*dcp\)$', text, re.M):
+            hits.add(src)
+        elif fw and any(new == name and old == f'iomfb_poweroff_{fw[1]}' for old, new in renamed):
+            hits.add(src)
+        elif fw and name == f'iomfb_poweroff_{fw[1]}' and not any(old == name for old, _ in renamed):
+            hits.add(src)
+    return hits
+
+
+def labels(facts, dcp_c, version_utils, sources):
+    """(proven, refused): proven = [(label, source, table, interface)] for every backend label that passes the
+    --labels rule; refused = {label: reason}."""
+    names = re.findall(r'\b(DCP_FIRMWARE_V_\w+)\b\s*[,=]', version_utils)
+    assert names, 'version_utils.h: no DCP_FIRMWARE_V_ labels'
+    calls = poweroff_calls(dcp_c)
+    proven, refused = [], {}
+    for label in names:
+        rel = re.match(r'DCP_FIRMWARE_V_(\d+)_(\d+)(?:_|$)', label)
+        if not rel:
+            refused[label] = 'the label names no release'
+            continue
+        rel = f'{rel[1]}.{rel[2]}'
+        srcs = {s for c in calls.get(label, []) for s in backend_of(c, sources)}
+        if len(srcs) != 1:
+            refused[label] = f'power-off dispatch reaches {len(srcs)} backend sources'
+            continue
+        src = srcs.pop()
+        bound = [(t, i) for s, t, i in BINDINGS if s == src]
+        if not bound:
+            refused[label] = f'{src} has no method table in BINDINGS'
+            continue
+        match = [(t, i) for t, i in bound if i in facts['interfaces'] and re.match(r'\d+\.\d+', i)[0] == rel]
+        if not match:
+            refused[label] = f'no table of {src} speaks a {rel} interface in the facts'
+            continue
+        table, interface = match[0]
+        proven.append((label, src, table, interface))
+    return proven, refused
+
+
+def tree_labels(facts_path=None):
+    """labels() on the tree."""
+    facts = json.loads(Path(facts_path or DCP / 'dcp-fw-facts.json').read_text())
+    sources = {p.name: p.read_text() for p in sorted(DCP.glob('iomfb*.c'))}
+    return labels(facts, (DCP / 'dcp.c').read_text(), (DCP / 'version_utils.h').read_text(), sources)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--facts', default=str(DCP / 'dcp-fw-facts.json'))
@@ -115,7 +188,15 @@ def main():
     ap.add_argument('--check', metavar='FILE')
     ap.add_argument('--table', default='dcp_methods_27_2')
     ap.add_argument('--all', action='store_true', help='check every table in BINDINGS')
+    ap.add_argument('--labels', action='store_true', help='check the backend labels of version_utils.h')
     a = ap.parse_args()
+    if a.labels:
+        proven, refused = tree_labels(a.facts)
+        for label, src, table, interface in proven:
+            print(f'{label}: {src} {table} speaks interface {interface}')
+        for label, why in refused.items():
+            print(f'{label}: not bound ({why})')
+        return
     if a.all:
         for source, table, interface in BINDINGS:
             check(load(a.facts, interface), (DCP / source).read_text(), table)

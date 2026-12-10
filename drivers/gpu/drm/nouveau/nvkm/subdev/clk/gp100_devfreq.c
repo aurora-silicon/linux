@@ -173,6 +173,7 @@ gp100_devfreq_reset(struct gp100_devfreq *df)
 		  GP100_PMU_IDLE_COUNT_RESET);
 	nvkm_wr32(device, GP100_PMU_IDLE_INTR_STATUS, 1);
 
+	gp100_clk_take_busy_ns(df->clk);
 	df->busy_time = 0;
 	df->total_time = 0;
 	df->last_update = ktime_get();
@@ -182,11 +183,16 @@ static void
 gp100_devfreq_update_util(struct gp100_devfreq *df)
 {
 	struct nvkm_device *device = df->clk->subdev.device;
-	u64 busy_cycles, total_cycles;
-	u32 intr_status, norm;
+	u64 busy_cycles, total_cycles, fence_ns;
+	u32 intr_status, norm, fence_norm = 0;
 	ktime_t now = ktime_get();
 
 	df->total_time = ktime_us_delta(now, df->last_update);
+	fence_ns = gp100_clk_take_busy_ns(df->clk);
+	if (df->total_time > 0)
+		fence_norm = (u32)min_t(u64, GP100_PMU_BUSY_NORM_MAX,
+					div64_u64(fence_ns * GP100_PMU_BUSY_NORM_MAX,
+						  (u64)df->total_time * 1000U));
 
 	busy_cycles = nvkm_rd32(device,
 				GP100_PMU_IDLE_COUNT(GP100_PMU_IDLE_CNTR_BUSY)) &
@@ -210,6 +216,17 @@ gp100_devfreq_update_util(struct gp100_devfreq *df)
 		norm = (u32)div64_u64(busy_cycles * GP100_PMU_BUSY_NORM_MAX,
 				      total_cycles);
 	}
+
+	/*
+	 * The PMU counter only sees the graphics and copy engines. A client
+	 * that waits for each job (latency-bound) also waits on the front
+	 * end, host and completion path, which run slower at low clocks
+	 * without showing up there, so its engine load stays low at every
+	 * clock while its throughput still scales with the clock. Count the
+	 * time any waited-on fence is outstanding as busy as well, as the
+	 * panfrost/lima devfreq code does with jobs in flight.
+	 */
+	norm = max(norm, fence_norm);
 
 	df->busy_time = div_u64(df->total_time * norm, GP100_PMU_BUSY_NORM_MAX);
 	df->last_norm = norm;

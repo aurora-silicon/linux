@@ -502,8 +502,6 @@ static int dcp_v27_rtkit_cycle(struct apple_dcp *dcp, unsigned int pause_ms)
 static bool dcp_v27_sleep_selected(struct apple_dcp *dcp)
 {
 	return apple_sleep_v27_late() && dcp->v27_sleep_transport &&
-		(of_device_is_compatible(dcp->dev->of_node, "apple,t6050-dcp") ||
-		 of_device_is_compatible(dcp->dev->of_node, "apple,t6050-dcpext")) &&
 		dcp->hw.adopt_live_session && dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
 		dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_DEFAULT;
 }
@@ -514,8 +512,7 @@ static bool dcp_v27_sleep_active(struct apple_dcp *dcp)
 }
 static bool dcp_v27_external(struct apple_dcp *dcp)
 {
-	/* dcp->external is a T6030 policy flag; a T6050 DCPEXT is known by its compatible. */
-	return of_device_is_compatible(dcp->dev->of_node, "apple,t6050-dcpext");
+	return dcp->hw.external_processor;
 }
 static void dcp_v27_sleep_invalidate(struct apple_dcp *dcp)
 {

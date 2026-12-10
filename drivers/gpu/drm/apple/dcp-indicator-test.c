@@ -578,7 +578,7 @@ static void hq_mic_refused_without_a_display(struct kunit *test)
  */
 static void hq_mic_panel_off_policy(struct kunit *test)
 {
-	struct dcp_ind_presentation hq;
+	struct dcp_ind_presentation hq, mixed;
 	struct dcp_indicator ind = {};
 	unsigned int active = 0;
 
@@ -587,10 +587,12 @@ static void hq_mic_panel_off_policy(struct kunit *test)
 	hq = ind.request;
 	dcp_ind_present_done(&ind, hq);
 	KUNIT_ASSERT_TRUE(test, dcp_ind_capture_admit(&ind, hq, DCP_PRIVACY_HQ_MIC, &active));
+	KUNIT_EXPECT_TRUE(test, dcp_ind_capture_visible(&ind, active, DCP_PRIVACY_HQ_MIC));
 	dcp_ind_suspend(&ind);
 	KUNIT_EXPECT_EQ(test, active, DCP_PRIVACY_HQ_MIC);
 	KUNIT_EXPECT_EQ(test, ind.request.mask, DCP_PRIVACY_HQ_MIC);
 	KUNIT_EXPECT_TRUE(test, dcp_ind_wants_resume(&ind));
+	KUNIT_EXPECT_FALSE(test, dcp_ind_capture_visible(&ind, active, DCP_PRIVACY_HQ_MIC));
 
 	/* (b): the low-power microphone starts while the panel is still off. */
 	KUNIT_EXPECT_TRUE(test, dcp_ind_desktop_admits(true, true));
@@ -599,6 +601,17 @@ static void hq_mic_panel_off_policy(struct kunit *test)
 	dcp_ind_suspend(&ind);
 	KUNIT_EXPECT_EQ(test, ind.request.mask, DCP_PRIVACY_HQ_MIC | DCP_PRIVACY_RAW_MIC);
 	KUNIT_EXPECT_TRUE(test, dcp_ind_wants_resume(&ind));
+	KUNIT_EXPECT_FALSE(test, dcp_ind_capture_visible(&ind, active, DCP_PRIVACY_RAW_MIC));
+
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, active), 0);
+	mixed = ind.request;
+	dcp_ind_present_done(&ind, hq);
+	KUNIT_EXPECT_FALSE(test, dcp_ind_capture_visible(&ind, active, DCP_PRIVACY_HQ_MIC));
+	dcp_ind_present_done(&ind, mixed);
+	KUNIT_EXPECT_TRUE(test, dcp_ind_capture_visible(&ind, active, DCP_PRIVACY_HQ_MIC));
+	KUNIT_EXPECT_TRUE(test, dcp_ind_capture_visible(&ind, active, DCP_PRIVACY_RAW_MIC));
+	KUNIT_EXPECT_FALSE(test, dcp_ind_capture_visible(&ind, active, DCP_PRIVACY_CAMERA));
+	KUNIT_EXPECT_FALSE(test, dcp_ind_capture_visible(&ind, 0, DCP_PRIVACY_HQ_MIC));
 
 	/* (c), and a lit internal panel never skips its own confirmation. */
 	KUNIT_EXPECT_FALSE(test, dcp_ind_desktop_admits(true, false));

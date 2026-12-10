@@ -10,6 +10,11 @@ check reads the tags: dropping a method a driver table calls, or renumbering
 every method by one, must fail. A renumbered table (SHAPE_BASES) must give
 each method its base tag's sizes; shifting the sizes by one tag must fail.
 
+The backend labels of version_utils.h that --labels binds (LABELS) must pass
+its rule. Mutations prove it reads the dispatch and the facts: swapping the
+12.3 and 13.5 backends in dcp.c's power-off switch, or dropping the 12.3
+interface from the facts, must fail.
+
 Usage: tools/aurora-fwabi/dcp-fw-gen-tests.py [--work DIR] [--mutation NAME]
 """
 import argparse
@@ -40,14 +45,39 @@ MUTATIONS = {
                                                    for n, (t, _, _) in enumerate(methods)]
                    if (source.name, table) in gen.SHAPE_BASES else methods,
 }
+# Mutations of the --labels inputs (dcp.c text or the facts), applied by themselves.
+LABEL_MUTATIONS = ('label-swap', 'label-release')
+# The backend labels --labels must prove; inventory.py marks them GENERATED.
+LABELS = ('DCP_FIRMWARE_V_12_3', 'DCP_FIRMWARE_V_13_5', 'DCP_FIRMWARE_V_14_7_TEMPLATE',
+          'DCP_FIRMWARE_V_26_6_DESKTOP', 'DCP_FIRMWARE_V_27_0')
+
+
+def check_labels(facts, mutation):
+    dcp_c = (gen.DCP / 'dcp.c').read_text()
+    if mutation == 'label-swap':
+        a, b = '\t\tiomfb_poweroff_v12_3(dcp);\n', '\t\tiomfb_poweroff_v13_3(dcp);\n'
+        assert dcp_c.count(a) == 1 and dcp_c.count(b) == 1, 'label-swap: dispatch lines not found once'
+        dcp_c = dcp_c.replace(a, '@@').replace(b, a).replace('@@', b)
+    if mutation == 'label-release':
+        facts = json.loads(json.dumps(facts))
+        del facts['interfaces']['12.3']
+    sources = {p.name: p.read_text() for p in sorted(gen.DCP.glob('iomfb*.c'))}
+    proven, refused = gen.labels(facts, dcp_c, (gen.DCP / 'version_utils.h').read_text(), sources)
+    got = {label for label, *_ in proven}
+    missing = [x for x in LABELS if x not in got]
+    assert not missing, f'backend labels not bound: {", ".join(f"{x} ({refused.get(x)})" for x in missing)}'
+    return len(proven)
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--work')
-    ap.add_argument('--mutation', choices=sorted(MUTATIONS))
+    ap.add_argument('--mutation', choices=sorted(MUTATIONS) + list(LABEL_MUTATIONS))
     a = ap.parse_args()
     facts = json.loads((gen.DCP / 'dcp-fw-facts.json').read_text())
+    nlabels = check_labels(facts, a.mutation)
+    if a.mutation in LABEL_MUTATIONS:
+        return 0
     assert len(gen.BINDINGS) == len({(s, t) for s, t, _ in gen.BINDINGS}), 'a driver table is bound twice'
     # Every method table in the driver, in any source or header.
     found = {(p.name, t) for p in sorted(gen.DCP.iterdir()) if p.suffix in ('.c', '.h', '.inc')
@@ -73,7 +103,8 @@ def main():
     text = gen.emit(methods, '27.2')
     back = {t: (int(i, 16), int(o, 16)) for t, i, o in re.findall(r'\{ "(A\d{3})", (0x[0-9a-f]+), (0x[0-9a-f]+) \}', text)}
     assert back == methods, 'generated shape table does not parse back to the facts'
-    print(f'PASS: {len(gen.BINDINGS)} driver tables are covered by their firmware interfaces; 27.2 round-trips')
+    print(f'PASS: {len(gen.BINDINGS)} driver tables are covered by their firmware interfaces; 27.2 round-trips; '
+          f'{nlabels} backend labels bound')
 
 
 if __name__ == '__main__':
