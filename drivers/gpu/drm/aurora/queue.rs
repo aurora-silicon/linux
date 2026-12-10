@@ -8173,6 +8173,137 @@ impl Queue {
         kept
     }
 
+    /// Give render graph `sr` back once firmware is done with it, as the queue's drop does for
+    /// each of its render pairs: to the pool when it drained and firmware released its state,
+    /// else into the quarantine with `claim`. `slot` is the pair's stamp slot. True when the
+    /// graph went to the quarantine, which keeps the VM.
+    fn release_sksm_render(
+        &self,
+        mut sr: KBox<SksmRenderGraph>,
+        slot: &StampSlot,
+        claim: &mut Option<QuotaClaim>,
+    ) -> bool {
+        let mut kept = false;
+        let mut drained = sr.is_drained();
+        if !drained && self.fw.is_healthy() {
+            for _ in 0..10000 {
+                if sr.is_drained() {
+                    drained = true;
+                    break;
+                }
+                if !self.fw.is_healthy() {
+                    break;
+                }
+                fsleep(Delta::from_micros(50));
+            }
+        }
+        self.vm.release_sksm_wns_of(slot);
+        sr.stamp_base = slot.current_stamp();
+        let slot_id = sr.slot_id;
+        /* As for compute: an unposted ack keeps the pair in the quarantine. */
+        self.fw.post_channel_error_acks();
+        let ack_unposted = self.fw.channel_ack_pending(&sr.qids(), true);
+        if self.fw.is_healthy() && drained && !ack_unposted {
+            if sr.submitted > 0 {
+                let sched_ok = self
+                    .fw
+                    .sksm_release_scheduler_state(sr.ctx_state.cpu, sr.ctx_state.gpu_va);
+                let fl_ok = sched_ok && self.fw.sksm_release_freelist(sr.fl_gen, sr.fl_slot);
+                if fl_ok {
+                    self.fw.finish_slot(sr.fs_qid);
+                    /* Firmware consumed SchedulerStateRelease & FreeListRelease:
+                     * re-seed the scheduler header, arm PB Control.reset=1, and renew
+                     * pb_token & fl_gen so the next VM cleanly rebinds this graph. */
+                    let control_off: usize = if sr.is_m5 { 0x300 } else { 0x20000 };
+                    // SAFETY: `ctx_state` is 0xc000 B WriteCombined; `pb_graph` covers `control_off + 0x80`.
+                    unsafe {
+                        seed_sksm_ctx_state_wc(sr.ctx_state.cpu, sr.ctx_state.gpu_va, false);
+
+                        let ctrl =
+                            core::slice::from_raw_parts_mut(sr.pb_graph.cpu.add(control_off), 0x80);
+                        ctrl.fill(0);
+                        put_u32(ctrl, 0x00, sr.tvb_blocks as u32);
+                        put_u32(ctrl, 0x04, sr.tvb_blocks as u32);
+                        put_u32(ctrl, 0x60, 1); /* reset = 1 */
+                        sr.pb_graph.clean_range(control_off, 0x80);
+                    }
+                    shim::dsb_sy();
+                    sr.pb_token = self.fw.next_pb_token();
+                    sr.fl_gen = sr.fl_gen.wrapping_add(1).max(1);
+                    sr.wn_next = (sr.wn_next.wrapping_add(64) & !63).max(0x40);
+                    sr.ta_rec_item_end = [None; SKSM_RENDER_REC_SLOTS];
+                    sr.fs_rec_item_end = [None; SKSM_RENDER_REC_SLOTS];
+                    sr.needs_reconfig = true;
+                    sr.unbind_vm(&self.vm);
+                    let fs_qid = sr.fs_qid;
+                    self.fw.return_sksm_render_graph(slot_id, Some(sr));
+                    /* As for compute (G17P binds the page at the first kick). */
+                    self.fw.release_killed_sched_page(fs_qid);
+                } else {
+                    /* Release timed out: ask firmware to stop context and quarantine until reclaimed. */
+                    let kill_cookie = (u64::from(sr.fs_qid) + 1)
+                        | (sr.submitted.wrapping_add(1) << 16)
+                        | (1u64 << 63);
+                    let _ = self.fw.sksm_context_kill(sr.ctx_state.gpu_va, kill_cookie);
+                    let (d_ta, d_fs) = sr.read_pair_done();
+                    self.fw.log_sksm_quarantine(
+                        "render",
+                        sr.fs_qid,
+                        self.vm.asid(),
+                        true,
+                        sr.submitted,
+                        (sr.ta_item_prod << 16) | (sr.fs_item_prod & 0xffff),
+                        (d_ta << 16) | (d_fs & 0xffff),
+                    );
+                    sr.kill_cookie = kill_cookie;
+                    sr.quarantine_rgen = self.fw.reset_generation();
+                    sr.pinned_vm = Some(self.vm.clone());
+                    sr.quarantine_claim = claim.take();
+                    kept = true;
+                    self.fw.quarantine_sksm_render_graph(slot_id, sr);
+                }
+            } else {
+                self.fw.finish_slot(sr.fs_qid);
+                sr.unbind_vm(&self.vm);
+                self.fw.return_sksm_render_graph(slot_id, Some(sr));
+            }
+        } else if !self.fw.stopped() {
+            /* Undrained, or unhealthy firmware that still runs: ContextKill (healthy
+             * firmware only) and quarantine until reclaimed or firmware stops. */
+            let kill_cookie = if self.fw.is_healthy() {
+                let c = (u64::from(sr.fs_qid) + 1)
+                    | (sr.submitted.wrapping_add(1) << 16)
+                    | (1u64 << 63);
+                let _ = self.fw.sksm_context_kill(sr.ctx_state.gpu_va, c);
+                c
+            } else {
+                0
+            };
+            let (d_ta, d_fs) = sr.read_pair_done();
+            self.fw.log_sksm_quarantine(
+                "render",
+                sr.fs_qid,
+                self.vm.asid(),
+                drained,
+                sr.submitted,
+                (sr.ta_item_prod << 16) | (sr.fs_item_prod & 0xffff),
+                (d_ta << 16) | (d_fs & 0xffff),
+            );
+            sr.kill_cookie = kill_cookie;
+            sr.quarantine_rgen = self.fw.reset_generation();
+            sr.pinned_vm = Some(self.vm.clone());
+            sr.quarantine_claim = claim.take();
+            kept = true;
+            self.fw.quarantine_sksm_render_graph(slot_id, sr);
+        } else {
+            self.fw.finish_slot(sr.fs_qid);
+            sr.unbind_vm(&self.vm);
+            drop(sr);
+            self.fw.return_sksm_render_graph(slot_id, None);
+        }
+        kept
+    }
+
     /// `QUEUE_DESTROY`: refuse further kicks. As in stock (`file.rs` queue_destroy), the
     /// queue's fences end only through completion or a GPU recovery, never here; dropping the
     /// queue returns or quarantines its pipes and graphs.
@@ -8250,131 +8381,9 @@ impl PinnedDrop for Queue {
                     self.release_sksm_compute(sc, &self.stamp_slot, &mut qid_claim);
                 quarantined_vm |= keep_qid_quarantined;
             }
-            if let Some(mut sr) = sksm_rend {
-                let mut drained = sr.is_drained();
-                if !drained && self.fw.is_healthy() {
-                    for _ in 0..10000 {
-                        if sr.is_drained() {
-                            drained = true;
-                            break;
-                        }
-                        if !self.fw.is_healthy() {
-                            break;
-                        }
-                        fsleep(Delta::from_micros(50));
-                    }
-                }
-                self.vm.release_sksm_wns_of(&self.render_stamp_slot);
-                sr.stamp_base = self.render_stamp_slot.current_stamp();
-                let slot_id = sr.slot_id;
-                /* As for compute: an unposted ack keeps the pair in the quarantine. */
-                self.fw.post_channel_error_acks();
-                let ack_unposted = self.fw.channel_ack_pending(&sr.qids(), true);
-                if self.fw.is_healthy() && drained && !ack_unposted {
-                    if sr.submitted > 0 {
-                        let sched_ok = self
-                            .fw
-                            .sksm_release_scheduler_state(sr.ctx_state.cpu, sr.ctx_state.gpu_va);
-                        let fl_ok =
-                            sched_ok && self.fw.sksm_release_freelist(sr.fl_gen, sr.fl_slot);
-                        if fl_ok {
-                            self.fw.finish_slot(sr.fs_qid);
-                            /* Firmware consumed SchedulerStateRelease & FreeListRelease:
-                             * re-seed the scheduler header, arm PB Control.reset=1, and renew
-                             * pb_token & fl_gen so the next VM cleanly rebinds this graph. */
-                            let control_off: usize = if sr.is_m5 { 0x300 } else { 0x20000 };
-                            // SAFETY: `ctx_state` is 0xc000 B WriteCombined; `pb_graph` covers `control_off + 0x80`.
-                            unsafe {
-                                seed_sksm_ctx_state_wc(
-                                    sr.ctx_state.cpu,
-                                    sr.ctx_state.gpu_va,
-                                    false,
-                                );
-
-                                let ctrl = core::slice::from_raw_parts_mut(
-                                    sr.pb_graph.cpu.add(control_off),
-                                    0x80,
-                                );
-                                ctrl.fill(0);
-                                put_u32(ctrl, 0x00, sr.tvb_blocks as u32);
-                                put_u32(ctrl, 0x04, sr.tvb_blocks as u32);
-                                put_u32(ctrl, 0x60, 1); /* reset = 1 */
-                                sr.pb_graph.clean_range(control_off, 0x80);
-                            }
-                            shim::dsb_sy();
-                            sr.pb_token = self.fw.next_pb_token();
-                            sr.fl_gen = sr.fl_gen.wrapping_add(1).max(1);
-                            sr.wn_next = (sr.wn_next.wrapping_add(64) & !63).max(0x40);
-                            sr.ta_rec_item_end = [None; SKSM_RENDER_REC_SLOTS];
-                            sr.fs_rec_item_end = [None; SKSM_RENDER_REC_SLOTS];
-                            sr.needs_reconfig = true;
-                            sr.unbind_vm(&self.vm);
-                            let fs_qid = sr.fs_qid;
-                            self.fw.return_sksm_render_graph(slot_id, Some(sr));
-                            /* As for compute (G17P binds the page at the first kick). */
-                            self.fw.release_killed_sched_page(fs_qid);
-                        } else {
-                            /* Release timed out: ask firmware to stop context and quarantine until reclaimed. */
-                            let kill_cookie = (u64::from(sr.fs_qid) + 1)
-                                | (sr.submitted.wrapping_add(1) << 16)
-                                | (1u64 << 63);
-                            let _ = self.fw.sksm_context_kill(sr.ctx_state.gpu_va, kill_cookie);
-                            let (d_ta, d_fs) = sr.read_pair_done();
-                            self.fw.log_sksm_quarantine(
-                                "render",
-                                sr.fs_qid,
-                                self.vm.asid(),
-                                true,
-                                sr.submitted,
-                                (sr.ta_item_prod << 16) | (sr.fs_item_prod & 0xffff),
-                                (d_ta << 16) | (d_fs & 0xffff),
-                            );
-                            sr.kill_cookie = kill_cookie;
-                            sr.quarantine_rgen = self.fw.reset_generation();
-                            sr.pinned_vm = Some(self.vm.clone());
-                            sr.quarantine_claim = rend_claim.take();
-                            quarantined_vm = true;
-                            self.fw.quarantine_sksm_render_graph(slot_id, sr);
-                        }
-                    } else {
-                        self.fw.finish_slot(sr.fs_qid);
-                        sr.unbind_vm(&self.vm);
-                        self.fw.return_sksm_render_graph(slot_id, Some(sr));
-                    }
-                } else if !self.fw.stopped() {
-                    /* Undrained, or unhealthy firmware that still runs: ContextKill (healthy
-                     * firmware only) and quarantine until reclaimed or firmware stops. */
-                    let kill_cookie = if self.fw.is_healthy() {
-                        let c = (u64::from(sr.fs_qid) + 1)
-                            | (sr.submitted.wrapping_add(1) << 16)
-                            | (1u64 << 63);
-                        let _ = self.fw.sksm_context_kill(sr.ctx_state.gpu_va, c);
-                        c
-                    } else {
-                        0
-                    };
-                    let (d_ta, d_fs) = sr.read_pair_done();
-                    self.fw.log_sksm_quarantine(
-                        "render",
-                        sr.fs_qid,
-                        self.vm.asid(),
-                        drained,
-                        sr.submitted,
-                        (sr.ta_item_prod << 16) | (sr.fs_item_prod & 0xffff),
-                        (d_ta << 16) | (d_fs & 0xffff),
-                    );
-                    sr.kill_cookie = kill_cookie;
-                    sr.quarantine_rgen = self.fw.reset_generation();
-                    sr.pinned_vm = Some(self.vm.clone());
-                    sr.quarantine_claim = rend_claim.take();
-                    quarantined_vm = true;
-                    self.fw.quarantine_sksm_render_graph(slot_id, sr);
-                } else {
-                    self.fw.finish_slot(sr.fs_qid);
-                    sr.unbind_vm(&self.vm);
-                    drop(sr);
-                    self.fw.return_sksm_render_graph(slot_id, None);
-                }
+            if let Some(sr) = sksm_rend {
+                quarantined_vm |=
+                    self.release_sksm_render(sr, &self.render_stamp_slot, &mut rend_claim);
             }
         }
         /* A slot still registered (its pipe or graph quarantined) keeps its pending fences;
