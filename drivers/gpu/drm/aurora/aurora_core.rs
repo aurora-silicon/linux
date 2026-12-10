@@ -1126,6 +1126,11 @@ mod tests {
             assert_eq!(decode(&r, &classic).err(), Some(EINVAL));
             assert!(decode(&r, &m5).is_ok());
         }
+        /* Stock's tile buffers: 64 KiB on M5 only, 48 KiB on G15S, G16G and G17P. */
+        for c in crate::chip::CHIPS.iter() {
+            let want = if c.m5.is_some() { 65536 } else { 49152 };
+            assert_eq!(c.max_tile_buffer_bytes, want);
+        }
     }
 
     #[test]

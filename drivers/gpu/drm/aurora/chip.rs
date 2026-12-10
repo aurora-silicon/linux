@@ -660,7 +660,9 @@ const fn sksm_spec(
         flags,
         first_user_asid: first_asid,
         last_user_asid: last_asid,
-        max_tile_buffer_bytes: 65536,
+        /* 64 KiB tiles on M5 only; stock programs 48 KiB on the A18 Pro
+         * (g17/fw/variant.rs:194). */
+        max_tile_buffer_bytes: if m5.is_some() { 65536 } else { 49152 },
         max_mesh_workgroups: if hal_gen >= 300 { 2048 } else { 1024 },
         max_power_budget,
         vm_start: VM_START_DEFAULT,
@@ -699,7 +701,8 @@ pub(crate) static CHIPS: [ChipSpec; 5] = [
         200,
         ClassicWireAbi::G16,
         HostBlockMode::Standard13,
-        65536,
+        /* Stock TILE_BUFFER_48K: macOS 26B123 programs 48 KiB tiles (g16/hw.rs:294). */
+        49152,
         CHIP_F_AXI2AF | CHIP_F_PMP_GPU_PREP,
         0x03_0000_0000,
         &MMIO_PROFILE_G16G,
