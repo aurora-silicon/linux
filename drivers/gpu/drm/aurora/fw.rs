@@ -5910,8 +5910,6 @@ impl Firmware {
             if (core_pwr & 0xf) == 0 {
                 return false;
             }
-            shim::flush_inval_range(fs_stamp_cpu, 64);
-            shim::flush_inval_range(ta_stamp_cpu, 64);
             let fs_st = u32::from_le(core::ptr::read_volatile(fs_stamp_cpu.cast::<u32>()));
             let ta_st = u32::from_le(core::ptr::read_volatile(ta_stamp_cpu.cast::<u32>()));
             fs_st.wrapping_sub(prev_target) >= 0x8000_0000

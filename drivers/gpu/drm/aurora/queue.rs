@@ -3081,7 +3081,9 @@ impl SksmComputeGraph {
             fw.alloc_fw_obj_with_lower_nosync(desc_bytes as usize, desc_gva)?
         };
         let graph = fw.alloc_fw_obj_wc_nosync(0xc000, false)?;
-        let support = fw.alloc_fw_obj_nosync(if is_m5 { PAGE_SIZE } else { 0xc000 }, false)?;
+        /* Support (stamp) page and free-list control and state: write-combined, as stock maps
+         * them (g17/queue/compute.rs:272-277; g17/freelist.rs:745-771). */
+        let support = fw.alloc_fw_obj_wc_nosync(if is_m5 { PAGE_SIZE } else { 0xc000 }, false)?;
         /* The queue records (configuration, predecessor, announcement) and the ticks firmware
          * writes are write-combined, as stock maps them (g17/queue/compute.rs:323-335). */
         let records =
@@ -3099,8 +3101,8 @@ impl SksmComputeGraph {
         } else {
             Some(fw.alloc_fw_obj_nosync(0x20000, false)?)
         };
-        let fl_ctrl = fw.alloc_fw_obj_nosync(PAGE_SIZE, false)?;
-        let fl_state = fw.alloc_fw_obj_nosync(PAGE_SIZE, false)?;
+        let fl_ctrl = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
+        let fl_state = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
         let retained_charge = charge_retained(
             ddev,
             &[
@@ -3649,7 +3651,9 @@ impl SksmRenderBulk {
             bound_dev.as_raw()
         };
         let (state_gva, state_bytes) = lay.range(RendObj::State);
-        let state_obj = fw.alloc_fw_obj_with_lower_nosync(state_bytes as usize, state_gva)?;
+        /* Per-slot status, auxiliary and viewport state: write-combined, as stock maps it
+         * (g17/queue/render/generation.rs:117-123). */
+        let state_obj = fw.alloc_fw_obj_with_lower_wc_nosync(state_bytes as usize, state_gva)?;
         let pb_aux = PinnedPages::new(dev, SKSM_PB_AUX_BYTES)?;
         /* TVB parameter blocks, mapped with 32 KiB guard pages in the compact window */
         let tvb = PinnedPages::new(dev, lay.tvb_bytes())?;
@@ -4566,8 +4570,11 @@ impl SksmRenderGraph {
                 )
             };
             let queues = fw.alloc_fw_obj_wc_nosync(0x1c000, false)?;
-            let ta_support = fw.alloc_fw_obj_nosync(PAGE_SIZE, false)?;
-            let fs_support = fw.alloc_fw_obj_nosync(PAGE_SIZE, false)?;
+            /* Support (stamp) pages, PB graph and free-list control and state: write-combined,
+             * as stock maps them (g17/queue/render/memory.rs:205-210; g17/buffer.rs:931-936;
+             * g17/freelist.rs:745-771). */
+            let ta_support = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
+            let fs_support = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
             /* The queue configurations, announcements and the ticks firmware writes are
              * write-combined, with no cache maintenance, as stock writes them
              * (g17/queue/render/memory.rs:197-204, 660-665). */
@@ -4576,7 +4583,7 @@ impl SksmRenderGraph {
 
             /* Parameter Buffer Graph + compact aliases for page_list, metrics, scratch, discard */
             let pb_bytes: usize = if is_m5 { 0xc000 } else { 0x48000 };
-            let pb_graph = fw.alloc_fw_obj_nosync(pb_bytes, true)?;
+            let pb_graph = fw.alloc_fw_obj_wc_nosync(pb_bytes, true)?;
             let metrics =
                 fw.alloc_fw_obj_with_lower_nosync(metrics_bytes as usize, metrics_client_gva)?;
 
@@ -4610,8 +4617,8 @@ impl SksmRenderGraph {
             let target_bytes = lay.target_bytes();
 
             /* Render FreeList (slots 129..=255) in 42-bit private window */
-            let fl_ctrl = fw.alloc_fw_obj_nosync(PAGE_SIZE, false)?;
-            let fl_state = fw.alloc_fw_obj_nosync(PAGE_SIZE, false)?;
+            let fl_ctrl = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
+            let fl_state = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
             let retained_charge = charge_retained(
                 ddev,
                 &[
@@ -7810,7 +7817,6 @@ impl Queue {
                                 let fp = sc.fl_state.cpu.cast::<u64>();
                                 let fv = u64::from_le(core::ptr::read_volatile(fp)).wrapping_add(1);
                                 core::ptr::write_volatile(fp, fv.to_le());
-                                sc.fl_state.clean_range_nodsb(0, 64);
                             }
 
                             let matrix_ops = is_m5
@@ -8686,15 +8692,12 @@ impl Queue {
                         unsafe {
                             core::ptr::write_bytes(state_obj.cpu.add(state_off + ta_page), 0, 64);
                             core::ptr::write_bytes(state_obj.cpu.add(state_off + fs_page), 0, 64);
-                            state_obj.clean_range_nodsb(state_off + ta_page, 64);
-                            state_obj.clean_range_nodsb(state_off + fs_page, 64);
                             if sr.aux_fb_dirty[rslot] {
                                 core::ptr::write_bytes(
                                     state_obj.cpu.add(state_off + aux_page),
                                     0,
                                     0x8000,
                                 );
-                                state_obj.clean_range_nodsb(state_off + aux_page, 0x8000);
                                 sr.aux_fb_dirty[rslot] = false;
                             }
                             if !is_m5 {
@@ -8708,7 +8711,6 @@ impl Queue {
                                     cmd.render.height_px.max(1),
                                     0x0c00,
                                 );
-                                state_obj.clean_range_nodsb(state_off + 0x900, 0x40);
                             } else if num_clusters <= 4 {
                                 let vp_off = if num_clusters == 4 { 0x1000 } else { 0x9c0 };
                                 let vp = core::slice::from_raw_parts_mut(
@@ -8721,7 +8723,6 @@ impl Queue {
                                     cmd.render.height_px.max(1),
                                     0x3000,
                                 );
-                                state_obj.clean_range_nodsb(state_off + vp_off, 0x40);
                             }
                         }
 
@@ -8757,8 +8758,6 @@ impl Queue {
                                 sr.pb_graph.cpu.add(0x0c).cast::<u32>(),
                                 sr.pb_slot.to_le(),
                             );
-                            sr.pb_graph.clean_range_nodsb(scene_off, 0x80);
-                            sr.pb_graph.clean_range_nodsb(0, 64);
                         }
 
                         let scene_va = pb_va + (scene_off as u64);
@@ -8784,19 +8783,11 @@ impl Queue {
                         let prev_target = target_stamp.wrapping_sub(0x100);
                         // SAFETY: `fs_support.cpu` & `ta_support.cpu` + `SKSM_SUPPORT_STAMP_OFF` are valid u32 cells.
                         let (cur_fs_st, cur_ta_st) = unsafe {
-                            shim::flush_inval_range(
-                                sr.fs_support.cpu.add(SKSM_SUPPORT_STAMP_OFF),
-                                64,
-                            );
                             let fs_s = u32::from_le(core::ptr::read_volatile(
                                 sr.fs_support.cpu.add(SKSM_SUPPORT_STAMP_OFF).cast::<u32>(),
                             ));
                             let fs_behind = fs_s.wrapping_sub(prev_target) >= 0x8000_0000;
                             let ta_s = if is_m5 && ordinal > 0 && fs_behind {
-                                shim::flush_inval_range(
-                                    sr.ta_support.cpu.add(SKSM_SUPPORT_STAMP_OFF),
-                                    64,
-                                );
                                 u32::from_le(core::ptr::read_volatile(
                                     sr.ta_support.cpu.add(SKSM_SUPPORT_STAMP_OFF).cast::<u32>(),
                                 ))
@@ -9179,13 +9170,11 @@ impl Queue {
                                 let fp = sr.fl_state.cpu.cast::<u64>();
                                 let fv = u64::from_le(core::ptr::read_volatile(fp)).wrapping_add(2);
                                 core::ptr::write_volatile(fp, fv.to_le());
-                                sr.fl_state.clean_range(0, 64);
 
                                 let pb_cnt = sr.pb_graph.cpu.add(pb_counter_off).cast::<u32>();
                                 let pnv =
                                     u32::from_le(core::ptr::read_volatile(pb_cnt)).wrapping_add(1);
                                 core::ptr::write_volatile(pb_cnt, pnv.to_le());
-                                sr.pb_graph.clean_range(pb_counter_off, 64);
                             }
                             sr.append_ta_item(ta_desc_fw_va);
                             if emit_cfg {
@@ -9276,13 +9265,11 @@ impl Queue {
                                 let fp = sr.fl_state.cpu.cast::<u64>();
                                 let fv = u64::from_le(core::ptr::read_volatile(fp)).wrapping_add(2);
                                 core::ptr::write_volatile(fp, fv.to_le());
-                                sr.fl_state.clean_range_nodsb(0, 64);
 
                                 let pb_cnt = sr.pb_graph.cpu.add(pb_counter_off).cast::<u32>();
                                 let pnv =
                                     u32::from_le(core::ptr::read_volatile(pb_cnt)).wrapping_add(1);
                                 core::ptr::write_volatile(pb_cnt, pnv.to_le());
-                                sr.pb_graph.clean_range_nodsb(pb_counter_off, 64);
                             }
                             shim::dsb_sy();
                             /* Fragment then tiling, as stock publishes a render's two owners
