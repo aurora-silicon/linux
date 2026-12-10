@@ -6,7 +6,8 @@ use kernel::{prelude::*, sync::Arc};
 
 /// A zeroed, physically contiguous kernel allocation. The page tables repeat
 /// its first page across a filled range, as a SINGLE_PAGE bind repeats its
-/// GEM's first page.
+/// GEM's first page. Its owner cleans it with [`Self::clean_poc`] before
+/// mapping it.
 pub(super) struct SparseTile {
     page: *mut kernel::bindings::page,
     physical: u64,
@@ -36,6 +37,20 @@ impl SparseTile {
     }
 
     pub(super) fn physical(&self) -> u64 { self.physical }
+
+    /// Writes the zeroes back to the point of coherency and completes the maintenance. A GPU
+    /// that does not snoop the CPU caches (G15) would otherwise read whatever RAM held before
+    /// the allocation. These pages never go through the DMA preparation of GEM backing.
+    pub(super) fn clean_poc(&self) {
+        // SAFETY: `page` is a live GFP_KERNEL allocation, so it is in the linear map, and the
+        // address of its first page covers the whole naturally aligned run.
+        unsafe {
+            let va = kernel::bindings::kmap_local_page(self.page);
+            crate::pgtable::clean_poc(va.cast_const().cast(), crate::pgtable::UAT_PGSZ);
+            kernel::bindings::kunmap_local(va);
+        }
+        crate::pgtable::poc_barrier();
+    }
 }
 
 impl Drop for SparseTile {
