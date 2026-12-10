@@ -210,8 +210,8 @@ struct dcp_channel {
 	 */
 	bool command[DCP_MAX_CALL_DEPTH];
 	/*
-	 * Callback records are copied out of the shared buffer once, into
-	 * @cb_shadow at the same offset, and handled only from that copy: the
+	 * Callback records are copied once into a private slot in @cb_shadow
+	 * for their call depth and handled only from that copy: the
 	 * firmware can rewrite shared memory at any time. A callback's reply
 	 * is built in the copy and written back once, to @cb_reply (in the
 	 * shared record), when the callback is acked. NULL for command frames.
@@ -488,9 +488,6 @@ struct apple_dcp_hw_data {
 	 */
 	bool fw27_xrgb_alpha_only;
 	bool fw27_xrgb_x_alpha;
-	/* A firmware 27 sleep in progress, and how it ended */
-	bool v27_sleep_protocol;
-	bool v27_sleep_recovery;
 	/*
 	 * Firmware 27 sleep with the DCP stopped at its own suspend (T6030), see
 	 * dcp_v27_early_suspend(). Needs @s2r_layout.
@@ -581,6 +578,20 @@ struct apple_dcp_hw_data {
 	 * internal T8140 H17P; see dcp_surface_element_geometry().
 	 */
 	bool surface_element_geometry;
+	/* Firmware-27 sleep transport admitted when the method table is complete. */
+	bool v27_sleep_transport;
+	/* Firmware-27 dual-pipe logical peer reservation on external processors. */
+	bool v27_dual_pipe_peer;
+	/* External processor holds the internal DCP's pipe/power while active. */
+	bool ext_holds_int_pipe;
+	/* Apply firmware-27 Type-C route only after the PHY finishes its mode change. */
+	bool typec_route_after_phy;
+	/* Firmware-27 external processor without an apple,clock-ids provider table. */
+	bool fw27_no_clock_ids;
+	/* Allocate a RAM page for the PMGR bandwidth scratch window on 14.7. */
+	bool bw_scratch_ram;
+	/* Number of per-dcp-index entries in @s2r_layout (0 = single layout). */
+	u8 s2r_indexed_layouts;
 };
 
 static inline bool dcp_camera_indicator_unsupported(const struct apple_dcp_hw_data *hw)
@@ -1674,6 +1685,8 @@ struct apple_dcp {
 	/* Lets a test answer IOMFB method calls in place of the firmware. */
 	void (*test_push)(struct apple_dcp *dcp, const struct dcp_method_entry *call,
 			  dcp_callback_t cb, void *cookie);
+#endif
+#if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST) || IS_ENABLED(CONFIG_DRM_APPLE_PARSER_KUNIT_TEST)
 	/* Lets a test intercept or fail mailbox sends in dcp_send_message_ret(). */
 	int (*test_send)(struct apple_dcp *dcp, u8 endpoint, u64 message);
 #endif

@@ -420,6 +420,25 @@ ASAHI_TESTS = {
     'macsmc-radio-relay-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('fallback-table',), out()),
     'cio-native-tests.py': [(out('--output'), PASS)],
+    # dea0e6bc0f89 waits under tb->lock for PCI probe and removal (rtnl_mutex vs thunderbolt_net).
+    # d6dae114164e stops a deauthorized router's PCIe-C after its tunnel paths are down.
+    # 26bbc67098bf removes PCI functions inside the authorized store's active protection.
+    # 2fd6eda1a768 leaves that protection without holding the domain.
+    # be9fef1cfb9b lets the lock's result overwrite -EINVAL, and releases the domain under kn->active.
+    'cio-pcie-tunnel-lock-order-tests.py': [(out(), PASS),
+                                            (out() + ['--old-ref', 'dea0e6bc0f89c'], KILL),
+                                            (out() + ['--old-ref', 'd6dae114164e'], KILL),
+                                            (out() + ['--old-ref', '26bbc67098bf'], KILL),
+                                            (out() + ['--old-ref', '2fd6eda1a768'], KILL),
+                                            (out() + ['--old-ref', 'be9fef1cfb9b'], KILL)]
+        + mutations('--mutation', ('post-activate-waits', 'deactivate-quiesces',
+                                   'retry-overrides-kick', 'teardown-keeps-hierarchy',
+                                   'no-hotplug-settle', 'no-disapprove-begin',
+                                   'begin-no-hold', 'holds-bool', 'no-begin-call',
+                                   'store-keeps-active-ref', 'disapprove-trylock',
+                                   'no-domain-ref', 'no-registered-check',
+                                   'lock-ret-overwrites-einval', 'put-after-unbreak',
+                                   'orderly-no-settle', 'remove-no-settle'), out()),
     # 7f674cf7's NHI registers its s2idle plan notifier under acio->lock and takes acio->lock
     # in it: an ABBA against the PM chain's rwsem (linux#5332).
     'cio-s2idle-plan-tests.py': [(out('--output'), PASS),
@@ -573,6 +592,7 @@ ASAHI_TESTS = {
     'g15-retention-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
     'g15-stats-drain-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
     'g15-zero-words-tests.py': [([], PASS), (['--mutations'], PASS)],
+    'g16-compute-receipt-tests.py': [([], PASS), (['--mutations'], PASS)],
     'g16-late-pb-spare-tests.py': [([], PASS), (['--mutations'], PASS)],
     'g16-sparse-tiles-tests.py': [(out(), PASS)] + mutations(
         '--mutation', ('drop-g16-sparse-tiles', 'drop-tracked-route', 'allow-non-single-page'), out()),
@@ -588,6 +608,7 @@ ASAHI_TESTS = {
         mutations('--mutation', ('zero-t8140', 'drop-forward'), []),
     'g17-sparse-tiles-tests.py': [(out(), PASS)] + mutations(
         '--mutation', ('drop-g17-sparse-tiles', 'drop-g17-route', 'allow-non-single-page'), out()),
+    'asahi-sparse-tile-bind-tests.py': [([], PASS)],
     'g16-vm-share-tests.py': [([], PASS), (['--mutations'], PASS)],
     'g18-client-handoff-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
     'g18-job-error-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
@@ -998,6 +1019,8 @@ ASAHI_TESTS = {
                                    'no-defer-on-s2r-noirq',
                                    'require-fw-resume',
                                    'skip-warm-irq-hw'), []),
+    'pcie-apple-storm-guard-tests.py': [([], PASS)]
+        + mutations('--mutation', ('skip-gated-count', 'no-stop-flag'), []),
     'pcie-apple-pwren-link-tests.py': [([], PASS)]
         + mutations('--mutation', ('drop-boot-trained-gpios',
                                    'wrong-reset-direction',
@@ -1106,6 +1129,10 @@ ASAHI_TESTS = {
     # A deep sleep that a driver vetoes before it starts goes to s2idle instead.
     'sleep-deep-veto-tests.py': [([], PASS)]
         + mutations('--mutation', ('core-ignores-veto', 'drivers-ignored', 'acio-silent'), []),
+    # A board whose ADT can't give the power-word lists keeps the driver; only deep sleep goes.
+    'sleep-adt-unread-tests.py': [([], PASS)]
+        + mutations('--mutation', ('unread-fails-probe', 'deep-still-offered', 'unread-silent',
+                                   'empty-list-kept'), []),
     't8132-usb4-policy-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)],
     'tb-cio-sleep-tests.py': [(out('--output'), PASS)],
     'tb-dock-pm-tests.py': [(out('--output'), PASS)],
@@ -1159,6 +1186,10 @@ SUITES = [
      ['python3', '-I', '-B', 'check-backlight-retry.py', '--output', '{out}']),
     ('asahi-g15', GPU / 'asahi-g15', ['python3', '-E', '-s', '-B', 'run.py', '--output', '{out}']),
     ('asahi-m4', GPU / 'asahi-m4', ['python3', '-E', '-s', '-B', 'run-host-tests.py']),
+    ('asahi-mmu-reclaim-order', ROOT / 'drivers/gpu/drm/asahi/mmu/tests',
+     ['python3', '-I', '-B', 'reclaim_order.py']),
+    ('asahi-mmu-tlbi-merge', ROOT / 'drivers/gpu/drm/asahi/mmu/tests',
+     ['python3', '-I', '-B', 'tlbi_merge.py']),
     ('apple-afkv2-gcc', GPU / 'apple-afkv2', ['sh', 'run-afkv2-tests.sh']),
     ('apple-afkv2-clang', GPU / 'apple-afkv2', ['sh', 'run-afkv2-tests.sh']),
     ('t8140-external-bw', GPU, ['python3', '-I', '-B', 'test_t8140_external_bw.py']),
@@ -1261,6 +1292,9 @@ SUITES = [
     ('fwabi-sleep-adt-named-board', FWABI, ['python3', '-I', '-B', 'sleep-adt-check-tests.py', '--mutation', 'named-board'], KILL),
     ('fwabi-sleep-adt-m3-gpu-word', FWABI, ['python3', '-I', '-B', 'sleep-adt-check-tests.py', '--mutation', 'm3-gpu-word'], KILL),
     ('fwabi-sleep-adt-m3-gpu-prefix', FWABI, ['python3', '-I', '-B', 'sleep-adt-check-tests.py', '--mutation', 'm3-gpu-prefix'], KILL),
+    ('fwabi-sleep-adt-adt-table', FWABI, ['python3', '-I', '-B', 'sleep-adt-check-tests.py', '--mutation', 'adt-table'], KILL),
+    ('fwabi-sleep-adt-adt-flag', FWABI, ['python3', '-I', '-B', 'sleep-adt-check-tests.py', '--mutation', 'adt-flag'], KILL),
+    ('fwabi-sleep-adt-adt-empty', FWABI, ['python3', '-I', '-B', 'sleep-adt-check-tests.py', '--mutation', 'adt-empty'], KILL),
     ('fwabi-facts-update', FWABI, ['python3', '-I', '-B', 'facts-update-tests.py']),
     ('fwabi-facts-update-overwrite', FWABI, ['python3', '-I', '-B', 'facts-update-tests.py', '--mutation', 'overwrite'], KILL),
     ('fwabi-facts-update-duplicate', FWABI, ['python3', '-I', '-B', 'facts-update-tests.py', '--mutation', 'duplicate'], KILL),
@@ -1328,6 +1362,10 @@ SUITES = [
     ('fwabi-gpu-g14-records-hand-stream-end', FWABI, ['python3', '-I', '-B', 'gpu-g14-records-check-tests.py', '--mutation', 'hand-stream-end'], KILL),
     ('fwabi-gpu-g14-records-hand-word-op', FWABI, ['python3', '-I', '-B', 'gpu-g14-records-check-tests.py', '--mutation', 'hand-word-op'], KILL),
     ('fwabi-gpu-g14-records-render-timestamp', FWABI, ['python3', '-I', '-B', 'gpu-g14-records-check-tests.py', '--mutation', 'render-timestamp'], KILL),
+    ('fwabi-gpu-g14-records-g14x-shift', FWABI, ['python3', '-I', '-B', 'gpu-g14-records-check-tests.py', '--mutation', 'g14x-shift'], KILL),
+    ('fwabi-gpu-g14-records-g14x-slot', FWABI, ['python3', '-I', '-B', 'gpu-g14-records-check-tests.py', '--mutation', 'g14x-slot'], KILL),
+    ('fwabi-gpu-g14-records-g14x-advance', FWABI, ['python3', '-I', '-B', 'gpu-g14-records-check-tests.py', '--mutation', 'g14x-advance'], KILL),
+    ('fwabi-gpu-g14-records-g14x-registers', FWABI, ['python3', '-I', '-B', 'gpu-g14-records-check-tests.py', '--mutation', 'g14x-registers'], KILL),
     ('fwabi-gpu-struct-fact-mask', FWABI, ['python3', '-I', '-B', 'gpu-struct-check-tests.py', '--mutation', 'fact-mask'], KILL),
     ('fwabi-gpu-struct-fact-zero-field', FWABI, ['python3', '-I', '-B', 'gpu-struct-check-tests.py', '--mutation', 'fact-zero-field'], KILL),
     ('fwabi-gpu-struct-fact-not-built', FWABI, ['python3', '-I', '-B', 'gpu-struct-check-tests.py', '--mutation', 'fact-not-built'], KILL),
@@ -1353,6 +1391,9 @@ SUITES = [
     ('fwabi-gpu-struct-copy-m5', FWABI, ['python3', '-I', '-B', 'gpu-struct-check-tests.py', '--mutation', 'copy-m5'], KILL),
     ('fwabi-gpu-struct-copy-g17', FWABI, ['python3', '-I', '-B', 'gpu-struct-check-tests.py', '--mutation', 'copy-g17'], KILL),
     ('fwabi-gpu-struct-copy-use', FWABI, ['python3', '-I', '-B', 'gpu-struct-check-tests.py', '--mutation', 'copy-use'], KILL),
+    ('fwabi-gpu-struct-copy-alias', FWABI, ['python3', '-I', '-B', 'gpu-struct-check-tests.py', '--mutation', 'copy-alias'], KILL),
+    ('fwabi-gpu-struct-copy-alias-use', FWABI, ['python3', '-I', '-B', 'gpu-struct-check-tests.py', '--mutation', 'copy-alias-use'], KILL),
+    ('fwabi-gpu-struct-copy-alias-width', FWABI, ['python3', '-I', '-B', 'gpu-struct-check-tests.py', '--mutation', 'copy-alias-width'], KILL),
     # fwabi: the tree's firmware constants equal what the stored IPSW sweep computed for every supported release.
     ('fwabi-ipsw-sweep', FWABI, ['python3', '-I', '-B', 'ipsw-sweep-check-tests.py']),
     ('fwabi-ipsw-sweep-swept-uuid', FWABI, ['python3', '-I', '-B', 'ipsw-sweep-check-tests.py', '--mutation', 'swept-uuid'], KILL),

@@ -850,6 +850,9 @@ impl crate::g17::Shared {
                 firmware
                     .queues
                     .vacate_evicted_render_pools(&firmware.init, deferred)?;
+                firmware
+                    .queues
+                    .vacate_idle_render_pools(&firmware.init, now, deferred)?;
                 shrinking = firmware
                     .queues
                     .shrink_render_heaps(&firmware.init, now, deferred);

@@ -101,6 +101,8 @@ pub(crate) struct Config {
     pub(crate) supports_render_scs: bool,
     /// Whether FS->compute cross-engine barriers require `BarrierType::Hold` (type 1), as on G15.
     pub(crate) cross_engine_hold: bool,
+    /// Compute pipes one VM may occupy at once, from 1 to [`sizes::MAX_VM_COMPUTE_PIPES`].
+    pub(crate) vm_compute_pipes: usize,
     /// Largest tile buffer a render command may use, in bytes per tile (sample size times
     /// utile width, utile height and samples). Reported as DRM_ASAHI_FEATURE_TILE_BUFFER_48K
     /// when it reaches [`sizes::TILE_BUFFER_48K`].
@@ -143,6 +145,16 @@ impl Config {
         self.num_clusters * self.num_cores_per_cluster
     }
 }
+
+const _: () = {
+    let configs = [&t8132::CONFIG, &t6030::CONFIG, &t6031::CONFIG, &t8122::CONFIG];
+    let mut i = 0;
+    while i < configs.len() {
+        let pipes = configs[i].vm_compute_pipes;
+        assert!(pipes >= 1 && pipes <= sizes::MAX_VM_COMPUTE_PIPES);
+        i += 1;
+    }
+};
 
 /// The J713/J773g T8132 configuration. Hardware admission also checks the exact TEXT image.
 pub(crate) mod t8132 {
@@ -290,6 +302,7 @@ pub(crate) mod t8132 {
         sleep_sram: None,
         supports_render_scs: true,
         cross_engine_hold: false,
+        vm_compute_pipes: super::sizes::MAX_VM_COMPUTE_PIPES,
         // macOS 26B123 programs 48 KiB tiles (MSAA4, 32x16 utiles) on this GPU.
         max_tile_buffer: super::sizes::TILE_BUFFER_48K,
         supports_few_primitives: true,
@@ -481,6 +494,11 @@ pub(crate) mod t6030 {
         // 400 acceleration-structure cases with render scratch, no fault or recovery.
         supports_render_scs: true,
         cross_engine_hold: true,
+        // Measured on the J516s (G15S B1, firmware 26B123): while one VM has compute on two
+        // pipes at once, a pipe stops completing and the firmware recovers the GPU about half
+        // a second later (linux#5416). With one pipe per VM the same loads run clean, and
+        // compute of different VMs still runs side by side on their own pipes.
+        vm_compute_pipes: 1,
         max_tile_buffer: super::sizes::TILE_BUFFER_48K,
         // Verified on J516s (T6030 / G15S B1): DRM_ASAHI_RENDER_FEW_PRIMITIVES runs clean.
         supports_few_primitives: true,
@@ -630,6 +648,7 @@ pub(crate) mod t6031 {
         sleep_sram: None,
         supports_render_scs: false,
         cross_engine_hold: true,
+        vm_compute_pipes: super::sizes::MAX_VM_COMPUTE_PIPES,
         max_tile_buffer: super::sizes::TILE_BUFFER_32K,
         supports_few_primitives: false,
         max_mesh_workgroups: 0,
@@ -787,6 +806,7 @@ pub(crate) mod t8122 {
         // queries with render scratch run clean. T6030 is not measured yet.
         supports_render_scs: true,
         cross_engine_hold: true,
+        vm_compute_pipes: super::sizes::MAX_VM_COMPUTE_PIPES,
         max_tile_buffer: super::sizes::TILE_BUFFER_32K,
         supports_few_primitives: false,
         // Measured on the J613 (10-core G15G C0, 26B123): Vulkan VK_EXT_mesh_shader
@@ -1470,6 +1490,7 @@ pub(crate) mod sizes {
     pub(crate) const COMPUTE_PIPES: usize = 16;
     /// Maximum concurrent compute pipes one VM may occupy at once, preserving the render
     /// ring-entry bound (`MAX_RENDER_RING_ENTRIES = 5`) since cross-VM render/compute drains.
+    /// A GPU may allow fewer ([`super::Config::vm_compute_pipes`]).
     pub(crate) const MAX_VM_COMPUTE_PIPES: usize = 2;
     /// Firmware TA/FS render queue pairs, each leased to one rendering VM at a time
     /// (`Firmware::render_pair_for`): two VMs' renders on one pair fault (linux#3201), on two

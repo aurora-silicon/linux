@@ -98,7 +98,8 @@ that must fail.
   M5 25G76 hardware-data, status config and AON PTD sizes; the J700 status
   config offset, which follows status B). COPIES: every constant of
   `m5/initdata.rs` and `g17/fw/m5/initdata.rs` that has the name of a proven
-  constant must equal it (58 copies, MAIN_SECONDARY_KIND among them).
+  constant must equal it (82 copies, MAIN_SECONDARY_KIND among them; the G17
+  builder's COMMON26_X constants are copies of the proven G18G_26A428_X).
 
 - `gpu-ver-layout-check.py`: the per-version (`#[ver]`) fields of the classic
   firmware structs (`drivers/gpu/drm/asahi/fw/`) against `gpu-ver-fields.json`:
@@ -305,6 +306,15 @@ the restore image:
 - pmgr2 (`/arm-io/pmgr-child`, T8152): the 48-byte `devices` entries with
   no_ps (flag 0x10) clear, split by the block in the top byte of the PS word,
   without the CPU core domains.
+
+T8132 (both lists) and T8122 (its `ps-aon` list) carry no list: the driver
+reads every word the running board's ADT marks in `ps-regs` at the probe, from
+the copy aura keeps in the `/reserved-memory` phram node labelled `adt`. The
+tree iBoot hands over leaves out the blocks a board doesn't have (J773g on
+27.2: 123 of the restore image's 158 `ps` words, 18 of its 20 `ps-aon` words),
+which no SoC-wide list can follow. `ADT_PROFILES` names those profiles: their
+header must carry no such list, and every board of that PMGR in
+`sleep-adt.json` must have a nonempty one.
 
 Regenerate with `sleep-adt-check.py --from-adt --build BUILD DeviceTree.bin...`
 using the im4p payloads (`ipsw extract --dtree`, then `ipsw img4 im4p
