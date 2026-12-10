@@ -1681,7 +1681,7 @@ static dma_addr_t dcpep_map_reg_dva(struct apple_dcp *dcp, u32 index,
 	 * instead. Generic M1/M2 DCPs on 14.7.0 also use this template
 	 * instance and keep the MMIO page.
 	 */
-	if (of_device_is_compatible(dcp->dev->of_node, "apple,t8122-dcpext") &&
+	if (dcp->hw.bw_scratch_ram &&
 	    dcp->disp_bw_scratch_index && !dcp->disp_bw_doorbell_index &&
 	    index == dcp->disp_bw_scratch_index) {
 		dma_addr_t dva;

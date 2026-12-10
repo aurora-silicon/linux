@@ -182,8 +182,7 @@ int dcp_peer_hints_v27(struct apple_dcp *dcp, struct dptx_port *port,
 	 * status has a field of its own, leaving the request hints unchanged.
 	 */
 	r->status = 0;
-	if (!of_device_is_compatible(dcp->dev->of_node, "apple,t6050-dcpext") ||
-	    port->unit || !dcp->crtc)
+	if (!dcp->hw.v27_dual_pipe_peer || port->unit || !dcp->crtc)
 		return 0;
 
 	extra = dcp_peer_extra_pipes(r->hints, &port->caps);
@@ -242,7 +241,7 @@ int dcp_peer_hints_v27(struct apple_dcp *dcp, struct dptx_port *port,
 			    p->dptxport[0].caps.total_rate < port->caps.total_rate ||
 			    p->dptxport[0].caps.active_rate < port->caps.active_rate ||
 			    p->dptxport[0].connected || p->dptxport[1].connected ||
-			    !of_device_is_compatible(p->dev->of_node, "apple,t6050-dcpext"))
+			    !p->hw.v27_dual_pipe_peer)
 				continue;
 			if (!peer || p->index < peer->index)
 				peer = p;
