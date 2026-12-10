@@ -1207,6 +1207,8 @@ def main():
         if 'hibernation_restore_timeout' not in body:
             body += ('static unsigned int hibernation_restore_timeout;\n'
                      '#define APPLE_WDT_HIBERNATION_RESTORE_TIMEOUT_DEFAULT 0\n')
+        if 'apple_wdt_hib_disarm' not in body:
+            body += 'static void apple_wdt_hib_disarm(void) {}\n'
     code = PREFIX + body + t6050_part + MAIN
 
     def run(out):

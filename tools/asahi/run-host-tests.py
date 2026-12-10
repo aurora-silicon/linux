@@ -266,7 +266,7 @@ ASAHI_TESTS = {
                            (out() + ['--old-ref', 'a0e5cf151159'], KILL)]
         + mutations('--mutation', ('ignore-sleep-handoff', 'wd1-suspend-stops', 'no-bark-in-start',
                                    'no-status-clear', 'reconfig-before-bark', 'register-after-arm',
-                                   'hwrunning-after-arm', 'no-wd1-adopt',
+                                   'hwrunning-after-arm', 'no-wd1-adopt', 'adopt-without-pending',
                                    'no-t6050-wake-restore'), out()),
     # c80d78247f3d frees the image's swap pages while its signature may still be on the disk.
     'hibernate-signature-tests.py': [(out(), PASS),
