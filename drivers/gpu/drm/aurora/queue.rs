@@ -3858,7 +3858,7 @@ impl Queue {
         let stopped = if out.arr.is_none() {
             Some(ENOMEM)
         } else if !self.fw.is_healthy() {
-            Some(ENODEV)
+            Some(self.fw.stopped_error())
         } else if self.vm.is_faulted() {
             Some(EIO)
         } else {

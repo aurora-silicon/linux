@@ -376,6 +376,7 @@ impl platform::Driver for AuroraPlatformDriver {
                 }
             };
 
+            fw.set_wedge_target(drm_aref.clone());
             let fw_ver = fw.fw_version();
             let mut dt_ver = [0u32; 3];
             let have_dt_ver =

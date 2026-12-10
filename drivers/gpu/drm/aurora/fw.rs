@@ -9,6 +9,7 @@ use kernel::bindings;
 use kernel::dma_fence::{Fence, RawDmaFence};
 use kernel::error::to_result;
 use kernel::prelude::*;
+use kernel::sync::aref::ARef;
 use kernel::sync::{new_mutex, new_spinlock_irq, Arc, Mutex, SpinLockIrq};
 use kernel::time::{delay::fsleep, Delta, Instant, Monotonic};
 
@@ -920,6 +921,21 @@ struct RtkitCookie {
     is_secondary: bool,
 }
 
+/// Classic Globals offsets of the host-owned p-state ceiling selectors (hundredths of a state).
+const CLASSIC_PSTATE_SELECTORS: [usize; 3] = [0x8c, 0x90, 0x9c];
+/// S1, the lowest powered state, as the selectors express it: the firmware starts there, and a
+/// fail-stop drops the ceiling back to it (stock `FLOOR_SELECTOR`, g16/recovery.rs:28-30).
+const CLASSIC_FLOOR_SELECTOR: u32 = 100;
+
+extern "C" fn report_wedged_work_cb(ctx: *mut c_void) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: `ctx` is `&Firmware`; `shutdown()` disables this work before `Firmware` drops.
+    let fw = unsafe { &*(ctx.cast::<Firmware>()) };
+    fw.report_wedged();
+}
+
 extern "C" fn classic_recovery_work_cb(ctx: *mut c_void) {
     if ctx.is_null() {
         return;
@@ -1240,6 +1256,12 @@ pub(crate) struct Firmware {
     reset_gen: AtomicU64,
     classic_recovery_work: AtomicU64,
     classic_recovery_active: AtomicBool,
+    /// Sends the DRM wedged uevent after a fail-stop, in task context (`report_wedged_work_cb`).
+    wedged_work: AtomicU64,
+    /// Classic: the CPU address of the Globals the p-state ceiling selectors live in, and the
+    /// ceiling the boot raised them to (`boot_classic` step 6), for the fail-stop's floor.
+    classic_globals_cpu: AtomicU64,
+    classic_ceiling: AtomicU32,
     kick_in_flight: AtomicU32,
     classic_last_fault_info: AtomicU64,
     classic_last_fault_addr: AtomicU64,
@@ -1262,6 +1284,9 @@ pub(crate) struct Firmware {
 
     #[pin]
     init_store: Mutex<Option<OwnedInitData>>,
+    /// The DRM device the wedged uevent goes to, from registration until `shutdown`.
+    #[pin]
+    wedge_target: Mutex<Option<ARef<crate::driver::AuroraDrmDevice>>>,
     #[pin]
     classic_boot_graph: Mutex<Option<FwObj>>,
     #[pin]
@@ -1415,6 +1440,10 @@ impl Firmware {
                 fw_event_log_last_tick: AtomicU64::new(0),
                 reset_gen: AtomicU64::new(0),
                 classic_recovery_work: AtomicU64::new(0),
+                wedged_work: AtomicU64::new(0),
+                classic_globals_cpu: AtomicU64::new(0),
+                classic_ceiling: AtomicU32::new(0),
+                wedge_target <- new_mutex!(None),
                 classic_recovery_active: AtomicBool::new(false),
                 kick_in_flight: AtomicU32::new(0),
                 classic_last_fault_info: AtomicU64::new(0),
@@ -1516,6 +1545,14 @@ impl Firmware {
         }
         fw.classic_recovery_work
             .store(rw as usize as u64, Ordering::Release);
+        let ww = shim::work_alloc(
+            report_wedged_work_cb,
+            Arc::as_ptr(&fw).cast::<Firmware>() as *mut c_void,
+        );
+        if ww.is_null() {
+            return Err(ENOMEM);
+        }
+        fw.wedged_work.store(ww as usize as u64, Ordering::Release);
 
         if spec.is_classic() {
             fw.boot_classic(topo, opp, asc)?;
@@ -2066,9 +2103,13 @@ impl Firmware {
             if let Some(ref owned) = *store {
                 let pol = owned.data.policy.cpu;
                 if !pol.is_null() && owned.data.policy.size >= 0x100 {
+                    self.classic_globals_cpu
+                        .store(pol as usize as u64, Ordering::Release);
+                    self.classic_ceiling
+                        .store(ceiling as u32, Ordering::Release);
                     // SAFETY: `policy` (`globals`) is a live 16 KiB coherent DMA buffer.
                     unsafe {
-                        for off in [0x8cusize, 0x90, 0x9c] {
+                        for off in CLASSIC_PSTATE_SELECTORS {
                             core::ptr::write_volatile(
                                 pol.add(off).cast::<u32>(),
                                 pstate_val.to_le(),
@@ -5914,6 +5955,17 @@ impl Firmware {
         }
     }
 
+    /// The error a KICK ends with once the GPU is not healthy: ENODEV while the device goes
+    /// away (`shutdown`), EIO after a fail-stop or a firmware crash, as stock's enqueue fails a
+    /// job once its device failed (g16/engine.rs:1151-1154).
+    pub(crate) fn stopped_error(&self) -> Error {
+        if self.shutdown_done.load(Ordering::Acquire) {
+            ENODEV
+        } else {
+            EIO
+        }
+    }
+
     #[inline]
     pub(crate) fn is_healthy(&self) -> bool {
         self.healthy.load(Ordering::Acquire) && self.crashed.load(Ordering::Acquire) == 0
@@ -5941,30 +5993,138 @@ impl Firmware {
     /// new work, every fence ends with EIO and every VM reads lost, while everything firmware
     /// may still use stays allocated until it stops (`stopped`). Any context.
     pub(crate) fn fail_stop(&self, why: &str) {
+        self.fail_stop_with(EIO, why);
+    }
+
+    /// Stop the GPU for good, in any context: log why, drop a Classic p-state ceiling to S1,
+    /// end every pending fence with `err` and mark every VM lost (so every later KICK, wait and
+    /// VM operation fails at once), and send the DRM wedged uevent. Stock's fail-stop does the
+    /// same, in this order of log lines (`fail_stop`, `floor_power`, `fail_flights`,
+    /// `fail_all_vms`, g16/recovery.rs:302-386; "GPU unusable until reboot", g16/mod.rs:618-631;
+    /// `notify_wedged`, g16/poll.rs:519-530).
+    pub(crate) fn fail_stop_with(&self, err: Error, why: &str) {
         if !self.healthy.swap(false, Ordering::AcqRel) {
             return;
+        }
+        let dev: Option<&kernel::device::Device> = (!self.raw_dev.is_null()).then(|| {
+            // SAFETY: `raw_dev` is live for `Firmware` lifetime.
+            unsafe { kernel::device::Device::from_raw(self.raw_dev) }
+        });
+        if let Some(dev) = dev {
+            dev_err!(dev, "{}\n", why);
+        }
+        if self.spec.is_classic() {
+            self.floor_classic_power(err);
+        }
+        self.fail_all_slots(err, true);
+        if let Some(dev) = dev {
+            dev_err!(dev, "fail-stop ({:?}); GPU unusable until reboot\n", err);
+        }
+        let w = self.wedged_work.load(Ordering::Acquire) as usize as *mut shim::WorkCtx;
+        let _ = shim::work_queue(w);
+    }
+
+    /// A failed device must not stay at its last performance request (stock `floor_power`,
+    /// g16/recovery.rs:317-370): write S1 to the Classic Globals p-state ceiling selectors the
+    /// boot raised, and log the one fail-stop summary. Nothing firmware-owned is touched.
+    fn floor_classic_power(&self, err: Error) {
+        let globals = self.classic_globals_cpu.load(Ordering::Acquire) as usize as *mut u8;
+        let before = self.classic_ceiling.load(Ordering::Acquire);
+        let mut written = 0usize;
+        if !globals.is_null() {
+            // SAFETY: the Globals stay allocated as long as `Firmware` (`init_store`); the
+            // selectors lie in their first 0x100 bytes (`boot_classic` step 6 checked the size).
+            unsafe {
+                for off in CLASSIC_PSTATE_SELECTORS {
+                    core::ptr::write_volatile(
+                        globals.add(off).cast::<u32>(),
+                        CLASSIC_FLOOR_SELECTOR.to_le(),
+                    );
+                    written += 1;
+                }
+                shim::clean_range(globals.add(0x80), 64);
+            }
+            shim::dsb_sy();
         }
         if !self.raw_dev.is_null() {
             // SAFETY: `raw_dev` is live for `Firmware` lifetime.
             let dev: &kernel::device::Device =
                 unsafe { kernel::device::Device::from_raw(self.raw_dev) };
-            dev_err!(dev, "GPU stopped: {}\n", why);
+            let outcome = if written == CLASSIC_PSTATE_SELECTORS.len() {
+                "S1"
+            } else {
+                "unchanged (Globals unwritable)"
+            };
+            dev_err!(
+                dev,
+                "fail-stop ({:?}): host ceiling S{} -> {} ({}/{} selectors written)\n",
+                err,
+                before,
+                outcome,
+                written,
+                CLASSIC_PSTATE_SELECTORS.len(),
+            );
         }
-        self.abort_all_slots(EIO);
+    }
+
+    /// The DRM wedged uevent of a fail-stop (`report_wedged_work_cb`), in task context, outside
+    /// fence signalling and driver locks (stock `notify_wedged`, g16/poll.rs:519-530).
+    fn report_wedged(&self) {
+        let target = self.wedge_target.lock().clone();
+        let Some(ddev) = target else {
+            return;
+        };
+        if let Err(e) = ddev.report_wedged() {
+            if !self.raw_dev.is_null() {
+                // SAFETY: `raw_dev` is live for `Firmware` lifetime.
+                let dev: &kernel::device::Device =
+                    unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+                dev_warn!(dev, "could not deliver the wedged uevent ({:?})\n", e);
+            }
+        }
+    }
+
+    /// The registered DRM device, for the wedged uevent of a fail-stop; `shutdown` drops it.
+    pub(crate) fn set_wedge_target(&self, ddev: ARef<crate::driver::AuroraDrmDevice>) {
+        *self.wedge_target.lock() = Some(ddev);
     }
 
     /// End every registered slot's pending fences with `err` (EIO also marks every VM lost).
     /// Each slot is acted on under `slots`, as the recovery loop does: once `finish_slot` took it
     /// out, nothing here writes through its VM status page, which may be unmapped right after.
     pub(crate) fn abort_all_slots(&self, err: Error) {
-        let mark_lost = err == EIO;
+        self.fail_all_slots(err, err == EIO);
+    }
+
+    /// `abort_all_slots`, marking every VM lost when `lost`. A fail-stop also says once per VM
+    /// whose work it ended that its client sees a lost device (stock `report_failure`,
+    /// g17/status.rs:200-240, for each failed flight's VM, g16/recovery.rs:372-386).
+    fn fail_all_slots(&self, err: Error, lost: bool) {
+        let mut told = 0u64;
         for i in 0..(MAX_QIDS as usize) {
             let slots = self.slots.lock();
             if let Some(ent) = slots[i].as_ref() {
-                if mark_lost {
+                let in_flight = ent.slot.in_flight();
+                if lost {
                     ent.slot.note_fault_hardirq(
                         kernel::uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_LOST,
                     );
+                    if in_flight != 0 && told & (1u64 << (ent.asid & 63)) == 0 {
+                        told |= 1u64 << (ent.asid & 63);
+                        if !self.raw_dev.is_null() {
+                            // SAFETY: `raw_dev` is live for `Firmware` lifetime.
+                            let dev: &kernel::device::Device =
+                                unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+                            dev_warn!(
+                                dev,
+                                "GPU work of a client failed ({:?}, asid {}, {} commands in flight on event {}); the client sees a lost device\n",
+                                err,
+                                ent.asid,
+                                in_flight,
+                                i,
+                            );
+                        }
+                    }
                 }
                 ent.slot.abort_all(err);
             }
@@ -6018,6 +6178,11 @@ impl Firmware {
          * `Firmware`'s drop frees the work item. */
         shim::delayed_work_cancel(self.sksm_shrink_work());
         shim::delayed_work_cancel(self.channel_ack_work());
+        /* A wedged uevent still being sent ends first; then the device it names is let go
+         * (it holds this `Firmware` through its registration data). */
+        let ww = self.wedged_work.swap(0, Ordering::AcqRel) as usize as *mut shim::WorkCtx;
+        shim::work_disable(ww);
+        drop(self.wedge_target.lock().take());
         self.abort_all_slots(ENODEV);
         self.release_m5_gating_hold();
 
@@ -6215,6 +6380,7 @@ impl Firmware {
         let _ = self.classic_comp_pool.lock().take();
         shim::work_destroy(work);
         shim::work_destroy(event_work);
+        shim::work_destroy(ww);
     }
 }
 
