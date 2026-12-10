@@ -4564,6 +4564,46 @@ mod tests {
         assert!(!b.usable());
     }
 
+    /// SKSM compute: a dirty pool is never handed out. A pool given back is scrubbed by the scrub
+    /// worker, off the give-back and off any KICK, and its next checkout maps it as it is only
+    /// once the worker zeroed it; one that is dirty, being scrubbed or could not be scrubbed is
+    /// replaced with a fresh pool rather than waited for. A scrub that ends after its pool was
+    /// replaced changes nothing.
+    #[test]
+    fn test_sksm_dirty_pools_never_handed_out() {
+        let mut b = queue::BulkScrub::default();
+        /* A VM used it and gave it back: dirty, for the worker. */
+        b.mapped();
+        assert!(!b.usable());
+        assert!(b.pending());
+        /* The worker is zeroing it: still not handed out, and not begun twice. */
+        let g1 = ok!(b.begin());
+        assert!(!b.usable());
+        assert!(!b.pending());
+        assert!(b.begin().is_none());
+        /* Zeroed: the next checkout maps it as it is, and its next owner dirties it again. */
+        b.finish(g1, true);
+        assert!(b.usable());
+        b.mapped();
+        assert!(!b.usable());
+        /* A checkout during a scrub replaces the pool: the scrub's late end changes nothing. */
+        let g2 = ok!(b.begin());
+        b.dropped();
+        b.fresh();
+        assert!(b.usable());
+        b.mapped();
+        b.finish(g2, true);
+        assert!(!b.usable());
+        assert!(b.pending());
+        /* A failed scrub is not handed out, and the worker leaves it to the next checkout. */
+        let g3 = ok!(b.begin());
+        b.finish(g3, false);
+        assert!(!b.usable());
+        assert!(!b.pending());
+        /* A pool no VM ever mapped is not taken for clean. */
+        assert!(!queue::BulkScrub::default().usable());
+    }
+
     /// The backlog worker builds a queue's graphs without holding its lock: a second KICK during
     /// a build takes the lock at once, as stock's submit never waits for its publication worker
     /// (g17/runtime.rs:4838-4896). What was built is put in place under the lock, or handed back

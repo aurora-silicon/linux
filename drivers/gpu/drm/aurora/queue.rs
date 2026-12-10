@@ -1861,7 +1861,7 @@ pub(crate) struct SksmComputeGraph {
     fl_state: FwObj,
     /// The USC pool, `None` once the idle shrink freed it.
     bulk: Option<SksmComputeBulk>,
-    /// Whether `bind_vm` scrubs the pool before the next VM maps it.
+    /// Whether the pool may go to the next VM as it is (`BulkScrub::usable`).
     bulk_scrub: BulkScrub,
     pool_gva: u64,
     pool_bytes: usize,
@@ -2199,9 +2199,17 @@ impl KickParent {
 /// What a pooled SKSM graph's bulk may hold, for the scrub that keeps one VM's data from the
 /// next (`bind_vm`): a compute pool's blocks hold its work's stack and scratch memory, and its
 /// tables are client-writable. The default, a bulk a VM may have written, is scrubbed.
+///
+/// A compute pool given back is scrubbed by the scrub worker (`Firmware::run_sksm_scrub`), off
+/// any KICK and off the give-back. A checkout maps a pool as it is only when no VM wrote it since
+/// it was allocated or scrubbed (`usable`); it replaces any other with a fresh one rather than
+/// wait for the worker, so a dirty pool never reaches another VM.
 #[derive(Copy, Clone, Default)]
 pub(crate) struct BulkScrub {
     state: BulkState,
+    /// Counts the bulks the graph has had, so that a scrub which ends after its bulk was freed
+    /// or replaced changes nothing (`finish`).
+    gen: u32,
 }
 
 #[derive(Copy, Clone, Default)]
@@ -2209,15 +2217,28 @@ enum BulkState {
     /// A VM mapped it, so its work may have written it.
     #[default]
     Dirty,
+    /// The scrub worker is zeroing it (`BulkScrubJob`).
+    Scrubbing,
+    /// The scrub worker zeroed it, and no VM mapped it since.
+    Scrubbed,
+    /// The scrub worker could not zero it. It does not try again: a checkout replaces it.
+    Failed,
     /// Fresh from its allocation (`restore_bulk`): zero BOs, seeded pool tables, and no VM
     /// mapped it since.
     Fresh,
 }
 
 impl BulkScrub {
-    /// The idle shrink's bulk came back fresh (`restore_bulk`).
+    /// A new bulk, fresh from its allocation (`restore_bulk`).
     pub(crate) fn fresh(&mut self) {
+        self.gen = self.gen.wrapping_add(1);
         self.state = BulkState::Fresh;
+    }
+
+    /// The bulk was freed (`free_bulk`): a scrub still running on it changes nothing.
+    pub(crate) fn dropped(&mut self) {
+        self.gen = self.gen.wrapping_add(1);
+        self.state = BulkState::Dirty;
     }
 
     /// A VM maps the bulk (`create`, `bind_vm`): its work can write it from then on.
@@ -2225,9 +2246,63 @@ impl BulkScrub {
         self.state = BulkState::Dirty;
     }
 
+    /// Whether the scrub worker has a scrub to start.
+    pub(crate) const fn pending(&self) -> bool {
+        matches!(self.state, BulkState::Dirty)
+    }
+
+    /// The scrub worker starts zeroing a dirty bulk: the bulk's generation, for `finish`.
+    pub(crate) fn begin(&mut self) -> Option<u32> {
+        if !self.pending() {
+            return None;
+        }
+        self.state = BulkState::Scrubbing;
+        Some(self.gen)
+    }
+
+    /// The scrub of generation `gen` ended, having zeroed everything (`ok`) or not. One whose
+    /// bulk was freed or replaced, or mapped again, meanwhile changes nothing.
+    pub(crate) fn finish(&mut self, gen: u32, ok: bool) {
+        if matches!(self.state, BulkState::Scrubbing) && self.gen == gen {
+            self.state = if ok {
+                BulkState::Scrubbed
+            } else {
+                BulkState::Failed
+            };
+        }
+    }
+
     /// Whether the next VM may map the bulk as it is, with no scrub first.
     pub(crate) const fn usable(&self) -> bool {
-        matches!(self.state, BulkState::Fresh)
+        matches!(self.state, BulkState::Scrubbed | BulkState::Fresh)
+    }
+}
+
+/// The scrub of a pooled compute graph's pool that the scrub worker runs outside the pool lock,
+/// through its own reference to the pool BO (`Firmware::run_sksm_scrub`). A checkout that takes
+/// the graph meanwhile replaces the pool rather than wait (`BulkScrub`); the job's reference
+/// keeps the old BO until it ends, and its end then changes nothing.
+pub(crate) struct BulkScrubJob {
+    gen: u32,
+    bo: ARef<AuroraBo>,
+    pool: SksmPoolLayout,
+    /// Bytes of the pool, tables included.
+    pool_bytes: usize,
+}
+
+impl BulkScrubJob {
+    /// The generation of the bulk this job scrubs (`BulkScrub::finish`).
+    pub(crate) fn gen(&self) -> u32 {
+        self.gen
+    }
+
+    /// Zero the pool's blocks, then its tables, and seed them again as `create` leaves them.
+    pub(crate) fn run(&self) -> Result {
+        let data = self.pool_bytes.saturating_sub(self.pool.table_bytes);
+        scrub_bo_range(&self.bo, self.pool.table_bytes, data)?;
+        self.pool.reseed_tables(&self.bo)?;
+        shim::dsb_sy();
+        Ok(())
     }
 }
 
@@ -2674,7 +2749,21 @@ impl SksmComputeGraph {
             self.fw
                 .unmap_lower_ranges(&self.layout().bulk_lower_ranges());
             self.bulk = None;
+            self.bulk_scrub.dropped();
         }
+    }
+
+    /// The scrub of a pool a VM may have written, for the scrub worker
+    /// (`PooledGraph::begin_scrub`): its blocks, then its tables, as `create` leaves them.
+    fn begin_bulk_scrub(&mut self) -> Option<BulkScrubJob> {
+        let bo = self.bulk.as_ref()?.pool_bo.clone();
+        let gen = self.bulk_scrub.begin()?;
+        Some(BulkScrubJob {
+            gen,
+            bo,
+            pool: SksmPoolLayout::new(self.is_m5, false, self.pool_gva),
+            pool_bytes: self.pool_bytes,
+        })
     }
 
     /// Re-create the bulk of a graph the idle shrink left with its retained set, as `create`
@@ -2729,21 +2818,6 @@ impl SksmComputeGraph {
         settled || cur_rgen > self.quarantine_rgen
     }
 
-    /// Return the pool to its freshly created state: zero its blocks and rewrite its page
-    /// tables, which the previous owner could write (the blocks hold its work's stack and
-    /// scratch memory). Fails without changing ownership if the BO cannot be mapped for the
-    /// scrub.
-    fn scrub_pool(&self) -> Result {
-        let pool_bo = &self.bulk.as_ref().ok_or(EINVAL)?.pool_bo;
-        let pool = SksmPoolLayout::new(self.is_m5, false, self.pool_gva);
-        scrub_bo_range(
-            pool_bo,
-            pool.table_bytes,
-            self.pool_bytes.saturating_sub(pool.table_bytes),
-        )?;
-        pool.reseed_tables(pool_bo)
-    }
-
     /// Return every other page this graph maps into a client VM to its freshly created state.
     fn scrub_client_state(&self) {
         zero_fw_obj(&self.preempt);
@@ -2764,11 +2838,11 @@ impl SksmComputeGraph {
         if self.mapped_vm_id == vm.id {
             return Ok(());
         }
-        /* Nothing the previous owner could read or write may reach the next one. A pool no VM
-         * mapped since it was zeroed holds nothing of anyone's and goes to the next VM as it
-         * is: the idle shrink's bulk, fresh from `restore_bulk`. */
+        /* Nothing the previous owner could read or write may reach the next one. The pool is one
+         * no VM wrote since it was allocated or scrubbed: the checkout replaced any other
+         * (`BulkScrub`), and a dirty pool is never mapped. The client state is cleared here. */
         if !self.bulk_scrub.usable() {
-            self.scrub_pool()?;
+            return Err(EINVAL);
         }
         self.scrub_client_state();
         self.bulk_scrub.mapped();
@@ -2821,6 +2895,12 @@ impl SksmComputeGraph {
     ) -> Result<KBox<Self>> {
         if let Some(mut sc) = fw.take_sksm_comp_graph(qid) {
             let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
+            /* A pool the scrub worker has not finished (or could not scrub) goes, and a fresh
+             * one replaces it, rather than wait for the worker: the worker's job keeps its BOs
+             * until it ends (`BulkScrub`). */
+            if !sc.bulk_scrub.usable() {
+                sc.free_bulk();
+            }
             /* A graph the idle shrink left with its retained set gets its bulk back first. */
             if let Err(e) = sc.restore_bulk(ddev, vm) {
                 /* Back to the pool as it was: its retained set stays with the QID. */
@@ -3309,6 +3389,15 @@ impl PooledGraph for SksmComputeGraph {
     }
     fn shrink(&mut self) {
         self.free_bulk();
+    }
+    fn scrub_pending(&self) -> bool {
+        self.bulk.is_some() && self.bulk_scrub.pending()
+    }
+    fn begin_scrub(&mut self) -> Option<BulkScrubJob> {
+        self.begin_bulk_scrub()
+    }
+    fn finish_scrub(&mut self, gen: u32, ok: bool) {
+        self.bulk_scrub.finish(gen, ok);
     }
 }
 

@@ -296,6 +296,18 @@ pub(crate) trait PooledGraph {
     fn firmware_done(&self) -> bool;
     /// Free the bulk and keep the retained set. Never allocates.
     fn shrink(&mut self);
+    /// The graph holds a bulk a VM may have written, which the scrub worker has not started on
+    /// (`crate::queue::BulkScrub`).
+    fn scrub_pending(&self) -> bool {
+        false
+    }
+    /// Start the scrub of that bulk: the job zeroes it through its own references to its BOs,
+    /// outside the pool lock (`Firmware::run_sksm_scrub`).
+    fn begin_scrub(&mut self) -> Option<crate::queue::BulkScrubJob> {
+        None
+    }
+    /// The scrub of generation `gen` ended, having zeroed everything (`ok`) or not.
+    fn finish_scrub(&mut self, _gen: u32, _ok: bool) {}
 }
 
 impl<T: PooledGraph> PooledGraph for KBox<T> {
@@ -307,6 +319,15 @@ impl<T: PooledGraph> PooledGraph for KBox<T> {
     }
     fn shrink(&mut self) {
         (**self).shrink()
+    }
+    fn scrub_pending(&self) -> bool {
+        (**self).scrub_pending()
+    }
+    fn begin_scrub(&mut self) -> Option<crate::queue::BulkScrubJob> {
+        (**self).begin_scrub()
+    }
+    fn finish_scrub(&mut self, gen: u32, ok: bool) {
+        (**self).finish_scrub(gen, ok)
     }
 }
 
@@ -376,6 +397,28 @@ impl<G: PooledGraph, const N: usize> IdlePool<G, N> {
             }
         }
         mask
+    }
+
+    /// Start the scrub of the lowest slot not in `skip` whose graph has one to start
+    /// (`PooledGraph::begin_scrub`): the slot and the job, which runs outside the pool lock.
+    pub(crate) fn begin_scrub(&mut self, skip: u64) -> Option<(usize, crate::queue::BulkScrubJob)> {
+        for (i, slot) in self.slots.iter_mut().enumerate() {
+            if skip & (1u64 << i) != 0 {
+                continue;
+            }
+            if let Some(job) = slot.as_mut().and_then(|e| e.graph.begin_scrub()) {
+                return Some((i, job));
+            }
+        }
+        None
+    }
+
+    /// The scrub of generation `gen` begun for slot `i` ended (`PooledGraph::finish_scrub`). A
+    /// graph a checkout took meanwhile is not here, and one it gave back since has another bulk.
+    pub(crate) fn finish_scrub(&mut self, i: usize, gen: u32, ok: bool) {
+        if let Some(e) = self.slots.get_mut(i).and_then(Option::as_mut) {
+            e.graph.finish_scrub(gen, ok);
+        }
     }
 
     /// Free every graph (device teardown).
@@ -1356,6 +1399,15 @@ extern "C" fn sksm_idle_shrink_work_cb(ctx: *mut c_void) {
     fw.run_sksm_idle_shrink();
 }
 
+extern "C" fn sksm_scrub_work_cb(ctx: *mut c_void) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: `ctx` is `&Firmware`, and `Firmware`'s drop cancels and frees this work first.
+    let fw = unsafe { &*(ctx.cast::<Firmware>()) };
+    fw.run_sksm_scrub();
+}
+
 extern "C" fn rtkit_crashed_cb(cookie: *mut c_void, _crashlog: *const c_void, _size: usize) {
     if cookie.is_null() {
         return;
@@ -2053,6 +2105,8 @@ pub(crate) struct Firmware {
     event_pass_work: AtomicU64,
     /// The idle shrink of the SKSM graph pools (`run_sksm_idle_shrink`).
     sksm_shrink_work: AtomicU64,
+    /// The scrub of the bulks VMs gave back to the SKSM graph pools (`run_sksm_scrub`).
+    sksm_scrub_work: AtomicU64,
     /// Posts channel-error acks the DevCtl ring refused, reaps consumed ones, and reports the
     /// cores after them (`channel_ack_work_cb`).
     channel_ack_work: AtomicU64,
@@ -2294,6 +2348,7 @@ impl Firmware {
                 sksm_event_work: AtomicU64::new(0),
                 event_pass_work: AtomicU64::new(0),
                 sksm_shrink_work: AtomicU64::new(0),
+                sksm_scrub_work: AtomicU64::new(0),
                 channel_ack_work: AtomicU64::new(0),
                 stamp_rescan: AtomicU64::new(0),
                 m5_idle_work: AtomicU64::new(0),
@@ -2468,6 +2523,15 @@ impl Firmware {
             }
             fw.sksm_shrink_work
                 .store(sw as usize as u64, Ordering::Release);
+            let zw = shim::delayed_work_alloc(
+                sksm_scrub_work_cb,
+                Arc::as_ptr(&fw).cast::<Firmware>() as *mut c_void,
+            );
+            if zw.is_null() {
+                return Err(ENOMEM);
+            }
+            fw.sksm_scrub_work
+                .store(zw as usize as u64, Ordering::Release);
             let aw = shim::delayed_work_alloc(
                 channel_ack_work_cb,
                 Arc::as_ptr(&fw).cast::<Firmware>() as *mut c_void,
@@ -7324,7 +7388,12 @@ impl Firmware {
         if let Some(idx) = g.qid.checked_sub(SKSM_COMP_QID_BASE) {
             let i = idx as usize;
             if i < SKSM_COMP_GRAPH_SLOTS {
+                /* A pool a VM may have written is scrubbed by the scrub worker. */
+                let dirty = g.scrub_pending();
                 self.sksm_comp_graphs.lock().put(i, g, Instant::now());
+                if dirty {
+                    self.arm_sksm_scrub();
+                }
             }
         }
     }
@@ -7524,6 +7593,46 @@ impl Firmware {
 
     fn sksm_shrink_work(&self) -> *mut shim::DelayedWorkCtx {
         self.sksm_shrink_work.load(Ordering::Acquire) as usize as *mut shim::DelayedWorkCtx
+    }
+
+    fn sksm_scrub_work(&self) -> *mut shim::DelayedWorkCtx {
+        self.sksm_scrub_work.load(Ordering::Acquire) as usize as *mut shim::DelayedWorkCtx
+    }
+
+    /// Run the scrub worker now (`run_sksm_scrub`). Never sleeps.
+    fn arm_sksm_scrub(&self) {
+        shim::delayed_work_arm(self.sksm_scrub_work(), 0);
+    }
+
+    /// SKSM: zero the bulk of the pooled graphs VMs gave back, off any KICK and off the give-back
+    /// (queue destroy, file close), so a checkout by the next VM maps a bulk that holds nothing
+    /// of the previous owner's with no scrub of its own (`crate::queue::BulkScrub`). As Classic
+    /// zeroes the render pairs VMs gave back (`run_classic_scrub`); stock instead gives another
+    /// VM a queue only with fresh pool backing (`bind_owner_channel`,
+    /// g17/queue/compute.rs:2280-2300). Runs from `sksm_scrub_work` on `system_dfl_wq`, in
+    /// process context, under no spinlock, outside a recovery (the kick gate) as the idle shrink.
+    ///
+    /// Each job zeroes one graph's bulk through its own references to the BOs, without the pool
+    /// lock: a checkout meanwhile replaces the bulk rather than wait, and never maps it. A graph
+    /// whose scrub fails is not tried again: its next checkout replaces the bulk. A graph given
+    /// back while this runs arms it again.
+    fn run_sksm_scrub(&self) {
+        let mut tried = 0u64;
+        loop {
+            if self.shutdown_done.load(Ordering::Acquire) || !self.is_healthy() {
+                return;
+            }
+            let Ok(_gate) = self.enter_kick_gate() else {
+                return;
+            };
+            let begun = self.sksm_comp_graphs.lock().begin_scrub(tried);
+            let Some((i, job)) = begun else {
+                return;
+            };
+            tried |= 1u64 << i;
+            let ok = job.run().is_ok();
+            self.sksm_comp_graphs.lock().finish_scrub(i, job.gen(), ok);
+        }
     }
 
     /// Free the bulk of the pooled SKSM graphs left idle for `SKSM_GRAPH_IDLE_SHRINK`, down to a
@@ -8586,6 +8695,7 @@ impl Firmware {
         /* A queue dropped later may arm the shrink again; it then finds `shutdown_done` set.
          * `Firmware`'s drop frees the work item. */
         shim::delayed_work_cancel(self.sksm_shrink_work());
+        shim::delayed_work_cancel(self.sksm_scrub_work());
         shim::delayed_work_cancel(self.channel_ack_work());
         /* Not healthy any more: the watchdog arms no more, and a check returns at once. */
         shim::delayed_work_cancel(
@@ -8820,6 +8930,8 @@ impl PinnedDrop for Firmware {
         /* No queue is left to arm the idle shrink: free its work item. */
         let sw = self.sksm_shrink_work.swap(0, Ordering::AcqRel);
         shim::delayed_work_destroy(sw as usize as *mut shim::DelayedWorkCtx);
+        let zw = self.sksm_scrub_work.swap(0, Ordering::AcqRel);
+        shim::delayed_work_destroy(zw as usize as *mut shim::DelayedWorkCtx);
         let aw = self.channel_ack_work.swap(0, Ordering::AcqRel);
         shim::delayed_work_destroy(aw as usize as *mut shim::DelayedWorkCtx);
         let pw = self.progress_watchdog.swap(0, Ordering::AcqRel);
