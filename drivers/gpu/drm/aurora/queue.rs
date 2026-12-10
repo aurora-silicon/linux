@@ -3072,7 +3072,8 @@ impl SksmComputeGraph {
          * retained set. Objects allocated with a lower-table alias remove that alias themselves
          * when dropped. Nothing is in the client VM yet. */
         let bulk = SksmComputeBulk::new(ddev, &lay)?;
-        let kick_ring = fw.alloc_fw_obj_with_lower_nosync(kick_bytes as usize, kick_gva)?;
+        /* Kick entries are write-combined, as stock maps them (g17/kick.rs:682-693). */
+        let kick_ring = fw.alloc_fw_obj_with_lower_wc_nosync(kick_bytes as usize, kick_gva)?;
         let desc_slots = lay.desc_slots();
         let descriptors = if is_m5 {
             fw.alloc_fw_obj_with_lower_wc_nosync(desc_bytes as usize, desc_gva)?
@@ -4545,10 +4546,11 @@ impl SksmRenderGraph {
              * retained set. Objects allocated with a lower alias remove it themselves when
              * dropped. Nothing is in the client VM yet. */
             let bulk = SksmRenderBulk::new(ddev, &fw, &lay)?;
+            /* Kick entries are write-combined, as stock maps them (g17/kick.rs:751-756). */
             let ta_kick_ring =
-                fw.alloc_fw_obj_with_lower_nosync(ta_kick_bytes as usize, ta_kick_gva)?;
+                fw.alloc_fw_obj_with_lower_wc_nosync(ta_kick_bytes as usize, ta_kick_gva)?;
             let fs_kick_ring =
-                fw.alloc_fw_obj_with_lower_nosync(fs_kick_bytes as usize, fs_kick_gva)?;
+                fw.alloc_fw_obj_with_lower_wc_nosync(fs_kick_bytes as usize, fs_kick_gva)?;
             let (descriptors, template) = if is_m5 {
                 (
                     fw.alloc_fw_obj_with_lower_wc_nosync(desc_bytes as usize, desc_gva)?,
@@ -7911,7 +7913,6 @@ impl Queue {
                                     matrix_ops,
                                 );
                             }
-                            sc.kick_ring.clean_range_nodsb(ke_off, 0x200);
 
                             /* Write QueueConfig (only when needed) & Announce/Notification records */
                             // SAFETY: `rec_off + 0x840 <= records.size`; `ticks_cpu` has 0x10 bytes.
@@ -9104,7 +9105,6 @@ impl Queue {
                                     None,
                                 );
                             }
-                            sr.fs_kick_ring.clean_range(ke_off, 0x200);
                             shim::dsb_sy();
 
                             sr.append_fs_item(fs_ann_va);
@@ -9134,7 +9134,6 @@ impl Queue {
                                     None,
                                 );
                             }
-                            sr.ta_kick_ring.clean_range(ke_off, 0x200);
                             shim::dsb_sy();
 
                             /* Fragment then tiling, as stock publishes a render's two owners
@@ -9292,8 +9291,6 @@ impl Queue {
                                 core::ptr::write_volatile(pb_cnt, pnv.to_le());
                                 sr.pb_graph.clean_range_nodsb(pb_counter_off, 64);
                             }
-                            sr.ta_kick_ring.clean_range_nodsb(ke_off, 0x200);
-                            sr.fs_kick_ring.clean_range_nodsb(ke_off, 0x200);
                             shim::dsb_sy();
                             /* Fragment then tiling, as stock publishes a render's two owners
                              * (`qos_publish_pair`, g17/port.rs:1055-1077). */
