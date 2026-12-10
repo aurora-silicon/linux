@@ -2387,6 +2387,7 @@ int apple_ane_peer_attach(struct apple_ane *ane, const struct apple_ane_peer *pe
 		ret = -EBUSY;
 		goto unlock;
 	}
+	mcache = h->boot.peer_mcache;
 	h->peer = *peer;
 	ret = ane_h16_peer_map_pages(h, 0, peer->tx, peer->ring_size, &tx);
 	if (!ret)
@@ -2407,6 +2408,7 @@ int apple_ane_peer_attach(struct apple_ane *ane, const struct apple_ane_peer *pe
 		.afpp_dva = afpp,
 		.afpp_size = peer->networks ? peer->networks_size : 0,
 		.spill_dsid = peer->networks ? soc->peer_spill_dsid : 0,
+		.mcache_ready = h->boot.peer_mcache_ready,
 	};
 	/* Map requests may follow SET2 at once. */
 	h->session.peer_empty_irqs = 0;
