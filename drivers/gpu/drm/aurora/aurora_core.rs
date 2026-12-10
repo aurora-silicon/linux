@@ -95,12 +95,12 @@ mod tests {
         assert!(m3p.vm_start <= 0x1_0000_0000);
     }
 
-    /// A CS/AFR loader table for [`m5_max_rows`]: its frequencies, one-cell core voltages and
-    /// SRAM floor (µV).
+    /// A CS/AFR loader table for [`m5_board_rows`]: its frequencies, core voltages (one cell a
+    /// lane) and SRAM floor (µV).
     type AuxTable<'a> = (&'a [u64], &'a [[u32; chip::M5_PERF_TABLES]], u32);
 
     /// `with_loader_voltages` on the M5 Max over the main table `hz`, `core`, `sram`, `cells`
-    /// (four SRAM cells a state) and, where `aux` gives one, the CS/AFR table, all µV.
+    /// and, where `aux` gives one, the CS/AFR table of one lane, all µV.
     fn m5_max_rows(
         hz: &[u64],
         core: &[[u32; chip::M5_PERF_TABLES]],
@@ -108,9 +108,23 @@ mod tests {
         cells: &[u32],
         aux: Option<AuxTable<'_>>,
     ) -> chip::M5PerfRows {
-        let board = &chip::M5_J716C;
-        let sram_cells = [4u32; 14];
-        let aux_cells = [1u32; 14];
+        m5_board_rows(&chip::M5_J716C, 1, hz, core, sram, cells, aux)
+    }
+
+    /// `with_loader_voltages` on `board` over the main table `hz`, `core`, `sram`, `cells` (as
+    /// many SRAM cells a state as the board has tables) and, where `aux` gives one, the CS/AFR
+    /// table with `aux_lanes` core cells a state, all µV.
+    fn m5_board_rows(
+        board: &chip::M5Board,
+        aux_lanes: u32,
+        hz: &[u64],
+        core: &[[u32; chip::M5_PERF_TABLES]],
+        sram: &[[u32; chip::M5_PERF_TABLES]],
+        cells: &[u32],
+        aux: Option<AuxTable<'_>>,
+    ) -> chip::M5PerfRows {
+        let sram_cells = [board.perf_tables as u32; 14];
+        let aux_cells = [aux_lanes; 14];
         let aux_zero = [[0u32; chip::M5_PERF_TABLES]; 14];
         let main = chip::LoaderOpps {
             hz,
@@ -161,7 +175,7 @@ mod tests {
         }
         for (i, st) in aux_table.iter().enumerate() {
             aux_hz[i] = u64::from(st.0) * 1_000_000;
-            aux_core[i][0] = st.1 * 1000 + if i == 12 { 10_000 } else { 0 };
+            aux_core[i][0] = st.1[0] * 1000 + if i == 12 { 10_000 } else { 0 };
         }
         let r = m5_max_rows(
             &hz,
@@ -174,7 +188,7 @@ mod tests {
         assert_eq!(r.states[5].1, [740, 725, 730, 740, 0, 0, 0, 0]);
         assert_eq!(r.states[13].2, table[13].2);
         /* State 12: 985 mV core, so 985 mV SRAM by the floor rule; the others the board's. */
-        assert_eq!(r.aux.unwrap()[12], (1578, 985, 985));
+        assert_eq!(r.aux.unwrap()[12], (1578, [985, 0], [985, 0]));
         assert_eq!(r.aux.unwrap()[3], aux_table[3]);
         /* No CS/AFR table, a floor that is not whole mV, a CS/AFR state short of a state or
          * 55 mV off: the board's tables whole, both domains'. */
@@ -226,6 +240,56 @@ mod tests {
         core[9][1] += 55_000;
         let r = m5_max_rows(&hz, &core, &sram, &cells, full);
         assert_eq!(r.loader, Err(chip::LoaderOppError::Voltage(9)));
+    }
+
+    /// The M5 Ultra's CS/AFR table has a voltage lane per die (stock `J775D_AUX_PERF_STATES`,
+    /// g17/fw/m5/initdata.rs:1637-1646): the loader's states are taken lane by lane, a cell a
+    /// lane, and anything else keeps the board's tables whole, both domains' (stock
+    /// `M5PerfRows::with_loader_voltages`, :1765-1795).
+    #[test]
+    fn test_m5_ultra_loader_voltages() {
+        let board = &chip::M5_J775D;
+        let table = board.perf_states.unwrap();
+        let aux_table = board.aux_perf_states.unwrap();
+        assert_eq!(chip::aux_lanes(aux_table), 2);
+        assert_eq!(chip::aux_lanes(chip::M5_J716C.aux_perf_states.unwrap()), 1);
+        assert_eq!(aux_table[2], (486, [660, 655], [775, 775]));
+        assert_eq!(aux_table[13], (1620, [1075, 1085], [1075, 1085]));
+        let mut hz = [0u64; 14];
+        let mut core = [[0u32; chip::M5_PERF_TABLES]; 14];
+        let mut sram = [[0u32; chip::M5_PERF_TABLES]; 14];
+        let cells = [board.perf_tables as u32; 14];
+        let mut aux_hz = [0u64; 14];
+        let mut aux_core = [[0u32; chip::M5_PERF_TABLES]; 14];
+        for (i, st) in table.iter().enumerate() {
+            hz[i] = u64::from(st.0) * 1_000_000;
+            for t in 0..board.perf_tables {
+                core[i][t] = st.1[t] * 1000;
+                sram[i][t] = st.2[t] * 1000;
+            }
+        }
+        /* The second die's lane 10 mV above the board's at state 11. */
+        for (i, st) in aux_table.iter().enumerate() {
+            aux_hz[i] = u64::from(st.0) * 1_000_000;
+            aux_core[i][0] = st.1[0] * 1000;
+            aux_core[i][1] = st.1[1] * 1000 + if i == 11 { 10_000 } else { 0 };
+        }
+        let aux = Some((&aux_hz[..], &aux_core[..], 775_000));
+        let r = m5_board_rows(board, 2, &hz, &core, &sram, &cells, aux);
+        assert_eq!(r.loader, Ok(1));
+        assert_eq!(r.states, *table);
+        assert_eq!(r.aux.unwrap()[11], (1470, [945, 965], [945, 965]));
+        assert_eq!(r.aux.unwrap()[6], aux_table[6]);
+        /* One cell a state on the two-lane board: the board's tables whole. */
+        let r = m5_board_rows(board, 1, &hz, &core, &sram, &cells, aux);
+        assert_eq!(r.loader, Err(chip::LoaderOppError::Shape));
+        assert_eq!((r.states, r.aux), (*table, Some(*aux_table)));
+        /* The second lane 55 mV off at state 6: the board's tables whole. */
+        aux_core[6][1] += 55_000;
+        let aux = Some((&aux_hz[..], &aux_core[..], 775_000));
+        let r = m5_board_rows(board, 2, &hz, &core, &sram, &cells, aux);
+        assert_eq!(r.loader, Err(chip::LoaderOppError::Voltage(6)));
+        assert_eq!((r.states, r.aux), (*table, Some(*aux_table)));
     }
 
     #[test]

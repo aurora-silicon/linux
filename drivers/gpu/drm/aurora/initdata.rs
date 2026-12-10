@@ -949,16 +949,18 @@ fn populate_m5_hwdata(
     /* M5 CS/AFR auxiliary performance states (@ 0x1cac, size 0x148) */
     if let Some(aux) = aux_rows {
         /* Stock `encode_m5_aux_perf_states` (initdata.rs:1808-1824): the whole table, its last
-         * state's index and count, then each state's MHz and its lanes' core and SRAM mV (one
-         * lane here, the second left 0). */
+         * state's index and count, then each state's MHz and its two lanes' core and SRAM mV (a
+         * one-lane board's second left 0). */
         let aux_base = 0x1cacusize;
         hw[aux_base..aux_base + 0x148].fill(0);
         put_u32(hw, aux_base, 13);
         put_u32(hw, aux_base + 0x04, 14);
         for (st, &(mhz, core, sram)) in aux.iter().enumerate() {
             put_u32(hw, aux_base + 0x08 + st * 4, mhz);
-            put_u32(hw, aux_base + 0x48 + st * 8, core);
-            put_u32(hw, aux_base + 0xc8 + st * 8, sram);
+            for lane in 0..2 {
+                put_u32(hw, aux_base + 0x48 + st * 8 + lane * 4, core[lane]);
+                put_u32(hw, aux_base + 0xc8 + st * 8 + lane * 4, sram[lane]);
+            }
         }
     } else if opp.aux_count >= 2 {
         let aux_base = 0x1cacusize;

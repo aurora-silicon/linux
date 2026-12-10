@@ -181,9 +181,42 @@ pub(crate) struct M5Operand {
 /// A main-domain performance state: MHz, then core and SRAM mV of each voltage table (stock
 /// `g17/fw/m5/initdata.rs` `M5PerfState`); a board with fewer tables leaves the rest 0.
 pub(crate) type M5PerfState = (u32, [u32; M5_PERF_TABLES], [u32; M5_PERF_TABLES]);
-/// An auxiliary-domain (CS/AFR) performance state of a one-lane board: MHz, core mV, SRAM mV
-/// (stock `M5AuxPerfState`, whose second lane a one-lane board leaves 0).
-pub(crate) type M5AuxPerfState = (u32, u32, u32);
+/// An auxiliary-domain (CS/AFR) performance state: MHz, then core and SRAM mV of each of its two
+/// voltage lanes; a one-lane board leaves the second lane 0 (stock initdata.rs:1633-1635
+/// `M5AuxPerfState`).
+pub(crate) type M5AuxPerfState = (u32, [u32; 2], [u32; 2]);
+
+/// The voltage lanes of a CS/AFR table: two where any state has a second, else one (stock
+/// `M5PerfRows::with_loader_voltages`, initdata.rs:1772).
+pub(crate) fn aux_lanes(table: &[M5AuxPerfState; 14]) -> usize {
+    if table.iter().any(|state| state.1[1] != 0) {
+        2
+    } else {
+        1
+    }
+}
+
+/// The SRAM mV of a CS/AFR lane at `core` mV in the boards' tables: max(775, core).
+const fn aux_sram(core: u32) -> u32 {
+    if core > 775 {
+        core
+    } else {
+        775
+    }
+}
+
+/// A one-lane CS/AFR table from its MHz, core mV and SRAM mV (stock initdata.rs:1649-1658
+/// `one_lane`).
+const fn one_lane(states: [(u32, u32, u32); 14]) -> [M5AuxPerfState; 14] {
+    let mut out = [(0, [0; 2], [0; 2]); 14];
+    let mut state = 0;
+    while state < 14 {
+        let (mhz, core, sram) = states[state];
+        out[state] = (mhz, [core, 0], [sram, 0]);
+        state += 1;
+    }
+    out
+}
 /// Voltage tables an [`M5PerfState`] holds: the M5 Ultra has one per cluster (stock
 /// initdata.rs:3624 `M5_PERF_LANES`).
 pub(crate) const M5_PERF_TABLES: usize = 8;
@@ -390,11 +423,24 @@ static J716C_GPU_PERF_STATES: [M5PerfState; 14] = four_tables([
 /// J716c ADT afr-perf-states, identical to its cs-perf-states, with SRAM at max(775, core) mV
 /// (stock `g17/fw/m5/initdata.rs:1624-1631` `J716C_AUX_PERF_STATES`).
 #[rustfmt::skip]
-static J716C_AUX_PERF_STATES: [M5AuxPerfState; 14] = [
+static J716C_AUX_PERF_STATES: [M5AuxPerfState; 14] = one_lane([
     (24, 125, 775), (338, 590, 775), (486, 625, 775), (636, 640, 775),
     (796, 690, 775), (888, 700, 775), (988, 740, 775), (1084, 765, 775),
     (1182, 780, 780), (1278, 830, 830), (1374, 875, 875),
     (1470, 910, 910), (1578, 975, 975), (1620, 1020, 1020),
+]);
+
+/// J775D ADT afr-perf-states and cs-perf-states: one voltage lane per die, mV, with SRAM at
+/// max(775, core) (stock `g17/fw/m5/initdata.rs:1637-1646` `J775D_AUX_PERF_STATES`).
+#[rustfmt::skip]
+static J775D_AUX_PERF_STATES: [M5AuxPerfState; 14] = [
+    (24, [125, 125], [775, 775]), (338, [600, 600], [775, 775]),
+    (486, [660, 655], [775, 775]), (636, [670, 665], [775, 775]),
+    (796, [710, 705], [775, 775]), (888, [720, 720], [775, 775]),
+    (988, [755, 765], [775, 775]), (1084, [800, 795], [800, 795]),
+    (1182, [810, 820], [810, 820]), (1278, [850, 860], [850, 860]),
+    (1374, [905, 915], [905, 915]), (1470, [945, 955], [945, 955]),
+    (1578, [1030, 1040], [1030, 1040]), (1620, [1075, 1085], [1075, 1085]),
 ];
 
 /// M5 Max: four clusters of ten cores (stock `g17/fw/m5/initdata.rs:3003` `J716C`,
@@ -504,9 +550,8 @@ pub(crate) static M5_J775D: M5Board = M5Board {
     core_revision: (0x1a, 2),
     perf_tables: 8,
     perf_states: Some(&J775D_GPU_PERF_STATES),
-    /* Stock's J775D CS/AFR table has two lanes, one per die (`J775D_AUX_PERF_STATES`,
-     * initdata.rs:1638, 3055); an [`M5AuxPerfState`] holds one, so the DT reading stays. */
-    aux_perf_states: None,
+    /* `aux_perf_states: Some(&J775D_AUX_PERF_STATES)` (initdata.rs:3048), a lane per die. */
+    aux_perf_states: Some(&J775D_AUX_PERF_STATES),
     min_parameter_buffer: 0x0050_0000,
     /* 16 MiB render blocks in a 16 GiB inventory. */
     render_pool: (0x100_0000, 1 << 34),
@@ -610,9 +655,13 @@ const _: () = {
     while i < 14 {
         assert!(J716C_GPU_PERF_STATES[i].0 == M5_STATE_MHZ[i]);
         assert!(J775D_GPU_PERF_STATES[i].0 == M5_STATE_MHZ[i]);
-        /* The SRAM rule the aux table follows, which the loader check applies. */
-        let (_, core, sram) = J716C_AUX_PERF_STATES[i];
-        assert!(sram == if core > 775 { core } else { 775 });
+        /* The SRAM rule both CS/AFR tables follow on each lane they have, which the loader
+         * check applies; the M5 Max has one lane, the M5 Ultra two at the same frequencies. */
+        let (mhz, core, sram) = J716C_AUX_PERF_STATES[i];
+        assert!(sram[0] == aux_sram(core[0]) && core[1] == 0 && sram[1] == 0);
+        let (ultra_mhz, core, sram) = J775D_AUX_PERF_STATES[i];
+        assert!(ultra_mhz == mhz && core[1] != 0);
+        assert!(sram[0] == aux_sram(core[0]) && sram[1] == aux_sram(core[1]));
         i += 1;
     }
     /* The M5 Ultra's curve is based at P3 (stock initdata.rs:4778-4780, 3056). */
@@ -1624,24 +1673,27 @@ impl M5PerfRows {
             return Err(LoaderOppError::Shape);
         }
         let floor = floor_uv / 1000;
+        /* One core cell a voltage lane, as many as the board's table has. */
+        let lanes = aux_lanes(board_aux);
         for (state, row) in aux_rows.iter_mut().enumerate() {
-            /* One voltage lane (`M5AuxPerfState`). */
-            if opps.cells[state] != 1 {
+            if opps.cells[state] as usize != lanes {
                 return Err(LoaderOppError::Shape);
             }
             if opps.hz[state] != u64::from(row.0) * 1_000_000 {
                 return Err(LoaderOppError::State(state));
             }
-            let core =
-                loader_mv(opps.core_uv[state][0], row.1).ok_or(LoaderOppError::Voltage(state))?;
-            /* The SRAM rule the board tables follow: the floor, or the core voltage above it.
-             * A floor far from the board's (zero, or misread) shows in the result. */
-            let sram = core.max(floor);
-            if sram.abs_diff(row.2) > LOADER_VOLTAGE_SLACK_MV {
-                return Err(LoaderOppError::Voltage(state));
+            for lane in 0..lanes {
+                let core = loader_mv(opps.core_uv[state][lane], row.1[lane])
+                    .ok_or(LoaderOppError::Voltage(state))?;
+                /* The SRAM rule the board tables follow: the floor, or the core voltage above
+                 * it. A floor far from the board's (zero, or misread) shows in the result. */
+                let sram = core.max(floor);
+                if sram.abs_diff(row.2[lane]) > LOADER_VOLTAGE_SLACK_MV {
+                    return Err(LoaderOppError::Voltage(state));
+                }
+                row.1[lane] = core;
+                row.2[lane] = sram;
             }
-            row.1 = core;
-            row.2 = sram;
         }
         changed += aux_rows
             .iter()
