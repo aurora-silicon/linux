@@ -2093,9 +2093,10 @@ static int apple_cio_quiesce_pcie_tunnel_locked(struct apple_cio *acio)
 		ret = apple_pcie_tunnel_quiesce(&pcie_pdev->dev);
 		put_device(&pcie_pdev->dev);
 	}
-	if (!ret)
+	if (!ret) {
 		scoped_guard(spinlock, &acio->pcie_req_lock)
 			acio->pcie_quiesce_pending = false;
+	}
 	return ret;
 }
 
