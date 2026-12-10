@@ -1183,6 +1183,7 @@ typedef int64_t ktime_t;
 #define smp_load_acquire(p) (*(p))
 #define smp_store_release(p, v) (*(p) = (v))
 #define noinline_for_stack
+#undef static_assert
 #define static_assert(expr, ...) _Static_assert((expr), "" __VA_ARGS__)
 #define __rcu
 #define rcu_read_lock() do { } while (0)
