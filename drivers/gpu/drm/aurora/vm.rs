@@ -2185,6 +2185,10 @@ impl Vm {
             .cast::<uapi::drm_aurora_vm_status_page>()
     }
 
+    /// Whether the VM's status is no longer OK. That is permanent, as stock keeps a VM's
+    /// recorded error for good (`VmStatus::record`, g17/status.rs:155-165) and refuses every
+    /// later submission on it with EIO (g17/queue/mod.rs:757-759): the client sees a lost device
+    /// and creates a new VM. Only the VM a fault or recovery names is faulted (`fw.rs`).
     #[inline]
     pub(crate) fn is_faulted(&self) -> bool {
         let ptr = self.status_page_ptr();

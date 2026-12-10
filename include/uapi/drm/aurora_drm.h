@@ -155,6 +155,9 @@ enum drm_aurora_vm_status_code {
 /**
  * Read-only 16 KiB page mapped by userspace via status_mmap_offset from VM_CREATE.
  * Updated atomically by the kernel on fault/recovery without any ioctl.
+ *
+ * A status other than OK is permanent: every later KICK on the VM's queues
+ * returns EIO, and userspace treats the device as lost and creates a new VM.
  */
 struct drm_aurora_vm_status_page {
 	__u32 status;			/* enum drm_aurora_vm_status_code */
