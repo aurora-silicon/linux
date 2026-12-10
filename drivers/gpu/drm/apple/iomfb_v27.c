@@ -666,9 +666,10 @@ static bool trampoline_get_frequency_v27(struct apple_dcp *dcp, int tag,
 
 	if (index < dcp->num_firmware_clocks)
 		rate = clk_get_rate(dcp->firmware_clocks[index].clk);
-	else
+	else if (dcp->num_firmware_clocks)
 		dev_err(dcp->dev, "DCP requested undeclared provider clock index %u\n",
 			index);
+	/* Without a table (most external processors) 0 is the answer it expects. */
 	*(__le64 *)out = cpu_to_le64(rate);
 	return true;
 }
