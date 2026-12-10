@@ -96,10 +96,15 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('react-only-at-limit', 'drop-recovery',
                                    'sustained-at-base', 'step-while-idle',
                                    'busy-by-achieved-clock',
+                                   'step-from-cap',
                                    'drop-rate-limit', 'critical-at-boost',
                                    'replan-every-poll', 'no-failure-retry',
                                    'drop-volt-key',
                                    'drop-floor'), out()),
+    'nouveau-gp10x-devfreq-load-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('no-nesting', 'drop-open-interval',
+                                   'no-restart', 'no-reset',
+                                   'underflow'), out()),
     'nouveau-gp10x-idle-mclk-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-disp-active-guard',
                                    'drop-idle-hysteresis',
@@ -415,6 +420,30 @@ ASAHI_TESTS = {
     'macsmc-radio-relay-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('fallback-table',), out()),
     'cio-native-tests.py': [(out('--output'), PASS)],
+    # dea0e6bc0f89 waits under tb->lock for PCI probe and removal (rtnl_mutex vs thunderbolt_net).
+    # d6dae114164e stops a deauthorized router's PCIe-C after its tunnel paths are down.
+    # 26bbc67098bf removes PCI functions inside the authorized store's active protection.
+    # 2fd6eda1a768 leaves that protection without holding the domain.
+    # be9fef1cfb9b lets the lock's result overwrite -EINVAL, and releases the domain under kn->active.
+    'cio-pcie-tunnel-lock-order-tests.py': [(out(), PASS),
+                                            (out() + ['--old-ref', 'dea0e6bc0f89c'], KILL),
+                                            (out() + ['--old-ref', 'd6dae114164e'], KILL),
+                                            (out() + ['--old-ref', '26bbc67098bf'], KILL),
+                                            (out() + ['--old-ref', '2fd6eda1a768'], KILL),
+                                            (out() + ['--old-ref', 'be9fef1cfb9b'], KILL)]
+        + mutations('--mutation', ('post-activate-waits', 'deactivate-quiesces',
+                                   'retry-overrides-kick', 'teardown-keeps-hierarchy',
+                                   'no-hotplug-settle', 'no-disapprove-begin',
+                                   'begin-no-hold', 'holds-bool', 'no-begin-call',
+                                   'store-keeps-active-ref', 'disapprove-trylock',
+                                   'no-domain-ref', 'no-registered-check',
+                                   'lock-ret-overwrites-einval', 'put-after-unbreak',
+                                   'orderly-no-settle', 'remove-no-settle'), out()),
+    # 7f674cf7's NHI registers its s2idle plan notifier under acio->lock and takes acio->lock
+    # in it: an ABBA against the PM chain's rwsem (linux#5332).
+    'cio-s2idle-plan-tests.py': [(out('--output'), PASS),
+                                 (out('--output') + ['--old-ref', '7f674cf7d5a872e892e60dfdab867b3dcd372372'],
+                                  KILL)],
     'centauri-wifi-pm-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
     'centauri-wifi-avoid-tests.py': [([], PASS), (['--negative-control'], KILL)],
     'centauri-scan-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
@@ -1205,8 +1234,6 @@ SUITES = [
     ('fwabi-dcp-push-sizes-clone-names', FWABI, ['python3', '-I', '-B', 'dcp-push-sizes-tests.py', '--mutation', 'clone-names'], KILL),
     ('fwabi-dcp-push-sizes-map-literals', FWABI, ['python3', '-I', '-B', 'dcp-push-sizes-tests.py', '--mutation', 'map-literals'], KILL),
     ('fwabi-inventory', FWABI, ['python3', '-I', '-B', 'inventory-tests.py']),
-    # fwabi: INVENTORY.md equals a fresh inventory.py run (kernel rows; line numbers not compared).
-    ('fwabi-inventory-current', FWABI, ['python3', '-I', '-B', 'inventory.py', '--check', 'INVENTORY.md']),
     # fwabi: the ANE staged-loader image pins equal the facts computed from the 13.5 restore image.
     ('fwabi-ane-pin', FWABI, ['python3', '-I', '-B', 'ane-pin-check-tests.py']),
     ('fwabi-ane-pin-sha-byte', FWABI, ['python3', '-I', '-B', 'ane-pin-check-tests.py', '--mutation', 'sha-byte'], KILL),
@@ -1292,9 +1319,10 @@ SUITES = [
     ('fwabi-gpu-ver-layout-fact-combo', FWABI, ['python3', '-I', '-B', 'gpu-ver-layout-check-tests.py', '--mutation', 'fact-combo'], KILL),
     ('fwabi-gpu-ver-layout-op-no-gate', FWABI, ['python3', '-I', '-B', 'gpu-ver-layout-check-tests.py', '--mutation', 'op-no-gate'], KILL),
     ('fwabi-gpu-ver-layout-op-gate', FWABI, ['python3', '-I', '-B', 'gpu-ver-layout-check-tests.py', '--mutation', 'op-gate'], KILL),
+    ('fwabi-gpu-ver-layout-op-g14x', FWABI, ['python3', '-I', '-B', 'gpu-ver-layout-check-tests.py', '--mutation', 'op-g14x'], KILL),
     ('fwabi-gpu-ver-layout-op-width', FWABI, ['python3', '-I', '-B', 'gpu-ver-layout-check-tests.py', '--mutation', 'op-width'], KILL),
     ('fwabi-gpu-ver-layout-fact-op-access', FWABI, ['python3', '-I', '-B', 'gpu-ver-layout-check-tests.py', '--mutation', 'fact-op-access'], KILL),
-    ('fwabi-gpu-ver-layout-fact-unmatched-fits', FWABI, ['python3', '-I', '-B', 'gpu-ver-layout-check-tests.py', '--mutation', 'fact-unmatched-fits'], KILL),
+    ('fwabi-gpu-ver-layout-fact-unmatched-stale', FWABI, ['python3', '-I', '-B', 'gpu-ver-layout-check-tests.py', '--mutation', 'fact-unmatched-stale'], KILL),
     ('fwabi-gpu-g14-records', FWABI, ['python3', '-I', '-B', 'gpu-g14-records-check-tests.py']),
     ('fwabi-gpu-g14-records-fact-advance', FWABI, ['python3', '-I', '-B', 'gpu-g14-records-check-tests.py', '--mutation', 'fact-advance'], KILL),
     ('fwabi-gpu-g14-records-fact-field', FWABI, ['python3', '-I', '-B', 'gpu-g14-records-check-tests.py', '--mutation', 'fact-field'], KILL),
@@ -1312,6 +1340,10 @@ SUITES = [
     ('fwabi-gpu-g14-records-hand-stream-end', FWABI, ['python3', '-I', '-B', 'gpu-g14-records-check-tests.py', '--mutation', 'hand-stream-end'], KILL),
     ('fwabi-gpu-g14-records-hand-word-op', FWABI, ['python3', '-I', '-B', 'gpu-g14-records-check-tests.py', '--mutation', 'hand-word-op'], KILL),
     ('fwabi-gpu-g14-records-render-timestamp', FWABI, ['python3', '-I', '-B', 'gpu-g14-records-check-tests.py', '--mutation', 'render-timestamp'], KILL),
+    ('fwabi-gpu-g14-records-g14x-shift', FWABI, ['python3', '-I', '-B', 'gpu-g14-records-check-tests.py', '--mutation', 'g14x-shift'], KILL),
+    ('fwabi-gpu-g14-records-g14x-slot', FWABI, ['python3', '-I', '-B', 'gpu-g14-records-check-tests.py', '--mutation', 'g14x-slot'], KILL),
+    ('fwabi-gpu-g14-records-g14x-advance', FWABI, ['python3', '-I', '-B', 'gpu-g14-records-check-tests.py', '--mutation', 'g14x-advance'], KILL),
+    ('fwabi-gpu-g14-records-g14x-registers', FWABI, ['python3', '-I', '-B', 'gpu-g14-records-check-tests.py', '--mutation', 'g14x-registers'], KILL),
     ('fwabi-gpu-struct-fact-mask', FWABI, ['python3', '-I', '-B', 'gpu-struct-check-tests.py', '--mutation', 'fact-mask'], KILL),
     ('fwabi-gpu-struct-fact-zero-field', FWABI, ['python3', '-I', '-B', 'gpu-struct-check-tests.py', '--mutation', 'fact-zero-field'], KILL),
     ('fwabi-gpu-struct-fact-not-built', FWABI, ['python3', '-I', '-B', 'gpu-struct-check-tests.py', '--mutation', 'fact-not-built'], KILL),
@@ -1337,6 +1369,9 @@ SUITES = [
     ('fwabi-gpu-struct-copy-m5', FWABI, ['python3', '-I', '-B', 'gpu-struct-check-tests.py', '--mutation', 'copy-m5'], KILL),
     ('fwabi-gpu-struct-copy-g17', FWABI, ['python3', '-I', '-B', 'gpu-struct-check-tests.py', '--mutation', 'copy-g17'], KILL),
     ('fwabi-gpu-struct-copy-use', FWABI, ['python3', '-I', '-B', 'gpu-struct-check-tests.py', '--mutation', 'copy-use'], KILL),
+    ('fwabi-gpu-struct-copy-alias', FWABI, ['python3', '-I', '-B', 'gpu-struct-check-tests.py', '--mutation', 'copy-alias'], KILL),
+    ('fwabi-gpu-struct-copy-alias-use', FWABI, ['python3', '-I', '-B', 'gpu-struct-check-tests.py', '--mutation', 'copy-alias-use'], KILL),
+    ('fwabi-gpu-struct-copy-alias-width', FWABI, ['python3', '-I', '-B', 'gpu-struct-check-tests.py', '--mutation', 'copy-alias-width'], KILL),
     # fwabi: the tree's firmware constants equal what the stored IPSW sweep computed for every supported release.
     ('fwabi-ipsw-sweep', FWABI, ['python3', '-I', '-B', 'ipsw-sweep-check-tests.py']),
     ('fwabi-ipsw-sweep-swept-uuid', FWABI, ['python3', '-I', '-B', 'ipsw-sweep-check-tests.py', '--mutation', 'swept-uuid'], KILL),

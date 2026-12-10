@@ -10606,9 +10606,11 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 		set_bit(0, dcp->iomfb_surfaces);
 	}
 
-	/* The J700 loader names surface zero rather than enabling it. */
-	if (of_machine_is_compatible("apple,j700") &&
-	    of_device_is_compatible(dev->of_node, "apple,t8140-dcp") &&
+	/*
+	 * A loader that names surface zero rather than enabling it: one surface,
+	 * described as apple,iomfb-surfaces = 0 (the J700's T8140 DCP).
+	 */
+	if (of_device_is_compatible(dev->of_node, "apple,t8140-dcp") &&
 	    num_surfs == 1 &&
 	    !of_property_read_u32(dev->of_node, "apple,iomfb-surfaces", &surf_en) &&
 	    surf_en == 0)

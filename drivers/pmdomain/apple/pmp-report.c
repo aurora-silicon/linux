@@ -2047,6 +2047,8 @@ EXPORT_SYMBOL_GPL(apple_pmp_floor_gpu_activity);
  * The legacy firmware supplies measured windows instead of submission edges.
  * One window can span many governor samples. Keep its measured percentage
  * for one reporting interval, capped at one second if the firmware stops.
+ * An all-zero call clears the active window on a power transition; invalid,
+ * duplicate or older reports are ignored without clearing live demand.
  */
 void apple_pmp_floor_gpu_account(u64 start, u64 end, u64 hz, u64 busy_ns, unsigned int pct)
 {
@@ -2056,21 +2058,33 @@ void apple_pmp_floor_gpu_account(u64 start, u64 end, u64 hz, u64 busy_ns, unsign
 	spin_lock_irqsave(&pmp_floor_gpu.lock, flags);
 	f = pmp_floor_gpu.wake;
 	if (f && f->fw_active) {
-		u64 now = pmp_floor_fw_now();
-		u32 rate = arch_timer_get_rate();
+		if (!start && !end && !hz && !busy_ns && !pct) {
+			f->fw_span = 0;
+			f->fw_gpu_pct = 0;
+		} else {
+			u64 now = pmp_floor_fw_now();
+			u32 rate = arch_timer_get_rate();
+			u64 span = rate && hz == rate ?
+				pmp_floor_fw_span(start, end, now, f->fw_admitted, rate) : 0;
 
-		/* Legacy AGX timestamps run on the architectural system counter. */
-		f->fw_span = hz == rate ? pmp_floor_fw_span(start, end, now, f->fw_admitted,
-							    rate) : 0;
-		f->fw_end = end;
-		f->fw_gpu_pct = f->fw_span && pct <= 100 ? pct : 0;
-		if (f->fw_span)
-			f->fw_busy_ns += busy_ns;
-		if (f->fw_gpu_pct >= f->cfg.gpu_busy_pct &&
-		    pmp_floor_fw_live(end, f->fw_span, now)) {
-			pmp_floor_cancel_idle(f);
-			queue_delayed_work(system_freezable_power_efficient_wq, &f->work,
-					   msecs_to_jiffies(PMP_FLOOR_SAMPLE_MS));
+			/*
+			 * Legacy AGX timestamps run on the architectural system counter.
+			 * Ignore invalid, duplicate and older reports so a live window
+			 * expires on its own span instead of being cleared early.
+			 */
+			if (span && pct <= 100 && start >= f->fw_end) {
+				f->fw_span = span;
+				f->fw_end = end;
+				f->fw_gpu_pct = pct;
+				f->fw_busy_ns += busy_ns;
+				if (pct >= f->cfg.gpu_busy_pct &&
+				    pmp_floor_fw_live(end, span, now)) {
+					pmp_floor_cancel_idle(f);
+					queue_delayed_work(system_freezable_power_efficient_wq,
+							   &f->work,
+							   msecs_to_jiffies(PMP_FLOOR_SAMPLE_MS));
+				}
+			}
 		}
 	}
 	spin_unlock_irqrestore(&pmp_floor_gpu.lock, flags);
@@ -2185,6 +2199,8 @@ static void pmp_floor_fw_enable(struct pmp_floor *f, bool active)
 	f->fw_active = active;
 	f->fw_admitted = active ? pmp_floor_fw_now() : 0;
 	f->fw_span = 0;
+	f->fw_end = 0;
+	f->fw_gpu_pct = 0;
 	spin_unlock_irqrestore(&pmp_floor_gpu.lock, flags);
 }
 
@@ -2788,7 +2804,7 @@ static void apple_pmp_report_shutdown(struct platform_device *pdev)
 }
 
 /*
- * Deep sleep entry on T6030. On macOS 27.2 (J516s, an external display on
+ * Deep sleep entry on T6030 and T8122. On macOS 27.2 (J516s, an external display on
  * DCPEXT0), the CPU clients' DVFS requests are still up when the external DCP
  * powers down for the sleep; macOS ramps them down over the next 0.3 s, then
  * leaves the PMP alone for 0.9 s before its no-demand votes and the commit.
@@ -3073,6 +3089,8 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t8122 = {
 	.name = "T8122",
 	.fallback = "chosen.aurora,t8122-dcp=0 in the boot loader's configuration",
 	.pwrstate = "apple,t8122-pmgr-pwrstate",
+	/* The sleep entry is XNU's, traced on T6030; see apple_pmp_report_prepare(). */
+	.floor_through_sleep_entry = true,
 };
 
 /* The same PTD apertures; its startup belongs to the native PMP supplier. */

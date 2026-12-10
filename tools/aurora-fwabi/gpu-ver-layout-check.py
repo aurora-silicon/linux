@@ -18,8 +18,9 @@ u32; a struct name resolves in its own file first) and proves:
 
   FIT       every access lands on the start of a field of that combination's layout and is no
             wider than the field, or covers whole consecutive fields exactly (a paired access), or
-            lies inside one opaque byte array, or reads the high word of an 8-byte field; accesses
-            listed in UNMATCHED (with the reason) must not fit and are not used as evidence;
+            lies inside one opaque byte array, or reads the high word of an 8-byte field; an access
+            that starts inside a field listed in UNMATCHED (with the reason) may miss, and is then
+            not used as evidence;
   GATES     every #[ver] field of the struct and of the structs embedded in it is either needed by
             the facts (in some combination, flipping its condition makes an access miss) or listed
             in UNEVIDENCED with its reason; a listed field that the facts need fails.
@@ -66,18 +67,19 @@ UNEVIDENCED = {
     },
 }
 # Accesses that do not fit the Rust split of a region, with the reason (they are not evidence):
-# object -> {offset: reason}. Each must miss in every combination it appears in.
+# object -> {field: reason}. A listed field excuses the accesses that start inside it and do not fit
+# (in any combination); accesses there that fit stay evidence. A listed field must excuse one.
 UNMATCHED = {
     'microseq::FinalizeVertex': {
-        o: 'the firmware loads the 32 bytes at 0x4c..0x6c as four 8-byte words (0x4c, 0x54, 0x5c, '
+        f: 'the firmware loads the 32 bytes at 0x4c..0x6c as four 8-byte words (0x4c, 0x54, 0x5c, '
            '0x64); Rust splits 0x48..0x6c into U64 and u32 fields on other boundaries (the last word, '
            '0x64, happens to cover unk_64 and unk_68 and is kept)'
-        for o in ('0x4c', '0x54', '0x5c')
+        for f in ('unk_48', 'unk_54', 'unk_58')
     },
     'microseq::FinalizeCompute': {
-        '0x5d': 'the firmware loads 8 bytes at 0x5d and at 0x65 (V >= V13_0B4); Rust declares '
-                'has_attachments as u32 at 0x5c, so 0x5d straddles it (0x65 lies inside the opaque '
-                'unk_64 array and is kept)',
+        'has_attachments': 'the firmware loads 8 bytes at 0x5d and at 0x65 (V >= V13_0B4); Rust declares '
+                           'has_attachments as u32 at 0x5c, so 0x5d straddles it (0x65 lies inside the '
+                           'opaque unk_64 array and is kept)',
     },
 }
 
@@ -194,7 +196,8 @@ class Model:
             if self.norm(et) in ('u8', 'i8'):
                 return n, 1, [(0, n, pre, True)]
             sz, al, leaves = self.layout(et, g, v, flip, pre + '[0]')
-            return sz * n, al, leaves
+            return sz * n, al, [(k * sz + o, s, re.sub(r'\[0\]', f'[{k}]', p, count=1) if k else p, q)
+                                for k in range(n) for o, s, p, q in leaves]
         assert t in self.structs, f'type not understood: {t}'
         fields, packed = self.structs[t]
         off, align, out = 0, 1, []
@@ -282,8 +285,17 @@ def check(root, facts):
         model = model_of(mod)
         listed = UNMATCHED.get(key, {})
 
+        def holder(leaves, off):
+            return next((p for o, s, p, _ in leaves if o <= off < o + s), None)
+
+        def unmatched(g, v):
+            _, _, leaves = model.layout(struct, g, v)
+            return [a for a in obj.get(f'{g} {v}', {}).get('access', [])
+                    if holder(leaves, int(a[0], 16)) in listed and not fits(leaves, int(a[0], 16), a[1])]
+
         def accesses(g, v):
-            return [a for a in obj.get(f'{g} {v}', {}).get('access', []) if a[0] not in listed]
+            skip = unmatched(g, v)
+            return [a for a in obj.get(f'{g} {v}', {}).get('access', []) if a not in skip]
 
         def misses(flip=None):
             bad = []
@@ -296,14 +308,10 @@ def check(root, facts):
         seen = set()
         for g, v in combos:
             _, _, leaves = model.layout(struct, g, v)
-            for o, w, kind in obj.get(f'{g} {v}', {}).get('access', []):
-                if o in listed:
-                    seen.add(o)
-                    if fits(leaves, int(o, 16), w):
-                        errs.append(f'{key} ({g} {v}): {kind} {o} width {w} is listed in UNMATCHED but fits')
-        for o in listed:
-            if o not in seen:
-                errs.append(f'{key}: UNMATCHED {o} is in no combination of the facts')
+            seen |= {holder(leaves, int(o, 16)) for o, w, kind in unmatched(g, v)}
+        for f in listed:
+            if f not in seen:
+                errs.append(f'{key}: UNMATCHED {f} excuses no access of the facts (remove it)')
         n += sum(len(accesses(g, v)) for g, v in combos)
         for t in sorted(model.embedded(struct)):
             for f, _, c in model.structs[t][0]:

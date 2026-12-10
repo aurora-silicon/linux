@@ -4,9 +4,10 @@
 
 Control: gpu-ver-layout-check.py passes on the tree, binds fw/workqueue.rs and fw/microseq.rs
 and needs QueueInfo's unk_84_0 gate and the microseq op gates. Mutations prove it reads both
-sides: a narrower gate, a gate removed, a wider field (in a kext object and in a firmware op), an
-access no field starts (kext and firmware), a kext access to the listed tail field, a listed
-UNMATCHED access that fits, and a missing instantiated combination must each fail.
+sides: a narrower gate, a gate removed, a G14X-only gate change
+(only the G14X firmware facts see it), a wider field (in a kext object and in a firmware op), an
+access no field starts (kext and firmware), a kext access to the listed tail field, a stale
+UNMATCHED entry, and a missing instantiated combination must each fail.
 
 Usage: tools/aurora-fwabi/gpu-ver-layout-check-tests.py [--mutation NAME]
 """
@@ -26,6 +27,8 @@ spec.loader.exec_module(chk)
 WQ = 'drivers/gpu/drm/asahi/fw/workqueue.rs'
 MS = 'drivers/gpu/drm/asahi/fw/microseq.rs'
 FC_GATE = '    #[ver(V < V13_0B4)]\n    pub(crate) unk_18: u32,\n    pub(crate) job_params2:'
+SV_G14X = "    pub(crate) job_params1: Option<GpuWeakPointer<vertex::raw::JobParameters1::ver<'a>>>,\n" \
+          '    #[ver(G >= G14X)]\n'
 SV_GATE = '    #[ver(V >= V13_0B4)]\n    pub(crate) counter: U64,\n\n    #[ver(V >= V13_0B4)]\n' \
           '    pub(crate) notifier_buf: GpuWeakPointer<Array<0x8, u8>>,\n\n    pub(crate) unk_178'
 GATE = '        #[ver(V >= V13_2 && G < G14X)]\n        pub(crate) unk_84_0: u32,\n'
@@ -36,6 +39,7 @@ SOURCE_MUTATIONS = {
     'hand-width': (WQ, '        pub(crate) unk_8c: u32,\n', '        pub(crate) unk_8c: u64,\n'),
     'op-no-gate': (MS, FC_GATE, FC_GATE.replace('    #[ver(V < V13_0B4)]\n', '')),
     'op-gate': (MS, SV_GATE, SV_GATE.replace('V >= V13_0B4)]\n    pub(crate) counter', 'G >= G14)]\n    pub(crate) counter')),
+    'op-g14x': (MS, SV_G14X, SV_G14X.replace('G >= G14X', 'G >= G14X && V < V13_5')),
     'op-width': (MS, '    pub(crate) buffer_slot: u32,\n    pub(crate) unk_44: u32,\n',
                  '    pub(crate) buffer_slot: u32,\n    pub(crate) unk_44: U64,\n'),
 }
@@ -49,7 +53,8 @@ FACT_MUTATIONS = {
     'fact-access': lambda f: access(f, 'G13 V12_3', 0x3, 4),
     'fact-tail-stored': lambda f: access(f, 'G13 V13_5', 0xb4, 4),
     'fact-op-access': lambda f: access(f, 'G13 V12_3', 0x2, 4, 'microseq::StartCompute', 'ld'),
-    'fact-unmatched-fits': lambda f: access(f, 'G13 V12_3', 0x4c, 4, 'microseq::FinalizeVertex', 'ld'),
+    'fact-unmatched-stale': lambda f: [c['access'].remove(a) for c in f['objects']['microseq::FinalizeCompute'].values()
+                                       for a in list(c['access']) if a[0] == '0x5d'],
     'fact-combo': lambda f: f.__setitem__('combos', [c for c in f['combos'] if c['gen'] != 'G14X']),
 }
 
@@ -78,7 +83,7 @@ def main():
     errors, n, proven = chk.check(root, facts)
     print('\n'.join(errors))
     assert not errors, 'the classic GPU firmware structs differ from the kext/firmware facts'
-    assert n >= 450, f'only {n} kext/firmware accesses checked'
+    assert n >= 575, f'only {n} kext/firmware accesses checked'
     assert proven >= 22, f'only {proven} #[ver] gates needed by the facts'
     assert ('fw/workqueue.rs', '#[ver(') in chk.BINDINGS, chk.BINDINGS
     assert ('fw/microseq.rs', '#[ver(') in chk.BINDINGS, chk.BINDINGS

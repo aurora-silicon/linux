@@ -55,7 +55,6 @@ use kernel::uaccess::{
 use kernel::{
     dma_fence,
     drm,
-    io::Io,
     uapi,
     xarray, //
 };
@@ -1085,13 +1084,8 @@ impl File {
             file_id,
             id
         );
+        // Already zero: shmem zero-fills every new page.
         let mut dummy_obj = gem::new_kernel_object(device, 0x4000)?;
-        // TODO: aren't new GEM shmem object zero initialized?
-        let obj_size = dummy_obj.size();
-        let vmap = dummy_obj.vmap()?;
-        for off in 0..obj_size {
-            vmap.try_write8(0x0, off)?;
-        }
         let dummy_mapping = dummy_obj.map_at(
             &vm,
             gpu.unknown_page(),
