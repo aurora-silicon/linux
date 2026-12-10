@@ -30,7 +30,7 @@ owner's spares, and what a queue gives back returns to its owner:
   exactly once.
 
 --mutation allocating-bind / allocating-graph / publication-allocates /
-claim-after-provision / provision-in-enqueue / m5-reset-allocates / free-returned / bind-other-owner / kit-needs-qid /
+claim-after-provision / provision-in-enqueue / m5-reset-allocates / reset-fail-silent / free-returned / bind-other-owner / kit-needs-qid /
 keep-idle / return-before-unmap / submit-no-reclaim / reclaim-unbounded inject a fault and
 must be caught.
 """
@@ -100,6 +100,9 @@ def sources(mutation):
             '        let first = self.backing.gpu_va() + tables as u64;\n',
             '        let first = self.backing.gpu_va() + tables as u64;\n'
             '        let blocks = KVec::<u64>::with_capacity(geometry.blocks, GFP_KERNEL)?;\n', 1)
+    elif mutation == 'reset-fail-silent':
+        files['queue/compute/reserve.rs'] = files['queue/compute/reserve.rs'].replace(
+            '(!kernel::warn_on!(pages.reset().is_err())).then_some(pages)', 'pages.reset().is_ok().then_some(pages)', 1)
     elif mutation == 'free-returned':
         files['runtime.rs'] = files['runtime.rs'].replace(
             '                keep_backing(&self.reserves, &mut vacated);\n', '', 1)
@@ -253,7 +256,7 @@ def compiled(files):
                             .replace('compute::Kit', 'Kit').replace('compute::Vacated', 'Vacated')
                             .replace('compute::reserve::Reserve', 'Reserve').replace('crate::g17::freelist::Pages', 'Pages')
                             .replace('super::DescriptorRing', 'Ring').replace('super::Kit', 'Kit')
-                            .replace('crate::g17::pairs::COMPUTE_CHANNELS_MAX', '3')
+                            .replace('crate::g17::pairs::COMPUTE_CHANNELS_MAX', '3').replace('kernel::warn_on!', 'warn_on!')
                             .replace('self.reserves.push_within_capacity(new)', 'push_within(&mut self.reserves, new)'))
     source = r'''
 #![allow(dead_code)]
@@ -267,6 +270,8 @@ static FREED: AtomicUsize = AtomicUsize::new(0);
 static ALIASES: AtomicUsize = AtomicUsize::new(0);
 static RESET_FAILS: AtomicBool = AtomicBool::new(false);
 static NOTIFIED: AtomicUsize = AtomicUsize::new(0);
+static WARNED: AtomicUsize = AtomicUsize::new(0);
+macro_rules! warn_on { ($c:expr) => {{ let c = $c; if c { WARNED.fetch_add(1, Ordering::SeqCst); } c }} }
 struct Pages(usize, bool);
 impl Pages {
     fn new(blocks: usize) -> Self { MADE.fetch_add(1, Ordering::SeqCst); Self(blocks, false) }
@@ -387,6 +392,7 @@ fn main() {
     drop(stale);
     RESET_FAILS.store(false, Ordering::SeqCst);
     assert_eq!(FREED.load(Ordering::SeqCst), before + 1, "unreset pages must be freed");
+    assert_eq!(WARNED.load(Ordering::SeqCst), 1, "a reset that cannot fail warns when it does");
     assert!(!registry.owner_reserve(1).unwrap().spares.lock().fits(ComputeCapacity::Blocks(40)));
     // The pool pass frees an idle owner's spares and keeps a claimed owner's.
     let mut deferred = DeferredBatch { vacated: Vec::new(), room: 8 };
@@ -609,7 +615,7 @@ def check(files):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--mutation', choices=['allocating-bind', 'allocating-graph', 'publication-allocates',
-                                               'claim-after-provision', 'provision-in-enqueue', 'm5-reset-allocates', 'free-returned', 'bind-other-owner',
+                                               'claim-after-provision', 'provision-in-enqueue', 'm5-reset-allocates', 'reset-fail-silent', 'free-returned', 'bind-other-owner',
                                                'kit-needs-qid', 'keep-idle', 'return-before-unmap',
                                                'submit-no-reclaim', 'reclaim-unbounded', 'kit-kept-bound',
                                                'kit-dropped-for-sibling', 'kit-freed-without-queue'])

@@ -155,15 +155,16 @@ impl Reserve {
     /// Keeps pages and a ring a queue gave back, off the device mutex and after their client
     /// views are gone ([`super::Vacated`]), and wakes a publication that waits for them. Writing
     /// the pages' tables again allocates nothing and repeats only the checks these pages passed
-    /// when first written, so it does not fail; pages that still could not be written would be
-    /// freed, and the owner's next SUBMIT finds it lacks pages and provisions.
+    /// when first written, so it cannot fail. If it did, the pages are freed with a warning: a
+    /// publication waiting for them would wait out its admission deadline, and the owner's next
+    /// SUBMIT, finding it lacks pages, provisions.
     pub(crate) fn give_back(
         &self,
         pages: Option<crate::g17::freelist::Pages>,
         ring: Option<super::DescriptorRing>,
     ) {
         // Unreset tables would hand the firmware the old free list.
-        let pages = pages.and_then(|mut pages| pages.reset().is_ok().then_some(pages));
+        let pages = pages.and_then(|mut pages| (!kernel::warn_on!(pages.reset().is_err())).then_some(pages));
         let ring = ring.map(|mut ring| {
             ring.clear();
             ring
