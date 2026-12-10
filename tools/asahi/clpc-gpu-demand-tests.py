@@ -450,7 +450,8 @@ struct apple_clpc_gpu {
  unsigned long wake_delay;
 };
 #define WRITE_ONCE(x, v) ((x) = (v))
-struct apple_clpc_ane { int lock; bool active, pending; };
+struct apple_clpc_ane_core { int lock; unsigned int votes; bool active, pending; };
+struct apple_clpc_ane { struct apple_clpc_ane_core *core; bool active; };
 #define spin_lock_irqsave(l, f) ((void)(l), (f) = 0)
 #define spin_unlock_irqrestore(l, f) ((void)(l), (void)(f))
 struct apple_clpc_cluster {
@@ -489,7 +490,7 @@ struct apple_clpc {
  unsigned long gpu_streaming_samples, gpu_dense_samples;
  u64 last_vote_ns;
  struct apple_clpc_gpu *gpu;
- struct apple_clpc_ane *ane;
+ struct apple_clpc_ane_core *ane;
  unsigned int ane_states[APPLE_CLPC_RAILS];
  u32 ane_cluster_khz;
  int ane_cpu;
@@ -749,7 +750,7 @@ static void check_t8142_busy(void) {
 // T8140 ANE work holds its DRAM and fabric states while it runs, a request
 // shorter than one sample is still seen once, and the hold then expires.
 static void check_t8140_ane(void) {
- struct apple_clpc_ane ane={0};
+ struct apple_clpc_ane_core ane={0};
  struct apple_clpc c={.hw=&apple_clpc_hw_t8140,.has_pmc=true,.agent=1,.mask=3,.ane=&ane};
  c.ane_states[APPLE_CLPC_DCS]=c.hw->ane[APPLE_CLPC_DCS];
  c.ane_states[APPLE_CLPC_SOC]=c.hw->ane[APPLE_CLPC_SOC];
@@ -766,7 +767,7 @@ static void check_t8140_ane(void) {
 // T6050 ANE work holds DCS 6 and fabric 2 while it runs (and keeps on-time
 // idle sampling), sees a sub-sample request once, and releases after HOLD_MS.
 static void check_t6050_ane(void) {
- struct apple_clpc_ane ane={0};
+ struct apple_clpc_ane_core ane={0};
  struct apple_clpc c={.hw=&apple_clpc_hw_t6050,.has_pmc=true,.agent=1,.mask=3,.ane=&ane};
  c.ane_states[APPLE_CLPC_DCS]=c.hw->ane[APPLE_CLPC_DCS];
  c.ane_states[APPLE_CLPC_SOC]=c.hw->ane[APPLE_CLPC_SOC];
@@ -786,7 +787,7 @@ static void check_t6050_ane(void) {
 // sample, or the low-power profile, keeps the ANE's fabric 2.
 static void check_t6050_gpu_ane(void) {
  struct apple_clpc_gpu gpu={0};
- struct apple_clpc_ane ane={0};
+ struct apple_clpc_ane_core ane={0};
  struct apple_clpc c={.hw=&t6050_dt_hw,.has_pmc=true,.agent=1,.mask=3,.gpu=&gpu,.ane=&ane};
  c.ane_states[APPLE_CLPC_DCS]=c.hw->ane[APPLE_CLPC_DCS];
  c.ane_states[APPLE_CLPC_SOC]=c.hw->ane[APPLE_CLPC_SOC];
@@ -823,11 +824,11 @@ static void check_t8152_sustain(void) {
 // T8152 ANE work holds DCS 7 and fabric 4 while it runs, sees a sub-sample
 // request once, and releases after HOLD_MS.
 static void check_t8152_ane(void) {
- struct apple_clpc_ane ane={0};
+ struct apple_clpc_ane_core ane={0};
  struct apple_clpc c={.hw=&apple_clpc_hw_t8152,.has_pmc=true,.agent=1,.mask=3,.ane=&ane};
  c.ane_states[APPLE_CLPC_DCS]=c.hw->ane[APPLE_CLPC_DCS];
  c.ane_states[APPLE_CLPC_SOC]=c.hw->ane[APPLE_CLPC_SOC];
- assert(c.hw->ane[APPLE_CLPC_DCS]==7 && c.hw->ane[APPLE_CLPC_SOC]==4 && !c.hw->ane_cluster_khz);
+ assert(c.hw->ane[APPLE_CLPC_DCS]==7 && c.hw->ane[APPLE_CLPC_SOC]==4 && c.hw->ane_cluster_khz==4788000);
  read_error=vote_error=0; pmgr_status=0; pmp_floor=0; jiffies=4000; published=~0u;
  apple_clpc_sample(&c); assert(published==0 && c.last_reason==0);
  ane.active=true; jiffies=4004; apple_clpc_sample(&c);
@@ -841,7 +842,7 @@ static void check_t8152_ane(void) {
 // T6040 ANE work also holds the second P cluster at its qualified frequency,
 // added on first use, for the vote hold after the last request, then drops it.
 static void check_t6040_ane(void) {
- struct apple_clpc_ane ane={0};
+ struct apple_clpc_ane_core ane={0};
  struct apple_clpc c={.hw=&apple_clpc_hw_t6040,.has_pmc=true,.agent=1,.mask=3,.ane=&ane};
  c.ane_states[APPLE_CLPC_DCS]=c.hw->ane[APPLE_CLPC_DCS];
  c.ane_states[APPLE_CLPC_SOC]=c.hw->ane[APPLE_CLPC_SOC];
@@ -1068,7 +1069,7 @@ static void check_t8142(void) {
 // DCS 5 / fabric 2 ANE floor, and carries the 2808 MHz Low Power ceiling.
 static void check_t6041(const struct apple_clpc_hw *hw) {
  struct apple_clpc_gpu gpu={0};
- struct apple_clpc_ane ane={0};
+ struct apple_clpc_ane_core ane={0};
  struct apple_clpc c={.hw=hw,.has_pmc=true,.agent=1,.mask=3,.gpu=&gpu,.ane=&ane};
  c.ane_states[APPLE_CLPC_DCS]=c.hw->ane[APPLE_CLPC_DCS];
  c.ane_states[APPLE_CLPC_SOC]=c.hw->ane[APPLE_CLPC_SOC];
