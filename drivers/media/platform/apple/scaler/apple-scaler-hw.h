@@ -196,8 +196,11 @@ struct apple_scaler;
 struct apple_scaler_ctx;
 struct delayed_work;
 struct device;
+struct mutex;
+struct v4l2_device;
 struct v4l2_m2m_ctx;
 struct v4l2_m2m_dev;
+struct work_struct;
 
 int asc_fill_fmt_kunit(struct v4l2_pix_format_mplane *pix,
 		       const struct v4l2_pix_format_mplane *ref,
@@ -208,11 +211,17 @@ void asc_complete(struct apple_scaler *asc, struct apple_scaler_ctx *ctx, int er
 void asc_disable_irq(struct apple_scaler *asc);
 void asc_enable_irq(struct apple_scaler *asc);
 void asc_submit_regs(struct apple_scaler *asc, int n);
+void asc_free(struct v4l2_device *v4l2_dev);
+void asc_cleanup(void *data);
+void asc_unbind(struct apple_scaler *asc);
 struct apple_scaler *asc_kunit_alloc_dev(struct device *dev,
 					 struct v4l2_m2m_dev *m2m_dev,
 					 bool fw_fronted, void __iomem *regs,
 					 resource_size_t regs_size);
 void asc_kunit_free_dev(struct apple_scaler *asc);
+struct v4l2_device *asc_kunit_v4l2_dev(struct apple_scaler *asc);
+struct mutex *asc_kunit_lock(struct apple_scaler *asc);
+struct work_struct *asc_kunit_attach_msr23(struct apple_scaler *asc);
 struct apple_scaler_ctx *asc_kunit_alloc_ctx(struct apple_scaler *asc,
 					     struct v4l2_m2m_ctx *m2m_ctx);
 void asc_kunit_set_active(struct apple_scaler *asc, struct apple_scaler_ctx *ctx);

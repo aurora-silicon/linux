@@ -1784,6 +1784,7 @@ static void msr23_cancel_work(void *data)
 	struct msr23 *m = data;
 
 	cancel_work_sync(&m->work);
+	m->asc->msr = NULL;
 }
 
 /*
@@ -2154,6 +2155,7 @@ static void msr23_put(void *data)
 	pm_runtime_put_sync_suspend(data);
 }
 
+static int asc_init_m2m(struct apple_scaler *asc);
 static int asc_register_video(struct apple_scaler *asc);
 
 static int asc_v23_probe(struct apple_scaler *asc, struct platform_device *pdev)
@@ -2282,6 +2284,9 @@ start:
 		"MSR23 queues: submit %#llx (firmware took %#llx), status read %#llx (firmware wrote %#llx)\n",
 		m->ring_wptr, readq(m->w[4] + MSR23_Q_SUB_DONE), m->sts_rptr,
 		readq(m->w[4] + MSR23_Q_STS_WRITE));
+	ret = asc_init_m2m(asc);
+	if (ret)
+		return ret;
 	ret = asc_register_video(asc);
 	if (ret)
 		return ret;
@@ -2294,45 +2299,70 @@ out_put:
 	return ret;
 }
 
-static void asc_cleanup(void *data)
+/* The last reference: unbind's, or an open file's on the video node. */
+VISIBLE_IF_KUNIT void asc_free(struct v4l2_device *v4l2_dev)
+{
+	struct apple_scaler *asc = container_of(v4l2_dev, struct apple_scaler, v4l2_dev);
+
+	KUNIT_STATIC_STUB_REDIRECT(asc_free, v4l2_dev);
+	if (asc->m2m_dev)
+		v4l2_m2m_release(asc->m2m_dev);
+	kfree(asc);
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_free);
+
+VISIBLE_IF_KUNIT void asc_cleanup(void *data)
 {
 	struct apple_scaler *asc = data;
 
 	cancel_delayed_work_sync(&asc->watchdog);
-	/*
-	 * devres unwinds in reverse: this runs before msr23_put() powers the
-	 * core down and before msr23_cancel_work(). A job still queued or
-	 * running would touch the m2m device and the registers after them.
-	 */
+	v4l2_device_unregister(&asc->v4l2_dev);
+	v4l2_device_put(&asc->v4l2_dev);
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_cleanup);
+
+/*
+ * Stop new opens and ioctls, drain any live job, cancel pending work, and
+ * mask the direct-MMIO IRQ before devres teardown frees the IRQ, MMIO
+ * windows, and power domains. Any file still open keeps asc and m2m_dev
+ * alive via v4l2_dev until its final release.
+ */
+VISIBLE_IF_KUNIT void asc_unbind(struct apple_scaler *asc)
+{
+	video_unregister_device(&asc->vdev);
+	/* Ioctls and asc_release() take asc->lock; fence them and drain any live job. */
+	mutex_lock(&asc->lock);
+	if (asc->m2m_dev)
+		v4l2_m2m_suspend(asc->m2m_dev);
+	mutex_unlock(&asc->lock);
+	cancel_delayed_work_sync(&asc->watchdog);
 	if (asc->msr)
 		cancel_work_sync(&asc->msr->work);
+	if (!asc->variant->fw_fronted && asc->irq > 0) {
+		asc_disable_irq(asc);
+		asc->irq = 0;
+	}
 	if (asc->perf_dev)
 		pm_runtime_suspend(asc->perf_dev);
-	if (asc->m2m_dev)
-		v4l2_m2m_release(asc->m2m_dev);
-	v4l2_device_unregister(&asc->v4l2_dev);
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_unbind);
+
+static int asc_init_m2m(struct apple_scaler *asc)
+{
+	asc->m2m_dev = v4l2_m2m_init(&asc_m2m_ops);
+	if (IS_ERR(asc->m2m_dev)) {
+		int ret = PTR_ERR(asc->m2m_dev);
+
+		asc->m2m_dev = NULL;
+		return ret;
+	}
+	return 0;
 }
 
 static int asc_register_video(struct apple_scaler *asc)
 {
-	struct device *dev = asc->dev;
-	struct video_device *vdev;
-	int ret;
+	struct video_device *vdev = &asc->vdev;
 
-	ret = v4l2_device_register(dev, &asc->v4l2_dev);
-	if (ret)
-		return ret;
-	ret = devm_add_action_or_reset(dev, asc_cleanup, asc);
-	if (ret)
-		return ret;
-	asc->m2m_dev = v4l2_m2m_init(&asc_m2m_ops);
-	if (IS_ERR(asc->m2m_dev)) {
-		ret = PTR_ERR(asc->m2m_dev);
-		asc->m2m_dev = NULL;
-		return ret;
-	}
-
-	vdev = &asc->vdev;
 	strscpy(vdev->name, ASC_NAME, sizeof(vdev->name));
 	vdev->fops = &asc_fops;
 	vdev->ioctl_ops = &asc_ioctl_ops;
@@ -2437,18 +2467,29 @@ static int asc_probe(struct platform_device *pdev)
 	struct resource *res;
 	int ret;
 
-	asc = devm_kzalloc(dev, sizeof(*asc), GFP_KERNEL);
+	/* Open files can outlive unbind; asc_free() releases this. */
+	asc = kzalloc_obj(*asc);
 	if (!asc)
 		return -ENOMEM;
 	asc->dev = dev;
-	asc->variant = of_device_get_match_data(dev);
-	if (!asc->variant)
-		return -ENODEV;
 	mutex_init(&asc->lock);
 	spin_lock_init(&asc->hw_lock);
 	INIT_DELAYED_WORK(&asc->watchdog, asc_watchdog);
 	asc->need_init = true;
 	platform_set_drvdata(pdev, asc);
+	ret = v4l2_device_register(dev, &asc->v4l2_dev);
+	if (ret) {
+		kfree(asc);
+		return ret;
+	}
+	asc->v4l2_dev.release = asc_free;
+	ret = devm_add_action_or_reset(dev, asc_cleanup, asc);
+	if (ret)
+		return ret;
+
+	asc->variant = of_device_get_match_data(dev);
+	if (!asc->variant)
+		return -ENODEV;
 
 	if (!device_iommu_mapped(dev))
 		return dev_err_probe(dev, -ENODEV, "no IOMMU\n");
@@ -2512,6 +2553,16 @@ static int asc_probe(struct platform_device *pdev)
 	asc->irq = platform_get_irq(pdev, 0);
 	if (asc->irq < 0)
 		return asc->irq;
+
+	ret = asc_init_m2m(asc);
+	if (ret)
+		return ret;
+
+	/*
+	 * Request the IRQ after asc_cleanup() and v4l2_m2m_init() so devm LIFO
+	 * teardown frees and synchronizes the handler before the watchdog is
+	 * cancelled and the last reference can release m2m_dev.
+	 */
 	ret = devm_request_threaded_irq(dev, asc->irq, NULL, asc_irq, IRQF_ONESHOT,
 					dev_name(dev), asc);
 	if (ret)
@@ -2522,9 +2573,7 @@ static int asc_probe(struct platform_device *pdev)
 
 static void asc_remove(struct platform_device *pdev)
 {
-	struct apple_scaler *asc = platform_get_drvdata(pdev);
-
-	video_unregister_device(&asc->vdev);
+	asc_unbind(platform_get_drvdata(pdev));
 }
 
 #if IS_ENABLED(CONFIG_KUNIT)
@@ -2567,11 +2616,40 @@ EXPORT_SYMBOL_IF_KUNIT(asc_kunit_alloc_dev);
 void asc_kunit_free_dev(struct apple_scaler *asc)
 {
 	cancel_delayed_work_sync(&asc->watchdog);
+	if (asc->msr)
+		cancel_work_sync(&asc->msr->work);
 	if (asc->dev)
 		dev_set_drvdata(asc->dev, NULL);
 	kfree(asc);
 }
 EXPORT_SYMBOL_IF_KUNIT(asc_kunit_free_dev);
+
+struct v4l2_device *asc_kunit_v4l2_dev(struct apple_scaler *asc)
+{
+	return &asc->v4l2_dev;
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_kunit_v4l2_dev);
+
+struct mutex *asc_kunit_lock(struct apple_scaler *asc)
+{
+	return &asc->lock;
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_kunit_lock);
+
+struct work_struct *asc_kunit_attach_msr23(struct apple_scaler *asc)
+{
+	struct msr23 *m;
+
+	m = devm_kzalloc(asc->dev, sizeof(*m), GFP_KERNEL);
+	if (!m)
+		return NULL;
+	m->dev = asc->dev;
+	m->asc = asc;
+	INIT_WORK(&m->work, msr23_work);
+	asc->msr = m;
+	return &m->work;
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_kunit_attach_msr23);
 
 struct apple_scaler_ctx *asc_kunit_alloc_ctx(struct apple_scaler *asc,
 					     struct v4l2_m2m_ctx *m2m_ctx)

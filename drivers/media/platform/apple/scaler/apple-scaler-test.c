@@ -19,6 +19,7 @@
 #include <linux/string.h>
 #include <linux/workqueue.h>
 
+#include <media/v4l2-device.h>
 #include <media/v4l2-mem2mem.h>
 #include <media/videobuf2-v4l2.h>
 
@@ -1983,6 +1984,7 @@ struct asc_test_obs {
 	int irq_depth_at_complete;
 	unsigned int disable_irqs;
 	unsigned int enable_irqs;
+	unsigned int frees;
 	unsigned int finishes;
 	int finish_err;
 	bool finish_powered_off;
@@ -2062,6 +2064,15 @@ static void asc_test_stub_enable_irq(struct apple_scaler *asc)
 	obs->irq_depth--;
 }
 
+static void asc_test_stub_free(struct v4l2_device *v4l2_dev)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct asc_test_obs *obs = test ? test->priv : NULL;
+
+	if (obs)
+		obs->frees++;
+}
+
 static void asc_test_stub_complete(struct apple_scaler *asc,
 				   struct apple_scaler_ctx *ctx, int err,
 				   bool powered_off)
@@ -2129,6 +2140,11 @@ static const struct vb2_ops asc_test_vb2_ops = {
 struct asc_test_m2m_priv {
 	struct device *dev;
 	struct mutex lock;	/* serialises test vb2 queues */
+	struct v4l2_m2m_dev *m2m_dev;
+	struct v4l2_m2m_ctx *m2m_ctx;
+	unsigned int pending;
+	unsigned int run_count;
+	bool hold_job;
 };
 
 static int asc_test_queue_init(void *priv, struct vb2_queue *src,
@@ -2160,6 +2176,44 @@ static int asc_test_queue_init(void *priv, struct vb2_queue *src,
 	dst->lock = &p->lock;
 	dst->dev = p->dev;
 	return vb2_queue_init(dst);
+}
+
+static int asc_test_m2m_job_ready(void *priv)
+{
+	struct asc_test_m2m_priv *p = priv;
+
+	return p->pending > 0;
+}
+
+static void asc_test_m2m_run(void *priv)
+{
+	struct asc_test_m2m_priv *p = priv;
+
+	p->pending--;
+	p->run_count++;
+	if (p->hold_job)
+		return;
+	v4l2_m2m_job_finish(p->m2m_dev, p->m2m_ctx);
+}
+
+static const struct v4l2_m2m_ops asc_test_hold_m2m_ops = {
+	.device_run = asc_test_m2m_run,
+	.job_ready = asc_test_m2m_job_ready,
+};
+
+struct asc_test_job_finisher_arg {
+	struct v4l2_m2m_dev *m2m;
+	struct v4l2_m2m_ctx *m2m_ctx;
+	unsigned int delay_ms;
+};
+
+static int asc_test_job_finisher(void *data)
+{
+	struct asc_test_job_finisher_arg *arg = data;
+
+	msleep(arg->delay_ms);
+	v4l2_m2m_job_finish(arg->m2m, arg->m2m_ctx);
+	return 0;
 }
 
 static void asc_test_noop_run(void *priv)
@@ -2372,6 +2426,129 @@ static void asc_test_watchdog_enables_irq_before_finish(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, obs.irq_depth_at_complete, 0);
 }
 
+static void asc_test_msr23_dummy_work(struct work_struct *work)
+{
+	msleep(20);
+}
+
+/*
+ * Unbind must drain any live job, cancel work, disable direct-MMIO IRQ, and
+ * keep asc + m2m_dev alive via v4l2_dev until the last open fd closes.
+ */
+static void asc_test_unbind_drains_job_and_defers_free(struct kunit *test)
+{
+	struct asc_test_obs obs = {};
+	struct asc_test_m2m_priv *priv;
+	struct asc_test_job_finisher_arg fin;
+	struct v4l2_device *v4l2;
+	struct v4l2_m2m_dev *m2m;
+	struct apple_scaler *asc;
+	struct task_struct *t;
+	struct work_struct *mw;
+	struct device *dev;
+
+	/* Direct-MMIO path: active job, armed watchdog, IRQ, and open fd. */
+	dev = kunit_device_register(test, "asc-unbind-mmio");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	m2m = v4l2_m2m_init(&asc_test_hold_m2m_ops);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, m2m);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_release_m2m_action, m2m), 0);
+
+	asc = asc_kunit_alloc_dev(dev, m2m, false, NULL, 0);
+	KUNIT_ASSERT_NOT_NULL(test, asc);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_free_dev_action, asc), 0);
+	v4l2 = asc_kunit_v4l2_dev(asc);
+	KUNIT_ASSERT_EQ(test, v4l2_device_register(dev, v4l2), 0);
+	v4l2->release = asc_free;
+	v4l2_device_get(v4l2);	/* Open /dev/videoN file descriptor. */
+
+	priv = kunit_kzalloc(test, sizeof(*priv), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, priv);
+	priv->dev = dev;
+	priv->m2m_dev = m2m;
+	priv->hold_job = true;
+	mutex_init(&priv->lock);
+	priv->m2m_ctx = v4l2_m2m_ctx_init(m2m, priv, asc_test_queue_init);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, priv->m2m_ctx);
+	v4l2_m2m_set_src_buffered(priv->m2m_ctx, true);
+	v4l2_m2m_set_dst_buffered(priv->m2m_ctx, true);
+	v4l2_m2m_get_src_vq(priv->m2m_ctx)->streaming = 1;
+	v4l2_m2m_get_dst_vq(priv->m2m_ctx)->streaming = 1;
+
+	test->priv = &obs;
+	kunit_activate_static_stub(test, asc_disable_irq, asc_test_stub_disable_irq);
+	kunit_activate_static_stub(test, asc_free, asc_test_stub_free);
+
+	/* Start one job and arm the watchdog. */
+	priv->pending = 1;
+	v4l2_m2m_try_schedule(priv->m2m_ctx);
+	KUNIT_ASSERT_PTR_EQ(test, v4l2_m2m_get_curr_priv(m2m), priv);
+	mod_delayed_work(system_percpu_wq, asc_kunit_watchdog(asc), msecs_to_jiffies(60000));
+	KUNIT_ASSERT_TRUE(test, delayed_work_pending(asc_kunit_watchdog(asc)));
+
+	fin = (struct asc_test_job_finisher_arg){
+		.m2m = m2m,
+		.m2m_ctx = priv->m2m_ctx,
+		.delay_ms = 20,
+	};
+	t = kthread_run(asc_test_job_finisher, &fin, "asc-unbind-fin");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, t);
+
+	asc_unbind(asc);
+	KUNIT_EXPECT_NULL(test, v4l2_m2m_get_curr_priv(m2m));
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(asc_kunit_watchdog(asc)));
+	KUNIT_EXPECT_EQ(test, obs.disable_irqs, 1U);
+
+	/* Queue is paused: further schedules must not start new jobs. */
+	priv->pending = 1;
+	v4l2_m2m_try_schedule(priv->m2m_ctx);
+	KUNIT_EXPECT_EQ(test, priv->run_count, 1U);
+
+	/* Devres teardown drops unbind's ref, not the open fd's ref. */
+	asc_cleanup(asc);
+	KUNIT_EXPECT_EQ(test, obs.frees, 0U);
+
+	/* Post-unbind close (asc_release) can safely lock and release m2m_ctx. */
+	mutex_lock(asc_kunit_lock(asc));
+	v4l2_m2m_ctx_release(priv->m2m_ctx);
+	mutex_unlock(asc_kunit_lock(asc));
+	KUNIT_EXPECT_EQ(test, obs.frees, 0U);
+
+	/* Final video_put -> v4l2_device_put frees asc exactly once. */
+	v4l2_device_put(v4l2);
+	KUNIT_EXPECT_EQ(test, obs.frees, 1U);
+
+	/* Firmware-fronted (MSR23) path: cancels msr->work, no IRQ disable. */
+	obs = (struct asc_test_obs){};
+	dev = kunit_device_register(test, "asc-unbind-fw");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	m2m = v4l2_m2m_init(&asc_test_hold_m2m_ops);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, m2m);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_release_m2m_action, m2m), 0);
+
+	asc = asc_kunit_alloc_dev(dev, m2m, true, NULL, 0);
+	KUNIT_ASSERT_NOT_NULL(test, asc);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_free_dev_action, asc), 0);
+	v4l2 = asc_kunit_v4l2_dev(asc);
+	KUNIT_ASSERT_EQ(test, v4l2_device_register(dev, v4l2), 0);
+	v4l2->release = asc_free;
+	v4l2_device_get(v4l2);
+
+	mw = asc_kunit_attach_msr23(asc);
+	KUNIT_ASSERT_NOT_NULL(test, mw);
+	mw->func = asc_test_msr23_dummy_work;
+	queue_work(system_dfl_wq, mw);
+
+	asc_unbind(asc);
+	KUNIT_EXPECT_EQ(test, obs.disable_irqs, 0U);
+	KUNIT_EXPECT_FALSE(test, work_busy(mw) != 0);
+
+	asc_cleanup(asc);
+	KUNIT_EXPECT_EQ(test, obs.frees, 0U);
+	v4l2_device_put(v4l2);
+	KUNIT_EXPECT_EQ(test, obs.frees, 1U);
+}
+
 static struct kunit_case asc_test_cases[] = {
 	KUNIT_CASE_PARAM(asc_test_csc, asc_csc_gen_params),
 	KUNIT_CASE(asc_test_csc_rejects),
@@ -2402,6 +2579,7 @@ static struct kunit_case asc_test_cases[] = {
 	KUNIT_CASE(asc_test_watchdog_armed_before_start),
 	KUNIT_CASE(asc_test_irq_syncs_watchdog_before_finish),
 	KUNIT_CASE(asc_test_watchdog_enables_irq_before_finish),
+	KUNIT_CASE(asc_test_unbind_drains_job_and_defers_free),
 	{}
 };
 
