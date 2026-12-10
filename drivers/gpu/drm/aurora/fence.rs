@@ -285,6 +285,8 @@ pub(crate) struct StampSlot {
     /// (a recovery cancelled it), or failed with a later entry since retired after it. Their
     /// WorkNodes go back without waiting for a count that never comes (`Vm`'s leases).
     settled_unfinished: AtomicU64,
+    /// `StampSlotInner::retired_stamp`, readable without the IRQ-off lock (`retired_lockless`).
+    retired_mirror: AtomicU64,
 }
 
 // SAFETY: All interior state is synchronized by `SpinLockIrq`.
@@ -322,6 +324,7 @@ impl StampSlot {
                 covered: [0; 3],
             }),
             settled_unfinished: AtomicU64::new(0),
+            retired_mirror: AtomicU64::new(base_stamp),
         })
     }
 
@@ -341,9 +344,11 @@ impl StampSlot {
         self.inner.lock().next_stamp
     }
 
+    /// The newest stamp retired, without taking the slot's IRQ-off lock: a value
+    /// `StampSlotInner::retired_stamp` had, never ahead of it.
     #[inline]
-    pub(crate) fn retired_stamp(&self) -> u64 {
-        self.inner.lock().retired_stamp
+    pub(crate) fn retired_lockless(&self) -> u64 {
+        self.retired_mirror.load(Ordering::Acquire)
     }
 
     /// Whether the entry with `stamp` ended without firmware counting its completion (see
@@ -369,6 +374,7 @@ impl StampSlot {
         if g.head == g.tail && base_stamp > g.next_stamp {
             g.next_stamp = base_stamp;
             g.retired_stamp = base_stamp;
+            self.retired_mirror.store(base_stamp, Ordering::Release);
         }
     }
 
@@ -615,6 +621,8 @@ impl StampSlot {
                 g.tail = g.tail.wrapping_add(1);
                 retired += 1;
             }
+            self.retired_mirror
+                .store(g.retired_stamp, Ordering::Release);
         }
 
         /* Signal dma_fences outside our leaf lock */

@@ -524,7 +524,7 @@ mod tests {
         let retired = slot.retire_hardirq(1, 1234);
         assert_eq!(retired, 3);
         assert_eq!(slot.in_flight(), 0);
-        assert_eq!(slot.retired_stamp(), 0x0100_0001);
+        assert_eq!(slot.retired_lockless(), 0x0100_0001);
     }
 
     #[test]

@@ -1101,7 +1101,7 @@ struct WnClaim<'a> {
 impl WnClaim<'_> {
     /// Keep the WorkNode for the committed command of `slot` with `stamp`, until that stamp
     /// retired and firmware counted `min_comp` completions in the WorkNode, which lives in
-    /// `ctx_cpu` (any queue of the VM then takes it back: `Vm::reclaim_sksm_wns`).
+    /// `ctx_cpu` (any queue of the VM then takes it back: `Vm::claim_sksm_wn`).
     fn keep(self, slot: &StampSlot, stamp: u64, ctx_cpu: *mut u8, min_comp: u32) -> (u32, usize) {
         let wn_off = 0x4000 + self.idx * 0x100;
         // SAFETY: `ctx_state` is 48 KiB; `wn_off + 0x0c < 0x8000`.
@@ -1127,21 +1127,13 @@ impl Drop for WnClaim<'_> {
     }
 }
 
-/// Claim the next monotonic SKSM `WorkNode` word (`0x40, 0x41, ..., 0x7e, 0x80, ...`,
-/// skipping `idx == 63`) that no queue of `vm`'s address space holds, taking back first the
-/// WorkNodes of the VM's completed commands. Every WorkNode held means as many commands of the
-/// VM in flight: wait for one to complete.
+/// Claim the next SKSM `WorkNode` word no queue of `vm`'s address space holds
+/// (`Vm::claim_sksm_wn`). Every WorkNode held means as many commands of the VM in flight: wait
+/// for one to complete.
 fn alloc_sksm_wn<'a>(fw: &Firmware, vm: &'a Vm, wn_next: &mut u32) -> Result<WnClaim<'a>> {
     for _ in 0..5000u32 {
-        vm.reclaim_sksm_wns();
-        for _ in 0..64 {
-            let word = *wn_next;
-            let next = word.wrapping_add(1);
-            *wn_next = if next < 0x40 { 0x40 } else { next };
-            let idx = (word & 63) as usize;
-            if vm.try_claim_sksm_wn(idx) {
-                return Ok(WnClaim { vm, idx, word });
-            }
+        if let Some((idx, word)) = vm.claim_sksm_wn(wn_next) {
+            return Ok(WnClaim { vm, idx, word });
         }
         if !fw.is_healthy() {
             return Err(EIO);

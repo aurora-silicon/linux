@@ -328,7 +328,7 @@ impl WnLease {
         unsafe {
             let slot = &*self.slot;
             slot.settled_unfinished(self.stamp)
-                || (slot.retired_stamp() >= self.stamp
+                || (slot.retired_lockless() >= self.stamp
                     && u32::from_le(core::ptr::read_volatile(self.comp)) >= self.min_comp)
         }
     }
@@ -511,16 +511,34 @@ impl Vm {
         self.active_queues.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// Claim WorkNode `idx` for a command being prepared; `release_sksm_wn` gives it back if
-    /// the command never commits, `lease_sksm_wn` keeps it until the command completed.
-    pub(crate) fn try_claim_sksm_wn(&self, idx: usize) -> bool {
+    /// Claim the next WorkNode word from `wn_next` (`0x40, 0x41, ..., 0x7e, 0x80, ...`, skipping
+    /// `idx == 63`) whose index no command of the VM holds: free, or leased by a command that
+    /// completed, which is taken back here. Only the candidates are looked at, without any
+    /// slot's IRQ-off lock (`StampSlot::retired_lockless`), so a claim costs one VM lock and
+    /// usually one check. `release_sksm_wn` gives it back if the command never commits,
+    /// `lease_sksm_wn` keeps it until the command completed. `None`: all 63 are in flight.
+    pub(crate) fn claim_sksm_wn(&self, wn_next: &mut u32) -> Option<(usize, u32)> {
         let mut t = self.sksm_wn.lock();
-        let bit = 1u64 << idx;
-        if idx >= SKSM_WN_COUNT || t.claimed & bit != 0 {
-            return false;
+        for _ in 0..64 {
+            let word = *wn_next;
+            let next = word.wrapping_add(1);
+            *wn_next = if next < 0x40 { 0x40 } else { next };
+            let idx = (word & 63) as usize;
+            if idx >= SKSM_WN_COUNT {
+                continue;
+            }
+            let bit = 1u64 << idx;
+            if t.claimed & bit != 0 {
+                /* Claimed by a kick still preparing (no lease yet), or still in flight. */
+                if !t.lease[idx].is_some_and(|l| l.completed()) {
+                    continue;
+                }
+                t.lease[idx] = None;
+            }
+            t.claimed |= bit;
+            return Some((idx, word));
         }
-        t.claimed |= bit;
-        true
+        None
     }
 
     pub(crate) fn release_sksm_wn(&self, idx: usize) {
@@ -535,17 +553,6 @@ impl Vm {
     pub(crate) fn lease_sksm_wn(&self, idx: usize, lease: WnLease) {
         if idx < SKSM_WN_COUNT {
             self.sksm_wn.lock().lease[idx] = Some(lease);
-        }
-    }
-
-    /// Take back every WorkNode whose command completed, whichever queue of the VM leased it.
-    pub(crate) fn reclaim_sksm_wns(&self) {
-        let mut t = self.sksm_wn.lock();
-        for idx in 0..SKSM_WN_COUNT {
-            if t.lease[idx].is_some_and(|l| l.completed()) {
-                t.lease[idx] = None;
-                t.claimed &= !(1u64 << idx);
-            }
         }
     }
 
