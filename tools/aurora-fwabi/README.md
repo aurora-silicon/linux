@@ -64,6 +64,12 @@ that must fail.
   Pro/Max/Ultra class (G13X) carries the same SGX-relative slots as the M1
   (G13G); its chips get facts with its 27.2 table.
 
+- `gpu-cluster-check.py`: the `clusters` entry of
+  `drivers/gpu/drm/asahi/gpu-fw-facts.json` (the objects of the two shared
+  init-data allocations in order, and their packing rule) against the
+  cluster offsets and sizes in `g18/fw/`, `m5/` and `g17/fw/m5/initdata.rs`,
+  and against the order in which the driver's own layout functions list the
+  same objects.
 - `gpu-struct-check.py`: `drivers/gpu/drm/asahi/gpu-initdata-fields.json`
   (per firmware build, GPU and init-data object, the fields the macOS GPU
   driver stores to when it builds the init data, from the restore image's
