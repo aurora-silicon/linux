@@ -4858,6 +4858,125 @@ mod tests {
         assert!(!group(R::Render([0, 0]), true, true, false, fence::MAX_REPLAYS - 1).exhausted);
     }
 
+    /// A G17P queue's compute and render are decided apart after a restart, as stock decides each
+    /// render pair and compute queue (`Queue::settle_engine`): a dropped command another engine's
+    /// command waited for in firmware is never published again (`fence::consumed`, stock
+    /// `has_firmware_consumer`), and that consumer fails at its retirement once the producer
+    /// failed, though firmware ran it (`StampEntry::producer`, stock `check_firmware_producers`).
+    /// A compute command that waits for nothing no longer fails the renders dropped beside it:
+    /// decided together, as on J700 conc-fault-b arm 1 (asid 12, QID 48: "36 commands ... cannot
+    /// all run again in order and fail"), they all failed.
+    #[test]
+    fn test_g17p_restart_engines_apart() {
+        use fence::{decide_replay, FwTimes, ReplayDecision as D, SetMember};
+        use kernel::dma_fence::RawDmaFence;
+        extern "C" fn noop(_: *mut core::ffi::c_void) {}
+        let worker = ok!(shim::Backlog::new(noop, core::ptr::null_mut()));
+        let new_slot = |qid| {
+            kernel::sync::Arc::pin_init(
+                fence::StampSlot::new_with_base(qid, 0, core::ptr::null_mut()),
+                GFP_KERNEL,
+            )
+        };
+        // SAFETY: the fences are live; `error` is read after they signalled.
+        let error = |f: &kernel::dma_fence::Fence| unsafe { (*f.raw()).error };
+        let decide = |slot: &fence::StampSlot, out: &mut KVec<SetMember>| {
+            out.clear();
+            slot.restart_set(out);
+            decide_replay(out.iter().map(|m| m.group))
+        };
+        let mut members = KVec::new();
+        ok!(members.reserve(fence::STAMP_RING_SIZE, GFP_KERNEL));
+        let unrun: [u64; 2] = [0, 0];
+
+        /* A render r1 and a compute command c1 that waits for it in firmware (`prior_render`),
+         * both pending and unstarted at the restart. */
+        let (rend, comp) = (ok!(new_slot(1)), ok!(new_slot(33)));
+        rend.set_replay_worker(worker.as_raw());
+        comp.set_replay_worker(worker.as_raw());
+        let (r1, s1) = ok!(rend.push_full(
+            &mut ok!(rend.prepare(false)),
+            None,
+            FwTimes::G17pRender(unrun.as_ptr()),
+        ));
+        let mut c1_words: [u64; 2] = [0, 0];
+        let (c1, cs1) = ok!(comp.push_full(
+            &mut ok!(comp.prepare(true)),
+            None,
+            FwTimes::G17pCompute([0; 2]),
+        ));
+        comp.set_ticks(cs1, c1_words.as_ptr());
+        comp.set_kick(cs1, 0x301);
+        rend.note_firmware_consumer(&r1);
+        comp.set_producer(cs1, &r1);
+        assert_eq!(rend.mark_g17p_restart(false), (0, 1));
+        assert_eq!(comp.mark_g17p_restart(false), (0, 1));
+        /* Firmware retires r1 without running it; c1's wait ends with that, and c1 runs. */
+        assert_eq!(rend.retire_hardirq(s1, 1), 0);
+        c1_words = [10, 20];
+        core::hint::black_box(&c1_words);
+        comp.note_compute_record(0x301, 10, 20);
+        assert_eq!(comp.retire_hardirq(cs1, 1), 0);
+        /* r1 has a consumer: never published again; its set fails. */
+        assert_eq!(decide(&rend, &mut members), D::Fail);
+        assert!(ok!(members.first()).group.lost);
+        rend.abort_all(ENODATA);
+        assert_eq!(error(&r1), ENODATA.to_errno());
+        /* c1 ran before anything of its own engine was dropped: it retires as before, and fails
+         * with ECANCELED, its producer having failed. */
+        assert_eq!(decide(&comp, &mut members), D::Wait);
+        assert!(ok!(members.first()).group.ran);
+        comp.release_kept(ok!(members.first()).published);
+        assert!(shim::fence_is_signaled(c1.raw()));
+        assert_eq!(error(&c1), ECANCELED.to_errno());
+
+        /* Renders r2 and r3 dropped beside a compute command c2 that waits for none of them, all
+         * unstarted at the restart; c2 runs after it, between them in publication order. */
+        let (rend, comp) = (ok!(new_slot(3)), ok!(new_slot(34)));
+        rend.set_replay_worker(worker.as_raw());
+        comp.set_replay_worker(worker.as_raw());
+        let (r2, s2) = ok!(rend.push_full(
+            &mut ok!(rend.prepare(false)),
+            None,
+            FwTimes::G17pRender(unrun.as_ptr()),
+        ));
+        let mut c2_words: [u64; 2] = [0, 0];
+        let (c2, cs2) = ok!(comp.push_full(
+            &mut ok!(comp.prepare(true)),
+            None,
+            FwTimes::G17pCompute([0; 2]),
+        ));
+        comp.set_ticks(cs2, c2_words.as_ptr());
+        comp.set_kick(cs2, 0x302);
+        let (r3, s3) = ok!(rend.push_full(
+            &mut ok!(rend.prepare(false)),
+            None,
+            FwTimes::G17pRender(unrun.as_ptr()),
+        ));
+        assert_eq!(rend.mark_g17p_restart(false), (0, 2));
+        assert_eq!(comp.mark_g17p_restart(false), (0, 1));
+        assert_eq!(rend.retire_hardirq(s2, 1), 0);
+        assert_eq!(rend.retire_hardirq(s3, 1), 0);
+        c2_words = [30, 40];
+        core::hint::black_box(&c2_words);
+        comp.note_compute_record(0x302, 30, 40);
+        assert_eq!(comp.retire_hardirq(cs2, 1), 0);
+        /* Decided together, in publication order, c2 ran after a dropped render: all failed. */
+        let mut joint = KVec::new();
+        ok!(joint.reserve(2 * fence::STAMP_RING_SIZE, GFP_KERNEL));
+        rend.restart_set(&mut joint);
+        comp.restart_set(&mut joint);
+        joint.sort_unstable_by_key(|m| m.published);
+        assert_eq!(decide_replay(joint.iter().map(|m| m.group)), D::Fail);
+        /* Apart: the renders are published again, and c2 retires as before. */
+        assert_eq!(decide(&rend, &mut members), D::Replay);
+        assert_eq!(decide(&comp, &mut members), D::Wait);
+        comp.release_kept(ok!(members.first()).published);
+        assert_eq!(error(&c2), 0);
+        assert!(!shim::fence_is_signaled(r2.raw()) && !shim::fence_is_signaled(r3.raw()));
+        rend.abort_all(ENODATA);
+    }
+
     /// Work a G17P restart kept and firmware then retired unexecuted is held for its queue's
     /// decision, taken out, and published again under the fence it had; a replay push undone
     /// leaves that fence to its queue; work that ran first retires as before; a set where

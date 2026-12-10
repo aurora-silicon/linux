@@ -6891,22 +6891,35 @@ impl Firmware {
         }
     }
 
-    /// G17P: what queue `qid` (of ASID `asid`) did with `n` commands a restart dropped
-    /// unexecuted (`Queue::settle_restart`), `what` saying it.
-    pub(crate) fn note_restart_replay(&self, qid: u32, asid: u32, n: usize, what: &str) {
+    /// G17P: what queue `qid` (of ASID `asid`) did with `n` commands of its `engine` (compute or
+    /// render) a restart dropped unexecuted (`Queue::settle_engine`), `what` saying it, with the
+    /// set's `members` when it failed (`queue::RestartList`).
+    pub(crate) fn note_restart_replay(
+        &self,
+        qid: u32,
+        asid: u32,
+        n: usize,
+        engine: &str,
+        what: &str,
+        members: &str,
+    ) {
         if self.raw_dev.is_null() {
             return;
         }
         // SAFETY: `raw_dev` is live for `Firmware` lifetime.
         let dev: &kernel::device::Device =
             unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+        let sep = if members.is_empty() { "" } else { ":" };
         dev_warn!(
             dev,
-            "G17P queue {} (asid {}): {} commands a GPU restart dropped unexecuted {}\n",
+            "G17P queue {} (asid {}): {} {} commands a GPU restart dropped unexecuted {}{}{}\n",
             qid,
             asid,
             n,
+            engine,
             what,
+            sep,
+            members,
         );
     }
 

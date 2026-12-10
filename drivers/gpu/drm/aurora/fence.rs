@@ -438,6 +438,15 @@ struct StampEntry {
     /// Published again with the account it had (`prepare_replay`), which the watchdog takes up
     /// once (`take_head_carry`).
     watch_carried: bool,
+    /// G17P: a command of the queue's other engine waits for it in firmware
+    /// (`note_firmware_consumer`): dropped by a restart, it is never published again, since that
+    /// wait ended when firmware retired it (stock `has_firmware_consumer`,
+    /// g17/completion.rs:808-815).
+    firmware_consumer: bool,
+    /// G17P: the other engine's command it waits for in firmware (`set_producer`): if that one
+    /// fails, this one fails at its retirement too, though firmware ran it (stock
+    /// `check_firmware_producers`, g17/job.rs:292-302).
+    producer: Option<Fence>,
 }
 
 /// What the SKSM watchdog has granted a command (`fw::HeadWatch`): when it first reached the head
@@ -469,6 +478,8 @@ impl StampEntry {
             ticks: core::ptr::null(),
             watch: None,
             watch_carried: false,
+            firmware_consumer: false,
+            producer: None,
         }
     }
 }
@@ -639,6 +650,19 @@ pub(crate) fn restart_group(
     group
 }
 
+/// `group` of a command another engine's command waits for in firmware (`consumer`): dropped,
+/// it is lost, never published again, since the consumer's wait ended when firmware retired it
+/// and the consumer may have read what it never wrote (stock `replay_abandoned`, `lost = ... ||
+/// has_firmware_consumer()`, g17/queue/render.rs:3086-3096; compute's replay candidate,
+/// g17/queue/compute.rs:1726-1736).
+pub(crate) fn consumed(mut group: ReplayGroup, consumer: bool) -> ReplayGroup {
+    if consumer && group.abandoned {
+        group.abandoned = false;
+        group.lost = true;
+    }
+    group
+}
+
 /// One pending command of a G17P slot in its queue's decision after a restart (`restart_set`).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SetMember {
@@ -655,7 +679,6 @@ pub(crate) struct SetMember {
 /// A command a restart dropped, taken from its slot to be published again (`take_set`).
 pub(crate) struct Parked {
     pub(crate) stamp: u64,
-    pub(crate) published: u64,
     pub(crate) fence: Fence,
     pub(crate) timestamps: Option<KVec<TimestampWrite>>,
     /// Its republications so far.
@@ -1161,6 +1184,8 @@ impl StampSlot {
                 ticks: core::ptr::null(),
                 watch: prep.watch,
                 watch_carried: prep.watch.is_some(),
+                firmware_consumer: false,
+                producer: None,
             },
         );
         g.head = g.head.wrapping_add(1);
@@ -1386,7 +1411,10 @@ impl StampSlot {
             let member = SetMember {
                 published: e.published,
                 stamp: e.stamp_value,
-                group: restart_group(record, covered, kept, e.failed.is_some(), e.replays),
+                group: consumed(
+                    restart_group(record, covered, kept, e.failed.is_some(), e.replays),
+                    e.firmware_consumer,
+                ),
                 kept_compute: kept
                     && !covered
                     && e.failed.is_none()
@@ -1433,7 +1461,6 @@ impl StampSlot {
             let e = &mut g.ring[idx];
             let parked = Parked {
                 stamp: e.stamp_value,
-                published: e.published,
                 fence,
                 timestamps: e.timestamps.take(),
                 replays: e.replays,
@@ -1892,6 +1919,42 @@ impl StampSlot {
             .clone()
     }
 
+    /// G17P: the pending command with fence `producer` has a consumer, a command of the queue's
+    /// other engine that waits for it in firmware and was published (`StampEntry::
+    /// firmware_consumer`; stock marks it once the consumer is visible, g17/queue/compute.rs:
+    /// 3020, 4325-4333). Nothing when it retired already.
+    pub(crate) fn note_firmware_consumer(&self, producer: &Fence) {
+        let mut g = self.inner.lock();
+        let mut i = g.tail;
+        while i != g.head {
+            let idx = i & STAMP_RING_MASK;
+            if g.ring[idx]
+                .fence
+                .as_ref()
+                .is_some_and(|f| f.raw() == producer.raw())
+            {
+                g.ring[idx].firmware_consumer = true;
+                return;
+            }
+            i = i.wrapping_add(1);
+        }
+    }
+
+    /// G17P: pending command `stamp` waits in firmware for the other engine's command with fence
+    /// `producer` (`StampEntry::producer`), which its retirement checks.
+    pub(crate) fn set_producer(&self, stamp: u64, producer: &Fence) {
+        let mut g = self.inner.lock();
+        let mut i = g.tail;
+        while i != g.head {
+            let idx = i & STAMP_RING_MASK;
+            if g.ring[idx].stamp_value == stamp {
+                g.ring[idx].producer = Some(producer.clone());
+                return;
+            }
+            i = i.wrapping_add(1);
+        }
+    }
+
     /// Retire every pending entry up to the 24-bit hardware stamp `hw_stamp` (`raw / 0x100`),
     /// in any context. Returns the number of fences retired.
     pub(crate) fn retire_hardirq(&self, hw_stamp: u64, gpu_ts: u64) -> u32 {
@@ -1981,6 +2044,18 @@ impl StampSlot {
                     || (failed.is_none() && ticks.is_none() && g.ring[idx].unstarted_at_restart)
                 {
                     failed = Some(ENODATA);
+                    ticks = None;
+                }
+                /* The other engine's command it waited for in firmware failed: it fails too,
+                 * with ECANCELED, though firmware ran it (stock `check_firmware_producers` and
+                 * `PRODUCER_FAILED`, g17/job.rs:292-302, g17/dependency.rs:25). */
+                if failed.is_none()
+                    && g.ring[idx]
+                        .producer
+                        .as_ref()
+                        .is_some_and(|p| shim::fence_error(p.raw()) < 0)
+                {
+                    failed = Some(ECANCELED);
                     ticks = None;
                 }
                 if stamp > g.retired_stamp {

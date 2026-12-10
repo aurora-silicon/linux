@@ -5449,9 +5449,10 @@ struct QueueInner {
     /// Classic: when the command now waiting for room on a full submit channel first found it
     /// full (`await_fw`).
     classic_room_since: Option<u64>,
-    /// When the work a G17P restart kept was first seen to replay or fail
-    /// (`Queue::settle_restart`), for the second look `ABANDON_GRACE_NS` later; 0 for none.
-    replay_seen: u64,
+    /// When the work a G17P restart kept on each engine (`RETAINED_COMPUTE`, `RETAINED_RENDER`)
+    /// was first seen to replay or fail (`Queue::settle_engine`), for the second look
+    /// `ABANDON_GRACE_NS` later; 0 for none.
+    replay_seen: [u64; 2],
     destroyed: bool,
     /// Which close took the queue's firmware state (`Closed`).
     closed: Closed,
@@ -5645,6 +5646,80 @@ struct Deferred {
 struct Replayed {
     parked: Parked,
     producer: Option<Fence>,
+}
+
+/// The members of a G17P engine's restart set for its log line (`Queue::settle_engine`), each
+/// as its stamp and what it is: `R` ran, `D` dropped and replayable, `L` lost (started, not kept,
+/// or with a consumer), `W` not retired yet, `F` failed, `x` released, `*` exhausted, `?` not
+/// retained. Truncated with `...` past its room.
+pub(crate) struct RestartList {
+    buf: [u8; 384],
+    len: usize,
+}
+
+impl RestartList {
+    pub(crate) const fn new() -> Self {
+        Self {
+            buf: [0; 384],
+            len: 0,
+        }
+    }
+
+    /// Add `m`, which the queue still keeps to publish again if `retained`.
+    pub(crate) fn push(&mut self, m: &SetMember, retained: bool) {
+        let g = m.group;
+        let what = if m.released {
+            'x'
+        } else if !g.innocent {
+            'F'
+        } else if g.ran {
+            'R'
+        } else if g.lost {
+            'L'
+        } else if g.abandoned {
+            'D'
+        } else {
+            'W'
+        };
+        let star = if g.exhausted { "*" } else { "" };
+        let q = if retained { "" } else { "?" };
+        let _ =
+            core::fmt::Write::write_fmt(self, format_args!(" {}:{}{}{}", m.stamp, what, star, q));
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        self.buf
+            .get(..self.len)
+            .and_then(|b| core::str::from_utf8(b).ok())
+            .unwrap_or("")
+    }
+}
+
+impl core::fmt::Write for RestartList {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        const MORE: &[u8] = b" ...";
+        let room = self.buf.len() - MORE.len();
+        if self.len > room {
+            return Err(core::fmt::Error);
+        }
+        let take = s.len().min(room - self.len);
+        let (Some(dst), Some(src)) = (
+            self.buf.get_mut(self.len..self.len + take),
+            s.as_bytes().get(..take),
+        ) else {
+            return Err(core::fmt::Error);
+        };
+        dst.copy_from_slice(src);
+        self.len += take;
+        if take < s.len() {
+            if let Some(dst) = self.buf.get_mut(self.len..self.len + MORE.len()) {
+                dst.copy_from_slice(MORE);
+                self.len += MORE.len();
+            }
+            return Err(core::fmt::Error);
+        }
+        Ok(())
+    }
 }
 
 impl Deferred {
@@ -6301,7 +6376,7 @@ impl Queue {
                     pending_comp_ts: false,
                     last_sksm_reset_gen: 0,
                     classic_room_since: None,
-                    replay_seen: 0,
+                    replay_seen: [0; 2],
                     destroyed: false,
                     closed: Closed::Open,
                     cmds_scratch: KVec::new(),
@@ -8723,6 +8798,12 @@ impl Queue {
                             }
                             g.last_comp_kick[comp_ch] = Some((comp_qid, kick_ts));
                             if !is_m5 {
+                                /* The render it waits for in firmware has a consumer now, and
+                                 * fails this command at its retirement if it fails. */
+                                if let Some(p) = producer.as_ref() {
+                                    self.render_stamp_slot.note_firmware_consumer(p);
+                                    comp_slot.set_producer(stamp_val, p);
+                                }
                                 g.retain(RETAINED_COMPUTE, stamp_val, cmd, producer);
                             }
                             g.comp_seq += 1;
@@ -9974,6 +10055,11 @@ impl Queue {
                         let fs_qid_rec = sr.fs_qid;
                         g.last_fs_kick[rend_pair] = Some((fs_qid_rec, kick_ts));
                         if !is_m5 {
+                            /* As for compute: the compute command it waits for in firmware. */
+                            if let Some(p) = producer.as_ref() {
+                                self.stamp_slot.note_firmware_consumer(p);
+                                rend_slot.set_producer(stamp_val, p);
+                            }
                             g.retain(RETAINED_RENDER, stamp_val, cmd, producer);
                         }
                         g.render_live_seq = g.render_live_seq.wrapping_add(1);
@@ -10509,36 +10595,50 @@ impl Queue {
         })
     }
 
-    /// G17P: decide on the work a firmware restart kept on the queue's compute channel and
-    /// render pair (`StampSlot::mark_g17p_restart`), which its slots hold once firmware retired
-    /// it, with everything after it (`StampSlot::restart_set`). The two slots' pending commands
-    /// form one set, in publication order, decided as stock decides a pair's
-    /// (`replay_abandoned`, g17/queue/render.rs:3031-3192; `decide_replay`):
-    /// - commands that ran before anything was dropped retire as before;
-    /// - a set firmware retired whole without running any of it is published again, in its
-    ///   order and under its fences, ahead of every kept KICK (`Deferred::replay`);
-    /// - a set where something ran after a dropped command, or a dropped command started, fails
-    ///   with ENODATA, which stays out of the VM status (stock `fail_dropped`, 3193-3230);
-    /// - a set with failed work retires as before (`Refuse`);
-    /// - a set with something still running waits; a compute command firmware has not retired
-    ///   `KEPT_COMPUTE_NS` after the restart fails with ECANCELED, as before.
-    ///
-    /// Replaying or failing needs two looks `ABANDON_GRACE_NS` apart. Stock decides each render
-    /// pair and compute queue apart, and fails a render whose dropped group a compute command
-    /// waited on in firmware (`lost`): that wait ends when firmware retires the group, and the
-    /// command may read what it never wrote. Here a queue's two engines decide together: a
-    /// compute command that waited on a dropped render and ran fails the set, and one dropped
-    /// with it is published again after it, its firmware wait published with it. Runs on the
-    /// backlog worker, never while firmware is in recovery. `Some` while the decision waits.
+    /// G17P: decide on the work a firmware restart kept on the queue's compute channel and on
+    /// its render pair (`StampSlot::mark_g17p_restart`), each apart (`settle_engine`), as stock
+    /// decides each render pair and compute queue apart (`replay_abandoned`,
+    /// g17/queue/render.rs:3031-3192; compute's replay, g17/queue/compute.rs:1677-1760). Runs on
+    /// the backlog worker, never while firmware is in recovery. `Some` while a decision waits.
     fn settle_restart(&self) -> Option<Next> {
         if self.spec.is_classic() || self.spec.is_m5_family() {
             return None;
         }
-        let slots = [&*self.stamp_slot, &*self.render_stamp_slot];
-        let Some(kept_at) = slots.iter().filter_map(|slot| slot.kept_since()).min() else {
-            for slot in slots {
-                slot.watch_restart(false);
+        let mut next = None;
+        for engine in [RETAINED_COMPUTE, RETAINED_RENDER] {
+            if let Some(n) = self.settle_engine(engine) {
+                next = Some(n);
             }
+        }
+        next
+    }
+
+    /// G17P: decide on the work a firmware restart kept on one engine's slot (`engine`), which
+    /// the slot holds once firmware retired it, with everything after it (`StampSlot::
+    /// restart_set`). Its pending commands form the set, in their order, decided as stock
+    /// decides a pair's (`decide_replay`):
+    /// - commands that ran before anything was dropped retire as before;
+    /// - a set firmware retired whole without running any of it is published again, in its
+    ///   order and under its fences, ahead of every kept KICK (`Deferred::replay`);
+    /// - a set where something ran after a dropped command, a dropped command started, or a
+    ///   dropped command has a consumer on the other engine (`fence::consumed`: that consumer's
+    ///   firmware wait ended when firmware retired it), fails with ENODATA, which stays out of
+    ///   the VM status (stock `fail_dropped`, 3193-3230);
+    /// - a set with failed work retires as before (`Refuse`);
+    /// - a set with something still running waits; a compute command firmware has not retired
+    ///   `KEPT_COMPUTE_NS` after the restart fails with ECANCELED, as before.
+    ///
+    /// The other engine's command that waited for a dropped one in firmware fails at its own
+    /// retirement (`StampEntry::producer`, stock `check_firmware_producers`). Replaying or
+    /// failing needs two looks `ABANDON_GRACE_NS` apart.
+    fn settle_engine(&self, engine: usize) -> Option<Next> {
+        let slot = if engine == RETAINED_COMPUTE {
+            &*self.stamp_slot
+        } else {
+            &*self.render_stamp_slot
+        };
+        let Some(kept_at) = slot.kept_since() else {
+            slot.watch_restart(false);
             return None;
         };
         if self.fw.is_classic_recovering() {
@@ -10547,145 +10647,101 @@ impl Queue {
         let now = fence::now_ns();
         let mut g = self.inner.lock();
         let mut members: KVec<SetMember> = KVec::new();
-        if members
-            .reserve(2 * fence::STAMP_RING_SIZE, GFP_KERNEL)
-            .is_err()
-        {
+        if members.reserve(fence::STAMP_RING_SIZE, GFP_KERNEL).is_err() {
             return Some(Next::Later);
         }
-        let compute_members = {
-            slots[0].restart_set(&mut members);
-            members.len()
-        };
-        slots[1].restart_set(&mut members);
-        let is_compute = |i: usize| i < compute_members;
-        let mut order: KVec<usize> = KVec::new();
-        if order.reserve(members.len(), GFP_KERNEL).is_err() {
-            return Some(Next::Later);
-        }
-        for i in 0..members.len() {
-            let _ = order.push_within_capacity(i);
-        }
-        order.sort_unstable_by_key(|&i| members.get(i).map_or(0, |m| m.published));
+        slot.restart_set(&mut members);
         /* Commands about to retire as decided before are no part of the set. */
-        let set = || {
-            order
-                .iter()
-                .filter_map(|&i| members.get(i).map(|m| (i, m)))
-                .filter(|(_, m)| !m.released)
-        };
+        let set = || members.iter().filter(|m| !m.released);
         /* What ran before anything was dropped retires as before. */
-        if let Some((_, ran)) = set()
-            .take_while(|(_, m)| m.group.innocent && m.group.ran)
-            .last()
-        {
+        if let Some(ran) = set().take_while(|m| m.group.innocent && m.group.ran).last() {
             let through = ran.published;
             drop(g);
-            for slot in slots {
-                slot.release_kept(through);
-            }
+            slot.release_kept(through);
             return Some(Next::Later);
         }
-        let decision = fence::decide_replay(set().map(|(_, m)| m.group));
+        let seen = g.replay_seen.get_mut(engine)?;
+        let decision = fence::decide_replay(set().map(|m| m.group));
         match decision {
             ReplayDecision::Wait => {
-                g.replay_seen = 0;
-                if !set().any(|(_, m)| m.kept_compute) {
+                *seen = 0;
+                if !set().any(|m| m.kept_compute) {
                     /* Each retirement of the rest tells the worker. */
-                    for slot in slots {
-                        slot.watch_restart(true);
-                    }
+                    slot.watch_restart(true);
                     return None;
                 }
                 if now.saturating_sub(kept_at) < KEPT_COMPUTE_NS {
                     return Some(Next::Later);
                 }
                 drop(g);
-                slots[0].fail_kept_compute(ECANCELED);
+                slot.fail_kept_compute(ECANCELED);
                 return Some(Next::Later);
             }
             ReplayDecision::Refuse => {
-                g.replay_seen = 0;
+                *seen = 0;
                 drop(g);
-                for slot in slots {
-                    slot.release_kept(u64::MAX);
-                }
+                slot.release_kept(u64::MAX);
                 return None;
             }
             ReplayDecision::Replay | ReplayDecision::Fail => {}
         }
-        if g.replay_seen == 0 || now.saturating_sub(g.replay_seen) < ABANDON_GRACE_NS {
-            if g.replay_seen == 0 {
-                g.replay_seen = now;
+        if *seen == 0 || now.saturating_sub(*seen) < ABANDON_GRACE_NS {
+            if *seen == 0 {
+                *seen = now;
             }
             return Some(Next::Later);
         }
-        /* The slots give up all they have pending: nothing may be about to retire. */
+        /* The slot gives up all it has pending: nothing may be about to retire. */
         if members.iter().any(|m| m.released) {
             return Some(Next::Later);
         }
-        g.replay_seen = 0;
-        let engine = |i: usize| {
-            if is_compute(i) {
-                RETAINED_COMPUTE
-            } else {
-                RETAINED_RENDER
-            }
-        };
-        /* Everything a replay needs, made before the slots give their commands up. */
+        *seen = 0;
+        /* Everything a replay needs, made before the slot gives its commands up. */
         let mut cmds: KVec<DecodedCmd> = KVec::new();
         let mut replay: KVec<Replayed> = KVec::new();
-        let mut parked: [KVec<Parked>; 2] = [KVec::new(), KVec::new()];
+        let mut parked: KVec<Parked> = KVec::new();
         /* A set whose oldest command was published again as often as it may be fails, its
          * successors, which use its output, with it (stock `replay_abandoned`,
          * g17/queue/render.rs:3137-3150). */
-        let exhausted = set().next().is_some_and(|(_, m)| m.group.exhausted);
+        let exhausted = set().next().is_some_and(|m| m.group.exhausted);
         let ready = decision == ReplayDecision::Replay
             && !exhausted
-            && set().all(|(i, m)| g.retained(engine(i), m.stamp).is_some())
+            && set().all(|m| g.retained(engine, m.stamp).is_some())
             && cmds.reserve(members.len(), GFP_KERNEL).is_ok()
             && replay.reserve(members.len(), GFP_KERNEL).is_ok()
-            && parked
-                .iter_mut()
-                .all(|p| p.reserve(fence::STAMP_RING_SIZE, GFP_KERNEL).is_ok())
+            && parked.reserve(fence::STAMP_RING_SIZE, GFP_KERNEL).is_ok()
             && g.backlog.reserve().is_ok();
+        let what = if engine == RETAINED_COMPUTE {
+            "compute"
+        } else {
+            "render"
+        };
         if !ready {
             /* What cannot run again in order fails at once, without poisoning its VM. */
-            drop(g);
-            for slot in slots {
-                slot.abort_all(ENODATA);
+            let mut list = RestartList::new();
+            for m in members.iter() {
+                list.push(m, g.retained(engine, m.stamp).is_some());
             }
-            let what = if exhausted {
+            drop(g);
+            slot.abort_all(ENODATA);
+            let how = if exhausted {
                 "were published again too often and fail"
             } else {
                 "cannot all run again in order and fail"
             };
-            self.fw
-                .note_restart_replay(self.qid, self.vm.asid(), members.len(), what);
+            self.fw.note_restart_replay(
+                self.qid,
+                self.vm.asid(),
+                members.len(),
+                what,
+                how,
+                list.as_str(),
+            );
             return None;
         }
-        for (slot, out) in slots.iter().zip(parked.iter_mut()) {
-            slot.take_set(out);
-        }
-        let [comp, rend] = parked;
-        let mut comp = comp.into_iter().peekable();
-        let mut rend = rend.into_iter().peekable();
-        loop {
-            let take_comp = match (comp.peek(), rend.peek()) {
-                (Some(c), Some(r)) => c.published < r.published,
-                (Some(_), None) => true,
-                (None, Some(_)) => false,
-                (None, None) => break,
-            };
-            let (e, p) = if take_comp {
-                (RETAINED_COMPUTE, comp.next())
-            } else {
-                (RETAINED_RENDER, rend.next())
-            };
-            let Some(p) = p else {
-                break;
-            };
-            let Some(r) = g.retained(e, p.stamp) else {
+        slot.take_set(&mut parked);
+        for p in parked {
+            let Some(r) = g.retained(engine, p.stamp) else {
                 p.fence.set_error(ENODATA);
                 p.fence.signal();
                 continue;
@@ -10722,7 +10778,7 @@ impl Queue {
         }
         drop(g);
         self.fw
-            .note_restart_replay(self.qid, self.vm.asid(), n, "are published again");
+            .note_restart_replay(self.qid, self.vm.asid(), n, what, "are published again", "");
         None
     }
 
