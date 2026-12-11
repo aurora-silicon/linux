@@ -160,8 +160,8 @@ const struct ave_variant ave_t8112 = {
 };
 
 /*
- * Probe the H14S 22G74 handoff. The boot sequence and session commands
- * still need qualification on an M2 Pro.
+ * M2 Pro (T6020), macOS 13.5 (22G74): probe checks the H14S firmware
+ * handoff. This variant leaves the coprocessor stopped.
  */
 static const struct ave_variant ave_t6020_probe = {
 	.fw_text_size = 0xf0000,
