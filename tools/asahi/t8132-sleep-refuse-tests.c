@@ -9,6 +9,8 @@
 #include <string.h>
 
 typedef uint32_t u32;
+typedef uint64_t u64;
+typedef int64_t ktime_t;
 typedef int suspend_state_t;
 #define PM_SUSPEND_TO_IDLE 1
 #define PM_SUSPEND_MEM 3
@@ -71,6 +73,7 @@ static int sleep_cpus_awake;
 static const int *cpu_online_mask;
 static int apple_sleep_wdt_lock;
 static bool apple_sleep_wd2_owned, via_firmware, ans_open;
+static ktime_t apple_sleep_wd2_deadline;
 static int armed, disarmed, pins_saved, ops_begun, ops_ended, errors;
 static struct apple_sleep the_sleep;
 
@@ -78,6 +81,9 @@ static struct apple_sleep the_sleep;
 #define WDT_WD1_COUNT 4
 #define WDT_WD1_BITE 8
 #define WDT_SUSPEND_SECS 120
+#define MSEC_PER_SEC 1000L
+#define ktime_get() ((ktime_t)1000000000)
+#define ktime_add_ms(t, ms) ((t) + (ktime_t)(ms) * 1000000)
 
 #define spin_lock_irqsave(l, f) ((void)(l), (f) = 0)
 #define spin_unlock_irqrestore(l, f) ((void)(l), (void)(f))
@@ -115,6 +121,7 @@ static void apple_sleep_wdt_end(char *wdt)
 {
 	(void)wdt;
 	apple_sleep_wd2_owned = false;
+	apple_sleep_wd2_deadline = 0;
 	disarmed++;
 }
 
@@ -244,6 +251,7 @@ static void boot(void)
 	fail_prepare = fail_dart = fail_group = fail_action = prepared = darts = 0;
 	action = NULL;
 	via_firmware = ans_open = apple_sleep_wd2_owned = false;
+	apple_sleep_wd2_deadline = 0;
 	armed = disarmed = pins_saved = ops_begun = ops_ended = errors = 0;
 	memset(&host, 0, sizeof(host));
 	host.hw = &t8132_hw;
@@ -290,7 +298,7 @@ static void refused(void)
 	assert(enter(PM_SUSPEND_MEM) == -EBUSY);
 	/* Nothing to undo: no watchdog, no saved pin, no SoC step, no firmware sleep. */
 	assert(ops_begun == begun && ops_ended == ended && armed == arms && pins_saved == pins);
-	assert(!via_firmware && !ans_open && !apple_sleep_wd2_owned);
+	assert(!via_firmware && !ans_open && !apple_sleep_wd2_owned && !apple_sleep_wd2_deadline);
 	assert(errors == said + 1);
 	/* It isn't a one-off, and leaves s2idle as it was. */
 	assert(enter(PM_SUSPEND_MEM) == -EBUSY);
