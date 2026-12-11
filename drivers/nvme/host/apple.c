@@ -1369,9 +1369,34 @@ apple_nvme_queue_tagset(struct apple_nvme *anv, struct apple_nvme_queue *q)
 		return anv->tagset.tags[0];
 }
 
+static inline bool apple_nvme_try_complete_req(struct request *req,
+					       __le16 status,
+					       union nvme_result result,
+					       bool from_poll)
+{
+	struct nvme_request *rq;
+	struct nvme_ctrl *ctrl;
+
+	if (!from_poll)
+		return nvme_try_complete_req(req, status, result);
+
+	rq = nvme_req(req);
+	ctrl = rq->ctrl;
+	if (!(ctrl->quirks & NVME_QUIRK_SKIP_CID_GEN))
+		rq->genctr++;
+	rq->status = le16_to_cpu(status) >> 1;
+	rq->result = result;
+	nvme_should_fail(req);
+	if (unlikely(blk_should_fake_timeout(req->q)))
+		return true;
+	WRITE_ONCE(req->state, MQ_RQ_COMPLETE);
+	return false;
+}
+
 static inline void apple_nvme_handle_cqe(struct apple_nvme_queue *q,
 					 struct io_comp_batch *iob,
-					 struct rq_list *direct, u16 idx)
+					 struct rq_list *direct, u16 idx,
+					 bool from_poll)
 {
 	struct apple_nvme *anv = queue_to_apple_nvme(q);
 	struct nvme_completion *cqe = &q->cqes[idx];
@@ -1411,7 +1436,8 @@ static inline void apple_nvme_handle_cqe(struct apple_nvme_queue *q,
 		return;
 	}
 
-	if (!nvme_try_complete_req(req, cqe->status, cqe->result) &&
+	if (!apple_nvme_try_complete_req(req, cqe->status, cqe->result,
+					 from_poll) &&
 	    !blk_mq_add_to_batch(req, iob,
 				 nvme_req(req)->status != NVME_SC_SUCCESS,
 				 apple_nvme_complete_batch))
@@ -1433,7 +1459,7 @@ static inline void apple_nvme_update_cq_head(struct apple_nvme_queue *q)
 
 static bool apple_nvme_poll_cq(struct apple_nvme_queue *q,
 			       struct io_comp_batch *iob,
-			       struct rq_list *direct)
+			       struct rq_list *direct, bool from_poll)
 {
 	bool found = false;
 
@@ -1446,7 +1472,8 @@ static bool apple_nvme_poll_cq(struct apple_nvme_queue *q,
 		 */
 		dma_rmb();
 		apple_nvme_handle_cqe(q, iob, direct,
-				      apple_nvme_cq_head(q->cq_state));
+				      apple_nvme_cq_head(q->cq_state),
+				      from_poll);
 		apple_nvme_update_cq_head(q);
 	}
 
@@ -1458,12 +1485,12 @@ static bool apple_nvme_poll_cq(struct apple_nvme_queue *q,
 
 static bool apple_nvme_drain_cq(struct apple_nvme_queue *q, bool force,
 				struct io_comp_batch *iob,
-				struct rq_list *direct)
+				struct rq_list *direct, bool from_poll)
 {
 	if (!apple_nvme_queue_enabled(q) && !force)
 		return false;
 
-	return apple_nvme_poll_cq(q, iob, direct);
+	return apple_nvme_poll_cq(q, iob, direct, from_poll);
 }
 
 static inline void apple_nvme_mark_polled_cqes(struct apple_nvme *anv)
@@ -1490,7 +1517,7 @@ static bool apple_nvme_handle_cq(struct apple_nvme_queue *q, bool force)
 	bool found;
 
 	spin_lock_irqsave(&anv->lock, flags);
-	found = apple_nvme_drain_cq(q, force, &iob, &direct);
+	found = apple_nvme_drain_cq(q, force, &iob, &direct, false);
 	/* Let a completion interrupt waiting for these entries claim them. */
 	if (found && !force)
 		apple_nvme_mark_polled_cqes(anv);
@@ -1504,9 +1531,9 @@ static bool apple_nvme_handle_queues(struct apple_nvme *anv,
 				     struct io_comp_batch *iob,
 				     struct rq_list *direct)
 {
-	bool found = apple_nvme_drain_cq(&anv->ioq, false, iob, direct);
+	bool found = apple_nvme_drain_cq(&anv->ioq, false, iob, direct, false);
 
-	found |= apple_nvme_drain_cq(&anv->adminq, false, iob, direct);
+	found |= apple_nvme_drain_cq(&anv->adminq, false, iob, direct, false);
 	return found;
 }
 
@@ -1645,11 +1672,11 @@ static irqreturn_t apple_nvme_irq(int irq, void *data)
 	WRITE_ONCE(anv->polled_cqes, false);
 	/*
 	 * The CQ keeps its interrupt when the queue is also polled, and a
-	 * poller usually reaps the entry before this handler runs. Skip the
-	 * late-CQE wait only when no interrupt-driven or admin command is in
-	 * flight, and still claim the interrupt if a poller reaped entries.
+	 * poller usually reaps the entry before this handler runs. If a poller
+	 * already reaped completions since the last IRQ, claim the interrupt
+	 * immediately rather than spinning in hardirq for late CQEs.
 	 */
-	if (!handled && (anv->irq_inflight || !polled))
+	if (!handled && !polled)
 		handled = apple_nvme_wait_late_cqe(anv, &iob, &direct);
 	if (!handled && polled)
 		handled = true;
@@ -2373,7 +2400,7 @@ static int apple_nvme_poll(struct blk_mq_hw_ctx *hctx,
 	spin_lock_irqsave(&anv->lock, flags);
 	if (!apple_nvme_m5_retained(anv) && !READ_ONCE(anv->detached) &&
 	    !apple_nvme_m5_fenced(anv)) {
-		found = apple_nvme_drain_cq(q, false, iob, &direct);
+		found = apple_nvme_drain_cq(q, false, iob, &direct, true);
 		if (found)
 			apple_nvme_mark_polled_cqes(anv);
 	}
