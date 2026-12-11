@@ -1148,7 +1148,7 @@ static void v27_opaque_x_id_gate_test(struct kunit *test)
 	dcp->fw_compat = DCP_FIRMWARE_H17P;
 	KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_id(dcp), 0U);
 
-	/* 27.0 has no id; the opaque-X send is allowed on 27.2 only, so 27.3 gets none. */
+	/* 27.0 has no id. 27.3's table does carry the A352 id, but the opaque-X send is allowed on 27.2 only, so 27.3 still gets none. */
 	dcp = v27_opaque_x_dcp(test, "27.0.0", DCP_IOMFB_METHODS_DEFAULT);
 	KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_id(dcp), 0U);
 	dcp = v27_opaque_x_dcp(test, "27.3.0", DCP_IOMFB_METHODS_DEFAULT);
