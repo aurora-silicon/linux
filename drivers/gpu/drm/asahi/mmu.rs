@@ -2173,105 +2173,143 @@ impl KernelMapping {
             Some(slot) => slot,
         };
 
-        let flush_slot = if owner.is_kernel {
-            // If this is a kernel mapping, always flush on index 64
-            UAT_NUM_CTX as u32
-        } else {
-            // Otherwise, check if this slot is the active one, otherwise return
-            // Also check that we actually own this slot
-            let ttb = owner.ttb() | TTBR_VALID | u64::from(slot) << TTBR_ASID_SHIFT;
-
-            let uat_inner = self.0.uat_inner.lock();
-            uat_inner.handoff_lock();
-            let cur_slot = uat_inner.handoff().current_slot();
-            let ttb_cur = uat_inner.ttbs()[slot as usize].ttb0.load(Ordering::Relaxed);
-            uat_inner.handoff_unlock();
-            if cur_slot == Some(slot) && ttb_cur == ttb {
-                slot
-            } else {
-                return;
-            }
-        };
-
-        // FIXME: There is a race here, though it'll probably never happen in practice.
-        // In theory, it's possible for the ASC to finish using our slot, whatever command
-        // it was processing to complete, the slot to be lost to another context, and the ASC
-        // to begin using it again with a different page table, thus faulting when it gets a
-        // flush request here. In practice, the chance of this happening is probably vanishingly
-        // small, as all 62 other slots would have to be recycled or in use before that slot can
-        // be reused, and the ASC using user contexts at all is very rare.
-
-        // Still, the locking around UAT/Handoff/TTBs should probably be redesigned to better
-        // model the interactions with the firmware and avoid these races.
-        // Possibly TTB changes should be tied to slot locks:
-
-        // Flush:
-        //  - Can early check handoff here (no need to lock).
-        //      If user slot and it doesn't match the active ASC slot,
-        //      we can elide the flush as the ASC guarantees it flushes
-        //      TLBs/caches when it switches context. We just need a
-        //      barrier to ensure ordering.
-        //  - Lock TTB slot
-        //      - If user ctx:
-        //          - Lock handoff AP-side
-        //              - Lock handoff dekker
-        //                  - Check TTB & handoff cur ctx
-        //      - Perform flush if necessary
-        //          - This implies taking the fwring lock
-        //
-        // TTB change:
-        //  - lock TTB slot
-        //      - lock handoff AP-side
-        //          - lock handoff dekker
-        //              change TTB
-
-        // Lock this flush slot, and write the range to it
-        let flush = self.0.uat_inner.lock_flush(flush_slot);
-        let pages = self.size() >> UAT_PGBIT;
-        flush.begin_flush(self.iova(), self.size() as u64);
-        if pages >= 0x10000 {
-            dev_err!(
-                owner.dev.as_ref(),
-                "MMU: Flush too big ({:#x} pages))\n",
-                pages
-            );
-        }
-
-        let cmd = fw::channels::FwCtlMsg {
-            addr: fw::types::U64(self.iova()),
-            unk_8: 0,
-            slot: flush_slot,
-            page_count: pages as u16,
-            unk_12: 2, // ?
-        };
-
         let dev = owner.dev.clone();
-        let guard = dev.registration_guard().expect("Device is not registered!");
+        let pages = self.size() >> UAT_PGBIT;
+        dispatch_handoff_flush(
+            dev.registration_guard(),
+            || {
+                let flush_slot = if owner.is_kernel {
+                    // If this is a kernel mapping, always flush on index 64
+                    UAT_NUM_CTX as u32
+                } else {
+                    // Otherwise, check if this slot is the active one, otherwise return
+                    // Also check that we actually own this slot
+                    let ttb = owner.ttb() | TTBR_VALID | u64::from(slot) << TTBR_ASID_SHIFT;
 
-        // Tell the firmware to do a cache flush
-        guard.registration_data_with(|reg_data| {
-            let ret = match reg_data.gpu.manager() {
-                Some(gpu) => gpu.fwctl(cmd),
-                None => Err(ENODEV),
-            };
-            if let Err(e) = ret {
-                dev_err!(
-                    owner.dev.as_ref(),
-                    "MMU: ASC cache flush {:#x}:{:#x} failed (err: {:?})\n",
-                    self.iova(),
-                    self.size(),
-                    e
-                );
-            }
-        });
+                    let uat_inner = self.0.uat_inner.lock();
+                    uat_inner.handoff_lock();
+                    let cur_slot = uat_inner.handoff().current_slot();
+                    let ttb_cur = uat_inner.ttbs()[slot as usize].ttb0.load(Ordering::Relaxed);
+                    uat_inner.handoff_unlock();
+                    if cur_slot == Some(slot) && ttb_cur == ttb {
+                        slot
+                    } else {
+                        return None;
+                    }
+                };
 
-        // Finish the flush
-        flush.end_flush();
+                // FIXME: There is a race here, though it'll probably never happen in practice.
+                // In theory, it's possible for the ASC to finish using our slot, whatever command
+                // it was processing to complete, the slot to be lost to another context, and the
+                // ASC to begin using it again with a different page table, thus faulting when it
+                // gets a flush request here. In practice, the chance of this happening is probably
+                // vanishingly small, as all 62 other slots would have to be recycled or in use
+                // before that slot can be reused, and the ASC using user contexts at all is very
+                // rare.
 
-        // Slot is unlocked here
+                // Still, the locking around UAT/Handoff/TTBs should probably be redesigned to
+                // better model the interactions with the firmware and avoid these races.
+                // Possibly TTB changes should be tied to slot locks:
+
+                // Flush:
+                //  - Can early check handoff here (no need to lock).
+                //      If user slot and it doesn't match the active ASC slot,
+                //      we can elide the flush as the ASC guarantees it flushes
+                //      TLBs/caches when it switches context. We just need a
+                //      barrier to ensure ordering.
+                //  - Lock TTB slot
+                //      - If user ctx:
+                //          - Lock handoff AP-side
+                //              - Lock handoff dekker
+                //                  - Check TTB & handoff cur ctx
+                //      - Perform flush if necessary
+                //          - This implies taking the fwring lock
+                //
+                // TTB change:
+                //  - lock TTB slot
+                //      - lock handoff AP-side
+                //          - lock handoff dekker
+                //              change TTB
+
+                // Lock this flush slot, and write the range to it
+                let flush = self.0.uat_inner.lock_flush(flush_slot);
+                flush.begin_flush(self.iova(), self.size() as u64);
+                if pages >= 0x10000 {
+                    dev_err!(
+                        owner.dev.as_ref(),
+                        "MMU: Flush too big ({:#x} pages))\n",
+                        pages
+                    );
+                }
+
+                Some((flush_slot, flush))
+            },
+            |guard, (flush_slot, _)| {
+                let cmd = fw::channels::FwCtlMsg {
+                    addr: fw::types::U64(self.iova()),
+                    unk_8: 0,
+                    slot: *flush_slot,
+                    page_count: pages as u16,
+                    unk_12: 2, // ?
+                };
+
+                // Tell the firmware to do a cache flush
+                guard.registration_data_with(|reg_data| {
+                    let ret = match reg_data.gpu.manager() {
+                        Some(gpu) => gpu.fwctl(cmd),
+                        None => Err(ENODEV),
+                    };
+                    if let Err(e) = ret {
+                        dev_err!(
+                            owner.dev.as_ref(),
+                            "MMU: ASC cache flush {:#x}:{:#x} failed (err: {:?})\n",
+                            self.iova(),
+                            self.size(),
+                            e
+                        );
+                    }
+                });
+            },
+            |(_, flush)| {
+                // Finish the flush
+                flush.end_flush();
+
+                // Slot is unlocked here
+            },
+        );
     }
 }
 no_debug!(KernelMapping);
+
+/// Dispatches a handoff cache flush only while the DRM device is still registered.
+///
+/// Checking `guard` before taking the handoff/flush locks and arming `begin_flush`
+/// ensures unregistered teardown (driver unbind, late client close, or probe
+/// rollback) neither panics nor leaves the handoff flush slot in state 1.
+fn dispatch_handoff_flush<G, F, B, C, E>(
+    guard: Option<G>,
+    begin_flush: B,
+    fwctl: C,
+    end_flush: E,
+) -> bool
+where
+    B: FnOnce() -> Option<F>,
+    C: FnOnce(&G, &F),
+    E: FnOnce(F),
+{
+    let Some(guard) = guard else {
+        return false;
+    };
+
+    let Some(flush) = begin_flush() else {
+        return false;
+    };
+
+    fwctl(&guard, &flush);
+    end_flush(flush);
+    drop(guard);
+    true
+}
 
 impl Drop for KernelMapping {
     fn drop(&mut self) {
@@ -5936,5 +5974,125 @@ mod gpuva_charge_tests {
         assert_eq!(GPUVA_UNMAP.user_committed.load(Ordering::Relaxed), 0);
         assert_eq!(GPUVA_UNMAP.user_resident.load(Ordering::Relaxed), 0);
         Ok(())
+    }
+}
+
+#[kernel::macros::kunit_tests(asahi_mmu_flush_teardown)]
+mod flush_teardown_tests {
+    use super::*;
+
+    #[test]
+    fn unregistered_teardown_skips_flush_without_panicking() {
+        let info = FlushInfo {
+            state: AtomicU64::new(0),
+            addr: AtomicU64::new(0),
+            size: AtomicU64::new(0),
+        };
+        let handoff_flush = HandoffFlush(core::ptr::from_ref(&info));
+        let begin_calls = AtomicU32::new(0);
+        let fwctl_calls = AtomicU32::new(0);
+        let end_calls = AtomicU32::new(0);
+
+        let flushed = dispatch_handoff_flush::<u32, _, _, _, _>(
+            None,
+            || {
+                begin_calls.fetch_add(1, Ordering::Relaxed);
+                handoff_flush.begin_flush(0x1000_0000, 0x4000);
+                Some((UAT_NUM_CTX as u32, handoff_flush))
+            },
+            |_, _| {
+                fwctl_calls.fetch_add(1, Ordering::Relaxed);
+            },
+            |(_, flush)| {
+                end_calls.fetch_add(1, Ordering::Relaxed);
+                flush.end_flush();
+            },
+        );
+
+        assert!(!flushed);
+        assert_eq!(begin_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(fwctl_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(end_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(info.state.load(Ordering::Relaxed), 0);
+        assert_eq!(info.addr.load(Ordering::Relaxed), 0);
+        assert_eq!(info.size.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn registered_flush_runs_begin_fwctl_end_in_order() {
+        let info = FlushInfo {
+            state: AtomicU64::new(0),
+            addr: AtomicU64::new(0),
+            size: AtomicU64::new(0),
+        };
+        let handoff_flush = HandoffFlush(core::ptr::from_ref(&info));
+        let step = AtomicU32::new(0);
+        let events = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
+
+        let flushed = dispatch_handoff_flush(
+            Some(0x5au32),
+            || {
+                let idx = step.fetch_add(1, Ordering::Relaxed) as usize;
+                events[idx].store(1, Ordering::Relaxed);
+                handoff_flush.begin_flush(0x2000_0000, 0x8000);
+                assert_eq!(info.state.load(Ordering::Relaxed), 1);
+                assert_eq!(info.addr.load(Ordering::Relaxed), 0x2000_0000);
+                assert_eq!(info.size.load(Ordering::Relaxed), 0x8000);
+                Some((UAT_NUM_CTX as u32, handoff_flush))
+            },
+            |guard, (slot, _)| {
+                let idx = step.fetch_add(1, Ordering::Relaxed) as usize;
+                events[idx].store(2, Ordering::Relaxed);
+                assert_eq!(*guard, 0x5a);
+                assert_eq!(*slot, UAT_NUM_CTX as u32);
+                assert_eq!(info.state.load(Ordering::Relaxed), 1);
+                info.state.store(2, Ordering::Relaxed);
+            },
+            |(_, flush)| {
+                let idx = step.fetch_add(1, Ordering::Relaxed) as usize;
+                events[idx].store(3, Ordering::Relaxed);
+                assert_eq!(info.state.load(Ordering::Relaxed), 2);
+                flush.end_flush();
+                assert_eq!(info.state.load(Ordering::Relaxed), 0);
+            },
+        );
+
+        assert!(flushed);
+        assert_eq!(step.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            [
+                events[0].load(Ordering::Relaxed),
+                events[1].load(Ordering::Relaxed),
+                events[2].load(Ordering::Relaxed),
+            ],
+            [1, 2, 3]
+        );
+        assert_eq!(info.state.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn registered_inactive_slot_skips_fwctl_and_end_flush() {
+        let begin_calls = AtomicU32::new(0);
+        let fwctl_calls = AtomicU32::new(0);
+        let end_calls = AtomicU32::new(0);
+
+        let flushed = dispatch_handoff_flush(
+            Some(0x5au32),
+            || -> Option<()> {
+                begin_calls.fetch_add(1, Ordering::Relaxed);
+                None
+            },
+            |_, _| {
+                fwctl_calls.fetch_add(1, Ordering::Relaxed);
+            },
+            |_| {
+                end_calls.fetch_add(1, Ordering::Relaxed);
+            },
+        );
+
+        assert!(!flushed);
+        assert_eq!(begin_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(fwctl_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(end_calls.load(Ordering::Relaxed), 0);
     }
 }
