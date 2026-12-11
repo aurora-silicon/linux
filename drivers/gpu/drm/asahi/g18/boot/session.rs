@@ -157,8 +157,12 @@ impl G18DrmRuntime for ApplicationOwner {
     fn submit_compute(&self,vm:&mmu::Vm,command:&crate::g18::uapi::command::TranslatedComputeCommand)
         ->Result<G18RenderRetirement> {
         self.admit(JobPath::Compute)?;
-        Self::finish(vm,self.run(|session|session.submit_application_compute(vm,command)))?;
-        Ok(G18RenderRetirement {stage_ticks:None})
+        let mut stage_ticks=None;
+        Self::finish(vm,self.run(|session| {
+            stage_ticks=session.submit_application_compute(vm,command)?;
+            Ok(())
+        }))?;
+        Ok(G18RenderRetirement {stage_ticks})
     }
     /// Never waits for the session: while a job holds it, that job reports
     /// a crash itself and sets `failed`.
@@ -178,10 +182,12 @@ impl G18DrmRuntime for ApplicationOwner {
 impl G18RenderJobSink for ApplicationOwner {
     fn submit_render(&self,vm:&mmu::Vm,render:&G18ApplicationRender)->Result<G18RenderRetirement> {
         self.admit(JobPath::Render)?;
-        Self::finish(vm,self.run(|session|session.submit_application(vm,render)))?;
-        // K8 uses the adapter's architectural-counter bracket until firmware
-        // timestamp units and stage boundaries have hardware qualification.
-        Ok(G18RenderRetirement {stage_ticks:None})
+        let mut stage_ticks=None;
+        Self::finish(vm,self.run(|session| {
+            stage_ticks=session.submit_application(vm,render)?;
+            Ok(())
+        }))?;
+        Ok(G18RenderRetirement {stage_ticks})
     }
 }
 
@@ -236,7 +242,7 @@ impl G18Session {
     }
 
     #[inline(never)]
-    fn submit_application(&mut self,vm:&mmu::Vm,render:&G18ApplicationRender)->core::result::Result<(),Failure> {
+    fn submit_application(&mut self,vm:&mmu::Vm,render:&G18ApplicationRender)->core::result::Result<Option<[u64; 4]>,Failure> {
         self.poll_idle_faults("application prepare")?;
         let job=self.application_job.as_mut().ok_or(EIO)?;
         if let Err(error)=job.prepare(&self.dev,&self.uat,vm,render) {
@@ -320,12 +326,14 @@ impl G18Session {
                         dev_info!(self.device(),"G18_JOB_PHASES frame={} us={:?} (outer inner submitted completed linked list stamps masks)\n",
                             frame.generation,first);
                     }
+                    let raw_ticks=self.application_job.as_mut().ok_or(EIO)?.job.stage_timestamps()?;
+                    let stage_ticks=crate::g18::uapi::application::qualify_render_stage_ticks(raw_ticks);
                     self.application_job.as_mut().ok_or(EIO)?.retired();
                     if traced || frame.generation%256==0 {
                         crate::g18_kick_info!(self.device(),"G18_APP_FRAME_PASS frame={} stamp={:#x} scheduler={} outer={} inner={}\n",
                             frame.generation,frame.stamp(),frame.submitted(),outer_after,frame.inner_after());
                     }
-                    return Ok(());
+                    return Ok(stage_ticks);
                 }
                 // Retired, but a recovery followed at once: do not vouch for
                 // the frame. Its queues are retired either way.

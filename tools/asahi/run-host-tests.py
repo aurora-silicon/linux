@@ -103,6 +103,11 @@ ASAHI_TESTS = {
                        'drop-util-unsupported', 'drop-pstate-ts-order',
                        'drop-invalid-ts-order', 'allow-equal-ts-conflict',
                        'drop-immediate-discard'], []),
+    'g18-hw-timestamps-tests.py': [([], PASS)] + mutations(
+        '--mutation', ['drop-ta-end-ptr', 'drop-ta-end-encode',
+                       'drop-usage-vertex', 'drop-usage-fragment',
+                       'drop-usage-compute', 'use-cpu-counter-hz',
+                       'admit-zero-stage', 'admit-reversed-stage'], []),
     'aurora-wake-output-tests.py': [(out(), PASS)],
     'nouveau-bar-16k-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('old-page-mask', 'drop-addr-nonposted',
