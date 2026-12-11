@@ -10293,6 +10293,27 @@ mod tests {
     }
 
     #[test]
+    fn test_keep_plan_empty_kick() {
+        use queue::{KeepPlan, KeepReason, LANE_COMPUTE, LANE_RENDER};
+        let why = (KeepReason::Waits, 0);
+        let mut empty = KeepPlan::new([true, true]);
+        ok!(empty.ensure_part(why));
+        assert_eq!(empty.parts.len(), 1);
+        let part = ok!(empty.parts.first());
+        assert_eq!(part.lane, LANE_RENDER);
+        assert!(part.cmds.is_empty());
+        assert!(part.after.is_none());
+
+        /* A real command already owns the output, even on the other lane. */
+        let mut work = KeepPlan::new([true, true]);
+        ok!(work.keep(LANE_COMPUTE, &ring::DecodedCmd::zeroed(), None, why, None));
+        ok!(work.ensure_part(why));
+        assert_eq!(work.parts.len(), 1);
+        let part = ok!(work.parts.first());
+        assert_eq!((part.lane, part.cmds.len()), (LANE_COMPUTE, 1));
+    }
+
+    #[test]
     fn test_keep_plan_lanes() {
         use queue::{After, KeepPlan, KeepReason, LANE_COMPUTE, LANE_RENDER};
         let c = ring::DecodedCmd::zeroed();

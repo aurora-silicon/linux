@@ -5731,6 +5731,24 @@ impl KeepPlan {
         self.parts.is_empty()
     }
 
+    /// A kept KICK needs a part to own its output even when its ring was empty or all
+    /// padding. With no command to carry the inputs, the worker waits for them on the host.
+    pub(crate) fn ensure_part(&mut self, why: (KeepReason, usize)) -> Result {
+        if self.is_empty() {
+            self.parts.push(
+                PlannedPart {
+                    lane: LANE_RENDER,
+                    cmds: KVec::new(),
+                    gate: None,
+                    after: None,
+                    why,
+                },
+                GFP_KERNEL,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Keep `cmd` in `lane`, from now on held: in the lane's open part, or in a new part behind
     /// `gate` (then its first command) when none is open or `cmd` publishes `after` the other
     /// lane.
@@ -10560,18 +10578,7 @@ impl Queue {
                  * in-fences. */
                 let mut plan = KeepPlan::new([true; LANES]);
                 kept = Some(
-                    plan.parts
-                        .push(
-                            PlannedPart {
-                                lane: LANE_RENDER,
-                                cmds: KVec::new(),
-                                gate: None,
-                                after: None,
-                                why: (KeepReason::Waits, kick_index),
-                            },
-                            GFP_KERNEL,
-                        )
-                        .map_err(Error::from)
+                    plan.ensure_part((KeepReason::Waits, kick_index))
                         .and_then(|()| {
                             self.keep_parts(&mut g, plan, KVec::new(), KVec::new(), fw_waits, out)
                         }),
@@ -10807,6 +10814,7 @@ impl Queue {
             plan.keep(lane, &cmd, None, (r, *index), after)?;
             *index += 1;
         }
+        plan.ensure_part((reason, *index))?;
         g.advance_cons(prod);
         Ok(())
     }
