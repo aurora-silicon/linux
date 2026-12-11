@@ -124,6 +124,7 @@
 #include "t8142-j813-n1.dtsi"
 #include "t8142-j813-audio.dtsi"
 #include "t8142-hwmon.dtsi"
+#include "t8142-j813-hwmon-rails.dtsi"
 
 /*
  * N1 functions behind apcie port 0 (0000:00:00.0 -> 01:00.{0,1,2}), so the
