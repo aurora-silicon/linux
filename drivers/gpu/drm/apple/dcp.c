@@ -3318,8 +3318,22 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 		goto out_unlock;
 	}
 
-	if (dcp->dptxport[port].connected)
-		goto out_unlock;
+	if (dcp->dptxport[port].connected) {
+		if (!dcp->dptxport[port].release_timed_out ||
+		    dcp->dptxport[port].release_owed)
+			goto out_unlock;
+		/*
+		 * The firmware may have released the display after all and now
+		 * waits for a new request: release it again and connect anew.
+		 */
+		dev_info(dcp->dev, "DPTX port %u: its last release timed out, releasing it again\n",
+			 port);
+		ret = dptxport_release_display(dcp->dptxport[port].service);
+		if (ret)
+			goto out_unlock;
+		dcp->dptxport[port].connected = false;
+		dcp->dptxport[port].release_timed_out = false;
+	}
 	/*
 	 * A release an earlier connect owes goes first, as a detach sends it.
 	 * A timed-out release may still hold the port, or have settled with a
@@ -3400,6 +3414,7 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 	 * failed: whatever fails releases it as a detach does.
 	 */
 	dcp->dptxport[port].connected = true;
+	dcp->dptxport[port].release_timed_out = false;
 	if (ret) {
 		dev_err(dcp->dev,
 			"dcp_dptx_connect: failed to request display: %d\n",
@@ -4003,6 +4018,7 @@ static int dcp_desktop_dptx_connect(struct apple_dcp *dcp, u32 port)
 		goto out_unlock;
 	}
 	dptx->connected = true;
+	dptx->release_timed_out = false;
 
 	/*
 	 * The firmware does not take HPD from the DP2HDMI converter on its
@@ -5120,6 +5136,13 @@ static int dcp_dptx_release_locked(struct apple_dcp *dcp, u32 port)
 				 port);
 			ret = 0;
 		}
+		/*
+		 * A timed-out release leaves the port held; the next connect
+		 * releases it again, except where a firmware-27 ticket or
+		 * release_owed already follows the release.
+		 */
+		dcp->dptxport[port].release_timed_out =
+			ret == -ETIMEDOUT && !ticket && !owed;
 		if (ret)
 			return ret;
 		dcp->dptxport[port].connected = false;
