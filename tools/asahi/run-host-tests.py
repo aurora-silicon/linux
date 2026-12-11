@@ -649,6 +649,9 @@ ASAHI_TESTS = {
         mutations('--mutation', ('drop-g18-userptr', 'drop-feature-bits',
                                  'drop-cached-guard', 'drop-ro-guard',
                                  'drop-timestamp-guard'), []),
+    'g18-per-command-input-syncs-tests.py': [([], PASS)] +
+        mutations('--mutation', ('drop-feature', 'drop-foreign-wait',
+                                 'drop-input-error-check', 'wrong-bit'), []),
     'g16-t6030-mesh-workgroups-tests.py': [([], PASS)] +
         mutations('--mutation', ('zero-t6030', 'drop-forward'), []),
     'g16-t8122-mesh-workgroups-tests.py': [([], PASS)] +

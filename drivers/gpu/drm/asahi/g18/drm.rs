@@ -325,6 +325,11 @@ impl gpu::Gpu for G18DrmGpu {
             | crate::file::DRM_ASAHI_FEATURE_SPARSE_TILES;
         params.features |= uapi::DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED as u64;
         params.features |= uapi::DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS as u64;
+        // Every submission waits on all foreign inputs before admission and
+        // checks all own-adapter input fences for errors before running its
+        // first command, so PER_COMMAND_INPUT_SYNCS holds a fortiori.
+        params.features |=
+            u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS);
         Ok(())
     }
     fn supports_vm_status(&self) -> bool { true }
