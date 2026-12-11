@@ -438,6 +438,15 @@
 	status = "okay";
 };
 
+/*
+ * Back Middle and Back Right's port controllers are told the system's power state around a
+ * firmware-driven suspend (SSPS S3 before it, S0 after), as the port controllers are on the
+ * boards of every other SoC family. Back Left's is left out until a row covers it.
+ */
+&hpm0 {
+	apple,sleep-ssps;
+};
+
 &typec0 {
 	label = "USB-C Back Middle";
 
@@ -474,6 +483,7 @@
 			     <71 IRQ_TYPE_EDGE_RISING>;
 		interrupt-names = "irq", "sleep", "wake";
 		wakeup-source;
+		apple,sleep-ssps;
 
 		typec3: connector {
 			compatible = "usb-c-connector";
