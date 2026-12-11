@@ -514,10 +514,12 @@ static const struct v4l2_m2m_ops asc_m2m_ops = {
  */
 /*
  * MSR23 builds its jobs (apple-scaler-msr23.c) for B,G,R,A, NV12, NV16, NV24,
- * P010, GREY and Apple lossless 4:2:0 (AL8V). The older engines never offer
- * the MSR23-only formats.
+ * P010, GREY and Apple lossless 4:2:0 (AL8V), and reads Apple Interchange
+ * 4:2:0 (AX12, AX03) on the OUTPUT side only: it has no Interchange writer.
+ * The older engines never offer the MSR23-only formats.
  */
-static bool asc_fmt_ok(const struct apple_scaler *asc, const struct asc_format *f)
+static bool asc_fmt_ok(const struct apple_scaler *asc, const struct asc_format *f,
+		       bool is_output)
 {
 	if (!f)
 		return false;
@@ -532,6 +534,9 @@ static bool asc_fmt_ok(const struct apple_scaler *asc, const struct asc_format *
 		case V4L2_PIX_FMT_GREY:
 		case V4L2_PIX_FMT_APPLE_L8V0:
 			return true;
+		case V4L2_PIX_FMT_APPLE_AX12:
+		case V4L2_PIX_FMT_APPLE_AX03:
+			return is_output;
 		}
 		return false;
 	}
@@ -541,15 +546,17 @@ static bool asc_fmt_ok(const struct apple_scaler *asc, const struct asc_format *
 static int asc_fill(const struct apple_scaler *asc, struct v4l2_pix_format_mplane *pix,
 		    const struct v4l2_pix_format_mplane *ref, u32 default_fourcc)
 {
+	/* the OUTPUT format is the one filled without a reference */
+	bool is_output = !ref;
 	const struct asc_format *f = asc_find_format(pix->pixelformat);
 	const struct asc_format *rf = ref ? asc_find_format(ref->pixelformat) : NULL;
 	u32 w = pix->width, h = pix->height;
 	struct v4l2_pix_format_mplane in = *pix;
 
-	if (!asc_fmt_ok(asc, f) && asc->variant->fw_fronted)
+	if (!asc_fmt_ok(asc, f, is_output) && asc->variant->fw_fronted)
 		f = asc_find_format(default_fourcc == V4L2_PIX_FMT_ARGB32 ?
 				    V4L2_PIX_FMT_ABGR32 : V4L2_PIX_FMT_NV12);
-	else if (!asc_fmt_ok(asc, f))
+	else if (!asc_fmt_ok(asc, f, is_output))
 		f = asc_find_format(default_fourcc);
 	if (asc->variant->fw_fronted) {
 		/* the builder's range: even sizes, 64 to 4096 */
@@ -576,6 +583,16 @@ static int asc_fill(const struct apple_scaler *asc, struct v4l2_pix_format_mplan
 		struct asc_lossless_geom g;
 
 		asc_lossless_geom(w, h, &g);
+		pix->pixelformat = f->fourcc;
+		pix->width = w;
+		pix->height = h;
+		pix->num_planes = 1;
+		pix->plane_fmt[0].bytesperline = g.y_pitch;
+		pix->plane_fmt[0].sizeimage = g.bytes;
+	} else if (f->interchange) {
+		struct asc_interchange_geom g;
+
+		asc_interchange_geom(w, h, f->wide, &g);
 		pix->pixelformat = f->fourcc;
 		pix->width = w;
 		pix->height = h;
@@ -678,9 +695,10 @@ static int asc_enum_fmt(struct file *file, void *priv, struct v4l2_fmtdesc *f)
 	const struct apple_scaler *asc = asc_file_to_ctx(file)->asc;
 	const struct asc_format *fmt;
 	unsigned int i, n = 0;
+	bool is_output = V4L2_TYPE_IS_OUTPUT(f->type);
 
 	for (i = 0; (fmt = asc_format_by_index(i)); i++) {
-		if (!asc_fmt_ok(asc, fmt))
+		if (!asc_fmt_ok(asc, fmt, is_output))
 			continue;
 		if (n++ == f->index) {
 			f->pixelformat = fmt->fourcc;
@@ -695,7 +713,8 @@ static int asc_enum_framesizes(struct file *file, void *priv, struct v4l2_frmsiz
 	const struct apple_scaler *asc = asc_file_to_ctx(file)->asc;
 	const struct asc_format *f = asc_find_format(fs->pixel_format);
 
-	if (fs->index || !asc_fmt_ok(asc, f))
+	/* any format either side takes: the OUTPUT side takes them all */
+	if (fs->index || !asc_fmt_ok(asc, f, true))
 		return -EINVAL;
 	fs->type = V4L2_FRMSIZE_TYPE_STEPWISE;
 	if (asc->variant->fw_fronted)
@@ -1798,6 +1817,8 @@ static void msr23_sub(u32 v4l2, u32 *hs, u32 *vs)
 	case V4L2_PIX_FMT_NV12M:
 	case V4L2_PIX_FMT_P010:
 	case V4L2_PIX_FMT_APPLE_L8V0:
+	case V4L2_PIX_FMT_APPLE_AX12:
+	case V4L2_PIX_FMT_APPLE_AX03:
 		*hs = 2;
 		*vs = 2;
 		return;
@@ -1816,6 +1837,7 @@ static void msr23_sub(u32 v4l2, u32 *hs, u32 *vs)
 
 static void msr23_pic(struct msr23_pic *p, const struct v4l2_pix_format_mplane *f)
 {
+	const struct asc_format *fmt = asc_find_format(f->pixelformat);
 	u32 hs, vs;
 
 	p->fourcc = f->pixelformat;
@@ -1825,6 +1847,14 @@ static void msr23_pic(struct msr23_pic *p, const struct v4l2_pix_format_mplane *
 		struct asc_lossless_geom g;
 
 		asc_lossless_geom(f->width, f->height, &g);
+		p->stride[0] = g.y_pitch;
+		p->stride[1] = g.c_pitch;
+		return;
+	}
+	if (fmt && fmt->interchange) {
+		struct asc_interchange_geom g;
+
+		asc_interchange_geom(f->width, f->height, fmt->wide, &g);
 		p->stride[0] = g.y_pitch;
 		p->stride[1] = g.c_pitch;
 		return;
@@ -1911,6 +1941,7 @@ static u64 msr23_advance(u64 ptr, u32 n, u32 size)
 static int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx, struct vb2_buffer *src,
 		     struct vb2_buffer *dst)
 {
+	const struct asc_format *sf = asc_find_format(ctx->src.pixelformat);
 	void __iomem *w4 = m->w[4], *w5 = m->w[5];
 	u32 *ring = m->page[2], *img, st[MSR23_STS_ENTRY], rec[4 + 2 * MSR23_NBLOCKS];
 	char id[40];
@@ -1959,6 +1990,15 @@ static int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx, struct vb2_b
 		dma_addr_t base = vb2_dma_contig_plane_dma_addr(src, 0);
 
 		asc_lossless_geom(ctx->src.width, ctx->src.height, &g);
+		msr23_ptr(img, MSR23_PTR_SRC(0), base);
+		msr23_ptr(img, MSR23_PTR_SRC(1), base + g.c);
+		msr23_ptr(img, MSR23_PTR_SRC_META(0), base + g.y_meta);
+		msr23_ptr(img, MSR23_PTR_SRC_META(1), base + g.c_meta);
+	} else if (sf && sf->interchange) {
+		struct asc_interchange_geom g;
+		dma_addr_t base = vb2_dma_contig_plane_dma_addr(src, 0);
+
+		asc_interchange_geom(ctx->src.width, ctx->src.height, sf->wide, &g);
 		msr23_ptr(img, MSR23_PTR_SRC(0), base);
 		msr23_ptr(img, MSR23_PTR_SRC(1), base + g.c);
 		msr23_ptr(img, MSR23_PTR_SRC_META(0), base + g.y_meta);

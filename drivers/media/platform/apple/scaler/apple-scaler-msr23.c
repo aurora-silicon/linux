@@ -282,6 +282,7 @@ static const u32 msr23_dither[16] = { 0, 2, 0, 2, 3, 1, 3, 1, 0, 2, 0, 2, 3, 1, 
  * @rgb: R'G'B' (else Y'CbCr or grey)
  * @grey: luma only
  * @lossless: Apple lossless compressed 4:2:0 tile layout
+ * @interchange: Apple Interchange compressed 4:2:0 tile layout (read side only)
  * @sub: chroma subsampling code (0 4:4:4, 1 4:2:2, 3 4:2:0)
  * @code: memory format code of plane 0 and of the chroma plane
  * @swizzle: component order (0 identity, else CbCr)
@@ -291,7 +292,7 @@ static const u32 msr23_dither[16] = { 0, 2, 0, 2, 3, 1, 3, 1, 0, 2, 0, 2, 3, 1, 
  */
 struct msr23_fmt {
 	u32 fourcc;
-	bool rgb, grey, lossless;
+	bool rgb, grey, lossless, interchange;
 	u8 sub;
 	u8 code[2];
 	u8 swizzle, hs, vs;
@@ -310,6 +311,10 @@ static const struct msr23_fmt msr23_fmts[] = {
 	{ V4L2_PIX_FMT_GREY, .grey = true, .code = { 1 }, .swizzle = 2 },
 	{ V4L2_PIX_FMT_APPLE_L8V0, .sub = 3, .code = { 0x78, 0x46 }, .swizzle = 2,
 	  .hs = 2, .vs = 2, .lossless = true },
+	{ V4L2_PIX_FMT_APPLE_AX12, .interchange = true, .sub = 3,
+	  .code = { 0x78, 0x46 }, .swizzle = 2, .hs = 2, .vs = 2 },
+	{ V4L2_PIX_FMT_APPLE_AX03, .interchange = true, .sub = 3,
+	  .code = { 0x7c, 0x61 }, .swizzle = 2, .hs = 2, .vs = 2, .bits = { 10, 10, 10, 0 } },
 };
 
 static const struct msr23_fmt *msr23_fmt(u32 fourcc)
@@ -353,7 +358,7 @@ static void msr23_side(u32 *img, const struct msr23_pic *p, const struct v4l2_re
 
 	for (i = 0; i < 2; i++)
 		W(img, b + 4 + 4 * i, (dst ? 0x8000 : 0) | f->code[i]);
-	if (f->lossless) {
+	if (f->lossless || (!dst && f->interchange)) {
 		W(img, b + 0xc, (dst ? 0x8000 : 0) | 0x40);
 		if (!dst)
 			W(img, b + 0x10, 0x40);
@@ -496,6 +501,12 @@ static bool msr23_strides_ok(const struct msr23_pic *p, const struct msr23_fmt *
 		asc_lossless_geom(p->width, p->height, &g);
 		return p->stride[0] == g.y_pitch && p->stride[1] == g.c_pitch;
 	}
+	if (f->interchange) {
+		struct asc_interchange_geom g;
+
+		asc_interchange_geom(p->width, p->height, msr23_bits(f, 0) > 8, &g);
+		return p->stride[0] == g.y_pitch && p->stride[1] == g.c_pitch;
+	}
 	if (p->stride[0] < p->width * ybpp ||
 	    check_mul_overflow(p->height, p->stride[0], &plane_bytes))
 		return false;
@@ -587,7 +598,8 @@ int msr23_check(const struct msr23_job *job)
 	s = msr23_fmt(sp->fourcc);
 	d = msr23_fmt(dp->fourcc);
 
-	if (!s || !d || !msr23_size_ok(sp) || !msr23_size_ok(dp) || s->grey != d->grey ||
+	if (!s || !d || d->interchange ||
+	    !msr23_size_ok(sp) || !msr23_size_ok(dp) || s->grey != d->grey ||
 	    !msr23_strides_ok(sp, s) || !msr23_strides_ok(dp, d))
 		return -EINVAL;
 	if (job->rotate % 90 || job->rotate > 270)
