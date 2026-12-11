@@ -172,6 +172,14 @@ that must fail.
   bind TIMESTAMP, TIMESTAMP_START, STREAM_END, WORD_OP_BYTES and the render
   timestamp_op.
 
+- `gpu-g14-commands-check.py`: `drivers/gpu/drm/asahi/gpu-g14-commands.json`
+  (per G14 family, the fields the macOS 27.2 GPU driver stores to in its
+  compute, vertex and fragment commands, the G14G job parameters and the G14X
+  register lists) against `g14_v27_2_abi.rs` and `g14_v27_2_render.rs`: the
+  compute command words of COMPUTE_G14G and COMPUTE_G14X, where the job
+  parameters begin, the RENDER_G14X runs, and the place, format, registers and
+  order of the three G14X register lists.
+
 - `gpu-initdata-shapes-check.py`: `drivers/gpu/drm/asahi/gpu-initdata-shapes.json`
   (the InitData tables the macOS GPU driver fills in loops, which
   `gpu-initdata-fields.json` cannot list) and the object sizes of
@@ -188,6 +196,11 @@ that must fail.
   `drivers/gpu/drm/asahi/gpu-g14-values.json`, and the constants that name a 13.5 struct's
   size or offset against the layout `gpu-ver-layout-check.py` proves (the user buffer both
   ways: the 13.5 `Scene.user_buffer` offset and an 8-byte address macOS writes there).
+- `gpu-m5-layout-check.py`: `drivers/gpu/drm/asahi/gpu-m5-layout.json` (the
+  words the macOS 27.0 and 27.2 GPU drivers for the M5 Pro and Max use in the
+  HW data, power policy, status B and status config objects) against
+  `g17/fw/m5/initdata.rs`: the offsets in its WORDS, and the bands that move
+  the 27.0 power policy and status config to 27.2.
 
 - `gpu-image-check.py`: `drivers/gpu/drm/asahi/gpu-fw-images.json` (per
   firmware build, GPU image, role and silicon revision member, the loaded
