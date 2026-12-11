@@ -1706,6 +1706,10 @@ impl Firmware {
         let timestamp_claims = f.claims;
         let retired_ticks = self.engine.retired_ticks;
         self.engine.retired_ticks = [0; 4];
+        if f.computes != 0 {
+            let pipe = (f.compute_pipe as usize).min(super::hw::sizes::COMPUTE_PIPES - 1);
+            self.engine.compute_retired_ns[pipe] = now_ns();
+        }
         if result.is_ok() {
             self.stat_retire(&f, retired_ticks);
             if f.computes != 0
