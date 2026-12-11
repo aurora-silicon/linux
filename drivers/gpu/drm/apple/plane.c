@@ -1133,9 +1133,13 @@ struct apple_cursor_src_fb {
  * it, to the cursor framebuffer (@src), which keeps @map, and to the fences
  * it waits for: the image's producer (@fence) and the fences
  * drm_gem_plane_helper_prepare_fb() took for the commit (@prepared), each
- * checked for an error even once signalled. @ready is 0 until then, then 1,
- * or -1 if it could not; DCP is given only a ready shadow, and a ready
- * shadow is never written. @ready and @missed are under the queue's lock.
+ * checked for an error even once signalled, and the writes the image's
+ * reservation held when the job published its read (@writes, checked, and
+ * for an imported image @imported, not checked). The read fence (@read),
+ * in the image's reservation since then, keeps a new writer off the image
+ * until the job is done, ran or not. @ready is 0 until then, then 1, or -1
+ * if it could not; DCP is given only a ready shadow, and a ready shadow is
+ * never written. @ready and @missed are under the queue's lock.
  */
 struct apple_cursor_fb {
 	struct drm_framebuffer base;
@@ -1145,7 +1149,9 @@ struct apple_cursor_fb {
 	struct iosys_map map;
 	struct dma_fence *fence;
 	struct dma_fence *prepared;
-	enum dma_resv_usage usage;
+	struct dma_fence *writes;
+	struct dma_fence *imported;
+	struct dma_fence *read;
 	int ready;
 	/* A commit of this shadow gave up waiting for it. */
 	bool missed;
@@ -1215,13 +1221,48 @@ static void apple_cursor_ref_put_later(struct apple_cursor_ref *ref)
 	queue_work(apple_cursor_wq(), &ref->work);
 }
 
+/* A copy job's read of the cursor image, in the image's reservation. */
+struct apple_cursor_read {
+	struct dma_fence base;
+	/* The fence's own lock (dma_fence_init()). */
+	spinlock_t lock;
+};
+
+static const char *apple_cursor_read_driver_name(struct dma_fence *fence)
+{
+	return "apple-drm";
+}
+
+static const char *apple_cursor_read_timeline_name(struct dma_fence *fence)
+{
+	return "cursor-copy";
+}
+
+static const struct dma_fence_ops apple_cursor_read_ops = {
+	.get_driver_name = apple_cursor_read_driver_name,
+	.get_timeline_name = apple_cursor_read_timeline_name,
+};
+
+/* The copy job is done with the image: it copied it, failed or never ran. */
+static void apple_cursor_read_done(struct apple_cursor_fb *cfb)
+{
+	if (!cfb->read)
+		return;
+	dma_fence_signal(cfb->read);
+	dma_fence_put(cfb->read);
+	cfb->read = NULL;
+}
+
 /* A shadow that failed before its job ran still holds what the job would drop. */
 static void apple_cursor_fb_destroy(struct drm_framebuffer *fb)
 {
 	struct apple_cursor_fb *cfb = to_apple_cursor_fb(fb);
 
+	apple_cursor_read_done(cfb);
 	dma_fence_put(cfb->fence);
 	dma_fence_put(cfb->prepared);
+	dma_fence_put(cfb->writes);
+	dma_fence_put(cfb->imported);
 	apple_cursor_ref_put_later(cfb->src);
 	drm_gem_object_put(fb->obj[0]);
 	drm_framebuffer_cleanup(fb);
@@ -1371,23 +1412,6 @@ static bool apple_cursor_fences_done(struct dma_fence **fences, unsigned int cou
 	return true;
 }
 
-/* The same for the fences of @usage that @resv holds now. */
-static bool apple_cursor_resv_done(struct dma_resv *resv, enum dma_resv_usage usage,
-				   unsigned long deadline, bool check)
-{
-	struct dma_fence **fences;
-	unsigned int count, i;
-	bool done;
-
-	if (dma_resv_get_fences(resv, usage, &count, &fences))
-		return false;
-	done = apple_cursor_fences_done(fences, count, deadline, check);
-	for (i = 0; i < count; i++)
-		dma_fence_put(fences[i]);
-	kfree(fences);
-	return done;
-}
-
 /*
  * Copy the cursor into the shadow, inside its transparent border, once the
  * cursor's fences have signalled without an error, all within one bound.
@@ -1398,14 +1422,13 @@ static bool apple_cursor_resv_done(struct dma_resv *resv, enum dma_resv_usage us
  * bound, and a writer added after the wait here would hold the job. An
  * imported cursor is mapped only from an exporter with no CPU access hooks
  * (apple_cursor_src_fb_create()), for which that call only waits for the
- * buffer's writers: the wait for DMA_RESV_USAGE_WRITE here does the same
+ * buffer's writers: the wait for its writes (@imported) here does the same
  * within the bound. A CPU read needs no wait for other readers.
  */
 static int apple_cursor_copy(struct apple_cursor_fb *cfb)
 {
 	unsigned long deadline = jiffies + msecs_to_jiffies(APPLE_CURSOR_FENCE_TIMEOUT_MS);
 	struct drm_framebuffer *fb = cfb->src->fb;
-	struct drm_gem_object *obj = drm_gem_fb_get_obj(fb, 0);
 	const struct drm_rect *src = &cfb->rect;
 	u8 *dst = to_drm_gem_dma_obj(cfb->base.obj[0])->vaddr;
 	u32 cpp = fb->format->cpp[0];
@@ -1413,9 +1436,8 @@ static int apple_cursor_copy(struct apple_cursor_fb *cfb)
 
 	if (!apple_cursor_fences_done(&cfb->fence, 1, deadline, true) ||
 	    !apple_cursor_fences_done(&cfb->prepared, 1, deadline, true) ||
-	    !apple_cursor_resv_done(obj->resv, cfb->usage, deadline, true) ||
-	    (drm_gem_is_imported(obj) &&
-	     !apple_cursor_resv_done(obj->resv, DMA_RESV_USAGE_WRITE, deadline, false)))
+	    !apple_cursor_fences_done(&cfb->writes, 1, deadline, true) ||
+	    !apple_cursor_fences_done(&cfb->imported, 1, deadline, false))
 		return -ETIMEDOUT;
 
 	memset(dst, 0, cfb->base.pitches[0] * cfb->base.height);
@@ -1573,10 +1595,15 @@ static void apple_cursor_copy_finish(struct apple_cursor_queue *q,
 	bool publish = false;
 
 	iosys_map_clear(&cfb->map);
+	apple_cursor_read_done(cfb);
 	dma_fence_put(cfb->fence);
 	cfb->fence = NULL;
 	dma_fence_put(cfb->prepared);
 	cfb->prepared = NULL;
+	dma_fence_put(cfb->writes);
+	cfb->writes = NULL;
+	dma_fence_put(cfb->imported);
+	cfb->imported = NULL;
 	apple_cursor_ref_put_later(cfb->src);
 	cfb->src = NULL;
 
@@ -1846,6 +1873,44 @@ static bool apple_cursor_needs_copy(struct drm_plane_state *old,
 }
 
 /*
+ * Publish the read of @cfb's job in the reservation of the image @obj (an
+ * imported image's is its dma-buf's), and take the writes the job waits for
+ * under the same lock: a writer that comes later waits for the read, and the
+ * job does not wait for it. Each read fence has a context of its own: a
+ * reservation keeps only the later of two fences of one context, and a job
+ * cancelled before its commit swaps in signals while an older copy runs.
+ */
+static int apple_cursor_read_begin(struct apple_cursor_fb *cfb,
+				   struct drm_gem_object *obj,
+				   enum dma_resv_usage usage)
+{
+	struct apple_cursor_read *read = kzalloc_obj(*read);
+	int ret;
+
+	if (!read)
+		return -ENOMEM;
+	spin_lock_init(&read->lock);
+	dma_fence_init(&read->base, &apple_cursor_read_ops, &read->lock,
+		       dma_fence_context_alloc(1), 1);
+	cfb->read = &read->base;
+
+	ret = dma_resv_lock_interruptible(obj->resv, NULL);
+	if (ret)
+		return ret;
+	ret = dma_resv_reserve_fences(obj->resv, 1);
+	if (!ret)
+		ret = dma_resv_get_singleton(obj->resv, usage, &cfb->writes);
+	/* An exporter's writes, as dma_buf_begin_cpu_access() waits for them. */
+	if (!ret && drm_gem_is_imported(obj) && usage != DMA_RESV_USAGE_WRITE)
+		ret = dma_resv_get_singleton(obj->resv, DMA_RESV_USAGE_WRITE,
+					     &cfb->imported);
+	if (!ret)
+		dma_resv_add_fence(obj->resv, cfb->read, DMA_RESV_USAGE_READ);
+	dma_resv_unlock(obj->resv);
+	return ret;
+}
+
+/*
  * Everything a copy can fail on, in the ioctl: the shadow, and the mapping
  * of the cursor image, which apple_cursor_atomic_check() made sure of and
  * the framebuffer keeps. Nothing here waits for the exporter. The copy
@@ -1867,6 +1932,7 @@ static int apple_cursor_prepare_copy(struct drm_plane *plane,
 	struct apple_cursor_fb *cfb;
 	struct drm_framebuffer *shadow;
 	struct drm_rect src;
+	int ret;
 
 	drm_rect_init(&src, state->src_x >> 16, state->src_y >> 16,
 		      state->src_w >> 16, state->src_h >> 16);
@@ -1892,7 +1958,11 @@ static int apple_cursor_prepare_copy(struct drm_plane *plane,
 	cfb->rect = src;
 	cfb->fence = dma_fence_get(fence);
 	cfb->prepared = dma_fence_get(prepared);
-	cfb->usage = usage;
+	ret = apple_cursor_read_begin(cfb, drm_gem_fb_get_obj(fb, 0), usage);
+	if (ret) {
+		drm_framebuffer_put(shadow);
+		return ret;
+	}
 	drm_framebuffer_get(shadow);
 	/* Queued once the commit swapped its state (apple_cursor_queue_job()). */
 	as->job = cfb;
