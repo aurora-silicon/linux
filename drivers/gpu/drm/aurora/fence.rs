@@ -719,6 +719,13 @@ pub(crate) struct StampPrep {
     watch: Option<WatchAccount>,
 }
 
+impl StampPrep {
+    /// Releasing displaced timestamp buffers can sleep.
+    pub(crate) fn has_stale_timestamps(&self) -> bool {
+        self.stale.is_some()
+    }
+}
+
 struct StampSlotInner {
     next_stamp: u64,
     retired_stamp: u64,
@@ -1131,9 +1138,19 @@ impl StampSlot {
     /// What `push_full` needs that allocates, taken before the kick gate (stock allocates
     /// before its commit, g17/mod.rs:955-975): the entry's fence.
     pub(crate) fn prepare(&self, is_compute: bool) -> Result<StampPrep> {
-        let fobj = self
-            .fence_ctx
-            .new_fence(0, AuroraFenceData::new(is_compute))?;
+        self.prepare_with_flags(is_compute, GFP_KERNEL)
+    }
+
+    pub(crate) fn prepare_with_flags(
+        &self,
+        is_compute: bool,
+        flags: kernel::alloc::Flags,
+    ) -> Result<StampPrep> {
+        let fobj = self.fence_ctx.new_fence_with_flags(
+            0,
+            AuroraFenceData::new(is_compute),
+            flags,
+        )?;
         // SAFETY: `fobj` is a live, initialized fence.
         let ops = unsafe { (*fobj.raw()).ops };
         AURORA_FENCE_OPS.store(ops.cast_mut(), Ordering::Relaxed);

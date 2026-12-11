@@ -11595,6 +11595,8 @@ mod tests {
             assert!(!may_defer_doorbell(false, true, None, ends_run));
             assert!(!may_defer_doorbell(false, false, None, ends_run));
         }
+        compute.has_timestamps = true;
+        assert!(!may_defer_doorbell(true, true, Some(&compute), true));
         /* Last command of a batch with more of the kick to read: rings before the next. */
         assert!(!may_defer_doorbell(true, true, None, false));
         assert!(!may_defer_doorbell(true, false, None, false));
@@ -11681,6 +11683,32 @@ mod tests {
             assert_eq!(mb.holds.get(), 0);
         }
         assert_eq!(mb.rang_len.get(), 1);
+    }
+
+    #[test]
+    fn test_doorbell_fence_reclaim() {
+        let mb = FakeMailbox::new();
+        let mut db = queue::DoorbellBatch::new(&mb);
+        db.publish(doorbell(true, 1), true);
+        let flags = ok!(db.prepare_fence(Ok));
+        assert!(flags == GFP_NOWAIT);
+        assert_eq!(mb.holds.get(), 1);
+        assert_eq!(mb.rang_len.get(), 0);
+
+        let mut attempts = 0;
+        let flags = ok!(db.prepare_fence(|flags| {
+            attempts += 1;
+            if attempts == 1 {
+                Err(ENOMEM)
+            } else {
+                Ok(flags)
+            }
+        }));
+        assert_eq!(attempts, 2);
+        assert!(flags == GFP_KERNEL);
+        assert_eq!(mb.holds.get(), 0);
+        assert_eq!(mb.rang_len.get(), 1);
+        assert!(!db.is_pending());
     }
 
     /// A busy same-engine burst sends one doorbell, at the batch's last command, with the hold

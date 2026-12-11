@@ -890,7 +890,8 @@ pub(crate) fn may_defer_doorbell(
     ends_run: bool,
 ) -> bool {
     m5 && match next {
-        Some(_) => target_busy,
+        // Resolving the next command's timestamp destinations can block on the VM.
+        Some(cmd) => target_busy && !cmd.has_timestamps,
         None => ends_run,
     }
 }
@@ -935,6 +936,21 @@ impl<P: DoorbellPort> DoorbellBatch<P> {
 
     pub(crate) fn is_pending(&self) -> bool {
         self.state.is_pending()
+    }
+
+    /// A deferred notification pins the recovery gate. Keep the fast path
+    /// nonblocking and drop the hold before retrying under memory pressure.
+    pub(crate) fn prepare_fence<T>(
+        &mut self,
+        mut allocate: impl FnMut(kernel::alloc::Flags) -> Result<T>,
+    ) -> Result<T> {
+        if self.is_pending() {
+            match allocate(GFP_NOWAIT) {
+                Err(ENOMEM) => self.flush(),
+                result => return result,
+            }
+        }
+        allocate(GFP_KERNEL)
     }
 
     /// Ring the pending doorbell now, if any.
@@ -8751,7 +8767,7 @@ impl Queue {
                         let slot = if is_compute { &comp_slot } else { &rend_slot };
                         slot.prepare_replay(f, is_compute, n.saturating_add(1), *w)
                     } else if is_compute {
-                        comp_slot.prepare(true)?
+                        db.prepare_fence(|flags| comp_slot.prepare_with_flags(true, flags))?
                     } else if self.spec.is_classic() {
                         classic_render
                             .as_ref()
@@ -8760,7 +8776,7 @@ impl Queue {
                             .stamp_slot
                             .prepare(false)?
                     } else {
-                        rend_slot.prepare(false)?
+                        db.prepare_fence(|flags| rend_slot.prepare_with_flags(false, flags))?
                     };
 
                     /* Classic cross-VM claim, taken before enter_kick_gate and alive until
@@ -9466,7 +9482,7 @@ impl Queue {
                                         prio,
                                     },
                                     may_defer_doorbell(
-                                        is_m5,
+                                        is_m5 && !stamp_prep.has_stale_timestamps(),
                                         !parent_retired,
                                         cmds.get(ci + 1),
                                         drained,
@@ -10795,7 +10811,7 @@ impl Queue {
                                         prio,
                                     },
                                     may_defer_doorbell(
-                                        is_m5,
+                                        is_m5 && !stamp_prep.has_stale_timestamps(),
                                         rend_busy && m5_pair_busy,
                                         cmds.get(ci + 1),
                                         drained,
