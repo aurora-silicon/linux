@@ -64,6 +64,8 @@ struct Binding {
     slot: u32,
     blocks: u32,
     initialized: bool,
+    /// Renders published against `info` ([`abi::render_info_spent`]).
+    renders: u32,
 }
 
 pub(crate) struct QueueRender {
@@ -160,6 +162,7 @@ impl QueueRender {
         if buffer_busy && !self.binding.lock().as_ref().is_some_and(|binding| {
             binding.initialized && binding.blocks == self.buffer.block_count()
                 && binding.blocks as usize >= tile.min_tvb_blocks
+                && !abi::render_info_spent(binding.renders)
         }) {
             return Ok(None);
         }
@@ -191,7 +194,9 @@ impl QueueRender {
         let mut guard = self.binding.lock();
         if guard
             .as_ref()
-            .is_none_or(|binding| binding.slot != scene.slot())
+            .is_none_or(|binding| {
+                binding.slot != scene.slot() || abi::render_info_spent(binding.renders)
+            })
             || scene.rebind()
         {
             // Remember a failed rebind too. The slot allocator may return the same token on retry.
@@ -219,6 +224,7 @@ impl QueueRender {
                 slot: scene.slot(),
                 blocks: 0,
                 initialized: false,
+                renders: 0,
             });
         }
         let binding = guard.as_ref().ok_or(EIO)?;
@@ -255,6 +261,7 @@ impl QueueRender {
         if let Some(binding) = Option::as_mut(&mut *self.binding.lock()) {
             binding.initialized = true;
             binding.blocks = self.buffer.block_count();
+            binding.renders = binding.renders.saturating_add(1);
             self.buffer.increment_parameter_counter();
         }
     }

@@ -1290,6 +1290,17 @@ pub(crate) const fn control_word_register(va: u64) -> u64 {
 /// Bytes of the parameter-buffer info object in both families (both firmwares cache-maintain
 /// 0x90 bytes of it before a TA command).
 pub(crate) const RENDER_INFO_BYTES: usize = 0x90;
+/// Renders one parameter-buffer info object serves before the queue takes a fresh one. The
+/// firmware counts TAs started (+0x14), TAs finalized (+0x10) and 3Ds finalized (+0x0) there
+/// for as long as the object lives, and compares them. A queue that keeps one object for
+/// 2^16 renders loses its next 3D (linux#5537), so it moves to a new one well before.
+pub(crate) const RENDERS_PER_INFO: u32 = 0x8000;
+
+/// Whether a parameter-buffer info object that has served `renders` renders is spent.
+pub(crate) const fn render_info_spent(renders: u32) -> bool {
+    renders >= RENDERS_PER_INFO
+}
+
 /// Bytes of FinalizeVertex (op 6) and FinalizeFragment (op 8), the same in both families.
 pub(crate) const FINALIZE_VERTEX_RECORD: usize = 0x9c;
 pub(crate) const FINALIZE_FRAGMENT_RECORD: usize = 0xbc;
@@ -3409,6 +3420,26 @@ mod tests {
         for code in [5, 10, 15, u32::MAX] {
             assert_eq!(perf_reason(code), "?");
         }
+    }
+
+    #[test]
+    fn render_info_is_replaced_before_its_counters_reach_2_16() {
+        // A queue that takes a fresh info object when the current one is spent: drive it past
+        // 2^16 renders and check no object ever serves 0xffff of them.
+        assert!(!render_info_spent(0) && !render_info_spent(RENDERS_PER_INFO - 1));
+        assert!(render_info_spent(RENDERS_PER_INFO) && render_info_spent(u32::MAX));
+        assert!(RENDERS_PER_INFO < 0xffff);
+        let (mut renders, mut objects, mut most) = (0u32, 1u32, 0u32);
+        for _ in 0..3 * 0x10000u32 {
+            if render_info_spent(renders) {
+                renders = 0;
+                objects += 1;
+            }
+            renders += 1;
+            most = most.max(renders);
+        }
+        assert_eq!(most, RENDERS_PER_INFO);
+        assert_eq!(objects, 3 * 0x10000 / RENDERS_PER_INFO);
     }
 
     #[test]
