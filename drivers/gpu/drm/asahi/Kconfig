@@ -49,6 +49,8 @@ config DRM_ASAHI_G18
 	bool "Apple M6 (G18G, T8152) support (experimental)"
 	depends on DRM_ASAHI && ARM64
 	depends on APPLE_CLPC=y || APPLE_CLPC=DRM_ASAHI || APPLE_CLPC=n
+	depends on CPU_FREQ
+	select RUST_FW_LOADER_ABSTRACTIONS
 	select WANT_DEV_COREDUMP
 	help
 	  Backend for the Mac mini M6 (J873) GPU and its 26A428 firmware.
@@ -105,17 +107,20 @@ config DRM_ASAHI_M3_T8122
 	  Other GPUs are not affected.
 
 config DRM_ASAHI_G14_V27_2
-	bool "Apple G13G/G14G on GPU firmware 27.2"
+	bool "Apple G13G/G14G/G14S on GPU firmware 27.2"
 	depends on DRM_ASAHI
+	# The G14S start votes AGX with apple-pmp directly (g14_v27_2.rs), which a built-in
+	# driver cannot do with a modular apple-pmp. M1 and M2 do not need apple-pmp.
+	depends on APPLE_PMP!=m || DRM_ASAHI=m
 	# The firmware's UAT is adopted through the shared handoff helpers,
 	# as the T8122 runtime does, without needing the G15 backend.
 	select DRM_ASAHI_UAT_ADOPTION
 	default y
 	help
-	  Start an M1 (G13G) or M2 (G14G) GPU whose boot loader reports
-	  GPU firmware 27.2, and register a DRM device on it. Clients use
-	  the shared submission interface for compute and rendering.
-	  Other GPUs and firmware versions are not affected.
+	  Start an M1 (G13G), M2 (G14G) or M2 Pro (G14S) GPU whose boot
+	  loader reports GPU firmware 27.2, and register a DRM device on
+	  it. Clients use the shared submission interface for compute and
+	  rendering. Other GPUs and firmware versions are not affected.
 
 config DRM_ASAHI_G15
 	bool "Apple M3 Pro/Max (G15) support"

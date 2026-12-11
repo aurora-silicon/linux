@@ -120,6 +120,13 @@ int main(void)
 	assert(cen_hrb_normalize_link_type(HCI_EV_CONN_REQUEST, 0xf2) == ESCO_LINK);
 	assert(cen_hrb_normalize_link_type(HCI_EV_CONN_REQUEST, SCO_LINK) == SCO_LINK);
 
+	/* Controller buffer MTUs clamp to ring slot limits without altering smaller values. */
+	assert(cen_clamp_mtu(0, 2588) == 0);
+	assert(cen_clamp_mtu(1021, 2588) == 1021);
+	assert(cen_clamp_mtu(2588, 2588) == 2588);
+	assert(cen_clamp_mtu(4096, 2588) == 2588);
+	assert(cen_clamp_mtu(512, 252) == 252);
+
 	puts("PASS: Centauri Bluetooth HRB SCO tracking");
 	return 0;
 }
@@ -157,6 +164,7 @@ def main():
             "cen_hrb_has_bdaddr",
             "cen_hrb_sync_pkt_mask",
             "cen_hrb_normalize_link_type",
+            "cen_clamp_mtu",
         )
     )
 
@@ -186,6 +194,12 @@ def main():
                 "if (ev_code == HCI_EV_SYNC_CONN_COMPLETE && link_type >= 0xf0)\n\t\treturn ESCO_LINK;",
                 "if (ev_code == HCI_EV_SYNC_CONN_COMPLETE && link_type >= 0xf0)\n\t\treturn link_type;",
                 "cen_hrb_normalize_link_type(HCI_EV_SYNC_CONN_COMPLETE, 0xf2) == ESCO_LINK",
+            ),
+            (
+                "missing-mtu-clamp",
+                "return reported > max_mtu ? max_mtu : reported;",
+                "(void)max_mtu; return reported;",
+                "cen_clamp_mtu(4096, 2588) == 2588",
             ),
         ]
         for name, old, new, expected_msg in controls:

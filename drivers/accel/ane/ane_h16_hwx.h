@@ -15,6 +15,7 @@
 #define ANE_HWX_SUBTYPE_H15 6
 #define ANE_HWX_SUBTYPE_H16 7
 #define ANE_HWX_SUBTYPE_H17 9
+#define ANE_HWX_SUBTYPE_H18 11
 /* BAR slots a task record can name (bits 28:23 of a dense record). */
 #define ANE_HWX_BAR_SLOTS 64
 

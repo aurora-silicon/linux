@@ -47,6 +47,20 @@ static const u32 ane_t8122_power_words[] = {
 	0x438, 0xc008, 0xc000, 0xc010, 0xc018,
 };
 
+/* T6030 (M3 Pro) H15: six ADT windows (no second engine aux-3). */
+static const char * const ane_t6030_reg_names[] = {
+	"engine", "pmgr", "aux-0", "aux-1", "aux-2", "aux-4",
+};
+
+static const u32 ane_t6030_reg_sizes[] = {
+	0x2000000, 0x18000, 0x4000, 0x24000, 0xf74000, 0x4000,
+};
+
+/* The same five domains; ANE_SYS sits at +0x498 in the T6030 PMGR. */
+static const u32 ane_t6030_power_words[] = {
+	0x498, 0xc008, 0xc000, 0xc010, 0xc018,
+};
+
 /* T8112 (M2): the legacy H14 windows: engine, PMGR, power gate set, fuse. */
 static const char * const ane_t8112_reg_names[] = {
 	"engine", "pmgr", "set", "fuse",
@@ -73,6 +87,11 @@ static const u32 ane_t8132_power_words[] = {
 
 static const char * const ane_h17_reg_names[] = { "engine", "pmgr", "pwgate" };
 static const u32 ane_h17_reg_sizes[] = { 0x2000000, 0x18000, 0x34 };
+static const char * const ane_t8152_reg_names[] = {
+	"engine", "pmgr", "pwgate", "mailbox",
+};
+
+static const u32 ane_t8152_reg_sizes[] = { 0x2000000, 0x1c000, 0x34, 0x80 };
 
 /*
  * The measured TEXT of each staged firmware. A different build is refused
@@ -114,7 +133,7 @@ const struct ane_fw_platform ane_t8122_platform = {
 	.hwx_subtype = 6,
 	.task_generation = 15,
 	.interrupt_count = 1,
-	.irq_role = ANE_FW_IRQ_UNKNOWN,
+	.irq_role = ANE_FW_IRQ_CHANNELS,
 	.owner = ANE_FW_OWNER_AP,
 	.reg_names = ane_t8122_reg_names,
 	.reg_sizes = ane_t8122_reg_sizes,
@@ -123,6 +142,9 @@ const struct ane_fw_platform ane_t8122_platform = {
 	.mailbox = 0x1408000,
 	.scratch = 0x1840050,
 	.doorbell = 0x1844000,
+	.peer_doorbell = 0x1460000,
+	.peer_doorbell_value = 0x1,
+	.peer_spill_dsid = 0xe,
 	.irq_status = 0x184c000,
 	.irq_ack = 0x1850000,
 	.power_words = ane_t8122_power_words,
@@ -193,6 +215,68 @@ const struct ane_fw_platform ane_t8112_platform = {
 	.safe_reset = false,
 };
 
+/*
+ * M3 Pro (T6030): H15 engine running the macOS 27.2 (26B123) firmware on the
+ * shared H16 backend, matching T8122 with six ADT reg windows, ANE_SYS at
+ * PMGR +0x498, and PWGATE at aux-0 +0x2b6c on the ANE_CPU domain (index 1).
+ * Cold restart + program replay across sleep.
+ */
+const struct ane_fw_platform ane_t6030_platform = {
+	.h16_profiles = ane_t6030_profiles_26b123,
+	.h16_profile_count = ARRAY_SIZE(ane_t6030_profiles_26b123),
+	.h16_mmio = ane_h15_mmio_t8122,
+	.h16_mmio_count = ARRAY_SIZE(ane_h15_mmio_t8122),
+	.dart_params = 0x8,
+	.dapf_dart = 0,
+	.dapf_offset = 0x4000,
+	.dapf_size = SZ_16K,
+	.dapf_count = 5,
+	.soc = 0x6030,
+	.chip_family = 15,
+	.ane_type = 0xc0,
+	.hwx_subtype = 6,
+	.task_generation = 15,
+	.interrupt_count = 1,
+	.irq_role = ANE_FW_IRQ_CHANNELS,
+	.owner = ANE_FW_OWNER_AP,
+	.reg_names = ane_t6030_reg_names,
+	.reg_sizes = ane_t6030_reg_sizes,
+	.reg_count = ARRAY_SIZE(ane_t6030_reg_names),
+	.wrapper = 0x1400000,
+	.mailbox = 0x1408000,
+	.scratch = 0x1840050,
+	.doorbell = 0x1844000,
+	/* ADT dart-isp dapf-instance-0 record 5: 0x309460000..0x309460003. */
+	.peer_doorbell = 0x1460000,
+	.peer_doorbell_value = 0x1,
+	.peer_spill_dsid = 0xe,
+	.irq_status = 0x184c000,
+	.irq_ack = 0x1850000,
+	.power_words = ane_t6030_power_words,
+	.power_count = ARRAY_SIZE(ane_t6030_power_words),
+	.pwgate_window = "aux-0",
+	.pwgate_offset = 0x2b6c,
+	.pwgate_domain = 1,
+	.build_name = "27.2 26B123",
+	.preload_dva = { 0x10000000000, 0x100000c8000 },
+	.preload_size = { 0xc8000, 0x2a4000 },
+	.stream_mask = BIT(0),
+	.sleep_cold = true,
+	.boot_qualified = true,
+	.firmware_preloaded = true,
+	.safe_reset = false,
+	.require_cold_boot = true,
+};
+
+/*
+ * M3 Max (T6031, also the T6034 package and both dies of T6032): unqualified
+ * until its preload pin, DAPF set and power sequencing are verified on
+ * hardware.
+ */
+const struct ane_fw_platform ane_t6031_platform = {
+	.soc = 0xe0,
+};
+
 const struct ane_fw_platform ane_h16_platform = {
 	.h16_profiles = ane_h16_profiles,
 	.h16_profile_count = ARRAY_SIZE(ane_h16_profiles),
@@ -221,6 +305,11 @@ const struct ane_fw_platform ane_h16_platform = {
 	.mailbox = 0x1608000,
 	.scratch = 0x1880020,
 	.doorbell = 0x1884000,
+	/* macOS gives the ISP 0x485660000 and 1 on the J616s. */
+	.peer_doorbell = 0x1660000,
+	.peer_doorbell_value = 0x1,
+	/* The DSID macOS grants the J616s camera's spill (0x300000 bytes). */
+	.peer_spill_dsid = 0xe,
 	.irq_status = 0x188c000,
 	.irq_ack = 0x1890000,
 	.power_words = ane_h16_power_words,
@@ -244,7 +333,7 @@ const struct ane_fw_platform ane_h16_platform = {
 /*
  * M4: the H16 engine and firmware interface of the T6041, with one engine
  * (no aux-3 window), its own engine writes and firmware builds, ANE_SYS at
- * PMGR +0x570 and five DAPF records. The backend polls the F2H channels.
+ * PMGR +0x570 and five DAPF records.
  */
 #define ANE_T8132_PLATFORM						\
 	.h16_mmio = ane_h16_mmio_t6041,					\
@@ -256,7 +345,8 @@ const struct ane_fw_platform ane_h16_platform = {
 	.hwx_subtype = 7,						\
 	.task_generation = 17,						\
 	.interrupt_count = 2,						\
-	.irq_role = ANE_FW_IRQ_UNKNOWN,					\
+	/* T8132 IRQ 0 (AIC 629) drains F2H channels, as on T6041. */	\
+	.irq_role = ANE_FW_IRQ_CHANNELS,				\
 	.owner = ANE_FW_OWNER_AP,					\
 	.reg_names = ane_t8132_reg_names,				\
 	.reg_sizes = ane_t8132_reg_sizes,				\
@@ -265,6 +355,10 @@ const struct ane_fw_platform ane_h16_platform = {
 	.mailbox = 0x1608000,						\
 	.scratch = 0x1880020,						\
 	.doorbell = 0x1884000,						\
+	/* macOS J604 camera start: 0x501660000, value 1, spill DSID 0xe. */ \
+	.peer_doorbell = 0x1660000,					\
+	.peer_doorbell_value = 0x1,					\
+	.peer_spill_dsid = 0xe,						\
 	.irq_status = 0x188c000,					\
 	.irq_ack = 0x1890000,						\
 	.power_words = ane_t8132_power_words,				\
@@ -304,47 +398,135 @@ const struct ane_fw_platform ane_t8132_platform = {
 	.next_build = &ane_t8132_platform_26b123,
 };
 
+#define ANE_T8140_PLATFORM						\
+	.soc = 0x8140,							\
+	.chip_family = 17,						\
+	.ane_type = 0x200,						\
+	.hwx_subtype = 9,						\
+	.task_generation = 19,						\
+	.interrupt_count = 2,						\
+	/* T8140 IRQ 0 drains replies and events from all F2H channels. */	\
+	.irq_role = ANE_FW_IRQ_CHANNELS,				\
+	.owner = ANE_FW_OWNER_EXCLAVE,					\
+	.reg_names = ane_h17_reg_names,					\
+	.reg_sizes = ane_h17_reg_sizes,					\
+	.reg_count = ARRAY_SIZE(ane_h17_reg_names),			\
+	.wrapper = 0x1600000,						\
+	.mailbox = 0x1608000,						\
+	.scratch = 0x1880020,						\
+	.doorbell = 0x1884000,						\
+	/* ADT dart-isp dapf-instance-0: 0x401660000..0x401660003. */	\
+	.peer_doorbell = 0x1660000,					\
+	.peer_doorbell_value = 0x1,					\
+	.peer_spill_dsid = 0xe,						\
+	.irq_status = 0x188c000,					\
+	.irq_ack = 0x1890000,						\
+	.stream_mask = BIT(0),						\
+	.boot_qualified = true,						\
+	.firmware_preloaded = true,					\
+	.safe_reset = false,						\
+	/* 25G83 boots this firmware in Exclave mode (SPEC-ANE-SLEEP-H17.md). */	\
+	.exclave_mode_stop = true,					\
+	.macos_sleep = true,						\
+	/*								\
+	 * Off: on 25G83 SUSPEND is still not taken after 0x31 (C7), so sleep	\
+	 * cycles the engine cold and replays every program behind its handle.	\
+	 */								\
+	.sleep_warm = false,						\
+	/* Cold AP-direct acquisition is staged before any power or DMA write.	\
+	 * The observer uses the measured H17 26.6.2 register layout.	\
+	 */								\
+	.pmgr_sys = 0x290,						\
+	.pmgr_cpu = 0xc000,						\
+	.pmgr_subblock = 0xc008,					\
+	.dart_compatible = "apple,t8140-ane-dart",			\
+	.dart_revision = 0x203,						\
+	.dapf_count = 4
+
+/*
+ * The macOS 27.2 (26B123) firmware, which 27.2.1 (26B131) ships unchanged
+ * (h17_ane_fw_theia_d9x, RTKit 3514.41.1): iBoot preloads TEXT 0xbc000 and
+ * DATA 0x2b0000, DATA at 0x100_000b_c000, the 27.2 layout of T6050 and
+ * T8142. Its TEXT has the two sections the loader fills, ce_env (0x4000
+ * bytes at 0xb4f80) and text_env (0x20 at 0xb8f80); the code pin is the
+ * image's TEXT with both zeroed.
+ */
+static const u8 ane_t8140_code_26b123[] = {
+	0x41, 0x22, 0x9f, 0x2b, 0xa4, 0xce, 0x5a, 0x4b,
+	0xf1, 0xbd, 0x4a, 0xdc, 0xfd, 0x62, 0x24, 0xb0,
+	0x53, 0x3c, 0xd4, 0xee, 0x3a, 0x2a, 0xc0, 0xf1,
+	0x3e, 0x28, 0x35, 0x48, 0x05, 0x0a, 0xe1, 0xe5,
+};
+
+static const struct ane_fw_platform ane_t8140_platform_26b123 = {
+	ANE_T8140_PLATFORM,
+	.build_name = "27.2 26B123",
+	.preload_dva = { 0x10000000000, 0x100000bc000 },
+	.preload_size = { 0xbc000, 0x2b0000 },
+	.text_code_pin = ane_t8140_code_26b123,
+	.text_env = { { 0xb4f80, 0x4000 }, { 0xb8f80, 0x20 } },
+};
+
 const struct ane_fw_platform ane_h17_platform = {
-	.soc = 0x8140,
-	.chip_family = 17,
-	.ane_type = 0x200,
-	.hwx_subtype = 9,
-	.task_generation = 19,
-	.interrupt_count = 2,
-	.owner = ANE_FW_OWNER_EXCLAVE,
-	.reg_names = ane_h17_reg_names,
-	.reg_sizes = ane_h17_reg_sizes,
-	.reg_count = ARRAY_SIZE(ane_h17_reg_names),
-	.wrapper = 0x1600000,
-	.mailbox = 0x1608000,
-	.scratch = 0x1880020,
-	.doorbell = 0x1884000,
-	.irq_status = 0x188c000,
-	.irq_ack = 0x1890000,
+	ANE_T8140_PLATFORM,
+	.build_name = "26.6.2 25G83",
 	.preload_dva = { 0x10000000000, 0x100000c0000 },
 	.preload_size = { 0xc0000, 0x2ac000 },
-	.stream_mask = BIT(0),
-	.boot_qualified = true,
-	.firmware_preloaded = true,
-	.safe_reset = false,
-	/* 25G83 boots this firmware in Exclave mode (SPEC-ANE-SLEEP-H17.md). */
-	.exclave_mode_stop = true,
-	.macos_sleep = true,
-	/*
-	 * Off: on 25G83 SUSPEND is still not taken after 0x31 (C7), so sleep
-	 * cycles the engine cold and replays every program behind its handle.
-	 */
-	.sleep_warm = false,
-	/* Cold AP-direct acquisition is staged before any power or DMA write.
-	 * The observer uses the measured H17 26.6.2 register layout.
-	 */
-	.pmgr_sys = 0x290,
-	.pmgr_cpu = 0xc000,
-	.pmgr_subblock = 0xc008,
-	.dart_compatible = "apple,t8140-ane-dart",
-	.dart_revision = 0x203,
-	.dapf_count = 4,
 	.text_pin = ane_h17_text_pin_26_6_2,
+	.next_build = &ane_t8140_platform_26b123,
+};
+
+/*
+ * T6050 engine bus-bridge setup, written after CE bring-up and before the
+ * ANE CPU is released on every power-up: 14 words at +0x0000..0x0034 of the
+ * engine window (ane_t6050_bridge_ops), then 11 at +0x0000..0x0028 of the
+ * "xl" window (ane_t6050_xl_bridge_ops). Left at their reset values, the
+ * engine runs MobileNetV1 about 4x slower on J714s (EXECUTE p50 2.49 ms,
+ * against 0.59 ms with these words; outputs identical).
+ *
+ * The target words are the ones the macOS 27.2 host power-up sequence
+ * writes there for ane-type 0x220. As for T8142, each entry holds only the
+ * bits that change from the reset value read on J714s (clear = R & ~W,
+ * set = W & ~R); the reset values read the same on 11 power-ups. Bit 31 of
+ * +0x002c and +0x0034 (engine) and of +0x0020 and +0x0028 (xl) reads back 0
+ * after the write.
+ *
+ * macOS writes 91 words to the two bridges. On J714s the full sequence
+ * was written with one part left out per power-up, and MobileNetV1 timed
+ * (3 runs, p50 of 20 EXECUTEs each): all 91 words 0.59 ms; only these 25,
+ * 0.59 ms, so the other 66 are left out. Without the 14 engine words
+ * 0.78 ms, without the 11 xl words 3.75 ms, and these 25 without the four
+ * bit-31 writes 2.48 ms, the same as no setup.
+ */
+static const struct ane_fw_bridge_op ane_t6050_bridge_ops[] = {
+	{ 0x0000, 0x00000000, 0x80000028 },
+	{ 0x0004, 0x00000000, 0x80280000 },
+	{ 0x0008, 0x00000000, 0x80280015 },
+	{ 0x000c, 0x00000000, 0x80280000 },
+	{ 0x0010, 0x00000000, 0x80280000 },
+	{ 0x0014, 0x00000000, 0x80280000 },
+	{ 0x0018, 0x00000000, 0x80000017 },
+	{ 0x001c, 0x00000000, 0x80000028 },
+	{ 0x0020, 0x00000000, 0x80280000 },
+	{ 0x0024, 0x00000000, 0x80280000 },
+	{ 0x0028, 0x00000000, 0x80280000 },
+	{ 0x002c, 0x00000000, 0x8000000f },
+	{ 0x0030, 0x00000000, 0x80000017 },
+	{ 0x0034, 0x00000008, 0x80000022 },
+};
+
+static const struct ane_fw_bridge_op ane_t6050_xl_bridge_ops[] = {
+	{ 0x0000, 0x00000000, 0x8000001c },
+	{ 0x0004, 0x00000000, 0x801c0000 },
+	{ 0x0008, 0x00000000, 0x801a0004 },
+	{ 0x000c, 0x00000000, 0x801c0000 },
+	{ 0x0010, 0x00000008, 0x80000013 },
+	{ 0x0014, 0x00000000, 0x8000001c },
+	{ 0x0018, 0x00000000, 0x801c0000 },
+	{ 0x001c, 0x00000000, 0x801c0000 },
+	{ 0x0020, 0x00000000, 0x80000003 },
+	{ 0x0024, 0x00000008, 0x80000013 },
+	{ 0x0028, 0x00000008, 0x80000016 },
 };
 
 /*
@@ -356,6 +538,11 @@ const struct ane_fw_platform ane_h17_platform = {
  * records. System sleep cycles the engine cold, as on T8140.
  */
 #define ANE_T6050_PLATFORM						\
+	.bridge_ops = ane_t6050_bridge_ops,				\
+	.bridge_op_count = ARRAY_SIZE(ane_t6050_bridge_ops),		\
+	.xl_bridge_ops = ane_t6050_xl_bridge_ops,			\
+	.xl_bridge_op_count = ARRAY_SIZE(ane_t6050_xl_bridge_ops),	\
+	.xl_reg_size = 0x2000000,					\
 	.soc = 0x6050,							\
 	.chip_family = 17,						\
 	.ane_type = 0x220,						\
@@ -371,6 +558,11 @@ const struct ane_fw_platform ane_h17_platform = {
 	.mailbox = 0x1608000,						\
 	.scratch = 0x1880028,						\
 	.doorbell = 0x1884000,						\
+	/* ADT dart-isp0 DAPF: 0x509660000..0x509660003. */		\
+	.peer_doorbell = 0x1660000,					\
+	.peer_doorbell_value = 0x1,					\
+	/* The camera spill DSID macOS grants on the J616s and T8142. */	\
+	.peer_spill_dsid = 0xe,						\
 	.irq_status = 0x188c000,					\
 	.irq_ack = 0x1890000,						\
 	.stream_mask = BIT(0),						\
@@ -416,6 +608,27 @@ static const u8 ane_t6050_code_26b8125[] = {
 	0xab, 0xa8, 0x94, 0x4e, 0x44, 0xe4, 0x31, 0xa8,
 };
 
+/*
+ * The macOS 27.3 (26C5035r) firmware on T6050 (K114c M5 Max): iBoot preloads
+ * TEXT 0xec000 at 0x100_0000_0000 and DATA 0x280000 at 0x100_000e_c000 (same
+ * 0x36c000 combined span as 27.0 and 27.2). Pinned by the exact SHA-256 of
+ * the iBoot-preloaded TEXT segment verified on live K114c hardware.
+ */
+static const u8 ane_t6050_text_pin_26c5035[] = {
+	0xd1, 0x66, 0xdb, 0x76, 0x14, 0x7c, 0x79, 0xda,
+	0x72, 0x93, 0x48, 0x51, 0xf0, 0xd4, 0x6a, 0x32,
+	0x06, 0x4f, 0xbe, 0xba, 0xb9, 0x9c, 0xd1, 0x35,
+	0x28, 0x6e, 0xca, 0x48, 0x66, 0xa2, 0xfb, 0xaf,
+};
+
+static const struct ane_fw_platform ane_t6050_platform_26c5035 = {
+	ANE_T6050_PLATFORM,
+	.build_name = "27.3 26C5035r",
+	.preload_dva = { 0x10000000000, 0x100000ec000 },
+	.preload_size = { 0xec000, 0x280000 },
+	.text_pin = ane_t6050_text_pin_26c5035,
+};
+
 static const struct ane_fw_platform ane_t6050_platform_26b123 = {
 	ANE_T6050_PLATFORM,
 	.build_name = "27.2 26B123/26B8125",
@@ -424,6 +637,7 @@ static const struct ane_fw_platform ane_t6050_platform_26b123 = {
 	.text_code_pin = ane_t6050_code_26b123,
 	.text_code_pin_alt = ane_t6050_code_26b8125,
 	.text_env = { { 0xb4f80, 0x4000 }, { 0xb8f80, 0x20 } },
+	.next_build = &ane_t6050_platform_26c5035,
 };
 
 /*
@@ -520,6 +734,7 @@ static const struct ane_fw_bridge_op ane_t8142_bridge_ops[] = {
 	.hwx_subtype = 9,						\
 	.task_generation = 19,						\
 	.interrupt_count = 2,						\
+	.irq_role = ANE_FW_IRQ_CHANNELS,				\
 	.owner = ANE_FW_OWNER_EXCLAVE,					\
 	.reg_names = ane_h17_reg_names,					\
 	.reg_sizes = ane_h17_reg_sizes,					\
@@ -528,6 +743,10 @@ static const struct ane_fw_bridge_op ane_t8142_bridge_ops[] = {
 	.mailbox = 0x1608000,						\
 	.scratch = 0x1880028,						\
 	.doorbell = 0x1884000,						\
+	/* ADT dart-isp dapf-instance-0: 0x421660000..0x421660003. */	\
+	.peer_doorbell = 0x1660000,					\
+	.peer_doorbell_value = 0x1,					\
+	.peer_spill_dsid = 0xe,						\
 	.irq_status = 0x188c000,					\
 	.irq_ack = 0x1890000,						\
 	.stream_mask = BIT(0),						\
@@ -598,6 +817,112 @@ const struct ane_fw_platform ane_t8142_platform = {
 	.text_code_pin = ane_t8142_code_26a428,
 	.text_env = { { 0xbc280, 0x20 } },
 	.next_build = &ane_t8142_platform_26b123,
+};
+
+/*
+ * The M6 (T8152, J873g) ANE0: H18G engine ("iop-ane,ascwrap-v8", ane-type
+ * 0x310), exclave-assigned and preloaded by iBoot. ANE0_SYS sits at PMGR
+ * +0x9e0 (PSD service 30), ANE0_CPU at +0xc000, ANE0_TDBASE at +0xc020, and
+ * PWGATE at PMGR +0x27960 (+0xc request, +0x30 ack). The IPI/scratch block
+ * moves +0x20000 relative to H17 (scratch at +0x18a0024, doorbell +0x18a4000,
+ * irq_status +0x18ac000, irq_ack +0x18b0000), push telemetry sits at
+ * +0x19cc000, and IPCE bring-up is handled by firmware (no host CE step).
+ * Four Gen3 DARTs (revision 0x300) and three DAPF records.
+ */
+#define ANE_T8152_PLATFORM						\
+	.soc = 0x8152,							\
+	.chip_family = 18,						\
+	.ane_type = 0x310,						\
+	.hwx_subtype = 11,						\
+	.task_generation = 20,						\
+	.interrupt_count = 2,						\
+	.irq_role = ANE_FW_IRQ_CHANNELS,				\
+	.owner = ANE_FW_OWNER_EXCLAVE,					\
+	.reg_names = ane_t8152_reg_names,				\
+	.reg_sizes = ane_t8152_reg_sizes,				\
+	.reg_count = ARRAY_SIZE(ane_t8152_reg_names),			\
+	.wrapper = 0x1600000,						\
+	.mailbox = 0x1608000,						\
+	.scratch = 0x18a0024,						\
+	.doorbell = 0x18a4000,						\
+	.irq_status = 0x18ac000,					\
+	.irq_ack = 0x18b0000,						\
+	.stream_mask = BIT(0),						\
+	.boot_qualified = true,						\
+	.firmware_preloaded = true,					\
+	.safe_reset = false,						\
+	.exclave_mode_stop = true,					\
+	.macos_sleep = true,						\
+	.sleep_warm = false,						\
+	.pmgr_sys = 0x9e0,						\
+	.pmgr_cpu = 0xc000,						\
+	.pmgr_subblock = 0xc020,					\
+	.dart_compatible = "apple,t8152-ane-dart",			\
+	.dart_revision = 0x300,						\
+	.dart_count = 4,						\
+	.no_ce = true,							\
+	.cpu_with_sys = true,						\
+	.postoffice_mbox = true,					\
+	.cold_status = 0xa,						\
+	.telemetry_offset = 0x19cc000,					\
+	.dapf_count = 3
+
+/*
+ * The macOS 27.2 (26B123/26B131) firmware (h18_ane0_fw_kirkland_j8xx): iBoot
+ * preloads TEXT 0xc0000 and DATA 0x2ac000, DATA at 0x100_000c_0000. The
+ * loader fills ce_env (0x4000 at 0xba840) and text_env (0x20 at 0xbe840);
+ * the code pin is from the image with both zeroed, as for 26A434.
+ */
+static const u8 ane_t8152_code_26b123[] = {
+	0x99, 0x66, 0xbe, 0xc9, 0x52, 0x43, 0x1c, 0x88,
+	0xdd, 0x4a, 0xca, 0x12, 0xee, 0x4d, 0x72, 0x91,
+	0x7c, 0x49, 0x05, 0xf3, 0x56, 0x3e, 0x6f, 0x74,
+	0x06, 0x70, 0xdb, 0x39, 0xe7, 0xfe, 0x82, 0x2b,
+};
+
+/*
+ * The macOS 27.2 build of the J804 and J833ct (26B7124, and 27.2.1 26B7131):
+ * the same h18_ane0_fw_kirkland_j8xx code, preload and env as 26B123. Only
+ * the image UUID and build strings differ, so its code pin differs.
+ */
+static const u8 ane_t8152_code_26b7124[] = {
+	0xa3, 0x0b, 0xf7, 0x80, 0xb6, 0x75, 0x9b, 0x43,
+	0xf5, 0xfd, 0x62, 0x8d, 0x07, 0x34, 0x0c, 0x4b,
+	0xfa, 0x75, 0x3e, 0xd2, 0xce, 0x3b, 0x19, 0x26,
+	0x03, 0x24, 0x16, 0x96, 0xd0, 0x3f, 0xfa, 0xd7,
+};
+
+static const struct ane_fw_platform ane_t8152_platform_26b123 = {
+	ANE_T8152_PLATFORM,
+	.build_name = "27.2 26B123/26B7124",
+	.preload_dva = { 0x10000000000, 0x100000c0000 },
+	.preload_size = { 0xc0000, 0x2ac000 },
+	.text_code_pin = ane_t8152_code_26b123,
+	.text_code_pin_alt = ane_t8152_code_26b7124,
+	.text_env = { { 0xba840, 0x4000 }, { 0xbe840, 0x20 } },
+};
+
+/*
+ * The macOS 27.0 (26A434) firmware (h18_ane0_fw_kirkland_j8xx): iBoot
+ * preloads TEXT 0xc4000 and DATA 0x2ac000, DATA at 0x100_000c_4000. The
+ * loader fills ce_env (0x4000 at 0xbcd00) and text_env (0x20 at 0xc0d00);
+ * the code pin is from the image with both zeroed.
+ */
+static const u8 ane_t8152_code_26a434[] = {
+	0xc1, 0x33, 0x35, 0x51, 0xd2, 0xeb, 0x80, 0xa0,
+	0xeb, 0xe2, 0x18, 0x47, 0xbc, 0x34, 0x50, 0x25,
+	0x6b, 0x6f, 0x9c, 0x2b, 0x72, 0xb7, 0xea, 0x33,
+	0xef, 0x9e, 0x41, 0x4a, 0x75, 0x3e, 0x0a, 0x44,
+};
+
+const struct ane_fw_platform ane_t8152_platform = {
+	ANE_T8152_PLATFORM,
+	.build_name = "27.0 26A434",
+	.preload_dva = { 0x10000000000, 0x100000c4000 },
+	.preload_size = { 0xc4000, 0x2ac000 },
+	.text_code_pin = ane_t8152_code_26a434,
+	.text_env = { { 0xbcd00, 0x4000 }, { 0xc0d00, 0x20 } },
+	.next_build = &ane_t8152_platform_26b123,
 };
 
 /*
@@ -750,6 +1075,10 @@ int ane_fw_platform_preflight(struct platform_device *pdev,
 	if (of_property_read_bool(np, "apple,exclave-assigned")) {
 		dev_info(dev, "ANE: exclave-assigned device has no Linux ownership provider\n");
 		return -EOPNOTSUPP;
+	}
+	if (soc->require_cold_boot && !ane_fw_raw_boot()) {
+		dev_info(dev, "ANE: cold-boot ownership evidence missing; refusing preload boot\n");
+		return -ENODEV;
 	}
 
 	if (!of_property_read_bool(np, "apple,firmware-preloaded") ||
