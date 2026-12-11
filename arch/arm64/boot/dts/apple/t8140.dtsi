@@ -753,6 +753,7 @@
 			#address-cells = <1>;
 			#size-cells = <0>;
 			power-domains = <&ps_i2c2>;
+			resets = <&ps_i2c2>;
 			status = "disabled";
 		};
 
@@ -1695,6 +1696,11 @@
 			power-domains = <&ps_disp_cpu>;
 			clocks = <&clk_disp0_154>, <&clk_disp0_194>;
 			clock-names = "clock-154", "clock-194";
+			/*
+			 * ADT /arm-io/disp0 clock-ids: firmware 27 asks for
+			 * these provider clocks by index.
+			 */
+			apple,clock-ids = <0x154 0x194>;
 			apple,bw-scratch = <&pmgr_dcp 0 5 0>;
 			apple,bw-doorbell = <&pmgr_dcp 1 6>;
 			/*
@@ -1790,6 +1796,7 @@
 			#address-cells = <1>;
 			#size-cells = <0>;
 			power-domains = <&ps_i2c0>;
+			resets = <&ps_i2c0>;
 			status = "disabled";
 		};
 

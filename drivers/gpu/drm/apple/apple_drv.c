@@ -1770,6 +1770,68 @@ static ssize_t camera_above_active_area_show(struct device *kdev,
 }
 static DEVICE_ATTR_RO(camera_above_active_area);
 
+static bool apple_dcp_capture_wired(struct device_node *np, const char *prop,
+				    const struct device_node *dcp)
+{
+	struct device_node *target = of_parse_phandle(np, prop, 0);
+	bool wired = target == dcp;
+
+	of_node_put(target);
+	return wired;
+}
+
+/*
+ * Microphone drivers whose card never offers a low-power microphone: the
+ * array is the only built-in capture there.
+ */
+static const char *const apple_aop_audio_without_lpai[] = {
+	"apple,t6050-aop-audio",
+	"apple,t8142-aop-audio",
+	"apple,t8152-aop-audio",
+	NULL
+};
+
+/*
+ * Whether the kernel shows the indicator for every built-in capture device
+ * on this panel: the camera, the microphone array and, where the machine
+ * has one, the low-power microphone must all be gated on this display.
+ */
+static bool apple_dcp_owns_capture_indicator(struct apple_dcp *dcp)
+{
+	const struct device_node *dcp_np = dcp->dev->of_node;
+	bool camera = false, array = false, ungated = false;
+	struct device_node *np;
+
+	if (!dcp->camera_ind.has_surf)
+		return false;
+	for_each_node_with_property(np, "apple,camera-indicator")
+		if (of_device_is_available(np) &&
+		    apple_dcp_capture_wired(np, "apple,camera-indicator", dcp_np))
+			camera = true;
+	for_each_node_with_property(np, "apple,hpai-indicator") {
+		if (!of_device_is_available(np) ||
+		    !apple_dcp_capture_wired(np, "apple,hpai-indicator", dcp_np))
+			continue;
+		array = true;
+		if (!apple_dcp_capture_wired(np, "apple,lpai-indicator", dcp_np) &&
+		    !of_device_compatible_match(np, apple_aop_audio_without_lpai))
+			ungated = true;
+	}
+	return camera && array && !ungated;
+}
+
+/*
+ * Present when the kernel draws the capture indicator on this panel itself,
+ * for every built-in capture device, so a desktop does not draw a second
+ * one beside it.
+ */
+static ssize_t capture_privacy_indicator_show(struct device *kdev,
+					      struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "kernel\n");
+}
+static DEVICE_ATTR_RO(capture_privacy_indicator);
+
 static int apple_connector_late_register(struct drm_connector *connector)
 {
 	struct apple_dcp *dcp = apple_connector_panel_dcp(connector);
@@ -1790,9 +1852,16 @@ static int apple_connector_late_register(struct drm_connector *connector)
 		if (ret)
 			goto remove_cutout;
 	}
+	if (dcp && apple_dcp_owns_capture_indicator(dcp)) {
+		ret = device_create_file(connector->kdev, &dev_attr_capture_privacy_indicator);
+		if (ret)
+			goto remove_camera;
+	}
 	ret = apple_connector_backlight_late_register(to_apple_connector(connector));
 	if (!ret)
 		return 0;
+	device_remove_file(connector->kdev, &dev_attr_capture_privacy_indicator);
+remove_camera:
 	device_remove_file(connector->kdev, &dev_attr_camera_above_active_area);
 remove_cutout:
 	device_remove_file(connector->kdev, &dev_attr_cutout_geometry);
@@ -1805,6 +1874,7 @@ static void apple_connector_early_unregister(struct drm_connector *connector)
 {
 	apple_connector_backlight_early_unregister(to_apple_connector(connector));
 	/* Nothing if they were never created. */
+	device_remove_file(connector->kdev, &dev_attr_capture_privacy_indicator);
 	device_remove_file(connector->kdev, &dev_attr_camera_above_active_area);
 	device_remove_file(connector->kdev, &dev_attr_cutout_geometry);
 	device_remove_file(connector->kdev, &dev_attr_notch);
@@ -2366,10 +2436,13 @@ static int apple_connector_create(struct drm_device *drm,
 	ret = drm_connector_attach_vrr_capable_property(&connector->base);
 	if (ret)
 		goto err_cleanup;
-	ret = apple_connector_attach_hdr(&connector->base, dcp_panel_edr(dcp),
-					 dcp_ext_color_props_supported(dcp));
-	if (ret)
-		goto err_cleanup;
+	/* As apple_typec_port_rgb8_only(): no output contract on an RGB8 pipe. */
+	if (!dcp_v14_7_is_external(dcp)) {
+		ret = apple_connector_attach_hdr(&connector->base, dcp_panel_edr(dcp),
+						 dcp_ext_color_props_supported(dcp));
+		if (ret)
+			goto err_cleanup;
+	}
 	if (dcp_pdev_scaling_supported(dcp)) {
 		ret = apple_connector_attach_scaling_mode(&connector->base);
 		if (ret)
@@ -2543,14 +2616,20 @@ static int apple_probe_per_dcp(struct device *dev,
 		return ret;
 
 	drm_crtc_helper_add(&crtc->base, &apple_crtc_helper_funcs);
-	/* The M4 panel takes a colour matrix and no gamma table. */
+	/*
+	 * The M4 panel takes a colour matrix and no gamma table. A native 14.7
+	 * external pipe never sends a colour matrix: offering CTM there would
+	 * accept night light and show nothing, where the compositor could have
+	 * applied it itself.
+	 */
 	if (iomfb_is_m4(dcp_data)) {
 		if (iomfb_m4_has_ctm(dcp_data))
 			drm_crtc_enable_color_mgmt(&crtc->base, 0, true, 0);
 	} else {
 		unsigned int gamma_size = dcp_gamma_lut_size(dcp);
 
-		drm_crtc_enable_color_mgmt(&crtc->base, 0, true, gamma_size);
+		drm_crtc_enable_color_mgmt(&crtc->base, 0,
+					   !dcp_v14_7_is_external(dcp), gamma_size);
 		if (gamma_size)
 			drm_mode_crtc_set_gamma_size(&crtc->base, gamma_size);
 	}
@@ -2588,9 +2667,11 @@ static int apple_probe_per_dcp(struct device *dev,
 }
 
 /*
- * A native26 pipeline scans out XRGB8888 only (see apple_plane_init()), so a
- * Type-C connector any of whose pipelines is native26 offers no BT.2020/PQ
- * output contract. Every other pipeline has a 10-bit primary.
+ * A native26 pipeline scans out XRGB8888 only (see apple_plane_init()), and
+ * a 14.7 external pipe scans out 8-bit RGB in its SDR color mode only (see
+ * dcp_v14_7_is_external()), so a Type-C connector any of whose pipelines is
+ * either offers no BT.2020/PQ output contract. Every other pipeline has a
+ * 10-bit primary.
  */
 VISIBLE_IF_KUNIT bool apple_typec_port_rgb8_only(struct platform_device **dcp,
 						 int num_dcp,
@@ -2607,7 +2688,7 @@ VISIBLE_IF_KUNIT bool apple_typec_port_rgb8_only(struct platform_device **dcp,
 		if (!dcp_typec_port_has_candidate(port_idx, dcp[i]))
 			continue;
 		d = platform_get_drvdata(dcp[i]);
-		if (d && dcp_is_ext26(d))
+		if (d && (dcp_is_ext26(d) || dcp_v14_7_is_external(dcp[i])))
 			return true;
 	}
 	return false;
@@ -2707,17 +2788,23 @@ static int apple_probe_typec_ports(struct drm_device *drm,
 			if (!mask)
 				continue;
 		} else {
+			u32 typec_only = 0, carriers = 0;
+
 			if (dcp_typec_port_pass(port_idx, NULL) != pass)
 				continue;
 			for (i = 0; i < num_dcp; i++) {
 				if (!dcp_typec_port_has_candidate(port_idx, dcp[i]))
 					continue;
-				/* Ordered dual-stream docks reserve the Type-C-only pipe. */
-				mask = dcp_fabric_port_crtc_mask(secondary,
-								 dcp_typec_ordered_dual_stream(),
-							       dcp_is_typec_only(dcp[i]),
-							       mask, crtc_mask[i]);
+				mask |= crtc_mask[i];
+				if (dcp_is_typec_only(dcp[i]))
+					typec_only |= crtc_mask[i];
+				if (dcp_typec_port_carries_stream(port_idx, dcp[i], 1))
+					carriers |= crtc_mask[i];
 			}
+			/* Ordered dual-stream docks keep the hybrid for the first stream. */
+			mask = dcp_fabric_port_crtc_mask(secondary,
+							 dcp_typec_ordered_dual_stream(),
+							 mask, typec_only, carriers);
 			if (!mask) {
 				drm_warn(drm, "Type-C port %u has no display pipeline\n",
 					 port_idx);
@@ -2760,9 +2847,10 @@ static int apple_probe_typec_ports(struct drm_device *drm,
 		if (ret)
 			return ret;
 		/*
-		 * A native26 route scans out 8-bit RGB only: do not advertise
-		 * the BT.2020/PQ output contract on it. The sink EDID remains
-		 * intact; its capabilities are not the pipeline's.
+		 * A native26 or 14.7 external route scans out 8-bit RGB only:
+		 * do not advertise the BT.2020/PQ output contract on it. The
+		 * sink EDID remains intact; its capabilities are not the
+		 * pipeline's.
 		 */
 		if (!apple_typec_port_rgb8_only(dcp, num_dcp, pipeline, port_idx)) {
 			bool color_props = apple_typec_port_color_props(dcp, num_dcp,
@@ -3438,13 +3526,11 @@ static int add_dcp_components(struct device *dev,
 #endif
 
 				/*
-				 * The ATC phy driver is not part of the component
-				 * collection for the Apple display-subsystem so
-				 * ignore it here.
+				 * PHY providers (such as ATC PHYs) are not part of the
+				 * component collection for the Apple display-subsystem, so
+				 * ignore them here.
 				 */
-				if (of_device_is_compatible(port, "apple,t8103-atcphy") ||
-				    of_device_is_compatible(port, "apple,t8122-atcphy") ||
-				    of_device_is_compatible(port, "apple,t8142-atcphy")) {
+				if (of_property_present(port, "#phy-cells")) {
 					of_node_put(port);
 					continue;
 				}
@@ -3611,6 +3697,17 @@ static void apple_drm_resume_outputs(struct apple_drm_private *apple)
 		dev_err(apple->drm.dev, "T6041 S2R display resume failed\n");
 	if (dcp_t6041_s2idle(true))
 		dev_err(apple->drm.dev, "T6041 s2idle display resume failed\n");
+
+	/*
+	 * dpm_complete() walks devices tail-to-head, so apple_platform_complete()
+	 * can run before a dark-held DCP's .complete() if a dark re-suspend
+	 * aborted early. Finish any dark-held DCP restart before restoring CRTCs.
+	 */
+	drm_for_each_crtc(crtc, &apple->drm) {
+		if (t8132_ext_crtc(crtc))
+			continue;
+		dcp_dark_finish(to_apple_crtc(crtc)->dcp);
+	}
 
 	apple->dark_held = false;
 	if (apple->s2r_skipped)
@@ -3800,7 +3897,8 @@ static int __init appledrm_register(void)
 	int ret;
 	if (drm_firmware_drivers_only()) {
 		apple_j613_display_fail();
-		return -ENODEV;
+		/* The ISP still needs the indicator API with no DCP bound. */
+		return 0;
 	}
 
 	/* A refused experimental profile keeps the boot framebuffer available. */
@@ -3856,6 +3954,9 @@ unregister_audio:
 
 static void __exit appledrm_unregister(void)
 {
+	if (drm_firmware_drivers_only())
+		return;
+
 	apple_j613_display_fail();
 #if IS_ENABLED(CONFIG_DRM_APPLE_AUDIO)
 	dcp_audio_unregister();

@@ -804,6 +804,7 @@ static bool dcp_cec_classic_capable(struct apple_dcp *dcp)
 
 	switch (dcp->fw_compat) {
 	case DCP_FIRMWARE_V_27_0:
+	case DCP_FIRMWARE_IBOOT:
 		return true;
 	default:
 		return false;
@@ -896,7 +897,8 @@ static void dcp_cec_stop_and_drain(struct dcp_cec *cec)
 	}
 }
 
-int dcp_cec_register(struct apple_dcp *dcp)
+int dcp_cec_register_connector(struct apple_dcp *dcp,
+			       struct drm_connector *conn)
 {
 	struct cec_connector_info conn_info;
 	struct cec_adapter *adap;
@@ -904,7 +906,7 @@ int dcp_cec_register(struct apple_dcp *dcp)
 	int ret;
 
 	if (!dcp || dcp->fixed_connector_type != DRM_MODE_CONNECTOR_HDMIA ||
-	    !dcp->fixed_connector || !dcp_cec_has_endpoint(dcp))
+	    !conn || !dcp_cec_has_endpoint(dcp))
 		return 0;
 
 	cec = dcp_cec_ensure_state(dcp);
@@ -920,7 +922,7 @@ int dcp_cec_register(struct apple_dcp *dcp)
 		return PTR_ERR(adap);
 
 	adap->xfer_timeout_ms = DCP_CEC_ADAP_XFER_TIMEOUT_MS;
-	cec_fill_conn_info_from_drm(&conn_info, &dcp->fixed_connector->base);
+	cec_fill_conn_info_from_drm(&conn_info, conn);
 	cec_s_conn_info(adap, &conn_info);
 
 	scoped_guard(spinlock_irqsave, &cec->rx_lock) {
@@ -957,6 +959,13 @@ int dcp_cec_register(struct apple_dcp *dcp)
 	}
 
 	return 0;
+}
+
+int dcp_cec_register(struct apple_dcp *dcp)
+{
+	return dcp_cec_register_connector(dcp,
+					  dcp && dcp->fixed_connector ?
+					  &dcp->fixed_connector->base : NULL);
 }
 
 void dcp_cec_unregister(struct apple_dcp *dcp)
@@ -1307,12 +1316,48 @@ static const struct apple_epic_service_ops dcp_cec_classic_ops[] = {
 	{}
 };
 
+static void dcp_cec_iboot_init(struct apple_epic_service *service,
+			       const char *name, const char *class, s64 unit)
+{
+	if (name && strstr(name, "dcpav-cec-interface")) {
+		service->cookie = (void *)1UL;
+		dcp_cec_service_init(service, name, class, unit);
+	} else {
+		service->cookie = NULL;
+	}
+}
+
+static int dcp_cec_iboot_report(struct apple_epic_service *service,
+				enum epic_subtype type,
+				const void *data, size_t data_size)
+{
+	if (service->cookie)
+		return dcp_cec_service_report(service, type, data, data_size);
+	return 0;
+}
+
+static void dcp_cec_iboot_teardown(struct apple_epic_service *service)
+{
+	if (service->cookie)
+		dcp_cec_service_teardown(service);
+	else
+		afk_service_disable(service);
+}
+
+static const struct apple_epic_service_ops dcp_cec_iboot_ops = {
+	.name = "dcpav-cec-iboot",
+	.reusable = true,
+	.init = dcp_cec_iboot_init,
+	.report = dcp_cec_iboot_report,
+	.teardown = dcp_cec_iboot_teardown,
+};
+
 /*
- * Start AV endpoint 0x2b (compact) or 0x29 (classic, fw 27.2) on HDMI DCPs
- * when audio did not start dcp->avep (e.g. appledrm.hdmi_audio=0 or
- * !CONFIG_DRM_APPLE_AUDIO). dcp_start() and dcp_start_desktop_external() are
- * one-shot per device bind, and avep_cleanup_registered guards against
- * registering duplicate devm actions.
+ * Start AV endpoint 0x2b (compact) or 0x29 (classic, fw 27.2 / iBoot) on
+ * HDMI DCPs when audio did not start dcp->avep (e.g. appledrm.hdmi_audio=0
+ * or !CONFIG_DRM_APPLE_AUDIO). dcp_start(), dcp_start_desktop_external(),
+ * and dcp_iboot_start() are one-shot per device bind, and
+ * avep_cleanup_registered guards against registering duplicate devm actions.
  */
 int dcp_cec_init_avep(struct apple_dcp *dcp)
 {
@@ -1347,6 +1392,9 @@ int dcp_cec_init_avep(struct apple_dcp *dcp)
 	if (IS_ERR(ep))
 		return PTR_ERR(ep);
 
+	if (dcp->fw_compat == DCP_FIRMWARE_IBOOT)
+		ep->unmatched_ops = &dcp_cec_iboot_ops;
+
 	cec->owned_avep = ep;
 	if (!cec->avep_cleanup_registered) {
 		ret = devm_add_action_or_reset(dcp->dev, dcp_cec_avep_cleanup,
@@ -1357,7 +1405,8 @@ int dcp_cec_init_avep(struct apple_dcp *dcp)
 	}
 
 	ep->debugfs_entry = dcp->ep_debugfs[endpoint - 0x20];
-	dcp->avep = ep;
+	/* Pairs with smp_load_acquire() in dcp_iboot_rtk_recv(). */
+	smp_store_release(&dcp->avep, ep);
 	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP && dcp->desktop &&
 	    endpoint == AV_AUDIO_ENDPOINT_DESKTOP)
 		WRITE_ONCE(dcp->desktop->graph[endpoint - 0x20], ep);
