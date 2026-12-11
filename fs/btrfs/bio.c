@@ -103,6 +103,7 @@ static struct btrfs_bio *btrfs_split_bio(struct btrfs_fs_info *fs_info,
 	bbio->can_use_append = orig_bbio->can_use_append;
 	bbio->is_scrub = orig_bbio->is_scrub;
 	bbio->is_remap = orig_bbio->is_remap;
+	bbio->sync_direct_write = orig_bbio->sync_direct_write;
 
 	atomic_inc(&orig_bbio->pending_ios);
 	return bbio;
@@ -406,6 +407,20 @@ static void btrfs_simple_end_io(struct bio *bio)
 
 	if (bio->bi_status)
 		btrfs_log_dev_io_error(bio, dev);
+	else if (is_data_bbio(bbio) && bio_op(bio) == REQ_OP_WRITE &&
+		 bbio->sync_direct_write && !bio_is_zone_append(bio)) {
+		if (in_task() && !irqs_disabled()) {
+			btrfs_bio_end_io(bbio, BLK_STS_OK);
+			return;
+		}
+		if (bbio->bio.bi_pool != &btrfs_clone_bioset &&
+		    atomic_read_acquire(&bbio->pending_ios) == 1 &&
+		    READ_ONCE(bbio->status) == BLK_STS_OK &&
+		    bbio_has_ordered_extent(bbio)) {
+			btrfs_dio_end_io_inline(bbio);
+			return;
+		}
+	}
 
 	INIT_WORK(&bbio->end_io_work, simple_end_io_work);
 	queue_work(btrfs_end_io_wq(fs_info, bio), &bbio->end_io_work);

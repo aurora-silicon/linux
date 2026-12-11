@@ -20,6 +20,7 @@ struct btrfs_dio_data {
 	bool data_space_reserved;
 	bool nocow_done;
 	bool updated_isize;
+	bool sync_direct_write;
 };
 
 struct btrfs_dio_private {
@@ -491,7 +492,12 @@ static int btrfs_dio_iomap_begin(struct inode *inode, loff_t start,
 		}
 	}
 
-	memset(dio_data, 0, sizeof(*dio_data));
+	{
+		bool sync_write = dio_data->sync_direct_write;
+
+		memset(dio_data, 0, sizeof(*dio_data));
+		dio_data->sync_direct_write = sync_write;
+	}
 
 	/*
 	 * We always try to allocate data space and must do it before locking
@@ -784,6 +790,18 @@ static void btrfs_dio_end_io(struct btrfs_bio *bbio)
 	iomap_dio_bio_end_io(bio);
 }
 
+void btrfs_dio_end_io_inline(struct btrfs_bio *bbio)
+{
+	struct btrfs_dio_private *dip =
+		container_of(bbio, struct btrfs_dio_private, bbio);
+	struct btrfs_ordered_extent *ordered = bbio->ordered;
+	struct bio *bio = &bbio->bio;
+
+	btrfs_finish_ordered_extent_put(ordered, dip->file_offset, dip->bytes);
+	bio->bi_private = bbio->private;
+	iomap_dio_bio_end_io(bio);
+}
+
 static int btrfs_extract_ordered_extent(struct btrfs_bio *bbio,
 					struct btrfs_ordered_extent *ordered)
 {
@@ -832,6 +850,7 @@ static void btrfs_dio_submit_io(const struct iomap_iter *iter, struct bio *bio,
 
 	btrfs_bio_init(bbio, BTRFS_I(iter->inode), file_offset,
 		       btrfs_dio_end_io, bio->bi_private);
+	bbio->sync_direct_write = dio_data->sync_direct_write;
 
 	dip->file_offset = file_offset;
 	dip->bytes = bio->bi_iter.bi_size;
@@ -903,7 +922,9 @@ static bool need_stable_write(struct btrfs_inode *inode)
 static struct iomap_dio *btrfs_dio_write(struct kiocb *iocb, struct iov_iter *iter,
 					 size_t done_before)
 {
-	struct btrfs_dio_data data = { 0 };
+	struct btrfs_dio_data data = {
+		.sync_direct_write = is_sync_kiocb(iocb),
+	};
 	unsigned int dio_flags = IOMAP_DIO_PARTIAL | IOMAP_DIO_FSBLOCK_ALIGNED;
 
 	if (need_stable_write(BTRFS_I(file_inode(iocb->ki_filp)))) {
