@@ -169,6 +169,7 @@ pub(crate) struct Store<S: StoreSource = HostFile> {
     source: S,
     slots: [Slot; SLOT_COUNT],
     generation: u64,
+    needs_reload: bool,
 }
 
 fn le32(buf: &[u8], off: usize) -> u32 {
@@ -292,6 +293,7 @@ impl<S: StoreSource> Store<S> {
             source,
             slots: [Slot::FREE; SLOT_COUNT],
             generation: 0,
+            needs_reload: false,
         };
 
         // New files and interrupted empty or all-zero creations hold no state.
@@ -304,33 +306,49 @@ impl<S: StoreSource> Store<S> {
             return Ok(store);
         }
 
+        store.load_table(file, size, true)?;
+        Ok(store)
+    }
+
+    fn load_table(&mut self, file: &S::Io, size: u64, allow_init: bool) -> Result {
         let mut sb = KVec::with_capacity(BLOCK_SIZE, GFP_KERNEL)?;
         sb.resize(BLOCK_SIZE, 0, GFP_KERNEL)?;
         let decoded = if size == STORE_SIZE as u64 {
             file.read_exact(0, &mut sb)?;
-            decode(&sb, &mut store.slots)
+            decode(&sb, &mut self.slots)
         } else {
             Err(Damage::Size)
         };
         if let Err(damage) = decoded {
-            if matches!(damage, Damage::Size | Damage::Header) {
+            if allow_init && matches!(damage, Damage::Size | Damage::Header) {
                 if let Some(what) = describe(file, size) {
                     pr_warn_ratelimited!(
                         "host-state store file is {} and holds no state; initialising it\n",
                         what
                     );
-                    store.create(file)?;
-                    return Ok(store);
+                    return self.create(file);
                 }
             }
-            return Err(store.refuse(damage));
+            return Err(self.refuse(damage));
         }
 
         // Writes are copy-on-write, so an interrupted one is discarded, never
         // completed. Its intent names a free block and the next write replaces
         // it, so opening writes nothing.
-        store.generation = le64(&sb, SB_GENERATION);
-        Ok(store)
+        self.generation = le64(&sb, SB_GENERATION);
+        Ok(())
+    }
+
+    // A failed commit write may have published the whole table in its
+    // first atomic block. Reload before trusting any slot, retrying if
+    // the file is still unavailable. Recovery must never create a store.
+    fn refresh(&mut self) -> Result {
+        if self.needs_reload {
+            let file = self.source.open()?;
+            self.load_table(&file, file.size()?, false)?;
+            self.needs_reload = false;
+        }
+        Ok(())
     }
 
     /// Logs why the existing file is refused, and returns the error. Nothing
@@ -405,8 +423,11 @@ impl<S: StoreSource> Store<S> {
 
     /// Admission check for the copy-on-write slot used by the next write.
     /// Even replacing an existing key needs a free slot until commit.
-    pub(crate) fn can_write(&self, key: &Key, len: usize) -> bool {
-        valid_kind(key.kind) && len <= MAX_VALUE && self.find_free().is_some()
+    pub(crate) fn can_write(&mut self, key: &Key, len: usize) -> bool {
+        valid_kind(key.kind)
+            && len <= MAX_VALUE
+            && self.refresh().is_ok()
+            && self.find_free().is_some()
     }
 
     fn block_offset(slot: usize) -> u64 {
@@ -417,6 +438,7 @@ impl<S: StoreSource> Store<S> {
         if !valid_kind(key.kind) {
             return Err(EINVAL);
         }
+        self.refresh()?;
         let Some(idx) = self.find(key) else {
             return Ok(None);
         };
@@ -437,6 +459,7 @@ impl<S: StoreSource> Store<S> {
             return Err(ENOSPC);
         }
 
+        self.refresh()?;
         let old = self.find(key);
         let fresh = self.find_free().ok_or(ENOSPC)?;
         let file = self.source.open()?;
@@ -458,9 +481,6 @@ impl<S: StoreSource> Store<S> {
         file.sync()?;
 
         // 3. Switch the slot table, release the old block, clear the intent.
-        // Publish to live state only after the superblock write succeeds: a
-        // failed write leaves memory matching the old superblock, while a
-        // failed sync keeps memory matching the written superblock image.
         let new_slot = Slot {
             used: true,
             kind: key.kind,
@@ -474,7 +494,10 @@ impl<S: StoreSource> Store<S> {
             if let Some(old) = old {
                 Self::encode_slot(&mut sb, old, &Slot::FREE);
             }
-            file.write_all(0, &sb)?;
+            if let Err(err) = file.write_all(0, &sb) {
+                self.needs_reload = true;
+                return Err(err);
+            }
         }
         self.slots[fresh] = new_slot;
         if let Some(old) = old {
@@ -962,6 +985,58 @@ mod tests {
         assert!(store.read(&k4)?.as_deref() == Some(&b"real"[..]));
         assert!(reopen(&file)?.read(&k3)?.is_none());
         assert!(reopen(&file)?.read(&k4)?.as_deref() == Some(&b"real"[..]));
+        Ok(())
+    }
+
+    #[test]
+    fn live_store_recovers_after_a_partial_commit_write() -> Result {
+        let key = Key::root(0xf1);
+        let other = Key::root(0xf2);
+        for replace in [false, true] {
+            let file = MemoryFile::new();
+            let mut store = Store::from_file(&file, true)?;
+            if replace {
+                store.write(&key, b"old")?;
+            }
+            let before = store.generation;
+
+            // The entire new table reached disk, but the padding did not.
+            file.cut(2, ATOMIC_WRITE);
+            assert!(store.write(&key, b"new").is_err());
+            file.restore_power();
+
+            // Exercise both a read and an unrelated allocation as first use.
+            if replace {
+                assert!(store.read(&key)?.as_deref() == Some(&b"new"[..]));
+                assert_eq!(store.generation, before + 1);
+            }
+            store.write(&other, b"other")?;
+            assert_eq!(store.generation, before + 2);
+            assert!(store.read(&key)?.as_deref() == Some(&b"new"[..]));
+            let mut reopened = reopen(&file)?;
+            assert_eq!(store.generation, reopened.generation);
+            assert!(reopened.read(&key)?.as_deref() == Some(&b"new"[..]));
+            assert!(reopened.read(&other)?.as_deref() == Some(&b"other"[..]));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_reload_never_uses_or_reinitialises_the_store() -> Result {
+        let key = Key::root(0xf1);
+        let file = written(&[(key, b"old")])?;
+        let mut store = reopen(&file)?;
+        file.cut(2, ATOMIC_WRITE);
+        assert!(store.write(&key, b"new").is_err());
+        assert!(!store.can_write(&key, 1));
+        file.restore_power();
+
+        let writes = file.writes.get();
+        file.bytes.borrow_mut().truncate(0);
+        assert!(store.read(&key).is_err());
+        assert!(store.write(&key, b"x").is_err());
+        assert!(!store.can_write(&key, 1));
+        assert_eq!(file.writes.get(), writes);
         Ok(())
     }
 
