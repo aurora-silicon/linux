@@ -49,6 +49,19 @@ pub(super) fn idle_delay(requested: Option<u32>) -> kernel::error::Result<u32> {
     Ok(delay)
 }
 
+/// Finite M5 Region C idle power-off delay (ms) at firmware InitData build time.
+///
+/// Only DT `apple,idle-off-delay-ms` values above [`FIRMWARE_IDLE_OFF_MS`] override the
+/// template's predictive idle-off branch (`0x034`) and finite delay (`0x9c0` / `0x9bc`); at or
+/// below the native delay, Region C stays unchanged.
+pub(super) const fn m5_idle_off_delay_ms(configured_ms: u32) -> Option<u32> {
+    if configured_ms > FIRMWARE_IDLE_OFF_MS {
+        Some(configured_ms)
+    } else {
+        None
+    }
+}
+
 /// Effective host idle hold (ms). When `adaptive` is enabled (a coarse base OPP with no explicit
 /// `idle_off_delay_ms` sysfs override) and the configured `hold_ms` exceeds
 /// [`FIRMWARE_IDLE_OFF_MS`], light paced work (`!bound && !compute_waited`) drops back to
