@@ -582,7 +582,8 @@ static void scale_overflow_and_degenerate_inputs(struct kunit *test)
 static void scale_underscan(struct kunit *test)
 {
 	struct dcp_scale_viewport vp = { 0, 0, 3840, 2160 };
-	struct dcp_rect dst;
+	struct dcp_scale_limits lim = dcp_scale_limits_init(0, 1920, 1080);
+	struct dcp_rect dst, full, src;
 	u32 virt;
 
 	/* The borders asked for, or 1/32 and 16 pixels, up to 1/8 per side. */
@@ -623,12 +624,30 @@ static void scale_underscan(struct kunit *test)
 	}
 
 	/* The smallest plane keeps its size, on the display. */
+	src = (struct dcp_rect){ .w = 32, .h = 32 };
+	full = (struct dcp_rect){ .x = 1888, .y = 100, .w = 32, .h = 32 };
 	dst = (struct dcp_rect){ .x = 1900, .y = 100, .w = 29, .h = 29 };
-	dcp_scale_keep_min_dst(&dst, 1920, 1080);
+	dcp_scale_keep_min_dst(&dst, &src, &full, 1920, 1080);
 	KUNIT_EXPECT_EQ(test, dst.x, 1888U);
 	KUNIT_EXPECT_EQ(test, dst.y, 100U);
 	KUNIT_EXPECT_EQ(test, dst.w, 32U);
 	KUNIT_EXPECT_EQ(test, dst.h, 32U);
+
+	/* A plane at half its source size already keeps that size too. */
+	src = (struct dcp_rect){ .w = 640, .h = 360 };
+	full = (struct dcp_rect){ .x = 0, .y = 0, .w = 320, .h = 180 };
+	dst = (struct dcp_rect){ .x = 76, .y = 49, .w = 295, .h = 164 };
+	dcp_scale_keep_min_dst(&dst, &src, &full, 1920, 1080);
+	KUNIT_EXPECT_EQ(test, dst.w, 320U);
+	KUNIT_EXPECT_EQ(test, dst.h, 180U);
+	KUNIT_EXPECT_EQ(test, dcp_scale_validate_hw_rect(&src, &dst, 1920, 1080, &lim), 0);
+
+	/* An upscaled plane is free to shrink. */
+	src = (struct dcp_rect){ .w = 320, .h = 180 };
+	dst = (struct dcp_rect){ .x = 76, .y = 49, .w = 295, .h = 164 };
+	dcp_scale_keep_min_dst(&dst, &src, &full, 1920, 1080);
+	KUNIT_EXPECT_EQ(test, dst.w, 295U);
+	KUNIT_EXPECT_EQ(test, dst.h, 164U);
 
 	/* No borders change nothing; borders that leave no picture are refused. */
 	vp = (struct dcp_scale_viewport){ 0, 0, 1920, 1080 };

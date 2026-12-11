@@ -413,7 +413,7 @@ static int apple_plane_check_scaled(struct apple_dcp *target,
 	unsigned int scaling_mode =
 		dcp_commit_scaling_mode(target, new_plane_state->crtc, commit);
 	struct dcp_scale_viewport vp;
-	struct dcp_rect src_rect, phys_dst;
+	struct dcp_rect src_rect, phys_dst, full_dst;
 	u32 hborder, vborder;
 	int ret;
 
@@ -458,10 +458,12 @@ static int apple_plane_check_scaled(struct apple_dcp *target,
 					       hborder, vborder);
 		if (ret)
 			return ret;
+		full_dst = phys_dst;
 		ret = apple_plane_map_scaled(new_plane_state, crtc_state, &vp, &phys_dst);
 		if (ret)
 			return ret;
-		dcp_scale_keep_min_dst(&phys_dst, phys->hdisplay, phys->vdisplay);
+		dcp_scale_keep_min_dst(&phys_dst, &src_rect, &full_dst,
+				       phys->hdisplay, phys->vdisplay);
 		ret = dcp_scale_validate_hw_rect(&src_rect, &phys_dst,
 						 phys->hdisplay, phys->vdisplay, &lim);
 		if (ret)

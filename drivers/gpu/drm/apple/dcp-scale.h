@@ -210,20 +210,38 @@ static inline u32 dcp_scale_limit_border(u32 virt, u32 vp, u32 phys, u32 border)
 }
 
 /*
- * A plane at least DCP_SCALE_MIN_DST wide and high keeps that size when the
- * picture is shrunk around it.
+ * A plane shown as @full that shrinks to @dst with the picture around it keeps
+ * what the scaler needs for a source of @src: at least DCP_SCALE_MIN_DST and
+ * 1/DCP_SCALE_MAX_DOWNSCALE of the source, and on the display.
  */
-static inline void dcp_scale_keep_min_dst(struct dcp_rect *dst, u32 phys_w, u32 phys_h)
+static inline u32 dcp_scale_min_len(u32 src, u32 full, u32 phys)
 {
-	if (dst->w < DCP_SCALE_MIN_DST && phys_w >= DCP_SCALE_MIN_DST) {
-		dst->w = DCP_SCALE_MIN_DST;
-		if (dst->x > phys_w - dst->w)
-			dst->x = phys_w - dst->w;
+	u32 min = src / DCP_SCALE_MAX_DOWNSCALE + src % DCP_SCALE_MAX_DOWNSCALE;
+
+	if (min < DCP_SCALE_MIN_DST)
+		min = DCP_SCALE_MIN_DST;
+	if (min > full)
+		min = full;
+	return min < phys ? min : phys;
+}
+
+static inline void dcp_scale_keep_min_dst(struct dcp_rect *dst,
+					  const struct dcp_rect *src,
+					  const struct dcp_rect *full,
+					  u32 phys_w, u32 phys_h)
+{
+	u32 min_w = dcp_scale_min_len(src->w, full->w, phys_w);
+	u32 min_h = dcp_scale_min_len(src->h, full->h, phys_h);
+
+	if (dst->w < min_w) {
+		dst->w = min_w;
+		if (dst->x > phys_w - min_w)
+			dst->x = phys_w - min_w;
 	}
-	if (dst->h < DCP_SCALE_MIN_DST && phys_h >= DCP_SCALE_MIN_DST) {
-		dst->h = DCP_SCALE_MIN_DST;
-		if (dst->y > phys_h - dst->h)
-			dst->y = phys_h - dst->h;
+	if (dst->h < min_h) {
+		dst->h = min_h;
+		if (dst->y > phys_h - min_h)
+			dst->y = phys_h - min_h;
 	}
 }
 
