@@ -768,17 +768,23 @@ static int tas2770_codec_probe(struct snd_soc_component *component)
 						   tas2770->v_sense_slot);
 
 		if (ret < 0)
-			return ret;
+			goto err_disable_reg;
 	}
 
 	if (tas2770->pdm_slot != -1) {
 		ret = tas2770_set_pdm_transmit(tas2770, tas2770->pdm_slot);
 
 		if (ret < 0)
-			return ret;
+			goto err_disable_reg;
 	}
 
 	return 0;
+
+err_disable_reg:
+	if (tas2770->sdz_reg)
+		regulator_disable(tas2770->sdz_reg);
+
+	return ret;
 }
 
 static void tas2770_codec_remove(struct snd_soc_component *component)
@@ -1012,12 +1018,9 @@ static int tas2770_i2c_probe(struct i2c_client *client)
 
 	tas2770->reset_gpio = devm_gpiod_get_optional(tas2770->dev, "reset",
 						      GPIOD_OUT_HIGH);
-	if (IS_ERR(tas2770->reset_gpio)) {
-		if (PTR_ERR(tas2770->reset_gpio) == -EPROBE_DEFER) {
-			tas2770->reset_gpio = NULL;
-			return -EPROBE_DEFER;
-		}
-	}
+	if (IS_ERR(tas2770->reset_gpio))
+		return dev_err_probe(tas2770->dev, PTR_ERR(tas2770->reset_gpio),
+				     "Failed to get reset GPIO\n");
 
 	if (IS_REACHABLE(CONFIG_HWMON)) {
 		struct device *hwmon;
