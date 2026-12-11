@@ -3759,6 +3759,21 @@ static void apple_pcie_sd_release_rp(struct apple_pcie_port *port)
 	pci_dev_put(rp);
 }
 
+static int apple_pcie_sd_resume_dart(struct device *dart)
+{
+	int ret;
+
+	ret = apple_dart_host_resume(dart);
+	if (ret == -EINVAL) {
+		ret = apple_dart_resume_commands(dart);
+		if (!ret)
+			ret = apple_dart_state_restore(dart);
+	}
+	if (ret)
+		apple_dart_quiesce_commands(dart);
+	return ret;
+}
+
 static int apple_pcie_sd_power_up(struct apple_pcie *pcie, struct apple_pcie_port *port)
 {
 	struct pci_host_bridge *bridge = pci_host_bridge_from_priv(pcie);
@@ -3797,6 +3812,28 @@ static int apple_pcie_sd_power_up(struct apple_pcie *pcie, struct apple_pcie_por
 
 	/* The link-up event of the training is not one to report. */
 	apple_pcie_port_writel(port, ~0, PORT_INTSTAT);
+	mutex_unlock(&pcie->lock);
+
+	/*
+	 * Restore the port's DART before publishing the port as up or rescanning
+	 * the endpoint. If DART restore fails (for example a TLB timeout), re-gate
+	 * the DART, park the port again preserving sd_off / sd_lost_power and all
+	 * holds, and return the error so apple_pcie_sd_work() retries with backoff.
+	 */
+	if (port->sd_dart) {
+		ret = apple_pcie_sd_resume_dart(port->sd_dart);
+		if (ret) {
+			mutex_lock(&pcie->lock);
+			apple_pcie_sd_port_off(pcie, port);
+			mutex_unlock(&pcie->lock);
+			dev_err(pcie->dev,
+				"port %pOF: reader DART restore failed (%d); keeping reader off\n",
+				port->np, ret);
+			return ret;
+		}
+	}
+
+	mutex_lock(&pcie->lock);
 	WRITE_ONCE(port->link_failed, false);
 	port->sd_off = false;
 	port->sd_lost_power = false;
@@ -3810,26 +3847,7 @@ static int apple_pcie_sd_power_up(struct apple_pcie *pcie, struct apple_pcie_por
 	dev_info(pcie->dev, "port %pOF: card in, reader up: gen %u x%u, %d endpoint resets\n",
 		 port->np, (u32)FIELD_GET(PCI_EXP_LNKSTA_CLS, lnksta),
 		 (u32)FIELD_GET(PCI_EXP_LNKSTA_NLW, lnksta), attempt);
-	goto out;
-off:
-	/* As the power-down leaves it: no rail, endpoint in reset, as sd_off says. */
-	apple_pcie_sd_port_off(pcie, port);
-out:
 	mutex_unlock(&pcie->lock);
-	if (ret) {
-		/* Still off: apple_pcie_sd_work() retries with backoff while a card is present. */
-		dev_err(pcie->dev, "port %pOF: reader did not come up: %d\n", port->np, ret);
-		return ret;
-	}
-
-	if (port->sd_dart) {
-		int dart_err = apple_dart_host_resume(port->sd_dart);
-
-		if (dart_err == -EINVAL) {
-			apple_dart_resume_commands(port->sd_dart);
-			apple_dart_state_restore(port->sd_dart);
-		}
-	}
 
 	pci_lock_rescan_remove();
 	/*
@@ -3855,6 +3873,14 @@ out:
 		apple_dart_release_reset_hold(port->sd_dart);
 	apple_pcie_sd_release_rp(port);
 	return 0;
+
+off:
+	/* As the power-down leaves it: no rail, endpoint in reset, as sd_off says. */
+	apple_pcie_sd_port_off(pcie, port);
+	mutex_unlock(&pcie->lock);
+	/* Still off: apple_pcie_sd_work() retries with backoff while a card is present. */
+	dev_err(pcie->dev, "port %pOF: reader did not come up: %d\n", port->np, ret);
+	return ret;
 }
 
 static void apple_pcie_sd_work(struct work_struct *work)
