@@ -640,6 +640,10 @@ ASAHI_TESTS = {
         mutations('--mutation', ('drop-retired-stamps', 'drop-no-query-feature',
                                  'unconditional-no-query-feature', 'drop-no-query-flag',
                                  'drop-nonzero-fallback'), []),
+    'g18-userptr-tests.py': [([], PASS)] +
+        mutations('--mutation', ('drop-g18-userptr', 'drop-feature-bits',
+                                 'drop-cached-guard', 'drop-ro-guard',
+                                 'drop-timestamp-guard'), []),
     'g16-t6030-mesh-workgroups-tests.py': [([], PASS)] +
         mutations('--mutation', ('zero-t6030', 'drop-forward'), []),
     'g16-t8122-mesh-workgroups-tests.py': [([], PASS)] +
