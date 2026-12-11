@@ -413,6 +413,7 @@ static const struct apple_soc_cpufreq_info soc_t8142_info = {
 static const struct apple_soc_cpufreq_info soc_t8152_info = {
 	.verify_transition = true,
 	.needs_thermal_owner = true,
+	.fast_die_freq_axis = true,
 	.transition_timeout_us = 2000,
 	.max_unmanaged_pstate = 3,
 	.min_pstate = 2,
@@ -2733,6 +2734,79 @@ static int apple_soc_cpufreq_offline(struct cpufreq_policy *policy)
 	return 0;
 }
 
+static unsigned long apple_soc_cpufreq_cpu_capacity(int cpu)
+{
+	return arch_scale_cpu_capacity(cpu);
+}
+
+/*
+ * Extract the next homogeneous-capacity subset from @remaining into @group.
+ * Returns the first CPU in @group, or -ENOENT when @remaining is empty.
+ */
+static int apple_soc_cpufreq_next_em_group(struct cpumask *remaining,
+					   struct cpumask *group,
+					   unsigned long (*cpu_cap)(int cpu))
+{
+	int first = cpumask_first(remaining);
+	unsigned long cap;
+	int cpu;
+
+	if (first >= nr_cpu_ids)
+		return -ENOENT;
+
+	cap = cpu_cap(first);
+	cpumask_clear(group);
+	for_each_cpu(cpu, remaining) {
+		if (cpu_cap(cpu) == cap)
+			cpumask_set_cpu(cpu, group);
+	}
+	cpumask_andnot(remaining, remaining, group);
+
+	return first;
+}
+
+/*
+ * Shared DVFS clusters with heterogeneous core capacities (such as T8152,
+ * where P and M cores share one performance domain) cannot register a single
+ * energy-model domain because em_dev_register_perf_domain() requires uniform
+ * CPU capacity per domain. Group policy->related_cpus by capacity and register
+ * an EM domain for each homogeneous subset; homogeneous clusters execute a
+ * single dev_pm_opp_of_register_em() call identical to
+ * cpufreq_register_em_with_opp().
+ */
+static void apple_soc_cpufreq_register_em(struct cpufreq_policy *policy)
+{
+	cpumask_var_t remaining, group;
+	int first;
+
+	if (!zalloc_cpumask_var(&remaining, GFP_KERNEL)) {
+		cpufreq_register_em_with_opp(policy);
+		return;
+	}
+	if (!zalloc_cpumask_var(&group, GFP_KERNEL)) {
+		free_cpumask_var(remaining);
+		cpufreq_register_em_with_opp(policy);
+		return;
+	}
+
+	cpumask_copy(remaining, policy->related_cpus);
+	for (;;) {
+		struct device *cpu_dev;
+
+		first = apple_soc_cpufreq_next_em_group(remaining, group,
+							apple_soc_cpufreq_cpu_capacity);
+		if (first < 0)
+			break;
+
+		cpu_dev = get_cpu_device(first);
+		if (cpu_dev)
+			dev_pm_opp_of_register_em(cpu_dev, group);
+	}
+
+	free_cpumask_var(group);
+	free_cpumask_var(remaining);
+}
+
 static struct cpufreq_driver apple_soc_cpufreq_driver = {
 	.name		= "apple-cpufreq",
 	.flags		= CPUFREQ_HAVE_GOVERNOR_PER_POLICY |
@@ -2746,7 +2820,7 @@ static struct cpufreq_driver apple_soc_cpufreq_driver = {
 	.exit		= apple_soc_cpufreq_exit,
 	.target_index	= apple_soc_cpufreq_set_target,
 	.fast_switch	= apple_soc_cpufreq_fast_switch,
-	.register_em	= cpufreq_register_em_with_opp,
+	.register_em	= apple_soc_cpufreq_register_em,
 	.set_boost	= cpufreq_boost_set_sw,
 	.suspend	= apple_soc_cpufreq_suspend,
 	.resume		= apple_soc_cpufreq_resume,

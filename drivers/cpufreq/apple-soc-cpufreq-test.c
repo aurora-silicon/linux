@@ -2698,7 +2698,93 @@ static void cft_test_clamp_fast_path_equivalence(struct kunit *test)
 	}
 }
 
+static unsigned long cft_cap_uniform(int cpu)
+{
+	return 491;
+}
+
+static unsigned long cft_cap_even_odd(int cpu)
+{
+	return (cpu & 1) ? 819 : 1024;
+}
+
+static void cft_test_t8152_fast_die_freq_axis(struct kunit *test)
+{
+	const struct apple_soc_cpufreq_info *info =
+		cft_match("apple,t8152-cluster-cpufreq");
+
+	KUNIT_ASSERT_NOT_NULL(test, info);
+	KUNIT_EXPECT_TRUE(test, info->fast_die_freq_axis);
+}
+
+static void cft_test_em_capacity_groups(struct kunit *test)
+{
+	struct cpumask remaining, group, expected;
+
+	cpumask_clear(&remaining);
+	KUNIT_EXPECT_EQ(test,
+			apple_soc_cpufreq_next_em_group(&remaining, &group,
+							cft_cap_uniform),
+			-ENOENT);
+
+	/* Homogeneous cluster returns a single group covering all CPUs. */
+	cpumask_clear(&remaining);
+	cpumask_set_cpu(0, &remaining);
+	if (nr_cpu_ids >= 2)
+		cpumask_set_cpu(1, &remaining);
+	cpumask_copy(&expected, &remaining);
+	KUNIT_EXPECT_EQ(test,
+			apple_soc_cpufreq_next_em_group(&remaining, &group,
+							cft_cap_uniform),
+			0);
+	KUNIT_EXPECT_TRUE(test, cpumask_equal(&group, &expected));
+	KUNIT_EXPECT_TRUE(test, cpumask_empty(&remaining));
+	KUNIT_EXPECT_EQ(test,
+			apple_soc_cpufreq_next_em_group(&remaining, &group,
+							cft_cap_uniform),
+			-ENOENT);
+
+	if (nr_cpu_ids < 2)
+		return;
+
+	/* Heterogeneous P+M cluster splits into homogeneous capacity groups. */
+	cpumask_clear(&remaining);
+	cpumask_set_cpu(0, &remaining);
+	cpumask_set_cpu(1, &remaining);
+	if (nr_cpu_ids >= 4) {
+		cpumask_set_cpu(2, &remaining);
+		cpumask_set_cpu(3, &remaining);
+	}
+
+	cpumask_clear(&expected);
+	cpumask_set_cpu(0, &expected);
+	if (nr_cpu_ids >= 4)
+		cpumask_set_cpu(2, &expected);
+	KUNIT_EXPECT_EQ(test,
+			apple_soc_cpufreq_next_em_group(&remaining, &group,
+							cft_cap_even_odd),
+			0);
+	KUNIT_EXPECT_TRUE(test, cpumask_equal(&group, &expected));
+
+	cpumask_clear(&expected);
+	cpumask_set_cpu(1, &expected);
+	if (nr_cpu_ids >= 4)
+		cpumask_set_cpu(3, &expected);
+	KUNIT_EXPECT_EQ(test,
+			apple_soc_cpufreq_next_em_group(&remaining, &group,
+							cft_cap_even_odd),
+			1);
+	KUNIT_EXPECT_TRUE(test, cpumask_equal(&group, &expected));
+	KUNIT_EXPECT_TRUE(test, cpumask_empty(&remaining));
+	KUNIT_EXPECT_EQ(test,
+			apple_soc_cpufreq_next_em_group(&remaining, &group,
+							cft_cap_even_odd),
+			-ENOENT);
+}
+
 static struct kunit_case apple_soc_cpufreq_test_cases[] = {
+	KUNIT_CASE(cft_test_t8152_fast_die_freq_axis),
+	KUNIT_CASE(cft_test_em_capacity_groups),
 	KUNIT_CASE(cft_test_lazy_policy_limits_and_handoff),
 	KUNIT_CASE(cft_test_clamp_fast_path_equivalence),
 	KUNIT_CASE(cft_test_t6030_lazy_fast_switch),
