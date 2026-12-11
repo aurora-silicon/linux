@@ -9042,6 +9042,113 @@ mod tests {
         assert_eq!(usage.ns(ENGINE_RENDER), 1_000_000_000);
     }
 
+    /// A completed command's user timestamp cells (`FwTimes::user_ns`): each stage with its own
+    /// start and end keeps its ticks, whatever the other stage has; a stage without them gets
+    /// the retirement time, held in order with the other. An M5 render whose tiling end firmware
+    /// did not write keeps its fragment span instead of a zero-length one, and its tiling start
+    /// at or before the fragment start.
+    #[test]
+    fn test_user_timestamps_per_stage() {
+        use fence::FwTimes;
+        let freq = fence::COMMAND_TIMESTAMP_HZ;
+        let ns = |t: u64| shim::counter_to_ns(t, freq);
+        /* Each stage's start at or before its end; the tiling start at or before the fragment
+         * start, the tiling end at or before the fragment end. */
+        let ordered = |c: [u64; 4]| c[0] <= c[1] && c[2] <= c[3] && c[0] <= c[2] && c[1] <= c[3];
+        let null = core::ptr::null();
+        let (m5, classic, g17p) = (
+            FwTimes::M5Render(null),
+            FwTimes::ClassicRender(null.cast()),
+            FwTimes::G17pRender(null),
+        );
+        /* A fragment pass of 2,400 ticks, 100 us at 24 MHz, retired 5 us after it ended. */
+        let (ts, fs, fe) = (24_000_000 - 4_800, 24_000_000, 24_002_400);
+        let retired = ns(fe) + 5_000;
+
+        for render in [m5, classic] {
+            /* Tiling end unwritten: the fragment cells keep their 100 us and the tiling start
+             * its ticks, 200 us before, as Borealis spans a render from the tiling start to the
+             * fragment end; the tiling end is the retirement time held at the fragment start. */
+            let got = render.user_ns(Some(&[ts, 0, fs, fe]), retired);
+            assert_eq!(got, [ns(ts), ns(fs), ns(fs), ns(fe)]);
+            assert_eq!(got[3] - got[2], 100_000);
+            assert_eq!(got[3] - got[0], 300_000);
+            assert!(ordered(got));
+            /* A retirement time between the tiling and fragment starts is the tiling end; one
+             * before the tiling start (none read, 0) is held at that start. */
+            let mid = ns(ts) + 1_000;
+            let between = render.user_ns(Some(&[ts, 0, fs, fe]), mid);
+            assert_eq!(between, [ns(ts), mid, ns(fs), ns(fe)]);
+            assert!(ordered(between));
+            let early = render.user_ns(Some(&[ts, 0, fs, fe]), 0);
+            assert_eq!(early, [ns(ts), ns(ts), ns(fs), ns(fe)]);
+            assert!(ordered(early));
+            /* No tiling start, or one after the fragment start: the tiling stage is the
+             * retirement time held at the fragment start, which stays before the fragment. */
+            let fallback = [ns(fs), ns(fs), ns(fs), ns(fe)];
+            for t in [[0, 0, fs, fe], [fs + 1, 0, fs, fe]] {
+                let got = render.user_ns(Some(&t), retired);
+                assert_eq!(got, fallback);
+                assert!(ordered(got));
+                let early = render.user_ns(Some(&t), 0);
+                assert_eq!(early, [0, 0, ns(fs), ns(fe)]);
+                assert!(ordered(early));
+            }
+            /* An inverted tiling pair whose start is the fragment start: the same cells. */
+            let got = render.user_ns(Some(&[fs, ts, fs, fe]), retired);
+            assert_eq!(got, fallback);
+            assert!(ordered(got));
+
+            /* Both stages written: every cell its own ticks, as before. */
+            let te = fs - 1_200;
+            let both = render.user_ns(Some(&[ts, te, fs, fe]), retired);
+            assert_eq!(both, [ns(ts), ns(te), ns(fs), ns(fe)]);
+            assert!(ordered(both));
+
+            /* Fragment stage unwritten or inverted: the tiling cells keep their ticks; the
+             * fragment stage is the retirement time, held at or after the tiling end. */
+            for frag in [[0, 0], [fs, 0], [fe, fs]] {
+                let got = render.user_ns(Some(&[ts, te, frag[0], frag[1]]), retired);
+                assert_eq!(got, [ns(ts), ns(te), retired, retired]);
+                assert!(ordered(got));
+                let early = render.user_ns(Some(&[ts, te, frag[0], frag[1]]), 0);
+                assert_eq!(early, [ns(ts), ns(te), ns(te), ns(te)]);
+                assert!(ordered(early));
+            }
+
+            /* Neither stage, an inverted fragment pair beside an unwritten tiling stage, or no
+             * record: the retirement time in every cell, as before. */
+            for t in [[0, 0, 0, 0], [ts, 0, fe, fs], [0, 0, 0, fe]] {
+                assert_eq!(render.user_ns(Some(&t), retired), [retired; 4]);
+            }
+            assert_eq!(render.user_ns(None, retired), [retired; 4]);
+        }
+
+        /* A G17P render is one pass, `[start, start, start, end]`: valid, every cell its ticks;
+         * inverted or unstarted, the retirement time in every cell, as before. */
+        assert_eq!(
+            g17p.user_ns(Some(&[fs, fs, fs, fe]), retired),
+            [ns(fs), ns(fs), ns(fs), ns(fe)]
+        );
+        assert_eq!(g17p.user_ns(Some(&[fe, fe, fe, fs]), retired), [retired; 4]);
+        assert_eq!(g17p.user_ns(Some(&[0, 0, 0, fe]), retired), [retired; 4]);
+
+        /* Compute has only its first stage, its two cells as before. */
+        for comp in [
+            FwTimes::M5Compute([0, 0]),
+            FwTimes::G17pCompute([0, 0]),
+            FwTimes::ClassicCompute(null.cast()),
+        ] {
+            let got = comp.user_ns(Some(&[fs, fe, 0, 0]), retired);
+            assert_eq!([got[0], got[1]], [ns(fs), ns(fe)]);
+            let got = comp.user_ns(Some(&[0, fe, 0, 0]), retired);
+            assert_eq!([got[0], got[1]], [retired, retired]);
+            let got = comp.user_ns(Some(&[fe, fs, 0, 0]), retired);
+            assert_eq!([got[0], got[1]], [retired, retired]);
+        }
+        assert_eq!(FwTimes::None.user_ns(None, retired), [retired; 4]);
+    }
+
     /// Firmware ticks (24 MHz) and the CPU counter (CNTFRQ, 1 GHz on M5) both reach userspace in
     /// ns, so a timestamp query and GET_TIME read the same clock.
     #[test]
