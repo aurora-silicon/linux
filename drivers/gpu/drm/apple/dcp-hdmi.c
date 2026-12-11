@@ -595,6 +595,13 @@ static void dcp_hdmi_release(void *data)
 	disable_delayed_work_sync(&hdmi->unplug_work);
 }
 
+/* Drops the HDMI state of a fixed output given up at probe. */
+void dcp_hdmi_put(struct apple_dcp *dcp)
+{
+	if (dcp->hdmi)
+		devm_release_action(dcp->dev, dcp_hdmi_release, dcp->hdmi);
+}
+
 /*
  * Called from probe once the HPD GPIO is known and before its IRQ is
  * requested, so that the IRQ is released before this state on unbind.

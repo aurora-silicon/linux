@@ -1912,6 +1912,8 @@ struct apple_dcp {
 	bool hib_irq_disabled;
 	/* The fixed (HDMI) DP PHY given back at prepare, see dcp.c. */
 	bool hib_fixed_phy_off;
+	/* The desktop fixed PHY powered at probe and its release, see dcp.c. */
+	struct dcp_desktop_phy_hold *desktop_phy_hold;
 	/* Link work stopped and the link released at hibernation prepare. */
 	bool hib_link_released;
 	bool hib_ext_start_pending;

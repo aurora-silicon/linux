@@ -250,6 +250,7 @@ static inline void dcp_hdmi_blink_reset(struct dcp_hdmi_blink *b)
  * and its power-up blink. Every call is a no-op for any other DCP.
  */
 int dcp_hdmi_init(struct apple_dcp *dcp);
+void dcp_hdmi_put(struct apple_dcp *dcp);
 void dcp_hdmi_enable(struct apple_dcp *dcp);
 void dcp_hdmi_disable(struct apple_dcp *dcp);
 void dcp_hdmi_drain_pulse(struct apple_dcp *dcp);

@@ -10099,16 +10099,52 @@ static bool dcp_fixed_phy_disabled(struct device *dev)
 }
 
 /*
- * A T6030 external processor's fixed (HDMI) output is optional. Its Type-C
- * routes must register whatever happens to that output: every USB-C port
- * lists them and waits for them, as the panel's DRM device waits for this
- * processor. Keep deferring while the HDMI parts may still appear, then go
- * on as a Type-C-only pipe. Elsewhere the error ends the probe, as before.
+ * The fixed (HDMI) output is optional for a processor whose Type-C routes
+ * must register whatever happens to that output: a native T6030 external
+ * processor, and any processor whose node also has available Type-C routes
+ * (a hybrid pipeline, a fixed output beside routes it lends to USB-C ports).
+ * Every USB-C port that lists those routes waits for them, as the panel's DRM
+ * device waits for this processor, and a processor whose probe fails also
+ * never registers its sleep stop, so the sleep controller refuses every deep
+ * sleep.
+ */
+static bool dcp_fixed_output_optional(struct apple_dcp *dcp)
+{
+	return dcp->external_native ||
+	       dcp_has_available_typec_routes(dcp->dev->of_node);
+}
+
+/* The fixed PHY probe powered, captured when its release was registered. */
+struct dcp_desktop_phy_hold {
+	struct apple_dcp *dcp;
+	struct phy *phy;
+};
+
+static void dcp_desktop_phy_off(void *data)
+{
+	struct dcp_desktop_phy_hold *hold = data;
+
+	/* Given back for hibernation and not powered again, see dcp.c. */
+	if (hold->dcp->hib_fixed_phy_off)
+		return;
+	phy_power_off(hold->phy);
+	phy_exit(hold->phy);
+}
+
+/*
+ * An optional fixed output that failed: keep deferring while the HDMI parts
+ * may still appear, then go on as a Type-C-only pipe. Elsewhere the error
+ * ends the probe, as before.
  */
 static int dcp_fixed_output_error(struct apple_dcp *dcp, int err, const char *what)
 {
-	if (!dcp->external_native)
+	if (!dcp_fixed_output_optional(dcp))
 		return err;
+	/* The converter's power enables were requested asserted: turn it off. */
+	if (!IS_ERR_OR_NULL(dcp->hdmi_pwren))
+		gpiod_set_value_cansleep(dcp->hdmi_pwren, 0);
+	if (!IS_ERR_OR_NULL(dcp->dp2hdmi_pwren))
+		gpiod_set_value_cansleep(dcp->dp2hdmi_pwren, 0);
 	if (err == -EPROBE_DEFER) {
 		err = driver_deferred_probe_check_state(dcp->dev);
 		if (err == -EPROBE_DEFER)
@@ -10128,8 +10164,14 @@ static int dcp_fixed_output_error(struct apple_dcp *dcp, int err, const char *wh
 	/* A requested HPD interrupt stays disabled: nothing enables it now. */
 	dcp->hdmi_hpd_irq = 0;
 	dcp->hdmi_hpd = NULL;
+	dcp_hdmi_put(dcp);
 	dcp->hdmi_pwren = NULL;
 	dcp->dp2hdmi_pwren = NULL;
+	/* The desktop fixed PHY powered at probe goes off again. */
+	if (dcp->desktop_phy_hold) {
+		devm_release_action(dcp->dev, dcp_desktop_phy_off, dcp->desktop_phy_hold);
+		dcp->desktop_phy_hold = NULL;
+	}
 	dcp->phy = NULL;
 	dcp->fixed_phy = NULL;
 	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_USB;
@@ -10161,23 +10203,6 @@ static int dcp_native_routes_error(struct apple_dcp *dcp, int err)
 			err);
 	dcp_typec_routes_disable(dcp);
 	return 0;
-}
-
-/* The fixed PHY probe powered, captured when its release was registered. */
-struct dcp_desktop_phy_hold {
-	struct apple_dcp *dcp;
-	struct phy *phy;
-};
-
-static void dcp_desktop_phy_off(void *data)
-{
-	struct dcp_desktop_phy_hold *hold = data;
-
-	/* Given back for hibernation and not powered again, see dcp.c. */
-	if (hold->dcp->hib_fixed_phy_off)
-		return;
-	phy_power_off(hold->phy);
-	phy_exit(hold->phy);
 }
 
 /*
@@ -10212,6 +10237,7 @@ static int dcp_desktop_probe_routes(struct apple_dcp *dcp)
 	ret = devm_add_action_or_reset(dev, dcp_desktop_phy_off, hold);
 	if (ret)
 		return ret;
+	dcp->desktop_phy_hold = hold;
 	msleep(25);
 	return 0;
 }
@@ -10741,6 +10767,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	struct apple_dcp *dcp;
 	int ret, surf, num_surfs;
 	bool routes_failed = false;
+	bool fixed_optional;
 	u32 surf_en;
 	u32 mux_index;
 
@@ -11207,11 +11234,12 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	if (dcp->external && fw_compat == DCP_FIRMWARE_V_27_0)
 		return dcp_ext272_probe(dcp);
 
-	if (dcp->external_native && dcp_fixed_phy_disabled(dev))
+	fixed_optional = dcp_fixed_output_optional(dcp);
+	if (fixed_optional && dcp_fixed_phy_disabled(dev))
 		dcp->phy = ERR_PTR(-ENODEV);
 	else
 		dcp->phy = devm_phy_optional_get(dev, "dp-phy");
-	if (IS_ERR(dcp->phy) && dcp->external_native) {
+	if (IS_ERR(dcp->phy) && fixed_optional) {
 		ret = dcp_fixed_output_error(dcp, PTR_ERR(dcp->phy), "dp-phy");
 		if (ret)
 			return ret;
@@ -11220,11 +11248,20 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 		dev_err(dev, "Failed to get dp-phy: %ld\n", PTR_ERR(dcp->phy));
 		return PTR_ERR(dcp->phy);
 	}
+	/* An optional HDMI port with no PHY to drive it is no fixed output. */
+	if (!dcp->phy && fixed_optional &&
+	    dcp->fixed_connector_type == DRM_MODE_CONNECTOR_HDMIA) {
+		ret = dcp_fixed_output_error(dcp, -ENODEV, "dp-phy");
+		if (ret)
+			return ret;
+	}
 	dcp->fixed_phy = dcp->phy;
 
 	if (fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||
 	    (fw_compat == DCP_FIRMWARE_V_27_0 && dcp->desktop_external)) {
 		ret = dcp_desktop_probe_routes(dcp);
+		if (ret && fixed_optional)
+			ret = dcp_fixed_output_error(dcp, ret, "dp-phy power");
 		if (ret)
 			return ret;
 	}
@@ -11286,7 +11323,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 		 * template ADT. TODO: check device ADT
 		 */
 		dcp->hdmi_hpd = devm_gpiod_get_optional(dev, "hdmi-hpd", GPIOD_IN);
-		if (IS_ERR(dcp->hdmi_hpd) && dcp->external_native) {
+		if (IS_ERR(dcp->hdmi_hpd) && fixed_optional) {
 			ret = dcp_fixed_output_error(dcp, PTR_ERR(dcp->hdmi_hpd), "hdmi-hpd");
 			if (ret)
 				return ret;
@@ -11294,12 +11331,26 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 		}
 		if (IS_ERR(dcp->hdmi_hpd))
 			return PTR_ERR(dcp->hdmi_hpd);
+		/* Without its hotplug line, an optional HDMI port is never seen. */
+		if (!dcp->hdmi_hpd && fixed_optional &&
+		    dcp->fixed_connector_type == DRM_MODE_CONNECTOR_HDMIA) {
+			ret = dcp_fixed_output_error(dcp, -ENODEV, "hdmi-hpd");
+			if (ret)
+				return ret;
+			goto fixed_done;
+		}
 		ret = dcp_hdmi_init(dcp);
+		if (ret && fixed_optional) {
+			ret = dcp_fixed_output_error(dcp, ret, "hdmi state");
+			if (ret)
+				return ret;
+			goto fixed_done;
+		}
 		if (ret)
 			return ret;
 		if (dcp->hdmi_hpd) {
 			int irq = gpiod_to_irq(dcp->hdmi_hpd);
-			if (irq < 0 && dcp->external_native) {
+			if (irq < 0 && fixed_optional) {
 				ret = dcp_fixed_output_error(dcp, irq, "hdmi-hpd interrupt");
 				if (ret)
 					return ret;
@@ -11316,7 +11367,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 						IRQF_ONESHOT | IRQF_NO_AUTOEN |
 						IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING,
 						"dp2hdmi-hpd-irq", dcp);
-			if (ret < 0 && dcp->external_native) {
+			if (ret < 0 && fixed_optional) {
 				ret = dcp_fixed_output_error(dcp, ret, "hdmi-hpd interrupt");
 				if (ret)
 					return ret;
@@ -11335,7 +11386,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 		 *       on battery powered Macbooks.
 		 */
 		dcp->hdmi_pwren = devm_gpiod_get_optional(dev, "hdmi-pwren", GPIOD_OUT_HIGH);
-		if (IS_ERR(dcp->hdmi_pwren) && dcp->external_native) {
+		if (IS_ERR(dcp->hdmi_pwren) && fixed_optional) {
 			ret = dcp_fixed_output_error(dcp, PTR_ERR(dcp->hdmi_pwren), "hdmi-pwren");
 			if (ret)
 				return ret;
@@ -11345,7 +11396,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 			return PTR_ERR(dcp->hdmi_pwren);
 
 		dcp->dp2hdmi_pwren = devm_gpiod_get_optional(dev, "dp2hdmi-pwren", GPIOD_OUT_HIGH);
-		if (IS_ERR(dcp->dp2hdmi_pwren) && dcp->external_native) {
+		if (IS_ERR(dcp->dp2hdmi_pwren) && fixed_optional) {
 			ret = dcp_fixed_output_error(dcp, PTR_ERR(dcp->dp2hdmi_pwren), "dp2hdmi-pwren");
 			if (ret)
 				return ret;
@@ -11370,7 +11421,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 		if (!ret) {
 			dcp->fixed_mux_index = mux_index;
 			dcp->xbar = devm_mux_control_get(dev, "dp-xbar");
-			if (IS_ERR(dcp->xbar) && dcp->external_native) {
+			if (IS_ERR(dcp->xbar) && fixed_optional) {
 				ret = dcp_fixed_output_error(dcp, PTR_ERR(dcp->xbar), "dp-xbar");
 				if (ret)
 					return ret;
@@ -11385,6 +11436,12 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 				return ret;
 			dcp->fixed_xbar = dcp->xbar;
 			ret = mux_control_select(dcp->fixed_xbar, mux_index);
+			if (ret && fixed_optional) {
+				ret = dcp_fixed_output_error(dcp, ret, "dp-xbar select");
+				if (ret)
+					return ret;
+				goto fixed_done;
+			}
 			if (ret)
 				dev_warn(dev, "mux_control_select failed: %d\n", ret);
 			else
