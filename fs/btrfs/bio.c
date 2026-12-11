@@ -616,7 +616,7 @@ static void btrfs_submit_bio(struct bio *bio, struct btrfs_io_context *bioc,
  * the bio is already in flight.  Below it the checksum costs less than the
  * work item hand-off, so it is computed inline before submission.
  */
-#define BTRFS_ASYNC_CSUM_MIN_SIZE	SZ_512K
+#define BTRFS_ASYNC_CSUM_MIN_SIZE	SZ_256K
 
 static int btrfs_bio_csum(struct btrfs_bio *bbio)
 {

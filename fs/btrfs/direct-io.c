@@ -21,6 +21,7 @@ struct btrfs_dio_data {
 	bool nocow_done;
 	bool updated_isize;
 	bool sync_direct_write;
+	bool shared_ordered;
 };
 
 struct btrfs_dio_private {
@@ -753,7 +754,8 @@ static int btrfs_dio_iomap_end(struct inode *inode, loff_t pos, loff_t length,
 		 * So for the OE at dio_data->ordered, it's the part that is not
 		 * submitted, and should be marked as fully truncated.
 		 */
-		btrfs_mark_ordered_extent_truncated(dio_data->ordered, 0);
+		btrfs_mark_ordered_extent_truncated(dio_data->ordered,
+				dio_data->shared_ordered ? written : 0);
 		btrfs_finish_ordered_extent(dio_data->ordered,
 					    pos + written, length - written, true);
 		ret = -ENOTBLK;
@@ -863,16 +865,21 @@ static void btrfs_dio_submit_io(const struct iomap_iter *iter, struct bio *bio,
 	 * remaining pages is blocked on the outstanding ordered extent.
 	 */
 	if (iter->flags & IOMAP_WRITE) {
-		int ret;
+		if (dio_data->shared_ordered) {
+			refcount_inc(&dio_data->ordered->refs);
+			bbio->ordered = dio_data->ordered;
+		} else {
+			int ret;
 
-		ret = btrfs_extract_ordered_extent(bbio, dio_data->ordered);
-		if (ret) {
-			btrfs_finish_ordered_extent(dio_data->ordered,
-						    file_offset, dip->bytes,
-						    !ret);
-			bio->bi_status = errno_to_blk_status(ret);
-			iomap_dio_bio_end_io(bio);
-			return;
+			ret = btrfs_extract_ordered_extent(bbio, dio_data->ordered);
+			if (ret) {
+				btrfs_finish_ordered_extent(dio_data->ordered,
+							    file_offset, dip->bytes,
+							    !ret);
+				bio->bi_status = errno_to_blk_status(ret);
+				iomap_dio_bio_end_io(bio);
+				return;
+			}
 		}
 	}
 
@@ -886,7 +893,27 @@ static const struct iomap_ops btrfs_dio_iomap_ops = {
 	.iomap_next             = btrfs_dio_iomap_next,
 };
 
+/*
+ * Chunk >= 512 KiB bounced synchronous direct writes into 256 KiB bios flushed
+ * immediately so bounce-buffer copying of subsequent chunks overlaps with
+ * async checksums, encryption, and NVMe DMA of earlier chunks while sharing
+ * one unsplit ordered_extent.
+ */
+#define BTRFS_DIO_PIPELINE_WRITE_SIZE	SZ_256K
+
+static size_t btrfs_pipeline_write_size(const struct iomap_iter *iter)
+{
+	struct btrfs_dio_data *data = iter->private;
+
+	if (!data->ordered ||
+	    !test_bit(BTRFS_ORDERED_REGULAR, &data->ordered->flags))
+		return 0;
+	data->shared_ordered = true;
+	return BTRFS_DIO_PIPELINE_WRITE_SIZE;
+}
+
 static const struct iomap_dio_ops btrfs_dio_ops = {
+	.pipeline_write_size	= btrfs_pipeline_write_size,
 	.submit_io		= btrfs_dio_submit_io,
 	.bio_set		= &btrfs_dio_bioset,
 };
@@ -926,13 +953,20 @@ static struct iomap_dio *btrfs_dio_write(struct kiocb *iocb, struct iov_iter *it
 		.sync_direct_write = is_sync_kiocb(iocb),
 	};
 	unsigned int dio_flags = IOMAP_DIO_PARTIAL | IOMAP_DIO_FSBLOCK_ALIGNED;
+	struct inode *inode = file_inode(iocb->ki_filp);
 
-	if (need_stable_write(BTRFS_I(file_inode(iocb->ki_filp)))) {
+	if (need_stable_write(BTRFS_I(inode))) {
 		/* For now no support for BOUNCE and NOWAIT direct write. */
 		if (iocb->ki_flags & IOCB_NOWAIT)
 			return ERR_PTR(-EAGAIN);
 
 		dio_flags |= IOMAP_DIO_BOUNCE;
+		if (is_sync_kiocb(iocb) &&
+		    !(iocb->ki_flags & (IOCB_ATOMIC | IOCB_DSYNC | IOCB_SYNC |
+					IOCB_HIPRI | IOCB_APPEND)) &&
+		    !(BTRFS_I(inode)->flags & BTRFS_INODE_NODATASUM) &&
+		    iov_iter_count(iter) >= SZ_512K)
+			dio_flags |= IOMAP_DIO_PIPELINE_BOUNCE;
 	}
 
 	return __iomap_dio_rw(iocb, iter, &btrfs_dio_iomap_ops, &btrfs_dio_ops,
