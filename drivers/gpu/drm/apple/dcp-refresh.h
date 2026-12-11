@@ -101,6 +101,31 @@ static inline bool dcp_vrr_floor_next(struct dcp_vrr_floor *floor, bool enabled,
 	return true;
 }
 
+/* The highest "vrr min hz": the whole-Hz part of a 16.16 rate. */
+#define DCP_VRR_MIN_HZ_MAX 65535U
+
+/*
+ * The adaptive sync minimum (16.16 Hz) a mode set sends for a VRR timing
+ * whose range is [@minimum, @maximum], with the connector's "vrr min hz"
+ * @floor_hz (whole Hz, 0 for none).  The timing's own minimum is the
+ * default: it is the lowest rate the sink and the display processor agree
+ * on.  A higher floor replaces it, capped 1 Hz under the maximum so the
+ * range stays variable; a floor at or under the minimum, or a range too
+ * narrow to raise, keeps the minimum.  A floor never lowers the minimum.
+ */
+static inline u32 dcp_vrr_floor_minimum(u32 minimum, u32 maximum, u32 floor_hz)
+{
+	u32 top = maximum >> 16;
+
+	if (!floor_hz || !minimum || minimum >= maximum || top < 2)
+		return minimum;
+	if (floor_hz > top - 1)
+		floor_hz = top - 1;
+	if (((u64)floor_hz << 16) <= minimum)
+		return minimum;
+	return floor_hz << 16;
+}
+
 /*
  * Desktop 26.6 uses its own presentation clock. A deadline long past asks
  * for the next permitted refresh. ARM counter values can stall the swap.

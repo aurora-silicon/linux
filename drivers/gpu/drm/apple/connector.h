@@ -109,6 +109,13 @@ struct apple_connector {
 	/* Committed DRM scaling mode; read locklessly during mode probing. */
 	u8 scaling_mode;
 
+	/*
+	 * Committed "vrr min hz": the lowest refresh rate, in whole Hz, of a
+	 * VRR timing on this connector; 0 keeps the timing's own minimum
+	 * (dcp_mode_vrr_minimum()).
+	 */
+	u16 vrr_min_hz;
+
 	/* Committed "underscan" properties: off, or the borders per side. */
 	bool underscan;
 	u8 underscan_hborder;

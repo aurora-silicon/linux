@@ -1633,8 +1633,9 @@ static void v27_hdmi_pq_from_sdr_test(struct kunit *test)
 }
 
 /*
- * VRR_ENABLED alone sets the mode of a 27.x external output again: not with
- * a mode set of its own, without a display, or on a panel or older firmware.
+ * VRR_ENABLED alone, or "vrr min hz" while it is set, sets the mode of a 27.x
+ * external output again: not with a mode set of its own, without a display,
+ * or on a panel or older firmware.
  */
 static void v27_vrr_reselect_test(struct kunit *test)
 {
@@ -1655,33 +1656,45 @@ static void v27_vrr_reselect_test(struct kunit *test)
 	old->active = true;
 	new->active = true;
 
-	KUNIT_EXPECT_FALSE(test, dcp_vrr_reselect_due(dcp, old, new));
+	KUNIT_EXPECT_FALSE(test, dcp_vrr_reselect_due(dcp, old, new, false));
 	/* Fullscreen: on, and off again. */
 	new->vrr_enabled = true;
-	KUNIT_EXPECT_TRUE(test, dcp_vrr_reselect_due(dcp, old, new));
-	KUNIT_EXPECT_TRUE(test, dcp_vrr_reselect_due(dcp, new, old));
-	KUNIT_EXPECT_FALSE(test, dcp_vrr_reselect_due(dcp, NULL, new));
+	KUNIT_EXPECT_TRUE(test, dcp_vrr_reselect_due(dcp, old, new, false));
+	KUNIT_EXPECT_TRUE(test, dcp_vrr_reselect_due(dcp, new, old, false));
+	KUNIT_EXPECT_FALSE(test, dcp_vrr_reselect_due(dcp, NULL, new, false));
 
 	new->mode_changed = true;
-	KUNIT_EXPECT_FALSE(test, dcp_vrr_reselect_due(dcp, old, new));
+	KUNIT_EXPECT_FALSE(test, dcp_vrr_reselect_due(dcp, old, new, false));
 	new->mode_changed = false;
 	new->active = false;
-	KUNIT_EXPECT_FALSE(test, dcp_vrr_reselect_due(dcp, old, new));
+	KUNIT_EXPECT_FALSE(test, dcp_vrr_reselect_due(dcp, old, new, false));
 	new->active = true;
 	con->connected = false;
-	KUNIT_EXPECT_FALSE(test, dcp_vrr_reselect_due(dcp, old, new));
+	KUNIT_EXPECT_FALSE(test, dcp_vrr_reselect_due(dcp, old, new, false));
 	con->connected = true;
 	dcp->mode_state.valid = false;
-	KUNIT_EXPECT_FALSE(test, dcp_vrr_reselect_due(dcp, old, new));
+	KUNIT_EXPECT_FALSE(test, dcp_vrr_reselect_due(dcp, old, new, false));
 	dcp->mode_state.valid = true;
 
 	dcp->main_display = true;
-	KUNIT_EXPECT_FALSE(test, dcp_vrr_reselect_due(dcp, old, new));
+	KUNIT_EXPECT_FALSE(test, dcp_vrr_reselect_due(dcp, old, new, false));
 	dcp->main_display = false;
 	dcp->fw_compat = DCP_FIRMWARE_V_26_6_DESKTOP;
-	KUNIT_EXPECT_FALSE(test, dcp_vrr_reselect_due(dcp, old, new));
+	KUNIT_EXPECT_FALSE(test, dcp_vrr_reselect_due(dcp, old, new, false));
 	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
-	KUNIT_EXPECT_TRUE(test, dcp_vrr_reselect_due(dcp, old, new));
+	KUNIT_EXPECT_TRUE(test, dcp_vrr_reselect_due(dcp, old, new, false));
+
+	/* "vrr min hz" alone: only while VRR_ENABLED stays set. */
+	old->vrr_enabled = true;
+	KUNIT_EXPECT_FALSE(test, dcp_vrr_reselect_due(dcp, old, new, false));
+	KUNIT_EXPECT_TRUE(test, dcp_vrr_reselect_due(dcp, old, new, true));
+	old->vrr_enabled = false;
+	new->vrr_enabled = false;
+	KUNIT_EXPECT_FALSE(test, dcp_vrr_reselect_due(dcp, old, new, true));
+	new->vrr_enabled = true;
+	old->vrr_enabled = true;
+	new->mode_changed = true;
+	KUNIT_EXPECT_FALSE(test, dcp_vrr_reselect_due(dcp, old, new, true));
 }
 
 static void v27_external_backlight_apply_test(struct kunit *test)
