@@ -706,6 +706,10 @@ impl Pair {
     pub(crate) fn published_in_flight(&self) -> bool {
         !self.quarantined && self.active.iter().any(|active| active.outer_published)
     }
+    /// Moves with every render this pair publishes.
+    pub(crate) fn published_ordinal(&self) -> u64 {
+        self.ordinal
+    }
     pub(crate) fn room(&self) -> bool {
         !self.quarantined && self.owner.is_some() && self.prepared.is_none() && self.active.room()
     }
@@ -3856,6 +3860,18 @@ pub(crate) struct PreparedBinding {
     aliases: Option<KVec<mmu::KernelMapping>>,
     kicks: Option<[Option<mmu::KernelMapping>; 2]>,
     initial_packet: u64,
+}
+
+impl PreparedBinding {
+    /// The rebind failed before [`Pair::bind_owner`] handed anything to the firmware: a
+    /// graph built for another context is unmapped at once when dropped
+    /// (`memory::Memory::withdraw_exposure`). A same-context rebind keeps the installed graph
+    /// and carries none.
+    pub(crate) fn withdraw_exposure(&self) {
+        if let Some(memory) = self.memory.as_ref() {
+            memory.withdraw_exposure();
+        }
+    }
 }
 
 /// The registry retains displaced backing until this exact context's release

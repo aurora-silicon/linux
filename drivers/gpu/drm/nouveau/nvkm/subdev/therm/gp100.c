@@ -21,8 +21,9 @@
  *
  * Authors: Rhys Kidd
  */
-#include "priv.h"
+#include "gp100.h"
 
+#include <core/option.h>
 #include <subdev/gpio.h>
 #include <subdev/gsp.h>
 
@@ -35,15 +36,6 @@
 #define GP100_FAN_PWM_ACT_DUTY		0x10eb24
 #define GP100_FAN_PWM_MASK		0x00001fff
 #define GP100_FAN_PWM_TRIGGER		BIT(31)
-
-#define gp100_therm(p) container_of((p), struct gp100_therm, base)
-struct gp100_therm {
-	struct nvkm_therm base;
-	bool hw_fan_ctrl;
-	bool fan_degraded;
-	bool probe_done;
-	bool logged_fallback;
-};
 
 static int
 gp100_temp_get(struct nvkm_therm *therm)
@@ -343,9 +335,27 @@ gp100_therm_func = {
 	.program_alarms = nvkm_therm_program_alarms_polling,
 };
 
-int
-gp100_therm_new(struct nvkm_device *device, enum nvkm_subdev_type type, int inst,
-		struct nvkm_therm **ptherm)
+static const struct nvkm_therm_func
+gp102_therm_func = {
+	.init = gp100_therm_init,
+	.pwm_ctrl = gp100_fan_pwm_ctrl,
+	.pwm_get = gp100_fan_pwm_get,
+	.pwm_set = gp100_fan_pwm_set,
+	.pwm_clock = gp100_fan_pwm_clock,
+	.temp_get = gp100_temp_get,
+	.fan_sense = gp100_therm_fan_sense,
+	.fan_hw_controlled = gp100_therm_fan_hw_controlled,
+	.fan_degraded = gp100_therm_fan_degraded,
+	.program_alarms = nvkm_therm_program_alarms_polling,
+	.clkgate_init = gf100_clkgate_init,
+	.clkgate_enable = gp102_clkgate_enable,
+	.clkgate_fini = gp102_clkgate_fini,
+};
+
+static int
+gp100_therm_new_(const struct nvkm_therm_func *func, struct nvkm_device *device,
+		 enum nvkm_subdev_type type, int inst,
+		 struct nvkm_therm **ptherm)
 {
 	struct gp100_therm *gt;
 
@@ -357,7 +367,29 @@ gp100_therm_new(struct nvkm_device *device, enum nvkm_subdev_type type, int inst
 		return -ENOMEM;
 
 	gt->hw_fan_ctrl = true;
-	nvkm_therm_ctor(&gt->base, device, type, inst, &gp100_therm_func);
+	nvkm_therm_ctor(&gt->base, device, type, inst, func);
 	*ptherm = &gt->base;
+	return 0;
+}
+
+int
+gp100_therm_new(struct nvkm_device *device, enum nvkm_subdev_type type, int inst,
+		struct nvkm_therm **ptherm)
+{
+	return gp100_therm_new_(&gp100_therm_func, device, type, inst, ptherm);
+}
+
+int
+gp102_therm_new(struct nvkm_device *device, enum nvkm_subdev_type type, int inst,
+		struct nvkm_therm **ptherm)
+{
+	int ret;
+
+	ret = gp100_therm_new_(&gp102_therm_func, device, type, inst, ptherm);
+	if (ret)
+		return ret;
+
+	(*ptherm)->clkgating_enabled = nvkm_boolopt(device->cfgopt,
+						    "NvPmEnableGating", true);
 	return 0;
 }

@@ -64,6 +64,12 @@ that must fail.
   Pro/Max/Ultra class (G13X) carries the same SGX-relative slots as the M1
   (G13G); its chips get facts with its 27.2 table.
 
+- `gpu-cluster-check.py`: the `clusters` entry of
+  `drivers/gpu/drm/asahi/gpu-fw-facts.json` (the objects of the two shared
+  init-data allocations in order, and their packing rule) against the
+  cluster offsets and sizes in `g18/fw/`, `m5/` and `g17/fw/m5/initdata.rs`,
+  and against the order in which the driver's own layout functions list the
+  same objects.
 - `gpu-struct-check.py`: `drivers/gpu/drm/asahi/gpu-initdata-fields.json`
   (per firmware build, GPU and init-data object, the fields the macOS GPU
   driver stores to when it builds the init data, from the restore image's
@@ -98,7 +104,8 @@ that must fail.
   M5 25G76 hardware-data, status config and AON PTD sizes; the J700 status
   config offset, which follows status B). COPIES: every constant of
   `m5/initdata.rs` and `g17/fw/m5/initdata.rs` that has the name of a proven
-  constant must equal it (58 copies, MAIN_SECONDARY_KIND among them).
+  constant must equal it (82 copies, MAIN_SECONDARY_KIND among them; the G17
+  builder's COMMON26_X constants are copies of the proven G18G_26A428_X).
 
 - `gpu-ver-layout-check.py`: the per-version (`#[ver]`) fields of the classic
   firmware structs (`drivers/gpu/drm/asahi/fw/`) against `gpu-ver-fields.json`:
@@ -107,18 +114,35 @@ that must fail.
   instantiates (12.3 21E230, 12.4 21F2081 and 13.5 22G74 restore images). Kext
   objects (QueueInfo) come from the kernelcache; the seven microsequence ops
   (`microseq::<Op>`) come from the ARM GPU firmware of the same images (the
-  interpreter's loads and stores through the op pointer, per opcode). Every
+  interpreter's loads and stores through the op pointer, per opcode; armfw_g13g,
+  armfw_g14g, and armfw_g14c for G14X). The Run* work commands (vertex,
+  fragment, compute) and the structs behind command and op pointers (job
+  parameters, tiling parameters, the event notifier) come from the same
+  firmware: the loads and stores its command consumers make through the command
+  pointer and through the pointers loaded from it. The channel messages
+  (`channels::<Msg>`) come from the same firmware: the stride of the ring
+  that carries each one (`size`), and for the device-control messages the
+  loads each case of the firmware's dispatch makes through the message
+  (`cases`, compared with the variant whose discriminant is the case number;
+  tagged enums, their `#[ver]` variants and version-dependent consts are
+  modelled). Every
   access must start a field of that combination's layout, cover whole
   consecutive fields, lie inside an opaque byte array or read the high word of
-  an 8-byte field, unless it is listed (UNMATCHED, with a reason). Every `#[ver]`
+  an 8-byte field, unless it is listed (UNMATCHED, with a reason); a load the
+  firmware uses as a base (kind `ptr`) must be 8 bytes at a GPU pointer field
+  (or inside an opaque byte array). Every `#[ver]`
   field of a covered struct, and of the structs embedded in it, must be needed by
   the facts (flipping its condition makes an access miss), or it must be listed
   with a reason. A source file whose every `#[ver]` is such a field is bound
-  (today: `fw/workqueue.rs` and `fw/microseq.rs`).
+  (today: `fw/workqueue.rs`, `fw/microseq.rs`, `fw/vertex.rs`,
+  `fw/fragment.rs`, `fw/compute.rs`, `fw/event.rs` and `fw/channels.rs`). A `#[ver]` on an
+  assignment `s.<field> = ...` in a covered struct's `impl Default` counts when
+  it repeats that field's own condition.
 
 - `gpu-struct-layout-check.py`: the G17 table-model firmware structs against
   `gpu-initdata-fields.json`. It computes each struct's repr(C) layout from
-  the Rust definition: HwData25G83 at the 25G83 hardware data,
+  the Rust definition: HwData25G83 at the M4 Pro/Max (G16X)
+  25G83 hardware data, whose power-configuration offsets are checked too,
   AuxPerfTable at both of its places in it, and RegisterTable at +0x640 of the
   26A428 and 26B123 hardware data (filled by the builder in a 60-entry loop). Every scalar field must be a builder
   field, array start or callee-filled offset. The exceptions are unk_* fields
@@ -142,6 +166,17 @@ that must fail.
   its start flag) and the end word finishEncode stores (0x40000002, 4 bytes)
   bind TIMESTAMP, TIMESTAMP_START, STREAM_END, WORD_OP_BYTES and the render
   timestamp_op.
+
+- `gpu-initdata-shapes-check.py`: `drivers/gpu/drm/asahi/gpu-initdata-shapes.json`
+  (the InitData tables the macOS GPU driver fills in loops, which
+  `gpu-initdata-fields.json` cannot list) and the object sizes of
+  `gpu-fw-facts.json` against the three G17/G18 InitData encoders: the channel
+  table, ring states, register map, status block and device control ring, and
+  that the main configuration, region C and status block hold macOS's object.
+
+- `gpu-g14-queues-check.py`: the queue numbers, ring places, timeout record, per-command
+  record, FwUtil tunables and auxiliary operating-point table shape of the M1/M2 27.2 driver
+  against `drivers/gpu/drm/asahi/gpu-g14-queues.json` (the macOS 27.2 driver and firmware).
 
 - `gpu-image-check.py`: `drivers/gpu/drm/asahi/gpu-fw-images.json` (per
   firmware build, GPU image, role and silicon revision member, the loaded
@@ -290,6 +325,15 @@ the restore image:
   no_ps (flag 0x10) clear, split by the block in the top byte of the PS word,
   without the CPU core domains.
 
+T8132 (both lists) and T8122 (its `ps-aon` list) carry no list: the driver
+reads every word the running board's ADT marks in `ps-regs` at the probe, from
+the copy aura keeps in the `/reserved-memory` phram node labelled `adt`. The
+tree iBoot hands over leaves out the blocks a board doesn't have (J773g on
+27.2: 123 of the restore image's 158 `ps` words, 18 of its 20 `ps-aon` words),
+which no SoC-wide list can follow. `ADT_PROFILES` names those profiles: their
+header must carry no such list, and every board of that PMGR in
+`sleep-adt.json` must have a nonempty one.
+
 Regenerate with `sleep-adt-check.py --from-adt --build BUILD DeviceTree.bin...`
 using the im4p payloads (`ipsw extract --dtree`, then `ipsw img4 im4p
 extract`). Start from the pinned release, then add a later build for boards it
@@ -388,6 +432,11 @@ Current run (27.2 facts, 46 call sites): 43 agree. The three that do not:
   `dcpep_pipe_cfg_031` (A033), `dcpep_dfb_query` (A035), `dcpep_get_dfb_info`
   (A036) and `dcpep_get_dfb_compression_info` (A037). (The swap submit
   MISMATCH there, driver 7472 against 4084, is the same one as on the
-  default 27.0/27.2 interfaces, not a sixth difference.) No H17P DCP runs
-  those tables today: T8140
-  stays on its pinned H17P backend whatever the firmware.
+  default 27.0/27.2 interfaces, not a sixth difference.) On 27.2 the H17P
+  DCP runs `dcp_methods_27_2_h17p` instead: the 27.2 table with those five
+  methods on their H17P tags (three lower). `dcp-fw-gen.py` binds it to
+  27.2-h17p and, through `SHAPE_BASES`, checks that every method has the
+  request and reply sizes of its `dcp_methods_27_2` tag in 27.2. The five
+  old tags have other sizes on H17P, so the check tells a missed
+  renumbering apart. On other firmware T8140 stays on its pinned H17P
+  backend.

@@ -1439,7 +1439,7 @@ impl File {
         }
 
         if reg_data.gpu.as_any().is::<crate::g17::Gpu>() || reg_data.gpu.tracked_submission() {
-            return Self::vm_bind_g17(data, file);
+            return Self::vm_bind_g17(data, file, reg_data.gpu.sparse_tiles());
         }
 
         let vm_id = data.vm_id.try_into()?;
@@ -1461,7 +1461,11 @@ impl File {
     }
 
     /// Validate all operations and retain their objects before changing a tracked VM.
-    fn vm_bind_g17(data: &uapi::drm_asahi_vm_bind, file: &DrmFile) -> Result<u32> {
+    fn vm_bind_g17(
+        data: &uapi::drm_asahi_vm_bind,
+        file: &DrmFile,
+        sparse_tiles: bool,
+    ) -> Result<u32> {
         let count = usize::try_from(data.num_binds)?;
         let stride = usize::try_from(data.stride)?;
         let size = stride.checked_mul(count).ok_or(EOVERFLOW)?;
@@ -1505,29 +1509,12 @@ impl File {
                 unmaps += 1;
                 continue;
             }
+            Self::check_map_flags(op.flags, sparse_tiles)?;
             vm.wait_for_user_map_admission()?;
-            if op.flags
-                & !(uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_READ
-                    | uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_WRITE
-                    | uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_SINGLE_PAGE
-                    | uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_CACHED
-                    | DRM_ASAHI_BIND_SPARSE_TILE)
-                != 0
-            {
-                return Err(EINVAL);
-            }
             let sparse_tile = op.flags & DRM_ASAHI_BIND_SPARSE_TILE != 0;
             let cached = op.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_CACHED != 0;
             let read = op.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_READ != 0;
             let write = op.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_WRITE != 0;
-            // A repeated-page or sparse-tile bind is a fill, not a memory window:
-            // the flag would mark leaves whose backing never holds object data.
-            if cached
-                && (sparse_tile
-                    || op.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_SINGLE_PAGE != 0)
-            {
-                return Err(EINVAL);
-            }
             if cached && !vm.cached_user_binds() {
                 return Err(EOPNOTSUPP);
             }
@@ -1542,6 +1529,14 @@ impl File {
             }
             let single_page = op.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_SINGLE_PAGE != 0;
             let object = gem::Object::lookup_handle(file, op.handle)?;
+            if cached && !gem::allows_cached_user_bind(&object) {
+                cls_pr_debug!(
+                    Errors,
+                    "vm_bind: CACHED rejected for external/userptr handle={:#x}\n",
+                    op.handle
+                );
+                return Err(EINVAL);
+            }
             let accessed = if single_page {
                 mmu::UAT_PGSZ as u64
             } else {
@@ -1563,6 +1558,39 @@ impl File {
         vm.reserve_deferred_user_unmaps(unmaps)?;
         vm.commit_prepared_user_bind_batch(&mut batch)?;
         Ok(0)
+    }
+
+    /// Checks the flag word of a tracked VM_BIND map before any object lookup. SPARSE_TILE is
+    /// accepted only from a GPU that offers it (`sparse_tiles`), and only with SINGLE_PAGE.
+    fn check_map_flags(flags: u32, sparse_tiles: bool) -> Result {
+        if flags
+            & !(uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_READ
+                | uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_WRITE
+                | uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_SINGLE_PAGE
+                | uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_CACHED
+                | DRM_ASAHI_BIND_SPARSE_TILE)
+            != 0
+        {
+            cls_pr_debug!(Errors, "vm_bind: invalid flags {:#x}\n", flags);
+            return Err(EINVAL);
+        }
+        let sparse_tile = flags & DRM_ASAHI_BIND_SPARSE_TILE != 0;
+        let single_page = flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_SINGLE_PAGE != 0;
+        if sparse_tile && (!sparse_tiles || !single_page) {
+            cls_pr_debug!(
+                Errors,
+                "vm_bind: SPARSE_TILE not offered (flags={:#x})\n",
+                flags
+            );
+            return Err(EINVAL);
+        }
+        // A repeated-page or sparse-tile bind is a fill, not a memory window:
+        // the flag would mark leaves whose backing never holds object data.
+        if flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_CACHED != 0 && single_page {
+            cls_pr_debug!(Errors, "vm_bind: CACHED invalid with flags {:#x}\n", flags);
+            return Err(EINVAL);
+        }
+        Ok(())
     }
 
     pub(crate) fn do_gem_bind_unbind(
@@ -1674,6 +1702,15 @@ impl File {
         if cached && !vm.cached_user_binds() {
             cls_pr_debug!(Errors, "gem_bind: CACHED unsupported on this VM\n");
             return Err(EOPNOTSUPP);
+        }
+
+        if cached && !gem::allows_cached_user_bind(&bo) {
+            cls_pr_debug!(
+                Errors,
+                "gem_bind: CACHED rejected for external/userptr handle={:#x}\n",
+                data.handle
+            );
+            return Err(EINVAL);
         }
 
         if kernel_range.overlaps(range) {

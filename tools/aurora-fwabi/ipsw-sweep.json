@@ -17,7 +17,7 @@
   "26B8125": "27.2",
   "26C5035r": "27.3 beta 1"
  },
- "driver_ref": "bc488a71",
+ "driver_ref": "14d22c57",
  "gpu_abi": {
   "25G76": {
    "G16X": {
@@ -1092,6 +1092,7 @@
   "ABI_ALLOCATION_SIZES_26B123_M5",
   "COMMON26B123_INITDATA_VERSION_WORD",
   "COMMON26_INITDATA_VERSION_WORD",
+  "G17P26B123_INITDATA_VERSION_WORD",
   "G18G_26A428_INITDATA_VERSION_WORD",
   "G18G_26B123_INITDATA_VERSION_WORD",
   "INITDATA_VERSION_WORD",
@@ -1145,6 +1146,17 @@
    "name": "ane_t6050_text_pin_27_0",
    "value": "93ae3a371caa93f2a9268c5bfd94baa99d8dd59cbec999e2d1a220d0ee438b8f",
    "verdict": "LOADED-NOSHAPE"
+  },
+  {
+   "builds": [
+    "26B123",
+    "26B131"
+   ],
+   "file": "drivers/accel/ane/ane_fw_platform.c",
+   "kind": "ane-pin",
+   "name": "ane_t8140_code_26b123",
+   "value": "41229f2ba4ce5a4bf1bd4adcfd6224b0533cd4ee3a2ac0f13e283548050ae1e5",
+   "verdict": "MATCH"
   },
   {
    "builds": [
@@ -1386,6 +1398,17 @@
    "kind": "ave-crc",
    "name": "AVE_FW_TEXT_CRC_T8132_26B123",
    "value": "0x99fc929a",
+   "verdict": "MATCH"
+  },
+  {
+   "builds": [
+    "26B123",
+    "26B131"
+   ],
+   "file": "drivers/media/platform/apple/ave/ave.h",
+   "kind": "ave-crc",
+   "name": "AVE_FW_TEXT_CRC_T8140_26B123",
+   "value": "0xa945c267",
    "verdict": "MATCH"
   },
   {
@@ -1858,6 +1881,26 @@
    "kind": "gpu-sha256",
    "name": "26C5035r for T6050 G17C, primary then secondary",
    "value": "543f7cf9bda372d9bc24b34013b05854409eced9f8019334f509ce6472c9e912",
+   "verdict": "MATCH"
+  },
+  {
+   "builds": [
+    "25G83"
+   ],
+   "file": "drivers/gpu/drm/asahi/hw/t8140.rs",
+   "kind": "gpu-sha256",
+   "name": "25G83 for T8140 G17P, primary then secondary",
+   "value": "d993b76378fa7cab3080f8f00bc5316e86e9ea1401c0b8e17993356949284272",
+   "verdict": "MATCH"
+  },
+  {
+   "builds": [
+    "26B123"
+   ],
+   "file": "drivers/gpu/drm/asahi/hw/t8140.rs",
+   "kind": "gpu-sha256",
+   "name": "26B123 for T8140 G17P, primary then secondary",
+   "value": "8a8ffccd32d6962003f31488872a9c08c631a2c53af8654d2615f074c6d07ec7",
    "verdict": "MATCH"
   },
   {
@@ -5604,7 +5647,7 @@
   ]
  },
  "note": "Values computed from Apple restore images and debug kits by the firmware-ABI ingest; traces/fwabi/20261208-ipsw-validation/README.md. Regenerate with the private sweep, do not hand-edit.",
- "run": "r20261210-m6-272-ane-merge3",
+ "run": "r20261210-neo272-merge2",
  "tables": {
   "iomfb_h17p.c:dcp_methods": [
    "25F84",
