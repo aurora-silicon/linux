@@ -873,6 +873,7 @@ static int adp_reinit_video_mode(struct adp_drv_private *adp)
 	 * its source is not identified. */
 	writel(BIT(18) | ADP_INT_STATUS_INT_MASK, adp->fe + ADP_INT_STATUS);
 	writel(0xe4a, adp->be + 0x1028);	/* backend ack word from the capture */
+	adp->command_scanout = false;
 	return 0;
 }
 
