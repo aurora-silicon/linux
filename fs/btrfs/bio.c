@@ -996,6 +996,8 @@ static int btrfs_submit_split_verified_read(struct btrfs_bio *bbio,
 {
 	struct btrfs_inode *inode = bbio->inode;
 	struct btrfs_fs_info *fs_info = inode->root->fs_info;
+	const bool lead_large = part_bytes == SZ_64K && tail_bytes == SZ_64K &&
+				length >= SZ_512K;
 	bool defer = bbio->sync_direct_read && bbio->deferred_csum_slot &&
 		     !*bbio->deferred_csum_slot &&
 		     !btrfs_is_data_reloc_root(inode->root);
@@ -1023,6 +1025,14 @@ static int btrfs_submit_split_verified_read(struct btrfs_bio *bbio,
 		bbio->csum = NULL;
 	}
 
+	/*
+	 * Repeated reads spanning mappings on M1 Pro slow down with a
+	 * separate 32 KiB tail. Keep it with the preceding 64 KiB piece
+	 * without changing the two leading requests.
+	 */
+	if (lead_large && length % SZ_64K == SZ_32K)
+		tail_bytes += SZ_32K;
+
 	while (bbio->bio.bi_iter.bi_size > tail_bytes) {
 		struct btrfs_bio *split;
 		u64 piece = part_bytes;
@@ -1033,9 +1043,7 @@ static int btrfs_submit_split_verified_read(struct btrfs_bio *bbio,
 		 * When queue merging is enabled, blk-mq can flush the
 		 * plug as soon as the next request follows a 128 KiB head.
 		 */
-		if (part_bytes == SZ_64K && tail_bytes == SZ_64K &&
-		    length >= SZ_512K &&
-		    length - bbio->bio.bi_iter.bi_size < SZ_256K)
+		if (lead_large && length - bbio->bio.bi_iter.bi_size < SZ_256K)
 			piece = SZ_128K;
 		slice_csum = (piece >> fs_info->sectorsize_bits) *
 			     fs_info->csum_size;
