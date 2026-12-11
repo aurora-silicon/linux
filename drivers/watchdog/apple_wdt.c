@@ -741,16 +741,22 @@ static int apple_wdt_probe(struct platform_device *pdev)
 				set_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
 				apple_wdt_wd2_arm(wdt, apple_wdt_timeout_ticks(wdt, s));
 			} else {
-				if (wd2_ctrl) {
+				/*
+				 * Park WD2 before it gets the cold-reset route: no
+				 * latched bark, the count restarted below its bark
+				 * time, no bite, and the block read back before the
+				 * separate routing word is written.
+				 */
+				if (wd2_ctrl)
 					writel_relaxed(APPLE_WDT_CTRL_IRQ_STATUS,
 						       wdt->regs + APPLE_WDT_WD2_CTRL);
-					(void)readl(wdt->regs + APPLE_WDT_WD2_CTRL);
-				}
+				apple_wdt_set_timeout(&wdt->wdd, wdt->wdd.timeout);
+				writel_relaxed(U32_MAX, wdt->regs + APPLE_WDT_WD2_BITE_TIME);
+				(void)readl(wdt->regs + APPLE_WDT_WD2_CTRL);
 				route = apple_wdt_route_reset(wdt);
 				if ((route & APPLE_WDT_RECONFIG_MASK) != APPLE_WDT_RECONFIG_WD2)
 					dev_info(dev, "routed the WD2 bark to a cold reset (reconfig was %#x)\n",
 						 route);
-				apple_wdt_set_timeout(&wdt->wdd, wdt->wdd.timeout);
 			}
 		}
 	} else {
