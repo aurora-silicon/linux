@@ -16,7 +16,7 @@ struct btrfs_bio;
 struct btrfs_fs_info;
 struct btrfs_inode;
 
-#define BTRFS_BIO_INLINE_CSUM_SIZE	256
+#define BTRFS_BIO_INLINE_CSUM_SIZE	64
 
 typedef void (*btrfs_bio_end_io_t)(struct btrfs_bio *bbio);
 
@@ -106,6 +106,9 @@ struct btrfs_bio {
 
 	/* A synchronous direct writer is waiting for this submission. */
 	bool sync_direct_write:1;
+
+	/* Chunk of a pipelined bounced direct write. */
+	bool pipeline_write:1;
 
 	/*
 	 * This member must come last, bio_alloc_bioset will allocate enough

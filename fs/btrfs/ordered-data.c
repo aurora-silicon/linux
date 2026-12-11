@@ -495,10 +495,9 @@ void btrfs_finish_ordered_extent_put(struct btrfs_ordered_extent *ordered,
 
 	spin_lock_irqsave(&inode->ordered_tree_lock, irq_flags);
 	ret = can_finish_ordered_extent(ordered, file_offset, len, true);
-	spin_unlock_irqrestore(&inode->ordered_tree_lock, irq_flags);
-
 	trace_btrfs_ordered_extent_put(inode, ordered);
 	WARN_ON_ONCE(refcount_dec_and_test(&ordered->refs));
+	spin_unlock_irqrestore(&inode->ordered_tree_lock, irq_flags);
 
 	if (ret)
 		btrfs_queue_ordered_fn(ordered);

@@ -439,6 +439,13 @@ static int btrfs_dio_iomap_begin(struct inode *inode, loff_t start,
 	const u64 data_alloc_len = length;
 	u32 unlock_bits = EXTENT_LOCKED;
 
+	if (dio_data->deferred_csum_bbio) {
+		struct btrfs_bio *deferred = dio_data->deferred_csum_bbio;
+
+		dio_data->deferred_csum_bbio = NULL;
+		btrfs_finish_deferred_read_csum(deferred);
+	}
+
 	/*
 	 * We could potentially fault if we have a buffer > PAGE_SIZE, and if
 	 * we're NOWAIT we may submit a bio for a partial range and return
@@ -877,6 +884,7 @@ static void btrfs_dio_submit_io(const struct iomap_iter *iter, struct bio *bio,
 		if (dio_data->shared_ordered) {
 			refcount_inc(&dio_data->ordered->refs);
 			bbio->ordered = dio_data->ordered;
+			bbio->pipeline_write = true;
 		} else {
 			int ret;
 
@@ -914,7 +922,8 @@ static size_t btrfs_pipeline_write_size(const struct iomap_iter *iter)
 {
 	struct btrfs_dio_data *data = iter->private;
 
-	if (!data->ordered ||
+	if (btrfs_is_zoned(inode_to_fs_info(iter->inode)) ||
+	    !data->ordered ||
 	    !test_bit(BTRFS_ORDERED_REGULAR, &data->ordered->flags))
 		return 0;
 	data->shared_ordered = true;
@@ -986,6 +995,7 @@ static struct iomap_dio *btrfs_dio_write(struct kiocb *iocb, struct iov_iter *it
 
 		dio_flags |= IOMAP_DIO_BOUNCE;
 		if (is_sync_kiocb(iocb) &&
+		    !btrfs_is_zoned(inode_to_fs_info(inode)) &&
 		    !(iocb->ki_flags & (IOCB_ATOMIC | IOCB_DSYNC | IOCB_SYNC |
 					IOCB_HIPRI | IOCB_APPEND)) &&
 		    !(BTRFS_I(inode)->flags & BTRFS_INODE_NODATASUM) &&
