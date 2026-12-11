@@ -466,11 +466,9 @@ static bool btrfs_try_inline_read_endio(struct btrfs_bio *bbio)
 
 	if (bbio->csum_owner) {
 		struct btrfs_bio *owner = bbio->csum_owner;
-		int state;
+		int state = atomic_read_acquire(&owner->csum_state);
 
-		while ((state = atomic_read_acquire(&owner->csum_state)) == 0)
-			cond_resched();
-		if (unlikely(state < 0))
+		if (state <= 0)
 			return false;
 		csum_base = owner->csum ? owner->csum + bbio->csum_offset : NULL;
 	}
@@ -993,6 +991,7 @@ static int btrfs_submit_split_verified_read(struct btrfs_bio *bbio,
 			memcpy(split->csum, all_csum + csum_off, slice_csum);
 		}
 		split->saved_iter = split->bio.bi_iter;
+		split->bio.bi_opf |= REQ_NOMERGE;
 		btrfs_bio_counter_inc_blocked(fs_info);
 		btrfs_submit_bio(&split->bio, NULL, smap, mirror_num);
 		smap->physical += part_bytes;
@@ -1007,7 +1006,7 @@ static int btrfs_submit_split_verified_read(struct btrfs_bio *bbio,
 				  fs_info->csum_size;
 
 		if (rem_csum <= BTRFS_BIO_INLINE_CSUM_SIZE) {
-			memcpy(bbio->csum_inline, all_csum + csum_off, rem_csum);
+			memmove(bbio->csum_inline, all_csum + csum_off, rem_csum);
 			bbio->csum = bbio->csum_inline;
 			if (all_csum != bbio->csum_inline)
 				kvfree(all_csum);
@@ -1019,6 +1018,7 @@ static int btrfs_submit_split_verified_read(struct btrfs_bio *bbio,
 		}
 	}
 	bbio->saved_iter = bbio->bio.bi_iter;
+	bbio->bio.bi_opf |= REQ_NOMERGE;
 	btrfs_submit_bio(&bbio->bio, NULL, smap, mirror_num);
 	return 0;
 }
@@ -1082,9 +1082,6 @@ static bool btrfs_submit_chunk(struct btrfs_bio *bbio, int mirror_num)
 				goto fail;
 			return true;
 		}
-
-		if (part_bytes >= fs_info->sectorsize && map_length > part_bytes)
-			map_length = part_bytes;
 	}
 
 	if (map_length < length) {

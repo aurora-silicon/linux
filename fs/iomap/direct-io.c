@@ -403,6 +403,8 @@ static ssize_t iomap_dio_bio_iter_one(struct iomap_iter *iter,
 	 */
 	if (iov_iter_count(dio->submit.iter))
 		dio->iocb->ki_flags &= ~IOCB_HIPRI;
+	if (pipe_limit)
+		bio->bi_opf |= REQ_NOMERGE;
 	iomap_dio_submit_bio(iter, dio, bio, pos);
 	if (pipe_limit && iov_iter_count(dio->submit.iter)) {
 		blk_finish_plug(dio->submit.plug);
