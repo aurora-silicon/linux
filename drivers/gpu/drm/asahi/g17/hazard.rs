@@ -16,6 +16,8 @@ use super::job::Order;
 use kernel::prelude::kunit_tests;
 
 const MAX_SPANS: usize = 24;
+// Every attachment span of a render fits before any shared-object span.
+const _: () = assert!(crate::microseq::MAX_ATTACHMENTS <= MAX_SPANS);
 pub(crate) const WAIT_MS: u32 = 1000;
 /// Firmware barriers one render publication may add for same-VM overlaps,
 /// one per other pair.
@@ -30,7 +32,7 @@ struct Span {
     end: u64,
 }
 
-/// Up to sixteen attachment ranges and eight shared-object ranges.
+/// Attachment ranges, then shared-object ranges in the entries left over.
 pub(crate) struct Footprint {
     vm: u64,
     spans: [Span; MAX_SPANS],
@@ -40,6 +42,11 @@ pub(crate) struct Footprint {
     /// record a binding on OOM), so cross-VM overlap checks must stay
     /// conservative instead of silently dropping a dependency.
     shared_overflow: bool,
+    /// True if an attachment range did not fit, so same-VM overlap checks
+    /// must stay conservative. `Vm::render_footprint` records every
+    /// attachment range before any shared-object range, so this never
+    /// happens there.
+    vm_overflow: bool,
     /// The render writes whole attachments: its tile stores reach no pixel
     /// outside its own render area.
     whole: bool,
@@ -57,19 +64,25 @@ impl Footprint {
             count: 0,
             shared: false,
             shared_overflow: false,
+            vm_overflow: false,
             whole,
         }
     }
 
-    fn push(&mut self, key: u64, start: u64, end: u64) {
-        if start < end && self.count < MAX_SPANS {
-            self.spans[self.count] = Span { key, start, end };
-            self.count += 1;
-        }
-    }
-
     pub(crate) fn push_vm(&mut self, start: u64, end: u64) {
-        self.push(self.vm << 1, start, end);
+        if start >= end {
+            return;
+        }
+        if self.count < MAX_SPANS {
+            self.spans[self.count] = Span {
+                key: self.vm << 1,
+                start,
+                end,
+            };
+            self.count += 1;
+        } else {
+            self.vm_overflow = true;
+        }
     }
 
     /// An aligned GEM object address is an identity, never dereferenced here.
@@ -114,6 +127,9 @@ impl Footprint {
             return false;
         }
         if self.vm != other.vm && (self.shared_overflow || other.shared_overflow) {
+            return true;
+        }
+        if self.vm == other.vm && (self.vm_overflow || other.vm_overflow) {
             return true;
         }
         self.spans[..self.count].iter().any(|a| {
@@ -327,5 +343,65 @@ mod plan_tests {
         let mut same_vm = Footprint::new(1, false);
         same_vm.push_vm(0x90000, 0x91000);
         assert!(!a.overlaps(&same_vm));
+    }
+
+    #[test]
+    fn shared_spans_never_displace_attachment_spans() {
+        const ATTACHMENTS: u64 = crate::microseq::MAX_ATTACHMENTS as u64;
+        let mut a = Footprint::new(1, false);
+        for i in 0..ATTACHMENTS {
+            a.push_vm(0x100000 * (i + 1), 0x100000 * (i + 1) + 0x1000);
+        }
+        // A zero-size range takes no entry.
+        a.push_vm(0x5000, 0x5000);
+        for i in 0..MAX_SPANS {
+            a.push_object((i + 1) * 0x100, 0, 0x1000);
+        }
+        assert!(a.shared_overflow && !a.vm_overflow);
+
+        // The last attachment still orders a same-VM render on its range.
+        let last = 0x100000 * ATTACHMENTS;
+        let mut b = Footprint::new(1, false);
+        b.push_vm(last + 0xfff, last + 0x2000);
+        assert!(a.overlaps(&b) && b.overlaps(&a));
+        // One byte past it, the same-VM pair stays concurrent, even on an
+        // object `a` could not record.
+        let mut c = Footprint::new(1, false);
+        c.push_vm(last + 0x1000, last + 0x2000);
+        c.push_object(MAX_SPANS * 0x100, 0, 0x1000);
+        assert!(!a.overlaps(&c) && !c.overlaps(&a));
+        // Across VMs, the overflowed object still orders.
+        let mut d = Footprint::new(2, false);
+        d.push_vm(last, last + 0x1000);
+        d.push_object(MAX_SPANS * 0x100, 0, 0x1000);
+        assert!(a.overlaps(&d) && d.overlaps(&a));
+    }
+
+    #[test]
+    fn attachment_span_overflow_stays_conservative_same_vm() {
+        let mut a = Footprint::new(1, false);
+        for i in 0..MAX_SPANS as u64 {
+            a.push_vm(0x10000 * i, 0x10000 * i + 0x1000);
+        }
+        assert!(!a.vm_overflow);
+        a.push_vm(0x800000, 0x801000);
+        assert!(a.vm_overflow && !a.shared && !a.shared_overflow);
+
+        // Any same-VM render may touch the dropped range.
+        let mut b = Footprint::new(1, false);
+        b.push_vm(0x900000, 0x901000);
+        assert!(a.overlaps(&b) && b.overlaps(&a));
+        // Whole-attachment pairs still race as the application asked.
+        let mut whole_a = Footprint::new(1, true);
+        let mut whole_b = Footprint::new(1, true);
+        for i in 0..=MAX_SPANS as u64 {
+            whole_a.push_vm(0x10000 * i, 0x10000 * i + 0x1000);
+        }
+        whole_b.push_vm(0x900000, 0x901000);
+        assert!(!whole_a.overlaps(&whole_b));
+        // An attachment range never matches across VMs.
+        let mut other_vm = Footprint::new(2, false);
+        other_vm.push_vm(0x800000, 0x801000);
+        assert!(!a.overlaps(&other_vm) && !other_vm.overlaps(&a));
     }
 }
