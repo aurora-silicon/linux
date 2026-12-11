@@ -18,6 +18,7 @@ LTC_BASE_C = ROOT / "drivers/gpu/drm/nouveau/nvkm/subdev/ltc/base.c"
 LTC_GP100_C = ROOT / "drivers/gpu/drm/nouveau/nvkm/subdev/ltc/gp100.c"
 VMM_GP100_C = ROOT / "drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmmgp100.c"
 ICCSENSE_BASE_C = ROOT / "drivers/gpu/drm/nouveau/nvkm/subdev/iccsense/base.c"
+ACR_GP102_C = ROOT / "drivers/gpu/drm/nouveau/nvkm/subdev/acr/gp102.c"
 
 
 def extract_block(text: str, start_marker: str, end_marker: str) -> str:
@@ -37,6 +38,7 @@ def build_source(mutation: str | None) -> str:
     ltc_gp100_txt = LTC_GP100_C.read_text()
     vmm_gp100_txt = VMM_GP100_C.read_text()
     iccsense_txt = ICCSENSE_BASE_C.read_text()
+    acr_gp102_txt = ACR_GP102_C.read_text()
 
     pmu_h_defs = (
         extract_block(
@@ -93,6 +95,12 @@ def build_source(mutation: str | None) -> str:
             "static int\nnvkm_iccsense_init(",
             "static const struct nvkm_subdev_func\niccsense_func",
         )
+    )
+
+    acr_wpr_patch_fn = extract_block(
+        acr_gp102_txt,
+        "int\ngp102_acr_wpr_patch(",
+        "int\ngp102_acr_wpr_build_lsb(",
     )
 
     if mutation == "drop-sec2-v2-gate":
@@ -155,6 +163,11 @@ def build_source(mutation: str | None) -> str:
         new = ".pwm_source = 0,"
         assert old in pmu_rpc_fn, "mutation target missing"
         pmu_rpc_fn = pmu_rpc_fn.replace(old, new, 1)
+    elif mutation == "drop-wpr-patch-bounds":
+        old = "if ((u64)offset + sizeof(hdr) > wpr_size) {"
+        new = "if (0 && (u64)offset + sizeof(hdr) > wpr_size) {"
+        assert old in acr_wpr_patch_fn, "mutation target missing"
+        acr_wpr_patch_fn = acr_wpr_patch_fn.replace(old, new, 1)
     elif mutation is not None:
         raise ValueError(f"unknown mutation: {mutation}")
 
@@ -717,6 +730,119 @@ static int nvkm_pmu_power_mw(struct nvkm_pmu *pmu, u32 *mw) {
 
 """ + iccsense_pmu_fns + r"""
 
+struct wpr_header_v1 {
+#define WPR_HEADER_V1_FALCON_ID_INVALID 0xffffffffU
+	u32 falcon_id;
+	u32 lsb_offset;
+	u32 bootstrap_owner;
+	u32 lazy_bootstrap;
+	u32 bin_version;
+	u32 status;
+};
+
+struct lsb_header_tail {
+	u32 ucode_off;
+	u32 ucode_size;
+	u32 data_size;
+	u32 bl_code_size;
+	u32 bl_imem_off;
+	u32 bl_data_off;
+	u32 bl_data_size;
+	u32 app_code_off;
+	u32 app_code_size;
+	u32 app_data_off;
+	u32 app_data_size;
+	u32 flags;
+};
+
+struct lsf_signature_v1 {
+	u8 pad[164];
+};
+
+struct lsb_header_v1 {
+	struct lsf_signature_v1 signature;
+	struct lsb_header_tail tail;
+};
+
+struct nvkm_acr;
+struct nvkm_acr_lsf_func {
+	void (*bld_patch)(struct nvkm_acr *, u32, s64);
+};
+
+struct nvkm_acr_lsfw {
+	u32 id;
+	const struct nvkm_acr_lsf_func *func;
+	struct list_head head;
+};
+
+struct nvkm_acr {
+	struct nvkm_subdev subdev;
+	struct nvkm_memory *wpr;
+	struct list_head lsfw;
+};
+
+static inline void wpr_header_v1_dump(struct nvkm_subdev *s, const struct wpr_header_v1 *h) { (void)s; (void)h; }
+static inline void lsb_header_v1_dump(struct nvkm_subdev *s, struct lsb_header_v1 *l) { (void)s; (void)l; }
+
+""" + acr_wpr_patch_fn + r"""
+
+static int g_mock_bld_patch_cnt = 0;
+static u32 g_mock_bld_patch_off = 0;
+static s64 g_mock_bld_patch_adj = 0;
+
+static void mock_bld_patch(struct nvkm_acr *acr, u32 off, s64 adj)
+{
+	(void)acr;
+	g_mock_bld_patch_cnt++;
+	g_mock_bld_patch_off = off;
+	g_mock_bld_patch_adj = adj;
+}
+
+static void test_wpr_patch_bounds(void)
+{
+	struct nvkm_acr_lsf_func f = { .bld_patch = mock_bld_patch };
+	struct nvkm_acr_lsfw lsfw = { .id = 1, .func = &f };
+	struct nvkm_memory wpr = { .size = 0x400 };
+	struct nvkm_acr acr = { .wpr = &wpr };
+	struct wpr_header_v1 hdr = {};
+	struct lsb_header_v1 lsb = {};
+	u32 *words;
+
+	wpr.buf = calloc(1, wpr.size);
+	assert(wpr.buf);
+	INIT_LIST_HEAD(&acr.lsfw);
+	list_add_tail(&lsfw.head, &acr.lsfw);
+
+	/* 1. Valid WPR header + LSB patches cleanly */
+	hdr.falcon_id = 1;
+	hdr.lsb_offset = 0x100;
+	memcpy(wpr.buf, &hdr, sizeof(hdr));
+	hdr.falcon_id = WPR_HEADER_V1_FALCON_ID_INVALID;
+	memcpy(wpr.buf + sizeof(hdr), &hdr, sizeof(hdr));
+	lsb.tail.bl_data_off = 0x300;
+	memcpy(wpr.buf + 0x100, &lsb, sizeof(lsb));
+	g_mock_bld_patch_cnt = 0;
+	nvkm_kmap(&wpr);
+	assert(gp102_acr_wpr_patch(&acr, 0x1234) == 0);
+	assert(g_mock_bld_patch_cnt == 1 && g_mock_bld_patch_off == 0x300 && g_mock_bld_patch_adj == 0x1234);
+
+	/* 2. Locked/unreadable WPR returning 0xbad0ac65 with no terminator returns -EIO safely */
+	words = (u32 *)wpr.buf;
+	for (size_t i = 0; i < wpr.size / 4; i++)
+		words[i] = 0xbad0ac65U;
+	assert(gp102_acr_wpr_patch(&acr, 0) == -EIO);
+
+	/* 3. Out-of-bounds LSB offset returns -EIO safely */
+	memset(wpr.buf, 0, wpr.size);
+	hdr.falcon_id = 1;
+	hdr.lsb_offset = 0x3f0;
+	memcpy(wpr.buf, &hdr, sizeof(hdr));
+	assert(gp102_acr_wpr_patch(&acr, 0) == -EIO);
+	nvkm_done(&wpr);
+
+	free(wpr.buf);
+}
+
 static void test_pmu_iccsense_power(void)
 {
 	struct nvkm_pmu pmu = {};
@@ -1109,6 +1235,7 @@ int main(void)
 	test_pmu_fbq_rpc();
 	test_pmu_i2c_ina3221_power();
 	test_pmu_fan_rpcs();
+	test_wpr_patch_bounds();
 	test_ltc_cbc_and_vmm();
 	test_pmu_iccsense_power();
 	printf("PASS: nouveau GP10x PMU LS + FBQ RPC + LTC CBC + PMU power host tests\n");
@@ -1157,6 +1284,7 @@ def main() -> int:
         "default-nvpmuls-true",
         "drop-fan-unload-before-set",
         "wrong-fan-pwm-source",
+        "drop-wpr-patch-bounds",
     ]
 
     def run_in_dir(wd: pathlib.Path) -> int:

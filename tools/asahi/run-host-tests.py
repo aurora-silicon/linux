@@ -138,7 +138,8 @@ ASAHI_TESTS = {
                                    'drop-580-msgq-seq',
                                    'default-nvpmuls-true',
                                    'drop-fan-unload-before-set',
-                                   'wrong-fan-pwm-source'), out()),
+                                   'wrong-fan-pwm-source',
+                                   'drop-wpr-patch-bounds'), out()),
     'nouveau-gp10x-iccsense-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-fxp8-8',
                                    'drop-signed-shunt',

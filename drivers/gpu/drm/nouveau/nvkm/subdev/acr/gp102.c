@@ -36,9 +36,16 @@ gp102_acr_wpr_patch(struct nvkm_acr *acr, s64 adjust)
 	struct wpr_header_v1 hdr;
 	struct lsb_header_v1 lsb;
 	struct nvkm_acr_lsfw *lsfw;
+	u64 wpr_size = nvkm_memory_size(acr->wpr);
 	u32 offset = 0;
 
 	do {
+		if ((u64)offset + sizeof(hdr) > wpr_size) {
+			nvkm_error(&acr->subdev,
+				   "WPR header table out of bounds at 0x%x (size 0x%llx)\n",
+				   offset, wpr_size);
+			return -EIO;
+		}
 		nvkm_robj(acr->wpr, offset, &hdr, sizeof(hdr));
 		wpr_header_v1_dump(&acr->subdev, &hdr);
 
@@ -46,6 +53,12 @@ gp102_acr_wpr_patch(struct nvkm_acr *acr, s64 adjust)
 			if (lsfw->id != hdr.falcon_id)
 				continue;
 
+			if ((u64)hdr.lsb_offset + sizeof(lsb) > wpr_size) {
+				nvkm_error(&acr->subdev,
+					   "WPR LSB header out of bounds at 0x%x (size 0x%llx)\n",
+					   hdr.lsb_offset, wpr_size);
+				return -EIO;
+			}
 			nvkm_robj(acr->wpr, hdr.lsb_offset, &lsb, sizeof(lsb));
 			lsb_header_v1_dump(&acr->subdev, &lsb);
 
