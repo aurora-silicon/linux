@@ -172,6 +172,17 @@ pub(crate) fn sends_long_compute(job: &Job) -> bool {
     job.queue.compute_ewma_us.load(Ordering::Relaxed) >= sizes::LONG_COMPUTE_EMA_US
 }
 
+/// How long (nanoseconds) compute of `job` runs before it counts as long: twice what its queue's
+/// recent compute took, within [`sizes::LONG_COMPUTE_INFLIGHT_NS`] and
+/// [`sizes::LONG_COMPUTE_EMA_US`].
+fn long_compute_inflight_ns(job: &Job) -> u64 {
+    let recent_us = u64::from(job.queue.compute_ewma_us.load(Ordering::Relaxed));
+    (recent_us * 2000).clamp(
+        sizes::LONG_COMPUTE_INFLIGHT_NS,
+        u64::from(sizes::LONG_COMPUTE_EMA_US) * 1000,
+    )
+}
+
 /// Whether a compute command of `vm` that runs shader-context scratch (SCS) work (`scs`), or
 /// does not, must wait for compute flight `f` to retire before it is published.
 ///
@@ -771,6 +782,8 @@ pub(crate) struct Engine {
     /// Until then (`ktime_get_ns`), other ready work goes before long compute
     /// ([`sizes::LONG_COMPUTE_GAP_NS`]).
     pub(crate) long_compute_gap_ns: u64,
+    /// When each compute pipe last retired a command (`ktime_get_ns`).
+    pub(crate) compute_retired_ns: [u64; sizes::COMPUTE_PIPES],
     /// Progress tracking of the oldest flights of compute pipes `0..COMPUTE_PIPES` and of each
     /// render pair (`COMPUTE_PIPES + pair`; stages `COMPUTE_PIPES + 2 * pair + {0, 1}`).
     pub(crate) progress_flight: [u64; sizes::COMPUTE_PIPES + sizes::RENDER_PAIRS],
@@ -826,6 +839,7 @@ impl Engine {
             held_wait: false,
             coalesce_deadline_ns: 0,
             long_compute_gap_ns: 0,
+            compute_retired_ns: [0; sizes::COMPUTE_PIPES],
             progress_flight: [0; sizes::COMPUTE_PIPES + sizes::RENDER_PAIRS],
             progress: [None; sizes::COMPUTE_PIPES + 2 * sizes::RENDER_PAIRS],
             stats: KBox::zeroed(GFP_KERNEL)?,
@@ -1596,7 +1610,7 @@ impl Firmware {
     /// the GPU loses the device beside a long dispatch
     /// ([`super::hw::Config::render_beside_long_compute`]), a render stays apart from compute
     /// whose queue sends long dispatches, and starts beside no compute that has run for
-    /// [`sizes::LONG_COMPUTE_INFLIGHT_NS`].
+    /// [`long_compute_inflight_ns`].
     fn render_compute_conflict(&self, f: &Flight, job: &Arc<Job>) -> bool {
         if !Arc::ptr_eq(&f.job.vm, &job.vm) {
             return true;
@@ -1607,8 +1621,11 @@ impl Firmware {
         if f.computes == 0 {
             return sends_long_compute(job);
         }
+        // It runs once published and its pipe has retired the command before it.
+        let pipe = (f.compute_pipe as usize).min(sizes::COMPUTE_PIPES - 1);
+        let started_ns = f.published_ns.max(self.engine.compute_retired_ns[pipe]);
         sends_long_compute(&f.job)
-            || now_ns().saturating_sub(f.published_ns) >= sizes::LONG_COMPUTE_INFLIGHT_NS
+            || now_ns().saturating_sub(started_ns) >= long_compute_inflight_ns(&f.job)
     }
 
     /// Whether `job` requires `self.engine.flights` to drain to empty before it can

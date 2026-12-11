@@ -1709,7 +1709,8 @@ pub(crate) mod sizes {
     /// this (microseconds) or more sends long compute. On the J615, 25 ms dispatches run clean
     /// beside renders and 100 ms ones do not. One dispatch that long takes any queue over it.
     pub(crate) const LONG_COMPUTE_EMA_US: u32 = 50_000;
-    /// The same for a dispatch in flight this long (nanoseconds), on any queue.
+    /// The same for a dispatch that has run this long (nanoseconds), on any queue whose recent
+    /// ones took less than half of it.
     pub(crate) const LONG_COMPUTE_INFLIGHT_NS: u64 = 10_000_000;
     /// After long compute retires there, other ready work goes before the next one for this long.
     pub(crate) const LONG_COMPUTE_GAP_NS: u64 = 50_000_000;
