@@ -107,6 +107,8 @@ def generated():
     for check in ('sleep-dt-check', 'sleep-adt-check'):
         for header, name, *_ in module(check).BINDINGS:
             syms.add((f'drivers/soc/apple/{header}', name))
+    for header, name, *_ in module('sleep-adt-check').ADT_WORDS:
+        syms.add((f'drivers/soc/apple/{header}', name))
     for check in ('sleep-dt-check', 'sleep-adt-check'):
         for header, name in module(check).named(ROOT)[1]:
             syms.add((f'drivers/soc/apple/{header}', name))
@@ -239,7 +241,8 @@ RULES = [
      'PLANNED', f'{OWNER}: bind in sleep-adt-check.py (add the SoC\'s boards to sleep-adt.json) or sleep-dt-check.py',
      'ipsw'),
     ('Sleep: named PMGR power-state words', 'linux', r'drivers/soc/apple/sleep-t\d+\w*\.h$',
-     r'^#define (T\d+_(?:PS[A-Z]?|AON)_[A-Z0-9_]+)[ \t]+0x[0-9a-fA-F]+[ \t]*$',
+     # not the values written to a word (sleep-dt-check.py VALUES)
+     r'^#define (?!T8122_PS_AUTO_IDLE\b|T6030_PS_GPU_AFR_(?:ON|AUTO)\b)(T\d+_(?:PS[A-Z]?|AON)_[A-Z0-9_]+)[ \t]+0x[0-9a-fA-F]+[ \t]*$',
      'PLANNED', f'{OWNER}: bind in sleep-dt-check.py NAMED (DT label ps_<name>), or in sleep-adt-check.py NAMED '
      '(restore-image ADT /arm-io/pmgr devices by name) where the DT has no node', 'ipsw'),
     ('Sleep / PMGR restore values', 'linux', r'drivers/soc/apple/sleep-t\d+\w*\.h$',
