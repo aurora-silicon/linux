@@ -281,6 +281,7 @@ impl gpu::Gpu for G18DrmGpu {
         params.features |= compute_resources_feature(self.config.admit_compute);
         params.features |= sample_locations_feature(self.config.admit_msaa4);
         params.features |= layered_msaa_48b_feature(self.config.admit_msaa4);
+        params.features |= uapi::DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE as u64;
         params.features |= uapi::DRM_ASAHI_FEATURE_G18_NATIVE_TILE_SAMPLES as u64;
         params.features |= uapi::DRM_ASAHI_FEATURE_ASYNC_SUBMIT as u64;
         Ok(())
