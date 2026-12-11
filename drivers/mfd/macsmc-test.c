@@ -952,6 +952,59 @@ static void macsmc_sleep_pmvc_refused_test(struct kunit *test)
 	pm_suspend_clear_flags();
 	apple_smc_pm_post_suspend(&ctx->smc);
 	KUNIT_EXPECT_EQ(test, ctx->calls, 0U);
+
+	/* 4. Transport error on first restore keeps pending state for later cleanup hook. */
+	ctx->smc.sleep_pmvc_written = true;
+	ctx->calls = 0;
+	ctx->last_write_key = 0;
+	ctx->last_write_size = 0;
+	ctx->record = 0;
+	ctx->result = -ETIMEDOUT;
+	pm_suspend_clear_flags();
+
+	apple_smc_sleep_wake(&ctx->smc, false);
+	KUNIT_EXPECT_TRUE(test, ctx->smc.sleep_pmvc_written);
+	KUNIT_EXPECT_EQ(test, ctx->last_write_key, SMC_KEY_PMVC);
+	KUNIT_EXPECT_EQ(test, get_unaligned((u32 *)ctx->shmem), SMC_PMVC_AWAKE);
+
+	ctx->calls = 0;
+	ctx->last_write_key = 0;
+	ctx->last_write_size = 0;
+	ctx->result = 0;
+	apple_smc_complete(dev);
+	KUNIT_EXPECT_FALSE(test, ctx->smc.sleep_pmvc_written);
+	KUNIT_EXPECT_EQ(test, ctx->calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->last_write_key, SMC_KEY_PMVC);
+	KUNIT_EXPECT_EQ(test, ctx->last_write_size, sizeof(u32));
+	KUNIT_EXPECT_EQ(test, get_unaligned((u32 *)ctx->shmem), SMC_PMVC_AWAKE);
+
+	ctx->calls = 0;
+	apple_smc_pm_post_suspend(&ctx->smc);
+	KUNIT_EXPECT_EQ(test, ctx->calls, 0U);
+
+	/* 5. Transport error in .complete() retries cleanly in PM_POST_SUSPEND. */
+	ctx->smc.sleep_pmvc_written = true;
+	ctx->calls = 0;
+	ctx->last_write_key = 0;
+	ctx->last_write_size = 0;
+	ctx->result = -ETIMEDOUT;
+	pm_suspend_clear_flags();
+
+	apple_smc_complete(dev);
+	KUNIT_EXPECT_TRUE(test, ctx->smc.sleep_pmvc_written);
+	KUNIT_EXPECT_EQ(test, ctx->calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->last_write_key, SMC_KEY_PMVC);
+
+	ctx->calls = 0;
+	ctx->last_write_key = 0;
+	ctx->last_write_size = 0;
+	ctx->result = 0;
+	apple_smc_pm_post_suspend(&ctx->smc);
+	KUNIT_EXPECT_FALSE(test, ctx->smc.sleep_pmvc_written);
+	KUNIT_EXPECT_EQ(test, ctx->calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->last_write_key, SMC_KEY_PMVC);
+	KUNIT_EXPECT_EQ(test, ctx->last_write_size, sizeof(u32));
+	KUNIT_EXPECT_EQ(test, get_unaligned((u32 *)ctx->shmem), SMC_PMVC_AWAKE);
 }
 
 static struct kunit_case macsmc_parser_cases[] = {

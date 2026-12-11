@@ -1229,13 +1229,17 @@ static void apple_smc_sleep_pmvc_restore(struct apple_smc *smc)
 
 	if (!smc->sleep_pmvc_written)
 		return;
-	smc->sleep_pmvc_written = false;
-	if (pm_resume_via_firmware())
+	if (pm_resume_via_firmware()) {
+		smc->sleep_pmvc_written = false;
 		return;
+	}
 	ret = apple_smc_write_u32(smc, SMC_KEY_PMVC, SMC_PMVC_AWAKE);
-	if (ret)
+	if (ret) {
 		dev_err(smc->dev, "Failed to restore pmVC = %#x: %d\n",
 			SMC_PMVC_AWAKE, ret);
+		return;
+	}
+	smc->sleep_pmvc_written = false;
 }
 
 /* WKTP and refused-sleep pmVC back to 0 after a full wake or a refused sleep. */
@@ -1607,10 +1611,10 @@ static void apple_smc_sleep_wake(struct apple_smc *smc, bool woken)
 	apple_smc_dark_wake(smc);
 	if (smc->sleep_policy)
 		return;
-	/* Clear sleep_pmvc_written on a real wake (including dark wake) or restore on refusal. */
-	apple_smc_sleep_pmvc_restore(smc);
-	/* A dark wake sleeps again, and its commit writes the key anyway. */
-	if (!pm_dark_wake())
+	/* A dark wake sleeps again (WKTP stays armed), so only clear/restore pmVC state there. */
+	if (pm_dark_wake())
+		apple_smc_sleep_pmvc_restore(smc);
+	else
 		apple_smc_wake_full(smc);
 	/* A dark wake isn't one: with wakeup_count in use, it would abort the sleep after it. */
 	if (smc->wake_record && !pm_dark_wake())
