@@ -516,10 +516,50 @@ pub(crate) const fn render_depth(is_m5: bool, pairs: usize) -> usize {
     }
 }
 
-/// Whether render `cmd` has a barrier on every earlier render of its queue, which covers any
-/// overlap with them (stock `Order::contains` of its prefix, g17/hazard.rs:185).
-fn render_covered(cmd: &ring::DecodedCmd) -> bool {
-    cmd.render.ta_prior_render != 0 || cmd.render.frag_prior_render != 0
+/// The earlier renders of its queue a render's barriers name: the union of its tiling and
+/// fragment priors (`ta_prior_render`, `frag_prior_render`), as M5 orders its tiling kick behind
+/// both (`DEP_TILING_BARRIER`), so that it never waits for fewer renders than either names. Where
+/// the queue does not look an exact prefix up (`exact` false: tiers other than M5, or a render
+/// whose overlaps with later renders the queue cannot tell), a prefix names every earlier render,
+/// as 1 does. A value the decoder would refuse is taken as 1.
+pub(crate) fn render_prior(ta: u64, frag: u64, exact: bool) -> ring::PriorRender {
+    let of = |v| ring::PriorRender::of(v).unwrap_or(ring::PriorRender::All);
+    match of(ta).union(of(frag)) {
+        ring::PriorRender::Prefix(_) if !exact => ring::PriorRender::All,
+        p => p,
+    }
+}
+
+/// An immediately preceding prefix covers the entire backlog. Skip the footprint
+/// walk and the history lookup in that common case, at both placement and publish.
+pub(crate) fn cross_pair_prior(cmd: &ring::DecodedCmd, exact: bool) -> ring::PriorRender {
+    let r = &cmd.render;
+    match render_prior(r.ta_prior_render, r.frag_prior_render, exact) {
+        ring::PriorRender::Prefix(n) if n >= cmd.render_ord.saturating_sub(1) => {
+            ring::PriorRender::All
+        }
+        p => p,
+    }
+}
+
+/// The renders in flight a render with barriers `prior` (`render_prior`) is still ordered against
+/// by its footprint: those with a queue ordinal past the returned one. Its barriers cover any
+/// overlap with the renders they name (stock `Order::contains` of its prefix,
+/// g17/hazard.rs:185): every earlier render for 1 (`None`), renders 1 to n for a prefix, none for
+/// 0, whose renders all have an ordinal past 0.
+pub(crate) fn overlap_after(prior: ring::PriorRender) -> Option<u64> {
+    match prior {
+        ring::PriorRender::None => Some(0),
+        ring::PriorRender::All => None,
+        ring::PriorRender::Prefix(n) => Some(n),
+    }
+}
+
+/// Whether a render in flight with queue ordinal `ord` is past `after` (`overlap_after`), so that
+/// a later render's barriers do not cover it and their footprints still order them
+/// (`render_overlap`). An unnumbered render (ordinal 0) is never taken as covered.
+pub(crate) fn uncovered(ord: u64, after: u64) -> bool {
+    ord > after || ord == 0
 }
 
 /// Renders a busy pair of a queue running sustained heavy renders holds before its next render goes
@@ -622,11 +662,13 @@ impl Footprint {
 
 /// A render in flight on a pair of a queue of two, which later renders are ordered against by
 /// their footprints (stock `InFlight`, g17/queue/admission.rs:42-60): its stamp on its pair's
-/// slot, its place among the queue's renders, its fragment kick and its footprint.
+/// slot, its place among the queue's renders, its queue ordinal (`ring::number_cmd`), its fragment
+/// kick and its footprint.
 #[derive(Clone, Copy)]
 struct LiveRender {
     stamp: u64,
     seq: u64,
+    ord: u64,
     fs_kick: (u32, u64),
     footprint: Footprint,
 }
@@ -6030,9 +6072,14 @@ pub(crate) fn surviving_kick(last: Option<(u32, u64)>, kept: Option<u64>) -> Opt
     last.zip(kept).map(|((qid, _), ts)| (qid, ts))
 }
 
-/// Renders `FsHist` keeps per render pair: more than a pair has in flight (`render_depth`), so
-/// that a prefix's newest render still running is always among them.
+/// Renders `FsHist` keeps per render pair: at least as many as a pair has in flight
+/// (`render_depth`), so that every unretired render on a pair is among them.
 pub(crate) const FS_HIST: usize = 64;
+const _: () = assert!(
+    render_depth(true, 1) <= FS_HIST
+        && render_depth(true, 2) <= FS_HIST
+        && render_depth(false, 1) <= FS_HIST
+);
 
 /// One render a pair published (`FsHist`): its queue ordinal, the FS QID and kick timestamp later
 /// kicks wait for in firmware, its stamp on the pair's slot, and the GPU reset generation it was
@@ -6119,12 +6166,22 @@ impl FsHist {
     /// - a render of the prefix published in another reset generation, whose stamp and kick a
     ///   recovery may have changed, an unnumbered one, or no history at all: `Fallback`.
     pub(crate) fn pick(&self, pair: usize, n: u64, retired: u64, rgen: u64) -> FsPick {
+        match self.lookup(pair, n, retired, rgen) {
+            FsLookup::Wait(e) => FsPick::Wait(e.fs_qid, e.kick_ts),
+            FsLookup::Skip => FsPick::Skip,
+            FsLookup::Fallback => FsPick::Fallback,
+        }
+    }
+
+    /// `pick`, with the render waited for whole (`FsLookup::Wait`): its ordinal tells it from a
+    /// later render of the pair (`exact_tiling_wait`).
+    pub(crate) fn lookup(&self, pair: usize, n: u64, retired: u64, rgen: u64) -> FsLookup {
         let (Some(ring), Some(&pushed)) = (self.ring(pair), self.pushed.get(pair)) else {
-            return FsPick::Fallback;
+            return FsLookup::Fallback;
         };
         if pushed == 0 {
             /* A pair with renders in flight has published one since it was cleared. */
-            return FsPick::Fallback;
+            return FsLookup::Fallback;
         }
         let kept = pushed.min(FS_HIST as u64);
         let mut best: Option<&FsHistEntry> = None;
@@ -6132,27 +6189,76 @@ impl FsHist {
          * one wins. */
         for k in (pushed - kept)..pushed {
             let Some(e) = ring.get((k % FS_HIST as u64) as usize) else {
-                return FsPick::Fallback;
+                return FsLookup::Fallback;
             };
             if e.ord == 0 {
-                return FsPick::Fallback;
+                return FsLookup::Fallback;
             }
             if e.ord > n {
                 continue;
             }
             if e.rgen != rgen {
-                return FsPick::Fallback;
+                return FsLookup::Fallback;
             }
             if best.is_none_or(|b| e.ord >= b.ord) {
                 best = Some(e);
             }
         }
         match best {
-            Some(b) if b.stamp > retired => FsPick::Wait(b.fs_qid, b.kick_ts),
-            Some(_) => FsPick::Skip,
-            None if pushed > kept => FsPick::Fallback,
-            None => FsPick::Skip,
+            Some(b) if b.stamp > retired => FsLookup::Wait(*b),
+            Some(_) => FsLookup::Skip,
+            None if pushed > kept => match ring.get(((pushed - kept) % FS_HIST as u64) as usize) {
+                /* Every kept render on the pair is past the prefix. A pair's renders retire in
+                 * stamp order, so once its oldest kept render retired (in this reset generation),
+                 * every overwritten render before it retired too. */
+                Some(o) if o.rgen == rgen && o.ord != 0 && o.stamp <= retired => FsLookup::Skip,
+                _ => FsLookup::Fallback,
+            },
+            None => FsLookup::Skip,
         }
+    }
+}
+
+/// `FsPick` with the render waited for whole (`FsHist::lookup`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum FsLookup {
+    /// The prefix's newest render on the pair, still running.
+    Wait(FsHistEntry),
+    /// Every render of the prefix on the pair has retired, or none ran there.
+    Skip,
+    /// The history cannot tell: the pair's newest render.
+    Fallback,
+}
+
+/// On M5, what the tiling kick of a render with an exact render prefix waits for on one render
+/// pair, as a fragment kick it waits for with class 2 (`DEP_TILING_BARRIER`): the M5 render rule
+/// applies to the other pair. The consumer's own pair always keeps its previous wait.
+/// - `look` is the prefix on the pair (`FsHist::lookup`): its newest render still running, whose
+///   fragment kick covers the prefix's older renders there, the pair's fragment ring ending its
+///   renders in order (`Wait`); nothing (`Skip`); or, where the history cannot tell, `newest`,
+///   the pair's newest render, as 1 waits for, which covers every render of the pair, overlaps
+///   included (`Fallback`).
+/// - `overlap` is the newest render in flight on the pair past the prefix whose footprint the
+///   render overlaps (`render_overlap`), as its queue ordinal and fragment kick: the prefix does
+///   not cover it, and it is waited for too. Of it and the prefix's render, both on one pair,
+///   the later one, by ordinal, covers the other; an unnumbered one (ordinal 0) is not placed,
+///   and `newest` is waited for.
+pub(crate) fn exact_tiling_wait(
+    look: FsLookup,
+    newest: Option<(u32, u64)>,
+    overlap: Option<(u64, (u32, u64))>,
+) -> Option<(u32, u64)> {
+    if overlap.is_some_and(|(ord, _)| ord == 0) {
+        return newest;
+    }
+    let prefix = match look {
+        FsLookup::Fallback => return newest,
+        FsLookup::Skip => None,
+        FsLookup::Wait(e) => Some((e.ord, (e.fs_qid, e.kick_ts))),
+    };
+    match (prefix, overlap) {
+        (Some(p), Some(o)) => Some(if o.0 > p.0 { o.1 } else { p.1 }),
+        (p, o) => p.or(o).map(|(_, kick)| kick),
     }
 }
 
@@ -8008,12 +8114,14 @@ impl Queue {
                             )?);
                         }
                         if self.spec.render_pairs() > 1 {
-                            let join = if render_covered(cmd) {
-                                None
-                            } else {
-                                Footprint::of(cmd).and_then(|f| self.render_overlap(&g, &f, None))
-                            }
-                            .map(|(pair, _)| pair);
+                            /* The renders in flight its barriers do not cover: past its exact
+                             * prefix, all of them without a barrier (`overlap_after`). */
+                            let footprint = Footprint::of(cmd).filter(|_| g.render_live.is_some());
+                            let prior = cross_pair_prior(cmd, footprint.is_some());
+                            let join = overlap_after(prior)
+                                .zip(footprint.as_ref())
+                                .and_then(|(after, f)| self.render_overlap(&g, f, None, after))
+                                .map(|(pair, _, _)| pair);
                             let Some(pair) =
                                 self.pick_render_pair(&mut g, join, ring_prod.is_some())
                             else {
@@ -9866,20 +9974,53 @@ impl Queue {
                         /* The newest FS kick of the queue's other render pair, while it has
                          * renders in flight. */
                         let other_pair = 1 - rend_pair;
-                        let other_fs_kick = if self.render_busy(&g, other_pair) {
+                        let other_busy = self.render_busy(&g, other_pair);
+                        let newest_other = if other_busy {
                             g.last_fs_kick[other_pair]
                         } else {
                             None
                         };
-                        /* Without such a barrier, the newest render in flight on the other pair
-                         * whose footprint this one overlaps (stock `publication_barriers`,
-                         * g17/queue/admission.rs:2119-2194). */
+                        /* The renders its barriers name (`render_prior`). On M5 an exact prefix
+                         * is looked up only where the queue can tell the render's overlaps with
+                         * the renders in flight past it, from its footprint; elsewhere it names
+                         * every earlier render, as 1. */
                         let footprint = Footprint::of(cmd).filter(|_| g.render_live.is_some());
-                        let hazard_fs_kick = match footprint.as_ref() {
-                            Some(f) if !render_covered(cmd) => self
-                                .render_overlap(&g, f, Some(other_pair))
-                                .map(|(_, fs_kick)| fs_kick),
+                        let prior = cross_pair_prior(
+                            cmd,
+                            self.spec.render_pairs() > 1 && footprint.is_some(),
+                        );
+                        let exact = match prior {
+                            ring::PriorRender::Prefix(n) => Some(n),
                             _ => None,
+                        };
+                        /* The other pair: with an exact prefix, the newest render of the prefix
+                         * there and any later overlapping one (`exact_tiling_wait`). Without a
+                         * barrier, the newest render in flight there whose footprint this one
+                         * overlaps (stock `publication_barriers`,
+                         * g17/queue/admission.rs:2119-2194); with 1, its newest. */
+                        let (other_fs_kick, hazard_fs_kick) = match exact {
+                            Some(_) if !other_busy => (None, None),
+                            Some(n) => {
+                                let retired = if other_pair == 0 {
+                                    self.render_stamp_slot.retired_lockless()
+                                } else {
+                                    g.render_sibling.as_ref().map_or(0, |s| s.slot.retired_lockless())
+                                };
+                                let look = g.fs_hist.lookup(other_pair, n, retired, prep_rgen);
+                                let overlap = footprint.as_ref()
+                                    .and_then(|f| self.render_overlap(&g, f, Some(other_pair), n))
+                                    .map(|(_, fs_kick, ord)| (ord, fs_kick));
+                                (exact_tiling_wait(look, newest_other, overlap), None)
+                            }
+                            None => (
+                                newest_other,
+                                overlap_after(prior)
+                                    .zip(footprint.as_ref())
+                                    .and_then(|(after, f)| {
+                                        self.render_overlap(&g, f, Some(other_pair), after)
+                                    })
+                                    .map(|(_, fs_kick, _)| fs_kick),
+                            ),
                         };
                         let sr: &mut SksmRenderGraph = g.render_graph(rend_pair)?;
                         let wn_turn = match (wn.take(), wn_share.take()) {
@@ -10297,13 +10438,17 @@ impl Queue {
                         let mut ta_deps_len = 0usize;
                         let prior_render = cmd.render.ta_prior_render != 0
                             || (is_m5 && cmd.render.frag_prior_render != 0);
+                        /* Exact render prefixes only narrow the other pair's wait.
+                         * Keep this pair's class-2 TA wait on its newest fragment. */
                         if ordinal > 0 && prior_render {
                             ta_deps[ta_deps_len] = (sr.fs_qid, prev_ts, 2u64);
                             ta_deps_len += 1;
                         }
                         /* A barrier on earlier renders covers those on the queue's other pair
                          * too: their newest still in flight (stock `render_prefix`,
-                         * g17/runtime/render/dependencies.rs:9-50), waited for the same way. */
+                         * g17/runtime/render/dependencies.rs:9-50), or for an exact prefix the
+                         * newest of the prefix there and any later overlapping render, waited
+                         * for the same way. */
                         if let (true, Some((oqid, ots))) = (prior_render, other_fs_kick) {
                             ta_deps[ta_deps_len] = (oqid, ots, 2u64);
                             ta_deps_len += 1;
@@ -10687,6 +10832,7 @@ impl Queue {
                                 footprint.map(|footprint| LiveRender {
                                     stamp: stamp_val,
                                     seq,
+                                    ord: cmd.render_ord,
                                     fs_kick: (fs_qid_rec, kick_ts),
                                     footprint,
                                 });
@@ -11592,14 +11738,16 @@ impl Queue {
         pending
     }
 
-    /// The newest render in flight of `g` that `footprint` overlaps, on `pair` or on either pair
-    /// (`None`), as its pair and fragment kick (`render_join`).
+    /// The newest render in flight of `g` with a queue ordinal past `after` (`overlap_after`)
+    /// that `footprint` overlaps, on `pair` or on either pair (`None`), as its pair, fragment
+    /// kick and ordinal (`render_join`).
     fn render_overlap(
         &self,
         g: &QueueInner,
         footprint: &Footprint,
         pair: Option<usize>,
-    ) -> Option<(usize, (u32, u64))> {
+        after: u64,
+    ) -> Option<(usize, (u32, u64), u64)> {
         let live = g.render_live.as_ref()?;
         let per_pair = live.len() / RENDER_PAIRS_MAX;
         let retired = [
@@ -11611,7 +11759,11 @@ impl Queue {
         let entries = live.iter().enumerate().filter_map(|(i, e)| {
             let p = i / per_pair;
             e.as_ref()
-                .filter(|e| pair.is_none_or(|want| want == p) && e.stamp > retired[p])
+                .filter(|e| {
+                    pair.is_none_or(|want| want == p)
+                        && e.stamp > retired[p]
+                        && uncovered(e.ord, after)
+                })
                 .map(|e| (p, e))
         });
         let join = render_join(
@@ -11621,7 +11773,7 @@ impl Queue {
         entries
             .filter(|(p, e)| *p == join && footprint.overlaps(&e.footprint))
             .max_by_key(|(_, e)| e.seq)
-            .map(|(p, e)| (p, e.fs_kick))
+            .map(|(p, e)| (p, e.fs_kick, e.ord))
     }
 
     /// Whether render pair `pair` of `g` has renders in flight.

@@ -246,7 +246,8 @@ impl DecodedCmd {
 }
 
 /// `DRM_AURORA_PRIOR_ORDINAL`: a compute packet's `prior_render` with this bit names an exact
-/// render prefix of its queue (`DRM_AURORA_FEAT_EXACT_RENDER_PREFIX`).
+/// render prefix of its queue (`DRM_AURORA_FEAT_EXACT_RENDER_PREFIX`). A render packet can also name
+/// such a prefix with DRM_AURORA_FEAT_EXACT_RENDER_PRIOR.
 pub(crate) const PRIOR_ORDINAL: u64 = 1 << 63;
 
 /// What a compute packet's `prior_render` waits for.
@@ -273,16 +274,31 @@ impl PriorRender {
             _ => None,
         }
     }
+
+    /// The renders `self` or `other` names: every earlier render if either does, else the longer
+    /// prefix. Prefixes of one queue are nested, so their union is the longer one.
+    pub(crate) fn union(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::All, _) | (_, Self::All) => Self::All,
+            (Self::None, p) | (p, Self::None) => p,
+            (Self::Prefix(a), Self::Prefix(b)) => Self::Prefix(a.max(b)),
+        }
+    }
 }
 
 /// Number `cmd`, the queue's next non-NOP packet in ring order, against `ord`, the ordinal of the
-/// queue's last render before it: a render takes the next ordinal, and a compute packet's exact
+/// queue's last render before it: a render takes the next ordinal, and each packet's exact
 /// render prefix must end at most at `ord`, else it is refused (EINVAL). `ord` moves only with a
 /// render, and only once the packet is taken. Decoding a packet again from the same ring offset
 /// with the same `ord` numbers it the same: the ordinals follow ring positions alone.
 pub(crate) fn number_cmd(cmd: &mut DecodedCmd, ord: &mut u64) -> Result {
     match u32::from(cmd.pkt_type) {
         uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER => {
+            for prior in [cmd.render.ta_prior_render, cmd.render.frag_prior_render] {
+                if matches!(PriorRender::of(prior), Some(PriorRender::Prefix(n)) if n > *ord) {
+                    return Err(EINVAL);
+                }
+            }
             let next = ord
                 .checked_add(1)
                 .filter(|n| n & PRIOR_ORDINAL == 0)
@@ -487,14 +503,10 @@ pub(crate) fn decode_packet(
                 || r.layers > MAX_FB_LAYERS
                 || (r.render_flags & !limits.render_flags) != 0
                 || r.sampler_count > MAX_SAMPLER_COUNT
-                || [
-                    r.ta_prior_render,
-                    r.ta_prior_compute,
-                    r.frag_prior_render,
-                    r.frag_prior_compute,
-                ]
-                .iter()
-                .any(|&p| p > 1)
+                || PriorRender::of(r.ta_prior_render).is_none()
+                || PriorRender::of(r.frag_prior_render).is_none()
+                || r.ta_prior_compute > 1
+                || r.frag_prior_compute > 1
                 || r.pad_sampler != 0
                 || r.bg.pad != 0
                 || r.eot.pad != 0

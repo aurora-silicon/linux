@@ -354,6 +354,12 @@ impl AuroraFile {
          * for every earlier render, as for `prior_render` 1. */
         args.feat_compat |=
             u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_EXACT_RENDER_PREFIX);
+        /* Only a queue with two render pairs can skip a later dependency.
+         * Tiling still waits for the latest fragment on its own pair. */
+        if reg.spec.render_pairs() > 1 {
+            args.feat_compat |=
+                u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_EXACT_RENDER_PRIOR);
+        }
         Ok(0)
     }
 

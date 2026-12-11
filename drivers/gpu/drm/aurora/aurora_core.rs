@@ -2640,8 +2640,19 @@ mod tests {
         for lim in [&m5, &g17p, &classic] {
             assert!(decode(&good, lim).is_ok());
         }
-        /* The prior_* fields are booleans; any other value is refused, as stock refuses a
-         * barrier it cannot honour (g17/command.rs:443-449). */
+        /* Both stages take render prefixes. The decoder checks the
+         * encoding and number_cmd checks the referenced queue ordinals. */
+        let p = ring::PRIOR_ORDINAL;
+        for lim in [&m5, &g17p, &classic] {
+            for (ta, frag) in [(p | 1, 0), (0, p | 7), (p | 3, p | 9), (1, p | (u64::MAX >> 1))] {
+                let r = uapi::drm_aurora_pkt_render {
+                    ta_prior_render: ta,
+                    frag_prior_render: frag,
+                    ..good
+                };
+                assert!(decode(&r, lim).is_ok());
+            }
+        }
         let prior = uapi::drm_aurora_pkt_render {
             ta_prior_render: 1,
             ta_prior_compute: 1,
@@ -2660,7 +2671,15 @@ mod tests {
                 ..good
             },
             uapi::drm_aurora_pkt_render {
-                frag_prior_render: u64::MAX,
+                frag_prior_render: 1 << 62,
+                ..good
+            },
+            uapi::drm_aurora_pkt_render {
+                ta_prior_render: p,
+                ..good
+            },
+            uapi::drm_aurora_pkt_render {
+                frag_prior_render: p,
                 ..good
             },
             uapi::drm_aurora_pkt_render {
@@ -11022,12 +11041,20 @@ mod tests {
     fn test_exact_prefix_falls_back() {
         let mut h = ok!(queue::FsHist::new());
         let n_hist = queue::FS_HIST as u64;
-        /* Pair 0 published renders 1..=FS_HIST+2: 1 and 2 were overwritten. */
+        /* Pair 0 published renders 1..=FS_HIST+2: 1 and 2 were overwritten; oldest kept is 3. */
         for ord in 1..=n_hist + 2 {
             h.push(0, fs_entry(ord, 11, ord, 9));
         }
+        /* Oldest kept (stamp 3) is still in flight -> cannot tell whether 1..2 retired. */
         assert_eq!(h.pick(0, 1, 0, 9), queue::FsPick::Fallback);
         assert_eq!(h.pick(0, 2, 0, 9), queue::FsPick::Fallback);
+        assert_eq!(h.pick(0, 2, 2, 9), queue::FsPick::Fallback);
+        /* Once oldest kept (stamp 3) retired in the same reset generation, 1..2 retired too. */
+        assert_eq!(h.pick(0, 1, 3, 9), queue::FsPick::Skip);
+        assert_eq!(h.pick(0, 2, 3, 9), queue::FsPick::Skip);
+        assert_eq!(h.pick(0, 2, 60, 9), queue::FsPick::Skip);
+        /* Different reset generation on oldest kept stays conservative. */
+        assert_eq!(h.pick(0, 2, 60, 10), queue::FsPick::Fallback);
         /* Render 3 is kept: the overwritten ones are older on the same pair and covered. */
         assert_eq!(h.pick(0, 3, 0, 9), queue::FsPick::Wait(11, 1003));
         assert_eq!(h.pick(0, 3, 3, 9), queue::FsPick::Skip);
@@ -11111,6 +11138,293 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A render packet with its tiling and fragment render priors, for `ring::number_cmd`.
+    fn exact_render(ta: u64, frag: u64) -> ring::DecodedCmd {
+        let mut cmd = exact_cmd(true, 0);
+        cmd.render.ta_prior_render = ta;
+        cmd.render.frag_prior_render = frag;
+        cmd
+    }
+
+    /// A render's exact render prefix (DRM_AURORA_FEAT_EXACT_RENDER_PRIOR), tiling or fragment,
+    /// must end at a render before it in the ring, never at itself or a later one: else it is
+    /// refused with EINVAL and the count does not move. The render then takes the next ordinal.
+    #[test]
+    fn test_exact_render_prior_numbering() {
+        let p = ring::PRIOR_ORDINAL;
+        let mut ord = 0u64;
+        /* The queue's first render may name no earlier render. */
+        for (ta, frag) in [(p | 1, 0), (0, p | 1)] {
+            let mut c = exact_render(ta, frag);
+            assert_eq!(ring::number_cmd(&mut c, &mut ord).err(), Some(EINVAL));
+            assert_eq!((c.render_ord, ord), (0, 0));
+        }
+        /* R1 R2 R3(ta <= 2) R4(frag <= 3, ta 1) R5(ta <= 4, frag <= 2) */
+        let ok: [(u64, u64); 5] = [(0, 0), (1, 1), (p | 2, 0), (1, p | 3), (p | 4, p | 2)];
+        for (i, &(ta, frag)) in ok.iter().enumerate() {
+            let mut c = exact_render(ta, frag);
+            assert!(ring::number_cmd(&mut c, &mut ord).is_ok());
+            assert_eq!(c.render_ord, i as u64 + 1);
+        }
+        assert_eq!(ord, 5);
+        /* R6 naming itself or a later render, by either stage: refused, the count stays. */
+        for (ta, frag) in [(p | 6, 0), (0, p | 6), (p | 5, p | 7), (p | 9, 1)] {
+            let mut c = exact_render(ta, frag);
+            assert_eq!(ring::number_cmd(&mut c, &mut ord).err(), Some(EINVAL));
+            assert_eq!((c.render_ord, ord), (0, 5));
+        }
+        let mut c = exact_render(p | 5, p | 5);
+        assert!(ring::number_cmd(&mut c, &mut ord).is_ok());
+        assert_eq!((c.render_ord, ord), (6, 6));
+    }
+
+    #[test]
+    fn test_cross_pair_prior_adjacent_and_split() {
+        let p = ring::PRIOR_ORDINAL;
+        let mut cmd = exact_render(p | 3, p | 5);
+        cmd.render_ord = 6;
+        assert_eq!(queue::cross_pair_prior(&cmd, true), ring::PriorRender::All);
+        cmd.render_ord = 7;
+        assert_eq!(queue::cross_pair_prior(&cmd, true), ring::PriorRender::Prefix(5));
+        assert_eq!(queue::cross_pair_prior(&cmd, false), ring::PriorRender::All);
+        cmd.render.ta_prior_render = 1;
+        assert_eq!(queue::cross_pair_prior(&cmd, true), ring::PriorRender::All);
+    }
+
+    /// On M5 a render's tiling kick waits for the union of its tiling and fragment render priors
+    /// (`queue::render_prior`), never for fewer renders than either names: 1 on either stage
+    /// wins, else the longer prefix, else the one given. Where the queue does not look a prefix
+    /// up (`exact` false: other tiers, or no footprint), any prefix is 1. Its barriers cover the
+    /// renders they name from footprint ordering (`queue::overlap_after`): 1 covers every
+    /// earlier render, a prefix renders 1 to n, 0 none.
+    #[test]
+    fn test_exact_render_prior_union() {
+        use ring::PriorRender::{All, None as No, Prefix};
+        let p = ring::PRIOR_ORDINAL;
+        let cases: [(u64, u64, ring::PriorRender); 11] = [
+            (0, 0, No),
+            (1, 0, All),
+            (0, 1, All),
+            (p | 3, 1, All),
+            (1, p | 3, All),
+            (p | 3, 0, Prefix(3)),
+            (0, p | 2, Prefix(2)),
+            /* A tiling prefix past the fragment one (Borealis resolves them apart). */
+            (p | 5, p | 3, Prefix(5)),
+            (p | 3, p | 5, Prefix(5)),
+            /* A value the decoder refuses is taken as 1. */
+            (2, 0, All),
+            (0, p, All),
+        ];
+        for &(ta, frag, want) in cases.iter() {
+            assert_eq!(queue::render_prior(ta, frag, true), want);
+            assert_eq!(queue::render_prior(frag, ta, true), want);
+            let legacy = match want {
+                Prefix(_) => All,
+                w => w,
+            };
+            assert_eq!(queue::render_prior(ta, frag, false), legacy);
+        }
+        /* Never fewer renders than either stage names. */
+        for ta in [0, 1, p | 1, p | 4, p | 9] {
+            for frag in [0, 1, p | 2, p | 4, p | 7] {
+                let u = queue::render_prior(ta, frag, true);
+                for v in [ta, frag] {
+                    let within = match (ring::PriorRender::of(v), u) {
+                        (_, All) | (Some(No), _) => true,
+                        (Some(Prefix(a)), Prefix(b)) => b >= a,
+                        _ => false,
+                    };
+                    assert!(within);
+                }
+            }
+        }
+        assert_eq!(queue::overlap_after(No), Some(0));
+        assert_eq!(queue::overlap_after(All), None);
+        assert_eq!(queue::overlap_after(Prefix(4)), Some(4));
+        /* A prefix covers renders 1 to n alone: a later one in flight is still ordered by its
+         * footprint; so is every render for 0, and an unnumbered one always. */
+        assert!(!queue::uncovered(3, 4));
+        assert!(!queue::uncovered(4, 4));
+        assert!(queue::uncovered(5, 4));
+        assert!(queue::uncovered(1, 0));
+        assert!(queue::uncovered(0, 4));
+        assert!(queue::uncovered(0, 0));
+    }
+
+    /// One render of `FsHist` looked up whole (`FsLookup::Wait`).
+    fn fs_wait(ord: u64, qid: u32, stamp: u64) -> queue::FsLookup {
+        queue::FsLookup::Wait(fs_entry(ord, qid, stamp, 5))
+    }
+
+    /// Exercise each pair as the other pair for prefix selection. The kick on
+    /// the consumer's own pair still waits for its newest fragment.
+    #[test]
+    fn test_exact_render_prefix_waits_both_pairs() {
+        let mut h = ok!(queue::FsHist::new());
+        let (q0, q1) = (11u32, 22u32);
+        for ord in 1..=6u64 {
+            let pair = ((ord - 1) % 2) as usize;
+            h.push(pair, fs_entry(ord, [q0, q1][pair], ord.div_ceil(2), 5));
+        }
+        let newest = [Some((q0, 1005u64)), Some((q1, 1006u64))];
+        let wait = |pair: usize, n: u64, retired: u64| {
+            queue::exact_tiling_wait(h.lookup(pair, n, retired, 5), newest[pair], None)
+        };
+        /* Own pair 0 and other pair 1, nothing retired. */
+        assert_eq!(h.lookup(0, 3, 0, 5), fs_wait(3, q0, 2));
+        assert_eq!(wait(0, 3, 0), Some((q0, 1003)));
+        assert_eq!(wait(1, 3, 0), Some((q1, 1002)));
+        assert_eq!(wait(0, 4, 0), Some((q0, 1003)));
+        assert_eq!(wait(1, 4, 0), Some((q1, 1004)));
+        /* Renders past the prefix (R5, R6) are not waited for on either pair. */
+        for n in 1..=4u64 {
+            for pair in 0..2 {
+                assert_ne!(wait(pair, n, 0), newest[pair]);
+            }
+        }
+        /* The whole history is each pair's newest, as 1. */
+        assert_eq!(wait(0, 6, 0), newest[0]);
+        assert_eq!(wait(1, 6, 0), newest[1]);
+        /* R1 on pair 0 (stamp 1) retired, R3 running: the prefix ending at R2 waits on pair 0
+         * for nothing, on pair 1 for R2; one ending at R3 still for R3 on pair 0. */
+        assert_eq!(wait(0, 2, 1), None);
+        assert_eq!(wait(1, 2, 0), Some((q1, 1002)));
+        assert_eq!(wait(0, 3, 1), Some((q0, 1003)));
+        /* A prefix render running on the render's own pair is never skipped. */
+        for n in 1..=6u64 {
+            let own = h.lookup(0, n, 0, 5);
+            assert!(matches!(own, queue::FsLookup::Wait(_)));
+            assert!(queue::exact_tiling_wait(own, newest[0], None).is_some());
+        }
+    }
+
+    /// The other-pair overlap check is not suppressed by an exact prefix: a later render in
+    /// flight past the prefix whose attachments the render overlaps is still waited for, class
+    /// 2, on either pair, the later of it and the prefix's render on one pair (renders of a pair
+    /// end in order). Without a prefix render on the pair, the overlap alone. An unnumbered
+    /// overlap is not placed: the pair's newest.
+    #[test]
+    fn test_exact_render_prefix_keeps_overlaps() {
+        let (q0, q1) = (11u32, 22u32);
+        let newest = Some((q1, 1006u64));
+        /* Prefix n = 3: R2 on pair 1 is its render there, R6 past it overlaps. */
+        assert_eq!(
+            queue::exact_tiling_wait(fs_wait(2, q1, 1), newest, Some((6, (q1, 1006)))),
+            Some((q1, 1006))
+        );
+        assert_eq!(
+            queue::exact_tiling_wait(fs_wait(2, q1, 1), newest, Some((4, (q1, 1004)))),
+            Some((q1, 1004))
+        );
+        /* No overlap: the prefix's render alone. */
+        assert_eq!(
+            queue::exact_tiling_wait(fs_wait(2, q1, 1), newest, None),
+            Some((q1, 1002))
+        );
+        /* The prefix's renders on the pair retired (or none ran): the overlap alone. */
+        assert_eq!(
+            queue::exact_tiling_wait(queue::FsLookup::Skip, newest, Some((4, (q1, 1004)))),
+            Some((q1, 1004))
+        );
+        assert_eq!(
+            queue::exact_tiling_wait(queue::FsLookup::Skip, newest, None),
+            None
+        );
+        /* The same on the render's own pair. */
+        assert_eq!(
+            queue::exact_tiling_wait(fs_wait(3, q0, 2), Some((q0, 1005)), Some((5, (q0, 1005)))),
+            Some((q0, 1005))
+        );
+        /* The later of the two by ordinal, whichever it is. */
+        assert_eq!(
+            queue::exact_tiling_wait(fs_wait(5, q0, 3), Some((q0, 1007)), Some((4, (q0, 1004)))),
+            Some((q0, 1005))
+        );
+        /* An unnumbered overlap: the pair's newest, whatever the prefix gives. */
+        for look in [fs_wait(2, q1, 1), queue::FsLookup::Skip, queue::FsLookup::Fallback] {
+            assert_eq!(
+                queue::exact_tiling_wait(look, newest, Some((0, (q1, 1003)))),
+                newest
+            );
+        }
+        /* Pair choice: the renders a prefix covers take no part (`queue::uncovered`), so a render
+         * overlapping R2 (pair 1, covered) and R5 (pair 0, past n = 3) joins pair 0. */
+        let mut cmd = exact_render(ring::PRIOR_ORDINAL | 3, 0);
+        cmd.attachments.ranges[0] = (0x1000, 0x2000);
+        cmd.attachments.count = 1;
+        let me = ok!(queue::Footprint::of(&cmd));
+        let mut other = exact_render(0, 0);
+        other.attachments.ranges[0] = (0x1800, 0x1900);
+        other.attachments.count = 1;
+        let theirs = ok!(queue::Footprint::of(&other));
+        /* (pair, place, ordinal) */
+        let live = [(1usize, 9u64, 2u64), (0usize, 8u64, 5u64)];
+        let (lv, th) = (&live, &theirs);
+        let after = move |n: u64| {
+            lv.iter()
+                .filter(move |e| queue::uncovered(e.2, n))
+                .map(move |e| (e.0, e.1, th))
+        };
+        assert_eq!(queue::render_join(&me, after(3)), Some(0));
+        assert_eq!(queue::render_join(&me, after(0)), Some(1));
+        assert_eq!(queue::render_join(&me, after(5)), None);
+    }
+
+    /// Where the history cannot tell (a prefix render overwritten, of another reset generation,
+    /// unnumbered, or no history), the render's tiling kick waits for the pair's newest render,
+    /// as 1 does, on its own pair as on the other; with 1, and wherever the queue does not look
+    /// a prefix up, it is 1.
+    #[test]
+    fn test_exact_render_prefix_falls_back() {
+        let mut h = ok!(queue::FsHist::new());
+        let n_hist = queue::FS_HIST as u64;
+        for ord in 1..=n_hist + 2 {
+            h.push(0, fs_entry(ord, 11, ord, 9));
+        }
+        let newest = Some((11u32, 4242u64));
+        let wait = |n: u64, rgen: u64| {
+            queue::exact_tiling_wait(h.lookup(0, n, 0, rgen), newest, None)
+        };
+        /* Overwritten. */
+        assert_eq!(wait(1, 9), newest);
+        assert_eq!(wait(2, 9), newest);
+        assert_eq!(wait(3, 9), Some((11, 1003)));
+        /* Another reset generation. */
+        assert_eq!(wait(3, 10), newest);
+        /* Fallback covers any overlap too. */
+        assert_eq!(
+            queue::exact_tiling_wait(h.lookup(0, 1, 0, 9), newest, Some((9, (11, 1009)))),
+            newest
+        );
+        /* No history, an unnumbered render. */
+        let mut e = ok!(queue::FsHist::new());
+        assert_eq!(e.lookup(1, 5, 0, 9), queue::FsLookup::Fallback);
+        e.push(1, fs_entry(0, 22, 1, 9));
+        assert_eq!(e.lookup(1, 5, 0, 9), queue::FsLookup::Fallback);
+        assert_eq!(
+            queue::exact_tiling_wait(e.lookup(1, 5, 0, 9), Some((22, 77)), None),
+            Some((22, 77))
+        );
+        /* `pick` is `lookup` without the render. */
+        for n in [1, 2, 3, n_hist + 2] {
+            for rgen in [9, 10] {
+                let want = match h.lookup(0, n, 0, rgen) {
+                    queue::FsLookup::Wait(e) => queue::FsPick::Wait(e.fs_qid, e.kick_ts),
+                    queue::FsLookup::Skip => queue::FsPick::Skip,
+                    queue::FsLookup::Fallback => queue::FsPick::Fallback,
+                };
+                assert_eq!(h.pick(0, n, 0, rgen), want);
+            }
+        }
+        /* 1, and a prefix where the queue does not look it up, are 1: covered from footprint
+         * ordering entirely, waiting for each pair's newest. */
+        let p = ring::PRIOR_ORDINAL;
+        assert_eq!(queue::render_prior(1, 0, true), ring::PriorRender::All);
+        assert_eq!(queue::render_prior(p | 3, 0, false), ring::PriorRender::All);
+        assert_eq!(queue::overlap_after(queue::render_prior(p | 3, 0, false)), None);
     }
 
     #[test]
