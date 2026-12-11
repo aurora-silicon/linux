@@ -7154,11 +7154,12 @@ static void iomfb_kept_add_h17p(struct iomfb_kept_h17p *kept,
 	kept->count++;
 }
 
-/* Whether showing @fb, NULL for one not kept yet, keeps @kept within the budget. */
+/* Whether showing @fb, NULL for one not kept yet, keeps @kept within @budget. */
 static bool iomfb_kept_room_h17p(const struct iomfb_kept_h17p *kept,
-				 const struct drm_framebuffer *fb)
+				 const struct drm_framebuffer *fb,
+				 unsigned int budget)
 {
-	return kept->count < IOMFB_DROPPED_MAX || (fb && iomfb_kept_has_h17p(kept, fb));
+	return kept->count < budget || (fb && iomfb_kept_has_h17p(kept, fb));
 }
 
 /*
@@ -7193,9 +7194,13 @@ static u8 iomfb_peers_h17p(struct apple_dcp *dcp)
  * Holds of a peer engine not in @peers do not count: an engine that left
  * does not hold the owner back, and its holds stay bounded until it pairs
  * again, when its count includes them.
+ *
+ * @budget is IOMFB_DROPPED_MAX, or twice that for a modeset
+ * (dcp_reserve_scanout()).
  */
-static bool iomfb_slot_fits_h17p(struct apple_dcp *dcp, unsigned int slot,
-				 const struct drm_framebuffer *fb, u8 peers)
+static bool iomfb_slot_fits_budget_h17p(struct apple_dcp *dcp, unsigned int slot,
+					const struct drm_framebuffer *fb, u8 peers,
+					unsigned int budget)
 {
 	struct iomfb_scanout_h17p *dropped;
 	struct iomfb_reservation *resv;
@@ -7213,17 +7218,23 @@ static bool iomfb_slot_fits_h17p(struct apple_dcp *dcp, unsigned int slot,
 	list_for_each_entry(dropped, &dcp->iomfb.dropped, link)
 		if (!(dropped->peer_only & BIT(slot)))
 			iomfb_kept_add_h17p(&owner, dropped->fb[slot]);
-	if (!iomfb_kept_room_h17p(&owner, fb))
+	if (!iomfb_kept_room_h17p(&owner, fb, budget))
 		return false;
 	for_each_set_bit(bit, &bits, BITS_PER_TYPE(u8)) {
 		kept = owner;
 		list_for_each_entry(dropped, &dcp->iomfb.dropped, link)
 			if (dropped->peer_held[slot] & BIT(bit))
 				iomfb_kept_add_h17p(&kept, dropped->fb[slot]);
-		if (!iomfb_kept_room_h17p(&kept, fb))
+		if (!iomfb_kept_room_h17p(&kept, fb, budget))
 			return false;
 	}
 	return true;
+}
+
+static bool iomfb_slot_fits_h17p(struct apple_dcp *dcp, unsigned int slot,
+				 const struct drm_framebuffer *fb, u8 peers)
+{
+	return iomfb_slot_fits_budget_h17p(dcp, slot, fb, peers, IOMFB_DROPPED_MAX);
 }
 
 /*
@@ -8407,13 +8418,20 @@ static bool iomfb_commit_starts_direct(struct drm_atomic_commit *state)
  * slots it found full are sent again or cleared (iomfb_clear_start()) to make
  * room. Native26 keeps its byte budget, and transports without the queue
  * keep no framebuffer this way.
+ *
+ * A modeset is admitted up to twice the budget. A stopped pair invalidates
+ * the mode, and then no clear can be sent: refusing the commit that sets the
+ * mode again would leave full slots full for good. Its first displayed
+ * present settles them, so the slots stay bounded.
  */
 int dcp_reserve_scanout(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 {
 	struct apple_dcp *dcp = platform_get_drvdata(to_apple_crtc(crtc)->dcp);
+	struct drm_crtc_state *crtc_state;
 	struct iomfb_reservation *resv;
 	struct drm_plane_state *state;
 	struct drm_plane *plane;
+	unsigned int budget = IOMFB_DROPPED_MAX;
 	unsigned int slot;
 	u32 full = 0;
 	u8 peers;
@@ -8425,6 +8443,9 @@ int dcp_reserve_scanout(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 	if (!resv)
 		return -ENOMEM;
 	resv->dcp = dcp;
+	crtc_state = drm_atomic_get_new_crtc_state(commit, crtc);
+	if (crtc_state && drm_atomic_crtc_needs_modeset(crtc_state))
+		budget = 2 * IOMFB_DROPPED_MAX;
 	for_each_new_plane_in_state(commit, plane, state, i) {
 		slot = to_apple_plane(plane)->iomfb_surf;
 		if (state->crtc == crtc && state->visible && state->fb &&
@@ -8435,7 +8456,8 @@ int dcp_reserve_scanout(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 		peers = iomfb_peers_h17p(dcp);
 		for (slot = 0; slot < SWAP_SURFACES; slot++)
 			if (resv->fb[slot] &&
-			    !iomfb_slot_fits_h17p(dcp, slot, resv->fb[slot], peers))
+			    !iomfb_slot_fits_budget_h17p(dcp, slot, resv->fb[slot],
+							 peers, budget))
 				full |= BIT(slot);
 		if (full) {
 			iomfb_clear_queue_locked(dcp, full);
@@ -8451,7 +8473,7 @@ int dcp_reserve_scanout(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 	}
 	dev_warn_ratelimited(dcp->dev,
 			     "commit refused: slots %#x keep %u framebuffers the firmware may read\n",
-			     full, IOMFB_DROPPED_MAX);
+			     full, budget);
 	kfree(resv);
 	return -EBUSY;
 }
