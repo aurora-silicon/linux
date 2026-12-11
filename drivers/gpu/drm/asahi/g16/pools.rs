@@ -13,10 +13,16 @@
 #[path = "pools/lifetime.rs"]
 pub(crate) mod lifetime;
 
+#[path = "pools/uma_shrink.rs"]
+pub(crate) mod uma_shrink;
+
+#[path = "pools/idle_ext.rs"]
+pub(crate) mod idle_ext;
+
 use super::fw::buffer::{self, uma_manager};
 use super::hw::{client, engine, pte, sizes};
 use super::object::{Class, Factory, FwObject, Objects, Request};
-use super::resources::{PbRecordLease, RenderUmaLease};
+use super::resources::{PbRecordLease, RenderUmaLease, UmaPiece, UmaPoolState};
 use super::slots::Placement;
 use super::Firmware;
 use crate::driver::AsahiDrmDevice;
@@ -29,6 +35,91 @@ use kernel::{
     prelude::*,
     sync::{aref::ARef, Arc},
 };
+
+/// Start-full + 5 s idle-shrink render UMA counters.
+pub(crate) struct UmaShrinkStats {
+    /// Shrinkable base render pools built (started full at 8192 = 2048 + 6x1024).
+    pub(crate) built: AtomicU64,
+    /// Successful idle shrinks (8192 -> 2048).
+    pub(crate) shrunk: AtomicU64,
+    /// 4 MiB pieces detached and returned to the kernel.
+    pub(crate) detached: AtomicU64,
+    /// Pools restored before a render (2048 -> 8192).
+    pub(crate) regrown: AtomicU64,
+    /// 4 MiB pieces added back with them.
+    pub(crate) readded: AtomicU64,
+    /// Failed allocations, descriptor/list stores, or restores refused by the device.
+    pub(crate) fails: AtomicU64,
+    /// Shrinks skipped while renders were in flight/preparing/unpublished or the ring unsettled.
+    pub(crate) unsettled: AtomicU64,
+    /// Shrinks skipped while the published FwCoherent descriptor was retained in firmware.
+    pub(crate) unsafe_skip: AtomicU64,
+    /// Longest shrink or restore in nanoseconds.
+    pub(crate) max_ns: AtomicU64,
+    /// Last observed circular ring free count `(w24 - w20) & 0x3fff`.
+    pub(crate) last_free: AtomicU64,
+    /// Bytes of demand-grown pass slots and PB heap released by idle VMs.
+    pub(crate) ext_released: AtomicU64,
+    /// Bytes of it that a worker gave back to a VM that renders again.
+    pub(crate) ext_regrown: AtomicU64,
+}
+
+impl UmaShrinkStats {
+    const fn new() -> Self {
+        Self {
+            built: AtomicU64::new(0),
+            shrunk: AtomicU64::new(0),
+            detached: AtomicU64::new(0),
+            regrown: AtomicU64::new(0),
+            readded: AtomicU64::new(0),
+            fails: AtomicU64::new(0),
+            unsettled: AtomicU64::new(0),
+            unsafe_skip: AtomicU64::new(0),
+            max_ns: AtomicU64::new(0),
+            last_free: AtomicU64::new(0),
+            ext_released: AtomicU64::new(0),
+            ext_regrown: AtomicU64::new(0),
+        }
+    }
+}
+
+pub(crate) static UMA_SHRINK: UmaShrinkStats = UmaShrinkStats::new();
+
+/// Outcome of an idle render UMA shrink attempt on one base allocator unit.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum UmaUnitShrink {
+    /// Already shrunk or non-shrinkable.
+    AlreadyShrunk,
+    /// Successfully shrunk from 32 MiB to 8 MiB and detached 6 x 4 MiB pieces.
+    Shrunk,
+    /// Skipped because renders were active/preparing/unpublished or ring was unsettled.
+    Unsettled,
+    /// Skipped because the published FwCoherent descriptor is still retained in firmware.
+    FwRetained,
+}
+
+/// Formats the `uma_shrink:` stats line in decimal.
+#[allow(dead_code)]
+#[inline(never)]
+pub(crate) fn write_uma_shrink_stats(f: &mut impl fmt::Write) -> fmt::Result {
+    writeln!(
+        f,
+        "uma_shrink: ms {} built {} shrunk {} detached {} regrown {} readded {} fails {} unsettled {} unsafe_skip {} max_ns {} last_free {} ext_released {} ext_regrown {}",
+        uma_shrink::IDLE_SHRINK_MS,
+        UMA_SHRINK.built.load(Ordering::Relaxed),
+        UMA_SHRINK.shrunk.load(Ordering::Relaxed),
+        UMA_SHRINK.detached.load(Ordering::Relaxed),
+        UMA_SHRINK.regrown.load(Ordering::Relaxed),
+        UMA_SHRINK.readded.load(Ordering::Relaxed),
+        UMA_SHRINK.fails.load(Ordering::Relaxed),
+        UMA_SHRINK.unsettled.load(Ordering::Relaxed),
+        UMA_SHRINK.unsafe_skip.load(Ordering::Relaxed),
+        UMA_SHRINK.max_ns.load(Ordering::Relaxed),
+        UMA_SHRINK.last_free.load(Ordering::Relaxed),
+        UMA_SHRINK.ext_released.load(Ordering::Relaxed),
+        UMA_SHRINK.ext_regrown.load(Ordering::Relaxed),
+    )
+}
 
 #[derive(Copy, Clone, Default)]
 pub(crate) struct AllocatorRefs {
@@ -63,12 +154,15 @@ pub(crate) struct Allocator {
     /// uncached `submitted` (`Fw`) across closed-VM reclaim until a later render overwrites
     /// this hardware UMA slot in firmware RAM.
     uma_lease: Arc<RenderUmaLease>,
+    /// Detachable `6 x 4 MiB` render UMA pieces above the permanent 8 MiB base (`None` on SCS
+    /// or non-shrinkable recovery allocators).
+    uma: Option<Arc<UmaPoolState>>,
     published: AtomicBool,
     retired_submitted: AtomicU64,
     id: u32,
 }
 
-#[derive(Default)]
+#[derive(Copy, Clone, Default)]
 pub(crate) struct PbStats {
     pub(crate) requests: u64,
     #[allow(dead_code)]
@@ -82,6 +176,10 @@ pub(crate) struct PbStats {
     pub(crate) fresh: u64,
     /// Retirements that replaced an open VM's owner epoch still kept as that VM's last epoch.
     pub(crate) kept: u64,
+    /// Allocator slots quarantined by a passed abort and released by a later render.
+    pub(crate) released: u64,
+    /// Allocator slots quarantined now (filled by [`Pools::stats`]).
+    pub(crate) quarantined: u64,
 }
 
 pub(crate) struct PoolSet {
@@ -163,6 +261,37 @@ impl Allocator {
         heap: &Arc<FwObject>,
         placement: Placement,
     ) -> Result<Self> {
+        Self::new_at_inner(o, fw_factory, None, local_idx, hw_slot, heap, placement)
+    }
+    /// Base render allocator backed as a permanent 8 MiB (`2048`-page) base plus six detachable
+    /// 4 MiB (`1024`-page) pieces (32 MiB full at creation) for 5 s idle shrink.
+    pub(crate) fn new_at_shrinkable(
+        o: &mut Objects,
+        fw_factory: &Factory,
+        vm: &crate::mmu::Vm,
+        local_idx: u64,
+        hw_slot: u32,
+        heap: &Arc<FwObject>,
+    ) -> Result<Self> {
+        Self::new_at_inner(
+            o,
+            fw_factory,
+            Some(vm),
+            local_idx,
+            hw_slot,
+            heap,
+            Placement::Base,
+        )
+    }
+    fn new_at_inner(
+        o: &mut Objects,
+        fw_factory: &Factory,
+        shrink_vm: Option<&crate::mmu::Vm>,
+        local_idx: u64,
+        hw_slot: u32,
+        heap: &Arc<FwObject>,
+        placement: Placement,
+    ) -> Result<Self> {
         placement.check()?;
         if local_idx >= sizes::MAX_VM_PB_SLOTS as u64 || (hw_slot as usize) >= sizes::PB_SLOTS {
             return Err(EINVAL);
@@ -173,6 +302,8 @@ impl Allocator {
                 client::render_state(local_idx),
                 client::render_state(local_idx),
             ),
+            // A render pool is 32 MiB or SCS-sized; large pools are compute-only.
+            Placement::Large { .. } => return Err(EINVAL),
             Placement::Scs { .. } => {
                 if local_idx >= sizes::BASE_PB_SLOTS as u64 {
                     return Err(EINVAL);
@@ -204,7 +335,22 @@ impl Allocator {
             nc(state_va + client::RENDER_DESCRIPTOR_OFF),
             false,
         )?;
-        let pool = alloc(o, placement.pool_bytes(), Class::Shared, nc(pool_va), false)?;
+        let shrink_vm = shrink_vm.filter(|_| {
+            matches!(placement, Placement::Base) && placement.seeds() == uma_shrink::FULL_PAGES
+        });
+        let base_bytes = if shrink_vm.is_some() {
+            uma_shrink::BASE_BYTES
+        } else {
+            placement.pool_bytes()
+        };
+        let pool = alloc(o, base_bytes, Class::Shared, nc(pool_va), false)?;
+        let uma = if let Some(vm) = shrink_vm {
+            let pieces = Self::alloc_full_detachable_pieces(fw_factory, vm, pool_va)?;
+            UMA_SHRINK.built.fetch_add(1, Ordering::Relaxed);
+            Some(UmaPoolState::new(pool_va, pieces)?)
+        } else {
+            None
+        };
         let state = alloc(
             o,
             placement.freelist_bytes(),
@@ -242,10 +388,15 @@ impl Allocator {
             submitted,
             heap,
             uma_lease,
+            uma,
             published: AtomicBool::new(false),
             retired_submitted: AtomicU64::new(0),
             id: hw_slot,
         })
+    }
+    /// Whether this allocator has ever been published to firmware.
+    pub(crate) fn published(&self) -> bool {
+        self.published.load(Ordering::Acquire)
     }
     /// Device-lifetime lease retaining this allocator's UMA descriptor and submitted counter.
     pub(crate) fn uma_lease(&self) -> Arc<RenderUmaLease> {
@@ -355,6 +506,225 @@ impl Allocator {
     pub(crate) fn heap_gva(&self) -> Result<u64> {
         gva(&self.heap)
     }
+    /// True while this unit owns a shrinkable render UMA pool that is full.
+    pub(crate) fn uma_can_shrink(&self) -> bool {
+        self.uma
+            .as_deref()
+            .is_some_and(|u| u.backed.load(Ordering::Acquire) == uma_shrink::FULL_PAGES)
+    }
+    /// True while this unit owns a shrinkable render UMA pool that is at its base.
+    pub(crate) fn uma_is_shrunk(&self) -> bool {
+        self.uma
+            .as_deref()
+            .is_some_and(|u| u.backed.load(Ordering::Acquire) != uma_shrink::FULL_PAGES)
+    }
+    /// Allocates and maps one 4 MiB render UMA piece at client GVA `piece_va`.
+    /// Out of line and heap-initialized via `objects_into` so `Objects` never sits on the stack.
+    #[inline(never)]
+    fn new_uma_piece(
+        factory: &Factory,
+        vm: &crate::mmu::Vm,
+        piece_va: u64,
+    ) -> Result<KBox<UmaPiece>> {
+        let mut objects = KBox::<Objects>::new_uninit(GFP_KERNEL)?;
+        factory.objects_into(vm, &mut objects);
+        // SAFETY: `objects_into` initialized every field of `objects`.
+        let mut objects = unsafe { objects.assume_init() };
+        let pool = alloc(
+            &mut objects,
+            uma_shrink::PIECE_BYTES,
+            Class::Shared,
+            Some((piece_va, pte::LEAF_NC)),
+            false,
+        )?;
+        objects.finish_private()?;
+        Ok(KBox::new(
+            UmaPiece {
+                _pool: pool,
+                _objects: objects,
+            },
+            GFP_KERNEL,
+        )?)
+    }
+    /// Allocates the `6 x 4 MiB` detachable pieces at `[pool_va + 8 MiB, pool_va + 32 MiB)` of a
+    /// full (`8192`-page) shrinkable render UMA pool.
+    #[inline(never)]
+    fn alloc_full_detachable_pieces(
+        factory: &Factory,
+        vm: &crate::mmu::Vm,
+        pool_va: u64,
+    ) -> Result<[Option<KBox<UmaPiece>>; uma_shrink::DETACH_PIECES]> {
+        let mut pieces: [Option<KBox<UmaPiece>>; uma_shrink::DETACH_PIECES] =
+            [const { None }; uma_shrink::DETACH_PIECES];
+        for (i, slot) in pieces.iter_mut().enumerate() {
+            let piece_va = pool_va
+                + u64::from(uma_shrink::BASE_PAGES + (i as u32) * uma_shrink::PIECE_PAGES) * 0x1000;
+            *slot = Some(Self::new_uma_piece(factory, vm, piece_va)?);
+        }
+        Ok(pieces)
+    }
+    /// Puts the pool back to its state at creation with its first `pages` pages: free list, pool
+    /// table and the whole descriptor, but for COMPLETED, which stays level with `submitted`.
+    /// Firmware must not be able to reach the descriptor.
+    fn reseed_uma(&self, pool_va: u64, pages: u32) -> Result {
+        super::slots::init_uma_pool(&self.state, &self.list, pool_va, pages)?;
+        for row in (pages / uma_shrink::ROW_PAGES) as usize..uma_shrink::FULL_ROWS {
+            self.list
+                .w64(row * buffer::uma_pools::POOL_TABLE_STRIDE, 0)?;
+        }
+        let mut image = buffer::uma_manager_image(
+            self.descriptor.va,
+            engine::RENDER_UMA_SLOT + self.id,
+            gva(&self.state)?,
+            gva(&self.list)?,
+            self.submitted.va,
+            pages,
+            super::rt::freelist_records(uma_shrink::FULL_PAGES),
+        );
+        let completed = self.retired_submitted.load(Ordering::Acquire);
+        image[uma_manager::COMPLETED..uma_manager::COMPLETED + 8]
+            .copy_from_slice(&completed.to_le_bytes());
+        super::regs::wmb();
+        self.descriptor.write(0, &image)?;
+        super::regs::wmb();
+        self.descriptor.sync_for_cpu(0, uma_manager::SIZE)
+    }
+    /// Shrinks a quiescent, ring-settled, firmware-cache-safe full render UMA pool from `8192`
+    /// pages (32 MiB) down to `2048` pages (8 MiB), detaching and dropping `pieces[0..6]` to
+    /// return 24 MiB of kernel-resident memory per shrunk allocator.
+    ///
+    /// Caller holds `Cache::ready`. `with_fw_safe` holds the device state lock and verifies
+    /// `Pools::uma_slot_fw_safe` across the entire descriptor check and rewrite. Detached pieces
+    /// are dropped after it releases the device state lock.
+    #[inline(never)]
+    pub(crate) fn uma_shrink_idle<G>(
+        &self,
+        active_render_passes: &AtomicU32,
+        preparing_renders: &AtomicU32,
+        renders_unpublished: bool,
+        with_fw_safe: G,
+    ) -> Result<UmaUnitShrink>
+    where
+        G: FnOnce(&mut dyn FnMut() -> Result<UmaUnitShrink>) -> Result<Option<UmaUnitShrink>>,
+    {
+        let Some(uma) = self.uma.as_deref() else {
+            return Ok(UmaUnitShrink::AlreadyShrunk);
+        };
+        if uma.backed.load(Ordering::Acquire) != uma_shrink::FULL_PAGES {
+            return Ok(UmaUnitShrink::AlreadyShrunk);
+        }
+        if renders_unpublished || preparing_renders.load(Ordering::Acquire) != 0 {
+            UMA_SHRINK.unsettled.fetch_add(1, Ordering::Relaxed);
+            return Ok(UmaUnitShrink::Unsettled);
+        }
+        let start = super::engine::now_ns();
+        let mut detached: [Option<KBox<UmaPiece>>; uma_shrink::DETACH_PIECES] =
+            [const { None }; uma_shrink::DETACH_PIECES];
+        let mut freed_pieces = 0u64;
+        let outcome = with_fw_safe(&mut || {
+            let mut pieces = uma.pieces.lock();
+            let submitted = read64(&self.submitted, 0)?;
+            let retired = self.retired_submitted.load(Ordering::Acquire);
+            let render_out = active_render_passes
+                .load(Ordering::Acquire)
+                .saturating_add(preparing_renders.load(Ordering::Acquire));
+            if renders_unpublished || !uma_shrink::is_quiescent(submitted, retired, render_out) {
+                UMA_SHRINK.unsettled.fetch_add(1, Ordering::Relaxed);
+                return Ok(UmaUnitShrink::Unsettled);
+            }
+            // Safe to inspect and rewrite FwCoherent descriptor: held under device state lock
+            // while verified unpublished or displaced from firmware's global UMA table.
+            super::regs::rmb();
+            self.descriptor.sync_for_cpu(0, uma_manager::SIZE)?;
+            let completed = read64(&self.descriptor, uma_manager::COMPLETED)?;
+            if !uma_shrink::is_quiescent(submitted, completed, render_out) {
+                UMA_SHRINK.unsettled.fetch_add(1, Ordering::Relaxed);
+                return Ok(UmaUnitShrink::Unsettled);
+            }
+            let w20 = self.descriptor.r32(0x20)?;
+            let w24 = self.descriptor.r32(0x24)?;
+            let w2c = self.descriptor.r32(0x2c)?;
+            UMA_SHRINK
+                .last_free
+                .store(u64::from(uma_shrink::ring_free(w20, w24)), Ordering::Relaxed);
+            if !uma_shrink::can_shrink(w20, w24, w2c) {
+                UMA_SHRINK.unsettled.fetch_add(1, Ordering::Relaxed);
+                return Ok(UmaUnitShrink::Unsettled);
+            }
+
+            self.reseed_uma(uma.pool_va, uma_shrink::BASE_PAGES)?;
+            uma.backed.store(uma_shrink::BASE_PAGES, Ordering::Release);
+
+            // Take the pieces so UAT unmaps and page drops run outside the state and piece locks.
+            for (dst, src) in detached.iter_mut().zip(pieces.iter_mut()) {
+                if let Some(piece) = src.take() {
+                    *dst = Some(piece);
+                    freed_pieces += 1;
+                }
+            }
+            Ok(UmaUnitShrink::Shrunk)
+        })?;
+        drop(detached);
+        let Some(outcome) = outcome else {
+            UMA_SHRINK.unsafe_skip.fetch_add(1, Ordering::Relaxed);
+            return Ok(UmaUnitShrink::FwRetained);
+        };
+        if outcome == UmaUnitShrink::Shrunk {
+            let ns = super::engine::now_ns().wrapping_sub(start);
+            UMA_SHRINK.shrunk.fetch_add(1, Ordering::Relaxed);
+            UMA_SHRINK
+                .detached
+                .fetch_add(freed_pieces, Ordering::Relaxed);
+            UMA_SHRINK.max_ns.fetch_max(ns, Ordering::Relaxed);
+        }
+        Ok(outcome)
+    }
+    /// Restores a shrunk render UMA pool to its full 32 MiB before a render may use this unit.
+    ///
+    /// Caller holds `Cache::ready` and fails its SUBMIT on an error: firmware takes the descriptor
+    /// with the render's publication and the pool can't grow after that. `with_fw_safe` is as for
+    /// [`Self::uma_shrink_idle`]. A pool only shrinks once firmware can't reach its descriptor, and
+    /// nothing publishes on the unit before this call, so it normally holds.
+    #[inline(never)]
+    pub(crate) fn uma_regrow<G>(
+        &self,
+        factory: &Factory,
+        vm: &crate::mmu::Vm,
+        with_fw_safe: G,
+    ) -> Result
+    where
+        G: FnOnce(&mut dyn FnMut() -> Result) -> Result<Option<()>>,
+    {
+        let Some(uma) = self.uma.as_deref().filter(|_| self.uma_is_shrunk()) else {
+            return Ok(());
+        };
+        let start = super::engine::now_ns();
+        let mut fresh = Self::alloc_full_detachable_pieces(factory, vm, uma.pool_va)?;
+        let grown = with_fw_safe(&mut || {
+            let mut pieces = uma.pieces.lock();
+            if read64(&self.submitted, 0)? != self.retired_submitted.load(Ordering::Acquire) {
+                return Err(EBUSY);
+            }
+            self.reseed_uma(uma.pool_va, uma_shrink::FULL_PAGES)?;
+            for (dst, src) in pieces.iter_mut().zip(fresh.iter_mut()) {
+                *dst = src.take();
+            }
+            uma.backed.store(uma_shrink::FULL_PAGES, Ordering::Release);
+            Ok(())
+        })?;
+        // Refused: the pieces unmap here, outside the state and piece locks.
+        drop(fresh);
+        grown.ok_or(EIO)?;
+        UMA_SHRINK.regrown.fetch_add(1, Ordering::Relaxed);
+        UMA_SHRINK
+            .readded
+            .fetch_add(uma_shrink::DETACH_PIECES as u64, Ordering::Relaxed);
+        UMA_SHRINK.max_ns.fetch_max(
+            super::engine::now_ns().wrapping_sub(start),
+            Ordering::Relaxed,
+        );
+        Ok(())
+    }
 }
 /// Maps one contiguous PB heap extension chunk (`start_block..start_block + blocks`) inside the
 /// VM's 256 MiB [`client::PB_HEAP_SIZE`] window so demand-grown heaps extend seamlessly after the
@@ -388,9 +758,28 @@ impl PoolSet {
     }
     /// Base render allocator units mapped at per-VM local VA indices `0..BASE_PB_SLOTS` and
     /// bound to device-wide physical PB/UMA slots `slots`.
+    #[allow(dead_code)]
     pub(crate) fn new_with_slots(
         o: &mut Objects,
         fw_factory: &Factory,
+        slots: [usize; sizes::BASE_PB_SLOTS],
+    ) -> Result<Self> {
+        Self::new_with_slots_inner(o, fw_factory, None, slots)
+    }
+    /// Base render allocator units started full at 32 MiB (`8 MiB` base + `6 x 4 MiB` detachable
+    /// pieces) so idle VMs can shrink to 8 MiB per base allocator after 5 s of render quiescence.
+    pub(crate) fn new_with_slots_shrinkable(
+        o: &mut Objects,
+        fw_factory: &Factory,
+        vm: &crate::mmu::Vm,
+        slots: [usize; sizes::BASE_PB_SLOTS],
+    ) -> Result<Self> {
+        Self::new_with_slots_inner(o, fw_factory, Some(vm), slots)
+    }
+    fn new_with_slots_inner(
+        o: &mut Objects,
+        fw_factory: &Factory,
+        shrink_vm: Option<&crate::mmu::Vm>,
         slots: [usize; sizes::BASE_PB_SLOTS],
     ) -> Result<Self> {
         // The firmware copes with a full PB without the host (its overflow counters move and
@@ -405,7 +794,16 @@ impl PoolSet {
         )?;
         let mut units = KVec::with_capacity(sizes::BASE_PB_SLOTS, GFP_KERNEL)?;
         for (local, &hw_slot) in slots.iter().enumerate() {
-            units.push(
+            let unit = if let Some(vm) = shrink_vm {
+                Allocator::new_at_shrinkable(
+                    o,
+                    fw_factory,
+                    vm,
+                    local as u64,
+                    hw_slot as u32,
+                    &heap,
+                )?
+            } else {
                 Allocator::new_at(
                     o,
                     fw_factory,
@@ -413,9 +811,9 @@ impl PoolSet {
                     hw_slot as u32,
                     &heap,
                     Placement::Base,
-                )?,
-                GFP_KERNEL,
-            )?;
+                )?
+            };
+            units.push(unit, GFP_KERNEL)?;
         }
         Ok(Self {
             units,
@@ -524,8 +922,8 @@ impl PoolSet {
 /// while cross-VM switches or post-recovery/error renders drain and switch to a displaced or
 /// fresh alternate `pb_slot` so the previous VM's UMA/PB storage remains mapped through
 /// displacement. Under normal non-fault operation the working set stays on the two base slots;
-/// recovery slots `BASE_PB_SLOTS..PB_SLOTS` are claimed only after a render hang permanently
-/// quarantines a slot.
+/// recovery slots `BASE_PB_SLOTS..PB_SLOTS` are claimed only while a render hang keeps a slot
+/// quarantined.
 pub(crate) struct Pools {
     pub(crate) dev: ARef<device::Device>,
     pub(crate) stats: PbStats,
@@ -565,8 +963,13 @@ pub(crate) struct Pools {
     undisplaced: [bool; sizes::PB_SLOTS],
     /// Live in-flight render count per allocator slot.
     inflight: [u32; sizes::PB_SLOTS],
-    /// Permanently quarantined allocator slots after an aborted receipt.
+    /// Allocator slots quarantined after a passed abort: until reboot, or while
+    /// [`Self::abandoned`] until a later render retires.
     quarantined: [bool; sizes::PB_SLOTS],
+    /// Per allocator slot quarantined by a passed abort, the publication sequence then
+    /// ([`Self::quarantine_flight`]): a render published after it that retires normally on
+    /// another slot releases the slot ([`Self::retire_flight`]).
+    abandoned: [Option<u64>; sizes::PB_SLOTS],
     /// Fresh PB epoch retained when an aborted render had not yet replaced `owners[k]`.
     quarantined_epochs: [Option<Arc<PbEpoch>>; sizes::PB_SLOTS],
     /// Per TTBAT slot, the epoch of the last render its VM retired, kept until a newer render
@@ -602,6 +1005,7 @@ impl Pools {
             undisplaced: [false; sizes::PB_SLOTS],
             inflight: [0; sizes::PB_SLOTS],
             quarantined: [false; sizes::PB_SLOTS],
+            abandoned: [None; sizes::PB_SLOTS],
             quarantined_epochs: [const { None }; sizes::PB_SLOTS],
             vm_last: [const { None }; VM_LAST_ENTRIES],
             closed_vm_last: false,
@@ -632,6 +1036,7 @@ impl Pools {
                 undisplaced: [false; sizes::PB_SLOTS],
                 inflight: [0; sizes::PB_SLOTS],
                 quarantined: [false; sizes::PB_SLOTS],
+                abandoned: [None; sizes::PB_SLOTS],
                 quarantined_epochs: [const { None }; sizes::PB_SLOTS],
                 vm_last: [const { None }; VM_LAST_ENTRIES],
                 closed_vm_last: false,
@@ -662,6 +1067,28 @@ impl Pools {
     #[allow(dead_code)]
     pub(crate) fn slot_inflight(&self, k: usize) -> u32 {
         self.inflight.get(k).copied().unwrap_or(0)
+    }
+    /// Whether firmware can't reach `uma_lease`'s `FwCoherent` descriptor through slot `k`, so the
+    /// host may read and rewrite it: it was never published, or another lease has retired on the
+    /// slot since and no publication holds it. Other VMs' renders on the slot name their own
+    /// descriptors, so they don't matter, nor does a quarantine the lease isn't part of.
+    #[allow(dead_code)]
+    pub(crate) fn uma_slot_fw_safe(
+        &self,
+        k: usize,
+        uma_lease: &Arc<RenderUmaLease>,
+        published: bool,
+    ) -> bool {
+        if k >= sizes::PB_SLOTS {
+            return false;
+        }
+        !published
+            || (self.retained_uma[k]
+                .as_ref()
+                .is_some_and(|retained| !Arc::ptr_eq(retained, uma_lease))
+                && !self.pending_uma[k]
+                    .as_ref()
+                    .is_some_and(|pending| Arc::ptr_eq(pending, uma_lease)))
     }
     /// Whether slot `k` is healthy, idle, and either fresh or displaced: a render of another
     /// slot published after `k`'s newest render retired normally ([`Self::retire_flight`]).
@@ -1014,10 +1441,11 @@ impl Pools {
         self.pending_uma[k] = uma_lease;
         Ok(())
     }
-    /// Cancels unpublished candidate retention for allocator slot `k`.
+    /// Cancels unpublished candidate retention for allocator slot `k`. Renders still in flight on
+    /// the slot are of the same VM and descriptor and retire through it, so it stays for them.
     #[allow(dead_code)]
     pub(crate) fn cancel_alloc(&mut self, k: usize) {
-        if k < sizes::PB_SLOTS {
+        if k < sizes::PB_SLOTS && self.inflight[k] == 0 {
             self.pending_vms[k] = None;
             self.pending_arenas[k] = None;
             self.pending_uma[k] = None;
@@ -1086,9 +1514,34 @@ impl Pools {
             if j != k && self.slot_seq[j] < seq {
                 self.undisplaced[j] = false;
             }
+            // Published after slot `j`'s passed abort, whose render never runs again: the
+            // engines ran a render of another slot after it.
+            if j != k && self.inflight[j] == 0 && self.abandoned[j].is_some_and(|at| seq > at) {
+                self.release(j);
+            }
         }
         self.retire_epoch(k, binding, completed);
         Ok(())
+    }
+    /// Allocator slot `k`, quarantined by a passed abort, is displaced ([`Self::retire_flight`])
+    /// and healthy again. The aborted flight's leases become its last owners, as its retirement
+    /// would have made them; their firmware records stay quarantined and never recycle. The
+    /// aborted epoch stays retained, and the slot's next render starts a fresh epoch.
+    fn release(&mut self, k: usize) {
+        self.quarantined[k] = false;
+        self.abandoned[k] = None;
+        self.undisplaced[k] = false;
+        self.keep[k] = false;
+        if let Some(vm) = self.pending_vms[k].take() {
+            self.owner_vms[k] = Some(vm);
+        }
+        if let Some(arena) = self.pending_arenas[k].take() {
+            self.owner_arenas[k] = Some(arena);
+        }
+        if let Some(uma) = self.pending_uma[k].take() {
+            self.retained_uma[k] = Some(uma);
+        }
+        self.stats.released += 1;
     }
     /// Whether `epoch` is the last retired epoch of its VM ([`Self::vm_last`]).
     fn is_vm_last(&self, epoch: &Arc<PbEpoch>) -> bool {
@@ -1117,13 +1570,15 @@ impl Pools {
     pub(crate) fn take_closed_vm_last(&mut self) -> bool {
         core::mem::take(&mut self.closed_vm_last)
     }
-    /// Quarantines allocator slot `k` permanently after a passed abort, retaining all leases
-    /// including any fresh epoch published on the aborted flight alongside `owners[k]`.
+    /// Quarantines allocator slot `k` after a passed abort, retaining all leases including any
+    /// fresh epoch published on the aborted flight alongside `owners[k]`, until a render
+    /// published after this retires normally on another slot ([`Self::retire_flight`]).
     #[allow(dead_code)]
     pub(crate) fn quarantine_flight(&mut self, k: usize, pb: Option<Arc<PbEpoch>>) {
         if k < sizes::PB_SLOTS {
             self.inflight[k] = self.inflight[k].saturating_sub(1);
             self.quarantined[k] = true;
+            self.abandoned[k] = Some(self.pub_seq);
             self.keep[k] = false;
             if let Some(uma) = &self.pending_uma[k] {
                 uma.quarantine();
@@ -1254,22 +1709,81 @@ impl Pools {
         }
         remaining
     }
+    /// Lets go of the PB heap of `vm` above its first `base_blocks` blocks, while the VM has no
+    /// render left. From now on its next render starts a fresh epoch instead of reusing one of a
+    /// larger heap.
+    ///
+    /// Returns whether that part of the heap may be unmapped: every epoch that names it was
+    /// displaced from its slot, as [`Self::reclaim_closed`] needs, and is not the last one the
+    /// VM's own context ran ([`Self::vm_last`]), which that context's next InitBM still writes
+    /// back. If not, it is safe once the VM has rendered with a smaller heap.
+    pub(crate) fn release_idle_heap(
+        &mut self,
+        vm: &Arc<super::vm::VmState>,
+        base_blocks: u32,
+    ) -> bool {
+        let grown = |epoch: &Option<Arc<PbEpoch>>| {
+            epoch
+                .as_ref()
+                .is_some_and(|e| Arc::ptr_eq(&e._vm, vm) && e.heap_blocks() > base_blocks)
+        };
+        let of_vm = |lease: &Option<Arc<super::vm::VmState>>| {
+            lease.as_ref().is_some_and(|v| Arc::ptr_eq(v, vm))
+        };
+        let last = self.vm_last.get(vm.slot as usize).and_then(Option::as_ref);
+        // When the VM's last epoch was published. Retirements of different render queue pairs may
+        // be observed out of order, so a grown heap must also have been published before it.
+        let last_seq = (0..sizes::PB_SLOTS)
+            .find(|&k| {
+                last.zip(self.owners[k].as_ref())
+                    .is_some_and(|(last, owner)| Arc::ptr_eq(last, owner))
+            })
+            .map(|k| self.slot_seq[k]);
+        let mut in_use = last.is_none_or(|e| e.heap_blocks() > base_blocks);
+        for k in 0..sizes::PB_SLOTS {
+            in_use |= of_vm(&self.pending_vms[k]) || grown(&self.quarantined_epochs[k]);
+            if grown(&self.owners[k]) {
+                self.keep[k] = false;
+                self.binds[k] = self.binds[k].wrapping_add(1);
+                in_use |= !self.slot_displaced(k)
+                    || last_seq.is_none_or(|seq| seq < self.slot_seq[k]);
+            }
+        }
+        if in_use {
+            return false;
+        }
+        for k in 0..sizes::PB_SLOTS {
+            if of_vm(&self.owner_vms[k]) && self.slot_displaced(k) {
+                self.owner_arenas[k] = None;
+            }
+        }
+        true
+    }
     #[allow(dead_code)]
     pub(crate) fn retire_binding(&mut self, k: usize, epoch: &Arc<PbEpoch>) -> Result {
         *self.owners.get_mut(k).ok_or(EINVAL)? = Some(epoch.clone());
         *self.retained_pb.get_mut(k).ok_or(EINVAL)? = Some(epoch.records_lease());
         Ok(())
     }
-    pub(crate) fn write_stats(&self, f: &mut impl fmt::Write) -> fmt::Result {
+    pub(crate) fn stats(&self) -> PbStats {
+        PbStats {
+            quarantined: self.quarantined.iter().filter(|&&q| q).count() as u64,
+            ..self.stats
+        }
+    }
+
+    pub(crate) fn write_pb_stats(stats: &PbStats, f: &mut impl fmt::Write) -> fmt::Result {
         writeln!(
             f,
-            "pb: M4 private allocators blocks {} requests {} bad {} reused {} fresh {} kept {}",
+            "pb: M4 private allocators blocks {} requests {} bad {} reused {} fresh {} kept {} quarantined {} released {}",
             buffer::MAX_BLOCKS,
-            self.stats.requests,
-            self.stats.bad,
-            self.stats.reused,
-            self.stats.fresh,
-            self.stats.kept
+            stats.requests,
+            stats.bad,
+            stats.reused,
+            stats.fresh,
+            stats.kept,
+            stats.quarantined,
+            stats.released
         )
     }
 }

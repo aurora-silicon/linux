@@ -55,7 +55,7 @@ const USER_LEAF_BITS: u64 = 0x803;
 const MAX_VMS_PER_FILE: u32 = 8;
 
 /// A firmware object aliased at a fixed GVA in every user VM.
-struct ClientAlias {
+pub(crate) struct ClientAlias {
     /// The object (a GEM kernel object); its first `size` bytes are mapped.
     gem: ARef<gem::Object>,
     /// Page-aligned client GVA of the object's first page.
@@ -71,7 +71,7 @@ impl ClientAlias {
     /// The client aliases of the firmware object allocator, validated: whole pages of the
     /// object, inside a range reserved for the kernel, and a leaf word that round-trips exactly
     /// through the shared page-table code.
-    fn collect(objects: &object::Objects, aliases: &mut KVec<ClientAlias>) -> Result {
+    pub(crate) fn collect(objects: &object::Objects, aliases: &mut KVec<ClientAlias>) -> Result {
         let clients = objects.clients();
         if clients.len() > aliases.capacity() {
             return Err(ENOSPC);
@@ -370,9 +370,8 @@ impl Registry {
     /// The driver mappings and reserved ranges of a new VM.
     fn driver_mappings(
         vm: &mmu::Vm,
-        aliases: KVec<ClientAlias>,
+        aliases: &[ClientAlias],
     ) -> Result<(KVec<mmu::KernelMapping>, KVec<Range<u64>>)> {
-        let mut mappings = KVec::with_capacity(aliases.len() + 1, GFP_KERNEL)?;
         // Every M4 client root owns a fresh zeroed 64 KiB context store. It is not a
         // shared firmware object and cannot alias another client's context. The mapping
         // retains its GEM pin until all queues/jobs and deferred closes have retired.
@@ -380,28 +379,31 @@ impl Registry {
         let registered = context.gem.dev().registration_guard().ok_or(ENODEV)?;
         let parent: &kernel::platform::Device<kernel::device::Bound> = registered.as_ref();
         gem::prepare_new_object(&context.gem, parent.as_ref())?;
-        mappings.push(
-            vm.map_at(
+        // One exec lock for the context and every alias. Each mapping pins its own GEM; on a
+        // failure the partial mappings drop after the exec lock is released, and an adopted
+        // tree that failed retains its node (mmu::Vm::map_at_many).
+        let mut maps = KVec::with_capacity(aliases.len() + 1, GFP_KERNEL)?;
+        maps.push(
+            (
                 0x1000000000,
                 0x10000,
-                &context.gem,
+                &*context.gem,
                 mmu::Prot::from_pte(hw::pte::LEAF_NC),
-                false,
-            )?,
+            ),
             GFP_KERNEL,
         )?;
         for alias in aliases {
-            mappings.push(
-                vm.map_at(
+            maps.push(
+                (
                     alias.gva,
                     alias.size,
-                    &alias.gem,
+                    &*alias.gem,
                     mmu::Prot::from_pte(alias.leaf),
-                    false,
-                )?,
+                ),
                 GFP_KERNEL,
             )?;
         }
+        let mappings = vm.map_at_many(&maps)?;
         let ranges = reserved_ranges();
         let mut reserved = KVec::with_capacity(ranges.len(), GFP_KERNEL)?;
         for range in ranges {
@@ -428,6 +430,17 @@ impl Registry {
             .iter()
             .find(|state| state.slot == slot)
             .map(|state| state.id)
+    }
+
+    /// Snapshot of currently open VMs for out-of-lock idle maintenance.
+    /// Pre-allocates before taking the registry lock so no allocation occurs under `vms`.
+    pub(crate) fn snapshot(&self) -> Result<KVec<Arc<VmState>>> {
+        let mut out = KVec::with_capacity(hw::sizes::MAX_VMS as usize, GFP_KERNEL)?;
+        let vms = self.vms.lock();
+        for state in vms.iter() {
+            let _ = out.push_within_capacity(state.clone());
+        }
+        Ok(out)
     }
 
     /// Latches `error` on every VM whose client handle is open. The fail-stop path calls it under
@@ -460,16 +473,8 @@ pub(crate) fn new_vm(
     if gpu.shared.crashed.load(Ordering::Acquire) {
         return Err(EIO);
     }
-    // Reserve outside the device lock: reclaim may wait for a fence whose poller needs it.
-    let mut aliases = KVec::with_capacity(hw::sizes::MAX_CLIENT, GFP_KERNEL)?;
-    // Snapshot only references and metadata under the device lock; map after releasing it.
-    let registry = {
-        let state = gpu.shared.state.lock();
-        let firmware = state.as_ref().ok_or(ENODEV)?;
-        ClientAlias::collect(&firmware.objects, &mut aliases)?;
-        firmware.vms.clone()
-    };
-    let place = Registry::admit(&registry, file_id)?;
+    let registry = &gpu.shared.vms;
+    let place = Registry::admit(registry, file_id)?;
     let id = gpu.ids.vm.next();
     let mut vm = gpu
         .uat
@@ -487,7 +492,7 @@ pub(crate) fn new_vm(
         vm.bo_deferred_cleanup();
     });
     let status = vm.status().ok_or(EINVAL)?.clone();
-    let (mappings, reserved) = Registry::driver_mappings(&vm, aliases)?;
+    let (mappings, reserved) = Registry::driver_mappings(&vm, &gpu.client_aliases)?;
     vm.install_driver_mappings(KVec::new(), reserved)?;
     let idle = IdleVm {
         vm: vm.clone(),
@@ -572,14 +577,12 @@ fn bind_idle(
 
 /// The state of a VM for a new queue.
 pub(crate) fn lookup(gpu: &Gpu, vm: &mmu::Vm) -> Result<Arc<VmState>> {
-    let (registry, factory) = {
-        let state = gpu.shared.state.lock();
-        let firmware = state.as_ref().ok_or(ENODEV)?;
-        (firmware.vms.clone(), firmware.private_factory.clone())
-    };
+    let registry = &gpu.shared.vms;
     let _binding = registry.binding.lock();
     match registry.find(vm) {
-        Err(error) if error == ENOENT => bind_idle(gpu, &registry, factory, vm.id()),
+        Err(error) if error == ENOENT => {
+            bind_idle(gpu, registry, gpu.private_factory.clone(), vm.id())
+        }
         found => found,
     }
 }

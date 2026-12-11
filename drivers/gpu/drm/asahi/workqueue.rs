@@ -554,6 +554,13 @@ impl Job::ver {
         self.event_info.value.increment();
     }
 
+
+    /// Pre-reserve space for the expected number of commands in this job,
+    /// so that add()/add_cb() calls do not trigger per-command KVec reallocs.
+    pub(crate) fn reserve(&mut self, command_count: usize) -> Result {
+        self.pending.reserve(command_count, GFP_KERNEL)?;
+        Ok(())
+    }
     pub(crate) fn add<O: OpaqueCommandObject + 'static>(
         &mut self,
         command: O,
@@ -976,13 +983,11 @@ impl WorkQueue::ver {
         let ring = alloc.shared.array_empty(size as usize)?;
         let mut prio = *raw::PRIORITY.get(priority as usize).ok_or(EINVAL)?;
 
+        let _ = cfg;
         #[ver(G == G14X)]
-        let preempt_auto = cfg.chip_id == 0x6021;
+        let preempt_auto = true;
         #[ver(G != G14X)]
-        let preempt_auto = {
-            let _ = cfg;
-            false
-        };
+        let preempt_auto = false;
         let preempt = match module_parameters::compute_preempt.value() {
             -1 => preempt_auto || debug_enabled(DebugFlags::Debug0),
             value => value != 0,
@@ -1060,7 +1065,7 @@ impl WorkQueue::ver {
             pipe_type,
             size,
             wptr: 0,
-            pending: KVec::new(),
+            pending: KVec::with_capacity(8, GFP_KERNEL)?,
             last_completed_work: None,
             last_token: None,
             event: None,
@@ -1109,6 +1114,7 @@ impl WorkQueue::ver {
         vm_job: Arc<mmu::VmJobGuard>,
         vm_bind: Arc<mmu::VmBind>,
     ) -> Result<Job::ver> {
+        let pending = KVec::with_capacity(2, GFP_KERNEL)?;
         let mut inner = self.inner.lock();
 
         if inner.event.is_none() {
@@ -1148,7 +1154,7 @@ impl WorkQueue::ver {
                 info_ptr: self.info_pointer,
             },
             start_value,
-            pending: KVec::new(),
+            pending,
             event_count: 0,
             committed: false,
             submitted: false,
@@ -1403,15 +1409,19 @@ impl WorkQueue for WorkQueue::ver {
 
 /// Returns whether writing `count` ring entries from `wptr` would move the write pointer onto
 /// `doneptr`, the firmware's done pointer, in a ring of `size` entries.
+///
+/// O(1) modular range check: `doneptr` lies in `(wptr, wptr + count] mod size`.
 fn ring_reaches_done(wptr: u32, count: usize, size: u32, doneptr: u32) -> bool {
-    let mut wptr = wptr;
-    for _ in 0..count {
-        wptr = (wptr + 1) % size;
-        if wptr == doneptr {
-            return true;
-        }
+    if count == 0 || size == 0 || doneptr >= size || wptr >= size {
+        return false;
     }
-    false
+    // Forward distance from wptr to doneptr, excluding wptr itself.
+    let distance = if doneptr > wptr {
+        doneptr - wptr - 1
+    } else {
+        size - wptr - 1 + doneptr
+    };
+    (distance as usize) < count
 }
 
 #[kunit_tests(asahi_legacy_inline_workqueue)]
@@ -1429,10 +1439,45 @@ mod tests {
         assert!(ring_reaches_done(5, 3, 8, 6));
         assert!(ring_reaches_done(5, 3, 8, 0));
         assert!(!ring_reaches_done(5, 3, 8, 1));
-        // A done pointer outside the ring never matches here; submit() refuses it on its own
-        // (`doneptr >= size`) before asking.
+    }
+
+    #[test]
+    fn ring_reaches_done_zero_count_is_always_false() {
+        assert!(!ring_reaches_done(0, 0, 8, 1));
+        assert!(!ring_reaches_done(5, 0, 8, 6));
+        assert!(!ring_reaches_done(0, 0, 8, 0));
+    }
+
+    #[test]
+    fn ring_reaches_done_full_ring_wrap() {
+        // Writing 7 entries in a ring of 8 starting from 6: covers slots 7,0,1,2,3,4,5.
+        assert!(ring_reaches_done(6, 7, 8, 7));
+        assert!(ring_reaches_done(6, 7, 8, 0));
+        assert!(ring_reaches_done(6, 7, 8, 5));
+        // Slot 6 (the starting wptr) is not written.
+        assert!(!ring_reaches_done(6, 7, 8, 6));
+    }
+
+    #[test]
+    fn ring_reaches_done_single_entry() {
+        // Writing 1 entry from slot 3 covers only slot 4.
+        assert!(ring_reaches_done(3, 1, 8, 4));
+        assert!(!ring_reaches_done(3, 1, 8, 3));
+        assert!(!ring_reaches_done(3, 1, 8, 5));
+        // Wrap: writing 1 entry from slot 7 covers only slot 0.
+        assert!(ring_reaches_done(7, 1, 8, 0));
+        assert!(!ring_reaches_done(7, 1, 8, 7));
+        assert!(!ring_reaches_done(7, 1, 8, 1));
+    }
+
+    #[test]
+    fn ring_reaches_done_out_of_range_is_false() {
+        // doneptr >= size or wptr >= size are out of range; submit() rejects
+        // them before calling, but the function must still return false.
         assert!(!ring_reaches_done(5, 3, 8, 8));
         assert!(!ring_reaches_done(5, 3, 8, u32::MAX));
+        assert!(!ring_reaches_done(8, 3, 8, 1));
+        assert!(!ring_reaches_done(u32::MAX, 3, 8, 1));
     }
 
     #[test]

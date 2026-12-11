@@ -132,6 +132,7 @@ jobs:
       build: ${{ steps.plan.outputs.build }}
       localversion: ${{ steps.plan.outputs.localversion }}
       pkgbase: ${{ steps.plan.outputs.pkgbase }}
+      build_runner: ${{ steps.plan.outputs.build_runner }}
       smoke_shards: '[0,1,2,3,4,5,6,7,8,9,10,11]'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -144,6 +145,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           EVENT: ${{ github.event_name }}
           REF: ${{ github.ref }}
           REF_NAME: ${{ github.ref_name }}
@@ -213,9 +215,17 @@ jobs:
           nightly) lv=-aurora-nightly; pkg=linux-aurora-nightly-bin ;;
           *) lv=-aurora-ci; pkg=linux-aurora-ci-bin ;;
           esac
+          if [[ ( "$GCP_ENABLED" == on && "$REF" == refs/heads/main && ( "$EVENT" == push || "$EVENT" == schedule || "$EVENT" == workflow_dispatch ) ) ||
+                ( "$EVENT" == workflow_dispatch && "$PUBLISH" == none && "$BUILD_RUNNER" == gcp ) ]]; then
+            build_runner=aurora-gcp-arm64
+          elif [[ "$REPO" == aurora-silicon/linux && ( "$EVENT" != pull_request || "$HEAD_REPO" == "$REPO" ) ]]; then
+            build_runner=namespace-profile-linux-arm64-8x16
+          else
+            build_runner=ubuntu-24.04-arm
+          fi
           {
             echo "channel=$channel"; echo "sha=$sha"; echo "build=$build"
-            echo "localversion=$lv"; echo "pkgbase=$pkg"
+            echo "localversion=$lv"; echo "pkgbase=$pkg"; echo "build_runner=$build_runner"
           } | tee -a "$GITHUB_OUTPUT"
 
   build:
@@ -223,7 +233,7 @@ jobs:
     outputs:
       artifact: ${{ steps.upload.outputs.artifact-id }}
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.build == 'true' }}
-    runs-on: ${{ ((vars.AURORA_GCP_ARM64 == 'on' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) || (github.event_name == 'workflow_dispatch' && inputs.publish == 'none' && inputs.build_runner == 'gcp')) && 'aurora-gcp-arm64' || 'ubuntu-24.04-arm' }}
+    runs-on: ${{ needs.plan.outputs.build_runner }}
     timeout-minutes: 345
     concurrency:
       group: kernel-release-build-${{ (needs.plan.outputs.channel == 'edge' || needs.plan.outputs.channel == 'nightly') && needs.plan.outputs.channel || github.run_id }}
@@ -243,7 +253,7 @@ jobs:
           df -h / "$GITHUB_WORKSPACE"
 
       - name: Install build dependencies
-        if: runner.environment == 'github-hosted'
+        if: needs.plan.outputs.build_runner != 'aurora-gcp-arm64'
         run: |
           if [ -d /etc/apt/sources.list.d ]; then
             sudo find /etc/apt/sources.list.d -maxdepth 1 -type f ! -name 'ubuntu.sources' -delete
@@ -255,7 +265,7 @@ jobs:
             fakeroot libarchive-tools
 
       - name: Install makepkg (for make pacman-pkg)
-        if: runner.environment == 'github-hosted'
+        if: needs.plan.outputs.build_runner != 'aurora-gcp-arm64'
         continue-on-error: true
         # makepkg looks pacman up at start and exits without it.
         run: sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 makepkg pacman-package-manager
@@ -272,7 +282,7 @@ jobs:
           rustc --version
 
       - name: Use the persistent compiler and toolchain caches
-        if: runner.environment == 'self-hosted'
+        if: needs.plan.outputs.build_runner == 'aurora-gcp-arm64'
         id: persistent
         shell: bash
         run: |
@@ -291,7 +301,7 @@ jobs:
           if [ -f "$tc/.ready" ]; then echo 'cache-hit=true' >> "$GITHUB_OUTPUT"; fi
 
       - name: Check the persistent compiler seed
-        if: runner.environment == 'self-hosted'
+        if: needs.plan.outputs.build_runner == 'aurora-gcp-arm64'
         id: seed
         env:
           SEED_PREFIX: linux-release-arm64-ccache-seed-v1-${{ env.LLVM_SHA256 }}-
@@ -330,7 +340,7 @@ jobs:
           SEED_PATH: ${{ steps.seed.outputs.path }}
           SEED_READY: ${{ steps.seed.outputs.ready }}
           RESTORED_KEY: ${{ steps.seed-restore.outputs.cache-matched-key }}
-          PRIME: ${{ runner.environment == 'self-hosted' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.seed-restore.outputs.cache-hit != 'true' }}
+          PRIME: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.seed-restore.outputs.cache-hit != 'true' }}
         run: |
           set -euo pipefail
           if [[ "$SEED_READY" != true && -z "$RESTORED_KEY" && "$PRIME" != true ]]; then
@@ -342,7 +352,7 @@ jobs:
           fi
 
       - name: Restore toolchain cache
-        if: runner.environment == 'github-hosted'
+        if: needs.plan.outputs.build_runner != 'aurora-gcp-arm64'
         id: tc-cache
         uses: actions/cache@v4
         with:
@@ -380,13 +390,14 @@ jobs:
         env:
           LOCALVERSION: ${{ needs.plan.outputs.localversion }}
           PKGBASE: ${{ needs.plan.outputs.pkgbase }}
+          BUILD_RUNNER: ${{ needs.plan.outputs.build_runner }}
         run: |
           set -euo pipefail
           tc="${TOOLCHAIN_ROOT:-$HOME/tc}"
           export PATH="$tc/llvm/bin:$tc/pahole/bin:$tc/bindgen/bin:$PATH"
           export LD_LIBRARY_PATH="$tc/pahole/lib:$tc/llvm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           export LIBCLANG_PATH="$tc/llvm/lib"
-          if [[ "$RUNNER_ENVIRONMENT" == self-hosted ]]; then
+          if [[ "$BUILD_RUNNER" == aurora-gcp-arm64 ]]; then
             JOBS=$(nproc)
             if [[ "$JOBS" != 32 ]]; then
               echo "::error::The GCP release runner exposed $JOBS CPUs. Expected 32."

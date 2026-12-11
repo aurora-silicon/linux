@@ -1,13 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-only
 static bool timeout_during_resume;
+static bool resume_sync_saw_unquiesce_pending;
+static bool resume_sync_clears_unquiesce;
 static unsigned int hci_resumes;
 static int hci_resume_sync(struct hci_dev *h)
 {
 	hci_resumes++;
+	resume_sync_saw_unquiesce_pending = active->unquiesce_pending;
+	if (resume_sync_clears_unquiesce)
+		active->unquiesce_pending = false;
 	if (timeout_during_resume)
 		hci_cmd_timeout(&h->cmd_timer.work);
 	return resume_error;
 }
+#define bcm4377_hci_close(h) ({int _r; in_close++; _r=(bcm4377_hci_close)(h); in_close--; _r;})
 static int hci_dev_close_sync(struct hci_dev *h) {assert(req_locked);h->flags&=~HCI_UP;return bcm4377_hci_close(h);}
 static int hci_dev_open_sync(struct hci_dev *h) {assert(req_locked);int e=bcm4377_hci_open(h);if(!e)e=bcm4377_hci_post_init(h);if(!e)h->flags|=HCI_UP;return e;}
 static void deliver_work(struct bcm4377_data *b) {if(b->resume_work.queued){b->resume_work.queued=0;bcm4377_resume_recovery_work(&b->resume_work);}}
@@ -265,6 +271,170 @@ int main(int argc,char **argv) {
 		assert(b.irq_blocked && !b.rom_ready && !b.power_lost_work.queued);
 		assert(!hci_resumes && !flr_count && !rom_cfg_calls && !rom_reads);
 		assert(irq_disable_count == 1 && irq_enable_count == 1);
+		break;
+	case 58:
+		/* s2idle with reset private windows on a low-window radio prepares ROM boot. */
+		assert(!bcm4377_suspend(&dev));
+		b.windows_reset = true;
+		b.irq_blocked = true;
+		rom_stage = 2;
+		rom_rti = 2;
+		assert(!bcm4377_resume(&dev));
+		assert(!b.windows_reset && b.needs_reset && b.rom_ready && !b.irq_blocked);
+		assert(b.power_lost_work.queued && !b.quiesced && !unquiesces && !hci_resumes);
+		assert(flr_count == 1 && rom_reads == 4 && rom_cfg_calls == 2);
+		assert(irq_disable_count == 1 && irq_enable_count == 1);
+		run_power_lost_work(&b);
+		assert(reset_count == 1 && hci_resumes == 1 && !b.needs_reset);
+		break;
+	case 59:
+		/* High-window radio in boot ROM after s2idle reset boots without FLR. */
+		b.dma_window_base = 1ULL << 40;
+		assert(!bcm4377_suspend(&dev));
+		b.windows_reset = true;
+		b.irq_blocked = true;
+		assert(!bcm4377_resume(&dev));
+		assert(!b.windows_reset && b.needs_reset && b.rom_ready && !b.irq_blocked);
+		assert(b.power_lost_work.queued && !b.quiesced && !unquiesces && !hci_resumes);
+		assert(!flr_count && rom_reads == 2 && rom_cfg_calls == 1);
+		assert(irq_disable_count == 1 && irq_enable_count == 1);
+		run_power_lost_work(&b);
+		assert(reset_count == 1 && hci_resumes == 1 && !b.needs_reset);
+		break;
+	case 60:
+		/* High-window radio with reset windows but live firmware keeps retained path. */
+		b.dma_window_base = 1ULL << 40;
+		assert(!bcm4377_suspend(&dev));
+		b.windows_reset = true;
+		b.irq_blocked = true;
+		rom_stage = 2;
+		rom_rti = 2;
+		assert(!bcm4377_resume(&dev));
+		assert(!b.windows_reset && !b.needs_reset && !b.rom_ready && !b.irq_blocked);
+		assert(!b.power_lost_work.queued && !flr_count && rom_reads == 2);
+		assert(unquiesces == 1 && hci_resumes == 1 && !b.quiesced);
+		assert(irq_disable_count == 1 && irq_enable_count == 1);
+		break;
+	case 61:
+		/* High-window ROM check failure keeps irq_blocked and skips UNQUIESCE. */
+		b.dma_window_base = 1ULL << 40;
+		assert(!bcm4377_suspend(&dev));
+		b.windows_reset = true;
+		b.irq_blocked = true;
+		pci_command = 0;
+		assert(bcm4377_resume(&dev) == -EIO);
+		assert(!b.windows_reset && b.irq_blocked && !b.rom_ready && !b.quiesced);
+		assert(!b.power_lost_work.queued && !flr_count && !unquiesces && !hci_resumes);
+		assert(irq_disable_count == 1 && irq_enable_count == 1);
+		break;
+	case 62:
+		/* High-window dark wake after s2idle power-loss resume finishes in suspend. */
+		b.dma_window_base = 1ULL << 40;
+		assert(!bcm4377_suspend(&dev));
+		b.windows_reset = true;
+		b.irq_blocked = true;
+		assert(!bcm4377_resume(&dev));
+		assert(b.power_lost_work.queued && !reset_count);
+		workqueues_frozen = true;
+		assert(!bcm4377_suspend(&dev));
+		assert(!b.power_lost_work.queued && reset_count == 1 && locked_resets == 1);
+		assert(hci_resumes == 1 && quiesces == 2 && b.quiesced && !warnings);
+		assert(!b.needs_reset && !b.reset_with_pci_lock && (h.flags & HCI_UP));
+		break;
+	case 63:
+		/* Closed HCI quiesces once, re-asserts QUIESCE on consecutive retained
+		 * sleeps without UNQUIESCE on resume, and unquiesces on subsequent open. */
+		req_locked = true;
+		assert(!hci_dev_close_sync(&h));
+		req_locked = false;
+		assert(b.hci_quiesced && !b.quiesced && quiesces == 1 && !unquiesces);
+		resume_cycle(&dev);
+		assert(b.hci_quiesced && !b.quiesced && quiesces == 2 && !unquiesces);
+		resume_cycle(&dev);
+		assert(b.hci_quiesced && !b.quiesced && quiesces == 3 && !unquiesces);
+		req_locked = true;
+		assert(!hci_dev_open_sync(&h));
+		req_locked = false;
+		assert(!b.hci_quiesced && unquiesces == 1 && !b.needs_reset);
+		break;
+	case 64:
+		/* Closed HCI open fails closed with -ENODEV when MMIO is absent. */
+		req_locked = true;
+		assert(!hci_dev_close_sync(&h));
+		pci_command = 0;
+		assert(bcm4377_hci_open(&h) == -ENODEV);
+		req_locked = false;
+		assert(!b.hci_quiesced && b.needs_reset && !unquiesces);
+		break;
+	case 65:
+		/* Firmware power-loss resume clears hci_quiesced alongside quiesced. */
+		req_locked = true;
+		assert(!hci_dev_close_sync(&h));
+		req_locked = false;
+		assert(b.hci_quiesced && quiesces == 1);
+		assert(!bcm4377_suspend(&dev));
+		assert(b.hci_quiesced && b.quiesced && quiesces == 2);
+		firmware_resume = true;
+		assert(!bcm4377_resume(&dev));
+		assert(!b.hci_quiesced && !b.quiesced && !b.unquiesce_pending && b.needs_reset && !unquiesces);
+		break;
+	case 66:
+		/* Reopen after close-path quiesce holds unquiesce_pending across ring
+		 * creation so bcm4377_enqueue() does not clobber UNQUIESCE with AWAKE,
+		 * and clears it once open_rings returns (both success and failure).
+		 * Retained resume likewise holds unquiesce_pending across hci_resume_dev(),
+		 * skipping the settle wait when a completion cleared it and waiting only
+		 * when no completion arrived. */
+		req_locked = true;
+		assert(!hci_dev_close_sync(&h));
+		assert(b.hci_quiesced && !b.unquiesce_pending);
+		assert(!hci_dev_open_sync(&h));
+		assert(open_rings_saw_unquiesce_pending && !b.unquiesce_pending && !b.hci_quiesced);
+		assert(!hci_dev_close_sync(&h));
+		rings_error = -ETIMEDOUT;
+		reset_error = -EIO;
+		assert(bcm4377_hci_open(&h) == -EIO);
+		assert(open_rings_saw_unquiesce_pending && !b.unquiesce_pending && b.needs_reset);
+		rings_error = 0;
+		reset_error = 0;
+		b.needs_reset = false;
+		h.flags |= HCI_UP;
+		req_locked = false;
+		resume_sync_clears_unquiesce = true;
+		resume_cycle(&dev);
+		assert(resume_sync_saw_unquiesce_pending && !b.unquiesce_pending && !unquiesce_waits);
+		resume_sync_clears_unquiesce = false;
+		resume_cycle(&dev);
+		assert(resume_sync_saw_unquiesce_pending && !b.unquiesce_pending && unquiesce_waits == 1);
+		break;
+	case 67:
+		/* In-band MSI remote wakeup applies only to suspend-to-idle: firmware-driven
+		 * deep sleep (S2R) and hibernation quiesce cleanly even when power/wakeup is
+		 * enabled, while s2idle still arms the wake IRQ and aborts on arming error. */
+		fixture_wakeup = true;
+		wake_irq_error = -EOPNOTSUPP;
+		firmware_suspend = true;
+		pm_suspend_target_state = PM_SUSPEND_MEM;
+		/* The HCI filter is still programmed; only the IRQ stays unarmed. */
+		assert(bcm4377_hci_wakeup(&h));
+		assert(!bcm4377_suspend(&dev));
+		assert(!wake_irq_calls && !b.wake_armed && !pci_save_calls);
+		assert(b.quiesced && quiesces == 1);
+		assert(!bcm4377_resume(&dev));
+		firmware_suspend = false;
+		/* The HCI core asks at PM_SUSPEND_PREPARE, before the target is set. */
+		pm_suspend_target_state = PM_SUSPEND_ON;
+		assert(bcm4377_hci_wakeup(&h));
+		pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+		wake_irq_error = 0;
+		assert(bcm4377_hci_wakeup(&h));
+		assert(!bcm4377_suspend(&dev));
+		assert(wake_irq_calls == 1 && b.wake_armed && pci_save_calls == 1 && quiesces == 1);
+		assert(!bcm4377_resume(&dev));
+		assert(!b.wake_armed);
+		wake_irq_error = -EIO;
+		assert(bcm4377_suspend(&dev) == -EIO);
+		assert(wake_irq_calls == 2 && !b.wake_armed && pci_save_calls == 1);
 		break;
  default:abort();
  }
