@@ -21,7 +21,7 @@
  *
  * Authors: Rhys Kidd
  */
-#include "priv.h"
+#include "gp100.h"
 
 #include <core/option.h>
 #include <subdev/gpio.h>
@@ -36,15 +36,6 @@
 #define GP100_FAN_PWM_ACT_DUTY		0x10eb24
 #define GP100_FAN_PWM_MASK		0x00001fff
 #define GP100_FAN_PWM_TRIGGER		BIT(31)
-
-#define gp100_therm(p) container_of((p), struct gp100_therm, base)
-struct gp100_therm {
-	struct nvkm_therm base;
-	bool hw_fan_ctrl;
-	bool fan_degraded;
-	bool probe_done;
-	bool logged_fallback;
-};
 
 static int
 gp100_temp_get(struct nvkm_therm *therm)

@@ -107,7 +107,8 @@ ASAHI_TESTS = {
                                    'drop-floor'), out()),
     'nouveau-gp102-clkgate-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('skip-surprise-guard', 'elcg-leave-run',
-                                   'fini-skip-disable', 'oob-engine',
+                                   'elcg-no-restore', 'sys-no-restore',
+                                   'fini-without-enable', 'oob-engine',
                                    'elcg-gate-sec2', 'dedup-engine'), out()),
     'nouveau-gp10x-devfreq-load-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('no-nesting', 'drop-open-interval',
