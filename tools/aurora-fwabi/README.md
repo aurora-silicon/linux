@@ -140,7 +140,7 @@ that must fail.
   (today: `fw/workqueue.rs`, `fw/microseq.rs`, `fw/vertex.rs`,
   `fw/fragment.rs`, `fw/compute.rs`, `fw/event.rs`, `fw/channels.rs`,
   `fw/buffer.rs` and `fw/initdata.rs`), and so is a driver file whose every `#[ver]` gates the code
-  that fills such a field (`buffer.rs`, `queue/mod.rs`, `workqueue.rs`). A `#[ver]` on an
+  that fills such a field (`buffer.rs`, `workqueue.rs`). A `#[ver]` on an
   assignment `s.<field> = ...` in a covered struct's `impl Default` counts when
   it repeats that field's own condition.
 
@@ -182,6 +182,12 @@ that must fail.
 - `gpu-g14-queues-check.py`: the queue numbers, ring places, timeout record, per-command
   record, FwUtil tunables and auxiliary operating-point table shape of the M1/M2 27.2 driver
   against `drivers/gpu/drm/asahi/gpu-g14-queues.json` (the macOS 27.2 driver and firmware).
+
+- `gpu-g14-values-check.py`: single words the M1/M2 27.2 driver writes (two compute-command
+  words, a power-policy word, the growth reply, the scene's user buffer) against
+  `drivers/gpu/drm/asahi/gpu-g14-values.json`, and the constants that name a 13.5 struct's
+  size or offset against the layout `gpu-ver-layout-check.py` proves (the user buffer both
+  ways: the 13.5 `Scene.user_buffer` offset and an 8-byte address macOS writes there).
 
 - `gpu-image-check.py`: `drivers/gpu/drm/asahi/gpu-fw-images.json` (per
   firmware build, GPU image, role and silicon revision member, the loaded

@@ -51,8 +51,8 @@ GATE = '        #[ver(V >= V13_2 && G < G14X)]\n        pub(crate) unk_84_0: u32
 BF = 'drivers/gpu/drm/asahi/fw/buffer.rs'
 BF_INFO = '#[ver(V < V13_0B4 || G >= G14X)]\n        pub(crate) unk_1c'
 BF_SCENE = '#[ver(V >= V13_3)]\n        pub(crate) unk_28'
-QM = 'drivers/gpu/drm/asahi/queue/mod.rs'
-QM_INIT = '#[ver(V >= V13_0B4)]\n                counter: AtomicU64::new(0)'
+DB = 'drivers/gpu/drm/asahi/buffer.rs'
+DB_INFO = '#[ver(V < V13_0B4 || G >= G14X)]\n                    unk_1c: 0x0,'
 ID = 'drivers/gpu/drm/asahi/fw/initdata.rs'
 ID_A = '#[ver(V >= V13_0B4)]\n        pub(crate) clocks_per_period_2'
 ID_ROOT = '#[ver(V >= V13_0B4)]\n        pub(crate) ver_info'
@@ -80,7 +80,7 @@ SOURCE_MUTATIONS = {
     'stmt-gate': (EV, EV_STMT, EV_STMT.replace('V13_0B4', 'V13_3')),
     'buffer-info-gate': (BF, BF_INFO, BF_INFO.replace('G >= G14X', 'G >= G14')),
     'buffer-scene-gate': (BF, BF_SCENE, BF_SCENE.replace('V13_3', 'V13_0B4 && G < G14X')),
-    'driver-gate': (QM, QM_INIT, QM_INIT.replace('V13_0B4', 'V13_3')),
+    'driver-gate': (DB, DB_INFO, DB_INFO.replace('V13_0B4', 'V13_3')),
     'run-no-gate': (VX, RV_GATE, RV_GATE.replace('        #[ver(V >= V13_0B4)]\n', '', 1)),
 }
 
