@@ -18,7 +18,11 @@ field, a moved G18G perf offset and a new unclassified hardware-data write
 must each fail. Status B and policy: a dropped status B access, a moved
 recovery word, a wrong 26B123 policy band delta and a wrong 26B123 status
 config band delta must each fail. A dropped FastDie mask field and a size
-that no longer equals its allocation-table entry must fail.
+that no longer equals its allocation-table entry must fail. Copies: a
+COMMON26_ copy in the G17 table-model builder that drifts from its proven
+G18G_26A428_ value, one stored at another width, and one the g18 source sets
+through a layout table but the copy stores at a width the facts do not prove
+must each fail, as must a wrong or missing page-table level descriptor size.
 
 Usage: tools/aurora-fwabi/gpu-struct-check-tests.py [--mutation NAME]
 """
@@ -28,6 +32,7 @@ import importlib.util
 import json
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -76,6 +81,8 @@ DRIVER_MUTATIONS = {
     'hand-offset': lambda t: sub_const(t, 'ROOT_STATUS_A', '0xa0'),
     'hand-root-size': lambda t: sub_const(t, 'ROOT_SIZE_SECONDARY', '0x0d0'),
     'hand-g18g-root-size': lambda t: sub_const(t, 'G18G_26A428_ROOT_SIZE', '0xc0'),
+    'hand-level-size': lambda t: sub_const(t, 'UAT_LEVEL_DESC_SIZE', '0x18'),
+    'hand-level-gone': lambda t: t.replace('const UAT_LEVEL_DESC_SIZE:', 'const UAT_LEVEL_DESC_BYTES:', 1),
     'hand-status-offset': lambda t: sub_const(t, 'G18G_26A428_STATUS_B_RECOVERY_HOST', '0x4af4'),
     'hand-band': lambda t: t.replace('band(0x2fb4, 0x6da0, 0x18, Evidence::KextProven)',
                                      'band(0x2fb4, 0x6da0, 0x10, Evidence::KextProven)', 1),
@@ -90,6 +97,23 @@ DRIVER_MUTATIONS = {
                                           '    put_u64(out, MAIN_REPEATED_1, repeated);\n'
                                           '    put_u64(out, MAIN_REPEATED_1 + 0x8, repeated);\n', 1),
 }
+# (file under drivers/gpu/drm/asahi, old text, new text): a copy that drifts from the proven value.
+COPY_MUTATIONS = {
+    'copy-m5': ('m5/initdata.rs', 'const MAIN_SECONDARY_KIND: usize = 0x300;', 'const MAIN_SECONDARY_KIND: usize = 0x304;'),
+    'copy-g17': ('g17/fw/m5/initdata.rs', 'const MAIN_SECONDARY_KIND: usize = 0x300;', 'const MAIN_SECONDARY_KIND: usize = 0x308;'),
+    # Same name and value, another field: the copy is stored at another width.
+    'copy-use': ('m5/initdata.rs', 'put_u64(out, G18G_26A428_MAIN_SECONDARY_POLICY_PTR,',
+                 'put_u32(out, G18G_26A428_MAIN_SECONDARY_POLICY_PTR,'),
+    'copy-level-size': ('m5/initdata.rs', 'const UAT_LEVEL_DESC_SIZE: usize = 0x20;',
+                        'const UAT_LEVEL_DESC_SIZE: usize = 0x28;'),
+    # A COMMON26_ copy (COPY_ALIASES) that drifts, is stored at another width, or exceeds the proven width.
+    'copy-alias': ('g17/fw/m5/initdata.rs', 'const COMMON26_HW_CHIP_ID_OFFSET: usize = 0xfb0;',
+                   'const COMMON26_HW_CHIP_ID_OFFSET: usize = 0xfb4;'),
+    'copy-alias-use': ('g17/fw/m5/initdata.rs', 'put_u32(g18, COMMON26_HW_CHIP_ID_OFFSET,',
+                       'put_u64(g18, COMMON26_HW_CHIP_ID_OFFSET,'),
+    'copy-alias-width': ('g17/fw/m5/initdata.rs', 'put_u32(status_config, COMMON26_STATUS_CONFIG_LINK_WORD,',
+                         'put_u64(status_config, COMMON26_STATUS_CONFIG_LINK_WORD,'),
+}
 TABLE_MUTATIONS = {
     'table-wrong-role': lambda: chk.WRITES.__setitem__(
         next(i for i, w in enumerate(chk.WRITES) if w[1] == 'MAIN_BUNDLE_VIEWS'),
@@ -99,7 +123,7 @@ TABLE_MUTATIONS = {
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--mutation', choices=sorted(FACT_MUTATIONS | DRIVER_MUTATIONS | TABLE_MUTATIONS))
+    ap.add_argument('--mutation', choices=sorted(FACT_MUTATIONS | DRIVER_MUTATIONS | TABLE_MUTATIONS | COPY_MUTATIONS))
     a = ap.parse_args()
     facts = json.loads(chk.FACTS.read_text())
     text = chk.SOURCE.read_text()
@@ -112,6 +136,19 @@ def main():
         text = new
     if a.mutation in TABLE_MUTATIONS:
         TABLE_MUTATIONS[a.mutation]()
+    tmp = None
+    if a.mutation in COPY_MUTATIONS:
+        f, old, new = COPY_MUTATIONS[a.mutation]
+        tmp = tempfile.TemporaryDirectory()
+        for name in chk.COPY_FILES:
+            dst = Path(tmp.name) / name
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            src = (chk.COPIES_STEM / name).read_text()
+            if name == f:
+                assert src.count(old) == 1, f'mutation {a.mutation} did not apply'
+                src = src.replace(old, new)
+            dst.write_text(src)
+        chk.COPIES_STEM = Path(tmp.name)
     errors, notes = chk.check(text, facts)
     print('\n'.join(errors))
     assert not errors, 'the G17P init-data layout differs from the builder fields'
@@ -125,13 +162,21 @@ def main():
     assert ('g18/fw/initdata.rs', 'HW_PERF_VOLTAGE_DELTA') in chk.BINDINGS
     assert ('g18/fw/initdata.rs', 'G17P_SKSM_QID_CONFIG_2700_OFFSET') not in chk.BINDINGS  # not built
     assert all('hw_objects' in b for b in facts['builds']), 'every build carries hardware-data facts'
-    assert all('access' in b['hw_objects']['status_b'] for b in facts['builds']), 'status B access facts'
+    assert all('access' in b['hw_objects']['status_b'] for b in facts['builds'] if b['profile'] in chk.ALL), 'status B access facts'
     assert ('g18/fw/initdata.rs', 'G18G_26A428_STATUS_B_RECOVERY_EPOCH') in chk.BINDINGS
     assert chk.bands(text, 'G18G_26B123_POLICY_BANDS'), 'the 26B123 policy bands parse'
     assert chk.bands(text, 'G18G_26B123_STATUS_CONFIG_BANDS'), 'the 26B123 status config bands parse'
     assert ('g18/fw/initdata.rs', 'G18G_26A428_STATUS_CONFIG_LINK_PTR') in chk.BINDINGS
     assert ('g18/fw/initdata.rs', 'FASTDIE_LIVE_KI_DT') in chk.BINDINGS
     assert ('g18/fw/initdata.rs', 'M5_25G76_HW_DATA_SIZE') in chk.BINDINGS
+    assert ('m5/initdata.rs', 'MAIN_SECONDARY_KIND') in chk.BINDINGS
+    assert ('g17/fw/m5/initdata.rs', 'MAIN_SECONDARY_KIND') in chk.BINDINGS
+    assert ('g17/fw/m5/initdata.rs', 'COMMON26_HW_CHIP_ID_OFFSET') in chk.BINDINGS
+    assert ('g17/fw/m5/initdata.rs', 'COMMON26_STATUS_CONFIG_LINK_PTR') in chk.BINDINGS
+    assert ('g17/fw/m5/initdata.rs', 'COMMON26_FWCTL_RING_OFFSET') not in chk.BINDINGS  # G18G twin not proven
+    assert ('g17/fw/m5/initdata.rs', 'M5_POLICY_STATE_PTR') not in chk.BINDINGS  # another chip, no alias
+    assert all((f, 'UAT_LEVEL_DESC_SIZE') in chk.BINDINGS for f in chk.COPY_FILES)
+    assert len(chk.copies(text)) >= 84, f'only {len(chk.copies(text))} copies found'
     print(f'PASS: {len(writes)} classified encoder writes; {len(chk.BINDINGS)} G17P/G18G layout constants bound')
     return 0
 

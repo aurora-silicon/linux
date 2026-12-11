@@ -287,10 +287,13 @@ static inline bool pmp_floor_drop_confirmed(unsigned long long resp, unsigned lo
  * two SOC-DEV-DVFS entries; the floor is requested on the second (PACC0).
  * Where a second P-cluster client (PACC1) is named once too, it is the third
  * entry, and a report that floors every CPU client also uses it.
+ * Ordered (T6031) tables also accept EACC for EACC0 and must give the CPU
+ * clients those first entries.
  * Returns NULL when admitted, else the refusal reason.
  */
 #define PMP_FLOOR_REC_SIZE	0x7c	/* soc-device record */
 #define PMP_FLOOR_REC_NAME	0x74	/* its 8-byte, NUL-padded name */
+#define PMP_FLOOR_REC_DVFS	0x2c	/* u32: nonzero takes the next SOC-DEV-DVFS entry */
 #define PMP_FLOOR_RANGE_SIZE	32	/* ptd-range record: id, base, count, name at 16 */
 #define PMP_FLOOR_RANGE_NAME	16
 #define PMP_FLOOR_RANGE_BASE	4
@@ -351,23 +354,30 @@ static inline unsigned int pmp_floor_le32(const unsigned char *p)
 	       (unsigned int)p[2] << 16 | (unsigned int)p[3] << 24;
 }
 
-/* Number of soc-device records named @name. */
-static inline unsigned int pmp_floor_name_count(const unsigned char *t, size_t len,
-						const char *name)
+/* The records named @a or @b (macOS 27.2 renames EACC0 to EACC); *@rec is the last. */
+static inline unsigned int pmp_floor_named_count(const unsigned char *t, size_t len,
+						 const char *a, const char *b,
+						 const unsigned char **rec)
 {
-	char want[8] = { 0 };
+	char wa[8] = { 0 }, wb[8] = { 0 };
 	unsigned int i, found = 0;
 	size_t pos;
 
-	for (i = 0; i < sizeof(want) && name[i]; i++)
-		want[i] = name[i];
+	*rec = NULL;
+	for (i = 0; i < sizeof(wa) && a[i]; i++)
+		wa[i] = a[i];
+	for (i = 0; i < sizeof(wb) && b[i]; i++)
+		wb[i] = b[i];
 	for (pos = 0; pos + PMP_FLOOR_REC_SIZE <= len; pos += PMP_FLOOR_REC_SIZE)
-		if (!memcmp(t + pos + PMP_FLOOR_REC_NAME, want, sizeof(want)))
+		if (!memcmp(t + pos + PMP_FLOOR_REC_NAME, wa, sizeof(wa)) ||
+		    !memcmp(t + pos + PMP_FLOOR_REC_NAME, wb, sizeof(wb))) {
 			found++;
+			*rec = t + pos;
+		}
 	return found;
 }
 
-/* Bitmask of CPU-client soc-device records (EACC0, PACC0, PACC1) in @ps_group. */
+/* Bitmask of CPU-client soc-device records (EACC0/EACC, PACC0, PACC1) in @ps_group. */
 static inline unsigned long long pmp_floor_cpu_ps_mask(const unsigned char *dev,
 						       size_t dlen,
 						       unsigned long long ps_group)
@@ -381,12 +391,29 @@ static inline unsigned long long pmp_floor_cpu_ps_mask(const unsigned char *dev,
 		const unsigned char *nm = dev + (size_t)idx * PMP_FLOOR_REC_SIZE +
 					  PMP_FLOOR_REC_NAME;
 
-		if (!memcmp(nm, "EACC0\0\0\0", 8) ||
+		if (!memcmp(nm, "EACC\0\0\0\0", 8) ||
+		    !memcmp(nm, "EACC0\0\0\0", 8) ||
 		    !memcmp(nm, "PACC0\0\0\0", 8) ||
 		    !memcmp(nm, "PACC1\0\0\0", 8))
 			mask |= BIT_ULL(idx);
 	}
 	return mask & ps_group;
+}
+
+/*
+ * Each record with a nonzero DVFS selector takes the next SOC-DEV-DVFS entry,
+ * in record order: true if the first @n are @cpu[0] to @cpu[n - 1].
+ */
+static inline bool pmp_floor_slots_owned(const unsigned char *t, size_t len,
+					 const unsigned char *const *cpu, unsigned int n)
+{
+	unsigned int slot = 0;
+	size_t pos;
+
+	for (pos = 0; slot < n && pos + PMP_FLOOR_REC_SIZE <= len; pos += PMP_FLOOR_REC_SIZE)
+		if (pmp_floor_le32(t + pos + PMP_FLOOR_REC_DVFS) && t + pos != cpu[slot++])
+			return false;
+	return slot == n;
 }
 
 /* The single range with @id, named @name, of at least @minimum entries. */
@@ -411,10 +438,11 @@ static inline bool pmp_floor_range_find(const unsigned char *t, size_t len, unsi
 	return found == 1;
 }
 
-static inline const char *pmp_floor_tables_check(const unsigned char *dev, size_t dlen,
-						 const unsigned char *rng, size_t rlen,
-						 struct pmp_floor_layout *l)
+static inline const char *pmp_floor_tables_check_ordered(const unsigned char *dev, size_t dlen,
+							 const unsigned char *rng, size_t rlen,
+							 struct pmp_floor_layout *l, bool ordered)
 {
+	const unsigned char *cpu[PMP_FLOOR_CLIENTS_MAX];
 	struct pmp_floor_layout out = { 0 };
 	unsigned int pacc1;
 
@@ -422,13 +450,15 @@ static inline const char *pmp_floor_tables_check(const unsigned char *dev, size_
 		return "layout";
 	if (!dev || !dlen || dlen % PMP_FLOOR_REC_SIZE)
 		return "soc-device table size";
-	if (pmp_floor_name_count(dev, dlen, "EACC0") != 1 ||
-	    pmp_floor_name_count(dev, dlen, "PACC0") != 1)
+	if (pmp_floor_named_count(dev, dlen, "EACC0", ordered ? "EACC" : "EACC0", &cpu[0]) != 1 ||
+	    pmp_floor_named_count(dev, dlen, "PACC0", "PACC0", &cpu[1]) != 1)
 		return "CPU clients EACC0/PACC0 not named once";
-	pacc1 = pmp_floor_name_count(dev, dlen, "PACC1");
+	pacc1 = pmp_floor_named_count(dev, dlen, "PACC1", "PACC1", &cpu[2]);
 	if (pacc1 > 1)
 		return "CPU client PACC1 named more than once";
 	out.clients = pacc1 ? 3 : PMP_FLOOR_CLIENTS;
+	if (ordered && !pmp_floor_slots_owned(dev, dlen, cpu, out.clients))
+		return "SOC-DEV-DVFS entries not owned by the CPU clients";
 	if (!rng || !rlen || rlen % PMP_FLOOR_RANGE_SIZE)
 		return "ptd-range table size";
 	if (!pmp_floor_range_find(rng, rlen, PMP_FLOOR_CPU_RANGE, "SOC-DEV-DVFS",
@@ -442,6 +472,13 @@ static inline const char *pmp_floor_tables_check(const unsigned char *dev, size_
 		return "ptd-range base out of range";
 	*l = out;
 	return NULL;
+}
+
+static inline const char *pmp_floor_tables_check(const unsigned char *dev, size_t dlen,
+						 const unsigned char *rng, size_t rlen,
+						 struct pmp_floor_layout *l)
+{
+	return pmp_floor_tables_check_ordered(dev, dlen, rng, rlen, l, false);
 }
 
 #endif /* _APPLE_PMP_FLOOR_GOV_H */

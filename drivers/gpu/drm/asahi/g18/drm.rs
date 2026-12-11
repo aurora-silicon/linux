@@ -73,12 +73,55 @@ const _: () = {
 
 // Identity Mesa's G18G bring-up gate accepts (`agx_chip.c:471-477`) and the
 // drm-shim `g18g` profile publishes (`asahi_noop.c:129-147`), measured on
-// J873: two clusters of six cores (ioreg core_mask_list=(63,63)).
+// J873: two clusters of six cores (ioreg core_mask_list=(63,63)). The core
+// count is a per-unit fuse, not a property of the SoC or the firmware, so
+// GET_PARAMS publishes the observed topology; J873's is the fallback only
+// when the runtime supplies no observed identity.
 const G18_CHIP_ID: u32 = 0x8152;
 const G18_CLUSTERS: u32 = 2;
 const G18_CORES_PER_CLUSTER: u32 = 6;
 const G18_CORE_MASK: u32 = 0x3f;
 const G18_USC_GENERATION: u32 = 3;
+const G18_MAX_CLUSTERS: usize = uapi::DRM_ASAHI_MAX_CLUSTERS as usize;
+
+/// The GPU topology GET_PARAMS publishes.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(crate) struct G18Topology {
+    clusters: u32,
+    cores_per_cluster: u32,
+    masks: [u32; G18_MAX_CLUSTERS],
+}
+
+impl G18Topology {
+    /// J873's two full clusters of six cores.
+    const J873: Self = {
+        let mut masks = [0; G18_MAX_CLUSTERS];
+        masks[0] = G18_CORE_MASK;
+        masks[1] = G18_CORE_MASK;
+        Self { clusters: G18_CLUSTERS, cores_per_cluster: G18_CORES_PER_CLUSTER, masks }
+    };
+
+    /// A topology from an observed identity: 1 to 64 clusters of 1 to 32
+    /// cores, one mask per cluster, each mask nonzero and within its
+    /// cluster's width. A binned part (fewer active cores) is valid; a
+    /// malformed identity is `None`.
+    fn observed(clusters: u32, cores_per_cluster: u32, core_masks: &[u32]) -> Option<Self> {
+        if clusters == 0 || clusters as usize > G18_MAX_CLUSTERS
+            || core_masks.len() != clusters as usize
+            || cores_per_cluster == 0 || cores_per_cluster > u32::BITS {
+            return None;
+        }
+        let width = u32::MAX >> (u32::BITS - cores_per_cluster);
+        let mut masks = [0; G18_MAX_CLUSTERS];
+        for (slot, &mask) in masks.iter_mut().zip(core_masks) {
+            if mask == 0 || mask & !width != 0 {
+                return None;
+            }
+            *slot = mask;
+        }
+        Some(Self { clusters, cores_per_cluster, masks })
+    }
+}
 /// Revision B1, what the Linux SGX ID probe decodes on J873. Used only when
 /// the runtime supplies no observed identity.
 const G18_REVISION_B1: u32 = hw::GpuRevision::B1 as u32;
@@ -102,6 +145,10 @@ pub(crate) trait G18DrmRuntime: G18RenderJobSink {
     fn submit_compute(&self, _vm: &mmu::Vm, _command: &g17_uapi::TranslatedComputeCommand)
         -> Result<G18RenderRetirement> {
         Err(ENOTSUPP)
+    }
+    /// Qualified statistics reader for `agx_stats` and DRM fdinfo.
+    fn stats_reader(&self) -> Option<crate::g18::stats::Reader> {
+        None
     }
 }
 
@@ -134,6 +181,48 @@ pub(crate) const fn compute_resources_feature(admit_compute: bool) -> u64 {
     }
 }
 
+/// Feature bit for compute commands carrying `DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS`.
+/// Advertised when the G18 DRM adapter admits compute commands, and omitted when
+/// compute is disabled. G18 executes every command strictly in submission order
+/// and publishes all host timestamps before starting any later command.
+pub(crate) const fn compute_no_query_access_feature(admit_compute: bool) -> u64 {
+    if admit_compute {
+        uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS as u64
+    } else {
+        0
+    }
+}
+
+/// Compute command flags admitted by the G18 DRM adapter before forwarding
+/// the stripped payload to the shared translator.
+pub(crate) const fn g18_compute_admitted_flags() -> u32 {
+    G18_COMPUTE_TEXTURE_STATE
+        | g17_uapi::COMPUTE_G18_RESOURCES
+        | file::DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS
+}
+
+/// Feature bit for custom packed sample locations in `multisample_control`
+/// across 1x/2x/4x renders. Advertised when the G18 DRM adapter admits MSAA
+/// renders, and omitted when MSAA is disabled.
+pub(crate) const fn sample_locations_feature(admit_msaa4: bool) -> u64 {
+    if admit_msaa4 {
+        uapi::DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS as u64
+    } else {
+        0
+    }
+}
+
+/// Feature bit for layered 2x/4x MSAA 48-byte (96 KiB tile) MRT renders and
+/// uncompressed layered MSAA depth/stencil attachments. Advertised when the
+/// G18 DRM adapter admits MSAA renders, and omitted when MSAA is disabled.
+pub(crate) const fn layered_msaa_48b_feature(admit_msaa4: bool) -> u64 {
+    if admit_msaa4 {
+        uapi::DRM_ASAHI_FEATURE_G18_LAYERED_MSAA_48B as u64
+    } else {
+        0
+    }
+}
+
 pub(crate) struct G18DrmGpu {
     runtime: Arc<dyn G18DrmRuntime>,
     /// Serializes job-sink calls across every queue of this device.
@@ -141,31 +230,46 @@ pub(crate) struct G18DrmGpu {
     jobs: Arc<JobQueue>,
     config: G18DrmConfig,
     revision: u32,
+    topology: G18Topology,
     ids: gpu::SequenceIDs,
+    stats: Option<Arc<stats::StatsSnapshot>>,
 }
 
 impl G18DrmGpu {
     /// `observed` is the SGX identity read after firmware start, if the
-    /// runtime has one. It must match the published topology exactly.
+    /// runtime has one. It must be a single-die G18G with USC generation 3;
+    /// its clusters, cores and core masks are what GET_PARAMS publishes.
     pub(crate) fn new(runtime: Arc<dyn G18DrmRuntime>, observed: Option<&hw::GpuIdConfig>,
         config: G18DrmConfig) -> Result<Self> {
-        let revision = match observed {
+        let (revision, topology) = match observed {
             Some(id) => {
-                if id.gpu_gen != hw::GpuGen::G18 || id.gpu_variant != hw::GpuVariant::G
-                    || id.num_dies != 1 || id.num_clusters != G18_CLUSTERS
-                    || id.num_cores != G18_CORES_PER_CLUSTER
-                    || id.usc_generation != G18_USC_GENERATION
-                    || id.core_masks.as_slice() != [G18_CORE_MASK; G18_CLUSTERS as usize] {
-                    pr_err!("G18_DRM: observed identity {:?} is not the J873 G18G topology\n", id);
+                let topology = G18Topology::observed(id.num_clusters, id.num_cores,
+                    id.core_masks.as_slice());
+                let Some(topology) = topology.filter(|_| id.gpu_gen == hw::GpuGen::G18
+                    && id.gpu_variant == hw::GpuVariant::G && id.num_dies == 1
+                    && id.usc_generation == G18_USC_GENERATION) else {
+                    pr_err!("G18_DRM: observed identity {:?} is not a G18G topology\n", id);
                     return Err(ENODEV);
-                }
-                id.gpu_rev as u32
+                };
+                (id.gpu_rev as u32, topology)
             }
-            None => G18_REVISION_B1,
+            None => (G18_REVISION_B1, G18Topology::J873),
         };
         let submit_lock = Arc::pin_init(new_mutex!(()), GFP_KERNEL)?;
         let jobs = JobQueue::new()?;
-        Ok(Self { runtime, submit_lock, jobs, config, revision, ids: Default::default() })
+        let stats = runtime
+            .stats_reader()
+            .map(|reader| {
+                Arc::new(
+                    stats::StatsSnapshot {
+                        qualified_reader: Some(stats::QualifiedReader::G18(reader)),
+                        ..Default::default()
+                    },
+                    GFP_KERNEL,
+                )
+            })
+            .transpose()?;
+        Ok(Self { runtime, submit_lock, jobs, config, revision, topology, ids: Default::default(), stats })
     }
 }
 
@@ -183,7 +287,7 @@ impl Drop for G18DrmGpu {
 // file layer adds VM_STATUS and VM_STATUS_MIRROR (supports_vm_status) and
 // SOFT_FAULTS when fault_control is 0xb; there are no queue limits.
 impl gpu::Gpu for G18DrmGpu {
-    fn stats_snapshot(&self) -> Option<Arc<stats::StatsSnapshot>> { None }
+    fn stats_snapshot(&self) -> Option<Arc<stats::StatsSnapshot>> { self.stats.clone() }
     fn raw_stats_snapshot(&self) -> Option<Arc<SpinLock<stats_raw::RawStatsSnapshot>>> { None }
     fn as_any(&self) -> &dyn core::any::Any { self }
     fn arc_as_any(self: Arc<Self>) -> Arc<dyn core::any::Any + Sync + Send> { self }
@@ -194,20 +298,17 @@ impl gpu::Gpu for G18DrmGpu {
     fn ids(&self) -> &gpu::SequenceIDs { &self.ids }
     fn is_crashed(&self) -> bool { self.runtime.is_crashed() }
     fn get_params(&self, params: &mut uapi::drm_asahi_params_global) -> Result {
-        let mut core_masks = [0; uapi::DRM_ASAHI_MAX_CLUSTERS as usize];
-        for mask in core_masks.get_mut(..G18_CLUSTERS as usize).ok_or(EIO)? {
-            *mask = G18_CORE_MASK;
-        }
         params.gpu_generation = hw::GpuGen::G18 as u32;
         params.gpu_variant = hw::GpuVariant::G as u32;
         params.gpu_revision = self.revision;
         params.chip_id = G18_CHIP_ID;
         params.num_dies = 1;
-        params.num_clusters_total = G18_CLUSTERS;
-        params.num_cores_per_cluster = G18_CORES_PER_CLUSTER;
-        params.core_masks = core_masks.map(|mask| mask.into());
-        // No G18 clock policy is implemented by this adapter.
-        params.max_frequency_khz = 0;
+        params.num_clusters_total = self.topology.clusters;
+        params.num_cores_per_cluster = self.topology.cores_per_cluster;
+        params.core_masks = self.topology.masks.map(|mask| mask.into());
+        // Report the top performance state programmed into G18G hw_data, matching
+        // M5 (`g17/mod.rs`), so userspace queries do not see 0 MHz.
+        params.max_frequency_khz = crate::g18::fw::initdata::j873_max_frequency_khz();
         params.usc_generation = G18_USC_GENERATION;
         params.gpu_hal_generation = G18_UAPI_HAL_GENERATION;
         params.max_commands_per_submission = file::MAX_COMMANDS_PER_SUBMISSION;
@@ -215,11 +316,25 @@ impl gpu::Gpu for G18DrmGpu {
             params.features |= uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH as u64;
         }
         params.features |= compute_resources_feature(self.config.admit_compute);
+        params.features |= compute_no_query_access_feature(self.config.admit_compute);
+        params.features |= sample_locations_feature(self.config.admit_msaa4);
+        params.features |= layered_msaa_48b_feature(self.config.admit_msaa4);
+        params.features |= uapi::DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE as u64;
         params.features |= uapi::DRM_ASAHI_FEATURE_G18_NATIVE_TILE_SAMPLES as u64;
-        params.features |= uapi::DRM_ASAHI_FEATURE_ASYNC_SUBMIT as u64;
+        params.features |= uapi::DRM_ASAHI_FEATURE_ASYNC_SUBMIT as u64
+            | crate::file::DRM_ASAHI_FEATURE_SPARSE_TILES;
+        params.features |= uapi::DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED as u64;
+        params.features |= uapi::DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS as u64;
+        // Every submission waits on all foreign inputs before admission and
+        // checks all own-adapter input fences for errors before running its
+        // first command, so PER_COMMAND_INPUT_SYNCS holds a fortiori.
+        params.features |=
+            u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS);
         Ok(())
     }
     fn supports_vm_status(&self) -> bool { true }
+    // get_params() reports DRM_ASAHI_FEATURE_SPARSE_TILES on G18.
+    fn sparse_tiles(&self) -> bool { true }
     /// VM_BIND validates every op before committing any, and SUBMIT copies
     /// the command buffer before it resolves the syncs (module 1134 did both).
     fn tracked_submission(&self) -> bool { true }
@@ -244,7 +359,7 @@ impl gpu::Gpu for G18DrmGpu {
         _ualloc: Arc<Mutex<alloc::DefaultAllocator>>,
         _ualloc_priv: Arc<Mutex<alloc::DefaultAllocator>>,
         priority: u32, usc_exec_base: u64,
-        _usage: Arc<crate::usage::Client>) -> Result<KBox<dyn queue::Queue>> {
+        usage: Arc<crate::usage::Client>) -> Result<KBox<dyn queue::Queue>> {
         if priority > 3 { return Err(EINVAL); }
         let window = g17_uapi::QueueUscWindow {
             base: usc_exec_base, user_start: m5_vm::DRIVER_BASE, user_end: USER_END,
@@ -252,7 +367,7 @@ impl gpu::Gpu for G18DrmGpu {
         window.validate().map_err(|_| EINVAL)?;
         let queue = G18Queue {
             runtime: self.runtime.clone(), submit_lock: self.submit_lock.clone(),
-            config: self.config, vm, window,
+            config: self.config, vm, window, usage,
             fences: FenceContexts::new(1, QUEUE_NAME, QUEUE_CLASS_KEY)?,
             jobs: self.jobs.clone(), failed: Arc::new(AtomicI32::new(0), GFP_KERNEL)?,
             asynchronous: false, recent: [0; QUEUE_DEPTH], next: 0, last: 0,
@@ -270,6 +385,10 @@ impl gpu::Gpu for G18DrmGpu {
         timestamp::Buffer::cpu(bo, range)
     }
 }
+
+/// Firmware command timestamps count the system time base at its own 24 MHz,
+/// not at the CPU counter's rate (`CNTFRQ_EL0` is 1 GHz on T8152).
+const COMMAND_TIMESTAMP_HZ: u64 = 24_000_000;
 
 /// CNTFRQ_EL0, or Apple's 24 MHz if boot firmware left it unprogrammed:
 /// GET_TIME divides by this rate (`file.rs:1225-1229`) and must never see 0.
@@ -335,6 +454,23 @@ impl OutputPublication {
     }
 }
 
+/// Whether a submission's outputs stay untouched: nothing of it was published,
+/// and it was refused for memory (ENOMEM) or GPU capacity (ENOSPC)
+/// (`DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED`).
+pub(crate) fn untouched_refusal(published: bool, result: &Result) -> bool {
+    !published && matches!(result, Err(error) if *error == ENOMEM || *error == ENOSPC)
+}
+
+/// The result a submission returns. ENOMEM and ENOSPC promise that nothing
+/// changed, so the same failures after its outputs were published are returned
+/// as EIO: the outputs carry the failure.
+pub(crate) fn submit_result<T>(published: bool, result: Result<T>) -> Result<T> {
+    match result {
+        Err(error) if published && (error == ENOMEM || error == ENOSPC) => Err(EIO),
+        result => result,
+    }
+}
+
 impl Drop for OutputPublication {
     fn drop(&mut self) {
         let Some(fence) = &self.fence else { return };
@@ -342,7 +478,9 @@ impl Drop for OutputPublication {
         // Signalled before it is installed: a submission that finds one of
         // this adapter's fences in a syncobj does not wait for it.
         fence.signal();
-        self.install();
+        if !untouched_refusal(false, &self.result) {
+            self.install();
+        }
     }
 }
 
@@ -396,6 +534,7 @@ struct G18Job {
     /// VM and mapping guard, released asynchronously on `aurora-ts-cleanup` so
     /// the job worker never takes VM reservations or runs GEM teardown inline.
     mapping: Option<crate::cleanup::Deferred<JobMappingGuard>>,
+    usage: Arc<crate::usage::Client>,
     commands: KVec<Admitted>,
     /// Set for a submission without outputs: its ioctl waits for the job
     /// and returns this (0 or a negative errno).
@@ -430,7 +569,8 @@ impl G18Job {
                     pr_warn!("G18 job failed: submission {} pid {} ({}): {:?}\n", job.submission,
                         job.pid, kernel::str::BStr::from_bytes(&job.comm[..len]), error);
                 }
-                let _ = job.queue_failed.compare_exchange(0, error.to_errno(),
+                let reported = submit_result::<()>(true, Err(error)).err().unwrap_or(EIO);
+                let _ = job.queue_failed.compare_exchange(0, reported.to_errno(),
                     Ordering::AcqRel, Ordering::Acquire);
             }
             (None, Ok(())) => {}
@@ -466,20 +606,32 @@ impl G18Job {
             if vm.status().map_or(0, |s| s.get()) != 0 { return Err(EIO); }
             if self.runtime.is_crashed() { return Err(ENODEV); }
             // Without job stage ticks, the CPU bracket `[t0, t1]` around the
-            // job bounds every stage: starts get t0, ends get t1.
-            let t0 = counter_ticks();
+            // job bounds every stage: starts get t0, ends get t1, clamped >= 1
+            // so retired render stamps are always nonzero.
+            let t0 = counter_ticks().max(1);
             match command {
                 Admitted::Render(render, slots) => {
                     let retired = self.runtime.submit_render(vm, &render)?;
-                    let t1 = counter_ticks();
-                    slots.publish(retired.stage_ticks.unwrap_or([t0, t1, t0, t1]),
-                        counter_frequency());
+                    let t1 = counter_ticks().max(t0);
+                    if let Some([ta_start, ta_end, frag_start, frag_end]) = retired.stage_ticks {
+                        let hz = COMMAND_TIMESTAMP_HZ as u32;
+                        self.usage.add(crate::usage::Engine::Vertex, ta_start, ta_end, hz);
+                        self.usage.add(crate::usage::Engine::Fragment, frag_start, frag_end, hz);
+                        slots.publish([ta_start, ta_end, frag_start, frag_end], COMMAND_TIMESTAMP_HZ);
+                    } else {
+                        slots.publish([t0, t1, t0, t1], counter_frequency());
+                    }
                 }
                 Admitted::Compute(command, slots) => {
                     let retired = self.runtime.submit_compute(vm, &command)?;
-                    let t1 = counter_ticks();
-                    let [start, _, _, end] = retired.stage_ticks.unwrap_or([t0, t1, t0, t1]);
-                    slots.publish([start, end, 0, 0], counter_frequency());
+                    let t1 = counter_ticks().max(t0);
+                    if let Some([start, _, _, end]) = retired.stage_ticks {
+                        let hz = COMMAND_TIMESTAMP_HZ as u32;
+                        self.usage.add(crate::usage::Engine::Compute, start, end, hz);
+                        slots.publish([start, end, 0, 0], COMMAND_TIMESTAMP_HZ);
+                    } else {
+                        slots.publish([t0, t1, 0, 0], counter_frequency());
+                    }
                 }
             }
         }
@@ -700,6 +852,7 @@ struct G18Queue {
     config: G18DrmConfig,
     vm: mmu::Vm,
     window: g17_uapi::QueueUscWindow,
+    usage: Arc<crate::usage::Client>,
     fences: FenceContexts,
     jobs: Arc<JobQueue>,
     /// The error of a job of this queue that failed after its submit
@@ -767,11 +920,12 @@ impl queue::Queue for G18Queue {
             Ok(accepted) => accepted,
             Err(error) => {
                 drop(room);
-                // The runtime records and quarantines a failed published VM
-                // before this output fence is installed/signalled by the
-                // publication guard, after the queue's earlier fences.
                 publication.result = Err(error);
-                self.jobs.wait(self.last, false)?;
+                if !untouched_refusal(false, &publication.result) {
+                    // Wait for earlier jobs before installing the error fence
+                    // on drop so outputs signal in submission order.
+                    self.jobs.wait(self.last, false)?;
+                }
                 return Err(error);
             }
         };
@@ -781,16 +935,19 @@ impl queue::Queue for G18Queue {
         let comm = unsafe { (*task.as_ptr()).comm }.map(|c| c as u8);
         let job = |fence| slot.write(G18Job {
             runtime: self.runtime.clone(), submit_lock: self.submit_lock.clone(),
-            mapping: Some(mapping), commands, result: result.clone(), inputs,
+            mapping: Some(mapping), usage: self.usage.clone(), commands,
+            result: result.clone(), inputs,
             fence, queue_failed: self.failed.clone(),
             submission: submission_id, pid: task.pid(), comm,
         });
         let seq = match self.jobs.push(room, publication, job) {
             Ok(seq) => seq,
             Err((mut publication, error)) => {
-                // As above: the fence signals after the queue's earlier ones.
                 publication.result = Err(error);
-                self.jobs.wait(self.last, false)?;
+                if !untouched_refusal(false, &publication.result) {
+                    // As above: the fence signals after the queue's earlier ones.
+                    self.jobs.wait(self.last, false)?;
+                }
                 return Err(error);
             }
         };
@@ -801,7 +958,7 @@ impl queue::Queue for G18Queue {
         self.jobs.wait(seq, false)?;
         match result.load(Ordering::Acquire) {
             0 => Ok(()),
-            errno => Err(Error::from_errno(errno)),
+            errno => submit_result(true, Err(Error::from_errno(errno))),
         }
     }
 
@@ -842,7 +999,7 @@ impl G18Queue {
         -> Result<(Option<mmu::VmJobGuard>, KVec<Admitted>)> {
         match self.failed.swap(0, Ordering::AcqRel) {
             0 => {}
-            errno => return Err(Error::from_errno(errno)),
+            errno => return submit_result(true, Err(Error::from_errno(errno))),
         }
         if self.vm.status().map_or(0, |s| s.get()) != 0 { return Err(EIO); }
         if self.runtime.is_crashed() { return Err(ENODEV); }
@@ -964,7 +1121,7 @@ impl G18Queue {
             return Err(ENOTSUPP);
         }
         let stream_bytes = payload.control_stream_end.saturating_sub(payload.control_stream_base);
-        let g18_flags = G18_COMPUTE_TEXTURE_STATE | g17_uapi::COMPUTE_G18_RESOURCES;
+        let g18_flags = g18_compute_admitted_flags();
         // ADD3 and every flag outside the G18 contract remain refused.
         if payload.flags & !g18_flags != 0 || payload.sampler_heap != 0
             || payload.sampler_count != 0 || stream_bytes > G18_COMPUTE_STREAM_BYTES {
@@ -1035,4 +1192,59 @@ fn refuse_render(payload: &g17_uapi::UapiRenderCommand, refusal: G18ApplicationR
         payload.zls_control, payload.depth.base, payload.depth.compression_base,
         payload.stencil.base, payload.stencil_clear, payload.sampler_count);
     if refusal.is_invalid() { EINVAL } else { ENOTSUPP }
+}
+
+#[kunit_tests(asahi_g18_topology)]
+mod tests {
+    use super::{G18Topology, G18_MAX_CLUSTERS};
+
+    #[test]
+    fn j873_full_part() {
+        let t = G18Topology::observed(2, 6, &[0x3f, 0x3f]);
+        assert_eq!(t, Some(G18Topology::J873));
+    }
+
+    #[test]
+    fn binned_part_is_published() {
+        let t = G18Topology::observed(2, 6, &[0x3f, 0x1f]).unwrap();
+        assert_eq!(t.clusters, 2);
+        assert_eq!(t.cores_per_cluster, 6);
+        assert_eq!(t.masks[..3], [0x3f, 0x1f, 0]);
+        let t = G18Topology::observed(2, 6, &[0x3e, 0x3d]).unwrap();
+        assert_eq!(t.masks[..2], [0x3e, 0x3d]);
+        let t = G18Topology::observed(1, 8, &[0xff]).unwrap();
+        assert_eq!((t.clusters, t.cores_per_cluster), (1, 8));
+    }
+
+    #[test]
+    fn malformed_identities_are_refused() {
+        // No clusters, more than the UAPI holds, or a mask count that differs.
+        assert_eq!(G18Topology::observed(0, 6, &[]), None);
+        assert_eq!(G18Topology::observed(G18_MAX_CLUSTERS as u32 + 1, 6,
+            &[0x3f; G18_MAX_CLUSTERS + 1]), None);
+        assert_eq!(G18Topology::observed(2, 6, &[0x3f]), None);
+        assert_eq!(G18Topology::observed(2, 6, &[0x3f, 0x3f, 0x3f]), None);
+        // No cores, or more than a mask word holds.
+        assert_eq!(G18Topology::observed(2, 0, &[0x3f, 0x3f]), None);
+        assert_eq!(G18Topology::observed(1, 33, &[1]), None);
+        // An empty cluster, or a core outside the cluster's width.
+        assert_eq!(G18Topology::observed(2, 6, &[0x3f, 0]), None);
+        assert_eq!(G18Topology::observed(2, 6, &[0x7f, 0x3f]), None);
+    }
+
+    #[test]
+    fn widest_cluster() {
+        let t = G18Topology::observed(1, 32, &[u32::MAX]).unwrap();
+        assert_eq!(t.masks[0], u32::MAX);
+    }
+
+    #[test]
+    fn j873_max_frequency_matches_perf_ladder() {
+        use crate::g18::fw::initdata::{
+            j873_max_frequency_khz, J873_GPU_NUM_PERF_STATES, J873_GPU_PERF_STATES,
+        };
+        let top = J873_GPU_PERF_STATES[J873_GPU_NUM_PERF_STATES as usize].0 * 1000;
+        assert_eq!(j873_max_frequency_khz(), 1_735_000);
+        assert_eq!(j873_max_frequency_khz(), top);
+    }
 }

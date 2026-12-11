@@ -144,6 +144,12 @@ properties:
       ATC PHY tunables (ADT ATC_FABRIC, DPPLL and AUX defaults), applied
       after the lane crossbar setup.
 
+  apple,connector-type:
+    enum: [HDMI-A, DP, USB-C]
+    description:
+      Physical external connector driven by this DCP (used to name the
+      associated ALSA display audio card and identify fixed HDMI ports).
+
   apple,hdmi:
     type: boolean
     description:

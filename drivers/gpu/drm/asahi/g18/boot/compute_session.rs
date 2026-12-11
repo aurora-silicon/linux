@@ -6,7 +6,7 @@ impl G18Session {
     #[inline(never)]
     pub(super) fn submit_application_compute(&mut self, vm: &mmu::Vm,
         translated: &crate::g18::uapi::command::TranslatedComputeCommand)
-        -> core::result::Result<(), Failure> {
+        -> core::result::Result<Option<[u64; 4]>, Failure> {
         self.poll_idle_faults("application compute prepare")?;
         let memory = self.memory.as_mut().ok_or(EIO)?;
         let (command, pool, generation, knobs) =
@@ -93,17 +93,20 @@ impl G18Session {
         let kicked = Instant::<Monotonic>::now();
         let mut first = [0i64; 8];
         let mut gpu_ticks = 0u64;
+        let mut hw_timestamps = [0u64; 2];
         let mut pool_pending_reported = false;
         let end = self.wait_job("application compute completion", |session, ms, recovered, report| {
-            let inner = session.queue_probe.as_mut().ok_or(EIO)?.counters()?;
-            let pool_words = session.queue_probe.as_ref().ok_or(EIO)?.pool_status();
-            let pool_bound = G18QueueProbe::pool_bound_for_context(
-                pool_words, pool, command.context_id);
             let memory = session.memory.as_mut().ok_or(EIO)?;
             let outer = memory.compute_outer_counters()?;
             let completed = memory.compute().completion_snapshot()?;
             let scheduler = memory.scheduler().snapshot(0)?;
             let masks = memory.completion_masks();
+            let inner = session.queue_probe.as_mut().ok_or(EIO)?.counters()?;
+            // Sample the pool table after observing completion state so a fast
+            // dispatch does not read a stale pre-completion binding first.
+            let pool_words = session.queue_probe.as_ref().ok_or(EIO)?.pool_status();
+            let pool_bound = G18QueueProbe::pool_bound_for_context(
+                pool_words, pool, command.context_id);
             // What the firmware owns: the queue consumed and the scheduler
             // retired. After a recovery the dispatch never completes, so its
             // stamp, timestamps and completion event are not required.
@@ -118,13 +121,14 @@ impl G18Session {
                 scheduler.submitted == generation, scheduler.completed == generation, scheduler.linked == 0,
                 completed.stamps[0] == expected_stamp, masks[0] & (1 << QUEUE_ID) != 0, pool_bound]);
             if finished {
+                hw_timestamps = completed.timestamps;
                 gpu_ticks = completed.timestamps[1] - completed.timestamps[0];
             }
             // Queue/stamp completion can precede an observable pool-table
             // update. Keep both owners until the full binding is visible,
             // within the same bounded wait as command retirement.
             if consumed && finished && !pool_bound && !pool_pending_reported {
-                dev_info!(session.device(),
+                crate::g18_kick_info!(session.device(),
                     "G18_APP_COMPUTE_POOL_PENDING generation={} binding={:?} observed={:x?}; owners retained\n",
                     generation, pool, pool_words);
                 pool_pending_reported = true;
@@ -157,13 +161,14 @@ impl G18Session {
                             "G18_JOB_PHASES compute={} us={:?} gpu_ticks={} (outer inner submitted completed linked stamp mask pool)\n",
                             generation, first, gpu_ticks);
                     }
+                    let stage_ticks = crate::g18::uapi::application::qualify_compute_stage_ticks(hw_timestamps);
                     self.queue_probe.as_mut().ok_or(EIO)?.retire_application_compute(generation)?;
                     self.memory.as_mut().ok_or(EIO)?
                         .retire_application_compute(generation, command.context_id)?;
                     crate::g18_kick_info!(self.device(),
                         "G18_APP_FRAME_PASS compute={} stamp={:#x} scheduler={} outer={} inner={}\n",
                         generation, expected_stamp, generation, outer_after, inner_after);
-                    return Ok(());
+                    return Ok(stage_ticks);
                 }
                 // Retired, but a recovery followed at once: do not vouch for
                 // the dispatch. Its queue is retired either way.
@@ -179,14 +184,18 @@ impl G18Session {
             }
         };
         self.queue_probe.as_mut().ok_or(EIO)?.retire_application_compute(generation)?;
-        self.memory.as_mut().ok_or(EIO)?.retire_recovered_application_compute(generation)?;
-        dev_err!(self.device(), "G18_APP_RECOVERED compute={} epoch={} host={}: queue retired\n",
-            generation, recovery.epoch, recovery.host);
         // The next job needs the queue's firmware bindings as they were; a
-        // recovery may reset them. Refuse the path rather than kick into it.
+        // recovery may reset them. Check the live firmware state before
+        // retiring the host owner so a verified pool/context binding stays
+        // reusable for subsequent clients, while an unverified binding keeps
+        // any superseded pool retained and quarantines compute.
         let probe = self.queue_probe.as_mut().ok_or(EIO)?;
         let unready = probe.compute_unready(pool, command.context_id, generation + 1)?;
         let (counters, slot, scheduler, pool_words) = probe.compute_state()?;
+        self.memory.as_mut().ok_or(EIO)?
+            .retire_recovered_application_compute(generation, command.context_id, unready.is_none())?;
+        dev_err!(self.device(), "G18_APP_RECOVERED compute={} epoch={} host={}: queue retired\n",
+            generation, recovery.epoch, recovery.host);
         dev_err!(self.device(),
             "G18_APP_COMPUTE_POSTRECOVERY compute={} unready={:?} counters={:?} slot={:x?} scheduler={:x?} pool={:x?}\n",
             generation, unready, counters, slot, scheduler, pool_words);

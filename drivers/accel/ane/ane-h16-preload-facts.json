@@ -29,6 +29,32 @@
    "digest": "c738fd71cf2e6624dc9925a4ce5cc8567f12d0004d374713770dd649975de20f"
   },
   {
+   "soc": "t8122",
+   "build": "26b123",
+   "also": ["26B131"],
+   "rule": "ane_h16_preload_26b123_t8122",
+   "text_size": "0xc8000",
+   "data_size": "0x2a4000",
+   "text_zero": ["0xc5707", "0xc5727"],
+   "patchbay": ["0x6848", "0x6a89"],
+   "records": 40,
+   "data_zero": ["0x18a90", "0x19040"],
+   "digest": "92b3463cb49abfccd83b5a4b7fbc39e8ecbc3e3e97587108030c51d55bf30e17"
+  },
+  {
+   "soc": "t6030",
+   "build": "26b123",
+   "also": ["26B131"],
+   "rule": "ane_h16_preload_26b123_t6030",
+   "text_size": "0xc8000",
+   "data_size": "0x2a4000",
+   "text_zero": ["0xc573a", "0xc575a"],
+   "patchbay": ["0x65e8", "0x6829"],
+   "records": 40,
+   "data_zero": ["0x18830", "0x18de0"],
+   "digest": "1b2ad7eac6842a18851be966a7d166bd737e43c2dec3f90ddc6b6f0e82585b75"
+  },
+  {
    "soc": "t8112",
    "build": "26b123",
    "also": ["26B131"],
