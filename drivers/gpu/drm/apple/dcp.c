@@ -11112,6 +11112,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	} else if (num_surfs == 0 || num_surfs == -ENODATA) {
 		set_bit(0, dcp->iomfb_surfaces);
 		set_bit(1, dcp->iomfb_surfaces);
+		dcp->iomfb_surfaces_synth = true;
 	} else if (num_surfs < 0) {
 		return num_surfs;
 	} else if (num_surfs > DCP_MAX_PLANES) {

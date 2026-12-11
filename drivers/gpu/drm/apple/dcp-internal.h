@@ -1104,6 +1104,8 @@ struct apple_dcp {
 	u32 analytics_dumps;
 
 	DECLARE_BITMAP(iomfb_surfaces, DCP_MAX_PLANES);
+	/* No apple,iomfb-surfaces in the device tree: surfaces 0 and 1 assumed. */
+	bool iomfb_surfaces_synth;
 
 	/************* IOMFB **************************************************
 	 * everything below is mostly used inside IOMFB but it could make     *

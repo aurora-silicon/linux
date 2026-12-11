@@ -2781,6 +2781,11 @@ static bool apple_dcp_cursor_plane(struct device *dev, struct apple_dcp *dcp,
 	if (dcp->fw_compat != DCP_FIRMWARE_V_27_0 || !iomfb_uses_queue(dcp) ||
 	    iomfb_is_m4(dcp) || dcp_is_ext26(dcp))
 		return false;
+	/* Only a layout the device tree gives: surface 1 must be listed there. */
+	if (dcp->iomfb_surfaces_synth) {
+		dev_dbg(dev, "no cursor plane: no surface layout in the device tree\n");
+		return false;
+	}
 	if (!test_bit(0, iomfb_surfaces) || !test_bit(APPLE_CURSOR_SURF, iomfb_surfaces) ||
 	    top_surf != APPLE_CURSOR_SURF ||
 	    (dcp->camera_ind.has_surf && dcp->camera_ind.surf <= APPLE_CURSOR_SURF)) {
