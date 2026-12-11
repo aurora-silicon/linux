@@ -160,6 +160,17 @@ const struct ave_variant ave_t8112 = {
 };
 
 /*
+ * Probe the H14S 22G74 handoff. The boot sequence and session commands
+ * still need qualification on an M2 Pro.
+ */
+static const struct ave_variant ave_t6020_probe = {
+	.fw_text_size = 0xf0000,
+	.fw_data_size = 0x134000,
+	.text_link_cell = 0x423c,
+	.text_crc = 0x346cd097,
+};
+
+/*
  * The M2 Ultra (T6022, J475d, macOS 13.5): dual-die M2 with four encoders
  * sharing one 0xf0000 TEXT (CRC c74f7bcc with link cell 0x423c zeroed) and
  * per-encoder 0x134000 DATA. Registers and boot parameters are T8112's with
@@ -1126,6 +1137,7 @@ static const struct dev_pm_ops ave_pm_ops = {
 
 static const struct of_device_id ave_of_match[] = {
 	{ .compatible = "apple,t6000-ave", .data = &ave_t6000 },
+	{ .compatible = "apple,t6020-ave", .data = &ave_t6020_probe },
 	{ .compatible = "apple,t6022-ave", .data = &ave_t6022 },
 	{ .compatible = "apple,t6030-ave", .data = &ave_t6030 },
 	{ .compatible = "apple,t6031-ave", .data = &ave_m3 },
