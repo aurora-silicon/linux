@@ -137,7 +137,8 @@ ASAHI_TESTS = {
                                    'drop-pmu-power-plm-gate',
                                    'drop-580-msgq-seq',
                                    'default-nvpmuls-true',
-                                   'drop-fan-unload-before-set',
+                                   'reload-fan-on-update',
+                                   'drop-detach-notify-latch',
                                    'wrong-fan-pwm-source',
                                    'drop-wpr-patch-bounds'), out()),
     'nouveau-gp10x-iccsense-tests.py': [(out(), PASS)]

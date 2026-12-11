@@ -66,8 +66,8 @@ def build_source(mutation: str | None) -> str:
         assert old in gp100_code, "mutation target missing"
         gp100_code = gp100_code.replace(old, new, 1)
     elif mutation == "drop-pmu-fan-verify":
-        old = "if (!moved) {"
-        new = "if (0 && !moved) {"
+        old = "if (!moved || ret || !restored) {"
+        new = "if (0 && (!moved || ret || !restored)) {"
         assert old in gp100_code, "mutation target missing"
         gp100_code = gp100_code.replace(old, new, 1)
     elif mutation is not None:
@@ -168,6 +168,7 @@ static u64 div_u64(u64 a, u32 b) { return a / b; }
 
 static bool g_pmu_fan_moves_hw;
 static int g_pmu_fan_set_ret;
+static int g_pmu_fan_fail_on_call;
 static int g_pmu_fan_set_calls;
 static u32 g_pmu_fan_last_fxp;
 static struct nvkm_device *g_pmu_fan_dev;
@@ -178,6 +179,8 @@ static int nvkm_pmu_fan_pwm_set(struct nvkm_pmu *pmu, u32 period_counts,
 	(void)pmu;
 	g_pmu_fan_set_calls++;
 	g_pmu_fan_last_fxp = duty_fxp16;
+	if (g_pmu_fan_fail_on_call && g_pmu_fan_set_calls == g_pmu_fan_fail_on_call)
+		return -ETIMEDOUT;
 	if (g_pmu_fan_set_ret)
 		return g_pmu_fan_set_ret;
 	if (g_pmu_fan_moves_hw && g_pmu_fan_dev) {
@@ -569,6 +572,19 @@ static void test_ownership_probe_and_safe_fallback(void)
 	assert(gp100_therm_fan_hw_controlled(&gt.base) == true);
 	assert(gp100_therm_fan_degraded(&gt.base) == true);
 	assert(gt.pmu_fan_ctrl == false);
+
+	/* PMU LS probe MUST also fail closed if restore update returns error */
+	gt.probe_done = false;
+	gt.hw_fan_ctrl = true;
+	gt.fan_degraded = false;
+	gt.pmu_fan_ctrl = false;
+	g_pmu_fan_moves_hw = true;
+	g_pmu_fan_set_calls = 0;
+	g_pmu_fan_fail_on_call = 2;
+	assert(gp100_therm_fan_hw_controlled(&gt.base) == true);
+	assert(gp100_therm_fan_degraded(&gt.base) == true);
+	assert(gt.pmu_fan_ctrl == false);
+	g_pmu_fan_fail_on_call = 0;
 	g_pmu_ls_ready = false;
 	g_pmu_fan_dev = NULL;
 

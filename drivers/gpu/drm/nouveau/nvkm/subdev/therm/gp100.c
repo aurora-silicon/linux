@@ -169,9 +169,10 @@ gp100_fan_probe_pmu(struct gp100_therm *gt, u32 divs, u32 cur_duty,
 	struct nvkm_device *device = subdev->device;
 	u32 step = max_t(u32, 50, divs / 20);
 	u32 pmu_test, test_fxp, cur_fxp;
-	u32 act = 0xffffffff;
+	u32 act = 0xffffffff, restore_act = 0xffffffff;
 	u32 st_rpm = 0, st_meas = 0, st_req = 0;
-	bool moved = false;
+	bool moved = false, restored = false;
+	int ret;
 
 	if (inverted)
 		pmu_test = cur_duty >= step ? cur_duty - step :
@@ -202,19 +203,36 @@ gp100_fan_probe_pmu(struct gp100_therm *gt, u32 divs, u32 cur_duty,
 		}
 	);
 	nvkm_pmu_fan_status(device->pmu, &st_rpm, &st_meas, &st_req);
-	nvkm_pmu_fan_pwm_set(device->pmu, divs, cur_fxp, inverted);
+	ret = nvkm_pmu_fan_pwm_set(device->pmu, divs, cur_fxp, inverted);
+	if (!ret) {
+		nvkm_msec(device, 500,
+			restore_act = nvkm_rd32(device, GP100_FAN_PWM_ACT_DUTY);
+			if (restore_act != 0xffffffff) {
+				u32 d = restore_act & GP100_FAN_PWM_MASK;
+				u32 diff = d > cur_duty ?
+					   d - cur_duty : cur_duty - d;
 
-	if (!moved) {
+				if (diff <= 2) {
+					restored = true;
+					break;
+				}
+			}
+		);
+	}
+
+	if (!moved || ret || !restored) {
 		nvkm_warn(subdev,
-			  "fan: PMU PWM verify did not move (act=0x%08x target=0x%04x cur=0x%04x divs=0x%04x inv=%u status rpm=%u meas=0x%05x req=0x%05x)\n",
-			  act, pmu_test, cur_duty, divs, inverted,
-			  st_rpm, st_meas, st_req);
+			  "fan: PMU PWM verify failed (moved=%u ret=%d restored=%u act=0x%08x target=0x%04x restore_act=0x%08x cur=0x%04x divs=0x%04x inv=%u status rpm=%u meas=0x%05x req=0x%05x)\n",
+			  moved, ret, restored, act, pmu_test, restore_act,
+			  cur_duty, divs, inverted, st_rpm, st_meas, st_req);
 		return false;
 	}
 
 	nvkm_info(subdev,
-		  "fan: PMU PWM verified (act=0x%04x target=0x%04x status rpm=%u meas=0x%05x req=0x%05x)\n",
-		  act & GP100_FAN_PWM_MASK, pmu_test, st_rpm, st_meas, st_req);
+		  "fan: PMU PWM verified (act=0x%04x target=0x%04x restore=0x%04x cur=0x%04x status rpm=%u meas=0x%05x req=0x%05x)\n",
+		  act & GP100_FAN_PWM_MASK, pmu_test,
+		  restore_act & GP100_FAN_PWM_MASK, cur_duty,
+		  st_rpm, st_meas, st_req);
 	gt->pmu_fan_ctrl = true;
 	gt->fan_inverted = inverted;
 	gt->hw_fan_ctrl = false;

@@ -60,6 +60,7 @@ struct gp102_pmu {
 	u32 app_version;
 	u32 bl_entry;
 	u32 dmem_heap_off;
+	u32 fan_period;
 	u16 dmem_heap_size;
 	u8  cmdq_phy_id[NV_PMU_FBQ_CMD_COUNT];
 	u8  msgq_phy_id;
@@ -68,6 +69,9 @@ struct gp102_pmu {
 	bool falcon_held;
 	bool ina_validated;
 	bool fan_loaded;
+	bool fan_inverted;
+	bool detach_armed;
+	bool detach_notified;
 };
 
 #define gp102_pmu_of(p) container_of((p), struct gp102_pmu, base)
@@ -120,7 +124,6 @@ gp102_pmu_acr_bld_write(struct nvkm_acr *acr, u32 bld,
 
 static int gp102_pmu_rpc_q(struct nvkm_pmu *pmu, u8 q_idx, u8 unit_id, void *rpc, u16 rpc_size);
 static int gp102_pmu_rpc(struct nvkm_pmu *pmu, u8 unit_id, void *rpc, u16 rpc_size);
-static int gp102_pmu_fan_load_rpc(struct gp102_pmu *gp102, bool load);
 
 static int
 gp102_pmu_acr_init_wpr(struct nvkm_pmu *pmu)
@@ -614,6 +617,56 @@ gp102_pmu_init(struct nvkm_pmu *pmu)
 	return 0;
 }
 
+static bool
+gp102_pmu_is_detach_notify(const struct nv_pmu_rpc_msg *rmsg, const u32 *mraw)
+{
+	return rmsg->hdr.unit_id == NV_PMU_UNIT_INIT_DGPU &&
+	       rmsg->hdr.size == 0x14 &&
+	       (mraw[1] & 0x00ffff00U) == 0x00010f00U;
+}
+
+static void
+gp102_pmu_wait_detach_notify(struct gp102_pmu *gp102)
+{
+	struct nvkm_pmu *pmu = &gp102->base;
+	struct nvkm_subdev *subdev = &pmu->subdev;
+	struct nvkm_device *device = subdev->device;
+	struct nvkm_falcon *falcon = &pmu->falcon;
+	struct nv_pmu_rpc_msg rmsg;
+	u32 mhead = 0, mtail = 0, melem_off;
+	u32 mraw[10];
+	int i;
+
+	mutex_lock(&gp102->rpc_mutex);
+	for (i = 0; i < 8 && !gp102->detach_notified; i++) {
+		s64 elapsed = nvkm_msec(device, 500,
+			mhead = nvkm_falcon_rd32(falcon, 0x4c8);
+			mtail = nvkm_falcon_rd32(falcon, 0x4cc);
+			if (mhead != mtail ||
+			    (nvkm_falcon_rd32(falcon, 0x100) & 0x00000010))
+				break;
+		);
+		if (elapsed < 0 || mhead == mtail ||
+		    mtail >= NV_PMU_FBQ_MSG_NUM_ELEMENTS)
+			break;
+
+		melem_off = gp102->ss_msgq_off +
+			    mtail * NV_PMU_FBQ_MSG_ELEMENT_SIZE;
+		nvkm_kmap(gp102->ss_mem);
+		nvkm_robj(gp102->ss_mem, melem_off, mraw, sizeof(mraw));
+		nvkm_robj(gp102->ss_mem, melem_off, &rmsg, sizeof(rmsg));
+		nvkm_done(gp102->ss_mem);
+
+		mtail = (mtail + 1) % NV_PMU_FBQ_MSG_NUM_ELEMENTS;
+		nvkm_falcon_wr32(falcon, 0x4cc, mtail);
+		nvkm_falcon_wr32(falcon, 0x004, 0x00000040);
+
+		if (gp102_pmu_is_detach_notify(&rmsg, mraw))
+			gp102->detach_notified = true;
+	}
+	mutex_unlock(&gp102->rpc_mutex);
+}
+
 static void
 gp102_pmu_detach_rtos(struct gp102_pmu *gp102)
 {
@@ -632,13 +685,28 @@ gp102_pmu_detach_rtos(struct gp102_pmu *gp102)
 	u32 plm_post;
 	int ret;
 
+	gp102->detach_notified = false;
+	gp102->detach_armed = true;
 	ret = gp102_pmu_rpc_q(pmu, 0, NV_PMU_UNIT_INIT_DGPU,
 			      &drpc, sizeof(drpc));
+	if (!ret && !gp102->detach_notified)
+		gp102_pmu_wait_detach_notify(gp102);
+	gp102->detach_armed = false;
+
 	plm_post = nvkm_falcon_rd32(falcon, 0x3c4);
-	nvkm_debug(subdev,
-		   "PMU DETACH HPQ ret=%d st=0x%02x ns=%u plm=0x%08x->0x%08x\n",
-		   ret, drpc.hdr.flcn_status, drpc.hdr.exec_time_pmu_ns,
-		   plm_pre, plm_post);
+	if (ret || !gp102->detach_notified)
+		nvkm_error(subdev,
+			   "PMU DETACH incomplete (ret=%d st=0x%02x notify=%u cpuctl=0x%08x sctl=0x%08x plm=0x%08x->0x%08x pmc=0x%08x)\n",
+			   ret, drpc.hdr.flcn_status, gp102->detach_notified,
+			   nvkm_falcon_rd32(falcon, 0x100),
+			   nvkm_falcon_rd32(falcon, 0x240),
+			   plm_pre, plm_post,
+			   nvkm_rd32(subdev->device, 0x000200));
+	else
+		nvkm_debug(subdev,
+			   "PMU DETACH HPQ ret=%d st=0x%02x notify=%u ns=%u plm=0x%08x->0x%08x\n",
+			   ret, drpc.hdr.flcn_status, gp102->detach_notified,
+			   drpc.hdr.exec_time_pmu_ns, plm_pre, plm_post);
 
 	if ((plm_post & 0x00000010U) != 0U) {
 		nvkm_falcon_wr32(falcon, 0x0a4, 0x00000001);
@@ -665,19 +733,14 @@ gp102_pmu_fini(struct nvkm_pmu *pmu)
 	struct nvkm_subdev *subdev = &pmu->subdev;
 	struct nvkm_falcon *falcon = &pmu->falcon;
 
-	if (gp102->rtos_ready && gp102->falcon_held) {
-		mutex_lock(&gp102->fan_mutex);
-		if (gp102->fan_loaded) {
-			gp102_pmu_fan_load_rpc(gp102, false);
-			gp102->fan_loaded = false;
-		}
-		mutex_unlock(&gp102->fan_mutex);
+	if (gp102->rtos_ready && gp102->falcon_held)
 		gp102_pmu_detach_rtos(gp102);
-	}
 
 	gp102->rtos_ready = false;
 	gp102->ina_validated = false;
 	gp102->fan_loaded = false;
+	gp102->fan_period = 0;
+	gp102->fan_inverted = false;
 	pmu->initmsg_received = false;
 	flush_work(&pmu->recv.work);
 
@@ -857,6 +920,13 @@ gp102_pmu_rpc_q(struct nvkm_pmu *pmu, u8 q_idx, u8 unit_id, void *rpc,
 		mtail = (mtail + 1) % NV_PMU_FBQ_MSG_NUM_ELEMENTS;
 		nvkm_falcon_wr32(falcon, 0x4cc, mtail);
 		nvkm_falcon_wr32(falcon, 0x004, 0x00000040);
+
+		/* Latch terminal DETACH notification independently of seq/async flags. */
+		if (gp102->detach_armed &&
+		    gp102_pmu_is_detach_notify(&rmsg, mraw)) {
+			gp102->detach_notified = true;
+			continue;
+		}
 
 		/* Skip async events while waiting for our synchronous reply. */
 		if (rmsg.hdr.ctrl_flags & BIT(2))
@@ -1178,10 +1248,28 @@ gp102_pmu_fan_pwm_set(struct nvkm_pmu *pmu, u32 period_counts,
 	}
 
 	if (gp102->fan_loaded) {
-		ret = gp102_pmu_fan_load_rpc(gp102, false);
-		gp102->fan_loaded = false;
-		if (ret)
-			goto out;
+		/*
+		 * FAN LOAD(1) is once per cold PMU instance. Preserve the
+		 * loaded cooler/policy graph and update pwm_override_val in
+		 * place via Cooler SET without calling Policy SET or LOAD.
+		 */
+		cooler.pwm_period = gp102->fan_period;
+		cooler.pwm_polarity_inv = gp102->fan_inverted ? 1 : 0;
+
+		nvkm_kmap(gp102->ss_mem);
+		nvkm_wobj(gp102->ss_mem, NV_PMU_SS_OFF_FAN_COOLER_SET,
+			  &chdr, sizeof(chdr));
+		nvkm_wobj(gp102->ss_mem,
+			  NV_PMU_SS_OFF_FAN_COOLER_SET + sizeof(chdr),
+			  &cooler, sizeof(cooler));
+		nvkm_done(gp102->ss_mem);
+		nvkm_bar_flush(device->bar);
+
+		ret = gp102_pmu_boardobjgrp_rpc(pmu, NV_PMU_UNIT_FAN,
+						NV_PMU_CLASS_ID_FAN_COOLER,
+						NV_PMU_BOARDOBJGRP_CMD_SET,
+						sizeof(cooler));
+		goto out;
 	}
 
 	nvkm_kmap(gp102->ss_mem);
@@ -1211,8 +1299,11 @@ gp102_pmu_fan_pwm_set(struct nvkm_pmu *pmu, u32 period_counts,
 		goto out;
 
 	ret = gp102_pmu_fan_load_rpc(gp102, true);
-	if (!ret)
+	if (!ret) {
 		gp102->fan_loaded = true;
+		gp102->fan_period = period_counts;
+		gp102->fan_inverted = inverted;
+	}
 
 out:
 	mutex_unlock(&gp102->fan_mutex);

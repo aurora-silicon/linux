@@ -53,10 +53,19 @@ def build_source(mutation: str | None) -> str:
             "#endif",
         )
     )
-    pmu_rpc_fn = extract_block(
+    pmu_detach_fn = extract_block(
         pmu_c_txt,
-        "static int\ngp102_pmu_rpc_q(",
-        "static void\ngp102_pmu_dtor(",
+        "static bool\ngp102_pmu_is_detach_notify(",
+        "static void\ngp102_pmu_wait_detach_notify(",
+    )
+    pmu_rpc_fn = (
+        pmu_detach_fn
+        + "\n"
+        + extract_block(
+            pmu_c_txt,
+            "static int\ngp102_pmu_rpc_q(",
+            "static void\ngp102_pmu_dtor(",
+        )
     )
     pmu_load_fn = extract_block(
         pmu_c_txt,
@@ -153,9 +162,14 @@ def build_source(mutation: str | None) -> str:
         new = 'nvkm_boolopt(device->cfgopt, "NvPmuLs", true)'
         assert old in pmu_load_fn, "mutation target missing"
         pmu_load_fn = pmu_load_fn.replace(old, new, 1)
-    elif mutation == "drop-fan-unload-before-set":
+    elif mutation == "reload-fan-on-update":
         old = "if (gp102->fan_loaded) {"
         new = "if (0 && gp102->fan_loaded) {"
+        assert old in pmu_rpc_fn, "mutation target missing"
+        pmu_rpc_fn = pmu_rpc_fn.replace(old, new, 1)
+    elif mutation == "drop-detach-notify-latch":
+        old = "if (gp102->detach_armed &&\n\t\t    gp102_pmu_is_detach_notify(&rmsg, mraw)) {"
+        new = "if (0 && gp102->detach_armed && gp102_pmu_is_detach_notify(&rmsg, mraw)) {"
         assert old in pmu_rpc_fn, "mutation target missing"
         pmu_rpc_fn = pmu_rpc_fn.replace(old, new, 1)
     elif mutation == "wrong-fan-pwm-source":
@@ -317,6 +331,7 @@ struct gp102_pmu {
 	u32 app_version;
 	u32 bl_entry;
 	u32 dmem_heap_off;
+	u32 fan_period;
 	u16 dmem_heap_size;
 	u8  cmdq_phy_id[NV_PMU_FBQ_CMD_COUNT];
 	u8  msgq_phy_id;
@@ -324,6 +339,9 @@ struct gp102_pmu {
 	bool rtos_ready;
 	bool ina_validated;
 	bool fan_loaded;
+	bool fan_inverted;
+	bool detach_armed;
+	bool detach_notified;
 };
 #define gp102_pmu_of(p) container_of((p), struct gp102_pmu, base)
 
@@ -608,7 +626,8 @@ static void nvkm_falcon_wr32(struct nvkm_falcon *f, u32 addr, u32 val)
 		if (g_mock_rpc_mode == 3)
 			return; /* timeout */
 		struct gp102_pmu *p = g_active_pmu;
-		u32 elem_off = p->ss_cmdq_off[1] + prev * NV_PMU_FBQ_CMD_ELEMENT_SIZE;
+		u32 q_slot = idx < NV_PMU_FBQ_CMD_COUNT ? idx : 1;
+		u32 elem_off = p->ss_cmdq_off[q_slot] + prev * NV_PMU_FBQ_CMD_ELEMENT_SIZE;
 		struct nv_pmu_rpc_cmd cmd;
 		memcpy(&cmd, p->ss_mem->buf + elem_off + sizeof(struct nv_pmu_fbq_cmd_hdr), sizeof(cmd));
 		/* Mutate RPC status + output inside CMDQ slot to simulate PMU DMA writeback */
@@ -1216,14 +1235,40 @@ static void test_pmu_fan_rpcs(void)
 	assert(pset.output_is_pwm == 1);
 	assert(pset.event_idx == 0xff);
 
-	/* Second FAN PWM set MUST unload(0) before updating graph */
-	assert(gp102_pmu_fan_pwm_set(&pmu.base, 1000, 0x9999, true) == 0);
-	assert(g_mock_fan_unload_cnt == 1);
-	assert(g_mock_fan_load_cnt == 2);
+	/* Second FAN PWM set MUST update in place via Cooler SET only (no LOAD(0)/LOAD(1)) */
+	assert(gp102_pmu_fan_pwm_set(&pmu.base, 999, 0x9999, false) == 0);
+	assert(g_mock_fan_unload_cnt == 0);
+	assert(g_mock_fan_cooler_set_cnt == 2);
+	assert(g_mock_fan_policy_set_cnt == 1);
+	assert(g_mock_fan_load_cnt == 1);
+	memcpy(&cset, ss_buf + NV_PMU_SS_OFF_FAN_COOLER_SET + 0x10, sizeof(cset));
+	assert(cset.pwm_period == 1000);
+	assert(cset.pwm_polarity_inv == 1);
+	assert(cset.pwm_override_en == 1);
+	assert(cset.pwm_override_val == 0x9999);
 
 	/* Cooler GET_STATUS reads back rpm/pwm */
 	assert(gp102_pmu_fan_status(&pmu.base, &rpm, &meas, &req_pwm) == 0);
 	assert(rpm == 1350 && meas == 0x8000 && req_pwm == 0x8000);
+
+	/* Terminal DETACH notification (unit=0x0f size=0x14 seq=0 body unit=0x0f fn=1) latches during RPC wait */
+	{
+		struct nv_pmu_rpc_hdr drpc = { .unit_id = NV_PMU_UNIT_INIT_DGPU, .function = 1 };
+		u32 dnotify[10] = {};
+		u32 off = pmu.ss_msgq_off + g_flcn_msgq_head * NV_PMU_FBQ_MSG_ELEMENT_SIZE;
+
+		/* Pre-enqueue terminal detach notification with ctrl_flags=0, seq=0 */
+		dnotify[0] = (u32)NV_PMU_UNIT_INIT_DGPU | (0x14U << 8);
+		dnotify[1] = 0x00010f00U;
+		memcpy(ss_buf + off, dnotify, sizeof(dnotify));
+		g_flcn_msgq_head = (g_flcn_msgq_head + 1) % NV_PMU_FBQ_MSG_NUM_ELEMENTS;
+
+		pmu.detach_notified = false;
+		pmu.detach_armed = true;
+		assert(gp102_pmu_rpc_q(&pmu.base, 0, NV_PMU_UNIT_INIT_DGPU, &drpc, sizeof(drpc)) == 0);
+		assert(pmu.detach_notified == true);
+		pmu.detach_armed = false;
+	}
 
 	g_mock_rpc_mode = 0;
 	free(ss_buf);
@@ -1282,7 +1327,8 @@ def main() -> int:
         "drop-pmu-power-plm-gate",
         "drop-580-msgq-seq",
         "default-nvpmuls-true",
-        "drop-fan-unload-before-set",
+        "reload-fan-on-update",
+        "drop-detach-notify-latch",
         "wrong-fan-pwm-source",
         "drop-wpr-patch-bounds",
     ]
