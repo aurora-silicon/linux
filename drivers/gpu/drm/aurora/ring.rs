@@ -543,6 +543,21 @@ pub(crate) fn decode_packet(
 
 /// Read the next packet from the shared ring with a single TOCTOU-safe copy.
 /// Returns `Ok(None)` when ring is empty, `Ok(Some((cmd, is_nop)))` on packet.
+/// A decoded command's barriers on earlier work of its queue, as `aurora_publish` reports them:
+/// bit 0 on its renders, bit 1 on its compute (a compute's `prior_render` and `prior_compute`, or
+/// those of any stage of a render); bits 2-3 a render's tiling stage's and bits 4-5 its
+/// fragment stage's, each as render (1) and compute (2).
+pub(crate) fn barrier_bits(cmd: &DecodedCmd) -> u8 {
+    let b = |v: u64| u8::from(v != 0);
+    if cmd.pkt_type == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16 {
+        return b(cmd.compute.prior_render) | b(cmd.compute.prior_compute) << 1;
+    }
+    let r = &cmd.render;
+    let ta = b(r.ta_prior_render) | b(r.ta_prior_compute) << 1;
+    let frag = b(r.frag_prior_render) | b(r.frag_prior_compute) << 1;
+    (ta | frag) | ta << 2 | frag << 4
+}
+
 pub(crate) fn read_next(
     ring_data: &[u8],
     ring_mask: u32,

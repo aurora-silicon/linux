@@ -8169,6 +8169,7 @@ impl Queue {
                     } else {
                         rend_slot.prepare(false)?
                     };
+                    stamp_prep.barriers = ring::barrier_bits(cmd);
 
                     /* Classic cross-VM claim, taken before enter_kick_gate and alive until
                      * classic_note_{compute,render}() runs. Another VM's work keeping it out

@@ -10293,6 +10293,27 @@ mod tests {
     }
 
     #[test]
+    fn test_ring_barrier_bits() {
+        let compute = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
+        let render = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16;
+        let mut c = ring::DecodedCmd::zeroed();
+        c.pkt_type = compute;
+        assert_eq!(ring::barrier_bits(&c), 0);
+        c.compute.prior_render = 1;
+        assert_eq!(ring::barrier_bits(&c), 1);
+        c.compute.prior_compute = 1;
+        assert_eq!(ring::barrier_bits(&c), 3);
+        /* A render: any stage's barrier in bits 0-1, its tiling stage's in 2-3, its fragment
+         * stage's in 4-5. */
+        let mut r = ring::DecodedCmd::zeroed();
+        r.pkt_type = render;
+        r.render.ta_prior_compute = 1;
+        assert_eq!(ring::barrier_bits(&r), 0b00_1010);
+        r.render.frag_prior_render = 1;
+        assert_eq!(ring::barrier_bits(&r), 0b01_1011);
+    }
+
+    #[test]
     fn test_m5_initdata_abi_profiles() {
         let spec = ok!(chip::select_t6050(0x0b04_1100, 0x0011_040a));
         let topo = chip::Topology::discover(spec, core::ptr::null_mut(), 0, false);

@@ -122,14 +122,16 @@ TRACE_EVENT(aurora_vm_bind,
  * reports at its retirement, and its completion fence.
  */
 TRACE_EVENT(aurora_publish,
-	TP_PROTO(u8 engine, u32 qid, u64 stamp, u64 fence_ctx, u64 fence_seq, u64 counter),
-	TP_ARGS(engine, qid, stamp, fence_ctx, fence_seq, counter),
+	TP_PROTO(u8 engine, u32 qid, u64 stamp, u64 fence_ctx, u64 fence_seq, u8 barriers,
+		 u64 counter),
+	TP_ARGS(engine, qid, stamp, fence_ctx, fence_seq, barriers, counter),
 	TP_STRUCT__entry(
 		__field(u8, engine)
 		__field(u32, qid)
 		__field(u64, stamp)
 		__field(u64, fence_ctx)
 		__field(u64, fence_seq)
+		__field(u8, barriers)
 		__field(u64, counter)
 	),
 	TP_fast_assign(
@@ -138,11 +140,20 @@ TRACE_EVENT(aurora_publish,
 		__entry->stamp = stamp;
 		__entry->fence_ctx = fence_ctx;
 		__entry->fence_seq = fence_seq;
+		__entry->barriers = barriers;
 		__entry->counter = counter;
 	),
-	TP_printk("engine=%u qid=%u stamp=%llu fence=%llu:%llu counter=%llu",
+	/*
+	 * The command's barriers on earlier work of its queue: prior_render and prior_compute (a
+	 * compute's, or any stage's of a render), and a render's ta_prior and frag_prior (1 on
+	 * the queue's renders, 2 on its compute).
+	 */
+	TP_printk("engine=%u qid=%u stamp=%llu fence=%llu:%llu prior_render=%u prior_compute=%u ta_prior=%u frag_prior=%u counter=%llu",
 		  __entry->engine, __entry->qid, __entry->stamp,
-		  __entry->fence_ctx, __entry->fence_seq, __entry->counter)
+		  __entry->fence_ctx, __entry->fence_seq,
+		  __entry->barriers & 1, (__entry->barriers >> 1) & 1,
+		  (__entry->barriers >> 2) & 3, (__entry->barriers >> 4) & 3,
+		  __entry->counter)
 );
 
 /*
