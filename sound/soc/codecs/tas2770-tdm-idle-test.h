@@ -49,6 +49,8 @@ static int tas2770_test_reg_write(void *context, unsigned int reg,
 		return regs->write_err;
 
 	regs->val[reg] = val;
+	if (reg == TAS2770_SW_RST && (val & TAS2770_RST))
+		regs->val[TAS2770_TDM_CFG_REG4] = TAS2770_TEST_REG4_RESET;
 	return 0;
 }
 
@@ -119,6 +121,32 @@ static void tas2770_tdm_idle_zero(struct kunit *test)
 				       SND_SOC_DAI_TDM_IDLE_ZERO, 0);
 	KUNIT_EXPECT_EQ(test, ret, 0);
 	KUNIT_EXPECT_EQ(test, ctx->regs->writes, writes);
+}
+
+static void tas2770_tdm_idle_after_reset(struct kunit *test)
+{
+	struct tas2770_test_ctx *ctx = tas2770_test_ctx_alloc(test);
+	int ret;
+
+	ret = tas2770_set_dai_tdm_idle(ctx->dai, 0, 0,
+				       SND_SOC_DAI_TDM_IDLE_ZERO, 0);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_ASSERT_EQ(test, ctx->regs->val[TAS2770_TDM_CFG_REG4], 0x23);
+	KUNIT_ASSERT_EQ(test, ctx->tas2770->idle_tx_mode,
+			SND_SOC_DAI_TDM_IDLE_ZERO);
+
+	tas2770_reset(ctx->tas2770);
+	KUNIT_EXPECT_EQ(test, ctx->regs->val[TAS2770_TDM_CFG_REG4],
+			TAS2770_TEST_REG4_RESET);
+	KUNIT_EXPECT_EQ(test, ctx->tas2770->idle_tx_mode,
+			SND_SOC_DAI_TDM_IDLE_NONE);
+
+	ret = tas2770_set_dai_tdm_idle(ctx->dai, 0, 0,
+				       SND_SOC_DAI_TDM_IDLE_ZERO, 0);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, ctx->regs->val[TAS2770_TDM_CFG_REG4], 0x23);
+	KUNIT_EXPECT_EQ(test, ctx->tas2770->idle_tx_mode,
+			SND_SOC_DAI_TDM_IDLE_ZERO);
 }
 
 static void tas2770_tdm_idle_hiz(struct kunit *test)
@@ -266,6 +294,7 @@ static void tas2770_suspend_returns_zero(struct kunit *test)
 
 static struct kunit_case tas2770_tdm_idle_test_cases[] = {
 	KUNIT_CASE(tas2770_tdm_idle_zero),
+	KUNIT_CASE(tas2770_tdm_idle_after_reset),
 	KUNIT_CASE(tas2770_tdm_idle_hiz),
 	KUNIT_CASE(tas2770_tdm_idle_pulldown),
 	KUNIT_CASE(tas2770_tdm_idle_transitions),

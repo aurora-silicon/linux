@@ -43,6 +43,9 @@ static void tas2770_reset(struct tas2770_priv *tas2770)
 	snd_soc_component_write(tas2770->component, TAS2770_SW_RST,
 		TAS2770_RST);
 	usleep_range(1000, 2000);
+
+	/* The reset cleared the idle slot setup: make the next set_tdm_idle() write it */
+	tas2770->idle_tx_mode = SND_SOC_DAI_TDM_IDLE_NONE;
 }
 
 static int tas2770_update_pwr_ctrl(struct tas2770_priv *tas2770)
