@@ -65,6 +65,11 @@ def build_source(mutation: str | None) -> str:
         new = "else if (0 && !(cpuctl & GP100_PMU_FALCON_CPUCTL_HALTED)) {"
         assert old in gp100_code, "mutation target missing"
         gp100_code = gp100_code.replace(old, new, 1)
+    elif mutation == "drop-pmu-fan-verify":
+        old = "if (!moved) {"
+        new = "if (0 && !moved) {"
+        assert old in gp100_code, "mutation target missing"
+        gp100_code = gp100_code.replace(old, new, 1)
     elif mutation is not None:
         raise ValueError(f"unknown mutation: {mutation}")
 
@@ -149,6 +154,49 @@ static bool nvkm_pmu_ls_ready(struct nvkm_pmu *pmu)
 {
 	(void)pmu;
 	return g_pmu_ls_ready;
+}
+
+typedef int spinlock_t;
+struct work_struct { int dummy; };
+#define spin_lock_irqsave(l, f) do { (void)(l); (f) = 0; } while (0)
+#define spin_unlock_irqrestore(l, f) do { (void)(l); (void)(f); } while (0)
+static int g_work_scheduled;
+static bool schedule_work(struct work_struct *w) { (void)w; g_work_scheduled++; return true; }
+#define min_t(t, a, b) ({ t _a = (a); t _b = (b); _a < _b ? _a : _b; })
+static u64 div_u64(u64 a, u32 b) { return a / b; }
+#define nvkm_msec(dev, ms, body) do { (void)(dev); (void)(ms); for (int __i = 0; __i < 2; __i++) { body; } } while (0)
+
+static bool g_pmu_fan_moves_hw;
+static int g_pmu_fan_set_ret;
+static int g_pmu_fan_set_calls;
+static u32 g_pmu_fan_last_fxp;
+static struct nvkm_device *g_pmu_fan_dev;
+
+static int nvkm_pmu_fan_pwm_set(struct nvkm_pmu *pmu, u32 period_counts,
+				u32 duty_fxp16, bool inverted)
+{
+	(void)pmu;
+	g_pmu_fan_set_calls++;
+	g_pmu_fan_last_fxp = duty_fxp16;
+	if (g_pmu_fan_set_ret)
+		return g_pmu_fan_set_ret;
+	if (g_pmu_fan_moves_hw && g_pmu_fan_dev) {
+		u32 counts = (u32)(((u64)duty_fxp16 * period_counts + 0x8000ULL) >> 16);
+		u32 hw = inverted ? (period_counts - counts) : counts;
+		g_pmu_fan_dev->mmio.reg_pwm_act_duty = hw;
+		g_pmu_fan_dev->mmio.reg_pwm_duty = hw;
+	}
+	return 0;
+}
+
+static int nvkm_pmu_fan_status(struct nvkm_pmu *pmu, u32 *rpm,
+			       u32 *pwm_meas, u32 *pwm_req)
+{
+	(void)pmu;
+	if (rpm) *rpm = 1200;
+	if (pwm_meas) *pwm_meas = g_pmu_fan_last_fxp;
+	if (pwm_req) *pwm_req = g_pmu_fan_last_fxp;
+	return 0;
 }
 
 enum nvbios_therm_fan_type {
@@ -491,14 +539,38 @@ static void test_ownership_probe_and_safe_fallback(void)
 	assert(gp100_therm_fan_hw_controlled(&gt.base) == true);
 	assert(gp100_therm_fan_degraded(&gt.base) == true);
 
-	/* Case D: host-booted PMU LS RTOS active (not PRE_OS) -> SW fan control active */
+	/* Case D: host-booted PMU LS RTOS active (not PRE_OS) + writable MMIO -> SW control */
 	g_pmu_ls_ready = true;
 	init_mock_therm(&gt, &dev, &gpio, &fan, 0x00000020, false);
 	assert(gp100_therm_fan_hw_controlled(&gt.base) == false);
 	assert(gp100_therm_fan_degraded(&gt.base) == false);
 	assert(gp100_fan_pwm_set(&gt.base, 16, 1000, 450) == 0);
 	assert(dev.mmio.reg_pwm_duty == 450);
+
+	/* Case E: PMU LS active + PLM-locked MMIO, PMU PWM moves 0x10eb24 -> PMU PWM active */
+	g_pmu_fan_dev = &dev;
+	g_pmu_fan_moves_hw = true;
+	g_pmu_fan_set_ret = 0;
+	g_pmu_fan_set_calls = 0;
+	g_work_scheduled = 0;
+	init_mock_therm(&gt, &dev, &gpio, &fan, 0x00000020, true);
+	assert(gp100_therm_fan_hw_controlled(&gt.base) == false);
+	assert(gp100_therm_fan_degraded(&gt.base) == false);
+	assert(gt.pmu_fan_ctrl == true);
+	assert(g_pmu_fan_set_calls == 2); /* test + restore */
+	assert(gp100_fan_pwm_set(&gt.base, 16, 1000, 400) == 0);
+	assert(g_work_scheduled == 1);
+	gp100_fan_work_fn(&gt.fan_work);
+	assert(g_pmu_fan_set_calls == 3);
+
+	/* Case F: PMU LS active + PLM-locked MMIO, PMU PWM does NOT move 0x10eb24 -> fail closed */
+	g_pmu_fan_moves_hw = false;
+	init_mock_therm(&gt, &dev, &gpio, &fan, 0x00000020, true);
+	assert(gp100_therm_fan_hw_controlled(&gt.base) == true);
+	assert(gp100_therm_fan_degraded(&gt.base) == true);
+	assert(gt.pmu_fan_ctrl == false);
 	g_pmu_ls_ready = false;
+	g_pmu_fan_dev = NULL;
 
 	/* Lost GPU (0xffffffff) returns -ENODEV on temp and PWM reads */
 	dev.mmio.reg_tsensor = 0xffffffff;

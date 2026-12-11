@@ -50,6 +50,7 @@ struct nv_pmu_args_gp102 {
 #define NV_PMU_UNIT_INIT                                                   0x07
 #define NV_PMU_UNIT_ACR                                                    0x0a
 #define NV_PMU_UNIT_INIT_DGPU                                              0x0f
+#define NV_PMU_UNIT_FAN                                                    0x12
 #define NV_PMU_UNIT_THERM                                                  0x14
 #define NV_PMU_UNIT_PMGR                                                   0x18
 
@@ -273,4 +274,133 @@ struct nv_pmu_acr_bootstrap_multiple_falcons_msg {
 	struct nv_pmu_acr_msg msg;
 	u32 falcon_mask;
 };
+
+#define NV_PMU_RPC_ID_BOARD_OBJ_GRP_CMD                                    0x00
+#define NV_PMU_RPC_ID_FAN_LOAD                                             0x01
+
+#define NV_PMU_BOARDOBJGRP_CMD_SET                                         0x00
+#define NV_PMU_BOARDOBJGRP_CMD_GET_STATUS                                  0x01
+
+#define NV_PMU_BOARDOBJGRP_TYPE_E32                                        0x01
+
+#define NV_PMU_CLASS_ID_FAN_COOLER                                         0x16
+#define NV_PMU_CLASS_ID_FAN_POLICY                                         0x17
+
+#define NV_PMU_SS_OFF_FAN_COOLER_SET                                   0x010650U
+#define NV_PMU_SS_OFF_FAN_POLICY_SET                                   0x011060U
+#define NV_PMU_SS_OFF_FAN_COOLER_STATUS                                0x012280U
+#define NV_PMU_SS_OFF_FAN_POLICY_STATUS                                0x012890U
+
+#define NV_PMU_FAN_COOLER_TYPE_PWM                                         0x01
+#define NV_PMU_FAN_COOLER_PWM_SRC_THERM                                    10U
+#define NV_PMU_FAN_POLICY_TYPE_IIR_TJ_FIXED_DUAL_SLOPE                     0x01
+
+struct nv_pmu_rpc_boardobjgrp_cmd {
+	struct nv_pmu_rpc_hdr hdr;
+	u8  class_id;
+	u8  command_id;
+	u16 reserved;
+} __packed;
+
+struct nv_pmu_rpc_fan_load {
+	struct nv_pmu_rpc_hdr hdr;
+	u8  b_load;
+	u8  pad[3];
+} __packed;
+
+struct nv_pmu_boardobjgrp_e32_hdr {
+	u8  type;
+	u8  flags;
+	u8  class_id;
+	u8  rsvd0;
+	u16 obj_slots;
+	u8  mask_flags;
+	u8  rsvd1;
+	u32 obj_mask;
+	u8  mode;
+	u8  pad[3];
+} __packed;
+
+struct nv_pmu_fan_cooler_set {
+	u8  type;
+	u8  rsvd0;
+	u16 grp_idx;
+	u8  rsvd1[2];
+	u8  tach_present;
+	u8  tach_edges_per_rev;
+	u8  tach_source;
+	u8  rsvd2[3];
+	u32 rpm_min;
+	u32 rpm_max;
+	u32 pwm_min;
+	u32 pwm_max;
+	u32 pwm_period;
+	u32 startup_aux;
+	u32 startup_pwm;
+	u32 startup_dur;
+	u32 pwm_override_val;
+	u32 pwm_source;
+	u8  pwm_polarity_inv;
+	u8  pwm_override_en;
+	u8  rsvd3[2];
+	u32 rpm_ctrl0;
+	u32 rpm_ctrl1;
+	u8  rpm_override_en;
+	u8  rsvd4[3];
+	u32 rpm_override_val;
+	u8  rsvd5[8];
+} __packed;
+
+struct nv_pmu_fan_policy_set {
+	u8  type;
+	u8  rsvd0;
+	u16 grp_idx;
+	u8  rsvd1;
+	u8  cooler_idx;
+	u8  policy_cfg;
+	u8  rsvd2;
+	u16 sampling_period_ms;
+	u8  rsvd3[3];
+	u8  output_is_pwm;
+	u8  rsvd4[2];
+	u32 iir_gain_min;
+	u32 iir_gain_max;
+	u32 temp_filter_weight;
+	u8  iir_power;
+	u8  decimation;
+	u8  rsvd5[2];
+	u32 transient_up;
+	u32 transient_down;
+	u32 temp_pivot;
+	u32 pwm_pivot;
+	u32 rpm_pivot;
+	u32 pwm_slope_lo;
+	u32 rpm_slope_lo;
+	u32 pwm_slope_hi;
+	u32 rpm_slope_hi;
+	u8  stop_ctrl;
+	u8  restart_ctrl;
+	u8  rsvd6[2];
+	u32 stop_temp;
+	u32 start_temp;
+	u32 stop_rpm;
+	u32 start_rpm;
+	u32 override_weight;
+	u32 restart_hold;
+	u8  event_idx;
+	u8  rsvd7[15];
+} __packed;
+
+struct nv_pmu_fan_cooler_status {
+	u8  type;
+	u8  rsvd0[3];
+	u64 timestamp;
+	u32 rpm;
+	u32 pwm_meas;
+	u32 pwm_req;
+	u8  startup_state;
+	u8  rsvd1[3];
+	u32 ext[3];
+	u8  rsvd2[8];
+} __packed;
 #endif

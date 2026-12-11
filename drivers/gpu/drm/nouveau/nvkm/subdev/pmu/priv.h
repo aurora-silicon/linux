@@ -36,6 +36,10 @@ struct nvkm_pmu_func {
 	bool (*ls_ready)(struct nvkm_pmu *pmu);
 	int (*rpc)(struct nvkm_pmu *pmu, u8 unit_id, void *rpc, u16 rpc_size);
 	int (*power_mw)(struct nvkm_pmu *pmu, u32 *mw);
+	int (*fan_pwm_set)(struct nvkm_pmu *pmu, u32 period_counts,
+			   u32 duty_fxp16, bool inverted);
+	int (*fan_status)(struct nvkm_pmu *pmu, u32 *rpm,
+			  u32 *pwm_meas_fxp16, u32 *pwm_req_fxp16);
 };
 
 extern const struct nvkm_falcon_func gt215_pmu_flcn;

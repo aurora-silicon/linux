@@ -23,10 +23,15 @@
  */
 #include "priv.h"
 
+#include <linux/math64.h>
+#include <linux/spinlock.h>
+#include <linux/workqueue.h>
+
 #include <core/option.h>
 #include <subdev/gpio.h>
 #include <subdev/gsp.h>
 #include <subdev/pmu.h>
+#include <subdev/timer.h>
 
 #define GP100_PMU_FALCON_CPUCTL		0x10a100
 #define GP100_PMU_FALCON_CPUCTL_HALTED	BIT(4)
@@ -43,9 +48,75 @@ struct gp100_therm {
 	struct nvkm_therm base;
 	bool hw_fan_ctrl;
 	bool fan_degraded;
+	bool pmu_fan_ctrl;
+	bool fan_inverted;
 	bool probe_done;
+	bool need_reprobe;
 	bool logged_fallback;
+	spinlock_t fan_work_lock; /* serialises deferred PMU fan PWM updates */
+	struct work_struct fan_work;
+	u32 pending_divs;
+	u32 pending_fxp16;
+	u32 last_pmu_divs;
+	u32 last_pmu_fxp16;
+	bool pending_update;
 };
+
+static u32
+gp100_fan_duty_to_fxp16(u32 divs, u32 duty, bool inverted)
+{
+	u32 clamped = min(duty, divs);
+	u32 logical = inverted ? (divs - clamped) : clamped;
+
+	if (!divs)
+		return 0;
+
+	return min_t(u32, (u32)div_u64((u64)logical * 0x10000ULL + divs / 2, divs),
+		     0x10000U);
+}
+
+static void
+gp100_fan_work_fn(struct work_struct *work)
+{
+	struct gp100_therm *gt = container_of(work, struct gp100_therm, fan_work);
+	struct nvkm_therm *therm = &gt->base;
+	struct nvkm_device *device = therm->subdev.device;
+	unsigned long flags;
+	u32 divs, fxp16;
+	bool active;
+	int ret;
+
+	spin_lock_irqsave(&gt->fan_work_lock, flags);
+	active = gt->pmu_fan_ctrl && gt->pending_update;
+	divs = gt->pending_divs;
+	fxp16 = gt->pending_fxp16;
+	gt->pending_update = false;
+	spin_unlock_irqrestore(&gt->fan_work_lock, flags);
+
+	if (!active)
+		return;
+	if (divs == gt->last_pmu_divs && fxp16 == gt->last_pmu_fxp16)
+		return;
+
+	ret = nvkm_pmu_fan_pwm_set(device->pmu, divs, fxp16, gt->fan_inverted);
+	if (ret) {
+		spin_lock_irqsave(&gt->fan_work_lock, flags);
+		gt->pmu_fan_ctrl = false;
+		gt->hw_fan_ctrl = true;
+		gt->fan_degraded = true;
+		spin_unlock_irqrestore(&gt->fan_work_lock, flags);
+		if (!gt->logged_fallback) {
+			gt->logged_fallback = true;
+			nvkm_warn(&therm->subdev,
+				  "fan: PMU PWM update failed (%d); fan degraded\n",
+				  ret);
+		}
+		return;
+	}
+
+	gt->last_pmu_divs = divs;
+	gt->last_pmu_fxp16 = fxp16;
+}
 
 static int
 gp100_temp_get(struct nvkm_therm *therm)
@@ -90,6 +161,69 @@ gp100_fan_apply_default_policy(struct nvbios_therm_fan *bios)
 	bios->linear_max_temp = bios->policy.temp_max;
 }
 
+static bool
+gp100_fan_probe_pmu(struct gp100_therm *gt, u32 divs, u32 cur_duty,
+		    bool inverted)
+{
+	struct nvkm_subdev *subdev = &gt->base.subdev;
+	struct nvkm_device *device = subdev->device;
+	u32 step = max_t(u32, 50, divs / 20);
+	u32 pmu_test, test_fxp, cur_fxp;
+	u32 act = 0xffffffff;
+	u32 st_rpm = 0, st_meas = 0, st_req = 0;
+	bool moved = false;
+
+	if (inverted)
+		pmu_test = cur_duty >= step ? cur_duty - step :
+			   min(divs, cur_duty + step);
+	else
+		pmu_test = cur_duty + step <= divs ? cur_duty + step :
+			   (cur_duty >= step ? cur_duty - step : 0);
+
+	if (pmu_test == cur_duty)
+		return false;
+
+	test_fxp = gp100_fan_duty_to_fxp16(divs, pmu_test, inverted);
+	cur_fxp = gp100_fan_duty_to_fxp16(divs, cur_duty, inverted);
+
+	if (nvkm_pmu_fan_pwm_set(device->pmu, divs, test_fxp, inverted))
+		return false;
+
+	nvkm_msec(device, 500,
+		act = nvkm_rd32(device, GP100_FAN_PWM_ACT_DUTY);
+		if (act != 0xffffffff) {
+			u32 d = act & GP100_FAN_PWM_MASK;
+			u32 diff = d > pmu_test ? d - pmu_test : pmu_test - d;
+
+			if (diff <= 2) {
+				moved = true;
+				break;
+			}
+		}
+	);
+	nvkm_pmu_fan_status(device->pmu, &st_rpm, &st_meas, &st_req);
+	nvkm_pmu_fan_pwm_set(device->pmu, divs, cur_fxp, inverted);
+
+	if (!moved) {
+		nvkm_warn(subdev,
+			  "fan: PMU PWM verify did not move (act=0x%08x target=0x%04x cur=0x%04x divs=0x%04x inv=%u status rpm=%u meas=0x%05x req=0x%05x)\n",
+			  act, pmu_test, cur_duty, divs, inverted,
+			  st_rpm, st_meas, st_req);
+		return false;
+	}
+
+	nvkm_info(subdev,
+		  "fan: PMU PWM verified (act=0x%04x target=0x%04x status rpm=%u meas=0x%05x req=0x%05x)\n",
+		  act & GP100_FAN_PWM_MASK, pmu_test, st_rpm, st_meas, st_req);
+	gt->pmu_fan_ctrl = true;
+	gt->fan_inverted = inverted;
+	gt->hw_fan_ctrl = false;
+	gt->fan_degraded = false;
+	gt->last_pmu_divs = divs;
+	gt->last_pmu_fxp16 = cur_fxp;
+	return true;
+}
+
 static void
 gp100_fan_probe_ownership(struct gp100_therm *gt)
 {
@@ -101,6 +235,7 @@ gp100_fan_probe_ownership(struct gp100_therm *gt)
 	u32 cpuctl;
 
 	gt->probe_done = true;
+	gt->need_reprobe = false;
 	gt->hw_fan_ctrl = true;
 
 	if (!therm->fan || strcmp(therm->fan->type, "PWM") != 0)
@@ -165,7 +300,17 @@ gp100_fan_probe_ownership(struct gp100_therm *gt)
 				if (rb != 0xffffffff &&
 				    (rb & GP100_FAN_PWM_MASK) == test_duty) {
 					gt->hw_fan_ctrl = false;
+					gt->fan_inverted = inverted;
 					reason = "SW temperature-driven fan control active";
+				} else if (nvkm_pmu_ls_ready(device->pmu)) {
+					if (gp100_fan_probe_pmu(gt, divs,
+								cur_duty,
+								inverted)) {
+						reason = "SW fan control active (PMU PWM)";
+					} else {
+						gt->fan_degraded = true;
+						reason = "PMU LS PWM verify failed; fan frozen";
+					}
 				} else {
 					gt->fan_degraded = true;
 					reason = "PMU halted and PWM locked; fan frozen";
@@ -259,11 +404,26 @@ gp100_fan_pwm_set(struct nvkm_therm *therm, int line, u32 divs, u32 duty)
 	struct nvkm_device *device = therm->subdev.device;
 	u32 rb;
 
-	if (gp100_therm_fan_hw_controlled(therm))
+	if (gt->hw_fan_ctrl)
 		return -EACCES;
 
 	if (!divs || divs > GP100_FAN_PWM_MASK || duty > GP100_FAN_PWM_MASK)
 		return -EINVAL;
+
+	if (gt->pmu_fan_ctrl) {
+		unsigned long flags;
+		u32 fxp16 = gp100_fan_duty_to_fxp16(divs, duty, gt->fan_inverted);
+
+		spin_lock_irqsave(&gt->fan_work_lock, flags);
+		if (gt->pmu_fan_ctrl) {
+			gt->pending_divs = divs;
+			gt->pending_fxp16 = fxp16;
+			gt->pending_update = true;
+			schedule_work(&gt->fan_work);
+		}
+		spin_unlock_irqrestore(&gt->fan_work_lock, flags);
+		return 0;
+	}
 
 	nvkm_mask(device, GP100_FAN_PWM_DIV, GP100_FAN_PWM_MASK, divs);
 	nvkm_wr32(device, GP100_FAN_PWM_DUTY, duty | GP100_FAN_PWM_TRIGGER);
@@ -320,7 +480,13 @@ gp100_therm_fan_sense(struct nvkm_therm *therm)
 static void
 gp100_therm_init(struct nvkm_therm *therm)
 {
+	struct gp100_therm *gt = gp100_therm(therm);
 	struct nvkm_device *device = therm->subdev.device;
+
+	if (!gt->probe_done || gt->need_reprobe) {
+		gt->need_reprobe = false;
+		gp100_fan_probe_ownership(gt);
+	}
 
 	if (!therm->fan || therm->fan->tach.func == DCB_GPIO_UNUSED)
 		return;
@@ -336,9 +502,31 @@ gp100_therm_init(struct nvkm_therm *therm)
 	nvkm_mask(device, 0x00e720, 0x00000002, 0x00000000);
 }
 
+static void
+gp100_therm_fini(struct nvkm_therm *therm)
+{
+	struct gp100_therm *gt = gp100_therm(therm);
+	struct nvkm_timer *tmr = therm->subdev.device->timer;
+	unsigned long flags;
+
+	nvkm_timer_alarm(tmr, 0, &therm->alarm);
+	if (therm->fan)
+		nvkm_timer_alarm(tmr, 0, &therm->fan->alarm);
+
+	spin_lock_irqsave(&gt->fan_work_lock, flags);
+	gt->pmu_fan_ctrl = false;
+	gt->hw_fan_ctrl = true;
+	gt->pending_update = false;
+	gt->need_reprobe = true;
+	spin_unlock_irqrestore(&gt->fan_work_lock, flags);
+
+	cancel_work_sync(&gt->fan_work);
+}
+
 static const struct nvkm_therm_func
 gp100_therm_func = {
 	.init = gp100_therm_init,
+	.fini = gp100_therm_fini,
 	.pwm_ctrl = gp100_fan_pwm_ctrl,
 	.pwm_get = gp100_fan_pwm_get,
 	.pwm_set = gp100_fan_pwm_set,
@@ -353,6 +541,7 @@ gp100_therm_func = {
 static const struct nvkm_therm_func
 gp102_therm_func = {
 	.init = gp100_therm_init,
+	.fini = gp100_therm_fini,
 	.pwm_ctrl = gp100_fan_pwm_ctrl,
 	.pwm_get = gp100_fan_pwm_get,
 	.pwm_set = gp100_fan_pwm_set,
@@ -382,6 +571,8 @@ gp100_therm_new_(const struct nvkm_therm_func *func, struct nvkm_device *device,
 		return -ENOMEM;
 
 	gt->hw_fan_ctrl = true;
+	spin_lock_init(&gt->fan_work_lock);
+	INIT_WORK(&gt->fan_work, gp100_fan_work_fn);
 	nvkm_therm_ctor(&gt->base, device, type, inst, func);
 	*ptherm = &gt->base;
 	return 0;

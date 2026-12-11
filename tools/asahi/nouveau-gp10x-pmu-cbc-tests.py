@@ -38,10 +38,18 @@ def build_source(mutation: str | None) -> str:
     vmm_gp100_txt = VMM_GP100_C.read_text()
     iccsense_txt = ICCSENSE_BASE_C.read_text()
 
-    pmu_h_defs = extract_block(
-        pmu_h_txt,
-        "struct nv_flcn_mem_desc_v0 {",
-        "struct nv_pmu_init_msg {",
+    pmu_h_defs = (
+        extract_block(
+            pmu_h_txt,
+            "struct nv_flcn_mem_desc_v0 {",
+            "struct nv_pmu_init_msg {",
+        )
+        + "\n"
+        + extract_block(
+            pmu_h_txt,
+            "#define NV_PMU_RPC_ID_BOARD_OBJ_GRP_CMD",
+            "#endif",
+        )
     )
     pmu_rpc_fn = extract_block(
         pmu_c_txt,
@@ -137,6 +145,16 @@ def build_source(mutation: str | None) -> str:
         new = 'nvkm_boolopt(device->cfgopt, "NvPmuLs", true)'
         assert old in pmu_load_fn, "mutation target missing"
         pmu_load_fn = pmu_load_fn.replace(old, new, 1)
+    elif mutation == "drop-fan-unload-before-set":
+        old = "if (gp102->fan_loaded) {"
+        new = "if (0 && gp102->fan_loaded) {"
+        assert old in pmu_rpc_fn, "mutation target missing"
+        pmu_rpc_fn = pmu_rpc_fn.replace(old, new, 1)
+    elif mutation == "wrong-fan-pwm-source":
+        old = ".pwm_source = NV_PMU_FAN_COOLER_PWM_SRC_THERM,"
+        new = ".pwm_source = 0,"
+        assert old in pmu_rpc_fn, "mutation target missing"
+        pmu_rpc_fn = pmu_rpc_fn.replace(old, new, 1)
     elif mutation is not None:
         raise ValueError(f"unknown mutation: {mutation}")
 
@@ -158,6 +176,9 @@ typedef uint64_t u64;
 typedef int64_t  s64;
 
 #define __packed __attribute__((packed))
+#define GFP_KERNEL 0
+static void *kzalloc(size_t sz, int gfp) { (void)gfp; return calloc(1, sz); }
+#define kfree(p) free(p)
 #define BIT(nr) (1U << (nr))
 #define BIT_ULL(nr) (1ULL << (nr))
 #define ALIGN(x, a) (((x) + ((a) - 1)) & ~((a) - 1))
@@ -277,6 +298,7 @@ struct gp102_pmu {
 	struct nvkm_pmu base;
 	struct nvkm_memory *ss_mem;
 	struct mutex rpc_mutex;
+	struct mutex fan_mutex;
 	u32 ss_msgq_off;
 	u32 ss_cmdq_off[NV_PMU_FBQ_CMD_COUNT];
 	u32 app_version;
@@ -288,6 +310,7 @@ struct gp102_pmu {
 	u8  rpc_seq;
 	bool rtos_ready;
 	bool ina_validated;
+	bool fan_loaded;
 };
 #define gp102_pmu_of(p) container_of((p), struct gp102_pmu, base)
 
@@ -383,10 +406,14 @@ static u32 g_cbc_clear_max_chunk;
 static u32 g_flcn_cmdq_head[4];
 static u32 g_flcn_msgq_head;
 static u32 g_flcn_msgq_tail;
-static int g_mock_rpc_mode; /* 0=ok, 1=async_then_ok, 2=rc_unhandled, 3=timeout, 4=580_msgq, 5=ina3221 */
+static int g_mock_rpc_mode; /* 0=ok, 1=async_then_ok, 2=rc_unhandled, 3=timeout, 4=580_msgq, 5=ina3221, 6=fan_vfe */
 static u8  g_mock_rpc_reply_status;
 static u32 g_mock_rpc_reply_extra;
 static u16 g_mock_ina_regs[256];
+static int g_mock_fan_unload_cnt;
+static int g_mock_fan_load_cnt;
+static int g_mock_fan_cooler_set_cnt;
+static int g_mock_fan_policy_set_cnt;
 static struct gp102_pmu *g_active_pmu;
 
 #define nvkm_warn(s, fmt, ...) ((void)(s))
@@ -600,6 +627,39 @@ static void nvkm_falcon_wr32(struct nvkm_falcon *f, u32 addr, u32 val)
 			irpc->hdr.flcn_status = g_mock_rpc_reply_status;
 			irpc->data[0] = (u8)(v >> 8);
 			irpc->data[1] = (u8)(v & 0xff);
+			mock_push_msg(cmd.hdr.unit_id, 0, cmd.hdr.seq_id);
+			return;
+		}
+		if (g_mock_rpc_mode == 6) {
+			if (cmd.hdr.unit_id == NV_PMU_UNIT_FAN) {
+				if (rhdr.function == NV_PMU_RPC_ID_FAN_LOAD) {
+					struct nv_pmu_rpc_fan_load lr;
+					memcpy(&lr, p->ss_mem->buf + rpc_off, sizeof(lr));
+					if (lr.b_load)
+						g_mock_fan_load_cnt++;
+					else
+						g_mock_fan_unload_cnt++;
+				} else if (rhdr.function == NV_PMU_RPC_ID_BOARD_OBJ_GRP_CMD) {
+					struct nv_pmu_rpc_boardobjgrp_cmd br;
+					memcpy(&br, p->ss_mem->buf + rpc_off, sizeof(br));
+					if (br.class_id == NV_PMU_CLASS_ID_FAN_COOLER && br.command_id == 0) {
+						assert(cmd.rpc_dmem_size >= 0x64);
+						g_mock_fan_cooler_set_cnt++;
+					} else if (br.class_id == NV_PMU_CLASS_ID_FAN_POLICY && br.command_id == 0) {
+						assert(cmd.rpc_dmem_size >= 0x84);
+						g_mock_fan_policy_set_cnt++;
+					} else if (br.class_id == NV_PMU_CLASS_ID_FAN_COOLER && br.command_id == 1) {
+						struct nv_pmu_fan_cooler_status st = {
+							.type = 1,
+							.rpm = 1350,
+							.pwm_meas = 0x8000,
+							.pwm_req = 0x8000,
+						};
+						memcpy(p->ss_mem->buf + NV_PMU_SS_OFF_FAN_COOLER_STATUS + 0x10,
+						       &st, sizeof(st));
+					}
+				}
+			}
 			mock_push_msg(cmd.hdr.unit_id, 0, cmd.hdr.seq_id);
 			return;
 		}
@@ -974,11 +1034,81 @@ static void test_pmu_i2c_ina3221_power(void)
 	g_mock_rpc_mode = 0;
 }
 
+static void test_pmu_fan_rpcs(void)
+{
+	struct nvkm_bar bar = {};
+	struct nvkm_device dev = { .bar = &bar };
+	u8 *ss_buf = calloc(1, 0x20000);
+	struct nvkm_memory ss = { .size = 0x20000, .buf = ss_buf };
+	struct gp102_pmu pmu = {
+		.base.subdev.device = &dev,
+		.ss_mem = &ss,
+		.ss_cmdq_off = { 0x200, 0x8200 },
+		.ss_msgq_off = 0x10200,
+		.dmem_heap_off = 0x1d300,
+		.dmem_heap_size = 0x800,
+		.cmdq_phy_id = { 0, 1 },
+		.msgq_phy_id = 0,
+		.rtos_ready = true,
+	};
+	struct nv_pmu_fan_cooler_set cset;
+	struct nv_pmu_fan_policy_set pset;
+	struct nv_pmu_boardobjgrp_e32_hdr phdr;
+	u32 rpm = 0, meas = 0, req_pwm = 0;
+
+	memset(g_flcn_cmdq_head, 0, sizeof(g_flcn_cmdq_head));
+	g_flcn_msgq_head = 0;
+	g_flcn_msgq_tail = 0;
+	g_active_pmu = &pmu;
+	g_mock_rpc_mode = 6;
+	g_mock_rpc_reply_status = 0;
+	g_mock_fan_unload_cnt = 0;
+	g_mock_fan_load_cnt = 0;
+	g_mock_fan_cooler_set_cnt = 0;
+	g_mock_fan_policy_set_cnt = 0;
+
+	/* First FAN PWM set: cooler SET + policy SET + LOAD(1), no unload */
+	assert(gp102_pmu_fan_pwm_set(&pmu.base, 1000, 0x8000, true) == 0);
+	assert(pmu.fan_loaded);
+	assert(g_mock_fan_unload_cnt == 0);
+	assert(g_mock_fan_cooler_set_cnt == 1);
+	assert(g_mock_fan_policy_set_cnt == 1);
+	assert(g_mock_fan_load_cnt == 1);
+
+	memcpy(&cset, ss_buf + NV_PMU_SS_OFF_FAN_COOLER_SET + 0x10, sizeof(cset));
+	assert(cset.type == NV_PMU_FAN_COOLER_TYPE_PWM);
+	assert(cset.pwm_source == NV_PMU_FAN_COOLER_PWM_SRC_THERM);
+	assert(cset.pwm_period == 1000);
+	assert(cset.pwm_polarity_inv == 1);
+	assert(cset.pwm_override_en == 1);
+	assert(cset.pwm_override_val == 0x8000);
+
+	memcpy(&phdr, ss_buf + NV_PMU_SS_OFF_FAN_POLICY_SET, sizeof(phdr));
+	assert(phdr.mode == 1);
+	memcpy(&pset, ss_buf + NV_PMU_SS_OFF_FAN_POLICY_SET + 0x10, sizeof(pset));
+	assert(pset.type == NV_PMU_FAN_POLICY_TYPE_IIR_TJ_FIXED_DUAL_SLOPE);
+	assert(pset.output_is_pwm == 1);
+	assert(pset.event_idx == 0xff);
+
+	/* Second FAN PWM set MUST unload(0) before updating graph */
+	assert(gp102_pmu_fan_pwm_set(&pmu.base, 1000, 0x9999, true) == 0);
+	assert(g_mock_fan_unload_cnt == 1);
+	assert(g_mock_fan_load_cnt == 2);
+
+	/* Cooler GET_STATUS reads back rpm/pwm */
+	assert(gp102_pmu_fan_status(&pmu.base, &rpm, &meas, &req_pwm) == 0);
+	assert(rpm == 1350 && meas == 0x8000 && req_pwm == 0x8000);
+
+	g_mock_rpc_mode = 0;
+	free(ss_buf);
+}
+
 int main(void)
 {
 	test_pmu_load_gates();
 	test_pmu_fbq_rpc();
 	test_pmu_i2c_ina3221_power();
+	test_pmu_fan_rpcs();
 	test_ltc_cbc_and_vmm();
 	test_pmu_iccsense_power();
 	printf("PASS: nouveau GP10x PMU LS + FBQ RPC + LTC CBC + PMU power host tests\n");
@@ -1025,6 +1155,8 @@ def main() -> int:
         "drop-pmu-power-plm-gate",
         "drop-580-msgq-seq",
         "default-nvpmuls-true",
+        "drop-fan-unload-before-set",
+        "wrong-fan-pwm-source",
     ]
 
     def run_in_dir(wd: pathlib.Path) -> int:

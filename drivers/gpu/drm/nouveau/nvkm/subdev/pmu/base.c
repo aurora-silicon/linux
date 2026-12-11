@@ -105,6 +105,28 @@ nvkm_pmu_power_mw(struct nvkm_pmu *pmu, u32 *mw)
 	return pmu->func->power_mw(pmu, mw);
 }
 
+int
+nvkm_pmu_fan_pwm_set(struct nvkm_pmu *pmu, u32 period_counts,
+		     u32 duty_fxp16, bool inverted)
+{
+	if (!pmu || !pmu->func || !pmu->func->fan_pwm_set)
+		return -ENODEV;
+	if (!nvkm_pmu_ls_ready(pmu))
+		return -ENODEV;
+	return pmu->func->fan_pwm_set(pmu, period_counts, duty_fxp16, inverted);
+}
+
+int
+nvkm_pmu_fan_status(struct nvkm_pmu *pmu, u32 *rpm,
+		    u32 *pwm_meas_fxp16, u32 *pwm_req_fxp16)
+{
+	if (!pmu || !pmu->func || !pmu->func->fan_status)
+		return -ENODEV;
+	if (!nvkm_pmu_ls_ready(pmu))
+		return -ENODEV;
+	return pmu->func->fan_status(pmu, rpm, pwm_meas_fxp16, pwm_req_fxp16);
+}
+
 void
 nvkm_pmu_pgob(struct nvkm_pmu *pmu, bool enable)
 {

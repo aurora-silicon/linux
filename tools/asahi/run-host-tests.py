@@ -95,7 +95,8 @@ ASAHI_TESTS = {
     'nouveau-gp10x-fan-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-hysteresis-deadband',
                                    'drop-sensor-err-failsafe',
-                                   'drop-pmu-active-fallback'), out()),
+                                   'drop-pmu-active-fallback',
+                                   'drop-pmu-fan-verify'), out()),
     'nouveau-gp10x-boost-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('react-only-at-limit', 'drop-recovery',
                                    'sustained-at-base', 'step-while-idle',
@@ -135,7 +136,9 @@ ASAHI_TESTS = {
                                    'drop-pmu-power-cap',
                                    'drop-pmu-power-plm-gate',
                                    'drop-580-msgq-seq',
-                                   'default-nvpmuls-true'), out()),
+                                   'default-nvpmuls-true',
+                                   'drop-fan-unload-before-set',
+                                   'wrong-fan-pwm-source'), out()),
     'nouveau-gp10x-iccsense-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-fxp8-8',
                                    'drop-signed-shunt',

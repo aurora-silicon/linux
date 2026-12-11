@@ -54,6 +54,7 @@ struct gp102_pmu {
 	struct nvkm_memory *ss_mem;
 	struct nvkm_vma *ss_vma;
 	struct mutex rpc_mutex; /* serialises synchronous FBQ RPCs */
+	struct mutex fan_mutex; /* serialises PMU FAN cooler/policy ops */
 	u32 ss_msgq_off;
 	u32 ss_cmdq_off[NV_PMU_FBQ_CMD_COUNT];
 	u32 app_version;
@@ -66,12 +67,24 @@ struct gp102_pmu {
 	bool rtos_ready;
 	bool falcon_held;
 	bool ina_validated;
+	bool fan_loaded;
 };
 
 #define gp102_pmu_of(p) container_of((p), struct gp102_pmu, base)
 
 static_assert(sizeof(struct nv_pmu_args_gp102) == 48);
 static_assert(sizeof(struct nv_pmu_rpc_hdr) == 16);
+static_assert(sizeof(struct nv_pmu_rpc_boardobjgrp_cmd) == 0x14);
+static_assert(sizeof(struct nv_pmu_rpc_fan_load) == 0x14);
+static_assert(sizeof(struct nv_pmu_boardobjgrp_e32_hdr) == 0x10);
+static_assert(sizeof(struct nv_pmu_fan_cooler_set) == 0x50);
+static_assert(offsetof(struct nv_pmu_fan_cooler_set, pwm_override_val) == 0x2c);
+static_assert(offsetof(struct nv_pmu_fan_cooler_set, pwm_source) == 0x30);
+static_assert(offsetof(struct nv_pmu_fan_cooler_set, pwm_polarity_inv) == 0x34);
+static_assert(offsetof(struct nv_pmu_fan_cooler_set, pwm_override_en) == 0x35);
+static_assert(sizeof(struct nv_pmu_fan_policy_set) == 0x70);
+static_assert(offsetof(struct nv_pmu_fan_policy_set, event_idx) == 0x60);
+static_assert(sizeof(struct nv_pmu_fan_cooler_status) == 0x30);
 
 static void
 gp102_pmu_acr_bld_patch(struct nvkm_acr *acr, u32 bld, s64 adjust)
@@ -107,6 +120,7 @@ gp102_pmu_acr_bld_write(struct nvkm_acr *acr, u32 bld,
 
 static int gp102_pmu_rpc_q(struct nvkm_pmu *pmu, u8 q_idx, u8 unit_id, void *rpc, u16 rpc_size);
 static int gp102_pmu_rpc(struct nvkm_pmu *pmu, u8 unit_id, void *rpc, u16 rpc_size);
+static int gp102_pmu_fan_load_rpc(struct gp102_pmu *gp102, bool load);
 
 static int
 gp102_pmu_acr_init_wpr(struct nvkm_pmu *pmu)
@@ -651,11 +665,19 @@ gp102_pmu_fini(struct nvkm_pmu *pmu)
 	struct nvkm_subdev *subdev = &pmu->subdev;
 	struct nvkm_falcon *falcon = &pmu->falcon;
 
-	if (gp102->rtos_ready && gp102->falcon_held)
+	if (gp102->rtos_ready && gp102->falcon_held) {
+		mutex_lock(&gp102->fan_mutex);
+		if (gp102->fan_loaded) {
+			gp102_pmu_fan_load_rpc(gp102, false);
+			gp102->fan_loaded = false;
+		}
+		mutex_unlock(&gp102->fan_mutex);
 		gp102_pmu_detach_rtos(gp102);
+	}
 
 	gp102->rtos_ready = false;
 	gp102->ina_validated = false;
+	gp102->fan_loaded = false;
 	pmu->initmsg_received = false;
 	flush_work(&pmu->recv.work);
 
@@ -1042,6 +1064,215 @@ gp102_pmu_power_mw(struct nvkm_pmu *pmu, u32 *mw)
 	return 0;
 }
 
+static int
+gp102_pmu_boardobjgrp_rpc(struct nvkm_pmu *pmu, u8 unit_id, u8 class_id,
+			  u8 cmd_id, u16 scratch_size)
+{
+	struct nv_pmu_rpc_boardobjgrp_cmd *rpc;
+	u16 total = sizeof(*rpc) + scratch_size;
+	u8 flcn_status;
+	int ret;
+
+	rpc = kzalloc(total, GFP_KERNEL);
+	if (!rpc)
+		return -ENOMEM;
+
+	rpc->hdr.unit_id = unit_id;
+	rpc->hdr.function = NV_PMU_RPC_ID_BOARD_OBJ_GRP_CMD;
+	rpc->class_id = class_id;
+	rpc->command_id = cmd_id;
+
+	ret = gp102_pmu_rpc(pmu, unit_id, rpc, total);
+	flcn_status = rpc->hdr.flcn_status;
+	kfree(rpc);
+	if (ret)
+		return ret;
+	if (flcn_status) {
+		nvkm_warn(&pmu->subdev,
+			  "PMU BOARDOBJGRP unit=0x%02x class=0x%02x cmd=%u failed: flcn_status=0x%02x\n",
+			  unit_id, class_id, cmd_id, flcn_status);
+		return -EIO;
+	}
+
+	return 0;
+}
+
+static int
+gp102_pmu_fan_load_rpc(struct gp102_pmu *gp102, bool load)
+{
+	struct nvkm_pmu *pmu = &gp102->base;
+	struct nv_pmu_rpc_fan_load rpc = {
+		.hdr.unit_id = NV_PMU_UNIT_FAN,
+		.hdr.function = NV_PMU_RPC_ID_FAN_LOAD,
+		.b_load = load ? 1 : 0,
+	};
+	int ret;
+
+	ret = gp102_pmu_rpc(pmu, NV_PMU_UNIT_FAN, &rpc, sizeof(rpc));
+	if (ret)
+		return ret;
+	if (rpc.hdr.flcn_status) {
+		nvkm_warn(&pmu->subdev,
+			  "PMU FAN LOAD(%u) failed: flcn_status=0x%02x\n",
+			  rpc.b_load, rpc.hdr.flcn_status);
+		return -EIO;
+	}
+
+	return 0;
+}
+
+static int
+gp102_pmu_fan_pwm_set(struct nvkm_pmu *pmu, u32 period_counts,
+		      u32 duty_fxp16, bool inverted)
+{
+	struct gp102_pmu *gp102 = gp102_pmu_of(pmu);
+	struct nvkm_device *device = pmu->subdev.device;
+	struct nv_pmu_boardobjgrp_e32_hdr chdr = {
+		.type = NV_PMU_BOARDOBJGRP_TYPE_E32,
+		.class_id = NV_PMU_CLASS_ID_FAN_COOLER,
+		.obj_slots = 1,
+		.obj_mask = BIT(0),
+	};
+	struct nv_pmu_fan_cooler_set cooler = {
+		.type = NV_PMU_FAN_COOLER_TYPE_PWM,
+		.grp_idx = 0,
+		.pwm_min = 0,
+		.pwm_max = 0x10000U,
+		.pwm_period = period_counts,
+		.pwm_override_val = min_t(u32, duty_fxp16, 0x10000U),
+		.pwm_source = NV_PMU_FAN_COOLER_PWM_SRC_THERM,
+		.pwm_polarity_inv = inverted ? 1 : 0,
+		.pwm_override_en = 1,
+	};
+	struct nv_pmu_boardobjgrp_e32_hdr phdr = {
+		.type = NV_PMU_BOARDOBJGRP_TYPE_E32,
+		.class_id = NV_PMU_CLASS_ID_FAN_POLICY,
+		.obj_slots = 1,
+		.obj_mask = BIT(0),
+		.mode = 1,
+	};
+	struct nv_pmu_fan_policy_set policy = {
+		.type = NV_PMU_FAN_POLICY_TYPE_IIR_TJ_FIXED_DUAL_SLOPE,
+		.grp_idx = 0,
+		.cooler_idx = 0,
+		.sampling_period_ms = 100,
+		.output_is_pwm = 1,
+		.iir_gain_min = 0x1000U,
+		.iir_gain_max = 0x1000U,
+		.temp_filter_weight = 0x1000U,
+		.decimation = 1,
+		.transient_up = 1,
+		.transient_down = 1,
+		.override_weight = 0x1000U,
+		.event_idx = 0xff,
+	};
+	int ret;
+
+	if (!period_counts)
+		return -EINVAL;
+
+	mutex_lock(&gp102->fan_mutex);
+	if (!gp102->rtos_ready || !gp102->ss_mem) {
+		ret = -ENODEV;
+		goto out;
+	}
+
+	if (gp102->fan_loaded) {
+		ret = gp102_pmu_fan_load_rpc(gp102, false);
+		gp102->fan_loaded = false;
+		if (ret)
+			goto out;
+	}
+
+	nvkm_kmap(gp102->ss_mem);
+	nvkm_wobj(gp102->ss_mem, NV_PMU_SS_OFF_FAN_COOLER_SET,
+		  &chdr, sizeof(chdr));
+	nvkm_wobj(gp102->ss_mem, NV_PMU_SS_OFF_FAN_COOLER_SET + sizeof(chdr),
+		  &cooler, sizeof(cooler));
+	nvkm_wobj(gp102->ss_mem, NV_PMU_SS_OFF_FAN_POLICY_SET,
+		  &phdr, sizeof(phdr));
+	nvkm_wobj(gp102->ss_mem, NV_PMU_SS_OFF_FAN_POLICY_SET + sizeof(phdr),
+		  &policy, sizeof(policy));
+	nvkm_done(gp102->ss_mem);
+	nvkm_bar_flush(device->bar);
+
+	ret = gp102_pmu_boardobjgrp_rpc(pmu, NV_PMU_UNIT_FAN,
+					NV_PMU_CLASS_ID_FAN_COOLER,
+					NV_PMU_BOARDOBJGRP_CMD_SET,
+					sizeof(cooler));
+	if (ret)
+		goto out;
+
+	ret = gp102_pmu_boardobjgrp_rpc(pmu, NV_PMU_UNIT_FAN,
+					NV_PMU_CLASS_ID_FAN_POLICY,
+					NV_PMU_BOARDOBJGRP_CMD_SET,
+					sizeof(policy));
+	if (ret)
+		goto out;
+
+	ret = gp102_pmu_fan_load_rpc(gp102, true);
+	if (!ret)
+		gp102->fan_loaded = true;
+
+out:
+	mutex_unlock(&gp102->fan_mutex);
+	return ret;
+}
+
+static int
+gp102_pmu_fan_status(struct nvkm_pmu *pmu, u32 *rpm,
+		     u32 *pwm_meas_fxp16, u32 *pwm_req_fxp16)
+{
+	struct gp102_pmu *gp102 = gp102_pmu_of(pmu);
+	struct nvkm_device *device = pmu->subdev.device;
+	struct nv_pmu_boardobjgrp_e32_hdr hdr = {
+		.type = NV_PMU_BOARDOBJGRP_TYPE_E32,
+		.class_id = NV_PMU_CLASS_ID_FAN_COOLER,
+		.obj_slots = 1,
+		.obj_mask = BIT(0),
+	};
+	struct nv_pmu_fan_cooler_status st = {};
+	int ret;
+
+	mutex_lock(&gp102->fan_mutex);
+	if (!gp102->rtos_ready || !gp102->ss_mem || !gp102->fan_loaded) {
+		ret = -ENODEV;
+		goto out;
+	}
+
+	nvkm_kmap(gp102->ss_mem);
+	nvkm_wobj(gp102->ss_mem, NV_PMU_SS_OFF_FAN_COOLER_STATUS,
+		  &hdr, sizeof(hdr));
+	nvkm_wobj(gp102->ss_mem, NV_PMU_SS_OFF_FAN_COOLER_STATUS + sizeof(hdr),
+		  &st, sizeof(st));
+	nvkm_done(gp102->ss_mem);
+	nvkm_bar_flush(device->bar);
+
+	ret = gp102_pmu_boardobjgrp_rpc(pmu, NV_PMU_UNIT_FAN,
+					NV_PMU_CLASS_ID_FAN_COOLER,
+					NV_PMU_BOARDOBJGRP_CMD_GET_STATUS,
+					sizeof(st));
+	if (ret)
+		goto out;
+
+	nvkm_bar_flush(device->bar);
+	nvkm_kmap(gp102->ss_mem);
+	nvkm_robj(gp102->ss_mem, NV_PMU_SS_OFF_FAN_COOLER_STATUS + sizeof(hdr),
+		  &st, sizeof(st));
+	nvkm_done(gp102->ss_mem);
+
+	if (rpm)
+		*rpm = st.rpm;
+	if (pwm_meas_fxp16)
+		*pwm_meas_fxp16 = st.pwm_meas;
+	if (pwm_req_fxp16)
+		*pwm_req_fxp16 = st.pwm_req;
+
+out:
+	mutex_unlock(&gp102->fan_mutex);
+	return ret;
+}
+
 static void
 gp102_pmu_dtor(struct nvkm_pmu *pmu)
 {
@@ -1053,6 +1284,7 @@ gp102_pmu_dtor(struct nvkm_pmu *pmu)
 		nvkm_vmm_part(gp102->vmm, gp102->inst);
 	nvkm_vmm_unref(&gp102->vmm);
 	nvkm_memory_unref(&gp102->inst);
+	mutex_destroy(&gp102->fan_mutex);
 	mutex_destroy(&gp102->rpc_mutex);
 }
 
@@ -1102,6 +1334,8 @@ gp102_pmu_ls = {
 	.ls_ready = gp102_pmu_ls_ready,
 	.rpc = gp102_pmu_rpc,
 	.power_mw = gp102_pmu_power_mw,
+	.fan_pwm_set = gp102_pmu_fan_pwm_set,
+	.fan_status = gp102_pmu_fan_status,
 };
 
 static const struct nvkm_pmu_func
@@ -1198,6 +1432,7 @@ gp102_pmu_new(struct nvkm_device *device, enum nvkm_subdev_type type, int inst,
 		return -ENOMEM;
 
 	mutex_init(&gp102->rpc_mutex);
+	mutex_init(&gp102->fan_mutex);
 	*ppmu = &gp102->base;
 	return nvkm_pmu_ctor(gp102_pmu_fwif, device, type, inst, &gp102->base);
 }
