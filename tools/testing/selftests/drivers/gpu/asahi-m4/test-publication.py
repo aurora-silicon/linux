@@ -237,6 +237,8 @@ impl Queue {
 }
 struct Progress { sent:AtomicU32,count:u32,pending:AtomicBool }
 impl Progress {
+    // Every job here entered `pending` at turn 0: its wait runs from its queue's last service.
+    fn since(&self)->u64{0}
     fn sent(&self)->u32{self.sent.load(Ordering::Relaxed)}
     fn count(&self)->u32{self.count}
     fn set_pending(&self,v:bool){self.pending.store(v,Ordering::Relaxed)}
@@ -267,7 +269,9 @@ __SCS_COMPUTE_CONFLICT__
 __COMPUTE_UMA_CONFLICT__
 __CROSS_VM_RENDER_CONFLICT__
 struct Engine{ordinal:u64,draw:u64,pending:Vec<Arc<Job>>,flights:Vec<Flight>,frozen:bool,turn:u64,stats:Stats,chan_wait:bool,slot_wait:bool,held_wait:bool,handoff_avoid_pipes:u32,handoff_avoid_pairs:u8,coalesce_deadline_ns:u64,long_compute_gap_ns:u64}
+__AGE_TURNS__
 impl Engine {
+    __RANK__
     __PICK__
     __UNPEND__
     fn render_pair_hint(&self,vm:&Vm)->Option<usize>{crate::pair_hint::get(vm.id)}
@@ -622,6 +626,57 @@ fn firmware(jobs:Vec<Arc<Job>>,stages:Vec<(Result,bool)>)->Firmware{
         assert_eq!(f.publish_checked(&mut done),Ok(()));
         assert_eq!(f.attempted,[3,2]);
         assert_eq!(f.engine.pending.len(),1);
+    }
+    #[test]fn pick_ages_a_waiting_lower_priority_queue(){
+        // linux#5432: a LOW queue (3) behind a MEDIUM queue (2) served at every publication.
+        let vm1=mk_vm(1);
+        let mk_prio=|id:u32,priority:u32|Arc::new(Job{
+            id,vm:vm1.clone(),
+            queue:Queue::new(0,priority),
+            progress:Progress{sent:AtomicU32::new(0),count:1,pending:AtomicBool::new(true)},
+            commands:vec![Command::Compute(ComputeCommand{query_access:false,rt:false})],
+            dependency:Ok(()),terminal_marked:AtomicBool::new(false),resources:Resources,
+        });
+        let low=mk_prio(1,3);
+        let med=mk_prio(2,2);
+        let mut f=firmware(vec![low.clone(),med.clone()],vec![]);
+        // One level short of the wait: the busy MEDIUM queue still wins.
+        f.engine.turn=AGE_TURNS-1;
+        med.queue.turn.store(f.engine.turn,Ordering::Relaxed);
+        assert_eq!(f.engine.pick(),Some(1));
+        // A full AGE_TURNS: LOW ranks as MEDIUM and was served less recently.
+        f.engine.turn=AGE_TURNS;
+        med.queue.turn.store(f.engine.turn,Ordering::Relaxed);
+        assert_eq!(f.engine.pick(),Some(0));
+        // Served, it starts waiting again.
+        low.queue.turn.store(f.engine.turn,Ordering::Relaxed);
+        assert_eq!(f.engine.pick(),Some(1));
+        // Sustained load: MEDIUM always ready. Strict priority never picks LOW; aged, it runs
+        // once per AGE_TURNS + 1 publications, and MEDIUM keeps the rest.
+        let (mut lows,mut meds)=(0u64,0u64);
+        for _ in 0..(AGE_TURNS+1)*100 {
+            let i=f.engine.pick().unwrap();
+            f.engine.turn+=1;
+            f.engine.pending[i].queue.turn.store(f.engine.turn,Ordering::Relaxed);
+            if i==0 {lows+=1} else {meds+=1}
+        }
+        assert_eq!((lows,meds),(100,AGE_TURNS*100));
+    }
+    #[test]fn pick_order_within_one_priority_is_unchanged_by_aging(){
+        let vm1=mk_vm(1);
+        let mk_turn=|id:u32,turn:u64|Arc::new(Job{
+            id,vm:vm1.clone(),
+            queue:Queue::new(turn,2),
+            progress:Progress{sent:AtomicU32::new(0),count:1,pending:AtomicBool::new(true)},
+            commands:vec![Command::Compute(ComputeCommand{query_access:false,rt:false})],
+            dependency:Ok(()),terminal_marked:AtomicBool::new(false),resources:Resources,
+        });
+        // Least recently served first, at any age; submission order breaks a tie.
+        let mut f=firmware(vec![mk_turn(1,30),mk_turn(2,10),mk_turn(3,10)],vec![]);
+        for turn in [30,100,1000,u64::MAX/2] {
+            f.engine.turn=turn;
+            assert_eq!(f.engine.pick(),Some(1));
+        }
     }
     #[test]fn alt_bypass_does_not_starve_same_vm_initbm_render(){
         let vm1=mk_vm(1);
@@ -3468,8 +3523,10 @@ harness = harness.replace(
     item('pub(crate) fn recovery_prepare_suspects(')
     .replace('super::recovery::', 'recovery::'),
 )
+harness = harness.replace('__AGE_TURNS__', re.search(r'^const AGE_TURNS: u64 = \d+;$', source, re.M).group(0))
 for token, declaration in {
     '__PUBLICATION_ERROR__': 'enum PublicationError {',
+    '__RANK__': 'fn rank(&self',
     '__PICK__': 'fn pick(&self)',
     '__UNPEND__': 'fn unpend(&mut self',
     '__FLUSH_DOORBELLS__': 'fn flush_doorbells(',
