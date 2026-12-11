@@ -18,7 +18,8 @@ back (adt-table) or without its .ps_adt (adt-flag), and a board of such a
 profile whose ADT list is empty (adt-empty). For the M5 and A18 Pro lists
 (ADT_WORDS): a word dropped (words-drop), repeated (words-repeat) or moved off
 the ADT's words (words-extra), a T6050 word dropped (t6050-drop), moved to
-another block (t6050-block) or a no_ps word dropped (t6050-no-ps), an element
+another block (t6050-block) or a no_ps word dropped (t6050-no-ps), a listed
+word the ADT gives to a CPU core domain (t6050-core), an element
 of another macro (t6050-macro), an ADT word added (words-adt), a known extra
 word the ADT now has (words-known) and a board missing (words-board). The control also regenerates
 into a copy: a payload of an unbound SoC is skipped, and a payload of a board
@@ -226,6 +227,13 @@ def words_adt(t):
     return json.dumps(d)
 
 
+def t6050_core(t):
+    d = json.loads(t)
+    b = d['boards']['j716s']
+    b['cores'].setdefault('1', []).append(b['ps']['1'].pop(0))
+    return json.dumps(d)
+
+
 def words_known(t):
     d = json.loads(t)
     d['boards']['j700']['ps']['0'].append('0xc008')
@@ -246,7 +254,7 @@ MUTATIONS = {'words-drop': (Path(chk.SOC) / 'sleep.c', words_drop),
              't6050-no-ps': (Path(chk.SOC) / 'sleep-t6050.h', t6050_no_ps),
              't6050-macro': (Path(chk.SOC) / 'sleep-t6050-tables.h', t6050_macro),
              'words-adt': (Path(chk.DATA), words_adt), 'words-known': (Path(chk.DATA), words_known),
-             'words-board': (Path(chk.DATA), words_board),
+             'words-board': (Path(chk.DATA), words_board), 't6050-core': (Path(chk.DATA), t6050_core),
              'm3-gpu-word': (Path(chk.SOC) / 'sleep-t6030.h', m3_gpu_word),
              'm3-gpu-prefix': (Path(chk.SOC) / 'sleep-t6030.h', m3_gpu_prefix),
              'named-define': (Path(chk.SOC) / 'sleep-t6020.h', named_define),

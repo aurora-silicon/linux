@@ -439,7 +439,8 @@ def check_adt_words(root, boards, failed):
             cores, every = adt['cores'], adt['ps'] | adt['no_ps'] | adt['cores']
             need = adt['ps'] | adt['no_ps'] if block is None else adt['ps']
             missing = need - cores - set(have) - set(no_ps) - (UNLISTED if block is None else set())
-            extra = (set(have) | set(no_ps)) - every - known
+            # T6050's lists and no_ps table leave the CPU core domains out
+            extra = (set(have) | set(no_ps)) - (every - cores if block is None else every) - known
             gone = known & every
             if missing or extra or gone:
                 def show(words):

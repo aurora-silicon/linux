@@ -1337,6 +1337,7 @@ SUITES = [
     ('fwabi-sleep-adt-t6050-block', FWABI, ['python3', '-I', '-B', 'sleep-adt-check-tests.py', '--mutation', 't6050-block'], KILL),
     ('fwabi-sleep-adt-t6050-no-ps', FWABI, ['python3', '-I', '-B', 'sleep-adt-check-tests.py', '--mutation', 't6050-no-ps'], KILL),
     ('fwabi-sleep-adt-t6050-macro', FWABI, ['python3', '-I', '-B', 'sleep-adt-check-tests.py', '--mutation', 't6050-macro'], KILL),
+    ('fwabi-sleep-adt-t6050-core', FWABI, ['python3', '-I', '-B', 'sleep-adt-check-tests.py', '--mutation', 't6050-core'], KILL),
     ('fwabi-sleep-adt-words-adt', FWABI, ['python3', '-I', '-B', 'sleep-adt-check-tests.py', '--mutation', 'words-adt'], KILL),
     ('fwabi-sleep-adt-words-known', FWABI, ['python3', '-I', '-B', 'sleep-adt-check-tests.py', '--mutation', 'words-known'], KILL),
     ('fwabi-sleep-adt-words-board', FWABI, ['python3', '-I', '-B', 'sleep-adt-check-tests.py', '--mutation', 'words-board'], KILL),
