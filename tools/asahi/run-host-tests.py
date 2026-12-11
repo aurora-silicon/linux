@@ -100,7 +100,8 @@ ASAHI_TESTS = {
         '--mutation', ['drop-26b123-protocol', 'admit-26a428-pstate',
                        'drop-register-qualified', 'drop-stats-snapshot',
                        'drop-detach-clear', 'drop-suspend-guard',
-                       'drop-util-unsupported'], []),
+                       'drop-util-unsupported', 'drop-pstate-ts-order',
+                       'drop-immediate-discard'], []),
     'aurora-wake-output-tests.py': [(out(), PASS)],
     'nouveau-bar-16k-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('old-page-mask', 'drop-addr-nonposted',

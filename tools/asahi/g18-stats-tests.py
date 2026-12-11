@@ -58,6 +58,8 @@ def main() -> int:
             "drop-detach-clear",
             "drop-suspend-guard",
             "drop-util-unsupported",
+            "drop-pstate-ts-order",
+            "drop-immediate-discard",
         ),
     )
     args = ap.parse_args()
@@ -114,24 +116,33 @@ def main() -> int:
         assert mutated_drain != drain
         g18_stats_text = g18_stats_text.replace(drain, mutated_drain, 1)
     elif args.mutation == "drop-util-unsupported":
-        read_fn = extract_block(g18_stats_text, "fn read_qualified")
+        read_fn = extract_block(g18_stats_text, "fn read_qualified(&mut self")
         mutated_read = read_fn.replace("view.util_status = UNSUPPORTED;", "", 1)
         assert mutated_read != read_fn
         g18_stats_text = g18_stats_text.replace(read_fn, mutated_read, 1)
+    elif args.mutation == "drop-pstate-ts-order":
+        drain = extract_block(g18_stats_text, "fn drain_role")
+        mutated_drain = drain.replace(
+            "view.pstate_timestamp >= self.latest_pstate_ts",
+            "true",
+            1,
+        )
+        assert mutated_drain != drain
+        g18_stats_text = g18_stats_text.replace(drain, mutated_drain, 1)
+    elif args.mutation == "drop-immediate-discard":
+        inv = extract_block(g18_stats_text, "fn invalidate")
+        mutated_inv = inv.replace("self.discard_queued_now(0);", "", 1)
+        assert mutated_inv != inv
+        g18_stats_text = g18_stats_text.replace(inv, mutated_inv, 1)
 
     probe_g18 = extract_block(driver_text, "pub(crate) fn probe_g18")
     impl_gpu = extract_block(drm_text, "impl gpu::Gpu for G18DrmGpu")
     pstate_only = extract_block(g18_stats_text, "pub(crate) const PSTATE_ONLY:") + ";"
-    pstate_only = pstate_only.replace(": Protocol =", ": telemetry::Protocol =").replace(
-        "= Protocol {", "= telemetry::Protocol {"
-    )
     proto_fn = extract_block(g18_stats_text, "pub(crate) const fn protocol_for_profile")
-    proto_fn = proto_fn.replace("Protocol::", "telemetry::Protocol::").replace(
-        "-> Protocol", "-> telemetry::Protocol"
-    )
+    ptrs_struct = extract_block(g18_stats_text, "pub(crate) struct StatsRingPtrs")
+    inner_struct = extract_block(g18_stats_text, "struct G18StatsInner")
+    inner_impl = extract_block(g18_stats_text, "impl G18StatsInner")
     detach_fn = extract_block(g18_stats_text, "pub(crate) fn detach")
-    drain_fn = extract_block(g18_stats_text, "fn drain_role")
-    read_fn = extract_block(g18_stats_text, "fn read_qualified")
 
     state_freqs_struct = extract_block(g17_stats_text, "pub(crate) struct StateFrequencies")
     state_freqs_impl = extract_block(g17_stats_text, "impl StateFrequencies")
@@ -146,11 +157,6 @@ def main() -> int:
     has_register_qualified = "crate::sysfs_exports::register_qualified(" in probe_g18
     has_stats_snapshot = "self.stats.clone()" in impl_gpu
     has_detach_clear = "inner.rings = [None, None];" in detach_fn and "inner.invalidate();" in detach_fn
-    has_suspend_guard = "self.suspended || self.crashed" in drain_fn
-    has_util_unsupported = (
-        "view.util_status = UNSUPPORTED;" in read_fn
-        and "0x13" not in drain_fn.split("let max_word = match tag")[1]
-    )
 
     mhz_literal = ", ".join(str(x) for x in j873_mhz[: j873_num + 1])
 
@@ -158,6 +164,29 @@ def main() -> int:
 #![allow(dead_code)]
 #[path = "{telemetry_path}"]
 mod telemetry;
+
+use core::sync::atomic::{{fence, AtomicU64, Ordering}};
+use telemetry::{{Protocol, Readout, Telemetry, STALE, UNAVAILABLE, UNSUPPORTED, VALID}};
+
+const STATS_CAPACITY: u32 = telemetry::STATISTICS_RING_RECORDS;
+const STATS_PRODUCER_OFFSET: usize = 0x20;
+const MAX_AGE_NS: u64 = 16_000_000;
+const ALLOWED_TAGS: u64 = 0x1_5fff_0000;
+const EVENT_WORDS: usize = 18;
+const EVENT_RECORD_SIZE: usize = EVENT_WORDS * core::mem::size_of::<u32>();
+const UTIL_SOURCE_UNSUPPORTED: u32 = 2;
+
+static HOST_NS: AtomicU64 = AtomicU64::new(1_000_000);
+fn now_ns() -> u64 {{
+    HOST_NS.load(Ordering::Relaxed)
+}}
+
+macro_rules! pr_err {{
+    ($($arg:tt)*) => {{}};
+}}
+macro_rules! pr_warn {{
+    ($($arg:tt)*) => {{}};
+}}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RootProfile {{
@@ -178,12 +207,69 @@ pub(crate) enum RootProfile {{
 
 {proto_fn}
 
+#[derive(Clone, Copy)]
+{ptrs_struct}
+
+{inner_struct}
+
+{inner_impl}
+
+struct MockRing {{
+    state: Box<[u32; 16]>,
+    entries: Box<[[u32; EVENT_WORDS]; 256]>,
+}}
+
+impl MockRing {{
+    fn new() -> Self {{
+        Self {{
+            state: Box::new([0u32; 16]),
+            entries: Box::new([[0u32; EVENT_WORDS]; 256]),
+        }}
+    }}
+
+    fn ptrs(&self) -> StatsRingPtrs {{
+        StatsRingPtrs {{
+            state: self.state.as_ptr() as usize,
+            ring: self.entries.as_ptr() as usize,
+        }}
+    }}
+
+    fn consumer(&self) -> u32 {{
+        u32::from_le(self.state[0])
+    }}
+
+    fn producer(&self) -> u32 {{
+        u32::from_le(self.state[STATS_PRODUCER_OFFSET / 4])
+    }}
+
+    fn push(&mut self, words: [u32; EVENT_WORDS]) {{
+        let prod = self.producer();
+        for (i, &w) in words.iter().enumerate() {{
+            self.entries[prod as usize][i] = w.to_le();
+        }}
+        let next = (prod + 1) & (STATS_CAPACITY - 1);
+        self.state[STATS_PRODUCER_OFFSET / 4] = next.to_le();
+    }}
+
+    fn push_pstate(&mut self, end_ts: u64, state: u32) {{
+        let mut interval = [0u32; EVENT_WORDS];
+        interval[0] = 0x19;
+        interval[1] = end_ts as u32;
+        interval[2] = (end_ts >> 32) as u32;
+        self.push(interval);
+
+        let mut rep = [0u32; EVENT_WORDS];
+        rep[0] = 0x1b;
+        rep[1] = state;
+        rep[3] = state;
+        self.push(rep);
+    }}
+}}
+
 fn main() {{
     assert!({str(has_register_qualified).lower()}, "probe_g18 must call sysfs_exports::register_qualified");
     assert!({str(has_stats_snapshot).lower()}, "G18DrmGpu::stats_snapshot must return self.stats.clone()");
     assert!({str(has_detach_clear).lower()}, "G18Stats::detach must clear ring pointers and invalidate telemetry");
-    assert!({str(has_suspend_guard).lower()}, "G18StatsInner::drain_role must guard self.suspended");
-    assert!({str(has_util_unsupported).lower()}, "G18Stats must fail closed on zero-filled tag-0x13 utilisation");
 
     let j873_mhz: [u32; {j873_num + 1}] = [{mhz_literal}];
     let freqs = StateFrequencies::new(j873_mhz.iter().copied())
@@ -201,48 +287,114 @@ fn main() {{
     let proto_a428 = protocol_for_profile(RootProfile::J873G18G26A428);
     assert!(!proto_a428.reports_pstate(), "unmeasured 26A428 must fail closed");
 
-    const AGE: u64 = 16_000_000;
-    let mut t = telemetry::Telemetry::new(proto_b123, freqs.max_pstate());
+    // 1. Live ring decode + zero-filled tag-0x13 exclusion.
+    let mut r0 = MockRing::new();
+    let mut r1 = MockRing::new();
+    let mut inner = G18StatsInner::new(proto_b123, freqs.max_pstate());
+    inner.rings = [Some(r0.ptrs()), Some(r1.ptrs())];
 
-    // Performance state interval (0x19) + report (0x1b) at S13 (1735 MHz).
-    let mut interval = [0u32; 18];
-    interval[0] = 0x19;
-    interval[1] = 0x1163_870c;
-    t.record(&interval, 9_000_000, AGE);
+    let mut util13 = [0u32; EVENT_WORDS];
+    util13[0] = 0x13;
+    util13[1] = 192_000;
+    util13[3] = 50;
+    util13[4] = 50;
+    util13[6] = 50;
+    r0.push(util13);
+    r0.push_pstate(200, {j873_num});
+    // Older pstate on role 1 must NOT replace newer pstate on role 0.
+    r1.push_pstate(100, 1);
 
-    let mut state = [0u32; 18];
-    state[0] = 0x1b;
-    state[1] = {j873_num};
-    state[3] = {j873_num};
-    t.record(&state, 9_000_000, AGE);
-
-    let mut view = qualify(proto_b123, t.read(9_000_000, AGE));
-    assert_eq!(view.pstate_status, telemetry::VALID);
-    assert_eq!(view.pstate, {j873_num});
-    assert_eq!(view.busy_status, telemetry::UNSUPPORTED);
-    view.achieved_frequency_hz = freqs.hz(view.pstate).unwrap_or(0);
+    let view = inner.read_qualified(Some(&freqs));
+    assert_eq!(view.pstate_status, VALID);
+    assert_eq!(view.pstate, {j873_num}, "newer role-0 pstate (ts=200) must beat older role-1 pstate (ts=100)");
+    assert_eq!(view.pstate_timestamp, 200);
     assert_eq!(view.achieved_frequency_hz, 1_735_000_000);
+    assert_eq!(view.util_status, UNSUPPORTED, "26B123 must fail closed on tag-0x13 utilisation");
+    assert_eq!(view.util_source, UTIL_SOURCE_UNSUPPORTED);
+    assert_eq!(view.busy_status, UNSUPPORTED);
+    assert_eq!(r0.consumer(), r0.producer());
+    assert_eq!(r1.consumer(), r1.producer());
 
-    // Out-of-range pstate (14 > max_pstate 13) must be rejected.
-    state[1] = {j873_num + 1};
-    state[3] = {j873_num + 1};
-    t.record(&state, 9_500_000, AGE);
-    assert_eq!(qualify(proto_b123, t.read(9_500_000, AGE)).pstate_status, telemetry::UNAVAILABLE);
+    // Reverse drain order (role 1 drained before role 0) gives the same newer pstate.
+    let mut r0b = MockRing::new();
+    let mut r1b = MockRing::new();
+    let mut inner_rev = G18StatsInner::new(proto_b123, freqs.max_pstate());
+    inner_rev.rings = [Some(r0b.ptrs()), Some(r1b.ptrs())];
+    r0b.push_pstate(200, {j873_num});
+    r1b.push_pstate(100, 1);
+    inner_rev.drain_role(1);
+    inner_rev.drain_role(0);
+    let view_rev = inner_rev.read_qualified(Some(&freqs));
+    assert_eq!(view_rev.pstate_status, VALID);
+    assert_eq!(view_rev.pstate, {j873_num});
+    assert_eq!(view_rev.pstate_timestamp, 200);
 
-    // Suspend/recovery invalidates pstate.
-    state[1] = 1;
-    state[3] = 1;
-    t.record(&state, 9_600_000, AGE);
-    assert_eq!(qualify(proto_b123, t.read(9_600_000, AGE)).pstate, 1);
-    t.invalidate();
-    let invalidated = qualify(proto_b123, t.read(9_600_001, AGE));
-    assert_eq!(invalidated.pstate_status, telemetry::STALE);
+    // Newer observation on role 1 DOES supersede role 0.
+    r1.push_pstate(300, 5);
+    let view_newer = inner.read_qualified(Some(&freqs));
+    assert_eq!(view_newer.pstate_status, VALID);
+    assert_eq!(view_newer.pstate, 5);
+    assert_eq!(view_newer.pstate_timestamp, 300);
 
-    // Unmeasured 26A428 fails closed on pstate and busy_ns.
-    let t_a428 = telemetry::Telemetry::new(proto_a428, freqs.max_pstate());
-    let view_a428 = qualify(proto_a428, t_a428.read(0, AGE));
-    assert_eq!(view_a428.pstate_status, telemetry::UNSUPPORTED);
-    assert_eq!(view_a428.busy_status, telemetry::UNSUPPORTED);
+    // 2. Recovery invalidating an EMPTY ring must NOT drop the first new post-recovery pstate.
+    assert_eq!(r0.consumer(), r0.producer());
+    assert_eq!(r1.consumer(), r1.producer());
+    inner.invalidate();
+    let stale_after_empty_rec = inner.read_qualified(Some(&freqs));
+    assert_eq!(stale_after_empty_rec.pstate_status, STALE);
+    r0.push_pstate(500, {j873_num});
+    let after_first_post_rec = inner.read_qualified(Some(&freqs));
+    assert_eq!(r0.consumer(), r0.producer());
+    assert_eq!(after_first_post_rec.pstate_status, VALID, "first post-recovery record on empty ring must not be dropped");
+    assert_eq!(after_first_post_rec.pstate, {j873_num});
+    assert_eq!(after_first_post_rec.achieved_frequency_hz, 1_735_000_000);
+
+    // 3. Recovery invalidating a NON-EMPTY ring immediately discards queued pre-recovery records.
+    r0.push_pstate(600, 7);
+    assert_ne!(r0.consumer(), r0.producer());
+    inner.invalidate();
+    assert_eq!(r0.consumer(), r0.producer(), "invalidate must discard already-queued pre-recovery records immediately");
+    let stale_after_nonempty_rec = inner.read_qualified(Some(&freqs));
+    assert_eq!(stale_after_nonempty_rec.pstate_status, STALE, "discarded pre-recovery record must never be published");
+    r0.push_pstate(700, 11);
+    let fresh_after_nonempty_rec = inner.read_qualified(Some(&freqs));
+    assert_eq!(fresh_after_nonempty_rec.pstate_status, VALID);
+    assert_eq!(fresh_after_nonempty_rec.pstate, 11);
+
+    // 4. Suspend guard advances consumer cursors without publishing pstate.
+    inner.suspended = true;
+    inner.invalidate();
+    r0.push_pstate(800, 12);
+    inner.drain_role(0);
+    assert_eq!(r0.consumer(), r0.producer());
+    let view_susp = inner.read_qualified(Some(&freqs));
+    assert_eq!(view_susp.pstate_status, STALE, "suspended drain must not publish valid pstate");
+    inner.suspended = false;
+    inner.invalidate();
+
+    // 5. Out-of-range pstate (14 > 13) fails closed even if the other role held an older valid state.
+    r1.push_pstate(900, 1);
+    assert_eq!(inner.read_qualified(Some(&freqs)).pstate, 1);
+    r0.push_pstate(950, {j873_num + 1});
+    assert_eq!(inner.read_qualified(Some(&freqs)).pstate_status, UNAVAILABLE);
+
+    // 6. Unexpected tag quarantines the role, invalidates telemetry, and drains valid cursors.
+    r0.push_pstate(1000, 3);
+    assert_eq!(inner.read_qualified(Some(&freqs)).pstate, 3);
+    let mut bad = [0u32; EVENT_WORDS];
+    bad[0] = 0x3f;
+    r0.push(bad);
+    let view_q = inner.read_qualified(Some(&freqs));
+    assert!(inner.any_quarantined());
+    assert_eq!(r0.consumer(), r0.producer());
+    assert_eq!(view_q.pstate_status, STALE);
+
+    // 7. Unmeasured 26A428 fails closed on pstate, utilisation, and busy_ns.
+    let mut inner_a428 = G18StatsInner::new(proto_a428, freqs.max_pstate());
+    let view_a428 = inner_a428.read_qualified(Some(&freqs));
+    assert_eq!(view_a428.pstate_status, UNSUPPORTED);
+    assert_eq!(view_a428.util_status, UNSUPPORTED);
+    assert_eq!(view_a428.busy_status, UNSUPPORTED);
 
     println!("ok: g18 qualified telemetry tests passed");
 }}

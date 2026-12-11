@@ -25,7 +25,10 @@ use kernel::{
 use crate::g17::{
     fw::channels::{EVENT_RECORD_SIZE, EVENT_WORDS},
     stats::{qualify, StateFrequencies},
-    telemetry::{Protocol, Readout, Telemetry, STATISTICS_RING_RECORDS, STALE, UNSUPPORTED, VALID},
+    telemetry::{
+        Protocol, Readout, Telemetry, STATISTICS_RING_RECORDS, STALE, UNAVAILABLE, UNSUPPORTED,
+        VALID,
+    },
 };
 use crate::g18::fw::initdata::{RootProfile, J873_GPU_NUM_PERF_STATES, J873_GPU_PERF_STATES};
 
@@ -85,11 +88,12 @@ pub(crate) struct StatsRingPtrs {
 struct G18StatsInner {
     protocol: Protocol,
     rings: [Option<StatsRingPtrs>; 2],
-    telemetry: Telemetry,
+    telemetry: [Telemetry; 2],
+    pstate_view: Readout,
+    latest_pstate_ts: u64,
     suspended: bool,
     crashed: bool,
     quarantined: [bool; 2],
-    discard_queued: [bool; 2],
 }
 
 impl G18StatsInner {
@@ -97,11 +101,15 @@ impl G18StatsInner {
         Self {
             protocol,
             rings: [None, None],
-            telemetry: Telemetry::new(protocol, max_pstate),
+            telemetry: [
+                Telemetry::new(protocol, max_pstate),
+                Telemetry::new(protocol, max_pstate),
+            ],
+            pstate_view: Readout::default(),
+            latest_pstate_ts: 0,
             suspended: false,
             crashed: false,
             quarantined: [false, false],
-            discard_queued: [false, false],
         }
     }
 
@@ -109,17 +117,62 @@ impl G18StatsInner {
         self.quarantined[0] || self.quarantined[1]
     }
 
+    /// Immediately advance a role's consumer cursor past records already queued
+    /// at an epoch boundary (recovery, suspend, resume, quarantine) without
+    /// leaving a deferred discard latch that could drop the first new post-
+    /// boundary record on an already-empty ring.
+    fn discard_queued_now(&mut self, role: usize) {
+        let Some(ptrs) = self.rings[role] else {
+            return;
+        };
+        let consumer_ptr = ptrs.state as *mut u32;
+        let producer_ptr = (ptrs.state + STATS_PRODUCER_OFFSET) as *const u32;
+        fence(Ordering::Acquire);
+        // SAFETY: `ptrs.state` was bounds- and alignment-checked in
+        // `G18FirmwareMemory::stats_rings` and stays valid until `detach()`
+        // clears `self.rings` under this same spinlock before unmapping.
+        let consumer = u32::from_le(unsafe { core::ptr::read_volatile(consumer_ptr) });
+        // SAFETY: as above; `+0x20` lies inside the checked `0x24`-byte span.
+        let producer = u32::from_le(unsafe { core::ptr::read_volatile(producer_ptr) });
+        fence(Ordering::Acquire);
+
+        if consumer >= STATS_CAPACITY || producer >= STATS_CAPACITY {
+            if !self.quarantined[role] {
+                self.quarantined[role] = true;
+                pr_err!(
+                    "G18_STATS role={} quarantined: invalid cursors consumer={} producer={}\n",
+                    role,
+                    consumer,
+                    producer
+                );
+            }
+            return;
+        }
+        if consumer != producer {
+            fence(Ordering::SeqCst);
+            // SAFETY: host owns the consumer cursor word at `ptrs.state + 0x00`.
+            unsafe { core::ptr::write_volatile(consumer_ptr, producer.to_le()) };
+            fence(Ordering::SeqCst);
+        }
+    }
+
     fn invalidate(&mut self) {
-        self.telemetry.invalidate();
-        self.discard_queued = [true, true];
+        self.telemetry[0].invalidate();
+        self.telemetry[1].invalidate();
+        self.latest_pstate_ts = 0;
+        if self.pstate_view.pstate_status != UNAVAILABLE {
+            self.pstate_view.pstate_status = STALE;
+        }
+        self.discard_queued_now(0);
+        self.discard_queued_now(1);
     }
 
     /// Drain one role's statistics ring.
     ///
     /// Uses plain volatile 32-bit accesses (never RMW atomics) because the
-    /// backing GEM vmap is write-combined. Even when suspended, crashed,
-    /// discarding or quarantined, valid cursors are still advanced so firmware
-    /// does not re-emit `MSG_EVENTS` (`0x0042`) thousands of times per second.
+    /// backing GEM vmap is write-combined. Even when suspended, crashed, or
+    /// quarantined, valid cursors are still advanced so firmware does not
+    /// re-emit `MSG_EVENTS` (`0x0042`) thousands of times per second.
     fn drain_role(&mut self, role: usize) {
         let Some(ptrs) = self.rings[role] else {
             return;
@@ -152,16 +205,11 @@ impl G18StatsInner {
             return;
         }
 
-        let skip_decode =
-            self.suspended || self.crashed || self.any_quarantined() || self.discard_queued[role];
-        if skip_decode {
+        if self.suspended || self.crashed || self.any_quarantined() {
             fence(Ordering::SeqCst);
             // SAFETY: host owns the consumer cursor word at `ptrs.state + 0x00`.
             unsafe { core::ptr::write_volatile(consumer_ptr, producer.to_le()) };
             fence(Ordering::SeqCst);
-            if !self.suspended && !self.crashed && !self.any_quarantined() {
-                self.discard_queued[role] = false;
-            }
             return;
         }
 
@@ -182,8 +230,7 @@ impl G18StatsInner {
                     role,
                     tag
                 );
-                consumer = producer;
-                break;
+                return;
             }
             // Tag 0x13 utilisation counters read zero on G18G 26B123 even at
             // saturated P13 load; decode only qualified 0x19/0x1b pstate
@@ -201,7 +248,18 @@ impl G18StatsInner {
                     // SAFETY: `i < EVENT_WORDS`, inside the checked WC ring span.
                     *dst = u32::from_le(unsafe { core::ptr::read_volatile(word_ptr) });
                 }
-                self.telemetry.record(&words, host_ns, MAX_AGE_NS);
+                self.telemetry[role].record(&words, host_ns, MAX_AGE_NS);
+                if tag == 0x1b {
+                    let view = self.telemetry[role].read(host_ns, MAX_AGE_NS);
+                    if view.pstate_status == VALID {
+                        if view.pstate_timestamp >= self.latest_pstate_ts {
+                            self.latest_pstate_ts = view.pstate_timestamp;
+                            self.pstate_view = view;
+                        }
+                    } else {
+                        self.pstate_view = view;
+                    }
+                }
             }
             consumer = (consumer + 1) & (STATS_CAPACITY - 1);
         }
@@ -210,6 +268,31 @@ impl G18StatsInner {
         // SAFETY: host owns the consumer cursor word at `ptrs.state + 0x00`.
         unsafe { core::ptr::write_volatile(consumer_ptr, consumer.to_le()) };
         fence(Ordering::SeqCst);
+    }
+
+    fn read_qualified(&mut self, frequencies: Option<&StateFrequencies>) -> Readout {
+        if self.crashed {
+            self.invalidate();
+        } else if !self.suspended {
+            self.drain_role(0);
+            self.drain_role(1);
+        }
+        let mut view = self.pstate_view;
+        if view.busy_status == VALID && self.any_quarantined() {
+            view.busy_status = STALE;
+        }
+        let mut view = qualify(self.protocol, view);
+        if self.protocol.util_period_ticks == 0 {
+            view.util_status = UNSUPPORTED;
+            view.util_source = UTIL_SOURCE_UNSUPPORTED;
+            view.busy_status = UNSUPPORTED;
+        }
+        if view.pstate_status == VALID {
+            view.achieved_frequency_hz = frequencies
+                .and_then(|states| states.hz(view.pstate))
+                .unwrap_or(0);
+        }
+        view
     }
 }
 
@@ -236,7 +319,6 @@ impl G18Stats {
     pub(crate) fn attach(&self, rings: [StatsRingPtrs; 2]) {
         let mut inner = self.inner.lock();
         inner.rings = [Some(rings[0]), Some(rings[1])];
-        inner.discard_queued = [false, false];
     }
 
     pub(crate) fn detach(&self) {
@@ -263,28 +345,7 @@ impl G18Stats {
     }
 
     fn read_qualified(&self, frequencies: Option<&StateFrequencies>) -> Readout {
-        let mut inner = self.inner.lock();
-        if inner.crashed {
-            inner.invalidate();
-        } else if !inner.suspended {
-            inner.drain_role(0);
-            inner.drain_role(1);
-        }
-        let mut view = inner.telemetry.read(now_ns(), MAX_AGE_NS);
-        if view.busy_status == VALID && inner.any_quarantined() {
-            view.busy_status = STALE;
-        }
-        let mut view = qualify(inner.protocol, view);
-        if inner.protocol.util_period_ticks == 0 {
-            view.util_status = UNSUPPORTED;
-            view.util_source = UTIL_SOURCE_UNSUPPORTED;
-        }
-        if view.pstate_status == VALID {
-            view.achieved_frequency_hz = frequencies
-                .and_then(|states| states.hz(view.pstate))
-                .unwrap_or(0);
-        }
-        view
+        self.inner.lock().read_qualified(frequencies)
     }
 
     fn suspend(&self, suspended: bool) {
