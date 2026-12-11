@@ -86,6 +86,11 @@ ASAHI_TESTS = {
         '--mutation', ['drop-g18', 'always-on', 'report-g17', 'colliding-bit',
                        'reject-1x-custom', 'allow-1x-overflow',
                        'allow-2x-overflow', 'allow-4x-overflow'], []),
+    'g18-layered-msaa-tests.py': [([], PASS)] + mutations(
+        '--mutation', ['drop-layered-mrt', 'ignore-msaa-samples-in-zls',
+                       'allow-compressed-msaa-zls',
+                       'allow-bad-layered-depth-fmt',
+                       'drop-msaa4-gate'], []),
     'aurora-wake-output-tests.py': [(out(), PASS)],
     'nouveau-bar-16k-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('old-page-mask', 'drop-addr-nonposted',
