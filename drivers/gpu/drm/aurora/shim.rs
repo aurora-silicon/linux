@@ -314,6 +314,15 @@ extern "C" {
     fn aurora_trace_doorbell(phase: u8, dm: u32, prio: u8, result: i32);
     fn aurora_trace_irq(phase: u8, is_sec: u8, ep: u8, msg: u64);
     fn aurora_trace_publish(engine: u8, qid: u32, stamp: u64, fence: *mut bindings::dma_fence);
+    fn aurora_trace_keep(
+        uq: u32,
+        qid: u32,
+        engine: u8,
+        index: u32,
+        reason: u8,
+        fence: *mut bindings::dma_fence,
+        depth: u32,
+    );
     fn aurora_trace_vm_bind_enabled() -> bool;
     fn aurora_trace_vm_bind(phase: u8, ops: u32, pages: u64, value: u64, result: i32);
     fn aurora_trace_complete_enabled() -> bool;
@@ -1863,6 +1872,23 @@ pub(crate) fn trace_publish(engine: u8, qid: u32, stamp: u64, fence: &kernel::dm
     let raw = kernel::dma_fence::RawDmaFence::raw(fence);
     // SAFETY: `raw` is a live `dma_fence` the caller holds a reference to for this call.
     unsafe { aurora_trace_publish(engine, qid, stamp, raw) };
+}
+
+/// `aurora_keep`: a command of queue `uq` (QID `qid`, `engine` 0 render or 1 compute, `index` in
+/// its kick) kept for `reason` behind `fence`, its engine's slot `depth` deep.
+#[inline]
+pub(crate) fn trace_keep(
+    uq: u32,
+    qid: u32,
+    engine: u8,
+    index: u32,
+    reason: u8,
+    fence: Option<&kernel::dma_fence::Fence>,
+    depth: u32,
+) {
+    let raw = fence.map_or(core::ptr::null_mut(), kernel::dma_fence::RawDmaFence::raw);
+    // SAFETY: `raw` is null or a live `dma_fence` the caller holds a reference to for this call.
+    unsafe { aurora_trace_keep(uq, qid, engine, index, reason, raw, depth) };
 }
 
 #[inline]

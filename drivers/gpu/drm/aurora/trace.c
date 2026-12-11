@@ -48,6 +48,16 @@ void aurora_trace_publish(u8 engine, u32 qid, u64 stamp, struct dma_fence *fence
 				     fence ? fence->seqno : 0, aurora_trace_counter());
 }
 
+void aurora_trace_keep(u32 uq, u32 qid, u8 engine, u32 index, u8 reason,
+		       struct dma_fence *fence, u32 depth)
+{
+	if (trace_aurora_keep_enabled())
+		trace_aurora_keep(uq, qid, engine, index, reason,
+				  fence ? fence->context : 0,
+				  fence ? fence->seqno : 0, depth,
+				  aurora_trace_counter());
+}
+
 bool aurora_trace_vm_bind_enabled(void)
 {
 	return trace_aurora_vm_bind_enabled();

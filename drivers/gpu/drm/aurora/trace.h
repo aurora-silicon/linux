@@ -145,6 +145,45 @@ TRACE_EVENT(aurora_publish,
 		  __entry->fence_ctx, __entry->fence_seq, __entry->counter)
 );
 
+/*
+ * A command kept for the backlog worker, at its KICK or put back by the worker: queue @uq,
+ * QID @qid, @engine (0 render, 1 compute), its @index in its kick, the @reason
+ * (KeepReason: 0 waits, 1 inputs, 2 behind-engine, 3 window, 4 pool, 5 ts-barrier, 6 build,
+ * 7 fw-settle, 9 room, 10 classic-slot, 11 replay), the fence it waits for
+ * (0:0 for none) and its engine's slot depth. Nothing on the inline path.
+ */
+TRACE_EVENT(aurora_keep,
+	TP_PROTO(u32 uq, u32 qid, u8 engine, u32 index, u8 reason, u64 fence_ctx,
+		 u64 fence_seq, u32 depth, u64 counter),
+	TP_ARGS(uq, qid, engine, index, reason, fence_ctx, fence_seq, depth, counter),
+	TP_STRUCT__entry(
+		__field(u32, uq)
+		__field(u32, qid)
+		__field(u8, engine)
+		__field(u32, index)
+		__field(u8, reason)
+		__field(u64, fence_ctx)
+		__field(u64, fence_seq)
+		__field(u32, depth)
+		__field(u64, counter)
+	),
+	TP_fast_assign(
+		__entry->uq = uq;
+		__entry->qid = qid;
+		__entry->engine = engine;
+		__entry->index = index;
+		__entry->reason = reason;
+		__entry->fence_ctx = fence_ctx;
+		__entry->fence_seq = fence_seq;
+		__entry->depth = depth;
+		__entry->counter = counter;
+	),
+	TP_printk("uq=%u qid=%u engine=%u index=%u reason=%u fence=%llu:%llu depth=%u counter=%llu",
+		  __entry->uq, __entry->qid, __entry->engine, __entry->index,
+		  __entry->reason, __entry->fence_ctx, __entry->fence_seq,
+		  __entry->depth, __entry->counter)
+);
+
 /* Command retirement: firmware 24 MHz gpu_start/gpu_end + fence context:seqno. */
 TRACE_EVENT(aurora_complete,
 	TP_PROTO(u32 qid, u64 stamp, u64 hw_stamp, u64 gpu_start, u64 gpu_end,
