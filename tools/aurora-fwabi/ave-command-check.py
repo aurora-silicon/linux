@@ -187,6 +187,10 @@ def check(facts, text, writer=''):
                     base = dict(got)['first_frame']
                     proc[build, codec] = {a: b - base for a, b in got if b >= base}
                 limit, acc = words(facts, build, label)
+                # the whole store, before any OPEN, NARROW or TRACED exemption
+                over = [a for a, b in got if b + width.get(a, 1) > limit]
+                if over:
+                    fail(f'{label}: {over} past the end of the {build} command')
                 bad = {a for a, b in got if not known(acc, b, width.get(a, 1))}
                 narrow = NARROW.get(label, {})
                 for a in narrow:
@@ -199,9 +203,6 @@ def check(facts, text, writer=''):
                     if b is None or known(acc, b):
                         fail(f'{label}: TRACED {a} is stale for {build}')
                     bad.discard(a)
-                over = [a for a, b in got if b >= limit]
-                if over:
-                    fail(f'{label}: {over} past the end of the {build} command')
                 if bad - OPEN[label]:
                     fail(f'{label}: the {build} macOS driver has no word of the stored width at '
                          f'{sorted(bad - OPEN[label])}')

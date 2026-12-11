@@ -111,6 +111,7 @@ MUTATIONS = {
     'dyn-rc-off': swap('AVE_LAYOUT_26A428_FIELDS(0, 0, 1)', 'AVE_LAYOUT_26A428_FIELDS(0, 0, 0)'),
     'refs-count-narrow': width('26A428', 'AVC Start', '0x94', 1),
     'narrow-stale': width('26A428', 'AVC Start', '0x3234', 4),
+    'open-past-end': swap('.codec = 0x3248', '.codec = 0x3b3f'),
     'dyn-rc-field': swap('.force_type = (dyn_rc) ? 0x29d8 : 0', '.force_type = (dyn_rc) ? 0x29dc : 0'),
 }
 

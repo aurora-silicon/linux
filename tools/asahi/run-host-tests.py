@@ -1493,6 +1493,7 @@ SUITES = [
     ('fwabi-ave-command-refs-count-narrow', FWABI, ['python3', '-I', '-B', 'ave-command-check-tests.py', '--mutation', 'refs-count-narrow'], KILL),
     ('fwabi-ave-command-narrow-stale', FWABI, ['python3', '-I', '-B', 'ave-command-check-tests.py', '--mutation', 'narrow-stale'], KILL),
     ('fwabi-ave-command-store-wider', FWABI, ['python3', '-I', '-B', 'ave-command-check-tests.py', '--mutation', 'store-wider'], KILL),
+    ('fwabi-ave-command-open-past-end', FWABI, ['python3', '-I', '-B', 'ave-command-check-tests.py', '--mutation', 'open-past-end'], KILL),
     ('fwabi-gpu-image', FWABI, ['python3', '-I', '-B', 'gpu-image-check-tests.py']),
     ('fwabi-gpu-image-fact-text', FWABI, ['python3', '-I', '-B', 'gpu-image-check-tests.py', '--mutation', 'fact-text'], KILL),
     ('fwabi-gpu-image-fact-secondary', FWABI, ['python3', '-I', '-B', 'gpu-image-check-tests.py', '--mutation', 'fact-secondary'], KILL),
