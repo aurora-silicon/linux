@@ -173,9 +173,15 @@ struct iomfb_m4_ext_mode {
  * sent with its swap's D590. At depth 2 a frame's flip event can be sent
  * before the firmware confirms that the frame replaced the previous one, so a
  * compositor may draw into a buffer that is still on screen.
+ *
+ * Depth 1 by default: a direct swap takes well under a millisecond once its
+ * DCP is qualified (dcp_m4_runtime_live()), so a frame a compositor commits
+ * for the next refresh makes it, and every flip event is the frame's own. At
+ * depth 2 nearly every flip event then comes with the previous frame's D590,
+ * a refresh before its own frame is shown.
  */
 #define DCP_M4_EXT_INFLIGHT	2
-static unsigned int t8132_ext_swap_depth = DCP_M4_EXT_INFLIGHT;
+static unsigned int t8132_ext_swap_depth = 1;
 
 static int t8132_ext_swap_depth_set(const char *val, const struct kernel_param *kp)
 {
@@ -189,7 +195,7 @@ static const struct kernel_param_ops t8132_ext_swap_depth_ops = {
 
 module_param_cb(t8132_ext_swap_depth, &t8132_ext_swap_depth_ops, &t8132_ext_swap_depth, 0644);
 MODULE_PARM_DESC(t8132_ext_swap_depth,
-		 "J713 external direct swaps in flight at most, 2 (default) or 1, from the next frame. At 2 a flip event can come before the firmware confirms the frame replaced the previous one, so a compositor may draw into a buffer still on screen; at 1 every flip event comes with its swap's completion");
+		 "J713 external direct swaps in flight at most, 1 (default) or 2, from the next frame. At 1 every flip event comes with its swap's completion; at 2 a flip event can come before the firmware confirms the frame replaced the previous one, so a compositor may draw into a buffer still on screen");
 
 struct iomfb_m4 {
 	struct apple_dcp *owner;

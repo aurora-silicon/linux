@@ -865,9 +865,13 @@ int main(void)
 def ext_qualify(root):
     """An external DCP runs the full checks (its firmware DART walk) until one
     passes once it has started and runs, then only the failure latch, as the
-    internal DCP after its KMS activation; a stop takes that away."""
+    internal DCP after its KMS activation; a stop takes that away. With that,
+    one direct swap in flight is the default."""
     backend = (root / APPLE / 'iomfb_m4.c').read_text()
-    return PREFIX + r'''
+    depth = '\n'.join(line for line in backend.splitlines()
+                      if line.startswith(('#define DCP_M4_EXT_INFLIGHT',
+                                          'static unsigned int t8132_ext_swap_depth =')))
+    return PREFIX + depth + r'''
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x,v) ((x)=(v))
 #define smp_load_acquire(p) (*(p))
@@ -914,6 +918,9 @@ int main(void)
     r.qualified = false;
     assert(!dcp_m4_runtime_live(&r) && checks == 2 && r.qualified);
     puts("PASS an external DCP is qualified by its first passing check while it runs, until it stops");
+    /* Each flip event its own frame's by default; depth 2 stays settable. */
+    assert(t8132_ext_swap_depth == 1 && DCP_M4_EXT_INFLIGHT == 2);
+    puts("PASS external direct swaps default to one in flight, two allowed");
     return 0;
 }
 '''
