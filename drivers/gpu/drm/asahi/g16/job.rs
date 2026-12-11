@@ -541,7 +541,16 @@ impl Job {
             for engine in 0..2 {
                 if let Some(seq) = wait.last_ordinal[engine] {
                     wait.queue.cancelled_through(engine, seq)?;
-                    if wait.queue.published[engine].load(Ordering::Acquire) < seq {
+                    // A compute command waiting on another queue's render must wait
+                    // for host-observed render retirement, matching `Order::ready()`.
+                    let frontier = if order.engine == super::command::COMPUTE
+                        && engine == super::command::RENDER
+                    {
+                        &wait.queue.completed[engine]
+                    } else {
+                        &wait.queue.published[engine]
+                    };
+                    if frontier.load(Ordering::Acquire) < seq {
                         return Err(EAGAIN);
                     }
                 }
