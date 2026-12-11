@@ -587,6 +587,28 @@ static void pmp_start_seed_not_deferred_test(struct kunit *test)
 	pst_drain(t);
 }
 
+/* A seeded always-on request cannot be withdrawn until the halted PMP is ready. */
+static void pmp_start_seed_withdraw_guard_test(struct kunit *test)
+{
+	struct pst *t = pst_new(test);
+
+	pst_write(t, pst_offsets.tgt_read, 0);
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_set_state(&t->rep, 0, true, false), 0);
+	pst_write(t, pst_offsets.tgt_read, BIT_ULL(0));
+
+	/* Refused with -EBUSY before startup completes, leaving shadow and seed intact. */
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_set_state(&t->rep, 0, false, false), -EBUSY);
+	KUNIT_EXPECT_EQ(test, t->rep.shadow, BIT_ULL(0));
+	KUNIT_EXPECT_EQ(test, t->regs[pst_offsets.tgt_write / sizeof(u64)], BIT_ULL(0));
+
+	/* Once the halted PMP is ready, runtime withdrawal succeeds. */
+	t->st.ready = true;
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_set_state(&t->rep, 0, false, true), 0);
+	KUNIT_EXPECT_EQ(test, t->rep.shadow, 0ULL);
+	KUNIT_EXPECT_EQ(test, t->regs[pst_offsets.tgt_write / sizeof(u64)], 0ULL);
+	pst_drain(t);
+}
+
 /* Failed startup leaves non-seed requests unprogrammed and tears down cleanly. */
 static void pmp_start_nonseed_failed_start_test(struct kunit *test)
 {
@@ -657,6 +679,7 @@ static struct kunit_case pmp_start_cases[] = {
 	KUNIT_CASE(pmp_start_nonseed_deferred_replay_test),
 	KUNIT_CASE(pmp_start_nonseed_cleared_before_start_test),
 	KUNIT_CASE(pmp_start_seed_not_deferred_test),
+	KUNIT_CASE(pmp_start_seed_withdraw_guard_test),
 	KUNIT_CASE(pmp_start_nonseed_failed_start_test),
 	KUNIT_CASE(pmp_start_nonseed_no_ack_skips_poll_test),
 	{}
