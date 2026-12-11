@@ -16,7 +16,7 @@ struct btrfs_bio;
 struct btrfs_fs_info;
 struct btrfs_inode;
 
-#define BTRFS_BIO_INLINE_CSUM_SIZE	64
+#define BTRFS_BIO_INLINE_CSUM_SIZE	256
 
 typedef void (*btrfs_bio_end_io_t)(struct btrfs_bio *bbio);
 
@@ -44,6 +44,12 @@ struct btrfs_bio {
 			u8 *csum;
 			u8 csum_inline[BTRFS_BIO_INLINE_CSUM_SIZE];
 			struct bvec_iter saved_iter;
+			struct btrfs_bio *csum_owner;
+			struct btrfs_bio **deferred_csum_slot;
+			u64 csum_logical;
+			u32 csum_len;
+			u32 csum_offset;
+			atomic_t csum_state;
 		};
 
 		/*
@@ -95,6 +101,9 @@ struct btrfs_bio {
 	/* Whether the bio is written using zone append. */
 	bool can_use_append:1;
 
+	/* A synchronous direct reader is waiting for this submission. */
+	bool sync_direct_read:1;
+
 	/* A synchronous direct writer is waiting for this submission. */
 	bool sync_direct_write:1;
 
@@ -120,6 +129,7 @@ struct btrfs_bio *btrfs_bio_alloc(unsigned int nr_vecs, blk_opf_t opf,
 				  btrfs_bio_end_io_t end_io, void *private);
 void btrfs_bio_end_io(struct btrfs_bio *bbio, blk_status_t status);
 void btrfs_dio_end_io_inline(struct btrfs_bio *bbio);
+void btrfs_finish_deferred_read_csum(struct btrfs_bio *bbio);
 
 /* Submit using blkcg_punt_bio_submit. */
 #define REQ_BTRFS_CGROUP_PUNT			REQ_FS_PRIVATE

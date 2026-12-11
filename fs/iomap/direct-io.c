@@ -840,6 +840,9 @@ __iomap_dio_rw(struct kiocb *iocb, struct iov_iter *iter,
 
 	blk_finish_plug(&plug);
 
+	if (dops && dops->after_submit)
+		dops->after_submit(iocb, private);
+
 	/*
 	 * We only report that we've read data up to i_size.
 	 * Revert iter to a state corresponding to that as some callers (such

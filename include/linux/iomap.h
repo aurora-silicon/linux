@@ -621,6 +621,7 @@ struct iomap_read_ops {
 
 struct iomap_dio_ops {
 	size_t (*pipeline_write_size)(const struct iomap_iter *iter);
+	void (*after_submit)(const struct kiocb *iocb, void *private);
 	int (*end_io)(struct kiocb *iocb, ssize_t size, int error,
 		      unsigned flags);
 	void (*submit_io)(const struct iomap_iter *iter, struct bio *bio,
