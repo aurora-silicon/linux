@@ -16,6 +16,14 @@ that must fail.
 - `ave-fw-gen.py`: `drivers/media/platform/apple/ave/ave-fw-facts.json` to the
   build CRC defines (`ave.h`) and build rows (`ave-drv.c`); the check also
   covers variants that carry their sizes in `.fw_text_size`/`.fw_data_size`.
+- `ave-command-check.py`: `drivers/media/platform/apple/ave/ave-command-facts.json`
+  (per macOS 27 build and codec, the size of the Start and Process commands
+  and the words the macOS driver reads or writes in them) against the
+  `ave_layout_26a428` and `ave_layout_26b123` rows of `ave-layout.c`, each with
+  its own macro arguments, and the width `ave-writer.c` stores each field
+  with. Its OPEN list names the offsets the macOS driver only copies in bulk,
+  NARROW the stores wider than the macOS access, and TRACED the offsets that
+  come from a trace of another build.
 - `dcp-fw-gen.py`: `drivers/gpu/drm/apple/dcp-fw-facts.json` (method tags and
   payload sizes per firmware interface) to a method shape table; `--all`
   proves every tag of each driver method table (`BINDINGS`) is a method of
@@ -167,6 +175,14 @@ that must fail.
   bind TIMESTAMP, TIMESTAMP_START, STREAM_END, WORD_OP_BYTES and the render
   timestamp_op.
 
+- `gpu-g14-commands-check.py`: `drivers/gpu/drm/asahi/gpu-g14-commands.json`
+  (per G14 family, the fields the macOS 27.2 GPU driver stores to in its
+  compute, vertex and fragment commands, the G14G job parameters and the G14X
+  register lists) against `g14_v27_2_abi.rs` and `g14_v27_2_render.rs`: the
+  compute command words of COMPUTE_G14G and COMPUTE_G14X, where the job
+  parameters begin, the RENDER_G14X runs, and the place, format, registers and
+  order of the three G14X register lists.
+
 - `gpu-initdata-shapes-check.py`: `drivers/gpu/drm/asahi/gpu-initdata-shapes.json`
   (the InitData tables the macOS GPU driver fills in loops, which
   `gpu-initdata-fields.json` cannot list) and the object sizes of
@@ -177,6 +193,12 @@ that must fail.
 - `gpu-g14-queues-check.py`: the queue numbers, ring places, timeout record, per-command
   record, FwUtil tunables and auxiliary operating-point table shape of the M1/M2 27.2 driver
   against `drivers/gpu/drm/asahi/gpu-g14-queues.json` (the macOS 27.2 driver and firmware).
+
+- `gpu-m5-layout-check.py`: `drivers/gpu/drm/asahi/gpu-m5-layout.json` (the
+  words the macOS 27.0 and 27.2 GPU drivers for the M5 Pro and Max use in the
+  HW data, power policy, status B and status config objects) against
+  `g17/fw/m5/initdata.rs`: the offsets in its WORDS, and the bands that move
+  the 27.0 power policy and status config to 27.2.
 
 - `gpu-image-check.py`: `drivers/gpu/drm/asahi/gpu-fw-images.json` (per
   firmware build, GPU image, role and silicon revision member, the loaded
@@ -324,6 +346,13 @@ the restore image:
 - pmgr2 (`/arm-io/pmgr-child`, T8152): the 48-byte `devices` entries with
   no_ps (flag 0x10) clear, split by the block in the top byte of the PS word,
   without the CPU core domains.
+
+- pmgr1 without `ps-regs` (T8140, T8142, T6050): `devices` in the pmgr2 form.
+  These lists (`ADT_WORDS`) carry some no_ps words and leave others out, so
+  the rule is: every word of a list is in the ADT, and every OS-managed word
+  of the ADT is in the list. T6050's lists plus the driver's `t6050_no_ps`
+  table must be the ADT's words without the cores. Three words the 26B123 ADT
+  has no device for (two on T8140, one on T6050) are named in `KNOWN`.
 
 T8132 (both lists) and T8122 (its `ps-aon` list) carry no list: the driver
 reads every word the running board's ADT marks in `ps-regs` at the probe, from

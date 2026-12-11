@@ -16450,11 +16450,55 @@ static bool dcp_sleep_13_5_start(struct apple_dcp *dcp)
 	return true;
 }
 
+/*
+ * A DCP whose suspend left its firmware running (sleep_fw_runs: its power
+ * domains held as a wakeup path) can still lose it in a deep sleep: on T6000
+ * the sleep's commit resets the external display coprocessors, whose CPU
+ * comes back with its run bit clear. Nothing restarts it, and every call
+ * waits out its timeout (one second per endpoint at shutdown, so a restart
+ * after a deep sleep was about 15 s late, linux#5639). Mark such a firmware
+ * crashed, so that nothing calls it.
+ */
+static void dcp_resume_check_fw_lost(struct apple_dcp *dcp)
+{
+	struct device_node *cpu_pd;
+	bool readable;
+
+	/*
+	 * A commit stop (dcp_commit_stop_arm()) is the sleep engine's own stop of the firmware,
+	 * which may then leave the display domains off: dcp_commit_stop_disarm() handles it.
+	 */
+	if (!IS_ENABLED(CONFIG_APPLE_SOC_SLEEP) || !pm_resume_via_firmware() ||
+	    dcp->commit_stop_armed || IS_ERR_OR_NULL(dcp->rtk) ||
+	    IS_ERR_OR_NULL(dcp->coproc_reg) || READ_ONCE(dcp->crashed) ||
+	    READ_ONCE(dcp->s2r_fw_down))
+		return;
+	/*
+	 * Read the run bit only with the CPU block's power word at full power, as the sleep
+	 * engine does (sleep_asc_running()): below it a read can stall the bus. The CPU block is
+	 * the processor's reset domain; without one, its first power domain.
+	 */
+	cpu_pd = of_parse_phandle(dcp->dev->of_node, "resets", 0);
+	if (!cpu_pd)
+		cpu_pd = of_parse_phandle(dcp->dev->of_node, "power-domains", 0);
+	readable = apple_sleep_domain_full(cpu_pd);
+	of_node_put(cpu_pd);
+	if (!readable ||
+	    (readl(dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL) &
+	     APPLE_DCP_COPROC_CPU_CONTROL_RUN))
+		return;
+	dev_warn(dcp->dev, "the deep sleep stopped the coprocessor: firmware down until reboot\n");
+	WRITE_ONCE(dcp->crashed, true);
+	apple_rtkit_mailbox_off(dcp->rtk);
+}
+
 static int dcp_platform_resume(struct device *dev)
 {
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
 	bool fw_runs;
 
+	if (dcp->sleep_fw_runs)
+		dcp_resume_check_fw_lost(dcp);
 	dcp->sleep_fw_runs = false;
 	/* Here, not at complete: DCP offers its session when the display comes back. */
 	dcp_hdcp_pm_sleep(dcp, false);

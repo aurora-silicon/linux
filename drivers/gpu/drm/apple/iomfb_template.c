@@ -5744,20 +5744,30 @@ void DCP_FW_NAME(iomfb_shutdown)(struct apple_dcp *dcp)
 	}
 #endif
 
-	cookie = kzalloc_obj(*cookie);
-	if (!cookie)
-		return;
-	cookie->status = ~0U;
-	init_completion(&cookie->done);
-	kref_init(&cookie->refcount);
-	kref_get(&cookie->refcount);
-	dcp_set_power_state(dcp, DCP_POWER_OOB, &req, complete_set_powerstate, cookie);
-	ret = wait_for_completion_timeout(&cookie->done, msecs_to_jiffies(1000));
-	if (ret > 0 && dcp_power_stop_confirmed(cookie))
-		dcp_release_all_retained_framebuffers(dcp);
-	else
-		dev_warn(dcp->dev, "shutdown scanout stop was not confirmed\n");
-	kref_put(&cookie->refcount, release_wait_cookie);
+	/*
+	 * A firmware that is down (crashed, or lost in a deep sleep) takes no
+	 * call, so asking it to stop scanout only waits out the timeout. Its
+	 * buffers stay retained, as after an unconfirmed stop.
+	 */
+	if (READ_ONCE(dcp->crashed)) {
+		dev_info(dcp->dev, "shutdown scanout stop skipped: firmware is down\n");
+	} else {
+		cookie = kzalloc_obj(*cookie);
+		if (!cookie)
+			return;
+		cookie->status = ~0U;
+		init_completion(&cookie->done);
+		kref_init(&cookie->refcount);
+		kref_get(&cookie->refcount);
+		dcp_set_power_state(dcp, DCP_POWER_OOB, &req, complete_set_powerstate, cookie);
+		ret = wait_for_completion_timeout(&cookie->done, msecs_to_jiffies(1000));
+		if (ret > 0 && dcp_power_stop_confirmed(cookie))
+			dcp_release_all_retained_framebuffers(dcp);
+		else
+			dev_warn(dcp->dev, "shutdown scanout stop was not confirmed\n");
+		kref_put(&cookie->refcount, release_wait_cookie);
+	}
+
 	if (!dcp_indicator_scanout_held(dcp))
 		dcp_indicator_swap_reset(dcp);
 }
