@@ -971,8 +971,9 @@ static void dcp_s2r_pmc_off_restore_cpu_timeout_blocks_restart(struct kunit *tes
 
 /*
  * When a late sleep refusal happens after sleep_display_off() already lowered
- * DISP_CPU/FE/SYS (PS_ACTUAL == 0), dcp_s2r_refused_domains_off() must mark
- * the domains off and return 0 without touching the unpowered DART.
+ * DISP_CPU/FE/SYS (PS_ACTUAL, PS_TARGET, and auto-gating all clear),
+ * dcp_s2r_refused_domains_off() must mark the domains off and return 0 without
+ * touching the unpowered DART.
  */
 static void dcp_s2r_pmc_refused_already_off_skips_dart(struct kunit *test)
 {
@@ -1001,13 +1002,32 @@ static void dcp_s2r_pmc_refused_already_off_skips_dart(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp->ext_idle_power, DCP_EXT_POWER_OFF);
 	KUNIT_EXPECT_EQ(test, ctx->map_power_calls, 2U);
 
-	/* If any display domain is still powered, continue to the DART path. */
+	/* Auto-gated idle CPU (PS_ACTUAL == 0, PS_TARGET == 0xf, BIT(28) set) must not skip. */
 	dcp->s2r_domains_up = true;
-	ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_sys / 4] = 0xffU;
+	ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_cpu / 4] = 0x1000000fU;
 
 	KUNIT_EXPECT_EQ(test, dcp_s2r_refused_domains_off(dcp), -ENODEV);
 	KUNIT_EXPECT_TRUE(test, dcp->s2r_domains_up);
 	KUNIT_EXPECT_EQ(test, ctx->map_power_calls, 3U);
+
+	/* Target-on or auto-gating-only CPU words must also continue to teardown. */
+	ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_cpu / 4] = 0x0000000fU;
+	KUNIT_EXPECT_EQ(test, dcp_s2r_refused_domains_off(dcp), -ENODEV);
+	KUNIT_EXPECT_TRUE(test, dcp->s2r_domains_up);
+	KUNIT_EXPECT_EQ(test, ctx->map_power_calls, 4U);
+
+	ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_cpu / 4] = 0x10000000U;
+	KUNIT_EXPECT_EQ(test, dcp_s2r_refused_domains_off(dcp), -ENODEV);
+	KUNIT_EXPECT_TRUE(test, dcp->s2r_domains_up);
+	KUNIT_EXPECT_EQ(test, ctx->map_power_calls, 5U);
+
+	/* If any display domain is still powered, continue to the DART path. */
+	ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_cpu / 4] = 0;
+	ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_sys / 4] = 0xffU;
+
+	KUNIT_EXPECT_EQ(test, dcp_s2r_refused_domains_off(dcp), -ENODEV);
+	KUNIT_EXPECT_TRUE(test, dcp->s2r_domains_up);
+	KUNIT_EXPECT_EQ(test, ctx->map_power_calls, 6U);
 }
 
 static struct kunit_case dcp_s2r_pmc_cases[] = {
