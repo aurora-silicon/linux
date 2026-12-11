@@ -78,6 +78,8 @@ def generated():
         syms.add((f'drivers/gpu/drm/asahi/{path}', name))
     for path, name in module('gpu-struct-layout-check').BINDINGS:
         syms.add((f'drivers/gpu/drm/asahi/{path}', name))
+    for path, name in module('gpu-g14-commands-check').BINDINGS:
+        syms.add((f'drivers/gpu/drm/asahi/{path}', name))
     for path, name in module('gpu-initdata-shapes-check').BINDINGS:
         syms.add((f'drivers/gpu/drm/asahi/{path}', name))
     for path, name in module('gpu-g14-queues-check').BINDINGS:

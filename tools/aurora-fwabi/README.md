@@ -167,6 +167,14 @@ that must fail.
   bind TIMESTAMP, TIMESTAMP_START, STREAM_END, WORD_OP_BYTES and the render
   timestamp_op.
 
+- `gpu-g14-commands-check.py`: `drivers/gpu/drm/asahi/gpu-g14-commands.json`
+  (per G14 family, the fields the macOS 27.2 GPU driver stores to in its
+  compute, vertex and fragment commands, the G14G job parameters and the G14X
+  register lists) against `g14_v27_2_abi.rs` and `g14_v27_2_render.rs`: the
+  compute command words of COMPUTE_G14G and COMPUTE_G14X, where the job
+  parameters begin, the RENDER_G14X runs, and the place, format, registers and
+  order of the three G14X register lists.
+
 - `gpu-initdata-shapes-check.py`: `drivers/gpu/drm/asahi/gpu-initdata-shapes.json`
   (the InitData tables the macOS GPU driver fills in loops, which
   `gpu-initdata-fields.json` cannot list) and the object sizes of
