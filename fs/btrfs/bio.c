@@ -202,7 +202,7 @@ void btrfs_finish_deferred_read_csum(struct btrfs_bio *bbio)
 					 BLK_STS_IOERR);
 			continue;
 		}
-		if (!w->bio.bi_status && w->sync_direct_read &&
+		if (w == bbio && !w->bio.bi_status && w->sync_direct_read &&
 		    preemptible() && !irqs_disabled() && !rcu_preempt_depth() &&
 		    btrfs_try_inline_read_endio(w))
 			continue;
