@@ -197,7 +197,7 @@
 			reg = <0 0x10100>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
-			operating-points-v2 = <&m6_pm_opp>;
+			operating-points-v2 = <&m6_p_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&m6_pm_cpufreq>;
 			#cooling-cells = <2>;
@@ -209,7 +209,7 @@
 			reg = <0 0x10101>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
-			operating-points-v2 = <&m6_pm_opp>;
+			operating-points-v2 = <&m6_p_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&m6_pm_cpufreq>;
 			#cooling-cells = <2>;
@@ -221,7 +221,7 @@
 			reg = <0 0x40102>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
-			operating-points-v2 = <&m6_pm_opp>;
+			operating-points-v2 = <&m6_m_opp>;
 			capacity-dmips-mhz = <819>;
 			performance-domains = <&m6_pm_cpufreq>;
 			#cooling-cells = <2>;
@@ -233,7 +233,7 @@
 			reg = <0 0x40103>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
-			operating-points-v2 = <&m6_pm_opp>;
+			operating-points-v2 = <&m6_m_opp>;
 			capacity-dmips-mhz = <819>;
 			performance-domains = <&m6_pm_cpufreq>;
 			#cooling-cells = <2>;
@@ -245,7 +245,7 @@
 			reg = <0 0x40104>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
-			operating-points-v2 = <&m6_pm_opp>;
+			operating-points-v2 = <&m6_m_opp>;
 			capacity-dmips-mhz = <819>;
 			performance-domains = <&m6_pm_cpufreq>;
 			#cooling-cells = <2>;
@@ -257,127 +257,275 @@
 			reg = <0 0x40105>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
-			operating-points-v2 = <&m6_pm_opp>;
+			operating-points-v2 = <&m6_m_opp>;
 			capacity-dmips-mhz = <819>;
 			performance-domains = <&m6_pm_cpufreq>;
 			#cooling-cells = <2>;
 		};
 	};
 
+	/*
+	 * opp-microwatt is the energy model of one busy core:
+	 * P = k (1 + 0.05 f) V^2 f, f in GHz, V from the J873g ADT
+	 * voltage-states1 (E) and voltage-states5 (P/M). k is fitted to the
+	 * SMC AC input power (PDTR) increase on J873g across E (6 busy cores
+	 * at 972/1584/2304/2940 MHz: 0.57/0.76/1.36/1.98 W total), P (1 busy
+	 * core at 1440/2340/3216/4092/4788 MHz: 0.52/0.99/1.86/3.28/5.23 W),
+	 * and M (1 busy core at the same states: 0.37/0.69/1.31/2.17/2.93 W),
+	 * leaving out the state-independent offset. k is 0.1429 (E),
+	 * 0.7908 (P), and 0.4340 (M) W/(V^2 GHz). P and M share m6_pm_cpufreq
+	 * (identical opp-hz and opp-level) while keeping separate OPP tables
+	 * for their distinct capacities and power curves. The 0.05 f term
+	 * breaks ties between equal-voltage P/M states under integer cost
+	 * rounding so energy per cycle rises strictly and no OPP is marked
+	 * inefficient. The model feeds the scheduler only; fast-die-effort
+	 * stays on the frequency axis on T8152.
+	 */
 	m6_e_opp: opp-table-e {
 		compatible = "operating-points-v2";
 		opp-shared;
 		opp-972000000 {
 			opp-hz = /bits/ 64 <972000000>;
 			opp-level = <2>;
+			opp-microwatt = <51600>;
 		};
 		opp-1152000000 {
 			opp-hz = /bits/ 64 <1152000000>;
 			opp-level = <3>;
+			opp-microwatt = <66900>;
 		};
 		opp-1584000000 {
 			opp-hz = /bits/ 64 <1584000000>;
 			opp-level = <4>;
+			opp-microwatt = <101700>;
 		};
 		opp-1980000000 {
 			opp-hz = /bits/ 64 <1980000000>;
 			opp-level = <5>;
+			opp-microwatt = <145900>;
 		};
 		opp-2304000000 {
 			opp-hz = /bits/ 64 <2304000000>;
 			opp-level = <6>;
+			opp-microwatt = <187700>;
 		};
 		opp-2640000000 {
 			opp-hz = /bits/ 64 <2640000000>;
 			opp-level = <7>;
+			opp-microwatt = <246700>;
 		};
 		opp-2940000000 {
 			opp-hz = /bits/ 64 <2940000000>;
 			opp-level = <8>;
+			opp-microwatt = <293200>;
 		};
 	};
-	m6_pm_opp: opp-table-pm {
+	m6_p_opp: opp-table-p {
 		compatible = "operating-points-v2";
 		opp-shared;
 		opp-1440000000 {
 			opp-hz = /bits/ 64 <1440000000>;
 			opp-level = <2>;
+			opp-microwatt = <632800>;
 		};
 		opp-1728000000 {
 			opp-hz = /bits/ 64 <1728000000>;
 			opp-level = <3>;
+			opp-microwatt = <823900>;
 		};
 		opp-2040000000 {
 			opp-hz = /bits/ 64 <2040000000>;
 			opp-level = <4>;
+			opp-microwatt = <1054000>;
 		};
 		opp-2340000000 {
 			opp-hz = /bits/ 64 <2340000000>;
 			opp-level = <5>;
+			opp-microwatt = <1241400>;
 		};
 		opp-2640000000 {
 			opp-hz = /bits/ 64 <2640000000>;
 			opp-level = <6>;
+			opp-microwatt = <1493600>;
 		};
 		opp-2940000000 {
 			opp-hz = /bits/ 64 <2940000000>;
 			opp-level = <7>;
+			opp-microwatt = <1793000>;
 		};
 		opp-3216000000 {
 			opp-hz = /bits/ 64 <3216000000>;
 			opp-level = <8>;
+			opp-microwatt = <2033700>;
 		};
 		opp-3468000000 {
 			opp-hz = /bits/ 64 <3468000000>;
 			opp-level = <9>;
+			opp-microwatt = <2297700>;
 		};
 		opp-3696000000 {
 			opp-hz = /bits/ 64 <3696000000>;
 			opp-level = <10>;
+			opp-microwatt = <2621000>;
 		};
 		opp-3924000000 {
 			opp-hz = /bits/ 64 <3924000000>;
 			opp-level = <11>;
+			opp-microwatt = <3006600>;
 		};
 		opp-4092000000 {
 			opp-hz = /bits/ 64 <4092000000>;
 			opp-level = <12>;
+			opp-microwatt = <3371300>;
 		};
 		opp-4272000000 {
 			opp-hz = /bits/ 64 <4272000000>;
 			opp-level = <13>;
+			opp-microwatt = <3857500>;
 		};
 		opp-4416000000 {
 			opp-hz = /bits/ 64 <4416000000>;
 			opp-level = <14>;
+			opp-microwatt = <4566700>;
 		};
 		opp-4476000000 {
 			opp-hz = /bits/ 64 <4476000000>;
 			opp-level = <15>;
+			opp-microwatt = <4640200>;
 		};
 		opp-4512000000 {
 			opp-hz = /bits/ 64 <4512000000>;
 			opp-level = <16>;
+			opp-microwatt = <4684400>;
 		};
 		opp-4536000000 {
 			opp-hz = /bits/ 64 <4536000000>;
 			opp-level = <17>;
+			opp-microwatt = <4713900>;
 		};
 		opp-4584000000 {
 			opp-hz = /bits/ 64 <4584000000>;
 			opp-level = <18>;
+			opp-microwatt = <4773100>;
 		};
 		opp-4644000000 {
 			opp-hz = /bits/ 64 <4644000000>;
 			opp-level = <19>;
+			opp-microwatt = <4847400>;
 		};
 		opp-4692000000 {
 			opp-hz = /bits/ 64 <4692000000>;
 			opp-level = <20>;
+			opp-microwatt = <5293600>;
 		};
 		opp-4788000000 {
 			opp-hz = /bits/ 64 <4788000000>;
 			opp-level = <21>;
+			opp-microwatt = <5422900>;
+		};
+	};
+	m6_m_opp: opp-table-m {
+		compatible = "operating-points-v2";
+		opp-shared;
+		opp-1440000000 {
+			opp-hz = /bits/ 64 <1440000000>;
+			opp-level = <2>;
+			opp-microwatt = <347300>;
+		};
+		opp-1728000000 {
+			opp-hz = /bits/ 64 <1728000000>;
+			opp-level = <3>;
+			opp-microwatt = <452200>;
+		};
+		opp-2040000000 {
+			opp-hz = /bits/ 64 <2040000000>;
+			opp-level = <4>;
+			opp-microwatt = <578500>;
+		};
+		opp-2340000000 {
+			opp-hz = /bits/ 64 <2340000000>;
+			opp-level = <5>;
+			opp-microwatt = <681400>;
+		};
+		opp-2640000000 {
+			opp-hz = /bits/ 64 <2640000000>;
+			opp-level = <6>;
+			opp-microwatt = <819800>;
+		};
+		opp-2940000000 {
+			opp-hz = /bits/ 64 <2940000000>;
+			opp-level = <7>;
+			opp-microwatt = <984100>;
+		};
+		opp-3216000000 {
+			opp-hz = /bits/ 64 <3216000000>;
+			opp-level = <8>;
+			opp-microwatt = <1116200>;
+		};
+		opp-3468000000 {
+			opp-hz = /bits/ 64 <3468000000>;
+			opp-level = <9>;
+			opp-microwatt = <1261100>;
+		};
+		opp-3696000000 {
+			opp-hz = /bits/ 64 <3696000000>;
+			opp-level = <10>;
+			opp-microwatt = <1438600>;
+		};
+		opp-3924000000 {
+			opp-hz = /bits/ 64 <3924000000>;
+			opp-level = <11>;
+			opp-microwatt = <1650200>;
+		};
+		opp-4092000000 {
+			opp-hz = /bits/ 64 <4092000000>;
+			opp-level = <12>;
+			opp-microwatt = <1850300>;
+		};
+		opp-4272000000 {
+			opp-hz = /bits/ 64 <4272000000>;
+			opp-level = <13>;
+			opp-microwatt = <2117200>;
+		};
+		opp-4416000000 {
+			opp-hz = /bits/ 64 <4416000000>;
+			opp-level = <14>;
+			opp-microwatt = <2506500>;
+		};
+		opp-4476000000 {
+			opp-hz = /bits/ 64 <4476000000>;
+			opp-level = <15>;
+			opp-microwatt = <2546800>;
+		};
+		opp-4512000000 {
+			opp-hz = /bits/ 64 <4512000000>;
+			opp-level = <16>;
+			opp-microwatt = <2571000>;
+		};
+		opp-4536000000 {
+			opp-hz = /bits/ 64 <4536000000>;
+			opp-level = <17>;
+			opp-microwatt = <2587200>;
+		};
+		opp-4584000000 {
+			opp-hz = /bits/ 64 <4584000000>;
+			opp-level = <18>;
+			opp-microwatt = <2619700>;
+		};
+		opp-4644000000 {
+			opp-hz = /bits/ 64 <4644000000>;
+			opp-level = <19>;
+			opp-microwatt = <2660500>;
+		};
+		opp-4692000000 {
+			opp-hz = /bits/ 64 <4692000000>;
+			opp-level = <20>;
+			opp-microwatt = <2905400>;
+		};
+		opp-4788000000 {
+			opp-hz = /bits/ 64 <4788000000>;
+			opp-level = <21>;
+			opp-microwatt = <2976400>;
 		};
 	};
 
