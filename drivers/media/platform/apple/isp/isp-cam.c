@@ -580,7 +580,10 @@ static int isp_add_call_sizes(struct apple_isp *isp)
 			continue;
 		cfg = (const struct cmd_ch_camera_config *)
 			isp->sensor_configs[src->index].reply;
-		if (!isp_sensor_config_frame(cfg, &frame))
+		if (src->input_dim.x != cfg->in_width ||
+		    src->input_dim.y != cfg->in_height ||
+		    !isp_sensor_config_frame(cfg, &frame) ||
+		    frame.x > 16384 || frame.y > 16384)
 			continue;
 		for (unsigned int j = 0; j < num; j++) {
 			if (presets[j].output_dim.x == frame.x &&
