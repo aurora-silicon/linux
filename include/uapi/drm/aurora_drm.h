@@ -199,6 +199,11 @@ struct drm_aurora_vm_status_page {
 	 * negative errno of the VM's first failure (-EIO for a fault, -ENODEV for
 	 * a lost device), which stays. Zero without the bit. */
 	__s32 error;
+	/* 1 until the first deferred KICK fails on this VM. Cleared before
+	 * its output signals. Zero also means unknown on older kernels.
+	 * A cancelled KICK need not fault the VM.
+	 */
+	__u32 deferred_ok;
 };
 
 struct drm_aurora_vm_create {

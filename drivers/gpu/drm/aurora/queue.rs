@@ -11100,6 +11100,16 @@ impl Queue {
         {
             *leaf = f.as_ref().map_or(core::ptr::null_mut(), |f| f.raw());
         }
+        if error.is_some() {
+            // SAFETY: the VM pins the status page. Other queues can clear this aligned
+            // word concurrently. Publish the failure before signaling any output.
+            unsafe {
+                core::sync::atomic::AtomicU32::from_ptr(
+                    &raw mut (*self.vm.status_page_ptr()).deferred_ok,
+                )
+                .store(0, Ordering::Release);
+            }
+        }
         shim::out_resolve(&out, &leaves, error);
     }
 

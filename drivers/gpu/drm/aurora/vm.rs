@@ -1008,6 +1008,7 @@ impl Vm {
         // SAFETY: `status_vmap` is a 16 KiB pinned mapping owned by `Vm`.
         unsafe {
             core::ptr::write_bytes(ptr.cast::<u8>(), 0, PAGE_SIZE);
+            core::ptr::write_volatile(&raw mut (*ptr).deferred_ok, 1);
             core::ptr::write_volatile(
                 &raw mut (*ptr).status,
                 uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_OK,
