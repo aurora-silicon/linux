@@ -703,7 +703,8 @@ ASAHI_TESTS = {
     'g17-direct-compute-render-prefix-tests.py': [([], PASS)]
         + mutations('--mutation', ('bail-on-render-seen', 'skip-render-prefix',
                                    'ignore-replay-parked', 'drop-active-dec',
-                                   'drop-count-on-park'), []),
+                                   'drop-count-on-park',
+                                   'zero-seq-render-merge'), []),
     'g17-timestamp-wait-pruning-tests.py': [([], PASS)]
         + mutations('--mutation', ('locked-fence-status', 'unpruned-same-chain',
                                    'unpruned-cross-chain', 'double-probe',
