@@ -304,7 +304,10 @@ pub(crate) mod t8132 {
         sleep_sram: None,
         supports_render_scs: true,
         cross_engine_hold: false,
-        render_beside_long_compute: true,
+        // Measured on the J713 (26B123): as on the T8122, a render beside a 400 ms compute dispatch
+        // of the same VM can lose the device. Here a compute pipe stops and the firmware does not
+        // recover, so the GPU is gone until a reboot (linux#5583).
+        render_beside_long_compute: false,
         vm_compute_pipes: super::sizes::MAX_VM_COMPUTE_PIPES,
         // macOS 26B123 programs 48 KiB tiles (MSAA4, 32x16 utiles) on this GPU.
         max_tile_buffer: super::sizes::TILE_BUFFER_48K,

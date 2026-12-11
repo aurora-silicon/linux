@@ -1277,7 +1277,7 @@ mod queue_behind_scope {
         p.engine.flights=vec![mk_flight(vm1_r.clone(),0,1),mk_flight(vm1_c.clone(),1,0)];
         assert!(!p.can_queue_behind(&vm2_r) && p.needs_engine_drain(&vm2_r));
         assert!(!p.can_queue_behind(&vm2_c) && p.needs_engine_drain(&vm2_c));
-        // Where a VM's render must not run beside its long compute (T8122, linux#5407): compute
+        // Where a VM's render must not run beside its long compute (linux#5407): compute
         // of a queue that sends short dispatches still overlaps.
         RENDER_BESIDE_LONG_COMPUTE.with(|p| p.set(false));
         q1.compute_ewma_us.store(sizes::LONG_COMPUTE_EMA_US-1,Ordering::Relaxed);
