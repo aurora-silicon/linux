@@ -4,6 +4,7 @@
  * Copyright (C) 2022 Christoph Hellwig.
  */
 
+#include <linux/blk-bdev-poll.h>
 #include <linux/blk_types.h>
 #include <linux/bio.h>
 #include <linux/crc32.h>
@@ -19,8 +20,8 @@
 #include "raid-stripe-tree.h"
 
 /*
- * Split large single-stripe verified reads into 112 KiB chunks with up to a
- * 128 KiB tail (9 16 KiB-aligned pieces for a 1 MiB read) so multi-core
+ * By default, split verified single-stripe reads into 112 KiB chunks with
+ * up to a 128 KiB tail (nine pieces for a 1 MiB read) so multi-core
  * decryption and CRC32C verification run in parallel across cores with only
  * one extent-map and one checksum-tree lookup for the entire bio.
  */
@@ -1134,6 +1135,23 @@ static bool btrfs_submit_chunk(struct btrfs_bio *bbio, int mirror_num)
 		    bbio->bio.bi_pool != &btrfs_clone_bioset &&
 		    part_bytes >= fs_info->sectorsize &&
 		    map_length > tail_bytes) {
+			/*
+			 * On shared-CQ devices, smaller pieces let decryption
+			 * and verification start earlier. Keep the old split
+			 * when the inode already has parallel direct I/O.
+			 * This is a sizing hint, not an exclusion guarantee.
+			 * Limit the extra work to 32 pieces per mapped range.
+			 */
+			if (length >= SZ_512K && length <= SZ_2M &&
+			    fs_info->sectorsize <= SZ_16K &&
+			    atomic_read(&inode->vfs_inode.i_dio_count) == 1 &&
+			    READ_ONCE(fs_info->fs_devices->num_devices) == 1 &&
+			    READ_ONCE(fs_info->fs_devices->total_devices) == 1 &&
+			    blk_bdev_can_poll_direct(smap.dev->bdev)) {
+				part_bytes = SZ_64K;
+				tail_bytes = SZ_64K;
+			}
+
 			ret = btrfs_submit_split_verified_read(bbio, &smap,
 					logical, length, part_bytes,
 					tail_bytes, mirror_num);
