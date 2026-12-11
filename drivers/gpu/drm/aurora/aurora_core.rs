@@ -6178,7 +6178,7 @@ mod tests {
         let f = p.wait(seen, LONG);
         assert!(matches!(f, Ok(Some(_))));
         let Ok(Some(f)) = f else { return };
-        assert!(b.arm(&f));
+        assert!(b.arm(0, &f));
         fsleep(Delta::from_millis(5));
         assert_eq!(runs.load(Ordering::Acquire), 0);
         assert!(!shim::fence_is_signaled(f.raw()));
@@ -6216,7 +6216,7 @@ mod tests {
         let k = p.wait(seen, LONG);
         assert!(matches!(k, Ok(Some(_))));
         if let Ok(Some(k)) = k {
-            assert!(b.arm(&k));
+            assert!(b.arm(0, &k));
             assert!(shim::work_queue(pw));
             assert!(shim::fence_wait(k.raw(), 1000).is_ok());
             let mut waited = 0;
@@ -10290,6 +10290,44 @@ mod tests {
             ring::decode_packet(&*ok!(big.get(..n)), &ring::RenderLimits::KUNIT, Some(&res)).err(),
             Some(EINVAL)
         );
+    }
+
+    #[test]
+    fn test_keep_plan_lanes() {
+        use queue::{After, KeepPlan, KeepReason, LANE_COMPUTE, LANE_RENDER};
+        let c = ring::DecodedCmd::zeroed();
+        let why = (KeepReason::BehindEngine, 0);
+        /* A held render lane keeps its commands in one part; the compute lane stays free. */
+        let mut p = KeepPlan::new([true, false]);
+        ok!(p.keep(LANE_RENDER, &c, None, why, None));
+        ok!(p.keep(LANE_RENDER, &c, None, why, None));
+        assert_eq!(p.parts.len(), 1);
+        assert_eq!(p.parts.first().map(|x| x.cmds.len()), Some(2));
+        assert_eq!(p.held, [true, false]);
+        /* A compute with a barrier on the kept renders publishes after this KICK's render part,
+         * whose later renders then go to a part of their own. */
+        let after = p.after_other(LANE_COMPUTE, Some(7));
+        assert!(matches!(after, Some(After::Part(0))));
+        ok!(p.keep(LANE_COMPUTE, &c, None, (KeepReason::Barrier, 2), after));
+        ok!(p.keep(LANE_RENDER, &c, None, why, None));
+        assert_eq!(p.parts.len(), 3);
+        assert_eq!(p.held, [true, true]);
+        assert_eq!(p.parts.get(1).map(|x| x.lane), Some(LANE_COMPUTE));
+        assert!(matches!(
+            p.parts.get(1).and_then(|x| x.after),
+            Some(After::Part(0))
+        ));
+        assert_eq!(
+            p.parts.get(2).map(|x| (x.lane, x.cmds.len())),
+            Some((LANE_RENDER, 1))
+        );
+        /* Without a part of that lane in the KICK, the backlog's newest, if any. */
+        let mut q = KeepPlan::new([true, false]);
+        assert!(matches!(
+            q.after_other(LANE_COMPUTE, Some(7)),
+            Some(After::Seq(7))
+        ));
+        assert!(q.after_other(LANE_COMPUTE, None).is_none());
     }
 
     #[test]

@@ -5463,10 +5463,13 @@ struct QueueInner {
     /// each store made at its engine's first publication.
     retained: [KVVec<Option<Retained>>; 2],
     /// A18 Pro: the admission place (`Firmware::admit_mesh`) of the packet ending at `.0`, kept
-    /// while its kick is retried.
-    mesh_ticket: Option<(u32, Ticket)>,
-    /// Kicks kept until they can publish, oldest first (`Deferred`).
-    backlog: Fifo<Deferred>,
+    /// while its kick is retried, in each lane.
+    mesh_ticket: [Option<(u32, Ticket)>; LANES],
+    /// Kicks kept until they can publish, oldest first (`Deferred`), in each lane.
+    backlog: [Fifo<Deferred>; LANES],
+    /// Each lane's next part's place, and the place of its last part to end (`Deferred::seq`).
+    lane_seq: [u64; LANES],
+    lane_done: [u64; LANES],
     /// Publishes them (`backlog_work`); set once the queue exists, taken when it goes.
     worker: Option<shim::Backlog>,
     ring_vmap_ptr: *mut u8,
@@ -5477,6 +5480,34 @@ struct QueueInner {
 unsafe impl Send for QueueInner {}
 
 impl QueueInner {
+    /// Whether any lane holds kept work.
+    fn kept_any(&self) -> bool {
+        self.backlog.iter().any(|b| !b.is_empty())
+    }
+
+    /// The place of `lane`'s newest kept part, if it holds one.
+    fn newest_seq(&self, lane: usize) -> Option<u64> {
+        let held = self.backlog.get(lane).is_some_and(|b| !b.is_empty());
+        held.then(|| self.lane_seq.get(lane).map_or(0, |s| s.saturating_sub(1)))
+    }
+
+    /// Kept part `d` has ended: a part after it in the other lane may publish.
+    fn part_ended(&mut self, d: &Deferred) {
+        if let Some(done) = self.lane_done.get_mut(d.lane) {
+            *done = (*done).max(d.seq);
+        }
+    }
+
+    /// The ring consumed through `to`.
+    fn advance_cons(&mut self, to: u32) {
+        self.cons_bytes = to;
+        if !self.progress_vmap_ptr.is_null() {
+            core::sync::atomic::fence(Ordering::Release);
+            // SAFETY: `progress_vmap_ptr` is pinned for the lifetime of `Queue`.
+            unsafe { core::ptr::write_volatile(&raw mut (*self.progress_vmap_ptr).ring_cons, to) };
+        }
+    }
+
     /// Take out what a close gives back (`Held`). Only the close that `closed` let first takes
     /// it (`Closed::close`).
     fn take_held(&mut self) -> Held {
@@ -5626,6 +5657,8 @@ pub(crate) enum KeepReason {
     Build = 6,
     /// A recovery: an adopted wait to settle, or the kick gate.
     FwSettle = 7,
+    /// A barrier on kept work of the other engine.
+    Barrier = 8,
     /// Ring, record, WorkNode or admission room, at the next event pass.
     Room = 9,
     /// Another VM's Classic work holding the slot.
@@ -5634,13 +5667,142 @@ pub(crate) enum KeepReason {
     Replay = 11,
 }
 
+/// The backlog's lanes (`QueueInner::backlog`): on SKSM one per engine, as stock's G17 has a
+/// scheduler per engine of a queue (g17/queue/mod.rs:569-577), so kept work of one engine never
+/// holds the other's; on Classic one for both, as stock's G16 schedules each submission whole on
+/// one scheduler per queue (g16/job.rs:3-9).
+pub(crate) const LANES: usize = 2;
+pub(crate) const LANE_RENDER: usize = 0;
+pub(crate) const LANE_COMPUTE: usize = 1;
+
+/// What a kept part of one lane publishes after in the other (`Deferred::after`): a part of the
+/// same KICK (its index in `KeepPlan::parts`), or the newest part that lane already holds.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum After {
+    Part(usize),
+    Seq(u64),
+}
+
+/// A KICK kept as parts in more than one lane: its outputs resolve once every part has ended,
+/// with the first error a part ended with (`Queue::resolve_deferred`).
+pub(crate) struct KickParts {
+    left: core::sync::atomic::AtomicU32,
+    error: core::sync::atomic::AtomicI32,
+}
+
+/// One part of a KICK `kick_core` keeps: commands of one lane, oldest first.
+pub(crate) struct PlannedPart {
+    pub(crate) lane: usize,
+    pub(crate) cmds: KVec<DecodedCmd>,
+    /// What its first command was kept behind (`Deferred::gate`).
+    gate: Option<Fence>,
+    pub(crate) after: Option<After>,
+    /// Why its first command was kept, and its index in the KICK (`aurora_keep`).
+    why: (KeepReason, usize),
+}
+
+/// The commands a KICK keeps, as parts of the backlog's lanes (`Queue::keep_parts`). A lane
+/// holds every later command of its engine once it has kept work, in the backlog or in this
+/// KICK; the other lane's commands publish at once unless one has a barrier on the held lane's
+/// kept work, which it then publishes after, as stock orders a command behind the other
+/// engine's latest unpublished one through that one's publication (`ordering_firmware_sched_wait`,
+/// g17/queue/mod.rs:511-514).
+pub(crate) struct KeepPlan {
+    pub(crate) parts: KVec<PlannedPart>,
+    /// Each lane's part still taking its later commands.
+    open: [Option<usize>; LANES],
+    /// Each lane's newest part of this KICK.
+    newest: [Option<usize>; LANES],
+    /// Each lane holds its later commands.
+    pub(crate) held: [bool; LANES],
+}
+
+impl KeepPlan {
+    pub(crate) fn new(held: [bool; LANES]) -> Self {
+        Self {
+            parts: KVec::new(),
+            open: [None; LANES],
+            newest: [None; LANES],
+            held,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.parts.is_empty()
+    }
+
+    /// Keep `cmd` in `lane`, from now on held: in the lane's open part, or in a new part behind
+    /// `gate` (then its first command) when none is open or `cmd` publishes `after` the other
+    /// lane.
+    pub(crate) fn keep(
+        &mut self,
+        lane: usize,
+        cmd: &DecodedCmd,
+        gate: Option<Fence>,
+        why: (KeepReason, usize),
+        after: Option<After>,
+    ) -> Result {
+        let open = self
+            .open
+            .get(lane)
+            .copied()
+            .flatten()
+            .filter(|_| after.is_none());
+        let i = match open {
+            Some(i) => i,
+            None => {
+                self.parts.push(
+                    PlannedPart {
+                        lane,
+                        cmds: KVec::new(),
+                        gate,
+                        after,
+                        why,
+                    },
+                    GFP_KERNEL,
+                )?;
+                let i = self.parts.len() - 1;
+                if let (Some(o), Some(n)) = (self.open.get_mut(lane), self.newest.get_mut(lane)) {
+                    *o = Some(i);
+                    *n = Some(i);
+                }
+                i
+            }
+        };
+        self.parts
+            .get_mut(i)
+            .ok_or(EINVAL)?
+            .cmds
+            .push(cmd.clone(), GFP_KERNEL)?;
+        if let Some(h) = self.held.get_mut(lane) {
+            *h = true;
+        }
+        Ok(())
+    }
+
+    /// What a command of `lane` with a barrier on the other lane's held work publishes after:
+    /// this KICK's newest part of that lane, whose later commands then go to a new part after
+    /// it; else that lane's newest part in the backlog (`backlog_seq`).
+    pub(crate) fn after_other(&mut self, lane: usize, backlog_seq: Option<u64>) -> Option<After> {
+        let o = LANES - 1 - lane;
+        if let Some(i) = self.newest.get(o).copied().flatten() {
+            if let Some(open) = self.open.get_mut(o) {
+                *open = None;
+            }
+            return Some(After::Part(i));
+        }
+        backlog_seq.map(After::Seq)
+    }
+}
+
 /// A kick that could not publish when it was made, kept in its queue's backlog until it can.
 /// Stock queues such a job for its scheduler, which publishes it once its dependencies have
 /// signalled; its ioctl never waits for them (`RtInner::drain`, g17/job.rs:939-1100;
 /// g16/job.rs:1-25). Its commands are decoded at its KICK, which moves the ring past them, as
-/// stock copies a submission's commands at the ioctl. While any kick of the queue is kept, every
-/// later one is kept behind it, so the queue publishes in submission order: stock publishes from
-/// the ioctl only behind no backlog (g17/queue/mod.rs:560-563).
+/// stock copies a submission's commands at the ioctl. It holds commands of one lane
+/// (`KeepPlan`): while a lane holds kept work, every later command of it is kept behind, so each
+/// lane publishes in submission order, as stock publishes from the ioctl only behind no backlog
+/// of the command's engine (g17/queue/mod.rs:544-547).
 struct Deferred {
     /// Its inputs: in-fences firmware cannot take.
     waits: KVec<Fence>,
@@ -5668,6 +5830,13 @@ struct Deferred {
     /// When the replay's commands left their slots (`fence::now_ns`), for its bound
     /// (`REPLAY_STALL_NS`); 0 for a kept KICK.
     parked_at: u64,
+    /// Its lane (`LANES`), and its place in it, counted from 1 (`QueueInner::lane_seq`).
+    lane: usize,
+    seq: u64,
+    /// The other lane's part it publishes after, by lane and place (`KeepPlan::after_other`).
+    after: Option<(usize, u64)>,
+    /// Its KICK's other parts, when it was kept in more than one (`KickParts`).
+    parts: Option<Arc<KickParts>>,
 }
 
 /// A command of a replay (`Deferred::replay`): what its slot gave back (`StampSlot::take_set`),
@@ -5832,6 +6001,11 @@ impl<T> Fifo<T> {
     /// Room for one more at either end. Never between a `pop_front` and its `put_back`: it reuses
     /// the slots the taken ones left.
     pub(crate) fn reserve(&mut self) -> Result {
+        self.reserve_for(1)
+    }
+
+    /// Room for `n` more, as `reserve`.
+    pub(crate) fn reserve_for(&mut self, n: usize) -> Result {
         if self.is_empty() {
             /* Drained: start again at the front, keeping the store. */
             self.slots.clear();
@@ -5841,7 +6015,7 @@ impl<T> Fifo<T> {
             self.slots.retain(|s| s.is_some());
             self.head = 0;
         }
-        Ok(self.slots.reserve(1, GFP_KERNEL)?)
+        Ok(self.slots.reserve(n, GFP_KERNEL)?)
     }
 
     /// Free a drained store past `FIFO_KEEP`. Only from a publication that found the queue idle
@@ -5932,6 +6106,8 @@ enum Next {
     Idle,
     /// The oldest kick waits for this.
     Wait(Fence),
+    /// The oldest kept parts of both lanes wait, each for one of these.
+    Wait2(Fence, Fence),
     /// The oldest kick waits for another VM's Classic claim that is still publishing, or for the
     /// queue's own work: try again soon.
     Retry,
@@ -6152,8 +6328,9 @@ unsafe extern "C" fn backlog_work(ctx: *mut core::ffi::c_void) {
         return;
     };
     match next {
-        Next::Wait(f) if w.arm(&f) => {}
-        Next::Wait(_) | Next::Retry | Next::Later => w.kick(),
+        Next::Wait(f) if w.arm(0, &f) => {}
+        Next::Wait2(a, b) if w.arm(0, &a) & w.arm(1, &b) => {}
+        Next::Wait(_) | Next::Wait2(..) | Next::Retry | Next::Later => w.kick(),
         Next::Done | Next::Idle => {}
     }
 }
@@ -6411,8 +6588,10 @@ impl Queue {
                     cmds_scratch: KVec::new(),
                     pkt_buf,
                     retained: [KVVec::new(), KVVec::new()],
-                    mesh_ticket: None,
-                    backlog: Fifo::new(),
+                    mesh_ticket: [None, None],
+                    backlog: [Fifo::new(), Fifo::new()],
+                    lane_seq: [1; LANES],
+                    lane_done: [0; LANES],
                     worker: None,
                     ring_vmap_ptr: ring_ptr,
                     progress_vmap_ptr: prog_ptr,
@@ -7165,11 +7344,12 @@ impl Queue {
     }
 
     /// Publish a kick's commands: the ring's up to `ring_prod`, for a KICK, or with `None` those
-    /// of the backlog's oldest kick once it waits for nothing (`publish_backlog`). A KICK that
-    /// has to wait for `waits`, comes behind kept kicks, finds another VM's Classic work
-    /// holding the shared slot, or brings its SKSM queue's first compute or render command (whose
-    /// graph the worker builds, `sksm_graph_from_worker`) is kept in the backlog (`keep`), and its
-    /// outputs get a fence that resolves once it has published.
+    /// of a lane's oldest kept part once it waits for nothing (`publish_backlog`). A KICK's
+    /// command that has to wait (for `waits`, another VM's Classic work holding the shared slot,
+    /// the graph of its SKSM queue's first compute or render command the worker builds,
+    /// `sksm_graph_from_worker`, ...), or comes behind kept work of its lane, is kept in the
+    /// backlog (`keep_parts`), and the KICK's outputs get a fence that resolves once all it kept
+    /// has published.
     #[allow(clippy::too_many_arguments)]
     fn kick_core(
         &self,
@@ -7177,7 +7357,7 @@ impl Queue {
         ring_prod: Option<u32>,
         fw_waits: &mut FwWaits,
         waits: KVec<Fence>,
-        mut inputs: KVec<Fence>,
+        inputs: KVec<Fence>,
         stack_out: &mut [Option<OutSync>; 4],
         stack_out_len: usize,
         heap_out: KVec<OutSync>,
@@ -7196,46 +7376,86 @@ impl Queue {
         let prod_bytes = match ring_prod {
             Some(prod) => prod,
             None => {
-                let Some(first) = g.backlog.first_mut() else {
-                    /* Nothing kept: sibling claims taken for the worker go back, and the queue
-                     * waits for no Classic slot. Nothing is taken: a store a long backlog grew
-                     * goes. */
-                    g.backlog.trim();
-                    g.sibling_claim = None;
-                    g.render_sibling_quota = None;
-                    if self.spec.is_classic() {
-                        self.fw.classic_forget_waiter(self.id);
-                    }
-                    return Ok(Next::Idle);
-                };
-                if let Some(f) = first.pending_wait() {
-                    return Ok(Next::Wait(f));
-                }
-                /* Its inputs firmware waits for, once their kicks are published. */
-                let carries = first.next < first.cmds.len();
-                if settle_inputs(
-                    &mut first.inputs,
-                    &mut first.waits,
-                    &mut first.failed,
-                    carries,
-                    fw_waits,
-                    self.vm.id,
-                    self.fw.reset_generation(),
-                )
-                .is_err()
+                /* The oldest kept part of a lane that waits for nothing, a lane at a time: each
+                 * lane publishes in its own order, as stock's per-engine schedulers do
+                 * (g17/queue/mod.rs:569-577), and a part ordered after the other lane's waits
+                 * until that one has ended. */
+                let done = g.lane_done;
+                let empty: [bool; LANES] =
+                    core::array::from_fn(|l| g.backlog.get(l).is_none_or(Fifo::is_empty));
+                let mut waiting: [Option<Fence>; LANES] = [const { None }; LANES];
+                let mut chosen = None;
+                for (lane, (backlog, wait)) in
+                    g.backlog.iter_mut().zip(waiting.iter_mut()).enumerate()
                 {
-                    return Ok(Next::Retry);
+                    let Some(first) = backlog.first_mut() else {
+                        continue;
+                    };
+                    if let Some((o, seq)) = first.after {
+                        let ended = done.get(o).is_some_and(|d| *d >= seq);
+                        if !ended && !empty.get(o).copied().unwrap_or(true) {
+                            continue;
+                        }
+                    }
+                    if let Some(f) = first.pending_wait() {
+                        *wait = Some(f);
+                        continue;
+                    }
+                    /* Its inputs firmware waits for, once their kicks are published. */
+                    let carries = first.next < first.cmds.len();
+                    if settle_inputs(
+                        &mut first.inputs,
+                        &mut first.waits,
+                        &mut first.failed,
+                        carries,
+                        fw_waits,
+                        self.vm.id,
+                        self.fw.reset_generation(),
+                    )
+                    .is_err()
+                    {
+                        return Ok(Next::Retry);
+                    }
+                    if let Some(f) = first.pending_wait() {
+                        *wait = Some(f);
+                        continue;
+                    }
+                    chosen = Some(lane);
+                    break;
                 }
-                if let Some(f) = first.pending_wait() {
-                    return Ok(Next::Wait(f));
-                }
+                let Some(lane) = chosen else {
+                    if empty.iter().all(|e| *e) {
+                        /* Nothing kept: sibling claims taken for the worker go back, and the
+                         * queue waits for no Classic slot. Nothing is taken: a store a long
+                         * backlog grew goes. */
+                        for b in g.backlog.iter_mut() {
+                            b.trim();
+                        }
+                        g.sibling_claim = None;
+                        g.render_sibling_quota = None;
+                        if self.spec.is_classic() {
+                            self.fw.classic_forget_waiter(self.id);
+                        }
+                        return Ok(Next::Idle);
+                    }
+                    let [a, b] = waiting;
+                    return Ok(match (a, b) {
+                        (Some(a), Some(b)) => Next::Wait2(a, b),
+                        (Some(f), None) | (None, Some(f)) => Next::Wait(f),
+                        /* Each head publishes after the other lane's, which never holds:
+                         * look again. */
+                        (None, None) => Next::Retry,
+                    });
+                };
+                let backlog = g.backlog.get_mut(lane).ok_or(EINVAL)?;
                 /* What putting it back could need is made before it is taken: a requeue never
                  * fails, as stock's scheduler never drops a job it could not publish yet. */
-                if g.backlog.reserve().is_err() {
+                if backlog.reserve().is_err() {
                     return Ok(Next::Retry);
                 }
-                let first = g.backlog.pop_front().ok_or(EINVAL)?;
+                let first = backlog.pop_front().ok_or(EINVAL)?;
                 if first.failed {
+                    g.part_ended(&first);
                     self.finish_deferred_in(&g, first, Some(ECANCELED));
                     return Ok(Next::Done);
                 }
@@ -7254,6 +7474,7 @@ impl Queue {
                         None
                     };
                     if let Some(e) = error {
+                        g.part_ended(&first);
                         self.finish_deferred_in(&g, first, Some(e));
                         return Ok(Next::Done);
                     }
@@ -7312,9 +7533,13 @@ impl Queue {
             });
         let is_g15_abi = self.spec.is_classic_g15();
         let mut last_fence: Option<Fence> = None;
-        /* A KICK that waits, or comes behind kept kicks, is kept whole, however many are kept:
-         * stock's scheduler takes every job and its publication waits (`Fifo`). */
-        if ring_prod.is_some() && (!waits.is_empty() || !inputs.is_empty() || !g.backlog.is_empty())
+        /* A KICK that waits, or comes behind a Classic queue's kept kicks, is kept whole,
+         * however many are kept: stock's scheduler takes every job and its publication waits
+         * (`Fifo`). Its commands go to their lanes; each waits for its in-fences, as each of
+         * stock's commands keeps them (g17/queue/mod.rs:525-529). */
+        let classic = self.spec.is_classic();
+        if ring_prod.is_some()
+            && (!waits.is_empty() || !inputs.is_empty() || (classic && g.kept_any()))
         {
             let cons = g.cons_bytes;
             let mut pkt_buf = core::mem::take(&mut g.pkt_buf);
@@ -7325,24 +7550,21 @@ impl Queue {
             } else {
                 KeepReason::BehindEngine
             };
-            let kept = fw_waits.drain_into(&mut inputs).and_then(|()| {
-                self.keep(
+            let mut plan = KeepPlan::new([true; LANES]);
+            let mut index = 0;
+            let kept = self
+                .plan_ring(
+                    &mut plan,
                     &mut g,
-                    &[],
-                    cons,
-                    prod_bytes,
-                    waits,
-                    inputs,
-                    None,
-                    (why, 0),
+                    (cons, prod_bytes),
+                    (why, &mut index),
                     ring_slice,
                     ring_mask,
                     &render_limits,
                     compute_resources.as_ref(),
                     &mut pkt_buf,
-                    out,
                 )
-            });
+                .and_then(|()| self.keep_parts(&mut g, plan, waits, inputs, fw_waits, out));
             g.pkt_buf = pkt_buf;
             drop(g);
             return self.kept_outputs(
@@ -7368,8 +7590,14 @@ impl Queue {
          * batch was read to, and that work's fence (`ClassicClaim::Blocked`; none for the
          * latter). */
         let mut blocked: Option<(usize, u32, Option<Fence>, KeepReason)> = None;
-        /* The KICK's commands published so far: a kept one's index in it (`aurora_keep`). */
-        let mut kick_published = 0usize;
+        /* The KICK's commands taken so far, published or kept: a kept one's index in it
+         * (`aurora_keep`). */
+        let mut kick_index = 0usize;
+        /* What the KICK keeps: each lane that holds kept work keeps its commands, the other's
+         * publish (`KeepPlan`). A Classic queue reaches here with nothing kept. */
+        let mut plan = KeepPlan::new(core::array::from_fn(|l| {
+            !classic && g.backlog.get(l).is_some_and(|b| !b.is_empty())
+        }));
         let res: Result = (|| loop {
             cmds.clear();
             let mut tmp_cons = g.cons_bytes;
@@ -7405,7 +7633,39 @@ impl Queue {
                 self.fw.poke_clpc();
             }
 
-            for (ci, cmd) in cmds.iter().enumerate() {
+            'cmds: for (ci, cmd) in cmds.iter().enumerate() {
+                /* The command before it was kept (`blocked`): a KICK keeps it in its lane and
+                 * goes on; the backlog worker puts its kept kick back. */
+                if let Some(b) = blocked.take() {
+                    if head.is_some() {
+                        blocked = Some(b);
+                        return Err(EAGAIN);
+                    }
+                    self.plan_blocked(&mut plan, &mut g, &cmds, b, &mut kick_index)?;
+                }
+                /* A KICK's command of a lane that holds kept work is kept behind it, as is one
+                 * with a barrier on the other lane's kept work, after that work. */
+                if head.is_none() {
+                    let lane = self.lane(cmd);
+                    let o = LANES - 1 - lane;
+                    let crosses = self.crosses(cmd) && plan.held.get(o).copied().unwrap_or(false);
+                    if plan.held.get(lane).copied().unwrap_or(false) || crosses {
+                        let after = if crosses {
+                            plan.after_other(lane, g.newest_seq(o))
+                        } else {
+                            None
+                        };
+                        let why = if after.is_some() {
+                            KeepReason::Barrier
+                        } else {
+                            KeepReason::BehindEngine
+                        };
+                        plan.keep(lane, cmd, None, (why, kick_index), after)?;
+                        g.advance_cons(cmd.end_cons);
+                        kick_index += 1;
+                        continue 'cmds;
+                    }
+                }
                 /* A replay's command is published again under the fence it had, its
                  * republications counted and the watchdog's account of it kept
                  * (`Deferred::replay`). */
@@ -7424,7 +7684,7 @@ impl Queue {
                 {
                     if !shim::fence_is_signaled(p.raw()) {
                         blocked = Some((ci, tmp_cons, Some(p.clone()), KeepReason::Replay));
-                        return Err(EAGAIN);
+                        continue 'cmds;
                     }
                     if shim::fence_error(p.raw()) < 0 {
                         return Err(ECANCELED);
@@ -7462,7 +7722,7 @@ impl Queue {
                                 ring_prod.is_some(),
                             ) {
                                 blocked = Some((ci, tmp_cons, None, KeepReason::Build));
-                                return Err(EAGAIN);
+                                continue 'cmds;
                             }
                             self.vm.ensure_classic_compute_mapped(ddev, &self.fw)?;
                         } else {
@@ -7514,7 +7774,7 @@ impl Queue {
                                  * engine keeps a command pending until its slot is free. */
                                 ClassicRenderLock::Kept(gate) => {
                                     blocked = Some((ci, tmp_cons, gate, KeepReason::ClassicSlot));
-                                    return Err(EAGAIN);
+                                    continue 'cmds;
                                 }
                             }
                         }
@@ -7538,7 +7798,7 @@ impl Queue {
                             }
                             if sksm_graph_from_worker(classic, false, ring_prod.is_some()) {
                                 blocked = Some((ci, tmp_cons, None, KeepReason::Build));
-                                return Err(EAGAIN);
+                                continue 'cmds;
                             }
                             g.sksm_render = Some(SksmRenderGraph::checkout_or_create(
                                 ddev,
@@ -7564,7 +7824,7 @@ impl Queue {
                             else {
                                 /* The second pair is bound on the backlog worker. */
                                 blocked = Some((ci, tmp_cons, None, KeepReason::Build));
-                                return Err(EAGAIN);
+                                continue 'cmds;
                             };
                             rend_pair = pair;
                         }
@@ -7578,7 +7838,7 @@ impl Queue {
                         let ready = !matches!(grows, Ok(true));
                         if grows.is_ok() && prepare_on_worker(ready, ring_prod.is_some()) {
                             blocked = Some((ci, tmp_cons, None, KeepReason::Build));
-                            return Err(EAGAIN);
+                            continue 'cmds;
                         }
                         /* A target no objects can ever hold is refused here, from the KICK too. */
                         if let Err(r) =
@@ -7611,7 +7871,7 @@ impl Queue {
                             {
                                 if prepare_on_worker(false, ring_prod.is_some()) {
                                     blocked = Some((ci, tmp_cons, None, KeepReason::Pool));
-                                    return Err(EAGAIN);
+                                    continue 'cmds;
                                 }
                                 sr.grow_tvb(ddev, &self.vm, G17P_MESH_TVB_BLOCKS, idle)?;
                             }
@@ -7626,7 +7886,7 @@ impl Queue {
                         {
                             if prepare_on_worker(sr.mesh_storage.is_some(), ring_prod.is_some()) {
                                 blocked = Some((ci, tmp_cons, None, KeepReason::Build));
-                                return Err(EAGAIN);
+                                continue 'cmds;
                             }
                             mesh_storage = sr.mesh_storage_register(ddev, &self.vm)?;
                         }
@@ -7644,7 +7904,7 @@ impl Queue {
                         )
                     {
                         blocked = Some((ci, tmp_cons, None, KeepReason::Build));
-                        return Err(EAGAIN);
+                        continue 'cmds;
                     }
 
                     /* M5: the compute channel the kick runs on (`compute_channel`), with a sibling
@@ -7677,7 +7937,7 @@ impl Queue {
                                         }
                                         if g.sibling_claim.is_some() {
                                             blocked = Some((ci, tmp_cons, None, KeepReason::Build));
-                                            return Err(EAGAIN);
+                                            continue 'cmds;
                                         }
                                         None
                                     }
@@ -7733,7 +7993,7 @@ impl Queue {
                             }
                             if let Some(old_f) = slot_ref.oldest_pending() {
                                 blocked = Some((ci, tmp_cons, Some(old_f), KeepReason::Window));
-                                return Err(EAGAIN);
+                                continue 'cmds;
                             }
                         }
                     }
@@ -7767,11 +8027,11 @@ impl Queue {
                             PoolWait::Grow => {}
                             PoolWait::KeepForWorker => {
                                 blocked = Some((ci, tmp_cons, None, KeepReason::Pool));
-                                return Err(EAGAIN);
+                                continue 'cmds;
                             }
                             PoolWait::Retire(f) => {
                                 blocked = Some((ci, tmp_cons, Some(f), KeepReason::Pool));
-                                return Err(EAGAIN);
+                                continue 'cmds;
                             }
                         }
                     }
@@ -7800,7 +8060,7 @@ impl Queue {
                                     /* Kept for the backlog worker, or requeued by it, behind
                                      * the render, with the queue's lock released. */
                                     blocked = Some((ci, tmp_cons, Some(rf), KeepReason::TsBarrier));
-                                    return Err(EAGAIN);
+                                    continue 'cmds;
                                 }
                                 if !self.render_busy(&g, 0) && !self.render_busy(&g, 1) {
                                     g.pending_render_ts = false;
@@ -7815,7 +8075,7 @@ impl Queue {
                             } else if cmd.compute.prior_compute != 0 {
                                 if let Some(cf) = first_unsignalled(&pending) {
                                     blocked = Some((ci, tmp_cons, Some(cf), KeepReason::TsBarrier));
-                                    return Err(EAGAIN);
+                                    continue 'cmds;
                                 }
                                 /* Each channel retires in order: its newest has, so all have. */
                                 g.pending_comp_ts = false;
@@ -7828,7 +8088,7 @@ impl Queue {
                      * the backlog worker (the worker's own calls adopt no firmware waits). */
                     if self.spec.is_m5_family() && !fw_waits.settled(is_compute, prep_rgen) {
                         blocked = Some((ci, tmp_cons, None, KeepReason::FwSettle));
-                        return Err(EAGAIN);
+                        continue 'cmds;
                     }
 
                     /* Everything that waits, allocates or can fail runs here, before the kick gate and the
@@ -7877,7 +8137,7 @@ impl Queue {
                             }
                             Awaited::Pending(next_pass) => {
                                 blocked = Some((ci, tmp_cons, next_pass, KeepReason::Room));
-                                return Err(EAGAIN);
+                                continue 'cmds;
                             }
                         }
                     } else {
@@ -7917,7 +8177,7 @@ impl Queue {
                                 sc.grow_since = since;
                                 if let Awaited::Pending(next_pass) = drained? {
                                     blocked = Some((ci, tmp_cons, next_pass, KeepReason::Pool));
-                                    return Err(EAGAIN);
+                                    continue 'cmds;
                                 }
                                 sc.grow_m5_pool(ddev, &self.vm, &cmd.compute_plan.geometry)?;
                             }
@@ -7941,7 +8201,7 @@ impl Queue {
                                     /* Kept for the backlog worker, or requeued by it, with the
                                      * queue's lock released until the next event pass. */
                                     blocked = Some((ci, tmp_cons, next_pass, KeepReason::Build));
-                                    return Err(EAGAIN);
+                                    continue 'cmds;
                                 }
                             }
                             let dslot = (sc.submitted as usize) % sc.desc_slots;
@@ -7958,7 +8218,7 @@ impl Queue {
                             if let Awaited::Pending(next_pass) = consumed? {
                                 /* Kept for the backlog worker, or requeued by it. */
                                 blocked = Some((ci, tmp_cons, next_pass, KeepReason::Room));
-                                return Err(EAGAIN);
+                                continue 'cmds;
                             }
                             /* Stock's `query_access`: a compute command shares its submission's
                              * work state only when it reads and writes no query
@@ -7980,7 +8240,7 @@ impl Queue {
                                     WnClaimed::Busy(next) => {
                                         /* Kept for the backlog worker, or requeued by it. */
                                         blocked = Some((ci, tmp_cons, next, KeepReason::Room));
-                                        return Err(EAGAIN);
+                                        continue 'cmds;
                                     }
                                 }
                             }
@@ -7996,7 +8256,7 @@ impl Queue {
                                 Awaited::Ready(r) => room = Some(r),
                                 Awaited::Pending(next_pass) => {
                                     blocked = Some((ci, tmp_cons, next_pass, KeepReason::Room));
-                                    return Err(EAGAIN);
+                                    continue 'cmds;
                                 }
                             }
                         } else {
@@ -8021,7 +8281,7 @@ impl Queue {
                                     sr.grow_since = since;
                                     if let Awaited::Pending(next_pass) = drained? {
                                         blocked = Some((ci, tmp_cons, next_pass, KeepReason::Pool));
-                                        return Err(EAGAIN);
+                                        continue 'cmds;
                                     }
                                 }
                                 sr.ensure_m5_render_pool(ddev, &self.vm, &need)?;
@@ -8037,7 +8297,7 @@ impl Queue {
                                 Install::Recovered => continue 'retry,
                                 Install::Pending(next_pass) => {
                                     blocked = Some((ci, tmp_cons, next_pass, KeepReason::Build));
-                                    return Err(EAGAIN);
+                                    continue 'cmds;
                                 }
                             }
                             let rec_slot = (sr.submitted as usize) % SKSM_RENDER_REC_SLOTS;
@@ -8052,7 +8312,7 @@ impl Queue {
                             sr.consume_since = since;
                             if let Awaited::Pending(next_pass) = consumed? {
                                 blocked = Some((ci, tmp_cons, next_pass, KeepReason::Room));
-                                return Err(EAGAIN);
+                                continue 'cmds;
                             }
                             wn_share = render_wn[rend_pair].take_share(prep_rgen, false);
                             if wn_share.is_none() {
@@ -8068,7 +8328,7 @@ impl Queue {
                                     WnClaimed::Busy(next) => {
                                         /* Kept for the backlog worker, or requeued by it. */
                                         blocked = Some((ci, tmp_cons, next, KeepReason::Room));
-                                        return Err(EAGAIN);
+                                        continue 'cmds;
                                     }
                                 }
                             }
@@ -8107,7 +8367,7 @@ impl Queue {
                                 }
                                 Awaited::Pending(next_pass) => {
                                     blocked = Some((ci, tmp_cons, next_pass, KeepReason::Room));
-                                    return Err(EAGAIN);
+                                    continue 'cmds;
                                 }
                             }
                             if !sr.is_m5 {
@@ -8121,7 +8381,7 @@ impl Queue {
                                 );
                                 if prepare_on_worker(!waits, ring_prod.is_some()) {
                                     blocked = Some((ci, tmp_cons, None, KeepReason::Build));
-                                    return Err(EAGAIN);
+                                    continue 'cmds;
                                 }
                                 if sr.registered != Some(self.policy.prio) {
                                     /* G17P registers a pair at its first kick of a class under a core
@@ -8205,7 +8465,7 @@ impl Queue {
                             ClassicClaim::Held(guard) => Some(guard),
                             ClassicClaim::Blocked(f) => {
                                 blocked = Some((ci, tmp_cons, f, KeepReason::ClassicSlot));
-                                return Err(EAGAIN);
+                                continue 'cmds;
                             }
                         }
                     } else {
@@ -8225,10 +8485,13 @@ impl Queue {
                         && self.spec.sched_tier
                             == uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200
                     {
-                        /* The place a retried kick of this packet left, if any; any other ends. */
+                        /* The place a retried kick of this packet left in its lane, if any; any
+                         * other of the lane ends. */
+                        let lane = self.lane(cmd);
                         let mut ticket = g
                             .mesh_ticket
-                            .take()
+                            .get_mut(lane)
+                            .and_then(Option::take)
                             .and_then(|(end, t)| (end == cmd.end_cons).then_some(t));
                         let admitted = self.fw.admit_mesh(
                             self.vm.id,
@@ -8237,10 +8500,12 @@ impl Queue {
                             wait_ms,
                             ring_prod.is_some(),
                         );
-                        g.mesh_ticket = ticket.map(|t| (cmd.end_cons, t));
+                        if let Some(slot) = g.mesh_ticket.get_mut(lane) {
+                            *slot = ticket.map(|t| (cmd.end_cons, t));
+                        }
                         if let MeshAdmission::Behind(f) = admitted? {
                             blocked = Some((ci, tmp_cons, f, KeepReason::Room));
-                            return Err(EAGAIN);
+                            continue 'cmds;
                         }
                     }
 
@@ -8253,7 +8518,7 @@ impl Queue {
                      * job once it has. */
                     let Some(_kick_guard) = self.fw.kick_gate(ring_prod.is_some())? else {
                         blocked = Some((ci, tmp_cons, None, KeepReason::FwSettle));
-                        return Err(EAGAIN);
+                        continue 'cmds;
                     };
                     if !self.fw.is_healthy() {
                         return Err(EIO);
@@ -10184,8 +10449,14 @@ impl Queue {
                     }
                     break 'retry fence;
                 };
-                if let Some((_, ticket)) = g.mesh_ticket.take() {
-                    ticket.commit(&fence);
+                /* The admission place this command took, kept in its lane. */
+                let lane = self.lane(cmd);
+                if let Some(slot) = g.mesh_ticket.get_mut(lane) {
+                    if slot.as_ref().is_some_and(|(end, _)| *end == cmd.end_cons) {
+                        if let Some((_, ticket)) = slot.take() {
+                            ticket.commit(&fence);
+                        }
+                    }
                 }
 
                 last_fence = Some(fence);
@@ -10193,7 +10464,7 @@ impl Queue {
                     h.next += 1;
                     continue;
                 }
-                kick_published += 1;
+                kick_index += 1;
                 /* Advance consumer offset per committed packet so a later packet failure never replays earlier ones. */
                 g.cons_bytes = cmd.end_cons;
                 if !g.progress_vmap_ptr.is_null() {
@@ -10206,6 +10477,15 @@ impl Queue {
                         );
                     }
                 }
+            }
+
+            /* The batch's last command was kept: as at the top of the loop. */
+            if let Some(b) = blocked.take() {
+                if head.is_some() {
+                    blocked = Some(b);
+                    return Err(EAGAIN);
+                }
+                self.plan_blocked(&mut plan, &mut g, &cmds, b, &mut kick_index)?;
             }
 
             /* Advance past the NOP packets the batch ended with. */
@@ -10231,10 +10511,34 @@ impl Queue {
          * or a KICK that published no command, whose outputs still come after its in-fences. */
         let mut kept: Option<Result<Fence>> = None;
         let mut requeued: Option<Next> = None;
+        /* A KICK that kept commands and then met a wait it would retry keeps the rest too: its
+         * kept commands are past the ring's consumer already, and a KICK never waits. */
+        let res = match res {
+            Err(e)
+                if head.is_none()
+                    && !plan.is_empty()
+                    && [EAGAIN, EINTR, ERESTARTSYS, ETIMEDOUT].contains(&e) =>
+            {
+                plan.held = [true; LANES];
+                let cons = g.cons_bytes;
+                self.plan_ring(
+                    &mut plan,
+                    &mut g,
+                    (cons, prod_bytes),
+                    (KeepReason::Room, &mut kick_index),
+                    ring_slice,
+                    ring_mask,
+                    &render_limits,
+                    compute_resources.as_ref(),
+                    &mut pkt_buf,
+                )
+            }
+            other => other,
+        };
         /* A KICK that published all it brought, the common case, passes this one test. */
-        let deferring = blocked.is_some() || head.is_some() || fw_waits.adopted;
+        let deferring = blocked.is_some() || head.is_some() || fw_waits.adopted || !plan.is_empty();
         if deferring {
-            if let Some((ci, cons, blocker, reason)) = blocked.take() {
+            if let Some((_, _, blocker, reason)) = blocked.take() {
                 if let Some(mut h) = head.take() {
                     /* `h.next` is that command. Without its blocker's fence it is tried again. */
                     if blocker.is_some() {
@@ -10246,48 +10550,32 @@ impl Queue {
                     });
                     h.gate = blocker;
                     Self::requeue(&mut g, h);
-                } else {
-                    /* The firmware waits it adopted are taken again at its publication. */
-                    let mut inputs = KVec::new();
-                    kept = Some(fw_waits.drain_into(&mut inputs).and_then(|()| {
-                        self.keep(
-                            &mut g,
-                            &cmds[ci..],
-                            cons,
-                            prod_bytes,
-                            KVec::new(),
-                            inputs,
-                            blocker,
-                            (reason, kick_published),
-                            ring_slice,
-                            ring_mask,
-                            &render_limits,
-                            compute_resources.as_ref(),
-                            &mut pkt_buf,
-                            out,
-                        )
-                    }));
                 }
+            } else if head.is_none() && res.is_ok() && !plan.is_empty() {
+                /* What the KICK kept, in its lanes; the firmware waits it adopted are taken again
+                 * at their publication. */
+                kept = Some(self.keep_parts(&mut g, plan, KVec::new(), KVec::new(), fw_waits, out));
             } else if head.is_none() && res.is_ok() && fw_waits.untaken() {
-                let mut waits = KVec::new();
-                kept = Some(fw_waits.drain_into(&mut waits).and_then(|()| {
-                    self.keep(
-                        &mut g,
-                        &[],
-                        prod_bytes,
-                        prod_bytes,
-                        waits,
-                        KVec::new(),
-                        None,
-                        (KeepReason::Waits, kick_published),
-                        ring_slice,
-                        ring_mask,
-                        &render_limits,
-                        compute_resources.as_ref(),
-                        &mut pkt_buf,
-                        out,
-                    )
-                }));
+                /* A KICK that published no command: its outputs still come after its
+                 * in-fences. */
+                let mut plan = KeepPlan::new([true; LANES]);
+                kept = Some(
+                    plan.parts
+                        .push(
+                            PlannedPart {
+                                lane: LANE_RENDER,
+                                cmds: KVec::new(),
+                                gate: None,
+                                after: None,
+                                why: (KeepReason::Waits, kick_index),
+                            },
+                            GFP_KERNEL,
+                        )
+                        .map_err(Error::from)
+                        .and_then(|()| {
+                            self.keep_parts(&mut g, plan, KVec::new(), KVec::new(), fw_waits, out)
+                        }),
+                );
             }
         }
         cmds.clear();
@@ -10297,7 +10585,7 @@ impl Queue {
          * failure it is not submitted again, and its job ends. */
         if let Err(e) = res.as_ref() {
             if ![EAGAIN, EINTR, ERESTARTSYS, ETIMEDOUT].contains(e) {
-                g.mesh_ticket = None;
+                g.mesh_ticket = [None, None];
             }
         }
         let last_was_compute = g.last_was_compute;
@@ -10314,6 +10602,7 @@ impl Queue {
                         return Ok(Next::Retry);
                     }
                 }
+                g.part_ended(&h);
                 drop(g);
                 if last_fence.is_some() {
                     self.fw.arm_progress_watchdog();
@@ -10454,28 +10743,42 @@ impl Queue {
         );
     }
 
+    /// The lane `cmd` is kept in (`LANES`): its engine's on SKSM, the one lane on Classic.
+    fn lane(&self, cmd: &DecodedCmd) -> usize {
+        if !self.spec.is_classic()
+            && cmd.pkt_type == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16
+        {
+            LANE_COMPUTE
+        } else {
+            LANE_RENDER
+        }
+    }
+
+    /// Whether `cmd` has a barrier on the queue's work of the other engine (a compute's
+    /// `prior_render`, a render stage's prior compute), which orders it across lanes on SKSM.
+    fn crosses(&self, cmd: &DecodedCmd) -> bool {
+        let other = if self.lane(cmd) == LANE_COMPUTE { 1 } else { 2 };
+        !self.spec.is_classic() && ring::barrier_bits(cmd) & other != 0
+    }
+
+    /// Plan the ring's commands in `span` (from, to) as kept (`KeepPlan`), each lane in its
+    /// order and a command with a barrier on the other lane's kept work after it, for `why`
+    /// (the reason, and the KICK index counting them); the ring is consumed through `to`.
     #[allow(clippy::too_many_arguments)]
-    fn keep(
+    fn plan_ring(
         &self,
+        plan: &mut KeepPlan,
         g: &mut QueueInner,
-        first: &[DecodedCmd],
-        mut cons: u32,
-        prod: u32,
-        waits: KVec<Fence>,
-        inputs: KVec<Fence>,
-        gate: Option<Fence>,
-        why: (KeepReason, usize),
+        span: (u32, u32),
+        why: (KeepReason, &mut usize),
         ring_slice: &[u8],
         ring_mask: u32,
         render_limits: &ring::RenderLimits,
         compute_resources: Option<&ring::PlanResources<'_>>,
         pkt_buf: &mut [u8],
-        out: &mut OutFenceLease<'_>,
-    ) -> Result<Fence> {
-        let mut cmds = KVec::with_capacity(first.len(), GFP_KERNEL)?;
-        for cmd in first {
-            cmds.push(cmd.clone(), GFP_KERNEL)?;
-        }
+    ) -> Result {
+        let (mut cons, prod) = span;
+        let (reason, index) = why;
         while let Some((cmd, is_nop)) = ring::read_next(
             ring_slice,
             ring_mask,
@@ -10486,17 +10789,65 @@ impl Queue {
             compute_resources,
         )? {
             self.plan_fits(&cmd)?;
-            if !is_nop {
-                cmds.push(cmd, GFP_KERNEL)?;
+            if is_nop {
+                continue;
             }
+            let lane = self.lane(&cmd);
+            let o = LANES - 1 - lane;
+            let after = if self.crosses(&cmd) && plan.held.get(o).copied().unwrap_or(false) {
+                plan.after_other(lane, g.newest_seq(o))
+            } else {
+                None
+            };
+            let r = if after.is_some() {
+                KeepReason::Barrier
+            } else {
+                reason
+            };
+            plan.keep(lane, &cmd, None, (r, *index), after)?;
+            *index += 1;
         }
-        let awaited = gate.as_ref().or(waits.last()).or(inputs.last());
-        self.trace_keep(cmds.first(), why, awaited);
+        g.advance_cons(prod);
+        Ok(())
+    }
+
+    /// A KICK's command `b.0` of `cmds`, kept for `b.3` behind `b.2` (`blocked`): planned in its
+    /// lane, which holds the KICK's later commands of it from now on, and consumed.
+    fn plan_blocked(
+        &self,
+        plan: &mut KeepPlan,
+        g: &mut QueueInner,
+        cmds: &[DecodedCmd],
+        b: (usize, u32, Option<Fence>, KeepReason),
+        index: &mut usize,
+    ) -> Result {
+        let (ci, _, gate, reason) = b;
+        let cmd = cmds.get(ci).ok_or(EINVAL)?;
+        plan.keep(self.lane(cmd), cmd, gate, (reason, *index), None)?;
+        g.advance_cons(cmd.end_cons);
+        *index += 1;
+        Ok(())
+    }
+
+    /// Keep the parts of `plan` in their lanes' backlogs, each behind `waits` and `inputs` (and
+    /// the firmware waits the KICK adopted, as inputs), with one output fence for the KICK that
+    /// resolves once every part has ended (`KickParts`). The worker is told of a lane that had
+    /// nothing kept.
+    fn keep_parts(
+        &self,
+        g: &mut QueueInner,
+        plan: KeepPlan,
+        waits: KVec<Fence>,
+        mut inputs: KVec<Fence>,
+        fw_waits: &mut FwWaits,
+        out: &mut OutFenceLease<'_>,
+    ) -> Result<Fence> {
+        fw_waits.drain_into(&mut inputs)?;
+        let compute = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
+        let all = || plan.parts.iter().flat_map(|p| p.cmds.iter());
         /* The worker builds the render graph of a queue without one; its claim counts against
          * the caller, so the KICK takes it now (`sksm_render_claim_at_kick`). */
-        let renders = cmds
-            .iter()
-            .any(|c| c.pkt_type != uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16);
+        let renders = all().any(|c| c.pkt_type != compute);
         if renders
             && sksm_render_claim_at_kick(
                 self.spec.is_classic(),
@@ -10512,9 +10863,7 @@ impl Queue {
             self.vm.claim_classic_render_at_kick()?;
         }
         /* A sibling channel the worker may bind (M5): its QID claim, if the share has room. */
-        let computes = cmds
-            .iter()
-            .any(|c| c.pkt_type == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16);
+        let computes = all().any(|c| c.pkt_type == compute);
         if !self.spec.is_classic()
             && sibling_claim_at_kick(
                 computes,
@@ -10536,35 +10885,95 @@ impl Queue {
         ) {
             g.render_sibling_quota = self.quota.claim(QuotaKind::SksmRenderGraph).ok();
         }
-        g.backlog.reserve()?;
+        let mut per_lane = [0usize; LANES];
+        for p in plan.parts.iter() {
+            if let Some(n) = per_lane.get_mut(p.lane) {
+                *n += 1;
+            }
+        }
+        for (b, n) in g.backlog.iter_mut().zip(per_lane) {
+            if n > 0 {
+                b.reserve_for(n)?;
+            }
+        }
+        let n = plan.parts.len();
+        let shared = if n > 1 {
+            Some(Arc::new(
+                KickParts {
+                    left: core::sync::atomic::AtomicU32::new(n as u32),
+                    error: core::sync::atomic::AtomicI32::new(0),
+                },
+                GFP_KERNEL,
+            )?)
+        } else {
+            None
+        };
+        /* Every part but the last waits for copies of the inputs. */
+        let mut copies = KVec::with_capacity(n.saturating_sub(1), GFP_KERNEL)?;
+        for _ in 1..n {
+            let mut w = KVec::with_capacity(waits.len(), GFP_KERNEL)?;
+            let mut i = KVec::with_capacity(inputs.len(), GFP_KERNEL)?;
+            for f in waits.iter() {
+                w.push(f.clone(), GFP_KERNEL)?;
+            }
+            for f in inputs.iter() {
+                i.push(f.clone(), GFP_KERNEL)?;
+            }
+            copies.push((w, i), GFP_KERNEL)?;
+        }
+        let mut seqs = KVec::with_capacity(n, GFP_KERNEL)?;
         let fence = out.fence.take().ok_or(ENOMEM)?.defer();
         /* Another queue's kick of the VM that waits for this one does so in firmware once it is
          * published (`publication_waits`). */
         if self.spec.firmware_cross_waits() {
             shim::out_keep(&fence, self.vm.id);
         }
-        let was_idle = g.backlog.is_empty();
-        let kept = Deferred {
-            waits,
-            inputs,
-            gate,
-            failed: false,
-            cmds,
-            next: 0,
-            out: Some(fence.clone()),
-            replay: KVec::new(),
-            parked_at: 0,
-        };
-        if g.backlog.push_back(kept).is_err() {
-            return Err(ENOMEM);
+        let was_idle: [bool; LANES] =
+            core::array::from_fn(|l| g.backlog.get(l).is_none_or(Fifo::is_empty));
+        let mut last = Some((waits, inputs));
+        let mut copies = copies.into_iter();
+        for p in plan.parts {
+            let (w, i) = copies.next().or_else(|| last.take()).ok_or(EINVAL)?;
+            let seq = g.lane_seq.get(p.lane).copied().ok_or(EINVAL)?;
+            if let Some(s) = g.lane_seq.get_mut(p.lane) {
+                *s += 1;
+            }
+            let after = p.after.and_then(|a| match a {
+                After::Part(j) => seqs.get(j).copied(),
+                After::Seq(s) => Some((LANES - 1 - p.lane, s)),
+            });
+            seqs.push((p.lane, seq), GFP_KERNEL)?;
+            self.trace_keep(
+                p.cmds.first(),
+                p.why,
+                p.gate.as_ref().or(w.last()).or(i.last()),
+            );
+            let d = Deferred {
+                waits: w,
+                inputs: i,
+                gate: p.gate,
+                failed: false,
+                cmds: p.cmds,
+                next: 0,
+                out: Some(fence.clone()),
+                replay: KVec::new(),
+                parked_at: 0,
+                lane: p.lane,
+                seq,
+                after,
+                parts: shared.clone(),
+            };
+            /* Its room was made above. */
+            let backlog = g.backlog.get_mut(p.lane).ok_or(EINVAL)?;
+            if backlog.push_back(d).is_err() {
+                return Err(ENOMEM);
+            }
         }
-        g.cons_bytes = prod;
-        if !g.progress_vmap_ptr.is_null() {
-            core::sync::atomic::fence(Ordering::Release);
-            // SAFETY: `progress_vmap_ptr` is pinned for the lifetime of `Queue`.
-            unsafe { core::ptr::write_volatile(&raw mut (*g.progress_vmap_ptr).ring_cons, prod) };
-        }
-        if was_idle {
+        if was_idle
+            .iter()
+            .zip(per_lane)
+            .any(|(idle, n)| *idle && n > 0)
+        {
             if let Some(w) = g.worker.as_ref() {
                 w.kick();
             }
@@ -10572,8 +10981,8 @@ impl Queue {
         Ok(fence)
     }
 
-    /// The outputs of a KICK kept in the backlog (`keep`): the fence that resolves once it has
-    /// published, or, when it could not be kept, the failure.
+    /// The outputs of a KICK kept in the backlog (`keep_parts`): the fence that resolves once
+    /// it has published, or, when it could not be kept, the failure.
     #[allow(clippy::too_many_arguments)]
     fn kept_outputs(
         &self,
@@ -10611,7 +11020,10 @@ impl Queue {
     /// Put the backlog's oldest kick back in front, taken from it this pass: into the slot its take
     /// left (`Fifo::put_back`), so it is never lost, however long the backlog was.
     fn requeue(g: &mut QueueInner, h: Deferred) {
-        g.backlog.put_back(h);
+        let lane = h.lane.min(LANES - 1);
+        if let Some(b) = g.backlog.get_mut(lane) {
+            b.put_back(h);
+        }
     }
 
     /// End kept kick `d`: its outputs resolve once the queue's work published before has
@@ -10648,6 +11060,21 @@ impl Queue {
         let Some(out) = d.out else {
             return;
         };
+        /* A KICK kept in more than one lane resolves with its last part to end, with the first
+         * error a part ended with. */
+        let mut error = error;
+        if let Some(p) = d.parts.as_ref() {
+            if let Some(e) = error {
+                let _ =
+                    p.error
+                        .compare_exchange(0, e.to_errno(), Ordering::AcqRel, Ordering::Acquire);
+            }
+            if p.left.fetch_sub(1, Ordering::AcqRel) > 1 {
+                return;
+            }
+            let e = p.error.load(Ordering::Acquire);
+            error = (e != 0).then(|| Error::from_errno(e));
+        }
         /* Every compute channel's and render pair's newest command, as a KICK's. */
         let mut leaves = [core::ptr::null_mut(); OUT_LEAVES];
         for (leaf, f) in leaves
@@ -10741,6 +11168,11 @@ impl Queue {
     /// retirement (`StampEntry::producer`, stock `check_firmware_producers`). Replaying or
     /// failing needs two looks `ABANDON_GRACE_NS` apart.
     fn settle_engine(&self, engine: usize) -> Option<Next> {
+        let lane = if engine == RETAINED_COMPUTE {
+            LANE_COMPUTE
+        } else {
+            LANE_RENDER
+        };
         let slot = if engine == RETAINED_COMPUTE {
             &*self.stamp_slot
         } else {
@@ -10821,7 +11253,7 @@ impl Queue {
             && cmds.reserve(members.len(), GFP_KERNEL).is_ok()
             && replay.reserve(members.len(), GFP_KERNEL).is_ok()
             && parked.reserve(fence::STAMP_RING_SIZE, GFP_KERNEL).is_ok()
-            && g.backlog.reserve().is_ok();
+            && g.backlog.get_mut(lane).is_some_and(|b| b.reserve().is_ok());
         let what = if engine == RETAINED_COMPUTE {
             "compute"
         } else {
@@ -10874,6 +11306,8 @@ impl Queue {
             }
         }
         let n = cmds.len();
+        /* Ahead of its lane's kept parts, it ends as the lane's last part to end did. */
+        let seq = g.lane_done.get(lane).copied().unwrap_or(0);
         let d = Deferred {
             waits: KVec::new(),
             inputs: KVec::new(),
@@ -10884,8 +11318,16 @@ impl Queue {
             out: None,
             replay,
             parked_at: now,
+            lane,
+            seq,
+            after: None,
+            parts: None,
         };
-        if let Err(d) = g.backlog.push_front(d) {
+        let pushed = match g.backlog.get_mut(lane) {
+            Some(b) => b.push_front(d),
+            None => Err(d),
+        };
+        if let Err(d) = pushed {
             self.finish_deferred_in(&g, d, Some(ENODATA));
         }
         drop(g);
@@ -10903,9 +11345,11 @@ impl Queue {
 
     /// Cancel every kept kick with `error`, oldest first.
     fn cancel_backlog(&self, error: Error) {
-        let kept = self.inner.lock().backlog.take_all();
+        let mut g = self.inner.lock();
+        let [render, compute] = &mut g.backlog;
+        let kept = Iterator::chain(render.take_all(), compute.take_all());
         for d in kept {
-            self.finish_deferred(d, Some(error));
+            self.finish_deferred_in(&g, d, Some(error));
         }
     }
 
@@ -10927,7 +11371,7 @@ impl Queue {
             match self.publish_backlog() {
                 Next::Idle => return,
                 _ if left_ms == 0 => break,
-                Next::Wait(f) => {
+                Next::Wait(f) | Next::Wait2(f, _) => {
                     if shim::fence_wait(f.raw(), left_ms as u32).is_err() {
                         break;
                     }
@@ -11247,8 +11691,8 @@ impl Queue {
                 let g = self.inner.lock();
                 let rest = || {
                     g.backlog
-                        .first()
-                        .into_iter()
+                        .iter()
+                        .filter_map(Fifo::first)
                         .flat_map(|d| d.cmds.iter().skip(d.next))
                 };
                 (
@@ -11281,8 +11725,8 @@ impl Queue {
                     let compute = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
                     let rest = || {
                         g.backlog
-                            .first()
-                            .into_iter()
+                            .iter()
+                            .filter_map(Fifo::first)
                             .flat_map(|d| d.cmds.iter().skip(d.next))
                     };
                     let computes = rest().any(|c| c.pkt_type == compute);
@@ -11977,7 +12421,7 @@ impl Queue {
             if !g.closed.close(true) {
                 return None;
             }
-            g.mesh_ticket = None;
+            g.mesh_ticket = [None, None];
             g.take_held()
         };
         self.cancel_backlog(EIO);

@@ -134,7 +134,7 @@ struct dma_fence *aurora_shim_out_published(struct dma_fence *fence, u32 vm);
 void *aurora_shim_backlog_alloc(void (*fn)(void *), void *ctx);
 void aurora_shim_backlog_kick(void *backlog);
 int aurora_shim_backlog_selftest(int *cpus, int *policy, int *prio, int *online);
-bool aurora_shim_backlog_arm(void *backlog, struct dma_fence *fence);
+bool aurora_shim_backlog_arm(void *backlog, u32 slot, struct dma_fence *fence);
 void aurora_shim_backlog_stop(void *backlog);
 void aurora_shim_backlog_free(void *backlog);
 void *aurora_shim_progress_alloc(void);
@@ -1483,16 +1483,23 @@ struct dma_fence *aurora_shim_out_arm(void *prealloc,
  * On a high-priority workqueue a nice -20 kworker woke on the submitting CPU
  * and preempted the submitter while it built a queue's graph.
  */
+/* A fence the backlog's function runs after (aurora_shim_backlog_arm). */
+struct aurora_backlog_wait {
+	struct dma_fence_cb cb;
+	/* The fence the callback was added to, with a reference; NULL for none. */
+	struct dma_fence *fence;
+	atomic_t fired;
+	struct aurora_backlog *b;
+};
+
 struct aurora_backlog {
 	struct kthread_work work;
 	/* The worker; NULL once stopping. */
 	struct kthread_worker *worker;
 	spinlock_t lock;
 	bool stopping;
-	struct dma_fence_cb cb;
-	/* The fence the callback was added to, with a reference; NULL for none. */
-	struct dma_fence *fence;
-	atomic_t fired;
+	/* One per lane of the queue's backlog, each waiting for its oldest kept part. */
+	struct aurora_backlog_wait wait[2];
 	void (*fn)(void *);
 	void *ctx;
 };
@@ -1517,10 +1524,10 @@ static void aurora_backlog_queue(struct aurora_backlog *b)
 
 static void aurora_backlog_cb(struct dma_fence *fence, struct dma_fence_cb *cb)
 {
-	struct aurora_backlog *b = container_of(cb, struct aurora_backlog, cb);
+	struct aurora_backlog_wait *w = container_of(cb, struct aurora_backlog_wait, cb);
 
-	atomic_set_release(&b->fired, 1);
-	aurora_backlog_queue(b);
+	atomic_set_release(&w->fired, 1);
+	aurora_backlog_queue(w->b);
 }
 
 void *aurora_shim_backlog_alloc(void (*fn)(void *), void *ctx)
@@ -1530,6 +1537,8 @@ void *aurora_shim_backlog_alloc(void (*fn)(void *), void *ctx)
 	if (!b)
 		return NULL;
 	spin_lock_init(&b->lock);
+	b->wait[0].b = b;
+	b->wait[1].b = b;
 	kthread_init_work(&b->work, aurora_backlog_work);
 	b->fn = fn;
 	b->ctx = ctx;
@@ -1550,30 +1559,32 @@ void aurora_shim_backlog_kick(void *backlog)
 }
 
 /*
- * Run @backlog's function once @fence has signalled: true when that is armed,
- * false when @fence has signalled already. A callback still armed on another
- * fence is removed first; one that runs meanwhile runs the function anyway.
- * Calls are serialized by the caller.
+ * Run @backlog's function once @fence has signalled, through wait @slot (0 or
+ * 1, one per backlog lane): true when that is armed, false when @fence has
+ * signalled already. A callback of the slot still armed on another fence is
+ * removed first; one that runs meanwhile runs the function anyway. Calls are
+ * serialized by the caller.
  */
-bool aurora_shim_backlog_arm(void *backlog, struct dma_fence *fence)
+bool aurora_shim_backlog_arm(void *backlog, u32 slot, struct dma_fence *fence)
 {
 	struct aurora_backlog *b = backlog;
+	struct aurora_backlog_wait *w = &b->wait[slot & 1];
 
-	if (b->fence) {
-		if (!atomic_read_acquire(&b->fired)) {
-			if (b->fence == fence)
+	if (w->fence) {
+		if (!atomic_read_acquire(&w->fired)) {
+			if (w->fence == fence)
 				return true;
-			if (!dma_fence_remove_callback(b->fence, &b->cb))
+			if (!dma_fence_remove_callback(w->fence, &w->cb))
 				return true;
 		}
-		dma_fence_put(b->fence);
-		b->fence = NULL;
+		dma_fence_put(w->fence);
+		w->fence = NULL;
 	}
-	atomic_set(&b->fired, 0);
-	b->fence = dma_fence_get(fence);
-	if (dma_fence_add_callback(fence, &b->cb, aurora_backlog_cb)) {
-		dma_fence_put(b->fence);
-		b->fence = NULL;
+	atomic_set(&w->fired, 0);
+	w->fence = dma_fence_get(fence);
+	if (dma_fence_add_callback(fence, &w->cb, aurora_backlog_cb)) {
+		dma_fence_put(w->fence);
+		w->fence = NULL;
 		return false;
 	}
 	return true;
@@ -1591,16 +1602,21 @@ void aurora_shim_backlog_stop(void *backlog)
 	struct aurora_backlog *b = backlog;
 	struct kthread_worker *worker;
 	unsigned long flags;
+	unsigned int i;
 
 	spin_lock_irqsave(&b->lock, flags);
 	b->stopping = true;
 	worker = b->worker;
 	b->worker = NULL;
 	spin_unlock_irqrestore(&b->lock, flags);
-	if (b->fence) {
-		dma_fence_remove_callback(b->fence, &b->cb);
-		dma_fence_put(b->fence);
-		b->fence = NULL;
+	for (i = 0; i < ARRAY_SIZE(b->wait); i++) {
+		struct aurora_backlog_wait *w = &b->wait[i];
+
+		if (w->fence) {
+			dma_fence_remove_callback(w->fence, &w->cb);
+			dma_fence_put(w->fence);
+			w->fence = NULL;
+		}
 	}
 	if (worker) {
 		kthread_cancel_work_sync(&b->work);

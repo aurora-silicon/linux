@@ -176,7 +176,11 @@ extern "C" {
         online: *mut c_int,
     ) -> c_int;
     fn aurora_shim_backlog_kick(backlog: *mut c_void);
-    fn aurora_shim_backlog_arm(backlog: *mut c_void, fence: *mut bindings::dma_fence) -> bool;
+    fn aurora_shim_backlog_arm(
+        backlog: *mut c_void,
+        slot: u32,
+        fence: *mut bindings::dma_fence,
+    ) -> bool;
     fn aurora_shim_backlog_stop(backlog: *mut c_void);
     fn aurora_shim_backlog_free(backlog: *mut c_void);
     fn aurora_shim_progress_alloc() -> *mut c_void;
@@ -1197,12 +1201,16 @@ impl Backlog {
         self.0.as_ptr()
     }
 
-    /// Run the function once `fence` has signalled: false when it has already. Callers
-    /// serialize this.
-    pub(crate) fn arm(&self, fence: &kernel::dma_fence::Fence) -> bool {
+    /// Run the function once `fence` has signalled, through wait `slot` (0 or 1, one per lane
+    /// of the queue's backlog): false when it has already. Callers serialize this.
+    pub(crate) fn arm(&self, slot: u32, fence: &kernel::dma_fence::Fence) -> bool {
         // SAFETY: a live backlog object; `fence` holds a reference.
         unsafe {
-            aurora_shim_backlog_arm(self.0.as_ptr(), kernel::dma_fence::RawDmaFence::raw(fence))
+            aurora_shim_backlog_arm(
+                self.0.as_ptr(),
+                slot,
+                kernel::dma_fence::RawDmaFence::raw(fence),
+            )
         }
     }
 }
