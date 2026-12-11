@@ -1228,6 +1228,9 @@ pub(crate) const EXT_RENDER_TIERS: [(usize, usize); 4] = [
     (18, 32),
     (32, super::hw::sizes::RENDER_SLOTS),
 ];
+/// How many of [`EXT_RENDER_TIERS`] an idle VM keeps: without them, the frames it renders while a
+/// worker backs the rest again ([`Cache::grow_ext`]) barely overlap.
+const IDLE_RENDER_TIERS: usize = 1;
 const _: () = assert!(EXT_RENDER_TIERS[0].0 == BASE_RENDER_SLOTS);
 const _: () = assert!(EXT_RENDER_TIERS[0].1 == EXT_RENDER_TIERS[1].0);
 const _: () = assert!(EXT_RENDER_TIERS[1].1 == EXT_RENDER_TIERS[2].0);
@@ -2434,7 +2437,9 @@ impl Cache {
             return None;
         }
         let arena = ready.render.clone()?;
-        let has_ext = ready.render_ext.iter().any(Option::is_some)
+        let has_ext = ready.render_ext[IDLE_RENDER_TIERS..]
+            .iter()
+            .any(Option::is_some)
             || ready.pb_heap_ext.iter().any(Option::is_some);
         if !has_ext && !ready.grow.running() && !arena.uma_can_shrink() {
             return None;
@@ -2467,7 +2472,8 @@ impl Cache {
         None
     }
 
-    /// Stops this idle VM's next renders from using its demand-grown pass slot tiers and PB heap,
+    /// Stops this idle VM's next renders from using its demand-grown pass slot tiers (beyond the
+    /// first [`IDLE_RENDER_TIERS`]) and PB heap,
     /// and releases what the hardware is done with: pass slot tiers, highest first, once another
     /// render displaced each of their slots, and the PB heap beyond `base_blocks` once
     /// [`super::pools::Pools::release_idle_heap`] allows. What the VM needs again
@@ -2487,7 +2493,7 @@ impl Cache {
         let backed = ready.render_ext.each_ref().map(Option::is_some);
         let Some((keep_tiers, heap_free)) = shared.with_unharmed_firmware(|fw| {
             let mut keep = EXT_RENDER_TIERS.len();
-            while keep != 0 {
+            while keep > IDLE_RENDER_TIERS {
                 let (start, end) = EXT_RENDER_TIERS[keep - 1];
                 if backed[keep - 1] && !fw.slots.release_idle_passes(vm.id, start..end) {
                     break;
@@ -2499,7 +2505,7 @@ impl Cache {
         }) else {
             return;
         };
-        ready.render_tiers = 0;
+        ready.render_tiers = ready.render_tiers.min(IDLE_RENDER_TIERS);
         ready.heap_tiers = 0;
         ready.single_vm_render_slots = 0;
         ready.has_multipass_demand = false;
