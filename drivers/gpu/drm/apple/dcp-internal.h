@@ -2118,6 +2118,8 @@ void dcp_swap_watchdog(struct work_struct *work);
 void disconnected_hpd_event(struct apple_connector *con);
 void iomfb_scanout_put_h17p(struct apple_dcp *dcp, struct iomfb_scanout_h17p *scanout);
 bool dcp_hdmi_pq_from_sdr(struct apple_dcp *dcp, bool mode_lost);
+bool dcp_vrr_reselect_due(struct apple_dcp *dcp, const struct drm_crtc_state *old,
+			  const struct drm_crtc_state *new);
 void iomfb_opaque_x_complete(struct apple_dcp *dcp, void *out, void *cookie);
 int iomfb_opaque_x_state(struct apple_dcp *dcp);
 int iomfb_enqueue_opaque_x(struct apple_dcp *dcp);
@@ -2194,6 +2196,18 @@ static inline bool dcp_fw_vrr_live(const struct apple_dcp *dcp)
 static inline bool dcp_vrr_live(struct apple_dcp *dcp)
 {
 	return dcp_fw_vrr_live(dcp) && dcp->main_display && dcp_has_panel(dcp);
+}
+
+/*
+ * A firmware 27 external output takes adaptive sync only with a mode set: a
+ * new minimum rate on its live mode has no effect.  Setting the same mode
+ * again applies it, so a VRR_ENABLED change does that ahead of its frame
+ * (dcp_vrr_reselect()) and does not ask userspace for a mode set.
+ */
+static inline bool dcp_vrr_reselects(struct apple_dcp *dcp)
+{
+	return dcp->fw_compat == DCP_FIRMWARE_V_27_0 && !dcp->main_display &&
+	       !dcp_has_panel(dcp);
 }
 
 /*

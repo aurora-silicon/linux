@@ -1632,6 +1632,58 @@ static void v27_hdmi_pq_from_sdr_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp_hdmi_pq_from_sdr(dcp, true));
 }
 
+/*
+ * VRR_ENABLED alone sets the mode of a 27.x external output again: not with
+ * a mode set of its own, without a display, or on a panel or older firmware.
+ */
+static void v27_vrr_reselect_test(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct apple_connector *con = kunit_kzalloc(test, sizeof(*con), GFP_KERNEL);
+	struct drm_crtc_state *old = kunit_kzalloc(test, sizeof(*old), GFP_KERNEL);
+	struct drm_crtc_state *new = kunit_kzalloc(test, sizeof(*new), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, con);
+	KUNIT_ASSERT_NOT_NULL(test, old);
+	KUNIT_ASSERT_NOT_NULL(test, new);
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_HDMIA;
+	dcp->connector = con;
+	con->connected = true;
+	dcp->mode_state.valid = true;
+	old->active = true;
+	new->active = true;
+
+	KUNIT_EXPECT_FALSE(test, dcp_vrr_reselect_due(dcp, old, new));
+	/* Fullscreen: on, and off again. */
+	new->vrr_enabled = true;
+	KUNIT_EXPECT_TRUE(test, dcp_vrr_reselect_due(dcp, old, new));
+	KUNIT_EXPECT_TRUE(test, dcp_vrr_reselect_due(dcp, new, old));
+	KUNIT_EXPECT_FALSE(test, dcp_vrr_reselect_due(dcp, NULL, new));
+
+	new->mode_changed = true;
+	KUNIT_EXPECT_FALSE(test, dcp_vrr_reselect_due(dcp, old, new));
+	new->mode_changed = false;
+	new->active = false;
+	KUNIT_EXPECT_FALSE(test, dcp_vrr_reselect_due(dcp, old, new));
+	new->active = true;
+	con->connected = false;
+	KUNIT_EXPECT_FALSE(test, dcp_vrr_reselect_due(dcp, old, new));
+	con->connected = true;
+	dcp->mode_state.valid = false;
+	KUNIT_EXPECT_FALSE(test, dcp_vrr_reselect_due(dcp, old, new));
+	dcp->mode_state.valid = true;
+
+	dcp->main_display = true;
+	KUNIT_EXPECT_FALSE(test, dcp_vrr_reselect_due(dcp, old, new));
+	dcp->main_display = false;
+	dcp->fw_compat = DCP_FIRMWARE_V_26_6_DESKTOP;
+	KUNIT_EXPECT_FALSE(test, dcp_vrr_reselect_due(dcp, old, new));
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	KUNIT_EXPECT_TRUE(test, dcp_vrr_reselect_due(dcp, old, new));
+}
+
 static void v27_external_backlight_apply_test(struct kunit *test)
 {
 	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
@@ -1748,6 +1800,7 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_idle_skips_scaled_geometry_test),
 	KUNIT_CASE(v27_idle_dirtyfb_commits_on_replay_capable_fb_test),
 	KUNIT_CASE(v27_hdmi_pq_from_sdr_test),
+	KUNIT_CASE(v27_vrr_reselect_test),
 	KUNIT_CASE(v27_external_backlight_apply_test),
 	KUNIT_CASE(v27_external_backlight_update_test),
 	{}

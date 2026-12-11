@@ -2775,9 +2775,11 @@ int dcp_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commit *commi
 	 * VRR_ENABLED the first time still needs one mode set there; firmware
 	 * 13.5 sets the mode of every enable.  Other template pipes change
 	 * adaptive sync inside iomfb_modeset() via a full mode set, except
-	 * firmware 27 panels which do not re-modeset on VRR.
+	 * firmware 27: its panels do not re-modeset on VRR, and its external
+	 * outputs set their mode again with the frame (dcp_vrr_reselect()).
 	 */
 	if (READ_ONCE(dcp->iomfb_template_pq) &&
+	    !dcp_vrr_reselects(dcp) &&
 	    !(dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
 	      (dcp->main_display || dcp_has_panel(dcp))) &&
 	    crtc_state->enable &&
