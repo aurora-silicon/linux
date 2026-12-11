@@ -1050,7 +1050,7 @@ static int btrfs_submit_split_verified_read(struct btrfs_bio *bbio,
 		split->sync_direct_read = bbio->sync_direct_read;
 		split->saved_iter = split->bio.bi_iter;
 		split->bio.bi_opf |= REQ_NOMERGE;
-		btrfs_bio_counter_inc_blocked(fs_info);
+		btrfs_bio_counter_inc_split(fs_info);
 		btrfs_submit_bio(&split->bio, NULL, smap, mirror_num);
 		smap->physical += part_bytes;
 		csum_off += slice_csum;
