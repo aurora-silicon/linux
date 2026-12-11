@@ -131,6 +131,21 @@ impl Firmware {
     }
 }
 
+/// Sets or withdraws the PMP's request for the GPU, where the device tree names one.
+pub(crate) fn request_pmp(dev: &kernel::device::Device, enable: bool) -> Result {
+    // SAFETY: `dev` is the live GPU device.
+    let ret = unsafe { asahi_g17_pmp_request(dev.as_raw().cast(), enable) };
+    if ret != 0 {
+        dev_warn!(
+            dev,
+            "PMP request for the GPU, {}: {}\n",
+            if enable { "on" } else { "off" },
+            ret
+        );
+    }
+    kernel::error::to_result(ret)
+}
+
 impl Shared {
     /// The PMP's request for the GPU, where the device tree names one. The PMP may use a device
     /// whose request is set, so it's only ever set with the domain on.
@@ -139,17 +154,7 @@ impl Shared {
     }
 
     fn set_pmp_request(&self, enable: bool) -> Result {
-        // SAFETY: `dev` is the live GPU device.
-        let ret = unsafe { asahi_g17_pmp_request(self.dev.as_raw().cast(), enable) };
-        if ret != 0 {
-            dev_warn!(
-                self.dev.as_ref(),
-                "PMP request for the GPU, {}: {}\n",
-                if enable { "on" } else { "off" },
-                ret
-            );
-        }
-        kernel::error::to_result(ret)
+        request_pmp(self.dev.as_ref(), enable)
     }
 
     fn lower_domain(&self) {

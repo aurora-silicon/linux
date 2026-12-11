@@ -677,6 +677,8 @@ impl Firmware {
                 RecoveryAction::Resume => {
                     let _ = self.drain_auxiliary_rings();
                     barrier();
+                    // The GPU's PMP request again before the firmware resumes, as before RUN.
+                    let _ = super::sleep::request_pmp(self.dev(), true);
                     self.firmware_w32(self.init.firmware_data().phase, 0)?;
                     barrier();
                     self.recovery.recoveries += 1;

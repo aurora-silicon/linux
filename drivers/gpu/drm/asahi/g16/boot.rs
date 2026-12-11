@@ -1180,6 +1180,9 @@ pub(crate) fn start(
         if session.regs.asc_control()? & regs::ASC_RUN != 0 {
             return Err(EBUSY);
         }
+        // As macOS: the GPU's PMP request (T6030 PTD request bit 4) before the firmware runs,
+        // held while it runs, where the device tree names one.
+        shared.pmp_request(true);
         shared.started.store(true, Ordering::Release);
         session.regs.set_asc_control(control | regs::ASC_RUN)?;
         regs::mb();
