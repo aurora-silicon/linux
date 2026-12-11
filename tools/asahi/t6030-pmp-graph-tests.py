@@ -35,11 +35,34 @@ def main():
     source = read_source(extract.REPORT)
     overlay = (ROOT / 'drivers/soc/apple/t6030-pmp.dtso').read_text()
     entries = []
+    gpu_requests = []
+    # The engines' own requests (ANE0, ISP, AVE, AVD, the scaler, JPEG): soc-device records 5, 6, 0xa-0xd.
+    engine_regs = {0x5, 0x6, 0xa, 0xb, 0xc, 0xd}
+    engine_requests = []
     for node in re.findall(r'report@[0-9a-f]+\s*\{(.*?)\n\s*\};', overlay, re.S):
         reg = int(re.search(r'reg = <(0x[0-9a-f]+|[0-9]+)>', node)[1], 0)
+        # The GPU's AGX request (reg 4) is made by the GPU driver through
+        # apple_pmp_report_entry_request(), never by the PMP start: keep it out
+        # of the startup graph, and require it to stay out of the seed.
+        if 'label = "pmp-agx";' in node:
+            gpu_requests.append(node)
+            assert reg == 4
+            assert not any(p in node for p in ('apple,always-on;', 'apple,no-ack;',
+                                               'apple,defer-startup-ack;', 'apple,irq-safe;'))
+            continue
+        # The engines request their soc-device through genpd while their drivers run them, never through
+        # the PMP start: keep them out of the startup graph as well, and require that none can seed a
+        # request or hold the start. Only ANE0's record has the ACK flag.
+        if reg in engine_regs:
+            engine_requests.append(reg)
+            assert not any(p in node for p in ('apple,always-on;', 'apple,defer-startup-ack;', 'apple,irq-safe;'))
+            assert ('apple,no-ack;' in node) == (reg != 0x5)
+            continue
         entries.append((reg, 'apple,always-on;' in node, 'apple,no-ack;' in node, 'apple,defer-startup-ack;' in node,
                         'apple,irq-safe;' in node))
     assert len(entries) == 4
+    assert len(gpu_requests) == 1
+    assert sorted(engine_requests) == sorted(engine_regs)
     entry_data = ',\n'.join('{%d, %d, %d, %d, %d}' % e for e in entries)
     names = ['static int apple_pmp_report_record(', 'static int apple_pmp_report_bit(', 'static int apple_pmp_start_check_layout(',
              'static int apple_pmp_start_describe(', 'static void apple_pmp_start_finish(',
@@ -54,6 +77,9 @@ def main():
              'static int apple_pmp_report_wait_t6030_14(', 'int apple_pmp_report_wait_supplier_ready(']
     if 'static bool apple_pmp_report_running(' in source:
         names.insert(0, 'static bool apple_pmp_report_running(')
+    # Deferred-request acknowledgement (T8112), where the source has it.
+    if 'static int apple_pmp_report_defer_ready(' in source:
+        names.insert(names.index('int apple_pmp_report_wait_ready('), 'static int apple_pmp_report_defer_ready(')
     if 'static int apple_pmp_report_wait_t6030_bound(' in source:
         names.insert(names.index('static struct device_node *apple_pmp_report_t6030_entry('), 'static int apple_pmp_report_wait_t6030_bound(')
     # System sleep (apple,release-for-sleep), where the source has it.
@@ -130,7 +156,7 @@ def main():
             ('no-managed-owner', '.starts_pmp = IS_ENABLED(CONFIG_APPLE_T6030_GPU_PMP_LINK)', '.starts_pmp = false'),
             ('no-managed-probe', 'ret = apple_pmp_start_init(rep);', 'ret = 0; (void)apple_pmp_start_init;'),
             ('no-child-seeding', 'apple_pmp_report_entry_set_state(&ent->genpd, true);', '0;'),
-            ('no-storage-policy', 'ent->no_ack = of_property_read_bool(node, "apple,no-ack");\n\t}', 'ent->no_ack = false;\n\t}'),
+            ('no-storage-policy', 'ent->no_ack = of_property_read_bool(node, "apple,no-ack");\n\t} else {', 'ent->no_ack = false;\n\t} else {'),
             ('external-startup-ack', '!of_property_read_bool(child, "apple,defer-startup-ack")', 'true'),
             ('ignore-seeded-state', 'status || request != st->seed', 'status'),
             ('ignore-halted-state', 'status || request != st->seed', 'request != st->seed'),

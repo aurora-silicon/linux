@@ -20,6 +20,22 @@ on:
       - 'drivers/gpu/drm/apple/**'
       - 'drivers/gpu/drm/asahi/**'
       - 'drivers/hid/spi-hid/**'
+      - 'drivers/hid/dockchannel-hid/**'
+      - 'drivers/hid/hid-apple*'
+      - 'drivers/hid/hid-magicmouse*'
+      - 'drivers/input/misc/macsmc-input*'
+      - 'drivers/input/touchscreen/apple_z2*'
+      - 'drivers/cpufreq/apple-soc-cpufreq*'
+      - 'drivers/edac/apple_soc_edac*'
+      - 'drivers/gpio/gpio-macsmc*'
+      - 'drivers/nfc/apple-stockholm*'
+      - 'drivers/perf/apple_m1_cpu_pmu*'
+      - 'drivers/phy/apple/**'
+      - 'drivers/reset/reset-apple-cio*'
+      - 'drivers/rtc/rtc-macsmc*'
+      - 'drivers/tty/serial/apple_dockchannel_uart*'
+      - 'drivers/video/backlight/apple_dwi_bl*'
+      - 'drivers/watchdog/apple_wdt*'
       - 'drivers/iommu/**'
       - 'drivers/media/platform/apple/**'
       - 'drivers/mfd/**'
@@ -58,6 +74,22 @@ on:
       - 'drivers/gpu/drm/apple/**'
       - 'drivers/gpu/drm/asahi/**'
       - 'drivers/hid/spi-hid/**'
+      - 'drivers/hid/dockchannel-hid/**'
+      - 'drivers/hid/hid-apple*'
+      - 'drivers/hid/hid-magicmouse*'
+      - 'drivers/input/misc/macsmc-input*'
+      - 'drivers/input/touchscreen/apple_z2*'
+      - 'drivers/cpufreq/apple-soc-cpufreq*'
+      - 'drivers/edac/apple_soc_edac*'
+      - 'drivers/gpio/gpio-macsmc*'
+      - 'drivers/nfc/apple-stockholm*'
+      - 'drivers/perf/apple_m1_cpu_pmu*'
+      - 'drivers/phy/apple/**'
+      - 'drivers/reset/reset-apple-cio*'
+      - 'drivers/rtc/rtc-macsmc*'
+      - 'drivers/tty/serial/apple_dockchannel_uart*'
+      - 'drivers/video/backlight/apple_dwi_bl*'
+      - 'drivers/watchdog/apple_wdt*'
       - 'drivers/iommu/**'
       - 'drivers/media/platform/apple/**'
       - 'drivers/mfd/**'
@@ -96,6 +128,22 @@ on:
       - 'drivers/gpu/drm/apple/**'
       - 'drivers/gpu/drm/asahi/**'
       - 'drivers/hid/spi-hid/**'
+      - 'drivers/hid/dockchannel-hid/**'
+      - 'drivers/hid/hid-apple*'
+      - 'drivers/hid/hid-magicmouse*'
+      - 'drivers/input/misc/macsmc-input*'
+      - 'drivers/input/touchscreen/apple_z2*'
+      - 'drivers/cpufreq/apple-soc-cpufreq*'
+      - 'drivers/edac/apple_soc_edac*'
+      - 'drivers/gpio/gpio-macsmc*'
+      - 'drivers/nfc/apple-stockholm*'
+      - 'drivers/perf/apple_m1_cpu_pmu*'
+      - 'drivers/phy/apple/**'
+      - 'drivers/reset/reset-apple-cio*'
+      - 'drivers/rtc/rtc-macsmc*'
+      - 'drivers/tty/serial/apple_dockchannel_uart*'
+      - 'drivers/video/backlight/apple_dwi_bl*'
+      - 'drivers/watchdog/apple_wdt*'
       - 'drivers/iommu/**'
       - 'drivers/media/platform/apple/**'
       - 'drivers/mfd/**'
@@ -148,7 +196,7 @@ env:
 jobs:
   apple-build:
     if: ${{ (github.event.action != 'labeled' || github.event.label.name == 'kunit-full') && ((github.event_name == 'pull_request_target' && vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]')) || (github.event_name == 'pull_request' && !(vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]'))) || (github.event_name != 'pull_request' && github.event_name != 'pull_request_target')) }}
-    runs-on: ${{ (vars.AURORA_SELF_HOSTED == 'on' && github.event_name == 'pull_request_target') && fromJSON('["self-hosted","aurora-buildbox","x64"]') || ((vars.AURORA_SELF_HOSTED == 'on' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')) && fromJSON('["self-hosted","aurora-buildbox-main","x64"]') || 'ubuntu-24.04') }}
+    runs-on: ${{ (vars.AURORA_SELF_HOSTED == 'on' && github.event_name == 'pull_request_target') && fromJSON('["self-hosted","aurora-buildbox","x64"]') || (((vars.AURORA_SELF_HOSTED == 'on' || vars.AURORA_SELF_HOSTED == 'main') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')) && fromJSON('["self-hosted","aurora-buildbox-main","x64"]') || 'ubuntu-24.04') }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -192,7 +240,9 @@ jobs:
                      NVME_APPLE=m APPLE_DART=y PCIE_APPLE=y USB4=m USB4_APPLE_SOC=m \
                      SPI_HID_APPLE_OF=m MFD_MACSMC=y MACSMC_POWER=m POWER_RESET_MACSMC=m \
                      APPLE_SEP=m APPLE_SIO=m MT7932_FULLMAC=m SND_SOC_APPLE_MACAUDIO=m \
-                     APPLE_PMGR_PWRSTATE=y KSM=y MM_SUBPAGE=y APPLE_CENTAURI_T6050_WIFI=y; do
+                     APPLE_PMGR_PWRSTATE=y KSM=y MM_SUBPAGE=y APPLE_CENTAURI_T6050_WIFI=y \
+                     HID_APPLE=m HID_MAGICMOUSE=m HID_APPLE_MTP_HAPTIC=m HID_APPLE_MTP_KIWI=m \
+                     HID_DOCKCHANNEL=m TOUCHSCREEN_APPLE_Z2=m INPUT_MACSMC_INPUT=m; do
             grep -qx "CONFIG_$opt" .config || { echo "::error::CONFIG_$opt is not set"; exit 1; }
           done
       - name: Compile the Apple drivers
@@ -204,6 +254,10 @@ jobs:
             drivers/gpu/drm/apple/ \
             drivers/gpu/drm/asahi/ \
             drivers/hid/spi-hid/ \
+            drivers/hid/dockchannel-hid/ \
+            drivers/hid/hid-apple.o drivers/hid/hid-apple-mtp-haptic.o \
+            drivers/hid/hid-apple-mtp-kiwi.o drivers/hid/hid-magicmouse.o \
+            drivers/input/misc/macsmc-input.o drivers/input/touchscreen/apple_z2.o \
             drivers/iommu/ \
             drivers/media/platform/apple/ \
             drivers/mfd/ \
@@ -223,7 +277,7 @@ jobs:
     # The merge train looks for this name: keep it.
     name: KUnit plan
     if: ${{ (github.event.action != 'labeled' || github.event.label.name == 'kunit-full') && ((github.event_name == 'pull_request_target' && vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]')) || (github.event_name == 'pull_request' && !(vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]'))) || (github.event_name != 'pull_request' && github.event_name != 'pull_request_target')) }}
-    runs-on: ${{ (vars.AURORA_SELF_HOSTED == 'on' && github.event_name == 'pull_request_target') && fromJSON('["self-hosted","aurora-buildbox","x64"]') || ((vars.AURORA_SELF_HOSTED == 'on' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')) && fromJSON('["self-hosted","aurora-buildbox-main","x64"]') || 'ubuntu-24.04') }}
+    runs-on: ${{ (vars.AURORA_SELF_HOSTED == 'on' && github.event_name == 'pull_request_target') && fromJSON('["self-hosted","aurora-buildbox","x64"]') || (((vars.AURORA_SELF_HOSTED == 'on' || vars.AURORA_SELF_HOSTED == 'main') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')) && fromJSON('["self-hosted","aurora-buildbox-main","x64"]') || 'ubuntu-24.04') }}
     timeout-minutes: 15
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
@@ -259,7 +313,7 @@ jobs:
     name: KUnit ${{ matrix.suite }}
     needs: plan
     if: ${{ needs.plan.outputs.count != '0' && (github.event.action != 'labeled' || github.event.label.name == 'kunit-full') && ((github.event_name == 'pull_request_target' && vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]')) || (github.event_name == 'pull_request' && !(vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]'))) || (github.event_name != 'pull_request' && github.event_name != 'pull_request_target')) }}
-    runs-on: ${{ (vars.AURORA_SELF_HOSTED == 'on' && github.event_name == 'pull_request_target') && fromJSON('["self-hosted","aurora-buildbox","x64"]') || ((vars.AURORA_SELF_HOSTED == 'on' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')) && fromJSON('["self-hosted","aurora-buildbox-main","x64"]') || 'ubuntu-24.04') }}
+    runs-on: ${{ (vars.AURORA_SELF_HOSTED == 'on' && github.event_name == 'pull_request_target') && fromJSON('["self-hosted","aurora-buildbox","x64"]') || (((vars.AURORA_SELF_HOSTED == 'on' || vars.AURORA_SELF_HOSTED == 'main') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')) && fromJSON('["self-hosted","aurora-buildbox-main","x64"]') || 'ubuntu-24.04') }}
     timeout-minutes: 90
     strategy:
       fail-fast: false

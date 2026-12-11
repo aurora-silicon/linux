@@ -666,6 +666,7 @@
 			mboxes = <&dcp_mbox>;
 			mbox-names = "mbox";
 			iommus = <&dcp_dart 0 0x0 0x0 0x0 0xfc000000>;
+			apple,hdcp-channels = <4>;
 
 			reg-names = "coproc", "disp-0", "disp-1", "disp-2",
 				"disp-3", "disp-4";
@@ -1092,8 +1093,9 @@
 		pmgr_misc: power-management@23b058000 {
 			compatible = "apple,t8103-pmgr-misc";
 			reg = <0x2 0x3b058000 0x0 0x400>,
-			      <0x2 0x3b05c000 0x0 0x400>;
-			reg-names = "fabric-ps", "dcs-ps";
+			      <0x2 0x3b05c000 0x0 0x400>,
+			      <0x2 0x3b060000 0x0 0x400>;
+			reg-names = "fabric-ps", "dcs-ps", "disp-ps";
 		};
 
 		aic: interrupt-controller@23b100000 {
@@ -1368,6 +1370,8 @@
 				<0x2 0x3fe00000 0x0 0x100000>;
 			reg-names = "smc", "sram";
 			mboxes = <&smc_mbox>;
+			/* Told of a deep sleep last, after SEP and the other coprocessors stop. */
+			apple,sleep-late-notice;
 
 			smc_gpio: gpio {
 				compatible = "apple,smc-gpio";
@@ -1562,6 +1566,7 @@
 				<0x2 0x69100000 0x0 0x10000>;
 			reg-names = "code", "sram", "mbox", "ctrl";
 			iommus = <&avd_dart 0>;
+			dma-coherent;
 		};
 
 		avd_dart: iommu@269010000 {
@@ -1661,6 +1666,7 @@
 			mboxes = <&dcpext_mbox>;
 			mbox-names = "mbox";
 			iommus = <&dcpext_dart 0 0x0 0x0 0x0 0xfc000000>;
+			apple,hdcp-channels = <5 6>;
 			phandle = <&dcpext>;
 
 			reg-names = "coproc", "disp-0", "disp-1", "disp-2",

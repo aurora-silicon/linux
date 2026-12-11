@@ -275,6 +275,8 @@ static int t8112_sleep_map_regs(struct apple_sleep *s)
 		}
 	}
 
+	sleep_slp_ddr_bind(s);
+
 	{
 		int ret = apple_sleep_read_wake_sources(s);
 
@@ -302,8 +304,10 @@ static int t8112_sleep_map_regs(struct apple_sleep *s)
 	{
 		struct device_node *np = of_find_compatible_node(NULL, NULL, "apple,agx-t8112");
 		if (np) {
+			if (devm_add_action_or_reset(s->dev, apple_sleep_put_node, np))
+				return -ENOMEM;
+			s->gpu_np = np;
 			t8112.gpu = of_find_device_by_node(np);
-			of_node_put(np);
 		}
 		if (t8112.gpu &&
 		    devm_add_action_or_reset(s->dev, apple_sleep_put_device, &t8112.gpu->dev))
@@ -1222,6 +1226,7 @@ static const struct apple_sleep_soc t8112_sleep_soc = {
 	.ops = &t8112_sleep_ops,
 	.untested = true,
 	.early_context = true,
+	.coproc_slp_ddr = true,
 	.early_cpu_wfi = true,
 	.boot_wfi_delay_ms = 2,
 	.no_pmu_notes = true,
@@ -1237,6 +1242,7 @@ static const struct apple_sleep_soc t8112_sleep_soc = {
 	.pwrgate_wake = { 0x000, 0x040 },
 	.pwrgate_cpm = { T8112_PWRGATE_E, T8112_PWRGATE_P },
 	.ndisp = 1,
+	.display_legacy_no_wake = true,
 	.nmcc = 4,
 	.pmu_usid = 0xe,
 	/* Stowe PMU on nub-spmi0:0e (info-leg_scrpad = 0xf700, boot-stage = 0xf701). */
