@@ -302,6 +302,7 @@ impl gpu::Gpu for G18DrmGpu {
         params.features |= uapi::DRM_ASAHI_FEATURE_G18_NATIVE_TILE_SAMPLES as u64;
         params.features |= uapi::DRM_ASAHI_FEATURE_ASYNC_SUBMIT as u64
             | crate::file::DRM_ASAHI_FEATURE_SPARSE_TILES;
+        params.features |= uapi::DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED as u64;
         Ok(())
     }
     fn supports_vm_status(&self) -> bool { true }
@@ -426,6 +427,23 @@ impl OutputPublication {
     }
 }
 
+/// Whether a submission's outputs stay untouched: nothing of it was published,
+/// and it was refused for memory (ENOMEM) or GPU capacity (ENOSPC)
+/// (`DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED`).
+pub(crate) fn untouched_refusal(published: bool, result: &Result) -> bool {
+    !published && matches!(result, Err(error) if *error == ENOMEM || *error == ENOSPC)
+}
+
+/// The result a submission returns. ENOMEM and ENOSPC promise that nothing
+/// changed, so the same failures after its outputs were published are returned
+/// as EIO: the outputs carry the failure.
+pub(crate) fn submit_result<T>(published: bool, result: Result<T>) -> Result<T> {
+    match result {
+        Err(error) if published && (error == ENOMEM || error == ENOSPC) => Err(EIO),
+        result => result,
+    }
+}
+
 impl Drop for OutputPublication {
     fn drop(&mut self) {
         let Some(fence) = &self.fence else { return };
@@ -433,7 +451,9 @@ impl Drop for OutputPublication {
         // Signalled before it is installed: a submission that finds one of
         // this adapter's fences in a syncobj does not wait for it.
         fence.signal();
-        self.install();
+        if !untouched_refusal(false, &self.result) {
+            self.install();
+        }
     }
 }
 
@@ -522,7 +542,8 @@ impl G18Job {
                     pr_warn!("G18 job failed: submission {} pid {} ({}): {:?}\n", job.submission,
                         job.pid, kernel::str::BStr::from_bytes(&job.comm[..len]), error);
                 }
-                let _ = job.queue_failed.compare_exchange(0, error.to_errno(),
+                let reported = submit_result::<()>(true, Err(error)).err().unwrap_or(EIO);
+                let _ = job.queue_failed.compare_exchange(0, reported.to_errno(),
                     Ordering::AcqRel, Ordering::Acquire);
             }
             (None, Ok(())) => {}
@@ -871,11 +892,12 @@ impl queue::Queue for G18Queue {
             Ok(accepted) => accepted,
             Err(error) => {
                 drop(room);
-                // The runtime records and quarantines a failed published VM
-                // before this output fence is installed/signalled by the
-                // publication guard, after the queue's earlier fences.
                 publication.result = Err(error);
-                self.jobs.wait(self.last, false)?;
+                if !untouched_refusal(false, &publication.result) {
+                    // Wait for earlier jobs before installing the error fence
+                    // on drop so outputs signal in submission order.
+                    self.jobs.wait(self.last, false)?;
+                }
                 return Err(error);
             }
         };
@@ -893,9 +915,11 @@ impl queue::Queue for G18Queue {
         let seq = match self.jobs.push(room, publication, job) {
             Ok(seq) => seq,
             Err((mut publication, error)) => {
-                // As above: the fence signals after the queue's earlier ones.
                 publication.result = Err(error);
-                self.jobs.wait(self.last, false)?;
+                if !untouched_refusal(false, &publication.result) {
+                    // As above: the fence signals after the queue's earlier ones.
+                    self.jobs.wait(self.last, false)?;
+                }
                 return Err(error);
             }
         };
@@ -906,7 +930,7 @@ impl queue::Queue for G18Queue {
         self.jobs.wait(seq, false)?;
         match result.load(Ordering::Acquire) {
             0 => Ok(()),
-            errno => Err(Error::from_errno(errno)),
+            errno => submit_result(true, Err(Error::from_errno(errno))),
         }
     }
 
@@ -947,7 +971,7 @@ impl G18Queue {
         -> Result<(Option<mmu::VmJobGuard>, KVec<Admitted>)> {
         match self.failed.swap(0, Ordering::AcqRel) {
             0 => {}
-            errno => return Err(Error::from_errno(errno)),
+            errno => return submit_result(true, Err(Error::from_errno(errno))),
         }
         if self.vm.status().map_or(0, |s| s.get()) != 0 { return Err(EIO); }
         if self.runtime.is_crashed() { return Err(ENODEV); }
