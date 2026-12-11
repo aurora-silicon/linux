@@ -6,7 +6,9 @@
 //! flight together, in publication order; both render units alternate slot 33, one at a time. Firmware retirement and a later
 //! distinct retired owner are both required before reuse.
 //! Private backing and old VM leases survive until a distinct replacement fully retires.
-//! Aborted storage remains mapped and quarantined. Pool cursors are never scrubbed.
+//! Aborted storage remains mapped and quarantined, except that render pass slots a passed abort
+//! left come back once a later render retires ([`Slots::abandon`]). Pool cursors are never
+//! scrubbed.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use kernel::{prelude::*, sync::Arc};
@@ -868,6 +870,9 @@ pub(crate) struct SlotStats {
     pub(crate) uma_rebuilds: u64,
     pub(crate) uma_reseeds: u64,
     pub(crate) uma_invalidations: u64,
+    /// Render pass slots abandoned by a passed abort and released by a later retirement
+    /// ([`Slots::abandon`]).
+    pub(crate) pass_releases: u64,
 }
 
 /// Displacement ledger and VM leases of the compute units (see [`Slots`]).
@@ -1143,6 +1148,11 @@ impl ScrubQueue {
     }
 }
 
+/// Render pass slots kept idle while renders are in flight, so that a recovery abandoning all
+/// of them still leaves one to claim for the render that releases them
+/// ([`Lifetime::admits`]).
+const RENDER_RESERVE: u32 = 2;
+
 /// Displacement ledger and VM leases of the render pass slots (see [`Slots`]).
 pub(crate) struct RenderOwners {
     lifetime: Lifetime<{ sizes::RENDER_SLOTS }>,
@@ -1218,7 +1228,7 @@ impl Slots {
             render: KBox::init(
                 init!(RenderOwners {
                     // Every render queue pair feeds the TA and FS engines in publication order.
-                    lifetime: Lifetime::new(true).ordered(),
+                    lifetime: Lifetime::new(true).ordered().reserve(RENDER_RESERVE),
                     owner: [const { None }; sizes::RENDER_SLOTS],
                     pending_retarget: [None; sizes::RENDER_SLOTS],
                     pending_owner: [const { None }; sizes::RENDER_SLOTS],
@@ -1341,6 +1351,9 @@ impl Slots {
     /// Whether one of the first `n` render pass slots can be claimed now.
     #[allow(dead_code)]
     pub(crate) fn pass_available(&self, n: usize) -> bool {
+        if !self.render.lifetime.admits(self.pass_busy) {
+            return false;
+        }
         let mut saw_scrubbing = false;
         let limit = n.min(sizes::RENDER_SLOTS);
         for k in 0..limit {
@@ -1756,6 +1769,9 @@ impl Slots {
         geo: &Geometry,
         picked: u64,
     ) -> Option<usize> {
+        if !self.render.lifetime.admits(self.pass_busy | picked) {
+            return None;
+        }
         let n = arena.passes.len().min(sizes::RENDER_SLOTS);
         let mut fallback = None;
         let mut saw_scrubbing = false;
@@ -1816,6 +1832,9 @@ impl Slots {
         picked: u64,
         vm_id: Option<u64>,
     ) -> Option<usize> {
+        if !self.render.lifetime.admits(self.pass_busy | picked) {
+            return None;
+        }
         let n = resources.render_passes().ok()?.min(sizes::RENDER_SLOTS);
         let mut same_clean_partial = None;
         let mut same_dirty = None;
@@ -2474,6 +2493,7 @@ impl Slots {
                 }
             }
         }
+        let released = p.take_released();
         self.compute.lifetime = c;
         self.render.lifetime = p;
         let clean_scrub = f.scrub_gen == self.scrub_gen;
@@ -2503,6 +2523,21 @@ impl Slots {
                 self.render.scrub_full[k] = false;
             }
         }
+        // Abandoned pass slots this retirement released: the aborted owners' leases become the
+        // last owners, as their retirement would have made them. They stay due a full scrub.
+        let mut mask = released;
+        while mask != 0 {
+            let k = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if k < sizes::RENDER_SLOTS {
+                self.render.owner[k] = self.render.pending_owner[k].take();
+                self.render.arena[k] = self.render.pending_arena[k].take();
+            }
+        }
+        self.stats.pass_releases = self
+            .stats
+            .pass_releases
+            .saturating_add(released.count_ones().into());
         self.pass_busy &= !f.pass_mask;
         f.slot_count = 0;
         f.compute_pipe = 0;
@@ -2512,6 +2547,16 @@ impl Slots {
         Ok(())
     }
     pub(crate) fn quarantine(&mut self, f: &mut Claims) {
+        self.hold(f, false);
+    }
+    /// A passed abort: the firmware will not run the flight again. Its compute units stay
+    /// quarantined; its render pass slots are abandoned until a render published after this
+    /// retires ([`Lifetime::abandon`]), which proves the TA and FS engines moved past them as
+    /// it proves a retired owner displaced. Until then they count as quarantined.
+    pub(crate) fn abandon(&mut self, f: &mut Claims) {
+        self.hold(f, true);
+    }
+    fn hold(&mut self, f: &mut Claims, abandon_passes: bool) {
         // The aborted manager stays quarantined with its slot; no other rebuild trusts a seed.
         if f.uma_rec != NO_UMA_RECORD {
             self.distrust_compute_uma_seeds();
@@ -2535,7 +2580,11 @@ impl Slots {
         while mask != 0 {
             let k = mask.trailing_zeros() as usize;
             mask &= mask - 1;
-            self.render.lifetime.quarantine(k);
+            if abandon_passes {
+                self.render.lifetime.abandon(k);
+            } else {
+                self.render.lifetime.quarantine(k);
+            }
             self.render.pending_retarget[k] = None;
             self.render.scrub_full[k] = true;
             self.scrub.clear_clean(k);
