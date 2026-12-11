@@ -1892,6 +1892,7 @@ static const struct apple_dpxbar_hw apple_dpxbar_hw_t6000 = {
 	.tunable = 5,
 	.ops = &apple_dpxbar_ops,
 	.dpin_no_cycle_slip = true,
+	.runtime_pm = true,
 	.restore_after_fw_sleep = true,
 };
 
