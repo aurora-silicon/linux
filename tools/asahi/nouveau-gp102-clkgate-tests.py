@@ -304,6 +304,8 @@ def main():
         cmd = [cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror",
                "-Wno-unused-function", "-Wno-sign-compare", "-Wno-unused-parameter",
                "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+               # Report a bad index, but run on to the assertion it breaks.
+               "-fsanitize-recover=bounds",
                "-O1", "-g", str(src), "-o", str(exe)]
         r = subprocess.run(cmd, capture_output=True, text=True)
         if r.returncode != 0:
@@ -312,7 +314,7 @@ def main():
         r = subprocess.run([str(exe)], capture_output=True, text=True)
         sys.stdout.write(r.stdout)
         sys.stderr.write(r.stderr)
-        if r.returncode != 0:
+        if r.returncode != 0 or "runtime error:" in r.stderr:
             return 1
     return 0
 
