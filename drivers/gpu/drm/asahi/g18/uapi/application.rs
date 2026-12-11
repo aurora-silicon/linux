@@ -571,6 +571,28 @@ pub(crate) struct G18RenderRetirement {
     pub(crate) stage_ticks: Option<[u64; 4]>,
 }
 
+/// Qualify firmware-written render stage timestamps
+/// `[ta_start, ta_end, frag_start, frag_end]` against non-zero and monotonic
+/// stage bounds. Fails closed to `None` if either stage is missing or reversed.
+pub(crate) const fn qualify_render_stage_ticks(raw: [u64; 4]) -> Option<[u64; 4]> {
+    if raw[0] != 0 && raw[1] >= raw[0] && raw[2] != 0 && raw[3] >= raw[2] {
+        Some(raw)
+    } else {
+        None
+    }
+}
+
+/// Qualify firmware-written compute timestamps `[start, end]`, returning
+/// `[start, end, start, end]` so both `[0..2]` and `[0, _, _, 3]` unpack to
+/// `[start, end]`. Fails closed to `None` if zero or reversed.
+pub(crate) const fn qualify_compute_stage_ticks(raw: [u64; 2]) -> Option<[u64; 4]> {
+    if raw[0] != 0 && raw[1] >= raw[0] {
+        Some([raw[0], raw[1], raw[0], raw[1]])
+    } else {
+        None
+    }
+}
+
 /// The job boundary. The conductor implements this over the G18 render
 /// runtime (`g18_graphics_job.rs` and its queues/PB/UMA owners).
 ///

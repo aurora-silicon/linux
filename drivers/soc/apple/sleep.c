@@ -3851,6 +3851,23 @@ bool apple_sleep_domain_is_down(struct device_node *pd)
 }
 EXPORT_SYMBOL_GPL(apple_sleep_domain_is_down);
 
+/*
+ * Whether @pd's power word reads full power, as sleep_asc_running() requires before a read of
+ * a coprocessor's registers: below that the block may be idled and a read can stall the bus.
+ * False without the sleep driver or for a node that is not one of its power words.
+ */
+bool apple_sleep_domain_full(struct device_node *pd)
+{
+	struct apple_sleep *s = apple_sleep;
+	int off;
+
+	if (!s || !pd)
+		return false;
+	off = sleep_ps_offset(s, pd);
+	return off >= 0 && sleep_ps_full(s, off);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_domain_full);
+
 bool apple_sleep_domain_kept(struct device_node *pd)
 {
 	struct apple_sleep *s = apple_sleep;
