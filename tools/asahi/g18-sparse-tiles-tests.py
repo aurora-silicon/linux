@@ -56,6 +56,8 @@ mod uapi {
     pub const DRM_ASAHI_FEATURE_G18_NATIVE_TILE_SAMPLES: u64 = 1 << 39;
     pub const DRM_ASAHI_FEATURE_ASYNC_SUBMIT: u64 = 1 << 40;
     pub const DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED: u64 = 1 << 48;
+    pub const DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS: u64 = 1 << 53;
+    pub const drm_asahi_feature_DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS: u32 = 1 << 30;
     pub const drm_asahi_bind_flags_DRM_ASAHI_BIND_READ: u32 = 1 << 0;
     pub const drm_asahi_bind_flags_DRM_ASAHI_BIND_WRITE: u32 = 1 << 1;
     pub const drm_asahi_bind_flags_DRM_ASAHI_BIND_SINGLE_PAGE: u32 = 1 << 2;
@@ -103,6 +105,9 @@ fn compute_resources_feature(admit: bool) -> u64 {
 }
 fn compute_timeout_feature(admit: bool) -> u64 {
     if admit { 1u64 << 36 } else { 0 }
+}
+fn compute_no_query_access_feature(admit: bool) -> u64 {
+    if admit { uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS as u64 } else { 0 }
 }
 fn sample_locations_feature(admit: bool) -> u64 {
     if admit { uapi::DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS } else { 0 }
