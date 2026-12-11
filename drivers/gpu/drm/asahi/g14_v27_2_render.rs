@@ -259,6 +259,24 @@ impl QueueRender {
         }
     }
 
+    /// Debug (linux#5537): this queue's parameter-buffer info words +0x0 (3Ds finalized),
+    /// +0x10 (TAs finalized) and +0x14 (TAs started) and the usage counter, at most every 10 s.
+    pub(crate) fn sample_info(&self, dev: &device::Device) {
+        static LAST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+        let now = crate::stats_raw::monotonic_ns();
+        let last = LAST.load(Ordering::Relaxed);
+        if now.wrapping_sub(last) < 10_000_000_000
+            || LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err()
+        {
+            return;
+        }
+        if let Some(binding) = self.binding.lock().as_ref() {
+            let info = nonzero_words(&binding.info);
+            dev_info!(dev, "GPU: pbinfo {:#x} slot {} blocks {} {:x?}\n",
+                      binding.info.gpu_va().get(), binding.slot, binding.blocks, &info[..]);
+        }
+    }
+
     /// For a recovery that stopped this queue's render `p`: the scene, its TA control word and
     /// the parameter-buffer info as the firmware left them (no MMIO). The G14S firmware keeps
     /// TAs started at info +0x14, TAs finalized at +0x10 and 3Ds finalized at +0x0, and rebuilds

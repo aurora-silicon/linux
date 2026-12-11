@@ -1684,6 +1684,7 @@ impl Runtime {
             return Err(ENOMEM.into());
         }
         queue.published();
+        queue.sample_info(&self.dev);
         packet.mark_published();
         // For an idle pair, queue the fragment dependency before kicking its tiler.
         let fragment_published = fs_post.is_some();
@@ -1693,6 +1694,16 @@ impl Runtime {
         }
         ta_post.publish();
         state.pool.mark_published(slots[TILER]);
+        // Debug: the render queues' word 0x74 at most every 10 s, to follow it up to a timeout.
+        static LAST_Q74: AtomicU64 = AtomicU64::new(0);
+        let now = crate::stats_raw::monotonic_ns();
+        let q74_last = LAST_Q74.load(Ordering::Relaxed);
+        if now.wrapping_sub(q74_last) >= 10_000_000_000
+            && LAST_Q74.compare_exchange(q74_last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+        {
+            let [tiler, fragment] = state.root.render_scheduler_words();
+            dev_info!(self.dev, "GPU: q74 tiler={:?} fragment={:?}\n", tiler, fragment);
+        }
         for slot in slots {
             state.busy |= 1 << slot;
             state.unacked &= !(1 << slot);

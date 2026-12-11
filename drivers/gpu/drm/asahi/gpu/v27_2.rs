@@ -759,6 +759,12 @@ impl RootV27_2 {
             && self.render_queues[dm].event.current_noncoherent() >= stamp)
     }
 
+    /// Word 0x74 of the tiler and fragment queue headers (firmware-owned), read through the
+    /// CPU-cached mapping after an invalidate. Logging only.
+    pub(crate) fn render_scheduler_words(&self) -> [Result<u32>; 2] {
+        core::array::from_fn(|dm| Self::firmware_word(&self.render_queues[dm].queue, 0x74))
+    }
+
     fn log_queue(
         dev: &device::Device, name: &str, positions: &fw::types::GpuArray<u8>,
         queue: &fw::types::GpuArray<u8>, stamp: &event::Event,
