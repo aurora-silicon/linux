@@ -865,7 +865,9 @@ impl Firmware {
         // The firmware clears resume before finishing: wait for the queues to drain. Work of
         // the failed prefixes that runs after the resume can fail in turn (a compute that
         // waited on the aborted FS hitting a firmware compute timeout): its own halt is
-        // answered the same way, a bounded number of times, and the drain continues.
+        // answered the same way, a bounded number of times, and the drain continues. Such a
+        // halt can also land once the queues have drained (the second bank of a compute
+        // fault): the wait goes on until it is answered too.
         let mut halts = 0;
         self.recovery.halts = 0;
         let mut t = 0;
@@ -875,7 +877,11 @@ impl Firmware {
         let mut grow_failed = false;
         while t < logic::DRAIN_POLLS
             && super::engine::now_ns() < drain_deadline
-            && !self.drained()
+            && logic::drain_pending(
+                self.drained(),
+                self.control_r32(control::HALTED)? == 1 && self.transport_error().is_none(),
+                halts,
+            )
         {
             let _ = self.drain_rings();
             if self.saw_fault() {
