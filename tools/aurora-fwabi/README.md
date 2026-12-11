@@ -16,6 +16,14 @@ that must fail.
 - `ave-fw-gen.py`: `drivers/media/platform/apple/ave/ave-fw-facts.json` to the
   build CRC defines (`ave.h`) and build rows (`ave-drv.c`); the check also
   covers variants that carry their sizes in `.fw_text_size`/`.fw_data_size`.
+- `ave-command-check.py`: `drivers/media/platform/apple/ave/ave-command-facts.json`
+  (per macOS 27 build and codec, the size of the Start and Process commands
+  and the words the macOS driver reads or writes in them) against the
+  `ave_layout_26a428` and `ave_layout_26b123` rows of `ave-layout.c`, each with
+  its own macro arguments, and the width `ave-writer.c` stores each field
+  with. Its OPEN list names the offsets the macOS driver only copies in bulk,
+  NARROW the stores wider than the macOS access, and TRACED the offsets that
+  come from a trace of another build.
 - `dcp-fw-gen.py`: `drivers/gpu/drm/apple/dcp-fw-facts.json` (method tags and
   payload sizes per firmware interface) to a method shape table; `--all`
   proves every tag of each driver method table (`BINDINGS`) is a method of
