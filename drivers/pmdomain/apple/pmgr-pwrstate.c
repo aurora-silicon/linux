@@ -505,8 +505,9 @@ int apple_pmgr_ps_verify_state(struct device *domain_dev, bool on)
 	int (*genpd_suspend)(struct device *dev) = READ_ONCE(apple_pmgr_genpd_runtime_suspend);
 	struct generic_pm_domain *genpd;
 	struct apple_pmgr_ps *ps;
-	u32 value, mask = APPLE_PMGR_PS_LEVELS | APPLE_PMGR_BUSY |
-			  APPLE_PMGR_RESET | APPLE_PMGR_PS_RESET | APPLE_PMGR_DEV_DISABLE;
+	u32 value, flags = APPLE_PMGR_BUSY | APPLE_PMGR_RESET |
+			   APPLE_PMGR_PS_RESET | APPLE_PMGR_DEV_DISABLE;
+	u32 off_levels;
 
 	/* Only a genpd's dev_pm_domain is embedded in one: anything else is refused. */
 	if (!domain_dev->pm_domain || !genpd_suspend ||
@@ -519,11 +520,24 @@ int apple_pmgr_ps_verify_state(struct device *domain_dev, bool on)
 	ps = genpd_to_apple_pmgr_ps(genpd);
 	if (ps->firmware_owned || ps->inherited_on || ps->auto_managed)
 		return -EPERM;
-	if (!on)
-		mask |= APPLE_PMGR_AUTO_ENABLE;
+	if (on) {
+		if (ps->externally_clocked)
+			return -EOPNOTSUPP;
+		return regmap_read_poll_timeout_atomic(
+			ps->regmap, ps->offset, value,
+			!(value & flags) &&
+			((value & APPLE_PMGR_PS_LEVELS) == APPLE_PMGR_PS_ALL_ON ||
+			 ((value & APPLE_PMGR_AUTO_ENABLE) &&
+			  FIELD_GET(APPLE_PMGR_PS_TARGET, value) == APPLE_PMGR_PS_ACTIVE)),
+			1, APPLE_PMGR_PS_PARENT_TIMEOUT);
+	}
+	flags |= APPLE_PMGR_AUTO_ENABLE;
+	off_levels = FIELD_PREP(APPLE_PMGR_PS_TARGET, ps->min_state) |
+		     FIELD_PREP(APPLE_PMGR_PS_ACTUAL, ps->min_state);
 	return regmap_read_poll_timeout_atomic(ps->regmap, ps->offset, value,
-					      (value & mask) == (on ? APPLE_PMGR_PS_ALL_ON : 0),
-					      1, APPLE_PMGR_PS_PARENT_TIMEOUT);
+					       !(value & flags) &&
+					       (value & APPLE_PMGR_PS_LEVELS) == off_levels,
+					       1, APPLE_PMGR_PS_PARENT_TIMEOUT);
 }
 EXPORT_SYMBOL_GPL(apple_pmgr_ps_verify_state);
 

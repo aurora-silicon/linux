@@ -201,6 +201,8 @@ bool apple_dart_is_host_resumed(struct device *dev);
 int apple_dart_host_resume(struct device *dev);
 /* The same after a sleep entry that stopped its streams: always the whole reset and restore. */
 int apple_dart_host_restart(struct device *dev);
+/* Wait for TLB commands and per-port outstanding DMA to drain before cutting power. */
+int apple_dart_wait_drained(struct device *dev, unsigned int timeout_us);
 #else
 static inline int apple_dart_quiesce_commands(struct device *dev) { return 0; }
 static inline int apple_dart_resume_commands(struct device *dev) { return 0; }
@@ -217,6 +219,10 @@ static inline void apple_dart_clear_host_resumes(struct device *dev) {}
 static inline bool apple_dart_is_host_resumed(struct device *dev) { return false; }
 static inline int apple_dart_host_resume(struct device *dev) { return -EOPNOTSUPP; }
 static inline int apple_dart_host_restart(struct device *dev) { return -EOPNOTSUPP; }
+static inline int apple_dart_wait_drained(struct device *dev, unsigned int timeout_us)
+{
+	return -EOPNOTSUPP;
+}
 #endif
 
 /*
