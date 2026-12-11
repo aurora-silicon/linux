@@ -3,7 +3,9 @@
 """The macOS 27 AVE command layouts must match the commands the macOS driver builds.
 
 Control: tools/aurora-fwabi/ave-command-check.py passes on this tree. Each
-mutation changes one driver offset, size or fact and must fail.
+mutation changes one driver offset, size or fact, a build's
+AVE_LAYOUT_26A428_FIELDS arguments or a store width in ave-writer.c, and
+must fail.
 
 Usage: tools/aurora-fwabi/ave-command-check-tests.py [--mutation NAME]
 """
@@ -67,6 +69,22 @@ def size(build, key, new):
     return apply
 
 
+def width(build, key, off, w):
+    def apply(facts, text):
+        entry = facts['builds'][build][key]
+        hit = [x for x in entry['words'] if x[0] == off]
+        assert len(hit) == 1, f'no {off} in {build} {key}'
+        hit[0][1:] = [w]
+        return text
+    return apply
+
+
+# ave-writer.c changes: (old, new).
+WRITER_MUTATIONS = {
+    'store-wider': ('ave_put32(cmd, l->refs_count, p->refs);', 'ave_put64(cmd, l->refs_count, p->refs);'),
+}
+
+
 MUTATIONS = {
     'avc-start-bytes': swap('{ 0x3b40, 0x6df8 }', '{ 0x3b48, 0x6df8 }'),
     'hevc-start-bytes': swap('{ 0x13ee0, 0x78b8 }', '{ 0x13ee8, 0x78b8 }'),
@@ -89,19 +107,29 @@ MUTATIONS = {
     'fact-size': size('26A428', 'HEVC Start', '0x13ee4'),
     'open-found': add('26A428', 'AVC Start', ['0x3248', 4]),
     'layout-gone': swap('ave_layout_26b123 = {', 'ave_layout_26b124 = {'),
+    'rate-copy-zero': swap('AVE_LAYOUT_26A428_FIELDS(0x320c, 0xce4, 0)', 'AVE_LAYOUT_26A428_FIELDS(0, 0, 0)'),
+    'dyn-rc-off': swap('AVE_LAYOUT_26A428_FIELDS(0, 0, 1)', 'AVE_LAYOUT_26A428_FIELDS(0, 0, 0)'),
+    'refs-count-narrow': width('26A428', 'AVC Start', '0x94', 1),
+    'narrow-stale': width('26A428', 'AVC Start', '0x3234', 4),
+    'dyn-rc-field': swap('.force_type = (dyn_rc) ? 0x29d8 : 0', '.force_type = (dyn_rc) ? 0x29dc : 0'),
 }
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--mutation', choices=sorted(MUTATIONS))
+    ap.add_argument('--mutation', choices=sorted(MUTATIONS | WRITER_MUTATIONS))
     args = ap.parse_args()
     facts = json.loads((ROOT / chk.FACTS).read_text())
     text = (ROOT / chk.LAYOUT).read_text()
-    if args.mutation:
+    writer = (ROOT / chk.WRITER).read_text()
+    if args.mutation in WRITER_MUTATIONS:
+        old, new = WRITER_MUTATIONS[args.mutation]
+        assert writer.count(old) == 1, f'mutation {args.mutation} did not apply'
+        writer = writer.replace(old, new)
+    elif args.mutation:
         text = MUTATIONS[args.mutation](facts, text)
-    n = chk.check(facts, text)
-    assert n == 245, f'{n} sizes and offsets, not 245'
+    n = chk.check(facts, text, writer)
+    assert n == 477, f'{n} sizes and offsets, not 477'
     print(f'PASS: {n} sizes and offsets')
     return 0
 
