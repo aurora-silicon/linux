@@ -287,6 +287,8 @@ impl Allocator {
                 client::render_state(local_idx),
                 client::render_state(local_idx),
             ),
+            // A render pool is 32 MiB or SCS-sized; large pools are compute-only.
+            Placement::Large { .. } => return Err(EINVAL),
             Placement::Scs { .. } => {
                 if local_idx >= sizes::BASE_PB_SLOTS as u64 {
                     return Err(EINVAL);

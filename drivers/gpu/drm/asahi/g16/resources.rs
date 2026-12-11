@@ -223,7 +223,8 @@ impl ComputeCmds {
 const SPARE_EPOCHS: usize = 64;
 const _: () = assert!(SPARE_EPOCHS <= super::budget::LIMIT as usize);
 
-/// Per-VM shared compute UMA manager: submission counter, freelist and 32 MiB backing pool.
+/// Per-VM shared compute UMA manager: submission counter, freelist and backing pool of the
+/// chip's [`super::hw::Config::compute_seeds`] (32 MiB, 128 MiB on the T6031).
 ///
 /// All non-SCS compute units (`0..COMPUTE_UNITS`) of a VM use one manager in one hardware UMA
 /// slot (`COMPUTE_UMA_SLOT + uma_slot_idx`), matching macOS 26B123, so the firmware keeps the
@@ -278,16 +279,17 @@ impl SharedComputeUma {
         live: &Arc<super::vm::LiveToken>,
         uma_slot_idx: usize,
         pool_va_idx: usize,
+        seeds: u32,
     ) -> Result<Arc<Self>> {
         if uma_slot_idx >= super::hw::sizes::COMPUTE_UMA_SLOTS
-            || pool_va_idx >= super::hw::sizes::COMPUTE_UMA_WINDOWS
+            || pool_va_idx >= super::hw::sizes::compute_uma_windows(seeds)
         {
             return Err(EIO);
         }
-        let placement = Placement::Base;
+        let placement = Placement::shared_compute(seeds);
+        placement.check()?;
         let sh = super::object::Class::Shared;
         let va_idx = pool_va_idx as u64;
-        let state = placement.state(va_idx);
         let seeds = placement.seeds();
         let uma_slot = super::hw::engine::COMPUTE_UMA_SLOT + uma_slot_idx as u32;
         let records = factory.compute_uma_records(uma_slot_idx)?;
@@ -316,7 +318,7 @@ impl SharedComputeUma {
             &mut objects,
             0x4000,
             sh,
-            super::graph::Client::nc(state + super::hw::client::COMPUTE_LIST_OFF),
+            super::graph::Client::nc(placement.list(va_idx)),
             0,
             false,
         )?;
@@ -1292,6 +1294,8 @@ pub(crate) struct PrepareHints<'a> {
     pub(crate) next_pb_slot: &'a AtomicU32,
     /// Live open VMs owning a `RenderArena`, used for multi-VM pass-slot headroom.
     pub(crate) active_render_vms: &'a Arc<AtomicU32>,
+    /// Pages of a new shared compute UMA pool ([`super::hw::Config::compute_seeds`]).
+    pub(crate) compute_seeds: u32,
 }
 
 /// Live-VM occupancy lease on one hardware compute UMA slot (`0..COMPUTE_UMA_SLOTS`).
@@ -2588,7 +2592,7 @@ impl Cache {
                 });
                 if needs_uma {
                     let pool_va_idx = ready.compute_uma_va_idx;
-                    if pool_va_idx >= super::hw::sizes::COMPUTE_UMA_WINDOWS {
+                    if pool_va_idx >= super::hw::sizes::compute_uma_windows(hints.compute_seeds) {
                         return Err(EIO);
                     }
                     let start =
@@ -2605,6 +2609,7 @@ impl Cache {
                         &self.live,
                         slot_idx,
                         pool_va_idx,
+                        hints.compute_seeds,
                     )?;
                     let occ = ComputeUmaOccupancy::acquire(hints.compute_uma_slot_users, slot_idx);
                     ready.compute_uma_va_idx = pool_va_idx + 1;
