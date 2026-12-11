@@ -115,6 +115,9 @@ pub(crate) struct Config {
     /// The most mesh workgroups the GPU was measured to run at once, reported to userspace
     /// (`max_mesh_workgroups`); 0 where nobody has measured it.
     pub(crate) max_mesh_workgroups: u32,
+    /// 4-KiB pages of a VM's shared compute UMA pool, in whole 2-MiB rows
+    /// ([`sizes::BASE_COMPUTE_SEEDS`], or [`sizes::T6031_COMPUTE_SEEDS`] on four clusters).
+    pub(crate) compute_seeds: u32,
     /// Statistics-ring protocol decoded beyond utilisation (`agx_stats` / `gpu_freq`).
     pub(crate) telemetry_protocol: crate::g17::telemetry::Protocol,
 }
@@ -314,6 +317,7 @@ pub(crate) mod t8132 {
         // with atomics never exceeded 128 concurrent workgroups across 1..256 invocations and
         // 0..28 KiB of shared memory.
         max_mesh_workgroups: 128,
+        compute_seeds: super::sizes::BASE_COMPUTE_SEEDS,
         telemetry_protocol: crate::g17::telemetry::Protocol::PSTATE_8MS,
     };
 
@@ -511,6 +515,7 @@ pub(crate) mod t6030 {
         // zero-output / 4096-iter spin draws) whose workgroups count themselves in and out with
         // atomics, at most 128 ran at once (32 at 16 KiB shared, 16 at 28 KiB shared).
         max_mesh_workgroups: 128,
+        compute_seeds: super::sizes::BASE_COMPUTE_SEEDS,
         // Qualified on J516s (T6030 / G15S B1, firmware 26B123): 8 ms cadence
         // (tags 0x13/0x19/0x1b, 9-row firmware DVFS table S0..S8 up to 1380 MHz).
         telemetry_protocol: crate::g17::telemetry::Protocol::PSTATE_8MS,
@@ -657,6 +662,9 @@ pub(crate) mod t6031 {
         max_tile_buffer: super::sizes::TILE_BUFFER_32K,
         supports_few_primitives: false,
         max_mesh_workgroups: 0,
+        // On J516c (26B123), commands of four or more unbarriered dispatches stall from the
+        // second submission with a 32 MiB pool; builds with 128 MiB pools ran them.
+        compute_seeds: super::sizes::T6031_COMPUTE_SEEDS,
         telemetry_protocol: crate::g17::telemetry::Protocol::NONE,
     };
 
@@ -821,6 +829,7 @@ pub(crate) mod t8122 {
         // Measured on the J613 (10-core G15G C0, 26B123): Vulkan VK_EXT_mesh_shader
         // atomic concurrency sweep across 52 configurations (260 draws) plateaus at 128.
         max_mesh_workgroups: 128,
+        compute_seeds: super::sizes::BASE_COMPUTE_SEEDS,
         telemetry_protocol: crate::g17::telemetry::Protocol::NONE,
     };
 
@@ -1339,6 +1348,13 @@ pub(crate) mod client {
             EXT_COMPUTE_REC_BASE + (k - 2) * EXT_COMPUTE_REC_STRIDE + 0x40000
         }
     }
+    // A shared compute UMA pool of more than the base seeds, its freelist and its pool table,
+    // one 136 MiB window each from 0x7080000000, in place of the 33 MiB windows of
+    // `compute_base(2..)` a VM of such a GPU never uses, below the extension unit records.
+    pub(crate) const LARGE_COMPUTE_STRIDE: u64 = 0x08800000;
+    pub(crate) const fn large_compute_pool(k: u64) -> u64 {
+        compute_base(2) + k * LARGE_COMPUTE_STRIDE
+    }
     pub(crate) const WORK_PAGE: u64 = 0x7000100000;
     pub(crate) const WORK_OFF: u64 = 0;
     pub(crate) const CWORK_STRIDE: u64 = 0x4000;
@@ -1651,6 +1667,23 @@ pub(crate) mod sizes {
     );
     /// Bytes of a base UMA pool (its seeds of 4 KiB).
     pub(crate) const POOL_BYTES: u64 = 0x2000000;
+    /// Pages of a shared compute UMA pool: 32 MiB, and 128 MiB on the T6031.
+    pub(crate) const BASE_COMPUTE_SEEDS: u32 = 8192;
+    pub(crate) const T6031_COMPUTE_SEEDS: u32 = 32768;
+    /// Client VA windows of a VM's shared compute UMA pools of `seeds` pages, each used once:
+    /// a quarantine moves the VM to the next.
+    pub(crate) const fn compute_uma_windows(seeds: u32) -> usize {
+        if seeds > BASE_COMPUTE_SEEDS {
+            LARGE_COMPUTE_UMA_WINDOWS
+        } else {
+            COMPUTE_UMA_WINDOWS
+        }
+    }
+    pub(crate) const LARGE_COMPUTE_UMA_WINDOWS: usize = 6;
+    const _: () = assert!(
+        super::client::large_compute_pool(LARGE_COMPUTE_UMA_WINDOWS as u64)
+            <= super::client::EXT_COMPUTE_REC_BASE
+    );
     const _: () = assert!(
         super::client::scs_compute_records(SCS_COMPUTE_UNITS as u64 - 1)
             + super::client::COMPUTE_CONTEXT_OFF

@@ -142,6 +142,10 @@ pub(crate) enum Placement {
     /// other records at their own client addresses, sharing ledger index and UMA slot `1 + k`
     /// with base unit k.
     Scs { seeds: u32 },
+    /// A VM's shared compute UMA pool of more than the base seeds
+    /// ([`super::hw::Config::compute_seeds`]): the pool, its freelist and its pool table in
+    /// one large window ([`client::large_compute_pool`]). Never a unit's or a render pool.
+    Large { seeds: u32 },
 }
 
 impl Placement {
@@ -149,6 +153,7 @@ impl Placement {
         match self {
             Placement::Base => client::compute_pool(k),
             Placement::Scs { .. } => client::scs_compute_pool(k),
+            Placement::Large { .. } => client::large_compute_pool(k),
         }
     }
     /// The base of the unit's list, preempt, auxiliary and context records.
@@ -156,20 +161,40 @@ impl Placement {
         match self {
             Placement::Base => client::compute_state(k),
             Placement::Scs { .. } => client::scs_compute_records(k),
+            // Its pool table follows the freelist ([`Self::list`]).
+            Placement::Large { .. } => self.freelist(k),
         }
     }
-    /// The unit's freelist: a base unit's at its state, an SCS unit's right after its pool.
+    /// The unit's freelist: a base unit's at its state, an SCS or large one right after its
+    /// pool.
     pub(crate) fn freelist(self, k: u64) -> u64 {
         match self {
             Placement::Base => client::compute_state(k),
-            Placement::Scs { .. } => self.pool(k) + self.pool_bytes() as u64,
+            Placement::Scs { .. } | Placement::Large { .. } => {
+                self.pool(k) + self.pool_bytes() as u64
+            }
+        }
+    }
+    /// The pool table: at the list offset from the state, a large pool's after its freelist.
+    pub(crate) fn list(self, k: u64) -> u64 {
+        match self {
+            Placement::Large { .. } => self.freelist(k) + self.freelist_bytes() as u64,
+            _ => self.state(k) + client::COMPUTE_LIST_OFF,
+        }
+    }
+    /// The placement of a VM's shared compute UMA pool of `seeds` pages.
+    pub(crate) fn shared_compute(seeds: u32) -> Self {
+        if seeds > super::rt::BASE_SEEDS {
+            Placement::Large { seeds }
+        } else {
+            Placement::Base
         }
     }
     /// Freelist entries of the unit's pool.
     pub(crate) fn seeds(self) -> u32 {
         match self {
             Placement::Base => super::rt::BASE_SEEDS,
-            Placement::Scs { seeds } => seeds,
+            Placement::Scs { seeds } | Placement::Large { seeds } => seeds,
         }
     }
     /// Bytes of the unit's pool: its seeds of 4 KiB.
@@ -195,12 +220,29 @@ impl Placement {
                     Ok(())
                 }
             }
+            // Its pool, freelist and pool table fit one large window.
+            Placement::Large { seeds } => {
+                if seeds <= super::rt::BASE_SEEDS
+                    || seeds % super::rt::SEEDS_PER_ROW != 0
+                    || super::rt::window_bytes(seeds) + 0x4000 > client::LARGE_COMPUTE_STRIDE
+                {
+                    Err(E2BIG)
+                } else {
+                    Ok(())
+                }
+            }
         }
     }
 }
 const _: () = assert!(
     sizes::POOL_BYTES == super::rt::BASE_SEEDS as u64 * super::rt::SEED_BYTES
         && super::rt::window_bytes(super::rt::MAX_SCS_SEEDS) <= client::SCS_POOL_WINDOW
+);
+const _: () = assert!(
+    sizes::BASE_COMPUTE_SEEDS == super::rt::BASE_SEEDS
+        && sizes::T6031_COMPUTE_SEEDS % super::rt::SEEDS_PER_ROW == 0
+        && super::rt::window_bytes(sizes::T6031_COMPUTE_SEEDS) + 0x4000
+            <= client::LARGE_COMPUTE_STRIDE
 );
 
 /// Initializes a pool before it is first exposed, or reseeds a drained shared pool
@@ -303,6 +345,10 @@ impl ComputeSlot {
         cmds: &UnitCmds,
     ) -> Result<Self> {
         placement.check()?;
+        // A large pool is only ever a VM's shared one; its window holds no unit records.
+        if matches!(placement, Placement::Large { .. }) {
+            return Err(EINVAL);
+        }
         let sh = Class::Shared;
         let state = placement.state(k);
         // Keep the per-VM UMA manager descriptor and submission counter in one VM-free Class::Fw

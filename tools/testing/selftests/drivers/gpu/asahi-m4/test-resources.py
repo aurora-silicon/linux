@@ -4969,8 +4969,8 @@ pub mod g16 {
         let occ_b = ComputeUmaOccupancy::acquire(&users, 0);
         assert_eq!(users[0].load(Ordering::Acquire), 2);
 
-        let uma_a = SharedComputeUma::new(&factory, &bind_a, &vm_a.vm, &live_a, 0, 0).unwrap();
-        let uma_b0 = SharedComputeUma::new(&factory, &bind_b, &vm_b.vm, &live_b, 0, 0).unwrap();
+        let uma_a = SharedComputeUma::new(&factory, &bind_a, &vm_a.vm, &live_a, 0, 0, g16::hw::sizes::BASE_COMPUTE_SEEDS).unwrap();
+        let uma_b0 = SharedComputeUma::new(&factory, &bind_b, &vm_b.vm, &live_b, 0, 0, g16::hw::sizes::BASE_COMPUTE_SEEDS).unwrap();
         let lease_a = uma_a.uma_lease.clone();
         drop(bind_a);
 
@@ -5058,7 +5058,7 @@ pub mod g16 {
         assert_ne!(s2, 0);
         assert!(!s.compute_uma_quarantined(1u32 << s2));
         let uma_b1 =
-            SharedComputeUma::new(&factory, &bind_b, &vm_b.vm, &live_b, s2, 1).unwrap();
+            SharedComputeUma::new(&factory, &bind_b, &vm_b.vm, &live_b, s2, 1, g16::hw::sizes::BASE_COMPUTE_SEEDS).unwrap();
         assert_ne!(uma_b1.pool.gva, uma_b0.pool.gva);
         assert_ne!(uma_b1.pool_state.gva, uma_b0.pool_state.gva);
         assert_ne!(uma_b1.page_list.gva, uma_b0.page_list.gva);
@@ -5091,6 +5091,7 @@ pub mod g16 {
                 &live_b,
                 s2,
                 g16::hw::sizes::COMPUTE_UMA_WINDOWS,
+                g16::hw::sizes::BASE_COMPUTE_SEEDS,
             )
             .is_err()
         );
@@ -5129,7 +5130,7 @@ pub mod g16 {
         fn new_uma(id: u64, slot: usize) -> (Uma, sync::Arc<g16::vm::VmState>, crate::mmu::VmBind, sync::Arc<g16::vm::LiveToken>) {
             let v = vm(id);
             let (bind, live, _) = g16::vm::test_live_token();
-            let u = SharedComputeUma::new(&g16::object::Factory, &bind, &v.vm, &live, slot, 0).unwrap();
+            let u = SharedComputeUma::new(&g16::object::Factory, &bind, &v.vm, &live, slot, 0, g16::hw::sizes::BASE_COMPUTE_SEEDS).unwrap();
             (u, v, bind, live)
         }
         // prefix_compute + the publication closure (counter at the submissions) +
@@ -5193,6 +5194,149 @@ pub mod g16 {
         }
         fn record_writes(u: &SharedComputeUma) -> usize {
             u.records.iter().map(|r| writes(r)).sum()
+        }
+
+        // T6031: one 128 MiB pool per VM in 64 rows, a 0x80000-record (4 MiB) freelist whose
+        // seed is checked at its last record, and 512 row words; the pool table after the
+        // freelist in the first large window. The G15C work's pool words (+0x873, +0x87b:
+        // 0x31cc000, 0x2308000) exceed the 32 MiB pool and not this one.
+        #[test]
+        fn t6031_shared_manager_has_a_128_mib_pool() {
+            use g16::hw::{client, sizes};
+            let seeds = sizes::T6031_COMPUTE_SEEDS;
+            let v = vm(3201);
+            let (bind, live, _) = g16::vm::test_live_token();
+            let a = SharedComputeUma::new(&g16::object::Factory, &bind, &v.vm, &live, 7, 0, seeds).unwrap();
+            let pool = client::large_compute_pool(0);
+            assert_eq!(a.seeds, 32768);
+            assert_eq!((a.pool.gva, a.pool.size), (Some(pool), 128 << 20));
+            assert_eq!((a.pool_state.gva, a.pool_state.size), (Some(pool + (128 << 20)), 4 << 20));
+            assert_eq!(a.page_list.gva, Some(pool + (132 << 20)));
+            assert!([0x31cc000u64, 0x2308000].iter().all(|&w| w > sizes::POOL_BYTES && w <= a.pool.size as u64));
+            for i in 0..64 {
+                assert_eq!(rd64(&a.page_list, i * 0x40), (1u64 << 61) | (pool + i as u64 * 0x200000));
+            }
+            assert_eq!(rd64(&a.page_list, 64 * 0x40), 0, "64 rows");
+            assert_seeded(&a);
+            let last = (0x80000 - 1) * 8;
+            assert_eq!(rd64(&a.pool_state, last), 0);
+            let mut s = Slots::new().unwrap();
+            let ca = publish(&mut s, &a, 4).unwrap();
+            assert_rebuilt(&a, ca.uma_rec as usize, 4);
+            let r = &a.records[ca.uma_rec as usize];
+            let w = |o: usize| rd64(r, o) as u32;
+            assert_eq!((w(0x1c), w(0x24), w(0x2c), w(manager::ROW_WORDS)), (0x80000, 32768, 32768, 512));
+            // Returns past the end of the 0x80000 records: after a displacement the freelist
+            // is reseeded and its last record cleared.
+            wrap_on_gpu(&a, 3);
+            assert!(retire(&mut s, &a, &ca, 4));
+            let (b, _vb, _bb, _lb) = new_uma(3202, 7);
+            let cb = publish(&mut s, &b, 1).unwrap();
+            assert!(retire(&mut s, &b, &cb, 1));
+            let before = writes(&a.pool_state);
+            let ca2 = publish(&mut s, &a, 1).unwrap();
+            assert_rebuilt(&a, ca2.uma_rec as usize, 1);
+            assert_seeded(&a);
+            assert_eq!(writes(&a.pool_state) - before, 32768 * 8 + 8, "whole freelist reseeded");
+            assert_eq!(rd64(&a.pool_state, last), 0);
+            assert!(retire(&mut s, &a, &ca2, 1));
+            // Returns short of the last record: the seed is trusted, nothing reseeded.
+            run_on_gpu(&a, 1000);
+            let cb2 = publish(&mut s, &b, 1).unwrap();
+            assert!(retire(&mut s, &b, &cb2, 1));
+            let before = writes(&a.pool_state);
+            let ca3 = publish(&mut s, &a, 1).unwrap();
+            assert_rebuilt(&a, ca3.uma_rec as usize, 1);
+            assert_eq!(writes(&a.pool_state), before, "no freelist record written");
+            assert!(retire(&mut s, &a, &ca3, 1));
+            // Six large windows; the seventh does not exist.
+            assert!(SharedComputeUma::new(&g16::object::Factory, &bind, &v.vm, &live, 8, sizes::LARGE_COMPUTE_UMA_WINDOWS, seeds).is_err());
+            drop(a);
+            drop(bind);
+            drop(live);
+        }
+
+        // A large placement is only a VM's shared compute pool: render allocators and compute
+        // units refuse it, and it must hold more than the base seeds in whole rows that fit
+        // its window.
+        #[test]
+        fn large_placement_is_refused_outside_the_shared_compute_pool() {
+            use g16::slots::Placement;
+            let seeds = g16::hw::sizes::T6031_COMPUTE_SEEDS;
+            let large = Placement::Large { seeds };
+            assert_eq!(Placement::shared_compute(seeds), large);
+            assert_eq!(Placement::shared_compute(g16::hw::sizes::BASE_COMPUTE_SEEDS), Placement::Base);
+            assert_eq!(large.check(), Ok(()));
+            for bad in [8192, 32768 + 256, 34816] {
+                assert_eq!(Placement::Large { seeds: bad }.check(), Err(E2BIG), "{bad}");
+            }
+            let mut o = Objects::new();
+            let pools = PoolSet::new(&mut o, &g16::object::Factory).unwrap();
+            for local in 0..g16::hw::sizes::MAX_VM_PB_SLOTS as u64 {
+                assert!(g16::pools::Allocator::new_at(&mut o, &g16::object::Factory, local, local as u32, pools.heap(), large).is_err());
+            }
+            let cmds = g16::object::test_unit_cmds(2);
+            assert!(g16::slots::ComputeSlot::new_in(&mut o, &g16::object::Factory, 2, 2, large, &cmds).is_err());
+        }
+
+        // Every shared compute UMA window of a VM, 26 of 32 MiB or six large ones of the T6031,
+        // stays clear of the compute units' records, the SCS compute units, the render
+        // allocators and pass slots, and of each other.
+        #[test]
+        fn shared_compute_uma_windows_are_disjoint_for_both_pool_sizes() {
+            use g16::hw::{client, sizes};
+            use g16::object::Class;
+            for (seeds, windows) in [(sizes::BASE_COMPUTE_SEEDS, 26), (sizes::T6031_COMPUTE_SEEDS, 6)] {
+                assert_eq!(sizes::compute_uma_windows(seeds), windows);
+                let mut o = Objects::new();
+                let pools = PoolSet::new(&mut o, &g16::object::Factory).unwrap();
+                for idx in 0..sizes::EXT_PB_SLOTS {
+                    let local = (sizes::BASE_PB_SLOTS + idx) as u64;
+                    let hw_slot = (sizes::WARM_PB_SLOTS + idx) as u32;
+                    g16::pools::Allocator::new_at(&mut o, &g16::object::Factory, local, hw_slot, pools.heap(), g16::slots::Placement::Base).unwrap();
+                }
+                for k in 0..sizes::RENDER_SLOTS as u64 {
+                    g16::slots::PassSlot::new(&mut o, k, 1, &g16::object::test_cmds(k)).unwrap();
+                }
+                // Each unit's records, with the largest (four-cluster) context store.
+                for k in 0..sizes::COMPUTE_UNITS as u64 {
+                    for (va, size) in [(client::compute_preempt(k), 0x4000), (client::compute_aux(k), 0x4000), (client::compute_context(k), 0x80000)] {
+                        g16::graph::alloc(&mut o, size, Class::Shared, g16::graph::Client::nc(va), 0, false).unwrap();
+                    }
+                }
+                for k in 0..sizes::SCS_COMPUTE_UNITS as u64 {
+                    let scs = g16::slots::Placement::Scs { seeds: g16::rt::MAX_SCS_SEEDS };
+                    g16::slots::ComputeSlot::new_in(&mut o, &g16::object::Factory, k, k as u32, scs, &g16::object::test_unit_cmds(k)).unwrap();
+                }
+                let v = vm(3300 + seeds as u64);
+                let (bind, live, _) = g16::vm::test_live_token();
+                let umas: Vec<_> = (0..windows)
+                    .map(|w| SharedComputeUma::new(&g16::object::Factory, &bind, &v.vm, &live, w % sizes::COMPUTE_UMA_SLOTS, w, seeds).unwrap())
+                    .collect();
+                assert!(SharedComputeUma::new(&g16::object::Factory, &bind, &v.vm, &live, 0, windows, seeds).is_err());
+                let mut aliases = Vec::new();
+                let objects = o.objects.iter().map(|a| &**a).chain(umas.iter().flat_map(|u| [&*u.pool, &*u.pool_state, &*u.page_list]));
+                for a in objects {
+                    if let Some(g) = a.gva {
+                        let base = g - a.offset as u64;
+                        assert!(base >= client::CLIENT_APERTURE.start && base + a.mapped as u64 <= client::CLIENT_APERTURE.end);
+                        aliases.push((base, base + a.mapped as u64));
+                    }
+                }
+                for u in &umas {
+                    assert_eq!(u.seeds, seeds);
+                    let end = u.page_list.gva.unwrap() + 0x4000;
+                    assert!(end <= client::EXT_COMPUTE_REC_BASE, "{seeds}: {end:#x}");
+                    assert!(u.pool.gva.unwrap() >= client::DYNAMIC.end || end <= client::DYNAMIC.start);
+                }
+                aliases.sort();
+                for w in aliases.windows(2) {
+                    assert!(w[0].1 <= w[1].0, "{seeds}: overlap {:x?} {:x?}", w[0], w[1]);
+                }
+                drop(umas);
+                drop(bind);
+                drop(live);
+            }
         }
 
         #[test]
@@ -5659,7 +5803,7 @@ pub mod g16 {
                 assert!(file.load(Ordering::Acquire) < MAX_VMS_PER_FILE, "ENOSPC on create {}", i + 1);
                 let v = vm(3100 + i);
                 let (bind, live, released) = g16::vm::test_live_token_in(&file);
-                let u = SharedComputeUma::new(&g16::object::Factory, &bind, &v.vm, &live, 0, 0).unwrap();
+                let u = SharedComputeUma::new(&g16::object::Factory, &bind, &v.vm, &live, 0, 0, g16::hw::sizes::BASE_COMPUTE_SEEDS).unwrap();
                 let mut o = Objects::new();
                 let mut units = KVec::new();
                 for k in 0..COMPUTE_UNITS {
@@ -6051,6 +6195,8 @@ assert fw_safe_fn.index('self.state.lock()') < fw_safe_fn.index('unit.published(
 assert 'pub(crate) struct ComputeUnitSet {' in resources_source, 'resources.rs must split compute units into per-unit ComputeArenas'
 assert 'pub(crate) struct ComputeCmds {' in resources_source, 'resources.rs must retain device-lifetime ComputeCmds'
 assert 'let cmds = factory.compute_cmds(hw_slot)?;' in resources_source, 'ComputeArena::new must fetch hardware-slot UnitCmds'
+for chip, seeds in [('t8132', 'BASE'), ('t6030', 'BASE'), ('t6031', 'T6031'), ('t8122', 'BASE')]:
+    assert f'compute_seeds: super::sizes::{seeds}_COMPUTE_SEEDS,' in module(hw, chip), f'{chip} shared compute UMA pool'
 assert 'pub(crate) struct SharedComputeUma(' in resources_source, 'resources.rs must share one compute UMA descriptor/pool per VM'
 assert 'ComputeArena::new(factory, bind, vm, live, k, k, placement, shared_uma)?' in resources_source, 'ComputeUnitSet::new must allocate one ComputeArena per unit'
 assert 'for (local, &hw_slot) in hw_slots.iter().enumerate()' in resources_source, 'ComputeUnitSet::new_scs must bind UnitCmds by hw_slot'
