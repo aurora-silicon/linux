@@ -1120,7 +1120,7 @@ gp102_pmu_load(struct nvkm_pmu *pmu, int ver, const struct nvkm_pmu_fwif *fwif)
 	    device->chipset < 0x132 || device->chipset > 0x138)
 		return -ENODEV;
 
-	if (!nvkm_boolopt(device->cfgopt, "NvPmuLs", true))
+	if (!nvkm_boolopt(device->cfgopt, "NvPmuLs", false))
 		return -ENODEV;
 
 	/*

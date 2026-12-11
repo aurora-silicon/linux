@@ -23,6 +23,7 @@
 
 #include <core/firmware.h>
 #include <core/memory.h>
+#include <core/option.h>
 #include <subdev/mmu.h>
 #include <engine/sec2.h>
 
@@ -242,9 +243,20 @@ MODULE_FIRMWARE("nvidia/gp107/acr/bl-1.bin");
 MODULE_FIRMWARE("nvidia/gp107/acr/ucode_load.bin");
 MODULE_FIRMWARE("nvidia/gp107/acr/ucode_load-1.bin");
 
+int
+gp102_acr_hsfw_ctor_v1(struct nvkm_acr *acr, const char *bl, const char *fw,
+		       const char *name, int ver,
+		       const struct nvkm_acr_hsf_fwif *fwif)
+{
+	if (!nvkm_boolopt(acr->subdev.device->cfgopt, "NvPmuLs", false))
+		return -ENODEV;
+
+	return gm200_acr_hsfw_ctor(acr, bl, fw, name, ver, fwif);
+}
+
 static const struct nvkm_acr_hsf_fwif
 gp102_acr_load_fwif[] = {
-	{ 1, gm200_acr_hsfw_ctor, &gp102_acr_load_0, NVKM_ACR_HSF_SEC2, 0, 0x00000010 },
+	{ 1, gp102_acr_hsfw_ctor_v1, &gp102_acr_load_0, NVKM_ACR_HSF_SEC2, 0, 0x00000010 },
 	{ 0, gm200_acr_hsfw_ctor, &gp102_acr_load_0, NVKM_ACR_HSF_SEC2, 0, 0x00000010 },
 	{}
 };

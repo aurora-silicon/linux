@@ -134,7 +134,8 @@ ASAHI_TESTS = {
                                    'drop-rpc-heap-check',
                                    'drop-pmu-power-cap',
                                    'drop-pmu-power-plm-gate',
-                                   'drop-580-msgq-seq'), out()),
+                                   'drop-580-msgq-seq',
+                                   'default-nvpmuls-true'), out()),
     'nouveau-gp10x-iccsense-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-fxp8-8',
                                    'drop-signed-shunt',

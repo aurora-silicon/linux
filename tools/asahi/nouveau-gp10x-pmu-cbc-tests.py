@@ -132,6 +132,11 @@ def build_source(mutation: str | None) -> str:
         new = "rmsg.hdr.seq_id : rmsg.hdr.seq_id;"
         assert old in pmu_rpc_fn, "mutation target missing"
         pmu_rpc_fn = pmu_rpc_fn.replace(old, new, 1)
+    elif mutation == "default-nvpmuls-true":
+        old = 'nvkm_boolopt(device->cfgopt, "NvPmuLs", false)'
+        new = 'nvkm_boolopt(device->cfgopt, "NvPmuLs", true)'
+        assert old in pmu_load_fn, "mutation target missing"
+        pmu_load_fn = pmu_load_fn.replace(old, new, 1)
     elif mutation is not None:
         raise ValueError(f"unknown mutation: {mutation}")
 
@@ -363,7 +368,7 @@ static bool g_sec2_sig2_present;
 static bool g_acr_v1_load_present;
 static bool g_acr_v1_bl_present;
 static bool g_pmu_lsfw_loaded;
-static bool g_nv_pmu_ls_opt = true;
+static int g_nv_pmu_ls_opt = -1; /* -1=default, 0=false, 1=true */
 static bool g_nv_ltc_cbc_opt = true;
 static u64 g_ram_alloc_addr = 0x10000000ULL;
 static int g_ram_alloc_fail;
@@ -393,7 +398,7 @@ static bool nvkm_boolopt(const char *opt, const char *name, bool def)
 {
 	(void)opt;
 	if (!strcmp(name, "NvPmuLs"))
-		return g_nv_pmu_ls_opt;
+		return g_nv_pmu_ls_opt < 0 ? def : (g_nv_pmu_ls_opt != 0);
 	if (!strcmp(name, "NvLtcCbc"))
 		return g_nv_ltc_cbc_opt;
 	return def;
@@ -727,12 +732,21 @@ static void test_pmu_load_gates(void)
 	struct gp102_pmu pmu = { .base.subdev.device = &dev };
 	struct nvkm_pmu_fwif fwif = {};
 
+	/* Default (NvPmuLs unset) MUST stay disabled (opt-in) even with full fw set */
+	g_sec2_sig2_present = true;
+	g_acr_v1_load_present = true;
+	g_acr_v1_bl_present = true;
+	g_pmu_lsfw_loaded = false;
+	g_nv_pmu_ls_opt = -1;
+	assert(gp102_pmu_load(&pmu.base, 0, &fwif) == -ENODEV);
+	assert(!g_pmu_lsfw_loaded);
+
 	/* Missing sec2/sig-2.bin MUST fail closed to prevent mbox 0x17 */
 	g_sec2_sig2_present = false;
 	g_acr_v1_load_present = true;
 	g_acr_v1_bl_present = true;
 	g_pmu_lsfw_loaded = false;
-	g_nv_pmu_ls_opt = true;
+	g_nv_pmu_ls_opt = 1;
 	assert(gp102_pmu_load(&pmu.base, 0, &fwif) == -ENODEV);
 	assert(!g_pmu_lsfw_loaded);
 
@@ -747,19 +761,19 @@ static void test_pmu_load_gates(void)
 	assert(gp102_pmu_load(&pmu.base, 0, &fwif) == -ENODEV);
 	assert(!g_pmu_lsfw_loaded);
 
-	/* Complete set (sec2/sig-2 + acr v1) on GP104 succeeds */
+	/* Complete set (sec2/sig-2 + acr v1) on GP104 with NvPmuLs=1 succeeds */
 	g_acr_v1_bl_present = true;
 	assert(gp102_pmu_load(&pmu.base, 0, &fwif) == 0);
 	assert(g_pmu_lsfw_loaded);
 
 	/* NvPmuLs=0 disables PMU LS cleanly */
 	g_pmu_lsfw_loaded = false;
-	g_nv_pmu_ls_opt = false;
+	g_nv_pmu_ls_opt = 0;
 	assert(gp102_pmu_load(&pmu.base, 0, &fwif) == -ENODEV);
 	assert(!g_pmu_lsfw_loaded);
 
 	/* Non-Pascal chipset (TU102 = 0x162) rejected */
-	g_nv_pmu_ls_opt = true;
+	g_nv_pmu_ls_opt = 1;
 	dev.card_type = 0x160;
 	dev.chipset = 0x162;
 	assert(gp102_pmu_load(&pmu.base, 0, &fwif) == -ENODEV);
@@ -1010,6 +1024,7 @@ def main() -> int:
         "drop-pmu-power-cap",
         "drop-pmu-power-plm-gate",
         "drop-580-msgq-seq",
+        "default-nvpmuls-true",
     ]
 
     def run_in_dir(wd: pathlib.Path) -> int:
