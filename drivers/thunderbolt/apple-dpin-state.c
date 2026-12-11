@@ -15,6 +15,22 @@ const struct apple_dpin_policy apple_dpin_m1 = {
 	.host_policy = TB_HOST_DP_NOTIFY,
 };
 
+/*
+ * M1 Pro/Max (T6000/T6001/T6002): the M1 flow. Both DP IN streams of a host
+ * router feed one ATC PHY and need one link rate, as on the M4: with two
+ * displays behind a dock, a second stream trained at HBR next to an HBR2 one
+ * leaves the first display black with DPTX FIFO errors. A tunnel alone gets
+ * up to HBR3, two get HBR2 and give up lanes rather than rate
+ * (TB_HOST_DP_SHARED_RATE).
+ */
+const struct apple_dpin_policy apple_dpin_m1_shared_rate = {
+	.flow = APPLE_DPIN_CHANGED,
+	.capacity_retry = true,
+	.setup_irqs = true,
+	.defer_new_bringup = true,
+	.host_policy = TB_HOST_DP_NOTIFY | TB_HOST_DP_SHARED_RATE,
+};
+
 const struct apple_dpin_policy apple_dpin_m2 = {
 	.flow = APPLE_DPIN_PRE_POST,
 	/* Capacity retry remains disabled pending M2 hardware qualification. */

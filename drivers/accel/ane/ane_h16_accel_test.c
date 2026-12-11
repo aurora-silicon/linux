@@ -2148,6 +2148,27 @@ static void ane_h16_mmap_nonblocking_entry_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, caller->ret, -EAGAIN);
 }
 
+static void ane_h16_mem_headroom_test(struct kunit *test)
+{
+	const u64 ram_16g = 16ULL * SZ_1G;
+	const u64 ram_128g = 128ULL * SZ_1G;
+	const u64 ram_1g = SZ_1G;
+	const u64 r16 = ane_mem_reserve_bytes(ram_16g);
+
+	KUNIT_EXPECT_EQ(test, ane_mem_reserve_bytes(ram_1g), (u64)SZ_128M);
+	KUNIT_EXPECT_EQ(test, r16, 2ULL * SZ_1G);
+	KUNIT_EXPECT_EQ(test, ane_mem_reserve_bytes(ram_128g), 2ULL * SZ_1G);
+
+	KUNIT_EXPECT_TRUE(test, ane_mem_headroom_ok(r16 + SZ_64M, ram_16g, SZ_64M));
+	KUNIT_EXPECT_FALSE(test, ane_mem_headroom_ok(r16 + SZ_64M, ram_16g, SZ_64M + 1));
+	/* Small allocations (< 1 MiB) stay allowed even below the reserve. */
+	KUNIT_EXPECT_TRUE(test, ane_mem_headroom_ok(r16 - SZ_128M, ram_16g, 0));
+	KUNIT_EXPECT_TRUE(test, ane_mem_headroom_ok(r16 - SZ_128M, ram_16g, SZ_16K));
+	KUNIT_EXPECT_TRUE(test, ane_mem_headroom_ok(r16 - SZ_128M, ram_16g, SZ_1M - 1));
+	KUNIT_EXPECT_FALSE(test, ane_mem_headroom_ok(r16 - SZ_128M, ram_16g, SZ_1M));
+	KUNIT_EXPECT_FALSE(test, ane_mem_headroom_ok(r16, ram_16g, SZ_1M));
+}
+
 static struct kunit_case ane_h16_accel_cases[] = {
 	KUNIT_CASE(ane_h16_load_admission_test),
 	KUNIT_CASE(ane_h16_load_size_test),
@@ -2170,6 +2191,7 @@ static struct kunit_case ane_h16_accel_cases[] = {
 	KUNIT_CASE(ane_h16_exec_sync_unplug_during_wait_test),
 	KUNIT_CASE(ane_h16_dmabuf_guard_test),
 	KUNIT_CASE(ane_h16_mmap_nonblocking_entry_test),
+	KUNIT_CASE(ane_h16_mem_headroom_test),
 	{}
 };
 

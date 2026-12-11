@@ -265,6 +265,78 @@ static const struct dcp_method_entry dcp_methods_27_2[dcpep_num_methods] = {
 };
 
 /*
+ * Firmware 27.2 on the H17P display processor (T8140, J700): the 27.2 table
+ * above with the platform method range A020-A044 renumbered. The H17P build
+ * has three methods fewer there (A020-A022 of the common build have no H17P
+ * counterpart) and numbers A023-A044 three lower; every other ID, and the
+ * request and reply size of every method, is that of the common 27.2 build.
+ * Measured statically on the macOS 27.2 restore image (26B123; 26B131 is the
+ * same) for Mac17,5: the request and reply size of each ID, compared with the
+ * common build's. iomfb_v27_test checks this table against that rule.
+ */
+static const struct dcp_method_entry dcp_methods_27_2_h17p[dcpep_num_methods] = {
+	IOMFB_METHOD("A000", dcpep_late_init_signal),
+	IOMFB_METHOD("A024", dcpep_setup_video_limits),
+	IOMFB_METHOD("A136", iomfbep_a131_pmu_service_matched),
+	IOMFB_METHOD("A137", iomfbep_a132_backlight_service_matched),
+	IOMFB_METHOD("A390", dcpep_set_create_dfb),
+	IOMFB_METHOD("A391", iomfbep_a358_vi_set_temperature_hint),
+	IOMFB_METHOD("A451", dcpep_start_signal),
+	IOMFB_METHOD("A456", dcpep_swap_start),
+	IOMFB_METHOD("A458", dcpep_swap_submit),
+	IOMFB_METHOD("A461", dcpep_set_display_device),
+	IOMFB_METHOD("A462", dcpep_is_main_display),
+	IOMFB_METHOD("A463", dcpep_set_digital_out_mode),
+	IOMFB_METHOD("A473", iomfbep_set_matrix),
+	IOMFB_METHOD("A477", iomfbep_get_color_remap_mode),
+	IOMFB_METHOD("A500", dcpep_set_parameter_dcp),
+	IOMFB_METHOD("A504", dcpep_create_default_fb),
+	IOMFB_METHOD("A034", dcpep_get_dfb_compression_info),
+	IOMFB_METHOD("A033", dcpep_get_dfb_info),
+	IOMFB_METHOD("A103", dcpep_get_dfb_layout),
+	IOMFB_METHOD("A503", dcpep_get_dfb_state),
+	IOMFB_METHOD("A104", dcpep_set_dfb_dimensions),
+	IOMFB_METHOD("A105", dcpep_commit_dfb_info),
+	IOMFB_METHOD("A032", dcpep_dfb_query),
+	IOMFB_METHOD("A385", dcpep_dfb_ready_query),
+	IOMFB_METHOD("A353", dcpep_pipe_query_353),
+	IOMFB_METHOD("A352", dcpep_pipe_set_352),
+	IOMFB_METHOD("A465", dcpep_pipe_cfg_415),
+	IOMFB_METHOD("A030", dcpep_pipe_cfg_031),
+	IOMFB_METHOD("A464", dcpep_pipe_cfg_414),
+	IOMFB_METHOD("A539", dcpep_pipe_query_478),
+	IOMFB_METHOD("A535", dcpep_pipe_query_474),
+	IOMFB_METHOD("A537", dcpep_pipe_set_476),
+	IOMFB_METHOD("A478", iomfbep_set_brightness_correction),
+	IOMFB_METHOD("A508", dcpep_enable_disable_video_power_savings),
+	IOMFB_METHOD("A516", dcpep_first_client_open),
+	IOMFB_METHOD("A517", iomfbep_last_client_close),
+	IOMFB_METHOD("A525", dcpep_set_display_refresh_properties),
+	IOMFB_METHOD("A528", dcpep_flush_supports_power),
+	IOMFB_METHOD("A529", iomfbep_abort_swaps_dcp),
+	IOMFB_METHOD("A534", dcpep_set_power_state),
+	IOMFB_METHOD("A533", dcpep_register_dfb_surface),
+	IOMFB_METHOD("A550", dcpep_unnamed_500),
+	IOMFB_METHOD("A115", dcpep_v27_sleep_a115),
+	IOMFB_METHOD("A492", dcpep_v27_wake_a442),
+	IOMFB_METHOD("A360", dcpep_v27_peer_a360),
+	IOMFB_METHOD("A361", dcpep_v27_peer_a361),
+	IOMFB_METHOD("A362", dcpep_v27_peer_a362),
+	IOMFB_METHOD("A364", dcpep_v27_peer_a364),
+	IOMFB_METHOD("A365", dcpep_v27_peer_a365),
+	IOMFB_METHOD("A366", dcpep_v27_peer_a366),
+	IOMFB_METHOD("A367", dcpep_v27_peer_a367),
+	IOMFB_METHOD("A368", dcpep_v27_peer_a368),
+	IOMFB_METHOD("A369", dcpep_v27_peer_a369),
+	IOMFB_METHOD("A370", dcpep_v27_peer_a370),
+	IOMFB_METHOD("A371", dcpep_v27_peer_a371),
+	IOMFB_METHOD("A372", dcpep_v27_peer_a372),
+	IOMFB_METHOD("A373", dcpep_v27_peer_a373),
+	IOMFB_METHOD("A499", dcpep_v27_peer_a449),
+	IOMFB_METHOD("A007", dcpep_v27_cm_mode_a007),
+};
+
+/*
  * Firmware 27.3: only the methods seen, with the request and reply sizes this
  * driver uses, in a trace of the calls the macOS 27.3 display driver makes to
  * the DCP of a J716s while it starts. Three are one above their 27.2 IDs
@@ -297,6 +369,27 @@ static const struct dcp_method_entry dcp_methods_27_3[dcpep_num_methods] = {
 	IOMFB_METHOD("A529", dcpep_flush_supports_power),
 	IOMFB_METHOD("A534", dcpep_register_dfb_surface),
 };
+
+/*
+ * The table of @compat for the method variant of a display processor whose
+ * match data names one (struct apple_dcp_hw_data.v27_variant); NULL if the
+ * build has no table for that variant, so it is not started.
+ */
+const struct dcp_method_entry *iomfb_v27_variant_methods(const char *compat,
+							 enum dcp_v27_variant variant)
+{
+	switch (variant) {
+	case DCP_V27_VARIANT_COMMON:
+		return iomfb_v27_methods(compat);
+	case DCP_V27_VARIANT_H17P:
+		if (!strcmp(compat, "27.2.0"))
+			return dcp_methods_27_2_h17p;
+		return NULL;
+	case DCP_V27_VARIANT_NONE:
+		return NULL;
+	}
+	return NULL;
+}
 
 const struct dcp_method_entry *iomfb_v27_methods(const char *compat)
 {
@@ -332,7 +425,8 @@ const struct dcp_method_entry *iomfb_v27_methods(const char *compat)
  */
 u32 iomfb_v27_opaque_x_property(const struct dcp_method_entry *methods)
 {
-	if (methods == dcp_methods_27_2 || methods == dcp_methods_27_3)
+	if (methods == dcp_methods_27_2 || methods == dcp_methods_27_2_h17p ||
+	    methods == dcp_methods_27_3)
 		return 0x4f;
 	return 0;
 }
@@ -572,9 +666,10 @@ static bool trampoline_get_frequency_v27(struct apple_dcp *dcp, int tag,
 
 	if (index < dcp->num_firmware_clocks)
 		rate = clk_get_rate(dcp->firmware_clocks[index].clk);
-	else
+	else if (dcp->num_firmware_clocks)
 		dev_err(dcp->dev, "DCP requested undeclared provider clock index %u\n",
 			index);
+	/* Without a table (most external processors) 0 is the answer it expects. */
 	*(__le64 *)out = cpu_to_le64(rate);
 	return true;
 }
@@ -751,19 +846,31 @@ static bool trampoline_buffer_lifecycle_v27(struct apple_dcp *dcp, int tag,
 	return true;
 }
 
-static bool trampoline_ideal_screen_space_v27(struct apple_dcp *dcp, int tag,
-					    void *out, void *in)
+static u32 dcp_v27_ideal_screen_space(const char *dt_gamut,
+				      enum dcp_panel_gamut adt_gamut)
 {
-	const char *gamut;
-	u32 space = 1;
-
-	if (!of_property_read_string(dcp->dev->of_node,
-				     "apple,artwork-display-gamut", &gamut)) {
-		if (!strcmp(gamut, "P3"))
-			space = 2;
-		else if (!strcmp(gamut, "AdobeRGB"))
-			space = 3;
+	if (dt_gamut) {
+		if (!strcmp(dt_gamut, "P3"))
+			return 2;
+		if (!strcmp(dt_gamut, "AdobeRGB"))
+			return 3;
+		return 1;
 	}
+	if (adt_gamut == DCP_PANEL_GAMUT_DISPLAY_P3)
+		return 2;
+	return 1;
+}
+
+static bool trampoline_ideal_screen_space_v27(struct apple_dcp *dcp, int tag,
+					      void *out, void *in)
+{
+	const char *gamut = NULL;
+	u32 space;
+
+	if (of_property_read_string(dcp->dev->of_node,
+				    "apple,artwork-display-gamut", &gamut))
+		gamut = NULL;
+	space = dcp_v27_ideal_screen_space(gamut, dcp->panel.gamut);
 	*(__le32 *)out = cpu_to_le32(space);
 	return true;
 }

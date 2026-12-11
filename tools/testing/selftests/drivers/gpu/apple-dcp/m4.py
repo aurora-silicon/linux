@@ -866,7 +866,10 @@ def backend(root):
     backlight = (root / APPLE / 'dcp_backlight.c').read_text()
     functions = '\n'.join(block(backlight, name) for name in (
         'bool dcp_backlight_active(', 'int dcp_backlight_dpms(',
-        'int dcp_backlight_prepare(', 'bool dcp_backlight_complete('))
+        'int dcp_backlight_prepare(', 'bool dcp_backlight_complete(',
+        'bool dcp_backlight_pending('))
+    bl_wait = next(line for line in backend.splitlines()
+                   if line.startswith('#define DCP_M4_BL_FLIP_WAIT_MS'))
     # The 14.7 panel's nits policy (an M3 internal panel) never runs here.
     if 'static bool dcp_backlight_presents_nits(' in backlight:
         functions = ('static bool iomfb_v14_7_panel_nits(struct apple_dcp *dcp) '
@@ -914,6 +917,13 @@ struct drm_color_ctm { u64 matrix[9]; };
 struct device { void *drvdata; };
 struct device_attribute { int unused; };
 struct work_struct { int unused; };
+struct delayed_work {
+    struct work_struct work;
+    bool pending;
+    unsigned long delay;
+    unsigned queues, mods, cancels;
+};
+#define to_delayed_work(w) container_of((w), struct delayed_work, work)
 static void *dev_get_drvdata(struct device *dev) { return dev->drvdata; }
 static int sysfs_emit(char *buf, const char *fmt, ...)
 {
@@ -931,6 +941,7 @@ static void event(char c)
 static ktime_t clock_ns;
 static ktime_t ktime_get(void) { return clock_ns += 1000; }
 static s64 ktime_us_delta(ktime_t later,ktime_t earlier) { return (later-earlier)/1000; }
+static s64 ktime_ms_delta(ktime_t later,ktime_t earlier) { return (later-earlier)/1000000; }
 struct iomfb_m4;
 struct apple_dcp {
     struct iomfb_m4 *v26_6;
@@ -951,13 +962,15 @@ struct iomfb_m4 {
     struct apple_dcp *owner;
     struct device *dev;
     struct dcp_m4_runtime *runtime;
+    struct delayed_work backlight_work;
+    ktime_t last_flip;
     bool external;
     u64 ctm[9];
     bool ctm_set,ctm_pending;
     int lock,error;
     struct drm_framebuffer *active_fb,*uncertain_fb;
     struct dcp_m4_frame active_frame;
-    u64 flips,blanks;
+    u64 flips,blanks,brightness_swaps;
     struct work_struct adapt_work;
     s64 adapt[9];
     bool adapt_active,adapt_pending;
@@ -966,16 +979,32 @@ struct iomfb_m4 {
     u64 display_off_cycles;
     s64 display_off_us,display_off_us_max,display_on_us,display_on_us_max;
     bool gate_capable,gated;
-    int gate_work;
+    struct delayed_work gate_work;
 };
 /* The power-down after a blank: its scheduling and the power-up before ON. */
 static unsigned power_gate_ms,scheduled,cancelled,ungates,ungate_error,ons_at_ungate;
 static unsigned adapt_queued;
-#define system_dfl_wq NULL
+#define system_dfl_wq ((void *)1)
 static unsigned long msecs_to_jiffies(unsigned ms) { return ms; }
-static bool mod_delayed_work(void *wq,int *work,unsigned long delay)
-{ (void)wq; (void)work; assert(delay==power_gate_ms); scheduled++; return true; }
-static bool cancel_delayed_work(int *work) { (void)work; cancelled++; return false; }
+static bool queue_delayed_work(void *wq,struct delayed_work *dwork,unsigned long delay)
+{
+    (void)wq;
+    if(dwork->pending) return false;
+    dwork->pending=true; dwork->delay=delay; dwork->queues++;
+    return true;
+}
+static bool mod_delayed_work(void *wq,struct delayed_work *dwork,unsigned long delay)
+{
+    if(wq==system_dfl_wq) { assert(delay==power_gate_ms); scheduled++; }
+    dwork->pending=true; dwork->delay=delay; dwork->mods++;
+    return true;
+}
+static bool cancel_delayed_work(struct delayed_work *dwork)
+{
+    bool was=dwork->pending;
+    dwork->pending=false; dwork->cancels++; cancelled++;
+    return was;
+}
 static bool queue_work(void *wq,struct work_struct *work)
 { (void)wq; (void)work; adapt_queued++; return true; }
 static void mutex_lock(int *lock) { assert(!*lock); *lock=1; }
@@ -1067,13 +1096,14 @@ static int dcp_m4_runtime_swap_brightness(struct dcp_m4_runtime *r,
     assert(dcp_m4_swap_take_completion(&swap)==1);
     return 0;
 }
-''' + functions + '\n' + '\n'.join(block(backend, name) for name in (
+''' + functions + '\n' + bl_wait + '\n' + '\n'.join(block(backend, name) for name in (
         'static int iomfb_m4_swap(', 'static s64 iomfb_m4_adapt_clamp(',
         'static void iomfb_m4_matrix(', 'static int iomfb_m4_send_matrix(',
         'bool iomfb_m4_has_ctm(', 'int iomfb_m4_set_ctm(', 'static void iomfb_m4_adapt_work(',
         'static ssize_t panel_adaptation_show(', 'static int iomfb_m4_parse_adaptation(',
         'static ssize_t panel_adaptation_store(',
-        'int iomfb_m4_present_at(', 'int iomfb_m4_present(', 'int iomfb_m4_blank('))
+        'int iomfb_m4_present_at(', 'int iomfb_m4_present(', 'int iomfb_m4_blank(',
+        'static void iomfb_m4_backlight_work(', 'static void iomfb_m4_backlight_kick('))
 
 
 def blank(root):
@@ -1470,6 +1500,144 @@ int main(void)
 '''
 
 
+def backlight_defer(root):
+    """M4 brightness-only swaps defer while frames flow and still run on a static display."""
+    return backend(root) + r'''
+static void run_bl_work(struct iomfb_m4 *dcp)
+{
+    /* The workqueue clears PENDING before running the callback. */
+    dcp->backlight_work.pending = false;
+    iomfb_m4_backlight_work(&dcp->backlight_work.work);
+}
+
+int main(void)
+{
+    struct drm_format_info fmt = {.format = DRM_FORMAT_XRGB8888, .num_planes = 1};
+    struct drm_framebuffer fb = {.format = &fmt, .width = 2560, .height = 1664,
+                                 .pitches = {10240}, .refs = 1};
+    struct apple_dcp owner = {0};
+    struct iomfb_m4 dcp = {.owner = &owner};
+    struct dcp_m4_runtime runtime = {.dcp = &dcp, .wq = (void *)2};
+    struct drm_color_ctm warm = {{1ULL << 32, 0, 0, 0, 0xc0000000ULL, 0, 0, 0, 0x80000000ULL}};
+
+    order = 1;
+    owner.v26_6 = &dcp;
+    dcp.runtime = &runtime;
+    assert(!dcp_bl_init(&owner.backlight.state, 500, true, 120, false, 0));
+
+    /* Pre-first-flip startup surface (last_flip == 0): kick waits, then work swaps. */
+    clock_ns = 100000000LL; /* 100 ms */
+    assert(!dcp_m4_direct_frame(&dcp.active_frame, 0x10000100000ULL, 0x2000000,
+                                2560, 1664, 10240, false));
+    assert(!dcp_bl_request(&owner.backlight.state, 200, false, false));
+    iomfb_m4_backlight_kick(&owner);
+    assert(dcp.backlight_work.pending && dcp.backlight_work.delay == DCP_M4_BL_FLIP_WAIT_MS);
+    assert(dcp.backlight_work.queues == 1);
+    /* Repeated kicks while pending do not push back the deadline (no static starvation). */
+    assert(!dcp_bl_request(&owner.backlight.state, 220, false, false));
+    iomfb_m4_backlight_kick(&owner);
+    assert(dcp.backlight_work.pending && dcp.backlight_work.queues == 1);
+    assert(!dcp.backlight_work.mods && dcp.backlight_work.delay == DCP_M4_BL_FLIP_WAIT_MS);
+    clock_ns += DCP_M4_BL_FLIP_WAIT_MS * 1000000LL;
+    run_bl_work(&dcp);
+    assert(dcp.brightness_swaps == 1 && owner.backlight.state.actual == 220);
+    assert(carried_brightness && carried_nits == 220 && !dcp.backlight_work.pending);
+    assert(!dcp.last_flip); /* brightness-only swap never updates last_flip */
+
+    /* Active 60 Hz flips carry pending brightness: zero brightness-only swaps. */
+    clock_ns = 200000000LL; /* 200 ms */
+    assert(!iomfb_m4_present(&owner, &fb, 0x10000100000ULL, 0x2000000));
+    assert(dcp.last_flip == clock_ns);
+    assert(!dcp_bl_request(&owner.backlight.state, 300, false, false));
+    iomfb_m4_backlight_kick(&owner);
+    assert(dcp.backlight_work.pending && dcp.backlight_work.delay == DCP_M4_BL_FLIP_WAIT_MS);
+    clock_ns += 16000000LL; /* +16 ms: next 60 Hz frame carries 300 nits */
+    assert(!iomfb_m4_present(&owner, &fb, 0x10000100000ULL, 0x2000000));
+    assert(carried_brightness && carried_nits == 300 && owner.backlight.state.actual == 300);
+    assert(dcp.brightness_swaps == 1);
+    /* The stale delayed wakeup sees nothing pending and does nothing. */
+    clock_ns += 9000000LL;
+    run_bl_work(&dcp);
+    assert(dcp.brightness_swaps == 1 && !dcp.backlight_work.pending);
+
+    /* Work firing too soon after a recent flip re-arms for the remaining wait. */
+    clock_ns = dcp.last_flip + 13000000LL; /* 13 ms since last_flip */
+    assert(!dcp_bl_request(&owner.backlight.state, 350, false, false));
+    iomfb_m4_backlight_kick(&owner);
+    run_bl_work(&dcp);
+    assert(dcp.brightness_swaps == 1 && owner.backlight.state.actual == 300);
+    assert(dcp.backlight_work.pending);
+    assert(dcp.backlight_work.delay == DCP_M4_BL_FLIP_WAIT_MS - 13);
+    /* Next frame arrives 4 ms later and carries 350 nits before the re-armed timer. */
+    clock_ns += 4000000LL;
+    assert(!iomfb_m4_present(&owner, &fb, 0x10000100000ULL, 0x2000000));
+    assert(carried_brightness && carried_nits == 350 && owner.backlight.state.actual == 350);
+    assert(dcp.brightness_swaps == 1);
+
+    /* Sub-millisecond boundary (24.9 ms since last_flip): re-arms for 1 ms, never 0. */
+    assert(!dcp_bl_request(&owner.backlight.state, 380, false, false));
+    clock_ns = dcp.last_flip + (DCP_M4_BL_FLIP_WAIT_MS - 1) * 1000000LL + 900000LL;
+    run_bl_work(&dcp);
+    assert(dcp.brightness_swaps == 1 && owner.backlight.state.actual == 350);
+    assert(dcp.backlight_work.pending && dcp.backlight_work.delay == 1);
+    /* Static fallback once DCP_M4_BL_FLIP_WAIT_MS has elapsed since last_flip. */
+    clock_ns += 1000000LL;
+    unsigned kicks_before = cache_kicks;
+    run_bl_work(&dcp);
+    assert(dcp.brightness_swaps == 2 && owner.backlight.state.actual == 380);
+    assert(!dcp.backlight_work.pending && cache_kicks == kicks_before + 1);
+    /* A second brightness write on the static screen is not deferred by the first swap. */
+    assert(!dcp_bl_request(&owner.backlight.state, 400, false, false));
+    iomfb_m4_backlight_kick(&owner);
+    run_bl_work(&dcp);
+    assert(dcp.brightness_swaps == 3 && owner.backlight.state.actual == 400);
+    assert(!dcp.backlight_work.pending);
+
+    /* CRTC-only CTM swap also records last_flip so a following brightness write defers. */
+    clock_ns += 50000000LL;
+    assert(!iomfb_m4_set_ctm(&owner, &warm, true, NULL));
+    assert(dcp.last_flip == clock_ns);
+    assert(!dcp_bl_request(&owner.backlight.state, 410, false, false));
+    clock_ns += 10000000LL; /* 10 ms after CTM swap */
+    run_bl_work(&dcp);
+    assert(dcp.brightness_swaps == 3 && dcp.backlight_work.pending);
+    assert(dcp.backlight_work.delay == DCP_M4_BL_FLIP_WAIT_MS - 10);
+
+    /* Blank cancels pending backlight work and blocks swaps while off/gated/quiescing. */
+    assert(!iomfb_m4_blank(&owner));
+    assert(!dcp.backlight_work.pending && dcp.display_off && !dcp.active_frame.dva);
+    assert(!dcp_bl_request(&owner.backlight.state, 420, false, false));
+    run_bl_work(&dcp);
+    assert(dcp.brightness_swaps == 3 && !dcp.backlight_work.pending);
+
+    /* Guard against powered_off, gated and quiescing even if active_frame were set. */
+    assert(!iomfb_m4_present(&owner, &fb, 0x10000100000ULL, 0x2000000));
+    clock_ns += 50000000LL;
+    assert(!dcp_bl_request(&owner.backlight.state, 430, false, false));
+    dcp.powered_off = true;
+    run_bl_work(&dcp);
+    assert(dcp.brightness_swaps == 3 && !dcp.backlight_work.pending);
+    dcp.powered_off = false;
+    dcp.gated = true;
+    run_bl_work(&dcp);
+    assert(dcp.brightness_swaps == 3 && !dcp.backlight_work.pending);
+    dcp.gated = false;
+    owner.quiescing = true;
+    unsigned q_before = dcp.backlight_work.queues;
+    iomfb_m4_backlight_kick(&owner);
+    assert(dcp.backlight_work.queues == q_before && !dcp.backlight_work.pending);
+    run_bl_work(&dcp);
+    assert(dcp.brightness_swaps == 3 && !dcp.backlight_work.pending);
+
+    (void)scheduled; (void)cancelled; (void)ungates; (void)ons_at_ungate;
+    (void)power_offs; (void)power_ons; (void)matrix_calls; (void)adapt_queued;
+    (void)deferred_kicks;
+    puts("PASS M4 brightness-only swaps defer while frames flow and fall back on a static display");
+    return 0;
+}
+'''
+
+
 # macOS's preferred internal-panel timings (ID 2), horizontal then vertical, in
 # the profile's field order. The J604's also come from its fixture report.
 TIMING_FIELDS = ('Active', 'Total', 'FrontPorch', 'SyncWidth', 'BackPorch',
@@ -1533,6 +1701,151 @@ int main(void)
             }
         }
         printf("PASS %%s: %%s\n", c->name, ret ? "refused" : "adopted");
+    }
+    return 0;
+}
+'''
+
+
+def no_swap_seq(root):
+    """A commit that sends no swap completes with the flip sequence as it stands."""
+    dcp = (root / APPLE / 'dcp.c').read_text()
+    functions = '\n'.join(block(dcp, name) for name in (
+        'static void send_vblank_event(',
+        'static u64 dcp_crtc_next_flip_seq(',
+        'static u64 dcp_crtc_flip_seq_at(',
+        'static void dcp_crtc_send_page_flip_event(',
+        'void dcp_drm_crtc_page_flip(',
+        'void dcp_drm_crtc_no_swap(',
+    ))
+    return r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <limits.h>
+#include <stddef.h>
+typedef uint64_t u64;
+typedef int64_t s64;
+typedef s64 ktime_t;
+#define KTIME_MIN INT64_MIN
+#define NSEC_PER_SEC 1000000000LL
+#define NSEC_PER_USEC 1000LL
+#define DRM_EVENT_VBLANK 0x01
+#define DRM_EVENT_FLIP_COMPLETE 0x02
+#define max_t(type, a, b) ((type)(a) > (type)(b) ? (type)(a) : (type)(b))
+#define ktime_sub(a, b) ((a) - (b))
+#define ktime_to_ns(t) (t)
+#define ktime_sub_us(t, us) ((t) - (s64)(us) * NSEC_PER_USEC)
+#define ktime_us_delta(a, b) (((a) - (b)) / NSEC_PER_USEC)
+static u64 div_u64(u64 n, unsigned d) { return n / d; }
+static u64 div64_u64(u64 n, u64 d) { return n / d; }
+struct timespec64 { s64 tv_sec; long tv_nsec; };
+static struct timespec64 ktime_to_timespec64(ktime_t t)
+{
+    return (struct timespec64){t / NSEC_PER_SEC, t % NSEC_PER_SEC};
+}
+struct drm_display_mode { int hz; };
+static int drm_mode_vrefresh(const struct drm_display_mode *m) { return m->hz; }
+struct drm_device { int event_lock; };
+struct drm_crtc { struct drm_device *dev; struct drm_display_mode mode; };
+struct drm_pending_event { int sent; ktime_t at; };
+struct drm_event { unsigned type; };
+struct drm_event_vblank {
+    struct drm_event base; unsigned tv_sec, tv_usec, sequence;
+};
+struct drm_pending_vblank_event {
+    struct drm_pending_event base; unsigned pipe;
+    union { struct drm_event base; struct drm_event_vblank vbl; } event;
+};
+struct apple_crtc {
+    struct drm_crtc base; struct drm_pending_vblank_event *event;
+    u64 flip_seq; ktime_t flip_seq_time;
+};
+struct apple_dcp { struct apple_crtc *crtc; ktime_t swap_start; };
+#define spin_lock_irqsave(p, flags) do { (flags) = 0; assert(!*(p)); *(p) = 1; } while (0)
+#define spin_unlock_irqrestore(p, flags) do { (void)(flags); assert(*(p)); *(p) = 0; } while (0)
+static unsigned drm_crtc_index(struct drm_crtc *c) { (void)c; return 1; }
+static void drm_send_event_timestamp_locked(struct drm_device *dev,
+                                            struct drm_pending_event *e, ktime_t at)
+{
+    assert(dev->event_lock);
+    assert(!e->sent++);
+    e->at = at;
+}
+static unsigned vblank_events;
+static void drm_crtc_send_vblank_event(struct drm_crtc *c, struct drm_pending_vblank_event *e)
+{
+    assert(c->dev->event_lock);
+    assert(!e->base.sent++);
+    vblank_events++;
+}
+''' + functions + r'''
+
+#define MS(x) ((ktime_t)((x) * 1000000.0))
+static struct drm_device dev;
+static struct apple_crtc crtc = {.base = {.dev = &dev, .mode = {.hz = 60}}};
+static struct apple_dcp dcp = {.crtc = &crtc, .swap_start = KTIME_MIN};
+
+static unsigned flip(ktime_t at)
+{
+    struct drm_pending_vblank_event e = {.event.base.type = DRM_EVENT_FLIP_COMPLETE};
+    crtc.event = &e;
+    dcp_drm_crtc_page_flip(&dcp, at);
+    assert(!crtc.event && e.base.sent == 1 && e.base.at == at && e.pipe == 1);
+    return e.event.vbl.sequence;
+}
+
+static unsigned no_swap(ktime_t at)
+{
+    struct drm_pending_vblank_event e = {.event.base.type = DRM_EVENT_FLIP_COMPLETE};
+    u64 seq = crtc.flip_seq;
+    ktime_t clock = crtc.flip_seq_time;
+    crtc.event = &e;
+    dcp_drm_crtc_no_swap(&dcp, at);
+    assert(!crtc.event && e.base.sent == 1 && e.base.at == at && e.pipe == 1 && !dev.event_lock);
+    assert(e.event.vbl.tv_sec == at / NSEC_PER_SEC);
+    /* The flip clock belongs to the swaps. */
+    assert(crtc.flip_seq == seq && crtc.flip_seq_time == clock);
+    return e.event.vbl.sequence;
+}
+
+int main(void)
+{
+    const double f = 1000.0 / 60;
+    ktime_t t0 = MS(1000);
+
+    /* Before the first flip there is nothing to count from. */
+    assert(no_swap(MS(500)) == 0);
+    assert(flip(t0) == 1);
+    /* Mid-refresh: the sequence stays, it does not drop to 0. */
+    assert(no_swap(t0 + MS(5)) == 1);
+    assert(no_swap(t0 + MS(16)) == 1);
+    /* The next flip one refresh later is still one step on, not two. */
+    assert(flip(t0 + MS(f)) == 2);
+    /* Whole refreshes since the last flip count; the next flip goes past them. */
+    assert(no_swap(t0 + MS(f) + MS(2.5 * f)) == 4);
+    assert(flip(t0 + MS(f) + MS(3 * f)) == 5);
+    /* A no-swap event right after a flip, and one stamped before it. */
+    assert(no_swap(t0 + MS(4 * f)) == 5);
+    assert(no_swap(t0 + MS(3.9 * f)) == 5);
+    /* Long idle: an estimate that the next flip never undercuts. */
+    {
+        unsigned idle = no_swap(t0 + MS(4 * f) + MS(10000));
+        assert(idle == 5 + 600 - 1 || idle == 5 + 600);
+        assert(flip(t0 + MS(4 * f) + MS(10000) + MS(f)) > idle);
+    }
+    /* No refresh rate: no estimate, the sequence still holds. */
+    crtc.base.mode.hz = 0;
+    assert(no_swap(t0 + MS(20000)) == crtc.flip_seq);
+    crtc.base.mode.hz = 60;
+    /* Other event types and no pending event go the way they did. */
+    {
+        struct drm_pending_vblank_event e = {.event.base.type = DRM_EVENT_VBLANK};
+        crtc.event = &e;
+        dcp_drm_crtc_no_swap(&dcp, t0 + MS(20001));
+        assert(!crtc.event && vblank_events == 1 && e.base.sent == 1);
+        dcp_drm_crtc_no_swap(&dcp, t0 + MS(20002));
+        assert(vblank_events == 1 && !dev.event_lock);
     }
     return 0;
 }

@@ -119,4 +119,6 @@ int gk104_therm_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struc
 int gm107_therm_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_therm **);
 int gm200_therm_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_therm **);
 int gp100_therm_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_therm **);
+int gp102_therm_new(struct nvkm_device *device, enum nvkm_subdev_type type, int inst,
+		    struct nvkm_therm **ptherm);
 #endif

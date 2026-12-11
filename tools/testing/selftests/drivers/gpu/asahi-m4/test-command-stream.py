@@ -133,6 +133,7 @@ mod fw {
     #[path="FW_WORK"] pub mod work;
 }
 #[path="FULL_ENCODER"] mod encode;
+#[path="RT_SCS_MOD"] mod rt_scs;
 #[path="RT_MOD"] mod rt;
 READER
 IMPLS
@@ -1038,6 +1039,7 @@ mod render_admission_tests {
 replacements = {'FULL_UAPI': str(BINDINGS), 'READER': reader,
                 'CAPACITIES': capacities, 'FW_GRAPH': str(SOURCE.parent/'fw/graph.rs'),
                 'FW_WORK': str(SOURCE.parent/'fw/work.rs'), 'FULL_ENCODER': str(SOURCE.parent/'encode.rs'),
+                'RT_SCS_MOD': str(SOURCE.parent.parent/'rt_scs.rs'),
                 'RT_MOD': str(SOURCE.parent/'rt.rs'),
                 'IMPLS': '\n'.join('unsafe impl AnyBitPattern for uapi::' + name + ' {}' for name in names),
                 'PRODUCTION_CONSTANTS': constants,

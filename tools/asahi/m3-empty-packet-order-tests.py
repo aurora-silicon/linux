@@ -57,13 +57,13 @@ def build_harness(mutation=None):
             1,
         )
     elif mutation == 'coalesce-past-empty':
-        needle = ('if position>0 && (candidate.commands.is_empty()\n'
-                  '                || !policy::may_join(render,*start,candidate.vm.same(&packet.vm),\n'
+        needle = ('if position>0 && (self.solo_next || candidate.commands.is_empty()\n'
+                  '                || !policy::may_join(*start,candidate.vm.same(&packet.vm),\n'
                   '                    candidate.urgency==packet.urgency))')
         assert needle in next_batch_fn
         next_batch_fn = next_batch_fn.replace(
             needle,
-            'if position>0 && !policy::may_join(render,*start,candidate.vm.same(&packet.vm),candidate.urgency==packet.urgency)',
+            'if position>0 && (self.solo_next || !policy::may_join(*start,candidate.vm.same(&packet.vm),candidate.urgency==packet.urgency))',
             1,
         )
     elif mutation is not None:
@@ -135,7 +135,8 @@ pub mod m3 {{
         use crate::Soc;
         pub fn mixed_batch() -> bool {{ false }}
         pub fn render_batch_size() -> usize {{ 4 }}
-        pub fn compute_batch_size() -> usize {{ 4 }}
+        pub fn compute_batch_size(_profile: ()) -> usize {{ 4 }}
+        pub fn compute_batch_overridden() -> bool {{ false }}
         pub fn render_batch_budget_ns(_soc: &Soc) -> Option<u64> {{ Some(10_000_000) }}
     }}
     pub mod m3_compute_storage {{
@@ -195,6 +196,8 @@ pub mod m3 {{
                 self.retired_count.fetch_add(1, Ordering::SeqCst);
             }}
             pub fn release_guard(&self) {{ self.guard_released.store(true, Ordering::SeqCst); }}
+            pub fn mark_published(&self) {{}}
+            pub fn clear_published(&self) {{}}
             pub fn fail_packet(&self, err: Error) {{ *self.failed_err.lock().unwrap() = Some(err); }}
             pub fn finish(&self, res: Result) {{
                 match res {{
@@ -217,8 +220,13 @@ pub mod m3 {{
 }}
 
 pub struct Soc {{ pub chip_id: u32 }}
+pub struct Firmware;
+impl Firmware {{ pub fn profile(&self) -> () {{}} }}
 pub struct Device {{ pub soc: Soc }}
-impl Device {{ pub fn soc(&self) -> &Soc {{ &self.soc }} }}
+impl Device {{
+    pub fn soc(&self) -> &Soc {{ &self.soc }}
+    pub fn firmware(&self) -> Firmware {{ Firmware }}
+}}
 pub struct PassCost;
 impl PassCost {{ pub fn get(&self, _vm: u32) -> Option<u64> {{ Some(1_000_000) }} }}
 pub struct Drm;
@@ -256,6 +264,8 @@ pub struct Inner {{
     pub device: Device,
     pub drm: Drm,
     pub pass_cost: PassCost,
+    pub compute_cost: PassCost,
+    pub solo_next: bool,
     pub render_initialized: bool,
     pub fault_captured: bool,
     pub t8122_verdict: bool,
@@ -313,6 +323,8 @@ impl Runtime {{
                 device: Device {{ soc: Soc {{ chip_id: 0x8122 }} }},
                 drm: Drm,
                 pass_cost: PassCost,
+                compute_cost: PassCost,
+                solo_next: false,
                 render_initialized: true,
                 fault_captured: false,
                 t8122_verdict: false,

@@ -52,8 +52,6 @@ pub(crate) const G18_MAX_RENDER_DIMENSION: u32 = 16384;
 pub(crate) const G18_AUX_FB_FLAGS: u64 = 0x30c000;
 /// Native main-pass tile flags (+8d2/+8d3), witnessed in colour-a/b and gears-g1.
 pub(crate) const G18_MAIN_TILE_FLAGS: u64 = 0xc0_0000;
-/// One-sample PPP multisample control; the only value `g18_render` admits.
-pub(crate) const G18_MULTISAMPLE_CONTROL: u64 = 0x88;
 
 // drm_asahi_render_flags (include/uapi/drm/asahi_drm.h:859-895).
 const RENDER_PROCESS_EMPTY_TILES: u32 = 1 << 1;
@@ -249,13 +247,13 @@ pub(crate) fn g18_vdm_compact(vdm_base: u64) -> Option<u64> {
 /// D32/S8 attachments to that render geometry. Gallium currently allocates
 /// them uncompressed; compressed multisample metadata remains unadmitted.
 fn is_multisample_command(command: &g17_uapi::UapiRenderCommand) -> bool {
-    let (utile, positions) = match command.samples {
-        2 => (g18_render::G18_MSAA2_UTILE, g18_render::G18_MSAA2_MULTISAMPLE_CONTROL),
-        4 => (g18_render::G18_MSAA4_UTILE, g18_render::G18_MSAA4_MULTISAMPLE_CONTROL),
+    let (utile, positions_mask) = match command.samples {
+        2 => (g18_render::G18_MSAA2_UTILE, g18_render::G18_MULTISAMPLE_CONTROL_2X_MASK),
+        4 => (g18_render::G18_MSAA4_UTILE, g18_render::G18_MULTISAMPLE_CONTROL_4X_MASK),
         _ => return false,
     };
     (command.utile_width, command.utile_height) == utile
-        && command.multisample_control == positions
+        && command.multisample_control & !positions_mask == 0
         && matches!(command.sample_size,
             g18_render::G18_MSAA4_SAMPLE_SIZE | g18_render::G18_MSAA_WIDE_SAMPLE_SIZE
                 | g18_render::G18_MSAA_MRT_SAMPLE_SIZE)
@@ -380,7 +378,7 @@ fn admit_envelope(command: &g17_uapi::UapiRenderCommand, msaa4: bool)
         if (command.utile_width, command.utile_height) != (32, 32) {
             return Err(R::Utile(command.utile_width, command.utile_height));
         }
-        if command.multisample_control != G18_MULTISAMPLE_CONTROL {
+        if command.multisample_control & !g18_render::G18_MULTISAMPLE_CONTROL_1X_MASK != 0 {
             return Err(R::MultisampleControl(command.multisample_control));
         }
     }

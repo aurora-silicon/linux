@@ -1004,6 +1004,70 @@ static void v27_older_firmware_not_v27_test(struct kunit *test)
 }
 
 /*
+ * H17P 27.2 table = the common 27.2 table with the platform range A023-A044
+ * numbered three lower (A020-A022 of the common build have no H17P
+ * counterpart); every other ID is the common one. Checked entry by entry, so
+ * an edit to either table that breaks the rule fails here.
+ */
+static void v27_h17p_27_2_table_test(struct kunit *test)
+{
+	const struct dcp_method_entry *common = iomfb_v27_methods("27.2.0");
+	const struct dcp_method_entry *h17p =
+		iomfb_v27_variant_methods("27.2.0", DCP_V27_VARIANT_H17P);
+	unsigned int i, shifted = 0, num_missing;
+
+	KUNIT_ASSERT_NOT_NULL(test, common);
+	KUNIT_ASSERT_NOT_NULL(test, h17p);
+	KUNIT_EXPECT_PTR_NE(test, h17p, common);
+	for (i = 0; i < dcpep_num_methods; i++) {
+		char want[4];
+		unsigned int id;
+
+		memcpy(want, common[i].tag, 4);
+		if (want[0] == 'A' && want[1] == '0') {
+			id = (want[2] - '0') * 10 + (want[3] - '0');
+			KUNIT_EXPECT_FALSE(test, id >= 20 && id <= 22);
+			if (id >= 23 && id <= 44) {
+				id -= 3;
+				want[2] = '0' + id / 10;
+				want[3] = '0' + id % 10;
+				shifted++;
+			}
+		}
+		KUNIT_EXPECT_MEMEQ_MSG(test, h17p[i].tag, want, 4, "method %u", i);
+	}
+	KUNIT_EXPECT_EQ(test, shifted, 5U);
+
+	/* The five that move, by name. */
+	KUNIT_EXPECT_MEMEQ(test, h17p[dcpep_setup_video_limits].tag, "A024", 4);
+	KUNIT_EXPECT_MEMEQ(test, h17p[dcpep_pipe_cfg_031].tag, "A030", 4);
+	KUNIT_EXPECT_MEMEQ(test, h17p[dcpep_dfb_query].tag, "A032", 4);
+	KUNIT_EXPECT_MEMEQ(test, h17p[dcpep_get_dfb_info].tag, "A033", 4);
+	KUNIT_EXPECT_MEMEQ(test, h17p[dcpep_get_dfb_compression_info].tag, "A034", 4);
+
+	KUNIT_EXPECT_PTR_EQ(test, iomfb_v27_missing_method(h17p, &num_missing), NULL);
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_methods_renumbered(h17p));
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_sleep_methods_complete(h17p));
+	KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_property(h17p), 0x4fU);
+}
+
+/* Only 27.2 has an H17P table; the common variant is the compat lookup. */
+static void v27_variant_lookup_test(struct kunit *test)
+{
+	static const char *const builds[] = { "27.0.0", "27.2.0", "27.3.0", "28.0.0" };
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(builds); i++)
+		KUNIT_EXPECT_PTR_EQ(test,
+				    iomfb_v27_variant_methods(builds[i], DCP_V27_VARIANT_COMMON),
+				    iomfb_v27_methods(builds[i]));
+	KUNIT_EXPECT_NULL(test, iomfb_v27_variant_methods("27.0.0", DCP_V27_VARIANT_H17P));
+	KUNIT_EXPECT_NULL(test, iomfb_v27_variant_methods("27.3.0", DCP_V27_VARIANT_H17P));
+	KUNIT_EXPECT_NULL(test, iomfb_v27_variant_methods("28.0.0", DCP_V27_VARIANT_H17P));
+	KUNIT_EXPECT_NULL(test, iomfb_v27_variant_methods("27.2.0", DCP_V27_VARIANT_NONE));
+}
+
+/*
  * The opaque-X property id comes with the build's method table: 0x4f on
  * 27.3 (measured, linux#1878) and on 27.2 (measured on the K114s,
  * linux#4663), none on 27.0.
@@ -1568,6 +1632,58 @@ static void v27_hdmi_pq_from_sdr_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp_hdmi_pq_from_sdr(dcp, true));
 }
 
+/*
+ * VRR_ENABLED alone sets the mode of a 27.x external output again: not with
+ * a mode set of its own, without a display, or on a panel or older firmware.
+ */
+static void v27_vrr_reselect_test(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct apple_connector *con = kunit_kzalloc(test, sizeof(*con), GFP_KERNEL);
+	struct drm_crtc_state *old = kunit_kzalloc(test, sizeof(*old), GFP_KERNEL);
+	struct drm_crtc_state *new = kunit_kzalloc(test, sizeof(*new), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, con);
+	KUNIT_ASSERT_NOT_NULL(test, old);
+	KUNIT_ASSERT_NOT_NULL(test, new);
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_HDMIA;
+	dcp->connector = con;
+	con->connected = true;
+	dcp->mode_state.valid = true;
+	old->active = true;
+	new->active = true;
+
+	KUNIT_EXPECT_FALSE(test, dcp_vrr_reselect_due(dcp, old, new));
+	/* Fullscreen: on, and off again. */
+	new->vrr_enabled = true;
+	KUNIT_EXPECT_TRUE(test, dcp_vrr_reselect_due(dcp, old, new));
+	KUNIT_EXPECT_TRUE(test, dcp_vrr_reselect_due(dcp, new, old));
+	KUNIT_EXPECT_FALSE(test, dcp_vrr_reselect_due(dcp, NULL, new));
+
+	new->mode_changed = true;
+	KUNIT_EXPECT_FALSE(test, dcp_vrr_reselect_due(dcp, old, new));
+	new->mode_changed = false;
+	new->active = false;
+	KUNIT_EXPECT_FALSE(test, dcp_vrr_reselect_due(dcp, old, new));
+	new->active = true;
+	con->connected = false;
+	KUNIT_EXPECT_FALSE(test, dcp_vrr_reselect_due(dcp, old, new));
+	con->connected = true;
+	dcp->mode_state.valid = false;
+	KUNIT_EXPECT_FALSE(test, dcp_vrr_reselect_due(dcp, old, new));
+	dcp->mode_state.valid = true;
+
+	dcp->main_display = true;
+	KUNIT_EXPECT_FALSE(test, dcp_vrr_reselect_due(dcp, old, new));
+	dcp->main_display = false;
+	dcp->fw_compat = DCP_FIRMWARE_V_26_6_DESKTOP;
+	KUNIT_EXPECT_FALSE(test, dcp_vrr_reselect_due(dcp, old, new));
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	KUNIT_EXPECT_TRUE(test, dcp_vrr_reselect_due(dcp, old, new));
+}
+
 static void v27_external_backlight_apply_test(struct kunit *test)
 {
 	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
@@ -1664,6 +1780,8 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_unusable_table_refuses_test),
 	KUNIT_CASE(v27_older_firmware_not_v27_test),
 	KUNIT_CASE(v27_opaque_x_property_test),
+	KUNIT_CASE(v27_h17p_27_2_table_test),
+	KUNIT_CASE(v27_variant_lookup_test),
 	KUNIT_CASE(v27_opaque_x_id_gate_test),
 	KUNIT_CASE(v27_opaque_x_refusal_not_fatal_test),
 	KUNIT_CASE(v27_opaque_x_primary_formats_test),
@@ -1682,6 +1800,7 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_idle_skips_scaled_geometry_test),
 	KUNIT_CASE(v27_idle_dirtyfb_commits_on_replay_capable_fb_test),
 	KUNIT_CASE(v27_hdmi_pq_from_sdr_test),
+	KUNIT_CASE(v27_vrr_reselect_test),
 	KUNIT_CASE(v27_external_backlight_apply_test),
 	KUNIT_CASE(v27_external_backlight_update_test),
 	{}
