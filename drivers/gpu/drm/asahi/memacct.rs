@@ -15,8 +15,12 @@
 //!   reference, which keeps only the `mm_struct` itself). While the object's backing
 //!   is held (by the GPU, a CPU mapping, a dma-buf pin or a kernel vmap), its pages
 //!   are added to that mm's `MM_SHMEMPAGES` counter.
-//!   They are shmem pages, so this is where `oom_badness()`, the OOM report's
-//!   `rss_shmem` column and `RssShmem`/`VmRSS` in `/proc/<pid>/status` look. Pages
+//!   For shmem GEM objects they are shmem pages; `GEM_USERPTR` objects also charge
+//!   `MM_SHMEMPAGES` so `oom_badness()` still sees long-term pinned file or unmapped
+//!   pages even after CPU PTEs are unmapped (intentionally trading possible double
+//!   counting while CPU-mapped so OOM targets the GPU pinner rather than the
+//!   compositor). `oom_badness()`, the OOM report's `rss_shmem` column and
+//!   `RssShmem`/`VmRSS` in `/proc/<pid>/status` all read this counter. Pages
 //!   are uncharged when the last holder releases the backing (idle reclaim and purge
 //!   among them) and when the object is freed; the mm reference is dropped after the
 //!   last uncharge, so the counter is back to its own value before `__mmdrop()`
@@ -44,14 +48,16 @@
 //!   memory is pinned without `RLIMIT_MEMLOCK`.
 //!
 //! Imported dma-bufs are charged to their exporter and are not counted here.
-//! Kernel objects a client's queue creation builds (on G17, its context) are charged to
-//! that client as its held memory, whatever the limits, and their pages to its memory
-//! cgroup ([`Client::charging`]). The G17 object pool's objects are the exception: their
-//! pages stay the pool's, which recycles them across clients, and a client is charged its
-//! held memory only while it holds one. Kernel objects built later, when a submission is
-//! published, and global kernel objects (firmware heaps and boot structures) count
-//! towards the device total and its limit, but are attributed to no process: a failure
-//! after a submission was accepted would lose the device.
+//! Kernel objects a client's ioctls build for its queues (on G17, its context at queue
+//! creation, and its compute pool pages and descriptor rings at a compute SUBMIT) are
+//! charged to that client as its held memory, whatever the limits, and their pages to its
+//! memory cgroup ([`Client::charging`]). The G17 object pool's objects are the exception:
+//! their pages stay the pool's, which recycles them across clients, and a client is charged
+//! its held memory only while it holds one. Kernel objects built later, when a submission is
+//! published, and device memory (firmware heaps and boot structures, and objects that
+//! outlive the client that caused them, [`device_memory`]) count towards the device total
+//! and its limit, but are attributed to no process: a failure after a submission was
+//! accepted would lose the device.
 
 use core::sync::atomic::{
     AtomicBool,
@@ -1092,12 +1098,20 @@ mod tests {
     }
 
     #[test]
-    fn charging_restores_the_memory_cgroup() -> Result {
+    fn device_memory_is_charged_to_the_root_cgroup() -> Result {
         let a = Client::new()?;
-        // Nested scopes restore what they replaced; a kernel thread's is none.
-        let inner = a.charging(|| a.charging(|| 7));
-        assert_eq!(inner, 7);
-        // SAFETY: Replaces and at once restores the current task's active memory cgroup.
+        // Inside a client's scope too: device memory goes to the root cgroup, and both scopes
+        // are restored.
+        let active = a.charging(|| device_memory(|| {
+            // SAFETY: Reads the active memory cgroup by replacing it and at once restoring it.
+            let active = unsafe { asahi_memcg_enter(core::ptr::null_mut()) };
+            // SAFETY: Restores it.
+            unsafe { asahi_memcg_leave(active) };
+            active
+        }));
+        // SAFETY: As above. Without memory cgroups the root, like the active one, is null.
+        assert_eq!(active, unsafe { asahi_memcg_root() });
+        // SAFETY: As above.
         let old = unsafe { asahi_memcg_enter(core::ptr::null_mut()) };
         // SAFETY: Restores it.
         unsafe { asahi_memcg_leave(old) };
@@ -1241,6 +1255,20 @@ mod tests {
         CEILING.held_limit.store(0, Ordering::Relaxed);
         CEILING.populate(u64::MAX, |_| panic!("evicted without a ceiling"), || Ok(()))?;
         drop(kernel);
+        Ok(())
+    }
+
+    #[test]
+    fn charging_restores_the_memory_cgroup() -> Result {
+        let a = Client::new()?;
+        // Nested scopes restore what they replaced; a kernel thread's is none.
+        let inner = a.charging(|| a.charging(|| 7));
+        assert_eq!(inner, 7);
+        // SAFETY: Replaces and at once restores the current task's active memory cgroup.
+        let old = unsafe { asahi_memcg_enter(core::ptr::null_mut()) };
+        // SAFETY: Restores it.
+        unsafe { asahi_memcg_leave(old) };
+        assert!(old.is_null());
         Ok(())
     }
 

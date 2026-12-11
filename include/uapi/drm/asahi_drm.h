@@ -696,6 +696,27 @@ enum drm_asahi_feature {
  */
 #define DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS ((1ULL) << 53)
 
+/*
+ * DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS: G18: render commands accept
+ * arbitrary packed 4-bit (x, y) sample positions in multisample_control
+ * within the active sample count's byte mask (0xff for 1x, 0xffff for 2x,
+ * 0xffffffff for 4x), rather than only the default positions (0x88, 0x44cc,
+ * 0xeaa26e26). Without this bit, non-default sample positions are refused
+ * with ENOTSUPP. A feature bit like those of enum drm_asahi_feature,
+ * defined here like bit 32.
+ */
+#define DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS ((1ULL) << 54)
+
+/*
+ * DRM_ASAHI_FEATURE_G18_LAYERED_MSAA_48B: G18: layered (2..=2048 layers)
+ * 2x and 4x multisampled renders accept 48-byte samples (96 KiB tiles) and
+ * optional uncompressed depth/stencil attachments, besides the earlier 8- and
+ * 16-byte color-only layered MSAA envelope. Without this bit, userspace must
+ * keep layered MSAA passes within the 32 KiB / 16-byte envelope. A feature
+ * bit like those of enum drm_asahi_feature, defined here like bit 32.
+ */
+#define DRM_ASAHI_FEATURE_G18_LAYERED_MSAA_48B ((1ULL) << 55)
+
 #define DRM_ASAHI_PARAM_GROUP_VM_STATUS 1
 #define DRM_ASAHI_PARAM_GROUP_QUEUE_LIMITS 2
 

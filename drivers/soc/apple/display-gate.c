@@ -1066,6 +1066,148 @@ static int __init gate_gpu_agx_entry(struct of_changeset *cs, struct device_node
 	return ret;
 }
 
+/* Sets @name on @np to a copy of @len bytes at @value, kept for good once applied. */
+static int __init gate_set_bytes(struct of_changeset *cs, struct device_node *np,
+				 const char *name, const void *value, int len)
+{
+	struct property *prop = kzalloc_obj(*prop);
+	void *copy = kmemdup(value, len, GFP_KERNEL);
+
+	if (!prop || !copy) {
+		kfree(prop);
+		kfree(copy);
+		return -ENOMEM;
+	}
+	prop->name = (char *)name;
+	prop->length = len;
+	prop->value = copy;
+	return of_changeset_update_property(cs, np, prop);
+}
+
+/*
+ * The T6030 engines with a PMP request of their own in the overlay: the
+ * request's report entry (reg, the engine's soc-device record) and, for an
+ * engine whose driver finds the request by name while its power domains are
+ * unnamed, how many domains it has and the names to give them, "perf" last.
+ * The JPEG and AVD drivers look up "core" and "perf"; the ANE's H16 backend
+ * takes a sixth domain only when it is named "perf" (ane_h16_acquire()), with
+ * its own five named as T6041's are.
+ */
+struct gate_t6030_engine {
+	const char *compat;
+	u32 entry;
+	int unnamed;
+	const char *names;
+	int names_len;
+};
+
+static const char gate_ane_names[] __initconst = "sys\0cpu\0mpm\0td\0base\0perf";
+static const char gate_core_perf[] __initconst = "core\0perf";
+
+static const struct gate_t6030_engine gate_t6030_engines[] __initconst = {
+	{ "apple,t6030-ane", 0x5, 5, gate_ane_names, sizeof(gate_ane_names) },
+	{ "apple,t6030-isp", 0x6 },
+	{ "apple,t6030-ave", 0xa },
+	{ "apple,t6030-avd", 0xb, 1, gate_core_perf, sizeof(gate_core_perf) },
+	{ "apple,t6030-scaler", 0xc },
+	{ "apple,t6030-jpeg", 0xd, 1, gate_core_perf, sizeof(gate_core_perf) },
+};
+
+/*
+ * Adds the PMP request @entry after @np's own power domains, named "perf" when
+ * the domains are named, so the engine's driver makes the request while the
+ * engine runs. An engine whose domains are not all single-cell, that lists
+ * the request already, or whose driver needs names it can't be given (an
+ * unexpected count of unnamed domains) is left as it is.
+ */
+static int __init gate_t6030_engine_link(struct of_changeset *cs, struct device_node *np,
+					 const struct gate_t6030_engine *e, phandle entry)
+{
+	const char *names;
+	const __be32 *pd;
+	int len, nlen, n, i, ret;
+	__be32 *pds;
+	char *nv;
+
+	if (!of_device_is_available(np))
+		return 0;
+	pd = of_get_property(np, "power-domains", &len);
+	n = of_count_phandle_with_args(np, "power-domains", "#power-domain-cells");
+	if (!pd || n < 1 || len != n * (int)sizeof(*pd))
+		return 0;
+	for (i = 0; i < n; i++)
+		if (be32_to_cpup(pd + i) == entry)
+			return 0;
+	names = of_get_property(np, "power-domain-names", &nlen);
+	if (names && of_property_count_strings(np, "power-domain-names") != n)
+		return 0;
+	if (!names && e->names && n != e->unnamed)
+		return 0;
+
+	pds = kmalloc_array(n + 1, sizeof(*pds), GFP_KERNEL);
+	if (!pds)
+		return -ENOMEM;
+	memcpy(pds, pd, len);
+	pds[n] = cpu_to_be32(entry);
+	ret = gate_set_bytes(cs, np, "power-domains", pds, len + sizeof(*pds));
+	kfree(pds);
+	if (ret)
+		return ret;
+
+	if (names) {
+		nv = kmalloc(nlen + sizeof("perf"), GFP_KERNEL);
+		if (!nv)
+			return -ENOMEM;
+		memcpy(nv, names, nlen);
+		memcpy(nv + nlen, "perf", sizeof("perf"));
+		ret = gate_set_bytes(cs, np, "power-domain-names", nv, nlen + sizeof("perf"));
+		kfree(nv);
+	} else if (e->names) {
+		ret = gate_set_bytes(cs, np, "power-domain-names", e->names, e->names_len);
+	}
+	return ret;
+}
+
+/*
+ * The T6030 media engines (JPEG, AVE, AVD, the scaler), the ISP and the ANE
+ * request their soc-device from the PMP while they run, as their macOS drivers
+ * do: each gets the overlay's report entry for it as an extra power domain.
+ * Only where this kernel starts the PMP, as for the GPU's request.
+ */
+static int __init gate_t6030_engines_link(struct of_changeset *cs, struct device_node *report)
+{
+	struct device_node *child, *np;
+	unsigned int i;
+	int ret = 0;
+	u32 id;
+
+	if (!IS_ENABLED(CONFIG_APPLE_T6030_GPU_PMP_LINK) || gate_soc != &gate_t6030 || !report)
+		return 0;
+	for (i = 0; i < ARRAY_SIZE(gate_t6030_engines) && !ret; i++) {
+		const struct gate_t6030_engine *e = &gate_t6030_engines[i];
+		phandle entry = 0;
+
+		for_each_available_child_of_node(report, child) {
+			if (of_node_name_eq(child, "report") &&
+			    !of_property_read_u32(child, "reg", &id) && id == e->entry) {
+				entry = child->phandle;
+				of_node_put(child);
+				break;
+			}
+		}
+		if (!entry)
+			continue;
+		for_each_compatible_node(np, NULL, e->compat) {
+			ret = gate_t6030_engine_link(cs, np, e, entry);
+			if (ret) {
+				of_node_put(np);
+				break;
+			}
+		}
+	}
+	return ret;
+}
+
 /* Adds the boolean @name to @np unless it is there already. */
 static int __init gate_add_bool(struct of_changeset *cs, struct device_node *np,
 				const char *name)
@@ -1183,6 +1325,8 @@ static int __init gate_pmp_apply(struct device_node *dcp, struct device_node **p
 		ret = gate_gpu_pmp_link(&gate_pmp_cs, pmp);
 	if (!ret)
 		ret = gate_gpu_agx_entry(&gate_pmp_cs, report);
+	if (!ret)
+		ret = gate_t6030_engines_link(&gate_pmp_cs, report);
 	if (!ret)
 		ret = gate_cpufreq_fast_die(&gate_pmp_cs, report);
 	/* The DART and mailbox interrupt parent lives in the base tree. */

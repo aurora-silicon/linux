@@ -177,6 +177,28 @@ pub(crate) const fn compute_resources_feature(admit_compute: bool) -> u64 {
     }
 }
 
+/// Feature bit for custom packed sample locations in `multisample_control`
+/// across 1x/2x/4x renders. Advertised when the G18 DRM adapter admits MSAA
+/// renders, and omitted when MSAA is disabled.
+pub(crate) const fn sample_locations_feature(admit_msaa4: bool) -> u64 {
+    if admit_msaa4 {
+        uapi::DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS as u64
+    } else {
+        0
+    }
+}
+
+/// Feature bit for layered 2x/4x MSAA 48-byte (96 KiB tile) MRT renders and
+/// uncompressed layered MSAA depth/stencil attachments. Advertised when the
+/// G18 DRM adapter admits MSAA renders, and omitted when MSAA is disabled.
+pub(crate) const fn layered_msaa_48b_feature(admit_msaa4: bool) -> u64 {
+    if admit_msaa4 {
+        uapi::DRM_ASAHI_FEATURE_G18_LAYERED_MSAA_48B as u64
+    } else {
+        0
+    }
+}
+
 pub(crate) struct G18DrmGpu {
     runtime: Arc<dyn G18DrmRuntime>,
     /// Serializes job-sink calls across every queue of this device.
@@ -257,6 +279,8 @@ impl gpu::Gpu for G18DrmGpu {
             params.features |= uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH as u64;
         }
         params.features |= compute_resources_feature(self.config.admit_compute);
+        params.features |= sample_locations_feature(self.config.admit_msaa4);
+        params.features |= layered_msaa_48b_feature(self.config.admit_msaa4);
         params.features |= uapi::DRM_ASAHI_FEATURE_G18_NATIVE_TILE_SAMPLES as u64;
         params.features |= uapi::DRM_ASAHI_FEATURE_ASYNC_SUBMIT as u64;
         Ok(())
