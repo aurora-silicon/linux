@@ -8,8 +8,10 @@
  * This file is released under the GPL.
  */
 
+#include <linux/arch_topology.h>
 #include <linux/completion.h>
 #include <linux/err.h>
+#include <linux/highmem.h>
 #include <linux/module.h>
 #include <linux/hex.h>
 #include <linux/init.h>
@@ -28,6 +30,8 @@
 #include <linux/backing-dev.h>
 #include <linux/atomic.h>
 #include <linux/scatterlist.h>
+#include <linux/sched/topology.h>
+#include <uapi/linux/sched/types.h>
 #include <linux/rbtree.h>
 #include <linux/ctype.h>
 #include <asm/page.h>
@@ -83,7 +87,10 @@ struct dm_crypt_io {
 	u8 *integrity_metadata;
 	bool integrity_metadata_from_pool:1;
 
-	struct work_struct work;
+	union {
+		struct work_struct work;
+		struct kthread_work kwork;
+	};
 
 	struct convert_context ctx;
 
@@ -153,6 +160,11 @@ enum cipher_flags {
 	CRYPT_KEY_MAC_SIZE_SET,		/* The integrity_key_size option was used */
 };
 
+struct kcryptd_pcore_worker {
+	struct kthread_worker *worker;
+	unsigned int cpu;
+};
+
 /*
  * The fields in here must be read only after initialization.
  */
@@ -164,6 +176,11 @@ struct crypt_config {
 
 	struct workqueue_struct *io_queue;
 	struct workqueue_struct *crypt_queue;
+	struct kcryptd_pcore_worker *pcore_workers;
+	unsigned int nr_pcores;
+	atomic_t pcore_rr;
+	bool fast_xts;
+	bool nonrot;
 
 	spinlock_t write_thread_lock;
 	struct task_struct *write_thread;
@@ -268,8 +285,10 @@ static unsigned get_max_request_sectors(struct dm_target *ti, struct bio *bio, b
 		val = min_not_zero(READ_ONCE(max_write_size),
 				   DM_CRYPT_DEFAULT_MAX_WRITE_SIZE);
 	} else {
-		val = min_not_zero(READ_ONCE(max_read_size),
-				   DM_CRYPT_DEFAULT_MAX_READ_SIZE);
+		val = READ_ONCE(max_read_size);
+		if (!val)
+			val = cc->fast_xts ?
+				SZ_256K : DM_CRYPT_DEFAULT_MAX_READ_SIZE;
 	}
 
 	if (wrt || cc->used_tag_size)
@@ -1509,6 +1528,105 @@ static void crypt_free_req(struct crypt_config *cc, void *req, struct bio *base_
 		crypt_free_req_skcipher(cc, req, base_bio);
 }
 
+#if IS_REACHABLE(CONFIG_CRYPTO_AES_ARM64_CE_BLK)
+static blk_status_t crypt_convert_fast_xts(struct crypt_config *cc,
+					   struct convert_context *ctx,
+					   bool atomic)
+{
+	struct crypto_skcipher *tfm = cc->cipher_tfm.tfms[0];
+	unsigned int sector_size = cc->sector_size;
+	unsigned int sector_step = sector_size >> SECTOR_SHIFT;
+	bool large_iv = test_bit(CRYPT_IV_LARGE_SECTORS, &cc->cipher_flags);
+	bool encrypt = (bio_data_dir(ctx->bio_in) == WRITE);
+	u64 iv_step = large_iv ? 1 : sector_step;
+
+#ifndef CONFIG_HIGHMEM
+	while (ctx->iter_in.bi_size && ctx->iter_out.bi_size) {
+		struct arm64_xts_seg segs[16];
+		unsigned int nr_segs = 0;
+		u64 start_iv = large_iv ? (ctx->cc_sector >> cc->sector_shift) :
+					  ctx->cc_sector;
+
+		while (nr_segs < ARRAY_SIZE(segs) &&
+		       ctx->iter_in.bi_size && ctx->iter_out.bi_size) {
+			struct bio_vec bv_in = bio_iter_iovec(ctx->bio_in, ctx->iter_in);
+			struct bio_vec bv_out = bio_iter_iovec(ctx->bio_out, ctx->iter_out);
+			unsigned int chunk = round_down(min(bv_in.bv_len, bv_out.bv_len),
+							sector_size);
+			unsigned int n_sectors;
+
+			if (unlikely(!chunk))
+				return BLK_STS_IOERR;
+
+			segs[nr_segs].src = (const u8 *)page_address(bv_in.bv_page) +
+					    bv_in.bv_offset;
+			segs[nr_segs].dst = (u8 *)page_address(bv_out.bv_page) +
+					    bv_out.bv_offset;
+			segs[nr_segs].len = chunk;
+			nr_segs++;
+
+			n_sectors = chunk / sector_size;
+			ctx->cc_sector += (u64)n_sectors * sector_step;
+			ctx->tag_offset += n_sectors;
+			bio_advance_iter(ctx->bio_in, &ctx->iter_in, chunk);
+			bio_advance_iter(ctx->bio_out, &ctx->iter_out, chunk);
+		}
+
+		arm64_ce_aes_xts_plain64_crypt_segs(tfm, segs, nr_segs,
+						    sector_size, start_iv,
+						    iv_step, encrypt);
+		if (!atomic && in_task())
+			cond_resched();
+	}
+#else
+	while (ctx->iter_in.bi_size && ctx->iter_out.bi_size) {
+		struct bio_vec bv_in = bio_iter_iovec(ctx->bio_in, ctx->iter_in);
+		struct bio_vec bv_out = bio_iter_iovec(ctx->bio_out, ctx->iter_out);
+		unsigned int chunk = round_down(min(bv_in.bv_len, bv_out.bv_len),
+						sector_size);
+		unsigned int n_sectors;
+		u64 iv_sector;
+		u8 *src_base, *dst_base;
+
+		if (unlikely(!chunk))
+			return BLK_STS_IOERR;
+
+		n_sectors = chunk / sector_size;
+		iv_sector = large_iv ? (ctx->cc_sector >> cc->sector_shift) :
+				       ctx->cc_sector;
+
+		src_base = kmap_local_page(bv_in.bv_page);
+		if (bv_in.bv_page == bv_out.bv_page) {
+			arm64_ce_aes_xts_plain64_crypt(tfm,
+					src_base + bv_out.bv_offset,
+					src_base + bv_in.bv_offset,
+					chunk, sector_size, iv_sector,
+					iv_step, encrypt);
+		} else {
+			dst_base = kmap_local_page(bv_out.bv_page);
+			arm64_ce_aes_xts_plain64_crypt(tfm,
+					dst_base + bv_out.bv_offset,
+					src_base + bv_in.bv_offset,
+					chunk, sector_size, iv_sector,
+					iv_step, encrypt);
+			kunmap_local(dst_base);
+		}
+		kunmap_local(src_base);
+
+		ctx->cc_sector += (u64)n_sectors * sector_step;
+		ctx->tag_offset += n_sectors;
+		bio_advance_iter(ctx->bio_in, &ctx->iter_in, chunk);
+		bio_advance_iter(ctx->bio_out, &ctx->iter_out, chunk);
+
+		if (!atomic && in_task())
+			cond_resched();
+	}
+#endif
+
+	return BLK_STS_OK;
+}
+#endif
+
 /*
  * Encrypt / decrypt data from one bio to another one (can be the same one)
  */
@@ -1525,6 +1643,11 @@ static blk_status_t crypt_convert(struct crypt_config *cc,
 	 */
 	if (reset_pending)
 		atomic_set(&ctx->cc_pending, 1);
+
+#if IS_REACHABLE(CONFIG_CRYPTO_AES_ARM64_CE_BLK)
+	if (cc->fast_xts && reset_pending)
+		return crypt_convert_fast_xts(cc, ctx, atomic);
+#endif
 
 	while (ctx->iter_in.bi_size && ctx->iter_out.bi_size) {
 
@@ -1964,7 +2087,8 @@ static void kcryptd_crypt_write_io_submit(struct dm_crypt_io *io, int async)
 	/* crypt_convert should have filled the clone bio */
 	BUG_ON(io->ctx.iter_out.bi_size);
 
-	if ((likely(!async) && test_bit(DM_CRYPT_NO_OFFLOAD, &cc->flags)) ||
+	if ((likely(!async) && (test_bit(DM_CRYPT_NO_OFFLOAD, &cc->flags) ||
+				cc->nonrot)) ||
 	    test_bit(DM_CRYPT_NO_WRITE_WORKQUEUE, &cc->flags)) {
 		dm_submit_bio_remap(io->base_bio, clone);
 		return;
@@ -2068,7 +2192,8 @@ static void kcryptd_crypt_write_convert(struct dm_crypt_io *io)
 
 	crypt_inc_pending(io);
 	r = crypt_convert(cc, ctx,
-			  test_bit(DM_CRYPT_NO_WRITE_WORKQUEUE, &cc->flags), true);
+			  test_bit(DM_CRYPT_NO_WRITE_WORKQUEUE, &cc->flags) ||
+			  !in_task(), true);
 	/*
 	 * Crypto API backlogged the request, because its queue was full
 	 * and we're in softirq context, so continue from a workqueue
@@ -2137,13 +2262,15 @@ static void kcryptd_crypt_read_convert(struct dm_crypt_io *io)
 
 	if (io->ctx.aead_recheck) {
 		r = crypt_convert(cc, &io->ctx,
-				  test_bit(DM_CRYPT_NO_READ_WORKQUEUE, &cc->flags), true);
+				  test_bit(DM_CRYPT_NO_READ_WORKQUEUE, &cc->flags) ||
+				  !in_task(), true);
 	} else {
 		crypt_convert_init(cc, &io->ctx, io->base_bio, io->base_bio,
 				   io->sector);
 
 		r = crypt_convert(cc, &io->ctx,
-				  test_bit(DM_CRYPT_NO_READ_WORKQUEUE, &cc->flags), true);
+				  test_bit(DM_CRYPT_NO_READ_WORKQUEUE, &cc->flags) ||
+				  !in_task(), true);
 	}
 	/*
 	 * Crypto API backlogged the request, because its queue was full
@@ -2229,12 +2356,104 @@ static void kcryptd_crypt(struct work_struct *work)
 		kcryptd_crypt_write_convert(io);
 }
 
+static void kcryptd_set_worker_uclamp(struct task_struct *task,
+				      unsigned int util_min)
+{
+#ifdef CONFIG_UCLAMP_TASK
+	struct sched_attr attr = {
+		.size = sizeof(attr),
+		.sched_flags = SCHED_FLAG_KEEP_ALL | SCHED_FLAG_UTIL_CLAMP_MIN,
+		.sched_util_min = util_min,
+	};
+
+	sched_setattr_nocheck(task, &attr);
+#endif
+}
+
+static void kcryptd_pcore_kwork(struct kthread_work *kwork)
+{
+	struct dm_crypt_io *io = container_of(kwork, struct dm_crypt_io, kwork);
+
+	if (bio_data_dir(io->base_bio) == READ)
+		kcryptd_crypt_read_convert(io);
+	else
+		kcryptd_crypt_write_convert(io);
+}
+
+/*
+ * Dispatch bulk (> PAGE_SIZE) crypto work across dedicated performance-core
+ * kthread workers on heterogeneous systems. Avoid the submitting CPU so
+ * encryption/decryption overlaps with the caller, prefer idle performance
+ * cores so workers do not queue behind active tasks, and on reads prefer
+ * remote cache clusters first to spread parallel decryption across clusters.
+ */
+static void kcryptd_queue_crypt_now(struct dm_crypt_io *io)
+{
+	struct crypt_config *cc = io->cc;
+
+	if (io->base_bio->bi_iter.bi_size > PAGE_SIZE &&
+	    cc->pcore_workers && cc->nr_pcores) {
+		unsigned int nr = cc->nr_pcores;
+		unsigned int cur = raw_smp_processor_id();
+		int cur_cluster = topology_cluster_id(cur);
+		bool prefer_remote = (bio_data_dir(io->base_bio) == READ);
+		unsigned int start = atomic_fetch_inc_relaxed(&cc->pcore_rr);
+		int chosen = -1;
+		int fallback_idle = -1;
+		int fallback_any = -1;
+		unsigned int tries;
+
+		for (tries = 0; tries < nr; tries++) {
+			unsigned int slot = (start + tries) % nr;
+			unsigned int cand = cc->pcore_workers[slot].cpu;
+			bool is_remote;
+			bool is_idle;
+
+			if (nr > 1 && cand == cur)
+				continue;
+			if (!cpu_online(cand))
+				continue;
+
+			is_remote = !prefer_remote ||
+				    topology_cluster_id(cand) != cur_cluster;
+			is_idle = idle_cpu(cand);
+
+			if (is_remote && is_idle) {
+				chosen = slot;
+				break;
+			}
+			if (is_idle && fallback_idle < 0)
+				fallback_idle = slot;
+			if (fallback_any < 0)
+				fallback_any = slot;
+		}
+		if (chosen < 0) {
+			if (fallback_idle >= 0)
+				chosen = fallback_idle;
+			else
+				chosen = fallback_any;
+		}
+		if (likely(chosen >= 0)) {
+			struct kcryptd_pcore_worker *w = &cc->pcore_workers[chosen];
+
+			kthread_init_work(&io->kwork, kcryptd_pcore_kwork);
+			kthread_queue_work(w->worker, &io->kwork);
+			return;
+		}
+	}
+
+	INIT_WORK(&io->work, kcryptd_crypt);
+	queue_work(cc->crypt_queue, &io->work);
+}
+
 static void kcryptd_queue_crypt(struct dm_crypt_io *io)
 {
 	struct crypt_config *cc = io->cc;
 
-	if ((bio_data_dir(io->base_bio) == READ && test_bit(DM_CRYPT_NO_READ_WORKQUEUE, &cc->flags)) ||
-	    (bio_data_dir(io->base_bio) == WRITE && test_bit(DM_CRYPT_NO_WRITE_WORKQUEUE, &cc->flags))) {
+	if ((bio_data_dir(io->base_bio) == READ &&
+	     test_bit(DM_CRYPT_NO_READ_WORKQUEUE, &cc->flags)) ||
+	    (bio_data_dir(io->base_bio) == WRITE &&
+	     test_bit(DM_CRYPT_NO_WRITE_WORKQUEUE, &cc->flags))) {
 		/*
 		 * in_hardirq(): Crypto API's skcipher_walk_first() refuses to work in hard IRQ context.
 		 * irqs_disabled(): the kernel may run some IO completion from the idle thread, but
@@ -2250,8 +2469,7 @@ static void kcryptd_queue_crypt(struct dm_crypt_io *io)
 		}
 	}
 
-	INIT_WORK(&io->work, kcryptd_crypt);
-	queue_work(cc->crypt_queue, &io->work);
+	kcryptd_queue_crypt_now(io);
 }
 
 static void crypt_free_tfms_aead(struct crypt_config *cc)
@@ -2706,6 +2924,15 @@ static void crypt_dtr(struct dm_target *ti)
 		destroy_workqueue(cc->io_queue);
 	if (cc->crypt_queue)
 		destroy_workqueue(cc->crypt_queue);
+	if (cc->pcore_workers) {
+		unsigned int i;
+
+		for (i = 0; i < cc->nr_pcores; i++) {
+			if (cc->pcore_workers[i].worker)
+				kthread_destroy_worker(cc->pcore_workers[i].worker);
+		}
+		kfree(cc->pcore_workers);
+	}
 
 	if (cc->workqueue_id)
 		ida_free(&workqueue_ida, cc->workqueue_id);
@@ -3176,6 +3403,85 @@ static int crypt_report_zones(struct dm_target *ti,
 #define crypt_report_zones NULL
 #endif
 
+static bool crypt_can_fast_xts(struct crypt_config *cc)
+{
+#if IS_REACHABLE(CONFIG_CRYPTO_AES_ARM64_CE_BLK)
+	struct crypto_tfm *tfm;
+
+	if (crypt_integrity_aead(cc) || cc->tuple_size ||
+	    cc->tfms_count != 1 || cc->iv_gen_ops != &crypt_iv_plain64_ops ||
+	    test_bit(CRYPT_ENCRYPT_PREPROCESS, &cc->cipher_flags) ||
+	    cc->iv_size != AES_BLOCK_SIZE ||
+	    (cc->sector_size & (AES_BLOCK_SIZE - 1)))
+		return false;
+
+	tfm = crypto_skcipher_tfm(cc->cipher_tfm.tfms[0]);
+	return !crypto_tfm_is_async(tfm) &&
+	       !strcmp(crypto_tfm_alg_driver_name(tfm), "xts-aes-ce");
+#else
+	return false;
+#endif
+}
+
+/*
+ * On heterogeneous CPUs (reported via arch_scale_cpu_capacity()), create one
+ * dedicated high-priority kthread worker per performance core with a
+ * persistent full-capacity uclamp_min floor so bulk encryption/decryption
+ * stays off efficiency cores and ramps cluster DVFS immediately.
+ */
+static void crypt_init_pcore_workers(struct crypt_config *cc)
+{
+	unsigned long smallest = SCHED_CAPACITY_SCALE, largest = 0;
+	unsigned int cpu, count = 0, idx = 0;
+
+	if (test_bit(DM_CRYPT_SAME_CPU, &cc->flags))
+		return;
+
+	for_each_possible_cpu(cpu) {
+		unsigned long cap = arch_scale_cpu_capacity(cpu);
+
+		smallest = min(smallest, cap);
+		largest = max(largest, cap);
+	}
+	if (smallest >= largest)
+		return;
+
+	for_each_possible_cpu(cpu) {
+		if (arch_scale_cpu_capacity(cpu) > smallest)
+			count++;
+	}
+	if (!count)
+		return;
+
+	cc->pcore_workers = kcalloc(count, sizeof(*cc->pcore_workers), GFP_KERNEL);
+	if (!cc->pcore_workers)
+		return;
+
+	for_each_possible_cpu(cpu) {
+		struct kthread_worker *kw;
+		char name[32];
+
+		if (arch_scale_cpu_capacity(cpu) <= smallest)
+			continue;
+		snprintf(name, sizeof(name), "kcryptd_pc/%u", cpu);
+		kw = kthread_create_worker_on_cpu(cpu, 0, name);
+		if (IS_ERR(kw)) {
+			while (idx--)
+				kthread_destroy_worker(cc->pcore_workers[idx].worker);
+			kfree(cc->pcore_workers);
+			cc->pcore_workers = NULL;
+			return;
+		}
+		set_user_nice(kw->task, MIN_NICE);
+		kcryptd_set_worker_uclamp(kw->task, SCHED_CAPACITY_SCALE);
+		cc->pcore_workers[idx].worker = kw;
+		cc->pcore_workers[idx].cpu = cpu;
+		idx++;
+	}
+	cc->nr_pcores = count;
+	atomic_set(&cc->pcore_rr, 0);
+}
+
 /*
  * Construct an encryption mapping:
  * <cipher> [<key>|:<key_size>:<user|logon>:<key_description>] <iv_offset> <dev_path> <start>
@@ -3391,6 +3697,10 @@ static int crypt_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 		ti->error = "Couldn't create kcryptd queue";
 		goto bad;
 	}
+
+	cc->fast_xts = crypt_can_fast_xts(cc);
+	cc->nonrot = !blk_queue_rot(bdev_get_queue(cc->dev->bdev));
+	crypt_init_pcore_workers(cc);
 
 	spin_lock_init(&cc->write_thread_lock);
 	cc->write_tree = RB_ROOT;
