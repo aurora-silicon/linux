@@ -44,6 +44,7 @@
 #define TAS2764_DVC_MAX	0xc9
 
 #define TAS2764_CHNL_0  TAS2764_REG(0X0, 0x03)
+#define TAS2764_AMP_GAIN_MAX	0x14
 
 /* Miscellaneous */
 #define TAS2764_MISC_CFG1		TAS2764_REG(0x0, 0x06)
