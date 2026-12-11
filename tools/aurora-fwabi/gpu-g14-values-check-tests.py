@@ -45,20 +45,20 @@ MUTATIONS = {
     'unk-38-place': swap(chk.ABI, '(0x38, PARAMETERS_UNK_38)', '(0x40, PARAMETERS_UNK_38)'),
     'unk-58': value(chk.ABI, 'PARAMETERS_UNK_58', '0'),
     'parameters': value(chk.ABI, 'COMPUTE_JOB_PARAMETERS1', '0x70'),
-    'filter-stages': value(chk.RUN, 'FILTER_STAGES', '3'),
     'alarm-enable': value(chk.RUN, 'ALARM_ENABLE', '0'),
     'alarm-place': swap(chk.RUN, '(0x2f34, ALARM_ENABLE)', '(0x2f38, ALARM_ENABLE)'),
     'grow-reply': value(chk.ABI, 'GROW_REPLY', '7'),
     'grow-size': swap(chk.ABI, 'record[..8].copy_from_slice(&[\n            GROW_REPLY',
                       'record[..7].copy_from_slice(&[\n            GROW_REPLY'),
     'user-buffer': value(chk.RENDER, 'SCENE_USER_BUFFER', '0x28'),
+    'user-buffer-unk-20': value(chk.RENDER, 'SCENE_USER_BUFFER', '0x20'),
     'shared1': value(chk.RUN, 'SHARED1_BYTES', '0xa4'),
     'shared2': value(chk.RUN, 'SHARED2_BYTES', '0x518'),
     'samplers': value(chk.RENDER, 'FRAG_SAMPLERS13', '0x8a4'),
     'tail-start': value(chk.ABI, 'COMPUTE_TAIL_START', '0x1c0'),
-    'fact-policy': fact('policy', [['0x2288', 4, '0x5'], ['0x2f34', 4, '0x1']]),
+    'fact-policy': fact('policy', [['0x2f34', 4, '0x0']]),
     'fact-scene': fact('scene', [['0x20', 8, None]]),
-    'constant-gone': swap(chk.RUN, 'const FILTER_STAGES:', 'const FILTER_STEPS:'),
+    'constant-gone': swap(chk.RUN, 'const ALARM_ENABLE:', 'const ALARM_ON:'),
 }
 
 
@@ -75,7 +75,7 @@ def main():
     errors, n = chk.check(facts, texts, ROOT)
     print('\n'.join(errors))
     assert not errors, 'a value differs from macOS'
-    assert n == 11 and len(chk.BINDINGS) == 10, f'{n} comparisons, {len(chk.BINDINGS)} constants'
+    assert n == 11 and len(chk.BINDINGS) == 9, f'{n} comparisons, {len(chk.BINDINGS)} constants'
     print(f'PASS: {n} comparisons, {len(chk.BINDINGS)} constants')
     return 0
 

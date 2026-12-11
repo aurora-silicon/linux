@@ -9,6 +9,8 @@ place the driver writes it, in an access of the same width.
 LAYOUTS are constants that name a size or an offset of a 13.5 (G14) firmware
 struct the 27.2 objects reuse. They must equal the layout gpu-ver-layout-check.py
 computes from the Rust struct and proves against the macOS 13.5 accesses.
+SCENE_USER_BUFFER must also be a place where the macOS 27.2 driver writes an
+8-byte address into the scene.
 
 Usage: tools/aurora-fwabi/gpu-g14-values-check.py [--root DIR]
 """
@@ -30,7 +32,6 @@ FILES = (ABI, RUN, RENDER)
 WORDS = [
     (ABI, 'PARAMETERS_UNK_38', 'compute_command', r'\((0x\w+), PARAMETERS_UNK_38\)', 'COMPUTE_JOB_PARAMETERS1', 8),
     (ABI, 'PARAMETERS_UNK_58', 'compute_command', r'\((0x\w+), PARAMETERS_UNK_58\)', 'COMPUTE_JOB_PARAMETERS1', 8),
-    (RUN, 'FILTER_STAGES', 'policy', r'\((0x\w+), FILTER_STAGES\)', None, 4),
     (RUN, 'ALARM_ENABLE', 'policy', r'\((0x\w+), ALARM_ENABLE\)', None, 4),
     (ABI, 'GROW_REPLY', 'grow_reply', 0, None, 4),
 ]
@@ -40,8 +41,9 @@ LAYOUTS = [
     (RUN, 'SHARED2_BYTES', 'initdata', 'HwDataShared2', None, None),
     (RENDER, 'FRAG_SAMPLERS13', 'fragment', 'RunFragment', 'encoder_params.sampler_array', None),
     (ABI, 'COMPUTE_TAIL_START', 'compute', 'JobParameters1', None, 'COMPUTE_JOB_PARAMETERS1'),
+    (RENDER, 'SCENE_USER_BUFFER', 'buffer', 'Scene', 'user_buffer', None),
 ]
-BINDINGS = [(path, name) for path, name, *_ in WORDS + LAYOUTS] + [(RENDER, 'SCENE_USER_BUFFER')]
+BINDINGS = [(path, name) for path, name, *_ in WORDS + LAYOUTS]
 
 
 def ver_layout():

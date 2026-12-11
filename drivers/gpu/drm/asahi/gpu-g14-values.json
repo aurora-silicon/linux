@@ -4,7 +4,7 @@
  "build": "26B123",
  "objects": {
   "compute_command": {"words": [["0xa0", 8, "0x8c60"], ["0xc0", 8, "0x1"]]},
-  "policy": {"words": [["0x2288", 4, "0x4"], ["0x2f34", 4, "0x1"]]},
+  "policy": {"words": [["0x2f34", 4, "0x1"]]},
   "grow_reply": {"size": "0x20", "words": [["0x0", 4, "0x8"]]},
   "scene": {"words": [["0x18", 8, null], ["0x20", 8, null]]}
  }

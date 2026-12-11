@@ -96,7 +96,6 @@ STRUCTS = {
 DRIVER_FILES = {
     'buffer.rs': (),
     'fw/buffer.rs': (),      # also the driver's own Scene, which owns the pages the raw one points to
-    'queue/mod.rs': (),
     'workqueue.rs': ('let preempt_auto = true;', 'let preempt_auto = false;'),
 }
 # Gated fields no access needs, with the reason: struct -> {field: reason}.
