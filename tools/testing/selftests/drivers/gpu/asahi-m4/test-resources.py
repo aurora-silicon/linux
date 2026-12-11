@@ -6291,12 +6291,15 @@ prepare_fn = item(resources_source, 'pub(crate) fn prepare(')
 for needle in (
     'quarantine_required_render_slots(hints.quarantined_render_mask)',
     'required_for_quarantine',
-    'optional_ext_admitted(',
     'pb_heap_ext_eligible(',
-    'unreclaimable_headroom(',
-    'fw_va_remaining()',
 ):
     assert needle in prepare_fn, f'Cache::prepare must enforce {needle}'
+admitted_fn = item(resources_source, 'fn ext_admitted(')
+for needle in ('optional_ext_admitted(', 'unreclaimable_headroom(', 'fw_va_remaining()'):
+    assert needle in admitted_fn, f'Cache::ext_admitted must enforce {needle}'
+# Pass slots and PB heap, in the submit and in the worker.
+for name, text in (('prepare', prepare_fn), ('build_ext', item(resources_source, 'fn build_ext('))):
+    assert text.count('self.ext_admitted(') == 2, f'Cache::{name} must enforce ext_admitted'
 assert 'skip_quarantined_render_slots(' not in prepare_fn, (
     'Cache::prepare must not use live_need with skip_quarantined_render_slots for quarantine exemption'
 )

@@ -60,6 +60,8 @@ pub(crate) struct UmaShrinkStats {
     pub(crate) last_free: AtomicU64,
     /// Bytes of demand-grown pass slots and PB heap released by idle VMs.
     pub(crate) ext_released: AtomicU64,
+    /// Bytes of it that a worker gave back to a VM that renders again.
+    pub(crate) ext_regrown: AtomicU64,
 }
 
 impl UmaShrinkStats {
@@ -76,6 +78,7 @@ impl UmaShrinkStats {
             max_ns: AtomicU64::new(0),
             last_free: AtomicU64::new(0),
             ext_released: AtomicU64::new(0),
+            ext_regrown: AtomicU64::new(0),
         }
     }
 }
@@ -101,7 +104,7 @@ pub(crate) enum UmaUnitShrink {
 pub(crate) fn write_uma_shrink_stats(f: &mut impl fmt::Write) -> fmt::Result {
     writeln!(
         f,
-        "uma_shrink: ms {} built {} shrunk {} detached {} regrown {} readded {} fails {} unsettled {} unsafe_skip {} max_ns {} last_free {} ext_released {}",
+        "uma_shrink: ms {} built {} shrunk {} detached {} regrown {} readded {} fails {} unsettled {} unsafe_skip {} max_ns {} last_free {} ext_released {} ext_regrown {}",
         uma_shrink::IDLE_SHRINK_MS,
         UMA_SHRINK.built.load(Ordering::Relaxed),
         UMA_SHRINK.shrunk.load(Ordering::Relaxed),
@@ -114,6 +117,7 @@ pub(crate) fn write_uma_shrink_stats(f: &mut impl fmt::Write) -> fmt::Result {
         UMA_SHRINK.max_ns.load(Ordering::Relaxed),
         UMA_SHRINK.last_free.load(Ordering::Relaxed),
         UMA_SHRINK.ext_released.load(Ordering::Relaxed),
+        UMA_SHRINK.ext_regrown.load(Ordering::Relaxed),
     )
 }
 

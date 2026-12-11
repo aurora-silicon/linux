@@ -336,6 +336,9 @@ pub(crate) struct Shared {
     pub(crate) events_unbound: OwnedQueue,
     /// Dedicated unbound workqueue for asynchronous off-lock pass-slot WC scrubbing.
     pub(crate) scrub_wq: OwnedQueue,
+    /// Dedicated unbound workqueue that grows a VM's render memory again
+    /// (`resources::Cache::grow_ext`). Sleep drains it.
+    pub(crate) grow_wq: OwnedQueue,
     /// Host-refill CPU frequency floor actuator (mirroring G17's feed worker).
     pub(crate) feed: Arc<feed::Feed>,
     /// Dedicated unbound workqueue for cpufreq `FREQ_QOS_MIN` updates outside `Shared::state`.
@@ -787,6 +790,7 @@ impl Gpu {
         let events_unbound =
             OwnedQueue::new_unbound_reclaim(c_str!("aurora_g16_events_unbound"), true)?;
         let scrub_wq = OwnedQueue::new_unbound_reclaim(c_str!("aurora_g16_scrub"), false)?;
+        let grow_wq = OwnedQueue::new_unbound_reclaim(c_str!("aurora_g16_grow"), false)?;
         let feed = feed::Feed::new()?;
         let feed_wq = OwnedQueue::new_unbound_reclaim(c_str!("aurora_g16_feed"), false)?;
         let active_render_vms = Arc::new(AtomicU32::new(0), GFP_KERNEL)?;
@@ -840,6 +844,7 @@ impl Gpu {
                 events,
                 events_unbound,
                 scrub_wq,
+                grow_wq,
                 feed,
                 feed_wq,
                 vms: vms_shared,
