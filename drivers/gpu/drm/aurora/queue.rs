@@ -1024,6 +1024,12 @@ struct GrownPool {
 /// One KICK out-sync: the syncobj, its type, the timeline point and a preallocated chain node.
 type OutSync = (SyncObj, u32, u64, Option<FenceChain>);
 
+struct OutputAnchor {
+    index: usize,
+    /// Previous anchor point and a non-chain fence for the other timeline outputs.
+    timeline_scope: Option<(Fence, shim::OutFence)>,
+}
+
 struct StampRollback<'a> {
     slot: &'a StampSlot,
     stamp: u64,
@@ -5294,15 +5300,17 @@ impl Drop for SksmRenderGraph {
     }
 }
 
-/// Install `final_fence` in a kick's out-syncs: a timeline point on each timeline syncobj, the
-/// fence itself in each binary one, and with a cumulative anchor the anchor's own fence.
+/// Install the submission in the queue anchor and export its completion scope to every output.
+/// Only the anchor itself accumulates earlier submissions through its own chain.
 fn attach_out_syncs(
     stack_out: &mut [Option<OutSync>; 4],
     stack_out_len: usize,
     mut heap_out: KVec<OutSync>,
-    anchor_idx: Option<usize>,
+    anchor: Option<OutputAnchor>,
     final_fence: Fence,
 ) -> Result {
+    let anchor_idx = anchor.as_ref().map(|a| a.index);
+    let timeline_scope = anchor.and_then(|a| a.timeline_scope);
     let exported_fence = if let Some(aidx) = anchor_idx {
         let slot_ref = if aidx < stack_out_len {
             stack_out[aidx].as_mut().ok_or(EINVAL)?
@@ -5318,6 +5326,13 @@ fn attach_out_syncs(
         final_fence.clone()
     };
 
+    // A binary syncobj can take the anchor chain directly. A timeline cannot nest a chain
+    // in its new point. Share one ordinary fence covering the same previous and current work
+    // across all timeline outputs. Keep it out of the anchor to avoid recursive scopes.
+    let timeline_fence = match timeline_scope {
+        Some((previous, scope)) => scope.arm(&[previous.raw(), final_fence.raw()], None),
+        None => final_fence,
+    };
     for (i, slot) in stack_out[..stack_out_len].iter_mut().enumerate() {
         if Some(i) == anchor_idx {
             continue;
@@ -5325,8 +5340,7 @@ fn attach_out_syncs(
         if let Some((obj, stype, point, chain_opt)) = slot.take() {
             if stype == uapi::drm_aurora_sync_type_DRM_AURORA_SYNC_TIMELINE_SYNCOBJ {
                 if let Some(chain) = chain_opt {
-                    /* dma_fence_chain_init forbids nesting a dma_fence_chain inside another */
-                    obj.add_point(chain, &final_fence, point);
+                    obj.add_point(chain, &timeline_fence, point);
                 }
             } else {
                 obj.replace_fence(Some(&exported_fence));
@@ -5340,7 +5354,7 @@ fn attach_out_syncs(
         }
         if stype == uapi::drm_aurora_sync_type_DRM_AURORA_SYNC_TIMELINE_SYNCOBJ {
             if let Some(chain) = chain_opt {
-                obj.add_point(chain, &final_fence, point);
+                obj.add_point(chain, &timeline_fence, point);
             }
         } else {
             obj.replace_fence(Some(&exported_fence));
@@ -7220,6 +7234,7 @@ impl Queue {
             heap_out.reserve(out_syncs.len() - stack_out.len(), GFP_KERNEL)?;
         }
         let mut anchor_idx: Option<usize> = None;
+        let mut has_timeline = false;
         for (i, s) in out_syncs.iter().enumerate() {
             let obj = SyncObj::lookup_handle(file, s.handle)?;
             let item = match s.sync_type {
@@ -7233,6 +7248,7 @@ impl Queue {
                     if s.timeline_value == 0 {
                         return Err(EINVAL);
                     }
+                    has_timeline = true;
                     let chain = FenceChain::new()?;
                     (obj, s.sync_type, s.timeline_value, Some(chain))
                 }
@@ -7253,12 +7269,14 @@ impl Queue {
                 heap_out.push(item, GFP_KERNEL)?;
             }
         }
+        let mut timeline_scope = None;
         if let Some(aidx) = anchor_idx {
-            let anchor_raw = if aidx < stack_out_len {
-                stack_out[aidx].as_ref().ok_or(EINVAL)?.0.as_raw()
+            let anchor = if aidx < stack_out_len {
+                &stack_out[aidx].as_ref().ok_or(EINVAL)?.0
             } else {
-                heap_out[aidx - stack_out_len].0.as_raw()
+                &heap_out[aidx - stack_out_len].0
             };
+            let anchor_raw = anchor.as_raw();
             for (i, slot) in stack_out[..stack_out_len].iter().enumerate() {
                 if i != aidx {
                     if let Some((obj, _, _, _)) = slot {
@@ -7274,7 +7292,22 @@ impl Queue {
                     return Err(EINVAL);
                 }
             }
+            // The caller serializes updates to its private anchor. Reserve the scope before
+            // commit only if another timeline needs earlier work.
+            if has_timeline {
+                if let Some(prev) = anchor
+                    .fence_get()
+                    .filter(|f| !shim::fence_is_signaled(f.raw()))
+                {
+                    timeline_scope = Some((prev, shim::OutFence::new().ok_or(ENOMEM)?));
+                }
+            }
         }
+
+        let anchor = anchor_idx.map(|index| OutputAnchor {
+            index,
+            timeline_scope,
+        });
 
         /* From here on the outputs are known: every failure goes through `kick_failed`. The
          * fence they get once something is published is allocated now, before any commit; a
@@ -7296,7 +7329,7 @@ impl Queue {
                 &mut stack_out,
                 stack_out_len,
                 heap_out,
-                anchor_idx,
+                anchor,
                 &mut out,
             );
         }
@@ -7340,7 +7373,7 @@ impl Queue {
                     &mut stack_out,
                     stack_out_len,
                     heap_out,
-                    anchor_idx,
+                    anchor,
                     &mut out,
                 );
             }
@@ -7354,7 +7387,7 @@ impl Queue {
             &mut stack_out,
             stack_out_len,
             heap_out,
-            anchor_idx,
+            anchor,
             &mut out,
             resumed,
         )
@@ -7379,7 +7412,7 @@ impl Queue {
         stack_out: &mut [Option<OutSync>; 4],
         stack_out_len: usize,
         heap_out: KVec<OutSync>,
-        anchor_idx: Option<usize>,
+        anchor: Option<OutputAnchor>,
         out: &mut OutFenceLease<'_>,
         resumed: bool,
     ) -> Result<Next> {
@@ -7520,15 +7553,7 @@ impl Queue {
             };
             drop(g);
             return self
-                .kick_failed(
-                    e,
-                    resumed,
-                    stack_out,
-                    stack_out_len,
-                    heap_out,
-                    anchor_idx,
-                    out,
-                )
+                .kick_failed(e, resumed, stack_out, stack_out_len, heap_out, anchor, out)
                 .map(|()| Next::Done);
         }
 
@@ -7591,7 +7616,7 @@ impl Queue {
                 stack_out,
                 stack_out_len,
                 heap_out,
-                anchor_idx,
+                anchor,
                 out,
             );
         }
@@ -10626,7 +10651,7 @@ impl Queue {
                 stack_out,
                 stack_out_len,
                 heap_out,
-                anchor_idx,
+                anchor,
                 out,
             );
         }
@@ -10647,7 +10672,7 @@ impl Queue {
                     stack_out,
                     stack_out_len,
                     heap_out,
-                    anchor_idx,
+                    anchor,
                     out,
                 )
                 .map(|()| Next::Done);
@@ -10701,21 +10726,13 @@ impl Queue {
                  * another still runs. The output fence was allocated before the commit. */
                 let Some(of) = out.fence.take() else {
                     return self
-                        .kick_failed(
-                            EIO,
-                            true,
-                            stack_out,
-                            stack_out_len,
-                            heap_out,
-                            anchor_idx,
-                            out,
-                        )
+                        .kick_failed(EIO, true, stack_out, stack_out_len, heap_out, anchor, out)
                         .map(|()| Next::Done);
                 };
                 of.arm(&leaves[..n], None)
             }
         };
-        attach_out_syncs(stack_out, stack_out_len, heap_out, anchor_idx, final_fence)?;
+        attach_out_syncs(stack_out, stack_out_len, heap_out, anchor, final_fence)?;
         Ok(Next::Done)
     }
 
@@ -10999,7 +11016,7 @@ impl Queue {
         stack_out: &mut [Option<OutSync>; 4],
         stack_out_len: usize,
         heap_out: KVec<OutSync>,
-        anchor_idx: Option<usize>,
+        anchor: Option<OutputAnchor>,
         out: &mut OutFenceLease<'_>,
     ) -> Result<Next> {
         match kept {
@@ -11008,7 +11025,7 @@ impl Queue {
                 if published {
                     self.fw.arm_progress_watchdog();
                 }
-                attach_out_syncs(stack_out, stack_out_len, heap_out, anchor_idx, fence)?;
+                attach_out_syncs(stack_out, stack_out_len, heap_out, anchor, fence)?;
                 Ok(Next::Done)
             }
             Err(e) => self
@@ -11018,7 +11035,7 @@ impl Queue {
                     stack_out,
                     stack_out_len,
                     heap_out,
-                    anchor_idx,
+                    anchor,
                     out,
                 )
                 .map(|()| Next::Done),
@@ -11410,7 +11427,7 @@ impl Queue {
         stack_out: &mut [Option<OutSync>; 4],
         stack_out_len: usize,
         heap_out: KVec<OutSync>,
-        anchor_idx: Option<usize>,
+        anchor: Option<OutputAnchor>,
         out: &mut OutFenceLease<'_>,
     ) -> Result {
         if published {
@@ -11428,7 +11445,7 @@ impl Queue {
             return Err(e);
         }
         let failed = self.failed_fence(published, out);
-        attach_out_syncs(stack_out, stack_out_len, heap_out, anchor_idx, failed)?;
+        attach_out_syncs(stack_out, stack_out_len, heap_out, anchor, failed)?;
         Err(if refusal { EIO } else { e })
     }
 
