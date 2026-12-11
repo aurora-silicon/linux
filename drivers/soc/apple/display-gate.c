@@ -1689,16 +1689,21 @@ static int __init gate_ext_routes(struct of_changeset *cs, struct device_node *d
 
 /*
  * @display's iommus with <@dart 0> appended, in @cs. Every entry must have one
- * cell and none may name @dart already. Not __init: the T6041 external chain
- * is powered up from a work item.
+ * cell and none may name @dart already. With @drop_disabled, entries whose
+ * DART is disabled are left out: of_iommu gives up on a device's whole iommus
+ * list when one of its DARTs never probes, so a display subsystem that still
+ * names the internal display DART of a board without one (J773s: its ADT has
+ * no disp0) would lose the external processors' DARTs too. Not __init: the
+ * T6041 external chain is powered up from a work item.
  */
-static int gate_iommus_append(struct of_changeset *cs, struct device_node *display,
-			      struct device_node *dart)
+static int __gate_iommus_append(struct of_changeset *cs, struct device_node *display,
+				struct device_node *dart, bool drop_disabled)
 {
 	struct of_phandle_args args;
 	struct property *old, *prop;
+	const __be32 *cell;
 	__be32 *value;
-	int i, n;
+	int i, n, k = 0;
 
 	old = of_find_property(display, "iommus", NULL);
 	n = of_count_phandle_with_args(display, "iommus", "#iommu-cells");
@@ -1718,13 +1723,30 @@ static int gate_iommus_append(struct of_changeset *cs, struct device_node *displ
 		kfree(value);
 		return -ENOMEM;
 	}
-	memcpy(value, old->value, old->length);
-	value[old->length / sizeof(*value)] = cpu_to_be32(dart->phandle);
-	value[old->length / sizeof(*value) + 1] = cpu_to_be32(0);
+	for (i = 0, cell = old->value; i < n; i++, cell += 2) {
+		if (drop_disabled) {
+			struct device_node *np = of_find_node_by_phandle(be32_to_cpu(cell[0]));
+			bool available = np && of_device_is_available(np);
+
+			of_node_put(np);
+			if (!available)
+				continue;
+		}
+		value[k++] = cell[0];
+		value[k++] = cell[1];
+	}
+	value[k++] = cpu_to_be32(dart->phandle);
+	value[k++] = cpu_to_be32(0);
 	prop->name = "iommus";
-	prop->length = old->length + 2 * sizeof(*value);
+	prop->length = k * sizeof(*value);
 	prop->value = value;
 	return of_changeset_update_property(cs, display, prop);
+}
+
+static int gate_iommus_append(struct of_changeset *cs, struct device_node *display,
+			      struct device_node *dart)
+{
+	return __gate_iommus_append(cs, display, dart, false);
 }
 
 /* The display subsystem's iommus with <@dart 0> appended. */
@@ -2825,8 +2847,10 @@ static const char *const t6041_hdmi_dcpext2_nodes[] = {
 /*
  * HDMI through the LPDPTX PHY (t604x-j575-j773-hdmi.dtsi) on an M4 Pro whose
  * ATC3 is a USB port (J773s): the PHY's power, the PMP DISPEXT0 request,
- * DISPEXT0, the AOP pins (the converter's hotplug), the PHY, then dcpext0's
- * chain. dcpext0 drives HDMI only there: no Type-C routes, no crossbars.
+ * DISPEXT0, the PHY, then dcpext0's chain. dcpext0 drives HDMI only there: no
+ * Type-C routes, no crossbars. The converter's hotplug pin controller is a
+ * supplier (staged_enable_hpd_supplier()), not part of the chain: the J773s
+ * enables it for its USB4 routers.
  */
 #define T6041_LPDPTX_PHY "/phy@51c200000"
 
@@ -2835,7 +2859,6 @@ static const char *const t6041_lpdptx_hdmi_nodes[] = {
 	"/pmp-report@5003c0000/report@11",
 	"/power-management@502800000/power-controller@340",
 	"/power-management@502800000/power-controller@348",
-	"/pinctrl@510824000",
 	T6041_LPDPTX_PHY,
 	"/iommu@3a2340000",
 	"/iommu@3a2300000",
@@ -3072,7 +3095,7 @@ static int staged_apply(const struct gate_staged *st, struct device_node *displa
 	of_changeset_init(cs);
 
 	np = of_find_node_by_path(st->dart);
-	ret = np ? gate_iommus_append(cs, display, np) : -ENODEV;
+	ret = np ? __gate_iommus_append(cs, display, np, true) : -ENODEV;
 	of_node_put(np);
 	if (!ret)
 		ret = staged_enable_hpd_supplier(cs, st);
