@@ -160,9 +160,10 @@ const struct ave_variant ave_t8112 = {
 };
 
 /*
- * H14C 6070.11.1 uses the same boot protocol and Config shared area as
- * T6022. Pin the M2 Max image separately. Map the full power-control
- * span reported by each encoder resource.
+ * The M2 Max (T6021) and M2 Ultra (T6022) run distinct builds of
+ * 6070.11.1. Both use boot device ID 20 and device type 17 and require
+ * a 64 KiB DMA buffer for the Config command. The H14C TEXT CRC
+ * identifies the M2 Max build.
  */
 static const struct ave_variant ave_t6021 = {
 	.regs = &ave_coproc_6070,
