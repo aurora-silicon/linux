@@ -41,6 +41,7 @@
 #include <drm/ane_accel.h>
 
 #include "ane_h16_accel.h"
+#include "ane_mem.h"
 
 struct ane_h16_accel {
 	struct drm_device drm;
@@ -262,7 +263,9 @@ static int ane_h16_sections_copy(const struct drm_ane_h16_load *args,
 		    !IS_ALIGNED(s->size, 4))
 			return -EINVAL;
 		/* Charged to the caller's memory cgroup, as the HWX copy is. */
-		bytes = kmalloc(s->size, GFP_USER | __GFP_ACCOUNT | __GFP_NOWARN);
+		if (!ane_mem_has_headroom(s->size))
+			return -ENOMEM;
+		bytes = kmalloc(s->size, GFP_USER | __GFP_ACCOUNT | __GFP_RETRY_MAYFAIL | __GFP_NOWARN);
 		if (!bytes)
 			return -ENOMEM;
 		aux[kind] = bytes;
@@ -1744,12 +1747,15 @@ static void ane_h16_postclose(struct drm_device *drm, struct drm_file *file)
 	 * instead of issuing live firmware TERMINATE/UNLOAD traffic.
 	 */
 	if (a->session && drm_dev_enter(drm, &idx)) {
+		bool deferred = false;
+
 		mutex_lock(a->session->lock);
 		if (f->program) {
 			/* Quarantined before this close: nothing failed here. */
 			bool quarantined = a->session->quarantined;
 
 			ret = ane_h16_session_close(a->session, f->program);
+			deferred = ret == -EINPROGRESS;
 			/*
 			 * -EINPROGRESS: deferred to the end of system sleep. -EIO on an
 			 * already quarantined session: no firmware traffic was tried, and
@@ -1765,6 +1771,19 @@ static void ane_h16_postclose(struct drm_device *drm, struct drm_file *file)
 				ane_h16_session_put(a->session, f->program);
 		}
 		mutex_unlock(a->session->lock);
+		/*
+		 * Deferred on a runtime-parked engine, the close would wait for the
+		 * next request's wake and keep all of the program's memory mapped
+		 * until then, which for an on-demand client is most of the time.
+		 * Wake the engine now, as a request would: the wake leaves the
+		 * deferred program out of its replay and then releases it as lost,
+		 * with no firmware traffic. A system sleep in progress keeps it
+		 * deferred to the end of that sleep, as before.
+		 */
+		if (deferred && a->session->ops->wake &&
+		    READ_ONCE(a->session->parked) &&
+		    !READ_ONCE(a->session->wake_blocked))
+			a->session->ops->wake(a->session->ctx, NULL);
 		drm_dev_exit(idx);
 	}
 	mutex_destroy(&f->lock);

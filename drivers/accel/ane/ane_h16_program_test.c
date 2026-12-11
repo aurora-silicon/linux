@@ -1600,6 +1600,73 @@ static void program_peer_mcache_ready_test(struct kunit *test)
 }
 
 /*
+ * Without startup mcache_ready, peer_set sends MCACHE_SIZE_GET and
+ * MCACHE_DSID_SET only once per firmware boot, skipping them on reopen until
+ * ane_h16_session_restart().
+ */
+static void program_peer_mcache_once_test(struct kunit *test)
+{
+	const struct ane_h16_endpoint e = {
+		.tx_dva = FW_MAP_DVA, .tx_size = SZ_16K,
+		.rx_dva = FW_MAP_DVA + SZ_16K, .rx_size = SZ_16K,
+		.doorbell = 0x581668000, .doorbell_value = 0x10,
+		.afpp_dva = FW_MAP_DVA + SZ_32K, .afpp_size = 0x90a980,
+		.spill_dsid = 0xe,
+	};
+	struct prog_fw *f = fw_create(test);
+	u32 mcache = 0;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_peer_set(&f->s, &e, &mcache), 0);
+	KUNIT_EXPECT_EQ(test, mcache, 0x300000U);
+	KUNIT_ASSERT_EQ(test, f->count, 5U);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_peer_unset(&f->s, &e), 0);
+	KUNIT_ASSERT_EQ(test, f->count, 8U);
+
+	/* Second attach on the same firmware epoch skips MCACHE_SIZE_GET and DSID_SET. */
+	mcache = 0;
+	KUNIT_ASSERT_EQ(test, ane_h16_session_peer_set(&f->s, &e, &mcache), 0);
+	KUNIT_EXPECT_EQ(test, mcache, 0x300000U);
+	KUNIT_ASSERT_EQ(test, f->count, 11U);
+	KUNIT_EXPECT_EQ(test, f->ids[8], (u16)ANE_H16_POWER_GATE);
+	KUNIT_EXPECT_EQ(test, f->ids[9], (u16)ANE_H16_LOAD_AFPP);
+	KUNIT_EXPECT_EQ(test, f->ids[10], (u16)ANE_H16_IPC_ENDPOINT_SET2);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_peer_unset(&f->s, &e), 0);
+
+	/* After a cold restart, mcache state resets and is sent once again. */
+	ane_h16_session_restart(&f->s);
+	KUNIT_EXPECT_FALSE(test, f->s.mcache_ready);
+	KUNIT_EXPECT_FALSE(test, f->s.mcache_dsid_set);
+	f->count = 0;
+	KUNIT_ASSERT_EQ(test, ane_h16_session_peer_set(&f->s, &e, &mcache), 0);
+	KUNIT_ASSERT_EQ(test, f->count, 5U);
+	KUNIT_EXPECT_EQ(test, f->ids[1], (u16)ANE_H16_MCACHE_SIZE_GET);
+	KUNIT_EXPECT_EQ(test, f->ids[2], (u16)ANE_H16_MCACHE_DSID_SET);
+}
+
+/*
+ * A peer_set failure that quarantines clears gate_held even with gate_hold_ns
+ * enabled, so recovery sleep does not attempt a closing gate release.
+ */
+static void program_peer_quarantine_gate_test(struct kunit *test)
+{
+	const struct ane_h16_endpoint e = {
+		.tx_dva = FW_MAP_DVA, .tx_size = SZ_16K,
+		.rx_dva = FW_MAP_DVA + SZ_16K, .rx_size = SZ_16K,
+		.doorbell = 0x581668000, .doorbell_value = 0x10,
+	};
+	struct prog_fw *f = fw_create(test);
+	u32 mcache = 0;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	f->s.gate_hold_ns = 2 * NSEC_PER_MSEC;
+	f->mode = FW_ENDPOINT_NAK;
+	KUNIT_EXPECT_EQ(test, ane_h16_session_peer_set(&f->s, &e, &mcache), -EREMOTEIO);
+	KUNIT_EXPECT_TRUE(test, f->s.quarantined);
+	KUNIT_EXPECT_FALSE(test, f->s.gate_held);
+}
+
+/*
  * With a peer endpoint set and no request waiting, the firmware's reports
  * are still taken: each unread one holds a firmware command slot.
  */
@@ -5328,6 +5395,8 @@ static struct kunit_case program_cases[] = {
 	KUNIT_CASE(program_peer_endpoint_refused_test),
 	KUNIT_CASE(program_peer_afpp_test),
 	KUNIT_CASE(program_peer_mcache_ready_test),
+	KUNIT_CASE(program_peer_mcache_once_test),
+	KUNIT_CASE(program_peer_quarantine_gate_test),
 	KUNIT_CASE(program_peer_service_reports_test),
 	KUNIT_CASE(program_peer_empty_irq_breaker_test),
 	KUNIT_CASE(program_peer_execute_queued_test),

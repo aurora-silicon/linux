@@ -36,6 +36,10 @@ struct dcp_s2r_test_ctx {
 	unsigned int a500_calls;
 	int idle_ret;
 	int streams_ret;
+	int power_ret;
+	unsigned int power_calls;
+	bool power_d572;
+	bool power_leaves_call;
 	bool rtkit_crashed;
 	bool domains_on_saw_up;
 	bool find_darts_missing_dcp;
@@ -400,8 +404,33 @@ static int dcp_s2r_test_500(struct apple_dcp *dcp)
 	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_current(&test);
 
 	KUNIT_EXPECT_PTR_EQ(test, dcp, ctx->dcp);
+	ctx->a500_calls++;
 	return 0;
 }
+
+/*
+ * set_power_state(0)'s chain: with power_d572 the firmware's D572(0) has come by the time it
+ * returns (on time, or late after a timeout), and with power_leaves_call its last call is
+ * still unanswered.
+ */
+static int dcp_s2r_test_power(struct apple_dcp *dcp, bool on, bool named_calls, bool oob)
+{
+	struct kunit *test;
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_current(&test);
+
+	KUNIT_EXPECT_PTR_EQ(test, dcp, ctx->dcp);
+	KUNIT_EXPECT_FALSE(test, on);
+	ctx->power_calls++;
+	if (ctx->power_leaves_call)
+		dcp->ch_cmd.depth = 1;
+	if (ctx->power_d572)
+		dcp_s2r_dart_power(dcp, 0);
+	return ctx->power_ret;
+}
+
+static const struct dcp_s2r_test_ops dcp_s2r_test_short_d572 = {
+	.d572_timeout_ms = 20,
+};
 
 static int dcp_s2r_test_rtkit_idle(struct apple_dcp *dcp)
 {
@@ -457,7 +486,23 @@ static struct dcp_s2r_test_ctx *dcp_s2r_quiesce_test_setup(struct kunit *test)
 	kunit_activate_static_stub(test, dcp_s2r_rtkit_idle, dcp_s2r_test_rtkit_idle);
 	kunit_activate_static_stub(test, dcp_s2r_rtkit_crashed, dcp_s2r_test_rtkit_crashed);
 	kunit_activate_static_stub(test, dcp_s2r_idle_undo, dcp_s2r_test_idle_undo);
+	kunit_activate_static_stub(test, dcp_s2r_power, dcp_s2r_test_power);
 
+	return ctx;
+}
+
+/* A sleep that sends set_power_state(0): the display on, the firmware not crashed. */
+static struct dcp_s2r_test_ctx *dcp_s2r_quiesce_power_setup(struct kunit *test, int power_ret,
+							    bool d572)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_quiesce_test_setup(test);
+
+	ctx->dcp->s2r_refused_off = false;
+	ctx->dcp->s2r_test_ops = &dcp_s2r_test_short_d572;
+	ctx->power_ret = power_ret;
+	ctx->power_d572 = d572;
+	ctx->idle_ret = 0;
+	ctx->rtkit_crashed = false;
 	return ctx;
 }
 
@@ -499,6 +544,77 @@ static void dcp_s2r_quiesce_crashed_idle_skips_undo(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->undo_calls, 0U);
 	KUNIT_EXPECT_FALSE(test, ctx->dcp->s2r_refused_off);
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(ctx->dcp->crashed));
+}
+
+/*
+ * set_power_state(0) answered after its time, its D572 come: the display is off as on
+ * time, and the stop goes on to A500 and idle with the firmware not marked crashed.
+ */
+static void dcp_s2r_quiesce_late_power_off_continues(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_quiesce_power_setup(test, -ETIMEDOUT, true);
+	u32 status = 0;
+
+	KUNIT_EXPECT_EQ(test, dcp_s2r_quiesce(ctx->dcp, &status), 0);
+	KUNIT_EXPECT_EQ(test, ctx->power_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->a500_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->idle_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, ctx->dcp->s2r_refused_off);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ctx->dcp->crashed));
+}
+
+/* Late and no D572 either: the display isn't known to be off, as before. */
+static void dcp_s2r_quiesce_late_power_off_no_d572(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_quiesce_power_setup(test, -ETIMEDOUT, false);
+	u32 status = 0;
+
+	KUNIT_EXPECT_EQ(test, dcp_s2r_quiesce(ctx->dcp, &status), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, ctx->a500_calls, 0U);
+	KUNIT_EXPECT_FALSE(test, ctx->dcp->s2r_refused_off);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(ctx->dcp->crashed));
+}
+
+/* A firmware that crashed gets no wait. */
+static void dcp_s2r_quiesce_power_off_crashed_no_wait(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_quiesce_power_setup(test, -ETIMEDOUT, true);
+	u32 status = 0;
+
+	ctx->rtkit_crashed = true;
+	KUNIT_EXPECT_EQ(test, dcp_s2r_quiesce(ctx->dcp, &status), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, ctx->a500_calls, 0U);
+	KUNIT_EXPECT_FALSE(test, ctx->dcp->s2r_refused_off);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(ctx->dcp->crashed));
+}
+
+/*
+ * D572 come but set_power_state(0) still unanswered: no A500 on the busy channel. Refused
+ * with the display off and the firmware left running, so the next sleep needs no second
+ * power-off.
+ */
+static void dcp_s2r_quiesce_late_power_off_call_pending(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_quiesce_power_setup(test, -ETIMEDOUT, true);
+	u32 status = 0;
+
+	ctx->power_leaves_call = true;
+	KUNIT_EXPECT_EQ(test, dcp_s2r_quiesce(ctx->dcp, &status), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, ctx->a500_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->undo_calls, 0U);
+	KUNIT_EXPECT_TRUE(test, ctx->dcp->s2r_refused_off);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ctx->dcp->crashed));
+}
+
+/* On time, as before: one wait, no late path. */
+static void dcp_s2r_quiesce_power_off_on_time(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_quiesce_power_setup(test, 0, true);
+	u32 status = 0;
+
+	KUNIT_EXPECT_EQ(test, dcp_s2r_quiesce(ctx->dcp, &status), 0);
+	KUNIT_EXPECT_EQ(test, ctx->a500_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ctx->dcp->crashed));
 }
 
 static void dcp_s2r_quiesce_idle_success(struct kunit *test)
@@ -815,6 +931,11 @@ static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_quiesce_refused_idle_no_retry),
 	KUNIT_CASE(dcp_s2r_quiesce_crashed_idle_skips_undo),
 	KUNIT_CASE(dcp_s2r_quiesce_idle_success),
+	KUNIT_CASE(dcp_s2r_quiesce_late_power_off_continues),
+	KUNIT_CASE(dcp_s2r_quiesce_late_power_off_no_d572),
+	KUNIT_CASE(dcp_s2r_quiesce_power_off_crashed_no_wait),
+	KUNIT_CASE(dcp_s2r_quiesce_late_power_off_call_pending),
+	KUNIT_CASE(dcp_s2r_quiesce_power_off_on_time),
 	{}
 };
 

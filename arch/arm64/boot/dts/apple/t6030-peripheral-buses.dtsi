@@ -12,7 +12,7 @@
 		reg = <0x2 0x89108000 0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 876 IRQ_TYPE_LEVEL_HIGH>;
-		clocks = <&clk_200m>;
+		clocks = <&clkref>;
 		power-domains = <&ps_spi2>;
 		#address-cells = <1>;
 		#size-cells = <0>;
@@ -32,7 +32,7 @@
 		reg = <0x2 0x89110000 0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 878 IRQ_TYPE_LEVEL_HIGH>;
-		clocks = <&clk_200m>;
+		clocks = <&clkref>;
 		power-domains = <&ps_spi4>;
 		#address-cells = <1>;
 		#size-cells = <0>;
@@ -51,6 +51,20 @@
 		#address-cells = <2>;
 		#size-cells = <0>;
 		status = "disabled";
+
+		/* ADT spmi-chapelF1 */
+		pmic@b {
+			compatible = "apple,chapel-pmic", "apple,spmi-nvmem";
+			reg = <0xb SPMI_USID>;
+			read-only;
+		};
+
+		/* ADT spmi-spitfireE2 */
+		pmic@8 {
+			compatible = "apple,spitfire-pmic", "apple,spmi-nvmem";
+			reg = <0x8 SPMI_USID>;
+			read-only;
+		};
 	};
 
 	nub_spmi2: spmi@364814000 {

@@ -142,6 +142,7 @@ MODULE_PARM_DESC(s2idle_stop,
  * @usb3_setup_strict: A failed USB3 PHY setup must not start xHCI
  * @usb3_no_u3: The USB3 PHY does not bring a SuperSpeed link back from U3 in a host
  * @usb3_pipe_reset: The USB3 PIPE is reset after the role is set
+ * @usb3_host_pipe_reset: The USB3 PIPE is reset after a host's routing left until xHCI has reset
  * @ss_port: The SuperSpeed device of a Type-C host is looked for after a sleep
  * @shutdown_exit: A shutdown tears the core down
  * @sleep_cio_wait: Wait for the Type-C controller to set CIO back up after sleep (-ENOLINK)
@@ -153,6 +154,7 @@ struct dwc3_apple_hw {
 	bool usb3_setup_strict;
 	bool usb3_no_u3;
 	bool usb3_pipe_reset;
+	bool usb3_host_pipe_reset;
 	bool ss_port;
 	bool shutdown_exit;
 	bool sleep_cio_wait;
@@ -1155,7 +1157,10 @@ restore_usb2_mode:
 
 /*
  * The T6040 core came up against the dummy PHY: reset its USB3 PIPE side once the PIPE has
- * moved, as the tested bring-up does (USB2 is not affected).
+ * moved, as the tested bring-up does (USB2 is not affected). A T8103 core whose xhci_reset()
+ * ran on the dummy PHY does not resynchronise its USB3 side with the PHY routed afterwards
+ * either: its SuperSpeed root port stays in reset in Rx.Detect (PORTSC.PR) and every partner
+ * falls back to USB2.
  */
 static void dwc3_apple_usb3_pipe_reset(struct dwc3_apple *appledwc)
 {
@@ -1230,7 +1235,8 @@ static int dwc3_apple_route_usb3(struct dwc3_apple *appledwc, enum phy_mode mode
 		 */
 		appledwc->dwc.dis_u3_susphy_quirk = true;
 		dwc3_enable_susphy(&appledwc->dwc, true);
-	} else if (host && appledwc->usb3_phy && appledwc->hw->usb3_pipe_reset) {
+	} else if (host && appledwc->usb3_phy &&
+		   (appledwc->hw->usb3_pipe_reset || appledwc->hw->usb3_host_pipe_reset)) {
 		/* A device role leaves the PIPE parked: nothing moved, nothing to reset. */
 		dwc3_apple_usb3_pipe_reset(appledwc);
 	}
@@ -2426,7 +2432,7 @@ static void dwc3_apple_sleep_stop_work(struct work_struct *work)
 
 	appledwc->sleep_stop_ret = dwc3_apple_sleep_prepare_work(appledwc);
 	appledwc->sleep_stop_end = ktime_get();
-	complete(&appledwc->sleep_stop_done);
+	complete_all(&appledwc->sleep_stop_done);
 }
 
 /* A role change deferred by the sleep, applied once the controller is back. */
@@ -2637,8 +2643,14 @@ static int dwc3_apple_pm_notify(struct notifier_block *nb, unsigned long action,
 	}
 	appledwc->sleep_phase = DWC3_APPLE_SLEEP_PREPARING;
 	appledwc->sleep_stay_stopped = stay_stopped;
-	/* A "freeze" is a suspend-to-idle with deep as the default too: the host stays. */
-	appledwc->sleep_deep = !pm_suspend_default_s2idle() && !pm_suspend_no_platform();
+	/*
+	 * A "freeze" is a suspend-to-idle with deep as the default too: the host stays. Unless
+	 * the port's router takes its CIO sleep for it, which powers the PHY down as a deep sleep
+	 * does: the host stops as for one (planned by the router's owner, whose notifier runs
+	 * ahead of this one).
+	 */
+	appledwc->sleep_deep = (!pm_suspend_default_s2idle() && !pm_suspend_no_platform()) ||
+			       apple_atcphy_cio_sleep_planned(appledwc->usb2_phy);
 	/*
 	 * A hibernation image is restored after a reboot, with the controller reset and set up
 	 * by the kernel that loaded the image, if at all: no host is kept across it. It is
@@ -3043,7 +3055,9 @@ static void dwc3_apple_shutdown(struct platform_device *pdev)
 			"Shutdown retains incomplete PHY/reset ownership: %d\n", ret);
 }
 
-static const struct dwc3_apple_hw dwc3_apple_t8103_hw = { };
+static const struct dwc3_apple_hw dwc3_apple_t8103_hw = {
+	.usb3_host_pipe_reset = true,
+};
 
 static const struct dwc3_apple_hw dwc3_apple_t8132_hw = {
 	.host_first = true,
@@ -3066,6 +3080,11 @@ static const struct dwc3_apple_hw dwc3_apple_t6030_hw = {
 	.sleep_cio_wait = true,
 };
 
+/* T8122: T6030's CIO wait, without its strict USB3 setup. */
+static const struct dwc3_apple_hw dwc3_apple_t8122_hw = {
+	.sleep_cio_wait = true,
+};
+
 static const struct dwc3_apple_hw dwc3_apple_t6040_hw = {
 	.usb3_pipe_reset = true,
 	/* A USB4 port's PHY says -ENOLINK until the Type-C controller has set CIO up again. */
@@ -3081,6 +3100,7 @@ static const struct of_device_id dwc3_apple_of_match[] = {
 	{ .compatible = "apple,t8132-dwc3", .data = &dwc3_apple_t8132_hw },
 	{ .compatible = "apple,t8140-dwc3", .data = &dwc3_apple_t8140_hw },
 	{ .compatible = "apple,t8142-dwc3", .data = &dwc3_apple_t8142_hw },
+	{ .compatible = "apple,t8122-dwc3", .data = &dwc3_apple_t8122_hw },
 	{ .compatible = "apple,t6030-dwc3", .data = &dwc3_apple_t6030_hw },
 	{ .compatible = "apple,t6040-dwc3", .data = &dwc3_apple_t6040_hw },
 	{ .compatible = "apple,t6050-dwc3", .data = &dwc3_apple_t6050_hw },
