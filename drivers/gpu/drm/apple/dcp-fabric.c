@@ -1849,18 +1849,16 @@ static void dcp_hdmi_process_locked(struct apple_dcp *dcp, bool recheck)
 /* The desktop HDMI connect dcp_desktop_dp2hdmi_hpd() left for outside the fabric lock. */
 static void dcp_hdmi_desktop_connect(struct apple_dcp *dcp)
 {
-	bool connect;
-
 	scoped_guard(mutex, &dcp_typec_fabric_lock) {
-		/* A Type-C handoff since the HPD reading takes the pipeline. */
-		connect = dcp->hdmi_desktop_connect &&
-			  !READ_ONCE(dcp->active_typec_route) &&
-			  !READ_ONCE(dcp->hdmi_yielded);
+		/* Leave an unplug for the connect already waiting outside the lock. */
+		if (!dcp->hdmi_desktop_connect)
+			return;
 		dcp->hdmi_desktop_connect = false;
 		dcp->hdmi_desktop_low = false;
+		/* A Type-C handoff since the HPD reading takes the pipeline. */
+		if (READ_ONCE(dcp->active_typec_route) || READ_ONCE(dcp->hdmi_yielded))
+			return;
 	}
-	if (!connect)
-		return;
 	dcp_dptx_connect(dcp, 0);
 
 	/*
