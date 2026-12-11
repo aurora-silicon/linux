@@ -1205,6 +1205,34 @@ static void dcp_s2r_test_enable_recheck(struct kunit *test, struct apple_dcp *dc
 	dcp->dptxport[0].connected = false;
 }
 
+static int dcp_s2r_test_unplug_during_connect(struct apple_dcp *dcp, u32 port)
+{
+	struct dcp_s2r_hdmi_test *ctx = container_of(dcp, struct dcp_s2r_hdmi_test, dcp);
+
+	/* The IRQ handles the unplug before the retry has a link to release. */
+	ctx->level = 0;
+	dcp_dp2hdmi_hpd(dcp->hdmi_hpd_irq, dcp);
+	return dcp_s2r_test_connect_port(dcp, port);
+}
+
+static void dcp_s2r_desktop_unplug_during_connect(struct kunit *test)
+{
+	struct dcp_s2r_hdmi_test *ctx = dcp_s2r_hdmi_setup(test);
+	struct apple_dcp *dcp = &ctx->dcp;
+
+	dcp_s2r_test_enable_recheck(test, dcp);
+	dcp->fw_compat = DCP_FIRMWARE_V_26_6_DESKTOP;
+	dcp->test_dptx_connect = dcp_s2r_test_unplug_during_connect;
+	ctx->level = 1;
+	dcp->hdmi_hpd_retries = 1;
+	mod_delayed_work(system_freezable_wq, &dcp->hdmi_recheck_wq, 0);
+	flush_delayed_work(&dcp->hdmi_recheck_wq);
+
+	KUNIT_EXPECT_EQ(test, ctx->connects, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->releases, 1U);
+	KUNIT_EXPECT_FALSE(test, dcp->dptxport[0].connected);
+}
+
 static const struct dcp_s2r_replay_case dcp_s2r_replay_cases[] = {
 	{ "masked high, recover low", 1, -EIO, false },
 	{ "masked high, recover high", 1, -EIO, true },
@@ -2582,6 +2610,7 @@ static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE_PARAM(dcp_s2r_v27_hdmi_live_release, dcp_s2r_wake_hpd_gen_params),
 	KUNIT_CASE(dcp_s2r_v27_hdmi_plug_gpio_error),
 	KUNIT_CASE(dcp_s2r_v27_hdmi_masked_plug),
+	KUNIT_CASE(dcp_s2r_desktop_unplug_during_connect),
 	KUNIT_CASE_PARAM(dcp_s2r_v27_hdmi_replay_read_error, dcp_s2r_replay_gen_params),
 	KUNIT_CASE_PARAM(dcp_s2r_v27_hdmi_recheck_read_error, dcp_s2r_recheck_gen_params),
 	KUNIT_CASE_PARAM(dcp_s2r_hdmi_reconnect_read_error, dcp_s2r_reconnect_gen_params),
