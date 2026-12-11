@@ -337,6 +337,9 @@ pub(crate) struct Shared {
     pub(crate) events_unbound: OwnedQueue,
     /// Dedicated unbound workqueue for asynchronous off-lock pass-slot WC scrubbing.
     pub(crate) scrub_wq: OwnedQueue,
+    /// Dedicated unbound workqueue that grows a VM's render memory again
+    /// (`resources::Cache::grow_ext`). Sleep drains it.
+    pub(crate) grow_wq: OwnedQueue,
     /// Host-refill CPU frequency floor actuator (mirroring G17's feed worker).
     pub(crate) feed: Arc<feed::Feed>,
     /// Dedicated unbound workqueue for cpufreq `FREQ_QOS_MIN` updates outside `Shared::state`.
@@ -469,6 +472,24 @@ impl Shared {
         f().map(Some)
     }
 
+    /// Runs `f` under `self.state` if the device is healthy and no render slot was ever
+    /// quarantined. The lock keeps every publication out until `f` is done.
+    pub(crate) fn with_unharmed_firmware<T>(
+        &self,
+        f: impl FnOnce(&mut Firmware) -> T,
+    ) -> Option<T> {
+        let mut state = self.state.lock();
+        let fw = state.as_deref_mut()?;
+        if self.crashed.load(Ordering::Acquire)
+            || fw.recovery.failed().is_some()
+            || fw.slots.quarantined_render_mask() != 0
+            || fw.pools.quarantined_mask() != 0
+        {
+            return None;
+        }
+        Some(f(fw))
+    }
+
     /// Arms the idle UMA shrink delayed work item on `system_dfl` after `delay_ms` ms
     /// (no-op if already pending, keeping the earlier expiry).
     pub(crate) fn arm_uma_shrink(self: &Arc<Self>, delay_ms: u32) {
@@ -486,8 +507,9 @@ impl Shared {
 
     /// Runs on `system_dfl` outside `self.state`: shrinks the base UMA pools of every open VM
     /// that has been render-idle for at least `IDLE_SHRINK_MS` (5 s) and whose descriptors firmware
-    /// can't reach. Re-arms only for VMs still counting those 5 s down; later GPU work re-arms it
-    /// for the rest, so an idle GPU runs it at most once more.
+    /// can't reach, and releases its demand-grown render memory. Re-arms only for VMs still
+    /// counting those 5 s down; later GPU work re-arms it for the rest, so an idle GPU runs it at
+    /// most once more.
     #[inline(never)]
     fn run_uma_shrink(self: Arc<Self>) {
         let shrink_ms = pools::uma_shrink::IDLE_SHRINK_MS;
@@ -772,6 +794,7 @@ impl Gpu {
         let events_unbound =
             OwnedQueue::new_unbound_reclaim(c_str!("aurora_g16_events_unbound"), true)?;
         let scrub_wq = OwnedQueue::new_unbound_reclaim(c_str!("aurora_g16_scrub"), false)?;
+        let grow_wq = OwnedQueue::new_unbound_reclaim(c_str!("aurora_g16_grow"), false)?;
         let feed = feed::Feed::new()?;
         let feed_wq = OwnedQueue::new_unbound_reclaim(c_str!("aurora_g16_feed"), false)?;
         let active_render_vms = Arc::new(AtomicU32::new(0), GFP_KERNEL)?;
@@ -825,6 +848,7 @@ impl Gpu {
                 events,
                 events_unbound,
                 scrub_wq,
+                grow_wq,
                 feed,
                 feed_wq,
                 vms: vms_shared,
