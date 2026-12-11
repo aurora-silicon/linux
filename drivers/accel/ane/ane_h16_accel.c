@@ -20,6 +20,7 @@
 #include <linux/sizes.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/ratelimit.h>
 #include <linux/rwsem.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
@@ -364,6 +365,9 @@ unlock:
 	return ret;
 }
 
+/* LOAD refusals come from userspace input: log a burst, then stay quiet. */
+static DEFINE_RATELIMIT_STATE(h16_load_ioctl_reject_rs, 5 * HZ, 8);
+
 static int ane_h16_load_ioctl(struct drm_device *drm, void *data, struct drm_file *file)
 {
 	struct ane_h16_accel *a = to_h16_accel(drm);
@@ -398,6 +402,9 @@ static int ane_h16_load_ioctl(struct drm_device *drm, void *data, struct drm_fil
 	if (!ret)
 		ret = ane_h16_hwx_snapshot_from_user(u64_to_user_ptr(args->hwx_ptr),
 						     args->hwx_size, &snapshot);
+	if (ret == -ENOEXEC && __ratelimit(&h16_load_ioctl_reject_rs))
+		a->session->ops->log(a->session->ctx, "LOAD rejected: hwx",
+				     snapshot.info.fail_at, args->hwx_size);
 	if (ret) {
 		mutex_lock(&f->lock);
 		goto unlock;

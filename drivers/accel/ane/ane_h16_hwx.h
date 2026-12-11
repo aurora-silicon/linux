@@ -72,6 +72,11 @@ struct ane_h16_hwx {
 	u32 program_offset;
 	struct ane_h16_hwx_region regions[ANE_H16_REGIONS];
 	u32 region_count;
+	/*
+	 * Line in ane_h16_hwx.c of the check that refused the file; valid only
+	 * when ane_h16_hwx_validate() or a snapshot wrapper returns -ENOEXEC.
+	 */
+	u32 fail_at;
 };
 
 /* Input must be one immutable kernel-owned snapshot of the original file. */
