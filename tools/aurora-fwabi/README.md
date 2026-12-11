@@ -189,6 +189,15 @@ that must fail.
   bind TIMESTAMP, TIMESTAMP_START, STREAM_END, WORD_OP_BYTES and the render
   timestamp_op.
 
+- `gpu-fw-access-check.py`: `drivers/gpu/drm/asahi/gpu-fw-accesses.json` (per
+  macOS build and GPU image, what the ARM GPU firmware itself loads and stores
+  around its recovery state and at the end of the hardware data) against
+  `g18/fw/initdata.rs`, `g17/fw/m5/initdata.rs` and `g14_v27_2_abi.rs`: the
+  recovery words and the start of the recovery-info array, the completion
+  descriptor stride and cursor, the hardware-data fixed word, and the one word
+  27.3 inserts. The macOS driver touches few of these, so no kext fact proves
+  them.
+
 - `gpu-g14-commands-check.py`: `drivers/gpu/drm/asahi/gpu-g14-commands.json`
   (per G14 family, the fields the macOS 27.2 GPU driver stores to in its
   compute, vertex and fragment commands, the G14G job parameters and the G14X
