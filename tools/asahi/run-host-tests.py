@@ -513,7 +513,8 @@ ASAHI_TESTS = {
     'dcp-s2r-ext-idle-tests.py': [([], PASS)]
         + mutations('--mutation', ('skip-quiesce', 'skip-post-a500-idle', 'retry-on-refusal',
                                      'mark-live-crashed', 'skip-idle-undo',
-                                     'skip-fixed-hdmi-reconnect'), []),
+                                     'skip-fixed-hdmi-reconnect', 'skip-dptx-settle',
+                                     'separate-dptx-deadlines', 'dptx-wait-ignores-crash'), []),
     # A fixed (non-Type-C) output takes its DP AV service again after a sleep.
     'dpavserv-admission-tests.py': [([], PASS)]
         + mutations('--mutation', ('old-cable-wait', 'ignore-generation', 'ignore-cable',
