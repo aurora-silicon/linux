@@ -1339,17 +1339,26 @@ bool dcp_swap_lost(struct apple_dcp *dcp, u32 swap_id)
 	return lost;
 }
 
-void dcp_drm_crtc_page_flip(struct apple_dcp *dcp, ktime_t now)
+void dcp_drm_crtc_page_flip_at(struct apple_dcp *dcp, ktime_t now, ktime_t presented)
 {
 	unsigned long flags;
 	struct apple_crtc *crtc = dcp->crtc;
 
 	spin_lock_irqsave(&crtc->base.dev->event_lock, flags);
 	if (crtc->event) {
-		if (crtc->event->event.base.type == DRM_EVENT_FLIP_COMPLETE)
-			dcp_crtc_send_page_flip_event(crtc, crtc->event, now, dcp->swap_start);
-		else
+		if (crtc->event->event.base.type == DRM_EVENT_FLIP_COMPLETE) {
+			ktime_t start = dcp->swap_start;
+
+			/* A measured flip needs no callback latency correction. */
+			if (presented != KTIME_MIN && presented <= now &&
+			    presented > crtc->flip_seq_time) {
+				now = presented;
+				start = KTIME_MIN;
+			}
+			dcp_crtc_send_page_flip_event(crtc, crtc->event, now, start);
+		} else {
 			drm_crtc_send_vblank_event(&crtc->base, crtc->event);
+		}
 		crtc->event = NULL;
 		dcp->swap_start = KTIME_MIN;
 	}
