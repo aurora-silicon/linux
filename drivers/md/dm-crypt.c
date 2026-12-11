@@ -163,6 +163,7 @@ enum cipher_flags {
 struct kcryptd_pcore_worker {
 	struct kthread_worker *worker;
 	unsigned int cpu;
+	bool is_top;
 };
 
 /*
@@ -285,10 +286,9 @@ static unsigned get_max_request_sectors(struct dm_target *ti, struct bio *bio, b
 		val = min_not_zero(READ_ONCE(max_write_size),
 				   DM_CRYPT_DEFAULT_MAX_WRITE_SIZE);
 	} else {
-		val = READ_ONCE(max_read_size);
-		if (!val)
-			val = cc->fast_xts ?
-				SZ_256K : DM_CRYPT_DEFAULT_MAX_READ_SIZE;
+		val = min_not_zero(READ_ONCE(max_read_size),
+				   cc->fast_xts ? SZ_256K :
+						  DM_CRYPT_DEFAULT_MAX_READ_SIZE);
 	}
 
 	if (wrt || cc->used_tag_size)
@@ -2088,7 +2088,7 @@ static void kcryptd_crypt_write_io_submit(struct dm_crypt_io *io, int async)
 	BUG_ON(io->ctx.iter_out.bi_size);
 
 	if ((likely(!async) && (test_bit(DM_CRYPT_NO_OFFLOAD, &cc->flags) ||
-				cc->nonrot)) ||
+				(cc->fast_xts && cc->nonrot))) ||
 	    test_bit(DM_CRYPT_NO_WRITE_WORKQUEUE, &cc->flags)) {
 		dm_submit_bio_remap(io->base_bio, clone);
 		return;
@@ -2391,7 +2391,8 @@ static void kcryptd_queue_crypt_now(struct dm_crypt_io *io)
 {
 	struct crypt_config *cc = io->cc;
 
-	if (io->base_bio->bi_iter.bi_size > PAGE_SIZE &&
+	if (cc->fast_xts && io->base_bio->bi_iter.bi_size > SZ_16K &&
+	    !(io->base_bio->bi_opf & REQ_SWAP) && !current_is_kswapd() &&
 	    cc->pcore_workers && cc->nr_pcores) {
 		unsigned int nr = cc->nr_pcores;
 		unsigned int cur = raw_smp_processor_id();
@@ -2399,13 +2400,16 @@ static void kcryptd_queue_crypt_now(struct dm_crypt_io *io)
 		bool prefer_remote = (bio_data_dir(io->base_bio) == READ);
 		unsigned int start = atomic_fetch_inc_relaxed(&cc->pcore_rr);
 		int chosen = -1;
+		int fallback_top_idle = -1;
 		int fallback_idle = -1;
+		int fallback_top = -1;
 		int fallback_any = -1;
 		unsigned int tries;
 
 		for (tries = 0; tries < nr; tries++) {
 			unsigned int slot = (start + tries) % nr;
-			unsigned int cand = cc->pcore_workers[slot].cpu;
+			struct kcryptd_pcore_worker *w = &cc->pcore_workers[slot];
+			unsigned int cand = w->cpu;
 			bool is_remote;
 			bool is_idle;
 
@@ -2418,18 +2422,26 @@ static void kcryptd_queue_crypt_now(struct dm_crypt_io *io)
 				    topology_cluster_id(cand) != cur_cluster;
 			is_idle = idle_cpu(cand);
 
-			if (is_remote && is_idle) {
+			if (w->is_top && is_remote && is_idle) {
 				chosen = slot;
 				break;
 			}
+			if (w->is_top && is_idle && fallback_top_idle < 0)
+				fallback_top_idle = slot;
 			if (is_idle && fallback_idle < 0)
 				fallback_idle = slot;
+			if (w->is_top && fallback_top < 0)
+				fallback_top = slot;
 			if (fallback_any < 0)
 				fallback_any = slot;
 		}
 		if (chosen < 0) {
-			if (fallback_idle >= 0)
+			if (fallback_top_idle >= 0)
+				chosen = fallback_top_idle;
+			else if (fallback_idle >= 0)
 				chosen = fallback_idle;
+			else if (fallback_top >= 0)
+				chosen = fallback_top;
 			else
 				chosen = fallback_any;
 		}
@@ -2467,6 +2479,13 @@ static void kcryptd_queue_crypt(struct dm_crypt_io *io)
 			kcryptd_crypt(&io->work);
 			return;
 		}
+	}
+
+	if (cc->fast_xts && io->base_bio->bi_iter.bi_size <= SZ_16K &&
+	    in_task() && !irqs_disabled() &&
+	    !(io->base_bio->bi_opf & REQ_SWAP) && !current_is_kswapd()) {
+		kcryptd_crypt(&io->work);
+		return;
 	}
 
 	kcryptd_queue_crypt_now(io);
@@ -3432,37 +3451,50 @@ static bool crypt_can_fast_xts(struct crypt_config *cc)
 static void crypt_init_pcore_workers(struct crypt_config *cc)
 {
 	unsigned long smallest = SCHED_CAPACITY_SCALE, largest = 0;
+	unsigned long *caps;
 	unsigned int cpu, count = 0, idx = 0;
 
-	if (test_bit(DM_CRYPT_SAME_CPU, &cc->flags))
+	if (!cc->fast_xts || test_bit(DM_CRYPT_SAME_CPU, &cc->flags))
+		return;
+
+	caps = kcalloc(nr_cpu_ids, sizeof(*caps), GFP_KERNEL);
+	if (!caps)
 		return;
 
 	for_each_possible_cpu(cpu) {
 		unsigned long cap = arch_scale_cpu_capacity(cpu);
 
+		caps[cpu] = cap;
 		smallest = min(smallest, cap);
 		largest = max(largest, cap);
 	}
 	if (smallest >= largest)
-		return;
+		goto out_free_caps;
 
+	/*
+	 * Require at least half of top core capacity so 3-tier heterogeneous
+	 * SoCs (e.g. efficiency / mid / top cores) do not spill bulk crypto
+	 * onto slow cores, and tag top-tier cores for primary dispatch.
+	 */
 	for_each_possible_cpu(cpu) {
-		if (arch_scale_cpu_capacity(cpu) > smallest)
+		if (caps[cpu] > smallest && caps[cpu] * 2 >= largest)
 			count++;
 	}
 	if (!count)
-		return;
+		goto out_free_caps;
 
 	cc->pcore_workers = kcalloc(count, sizeof(*cc->pcore_workers), GFP_KERNEL);
 	if (!cc->pcore_workers)
-		return;
+		goto out_free_caps;
 
 	for_each_possible_cpu(cpu) {
 		struct kthread_worker *kw;
 		char name[32];
 
-		if (arch_scale_cpu_capacity(cpu) <= smallest)
+		if (caps[cpu] <= smallest || caps[cpu] * 2 < largest)
 			continue;
+		if (idx >= count)
+			break;
 		snprintf(name, sizeof(name), "kcryptd_pc/%u", cpu);
 		kw = kthread_create_worker_on_cpu(cpu, 0, name);
 		if (IS_ERR(kw)) {
@@ -3470,16 +3502,20 @@ static void crypt_init_pcore_workers(struct crypt_config *cc)
 				kthread_destroy_worker(cc->pcore_workers[idx].worker);
 			kfree(cc->pcore_workers);
 			cc->pcore_workers = NULL;
-			return;
+			goto out_free_caps;
 		}
 		set_user_nice(kw->task, MIN_NICE);
 		kcryptd_set_worker_uclamp(kw->task, SCHED_CAPACITY_SCALE);
 		cc->pcore_workers[idx].worker = kw;
 		cc->pcore_workers[idx].cpu = cpu;
+		cc->pcore_workers[idx].is_top = (caps[cpu] == largest);
 		idx++;
 	}
-	cc->nr_pcores = count;
+	cc->nr_pcores = idx;
 	atomic_set(&cc->pcore_rr, 0);
+
+out_free_caps:
+	kfree(caps);
 }
 
 /*
