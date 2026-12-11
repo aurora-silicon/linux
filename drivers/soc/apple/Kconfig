@@ -341,6 +341,18 @@ config APPLE_AOP
 
 	  Say 'y' here if you have an Apple laptop.
 
+config APPLE_AOP_VOICETRIGGER
+	tristate "Apple AOP voice trigger"
+	depends on APPLE_AOP
+	depends on PM_SLEEP
+	help
+	  The wake-word detector that runs on the "Always-on" Processor. It
+	  listens with a detection model userspace gives it and reports each
+	  detection through /dev/aop-voicetrigger; no audio reaches the host.
+	  The AOP keeps listening through suspend-to-idle.
+
+	  Say 'm' here if you want a wake word on an Apple laptop.
+
 config APPLE_SEP_FV_INTERFACE
 	bool
 

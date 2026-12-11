@@ -430,6 +430,7 @@ static unsigned int connect_oob_calls, queue_reconnect_calls;
 
 static unsigned int dcp_fabric_dpin_slot(unsigned int dpin) { return dpin & 1; }
 static bool dcp_is_t8132_ext(const struct apple_dcp *dcp) { (void)dcp; return false; }
+static bool dcp_t8132_ext_hw(const struct apple_dcp *dcp) { (void)dcp; return false; }
 static bool dcp_typec_route_no_dp_alt(struct apple_dcp_typec_route *r) { (void)r; return false; }
 static void *to_platform_device(void *dev) { return dev; }
 static void dcp_tb_events_retire(struct apple_dcp *dcp) { (void)dcp; }
