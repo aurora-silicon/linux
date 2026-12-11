@@ -156,7 +156,16 @@
 	status = "okay";
 };
 
+/*
+ * The SMC of this board places its shared buffers lower than the SRAM window
+ * of t604x.dtsi: it asks for 0x5_0de5c000 to 0x5_0de64fff, below that
+ * window's start at 0x5_0de70000, so macsmc refuses them ("RTKit buffer
+ * request outside SRAM region") and does not start. Start the window at
+ * 0x5_0de00000 and keep its end.
+ */
 &smc {
+	reg = <0x5 0x0c600000 0x0 0x4000>,
+	      <0x5 0x0de00000 0x0 0x170000>;
 	status = "okay";
 };
 
