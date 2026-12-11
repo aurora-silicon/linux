@@ -444,12 +444,7 @@
 };
 
 &port02 {
-	/*
-	 * Use the singular -gpio suffix so aura 1.0.0b18's radio-only
-	 * pcie_fdt.c (which rejects any enabled port with pwren-gpios != gP13)
-	 * leaves pcie0 enabled while Linux's gpiolib still resolves "pwren".
-	 */
-	pwren-gpio = <&smc_gpio 0x19 GPIO_ACTIVE_HIGH>;
+	pwren-gpios = <&smc_gpio 0x19 GPIO_ACTIVE_HIGH>;
 	status = "okay";
 
 	sdhci0: mmc@0,0 {
