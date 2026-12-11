@@ -18719,6 +18719,8 @@ err_unwind:
 			return ret;
 		}
 	}
+	if (!external && powered_off)
+		iomfb_opaque_x_restarted(dcp);
 	iomfb_pause_presentation(dcp, false);
 	if (idle_attempted) {
 		int ap_ret = apple_rtkit_ap_power(dcp->rtk, true);
@@ -19247,6 +19249,8 @@ static int dcp_t6041_start_internal_hw(struct apple_dcp *dcp, bool cold)
 	WRITE_ONCE(dcp->crashed, false);
 	WRITE_ONCE(dcp->ext_dead, false);
 	iomfb_v27_idle_cache_reset(dcp);
+	/* The restarted firmware has lost the opaque-X property. */
+	iomfb_opaque_x_restarted(dcp);
 	if (cold) {
 		WRITE_ONCE(dcp_t6041_internal_down, false);
 		dcp_t6041_hib_handshake(dcp);
