@@ -1275,6 +1275,19 @@ struct apple_dcp {
 	unsigned int peer_waking;
 	unsigned int peer_idle_users;
 
+	/*
+	 * Idle PMP power-request withdrawal for display processors whose sole
+	 * power domain is an acknowledged PMP report entry.
+	 * Lock order: dcp_typec_fabric_lock -> hpd_mutex -> pmp_req_lock.
+	 */
+	struct device_node *pmp_req_entry;
+	struct delayed_work pmp_req_wq;
+	struct mutex pmp_req_lock;	/* guards pmp_req_* state */
+	unsigned long pmp_req_asserted;
+	u8 pmp_req_state;
+	bool pmp_req_internal;
+	bool pmp_req_crtc_on;
+
 	/* Firmware 27 internal-panel static-frame idle cache ("replay") */
 	spinlock_t v27_idle_lock;
 	struct delayed_work v27_idle_cache_work;

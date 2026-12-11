@@ -3150,8 +3150,9 @@ static void aborted_swaps_dcp_poff(struct apple_dcp *dcp, void *out, void *cooki
 }
 #endif
 
-void DCP_FW_NAME(iomfb_poweroff)(struct apple_dcp *dcp)
+bool DCP_FW_NAME(iomfb_poweroff)(struct apple_dcp *dcp)
 {
+	bool stop_confirmed = false;
 	int ret, swap_id;
 #if DCP_FW_DESKTOP_26(DCP_FW_VER)
 	struct DCP_FW_NAME(dcp_swap_start_req) swap_req =
@@ -3182,7 +3183,7 @@ void DCP_FW_NAME(iomfb_poweroff)(struct apple_dcp *dcp)
 	ret = dcp_peer_stop_wait_v27(dcp, 1000);
 	if (ret < 0) {
 		dev_err(dcp->dev, "paired power-off failed: %d\n", ret);
-		return;
+		return false;
 	}
 	if (ret > 0)
 		goto close_client;
@@ -3196,7 +3197,7 @@ void DCP_FW_NAME(iomfb_poweroff)(struct apple_dcp *dcp)
 	 */
 	if (dcp->hw.iomfb_method_profile != DCP_IOMFB_METHODS_H17G) {
 		if (dcp_has_panel(dcp))
-			return;
+			return false;
 		/*
 		 * The firmware withdrew the mode (it is describing the display
 		 * again after a hotplug, see dcp_mode_withdraw()): no scanout of
@@ -3207,7 +3208,7 @@ void DCP_FW_NAME(iomfb_poweroff)(struct apple_dcp *dcp)
 		if (!READ_ONCE(dcp->mode_state.valid)) {
 			dev_dbg(dcp->dev, "%s: no valid mode, pipe left to the firmware\n",
 				__func__);
-			return;
+			return false;
 		}
 	}
 #endif
@@ -3222,7 +3223,7 @@ void DCP_FW_NAME(iomfb_poweroff)(struct apple_dcp *dcp)
 #endif
 	cookie = kzalloc(sizeof(*cookie), GFP_KERNEL);
 	if (!cookie)
-		return;
+		return false;
 	cookie->status = ~0U;
 	init_completion(&cookie->done);
 	kref_init(&cookie->refcount);
@@ -3272,7 +3273,7 @@ close_client:
 #endif
 	poff_cookie = kzalloc(sizeof(*poff_cookie), GFP_KERNEL);
 	if (!poff_cookie)
-		return;
+		return false;
 	poff_cookie->status = ~0U;
 	init_completion(&poff_cookie->done);
 	kref_init(&poff_cookie->refcount);
@@ -3314,6 +3315,7 @@ close_client:
 		if (dcp_power_stop_confirmed(poff_cookie)) {
 			dcp_release_all_retained_framebuffers(dcp);
 			WRITE_ONCE(dcp->pipe_off, true);
+			stop_confirmed = true;
 		} else {
 			dev_warn(dcp->dev, "scanout stop was not confirmed\n");
 		}
@@ -3325,6 +3327,7 @@ close_client:
 #endif
 
 	dev_info(dcp->dev, "dcp_poweroff() done\n");
+	return stop_confirmed;
 }
 
 #if DCP_FW_VERSION(26, 0, 0) <= DCP_FW_VER && DCP_FW_VER < DCP_FW_VERSION(27, 0, 0)
