@@ -3440,6 +3440,7 @@ void DCP_FW_NAME(iomfb_sleep)(struct apple_dcp *dcp)
 	}
 	/* The firmware comes back from sleep in its own CM mode. */
 	WRITE_ONCE(dcp->pq_cm_mode0, false);
+	WRITE_ONCE(dcp->panel_curve_checked, false);
 #endif
 
 #if DCP_FW_H17(DCP_FW_VER)
@@ -5686,6 +5687,7 @@ static void dcp_started(struct apple_dcp *dcp, void *data, void *cookie)
 /* These sessions program the catalogue's colour ID and tag PQ surfaces. */
 static void iomfb_template_start(struct apple_dcp *dcp)
 {
+	WRITE_ONCE(dcp->panel_curve_checked, false);
 	WRITE_ONCE(dcp->iomfb_template_pq, true);
 	dcp_start_signal(dcp, false, dcp_started, NULL);
 }
