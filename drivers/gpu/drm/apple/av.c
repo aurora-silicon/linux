@@ -1289,6 +1289,33 @@ static bool av_audiosrv_published(struct audiosrv_data *asrv,
 	return asrv->srv == service;
 }
 
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
+/*
+ * A published audio service is not a display. Firmware 27 publishes its
+ * external audio service again on every wake, with or without a sink, so its
+ * card reports the jack only while a display holds the link: a DPTX port
+ * connected, on a Type-C cable or the fixed HDMI output.
+ * dcp_dptx_connect_raw() sets the port connected before it calls
+ * av_service_connect() for a display that links.
+ */
+static bool av_native_sink_present(struct apple_dcp *dcp)
+{
+	bool linked = false;
+
+	if (!dcp_is_v27_external(dcp))
+		return true;
+	for (int i = 0; i < ARRAY_SIZE(dcp->dptxport); i++)
+		linked |= READ_ONCE(dcp->dptxport[i].connected);
+	/*
+	 * The fixed HDMI output counts while it is the routed output, not by
+	 * sampling its HPD line: the converter pulses HPD low briefly for its
+	 * interrupts, and a real unplug releases the DPTX link.
+	 */
+	return linked && (READ_ONCE(dcp->typec_cable_connected) ||
+			  (dcp->hdmi_hpd && !READ_ONCE(dcp->active_typec_route)));
+}
+#endif
+
 void av_service_connect(struct apple_dcp *dcp)
 {
 	struct apple_epic_service *service;
@@ -1341,7 +1368,8 @@ void av_service_connect(struct apple_dcp *dcp)
 		}
 		scoped_guard(mutex, &asrv->plug_lock) {
 			if (asrv->audio_dev)
-				dcpaud_connect(asrv->audio_dev, asrv->plugged);
+				dcpaud_connect(asrv->audio_dev,
+					       asrv->plugged && av_native_sink_present(dcp));
 		}
 		goto out;
 	}
