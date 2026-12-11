@@ -52,6 +52,8 @@ properties:
       - const: core
       - const: perf
 
+  dma-coherent: true
+
 required:
   - compatible
   - reg
