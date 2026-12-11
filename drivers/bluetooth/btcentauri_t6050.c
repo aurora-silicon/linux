@@ -96,7 +96,7 @@ struct cen_bt {
 	bool sleep_registered;
 	/* Host quiesced for sleep; arena ownership is tracked independently. */
 	bool asleep;
-	bool transport_paused, transport_sleep_sent;
+	bool transport_paused, transport_sleep_sent, pme_armed;
 	int suspend_error;
 	u8 native_startup_steps;
 	bool connection_command_supported, connection_status_pending;
@@ -965,6 +965,21 @@ static int cen_hci_open(struct hci_dev *hdev)
 	return 0;
 }
 
+/*
+ * Remote wake has one route: across s2idle the N1 stays in D0 on its kept link
+ * and Beta signals PME from D0 (cen_suspend_noirq). A firmware sleep keeps the
+ * N1 only for Wi-Fi's WoWLAN and otherwise tears Bluetooth down, so it offers
+ * no Bluetooth wake. HCI asks before the sleep state is chosen, so this goes by
+ * the default.
+ */
+static bool cen_hci_wakeup(struct hci_dev *hdev)
+{
+	struct cen_bt *bt = hci_get_drvdata(hdev);
+
+	return device_may_wakeup(&bt->pdev->dev) && pm_suspend_default_s2idle() &&
+	       pci_pme_capable(bt->pdev, PCI_D0);
+}
+
 static int cen_hci_close(struct hci_dev *hdev)
 {
 	struct cen_bt *bt = hci_get_drvdata(hdev);
@@ -1539,6 +1554,7 @@ static int cen_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	hdev->set_bdaddr = cen_hci_set_bdaddr;
 	hdev->post_init = cen_hci_post_init;
 	hdev->reset = cen_hci_reset;
+	hdev->wakeup = cen_hci_wakeup;
 	hdev->reset_dup_filter = cen_hci_reset_dup_filter;
 
 	hci_set_quirk(hdev, HCI_QUIRK_FIXUP_LE_EXT_ADV_REPORT_PHY);
@@ -1748,6 +1764,20 @@ static int cen_suspend_noirq(struct device *dev)
 	struct cen_bt *bt = pci_get_drvdata(pdev);
 	u16 pmctrl;
 
+	if (pm_suspend_target_state == PM_SUSPEND_TO_IDLE) {
+		/*
+		 * The PCI core skips wake setup for a function whose driver saved
+		 * its state, and leaves one in D0 alone across s2idle: arm and
+		 * disarm Beta's D0 PME here, whether or not Beta took the host
+		 * sleep.
+		 */
+		if (!bt->asleep && device_may_wakeup(dev) && READ_ONCE(bt->running) &&
+		    pci_pme_capable(pdev, PCI_D0)) {
+			pci_pme_active(pdev, true);
+			bt->pme_armed = true;
+		}
+		return 0;
+	}
 	if (!bt->transport_sleep_sent || !pm_suspend_via_firmware() || !pdev->pm_cap)
 		return 0;
 	if (!pci_read_config_word(pdev, pdev->pm_cap + PCI_PM_CTRL, &pmctrl)) {
@@ -1768,6 +1798,10 @@ static int cen_resume_noirq(struct device *dev)
 	u32 id = 0;
 	u16 cmd = 0, pmctrl = 0;
 
+	if (bt->pme_armed) {
+		pci_pme_active(pdev, false);
+		bt->pme_armed = false;
+	}
 	if (!bt->transport_sleep_sent)
 		return 0;
 	if (pci_read_config_dword(pdev, PCI_VENDOR_ID, &id) || id != cen_pci_id(pdev)) {

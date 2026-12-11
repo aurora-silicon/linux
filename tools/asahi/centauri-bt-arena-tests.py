@@ -430,6 +430,7 @@ static int cen_hci_setup(struct hci_dev *dev) { (void)dev; return 0; }
 static int cen_hci_set_bdaddr(struct hci_dev *dev, const void *bdaddr) { (void)dev; (void)bdaddr; return 0; }
 static int cen_hci_post_init(struct hci_dev *dev) { (void)dev; return 0; }
 static void cen_hci_reset(struct hci_dev *dev) { (void)dev; }
+static bool cen_hci_wakeup(struct hci_dev *dev) { (void)dev; return false; }
 static int cen_hci_reset_dup_filter(struct hci_dev *dev) { (void)dev; return 0; }
 static void hci_set_quirk(struct hci_dev *dev, int quirk) { (void)dev; (void)quirk; }
 static void hci_set_drvdata(struct hci_dev *dev, void *data) { (void)dev; assert(data == active); }
@@ -452,6 +453,7 @@ int main(void) {
         unregisters = hci_frees = closes = irq_frees = 0;
         assert(cen_probe(&dev, NULL) == 0);
         assert(bt.hci_registered && probe_hci_registered && bt.hdev == &probe_hdev);
+        assert(probe_hdev.wakeup == cen_hci_wakeup);
         assert(unregisters == 0 && hci_frees == 0);
         assert(cen_hci_open(bt.hdev) == 0);
         assert(cen_quiesce(&bt) == 0);
@@ -478,7 +480,7 @@ def probe_stubs():
     stubs = stubs.replace('struct pci_dev { struct device dev; void *data; bool state_saved; u16 vendor, device; };',
                          'struct pci_bus { int number; };\n'
                          'struct pci_dev { struct device dev; void *data; bool state_saved; u16 vendor, device; struct pci_bus *bus; int devfn; };')
-    stubs = stubs.replace('struct hci_dev { int dummy; };', 'struct sk_buff;\nstruct hci_dev {\n    int bus;\n    int (*open)(struct hci_dev *), (*close)(struct hci_dev *);\n    int (*flush)(struct hci_dev *), (*setup)(struct hci_dev *);\n    int (*set_bdaddr)(struct hci_dev *, const void *);\n    int (*post_init)(struct hci_dev *), (*reset_dup_filter)(struct hci_dev *);\n    void (*reset)(struct hci_dev *);\n    int (*send)(struct hci_dev *, struct sk_buff *);\n};')
+    stubs = stubs.replace('struct hci_dev { int dummy; };', 'struct sk_buff;\nstruct hci_dev {\n    int bus;\n    int (*open)(struct hci_dev *), (*close)(struct hci_dev *);\n    int (*flush)(struct hci_dev *), (*setup)(struct hci_dev *);\n    int (*set_bdaddr)(struct hci_dev *, const void *);\n    int (*post_init)(struct hci_dev *), (*reset_dup_filter)(struct hci_dev *);\n    void (*reset)(struct hci_dev *);\n    int (*send)(struct hci_dev *, struct sk_buff *);\n    bool (*wakeup)(struct hci_dev *);\n};')
     stubs = stubs.replace('static struct cen_bt *active;',
                          'static struct cen_bt *active;\nstatic bool probe_hci_registered;')
     stubs = stubs.replace('    unregisters++;',
