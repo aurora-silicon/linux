@@ -1146,11 +1146,9 @@ impl StampSlot {
         is_compute: bool,
         flags: kernel::alloc::Flags,
     ) -> Result<StampPrep> {
-        let fobj = self.fence_ctx.new_fence_with_flags(
-            0,
-            AuroraFenceData::new(is_compute),
-            flags,
-        )?;
+        let fobj =
+            self.fence_ctx
+                .new_fence_with_flags(0, AuroraFenceData::new(is_compute), flags)?;
         // SAFETY: `fobj` is a live, initialized fence.
         let ops = unsafe { (*fobj.raw()).ops };
         AURORA_FENCE_OPS.store(ops.cast_mut(), Ordering::Relaxed);

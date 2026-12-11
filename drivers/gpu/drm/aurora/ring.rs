@@ -246,7 +246,7 @@ impl DecodedCmd {
 }
 
 /// `DRM_AURORA_PRIOR_ORDINAL`: a compute packet's `prior_render` with this bit names an exact
-/// render prefix of its queue (`DRM_AURORA_FEAT_EXACT_RENDER_PREFIX`). A render packet can also name
+/// render prefix of its queue (`DRM_AURORA_FEAT_EXACT_RENDER_PREFIX`). A render can name
 /// such a prefix with DRM_AURORA_FEAT_EXACT_RENDER_PRIOR.
 pub(crate) const PRIOR_ORDINAL: u64 = 1 << 63;
 

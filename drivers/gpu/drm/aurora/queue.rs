@@ -1711,7 +1711,8 @@ pub(crate) const SKSM_RENDER_MAPS: [GraphMap<RendObj>; 12] = [
 ];
 
 /// The render graphs' compact-window slices: 32 of them from here, 64 MiB each on M5, whose
-/// window of 64 renders needs 0x2cf8000 bytes (its TVB ends there), and 32 MiB on G17P. Grown target objects take VA
+/// window of 64 renders needs 0x2cf8000 bytes (its TVB ends there), and 32 MiB on G17P.
+/// Grown target objects take VA
 /// from the arena that starts where the last slice ends (`target.rs`).
 pub(crate) const SKSM_RENDER_COMPACT_BASE: u64 = 0x10_0200_0000;
 pub(crate) const fn sksm_render_compact_slice(is_m5: bool) -> u64 {
@@ -9473,7 +9474,7 @@ impl Queue {
                                 self.fw.note_m5_submission_history(1);
                                 /* Everything above is published. The doorbell waits for the
                                  * batch's next command, compute or render, while firmware runs
-                                 * this channel's earlier kicks (`may_defer_doorbell`); otherwise it,
+                                 * this channel's earlier kicks. Otherwise it,
                                  * and any held back before it, rings now. */
                                 db.publish(
                                     DoorbellKey {
@@ -10020,10 +10021,13 @@ impl Queue {
                                 let retired = if other_pair == 0 {
                                     self.render_stamp_slot.retired_lockless()
                                 } else {
-                                    g.render_sibling.as_ref().map_or(0, |s| s.slot.retired_lockless())
+                                    g.render_sibling
+                                        .as_ref()
+                                        .map_or(0, |s| s.slot.retired_lockless())
                                 };
                                 let look = g.fs_hist.lookup(other_pair, n, retired, prep_rgen);
-                                let overlap = footprint.as_ref()
+                                let overlap = footprint
+                                    .as_ref()
                                     .and_then(|f| self.render_overlap(&g, f, Some(other_pair), n))
                                     .map(|(_, fs_kick, ord)| (ord, fs_kick));
                                 (exact_tiling_wait(look, newest_other, overlap), None)
@@ -10802,7 +10806,7 @@ impl Queue {
                                 self.fw.note_m5_submission_history(2);
                                 /* Everything above is published. The doorbell waits for the
                                  * batch's next command, render or compute, while firmware runs
-                                 * both of this pair's stages (`may_defer_doorbell`); otherwise it, and any held
+                                 * both of this pair's stages. Otherwise it, and any held
                                  * back before it, rings now. */
                                 db.publish(
                                     DoorbellKey {

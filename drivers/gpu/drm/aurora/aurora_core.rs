@@ -2644,7 +2644,12 @@ mod tests {
          * encoding and number_cmd checks the referenced queue ordinals. */
         let p = ring::PRIOR_ORDINAL;
         for lim in [&m5, &g17p, &classic] {
-            for (ta, frag) in [(p | 1, 0), (0, p | 7), (p | 3, p | 9), (1, p | (u64::MAX >> 1))] {
+            for (ta, frag) in [
+                (p | 1, 0),
+                (0, p | 7),
+                (p | 3, p | 9),
+                (1, p | (u64::MAX >> 1)),
+            ] {
                 let r = uapi::drm_aurora_pkt_render {
                     ta_prior_render: ta,
                     frag_prior_render: frag,
@@ -11187,7 +11192,10 @@ mod tests {
         cmd.render_ord = 6;
         assert_eq!(queue::cross_pair_prior(&cmd, true), ring::PriorRender::All);
         cmd.render_ord = 7;
-        assert_eq!(queue::cross_pair_prior(&cmd, true), ring::PriorRender::Prefix(5));
+        assert_eq!(
+            queue::cross_pair_prior(&cmd, true),
+            ring::PriorRender::Prefix(5)
+        );
         assert_eq!(queue::cross_pair_prior(&cmd, false), ring::PriorRender::All);
         cmd.render.ta_prior_render = 1;
         assert_eq!(queue::cross_pair_prior(&cmd, true), ring::PriorRender::All);
@@ -11344,7 +11352,11 @@ mod tests {
             Some((q0, 1005))
         );
         /* An unnumbered overlap: the pair's newest, whatever the prefix gives. */
-        for look in [fs_wait(2, q1, 1), queue::FsLookup::Skip, queue::FsLookup::Fallback] {
+        for look in [
+            fs_wait(2, q1, 1),
+            queue::FsLookup::Skip,
+            queue::FsLookup::Fallback,
+        ] {
             assert_eq!(
                 queue::exact_tiling_wait(look, newest, Some((0, (q1, 1003)))),
                 newest
@@ -11385,9 +11397,8 @@ mod tests {
             h.push(0, fs_entry(ord, 11, ord, 9));
         }
         let newest = Some((11u32, 4242u64));
-        let wait = |n: u64, rgen: u64| {
-            queue::exact_tiling_wait(h.lookup(0, n, 0, rgen), newest, None)
-        };
+        let wait =
+            |n: u64, rgen: u64| queue::exact_tiling_wait(h.lookup(0, n, 0, rgen), newest, None);
         /* Overwritten. */
         assert_eq!(wait(1, 9), newest);
         assert_eq!(wait(2, 9), newest);
@@ -11424,7 +11435,10 @@ mod tests {
         let p = ring::PRIOR_ORDINAL;
         assert_eq!(queue::render_prior(1, 0, true), ring::PriorRender::All);
         assert_eq!(queue::render_prior(p | 3, 0, false), ring::PriorRender::All);
-        assert_eq!(queue::overlap_after(queue::render_prior(p | 3, 0, false)), None);
+        assert_eq!(
+            queue::overlap_after(queue::render_prior(p | 3, 0, false)),
+            None
+        );
     }
 
     #[test]
