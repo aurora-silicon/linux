@@ -21,9 +21,8 @@ Verifies:
      multi-slot pending work fall back to `observe_renders()`.
    - Slow-path `observe_renders()` folds deferred-error drain and rescan
      checks into `runtime_event_turn()`'s existing `state.lock()` holds.
-4. `Shared::note_changed()` (`mod.rs`) gates `self.changed.notify_all()` on
-   `changed_waiters` and all `changed.wait_timeout` callers in `runtime.rs`
-   use `wait_changed_timeout()`.
+4. `Shared::note_changed()` (`mod.rs`) wakes render waiters only: nothing
+   waits on a separate condition variable any more.
 """
 import argparse
 import os
@@ -73,7 +72,7 @@ def build_harness(mutation=None):
     try_fast = item(observe_src, 'fn fast_observe_renders(')
     observe_fn = item(observe_src, 'pub(in crate::g17) fn observe_renders(')
     turn = item(events_src, 'fn runtime_event_turn(')
-    tracked_cv = item(mod_src, 'impl TrackedCondVar')
+    note_changed = item(mod_src, 'fn note_changed(')
 
     avail_observe = item(avail_src, 'pub(crate) fn observe(')
     avail_wait = item(avail_src, 'pub(crate) fn wait(')
@@ -107,12 +106,6 @@ def build_harness(mutation=None):
         turn = turn.replace(
             'fast_epoch.as_ref().is_some_and(|epoch| epoch.is_current())',
             'true',
-            1,
-        )
-    elif mutation == 'unconditional-changed-notify':
-        tracked_cv = tracked_cv.replace(
-            'if self.waiters.load(Ordering::SeqCst) != 0 {',
-            'if true {',
             1,
         )
     elif mutation == 'skip-generation-bump':
@@ -175,11 +168,9 @@ def build_harness(mutation=None):
     )
 
     changed_waiters_ok = (
-        'changed: TrackedCondVar,' in mod_src
-        and 'if self.waiters.load(Ordering::SeqCst) != 0 {' in tracked_cv
-        and 'self.condvar.notify_all();' in tracked_cv
-        and 'self.waiters.fetch_add(1, Ordering::SeqCst);' in tracked_cv
-        and 'self.0.fetch_sub(1, Ordering::Release);' in tracked_cv
+        'TrackedCondVar' not in mod_src
+        and 'condvar' not in note_changed
+        and 'self.renders.notify();' in note_changed
     )
 
     # Adapt Availability::observe(), wait(), and advance() for host compilation to test the real Dekker protocol.
@@ -349,7 +340,7 @@ fn main() {{
     assert!({str(doorbell_order_ok).lower()}, "DirectHost::notify_render must drop m5_outer then render before port.notify()");
     assert!({str(fast_render_guards_ok).lower()}, "try_fast_observe_render must guard all non-steady states");
     assert!({str(turn_order_ok).lower()}, "runtime_event_turn must scope fast_epoch and fold observe_renders locks");
-    assert!({str(changed_waiters_ok).lower()}, "Shared::note_changed must gate condvar wake on changed_waiters");
+    assert!({str(changed_waiters_ok).lower()}, "Shared::note_changed must wake render waiters only");
     test_availability_zero_waiter_and_dekker_race();
     test_multi_slot_fast_render();
     println!("PASS g17-m5-render-fast-done-tests");
@@ -364,7 +355,6 @@ def main():
                                                'skip-pending-error-fallback',
                                                'single-slot-bailout',
                                                'skip-epoch-check',
-                                               'unconditional-changed-notify',
                                                'skip-generation-bump'])
     args = parser.parse_args()
     src = build_harness(args.mutation)

@@ -82,6 +82,10 @@ ASAHI_TESTS = {
     'g18-compute-resources-feature-tests.py': [([], PASS)] + mutations(
         '--mutation', ['drop-g18', 'always-on', 'report-g17', 'colliding-bit',
                        'drop-parse-flag'], []),
+    'g18-sample-locations-tests.py': [([], PASS)] + mutations(
+        '--mutation', ['drop-g18', 'always-on', 'report-g17', 'colliding-bit',
+                       'reject-1x-custom', 'allow-1x-overflow',
+                       'allow-2x-overflow', 'allow-4x-overflow'], []),
     'aurora-wake-output-tests.py': [(out(), PASS)],
     'nouveau-bar-16k-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('old-page-mask', 'drop-addr-nonposted',
@@ -101,6 +105,10 @@ ASAHI_TESTS = {
                                    'replan-every-poll', 'no-failure-retry',
                                    'drop-volt-key',
                                    'drop-floor'), out()),
+    'nouveau-gp102-clkgate-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('skip-surprise-guard', 'elcg-leave-run',
+                                   'fini-skip-disable', 'oob-engine',
+                                   'elcg-gate-sec2', 'dedup-engine'), out()),
     'nouveau-gp10x-devfreq-load-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('no-nesting', 'drop-open-interval',
                                    'no-restart', 'no-reset',
@@ -149,6 +157,7 @@ ASAHI_TESTS = {
                                  (['--ignore-nomodeset'], KILL), (['--drop-failed-completion'], KILL),
                                  (['--ignore-external-node'], KILL), (['--drop-board-scope'], KILL)],
     'display-sleep-merge-tests.py': [(out(), PASS)],
+    'dual-stream-pairing-tests.py': [(out(), PASS)],
     'dcpext26-slot-unregister-tests.py': [(out(), PASS)],
     'dcpext26-budget-tests.py': [([], PASS)],
     'mcc-boot-dma-tests.py': [([], PASS), (['--accept-unresolved'], KILL), (['--ignore-detached-supplier'], KILL),
@@ -202,6 +211,8 @@ ASAHI_TESTS = {
     't8122-apcie-wake-tests.py': [([], PASS)],
     'm3-stamp-admission-tests.py': [(out(), PASS),
                                      (out() + ['--mutation', 'live-reseed'], KILL)],
+    'm3-batch-select-tests.py': [(out(), PASS),
+                                  (out() + ['--mutation', 'unbudgeted'], KILL)],
     'hardware-defaults-tests.py': [([], PASS)],
     'j613-mtp-s2idle-tests.py': [([], PASS)],
     'legacy-probe-compat-tests.py': [([], PASS)]
@@ -510,7 +521,8 @@ ASAHI_TESTS = {
     'dcp-s2r-ext-idle-tests.py': [([], PASS)]
         + mutations('--mutation', ('skip-quiesce', 'skip-post-a500-idle', 'retry-on-refusal',
                                      'mark-live-crashed', 'skip-idle-undo',
-                                     'skip-fixed-hdmi-reconnect'), []),
+                                     'skip-fixed-hdmi-reconnect', 'skip-dptx-settle',
+                                     'separate-dptx-deadlines', 'dptx-wait-ignores-crash'), []),
     # A fixed (non-Type-C) output takes its DP AV service again after a sleep.
     'dpavserv-admission-tests.py': [([], PASS)]
         + mutations('--mutation', ('old-cable-wait', 'ignore-generation', 'ignore-cable',
@@ -639,6 +651,14 @@ ASAHI_TESTS = {
     'g17-chunk-work-guard-tests.py': [([], PASS)]
         + mutations('--mutation', ('no-guard', 'no-finish-enqueue'), []),
     'g17-compute-constructor-tests.py': [([], PASS)],
+    'g17-compute-reserve-tests.py': [([], PASS)] + mutations(
+        '--mutation', ['allocating-bind', 'allocating-graph', 'publication-allocates',
+                       'claim-after-provision', 'provision-in-enqueue', 'm5-reset-allocates',
+                       'reset-fail-silent', 'closed-provision-ok', 'cold-boot-drops-prepared',
+                       'free-returned', 'bind-other-owner', 'kit-needs-qid',
+                       'keep-idle', 'return-before-unmap', 'submit-no-reclaim',
+                       'reclaim-unbounded', 'kit-kept-bound', 'kit-dropped-for-sibling',
+                       'kit-freed-without-queue'], []),
     'g17-m5-compute-poll-tests.py': [([], PASS)]
         + mutations('--mutation', ('poll-on-observed', 'poll-on-consumed'), []),
     'g17-render-rescan-storm-tests.py': [([], PASS)]
@@ -687,7 +707,8 @@ ASAHI_TESTS = {
     'g17-direct-compute-render-prefix-tests.py': [([], PASS)]
         + mutations('--mutation', ('bail-on-render-seen', 'skip-render-prefix',
                                    'ignore-replay-parked', 'drop-active-dec',
-                                   'drop-count-on-park'), []),
+                                   'drop-count-on-park',
+                                   'zero-seq-render-merge'), []),
     'g17-timestamp-wait-pruning-tests.py': [([], PASS)]
         + mutations('--mutation', ('locked-fence-status', 'unpruned-same-chain',
                                    'unpruned-cross-chain', 'double-probe',
@@ -721,7 +742,6 @@ ASAHI_TESTS = {
                                    'skip-pending-error-fallback',
                                    'single-slot-bailout',
                                    'skip-epoch-check',
-                                   'unconditional-changed-notify',
                                    'skip-generation-bump'), []),
     'g17-m5-gating-hold-tests.py': [([], PASS)]
         + mutations('--mutation', ('configure-uses-persistent-hold',
@@ -972,7 +992,7 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('restrict-uniform', 'record-efficiency', 'ignore-first'), []),
     'g17-queue-object-charge-tests.py': [([], PASS)] + mutations(
         '--mutation', ['drop-client', 'uncharged-backing', 'none-client', 'uncharged-pages',
-                       'root-populate'], []),
+                       'root-populate', 'uncharged-compute', 'charged-kit'], []),
     'asahi-idle-vm-reclaim-feature-tests.py': [([], PASS)] + mutations(
         '--mutation', ['drop-g17', 'drop-m5', 'report-g16'], []),
     'asahi-held-ceiling-tests.py': [([], PASS)] + mutations(
@@ -985,7 +1005,7 @@ ASAHI_TESTS = {
         '--mutation', ['new-installs', 'drop-installs', 'no-errno-map', 'flags-accepted',
                        'not-reported', 'admission-untouched', 'no-failure-fallback',
                        'rebuild-after-admission', 'install-early',
-                       'ignore-queued', 'queued-enomem'], []),
+                       'ignore-queued', 'queued-enomem', 'wait-fails-retried'], []),
     'g17-t6041-initdata-tests.py': [([], PASS)],
     'g17-uninstalled-cleanup-tests.py': [([], PASS)],
     'g17-unpublished-tests.py': [([], PASS)],
@@ -1134,6 +1154,9 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('unread-fails-probe', 'deep-still-offered', 'unread-silent',
                                    'empty-list-kept'), []),
     't8132-usb4-policy-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)],
+    't8132-v27-tunnel-tests.py': [([], PASS)],
+    't8132-v27-connect-tests.py': [([], PASS)],
+    'dock-display-replug-tests.py': [([], PASS)],
     'tb-cio-sleep-tests.py': [(out('--output'), PASS)],
     'tb-dock-pm-tests.py': [(out('--output'), PASS)],
     'tb-dp-relink-hold-tests.py': [([], PASS)],
@@ -1307,6 +1330,8 @@ SUITES = [
     ('fwabi-gpu-gen-secondary-kind', FWABI, ['python3', '-I', '-B', 'gpu-fw-gen-tests.py', '--mutation', 'secondary-kind'], KILL),
     ('fwabi-gpu-gen-struct-size', FWABI, ['python3', '-I', '-B', 'gpu-fw-gen-tests.py', '--mutation', 'struct-size'], KILL),
     ('fwabi-gpu-gen-drop-entry', FWABI, ['python3', '-I', '-B', 'gpu-fw-gen-tests.py', '--mutation', 'drop-entry'], KILL),
+    ('fwabi-gpu-gen-g17p-region-c', FWABI, ['python3', '-I', '-B', 'gpu-fw-gen-tests.py', '--mutation', 'g17p-region-c'], KILL),
+    ('fwabi-gpu-gen-g17p-policy-under', FWABI, ['python3', '-I', '-B', 'gpu-fw-gen-tests.py', '--mutation', 'g17p-policy-under'], KILL),
     ('fwabi-gpu-gen-flip-g15-word', FWABI, ['python3', '-I', '-B', 'gpu-fw-gen-tests.py', '--mutation', 'flip-g15-word'], KILL),
     ('fwabi-gpu-cluster', FWABI, ['python3', '-I', '-B', 'gpu-cluster-check-tests.py']),
     ('fwabi-gpu-cluster-src-offset', FWABI, ['python3', '-I', '-B', 'gpu-cluster-check-tests.py', '--mutation', 'src-offset'], KILL),

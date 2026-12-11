@@ -3862,6 +3862,18 @@ pub(crate) struct PreparedBinding {
     initial_packet: u64,
 }
 
+impl PreparedBinding {
+    /// The rebind failed before [`Pair::bind_owner`] handed anything to the firmware: a
+    /// graph built for another context is unmapped at once when dropped
+    /// (`memory::Memory::withdraw_exposure`). A same-context rebind keeps the installed graph
+    /// and carries none.
+    pub(crate) fn withdraw_exposure(&self) {
+        if let Some(memory) = self.memory.as_ref() {
+            memory.withdraw_exposure();
+        }
+    }
+}
+
 /// The registry retains displaced backing until this exact context's release
 /// is acknowledged. A warm binding retains the old context without its graph.
 pub(crate) struct RetiredBinding {

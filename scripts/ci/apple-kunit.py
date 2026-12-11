@@ -26,6 +26,8 @@ MEDIA = 'drivers/media/platform/apple/'
 SUITES = [
     ('ane-boot', 'drivers/accel/ane/boot.kunitconfig', False, ['drivers/accel/ane/', 'include/uapi/drm/ane*'], []),
     ('clpc', 'drivers/soc/apple/clpc.kunitconfig', False, ['drivers/soc/apple/clpc*', 'drivers/pmdomain/apple/pmc*'], []),
+    ('apple-mcc', 'drivers/soc/apple/mcc.kunitconfig', False,
+     ['drivers/soc/apple/mcc*', 'include/linux/soc/apple/mcc.h'], []),
     ('panel-notch', 'drivers/soc/apple/panel-notch.kunitconfig', False,
      ['drivers/soc/apple/panel-notch*', 'include/linux/soc/apple/panel-notch.h', 'drivers/hid/hid-apple-mtp-kiwi.c'], []),
     ('display-gate', 'drivers/soc/apple/display-gate.kunitconfig', False,
