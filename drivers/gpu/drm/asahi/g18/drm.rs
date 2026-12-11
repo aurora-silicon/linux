@@ -181,6 +181,26 @@ pub(crate) const fn compute_resources_feature(admit_compute: bool) -> u64 {
     }
 }
 
+/// Feature bit for compute commands carrying `DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS`.
+/// Advertised when the G18 DRM adapter admits compute commands, and omitted when
+/// compute is disabled. G18 executes every command strictly in submission order
+/// and publishes all host timestamps before starting any later command.
+pub(crate) const fn compute_no_query_access_feature(admit_compute: bool) -> u64 {
+    if admit_compute {
+        uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS as u64
+    } else {
+        0
+    }
+}
+
+/// Compute command flags admitted by the G18 DRM adapter before forwarding
+/// the stripped payload to the shared translator.
+pub(crate) const fn g18_compute_admitted_flags() -> u32 {
+    G18_COMPUTE_TEXTURE_STATE
+        | g17_uapi::COMPUTE_G18_RESOURCES
+        | file::DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS
+}
+
 /// Feature bit for custom packed sample locations in `multisample_control`
 /// across 1x/2x/4x renders. Advertised when the G18 DRM adapter admits MSAA
 /// renders, and omitted when MSAA is disabled.
@@ -296,6 +316,7 @@ impl gpu::Gpu for G18DrmGpu {
             params.features |= uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH as u64;
         }
         params.features |= compute_resources_feature(self.config.admit_compute);
+        params.features |= compute_no_query_access_feature(self.config.admit_compute);
         params.features |= sample_locations_feature(self.config.admit_msaa4);
         params.features |= layered_msaa_48b_feature(self.config.admit_msaa4);
         params.features |= uapi::DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE as u64;
@@ -303,6 +324,7 @@ impl gpu::Gpu for G18DrmGpu {
         params.features |= uapi::DRM_ASAHI_FEATURE_ASYNC_SUBMIT as u64
             | crate::file::DRM_ASAHI_FEATURE_SPARSE_TILES;
         params.features |= uapi::DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED as u64;
+        params.features |= uapi::DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS as u64;
         Ok(())
     }
     fn supports_vm_status(&self) -> bool { true }
@@ -579,12 +601,13 @@ impl G18Job {
             if vm.status().map_or(0, |s| s.get()) != 0 { return Err(EIO); }
             if self.runtime.is_crashed() { return Err(ENODEV); }
             // Without job stage ticks, the CPU bracket `[t0, t1]` around the
-            // job bounds every stage: starts get t0, ends get t1.
-            let t0 = counter_ticks();
+            // job bounds every stage: starts get t0, ends get t1, clamped >= 1
+            // so retired render stamps are always nonzero.
+            let t0 = counter_ticks().max(1);
             match command {
                 Admitted::Render(render, slots) => {
                     let retired = self.runtime.submit_render(vm, &render)?;
-                    let t1 = counter_ticks();
+                    let t1 = counter_ticks().max(t0);
                     if let Some([ta_start, ta_end, frag_start, frag_end]) = retired.stage_ticks {
                         let hz = COMMAND_TIMESTAMP_HZ as u32;
                         self.usage.add(crate::usage::Engine::Vertex, ta_start, ta_end, hz);
@@ -596,7 +619,7 @@ impl G18Job {
                 }
                 Admitted::Compute(command, slots) => {
                     let retired = self.runtime.submit_compute(vm, &command)?;
-                    let t1 = counter_ticks();
+                    let t1 = counter_ticks().max(t0);
                     if let Some([start, _, _, end]) = retired.stage_ticks {
                         let hz = COMMAND_TIMESTAMP_HZ as u32;
                         self.usage.add(crate::usage::Engine::Compute, start, end, hz);
@@ -1093,7 +1116,7 @@ impl G18Queue {
             return Err(ENOTSUPP);
         }
         let stream_bytes = payload.control_stream_end.saturating_sub(payload.control_stream_base);
-        let g18_flags = G18_COMPUTE_TEXTURE_STATE | g17_uapi::COMPUTE_G18_RESOURCES;
+        let g18_flags = g18_compute_admitted_flags();
         // ADD3 and every flag outside the G18 contract remain refused.
         if payload.flags & !g18_flags != 0 || payload.sampler_heap != 0
             || payload.sampler_count != 0 || stream_bytes > G18_COMPUTE_STREAM_BYTES {
