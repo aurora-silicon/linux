@@ -50,6 +50,10 @@ struct btrfs_bio {
 			u32 csum_len;
 			u32 csum_offset;
 			atomic_t csum_state;
+			/* Protects csum_state publication and csum_waiters. */
+			spinlock_t csum_lock;
+			struct list_head csum_waiters;
+			struct list_head csum_wait_node;
 		};
 
 		/*

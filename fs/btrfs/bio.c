@@ -8,7 +8,6 @@
 #include <linux/bio.h>
 #include <linux/crc32.h>
 #include <linux/unaligned.h>
-#include <linux/wait_bit.h>
 #include "bio.h"
 #include "ctree.h"
 #include "volumes.h"
@@ -173,16 +172,44 @@ void btrfs_bio_end_io(struct btrfs_bio *bbio, blk_status_t status)
 	}
 }
 
+static bool btrfs_try_inline_read_endio(struct btrfs_bio *bbio);
+static void simple_end_io_work(struct work_struct *work);
+static struct workqueue_struct *btrfs_end_io_wq(const struct btrfs_fs_info *fs_info,
+						const struct bio *bio);
+
 void btrfs_finish_deferred_read_csum(struct btrfs_bio *bbio)
 {
+	struct btrfs_fs_info *fs_info = bbio->inode->root->fs_info;
+	struct btrfs_bio *w, *tmp;
+	LIST_HEAD(ready);
+	unsigned long flags;
 	int ret;
 
 	ret = btrfs_lookup_bio_sums_range(bbio, bbio->csum_logical,
 					  bbio->csum_len);
 	if (unlikely(ret))
 		cmpxchg(&bbio->status, BLK_STS_OK, errno_to_blk_status(ret));
+
+	spin_lock_irqsave(&bbio->csum_lock, flags);
 	atomic_set_release(&bbio->csum_state, ret ? -1 : 1);
-	wake_up_var(&bbio->csum_state);
+	list_splice_init(&bbio->csum_waiters, &ready);
+	spin_unlock_irqrestore(&bbio->csum_lock, flags);
+
+	list_for_each_entry_safe(w, tmp, &ready, csum_wait_node) {
+		list_del_init(&w->csum_wait_node);
+		if (unlikely(ret)) {
+			btrfs_bio_end_io(w, READ_ONCE(bbio->status) ?:
+					 BLK_STS_IOERR);
+			continue;
+		}
+		if (!w->bio.bi_status && w->sync_direct_read &&
+		    preemptible() && !irqs_disabled() && !rcu_preempt_depth() &&
+		    btrfs_try_inline_read_endio(w))
+			continue;
+		INIT_WORK(&w->end_io_work, simple_end_io_work);
+		queue_work(btrfs_end_io_wq(fs_info, &w->bio), &w->end_io_work);
+	}
+
 	if (atomic_dec_and_test(&bbio->pending_ios)) {
 		bbio->bio.bi_status = READ_ONCE(bbio->status);
 		if (bbio->csum && bbio->csum != bbio->csum_inline) {
@@ -372,11 +399,10 @@ static void btrfs_check_read_bio(struct btrfs_bio *bbio, struct btrfs_device *de
 
 	if (bbio->csum_owner) {
 		struct btrfs_bio *owner = bbio->csum_owner;
-		int state;
+		int state = atomic_read_acquire(&owner->csum_state);
 
-		wait_var_event(&owner->csum_state,
-			       (state = atomic_read_acquire(&owner->csum_state)) != 0);
-		if (unlikely(state < 0)) {
+		WARN_ON_ONCE(state == 0);
+		if (unlikely(state <= 0)) {
 			btrfs_bio_end_io(bbio,
 					 READ_ONCE(owner->status) ?: BLK_STS_IOERR);
 			return;
@@ -537,7 +563,32 @@ static void btrfs_simple_end_io(struct bio *bio)
 
 	if (bio->bi_status)
 		btrfs_log_dev_io_error(bio, dev);
-	else if (is_data_bbio(bbio)) {
+
+	if (bio_op(bio) == REQ_OP_READ && is_data_bbio(bbio) &&
+	    bbio->csum_owner) {
+		struct btrfs_bio *owner = bbio->csum_owner;
+
+		if (atomic_read_acquire(&owner->csum_state) == 0) {
+			unsigned long flags;
+
+			spin_lock_irqsave(&owner->csum_lock, flags);
+			if (atomic_read(&owner->csum_state) == 0) {
+				list_add_tail(&bbio->csum_wait_node,
+					      &owner->csum_waiters);
+				spin_unlock_irqrestore(&owner->csum_lock, flags);
+				return;
+			}
+			spin_unlock_irqrestore(&owner->csum_lock, flags);
+		}
+	}
+
+	if (!bio->bi_status && is_data_bbio(bbio)) {
+		/*
+		 * Inline verification requires sleepable task context because
+		 * btrfs_dio_end_io() may allocate extent states and kvfree()
+		 * checksum buffers. preemptible() safely evaluates to false
+		 * when CONFIG_PREEMPT_COUNT=n, falling back to btrfs-endio.
+		 */
 		if (bio_op(bio) == REQ_OP_READ && bbio->sync_direct_read &&
 		    preemptible() && !irqs_disabled() && !rcu_preempt_depth() &&
 		    btrfs_try_inline_read_endio(bbio))
@@ -958,6 +1009,8 @@ static int btrfs_submit_split_verified_read(struct btrfs_bio *bbio,
 		bbio->csum_owner = bbio;
 		bbio->csum_logical = logical;
 		bbio->csum_len = length;
+		spin_lock_init(&bbio->csum_lock);
+		INIT_LIST_HEAD(&bbio->csum_waiters);
 		atomic_set(&bbio->csum_state, 0);
 		atomic_inc(&bbio->pending_ios);
 	} else {
@@ -1037,7 +1090,7 @@ static bool btrfs_submit_chunk(struct btrfs_bio *bbio, int mirror_num)
 	u64 length = bio->bi_iter.bi_size;
 	u64 map_length = length;
 	struct btrfs_io_context *bioc = NULL;
-	struct btrfs_io_stripe smap;
+	struct btrfs_io_stripe smap = { 0 };
 	blk_status_t status;
 	int ret;
 
@@ -1068,7 +1121,7 @@ static bool btrfs_submit_chunk(struct btrfs_bio *bbio, int mirror_num)
 	map_length = min(map_length, length);
 	if (bbio->can_use_append)
 		map_length = btrfs_append_map_length(bbio, map_length);
-	if (bbio->sync_direct_read && btrfs_read_needs_verify(bbio) &&
+	if (!bioc && bbio->sync_direct_read && btrfs_read_needs_verify(bbio) &&
 	    smap.dev && smap.dev->bdev &&
 	    !blk_queue_rot(bdev_get_queue(smap.dev->bdev))) {
 		u64 part_bytes = round_down(BTRFS_VERIFY_READ_PART_SIZE,
@@ -1077,7 +1130,7 @@ static bool btrfs_submit_chunk(struct btrfs_bio *bbio, int mirror_num)
 				       round_down(BTRFS_VERIFY_READ_TAIL_SIZE,
 						  fs_info->sectorsize));
 
-		if (!bioc && map_length == length &&
+		if (map_length == length &&
 		    bbio->bio.bi_pool != &btrfs_clone_bioset &&
 		    part_bytes >= fs_info->sectorsize &&
 		    map_length > tail_bytes) {
