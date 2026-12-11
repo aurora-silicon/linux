@@ -734,6 +734,85 @@ static void __init gate_t6030_fast_die_preserves_existing(struct kunit *test)
 	of_node_put(args.np);
 }
 
+/*
+ * Expects @path to list @own power domains of its own, then, where the gate
+ * links engines, the T6030 report entry @entry, with @names when given.
+ */
+static void __init gt_expect_engine(struct kunit *test, const char *path, int own, u32 entry,
+				    const char *const *names, int nnames)
+{
+	struct device_node *np = gt_node(test, path), *report, *child, *want = NULL;
+	struct of_phandle_args args;
+	const char *name;
+	char full[16];
+	int i;
+
+	if (!IS_ENABLED(CONFIG_APPLE_T6030_GPU_PMP_LINK) || !entry) {
+		KUNIT_EXPECT_EQ(test, of_count_phandle_with_args(np, "power-domains",
+								 "#power-domain-cells"), own);
+		return;
+	}
+	KUNIT_ASSERT_EQ(test, of_count_phandle_with_args(np, "power-domains",
+							 "#power-domain-cells"), own + 1);
+	report = of_find_compatible_node(NULL, NULL, gt_t6030.report_compat);
+	KUNIT_ASSERT_NOT_NULL(test, report);
+	snprintf(full, sizeof(full), "report@%x", entry);
+	for_each_child_of_node(report, child) {
+		if (!strcmp(of_node_full_name(child), full)) {
+			want = child;
+			break;
+		}
+	}
+	of_node_put(report);
+	KUNIT_ASSERT_NOT_NULL_MSG(test, want, "no %s", full);
+	KUNIT_ASSERT_EQ(test, of_parse_phandle_with_args(np, "power-domains",
+							 "#power-domain-cells", own, &args), 0);
+	KUNIT_EXPECT_PTR_EQ(test, args.np, want);
+	of_node_put(args.np);
+	of_node_put(want);
+	KUNIT_EXPECT_EQ(test, of_property_count_strings(np, "power-domain-names"),
+			nnames ? nnames : -EINVAL);
+	for (i = 0; i < nnames; i++) {
+		KUNIT_ASSERT_EQ(test, of_property_read_string_index(np, "power-domain-names", i,
+								    &name), 0);
+		KUNIT_EXPECT_STREQ(test, name, names[i]);
+	}
+}
+
+/*
+ * The media engines, the ANE and the ISP get their PMP request after their own
+ * power domains, named "perf" where the domains are named; JPEG and AVD name
+ * their own "core". A disabled engine is left as it is.
+ */
+static void __init gate_t6030_engine_requests(struct kunit *test)
+{
+	static const char *const core_perf[] = { "core", "perf" };
+	static const char *const ave[] = { "dma", "pipe4", "perf" };
+
+	gt_run(test);
+	gt_expect_enabled(test);
+	gt_expect_engine(test, "/soc/t6030-jpeg0", 1, 0xd, core_perf, 2);
+	gt_expect_engine(test, "/soc/t6030-jpeg1", 1, 0xd, core_perf, 2);
+	gt_expect_engine(test, "/soc/t6030-ave", 2, 0xa, ave, 3);
+	gt_expect_engine(test, "/soc/t6030-avd", 1, 0xb, core_perf, 2);
+	gt_expect_engine(test, "/soc/t6030-scaler", 2, 0xc, NULL, 0);
+	gt_expect_engine(test, "/soc/t6030-ane", 2, 0x5, NULL, 0);
+	gt_expect_engine(test, "/soc/t6030-isp", 1, 0, NULL, 0);
+}
+
+/* Without the display handed over there is no PMP: the engines keep their domains. */
+static void __init gate_t6030_engines_untouched(struct kunit *test)
+{
+	gt_remove(test, gt_t6030.dcp, "apple,t6030-handoff");
+	gt_run(test);
+	gt_expect_untouched(test);
+	gt_expect_engine(test, "/soc/t6030-jpeg0", 1, 0, NULL, 0);
+	gt_expect_engine(test, "/soc/t6030-ave", 2, 0, NULL, 0);
+	gt_expect_engine(test, "/soc/t6030-ane", 2, 0, NULL, 0);
+	KUNIT_EXPECT_EQ(test, of_property_count_strings(gt_node(test, "/soc/t6030-jpeg0"),
+							"power-domain-names"), -EINVAL);
+}
+
 /* T8122: on by default, with the device tree's own PMP */
 
 static void __init gate_t8122_default_on(struct kunit *test)
@@ -1242,6 +1321,8 @@ static struct kunit_case gate_t6030_cases[] __refdata = {
 	KUNIT_CASE(gate_t6030_enabled_again),
 	KUNIT_CASE(gate_t6030_fast_die_effort),
 	KUNIT_CASE(gate_t6030_fast_die_preserves_existing),
+	KUNIT_CASE(gate_t6030_engine_requests),
+	KUNIT_CASE(gate_t6030_engines_untouched),
 	{}
 };
 
