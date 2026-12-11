@@ -35,14 +35,25 @@ static int
 gp102_nvdec_init(struct nvkm_nvdec *nvdec)
 {
 	struct nvkm_subdev *subdev = &nvdec->engine.subdev;
+	struct nvkm_falcon *falcon = &nvdec->falcon;
 	int ret;
 
 	ret = nvkm_acr_bootstrap_falcons(subdev->device, BIT_ULL(NVKM_ACR_LSF_NVDEC));
-	if (ret)
+	if (ret) {
 		nvkm_error(subdev, "NVDEC LS boot failed: %d\n", ret);
-	else
-		nvkm_debug(subdev, "NVDEC LS booted\n");
-	return ret;
+		return ret;
+	}
+
+	/*
+	 * The ACR loads the bootloader but leaves the falcon halted. Start it
+	 * and let it take context switches and methods from the host; its DMA
+	 * waits until a channel provides a context (LSF_DMACTL_REQ_CTX).
+	 */
+	nvkm_falcon_wr32(falcon, 0x014, 0xffffffff);
+	nvkm_falcon_start(falcon);
+	nvkm_falcon_mask(falcon, 0x048, 0x00000003, 0x00000003);
+	nvkm_debug(subdev, "NVDEC LS booted\n");
+	return 0;
 }
 
 static const struct nvkm_nvdec_func

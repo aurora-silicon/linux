@@ -30,6 +30,7 @@ gm107_nvdec_flcn = {
 	.debug = 0xd00,
 	.imem_pio = &gm200_flcn_imem_pio,
 	.dmem_pio = &gm200_flcn_dmem_pio,
+	.start = nvkm_falcon_v1_start,
 };
 
 const struct nvkm_nvdec_func
