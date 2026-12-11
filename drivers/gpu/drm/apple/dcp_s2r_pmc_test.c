@@ -969,6 +969,47 @@ static void dcp_s2r_pmc_off_restore_cpu_timeout_blocks_restart(struct kunit *tes
 	dcp_s2r_pmc_verify_off_cpu_timeout(test, false, -EALREADY, false, 1U);
 }
 
+/*
+ * When a late sleep refusal happens after sleep_display_off() already lowered
+ * DISP_CPU/FE/SYS (PS_ACTUAL == 0), dcp_s2r_refused_domains_off() must mark
+ * the domains off and return 0 without touching the unpowered DART.
+ */
+static void dcp_s2r_pmc_refused_already_off_skips_dart(struct kunit *test)
+{
+	struct dcp_s2r_pmc_test_ctx *ctx = dcp_s2r_pmc_test_init(test, 0, 0, 0, 0);
+	struct apple_dcp *dcp = &ctx->dcp;
+
+	dcp->s2r_domains_up = true;
+	dcp->s2r_dcp_dart = NULL;
+	ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_sys / 4] = 0;
+	ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_fe / 4] = 0;
+	ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_cpu / 4] = 0;
+
+	KUNIT_EXPECT_EQ(test, dcp_s2r_refused_domains_off(dcp), 0);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_domains_up);
+	KUNIT_EXPECT_EQ(test, ctx->map_power_calls, 1U);
+
+	/* External DCP also records its idle power state as off. */
+	dcp->hw.s2r_ext = true;
+	dcp->s2r_domains_up = true;
+	dcp->ext_idle_domains_off = false;
+	dcp->ext_idle_power = DCP_EXT_POWER_ON;
+
+	KUNIT_EXPECT_EQ(test, dcp_s2r_refused_domains_off(dcp), 0);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_domains_up);
+	KUNIT_EXPECT_TRUE(test, dcp->ext_idle_domains_off);
+	KUNIT_EXPECT_EQ(test, dcp->ext_idle_power, DCP_EXT_POWER_OFF);
+	KUNIT_EXPECT_EQ(test, ctx->map_power_calls, 2U);
+
+	/* If any display domain is still powered, continue to the DART path. */
+	dcp->s2r_domains_up = true;
+	ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_sys / 4] = 0xffU;
+
+	KUNIT_EXPECT_EQ(test, dcp_s2r_refused_domains_off(dcp), -ENODEV);
+	KUNIT_EXPECT_TRUE(test, dcp->s2r_domains_up);
+	KUNIT_EXPECT_EQ(test, ctx->map_power_calls, 3U);
+}
+
 static struct kunit_case dcp_s2r_pmc_cases[] = {
 	KUNIT_CASE(dcp_s2r_pmc_dpms_retry_after_failure),
 	KUNIT_CASE(dcp_s2r_pmc_dpms_retry_after_boot_failure),
@@ -994,6 +1035,7 @@ static struct kunit_case dcp_s2r_pmc_cases[] = {
 	KUNIT_CASE(dcp_s2r_pmc_off_rollback_failure_blocks_fe_cpu_if_restore_fails),
 	KUNIT_CASE(dcp_s2r_pmc_off_rollback_failure_cpu_timeout_blocks_restart),
 	KUNIT_CASE(dcp_s2r_pmc_off_restore_cpu_timeout_blocks_restart),
+	KUNIT_CASE(dcp_s2r_pmc_refused_already_off_skips_dart),
 	{}
 };
 
