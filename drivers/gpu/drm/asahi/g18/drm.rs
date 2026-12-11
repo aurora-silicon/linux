@@ -300,10 +300,13 @@ impl gpu::Gpu for G18DrmGpu {
         params.features |= layered_msaa_48b_feature(self.config.admit_msaa4);
         params.features |= uapi::DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE as u64;
         params.features |= uapi::DRM_ASAHI_FEATURE_G18_NATIVE_TILE_SAMPLES as u64;
-        params.features |= uapi::DRM_ASAHI_FEATURE_ASYNC_SUBMIT as u64;
+        params.features |= uapi::DRM_ASAHI_FEATURE_ASYNC_SUBMIT as u64
+            | crate::file::DRM_ASAHI_FEATURE_SPARSE_TILES;
         Ok(())
     }
     fn supports_vm_status(&self) -> bool { true }
+    // get_params() reports DRM_ASAHI_FEATURE_SPARSE_TILES on G18.
+    fn sparse_tiles(&self) -> bool { true }
     /// VM_BIND validates every op before committing any, and SUBMIT copies
     /// the command buffer before it resolves the syncs (module 1134 did both).
     fn tracked_submission(&self) -> bool { true }

@@ -638,6 +638,8 @@ ASAHI_TESTS = {
         mutations('--mutation', ('zero-t8140', 'drop-forward'), []),
     'g17-sparse-tiles-tests.py': [(out(), PASS)] + mutations(
         '--mutation', ('drop-g17-sparse-tiles', 'drop-g17-route', 'allow-non-single-page'), out()),
+    'g18-sparse-tiles-tests.py': [(out(), PASS)] + mutations(
+        '--mutation', ('drop-g18-sparse-tiles', 'drop-sparse-tiles-fn', 'drop-tracked-route', 'allow-non-single-page'), out()),
     'asahi-sparse-tile-bind-tests.py': [([], PASS)],
     'g16-vm-share-tests.py': [([], PASS), (['--mutations'], PASS)],
     'g18-client-handoff-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
