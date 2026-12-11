@@ -604,9 +604,16 @@ static void avd_pm_perf_large_frame_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, avd->pm.perf_held);
 	KUNIT_EXPECT_EQ(test, fixture->perf_gets, 1U);
 
-	/* Idle releases asynchronously so inter-frame gaps reuse autosuspend. */
+	/* Idle within the hold window retains the floor across inter-frame gaps. */
+	avd_pm_perf_idle(avd);
+	KUNIT_EXPECT_TRUE(test, avd->pm.perf_held);
+	KUNIT_EXPECT_EQ(test, fixture->perf_puts, 0U);
+
+	/* Idle once the hold deadline elapses releases asynchronously via autosuspend. */
+	avd_pm_test_now_ns += AVD_PERF_HOLD_MS * NSEC_PER_MSEC;
 	avd_pm_perf_idle(avd);
 	KUNIT_EXPECT_FALSE(test, avd->pm.perf_held);
+	KUNIT_EXPECT_EQ(test, avd->pm.perf_hold_until_ns, 0ULL);
 	KUNIT_EXPECT_EQ(test, fixture->perf_puts, 1U);
 	KUNIT_EXPECT_EQ(test, fixture->perf_sync_puts, 0U);
 
@@ -701,6 +708,9 @@ static void avd_pm_perf_concurrency_and_backlog_test(struct kunit *test)
 				AVD_PERF_INFLIGHT_HIGH, 1);
 	KUNIT_EXPECT_TRUE(test, avd->pm.perf_held);
 	KUNIT_EXPECT_EQ(test, fixture->perf_gets, 3U);
+	avd_pm_perf_idle(avd);
+	KUNIT_EXPECT_TRUE(test, avd->pm.perf_held);
+	avd_pm_test_now_ns += AVD_PERF_HOLD_MS * NSEC_PER_MSEC;
 	avd_pm_perf_idle(avd);
 	KUNIT_EXPECT_FALSE(test, avd->pm.perf_held);
 }

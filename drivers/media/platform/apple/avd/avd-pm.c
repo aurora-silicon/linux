@@ -374,16 +374,24 @@ unlock:
 void avd_pm_perf_idle(struct avd_dev *avd)
 {
 	const struct avd_pm_perf_ops *ops;
+	u64 now_ns;
 
 	if (!READ_ONCE(avd->pm.perf_ops))
 		return;
 
 	mutex_lock(&avd->pm.perf_lock);
 	ops = avd->pm.perf_ops;
-	if (ops && avd->pm.perf_held) {
+	if (!ops)
+		goto unlock;
+	now_ns = avd_pm_clock_ns(avd);
+	if (avd->pm.perf_hold_until_ns && now_ns < avd->pm.perf_hold_until_ns)
+		goto unlock;
+	avd->pm.perf_hold_until_ns = 0;
+	if (avd->pm.perf_held) {
 		avd->pm.perf_held = false;
 		ops->put(avd, false);
 	}
+unlock:
 	mutex_unlock(&avd->pm.perf_lock);
 }
 
