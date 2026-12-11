@@ -679,20 +679,26 @@ int avd_pm_power_on(struct avd_dev *avd)
 int avd_pm_power_off(struct avd_dev *avd)
 {
 	const struct avd_backend_ops *backend = avd->backend;
+	bool irq_enabled;
 	int ret;
 
 	/* PM references cover reservation through retirement, including drain. */
 	if (!avd->pm.queue->idle(avd))
 		return -EBUSY;
 
+	/* Even an idle decoder's IRQ handler can access the mailbox. */
+	irq_enabled = avd->pm.irq_enabled;
+	avd_pm_disable_irq(avd);
 	if (backend->suspend && !avd->pm.dma_parked) {
 		ret = backend->suspend(avd);
-		if (ret)
+		if (ret) {
+			if (irq_enabled)
+				avd_pm_enable_irq(avd);
 			return ret;
+		}
 	} else {
 		backend->shutdown(avd);
 	}
-	avd_pm_disable_irq(avd);
 
 	/* No more firmware DMA; suppliers stay on until this callback returns. */
 	mutex_lock(&avd->pm.lock);

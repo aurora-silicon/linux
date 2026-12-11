@@ -27,6 +27,7 @@
 	chassis-type = "laptop";
 
 	aliases {
+		dcp = &dcp;
 		serial0 = &dockchannel;
 		/* kboot fills the N1's factory addresses from /chosen through these */
 		wifi0 = &n1_alpha;
@@ -344,6 +345,10 @@
 #include "t6050-touchid.dtsi"
 
 #include "t6050-isp.dtsi"
+
+&isp0 {
+	/delete-property/ apple,camera-indicator;
+};
 #include "t6050-j716c-gpu-panel.dtsi"
 
 #include "t6050-j716c-display.dtsi"
@@ -628,6 +633,11 @@
 
 #include "t6050-aop.dtsi"
 
+&aop_audio {
+	/delete-property/ apple,hpai-indicator;
+	/delete-property/ apple,lpai-indicator;
+};
+
 /* macOS offers High Power mode on this machine */
 &clpc {
 	apple,high-power-mode;
@@ -645,3 +655,5 @@
 
 /* The SD card reader DART's power states (t6050-sdreader.dtsi) */
 #include "t6050-sdreader-power.dtsi"
+
+#include "macbook-pro-16-lcd-camera-cutout.dtsi"

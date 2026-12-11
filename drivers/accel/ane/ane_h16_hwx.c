@@ -7,6 +7,7 @@
 
 #include "ane_h16_hwx.h"
 #include "ane_h16_tasks.h"
+#include "ane_mem.h"
 
 #define HWX_COMMANDS_MAX 64
 #define HWX_SYMBOLS_MAX 4096
@@ -76,6 +77,19 @@ static const struct hwx_target *hwx_target(u32 subtype)
 		},
 		{
 			.subtype = ANE_HWX_SUBTYPE_H17,
+			.linear = 0x8a0,
+			.mixed = 0x8c0,
+			.header_words = 9,
+			.trailer_bar = 4,
+			.register_valid = ane_h16_register_valid,
+			.has_perf_record = true,
+			.allow_zero_prologue = true,
+			.allow_stabs_note = true,
+			.allow_slot5_table = true,
+			.allow_zero_scratch_text_flags = true,
+		},
+		{
+			.subtype = ANE_HWX_SUBTYPE_H18,
 			.linear = 0x8a0,
 			.mixed = 0x8c0,
 			.header_words = 9,
@@ -195,11 +209,12 @@ static int hwx_segment(struct hwx_parser *p, const u8 *c, u32 length)
 	}
 	/*
 	 * __TEXT is SG_NORELOC (4) beside a scratch segment in the MobileNet program; Apple's
-	 * zin_ane_compiler 10.205 marks it 0 there too on H17 (relocations are checked below).
-	 * H14 objects leave it 0 beside the scratch.
+	 * zin_ane_compiler 10.205 marks it 0 or SG_NORELOC (4) on H17/H18 regardless of whether
+	 * a scratch segment is present (relocations are checked below). H14 objects leave it 0
+	 * beside the scratch.
 	 */
 	flags = get_unaligned_le32(c + 68);
-	if (text && p->target->allow_zero_scratch_text_flags && p->info.scratch.size) {
+	if (text && p->target->allow_zero_scratch_text_flags) {
 		if (flags != 4 && flags)
 			return -ENOEXEC;
 	} else if (text && p->target->zero_scratch_text_flags) {
@@ -1002,7 +1017,9 @@ int ane_h16_hwx_snapshot_from_user(const void __user *bytes, u64 size,
 		return -EINVAL;
 	if (snapshot->bytes)
 		return -EBUSY;
-	copy.bytes = kvmalloc(size, GFP_USER | __GFP_ACCOUNT | __GFP_NOWARN);
+	if (!ane_mem_has_headroom(size))
+		return -ENOMEM;
+	copy.bytes = kvmalloc(size, GFP_USER | __GFP_ACCOUNT | __GFP_RETRY_MAYFAIL | __GFP_NOWARN);
 	if (!copy.bytes)
 		return -ENOMEM;
 	if (copy_from_user(copy.bytes, bytes, size)) {

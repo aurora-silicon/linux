@@ -1250,6 +1250,7 @@ unsafe extern "C" {
     fn asahi_clpc_gpu_put(gpu: *mut core::ffi::c_void);
     fn asahi_clpc_gpu_set_busy(gpu: *mut core::ffi::c_void, permille: core::ffi::c_uint);
     fn asahi_clpc_gpu_clear_busy(gpu: *mut core::ffi::c_void);
+    fn asahi_clpc_gpu_set_power_mw(gpu: *mut core::ffi::c_void, power_mw: core::ffi::c_uint);
     fn asahi_clpc_gpu_power_cap(gpu: *mut core::ffi::c_void) -> core::ffi::c_uint;
 }
 
@@ -1308,6 +1309,11 @@ impl Demand {
     pub(super) fn clear_busy(&self) {
         // SAFETY: the retained reference is live; NULL denotes no DT provider.
         unsafe { asahi_clpc_gpu_clear_busy(self.ptr()) };
+    }
+
+    pub(super) fn set_power_mw(&self, power_mw: u32) {
+        // SAFETY: the retained reference is live; NULL denotes no DT provider.
+        unsafe { asahi_clpc_gpu_set_power_mw(self.ptr(), power_mw as core::ffi::c_uint) };
     }
 
     /// The power in mW the low-power profile allows the GPU's own budget, 0 for no limit

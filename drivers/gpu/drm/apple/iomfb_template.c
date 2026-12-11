@@ -56,6 +56,25 @@ static_assert(offsetof(struct DCP_FW_NAME(dcp_swap), flags1) == 0x40);
 #define DCP_FW_SWAP(dcp) DCP_FW_UNION((dcp)->swap)
 #endif
 
+/*
+ * Desktop 26.6 (A469) and 27.x (27.0 A479, 27.2 A529) take an 8-byte client
+ * identity and return a 4-byte status for abort_swaps_dcp instead of the
+ * 20/20-byte io_user_client layout used on 12.3 and 13.3. Leave 14.7 on the
+ * 20/20-byte structs until its sizes are recorded in dcp-fw-facts.json and
+ * verified on 14.7 hardware.
+ */
+#define DCP_FW_SHORT_ABORT_SWAPS(ver) \
+	(DCP_FW_DESKTOP_26(ver) || \
+	 (((ver) & ~DCP_FW_DESKTOP) >= DCP_FW_VERSION(27, 0, 0)))
+
+#if DCP_FW_SHORT_ABORT_SWAPS(DCP_FW_VER)
+#define dcp_abort_swaps_req_t		struct iomfb_abort_swaps_dcp_req_v26_6
+static_assert(sizeof(struct iomfb_abort_swaps_dcp_req_v26_6) == 0x8);
+static_assert(sizeof(struct iomfb_abort_swaps_dcp_resp_v26_6) == 0x4);
+#else
+#define dcp_abort_swaps_req_t		struct iomfb_abort_swaps_dcp_req
+#endif
+
 #if DCP_FW_DESKTOP_26(DCP_FW_VER)
 enum dcp_power_transition {
 	DCP_POWER_TRANSITION_NONE,
@@ -66,7 +85,6 @@ enum dcp_power_transition {
 
 /* The records of this instance that differ from the shared ones. */
 #define dcp_bool_arg_t			struct dcp_bool_arg
-#define dcp_abort_swaps_req_t		struct iomfb_abort_swaps_dcp_req_v26_6
 #define dcp_read_edt_data_resp_t	struct dcp_read_edt_data_resp_v26_6
 #define dcp_swap_intent_t		struct dcp_swap_complete_intent_gated_v26_6
 
@@ -171,6 +189,20 @@ static void dcp_edr_prepare(struct apple_dcp *dcp, struct DCP_FW_NAME(dcp_swap) 
 		return;		/* no EDR, and none to wind down */
 	if (!sdr)
 		return;
+	/*
+	 * After a power off the firmware turns the backlight on with what the
+	 * first presents carry.  A firmware restarted by the host stop that
+	 * gets EDR in them keeps the EDR scale without the boost until the
+	 * next power cycle.  Hold EDR at 1.0 until the firmware reports the
+	 * backlight on (enable_backlight_message_ap_gated), then ramp.
+	 */
+	if (restart && READ_ONCE(dcp->edr_bl_off)) {
+		dcp_swap_set_brightness(swap, sdr);
+		dcp_swap_set_ratio(swap, edr_scale, 2, 1, 1);
+		dcp_swap_set_ratio(swap, edr_headroom, 4, 1, 1);
+		dcp->edr_restart = true;
+		return;
+	}
 	if (dcp->output_edr)
 		target = dcp_edr_target(peak, sdr, dcp->panel.edr_ceiling);
 	if (restart && dcp->output_edr) {
@@ -277,8 +309,6 @@ static_assert(sizeof(struct DCP_FW_NAME(dcp_map_reg_req)) == 0x10);
 static_assert(sizeof(struct dcp_set_parameter_dcp) == 0x28);
 static_assert(sizeof(struct dcp_get_mode_info_req_v26_6) == 0x7c);
 static_assert(sizeof(struct dcp_get_mode_info_resp_v26_6) == 0x74);
-static_assert(sizeof(struct iomfb_abort_swaps_dcp_req_v26_6) == 0x8);
-static_assert(sizeof(struct iomfb_abort_swaps_dcp_resp_v26_6) == 0x4);
 static_assert(sizeof(struct dcp_swap_complete_intent_gated_v26_6) == 0x14);
 static_assert(sizeof(struct dcp_read_edt_data_resp_v26_6) == 0x24);
 static_assert(sizeof(struct dcp_hotplug_req_v26_6) == 0x58);
@@ -291,7 +321,6 @@ static_assert(sizeof(struct dcp_set_frame_sync_props_req_v26_6_desktop) == 0x54)
 static_assert(sizeof(struct dcp_set_frame_sync_props_resp_v26_6_desktop) == 0x50);
 #else
 #define dcp_bool_arg_t			u32
-#define dcp_abort_swaps_req_t		struct iomfb_abort_swaps_dcp_req
 #define dcp_read_edt_data_resp_t	struct dcp_read_edt_data_resp
 #define dcp_swap_intent_t		struct dcp_swap_complete_intent_gated
 #endif
@@ -318,16 +347,18 @@ DCP_THUNK_OUT(iomfb_a358_vi_set_temperature_hint, iomfbep_a358_vi_set_temperatur
 IOMFB_THUNK_INOUT(set_matrix);
 IOMFB_THUNK_INOUT(get_color_remap_mode);
 IOMFB_THUNK_INOUT(last_client_close);
-#if DCP_FW_DESKTOP_26(DCP_FW_VER)
+#if DCP_FW_SHORT_ABORT_SWAPS(DCP_FW_VER)
 DCP_THUNK_INOUT(iomfb_abort_swaps_dcp, iomfbep_abort_swaps_dcp,
 		struct iomfb_abort_swaps_dcp_req_v26_6,
 		struct iomfb_abort_swaps_dcp_resp_v26_6);
+#else
+IOMFB_THUNK_INOUT(abort_swaps_dcp);
+#endif
+#if DCP_FW_DESKTOP_26(DCP_FW_VER)
 /* The A414/A474 slots of the shared table, see dcp_wake_state_req. */
 DCP_THUNK_INOUT(dcp_prepare_wake, dcpep_pipe_cfg_414,
 		struct dcp_wake_state_req_v26_6, u64);
 DCP_THUNK_OUT(dcp_finish_wake, dcpep_pipe_query_474, u32);
-#else
-IOMFB_THUNK_INOUT(abort_swaps_dcp);
 #endif
 
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
@@ -393,6 +424,8 @@ static void dcp_edr_prepare_v27(struct apple_dcp *dcp, struct dcp_swap_v27 *swap
 	next = dcp_edr_next_timed(cur, target, cap, prev_sdr, sdr, us);
 	dcp->edr_step = now;
 	bri = (u64)sdr * next / DCP_EDR_UNITY;
+	/* No BLM settle for the frame this swap shows (iomfb_v27_blm_on_displayed()). */
+	WRITE_ONCE(dcp->v27_blm_edr, true);
 	swap->brightness_update = 1;
 	swap->brightness_nits = dcp_binary64_ratio(bri, 1);
 	swap->bl_flags[2] = 1;
@@ -1662,7 +1695,7 @@ static dma_addr_t dcpep_map_reg_dva(struct apple_dcp *dcp, u32 index,
 	 * instead. Generic M1/M2 DCPs on 14.7.0 also use this template
 	 * instance and keep the MMIO page.
 	 */
-	if (of_device_is_compatible(dcp->dev->of_node, "apple,t8122-dcpext") &&
+	if (dcp->hw.bw_scratch_ram &&
 	    dcp->disp_bw_scratch_index && !dcp->disp_bw_doorbell_index &&
 	    index == dcp->disp_bw_scratch_index) {
 		dma_addr_t dva;
@@ -1756,6 +1789,8 @@ static void iomfbep_cb_enable_backlight_message_ap_gated(struct apple_dcp *dcp,
 							 u8 *enabled)
 {
 #if DCP_FW_DESKTOP_26(DCP_FW_VER)
+	/* The backlight is on: a held EDR ramp starts (dcp_edr_prepare()). */
+	WRITE_ONCE(dcp->edr_bl_off, false);
 	if (dcp_has_panel(dcp) && dcp_backlight_resend(dcp))
 		schedule_work(&dcp->bl_update_wq);
 	return;
@@ -2345,7 +2380,21 @@ struct dcp_swap_cookie {
 	struct completion done;
 	u32 status;
 	u32 swap_id;
+	/* the Type-C attachment it is started for (dcp_present_attachment()) */
+	u64 attachment;
 };
+
+/*
+ * The Type-C attachment a present is started for, counted by the detaches
+ * before it (typec_unplugs), read as the host starts it. Its SwapStart
+ * carries it to the reply, which begins the present with it
+ * (dcp_present_begin()): a reply that comes after a detach still begins the
+ * present of the display that went.
+ */
+static u64 dcp_present_attachment(struct apple_dcp *dcp)
+{
+	return READ_ONCE(dcp->typec_unplugs);
+}
 
 static void release_swap_cookie(struct kref *ref)
 {
@@ -2444,7 +2493,7 @@ static void dcp_present_failed(struct apple_dcp *dcp)
 #endif
 }
 
-static bool dcp_present_begin(struct apple_dcp *dcp, u32 swap_id)
+static bool dcp_present_begin(struct apple_dcp *dcp, u32 swap_id, u64 attachment)
 {
 #if DCP_FW_H17(DCP_FW_VER)
 	if (dcp->hw.iomfb_method_profile != DCP_IOMFB_METHODS_H17G) {
@@ -2453,6 +2502,7 @@ static bool dcp_present_begin(struct apple_dcp *dcp, u32 swap_id)
 			dcp->crashed = true;
 			return false;
 		}
+		iomfb_present_begun_h17p(dcp, attachment);
 		/* For whom it is (iomfb_end_unplugged_session_h17p()). */
 		WRITE_ONCE(dcp->present_fw_unplugs, dcp_typec_fw_unplugs(dcp));
 	}
@@ -2609,7 +2659,8 @@ static void dcp_swap_clear_started(struct apple_dcp *dcp, void *data,
 		dcp_drm_crtc_vblank(dcp->crtc);
 		return;
 	}
-	if (!dcp_present_begin(dcp, resp->swap_id)) {
+	if (!dcp_present_begin(dcp, resp->swap_id,
+			       info ? info->attachment : dcp_present_attachment(dcp))) {
 		if (info) {
 			WRITE_ONCE(info->status, ~0U);
 			complete(&info->done);
@@ -3122,11 +3173,15 @@ void DCP_FW_NAME(iomfb_poweroff)(struct apple_dcp *dcp)
 	struct DCP_FW_NAME(dcp_swap_start_req) swap_req =
 		dcp_swap_start_request(dcp);
 #else
+#if DCP_FW_SHORT_ABORT_SWAPS(DCP_FW_VER)
+	dcp_abort_swaps_req_t abort_req = { 0 };
+#else
 	dcp_abort_swaps_req_t abort_req = {
 		.client = {
 			.flag2 = 1,
 		},
 	};
+#endif
 	struct DCP_FW_NAME(dcp_swap_start_req) swap_req = { 0 };
 #endif
 	struct dcp_swap_cookie *cookie;
@@ -3199,11 +3254,23 @@ void DCP_FW_NAME(iomfb_poweroff)(struct apple_dcp *dcp)
 	dcp_backlight_desktop_power(dcp, false);
 #endif
 	dcp_prepare_clear_swap(dcp, swap);
+#if DCP_FW_DESKTOP_26(DCP_FW_VER)
+	/*
+	 * A firmware that powers off with EDR up, and is stopped by the host
+	 * stop, comes back with the EDR scale but not the boost until the next
+	 * power cycle.  Take EDR to 1.0 with the clear swap.
+	 */
+	if (dcp->edr_hm) {
+		dcp_swap_set_ratio(&swap->swap, edr_scale, 2, 1, 1);
+		dcp_swap_set_ratio(&swap->swap, edr_headroom, 4, 1, 1);
+	}
+#endif
 #endif
 	/* The clear swap takes the panel to 0 (dcp_prepare_clear_swap()). */
 	if (dcp_has_panel(dcp))
 		dcp_backlight_presented(dcp, 0);
 
+	cookie->attachment = dcp_present_attachment(dcp);
 	dcp_swap_start(dcp, false, &swap_req, dcp_swap_clear_started, cookie);
 
 	/*
@@ -3318,6 +3385,7 @@ void DCP_FW_NAME(iomfb_blank)(struct apple_dcp *dcp)
 		dcp_backlight_presented(dcp, 0);
 	}
 
+	cookie->attachment = dcp_present_attachment(dcp);
 	dcp_swap_start(dcp, false, &swap_req, dcp_swap_clear_started, cookie);
 	ret = wait_for_completion_timeout(&cookie->done, msecs_to_jiffies(500));
 	if (!ret || READ_ONCE(cookie->status))
@@ -3352,6 +3420,8 @@ void DCP_FW_NAME(iomfb_sleep)(struct apple_dcp *dcp)
 #if DCP_FW_DESKTOP_26(DCP_FW_VER)
 	/* abort_swaps, last_client_close, set_power_state(0) as for sleep */
 	dcp_abort_swaps_req_t req = dcp_abort_swaps_request(dcp);
+#elif DCP_FW_SHORT_ABORT_SWAPS(DCP_FW_VER)
+	dcp_abort_swaps_req_t req = { 0 };
 #else
 	dcp_abort_swaps_req_t req = {
 		.client = {
@@ -3469,6 +3539,10 @@ static void dcpep_cb_hotplug(struct apple_dcp *dcp, u64 *connected)
 	}
 	if (*connected && READ_ONCE(dcp->hdmi_crtc_off))
 		cancel_delayed_work(&dcp->hdmi_off_unplug_wq);
+	/* The firmware shuts a desktop external pipe down with its display. */
+	if (!(*connected) && !dcp->main_display &&
+	    dcp->fw_compat == DCP_FIRMWARE_V_27_0 && dcp->desktop_external)
+		WRITE_ONCE(dcp->ext272_pipe_off, true);
 	/*
 	 * T6040 S2R: the unplug an external output reports when its link and pipe go down for
 	 * the sleep. The display is still there, and the link work after the wake brings it
@@ -3812,18 +3886,25 @@ static u64 __maybe_unused dcp_swap_time(void)
 }
 
 /*
- * The previous accepted swap's time, or now without one. On firmware 27 also
- * now when it is from the future or more than a second old, as after an idle
- * period: the firmware paces the swap from it.
+ * The previous accepted swap's time, or now without one.  Also now when it
+ * is from the future or more than a second old, as after an idle period, on
+ * firmware 27 and while adaptive sync is armed on a panel that takes
+ * VRR_ENABLED live: the firmware paces the swap from it.
  */
-static u64 __maybe_unused dcp_swap_prev_time(u64 now, u64 prev)
+static u64 __maybe_unused dcp_swap_prev_time(struct apple_dcp *dcp, u64 now, u64 prev)
 {
+#if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+	const bool paced = true;
+	const u64 second = DCP_V27_TIMEBASE_HZ;
+#else
+	bool paced = dcp_vrr_live_armed(dcp);
+	u64 second = arch_timer_get_cntfrq();
+#endif
+
 	if (!prev)
 		return now;
-#if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
-	if (prev > now || now - prev > DCP_V27_TIMEBASE_HZ)
+	if (paced && (prev > now || now - prev > second))
 		return now;
-#endif
 	return prev;
 }
 
@@ -3899,7 +3980,8 @@ static void dcp_swap_started(struct apple_dcp *dcp, void *data, void *cookie)
 			dcp_drm_crtc_vblank(dcp->crtc);
 		return;
 	}
-	if (!dcp_present_begin(dcp, resp->swap_id)) {
+	/* The attachment its SwapStart carries (do_swap()). */
+	if (!dcp_present_begin(dcp, resp->swap_id, (unsigned long)cookie)) {
 		dcp_present_rejected(dcp);
 #if !DCP_FW_H17(DCP_FW_VER)
 		dcp_indicator_swap_abort(dcp);
@@ -3964,7 +4046,8 @@ static void do_swap(struct apple_dcp *dcp, void *data, void *cookie)
 
 	if (READ_ONCE(dcp->mode_state.valid) && dcp->connector &&
 	    READ_ONCE(dcp->connector->connected)) {
-		dcp_swap_start(dcp, false, &start_req, dcp_swap_started, NULL);
+		dcp_swap_start(dcp, false, &start_req, dcp_swap_started,
+			       (void *)(unsigned long)dcp_present_attachment(dcp));
 	} else {
 		dcp_indicator_swap_abort(dcp);
 		dcp_drm_crtc_vblank(dcp->crtc);
@@ -4003,7 +4086,8 @@ static void do_swap(struct apple_dcp *dcp, void *data, void *cookie)
 				req->swap.timestamp[1] = dcp_swap_time();
 		}
 #endif
-		dcp_swap_start(dcp, false, &start_req, dcp_swap_started, NULL);
+		dcp_swap_start(dcp, false, &start_req, dcp_swap_started,
+			       (void *)(unsigned long)dcp_present_attachment(dcp));
 	} else {
 #if !DCP_FW_H17(DCP_FW_VER)
 		dcp_indicator_swap_abort(dcp);
@@ -4330,6 +4414,48 @@ static void dcp_modeset_select(struct apple_dcp *dcp, void *out, void *cookie)
 				  dcp_modeset_after_actual_info, cookie);
 }
 
+/*
+ * A mode set power-cycles the panel's pipe inside the firmware, which turns
+ * the backlight back on at the last level a swap gave it.  With EDR up that
+ * is SDR white x H, which the panel does not take after a power on (see
+ * dcp_edr_prepare()): it keeps the EDR scale without the boost until the
+ * next power cycle.  Wind EDR down first, in a black swap at SDR white like
+ * the one dcp_poweroff() sends, so the backlight comes back at SDR white and
+ * the next swaps ramp from 1.0.  A power on restarts the ramp itself.
+ */
+static void dcp_edr_wind_down(struct apple_dcp *dcp)
+{
+	struct DCP_FW_NAME(dcp_swap_start_req) swap_req =
+		dcp_swap_start_request(dcp);
+	typeof(DCP_FW_SWAP(dcp)) *swap = &DCP_FW_SWAP(dcp);
+	u32 sdr = dcp_backlight_desktop_nits(dcp);
+	struct dcp_swap_cookie *cookie;
+
+	if (!dcp_has_panel(dcp) || dcp->edr_restart ||
+	    dcp->edr_hm <= DCP_EDR_UNITY || !sdr)
+		return;
+	cookie = kzalloc_obj(*cookie);
+	if (!cookie)
+		return;
+	cookie->status = ~0U;
+	init_completion(&cookie->done);
+	kref_init(&cookie->refcount);
+	/* increase refcount to ensure the receiver has a reference */
+	kref_get(&cookie->refcount);
+
+	dcp_prepare_clear_swap(dcp, swap);
+	dcp_swap_set_brightness(&swap->swap, sdr);
+	dcp_swap_set_ratio(&swap->swap, edr_scale, 2, 1, 1);
+	dcp_swap_set_ratio(&swap->swap, edr_headroom, 4, 1, 1);
+	dcp_swap_start(dcp, false, &swap_req, dcp_swap_clear_started, cookie);
+	if (!wait_for_completion_timeout(&cookie->done, msecs_to_jiffies(500)) ||
+	    READ_ONCE(cookie->status))
+		dev_warn(dcp->dev, "EDR wind-down before the mode set failed\n");
+	else
+		dcp->edr_hm = DCP_EDR_UNITY;
+	kref_put(&cookie->refcount, release_swap_cookie);
+}
+
 int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 			       struct drm_crtc_state *crtc_state)
 {
@@ -4438,6 +4564,11 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 		return 0;
 	}
 
+	dcp_edr_wind_down(dcp);
+	/* A wind-down swap that timed out still owns the channel, as above. */
+	if (READ_ONCE(dcp->ch_cmd.depth))
+		return -EBUSY;
+
 	modeset = kzalloc_obj(*modeset);
 	if (!modeset)
 		return -ENOMEM;
@@ -4454,8 +4585,8 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	 */
 	modeset->vrr = mode->vrr &&
 		       (dcp_vrr_live(dcp) || crtc_state->vrr_enabled) &&
-		       !READ_ONCE(dcp->desktop->vrr_failed);
-	dcp->desktop->vrr_min_on = 0;
+		       !READ_ONCE(dcp->vrr_failed);
+	dcp->vrr_floor.on = 0;
 
 	cookie->status = ~0U;
 	init_completion(&cookie->done);
@@ -4532,18 +4663,9 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	}
 	WRITE_ONCE(dcp->desktop->modeset_active, false);
 	dcp->vrr_enabled = !ret && modeset->vrr;
-	if (dcp->vrr_enabled && dcp_vrr_live(dcp)) {
-		/*
-		 * Fixed refresh holds the minimum at the timing's own rate,
-		 * never above the sink's maximum (a 280.001 Hz timing reports
-		 * a maximum just over 280 Hz).
-		 */
-		dcp->desktop->vrr_min_on = mode->min_vrr;
-		dcp->desktop->vrr_min_off = drm_mode_vrefresh(phys) << 16;
-		if (mode->max_vrr && mode->max_vrr < dcp->desktop->vrr_min_off)
-			dcp->desktop->vrr_min_off = mode->max_vrr;
-		dcp->desktop->vrr_min_sent = mode->min_vrr;
-	}
+	if (dcp->vrr_enabled && dcp_vrr_live(dcp))
+		dcp_vrr_floor_arm(&dcp->vrr_floor, mode->min_vrr, mode->max_vrr,
+				  drm_mode_vrefresh(phys) << 16);
 	kref_put(&cookie->refcount, release_wait_cookie);
 
 	dcp->desktop->mode_live = !ret;
@@ -4610,6 +4732,7 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	const struct dcp_color_mode *cmode;
 	bool paired = false;
 	bool keep_mode = false;
+	bool vrr;
 	int ret;
 
 	if (!mode)
@@ -4733,6 +4856,18 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	/* Built-in ProMotion panels require timestamps even in fixed-120 mode. */
 	dcp->use_timestamps = mode->needs_timestamps && dcp->main_display;
 
+	/*
+	 * A panel that takes VRR_ENABLED live (dcp_vrr_live()) gets a VRR
+	 * timing with adaptive sync on whatever VRR_ENABLED says, at the
+	 * mode's minimum rate: VRR_ENABLED then only moves the minimum on the
+	 * live mode, see dcp_vrr_update().  After an adaptive swap timed out
+	 * (dcp_swap_watchdog()), it stays fixed.  Other pipes install what
+	 * VRR_ENABLED asks.
+	 */
+	vrr = mode->vrr && !READ_ONCE(dcp->vrr_failed) &&
+	      (dcp_vrr_live(dcp) || crtc_state->vrr_enabled);
+	dcp->vrr_floor.on = 0;
+
 	cookie = kzalloc(sizeof(*cookie), GFP_KERNEL);
 	if (!cookie)
 		return -ENOMEM;
@@ -4785,10 +4920,7 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	if ((mode->vrr || dcp->vrr_enabled) &&
 	    dcp->hw.iomfb_method_profile !=
 	    DCP_IOMFB_METHODS_H17P_EXTERNAL)
-		dcp_set_adaptive_sync(dcp,
-				      mode->vrr && crtc_state->vrr_enabled ?
-				      mode->min_vrr : 0,
-				      cookie);
+		dcp_set_adaptive_sync(dcp, vrr ? mode->min_vrr : 0, cookie);
 	else
 		dcp_set_digital_out_mode(dcp, false, &dcp->mode,
 					 complete_set_digital_out_mode, cookie);
@@ -4853,7 +4985,10 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	}
 #endif
 	kref_put(&cookie->refcount, release_wait_cookie);
-	dcp->vrr_enabled = mode->vrr && crtc_state->vrr_enabled;
+	dcp->vrr_enabled = vrr;
+	if (vrr && dcp_vrr_live(dcp))
+		dcp_vrr_floor_arm(&dcp->vrr_floor, mode->min_vrr, mode->max_vrr,
+				  drm_mode_vrefresh(&crtc_state->mode) << 16);
 	/* A firmware 27 pair took them on both engines (dcp_peer_finish_v27()). */
 	if (dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17P_EXTERNAL ||
 	    (dcp->fw_compat == DCP_FIRMWARE_V_27_0 && !dcp_has_panel(dcp) && !paired))
@@ -4870,8 +5005,14 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	 * mode state invalid and queued frames held, so recovery sets the CM
 	 * mode and the surface tags together. H17G has no IOMFB queue for it
 	 * (-EOPNOTSUPP) and keeps the firmware's mode and the BT.2020 tag.
+	 *
+	 * The black picture was seen on the fixed HDMI output. A Type-C
+	 * DisplayPort output (native or tunnelled) showed PQ correctly in the
+	 * firmware's own mode and shows it over-exposed since A007(0) is
+	 * sent, so it keeps the firmware's mode and the BT.2020 tag.
 	 */
 	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0 && !dcp_has_panel(dcp) && !paired &&
+	    !dcp_is_typec_output(dcp) &&
 	    dcp->output_pq && dcp_methods[dcpep_v27_cm_mode_a007].tag[0]) {
 		ret = dcp_v27_set_cm_mode(dcp, 0);
 		if (ret && ret != -EOPNOTSUPP) {
@@ -4890,7 +5031,14 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 }
 #endif
 
-#if DCP_FW_DESKTOP_26(DCP_FW_VER)
+/*
+ * The instances whose panel can take VRR_ENABLED live (dcp_vrr_live()):
+ * desktop 26.6, and the 13.3 one that firmware 13.5 runs.
+ */
+#define DCP_VRR_LIVE \
+	(DCP_FW_DESKTOP_26(DCP_FW_VER) || DCP_FW_VER == DCP_FW_VERSION(13, 3, 0))
+
+#if DCP_VRR_LIVE
 /*
  * VRR_ENABLED on a live VRR timing.  The firmware takes a new minimum rate
  * (IOMFBParameter 14) without a mode set: the mode's own minimum lets the
@@ -4901,23 +5049,18 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 static bool dcp_vrr_update(struct apple_dcp *dcp, struct drm_crtc_state *crtc_state,
 			   dcp_callback_t next)
 {
-	struct dcp_desktop_state *d = dcp->desktop;
 	struct dcp_set_parameter_dcp param = {
 		.param = IOMFBPARAM_ADAPTIVE_SYNC,
 		.count = 3,
 	};
-	u32 min;
 
-	if (!dcp->vrr_enabled || !d->vrr_min_on)
-		return false;
-	min = crtc_state->vrr_enabled ? d->vrr_min_on : d->vrr_min_off;
-	if (min == d->vrr_min_sent)
-		return false;
-	d->vrr_min_sent = min;
 	/* minRR (16.16 Hz), then mediaTargetRate and the fractional rate */
-	param.value[0] = min;
-	dev_dbg(dcp->dev, "adaptive sync minimum %#x (VRR_ENABLED %u)\n", min,
-		crtc_state->vrr_enabled);
+	if (!dcp->vrr_enabled ||
+	    !dcp_vrr_floor_next(&dcp->vrr_floor, crtc_state->vrr_enabled,
+				&param.value[0]))
+		return false;
+	dev_dbg(dcp->dev, "adaptive sync minimum %#x (VRR_ENABLED %u)\n",
+		param.value[0], crtc_state->vrr_enabled);
 	dcp_set_parameter_dcp(dcp, false, &param, next, NULL);
 	return true;
 }
@@ -4925,7 +5068,7 @@ static bool dcp_vrr_update(struct apple_dcp *dcp, struct drm_crtc_state *crtc_st
 /* After an adaptive sync update: the frame's colour matrix, gamma and swap. */
 static void dcp_matrix_then_swap(struct apple_dcp *dcp, void *out, void *cookie)
 {
-	iomfb_set_matrix(dcp, false, &dcp->desktop->matrix, dcp_set_matrix_done, NULL);
+	iomfb_set_matrix(dcp, false, &dcp->vrr_matrix, dcp_set_matrix_done, NULL);
 }
 #endif
 
@@ -5151,7 +5294,7 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 	if (has_surface && (dcp->use_timestamps || dcp->vrr_enabled)) {
 		u64 timestamp = dcp_swap_time();
 		u64 submit_timestamp =
-			dcp_swap_prev_time(timestamp, dcp->swap_submit_timestamp);
+			dcp_swap_prev_time(dcp, timestamp, dcp->swap_submit_timestamp);
 
 		/*
 		 * The firmware takes continuous-time values here, in its own
@@ -5251,7 +5394,7 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		req->swap.bl_unk = 1;
 #endif
 		req->swap.bl_value = dcp->brightness.dac;
-		req->swap.bl_power = 0x40;
+		req->swap.bl_power = dcp->brightness.off ? 0 : 0x40;
 		dcp_backlight_presented(dcp, dcp->brightness.level);
 #endif
 		dcp->brightness.update = false;
@@ -5274,13 +5417,15 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 #endif
 #if DCP_FW_DESKTOP_26(DCP_FW_VER)
 		dcp->desktop->gamma_pending = dcp_gamma_update(dcp, crtc_state);
-		dcp->desktop->matrix = mat;
+#endif
+#if DCP_VRR_LIVE
+		dcp->vrr_matrix = mat;
 		if (dcp_vrr_update(dcp, crtc_state, dcp_matrix_then_swap))
 			return;
 #endif
 		iomfb_set_matrix(dcp, false, &mat, dcp_set_matrix_done, NULL);
 	} else {
-#if DCP_FW_DESKTOP_26(DCP_FW_VER)
+#if DCP_VRR_LIVE
 		if (dcp_vrr_update(dcp, crtc_state, do_swap))
 			return;
 #endif

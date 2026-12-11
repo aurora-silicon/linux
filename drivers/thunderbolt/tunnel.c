@@ -473,8 +473,9 @@ static int tb_pci_activate(struct tb_tunnel *tunnel, bool activate)
 	int res;
 
 	/*
-	 * Let the host drop its view of the tunnel before the paths go, while
-	 * what is behind it can still be reached.
+	 * Tell the host that the tunnel is going, before the paths go. A
+	 * deauthorization has let it drop what is behind the tunnel before
+	 * taking tb->lock (pci_tunnel_disapprove_begin).
 	 */
 	if (!activate) {
 		res = tb_pci_tunnel_deactivate_host(tunnel);

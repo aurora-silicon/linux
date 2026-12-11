@@ -240,16 +240,36 @@ enum ave_opcode {
  */
 #define AVE_FW_TEXT_CRC_T8142_26B123 0x24eb4625
 /*
+ * The A18 Pro (T8140) build of macOS 27.2 (26B123; 27.2.1 26B131 ships it
+ * unchanged): TEXT 0x154000, DATA 0x130000. The per-boot word at 0x4224 and
+ * the link cell at 0x423c are zero in the image.
+ */
+#define AVE_FW_TEXT_CRC_T8140_26B123 0xa945c267
+/*
  * The M6 (T8152) build of macOS 27.2 (26B123), as preloaded on the Mac mini
  * (J873g): TEXT 0x14c000, DATA 0x12c000, with the loader's per-boot word at
  * TEXT 0x4224 zeroed.
  */
 #define AVE_FW_TEXT_CRC_T8152_26B123 0x90325b61
 /*
+ * The M6 (T8152) build of macOS 27.2 (26B7124) for the 14-inch MacBook Pro
+ * (J804) and J833ct; 27.2.1 (26B7131) ships it unchanged. Same AppleAVE2FW
+ * 9013.55.1 code, sizes and per-boot word as 26B123: only the image UUID and
+ * build strings differ, so the CRC does.
+ */
+#define AVE_FW_TEXT_CRC_T8152_26B7124 0x535c446a
+/*
  * The M2 Ultra (T6022) build of AppleAVE2FW 6070.11.1, macOS 13.5, with the
  * DATA link cell at TEXT 0x423c zeroed.
  */
 #define AVE_FW_TEXT_CRC_T6022_6070 0xc74f7bcc
+
+/*
+ * The M1 Max (T6001) build of encoder firmware 6070.11.1, as the macOS 13.5
+ * stub preloads it: TEXT 0xec000, DATA 0x134000. The TEXT CRC with the
+ * TEXT->DATA link cell at 0x423c zeroed.
+ */
+#define AVE_FW_TEXT_CRC_T6001_6070 0x65d16c38
 
 struct ave_ctx;
 
@@ -557,6 +577,9 @@ struct ave_frame_result {
 #define AVE_6070_LOWRES_RESULTS 4
 #define AVE_6070_AVC_ENTROPY_TILES 2
 
+/* H.265 QpBdOffsetY/C for 10-bit (6 * (10 - 8)). */
+#define AVE_QP_BD_OFFSET_10 12
+
 /* Fixed 6070 host-interface allocations, independent of picture geometry. */
 #define AVE_6070_CLIENT_MEM_BYTES SZ_1M
 #define AVE_6070_CODED_HEADER_BYTES 0x23000
@@ -709,7 +732,7 @@ static inline struct ave_ctx *ave_file_to_ctx(struct file *file)
 }
 
 extern const struct ave_variant ave_t6000, ave_t6022, ave_t6030, ave_t6041,
-	ave_t6050, ave_t8103, ave_t8112, ave_t8122, ave_t8132, ave_m3;
+	ave_t6050, ave_t8103, ave_t8112, ave_t8122, ave_t8132, ave_t8140, ave_m3;
 
 /* ave-fw.c */
 u64 ave_fw_vcbar(const struct ave_variant *variant, u64 text_iova);

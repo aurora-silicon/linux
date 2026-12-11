@@ -39,6 +39,50 @@ static_assert(APRI_T8152_FIRMWARE_SIZE ==
 	      (APRI_SYSTEM_COUNT + APRI_CORE_COUNT + APRI_T8152_WRAPPER_COUNT +
 	       APRI_CONTROL_COUNT) * APRI_ENTRY_SIZE);
 
+static_assert(APRI_T6031_FIRMWARE_SIZE ==
+	      APRI_HEADER_SIZE + APRI_T6041_BLOCKS * APRI_BLOCK_HEADER_SIZE +
+	      (APRI_T6031_SYSTEM_COUNT + APRI_T6031_CORE_COUNT +
+	       APRI_T6031_WRAPPER_COUNT) * APRI_ENTRY_SIZE);
+
+static_assert(APRI_T6031_STANDALONE_FIRMWARE_SIZE ==
+	      APRI_HEADER_SIZE + APRI_T6041_BLOCKS * APRI_BLOCK_HEADER_SIZE +
+	      (APRI_T6031_CORE_COUNT + APRI_T6031_STANDALONE_WRAPPER_COUNT) *
+	      APRI_ENTRY_SIZE);
+
+static_assert(APRI_T6041_STANDALONE_FIRMWARE_SIZE ==
+	      APRI_HEADER_SIZE + APRI_T6041_BLOCKS * APRI_BLOCK_HEADER_SIZE +
+	      (APRI_CORE_COUNT + APRI_T6041_STANDALONE_WRAPPER_COUNT) *
+	      APRI_ENTRY_SIZE);
+
+/*
+ * T6031 and T6032 have T6041's three blocks and windows. Both chips, and both
+ * T6032 dies, program the same tables, so one container serves them all.
+ */
+const struct apri_layout apri_t6031 = {
+	.soc = 0x6031,
+	.blocks = APRI_T6041_BLOCKS,
+	.size = APRI_T6031_FIRMWARE_SIZE,
+	.counts = { APRI_T6031_SYSTEM_COUNT, APRI_T6031_CORE_COUNT,
+		    APRI_T6031_WRAPPER_COUNT },
+	.limits = { 0x4000, 0x4000, 0x1000000 },
+};
+EXPORT_SYMBOL_IF_KUNIT(apri_t6031);
+
+/*
+ * The T6031/T6032 engine without the SCODEC-system window: no system rows,
+ * the 65 core rows and 35 rows for its own wrapper. One container serves
+ * both chips and both T6032 dies, as for the SCODEC engine.
+ */
+const struct apri_layout apri_t6031_standalone = {
+	.soc = 0x6031,
+	.blocks = APRI_T6041_BLOCKS,
+	.size = APRI_T6031_STANDALONE_FIRMWARE_SIZE,
+	.counts = { 0, APRI_T6031_CORE_COUNT,
+		    APRI_T6031_STANDALONE_WRAPPER_COUNT },
+	.limits = { 0x4000, 0x4000, 0x1000000 },
+};
+EXPORT_SYMBOL_IF_KUNIT(apri_t6031_standalone);
+
 const struct apri_layout apri_t6041 = {
 	.soc = 0x6041,
 	.blocks = APRI_T6041_BLOCKS,
@@ -47,6 +91,16 @@ const struct apri_layout apri_t6041 = {
 	.limits = { 0x4000, 0x4000, 0x1000000 },
 };
 EXPORT_SYMBOL_IF_KUNIT(apri_t6041);
+
+/* T6041 apr1: no system rows, the 80 core rows and 47 wrapper rows. */
+const struct apri_layout apri_t6041_standalone = {
+	.soc = 0x6041,
+	.blocks = APRI_T6041_BLOCKS,
+	.size = APRI_T6041_STANDALONE_FIRMWARE_SIZE,
+	.counts = { 0, APRI_CORE_COUNT, APRI_T6041_STANDALONE_WRAPPER_COUNT },
+	.limits = { 0x4000, 0x4000, 0x1000000 },
+};
+EXPORT_SYMBOL_IF_KUNIT(apri_t6041_standalone);
 
 /* T6050 adds the SCODEC control window, applied after the system block. */
 const struct apri_layout apri_t6050 = {

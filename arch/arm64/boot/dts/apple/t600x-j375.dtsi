@@ -603,6 +603,14 @@
 	};
 };
 
+/*
+ * ADT i2c6: present on the Mac Studio with no devices listed under it. The
+ * controller itself is described, so it is enabled.
+ */
+&i2c6 {
+	status = "okay";
+};
+
 &nco_clkref {
 	clock-frequency = <1068000000>;
 };

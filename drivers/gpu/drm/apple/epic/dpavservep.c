@@ -75,10 +75,15 @@ static bool dcpavserv_identity(struct apple_epic_service *service, const char *n
 	if (service->ep->endpoint == DPAVSERV_ENDPOINT_V2 &&
 	    !strcmp(class, "AppleDCPPS190"))
 		return unit == 0;
-	/* H17P's lower-case interface-id is dynamic, not a physical-port unit. */
+	/*
+	 * H17P's lower-case interface-id is dynamic, not a physical-port unit.
+	 * The M4 Pro's external processor announces its USB-C displays'
+	 * DCPDP13Service with EPICUnit 0 instead, whatever the interface-id.
+	 */
 	if (service->ep->endpoint == DPAVSERV_ENDPOINT_V2)
-		return (!strcmp(class, "AppleDCPDP2HDMI") ||
-			!strcmp(class, "DCPDP13Service")) && unit == service->channel;
+		return (!strcmp(class, "AppleDCPDP2HDMI") && unit == service->channel) ||
+			(!strcmp(class, "DCPDP13Service") &&
+			 (!unit || unit == service->channel));
 	/*
 	 * Firmware 27 names DP-to-HDMI converter AV services after their part
 	 * (MCDP29xx on M2 Mac mini HDMI and USB-C adapters, PS186 on USB-C to

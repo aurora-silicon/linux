@@ -5,6 +5,7 @@
 #include <linux/gcd.h>
 #include <linux/of_platform.h>
 #include <linux/unaligned.h>
+#include <linux/soc/apple/capture-privacy.h>
 #include <linux/soc/apple/display.h>
 #include <kunit/static_stub.h>
 
@@ -594,6 +595,50 @@ bool apple_isp_init_desk_view(struct apple_isp *isp)
 
 	isp->desk_preset = cut;
 	return true;
+}
+
+/*
+ * Of the IMX958's 13 sensor configs, 0, 7 and 12 are single-exposure modes
+ * timed for 60 frames per second (rate limit 0x3c08 = 60.03 in 8.8 for
+ * config 7). Config 7 reads the same 3040x2880 window as config 6, once
+ * instead of twice. With fps60=Y, sizes up to 1920x1080 (excluding Desk View)
+ * are offered at 60 fps and stream from config 7.
+ */
+static bool fps60 = true;
+module_param(fps60, bool, 0644);
+MODULE_PARM_DESC(fps60,
+		 "T8132: offer 1920x1080, 1280x720 and 640x480 at 60 fps, from the sensor's 60 fps mode (default: on)");
+
+#define ISP_FRAME_RATE_FAST 60
+
+static const struct isp_preset isp_wide_fast_source = {
+	.index = 7,
+	.input_dim = { 3040, 2880 },
+	.crop_offset = { 176, 684 },
+	.crop_size = { 2688, 1512 },
+	.output_dim = { 1920, 1080 },
+	.max_rate = 0x3c08,
+};
+
+static bool isp_cut_fast(struct apple_isp *isp, struct coord dim,
+			 struct isp_preset *fast)
+{
+	if (!READ_ONCE(fps60) || !isp->hw->fps60 ||
+	    dim.x * dim.y > 1920 * 1080 ||
+	    (dim.x == isp_desk_source.output_dim.x &&
+	     dim.y == isp_desk_source.output_dim.y))
+		return false;
+	if (!isp_size_from_crop(&isp_wide_fast_source, dim, fast))
+		return false;
+	fast->max_rate = isp_wide_fast_source.max_rate;
+	return true;
+}
+
+unsigned int apple_isp_fast_rate(struct apple_isp *isp, struct coord dim)
+{
+	struct isp_preset fast;
+
+	return isp_cut_fast(isp, dim, &fast) ? ISP_FRAME_RATE_FAST : 0;
 }
 
 static void isp_ch_desk_view(struct apple_isp *isp, u32 ch)
@@ -1357,7 +1402,8 @@ static int isp_ch_load_setfile(struct apple_isp *isp, u32 ch)
 	return err;
 }
 
-static int isp_ch_configure_frame_rate(struct apple_isp *isp, u32 ch)
+static int isp_ch_configure_frame_rate(struct apple_isp *isp, u32 ch,
+				       u16 max_rate)
 {
 	u32 rate = isp_get_stream_frame_rate(isp) * ISP_FRAME_RATE_SCALE;
 	u32 min_rate = rate;
@@ -1369,6 +1415,12 @@ static int isp_ch_configure_frame_rate(struct apple_isp *isp, u32 ch)
 	 */
 	if (v4l2_ctrl_g_ctrl(isp->exposure_priority))
 		min_rate = ISP_FRAME_RATE_MIN * ISP_FRAME_RATE_SCALE;
+
+	if (max_rate) {
+		err = isp_cmd_ch_max_frame_rate_allow_set(isp, ch, max_rate);
+		if (err)
+			return err;
+	}
 
 	err = isp_cmd_ch_ae_frame_rate_max_set(isp, ch, rate);
 	if (err)
@@ -1466,6 +1518,7 @@ static int isp_ch_configure_face_detection(struct apple_isp *isp, u32 ch)
 
 	isp->face_detection = false;
 	if (isp->hw->fw_abi != ISP_FW_ABI_H17 || !isp_ane_mlvnr_usable(isp) ||
+	    isp_stream_is_desk(isp) ||
 	    !isp->face_detect || !v4l2_ctrl_g_ctrl(isp->face_detect))
 		return 0;
 
@@ -1492,7 +1545,8 @@ static int isp_ch_configure_mlvnr(struct apple_isp *isp, u32 ch, bool enable)
 		return isp_cmd_ch_sharpness_set(isp, ch, ISP_DEFAULT_SHARPNESS);
 	}
 	err = isp_cmd_apple_ch_mlvnr_mode_config_set(isp, ch, 2, 0, 0,
-						     isp->frame_rate, 0);
+						     isp_get_stream_frame_rate(isp),
+						     0);
 	if (err)
 		return err;
 	return isp_cmd_ch_sharpness_set(isp, ch, ISP_MLVNR_SHARPNESS);
@@ -1616,10 +1670,19 @@ static int isp_ch_configure_capture(struct apple_isp *isp, u32 ch)
 		return err;
 
 select_config:
-	mlvnr_ok = !isp_is_p010(isp) &&
-		   isp_resolve_mlvnr_preset(isp, fmt->preset, &active);
-	if (isp_is_p010(isp))
+	if (isp_is_p010(isp)) {
+		mlvnr_ok = false;
 		active = *fmt->preset;
+	} else if (!isp_stream_is_desk(isp) &&
+		   isp->frame_rate > ISP_FRAME_RATE_DEFAULT &&
+		   isp_cut_fast(isp, fmt->preset->output_dim, &active)) {
+		mlvnr_ok = false;
+	} else {
+		if (!isp_stream_is_desk(isp) &&
+		    isp->frame_rate > ISP_FRAME_RATE_DEFAULT)
+			isp->frame_rate = ISP_FRAME_RATE_DEFAULT;
+		mlvnr_ok = isp_resolve_mlvnr_preset(isp, fmt->preset, &active);
+	}
 
 	err = isp_cmd_ch_sbs_enable(isp, ch, 1);
 	if (err)
@@ -1660,7 +1723,7 @@ select_config:
 	 * without them the firmware waits for a raw pool from the host.
 	 */
 	if (h17) {
-		err = isp_ch_configure_frame_rate(isp, ch);
+		err = isp_ch_configure_frame_rate(isp, ch, active.max_rate);
 		if (err)
 			return err;
 
@@ -1716,7 +1779,7 @@ select_config:
 		return err;
 
 	if (!h17) {
-		err = isp_ch_configure_frame_rate(isp, ch);
+		err = isp_ch_configure_frame_rate(isp, ch, active.max_rate);
 		if (err)
 			return err;
 	}
@@ -1874,8 +1937,14 @@ void apple_isp_wdt_stop(struct apple_isp *isp)
  */
 static int apple_isp_dcp_indicator_set(struct device *dcp, bool on)
 {
+	int ret;
+
 	KUNIT_STATIC_STUB_REDIRECT(apple_isp_dcp_indicator_set, dcp, on);
-	return apple_dcp_camera_indicator_set(dcp, on);
+	if (!on || !IS_REACHABLE(CONFIG_DRM_APPLE))
+		return apple_dcp_camera_indicator_set(dcp, on);
+	ret = apple_dcp_capture_start(dcp, APPLE_DCP_CAPTURE_CAMERA);
+	/* Both success values hold a demand released by the usual stop path. */
+	return ret == APPLE_DCP_CAPTURE_PANEL_OFF ? 0 : ret;
 }
 
 static void apple_isp_indicator_end(struct apple_isp *isp)
@@ -1892,36 +1961,45 @@ static struct platform_device *apple_isp_dcp_lookup(struct device_node *np)
 	return of_find_device_by_node(np);
 }
 
-/* The DCP may probe after the ISP, so it is looked up when a stream starts. */
-static void apple_isp_indicator_bind(struct apple_isp *isp)
+/* The DCP may probe after the ISP, so resolve the provider on stream start. */
+static int apple_isp_indicator_start(struct apple_isp *isp)
 {
 	struct platform_device *pdev;
 
-	if (isp->dcp || !isp->dcp_np)
-		return;
-	pdev = apple_isp_dcp_lookup(isp->dcp_np);
-	if (!pdev)
-		return;
-	isp->dcp = &pdev->dev;
+	if (!isp->dcp) {
+		if (!apple_dcp_camera_indicator_described(isp->dcp_np))
+			return -ENODEV;
+		pdev = apple_isp_dcp_lookup(isp->dcp_np);
+		if (!pdev)
+			return -EOPNOTSUPP;
+		isp->dcp = &pdev->dev;
+	}
+
+	return apple_isp_dcp_indicator_set(isp->dcp, true);
 }
 
 bool apple_isp_indicator_unsupported(struct apple_isp *isp)
 {
-	KUNIT_STATIC_STUB_REDIRECT(apple_isp_indicator_unsupported, isp);
 	return apple_dcp_camera_indicator_unsupported(isp->dcp_np);
+}
+
+static bool apple_isp_privacy_bypassed(void)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_isp_privacy_bypassed);
+	return apple_capture_privacy_bypassed();
 }
 
 int apple_isp_start_capture(struct apple_isp *isp)
 {
 	int err;
 
-	/* Boards that declare the indicator require a confirmed present. */
-	if (isp->capture_indicator_required) {
-		apple_isp_indicator_bind(isp);
-		err = apple_isp_camera_indicator(isp) ?
-			apple_isp_dcp_indicator_set(isp->dcp, true) : -ENODEV;
-		/* Only the bound DCP can report the unsupported profile. */
-		if (err && (err != -EOPNOTSUPP || !apple_isp_indicator_unsupported(isp))) {
+	/* A supported indicator must confirm a present. */
+	if (unlikely(apple_isp_privacy_bypassed())) {
+		dev_warn_ratelimited(isp->dev,
+				     "camera capture with the kernel privacy indicator bypassed\n");
+	} else if (isp->capture_indicator_required) {
+		err = apple_isp_indicator_start(isp);
+		if (err && err != -EOPNOTSUPP) {
 			dev_warn_ratelimited(isp->dev,
 					     "camera capture refused: indicator unavailable (%d)\n",
 					     err);
