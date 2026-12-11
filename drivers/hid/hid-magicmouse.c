@@ -3726,6 +3726,7 @@ struct magicmouse_lifecycle_state {
 	struct input_dev *input;
 	void *devres_grp;
 	bool dev_added;
+	bool probed;
 
 	int raw_request_ret;
 	unsigned int raw_request_calls;
@@ -3873,9 +3874,28 @@ magicmouse_test_register_report(struct hid_device *hdev,
 	return hid_register_report(hdev, type, id, application);
 }
 
+static int magicmouse_lifecycle_probe(struct magicmouse_lifecycle_state *st,
+				      const struct hid_device_id *id)
+{
+	int ret;
+
+	ret = magicmouse_probe(st->hdev, id);
+	st->probed = !ret;
+	return ret;
+}
+
+static void magicmouse_lifecycle_remove(struct magicmouse_lifecycle_state *st)
+{
+	magicmouse_remove(st->hdev);
+	st->probed = false;
+}
+
 static void magicmouse_lifecycle_cleanup(void *data)
 {
 	struct magicmouse_lifecycle_state *st = data;
+
+	if (st->probed)
+		magicmouse_lifecycle_remove(st);
 
 	magicmouse_test_ctx = NULL;
 	if (st->hdev) {
@@ -3977,7 +3997,7 @@ static void test_remove_blocks_concurrent_open_work_rearm(struct kunit *test)
 					USB_DEVICE_ID_APPLE_MAGICMOUSE2,
 					HID_TYPE_OTHER);
 
-	KUNIT_ASSERT_EQ(test, magicmouse_probe(st->hdev, &id), 0);
+	KUNIT_ASSERT_EQ(test, magicmouse_lifecycle_probe(st, &id), 0);
 	msc = hid_get_drvdata(st->hdev);
 	KUNIT_ASSERT_NOT_NULL(test, msc);
 	KUNIT_ASSERT_NOT_NULL(test, msc->input);
@@ -3994,7 +4014,7 @@ static void test_remove_blocks_concurrent_open_work_rearm(struct kunit *test)
 	 * work teardown and hid_hw_stop() completing.
 	 */
 	st->open_in_stop = true;
-	magicmouse_remove(st->hdev);
+	magicmouse_lifecycle_remove(st);
 
 	KUNIT_EXPECT_EQ(test, st->stop_calls, 1U);
 	KUNIT_EXPECT_TRUE(test, st->open_called_in_stop);
@@ -4041,8 +4061,8 @@ static void test_probe_rollback_disables_armed_work(struct kunit *test)
 	kunit_activate_static_stub(test, magicmouse_register_report,
 				   magicmouse_test_register_report);
 
-	ret = magicmouse_probe(st->hdev, &id);
-	KUNIT_EXPECT_EQ(test, ret, -ENOMEM);
+	ret = magicmouse_lifecycle_probe(st, &id);
+	KUNIT_ASSERT_EQ(test, ret, -ENOMEM);
 	KUNIT_EXPECT_TRUE(test, st->work_armed_before_fail);
 	KUNIT_EXPECT_EQ(test, st->stop_calls, 1U);
 	KUNIT_EXPECT_TRUE(test, st->open_called_in_stop);
@@ -4088,8 +4108,8 @@ static void test_probe_spi_reset_report_null_no_deref(struct kunit *test)
 	kunit_activate_static_stub(test, magicmouse_register_report,
 				   magicmouse_test_register_report);
 
-	ret = magicmouse_probe(st->hdev, &id);
-	KUNIT_EXPECT_EQ(test, ret, -ENOMEM);
+	ret = magicmouse_lifecycle_probe(st, &id);
+	KUNIT_ASSERT_EQ(test, ret, -ENOMEM);
 	KUNIT_EXPECT_TRUE(test, st->work_armed_before_fail);
 	KUNIT_EXPECT_EQ(test, st->stop_calls, 1U);
 	KUNIT_EXPECT_TRUE(test, st->spi_reset_called_in_stop);
