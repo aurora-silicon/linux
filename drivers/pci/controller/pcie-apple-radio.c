@@ -545,10 +545,22 @@ static void apple_radio_aspm_release(struct apple_radio_sleep *s)
 	for (unsigned int i = 0; i < ARRAY_SIZE(s->aspm_held); i++) {
 		struct pci_dev *dev = apple_radio_link_dev(s, i);
 		struct pci_cap_saved_state *save_state;
+		int ret;
 
 		if (!s->aspm_held[i])
 			continue;
-		pcie_capability_set_word(dev, PCI_EXP_LNKCTL, s->aspm_held[i]);
+		ret = pcie_capability_set_word(dev, PCI_EXP_LNKCTL, s->aspm_held[i]);
+		if (ret) {
+			/*
+			 * ASPM stays off on this link, in the register and in
+			 * the saved state, so the next restore matches it.
+			 */
+			dev_warn(s->pcie->dev,
+				 "radio ASPM %#x not restored on link %u: %d\n",
+				 s->aspm_held[i], i, pcibios_err_to_errno(ret));
+			s->aspm_held[i] = 0;
+			continue;
+		}
 		save_state = pci_find_saved_cap(dev, PCI_CAP_ID_EXP);
 		if (save_state)
 			((u16 *)&save_state->cap.data[0])[1] |= s->aspm_held[i];
