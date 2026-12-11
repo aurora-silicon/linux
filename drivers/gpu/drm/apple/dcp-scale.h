@@ -176,6 +176,48 @@ static inline int dcp_scale_compute_viewport(u32 virt_w, u32 virt_h,
 	}
 }
 
+/* Widest "underscan hborder" and "underscan vborder", in pixels per side. */
+#define DCP_UNDERSCAN_MAX_BORDER	128U
+
+/*
+ * The border per side for "underscan" on: the requested one, or for 0 the
+ * default other drivers use, limited to what the scaler can shrink to.
+ */
+static inline u32 dcp_scale_underscan_border(u32 extent, u32 border)
+{
+	if (!border)
+		border = (extent >> 5) + 16;
+	if (border > extent / 8)
+		border = extent / 8;
+	return border;
+}
+
+/*
+ * Shrink @vp, the picture inside (@phys_w x @phys_h), so that it keeps its
+ * place in a picture area with @hborder and @vborder black pixels per side.
+ */
+static inline int dcp_scale_inset_viewport(struct dcp_scale_viewport *vp,
+					   u32 phys_w, u32 phys_h,
+					   u32 hborder, u32 vborder)
+{
+	u64 w, h, x2, y2;
+
+	if (!vp || !phys_w || !phys_h ||
+	    hborder >= phys_w / 2 || vborder >= phys_h / 2 ||
+	    (u64)vp->x + vp->w > phys_w || (u64)vp->y + vp->h > phys_h)
+		return -EINVAL;
+
+	w = phys_w - 2 * hborder;
+	h = phys_h - 2 * vborder;
+	x2 = hborder + div_u64((u64)(vp->x + vp->w) * w, phys_w);
+	y2 = vborder + div_u64((u64)(vp->y + vp->h) * h, phys_h);
+	vp->x = hborder + (u32)div_u64((u64)vp->x * w, phys_w);
+	vp->y = vborder + (u32)div_u64((u64)vp->y * h, phys_h);
+	vp->w = (u32)x2 - vp->x;
+	vp->h = (u32)y2 - vp->y;
+	return 0;
+}
+
 /*
  * Map a clipped virtual plane destination rectangle [x1, y1, x2, y2) inside
  * [0..virt_w, 0..virt_h) into physical coordinates inside @vp.

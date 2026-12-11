@@ -579,6 +579,44 @@ static void scale_overflow_and_degenerate_inputs(struct kunit *test)
 							 DCP_SCALE_MAX_SYNTH_MODES), 0U);
 }
 
+static void scale_underscan(struct kunit *test)
+{
+	struct dcp_scale_viewport vp = { 0, 0, 3840, 2160 };
+	struct dcp_rect dst;
+
+	/* The borders asked for, or 1/32 and 16 pixels, up to 1/8 per side. */
+	KUNIT_EXPECT_EQ(test, dcp_scale_underscan_border(3840, 128), 128U);
+	KUNIT_EXPECT_EQ(test, dcp_scale_underscan_border(3840, 0), 136U);
+	KUNIT_EXPECT_EQ(test, dcp_scale_underscan_border(640, 128), 80U);
+
+	/* A full screen picture gets the borders, and its corners map to theirs. */
+	KUNIT_EXPECT_EQ(test, dcp_scale_inset_viewport(&vp, 3840, 2160, 128, 108), 0);
+	KUNIT_EXPECT_EQ(test, vp.x, 128U);
+	KUNIT_EXPECT_EQ(test, vp.y, 108U);
+	KUNIT_EXPECT_EQ(test, vp.w, 3584U);
+	KUNIT_EXPECT_EQ(test, vp.h, 1944U);
+	KUNIT_EXPECT_EQ(test, dcp_scale_map_dst_rect(&vp, 3840, 2160, 1920, 1080,
+						     3840, 2160, &dst), 0);
+	KUNIT_EXPECT_EQ(test, dst.x, 1920U);
+	KUNIT_EXPECT_EQ(test, dst.y, 1080U);
+	KUNIT_EXPECT_EQ(test, dst.x + dst.w, 3712U);
+	KUNIT_EXPECT_EQ(test, dst.y + dst.h, 2052U);
+
+	/* A pillarboxed picture keeps its place inside the smaller area. */
+	vp = (struct dcp_scale_viewport){ 480, 0, 2880, 2160 };
+	KUNIT_EXPECT_EQ(test, dcp_scale_inset_viewport(&vp, 3840, 2160, 120, 0), 0);
+	KUNIT_EXPECT_EQ(test, vp.x, 570U);
+	KUNIT_EXPECT_EQ(test, vp.w, 2700U);
+	KUNIT_EXPECT_EQ(test, vp.h, 2160U);
+
+	/* No borders change nothing; borders that leave no picture are refused. */
+	vp = (struct dcp_scale_viewport){ 0, 0, 1920, 1080 };
+	KUNIT_EXPECT_EQ(test, dcp_scale_inset_viewport(&vp, 1920, 1080, 0, 0), 0);
+	KUNIT_EXPECT_EQ(test, vp.w, 1920U);
+	KUNIT_EXPECT_EQ(test, dcp_scale_inset_viewport(&vp, 1920, 1080, 960, 0), -EINVAL);
+	KUNIT_EXPECT_EQ(test, dcp_scale_inset_viewport(&vp, 1280, 1080, 0, 0), -EINVAL);
+}
+
 static struct kunit_case dcp_scale_cases[] = {
 	KUNIT_CASE(scale_limits_derivation),
 	KUNIT_CASE(scale_viewport_modes_and_snap),
@@ -587,6 +625,7 @@ static struct kunit_case dcp_scale_cases[] = {
 	KUNIT_CASE(scale_build_mode_timings),
 	KUNIT_CASE(scale_synth_universal_displays),
 	KUNIT_CASE(scale_overflow_and_degenerate_inputs),
+	KUNIT_CASE(scale_underscan),
 	{}
 };
 

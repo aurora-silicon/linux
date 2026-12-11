@@ -378,13 +378,15 @@ static int apple_plane_get_fb_layout(struct drm_framebuffer *fb,
 }
 
 static bool apple_plane_is_scaled(const struct apple_dcp *target,
-				  const struct drm_crtc_state *crtc_state)
+				  const struct drm_crtc_state *crtc_state,
+				  bool underscan)
 {
 	const struct drm_display_mode *phys = dcp_crtc_phys_mode(crtc_state);
 
 	return target && dcp_scaling_supported(target) &&
 	       phys->hdisplay && phys->vdisplay &&
-	       (crtc_state->mode.hdisplay != phys->hdisplay ||
+	       (underscan ||
+		crtc_state->mode.hdisplay != phys->hdisplay ||
 		crtc_state->mode.vdisplay != phys->vdisplay);
 }
 
@@ -401,6 +403,7 @@ static int apple_plane_check_scaled(struct apple_dcp *target,
 		dcp_commit_scaling_mode(target, new_plane_state->crtc, commit);
 	struct dcp_scale_viewport vp;
 	struct dcp_rect src_rect, phys_dst;
+	u32 hborder, vborder;
 	int ret;
 
 	drm_rect_fp_to_int(&src, &new_plane_state->src);
@@ -421,6 +424,15 @@ static int apple_plane_check_scaled(struct apple_dcp *target,
 					 scaling_mode, &vp);
 	if (ret)
 		return ret;
+
+	if (apple_commit_underscan(target, new_plane_state->crtc, commit,
+				   &hborder, &vborder)) {
+		ret = dcp_scale_inset_viewport(&vp, phys->hdisplay, phys->vdisplay,
+					       dcp_scale_underscan_border(phys->hdisplay, hborder),
+					       dcp_scale_underscan_border(phys->vdisplay, vborder));
+		if (ret)
+			return ret;
+	}
 
 	ret = dcp_scale_map_dst_rect(&vp, crtc_state->mode.hdisplay,
 				     crtc_state->mode.vdisplay,
@@ -529,7 +541,9 @@ static int apple_plane_atomic_check(struct drm_plane *plane,
 					layouts, &buf_size);
 	}
 
-	scaled = apple_plane_is_scaled(target, crtc_state);
+	scaled = apple_plane_is_scaled(target, crtc_state,
+				       apple_commit_underscan(target, new_plane_state->crtc,
+							      commit, NULL, NULL));
 
 	/*
 	 * DCP limits downscaling to 2x and upscaling to 4x. Attempting to
