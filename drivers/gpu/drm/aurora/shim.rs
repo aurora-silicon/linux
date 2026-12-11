@@ -159,7 +159,7 @@ extern "C" {
         count: u32,
         error: c_int,
     ) -> *mut bindings::dma_fence;
-    fn aurora_shim_out_keep(fence: *mut bindings::dma_fence, vm: u32);
+    fn aurora_shim_out_keep(fence: *mut bindings::dma_fence, vm: u32, backlog: u64, seq: u64);
     fn aurora_shim_out_published(
         fence: *mut bindings::dma_fence,
         vm: u32,
@@ -946,7 +946,9 @@ pub(crate) fn fence_is_signaled(fence: *mut bindings::dma_fence) -> bool {
 }
 
 /// The fences under `head` (itself, or the members of its timeline points and arrays) that have
-/// not signalled, into `out`: how many, or `None` when there are more than `out` holds.
+/// not signalled, into `out`: how many, or `None` when there are more than `out` holds. The
+/// fences of one timeline come back as its latest, and the output fences one backlog keeps
+/// unresolved ([`out_keep`]) as the last it kept (`aurora_shim_fence_leaves`).
 pub(crate) fn fence_leaves(
     head: &kernel::dma_fence::Fence,
     out: &mut [Option<kernel::dma_fence::Fence>],
@@ -1104,10 +1106,13 @@ pub(crate) fn out_resolve(
 
 /// `fence`, from [`OutFence::defer`], is its KICK's while the KICK is kept in a backlog of VM `vm`:
 /// it gets a published fence, which signals once it is resolved ([`out_resolve`]), with the
-/// error it is resolved with ([`out_published`]). Before `fence` reaches any syncobj.
-pub(crate) fn out_keep(fence: &kernel::dma_fence::Fence, vm: u32) {
+/// error it is resolved with ([`out_published`]). Before `fence` reaches any syncobj. `backlog`
+/// names the queue's backlog (non-zero, never another queue's) and `seq` the KICK's place in it,
+/// larger than any KICK it kept before: [`fence_leaves`] gives the fences one backlog keeps
+/// unresolved as one, the last kept.
+pub(crate) fn out_keep(fence: &kernel::dma_fence::Fence, vm: u32, backlog: u64, seq: u64) {
     // SAFETY: `fence` came from `OutFence::defer` and is not resolved yet; once per fence.
-    unsafe { aurora_shim_out_keep(kernel::dma_fence::RawDmaFence::raw(fence), vm) }
+    unsafe { aurora_shim_out_keep(kernel::dma_fence::RawDmaFence::raw(fence), vm, backlog, seq) }
 }
 
 /// The published fence of `fence` while it is an output fence of VM `vm` kept in a backlog and

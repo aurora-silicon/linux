@@ -2,7 +2,7 @@
 /*
  * Copyright (C) Aurora Silicon Contributors
  *
- * Aurora GPU UAPI 3 (DRM driver "aurora-agx" 3.1) — clean-slate Apple Silicon AGX DRM UAPI.
+ * Aurora GPU UAPI 3 (DRM driver "aurora-agx" 3.2) — clean-slate Apple Silicon AGX DRM UAPI.
  *
  * Design invariants (always-on, never feature-negotiated):
  * - Async shared-memory submission rings mapped per queue (zero payload copy_from_user).
@@ -103,6 +103,11 @@ enum drm_aurora_cap_flags {
  * stores may write (struct drm_aurora_attachment entries). The kernel orders
  * renders of a queue that run on different render pairs by them. Without this
  * bit, the sub-block is refused with EOPNOTSUPP.
+ *
+ * DRM_AURORA_FEAT_EXACT_RENDER_PREFIX: drm_aurora_pkt_compute.prior_render
+ * also takes DRM_AURORA_PRIOR_ORDINAL | n: the command waits for the queue's
+ * renders 1 to n only, numbered as below, and not for later ones. Kernels
+ * without this bit refuse that form with EINVAL.
  */
 enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_COMPUTE_RESOURCES		= 1ULL << 0,
@@ -114,6 +119,7 @@ enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_RENDER_RESOURCES_V2		= 1ULL << 6,
 	DRM_AURORA_FEAT_TASK_MESH_STORAGE		= 1ULL << 7,
 	DRM_AURORA_FEAT_RENDER_ATTACHMENTS		= 1ULL << 8,
+	DRM_AURORA_FEAT_EXACT_RENDER_PREFIX		= 1ULL << 9,
 };
 
 enum drm_aurora_sched_tier {
@@ -521,11 +527,26 @@ enum drm_aurora_compute_flags {
 	DRM_AURORA_COMPUTE_NO_QUERY_ACCESS	= 1U << 3,
 };
 
+/*
+ * drm_aurora_pkt_compute.prior_render with DRM_AURORA_FEAT_EXACT_RENDER_PREFIX:
+ * DRM_AURORA_PRIOR_ORDINAL | n waits for the queue's renders with ordinal 1 to
+ * n. A queue numbers its render packets 1, 2, ... in ring order from its
+ * creation, counting each one the kernel took off the ring (ring_cons moved
+ * past it), whether it ran or not. n must be at least 1 and at most the number
+ * of render packets before the compute packet in the ring; any other value is
+ * refused with EINVAL. The kernel may wait for more renders than these, never
+ * fewer.
+ */
+#define DRM_AURORA_PRIOR_ORDINAL	(1ULL << 63)
+
 /**
  * Base compute packet (immediately follows drm_aurora_pkt_hdr).
  */
 struct drm_aurora_pkt_compute {
-	__u64 prior_render;		/* 1: wait for the queue's previous render (0 or 1) */
+	/* 0: no wait; 1: wait for every earlier render of the queue;
+	 * DRM_AURORA_PRIOR_ORDINAL | n: wait for its renders 1 to n
+	 * (DRM_AURORA_FEAT_EXACT_RENDER_PREFIX). */
+	__u64 prior_render;
 	__u64 prior_compute;		/* 1: wait for the queue's previous compute (0 or 1) */
 	__u64 cdm_ctrl_stream_base;
 	__u64 cdm_ctrl_stream_end;

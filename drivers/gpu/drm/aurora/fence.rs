@@ -1610,6 +1610,35 @@ impl StampSlot {
         g.host_ts_through > g.retired_stamp
     }
 
+    /// The fence of the newest queued command whose timestamps the host writes when it retires,
+    /// while one has not retired (`host_timestamps_pending`). Once it signals, the host has
+    /// written its timestamps and those of every earlier command of the slot: the slot retires
+    /// in stamp order and writes each command's timestamps before it signals any fence. A
+    /// command a recovery cancelled ends without them, and so would any later one. Should that
+    /// command have left the ring unretired (a restart's replay takes it, `take_set`), the
+    /// newest pending command's fence, which signals after its replay's, as before this asked
+    /// for nothing but that; `None` with nothing pending.
+    pub(crate) fn host_timestamps_writer(&self) -> Option<Fence> {
+        let g = self.inner.lock();
+        if g.host_ts_through <= g.retired_stamp || g.head == g.tail {
+            return None;
+        }
+        let mut i = g.tail;
+        while i != g.head {
+            let e = &g.ring[i & STAMP_RING_MASK];
+            if e.stamp_value == g.host_ts_through {
+                if let Some(f) = e.fence.as_ref() {
+                    return Some(f.clone());
+                }
+                break;
+            }
+            i = i.wrapping_add(1);
+        }
+        g.ring[g.head.wrapping_sub(1) & STAMP_RING_MASK]
+            .fence
+            .clone()
+    }
+
     pub(crate) fn in_flight(&self) -> usize {
         let g = self.inner.lock();
         g.head.wrapping_sub(g.tail)

@@ -233,6 +233,8 @@ pub(crate) struct DecodedCmd {
     pub(crate) render_plan: RenderPlan,
     /// A render's attachments; empty without the sub-block.
     pub(crate) attachments: Attachments,
+    /// A render's queue ordinal, 1-based in ring order (`number_cmd`); 0 for any other packet.
+    pub(crate) render_ord: u64,
 }
 
 impl DecodedCmd {
@@ -241,6 +243,63 @@ impl DecodedCmd {
         // integers and booleans, for which zero is valid.
         unsafe { core::mem::zeroed() }
     }
+}
+
+/// `DRM_AURORA_PRIOR_ORDINAL`: a compute packet's `prior_render` with this bit names an exact
+/// render prefix of its queue (`DRM_AURORA_FEAT_EXACT_RENDER_PREFIX`).
+pub(crate) const PRIOR_ORDINAL: u64 = 1 << 63;
+
+/// What a compute packet's `prior_render` waits for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PriorRender {
+    /// 0: no render.
+    None,
+    /// 1: every earlier render of the queue.
+    All,
+    /// `PRIOR_ORDINAL | n`, n >= 1: the queue's renders 1 to n.
+    Prefix(u64),
+}
+
+impl PriorRender {
+    /// The form `v` is, or `None` for a value no kernel takes: 2 to `PRIOR_ORDINAL`, where
+    /// `PRIOR_ORDINAL` alone names an empty prefix.
+    pub(crate) fn of(v: u64) -> Option<Self> {
+        match v {
+            0 => Some(Self::None),
+            1 => Some(Self::All),
+            _ if v & PRIOR_ORDINAL != 0 && v != PRIOR_ORDINAL => {
+                Some(Self::Prefix(v & !PRIOR_ORDINAL))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Number `cmd`, the queue's next non-NOP packet in ring order, against `ord`, the ordinal of the
+/// queue's last render before it: a render takes the next ordinal, and a compute packet's exact
+/// render prefix must end at most at `ord`, else it is refused (EINVAL). `ord` moves only with a
+/// render, and only once the packet is taken. Decoding a packet again from the same ring offset
+/// with the same `ord` numbers it the same: the ordinals follow ring positions alone.
+pub(crate) fn number_cmd(cmd: &mut DecodedCmd, ord: &mut u64) -> Result {
+    match u32::from(cmd.pkt_type) {
+        uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER => {
+            let next = ord
+                .checked_add(1)
+                .filter(|n| n & PRIOR_ORDINAL == 0)
+                .ok_or(EINVAL)?;
+            cmd.render_ord = next;
+            *ord = next;
+        }
+        uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE => {
+            if let Some(PriorRender::Prefix(n)) = PriorRender::of(cmd.compute.prior_render) {
+                if n > *ord {
+                    return Err(EINVAL);
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 #[inline]
@@ -450,10 +509,12 @@ pub(crate) fn decode_packet(
         }
         uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE => {
             let c: uapi::drm_aurora_pkt_compute = read_pod(pkt, off).ok_or(EINVAL)?;
-            /* The prior_* fields are booleans: like stock, which refuses a barrier it cannot
-             * honour (g17/command.rs:443-449), any other value is refused. */
+            /* prior_compute is a boolean and prior_render a boolean or an exact render prefix
+             * (`PriorRender`): like stock, which refuses a barrier it cannot honour
+             * (g17/command.rs:443-449), any other value is refused. Whether the prefix ends at
+             * a render before the packet is checked where the queue numbers it (`number_cmd`). */
             if (c.compute_flags & !limits.compute_flags) != 0
-                || c.prior_render > 1
+                || PriorRender::of(c.prior_render).is_none()
                 || c.prior_compute > 1
                 || c.pad != 0
                 || c.pad1 != 0
