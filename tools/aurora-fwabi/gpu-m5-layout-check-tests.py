@@ -58,6 +58,9 @@ DRIVER_MUTATIONS = {
     'status-third-delta': band('0x638, 0x664, 0xc', '0x638, 0x664, 0x10'),
     'status-tail-delta': band('0x664, M5_STATUS_CONFIG_SIZE, 0x10', '0x664, M5_STATUS_CONFIG_SIZE, 0xc'),
     'status-start': band('0x000, 0x5dc, 0', '0x008, 0x5dc, 0'),
+    'policy-tail-size': band('0x12668, M5_POLICY_SIZE, 0x78', '0x12668, M5_STATUS_CONFIG_SIZE, 0x78'),
+    'status-tail-size': band('0x664, M5_STATUS_CONFIG_SIZE, 0x10', '0x664, M5_POLICY_SIZE, 0x10'),
+    'core-slots-shared': const('M5_HW_CORE_SLOTS', '0x268c'),
 }
 FACT_MUTATIONS = {
     'fact-added-word': lambda b: b['26B123']['policy'].remove(['0x492c', 4]),
