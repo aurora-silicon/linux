@@ -11,7 +11,7 @@ use crate::g17::{
         self, queue,
         render::{self as abi, storage},
     },
-    object::{Allocator, CpuMap, Family, KernelObject, Pool, PooledObject},
+    object::{Allocator, CpuMap, Exposure, Family, KernelObject, Pool, PooledObject},
 };
 use crate::{
     hw::t8140::{kernel_window, low, queues, resources as cfg},
@@ -72,7 +72,7 @@ impl Aliases {
         loop {
             // Descriptor aliases are read-only to GPU consumers; the canonical
             // firmware mapping remains writable for command state updates.
-            let global = object.map_range(
+            let global = object.map_range_highest(
                 alloc.uat.kernel_lower_vm(),
                 source.clone(),
                 range.clone(),
@@ -96,9 +96,9 @@ impl Aliases {
                         _global: global,
                     })
                 }
-                Err(error) if error == ENOSPC && end < range.end => {
+                Err(error) if error == ENOSPC && address > range.start => {
                     drop(global);
-                    range.start = end;
+                    range.end = address;
                 }
                 Err(error) => return Err(error),
             }
@@ -113,6 +113,8 @@ pub(super) struct Graph {
     pub(super) descriptors: PooledObject,
     pub(super) queues: PooledObject,
     pub(super) config: PooledObject,
+    /// Shared by `descriptors`, `queues` and `config` (see [`Graph::new`]).
+    exposure: Arc<Exposure>,
     pub(super) support: KernelObject,
     pub(super) owners: KVec<Option<u64>>,
     records: usize,
@@ -161,7 +163,11 @@ impl Graph {
             else { TA_BYTES + FRAGMENT_BYTES };
         let graph_size = if records > RECORDS { GRAPH_SIZE_MAX } else { GRAPH_SIZE };
         let config_size = if records > RECORDS { CONFIG_SIZE_LARGE } else { CONFIG_SIZE };
-        let descriptors = pool.allocate(
+        // Every path that installs a graph hands its addresses to the firmware, so the objects
+        // wait for the control fence when dropped, unless an install that failed before any
+        // handoff withdraws this (`Memory::withdraw_exposure`).
+        let exposure = Arc::new(Exposure::assumed(), GFP_KERNEL)?;
+        let mut descriptors = pool.allocate(
             alloc,
             Family::Descriptor,
             bytes,
@@ -169,6 +175,7 @@ impl Graph {
             prot,
             cpu,
         )?;
+        descriptors.defer_once_exposed(&exposure);
         let ta = Aliases::new(&descriptors, alloc, context.vm(),
             0..if m5 { bytes } else { TA_BYTES })?;
         let fragment = if m5 { None } else { Some(Aliases::new(
@@ -194,7 +201,8 @@ impl Graph {
             prot,
             CpuMap::WriteCombined,
         )?;
-        let config = pool.allocate(
+        queues.defer_once_exposed(&exposure);
+        let mut config = pool.allocate(
             alloc,
             Family::QueueConfig,
             config_size,
@@ -202,6 +210,7 @@ impl Graph {
             prot,
             cpu,
         )?;
+        config.defer_once_exposed(&exposure);
         let support = alloc.kernel(
             if m5 { mmu::UAT_PGSZ } else { storage::SUPPORT_SIZE },
             mmu::UAT_PGSZ as u64,
@@ -242,6 +251,7 @@ impl Graph {
             descriptors,
             queues,
             config,
+            exposure,
             support,
             owners,
             records,
@@ -371,7 +381,7 @@ impl Compact {
     /// M5: a shared-RW object of `size` bytes mapped in the client's compact window as `object`.
     fn m5(alloc: &Allocator<'_>, vm: &mmu::Vm, object: PairObject, size: usize) -> Result<Self> {
         let size = size.checked_next_multiple_of(mmu::UAT_PGSZ).ok_or(EOVERFLOW)?;
-        let backing = KernelObject::backing(alloc.dev, size, CpuMap::WriteCombined)?;
+        let backing = alloc.backing(size, CpuMap::WriteCombined)?;
         let mapping = object.map(&backing, vm, 0..size, mmu::PROT_GPU_SHARED_RW)?;
         Ok(Self { address: mapping.iova(), mapping: Some(mapping), _backing: backing })
     }
@@ -380,7 +390,7 @@ impl Compact {
         if alloc.uat.is_m5() {
             return Err(EINVAL);
         }
-        let backing = KernelObject::backing(alloc.dev, size, CpuMap::WriteCombined)?;
+        let backing = alloc.backing(size, CpuMap::WriteCombined)?;
         let mapping = buffer::compact_alias(
             &backing,
             vm,
@@ -468,8 +478,7 @@ pub(super) struct NeoGeneration {
 }
 impl NeoGeneration {
     fn allocate_state(alloc: &Allocator<'_>, vm: &mmu::Vm) -> Result<KernelObject> {
-        KernelObject::new(
-            alloc.dev,
+        alloc.object(
             vm,
             crate::g17::object::Placement::In(vm.client_private_range(), cfg::TVB_PAGE),
             storage::STATE_SIZE,
@@ -612,6 +621,7 @@ impl Memory {
         metrics: buffer::MetricsLease,
         buffer_id: (u8, u64),
         pm_generation: u64,
+        cluster_affinity: u32,
         ordinal: u64,
         word: u32,
         variant: &'static fw::Variant,
@@ -672,6 +682,7 @@ impl Memory {
                 scratch: scratch.address,
                 discard: discard.address,
                 buffer_id: buffer_id.0,
+                cluster_affinity,
                 generation: pm_generation,
                 first_ordinal: ordinal,
                 normal_blocks: variant.tvb_normal_blocks,
@@ -691,8 +702,7 @@ impl Memory {
                 )
             })?;
         }
-        let registers = if m5 { None } else { Some(KernelObject::new(
-            alloc.dev,
+        let registers = if m5 { None } else { Some(alloc.object(
             vm,
             crate::g17::object::Placement::In(vm.client_private_range(), mmu::UAT_PGSZ as u64),
             mmu::UAT_PGSZ,
@@ -748,6 +758,13 @@ impl Memory {
             }))?,
             mappings,
         ))
+    }
+    /// Lets this graph's uncached objects be unmapped at once when dropped. Only for a
+    /// graph whose install failed before any of its addresses was handed to the firmware
+    /// ([`Exposure::withdraw`]): a refused install retried under contention otherwise keeps
+    /// every discarded graph until the next control record.
+    pub(super) fn withdraw_exposure(&self) {
+        self.graph.exposure.withdraw();
     }
     /// The mesh storage register value of a task-stage kick. The buffer is
     /// allocated on the pair's first such kick and kept for the pair's lifetime,
@@ -963,7 +980,7 @@ impl Memory {
             controls.fragment.ptc_max = stages[1].ptc_max;
         }
         let usage = self.graph.m5_usage(args.ordinal)?;
-        let mut inputs = render_submission::inputs(args, usage)?;
+        let mut inputs = render_submission::inputs(args, usage, self.manager.cluster_affinity())?;
         inputs.ta.shifted_usage_hint = fw::m5::render::mesh_class_usage_hint(mesh_class);
         render_registers::apply_pass(args, &controls, &mut inputs)?;
         let extra = self.target.m5_extra(layout)?;

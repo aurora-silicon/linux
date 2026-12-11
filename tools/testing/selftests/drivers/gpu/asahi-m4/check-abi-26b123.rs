@@ -23,6 +23,16 @@ mod board {
     #[path = "@KERNEL@/drivers/gpu/drm/asahi/g16/board/data.rs"]
     pub mod data;
 }
+mod g17 {
+    pub mod telemetry {
+        #[derive(Clone, Copy)]
+        pub struct Protocol;
+        impl Protocol {
+            pub const NONE: Self = Self;
+            pub const PSTATE_8MS: Self = Self;
+        }
+    }
+}
 #[path = "@KERNEL@/drivers/gpu/drm/asahi/g16/hw.rs"]
 mod backend_hw;
 #[path = "@KERNEL@/drivers/gpu/drm/asahi/g16/fw/mod.rs"]
@@ -341,6 +351,30 @@ fn compute_work(out: &std::path::Path) {
         &desc[..8],
         "a shared record is self-anchored, not work-anchored"
     );
+    // Without user timestamps, 26B123's Timestamp operations name the unit's uncached ITS pair as
+    // their destinations (its internal ticks in the ASC-cached work image can stay invisible to
+    // the host, #5487); 25G83, which writes ITS itself, leaves the pair empty.
+    for (layout, internal) in [(&compute::V25G83, false), (&compute::V26B123, true)] {
+        let (mut w, mut q) = ([0xa5; compute::WORK_SIZE], [0xa5; compute::SEQ_SIZE]);
+        encode::encode_compute_for(layout, &r, &c, &att, &[0; 2], 1, 1, 1, &mut w, &mut q).unwrap();
+        let pair = if internal { [r.its, r.its + 8] } else { [0, 0] };
+        assert_eq!([r64(&w, 0x844), r64(&w, 0x84c)], pair, "destination pair");
+        for record in [compute::TS_START, compute::TS_END] {
+            assert_eq!(r64(&q, record + 0x24), if internal { r.work + 0x844 } else { 0 });
+            assert_eq!(r64(&q, record + 0xc), r.work + 0x834, "internal ITS pointers unchanged");
+        }
+    }
+    // User timestamps keep their own destinations on either ABI.
+    let (mut w, mut q) = ([0xa5; compute::WORK_SIZE], [0xa5; compute::SEQ_SIZE]);
+    encode::encode_compute_for(&compute::V26B123, &r, &c, &att, &ts, 1, 1, 1, &mut w, &mut q)
+        .unwrap();
+    assert_eq!([r64(&w, 0x844), r64(&w, 0x84c)], ts);
+    // Only the unit's own ITS pair may stand in for a timestamp alias.
+    let other = [r.its + 0x40, r.its + 0x48];
+    let alias = encode::encode_compute_for(
+        &compute::V26B123, &r, &c, &att, &other, 1, 1, 1, &mut w, &mut q,
+    );
+    assert!(alias.is_err());
     for (name, (w, q)) in ["25g83", "26b123"].iter().zip(&images) {
         let mut all = w.to_vec(); all.extend(q);
         std::fs::write(out.join(format!("compute-{name}.bin")), all).unwrap();

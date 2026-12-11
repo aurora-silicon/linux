@@ -377,17 +377,120 @@ static int apple_plane_get_fb_layout(struct drm_framebuffer *fb,
 	return 0;
 }
 
+static bool apple_plane_is_scaled(const struct apple_dcp *target,
+				  const struct drm_crtc_state *crtc_state,
+				  bool underscan)
+{
+	const struct drm_display_mode *phys = dcp_crtc_phys_mode(crtc_state);
+
+	return target && dcp_scaling_supported(target) &&
+	       phys->hdisplay && phys->vdisplay &&
+	       (underscan ||
+		crtc_state->mode.hdisplay != phys->hdisplay ||
+		crtc_state->mode.vdisplay != phys->vdisplay);
+}
+
+static int apple_plane_map_scaled(const struct drm_plane_state *state,
+				  const struct drm_crtc_state *crtc_state,
+				  const struct dcp_scale_viewport *vp,
+				  struct dcp_rect *dst)
+{
+	return dcp_scale_map_dst_rect(vp, crtc_state->mode.hdisplay,
+				      crtc_state->mode.vdisplay,
+				      state->dst.x1, state->dst.y1,
+				      state->dst.x2, state->dst.y2, dst);
+}
+
+static int apple_plane_check_scaled(struct apple_dcp *target,
+				    struct drm_plane_state *new_plane_state,
+				    const struct drm_crtc_state *crtc_state,
+				    struct drm_atomic_commit *commit)
+{
+	struct apple_plane_state *apple_state = to_apple_plane_state(new_plane_state);
+	const struct drm_display_mode *phys = dcp_crtc_phys_mode(crtc_state);
+	struct dcp_scale_limits lim = dcp_scale_limits_for_mode(target, phys);
+	struct drm_rect src;
+	unsigned int scaling_mode =
+		dcp_commit_scaling_mode(target, new_plane_state->crtc, commit);
+	struct dcp_scale_viewport vp;
+	struct dcp_rect src_rect, phys_dst, full_dst;
+	u32 hborder, vborder;
+	int ret;
+
+	drm_rect_fp_to_int(&src, &new_plane_state->src);
+	if (src.x1 < 0 || src.y1 < 0 ||
+	    drm_rect_width(&src) <= 0 || drm_rect_height(&src) <= 0)
+		return -ERANGE;
+
+	src_rect = (struct dcp_rect){
+		.x = src.x1,
+		.y = src.y1,
+		.w = drm_rect_width(&src),
+		.h = drm_rect_height(&src),
+	};
+
+	ret = dcp_scale_compute_viewport(crtc_state->mode.hdisplay,
+					 crtc_state->mode.vdisplay,
+					 phys->hdisplay, phys->vdisplay,
+					 scaling_mode, &vp);
+	if (ret)
+		return ret;
+
+	ret = apple_plane_map_scaled(new_plane_state, crtc_state, &vp, &phys_dst);
+	if (ret)
+		return ret;
+
+	ret = dcp_scale_validate_hw_rect(&src_rect, &phys_dst,
+					 phys->hdisplay, phys->vdisplay, &lim);
+	if (ret)
+		return ret;
+
+	/* A plane that fits without underscan is then fitted inside the borders. */
+	if (apple_commit_underscan(target, new_plane_state->crtc, commit,
+				   &hborder, &vborder)) {
+		hborder = dcp_scale_underscan_border(phys->hdisplay, hborder);
+		hborder = dcp_scale_limit_border(crtc_state->mode.hdisplay, vp.w,
+						 phys->hdisplay, hborder);
+		vborder = dcp_scale_underscan_border(phys->vdisplay, vborder);
+		vborder = dcp_scale_limit_border(crtc_state->mode.vdisplay, vp.h,
+						 phys->vdisplay, vborder);
+		ret = dcp_scale_inset_viewport(&vp, phys->hdisplay, phys->vdisplay,
+					       hborder, vborder);
+		if (ret)
+			return ret;
+		full_dst = phys_dst;
+		ret = apple_plane_map_scaled(new_plane_state, crtc_state, &vp, &phys_dst);
+		if (ret)
+			return ret;
+		dcp_scale_keep_min_dst(&phys_dst, &src_rect, &full_dst,
+				       phys->hdisplay, phys->vdisplay);
+		ret = dcp_scale_validate_hw_rect(&src_rect, &phys_dst,
+						 phys->hdisplay, phys->vdisplay, &lim);
+		if (ret)
+			return ret;
+	}
+
+	apple_state->scaled_dst = phys_dst;
+	apple_state->has_scaled_dst = true;
+	return 0;
+}
+
 static int apple_plane_atomic_check(struct drm_plane *plane,
 				    struct drm_atomic_commit *commit)
 {
 	struct drm_plane_state *new_plane_state;
 	struct drm_crtc_state *crtc_state;
+	struct platform_device *pdev;
+	struct apple_dcp *target;
+	struct drm_framebuffer *fb;
 	struct drm_rect *dst, src;
 	struct apple_plane_layout layouts[DCP_SURF_MAX_PLANES];
 	u32 buf_size, src_w, src_h, dst_w, dst_h;
+	bool scaled;
 	int ret;
 
 	new_plane_state = drm_atomic_get_new_plane_state(commit, plane);
+	to_apple_plane_state(new_plane_state)->has_scaled_dst = false;
 
 	if (to_apple_plane(plane)->indicator) {
 		struct drm_plane_state *old = drm_atomic_get_old_plane_state(commit, plane);
@@ -430,26 +533,38 @@ static int apple_plane_atomic_check(struct drm_plane *plane,
 	if (IS_ERR(crtc_state))
 		return PTR_ERR(crtc_state);
 
-	{
-		struct platform_device *pdev = to_apple_crtc(new_plane_state->crtc)->dcp;
-		struct apple_dcp *target = pdev ? platform_get_drvdata(pdev) : NULL;
-		struct drm_framebuffer *fb = new_plane_state->fb;
+	pdev = to_apple_crtc(new_plane_state->crtc)->dcp;
+	target = pdev ? platform_get_drvdata(pdev) : NULL;
+	fb = new_plane_state->fb;
 
-		if (target && dcp_is_ext26(target) && fb && !iomfb_ext26_backing_fresh(target, fb))
-			return -EINVAL;
-		if (target && dcp_is_ext26(target) && fb &&
-		    (plane->type != DRM_PLANE_TYPE_PRIMARY || fb->format->format != DRM_FORMAT_XRGB8888 ||
-		     fb->modifier != DRM_FORMAT_MOD_LINEAR || fb->offsets[0] ||
-		     crtc_state->vrr_enabled || new_plane_state->rotation != DRM_MODE_ROTATE_0 ||
-		     new_plane_state->src_x || new_plane_state->src_y ||
-		     new_plane_state->src_w != ((u32)crtc_state->mode.hdisplay << 16) ||
-		     new_plane_state->src_h != ((u32)crtc_state->mode.vdisplay << 16) ||
-		     new_plane_state->crtc_x || new_plane_state->crtc_y ||
-		     new_plane_state->crtc_w != crtc_state->mode.hdisplay ||
-		     new_plane_state->crtc_h != crtc_state->mode.vdisplay ||
-		     fb->width != crtc_state->mode.hdisplay || fb->height != crtc_state->mode.vdisplay))
-			return -EINVAL;
+	if (target && dcp_is_ext26(target) && fb && !iomfb_ext26_backing_fresh(target, fb))
+		return -EINVAL;
+	if (target && dcp_is_ext26(target) && fb &&
+	    (plane->type != DRM_PLANE_TYPE_PRIMARY || fb->format->format != DRM_FORMAT_XRGB8888 ||
+	     fb->modifier != DRM_FORMAT_MOD_LINEAR || fb->offsets[0] ||
+	     crtc_state->vrr_enabled || new_plane_state->rotation != DRM_MODE_ROTATE_0 ||
+	     new_plane_state->src_x || new_plane_state->src_y ||
+	     new_plane_state->src_w != ((u32)crtc_state->mode.hdisplay << 16) ||
+	     new_plane_state->src_h != ((u32)crtc_state->mode.vdisplay << 16) ||
+	     new_plane_state->crtc_x || new_plane_state->crtc_y ||
+	     new_plane_state->crtc_w != crtc_state->mode.hdisplay ||
+	     new_plane_state->crtc_h != crtc_state->mode.vdisplay ||
+	     fb->width != crtc_state->mode.hdisplay || fb->height != crtc_state->mode.vdisplay))
+		return -EINVAL;
+
+	/* Indicator coordinates always refer to native scanout, including in a scaled mode. */
+	if (to_apple_plane(plane)->indicator && target) {
+		ret = dcp_indicator_check_plane(target, new_plane_state, crtc_state, false);
+		if (ret || !new_plane_state->visible)
+			return ret;
+		return apple_plane_get_fb_layout(new_plane_state->fb,
+					apple_plane_element_geometry(new_plane_state->crtc),
+					layouts, &buf_size);
 	}
+
+	scaled = apple_plane_is_scaled(target, crtc_state,
+				       apple_commit_underscan(target, new_plane_state->crtc,
+							      commit, NULL, NULL));
 
 	/*
 	 * DCP limits downscaling to 2x and upscaling to 4x. Attempting to
@@ -464,8 +579,8 @@ static int apple_plane_atomic_check(struct drm_plane *plane,
 	 * hardware will fill in zeroes (black).
 	 */
 	ret = drm_atomic_helper_check_plane_state(new_plane_state, crtc_state,
-						  FRAC_16_16(1, 4),
-						  FRAC_16_16(2, 1),
+						  scaled ? 1 : FRAC_16_16(1, 4),
+						  scaled ? INT_MAX : FRAC_16_16(2, 1),
 						  true, true);
 	if (ret < 0)
 		return ret;
@@ -478,6 +593,10 @@ static int apple_plane_atomic_check(struct drm_plane *plane,
 
 	if (!new_plane_state->visible)
 		return 0;
+
+	if (scaled)
+		return apple_plane_check_scaled(target, new_plane_state,
+						crtc_state, commit);
 
 	/*
 	 * DCP does not allow a surface to clip off the screen, and will crash
@@ -675,7 +794,9 @@ static void apple_plane_atomic_update(struct drm_plane *plane,
 		is_premultiplied = true;
 
 	new_state->src_rect = drm_to_dcp_rect_fp(&base->src);
-	new_state->dst_rect = drm_to_dcp_rect(&base->dst);
+	new_state->dst_rect = new_state->has_scaled_dst ?
+			      new_state->scaled_dst :
+			      drm_to_dcp_rect(&base->dst);
 
 	new_state->surf = (struct dcp_surface){
 		.is_premultiplied = is_premultiplied,
@@ -859,6 +980,8 @@ apple_plane_duplicate_state(struct drm_plane *plane)
 	apple_plane_state->surf = old_apple_plane_state->surf;
 	apple_plane_state->src_rect = old_apple_plane_state->src_rect;
 	apple_plane_state->dst_rect = old_apple_plane_state->dst_rect;
+	apple_plane_state->scaled_dst = old_apple_plane_state->scaled_dst;
+	apple_plane_state->has_scaled_dst = old_apple_plane_state->has_scaled_dst;
 	apple_plane_state->iova = old_apple_plane_state->iova;
 
 	return &apple_plane_state->base;
@@ -1261,7 +1384,7 @@ struct drm_plane *apple_plane_init_v26_6(struct drm_device *dev,
 					   possible_crtcs, &apple_plane_funcs,
 					   dcp_primary_formats_v26_6,
 					   ARRAY_SIZE(dcp_primary_formats_v26_6),
-					   format_modifiers_no_ix,
+					   format_modifiers,
 					   DRM_PLANE_TYPE_PRIMARY, NULL);
 	if (IS_ERR(plane))
 		return ERR_CAST(plane);

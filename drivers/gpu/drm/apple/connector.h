@@ -105,6 +105,23 @@ struct apple_connector {
 	 * the console's, is offered the notch-free modes (dcp-notch.h).
 	 */
 	u32 probe_max_y;
+
+	/* Committed DRM scaling mode; read locklessly during mode probing. */
+	u8 scaling_mode;
+
+	/* Committed "underscan" properties: off, or the borders per side. */
+	bool underscan;
+	u8 underscan_hborder;
+	u8 underscan_vborder;
+
+	/*
+	 * Content Protection (dcp-hdcp-drv.h): the property is attached, and
+	 * what the last commit asked for. Written by the commit tail, read by
+	 * the display processor that drives the connector.
+	 */
+	bool hdcp_attached;
+	bool hdcp_want;
+	u8 hdcp_type;
 };
 
 #define to_apple_connector(x) container_of(x, struct apple_connector, base)

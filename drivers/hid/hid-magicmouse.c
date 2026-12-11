@@ -26,6 +26,9 @@
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
 #include <linux/soc/apple/actuator.h>
+#if IS_BUILTIN(CONFIG_HID_MAGICMOUSE_KUNIT_TEST) && !defined(MODULE)
+#include <kunit/static_stub.h>
+#endif
 
 #include "hid-haptic.h"
 #include "hid-ids.h"
@@ -1025,9 +1028,22 @@ struct tp_mouse_report {
  *   32           30 * N  contact records, in the struct tp_finger layout
  *   32 + 30 * N  8       trailer, not decoded
  *
- * Only the position fields of a record are known to be meaningful; the
- * touch area fields are zero on some real contacts, and the controller has
- * no force sensor.
+ * The controller has no force sensor: the pressure field is always zero.
+ * The first word of a record holds the path ID and the touch state, as in
+ * the standard record (see magicmouse_mtp_state() below). Recorded on a J700
+ * in normal use, 6102 records of 29 contacts: every contact went through
+ * states 1, (2,) 3, 4..., (5, 6,) 7 and then 0 under one path ID; the touch
+ * and tool areas were nonzero in states 1 to 6 (touch major 19 to 244, 125
+ * and above while a finger rested on the pad) and zero in states 7 and 0,
+ * the "real contacts" with a zero touch area. The position moves as a finger
+ * lands and lifts, while its touch area is small: up to 12 mm in states 1 to
+ * 3, and 3.2 mm over the last three records of a finger that had stopped,
+ * still in state 4 with a touch major of 87, 74 and 23.
+ *
+ * Without apple,touch-states every record is reported as a touch, with its
+ * position only. With it, only records that make or keep touch are, with
+ * their touch and tool areas, so that user space can end a touch once the
+ * contact shrinks.
  */
 #define MAGICMOUSE_C1FE_REPORT_ID	0x75
 #define MAGICMOUSE_C1FE_HEADER_SIZE	32
@@ -1052,10 +1068,22 @@ static bool magicmouse_c1fe_report_valid(const u8 *data, int size)
 }
 
 static void report_c1fe_finger_data(struct input_dev *input, int slot,
-				    const struct input_mt_pos *pos)
+				    const struct input_mt_pos *pos,
+				    const struct tp_finger *sizes)
 {
 	input_mt_slot(input, slot);
 	input_mt_report_slot_state(input, MT_TOOL_FINGER, true);
+	if (sizes) {
+		/* Scaled as in report_finger_data(). */
+		input_report_abs(input, ABS_MT_TOUCH_MAJOR,
+				 magicmouse_mtp_scale_area(le16_to_int(sizes->touch_major)));
+		input_report_abs(input, ABS_MT_TOUCH_MINOR,
+				 magicmouse_mtp_scale_area(le16_to_int(sizes->touch_minor)));
+		input_report_abs(input, ABS_MT_WIDTH_MAJOR,
+				 magicmouse_mtp_scale_area(le16_to_int(sizes->tool_major)));
+		input_report_abs(input, ABS_MT_WIDTH_MINOR,
+				 magicmouse_mtp_scale_area(le16_to_int(sizes->tool_minor)));
+	}
 	input_report_abs(input, ABS_MT_POSITION_X, pos->x);
 	input_report_abs(input, ABS_MT_POSITION_Y, pos->y);
 }
@@ -1380,7 +1408,8 @@ static int magicmouse_raw_event_mtp(struct hid_device *hdev,
 	n = 0;
 	for (i = 0; i < num_fingers; i++) {
 		f = (struct tp_finger *)(data + hdr_sz + i * touch_sz);
-		if (!msc->mtp_c1fe &&
+		/* A C1FE pad without touch states reports every record. */
+		if ((!msc->mtp_c1fe || msc->mtp_palm.touch_states) &&
 		    !magicmouse_mtp_on_surface(msc->mtp_palm.touch_states, f))
 			continue;
 
@@ -1414,7 +1443,8 @@ static int magicmouse_raw_event_mtp(struct hid_device *hdev,
 				continue;
 		}
 		if (msc->mtp_c1fe) {
-			report_c1fe_finger_data(input, msc->tracking_ids[i], &msc->pos[i]);
+			report_c1fe_finger_data(input, msc->tracking_ids[i], &msc->pos[i],
+						msc->mtp_palm.touch_states ? f : NULL);
 		} else {
 			int tool = MT_TOOL_FINGER;
 			int touch_major = magicmouse_mtp_scale_area(le16_to_int(f->touch_major));
@@ -1844,10 +1874,17 @@ static int magicmouse_setup_input_mtp(struct input_dev *input,
 		mt_flags |= INPUT_MT_TOTAL_FORCE;
 
 	/*
-	 * The C1FE report carries positions and the button only; advertise
-	 * nothing that user space would take for a touch size or a pressure.
+	 * The C1FE report carries no force, and its touch and tool areas are
+	 * only reported with the touch states (see report_c1fe_finger_data());
+	 * advertise nothing else that user space would take for a touch size
+	 * or a pressure.
 	 */
-	if (!msc->mtp_c1fe) {
+	if (msc->mtp_c1fe && msc->mtp_palm.touch_states) {
+		input_set_abs_params(input, ABS_MT_TOUCH_MAJOR, 0, 2 * S16_MAX, 0, 0);
+		input_set_abs_params(input, ABS_MT_TOUCH_MINOR, 0, 2 * S16_MAX, 0, 0);
+		input_set_abs_params(input, ABS_MT_WIDTH_MAJOR, 0, 2 * S16_MAX, 0, 0);
+		input_set_abs_params(input, ABS_MT_WIDTH_MINOR, 0, 2 * S16_MAX, 0, 0);
+	} else if (!msc->mtp_c1fe) {
 		/*
 		 * A palm's tool area on the T6041 and J616s trackpads exceeds
 		 * 5000 once scaled, so allow the full range of the record's
@@ -1940,10 +1977,12 @@ static int magicmouse_setup_input_mtp(struct input_dev *input,
 		/* hid-input may have set these from the report descriptor. */
 		__clear_bit(ABS_MT_PRESSURE, input->absbit);
 		__clear_bit(ABS_PRESSURE, input->absbit);
-		__clear_bit(ABS_MT_TOUCH_MAJOR, input->absbit);
-		__clear_bit(ABS_MT_TOUCH_MINOR, input->absbit);
-		__clear_bit(ABS_MT_WIDTH_MAJOR, input->absbit);
-		__clear_bit(ABS_MT_WIDTH_MINOR, input->absbit);
+		if (!msc->mtp_palm.touch_states) {
+			__clear_bit(ABS_MT_TOUCH_MAJOR, input->absbit);
+			__clear_bit(ABS_MT_TOUCH_MINOR, input->absbit);
+			__clear_bit(ABS_MT_WIDTH_MAJOR, input->absbit);
+			__clear_bit(ABS_MT_WIDTH_MINOR, input->absbit);
+		}
 		__clear_bit(ABS_MT_ORIENTATION, input->absbit);
 		__clear_bit(ABS_TOOL_WIDTH, input->absbit);
 	}
@@ -3223,10 +3262,14 @@ static void magicmouse_parse_mtp_dt(struct hid_device *hdev,
 
 	/* The J700 trackpad sends a different report layout. */
 	msc->mtp_c1fe = of_device_is_compatible(np, "apple,j700-multitouch");
+	/*
+	 * The record's touch state and path ID (decoded on a J815 against
+	 * macOS) are a property of the trackpad's firmware; the J700 records
+	 * carry them too.
+	 */
+	msc->mtp_palm.touch_states = of_property_read_bool(np, "apple,touch-states");
 	if (msc->mtp_c1fe)
 		return;
-
-	msc->mtp_palm.touch_states = of_property_read_bool(np, "apple,touch-states");
 
 	has_tool_area = of_property_present(np, "apple,palm-tool-area");
 	has_classes = of_property_read_bool(np, "apple,palm-classes");
@@ -3271,6 +3314,18 @@ static void magicmouse_parse_mtp_dt(struct hid_device *hdev,
 	} else if (has_debounce) {
 		msc->mtp_palm.mode = MTP_PALM_DEBOUNCE;
 	}
+}
+
+static struct hid_report *magicmouse_register_report(struct hid_device *hdev,
+						     enum hid_report_type type,
+						     unsigned int id,
+						     unsigned int application)
+{
+#if IS_BUILTIN(CONFIG_HID_MAGICMOUSE_KUNIT_TEST) && !defined(MODULE)
+	KUNIT_STATIC_STUB_REDIRECT(magicmouse_register_report, hdev, type, id,
+				   application);
+#endif
+	return hid_register_report(hdev, type, id, application);
 }
 
 static int magicmouse_probe(struct hid_device *hdev,
@@ -3371,22 +3426,26 @@ static int magicmouse_probe(struct hid_device *hdev,
 
 	switch (id->product) {
 	case USB_DEVICE_ID_APPLE_MAGICMOUSE:
-		report = hid_register_report(hdev, HID_INPUT_REPORT, MOUSE_REPORT_ID, 0);
+		report = magicmouse_register_report(hdev, HID_INPUT_REPORT, MOUSE_REPORT_ID, 0);
 		break;
 	case USB_DEVICE_ID_APPLE_MAGICMOUSE2:
 	case USB_DEVICE_ID_APPLE_MAGICMOUSE2_USBC:
-		report = hid_register_report(hdev, HID_INPUT_REPORT, MOUSE2_REPORT_ID, 0);
+		report = magicmouse_register_report(hdev, HID_INPUT_REPORT, MOUSE2_REPORT_ID, 0);
 		break;
 	case USB_DEVICE_ID_APPLE_MAGICTRACKPAD2:
 	case USB_DEVICE_ID_APPLE_MAGICTRACKPAD2_USBC:
 		switch (id->vendor) {
 		case BT_VENDOR_ID_APPLE:
-			report = hid_register_report(hdev, HID_INPUT_REPORT,
-				TRACKPAD2_BT_REPORT_ID, 0);
+			report = magicmouse_register_report(hdev,
+							    HID_INPUT_REPORT,
+							    TRACKPAD2_BT_REPORT_ID,
+							    0);
 			break;
 		default:
-			report = hid_register_report(hdev, HID_INPUT_REPORT,
-				TRACKPAD2_USB_REPORT_ID, 0);
+			report = magicmouse_register_report(hdev,
+							    HID_INPUT_REPORT,
+							    TRACKPAD2_USB_REPORT_ID,
+							    0);
 		}
 		break;
 	default:
@@ -3403,23 +3462,28 @@ static int magicmouse_probe(struct hid_device *hdev,
 			if (msc->mtp_tp26)
 				report = hdev->report_enum[HID_INPUT_REPORT].report_id_hash[0];
 			else {
-				report = hid_register_report(hdev, HID_INPUT_REPORT,
-							     MTP_REPORT_ID, 0);
+				report = magicmouse_register_report(hdev, HID_INPUT_REPORT,
+								    MTP_REPORT_ID, 0);
 				if (report) {
 					report->size = 6;
-					report = hid_register_report(hdev, HID_INPUT_REPORT,
-								     MTP_V2_REPORT_ID, 0);
+					report = magicmouse_register_report(hdev, HID_INPUT_REPORT,
+									    MTP_V2_REPORT_ID, 0);
 				}
 			}
 			break;
 		case BUS_SPI:
-			report = hid_register_report(hdev, HID_INPUT_REPORT, SPI_REPORT_ID, 0);
+			report = magicmouse_register_report(hdev, HID_INPUT_REPORT,
+							    SPI_REPORT_ID, 0);
 			break;
 		default:  /* USB_DEVICE_ID_APPLE_MAGICTRACKPAD */
-			report = hid_register_report(hdev, HID_INPUT_REPORT,
-				TRACKPAD_REPORT_ID, 0);
-			report = hid_register_report(hdev, HID_INPUT_REPORT,
-				DOUBLE_REPORT_ID, 0);
+			report = magicmouse_register_report(hdev,
+							    HID_INPUT_REPORT,
+							    TRACKPAD_REPORT_ID,
+							    0);
+			report = magicmouse_register_report(hdev,
+							    HID_INPUT_REPORT,
+							    DOUBLE_REPORT_ID,
+							    0);
 		}
 	}
 
@@ -3438,7 +3502,13 @@ static int magicmouse_probe(struct hid_device *hdev,
 
 	/* SPI devices need to watch for reset events to re-send the MT enable */
 	if (id->bus == BUS_SPI) {
-		report = hid_register_report(hdev, HID_INPUT_REPORT, SPI_RESET_REPORT_ID, 0);
+		report = magicmouse_register_report(hdev, HID_INPUT_REPORT,
+						    SPI_RESET_REPORT_ID, 0);
+		if (!report) {
+			hid_err(hdev, "unable to register reset report\n");
+			ret = -ENOMEM;
+			goto err_stop_hw;
+		}
 		report->size = 2;
 	}
 
@@ -3454,6 +3524,7 @@ static int magicmouse_probe(struct hid_device *hdev,
 
 	return 0;
 err_stop_hw:
+	disable_delayed_work_sync(&msc->work);
 	if (is_usb_magicmouse2(id->vendor, id->product) ||
 	    is_usb_magictrackpad2(id->vendor, id->product))
 		timer_delete_sync(&msc->battery_timer);
@@ -3469,7 +3540,7 @@ static void magicmouse_remove(struct hid_device *hdev)
 	struct magicmouse_sc *msc = hid_get_drvdata(hdev);
 
 	if (msc) {
-		cancel_delayed_work_sync(&msc->work);
+		disable_delayed_work_sync(&msc->work);
 		if (is_usb_magicmouse2(hdev->vendor, hdev->product) ||
 		    is_usb_magictrackpad2(hdev->vendor, hdev->product))
 			timer_delete_sync(&msc->battery_timer);
@@ -3639,3 +3710,440 @@ module_hid_driver(magicmouse_driver);
 
 MODULE_DESCRIPTION("Apple \"Magic\" Wireless Mouse driver");
 MODULE_LICENSE("GPL");
+
+#if IS_BUILTIN(CONFIG_HID_MAGICMOUSE_KUNIT_TEST) && !defined(MODULE)
+/*
+ * KUnit lifecycle tests for hid-magicmouse probe rollback, remove teardown,
+ * and BUS_SPI reset report registration error handling.
+ */
+
+#include <kunit/device.h>
+#include <kunit/test.h>
+#include <linux/device/devres.h>
+
+struct magicmouse_lifecycle_state {
+	struct hid_device *hdev;
+	struct input_dev *input;
+	void *devres_grp;
+	bool dev_added;
+	bool probed;
+
+	int raw_request_ret;
+	unsigned int raw_request_calls;
+	unsigned int stop_calls;
+
+	bool open_in_stop;
+	bool open_called_in_stop;
+	int open_in_stop_ret;
+
+	bool spi_reset_in_stop;
+	bool spi_reset_called_in_stop;
+
+	unsigned int fail_report_id;
+	bool fail_report_armed;
+	bool arm_work_before_fail;
+	bool arm_spi_work_before_fail;
+	bool work_armed_before_fail;
+};
+
+static struct magicmouse_lifecycle_state *magicmouse_test_ctx;
+
+/* Minimal standard HID Mouse descriptor so hidinput_connect() registers input. */
+static const __u8 magicmouse_test_mouse_rdesc[] = {
+	0x05, 0x01,	/* Usage Page (Generic Desktop) */
+	0x09, 0x02,	/* Usage (Mouse) */
+	0xa1, 0x01,	/* Collection (Application) */
+	0x09, 0x01,	/*   Usage (Pointer) */
+	0xa1, 0x00,	/*   Collection (Physical) */
+	0x05, 0x09,	/*     Usage Page (Button) */
+	0x19, 0x01,	/*     Usage Minimum (1) */
+	0x29, 0x03,	/*     Usage Maximum (3) */
+	0x15, 0x00,	/*     Logical Minimum (0) */
+	0x25, 0x01,	/*     Logical Maximum (1) */
+	0x95, 0x03,	/*     Report Count (3) */
+	0x75, 0x01,	/*     Report Size (1) */
+	0x81, 0x02,	/*     Input (Data,Var,Abs) */
+	0x95, 0x01,	/*     Report Count (1) */
+	0x75, 0x05,	/*     Report Size (5) */
+	0x81, 0x01,	/*     Input (Const,Array,Abs) */
+	0x05, 0x01,	/*     Usage Page (Generic Desktop) */
+	0x09, 0x30,	/*     Usage (X) */
+	0x09, 0x31,	/*     Usage (Y) */
+	0x15, 0x81,	/*     Logical Minimum (-127) */
+	0x25, 0x7f,	/*     Logical Maximum (127) */
+	0x75, 0x08,	/*     Report Size (8) */
+	0x95, 0x02,	/*     Report Count (2) */
+	0x81, 0x06,	/*     Input (Data,Var,Rel) */
+	0xc0,		/*   End Collection */
+	0xc0,		/* End Collection */
+};
+
+static int magicmouse_test_ll_start(struct hid_device *hdev)
+{
+	return 0;
+}
+
+static void magicmouse_test_ll_stop(struct hid_device *hdev)
+{
+	struct magicmouse_lifecycle_state *st = magicmouse_test_ctx;
+
+	if (!st || hdev != st->hdev)
+		return;
+
+	st->stop_calls++;
+	if (st->open_in_stop && st->input) {
+		st->open_in_stop_ret = magicmouse_open(st->input);
+		if (!st->open_in_stop_ret)
+			magicmouse_close(st->input);
+		st->open_called_in_stop = true;
+	}
+	if (st->spi_reset_in_stop) {
+		u8 reset_pkt[2] = { SPI_RESET_REPORT_ID, 0x00 };
+
+		magicmouse_raw_event_spi(hdev, NULL, reset_pkt,
+					 sizeof(reset_pkt));
+		st->spi_reset_called_in_stop = true;
+	}
+}
+
+static int magicmouse_test_ll_open(struct hid_device *hdev)
+{
+	return 0;
+}
+
+static void magicmouse_test_ll_close(struct hid_device *hdev)
+{
+}
+
+static int magicmouse_test_ll_parse(struct hid_device *hdev)
+{
+	return hid_parse_report(hdev, magicmouse_test_mouse_rdesc,
+				sizeof(magicmouse_test_mouse_rdesc));
+}
+
+static int magicmouse_test_ll_raw_request(struct hid_device *hdev,
+					  unsigned char reportnum,
+					  __u8 *buf, size_t len,
+					  unsigned char rtype, int reqtype)
+{
+	struct magicmouse_lifecycle_state *st = magicmouse_test_ctx;
+
+	if (!st || hdev != st->hdev)
+		return -ENODEV;
+
+	st->raw_request_calls++;
+	return st->raw_request_ret;
+}
+
+static const struct hid_ll_driver magicmouse_test_ll_driver = {
+	.start = magicmouse_test_ll_start,
+	.stop = magicmouse_test_ll_stop,
+	.open = magicmouse_test_ll_open,
+	.close = magicmouse_test_ll_close,
+	.parse = magicmouse_test_ll_parse,
+	.raw_request = magicmouse_test_ll_raw_request,
+};
+
+static struct hid_report *
+magicmouse_test_register_report(struct hid_device *hdev,
+				enum hid_report_type type,
+				unsigned int id, unsigned int application)
+{
+	struct magicmouse_lifecycle_state *st = magicmouse_test_ctx;
+
+	if (st && hdev == st->hdev && st->fail_report_armed &&
+	    id == st->fail_report_id) {
+		struct magicmouse_sc *msc = hid_get_drvdata(hdev);
+
+		if (st->arm_work_before_fail && msc && msc->input) {
+			st->input = input_get_device(msc->input);
+			if (!magicmouse_open(st->input))
+				magicmouse_close(st->input);
+			st->work_armed_before_fail =
+				delayed_work_pending(&msc->work);
+		}
+		if (st->arm_spi_work_before_fail && msc) {
+			schedule_delayed_work(&msc->work,
+					      msecs_to_jiffies(500));
+			st->work_armed_before_fail =
+				delayed_work_pending(&msc->work);
+		}
+		return NULL;
+	}
+
+	return hid_register_report(hdev, type, id, application);
+}
+
+static int magicmouse_lifecycle_probe(struct magicmouse_lifecycle_state *st,
+				      const struct hid_device_id *id)
+{
+	int ret;
+
+	ret = magicmouse_probe(st->hdev, id);
+	st->probed = !ret;
+	return ret;
+}
+
+static void magicmouse_lifecycle_remove(struct magicmouse_lifecycle_state *st)
+{
+	magicmouse_remove(st->hdev);
+	st->probed = false;
+}
+
+static void magicmouse_lifecycle_cleanup(void *data)
+{
+	struct magicmouse_lifecycle_state *st = data;
+
+	if (st->probed)
+		magicmouse_lifecycle_remove(st);
+
+	magicmouse_test_ctx = NULL;
+	if (st->hdev) {
+		if (st->devres_grp) {
+			devres_release_group(&st->hdev->dev, st->devres_grp);
+			st->devres_grp = NULL;
+		}
+		if (st->input) {
+			input_put_device(st->input);
+			st->input = NULL;
+		}
+		if (st->dev_added) {
+			device_del(&st->hdev->dev);
+			st->dev_added = false;
+		}
+		hid_destroy_device(st->hdev);
+		st->hdev = NULL;
+	}
+}
+
+static struct magicmouse_lifecycle_state *
+magicmouse_lifecycle_setup(struct kunit *test, __u16 bus, __u32 vendor,
+			   __u32 product, enum hid_type type)
+{
+	struct magicmouse_lifecycle_state *st;
+	struct device *parent;
+	int ret;
+
+	st = kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, st);
+
+	parent = kunit_device_register(test, "magicmouse-kunit");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, parent);
+
+	st->hdev = hid_allocate_device();
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, st->hdev);
+
+	st->hdev->dev.parent = parent;
+	/* Keep off hid_bus_type so tests drive probe/remove directly. */
+	st->hdev->dev.bus = NULL;
+	dev_set_name(&st->hdev->dev, "magicmouse-kunit-%s", test->name);
+	st->hdev->ll_driver = &magicmouse_test_ll_driver;
+	st->hdev->driver = &magicmouse_driver;
+	st->hdev->bus = bus;
+	st->hdev->vendor = vendor;
+	st->hdev->product = product;
+	st->hdev->type = type;
+	strscpy(st->hdev->name, "Apple Magic Test", sizeof(st->hdev->name));
+
+	ret = hid_parse_report(st->hdev, magicmouse_test_mouse_rdesc,
+			       sizeof(magicmouse_test_mouse_rdesc));
+	if (ret) {
+		hid_destroy_device(st->hdev);
+		st->hdev = NULL;
+		KUNIT_FAIL_AND_ABORT(test, "hid_parse_report failed: %d", ret);
+	}
+	st->hdev->bpf_rdesc = st->hdev->dev_rdesc;
+	st->hdev->bpf_rsize = st->hdev->dev_rsize;
+
+	ret = device_add(&st->hdev->dev);
+	if (ret) {
+		hid_destroy_device(st->hdev);
+		st->hdev = NULL;
+		KUNIT_FAIL_AND_ABORT(test, "device_add failed: %d", ret);
+	}
+	st->dev_added = true;
+
+	st->devres_grp = devres_open_group(&st->hdev->dev, NULL, GFP_KERNEL);
+	if (!st->devres_grp) {
+		device_del(&st->hdev->dev);
+		st->dev_added = false;
+		hid_destroy_device(st->hdev);
+		st->hdev = NULL;
+		KUNIT_FAIL_AND_ABORT(test, "devres_open_group failed");
+	}
+
+	st->raw_request_ret = -EIO;
+	magicmouse_test_ctx = st;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  magicmouse_lifecycle_cleanup,
+						  st),
+			0);
+	return st;
+}
+
+static void test_remove_blocks_concurrent_open_work_rearm(struct kunit *test)
+{
+	struct magicmouse_lifecycle_state *st;
+	struct magicmouse_sc *msc;
+	const struct hid_device_id id = {
+		HID_BLUETOOTH_DEVICE(BT_VENDOR_ID_APPLE,
+				     USB_DEVICE_ID_APPLE_MAGICMOUSE2),
+	};
+	bool work_pending;
+
+	st = magicmouse_lifecycle_setup(test, BUS_BLUETOOTH,
+					BT_VENDOR_ID_APPLE,
+					USB_DEVICE_ID_APPLE_MAGICMOUSE2,
+					HID_TYPE_OTHER);
+
+	KUNIT_ASSERT_EQ(test, magicmouse_lifecycle_probe(st, &id), 0);
+	msc = hid_get_drvdata(st->hdev);
+	KUNIT_ASSERT_NOT_NULL(test, msc);
+	KUNIT_ASSERT_NOT_NULL(test, msc->input);
+
+	st->input = input_get_device(msc->input);
+
+	/* Arm &msc->work before remove via the real open path (-EIO retry). */
+	KUNIT_ASSERT_EQ(test, magicmouse_open(st->input), 0);
+	magicmouse_close(st->input);
+	KUNIT_ASSERT_TRUE(test, delayed_work_pending(&msc->work));
+
+	/*
+	 * Simulate userspace calling magicmouse_open() during remove between
+	 * work teardown and hid_hw_stop() completing.
+	 */
+	st->open_in_stop = true;
+	magicmouse_lifecycle_remove(st);
+
+	KUNIT_EXPECT_EQ(test, st->stop_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, st->open_called_in_stop);
+	KUNIT_EXPECT_EQ(test, st->open_in_stop_ret, 0);
+	KUNIT_EXPECT_GE(test, st->raw_request_calls, 2U);
+
+	work_pending = delayed_work_pending(&msc->work);
+	KUNIT_EXPECT_FALSE(test, work_pending);
+	if (!work_pending) {
+		KUNIT_EXPECT_FALSE(test,
+				   schedule_delayed_work(&msc->work,
+							 msecs_to_jiffies(500)));
+		KUNIT_EXPECT_FALSE(test, delayed_work_pending(&msc->work));
+	} else {
+		/* Avoid UAF after releasing devres during pre-fix TDD runs. */
+		cancel_delayed_work_sync(&msc->work);
+	}
+
+	/* Mirror hid_device_remove() freeing devres-managed msc right away. */
+	devres_release_group(&st->hdev->dev, st->devres_grp);
+	st->devres_grp = NULL;
+}
+
+static void test_probe_rollback_disables_armed_work(struct kunit *test)
+{
+	struct magicmouse_lifecycle_state *st;
+	struct magicmouse_sc *msc;
+	const struct hid_device_id id = {
+		HID_BLUETOOTH_DEVICE(BT_VENDOR_ID_APPLE,
+				     USB_DEVICE_ID_APPLE_MAGICMOUSE2),
+	};
+	bool work_pending;
+	int ret;
+
+	st = magicmouse_lifecycle_setup(test, BUS_BLUETOOTH,
+					BT_VENDOR_ID_APPLE,
+					USB_DEVICE_ID_APPLE_MAGICMOUSE2,
+					HID_TYPE_OTHER);
+
+	st->fail_report_id = MOUSE2_REPORT_ID;
+	st->fail_report_armed = true;
+	st->arm_work_before_fail = true;
+	st->open_in_stop = true;
+	kunit_activate_static_stub(test, magicmouse_register_report,
+				   magicmouse_test_register_report);
+
+	ret = magicmouse_lifecycle_probe(st, &id);
+	KUNIT_ASSERT_EQ(test, ret, -ENOMEM);
+	KUNIT_EXPECT_TRUE(test, st->work_armed_before_fail);
+	KUNIT_EXPECT_EQ(test, st->stop_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, st->open_called_in_stop);
+	KUNIT_EXPECT_EQ(test, st->open_in_stop_ret, 0);
+
+	msc = hid_get_drvdata(st->hdev);
+	KUNIT_ASSERT_NOT_NULL(test, msc);
+
+	work_pending = delayed_work_pending(&msc->work);
+	KUNIT_EXPECT_FALSE(test, work_pending);
+	if (!work_pending) {
+		KUNIT_EXPECT_FALSE(test,
+				   schedule_delayed_work(&msc->work,
+							 msecs_to_jiffies(500)));
+		KUNIT_EXPECT_FALSE(test, delayed_work_pending(&msc->work));
+	} else {
+		cancel_delayed_work_sync(&msc->work);
+	}
+
+	devres_release_group(&st->hdev->dev, st->devres_grp);
+	st->devres_grp = NULL;
+}
+
+static void test_probe_spi_reset_report_null_no_deref(struct kunit *test)
+{
+	struct magicmouse_lifecycle_state *st;
+	struct magicmouse_sc *msc;
+	const struct hid_device_id id = {
+		HID_SPI_DEVICE(SPI_VENDOR_ID_APPLE,
+			       SPI_DEVICE_ID_APPLE_MACBOOK_AIR_2020),
+	};
+	bool work_pending;
+	int ret;
+
+	st = magicmouse_lifecycle_setup(test, BUS_SPI, SPI_VENDOR_ID_APPLE,
+					SPI_DEVICE_ID_APPLE_MACBOOK_AIR_2020,
+					HID_TYPE_SPI_MOUSE);
+
+	st->fail_report_id = SPI_RESET_REPORT_ID;
+	st->fail_report_armed = true;
+	st->arm_spi_work_before_fail = true;
+	st->spi_reset_in_stop = true;
+	kunit_activate_static_stub(test, magicmouse_register_report,
+				   magicmouse_test_register_report);
+
+	ret = magicmouse_lifecycle_probe(st, &id);
+	KUNIT_ASSERT_EQ(test, ret, -ENOMEM);
+	KUNIT_EXPECT_TRUE(test, st->work_armed_before_fail);
+	KUNIT_EXPECT_EQ(test, st->stop_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, st->spi_reset_called_in_stop);
+
+	msc = hid_get_drvdata(st->hdev);
+	KUNIT_ASSERT_NOT_NULL(test, msc);
+	KUNIT_EXPECT_NULL(test, msc->haptics);
+
+	work_pending = delayed_work_pending(&msc->work);
+	KUNIT_EXPECT_FALSE(test, work_pending);
+	if (!work_pending) {
+		KUNIT_EXPECT_FALSE(test,
+				   schedule_delayed_work(&msc->work,
+							 msecs_to_jiffies(500)));
+		KUNIT_EXPECT_FALSE(test, delayed_work_pending(&msc->work));
+	} else {
+		cancel_delayed_work_sync(&msc->work);
+	}
+
+	devres_release_group(&st->hdev->dev, st->devres_grp);
+	st->devres_grp = NULL;
+}
+
+static struct kunit_case magicmouse_lifecycle_test_cases[] = {
+	KUNIT_CASE(test_remove_blocks_concurrent_open_work_rearm),
+	KUNIT_CASE(test_probe_rollback_disables_armed_work),
+	KUNIT_CASE(test_probe_spi_reset_report_null_no_deref),
+	{}
+};
+
+static struct kunit_suite magicmouse_lifecycle_test_suite = {
+	.name = "hid-magicmouse-lifecycle",
+	.test_cases = magicmouse_lifecycle_test_cases,
+};
+
+kunit_test_suite(magicmouse_lifecycle_test_suite);
+#endif

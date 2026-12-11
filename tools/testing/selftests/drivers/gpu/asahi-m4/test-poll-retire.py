@@ -1511,6 +1511,14 @@ mod event_drain_test {
     }
 
     #[derive(Default)]
+    struct Telemetry;
+    impl Telemetry {
+        fn invalidate(&mut self) {}
+        fn record(&mut self, _words: &[u32; RECORD_WORDS], _host_ns: u64, _max_age_ns: u64) {}
+        fn record_busy(&mut self, _words: &[u32; RECORD_WORDS]) {}
+    }
+
+    #[derive(Default)]
     struct Events {
         stage_events: u32,
         stats_events: u32,
@@ -1524,9 +1532,24 @@ mod event_drain_test {
         last_error: Option<ErrorEvent>,
         last_statistics: Option<[u32; RECORD_WORDS]>,
         recovery_statistics: u32,
+        telemetry: Telemetry,
+        stats_max_age_ns: u64,
+        stats_suspended: bool,
+        stats_powered: bool,
+        stats_discard: bool,
+        stats_cutoff: Option<u32>,
+        stats_quarantined: bool,
+        stats_seen_tags: u64,
+        stats_last_util_ticks: Option<u64>,
+        stats_util_delta_ticks: Option<u64>,
     }
 
     impl Events {
+        fn invalidate_statistics(&mut self) {
+            self.telemetry.invalidate();
+            self.stats_discard = true;
+            self.stats_cutoff = None;
+        }
         fn indices(ring: &Ring) -> Result<(u32, u32)> {
             let read = ring.state.r32(STATE_READ)?;
             let producer = ring.state.r32(STATE_WRITE)?;
@@ -1643,7 +1666,7 @@ mod event_drain_test {
     }
 
     #[test]
-    fn stats_drain_batches_state_read_and_reads_single_word_for_non_recovery() {
+    fn stats_drain_batches_state_read_and_copies_full_records() {
         let ring = Ring::new();
         let mut r0 = [0u32; RECORD_WORDS];
         r0[0] = 0x10;
@@ -1663,8 +1686,9 @@ mod event_drain_test {
         assert!(ev.last_statistics.is_some());
         assert_eq!(ring.read_idx(), 3);
         assert_eq!(ring.state.writes.get(), 1);
-        // 1 read each for r0, r1 + 1 (kind) + 18 (full words) for r2 = 21 reads (vs 54).
-        assert_eq!(ring.ring.reads.get(), 21);
+        // Full 18-word copy per record for telemetry decoding (3 * 18 = 54 reads)
+        // with one batched STATE_READ write.
+        assert_eq!(ring.ring.reads.get(), 3 * RECORD_WORDS as u32);
     }
 }
 

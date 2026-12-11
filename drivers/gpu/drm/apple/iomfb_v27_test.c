@@ -228,6 +228,10 @@ static void v27_idle_test_present_static(struct v27_idle_test *t)
 	struct dcp_surface surf = {
 		.width = 64,
 		.height = 64,
+		.format = DCP_FORMAT_BGRA,
+		.pix_size = 4,
+		.pel_w = 1,
+		.pel_h = 1,
 		.stride = 256,
 		.buf_size = 64 * 256,
 		.plane_cnt = 1,
@@ -496,6 +500,10 @@ static void v27_idle_skips_unshadowed_fbdev_test(struct kunit *test)
 	struct dcp_surface surf = {
 		.width = 64,
 		.height = 64,
+		.format = DCP_FORMAT_BGRA,
+		.pix_size = 4,
+		.pel_w = 1,
+		.pel_h = 1,
 		.stride = 256,
 		.buf_size = 64 * 256,
 		.plane_cnt = 1,
@@ -528,6 +536,88 @@ static void v27_idle_skips_unshadowed_fbdev_test(struct kunit *test)
 	flush_work(&t->ack_work);
 	KUNIT_EXPECT_FALSE(test, t->saw_negotiate);
 	KUNIT_EXPECT_PTR_EQ(test, dcp->v27_idle_obj, NULL);
+}
+
+static void v27_idle_skips_scaled_geometry_test(struct kunit *test)
+{
+	struct v27_idle_test *t = v27_idle_test_init(test, false);
+	struct apple_dcp *dcp = &t->dcp;
+	struct drm_crtc_state cs = {};
+	struct dcp_surface surf = {
+		.width = 64,
+		.height = 64,
+		.format = DCP_FORMAT_BGRA,
+		.pix_size = 4,
+		.pel_w = 1,
+		.pel_h = 1,
+		.stride = 256,
+		.buf_size = 64 * 256,
+		.plane_cnt = 1,
+		.plane_cnt2 = 1,
+		.has_planes = true,
+		.planes = { [0] = { .width = 64, .height = 64, .stride = 256, .size = 64 * 256 } },
+	};
+	struct dcp_rect native_rect = { .w = 2560, .h = 1664 };
+	struct dcp_rect notch_rect = { .w = 2560, .h = 1600 };
+	struct dcp_rect small_rect = { .w = 2048, .h = 1332 };
+	struct dcp_rect big_rect = { .w = 5120, .h = 3328 };
+	struct dcp_rect center_rect = { .x = 320, .y = 292, .w = 1920, .h = 1080 };
+
+	/* Native 1:1 full-panel and notch-free modes are eligible. */
+	cs.mode.hdisplay = 2560;
+	cs.mode.vdisplay = 1664;
+	cs.adjusted_mode = cs.mode;
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_idle_cache_geom_eligible(&cs, &native_rect,
+								   &native_rect));
+
+	cs.mode.vdisplay = 1600;
+	cs.adjusted_mode = cs.mode;
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_idle_cache_geom_eligible(&cs, &notch_rect,
+								   &notch_rect));
+
+	/* Upscaled (<1x), downscaled (>1x), and centered sub-panel virtual modes are skipped. */
+	cs.adjusted_mode.hdisplay = 2560;
+	cs.adjusted_mode.vdisplay = 1664;
+	cs.mode.hdisplay = 2048;
+	cs.mode.vdisplay = 1332;
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_idle_cache_geom_eligible(&cs, &small_rect,
+								    &native_rect));
+
+	cs.mode.hdisplay = 5120;
+	cs.mode.vdisplay = 3328;
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_idle_cache_geom_eligible(&cs, &big_rect,
+								    &native_rect));
+
+	cs.mode.hdisplay = 1920;
+	cs.mode.vdisplay = 1080;
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_idle_cache_geom_eligible(&cs, &center_rect,
+								    &center_rect));
+
+	/* Plane scaling inside a native mode is also skipped. */
+	cs.mode = cs.adjusted_mode;
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_idle_cache_geom_eligible(&cs, &small_rect,
+								    &native_rect));
+
+	/* Presenting a scaled frame clears the template without latching unavailable. */
+	v27_idle_test_present_static(t);
+	KUNIT_ASSERT_TRUE(test, dcp->v27_idle_template_valid);
+	cs.mode.hdisplay = 5120;
+	cs.mode.vdisplay = 3328;
+	iomfb_v27_idle_cache_on_present(dcp, &surf, &big_rect, &native_rect,
+					iomfb_v27_idle_cache_geom_eligible(&cs, &big_rect,
+									   &native_rect));
+	iomfb_v27_idle_cache_on_displayed(dcp);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_template_valid);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->v27_idle_unavailable));
+
+	/* Returning to native 1:1 re-arms idle caching cleanly. */
+	cs.mode = cs.adjusted_mode;
+	iomfb_v27_idle_cache_on_present(dcp, &surf, &native_rect, &native_rect,
+					iomfb_v27_idle_cache_geom_eligible(&cs, &native_rect,
+									   &native_rect));
+	iomfb_v27_idle_cache_on_displayed(dcp);
+	KUNIT_EXPECT_TRUE(test, dcp->v27_idle_template_valid);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->v27_idle_unavailable));
 }
 
 struct v27_dirtyfb_test {
@@ -565,6 +655,10 @@ static void v27_dirtyfb_crtc_flush(struct drm_crtc *crtc,
 	struct dcp_surface surf = {
 		.width = 64,
 		.height = 64,
+		.format = DCP_FORMAT_BGRA,
+		.pix_size = 4,
+		.pel_w = 1,
+		.pel_h = 1,
 		.stride = 256,
 		.buf_size = 64 * 256,
 		.plane_cnt = 1,
@@ -910,6 +1004,70 @@ static void v27_older_firmware_not_v27_test(struct kunit *test)
 }
 
 /*
+ * H17P 27.2 table = the common 27.2 table with the platform range A023-A044
+ * numbered three lower (A020-A022 of the common build have no H17P
+ * counterpart); every other ID is the common one. Checked entry by entry, so
+ * an edit to either table that breaks the rule fails here.
+ */
+static void v27_h17p_27_2_table_test(struct kunit *test)
+{
+	const struct dcp_method_entry *common = iomfb_v27_methods("27.2.0");
+	const struct dcp_method_entry *h17p =
+		iomfb_v27_variant_methods("27.2.0", DCP_V27_VARIANT_H17P);
+	unsigned int i, shifted = 0, num_missing;
+
+	KUNIT_ASSERT_NOT_NULL(test, common);
+	KUNIT_ASSERT_NOT_NULL(test, h17p);
+	KUNIT_EXPECT_PTR_NE(test, h17p, common);
+	for (i = 0; i < dcpep_num_methods; i++) {
+		char want[4];
+		unsigned int id;
+
+		memcpy(want, common[i].tag, 4);
+		if (want[0] == 'A' && want[1] == '0') {
+			id = (want[2] - '0') * 10 + (want[3] - '0');
+			KUNIT_EXPECT_FALSE(test, id >= 20 && id <= 22);
+			if (id >= 23 && id <= 44) {
+				id -= 3;
+				want[2] = '0' + id / 10;
+				want[3] = '0' + id % 10;
+				shifted++;
+			}
+		}
+		KUNIT_EXPECT_MEMEQ_MSG(test, h17p[i].tag, want, 4, "method %u", i);
+	}
+	KUNIT_EXPECT_EQ(test, shifted, 5U);
+
+	/* The five that move, by name. */
+	KUNIT_EXPECT_MEMEQ(test, h17p[dcpep_setup_video_limits].tag, "A024", 4);
+	KUNIT_EXPECT_MEMEQ(test, h17p[dcpep_pipe_cfg_031].tag, "A030", 4);
+	KUNIT_EXPECT_MEMEQ(test, h17p[dcpep_dfb_query].tag, "A032", 4);
+	KUNIT_EXPECT_MEMEQ(test, h17p[dcpep_get_dfb_info].tag, "A033", 4);
+	KUNIT_EXPECT_MEMEQ(test, h17p[dcpep_get_dfb_compression_info].tag, "A034", 4);
+
+	KUNIT_EXPECT_PTR_EQ(test, iomfb_v27_missing_method(h17p, &num_missing), NULL);
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_methods_renumbered(h17p));
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_sleep_methods_complete(h17p));
+	KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_property(h17p), 0x4fU);
+}
+
+/* Only 27.2 has an H17P table; the common variant is the compat lookup. */
+static void v27_variant_lookup_test(struct kunit *test)
+{
+	static const char *const builds[] = { "27.0.0", "27.2.0", "27.3.0", "28.0.0" };
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(builds); i++)
+		KUNIT_EXPECT_PTR_EQ(test,
+				    iomfb_v27_variant_methods(builds[i], DCP_V27_VARIANT_COMMON),
+				    iomfb_v27_methods(builds[i]));
+	KUNIT_EXPECT_NULL(test, iomfb_v27_variant_methods("27.0.0", DCP_V27_VARIANT_H17P));
+	KUNIT_EXPECT_NULL(test, iomfb_v27_variant_methods("27.3.0", DCP_V27_VARIANT_H17P));
+	KUNIT_EXPECT_NULL(test, iomfb_v27_variant_methods("28.0.0", DCP_V27_VARIANT_H17P));
+	KUNIT_EXPECT_NULL(test, iomfb_v27_variant_methods("27.2.0", DCP_V27_VARIANT_NONE));
+}
+
+/*
  * The opaque-X property id comes with the build's method table: 0x4f on
  * 27.3 (measured, linux#1878) and on 27.2 (measured on the K114s,
  * linux#4663), none on 27.0.
@@ -1025,39 +1183,45 @@ static bool v27_has_format(const u32 *fmts, u32 n, u32 format)
 }
 
 /*
- * The property is sent while its id is unverified for the build, but an
- * alpha-only primary offers XRGB only once it is verified: 27.2 is not yet.
+ * 27.2 is verified: an alpha-only primary (T8142, T6041) offers XRGB and
+ * XBGR again next to its alpha formats. 27.0 and an unknown build are not.
  */
-static void v27_opaque_x_unverified_test(struct kunit *test)
+static void v27_opaque_x_verified_test(struct kunit *test)
 {
 	struct apple_dcp *dcp = v27_opaque_x_dcp(test, "27.2.0",
 						 DCP_IOMFB_METHODS_DEFAULT);
 	const u32 *fmts;
 	u32 n;
 
-	KUNIT_EXPECT_FALSE(test, iomfb_v27_opaque_x_verified(iomfb_v27_methods("27.2.0")));
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_opaque_x_verified(iomfb_v27_methods("27.2.0")));
 	KUNIT_EXPECT_FALSE(test, iomfb_v27_opaque_x_verified(iomfb_v27_methods("27.0.0")));
 	KUNIT_EXPECT_FALSE(test, iomfb_v27_opaque_x_verified(NULL));
-	/* Sent, not offered. */
 	KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_id(dcp), 0x4fU);
-	KUNIT_EXPECT_FALSE(test, iomfb_v27_opaque_x_offers_xrgb(dcp));
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_opaque_x_offers_xrgb(dcp));
 
-	/* What apple_drv.c builds the T8142/T6041 primary with: alpha only. */
+	/* What apple_drv.c builds the T8142/T6041 primary with. */
 	fmts = apple_plane_primary_formats(true, true, dcp->xrgb_alpha_only,
 					   iomfb_v27_opaque_x_offers_xrgb(dcp),
 					   false, &n);
-	KUNIT_EXPECT_FALSE(test, v27_has_format(fmts, n, DRM_FORMAT_XRGB8888));
-	KUNIT_EXPECT_FALSE(test, v27_has_format(fmts, n, DRM_FORMAT_XBGR8888));
+	KUNIT_EXPECT_TRUE(test, v27_has_format(fmts, n, DRM_FORMAT_XRGB8888));
+	KUNIT_EXPECT_TRUE(test, v27_has_format(fmts, n, DRM_FORMAT_XBGR8888));
 	KUNIT_EXPECT_TRUE(test, v27_has_format(fmts, n, DRM_FORMAT_ARGB8888));
 
-	/* The T6050 primary keeps XRGB, as before this change. */
+	/* The T6050 primary keeps XRGB, as before. */
 	dcp->xrgb_alpha_only = false;
 	fmts = apple_plane_primary_formats(true, true, dcp->xrgb_alpha_only,
 					   iomfb_v27_opaque_x_offers_xrgb(dcp),
 					   false, &n);
 	KUNIT_EXPECT_TRUE(test, v27_has_format(fmts, n, DRM_FORMAT_XRGB8888));
 	KUNIT_EXPECT_TRUE(test, v27_has_format(fmts, n, DRM_FORMAT_XBGR8888));
-	KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_id(dcp), 0x4fU);
+
+	/* Without a known id (27.0) the alpha-only primary stays alpha only. */
+	dcp = v27_opaque_x_dcp(test, "27.0.0", DCP_IOMFB_METHODS_DEFAULT);
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_opaque_x_offers_xrgb(dcp));
+	fmts = apple_plane_primary_formats(true, true, true,
+					   iomfb_v27_opaque_x_offers_xrgb(dcp),
+					   false, &n);
+	KUNIT_EXPECT_FALSE(test, v27_has_format(fmts, n, DRM_FORMAT_XRGB8888));
 }
 
 /*
@@ -1157,7 +1321,7 @@ static void v27_ox_wire_present(struct v27_ox_wire *w)
 	struct apple_dcp *dcp = &w->dcp;
 
 	mutex_lock(&dcp->iomfb.lock);
-	iomfb_present_complete_h17p(dcp);
+	iomfb_present_complete_h17p(dcp, true);
 	iomfb_enqueue_opaque_x(dcp);
 	mutex_unlock(&dcp->iomfb.lock);
 	schedule_work(&dcp->iomfb.work);
@@ -1468,6 +1632,58 @@ static void v27_hdmi_pq_from_sdr_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp_hdmi_pq_from_sdr(dcp, true));
 }
 
+/*
+ * VRR_ENABLED alone sets the mode of a 27.x external output again: not with
+ * a mode set of its own, without a display, or on a panel or older firmware.
+ */
+static void v27_vrr_reselect_test(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct apple_connector *con = kunit_kzalloc(test, sizeof(*con), GFP_KERNEL);
+	struct drm_crtc_state *old = kunit_kzalloc(test, sizeof(*old), GFP_KERNEL);
+	struct drm_crtc_state *new = kunit_kzalloc(test, sizeof(*new), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, con);
+	KUNIT_ASSERT_NOT_NULL(test, old);
+	KUNIT_ASSERT_NOT_NULL(test, new);
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_HDMIA;
+	dcp->connector = con;
+	con->connected = true;
+	dcp->mode_state.valid = true;
+	old->active = true;
+	new->active = true;
+
+	KUNIT_EXPECT_FALSE(test, dcp_vrr_reselect_due(dcp, old, new));
+	/* Fullscreen: on, and off again. */
+	new->vrr_enabled = true;
+	KUNIT_EXPECT_TRUE(test, dcp_vrr_reselect_due(dcp, old, new));
+	KUNIT_EXPECT_TRUE(test, dcp_vrr_reselect_due(dcp, new, old));
+	KUNIT_EXPECT_FALSE(test, dcp_vrr_reselect_due(dcp, NULL, new));
+
+	new->mode_changed = true;
+	KUNIT_EXPECT_FALSE(test, dcp_vrr_reselect_due(dcp, old, new));
+	new->mode_changed = false;
+	new->active = false;
+	KUNIT_EXPECT_FALSE(test, dcp_vrr_reselect_due(dcp, old, new));
+	new->active = true;
+	con->connected = false;
+	KUNIT_EXPECT_FALSE(test, dcp_vrr_reselect_due(dcp, old, new));
+	con->connected = true;
+	dcp->mode_state.valid = false;
+	KUNIT_EXPECT_FALSE(test, dcp_vrr_reselect_due(dcp, old, new));
+	dcp->mode_state.valid = true;
+
+	dcp->main_display = true;
+	KUNIT_EXPECT_FALSE(test, dcp_vrr_reselect_due(dcp, old, new));
+	dcp->main_display = false;
+	dcp->fw_compat = DCP_FIRMWARE_V_26_6_DESKTOP;
+	KUNIT_EXPECT_FALSE(test, dcp_vrr_reselect_due(dcp, old, new));
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	KUNIT_EXPECT_TRUE(test, dcp_vrr_reselect_due(dcp, old, new));
+}
+
 static void v27_external_backlight_apply_test(struct kunit *test)
 {
 	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
@@ -1564,10 +1780,12 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_unusable_table_refuses_test),
 	KUNIT_CASE(v27_older_firmware_not_v27_test),
 	KUNIT_CASE(v27_opaque_x_property_test),
+	KUNIT_CASE(v27_h17p_27_2_table_test),
+	KUNIT_CASE(v27_variant_lookup_test),
 	KUNIT_CASE(v27_opaque_x_id_gate_test),
 	KUNIT_CASE(v27_opaque_x_refusal_not_fatal_test),
 	KUNIT_CASE(v27_opaque_x_primary_formats_test),
-	KUNIT_CASE(v27_opaque_x_unverified_test),
+	KUNIT_CASE(v27_opaque_x_verified_test),
 	KUNIT_CASE(v27_opaque_x_queue_path_test),
 	KUNIT_CASE(v27_opaque_x_queue_send_failure_test),
 	KUNIT_CASE(v27_rt_bw_short_reply_test),
@@ -1579,8 +1797,10 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_idle_unwind_preserves_outer_callback_and_pin_test),
 	KUNIT_CASE(v27_idle_profile_default_off_test),
 	KUNIT_CASE(v27_idle_skips_unshadowed_fbdev_test),
+	KUNIT_CASE(v27_idle_skips_scaled_geometry_test),
 	KUNIT_CASE(v27_idle_dirtyfb_commits_on_replay_capable_fb_test),
 	KUNIT_CASE(v27_hdmi_pq_from_sdr_test),
+	KUNIT_CASE(v27_vrr_reselect_test),
 	KUNIT_CASE(v27_external_backlight_apply_test),
 	KUNIT_CASE(v27_external_backlight_update_test),
 	{}

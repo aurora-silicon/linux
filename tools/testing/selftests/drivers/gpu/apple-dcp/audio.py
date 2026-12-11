@@ -309,7 +309,9 @@ def held_close(root):
     P2 a successor announced before the slot is taken leaves the Close to be sent
     P3 no second Close goes to an instance whose Close was sent
     P4 that instance ends torn down and unpinned, the successor stays live
-    P5 an unplug wakes the start work's Close of a replaced instance
+    P5 an unplug wakes the disconnect's Close
+    P6 the start work sends a replaced instance's Close without waiting for
+       its reply, also one never answered
     """
     base = root / 'drivers/gpu/drm/apple'
     av = (base / 'av.c').read_text()
@@ -379,8 +381,8 @@ struct apple_epic_service {
     struct apple_dcp_afkep *ep; const struct apple_epic_service_ops *ops;
     bool lock, enabled, torndown; unsigned int users; u32 channel;
     unsigned long cmd_map[1]; struct epic_cmd_info cmds[MAX_PENDING_CMDS];
-    /* What the synthetic transport saw: Closes on the wire, refused, woken early, timed out */
-    unsigned int sent, refused, aborts, timeouts;
+    /* What the synthetic transport saw: Closes on the wire, refused, woken early, timed out, not waited for */
+    unsigned int sent, refused, aborts, timeouts, unwaited;
 };
 struct apple_dcp_afkep { struct apple_dcp *dcp; u32 endpoint; unsigned int num_channels; struct apple_epic_service services[3]; };
 struct audiosrv_data {
@@ -454,6 +456,44 @@ static int afk_service_call(struct apple_epic_service *s, u16 group, u32 command
     afk_service_put(service);
     return ret;
 }
+/*
+ * The same Close, sent by afk_service_call_nowait(): once it is on the wire the
+ * slot is left to its reply (free_on_ack), and nobody waits for it. The hook
+ * that runs while a waited Close waits runs here with the reply outstanding.
+ */
+static int afk_service_call_nowait(struct apple_epic_service *s, u16 group, u32 command,
+                                   const void *data, size_t len, size_t pad, size_t out_pad)
+{
+    struct apple_epic_service *service;
+    unsigned long flags;
+    unsigned int idx;
+
+    (void)data; (void)len; (void)pad; (void)out_pad;
+    assert(!group && command == 5);
+    service = afk_service_get(s);
+    if (!service) {
+        s->refused++;
+        return -ENODEV;
+    }
+    run(&before_slot);
+    spin_lock_irqsave(&service->lock, flags);
+    if (service->torndown || !service->enabled) {
+        spin_unlock_irqrestore(&service->lock, flags);
+        service->refused++;
+        afk_service_put(service);
+        return -ENODEV;
+    }
+    for (idx = 0; test_bit(idx, service->cmd_map); idx++)
+        assert(idx + 1 < MAX_PENDING_CMDS);
+    service->cmd_map[0] |= 1UL << idx;
+    service->cmds[idx] = (struct epic_cmd_info){.free_on_ack = true};
+    spin_unlock_irqrestore(&service->lock, flags);
+    service->sent++;
+    service->unwaited++;
+    run(&waiting);
+    afk_service_put(service);
+    return 0;
+}
 ''' + owner + r'''
 static const struct apple_epic_service_ops audio_ops = {
     .name = "DCPAVAudioInterface", .reusable = true, .singleton = true,
@@ -478,7 +518,7 @@ static struct apple_dcp dcp = {.dev = &dev, .audiosrv = &asrv};
 static struct apple_dcp_afkep ep = {.dcp = &dcp, .endpoint = 0x29, .num_channels = 3};
 static struct apple_epic_service *const S = &ep.services[0], *const N = &ep.services[1], *const N2 = &ep.services[2];
 static const char *scenario;
-static unsigned checks[6], fails[6];
+static unsigned checks[7], fails[7];
 #define expect(p, c) do { checks[p]++; if (!(c)) { fails[p]++; printf("not ok P%d %s: %s\n", p, scenario, #c); } } while (0)
 /* An announcement on a free slot (afk_service_reinit(); the classic service has no prepare) */
 static void announce(struct apple_epic_service *s, u32 channel)
@@ -553,26 +593,27 @@ int main(void)
     settle();
     expect(4, N->torndown && !N->users && asrv.srv == N2);
 
-    /* The start work's Close of S, replaced while open: a later successor before its slot, and while it waits. */
+    /* The start work's Close of S, replaced while open: a later successor before its slot, and once it is sent. */
     setup("replaced-close-before-slot");
     announce(N, 7);
     before_slot = announce_n2;
     start_work();
     expect(2, S->sent == 1 && !S->refused);
+    expect(6, S->unwaited == 1);
     settle();
     setup("replaced-close-in-flight");
     announce(N, 7);
     reply = -ETIMEDOUT; waiting = announce_n2;
     start_work();
-    expect(1, S->aborts == 1 && !S->timeouts);
+    expect(6, S->unwaited == 1 && !S->aborts && !S->timeouts);
     settle();
 
-    /* The display is unplugged while the start work's Close of S waits, never answered. */
+    /* The display is unplugged while the start work's Close of S is unanswered: nothing waits on it. */
     setup("replaced-close-unplug");
     announce(N, 7);
     reply = -ETIMEDOUT; waiting = unplug;
     start_work();
-    expect(5, S->aborts == 1 && !S->timeouts);
+    expect(6, S->unwaited == 1 && !S->aborts && !S->timeouts);
     settle();
 
     /* The disconnect's Close is answered between the successor's held() check and its init. */
@@ -596,7 +637,7 @@ int main(void)
     expect(5, asrv.srv == S && !asrv.is_open && !asrv.closing_srv && S->users == 1 && !S->torndown);
 
     unsigned failed = 0;
-    for (int p = 1; p <= 5; p++) {
+    for (int p = 1; p <= 6; p++) {
         printf("P%d: %u checks, %u failed\n", p, checks[p], fails[p]);
         failed += fails[p];
     }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /*
- * Included by pmgr-pwrstate.c: power transitions and apple,no-auto-pm.
+ * Included by pmgr-pwrstate.c: power transitions, apple,no-auto-pm and the
+ * read-only boot CLKGATE census.
  * The emulated register can delay or withhold the parent and actual ACKs.
  */
 #include <linux/ktime.h>
@@ -26,14 +27,25 @@ struct pmgr_ps_test_reg {
 	unsigned int reset_writes;	/* writes with the PS reset bit */
 	unsigned int flag_writes;	/* writes that would clear a WAS_*GATED flag */
 	bool auto_gated;	/* actual stays lowered while AUTO_ENABLE is set */
+	unsigned int nreads;	/* every read */
 	unsigned int nwrites;	/* every write; the first of them are in @writes */
 	u32 writes[8];
 };
+
+/*
+ * An ACK that comes too late for APPLE_PMGR_PS_SET_TIMEOUT but in time for
+ * APPLE_PMGR_PS_PARENT_TIMEOUT. The final state poll is ktime-based, so keep
+ * it midway: a vCPU stall near the deadline under emulated CI must not
+ * let the timeout path's last read see the ACK.
+ */
+#define PMGR_PS_TEST_LATE_US \
+	((APPLE_PMGR_PS_SET_TIMEOUT + APPLE_PMGR_PS_PARENT_TIMEOUT) / 2)
 
 static int pmgr_ps_test_read(void *ctx, unsigned int reg, unsigned int *val)
 {
 	struct pmgr_ps_test_reg *r = ctx;
 
+	r->nreads++;
 	if (FIELD_GET(APPLE_PMGR_PS_TARGET, r->val) != APPLE_PMGR_PS_ACTIVE)
 		goto out;
 	if (r->auto_gated && (r->val & APPLE_PMGR_AUTO_ENABLE))
@@ -254,7 +266,7 @@ static void pmgr_ps_power_on_other_domain_test(struct kunit *test)
 
 	ps = pmgr_ps_test_domain(test, APPLE_PMGR_PS_CLKGATE, true, &r);
 	ps->system_sleep = true;
-	r->parent_delay_us = APPLE_PMGR_PS_SET_TIMEOUT + 1000;
+	r->parent_delay_us = PMGR_PS_TEST_LATE_US;
 	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_on(&ps->genpd), -ETIMEDOUT);
 	KUNIT_EXPECT_GT(test, r->parent_delay_us, 0U);
 }
@@ -268,7 +280,7 @@ static void pmgr_ps_power_on_actual_delayed_test(struct kunit *test)
 	ps = pmgr_ps_test_domain(test, APPLE_PMGR_PS_CLKGATE, true, &r);
 	ps->wait_parent = true;
 	ps->system_sleep = true;
-	r->active_delay_us = APPLE_PMGR_PS_SET_TIMEOUT + 1000;
+	r->active_delay_us = PMGR_PS_TEST_LATE_US;
 	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_on(&ps->genpd), -ETIMEDOUT);
 	KUNIT_EXPECT_GT(test, r->active_delay_us, 0U);
 }
@@ -1700,6 +1712,47 @@ static void pmgr_ps_power_off_auto_two_step_test(struct kunit *test)
 }
 
 /*
+ * Hibernation restore: a domain the image has on but the loading boot left gated is
+ * brought up; one the image has off is not touched. A plain resume_noirq outside a
+ * firmware sleep leaves both alone.
+ */
+static void pmgr_ps_restore_noirq_test(struct kunit *test)
+{
+	struct pmgr_ps_test_reg *r;
+	struct apple_pmgr_ps *ps;
+
+	ps = pmgr_ps_test_named_domain(test, "apple-pmgr-ps-restore-on",
+				       APPLE_PMGR_PS_PWRGATE, false, &r);
+	spin_lock_init(&ps->genpd.slock);
+	dev_set_drvdata(ps->dev, ps);
+	ps->genpd.status = GENPD_STATE_ON;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_resume_noirq(ps->dev), 0);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_restore_noirq(ps->dev), 0);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_TARGET, r->val), APPLE_PMGR_PS_ACTIVE);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_ACTUAL, r->val), APPLE_PMGR_PS_ACTIVE);
+	KUNIT_EXPECT_TRUE(test, r->val & APPLE_PMGR_AUTO_ENABLE);
+
+	ps = pmgr_ps_test_named_domain(test, "apple-pmgr-ps-restore-off",
+				       APPLE_PMGR_PS_ACTIVE, false, &r);
+	spin_lock_init(&ps->genpd.slock);
+	dev_set_drvdata(ps->dev, ps);
+	ps->genpd.status = GENPD_STATE_OFF;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_restore_noirq(ps->dev), 0);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_TARGET, r->val), APPLE_PMGR_PS_ACTIVE);
+
+	ps = pmgr_ps_test_named_domain(test, "apple-pmgr-ps-restore-fw",
+				       APPLE_PMGR_PS_PWRGATE, false, &r);
+	spin_lock_init(&ps->genpd.slock);
+	dev_set_drvdata(ps->dev, ps);
+	ps->genpd.status = GENPD_STATE_ON;
+	ps->firmware_owned = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_restore_noirq(ps->dev), 0);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
+}
+
+/*
  * A failed power-on must never write APPLE_PMGR_AUTO_ENABLE, including when
  * system_sleep retains the ACTIVE target or when wait_parent fails on a
  * strict_state domain; a subsequent successful power-on still enables auto-PM.
@@ -1754,6 +1807,241 @@ static void pmgr_ps_power_on_fail_no_auto_enable_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, !!(r->val & APPLE_PMGR_AUTO_ENABLE));
 }
 
+/* A domain as probe sees it: one read of its state word, which the census keeps. */
+static struct apple_pmgr_ps *pmgr_ps_test_census_domain(struct kunit *test, const char *name,
+							u32 reg, struct pmgr_ps_test_reg **r)
+{
+	struct apple_pmgr_ps *ps = pmgr_ps_test_named_domain(test, name, 0, false, r);
+
+	ps->genpd.name = name;
+	(*r)->val = reg;
+	KUNIT_ASSERT_GE(test, apple_pmgr_ps_is_active(ps), 0);
+	KUNIT_ASSERT_EQ(test, (*r)->nreads, 1U);
+	KUNIT_ASSERT_EQ(test, ps->census_reg, reg);
+	KUNIT_ASSERT_EQ(test, ps->census_ret, 0);
+	return ps;
+}
+
+#define PMGR_PS_TEST_LEVELS(t, a) \
+	(FIELD_PREP(APPLE_PMGR_PS_TARGET, t) | FIELD_PREP(APPLE_PMGR_PS_ACTUAL, a))
+#define PMGR_PS_TEST_CLKGATE \
+	PMGR_PS_TEST_LEVELS(APPLE_PMGR_PS_CLKGATE, APPLE_PMGR_PS_CLKGATE)
+
+/* Only a clean, unclaimed, single-parent boot CLKGATE word is a census candidate. */
+static void pmgr_ps_census_classify_test(struct kunit *test)
+{
+	static const char *const vetoed[] = {
+		"dwi", "pmgr_soc_ocla", "pms_fpwm0", "pms_fpwm1", "pms_fpwm2", "pms_fpwm3",
+		"pms_fpwm4",
+	};
+	const struct {
+		u32 reg;
+		enum apple_pmgr_census want;
+	} words[] = {
+		{ PMGR_PS_TEST_CLKGATE, APPLE_PMGR_CENSUS_CANDIDATE },
+		{ PMGR_PS_TEST_LEVELS(0, 0), APPLE_PMGR_CENSUS_NOT_CLKGATE },
+		{ APPLE_PMGR_PS_ALL_ON, APPLE_PMGR_CENSUS_NOT_CLKGATE },
+		/* The J413 set4 word after the held patch raised it at attach: 0xa4f */
+		{ 0xa4f, APPLE_PMGR_CENSUS_IN_FLIGHT },
+		{ PMGR_PS_TEST_LEVELS(APPLE_PMGR_PS_CLKGATE, 0), APPLE_PMGR_CENSUS_IN_FLIGHT },
+		{ PMGR_PS_TEST_CLKGATE | APPLE_PMGR_BUSY, APPLE_PMGR_CENSUS_IN_FLIGHT },
+		{ PMGR_PS_TEST_CLKGATE | APPLE_PMGR_RESET, APPLE_PMGR_CENSUS_IN_FLIGHT },
+		{ PMGR_PS_TEST_CLKGATE | APPLE_PMGR_PS_RESET, APPLE_PMGR_CENSUS_IN_FLIGHT },
+		{ PMGR_PS_TEST_CLKGATE | APPLE_PMGR_DEV_DISABLE, APPLE_PMGR_CENSUS_IN_FLIGHT },
+		{ PMGR_PS_TEST_CLKGATE | APPLE_PMGR_AUTO_ENABLE, APPLE_PMGR_CENSUS_IN_FLIGHT },
+		{ PMGR_PS_TEST_CLKGATE | FIELD_PREP(APPLE_PMGR_PS_MIN, 4),
+		  APPLE_PMGR_CENSUS_IN_FLIGHT },
+		/* History bits alone are not a transition. */
+		{ PMGR_PS_TEST_CLKGATE | APPLE_PMGR_FLAGS, APPLE_PMGR_CENSUS_CANDIDATE },
+	};
+	static const struct {
+		size_t offset;
+		enum apple_pmgr_census want;
+	} flags[] = {
+		{ offsetof(struct apple_pmgr_ps, firmware_owned), APPLE_PMGR_CENSUS_FIRMWARE },
+		{ offsetof(struct apple_pmgr_ps, consumer_switched), APPLE_PMGR_CENSUS_FIRMWARE },
+		{ offsetof(struct apple_pmgr_ps, inherited_on), APPLE_PMGR_CENSUS_FIRMWARE },
+		{ offsetof(struct apple_pmgr_ps, strict_state), APPLE_PMGR_CENSUS_STRICT },
+		{ offsetof(struct apple_pmgr_ps, externally_clocked), APPLE_PMGR_CENSUS_STRICT },
+		{ offsetof(struct apple_pmgr_ps, wait_parent), APPLE_PMGR_CENSUS_STRICT },
+		{ offsetof(struct apple_pmgr_ps, auto_managed), APPLE_PMGR_CENSUS_AUTO_PM },
+		{ offsetof(struct apple_pmgr_ps, no_auto_pm), APPLE_PMGR_CENSUS_AUTO_PM },
+		{ offsetof(struct apple_pmgr_ps, auto_pm_opt_in), APPLE_PMGR_CENSUS_AUTO_PM },
+		{ offsetof(struct apple_pmgr_ps, no_auto_enable), APPLE_PMGR_CENSUS_AUTO_PM },
+		{ offsetof(struct apple_pmgr_ps, sleep_retained), APPLE_PMGR_CENSUS_POLICY },
+		{ offsetof(struct apple_pmgr_ps, sleep_driver_owned), APPLE_PMGR_CENSUS_POLICY },
+		{ offsetof(struct apple_pmgr_ps, sleep_wakeup_path), APPLE_PMGR_CENSUS_POLICY },
+		{ offsetof(struct apple_pmgr_ps, force_disable), APPLE_PMGR_CENSUS_POLICY },
+		{ offsetof(struct apple_pmgr_ps, force_reset), APPLE_PMGR_CENSUS_POLICY },
+		{ offsetof(struct apple_pmgr_ps, macos_lower), APPLE_PMGR_CENSUS_POLICY },
+	};
+	struct apple_pmgr_ps *ps, *base;
+	struct pmgr_ps_test_reg *r;
+	unsigned int i;
+
+	ps = pmgr_ps_test_census_domain(test, "test", PMGR_PS_TEST_CLKGATE, &r);
+	base = kunit_kmalloc(test, sizeof(*base), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, base);
+	*base = *ps;
+	for (i = 0; i < ARRAY_SIZE(words); i++) {
+		ps->census_reg = words[i].reg;
+		KUNIT_EXPECT_EQ_MSG(test, apple_pmgr_ps_census_classify(ps, false, -ENOENT, 0),
+				    words[i].want, "word %#x", words[i].reg);
+	}
+
+	for (i = 0; i < ARRAY_SIZE(flags); i++) {
+		*ps = *base;
+		*(bool *)((u8 *)ps + flags[i].offset) = true;
+		KUNIT_EXPECT_EQ_MSG(test, apple_pmgr_ps_census_classify(ps, false, -ENOENT, 0),
+				    flags[i].want, "flag %u", i);
+	}
+
+	*ps = *base;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_census_classify(ps, true, -ENOENT, 0),
+			APPLE_PMGR_CENSUS_ALWAYS_ON);
+	ps->genpd.flags |= GENPD_FLAG_ALWAYS_ON;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_census_classify(ps, false, -ENOENT, 0),
+			APPLE_PMGR_CENSUS_ALWAYS_ON);
+	*ps = *base;
+	ps->min_state = APPLE_PMGR_PS_CLKGATE;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_census_classify(ps, false, -ENOENT, 0),
+			APPLE_PMGR_CENSUS_POLICY);
+
+	/* Exact runtime labels only */
+	*ps = *base;
+	for (i = 0; i < ARRAY_SIZE(vetoed); i++) {
+		ps->genpd.name = vetoed[i];
+		KUNIT_EXPECT_EQ_MSG(test, apple_pmgr_ps_census_classify(ps, false, -ENOENT, 0),
+				    APPLE_PMGR_CENSUS_VETOED, "%s", vetoed[i]);
+	}
+	ps->genpd.name = "pms_fpwm5";
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_census_classify(ps, false, -ENOENT, 0),
+			APPLE_PMGR_CENSUS_CANDIDATE);
+	ps->genpd.name = "ps_dwi";
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_census_classify(ps, false, -ENOENT, 0),
+			APPLE_PMGR_CENSUS_CANDIDATE);
+
+	/* Topology: one parent is fine, two, a malformed list, or a subdomain are not. */
+	*ps = *base;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_census_classify(ps, false, 1, 0),
+			APPLE_PMGR_CENSUS_CANDIDATE);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_census_classify(ps, false, 2, 0),
+			APPLE_PMGR_CENSUS_TOPOLOGY);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_census_classify(ps, false, -EINVAL, 0),
+			APPLE_PMGR_CENSUS_TOPOLOGY);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_census_classify(ps, false, -ENOENT,
+							    APPLE_PMGR_CENSUS_HAS_CHILD),
+			APPLE_PMGR_CENSUS_TOPOLOGY);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_census_classify(ps, false, -ENOENT,
+							    APPLE_PMGR_CENSUS_MULTI),
+			APPLE_PMGR_CENSUS_CONSUMER);
+
+	/* A failed read is never certified, whatever the word says */
+	ps->census_ret = -EIO;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_census_classify(ps, false, -ENOENT, 0),
+			APPLE_PMGR_CENSUS_UNOBSERVED);
+	ps->census_ret = -ENODATA;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_census_classify(ps, false, -ENOENT, 0),
+			APPLE_PMGR_CENSUS_UNOBSERVED);
+}
+
+/* Recording and reading the census touch no register: neither a read nor a write. */
+static void pmgr_ps_census_no_mmio_test(struct kunit *test)
+{
+	LIST_HEAD(domains);
+	struct seq_file m = { .size = PAGE_SIZE, .private = &domains };
+	struct pmgr_ps_test_reg *r;
+	struct apple_pmgr_ps *ps;
+
+	m.buf = kunit_kzalloc(test, m.size, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, m.buf);
+	ps = pmgr_ps_test_census_domain(test, "census_clkgate", PMGR_PS_TEST_CLKGATE, &r);
+	list_add(&ps->census_node, &domains);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_census(ps), APPLE_PMGR_CENSUS_CANDIDATE);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_census_show(&m, NULL), 0);
+	KUNIT_EXPECT_FALSE(test, seq_has_overflowed(&m));
+	m.buf[min(m.count, m.size - 1)] = 0;
+	KUNIT_EXPECT_NOT_NULL(test, strstr(m.buf, " census_clkgate 0x0 0x00000044 boot-clkgate\n"));
+	KUNIT_EXPECT_NOT_NULL(test, strstr(m.buf, "# eligible: 0\n"));
+	KUNIT_EXPECT_EQ(test, r->nreads, 1U);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
+	KUNIT_EXPECT_EQ(test, r->val, PMGR_PS_TEST_CLKGATE);
+	/* No attach-time or sync-time hook: attach stays bookkeeping only. */
+	KUNIT_EXPECT_PTR_EQ(test, ps->genpd.attach_dev, NULL);
+}
+
+/*
+ * J413 (T8112): the ISP attaches its 18 domains by index, then powers them in
+ * order. Set4, index 5, is a DT root the loader left clock gated. The census
+ * leaves every one untouched and calls none a candidate, and the ordered
+ * power-on afterwards is exactly the ISP's own.
+ */
+static void pmgr_ps_census_j413_isp_test(struct kunit *test)
+{
+	static const char *const isp[] = {
+		"isp_sys", "isp_set0", "isp_set1", "isp_set2", "isp_fe", "isp_set4",
+		"isp_set5", "isp_set6", "isp_set7", "isp_set8", "isp_set9", "isp_set11",
+		"isp_set12", "isp_set10", "ispsens0", "ispsens1", "ispsens2", "ispsens3",
+	};
+	struct pmgr_ps_test_reg *r[ARRAY_SIZE(isp)];
+	struct apple_pmgr_ps *ps[ARRAY_SIZE(isp)];
+	unsigned int i, j;
+
+	for (i = 0; i < ARRAY_SIZE(isp); i++) {
+		ps[i] = pmgr_ps_test_census_domain(test, isp[i], i == 5 ? PMGR_PS_TEST_CLKGATE :
+						   PMGR_PS_TEST_LEVELS(0, 0), &r[i]);
+	}
+	/* Every one is named by the one ISP node, with 17 others */
+	for (i = 0; i < ARRAY_SIZE(isp); i++)
+		KUNIT_EXPECT_NE_MSG(test, apple_pmgr_ps_census_classify(ps[i], false, -ENOENT,
+									APPLE_PMGR_CENSUS_MULTI),
+				    APPLE_PMGR_CENSUS_CANDIDATE, "%s", isp[i]);
+	/* Without the consumer rule set4 would be one: the rule is what holds it. */
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_census_classify(ps[5], false, -ENOENT, 0),
+			APPLE_PMGR_CENSUS_CANDIDATE);
+
+	for (i = 0; i < ARRAY_SIZE(isp); i++) {
+		KUNIT_EXPECT_EQ(test, r[i]->nwrites, 0U);
+		KUNIT_EXPECT_EQ(test, r[i]->nreads, 1U);
+	}
+
+	/* Firmware start: each secondary only once its whole prefix is on */
+	for (i = 0; i < ARRAY_SIZE(isp); i++) {
+		for (j = 0; j < i; j++)
+			KUNIT_EXPECT_EQ(test, r[j]->val & APPLE_PMGR_PS_LEVELS,
+					(u32)APPLE_PMGR_PS_ALL_ON);
+		for (j = i; j < ARRAY_SIZE(isp); j++)
+			KUNIT_EXPECT_EQ(test, r[j]->nwrites, 0U);
+		KUNIT_EXPECT_EQ_MSG(test, apple_pmgr_ps_power_on(&ps[i]->genpd), 0, "%s", isp[i]);
+		KUNIT_EXPECT_EQ(test, r[i]->val & APPLE_PMGR_BUSY, 0U);
+	}
+}
+
+/* A null power-domains entry on another node is incomplete topology, not "no parent". */
+static void pmgr_ps_census_null_consumer_test(struct kunit *test)
+{
+	struct pmgr_ps_test_cs *tree;
+	struct of_changeset *cs = pmgr_ps_test_cs(test, &tree);
+	struct device_node *box, *provider, *consumer;
+	struct pmgr_ps_test_reg *r;
+	struct apple_pmgr_ps *ps;
+
+	KUNIT_ASSERT_NOT_NULL(test, of_root);
+	box = pmgr_ps_test_node(test, cs, of_root, "census-null");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, box, "status", "disabled"), 0);
+	provider = pmgr_ps_test_node(test, cs, box, "provider");
+	consumer = pmgr_ps_test_node(test, cs, box, "consumer");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, provider, "#power-domain-cells", 0), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, consumer, "power-domains", 0), 0);
+	pmgr_ps_test_cs_apply(test, tree);
+
+	ps = pmgr_ps_test_census_domain(test, "census_null", PMGR_PS_TEST_CLKGATE, &r);
+	ps->dev->of_node = provider;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_census(ps), APPLE_PMGR_CENSUS_TOPOLOGY);
+	ps->dev->of_node = NULL;
+	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
+}
+
 static struct kunit_case pmgr_ps_test_cases[] = {
 	KUNIT_CASE(pmgr_ps_power_on_test),
 	KUNIT_CASE(pmgr_ps_power_off_undo_test),
@@ -1791,6 +2079,7 @@ static struct kunit_case pmgr_ps_test_cases[] = {
 	KUNIT_CASE(pmgr_ps_auto_enable_test),
 	KUNIT_CASE(pmgr_ps_auto_enable_skip_test),
 	KUNIT_CASE(pmgr_ps_auto_enable_fail_test),
+	KUNIT_CASE(pmgr_ps_restore_noirq_test),
 	KUNIT_CASE(pmgr_ps_set_auto_pm_test),
 	KUNIT_CASE(pmgr_ps_set_auto_pm_fail_test),
 	KUNIT_CASE(pmgr_ps_set_auto_pm_latch_test),
@@ -1798,6 +2087,10 @@ static struct kunit_case pmgr_ps_test_cases[] = {
 	KUNIT_CASE(pmgr_ps_auto_pm_opt_in_power_on_test),
 	KUNIT_CASE(pmgr_ps_power_off_auto_two_step_test),
 	KUNIT_CASE(pmgr_ps_power_on_fail_no_auto_enable_test),
+	KUNIT_CASE(pmgr_ps_census_classify_test),
+	KUNIT_CASE(pmgr_ps_census_no_mmio_test),
+	KUNIT_CASE(pmgr_ps_census_j413_isp_test),
+	KUNIT_CASE(pmgr_ps_census_null_consumer_test),
 	{}
 };
 

@@ -703,6 +703,7 @@ static int t8132_ext_get_modes(struct drm_connector *connector)
 {
 	struct t8132_ext_out *out = container_of(connector, struct t8132_ext_out, connector);
 	struct apple_dcp *owner = t8132_ext_owner(out);
+	const struct drm_property_blob *blob;
 	const struct drm_edid *edid;
 	unsigned long flags;
 	unsigned int start_gen;
@@ -723,6 +724,9 @@ static int t8132_ext_get_modes(struct drm_connector *connector)
 		edid = NULL;
 	}
 	drm_edid_connector_update(connector, edid);
+	/* A failed update may have left the previous EDID published. */
+	blob = connector->edid_blob_ptr;
+	iomfb_m4_ext_edid_published(owner, blob ? blob->data : NULL);
 	drm_edid_free(edid);
 
 	scoped_guard(mutex, &connector->eld_mutex)

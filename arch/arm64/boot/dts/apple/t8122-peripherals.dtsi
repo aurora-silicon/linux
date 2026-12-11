@@ -193,7 +193,7 @@
 		status = "okay";
 	};
 
-	apcie1_piodma: dma-controller@595010000 {
+	apcie1_piodma: dma@595010000 {
 		compatible = "apple,t8122-pcie-piodma", "apple,pcie-piodma";
 		reg = <0x5 0x95010000 0x0 0x4000>,
 		      <0x5 0x95014000 0x0 0x4000>,
@@ -448,8 +448,7 @@
 		power-domains = <&ps_venc_dma>, <&ps_venc_pipe4>,
 				<&ps_venc_pipe5>, <&ps_venc_me0>, <&ps_venc_me1>;
 		power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1";
-		iommus = <&dart_ave0 0>, <&dart_ave0 15>,
-			 <&dart_ave1 0>, <&dart_ave1 15>;
+		iommus = <&dart_ave0 0>, <&dart_ave1 0>;
 		status = "okay";
 	};
 

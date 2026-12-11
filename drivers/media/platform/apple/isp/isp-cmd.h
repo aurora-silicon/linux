@@ -47,6 +47,7 @@
 #define CISP_CMD_CH_SET_META_DATA_REQUIRED		     0x014f
 #define CISP_CMD_CH_BUFFER_POOL_RETURN			     0x015b
 #define CISP_CMD_CH_CAMERA_AGILE_FREQ_ARRAY_CURRENT_GET	     0x015e
+#define CISP_CMD_CH_MAX_FRAME_RATE_ALLOW		     0x0167
 #define CISP_CMD_CH_AE_START				     0x0200
 #define CISP_CMD_CH_AE_STOP				     0x0201
 #define CISP_CMD_CH_AE_FRAME_RATE_MAX_GET		     0x0207
@@ -66,6 +67,7 @@
 #define CISP_CMD_CH_CROP_SCL1_GET			     0x080b
 #define CISP_CMD_CH_CROP_SCL1_SET			     0x080c
 #define CISP_CMD_CH_SCALER_CROP_SCL1_SET		     0x080d
+#define CISP_CMD_CH_SHARPNESS_SET			     0x0a09
 #define CISP_CMD_CH_ALS_ENABLE				     0x0a1c
 #define CISP_CMD_CH_ALS_DISABLE				     0x0a1d
 #define CISP_CMD_CH_CNR_START				     0x0a2f
@@ -103,6 +105,7 @@
 #define CISP_CMD_APPLE_CH_TEMPORAL_FILTER_DISABLE	     0xc114
 #define CISP_CMD_APPLE_CH_TEMPORAL_FILTER_BAND0_MODULATION   0xc11c
 #define CISP_CMD_APPLE_CH_TEMPORAL_FILTER_BAND0_THRESHOLD    0xc11d
+#define CISP_CMD_APPLE_CH_MLVNR_MODE_CONFIG_SET		     0xc11f
 #define CISP_CMD_APPLE_CH_TEMPORAL_FILTER_HIGH_STRENGTH	     0xc120
 
 /* Opcodes of the DEBUG channel, which has its own numbering */
@@ -261,15 +264,21 @@ struct cmd_fid_exit {
 } __packed;
 static_assert(sizeof(struct cmd_fid_exit) == 0x8);
 
+/*
+ * The ANE peer endpoint: the ring the ISP reads (the ANE writes it), the ring
+ * the ISP writes, both as ISP IOVAs, and the ANE's doorbell with the value
+ * that rings it. The ANE gets the same layout (IPC_ENDPOINT_SET2 0x002a).
+ * UNSET2 sends it again.
+ */
 struct cmd_ipc_endpoint_set2 {
 	u64 opcode;
-	u32 unk;
-	u64 addr1;
-	u32 size1;
-	u64 addr2;
-	u32 size2;
-	u64 regs;
-	u32 unk2;
+	u32 index;
+	u64 read_ring;
+	u32 read_size;
+	u64 write_ring;
+	u32 write_size;
+	u64 doorbell;
+	u32 doorbell_value;
 } __packed;
 static_assert(sizeof(struct cmd_ipc_endpoint_set2) == 0x30);
 
@@ -309,6 +318,9 @@ int isp_cmd_pmp_ctrl_set(struct apple_isp *isp, u64 clock_scratch,
 int isp_cmd_fid_enter(struct apple_isp *isp);
 int isp_cmd_fid_exit(struct apple_isp *isp);
 int isp_cmd_flicker_sensor_set(struct apple_isp *isp, u32 mode);
+int isp_cmd_ipc_endpoint_set2(struct apple_isp *isp, bool set, u64 read_ring,
+			      u64 write_ring, u32 ring_size, u64 doorbell,
+			      u32 doorbell_value);
 
 struct cmd_ch_start {
 	u64 opcode;
@@ -514,6 +526,17 @@ struct cmd_ch_cnr_start {
 } __packed;
 static_assert(sizeof(struct cmd_ch_cnr_start) == 0xc);
 
+/*
+ * CISP_CMD_CH_FACE_DETECTION_ENABLE takes a mask in the low 4 bits of @arg;
+ * 0 selects the firmware's default. START takes no argument.
+ */
+struct cmd_ch_face_detection {
+	u64 opcode;
+	u32 chan;
+	u32 arg;
+} __packed;
+static_assert(sizeof(struct cmd_ch_face_detection) == 0x10);
+
 struct cmd_ch_mbnr_enable {
 	u64 opcode;
 	u32 chan;
@@ -576,6 +599,8 @@ int isp_cmd_ch_output_config_set(struct apple_isp *isp, u32 chan, u32 width,
 int isp_cmd_ch_preview_stream_set(struct apple_isp *isp, u32 chan, u32 stream);
 int isp_cmd_ch_als_disable(struct apple_isp *isp, u32 chan);
 int isp_cmd_ch_cnr_start(struct apple_isp *isp, u32 chan);
+int isp_cmd_ch_face_detection_enable(struct apple_isp *isp, u32 chan);
+int isp_cmd_ch_face_detection_start(struct apple_isp *isp, u32 chan);
 int isp_cmd_ch_mbnr_enable(struct apple_isp *isp, u32 chan, u32 use_case,
 			   u32 mode, u32 enable_chroma);
 int isp_cmd_ch_sif_pixel_format_set(struct apple_isp *isp, u32 chan);
@@ -680,6 +705,24 @@ struct cmd_apple_ch_temporal_filter_start_h17 {
 } __packed;
 static_assert(sizeof(struct cmd_apple_ch_temporal_filter_start_h17) == 0x18);
 
+/*
+ * MLVNR, the firmware's ML noise reduction on the ANE (the firmware echoes
+ * the words with these names): mode 2 is automatic, entering at a total gain
+ * of enter_gain and at most enter_fps, leaving below exit_gain or above
+ * exit_fps, fading out over ramp_frames.
+ */
+struct cmd_apple_ch_mlvnr_mode_config_set {
+	u64 opcode;
+	u32 chan;
+	u32 mode;
+	u32 enter_gain;
+	u32 exit_gain;
+	u32 enter_fps;
+	u32 exit_fps;
+	u32 ramp_frames;
+} __packed;
+static_assert(sizeof(struct cmd_apple_ch_mlvnr_mode_config_set) == 0x24);
+
 /* High-strength filtering (0xc120) and band 0 modulation (0xc11c) */
 struct cmd_apple_ch_temporal_filter_enable_set {
 	u64 opcode;
@@ -720,13 +763,30 @@ struct cmd_apple_ch_temporal_filter_enable {
 } __packed;
 static_assert(sizeof(struct cmd_apple_ch_temporal_filter_enable) == 0xc);
 
+/*
+ * Edge sharpening of the channel's output, 0x80 unless set. The word before
+ * the strength reads back as 0.
+ */
+struct cmd_ch_sharpness_set {
+	u64 opcode;
+	u32 chan;
+	u32 unk_0c;
+	u32 strength;
+} __packed;
+static_assert(sizeof(struct cmd_ch_sharpness_set) == 0x14);
+
 struct cmd_apple_ch_temporal_filter_disable {
 	u64 opcode;
 	u32 chan;
 } __packed;
 static_assert(sizeof(struct cmd_apple_ch_temporal_filter_disable) == 0xc);
 
+int isp_cmd_ch_sharpness_set(struct apple_isp *isp, u32 chan, u32 strength);
 int isp_cmd_apple_ch_temporal_filter_start(struct apple_isp *isp, u32 chan, u32 arg);
+int isp_cmd_apple_ch_mlvnr_mode_config_set(struct apple_isp *isp, u32 chan,
+					   u32 mode, u32 enter_gain,
+					   u32 exit_gain, u32 fps,
+					   u32 ramp_frames);
 int isp_cmd_apple_ch_temporal_filter_stop(struct apple_isp *isp, u32 chan);
 int isp_cmd_apple_ch_motion_history_start(struct apple_isp *isp, u32 chan);
 int isp_cmd_apple_ch_motion_history_stop(struct apple_isp *isp, u32 chan);
@@ -806,6 +866,15 @@ static_assert(sizeof(struct cmd_apple_ch_ae_flicker_freq_update_current_set) ==
 int isp_cmd_ch_ae_stability_set(struct apple_isp *isp, u32 chan, u32 stability);
 int isp_cmd_ch_ae_stability_to_stable_set(struct apple_isp *isp, u32 chan,
 					  u32 stability);
+struct cmd_ch_max_frame_rate_allow_set {
+	u64 opcode;
+	u32 chan;
+	u32 framerate;
+} __packed;
+static_assert(sizeof(struct cmd_ch_max_frame_rate_allow_set) == 0x10);
+
+int isp_cmd_ch_max_frame_rate_allow_set(struct apple_isp *isp, u32 chan,
+					u32 framerate);
 int isp_cmd_ch_ae_frame_rate_max_get(struct apple_isp *isp, u32 chan,
 				     struct cmd_ch_ae_frame_rate_max_get *args);
 int isp_cmd_ch_ae_frame_rate_max_set(struct apple_isp *isp, u32 chan,

@@ -55,7 +55,6 @@ use kernel::uaccess::{
 use kernel::{
     dma_fence,
     drm,
-    io::Io,
     uapi,
     xarray, //
 };
@@ -551,13 +550,68 @@ fn admit_bind(
 /// queues is given back once the queue itself is gone.
 pub(crate) struct TableQueue {
     queue: KBox<dyn queue::Queue>,
+    /// What the queue was created with, to build it again on the same VM
+    /// ([`queue::Queue::needs_rebuild`]).
+    created: QueueArgs,
     /// Reusable staging buffer for `SUBMIT` command buffers, avoiding per-submit heap
     /// allocations and keeping large command buffers off the kernel stack.
     cmdbuf: KVVec<u8>,
     _share: Option<queue_share::Share>,
 }
 
+/// The arguments of `QUEUE_CREATE` that a rebuilt queue is given again.
+struct QueueArgs {
+    vm: crate::mmu::Vm,
+    ualloc: Arc<Mutex<alloc::DefaultAllocator>>,
+    ualloc_priv: Arc<Mutex<alloc::DefaultAllocator>>,
+    priority: u32,
+    usc_exec_base: u64,
+    render_scs_layout: [u64; 2],
+    compute_timeout_ms: u32,
+    async_submit: bool,
+}
+
+impl QueueArgs {
+    fn build(
+        &self,
+        reg_data: &driver::AsahiRegData<'_>,
+        usage: Arc<crate::usage::Client>,
+    ) -> Result<KBox<dyn queue::Queue>> {
+        let mut queue = reg_data.gpu.new_queue(
+            self.vm.clone(),
+            self.ualloc.clone(),
+            self.ualloc_priv.clone(),
+            self.priority,
+            self.usc_exec_base,
+            usage,
+        )?;
+        queue.reserve_render_scs(self.render_scs_layout)?;
+        if self.compute_timeout_ms != 0 {
+            queue.set_compute_timeout(self.compute_timeout_ms)?;
+        }
+        if self.async_submit {
+            queue.set_async_submit()?;
+        }
+        Ok(queue)
+    }
+}
+
 impl TableQueue {
+    /// Builds the queue again on its VM where the firmware kept the VM but not the queue.
+    fn rebuild_if_needed(
+        &mut self,
+        reg_data: &driver::AsahiRegData<'_>,
+        usage: Arc<crate::usage::Client>,
+    ) -> Result {
+        if !self.queue.needs_rebuild() {
+            return Ok(());
+        }
+        let queue = self.created.build(reg_data, usage)?;
+        // The earlier queue goes here, with nothing in flight: the firmware that held it is gone.
+        drop(core::mem::replace(&mut self.queue, queue));
+        Ok(())
+    }
+
     /// Maximum command-buffer capacity retained on a queue between submissions.
     const REUSE_CMDBUF_CAP: usize = 4096;
 
@@ -1030,13 +1084,8 @@ impl File {
             file_id,
             id
         );
+        // Already zero: shmem zero-fills every new page.
         let mut dummy_obj = gem::new_kernel_object(device, 0x4000)?;
-        // TODO: aren't new GEM shmem object zero initialized?
-        let obj_size = dummy_obj.size();
-        let vmap = dummy_obj.vmap()?;
-        for off in 0..obj_size {
-            vmap.try_write8(0x0, off)?;
-        }
         let dummy_mapping = dummy_obj.map_at(
             &vm,
             gpu.unknown_page(),
@@ -1390,7 +1439,7 @@ impl File {
         }
 
         if reg_data.gpu.as_any().is::<crate::g17::Gpu>() || reg_data.gpu.tracked_submission() {
-            return Self::vm_bind_g17(data, file);
+            return Self::vm_bind_g17(data, file, reg_data.gpu.sparse_tiles());
         }
 
         let vm_id = data.vm_id.try_into()?;
@@ -1412,7 +1461,11 @@ impl File {
     }
 
     /// Validate all operations and retain their objects before changing a tracked VM.
-    fn vm_bind_g17(data: &uapi::drm_asahi_vm_bind, file: &DrmFile) -> Result<u32> {
+    fn vm_bind_g17(
+        data: &uapi::drm_asahi_vm_bind,
+        file: &DrmFile,
+        sparse_tiles: bool,
+    ) -> Result<u32> {
         let count = usize::try_from(data.num_binds)?;
         let stride = usize::try_from(data.stride)?;
         let size = stride.checked_mul(count).ok_or(EOVERFLOW)?;
@@ -1456,27 +1509,34 @@ impl File {
                 unmaps += 1;
                 continue;
             }
+            Self::check_map_flags(op.flags, sparse_tiles)?;
             vm.wait_for_user_map_admission()?;
-            if op.flags
-                & !(uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_READ
-                    | uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_WRITE
-                    | uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_SINGLE_PAGE
-                    | DRM_ASAHI_BIND_SPARSE_TILE)
-                != 0
-            {
-                return Err(EINVAL);
-            }
             let sparse_tile = op.flags & DRM_ASAHI_BIND_SPARSE_TILE != 0;
+            let cached = op.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_CACHED != 0;
             let read = op.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_READ != 0;
             let write = op.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_WRITE != 0;
-            let prot = match (read, write) {
+            if cached && !vm.cached_user_binds() {
+                return Err(EOPNOTSUPP);
+            }
+            let mut prot = match (read, write) {
                 (true, true) => mmu::PROT_GPU_SHARED_RW,
                 (true, false) => mmu::PROT_GPU_SHARED_RO,
                 (false, true) => mmu::PROT_GPU_SHARED_WO,
                 (false, false) => return Err(EINVAL),
             };
+            if cached {
+                prot = prot.as_cached();
+            }
             let single_page = op.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_SINGLE_PAGE != 0;
             let object = gem::Object::lookup_handle(file, op.handle)?;
+            if cached && !gem::allows_cached_user_bind(&object) {
+                cls_pr_debug!(
+                    Errors,
+                    "vm_bind: CACHED rejected for external/userptr handle={:#x}\n",
+                    op.handle
+                );
+                return Err(EINVAL);
+            }
             let accessed = if single_page {
                 mmu::UAT_PGSZ as u64
             } else {
@@ -1498,6 +1558,39 @@ impl File {
         vm.reserve_deferred_user_unmaps(unmaps)?;
         vm.commit_prepared_user_bind_batch(&mut batch)?;
         Ok(0)
+    }
+
+    /// Checks the flag word of a tracked VM_BIND map before any object lookup. SPARSE_TILE is
+    /// accepted only from a GPU that offers it (`sparse_tiles`), and only with SINGLE_PAGE.
+    fn check_map_flags(flags: u32, sparse_tiles: bool) -> Result {
+        if flags
+            & !(uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_READ
+                | uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_WRITE
+                | uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_SINGLE_PAGE
+                | uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_CACHED
+                | DRM_ASAHI_BIND_SPARSE_TILE)
+            != 0
+        {
+            cls_pr_debug!(Errors, "vm_bind: invalid flags {:#x}\n", flags);
+            return Err(EINVAL);
+        }
+        let sparse_tile = flags & DRM_ASAHI_BIND_SPARSE_TILE != 0;
+        let single_page = flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_SINGLE_PAGE != 0;
+        if sparse_tile && (!sparse_tiles || !single_page) {
+            cls_pr_debug!(
+                Errors,
+                "vm_bind: SPARSE_TILE not offered (flags={:#x})\n",
+                flags
+            );
+            return Err(EINVAL);
+        }
+        // A repeated-page or sparse-tile bind is a fill, not a memory window:
+        // the flag would mark leaves whose backing never holds object data.
+        if flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_CACHED != 0 && single_page {
+            cls_pr_debug!(Errors, "vm_bind: CACHED invalid with flags {:#x}\n", flags);
+            return Err(EINVAL);
+        }
+        Ok(())
     }
 
     pub(crate) fn do_gem_bind_unbind(
@@ -1535,6 +1628,7 @@ impl File {
         if (data.flags
             & !(uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_READ
                 | uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_WRITE
+                | uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_CACHED
                 | uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_SINGLE_PAGE))
             != 0
         {
@@ -1543,6 +1637,11 @@ impl File {
         }
 
         let single_page = data.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_SINGLE_PAGE != 0;
+        let cached = data.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_CACHED != 0;
+        if cached && single_page {
+            cls_pr_debug!(Errors, "gem_bind: CACHED with SINGLE_PAGE\n");
+            return Err(EINVAL);
+        }
 
         let bo = gem::Object::lookup_handle(file, data.handle)?;
 
@@ -1570,7 +1669,7 @@ impl File {
             return Err(EINVAL); // Invalid map range
         }
 
-        let prot = if data.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_READ != 0 {
+        let mut prot = if data.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_READ != 0 {
             if data.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_WRITE != 0 {
                 mmu::PROT_GPU_SHARED_RW
             } else {
@@ -1586,6 +1685,9 @@ impl File {
             );
             return Err(EINVAL); // Must specify one of DRM_ASAHI_BIND_{READ,WRITE}
         };
+        if cached {
+            prot = prot.as_cached();
+        }
 
         let vms_xa = file.inner().vms();
         let guard = vms_xa.lock();
@@ -1596,6 +1698,20 @@ impl File {
         let kernel_range = guarded_vm.kernel_range.clone();
         let _ = guarded_vm;
         core::mem::drop(guard);
+
+        if cached && !vm.cached_user_binds() {
+            cls_pr_debug!(Errors, "gem_bind: CACHED unsupported on this VM\n");
+            return Err(EOPNOTSUPP);
+        }
+
+        if cached && !gem::allows_cached_user_bind(&bo) {
+            cls_pr_debug!(
+                Errors,
+                "gem_bind: CACHED rejected for external/userptr handle={:#x}\n",
+                data.handle
+            );
+            return Err(EINVAL);
+        }
 
         if kernel_range.overlaps(range) {
             cls_pr_debug!(
@@ -1745,10 +1861,10 @@ impl File {
         let mut index = 0;
         while let Some((idx, entry)) = this.vms().find(index, usize::MAX) {
             let vm: &Vm = entry.borrow();
-            if which(vm) {
-                if let Some(status) = vm.vm.status() {
-                    status.mark_client_closed();
-                }
+            let status = if which(vm) { vm.vm.status().cloned() } else { None };
+            drop(entry);
+            if let Some(status) = status {
+                status.mark_client_closed();
             }
             if idx == usize::MAX {
                 break;
@@ -2015,12 +2131,13 @@ impl File {
         let _ = file_vm;
         core::mem::drop(guard);
 
+        // TODO: Plumb deeper the enum
+        let priority = uapi::drm_asahi_priority_DRM_ASAHI_PRIORITY_REALTIME - data.priority;
         let mut queue = reg_data.gpu.new_queue(
-            vm,
-            ualloc,
-            ualloc_priv,
-            // TODO: Plumb deeper the enum
-            uapi::drm_asahi_priority_DRM_ASAHI_PRIORITY_REALTIME - data.priority,
+            vm.clone(),
+            ualloc.clone(),
+            ualloc_priv.clone(),
+            priority,
             data.usc_exec_base,
             file.inner().usage.clone(),
         )?;
@@ -2029,14 +2146,27 @@ impl File {
         if data.compute_timeout_ms != 0 {
             data.compute_timeout_ms = queue.set_compute_timeout(data.compute_timeout_ms)?;
         }
-        if data.flags & uapi::drm_asahi_queue_create_flags_DRM_ASAHI_QUEUE_CREATE_ASYNC_SUBMIT != 0 {
+        let async_submit =
+            data.flags & uapi::drm_asahi_queue_create_flags_DRM_ASAHI_QUEUE_CREATE_ASYNC_SUBMIT != 0;
+        if async_submit {
             queue.set_async_submit()?;
         }
+        let created = QueueArgs {
+            vm,
+            ualloc,
+            ualloc_priv,
+            priority,
+            usc_exec_base: data.usc_exec_base,
+            render_scs_layout: data.render_scs_layout,
+            compute_timeout_ms: data.compute_timeout_ms,
+            async_submit,
+        };
 
         data.queue_id = resv.index().try_into()?;
         resv.fill(Arc::pin_init(
             new_mutex!(TableQueue {
                 queue,
+                created,
                 cmdbuf: KVVec::new(),
                 _share: share,
             }),
@@ -2055,11 +2185,13 @@ impl File {
     ) -> Result<u32> {
         // grab the queue so the xarray spinlock is dropped first
         let queue = file.inner().queues().remove(data.queue_id as usize);
-        if queue.is_none() {
-            Err(ENOENT)
-        } else {
-            Ok(0)
+        let queue = queue.ok_or(ENOENT)?;
+        // Wake a submitter waiting for room in it: it fails with ENOENT. It waits without the
+        // queue's lock, and the admission is the current queue's, which a rebuild replaces.
+        if let Some(room) = queue.lock().queue.admission() {
+            room.close();
         }
+        Ok(0)
     }
 
     /// IOCTL: submit: Submit GPU work to a command submission queue.
@@ -2182,7 +2314,29 @@ impl File {
         };
 
         let objects = file.inner().objects();
-        let mut guard = queue.lock();
+        // A full queue takes the submission once it has room. Sleep without its lock, which
+        // nothing that frees the room takes, and check again under it. Nothing is published yet,
+        // so a signal restarts the ioctl with the outputs untouched. The outputs are resolved,
+        // though: a wait that fails otherwise (EIO for a failed VM, ENOENT for a destroyed queue
+        // or a closed client) puts its error in them, as any later failure does. The room is the
+        // live queue's, so the rebuild comes first: it replaces the queue, and its budget with it.
+        let mut guard = loop {
+            let mut guard = queue.lock();
+            if let Err(e) = guard.rebuild_if_needed(reg_data, file.inner().usage.clone()) {
+                guard.return_cmdbuf(cmdbuf);
+                return Err(e);
+            }
+            let Some(room) = guard.queue.admission().filter(|room| room.must_wait()) else {
+                break guard;
+            };
+            drop(guard);
+            if let Err(error) = room.wait() {
+                let mut guard = queue.lock();
+                guard.queue.fail_admission(syncs, data.in_sync_count as usize, error);
+                guard.return_cmdbuf(cmdbuf);
+                return Err(error);
+            }
+        };
         let ret = guard.queue.submit(
             reg_data,
             id,

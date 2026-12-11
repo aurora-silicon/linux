@@ -31,6 +31,41 @@
 #define ANE_H16_TERMINATE_SIZE 0x10
 #define ANE_H16_UNLOAD_SIZE 0xc
 #define ANE_H16_GATE_SIZE 0xc
+#define ANE_H16_MCACHE_SIZE 0xc
+#define ANE_H16_ENDPOINT_SIZE 0x30
+#define ANE_H16_AFPP_SIZE 0x38
+#define ANE_H16_DSID_SET_SIZE 0x20
+
+/*
+ * A peer coprocessor's message endpoint (IPC_ENDPOINT_SET2): the ring the
+ * engine writes and the peer reads (tx), the ring the peer writes (rx), both
+ * as engine DVAs, and the peer's doorbell with the value that rings it.
+ */
+struct ane_h16_endpoint {
+	u32 index;
+	u64 tx_dva;
+	u32 tx_size;
+	u64 rx_dva;
+	u32 rx_size;
+	u64 doorbell;
+	u32 doorbell_value;
+	/*
+	 * The peer's networks (AFPP): the firmware asserts on SET2 unless
+	 * they are loaded first. Zero size for none.
+	 */
+	u64 afpp_dva;
+	u64 afpp_size;
+	/*
+	 * The mcache DSID the firmware spills the networks' intermediates to
+	 * (it asserts on the first frame without one); 0 for none.
+	 */
+	u32 spill_dsid;
+	/*
+	 * MCACHE_SIZE_GET and MCACHE_DSID_SET were already sent at firmware
+	 * startup (before any user process was created): skip them at attach.
+	 */
+	bool mcache_ready;
+};
 #define ANE_H16_REPORT_MAX 0x100
 /*
  * One program's LOAD and CREATE, which stay in the command arena while the
@@ -150,6 +185,11 @@ int ane_h16_terminate_encode(void *command, size_t length, u32 program, u32 proc
 int ane_h16_unload_encode(void *command, size_t length, u32 program);
 int ane_h16_id_reply(const void *reply, size_t length, const void *request);
 int ane_h16_gate_encode(void *command, size_t length, u32 value);
+int ane_h16_mcache_encode(void *command, size_t length);
+int ane_h16_afpp_encode(void *command, size_t length, bool load, u64 dva, u64 size);
+int ane_h16_dsid_set_encode(void *command, size_t length, u32 prefetch, u32 spill);
+int ane_h16_endpoint_encode(void *command, size_t length, bool set,
+			    const struct ane_h16_endpoint *e);
 
 int ane_h16_process_bindings(const struct ane_h16_hwx *hwx, const void *generic,
 			     size_t generic_size,
@@ -428,6 +468,19 @@ struct ane_h16_session {
 	 */
 	u64 gate_hold_ns;
 	bool gate_held;
+	/*
+	 * A peer endpoint is set (ane_h16_session_peer_set()): the peer hands
+	 * the firmware work of its own, so gating stays off until it is unset.
+	 */
+	bool peer;
+	/* Peer mcache size and spill DSID configured in this firmware epoch. */
+	bool mcache_ready;
+	bool mcache_dsid_set;
+	u32 mcache_size;
+	/* Reports served outside any request with no request waiting for them. */
+	u64 peer_reports;
+	/* Consecutive peer channel IRQs with no channel or mailbox work. */
+	unsigned int peer_empty_irqs;
 	u64 gate_last_ns;
 	struct delayed_work gate_work;
 	/* Firmware phases of the last successful EXECUTE. */
@@ -512,6 +565,20 @@ void ane_h16_session_recovered(struct ane_h16_session *s);
 int ane_h16_session_replay(struct ane_h16_session *s, unsigned int *replayed,
 			   u64 *first_ns);
 bool ane_h16_program_lost(const struct ane_h16_session *s, const struct ane_h16_program *p);
+/*
+ * Maximum consecutive peer channel IRQs with no channel status bit, ring
+ * entry, or mailbox activity serviced before masking the IRQ and quarantining
+ * the session to prevent a level-triggered IRQ storm.
+ */
+#define ANE_H16_PEER_EMPTY_IRQ_LIMIT 8
+
+int ane_h16_session_peer_set(struct ane_h16_session *s, const struct ane_h16_endpoint *e,
+			     u32 *mcache_size);
+int ane_h16_session_peer_unset(struct ane_h16_session *s, const struct ane_h16_endpoint *e);
+int ane_h16_session_service(struct ane_h16_session *s);
+int ane_h16_session_service_peer(struct ane_h16_session *s, u32 *pending_out,
+				 bool *serviced_out);
+int ane_h16_session_peer_irq_account(struct ane_h16_session *s, bool serviced);
 
 void ane_h16_session_sync(struct ane_h16_session *s, struct ane_h16_program *p,
 			  bool for_device);

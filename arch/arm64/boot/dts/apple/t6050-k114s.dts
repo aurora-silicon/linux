@@ -39,6 +39,11 @@
 /* The camera. The loader sets the platform ID from the ADT isp0 sensor-type (0xba). */
 #include "t6050-isp.dtsi"
 
+/* No camera indicator light: capture waits for the indicator on the panel. */
+&isp0 {
+	apple,camera-indicator = <&dcp>;
+};
+
 /* The 14-inch chassis: the Neural Engine, pins, the jack, the card and the AOP; no speakers */
 #include "t6050-k114.dtsi"
 
@@ -46,16 +51,10 @@
 #include "t6050-k114-k116-gpu.dtsi"
 
 /* The internal panel, handed over by the boot loader */
-#include "t6050-k114-k116-display.dtsi"
+#include "t6050-k114-display.dtsi"
 
-/*
- * The 14.2-inch 3024x1986 panel's active area (254 dpi, the notch rows included), for the
- * DPI only (the ADT carries none)
- */
 &panel {
-	compatible = "apple,panel-k114", "apple,panel";
-	width-mm = <302>;
-	height-mm = <199>;
+	apple,min-brightness = <10>;
 };
 
 /* Touch ID: the SEP and the Mesa sensor, with this Mac's own calibration and root key */
@@ -167,6 +166,9 @@
 &sgx {
 	power-domains = <&pmp0_gfx>;
 };
+
+/* Deep sleep, as on the K116s */
+#include "t6050-k114-k116-sleep.dtsi"
 
 /* Stockholm NFC: this ADT lists it at aop-spmi0 follower 9 (t6050-peripherals.dtsi). */
 &aop_spmi0 {

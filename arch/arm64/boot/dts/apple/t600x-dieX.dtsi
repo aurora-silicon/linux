@@ -97,6 +97,7 @@
 		mboxes = <&DIE_NODE(dcpext0_mbox)>;
 		mbox-names = "mbox";
 		iommus = <&DIE_NODE(dcpext0_dart) 0 0x0 0x0 0x0 0xfc000000>;
+		apple,hdcp-channels = <(DIE_NO * 0x100 + 7) (DIE_NO * 0x100 + 8)>;
 
 		reg-names = "coproc", "disp-0", "disp-1", "disp-2", "disp-3";
 		reg = <0x2 0x89c00000 0x0 0x4000>,
@@ -174,6 +175,7 @@
 		mboxes = <&DIE_NODE(dcpext1_mbox)>;
 		mbox-names = "mbox";
 		iommus = <&DIE_NODE(dcpext1_dart) 0 0x0 0x0 0x0 0xfc000000>;
+		apple,hdcp-channels = <(DIE_NO * 0x100 + 9) (DIE_NO * 0x100 + 10)>;
 
 		reg-names = "coproc", "disp-0", "disp-1", "disp-2", "disp-3";
 		reg = <0x2 0x8cc00000 0x0 0x4000>,

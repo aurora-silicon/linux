@@ -45,11 +45,13 @@ def main():
 
     uuid_lines = '\n'.join(
         line for line in disp_hdr.splitlines()
-        if line.startswith('#define APPLE_T8132_DCP_26B123_UUID')
+        if line.startswith(('#define APPLE_T8132_DCP_26B123_UUID',
+                            '#define APPLE_T8132_DCP_26B131_UUID'))
     )
     helpers = '\n'.join([
         uuid_lines,
         extract_block(disp_hdr, r'^static inline bool apple_dcp_image_v27_2\('),
+        extract_block(disp_hdr, r'^static inline bool apple_t8132_dcp_any_v27_2\('),
         extract_block(disp_hdr, r'^static inline bool apple_t8132_dcp_v27_2\('),
         extract_block(t8132_hdr, r'^static inline bool apple_t8132_dcp_fw_26_6_2\('),
         extract_block(t8132_hdr, r'^static inline bool apple_t8132_dcp_m4_ready\('),
@@ -1119,6 +1121,27 @@ int main(void)
 	expect_typec_chain(&f, false);
 	expect_gpu_on_boot_framebuffer(&f);
 	assert(err_count == 1);
+	check_refs_zero();
+
+	/* 21. macOS 27.2.1 (26B131) T8132 DCP UUID is admitted on internal and external pipes. */
+	init_fixture(&f);
+	f.main_dcp.available = true;
+	set_v27_2(&f.main_dcp);
+	f.main_dcp.fw_uuid = APPLE_T8132_DCP_26B131_UUID;
+	f.main_dcp.has_clock_ids = true;
+	f.dcpext0.fw_uuid = APPLE_T8132_DCP_26B131_UUID;
+	set_v27_2(&f.dcpext1);
+	f.dcpext1.fw_uuid = APPLE_T8132_DCP_26B131_UUID;
+	f.disp0_dart.available = true;
+	assert(apple_t8132_dcp_v27_2(&f.main_dcp));
+	assert(apple_t8132_dcpext_v27_2(&f.dcpext0));
+	assert(apple_t8132_dcpext_v27_2(&f.dcpext1));
+	gate_t8132_run();
+	expect_fixed_chain(&f, true);
+	expect_typec_chain(&f, true);
+	assert(f.display.available);
+	assert(f.display.iommu_count == 3);
+	assert(err_count == 0);
 	check_refs_zero();
 
 	cleanup_applied();

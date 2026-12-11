@@ -241,15 +241,10 @@ struct mux_chip;
 struct mux_control { struct mux_chip *chip; int state; bool selected; };
 struct mux_chip { struct mux_control mux[5]; };
 
-struct drm_encoder { u32 possible_crtcs; };
 struct apple_connector {
 	void *dcp;
 	bool edid_live;
-	struct drm_encoder *port_encoder;
-	u32 candidate_crtcs;
 };
-struct drm_crtc { unsigned int index; };
-struct apple_crtc { struct drm_crtc base; };
 struct dptx_port { bool enabled; bool connected; void *service; };
 struct dcp_split {
 	bool active;
@@ -269,6 +264,7 @@ struct apple_dcp_typec_route;
 struct apple_dcp {
 	void *dev;
 	int fw_compat;
+	bool clamshell;
 	struct mutex tb_lock;
 	struct phy *phy;
 	struct mux_control *xbar;
@@ -280,7 +276,6 @@ struct apple_dcp {
 	bool ext_backlight;
 	struct apple_connector *typec_connector;
 	struct apple_connector *connector;
-	struct apple_crtc *crtc;
 	struct apple_dcp_typec_route *active_typec_route;
 	struct mux_control *direct_xbar_up;
 	bool dptx_tunnel;
@@ -311,6 +306,7 @@ struct apple_dcp_typec_port {
 	struct apple_dcp_typec_route *tb_last[2];
 	struct apple_dcp *split_dcp;
 	unsigned long tile_hint_deadline;
+	struct device_node *connector_np;
 	bool dp_wanted;
 	bool hpd;
 };
@@ -434,15 +430,13 @@ static unsigned int connect_oob_calls, queue_reconnect_calls;
 
 static unsigned int dcp_fabric_dpin_slot(unsigned int dpin) { return dpin & 1; }
 static bool dcp_is_t8132_ext(const struct apple_dcp *dcp) { (void)dcp; return false; }
+static bool dcp_t8132_ext_hw(const struct apple_dcp *dcp) { (void)dcp; return false; }
 static bool dcp_typec_route_no_dp_alt(struct apple_dcp_typec_route *r) { (void)r; return false; }
-static bool dcp_typec_narrows(struct apple_dcp *dcp) { (void)dcp; return false; }
-static unsigned int drm_crtc_index(struct drm_crtc *c) { return c->index; }
-static u32 dcp_fabric_connector_mask(bool d, bool b, bool r, unsigned int i, u32 c)
-{ (void)d; (void)b; (void)r; (void)i; return c; }
 static void *to_platform_device(void *dev) { return dev; }
 static void dcp_tb_events_retire(struct apple_dcp *dcp) { (void)dcp; }
 static int dcp_ext_idle_wake(struct apple_dcp *dcp) { (void)dcp; return 0; }
 static void dcp_ext_idle_kick(struct apple_dcp *dcp) { (void)dcp; }
+static void dcp_clamshell_attached(struct apple_dcp *dcp, struct device_node *np) { (void)dcp; (void)np; }
 static void dcp_firmware_metadata_connection(struct apple_dcp *dcp, u64 g, bool b)
 { (void)dcp; (void)g; (void)b; }
 static int dcp_dptx_disconnect(struct apple_dcp *dcp, unsigned int p)
@@ -456,8 +450,7 @@ static int dcp_t8132_crossbar_down_locked(struct apple_dcp *dcp,
 					  const char *why)
 { (void)dcp; (void)r; (void)why; return 0; }
 static void t8132_ext_drm_hotplug(void *dev) { (void)dev; }
-static bool of_machine_is_compatible(const char *compat)
-{ (void)compat; return false; }
+static bool dcp_fabric_t6030_xbar(void) { return false; }
 static int apple_dp_tunnel_t6030_pclk(unsigned int src, unsigned int dpin)
 { (void)src; (void)dpin; return 0; }
 static int dcp_dpxbar_link(struct mux_control *mux, bool up)
@@ -488,9 +481,17 @@ static void apple_connector_edid_set_live(struct apple_connector *c, bool live)
 { if (c) c->edid_live = live; }
 static void apple_connector_set_pipeline(struct apple_connector *c, void *pdev)
 { if (c) c->dcp = pdev; }
+static void dcp_bind_connector(struct apple_dcp *dcp, struct apple_connector *c)
+{ WRITE_ONCE(dcp->connector, c); }
 static struct apple_connector *
 dcp_typec_route_connector(struct apple_dcp_typec_route *r, bool tunnel)
 { (void)r; (void)tunnel; return NULL; }
+static void dcp_typec_publish_owner(struct apple_dcp_typec_route *route,
+				    struct apple_connector *connector, bool tunnel)
+{
+	/* dcp_typec_route_connector() supplies no DRM connector in this fixture. */
+	assert(0 && "unexpected connector owner publication");
+}
 static struct mux_control *
 dcp_typec_tunnel_ctl(struct apple_dcp_typec_route *r, unsigned int dpin)
 { return dpin < 4 ? r->dpin[dpin] : NULL; }

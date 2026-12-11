@@ -516,11 +516,178 @@ static void macsmc_wktp_dark_wake_test(struct kunit *test)
 		kunit_skip(test, "CONFIG_PM_SLEEP disabled");
 
 	ctx->smc.has_wktp = true;
+	ctx->smc.wake_silent = true;
 	pm_suspend_clear_flags();
 	pm_set_dark_wake();
 	apple_smc_complete(dev);
 	pm_suspend_clear_flags();
 
+	KUNIT_EXPECT_EQ(test, ctx->calls, 0U);
+	KUNIT_EXPECT_TRUE(test, ctx->smc.wake_silent);
+}
+
+static bool macsmc_test_smc_woke_alone;
+
+static bool macsmc_test_wake_smc_only(void)
+{
+	return macsmc_test_smc_woke_alone;
+}
+
+static void macsmc_dark_wake_no_policy_test(struct kunit *test)
+{
+	struct macsmc_test_context *ctx = test->priv;
+	struct device *dev = macsmc_test_attach_dev(test, ctx);
+
+	if (!IS_ENABLED(CONFIG_PM_SLEEP) || !IS_ENABLED(CONFIG_APPLE_SOC_SLEEP))
+		kunit_skip(test, "CONFIG_PM_SLEEP or CONFIG_APPLE_SOC_SLEEP disabled");
+
+	kunit_activate_static_stub(test, apple_smc_ap_power, macsmc_test_ap_power);
+	kunit_activate_static_stub(test, apple_smc_read, macsmc_test_lid_read);
+	kunit_activate_static_stub(test, apple_sleep_wake_smc_only,
+				   macsmc_test_wake_smc_only);
+	ctx->result = 4;
+	ctx->smc.dark_wake_mask = BIT_ULL(42) | BIT_ULL(23); /* USB-C_plug, wifibt */
+
+	/* Combined wake (PMGR reported non-SMC source too): must stay a full wake. */
+	macsmc_test_smc_woke_alone = false;
+	pm_suspend_clear_flags();
+	ctx->smc.wake_silent = true;
+	ctx->calls = 0;
+	ctx->record = BIT_ULL(42);
+	apple_smc_sleep_wake(&ctx->smc, false);
+	KUNIT_EXPECT_FALSE(test, pm_dark_wake());
+	KUNIT_EXPECT_EQ(test, ctx->smc.dark_wakes, 0U);
+	KUNIT_EXPECT_FALSE(test, ctx->smc.wake_silent);
+	KUNIT_EXPECT_EQ(test, ctx->last_write_key, SMC_KEY(WKTP));
+	KUNIT_EXPECT_EQ(test, ctx->last_write_byte, (u8)SMC_WKTP_AWAKE);
+
+	/* SMC-only USB-C_plug without sleep_policy triggers dark wake and keeps WKTP silent. */
+	macsmc_test_smc_woke_alone = true;
+	pm_suspend_clear_flags();
+	ctx->smc.wake_silent = true;
+	ctx->calls = 0;
+	ctx->record = BIT_ULL(42);
+	apple_smc_sleep_wake(&ctx->smc, false);
+	KUNIT_EXPECT_TRUE(test, pm_dark_wake());
+	KUNIT_EXPECT_EQ(test, ctx->smc.dark_wakes, 1U);
+	KUNIT_EXPECT_TRUE(test, ctx->smc.wake_silent);
+
+	/* Reaching SMC_DARK_WAKES_MAX forces a full wake and restores WKTP. */
+	pm_suspend_clear_flags();
+	ctx->smc.dark_wakes = SMC_DARK_WAKES_MAX;
+	ctx->calls = 0;
+	apple_smc_sleep_wake(&ctx->smc, false);
+	KUNIT_EXPECT_FALSE(test, pm_dark_wake());
+	KUNIT_EXPECT_FALSE(test, ctx->smc.wake_silent);
+	KUNIT_EXPECT_EQ(test, ctx->last_write_key, SMC_KEY(WKTP));
+	KUNIT_EXPECT_EQ(test, ctx->last_write_byte, (u8)SMC_WKTP_AWAKE);
+
+	macsmc_test_smc_woke_alone = false;
+	apple_smc_complete(dev);
+	KUNIT_EXPECT_EQ(test, ctx->smc.dark_wakes, 0U);
+	pm_suspend_clear_flags();
+}
+
+static const struct apple_sleep_smc_policy macsmc_test_policy;
+
+/*
+ * With an SMC sleep policy (T6030): an RTC alarm wake whose record still names the USB-C plug
+ * of the wake before it stays a full wake; the SMC alone waking for the plug is still dark.
+ */
+static void macsmc_dark_wake_policy_test(struct kunit *test)
+{
+	struct macsmc_test_context *ctx = test->priv;
+
+	if (!IS_ENABLED(CONFIG_PM_SLEEP) || !IS_ENABLED(CONFIG_APPLE_SOC_SLEEP))
+		kunit_skip(test, "CONFIG_PM_SLEEP or CONFIG_APPLE_SOC_SLEEP disabled");
+
+	macsmc_test_attach_dev(test, ctx);
+	kunit_activate_static_stub(test, apple_smc_ap_power, macsmc_test_ap_power);
+	kunit_activate_static_stub(test, apple_smc_read, macsmc_test_lid_read);
+	kunit_activate_static_stub(test, apple_sleep_wake_smc_only,
+				   macsmc_test_wake_smc_only);
+	/* The policy path checks its writes (waka, pmVC): they answer 0. */
+	ctx->result = 0;
+	ctx->smc.dark_wake_mask = BIT_ULL(42); /* USB-C_plug */
+	ctx->smc.sleep_policy = &macsmc_test_policy;
+
+	/* The PMU's RTC alarm woke the SoC; MBSW still names USB-C_plug: a full wake. */
+	macsmc_test_smc_woke_alone = false;
+	pm_suspend_clear_flags();
+	ctx->record = BIT_ULL(42);
+	apple_smc_sleep_wake(&ctx->smc, false);
+	KUNIT_EXPECT_FALSE(test, pm_dark_wake());
+	KUNIT_EXPECT_EQ(test, ctx->smc.dark_wakes, 0U);
+
+	/* The SMC alone woke it for USB-C_plug: a dark wake. */
+	macsmc_test_smc_woke_alone = true;
+	pm_suspend_clear_flags();
+	apple_smc_sleep_wake(&ctx->smc, false);
+	KUNIT_EXPECT_TRUE(test, pm_dark_wake());
+	KUNIT_EXPECT_EQ(test, ctx->smc.dark_wakes, 1U);
+
+	macsmc_test_smc_woke_alone = false;
+	ctx->smc.sleep_policy = NULL;
+	ctx->smc.dark_wakes = 0;
+	pm_suspend_clear_flags();
+}
+
+static void macsmc_wktp_dark_wake_post_suspend_test(struct kunit *test)
+{
+	struct macsmc_test_context *ctx = test->priv;
+	struct device *dev = macsmc_test_attach_dev(test, ctx);
+
+	if (!IS_ENABLED(CONFIG_PM_SLEEP))
+		kunit_skip(test, "CONFIG_PM_SLEEP disabled");
+
+	/*
+	 * Dark wake preserves wake_silent and defers WKTP restore; if the next
+	 * suspend prepare fails before SMC, PM_POST_SUSPEND must restore WKTP
+	 * and reset dark-wake counters without needing a second .complete().
+	 */
+	ctx->smc.has_wktp = true;
+	ctx->smc.wake_silent = true;
+	ctx->smc.dark_wakes = 2;
+	ctx->smc.radio_dark_wakes = 1;
+	pm_suspend_clear_flags();
+	pm_set_dark_wake();
+	apple_smc_complete(dev);
+	KUNIT_EXPECT_EQ(test, ctx->calls, 0U);
+	KUNIT_EXPECT_TRUE(test, ctx->smc.wake_silent);
+	KUNIT_EXPECT_TRUE(test, ctx->smc.wktp_dark_pending);
+
+	pm_suspend_clear_flags();
+	apple_smc_pm_post_suspend(&ctx->smc);
+	KUNIT_EXPECT_EQ(test, ctx->calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->last_write_key, SMC_KEY(WKTP));
+	KUNIT_EXPECT_EQ(test, ctx->last_write_byte, (u8)SMC_WAKE_TYPE_FULL);
+	KUNIT_EXPECT_FALSE(test, ctx->smc.wake_silent);
+	KUNIT_EXPECT_FALSE(test, ctx->smc.wktp_dark_pending);
+	KUNIT_EXPECT_EQ(test, ctx->smc.dark_wakes, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->smc.radio_dark_wakes, 0U);
+
+	/* Repeated PM_POST_SUSPEND is a no-op once unwound. */
+	apple_smc_pm_post_suspend(&ctx->smc);
+	KUNIT_EXPECT_EQ(test, ctx->calls, 1U);
+
+	/* wake_silent without has_wktp still unwinds through apple_smc_wake_full(). */
+	ctx->calls = 0;
+	ctx->smc.has_wktp = false;
+	ctx->smc.wake_silent = true;
+	apple_smc_pm_post_suspend(&ctx->smc);
+	KUNIT_EXPECT_EQ(test, ctx->calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->last_write_key, SMC_KEY(WKTP));
+	KUNIT_EXPECT_EQ(test, ctx->last_write_byte, (u8)SMC_WKTP_AWAKE);
+	KUNIT_EXPECT_FALSE(test, ctx->smc.wake_silent);
+
+	/* Quarantined SMC keeps WKTP untouched in PM_POST_SUSPEND too. */
+	ctx->calls = 0;
+	ctx->smc.has_wktp = true;
+	ctx->smc.wktp_dark_pending = true;
+	ctx->smc.wake_silent = true;
+	ctx->smc.saved_enabled = true;
+	ctx->smc.saved_recovery = true;
+	apple_smc_pm_post_suspend(&ctx->smc);
 	KUNIT_EXPECT_EQ(test, ctx->calls, 0U);
 }
 
@@ -692,7 +859,33 @@ static void macsmc_wifibt_wake_bit_test(struct kunit *test)
 							   BIT_ULL(63), "wifibt"));
 }
 
+/* Only a board's own table (apple,wake-reason-names) says the SMC relays the radio's wake. */
+static void macsmc_radio_wake_relay_test(struct kunit *test)
+{
+	static const struct apple_smc_wake_reason no_wifibt[] = {
+		{ 8, "lid" }, { }
+	};
+	static const struct apple_smc_wake_reason with_wifibt[] = {
+		{ 8, "lid" }, { 13, "wifibt" }, { }
+	};
+	struct macsmc_test_context *ctx = test->priv;
+
+	/* The built-in fallback names wifibt (bit 23), but describes no board. */
+	ctx->smc.wake_reasons = apple_smc_t8140_wake_reasons;
+	ctx->smc.wake_reasons_described = false;
+	KUNIT_EXPECT_EQ(test, apple_smc_wake_reason_bit(&ctx->smc, "wifibt"), 23);
+	KUNIT_EXPECT_FALSE(test, apple_smc_radio_wake_relay(&ctx->smc));
+
+	ctx->smc.wake_reasons = no_wifibt;
+	ctx->smc.wake_reasons_described = true;
+	KUNIT_EXPECT_FALSE(test, apple_smc_radio_wake_relay(&ctx->smc));
+
+	ctx->smc.wake_reasons = with_wifibt;
+	KUNIT_EXPECT_TRUE(test, apple_smc_radio_wake_relay(&ctx->smc));
+}
+
 static struct kunit_case macsmc_parser_cases[] = {
+	KUNIT_CASE(macsmc_radio_wake_relay_test),
 	KUNIT_CASE(macsmc_key_info_lock_test),
 	KUNIT_CASE(macsmc_key_index_test),
 	KUNIT_CASE(macsmc_key_error_test),
@@ -714,6 +907,9 @@ static struct kunit_case macsmc_parser_cases[] = {
 	KUNIT_CASE(macsmc_wktp_probe_test),
 	KUNIT_CASE(macsmc_wktp_full_wake_test),
 	KUNIT_CASE(macsmc_wktp_dark_wake_test),
+	KUNIT_CASE(macsmc_wktp_dark_wake_post_suspend_test),
+	KUNIT_CASE(macsmc_dark_wake_no_policy_test),
+	KUNIT_CASE(macsmc_dark_wake_policy_test),
 	KUNIT_CASE(macsmc_wktp_quarantined_test),
 	KUNIT_CASE(macsmc_saved_late_notice_test),
 	KUNIT_CASE(macsmc_telemetry_only_test),
