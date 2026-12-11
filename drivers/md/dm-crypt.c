@@ -182,6 +182,7 @@ struct crypt_config {
 	struct kcryptd_pcore_worker *pcore_workers;
 	struct hlist_node pcore_cpuhp_node;
 	unsigned int nr_pcores;
+	unsigned long pcore_min_cap;
 	atomic_t pcore_rr;
 #if IS_ENABLED(CONFIG_CRYPTO_AES_ARM64_CE_BLK)
 	arm64_ce_aes_xts_plain64_segs_fn fast_xts_crypt_segs;
@@ -2437,6 +2438,8 @@ static void kcryptd_queue_crypt_now(struct dm_crypt_io *io)
 				continue;
 			if (!cpu_online(cand))
 				continue;
+			if (arch_scale_cpu_capacity(cand) < cc->pcore_min_cap)
+				continue;
 
 			is_remote = !prefer_remote ||
 				    topology_cluster_id(cand) != cur_cluster;
@@ -3526,7 +3529,7 @@ static bool crypt_can_fast_xts(struct crypt_config *cc)
  */
 static void crypt_init_pcore_workers(struct crypt_config *cc)
 {
-	unsigned long smallest = SCHED_CAPACITY_SCALE, largest = 0;
+	unsigned long smallest = SCHED_CAPACITY_SCALE, largest = 0, min_cap;
 	unsigned long *caps;
 	unsigned int cpu, count = 0, idx = 0;
 
@@ -3550,12 +3553,17 @@ static void crypt_init_pcore_workers(struct crypt_config *cc)
 		goto out_free_caps;
 
 	/*
-	 * Require at least half of top core capacity so 3-tier heterogeneous
-	 * SoCs (e.g. efficiency / mid / top cores) do not spill bulk crypto
-	 * onto slow cores, and tag top-tier cores for primary dispatch.
+	 * Admit every high-capacity core (>= 2/3 of peak capacity). This keeps
+	 * efficiency cores excluded on big.LITTLE SoCs once cpufreq normalizes
+	 * capacities (e.g. Apple M2 E-cores at cap 522/1024) while admitting
+	 * all middle + super cores on multi-tier performance chips without
+	 * E-cores (e.g. Apple M5 Pro/Max at cap 754 + 1024).
 	 */
+	min_cap = DIV_ROUND_UP(largest * 2, 3);
+	cc->pcore_min_cap = min_cap;
+
 	for_each_possible_cpu(cpu) {
-		if (caps[cpu] > smallest && caps[cpu] * 2 >= largest)
+		if (caps[cpu] >= min_cap)
 			count++;
 	}
 	if (!count)
@@ -3568,7 +3576,7 @@ static void crypt_init_pcore_workers(struct crypt_config *cc)
 	for_each_possible_cpu(cpu) {
 		struct kthread_worker *kw;
 
-		if (caps[cpu] <= smallest || caps[cpu] * 2 < largest)
+		if (caps[cpu] < min_cap)
 			continue;
 		if (idx >= count)
 			break;
