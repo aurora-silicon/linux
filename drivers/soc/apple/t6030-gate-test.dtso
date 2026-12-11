@@ -186,6 +186,14 @@
 
 				t6030-ane {
 					compatible = "apple,t6030-ane";
+					power-domains = <&t6030_ps_disp_sys>, <&t6030_ps_disp_fe>,
+							<&t6030_ps_disp_sys>, <&t6030_ps_disp_fe>,
+							<&t6030_ps_disp_sys>;
+				};
+
+				/* Not the ANE's five domains: its driver couldn't name the request. */
+				t6030-ane-odd {
+					compatible = "apple,t6030-ane";
 					power-domains = <&t6030_ps_disp_sys>, <&t6030_ps_disp_fe>;
 				};
 

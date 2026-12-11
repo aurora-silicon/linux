@@ -1086,35 +1086,43 @@ static int __init gate_set_bytes(struct of_changeset *cs, struct device_node *np
 
 /*
  * The T6030 engines with a PMP request of their own in the overlay: the
- * request's report entry (reg, the engine's soc-device record), and whether
- * an engine with one unnamed power domain names it "core" (the JPEG and AVD
- * drivers find their request by the names "core" and "perf").
+ * request's report entry (reg, the engine's soc-device record) and, for an
+ * engine whose driver finds the request by name while its power domains are
+ * unnamed, how many domains it has and the names to give them, "perf" last.
+ * The JPEG and AVD drivers look up "core" and "perf"; the ANE's H16 backend
+ * takes a sixth domain only when it is named "perf" (ane_h16_acquire()), with
+ * its own five named as T6041's are.
  */
 struct gate_t6030_engine {
 	const char *compat;
 	u32 entry;
-	bool name_core;
+	int unnamed;
+	const char *names;
+	int names_len;
 };
 
+static const char gate_ane_names[] __initconst = "sys\0cpu\0mpm\0td\0base\0perf";
+static const char gate_core_perf[] __initconst = "core\0perf";
+
 static const struct gate_t6030_engine gate_t6030_engines[] __initconst = {
-	{ "apple,t6030-ane", 0x5, false },
-	{ "apple,t6030-isp", 0x6, false },
-	{ "apple,t6030-ave", 0xa, false },
-	{ "apple,t6030-avd", 0xb, true },
-	{ "apple,t6030-scaler", 0xc, false },
-	{ "apple,t6030-jpeg", 0xd, true },
+	{ "apple,t6030-ane", 0x5, 5, gate_ane_names, sizeof(gate_ane_names) },
+	{ "apple,t6030-isp", 0x6 },
+	{ "apple,t6030-ave", 0xa },
+	{ "apple,t6030-avd", 0xb, 1, gate_core_perf, sizeof(gate_core_perf) },
+	{ "apple,t6030-scaler", 0xc },
+	{ "apple,t6030-jpeg", 0xd, 1, gate_core_perf, sizeof(gate_core_perf) },
 };
 
 /*
  * Adds the PMP request @entry after @np's own power domains, named "perf" when
  * the domains are named, so the engine's driver makes the request while the
- * engine runs. An engine whose domains are not all single-cell, or that lists
- * the request already, is left as it is.
+ * engine runs. An engine whose domains are not all single-cell, that lists
+ * the request already, or whose driver needs names it can't be given (an
+ * unexpected count of unnamed domains) is left as it is.
  */
 static int __init gate_t6030_engine_link(struct of_changeset *cs, struct device_node *np,
 					 const struct gate_t6030_engine *e, phandle entry)
 {
-	static const char core_perf[] = "core\0perf";
 	const char *names;
 	const __be32 *pd;
 	int len, nlen, n, i, ret;
@@ -1132,6 +1140,8 @@ static int __init gate_t6030_engine_link(struct of_changeset *cs, struct device_
 			return 0;
 	names = of_get_property(np, "power-domain-names", &nlen);
 	if (names && of_property_count_strings(np, "power-domain-names") != n)
+		return 0;
+	if (!names && e->names && n != e->unnamed)
 		return 0;
 
 	pds = kmalloc_array(n + 1, sizeof(*pds), GFP_KERNEL);
@@ -1152,8 +1162,8 @@ static int __init gate_t6030_engine_link(struct of_changeset *cs, struct device_
 		memcpy(nv + nlen, "perf", sizeof("perf"));
 		ret = gate_set_bytes(cs, np, "power-domain-names", nv, nlen + sizeof("perf"));
 		kfree(nv);
-	} else if (e->name_core && n == 1) {
-		ret = gate_set_bytes(cs, np, "power-domain-names", core_perf, sizeof(core_perf));
+	} else if (e->names) {
+		ret = gate_set_bytes(cs, np, "power-domain-names", e->names, e->names_len);
 	}
 	return ret;
 }

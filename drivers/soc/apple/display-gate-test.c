@@ -787,6 +787,7 @@ static void __init gt_expect_engine(struct kunit *test, const char *path, int ow
 static void __init gate_t6030_engine_requests(struct kunit *test)
 {
 	static const char *const core_perf[] = { "core", "perf" };
+	static const char *const ane[] = { "sys", "cpu", "mpm", "td", "base", "perf" };
 	static const char *const ave[] = { "dma", "pipe4", "perf" };
 
 	gt_run(test);
@@ -796,7 +797,8 @@ static void __init gate_t6030_engine_requests(struct kunit *test)
 	gt_expect_engine(test, "/soc/t6030-ave", 2, 0xa, ave, 3);
 	gt_expect_engine(test, "/soc/t6030-avd", 1, 0xb, core_perf, 2);
 	gt_expect_engine(test, "/soc/t6030-scaler", 2, 0xc, NULL, 0);
-	gt_expect_engine(test, "/soc/t6030-ane", 2, 0x5, NULL, 0);
+	gt_expect_engine(test, "/soc/t6030-ane", 5, 0x5, ane, 6);
+	gt_expect_engine(test, "/soc/t6030-ane-odd", 2, 0, NULL, 0);
 	gt_expect_engine(test, "/soc/t6030-isp", 1, 0, NULL, 0);
 }
 
@@ -808,7 +810,8 @@ static void __init gate_t6030_engines_untouched(struct kunit *test)
 	gt_expect_untouched(test);
 	gt_expect_engine(test, "/soc/t6030-jpeg0", 1, 0, NULL, 0);
 	gt_expect_engine(test, "/soc/t6030-ave", 2, 0, NULL, 0);
-	gt_expect_engine(test, "/soc/t6030-ane", 2, 0, NULL, 0);
+	gt_expect_engine(test, "/soc/t6030-ane", 5, 0, NULL, 0);
+	gt_expect_engine(test, "/soc/t6030-ane-odd", 2, 0, NULL, 0);
 	KUNIT_EXPECT_EQ(test, of_property_count_strings(gt_node(test, "/soc/t6030-jpeg0"),
 							"power-domain-names"), -EINVAL);
 }
