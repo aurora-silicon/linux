@@ -3231,10 +3231,11 @@ static int dcp_assert_hpd_before_link_wait(struct apple_dcp *dcp, u32 port,
  * link that never came up was withdrawn and the firmware acknowledged that.
  * With a @session, every step checks that it is still the live one, and a
  * revoked session returns -ESTALE without touching the new one's state.
+ * @cold_converter says that the HDMI converter was just powered up.
  */
 static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable,
 				const struct dcp_fabric_session *session, bool cable,
-				bool recovery)
+				bool recovery, bool cold_converter)
 {
 	/* T8122 dcpext: HPD only after the link wait, see dcp_ext_dptx_607() */
 	bool late_hpd = dcp_ext_dptx_607(dcp);
@@ -3249,7 +3250,7 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 	 */
 	bool dp2hdmi = dcp->hdmi_hpd && !dcp_is_typec_output(dcp) &&
 		       (dcp->fw_compat == DCP_FIRMWARE_V_13_5 || dcp->rtkit_adopted);
-	bool compact, withdrawn;
+	bool compact, withdrawn = false;
 	unsigned long timeout;
 	u64 generation;
 	u8 dfp_port;
@@ -3441,10 +3442,18 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 	}
 	timeout = dcp_uses_t6020_tunnel_flow(dcp) ?
 		  DPTX_TUNNEL_CONNECT_TIMEOUT : DPTX_CONNECT_TIMEOUT;
-	ret = dcp_dptx_wait_linkcfg(dcp, port, timeout,
-				    !compact && !late_hpd &&
-				    dcp_watches_tunnel_withdrawal(),
-				    &withdrawn);
+	/*
+	 * A converter just powered up needs longer to boot than this wait,
+	 * and its port does not need the link configuration (below): do not
+	 * hold the caller's locks for a wait that cannot succeed.
+	 */
+	if (dp2hdmi && cold_converter)
+		ret = 0;
+	else
+		ret = dcp_dptx_wait_linkcfg(dcp, port, timeout,
+					    !compact && !late_hpd &&
+					    dcp_watches_tunnel_withdrawal(),
+					    &withdrawn);
 	/* A revoked wait must not disconnect or publish readiness for a new session. */
 	if (!dcp_connect_session_valid(dcp, session, cable, recovery))
 		return -ESTALE;
@@ -3654,7 +3663,7 @@ static int dcp_external_link_locked(struct apple_dcp *dcp)
 		return dcp->external_error;
 	if (!dcp->external_cable)
 		return -ENODEV;
-	ret = dcp_dptx_connect_raw(dcp, 0, &retryable, NULL, false, false);
+	ret = dcp_dptx_connect_raw(dcp, 0, &retryable, NULL, false, false, false);
 	if (ret && !retryable)
 		dcp->external_error = ret;
 	return ret;
@@ -4119,6 +4128,7 @@ irqreturn_t dcp_desktop_dp2hdmi_hpd(struct apple_dcp *dcp)
 int dcp_dptx_connect(struct apple_dcp *dcp, u32 port)
 {
 	struct dcp_fabric_session session = {};
+	bool cold = false;
 	int ret;
 
 	ret = dcp_ext_idle_wake(dcp);
@@ -4131,17 +4141,18 @@ int dcp_dptx_connect(struct apple_dcp *dcp, u32 port)
 
 	/* The converter of the HDMI output is powered down while no display is attached. */
 	if (!dcp_is_typec_output(dcp))
-		dcp_fabric_hdmi_converter_wake(dcp);
+		cold = dcp_fabric_hdmi_converter_wake(dcp);
 
 	if (!dcp_is_retained_external(dcp)) {
 		if (dcp_typec_sessionless(dcp)) {
-			ret = dcp_dptx_connect_raw(dcp, port, NULL, NULL, false, false);
+			ret = dcp_dptx_connect_raw(dcp, port, NULL, NULL, false, false,
+						   cold);
 		} else {
 			scoped_guard(mutex, &dcp->hpd_mutex)
 				session = dcp_session_locked(dcp);
 			/* A tunnel's connection also needs its cable; DP-alt/HDMI do not. */
 			ret = dcp_dptx_connect_raw(dcp, port, NULL, &session,
-						   !!session.cookie, false);
+						   !!session.cookie, false, cold);
 		}
 		if (!ret && !port)
 			ret = dcp_dptx_connect_tile(dcp);
@@ -4577,7 +4588,7 @@ static void dcp_typec_reconnect_work(struct work_struct *work)
 			if (!dcp_session_valid_locked(dcp, session, true))
 				return;
 		}
-		ret = dcp_dptx_connect_raw(dcp, 0, NULL, &session, true, recovery);
+		ret = dcp_dptx_connect_raw(dcp, 0, NULL, &session, true, recovery, false);
 		if (!ret)
 			ret = dcp_dptx_connect_tile(dcp);
 		if (dcp_t8132_ext_hw(dcp) && ret && ret != -ESTALE)
@@ -5490,7 +5501,7 @@ int dcp_dptx_recover_irq(struct apple_dcp *dcp)
 	mutex_unlock(&dcp->hpd_mutex);
 
 	/* Another delivered IRQ must confirm release before a failed attempt retries. */
-	return dcp_dptx_connect_raw(dcp, 0, NULL, checked, true, true);
+	return dcp_dptx_connect_raw(dcp, 0, NULL, checked, true, true, false);
 
 out_unlock:
 	mutex_unlock(&dcp->hpd_mutex);

@@ -1622,19 +1622,23 @@ static bool dcp_hdmi_converter_set(struct apple_dcp *dcp, bool on)
 
 /*
  * An HDMI display is about to be connected: power its converter if it was
- * down. It needs a little over two seconds to boot, so the connect's wait
- * for the link configuration runs out first. On this connector that is not
- * an error: the port stays connected, and the firmware raises HPD once the
- * converter answers.
+ * down, and return true if it was. It needs a little over two seconds to
+ * boot, longer than the connect's wait for the link configuration, so that
+ * connect does not wait. On this connector that is not an error: the port
+ * stays connected, and the firmware raises HPD once the converter answers.
  */
-void dcp_fabric_hdmi_converter_wake(struct apple_dcp *dcp)
+bool dcp_fabric_hdmi_converter_wake(struct apple_dcp *dcp)
 {
+	bool cold;
+
 	if (!dcp->dp2hdmi_pwren)
-		return;
-	if (dcp_hdmi_converter_set(dcp, true))
+		return false;
+	cold = dcp_hdmi_converter_set(dcp, true);
+	if (cold)
 		dev_info(dcp->dev, "HDMI: display attached, converter powered up\n");
 	/* A connect with no display there does not keep it powered. */
 	dcp_fabric_hdmi_converter_idle(dcp);
+	return cold;
 }
 
 /* HPD was sampled: no display starts the power-down delay, a display ends it. */
