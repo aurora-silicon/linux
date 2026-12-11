@@ -406,18 +406,20 @@ void aescfb_encrypt(const struct aes_enckey *key, u8 *dst, const u8 *src,
 void aescfb_decrypt(const struct aes_enckey *key, u8 *dst, const u8 *src,
 		    int len, const u8 iv[AES_BLOCK_SIZE]);
 
-#if IS_REACHABLE(CONFIG_CRYPTO_AES_ARM64_CE_BLK)
+#if IS_ENABLED(CONFIG_CRYPTO_AES_ARM64_CE_BLK)
 struct crypto_skcipher;
 struct arm64_xts_seg {
 	u8 *dst;
 	const u8 *src;
 	unsigned int len;
 };
-void arm64_ce_aes_xts_plain64_crypt(struct crypto_skcipher *tfm,
-				    u8 *dst, const u8 *src,
-				    unsigned int nbytes,
-				    unsigned int sector_size,
-				    u64 iv_sector, u64 iv_step, bool encrypt);
+
+typedef void (*arm64_ce_aes_xts_plain64_segs_fn)(struct crypto_skcipher *tfm,
+						 const struct arm64_xts_seg *segs,
+						 unsigned int nr_segs,
+						 unsigned int sector_size,
+						 u64 iv_sector, u64 iv_step,
+						 bool encrypt);
 void arm64_ce_aes_xts_plain64_crypt_segs(struct crypto_skcipher *tfm,
 					 const struct arm64_xts_seg *segs,
 					 unsigned int nr_segs,

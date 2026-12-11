@@ -597,78 +597,33 @@ static int __maybe_unused xts_decrypt(struct skcipher_request *req)
 }
 
 #ifdef USE_V8_CRYPTO_EXTENSIONS
-static void arm64_ce_aes_xts_plain64_run(const u32 *rk1, const u32 *rk2,
-					 int rounds, u8 *dst, const u8 *src,
-					 unsigned int nbytes,
-					 unsigned int sector_size,
-					 u64 *iv_sector, u64 iv_step,
-					 bool encrypt, u8 *tweaks)
+#define ARM64_XTS_TWEAK_BATCH 16U
+
+static void arm64_ce_aes_xts_plain64_fallback(const u32 *rk1, const u32 *rk2,
+					      int rounds, u8 *dst,
+					      const u8 *src,
+					      unsigned int nbytes,
+					      unsigned int sector_size,
+					      u64 *iv_sector, u64 iv_step,
+					      bool encrypt, __le64 *tweaks)
 {
-	if (unlikely(!sector_size))
-		return;
-
-	if (likely((sector_size & 127) == 0)) {
-		while (nbytes >= sector_size) {
-			unsigned int batch = min(nbytes / sector_size, 32U);
-			unsigned int bytes = batch * sector_size;
-			unsigned int i;
-
-			for (i = 0; i < batch; i++) {
-				*(__le64 *)&tweaks[i * AES_BLOCK_SIZE] =
-					cpu_to_le64(*iv_sector);
-				*(__le64 *)&tweaks[i * AES_BLOCK_SIZE + 8] = 0;
-				*iv_sector += iv_step;
-			}
-			ce_aes_ecb_encrypt(tweaks, tweaks, rk2, rounds, batch);
-			if (encrypt)
-				ce_aes_xts_encrypt_pretw(dst, src, rk1, rounds,
-							 sector_size, tweaks,
-							 batch);
-			else
-				ce_aes_xts_decrypt_pretw(dst, src, rk1, rounds,
-							 sector_size, tweaks,
-							 batch);
-			dst += bytes;
-			src += bytes;
-			nbytes -= bytes;
-		}
-		return;
-	}
+	u8 *tw = (u8 *)tweaks;
 
 	while (nbytes >= sector_size) {
-		*(__le64 *)tweaks = cpu_to_le64(*iv_sector);
-		*(__le64 *)(tweaks + 8) = 0;
+		tweaks[0] = cpu_to_le64(*iv_sector);
+		tweaks[1] = 0;
 		if (encrypt)
 			ce_aes_xts_encrypt(dst, src, rk1, rounds,
-					   sector_size, rk2, tweaks, 1);
+					   sector_size, rk2, tw, 1);
 		else
 			ce_aes_xts_decrypt(dst, src, rk1, rounds,
-					   sector_size, rk2, tweaks, 1);
+					   sector_size, rk2, tw, 1);
 		dst += sector_size;
 		src += sector_size;
 		nbytes -= sector_size;
 		*iv_sector += iv_step;
 	}
 }
-
-void arm64_ce_aes_xts_plain64_crypt(struct crypto_skcipher *tfm,
-				    u8 *dst, const u8 *src,
-				    unsigned int nbytes,
-				    unsigned int sector_size,
-				    u64 iv_sector, u64 iv_step, bool encrypt)
-{
-	struct crypto_aes_xts_ctx *ctx = crypto_skcipher_ctx(tfm);
-	int rounds = 6 + ctx->key1.key_length / 4;
-	const u32 *rk1 = encrypt ? ctx->key1.key_enc : ctx->key1.key_dec;
-	const u32 *rk2 = ctx->key2.key_enc;
-	u8 tweaks[32 * AES_BLOCK_SIZE];
-
-	scoped_ksimd()
-		arm64_ce_aes_xts_plain64_run(rk1, rk2, rounds, dst, src,
-					     nbytes, sector_size, &iv_sector,
-					     iv_step, encrypt, tweaks);
-}
-EXPORT_SYMBOL_GPL(arm64_ce_aes_xts_plain64_crypt);
 
 void arm64_ce_aes_xts_plain64_crypt_segs(struct crypto_skcipher *tfm,
 					 const struct arm64_xts_seg *segs,
@@ -681,7 +636,8 @@ void arm64_ce_aes_xts_plain64_crypt_segs(struct crypto_skcipher *tfm,
 	int rounds = 6 + ctx->key1.key_length / 4;
 	const u32 *rk1 = encrypt ? ctx->key1.key_enc : ctx->key1.key_dec;
 	const u32 *rk2 = ctx->key2.key_enc;
-	u8 tweaks[64 * AES_BLOCK_SIZE];
+	__le64 tweaks[ARM64_XTS_TWEAK_BATCH * 2];
+	u8 *tw = (u8 *)tweaks;
 	unsigned int s;
 
 	if (unlikely(!sector_size))
@@ -689,52 +645,92 @@ void arm64_ce_aes_xts_plain64_crypt_segs(struct crypto_skcipher *tfm,
 
 	scoped_ksimd() {
 		if (likely((sector_size & 127) == 0)) {
-			unsigned int total_sectors = 0;
+			unsigned int seg_idx = 0;
+			unsigned int seg_off = 0;
 
-			for (s = 0; s < nr_segs; s++)
-				total_sectors += segs[s].len / sector_size;
+			while (seg_idx < nr_segs) {
+				unsigned int s_start = seg_idx;
+				unsigned int off_start = seg_off;
+				unsigned int batch = 0;
+				unsigned int i, tw_off = 0;
 
-			if (likely(total_sectors && total_sectors <= 64)) {
-				unsigned int i, off = 0;
+				while (seg_idx < nr_segs &&
+				       batch < ARM64_XTS_TWEAK_BATCH) {
+					unsigned int rem = (segs[seg_idx].len - seg_off) /
+							   sector_size;
+					unsigned int take = min(rem,
+								ARM64_XTS_TWEAK_BATCH - batch);
 
-				for (i = 0; i < total_sectors; i++) {
-					*(__le64 *)&tweaks[i * AES_BLOCK_SIZE] =
-						cpu_to_le64(iv_sector);
-					*(__le64 *)&tweaks[i * AES_BLOCK_SIZE + 8] = 0;
+					if (!take) {
+						seg_idx++;
+						seg_off = 0;
+						continue;
+					}
+					batch += take;
+					seg_off += take * sector_size;
+					if (seg_off + sector_size > segs[seg_idx].len) {
+						seg_idx++;
+						seg_off = 0;
+					}
+				}
+				if (!batch)
+					break;
+
+				for (i = 0; i < batch; i++) {
+					tweaks[2 * i] = cpu_to_le64(iv_sector);
+					tweaks[2 * i + 1] = 0;
 					iv_sector += iv_step;
 				}
-				ce_aes_ecb_encrypt(tweaks, tweaks, rk2, rounds,
-						   total_sectors);
-				for (s = 0; s < nr_segs; s++) {
-					unsigned int n = segs[s].len / sector_size;
+				ce_aes_ecb_encrypt(tw, tw, rk2, rounds, batch);
 
-					if (!n)
+				s = s_start;
+				i = off_start;
+				while (tw_off < batch) {
+					unsigned int rem = (segs[s].len - i) / sector_size;
+					unsigned int take = min(rem, batch - tw_off);
+
+					if (!take) {
+						s++;
+						i = 0;
 						continue;
+					}
 					if (encrypt)
 						ce_aes_xts_encrypt_pretw(
-							segs[s].dst, segs[s].src,
+							segs[s].dst + i,
+							segs[s].src + i,
 							rk1, rounds, sector_size,
-							&tweaks[off * AES_BLOCK_SIZE],
-							n);
+							tw + tw_off * AES_BLOCK_SIZE,
+							take);
 					else
 						ce_aes_xts_decrypt_pretw(
-							segs[s].dst, segs[s].src,
+							segs[s].dst + i,
+							segs[s].src + i,
 							rk1, rounds, sector_size,
-							&tweaks[off * AES_BLOCK_SIZE],
-							n);
-					off += n;
+							tw + tw_off * AES_BLOCK_SIZE,
+							take);
+					tw_off += take;
+					i += take * sector_size;
+					if (i + sector_size > segs[s].len) {
+						s++;
+						i = 0;
+					}
 				}
-				return;
 			}
+		} else {
+			for (s = 0; s < nr_segs; s++)
+				arm64_ce_aes_xts_plain64_fallback(rk1, rk2, rounds,
+								  segs[s].dst,
+								  segs[s].src,
+								  segs[s].len,
+								  sector_size,
+								  &iv_sector,
+								  iv_step,
+								  encrypt,
+								  tweaks);
 		}
-
-		for (s = 0; s < nr_segs; s++)
-			arm64_ce_aes_xts_plain64_run(rk1, rk2, rounds,
-						     segs[s].dst, segs[s].src,
-						     segs[s].len, sector_size,
-						     &iv_sector, iv_step,
-						     encrypt, tweaks);
 	}
+
+	memzero_explicit(tweaks, sizeof(tweaks));
 }
 EXPORT_SYMBOL_GPL(arm64_ce_aes_xts_plain64_crypt_segs);
 #endif

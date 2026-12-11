@@ -10,6 +10,7 @@
 
 #include <linux/arch_topology.h>
 #include <linux/completion.h>
+#include <linux/cpuhotplug.h>
 #include <linux/err.h>
 #include <linux/highmem.h>
 #include <linux/module.h>
@@ -23,6 +24,7 @@
 #include <linux/crc32.h>
 #include <linux/mempool.h>
 #include <linux/slab.h>
+#include <linux/swap.h>
 #include <linux/crypto.h>
 #include <linux/fips.h>
 #include <linux/workqueue.h>
@@ -178,8 +180,13 @@ struct crypt_config {
 	struct workqueue_struct *io_queue;
 	struct workqueue_struct *crypt_queue;
 	struct kcryptd_pcore_worker *pcore_workers;
+	struct hlist_node pcore_cpuhp_node;
 	unsigned int nr_pcores;
 	atomic_t pcore_rr;
+#if IS_ENABLED(CONFIG_CRYPTO_AES_ARM64_CE_BLK)
+	arm64_ce_aes_xts_plain64_segs_fn fast_xts_crypt_segs;
+#endif
+	bool pcore_cpuhp_registered;
 	bool fast_xts;
 	bool nonrot;
 
@@ -1528,7 +1535,7 @@ static void crypt_free_req(struct crypt_config *cc, void *req, struct bio *base_
 		crypt_free_req_skcipher(cc, req, base_bio);
 }
 
-#if IS_REACHABLE(CONFIG_CRYPTO_AES_ARM64_CE_BLK)
+#if IS_ENABLED(CONFIG_CRYPTO_AES_ARM64_CE_BLK)
 static blk_status_t crypt_convert_fast_xts(struct crypt_config *cc,
 					   struct convert_context *ctx,
 					   bool atomic)
@@ -1540,10 +1547,10 @@ static blk_status_t crypt_convert_fast_xts(struct crypt_config *cc,
 	bool encrypt = (bio_data_dir(ctx->bio_in) == WRITE);
 	u64 iv_step = large_iv ? 1 : sector_step;
 
-#ifndef CONFIG_HIGHMEM
 	while (ctx->iter_in.bi_size && ctx->iter_out.bi_size) {
 		struct arm64_xts_seg segs[16];
-		unsigned int nr_segs = 0;
+		struct page *dst_pages[16];
+		unsigned int nr_segs = 0, i;
 		u64 start_iv = large_iv ? (ctx->cc_sector >> cc->sector_shift) :
 					  ctx->cc_sector;
 
@@ -1563,6 +1570,7 @@ static blk_status_t crypt_convert_fast_xts(struct crypt_config *cc,
 			segs[nr_segs].dst = (u8 *)page_address(bv_out.bv_page) +
 					    bv_out.bv_offset;
 			segs[nr_segs].len = chunk;
+			dst_pages[nr_segs] = bv_out.bv_page;
 			nr_segs++;
 
 			n_sectors = chunk / sector_size;
@@ -1572,56 +1580,15 @@ static blk_status_t crypt_convert_fast_xts(struct crypt_config *cc,
 			bio_advance_iter(ctx->bio_out, &ctx->iter_out, chunk);
 		}
 
-		arm64_ce_aes_xts_plain64_crypt_segs(tfm, segs, nr_segs,
-						    sector_size, start_iv,
-						    iv_step, encrypt);
-		if (!atomic && in_task())
-			cond_resched();
-	}
-#else
-	while (ctx->iter_in.bi_size && ctx->iter_out.bi_size) {
-		struct bio_vec bv_in = bio_iter_iovec(ctx->bio_in, ctx->iter_in);
-		struct bio_vec bv_out = bio_iter_iovec(ctx->bio_out, ctx->iter_out);
-		unsigned int chunk = round_down(min(bv_in.bv_len, bv_out.bv_len),
-						sector_size);
-		unsigned int n_sectors;
-		u64 iv_sector;
-		u8 *src_base, *dst_base;
-
-		if (unlikely(!chunk))
-			return BLK_STS_IOERR;
-
-		n_sectors = chunk / sector_size;
-		iv_sector = large_iv ? (ctx->cc_sector >> cc->sector_shift) :
-				       ctx->cc_sector;
-
-		src_base = kmap_local_page(bv_in.bv_page);
-		if (bv_in.bv_page == bv_out.bv_page) {
-			arm64_ce_aes_xts_plain64_crypt(tfm,
-					src_base + bv_out.bv_offset,
-					src_base + bv_in.bv_offset,
-					chunk, sector_size, iv_sector,
-					iv_step, encrypt);
-		} else {
-			dst_base = kmap_local_page(bv_out.bv_page);
-			arm64_ce_aes_xts_plain64_crypt(tfm,
-					dst_base + bv_out.bv_offset,
-					src_base + bv_in.bv_offset,
-					chunk, sector_size, iv_sector,
-					iv_step, encrypt);
-			kunmap_local(dst_base);
+		cc->fast_xts_crypt_segs(tfm, segs, nr_segs, sector_size,
+					start_iv, iv_step, encrypt);
+		if (!encrypt) {
+			for (i = 0; i < nr_segs; i++)
+				flush_dcache_page(dst_pages[i]);
 		}
-		kunmap_local(src_base);
-
-		ctx->cc_sector += (u64)n_sectors * sector_step;
-		ctx->tag_offset += n_sectors;
-		bio_advance_iter(ctx->bio_in, &ctx->iter_in, chunk);
-		bio_advance_iter(ctx->bio_out, &ctx->iter_out, chunk);
-
-		if (!atomic && in_task())
+		if (!atomic && preemptible())
 			cond_resched();
 	}
-#endif
 
 	return BLK_STS_OK;
 }
@@ -1644,7 +1611,7 @@ static blk_status_t crypt_convert(struct crypt_config *cc,
 	if (reset_pending)
 		atomic_set(&ctx->cc_pending, 1);
 
-#if IS_REACHABLE(CONFIG_CRYPTO_AES_ARM64_CE_BLK)
+#if IS_ENABLED(CONFIG_CRYPTO_AES_ARM64_CE_BLK)
 	if (cc->fast_xts && reset_pending)
 		return crypt_convert_fast_xts(cc, ctx, atomic);
 #endif
@@ -1750,7 +1717,8 @@ static void crypt_free_buffer_pages(struct crypt_config *cc, struct bio *clone);
  * In order to reduce allocation overhead, we try to allocate compound pages in
  * the first pass. If they are not available, we fall back to the mempool.
  */
-static struct bio *crypt_alloc_buffer(struct dm_crypt_io *io, unsigned int size)
+static struct bio *crypt_alloc_buffer_gfp(struct dm_crypt_io *io,
+					  unsigned int size, bool nowait)
 {
 	struct crypt_config *cc = io->cc;
 	struct bio *clone;
@@ -1764,7 +1732,12 @@ retry:
 		mutex_lock(&cc->bio_alloc_lock);
 
 	clone = bio_alloc_bioset(cc->dev->bdev, nr_iovecs, io->base_bio->bi_opf,
-				 GFP_NOIO, &cc->bs);
+				 nowait ? GFP_NOWAIT : GFP_NOIO, &cc->bs);
+	if (unlikely(!clone)) {
+		if (unlikely(gfp_mask & __GFP_DIRECT_RECLAIM))
+			mutex_unlock(&cc->bio_alloc_lock);
+		return NULL;
+	}
 	clone->bi_private = io;
 	clone->bi_end_io = crypt_endio;
 	clone->bi_ioprio = io->base_bio->bi_ioprio;
@@ -1797,6 +1770,8 @@ decrease_order:
 		if (!pages) {
 			crypt_free_buffer_pages(cc, clone);
 			bio_put(clone);
+			if (nowait)
+				return NULL;
 			gfp_mask |= __GFP_DIRECT_RECLAIM;
 			order = 0;
 			goto retry;
@@ -1819,6 +1794,11 @@ have_pages:
 		mutex_unlock(&cc->bio_alloc_lock);
 
 	return clone;
+}
+
+static struct bio *crypt_alloc_buffer(struct dm_crypt_io *io, unsigned int size)
+{
+	return crypt_alloc_buffer_gfp(io, size, false);
 }
 
 static void crypt_free_buffer_pages(struct crypt_config *cc, struct bio *clone)
@@ -2380,8 +2360,47 @@ static void kcryptd_pcore_kwork(struct kthread_work *kwork)
 		kcryptd_crypt_write_convert(io);
 }
 
+static bool kcryptd_crypt_write_convert_nowait(struct dm_crypt_io *io)
+{
+	struct crypt_config *cc = io->cc;
+	struct convert_context *ctx = &io->ctx;
+	struct bio *clone;
+	blk_status_t r;
+
+	clone = crypt_alloc_buffer_gfp(io, io->base_bio->bi_iter.bi_size, true);
+	if (unlikely(!clone))
+		return false;
+
+	crypt_inc_pending(io);
+	crypt_convert_init(cc, ctx, clone, io->base_bio, io->sector);
+
+	crypt_inc_pending(io);
+	r = crypt_convert(cc, ctx, true, true);
+	if (r)
+		io->error = r;
+	if (atomic_dec_and_test(&ctx->cc_pending))
+		kcryptd_crypt_write_io_submit(io, 0);
+	crypt_dec_pending(io);
+	return true;
+}
+
+static void kcryptd_crypt_read_convert_atomic(struct dm_crypt_io *io)
+{
+	struct crypt_config *cc = io->cc;
+	blk_status_t r;
+
+	crypt_inc_pending(io);
+	crypt_convert_init(cc, &io->ctx, io->base_bio, io->base_bio, io->sector);
+	r = crypt_convert(cc, &io->ctx, true, true);
+	if (r)
+		io->error = r;
+	if (atomic_dec_and_test(&io->ctx.cc_pending))
+		kcryptd_crypt_read_done(io);
+	crypt_dec_pending(io);
+}
+
 /*
- * Dispatch bulk (> PAGE_SIZE) crypto work across dedicated performance-core
+ * Dispatch bulk (> SZ_16K) crypto work across dedicated performance-core
  * kthread workers on heterogeneous systems. Avoid the submitting CPU so
  * encryption/decryption overlaps with the caller, prefer idle performance
  * cores so workers do not queue behind active tasks, and on reads prefer
@@ -2393,6 +2412,7 @@ static void kcryptd_queue_crypt_now(struct dm_crypt_io *io)
 
 	if (cc->fast_xts && io->base_bio->bi_iter.bi_size > SZ_16K &&
 	    !(io->base_bio->bi_opf & REQ_SWAP) && !current_is_kswapd() &&
+	    !(current->flags & PF_MEMALLOC) &&
 	    cc->pcore_workers && cc->nr_pcores) {
 		unsigned int nr = cc->nr_pcores;
 		unsigned int cur = raw_smp_processor_id();
@@ -2483,9 +2503,14 @@ static void kcryptd_queue_crypt(struct dm_crypt_io *io)
 
 	if (cc->fast_xts && io->base_bio->bi_iter.bi_size <= SZ_16K &&
 	    in_task() && !irqs_disabled() &&
-	    !(io->base_bio->bi_opf & REQ_SWAP) && !current_is_kswapd()) {
-		kcryptd_crypt(&io->work);
-		return;
+	    !(io->base_bio->bi_opf & REQ_SWAP) && !current_is_kswapd() &&
+	    !(current->flags & PF_MEMALLOC)) {
+		if (bio_data_dir(io->base_bio) == READ) {
+			kcryptd_crypt_read_convert_atomic(io);
+			return;
+		}
+		if (kcryptd_crypt_write_convert_nowait(io))
+			return;
 	}
 
 	kcryptd_queue_crypt_now(io);
@@ -2927,6 +2952,54 @@ static void crypt_page_free(void *page, void *pool_data)
 	percpu_counter_sub(&cc->n_allocated_pages, 1);
 }
 
+static DEFINE_MUTEX(crypt_pcore_cpuhp_lock);
+static int crypt_pcore_cpuhp_state = -1;
+static unsigned int crypt_pcore_cpuhp_users;
+
+static int crypt_pcore_cpu_online(unsigned int cpu, struct hlist_node *node)
+{
+	struct crypt_config *cc = hlist_entry(node, struct crypt_config,
+					      pcore_cpuhp_node);
+	unsigned int i;
+
+	for (i = 0; i < cc->nr_pcores; i++) {
+		if (cc->pcore_workers[i].cpu == cpu) {
+			set_cpus_allowed_ptr(cc->pcore_workers[i].worker->task,
+					     cpumask_of(cpu));
+			break;
+		}
+	}
+	return 0;
+}
+
+static void crypt_destroy_pcore_workers(struct crypt_config *cc)
+{
+	unsigned int i;
+
+	if (!cc->pcore_workers)
+		return;
+
+	if (cc->pcore_cpuhp_registered) {
+		mutex_lock(&crypt_pcore_cpuhp_lock);
+		cpuhp_state_remove_instance_nocalls(crypt_pcore_cpuhp_state,
+						    &cc->pcore_cpuhp_node);
+		cc->pcore_cpuhp_registered = false;
+		if (--crypt_pcore_cpuhp_users == 0) {
+			cpuhp_remove_multi_state(crypt_pcore_cpuhp_state);
+			crypt_pcore_cpuhp_state = -1;
+		}
+		mutex_unlock(&crypt_pcore_cpuhp_lock);
+	}
+
+	for (i = 0; i < cc->nr_pcores; i++) {
+		if (cc->pcore_workers[i].worker)
+			kthread_destroy_worker(cc->pcore_workers[i].worker);
+	}
+	kfree(cc->pcore_workers);
+	cc->pcore_workers = NULL;
+	cc->nr_pcores = 0;
+}
+
 static void crypt_dtr(struct dm_target *ti)
 {
 	struct crypt_config *cc = ti->private;
@@ -2943,19 +3016,17 @@ static void crypt_dtr(struct dm_target *ti)
 		destroy_workqueue(cc->io_queue);
 	if (cc->crypt_queue)
 		destroy_workqueue(cc->crypt_queue);
-	if (cc->pcore_workers) {
-		unsigned int i;
-
-		for (i = 0; i < cc->nr_pcores; i++) {
-			if (cc->pcore_workers[i].worker)
-				kthread_destroy_worker(cc->pcore_workers[i].worker);
-		}
-		kfree(cc->pcore_workers);
-	}
+	crypt_destroy_pcore_workers(cc);
 
 	if (cc->workqueue_id)
 		ida_free(&workqueue_ida, cc->workqueue_id);
 
+#if IS_ENABLED(CONFIG_CRYPTO_AES_ARM64_CE_BLK)
+	if (cc->fast_xts_crypt_segs) {
+		symbol_put_addr(cc->fast_xts_crypt_segs);
+		cc->fast_xts_crypt_segs = NULL;
+	}
+#endif
 	crypt_free_tfms(cc);
 
 	bioset_exit(&cc->bs);
@@ -3424,7 +3495,7 @@ static int crypt_report_zones(struct dm_target *ti,
 
 static bool crypt_can_fast_xts(struct crypt_config *cc)
 {
-#if IS_REACHABLE(CONFIG_CRYPTO_AES_ARM64_CE_BLK)
+#if IS_ENABLED(CONFIG_CRYPTO_AES_ARM64_CE_BLK)
 	struct crypto_tfm *tfm;
 
 	if (crypt_integrity_aead(cc) || cc->tuple_size ||
@@ -3435,8 +3506,12 @@ static bool crypt_can_fast_xts(struct crypt_config *cc)
 		return false;
 
 	tfm = crypto_skcipher_tfm(cc->cipher_tfm.tfms[0]);
-	return !crypto_tfm_is_async(tfm) &&
-	       !strcmp(crypto_tfm_alg_driver_name(tfm), "xts-aes-ce");
+	if (crypto_tfm_is_async(tfm) ||
+	    strcmp(crypto_tfm_alg_driver_name(tfm), "xts-aes-ce"))
+		return false;
+
+	cc->fast_xts_crypt_segs = symbol_get(arm64_ce_aes_xts_plain64_crypt_segs);
+	return !!cc->fast_xts_crypt_segs;
 #else
 	return false;
 #endif
@@ -3444,9 +3519,10 @@ static bool crypt_can_fast_xts(struct crypt_config *cc)
 
 /*
  * On heterogeneous CPUs (reported via arch_scale_cpu_capacity()), create one
- * dedicated high-priority kthread worker per performance core with a
- * persistent full-capacity uclamp_min floor so bulk encryption/decryption
- * stays off efficiency cores and ramps cluster DVFS immediately.
+ * dedicated kthread worker per performance core with a full-capacity
+ * uclamp_min floor so bulk encryption/decryption stays off efficiency cores
+ * and ramps cluster DVFS immediately. Respect DM_CRYPT_HIGH_PRIORITY for
+ * MIN_NICE and restore CPU affinity across CPU hotplug / suspend-resume.
  */
 static void crypt_init_pcore_workers(struct crypt_config *cc)
 {
@@ -3465,6 +3541,8 @@ static void crypt_init_pcore_workers(struct crypt_config *cc)
 		unsigned long cap = arch_scale_cpu_capacity(cpu);
 
 		caps[cpu] = cap;
+		if (!cap)
+			continue;
 		smallest = min(smallest, cap);
 		largest = max(largest, cap);
 	}
@@ -3489,14 +3567,14 @@ static void crypt_init_pcore_workers(struct crypt_config *cc)
 
 	for_each_possible_cpu(cpu) {
 		struct kthread_worker *kw;
-		char name[32];
 
 		if (caps[cpu] <= smallest || caps[cpu] * 2 < largest)
 			continue;
 		if (idx >= count)
 			break;
-		snprintf(name, sizeof(name), "kcryptd_pc/%u", cpu);
-		kw = kthread_create_worker_on_cpu(cpu, 0, name);
+		kw = kthread_create_worker_on_node(0, cpu_to_node(cpu),
+						   "kcryptd_pc-%d/%u",
+						   cc->workqueue_id, cpu);
 		if (IS_ERR(kw)) {
 			while (idx--)
 				kthread_destroy_worker(cc->pcore_workers[idx].worker);
@@ -3504,7 +3582,9 @@ static void crypt_init_pcore_workers(struct crypt_config *cc)
 			cc->pcore_workers = NULL;
 			goto out_free_caps;
 		}
-		set_user_nice(kw->task, MIN_NICE);
+		kthread_bind(kw->task, cpu);
+		if (test_bit(DM_CRYPT_HIGH_PRIORITY, &cc->flags))
+			set_user_nice(kw->task, MIN_NICE);
 		kcryptd_set_worker_uclamp(kw->task, SCHED_CAPACITY_SCALE);
 		cc->pcore_workers[idx].worker = kw;
 		cc->pcore_workers[idx].cpu = cpu;
@@ -3513,6 +3593,23 @@ static void crypt_init_pcore_workers(struct crypt_config *cc)
 	}
 	cc->nr_pcores = idx;
 	atomic_set(&cc->pcore_rr, 0);
+
+	mutex_lock(&crypt_pcore_cpuhp_lock);
+	if (crypt_pcore_cpuhp_state < 0) {
+		int state = cpuhp_setup_state_multi(CPUHP_AP_ONLINE_DYN,
+						    "md/dm-crypt:online",
+						    crypt_pcore_cpu_online,
+						    NULL);
+		if (state > 0)
+			crypt_pcore_cpuhp_state = state;
+	}
+	if (crypt_pcore_cpuhp_state > 0 &&
+	    cpuhp_state_add_instance_nocalls(crypt_pcore_cpuhp_state,
+					     &cc->pcore_cpuhp_node) == 0) {
+		crypt_pcore_cpuhp_users++;
+		cc->pcore_cpuhp_registered = true;
+	}
+	mutex_unlock(&crypt_pcore_cpuhp_lock);
 
 out_free_caps:
 	kfree(caps);
