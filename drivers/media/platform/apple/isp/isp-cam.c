@@ -546,7 +546,7 @@ static int isp_add_call_sizes(struct apple_isp *isp)
 	struct isp_preset candidate;
 	u32 square = 0;
 
-	presets = devm_kcalloc(isp->dev, sources + ARRAY_SIZE(isp_call_sizes) + 1,
+	presets = devm_kcalloc(isp->dev, sources + ARRAY_SIZE(isp_call_sizes) + 2,
 			       sizeof(*presets), GFP_KERNEL);
 	if (!presets)
 		return -ENOMEM;
@@ -564,6 +564,45 @@ static int isp_add_call_sizes(struct apple_isp *isp)
 			square = max(square, side);
 	}
 	num = isp_append_size(presets, num, sources, (struct coord){ square, square });
+
+	/*
+	 * Expose the full uncropped active sensor frame (e.g. 3040x2880 on
+	 * IMX958 config 6) so userspace GPU dewarp/Center Stage can run on the
+	 * exact uncropped ISP output macOS uses without double-cropping.
+	 */
+	for (unsigned int i = 0; i < sources; i++) {
+		const struct isp_preset *src = &presets[i];
+		const struct cmd_ch_camera_config *cfg;
+		struct coord frame;
+		bool exists = false;
+
+		if (src->index >= isp->num_sensor_configs)
+			continue;
+		cfg = (const struct cmd_ch_camera_config *)
+			isp->sensor_configs[src->index].reply;
+		if (!isp_sensor_config_frame(cfg, &frame))
+			continue;
+		for (unsigned int j = 0; j < num; j++) {
+			if (presets[j].output_dim.x == frame.x &&
+			    presets[j].output_dim.y == frame.y) {
+				exists = true;
+				break;
+			}
+		}
+		if (!exists) {
+			presets[num++] = (struct isp_preset){
+				.index = src->index,
+				.input_dim = src->input_dim,
+				.crop_offset = { 0, 0 },
+				.crop_size = frame,
+				.output_dim = frame,
+				.p010 = src->p010,
+				.max_rate = src->max_rate,
+			};
+			break;
+		}
+	}
+
 	isp->presets = presets;
 	isp->num_presets = num;
 	return 0;
