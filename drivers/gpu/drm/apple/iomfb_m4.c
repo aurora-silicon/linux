@@ -1073,7 +1073,7 @@ struct dcp_m4_runtime {
 	u32 background_id;
 	bool power_started, power_done;
 	bool scanout_started, scanout_done;
-	bool qualified; /* KMS startup qualification passed; see dcp_m4_runtime_live() */
+	bool qualified; /* full checks passed; see dcp_m4_runtime_live() */
 	void *scanout_cpu;
 	struct dcp_m4_frame scanout_frame;
 	/*
@@ -1277,12 +1277,26 @@ static int dcp_m4_runtime_health(struct dcp_m4_runtime *r)
  * that, per-message, per-swap and per-frame checks are only the failure latch;
  * RTKit crashes and protocol errors still latch it asynchronously. The full
  * checks remain available on demand through scanout_probe/pmp_vote reads.
+ *
+ * An external DCP has no KMS activation: it is qualified by the first full
+ * check that passes once its startup is complete, while it runs (neither
+ * stopped nor gated), and again after each stop (iomfb_m4_ext_stop() takes the
+ * qualification away with its DARTs). Otherwise every word sent to it would
+ * walk its firmware DART, a few milliseconds each, three or four times a frame.
  */
 static int dcp_m4_runtime_live(struct dcp_m4_runtime *r)
 {
+	struct iomfb_m4 *dcp = r->dcp;
+	int ret;
+
 	if (READ_ONCE(r->qualified))
-		return READ_ONCE(r->dcp->error);
-	return dcp_m4_runtime_health(r);
+		return READ_ONCE(dcp->error);
+	ret = dcp_m4_runtime_health(r);
+	/* Pairs with the release store of r->done in startup. */
+	if (!ret && dcp->external && smp_load_acquire(&r->done) &&
+	    !READ_ONCE(dcp->gated) && !READ_ONCE(dcp->ext_stopped))
+		WRITE_ONCE(r->qualified, true);
+	return ret;
 }
 
 static int dcp_m4_runtime_send(struct dcp_m4_runtime *r, u64 word)
@@ -6689,7 +6703,8 @@ static int iomfb_m4_ext_stop(struct iomfb_m4 *dcp, bool runtime)
 		return -EALREADY;
 	if (!r || r->ext_qn || dcp->transaction.calls || !READ_ONCE(dcp->ext_dart_down))
 		return -EBUSY;
-	ret = dcp_m4_runtime_live(r);
+	/* The full checks, qualified or not: its DARTs are about to go off. */
+	ret = dcp_m4_runtime_health(r);
 	if (ret)
 		return ret;
 	/* Bound at probe: a device link cannot be added from a PM callback. */
@@ -6729,7 +6744,7 @@ static int iomfb_m4_ext_stop(struct iomfb_m4 *dcp, bool runtime)
 		    !READ_ONCE(dcp->ext_dart_down))
 			ret = -EBUSY;
 		else
-			ret = dcp_m4_runtime_live(r);
+			ret = dcp_m4_runtime_health(r);
 	}
 	if (!ret) {
 		step = "AFK drain";
@@ -6783,6 +6798,8 @@ static int iomfb_m4_ext_stop(struct iomfb_m4 *dcp, bool runtime)
 	/* From here on nothing may use the DCP's or its DARTs' registers. */
 	WRITE_ONCE(dcp->gated, true);
 	dcp->ext_stopped = true;
+	/* Stopped or unwound, it runs again only after a full check. */
+	WRITE_ONCE(r->qualified, false);
 	step = "display DART";
 	ret = iomfb_m4_ext_dart_off(dcp->ext_darts[1]);
 	if (!ret) {

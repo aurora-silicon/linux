@@ -765,7 +765,7 @@ struct apple_dart_cio { int unused; };
 struct apple_dcp_afkep { int unused; };
 struct dptx_port { bool enabled,connected; void *service; };
 struct apple_dcp { bool t8132_release_late; struct dptx_port dptxport[2]; struct apple_dcp_afkep *dptxep; };
-struct dcp_m4_runtime { unsigned count; bool ext_qn; };
+struct dcp_m4_runtime { unsigned count; bool ext_qn, qualified; };
 struct iomfb_m4 {
     struct apple_dcp *owner;
     struct device *dev;
@@ -785,6 +785,7 @@ static void trace(const char *s) { strcat(steps,s); strcat(steps," "); }
 static bool tx_open=true,rx_open=true,wake_fails;
 static void dcp_m4_failed(struct iomfb_m4 *d,int error) { if(!d->error) d->error=error; }
 static int dcp_m4_runtime_live(struct dcp_m4_runtime *r) { (void)r; return 0; }
+static int dcp_m4_runtime_health(struct dcp_m4_runtime *r) { (void)r; return 0; }
 static int dcp_m4_runtime_call(struct dcp_m4_runtime *r,unsigned method,bool remote,
     const void *in,u32 in_size,void *out,u32 out_size)
 { (void)r;(void)remote;(void)in;(void)in_size;(void)out;(void)out_size; assert(method==500); trace("A500"); return 0; }
@@ -836,9 +837,12 @@ int main(void)
     /* Idle, then a deep sleep: no service is announced during either wake. */
     for(int runtime=1;runtime>=0;runtime--) {
         steps[0]=0;
+        r.qualified=true;
         assert(!iomfb_m4_ext_stop(&dcp,runtime));
         assert(!strcmp(steps,"A500 idle stop dart-off dart-off cpu-off "));
         assert(dcp.ext_stopped && dcp.gated && dcp.ext_idle_stopped==runtime && !tx_open);
+        /* Its DARTs went off: it runs again only after a full check. */
+        assert(!r.qualified);
         assert(owner.dptxport[0].enabled && owner.dptxport[0].service==&ep);
         steps[0]=0;
         assert(!iomfb_m4_ext_start(&dcp,runtime));
@@ -853,6 +857,63 @@ int main(void)
     assert(iomfb_m4_ext_start(&dcp,true)==-ETIMEDOUT);
     assert(dcp.error==-ETIMEDOUT && dcp.gated && !tx_open && !rx_open);
     puts("PASS an external DCP's DPTX ports stay across its stop and retained wake, idle or asleep");
+    return 0;
+}
+'''
+
+
+def ext_qualify(root):
+    """An external DCP runs the full checks (its firmware DART walk) until one
+    passes once it has started and runs, then only the failure latch, as the
+    internal DCP after its KMS activation; a stop takes that away."""
+    backend = (root / APPLE / 'iomfb_m4.c').read_text()
+    return PREFIX + r'''
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x,v) ((x)=(v))
+#define smp_load_acquire(p) (*(p))
+struct iomfb_m4 { int error; bool external, gated, ext_stopped; };
+struct dcp_m4_runtime { struct iomfb_m4 *dcp; bool done, qualified; };
+static int checks, check_error;
+static int dcp_m4_runtime_health(struct dcp_m4_runtime *r)
+{ checks++; return r->dcp->error ?: check_error; }
+''' + block(backend, 'static int dcp_m4_runtime_live(') + r'''
+int main(void)
+{
+    struct iomfb_m4 internal = {0}, ext = { .external = true };
+    struct dcp_m4_runtime ri = { .dcp = &internal, .done = true };
+    struct dcp_m4_runtime r = { .dcp = &ext };
+
+    /* The internal DCP is qualified by its KMS activation only. */
+    assert(!dcp_m4_runtime_live(&ri) && !dcp_m4_runtime_live(&ri));
+    assert(checks == 2 && !ri.qualified);
+
+    /* An external one: not during its startup, nor while a check fails. */
+    checks = 0;
+    assert(!dcp_m4_runtime_live(&r) && checks == 1 && !r.qualified);
+    r.done = true;
+    check_error = -EIO;
+    assert(dcp_m4_runtime_live(&r) == -EIO && checks == 2 && !r.qualified);
+    check_error = 0;
+    /* Gated or stopped, a check proves nothing about the run to come. */
+    ext.gated = true;
+    assert(!dcp_m4_runtime_live(&r) && !r.qualified);
+    ext.gated = false;
+    ext.ext_stopped = true;
+    assert(!dcp_m4_runtime_live(&r) && !r.qualified);
+    ext.ext_stopped = false;
+    /* The first check that passes while it runs: then only the latch. */
+    checks = 0;
+    assert(!dcp_m4_runtime_live(&r) && checks == 1 && r.qualified);
+    for (int i = 0; i < 1000; i++)
+        assert(!dcp_m4_runtime_live(&r));
+    assert(checks == 1);
+    ext.error = -ETIMEDOUT;
+    assert(dcp_m4_runtime_live(&r) == -ETIMEDOUT && checks == 1);
+    ext.error = 0;
+    /* After a stop (iomfb_m4_ext_stop() clears it), a full check again. */
+    r.qualified = false;
+    assert(!dcp_m4_runtime_live(&r) && checks == 2 && r.qualified);
+    puts("PASS an external DCP is qualified by its first passing check while it runs, until it stops");
     return 0;
 }
 '''
