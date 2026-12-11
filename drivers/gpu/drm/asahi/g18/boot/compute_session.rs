@@ -184,14 +184,18 @@ impl G18Session {
             }
         };
         self.queue_probe.as_mut().ok_or(EIO)?.retire_application_compute(generation)?;
-        self.memory.as_mut().ok_or(EIO)?.retire_recovered_application_compute(generation)?;
-        dev_err!(self.device(), "G18_APP_RECOVERED compute={} epoch={} host={}: queue retired\n",
-            generation, recovery.epoch, recovery.host);
         // The next job needs the queue's firmware bindings as they were; a
-        // recovery may reset them. Refuse the path rather than kick into it.
+        // recovery may reset them. Check the live firmware state before
+        // retiring the host owner so a verified pool/context binding stays
+        // reusable for subsequent clients, while an unverified binding keeps
+        // any superseded pool retained and quarantines compute.
         let probe = self.queue_probe.as_mut().ok_or(EIO)?;
         let unready = probe.compute_unready(pool, command.context_id, generation + 1)?;
         let (counters, slot, scheduler, pool_words) = probe.compute_state()?;
+        self.memory.as_mut().ok_or(EIO)?
+            .retire_recovered_application_compute(generation, command.context_id, unready.is_none())?;
+        dev_err!(self.device(), "G18_APP_RECOVERED compute={} epoch={} host={}: queue retired\n",
+            generation, recovery.epoch, recovery.host);
         dev_err!(self.device(),
             "G18_APP_COMPUTE_POSTRECOVERY compute={} unready={:?} counters={:?} slot={:x?} scheduler={:x?} pool={:x?}\n",
             generation, unready, counters, slot, scheduler, pool_words);
