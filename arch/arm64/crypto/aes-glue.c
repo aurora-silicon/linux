@@ -596,6 +596,149 @@ static int __maybe_unused xts_decrypt(struct skcipher_request *req)
 	return skcipher_walk_done(&walk, 0);
 }
 
+#ifdef USE_V8_CRYPTO_EXTENSIONS
+static void arm64_ce_aes_xts_plain64_run(const u32 *rk1, const u32 *rk2,
+					 int rounds, u8 *dst, const u8 *src,
+					 unsigned int nbytes,
+					 unsigned int sector_size,
+					 u64 *iv_sector, u64 iv_step,
+					 bool encrypt, u8 *tweaks)
+{
+	if (unlikely(!sector_size))
+		return;
+
+	if (likely((sector_size & 127) == 0)) {
+		while (nbytes >= sector_size) {
+			unsigned int batch = min(nbytes / sector_size, 32U);
+			unsigned int bytes = batch * sector_size;
+			unsigned int i;
+
+			for (i = 0; i < batch; i++) {
+				*(__le64 *)&tweaks[i * AES_BLOCK_SIZE] =
+					cpu_to_le64(*iv_sector);
+				*(__le64 *)&tweaks[i * AES_BLOCK_SIZE + 8] = 0;
+				*iv_sector += iv_step;
+			}
+			ce_aes_ecb_encrypt(tweaks, tweaks, rk2, rounds, batch);
+			if (encrypt)
+				ce_aes_xts_encrypt_pretw(dst, src, rk1, rounds,
+							 sector_size, tweaks,
+							 batch);
+			else
+				ce_aes_xts_decrypt_pretw(dst, src, rk1, rounds,
+							 sector_size, tweaks,
+							 batch);
+			dst += bytes;
+			src += bytes;
+			nbytes -= bytes;
+		}
+		return;
+	}
+
+	while (nbytes >= sector_size) {
+		*(__le64 *)tweaks = cpu_to_le64(*iv_sector);
+		*(__le64 *)(tweaks + 8) = 0;
+		if (encrypt)
+			ce_aes_xts_encrypt(dst, src, rk1, rounds,
+					   sector_size, rk2, tweaks, 1);
+		else
+			ce_aes_xts_decrypt(dst, src, rk1, rounds,
+					   sector_size, rk2, tweaks, 1);
+		dst += sector_size;
+		src += sector_size;
+		nbytes -= sector_size;
+		*iv_sector += iv_step;
+	}
+}
+
+void arm64_ce_aes_xts_plain64_crypt(struct crypto_skcipher *tfm,
+				    u8 *dst, const u8 *src,
+				    unsigned int nbytes,
+				    unsigned int sector_size,
+				    u64 iv_sector, u64 iv_step, bool encrypt)
+{
+	struct crypto_aes_xts_ctx *ctx = crypto_skcipher_ctx(tfm);
+	int rounds = 6 + ctx->key1.key_length / 4;
+	const u32 *rk1 = encrypt ? ctx->key1.key_enc : ctx->key1.key_dec;
+	const u32 *rk2 = ctx->key2.key_enc;
+	u8 tweaks[32 * AES_BLOCK_SIZE];
+
+	scoped_ksimd()
+		arm64_ce_aes_xts_plain64_run(rk1, rk2, rounds, dst, src,
+					     nbytes, sector_size, &iv_sector,
+					     iv_step, encrypt, tweaks);
+}
+EXPORT_SYMBOL_GPL(arm64_ce_aes_xts_plain64_crypt);
+
+void arm64_ce_aes_xts_plain64_crypt_segs(struct crypto_skcipher *tfm,
+					 const struct arm64_xts_seg *segs,
+					 unsigned int nr_segs,
+					 unsigned int sector_size,
+					 u64 iv_sector, u64 iv_step,
+					 bool encrypt)
+{
+	struct crypto_aes_xts_ctx *ctx = crypto_skcipher_ctx(tfm);
+	int rounds = 6 + ctx->key1.key_length / 4;
+	const u32 *rk1 = encrypt ? ctx->key1.key_enc : ctx->key1.key_dec;
+	const u32 *rk2 = ctx->key2.key_enc;
+	u8 tweaks[64 * AES_BLOCK_SIZE];
+	unsigned int s;
+
+	if (unlikely(!sector_size))
+		return;
+
+	scoped_ksimd() {
+		if (likely((sector_size & 127) == 0)) {
+			unsigned int total_sectors = 0;
+
+			for (s = 0; s < nr_segs; s++)
+				total_sectors += segs[s].len / sector_size;
+
+			if (likely(total_sectors && total_sectors <= 64)) {
+				unsigned int i, off = 0;
+
+				for (i = 0; i < total_sectors; i++) {
+					*(__le64 *)&tweaks[i * AES_BLOCK_SIZE] =
+						cpu_to_le64(iv_sector);
+					*(__le64 *)&tweaks[i * AES_BLOCK_SIZE + 8] = 0;
+					iv_sector += iv_step;
+				}
+				ce_aes_ecb_encrypt(tweaks, tweaks, rk2, rounds,
+						   total_sectors);
+				for (s = 0; s < nr_segs; s++) {
+					unsigned int n = segs[s].len / sector_size;
+
+					if (!n)
+						continue;
+					if (encrypt)
+						ce_aes_xts_encrypt_pretw(
+							segs[s].dst, segs[s].src,
+							rk1, rounds, sector_size,
+							&tweaks[off * AES_BLOCK_SIZE],
+							n);
+					else
+						ce_aes_xts_decrypt_pretw(
+							segs[s].dst, segs[s].src,
+							rk1, rounds, sector_size,
+							&tweaks[off * AES_BLOCK_SIZE],
+							n);
+					off += n;
+				}
+				return;
+			}
+		}
+
+		for (s = 0; s < nr_segs; s++)
+			arm64_ce_aes_xts_plain64_run(rk1, rk2, rounds,
+						     segs[s].dst, segs[s].src,
+						     segs[s].len, sector_size,
+						     &iv_sector, iv_step,
+						     encrypt, tweaks);
+	}
+}
+EXPORT_SYMBOL_GPL(arm64_ce_aes_xts_plain64_crypt_segs);
+#endif
+
 static struct skcipher_alg aes_algs[] = { {
 #if defined(USE_V8_CRYPTO_EXTENSIONS) || !IS_ENABLED(CONFIG_CRYPTO_AES_ARM64_BS)
 	.base = {
