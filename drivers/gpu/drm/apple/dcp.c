@@ -10856,6 +10856,12 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 		dcp->hw.sink_metadata_edid = true;
 		/* Its ports where they have been opened so far, see dcp_v27_dptx_layout(). */
 		dcp->hw.dptx_endpoint = DPTX_ENDPOINT_V2;
+		/*
+		 * The DCPAV service, so HDR10 metadata and the sink's EDID, is on
+		 * the same endpoint as on T6050. Firmware 26.x keeps its own
+		 * start (dcp_start_desktop_external()).
+		 */
+		dcp->hw.dpavserv_endpoint = DPAVSERV_ENDPOINT_V2;
 	}
 	if (fw_compat == DCP_FIRMWARE_V_27_0 &&
 	    of_device_is_compatible(dev->of_node, "apple,t8132-dcpext")) {
