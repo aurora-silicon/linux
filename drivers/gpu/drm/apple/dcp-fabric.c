@@ -1846,6 +1846,19 @@ static void dcp_hdmi_process_locked(struct apple_dcp *dcp, bool recheck)
 		dcp_hdmi_poweroff_unplugged(dcp);
 }
 
+/* The desktop HDMI connect dcp_desktop_dp2hdmi_hpd() left for outside the fabric lock. */
+static void dcp_hdmi_desktop_connect(struct apple_dcp *dcp)
+{
+	bool connect;
+
+	scoped_guard(mutex, &dcp_typec_fabric_lock) {
+		connect = dcp->hdmi_desktop_connect;
+		dcp->hdmi_desktop_connect = false;
+	}
+	if (connect)
+		dcp_dptx_connect(dcp, 0);
+}
+
 static void dcp_hdmi_recheck_work(struct work_struct *work)
 {
 	struct apple_dcp *dcp = container_of(to_delayed_work(work),
@@ -1854,8 +1867,9 @@ static void dcp_hdmi_recheck_work(struct work_struct *work)
 	/* Oneshot unmask precedes thread completion. Never wait under fabric. */
 	if (dcp->hdmi_hpd_irq)
 		synchronize_irq(dcp->hdmi_hpd_irq);
-	guard(mutex)(&dcp_typec_fabric_lock);
-	dcp_hdmi_process_locked(dcp, true);
+	scoped_guard(mutex, &dcp_typec_fabric_lock)
+		dcp_hdmi_process_locked(dcp, true);
+	dcp_hdmi_desktop_connect(dcp);
 }
 
 static void dcp_hybrid_work(struct work_struct *work);
@@ -6881,8 +6895,9 @@ irqreturn_t dcp_dp2hdmi_hpd(int irq, void *data)
 	/* Desktop retries already wait this interval on the workqueue. */
 	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP)
 		msleep(DCP_HDMI_HPD_DEBOUNCE_MS);
-	guard(mutex)(&dcp_typec_fabric_lock);
-	dcp_hdmi_process_locked(dcp, false);
+	scoped_guard(mutex, &dcp_typec_fabric_lock)
+		dcp_hdmi_process_locked(dcp, false);
+	dcp_hdmi_desktop_connect(dcp);
 	return IRQ_HANDLED;
 }
 

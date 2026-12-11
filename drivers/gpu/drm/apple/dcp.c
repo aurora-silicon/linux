@@ -4127,7 +4127,12 @@ int dcp_desktop_dp2hdmi_hpd(struct apple_dcp *dcp)
 	}
 	mutex_unlock(&dcp->hpd_mutex);
 
-	dcp_dptx_connect(dcp, 0);
+	/*
+	 * The connect waits up to DPTX_CONNECT_TIMEOUT: run it after the fabric
+	 * lock is dropped (dcp_hdmi_desktop_connect()), as other DCPs hotplug
+	 * under that lock.
+	 */
+	dcp->hdmi_desktop_connect = true;
 	return 1;
 }
 
