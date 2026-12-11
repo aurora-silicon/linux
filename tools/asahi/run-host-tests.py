@@ -96,6 +96,13 @@ ASAHI_TESTS = {
                        'force-store-without-depth-buffer',
                        'drop-load-depth-bit', 'force-load-store-bit',
                        'drop-g18-feature', 'report-g17', 'colliding-bit'], []),
+    'g18-stats-tests.py': [([], PASS)] + mutations(
+        '--mutation', ['drop-26b123-protocol', 'admit-26a428-pstate',
+                       'drop-register-qualified', 'drop-stats-snapshot',
+                       'drop-detach-clear', 'drop-suspend-guard',
+                       'drop-util-unsupported', 'drop-pstate-ts-order',
+                       'drop-invalid-ts-order', 'allow-equal-ts-conflict',
+                       'drop-immediate-discard'], []),
     'g18-hw-timestamps-tests.py': [([], PASS)] + mutations(
         '--mutation', ['drop-ta-end-ptr', 'drop-ta-end-encode',
                        'drop-usage-vertex', 'drop-usage-fragment',

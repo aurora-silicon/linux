@@ -14,6 +14,7 @@ use crate::{g18::uapi::application::{G18ApplicationRender,G18RenderJobSink,G18Re
 
 pub(crate) struct ApplicationOwner {
     session: Arc<Mutex<Retained>>,
+    stats: Arc<crate::g18::stats::G18Stats>,
     failed: Arc<AtomicBool>,
     /// [`JobPath::bit`]s of paths a stranded job quarantined.
     quarantined: Arc<AtomicU32>,
@@ -174,6 +175,9 @@ impl G18DrmRuntime for ApplicationOwner {
         let uat=self.session.lock().0.as_ref().ok_or(EIO)?.uat.clone();
         uat.new_vm(id,kernel_range)?.with_t8152_lifetime()
     }
+    fn stats_reader(&self)->Option<crate::g18::stats::Reader> {
+        Some(crate::g18::stats::Reader::new(self.stats.clone()))
+    }
 }
 impl G18RenderJobSink for ApplicationOwner {
     fn submit_render(&self,vm:&mmu::Vm,render:&G18ApplicationRender)->Result<G18RenderRetirement> {
@@ -191,8 +195,9 @@ pub(crate) fn start_drm(pdev:&platform::Device<Core<'_>>,probe:T8152Probe)
     ->Result<(Arc<dyn G18Runtime>,Arc<dyn G18DrmRuntime>)> {
     if probe.stage!=STAGE_DRM {return Err(EINVAL);}
     let retained=prepare_firmware_session(pdev,probe)?;
+    let stats=retained.0.as_ref().ok_or(EIO)?.stats.clone();
     let session=Arc::pin_init(kernel::new_mutex!(retained,"G18 application session"),GFP_KERNEL)?;
-    let owner=Arc::new(ApplicationOwner {session,failed:Arc::new(AtomicBool::new(false),GFP_KERNEL)?,
+    let owner=Arc::new(ApplicationOwner {session,stats,failed:Arc::new(AtomicBool::new(false),GFP_KERNEL)?,
         quarantined:Arc::new(AtomicU32::new(0),GFP_KERNEL)?},GFP_KERNEL)?;
     owner.work(|session| {
         session.run()?;

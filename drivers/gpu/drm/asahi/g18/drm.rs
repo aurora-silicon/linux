@@ -146,6 +146,10 @@ pub(crate) trait G18DrmRuntime: G18RenderJobSink {
         -> Result<G18RenderRetirement> {
         Err(ENOTSUPP)
     }
+    /// Qualified statistics reader for `agx_stats` and DRM fdinfo.
+    fn stats_reader(&self) -> Option<crate::g18::stats::Reader> {
+        None
+    }
 }
 
 /// Adapter options fixed at registration.
@@ -208,6 +212,7 @@ pub(crate) struct G18DrmGpu {
     revision: u32,
     topology: G18Topology,
     ids: gpu::SequenceIDs,
+    stats: Option<Arc<stats::StatsSnapshot>>,
 }
 
 impl G18DrmGpu {
@@ -232,7 +237,19 @@ impl G18DrmGpu {
         };
         let submit_lock = Arc::pin_init(new_mutex!(()), GFP_KERNEL)?;
         let jobs = JobQueue::new()?;
-        Ok(Self { runtime, submit_lock, jobs, config, revision, topology, ids: Default::default() })
+        let stats = runtime
+            .stats_reader()
+            .map(|reader| {
+                Arc::new(
+                    stats::StatsSnapshot {
+                        qualified_reader: Some(stats::QualifiedReader::G18(reader)),
+                        ..Default::default()
+                    },
+                    GFP_KERNEL,
+                )
+            })
+            .transpose()?;
+        Ok(Self { runtime, submit_lock, jobs, config, revision, topology, ids: Default::default(), stats })
     }
 }
 
@@ -250,7 +267,7 @@ impl Drop for G18DrmGpu {
 // file layer adds VM_STATUS and VM_STATUS_MIRROR (supports_vm_status) and
 // SOFT_FAULTS when fault_control is 0xb; there are no queue limits.
 impl gpu::Gpu for G18DrmGpu {
-    fn stats_snapshot(&self) -> Option<Arc<stats::StatsSnapshot>> { None }
+    fn stats_snapshot(&self) -> Option<Arc<stats::StatsSnapshot>> { self.stats.clone() }
     fn raw_stats_snapshot(&self) -> Option<Arc<SpinLock<stats_raw::RawStatsSnapshot>>> { None }
     fn as_any(&self) -> &dyn core::any::Any { self }
     fn arc_as_any(self: Arc<Self>) -> Arc<dyn core::any::Any + Sync + Send> { self }
