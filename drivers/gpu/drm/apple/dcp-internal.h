@@ -1386,6 +1386,8 @@ struct apple_dcp {
 	enum dcp_hdmi_reconnect_action hdmi_reconnect_action;
 	/* A desktop HDMI connect owed once dcp_typec_fabric_lock is dropped. */
 	bool hdmi_desktop_connect;
+	/* The latest desktop HPD reading taken since that connect was drained is low. */
+	bool hdmi_desktop_low;
 	unsigned int hdmi_hpd_retries;
 	bool hdmi_s2r_reported;		/* Reported before the sleep IRQ mask. */
 	bool hdmi_release_retry;	/* Firmware still owns the reported port. */

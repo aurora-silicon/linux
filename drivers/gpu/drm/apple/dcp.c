@@ -4081,6 +4081,8 @@ int dcp_desktop_dp2hdmi_hpd(struct apple_dcp *dcp)
 	if (connected < 0)
 		return connected;
 	dev_dbg(dcp->dev, "DP2HDMI HPD connected:%d\n", connected);
+	/* The latest reading taken, for dcp_hdmi_desktop_connect(). */
+	dcp->hdmi_desktop_low = !connected;
 	if (!connected) {
 		/*
 		 * A yield outlasts HDMI blinks (a monitor reconfiguring its

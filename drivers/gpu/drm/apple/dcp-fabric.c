@@ -1857,20 +1857,30 @@ static void dcp_hdmi_desktop_connect(struct apple_dcp *dcp)
 			  !READ_ONCE(dcp->active_typec_route) &&
 			  !READ_ONCE(dcp->hdmi_yielded);
 		dcp->hdmi_desktop_connect = false;
+		dcp->hdmi_desktop_low = false;
 	}
 	if (!connect)
 		return;
 	dcp_dptx_connect(dcp, 0);
 
 	/*
-	 * An unplug handled while the connect waited found no link to release:
-	 * release it now, unless a newer plug owes its own connect.
+	 * An unplug the desktop handler took (debounced) while the connect waited
+	 * found no link to release: release it now, unless a newer plug owes its
+	 * own connect.
 	 */
 	guard(mutex)(&dcp_typec_fabric_lock);
-	if (!dcp->hdmi_desktop_connect && !READ_ONCE(dcp->active_typec_route) &&
-	    READ_ONCE(dcp->dptxport[0].connected) &&
-	    gpiod_get_value_cansleep(dcp->hdmi_hpd) == 0)
+	if (!dcp->hdmi_desktop_low || dcp->hdmi_desktop_connect ||
+	    READ_ONCE(dcp->active_typec_route) || !READ_ONCE(dcp->dptxport[0].connected))
+		return;
+	dcp->hdmi_desktop_low = false;
+	if (dcp->connector && READ_ONCE(dcp->connector->connected)) {
+		dev_info(dcp->dev, "HDMI display unplugged\n");
+		disconnected_hpd_event(dcp->connector);
 		dcp_dptx_disconnect(dcp, 0);
+		dcp_fabric_hdmi_unplugged_locked(dcp);
+		return;
+	}
+	dcp_dptx_disconnect(dcp, 0);
 }
 
 static void dcp_hdmi_recheck_work(struct work_struct *work)
