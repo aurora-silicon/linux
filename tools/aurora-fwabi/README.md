@@ -119,7 +119,10 @@ that must fail.
   firmware structs (`drivers/gpu/drm/asahi/fw/`) against `gpu-ver-fields.json`:
   the offsets and widths of the loads and stores the macOS side makes to each
   covered object, in every (G, V) combination `rust/macros/versions.rs`
-  instantiates (12.3 21E230, 12.4 21F2081 and 13.5 22G74 restore images). Kext
+  instantiates (12.3 21E230, 12.4 21F2081 and 13.5 22G74 restore images). The
+  init data (`initdata::<Struct>`: HwDataA, HwDataB, Globals, the runtime
+  pointers, the fragment statistics and the root) has both the kext's accesses
+  and the firmware's. Kext
   objects (QueueInfo) come from the kernelcache; the seven microsequence ops
   (`microseq::<Op>`) come from the ARM GPU firmware of the same images (the
   interpreter's loads and stores through the op pointer, per opcode; armfw_g13g,
@@ -136,14 +139,16 @@ that must fail.
   modelled). Every
   access must start a field of that combination's layout, cover whole
   consecutive fields, lie inside an opaque byte array or read the high word of
-  an 8-byte field, unless it is listed (UNMATCHED, with a reason); a load the
+  an 8-byte field, and no `Pad` (the driver leaves those zero), unless it is listed (UNMATCHED, with a reason); a load the
   firmware uses as a base (kind `ptr`) must be 8 bytes at a GPU pointer field
   (or inside an opaque byte array). Every `#[ver]`
   field of a covered struct, and of the structs embedded in it, must be needed by
   the facts (flipping its condition makes an access miss), or it must be listed
   with a reason. A source file whose every `#[ver]` is such a field is bound
   (today: `fw/workqueue.rs`, `fw/microseq.rs`, `fw/vertex.rs`,
-  `fw/fragment.rs`, `fw/compute.rs`, `fw/event.rs` and `fw/channels.rs`). A `#[ver]` on an
+  `fw/fragment.rs`, `fw/compute.rs`, `fw/event.rs`, `fw/channels.rs`,
+  `fw/buffer.rs` and `fw/initdata.rs`), and so is a driver file whose every `#[ver]` gates the code
+  that fills such a field (`buffer.rs`, `workqueue.rs`). A `#[ver]` on an
   assignment `s.<field> = ...` in a covered struct's `impl Default` counts when
   it repeats that field's own condition.
 
@@ -203,6 +208,11 @@ that must fail.
   record, FwUtil tunables and auxiliary operating-point table shape of the M1/M2 27.2 driver
   against `drivers/gpu/drm/asahi/gpu-g14-queues.json` (the macOS 27.2 driver and firmware).
 
+- `gpu-g14-values-check.py`: single words the M1/M2 27.2 driver writes (two compute-command
+  words, a power-policy word, the growth reply, the scene's user buffer) against
+  `drivers/gpu/drm/asahi/gpu-g14-values.json`, and the constants that name a 13.5 struct's
+  size or offset against the layout `gpu-ver-layout-check.py` proves (the user buffer both
+  ways: the 13.5 `Scene.user_buffer` offset and an 8-byte address macOS writes there).
 - `gpu-m5-layout-check.py`: `drivers/gpu/drm/asahi/gpu-m5-layout.json` (the
   words the macOS 27.0 and 27.2 GPU drivers for the M5 Pro and Max use in the
   HW data, power policy, status B and status config objects) against
