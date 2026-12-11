@@ -270,6 +270,7 @@ def _v27_prelude(root):
     admission_enum = block((apple / 'dcp.h').read_text(), 'enum dcp_v27_admission {') + ';'
     selector = '\n'.join(block(dcp_c, marker) for marker in (
         'static int dcp_read_fw_version(',
+        'static enum dcp_v27_variant dcp_v27_variant(',
         'static enum dcp_firmware_version dcp_v27_method_table(',
         'enum dcp_v27_admission dcp_v27_admission(',
         'static bool dcp_firmware_27(',
@@ -287,7 +288,10 @@ def _v27_prelude(root):
 typedef uint32_t u32;
 ''' + version_defs + '\n' + version_enum + '\n' + admission_enum + r'''
 struct dcp_v14_board;
-struct apple_dcp_hw_data { enum dcp_firmware_version firmware_compat; };
+struct apple_dcp_hw_data {
+    enum dcp_firmware_version firmware_compat;
+    int v27_variant; /* enum dcp_v27_variant, declared later with iomfb.h */
+};
 struct device_node {
     const char *compatible;
     const char *uuid;
@@ -305,6 +309,8 @@ struct device_node {
 struct device {
     struct device_node *of_node;
     const struct apple_dcp_hw_data *hw;
+    /* Bound when set: dcp_v27_variant() reads the match data only then. */
+    const void *driver;
 };
 static int of_device_is_compatible(const struct device_node *np, const char *s)
 {

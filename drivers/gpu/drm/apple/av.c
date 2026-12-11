@@ -304,17 +304,33 @@ static void av_audiosrv_teardown(struct apple_epic_service *service)
 		afk_service_put(service);
 }
 
+/* Legacy audio link service calls; KUnit stubs them. */
+static int av_audiosrv_legacy_call(struct apple_epic_service *srv, u32 command,
+				   const void *data, size_t data_len,
+				   size_t data_pad)
+{
+	KUNIT_STATIC_STUB_REDIRECT(av_audiosrv_legacy_call, srv, command, data,
+				   data_len, data_pad);
+	return afk_service_call(srv, 0, command, data, data_len, data_pad,
+				NULL, 0, 64);
+}
+
 int dcp_audiosrv_prepare(struct device *dev, struct dcp_sound_cookie *cookie)
 {
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
 	struct audiosrv_data *asrv = dcp->audiosrv;
+	struct apple_epic_service *srv;
 	int ret;
 
-	down_write(&asrv->srv_rwsem);
-	ret = afk_service_call(asrv->srv, 0, asrv->cmds.prepare, cookie,
-			       sizeof(*cookie), 64 - sizeof(*cookie), NULL, 0,
-			       64);
-	up_write(&asrv->srv_rwsem);
+	if (!asrv)
+		return -ENODEV;
+	scoped_guard(rwsem_read, &asrv->srv_rwsem)
+		srv = afk_service_get(asrv->srv);
+	if (!srv)
+		return -ENODEV;
+	ret = av_audiosrv_legacy_call(srv, asrv->cmds.prepare, cookie,
+				      sizeof(*cookie), 64 - sizeof(*cookie));
+	afk_service_put(srv);
 
 	return ret;
 }
@@ -324,20 +340,26 @@ int dcp_audiosrv_startlink(struct device *dev, struct dcp_sound_cookie *cookie, 
 {
 	struct apple_dcp *dcp;
 	struct audiosrv_data *asrv;
+	struct apple_epic_service *srv;
 	int ret;
 
 	KUNIT_STATIC_STUB_REDIRECT(dcp_audiosrv_startlink, dev, cookie, gen);
 	dcp = dev_get_drvdata(dev);
 	asrv = dcp->audiosrv;
-	down_write(&asrv->srv_rwsem);
+	if (!asrv)
+		return -ENODEV;
+	scoped_guard(rwsem_read, &asrv->srv_rwsem) {
+		srv = afk_service_get(asrv->srv);
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
-	if (gen)
-		*gen = asrv->gen;
+		if (srv && gen)
+			*gen = asrv->gen;
 #endif
-	ret = afk_service_call(asrv->srv, 0, asrv->cmds.start_link, cookie,
-			       sizeof(*cookie), 64 - sizeof(*cookie), NULL, 0,
-			       64);
-	up_write(&asrv->srv_rwsem);
+	}
+	if (!srv)
+		return -ENODEV;
+	ret = av_audiosrv_legacy_call(srv, asrv->cmds.start_link, cookie,
+				      sizeof(*cookie), 64 - sizeof(*cookie));
+	afk_service_put(srv);
 
 	return ret;
 }
@@ -346,15 +368,20 @@ int dcp_audiosrv_stoplink(struct device *dev)
 {
 	struct apple_dcp *dcp;
 	struct audiosrv_data *asrv;
+	struct apple_epic_service *srv;
 	int ret;
 
 	KUNIT_STATIC_STUB_REDIRECT(dcp_audiosrv_stoplink, dev);
 	dcp = dev_get_drvdata(dev);
 	asrv = dcp->audiosrv;
-	down_write(&asrv->srv_rwsem);
-	ret = afk_service_call(asrv->srv, 0, asrv->cmds.stop_link, NULL, 0, 64,
-			       NULL, 0, 64);
-	up_write(&asrv->srv_rwsem);
+	if (!asrv)
+		return -ENODEV;
+	scoped_guard(rwsem_read, &asrv->srv_rwsem)
+		srv = afk_service_get(asrv->srv);
+	if (!srv)
+		return -ENODEV;
+	ret = av_audiosrv_legacy_call(srv, asrv->cmds.stop_link, NULL, 0, 64);
+	afk_service_put(srv);
 
 	return ret;
 }
@@ -363,16 +390,20 @@ int dcp_audiosrv_unprepare(struct device *dev)
 {
 	struct apple_dcp *dcp;
 	struct audiosrv_data *asrv;
+	struct apple_epic_service *srv;
 	int ret;
 
 	KUNIT_STATIC_STUB_REDIRECT(dcp_audiosrv_unprepare, dev);
 	dcp = dev_get_drvdata(dev);
 	asrv = dcp->audiosrv;
-
-	down_write(&asrv->srv_rwsem);
-	ret = afk_service_call(asrv->srv, 0, asrv->cmds.unprepare, NULL, 0, 64,
-			       NULL, 0, 64);
-	up_write(&asrv->srv_rwsem);
+	if (!asrv)
+		return -ENODEV;
+	scoped_guard(rwsem_read, &asrv->srv_rwsem)
+		srv = afk_service_get(asrv->srv);
+	if (!srv)
+		return -ENODEV;
+	ret = av_audiosrv_legacy_call(srv, asrv->cmds.unprepare, NULL, 0, 64);
+	afk_service_put(srv);
 
 	return ret;
 }

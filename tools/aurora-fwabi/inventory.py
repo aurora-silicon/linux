@@ -32,6 +32,9 @@ With --aura, the aura
 release rows that aura's tools/fwabi/aura_fw_gen.py checks against a restore
 image's iBoot string are GENERATED too.
 
+A row DRIVER_OWN names is CANNOT ('none'): the size or place of a buffer the
+driver allocates for itself, which no restore image holds.
+
 A rule whose symbol group is empty counts the lines it matches as one row per
 file; a line a symbol rule already claimed is not counted again there.
 
@@ -69,11 +72,17 @@ def generated():
         syms.add((f'drivers/gpu/drm/asahi/{path}', name))
     for path, name in module('gpu-struct-check').BINDINGS:
         syms.add((f'drivers/gpu/drm/asahi/{path}', name))
+    for path, name in module('gpu-cluster-check').BINDINGS:
+        syms.add((f'drivers/gpu/drm/asahi/{path}', name))
     for path, name in module('gpu-g14-records-check').BINDINGS:
         syms.add((f'drivers/gpu/drm/asahi/{path}', name))
     for path, name in module('gpu-struct-layout-check').BINDINGS:
         syms.add((f'drivers/gpu/drm/asahi/{path}', name))
     for path, name in module('gpu-g14-commands-check').BINDINGS:
+        syms.add((f'drivers/gpu/drm/asahi/{path}', name))
+    for path, name in module('gpu-initdata-shapes-check').BINDINGS:
+        syms.add((f'drivers/gpu/drm/asahi/{path}', name))
+    for path, name in module('gpu-g14-queues-check').BINDINGS:
         syms.add((f'drivers/gpu/drm/asahi/{path}', name))
     for path, name in module('gpu-ver-layout-check').BINDINGS:
         syms.add((f'drivers/gpu/drm/asahi/{path}', name))
@@ -250,6 +259,36 @@ RULES = [
      'ipsw'),
 ]
 
+
+# Sizes and places the driver chooses for its own buffers, and which queues it uses: no restore image holds the value.
+# {path: {reason: symbols}}
+OWN_PLACE = 'the driver places this in a buffer of its own and hands the firmware its address'
+OWN_SIZE = 'the driver\'s own buffer size: room for what it writes, not a size the firmware reads'
+OWN_TEST = 'a test buffer size'
+OWN_QUEUE = 'which of the firmware\'s queues or priorities the driver uses, or how much it queues'
+DRIVER_OWN = {
+    'drivers/gpu/drm/asahi/g14_v27_2_abi.rs': {
+        OWN_SIZE: ('COMMAND_BUFFER_GRANULE', 'CONTROL_WORD_BYTES', 'VERTEX_STREAM_BYTES', 'FRAGMENT_STREAM_BYTES'),
+        OWN_PLACE: ('LATCH_IN_TIMESTAMPS', 'RENDER_STAMP_PAIR'),
+        OWN_QUEUE: ('COMPUTE_QUEUE_INDEX',),
+        OWN_TEST: ('SLACK', 'POOL_COMMAND_STRIDE', 'POOL_STREAM_STRIDE'),
+    },
+    'drivers/gpu/drm/asahi/gpu/v27_2.rs': {
+        OWN_SIZE: ('COMMAND_STRIDE', 'STREAM_STRIDE'),
+        OWN_PLACE: ('QUEUE_RECORDS',),
+        OWN_QUEUE: ('PRIORITY_GROUP', 'PRIORITY_ROW', 'RENDER_GROUP', 'QUEUE_CAPACITY'),
+    },
+    'drivers/gpu/drm/asahi/g14_v27_2_render.rs': {
+        OWN_PLACE: ('INITBUF_AT', 'OWN_BARRIER_AT'),
+        OWN_SIZE: ('OWN_BARRIER_SIZE',),
+    },
+    'drivers/gpu/drm/asahi/m5/initdata.rs': {
+        OWN_PLACE: ('SECONDARY_EXTRA_VIEW_OFFSET',), OWN_SIZE: ('HW_DATA_BUNDLE_MIN_ALLOC',)},
+    'drivers/gpu/drm/asahi/g17/fw/m5/initdata.rs': {
+        OWN_PLACE: ('SECONDARY_EXTRA_VIEW_OFFSET',), OWN_SIZE: ('HW_DATA_BUNDLE_MIN_ALLOC',)},
+    'drivers/gpu/drm/asahi/g18/fw/initdata.rs': {
+        OWN_PLACE: ('SECONDARY_EXTRA_VIEW_OFFSET',), OWN_SIZE: ('HW_DATA_BUNDLE_MIN_ALLOC', 'HW_DATA_BUNDLE_SIZE')},
+}
 
 IMAGE_AREA = 'GPU loaded-image sizes and segment VAs (per driver block)'
 
@@ -428,6 +467,9 @@ def scan(roots):
                 st, note, inp = 'CANNOT', AURA_GATE, 'none'
             if area == AURA_OS_AREA and not done and sym in AURA_NO_IMAGE:
                 st, note, inp = 'CANNOT', f'iBoot string read on a running Mac: {AURA_NO_IMAGE[sym]}', 'live'
+            own = next((why for why, names in DRIVER_OWN.get(path, {}).items() if which == 'linux' and sym in names), None)
+            if own and not done:
+                st, note, inp = 'CANNOT', own, 'none'
             rows.append({'area': area, 'repo': which, 'path': path, 'symbol': sym, 'lines': lines,
                          'status': st, 'input': inp, 'note': note})
     fold_gates(rows)
