@@ -583,6 +583,7 @@ static void scale_underscan(struct kunit *test)
 {
 	struct dcp_scale_viewport vp = { 0, 0, 3840, 2160 };
 	struct dcp_rect dst;
+	u32 virt;
 
 	/* The borders asked for, or 1/32 and 16 pixels, up to 1/8 per side. */
 	KUNIT_EXPECT_EQ(test, dcp_scale_underscan_border(3840, 128), 128U);
@@ -608,6 +609,26 @@ static void scale_underscan(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, vp.x, 570U);
 	KUNIT_EXPECT_EQ(test, vp.w, 2700U);
 	KUNIT_EXPECT_EQ(test, vp.h, 2160U);
+
+	/* A picture at the smallest scale already gets no borders. */
+	KUNIT_EXPECT_EQ(test, dcp_scale_limit_border(3840, 1920, 1920, 76), 0U);
+	KUNIT_EXPECT_EQ(test, dcp_scale_limit_border(3840, 3840, 3840, 128), 128U);
+	for (virt = 1920; virt <= 3840; virt++) {
+		u32 b = dcp_scale_limit_border(virt, 1440, 1920, 128);
+
+		vp = (struct dcp_scale_viewport){ 240, 0, 1440, 1080 };
+		KUNIT_ASSERT_EQ(test, dcp_scale_inset_viewport(&vp, 1920, 1080, b, 0), 0);
+		if (virt <= 2880)
+			KUNIT_ASSERT_TRUE(test, vp.w * 2 >= virt);
+	}
+
+	/* The smallest plane keeps its size, on the display. */
+	dst = (struct dcp_rect){ .x = 1900, .y = 100, .w = 29, .h = 29 };
+	dcp_scale_keep_min_dst(&dst, 1920, 1080);
+	KUNIT_EXPECT_EQ(test, dst.x, 1888U);
+	KUNIT_EXPECT_EQ(test, dst.y, 100U);
+	KUNIT_EXPECT_EQ(test, dst.w, 32U);
+	KUNIT_EXPECT_EQ(test, dst.h, 32U);
 
 	/* No borders change nothing; borders that leave no picture are refused. */
 	vp = (struct dcp_scale_viewport){ 0, 0, 1920, 1080 };

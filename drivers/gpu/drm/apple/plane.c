@@ -390,6 +390,17 @@ static bool apple_plane_is_scaled(const struct apple_dcp *target,
 		crtc_state->mode.vdisplay != phys->vdisplay);
 }
 
+static int apple_plane_map_scaled(const struct drm_plane_state *state,
+				  const struct drm_crtc_state *crtc_state,
+				  const struct dcp_scale_viewport *vp,
+				  struct dcp_rect *dst)
+{
+	return dcp_scale_map_dst_rect(vp, crtc_state->mode.hdisplay,
+				      crtc_state->mode.vdisplay,
+				      state->dst.x1, state->dst.y1,
+				      state->dst.x2, state->dst.y2, dst);
+}
+
 static int apple_plane_check_scaled(struct apple_dcp *target,
 				    struct drm_plane_state *new_plane_state,
 				    const struct drm_crtc_state *crtc_state,
@@ -425,22 +436,7 @@ static int apple_plane_check_scaled(struct apple_dcp *target,
 	if (ret)
 		return ret;
 
-	if (apple_commit_underscan(target, new_plane_state->crtc, commit,
-				   &hborder, &vborder)) {
-		ret = dcp_scale_inset_viewport(&vp, phys->hdisplay, phys->vdisplay,
-					       dcp_scale_underscan_border(phys->hdisplay, hborder),
-					       dcp_scale_underscan_border(phys->vdisplay, vborder));
-		if (ret)
-			return ret;
-	}
-
-	ret = dcp_scale_map_dst_rect(&vp, crtc_state->mode.hdisplay,
-				     crtc_state->mode.vdisplay,
-				     new_plane_state->dst.x1,
-				     new_plane_state->dst.y1,
-				     new_plane_state->dst.x2,
-				     new_plane_state->dst.y2,
-				     &phys_dst);
+	ret = apple_plane_map_scaled(new_plane_state, crtc_state, &vp, &phys_dst);
 	if (ret)
 		return ret;
 
@@ -448,6 +444,29 @@ static int apple_plane_check_scaled(struct apple_dcp *target,
 					 phys->hdisplay, phys->vdisplay, &lim);
 	if (ret)
 		return ret;
+
+	/* A plane that fits without underscan is then fitted inside the borders. */
+	if (apple_commit_underscan(target, new_plane_state->crtc, commit,
+				   &hborder, &vborder)) {
+		hborder = dcp_scale_underscan_border(phys->hdisplay, hborder);
+		hborder = dcp_scale_limit_border(crtc_state->mode.hdisplay, vp.w,
+						 phys->hdisplay, hborder);
+		vborder = dcp_scale_underscan_border(phys->vdisplay, vborder);
+		vborder = dcp_scale_limit_border(crtc_state->mode.vdisplay, vp.h,
+						 phys->vdisplay, vborder);
+		ret = dcp_scale_inset_viewport(&vp, phys->hdisplay, phys->vdisplay,
+					       hborder, vborder);
+		if (ret)
+			return ret;
+		ret = apple_plane_map_scaled(new_plane_state, crtc_state, &vp, &phys_dst);
+		if (ret)
+			return ret;
+		dcp_scale_keep_min_dst(&phys_dst, phys->hdisplay, phys->vdisplay);
+		ret = dcp_scale_validate_hw_rect(&src_rect, &phys_dst,
+						 phys->hdisplay, phys->vdisplay, &lim);
+		if (ret)
+			return ret;
+	}
 
 	apple_state->scaled_dst = phys_dst;
 	apple_state->has_scaled_dst = true;

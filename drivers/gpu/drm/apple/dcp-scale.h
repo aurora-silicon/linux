@@ -193,6 +193,41 @@ static inline u32 dcp_scale_underscan_border(u32 extent, u32 border)
 }
 
 /*
+ * Limit @border to what keeps a picture of @virt pixels, shown on @vp of
+ * @phys pixels, within the scaler's smallest size: none at that size already.
+ */
+static inline u32 dcp_scale_limit_border(u32 virt, u32 vp, u32 phys, u32 border)
+{
+	u32 min = virt / DCP_SCALE_MAX_DOWNSCALE + virt % DCP_SCALE_MAX_DOWNSCALE;
+	u64 need;
+	u32 max;
+
+	if (!vp || !phys)
+		return 0;
+	need = div_u64((u64)min * phys + vp - 1, vp);
+	max = need + 1 < phys ? (phys - (u32)need - 1) / 2 : 0;
+	return border < max ? border : max;
+}
+
+/*
+ * A plane at least DCP_SCALE_MIN_DST wide and high keeps that size when the
+ * picture is shrunk around it.
+ */
+static inline void dcp_scale_keep_min_dst(struct dcp_rect *dst, u32 phys_w, u32 phys_h)
+{
+	if (dst->w < DCP_SCALE_MIN_DST && phys_w >= DCP_SCALE_MIN_DST) {
+		dst->w = DCP_SCALE_MIN_DST;
+		if (dst->x > phys_w - dst->w)
+			dst->x = phys_w - dst->w;
+	}
+	if (dst->h < DCP_SCALE_MIN_DST && phys_h >= DCP_SCALE_MIN_DST) {
+		dst->h = DCP_SCALE_MIN_DST;
+		if (dst->y > phys_h - dst->h)
+			dst->y = phys_h - dst->h;
+	}
+}
+
+/*
  * Shrink @vp, the picture inside (@phys_w x @phys_h), so that it keeps its
  * place in a picture area with @hborder and @vborder black pixels per side.
  */
