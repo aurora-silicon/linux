@@ -710,7 +710,6 @@ unsigned int dcp_backlight_retry_delay(struct apple_dcp *dcp)
 	return delay;
 }
 
-/* Power changes jump; a target chosen while off is restored on enable. */
 void dcp_backlight_desktop_power(struct apple_dcp *dcp, bool on)
 {
 	unsigned long flags;

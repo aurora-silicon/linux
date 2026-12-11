@@ -1686,8 +1686,9 @@ impl Firmware {
     }
 
     /// Retire the flight at `index` (the oldest of its engine class). Only a full normal receipt
-    /// retires its storage; a passed abort quarantines it. Job failure independently drops
-    /// remaining unpublished commands even when the storage fully retired.
+    /// retires its storage; a passed abort quarantines it, its render pass slots and allocator
+    /// slot only until a later render retires ([`super::slots::Slots::abandon`]). Job failure
+    /// independently drops remaining unpublished commands even when the storage fully retired.
     #[inline(never)]
     pub(crate) fn retire_oldest(
         &mut self,
@@ -1707,6 +1708,13 @@ impl Firmware {
         self.engine.retired_ticks = [0; 4];
         if result.is_ok() {
             self.stat_retire(&f, retired_ticks);
+            if f.computes != 0
+                && !self.render_beside_long_compute()
+                && super::engine::sends_long_compute(&f.job)
+            {
+                self.engine.long_compute_gap_ns =
+                    now_ns() + super::hw::sizes::LONG_COMPUTE_GAP_NS;
+            }
             if let Some(shared) = &self.engine.shared {
                 let now = now_ns();
                 shared.feed.note_flight(f.published_ns, now);
@@ -1717,6 +1725,7 @@ impl Firmware {
             }
         }
         if receipt.owner_retired() {
+            let releases = (self.slots.stats.pass_releases, self.pools.stats.released);
             if let Err(error) = self.slots.retire(&mut f.claims) {
                 self.slots.quarantine(&mut f.claims);
                 self.sync_quarantine_hints();
@@ -1799,6 +1808,10 @@ impl Firmware {
                 core::mem::forget(f);
                 return;
             }
+            if (self.slots.stats.pass_releases, self.pools.stats.released) != releases {
+                // Pass or allocator slots a passed abort left came back.
+                self.sync_quarantine_hints();
+            }
             if result.is_err() {
                 self.slots.mark_dirty(&timestamp_claims);
                 self.recovery.affected_full_receipts =
@@ -1808,11 +1821,12 @@ impl Firmware {
             // Only an actual passed abort lacks the full owner receipt. An affected job
             // with a full normal receipt fails its fence without poisoning healthy storage.
             if f.renders != 0 {
-                // Quarantine the aborted allocator slot permanently and retain the aborted
-                // flight's epoch alongside the prior slot owner.
+                // Quarantine the aborted allocator slot until a later render retires
+                // (`Pools::retire_flight`) and retain the aborted flight's epoch alongside the
+                // prior slot owner.
                 self.pools.quarantine_flight(f.pb_slot as usize, f.pb.take());
             }
-            self.slots.quarantine(&mut f.claims);
+            self.slots.abandon(&mut f.claims);
             self.sync_quarantine_hints();
             self.retain(&f.job);
             for j2 in f.group.iter() {
@@ -2489,15 +2503,15 @@ impl StatsSnapshot {
         )?;
         writeln!(
             f,
-            "recovery_receipts: affected_full {} aborted {}",
-            self.affected_full_receipts, self.aborted_receipts
+            "recovery_receipts: affected_full {} aborted {} pass_releases {}",
+            self.affected_full_receipts, self.aborted_receipts, slots.pass_releases
         )?;
         for (name, owners) in ["compute", "render"].into_iter().zip(self.owners) {
             writeln!(
                 f,
-                "{}_owners: fresh {} preparing {} published {} retired {} quarantined {} reusable {}",
+                "{}_owners: fresh {} preparing {} published {} retired {} quarantined {} abandoned {} reusable {}",
                 name, owners.fresh, owners.preparing, owners.published, owners.retired,
-                owners.quarantined, owners.reusable
+                owners.quarantined, owners.abandoned, owners.reusable
             )?;
         }
         for (kind, name) in ["compute", "render"].iter().enumerate() {

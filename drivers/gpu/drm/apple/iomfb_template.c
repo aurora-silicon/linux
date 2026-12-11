@@ -189,6 +189,20 @@ static void dcp_edr_prepare(struct apple_dcp *dcp, struct DCP_FW_NAME(dcp_swap) 
 		return;		/* no EDR, and none to wind down */
 	if (!sdr)
 		return;
+	/*
+	 * After a power off the firmware turns the backlight on with what the
+	 * first presents carry.  A firmware restarted by the host stop that
+	 * gets EDR in them keeps the EDR scale without the boost until the
+	 * next power cycle.  Hold EDR at 1.0 until the firmware reports the
+	 * backlight on (enable_backlight_message_ap_gated), then ramp.
+	 */
+	if (restart && READ_ONCE(dcp->edr_bl_off)) {
+		dcp_swap_set_brightness(swap, sdr);
+		dcp_swap_set_ratio(swap, edr_scale, 2, 1, 1);
+		dcp_swap_set_ratio(swap, edr_headroom, 4, 1, 1);
+		dcp->edr_restart = true;
+		return;
+	}
 	if (dcp->output_edr)
 		target = dcp_edr_target(peak, sdr, dcp->panel.edr_ceiling);
 	if (restart && dcp->output_edr) {
@@ -1775,6 +1789,8 @@ static void iomfbep_cb_enable_backlight_message_ap_gated(struct apple_dcp *dcp,
 							 u8 *enabled)
 {
 #if DCP_FW_DESKTOP_26(DCP_FW_VER)
+	/* The backlight is on: a held EDR ramp starts (dcp_edr_prepare()). */
+	WRITE_ONCE(dcp->edr_bl_off, false);
 	if (dcp_has_panel(dcp) && dcp_backlight_resend(dcp))
 		schedule_work(&dcp->bl_update_wq);
 	return;
@@ -3238,6 +3254,17 @@ void DCP_FW_NAME(iomfb_poweroff)(struct apple_dcp *dcp)
 	dcp_backlight_desktop_power(dcp, false);
 #endif
 	dcp_prepare_clear_swap(dcp, swap);
+#if DCP_FW_DESKTOP_26(DCP_FW_VER)
+	/*
+	 * A firmware that powers off with EDR up, and is stopped by the host
+	 * stop, comes back with the EDR scale but not the boost until the next
+	 * power cycle.  Take EDR to 1.0 with the clear swap.
+	 */
+	if (dcp->edr_hm) {
+		dcp_swap_set_ratio(&swap->swap, edr_scale, 2, 1, 1);
+		dcp_swap_set_ratio(&swap->swap, edr_headroom, 4, 1, 1);
+	}
+#endif
 #endif
 	/* The clear swap takes the panel to 0 (dcp_prepare_clear_swap()). */
 	if (dcp_has_panel(dcp))
@@ -4387,6 +4414,48 @@ static void dcp_modeset_select(struct apple_dcp *dcp, void *out, void *cookie)
 				  dcp_modeset_after_actual_info, cookie);
 }
 
+/*
+ * A mode set power-cycles the panel's pipe inside the firmware, which turns
+ * the backlight back on at the last level a swap gave it.  With EDR up that
+ * is SDR white x H, which the panel does not take after a power on (see
+ * dcp_edr_prepare()): it keeps the EDR scale without the boost until the
+ * next power cycle.  Wind EDR down first, in a black swap at SDR white like
+ * the one dcp_poweroff() sends, so the backlight comes back at SDR white and
+ * the next swaps ramp from 1.0.  A power on restarts the ramp itself.
+ */
+static void dcp_edr_wind_down(struct apple_dcp *dcp)
+{
+	struct DCP_FW_NAME(dcp_swap_start_req) swap_req =
+		dcp_swap_start_request(dcp);
+	typeof(DCP_FW_SWAP(dcp)) *swap = &DCP_FW_SWAP(dcp);
+	u32 sdr = dcp_backlight_desktop_nits(dcp);
+	struct dcp_swap_cookie *cookie;
+
+	if (!dcp_has_panel(dcp) || dcp->edr_restart ||
+	    dcp->edr_hm <= DCP_EDR_UNITY || !sdr)
+		return;
+	cookie = kzalloc_obj(*cookie);
+	if (!cookie)
+		return;
+	cookie->status = ~0U;
+	init_completion(&cookie->done);
+	kref_init(&cookie->refcount);
+	/* increase refcount to ensure the receiver has a reference */
+	kref_get(&cookie->refcount);
+
+	dcp_prepare_clear_swap(dcp, swap);
+	dcp_swap_set_brightness(&swap->swap, sdr);
+	dcp_swap_set_ratio(&swap->swap, edr_scale, 2, 1, 1);
+	dcp_swap_set_ratio(&swap->swap, edr_headroom, 4, 1, 1);
+	dcp_swap_start(dcp, false, &swap_req, dcp_swap_clear_started, cookie);
+	if (!wait_for_completion_timeout(&cookie->done, msecs_to_jiffies(500)) ||
+	    READ_ONCE(cookie->status))
+		dev_warn(dcp->dev, "EDR wind-down before the mode set failed\n");
+	else
+		dcp->edr_hm = DCP_EDR_UNITY;
+	kref_put(&cookie->refcount, release_swap_cookie);
+}
+
 int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 			       struct drm_crtc_state *crtc_state)
 {
@@ -4494,6 +4563,11 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 		dcp->desktop->mode_live = true;
 		return 0;
 	}
+
+	dcp_edr_wind_down(dcp);
+	/* A wind-down swap that timed out still owns the channel, as above. */
+	if (READ_ONCE(dcp->ch_cmd.depth))
+		return -EBUSY;
 
 	modeset = kzalloc_obj(*modeset);
 	if (!modeset)
