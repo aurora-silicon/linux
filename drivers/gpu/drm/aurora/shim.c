@@ -129,7 +129,8 @@ void aurora_shim_out_resolve(struct dma_fence *fence,
 struct dma_fence *aurora_shim_out_arm(void *prealloc,
 				      struct dma_fence *const *in, u32 count,
 				      int error);
-void aurora_shim_out_keep(struct dma_fence *fence, u32 vm);
+void aurora_shim_out_keep(struct dma_fence *fence, u32 vm, u64 backlog,
+			  u64 seq);
 struct dma_fence *aurora_shim_out_published(struct dma_fence *fence, u32 vm);
 void *aurora_shim_backlog_alloc(void (*fn)(void *), void *ctx);
 void aurora_shim_backlog_kick(void *backlog);
@@ -1204,6 +1205,13 @@ struct aurora_out {
 	bool kept;
 	bool resolved;
 	u32 published_vm;
+	/*
+	 * Kept: the backlog that keeps it (non-zero, one per queue), and its
+	 * place there, which grows with each kick the backlog keeps; set with
+	 * @kept (aurora_shim_fence_leaves).
+	 */
+	u64 backlog;
+	u64 backlog_seq;
 	struct dma_fence published;
 };
 
@@ -1359,6 +1367,8 @@ struct dma_fence *aurora_shim_out_init(void *prealloc, int error)
 	out->base.error = error ?: AURORA_OUT_NO_ERROR;
 	out->kept = false;
 	out->resolved = false;
+	out->backlog = 0;
+	out->backlog_seq = 0;
 	/* The guard keeps it pending until it is resolved. */
 	atomic_set(&out->pending, 1);
 	return &out->base;
@@ -1371,8 +1381,11 @@ struct dma_fence *aurora_shim_out_init(void *prealloc, int error)
  * resolved with. Another queue's kick that waits for @fence waits for that
  * first, holding nothing, then for @fence's commands in firmware, as stock's
  * publication waits for a source's ready fence (g17/runtime/backend.rs:395-410).
+ * @backlog names the queue's backlog (non-zero, never another queue's) and
+ * @seq the kick's place in it, larger than any kick it kept before.
  */
-void aurora_shim_out_keep(struct dma_fence *fence, u32 vm)
+void aurora_shim_out_keep(struct dma_fence *fence, u32 vm, u64 backlog,
+			  u64 seq)
 {
 	struct aurora_out *out = container_of(fence, struct aurora_out, base);
 	unsigned long flags;
@@ -1383,6 +1396,8 @@ void aurora_shim_out_keep(struct dma_fence *fence, u32 vm)
 	dma_fence_get(&out->base);
 	spin_lock_irqsave(&out->lock, flags);
 	out->published_vm = vm;
+	out->backlog = backlog;
+	out->backlog_seq = seq;
 	out->kept = true;
 	spin_unlock_irqrestore(&out->lock, flags);
 }
@@ -1423,7 +1438,7 @@ void aurora_shim_out_resolve(struct dma_fence *fence,
 
 	if (error < 0)
 		cmpxchg(&out->base.error, AURORA_OUT_NO_ERROR, error);
-	/* aurora_out_children() reads them under the lock. */
+	/* aurora_out_expand() reads them under the lock. */
 	spin_lock_irqsave(&out->lock, flags);
 	for (i = 0; i < count && n < AURORA_OUT_CHILDREN; i++)
 		if (in[i])
@@ -1882,14 +1897,24 @@ void aurora_shim_signal_draining(struct dma_fence **fences, unsigned int n)
 	preempt_enable();
 }
 
-/* The children of output fence @fence, with references; 0 for any other fence, or one not resolved. */
-static unsigned int aurora_out_children(struct dma_fence *fence,
-					struct dma_fence *children[AURORA_OUT_CHILDREN])
+/*
+ * What output fence @fence stands for among the leaves of a fence: its
+ * children, with references, once it is resolved. While it is kept in a
+ * backlog and not resolved yet it has none, and its backlog and its place
+ * there go to @backlog and @seq. 0, and @backlog 0, for any other fence. One
+ * look under its lock: children are set with @resolved, so a fence with
+ * children is never one kept unresolved.
+ */
+static unsigned int aurora_out_expand(struct dma_fence *fence,
+				      struct dma_fence *children[AURORA_OUT_CHILDREN],
+				      u64 *backlog, u64 *seq)
 {
 	struct aurora_out *out;
 	unsigned long flags;
 	unsigned int i, n = 0;
 
+	*backlog = 0;
+	*seq = 0;
 	if (rcu_access_pointer(fence->ops) != &aurora_out_ops)
 		return 0;
 	/* Set once (aurora_shim_out_resolve), put only at its release. */
@@ -1898,9 +1923,16 @@ static unsigned int aurora_out_children(struct dma_fence *fence,
 	for (i = 0; i < ARRAY_SIZE(out->children); i++)
 		if (out->children[i])
 			children[n++] = dma_fence_get(out->children[i]);
+	if (out->kept && !out->resolved) {
+		*backlog = out->backlog;
+		*seq = out->backlog_seq;
+	}
 	spin_unlock_irqrestore(&out->lock, flags);
 	return n;
 }
+
+/* The most leaves aurora_shim_fence_leaves() returns. */
+#define AURORA_FENCE_LEAVES_MAX 8
 
 /*
  * The fences under @head that have not signalled: @head itself, or the members
@@ -1911,21 +1943,37 @@ static unsigned int aurora_out_children(struct dma_fence *fence,
  * of them, which signals after the others: a timeline point waits on every
  * point before it, so a deep chain would otherwise give a leaf per point in
  * flight (stock collect_leaf(), g17/sync_input.c:36-76). Context 0 names no
- * timeline and is kept as it is. Returns how many went to @out, or -ENOSPC,
- * keeping none, when there are more than @capacity.
+ * timeline and is kept as it is.
+ *
+ * Output fences one backlog keeps, not resolved yet, come back once too, as
+ * the one it kept last: each has a context of its own, so a timeline another
+ * queue signals from its backlog would otherwise give a leaf per kick kept
+ * there. Nothing waits for one of them in firmware (FwWaits::adopt takes no
+ * output fence, so it refuses any collection with one), and one who waits for
+ * their publication (publication_waits) waits for the last one's, published
+ * after the others as a backlog publishes in order, then collects again: one
+ * still kept then is found again. Returns how many went to @out, or -ENOSPC,
+ * keeping none, when there are more than @capacity (at most
+ * AURORA_FENCE_LEAVES_MAX).
  */
 int aurora_shim_fence_leaves(struct dma_fence *head, struct dma_fence **out,
 			     int capacity)
 {
 	struct dma_fence_unwrap iter;
 	struct dma_fence *f, *sub[AURORA_OUT_CHILDREN];
+	/* The backlog and place of each kept output fence in @out, 0 for others. */
+	u64 backlog[AURORA_FENCE_LEAVES_MAX], seq[AURORA_FENCE_LEAVES_MAX];
+	u64 b, s;
 	unsigned int i, m;
 	int n = 0, j;
 
+	if (WARN_ON_ONCE(capacity > AURORA_FENCE_LEAVES_MAX))
+		capacity = AURORA_FENCE_LEAVES_MAX;
 	dma_fence_unwrap_for_each(f, &iter, head) {
 		if (dma_fence_is_signaled(f))
 			continue;
-		m = aurora_out_children(f, sub);
+		/* @b is non-zero only for @f itself, a kept fence not resolved. */
+		m = aurora_out_expand(f, sub, &b, &s);
 		if (!m) {
 			sub[0] = dma_fence_get(f);
 			m = 1;
@@ -1938,6 +1986,13 @@ int aurora_shim_fence_leaves(struct dma_fence *head, struct dma_fence **out,
 			for (j = 0; j < n; j++) {
 				if (out[j] == sub[i])
 					break;
+				if (b && backlog[j] == b) {
+					if (s > seq[j]) {
+						swap(out[j], sub[i]);
+						seq[j] = s;
+					}
+					break;
+				}
 				if (sub[i]->context &&
 				    out[j]->context == sub[i]->context) {
 					if (dma_fence_is_later(sub[i], out[j]))
@@ -1957,6 +2012,8 @@ int aurora_shim_fence_leaves(struct dma_fence *head, struct dma_fence **out,
 					dma_fence_put(out[--n]);
 				return -ENOSPC;
 			}
+			backlog[n] = b;
+			seq[n] = s;
 			out[n++] = sub[i];
 		}
 	}

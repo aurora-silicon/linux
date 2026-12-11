@@ -719,6 +719,13 @@ pub(crate) struct StampPrep {
     watch: Option<WatchAccount>,
 }
 
+impl StampPrep {
+    /// Releasing displaced timestamp buffers can sleep.
+    pub(crate) fn has_stale_timestamps(&self) -> bool {
+        self.stale.is_some()
+    }
+}
+
 struct StampSlotInner {
     next_stamp: u64,
     retired_stamp: u64,
@@ -1131,9 +1138,17 @@ impl StampSlot {
     /// What `push_full` needs that allocates, taken before the kick gate (stock allocates
     /// before its commit, g17/mod.rs:955-975): the entry's fence.
     pub(crate) fn prepare(&self, is_compute: bool) -> Result<StampPrep> {
-        let fobj = self
-            .fence_ctx
-            .new_fence(0, AuroraFenceData::new(is_compute))?;
+        self.prepare_with_flags(is_compute, GFP_KERNEL)
+    }
+
+    pub(crate) fn prepare_with_flags(
+        &self,
+        is_compute: bool,
+        flags: kernel::alloc::Flags,
+    ) -> Result<StampPrep> {
+        let fobj =
+            self.fence_ctx
+                .new_fence_with_flags(0, AuroraFenceData::new(is_compute), flags)?;
         // SAFETY: `fobj` is a live, initialized fence.
         let ops = unsafe { (*fobj.raw()).ops };
         AURORA_FENCE_OPS.store(ops.cast_mut(), Ordering::Relaxed);
@@ -1608,6 +1623,35 @@ impl StampSlot {
     pub(crate) fn host_timestamps_pending(&self) -> bool {
         let g = self.inner.lock();
         g.host_ts_through > g.retired_stamp
+    }
+
+    /// The fence of the newest queued command whose timestamps the host writes when it retires,
+    /// while one has not retired (`host_timestamps_pending`). Once it signals, the host has
+    /// written its timestamps and those of every earlier command of the slot: the slot retires
+    /// in stamp order and writes each command's timestamps before it signals any fence. A
+    /// command a recovery cancelled ends without them, and so would any later one. Should that
+    /// command have left the ring unretired (a restart's replay takes it, `take_set`), the
+    /// newest pending command's fence, which signals after its replay's, as before this asked
+    /// for nothing but that; `None` with nothing pending.
+    pub(crate) fn host_timestamps_writer(&self) -> Option<Fence> {
+        let g = self.inner.lock();
+        if g.host_ts_through <= g.retired_stamp || g.head == g.tail {
+            return None;
+        }
+        let mut i = g.tail;
+        while i != g.head {
+            let e = &g.ring[i & STAMP_RING_MASK];
+            if e.stamp_value == g.host_ts_through {
+                if let Some(f) = e.fence.as_ref() {
+                    return Some(f.clone());
+                }
+                break;
+            }
+            i = i.wrapping_add(1);
+        }
+        g.ring[g.head.wrapping_sub(1) & STAMP_RING_MASK]
+            .fence
+            .clone()
     }
 
     pub(crate) fn in_flight(&self) -> usize {
