@@ -6916,9 +6916,13 @@ static void dcp_vrr_reselect(struct apple_dcp *dcp, struct drm_crtc *crtc,
 		return;
 
 	ret = dcp_crtc_modeset(crtc, commit, true);
-	if (ret)
+	if (ret) {
 		dev_warn(dcp->dev, "adaptive sync %s: mode not set again: %d\n",
 			 str_on_off(new->vrr_enabled), ret);
+		/* The output has no mode now: the hotplug worker sets it again. */
+		dcp_mode_invalidate(&dcp->mode_state);
+		dcp_queue_hotplug(dcp->connector);
+	}
 }
 
 static void iomfb_scanout_release_h17p(struct iomfb_scanout_h17p *scanout)
