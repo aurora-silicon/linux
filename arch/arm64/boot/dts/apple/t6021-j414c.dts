@@ -73,4 +73,8 @@
 
 #include "t6021-peripherals.dtsi"
 
+&m2_ave0 {
+	status = "okay";
+};
+
 #include "macbook-pro-14-lcd-camera-cutout.dtsi"
