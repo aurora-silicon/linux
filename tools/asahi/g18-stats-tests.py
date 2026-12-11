@@ -59,6 +59,7 @@ def main() -> int:
             "drop-suspend-guard",
             "drop-util-unsupported",
             "drop-pstate-ts-order",
+            "drop-invalid-ts-order",
             "drop-immediate-discard",
         ),
     )
@@ -123,8 +124,17 @@ def main() -> int:
     elif args.mutation == "drop-pstate-ts-order":
         drain = extract_block(g18_stats_text, "fn drain_role")
         mutated_drain = drain.replace(
-            "view.pstate_timestamp >= self.latest_pstate_ts",
+            "ts > self.latest_pstate_ts",
             "true",
+            1,
+        )
+        assert mutated_drain != drain
+        g18_stats_text = g18_stats_text.replace(drain, mutated_drain, 1)
+    elif args.mutation == "drop-invalid-ts-order":
+        drain = extract_block(g18_stats_text, "fn drain_role")
+        mutated_drain = drain.replace(
+            "self.latest_pstate_ts = ts;",
+            "if view.pstate_status == VALID { self.latest_pstate_ts = ts; }",
             1,
         )
         assert mutated_drain != drain
@@ -372,11 +382,63 @@ fn main() {{
     inner.suspended = false;
     inner.invalidate();
 
-    // 5. Out-of-range pstate (14 > 13) fails closed even if the other role held an older valid state.
-    r1.push_pstate(900, 1);
-    assert_eq!(inner.read_qualified(Some(&freqs)).pstate, 1);
-    r0.push_pstate(950, {j873_num + 1});
-    assert_eq!(inner.read_qualified(Some(&freqs)).pstate_status, UNAVAILABLE);
+    // 5. Malformed / out-of-range 0x1b timestamp ordering is drain-order independent:
+    //    (a) newer malformed (ts=300) beats older valid reports (ts=200, 250) in BOTH drain orders.
+    for &drain_malformed_first in &[false, true] {{
+        let mut ra = MockRing::new();
+        let mut rb = MockRing::new();
+        let mut t = G18StatsInner::new(proto_b123, freqs.max_pstate());
+        t.rings = [Some(ra.ptrs()), Some(rb.ptrs())];
+        ra.push_pstate(200, {j873_num});
+        ra.push_pstate(250, 5);
+        rb.push_pstate(300, {j873_num + 1});
+        if drain_malformed_first {{
+            t.drain_role(1);
+            t.drain_role(0);
+        }} else {{
+            t.drain_role(0);
+            t.drain_role(1);
+        }}
+        let v = t.read_qualified(Some(&freqs));
+        assert_eq!(v.pstate_status, UNAVAILABLE, "newer malformed 0x1b must fail closed regardless of drain order");
+    }}
+    //    (b) older malformed (ts=100) must NOT override newer valid (ts=200) in EITHER drain order.
+    for &drain_malformed_first in &[false, true] {{
+        let mut ra = MockRing::new();
+        let mut rb = MockRing::new();
+        let mut t = G18StatsInner::new(proto_b123, freqs.max_pstate());
+        t.rings = [Some(ra.ptrs()), Some(rb.ptrs())];
+        ra.push_pstate(200, {j873_num});
+        rb.push_pstate(100, {j873_num + 1});
+        if drain_malformed_first {{
+            t.drain_role(1);
+            t.drain_role(0);
+        }} else {{
+            t.drain_role(0);
+            t.drain_role(1);
+        }}
+        let v = t.read_qualified(Some(&freqs));
+        assert_eq!(v.pstate_status, VALID);
+        assert_eq!(v.pstate, {j873_num});
+        assert_eq!(v.pstate_timestamp, 200);
+    }}
+    //    (c) equal-timestamp valid vs malformed fails closed in BOTH drain orders.
+    for &drain_malformed_first in &[false, true] {{
+        let mut ra = MockRing::new();
+        let mut rb = MockRing::new();
+        let mut t = G18StatsInner::new(proto_b123, freqs.max_pstate());
+        t.rings = [Some(ra.ptrs()), Some(rb.ptrs())];
+        ra.push_pstate(400, 5);
+        rb.push_pstate(400, {j873_num + 1});
+        if drain_malformed_first {{
+            t.drain_role(1);
+            t.drain_role(0);
+        }} else {{
+            t.drain_role(0);
+            t.drain_role(1);
+        }}
+        assert_eq!(t.read_qualified(Some(&freqs)).pstate_status, UNAVAILABLE);
+    }}
 
     // 6. Unexpected tag quarantines the role, invalidates telemetry, and drains valid cursors.
     r0.push_pstate(1000, 3);

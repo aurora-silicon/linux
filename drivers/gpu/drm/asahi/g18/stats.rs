@@ -89,8 +89,10 @@ struct G18StatsInner {
     protocol: Protocol,
     rings: [Option<StatsRingPtrs>; 2],
     telemetry: [Telemetry; 2],
+    role_interval_end: [u64; 2],
     pstate_view: Readout,
     latest_pstate_ts: u64,
+    has_pstate: bool,
     suspended: bool,
     crashed: bool,
     quarantined: [bool; 2],
@@ -105,8 +107,10 @@ impl G18StatsInner {
                 Telemetry::new(protocol, max_pstate),
                 Telemetry::new(protocol, max_pstate),
             ],
+            role_interval_end: [0, 0],
             pstate_view: Readout::default(),
             latest_pstate_ts: 0,
+            has_pstate: false,
             suspended: false,
             crashed: false,
             quarantined: [false, false],
@@ -159,7 +163,9 @@ impl G18StatsInner {
     fn invalidate(&mut self) {
         self.telemetry[0].invalidate();
         self.telemetry[1].invalidate();
+        self.role_interval_end = [0, 0];
         self.latest_pstate_ts = 0;
+        self.has_pstate = false;
         if self.pstate_view.pstate_status != UNAVAILABLE {
             self.pstate_view.pstate_status = STALE;
         }
@@ -249,14 +255,20 @@ impl G18StatsInner {
                     *dst = u32::from_le(unsafe { core::ptr::read_volatile(word_ptr) });
                 }
                 self.telemetry[role].record(&words, host_ns, MAX_AGE_NS);
-                if tag == 0x1b {
+                if tag == 0x19 {
+                    self.role_interval_end[role] =
+                        u64::from(words[1]) | (u64::from(words[2]) << 32);
+                } else if tag == 0x1b {
+                    let ts = self.role_interval_end[role];
                     let view = self.telemetry[role].read(host_ns, MAX_AGE_NS);
-                    if view.pstate_status == VALID {
-                        if view.pstate_timestamp >= self.latest_pstate_ts {
-                            self.latest_pstate_ts = view.pstate_timestamp;
-                            self.pstate_view = view;
-                        }
-                    } else {
+                    let accept = !self.has_pstate
+                        || ts > self.latest_pstate_ts
+                        || (ts == self.latest_pstate_ts
+                            && (view.pstate_status != VALID
+                                || self.pstate_view.pstate_status == VALID));
+                    if accept {
+                        self.has_pstate = true;
+                        self.latest_pstate_ts = ts;
                         self.pstate_view = view;
                     }
                 }
