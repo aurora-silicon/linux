@@ -40,6 +40,11 @@ struct ane {
 	bool reserved;
 };
 
+struct apple_pmp_start {
+	u64 seed;
+	bool ready;
+};
+
 struct apple_pmp_report;
 struct host_list {
 	struct apple_pmp_report *first;
@@ -50,6 +55,7 @@ struct host_list {
 struct apple_pmp_report {
 	struct device *dev;
 	struct ane ane;
+	struct apple_pmp_start *start;
 	const struct apple_pmp_report_offsets *offsets;
 	void __iomem *base;
 	int lock;
@@ -290,6 +296,13 @@ int main(void)
 	expect_edge(seed);
 	assert(!warns && !rcu_depth && !lock_depth && !pmp_node.refs);
 	assert(rep.known == BIT_ULL(13) && rep.shadow == BIT_ULL(13));
+
+	/* A report with startup complete also admits the non-seed AGX request. */
+	reset();
+	rep.start = &(struct apple_pmp_start){ .ready = true };
+	seed = ptd.request;
+	assert(apple_pmp_report_t6031_gfx(true) == 0);
+	expect_edge(seed);
 
 	/* firmware already seeded bit 13: the edge is still produced */
 	reset();
