@@ -261,15 +261,19 @@ impl G18StatsInner {
                 } else if tag == 0x1b {
                     let ts = self.role_interval_end[role];
                     let view = self.telemetry[role].read(host_ns, MAX_AGE_NS);
-                    let accept = !self.has_pstate
-                        || ts > self.latest_pstate_ts
-                        || (ts == self.latest_pstate_ts
-                            && (view.pstate_status != VALID
-                                || self.pstate_view.pstate_status == VALID));
-                    if accept {
+                    if !self.has_pstate || ts > self.latest_pstate_ts {
                         self.has_pstate = true;
                         self.latest_pstate_ts = ts;
                         self.pstate_view = view;
+                    } else if ts == self.latest_pstate_ts {
+                        if view.pstate_status != VALID {
+                            self.pstate_view = view;
+                        } else if self.pstate_view.pstate_status == VALID
+                            && view.pstate != self.pstate_view.pstate
+                        {
+                            self.pstate_view.pstate_status = UNAVAILABLE;
+                            self.pstate_view.pstate = 0;
+                        }
                     }
                 }
             }

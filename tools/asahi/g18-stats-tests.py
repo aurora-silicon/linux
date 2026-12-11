@@ -60,6 +60,7 @@ def main() -> int:
             "drop-util-unsupported",
             "drop-pstate-ts-order",
             "drop-invalid-ts-order",
+            "allow-equal-ts-conflict",
             "drop-immediate-discard",
         ),
     )
@@ -135,6 +136,15 @@ def main() -> int:
         mutated_drain = drain.replace(
             "self.latest_pstate_ts = ts;",
             "if view.pstate_status == VALID { self.latest_pstate_ts = ts; }",
+            1,
+        )
+        assert mutated_drain != drain
+        g18_stats_text = g18_stats_text.replace(drain, mutated_drain, 1)
+    elif args.mutation == "allow-equal-ts-conflict":
+        drain = extract_block(g18_stats_text, "fn drain_role")
+        mutated_drain = drain.replace(
+            "self.pstate_view.pstate_status = UNAVAILABLE;\n                            self.pstate_view.pstate = 0;",
+            "self.pstate_view = view;",
             1,
         )
         assert mutated_drain != drain
@@ -438,6 +448,50 @@ fn main() {{
             t.drain_role(1);
         }}
         assert_eq!(t.read_qualified(Some(&freqs)).pstate_status, UNAVAILABLE);
+    }}
+    //    (d) equal-timestamp conflicting valid states (1 vs 13) fail closed in BOTH drain orders,
+    //        while matching valid states at the same timestamp stay valid.
+    for &drain_role1_first in &[false, true] {{
+        let mut ra = MockRing::new();
+        let mut rb = MockRing::new();
+        let mut t = G18StatsInner::new(proto_b123, freqs.max_pstate());
+        t.rings = [Some(ra.ptrs()), Some(rb.ptrs())];
+        ra.push_pstate(450, 1);
+        rb.push_pstate(450, {j873_num});
+        if drain_role1_first {{
+            t.drain_role(1);
+            t.drain_role(0);
+        }} else {{
+            t.drain_role(0);
+            t.drain_role(1);
+        }}
+        let v = t.read_qualified(Some(&freqs));
+        assert_eq!(v.pstate_status, UNAVAILABLE, "conflicting valid states at equal timestamp must fail closed in both drain orders");
+        assert_eq!(v.achieved_frequency_hz, 0);
+        // A strictly newer valid observation recovers cleanly after an equal-timestamp conflict.
+        ra.push_pstate(460, 5);
+        let recovered = t.read_qualified(Some(&freqs));
+        assert_eq!(recovered.pstate_status, VALID);
+        assert_eq!(recovered.pstate, 5);
+    }}
+    for &drain_role1_first in &[false, true] {{
+        let mut ra = MockRing::new();
+        let mut rb = MockRing::new();
+        let mut t = G18StatsInner::new(proto_b123, freqs.max_pstate());
+        t.rings = [Some(ra.ptrs()), Some(rb.ptrs())];
+        ra.push_pstate(470, {j873_num});
+        rb.push_pstate(470, {j873_num});
+        if drain_role1_first {{
+            t.drain_role(1);
+            t.drain_role(0);
+        }} else {{
+            t.drain_role(0);
+            t.drain_role(1);
+        }}
+        let v = t.read_qualified(Some(&freqs));
+        assert_eq!(v.pstate_status, VALID, "matching valid states at equal timestamp must stay valid");
+        assert_eq!(v.pstate, {j873_num});
+        assert_eq!(v.achieved_frequency_hz, 1_735_000_000);
     }}
 
     // 6. Unexpected tag quarantines the role, invalidates telemetry, and drains valid cursors.
