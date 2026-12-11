@@ -43,9 +43,28 @@ unsafe extern "C" {
 /// The longest gap between one pass's end and the next one's start that still counts as a
 /// refill is 1/500 s (2 ms).
 const MAX_REFILL_PER_SEC: u64 = 500;
+/// The idle and busy sums lose 1/EWMA_WINDOW per pass, so a steady stream's busy sum settles
+/// at EWMA_WINDOW passes.
+const EWMA_WINDOW: u64 = 8;
 const STREAK_ON: u32 = 8;
 const STREAK_MAX: u32 = 64;
 const LINGER_NS: u64 = 20_000_000;
+/// Passes of up to 1/250 s (4 ms) are short enough for the host's turnaround between them to
+/// matter: a steady busy sum of [`EWMA_WINDOW`] such passes or less engages the floor at a
+/// smaller refill share than a quarter, and longer multi-millisecond GPU frames stay
+/// GPU-bound.
+const TURNAROUND_MAX_PASS_PER_SEC: u64 = 250;
+/// Refill-gap share that engages (1/16 = 6.25 %) and holds (1/48 = 2.08 %, still above the
+/// 2 % gap of a GPU-bound stream) the floor on such short passes, so the smaller gap the floor
+/// itself produces keeps it applied.
+const TURNAROUND_ENTER_DIV: u64 = 16;
+const TURNAROUND_HOLD_DIV: u64 = TURNAROUND_ENTER_DIV * 3;
+/// Per-context pass ends, so staggered concurrent depth-1 queues still show each queue's own
+/// host refill gap instead of hiding it behind a sibling queue's overlapping pass. Used only
+/// while passes of distinct contexts overlap by at least 1/OVERLAP_CONCURRENT_DIV of a pass,
+/// so serial multi-queue streams taking turns on a saturated GPU stay GPU-bound.
+const CONTEXT_TRACKS: usize = 16;
+const OVERLAP_CONCURRENT_DIV: u64 = 4;
 const POLL_MS: i64 = 2;
 #[cfg(CONFIG_CPU_FREQ)]
 const MAX_POLICIES: usize = 8;
@@ -91,6 +110,11 @@ impl Policy {
         // The full refill floor, carried from the M5 bring-up (commit "drm/asahi: g17: M5:
         // submit compute on M5 queues").
         floor_percent: 100,
+        // Above the M5 M-core capacity (794) and below P-core capacity (1024),
+        // so util_fits_cpu() (which compares uclamp_min directly against
+        // capacity_orig_thermal) wakes unpinned GPU fence waiters on P-cores
+        // rather than M-cores (verified on J716c M5 Max).
+        wait_util_min: 896,
         // The receive thread keeps its default: on the M5 Ultra (J775D) completions handled
         // at a lowered clock were slow (commit "drm/asahi: g17: M5: Fix M5 GPU completions
         // being handled at a lowered CPU clock").
@@ -102,7 +126,15 @@ impl Policy {
 struct Detector {
     /// [`MAX_REFILL_PER_SEC`] in counter ticks; 0 (no counter rate) never detects a refill.
     max_refill_ticks: u64,
+    /// The busy sum of [`EWMA_WINDOW`] passes of [`TURNAROUND_MAX_PASS_PER_SEC`], in counter
+    /// ticks.
+    turnaround_busy_sum_ticks: u64,
     last_end: AtomicU64,
+    /// Each context's latest pass end, by context id modulo [`CONTEXT_TRACKS`]. Two contexts
+    /// sharing a slot fall back to the GPU-wide `last_end`; they never cause a boost.
+    context_end: [AtomicU64; CONTEXT_TRACKS],
+    /// Until when passes of distinct contexts count as concurrent.
+    overlap_until: AtomicU64,
     idle: AtomicU64,
     busy: AtomicU64,
     streak: AtomicU32,
@@ -118,7 +150,10 @@ impl Detector {
     const fn new(counter_hz: u64) -> Self {
         Self {
             max_refill_ticks: counter_hz / MAX_REFILL_PER_SEC,
+            turnaround_busy_sum_ticks: counter_hz / TURNAROUND_MAX_PASS_PER_SEC * EWMA_WINDOW,
             last_end: AtomicU64::new(0),
+            context_end: [const { AtomicU64::new(0) }; CONTEXT_TRACKS],
+            overlap_until: AtomicU64::new(0),
             idle: AtomicU64::new(0),
             busy: AtomicU64::new(0),
             streak: AtomicU32::new(0),
@@ -133,33 +168,62 @@ impl Detector {
     fn decay_add(sum: &AtomicU64, add: u64) -> u64 {
         let mut next = 0;
         let _ = sum.fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
-            next = value - value / 8 + add;
+            next = value - value / EWMA_WINDOW + add;
             Some(next)
         });
         next
     }
 
-    fn note(&self, start: u64, end: u64, now: u64) {
+    fn note(&self, context: u32, start: u64, end: u64, now: u64) {
         if start == 0 || end <= start {
             return;
         }
-        let previous = self.last_end.fetch_max(end, Ordering::AcqRel);
-        let (idle, busy, paced) = if previous == 0 {
-            (0, end - start, true)
-        } else if start >= previous {
-            let gap = start - previous;
-            if gap < self.max_refill_ticks {
-                (gap, end - start, false)
-            } else {
-                (0, end - start, true)
-            }
-        } else if end > previous {
-            (0, end - previous, false)
+        let global_prev = self.last_end.fetch_max(end, Ordering::AcqRel);
+        let ctx_prev = self.context_end[(context as usize) % CONTEXT_TRACKS]
+            .fetch_max(end, Ordering::AcqRel);
+        let paced = global_prev == 0
+            || (start >= global_prev && start - global_prev >= self.max_refill_ticks);
+        let pass = end - start;
+        let overlap = if global_prev > ctx_prev && start < global_prev {
+            end.min(global_prev) - start
         } else {
-            (0, 0, false)
+            0
         };
-        let idle_sum = Self::decay_add(&self.idle, idle);
-        let busy_sum = Self::decay_add(&self.busy, busy);
+        if overlap.saturating_mul(OVERLAP_CONCURRENT_DIV) >= pass {
+            self.overlap_until.store(now + LINGER_NS, Ordering::Release);
+        }
+        let prev = if start < global_prev && now < self.overlap_until.load(Ordering::Acquire) {
+            ctx_prev
+        } else {
+            global_prev
+        };
+        let (idle, busy) = if prev == 0 {
+            (0, pass)
+        } else if start >= prev {
+            let gap = start - prev;
+            if gap < self.max_refill_ticks {
+                (gap, pass)
+            } else {
+                (0, pass)
+            }
+        } else if end > prev {
+            (0, end - prev)
+        } else {
+            (0, 0)
+        };
+        // A pass that ends before the last end already noted adds no busy time: leave the sums
+        // as they are instead of decaying them.
+        let (idle_sum, busy_sum) = if idle == 0 && busy == 0 {
+            (
+                self.idle.load(Ordering::Acquire),
+                self.busy.load(Ordering::Acquire),
+            )
+        } else {
+            (
+                Self::decay_add(&self.idle, idle),
+                Self::decay_add(&self.busy, busy),
+            )
+        };
         let streak = if paced {
             self.streak.store(0, Ordering::Release);
             0
@@ -178,7 +242,15 @@ impl Detector {
         if streak < STREAK_ON {
             return;
         }
-        if idle_sum.saturating_mul(4) >= busy_sum {
+        let refill_bound = idle_sum.saturating_mul(4) >= busy_sum;
+        let turnaround_div = if self.active.load(Ordering::Acquire) {
+            TURNAROUND_HOLD_DIV
+        } else {
+            TURNAROUND_ENTER_DIV
+        };
+        let turnaround_exposed = busy_sum <= self.turnaround_busy_sum_ticks
+            && idle_sum.saturating_mul(turnaround_div) >= busy_sum;
+        if refill_bound || turnaround_exposed {
             self.until.store(now + LINGER_NS, Ordering::Release);
             if !self.active.swap(true, Ordering::AcqRel) {
                 self.pending.store(true, Ordering::Release);
@@ -504,11 +576,12 @@ impl Feed {
         Monotonic::ktime_get() as u64
     }
 
-    /// Firmware execution intervals in system counter ticks.
+    /// Firmware execution intervals in system counter ticks, of the pass `context` (its context
+    /// id) submitted.
     /// Missing, unexecuted and wrapped intervals must not affect the detector.
-    pub(crate) fn note_pass(&self, start: u64, end: u64) {
+    pub(crate) fn note_pass(&self, context: u32, start: u64, end: u64) {
         if cfg!(CONFIG_CPU_FREQ) {
-            self.detector.note(start, end, Self::now());
+            self.detector.note(context, start, end, Self::now());
         }
     }
 
@@ -661,7 +734,7 @@ mod detector_tests {
         let mut start = 1000;
         let mut now = 1_000_000;
         for _ in 0..passes {
-            detector.note(start, start + busy, now);
+            detector.note(0, start, start + busy, now);
             start += busy + gap;
             now += 1_000_000;
         }
@@ -691,7 +764,7 @@ mod detector_tests {
         let mut start = 1000;
         let mut now = 1_000_000;
         for _ in 0..16 {
-            detector.note(start, start + busy, now);
+            detector.note(0, start, start + busy, now);
             start += busy + gap;
             now += step_ns;
         }
@@ -726,5 +799,135 @@ mod detector_tests {
         let detector = Detector::new(CLOCK_HZ);
         let now = run(&detector, u64::from(STREAK_ON) - 1, CLOCK_HZ / 500, 0);
         assert!(!detector.bound(now) && !detector.wanted(now));
+    }
+
+    #[test]
+    fn medium_depth1_turnaround_requests_and_holds_floor() {
+        let detector = Detector::new(CLOCK_HZ);
+        // Unboosted 1.35 ms pass with 195 us host refill gap (~14.4% >= 1/16).
+        let busy = CLOCK_HZ * 1350 / 1_000_000;
+        let gap_unboosted = CLOCK_HZ * 195 / 1_000_000;
+        let gap_boosted = CLOCK_HZ * 78 / 1_000_000;
+        let mut start = 1000;
+        let mut now = 1_000_000;
+        for _ in 0..16 {
+            detector.note(1, start, start + busy, now);
+            start += busy + gap_unboosted;
+            now += 1_550_000;
+        }
+        assert!(detector.wanted(now));
+        assert!(!detector.bound(now));
+        // Once boosted, the refill gap shrinks to 78 us (~5.8%) and must hold.
+        for _ in 0..32 {
+            detector.note(1, start, start + busy, now);
+            start += busy + gap_boosted;
+            now += 1_430_000;
+        }
+        assert!(detector.wanted(now));
+        assert!(!detector.bound(now));
+    }
+
+    #[test]
+    fn staggered_two_queue_depth1_holds_floor_without_masking() {
+        let detector = Detector::new(CLOCK_HZ);
+        let busy = CLOCK_HZ * 2280 / 1_000_000;
+        let gap_unboosted = CLOCK_HZ * 165 / 1_000_000;
+        let gap_boosted = CLOCK_HZ * 72 / 1_000_000;
+        let stagger = CLOCK_HZ * 180 / 1_000_000;
+        let mut s0 = 1000;
+        let mut s1 = s0 + stagger;
+        let mut now = 1_000_000;
+        // Two depth-1 queues staggered by 180 us: GPU-wide gap is 0, but each
+        // queue has a 165 us unboosted -> 72 us boosted host refill gap.
+        for _ in 0..12 {
+            detector.note(3, s0, s0 + busy, now);
+            detector.note(4, s1, s1 + busy, now + 180_000);
+            s0 += busy + gap_unboosted;
+            s1 += busy + gap_unboosted;
+            now += 2_450_000;
+        }
+        assert!(detector.wanted(now));
+        for _ in 0..40 {
+            detector.note(3, s0, s0 + busy, now);
+            detector.note(4, s1, s1 + busy, now + 180_000);
+            s0 += busy + gap_boosted;
+            s1 += busy + gap_boosted;
+            now += 2_350_000;
+        }
+        assert!(detector.wanted(now));
+        assert!(!detector.bound(now));
+    }
+
+    #[test]
+    fn pipelined_stream_drops_turnaround_floor_cleanly() {
+        let detector = Detector::new(CLOCK_HZ);
+        let busy = CLOCK_HZ * 1150 / 1_000_000;
+        let gap_unboosted = CLOCK_HZ * 180 / 1_000_000;
+        let mut start = 1000;
+        let mut now = 1_000_000;
+        for _ in 0..16 {
+            detector.note(2, start, start + busy, now);
+            start += busy + gap_unboosted;
+            now += 1_330_000;
+        }
+        assert!(detector.wanted(now));
+        // Transition to zero-gap pipelined submissions: idle_sum decays below
+        // the hold threshold and the floor expires after LINGER_NS.
+        for _ in 0..48 {
+            detector.note(2, start, start + busy, now);
+            start += busy;
+            now += 1_150_000;
+        }
+        assert!(detector.bound(now));
+        assert!(!detector.wanted(now));
+    }
+
+    #[test]
+    fn alternating_multi_queue_back_to_back_stays_gpu_bound() {
+        for &(contexts, pass_us) in &[
+            (2u32, 1000u64),
+            (2, 400),
+            (3, 500),
+            (2, 1900),
+            (2, 2100),
+        ] {
+            let detector = Detector::new(CLOCK_HZ);
+            let pass = CLOCK_HZ * pass_us / 1_000_000;
+            let (mut start, mut now) = (1000u64, 1_000_000u64);
+            for _ in 0..32 {
+                for c in 0..contexts {
+                    detector.note(c + 1, start, start + pass, now);
+                    start += pass;
+                    now += pass_us * 1000;
+                }
+            }
+            assert!(detector.bound(now));
+            assert!(!detector.wanted(now));
+        }
+    }
+
+    #[test]
+    fn turnaround_thresholds_follow_the_counter_rate() {
+        // The medium depth-1 stream above, counted at 1 GHz, still engages and holds the floor:
+        // the turnaround cap is a time, not a tick count.
+        const HZ: u64 = 1_000_000_000;
+        let detector = Detector::new(HZ);
+        let busy = HZ * 1350 / 1_000_000;
+        let mut start = 1000;
+        let mut now = 1_000_000;
+        for gap_us in Iterator::chain([195; 16].into_iter(), [78; 32]) {
+            detector.note(1, start, start + busy, now);
+            start += busy + HZ * gap_us / 1_000_000;
+            now += 1_350_000 + gap_us * 1000;
+        }
+        assert!(detector.wanted(now));
+        assert!(!detector.bound(now));
+    }
+
+    #[test]
+    fn m5_wait_util_min_exceeds_m_core_capacity() {
+        assert_eq!(Policy::M5.wait_util_min, 896);
+        assert!(Policy::M5.wait_util_min > 794);
+        assert!(Policy::M5.wait_util_min < 1024);
     }
 }

@@ -244,7 +244,7 @@
 	};
 };
 
-&typec2 {
+&atc0_typec {
 	ports {
 		port@2 {
 			reg = <2>;
@@ -308,25 +308,4 @@
 			<&ps_atc0_usb>, <&ps_atc0_common_dp_0>, <&ps_atc0_common_dp_1>,
 			<&ps_atc0_common_dp_2>, <&ps_atc0_common_dp_3>;
 	power-domain-names = "usb-aon", "common", "wrapper", "usb", "dp0", "dp1", "dp2", "dp3";
-};
-
-/* The right router's suppliers, disabled in the inventory */
-&ps_atc2_cio {
-	status = "okay";
-};
-
-&ps_atc2_cio_pcie {
-	status = "okay";
-};
-
-&ps_atc2_cio_usb {
-	status = "okay";
-};
-
-&ps_atc2_cio_auss {
-	status = "okay";
-};
-
-&ps_atc2_pcie {
-	status = "okay";
 };

@@ -99,6 +99,25 @@
 		compatible = "apple,t8112-event-log", "apple,soc-event-log";
 		/* The PMGR clock-mux block's source: its first access after a wake latches it. */
 		apple,wake-latched-sources = <2>;
+		/* ADT /arm-io/event-log-handler event-logs: <line reg offset> */
+		apple,event-logs = <0 0 0x380a4>,
+			<0 0 0x76000>,
+			<1 1 0x3c23c>,
+			<2 2 0x28000>,
+			<2 2 0x6c004>,
+			<3 3 0x78000>,
+			<4 4 0x3ff0>,
+			<5 5 0x3ff0>,
+			<6 6 0x3ff0>,
+			<7 7 0x3ff0>,
+			<8 8 0x3ff0>,
+			<9 9 0x3ff0>,
+			<10 10 0x3ff0>,
+			<11 11 0xff0>,
+			<12 12 0x2800>,
+			<13 13 0xff0>,
+			<14 14 0x400c>,
+			<15 15 0x400c>;
 		reg = <0x2 0x3b700000 0x0 0xcc000>,
 			<0x2 0x3d280000 0x0 0x7c000>,
 			<0x2 0x3b000000 0x0 0x70000>,
@@ -270,6 +289,7 @@
 			<AIC_IRQ 943 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&m2_dart_apr_0 0>;
 		power-domains = <&ps_scodec>;
+		resets = <&ps_scodec>;
 	};
 
 	m2_dart_apr_0: iommu@27d028000 {
@@ -424,4 +444,28 @@
 		label = "pcpm";
 		status = "disabled";
 	};
+};
+
+&aop_spmi0 {
+	interrupt-parent = <&aic>;
+	interrupts = <AIC_IRQ 353 IRQ_TYPE_LEVEL_HIGH>;
+	interrupt-controller;
+	#interrupt-cells = <2>;
+};
+
+&aop_spmi1 {
+	interrupt-parent = <&aic>;
+	interrupts = <AIC_IRQ 357 IRQ_TYPE_LEVEL_HIGH>;
+	interrupt-controller;
+	#interrupt-cells = <2>;
+};
+
+/*
+ * Standard SPI chip-select setup/hold timing for the disabled Touch ID
+ * sensor node, matching t8112-j413.dts, t8112-j415.dts, and t8112-j493.dts.
+ * mesa stays disabled on J473 (Mac mini).
+ */
+&mesa {
+	spi-cs-setup-delay-ns = <20>;
+	spi-cs-hold-delay-ns = <20>;
 };

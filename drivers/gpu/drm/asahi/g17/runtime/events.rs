@@ -17,7 +17,8 @@ use kernel::{prelude::*, sync::Arc};
 const SHRINK_WAKE_NS: u64 = 1_000_000_000;
 /// Longest interval between two event passes that run every housekeeping step while
 /// completion records alone keep the worker busy.
-const HOUSEKEEPING_NS: u64 = 1_000_000;
+const HOUSEKEEPING_NS: u64 = 4_000_000;
+const REPORT_DRAIN_NS: u64 = 20_000_000;
 
 /// Whether an event pass must run full housekeeping now rather than deferring it to the
 /// periodic cadence. Transient idle gaps between sparse submissions defer housekeeping until
@@ -590,6 +591,9 @@ impl crate::g17::Shared {
             let Some(firmware) = (*state).as_deref_mut() else {
                 return Ok(());
             };
+            // Snapshot direct-submission state before scanning queues so a publisher
+            // that exposes work and drops its guard cannot slip between the two.
+            let direct = firmware.port.direct_snapshot();
             let (pending, masks, compute_scan) = firmware.service_runtime_events_scan(deferred)?;
             let recover = pending.recovery || firmware.recovery.pending();
             if recover {
@@ -636,53 +640,52 @@ impl crate::g17::Shared {
                 // Render completions that found nothing to retire here (Idle) are owed to the
                 // borrowers of their pairs, which observe them on return.
                 if render_clean && (compute_scan.is_some() || render_changed || masks != [0; 2]) {
-                    let scan = match compute_scan {
-                        Some(scan) => scan,
-                        None => {
-                            let mut scan = super::ComputeScan::default();
-                            for queue in firmware
-                                .queues
-                                .compute
-                                .iter()
-                                .flatten()
-                                .filter_map(|entry| entry.queue.as_deref())
-                            {
-                                scan.in_flight |= queue.in_flight();
-                                scan.replay |= queue.replay_commands() != 0;
-                                scan.polling |=
-                                    queue.retirement_polling() || queue.pool_release_pending();
-                            }
-                            scan
-                        }
-                    };
                     let now = super::now_ns();
-                    let in_flight = scan.in_flight || firmware.queues.render_in_flight();
-                    let no_replay = !scan.replay && !firmware.queues.render.replay_parked();
                     let last_hk = self
                         .housekeeping_ns
                         .load(core::sync::atomic::Ordering::Relaxed);
-                    let has_waiters = self.channels.has_waiters()
-                        || self.progress.has_waiters()
-                        || self.queues.has_waiters()
-                        || self.renders.has_waiters();
                     let no_housekeeping = !housekeeping_due(
                         requested,
                         false,
                         false,
                         !firmware.queues.teardown.is_empty(),
-                        has_waiters,
+                        false,
                         now,
                         last_hk,
                     );
                     let no_outer_or_grow =
                         !firmware.init.outer_waiting() && !firmware.render_grow_ready();
-                    if no_replay && no_housekeeping && no_outer_or_grow {
-                        if let Some(delay) = firmware.idle_check(now, in_flight)? {
+                    if no_housekeeping && no_outer_or_grow && !firmware.queues.render.replay_parked() {
+                        let scan = match compute_scan {
+                            Some(scan) => scan,
+                            None => {
+                                let mut scan = super::ComputeScan::default();
+                                for queue in firmware
+                                    .queues
+                                    .compute
+                                    .iter()
+                                    .flatten()
+                                    .filter_map(|entry| entry.queue.as_deref())
+                                {
+                                    scan.in_flight |= queue.in_flight();
+                                    scan.replay |= queue.replay_commands() != 0;
+                                    scan.polling |=
+                                        queue.retirement_polling() || queue.pool_release_pending();
+                                }
+                                scan
+                            }
+                        };
+                        let in_flight = scan.in_flight || firmware.queues.render_in_flight();
+                        if !scan.replay {
+                        if let Some(delay) = firmware.idle_check(now, in_flight, direct)? {
                             self.queue_idle(delay);
                         }
-                        if let Some(delay) =
-                            deferred_housekeeping_delay(in_flight, false, now, last_hk)
-                        {
+                        if let Some(delay) = deferred_housekeeping_delay(
+                            in_flight || direct.publishing,
+                            false,
+                            now,
+                            last_hk,
+                        ) {
                             self.queue_housekeeping(delay);
                         }
                         let polling =
@@ -700,6 +703,7 @@ impl crate::g17::Shared {
                             self.queue_event_records();
                         }
                         fast_done = true;
+                        }
                     }
                 }
             }
@@ -718,6 +722,18 @@ impl crate::g17::Shared {
         deferred.finish();
         crate::g17::trace::event(1);
         if fast_done {
+            if self.renders.has_waiters() {
+                self.renders.notify();
+            }
+            if self.progress.has_waiters() {
+                self.progress.notify();
+            }
+            if self.channels.has_waiters() {
+                self.channels.notify();
+            }
+            if self.queues.has_waiters() {
+                self.queues.notify();
+            }
             return Ok(());
         }
         if recover {
@@ -758,6 +774,9 @@ impl crate::g17::Shared {
             firmware.drain_render_deferred(masks, deferred)?;
             drop(state);
             self.observe_renders(deferred)?;
+            // Signal all observed render completions immediately while unlocked so userspace
+            // and drm_sched wake before idle_check(), drain_reports(), and housekeeping run.
+            deferred.flush();
             state = self.state.lock();
             if self.crashed.load(core::sync::atomic::Ordering::Acquire) {
                 return Err(EIO);
@@ -774,6 +793,7 @@ impl crate::g17::Shared {
             return Ok(());
         };
         let now = super::now_ns();
+        let direct = firmware.port.direct_snapshot();
         let compute = firmware
             .queues
             .compute
@@ -782,7 +802,7 @@ impl crate::g17::Shared {
             .filter_map(|entry| entry.queue.as_deref())
             .any(|queue| queue.in_flight());
         let in_flight = compute || firmware.queues.render_in_flight();
-        let idle = firmware.idle_check(now, in_flight)?;
+        let idle = firmware.idle_check(now, in_flight, direct)?;
         // Expiries, drained pairs, exits, pool and heap trimming, teardown and M5 report
         // drains give back what retirement freed; a completion needs none of them to retire
         // or to signal. While nothing waits for capacity and `HOUSEKEEPING_NS` has not elapsed,
@@ -813,9 +833,11 @@ impl crate::g17::Shared {
             self.housekeeping_ns
                 .store(now, core::sync::atomic::Ordering::Relaxed);
             if !reports_drained {
-                // The completions above are signalled; reports are throttled to the
-                // housekeeping cadence while work stays in flight.
-                firmware.drain_reports();
+                let last_rep = self.reports_ns.load(core::sync::atomic::Ordering::Relaxed);
+                if !in_flight || recover || now.saturating_sub(last_rep) >= REPORT_DRAIN_NS {
+                    self.reports_ns.store(now, core::sync::atomic::Ordering::Relaxed);
+                    firmware.drain_reports();
+                }
             }
             if !firmware.recovery.pending() {
                 lingers = firmware.expire_render_lingers(now)?;
@@ -828,6 +850,9 @@ impl crate::g17::Shared {
                 firmware
                     .queues
                     .vacate_evicted_render_pools(&firmware.init, deferred)?;
+                firmware
+                    .queues
+                    .vacate_idle_render_pools(&firmware.init, now, deferred)?;
                 shrinking = firmware
                     .queues
                     .shrink_render_heaps(&firmware.init, now, deferred);
@@ -868,7 +893,9 @@ impl crate::g17::Shared {
         if let Some(delay) = idle {
             self.queue_idle(delay);
         }
-        if let Some(delay) = deferred_housekeeping_delay(in_flight, housekeeping, now, last_hk) {
+        if let Some(delay) =
+            deferred_housekeeping_delay(in_flight || direct.publishing, housekeeping, now, last_hk)
+        {
             self.queue_housekeeping(delay);
         }
         if firmware.recovery.pending() {

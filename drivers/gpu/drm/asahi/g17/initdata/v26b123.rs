@@ -7,7 +7,7 @@
 
 use super::{abi, low, BuildEnv, BundleObjects, CpuMap, InitData};
 use crate::{
-    g17::{Config, Role},
+    g17::{calibration::Calibration, Config, Role},
     mmu,
 };
 use abi::{v25g83 as old, v26b123 as v};
@@ -20,12 +20,15 @@ impl InitData {
         &mut self,
         env: &BuildEnv<'_>,
         cfg: &Config,
+        windows: &[abi::RegisterWindow],
         active_cores: u32,
+        max_power_mw: u32,
         bundle: &BundleObjects,
         aon: usize,
         power_state: usize,
         firmware_area: usize,
         views: [usize; 5],
+        calibration: Option<&Calibration>,
     ) -> Result {
         use mmu::PROT_FW_PRIV_RW as FP;
         use mmu::PROT_FW_SHARED_RW as FS;
@@ -33,7 +36,7 @@ impl InitData {
 
         // The SoC's 26B123 values ([`v::Chip`]). Its AON rows name one sensor per GPU
         // cluster, so the GPU must report that many clusters. Core counts, AMCC windows, OPPs,
-        // and power limits come from `cfg` via `initialize_25g83()` and `Gpu::new()`'s
+        // and power limits come from `calibration` via `initialize_25g83()` and `Gpu::new()`'s
         // core-layout check.
         let chip = cfg.chip.ok_or(EINVAL)?;
         let soc = chip.v26b123.ok_or(EINVAL)?;
@@ -46,8 +49,7 @@ impl InitData {
         let aon_va = self.object(aon)?.gpu_va();
         // The existing register window already maps the complete GPTBAT span
         // with firmware MMIO permissions; reuse its first 0x8000 bytes.
-        let gptbat = cfg
-            .windows
+        let gptbat = windows
             .iter()
             .find(|window| window.phys == v::GPTBAT_PHYS && window.size >= v::GPTBAT_SIZE)
             .ok_or(EINVAL)?;
@@ -58,7 +60,7 @@ impl InitData {
 
         // SAFETY: RegisterTable consists of initialized integer descriptors only.
         let mut registers: v::RegisterTable = unsafe { core::mem::zeroed() };
-        registers.init(cfg.windows)?;
+        registers.init(windows)?;
         let args = v::HardwareArgs {
             gptbat_va: gptbat.va,
             gptbat_size: v::GPTBAT_SIZE,
@@ -69,8 +71,9 @@ impl InitData {
             relative_words: soc
                 .relative
                 .as_ref()
-                .filter(|relative| relative.cores == active_cores)
+                .filter(|relative| relative.cores == active_cores && calibration.is_none())
                 .map(|relative| (relative.a, relative.b)),
+            overrides: soc.hardware_words,
         };
         let legacy_hw = self
             .object(self.bundle)?
@@ -116,13 +119,21 @@ impl InitData {
         self.region_c_shift = 4;
         self.object_mut(power_state)?
             .initialize::<v::PowerState>(0, |state| {
-                state.init(chip.max_power_mw);
-                Ok(())
+                state.init(max_power_mw, soc.power_state_words)
             })?;
+        let cal_aon_sensors: Option<[v::AonSensor; 5]> =
+            calibration.and_then(|cal| cal.aon_table.as_ref()).map(|aon_table| {
+                core::array::from_fn(|i| v::AonSensor {
+                    key: aon_table[i * 3].to_be_bytes(),
+                    selector: aon_table[i * 3 + 1],
+                    config: aon_table[i * 3 + 2],
+                })
+            });
+        let aon_sensors = cal_aon_sensors
+            .as_ref()
+            .map_or(soc.aon_sensors, <[v::AonSensor; 5]>::as_slice);
         self.object_mut(aon)?
-            .initialize::<v::AonTable>(0, |table| {
-                table.init(soc.aon_sensors)
-            })?;
+            .initialize::<v::AonTable>(0, |table| table.init(aon_sensors))?;
 
         let main_offset = abi::bundle::MAIN_CONFIG[Role::Primary as usize];
         let main_va = bundle_va + main_offset as u64;

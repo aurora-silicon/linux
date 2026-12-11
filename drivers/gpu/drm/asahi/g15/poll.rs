@@ -29,6 +29,7 @@ use kernel::{
 };
 
 use super::channel::Channel;
+use super::job::OwnerOf;
 use super::engine::{complete, now_ns, rmb, Flight, Lap};
 use super::fw::graph::qstate;
 use super::hw::sizes;
@@ -443,6 +444,7 @@ impl Firmware {
         };
         if result.is_ok() {
             self.stat_retire(&f);
+            self.recovery.probation = false;
         }
         self.slots.release(&mut f.claims); // after the stats read its timestamp cells
         if f.rebuild {
@@ -452,6 +454,7 @@ impl Firmware {
         if self.engine.flights.is_empty() {
             // Drained: a gap until the next publication.
             self.engine.stats.idle_from_ns = now_ns();
+            self.engine.pmp_floor.report(false);
         }
         // The next prefix starts executing about now.
         self.renew_deadlines();
@@ -479,8 +482,8 @@ impl Firmware {
             s.jobs += 1;
             s.job_cmds += p.count() as u64;
             s.job_max = s.job_max.max(p.count() as u64);
+            complete(done, &job, Ok(()));
         }
-        complete(done, &job, Ok(()));
         // The rest of a compute horizon, after the first job (fence order).
         for j2 in f.group.iter() {
             let p2 = &j2.progress;
@@ -492,9 +495,9 @@ impl Firmware {
                     s.jobs += 1;
                     s.job_cmds += p2.count() as u64;
                     s.job_max = s.job_max.max(p2.count() as u64);
+                    complete(done, j2, Ok(()));
                 }
             }
-            complete(done, j2, Ok(()));
         }
     }
 
@@ -633,9 +636,10 @@ impl Firmware {
 
         dev_info!(
             self.graph.dev.as_ref(),
-            "G15: {}: ctx={} prefixes={} n={} target={:#x} user={:#x} fw={:#x} done={} read={} write={} head={} ch={}/{} events={}/{} errors={} busy={} fault={:#x} {}ms\n",
+            "G15: {}: ctx={} owner={} prefixes={} n={} target={:#x} user={:#x} fw={:#x} done={} read={} write={} head={} ch={}/{} events={}/{} errors={} busy={} fault={:#x} {}ms\n",
             what,
             f.map_or(0, |f| f.job.slot()),
+            OwnerOf(f.map(|f| f.job.owner)),
             e.flights.len(),
             e.ordinal,
             e.target,
@@ -688,6 +692,7 @@ impl Firmware {
         let s = &self.engine.stats;
         let slots = &self.slots.stats;
         let (recoveries, hang_kills) = self.recovery_counts();
+        let r = &self.recovery;
         let us = |ns: u64| ns / 1000;
 
         for (e, name) in ["compute", "render", "mixed"].iter().enumerate() {
@@ -716,6 +721,11 @@ impl Firmware {
             f,
             "jobs {} job_cmds {} job_max {} early {} recoveries {} hang_kills {} clustered {}",
             s.jobs, s.job_cmds, s.job_max, s.early, recoveries, hang_kills, s.clustered
+        )?;
+        writeln!(
+            f,
+            "failstops {} halt_timeouts {} resume_timeouts {} drain_timeouts {} collateral {}",
+            r.failstops, r.halt_timeouts, r.resume_timeouts, r.drain_timeouts, r.collateral
         )?;
         writeln!(
             f,

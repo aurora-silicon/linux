@@ -43,14 +43,21 @@ def build_harness(mutation=None):
     mod_src = (G17 / 'mod.rs').read_text()
 
     idle_fn = item(mod_src, 'fn idle_check(')
-    if mutation == 'idle-counts-submitted':
-        idle_fn = idle_fn.replace('self.effort.idle(now_ns, in_flight)',
-                                  'self.effort.idle(now_ns, in_flight || submitted)', 1)
+    assert re.search(
+        r'let\s+active\s*=\s*self\s*\.\s*direct_idle\s*\.\s*observe\('
+        r'\s*&mut\s+self\s*\.\s*effort\s*,'
+        r'\s*direct\s*\.\s*submissions\s*,'
+        r'\s*direct\s*\.\s*exits\s*,'
+        r'\s*in_flight\s*,'
+        r'\s*direct_publishing\s*,?\s*\)',
+        idle_fn,
+    ), idle_fn
     idle_args = [' '.join(a.split()) for a in
                  re.findall(r'self\s*\.\s*effort\s*\.\s*idle\(\s*now_ns\s*,\s*([^)]*?)\s*,?\s*\)',
                             idle_fn)]
     hold_args = [' '.join(a.split()) for a in
-                 re.findall(r'self\s*\.\s*idle_hold\(\s*now_ns\s*,\s*([^)]*?)\s*,?\s*\)', idle_fn)]
+                 re.findall(r'self\s*\.\s*idle_hold\(\s*now_ns\s*,\s*([^,)]*?)\s*(?:,\s*[^)]*)?\)',
+                            idle_fn)]
     assert len(idle_args) == 1 and len(hold_args) == 1, (idle_args, hold_args)
     for arg in idle_args + hold_args:
         assert re.fullmatch(r'[a-z_ |!&()]+', arg), arg
@@ -61,18 +68,36 @@ def build_harness(mutation=None):
 
     effort_struct = item(power_src, 'pub(super) struct Effort')
     effort_impl = item(power_src, 'impl Effort')
+    direct_idle_struct = item(power_src, 'pub(super) struct DirectIdle')
+    direct_idle_impl = item(power_src, 'impl DirectIdle')
+    if mutation == 'idle-counts-submitted':
+        assert 'in_flight || direct_publishing' in direct_idle_impl
+        direct_idle_impl = direct_idle_impl.replace(
+            'in_flight || direct_publishing',
+            'in_flight || direct_publishing || progressed',
+            1,
+        )
     busy_struct = item(power_src, 'pub(super) struct BusyRuns')
     busy_run_struct = item(power_src, 'struct BusyRun ')
     busy_run_impl = item(power_src, 'impl BusyRun ')
     busy_impl = item(power_src, 'impl BusyRuns')
+    decode_fn = item(power_src, 'pub(super) const fn decode_idle_hold_policy(').replace('pub(super) ', '')
+    eff_hold_fn = item(power_src, 'pub(super) fn effective_idle_hold_ms(').replace('pub(super) ', '')
+    idle_hold_fn = item(mod_src, 'fn idle_hold(')
+    assert 'power::idle_hold_policy()' in idle_hold_fn, idle_hold_fn
 
     parts = '\n'.join([
-        effort_struct, effort_impl, busy_run_struct, busy_run_impl, busy_struct, busy_impl,
+        effort_struct, effort_impl, direct_idle_struct, direct_idle_impl,
+        busy_run_struct, busy_run_impl, busy_struct, busy_impl,
+        decode_fn, eff_hold_fn,
     ]).replace('pub(super) ', '')
 
     return f'''
 const FULL_EFFORT: u32 = 0x10000;
 const IDLE_HOLD_NS: u64 = 16_000_000;
+const FIRMWARE_IDLE_OFF_MS: u32 = 2;
+const IDLE_HOLD_USER_OVERRIDE_BIT: u32 = 1 << 31;
+const IDLE_HOLD_MS_MASK: u32 = !IDLE_HOLD_USER_OVERRIDE_BIT;
 const CLIENT_RUNS: usize = 16;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -82,18 +107,24 @@ enum IdleAction {{ None, Clear, Recheck(u64) }}
 
 struct MockInitData {{
     m5: bool,
+    coarse_base_opp: bool,
     active_effort: u32,
 }}
 
 impl MockInitData {{
+    fn uses_base_for_light_work(&self) -> bool {{
+        !self.m5 && self.coarse_base_opp
+    }}
+
     {sub_fn}
 }}
 
 fn main() {{
-    let m5 = MockInitData {{ m5: true, active_effort: 0 }};
-    let g17p = MockInitData {{ m5: false, active_effort: 0x5555 }};
+    let m5 = MockInitData {{ m5: true, coarse_base_opp: false, active_effort: 0 }};
+    let g17p = MockInitData {{ m5: false, coarse_base_opp: false, active_effort: 0x5555 }};
+    let large_gap = MockInitData {{ m5: false, coarse_base_opp: true, active_effort: 0x5555 }};
 
-    // Direct policy matrix on M5 vs non-M5.
+    // Direct policy matrix on M5 vs non-M5 (and a coarse base OPP).
     assert_eq!(m5.submission_effort(FULL_EFFORT, false, false, false), 0);
     assert_eq!(m5.submission_effort(FULL_EFFORT, false, false, true), FULL_EFFORT);
     assert_eq!(m5.submission_effort(FULL_EFFORT, true, false, false), FULL_EFFORT);
@@ -104,6 +135,12 @@ fn main() {{
     assert_eq!(g17p.submission_effort(FULL_EFFORT, false, false, false), 0x5555);
     assert_eq!(g17p.submission_effort(FULL_EFFORT, false, true, false), FULL_EFFORT);
     assert_eq!(g17p.submission_effort(FULL_EFFORT, false, false, true), FULL_EFFORT);
+
+    assert_eq!(large_gap.submission_effort(FULL_EFFORT, false, false, false), 0);
+    assert_eq!(large_gap.submission_effort(FULL_EFFORT, true, false, false), 0);
+    assert_eq!(large_gap.submission_effort(FULL_EFFORT, false, true, false), FULL_EFFORT);
+    assert_eq!(large_gap.submission_effort(FULL_EFFORT, false, false, true), FULL_EFFORT);
+    assert_eq!(large_gap.submission_effort(0, true, true, true), 0);
 
     // End-to-end pipelined compute loop on M5 without host waiters:
     // 24 MHz clock -> idle_ticks = 2 ms = 48_000 ticks, hold_ticks = 16 ms = 384_000 ticks.
@@ -158,10 +195,9 @@ fn main() {{
     // later clear), and the idle hold must see no work, or the effort stays full until the
     // next submission.
     {{
-        let in_flight = false;
-        let submitted = true;
+        let mut direct_idle = DirectIdle::new();
         let mut direct = Effort::new();
-        direct.submit();
+        let active = direct_idle.observe(&mut direct, 1, 1, false, false);
         assert_eq!(
             direct.idle(5_000_000, {idle_args[0]}),
             IdleAction::Recheck(IDLE_HOLD_NS),
@@ -169,17 +205,32 @@ fn main() {{
         );
         assert_eq!(direct.idle(5_000_000 + IDLE_HOLD_NS, {idle_args[0]}), IdleAction::Clear);
         assert!(!({hold_args[0]}), "idle_hold() must see no work in flight");
-        let _ = (in_flight, submitted);
     }}
     // ... and work still in flight keeps the effort and the hold, retired or not.
-    for submitted in [false, true] {{
-        let in_flight = true;
+    for &submitted in &[false, true] {{
+        let mut direct_idle = DirectIdle::new();
         let mut busy = Effort::new();
-        busy.submit();
+        let count = if submitted {{ 1 }} else {{ 0 }};
+        let active = direct_idle.observe(&mut busy, count, count, true, false);
+        if !submitted {{
+            busy.submit();
+        }}
         assert_eq!(busy.idle(5_000_000, {idle_args[0]}), IdleAction::None,
                    "idle_check() must keep the effort while work is in flight");
         assert!({hold_args[0]}, "idle_hold() must see the work in flight");
-        let _ = submitted;
+    }}
+
+    // Atomic idle-hold snapshot: transitioning DT 16 ms -> sysfs 2 ms never tears into (16, true).
+    {{
+        let (dt_ms, dt_ov) = decode_idle_hold_policy(16);
+        assert_eq!((dt_ms, dt_ov), (16, false));
+        assert_eq!(effective_idle_hold_ms(dt_ms, !dt_ov, false, false), FIRMWARE_IDLE_OFF_MS);
+        let (u2_ms, u2_ov) = decode_idle_hold_policy(2 | IDLE_HOLD_USER_OVERRIDE_BIT);
+        assert_eq!((u2_ms, u2_ov), (2, true));
+        assert_eq!(effective_idle_hold_ms(u2_ms, !u2_ov, false, false), FIRMWARE_IDLE_OFF_MS);
+        let (u16_ms, u16_ov) = decode_idle_hold_policy(16 | IDLE_HOLD_USER_OVERRIDE_BIT);
+        assert_eq!((u16_ms, u16_ov), (16, true));
+        assert_eq!(effective_idle_hold_ms(u16_ms, !u16_ov, false, false), 16);
     }}
 
     println!("PASS g17-m5-effort-tests");
