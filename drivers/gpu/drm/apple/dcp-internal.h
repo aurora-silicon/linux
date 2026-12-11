@@ -2102,6 +2102,7 @@ bool dcp_fabric_test_locked(void);
 bool dcp_hdmi_owns_output(struct apple_dcp *dcp);
 void dcp_hdmi_poweroff_unplugged(struct apple_dcp *dcp);
 void disconnected_hpd_event(struct apple_connector *con);
+bool dcp_hdmi_off_hotplug(struct apple_dcp *dcp, bool connected);
 int dcp_desktop_dp2hdmi_hpd(struct apple_dcp *dcp);
 
 /* A KUnit test can wait here for the work it races with. */
@@ -2144,7 +2145,6 @@ void dcp_platform_shutdown(struct platform_device *pdev);
 void dcp_disable_typec_work(struct apple_dcp *dcp, bool release_cable);
 void dcp_enable_typec_work(struct apple_dcp *dcp);
 void dcp_swap_watchdog(struct work_struct *work);
-bool dcp_hdmi_off_hotplug(struct apple_dcp *dcp, bool connected);
 void iomfb_scanout_put_h17p(struct apple_dcp *dcp, struct iomfb_scanout_h17p *scanout);
 bool dcp_hdmi_pq_from_sdr(struct apple_dcp *dcp, bool mode_lost);
 bool dcp_vrr_reselect_due(struct apple_dcp *dcp, const struct drm_crtc_state *old,
