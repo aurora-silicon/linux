@@ -316,8 +316,9 @@ static int apple_dart_finalize_domain(struct apple_dart_domain *d, struct apple_
 { (void)d; (void)c; return finalize_result; }
 static int apple_dart_setup_translation_locked(struct apple_dart_domain *d, struct apple_dart_stream_map *m)
 { (void)d; (void)m; abort(); }
-static int apple_dart_hw_sync_locked(struct io_pgtable_cfg *c, struct apple_dart_stream_map *m, bool b)
-{ (void)c; (void)m; (void)b; abort(); }
+static int apple_dart_hw_sync_locked(struct io_pgtable_cfg *c, struct apple_dart_stream_map *m, bool b, bool adopt)
+{ (void)c; (void)m; (void)b; (void)adopt; abort(); }
+static bool apple_dart_restore_deferred(struct apple_dart *d) { (void)d; return false; }
 static int apple_dart_fw_invalidate(struct apple_dart_stream_map *m, u64 a, u64 b)
 { (void)m; (void)a; (void)b; abort(); }
 static int apple_dart_dcp_domain_flush(struct apple_dart_domain *d)
@@ -335,6 +336,7 @@ struct apple_pcie_port {
     int sid_map_sz;
     u32 entries[16];
     void *base, *domain, *np;
+    struct device_node *commit_perst_np;
     bool started, needs_stop;
     unsigned long adopted_slots;
     unsigned irq;
@@ -354,6 +356,7 @@ static void apple_pcie_port_writel(struct apple_pcie_port *p, u32 v, unsigned o)
 static void apple_pcie_tunnel_stop(struct apple_pcie_port *p) { (void)p; pci_tunnel_stops++; }
 static void apple_pcie_rid2sid_write(struct apple_pcie_port *p, int slot, u32 v) { (void)p; (void)slot; (void)v; abort(); }
 static void apple_pcie_port_unregister_irqs(struct apple_pcie_port *p) { (void)p; }
+static void apple_pcie_port_storm_cancel(struct apple_pcie_port *p) { (void)p; }
 static void irq_set_chained_handler(unsigned i, void *f) { (void)i; (void)f; }
 static void synchronize_rcu(void) {}
 static void irq_dispose_mapping(unsigned i) { (void)i; }

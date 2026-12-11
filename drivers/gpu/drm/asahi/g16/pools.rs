@@ -16,6 +16,9 @@ pub(crate) mod lifetime;
 #[path = "pools/uma_shrink.rs"]
 pub(crate) mod uma_shrink;
 
+#[path = "pools/idle_ext.rs"]
+pub(crate) mod idle_ext;
+
 use super::fw::buffer::{self, uma_manager};
 use super::hw::{client, engine, pte, sizes};
 use super::object::{Class, Factory, FwObject, Objects, Request};
@@ -55,6 +58,10 @@ pub(crate) struct UmaShrinkStats {
     pub(crate) max_ns: AtomicU64,
     /// Last observed circular ring free count `(w24 - w20) & 0x3fff`.
     pub(crate) last_free: AtomicU64,
+    /// Bytes of demand-grown pass slots and PB heap released by idle VMs.
+    pub(crate) ext_released: AtomicU64,
+    /// Bytes of it that a worker gave back to a VM that renders again.
+    pub(crate) ext_regrown: AtomicU64,
 }
 
 impl UmaShrinkStats {
@@ -70,6 +77,8 @@ impl UmaShrinkStats {
             unsafe_skip: AtomicU64::new(0),
             max_ns: AtomicU64::new(0),
             last_free: AtomicU64::new(0),
+            ext_released: AtomicU64::new(0),
+            ext_regrown: AtomicU64::new(0),
         }
     }
 }
@@ -95,7 +104,7 @@ pub(crate) enum UmaUnitShrink {
 pub(crate) fn write_uma_shrink_stats(f: &mut impl fmt::Write) -> fmt::Result {
     writeln!(
         f,
-        "uma_shrink: ms {} built {} shrunk {} detached {} regrown {} readded {} fails {} unsettled {} unsafe_skip {} max_ns {} last_free {}",
+        "uma_shrink: ms {} built {} shrunk {} detached {} regrown {} readded {} fails {} unsettled {} unsafe_skip {} max_ns {} last_free {} ext_released {} ext_regrown {}",
         uma_shrink::IDLE_SHRINK_MS,
         UMA_SHRINK.built.load(Ordering::Relaxed),
         UMA_SHRINK.shrunk.load(Ordering::Relaxed),
@@ -107,6 +116,8 @@ pub(crate) fn write_uma_shrink_stats(f: &mut impl fmt::Write) -> fmt::Result {
         UMA_SHRINK.unsafe_skip.load(Ordering::Relaxed),
         UMA_SHRINK.max_ns.load(Ordering::Relaxed),
         UMA_SHRINK.last_free.load(Ordering::Relaxed),
+        UMA_SHRINK.ext_released.load(Ordering::Relaxed),
+        UMA_SHRINK.ext_regrown.load(Ordering::Relaxed),
     )
 }
 
@@ -165,6 +176,10 @@ pub(crate) struct PbStats {
     pub(crate) fresh: u64,
     /// Retirements that replaced an open VM's owner epoch still kept as that VM's last epoch.
     pub(crate) kept: u64,
+    /// Allocator slots quarantined by a passed abort and released by a later render.
+    pub(crate) released: u64,
+    /// Allocator slots quarantined now (filled by [`Pools::stats`]).
+    pub(crate) quarantined: u64,
 }
 
 pub(crate) struct PoolSet {
@@ -287,6 +302,8 @@ impl Allocator {
                 client::render_state(local_idx),
                 client::render_state(local_idx),
             ),
+            // A render pool is 32 MiB or SCS-sized; large pools are compute-only.
+            Placement::Large { .. } => return Err(EINVAL),
             Placement::Scs { .. } => {
                 if local_idx >= sizes::BASE_PB_SLOTS as u64 {
                     return Err(EINVAL);
@@ -905,8 +922,8 @@ impl PoolSet {
 /// while cross-VM switches or post-recovery/error renders drain and switch to a displaced or
 /// fresh alternate `pb_slot` so the previous VM's UMA/PB storage remains mapped through
 /// displacement. Under normal non-fault operation the working set stays on the two base slots;
-/// recovery slots `BASE_PB_SLOTS..PB_SLOTS` are claimed only after a render hang permanently
-/// quarantines a slot.
+/// recovery slots `BASE_PB_SLOTS..PB_SLOTS` are claimed only while a render hang keeps a slot
+/// quarantined.
 pub(crate) struct Pools {
     pub(crate) dev: ARef<device::Device>,
     pub(crate) stats: PbStats,
@@ -946,8 +963,13 @@ pub(crate) struct Pools {
     undisplaced: [bool; sizes::PB_SLOTS],
     /// Live in-flight render count per allocator slot.
     inflight: [u32; sizes::PB_SLOTS],
-    /// Permanently quarantined allocator slots after an aborted receipt.
+    /// Allocator slots quarantined after a passed abort: until reboot, or while
+    /// [`Self::abandoned`] until a later render retires.
     quarantined: [bool; sizes::PB_SLOTS],
+    /// Per allocator slot quarantined by a passed abort, the publication sequence then
+    /// ([`Self::quarantine_flight`]): a render published after it that retires normally on
+    /// another slot releases the slot ([`Self::retire_flight`]).
+    abandoned: [Option<u64>; sizes::PB_SLOTS],
     /// Fresh PB epoch retained when an aborted render had not yet replaced `owners[k]`.
     quarantined_epochs: [Option<Arc<PbEpoch>>; sizes::PB_SLOTS],
     /// Per TTBAT slot, the epoch of the last render its VM retired, kept until a newer render
@@ -983,6 +1005,7 @@ impl Pools {
             undisplaced: [false; sizes::PB_SLOTS],
             inflight: [0; sizes::PB_SLOTS],
             quarantined: [false; sizes::PB_SLOTS],
+            abandoned: [None; sizes::PB_SLOTS],
             quarantined_epochs: [const { None }; sizes::PB_SLOTS],
             vm_last: [const { None }; VM_LAST_ENTRIES],
             closed_vm_last: false,
@@ -1013,6 +1036,7 @@ impl Pools {
                 undisplaced: [false; sizes::PB_SLOTS],
                 inflight: [0; sizes::PB_SLOTS],
                 quarantined: [false; sizes::PB_SLOTS],
+                abandoned: [None; sizes::PB_SLOTS],
                 quarantined_epochs: [const { None }; sizes::PB_SLOTS],
                 vm_last: [const { None }; VM_LAST_ENTRIES],
                 closed_vm_last: false,
@@ -1490,9 +1514,34 @@ impl Pools {
             if j != k && self.slot_seq[j] < seq {
                 self.undisplaced[j] = false;
             }
+            // Published after slot `j`'s passed abort, whose render never runs again: the
+            // engines ran a render of another slot after it.
+            if j != k && self.inflight[j] == 0 && self.abandoned[j].is_some_and(|at| seq > at) {
+                self.release(j);
+            }
         }
         self.retire_epoch(k, binding, completed);
         Ok(())
+    }
+    /// Allocator slot `k`, quarantined by a passed abort, is displaced ([`Self::retire_flight`])
+    /// and healthy again. The aborted flight's leases become its last owners, as its retirement
+    /// would have made them; their firmware records stay quarantined and never recycle. The
+    /// aborted epoch stays retained, and the slot's next render starts a fresh epoch.
+    fn release(&mut self, k: usize) {
+        self.quarantined[k] = false;
+        self.abandoned[k] = None;
+        self.undisplaced[k] = false;
+        self.keep[k] = false;
+        if let Some(vm) = self.pending_vms[k].take() {
+            self.owner_vms[k] = Some(vm);
+        }
+        if let Some(arena) = self.pending_arenas[k].take() {
+            self.owner_arenas[k] = Some(arena);
+        }
+        if let Some(uma) = self.pending_uma[k].take() {
+            self.retained_uma[k] = Some(uma);
+        }
+        self.stats.released += 1;
     }
     /// Whether `epoch` is the last retired epoch of its VM ([`Self::vm_last`]).
     fn is_vm_last(&self, epoch: &Arc<PbEpoch>) -> bool {
@@ -1521,13 +1570,15 @@ impl Pools {
     pub(crate) fn take_closed_vm_last(&mut self) -> bool {
         core::mem::take(&mut self.closed_vm_last)
     }
-    /// Quarantines allocator slot `k` permanently after a passed abort, retaining all leases
-    /// including any fresh epoch published on the aborted flight alongside `owners[k]`.
+    /// Quarantines allocator slot `k` after a passed abort, retaining all leases including any
+    /// fresh epoch published on the aborted flight alongside `owners[k]`, until a render
+    /// published after this retires normally on another slot ([`Self::retire_flight`]).
     #[allow(dead_code)]
     pub(crate) fn quarantine_flight(&mut self, k: usize, pb: Option<Arc<PbEpoch>>) {
         if k < sizes::PB_SLOTS {
             self.inflight[k] = self.inflight[k].saturating_sub(1);
             self.quarantined[k] = true;
+            self.abandoned[k] = Some(self.pub_seq);
             self.keep[k] = false;
             if let Some(uma) = &self.pending_uma[k] {
                 uma.quarantine();
@@ -1658,6 +1709,56 @@ impl Pools {
         }
         remaining
     }
+    /// Lets go of the PB heap of `vm` above its first `base_blocks` blocks, while the VM has no
+    /// render left. From now on its next render starts a fresh epoch instead of reusing one of a
+    /// larger heap.
+    ///
+    /// Returns whether that part of the heap may be unmapped: every epoch that names it was
+    /// displaced from its slot, as [`Self::reclaim_closed`] needs, and is not the last one the
+    /// VM's own context ran ([`Self::vm_last`]), which that context's next InitBM still writes
+    /// back. If not, it is safe once the VM has rendered with a smaller heap.
+    pub(crate) fn release_idle_heap(
+        &mut self,
+        vm: &Arc<super::vm::VmState>,
+        base_blocks: u32,
+    ) -> bool {
+        let grown = |epoch: &Option<Arc<PbEpoch>>| {
+            epoch
+                .as_ref()
+                .is_some_and(|e| Arc::ptr_eq(&e._vm, vm) && e.heap_blocks() > base_blocks)
+        };
+        let of_vm = |lease: &Option<Arc<super::vm::VmState>>| {
+            lease.as_ref().is_some_and(|v| Arc::ptr_eq(v, vm))
+        };
+        let last = self.vm_last.get(vm.slot as usize).and_then(Option::as_ref);
+        // When the VM's last epoch was published. Retirements of different render queue pairs may
+        // be observed out of order, so a grown heap must also have been published before it.
+        let last_seq = (0..sizes::PB_SLOTS)
+            .find(|&k| {
+                last.zip(self.owners[k].as_ref())
+                    .is_some_and(|(last, owner)| Arc::ptr_eq(last, owner))
+            })
+            .map(|k| self.slot_seq[k]);
+        let mut in_use = last.is_none_or(|e| e.heap_blocks() > base_blocks);
+        for k in 0..sizes::PB_SLOTS {
+            in_use |= of_vm(&self.pending_vms[k]) || grown(&self.quarantined_epochs[k]);
+            if grown(&self.owners[k]) {
+                self.keep[k] = false;
+                self.binds[k] = self.binds[k].wrapping_add(1);
+                in_use |= !self.slot_displaced(k)
+                    || last_seq.is_none_or(|seq| seq < self.slot_seq[k]);
+            }
+        }
+        if in_use {
+            return false;
+        }
+        for k in 0..sizes::PB_SLOTS {
+            if of_vm(&self.owner_vms[k]) && self.slot_displaced(k) {
+                self.owner_arenas[k] = None;
+            }
+        }
+        true
+    }
     #[allow(dead_code)]
     pub(crate) fn retire_binding(&mut self, k: usize, epoch: &Arc<PbEpoch>) -> Result {
         *self.owners.get_mut(k).ok_or(EINVAL)? = Some(epoch.clone());
@@ -1665,19 +1766,24 @@ impl Pools {
         Ok(())
     }
     pub(crate) fn stats(&self) -> PbStats {
-        self.stats
+        PbStats {
+            quarantined: self.quarantined.iter().filter(|&&q| q).count() as u64,
+            ..self.stats
+        }
     }
 
     pub(crate) fn write_pb_stats(stats: &PbStats, f: &mut impl fmt::Write) -> fmt::Result {
         writeln!(
             f,
-            "pb: M4 private allocators blocks {} requests {} bad {} reused {} fresh {} kept {}",
+            "pb: M4 private allocators blocks {} requests {} bad {} reused {} fresh {} kept {} quarantined {} released {}",
             buffer::MAX_BLOCKS,
             stats.requests,
             stats.bad,
             stats.reused,
             stats.fresh,
-            stats.kept
+            stats.kept,
+            stats.quarantined,
+            stats.released
         )
     }
 }

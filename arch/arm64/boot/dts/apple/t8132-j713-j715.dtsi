@@ -35,6 +35,14 @@
 	brcm,board-type = "apple,garden";
 };
 
+/* The SMC's wake reasons (J713/J715 ADT, smc-pmu event_name-bitN). */
+&smc {
+	apple,wake-reasons = <0 8 11 12 13 40 41 42 43 44 45 48>;
+	apple,wake-reason-names = "pwrbtn", "lid", "charger", "ipd", "wifibt",
+				  "acattach", "acdetach", "USB-C_plug", "USB2_plug",
+				  "USB2_wake", "aupo", "rtc";
+};
+
 &smc_hwmon {
 	current-ID0R {
 		apple,key-id = "ID0R";

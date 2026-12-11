@@ -150,6 +150,8 @@ def run_rust_fixture(admission: str, completion: str, deps: str, resources: str)
             'fn retained(',
         ]
     )
+    queues_fn = item(admission, 'pub(crate) fn queues(')
+    queue_count_fn = item(admission, 'fn queue_count(')
     try_acquire = item(admission, 'pub(crate) fn try_acquire_render(')
     release_owner = item(admission, 'pub(crate) fn release_owner(')
 
@@ -175,7 +177,7 @@ def run_rust_fixture(admission: str, completion: str, deps: str, resources: str)
 #![allow(dead_code, unused_variables, unused_imports, unused_unsafe)]
 use std::sync::{
     Arc, Mutex, MutexGuard,
-    atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
 type Result<T = ()> = std::result::Result<T, i32>;
@@ -248,14 +250,14 @@ impl Drop for RenderLease {
 }
 struct Lock(Mutex<State>);
 impl Lock { fn lock(&self) -> MutexGuard<'_, State> { self.0.lock().unwrap() } }
-pub(crate) struct Pool { state: Lock, queues: AtomicU32 }
+pub(crate) struct Pool { state: Lock, queues: AtomicU64 }
 impl Pool {
     fn new() -> Arc<Self> {
-        Arc::new(Self { state: Lock(Mutex::new(State::new())), queues: AtomicU32::new(1) })
+        Arc::new(Self { state: Lock(Mutex::new(State::new())), queues: AtomicU64::new(1) })
     }
     fn returned(&self) {}
     fn notify_queue_waiters(&self) {}
-''' + try_acquire + '\n' + release_owner + r'''
+''' + queues_fn + '\n' + queue_count_fn + '\n' + try_acquire + '\n' + release_owner + r'''
 }
 
 fn check_occupied(state: &State) {

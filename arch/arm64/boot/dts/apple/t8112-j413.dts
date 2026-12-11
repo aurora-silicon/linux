@@ -80,6 +80,7 @@
 		apple,antenna-sku = "XX";
 		brcm,board-type = "apple,hokkaido";
 		brcm,ccode-map-trivial;
+		apple,wowl-deep-hot-resume;
 	};
 
 	bluetooth0: bluetooth@0,1 {
@@ -299,7 +300,6 @@
 &isp {
 	apple,platform-id = <14>;
 	apple,temporal-filter = <1>;
-	apple,camera-indicator = <&dcp>;
 };
 
 &pmp_report_isp_sys {
@@ -590,3 +590,5 @@
 };
 
 #include "t8112-j413-j415-j493-sleep.dtsi"
+
+#include "macbook-air-13-camera-cutout.dtsi"

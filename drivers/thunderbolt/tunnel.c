@@ -473,8 +473,9 @@ static int tb_pci_activate(struct tb_tunnel *tunnel, bool activate)
 	int res;
 
 	/*
-	 * Let the host drop its view of the tunnel before the paths go, while
-	 * what is behind it can still be reached.
+	 * Tell the host that the tunnel is going, before the paths go. A
+	 * deauthorization has let it drop what is behind the tunnel before
+	 * taking tb->lock (pci_tunnel_disapprove_begin).
 	 */
 	if (!activate) {
 		res = tb_pci_tunnel_deactivate_host(tunnel);
@@ -1276,8 +1277,15 @@ static int tb_dp_bandwidth_alloc_mode_enable(struct tb_tunnel *tunnel)
 	for (granularity = 250; tmp / granularity > 255 && granularity <= 1000;
 	     granularity *= 2)
 		;
-	/* The host's own OS programs these adapters at 1 Gb/s. */
-	if (tb_port_dp_bw_held_ack(in))
+	/*
+	 * The host's own OS programs these adapters at 1 Gb/s. The M4
+	 * family's DPTX (TB_HOST_DP_SHARED_RATE) rounds its request to
+	 * 1 Gb/s too: at HBR2 x4 it asks 18000 Mb/s, above the 17500 a
+	 * 250 Mb/s granularity allows.
+	 */
+	if (tb_port_dp_bw_held_ack(in) ||
+	    (tb_port_is_apple_host_dpin(in) &&
+	     tb_host_dp_policy(in->sw->tb->nhi, TB_HOST_DP_SHARED_RATE)))
 		granularity = 1000;
 
 	tb_tunnel_dbg(tunnel, "granularity %d Mb/s\n", granularity);
@@ -2734,18 +2742,66 @@ static int tb_usb3_pre_activate(struct tb_tunnel *tunnel)
 						 &tunnel->allocated_down);
 }
 
+/**
+ * tb_usb3_tunnel_activate_host() - Tell the host that its USB3 tunnel is up
+ * @tunnel: USB3 tunnel whose adapters are enabled
+ *
+ * Only the tunnel that starts at the host router carries the host's own USB
+ * controller; the tunnels between the routers behind it do not. A tunnel
+ * written again after a sleep that kept it is not announced twice.
+ *
+ * Return: %0 on success, negative errno from the host otherwise.
+ */
+int tb_usb3_tunnel_activate_host(struct tb_tunnel *tunnel)
+{
+	const struct tb_nhi_ops *ops = tunnel->tb->nhi->ops;
+
+	if (tunnel->sleep_replay || tb_route(tunnel->src_port->sw))
+		return 0;
+	if (ops && ops->usb3_tunnel_changed) {
+		/* Also take back a change the host only made in part. */
+		tunnel->host_usb3_activated = true;
+		return ops->usb3_tunnel_changed(tunnel->tb->nhi, true);
+	}
+	return 0;
+}
+
+/**
+ * tb_usb3_tunnel_deactivate_host() - Tell the host that its USB3 tunnel goes
+ * @tunnel: USB3 tunnel about to be disabled
+ *
+ * Undoes tb_usb3_tunnel_activate_host(), once.
+ */
+void tb_usb3_tunnel_deactivate_host(struct tb_tunnel *tunnel)
+{
+	const struct tb_nhi_ops *ops = tunnel->tb->nhi->ops;
+
+	if (tunnel->sleep_replay || !tunnel->host_usb3_activated)
+		return;
+	tunnel->host_usb3_activated = false;
+	if (ops && ops->usb3_tunnel_changed)
+		ops->usb3_tunnel_changed(tunnel->tb->nhi, false);
+}
+
 static int tb_usb3_activate(struct tb_tunnel *tunnel, bool activate)
 {
 	int res;
+
+	/* The host's controller leaves the tunnel before its adapters go. */
+	if (!activate)
+		tb_usb3_tunnel_deactivate_host(tunnel);
 
 	res = tb_usb3_port_enable(tunnel->src_port, activate);
 	if (res)
 		return res;
 
-	if (tb_port_is_usb3_up(tunnel->dst_port))
-		return tb_usb3_port_enable(tunnel->dst_port, activate);
+	if (tb_port_is_usb3_up(tunnel->dst_port)) {
+		res = tb_usb3_port_enable(tunnel->dst_port, activate);
+		if (res)
+			return res;
+	}
 
-	return 0;
+	return activate ? tb_usb3_tunnel_activate_host(tunnel) : 0;
 }
 
 static int tb_usb3_consumed_bandwidth(struct tb_tunnel *tunnel,

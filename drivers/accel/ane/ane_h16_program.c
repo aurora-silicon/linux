@@ -1841,21 +1841,29 @@ int ane_h16_session_peer_set(struct ane_h16_session *s, const struct ane_h16_end
 		}
 		s->gate_held = true;
 	}
+	ret = 0;
 	if (!e->mcache_ready) {
-		ret = ane_h16_mcache_encode(command, ANE_H16_MCACHE_SIZE);
-		if (!ret)
-			ret = h16_call(s, command, ANE_H16_MCACHE_SIZE, &reply);
-		if (!ret)
-			*mcache_size = get_unaligned_le32(reply + 8);
-		if (!ret)
-			s->ops->log(s->ctx, "peer mcache size", *mcache_size, 0);
-		if (!ret && e->spill_dsid)
+		if (!s->mcache_ready) {
+			ret = ane_h16_mcache_encode(command, ANE_H16_MCACHE_SIZE);
+			if (!ret)
+				ret = h16_call(s, command, ANE_H16_MCACHE_SIZE, &reply);
+			if (!ret) {
+				s->mcache_size = get_unaligned_le32(reply + 8);
+				s->mcache_ready = true;
+				*mcache_size = s->mcache_size;
+				s->ops->log(s->ctx, "peer mcache size", *mcache_size, 0);
+			}
+		} else {
+			*mcache_size = s->mcache_size;
+		}
+		if (!ret && e->spill_dsid && !s->mcache_dsid_set) {
 			ret = ane_h16_dsid_set_encode(command, ANE_H16_DSID_SET_SIZE, 0,
 						      e->spill_dsid);
-		if (!ret && e->spill_dsid)
-			ret = h16_call(s, command, ANE_H16_DSID_SET_SIZE, &reply);
-	} else {
-		ret = 0;
+			if (!ret)
+				ret = h16_call(s, command, ANE_H16_DSID_SET_SIZE, &reply);
+			if (!ret)
+				s->mcache_dsid_set = true;
+		}
 	}
 	/* The networks go first: the firmware takes none once the endpoint is set. */
 	if (!ret && e->afpp_size)
@@ -1870,11 +1878,14 @@ int ane_h16_session_peer_set(struct ane_h16_session *s, const struct ane_h16_end
 	if (!s->quarantined)
 		h16_pool_release(s, mark);
 	if (ret) {
-		if (!s->running && !s->gate_hold_ns)
+		if (s->quarantined)
+			s->gate_held = false;
+		else if (!s->running && !s->gate_hold_ns)
 			h16_gate_release(s);
 		return ret;
 	}
 	s->peer = true;
+	s->peer_empty_irqs = 0;
 	s->ops->log(s->ctx, "peer endpoint set", e->index, *mcache_size);
 	return 0;
 }
@@ -1895,6 +1906,7 @@ int ane_h16_session_peer_unset(struct ane_h16_session *s, const struct ane_h16_e
 	if (!s->peer)
 		return 0;
 	s->peer = false;
+	s->peer_empty_irqs = 0;
 	/* The engine may still hold a BAR context of the peer's programs. */
 	s->executed = 0;
 	s->transport->bar_known = false;
@@ -1957,25 +1969,42 @@ static int h16_report(struct ane_h16_session *s, const u8 *report, size_t size);
  * h16_wait_report(), the others are taken and dropped. Caller holds the
  * session lock.
  */
-int ane_h16_session_service(struct ane_h16_session *s)
+int ane_h16_session_service_peer(struct ane_h16_session *s, u32 *pending_out,
+				 bool *serviced_out)
 {
 	struct ane_fw_transport *t = s->transport;
 	u8 report[ANE_H16_REPORT_MAX];
-	u32 pending;
+	u64 term_before = t->terminal_messages;
+	bool serviced = false;
+	u32 pending = 0;
 	size_t size;
 	int ret;
 
+	if (pending_out)
+		*pending_out = 0;
+	if (serviced_out)
+		*serviced_out = false;
 	if (s->asleep || s->parked || s->quarantined)
 		return 0;
+	if (t->ops->stopped && t->ops->stopped(t->ctx))
+		return h16_fail(s, ane_fw_transport_fail(t, -ESHUTDOWN));
 	ret = ane_fw_transport_irq(t, &pending);
-	while (!ret)
+	if (pending_out)
+		*pending_out = pending;
+	if (pending)
+		serviced = true;
+	while (!ret) {
 		ret = ane_fw_transport_shared(t);
+		if (!ret)
+			serviced = true;
+	}
 	if (ret == -EAGAIN)
 		ret = 0;
 	while (!ret) {
 		ret = ane_fw_transport_consume(t, report, sizeof(report), &size);
 		if (ret)
 			break;
+		serviced = true;
 		ret = h16_report(s, report, size);
 		if (ret == -ENOENT || ret == -ENOMSG) {
 			s->peer_reports++;
@@ -1991,9 +2020,38 @@ int ane_h16_session_service(struct ane_h16_session *s)
 	}
 	if (ret == -EAGAIN)
 		ret = ane_fw_transport_terminal(t);
+	if (t->terminal_messages != term_before)
+		serviced = true;
+	if (serviced_out)
+		*serviced_out = serviced;
 	return ret ? h16_fail(s, ret) : 0;
 }
+EXPORT_SYMBOL_GPL(ane_h16_session_service_peer);
+
+int ane_h16_session_service(struct ane_h16_session *s)
+{
+	return ane_h16_session_service_peer(s, NULL, NULL);
+}
 EXPORT_SYMBOL_GPL(ane_h16_session_service);
+
+/*
+ * Account for one peer channel IRQ wakeup. Any serviced channel bit, ring
+ * entry, or mailbox message resets the streak; ANE_H16_PEER_EMPTY_IRQ_LIMIT
+ * consecutive empty IRQs quarantine the session so the backend leaves the
+ * level-triggered IRQ masked instead of live-locking. Caller holds the
+ * session lock.
+ */
+int ane_h16_session_peer_irq_account(struct ane_h16_session *s, bool serviced)
+{
+	if (serviced) {
+		s->peer_empty_irqs = 0;
+		return 0;
+	}
+	if (++s->peer_empty_irqs < ANE_H16_PEER_EMPTY_IRQ_LIMIT)
+		return 0;
+	return h16_fail(s, -EIO);
+}
+EXPORT_SYMBOL_GPL(ane_h16_session_peer_irq_account);
 
 /*
  * One firmware log record: a 2-byte header, then NUL-terminated text in the
@@ -2155,6 +2213,7 @@ static int h16_wait_report(struct ane_h16_session *s, struct ane_h16_pending *re
 		}
 		ret = ane_fw_transport_consume(t, report, ANE_H16_REPORT_MAX, &size);
 		if (!ret) {
+			s->peer_empty_irqs = 0;
 			ret = h16_report(s, report, size);
 			if (ret == -ENOENT || ret == -ENOMSG)
 				trace->other++;
@@ -2166,6 +2225,8 @@ static int h16_wait_report(struct ane_h16_session *s, struct ane_h16_pending *re
 			break;
 		ret = ane_fw_transport_irq(t, &pending);
 		if (!ret) {
+			if (pending)
+				s->peer_empty_irqs = 0;
 			ret = ane_fw_transport_shared(t);
 			if (ret == -EAGAIN)
 				ret = 0;
@@ -2917,6 +2978,10 @@ void ane_h16_session_restart(struct ane_h16_session *s)
 	s->gate_held = false;
 	/* And without a peer endpoint: unsetting it would assert. */
 	s->peer = false;
+	s->mcache_ready = false;
+	s->mcache_dsid_set = false;
+	s->mcache_size = 0;
+	s->peer_empty_irqs = 0;
 	s->executed = 0;
 	memset(s->pending.slots, 0, sizeof(s->pending.slots));
 	s->pending.error = 0;

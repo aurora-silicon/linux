@@ -54,6 +54,7 @@
 
 #define PS_AUTO_ENABLE		BIT(28)
 #define PS_AUTO_STATE		GENMASK(27, 24)
+#define PS_BUSY			BIT(11)
 #define PS_FLAGS		GENMASK(9, 8)
 #define PS_ACTUAL		GENMASK(7, 4)
 #define PS_TARGET		GENMASK(3, 0)
@@ -262,6 +263,7 @@ struct t6041_sleep {
 	u32 cpm_off_late;
 	unsigned int spmi_late;
 	unsigned int ps_late;
+	unsigned int apcie_wake_late;
 	unsigned int gp_stop_late;
 	unsigned int gp_late;
 	/* Saved as the commit starts, put back by t6041_sleep_return(). */
@@ -723,6 +725,41 @@ static void t6041_ave_off(struct t6041_sleep *s)
 
 static void t6041_save(struct t6041_sleep *s);
 
+static int t6041_ps_clear_auto(void __iomem *reg)
+{
+	u32 val = readl(reg);
+	u32 target = FIELD_GET(PS_TARGET, val);
+
+	if (!(val & PS_AUTO_ENABLE))
+		return 0;
+	val &= ~(PS_AUTO_ENABLE | PS_BUSY | PS_FLAGS);
+	writel(val, reg);
+	if (target)
+		return t6041_poll_until_us(reg, val, FIELD_GET(PS_ACTUAL, val) == target, 5000);
+	return 0;
+}
+
+/*
+ * Wake active APCIe domains out of hardware auto-PM before saving GP port
+ * state, stopping the GP ports, and disarming AXI2AF_APCIE. After a wake,
+ * t6041_apcie_raise() enables auto-PM on apcie_phy_sw and apple-pmgr-pwrstate
+ * re-enables it on apcie_sys_gp, so apcie_sys_gp can sit in clock-gate
+ * (ACTUAL 4, TARGET f) on subsequent sleeps.
+ */
+static void t6041_apcie_wake_auto(struct t6041_sleep *s)
+{
+	unsigned int i;
+
+	for (i = 0; i < T6041_APCIE_PS_COUNT; i++) {
+		u32 v = readl(s->ps_apcie[i]);
+
+		if (FIELD_GET(PS_TARGET, v) != 0xf || !(v & PS_AUTO_ENABLE))
+			continue;
+		if (t6041_ps_clear_auto(s->ps_apcie[i]))
+			s->apcie_wake_late |= BIT(i);
+	}
+}
+
 /*
  * Lower a domain with two writes (AUTO off with target still f, then
  * target 0), only when it is currently on so bit 11 does not latch.
@@ -1071,6 +1108,7 @@ static void t6041_save(struct t6041_sleep *s)
 			continue;
 		s->gpio_pre[i] = readl(s->gpio + 4 * i);
 	}
+	t6041_apcie_wake_auto(s);
 	/* Only with the GP PCIe block on: apcie_gp and apcie_sys_gp. */
 	s->gp_saved = s->gp_port[0] && s->gp_port[1] && s->gp_phy[0] && s->gp_phy[1] &&
 		      FIELD_GET(PS_ACTUAL, readl(s->ps_apcie[T6041_APCIE_GP])) == 0xf &&
@@ -1223,16 +1261,28 @@ static unsigned int t6041_gp_pcie_clk(struct t6041_sleep *s)
 	unsigned int i, late = 0;
 	u32 v;
 
+	if (s->gp_saved && s->gp_up) {
+		if (FIELD_GET(PS_TARGET, readl(s->ps_apcie[T6041_APCIE_GP])) == 0xf &&
+		    t6041_ps_clear_auto(s->ps_apcie[T6041_APCIE_GP]))
+			late |= s->gp_up;
+		if (FIELD_GET(PS_TARGET, readl(s->ps_apcie[T6041_APCIE_SYS_GP])) == 0xf &&
+		    t6041_ps_clear_auto(s->ps_apcie[T6041_APCIE_SYS_GP]))
+			late |= s->gp_up;
+	}
+
 	for (i = 0; i < T6041_GP_PORTS; i++) {
 		void __iomem *phy = s->gp_phy[i];
 		void __iomem *port = s->gp_port[i];
 		u32 cfg = s->gp_phy_pre[i];
 		u32 app = s->gp_app_pre[i];
 
-		if (!s->gp_saved || !(s->gp_up & BIT(i)) ||
-		    FIELD_GET(PS_ACTUAL, readl(s->ps_apcie[T6041_APCIE_GP])) != 0xf ||
-		    FIELD_GET(PS_ACTUAL, readl(s->ps_apcie[T6041_APCIE_SYS_GP])) != 0xf)
+		if (!s->gp_saved || !(s->gp_up & BIT(i)))
 			continue;
+		if (FIELD_GET(PS_ACTUAL, readl(s->ps_apcie[T6041_APCIE_GP])) != 0xf ||
+		    FIELD_GET(PS_ACTUAL, readl(s->ps_apcie[T6041_APCIE_SYS_GP])) != 0xf) {
+			late |= BIT(i);
+			continue;
+		}
 		writel(readl(phy) | BIT(0), phy);
 		if (readl_poll_timeout_atomic(phy, v, v & BIT(2), 1, 50000))
 			late |= BIT(i);
@@ -1466,6 +1516,7 @@ static int t6041_sleep_enter(suspend_state_t state)
 	s->cpm_off_late = 0;
 	s->spmi_late = 0;
 	s->ps_late = 0;
+	s->apcie_wake_late = 0;
 	s->gp_stop_late = 0;
 	s->gp_late = 0;
 	/* macOS stops the PMP before its last steps; past this a refusal can't go back. */
@@ -1514,6 +1565,8 @@ static void t6041_sleep_end(void)
 		dev_dbg(s->dev, "%u power domains took more than 3 ms to come back\n", s->ps_late);
 	if (s->apcie_ret)
 		dev_warn(s->dev, "storage link raise timed out at step %d\n", s->apcie_ret);
+	if (s->apcie_wake_late)
+		dev_warn(s->dev, "APCIe auto-PM wake %#x timed out\n", s->apcie_wake_late);
 	if (s->gp_stop_late)
 		dev_warn(s->dev, "GP PCIe ports %#x stop timed out\n", s->gp_stop_late);
 	if (s->gp_late)
