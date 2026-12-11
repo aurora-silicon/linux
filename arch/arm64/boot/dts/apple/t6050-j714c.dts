@@ -32,10 +32,18 @@
 	chassis-type = "laptop";
 
 	aliases {
+		dcp = &dcp;
+		disp0 = &display;
 		serial0 = &dockchannel;
 		/* kboot fills the N1's factory addresses from /chosen through these */
 		wifi0 = &n1_alpha;
 		bluetooth0 = &n1_beta;
+	};
+
+	display: display-subsystem {
+		compatible = "apple,display-subsystem";
+		iommus = <&disp0_dart 0>;
+		status = "disabled"; /* The loader enables it with the DCP. */
 	};
 
 	chosen {
@@ -342,12 +350,22 @@
 #include "t6050-touchid.dtsi"
 #include "t6050-media.dtsi"
 
+/* ADT dart-dcp and dart-disp0: 1 TiB vm-base, 3 TiB vm-size. */
+&dcp_dart {
+	apple,dma-range = <0x100 0x0 0x300 0x0>;
+};
+
+&disp0_dart {
+	apple,dma-range = <0x100 0x0 0x300 0x0>;
+};
+
 &dcp {
 	/* Physical dimensions from the 14.2-inch J714s panel. */
 	panel: panel {
 		compatible = "apple,panel-j714", "apple,panel-mini-led", "apple,panel";
 		width-mm = <302>;
 		height-mm = <196>;
+		adj-height-mm = <189>;
 	};
 };
 
