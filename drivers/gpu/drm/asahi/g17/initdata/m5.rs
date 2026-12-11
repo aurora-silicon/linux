@@ -473,6 +473,16 @@ impl InitData {
             m::set_m5_region_idle_standby(self.object_mut(self.region_c)?.bytes_mut(), microseconds)
                 .map_err(|_| EINVAL)?;
         }
+        if let Some(delay_ms) = super::super::power::m5_idle_off_delay_ms(
+            super::super::power::idle_hold_ms(),
+        ) {
+            m::set_m5_region_idle_off_delay(
+                self.object_mut(self.region_c)?.bytes_mut(),
+                common26,
+                delay_ms,
+            )
+            .map_err(|_| EINVAL)?;
+        }
         m::set_m5_region_words(self.object_mut(self.region_c)?.bytes_mut(), board.region_c_words)
             .map_err(|_| EINVAL)?;
         for (index, role) in [m::InstanceRole::Primary, m::InstanceRole::Secondary].into_iter().enumerate() {

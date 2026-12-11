@@ -1269,8 +1269,10 @@ impl Firmware {
     fn idle_hold(&mut self, now_ns: u64, active: bool, submissions: u64) -> Option<u64> {
         const RETRY_NS: u64 = 1_000_000;
         // The M5 firmware powers the cores for work by its own policy, and under a host
-        // hold J775D's core-power witness reads unpowered until the hold is released. M5
-        // takes no host hold, whatever delay the tree or sysfs asks for.
+        // hold J775D's core-power witness reads unpowered until the hold is released. DT
+        // `apple,idle-off-delay-ms` configures M5 Region C's finite idle power-off delay
+        // (`0x034 = 0`, `0x9c0` / `0x9bc = delay_ms`) at InitData build time; runtime host
+        // holds stay disabled on M5.
         if self.init.is_m5() {
             return None;
         }
