@@ -1852,11 +1852,25 @@ static void dcp_hdmi_desktop_connect(struct apple_dcp *dcp)
 	bool connect;
 
 	scoped_guard(mutex, &dcp_typec_fabric_lock) {
-		connect = dcp->hdmi_desktop_connect;
+		/* A Type-C handoff since the HPD reading takes the pipeline. */
+		connect = dcp->hdmi_desktop_connect &&
+			  !READ_ONCE(dcp->active_typec_route) &&
+			  !READ_ONCE(dcp->hdmi_yielded);
 		dcp->hdmi_desktop_connect = false;
 	}
-	if (connect)
-		dcp_dptx_connect(dcp, 0);
+	if (!connect)
+		return;
+	dcp_dptx_connect(dcp, 0);
+
+	/*
+	 * An unplug handled while the connect waited found no link to release:
+	 * release it now, unless a newer plug owes its own connect.
+	 */
+	guard(mutex)(&dcp_typec_fabric_lock);
+	if (!dcp->hdmi_desktop_connect && !READ_ONCE(dcp->active_typec_route) &&
+	    READ_ONCE(dcp->dptxport[0].connected) &&
+	    gpiod_get_value_cansleep(dcp->hdmi_hpd) == 0)
+		dcp_dptx_disconnect(dcp, 0);
 }
 
 static void dcp_hdmi_recheck_work(struct work_struct *work)

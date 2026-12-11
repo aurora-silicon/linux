@@ -4075,6 +4075,8 @@ int dcp_desktop_dp2hdmi_hpd(struct apple_dcp *dcp)
 	int connected;
 	int ret;
 
+	/* This reading supersedes a connect an earlier one left owed. */
+	dcp->hdmi_desktop_connect = false;
 	connected = gpiod_get_value_cansleep(dcp->hdmi_hpd);
 	if (connected < 0)
 		return connected;
