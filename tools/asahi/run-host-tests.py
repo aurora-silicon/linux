@@ -636,6 +636,10 @@ ASAHI_TESTS = {
     'g18-submit-refusal-tests.py': [([], PASS)] +
         mutations('--mutation', ('drop-feature', 'drop-install-guard', 'always-refuse',
                                  'no-eio-rewrite', 'drop-sync-rewrite', 'drop-failed-rewrite'), []),
+    'g18-retired-stamps-tests.py': [([], PASS)] +
+        mutations('--mutation', ('drop-retired-stamps', 'drop-no-query-feature',
+                                 'unconditional-no-query-feature', 'drop-no-query-flag',
+                                 'drop-nonzero-fallback'), []),
     'g16-t6030-mesh-workgroups-tests.py': [([], PASS)] +
         mutations('--mutation', ('zero-t6030', 'drop-forward'), []),
     'g16-t8122-mesh-workgroups-tests.py': [([], PASS)] +
