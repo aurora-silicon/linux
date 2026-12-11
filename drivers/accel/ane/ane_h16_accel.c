@@ -41,6 +41,7 @@
 #include <drm/ane_accel.h>
 
 #include "ane_h16_accel.h"
+#include "ane_mem.h"
 
 struct ane_h16_accel {
 	struct drm_device drm;
@@ -262,7 +263,9 @@ static int ane_h16_sections_copy(const struct drm_ane_h16_load *args,
 		    !IS_ALIGNED(s->size, 4))
 			return -EINVAL;
 		/* Charged to the caller's memory cgroup, as the HWX copy is. */
-		bytes = kmalloc(s->size, GFP_USER | __GFP_ACCOUNT | __GFP_NOWARN);
+		if (!ane_mem_has_headroom(s->size))
+			return -ENOMEM;
+		bytes = kmalloc(s->size, GFP_USER | __GFP_ACCOUNT | __GFP_RETRY_MAYFAIL | __GFP_NOWARN);
 		if (!bytes)
 			return -ENOMEM;
 		aux[kind] = bytes;
