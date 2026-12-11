@@ -311,7 +311,7 @@ impl gpu::Gpu for G18DrmGpu {
         _ualloc: Arc<Mutex<alloc::DefaultAllocator>>,
         _ualloc_priv: Arc<Mutex<alloc::DefaultAllocator>>,
         priority: u32, usc_exec_base: u64,
-        _usage: Arc<crate::usage::Client>) -> Result<KBox<dyn queue::Queue>> {
+        usage: Arc<crate::usage::Client>) -> Result<KBox<dyn queue::Queue>> {
         if priority > 3 { return Err(EINVAL); }
         let window = g17_uapi::QueueUscWindow {
             base: usc_exec_base, user_start: m5_vm::DRIVER_BASE, user_end: USER_END,
@@ -319,7 +319,7 @@ impl gpu::Gpu for G18DrmGpu {
         window.validate().map_err(|_| EINVAL)?;
         let queue = G18Queue {
             runtime: self.runtime.clone(), submit_lock: self.submit_lock.clone(),
-            config: self.config, vm, window,
+            config: self.config, vm, window, usage,
             fences: FenceContexts::new(1, QUEUE_NAME, QUEUE_CLASS_KEY)?,
             jobs: self.jobs.clone(), failed: Arc::new(AtomicI32::new(0), GFP_KERNEL)?,
             asynchronous: false, recent: [0; QUEUE_DEPTH], next: 0, last: 0,
@@ -337,6 +337,10 @@ impl gpu::Gpu for G18DrmGpu {
         timestamp::Buffer::cpu(bo, range)
     }
 }
+
+/// Firmware command timestamps count the system time base at its own 24 MHz,
+/// not at the CPU counter's rate (`CNTFRQ_EL0` is 1 GHz on T8152).
+const COMMAND_TIMESTAMP_HZ: u64 = 24_000_000;
 
 /// CNTFRQ_EL0, or Apple's 24 MHz if boot firmware left it unprogrammed:
 /// GET_TIME divides by this rate (`file.rs:1225-1229`) and must never see 0.
@@ -463,6 +467,7 @@ struct G18Job {
     /// VM and mapping guard, released asynchronously on `aurora-ts-cleanup` so
     /// the job worker never takes VM reservations or runs GEM teardown inline.
     mapping: Option<crate::cleanup::Deferred<JobMappingGuard>>,
+    usage: Arc<crate::usage::Client>,
     commands: KVec<Admitted>,
     /// Set for a submission without outputs: its ioctl waits for the job
     /// and returns this (0 or a negative errno).
@@ -539,14 +544,25 @@ impl G18Job {
                 Admitted::Render(render, slots) => {
                     let retired = self.runtime.submit_render(vm, &render)?;
                     let t1 = counter_ticks();
-                    slots.publish(retired.stage_ticks.unwrap_or([t0, t1, t0, t1]),
-                        counter_frequency());
+                    if let Some([ta_start, ta_end, frag_start, frag_end]) = retired.stage_ticks {
+                        let hz = COMMAND_TIMESTAMP_HZ as u32;
+                        self.usage.add(crate::usage::Engine::Vertex, ta_start, ta_end, hz);
+                        self.usage.add(crate::usage::Engine::Fragment, frag_start, frag_end, hz);
+                        slots.publish([ta_start, ta_end, frag_start, frag_end], COMMAND_TIMESTAMP_HZ);
+                    } else {
+                        slots.publish([t0, t1, t0, t1], counter_frequency());
+                    }
                 }
                 Admitted::Compute(command, slots) => {
                     let retired = self.runtime.submit_compute(vm, &command)?;
                     let t1 = counter_ticks();
-                    let [start, _, _, end] = retired.stage_ticks.unwrap_or([t0, t1, t0, t1]);
-                    slots.publish([start, end, 0, 0], counter_frequency());
+                    if let Some([start, _, _, end]) = retired.stage_ticks {
+                        let hz = COMMAND_TIMESTAMP_HZ as u32;
+                        self.usage.add(crate::usage::Engine::Compute, start, end, hz);
+                        slots.publish([start, end, 0, 0], COMMAND_TIMESTAMP_HZ);
+                    } else {
+                        slots.publish([t0, t1, 0, 0], counter_frequency());
+                    }
                 }
             }
         }
@@ -767,6 +783,7 @@ struct G18Queue {
     config: G18DrmConfig,
     vm: mmu::Vm,
     window: g17_uapi::QueueUscWindow,
+    usage: Arc<crate::usage::Client>,
     fences: FenceContexts,
     jobs: Arc<JobQueue>,
     /// The error of a job of this queue that failed after its submit
@@ -848,7 +865,8 @@ impl queue::Queue for G18Queue {
         let comm = unsafe { (*task.as_ptr()).comm }.map(|c| c as u8);
         let job = |fence| slot.write(G18Job {
             runtime: self.runtime.clone(), submit_lock: self.submit_lock.clone(),
-            mapping: Some(mapping), commands, result: result.clone(), inputs,
+            mapping: Some(mapping), usage: self.usage.clone(), commands,
+            result: result.clone(), inputs,
             fence, queue_failed: self.failed.clone(),
             submission: submission_id, pid: task.pid(), comm,
         });

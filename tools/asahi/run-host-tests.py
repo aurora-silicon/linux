@@ -96,6 +96,11 @@ ASAHI_TESTS = {
                        'force-store-without-depth-buffer',
                        'drop-load-depth-bit', 'force-load-store-bit',
                        'drop-g18-feature', 'report-g17', 'colliding-bit'], []),
+    'g18-hw-timestamps-tests.py': [([], PASS)] + mutations(
+        '--mutation', ['drop-ta-end-ptr', 'drop-ta-end-encode',
+                       'drop-usage-vertex', 'drop-usage-fragment',
+                       'drop-usage-compute', 'use-cpu-counter-hz',
+                       'admit-zero-stage', 'admit-reversed-stage'], []),
     'aurora-wake-output-tests.py': [(out(), PASS)],
     'nouveau-bar-16k-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('old-page-mask', 'drop-addr-nonposted',
