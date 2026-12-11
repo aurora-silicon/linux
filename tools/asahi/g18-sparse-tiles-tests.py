@@ -101,6 +101,9 @@ const G18_UAPI_HAL_GENERATION: u32 = 300;
 fn compute_resources_feature(admit: bool) -> u64 {
     if admit { uapi::DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES } else { 0 }
 }
+fn compute_timeout_feature(admit: bool) -> u64 {
+    if admit { 1u64 << 36 } else { 0 }
+}
 fn sample_locations_feature(admit: bool) -> u64 {
     if admit { uapi::DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS } else { 0 }
 }

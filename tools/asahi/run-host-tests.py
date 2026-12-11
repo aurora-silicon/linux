@@ -82,6 +82,10 @@ ASAHI_TESTS = {
     'g18-compute-resources-feature-tests.py': [([], PASS)] + mutations(
         '--mutation', ['drop-g18', 'always-on', 'report-g17', 'colliding-bit',
                        'drop-parse-flag'], []),
+    'g18-compute-timeout-tests.py': [([], PASS)] + mutations(
+        '--mutation', ['drop-feature', 'always-on', 'drop-floor',
+                       'drop-ceiling', 'drop-admit-gate', 'drop-busy-gate',
+                       'drop-wait-timeout'], []),
     'g18-sample-locations-tests.py': [([], PASS)] + mutations(
         '--mutation', ['drop-g18', 'always-on', 'report-g17', 'colliding-bit',
                        'reject-1x-custom', 'allow-1x-overflow',
