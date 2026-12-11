@@ -199,7 +199,9 @@ static void drm_rect_fp_to_int(struct drm_rect *dst,const struct drm_rect *src) 
                  'int drm_rect_calc_hscale(',
                  'int drm_rect_calc_vscale('):
         prefix += block(rect_core, name) + '\n'
+    prefix += '#define HAS_NATIVE_INDICATOR %d\n' % ('dcp_indicator_check_plane(' in plane)
     prefix += r'''
+#if HAS_NATIVE_INDICATOR
 static unsigned int host_indicator_checks;
 static int dcp_indicator_check_plane(struct apple_dcp *dcp, struct drm_plane_state *state,
                                      struct drm_crtc_state *crtc, bool start)
@@ -213,6 +215,7 @@ static int dcp_indicator_check_plane(struct apple_dcp *dcp, struct drm_plane_sta
     state->visible = true;
     return 0;
 }
+#endif
 static int last_min_scale, last_max_scale;
 static int drm_atomic_helper_check_plane_state(struct drm_plane_state *s,struct drm_crtc_state *c,int min,int max,bool pos,bool disable) {
  int hscale, vscale;
@@ -267,7 +270,6 @@ static int drm_atomic_helper_check_plane_state(struct drm_plane_state *s,struct 
         prefix += '#define HAS_EG_CALLBACK 0\n#define HAS_FB_EXTENT 0\n'
     if has_scaling:
         prefix += '#define DCP_SCALE_HOST 1\n#define HAS_HW_SCALING 1\n'
-        prefix += '#define HAS_NATIVE_INDICATOR %d\n' % ('dcp_indicator_check_plane(' in plane)
         # The indicator's inset is its own crtc_y (dcp_ind_geometry()); the cases use 12.
         prefix += '#define IND_INSET 12\n'
         prefix += scale_header + '\n'
@@ -284,6 +286,17 @@ static unsigned int dcp_commit_scaling_mode(struct apple_dcp *dcp, void *crtc, s
 }
 '''
         prefix += block(plane, 'static bool apple_plane_is_scaled(') + '\n'
+        if 'apple_commit_underscan(' in plane:
+            prefix += r'''
+#define HAS_UNDERSCAN 1
+static bool host_underscan;
+static bool apple_commit_underscan(struct apple_dcp *dcp, void *crtc, struct drm_atomic_commit *commit, u32 *hborder, u32 *vborder) {
+ if (hborder) *hborder = 0;
+ if (vborder) *vborder = 0;
+ return host_underscan;
+}
+'''
+            prefix += block(plane, 'static int apple_plane_map_scaled(') + '\n'
         prefix += block(plane, 'static int apple_plane_check_scaled(') + '\n'
     else:
         prefix += '#define HAS_HW_SCALING 0\n'
@@ -558,6 +571,23 @@ int main(int argc,char **argv) {
   state.base.src=(struct drm_rect){0,0,5124<<16,3328<<16};
   state.base.dst=(struct drm_rect){0,0,5124,3328};
   assert(check()==-ERANGE);
+
+#ifdef HAS_UNDERSCAN
+  /* Underscan on 1080p: a full-screen plane gets borders; one at 32 px or 2x keeps its size. */
+  crtc_state.mode=(struct drm_display_mode){.hdisplay=1920,.vdisplay=1080};
+  crtc_state.adjusted_mode=crtc_state.mode;
+  static const unsigned int rects[][4]={{640,360,320,180},{32,32,32,32},{1920,1080,1920,1080}};
+  for(unsigned int i=0;i<3;i++){
+   state.base.src=(struct drm_rect){0,0,rects[i][0]<<16,rects[i][1]<<16};
+   state.base.dst=(struct drm_rect){0,0,rects[i][2],rects[i][3]};
+   assert(check()==0);
+   host_underscan=true;assert(check()==0);assert(state.has_scaled_dst);
+   if(i<2) assert(state.scaled_dst.w==rects[i][2]&&state.scaled_dst.h==rects[i][3]);
+   else assert(state.scaled_dst.w==1768&&state.scaled_dst.h==982);
+   host_underscan=false;
+  }
+  crtc_state.adjusted_mode=(struct drm_display_mode){.hdisplay=2560,.vdisplay=1664};
+#endif
 
   /* Scaled destination mapping below 32 px rejected with -EINVAL. */
   crtc_state.mode=(struct drm_display_mode){.hdisplay=5120,.vdisplay=3328};

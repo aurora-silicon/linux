@@ -27,6 +27,7 @@
 #include <linux/sched.h>
 #include <linux/soc/apple/dp-tunnel.h>
 #include <linux/soc/apple/rtkit.h>
+#include <linux/string_choices.h>
 #include <linux/unaligned.h>
 #include <linux/vmalloc.h>
 
@@ -6557,8 +6558,9 @@ static void dcp_hdmi_sdr_before_pq(struct apple_dcp *dcp,
 	dcp->pq_requested = true;
 }
 
-int dcp_crtc_atomic_modeset(struct drm_crtc *crtc,
-			    struct drm_atomic_commit *commit)
+/* @again: set the mode of a CRTC whose commit needs no mode set. */
+static int dcp_crtc_modeset(struct drm_crtc *crtc,
+			    struct drm_atomic_commit *commit, bool again)
 {
 	struct apple_crtc *apple_crtc = to_apple_crtc(crtc);
 	struct apple_dcp *dcp = platform_get_drvdata(apple_crtc->dcp);
@@ -6620,7 +6622,7 @@ int dcp_crtc_atomic_modeset(struct drm_crtc *crtc,
 		return 0;
 
 	mode_lost = !READ_ONCE(dcp->mode_state.valid);
-	modeset = drm_atomic_crtc_needs_modeset(crtc_state) || mode_lost;
+	modeset = drm_atomic_crtc_needs_modeset(crtc_state) || mode_lost || again;
 
 	if (!modeset)
 		return 0;
@@ -6703,6 +6705,12 @@ int dcp_crtc_atomic_modeset(struct drm_crtc *crtc,
 	dcp_handle_hotplug_actions(dcp, action);
 
 	return ret;
+}
+
+int dcp_crtc_atomic_modeset(struct drm_crtc *crtc,
+			    struct drm_atomic_commit *commit)
+{
+	return dcp_crtc_modeset(crtc, commit, false);
 }
 
 bool dcp_crtc_needs_route_start(struct apple_dcp *dcp)
@@ -6868,6 +6876,53 @@ static void dcp_desktop_ext_repower(struct apple_dcp *dcp, struct drm_crtc *crtc
 	dev_dbg(dcp->dev, "re-powering the external pipe of an active CRTC\n");
 	dcp_poweron(to_apple_crtc(crtc)->dcp);
 	dcp_crtc_atomic_modeset(crtc, commit);
+}
+
+/*
+ * Does the commit from @old to @new change adaptive sync alone, on an output
+ * that takes it only with a mode set (dcp_vrr_reselects())?  A commit that is
+ * a mode set anyway applies it there.
+ */
+VISIBLE_IF_KUNIT bool dcp_vrr_reselect_due(struct apple_dcp *dcp,
+					   const struct drm_crtc_state *old,
+					   const struct drm_crtc_state *new)
+{
+	return dcp_vrr_reselects(dcp) && old && new && new->active &&
+	       old->vrr_enabled != new->vrr_enabled &&
+	       !drm_atomic_crtc_needs_modeset(new) &&
+	       READ_ONCE(dcp->mode_state.valid) && dcp->connector &&
+	       READ_ONCE(dcp->connector->connected);
+}
+
+/*
+ * Compositors turn VRR_ENABLED on and off in page flips that do not allow a
+ * mode set, as when a game goes fullscreen.  Set the mode the display already
+ * runs once more, with the new adaptive sync, ahead of the flip's frame.  The
+ * link is down for about 300 ms.
+ */
+static void dcp_vrr_reselect(struct apple_dcp *dcp, struct drm_crtc *crtc,
+			     struct drm_atomic_commit *commit)
+{
+	struct drm_crtc_state *new = drm_atomic_get_new_crtc_state(commit, crtc);
+	int ret;
+
+	if (!dcp_vrr_reselect_due(dcp, drm_atomic_get_old_crtc_state(commit, crtc), new))
+		return;
+
+	/* A timing without adaptive sync has none to change. */
+	struct dcp_display_mode *mode __free(kfree) = kmalloc_obj(*mode);
+
+	if (!mode || !lookup_mode(dcp, dcp_crtc_phys_mode(new), mode) || !mode->vrr)
+		return;
+
+	ret = dcp_crtc_modeset(crtc, commit, true);
+	if (ret) {
+		dev_warn(dcp->dev, "adaptive sync %s: mode not set again: %d\n",
+			 str_on_off(new->vrr_enabled), ret);
+		/* The output has no mode now: the hotplug worker sets it again. */
+		dcp_mode_invalidate(&dcp->mode_state);
+		dcp_queue_hotplug(dcp->connector);
+	}
 }
 
 static void iomfb_scanout_release_h17p(struct iomfb_scanout_h17p *scanout)
@@ -7817,6 +7872,9 @@ void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 	}
 
 	route_ready = dcp_crtc_route_ready(crtc, commit, true);
+	if (route_ready &&
+	    !(to_apple_atomic_state(commit)->failed_routes & drm_crtc_mask(crtc)))
+		dcp_vrr_reselect(dcp, crtc, commit);
 	if (READ_ONCE(dcp->mode_state.valid) && dcp->connector &&
 	    READ_ONCE(dcp->connector->connected) &&
 	    !(to_apple_atomic_state(commit)->failed_routes & drm_crtc_mask(crtc))) {

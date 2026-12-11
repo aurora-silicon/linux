@@ -1253,11 +1253,13 @@ struct apple_dcp {
 	/*
 	 * EDR headroom the panel was last given, x1000 (0: not in use), the
 	 * SDR white in nits it was given for, and a power off since, after
-	 * which the ramp starts again from 1.0 (see dcp_edr_prepare()).
+	 * which the ramp starts again from 1.0 (see dcp_edr_prepare()), once
+	 * the firmware reports the backlight on again (edr_bl_off cleared).
 	 */
 	u32 edr_hm;
 	u32 edr_sdr;
 	bool edr_restart;
+	bool edr_bl_off;
 	/* Firmware 27: when the headroom last moved, and short of its target. */
 	ktime_t edr_step;
 	bool edr_ramping;
@@ -2143,6 +2145,8 @@ void dcp_swap_watchdog(struct work_struct *work);
 void disconnected_hpd_event(struct apple_connector *con);
 void iomfb_scanout_put_h17p(struct apple_dcp *dcp, struct iomfb_scanout_h17p *scanout);
 bool dcp_hdmi_pq_from_sdr(struct apple_dcp *dcp, bool mode_lost);
+bool dcp_vrr_reselect_due(struct apple_dcp *dcp, const struct drm_crtc_state *old,
+			  const struct drm_crtc_state *new);
 void iomfb_opaque_x_complete(struct apple_dcp *dcp, void *out, void *cookie);
 int iomfb_opaque_x_state(struct apple_dcp *dcp);
 int iomfb_enqueue_opaque_x(struct apple_dcp *dcp);
@@ -2219,6 +2223,18 @@ static inline bool dcp_fw_vrr_live(const struct apple_dcp *dcp)
 static inline bool dcp_vrr_live(struct apple_dcp *dcp)
 {
 	return dcp_fw_vrr_live(dcp) && dcp->main_display && dcp_has_panel(dcp);
+}
+
+/*
+ * A firmware 27 external output takes adaptive sync only with a mode set: a
+ * new minimum rate on its live mode has no effect.  Setting the same mode
+ * again applies it, so a VRR_ENABLED change does that ahead of its frame
+ * (dcp_vrr_reselect()) and does not ask userspace for a mode set.
+ */
+static inline bool dcp_vrr_reselects(struct apple_dcp *dcp)
+{
+	return dcp->fw_compat == DCP_FIRMWARE_V_27_0 && !dcp->main_display &&
+	       !dcp_has_panel(dcp);
 }
 
 /*

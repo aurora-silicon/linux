@@ -60,7 +60,7 @@ MUTATIONS = {
     'unmap-uncached': ('object', '(None, Some(pool)) => pool.defer_object(object, self.exposure.take()),',
                        '(None, Some(_)) => drop(object),'),
     # An uncached object nobody exposed is deferred anyway (linux#2959 review: unbounded list).
-    'defer-unexposed': ('object', 'let unexposed = exposure.as_deref().is_some_and(|exposure| !exposure.exposed());',
+    'defer-unexposed': ('object', 'let unexposed = never_exposed(exposure.as_deref());',
                         'let unexposed = false;'),
     # Handing out the work-list head does not count as exposure.
     'unexposed-head': ('context', '        self.exposure.expose();\n        if let Some(mark) = &self.work_mark {',

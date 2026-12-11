@@ -82,6 +82,10 @@ ASAHI_TESTS = {
     'g18-compute-resources-feature-tests.py': [([], PASS)] + mutations(
         '--mutation', ['drop-g18', 'always-on', 'report-g17', 'colliding-bit',
                        'drop-parse-flag'], []),
+    'g18-sample-locations-tests.py': [([], PASS)] + mutations(
+        '--mutation', ['drop-g18', 'always-on', 'report-g17', 'colliding-bit',
+                       'reject-1x-custom', 'allow-1x-overflow',
+                       'allow-2x-overflow', 'allow-4x-overflow'], []),
     'aurora-wake-output-tests.py': [(out(), PASS)],
     'nouveau-bar-16k-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('old-page-mask', 'drop-addr-nonposted',
@@ -101,6 +105,11 @@ ASAHI_TESTS = {
                                    'replan-every-poll', 'no-failure-retry',
                                    'drop-volt-key',
                                    'drop-floor'), out()),
+    'nouveau-gp102-clkgate-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('skip-surprise-guard', 'elcg-leave-run',
+                                   'elcg-no-restore', 'sys-no-restore',
+                                   'fini-without-enable', 'oob-engine',
+                                   'elcg-gate-sec2', 'dedup-engine'), out()),
     'nouveau-gp10x-devfreq-load-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('no-nesting', 'drop-open-interval',
                                    'no-restart', 'no-reset',
@@ -203,6 +212,8 @@ ASAHI_TESTS = {
     't8122-apcie-wake-tests.py': [([], PASS)],
     'm3-stamp-admission-tests.py': [(out(), PASS),
                                      (out() + ['--mutation', 'live-reseed'], KILL)],
+    'm3-batch-select-tests.py': [(out(), PASS),
+                                  (out() + ['--mutation', 'unbudgeted'], KILL)],
     'hardware-defaults-tests.py': [([], PASS)],
     'j613-mtp-s2idle-tests.py': [([], PASS)],
     'legacy-probe-compat-tests.py': [([], PASS)]
@@ -512,7 +523,8 @@ ASAHI_TESTS = {
     'dcp-s2r-ext-idle-tests.py': [([], PASS)]
         + mutations('--mutation', ('skip-quiesce', 'skip-post-a500-idle', 'retry-on-refusal',
                                      'mark-live-crashed', 'skip-idle-undo',
-                                     'skip-fixed-hdmi-reconnect'), []),
+                                     'skip-fixed-hdmi-reconnect', 'skip-dptx-settle',
+                                     'separate-dptx-deadlines', 'dptx-wait-ignores-crash'), []),
     # A fixed (non-Type-C) output takes its DP AV service again after a sleep.
     'dpavserv-admission-tests.py': [([], PASS)]
         + mutations('--mutation', ('old-cable-wait', 'ignore-generation', 'ignore-cable',
@@ -697,7 +709,8 @@ ASAHI_TESTS = {
     'g17-direct-compute-render-prefix-tests.py': [([], PASS)]
         + mutations('--mutation', ('bail-on-render-seen', 'skip-render-prefix',
                                    'ignore-replay-parked', 'drop-active-dec',
-                                   'drop-count-on-park'), []),
+                                   'drop-count-on-park',
+                                   'zero-seq-render-merge'), []),
     'g17-timestamp-wait-pruning-tests.py': [([], PASS)]
         + mutations('--mutation', ('locked-fence-status', 'unpruned-same-chain',
                                    'unpruned-cross-chain', 'double-probe',
@@ -1318,6 +1331,8 @@ SUITES = [
     ('fwabi-gpu-gen-secondary-kind', FWABI, ['python3', '-I', '-B', 'gpu-fw-gen-tests.py', '--mutation', 'secondary-kind'], KILL),
     ('fwabi-gpu-gen-struct-size', FWABI, ['python3', '-I', '-B', 'gpu-fw-gen-tests.py', '--mutation', 'struct-size'], KILL),
     ('fwabi-gpu-gen-drop-entry', FWABI, ['python3', '-I', '-B', 'gpu-fw-gen-tests.py', '--mutation', 'drop-entry'], KILL),
+    ('fwabi-gpu-gen-g17p-region-c', FWABI, ['python3', '-I', '-B', 'gpu-fw-gen-tests.py', '--mutation', 'g17p-region-c'], KILL),
+    ('fwabi-gpu-gen-g17p-policy-under', FWABI, ['python3', '-I', '-B', 'gpu-fw-gen-tests.py', '--mutation', 'g17p-policy-under'], KILL),
     ('fwabi-gpu-gen-flip-g15-word', FWABI, ['python3', '-I', '-B', 'gpu-fw-gen-tests.py', '--mutation', 'flip-g15-word'], KILL),
     ('fwabi-gpu-cluster', FWABI, ['python3', '-I', '-B', 'gpu-cluster-check-tests.py']),
     ('fwabi-gpu-cluster-src-offset', FWABI, ['python3', '-I', '-B', 'gpu-cluster-check-tests.py', '--mutation', 'src-offset'], KILL),
