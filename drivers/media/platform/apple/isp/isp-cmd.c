@@ -554,19 +554,51 @@ int isp_cmd_ch_cnr_start(struct apple_isp *isp, u32 chan)
 	return CISP_SEND_IN(isp, args);
 }
 
-int isp_cmd_ch_face_detection_enable(struct apple_isp *isp, u32 chan)
+int isp_cmd_ch_face_detection_config_set(struct apple_isp *isp, u32 chan,
+					 u32 max_faces, u32 unk10, u32 unk14)
+{
+	struct cmd_ch_face_detection_config_set args = {
+		.opcode = CISP_OPCODE(CISP_CMD_CH_FACE_DETECTION_CONFIG_SET),
+		.chan = chan,
+		.max_faces = max_faces,
+		.unk_10 = unk10,
+		.unk_14 = unk14,
+	};
+	return CISP_SEND_IN(isp, args);
+}
+
+int isp_cmd_ch_face_detection_enable(struct apple_isp *isp, u32 chan, u32 arg)
 {
 	struct cmd_ch_face_detection args = {
 		.opcode = CISP_OPCODE(CISP_CMD_CH_FACE_DETECTION_ENABLE),
 		.chan = chan,
+		.arg = arg,
 	};
 	return CISP_SEND_IN(isp, args);
 }
 
 int isp_cmd_ch_face_detection_start(struct apple_isp *isp, u32 chan)
 {
-	struct cmd_ch_face_detection args = {
+	struct cmd_ch_face_detection_ctl args = {
 		.opcode = CISP_OPCODE(CISP_CMD_CH_FACE_DETECTION_START),
+		.chan = chan,
+	};
+	return CISP_SEND_IN(isp, args);
+}
+
+int isp_cmd_ch_face_detection_stop(struct apple_isp *isp, u32 chan)
+{
+	struct cmd_ch_face_detection_ctl args = {
+		.opcode = CISP_OPCODE(CISP_CMD_CH_FACE_DETECTION_STOP),
+		.chan = chan,
+	};
+	return CISP_SEND_IN(isp, args);
+}
+
+int isp_cmd_ch_face_detection_disable(struct apple_isp *isp, u32 chan)
+{
+	struct cmd_ch_face_detection_ctl args = {
+		.opcode = CISP_OPCODE(CISP_CMD_CH_FACE_DETECTION_DISABLE),
 		.chan = chan,
 	};
 	return CISP_SEND_IN(isp, args);
@@ -585,13 +617,70 @@ int isp_cmd_ch_mbnr_enable(struct apple_isp *isp, u32 chan, u32 use_case,
 	return CISP_SEND_IN(isp, args);
 }
 
+int isp_cmd_ch_mbnr_config(struct apple_isp *isp, u32 chan, u32 use_case,
+			   const u8 cfg[16])
+{
+	struct cmd_ch_mbnr_config args = {
+		.opcode = CISP_OPCODE(CISP_CMD_CH_MBNR_CONFIG),
+		.chan = chan,
+		.use_case = use_case,
+	};
+	memcpy(args.cfg, cfg, sizeof(args.cfg));
+	return CISP_SEND_IN(isp, args);
+}
+
+int isp_cmd_ch_u32(struct apple_isp *isp, u32 opcode, u32 chan, u32 val)
+{
+	struct cmd_ch_u32 args = {
+		.opcode = CISP_OPCODE(opcode),
+		.chan = chan,
+		.val = val,
+	};
+	return CISP_SEND_IN(isp, args);
+}
+
+int isp_cmd_ch_u32x2(struct apple_isp *isp, u32 opcode, u32 chan, u32 val0,
+		     u32 val1)
+{
+	struct cmd_ch_u32x2 args = {
+		.opcode = CISP_OPCODE(opcode),
+		.chan = chan,
+		.val0 = val0,
+		.val1 = val1,
+	};
+	return CISP_SEND_IN(isp, args);
+}
+
+int isp_cmd_ch_ae_integration_table_set(struct apple_isp *isp, u32 chan,
+					u32 count)
+{
+	struct cmd_ch_ae_integration_table_set args = {
+		.opcode = CISP_OPCODE(CISP_CMD_CH_AE_INTEGRATION_TABLE_SET),
+		.chan = chan,
+		.count = count,
+	};
+	return CISP_SEND_IN(isp, args);
+}
+
+int isp_cmd_ch_be_lasetting_set(struct apple_isp *isp, u32 chan,
+				const u32 words[8])
+{
+	struct cmd_ch_be_lasetting_set args = {
+		.opcode = CISP_OPCODE(CISP_CMD_CH_BE_LASETTING_SET),
+		.chan = chan,
+	};
+	memcpy(args.words, words, sizeof(args.words));
+	return CISP_SEND_IN(isp, args);
+}
+
 int isp_cmd_ch_sif_pixel_format_set(struct apple_isp *isp, u32 chan)
 {
+	bool h17 = isp->hw->fw_abi == ISP_FW_ABI_H17;
 	struct cmd_ch_sif_pixel_format_set args = {
 		.opcode = CISP_OPCODE(CISP_CMD_CH_SIF_PIXEL_FORMAT_SET),
 		.chan = chan,
-		.format = 3,
-		.type = 1,
+		.format = h17 ? 1 : 3,
+		.type = h17 ? 0 : 1,
 		.compress = 0,
 		.unk_10 = 0,
 	};
@@ -761,6 +850,7 @@ int isp_cmd_apple_ch_tnr_start_h17(struct apple_isp *isp, u32 chan)
 		.opcode = CISP_OPCODE(CISP_CMD_APPLE_CH_TEMPORAL_FILTER_START),
 		.chan = chan,
 		.unk_c = 1,
+		.unk_10 = 1,
 	};
 	return CISP_SEND_IN(isp, args);
 }

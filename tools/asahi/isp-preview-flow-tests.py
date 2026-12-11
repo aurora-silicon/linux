@@ -7,12 +7,16 @@ import re, subprocess, tempfile
 root=Path(__file__).resolve().parents[2]
 spec=importlib.util.spec_from_file_location('isp',root/'tools/asahi/isp-tests.py')
 mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod)
-body=mod.function((root/'drivers/media/platform/apple/isp/isp-cam.c').read_text(),'isp_ch_configure_capture')
-names=sorted(set(re.findall(r'\b(isp_(?:cmd_\w+|ch_configure_frame_rate|ch_configure_pools|ch_load_setfile|ch_configure_power_line))\(',body)))
+src=(root/'drivers/media/platform/apple/isp/isp-cam.c').read_text()
+h17_body=mod.function(src,'isp_ch_configure_capture_h17')
+body=mod.function(src,'isp_ch_configure_capture')
+both=h17_body+'\n'+body
+names=sorted(set(re.findall(r'\b(isp_(?:cmd_\w+|ch_configure_frame_rate|ch_configure_pools|ch_load_setfile|ch_configure_power_line))\(',both)))
 code='''
 #include <stdbool.h>
 #include <stdio.h>
 #include <errno.h>
+typedef unsigned char u8;
 typedef unsigned int u32;
 struct coord {int x,y;};
 struct isp_preset {int index;struct coord crop_offset,crop_size,output_dim;unsigned short max_rate;};
@@ -31,7 +35,7 @@ static void isp_ch_desk_view(struct apple_isp *i,u32 ch){}
 #define CHECK(x) do {if(!(x)){fprintf(stderr,"failed %d\\n",__LINE__);return 1;}}while(0)
 static int mbnr_mode,temporal_start,history,enable,disable,pools,fail_disable;
 '''
-for constant in sorted(set(re.findall(r'\bCISP_\w+',body))):code+=f'#define {constant} 0\n'
+for constant in sorted(set(re.findall(r'\b(?:CISP_|ISP_H17_|ISP_DEFAULT_SHARPNESS)\w*',both))):code+=f'#define {constant} 0\n'
 for name in names:
  if name=='isp_cmd_ch_mbnr_enable':
   code+='static int '+name+'(struct apple_isp *i,u32 ch,int a,int mode,int b){mbnr_mode=mode;return 0;}\n';continue
@@ -44,7 +48,7 @@ code += 'static bool isp_resolve_mlvnr_preset(struct apple_isp *i,const struct i
 code += 'static int isp_ch_configure_mlvnr(struct apple_isp *i,u32 ch,bool enable){return 0;}\n'
 code += 'static int isp_ch_configure_face_detection(struct apple_isp *i,u32 ch){return 0;}\n'
 code += 'static int isp_ch_configure_temporal_filter(struct apple_isp *i,u32 ch){temporal_start++;history++;enable++;return 0;}\n'
-code+=body+r'''
+code+=both+r'''
 int main(void){
  struct hw hw={0};struct apple_isp isp={.hw=&hw};
  for(int profile=0;profile<2;profile++){
