@@ -91,6 +91,11 @@ ASAHI_TESTS = {
                        'allow-compressed-msaa-zls',
                        'allow-bad-layered-depth-fmt',
                        'drop-msaa4-gate'], []),
+    'g18-partial-depth-store-tests.py': [([], PASS)] + mutations(
+        '--mutation', ['drop-store-depth-bit', 'drop-store-depth-compress-bit',
+                       'force-store-without-depth-buffer',
+                       'drop-load-depth-bit', 'force-load-store-bit',
+                       'drop-g18-feature', 'report-g17', 'colliding-bit'], []),
     'aurora-wake-output-tests.py': [(out(), PASS)],
     'nouveau-bar-16k-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('old-page-mask', 'drop-addr-nonposted',
