@@ -221,6 +221,20 @@ static const struct apple_cio_hw apple_cio_t8103_hw = {
 };
 
 /*
+ * T6000/T6001/T6002 (M1 Pro/Max/Ultra): the T8103 router, whose two DP IN
+ * streams share one link rate, see apple_dpin_m1_shared_rate.
+ */
+static const struct apple_cio_hw apple_cio_t6000_hw = {
+	.sleep_removes_domains = true,
+	.restart_on_wake = true,
+	.phy_shared_with_dwc3 = true,
+	.psd_power_cycle = true,
+	.stop_at_reboot = true,
+	.sleep_router_on_stop = true,
+	.dp = &apple_dpin_m1_shared_rate,
+};
+
+/*
  * T8112 (M2) shares the T8103 ACIO register layout and DP IN policy, while
  * deep sleep removes the CIO power domains and shares the ATC PHY with DWC3.
  * Tear down a connected router before tasks freeze (ahead of DWC3's PM
@@ -1127,6 +1141,23 @@ bool apple_dp_tunnel_binding_live(void *data)
 	       apple_dpin_token_access(&c->tokens, binding->generation);
 }
 EXPORT_SYMBOL_GPL(apple_dp_tunnel_binding_live);
+
+/*
+ * The binding's revocation (apple_dpin_release_binding()) takes the same
+ * lock, so it comes before @call, which then does not run, or after it.
+ */
+int apple_dp_tunnel_binding_call(void *data, int (*call)(void *arg), void *arg)
+{
+	const struct apple_dpin_binding *binding = data;
+	struct apple_dpin_ctx *c = binding->ctx;
+
+	guard(mutex)(&c->lock);
+	if (!c->state.alive ||
+	    !apple_dpin_token_access(&c->tokens, binding->generation))
+		return -ESTALE;
+	return call(arg);
+}
+EXPORT_SYMBOL_GPL(apple_dp_tunnel_binding_call);
 
 static bool apple_dpin_provider_get(void *data)
 {
@@ -5900,6 +5931,10 @@ static const struct of_device_id apple_acio_match[] = {
 	{
 		.compatible = "apple,t6020-usb4-acio",
 		.data = &apple_cio_t6020_hw,
+	},
+	{
+		.compatible = "apple,t6000-usb4-acio",
+		.data = &apple_cio_t6000_hw,
 	},
 	{
 		.compatible = "apple,t8103-usb4-acio",

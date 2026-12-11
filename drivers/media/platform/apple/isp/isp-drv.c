@@ -1634,6 +1634,7 @@ static const struct apple_isp_hw apple_isp_hw_t8132 = {
 	.fw_restore = true,
 	.deferred_start = true,
 	.desk_view = true,
+	.fps60 = true,
 };
 
 /*

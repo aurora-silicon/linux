@@ -42,8 +42,9 @@ assert 'Some(params::queue_limits())' in gpu_limits_fn, gpu_limits_fn
 assert 'DRM_ASAHI_FEATURE_INDEPENDENT_QUEUES' in gpu_src
 max_queues_line = next(line for line in hw_src.splitlines() if 'const MAX_QUEUES:' in line)
 flights_line = next(line for line in hw_src.splitlines() if 'const FLIGHTS:' in line)
-heavy_limits = [line.strip() for line in hw_src.splitlines() if 'const COMPUTE_HEAVY_' in line]
-assert len(heavy_limits) == 2, heavy_limits
+heavy_limits = [line.strip() for line in hw_src.splitlines() if 'const COMPUTE_HEAVY_' in line
+                or 'const LONG_COMPUTE_' in line]
+assert len(heavy_limits) == 5, heavy_limits
 assert 'const COMPUTE_SLOTS: usize = COMPUTE_UNITS;' in hw_src
 assert 'const HORIZON_JOBS: u32 = COMPUTE_UNITS as u32;' in hw_src
 prefix_render_fn = item('fn prefix_render(')
@@ -236,6 +237,8 @@ impl Queue {
 }
 struct Progress { sent:AtomicU32,count:u32,pending:AtomicBool }
 impl Progress {
+    // Every job here entered `pending` at turn 0: its wait runs from its queue's last service.
+    fn since(&self)->u64{0}
     fn sent(&self)->u32{self.sent.load(Ordering::Relaxed)}
     fn count(&self)->u32{self.count}
     fn set_pending(&self,v:bool){self.pending.store(v,Ordering::Relaxed)}
@@ -258,13 +261,18 @@ __HOLD_CAUSE__
 __HOLD_CAUSE_IMPL__
 #[derive(Default)]struct Stats{hold:[u64;3],hold_causes:[u64;HoldCause::COUNT],grouped:u64,uma_idle_invalidations:u64}
 struct Claims;
-struct Flight{mesh_output:bool,job:Arc<Job>,claims:Claims,group:Vec<Arc<Job>>,computes:u32,renders:u32,compute_pipe:u8,render_pair:u8,rt_compute:bool,compute_uma_mask:u32,doomed:bool,recovery_suspect:bool,initbm:bool}
-impl Flight{fn new(job:Arc<Job>)->Self{Self{mesh_output:false,job,claims:Claims,group:vec![],computes:0,renders:0,compute_pipe:0,render_pair:0,rt_compute:false,compute_uma_mask:0,doomed:false,recovery_suspect:false,initbm:false}}}
+struct Flight{mesh_output:bool,job:Arc<Job>,claims:Claims,group:Vec<Arc<Job>>,computes:u32,renders:u32,compute_pipe:u8,render_pair:u8,rt_compute:bool,compute_uma_mask:u32,doomed:bool,recovery_suspect:bool,initbm:bool,published_ns:u64}
+impl Flight{fn new(job:Arc<Job>)->Self{Self{mesh_output:false,job,claims:Claims,group:vec![],computes:0,renders:0,compute_pipe:0,render_pair:0,rt_compute:false,compute_uma_mask:0,doomed:false,recovery_suspect:false,initbm:false,published_ns:0}}}
+use hw::sizes;
+__SENDS_LONG_COMPUTE__
+__LONG_COMPUTE_INFLIGHT__
 __SCS_COMPUTE_CONFLICT__
 __COMPUTE_UMA_CONFLICT__
 __CROSS_VM_RENDER_CONFLICT__
-struct Engine{ordinal:u64,draw:u64,pending:Vec<Arc<Job>>,flights:Vec<Flight>,frozen:bool,turn:u64,stats:Stats,chan_wait:bool,slot_wait:bool,held_wait:bool,handoff_avoid_pipes:u32,handoff_avoid_pairs:u8,coalesce_deadline_ns:u64}
+struct Engine{ordinal:u64,draw:u64,pending:Vec<Arc<Job>>,flights:Vec<Flight>,frozen:bool,turn:u64,stats:Stats,chan_wait:bool,slot_wait:bool,held_wait:bool,handoff_avoid_pipes:u32,handoff_avoid_pairs:u8,coalesce_deadline_ns:u64,long_compute_gap_ns:u64,compute_retired_ns:[u64;hw::sizes::COMPUTE_PIPES]}
+__AGE_TURNS__
 impl Engine {
+    __RANK__
     __PICK__
     __UNPEND__
     fn render_pair_hint(&self,vm:&Vm)->Option<usize>{crate::pair_hint::get(vm.id)}
@@ -373,9 +381,11 @@ struct Firmware{
 impl Firmware {
     fn mark_class_unavailable(&mut self,class:usize,error:Error){self.unavailable.push((class,error));}
     fn sync_quarantine_hints(&self){}
+    fn render_beside_long_compute(&self)->bool{true}
     fn compute_handoff_pipe(&self,_job:&Arc<Job>)->Option<usize>{None}
     __RENDER_PAIR_FOR__
     __RENDER_HANDOFF_PAIR__
+    __RENDER_COMPUTE_CONFLICT__
     __NEEDS_ENGINE_DRAIN__
     __RENDER_CAN_PIPELINE__
     __HOLD_CAUSE_FN__
@@ -445,7 +455,7 @@ fn job(id:u32,render:bool,sent:u32,dependency:Result)->Arc<Job>{
 }
 fn firmware(jobs:Vec<Arc<Job>>,stages:Vec<(Result,bool)>)->Firmware{
     Firmware{session:Session{shared:Shared{sleeping:AtomicBool::new(false)},rings:vec![],ring_fail:false,checks:AtomicU32::new(0),transports:AtomicU32::new(0)},objects:Checks,recovery:Recovery{error:None,publication_wait_deadline:None},
-        engine:Engine{ordinal:0,draw:0,pending:jobs,flights:vec![],frozen:false,turn:0,stats:Stats::default(),chan_wait:false,slot_wait:false,held_wait:false,handoff_avoid_pipes:0,handoff_avoid_pairs:0,coalesce_deadline_ns:0},
+        engine:Engine{ordinal:0,draw:0,pending:jobs,flights:vec![],frozen:false,turn:0,stats:Stats::default(),chan_wait:false,slot_wait:false,held_wait:false,handoff_avoid_pipes:0,handoff_avoid_pairs:0,coalesce_deadline_ns:0,long_compute_gap_ns:0,compute_retired_ns:[0;hw::sizes::COMPUTE_PIPES]},
         slots:Slots{compute_exhausted:false,render_exhausted:false,releases:0,quarantines:0},pools:Pools{exhausted:false,exhausted_vm:None,block_pipeline_vm:None},power:Power::default(),
         unavailable:vec![],stages:stages.into_iter().map(|(result,visible)|Stage{result,visible}).collect(),
         retained:vec![],attempted:vec![],fail_stops:0,allow_behind:false,block_render_behind:false,block_compute_behind:false,
@@ -617,6 +627,57 @@ fn firmware(jobs:Vec<Arc<Job>>,stages:Vec<(Result,bool)>)->Firmware{
         assert_eq!(f.publish_checked(&mut done),Ok(()));
         assert_eq!(f.attempted,[3,2]);
         assert_eq!(f.engine.pending.len(),1);
+    }
+    #[test]fn pick_ages_a_waiting_lower_priority_queue(){
+        // linux#5432: a LOW queue (3) behind a MEDIUM queue (2) served at every publication.
+        let vm1=mk_vm(1);
+        let mk_prio=|id:u32,priority:u32|Arc::new(Job{
+            id,vm:vm1.clone(),
+            queue:Queue::new(0,priority),
+            progress:Progress{sent:AtomicU32::new(0),count:1,pending:AtomicBool::new(true)},
+            commands:vec![Command::Compute(ComputeCommand{query_access:false,rt:false})],
+            dependency:Ok(()),terminal_marked:AtomicBool::new(false),resources:Resources,
+        });
+        let low=mk_prio(1,3);
+        let med=mk_prio(2,2);
+        let mut f=firmware(vec![low.clone(),med.clone()],vec![]);
+        // One level short of the wait: the busy MEDIUM queue still wins.
+        f.engine.turn=AGE_TURNS-1;
+        med.queue.turn.store(f.engine.turn,Ordering::Relaxed);
+        assert_eq!(f.engine.pick(),Some(1));
+        // A full AGE_TURNS: LOW ranks as MEDIUM and was served less recently.
+        f.engine.turn=AGE_TURNS;
+        med.queue.turn.store(f.engine.turn,Ordering::Relaxed);
+        assert_eq!(f.engine.pick(),Some(0));
+        // Served, it starts waiting again.
+        low.queue.turn.store(f.engine.turn,Ordering::Relaxed);
+        assert_eq!(f.engine.pick(),Some(1));
+        // Sustained load: MEDIUM always ready. Strict priority never picks LOW; aged, it runs
+        // once per AGE_TURNS + 1 publications, and MEDIUM keeps the rest.
+        let (mut lows,mut meds)=(0u64,0u64);
+        for _ in 0..(AGE_TURNS+1)*100 {
+            let i=f.engine.pick().unwrap();
+            f.engine.turn+=1;
+            f.engine.pending[i].queue.turn.store(f.engine.turn,Ordering::Relaxed);
+            if i==0 {lows+=1} else {meds+=1}
+        }
+        assert_eq!((lows,meds),(100,AGE_TURNS*100));
+    }
+    #[test]fn pick_order_within_one_priority_is_unchanged_by_aging(){
+        let vm1=mk_vm(1);
+        let mk_turn=|id:u32,turn:u64|Arc::new(Job{
+            id,vm:vm1.clone(),
+            queue:Queue::new(turn,2),
+            progress:Progress{sent:AtomicU32::new(0),count:1,pending:AtomicBool::new(true)},
+            commands:vec![Command::Compute(ComputeCommand{query_access:false,rt:false})],
+            dependency:Ok(()),terminal_marked:AtomicBool::new(false),resources:Resources,
+        });
+        // Least recently served first, at any age; submission order breaks a tie.
+        let mut f=firmware(vec![mk_turn(1,30),mk_turn(2,10),mk_turn(3,10)],vec![]);
+        for turn in [30,100,1000,u64::MAX/2] {
+            f.engine.turn=turn;
+            assert_eq!(f.engine.pick(),Some(1));
+        }
     }
     #[test]fn alt_bypass_does_not_starve_same_vm_initbm_render(){
         let vm1=mk_vm(1);
@@ -802,6 +863,25 @@ fn firmware(jobs:Vec<Arc<Job>>,stages:Vec<(Result,bool)>)->Firmware{
         assert_eq!(f.attempted,[3]);
         assert_eq!(f.engine.pending.len(),1);
     }
+    #[test]fn other_work_goes_before_long_compute_during_the_gap(){
+        let vm1=mk_vm(1);
+        let long=job_on_vm(1,vm1.clone(),false,0,Ok(()));
+        long.queue.compute_ewma_us.store(hw::sizes::LONG_COMPUTE_EMA_US,Ordering::Relaxed);
+        let short=job_on_vm(2,vm1.clone(),false,0,Ok(()));
+        short.queue.turn.store(5,Ordering::Relaxed);
+        let mut f=firmware(vec![long,short],vec![]);
+        // No gap: the least recently served queue.
+        assert_eq!(f.engine.pick(),Some(0));
+        f.engine.long_compute_gap_ns=100;
+        assert_eq!(f.engine.pick(),Some(1));
+        // Alone, the long one goes at once; after the gap, the turns decide again.
+        let short=f.engine.pending.pop().unwrap();
+        assert_eq!(f.engine.pick(),Some(0));
+        f.engine.pending.push(short);
+        CLOCK.with(|c|c.set(100));
+        assert_eq!(f.engine.pick(),Some(0));
+        CLOCK.with(|c|c.set(0));
+    }
     #[test]fn deferred_eagain_does_not_burn_queue_turn(){
         let j1=job(1,false,0,Ok(()));
         let j2=job(2,false,0,Ok(()));
@@ -879,7 +959,7 @@ struct QueueBehindRenderGraph{fw_stamp:[QueueBehindStamp;2]}
 struct QueueBehindGraph{render:QueueBehindRenderGraph}
 impl QueueBehindGraph{fn new()->Self{Self{render:QueueBehindRenderGraph{fw_stamp:[QueueBehindStamp::new(0),QueueBehindStamp::new(0)]}}}}
 struct QueueBehindFlight{mesh_output:bool,render_pair:u8,job:Arc<QueueBehindJob>,group:Vec<Arc<QueueBehindJob>>,first:usize,count:usize,computes:u32,renders:u32,compute_pipe:u8,rt_compute:bool,compute_uma_mask:u32,published_ns:u64,target:u32,cstamp:[u32;16],r_ta_stamp:[u32;16],r_fs_stamp:[u32;16],fs_target:u32,initbm:bool,has_timestamps:bool,doomed:bool,recovery_suspect:bool}
-struct QueueBehindEngine{ordinal:u64,draw:u64,ta_target:u32,next_compute_pipe:u8,pipe_last_vm:[Option<u64>;hw::sizes::COMPUTE_PIPES],pipe_last_used:[u64;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:u32,handoff_avoid_pairs:u8,flights:Vec<QueueBehindFlight>}
+struct QueueBehindEngine{ordinal:u64,draw:u64,ta_target:u32,next_compute_pipe:u8,pipe_last_vm:[Option<u64>;hw::sizes::COMPUTE_PIPES],pipe_last_used:[u64;hw::sizes::COMPUTE_PIPES],compute_retired_ns:[u64;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:u32,handoff_avoid_pairs:u8,flights:Vec<QueueBehindFlight>}
 struct QueueBehindSlots{compute_exhausted:bool,render_exhausted:bool,compute_available:bool,pass_available:bool,quarantined_uma_mask:u32}
 impl QueueBehindSlots{
     fn compute_exhausted(&self)->bool{self.compute_exhausted}
@@ -939,15 +1019,21 @@ mod queue_behind_scope {
     __RENDER_BARRIER_PLAN__
     __PLAN_RENDER_BARRIERS__
     __TA_RING_ORDERS_PREV__
+    __SENDS_LONG_COMPUTE__
+    __LONG_COMPUTE_INFLIGHT__
     __SCS_COMPUTE_CONFLICT__
     __COMPUTE_UMA_CONFLICT__
     __CROSS_VM_RENDER_CONFLICT__
     thread_local!(static VM_COMPUTE_PIPES: core::cell::Cell<usize> =
         const { core::cell::Cell::new(sizes::MAX_VM_COMPUTE_PIPES) });
+    thread_local!(static RENDER_BESIDE_LONG_COMPUTE: core::cell::Cell<bool> =
+        const { core::cell::Cell::new(true) });
     impl QueueBehindHost {
         fn vm_compute_pipes(&self) -> usize { VM_COMPUTE_PIPES.with(|p| p.get()) }
+        fn render_beside_long_compute(&self) -> bool { RENDER_BESIDE_LONG_COMPUTE.with(|p| p.get()) }
         __RENDER_PAIR_FOR__
         __RENDER_HANDOFF_PAIR__
+        __RENDER_COMPUTE_CONFLICT__
         __NEEDS_ENGINE_DRAIN__
         __RENDER_CAN_PIPELINE__
         __BLOCKED_ON_SLOT_HEADROOM__
@@ -977,7 +1063,7 @@ mod queue_behind_scope {
         let j_render=mk(4,vm1.clone(),q1.clone(),true);
         let mut p=QueueBehindHost{
             graph:QueueBehindGraph::new(),
-            engine:QueueBehindEngine{ordinal:1,draw:1,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,handoff_avoid_pairs:0,flights:vec![QueueBehindFlight{mesh_output:false,render_pair:0,job:j1,group:vec![],first:0,count:1,computes:1,renders:0,compute_pipe:0,rt_compute:false,compute_uma_mask:0,published_ns:0,target:0x100,cstamp:[0x100;16],r_ta_stamp:[0;16],r_fs_stamp:[0;16],fs_target:0,initbm:false,has_timestamps:false,doomed:false,recovery_suspect:false}]},
+            engine:QueueBehindEngine{ordinal:1,draw:1,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],compute_retired_ns:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,handoff_avoid_pairs:0,flights:vec![QueueBehindFlight{mesh_output:false,render_pair:0,job:j1,group:vec![],first:0,count:1,computes:1,renders:0,compute_pipe:0,rt_compute:false,compute_uma_mask:0,published_ns:0,target:0x100,cstamp:[0x100;16],r_ta_stamp:[0;16],r_fs_stamp:[0;16],fs_target:0,initbm:false,has_timestamps:false,doomed:false,recovery_suspect:false}]},
             slots:QueueBehindSlots{compute_exhausted:false,render_exhausted:false,compute_available:true,pass_available:true,quarantined_uma_mask:0},
             pools:QueueBehindPools{exhausted:false,can_pipeline:true,block_pipeline_vm:None},
         };
@@ -1026,7 +1112,7 @@ mod queue_behind_scope {
             engine:QueueBehindEngine{
                 ordinal:1,draw:1,ta_target:0,next_compute_pipe:0,
                 pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],
-                pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],
+                pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],compute_retired_ns:[0;hw::sizes::COMPUTE_PIPES],
                 handoff_avoid_pipes:0,handoff_avoid_pairs:0,
                 flights:vec![QueueBehindFlight{mesh_output:false,render_pair:0,
                     job:a_active,group:vec![],first:0,count:1,computes:1,renders:0,
@@ -1076,7 +1162,7 @@ mod queue_behind_scope {
         let rq_vm2=mk(5,vm2.clone(),q2.clone(),true);
         let mut p=QueueBehindHost{
             graph:QueueBehindGraph::new(),
-            engine:QueueBehindEngine{ordinal:1,draw:1,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,handoff_avoid_pairs:0,flights:vec![flight(rq.clone(),true,0)]},
+            engine:QueueBehindEngine{ordinal:1,draw:1,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],compute_retired_ns:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,handoff_avoid_pairs:0,flights:vec![flight(rq.clone(),true,0)]},
             slots:QueueBehindSlots{compute_exhausted:false,render_exhausted:false,compute_available:true,pass_available:true,quarantined_uma_mask:0},
             pools:QueueBehindPools{exhausted:false,can_pipeline:true,block_pipeline_vm:None},
         };
@@ -1132,7 +1218,7 @@ mod queue_behind_scope {
         let other_queue=mk(2,q2.clone(),true,None,Some(1));
         let p=QueueBehindHost{
             graph:QueueBehindGraph::new(),
-            engine:QueueBehindEngine{ordinal:1,draw:1,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,handoff_avoid_pairs:0,flights:vec![QueueBehindFlight{mesh_output:false,render_pair:0,job:timed,group:vec![],first:0,count:1,computes:1,renders:0,compute_pipe:0,rt_compute:false,compute_uma_mask:0,published_ns:0,target:0x100,cstamp:[0x100;16],r_ta_stamp:[0;16],r_fs_stamp:[0;16],fs_target:0,initbm:false,has_timestamps:true,doomed:false,recovery_suspect:false}]},
+            engine:QueueBehindEngine{ordinal:1,draw:1,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],compute_retired_ns:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,handoff_avoid_pairs:0,flights:vec![QueueBehindFlight{mesh_output:false,render_pair:0,job:timed,group:vec![],first:0,count:1,computes:1,renders:0,compute_pipe:0,rt_compute:false,compute_uma_mask:0,published_ns:0,target:0x100,cstamp:[0x100;16],r_ta_stamp:[0;16],r_fs_stamp:[0;16],fs_target:0,initbm:false,has_timestamps:true,doomed:false,recovery_suspect:false}]},
             slots:QueueBehindSlots{compute_exhausted:false,render_exhausted:false,compute_available:true,pass_available:true,quarantined_uma_mask:0},
             pools:QueueBehindPools{exhausted:false,can_pipeline:true,block_pipeline_vm:None},
         };
@@ -1150,7 +1236,7 @@ mod queue_behind_scope {
         });
         let pr=QueueBehindHost{
             graph:QueueBehindGraph::new(),
-            engine:QueueBehindEngine{ordinal:1,draw:1,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,handoff_avoid_pairs:0,flights:vec![QueueBehindFlight{mesh_output:false,render_pair:0,job:timed_render,group:vec![],first:0,count:1,computes:0,renders:1,compute_pipe:0,rt_compute:false,compute_uma_mask:0,published_ns:0,target:0,cstamp:[0;16],r_ta_stamp:[0;16],r_fs_stamp:{let mut a=[0;16];a[0]=0x200;a},fs_target:0x200,initbm:false,has_timestamps:true,doomed:false,recovery_suspect:false}]},
+            engine:QueueBehindEngine{ordinal:1,draw:1,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],compute_retired_ns:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,handoff_avoid_pairs:0,flights:vec![QueueBehindFlight{mesh_output:false,render_pair:0,job:timed_render,group:vec![],first:0,count:1,computes:0,renders:1,compute_pipe:0,rt_compute:false,compute_uma_mask:0,published_ns:0,target:0,cstamp:[0;16],r_ta_stamp:[0;16],r_fs_stamp:{let mut a=[0;16];a[0]=0x200;a},fs_target:0x200,initbm:false,has_timestamps:true,doomed:false,recovery_suspect:false}]},
             slots:QueueBehindSlots{compute_exhausted:false,render_exhausted:false,compute_available:true,pass_available:true,quarantined_uma_mask:0},
             pools:QueueBehindPools{exhausted:false,can_pipeline:true,block_pipeline_vm:None},
         };
@@ -1174,7 +1260,7 @@ mod queue_behind_scope {
         let c1=mk(4,vm1.clone(),false);
         let mut p=QueueBehindHost{
             graph:QueueBehindGraph::new(),
-            engine:QueueBehindEngine{ordinal:1,draw:1,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,handoff_avoid_pairs:0,flights:vec![QueueBehindFlight{mesh_output:false,render_pair:0,job:r1,group:vec![],first:0,count:1,computes:0,renders:1,compute_pipe:0,rt_compute:false,compute_uma_mask:0,published_ns:0,target:0,cstamp:[0;16],r_ta_stamp:[0;16],r_fs_stamp:{let mut a=[0;16];a[0]=0x200;a},fs_target:0x200,initbm:false,has_timestamps:false,doomed:false,recovery_suspect:false}]},
+            engine:QueueBehindEngine{ordinal:1,draw:1,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],compute_retired_ns:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,handoff_avoid_pairs:0,flights:vec![QueueBehindFlight{mesh_output:false,render_pair:0,job:r1,group:vec![],first:0,count:1,computes:0,renders:1,compute_pipe:0,rt_compute:false,compute_uma_mask:0,published_ns:0,target:0,cstamp:[0;16],r_ta_stamp:[0;16],r_fs_stamp:{let mut a=[0;16];a[0]=0x200;a},fs_target:0x200,initbm:false,has_timestamps:false,doomed:false,recovery_suspect:false}]},
             slots:QueueBehindSlots{compute_exhausted:false,render_exhausted:false,compute_available:true,pass_available:true,quarantined_uma_mask:0},
             pools:QueueBehindPools{exhausted:false,can_pipeline:true,block_pipeline_vm:None},
         };
@@ -1227,7 +1313,7 @@ mod queue_behind_scope {
         };
         let mut p=QueueBehindHost{
             graph:QueueBehindGraph::new(),
-            engine:QueueBehindEngine{ordinal:1,draw:1,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,handoff_avoid_pairs:0,flights:vec![mk_flight(vm1_r.clone(),0,1)]},
+            engine:QueueBehindEngine{ordinal:1,draw:1,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],compute_retired_ns:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,handoff_avoid_pairs:0,flights:vec![mk_flight(vm1_r.clone(),0,1)]},
             slots:QueueBehindSlots{compute_exhausted:false,render_exhausted:false,compute_available:true,pass_available:true,quarantined_uma_mask:0},
             pools:QueueBehindPools{exhausted:false,can_pipeline:true,block_pipeline_vm:None},
         };
@@ -1248,6 +1334,45 @@ mod queue_behind_scope {
         p.engine.flights=vec![mk_flight(vm1_r.clone(),0,1),mk_flight(vm1_c.clone(),1,0)];
         assert!(!p.can_queue_behind(&vm2_r) && p.needs_engine_drain(&vm2_r));
         assert!(!p.can_queue_behind(&vm2_c) && p.needs_engine_drain(&vm2_c));
+        // Where a VM's render must not run beside its long compute (linux#5407): compute
+        // of a queue that sends short dispatches still overlaps.
+        RENDER_BESIDE_LONG_COMPUTE.with(|p| p.set(false));
+        q1.compute_ewma_us.store(sizes::LONG_COMPUTE_EMA_US-1,Ordering::Relaxed);
+        p.engine.flights=vec![mk_flight(vm1_r.clone(),0,1)];
+        assert!(p.can_queue_behind(&vm1_c) && !p.needs_engine_drain(&vm1_c));
+        p.engine.flights=vec![mk_flight(vm1_c.clone(),1,0)];
+        assert!(p.can_queue_behind(&vm1_r) && !p.needs_engine_drain(&vm1_r));
+        // One that runs long on such a queue holds the render too, counted from when its pipe
+        // retired the command before it.
+        let recent=u64::from(sizes::LONG_COMPUTE_EMA_US)*1000;
+        CLOCK.with(|c|c.set(recent-1));
+        assert!(p.can_queue_behind(&vm1_r) && !p.needs_engine_drain(&vm1_r));
+        CLOCK.with(|c|c.set(recent));
+        assert!(!p.can_queue_behind(&vm1_r) && p.needs_engine_drain(&vm1_r));
+        p.engine.compute_retired_ns[0]=1;
+        assert!(p.can_queue_behind(&vm1_r) && !p.needs_engine_drain(&vm1_r));
+        p.engine.compute_retired_ns[0]=0;
+        // A new or light queue counts as long sooner, and one in between after twice its usual.
+        for (us,limit) in [(0,sizes::LONG_COMPUTE_INFLIGHT_NS),(25,sizes::LONG_COMPUTE_INFLIGHT_NS),(20_000,40_000_000)] {
+            q1.compute_ewma_us.store(us,Ordering::Relaxed);
+            CLOCK.with(|c|c.set(limit-1));
+            assert!(p.can_queue_behind(&vm1_r) && !p.needs_engine_drain(&vm1_r));
+            CLOCK.with(|c|c.set(limit));
+            assert!(!p.can_queue_behind(&vm1_r) && p.needs_engine_drain(&vm1_r));
+        }
+        CLOCK.with(|c|c.set(0));
+        // A queue of long dispatches: each drains the other, while work of one kind still queues
+        // behind its own kind.
+        q1.compute_ewma_us.store(sizes::LONG_COMPUTE_EMA_US,Ordering::Relaxed);
+        p.engine.flights=vec![mk_flight(vm1_r.clone(),0,1)];
+        assert!(p.can_queue_behind(&vm1_r) && !p.needs_engine_drain(&vm1_r));
+        assert!(!p.can_queue_behind(&vm1_c) && p.needs_engine_drain(&vm1_c));
+        p.engine.flights=vec![mk_flight(vm1_c.clone(),1,0)];
+        assert!(!p.can_queue_behind(&vm1_r) && p.needs_engine_drain(&vm1_r));
+        assert!(p.can_queue_behind(&vm1_c) && !p.needs_engine_drain(&vm1_c));
+        assert!(p.can_queue_behind(&vm2_c) && !p.needs_engine_drain(&vm2_c));
+        q1.compute_ewma_us.store(0,Ordering::Relaxed);
+        RENDER_BESIDE_LONG_COMPUTE.with(|p| p.set(true));
     }
     #[test]fn render_pairs_lease_one_vm_each_and_hand_off_when_all_are_taken(){
         // Two render pairs in this harness. VM ids are deliberately not their pair parity.
@@ -1268,7 +1393,7 @@ mod queue_behind_scope {
         };
         let mut p=QueueBehindHost{
             graph:QueueBehindGraph::new(),
-            engine:QueueBehindEngine{ordinal:1,draw:1,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,handoff_avoid_pairs:0,flights:vec![]},
+            engine:QueueBehindEngine{ordinal:1,draw:1,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],compute_retired_ns:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,handoff_avoid_pairs:0,flights:vec![]},
             slots:QueueBehindSlots{compute_exhausted:false,render_exhausted:false,compute_available:true,pass_available:true,quarantined_uma_mask:0},
             pools:QueueBehindPools{exhausted:false,can_pipeline:true,block_pipeline_vm:None},
         };
@@ -1342,7 +1467,7 @@ mod queue_behind_scope {
         let c_other_q=mk(5,q2.clone(),false,1,[None,None]);
         let p=QueueBehindHost{
             graph:QueueBehindGraph::new(),
-            engine:QueueBehindEngine{ordinal:1,draw:1,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,handoff_avoid_pairs:0,flights:vec![
+            engine:QueueBehindEngine{ordinal:1,draw:1,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],compute_retired_ns:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,handoff_avoid_pairs:0,flights:vec![
                 QueueBehindFlight{mesh_output:false,render_pair:0,job:r1,group:vec![],first:0,count:1,computes:0,renders:1,compute_pipe:0,rt_compute:false,compute_uma_mask:0,published_ns:0,target:0,cstamp:[0;16],r_ta_stamp:[0;16],r_fs_stamp:{let mut a=[0;16];a[0]=0x500;a},fs_target:0x500,initbm:false,has_timestamps:false,doomed:false,recovery_suspect:false},
                 QueueBehindFlight{mesh_output:false,render_pair:0,job:c1.clone(),group:vec![],first:0,count:1,computes:1,renders:0,compute_pipe:0,rt_compute:false,compute_uma_mask:0,published_ns:0,target:0x700,cstamp:{let mut a=[0;16];a[0]=0x700;a},r_ta_stamp:[0;16],r_fs_stamp:[0;16],fs_target:0,initbm:false,has_timestamps:false,doomed:false,recovery_suspect:false},
             ]},
@@ -1379,7 +1504,7 @@ mod queue_behind_scope {
         cstamp[0]=0x100;cstamp[1]=0x200;cstamp[2]=0x300;
         let pm=QueueBehindHost{
             graph:QueueBehindGraph::new(),
-            engine:QueueBehindEngine{ordinal:3,draw:1,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,handoff_avoid_pairs:0,flights:vec![
+            engine:QueueBehindEngine{ordinal:3,draw:1,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],compute_retired_ns:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,handoff_avoid_pairs:0,flights:vec![
                 QueueBehindFlight{mesh_output:false,render_pair:0,job:multi_c,group:vec![],first:0,count:3,computes:3,renders:0,compute_pipe:0,rt_compute:false,compute_uma_mask:0,published_ns:0,target:0x300,cstamp,r_ta_stamp:[0;16],r_fs_stamp:[0;16],fs_target:0,initbm:false,has_timestamps:false,doomed:false,recovery_suspect:false},
             ]},
             slots:QueueBehindSlots{compute_exhausted:false,render_exhausted:false,compute_available:true,pass_available:true,quarantined_uma_mask:0},
@@ -1412,7 +1537,7 @@ mod queue_behind_scope {
         let r_after_r=mk(3,true,2,[Some(1),None]);
         let host=QueueBehindHost{
             graph:QueueBehindGraph::new(),
-            engine:QueueBehindEngine{ordinal:1,draw:1,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,handoff_avoid_pairs:0,flights:vec![QueueBehindFlight{mesh_output:false,render_pair:0,
+            engine:QueueBehindEngine{ordinal:1,draw:1,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],compute_retired_ns:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,handoff_avoid_pairs:0,flights:vec![QueueBehindFlight{mesh_output:false,render_pair:0,
                 job:r_initbm,group:vec![],first:0,count:1,computes:0,renders:1,compute_pipe:0,rt_compute:false,compute_uma_mask:0,published_ns:0,target:0,
                 cstamp:[0;16],r_ta_stamp:[0;16],r_fs_stamp:{let mut a=[0;16];a[0]=0x900;a},fs_target:0x900,
                 initbm:true,has_timestamps:false,doomed:false,recovery_suspect:false,
@@ -1537,7 +1662,7 @@ mod queue_behind_scope {
         });
         let mut p=QueueBehindHost{
             graph:QueueBehindGraph::new(),
-            engine:QueueBehindEngine{ordinal:1,draw:0,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,handoff_avoid_pairs:0,flights:vec![QueueBehindFlight{mesh_output:false,render_pair:0,
+            engine:QueueBehindEngine{ordinal:1,draw:0,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],compute_retired_ns:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,handoff_avoid_pairs:0,flights:vec![QueueBehindFlight{mesh_output:false,render_pair:0,
                 job:c_job.clone(),group:vec![],first:0,count:1,computes:1,renders:0,compute_pipe:0,rt_compute:false,compute_uma_mask:0,published_ns:0,target:0x100,cstamp:[0x100;16],r_ta_stamp:[0;16],r_fs_stamp:[0;16],fs_target:0,
                 initbm:false,has_timestamps:false,doomed:false,recovery_suspect:false,
             }]},
@@ -1575,7 +1700,7 @@ mod queue_behind_scope {
         cstamp[0]=0x100;cstamp[1]=0x200;cstamp[2]=0x300;
         let mut p=QueueBehindHost{
             graph:QueueBehindGraph::new(),
-            engine:QueueBehindEngine{ordinal:3,draw:0,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,handoff_avoid_pairs:0,flights:vec![QueueBehindFlight{mesh_output:false,render_pair:0,
+            engine:QueueBehindEngine{ordinal:3,draw:0,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],compute_retired_ns:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,handoff_avoid_pairs:0,flights:vec![QueueBehindFlight{mesh_output:false,render_pair:0,
                 job:c1,group:vec![c2,c3],first:0,count:1,computes:3,renders:0,compute_pipe:0,rt_compute:false,compute_uma_mask:0,published_ns:0,target:0x300,cstamp,r_ta_stamp:[0;16],r_fs_stamp:[0;16],fs_target:0,
                 initbm:false,has_timestamps:false,doomed:false,recovery_suspect:false,
             }]},
@@ -1615,7 +1740,7 @@ mod queue_behind_scope {
         r_fs[0]=0x100;r_fs[1]=0x200;r_fs[2]=0x300;
         let mut p=QueueBehindHost{
             graph:QueueBehindGraph::new(),
-            engine:QueueBehindEngine{ordinal:0,draw:3,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,handoff_avoid_pairs:0,flights:vec![QueueBehindFlight{mesh_output:false,render_pair:0,
+            engine:QueueBehindEngine{ordinal:0,draw:3,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],compute_retired_ns:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,handoff_avoid_pairs:0,flights:vec![QueueBehindFlight{mesh_output:false,render_pair:0,
                 job:multi.clone(),group:vec![],first:0,count:3,computes:0,renders:3,compute_pipe:0,rt_compute:false,compute_uma_mask:0,published_ns:0,target:0,cstamp:[0;16],r_ta_stamp:[0;16],r_fs_stamp:r_fs,fs_target:0x300,
                 initbm:false,has_timestamps:false,doomed:false,recovery_suspect:false,
             }]},
@@ -1685,7 +1810,7 @@ mod queue_behind_scope {
         }
         let mut p=QueueBehindHost{
             graph:QueueBehindGraph::new(),
-            engine:QueueBehindEngine{ordinal:0,draw:16,ta_target:0x1000,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,handoff_avoid_pairs:0,flights:vec![QueueBehindFlight{mesh_output:false,render_pair:0,
+            engine:QueueBehindEngine{ordinal:0,draw:16,ta_target:0x1000,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],compute_retired_ns:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,handoff_avoid_pairs:0,flights:vec![QueueBehindFlight{mesh_output:false,render_pair:0,
                 job:r_live,group:vec![],first:0,count:16,computes:0,renders:4,compute_pipe:0,rt_compute:false,compute_uma_mask:0,published_ns:0,target:0,cstamp:[0;16],
                 r_ta_stamp:r_ta,r_fs_stamp:r_ta,fs_target:0x1000,
                 initbm:false,has_timestamps:false,doomed:false,recovery_suspect:false,
@@ -1723,7 +1848,7 @@ mod queue_behind_scope {
         let c_ts_wait=mk(5,vm1.clone(),false,Ok(()),true,[Some(1),None]);
         let mut p=QueueBehindHost{
             graph:QueueBehindGraph::new(),
-            engine:QueueBehindEngine{ordinal:1,draw:1,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,handoff_avoid_pairs:0,flights:vec![QueueBehindFlight{mesh_output:false,render_pair:0,
+            engine:QueueBehindEngine{ordinal:1,draw:1,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],compute_retired_ns:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,handoff_avoid_pairs:0,flights:vec![QueueBehindFlight{mesh_output:false,render_pair:0,
                 job:r_live,group:vec![],first:0,count:1,computes:0,renders:1,compute_pipe:0,rt_compute:false,compute_uma_mask:0,published_ns:0,target:0,cstamp:[0;16],
                 r_ta_stamp:[0;16],r_fs_stamp:{let mut a=[0;16];a[0]=0x100;a},fs_target:0x100,
                 initbm:false,has_timestamps:true,doomed:false,recovery_suspect:false,
@@ -2012,7 +2137,7 @@ mod queue_behind_scope {
         let q3=Queue::new(0,2);
         let mut host=QueueBehindHost{
             graph:QueueBehindGraph::new(),
-            engine:QueueBehindEngine{ordinal:0,draw:0,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,handoff_avoid_pairs:0,flights:vec![]},
+            engine:QueueBehindEngine{ordinal:0,draw:0,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],compute_retired_ns:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,handoff_avoid_pairs:0,flights:vec![]},
             slots:QueueBehindSlots{compute_exhausted:false,render_exhausted:false,compute_available:true,pass_available:true,quarantined_uma_mask:0},
             pools:QueueBehindPools{exhausted:false,can_pipeline:true,block_pipeline_vm:None},
         };
@@ -2161,7 +2286,7 @@ mod queue_behind_scope {
         let c4=mk(4,4,Some(2));
         let mut host=QueueBehindHost{
             graph:QueueBehindGraph::new(),
-            engine:QueueBehindEngine{ordinal:2,draw:0,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,handoff_avoid_pairs:0,flights:vec![
+            engine:QueueBehindEngine{ordinal:2,draw:0,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],compute_retired_ns:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,handoff_avoid_pairs:0,flights:vec![
                 QueueBehindFlight{mesh_output:false,render_pair:0,
                     job:c1,group:vec![],first:0,count:1,computes:1,renders:0,compute_pipe:0,rt_compute:false,compute_uma_mask:0,published_ns:0,target:0x100,
                     cstamp:{let mut a=[0;16];a[0]=0x100;a},r_ta_stamp:[0;16],r_fs_stamp:[0;16],fs_target:0,
@@ -2244,7 +2369,7 @@ mod queue_behind_scope {
         });
         let host=QueueBehindHost{
             graph:QueueBehindGraph::new(),
-            engine:QueueBehindEngine{ordinal:1,draw:1,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,handoff_avoid_pairs:0,flights:vec![
+            engine:QueueBehindEngine{ordinal:1,draw:1,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],compute_retired_ns:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,handoff_avoid_pairs:0,flights:vec![
                 QueueBehindFlight{mesh_output:false,render_pair:0,
                     job:c1,group:vec![],first:0,count:1,computes:1,renders:0,compute_pipe:0,rt_compute:false,compute_uma_mask:0,published_ns:0,target:0x100,
                     cstamp:{let mut a=[0;16];a[0]=0x100;a},r_ta_stamp:[0;16],r_fs_stamp:[0;16],fs_target:0,
@@ -3415,8 +3540,10 @@ harness = harness.replace(
     item('pub(crate) fn recovery_prepare_suspects(')
     .replace('super::recovery::', 'recovery::'),
 )
+harness = harness.replace('__AGE_TURNS__', re.search(r'^const AGE_TURNS: u64 = \d+;$', source, re.M).group(0))
 for token, declaration in {
     '__PUBLICATION_ERROR__': 'enum PublicationError {',
+    '__RANK__': 'fn rank(&self',
     '__PICK__': 'fn pick(&self)',
     '__UNPEND__': 'fn unpend(&mut self',
     '__FLUSH_DOORBELLS__': 'fn flush_doorbells(',
@@ -3424,6 +3551,9 @@ for token, declaration in {
     '__PUBLISH__': 'pub(crate) fn publish(&mut self',
     '__PUBLISH_CHECKED__': 'pub(crate) fn publish_checked(&mut self',
     '__NOTE_GPU_IDLE_IF_ANY__': 'fn note_gpu_idle_if_any(',
+    '__RENDER_COMPUTE_CONFLICT__': 'fn render_compute_conflict(',
+    '__SENDS_LONG_COMPUTE__': 'pub(crate) fn sends_long_compute(',
+    '__LONG_COMPUTE_INFLIGHT__': 'fn long_compute_inflight_ns(',
     '__NEEDS_ENGINE_DRAIN__': 'fn needs_engine_drain(',
     '__RENDER_CAN_PIPELINE__': 'fn render_can_pipeline(',
     '__HOLD_CAUSE__': 'enum HoldCause {',

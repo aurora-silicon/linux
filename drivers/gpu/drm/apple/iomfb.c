@@ -27,6 +27,7 @@
 #include <linux/sched.h>
 #include <linux/soc/apple/dp-tunnel.h>
 #include <linux/soc/apple/rtkit.h>
+#include <linux/string_choices.h>
 #include <linux/unaligned.h>
 #include <linux/vmalloc.h>
 
@@ -6557,8 +6558,9 @@ static void dcp_hdmi_sdr_before_pq(struct apple_dcp *dcp,
 	dcp->pq_requested = true;
 }
 
-int dcp_crtc_atomic_modeset(struct drm_crtc *crtc,
-			    struct drm_atomic_commit *commit)
+/* @again: set the mode of a CRTC whose commit needs no mode set. */
+static int dcp_crtc_modeset(struct drm_crtc *crtc,
+			    struct drm_atomic_commit *commit, bool again)
 {
 	struct apple_crtc *apple_crtc = to_apple_crtc(crtc);
 	struct apple_dcp *dcp = platform_get_drvdata(apple_crtc->dcp);
@@ -6620,7 +6622,7 @@ int dcp_crtc_atomic_modeset(struct drm_crtc *crtc,
 		return 0;
 
 	mode_lost = !READ_ONCE(dcp->mode_state.valid);
-	modeset = drm_atomic_crtc_needs_modeset(crtc_state) || mode_lost;
+	modeset = drm_atomic_crtc_needs_modeset(crtc_state) || mode_lost || again;
 
 	if (!modeset)
 		return 0;
@@ -6703,6 +6705,12 @@ int dcp_crtc_atomic_modeset(struct drm_crtc *crtc,
 	dcp_handle_hotplug_actions(dcp, action);
 
 	return ret;
+}
+
+int dcp_crtc_atomic_modeset(struct drm_crtc *crtc,
+			    struct drm_atomic_commit *commit)
+{
+	return dcp_crtc_modeset(crtc, commit, false);
 }
 
 bool dcp_crtc_needs_route_start(struct apple_dcp *dcp)
@@ -6868,6 +6876,53 @@ static void dcp_desktop_ext_repower(struct apple_dcp *dcp, struct drm_crtc *crtc
 	dev_dbg(dcp->dev, "re-powering the external pipe of an active CRTC\n");
 	dcp_poweron(to_apple_crtc(crtc)->dcp);
 	dcp_crtc_atomic_modeset(crtc, commit);
+}
+
+/*
+ * Does the commit from @old to @new change adaptive sync alone, on an output
+ * that takes it only with a mode set (dcp_vrr_reselects())?  A commit that is
+ * a mode set anyway applies it there.
+ */
+VISIBLE_IF_KUNIT bool dcp_vrr_reselect_due(struct apple_dcp *dcp,
+					   const struct drm_crtc_state *old,
+					   const struct drm_crtc_state *new)
+{
+	return dcp_vrr_reselects(dcp) && old && new && new->active &&
+	       old->vrr_enabled != new->vrr_enabled &&
+	       !drm_atomic_crtc_needs_modeset(new) &&
+	       READ_ONCE(dcp->mode_state.valid) && dcp->connector &&
+	       READ_ONCE(dcp->connector->connected);
+}
+
+/*
+ * Compositors turn VRR_ENABLED on and off in page flips that do not allow a
+ * mode set, as when a game goes fullscreen.  Set the mode the display already
+ * runs once more, with the new adaptive sync, ahead of the flip's frame.  The
+ * link is down for about 300 ms.
+ */
+static void dcp_vrr_reselect(struct apple_dcp *dcp, struct drm_crtc *crtc,
+			     struct drm_atomic_commit *commit)
+{
+	struct drm_crtc_state *new = drm_atomic_get_new_crtc_state(commit, crtc);
+	int ret;
+
+	if (!dcp_vrr_reselect_due(dcp, drm_atomic_get_old_crtc_state(commit, crtc), new))
+		return;
+
+	/* A timing without adaptive sync has none to change. */
+	struct dcp_display_mode *mode __free(kfree) = kmalloc_obj(*mode);
+
+	if (!mode || !lookup_mode(dcp, dcp_crtc_phys_mode(new), mode) || !mode->vrr)
+		return;
+
+	ret = dcp_crtc_modeset(crtc, commit, true);
+	if (ret) {
+		dev_warn(dcp->dev, "adaptive sync %s: mode not set again: %d\n",
+			 str_on_off(new->vrr_enabled), ret);
+		/* The output has no mode now: the hotplug worker sets it again. */
+		dcp_mode_invalidate(&dcp->mode_state);
+		dcp_queue_hotplug(dcp->connector);
+	}
 }
 
 static void iomfb_scanout_release_h17p(struct iomfb_scanout_h17p *scanout)
@@ -7252,17 +7307,26 @@ iomfb_retire_present_locked_h17p(struct apple_dcp *dcp,
 	return IOMFB_RETIRE_DONE;
 }
 
-bool iomfb_retire_dropped_present_h17p(struct apple_dcp *dcp)
+/*
+ * Called by the swap watchdog: retire the present.  *@attachment receives the
+ * Type-C attachment the present was begun for (iomfb_present_begun_h17p()),
+ * or the current unplug count on firmware without the queue.
+ */
+bool iomfb_retire_dropped_present_h17p(struct apple_dcp *dcp, u64 *attachment)
 {
 	enum iomfb_retire_result res;
 	u32 swap_id = 0;
 
+	*attachment = READ_ONCE(dcp->typec_unplugs);
 	if (!iomfb_uses_queue(dcp))
 		return true;
 
-	scoped_guard(mutex, &dcp->iomfb.lock)
+	scoped_guard(mutex, &dcp->iomfb.lock) {
+		/* The display it was started for (iomfb_present_begun_h17p()). */
+		*attachment = dcp->present_state_h17p.attachment;
 		res = iomfb_retire_present_locked_h17p(dcp, true, false, false,
 						       &swap_id);
+	}
 	if (res == IOMFB_RETIRE_DONE)
 		dcp_peer_record_retired_v27(dcp, swap_id);
 	return res != IOMFB_RETIRE_NONE;
@@ -7293,6 +7357,55 @@ bool iomfb_retire_stalled_present_h17p(struct apple_dcp *dcp)
 		dcp_drm_crtc_vblank(dcp->crtc);
 	}
 	return res != IOMFB_RETIRE_NONE;
+}
+
+/*
+ * A present begins (the firmware's answer to its swap start): it is for the
+ * display attached when the host started it (@attachment, the detaches
+ * before it as typec_unplugs counted them, carried by its SwapStart). Its
+ * watchdog compares that with the count when it retires the present
+ * (dcp_swap_watchdog()): a present started before a detach, whenever the
+ * firmware answers its start or accepts it, belongs to the display that
+ * went, not to one attached since. Outputs without Type-C detaches keep
+ * their first count. In the IOMFB receive thread, as the present's state.
+ */
+void iomfb_present_begun_h17p(struct apple_dcp *dcp, u64 attachment)
+{
+	dcp->present_state_h17p.attachment = attachment;
+}
+
+/*
+ * The display a present was taken for went: its Type-C attachment ended
+ * (dcp_dptx_disconnect_oob()), or its CRTC is turned off after that
+ * (@poweroff, dcp_poweroff()). On firmware with the IOMFB queue a present
+ * the firmware accepted and has not completed may never complete now, and
+ * the queue waits behind it: its swap watchdog is kept to retire it
+ * (dcp_swap_watchdog_keep()). Under the queue's lock, as the firmware's
+ * acceptance (which arms the watchdog) and completion are, so a present
+ * accepted meanwhile is either seen here or armed after. A power-off with
+ * no such present stops the watchdog, as before. Whether a present is the
+ * lost display's is decided by the attachment it was begun for
+ * (iomfb_present_begun_h17p()), not by whether it was accepted by now: one
+ * accepted after this is retired without a retrain too. Returns whether
+ * one was in flight.
+ */
+bool iomfb_present_lost(struct apple_dcp *dcp, bool poweroff)
+{
+	struct dcp_present_state_h17p *state = &dcp->present_state_h17p;
+
+	if (!iomfb_uses_queue(dcp)) {
+		if (poweroff)
+			cancel_delayed_work(&dcp->swap_watchdog_wq);
+		return false;
+	}
+	guard(mutex)(&dcp->iomfb.lock);
+	if (state->pending && state->accepted) {
+		dcp_swap_watchdog_keep(dcp);
+		return true;
+	}
+	if (poweroff)
+		cancel_delayed_work(&dcp->swap_watchdog_wq);
+	return false;
 }
 
 /* Release a present's scanout unless it is displayed or was dropped. */
@@ -7789,6 +7902,9 @@ void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 	}
 
 	route_ready = dcp_crtc_route_ready(crtc, commit, true);
+	if (route_ready &&
+	    !(to_apple_atomic_state(commit)->failed_routes & drm_crtc_mask(crtc)))
+		dcp_vrr_reselect(dcp, crtc, commit);
 	if (READ_ONCE(dcp->mode_state.valid) && dcp->connector &&
 	    READ_ONCE(dcp->connector->connected) &&
 	    !(to_apple_atomic_state(commit)->failed_routes & drm_crtc_mask(crtc))) {

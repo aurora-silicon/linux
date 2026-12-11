@@ -7,6 +7,7 @@
 
 #include "ane_h16_hwx.h"
 #include "ane_h16_tasks.h"
+#include "ane_mem.h"
 
 #define HWX_COMMANDS_MAX 64
 #define HWX_SYMBOLS_MAX 4096
@@ -1016,7 +1017,9 @@ int ane_h16_hwx_snapshot_from_user(const void __user *bytes, u64 size,
 		return -EINVAL;
 	if (snapshot->bytes)
 		return -EBUSY;
-	copy.bytes = kvmalloc(size, GFP_USER | __GFP_ACCOUNT | __GFP_NOWARN);
+	if (!ane_mem_has_headroom(size))
+		return -ENOMEM;
+	copy.bytes = kvmalloc(size, GFP_USER | __GFP_ACCOUNT | __GFP_RETRY_MAYFAIL | __GFP_NOWARN);
 	if (!copy.bytes)
 		return -ENOMEM;
 	if (copy_from_user(copy.bytes, bytes, size)) {

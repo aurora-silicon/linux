@@ -445,8 +445,9 @@ impl Backend {
             }
             Ok(published != 0)
         })();
+        // Backing that goes back to its owner, or client views alone, free nothing for others.
         let freed = !deferred.render.is_empty()
-            || !deferred.vacated.is_empty()
+            || deferred.vacated.iter().any(|vacated| vacated.frees_backing())
             || !deferred.bindings.is_empty();
         deferred.finish();
         if freed {

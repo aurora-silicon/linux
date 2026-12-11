@@ -79,5 +79,12 @@
 			apple,output-size = <960 1280>;
 			apple,crop = <512 96 2016 2688>;
 		};
+		/* 3040x2880 (full sensor) */
+		preset9 {
+			apple,config-index = <6>;
+			apple,input-size = <3040 5760>;
+			apple,output-size = <3040 2880>;
+			apple,crop = <0 0 3040 2880>;
+		};
 	};
 };

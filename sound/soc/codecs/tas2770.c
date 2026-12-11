@@ -789,11 +789,14 @@ static void tas2770_codec_remove(struct snd_soc_component *component)
 static DECLARE_TLV_DB_SCALE(tas2770_digital_tlv, 1100, 50, 0);
 static DECLARE_TLV_DB_SCALE(tas2770_playback_volume, -10050, 50, 0);
 
+enum { TAS2770_AMP_GAIN_CONTROL = 1 };
+
 static const struct snd_kcontrol_new tas2770_snd_controls[] = {
 	SOC_SINGLE_TLV("Speaker Playback Volume", TAS2770_PLAY_CFG_REG2,
 		       0, TAS2770_PLAY_CFG_REG2_VMAX, 1, tas2770_playback_volume),
-	SOC_SINGLE_TLV("Amp Gain Volume", TAS2770_PLAY_CFG_REG0, 0, 0x14, 0,
-		       tas2770_digital_tlv),
+	[TAS2770_AMP_GAIN_CONTROL] = SOC_SINGLE_TLV("Amp Gain Volume", TAS2770_PLAY_CFG_REG0,
+						 0, TAS2770_AMP_GAIN_MAX, 0,
+						 tas2770_digital_tlv),
 };
 
 static const struct snd_soc_component_driver soc_component_driver_tas2770 = {
@@ -813,9 +816,28 @@ static const struct snd_soc_component_driver soc_component_driver_tas2770 = {
 
 static int tas2770_register_codec(struct tas2770_priv *tas2770)
 {
-	return devm_snd_soc_register_component(tas2770->dev,
-		&soc_component_driver_tas2770,
-		tas2770_dai_driver, ARRAY_SIZE(tas2770_dai_driver));
+	struct {
+		struct snd_soc_component_driver driver;
+		struct snd_kcontrol_new controls[ARRAY_SIZE(tas2770_snd_controls)];
+		struct soc_mixer_control amp_gain;
+	} *instance;
+	struct snd_kcontrol_new *gain;
+
+	instance = devm_kmalloc(tas2770->dev, sizeof(*instance), GFP_KERNEL);
+	if (!instance)
+		return -ENOMEM;
+
+	instance->driver = soc_component_driver_tas2770;
+	memcpy(instance->controls, tas2770_snd_controls, sizeof(instance->controls));
+	gain = &instance->controls[TAS2770_AMP_GAIN_CONTROL];
+
+	/* ASoC writes platform_max through private_value when limiting gain. */
+	instance->amp_gain = *(const struct soc_mixer_control *)gain->private_value;
+	gain->private_value = (unsigned long)&instance->amp_gain;
+	instance->driver.controls = instance->controls;
+
+	return devm_snd_soc_register_component(tas2770->dev, &instance->driver,
+					       tas2770_dai_driver, ARRAY_SIZE(tas2770_dai_driver));
 }
 
 static const struct reg_default tas2770_reg_defaults[] = {

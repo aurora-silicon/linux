@@ -32,10 +32,18 @@
 	chassis-type = "laptop";
 
 	aliases {
+		dcp = &dcp;
+		disp0 = &display;
 		serial0 = &dockchannel;
 		/* kboot fills the N1's factory addresses from /chosen through these */
 		wifi0 = &n1_alpha;
 		bluetooth0 = &n1_beta;
+	};
+
+	display: display-subsystem {
+		compatible = "apple,display-subsystem";
+		iommus = <&disp0_dart 0>;
+		status = "disabled"; /* The loader enables it with the DCP. */
 	};
 
 	chosen {
@@ -335,6 +343,16 @@
 	};
 };
 
+/*
+ * J714c ADT pcIO outputs, in GPIO order: the SD power line (unused here),
+ * the DP-to-HDMI converter's power, and HDMI power. Keep the SD line at
+ * index 0 as on J714s; no SD reader is enabled here.
+ */
+&smc_pcio {
+	apple,output-commands = /bits/ 64 <0x0019000000000000 0x001a000000000000
+					   0x000f000000800000>;
+};
+
 #include "t6050-peripherals.dtsi"
 
 /* Touch ID: the SEP and the Mesa sensor, with this Mac's own calibration and root key */
@@ -342,12 +360,22 @@
 #include "t6050-touchid.dtsi"
 #include "t6050-media.dtsi"
 
+/* ADT dart-dcp and dart-disp0: 1 TiB vm-base, 3 TiB vm-size. */
+&dcp_dart {
+	apple,dma-range = <0x100 0x0 0x300 0x0>;
+};
+
+&disp0_dart {
+	apple,dma-range = <0x100 0x0 0x300 0x0>;
+};
+
 &dcp {
 	/* Physical dimensions from the 14.2-inch J714s panel. */
 	panel: panel {
 		compatible = "apple,panel-j714", "apple,panel-mini-led", "apple,panel";
 		width-mm = <302>;
 		height-mm = <196>;
+		adj-height-mm = <189>;
 	};
 };
 
@@ -556,9 +584,9 @@
 #include "t6050-atc1-dp-tunnel.dtsi"
 #include "t6050-atc0-enable.dtsi"
 
-/* The LSTX pins of the three routers: 77 (acio0), 79 (acio1) and 81 (acio2) */
+/* HDMI HPD on pin 14, and router LSTX on 77 (acio0), 79 (acio1), 81 (acio2). */
 &pinctrl_aop {
-	gpio-reserved-ranges = <0 77>, <78 1>, <80 1>, <82 3>;
+	gpio-reserved-ranges = <0 14>, <15 62>, <78 1>, <80 1>, <82 3>;
 };
 
 /* macOS offers High Power mode on this machine */
@@ -584,3 +612,22 @@
 };
 
 #include "macbook-pro-14-lcd-camera-cutout.dtsi"
+
+/*
+ * The J714c ADT routes dcpext0 (crossbar source 0) to the HDMI converter
+ * through atc3-dpphy. Its dp2hdmi-gpio0 supplies HPD (AOP GPIO 14) and
+ * the converter power enables (SMC pcIO lines 2 and 1).
+ */
+#define T6050_HDMI_PWREN_LINE		2
+#define T6050_DP2HDMI_PWREN_LINE		1
+#include "t6050-atc3-hdmi.dtsi"
+
+/* With no Type-C routes on this engine, aura hands off the fixed output. */
+&dcpext0 {
+	/delete-property/ apple,typec-dptx-phys;
+	/delete-property/ apple,typec-mux-indices;
+	/delete-node/ typec-routes;
+};
+
+/* This endpoint only connected to the removed dcpext0 route. */
+/delete-node/ &hpm2_dp;
