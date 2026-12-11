@@ -610,7 +610,7 @@ pub(crate) mod t6030 {
 /// prints the digest from the same file.
 pub(crate) mod t6031 {
     use super::super::fw::initdata;
-    use super::{Config, FirmwareBuild, FwLayout, HwId};
+    use super::{Config, FirmwareBuild, FwLayout, HwId, UPPER};
 
     pub(crate) const CONFIG: Config = Config {
         chip_id: 0x6031,
@@ -679,6 +679,9 @@ pub(crate) mod t6031 {
     /// 26B123 G15C: G15S's segments, start and host block with its own InitData.
     pub(crate) const LAYOUT: FwLayout = FwLayout {
         name: "26B123 G15C",
+        segment_vas: &[UPPER, UPPER + 0x60000, UPPER + 0x18c000],
+        text_size: 0x60000,
+        data_size: 0x134000,
         abi: super::FwAbi::V26B123G15C,
         initdata: &initdata::G15C_26B123,
         // `powered` is G15S's: this image records the power state at the same place of the
