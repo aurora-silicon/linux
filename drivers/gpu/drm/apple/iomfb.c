@@ -8657,7 +8657,8 @@ static bool iomfb_commit_starts_direct(struct drm_atomic_commit *state)
 }
 
 /*
- * Count what @commit shows on @crtc in the budget of its slots
+ * Count what @commit shows on @crtc, a cursor's shadow in place of the image
+ * it copies (apple_plane_reserve_fb()), in the budget of its slots
  * (iomfb_slot_fits_h17p()) before the commit is swapped in
  * (apple_atomic_commit()), until its present starts. A commit that would show
  * a framebuffer a slot has no room for is refused with -EBUSY, before its
@@ -8685,9 +8686,8 @@ int dcp_reserve_scanout(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 	resv->dcp = dcp;
 	for_each_new_plane_in_state(commit, plane, state, i) {
 		slot = to_apple_plane(plane)->iomfb_surf;
-		if (state->crtc == crtc && state->visible && state->fb &&
-		    slot < SWAP_SURFACES)
-			resv->fb[slot] = state->fb;
+		if (state->crtc == crtc && state->visible && slot < SWAP_SURFACES)
+			resv->fb[slot] = apple_plane_reserve_fb(state);
 	}
 	scoped_guard(mutex, &dcp->iomfb.lock) {
 		peers = iomfb_peers_h17p(dcp);

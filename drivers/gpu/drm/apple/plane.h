@@ -74,6 +74,7 @@ struct apple_plane_state {
 #define to_apple_plane_state(x) container_of(x, struct apple_plane_state, base)
 
 struct drm_framebuffer *apple_plane_scanout_fb(struct drm_plane_state *state);
+struct drm_framebuffer *apple_plane_reserve_fb(struct drm_plane_state *state);
 void apple_cursor_queue_job(struct drm_plane *plane,
 			    struct drm_plane_state *new_state);
 void apple_cursor_commit_tail(struct drm_plane *plane,

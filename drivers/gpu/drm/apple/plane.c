@@ -1244,6 +1244,20 @@ struct drm_framebuffer *apple_plane_scanout_fb(struct drm_plane_state *state)
 	return as->shadow_live ? as->shadow : NULL;
 }
 
+/*
+ * What DCP may read for @state once its commit runs, for the slots' budget
+ * (dcp_reserve_scanout()): a cursor's shadow, ready or not, in place of the
+ * client's image it copies.
+ */
+struct drm_framebuffer *apple_plane_reserve_fb(struct drm_plane_state *state)
+{
+	struct apple_plane_state *as = to_apple_plane_state(state);
+
+	if (!to_apple_plane(state->plane)->cursor || as->direct)
+		return state->fb;
+	return as->shadow;
+}
+
 static void apple_plane_drop_shadow(struct apple_plane_state *state)
 {
 	if (state->shadow)
