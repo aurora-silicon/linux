@@ -45,6 +45,7 @@
 #include <uapi/linux/input-event-codes.h>
 #include <uapi/linux/sched/types.h>
 
+#include "../codecs/tas2764.h"
 #include "../codecs/tas2770.h"
 
 #define DRIVER_NAME "snd-soc-macaudio"
@@ -2905,8 +2906,6 @@ static bool macaudio_speakers_allowed(const struct macaudio_platform_cfg *cfg)
 #define MACAUDIO_AMP_ROW_LEN	4
 #define MACAUDIO_AMP_ROW_LEVEL	1
 #define SN012776_LEVEL_MASK	0x1f
-/* The highest level the amp's "Amp Gain Volume" takes */
-#define SN012776_LEVEL_MAX	0x14
 
 static int macaudio_amp_level_byte(struct device_node *amp)
 {
@@ -2927,7 +2926,7 @@ static int macaudio_sn012776_level(struct device_node *amp)
 		return level;
 
 	level &= SN012776_LEVEL_MASK;
-	return level <= SN012776_LEVEL_MAX ? level : -ERANGE;
+	return level <= TAS2764_AMP_GAIN_MAX ? level : -ERANGE;
 }
 
 static int macaudio_tas5770_level(struct device_node *amp)
