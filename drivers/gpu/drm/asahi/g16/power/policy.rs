@@ -199,6 +199,12 @@ impl ClpcHold {
     pub(crate) fn holding(&self) -> bool {
         self.reported == Some(true) && self.idle_since.is_some()
     }
+
+    /// With no CLPC consumer there is no vote to withdraw. Keep the short
+    /// poll if the cooling device still needs to see the engine go idle.
+    pub(crate) fn needs_drain_poll(&self, has_clpc: bool, load_active: bool) -> bool {
+        self.holding() && (has_clpc || load_active)
+    }
 }
 
 /// Maximum inter-flight idle gap bridged for active-burst GPU demand.
@@ -619,6 +625,24 @@ impl ZoneBackstop {
         self.hard || self.level > 0
     }
 
+    /// Process the latest cached poll, including any hard clamp that was
+    /// overwritten while the GPU was idle. Only the latest poll can count
+    /// towards the new confirmation sequence.
+    pub(crate) fn sample_cached(
+        &mut self,
+        now: u64,
+        seq: u64,
+        mc: i64,
+        limits: Option<ZoneLimits>,
+        error: bool,
+        reconfirm: bool,
+    ) -> u32 {
+        if reconfirm {
+            *self = Self::new();
+        }
+        self.sample(now, seq, mc, limits, error)
+    }
+
     /// Incorporates one sampled temperature (millidegrees Celsius), poller sequence `seq`,
     /// machine-supplied `limits`, or sensor `error` at `now`.
     pub(crate) fn sample(
@@ -997,6 +1021,27 @@ mod tests {
         g.idle(T + RAMP_WINDOW_NS + 1);
         assert_eq!(g.govern(T + RAMP_WINDOW_NS + 2, PSTATE_MAX, false), cap);
         assert_eq!(g.demand, cap);
+    }
+
+    #[test]
+    fn drain_poll_requires_a_vote_or_an_active_cooling_load() {
+        let mut hold = ClpcHold::new();
+        for has_clpc in [false, true] {
+            for load_active in [false, true] {
+                assert!(!hold.needs_drain_poll(has_clpc, load_active));
+                assert_eq!(hold.report(true, T), Some(true));
+                assert!(!hold.needs_drain_poll(has_clpc, load_active));
+                assert_eq!(hold.report(false, T + 1), None);
+                assert_eq!(
+                    hold.needs_drain_poll(has_clpc, load_active),
+                    has_clpc || load_active
+                );
+                // An idle power service before expiry clears the cooling load.
+                assert_eq!(hold.needs_drain_poll(has_clpc, false), has_clpc);
+                assert!(hold.expire(T + 1 + CLPC_IDLE_HOLD_NS));
+                assert!(!hold.needs_drain_poll(has_clpc, false));
+            }
+        }
     }
 
     #[test]
@@ -1500,6 +1545,53 @@ mod tests {
         );
         assert_eq!(z.level(), 0);
         assert!(!z.is_unsettled());
+    }
+
+    #[test]
+    fn a_cool_poll_after_an_unseen_fault_restarts_confirmation() {
+        // J516C die trips and nine-row GPU table, including the off row.
+        let limits = Some(ZoneLimits {
+            release_mc: 100_000,
+            hot_mc: 100_000,
+            critical_mc: 110_000,
+        });
+        let mut z = ZoneBackstop::new();
+        let top = top_of(9);
+        let poll = 250_000_000;
+        let cool = 56_819;
+        let mut seq = 0;
+        for _ in 0..ZONE_CONFIRM_READS + COOLING_MAX {
+            seq += 1;
+            z.sample_cached(seq * poll, seq, cool, limits, false, false);
+        }
+        assert_eq!(cooling_ceiling(top, z.level()), 8);
+        seq += 1;
+        z.sample_cached(seq * poll, seq, 100_820, limits, false, false);
+        assert_eq!(cooling_ceiling(top, z.level()), 7);
+        seq += 1;
+        z.sample_cached(seq * poll, seq, cool, limits, false, false);
+        assert_eq!(cooling_ceiling(top, z.level()), 8);
+
+        // The fault and several good polls occurred between GPU reads.
+        seq += 5;
+        z.sample_cached(seq * poll, seq, cool, limits, false, true);
+        assert_eq!(cooling_ceiling(top, z.level()), 1);
+        assert_eq!(z.good_reads, 1);
+        let repeated = seq * poll + ZONE_CONFIRM_NS;
+        z.sample_cached(repeated, seq, cool, limits, false, false);
+        assert_eq!(z.good_reads, 1);
+        for _ in 1..ZONE_CONFIRM_READS {
+            assert!(z.hard);
+            seq += 1;
+            z.sample_cached(seq * poll, seq, cool, limits, false, false);
+        }
+        assert!(!z.hard);
+        assert_eq!(z.level(), COOLING_MAX);
+        for step in 1..=COOLING_MAX {
+            seq += 1;
+            z.sample_cached(seq * poll, seq, cool, limits, false, false);
+            assert_eq!(z.level(), COOLING_MAX - step);
+        }
     }
 
     #[test]

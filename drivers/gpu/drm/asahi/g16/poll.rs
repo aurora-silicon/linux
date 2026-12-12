@@ -130,13 +130,12 @@ fn stats_show(shared: &Arc<Shared>, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 }
 
 impl Shared {
-    /// Schedules a delayed poll while idle so DVFS utilization decays to S1 and a held CLPC
-    /// memory/fabric floor expires cleanly after all flights drain.
+    /// Finish reporting the drain, then let utilization and cooling decay on their own cadences.
     fn arm_idle_power_poll(self: &Arc<Self>, firmware: &Firmware) {
         if firmware.recovery.failed().is_some() {
             return;
         }
-        let delay_ns = if firmware.power.clpc_holding() {
+        let delay_ns = if firmware.power.needs_drain_poll() {
             super::power::policy::CLPC_IDLE_HOLD_NS
         } else if firmware.power.utilization.decaying() {
             super::power::policy::WINDOW_NS

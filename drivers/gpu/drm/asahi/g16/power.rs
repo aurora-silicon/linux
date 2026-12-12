@@ -78,6 +78,7 @@ extern "C" {
         hot_mc: *mut core::ffi::c_long,
         critical_mc: *mut core::ffi::c_long,
         limits_valid: *mut bool,
+        zone_reconfirm: *mut bool,
     ) -> i32;
 }
 
@@ -87,6 +88,8 @@ extern "C" {
 struct Cooling {
     inner: NonNull<c_void>,
     is_pmp: bool,
+    /// An active load needs a final idle update even without a CLPC provider.
+    load_active: bool,
     _dev: ARef<device::Device>,
 }
 
@@ -109,6 +112,7 @@ impl Cooling {
         Ok(Self {
             inner,
             is_pmp,
+            load_active: false,
             _dev: dev.into(),
         })
     }
@@ -125,12 +129,14 @@ impl Cooling {
         })
     }
 
-    fn update_load(&self, pstate: u32, util_pct: u32, active: bool) {
+    fn update_load(&mut self, pstate: u32, util_pct: u32, active: bool) {
+        self.load_active = active;
         // SAFETY: `self.inner` is live and the helper only writes atomics.
         unsafe { asahi_g16_cooling_update_load(self.inner.as_ptr(), pstate, util_pct, active) };
     }
 
-    fn clear_load(&self) {
+    fn clear_load(&mut self) {
+        self.load_active = false;
         // SAFETY: `self.inner` is live and the helper only writes atomics.
         unsafe { asahi_g16_cooling_clear_load(self.inner.as_ptr()) };
     }
@@ -158,6 +164,7 @@ impl Cooling {
                 &mut hot_mc,
                 &mut critical_mc,
                 &mut limits_valid,
+                &mut power.zone_reconfirm,
             )
         };
         power.temperature_mc = mc as i64;
@@ -186,6 +193,7 @@ struct Sample {
     budget: u32,
     backstop: u32,
     zone_seq: u64,
+    zone_reconfirm: bool,
     zone_limits: Option<policy::ZoneLimits>,
 }
 
@@ -336,6 +344,7 @@ impl Power {
                 budget: pmp_initial,
                 backstop: COOLING_MAX,
                 zone_seq: 0,
+                zone_reconfirm: false,
                 zone_limits: None,
             },
             last_sample_ns: None,
@@ -456,9 +465,10 @@ impl Power {
         unsafe { asahi_g16_cooling_startup_poll_ms(self.cooling.inner.as_ptr()) }
     }
 
-    /// Whether the CLPC floor is held across an idle gap awaiting expiry.
-    pub(crate) fn clpc_holding(&self) -> bool {
-        self.clpc_hold.holding()
+    /// The PMP floor gets its own drain edge immediately in `report_work`.
+    pub(crate) fn needs_drain_poll(&self) -> bool {
+        self.clpc_hold
+            .needs_drain_poll(!self.clpc.0.is_null(), self.cooling.load_active)
     }
 
     fn clpc_ceiling(&self) -> (u32, u32) {
@@ -515,12 +525,13 @@ impl Power {
                 self.sensor_errors += 1;
             }
             if !self.cooling.is_pmp {
-                self.zone_backstop.sample(
+                self.zone_backstop.sample_cached(
                     now,
                     self.sample.zone_seq,
                     self.sample.temperature_mc,
                     self.sample.zone_limits,
                     self.sensor_error.is_some(),
+                    self.sample.zone_reconfirm,
                 );
                 self.zone_backstop.observe(now, self.sample.governor);
                 self.sample.backstop = self.zone_backstop.level();
