@@ -19,6 +19,7 @@ properties:
       - enum:
           - apple,t6041-display-pcon
           - apple,t8122-display-pcon
+          - apple,t8132-display-pcon
           - apple,t6030-display-pcon
           - apple,t6031-display-pcon
       - const: apple,display-pcon
