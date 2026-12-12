@@ -10,6 +10,8 @@
 /dts-v1/;
 
 #include "t6050-ultra.dtsi"
+#define T6050_ATC2_USB4_ROUTER
+#include "t6050-atc2-usb4.dtsi"
 #include "t6050-studio-audio.dtsi"
 
 / {
@@ -535,13 +537,13 @@
  * dart-acio0-3 and apciec0-3 have the J775c's interrupts, and the T6050 boards' router, NHI, DART
  * and tunnel tunables and host DROM body are the same on every board checked. Rear port 1's PHY
  * gets its tables from the boot loader on a normal boot (aura#574). The CIO RX_TOP values are not
- * in hand for this board and are left unset. Rear port 3's router waits for aura's dcpext0
- * display handoff, which enables that port's USB chain; rear port 4's (acio3, hpm3) for its own
- * port check.
+ * in hand for this board and are left unset.
  */
-#include "t6050-j714s-left-usb4.dtsi"
-#include "t6050-atc1-dp-tunnel.dtsi"
-#include "t6050-atc0-enable.dtsi"
+#include "t6050-desktop-usb4.dtsi"
+
+&atc0_typec {
+	label = "USB-C Back-right";
+};
 
 &atc0_phy {
 	/delete-property/ apple,tunable-lane0-rx-top-cio;
@@ -553,9 +555,9 @@
 	/delete-property/ apple,tunable-lane1-rx-top-cio;
 };
 
-/* The LSTX pins of the two routers: 77 (acio0) and 79 (acio1) */
+/* HDMI hotplug on AOP GPIO 14 and LSTX on 77, 79 and 81 for acio0..2. */
 &pinctrl_aop {
-	gpio-reserved-ranges = <0 77>, <78 1>, <80 5>;
+	gpio-reserved-ranges = <0 14>, <15 62>, <78 1>, <80 1>, <82 3>;
 };
 
 /* Stockholm NFC: this ADT lists it at aop-spmi0 follower 9 (t6050-peripherals.dtsi). */
