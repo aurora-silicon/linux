@@ -228,8 +228,15 @@ static int dcp_cec_ensure_open(struct dcp_cec *cec,
 
 	ret = dcp_cec_cmd_open(srv);
 	if (ret) {
-		dev_warn(cec->dcp->dev, "CEC: failed to open EPIC service: %d\n",
-			 ret);
+		/*
+		 * The interface is gone, as across an S2R stop until the
+		 * firmware announces its replacement; that one is opened then.
+		 */
+		if (ret == -ENODEV)
+			dev_dbg(cec->dcp->dev, "CEC: EPIC service is gone\n");
+		else
+			dev_warn(cec->dcp->dev,
+				 "CEC: failed to open EPIC service: %d\n", ret);
 		return ret;
 	}
 
