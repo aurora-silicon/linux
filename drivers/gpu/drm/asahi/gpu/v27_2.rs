@@ -745,16 +745,18 @@ impl RootV27_2 {
     /// the firmware stopped for recovery leaves the queue without writing its stamp.
     pub(crate) fn render_retired(&self, dm: usize, target: u32) -> Result<bool> {
         let queue = &self.render_queues[dm];
-        crate::pgtable::clean_invalidate_poc(queue.positions.as_slice().as_ptr(), 0x60);
+        let positions = &queue.positions;
+        crate::pgtable::clean_invalidate_poc(positions.as_slice().as_ptr(), 0x60);
         crate::pgtable::poc_barrier();
-        Ok(Self::word(&queue.positions, 0)? == target)
+        let retired = Self::word(positions, 0)?;
+        let head = Self::word(positions, 0x40)?;
+        let capacity = Self::word(positions, 0x50)?;
+        g14_v27_2_abi::render_cursor_reached(capacity, head, retired, target).map_err(|_| EIO)
     }
 
     pub(crate) fn render_done(&self, dm: usize, target: u32, stamp: event::EventValue) -> Result<bool> {
-        let queue = &self.render_queues[dm];
-        crate::pgtable::clean_invalidate_poc(queue.positions.as_slice().as_ptr(), 0x60);
-        crate::pgtable::poc_barrier();
-        Ok(Self::word(&queue.positions, 0)? == target && queue.event.current_noncoherent() >= stamp)
+        Ok(self.render_retired(dm, target)?
+            && self.render_queues[dm].event.current_noncoherent() >= stamp)
     }
 
     fn log_queue(
@@ -992,7 +994,7 @@ impl RootV27_2 {
     }
 
     /// Checks that both render submission rings and queues have room before preparing a scene
-    /// (at least 1 TA entry and 2 FS entries for own-barrier + fragment).
+    /// (one TA entry, plus the barrier and run entry on the fragment queue).
     pub(crate) fn check_render(&self) -> Result {
         for (dm, count) in [(TILER, 1), (FRAGMENT, 2)] {
             let queue = &self.render_queues[dm];
@@ -1306,6 +1308,30 @@ impl RootV27_2 {
     /// Whether the machine's DT/ADT supplied the GPU power-controller tuning parameters.
     pub(crate) fn has_pwr_controller(&self) -> bool {
         self.graph.dyncfg.pwr.pwr_controller_from_dt
+    }
+
+    /// The board's top performance state: the root starts every Globals performance ceiling
+    /// there.
+    pub(crate) fn top_pstate(&self) -> u32 {
+        self.graph.dyncfg.pwr.perf_max_pstate
+    }
+
+    /// Sets every Globals performance ceiling (`g14_v27_2_abi::GLOBALS_PERF_CEILINGS`) to
+    /// `state`, in the hundredths of a state the root wrote them in. The firmware's arbiter
+    /// reads them from memory at its next decision.
+    pub(crate) fn set_perf_ceiling(&self, state: u32) -> Result {
+        let value = state.min(self.top_pstate()).checked_mul(100).ok_or(EINVAL)?;
+        let mut words = [0; g14_v27_2_abi::GLOBALS_PERF_CEILINGS.len()];
+        for (word, offset) in words.iter_mut().zip(g14_v27_2_abi::GLOBALS_PERF_CEILINGS) {
+            *word = self.layout.globals_at(offset).ok_or(EINVAL)?;
+            self.globals.shared_index(*word)?;
+        }
+        for at in words {
+            self.globals.shared_index(at)?.store(value, Ordering::Release);
+            crate::pgtable::clean_poc(self.globals.as_slice()[at..].as_ptr(), 4);
+        }
+        crate::pgtable::poc_barrier();
+        Ok(())
     }
 
     /// Whether the firmware has installed its command handlers: it clears the installation
@@ -1878,15 +1904,14 @@ impl RootV27_2 {
             let ceiling = pwr.perf_max_pstate * 100;
             if g13 {
                 for (at, value) in [
-                    (0x24, 3000u32), (0x30, 1), (0x38, 1), (0x40, 120),
-                    (0x60, 0x1_0000), (0x64, 0x1_0000), (0x68, 0x3_0000), (0x78, 1),
+                    (0x30, 1u32), (0x38, 1), (0x40, 120),
+                    (0x60, 0x1_0000), (0x64, 0x1_0000), (0x68, 0x3_0000),
                     (0x84, pwr.max_power_mw), (0x88, ceiling), (0x8c, ceiling), (0x98, ceiling),
                     (0x128, u32::MAX), (0x18c, 0xffff), (0x1b4, 0x800), (0x1b8, 0x1555),
                     (0x1d0, u32::MAX), (0x1e8, u32::MAX), (0x6bc, 0xc0_0007),
                     (0x7ec, 1), (0x7f0, 1), (0x7f4, 100), (0x7f8, 100),
-                    (0x990, 400_000), (0x998, 40), (0x99c, 10), (0x9a0, 250), (0x9a4, 1),
-                    (0x9b8, 2), (0x9bc, 40), (0x9c0, 5), (0x9c8, 40), (0x9cc, 50),
-                    (0x9d0, 1), (0x9d8, 50), (0xe08, 250), (0xe28, 3), (0xe2c, 1),
+                    (0x990, 400_000), (0x9a4, 1), (0x9d0, 1), (0x9d8, 50),
+                    (0xe08, 250), (0xe2c, 1),
                 ] {
                     put32(data, at, value);
                 }
@@ -1908,13 +1933,6 @@ impl RootV27_2 {
                         put_shared2(data, GLOBALS_SHARED2, &a.hws2);
                     });
                 }
-                // The firmware's progress checks and compute watchdog, as M3 and M4 27.2 set them.
-                // A word without a known place in the family's Globals stays zero.
-                for (offset, value) in g14_v27_2_abi::GLOBALS_PROGRESS {
-                    if let Some(offset) = layout.globals_at(offset) {
-                        put32(data, offset, value);
-                    }
-                }
                 // The DPE peak-power configuration the controller holds, mirrored from its
                 // byte 4 on (`Layout::dpe_ppt`).
                 if let Some((_, mirror)) = layout.dpe_ppt {
@@ -1927,6 +1945,14 @@ impl RootV27_2 {
                 if let (Some(at), Some(table)) = (layout.fwutil_tunables, cfg.global_tab) {
                     let tunables = g14_v27_2_abi::fwutil_tunables(table).ok_or(EINVAL)?;
                     data.get_mut(at..at + tunables.len()).ok_or(EINVAL)?.copy_from_slice(&tunables);
+                }
+            }
+            // The firmware's progress checks and compute watchdog, as M3 and M4 27.2 set them.
+            // Shared across G13 and G14 so G13 keeps the same 100-poll TA interval (0x99c).
+            // A word without a known place in the family's Globals stays zero.
+            for (offset, value) in g14_v27_2_abi::GLOBALS_PROGRESS {
+                if let Some(offset) = layout.globals_at(offset) {
+                    put32(data, offset, value);
                 }
             }
             crate::pgtable::clean_poc(data.as_ptr(), data.len());

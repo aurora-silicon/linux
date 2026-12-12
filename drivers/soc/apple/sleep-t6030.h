@@ -5,7 +5,6 @@
 
 #include "sleep-t6030-quiesce.h"
 #include "sleep-t6030-ps.h"
-#include "sleep-t6030-pcie-wake.h"
 
 /*
  * Register block indices matching the reg-names order in apple,t6030-sleep.yaml.
@@ -174,6 +173,9 @@ enum t6030_reg_blk {
 /* GP PCIe PHY park and clock registers */
 #define T6030_GP_PHY_CTRL		0x0
 #define T6030_GP_PHY_CFG		0x4
+#define T6030_GP_PHY_READY		0x8
+#define T6030_GP_PHY_RESET		BIT(7)
+#define T6030_GP_PHY_UP			BIT(9)
 #define T6030_GP_PHYIP_6C		0x6c
 #define T6030_GP_PHYIP_7C		0x7c
 #define T6030_GP_AXI2AF_600		0x600
@@ -636,7 +638,10 @@ static struct t6030_sleep {
 	struct t6030_seq prepare, notice, commit, wake_early, wake;
 
 	void __iomem *gp_phy, *gp_phy_ip, *gp_clkgen, *gp_axi2af;
-	void __iomem *gp_cio3pll, *gp_rc, *gp_phy_common;
+	void __iomem *gp_cio3pll, *gp_rc, *gp_phy_common, *gp_phy_block;
+	/* The loader's copies of the ADT's /arm-io/apcie tables, for the wake */
+	struct apple_tunable *gp_axi2af_t, *gp_cio3pll_t, *gp_clkgen_t, *gp_phy_t;
+	struct apple_tunable *gp_phy_ip_pll_t, *gp_phy_ip_lanes_t;
 	u32 perst_pin[T6030_GP_PERST_PORTS];
 	bool perst_valid[T6030_GP_PERST_PORTS];
 	int gp_park_ret;
@@ -924,7 +929,6 @@ static void t6030_sleep_clean_ram(void)
 
 static void t6030_sleep_clean(struct apple_sleep *s)
 {
-	const struct apple_sleep_soc *soc = s->soc;
 	unsigned int i, stash_n = mpidr_hash_size();
 	size_t pcpu = __per_cpu_end - __per_cpu_start;
 	u64 hid4 = t6030_dc_unblock();
@@ -935,8 +939,8 @@ static void t6030_sleep_clean(struct apple_sleep *s)
 	t6030_clean_obj(task_stack_page(current), THREAD_SIZE);
 	t6030_clean_obj(current, sizeof(*current));
 	t6030_clean_obj(s, sizeof(*s));
-	t6030_clean_obj(s->ps_commit, soc->ps_all.count * sizeof(*s->ps_commit));
-	t6030_clean_obj(s->ps_aon_commit, soc->ps_aon_all.count * sizeof(*s->ps_aon_commit));
+	t6030_clean_obj(s->ps_commit, s->ps_all.count * sizeof(*s->ps_commit));
+	t6030_clean_obj(s->ps_aon_commit, s->ps_aon_all.count * sizeof(*s->ps_aon_commit));
 	if (s->pins_saved && s->npins)
 		t6030_clean_obj(s->pins_saved, s->npins * sizeof(*s->pins_saved));
 	if (s->pins_skip && s->npins)
@@ -1752,11 +1756,20 @@ static bool t6030_slc_set(bool enable)
 	return ok;
 }
 
+/*
+ * The wake turns back on only an SLC that was on here: apple-mcc, which owns it, has already
+ * written it back and turned it off before a deep sleep, and turns it back on after.
+ */
 static int t6030_slc_off(void)
 {
+	unsigned int p;
+
 	if (!t6030.slc_multicast[0] || !t6030.slc_multicast[1])
 		return -ENODEV;
-	t6030.slc_disabled = true;
+	t6030.slc_disabled = false;
+	for (p = 0; p < T6030_SLC_PLANES; p++)
+		if (readl(t6030_slc_plane(p) + T6030_SLC_PLANE_STATUS))
+			t6030.slc_disabled = true;
 	return t6030_slc_set(false) ? 0 : -ETIMEDOUT;
 }
 
@@ -1845,6 +1858,29 @@ static void t6030_gp_map(struct apple_sleep *s)
 	t6030.gp_cio3pll = t6030_map_node_name(s, host, "cio3pll");
 	t6030.gp_rc = t6030_map_node_name(s, host, "rc");
 	t6030.gp_phy_common = t6030_map_node_name(s, host, "phy-common");
+	t6030.gp_phy_block = t6030_map_node_name(s, host, "phy-block");
+
+	/*
+	 * The PHY, PLL and clock values the wake programs are the ADT's, as on every other
+	 * Apple PCIe block: the loader copies /arm-io/apcie's tables onto the host. Without
+	 * all six, apple_sleep_undescribed() keeps s2idle the default and a deep sleep is
+	 * refused, since the GP ports couldn't train after it.
+	 */
+	t6030.gp_axi2af_t = apple_sleep_apcie_tunable(s, host, "axi2af", "apple,tunable-axi2af");
+	t6030.gp_cio3pll_t = apple_sleep_apcie_tunable(s, host, "cio3pll", "apple,tunable-cio3pll");
+	t6030.gp_clkgen_t = apple_sleep_apcie_tunable(s, host, "clkgen", "apple,tunable-clkgen");
+	t6030.gp_phy_t = apple_sleep_apcie_tunable(s, host, "phy-block", "apple,tunable-phy");
+	t6030.gp_phy_ip_pll_t = apple_sleep_apcie_tunable(s, host, "phy-ip",
+							  "apple,tunable-phy-ip-pll");
+	t6030.gp_phy_ip_lanes_t = apple_sleep_apcie_tunable(s, host, "phy-ip",
+							    "apple,tunable-phy-ip-auspma");
+	if (!t6030.gp_axi2af_t || !t6030.gp_cio3pll_t || !t6030.gp_clkgen_t ||
+	    !t6030.gp_phy_t || !t6030.gp_phy_ip_pll_t || !t6030.gp_phy_ip_lanes_t ||
+	    !t6030.gp_phy_block || !t6030.gp_rc || !t6030.gp_phy_common || !t6030.gp_cio3pll ||
+	    !t6030.gp_phy || !t6030.gp_phy_ip || !t6030.gp_clkgen || !t6030.gp_axi2af) {
+		dev_warn(s->dev, "T6030: no GP PCIe tunables from the loader, deep sleep refused\n");
+		s->gp_pcie_undescribed = true;
+	}
 
 	t6030.qblk[T6030_QBLK_PCIE_PORT0] = t6030_map_node_name(s, host, "port0");
 	t6030.qblk[T6030_QBLK_PCIE_INTR0] = t6030_map_node_name(s, host, "intr2axi0");
@@ -1959,7 +1995,7 @@ static bool t6030_firmware_ok(struct apple_sleep *s)
 {
 	const char *fw = NULL;
 
-	if (!of_property_read_string(of_chosen, "asahi,os-fw-version", &fw) &&
+	if (!aurora_chosen_read_string(of_chosen, "os-fw-version", &fw) &&
 	    !strcmp(fw, "27.2"))
 		return true;
 	dev_info(s->dev, "OS firmware %s is not 27.2: no deep sleep\n", fw ?: "unknown");
@@ -2149,6 +2185,10 @@ static bool t6030_pcie_darts_host_owned(struct apple_sleep *s)
 
 static int t6030_sleep_begin(struct apple_sleep *s)
 {
+	if (s->gp_pcie_undescribed) {
+		dev_err(s->dev, "T6030 sleep: refusing deep sleep without the GP PCIe tunables\n");
+		return -EBUSY;
+	}
 	t6030.pcie_host_owned = t6030_pcie_darts_host_owned(s);
 	if (!t6030.pcie_host_owned)
 		return -EBUSY;
@@ -2766,7 +2806,7 @@ static const struct t6030_wake_write t6030_wake_gpu[] = {
 
 static void t6030_sleep_unstage(struct apple_sleep *s, u32 offset, u32 before)
 {
-	const struct apple_sleep_words *all = &s->soc->ps_all;
+	const struct apple_sleep_words *all = &s->ps_all;
 	int i = sleep_ps_find(all->offset, all->count, offset);
 
 	if (i >= 0)
@@ -2784,15 +2824,15 @@ static void t6030_sleep_wake_seq(struct t6030_seq *seq, const char *name)
 
 static void t6030_sleep_wake_check_ps(struct apple_sleep *s, const char *step)
 {
-	const u32 *all = s->soc->ps_all.offset;
-	const u32 *aon = s->soc->ps_aon_all.offset;
+	const u32 *all = s->ps_all.offset;
+	const u32 *aon = s->ps_aon_all.offset;
 	int i;
 
-	for (i = 0; i < s->soc->ps_all.count; i++)
+	for (i = 0; i < s->ps_all.count; i++)
 		if (s->ps_late[i])
 			dev_err(s->dev, "wake, %s: power word %#x not on: %#x\n",
 				step, all[i], readl(s->ps + all[i]));
-	for (i = 0; i < s->soc->ps_aon_all.count; i++)
+	for (i = 0; i < s->ps_aon_all.count; i++)
 		if (s->ps_aon_late[i])
 			dev_err(s->dev, "wake, %s: always-on word %#x not on: %#x\n",
 				step, aon[i], readl(s->ps_aon + aon[i]));
@@ -2800,7 +2840,7 @@ static void t6030_sleep_wake_check_ps(struct apple_sleep *s, const char *step)
 
 static void t6030_sleep_unstage_aon(struct apple_sleep *s, u32 offset, u32 before)
 {
-	int i = sleep_ps_find(s->soc->ps_aon_all.offset, s->soc->ps_aon_all.count, offset);
+	int i = sleep_ps_find(s->ps_aon_all.offset, s->ps_aon_all.count, offset);
 
 	if (i >= 0)
 		s->ps_aon_commit[i] = before;
@@ -2871,89 +2911,75 @@ static bool t6030_apcie_ps_step(struct apple_sleep *s, u32 off, u32 first, u32 t
 	return !ret;
 }
 
-static void t6030_gp_rw(void __iomem *base, u32 off, u32 val)
+/*
+ * The AXI bridge, CIO3 PLL and clock generator tables, then the clock generator started and
+ * its off bits cleared, as on T6040 (apple_sleep_raise_apcie()). Like macOS, only a
+ * register whose value differs is written.
+ */
+static void t6030_gp_clocks_wake(struct apple_sleep *s)
 {
-	readl(base + off);
-	writel(val, base + off);
+	void __iomem *k = t6030.gp_clkgen;
+	u32 v;
+
+	sleep_tunable_apply_changed(t6030.gp_axi2af, t6030.gp_axi2af_t);
+	sleep_tunable_apply_changed(t6030.gp_cio3pll, t6030.gp_cio3pll_t);
+	sleep_tunable_apply_changed(k, t6030.gp_clkgen_t);
+	writel(readl(k + APCIE_CLK_START) | APCIE_CLK_START_GO, k + APCIE_CLK_START);
+	writel(readl(k + APCIE_CLK_CTRL) & ~(APCIE_CLK_OFF2 | APCIE_CLK_OFF), k + APCIE_CLK_CTRL);
+	if (readl_poll_timeout_atomic(k + APCIE_CLK_CTRL, v, !(v & APCIE_CLK_BUSY), 1,
+				      T6030_GP_POLL_US))
+		dev_warn(s->dev, "T6030 wake: GP PCIe clock generator busy: %#x\n", v);
+}
+
+/* Each of the GP PHY's bring-up steps that waits on the hardware */
+static bool t6030_gp_poll(struct apple_sleep *s, void __iomem *r, u32 bit, const char *what)
+{
+	u32 v;
+
+	if (!readl_poll_timeout_atomic(r, v, v & bit, 1, T6030_GP_POLL_US))
+		return true;
+	dev_warn(s->dev, "T6030 wake: GP PCIe %s timed out: %#x\n", what, v);
+	return false;
 }
 
 /*
- * GP PCIe AXI2AF / CIO3PLL / CLKGEN wake restore sequence captured from the
- * macOS 27.2 (26B123) J516s (T6030) deep-sleep wake trace.
+ * The GP PHY, as aura brings it up at boot (pcie_init_controller()) and macOS on a wake:
+ * the PHY table and its reference clock, the PHY's clocks out of reset, its run enables
+ * around the PLL and lane tables, then the root complex. Only the reset and up bits differ
+ * from T6040's PHY.
  */
-static void t6030_gp_clocks_wake(void)
-{
-	void __iomem *a = t6030.gp_axi2af;
-	void __iomem *c = t6030.gp_cio3pll;
-	void __iomem *k = t6030.gp_clkgen;
-
-	if (!a || !c || !k)
-		return;
-	readl(a + 0x34);
-	readl(a + 0x38);
-	t6030_gp_rw(a, 0x0, 0x211);
-	readl(a + 0xc);
-	readl(a + 0x10);
-	t6030_gp_rw(a, 0x108, 0x100031);
-	readl(a + 0x10c);
-	readl(a + 0x110);
-	t6030_gp_rw(a, 0x600, 0xc0110001);
-	t6030_gp_rw(a, 0xc00, 0x1ffffff);
-	readl(a + 0xd48);
-	readl(a + 0xe58);
-	t6030_gp_rw(a, 0x1000, 0x101);
-	t6030_gp_rw(c, 0x0, 0x81f55);
-	t6030_gp_rw(c, 0x24, 0x818);
-	t6030_gp_rw(c, 0x28, 0xb18);
-	readl(c + 0x38);
-	t6030_gp_rw(c, 0x4c, 0x1f800095);
-	t6030_gp_rw(c, 0xe4, 0x1024201);
-	t6030_gp_rw(c, 0xfc, 0x30b40b4);
-	t6030_gp_rw(k, 0x0, 0x23d);
-	t6030_gp_rw(k, 0x4, 0x80000030);
-	t6030_gp_rw(k, 0x0, 0x239);
-	readl(k + 0x0);
-	readl(k + 0x0);
-	writel(0x239, k + 0x0);
-}
-
-static void __iomem *t6030_gpw_blk(u8 b)
-{
-	switch (b) {
-	case T6030_GPW_RC:
-		return t6030.gp_rc;
-	case T6030_GPW_PHY_COMMON:
-		return t6030.gp_phy_common;
-	case T6030_GPW_PHY_SHARED:
-		return t6030.gp_phy;
-	case T6030_GPW_PHY_IP:
-		return t6030.gp_phy_ip;
-	}
-	return NULL;
-}
-
 static void t6030_gp_common_wake(struct apple_sleep *s)
 {
-	unsigned int i, misses = 0;
-	u8 b;
+	void __iomem *ctrl = t6030.gp_phy + T6030_GP_PHY_CTRL;
+	void __iomem *run = t6030.gp_phy + T6030_GP_PHY_CFG;
+	void __iomem *common = t6030.gp_phy_common;
+	void __iomem *rc = t6030.gp_rc;
 
-	for (b = 0; b < T6030_GPW_BLOCKS; b++)
-		if (!t6030_gpw_blk(b))
-			return;
-	for (i = 0; i < ARRAY_SIZE(t6030_gp_wake); i++) {
-		const struct t6030_gpw *g = &t6030_gp_wake[i];
-		void __iomem *r = t6030_gpw_blk(g->blk) + g->off;
-		u32 v = 0;
+	writel(0, rc + APCIE_RC_ZERO);
+	sleep_tunable_apply_changed(t6030.gp_phy_block, t6030.gp_phy_t);
+	if (!t6030_gp_poll(s, common, BIT(31), "reference clock"))
+		return;
 
-		if (g->op == T6030_GPW_WRITE) {
-			writel(g->val, r);
-		} else if (readl_poll_timeout_atomic(r, v, v == g->val, 1, 1000)) {
-			if (!misses++)
-				dev_warn(s->dev,
-					 "T6030 wake: GP PCIe step %u read %#x (want %#x)\n",
-					 i, v, g->val);
-		}
-	}
+	writel(readl(ctrl) | APCIE_PHY_CTRL_CLK0REQ, ctrl);
+	if (!t6030_gp_poll(s, ctrl, APCIE_PHY_CTRL_CLK0ACK, "CLK0"))
+		return;
+	writel(readl(ctrl) | APCIE_PHY_CTRL_CLK1REQ, ctrl);
+	if (!t6030_gp_poll(s, ctrl, APCIE_PHY_CTRL_CLK1ACK, "CLK1"))
+		return;
+	writel(readl(ctrl) & ~T6030_GP_PHY_RESET, ctrl);
+
+	writel(readl(run) | APCIE_PHY_RUN_EN, run);
+	sleep_tunable_apply_changed(t6030.gp_phy_ip, t6030.gp_phy_ip_pll_t);
+	sleep_tunable_apply_changed(t6030.gp_phy_ip, t6030.gp_phy_ip_lanes_t);
+	writel(readl(run) | APCIE_PHY_RUN_EN2, run);
+	if (!t6030_gp_poll(s, t6030.gp_phy + T6030_GP_PHY_READY, BIT(0), "PHY ready"))
+		return;
+	writel(readl(common) | BIT(0), common);
+	writel(readl(ctrl) | T6030_GP_PHY_UP, ctrl);
+
+	writel(0x140, rc + APCIE_RC_READY_CFG);
+	writel(BIT(0), rc + APCIE_RC_READY_START);
+	t6030_gp_poll(s, rc + APCIE_RC_READY_STAT, BIT(0), "root complex");
 }
 
 static void t6030_apcie_wake(struct apple_sleep *s)
@@ -2991,7 +3017,9 @@ static void t6030_apcie_wake(struct apple_sleep *s)
 	}
 	/* Wait 1.6 ms after PERST# before bringing GP clocks and PHY_SW back up. */
 	udelay(1600);
-	t6030_gp_clocks_wake();
+	if (s->gp_pcie_undescribed || !t6030.gp_phy_block)
+		return;
+	t6030_gp_clocks_wake(s);
 	phy_ok = t6030_apcie_ps_step(s, T6030_PS_APCIE_PHY_SW, 0xf00000f, 0x1f00000f, 0xf);
 	if (phy_ok)
 		t6030_gp_common_wake(s);
@@ -3099,7 +3127,7 @@ static void t6030_ps_rewake_pmp(struct apple_sleep *s, int sram_idx, int pmp_idx
 
 static void t6030_ps_rewake_mid(struct apple_sleep *s)
 {
-	const struct apple_sleep_words *all = &s->soc->ps_all;
+	const struct apple_sleep_words *all = &s->ps_all;
 	struct apple_sleep_words word = { .count = 1 };
 	int sram_idx, pmp_idx;
 	unsigned int i;

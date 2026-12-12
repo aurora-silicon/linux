@@ -435,7 +435,8 @@ int main(void)
      helpers+=''.join(atc_function(s,name) for name in
        ('atcphy_park_retry_delay','atcphy_park_retry','atcphy_park_due','atcphy_mux_change'))
      # The mux callback's body, split out so the wake can set the mode it had.
-     helpers+=''.join(atc_function(s,name) for name in ('atcphy_mux_done','atcphy_mux_update_to'))
+     helpers+=''.join(atc_function(s,name) for name in
+       ('atcphy_mux_done','__atcphy_mux_update_to','atcphy_mux_update_to'))
      helpers+=ns['function'](s,'atcphy_mux_update')+'\n'
      # Lane fixtures provide the target mapping and locked body; use the real callback here.
      # The mux callback powers an idle-power-off PHY first; this PHY is not one.
@@ -613,7 +614,7 @@ int main(void) {
  cd321x_pm_snapshot_ready(&budget);cd321x_pm_complete(&budget);
  assert(cd321x_pm_can_update(&budget));cd321x_pm_prepare(&budget);
  assert(!cd321x_pm_can_update(&budget)&&cd321x_pm_resume(&budget));
- assert(cd321x_pm_link_event(&budget));
+ assert(cd321x_pm_link_event(&budget, 0));
  puts("PASS actual retry budget becomes stale without a fresh event");
  struct cd321x_pm_state lost={0};
  cd321x_pm_init(&lost);assert(!cd321x_pm_event_lost(&lost)&&cd321x_pm_ready(&lost));

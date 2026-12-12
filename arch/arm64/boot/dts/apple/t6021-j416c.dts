@@ -71,3 +71,15 @@
 };
 
 #include "t6021-peripherals.dtsi"
+
+&smc_hwmon {
+	fan-F0Ac {
+		apple,fan-manual-control;
+	};
+
+	fan-F1Ac {
+		apple,fan-manual-control;
+	};
+};
+
+#include "macbook-pro-16-lcd-camera-cutout.dtsi"

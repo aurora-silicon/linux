@@ -119,9 +119,9 @@ MUTATIONS = {
     'borrowed-frontier-ignored': [('replay', 'borrowed_owner == owner && crate::g17::job::Order::contains(through, sequence)', 'false')],
     'borrowed-frontier-any-owner': [('replay', 'borrowed_owner == owner && ', '')],
     'borrowed-not-parked': [('replay', '                || entry.borrowed_replay.is_some()\n', '')],
-    'return-keeps-frontier': [('render', '        entry.pair = pair.take();\n        entry.borrowed_dependencies = None;\n        entry.borrowed_replay = None;\n',
-                               '        entry.pair = pair.take();\n        entry.borrowed_dependencies = None;\n')],
-    'own-slot-is-sibling': [('replay', '            .filter(|(index, _)| *index != slot)\n', '')],
+    'return-keeps-frontier': [('render', '        entry.pair = pair.take();\n        entry.clear_dependencies();\n        entry.borrowed_replay = None;\n',
+                               '        entry.pair = pair.take();\n        entry.clear_dependencies();\n')],
+    'own-slot-is-sibling': [('replay', '        let mut mask = self.populated_mask & !(1u64 << slot);\n', '        let mut mask = self.populated_mask;\n')],
     'tiling-frontier-ignored': [('replay', '                    || Self::entry_parked_through(entry, owner, tiling_through)\n', '')],
     'owed-slow-path': [('events', 'if render_clean && (compute_scan.is_some() || render_changed || masks != [0; 2]) {',
                         'if render_clean && (compute_scan.is_some() || render_changed) {')],
@@ -154,7 +154,7 @@ def build(mutation=None):
                 .replace('crate::g17::job::Order', 'Order').replace('super::Entry', 'Entry')
                 .replace('KBox<Pair>', 'Box<Pair>'))
 
-    outcome = host(item(observe, 'pub(in crate::g17::runtime) enum FastRenderOutcome'))
+    outcome = host(item(observe, 'pub(in crate::g17::runtime) enum FastRenderOutcome') + "\nconst RENDER_EVENT_MASK_GRACE_NS: u64 = 500_000;\n" + item(observe, 'pub(in crate::g17::runtime) fn should_clear_render_event_masks('))
     noted = host(item(queue, 'pub(crate) fn completion_noted('))
     state_fns = host('\n'.join(item(render, signature) for signature in [
         '    fn entry(&self, slot: u8)', '    fn entry_mut(&mut self, slot: u8)', 'fn take_missed_event(',
@@ -284,7 +284,7 @@ impl Pair {
     fn published_in_flight(&self) -> bool { !self.quarantined && !self.active.is_empty() }
     fn in_flight(&self) -> bool { !self.active.is_empty() }
     fn stamp_waiting(&self) -> bool { false }
-    fn dependency_snapshot(&self) -> Dependencies { Dependencies }
+    fn snapshot_dependencies_into(&self, _out: &mut Dependencies) {}
     fn switch_in_flight(&self) -> Option<u64> { None }
     /// The front is done once both stamps cover it.
     fn observation_packet(&self, _masks: [u64; 2], stamps: [u32; 2], state: u32) -> Result<Option<u64>> {
@@ -315,12 +315,23 @@ struct Entry {
     reservation: Reservation, pair: Option<Box<Pair>>, preparing: Option<Arc<Packet>>,
     borrowed_active: bool, borrowed_dependencies: Option<Dependencies>, borrowed_switch: Option<u64>,
     borrowed_replay: Option<(u64, u64)>,
-    event_masks: [u64; 2], missed_event: bool, closed: bool,
+    event_masks: [u64; 2], event_noted_ns: u64, missed_event: bool, closed: bool,
     pending_error: Option<(Arc<VmStatus>, i32)>, pending_timeout: bool, growing: bool,
 }
-pub struct RenderState { entries: Vec<Option<Entry>> }
+impl Entry {
+    fn snapshot_dependencies(&mut self) { self.borrowed_dependencies = Some(Dependencies); }
+    fn clear_dependencies(&mut self) { self.borrowed_dependencies = None; }
+}
+pub struct RenderState { entries: Vec<Option<Entry>>, populated_mask: u64 }
 impl RenderState {
 @@STATE@@
+    fn populated_in(&self, start: usize, end: usize) -> u64 {
+        let end = end.min(self.entries.len());
+        if start >= end { return 0; }
+        let low = !0u64 << start;
+        let high = if end >= 64 { !0u64 } else { (1u64 << end) - 1 };
+        self.populated_mask & low & high
+    }
     fn collect_retired(&mut self, _slot: usize) -> Result { Ok(()) }
 }
 pub struct Registry { render: RenderState }
@@ -367,11 +378,12 @@ fn pair(slot: u8, qids: [u8; 2], ordinals: &[u64]) -> Box<Pair> {
 fn entry(slot: u8, qids: [u8; 2], ordinals: &[u64]) -> Entry {
     Entry { reservation: Reservation { slot, ids: [Id(qids[0]), Id(qids[1])], owner: OWNER },
         pair: Some(pair(slot, qids, ordinals)), preparing: None, borrowed_active: false,
-        borrowed_dependencies: None, borrowed_replay: None, borrowed_switch: None, event_masks: [0; 2], missed_event: false,
+        borrowed_dependencies: None, borrowed_replay: None, borrowed_switch: None, event_masks: [0; 2], event_noted_ns: 0, missed_event: false,
         closed: false, pending_error: None, pending_timeout: false, growing: false }
 }
 fn firmware(entries: Vec<Option<Entry>>) -> Firmware {
-    Firmware { recovery: Recovery { pending: false }, queues: Registry { render: RenderState { entries } },
+    let populated_mask = entries.iter().enumerate().fold(0u64, |m, (i, e)| if e.is_some() { m | (1u64 << i) } else { m });
+    Firmware { recovery: Recovery { pending: false }, queues: Registry { render: RenderState { entries, populated_mask } },
         init: Init { stamps: (0..128).map(|_| AtomicU32::new(0)).collect(), recovery_state: AtomicU32::new(0) },
         primary: Primary { state: StateStub { shared: SharedStub { event_records: AtomicUsize::new(0) } } },
         grow: false, settled: Vec::new() }

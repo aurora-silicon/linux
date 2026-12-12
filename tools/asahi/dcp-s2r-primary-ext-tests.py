@@ -52,9 +52,11 @@ MUTATIONS = {
     ),
     # Offer a T6020 static layout on a board without apple,sleep-tested.
     "drop-sleep-tested": (
-        "\tif (hw->s2r_sleep_tested_compat &&\n"
-        "\t    !dcp_s2r_sleep_tested(hw->s2r_sleep_tested_compat))\n"
-        "\t\treturn false;\n",
+        "\tif (hw->s2r_sleep_tested_compat &&\n",
+        "\tif (false && hw->s2r_sleep_tested_compat &&\n",
+    ),
+    "skip-layout-gate": (
+        "\tdcp_s2r_gate_static_layout(dcp);\n",
         "",
     ),
     # Register S2R PM notifier before fixed_phy/Type-C routes are probed.
@@ -295,15 +297,19 @@ int main(void)
 		struct apple_dcp dcp = {
 			.dev = &dev_pwr,
 			.hw = { .s2r_ext = true, .s2r_no_secure_port = true, .s2r_layout = &layout,
-				.s2r_v27_only = true,
 				.s2r_sleep_tested_compat = "apple,t6020-sleep" },
 			.fw_compat = DCP_FIRMWARE_V_27_0,
 			.dcpext = true,
 			.v27_methods = methods_ok,
 		};
 		board_sleep_tested = false;
+		dcp_s2r_gate_static_layout(&dcp);
 		assert(!dcp_s2r_ext_capable(&dcp));
 		board_sleep_tested = true;
+		assert(!dcp_s2r_ext_capable(&dcp));
+		dcp.hw.s2r_ext = true;
+		dcp_s2r_gate_static_layout(&dcp);
+		board_sleep_tested = false;
 		assert(dcp_s2r_ext_capable(&dcp));
 	}
 
@@ -317,6 +323,12 @@ def check_probe_order(source):
     phy_pos = probe.find("dcp->fixed_phy = dcp->phy;")
     routes_pos = probe.find("dcp_register_typec_routes(dcp)")
     pm_pos = probe.find("dcp_s2r_pm_register(dcp)")
+    init_pos = probe.find("dcp_s2r_t6020_ext_init(dcp)")
+    gate_pos = probe.find("dcp_s2r_gate_static_layout(dcp)")
+    if not 0 <= init_pos < gate_pos < pm_pos:
+        print("FAIL line 1: gate static layouts after index selection and before PM registration",
+              file=sys.stderr)
+        sys.exit(1)
     assert phy_pos >= 0 and routes_pos >= 0, "probe missing fixed_phy or route setup"
     if pm_pos < 0 or pm_pos < phy_pos or pm_pos < routes_pos:
         print("FAIL line 1: dcp_s2r_pm_register() must run after fixed_phy and Type-C routes",
@@ -342,7 +354,7 @@ def main():
         HARNESS,
         function(header, "dcp_has_external_output"),
         function(source, "dcp_s2r_sleep_tested"),
-        function(source, "dcp_s2r_static_layout_allowed"),
+        function(source, "dcp_s2r_gate_static_layout"),
         function(source, "dcp_s2r_primary_external"),
         function(source, "dcp_s2r_capable"),
         function(source, "dcp_s2r_ext_capable"),

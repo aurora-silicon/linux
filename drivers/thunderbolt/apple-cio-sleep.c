@@ -68,6 +68,71 @@ static int apple_nhi_cio_router_wake(struct tb_nhi *nhi)
 	return ret;
 }
 
+/*
+ * A suspend-to-idle keeps a port's tunnels up, and with them whatever runs behind its PCIe
+ * tunnel: nothing there is reset. That is not enough for a function whose driver put it in a
+ * state that only a reset or a power cycle ends (NVIDIA's suspend without S0ix, as for S3: its
+ * resume then finds the GPU as it left it, which takes the GPU, the dock's PCIe switch and the
+ * PCIe-C port down, linux#5299). macOS has no other sleep than the CIO one for a port with a
+ * PCIe tunnel. So a suspend-to-idle takes the CIO sleep too, as a deep sleep does, on a port
+ * whose CIO sleep power-cycles the router and that has a PCIe tunnel up: the tunnel is
+ * drained and reset, and the PCIe link trains again from a cold port at the wake, which resets
+ * the dock and what is behind it. A port with no PCIe tunnel keeps its link up through the
+ * suspend-to-idle as before. The same test as apple_cio_check_pcie_sleep(), under the same locks.
+ */
+static bool apple_nhi_cio_s2idle_wanted(struct apple_nhi *anhi)
+{
+	struct apple_cio *acio = anhi->acio;
+	struct platform_device *pcie;
+
+	lockdep_assert_held(&acio->lock);
+	if (!anhi->cio_dart || acio->removing || acio->resume_recovery_failed ||
+	    !acio->current_cable_info)
+		return false;
+	scoped_guard(mutex, &acio->pcie_tunnel_lock)
+		pcie = apple_cio_find_pcie_tunnel(acio);
+	if (!pcie)
+		return false;
+	put_device(&pcie->dev);
+	return true;
+}
+
+/*
+ * From the port's notifier (apple_cio_s2idle_pm_notify()), with acio->lock and this NHI's
+ * device lock held: at PM_SUSPEND_PREPARE, ahead of the USB controllers' notifiers, a
+ * suspend-to-idle that takes the CIO sleep says so to the port's PHY, whose controller then
+ * stops its host as for a deep sleep. A "freeze" is a suspend-to-idle with deep as the default
+ * too (pm_suspend_no_platform() is already set for it). The plan ends at PM_POST_SUSPEND,
+ * refused or not, or with this NHI if it goes first (apple_nhi_cio_s2idle_drop()).
+ */
+static void apple_nhi_cio_s2idle_plan(struct apple_nhi *anhi, bool plan)
+{
+	if (!anhi->cio_cycles)
+		return;
+	plan = plan && apple_nhi_cio_s2idle_wanted(anhi);
+	if (!plan && !anhi->cio_s2idle)
+		return;
+	WRITE_ONCE(anhi->cio_s2idle, plan);
+	apple_atcphy_cio_sleep_plan(anhi->cio_phy, plan);
+	if (plan)
+		dev_info(anhi->dev, "suspend-to-idle with a PCIe tunnel up: the port takes its CIO sleep, as for a deep sleep\n");
+}
+
+/*
+ * The NHI goes with its cable (an unplug, a port restart, an s2idle_teardown) under its device
+ * lock, and may go between the plan and PM_POST_SUSPEND: its plan goes with it, so the PHY
+ * does not keep it for the next one. Ahead of the PHY handle's release (devres order).
+ */
+static void apple_nhi_cio_s2idle_drop(void *data)
+{
+	struct apple_nhi *anhi = data;
+
+	if (!anhi->cio_s2idle)
+		return;
+	WRITE_ONCE(anhi->cio_s2idle, false);
+	apple_atcphy_cio_sleep_plan(anhi->cio_phy, false);
+}
+
 static int apple_nhi_cio_bind_owner(struct apple_nhi *anhi)
 {
 	struct of_phandle_args args;
@@ -91,9 +156,15 @@ static int apple_nhi_cio_bind_owner(struct apple_nhi *anhi)
 	put_device(&dart->dev);
 	if (ret)
 		return ret;
+	/* No plan yet: nothing to drop if this fails. */
+	ret = devm_add_action_or_reset(anhi->dev, apple_nhi_cio_s2idle_drop, anhi);
+	if (ret)
+		return ret;
 	anhi->cio_phy = phy;
 	anhi->ops.router_sleep = apple_nhi_cio_router_sleep;
 	anhi->ops.router_wake = apple_nhi_cio_router_wake;
+	/* Planned for a suspend-to-idle by the port's notifier, see above. */
+	anhi->cio_cycles = true;
 	return 0;
 }
 
@@ -325,8 +396,7 @@ static void apple_nhi_cio_phy_put(struct apple_nhi *anhi)
 static void apple_nhi_cio_usb_bind(struct apple_nhi *anhi, bool bind)
 {
 	if (bind) {
-		if (!(of_machine_is_compatible("apple,j714s") ||
-		      of_machine_is_compatible("apple,j716c")))
+		if (!apple_t6050_sleep_described())
 			return;
 		anhi->cio_phy_usb = symbol_get(apple_t6050_phy_cio_usb);
 		if (anhi->cio_phy_usb)
@@ -451,7 +521,7 @@ static int apple_nhi_cio_bind(struct apple_nhi *anhi)
 	if (!cio_s2r)
 		return 0;
 	if (anhi->acio->hw == &apple_cio_t6050_hw &&
-	    (of_machine_is_compatible("apple,j714s") || of_machine_is_compatible("apple,j716c"))) {
+	    apple_t6050_sleep_described()) {
 		ret = apple_nhi_cio_bind_owner_t6050(anhi);
 		if (ret == -EPROBE_DEFER)
 			return ret;
@@ -461,7 +531,7 @@ static int apple_nhi_cio_bind(struct apple_nhi *anhi)
 		return 0;
 	}
 	if (anhi->acio->hw != &apple_cio_t8132_hw ||
-	    !of_machine_is_compatible("apple,j713"))
+	    !apple_t8132_cio_sleep())
 		return 0;
 	ret = apple_nhi_cio_bind_owner(anhi);
 	if (ret == -EPROBE_DEFER)
@@ -494,7 +564,10 @@ static int apple_nhi_cio_prepare(struct apple_nhi *anhi)
 	struct platform_device *pcie;
 	int ret, release;
 
-	if (!anhi->cio_dart || pm_suspend_target_state != PM_SUSPEND_MEM)
+	/* Every deep sleep, and a suspend-to-idle planned for it: apple_nhi_cio_s2idle_plan() */
+	if (!anhi->cio_dart ||
+	    (pm_suspend_target_state != PM_SUSPEND_MEM &&
+	     (pm_suspend_target_state != PM_SUSPEND_TO_IDLE || !READ_ONCE(anhi->cio_s2idle))))
 		return 0;
 	scoped_guard(mutex, &acio->lock) {
 		if (!acio->rtk || !acio->current_cable_info || acio->removing ||
@@ -912,9 +985,8 @@ static int apple_nhi_cio_power_off_t6050(struct apple_nhi *anhi)
 		apple_cio_cpu_halt(acio);
 		if (ret)
 			return ret;
-		/* J714s and J716c hold LSTX high through sleep; do not read the halted rc block. */
-		ret = apple_cio_lstx_hold(acio, of_machine_is_compatible("apple,j714s") ||
-					  of_machine_is_compatible("apple,j716c"));
+		/* The T6050 sleep holds LSTX high through it; do not read the halted rc block. */
+		ret = apple_cio_lstx_hold(acio, apple_t6050_sleep_described());
 		if (ret)
 			return ret;
 	}
@@ -922,8 +994,7 @@ static int apple_nhi_cio_power_off_t6050(struct apple_nhi *anhi)
 	if (ret < 0)
 		return ret;
 	/* Held on by its DART: taken down here, before the PHY's shutdown, as macOS does. */
-	if (ret && (of_machine_is_compatible("apple,j714s") ||
-		    of_machine_is_compatible("apple,j716c"))) {
+	if (ret && apple_t6050_sleep_described()) {
 		int down = apple_nhi_cio_router_pd_set(anhi, false);
 
 		if (!down) {
@@ -969,7 +1040,7 @@ static int apple_nhi_cio_suspend_t6050(struct apple_nhi *anhi)
 	 * its DART's clock protection by now, as macOS does before this gate. A sleep refused
 	 * below powers it again here, before the PCIe-C port's resume starts the port from cold.
 	 */
-	if ((of_machine_is_compatible("apple,j714s") || of_machine_is_compatible("apple,j716c"))) {
+	if (apple_t6050_sleep_described()) {
 		struct device *pd = anhi->acio->pd_list->pd_devs[apple_nhi_cio_tunnel_pd[0]];
 		int held, on, ps;	/* TEST */
 
@@ -986,8 +1057,7 @@ static int apple_nhi_cio_suspend_t6050(struct apple_nhi *anhi)
 	if (ret) {
 		/* TEST (J714s): the router is awake again: its tunnel's USB host comes off it first. */
 		apple_nhi_cio_usb_park(anhi, "after the refused sleep");
-		if ((of_machine_is_compatible("apple,j714s") ||
-		     of_machine_is_compatible("apple,j716c")) &&
+		if (apple_t6050_sleep_described() &&
 		    apple_nhi_cio_domains_t6050(anhi, apple_nhi_cio_tunnel_pd,
 						ARRAY_SIZE(apple_nhi_cio_tunnel_pd), true) < 0)
 			dev_err(anhi->dev, "T6050 sleep: the tunnelled PCIe's domain not back after the refused sleep: the PCIe-C port's resume follows all the same\n");

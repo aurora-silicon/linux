@@ -5,6 +5,7 @@
 #ifndef _DOCKCHANNEL_HID_PROTOCOL_H
 #define _DOCKCHANNEL_HID_PROTOCOL_H
 
+#include <linux/bits.h>
 #include <linux/errno.h>
 #include <linux/string.h>
 #include <linux/types.h>
@@ -122,6 +123,55 @@ static inline bool dchid_ring_refused(int ret, bool fifo_fallback)
 static inline bool dchid_ring_stays_on_fifo(bool prepared, int ret, bool fifo_fallback)
 {
 	return prepared && dchid_ring_refused(ret, fifo_fallback);
+}
+
+/*
+ * T8152 SCMMailbox transport helpers (RTKit endpoint 0x20).
+ *
+ * Ring registration messages pack a 4 KiB-aligned IOVA in bits 63:12 and an
+ * opcode in bits 11:0. Timestamped input reports (channel 0x14) carry an
+ * 8-byte MATU timestamp between the subheader and the HID payload.
+ */
+#define DCHID_SCM_EP			0x20
+#define DCHID_SCM_OP_INIT_IOP2AP_IMM	0xa0
+#define DCHID_SCM_OP_INIT_IOP2AP_OPP	0xa1
+#define DCHID_SCM_OP_INIT_AP2IOP_TX	0xb0
+#define DCHID_SCM_OP_ENABLE		0xfd
+#define DCHID_SCM_OP_ENABLE_ACK		0xfe
+#define DCHID_SCM_OP_START		0xff
+#define DCHID_SCM_DOORBELL_IMM		BIT(0)
+#define DCHID_SCM_DOORBELL_OPP		BIT(1)
+#define DCHID_SCM_TX_DOORBELL		0x02
+
+#define DCHID_CHANNEL_REPORT_TS		0x14
+#define DCHID_TS_SIZE			8
+
+static inline u64 dchid_scm_ring_init_msg(u64 dma_addr, u8 op)
+{
+	return (dma_addr & ~0xfffULL) | op;
+}
+
+static inline size_t dchid_channel_ts_size(u8 channel)
+{
+	return channel == DCHID_CHANNEL_REPORT_TS ? DCHID_TS_SIZE : 0;
+}
+
+/*
+ * Free bytes available in a circular ring with capacity @capacity (one byte
+ * kept empty to distinguish full from empty). Returns -EPROTO if @consumer is
+ * out of range or misaligned.
+ */
+static inline int dchid_ring_free_space(u32 write_pos, u32 consumer, u32 capacity)
+{
+	u32 used;
+
+	if (capacity < 8 || consumer >= capacity || (consumer & 3) ||
+	    write_pos >= capacity || (write_pos & 3))
+		return -EPROTO;
+
+	used = write_pos >= consumer ? write_pos - consumer :
+	       capacity - consumer + write_pos;
+	return capacity - 1 - used;
 }
 
 #endif /* _DOCKCHANNEL_HID_PROTOCOL_H */
