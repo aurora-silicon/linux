@@ -877,6 +877,7 @@ static void test_ltc_cbc_and_vmm(void)
 	g_write_cbc_base_updates_reg = false;
 	assert(gp100_ltc_init_cbc(&ltc) == -EIO);
 	assert(!ltc.cbc_ready);
+	assert(g_write_cbc_base_val == ltc.tag_base);
 
 	/* Happy path: WRITE_CBC_BASE matches readback, chunked clear runs */
 	g_write_cbc_base_updates_reg = true;
