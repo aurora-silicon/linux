@@ -732,6 +732,9 @@ impl AuroraFile {
         {
             return Err(EINVAL);
         }
+        if args.render_scs_layout != [0; 2] {
+            return Err(EOPNOTSUPP);
+        }
         if args.priority == uapi::drm_aurora_queue_priority_DRM_AURORA_PRIORITY_HIGH
             // SAFETY: `capable()` reads the current ioctl task's credentials.
             && !unsafe { bindings::capable(bindings::CAP_SYS_NICE as i32) }

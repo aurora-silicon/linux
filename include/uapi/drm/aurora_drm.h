@@ -342,6 +342,10 @@ struct drm_aurora_queue_create {
 	__u32 queue_id;			/* Output: queue ID */
 	__u64 ring_mmap_offset;		/* Output: RW mmap offset for submit ring */
 	__u64 progress_mmap_offset;	/* Output: RO mmap offset for progress page */
+	/* Vertex and fragment ray-query scratch layouts. Both must be zero
+	 * on this driver. DRM zero-extends the previous 48-byte request.
+	 */
+	__u64 render_scs_layout[2];
 };
 
 struct drm_aurora_queue_destroy {
