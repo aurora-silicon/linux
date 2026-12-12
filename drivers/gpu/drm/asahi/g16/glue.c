@@ -25,6 +25,7 @@
 #include <linux/spinlock.h>
 #include <linux/soc/apple/clpc.h>
 #include <linux/soc/apple/display.h>
+#include <linux/soc/apple/pmgr-pwrstate.h>
 #include <linux/soc/apple/pmp-display.h>
 #include <linux/soc/apple/pmp-cooling.h>
 #include <linux/soc/apple/pmp-telemetry.h>
@@ -706,6 +707,15 @@ int asahi_g16_hold_power(struct device *dev)
 		return ret;
 	pm_runtime_enable(dev);
 	return dev->pm_domain ? 0 : -EINVAL;
+}
+
+int asahi_g16_set_auto_pm(struct device *dev, bool enable)
+{
+#if IS_ENABLED(CONFIG_APPLE_PMGR_PWRSTATE)
+	return apple_pmgr_ps_set_auto_pm(dev, enable);
+#else
+	return -EOPNOTSUPP;
+#endif
 }
 
 /* The range is disjoint from System RAM (ADT region admission). */

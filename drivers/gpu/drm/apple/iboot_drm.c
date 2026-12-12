@@ -21,8 +21,10 @@
 #include <linux/slab.h>
 #include <linux/soc/apple/rtkit.h>
 
+#include <drm/display/drm_hdcp_helper.h>
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
+#include <drm/drm_blend.h>
 #include <drm/drm_crtc_helper.h>
 #include <drm/drm_damage_helper.h>
 #include <drm/drm_drv.h>
@@ -40,6 +42,8 @@
 #include <drm/drm_vblank_helper.h>
 
 #include "av.h"
+#include "cec.h"
+#include "dcp-hdcp-drv.h"
 #include "dcp-internal.h"
 #include "ibootep.h"
 #include "iomfb_iboot.h"
@@ -323,9 +327,17 @@ iboot_connector_mode_valid(struct drm_connector *connector,
 	return found ? MODE_OK : MODE_NOMODE;
 }
 
+static int iboot_connector_atomic_check(struct drm_connector *connector,
+					struct drm_atomic_commit *state)
+{
+	dcp_hdcp_iboot_atomic_check(connector, state);
+	return 0;
+}
+
 static const struct drm_connector_helper_funcs iboot_connector_helper = {
 	.get_modes = iboot_connector_get_modes,
 	.mode_valid = iboot_connector_mode_valid,
+	.atomic_check = iboot_connector_atomic_check,
 };
 
 static int iboot_set_mode_locked(struct dcp_iboot *ib,
@@ -376,6 +388,7 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 	struct apple_dcp *dcp = ib->dcp;
 	enum drm_connector_status status;
 	bool flipped = false;
+	bool link_changed = false;
 	int hpd;
 
 	mutex_lock(&ib->lock);
@@ -419,6 +432,7 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 	if (hpd != disp->hpd) {
 		dev_info(dcp->dev, "sink %s\n", hpd ? "plugged" : "unplugged");
 		disp->hpd = hpd;
+		link_changed = true;
 		/*
 		 * USB-C: the DPTX port's HPD follows the port's Type-C state,
 		 * and a new plug may come the other way round.
@@ -430,7 +444,9 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 				iboot_cancel_swap_locked(ib);
 				if (t8152_dptx_disconnect(disp, 0))
 					dev_err(dcp->dev, "DPTX release failed\n");
-				pwret = ibootep_set_power(dcp, false);
+				pwret = dcp_iboot_wait_audio_dma_idle(dcp);
+				if (!pwret)
+					pwret = ibootep_set_power(dcp, false);
 				if (!pwret || !hpd) {
 					int deact;
 
@@ -519,8 +535,11 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 		 * answers, and before SET_MODE: reading it borrows the AUX path
 		 * while the firmware does no AUX.
 		 */
-		if (hpd && ib->nr_tmodes)
+		if (hpd && ib->nr_tmodes) {
 			dcp_iboot_update_edid(ib);
+			if (disp->hdmi || disp->on_hdmi)
+				dcp_cec_poll_edid(dcp);
+		}
 		/*
 		 * A fast reconnect can finish before userspace disables the CRTC.
 		 * Restore its requested state even though unplug powered it off.
@@ -559,6 +578,8 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 					connector_status_disconnected;
 out:
 	mutex_unlock(&ib->lock);
+	if (link_changed)
+		dcp_hdcp_link_changed(dcp);
 	if (status == connector_status_disconnected)
 		av_service_disconnect(dcp);
 	return status;
@@ -1006,8 +1027,10 @@ static void iboot_crtc_atomic_disable(struct drm_crtc *crtc,
 
 	drm_crtc_vblank_off(crtc);
 	/* A mode change: SET_MODE alone switches, as before. */
-	if (new->active)
+	if (new->active) {
+		dcp_hdcp_link_changed(ib->dcp);
 		return;
+	}
 	/*
 	 * After an unbind the firmware session is retained as it is, and the
 	 * shutdown commit only releases the state.
@@ -1015,14 +1038,17 @@ static void iboot_crtc_atomic_disable(struct drm_crtc *crtc,
 	if (!drm_dev_enter(crtc->dev, &idx))
 		return;
 	/*
-	 * Display off (DPMS, blanking): the firmware stops the pipe and the
-	 * monitor goes to sleep. The next enable sets the mode again.
+	 * Display off (DPMS, blanking): end any active HDCP session before
+	 * powering down the pipe so the monitor sleeps cleanly.
 	 */
+	dcp_hdcp_quiesce(ib->dcp);
 	mutex_lock(&ib->lock);
 	ib->enabled = false;
 	iboot_cancel_swap_locked(ib);
 	if (ib->powered) {
-		ret = ibootep_set_power(ib->dcp, false);
+		ret = dcp_iboot_wait_audio_dma_idle(ib->dcp);
+		if (!ret)
+			ret = ibootep_set_power(ib->dcp, false);
 		if (ret) {
 			dev_err(ib->dcp->dev, "set_power off failed: %d\n", ret);
 		} else {
@@ -1068,9 +1094,15 @@ static const struct drm_encoder_funcs iboot_encoder_funcs = {
 	.destroy = drm_encoder_cleanup,
 };
 
+static void iboot_atomic_commit_tail(struct drm_atomic_commit *state)
+{
+	drm_atomic_helper_commit_tail_rpm(state);
+	dcp_hdcp_iboot_commit(state);
+}
+
 /* Modeset before the plane update, which copies at the new geometry. */
 static const struct drm_mode_config_helper_funcs iboot_mode_config_helpers = {
-	.atomic_commit_tail = drm_atomic_helper_commit_tail_rpm,
+	.atomic_commit_tail = iboot_atomic_commit_tail,
 };
 
 static const struct drm_mode_config_funcs iboot_mode_config_funcs = {
@@ -1125,6 +1157,8 @@ static int iboot_relink_release_hw(struct dcp_iboot *ib)
 		return hook(ib);
 #endif
 	ret = t8152_dptx_disconnect(disp, 0);
+	if (!ret)
+		ret = dcp_iboot_wait_audio_dma_idle(ib->dcp);
 	if (!ret)
 		ret = ibootep_set_power(ib->dcp, false);
 	if (!ret) {
@@ -1261,6 +1295,11 @@ int dcp_iboot_kms_init(struct dcp_iboot *ib)
 		return ret;
 	drm_plane_helper_add(&ib->plane, &iboot_plane_helper);
 	drm_plane_enable_fb_damage_clips(&ib->plane);
+	/* Frames go out opaque, ARGB8888 ones too. */
+	ret = drm_plane_create_blend_mode_property(&ib->plane,
+						   BIT(DRM_MODE_BLEND_PIXEL_NONE));
+	if (ret)
+		return ret;
 
 	ret = drm_crtc_init_with_planes(drm, &ib->crtc, &ib->plane, NULL,
 					&iboot_crtc_funcs, NULL);
@@ -1290,6 +1329,9 @@ int dcp_iboot_kms_init(struct dcp_iboot *ib)
 	if (ib->disp.usbc)
 		ib->connector.polled = DRM_CONNECTOR_POLL_HPD;
 	ret = drm_connector_attach_encoder(&ib->connector, &ib->encoder);
+	if (ret)
+		return ret;
+	ret = dcp_hdcp_attach_iboot(ib);
 	if (ret)
 		return ret;
 
@@ -1330,6 +1372,7 @@ struct iboot_test_ctx {
 	int check_ret;
 	int get_modes_ret;
 	const struct drm_edid *seen_edid;
+	u8 seen_edid_product_lo;
 	bool saw_edid_while_locked;
 	bool probe_work_init;
 };
@@ -1549,7 +1592,10 @@ static int iboot_test_capture_edid(struct drm_connector *connector,
 	struct iboot_test_ctx *tctx = READ_ONCE(iboot_test_active);
 
 	if (tctx) {
+		const struct edid *raw = drm_edid_raw(edid);
+
 		tctx->seen_edid = edid;
+		tctx->seen_edid_product_lo = raw ? ((const u8 *)raw)[10] : 0;
 		tctx->saw_edid_while_locked = mutex_is_locked(&tctx->ib->lock);
 	}
 	return 0;
@@ -1566,7 +1612,7 @@ static void iboot_test_get_modes_worker(struct work_struct *work)
 	complete(&tctx->probe_done);
 }
 
-static void iboot_test_build_valid_edid(u8 edid[EDID_LENGTH])
+static void iboot_test_build_valid_edid(u8 edid[EDID_LENGTH], u8 product_lo)
 {
 	u8 sum = 0;
 
@@ -1579,6 +1625,7 @@ static void iboot_test_build_valid_edid(u8 edid[EDID_LENGTH])
 	edid[5] = 0xff;
 	edid[6] = 0xff;
 	edid[7] = 0x00;
+	edid[10] = product_lo;
 	edid[18] = 0x01; /* EDID 1.3 */
 	edid[19] = 0x03;
 	for (unsigned int i = 0; i < EDID_LENGTH - 1; i++)
@@ -1681,9 +1728,10 @@ static void iboot_test_connector_and_crtc_locking(struct kunit *test)
 	 * 3. iboot_connector_get_modes() must snapshot ib->edid under ib->lock
 	 * so concurrent dcp_iboot_update_edid() cannot free ib->edid in use.
 	 */
-	iboot_test_build_valid_edid(raw_edid);
+	iboot_test_build_valid_edid(raw_edid, 0x11);
 	old_edid = drm_edid_alloc(raw_edid, sizeof(raw_edid));
 	KUNIT_ASSERT_NOT_NULL(test, old_edid);
+	iboot_test_build_valid_edid(raw_edid, 0x22);
 	new_edid = drm_edid_alloc(raw_edid, sizeof(raw_edid));
 	if (!new_edid) {
 		drm_edid_free(old_edid);
@@ -1718,7 +1766,12 @@ static void iboot_test_connector_and_crtc_locking(struct kunit *test)
 	flush_work(&tctx->probe_work);
 
 	KUNIT_EXPECT_FALSE(test, tctx->saw_edid_while_locked);
-	KUNIT_EXPECT_PTR_NE(test, tctx->seen_edid, old_edid);
+	/*
+	 * Verify the captured EDID came from new_edid by content rather than
+	 * comparing against freed old_edid, whose SLUB slot drm_edid_dup()
+	 * may immediately reuse.
+	 */
+	KUNIT_EXPECT_EQ(test, tctx->seen_edid_product_lo, 0x22);
 	KUNIT_EXPECT_PTR_NE(test, tctx->seen_edid, new_edid);
 	KUNIT_EXPECT_NOT_NULL(test, tctx->seen_edid);
 
@@ -1747,11 +1800,79 @@ static void iboot_test_connector_and_crtc_locking(struct kunit *test)
 	}
 }
 
+#if IS_ENABLED(CONFIG_DRM_APPLE_HDCP)
+static void iboot_test_hdcp_atomic_check(struct kunit *test)
+{
+	struct iboot_test_ctx *tctx = iboot_test_alloc_ctx(test, "iboot-hdcp");
+	struct dcp_iboot *ib = tctx->ib;
+	struct drm_modeset_acquire_ctx acquire_ctx;
+	struct drm_atomic_commit *state;
+	struct drm_connector_state *conn_state;
+	int ret;
+
+	KUNIT_ASSERT_EQ(test, dcp_iboot_kms_init(ib), 0);
+	ib->hdcp_attached = true;
+
+	drm_modeset_acquire_init(&acquire_ctx, 0);
+	state = drm_atomic_commit_alloc(&ib->drm);
+	KUNIT_ASSERT_NOT_NULL(test, state);
+	state->acquire_ctx = &acquire_ctx;
+
+	/* 1. Switching off the CRTC drops ENABLED -> DESIRED. */
+	ib->connector.state->content_protection = DRM_MODE_CONTENT_PROTECTION_ENABLED;
+	ib->connector.state->hdcp_content_type = DRM_MODE_HDCP_CONTENT_TYPE0;
+	conn_state = drm_atomic_get_connector_state(state, &ib->connector);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(conn_state));
+	conn_state->crtc = NULL;
+	conn_state->content_protection = DRM_MODE_CONTENT_PROTECTION_ENABLED;
+	ret = iboot_connector_atomic_check(&ib->connector, state);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, conn_state->content_protection,
+			DRM_MODE_CONTENT_PROTECTION_DESIRED);
+
+	/* 2. Changing HDCP Content Type while active drops ENABLED -> DESIRED. */
+	drm_atomic_commit_clear(state);
+	ib->connector.state->crtc = &ib->crtc;
+	ib->connector.state->content_protection = DRM_MODE_CONTENT_PROTECTION_ENABLED;
+	ib->connector.state->hdcp_content_type = DRM_MODE_HDCP_CONTENT_TYPE0;
+	conn_state = drm_atomic_get_connector_state(state, &ib->connector);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(conn_state));
+	conn_state->crtc = &ib->crtc;
+	conn_state->content_protection = DRM_MODE_CONTENT_PROTECTION_ENABLED;
+	conn_state->hdcp_content_type = DRM_MODE_HDCP_CONTENT_TYPE1;
+	KUNIT_ASSERT_FALSE(test, IS_ERR(drm_atomic_get_crtc_state(state, &ib->crtc)));
+	ret = iboot_connector_atomic_check(&ib->connector, state);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, conn_state->content_protection,
+			DRM_MODE_CONTENT_PROTECTION_DESIRED);
+
+	/* 3. Explicit UNDESIRED is never overwritten back to DESIRED. */
+	drm_atomic_commit_clear(state);
+	conn_state = drm_atomic_get_connector_state(state, &ib->connector);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(conn_state));
+	conn_state->crtc = &ib->crtc;
+	conn_state->content_protection = DRM_MODE_CONTENT_PROTECTION_UNDESIRED;
+	conn_state->hdcp_content_type = DRM_MODE_HDCP_CONTENT_TYPE1;
+	KUNIT_ASSERT_FALSE(test, IS_ERR(drm_atomic_get_crtc_state(state, &ib->crtc)));
+	ret = iboot_connector_atomic_check(&ib->connector, state);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, conn_state->content_protection,
+			DRM_MODE_CONTENT_PROTECTION_UNDESIRED);
+
+	drm_atomic_commit_put(state);
+	drm_modeset_drop_locks(&acquire_ctx);
+	drm_modeset_acquire_fini(&acquire_ctx);
+}
+#endif
+
 static struct kunit_case iboot_drm_test_cases[] = {
 	KUNIT_CASE(iboot_test_refresh_u32_overflow),
 	KUNIT_CASE(iboot_test_mode_fits_overflow_and_zero),
 	KUNIT_CASE(iboot_test_kms_stop_drains_relink_and_hpd),
 	KUNIT_CASE(iboot_test_connector_and_crtc_locking),
+#if IS_ENABLED(CONFIG_DRM_APPLE_HDCP)
+	KUNIT_CASE(iboot_test_hdcp_atomic_check),
+#endif
 	{}
 };
 

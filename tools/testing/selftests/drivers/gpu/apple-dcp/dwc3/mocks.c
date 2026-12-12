@@ -90,7 +90,7 @@ struct dwc3 {
 	int num_usb2_ports, num_usb3_ports, usb2_phy, usb3_phy;
 	struct reset_controller_dev *reset;
 	int dev, usb_psy, vbus_draw_work, dr_mode, current_dr_role;
-	bool dis_u3_susphy_quirk, gadget_suspended;
+	bool dis_u3_susphy_quirk, gadget_suspended, usb2_gadget_lpm_disable;
 	enum usb_device_speed maximum_speed;
 	struct { void *notifier_call; } psy_nb;
 };
@@ -452,7 +452,7 @@ static int dwc3_apple_host_start(struct dwc3_apple *a)
 }
 static int dwc3_gadget_init(struct dwc3 *d)
 {
-	(void)d;
+	assert(d->usb2_gadget_lpm_disable);
 	return gadget_init_error;
 }
 #define pm_runtime_get_sync(...) ((void)0)

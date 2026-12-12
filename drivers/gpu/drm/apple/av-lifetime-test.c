@@ -42,6 +42,14 @@ struct av_life_test {
 	bool release_saw_stopped;
 	bool release_saw_quiesced;
 	bool group_released;
+	unsigned int rpc_calls;
+	struct apple_epic_service *rpc_last_srv;
+	u32 rpc_last_cmd;
+	unsigned int rpc_saw_users;
+	bool rpc_saw_rwsem_free;
+	int rpc_ret;
+	struct apple_epic_service *rpc_replace_with;
+	unsigned int rpc_users_after_replace;
 };
 
 static struct av_life_test *av_life_current;
@@ -93,6 +101,7 @@ static void av_life_cleanup(void *data)
 	/* Keep deliberately broken production mutants safe after assertions. */
 	if (t->asrv && t->asrv->works_live) {
 		disable_work_sync(&t->asrv->start_av_service_wq);
+		disable_delayed_work_sync(&t->asrv->open_check_wq);
 		disable_work_sync(&t->asrv->terminate_wq);
 	}
 	if (t->wq)
@@ -488,6 +497,7 @@ static struct av_life_test *av_life_group_setup(struct kunit *test,
 	init_rwsem(&t->asrv->srv_rwsem);
 	init_rwsem(&t->asrv->audio_cb_rwsem);
 	INIT_WORK(&t->asrv->start_av_service_wq, fn);
+	INIT_DELAYED_WORK(&t->asrv->open_check_wq, fn);
 	INIT_WORK(&t->asrv->terminate_wq, fn);
 	t->asrv->works_live = true;
 	t->dcp->audiosrv = t->asrv;
@@ -635,6 +645,7 @@ static void av_lifetime_devres_fresh_rebind(struct kunit *test)
 	init_rwsem(&t->asrv->srv_rwsem);
 	init_rwsem(&t->asrv->audio_cb_rwsem);
 	INIT_WORK(&t->asrv->start_av_service_wq, av_life_owner_fn);
+	INIT_DELAYED_WORK(&t->asrv->open_check_wq, av_life_owner_fn);
 	INIT_WORK(&t->asrv->terminate_wq, av_life_owner_fn);
 	t->asrv->works_live = true;
 	t->dcp->audiosrv = t->asrv;
@@ -828,12 +839,206 @@ static void av_lifetime_cleanup_after_audio_dev_removed(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, kref_read(&audio_pdev->dev.kobj.kref), baseline);
 }
 
+static int av_life_legacy_call(struct apple_epic_service *srv, u32 command,
+			       const void *data, size_t data_len,
+			       size_t data_pad)
+{
+	struct av_life_test *t = av_life_current;
+	bool unlocked;
+
+	t->rpc_calls++;
+	t->rpc_last_srv = srv;
+	t->rpc_last_cmd = command;
+	t->rpc_saw_users = srv ? srv->users : 0;
+
+	unlocked = down_write_trylock(&t->asrv->srv_rwsem);
+	if (unlocked)
+		up_write(&t->asrv->srv_rwsem);
+	t->rpc_saw_rwsem_free = unlocked;
+
+	if (t->rpc_replace_with) {
+		struct apple_epic_service *next = t->rpc_replace_with;
+
+		t->rpc_replace_with = NULL;
+		if (unlocked)
+			av_audiosrv_init(next, "DCPAVAudioInterface", "test", 0);
+		t->rpc_users_after_replace = srv ? srv->users : 0;
+	}
+
+	return t->rpc_ret;
+}
+
+/* Legacy link RPCs return -ENODEV without a published owner or live service. */
+static void av_lifetime_legacy_rpc_null_asrv(struct kunit *test)
+{
+	struct av_life_test *t = av_life_setup(test, av_life_owner_fn);
+	struct apple_epic_service *srv = kunit_kzalloc(test, sizeof(*srv), GFP_KERNEL);
+	struct dcp_sound_cookie cookie = {};
+	u64 gen = 42;
+
+	KUNIT_ASSERT_NOT_NULL(test, srv);
+	spin_lock_init(&srv->lock);
+	srv->ep = t->ep;
+	kunit_activate_static_stub(test, av_audiosrv_legacy_call, av_life_legacy_call);
+
+	t->dcp->audiosrv = NULL;
+	KUNIT_EXPECT_EQ(test, dcp_audiosrv_prepare(t->dev, &cookie), -ENODEV);
+	KUNIT_EXPECT_EQ(test, dcp_audiosrv_startlink(t->dev, &cookie, &gen), -ENODEV);
+	KUNIT_EXPECT_EQ(test, gen, 42ULL);
+	KUNIT_EXPECT_EQ(test, dcp_audiosrv_stoplink(t->dev), -ENODEV);
+	KUNIT_EXPECT_EQ(test, dcp_audiosrv_unprepare(t->dev), -ENODEV);
+	KUNIT_EXPECT_EQ(test, t->rpc_calls, 0U);
+
+	/* Owner present, but no published service or a torn-down service. */
+	t->dcp->audiosrv = t->asrv;
+	t->asrv->srv = NULL;
+	KUNIT_EXPECT_EQ(test, dcp_audiosrv_prepare(t->dev, &cookie), -ENODEV);
+	KUNIT_EXPECT_EQ(test, dcp_audiosrv_startlink(t->dev, &cookie, &gen), -ENODEV);
+	KUNIT_EXPECT_EQ(test, gen, 42ULL);
+	KUNIT_EXPECT_EQ(test, dcp_audiosrv_stoplink(t->dev), -ENODEV);
+	KUNIT_EXPECT_EQ(test, dcp_audiosrv_unprepare(t->dev), -ENODEV);
+
+	srv->enabled = true;
+	srv->torndown = true;
+	t->asrv->srv = srv;
+	KUNIT_EXPECT_EQ(test, dcp_audiosrv_prepare(t->dev, &cookie), -ENODEV);
+	KUNIT_EXPECT_EQ(test, dcp_audiosrv_startlink(t->dev, &cookie, &gen), -ENODEV);
+	KUNIT_EXPECT_EQ(test, dcp_audiosrv_stoplink(t->dev), -ENODEV);
+	KUNIT_EXPECT_EQ(test, dcp_audiosrv_unprepare(t->dev), -ENODEV);
+	KUNIT_EXPECT_EQ(test, t->rpc_calls, 0U);
+	t->asrv->srv = NULL;
+}
+
+/*
+ * Legacy link RPCs must not hold srv_rwsem across blocking afk_service_call(),
+ * otherwise ep->wq init/teardown/report callbacks can AB-BA deadlock with the
+ * reply ring on the same ordered workqueue.
+ */
+static void av_lifetime_legacy_rpc_unlocked_srv_rwsem(struct kunit *test)
+{
+	struct av_life_test *t = av_life_setup(test, av_life_owner_fn);
+	struct apple_epic_service *srv = kunit_kzalloc(test, sizeof(*srv), GFP_KERNEL);
+	struct dcp_sound_cookie cookie = {};
+	u64 gen = 0;
+
+	KUNIT_ASSERT_NOT_NULL(test, srv);
+	t->ep->dcp = t->dcp;
+	t->asrv->cmds = dcp_av_audio_cmds_v13_5;
+	spin_lock_init(&srv->lock);
+	srv->ep = t->ep;
+	srv->enabled = true;
+	srv->users = 1;
+	t->asrv->srv = srv;
+	t->asrv->gen = 5;
+	kunit_activate_static_stub(test, av_audiosrv_legacy_call, av_life_legacy_call);
+
+	KUNIT_EXPECT_EQ(test, dcp_audiosrv_prepare(t->dev, &cookie), 0);
+	KUNIT_EXPECT_PTR_EQ(test, t->rpc_last_srv, srv);
+	KUNIT_EXPECT_EQ(test, t->rpc_last_cmd, t->asrv->cmds.prepare);
+	KUNIT_EXPECT_TRUE(test, t->rpc_saw_rwsem_free);
+	KUNIT_EXPECT_EQ(test, t->rpc_saw_users, 2U);
+	KUNIT_EXPECT_EQ(test, srv->users, 1U);
+
+	KUNIT_EXPECT_EQ(test, dcp_audiosrv_startlink(t->dev, &cookie, &gen), 0);
+	KUNIT_EXPECT_PTR_EQ(test, t->rpc_last_srv, srv);
+	KUNIT_EXPECT_EQ(test, t->rpc_last_cmd, t->asrv->cmds.start_link);
+	KUNIT_EXPECT_TRUE(test, t->rpc_saw_rwsem_free);
+	KUNIT_EXPECT_EQ(test, t->rpc_saw_users, 2U);
+	KUNIT_EXPECT_EQ(test, gen, 5ULL);
+	KUNIT_EXPECT_EQ(test, srv->users, 1U);
+
+	KUNIT_EXPECT_EQ(test, dcp_audiosrv_stoplink(t->dev), 0);
+	KUNIT_EXPECT_PTR_EQ(test, t->rpc_last_srv, srv);
+	KUNIT_EXPECT_EQ(test, t->rpc_last_cmd, t->asrv->cmds.stop_link);
+	KUNIT_EXPECT_TRUE(test, t->rpc_saw_rwsem_free);
+	KUNIT_EXPECT_EQ(test, t->rpc_saw_users, 2U);
+	KUNIT_EXPECT_EQ(test, srv->users, 1U);
+
+	KUNIT_EXPECT_EQ(test, dcp_audiosrv_unprepare(t->dev), 0);
+	KUNIT_EXPECT_PTR_EQ(test, t->rpc_last_srv, srv);
+	KUNIT_EXPECT_EQ(test, t->rpc_last_cmd, t->asrv->cmds.unprepare);
+	KUNIT_EXPECT_TRUE(test, t->rpc_saw_rwsem_free);
+	KUNIT_EXPECT_EQ(test, t->rpc_saw_users, 2U);
+	KUNIT_EXPECT_EQ(test, srv->users, 1U);
+
+	/* Error path must also release the service pin. */
+	t->rpc_ret = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test, dcp_audiosrv_prepare(t->dev, &cookie), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, srv->users, 1U);
+	t->asrv->srv = NULL;
+}
+
+/*
+ * startlink captures gen coherently with the pinned service instance even when
+ * av_audiosrv_init() publishes a successor mid-RPC, and drops its pin on both
+ * success and error.
+ */
+static void av_lifetime_startlink_gen_coherence(struct kunit *test)
+{
+	struct av_life_test *t = av_life_setup(test, av_life_owner_fn);
+	struct apple_epic_service *srv1 = kunit_kzalloc(test, sizeof(*srv1), GFP_KERNEL);
+	struct apple_epic_service *srv2 = kunit_kzalloc(test, sizeof(*srv2), GFP_KERNEL);
+	struct dcp_sound_cookie cookie = {};
+	u64 gen1, gen2, out_gen = 0;
+
+	KUNIT_ASSERT_NOT_NULL(test, srv1);
+	KUNIT_ASSERT_NOT_NULL(test, srv2);
+	mutex_init(&t->asrv->plug_lock);
+	t->ep->dcp = t->dcp;
+	t->asrv->cmds = dcp_av_audio_cmds_v13_5;
+	t->asrv->reports_stopped = true;
+	spin_lock_init(&srv1->lock);
+	spin_lock_init(&srv2->lock);
+	srv1->ep = t->ep;
+	srv1->channel = 1;
+	srv1->enabled = true;
+	srv2->ep = t->ep;
+	srv2->channel = 2;
+	srv2->enabled = true;
+	kunit_activate_static_stub(test, av_audiosrv_legacy_call, av_life_legacy_call);
+
+	av_audiosrv_init(srv1, "DCPAVAudioInterface", "test", 0);
+	gen1 = t->asrv->gen;
+	KUNIT_ASSERT_PTR_EQ(test, t->asrv->srv, srv1);
+	KUNIT_ASSERT_EQ(test, srv1->users, 1U);
+
+	/* Replace srv1 with srv2 while startlink is in flight. */
+	t->rpc_replace_with = srv2;
+	KUNIT_EXPECT_EQ(test, dcp_audiosrv_startlink(t->dev, &cookie, &out_gen), 0);
+	KUNIT_EXPECT_TRUE(test, t->rpc_saw_rwsem_free);
+	KUNIT_EXPECT_PTR_EQ(test, t->rpc_last_srv, srv1);
+	KUNIT_EXPECT_EQ(test, out_gen, gen1);
+	KUNIT_EXPECT_EQ(test, t->rpc_saw_users, 2U);
+	KUNIT_EXPECT_EQ(test, t->rpc_users_after_replace, 1U);
+	KUNIT_EXPECT_EQ(test, srv1->users, 0U);
+	KUNIT_EXPECT_PTR_EQ(test, t->asrv->srv, srv2);
+	gen2 = t->asrv->gen;
+	KUNIT_EXPECT_NE(test, gen2, gen1);
+	KUNIT_EXPECT_EQ(test, srv2->users, 1U);
+
+	/* Error path and NULL gen pointer release the pin cleanly. */
+	t->rpc_ret = -EIO;
+	KUNIT_EXPECT_EQ(test, dcp_audiosrv_startlink(t->dev, &cookie, &out_gen), -EIO);
+	KUNIT_EXPECT_EQ(test, out_gen, gen2);
+	KUNIT_EXPECT_EQ(test, srv2->users, 1U);
+
+	t->rpc_ret = 0;
+	KUNIT_EXPECT_EQ(test, dcp_audiosrv_startlink(t->dev, &cookie, NULL), 0);
+	KUNIT_EXPECT_EQ(test, srv2->users, 1U);
+
+	av_audiosrv_teardown(srv2);
+	KUNIT_EXPECT_EQ(test, srv2->users, 0U);
+}
+
 static struct kunit_case av_lifetime_cases[] = {
 	KUNIT_CASE(av_lifetime_devres_fresh_rebind),
 	KUNIT_CASE(av_lifetime_producer_rebind_balance),
 	KUNIT_CASE(av_lifetime_unplug_aborts_close_waiter),
 	KUNIT_CASE(av_lifetime_cleanup_releases_audio_dev),
 	KUNIT_CASE(av_lifetime_cleanup_after_audio_dev_removed),
+	KUNIT_CASE(av_lifetime_legacy_rpc_unlocked_srv_rwsem),
+	KUNIT_CASE(av_lifetime_startlink_gen_coherence),
+	KUNIT_CASE(av_lifetime_legacy_rpc_null_asrv),
 	KUNIT_CASE(av_lifetime_devres_order),
 	KUNIT_CASE(av_lifetime_devres_null_endpoint),
 	KUNIT_CASE(av_lifetime_devres_error_endpoint),

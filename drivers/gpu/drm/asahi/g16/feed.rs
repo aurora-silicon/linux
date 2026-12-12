@@ -30,7 +30,9 @@ use detector::Detector;
 const POLL_MS: i64 = 2;
 #[cfg(CONFIG_CPU_FREQ)]
 const FLOOR_PERCENT: u64 = 100;
-const WAIT_UTIL_MIN: u32 = 512;
+/// Strictly above M3 Max T6031 E-core cpu_capacity=550 so util_fits_cpu() steers active
+/// waiters onto P-cores (cpu_capacity=1024).
+const WAIT_UTIL_MIN: u32 = 768;
 const WAIT_HINT_MS: u32 = 20;
 #[cfg(CONFIG_CPU_FREQ)]
 const MAX_POLICIES: usize = 8;

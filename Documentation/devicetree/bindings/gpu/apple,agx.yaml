@@ -487,6 +487,9 @@ allOf:
             - description:
                 Data segments of both GPU firmware roles, where each keeps
                 its crash log
+            - description:
+                Text segments of both GPU firmware roles, back to back,
+                identifying the loaded GPU firmware
         memory-region-names:
           minItems: 3
           items:
@@ -494,6 +497,7 @@ allOf:
             - const: pagetables
             - const: handoff
             - const: fw-data
+            - const: fw-text
       required:
         - power-domains
         - operating-points-v2

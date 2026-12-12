@@ -38,8 +38,6 @@
 #define AVE_H264_HIGH 6
 #define AVE_HEVC_MAIN 1
 #define AVE_HEVC_MAIN_10 2
-/* QpBdOffset: 10-bit HEVC lets the QP go 12 below the 8-bit range. */
-#define AVE_QP_BD_OFFSET_10 12
 
 #define AVE_META_PARAMS 0xb2a4
 #define AVE_META_SCAN_FROM 0x200
@@ -229,7 +227,6 @@ void ave_sess_fill_vui(const struct ave_ctx *ctx, struct ave_params *p)
 	p->vui_color = p->vui_primaries != 2 || p->vui_transfer != 2 ||
 		       p->vui_matrix != 2 || p->vui_full_range;
 }
-
 static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
 {
 	const struct ave_fw_layout *layout = ctx->ave->layout;
@@ -249,6 +246,7 @@ static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
 	p->fps_int = max(DIV_ROUND_CLOSEST(p->fps_num, p->fps_den), 1U);
 	p->h264_inter = layout->h264_inter;
 	p->rate_control = layout->rate_control;
+	p->gen19 = ctx->ave->variant->device_type >= 29;
 
 	if (p->codec == AVE_CODEC_H264) {
 		switch (ctx->h264_profile) {
@@ -292,12 +290,10 @@ static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
 				     p->sample_bytes == 2 ? "10-bit P010" : "8-bit NV12");
 		return -EINVAL;
 	}
-	if (ctx->ave->layout->kind == AVE_LAYOUT_6070 && p->sample_bytes != 1)
-		return -EOPNOTSUPP;
 	/*
-	 * The 6070 path supports 8-bit H.264 and HEVC Main, including one B per
-	 * P, with frame widths in whole macroblocks. Wider-than-coded widths are
-	 * not yet supported.
+	 * The 6070 path supports 8-bit H.264 and HEVC Main/Main 10, including
+	 * one B per P, with frame widths in whole macroblocks. Wider-than-coded
+	 * widths are not yet supported.
 	 */
 	if (ctx->ave->layout->kind == AVE_LAYOUT_6070 && p->width % 16)
 		return -EOPNOTSUPP;
@@ -405,7 +401,7 @@ struct ave_buf_req {
 };
 
 #define AVE_MAX_BUF_REQS \
-	(3 + 6 * AVE_MAX_REFS + 3 + 4 * AVE_NEIGHBOUR_SETS + \
+	(3 + 6 * AVE_MAX_REFS + 4 + 4 * AVE_NEIGHBOUR_SETS + \
 	 2 * AVE_ENTROPY_SETS * AVE_TILE_BUFS + 4 + 4 * AVE_MAX_SLOTS)
 
 static int ave_buf_req_cmp(const void *a, const void *b)
@@ -443,8 +439,10 @@ static int ave_sess_alloc(struct ave_dev *ave, struct ave_session *sess)
 	u32 w = p->width, h = p->height;
 	u32 w16 = DIV_ROUND_UP(w, 16), w32 = DIV_ROUND_UP(w, 32);
 	u32 h32 = DIV_ROUND_UP(h, 32), h64 = DIV_ROUND_UP(h, 64);
+	bool gen19 = ave->variant->device_type >= 29;
 	const unsigned long nomap = DMA_ATTR_NO_KERNEL_MAPPING;
-	size_t ref_a, ref_b, ref_c, ref_d, row_a, row_b, tile, mapped = 0;
+	size_t ref_a, ref_a_alloc, ref_b, ref_b_alloc, ref_c, ref_c_alloc, ref_d;
+	size_t ref_e, ref_f, mb_size, row_a, row_b, tile, mapped = 0;
 	struct ave_buf_req *r;
 	unsigned int n = 0;
 	int ret = 0;
@@ -471,16 +469,67 @@ static int ave_sess_alloc(struct ave_dev *ave, struct ave_session *sess)
 
 	if (fw6070) {
 		ref_a = ave_6070_recon_layout(w, h, p->bit_depth).bytes;
+		ref_a_alloc = 0;
+		ref_b = ave_6070_colocated_size(w, h, hevc);
+		ref_b_alloc = ref_b * 5 / 4;
+		ref_e = 0;
+		ref_f = 0;
+	} else if (gen19) {
+		u32 luma_cols = DIV_ROUND_UP(p->cw + (hevc ? 6 : 4), 32);
+		u32 luma_rows = DIV_ROUND_UP(p->ch + 4, 32);
+		u32 chroma_pad = hevc ? 2 : 4;
+		u32 chroma_cols = DIV_ROUND_UP(p->cw / 2 + chroma_pad, 16);
+		u32 chroma_rows = DIV_ROUND_UP(p->ch / 2 + chroma_pad, 16);
+
+		ref_a = 1024 * luma_cols * luma_rows;
+		ref_e = 512 * chroma_cols * chroma_rows;
+		if (p->bit_depth == 10) {
+			ref_a = ref_a * 5 / 4;
+			ref_e = ref_e * 5 / 4;
+		}
+		ref_a_alloc = ref_a + ref_e;
+		ref_b = ALIGN(32 * roundup_pow_of_two(luma_cols) *
+			      roundup_pow_of_two(luma_rows), 128);
+		ref_f = ALIGN(8 * roundup_pow_of_two(chroma_cols) *
+			      roundup_pow_of_two(chroma_rows), 128);
+		ref_b_alloc = ref_b + ref_f;
 	} else {
 		ref_a = ALIGN(w, 32) * ALIGN(h + 16, 32);
 		if (p->bit_depth == 10)
 			ref_a = ref_a * 5 / 4;
+		ref_a_alloc = ref_a * 3 / 2;
+		ref_b = roundup_pow_of_two(w) * roundup_pow_of_two(h) / 32;
+		if (fw == &ave_layout_t6050_26b123 && !hevc)
+			ref_b = ave_6070_avc_recon_layout(w, h).luma_metadata;
+		ref_b_alloc = ref_b * 5 / 4;
+		ref_e = ref_a / 2;
+		ref_f = ref_b / 4;
 	}
-	ref_b = fw6070 ? ave_6070_colocated_size(w, h, hevc) :
-			   roundup_pow_of_two(w) * roundup_pow_of_two(h) / 32;
-	if (fw == &ave_layout_t6050_26b123 && !hevc)
-		ref_b = ave_6070_avc_recon_layout(w, h).luma_metadata;
-	ref_c = ave_lfs_ref_size(w, h, hevc, ave->variant->lfs_ref_scale);
+	sess->ref_c_meta = 0;
+	if (gen19) {
+		u32 w_ds = ALIGN(w, 128) >> 2;
+		u32 h_ds = ALIGN(h, 128) >> 2;
+		u32 lrb_lc = DIV_ROUND_UP(w_ds, 32);
+		u32 lrb_lr = DIV_ROUND_UP(h_ds, 32);
+		u32 lrb_cc = DIV_ROUND_UP(w_ds / 2, 16);
+		u32 lrb_cr = DIV_ROUND_UP(h_ds, 16);
+		size_t lrb_ld = 1024 * lrb_lc * lrb_lr;
+		size_t lrb_lm = ALIGN(32 * roundup_pow_of_two(lrb_lc) *
+				      roundup_pow_of_two(lrb_lr), 128);
+		size_t lrb_cd = 512 * lrb_cc * lrb_cr;
+		size_t lrb_cm = ALIGN(8 * roundup_pow_of_two(lrb_cc) *
+				      roundup_pow_of_two(lrb_cr), 128);
+
+		ref_c = lrb_ld + lrb_cd;
+		sess->ref_c_meta = lrb_lm + lrb_cm;
+		ref_c_alloc = ref_c + sess->ref_c_meta;
+		mb_size = (40 * 64 * DIV_ROUND_UP(w, 128) * DIV_ROUND_UP(h, 128) +
+			   ALIGN(w, 64)) * 4;
+	} else {
+		ref_c = ave_lfs_ref_size(w, h, hevc, ave->variant->lfs_ref_scale);
+		ref_c_alloc = 0;
+		mb_size = ALIGN(82 * p->mbs, SZ_16K);
+	}
 	ref_d = fw6070 ? ave_6070_lowres_result_size(w, h) :
 			   ALIGN(hevc ? 64 * w32 * h32 : 128 * p->mbs, SZ_16K);
 	if (fw6070) {
@@ -488,7 +537,8 @@ static int ave_sess_alloc(struct ave_dev *ave, struct ave_session *sess)
 		row_a = ave_6070_src_neighbor_info_size(w, h, hevc);
 		row_b = ave_6070_src_neighbor_pixel_size(w, h, hevc);
 	} else {
-		tile = hevc ? 2304 * w32 * h64 : ALIGN(w, 16) * ALIGN(h, 64);
+		tile = hevc ? 2304 * w32 * (gen19 ? h32 : h64) :
+			      ALIGN(w, 16) * ALIGN(h, 64);
 		if (hevc)
 			row_a = ALIGN(max_t(u32, 0x180 * DIV_ROUND_UP(w, 64), SZ_16K),
 				      SZ_16K);
@@ -506,27 +556,26 @@ static int ave_sess_alloc(struct ave_dev *ave, struct ave_session *sess)
 		ave_req(r, &n, &sess->param_sets, AVE_PARAM_SETS_BYTES, 0, 0);
 	}
 	for (unsigned int i = 0; i < p->refs; i++) {
-		ave_req(r, &n, &sess->ref_a[i], ref_a,
-			fw6070 ? 0 : ref_a * 3 / 2,
-			nomap);
-		ave_req(r, &n, &sess->ref_b[i], ref_b, ref_b * 5 / 4, nomap);
-		ave_req(r, &n, &sess->ref_c[i], ref_c, 0, nomap);
+		ave_req(r, &n, &sess->ref_a[i], ref_a, ref_a_alloc, nomap);
+		ave_req(r, &n, &sess->ref_b[i], ref_b, ref_b_alloc, nomap);
+		ave_req(r, &n, &sess->ref_c[i], ref_c, ref_c_alloc, nomap);
 		if (!fw6070)
 			ave_req(r, &n, &sess->ref_d[i], ref_d, 0, nomap);
 		if (fw->counted) {
-			ave_req(r, &n, &sess->ref_e[i], ref_a / 2, 0, nomap);
-			ave_req(r, &n, &sess->ref_f[i], ref_b / 4, 0, nomap);
+			ave_req(r, &n, &sess->ref_e[i], ref_e, 0, nomap);
+			ave_req(r, &n, &sess->ref_f[i], ref_f, 0, nomap);
 		}
 	}
 	if (fw6070)
 		for (unsigned int i = 0; i < AVE_6070_LOWRES_RESULTS; i++)
 			ave_req(r, &n, &sess->ref_d[i], ref_d, 0, nomap);
 	if (!fw6070)
-		ave_req(r, &n, &sess->mb, ALIGN(82 * p->mbs, SZ_16K), 0,
-			nomap);
-	if (fw->counted && p->rc_mode == 3)
+		ave_req(r, &n, &sess->mb, mb_size, 0, nomap);
+	if (fw->counted && (p->rc_mode == 3 || gen19))
 		for (unsigned int i = 0; i < 2; i++)
-			ave_req(r, &n, &sess->mb_extra[i], ALIGN(82 * p->mbs, SZ_16K), 0, nomap);
+			ave_req(r, &n, &sess->mb_extra[i], mb_size, 0, nomap);
+	if (gen19)
+		ave_req(r, &n, &sess->lrs_neighbor_mv, ALIGN(w, 64), 0, nomap);
 	/* The split-bank generation has four independent neighbour sets. */
 	for (unsigned int set = 0; set < neighbour_sets; set++) {
 		ave_req(r, &n, &sess->row_a[set], row_a, 0, nomap);
@@ -542,15 +591,14 @@ static int ave_sess_alloc(struct ave_dev *ave, struct ave_session *sess)
 		for (unsigned int i = 0; i < entropy_tiles; i++) {
 			ave_req(r, &n, &sess->tile[set][i], tile, 0, nomap);
 			ave_req(r, &n, &sess->tile_aux[set][i],
-				fw6070 ? ave_6070_entropy_aux_size(w, h, hevc) :
-					 ALIGN(h, 128), 0,
-				nomap);
+				fw6070 ? tile : ALIGN(h, 128), 0, nomap);
 		}
 	if (hevc)
 		for (unsigned int i = 0; i < 2; i++)
 			ave_req(r, &n, &sess->hevc_extra[i],
 				fw6070 ? ave_6070_mb_input_size(w, h) :
-					 ALIGN(w * h32, SZ_16K),
+				gen19 ? ALIGN(w, 64) * (2 * h64) :
+					ALIGN(w * h32, SZ_16K),
 				0, nomap);
 	if (fw6070 && hevc)
 		for (unsigned int i = 0; i < 2; i++)
@@ -564,7 +612,9 @@ static int ave_sess_alloc(struct ave_dev *ave, struct ave_session *sess)
 			ave_req(r, &n, &sess->slot[s].extra, SZ_16K, 0, 0);
 			if (!hevc && p->rc_mode != 3)
 				ave_req(r, &n, &sess->slot[s].aux,
-					ALIGN(432 * p->mbs, SZ_16K), 0, nomap);
+					gen19 ? ALIGN(512 * w16 * 4 * DIV_ROUND_UP(h, 64), SZ_16K) :
+						ALIGN(432 * p->mbs, SZ_16K),
+					0, nomap);
 		} else if (fw6070) {
 			ave_req(r, &n, &sess->slot[s].aux,
 				hevc ? AVE_SHDR_BYTES : ALIGN(82 * p->mbs, SZ_16K),
@@ -814,6 +864,7 @@ static void ave_sess_free_bufs(struct ave_dev *ave, struct ave_session *sess)
 	ave_free(ave, &sess->mb);
 	for (unsigned int i = 0; i < 2; i++)
 		ave_free(ave, &sess->mb_extra[i]);
+	ave_free(ave, &sess->lrs_neighbor_mv);
 	for (unsigned int set = 0; set < AVE_NEIGHBOUR_SETS; set++) {
 		ave_free(ave, &sess->row_a[set]);
 		ave_free(ave, &sess->row_b[set]);
@@ -1619,6 +1670,39 @@ int ave_sess_output(struct ave_ctx *ctx, unsigned int slot, struct vb2_v4l2_buff
 			if (copied < 0)
 				return copied;
 			ps = copied;
+		}
+	}
+	if (ps) {
+		if (ps <= sizeof(sess->param_sets_cache)) {
+			memcpy(sess->param_sets_cache, out, ps);
+			sess->param_sets_cache_len = ps;
+		}
+	} else if (sess->param_sets_cache_len &&
+		   result.coded_bytes &&
+		   result.coded_bytes <= sess->p.coded_cap) {
+		bool coded_key = false, coded_params = false;
+		bool coded_filler = false;
+
+		if (hevc && result.slice_header_bytes &&
+		    result.slice_header_bytes <= AVE_SHDR_ENTRY_BYTES) {
+			const struct ave_buf *shdr = ave_slot_shdr(s);
+
+			if (shdr->cpu && result.slice_header_bytes <= shdr->size)
+				ave_scan_nals(shdr->cpu,
+					      result.slice_header_bytes, hevc,
+					      &coded_key, &coded_params,
+					      &coded_filler);
+		}
+		ave_scan_nals(s->coded.cpu, result.coded_bytes, hevc,
+			      &coded_key, &coded_params, &coded_filler);
+		if (coded_key && !coded_params &&
+		    sess->param_sets_cache_len <= room &&
+		    result.slice_header_bytes <= AVE_SHDR_ENTRY_BYTES &&
+		    result.slice_header_bytes + result.coded_bytes <=
+			    room - sess->param_sets_cache_len) {
+			memcpy(out, sess->param_sets_cache,
+			       sess->param_sets_cache_len);
+			ps = sess->param_sets_cache_len;
 		}
 	}
 	if (!result.coded_bytes || result.coded_bytes > sess->p.coded_cap ||

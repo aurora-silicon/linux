@@ -25,11 +25,16 @@ struct device {
 	struct device_driver *driver;
 	void *data;
 };
+
+struct work_struct {
+	int dummy;
+};
+
 struct brcmf_pciedev_info {
 	bool setup_complete, sleep_reset_blocked, mbdata_completed, reset_wanted;
 	bool wowl_irq, wowl_enabled, fwseed, d3_suspended, irq_allocated, wowl_deep;
-	bool s2idle_l1_suppressed;
 	int state, mbdata_resp_wait;
+	struct work_struct l1_hold_work;
 	struct pci_dev *pdev;
 };
 struct brcmf_pciedev {
@@ -151,7 +156,7 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 #define BRCMFMAC_PCIE_STATE_DOWN 0
 #define BRCMF_H2D_HOST_D3_INFORM 0
 #define BRCMF_PCIE_MBDATA_TIMEOUT 100
-#define PCIE_LINK_STATE_L1 0
+#define BRCMF_PCIE_L1_HOLD_S2IDLE 1
 #define brcmf_dbg(...) ((void)0)
 #define brcmf_err(...) ((void)0)
 #define brcmf_info(...) ((void)0)
@@ -172,10 +177,23 @@ static int brcmf_pcie_reprobe(struct device *dev)
 	return 0;
 }
 
-static void pcie_aspm_sleep_restore(struct pci_dev *pdev, int state)
+static void cancel_work_sync(struct work_struct *w)
 {
-	(void)pdev;
-	(void)state;
+	(void)w;
+}
+
+static void brcmf_pcie_l1_hold_sync(struct brcmf_pciedev_info *devinfo)
+{
+	(void)devinfo;
+}
+
+static int brcmf_pcie_l1_hold_update(struct brcmf_pciedev_info *devinfo,
+				     unsigned int mask, bool hold)
+{
+	(void)devinfo;
+	(void)mask;
+	(void)hold;
+	return 0;
 }
 /* The asynchronous setup publication is supplied before the callback starts. */
 #define smp_load_acquire(p) (*(p))

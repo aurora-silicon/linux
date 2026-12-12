@@ -35,6 +35,7 @@
 
 #include "ane_fw_cold.h"
 #include "ane_fw_pages.h"
+#include "ane_fw_protocol.h"
 #include "ane_fw_sleep.h"
 #include "ane_h16_accel.h"
 
@@ -89,15 +90,22 @@ struct ane_fw_peer_map {
 struct ane_fw_backend {
 	struct platform_device *pdev;
 	const struct ane_fw_platform *soc;
-	void __iomem *engine, *pmgr, *gate, *dart[ANE_FW_DARTS];
+	void __iomem *engine, *pmgr, *gate, *mbox, *dart[ANE_FW_DARTS_MAX];
 	/* The optional "xl" window (soc->xl_reg_size), or NULL. */
 	void __iomem *xl;
+	/* Post-office RTKit management mailbox state (T8152). */
+	struct ane_fw_rtk rtk;
+	struct {
+		u64 word0, word1;
+	} mbox_tx[16];
+	u32 mbox_tx_read, mbox_tx_write;
+	bool rtk_failed;
 	/* Mapped register windows, for the MMIO trace hook. */
 	struct {
 		void __iomem *base;
 		phys_addr_t pa;
 		resource_size_t size;
-	} window[3 + ANE_FW_DARTS];
+	} window[4 + ANE_FW_DARTS_MAX];
 	struct device *power, *memory;
 	struct iommu_domain *domain;
 	struct ane_fw_transport transport;
@@ -332,7 +340,7 @@ static int ane_fw_quarantine(struct ane_fw_backend *b, int error)
 	for (i = 0; i < 8; i++)
 		dev_info(&b->pdev->dev, "scratch%u=%#x\n", i,
 			 ane_rd32(b, b->engine + b->soc->scratch + i * 4));
-	for (i = 0; i < ANE_FW_DARTS; i++)
+	for (i = 0; i < ane_fw_dart_count(b->soc); i++)
 		dev_info(&b->pdev->dev, "DART%u error=%#x address=%#x:%#x\n", i,
 			 ane_rd32(b, b->dart[i] + 0x100), ane_rd32(b, b->dart[i] + 0x174),
 			 ane_rd32(b, b->dart[i] + 0x170));
@@ -381,8 +389,13 @@ static void ane_fw_snapshot_engine(struct ane_fw_backend *b)
 	struct device *dev = &b->pdev->dev;
 	unsigned int i, j;
 
-	s->ce_state = ane_rd64(b, b->engine + 0x18a4010);
-	s->ce_error = ane_rd64(b, b->engine + 0x18a4018);
+	if (b->soc->no_ce) {
+		s->ce_state = 0;
+		s->ce_error = 0;
+	} else {
+		s->ce_state = ane_rd64(b, b->engine + 0x18a4010);
+		s->ce_error = ane_rd64(b, b->engine + 0x18a4018);
+	}
 	s->rvbar = ane_rd64(b, b->engine + 0x1050000);
 	s->control = ane_rd32(b, b->engine + b->soc->wrapper + 0x44);
 	s->status = ane_rd32(b, b->engine + b->soc->wrapper + 0x48);
@@ -391,7 +404,7 @@ static void ane_fw_snapshot_engine(struct ane_fw_backend *b)
 		s->scratch[i] = ane_rd32(b, b->engine + b->soc->scratch + i * 4);
 	dev_dbg(dev, "U2 control=%#x status=%#x RVBAR=%#llx CE=%#llx/%#llx pending=%#x\n",
 		s->control, s->status, s->rvbar, s->ce_state, s->ce_error, s->pending);
-	for (i = 0; i < ANE_FW_DARTS; i++) {
+	for (i = 0; i < ane_fw_dart_count(b->soc); i++) {
 		s->dart[i].version = ane_rd32(b, b->dart[i] + 8);
 		s->dart[i].protect = ane_rd32(b, b->dart[i] + 0x200);
 		s->dart[i].unprotect = ane_rd32(b, b->dart[i] + 0x204);
@@ -663,6 +676,8 @@ static int ane_fw_startup(struct ane_fw_backend *b);
 static int ane_fw_first_bringup(struct ane_fw_backend *b);
 static ssize_t ane_fw_stage_action(struct device *dev, const char *buf, size_t count);
 static int ane_fw_rvbar_ready(struct ane_fw_backend *b);
+static void ane_fw_mbox_reset(struct ane_fw_backend *b);
+static int ane_fw_mbox_shutdown(struct ane_fw_backend *b);
 static void ane_fw_peer_drain_stale(struct ane_fw_backend *b);
 
 /* A power word goes off whole, and off means target, actual and BUSY clear. */
@@ -745,17 +760,26 @@ static int ane_fw_power_down(struct ane_fw_backend *b)
 	ret = ane_fw_ps_off(b, b->soc->pmgr_subblock);
 	if (ret)
 		return ret;
-	ane_wr32(b, 3, b->gate + 0xc);
-	ret = ane_poll32(b, b->gate + 0xc, 3, 3, 1, 100000);
-	if (ret)
-		return ret;
-	ane_wr32(b, 0, b->gate + 0x30);
-	ret = ane_poll32(b, b->gate + 0x30, 1, 0, 1, 100000);
-	if (ret)
-		return ret;
-	ret = ane_fw_ps_off(b, b->soc->pmgr_cpu);
-	if (ret)
-		return ret;
+	if (b->soc->cpu_with_sys) {
+		void __iomem *cpu = b->pmgr + b->soc->pmgr_cpu;
+
+		ane_wr32(b, ane_rd32(b, cpu) & ~BIT(28), cpu);
+		ret = ane_poll32(b, cpu, BIT(28), 0, 1, 100000);
+		if (ret)
+			return ret;
+	} else {
+		ane_wr32(b, 3, b->gate + 0xc);
+		ret = ane_poll32(b, b->gate + 0xc, 3, 3, 1, 100000);
+		if (ret)
+			return ret;
+		ane_wr32(b, 0, b->gate + 0x30);
+		ret = ane_poll32(b, b->gate + 0x30, 1, 0, 1, 100000);
+		if (ret)
+			return ret;
+		ret = ane_fw_ps_off(b, b->soc->pmgr_cpu);
+		if (ret)
+			return ret;
+	}
 	/* No engine or DART access from here until ANE_SYS is back on. */
 	WRITE_ONCE(b->powered, false);
 	/*
@@ -806,6 +830,7 @@ static int ane_fw_warm_boot(struct ane_fw_backend *b)
 	ret = ane_fw_rvbar_ready(b);
 	if (ret)
 		return ret;
+	ane_fw_mbox_reset(b);
 	for (i = 0; i < 8; i++)
 		ane_wr32(b, 0, scratch + i * 4);
 	ane_wr32(b, 1, scratch + 6 * 4);
@@ -896,13 +921,13 @@ static int ane_fw_recover_settle(struct ane_fw_backend *b)
 	st.transport_error = served < 0 ? served : b->transport.error;
 	st.sys = ane_rd32(b, b->pmgr + b->soc->pmgr_sys);
 	st.cpu = ane_rd32(b, b->pmgr + b->soc->pmgr_cpu);
-	for (unsigned int i = 0; i < ANE_FW_DARTS; i++)
+	for (unsigned int i = 0; i < ane_fw_dart_count(b->soc); i++)
 		st.dart_error[i] = ane_rd32(b, b->dart[i] + 0x100);
 	if (!ane_fw_recover_settled(&st)) {
 		dev_err(&b->pdev->dev,
-			"H17 ANE: recovered engine not settled: transport %d, ANE_SYS %#x CPU %#x, DART errors %#x %#x %#x\n",
+			"H17 ANE: recovered engine not settled: transport %d, ANE_SYS %#x CPU %#x, DART errors %#x %#x %#x %#x\n",
 			st.transport_error, st.sys, st.cpu, st.dart_error[0], st.dart_error[1],
-			st.dart_error[2]);
+			st.dart_error[2], st.dart_error[3]);
 		return st.transport_error ?: -EIO;
 	}
 	dev_dbg(&b->pdev->dev, "H17 ANE: recovered engine settled in %llu ms, %d posts served\n",
@@ -1060,7 +1085,7 @@ static int ane_fw_stop_wait(struct ane_fw_backend *b)
 static int ane_fw_dart_idle_wait(struct ane_fw_backend *b, unsigned long sleep_us,
 				 u64 timeout_us)
 {
-	for (unsigned int i = 0; i < ANE_FW_DARTS; i++) {
+	for (unsigned int i = 0; i < ane_fw_dart_count(b->soc); i++) {
 		u32 params = ane_rd32(b, b->dart[i] + 4);
 		unsigned int ports = max((params >> 16) & 7, (params >> 20) & 7);
 
@@ -1090,7 +1115,16 @@ static int ane_fw_dart_idle(struct ane_fw_backend *b)
  */
 static void ane_fw_dart_deactivate(struct ane_fw_backend *b)
 {
-	for (unsigned int i = 0; i < ANE_FW_DARTS; i++) {
+	unsigned int darts = ane_fw_dart_count(b->soc);
+
+	/*
+	 * Gen3 DARTs (revision 0x300, T8152) do not use the legacy v2 TLB
+	 * command register at +0x80 and restore SID0 via apple-dart's own
+	 * restore_on_power_up path.
+	 */
+	if (b->soc->dart_revision >= 0x300)
+		return;
+	for (unsigned int i = 0; i < darts; i++) {
 		void __iomem *dart = b->dart[i];
 		u32 enabled;
 
@@ -1108,15 +1142,12 @@ static void ane_fw_dart_deactivate(struct ane_fw_backend *b)
 			ane_rd32(b, dart + 0xc20);
 		}
 		/* Flush all: V2 | STT, as macOS writes it. */
-		for (unsigned int j = 0; j < ANE_FW_DARTS; j++)
+		for (unsigned int j = 0; j < darts; j++)
 			ane_wr32(b, 0xa000, b->dart[j] + 0x80);
-		for (unsigned int j = 0; j < ANE_FW_DARTS; j++)
+		for (unsigned int j = 0; j < darts; j++)
 			ane_rd32(b, b->dart[j] + 0x80);
 	}
 }
-
-/* h17 push telemetry control; macOS sets bit 0 at start-up. */
-#define ANE_FW_TELEMETRY 0x196c000
 
 /*
  * macOS's step right before the stop on this chip (ANE_deInit, its h17 case):
@@ -1127,7 +1158,7 @@ static void ane_fw_dart_deactivate(struct ane_fw_backend *b)
 static void ane_fw_stop_handshake(struct ane_fw_backend *b)
 {
 	void __iomem *scratch = b->engine + b->soc->scratch;
-	void __iomem *telemetry = b->engine + ANE_FW_TELEMETRY;
+	void __iomem *telemetry = b->engine + ane_fw_telemetry_offset(b->soc);
 	struct device *dev = &b->pdev->dev;
 
 	if (ane_poll32(b, telemetry, BIT(4), 0, 10, 50000))
@@ -1169,19 +1200,30 @@ static int ane_fw_firmware_stop(struct ane_fw_backend *b)
 		dev_err(dev, "H17 ANE: STOP failed: %d\n", ret);
 		return ret;
 	}
-	put_unaligned_le16(ANE_FW_CMD_POWER_DOWN, down + 4);
-	ane_wr32(b, ANE_FW_STOP_ARM, b->engine + b->soc->scratch);
-	ret = ane_fw_transport_publish(t, ANE_FW_IO, down, sizeof(down),
-				       ktime_get_ns() + ANE_FW_TIMEOUT_NS);
-	if (!ret)
-		ret = ane_fw_stop_wait(b);
-	if (ret) {
-		ane_fw_sleep_trace(b, "POWER_DOWN failed", ane_fw_transport_slot(t, ANE_FW_IO));
-		ane_h16_session_dump_fwlog(&b->session);
-		return ret;
+	if (b->mbox) {
+		ret = ane_fw_mbox_shutdown(b);
+		if (ret) {
+			ane_fw_sleep_trace(b, "RTKit shutdown failed",
+					   ane_fw_transport_slot(t, ANE_FW_IO));
+			ane_h16_session_dump_fwlog(&b->session);
+			return ret;
+		}
+	} else {
+		put_unaligned_le16(ANE_FW_CMD_POWER_DOWN, down + 4);
+		ane_wr32(b, ANE_FW_STOP_ARM, b->engine + b->soc->scratch);
+		ret = ane_fw_transport_publish(t, ANE_FW_IO, down, sizeof(down),
+					       ktime_get_ns() + ANE_FW_TIMEOUT_NS);
+		if (!ret)
+			ret = ane_fw_stop_wait(b);
+		if (ret) {
+			ane_fw_sleep_trace(b, "POWER_DOWN failed",
+					   ane_fw_transport_slot(t, ANE_FW_IO));
+			ane_h16_session_dump_fwlog(&b->session);
+			return ret;
+		}
+		/* It never completes on the ring; the boot after the wake starts a new one. */
+		t->pending[ANE_FW_IO].active = false;
 	}
-	/* It never completes on the ring; the boot after the wake starts a new one. */
-	t->pending[ANE_FW_IO].active = false;
 	/* macOS waits up to 200 ms for WFI and goes on without it. */
 	if (readl_poll_timeout(status, val, val & 3, 10000, 200000))
 		dev_warn(dev, "H17 ANE: no WFI after POWER_DOWN, status %#x\n", ane_rd32(b, status));
@@ -1808,10 +1850,10 @@ static int ane_fw_genpd_event(struct notifier_block *nb, unsigned long action, v
 	u64 now = ktime_get_boottime_ns();
 
 	if (action == GENPD_NOTIFY_PRE_OFF && dart_off && b->soc->exclave_mode_stop &&
-	    b->dart[0] && b->dart[1] && b->dart[2]) {
-		u32 streams[ANE_FW_DARTS];
+	    b->soc->dart_revision < 0x300 && b->dart[0] && b->dart[1] && b->dart[2]) {
+		u32 streams[ANE_FW_DARTS_MAX] = {};
 
-		for (unsigned int i = 0; i < ANE_FW_DARTS; i++)
+		for (unsigned int i = 0; i < ane_fw_dart_count(b->soc); i++)
 			streams[i] = ane_rd32(b, b->dart[i] + 0xc00);
 		ane_fw_dart_deactivate(b);
 		dev_info(&b->pdev->dev,
@@ -1941,6 +1983,7 @@ static int ane_fw_pm_event(struct notifier_block *nb, unsigned long event, void 
 	 */
 	if (!retained)
 		return NOTIFY_DONE;
+	event = ane_fw_cold_sleep_event(event, ane_fw_sleep_warm(b));
 	if (event == PM_POST_SUSPEND) {
 		ane_fw_sleep_resume(b);
 		WRITE_ONCE(b->in_sleep, false);
@@ -1985,7 +2028,7 @@ static int ane_fw_pm_event(struct notifier_block *nb, unsigned long event, void 
 		dev_warn_once(&b->pdev->dev, ANE_FW_SLEEP_REFUSED);
 		return NOTIFY_BAD;
 	}
-	/* Hibernation and restore stay refused. */
+	/* With a warm sleep, hibernation and restore stay refused. */
 	if (ane_fw_sleep_refused_cycle(event, retained, true)) {
 		if (event == PM_SUSPEND_PREPARE)
 			ane_fw_sleep_unblock(b);
@@ -2029,7 +2072,7 @@ static int ane_fw_retain(struct ane_fw_backend *b)
  */
 static int ane_fw_map_status(struct ane_fw_backend *b)
 {
-	for (unsigned int i = 0; i < ANE_FW_DARTS; i++)
+	for (unsigned int i = 0; i < ane_fw_dart_count(b->soc); i++)
 		if (ane_rd32(b, b->dart[i] + 0x100))
 			return -EIO;
 	return 0;
@@ -2297,8 +2340,140 @@ static void ane_fw_pause(void *ctx, u64 waited_ns)
 		ane_fw_poll_pause(waited_ns);
 }
 
+static int ane_fw_mbox_enqueue(void *ctx, u64 word0, u64 word1)
+{
+	struct ane_fw_backend *b = ctx;
+
+	if (b->mbox_tx_write - b->mbox_tx_read == ARRAY_SIZE(b->mbox_tx))
+		return -ENOSPC;
+	b->mbox_tx[b->mbox_tx_write % ARRAY_SIZE(b->mbox_tx)].word0 = word0;
+	b->mbox_tx[b->mbox_tx_write % ARRAY_SIZE(b->mbox_tx)].word1 = word1;
+	b->mbox_tx_write++;
+	return 0;
+}
+
+static void ane_fw_mbox_drain(struct ane_fw_backend *b)
+{
+	unsigned int i;
+
+	if (!b->mbox)
+		return;
+	for (i = 0; i < 16; i++) {
+		u64 word0, word1;
+		int ret;
+
+		if (!(ane_rd32(b, b->mbox + 0x20) & 0xf))
+			break;
+		word0 = ane_rd64(b, b->mbox + 0x00);
+		word1 = ane_rd64(b, b->mbox + 0x08);
+		dev_dbg(&b->pdev->dev, "H18 ANE mbox RX %016llx %016llx\n", word0, word1);
+		if (b->rtk_failed)
+			continue;
+		ret = ane_fw_rtk_receive(&b->rtk, word0, word1, b, ane_fw_mbox_enqueue);
+		if (ret == -EOPNOTSUPP) {
+			dev_dbg(&b->pdev->dev,
+				"H18 ANE RTKit message ignored (%016llx %016llx)\n",
+				word0, word1);
+		} else if (ret) {
+			dev_info(&b->pdev->dev,
+				 "H18 ANE RTKit message declined %d (%016llx %016llx)\n",
+				 ret, word0, word1);
+			b->rtk_failed = true;
+		}
+	}
+	for (i = 0; i < 16 && b->mbox_tx_read != b->mbox_tx_write; i++) {
+		u32 index = b->mbox_tx_read % ARRAY_SIZE(b->mbox_tx);
+
+		if (!((ane_rd32(b, b->mbox + 0x20) >> 8) & 0xf))
+			break;
+		ane_wr64(b, b->mbox_tx[index].word0, b->mbox + 0x10);
+		/* Publish word 0 before the word-1 FIFO commit. */
+		wmb();
+		ane_wr64(b, b->mbox_tx[index].word1, b->mbox + 0x18);
+		dev_dbg(&b->pdev->dev, "H18 ANE mbox TX %016llx %016llx\n",
+			b->mbox_tx[index].word0, b->mbox_tx[index].word1);
+		b->mbox_tx_read++;
+	}
+}
+
+static void ane_fw_mbox_reset(struct ane_fw_backend *b)
+{
+	unsigned int i;
+
+	if (!b->mbox)
+		return;
+	b->rtk = (struct ane_fw_rtk){};
+	b->mbox_tx_read = 0;
+	b->mbox_tx_write = 0;
+	b->rtk_failed = false;
+	for (i = 0; i < 16; i++) {
+		if (!(ane_rd32(b, b->mbox + 0x20) & 0xf))
+			break;
+		(void)ane_rd64(b, b->mbox + 0x00);
+		(void)ane_rd64(b, b->mbox + 0x08);
+	}
+}
+
+static int ane_fw_mbox_tx_wait(struct ane_fw_backend *b, u64 word0, u64 word1,
+			       u32 ack_type, u16 ack_state)
+{
+	u64 deadline = ktime_get_ns() + NSEC_PER_SEC;
+
+	while (!((ane_rd32(b, b->mbox + 0x20) >> 8) & 0xf)) {
+		if (ktime_get_ns() >= deadline)
+			return -ETIMEDOUT;
+		usleep_range(50, 100);
+	}
+	ane_wr64(b, word0, b->mbox + 0x10);
+	/* Publish word 0 before the word-1 FIFO commit. */
+	wmb();
+	ane_wr64(b, word1, b->mbox + 0x18);
+	dev_dbg(&b->pdev->dev, "H18 ANE mbox TX %016llx %016llx\n", word0, word1);
+
+	for (;;) {
+		if (ktime_get_ns() >= deadline)
+			return -ETIMEDOUT;
+		if (ane_rd32(b, b->mbox + 0x20) & 0xf) {
+			u64 r0 = ane_rd64(b, b->mbox + 0x00);
+			u64 r1 = ane_rd64(b, b->mbox + 0x08);
+
+			dev_dbg(&b->pdev->dev, "H18 ANE mbox RX %016llx %016llx\n", r0, r1);
+			if (!(r1 & 0xff) && ((r0 >> 52) & 0xff) == ack_type &&
+			    (r0 & 0xffff) == ack_state)
+				return 0;
+			if (!b->rtk_failed) {
+				int ret = ane_fw_rtk_receive(&b->rtk, r0, r1, b,
+							     ane_fw_mbox_enqueue);
+
+				if (ret == -EOPNOTSUPP)
+					dev_dbg(&b->pdev->dev,
+						"H18 ANE RTKit message ignored (%016llx %016llx)\n",
+						r0, r1);
+				else if (ret)
+					dev_info(&b->pdev->dev,
+						 "H18 ANE RTKit message during shutdown %d (%016llx %016llx)\n",
+						 ret, r0, r1);
+			}
+			continue;
+		}
+		usleep_range(50, 100);
+	}
+}
+
+static int ane_fw_mbox_shutdown(struct ane_fw_backend *b)
+{
+	int ret;
+
+	/* Quiesce AP then sleep IOP, matching apple_rtkit_shutdown(). */
+	ret = ane_fw_mbox_tx_wait(b, ANE_FW_RTK_TYPE(0xb) | 0x10, 0, 0xb, 0x10);
+	if (ret)
+		return ret;
+	return ane_fw_mbox_tx_wait(b, ANE_FW_RTK_TYPE(6) | 0x1, 0, 7, 0x1);
+}
+
 static void ane_fw_relax(void *ctx, u64 waited_ns)
 {
+	ane_fw_mbox_drain(ctx);
 	ane_fw_pause(ctx, waited_ns);
 }
 
@@ -2859,8 +3034,11 @@ static int ane_fw_power_up(struct ane_fw_backend *b, bool raw_boot, bool cold_en
 	/* The child state may not have moved since the probe stage. */
 	ane_fw_snapshot_pmgr(b);
 	ane_fw_snapshot_gate(b);
-	if (!ane_fw_cold_pmgr_valid(&b->cold, raw_boot) || !ane_fw_cold_gate_valid(&b->cold)) {
-		dev_info(dev, "H17 ANE: child power or gate not in the cold state; refusing\n");
+	if (!ane_fw_cold_pmgr_soc_valid(&b->cold, b->soc, raw_boot) ||
+	    !ane_fw_cold_gate_soc_valid(&b->cold, b->soc)) {
+		dev_info(dev, "H17 ANE: child power or gate not in the cold state; refusing (sys=%#x cpu=%#x sub=%#x gate=%#x/%#x)\n",
+			 b->cold.sys, b->cold.cpu, b->cold.subblock,
+			 b->cold.gate_request, b->cold.gate_ack);
 		return -EPERM;
 	}
 	ane_wr32(b, ane_rd32(b, cpu) | 0xf, cpu);
@@ -2871,31 +3049,47 @@ static int ane_fw_power_up(struct ane_fw_backend *b, bool raw_boot, bool cold_en
 	ret = ane_poll32(b, b->gate + 0xc, 3, 0, 1, 100000);
 	if (ret)
 		return ret;
+	if (b->soc->cpu_with_sys) {
+		ane_wr32(b, ane_rd32(b, cpu) | BIT(28), cpu);
+		ret = ane_poll32(b, cpu, 0xff, 0xff, 1, 100000);
+		if (ret)
+			return ret;
+	}
 	ane_wr32(b, ane_rd32(b, sub) | 0xf, sub);
 	ret = ane_poll32(b, sub, 0xff, 0xff, 1, 100000);
 	if (ret)
 		return ret;
-	ret = ane_poll32(b, b->gate + 0x30, U32_MAX, 0, 1, 100000);
-	if (ret)
-		return ret;
+	if (!b->soc->cpu_with_sys) {
+		ret = ane_poll32(b, b->gate + 0x30, U32_MAX, 0, 1, 100000);
+		if (ret)
+			return ret;
+	}
 	WRITE_ONCE(b->powered, true);
 	ane_fw_snapshot_engine(b);
 	/* A warm resume finds a suspended firmware's state, not reset values. */
 	if (cold_engine && !ane_fw_cold_engine_valid(&b->cold, b->soc)) {
-		dev_info(dev, "H17 ANE: engine or DART not in its reset state; refusing\n");
+		dev_info(dev, "H17 ANE: engine or DART not in its reset state; refusing (ctrl=%#x status=%#x rvbar=%#llx pending=%#x)\n",
+			 b->cold.control, b->cold.status, b->cold.rvbar, b->cold.pending);
+		for (unsigned int i = 0; i < ane_fw_dart_count(b->soc); i++)
+			dev_info(dev, "H17 ANE: DART%u ver=%#x prot=%#x lock=%#x err=%#x\n",
+				 i, b->cold.dart[i].version, b->cold.dart[i].protect,
+				 b->cold.dart[i].lock, b->cold.dart[i].error);
 		return -EPERM;
 	}
-	ane_wr64(b, 3, b->engine + 0x18a4000);
-	ane_fw_trace(b, 'P', b->engine + 0x18a4008, 3);
-	ret = readq_poll_timeout(b->engine + 0x18a4008, ce, (ce & 3) == 3, 1, 100000);
-	if (ret)
-		return ret;
-	ane_wr64(b, 3, b->engine + 0x18a4008);
-	if ((ane_rd64(b, b->engine + 0x18a4010) & 3) != 3 ||
-	    ane_rd64(b, b->engine + 0x18a4018))
-		return -EIO;
+	if (!b->soc->no_ce) {
+		ane_wr64(b, 3, b->engine + 0x18a4000);
+		ane_fw_trace(b, 'P', b->engine + 0x18a4008, 3);
+		ret = readq_poll_timeout(b->engine + 0x18a4008, ce, (ce & 3) == 3, 1, 100000);
+		if (ret)
+			return ret;
+		ane_wr64(b, 3, b->engine + 0x18a4008);
+		if ((ane_rd64(b, b->engine + 0x18a4010) & 3) != 3 ||
+		    ane_rd64(b, b->engine + 0x18a4018))
+			return -EIO;
+	}
 	ane_fw_apply_bridge_ops(b);
-	dev_dbg(dev, "ANE power: ANE_SYS on, child/PWGATE/CE ready\n");
+	dev_dbg(dev, "ANE power: ANE_SYS on, child/PWGATE%s ready\n",
+		b->soc->no_ce ? "" : "/CE");
 	return 0;
 }
 
@@ -3142,14 +3336,27 @@ static int ane_fw_prepare(struct ane_fw_backend *b)
 	ret = ane_fw_alloc_at(b, ANE_FW_HEAP_DVA, 15 * SZ_1M,
 			      IOMMU_READ | IOMMU_WRITE, &b->heap);
 	if (!ret)
-		dev_info(dev, "ANE map: reserved preload, SID0 on three DARTs, DAPF verified\n");
+		dev_info(dev, "ANE map: reserved preload, SID0 on %u DARTs, DAPF verified\n",
+			 ane_fw_dart_count(b->soc));
 	return ret;
 }
 
 static int ane_fw_scratch_wait(struct ane_fw_backend *b, unsigned int cell, u32 wanted)
 {
-	return ane_poll32(b, b->engine + b->soc->scratch + cell * 4, U32_MAX, wanted,
-			  100, 3000000);
+	void __iomem *reg = b->engine + b->soc->scratch + cell * 4;
+	u64 deadline;
+
+	if (!b->mbox)
+		return ane_poll32(b, reg, U32_MAX, wanted, 100, 3000000);
+	deadline = ktime_get_ns() + 3000000000ULL;
+	for (;;) {
+		ane_fw_mbox_drain(b);
+		if (ane_rd32(b, reg) == wanted)
+			return 0;
+		if (ktime_get_ns() >= deadline)
+			return -ETIMEDOUT;
+		usleep_range(50, 100);
+	}
 }
 
 static int ane_fw_boot(struct ane_fw_backend *b)
@@ -3162,6 +3369,7 @@ static int ane_fw_boot(struct ane_fw_backend *b)
 
 	/* A cold boot starts the firmware in Exclave mode again. */
 	b->exclave_mode_stopped = false;
+	ane_fw_mbox_reset(b);
 	for (i = 0; i < 8; i++)
 		ane_wr32(b, 0, scratch + i * 4);
 	ane_wr32(b, 1, scratch + 6 * 4);
@@ -3173,8 +3381,13 @@ static int ane_fw_boot(struct ane_fw_backend *b)
 		return ret;
 	dev_dbg(&b->pdev->dev, "ANE boot: READY\n");
 	if (ane_rd32(b, scratch) != 8 || ane_rd32(b, scratch + 4) != 0xc440 ||
-	    ane_rd32(b, scratch + 12) != 0xf00000 || ane_rd32(b, scratch + 16))
+	    ane_rd32(b, scratch + 12) != 0xf00000 || ane_rd32(b, scratch + 16)) {
+		dev_info(&b->pdev->dev, "ANE boot READY scratch mismatch: %#x %#x %#x %#x %#x\n",
+			 ane_rd32(b, scratch), ane_rd32(b, scratch + 4),
+			 ane_rd32(b, scratch + 8), ane_rd32(b, scratch + 12),
+			 ane_rd32(b, scratch + 16));
 		return -EPROTO;
+	}
 	put_unaligned_le64(b->ipc.dva, init + 8);
 	put_unaligned_le64(ANE_FW_SPAN, init + 0x10);
 	put_unaligned_le64(0xfc80000, init + 0x18);
@@ -3633,7 +3846,7 @@ static ssize_t ane_fw_stage_action(struct device *dev, const char *buf, size_t c
 			return -EBUSY;
 		/* PMGR only: ANE_SYS may be off, which makes the engine unreadable. */
 		ane_fw_snapshot_pmgr(b);
-		if (!ane_fw_cold_pmgr_valid(&b->cold, ane_fw_raw_boot())) {
+		if (!ane_fw_cold_pmgr_soc_valid(&b->cold, b->soc, ane_fw_raw_boot())) {
 			dev_info(dev, "H17 ANE: cold acquisition unproven (loader or child power state); refusing\n");
 			return -EPERM;
 		}
@@ -3659,7 +3872,7 @@ static ssize_t ane_fw_stage_action(struct device *dev, const char *buf, size_t c
 		bool have_data_pin;
 
 		ane_fw_snapshot_pmgr(b);
-		if (!ane_fw_cold_pmgr_valid(&b->cold, ane_fw_raw_boot())) {
+		if (!ane_fw_cold_pmgr_soc_valid(&b->cold, b->soc, ane_fw_raw_boot())) {
 			dev_info(dev, "H17 ANE: cold acquisition unproven (loader or child power state); refusing\n");
 			return -EPERM;
 		}
@@ -3835,7 +4048,7 @@ static void ane_fw_observer_free(struct ane_fw_backend *b)
 {
 	unsigned int i;
 
-	for (i = 0; i < ANE_FW_DARTS; i++)
+	for (i = 0; i < ANE_FW_DARTS_MAX; i++)
 		if (b->dart[i])
 			iounmap(b->dart[i]);
 	if (b->engine)
@@ -3846,6 +4059,8 @@ static void ane_fw_observer_free(struct ane_fw_backend *b)
 		free_irq(b->irq, b);
 	if (b->gate)
 		iounmap(b->gate);
+	if (b->mbox)
+		iounmap(b->mbox);
 	if (b->xl)
 		iounmap(b->xl);
 	apple_clpc_ane_put(b->clpc);
@@ -3874,14 +4089,17 @@ int ane_fw_staged_init(struct platform_device *pdev, const struct ane_fw_platfor
 	struct device_node *np = pdev->dev.of_node;
 	struct ane_fw_handoff handoff;
 	struct ane_fw_backend *b;
-	unsigned int i;
-	u32 dart_phandles[ANE_FW_DARTS];
+	unsigned int i, darts;
+	u32 dart_phandles[ANE_FW_DARTS_MAX];
 	int ret = -EINVAL, regs;
 
-	if (ane_backend || !ane_fw_platform_staged(soc) || soc->dapf_count > ANE_FW_DAPF_MAX)
+	if (ane_backend || !ane_fw_platform_staged(soc))
 		return -EOPNOTSUPP;
 	/* The firmware build the loader preloaded, if the SoC has several. */
 	soc = ane_fw_platform_build(np, soc);
+	darts = ane_fw_dart_count(soc);
+	if (soc->dapf_count > ANE_FW_DAPF_MAX || darts > ANE_FW_DARTS_MAX)
+		return -EOPNOTSUPP;
 	/* No hand-off (an older loader, a warm boot): leave the engine alone. */
 	if (!ane_fw_handoff_present(pdev, soc, &handoff))
 		return -ENODEV;
@@ -3938,9 +4156,9 @@ int ane_fw_staged_init(struct platform_device *pdev, const struct ane_fw_platfor
 		if (start > end || round_down(start, SZ_16K) != round_down(end, SZ_16K))
 			goto fail;
 	}
-	if (of_count_phandle_with_args(np, "iommus", "#iommu-cells") != ANE_FW_DARTS)
+	if (of_count_phandle_with_args(np, "iommus", "#iommu-cells") != darts)
 		goto fail;
-	for (i = 0; i < ANE_FW_DARTS; i++) {
+	for (i = 0; i < darts; i++) {
 		struct of_phandle_args args;
 
 		ret = of_parse_phandle_with_args(np, "iommus", "#iommu-cells", i, &args);
@@ -3976,6 +4194,12 @@ int ane_fw_staged_init(struct platform_device *pdev, const struct ane_fw_platfor
 		ret = ane_fw_window(b, 2, b->gate, np, 2);
 	if (ret)
 		goto fail;
+	if (soc->postoffice_mbox) {
+		b->mbox = of_iomap(np, 3);
+		ret = ane_fw_window(b, 3 + ANE_FW_DARTS_MAX, b->mbox, np, 3);
+		if (ret)
+			goto fail;
+	}
 	if (regs > soc->reg_count) {
 		b->xl = of_iomap(np, soc->reg_count);
 		if (!b->xl) {
@@ -3992,8 +4216,9 @@ int ane_fw_staged_init(struct platform_device *pdev, const struct ane_fw_platfor
 	handoff.pmgr = &b->cold;
 	handoff.crash_kernel = is_kdump_kernel();
 	if (!ane_fw_cold_handoff_valid(&handoff, soc)) {
-		dev_info(&pdev->dev, "H17 ANE: engine not cold (%s); leaving it alone\n",
-			 handoff.crash_kernel ? "kdump kernel" : "CPU or sub-block powered");
+		dev_info(&pdev->dev, "H17 ANE: engine not cold (%s; sys=%#x cpu=%#x sub=%#x); leaving it alone\n",
+			 handoff.crash_kernel ? "kdump kernel" : "CPU or sub-block powered",
+			 b->cold.sys, b->cold.cpu, b->cold.subblock);
 		ret = -ENODEV;
 		goto fail;
 	}

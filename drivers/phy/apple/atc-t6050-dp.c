@@ -99,6 +99,7 @@ enum combo_mode { COMBO_SAFE, COMBO_USB, COMBO_DP4, COMBO_DP2, COMBO_CIO };
 struct t6050_dp {
 	bool combo, usb_prepared, usb2_active, pipe_active, controller_active, cio_prepared;
 	bool pipe_tunnel;	/* the active PIPE is a USB4 router's USB3 tunnel */
+	bool usb2_device;	/* device mode chosen: USB2 starts without the host signature */
 	enum combo_mode combo_mode;
 	enum typec_orientation orientation;
 	struct phy *combo_phy[3];
@@ -1509,8 +1510,7 @@ int apple_t6050_phy_cio_usb(struct device *dev, enum apple_t6050_cio_usb step)
 		return 0;
 	case APPLE_T6050_CIO_USB_KEEP:
 		dp->cio_usb_kept = dp->cio_usb_parked = false;
-		if (!(of_machine_is_compatible("apple,j714s") ||
-		      of_machine_is_compatible("apple,j716c")) ||
+		if (!apple_t6050_sleep_described() ||
 		    !dp->cio_usb_host || dp->faulted ||
 		    dp->combo_mode != COMBO_CIO || !dp->cio_prepared || !dp->controller_active ||
 		    !dp->pipe_active || !dp->pipe_tunnel)

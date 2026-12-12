@@ -33,12 +33,28 @@ def check(root, output):
     # afk_send_command_common(); afk_send_command_timeout_len() wraps it.
     if 'static int afk_send_command_common(' in afk:
         sender=extract(afk,'static int afk_send_command_common(')+'\n'+sender
+    tx_lock='tx_lock,' if 'static int afk_epic_publish_locked(' in afk else ''
+    # The command's queueing, which a tunnel connect's gate may hold (dcp_dptx_send_gated()).
+    if 'static int afk_command_enqueue(' in afk:
+        start=afk.index('struct afk_command_send {')
+        queueing=afk[start:afk.index('};',start)+2].replace('struct completion *completion;','int *completion;')
+        if tx_lock:
+            queueing+=(
+                '\nstatic int afk_send_epic(struct apple_dcp_afkep *,u32,u16,int,int,u8,const void *,size_t);\n'
+                'static int afk_epic_publish_locked(struct apple_dcp_afkep *e,u32 channel,u16 tag,int type,int category,u8 subtype,const void *p,size_t n,u64 token,u32 *wptr,u64 *published)\n'
+                '{ int r=afk_send_epic(e,channel,tag,type,category,subtype,p,n);(void)token;assert(e->tx_lock);*wptr=tag;*published=!r;return r; }\n'
+                'static int afk_epic_ring(struct apple_dcp_afkep *e,u32 wptr) { (void)wptr;assert(e->tx_lock);return 0; }\n'
+            )
+        sender=(queueing+'\n'+extract(afk,'static int afk_command_enqueue(')+'\n'
+                '/* No tunnel connect here: every command is queued at once. */\n'
+                'static int dcp_dptx_send_gated(struct apple_dcp_afkep *ep,int (*enqueue)(void *),void *arg)\n'
+                '{ (void)ep;return enqueue(arg); }\n'+sender)
     if 'static int afk_tx_admit_locked(' in afk:
         sender=(extract(afk,'static int afk_tx_failed_under_tx_lock(')+'\n'+
                 extract(afk,'static int afk_tx_admit_locked(')+'\n'+sender)
     unit=unit[:unit.index('int main(void)')]
     unit=unit.replace('bool lock,stopping;',
-                      'bool lock,stopping,tx_paused,rx_paused,rx_failed;unsigned int tx_active;')
+                      'bool lock,'+tx_lock+'stopping,tx_paused,rx_paused,rx_failed;unsigned int tx_active;')
     unit=unit.replace('bool dcpext;',
                       'bool dcpext,afk_tx_lock,afk_tx_closed,afk_rx_failed,crashed;')
     unit=unit.replace('static unsigned int dma_frees,opens;',r'''
@@ -270,6 +286,10 @@ def check(root, output):
     #ifndef EOVERFLOW
     #define EOVERFLOW 75
     #endif
+    #ifndef le16_to_cpu
+    #define le16_to_cpu(x) (x)
+    #endif
+    struct epic_service_call { u8 _pad0[2];u16 group;u32 command,data_len,magic;u8 _pad1[48]; };
     static bool apple_rtkit_is_running(void *r) { (void)r;assert(!"T6030 dcpext diagnostic on H17P");return false; }
     static bool apple_rtkit_is_crashed(void *r) { (void)r;assert(!"T6030 dcpext diagnostic on H17P");return false; }
     '''+sender
@@ -347,7 +367,7 @@ def check(root, output):
     # The actual RX loop uses the real ring buffers instead of the diagnostic mock.
     queued=queued.replace('struct apple_dcp_afkep { struct { bool ready;u32 *rptr,*wptr; } txbfr,rxbfr;u8 *command_tags;',
                           'struct apple_dcp_afkep { u8 *command_tags;',1)
-    queued=queued.replace('struct apple_dcp_afkep { u8 *command_tags;bool lock,stopping,tx_paused,rx_paused,rx_failed;unsigned int tx_active;',
+    queued=queued.replace('struct apple_dcp_afkep { u8 *command_tags;bool lock,'+tx_lock+'stopping,tx_paused,rx_paused,rx_failed;unsigned int tx_active;',
                           'typedef u32 __le32;\n'+extract(afh,'struct afk_ringbuffer {')+';\n'
                           'struct apple_dcp_afkep { u8 *command_tags;int started,stopped;struct afk_ringbuffer txbfr,rxbfr;void *debugfs_entry;bool lock,stopping,tx_paused,rx_paused,rx_failed;unsigned int tx_active;u32 rx_head,rx_count,rx_admitted;')
     queued=queued.replace('bool external_physically_absent,hpd_mutex,quiescing,typec_cable_connected;',

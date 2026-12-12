@@ -473,6 +473,10 @@ struct ane_h16_session {
 	 * the firmware work of its own, so gating stays off until it is unset.
 	 */
 	bool peer;
+	/* Peer mcache size and spill DSID configured in this firmware epoch. */
+	bool mcache_ready;
+	bool mcache_dsid_set;
+	u32 mcache_size;
 	/* Reports served outside any request with no request waiting for them. */
 	u64 peer_reports;
 	/* Consecutive peer channel IRQs with no channel or mailbox work. */

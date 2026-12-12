@@ -291,8 +291,7 @@ int dcp_peer_hints_26_6(struct apple_dcp *dcp, struct dptx_port *port,
 		return -EINVAL;
 	memcpy(reply, data, sizeof(*r));
 	r->status = 0;
-	if (!of_device_is_compatible(dcp->dev->of_node, "apple,t6041-dcpext") ||
-	    port->unit || !dcp->crtc)
+	if (!dcp->hw.external_processor || port->unit || !dcp->crtc)
 		return 0;
 
 	width = get_unaligned_le32(r->hints + 0x38);
@@ -325,7 +324,8 @@ int dcp_peer_hints_26_6(struct apple_dcp *dcp, struct dptx_port *port,
 			u32 why;
 
 			if (!p || p == dcp ||
-			    !of_device_is_compatible(p->dev->of_node, "apple,t6041-dcpext"))
+			    p->fw_compat != DCP_FIRMWARE_V_26_6_DESKTOP ||
+			    !p->hw.external_processor)
 				continue;
 			why = dcp_peer_reject_26_6(dcp, p);
 			dev_dbg(dcp->dev, "peer candidate %s endpoint %u: reject %#x\n",
