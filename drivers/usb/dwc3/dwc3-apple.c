@@ -142,6 +142,7 @@ MODULE_PARM_DESC(s2idle_stop,
  * @usb3_setup_strict: A failed USB3 PHY setup must not start xHCI
  * @usb3_no_u3: The USB3 PHY does not bring a SuperSpeed link back from U3 in a host
  * @usb3_pipe_reset: The USB3 PIPE is reset after the role is set
+ * @usb3_host_pipe_reset: The USB3 PIPE is reset after a host's routing left until xHCI has reset
  * @ss_port: The SuperSpeed device of a Type-C host is looked for after a sleep
  * @shutdown_exit: A shutdown tears the core down
  * @sleep_cio_wait: Wait for the Type-C controller to set CIO back up after sleep (-ENOLINK)
@@ -153,6 +154,7 @@ struct dwc3_apple_hw {
 	bool usb3_setup_strict;
 	bool usb3_no_u3;
 	bool usb3_pipe_reset;
+	bool usb3_host_pipe_reset;
 	bool ss_port;
 	bool shutdown_exit;
 	bool sleep_cio_wait;
@@ -1155,7 +1157,10 @@ restore_usb2_mode:
 
 /*
  * The T6040 core came up against the dummy PHY: reset its USB3 PIPE side once the PIPE has
- * moved, as the tested bring-up does (USB2 is not affected).
+ * moved, as the tested bring-up does (USB2 is not affected). A T8103 core whose xhci_reset()
+ * ran on the dummy PHY does not resynchronise its USB3 side with the PHY routed afterwards
+ * either: its SuperSpeed root port stays in reset in Rx.Detect (PORTSC.PR) and every partner
+ * falls back to USB2.
  */
 static void dwc3_apple_usb3_pipe_reset(struct dwc3_apple *appledwc)
 {
@@ -1230,7 +1235,8 @@ static int dwc3_apple_route_usb3(struct dwc3_apple *appledwc, enum phy_mode mode
 		 */
 		appledwc->dwc.dis_u3_susphy_quirk = true;
 		dwc3_enable_susphy(&appledwc->dwc, true);
-	} else if (host && appledwc->usb3_phy && appledwc->hw->usb3_pipe_reset) {
+	} else if (host && appledwc->usb3_phy &&
+		   (appledwc->hw->usb3_pipe_reset || appledwc->hw->usb3_host_pipe_reset)) {
 		/* A device role leaves the PIPE parked: nothing moved, nothing to reset. */
 		dwc3_apple_usb3_pipe_reset(appledwc);
 	}
@@ -3049,7 +3055,9 @@ static void dwc3_apple_shutdown(struct platform_device *pdev)
 			"Shutdown retains incomplete PHY/reset ownership: %d\n", ret);
 }
 
-static const struct dwc3_apple_hw dwc3_apple_t8103_hw = { };
+static const struct dwc3_apple_hw dwc3_apple_t8103_hw = {
+	.usb3_host_pipe_reset = true,
+};
 
 static const struct dwc3_apple_hw dwc3_apple_t8132_hw = {
 	.host_first = true,
