@@ -426,7 +426,129 @@ static void deauth_request_check_test(struct kunit *test)
 			-EOPNOTSUPP);
 }
 
+static void ps_take_pending(struct work_struct *work)
+{
+	struct centauri_t6050_wifi *wifi =
+		container_of(to_delayed_work(work), struct centauri_t6050_wifi,
+			     ps_work);
+
+	atomic_xchg(&wifi->ps_burst_requested, 0);
+}
+
+static void ps_restore_activity_test(struct kunit *test)
+{
+	struct centauri_t6050_wifi *wifi;
+
+	wifi = kunit_kzalloc(test, sizeof(*wifi), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, wifi);
+	INIT_DELAYED_WORK(&wifi->ps_work, ps_take_pending);
+	wifi->ps_user = true;
+	wifi->ps_suppressed = true;
+
+	/* A reply during restore leaves the request for the running worker. */
+	ps_note(wifi, &wifi->ps_rx, 1, true);
+	KUNIT_EXPECT_EQ(test, atomic_read(&wifi->ps_burst_requested), 0);
+	ps_note(wifi, &wifi->ps_tx, 1, true);
+	KUNIT_EXPECT_EQ(test, atomic_read(&wifi->ps_burst_requested), 1);
+	ps_end_hold(wifi);
+	flush_delayed_work(&wifi->ps_work);
+	KUNIT_EXPECT_FALSE(test, wifi->ps_suppressed);
+	KUNIT_EXPECT_EQ(test, atomic_read(&wifi->ps_burst_requested), 0);
+}
+
+static void ps_suspend_abort_test(struct kunit *test)
+{
+	struct centauri_t6050_wifi *wifi;
+
+	wifi = kunit_kzalloc(test, sizeof(*wifi), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, wifi);
+	INIT_DELAYED_WORK(&wifi->ps_work, ps_take_pending);
+
+	/* The first suspend cancellation left a request but no active hold. */
+	atomic_set(&wifi->ps_burst_requested, 1);
+	ps_restart(wifi);
+	flush_delayed_work(&wifi->ps_work);
+	KUNIT_EXPECT_EQ(test, atomic_read(&wifi->ps_burst_requested), 0);
+}
+
+static void ps_unicast_policy_test(struct kunit *test)
+{
+	struct centauri_wifi_ps_window tx = {}, rx = {};
+	unsigned long now = HZ;
+	int i;
+
+	/* One-way keepalives amid incoming group traffic never start a hold. */
+	for (i = 0; i < 4; i++, now += HZ) {
+		KUNIT_EXPECT_FALSE(test, ps_activity(&rx, &tx, 1, now, 4, false));
+		KUNIT_EXPECT_FALSE(test, ps_activity(&tx, &rx, 1, now, 1, true));
+	}
+
+	/* Stale TX and a fresh group TX cannot pair with a unicast RX. */
+	KUNIT_EXPECT_FALSE(test, ps_activity(&tx, &rx, 1, now, 1, false));
+	KUNIT_EXPECT_FALSE(test, ps_activity(&rx, &tx, 1, now, 1, true));
+	KUNIT_EXPECT_FALSE(test, ps_activity(&tx, &rx, 1, now + PS_WINDOW + 1, 1, true));
+
+	/* Either side can initiate an exchange, even across a window boundary. */
+	now += HZ;
+	KUNIT_EXPECT_FALSE(test, ps_activity(&tx, &rx, 1, now, 1, true));
+	KUNIT_EXPECT_TRUE(test, ps_activity(&rx, &tx, 1, now + PS_WINDOW, 1, true));
+	now += HZ;
+	KUNIT_EXPECT_FALSE(test, ps_activity(&rx, &tx, 1, now, 1, true));
+	KUNIT_EXPECT_TRUE(test, ps_activity(&tx, &rx, 1, now, 1, true));
+}
+
+static void ps_activity_test(struct kunit *test)
+{
+	struct centauri_wifi_ps_window rx = {}, tx = {};
+	unsigned long now = ULONG_MAX - HZ;
+	int i;
+
+	/* Sparse incoming requests with prompt replies across jiffies wrap. */
+	for (i = 0; i < 3; i++, now += HZ) {
+		KUNIT_EXPECT_FALSE(test, ps_activity(&rx, &tx, 1, now, 1, true));
+		KUNIT_EXPECT_TRUE(test, ps_activity(&tx, &rx, 1, now + 1, 1, true));
+	}
+
+	/* Volume alone still triggers a hold in a single window and generation. */
+	KUNIT_EXPECT_FALSE(test, ps_activity(&rx, &tx, 1, now, PS_BUSY_FRAMES - 1, false));
+	KUNIT_EXPECT_FALSE(test, ps_activity(&rx, &tx, 2, now, 1, false));
+	now += PS_WINDOW + 1;
+	KUNIT_EXPECT_FALSE(test, ps_activity(&rx, &tx, 2, now, PS_BUSY_FRAMES - 1, false));
+	KUNIT_EXPECT_TRUE(test, ps_activity(&rx, &tx, 2, now, 1, false));
+	KUNIT_EXPECT_FALSE(test, ps_activity(&rx, &tx, 2, now, 1, false));
+}
+
+static void ps_invalidate_test(struct kunit *test)
+{
+	struct centauri_t6050_wifi *wifi;
+
+	wifi = kunit_kzalloc(test, sizeof(*wifi), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, wifi);
+	spin_lock_init(&wifi->data_tx_lock);
+	spin_lock_init(&wifi->data_rx_lock);
+	wifi->ps_user = true;
+	wifi->ps_suppressed = true;
+	ps_note(wifi, &wifi->ps_tx, 1, true);
+	ps_note(wifi, &wifi->ps_rx, 1, true);
+	KUNIT_EXPECT_EQ(test, atomic_read(&wifi->ps_burst_requested), 1);
+
+	ps_invalidate(wifi);
+	KUNIT_EXPECT_EQ(test, wifi->ps_tx.last_unicast, 0UL);
+	KUNIT_EXPECT_EQ(test, wifi->ps_rx.last_unicast, 0UL);
+	ps_note(wifi, &wifi->ps_tx, 1, true);
+	KUNIT_EXPECT_EQ(test, atomic_read(&wifi->ps_burst_requested), 0);
+
+	wifi->ps_user = false;
+	ps_note(wifi, &wifi->ps_rx, PS_BUSY_FRAMES, true);
+	KUNIT_EXPECT_EQ(test, atomic_read(&wifi->ps_burst_requested), 0);
+}
+
 static struct kunit_case centauri_t6050_wifi_test_cases[] = {
+	KUNIT_CASE(ps_unicast_policy_test),
+	KUNIT_CASE(ps_invalidate_test),
+	KUNIT_CASE(ps_activity_test),
+	KUNIT_CASE(ps_suspend_abort_test),
+	KUNIT_CASE(ps_restore_activity_test),
 	KUNIT_CASE_PARAM(connect_classify_test, connect_case_gen_params),
 	KUNIT_CASE(connect_band_test),
 	KUNIT_CASE(connect_roam_state_test),

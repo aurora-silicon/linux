@@ -99,7 +99,7 @@ struct centauri_wifi_disconnect_receipt {
  * counted under another ps_gen (gen) starts over.
  */
 struct centauri_wifi_ps_window {
-	unsigned long start;
+	unsigned long start, last_unicast;
 	unsigned int frames, gen;
 };
 
@@ -616,6 +616,10 @@ static bool data_ready(struct centauri_t6050_wifi *wifi, unsigned int bit)
 	return false;
 }
 
+static void ps_note(struct centauri_t6050_wifi *wifi,
+		    struct centauri_wifi_ps_window *window, unsigned int frames,
+		    bool unicast);
+
 /*
  * Take up to @budget frames off the data RX completion ring and post their
  * buffers back. With @napi the frames go to @frames for GRO; without (the
@@ -627,7 +631,7 @@ static int data_rx_collect(struct centauri_t6050_wifi *wifi,
 {
 	u16 head, tail, post;
 	int processed = 0;
-	bool deliver, stopped_early = false;
+	bool deliver, stopped_early = false, unicast = false;
 
 	if (drained)
 		*drained = false;
@@ -683,6 +687,8 @@ static int data_rx_collect(struct centauri_t6050_wifi *wifi,
 					     frame_length);
 				skb->protocol =
 					eth_type_trans(skb, wifi->netdev);
+				if (skb->pkt_type == PACKET_HOST)
+					unicast = true;
 				skb->ip_summed = CHECKSUM_NONE;
 				wifi->netdev->stats.rx_packets++;
 				wifi->netdev->stats.rx_bytes += frame_length;
@@ -711,6 +717,8 @@ static int data_rx_collect(struct centauri_t6050_wifi *wifi,
 	}
 	if (drained && !stopped_early && tail == head)
 		*drained = true;
+	if (napi && processed)
+		ps_note(wifi, &wifi->ps_rx, processed, unicast);
 	return processed;
 }
 
@@ -926,10 +934,9 @@ static void data_tx_run(struct centauri_t6050_wifi *wifi, bool defer,
 }
 
 /*
- * Power save costs throughput and latency while frames flow: hold it off
- * (ps_worker()) as soon as one direction carries PS_BUSY_FRAMES in a
- * PS_WINDOW, and give it back after PS_IDLE_TIME below PS_IDLE_FRAMES a
- * second. Nothing is held off while cfg80211 has power save off.
+ * A request and reply may never fill a window. Count unicast traffic in
+ * both directions within PS_WINDOW as a burst too, whichever comes first.
+ * A one-way keepalive or group discovery alone cannot renew a hold this way.
  */
 #define PS_WINDOW (HZ / 4)
 #define PS_BUSY_FRAMES 64
@@ -937,26 +944,55 @@ static void data_tx_run(struct centauri_t6050_wifi *wifi, bool defer,
 #define PS_IDLE_TIME (2 * HZ)
 #define PS_SAMPLE (HZ / 2)
 
-/* Count frames of one direction. Caller holds that direction's lock. */
-static void ps_note(struct centauri_t6050_wifi *wifi,
-		    struct centauri_wifi_ps_window *window, unsigned int frames)
+static bool ps_activity(struct centauri_wifi_ps_window *window,
+			const struct centauri_wifi_ps_window *other, unsigned int gen,
+			unsigned long now, unsigned int frames, bool unicast)
 {
-	unsigned int gen = READ_ONCE(wifi->ps_gen);
+	bool exchange = false;
 
-	if (window->gen != gen ||
-	    time_after(jiffies, window->start + PS_WINDOW)) {
-		window->start = jiffies;
+	if (unicast) {
+		unsigned long last;
+
+		/*
+		 * Each direction owns its timestamp. A simultaneous unrelated
+		 * packet can be missed; this hint never nests the ring locks.
+		 */
+		WRITE_ONCE(window->last_unicast, now);
+		last = READ_ONCE(other->last_unicast);
+		exchange = last && now - last <= PS_WINDOW;
+	}
+	if (window->gen != gen || time_after(now, window->start + PS_WINDOW)) {
+		window->start = now;
 		window->frames = 0;
 		window->gen = gen;
 	}
 	window->frames += frames;
-	if (window->frames >= PS_BUSY_FRAMES && READ_ONCE(wifi->ps_user) &&
-	    !READ_ONCE(wifi->ps_suppressed)) {
-		window->frames = 0;
-		atomic_set(&wifi->ps_burst_requested, 1);
-		/* Now, ahead of a stale sample still waiting. */
+	if (!exchange && window->frames < PS_BUSY_FRAMES)
+		return false;
+	window->frames = 0;
+	return true;
+}
+
+/* Caller holds that direction's lock. */
+static void ps_note(struct centauri_t6050_wifi *wifi,
+		    struct centauri_wifi_ps_window *window, unsigned int frames,
+		    bool unicast)
+{
+	struct centauri_wifi_ps_window *other =
+		window == &wifi->ps_tx ? &wifi->ps_rx : &wifi->ps_tx;
+
+	if (!READ_ONCE(wifi->ps_user) ||
+	    !ps_activity(window, other, READ_ONCE(wifi->ps_gen), jiffies, frames, unicast))
+		return;
+
+	/* Coalesce activity until the next sample while already awake. */
+	if (atomic_read(&wifi->ps_burst_requested))
+		return;
+	/* Publish before checking the hold, paired with ps_worker(). */
+	if (atomic_xchg(&wifi->ps_burst_requested, 1))
+		return;
+	if (!READ_ONCE(wifi->ps_suppressed))
 		mod_delayed_work(system_percpu_wq, &wifi->ps_work, 0);
-	}
 }
 
 /*
@@ -970,9 +1006,11 @@ static void ps_invalidate(struct centauri_t6050_wifi *wifi)
 	WRITE_ONCE(wifi->ps_gen, wifi->ps_gen + 1);
 	spin_lock_bh(&wifi->data_tx_lock);
 	wifi->ps_tx.frames = 0;
+	WRITE_ONCE(wifi->ps_tx.last_unicast, 0);
 	spin_unlock_bh(&wifi->data_tx_lock);
 	spin_lock_bh(&wifi->data_rx_lock);
 	wifi->ps_rx.frames = 0;
+	WRITE_ONCE(wifi->ps_rx.last_unicast, 0);
 	spin_unlock_bh(&wifi->data_rx_lock);
 	atomic_set(&wifi->ps_burst_requested, 0);
 }
@@ -1017,8 +1055,6 @@ static int rx_poll(struct napi_struct *napi, int budget)
 	__skb_queue_head_init(&frames);
 	spin_lock(&wifi->data_rx_lock);
 	done = data_rx_collect(wifi, napi, budget, &frames, &rx_drained);
-	if (done)
-		ps_note(wifi, &wifi->ps_rx, done);
 	spin_unlock(&wifi->data_rx_lock);
 	/*
 	 * Outside the lock: a frame's delivery may transmit (a TCP ACK), which
@@ -3603,6 +3639,18 @@ static int alpha_resume_locked(struct centauri_t6050_wifi *wifi)
 	return 0;
 }
 
+static void ps_end_hold(struct centauri_t6050_wifi *wifi)
+{
+	WRITE_ONCE(wifi->ps_suppressed, false);
+	/*
+	 * Pair with atomic_xchg() in ps_note(). Either it sees the hold
+	 * end or we see activity that arrived during the restore.
+	 */
+	smp_mb();
+	if (atomic_read(&wifi->ps_burst_requested))
+		mod_delayed_work(system_percpu_wq, &wifi->ps_work, 0);
+}
+
 /*
  * Hold power save off when ps_note() reports a burst, and give it back once
  * the link has been idle for PS_IDLE_TIME, is gone, or the hold went stale
@@ -3644,7 +3692,7 @@ static void ps_worker(struct work_struct *work)
 		rearm = true;
 	} else {
 		elapsed = now - wifi->ps_sampled_at;
-		if ((frames - wifi->ps_frames) * HZ >= PS_IDLE_FRAMES * elapsed)
+		if (burst || (frames - wifi->ps_frames) * HZ >= PS_IDLE_FRAMES * elapsed)
 			wifi->ps_busy_at = now;
 		rearm = wifi->ps_user && wifi->connected &&
 			wifi->ps_hold_gen == wifi->ps_gen &&
@@ -3659,7 +3707,7 @@ static void ps_worker(struct work_struct *work)
 			 */
 			if (!ret || wifi->command_failed ||
 			    READ_ONCE(wifi->stopping))
-				WRITE_ONCE(wifi->ps_suppressed, false);
+				ps_end_hold(wifi);
 			else
 				rearm = wifi->connected;
 		}
@@ -3674,7 +3722,8 @@ out:
 
 static void ps_restart(struct centauri_t6050_wifi *wifi)
 {
-	if (READ_ONCE(wifi->ps_suppressed))
+	/* An aborted suspend can cancel the worker before it takes a burst. */
+	if (READ_ONCE(wifi->ps_suppressed) || atomic_read(&wifi->ps_burst_requested))
 		schedule_delayed_work(&wifi->ps_work, 0);
 }
 
@@ -3747,6 +3796,9 @@ static int alpha_suspend(struct centauri_t6050 *c,
 	mutex_lock(&wifi->lock);
 	ret = alpha_transport_state(wifi, true);
 	if (!ret) {
+		/* Both rings are quiesced. Jiffies do not count time asleep. */
+		wifi->ps_rx.last_unicast = 0;
+		wifi->ps_tx.last_unicast = 0;
 		wifi->transport_sleep_sent = true;
 		mutex_unlock(&wifi->lock);
 		rtnl_unlock();
@@ -4795,7 +4847,7 @@ static netdev_tx_t net_transmit(struct sk_buff *skb, struct net_device *netdev)
 	 * batch: the stack says when more frames follow.
 	 */
 	skb_queue_tail(&wifi->data_tx_queue, skb);
-	ps_note(wifi, &wifi->ps_tx, 1);
+	ps_note(wifi, &wifi->ps_tx, 1, !is_multicast_ether_addr(skb->data));
 	data_tx_run(wifi, more, NULL);
 	if (skb_queue_len(&wifi->data_tx_queue) >= DATA_TX_QUEUE_LIMIT) {
 		netif_stop_queue(netdev);
