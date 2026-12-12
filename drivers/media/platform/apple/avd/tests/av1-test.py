@@ -84,8 +84,11 @@ struct device;
 struct v4l2_ctrl {unsigned int id; unsigned int elems, elem_size; union {void *p;} p_cur;};
 static void v4l2_ctrl_lock(struct v4l2_ctrl *c){(void)c;}
 static void v4l2_ctrl_unlock(struct v4l2_ctrl *c){(void)c;}
+#define IS_ENABLED(x) 0
 static void *kmemdup_array(const void *p,size_t n,size_t size,int f){
  (void)f;void *d=calloc(n?n:1,size);if(d)memcpy(d,p,n*size);return d;}
+static void *krealloc_array(void *p,size_t n,size_t size,int f){
+ (void)f;if(n&&size>SIZE_MAX/n)return NULL;return realloc(p,n?n*size:1);}
 /* The run-time format check has its own KUnit suite (avd-fmt-test.c). */
 static int avd_check_run_image_fmt(struct avd_ctx *ctx,int f){(void)ctx;(void)f;return 0;}
 struct v4l2_ctrl_ref {struct v4l2_ctrl_ref *next; struct v4l2_ctrl *ctrl; bool p_req_valid; union {void *p;} p_req;};

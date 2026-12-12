@@ -679,7 +679,7 @@ int main(void) {
  for(unsigned int b=0;b<2;b++) {
   struct avd_h264_bufs *buf=&hc.bank[b].bufs;
   free(buf->inst.cpu);free(buf->pipe_state.cpu);free(buf->above_info.cpu);free(buf->ip_above.cpu);
-  free(buf->lf_above.cpu);free(buf->lf_above_info.cpu);free(buf->mv_above_info.cpu);free(hc.bank[b].slices);free(programs[b].cpu);
+  free(buf->lf_above.cpu);free(buf->lf_above_info.cpu);free(buf->mv_above_info.cpu);for(size_t s=0;s<hc.bank[b].alloc_slice_num;s++)free(hc.bank[b].slices[s].cpu);free(hc.bank[b].slices);free(programs[b].cpu);
  }
  puts("PASS: production H.264 prepare: VALID/inactive count, two-bank HOLD/rejection/final submission, PP retirement ownership");
 }
