@@ -11941,6 +11941,22 @@ static const char *dcp_external_sleep_vetoed(struct apple_dcp *dcp)
 	return NULL;
 }
 
+/*
+ * On J314s the deep sleep resets dcpext1, but the 13.5 resume path
+ * cannot restart it. With a DP Alt Mode display attached the machine
+ * can fail to wake altogether. Check before the Type-C stack suspends
+ * and loses the attachment state. Leave s2idle available.
+ */
+static bool dcp_j314s_dp_sleep_veto(struct apple_dcp *dcp, bool deep)
+{
+	struct apple_dcp_typec_route *route = READ_ONCE(dcp->active_typec_route);
+
+	return deep && dcp->fw_compat == DCP_FIRMWARE_V_13_5 &&
+	       dcp->fixed_connector_type == DRM_MODE_CONNECTOR_USB &&
+	       READ_ONCE(dcp->typec_cable_connected) &&
+	       (!route || !READ_ONCE(route->tunnel));
+}
+
 /* dpm_prepare completes for every device before any dpm_suspend callback.
  * Veto early so Thunderbolt cannot tear down a working tunnel first. The
  * same HPD lock serializes this gate against explicit firmware startup.
@@ -11970,6 +11986,12 @@ static int dcp_platform_prepare(struct device *dev)
 
 	if (READ_ONCE(dcp->sleep_cold_stopped))
 		return 0;
+
+	if (of_machine_is_compatible("apple,j314s") &&
+	    dcp_j314s_dp_sleep_veto(dcp, pm_suspend_via_firmware() && !apple_sleep_dry_run())) {
+		dev_warn(dev, "refusing deep sleep with USB-C DP attached on J314s, use s2idle\n");
+		return -EBUSY;
+	}
 
 	if (dcp) {
 		ret = dcp_v27_dpms_prepare(dcp, deep_v27);
