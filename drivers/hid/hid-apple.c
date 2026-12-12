@@ -442,7 +442,7 @@ static int hidinput_apple_event(struct hid_device *hid, struct input_dev *input,
 	const struct apple_key_translation *trans, *table;
 	bool internal = hid->bus == BUS_HOST || hid->bus == BUS_SPI;
 	unsigned int mode = READ_ONCE(fnmode);
-	bool do_translate;
+	bool do_translate, was_pressed;
 	u16 code = usage->code;
 	unsigned int real_fnmode;
 
@@ -485,8 +485,8 @@ static int hidinput_apple_event(struct hid_device *hid, struct input_dev *input,
 		if (asc->iso_swap)
 			code = trans->to;
 	}
-	if (internal || trans)
-		__assign_bit(usage->code, asc->pressed_keys, value);
+	was_pressed = test_bit(usage->code, asc->pressed_keys);
+	__assign_bit(usage->code, asc->pressed_keys, value);
 
 	if (swap_opt_cmd) {
 		if (swap_opt_cmd == 2)
@@ -508,8 +508,12 @@ static int hidinput_apple_event(struct hid_device *hid, struct input_dev *input,
 	if (code == KEY_FN)
 		asc->fn_on = !!value;
 
-	/* A mode change must not strand a key pressed with translation enabled. */
-	if (real_fnmode || internal) {
+	/* A translated key may still hold this direct key down. */
+	if (!value && test_bit(code, asc->pressed_fn))
+		return 1;
+
+	/* Match repeats and releases even if fnmode was disabled. */
+	if (real_fnmode || was_pressed) {
 		switch (hid->bus) {
 		case BUS_HOST:
 		case BUS_SPI:
@@ -580,14 +584,10 @@ static int hidinput_apple_event(struct hid_device *hid, struct input_dev *input,
 		trans = apple_find_translation(table, code);
 
 		if (trans) {
-			/* No two entries in an internal table share a target. */
-			bool mapped = test_bit(trans->to, internal ? asc->pressed_fn : input->key);
-
-			if (test_bit(trans->from, input->key))
-				code = trans->from;
-			else if (mapped)
+			/* Each Fn table maps at most one source to each target. */
+			if (test_bit(trans->to, asc->pressed_fn))
 				code = trans->to;
-			else if (real_fnmode && (!internal || value)) {
+			else if (value && !was_pressed) {
 				if (trans->flags & APPLE_FLAG_FKEY) {
 					switch (real_fnmode) {
 					case 1:
@@ -617,20 +617,15 @@ static int hidinput_apple_event(struct hid_device *hid, struct input_dev *input,
 			}
 		}
 
-		/* Release a shared target only when both sources are up. */
-		if (internal) {
-			if (trans && code == trans->to) {
-				__assign_bit(code, asc->pressed_fn, value);
-				if (!value && test_bit(code, asc->pressed_keys))
-					return 1;
-			} else if (!value && test_bit(code, asc->pressed_fn)) {
+		if (trans && code == trans->to) {
+			__assign_bit(code, asc->pressed_fn, value);
+			if (!value && test_bit(code, asc->pressed_keys))
 				return 1;
-			}
 		}
 
 		if (asc->quirks & APPLE_NUMLOCK_EMULATION &&
-				(test_bit(code, asc->pressed_numlock) ||
-				test_bit(LED_NUML, input->led))) {
+		    (test_bit(code, asc->pressed_numlock) ||
+		     (value && !was_pressed && test_bit(LED_NUML, input->led)))) {
 			trans = apple_find_translation(powerbook_numlock_keys, code);
 
 			if (trans) {
