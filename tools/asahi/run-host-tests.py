@@ -192,7 +192,8 @@ ASAHI_TESTS = {
     'nouveau-gp10x-iccsense-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-fxp8-8',
                                    'drop-signed-shunt',
-                                   'drop-pascal-plm-gate'), out()),
+                                   'drop-pascal-plm-gate',
+                                   'swallow-power-error'), out()),
     'nouveau-gp10x-pcie-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-gen5-speed-clamp',
                                    'drop-gp100-ver-bit16',

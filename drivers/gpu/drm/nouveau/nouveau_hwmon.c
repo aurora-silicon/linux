@@ -512,6 +512,7 @@ nouveau_power_read(struct device *dev, u32 attr, int channel, long *val)
 	struct drm_device *drm_dev = dev_get_drvdata(dev);
 	struct nouveau_drm *drm = nouveau_drm(drm_dev);
 	struct nvkm_iccsense *iccsense = nvxx_iccsense(drm);
+	int power;
 
 	if (!iccsense)
 		return -EOPNOTSUPP;
@@ -520,7 +521,10 @@ nouveau_power_read(struct device *dev, u32 attr, int channel, long *val)
 	case hwmon_power_input:
 		if (drm_dev->switch_power_state != DRM_SWITCH_POWER_ON)
 			return -EINVAL;
-		*val = nvkm_iccsense_read_all(iccsense);
+		power = nvkm_iccsense_read_all(iccsense);
+		if (power < 0)
+			return power;
+		*val = power;
 		break;
 	case hwmon_power_max:
 		*val = (long)iccsense->power_w_max * 1000L;
