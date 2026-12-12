@@ -2999,14 +2999,10 @@
 };
 
 /*
- * Allow ps_atc3_common and ps_atc3_usb_aon to power off when dcpext0, atcphy3,
- * and atcphy3_xbar are all idle-suspended. On J614c/J616c ATC3 is HDMI-only
- * (no USB controller), and HDMI HPD/power rails live on AOP pinctrl and SMC.
+ * Let the common domain follow the HDMI PHY and its crossbar. Keep
+ * ps_atc3_usb_aon on even without a USB controller. The HDMI PHY's
+ * wrapper needs it before the first DP link can be set up.
  */
 &ps_atc3_common {
-	/delete-property/ apple,always-on;
-};
-
-&ps_atc3_usb_aon {
 	/delete-property/ apple,always-on;
 };
