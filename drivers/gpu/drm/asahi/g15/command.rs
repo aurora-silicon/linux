@@ -673,6 +673,8 @@ impl Prepared<'_> {
         };
         let mut commands = KVec::with_capacity(resolved.len(), GFP_KERNEL)?;
         let mut compute = KVec::new();
+        // The VM stays read-locked, so a list checked once stays valid for later commands.
+        let mut compute_checked = false;
         let mut index = 0;
         for entry in stream(bytes) {
             let entry = entry?;
@@ -681,7 +683,10 @@ impl Prepared<'_> {
                     // Validated readable, never serialized on G15.
                     check_attachments(&mut *context.vm, &attachment_list(entry.payload)?, false)?;
                 }
-                SET_COMPUTE_ATTACHMENTS => compute = attachment_list(entry.payload)?,
+                SET_COMPUTE_ATTACHMENTS => {
+                    compute = attachment_list(entry.payload)?;
+                    compute_checked = false;
+                }
                 CMD_RENDER => {
                     let cmd: uapi::drm_asahi_cmd_render = payload(entry.payload)?;
                     check_render(&mut context, &cmd)?;
@@ -699,7 +704,9 @@ impl Prepared<'_> {
                 }
                 CMD_COMPUTE => {
                     let cmd: uapi::drm_asahi_cmd_compute = payload(entry.payload)?;
-                    check_compute(&mut context, &cmd, &compute)?;
+                    let unchecked: &[_] = if compute_checked { &[] } else { &compute };
+                    check_compute(&mut context, &cmd, unchecked)?;
+                    compute_checked = true;
                     let slots = resolved.get(index).ok_or(EINVAL)?;
                     commands.push(
                         Command::Compute(KBox::new(
