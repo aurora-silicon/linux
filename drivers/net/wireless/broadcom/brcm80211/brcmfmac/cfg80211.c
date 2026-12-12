@@ -704,6 +704,19 @@ void brcmf_cfg80211_awdl_stop(struct brcmf_cfg80211_info *cfg)
 	wiphy_unlock(cfg->wiphy);
 }
 
+/*
+ * The join watchdog holds up the primary interface, which brcmf_detach()
+ * removes before it detaches cfg80211; a timer that fires from then on has no
+ * interface to give the join up on. brcmf_detach() stops it before its
+ * interface loop, and brcmf_cfg80211_detach() once more for every other path.
+ */
+void brcmf_cfg80211_join_watchdog_stop(struct brcmf_cfg80211_info *cfg)
+{
+	wiphy_lock(cfg->wiphy);
+	wiphy_delayed_work_cancel(cfg->wiphy, &cfg->join_watchdog);
+	wiphy_unlock(cfg->wiphy);
+}
+
 static void brcmf_awdl_timeout(struct wiphy *wiphy, struct wiphy_work *work)
 {
 	struct brcmf_cfg80211_info *cfg =
@@ -8453,13 +8466,24 @@ static void brcmf_join_watchdog_worker(struct wiphy *wiphy,
 	struct brcmf_cfg80211_info *cfg =
 		container_of(work, struct brcmf_cfg80211_info,
 			     join_watchdog.work);
-	struct net_device *ndev = cfg_to_ndev(cfg);
-	struct brcmf_if *ifp = netdev_priv(ndev);
-	struct brcmf_cfg80211_vif *vif = ifp->vif;
+	struct brcmf_if *ifp;
+	struct net_device *ndev;
+	struct brcmf_cfg80211_vif *vif;
 	struct brcmf_event_msg e = {};
 	unsigned long left;
 	bool unanswered;
 	bool connected;
+
+	/*
+	 * The watchdog outlives the interfaces it works on: brcmf_detach()
+	 * removes them before it cancels this work, and the timer may have
+	 * fired already.
+	 */
+	ifp = brcmf_get_ifp(cfg->pub, 0);
+	if (!ifp || !ifp->ndev || !ifp->vif)
+		return;
+	ndev = ifp->ndev;
+	vif = ifp->vif;
 
 	/*
 	 * brcmf_cancel_pending_join() has taken this join over: it reports it
@@ -10908,9 +10932,7 @@ void brcmf_cfg80211_detach(struct brcmf_cfg80211_info *cfg)
 	if (!cfg)
 		return;
 
-	wiphy_lock(cfg->wiphy);
-	wiphy_delayed_work_cancel(cfg->wiphy, &cfg->join_watchdog);
-	wiphy_unlock(cfg->wiphy);
+	brcmf_cfg80211_join_watchdog_stop(cfg);
 	brcmf_pno_detach(cfg);
 	brcmf_btcoex_detach(cfg);
 	wiphy_unregister(cfg->wiphy);

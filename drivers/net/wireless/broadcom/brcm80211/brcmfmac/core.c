@@ -1690,8 +1690,11 @@ void brcmf_detach(struct device *dev)
 	brcmf_bus_stop(drvr->bus_if);
 	/* Drain IF events before their interfaces and protocol state go away. */
 	brcmf_fweh_detach(drvr);
-	if (drvr->config)
+	if (drvr->config) {
 		brcmf_cfg80211_awdl_stop(drvr->config);
+		/* It reports joins on the primary interface removed below. */
+		brcmf_cfg80211_join_watchdog_stop(drvr->config);
+	}
 	/* make sure primary interface removed last */
 	for (i = BRCMF_MAX_IFS - 1; i > -1; i--) {
 		struct brcmf_if *ifp = drvr->iflist[i];
