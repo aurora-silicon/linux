@@ -119,6 +119,11 @@ ASAHI_TESTS = {
                        'drop-usage-vertex', 'drop-usage-fragment',
                        'drop-usage-compute', 'use-cpu-counter-hz',
                        'admit-zero-stage', 'admit-reversed-stage'], []),
+    'g18-irq-wait-tests.py': [([], PASS)] + mutations(
+        '--mutation', ['drop-early-events-wake', 'drop-crash-wake',
+                       'drop-wait-event', 'snapshot-after-poll',
+                       'drop-post-event-fine-fallback',
+                       'drop-acquire-barrier'], []),
     'aurora-wake-output-tests.py': [(out(), PASS)],
     'nouveau-bar-16k-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('old-page-mask', 'drop-addr-nonposted',
