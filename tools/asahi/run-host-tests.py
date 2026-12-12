@@ -151,6 +151,7 @@ ASAHI_TESTS = {
                                    'zero-as-headroom', 'zero-loses-clamp',
                                    'zero-disables-sensor', 'zero-strands-cap', 'idle-loses-clamp',
                                    'replan-every-poll', 'no-failure-retry',
+                                   'skip-pin-stepdown', 'cache-pin-stepdown',
                                    'drop-volt-key',
                                    'drop-floor'), out()),
     'nouveau-gp102-clkgate-tests.py': [(out(), PASS)]

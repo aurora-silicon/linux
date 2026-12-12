@@ -136,6 +136,7 @@ struct gp100_clk_plan {
 	int read_only_uv;
 	int temp_c;
 	bool need_volt;
+	bool safe_stepdown;
 };
 
 struct gp100_slave_clk {
@@ -1710,6 +1711,7 @@ gp100_clk_plan_safe_stepdown(struct gp100_clk *clk, u32 req_khz,
 	u32 lowest_opp, step_target, ddiv, actual_khz;
 
 	memset(plan, 0, sizeof(*plan));
+	plan->safe_stepdown = true;
 	plan->temp_c = temp_c;
 	plan->need_volt = device->volt && nvkm_volt_can_set(device->volt);
 	plan->req_uv = clk->boot_uv;
@@ -2307,10 +2309,16 @@ gp100_clk_enforce_guard(struct nvkm_clk *base)
 		if (gp100_clk_pin_replan_due(clk, up_khz, temp, max_uv)) {
 			int ret = gp100_clk_plan_gpc_locked(clk, up_khz, false, &plan);
 
-			if (!ret && plan.khz > cur_khz)
+			/*
+			 * A fault during recovery can replace the raise with a
+			 * safe step-down, even during apply. Honor that lower
+			 * clock and retry the pin after the guard interval.
+			 */
+			if (!ret && (plan.khz > cur_khz ||
+				     (plan.safe_stepdown && plan.khz < cur_khz)))
 				ret = gp100_clk_apply_plan_locked(clk, &plan,
 								  GP100_APPLY_MANUAL);
-			if (ret)
+			if (ret || plan.safe_stepdown)
 				clk->pin_up_failed = true;
 		}
 	}
