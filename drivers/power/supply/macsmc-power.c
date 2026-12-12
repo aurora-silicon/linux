@@ -76,7 +76,8 @@
 /* CHIE: bit 3 (0x08) cuts external power inflow on modern Apple Silicon SMC */
 #define CHIE_INFLOW_OFF			BIT(3)
 #define CHWA_FIXED_END_THRESHOLD	80
-#define CHWA_PROP_WRITE_THRESHOLD	95
+/* Round to the nearer of the fixed limit and 100%. Keep the limit on a tie. */
+#define CHWA_END_MIDPOINT		((CHWA_FIXED_END_THRESHOLD + 100) / 2)
 
 #define MACSMC_MAX_BATT_PROPS		50
 #define MACSMC_MAX_AC_PROPS		10
@@ -1004,7 +1005,7 @@ static int macsmc_battery_set_charge_property(struct macsmc_power *power,
 			return apple_smc_write_u16(power->smc, SMC_KEY(CHLS), kval);
 		} else if (power->has_chwa) {
 			return apple_smc_write_flag(power->smc, SMC_KEY(CHWA),
-							val->intval <= CHWA_PROP_WRITE_THRESHOLD);
+						    val->intval <= CHWA_END_MIDPOINT);
 		} else {
 			return -EINVAL;
 		}
