@@ -67,6 +67,8 @@ const _: () = {
     assert!(offset_of!(uapi::drm_asahi_cmd_compute, cdm_auxiliary_allocation) == 0x98);
     assert!(g17_uapi::RENDER_G18_RESOURCES
         == uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_G18_RESOURCES as u32);
+    assert!(g17_uapi::RENDER_FRAGMENT_BARRIERS
+        == uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FRAGMENT_BARRIERS as u32);
     assert!(g17_uapi::COMPUTE_G18_RESOURCES
         == uapi::drm_asahi_compute_flags_DRM_ASAHI_COMPUTE_G18_RESOURCES as u32);
 };
@@ -355,6 +357,18 @@ impl gpu::Gpu for G18DrmGpu {
         // first command, so PER_COMMAND_INPUT_SYNCS holds a fortiori.
         params.features |=
             u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS);
+        // Every hardware command runs sequentially to retirement on the
+        // serialized job queue before any command of a later submission starts,
+        // and admit() validates prior_vdm/prior_cdm against this queue's
+        // accepted counts at ioctl entry. Because every render's fragment work
+        // (including partial renders) starts strictly after all earlier
+        // renders have completed, the ordered fragment barrier guarantees also
+        // hold unconditionally.
+        params.features |=
+            u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS)
+            | u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS)
+            | uapi::DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS as u64
+            | uapi::DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS as u64;
         Ok(())
     }
     fn supports_vm_status(&self) -> bool { true }
@@ -396,7 +410,7 @@ impl gpu::Gpu for G18DrmGpu {
             fences: FenceContexts::new(1, QUEUE_NAME, QUEUE_CLASS_KEY)?,
             jobs: self.jobs.clone(), failed: Arc::new(AtomicI32::new(0), GFP_KERNEL)?,
             asynchronous: false, compute_timeout_ms: crate::g18::boot::JOB_WATCHDOG_MS,
-            recent: [0; QUEUE_DEPTH], next: 0, last: 0,
+            recent: [0; QUEUE_DEPTH], next: 0, last: 0, submitted: [0, 0],
         };
         Ok(KBox::new(queue, GFP_KERNEL)?)
     }
@@ -874,6 +888,30 @@ fn uapi_timestamps(timestamps: g17_uapi::UapiTimestamps) -> uapi::drm_asahi_time
     }
 }
 
+/// Validate a hardware command's historical prefix ordinals against the queue's
+/// accepted `[render, compute]` counts at ioctl entry, and return the updated
+/// per-submission `[render, compute]` counts. Earlier commands in the same
+/// ioctl are not historical (`prior[i] > accepted[i]` is rejected with
+/// `EINVAL`). Because G18 executes every accepted command sequentially to
+/// retirement before any command of a later submission begins, any validated
+/// historical prefix is satisfied by submission order.
+pub(crate) fn check_exact_prior(
+    accepted: [u64; 2],
+    batch: [u64; 2],
+    prior: [u64; 2],
+    is_render: bool,
+) -> Result<[u64; 2]> {
+    if prior[0] > accepted[0] || prior[1] > accepted[1] {
+        return Err(EINVAL);
+    }
+    let engine = usize::from(!is_render);
+    let next = batch[engine].checked_add(1).ok_or(EOVERFLOW)?;
+    accepted[engine].checked_add(next).ok_or(EOVERFLOW)?;
+    let mut updated = batch;
+    updated[engine] = next;
+    Ok(updated)
+}
+
 struct G18Queue {
     runtime: Arc<dyn G18DrmRuntime>,
     submit_lock: Arc<Mutex<()>>,
@@ -897,6 +935,9 @@ struct G18Queue {
     recent: [u64; QUEUE_DEPTH],
     next: usize,
     last: u64,
+    /// Hardware `[render, compute]` commands accepted on this queue since
+    /// creation, advanced only once `jobs.push()` accepts a submission.
+    submitted: [u64; 2],
 }
 
 impl queue::Queue for G18Queue {
@@ -951,14 +992,14 @@ impl queue::Queue for G18Queue {
                 None
             };
             let inputs = publication.input_fences()?;
-            let (vm_job, commands) = self.prepare(cmdbuf_raw, objects)?;
+            let (vm_job, commands, batch) = self.prepare(cmdbuf_raw, objects)?;
             let mapping = crate::cleanup::Deferred::new(JobMappingGuard {
                 _vm_job: vm_job,
                 vm: self.vm.clone(),
             })?;
-            Ok((slot, result, inputs, mapping, commands))
+            Ok((slot, result, inputs, mapping, commands, batch))
         })();
-        let (slot, result, inputs, mapping, commands) = match accepted {
+        let (slot, result, inputs, mapping, commands, batch) = match accepted {
             Ok(accepted) => accepted,
             Err(error) => {
                 drop(room);
@@ -994,6 +1035,8 @@ impl queue::Queue for G18Queue {
                 return Err(error);
             }
         };
+        self.submitted[0] += batch[0];
+        self.submitted[1] += batch[1];
         self.recent[self.next] = seq;
         self.next = (self.next + 1) % QUEUE_DEPTH;
         self.last = seq;
@@ -1039,17 +1082,17 @@ impl G18Queue {
     /// Check and admit a submission. An empty command buffer is a
     /// synchronization-only submission and holds no VM job.
     fn prepare(&self, cmdbuf_raw: &[u8], objects: Pin<&xarray::XArray<KBox<file::Object>>>)
-        -> Result<(Option<mmu::VmJobGuard>, KVec<Admitted>)> {
+        -> Result<(Option<mmu::VmJobGuard>, KVec<Admitted>, [u64; 2])> {
         match self.failed.swap(0, Ordering::AcqRel) {
             0 => {}
             errno => return submit_result(true, Err(Error::from_errno(errno))),
         }
         if self.vm.status().map_or(0, |s| s.get()) != 0 { return Err(EIO); }
         if self.runtime.is_crashed() { return Err(ENODEV); }
-        if cmdbuf_raw.is_empty() { return Ok((None, KVec::new())); }
+        if cmdbuf_raw.is_empty() { return Ok((None, KVec::new(), [0, 0])); }
         let vm_job = self.vm.retain_t8140_job()?;
-        let admitted = self.admit(cmdbuf_raw, objects)?;
-        Ok((Some(vm_job), admitted))
+        let (admitted, batch) = self.admit(cmdbuf_raw, objects)?;
+        Ok((Some(vm_job), admitted, batch))
     }
 
     /// Parse every hardware command of a submission, apply the G18 admission
@@ -1059,25 +1102,41 @@ impl G18Queue {
     /// feedback, geometry and tessellation draws) arrive as one submission.
     #[inline(never)]
     fn admit(&self, cmdbuf_raw: &[u8], objects: Pin<&xarray::XArray<KBox<file::Object>>>)
-        -> Result<KVec<Admitted>> {
+        -> Result<(KVec<Admitted>, [u64; 2])> {
         let malformed = |error: g17_uapi::UapiTranslateError| {
             pr_err!("G18 submit admission rejected: {:?}\n", error);
             EINVAL
         };
         let mut parser = g17_uapi::UapiCommandParser::new(cmdbuf_raw);
         let mut admitted = KVec::new();
+        let mut batch = [0u64; 2];
         while let Some(command) = parser.next_hardware().map_err(malformed)? {
             let command = match command {
                 g17_uapi::ParsedHardwareCommand::Render {
                     payload, vertex_attachments, fragment_attachments, ..
-                } => self.admit_render(&payload, vertex_attachments, fragment_attachments, objects)?,
-                g17_uapi::ParsedHardwareCommand::Compute { payload, attachments, .. } =>
-                    self.admit_compute(&payload, attachments, objects)?,
+                } => {
+                    batch = check_exact_prior(
+                        self.submitted,
+                        batch,
+                        [payload.prior_vdm, payload.prior_cdm],
+                        true,
+                    )?;
+                    self.admit_render(&payload, vertex_attachments, fragment_attachments, objects)?
+                }
+                g17_uapi::ParsedHardwareCommand::Compute { payload, attachments, .. } => {
+                    batch = check_exact_prior(
+                        self.submitted,
+                        batch,
+                        [payload.prior_vdm, payload.prior_cdm],
+                        false,
+                    )?;
+                    self.admit_compute(&payload, attachments, objects)?
+                }
             };
             admitted.push(command, GFP_KERNEL)?;
         }
         parser.finish().map_err(malformed)?;
-        Ok(admitted)
+        Ok((admitted, batch))
     }
 
     #[inline(never)]
@@ -1302,5 +1361,34 @@ mod tests {
         assert_eq!(compute_timeout_allowance_ms(20_000, 30_000), 20_000);
         assert_eq!(compute_timeout_allowance_ms(60_000, 30_000), 30_000);
         assert_eq!(compute_timeout_allowance_ms(20_000, 5_000), JOB_WATCHDOG_MS);
+    }
+
+    #[test]
+    fn exact_prior_checks_historical_ordinals_and_overflow() {
+        use super::check_exact_prior;
+        use kernel::error::code::{EINVAL, EOVERFLOW};
+
+        // At queue creation, only zero priors are valid.
+        assert_eq!(check_exact_prior([0, 0], [0, 0], [0, 0], true), Ok([1, 0]));
+        assert_eq!(check_exact_prior([0, 0], [0, 0], [0, 0], false), Ok([0, 1]));
+        assert_eq!(check_exact_prior([0, 0], [0, 0], [1, 0], true), Err(EINVAL));
+        assert_eq!(check_exact_prior([0, 0], [0, 0], [0, 1], false), Err(EINVAL));
+
+        // Earlier commands in the same ioctl are not historical.
+        let batch = check_exact_prior([3, 5], [0, 0], [3, 5], false).unwrap();
+        assert_eq!(batch, [0, 1]);
+        assert_eq!(check_exact_prior([3, 5], batch, [3, 6], true), Err(EINVAL));
+        assert_eq!(check_exact_prior([3, 5], batch, [4, 5], true), Err(EINVAL));
+        assert_eq!(check_exact_prior([3, 5], batch, [2, 5], true), Ok([1, 1]));
+
+        // Counter saturation is rejected with EOVERFLOW.
+        assert_eq!(
+            check_exact_prior([u64::MAX, 0], [0, 0], [0, 0], true),
+            Err(EOVERFLOW)
+        );
+        assert_eq!(
+            check_exact_prior([0, u64::MAX - 1], [0, 1], [0, 0], false),
+            Err(EOVERFLOW)
+        );
     }
 }

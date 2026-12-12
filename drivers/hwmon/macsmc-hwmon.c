@@ -2402,11 +2402,14 @@ static int macsmc_hwmon_cpu_owner_init(struct macsmc_hwmon *hwmon)
 #endif
 
 /*
- * debugfs "keys": every key the SMC reports, with its type, size and flags, and the value of the
- * readable 32-bit float keys whose names start with 'T' (temperatures, in millidegrees Celsius)
- * or 'P' (power, in milliwatts). Which keys a machine has differs even between machines with
- * the same SoC, so this list is how sensors for the device tree are found. Only key metadata is
- * queried and only those float keys are read; nothing is written.
+ * debugfs "keys": every key the SMC reports, with its type, size and flags, and the value of
+ * each readable plain data key: 32-bit floats times 1000 (millidegrees Celsius for 'T' keys,
+ * milliwatts for 'P', millivolts for 'V', milliamps for 'I') and integers of up to 32 bits in
+ * the byte order the SMC returns them. #KEY, which is big-endian, prints the key count; a few
+ * keys that some firmware returns big-endian, such as B0RM, print byte-swapped there. Which
+ * keys a machine has differs even between machines with the same SoC, so this list is how
+ * sensors for the device tree are found. Keys flagged as functions are never read, because
+ * reading one can run an action in the SMC; nothing is written.
  */
 static void macsmc_hwmon_seq_fourcc(struct seq_file *m, u32 code)
 {
@@ -2419,17 +2422,89 @@ static void macsmc_hwmon_seq_fourcc(struct seq_file *m, u32 code)
 	}
 }
 
+static void macsmc_hwmon_seq_value(struct seq_file *m, struct apple_smc *smc, smc_key key,
+				   const struct apple_smc_key_info *info)
+{
+	long value;
+	int ret;
+
+	if (!(info->flags & APPLE_SMC_READABLE) || (info->flags & APPLE_SMC_FUNCTION))
+		return;
+
+	/* The key count is big-endian, unlike the other integer keys. */
+	if (key == SMC_KEY(#KEY)) {
+		seq_printf(m, " %u", smc->key_count);
+		return;
+	}
+
+	switch (info->type_code) {
+	case __SMC_KEY('f', 'l', 't', ' '):
+		if (info->size != sizeof(u32))
+			return;
+		ret = macsmc_hwmon_read_f32_scaled(smc, key, &value, 1000);
+		break;
+	case __SMC_KEY('s', 'i', '8', ' '): {
+		s8 v = 0;
+
+		ret = apple_smc_read_s8(smc, key, &v);
+		value = v;
+		break;
+	}
+	case __SMC_KEY('s', 'i', '1', '6'): {
+		s16 v = 0;
+
+		ret = apple_smc_read_s16(smc, key, &v);
+		value = v;
+		break;
+	}
+	case __SMC_KEY('s', 'i', '3', '2'): {
+		s32 v = 0;
+
+		ret = apple_smc_read_s32(smc, key, &v);
+		value = v;
+		break;
+	}
+	case __SMC_KEY('u', 'i', '8', ' '): {
+		u8 v = 0;
+
+		ret = apple_smc_read_u8(smc, key, &v);
+		value = v;
+		break;
+	}
+	case __SMC_KEY('u', 'i', '1', '6'): {
+		u16 v = 0;
+
+		ret = apple_smc_read_u16(smc, key, &v);
+		value = v;
+		break;
+	}
+	case __SMC_KEY('u', 'i', '3', '2'): {
+		u32 v = 0;
+
+		ret = apple_smc_read_u32(smc, key, &v);
+		value = v;
+		break;
+	}
+	default:
+		return;
+	}
+
+	if (ret < 0)
+		seq_printf(m, " read error %d", ret);
+	else
+		seq_printf(m, " %ld", value);
+}
+
 static int macsmc_hwmon_keys_show(struct seq_file *m, void *unused)
 {
 	struct macsmc_hwmon *hwmon = m->private;
 	struct apple_smc *smc = hwmon->smc;
 	struct apple_smc_key_info info;
 	smc_key key;
-	long value;
 	u32 i;
 	int ret;
 
-	seq_printf(m, "# %u keys: index key type size flags [value: T* in mC, P* in mW]\n",
+	seq_printf(m, "# %u keys: index key type size flags [value: flt x1000, integers as is]\n",
 		   smc->key_count);
 	for (i = 0; i < smc->key_count; i++) {
 		if (fatal_signal_pending(current))
@@ -2449,15 +2524,7 @@ static int macsmc_hwmon_keys_show(struct seq_file *m, void *unused)
 		seq_putc(m, ' ');
 		macsmc_hwmon_seq_fourcc(m, info.type_code);
 		seq_printf(m, " %3u %02x", info.size, info.flags);
-		if (info.type_code == __SMC_KEY('f', 'l', 't', ' ') && info.size == sizeof(u32) &&
-		    (info.flags & APPLE_SMC_READABLE) &&
-		    ((key >> 24) == 'T' || (key >> 24) == 'P')) {
-			ret = macsmc_hwmon_read_f32_scaled(smc, key, &value, 1000);
-			if (ret < 0)
-				seq_printf(m, " read error %d", ret);
-			else
-				seq_printf(m, " %ld", value);
-		}
+		macsmc_hwmon_seq_value(m, smc, key, &info);
 		seq_putc(m, '\n');
 	}
 
