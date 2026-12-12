@@ -89,6 +89,7 @@ static struct tas2770_test_ctx *tas2770_test_ctx_alloc(struct kunit *test)
 
 	dev_set_drvdata(dev, ctx->tas2770);
 
+	mutex_init(&ctx->component->io_mutex);
 	ctx->component->dev = dev;
 	ctx->component->name = "tas2770-test";
 	ctx->component->regmap = devm_regmap_init(dev, NULL, ctx->regs,
