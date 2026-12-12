@@ -51,7 +51,8 @@ static void apple_pcie_remove_quiesces_neo_sleep_test(struct kunit *test)
 
 	KUNIT_EXPECT_NULL(test, pcie->neo_cold);
 	KUNIT_EXPECT_NULL(test, pcie->neo_pm_nb.notifier_call);
-	KUNIT_EXPECT_EQ(test, unregister_pm_notifier(&pcie->neo_pm_nb), -ENOENT);
+	if (IS_ENABLED(CONFIG_PM_SLEEP))
+		KUNIT_EXPECT_EQ(test, unregister_pm_notifier(&pcie->neo_pm_nb), -ENOENT);
 	KUNIT_EXPECT_NULL(test, pcie->neo_fn_state[0]);
 	KUNIT_EXPECT_NULL(test, pcie->neo_fn_state[1]);
 	KUNIT_EXPECT_FALSE(test, queue_work(system_highpri_wq, &pcie->neo_radio_work));
@@ -78,7 +79,8 @@ static void apple_pcie_remove_quiesces_t6050_sleep_test(struct kunit *test)
 	apple_pcie_quiesce_sleep(pcie, true);
 
 	KUNIT_EXPECT_NULL(test, pcie->t6050_pm_nb.notifier_call);
-	KUNIT_EXPECT_EQ(test, unregister_pm_notifier(&pcie->t6050_pm_nb), -ENOENT);
+	if (IS_ENABLED(CONFIG_PM_SLEEP))
+		KUNIT_EXPECT_EQ(test, unregister_pm_notifier(&pcie->t6050_pm_nb), -ENOENT);
 	KUNIT_EXPECT_FALSE(test, queue_work(system_freezable_wq, &pcie->t6050_unpark_work));
 }
 
