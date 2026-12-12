@@ -23,6 +23,7 @@ properties:
           - apple,t8122-atcrt
           - apple,t8132-atcrt
           - apple,t6041-atcrt
+          - apple,t6050-atcrt
       - const: apple,atcrt
 
   reg:

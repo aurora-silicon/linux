@@ -3699,6 +3699,8 @@
 	};
 };
 
+#include "t6050-port-i2c.dtsi"
+
 /*
  * The Neural Engine's firmware reservations and enables (die 0, present on
  * every T6050 board; starts only when the boot loader hands off the preloaded
