@@ -4281,6 +4281,8 @@ release_link:
 		WRITE_ONCE(dcp->ext26_normal, false);
 	}
 	dcp->external_stopped = true;
+	/* An idle pass that found this stop outstanding did not re-arm itself. */
+	dcp_fabric_pmp_idle(dcp);
 	if (dcp_is_ext26(dcp))
 		WRITE_ONCE(dcp->ext26_stopping, false);
 	WRITE_ONCE(dcp->typec_crtc_off, true);
@@ -16291,6 +16293,7 @@ static int dcp_platform_suspend(struct device *dev)
 		if (ret) {
 			if (dcp->external)
 				WRITE_ONCE(dcp->external_suspended, false);
+			iomfb_v14_7_backlight_resume(dcp);
 			return ret;
 		}
 	}

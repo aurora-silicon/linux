@@ -150,10 +150,31 @@ static void dcp_retained_external_disconnect_idles_pmp_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dcp->pmp_req_wq));
 }
 
+static void dcp_retained_external_stop_idles_pmp_test(struct kunit *test)
+{
+	struct dcp_pmp_dcp_test_ctx *ctx = dcp_pmp_dcp_init(test, false);
+	struct apple_dcp *dcp = &ctx->dcp;
+	int ret;
+
+	/*
+	 * An idle pass that found the stop outstanding returned without
+	 * re-arming; the stop that completes later must schedule the next one.
+	 */
+	mutex_init(&dcp->external_lock);
+	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_H17P_EXTERNAL;
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->pmp_req_wq));
+	scoped_guard(mutex, &dcp->external_lock)
+		ret = dcp_external_stop_locked(dcp, dcp->external_generation);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_EXPECT_TRUE(test, dcp->external_stopped);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dcp->pmp_req_wq));
+}
+
 static struct kunit_case dcp_pmp_cases[] = {
 	KUNIT_CASE(dcp_poweroff_timeout_keeps_pmp_vote_test),
 	KUNIT_CASE(dcp_poweron_and_pm_assert_fail_test),
 	KUNIT_CASE(dcp_retained_external_disconnect_idles_pmp_test),
+	KUNIT_CASE(dcp_retained_external_stop_idles_pmp_test),
 	{}
 };
 

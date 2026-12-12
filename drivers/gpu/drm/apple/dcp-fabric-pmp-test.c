@@ -178,8 +178,52 @@ static void dcp_pmp_hdmi_read_error_preserves_vote_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->pmp_req_wq));
 	KUNIT_EXPECT_EQ(test, dcp->pmp_req_state, DCP_PMP_ASSERTED);
 
-	/* A clean zero read marks the sink absent and allows withdrawal after the delay. */
+	/*
+	 * A clean zero read marks the sink absent. The negative read above
+	 * re-asserted the vote and restarted the idle debounce, so the first
+	 * pass requeues and keeps the vote.
+	 */
 	ctx->stub.hpd_level = 0;
+	KUNIT_EXPECT_FALSE(test, dcp_pmp_busy_external(dcp));
+	dcp_pmp_work(&dcp->pmp_req_wq.work);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dcp->pmp_req_wq));
+	KUNIT_EXPECT_EQ(test, ctx->stub.withdraw_calls, 0U);
+	KUNIT_EXPECT_EQ(test, dcp->pmp_req_state, DCP_PMP_ASSERTED);
+
+	/* Once the debounce has passed, the next pass withdraws the vote. */
+	cancel_delayed_work_sync(&dcp->pmp_req_wq);
+	dcp->pmp_req_asserted = jiffies - msecs_to_jiffies(DCP_PMP_IDLE_MS + 1000);
+	dcp_pmp_work(&dcp->pmp_req_wq.work);
+	KUNIT_EXPECT_EQ(test, ctx->stub.withdraw_calls, 1U);
+	KUNIT_EXPECT_EQ(test, dcp->pmp_req_state, DCP_PMP_WITHDRAWN);
+}
+
+static void dcp_pmp_retained_stop_pending_keeps_vote_test(struct kunit *test)
+{
+	struct dcp_pmp_test_ctx *ctx = dcp_pmp_test_init(test, false);
+	struct apple_dcp *dcp = &ctx->dcp;
+
+	/* A retained session whose stop is outstanding is still owned: keep the vote. */
+	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_J613_EXT26;
+	dcp->external_power_attempted = true;
+	dcp->external_stopped = false;
+	KUNIT_EXPECT_TRUE(test, dcp_pmp_busy_external(dcp));
+	dcp_pmp_work(&dcp->pmp_req_wq.work);
+	KUNIT_EXPECT_EQ(test, ctx->stub.withdraw_calls, 0U);
+	KUNIT_EXPECT_EQ(test, dcp->pmp_req_state, DCP_PMP_ASSERTED);
+
+	/* A failed stop holds the session even if power was never attempted. */
+	dcp->external_power_attempted = false;
+	dcp->external_error = -ENODEV;
+	KUNIT_EXPECT_TRUE(test, dcp_pmp_busy_external(dcp));
+	dcp_pmp_work(&dcp->pmp_req_wq.work);
+	KUNIT_EXPECT_EQ(test, ctx->stub.withdraw_calls, 0U);
+	KUNIT_EXPECT_EQ(test, dcp->pmp_req_state, DCP_PMP_ASSERTED);
+
+	/* Once the session is stopped, idle withdrawal drops the vote. */
+	dcp->external_error = 0;
+	dcp->external_power_attempted = true;
+	dcp->external_stopped = true;
 	KUNIT_EXPECT_FALSE(test, dcp_pmp_busy_external(dcp));
 	dcp_pmp_work(&dcp->pmp_req_wq.work);
 	KUNIT_EXPECT_EQ(test, ctx->stub.withdraw_calls, 1U);
@@ -190,6 +234,7 @@ static struct kunit_case dcp_fabric_pmp_cases[] = {
 	KUNIT_CASE(dcp_pmp_internal_unconfirmed_keeps_vote_test),
 	KUNIT_CASE(dcp_pmp_assert_error_propagation_test),
 	KUNIT_CASE(dcp_pmp_hdmi_read_error_preserves_vote_test),
+	KUNIT_CASE(dcp_pmp_retained_stop_pending_keeps_vote_test),
 	{}
 };
 

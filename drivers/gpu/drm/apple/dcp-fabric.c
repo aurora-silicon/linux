@@ -1637,6 +1637,16 @@ static bool dcp_pmp_busy_external(struct apple_dcp *dcp)
 {
 	struct apple_connector *con;
 
+	/*
+	 * A retained session whose stop is outstanding or failed stays owned
+	 * (dcp_external_stop_locked()); keep the vote as route deactivation
+	 * keeps the route (dcp_typec_route_deactivate()).
+	 */
+	if (dcp_is_retained_external(dcp) &&
+	    (READ_ONCE(dcp->external_error) ||
+	     (READ_ONCE(dcp->external_power_attempted) &&
+	      !READ_ONCE(dcp->external_stopped))))
+		return true;
 	if (READ_ONCE(dcp->active_typec_route))
 		return true;
 	if (READ_ONCE(dcp->typec_cable_connected))
