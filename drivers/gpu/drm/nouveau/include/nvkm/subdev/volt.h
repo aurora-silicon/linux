@@ -36,6 +36,7 @@ int nvkm_volt_map_min(struct nvkm_volt *volt, u8 id);
 int nvkm_volt_get(struct nvkm_volt *);
 int nvkm_volt_set_uv(struct nvkm_volt *volt, u32 uv, int condition);
 bool nvkm_volt_can_set(struct nvkm_volt *volt);
+u32 nvkm_volt_floor_uv(struct nvkm_volt *volt, u32 limit_uv);
 u32 nvkm_volt_max_uv(struct nvkm_volt *volt, int temp_c);
 int nvkm_volt_set_id(struct nvkm_volt *, u8 id, u8 min_id, u8 temp,
 		     int condition);
