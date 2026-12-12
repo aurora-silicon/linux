@@ -5893,6 +5893,21 @@ mod tests {
         // SAFETY: `f` holds a reference.
         assert_eq!(unsafe { fence::fw_source(f.raw()) }, Some(src));
         assert_eq!(src.dep_word(), 0x12_3456_789a | (37 << 40));
+        /* A different channel or pair lacks the first one's parent dependency. Only
+         * another kick on the same channel or pair may elide the input wait. */
+        let mut waits = queue::FwWaits::new();
+        assert!(waits.adopt(&f, src.vm));
+        assert!(waits.untaken());
+        for (compute, channel) in [(true, 0), (false, 1), (true, 2), (false, 0), (true, 1)] {
+            let mut deps = [(0, 0, 0); 8];
+            assert!(waits.settled(compute, channel, src.gen));
+            assert_eq!(waits.take(compute, channel, &mut deps), 1);
+            assert_eq!(deps[0], (src.qid, src.ts, if compute { 1 } else { 2 }));
+            assert!(!waits.untaken());
+            assert!(waits.settled(compute, channel, src.gen));
+            assert_eq!(waits.take(compute, channel, &mut deps), 0);
+        }
+        assert!(!waits.settled(true, 0, src.gen + 1));
         /* The highest QID decodes whole, apart from the source's flags. */
         let (f2, s2) = ok!(slot.push(false));
         let top = fence::FwSource {

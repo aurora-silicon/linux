@@ -124,18 +124,15 @@ fn sksm_render_watch(fs_qid: u32) -> crate::fw::ProgressWatch {
 }
 
 /// The in-fences of one M5 KICK call that are kicks other queues of the VM committed, waited for
-/// in firmware rather than on the host, through KickEntry dependencies of the call's first
-/// compute and first render kick, as stock's M5 kicks carry them (`Backend::input_sources`,
-/// g17/runtime/backend.rs:213-330; g17/queue/compute.rs:3200-3201). Later kicks of an engine
-/// follow those through their parent dependency, which takes the completion class. G17P stock
-/// waits with native wait records in the item ring instead; its kicks keep host waits.
+/// in firmware. The first kick on each physical compute channel or render pair takes
+/// the waits. Its successors inherit them through that channel's parent dependency.
+/// A sibling's parent belongs to a different chain.
 pub(crate) struct FwWaits {
     srcs: [Option<FwSource>; FW_WAITS],
     fences: [Option<Fence>; FW_WAITS],
-    /// The reset generation in which the call's first compute (`[0]`) and render (`[1]`) kick
-    /// took the waits. After a recovery the next kick of the engine has no parent to follow,
-    /// so it takes them again.
-    taken: [Option<u64>; 2],
+    /// One bit per compute channel or render pair, valid only within this reset generation.
+    taken: [u8; 2],
+    generation: u64,
     /// Whether it holds any wait: a KICK without one, the common case, leaves every method
     /// below at its first test.
     adopted: bool,
@@ -146,7 +143,8 @@ impl FwWaits {
         Self {
             srcs: [None; FW_WAITS],
             fences: [const { None }; FW_WAITS],
-            taken: [None; 2],
+            taken: [0; 2],
+            generation: 0,
             adopted: false,
         }
     }
@@ -189,8 +187,15 @@ impl FwWaits {
     /// host is to wait for (`fw_settle`): the KICK then keeps the rest of itself, these waits
     /// among its inputs (`drain_into`), for the backlog worker, which waits for them as stock's
     /// publication waits for a submission's sources (g17/runtime.rs:4875-4890).
-    fn settled(&mut self, compute: bool, rgen: u64) -> bool {
-        if !self.adopted || self.taken[usize::from(!compute)] == Some(rgen) {
+    pub(crate) fn settled(&mut self, compute: bool, channel: usize, rgen: u64) -> bool {
+        if !self.adopted {
+            return true;
+        }
+        if self.generation != rgen {
+            self.generation = rgen;
+            self.taken = [0; 2];
+        }
+        if self.taken[usize::from(!compute)] & (1 << channel) != 0 {
             return true;
         }
         let mut settled = true;
@@ -210,12 +215,22 @@ impl FwWaits {
         settled
     }
 
-    /// The first compute (`compute`) or render kick of the call in reset generation `rgen`
-    /// takes the waits `settle` kept, as KickEntry dependencies appended to `deps`: how many.
-    fn take(&mut self, compute: bool, rgen: u64, deps: &mut [(u32, u64, u64)]) -> usize {
-        if !self.adopted || self.taken[usize::from(!compute)].replace(rgen) == Some(rgen) {
+    /// Append the waits validated by `settled` once per physical parent chain.
+    pub(crate) fn take(
+        &mut self,
+        compute: bool,
+        channel: usize,
+        deps: &mut [(u32, u64, u64)],
+    ) -> usize {
+        if !self.adopted {
             return 0;
         }
+        let taken = &mut self.taken[usize::from(!compute)];
+        let bit = 1 << channel;
+        if *taken & bit != 0 {
+            return 0;
+        }
+        *taken |= bit;
         let mut n = 0;
         for (dep, s) in deps.iter_mut().zip(self.srcs.iter().flatten()) {
             let class = if !compute && s.render {
@@ -231,16 +246,14 @@ impl FwWaits {
 
     /// Whether no kick of the call took the waits it holds.
     pub(crate) fn untaken(&self) -> bool {
-        self.adopted
-            && self.taken.iter().all(Option::is_none)
-            && self.fences.iter().any(Option::is_some)
+        self.adopted && self.taken == [0; 2] && self.fences.iter().any(Option::is_some)
     }
 
-    /// Whether the call's first compute (`compute`) or render kick in reset generation `rgen` is
-    /// still to take waits on other queues' kicks: stock's input sources, which keep a kick on its
-    /// queue's primary compute channel (`fans_out`, g17/runtime.rs:3929-3944).
-    fn pending(&self, compute: bool, rgen: u64) -> bool {
-        self.taken[usize::from(!compute)] != Some(rgen) && self.srcs.iter().any(Option::is_some)
+    /// Keep the first compute kick with live inputs on the primary channel.
+    fn primary_pending(&self, rgen: u64) -> bool {
+        self.adopted
+            && (self.generation != rgen || self.taken[0] & 1 == 0)
+            && self.srcs.iter().any(Option::is_some)
     }
 
     /// Hand the waits to a deferred kick (`Deferred::waits`), which waits for them instead.
@@ -254,6 +267,7 @@ impl FwWaits {
             }
         }
         self.srcs = [None; FW_WAITS];
+        self.taken = [0; 2];
         self.adopted = false;
         Ok(())
     }
@@ -327,7 +341,7 @@ pub(crate) fn settle_inputs(
         for f in inputs.iter() {
             taken &= fw_waits.adopt(f, vm);
         }
-        if taken && fw_waits.settled(true, rgen) && fw_waits.settled(false, rgen) {
+        if taken && fw_waits.settled(true, 0, rgen) {
             return Ok(());
         }
         let mut back = KVec::new();
@@ -8040,7 +8054,7 @@ impl Queue {
                     let mut comp_ch = 0usize;
                     if is_compute && !self.spec.is_classic() && self.spec.compute_channels() > 1 {
                         let fans_out = cmd.compute.prior_compute == 0
-                            && !fw_waits.pending(true, prep_rgen)
+                            && !fw_waits.primary_pending(prep_rgen)
                             && self.stamp_slot.sustained();
                         let bound = 1 + g.sksm_siblings.len();
                         let mut chans = [(0usize, 0u64); COMPUTE_CHANNELS_MAX];
@@ -8214,7 +8228,9 @@ impl Queue {
                     /* An in-fence firmware was to wait for whose kick a recovery may have killed:
                      * the host waits for it, as an input of the rest of the KICK, which goes to
                      * the backlog worker (the worker's own calls adopt no firmware waits). */
-                    if self.spec.is_m5_family() && !fw_waits.settled(is_compute, prep_rgen) {
+                    let channel = if is_compute { comp_ch } else { rend_pair };
+                    if self.spec.is_m5_family() && !fw_waits.settled(is_compute, channel, prep_rgen)
+                    {
                         blocked = Some((ci, tmp_cons, None, KeepReason::FwSettle));
                         continue 'cmds;
                     }
@@ -9051,7 +9067,7 @@ impl Queue {
                                 .copy_from_slice(&chan_deps[..chan_deps_len]);
                             comp_deps_len += chan_deps_len;
                             comp_deps_len +=
-                                fw_waits.take(true, prep_rgen, &mut comp_deps[comp_deps_len..]);
+                                fw_waits.take(true, comp_ch, &mut comp_deps[comp_deps_len..]);
                             let ke_off = ((kick_ts & 0xff) as usize) * 0x200;
                             // SAFETY: `ke_off + 0x200 <= 0x20000`.
                             unsafe {
@@ -10205,7 +10221,7 @@ impl Queue {
                         }
                         /* Other queues' kicks this KICK waits for in firmware (`FwWaits`); FS
                          * follows TA. */
-                        ta_deps_len += fw_waits.take(false, prep_rgen, &mut ta_deps[ta_deps_len..]);
+                        ta_deps_len += fw_waits.take(false, rend_pair, &mut ta_deps[ta_deps_len..]);
                         let mut fs_deps = [(0u32, 0u64, 0u64); 1 + COMPUTE_CHANNELS_MAX];
                         fs_deps[0] = (sr.ta_qid, kick_ts, 1u64);
                         let mut fs_deps_len = 1usize;
