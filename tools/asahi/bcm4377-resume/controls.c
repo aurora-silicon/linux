@@ -436,6 +436,19 @@ int main(int argc,char **argv) {
 		assert(bcm4377_suspend(&dev) == -EIO);
 		assert(wake_irq_calls == 2 && !b.wake_armed && pci_save_calls == 1);
 		break;
+	case 68:
+		/* A failed PCI save must undo the wake IRQ and HCI suspend. */
+		hw = bcm4377_hw_variants[BCM4388];
+		fixture_wakeup = true;
+		pci_save_error = -ENOMEM;
+		assert(bcm4377_suspend(&dev) == -ENOMEM);
+		assert(!pci.state_saved && !b.wake_armed && !b.setup_retry_blocked);
+		assert(wake_irq_calls == 1 && wake_irq_disarms == 1 && hci_resumes == 1);
+		assert(!b.resume_powered && !quiesces && !unquiesces);
+		pci_save_error = 0;
+		resume_cycle(&dev);
+		assert(wake_irq_calls == 2 && wake_irq_disarms == 2 && hci_resumes == 2);
+		break;
  default:abort();
  }
 	if (control == 6 || control == 44 || control == 45 ||
