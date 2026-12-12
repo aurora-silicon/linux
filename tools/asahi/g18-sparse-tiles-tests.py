@@ -58,6 +58,7 @@ mod uapi {
     pub const DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED: u64 = 1 << 48;
     pub const DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS: u64 = 1 << 53;
     pub const drm_asahi_feature_DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS: u32 = 1 << 10;
+    pub const drm_asahi_feature_DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS: u32 = 1 << 12;
     pub const drm_asahi_feature_DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS: u32 = 1 << 14;
     pub const drm_asahi_feature_DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS: u32 = 1 << 30;
     pub const DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS: u64 = 1 << 44;
@@ -91,6 +92,12 @@ mod file {
         super::uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_SPARSE_TILES as u64;
 }
 
+mod g17 {
+    pub mod sync_output {
+        pub const FEATURE_CUMULATIVE_SIGNALS: u64 = 1 << 29;
+    }
+}
+
 mod g18 {
     pub mod fw {
         pub mod initdata {
@@ -106,6 +113,9 @@ const G18_UAPI_HAL_GENERATION: u32 = 300;
 
 fn compute_resources_feature(admit: bool) -> u64 {
     if admit { uapi::DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES } else { 0 }
+}
+fn compute_timeout_feature(admit: bool) -> u64 {
+    if admit { 1u64 << 36 } else { 0 }
 }
 fn compute_no_query_access_feature(admit: bool) -> u64 {
     if admit { uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS as u64 } else { 0 }
