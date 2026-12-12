@@ -151,7 +151,93 @@ static void v14_ext_modeset_mode_change(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, s->v14->powered);
 }
 
+static int v14_vrr_check(struct kunit *test, struct apple_dcp *dcp,
+			 const struct drm_display_mode *mode, bool vrr)
+{
+	struct drm_plane *plane = kunit_kzalloc(test, sizeof(*plane), GFP_KERNEL);
+	struct drm_crtc *crtc = kunit_kzalloc(test, sizeof(*crtc), GFP_KERNEL);
+	struct drm_crtc_state *cs = kunit_kzalloc(test, sizeof(*cs), GFP_KERNEL);
+	struct __drm_crtcs_state crtcs = { .new_state = cs };
+	struct __drm_planes_state planes = {};
+	struct drm_atomic_commit commit = { .crtcs = &crtcs, .planes = &planes };
+
+	KUNIT_ASSERT_NOT_NULL(test, plane);
+	KUNIT_ASSERT_NOT_NULL(test, crtc);
+	KUNIT_ASSERT_NOT_NULL(test, cs);
+	crtc->primary = plane;
+	crtcs.ptr = crtc;
+	planes.ptr = plane;
+	cs->crtc = crtc;
+	cs->enable = true;
+	cs->active = true;
+	cs->vrr_enabled = vrr;
+	drm_mode_copy(&cs->mode, mode);
+	return iomfb_v14_7_atomic_check(dcp, crtc, &commit);
+}
+
+/*
+ * VRR_ENABLED is a hint: a commit with it set passes on a fixed timing, on
+ * the internal panel and on an external display alike, and the pipe reports
+ * adaptive refresh only on a timing with a refresh range.
+ */
+static void v14_ext_vrr_hint(struct kunit *test)
+{
+	struct v14_ext_modeset *s = v14_ext_modeset_setup(test, false);
+
+	for (unsigned int i = 0; i < 8; i++) {
+		bool range = i & 1, hint = i & 2, internal = i & 4;
+		struct drm_crtc_state state = { .active = true, .vrr_enabled = hint };
+
+		s->dcp->external = !internal;
+		s->v14->external = !internal;
+		s->mode.vrr = range;
+		KUNIT_EXPECT_EQ(test, v14_vrr_check(test, s->dcp, &s->mode.mode, hint), 0);
+		drm_mode_copy(&state.mode, &s->mode.mode);
+		KUNIT_ASSERT_EQ(test, iomfb_v14_7_modeset(s->dcp, &state), 0);
+		KUNIT_EXPECT_EQ(test, s->v14->mode_vrr, range);
+		dcp_v14_vrr_apply(s->dcp, &state);
+		KUNIT_EXPECT_EQ(test, READ_ONCE(s->dcp->vrr_enabled), range && hint);
+		state.active = false;
+		dcp_v14_vrr_apply(s->dcp, &state);
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(s->dcp->vrr_enabled));
+	}
+}
+
+static void v14_ext_vrr_dpms_off(struct kunit *test)
+{
+	struct v14_ext_modeset *s = v14_ext_modeset_setup(test, false);
+	struct drm_crtc_state state = { .active = true, .vrr_enabled = true };
+
+	s->dcp->avep = NULL;
+	s->mode.vrr = true;
+	KUNIT_ASSERT_EQ(test, v14_ext_modeset_run(test, s), 0);
+	dcp_v14_vrr_apply(s->dcp, &state);
+	KUNIT_ASSERT_TRUE(test, iomfb_v14_7_vrr_enabled(s->dcp));
+	iomfb_v14_7_poweroff(s->dcp);
+	KUNIT_EXPECT_FALSE(test, s->v14->powered);
+	KUNIT_EXPECT_FALSE(test, s->v14->mode_live);
+	KUNIT_EXPECT_FALSE(test, iomfb_v14_7_vrr_enabled(s->dcp));
+}
+
+static void v14_ext_vrr_withdrawn(struct kunit *test)
+{
+	struct v14_ext_modeset *s = v14_ext_modeset_setup(test, false);
+	struct drm_crtc_state state = { .active = true, .vrr_enabled = true };
+
+	s->mode.vrr = true;
+	KUNIT_ASSERT_EQ(test, v14_ext_modeset_run(test, s), 0);
+	dcp_v14_vrr_apply(s->dcp, &state);
+	KUNIT_ASSERT_TRUE(test, iomfb_v14_7_vrr_enabled(s->dcp));
+	scoped_guard(mutex, &s->v14->lock)
+		dcp_v14_external_published(s->v14, "ColorElements", 0, true);
+	KUNIT_EXPECT_FALSE(test, s->v14->mode_live);
+	KUNIT_EXPECT_FALSE(test, iomfb_v14_7_vrr_enabled(s->dcp));
+}
+
 static struct kunit_case v14_ext_modeset_cases[] = {
+	KUNIT_CASE(v14_ext_vrr_dpms_off),
+	KUNIT_CASE(v14_ext_vrr_withdrawn),
+	KUNIT_CASE(v14_ext_vrr_hint),
 	KUNIT_CASE(v14_ext_modeset_sets_mode_again_after_power_on),
 	KUNIT_CASE(v14_ext_modeset_mode_change),
 	{}

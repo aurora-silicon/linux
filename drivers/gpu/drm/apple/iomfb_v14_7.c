@@ -351,6 +351,11 @@ struct apple_dcp_v14 {
 	u32 mode_timing, mode_color;
 	u64 mode_swaps;
 	/*
+	 * The mode last set is a catalog timing with a refresh range: the only
+	 * mode on which VRR_ENABLED can apply.
+	 */
+	bool mode_vrr;
+	/*
 	 * Internal: the panel has the locked 60 Hz mode beside the
 	 * variable-refresh one, and swaps carry timing words unless the
 	 * locked mode is set.
@@ -3474,6 +3479,7 @@ static int dcp_v14_external_modeset(struct apple_dcp *dcp, struct drm_crtc_state
 	 * replayed CRTC lands here when the display came back as it was.
 	 */
 	if (dcp_v14_external_mode_live(v14, mode)) {
+		v14->mode_vrr = mode->vrr;
 		mutex_unlock(&v14->lock);
 		dev_info(dcp->dev, "display mode " DRM_MODE_FMT " (timing %u, color %u) already active and showing\n",
 			 DRM_MODE_ARG(&crtc_state->mode),
@@ -3510,6 +3516,7 @@ static int dcp_v14_external_modeset(struct apple_dcp *dcp, struct drm_crtc_state
 		v14->mode_color = mode->color_mode_id;
 		v14->mode_swaps = 0;
 		v14->mode_live = true;
+		v14->mode_vrr = mode->vrr;
 	}
 	mutex_unlock(&v14->lock);
 out:
@@ -3559,6 +3566,7 @@ static int dcp_v14_typec_modeset(struct apple_dcp *dcp, struct drm_crtc_state *c
 		goto out;
 	}
 	if (dcp_v14_external_mode_live(v14, mode)) {
+		v14->mode_vrr = mode->vrr;
 		mutex_unlock(&v14->lock);
 		dcp_mode_set_valid(&dcp->mode_state, true);
 		return 0;
@@ -3575,6 +3583,7 @@ static int dcp_v14_typec_modeset(struct apple_dcp *dcp, struct drm_crtc_state *c
 		v14->mode_color = mode->color_mode_id;
 		v14->mode_swaps = 0;
 		v14->mode_live = true;
+		v14->mode_vrr = mode->vrr;
 	}
 	mutex_unlock(&v14->lock);
 out:
@@ -3606,6 +3615,7 @@ int iomfb_v14_7_modeset(struct apple_dcp *dcp, struct drm_crtc_state *crtc_state
 		guard(mutex)(&dcp->v14->lock);
 		dcp->v14->timed = !dcp->v14->locked_mode ||
 				  drm_mode_vrefresh(&mode.mode) != 60;
+		dcp->v14->mode_vrr = mode.vrr;
 	}
 	/*
 	 * A CRTC that the display on the Type-C route let go of can be given
@@ -3622,6 +3632,33 @@ int iomfb_v14_7_modeset(struct apple_dcp *dcp, struct drm_crtc_state *crtc_state
 	scoped_guard(spinlock_irqsave, &dcp->mode_state.lock)
 		dcp->mode_state.valid = true;
 	return 0;
+}
+
+/*
+ * VRR_ENABLED is a hint, which a fixed mode does not fail on. This path sends
+ * no adaptive-sync limits of its own: the refresh can vary only on a timing
+ * the firmware runs with a refresh range (the panel's ProMotion timing, or a
+ * catalog timing that has one). Report adaptive refresh (dcp->vrr_enabled, in
+ * debugfs) only where it can apply.
+ */
+static void dcp_v14_vrr_apply(struct apple_dcp *dcp, const struct drm_crtc_state *cs)
+{
+	struct apple_dcp_v14 *v14 = dcp->v14;
+	bool ext = dcp->external || (v14 && READ_ONCE(v14->typec));
+
+	WRITE_ONCE(dcp->vrr_enabled, v14 && cs && cs->active && cs->vrr_enabled &&
+		   READ_ONCE(v14->mode_vrr) && (!ext || READ_ONCE(v14->mode_live)));
+}
+
+/* debugfs: the flag holds only while the timing it was set for still runs. */
+bool iomfb_v14_7_vrr_enabled(struct apple_dcp *dcp)
+{
+	struct apple_dcp_v14 *v14 = READ_ONCE(dcp->v14);
+	bool ext = dcp->external || (v14 && READ_ONCE(v14->typec));
+
+	return READ_ONCE(dcp->vrr_enabled) && v14 && !READ_ONCE(v14->failed) &&
+	       READ_ONCE(dcp->mode_state.valid) && READ_ONCE(v14->mode_vrr) &&
+	       (!ext || (READ_ONCE(v14->powered) && READ_ONCE(v14->mode_live)));
 }
 
 void iomfb_v14_7_flush(struct apple_dcp *dcp, struct drm_crtc *crtc,
@@ -3652,6 +3689,7 @@ void iomfb_v14_7_flush(struct apple_dcp *dcp, struct drm_crtc *crtc,
 	}
 	if (fb)
 		dcp_v14_plane_scanout_size(p, ext, &width, &height);
+	dcp_v14_vrr_apply(dcp, cs);
 	/*
 	 * No swaps while an external display, or the one on the J613 internal
 	 * pipe's Type-C route, is off, unset, unplugged, or being described
@@ -3831,9 +3869,11 @@ void iomfb_v14_7_typec_detach(struct apple_dcp *dcp)
 	v14->typec = false;
 	v14->powered = false;
 	v14->mode_live = false;
+	v14->mode_vrr = false;
 	v14->described = 0;
 	v14->description_generation++;
 	mutex_unlock(&v14->lock);
+	WRITE_ONCE(dcp->vrr_enabled, false);
 	if (retired)
 		drm_framebuffer_put(retired);
 	dcp_mode_invalidate(&dcp->mode_state);
@@ -3939,6 +3979,7 @@ void iomfb_v14_7_poweroff(struct apple_dcp *dcp)
 {
 	struct apple_dcp_v14 *v14 = dcp->v14;
 
+	WRITE_ONCE(dcp->vrr_enabled, false);
 	/* An external display is powered down; the next enable sets its mode again. */
 	if (dcp->external) {
 		/* Audio stops with the display, as dcp_poweroff() has it. */
