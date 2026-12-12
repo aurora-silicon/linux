@@ -270,6 +270,7 @@ def _v27_prelude(root):
     admission_enum = block((apple / 'dcp.h').read_text(), 'enum dcp_v27_admission {') + ';'
     selector = '\n'.join(block(dcp_c, marker) for marker in (
         'static int dcp_read_fw_version(',
+        'static enum dcp_v27_variant dcp_v27_variant(',
         'static enum dcp_firmware_version dcp_v27_method_table(',
         'enum dcp_v27_admission dcp_v27_admission(',
         'static bool dcp_firmware_27(',
@@ -287,7 +288,10 @@ def _v27_prelude(root):
 typedef uint32_t u32;
 ''' + version_defs + '\n' + version_enum + '\n' + admission_enum + r'''
 struct dcp_v14_board;
-struct apple_dcp_hw_data { enum dcp_firmware_version firmware_compat; };
+struct apple_dcp_hw_data {
+    enum dcp_firmware_version firmware_compat;
+    int v27_variant; /* enum dcp_v27_variant, declared later with iomfb.h */
+};
 struct device_node {
     const char *compatible;
     const char *uuid;
@@ -305,6 +309,8 @@ struct device_node {
 struct device {
     struct device_node *of_node;
     const struct apple_dcp_hw_data *hw;
+    /* Bound when set: dcp_v27_variant() reads the match data only then. */
+    const void *driver;
 };
 static int of_device_is_compatible(const struct device_node *np, const char *s)
 {
@@ -358,15 +364,18 @@ static int of_property_read_variable_u32_array(const struct device_node *np, con
     int cells = of_property_count_u32_elems(np, name);
     const u32 *src;
 
-    if (cells < min || cells > max)
+    if (cells < min || (max && cells > max))
         return -EINVAL;
+    /* A zero maximum reads just the requested prefix, as in drivers/of/property.c. */
+    if (!max)
+        cells = min;
     src = !strcmp(name, "apple,firmware-version") ? np->fw : np->compat;
     memcpy(out, src, cells * sizeof(*out));
     return cells;
 }
 static int of_property_read_u32_array(const struct device_node *np, const char *name, u32 *out, int n)
 {
-    int ret = of_property_read_variable_u32_array(np, name, out, n, n);
+    int ret = of_property_read_variable_u32_array(np, name, out, n, 0);
 
     return ret < 0 ? ret : 0;
 }
@@ -440,13 +449,19 @@ def v27_panel_handoff(root):
     layouts = block(internal, 'struct dcp_s2r_layout {') + ';\n' + ''.join(
         block(source, f'static const struct dcp_s2r_layout {name} =') + ';\n'
         for name in sorted(set(re.findall(r'\.s2r_layout = &(\w+),', match))))
+    regs = block(internal, 'struct dcp_expected_reg {') + ';\n' + ''.join(
+        block(source, f'static const struct dcp_expected_reg {name}[] =') + ';\n'
+        for name in sorted(set(re.findall(r'\.expected_regs = (\w+),', match))))
     return r'''
 #include <assert.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 typedef uint8_t u8;
 typedef uint32_t u32;
+typedef uint64_t u64;
 enum { DCP_FIRMWARE_V_27_0 = 27 };
 struct device_node {
     bool rtkit_handoff;
@@ -454,6 +469,7 @@ struct device_node {
     u32 value;
 };
 struct device { struct device_node *of_node; };
+''' + regs + r'''
 struct apple_dcp_hw_data {
     bool adopt_live_session;
     const char *iboot_handoff;
@@ -463,10 +479,11 @@ struct apple_dcp_hw_data {
     bool afk_name_fallback, v27_early_stop, v27_idle_cache, only_120hz_modes;
     /* Read by the DRM start's ready wait, not by dcp_apply_dt_profile(). */
     unsigned int ready_timeout_ms;
-    bool no_fw27_panel_pq;
     bool pinned_dual_stream;
     bool fw27_xrgb_alpha_only, fw27_xrgb_x_alpha;
     const struct dcp_s2r_layout *s2r_layout;
+    const struct dcp_expected_reg *expected_regs;
+    size_t num_expected_regs;
 };
 struct apple_dcp {
     struct device *dev;
@@ -921,6 +938,7 @@ enum dcp_iomfb_method_profile {
 struct device_node { const char *compatible; };
 struct device { struct device_node *of_node; };
 struct apple_dcp_hw_data {
+    bool v27_sleep_transport;
     bool adopt_live_session;
     enum dcp_iomfb_method_profile iomfb_method_profile;
 };
@@ -930,10 +948,6 @@ struct apple_dcp {
     enum dcp_firmware_version fw_compat;
     const struct dcp_method_entry *v27_methods;
 };
-static int of_device_is_compatible(const struct device_node *np, const char *s)
-{
-    return np && np->compatible && !strcmp(np->compatible, s);
-}
 static void *devm_kmemdup(struct device *dev, const void *src, size_t len, unsigned int gfp)
 {
     void *copy = malloc(len);
@@ -1045,28 +1059,30 @@ int main(void)
     expect_tag_fail(future_27_x, "A442");
 
     /*
-     * Sleep transport admission keys on T6050 DCP/DCPEXT and table completeness.
-     * No of_machine_is_compatible() stub exists in this translation unit, enforcing
-     * at compile time that admission does not gate on a board model.
+     * Sleep transport admission keys on hw.v27_sleep_transport and table
+     * completeness. Neither of_machine_is_compatible() nor
+     * of_device_is_compatible() exists in this translation unit, enforcing
+     * at compile time that admission does not gate on a board or SoC string.
      */
     struct apple_dcp dcp = {
         .dev = &dev,
-        .hw = { .adopt_live_session = true, .iomfb_method_profile = DCP_IOMFB_METHODS_DEFAULT },
+        .hw = {
+            .v27_sleep_transport = true,
+            .adopt_live_session = true,
+            .iomfb_method_profile = DCP_IOMFB_METHODS_DEFAULT,
+        },
         .fw_compat = DCP_FIRMWARE_V_27_0,
     };
-    const char *t6050_compats[] = { "apple,t6050-dcp", "apple,t6050-dcpext" };
-    for (unsigned int i = 0; i < ARRAY_SIZE(t6050_compats); i++) {
-        node.compatible = t6050_compats[i];
-        dcp.v27_methods = m27_0; assert(dcp_v27_sleep_transport_supported(&dcp));
-        dcp.v27_methods = j714s; assert(dcp_v27_sleep_transport_supported(&dcp));
-        dcp.v27_methods = m27_2; assert(dcp_v27_sleep_transport_supported(&dcp));
-        dcp.v27_methods = m27_3; assert(!dcp_v27_sleep_transport_supported(&dcp));
-        dcp.v27_methods = partial_27_2; assert(!dcp_v27_sleep_transport_supported(&dcp));
-        dcp.v27_methods = NULL; assert(!dcp_v27_sleep_transport_supported(&dcp));
-    }
+    dcp.v27_methods = m27_0; assert(dcp_v27_sleep_transport_supported(&dcp));
+    dcp.v27_methods = j714s; assert(dcp_v27_sleep_transport_supported(&dcp));
+    dcp.v27_methods = m27_2; assert(dcp_v27_sleep_transport_supported(&dcp));
+    dcp.v27_methods = m27_3; assert(!dcp_v27_sleep_transport_supported(&dcp));
+    dcp.v27_methods = partial_27_2; assert(!dcp_v27_sleep_transport_supported(&dcp));
+    dcp.v27_methods = NULL; assert(!dcp_v27_sleep_transport_supported(&dcp));
+
     dcp.v27_methods = m27_2;
-    node.compatible = "apple,t6041-dcp"; assert(!dcp_v27_sleep_transport_supported(&dcp));
-    node.compatible = "apple,t6050-dcp";
+    dcp.hw.v27_sleep_transport = false; assert(!dcp_v27_sleep_transport_supported(&dcp));
+    dcp.hw.v27_sleep_transport = true;
     dcp.hw.adopt_live_session = false; assert(!dcp_v27_sleep_transport_supported(&dcp));
     dcp.hw.adopt_live_session = true;
     dcp.hw.iomfb_method_profile = DCP_IOMFB_METHODS_H17G; assert(!dcp_v27_sleep_transport_supported(&dcp));
@@ -1075,6 +1091,191 @@ int main(void)
 
     free((void *)j714s);
     puts("PASS v27 tag translation fail-closed and table-driven sleep transport admission");
+    return 0;
+}
+'''
+
+
+def t6031_dcpext_v27_admission(root):
+    """Check the shared-image selector and display gate with synthetic OF providers."""
+    gate = (root / 'drivers/soc/apple/display-gate.c').read_text()
+    prelude = _v27_prelude(root).replace('struct device_node {', '''
+struct device_node {
+    unsigned phandle, sid;
+    const char *label, *status;
+    bool reserved;
+''', 1)
+    prelude = prelude.replace('    assert(!strcmp(name, "apple,firmware-uuid"));\n    if (!np ||', '''
+    if (!strcmp(name, "label")) { *out = np->label; return *out ? 0 : -ENOENT; }
+    if (!strcmp(name, "status")) { *out = np->status; return *out ? 0 : -ENOENT; }
+    assert(!strcmp(name, "apple,firmware-uuid"));
+    if (!np ||''', 1)
+    prelude = prelude.replace('    if (!strcmp(name, "apple,clock-ids"))', '''
+    if (!strcmp(name, "memory-region"))
+        return np->reserved;
+    if (!strcmp(name, "apple,clock-ids"))''', 1)
+    prelude = prelude.replace('    if (np && !strcmp(name, "apple,t8132-dcp-firmware-ready")',
+                              '''    if (!strcmp(name, "apple,t6031-dcpext-firmware-ready")) {
+        *out = np->dcpext_ready;
+        return np->has_dcpext_ready ? 0 : -ENOENT;
+    }
+    if (np && !strcmp(name, "apple,t8132-dcp-firmware-ready")''', 1)
+    funcs = '\n'.join(block(gate, marker) for marker in (
+        'static bool __init gate_disabled(', 'static struct device_node *__init gate_target(',
+        'static bool __init gate_ps_is(', 'static bool __init gate_node_in(',
+        'static int __init gate_ext_routes(', 'static int __init gate_t8122_dcpext_shares_dart(',
+        'static void __init gate_t8122_dcpext_one(', 'static void __init gate_t8122_dcpext('))
+    return prelude + r'''
+#define __init
+#define GATE_T8122_XBARS 3
+#define PMGR_PS_ACTIVE 15
+#define IS_ENABLED(x) 1
+#define gate_warn(...)
+#define gate_info(...)
+#define gate_ext_refuse(n,why) (++refusals)
+#define gate_ext_firmware_ok(n) false
+#define gate_t8122_dcp_routes_bad(...) NULL
+#define gate_t8122_dcpext_piodma_window(...) (-EINVAL)
+#define gate_display_add_dart(cs,n) 0
+#define gate_set_u32(cs,n,k,v) 0
+#define gate_add_bool(cs,n,k) 0
+#define of_changeset_add_prop_bool(cs,n,k) 0
+#define of_property_read_bool(n,k) false
+#define gate_cs_alloc() (&changes)
+#define gate_cs_free(cs) ((void)(cs))
+#define gate_report_entry(r,e) NULL
+#define gate_report_entry_any(r,e) get(&report)
+#define gate_ps_parent(n) get(&cpu)
+#define gate_t8122_atc_common(n) get(&common_node)
+#define of_get_available_child_by_name(n,k) NULL
+#define video_firmware_drivers_only() nomodeset
+#define for_each_compatible_node(n,t,s) for ((n) = of_device_is_compatible(&ext,s) ? &ext : NULL; n; n=NULL)
+#define for_each_child_of_node(n,c) for ((c)=route_nodes; (n) && (c)<route_nodes+3; (c)++)
+struct of_changeset { unsigned routes, applied, aliases; };
+struct of_phandle_args { int args_count; u32 args[1]; struct device_node *np; };
+static struct of_changeset changes, *gate_t8122_dcpext_cs;
+static const struct { const char *pwrstate_compat, *dispext_entry; }
+    gate_t6031 = {"apple,t6031-pmgr-pwrstate", "report@11"}, *gate_soc = &gate_t6031;
+static struct { bool report; } gate_reuse;
+static struct device_node panel, ext, io, data_dart, display_dart, mailbox, fe, cpu, report;
+static struct device_node xbars[3], common_node, route_nodes[3], route_parent;
+static unsigned refusals;
+static bool nomodeset;
+static struct device_node *get(struct device_node *np) { of_node_refs++; return np; }
+static struct device_node *of_get_child_by_name(struct device_node *np, const char *name)
+{
+    assert(np == &ext);
+    if (!strcmp(name, "piodma")) return get(&io);
+    assert(!strcmp(name, "typec-routes"));
+    return get(&route_parent);
+}
+static struct device_node *of_parse_phandle(struct device_node *np, const char *name, int index)
+{
+    assert(np == &ext && !index);
+    return get(!strcmp(name, "power-domains") ? &fe : &report);
+}
+static int of_count_phandle_with_args(const struct device_node *np, const char *list, const char *cells)
+{
+    return !strcmp(list, "mux-controls") ? 3 : 1;
+}
+static int of_parse_phandle_with_args(const struct device_node *np, const char *list,
+                                      const char *cells, int i, struct of_phandle_args *a)
+{
+    a->args_count = 1;
+    a->args[0] = 0;
+    if (!strcmp(list, "mux-controls")) a->np = get(&xbars[i]);
+    else if (!strcmp(list, "mboxes")) { a->np = get(&mailbox); a->args_count = 0; }
+    else {
+        assert(!strcmp(list, "iommus"));
+        a->np = get(np == &ext ? &data_dart : &display_dart);
+        a->args[0] = np->sid;
+    }
+    return 0;
+}
+static int gate_t8122_dcpext_alias(struct of_changeset *cs, struct device_node *a,
+                                    struct device_node *b)
+{
+    assert(a == &data_dart && b == &display_dart);
+    cs->aliases++;
+    return 0;
+}
+static int of_changeset_update_prop_string(struct of_changeset *cs, struct device_node *np,
+                                           const char *name, const char *value)
+{
+    assert(!strcmp(name, "status") && !strcmp(value, "okay"));
+    for (unsigned i=0; i<3; i++)
+        if (np == &route_nodes[i]) cs->routes |= 1U << i;
+    return 0;
+}
+static int of_changeset_apply(struct of_changeset *cs) { cs->applied++; return 0; }
+''' + funcs + r'''
+static void reset(void)
+{
+    panel = (struct device_node){ .compatible = "apple,t6031-dcp",
+        .uuid = APPLE_T6031_DCP_26B123_UUID, .uuid_count = 1,
+        .fw = {27,2,0}, .fw_cells = 3, .compat = {27,2,0}, .compat_cells = 3 };
+    ext = (struct device_node){ .compatible = "apple,t6031-dcpext", .status = "disabled",
+        .fw = {27,2,0}, .fw_cells = 3, .compat = {27,2,0}, .compat_cells = 3,
+        .reserved = true, .has_dcpext_ready = true, .dcpext_ready = 1, .sid = 5 };
+    of_nodes[0] = &panel;
+    of_nodes[1] = &ext;
+    io.sid = 4;
+    data_dart = display_dart = (struct device_node){ .compatible = "apple,t8110-dart", .status = "disabled" };
+    mailbox = (struct device_node){ .compatible = "apple,asc-mailbox-v4", .status = "disabled" };
+    fe = (struct device_node){ .compatible = gate_soc->pwrstate_compat, .label = "dispext0_fe" };
+    cpu = (struct device_node){ .compatible = gate_soc->pwrstate_compat, .label = "dispext0_cpu" };
+    report.phandle = 1;
+    report.status = "disabled";
+    gate_reuse.report = true;
+    for (unsigned i=0; i<3; i++) {
+        route_nodes[i].status = "disabled";
+        xbars[i] = (struct device_node){ .compatible = "apple,t6020-display-crossbar", .status = "disabled" };
+    }
+    changes = (struct of_changeset){};
+    gate_t8122_dcpext_cs = NULL;
+    refusals = 0;
+    nomodeset = false;
+}
+static void expect(bool image, bool admitted)
+{
+    static const struct apple_dcp_hw_data hw;
+    struct device dev = {.of_node=&ext, .hw=&hw};
+    assert(apple_t6031_dcpext_v27_2(&ext) == image);
+    assert(dcp_check_firmware_version(&dev) == (image ? DCP_FIRMWARE_V_27_0 : DCP_FIRMWARE_UNKNOWN));
+    gate_t8122_dcpext(of_nodes[0], true);
+    assert(!of_node_refs);
+    assert(changes.applied == admitted && refusals == !admitted);
+    assert(changes.routes == (admitted ? 7 : 0) && changes.aliases == admitted);
+    assert(!!gate_t8122_dcpext_cs == admitted);
+}
+int main(void)
+{
+    reset(); expect(true, true);
+    reset(); ext.dcpext_ready = 2; expect(true, true);
+    /* Linux accepts the second pin independently of loader support. */
+    reset(); panel.uuid = APPLE_T6031_DCP_26B131_UUID; expect(true, true);
+    reset(); panel.uuid = APPLE_T8122_DCP_26B123_UUID; expect(false, false);
+    reset(); panel.uuid_count = 0; expect(false, false);
+    reset(); of_nodes[0] = NULL; expect(false, false);
+    reset(); panel.compat[2] = 1; expect(false, false);
+    for (unsigned n = 0; n <= 4; n++) {
+        if (n == 3) continue;
+        reset(); ext.fw_cells = n; expect(false, false);
+        reset(); ext.compat_cells = n; expect(false, false);
+    }
+    reset(); ext.fw[2] = 1; expect(false, false);
+    reset(); ext.compat[1] = 0; expect(false, false);
+    reset(); ext.dcpext_ready = 0; expect(true, false);
+    reset(); ext.dcpext_ready = 3; expect(true, false);
+    reset(); ext.has_dcpext_ready = false; expect(true, false);
+    reset(); ext.reserved = false; expect(true, false);
+    reset(); ext.sid = 4; expect(true, false);
+    reset(); io.sid = 5; expect(true, false);
+    reset(); mailbox.status = "okay"; expect(true, false);
+    reset(); gate_reuse.report = false; expect(true, false);
+    reset(); report.phandle = 0; expect(true, false);
+    reset(); cpu.label = "dispext_cpu"; expect(true, false);
+    reset(); nomodeset = true; expect(true, false);
     return 0;
 }
 '''

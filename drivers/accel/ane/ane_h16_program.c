@@ -631,9 +631,9 @@ EXPORT_SYMBOL_GPL(ane_h16_fixed_sections_validate);
  * The scratch-backed 0x8c0 form has that tuple plus one intermediate-spill
  * tuple in the kind-3 payload at +0x890.  The two records use independent
  * mcache value types even though both name BAR 4 and their bit ranges overlap.
- * The 0x890 forms (H15 linear, H14) send no record. The H14 descriptor
- * carries a tuple of its own whose meaning to the firmware is not known, so
- * the firmware keeps its default DSID.
+ * The 0x890 forms (H15 linear, H14) and H15 0x8a0 (macOS 27.2 zin_ane_compiler
+ * 10.205, where +0x868 names BAR 5 which holds surface 0) send no prefetch
+ * record, so the firmware keeps its default DSID without clobbering BAR 5.
  */
 int ane_h16_custom_bars(const struct ane_h16_hwx_snapshot *snapshot,
 			const struct ane_h16_hwx *hwx, u32 dsid,
@@ -654,7 +654,8 @@ int ane_h16_custom_bars(const struct ane_h16_hwx_snapshot *snapshot,
 	c = (const u8 *)snapshot->bytes + hwx->program_offset;
 	*count = 0;
 	length = get_unaligned_le32(c + 4);
-	if (length == 0x890)
+	if (length == 0x890 ||
+	    (hwx->subtype == ANE_HWX_SUBTYPE_H15 && length == 0x8a0))
 		return 0;
 	if (length == 0x8b0) {
 		if (snapshot->size < 0x8b0 || hwx->program_offset > snapshot->size - 0x8b0)
@@ -1841,21 +1842,29 @@ int ane_h16_session_peer_set(struct ane_h16_session *s, const struct ane_h16_end
 		}
 		s->gate_held = true;
 	}
+	ret = 0;
 	if (!e->mcache_ready) {
-		ret = ane_h16_mcache_encode(command, ANE_H16_MCACHE_SIZE);
-		if (!ret)
-			ret = h16_call(s, command, ANE_H16_MCACHE_SIZE, &reply);
-		if (!ret)
-			*mcache_size = get_unaligned_le32(reply + 8);
-		if (!ret)
-			s->ops->log(s->ctx, "peer mcache size", *mcache_size, 0);
-		if (!ret && e->spill_dsid)
+		if (!s->mcache_ready) {
+			ret = ane_h16_mcache_encode(command, ANE_H16_MCACHE_SIZE);
+			if (!ret)
+				ret = h16_call(s, command, ANE_H16_MCACHE_SIZE, &reply);
+			if (!ret) {
+				s->mcache_size = get_unaligned_le32(reply + 8);
+				s->mcache_ready = true;
+				*mcache_size = s->mcache_size;
+				s->ops->log(s->ctx, "peer mcache size", *mcache_size, 0);
+			}
+		} else {
+			*mcache_size = s->mcache_size;
+		}
+		if (!ret && e->spill_dsid && !s->mcache_dsid_set) {
 			ret = ane_h16_dsid_set_encode(command, ANE_H16_DSID_SET_SIZE, 0,
 						      e->spill_dsid);
-		if (!ret && e->spill_dsid)
-			ret = h16_call(s, command, ANE_H16_DSID_SET_SIZE, &reply);
-	} else {
-		ret = 0;
+			if (!ret)
+				ret = h16_call(s, command, ANE_H16_DSID_SET_SIZE, &reply);
+			if (!ret)
+				s->mcache_dsid_set = true;
+		}
 	}
 	/* The networks go first: the firmware takes none once the endpoint is set. */
 	if (!ret && e->afpp_size)
@@ -1870,7 +1879,9 @@ int ane_h16_session_peer_set(struct ane_h16_session *s, const struct ane_h16_end
 	if (!s->quarantined)
 		h16_pool_release(s, mark);
 	if (ret) {
-		if (!s->running && !s->gate_hold_ns)
+		if (s->quarantined)
+			s->gate_held = false;
+		else if (!s->running && !s->gate_hold_ns)
 			h16_gate_release(s);
 		return ret;
 	}
@@ -2968,6 +2979,9 @@ void ane_h16_session_restart(struct ane_h16_session *s)
 	s->gate_held = false;
 	/* And without a peer endpoint: unsetting it would assert. */
 	s->peer = false;
+	s->mcache_ready = false;
+	s->mcache_dsid_set = false;
+	s->mcache_size = 0;
 	s->peer_empty_irqs = 0;
 	s->executed = 0;
 	memset(s->pending.slots, 0, sizeof(s->pending.slots));

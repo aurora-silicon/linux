@@ -1018,6 +1018,7 @@ def watchdog(root):
 #include <stdint.h>
 #include <stddef.h>
 typedef uint32_t u32;
+typedef uint64_t u64;
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x,v) ((x)=(v))
 #define xchg(p,v) __atomic_exchange_n((p),(v),__ATOMIC_SEQ_CST)
@@ -1025,6 +1026,7 @@ typedef uint32_t u32;
 #define DCP_FIRMWARE_V_13_5 2
 #define DCP_FIRMWARE_V_26_6_DESKTOP 5
 #define dev_warn(...) ((void)0)
+#define dev_info(...) ((void)0)
 #define container_of(p,t,m) ((t *)((char *)(p)-offsetof(t,m)))
 #define to_delayed_work(p) container_of(p,struct delayed_work,work)
 #define msecs_to_jiffies(n) (n)
@@ -1041,11 +1043,14 @@ struct apple_dcp {
     unsigned long swap_watchdog_deadline;
     unsigned swap_watchdog_retrains;
     void *crtc,*connector,*dev;
+    int hpd_mutex;u64 typec_unplugs;
 };
 static unsigned scheduled,cancelled,vblanks,hotplugs,unarmed,rejected,ind_aborts;
 static bool allow_retire=true;
 static void dcp_indicator_swap_abort(struct apple_dcp *d) {(void)d;ind_aborts++;}
-static bool iomfb_retire_dropped_present_h17p(struct apple_dcp *d) {return allow_retire;}
+static bool iomfb_retire_dropped_present_h17p(struct apple_dcp *d,u64 *attachment) {*attachment=d->typec_unplugs;return allow_retire;}
+/* The watchdog's retrain runs under hpd_mutex; one thread here. */
+#define guard(kind) (void)
 static void dcp_unarm_retained_framebuffers(struct apple_dcp *d,u32 id)
 {assert(id==d->desktop->present_id);unarmed++;}
 static void dcp_backlight_desktop_finish(struct apple_dcp *d,u32 id,bool reply,bool accepted)
@@ -1199,7 +1204,7 @@ def hdr_metadata(root):
         return raw + b'\0' * (-len(raw) % 4)
 
     body = struct.pack('<12H', 35400, 14600, 8500, 39850, 6550, 2300,
-                       15635, 16450, 1000, 50, 1000, 400)
+                       15635, 16450, 4000, 50, 1000, 400)
     obj = struct.pack('<I', 0xd3) + tag(1, 1, 2)
     obj += tag(0, 8, 5) + pad(b'Type\0')
     obj += tag(0, 9, 13) + pad(b'CEA-861:Type1')
@@ -1405,7 +1410,7 @@ int main(void)
         .eotf = 2, .metadata_type = 0,
         .display_primaries = { { 35400, 14600 }, { 8500, 39850 }, { 6550, 2300 } },
         .white_point = { 15635, 16450 },
-        .max_display_mastering_luminance = 1000, .min_display_mastering_luminance = 50,
+        .max_display_mastering_luminance = 4000, .min_display_mastering_luminance = 50,
         .max_cll = 1000, .max_fall = 400 } };
     u8 data[DCP_HDR_DATA_SIZE], msg[DCP_HDR_MSG_SIZE], reply[DCP_HDR_MSG_SIZE] = {0};
 

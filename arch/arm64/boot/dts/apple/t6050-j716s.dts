@@ -363,9 +363,8 @@
 
 /*
  * Right port (ATC2), the same chain: the SN201202x hpm2 on nub_spmi_a1,
- * polled, and the connector graph into usb_drd2 and the combo PHY. Only the
- * USB route: dcpext0's DisplayPort route through ATC2 (atc2_xbar, the PHY's
- * DP lane, the connector's DP port) stays off. The addresses, interrupts and
+ * polled, and the connector graph into usb_drd2 and the combo PHY. The boot
+ * loader adds the port's DisplayPort routes. The addresses, interrupts and
  * power states in t6050-die0.dtsi match this board's ADT (atc-phy2,
  * acio-phy-cpu2, usb-drd2, dart-usb2, pmgr ATC2_*). The boot loader puts
  * hpm2 in S0, parks the PIPE and fills the PHY's tunables.
@@ -464,24 +463,13 @@
 
 /*
  * SMC sensors: the shared fan, power, voltage and current keys, plus every
- * readable float T* key through apple,discover-temperatures in
- * t6050-die0.dtsi, labelled with the key name. A key this SMC lacks only
- * drops its channel.
- *
- * Discovery refuses to run once any temperature channel exists, so the
- * shared temperature nodes go (their keys TH0x, TB0T, TCHP and TW0P are
- * discovered anyway), and so does apple,soc-die-keys, whose "SoC die TCMb"
- * channel would also count and fail the probe with -EINVAL. Only the
- * macsmc_soc_die thermal zone is lost; nothing here uses it. The
- * /delete-property/ can go with "hwmon: macsmc: Let discovered temperatures
- * join the SoC die zone".
+ * readable temperature key through discovery in t6050-die0.dtsi.
  */
 #include "hwmon-common.dtsi"
 #include "hwmon-fan-dual.dtsi"
 #include "hwmon-laptop.dtsi"
 
 &smc_hwmon {
-	/delete-property/ apple,soc-die-keys;
 	/* Fan guard keys: see the fan nodes below. */
 	apple,fan-guard-keys = "TCMb", "TVD0", "TVDA", "TVDG", "TVDM", "TVDP", "TVDc";
 	apple,fan-guard-millicelsius = <90000>;
@@ -814,6 +802,11 @@
 
 #include "t6050-aop.dtsi"
 
+&aop_audio {
+	/delete-property/ apple,hpai-indicator;
+	/delete-property/ apple,lpai-indicator;
+};
+
 /*
  * Left-front port (ATC1): the USB4/Thunderbolt router and its PCIe tunnel. The J716sAP ADT's
  * /arm-io/acio1, acio-cpu1, dart-acio1, apciec1 and dart-apciec1 have the J714s's addresses,
@@ -918,6 +911,48 @@
 #define T6050_HDMI_PWREN_LINE		1
 #define T6050_DP2HDMI_PWREN_LINE	0
 #include "t6050-atc3-hdmi.dtsi"
+
+/*
+ * The external display engines on the USB-C ports. As on the K boards
+ * (t6050-k114-k116-display.dtsi), each empty typec-routes container asks the boot loader to write
+ * the engine's routes from the ADT, for the ports whose PHY, crossbar and PD controller this tree
+ * describes. dcpext0's route through ATC2 in t6050-die0.dtsi goes, with the PHY, crossbar and DPTX
+ * die it names: the loader writes no routes for an engine that already has any. dcpext1 drives the
+ * HDMI port. apple,connector-type (dcpext0 has it from t6050-die0.dtsi) is needed with the routes:
+ * without it the loader leaves the engine's display DART out of the display subsystem's iommus,
+ * and the engine faults on its first frame.
+ */
+&dcpext0 {
+	/delete-property/ apple,typec-dptx-phys;
+	/delete-property/ apple,typec-mux-indices;
+	/delete-property/ phys;
+	/delete-property/ phy-names;
+	/delete-property/ mux-controls;
+	/delete-property/ mux-control-names;
+	/delete-property/ apple,dptx-die;
+
+	typec-routes {
+		/delete-node/ route@0;
+	};
+};
+
+&dcpext2 {
+	apple,connector-type = "USB-C";
+
+	typec-routes {
+		#address-cells = <1>;
+		#size-cells = <0>;
+	};
+};
+
+&dcpext3 {
+	apple,connector-type = "USB-C";
+
+	typec-routes {
+		#address-cells = <1>;
+		#size-cells = <0>;
+	};
+};
 
 /*
  * HDMI audio: macOS plays the HDMI port's sound through dp-audio2, dcpext1's (the J716s ADT:

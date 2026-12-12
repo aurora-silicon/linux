@@ -952,7 +952,7 @@ static void isp_test_indicator_refusal_keeps_channel_stopped(struct kunit *test)
 {
 	struct apple_isp *isp = isp_test_indicator_alloc(test);
 	struct isp_test_indicator_trace trace = {};
-	const int refusals[] = { -EIO, -ENODEV, -ETIMEDOUT, -EOPNOTSUPP };
+	const int refusals[] = { -EIO, -ENODEV, -EAGAIN, -ETIMEDOUT };
 	int i;
 
 	test->priv = &trace;
@@ -969,16 +969,40 @@ static void isp_test_indicator_refusal_keeps_channel_stopped(struct kunit *test)
 	}
 }
 
+static bool isp_test_privacy_bypassed(void)
+{
+	return true;
+}
+
+static void isp_test_privacy_bypass_starts_capture(struct kunit *test)
+{
+	struct apple_isp *isp = isp_test_indicator_alloc(test);
+	struct isp_test_indicator_trace trace = { .set_on_result = -ENODEV };
+
+	test->priv = &trace;
+	kunit_activate_static_stub(test, apple_isp_dcp_indicator_set,
+				   isp_test_indicator_set);
+	kunit_activate_static_stub(test, isp_cmd_ch_start, isp_test_fw_start);
+	kunit_activate_static_stub(test, apple_isp_privacy_bypassed,
+				   isp_test_privacy_bypassed);
+
+	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), 0);
+	KUNIT_EXPECT_EQ(test, trace.set_on_at, 0);
+	KUNIT_EXPECT_EQ(test, trace.fw_start_at, 1);
+	KUNIT_EXPECT_FALSE(test, isp->capture_indicator_asserted);
+}
+
 /*
  * The DCP may probe after the ISP: it is looked up when a stream starts. A DCP
- * that is not there yet refuses that stream, and the next attempt
- * finds it. A bound DCP is not looked up again.
+ * that is not there yet is unsupported for that stream. The next attempt
+ * can find it. A bound DCP is not looked up again.
  */
 static void isp_test_dcp_bound_at_stream_start(struct kunit *test)
 {
 	struct apple_isp *isp = isp_test_capture_alloc(test);
 	struct isp_test_indicator_trace trace = {};
-	struct device_node np = {};
+	struct property surface = { .name = "apple,camera-indicator-surface" };
+	struct device_node np = { .full_name = "dcp@0", .properties = &surface };
 
 	isp->dcp = NULL;
 	isp->dcp_np = &np;
@@ -989,12 +1013,13 @@ static void isp_test_dcp_bound_at_stream_start(struct kunit *test)
 				   isp_test_indicator_set);
 	kunit_activate_static_stub(test, isp_cmd_ch_start, isp_test_fw_start);
 
-	/* The DCP has not probed: the channel stays stopped. */
-	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), -ENODEV);
+	/* There is no DCP device: preserve capture without kernel indication. */
+	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), 0);
 	KUNIT_EXPECT_EQ(test, trace.lookup_calls, 1);
 	KUNIT_EXPECT_NULL(test, isp->dcp);
 	KUNIT_EXPECT_EQ(test, trace.set_on_at, 0);
-	KUNIT_EXPECT_EQ(test, trace.fw_start_at, 0);
+	KUNIT_EXPECT_EQ(test, trace.fw_start_at, 1);
+	KUNIT_EXPECT_FALSE(test, isp->capture_indicator_asserted);
 
 	/* It probed since: the next stream binds it and asks for the dot first. */
 	trace.dcp_pdev = kunit_kzalloc(test, sizeof(*trace.dcp_pdev), GFP_KERNEL);
@@ -1002,12 +1027,36 @@ static void isp_test_dcp_bound_at_stream_start(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), 0);
 	KUNIT_EXPECT_EQ(test, trace.lookup_calls, 2);
 	KUNIT_EXPECT_PTR_EQ(test, isp->dcp, &trace.dcp_pdev->dev);
-	KUNIT_EXPECT_EQ(test, trace.set_on_at, 1);
-	KUNIT_EXPECT_EQ(test, trace.fw_start_at, 2);
+	KUNIT_EXPECT_EQ(test, trace.set_on_at, 2);
+	KUNIT_EXPECT_EQ(test, trace.fw_start_at, 3);
+	KUNIT_EXPECT_TRUE(test, isp->capture_indicator_asserted);
 
 	/* Bound: no further lookup. */
 	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), 0);
 	KUNIT_EXPECT_EQ(test, trace.lookup_calls, 2);
+}
+
+static void isp_test_non_dcp_route_refuses_capture(struct kunit *test)
+{
+	struct apple_isp *isp = isp_test_capture_alloc(test);
+	struct isp_test_indicator_trace trace = {};
+	struct property surface = { .name = "apple,camera-indicator-surface" };
+	struct device_node np = { .full_name = "wdt@0", .properties = &surface };
+
+	isp->capture_indicator_required = true;
+	isp->dcp_np = &np;
+	test->priv = &trace;
+	kunit_activate_static_stub(test, apple_isp_dcp_lookup, isp_test_dcp_lookup);
+	kunit_activate_static_stub(test, isp_cmd_ch_start, isp_test_fw_start);
+	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), -ENODEV);
+	KUNIT_EXPECT_EQ(test, trace.lookup_calls, 0);
+	KUNIT_EXPECT_EQ(test, trace.fw_start_at, 0);
+
+	np.full_name = "dcp@0";
+	np.properties = NULL;
+	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), -ENODEV);
+	KUNIT_EXPECT_EQ(test, trace.lookup_calls, 0);
+	KUNIT_EXPECT_EQ(test, trace.fw_start_at, 0);
 }
 
 static void isp_test_no_indicator_refuses_capture(struct kunit *test)
@@ -1040,19 +1089,12 @@ static void isp_test_unconfigured_indicator_preserves_capture(struct kunit *test
 	KUNIT_EXPECT_FALSE(test, isp->capture_indicator_asserted);
 }
 
-static bool isp_test_indicator_profile_unsupported(struct apple_isp *isp)
-{
-	return true;
-}
-
 static void isp_test_unsupported_indicator_preserves_capture(struct kunit *test)
 {
 	struct apple_isp *isp = isp_test_indicator_alloc(test);
 	struct isp_test_indicator_trace trace = { .set_on_result = -EOPNOTSUPP };
 
 	test->priv = &trace;
-	kunit_activate_static_stub(test, apple_isp_indicator_unsupported,
-				   isp_test_indicator_profile_unsupported);
 	kunit_activate_static_stub(test, apple_isp_dcp_indicator_set,
 				   isp_test_indicator_set);
 	kunit_activate_static_stub(test, isp_cmd_ch_start, isp_test_fw_start);
@@ -1060,6 +1102,33 @@ static void isp_test_unsupported_indicator_preserves_capture(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, trace.set_on_at, 1);
 	KUNIT_EXPECT_EQ(test, trace.fw_start_at, 2);
 	KUNIT_EXPECT_FALSE(test, isp->capture_indicator_asserted);
+}
+
+KUNIT_DEFINE_ACTION_WRAPPER(isp_test_put_platform_device, platform_device_put,
+			    struct platform_device *);
+
+static void isp_test_unbound_dcp_preserves_capture(struct kunit *test)
+{
+	struct apple_isp *isp = isp_test_indicator_alloc(test);
+	struct isp_test_indicator_trace trace = {};
+	struct platform_device *pdev;
+
+	/* Allocate an initialized device without adding it to the driver core. */
+	pdev = platform_device_alloc("apple-isp-kunit-dcp", PLATFORM_DEVID_NONE);
+	KUNIT_ASSERT_NOT_NULL(test, pdev);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, isp_test_put_platform_device, pdev),
+			0);
+	isp->dcp = &pdev->dev;
+	KUNIT_ASSERT_NULL(test, isp->dcp->driver);
+	test->priv = &trace;
+	kunit_activate_static_stub(test, isp_cmd_ch_start, isp_test_fw_start);
+
+	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), 0);
+	KUNIT_EXPECT_EQ(test, trace.fw_start_at, 1);
+	KUNIT_EXPECT_FALSE(test, isp->capture_indicator_asserted);
+	KUNIT_EXPECT_EQ(test,
+			apple_dcp_capture_indicator_set(isp->dcp, APPLE_DCP_CAPTURE_HQ_MIC, true),
+			-ENODEV);
 }
 
 static void isp_test_indicator_on_precedes_stream(struct kunit *test)
@@ -1372,6 +1441,13 @@ static void isp_test_unit_shading(struct kunit *test)
 		lsc.x_coords[2] = lsc.x_coords[1];
 		KUNIT_EXPECT_FALSE(test, isp_setfile_unit_shading(isp, data, len, &lsc, 0));
 		lsc.x_coords[2] = coords[2];
+		lsc.y_coords[2] = lsc.y_coords[1];
+		KUNIT_EXPECT_FALSE(test, isp_setfile_unit_shading(isp, data, len, &lsc, 0));
+		lsc.y_coords[2] = coords[2];
+		KUNIT_EXPECT_FALSE(test, isp_setfile_unit_shading(isp, data, 0, &lsc, 0));
+		lsc.valid = false;
+		KUNIT_EXPECT_FALSE(test, isp_setfile_unit_shading(isp, data, len, &lsc, 0));
+		lsc.valid = true;
 		/* a shading centre below the frame */
 		KUNIT_EXPECT_FALSE(test, isp_setfile_unit_shading(isp, data, len, &lsc, 600));
 		nvm[3 * ISP_TEST_US_N + 7] = cpu_to_le16(0xfc00);
@@ -1483,16 +1559,26 @@ static void isp_test_mlvnr_config_switch(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.mode, 2);
 	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.enter_gain, 0);
 	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.exit_gain, 0);
+	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.enter_fps, 30);
 	KUNIT_EXPECT_EQ(test, cap.sharpness_calls, 1);
 	KUNIT_EXPECT_EQ(test, cap.last_sharpness.strength, ISP_MLVNR_SHARPNESS);
+
+	/* Desk View passes its own frame rate to MLVNR rather than main's. */
+	isp->has_desk_view = true;
+	isp->desk_frame_rate = 25;
+	isp->active_vbq = &isp->desk_vbq;
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_mlvnr(isp, 0, true), 0);
+	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.enter_fps, 25);
+	isp->active_vbq = NULL;
+	isp->has_desk_view = false;
 
 	/* After an endpoint failure, keep binned config and restore sharpness. */
 	isp->ane_failed = true;
 	KUNIT_EXPECT_FALSE(test, isp_resolve_mlvnr_preset(isp, &binned, &active));
 	KUNIT_EXPECT_EQ(test, active.index, 8);
 	KUNIT_EXPECT_EQ(test, isp_ch_configure_mlvnr(isp, 0, false), 0);
-	KUNIT_EXPECT_EQ(test, cap.mlvnr_calls, 1);
-	KUNIT_EXPECT_EQ(test, cap.sharpness_calls, 2);
+	KUNIT_EXPECT_EQ(test, cap.mlvnr_calls, 2);
+	KUNIT_EXPECT_EQ(test, cap.sharpness_calls, 3);
 	KUNIT_EXPECT_EQ(test, cap.last_sharpness.strength, ISP_DEFAULT_SHARPNESS);
 	isp->ane_failed = false;
 
@@ -1501,9 +1587,9 @@ static void isp_test_mlvnr_config_switch(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, isp_resolve_mlvnr_preset(isp, &binned, &active));
 	KUNIT_EXPECT_EQ(test, active.index, 8);
 	KUNIT_EXPECT_EQ(test, isp_ch_configure_mlvnr(isp, 0, false), 0);
-	KUNIT_EXPECT_EQ(test, cap.mlvnr_calls, 2);
+	KUNIT_EXPECT_EQ(test, cap.mlvnr_calls, 3);
 	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.mode, 0);
-	KUNIT_EXPECT_EQ(test, cap.sharpness_calls, 3);
+	KUNIT_EXPECT_EQ(test, cap.sharpness_calls, 4);
 	KUNIT_EXPECT_EQ(test, cap.last_sharpness.strength, ISP_DEFAULT_SHARPNESS);
 }
 
@@ -1584,6 +1670,15 @@ static void isp_test_face_detection_gate(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, isp->face_detection);
 	KUNIT_EXPECT_EQ(test, enables, 1);
 	KUNIT_ASSERT_EQ(test, v4l2_ctrl_s_ctrl(isp->face_detect, 1), 0);
+
+	/* Desk View skips face detection even when the control is enabled. */
+	isp->has_desk_view = true;
+	isp->active_vbq = &isp->desk_vbq;
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_face_detection(isp, 0), 0);
+	KUNIT_EXPECT_FALSE(test, isp->face_detection);
+	KUNIT_EXPECT_EQ(test, enables, 1);
+	isp->active_vbq = NULL;
+	isp->has_desk_view = false;
 
 	/* Older firmware is left as it was. */
 	isp->hw = &hw_legacy;
@@ -1731,6 +1826,47 @@ static void isp_test_desk_view_commands(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, trace->word[i][0], 30U * ISP_FRAME_RATE_SCALE);
 }
 
+static void isp_test_fast_60fps_crop_and_mlvnr(struct kunit *test)
+{
+	static const struct apple_isp_hw hw_t8132 = {
+		.gen = ISP_GEN_T6040,
+		.fw_abi = ISP_FW_ABI_H17,
+		.scl1 = true,
+		.meta_size = ISP_META_SIZE_T8140,
+		.fps60 = true,
+	};
+	struct apple_isp *isp = isp_test_nv12_alloc(test, ISP_IMX958_2224_01);
+	struct isp_test_nv12_trace *trace;
+	struct isp_preset fast;
+	int i;
+
+	isp->hw = &hw_t8132;
+	isp->cmd_virt = kunit_kzalloc(test, 0x400, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, isp->cmd_virt);
+	trace = kunit_kzalloc(test, sizeof(*trace), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, trace);
+	test->priv = trace;
+
+	/* 60 fps uses the same undistorted 2688x1512 crop as config 6 1080p. */
+	KUNIT_ASSERT_TRUE(test, isp_cut_fast(isp, (struct coord){ 1920, 1080 }, &fast));
+	KUNIT_EXPECT_EQ(test, fast.index, 7U);
+	KUNIT_EXPECT_EQ(test, fast.crop_offset.x, 176U);
+	KUNIT_EXPECT_EQ(test, fast.crop_offset.y, 684U);
+	KUNIT_EXPECT_EQ(test, fast.crop_size.x, 2688U);
+	KUNIT_EXPECT_EQ(test, fast.crop_size.y, 1512U);
+
+	/* 60 fps disables MLVNR and keeps default sharpness even with ANE up. */
+	isp->ane_set = true;
+	isp->frame_rate = 60;
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), 0);
+	i = isp_test_find(trace, CISP_CMD_APPLE_CH_MLVNR_MODE_CONFIG_SET);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][0], 0U);
+	i = isp_test_find(trace, CISP_CMD_CH_SHARPNESS_SET);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][1], ISP_DEFAULT_SHARPNESS);
+}
+
 static struct kunit_case isp_cam_test_cases[] = {
 	KUNIT_CASE(isp_test_call_crop),
 	KUNIT_CASE(isp_test_call_crop_bounds),
@@ -1755,10 +1891,13 @@ static struct kunit_case isp_cam_test_cases[] = {
 	KUNIT_CASE(isp_test_snf_radial),
 	KUNIT_CASE(isp_test_setfile_platform_select),
 	KUNIT_CASE(isp_test_indicator_refusal_keeps_channel_stopped),
+	KUNIT_CASE(isp_test_privacy_bypass_starts_capture),
 	KUNIT_CASE(isp_test_dcp_bound_at_stream_start),
+	KUNIT_CASE(isp_test_non_dcp_route_refuses_capture),
 	KUNIT_CASE(isp_test_no_indicator_refuses_capture),
 	KUNIT_CASE(isp_test_unconfigured_indicator_preserves_capture),
 	KUNIT_CASE(isp_test_unsupported_indicator_preserves_capture),
+	KUNIT_CASE(isp_test_unbound_dcp_preserves_capture),
 	KUNIT_CASE(isp_test_indicator_on_precedes_stream),
 	KUNIT_CASE(isp_test_stream_failure_lights_off),
 	KUNIT_CASE(isp_test_failed_fw_stop_leaves_indicator_until_halt),
@@ -1766,6 +1905,7 @@ static struct kunit_case isp_cam_test_cases[] = {
 	KUNIT_CASE(isp_test_unit_shading),
 	KUNIT_CASE(isp_test_desk_view_preset),
 	KUNIT_CASE(isp_test_desk_view_commands),
+	KUNIT_CASE(isp_test_fast_60fps_crop_and_mlvnr),
 	{}
 };
 

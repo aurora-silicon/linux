@@ -25,6 +25,23 @@
 		power-domains = <&ps_apcie_sys_gp>;
 		status = "disabled";
 	};
+
+	/*
+	 * ADT apcie2-piodma (J604, J773g, J623, J624): stream 17 of
+	 * dart-apcie2 (mapper-apcie2-piodma).
+	 */
+	apcie2_piodma: dma@492030000 {
+		compatible = "apple,t8132-pcie-piodma", "apple,pcie-piodma";
+		reg = <0x4 0x92030000 0x0 0x4000>,
+		      <0x4 0x92034000 0x0 0x4000>,
+		      <0x4 0x92038000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1251 IRQ_TYPE_LEVEL_HIGH>;
+		iommus = <&dart_apcie2 17>;
+		apple,pcie-host = <&pcie0>;
+		apple,address-bits = <42>;
+		status = "disabled";
+	};
 };
 
 &pcie0 {

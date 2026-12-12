@@ -49,6 +49,7 @@ use kernel::{
         from_fourcc,
         EPICService,
         FakehidListener,
+        MotionCalibration,
         ReportListener,
         SourceRing,
         AOP, //
@@ -128,6 +129,12 @@ const EPIC_TYPE_NOTIFY: u32 = 0;
 const EPIC_CATEGORY_REPORT: u8 = 0x00;
 const EPIC_CATEGORY_NOTIFY: u8 = 0x10;
 const EPIC_CATEGORY_REPLY: u8 = 0x20;
+/// A request whose arguments describe a transfer the firmware makes itself,
+/// such as a buffer it reads by address.
+const EPIC_CATEGORY_COMMAND: u8 = 0x30;
+/// Set in the subtype of a reply that answers with the request's own subtype:
+/// the reply to 0x22 is 0xa2.
+const EPIC_SUBTYPE_REPLY_BIT: u16 = 0x80;
 const EPIC_SUBTYPE_STD_SERVICE: u16 = 0xc0;
 const EPIC_SUBTYPE_FAKEHID_REPORT: u16 = 0xc4;
 /// The T8132 firmware sends its gyroscope and accelerometer samples with
@@ -494,6 +501,10 @@ struct AFKEndpoint {
     rxbuf: Option<AFKRingBuffer>,
     seq: u16,
     calls: [Option<CallSlot>; AOP_MAX_CALLS],
+    /// For each slot in `calls`, the subtype its call's own reply carries
+    /// (the request's subtype with [`EPIC_SUBTYPE_REPLY_BIT`] set), besides
+    /// the generic return codes. None on version 4 firmware.
+    reply_subtypes: [Option<u16>; AOP_MAX_CALLS],
     /// Messages this endpoint could not handle, for throttling their logging.
     dropped: u32,
 }
@@ -508,6 +519,7 @@ impl AFKEndpoint {
             rxbuf: None,
             seq: 0,
             calls: [const { None }; AOP_MAX_CALLS],
+            reply_subtypes: [None; AOP_MAX_CALLS],
             dropped: 0,
         }
     }
@@ -855,11 +867,17 @@ impl AFKEndpoint {
             // A report nobody listens for.
             return Err(ENOENT);
         } else if ehdr.category == EPIC_CATEGORY_REPLY {
+            // A reply in its call's own subtype names that call by its tag.
+            let own_reply = (ehdr.tag as usize)
+                .checked_sub(1)
+                .filter(|&slot| slot < self.calls.len() && self.calls[slot].is_some())
+                .is_some_and(|slot| self.reply_subtypes[slot] == Some(subtype));
             if subtype == EPIC_SUBTYPE_RETCODE_PAYLOAD
                 || subtype == EPIC_SUBTYPE_RETCODE
                 || subtype == EPIC_SUBTYPE_STRING
                 || subtype == EPIC_SUBTYPE_CLIENT_OPEN_REPLY
                 || subtype == EPIC_SUBTYPE_CLIENT_CLOSE_REPLY
+                || own_reply
             {
                 if data.len() < mem::size_of::<u32>() {
                     return Err(EMSGSIZE);
@@ -984,6 +1002,58 @@ impl AFKEndpoint {
         data: &[u8],
         ret: Option<KVec<u8>>,
     ) -> Result<Arc<FutureValue<CallResult>>> {
+        self.epic_send(
+            client,
+            rtkit,
+            channel,
+            EPIC_CATEGORY_NOTIFY,
+            subtype,
+            0,
+            data,
+            ret,
+        )
+    }
+    /// Sends a command: the request names its arguments' length in
+    /// `inline_len` and the reply comes back as the subtype with
+    /// [`EPIC_SUBTYPE_REPLY_BIT`] set. Only the version 2 header is
+    /// known to carry a command.
+    #[allow(clippy::too_many_arguments)]
+    fn epic_command(
+        &mut self,
+        client: &AopData,
+        rtkit: Pin<&mut rtkit::RtKit<AopData>>,
+        channel: u32,
+        subtype: u16,
+        inline_len: u32,
+        data: &[u8],
+        ret: KVec<u8>,
+    ) -> Result<Arc<FutureValue<CallResult>>> {
+        if client.epic_v4 {
+            return Err(EOPNOTSUPP);
+        }
+        self.epic_send(
+            client,
+            rtkit,
+            channel,
+            EPIC_CATEGORY_COMMAND,
+            subtype,
+            inline_len,
+            data,
+            Some(ret),
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn epic_send(
+        &mut self,
+        client: &AopData,
+        rtkit: Pin<&mut rtkit::RtKit<AopData>>,
+        channel: u32,
+        category: u8,
+        subtype: u16,
+        inline_len: u32,
+        data: &[u8],
+        ret: Option<KVec<u8>>,
+    ) -> Result<Arc<FutureValue<CallResult>>> {
         // A crashed firmware takes no more messages and answers none. Refuse the call before it
         // reserves a tag: a tag reserved now is never released, and once they are all gone every
         // caller would see "too many inflight calls" instead of the crash.
@@ -1013,6 +1083,11 @@ impl AFKEndpoint {
             );
             return Err(EIO);
         };
+        // Besides the generic return codes, a service may answer with the
+        // request's own subtype and bit 7 set (the voice trigger's start,
+        // 0x23, with 0xa3; its configure command, 0x22, with 0xa2). The
+        // version 4 firmware echoes no tag to match such a reply by.
+        self.reply_subtypes[slot] = (!client.epic_v4).then_some(subtype | EPIC_SUBTYPE_REPLY_BIT);
         let call = Arc::pin_init(FutureValue::pin_init(), GFP_KERNEL)?;
         let tag = (slot + 1) as u16;
         let hdr_v2 = EPICHeader {
@@ -1020,9 +1095,10 @@ impl AFKEndpoint {
             seq: self.seq,
             length: data.len() as u32,
             sub_version: 2,
-            category: EPIC_CATEGORY_NOTIFY,
+            category,
             subtype,
             tag,
+            inline_len,
             ..EPICHeader::default()
         };
         // The version 4 firmware wants the reply capacity advertised; a
@@ -1032,7 +1108,7 @@ impl AFKEndpoint {
             seq: self.seq,
             length: data.len() as u32,
             sub_version: 4,
-            category: EPIC_CATEGORY_NOTIFY,
+            category,
             subtype,
             tag,
             inline_len: ret.as_ref().map_or(0, |ret| ret.len() as u32),
@@ -1361,6 +1437,7 @@ struct AopData {
     /// once the queue drains. Never held across a drain.
     #[pin]
     registration_gate: Mutex<aop_services::Claims>,
+    motion: Arc<Mutex<MotionCalibration>>,
     /// Set once by the first teardown; later teardowns return at once.
     removing: Atomic<bool>,
     /// Set when the transport starts closing; no call is started after it.
@@ -1419,6 +1496,10 @@ struct AopData {
     report_listeners: Mutex<KVec<ReportListenerEntry>>,
     #[pin]
     source_ring: Mutex<Option<SourceRingBinding>>,
+    /// The endpoint of the service that wakes the system, and the device
+    /// whose `power/wakeup` decides whether it does ([`AOP::set_sleep_wake`]).
+    #[pin]
+    sleep_wake: Mutex<Option<(u8, ARef<device::Device>)>>,
     #[pin]
     subdevices: Mutex<KVec<ChildDevice>>,
 }
@@ -1580,6 +1661,8 @@ impl AopData {
             None
         };
         let claims = aop_services::Claims::new()?;
+        let motion =
+            MotionCalibration::for_controller(dev.resource_by_index(1).ok_or(EINVAL)?.start())?;
         Arc::pin_init(
             pin_init!(
                 AopData {
@@ -1587,6 +1670,7 @@ impl AopData {
                     epic_v4: cfg.epic_v4,
                     registration_queue,
                     registration_gate <- new_mutex!(claims),
+                    motion,
                     removing: Atomic::new(false),
                     transport_closing: Atomic::new(false),
                     cpu_started: Atomic::new(false),
@@ -1616,6 +1700,7 @@ impl AopData {
                     hid_listeners <- new_mutex!(KVec::new()),
                     report_listeners <- new_mutex!(KVec::new()),
                     source_ring <- new_mutex!(None),
+                    sleep_wake <- new_mutex!(None),
                     subdevices <- new_mutex!(KVec::new()),
                 }
             ),
@@ -1943,8 +2028,9 @@ impl AopData {
 
     /// The AOP keeps running through a firmware-driven suspend or suspend-to-idle.
     /// It stops its endpoints and hears the AP's power state, then the reverse after
-    /// a wake, with no firmware restart.
-    fn sleep_enter(&self) -> Result<()> {
+    /// a wake, with no firmware restart. `to_idle`: the sleep is suspend-to-idle,
+    /// the only one in which a wake source's endpoint keeps running.
+    fn sleep_enter(&self, to_idle: bool) -> Result<()> {
         if !self.cpu_started.load(Acquire) {
             return Ok(());
         }
@@ -1961,6 +2047,26 @@ impl AopData {
 
         let mut result = Ok(());
         let notice = self.s2r_notice;
+        // In suspend-to-idle a wake source's endpoint keeps running, and the
+        // firmware is not told the AP is idle: on J414s (T6020) a running
+        // endpoint crashed the firmware after that notice. In a firmware-driven
+        // suspend the AOP did not hear on J414s, so the endpoint stops as usual.
+        let wake_endpoint = self
+            .sleep_wake
+            .lock()
+            .as_ref()
+            .filter(|_| to_idle)
+            .and_then(|(endpoint, dev)| {
+                // SAFETY: `dev` is a valid device, held by the reference.
+                unsafe { bindings::device_may_wakeup(dev.as_raw()) }.then_some(*endpoint)
+            });
+        if let Some(endpoint) = wake_endpoint {
+            dev_info!(
+                self.dev,
+                "Endpoint {:#04x} keeps running as a wake source; no AP idle notice\n",
+                endpoint
+            );
+        }
         // An empty order is every endpoint: without the stops, the loop doesn't run.
         let stops = AfkOrder::new(&self.sleep_endpoints)
             .take_while(|_| notice & AOP_S2R_ENDPOINTS != 0);
@@ -1968,7 +2074,7 @@ impl AopData {
             let Some(index) = afk_endpoint_index(endpoint) else {
                 continue;
             };
-            if !self.endpoints[index].lock().started {
+            if !self.endpoints[index].lock().started || wake_endpoint == Some(endpoint) {
                 continue;
             }
             result = self.sleep_switch(endpoint, AFK_MSG_SLEEP).inspect_err(|e| {
@@ -1980,7 +2086,7 @@ impl AopData {
             self.sleep_stopped
                 .store(self.sleep_stopped.load(Relaxed) | (1 << index), Relaxed);
         }
-        if result.is_ok() && notice & AOP_S2R_AP_IDLE != 0 {
+        if result.is_ok() && notice & AOP_S2R_AP_IDLE != 0 && wake_endpoint.is_none() {
             // Set first: a notice without an answer may still have been taken.
             self.ap_idle.store(true, Relaxed);
             result = self.ap_power(false).inspect_err(|e| {
@@ -2630,6 +2736,16 @@ impl AopData {
 }
 
 impl AOP for AopData {
+    fn calibrate_motion(&self, svc: &EPICService, write: &mut dyn FnMut() -> Result) -> Result {
+        if self.transport_closing.load(Acquire) {
+            return Err(ENODEV);
+        }
+        if self.sleeping.load(Acquire) {
+            return Err(EAGAIN);
+        }
+        self.motion.lock().calibrate(self, svc, write)
+    }
+
     fn epic_call(&self, svc: &EPICService, subtype: u16, msg_bytes: &[u8]) -> Result<u32> {
         if self.transport_closing.load(Acquire) {
             return Err(ENODEV);
@@ -2788,6 +2904,79 @@ impl AOP for AopData {
         }
         Ok(ring)
     }
+    fn epic_command(
+        &self,
+        svc: &EPICService,
+        subtype: u16,
+        msg_bytes: &[u8],
+        inline_len: u32,
+        ret_len: usize,
+    ) -> Result<(u32, KVec<u8>)> {
+        if self.transport_closing.load(Acquire) {
+            return Err(ENODEV);
+        }
+        if self.sleeping.load(Acquire) {
+            return Err(EAGAIN);
+        }
+        let ep_idx = afk_endpoint_index(svc.endpoint).ok_or(EINVAL)?;
+        let _turn = self.take_call_turn(ep_idx);
+        // The sleep's drain may have passed this endpoint since the check above.
+        if self.sleeping.load(Acquire) {
+            return Err(EAGAIN);
+        }
+        let call = {
+            let mut rtk_guard = self.rtkit.lock();
+            let mut rtk = rtk_guard.as_mut().as_pin_mut().ok_or(ENODEV)?;
+            let mut ep_guard = self.endpoints[ep_idx].lock();
+            let mut ret_buf = KVec::new();
+            ret_buf.resize(ret_len, 0, GFP_KERNEL)?;
+            ep_guard.epic_command(
+                self,
+                rtk.as_mut(),
+                svc.channel,
+                subtype,
+                inline_len,
+                msg_bytes,
+                ret_buf,
+            )?
+        };
+        let res = self.wait_call(ep_idx, svc, subtype, call)?;
+        Ok((res.retcode, res.extra_data.ok_or(EIO)?))
+    }
+    fn shared_buffer(&self, contents: &[u8]) -> Result<Coherent<[u8]>> {
+        if self.transport_closing.load(Acquire) {
+            return Err(ENODEV);
+        }
+        // SAFETY: The callers are the drivers of this device's service
+        // children, while they are bound. `remove()` unregisters the children
+        // before this device unbinds, so it is bound during the call.
+        let bound = unsafe { self.dev.as_bound() };
+        Coherent::<u8>::from_slice(bound, contents, GFP_KERNEL)
+    }
+    fn has_epic_commands(&self) -> bool {
+        !self.epic_v4
+    }
+    fn service(&self, name: &[u8]) -> Option<EPICService> {
+        self.registration_gate.lock().service(name)
+    }
+    fn set_sleep_wake(&self, svc: &EPICService, dev: Option<ARef<device::Device>>) -> Result {
+        let mut guard = self.sleep_wake.lock();
+        let other = guard
+            .as_ref()
+            .is_some_and(|(endpoint, _)| *endpoint != svc.endpoint);
+        match dev {
+            Some(_) if other => Err(EBUSY),
+            Some(dev) => {
+                *guard = Some((svc.endpoint, dev));
+                Ok(())
+            }
+            None if other => Ok(()),
+            None => {
+                *guard = None;
+                Ok(())
+            }
+        }
+    }
     /// Takes the AOP down: from unbind, from a failed probe, or as a fallback
     /// from Drop. Only the first call does anything.
     fn remove(&self) {
@@ -2819,6 +3008,7 @@ impl AOP for AopData {
         }
         self.hid_listeners.lock().clear();
         self.report_listeners.lock().clear();
+        self.sleep_wake.lock().take();
         self.transport_closing.store(true, Release);
         if !halted {
             if let Err(e) = self.stop() {
@@ -3681,7 +3871,7 @@ unsafe extern "C" fn aop_suspend_late(dev: *mut bindings::device) -> c_int {
         return 0;
     }
     // SAFETY: by this function's contract.
-    match unsafe { aop_from_dev(dev) }.sleep_enter() {
+    match unsafe { aop_from_dev(dev) }.sleep_enter(!via_fw) {
         Ok(()) => 0,
         Err(e) => e.to_errno(),
     }
@@ -3900,6 +4090,8 @@ impl platform::Driver for AopDriver {
         if setup_port {
             AopData::setup_open(&data, pdev.as_ref())?;
         }
+        let halted = asc_mmio.read(ASC_CPU_CONTROL).cpu_run() == 0;
+        data.motion.lock().starting(halted);
         asc_mmio.update(ASC_CPU_CONTROL, |r| r.with_const_cpu_run::<1>());
         data.cpu_started.store(true, Release);
         // The firmware runs from here on: a later unbind sees it running and
@@ -3928,6 +4120,7 @@ impl platform::Driver for AopDriver {
                 // nothing), then back to the halted state the bootloader
                 // left.
                 data.remove();
+                data.motion.lock().paused();
                 asc_mmio.update(ASC_CPU_CONTROL, |r| r.with_const_cpu_run::<0>());
                 dev_err!(
                     pdev.as_ref(),

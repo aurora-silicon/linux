@@ -902,7 +902,11 @@ static void rtkh_pm_adopted_refuses(struct kunit *test)
 
 	ctx->helper.adopted = true;
 	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_suspend(dev), -EBUSY);
-	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_freeze(dev), -EBUSY);
+	/*
+	 * Hibernation no longer refuses an adopted session: the boot kernel of
+	 * a resume from disk hands it over and .restore adopts it again.
+	 */
+	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_freeze(dev), 0);
 
 	/* Not adopted: a stopped CPU does not matter on resume. */
 	ctx->helper.adopted = false;
