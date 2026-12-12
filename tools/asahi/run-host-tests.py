@@ -130,7 +130,8 @@ ASAHI_TESTS = {
                                    'drop-sensor-err-failsafe',
                                    'drop-pmu-active-fallback'), out()),
     'nouveau-gp10x-boost-tests.py': [(out(), PASS)]
-        + mutations('--mutation', ('react-only-at-limit', 'drop-recovery',
+        + mutations('--mutation', ('react-only-at-limit', 'target-as-limit',
+                                   'ignore-sensor-limit', 'drop-recovery',
                                    'sustained-at-base', 'step-while-idle',
                                    'busy-by-achieved-clock',
                                    'step-from-cap',
