@@ -124,6 +124,16 @@
 #include "t8142-j813-n1.dtsi"
 #include "t8142-j813-audio.dtsi"
 #include "t8142-hwmon.dtsi"
+#include "t8142-j813-hwmon-rails.dtsi"
+
+/*
+ * J813 ADT (/arm-io/pmp/iop-pmp-nub): fast-die-ctrl-ts-avg-temp = 0x640000
+ * (100 C passive) and temp-sensor / lts-config target = 0x6e (110 C hot).
+ */
+&smc_hwmon {
+	apple,soc-die-passive-millicelsius = <100000>;
+	apple,soc-die-hot-millicelsius = <110000>;
+};
 
 /*
  * N1 functions behind apcie port 0 (0000:00:00.0 -> 01:00.{0,1,2}), so the

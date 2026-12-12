@@ -176,6 +176,101 @@ static inline int dcp_scale_compute_viewport(u32 virt_w, u32 virt_h,
 	}
 }
 
+/* Widest "underscan hborder" and "underscan vborder", in pixels per side. */
+#define DCP_UNDERSCAN_MAX_BORDER	128U
+
+/*
+ * The border per side for "underscan" on: the requested one, or for 0 the
+ * default other drivers use, limited to what the scaler can shrink to.
+ */
+static inline u32 dcp_scale_underscan_border(u32 extent, u32 border)
+{
+	if (!border)
+		border = (extent >> 5) + 16;
+	if (border > extent / 8)
+		border = extent / 8;
+	return border;
+}
+
+/*
+ * Limit @border to what keeps a picture of @virt pixels, shown on @vp of
+ * @phys pixels, within the scaler's smallest size: none at that size already.
+ */
+static inline u32 dcp_scale_limit_border(u32 virt, u32 vp, u32 phys, u32 border)
+{
+	u32 min = virt / DCP_SCALE_MAX_DOWNSCALE + virt % DCP_SCALE_MAX_DOWNSCALE;
+	u64 need;
+	u32 max;
+
+	if (!vp || !phys)
+		return 0;
+	need = div_u64((u64)min * phys + vp - 1, vp);
+	max = need + 1 < phys ? (phys - (u32)need - 1) / 2 : 0;
+	return border < max ? border : max;
+}
+
+/*
+ * A plane shown as @full that shrinks to @dst with the picture around it keeps
+ * what the scaler needs for a source of @src: at least DCP_SCALE_MIN_DST and
+ * 1/DCP_SCALE_MAX_DOWNSCALE of the source, and on the display.
+ */
+static inline u32 dcp_scale_min_len(u32 src, u32 full, u32 phys)
+{
+	u32 min = src / DCP_SCALE_MAX_DOWNSCALE + src % DCP_SCALE_MAX_DOWNSCALE;
+
+	if (min < DCP_SCALE_MIN_DST)
+		min = DCP_SCALE_MIN_DST;
+	if (min > full)
+		min = full;
+	return min < phys ? min : phys;
+}
+
+static inline void dcp_scale_keep_min_dst(struct dcp_rect *dst,
+					  const struct dcp_rect *src,
+					  const struct dcp_rect *full,
+					  u32 phys_w, u32 phys_h)
+{
+	u32 min_w = dcp_scale_min_len(src->w, full->w, phys_w);
+	u32 min_h = dcp_scale_min_len(src->h, full->h, phys_h);
+
+	if (dst->w < min_w) {
+		dst->w = min_w;
+		if (dst->x > phys_w - min_w)
+			dst->x = phys_w - min_w;
+	}
+	if (dst->h < min_h) {
+		dst->h = min_h;
+		if (dst->y > phys_h - min_h)
+			dst->y = phys_h - min_h;
+	}
+}
+
+/*
+ * Shrink @vp, the picture inside (@phys_w x @phys_h), so that it keeps its
+ * place in a picture area with @hborder and @vborder black pixels per side.
+ */
+static inline int dcp_scale_inset_viewport(struct dcp_scale_viewport *vp,
+					   u32 phys_w, u32 phys_h,
+					   u32 hborder, u32 vborder)
+{
+	u64 w, h, x2, y2;
+
+	if (!vp || !phys_w || !phys_h ||
+	    hborder >= phys_w / 2 || vborder >= phys_h / 2 ||
+	    (u64)vp->x + vp->w > phys_w || (u64)vp->y + vp->h > phys_h)
+		return -EINVAL;
+
+	w = phys_w - 2 * hborder;
+	h = phys_h - 2 * vborder;
+	x2 = hborder + div_u64((u64)(vp->x + vp->w) * w, phys_w);
+	y2 = vborder + div_u64((u64)(vp->y + vp->h) * h, phys_h);
+	vp->x = hborder + (u32)div_u64((u64)vp->x * w, phys_w);
+	vp->y = vborder + (u32)div_u64((u64)vp->y * h, phys_h);
+	vp->w = (u32)x2 - vp->x;
+	vp->h = (u32)y2 - vp->y;
+	return 0;
+}
+
 /*
  * Map a clipped virtual plane destination rectangle [x1, y1, x2, y2) inside
  * [0..virt_w, 0..virt_h) into physical coordinates inside @vp.

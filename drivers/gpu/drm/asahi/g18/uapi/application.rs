@@ -57,8 +57,11 @@ pub(crate) const G18_MAIN_TILE_FLAGS: u64 = 0xc0_0000;
 const RENDER_PROCESS_EMPTY_TILES: u32 = 1 << 1;
 const RENDER_RSRC_SPEC_HI: u32 = 1 << 4;
 const RENDER_DBIAS_IS_INT: u32 = 1 << 18;
-const G18_RENDER_FLAGS: u32 =
-    RENDER_PROCESS_EMPTY_TILES | RENDER_RSRC_SPEC_HI | RENDER_DBIAS_IS_INT;
+const RENDER_FRAGMENT_BARRIERS: u32 = g17_uapi::RENDER_FRAGMENT_BARRIERS;
+const G18_RENDER_FLAGS: u32 = RENDER_PROCESS_EMPTY_TILES
+    | RENDER_RSRC_SPEC_HI
+    | RENDER_DBIAS_IS_INT
+    | RENDER_FRAGMENT_BARRIERS;
 // ZLS control: stencil load (14) / store (18), stencil compression (4, 8),
 // depth load (15) / store (19), depth format (25-26: 0 = Z32F, 2 = Z16).
 const ZLS_STENCIL_TRANSFER: u64 = (1 << 14) | (1 << 18);
@@ -240,12 +243,11 @@ pub(crate) fn g18_vdm_compact(vdm_base: u64) -> Option<u64> {
     Some(offset)
 }
 
-/// msaa163: whether `command` is exactly the native 4x render set (see
-/// `g18_render::G18_MSAA4_UTILE`): four samples, 32x16 utiles, sample
-/// positions 0xeaa26e26. Native331 adds sixteen-byte samples
-/// to the eight-byte profile, retaining its geometry. Native315 adds
-/// D32/S8 attachments to that render geometry. Gallium currently allocates
-/// them uncompressed; compressed multisample metadata remains unadmitted.
+/// msaa163: whether `command` is an admitted 2x or 4x multisampled render
+/// (see `g18_render::G18_MSAA2_UTILE` and `g18_render::G18_MSAA4_UTILE`):
+/// 8-, 16-, or 48-byte samples across 1..=2048 layers, with optional
+/// uncompressed depth/stencil attachments. Compressed multisample metadata
+/// remains unadmitted.
 fn is_multisample_command(command: &g17_uapi::UapiRenderCommand) -> bool {
     let (utile, positions_mask) = match command.samples {
         2 => (g18_render::G18_MSAA2_UTILE, g18_render::G18_MULTISAMPLE_CONTROL_2X_MASK),
@@ -257,11 +259,7 @@ fn is_multisample_command(command: &g17_uapi::UapiRenderCommand) -> bool {
         && matches!(command.sample_size,
             g18_render::G18_MSAA4_SAMPLE_SIZE | g18_render::G18_MSAA_WIDE_SAMPLE_SIZE
                 | g18_render::G18_MSAA_MRT_SAMPLE_SIZE)
-        && (command.layers == 1 ||
-            ((2..=2048).contains(&command.layers)
-                && matches!(command.sample_size,
-                    g18_render::G18_MSAA4_SAMPLE_SIZE | g18_render::G18_MSAA_WIDE_SAMPLE_SIZE)
-                && command.depth.base == 0 && command.stencil.base == 0))
+        && (1..=2048).contains(&command.layers)
         && command.depth.compression_base == 0
         && command.stencil.compression_base == 0
 }
@@ -294,7 +292,7 @@ fn uncompressed_plane_bytes(width: u64, height: u64, bytes_per_sample: u64,
 /// Validate the complete final layer, not just its first mapped byte.
 fn validate_layered_zls_plane<A: g17_uapi::GpuAddressSpace>(
     plane: g17_uapi::UapiZlsBuffer, width: u64, height: u64,
-    bytes_per_sample: u64, layers: u16, address_space: &A,
+    bytes_per_sample: u64, samples: u8, layers: u16, address_space: &A,
 ) -> Result<(), g17_uapi::UapiTranslateError> {
     use g17_uapi::{GpuAccess, UapiTranslateError as E};
     if plane.base == 0 {
@@ -306,7 +304,7 @@ fn validate_layered_zls_plane<A: g17_uapi::GpuAddressSpace>(
     }
     let unit = if plane.stride & 1 != 0 { 0x4000 } else { 0x80 };
     let stride = ((u64::from(plane.stride) >> 14) + 1) * unit;
-    let data_bytes = uncompressed_plane_bytes(width, height, bytes_per_sample, 1);
+    let data_bytes = uncompressed_plane_bytes(width, height, bytes_per_sample, samples);
     if data_bytes == 0 || stride < data_bytes {
         return Err(E::ZlsFields);
     }
@@ -317,7 +315,8 @@ fn validate_layered_zls_plane<A: g17_uapi::GpuAddressSpace>(
         return Err(E::AddressRange);
     }
     if plane.compression_base != 0 {
-        if plane.compression_base & 0x7f != 0 || plane.compression_stride & 0x3fff != 0 {
+        if samples != 1 || plane.compression_base & 0x7f != 0
+            || plane.compression_stride & 0x3fff != 0 {
             return Err(E::ZlsFields);
         }
         let stride = ((u64::from(plane.compression_stride) >> 14) + 1) * 0x80;
@@ -358,17 +357,16 @@ fn admit_envelope(command: &g17_uapi::UapiRenderCommand, msaa4: bool)
         return Err(R::Dimensions { width: command.width, height: command.height });
     }
     // Native598 proves layered colour target allocation and all five
-    // register lists. Native618/639 add layered four-sample colour through
-    // sixteen bytes per sample. Native682 adds one-sample layered Z32/S8;
-    // each plane and its metadata receive complete array range checks below.
-    // Native1060 also verifies uncompressed D16 arrays, including48 layers.
-    // Shared format validation below continues to reject compressed D16.
+    // register lists. Native618/639 add layered multisampled colour and
+    // Native464 adds 48-byte MRT samples; layered multisampled renders also
+    // admit uncompressed Z32/D16/S8 arrays with full per-sample array range
+    // validation below. Shared format validation below continues to reject
+    // compressed D16 and compressed multisampled depth/stencil.
     if !(1..=2048).contains(&command.layers)
         || (command.layers > 1 && ((command.samples != 1
             && !(msaa4 && is_multisample_command(command)))
             || ((command.depth.base != 0 || command.stencil.base != 0)
-                && (command.samples != 1
-                    || !matches!(command.zls_control & ZLS_DEPTH_FORMAT, 0 | 0x0400_0000))))) {
+                && !matches!(command.zls_control & ZLS_DEPTH_FORMAT, 0 | 0x0400_0000)))) {
         return Err(R::Layers(command.layers));
     }
     if !(msaa4 && is_multisample_command(command)) {
@@ -463,8 +461,8 @@ pub(crate) fn translate_g18_render_admitting<A: g17_uapi::GpuAddressSpace>(
         let depth_bytes = if depth16 { 2 } else { 4 };
         for (plane, bytes_per_sample) in [(command.depth, depth_bytes), (command.stencil, 1)] {
             validate_layered_zls_plane(plane, u64::from(command.width),
-                u64::from(command.height), bytes_per_sample, command.layers,
-                address_space).map_err(R::Depth)?;
+                u64::from(command.height), bytes_per_sample, command.samples,
+                command.layers, address_space).map_err(R::Depth)?;
         }
     }
     if command.samples > 1 && command.depth.base != 0 {
@@ -574,6 +572,28 @@ pub(crate) fn translate_g18_render_admitting<A: g17_uapi::GpuAddressSpace>(
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
 pub(crate) struct G18RenderRetirement {
     pub(crate) stage_ticks: Option<[u64; 4]>,
+}
+
+/// Qualify firmware-written render stage timestamps
+/// `[ta_start, ta_end, frag_start, frag_end]` against non-zero and monotonic
+/// stage bounds. Fails closed to `None` if either stage is missing or reversed.
+pub(crate) const fn qualify_render_stage_ticks(raw: [u64; 4]) -> Option<[u64; 4]> {
+    if raw[0] != 0 && raw[1] >= raw[0] && raw[2] != 0 && raw[3] >= raw[2] {
+        Some(raw)
+    } else {
+        None
+    }
+}
+
+/// Qualify firmware-written compute timestamps `[start, end]`, returning
+/// `[start, end, start, end]` so both `[0..2]` and `[0, _, _, 3]` unpack to
+/// `[start, end]`. Fails closed to `None` if zero or reversed.
+pub(crate) const fn qualify_compute_stage_ticks(raw: [u64; 2]) -> Option<[u64; 4]> {
+    if raw[0] != 0 && raw[1] >= raw[0] {
+        Some([raw[0], raw[1], raw[0], raw[1]])
+    } else {
+        None
+    }
 }
 
 /// The job boundary. The conductor implements this over the G18 render

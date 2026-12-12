@@ -275,12 +275,19 @@ static void ane_t8132_builds_test(struct kunit *test)
 static void ane_t6050_builds_test(struct kunit *test)
 {
 	const struct ane_fw_platform *b27_0 = &ane_t6050_platform, *b27_2 = b27_0->next_build;
-	const struct ane_fw_platform *builds[] = { b27_0, b27_2 };
+	const struct ane_fw_platform *b27_3;
+	const struct ane_fw_platform *builds[3];
 	u64 phys[] = { 0x100000000, 0x200000000 };
 	unsigned int i, j;
 
 	KUNIT_ASSERT_NOT_NULL(test, b27_2);
-	KUNIT_EXPECT_NULL(test, b27_2->next_build);
+	b27_3 = b27_2->next_build;
+	KUNIT_ASSERT_NOT_NULL(test, b27_3);
+	KUNIT_EXPECT_NULL(test, b27_3->next_build);
+	KUNIT_EXPECT_NOT_NULL(test, b27_3->text_pin);
+	builds[0] = b27_0;
+	builds[1] = b27_2;
+	builds[2] = b27_3;
 	KUNIT_EXPECT_NOT_NULL(test, b27_0->text_pin);
 	/* 26B8125 (the K boards) shares 26B123's layout, with its own code pin */
 	KUNIT_ASSERT_NOT_NULL(test, b27_2->text_code_pin_alt);
@@ -291,12 +298,14 @@ static void ane_t6050_builds_test(struct kunit *test)
 
 		KUNIT_EXPECT_EQ(test, b->soc, 0x6050U);
 		KUNIT_EXPECT_EQ(test, b->irq_role, ANE_FW_IRQ_CHANNELS);
-		KUNIT_EXPECT_NOT_NULL(test, b->text_code_pin);
+		KUNIT_EXPECT_TRUE(test, b->text_pin || b->text_code_pin);
 		KUNIT_EXPECT_NOT_NULL(test, b->build_name);
-		KUNIT_EXPECT_LT(test, (u64)b->text_env[0].offset + b->text_env[0].size,
-				(u64)b->text_env[1].offset + 1);
-		KUNIT_EXPECT_LE(test, (u64)b->text_env[1].offset + b->text_env[1].size,
-				b->preload_size[0]);
+		if (b->text_code_pin) {
+			KUNIT_EXPECT_LT(test, (u64)b->text_env[0].offset + b->text_env[0].size,
+					(u64)b->text_env[1].offset + 1);
+			KUNIT_EXPECT_LE(test, (u64)b->text_env[1].offset + b->text_env[1].size,
+					b->preload_size[0]);
+		}
 		for (j = 0; j < ARRAY_SIZE(builds); j++)
 			KUNIT_EXPECT_EQ(test, ane_fw_preload_ranges_valid(builds[j], phys,
 									  b->preload_size,

@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 // Copyright (C) 2026 Eryk Wieliczko
 
-//! Lazy per-VM command backing. Allocation runs only in SUBMIT, before accepting a fence.
+//! Lazy per-VM command backing. Allocation runs only in SUBMIT, before accepting a fence, but for
+//! [`Cache::add_late_pb`] and [`Cache::grow_ext`].
 //! The completion path reads prepared references and never takes the construction mutex.
 //! Normal-NC maps are reclaimed only after all physical-slot leases have been displaced.
 
 use super::{
     command::Command,
     object::{Factory, FwObject, Objects},
-    pools::{PbEpoch, PoolSet},
+    pools::{idle_ext, PbEpoch, PoolSet},
     slots::{ComputeSlot, PassCmds, PassSlot, Placement, UnitCmds},
     vm::VmState,
     Shared,
@@ -1227,6 +1228,9 @@ pub(crate) const EXT_RENDER_TIERS: [(usize, usize); 4] = [
     (18, 32),
     (32, super::hw::sizes::RENDER_SLOTS),
 ];
+/// How many of [`EXT_RENDER_TIERS`] an idle VM keeps: without them, the frames it renders while a
+/// worker backs the rest again ([`Cache::grow_ext`]) barely overlap.
+const IDLE_RENDER_TIERS: usize = 1;
 const _: () = assert!(EXT_RENDER_TIERS[0].0 == BASE_RENDER_SLOTS);
 const _: () = assert!(EXT_RENDER_TIERS[0].1 == EXT_RENDER_TIERS[1].0);
 const _: () = assert!(EXT_RENDER_TIERS[1].1 == EXT_RENDER_TIERS[2].0);
@@ -2056,6 +2060,17 @@ struct Ready {
     render_ext: [Option<Arc<RenderExtArena>>; EXT_RENDER_TIERS.len()],
     /// Demand-grown contiguous PB heap extension tiers (`PB_HEAP_EXT_TIERS`).
     pb_heap_ext: [Option<Arc<PbHeapExtArena>>; PB_HEAP_EXT_TIERS.len()],
+    /// How many of the tiers in `render_ext` and `pb_heap_ext` new renders may use. An idle VM
+    /// stops using all of them; those that can't be released yet stay here until they can or
+    /// until the VM needs them again.
+    render_tiers: usize,
+    heap_tiers: usize,
+    /// Hold the pass slots and the PB heap at the base ones for the first renders after an idle
+    /// time.
+    slot_hold: idle_ext::SlotHold,
+    heap_hold: idle_ext::HeapHold,
+    /// How a VM that gave tiers back gets them again ([`Cache::grow_ext`]).
+    grow: idle_ext::Grow,
     /// Single-VM render pass slot target (excluding multi-VM Tier 1 expansion), gating
     /// `PB_HEAP_EXT_TIERS` so concurrent light-render VMs do not allocate 256 MiB PB heaps.
     single_vm_render_slots: usize,
@@ -2070,6 +2085,26 @@ struct Ready {
     /// Last render submission and the back-to-back run it continues.
     last_render_ns: u64,
     render_burst: u32,
+}
+impl Ready {
+    fn base_heap_blocks(&self) -> u32 {
+        self.render.as_ref().map_or(0, |base| base.pools.heap_blocks())
+    }
+    /// The backed tiers of pass slots and of the PB heap.
+    fn backed_tiers(&self) -> [usize; 2] {
+        let base = self.base_heap_blocks();
+        let heap = self.pb_heap_ext.iter().zip(&PB_HEAP_EXT_TIERS);
+        [
+            self.render_ext.iter().take_while(|t| t.is_some()).count(),
+            heap.take_while(|(t, &(_, end))| t.is_some() || base >= end)
+                .count(),
+        ]
+    }
+}
+/// A tier of demand-grown render memory that [`Cache::grow_ext`] built.
+enum GrownTier {
+    Slots(Arc<RenderExtArena>),
+    Heap(Arc<PbHeapExtArena>),
 }
 impl Drop for Ready {
     fn drop(&mut self) {
@@ -2214,6 +2249,9 @@ pub(crate) struct Cache {
     /// [`LATE_PB_IDLE`], [`LATE_PB_ADDING`] (a recovery slot for an accepted render is being
     /// added off the device lock) or [`LATE_PB_FAILED`] (none could be added).
     late_pb: AtomicU8,
+    /// [`Self::grow_ext`] ended.
+    #[pin]
+    grow_ended: CondVar,
     /// Render passes across prepared jobs on this VM that have not yet retired and dropped.
     active_render_passes: AtomicU32,
     /// `Cache::prepare` render calls that have exited `ready` and not yet incremented
@@ -2263,6 +2301,7 @@ impl Cache {
             closed: AtomicBool::new(false),
             pb_ext <- new_spinlock!([const { None }; EXT_PB_SLOTS], "g16::pb_ext"),
             late_pb: AtomicU8::new(LATE_PB_IDLE),
+            grow_ended <- new_condvar!(),
             active_render_passes: AtomicU32::new(0),
             preparing_renders: AtomicU32::new(0),
             render_idle_since_ns: AtomicU64::new(0),
@@ -2379,7 +2418,8 @@ impl Cache {
     }
 
     /// Shrinks this VM's full (`8192`-page / 32 MiB) base render UMA pools to `2048` pages (8 MiB)
-    /// once it has been render-idle for `shrink_ms`, where firmware can't reach the descriptor.
+    /// once it has been render-idle for `shrink_ms`, where firmware can't reach the descriptor,
+    /// and releases its demand-grown render memory ([`Self::release_idle_ext`]).
     /// Returns the milliseconds left of that time if the VM is still counting it down. A pool
     /// that can't shrink yet is tried again `shrink_ms` after later GPU work (`run_poll()`).
     ///
@@ -2387,17 +2427,21 @@ impl Cache {
     #[inline(never)]
     pub(crate) fn shrink_idle_uma(
         &self,
-        vm: &VmState,
+        vm: &Arc<VmState>,
         shared: &Shared,
         now: u64,
         shrink_ms: u32,
     ) -> Option<u32> {
-        let ready = self.ready.lock();
+        let mut ready = self.ready.lock();
         if vm.status.get() != 0 || vm.vm.is_closed() || self.closed.load(Ordering::Acquire) {
             return None;
         }
-        let arena = ready.render.as_ref()?;
-        if !arena.uma_can_shrink() {
+        let arena = ready.render.clone()?;
+        let has_ext = ready.render_ext[IDLE_RENDER_TIERS..]
+            .iter()
+            .any(Option::is_some)
+            || ready.pb_heap_ext.iter().any(Option::is_some);
+        if !has_ext && !ready.grow.running() && !arena.uma_can_shrink() {
             return None;
         }
         let renders_unpublished = self.renders_unpublished();
@@ -2415,13 +2459,78 @@ impl Cache {
                 super::pools::uma_shrink::remaining_idle_ms(since, now, shrink_ms).max(50),
             );
         }
+        ready.grow.cancel();
         arena.shrink_uma(
             shared,
             &self.active_render_passes,
             &self.preparing_renders,
             renders_unpublished,
         );
+        if has_ext {
+            self.release_idle_ext(&mut ready, vm, shared, arena.pools.heap_blocks());
+        }
         None
+    }
+
+    /// Stops this idle VM's next renders from using its demand-grown pass slot tiers (beyond the
+    /// first [`IDLE_RENDER_TIERS`]) and PB heap,
+    /// and releases what the hardware is done with: pass slot tiers, highest first, once another
+    /// render displaced each of their slots, and the PB heap beyond `base_blocks` once
+    /// [`super::pools::Pools::release_idle_heap`] allows. What the VM needs again
+    /// [`Self::prepare`] takes back, or has allocated anew ([`Self::grow_ext`]).
+    ///
+    /// The caller holds `Cache::ready` and saw no render prepared, accepted or in flight, so none
+    /// can start before this returns.
+    #[inline(never)]
+    fn release_idle_ext(
+        &self,
+        ready: &mut Ready,
+        vm: &Arc<VmState>,
+        shared: &Shared,
+        base_blocks: u32,
+    ) {
+        let heap_grown = ready.pb_heap_ext.iter().any(Option::is_some);
+        let backed = ready.render_ext.each_ref().map(Option::is_some);
+        let Some((keep_tiers, heap_free)) = shared.with_unharmed_firmware(|fw| {
+            let mut keep = EXT_RENDER_TIERS.len();
+            while keep > IDLE_RENDER_TIERS {
+                let (start, end) = EXT_RENDER_TIERS[keep - 1];
+                if backed[keep - 1] && !fw.slots.release_idle_passes(vm.id, start..end) {
+                    break;
+                }
+                keep -= 1;
+            }
+            let heap_free = heap_grown && fw.pools.release_idle_heap(vm, base_blocks);
+            (keep, heap_free)
+        }) else {
+            return;
+        };
+        ready.render_tiers = ready.render_tiers.min(IDLE_RENDER_TIERS);
+        ready.heap_tiers = 0;
+        ready.single_vm_render_slots = 0;
+        ready.has_multipass_demand = false;
+        ready.render_burst = 0;
+        ready.grow.gave_back();
+        ready.slot_hold.start();
+        if heap_grown {
+            ready.heap_hold.start();
+        }
+        let mut released = 0;
+        for tier in ready.render_ext[keep_tiers..].iter_mut() {
+            if let Some(tier) = tier.take() {
+                released += render_ext_tier_bytes(tier.passes.len()).0;
+            }
+        }
+        if heap_free {
+            for tier in ready.pb_heap_ext.iter_mut() {
+                if let Some(tier) = tier.take() {
+                    released += pb_heap_ext_tier_bytes(tier.blocks).0;
+                }
+            }
+        }
+        super::pools::UMA_SHRINK
+            .ext_released
+            .fetch_add(released, Ordering::Relaxed);
     }
 
     /// Whether accepted renders still hold standby reservations, that is, are not yet
@@ -2542,6 +2651,130 @@ impl Cache {
         self.shared.wake_publish();
     }
 
+    /// Whether VM `vm` may be given more memory off its submits.
+    fn may_grow(&self, vm: &VmState) -> bool {
+        vm.status.get() == 0
+            && !vm.vm.is_closed()
+            && !self.closed.load(Ordering::Acquire)
+            && !self.shared.crashed.load(Ordering::Acquire)
+            && !self.shared.sleeping.load(Ordering::Acquire)
+    }
+
+    /// Whether `vm` may have a best-effort extension of `(mem_bytes, fw_va_bytes)`.
+    fn ext_admitted(&self, vm: &VmState, (mem_bytes, fw_va_bytes): (u64, u64)) -> bool {
+        optional_ext_admitted(
+            crate::memacct::LEDGER
+                .unreclaimable_headroom(vm.vm.memory_client().map(core::ops::Deref::deref)),
+            self.factory.fw_va_remaining(),
+            mem_bytes,
+            fw_va_bytes,
+        )
+    }
+
+    /// Starts [`Self::grow_ext`] for a VM that wants back what it released. `false` if that is
+    /// not possible now.
+    fn start_grow_ext(self: &Arc<Self>, vm: &Arc<VmState>) -> bool {
+        if !self.may_grow(vm) {
+            return false;
+        }
+        let (owner, vm) = (self.clone(), vm.clone());
+        self.shared
+            .grow_wq
+            .try_spawn(GFP_KERNEL, move || owner.grow_ext(&vm))
+            .is_ok()
+    }
+
+    /// Gives a VM that released demand-grown tiers while idle the ones it wants again. Runs in a
+    /// worker, one per VM, as building one takes several milliseconds: `ready` is not held
+    /// meanwhile, and the VM's renders use what it has. A tier no longer wanted once it is built
+    /// (the VM closed, failed or went idle again) is dropped, and unmapped before the VM goes.
+    fn grow_ext(&self, vm: &VmState) {
+        let mut added = false;
+        loop {
+            let (tier, base_blocks) = {
+                let mut ready = self.ready.lock();
+                let next = ready.grow.next(ready.backed_tiers());
+                let Some(next) = next.filter(|_| self.may_grow(vm)) else {
+                    ready.grow.stopped();
+                    break;
+                };
+                (next, ready.base_heap_blocks())
+            };
+            let built = self.build_ext(vm, tier, base_blocks);
+            let mut ready = self.ready.lock();
+            if !self.may_grow(vm) || ready.grow.next(ready.backed_tiers()) != Some(tier) {
+                drop(ready);
+                continue;
+            }
+            let bytes = match built {
+                Some(GrownTier::Slots(arena)) => {
+                    let bytes = render_ext_tier_bytes(arena.passes.len()).0;
+                    ready.render_ext[tier.1] = Some(arena);
+                    bytes
+                }
+                Some(GrownTier::Heap(arena)) => {
+                    let bytes = pb_heap_ext_tier_bytes(arena.blocks).0;
+                    ready.pb_heap_ext[tier.1] = Some(arena);
+                    bytes
+                }
+                None => {
+                    ready.grow.refused(super::engine::now_ns());
+                    continue;
+                }
+            };
+            drop(ready);
+            added = true;
+            super::pools::UMA_SHRINK
+                .ext_regrown
+                .fetch_add(bytes, Ordering::Relaxed);
+        }
+        self.grow_ended.notify_all();
+        if added {
+            // The VM may have rendered for the last time meanwhile.
+            self.shared
+                .arm_uma_shrink(super::pools::uma_shrink::IDLE_SHRINK_MS);
+        }
+    }
+
+    /// Allocates and maps `tier` of `vm`, a kind and an index ([`idle_ext::Grow::next`]), charged
+    /// to the VM's client as in its submits. `None` if it can't be had.
+    fn build_ext(&self, vm: &VmState, tier: (usize, usize), base_blocks: u32) -> Option<GrownTier> {
+        let build = || match tier {
+            (idle_ext::SLOTS, idx) => {
+                let (start, end) = EXT_RENDER_TIERS[idx];
+                if !self.ext_admitted(vm, render_ext_tier_bytes(end - start)) {
+                    return None;
+                }
+                let slots = start..end;
+                RenderExtArena::new(&self.factory, &self.bind, &vm.vm, &self.live, slots)
+                    .ok()
+                    .map(GrownTier::Slots)
+            }
+            (_, idx) => {
+                let (start, end) = PB_HEAP_EXT_TIERS[idx];
+                let start = start.max(base_blocks);
+                let blocks = end - start;
+                if !self.ext_admitted(vm, pb_heap_ext_tier_bytes(blocks)) {
+                    return None;
+                }
+                PbHeapExtArena::new(
+                    &self.factory,
+                    &self.bind,
+                    &vm.vm,
+                    &self.live,
+                    start,
+                    blocks,
+                )
+                .ok()
+                .map(GrownTier::Heap)
+            }
+        };
+        match vm.vm.memory_client() {
+            Some(client) => client.charging(build),
+            None => build(),
+        }
+    }
+
     pub(crate) fn prepare(
         self: &Arc<Self>,
         vm: &Arc<VmState>,
@@ -2583,6 +2816,16 @@ impl Cache {
             // Never held by publication, completion, recovery or standby waits, so close() and
             // SUBMITs never block. A held render waits for it (add_late_pb): no GPU wait under it.
             let mut ready = self.ready.lock();
+            // After a hang the VM may need the tier being built to render at all: end that, and
+            // build the tier here.
+            while render
+                && ready.grow.running()
+                && quarantine_required_render_slots(hints.quarantined_render_mask)
+                    > BASE_RENDER_SLOTS
+            {
+                ready.grow.cancel();
+                self.grow_ended.wait(&mut ready);
+            }
             if vm.status.get() != 0 || vm.vm.is_closed() || self.closed.load(Ordering::Acquire) {
                 return Err(EIO);
             }
@@ -2710,12 +2953,20 @@ impl Cache {
                 {
                     ready.has_multipass_demand = true;
                 }
+                let idle = super::pools::uma_shrink::idle_long(
+                    self.render_idle_since_ns.load(Ordering::Acquire),
+                    super::engine::now_ns(),
+                    super::pools::uma_shrink::IDLE_SHRINK_MS,
+                );
+                ready.slot_hold.note_renders(render_count, idle);
+                ready.heap_hold.note_renders(render_count, idle);
                 let quarantine_min_slots =
                     quarantine_required_render_slots(hints.quarantined_render_mask);
                 let current_slots = BASE_RENDER_SLOTS
                     + ready
                         .render_ext
                         .iter()
+                        .take(ready.render_tiers)
                         .take_while(|tier| tier.is_some())
                         .flatten()
                         .map(|tier| tier.passes.len())
@@ -2740,19 +2991,19 @@ impl Cache {
                         if start >= target {
                             break;
                         }
+                        let required_for_quarantine = start < quarantine_min_slots;
+                        if state.slot_hold.active() && !required_for_quarantine {
+                            break;
+                        }
                         if state.render_ext[idx].is_none() {
-                            let required_for_quarantine = start < quarantine_min_slots;
-                            let (mem_bytes, fw_va_bytes) = render_ext_tier_bytes(end - start);
-                            let admitted = required_for_quarantine
-                                || optional_ext_admitted(
-                                    crate::memacct::LEDGER.unreclaimable_headroom(
-                                        vm.vm.memory_client().map(core::ops::Deref::deref),
-                                    ),
-                                    self.factory.fw_va_remaining(),
-                                    mem_bytes,
-                                    fw_va_bytes,
-                                );
-                            if !admitted {
+                            if state.grow.background() && !required_for_quarantine {
+                                let tiers = EXT_RENDER_TIERS.iter().filter(|t| t.0 < target);
+                                state.grow.want(idle_ext::SLOTS, tiers.count());
+                                break;
+                            }
+                            if !required_for_quarantine
+                                && !self.ext_admitted(vm, render_ext_tier_bytes(end - start))
+                            {
                                 break;
                             }
                             // Best effort: stop on allocation failure, keeping lower tiers.
@@ -2768,6 +3019,7 @@ impl Cache {
                                 break;
                             }
                         }
+                        state.render_tiers = state.render_tiers.max(idx + 1);
                     }
                 }
                 if let Some(base) = ready.render.as_ref() {
@@ -2777,6 +3029,7 @@ impl Cache {
                     for (idx, &(start, end)) in PB_HEAP_EXT_TIERS.iter().enumerate() {
                         if !pb_heap_ext_eligible(single_slots, idx, active_vms, has_multipass)
                             || ready.render_ext[idx].is_none()
+                            || ready.heap_hold.active()
                         {
                             break;
                         }
@@ -2784,17 +3037,13 @@ impl Cache {
                             continue;
                         }
                         if ready.pb_heap_ext[idx].is_none() {
+                            if ready.grow.background() {
+                                ready.grow.want(idle_ext::HEAP, idx + 1);
+                                break;
+                            }
                             let chunk_start = start.max(base_blocks);
                             let chunk_blocks = end - chunk_start;
-                            let (mem_bytes, fw_va_bytes) = pb_heap_ext_tier_bytes(chunk_blocks);
-                            if !optional_ext_admitted(
-                                crate::memacct::LEDGER.unreclaimable_headroom(
-                                    vm.vm.memory_client().map(core::ops::Deref::deref),
-                                ),
-                                self.factory.fw_va_remaining(),
-                                mem_bytes,
-                                fw_va_bytes,
-                            ) {
+                            if !self.ext_admitted(vm, pb_heap_ext_tier_bytes(chunk_blocks)) {
                                 break;
                             }
                             // Best effort: stop on failure so the backed PB VA stays contiguous.
@@ -2811,7 +3060,13 @@ impl Cache {
                                 break;
                             }
                         }
+                        ready.heap_tiers = ready.heap_tiers.max(idx + 1);
                     }
+                }
+                let backed = ready.backed_tiers();
+                if ready.grow.start(backed, super::engine::now_ns()) && !self.start_grow_ext(vm) {
+                    ready.grow.refused(super::engine::now_ns());
+                    ready.grow.stopped();
                 }
                 // Not only for heavy renders: once published the pool can't grow, and this job may
                 // be the last chance before that. SCS renders use their own allocators.
@@ -2823,12 +3078,20 @@ impl Cache {
                 _render_prep = Some(RenderPrepGuard::enter(self));
             }
             let render_ext = if render {
-                core::array::from_fn(|idx| ready.render_ext[idx].clone())
+                core::array::from_fn(|idx| {
+                    ready.render_ext[idx]
+                        .clone()
+                        .filter(|_| idx < ready.render_tiers)
+                })
             } else {
                 [const { None }; EXT_RENDER_TIERS.len()]
             };
             let pb_heap_ext = if render {
-                core::array::from_fn(|idx| ready.pb_heap_ext[idx].clone())
+                core::array::from_fn(|idx| {
+                    ready.pb_heap_ext[idx]
+                        .clone()
+                        .filter(|_| idx < ready.heap_tiers)
+                })
             } else {
                 [const { None }; PB_HEAP_EXT_TIERS.len()]
             };
