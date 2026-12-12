@@ -11,6 +11,7 @@ config DRM_AURORA
 	select DRM_GEM_SHMEM_HELPER
 	select RUST_DRM_GEM_SHMEM_HELPER
 	select APPLE_RTKIT if ARCH_APPLE
+	select APPLE_T6030_GPU_PMP_LINK if APPLE_DISPLAY_GATE
 	help
 	  Clean-slate Rust DRM driver for Apple Silicon AGX GPUs. Binds M3 Pro
 	  (G15S / t6030), M4 (G16G / t8132), A18 Pro (G17P / t8140), and the
