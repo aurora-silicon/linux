@@ -111,6 +111,119 @@ static void td_flags_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ane_t6021_td_flags_check(td, 2), 0);
 }
 
+/* Fill @s with a TD stream (slot 2) and a constant section (slot 6) of @buf. */
+static void fill_two(struct kunit *test, struct ane_t6021_secs *s,
+		     const u8 *buf, u8 **copy)
+{
+	copy[0] = kunit_kzalloc(test, 0x90, GFP_KERNEL);
+	copy[1] = kunit_kzalloc(test, 0x40, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, copy[0]);
+	KUNIT_ASSERT_NOT_NULL(test, copy[1]);
+	ane_t6021_secs_fill(s, ANE_T6021_SEC_TEXT - 1, copy[0], copy[0],
+			    0x40000000, buf, 0x90);
+	ane_t6021_secs_fill(s, 6, copy[1], copy[1], 0x40004000, buf + 0x90,
+			    0x40);
+}
+
+static void check_records(struct kunit *test, const u8 *cmd)
+{
+	unsigned int i;
+
+	for (i = 0; i < ANE_T6021_PROG_SECS; i++) {
+		const u8 *rec = cmd + 0x8 + i * 0x30;
+		u32 want_id = 0;
+		u64 want_iova = 0, want_size = 0;
+
+		if (i == ANE_T6021_SEC_TEXT - 1) {
+			want_id = ANE_T6021_SEC_TEXT;
+			want_iova = 0x40000000;
+			want_size = 0x90;
+		} else if (i == 6) {
+			want_id = 7;
+			want_iova = 0x40004000;
+			want_size = 0x40;
+		}
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(rec), want_id ? 1U : 0U);
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(rec + 0x04), want_id);
+		KUNIT_EXPECT_EQ(test, get_unaligned_le64(rec + 0x18), want_iova);
+		KUNIT_EXPECT_EQ(test, get_unaligned_le64(rec + 0x20), want_size);
+	}
+}
+
+/*
+ * PROG_LOAD keys, checks and names a kernel copy of the caller's sections.
+ * The caller's buffer stays writable to it after the load, so a change
+ * there must reach neither the key, nor the TD check, nor the memory any
+ * LOAD of the program (first or reload) names.
+ */
+static void prog_sections_copied_test(struct kunit *test)
+{
+	struct ane_t6021_secs *secs, *ref, *now;
+	u8 digest[SHA256_DIGEST_SIZE], want[SHA256_DIGEST_SIZE];
+	u8 changed[SHA256_DIGEST_SIZE];
+	u8 *buf, *orig, *cmd, *copy[2], *ref_copy[2], *now_copy[2];
+	struct ane_t6021_prog *p;
+	unsigned int i;
+
+	buf = kunit_kzalloc(test, 0xd0, GFP_KERNEL);
+	cmd = kunit_kzalloc(test, 0x1c0, GFP_KERNEL);
+	p = kunit_kzalloc(test, sizeof(*p), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+	KUNIT_ASSERT_NOT_NULL(test, cmd);
+	KUNIT_ASSERT_NOT_NULL(test, p);
+	secs = kunit_kzalloc(test, sizeof(*secs), GFP_KERNEL);
+	ref = kunit_kzalloc(test, sizeof(*ref), GFP_KERNEL);
+	now = kunit_kzalloc(test, sizeof(*now), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, secs);
+	KUNIT_ASSERT_NOT_NULL(test, ref);
+	KUNIT_ASSERT_NOT_NULL(test, now);
+	/* A well-formed single-task TD stream, then constants. */
+	put_task(buf, 0x10, 0x20, 0x2a);
+	memset(buf + 0x90, 0x5a, 0x40);
+	orig = kunit_kzalloc(test, 0xd0, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, orig);
+	memcpy(orig, buf, 0xd0);
+
+	fill_two(test, secs, buf, copy);
+	/* The caller rewrites its buffer: a TD stream the check refuses and
+	 * other constants.
+	 */
+	put32(buf + 0x18, 0x08);
+	memset(buf + 0x90, 0xa5, 0x40);
+
+	/* Key and check see the bytes as they were at the copy. */
+	KUNIT_EXPECT_EQ(test, ane_t6021_secs_key(secs, digest), 0);
+	fill_two(test, ref, orig, ref_copy);
+	KUNIT_EXPECT_EQ(test, ane_t6021_secs_key(ref, want), 0);
+	KUNIT_EXPECT_EQ(test, memcmp(digest, want, sizeof(want)), 0);
+	/* The rewritten bytes would have been refused and keyed apart. */
+	fill_two(test, now, buf, now_copy);
+	KUNIT_EXPECT_EQ(test, ane_t6021_secs_key(now, changed), -EINVAL);
+	KUNIT_EXPECT_NE(test, memcmp(digest, changed, sizeof(changed)), 0);
+
+	/* The program owns the copies; the LOAD names them, not the buffer. */
+	ane_t6021_secs_give(secs, p);
+	for (i = 0; i < ANE_T6021_PROG_SECS; i++)
+		KUNIT_EXPECT_NULL(test, secs->mem[i]);
+	KUNIT_EXPECT_PTR_EQ(test, p->sec[ANE_T6021_SEC_TEXT - 1], (void *)copy[0]);
+	KUNIT_EXPECT_PTR_EQ(test, p->sec[6], (void *)copy[1]);
+	ane_t6021_load_records(cmd, p);
+	check_records(test, cmd);
+	KUNIT_EXPECT_EQ(test, memcmp(copy[0], orig, 0x90), 0);
+	KUNIT_EXPECT_EQ(test, memcmp(copy[1], orig + 0x90, 0x40), 0);
+	KUNIT_EXPECT_NE(test, memcmp(copy[0], buf, 0x90), 0);
+
+	/* A reload after an eviction or restart names the same copies, whatever
+	 * the caller's buffer holds by then.
+	 */
+	memset(buf, 0xff, 0xd0);
+	memset(cmd, 0, 0x1c0);
+	ane_t6021_load_records(cmd, p);
+	check_records(test, cmd);
+	KUNIT_EXPECT_EQ(test, memcmp(copy[0], orig, 0x90), 0);
+	KUNIT_EXPECT_EQ(test, memcmp(copy[1], orig + 0x90, 0x40), 0);
+}
+
 /* A fake firmware. Records every command class and fails on demand. */
 struct fake_fw {
 	struct kunit *test;
@@ -350,6 +463,58 @@ static void progtab_failed_unload_holds_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, fw.sec_refs, 0);
 	KUNIT_EXPECT_EQ(test, t->hi, 0U);
 	KUNIT_EXPECT_EQ(test, t->gen, 1U);
+}
+
+/* A program a file still references goes HELD (failed eviction for room, or
+ * a LOAD or CREATE_PROCESS acked without an ID). The file keeps its
+ * reference: compacting keeps it, closing drops it without freeing the
+ * sections, and the next verified restart frees the slot.
+ */
+static void progtab_held_ref_dropped_at_close_test(struct kunit *test)
+{
+	struct fake_fw fw = {};
+	struct ane_t6021_progtab *t = new_table(test, &fw);
+	struct ane_t6021_fdprogs *a = new_fd(test), *b = new_fd(test);
+	struct ane_t6021_progtab_stats st;
+	struct ane_t6021_prog *p, *q;
+
+	p = open_run(test, t, &fw, a, 40);
+	fw.fail_unload = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test, ane_t6021_progtab_evict(t, p, &fake_ops, &fw),
+			-ETIMEDOUT);
+	fw.fail_unload = 0;
+	KUNIT_ASSERT_EQ(test, p->state, ANE_T6021_PROG_HELD);
+	KUNIT_EXPECT_EQ(test, p->users, 1U);
+	KUNIT_EXPECT_NULL(test, ane_t6021_progtab_by_id(t, 1040));
+	KUNIT_EXPECT_PTR_EQ(test, ane_t6021_progtab_ref_by_id(t, 1040), p);
+	ane_t6021_fdprogs_compact(t, a);
+	KUNIT_EXPECT_TRUE(test, ane_t6021_fdprogs_has(a, 1040));
+
+	/* HELD and not resident: a LOAD acked without an ID. */
+	q = open_run(test, t, &fw, b, 41);
+	q->state = ANE_T6021_PROG_HELD;
+	q->resident = false;
+
+	KUNIT_EXPECT_EQ(test, ane_t6021_progtab_fd_close(t, a, &fake_ops, &fw), 1U);
+	KUNIT_EXPECT_EQ(test, ane_t6021_progtab_fd_close(t, b, &fake_ops, &fw), 1U);
+	KUNIT_EXPECT_EQ(test, p->users, 0U);
+	KUNIT_EXPECT_EQ(test, q->users, 0U);
+	KUNIT_EXPECT_EQ(test, p->state, ANE_T6021_PROG_HELD);
+	KUNIT_EXPECT_EQ(test, q->state, ANE_T6021_PROG_HELD);
+	/* The firmware may still read the sections: nothing is released. */
+	KUNIT_EXPECT_EQ(test, fw.releases, 0U);
+	KUNIT_EXPECT_EQ(test, fw.sec_refs, 4);
+
+	/* The restart frees both instead of bringing them back LIVE. */
+	KUNIT_ASSERT_EQ(test, fake_restart(&fw), 0);
+	KUNIT_EXPECT_EQ(test, p->state, ANE_T6021_PROG_FREE);
+	KUNIT_EXPECT_EQ(test, q->state, ANE_T6021_PROG_FREE);
+	KUNIT_EXPECT_EQ(test, fw.releases, 2U);
+	KUNIT_EXPECT_EQ(test, fw.sec_refs, 0);
+	KUNIT_EXPECT_EQ(test, t->hi, 0U);
+	ane_t6021_progtab_count(t, &st);
+	KUNIT_EXPECT_EQ(test, st.live, 0U);
+	KUNIT_EXPECT_EQ(test, st.held, 0U);
 }
 
 static void progtab_load_failure_test(struct kunit *test)
@@ -856,9 +1021,11 @@ static struct kunit_case lifetime_cases[] = {
 	KUNIT_CASE(mring_classify_test),
 	KUNIT_CASE(legtab_reuse_test),
 	KUNIT_CASE(td_flags_test),
+	KUNIT_CASE(prog_sections_copied_test),
 	KUNIT_CASE(progtab_shared_unload_test),
 	KUNIT_CASE(multitask_unloaded_at_close_test),
 	KUNIT_CASE(progtab_failed_unload_holds_test),
+	KUNIT_CASE(progtab_held_ref_dropped_at_close_test),
 	KUNIT_CASE(progtab_load_failure_test),
 	KUNIT_CASE(progtab_restart_keeps_ids_test),
 	KUNIT_CASE(budget_eviction_order_test),

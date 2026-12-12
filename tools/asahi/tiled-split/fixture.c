@@ -61,6 +61,13 @@ static bool of_property_read_bool(const struct device_node *np, const char *name
 	return np && !strcmp(name, "apple,dp-alt-mode") && np->dp_alt_mode;
 }
 
+/* No J773g firmware-27.2 dcpext here: every T8132 dcpext is the M4 backend's. */
+static bool apple_t8132_dcpext_v27_2(const struct device_node *np)
+{
+	(void)np;
+	return false;
+}
+
 #define IS_ERR_OR_NULL(ptr) (!(ptr))
 struct phy { struct device dev; };
 struct mux_chip;
@@ -189,6 +196,12 @@ static int dcp_dptx_connect(struct apple_dcp *dcp, unsigned int port)
 	(void)dcp; (void)port;
 	st.connect++;
 	return st.connect_ret;
+}
+
+/* The same tunnel requested again: its display connects if it is not (no effect here). */
+static void dcp_typec_attach_repeated(struct apple_dcp *dcp)
+{
+	(void)dcp;
 }
 
 static int dcp_tb_release_locked(struct apple_dcp_typec_port *port, unsigned int dpin)

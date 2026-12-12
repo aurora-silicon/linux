@@ -4,63 +4,51 @@
 
 #include "atc-tunnel.h"
 
-/* Only the per-DP IN clock PHY, and only on a connector wired to both DP INs. */
-static void atc_tunnel_dpin_clock_gate(struct kunit *test)
+static void atc_tunnel_phy_qualification(struct kunit *test)
+{
+	static const char t602x[] = "apple,t6020-atcphy\0apple,t8103-atcphy";
+	static const char t8103[] = "apple,t8103-atcphy";
+	static const char root[] = "apple,t6020";
+	struct property compatible = {
+		.name = "compatible", .value = (void *)t602x, .length = sizeof(t602x),
+	};
+	struct device_node np = { .properties = &compatible };
+
+	KUNIT_EXPECT_TRUE(test, apple_atc_t602x_phy(&np));
+	compatible.value = (void *)t8103;
+	compatible.length = sizeof(t8103);
+	KUNIT_EXPECT_FALSE(test, apple_atc_t602x_phy(&np));
+	compatible.value = (void *)root;
+	compatible.length = sizeof(root);
+	KUNIT_EXPECT_FALSE(test, apple_atc_t602x_phy(&np));
+	KUNIT_EXPECT_FALSE(test, apple_atc_t602x_phy(NULL));
+}
+
+static void atc_tunnel_wiring_gate(struct kunit *test)
 {
 	const struct {
-		bool dpin_clocks;
-		bool dual_stream;
+		bool own;
+		u64 base;
+		u64 size;
 		int expected;
 	} cases[] = {
-		{ true, true, 0 },
-		{ true, false, -EOPNOTSUPP },
-		{ false, true, -EOPNOTSUPP },
-		{ false, false, -EOPNOTSUPP },
+		{ true, 0x703000000ULL, 0x7048, 0 },
+		{ true, 0xb03000000ULL, 0x7048, 0 },
+		{ true, 0xf03000000ULL, 0x7048, 0 },
+		{ true, 0x1303000000ULL, 0x4c000, 0 },
+		{ true, 0x703000000ULL, 0x7047, -EINVAL },
+		{ true, 0x2703000000ULL, 0x4c000, -EINVAL },
+		{ false, 0x703000000ULL, 0x4c000, -EOPNOTSUPP },
+		{ false, 0x1303000000ULL, 0x4c000, -EOPNOTSUPP },
+		{ false, 0x2703000000ULL, 0x4c000, -EOPNOTSUPP },
 	};
 	unsigned int i;
 
 	for (i = 0; i < ARRAY_SIZE(cases); i++)
 		KUNIT_EXPECT_EQ(test,
-				apple_atc_dpin_clock_gate(cases[i].dpin_clocks,
-							  cases[i].dual_stream),
+				apple_atc_t602x_gate(cases[i].own, cases[i].base,
+						     cases[i].size),
 				cases[i].expected);
-}
-
-/* Which tunnel clock a PHY has follows its compatible's match data. */
-static void atc_tunnel_clock_by_compatible(struct kunit *test)
-{
-	const struct {
-		const char *compatible;
-		bool t8103_clock;
-		bool dpin_clocks;
-		bool t8122_clock;
-	} cases[] = {
-		{ "apple,t8103-atcphy", true, false, false },
-		{ "apple,t6000-atcphy", true, false, false },
-		{ "apple,t6020-atcphy", false, true, false },
-		{ "apple,t6030-atcphy", false, false, true },
-		{ "apple,t8122-atcphy", false, false, false },
-	};
-	unsigned int i;
-
-	for (i = 0; i < ARRAY_SIZE(cases); i++) {
-		const struct of_device_id *id;
-		const struct atcphy_hw *hw = NULL;
-
-		for (id = atcphy_match; id->compatible[0]; id++) {
-			if (!strcmp(id->compatible, cases[i].compatible)) {
-				hw = id->data;
-				break;
-			}
-		}
-		KUNIT_ASSERT_NOT_NULL_MSG(test, hw, "%s", cases[i].compatible);
-		KUNIT_EXPECT_EQ_MSG(test, hw->tunnel_t8103_clock, cases[i].t8103_clock,
-				    "%s", cases[i].compatible);
-		KUNIT_EXPECT_EQ_MSG(test, hw->tunnel_dpin_clocks, cases[i].dpin_clocks,
-				    "%s", cases[i].compatible);
-		KUNIT_EXPECT_EQ_MSG(test, hw->t8122_tunnel_clock, cases[i].t8122_clock,
-				    "%s", cases[i].compatible);
-	}
 }
 
 static void atc_tunnel_t6030_clock_sources(struct kunit *test)
@@ -128,8 +116,8 @@ static struct kunit_case atc_tunnel_cases[] = {
 	KUNIT_CASE(atc_tunnel_t8132_clock_sources),
 	KUNIT_CASE(atc_tunnel_t8132_one_rate),
 	KUNIT_CASE(atc_tunnel_pclk_gates),
-	KUNIT_CASE(atc_tunnel_dpin_clock_gate),
-	KUNIT_CASE(atc_tunnel_clock_by_compatible),
+	KUNIT_CASE(atc_tunnel_phy_qualification),
+	KUNIT_CASE(atc_tunnel_wiring_gate),
 	{},
 };
 

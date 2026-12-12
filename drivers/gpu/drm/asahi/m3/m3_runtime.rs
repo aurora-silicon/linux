@@ -40,8 +40,25 @@ struct GeometryTiming {
 }
 impl NativeJob {
     fn complete(&mut self)->Result<bool> {match self {Self::Compute(j)=>j.complete(),Self::Render(j)=>j.complete()}}
+    fn queues_drained(&mut self)->Result<bool> {match self {Self::Compute(j)=>j.queues_drained(),Self::Render(j)=>j.queues_drained()}}
+    fn finish_recovery(&mut self,dev:&driver::AsahiDrmDevice)->Result {match self {Self::Compute(j)=>j.finish_recovery(dev),Self::Render(j)=>j.finish_recovery(dev)}}
     fn log(&mut self,dev:&driver::AsahiDrmDevice)->Result {match self {Self::Compute(j)=>j.log(dev),Self::Render(j)=>j.log(dev)}}
     fn batch_gpu_span(&mut self)->Result<[u64;2]> {match self {Self::Compute(j)=>j.batch_gpu_span(),Self::Render(j)=>j.batch_gpu_span()}}
+}
+
+fn vm_failed(packet: &crate::m3::m3_submit::Packet) -> bool {
+    packet.vm.status().is_some_and(|status| status.get() != 0)
+}
+
+fn latch_guilty(packet: &crate::m3::m3_submit::Packet, error: Error) {
+    if let Some(status) = packet.vm.status() {
+        status.note_recovery_guilty();
+        status.record(error);
+    }
+}
+
+fn now_ns() -> u64 {
+    <Monotonic as kernel::time::ClockSource>::ktime_get() as u64
 }
 struct Inner {
     transport: rtkit::RtKit<m3_rtkit::Operations>,
@@ -50,8 +67,15 @@ struct Inner {
     packets: KVec<Arc<crate::m3::m3_submit::Packet>>,
     /// Packets not yet (fully) published: (packet, next command index), most urgent first.
     pending: KVec<(Arc<crate::m3::m3_submit::Packet>,usize)>,
-    /// Published batches, oldest first. More than one only with asahi.m3_pipeline_depth > 1.
+    /// Published batches, oldest first. More than one only with aurora.m3_pipeline_depth > 1.
     active: KVec<Batch>,
+    /// Packets from firmware-aborted batches retained until teardown so their
+    /// quarantined VM job guards remain pinned; bounded by `quarantine_budget`.
+    quarantined_packets: KVec<Arc<crate::m3::m3_submit::Packet>>,
+    quarantine_budget: crate::m3::m3_recovery::QuarantineBudget,
+    recovery_window_ns: u64,
+    recovery_window_count: u32,
+    recoveries: u64,
     gpu_pending: bool,
     active_power_last: Option<Instant<Monotonic>>,
     active_power_samples: u32,
@@ -63,6 +87,9 @@ struct Inner {
     /// Whether a T8122 job verdict line was already emitted for the current job, so the
     /// execute-path fallback does not add a second one. T8122 only.
     t8122_verdict: bool,
+    /// Publish the front packet alone once: a batch that joined later packets failed before
+    /// anything reached the firmware, and the front packet must not take the blame for them.
+    solo_next: bool,
     /// The step the firmware boot sequence has reached, for the T8122 boot verdict. T8122 only.
     boot_step: crate::m3::t8122_start::BootStep,
     /// Packets that joined a batch started by an earlier packet (debug summary).
@@ -72,8 +99,15 @@ struct Inner {
     /// Recent measured render GPU time per pass by VM. Smoothed over batches;
     /// replacing the least recently measured VM does not retain its mappings.
     pass_cost: policy::PassCosts,
+    /// Measured GPU time per compute command, per VM (the compute twin of `pass_cost`).
+    compute_cost: policy::PassCosts,
     /// Latched only after the isolated InitBM draw fully retired.
     render_initialized: bool,
+    /// Blocks new publication while a system sleep is preparing or active.
+    asleep: bool,
+    /// Keeps submission closed after an aborted deep sleep stopped the firmware; cleared once
+    /// the next real deep sleep restarts the firmware.
+    sleep_held: bool,
     config: Config,
     uat: mmu::Uat,
     /// The firmware's view of the host window (the shared L2 the firmware walks), kept in step
@@ -122,7 +156,7 @@ impl Inner {
             }
         }
     }
-    /// asahi.g15_debug bit 56. Wait up to 100 ms for the firmware to report
+    /// aurora.g15_debug bit 56. Wait up to 100 ms for the firmware to report
     /// that it halted, resume it, and log every change of the halt words,
     /// the engine state, the failed job's retirement, whether every queue
     /// message was consumed and the event count for about half a second,
@@ -191,6 +225,276 @@ impl Inner {
         for batch in self.active.drain_all() {Self::finish_all(&batch.entries,Err(error));}
         self.fail_pending(error);
     }
+    /// Answer the Extended (26.x / 27.2) firmware recovery phase handshake using
+    /// the shared `g16/recovery/logic.rs` state machine so only the guilty VM
+    /// loses its device while innocent bystanders and fresh clients continue.
+    fn recover_extended(&mut self, trigger: Error) -> Result {
+        use crate::m3::m3_recovery::{self as rec, logic, RecoveryAction, SnapshotEntry};
+        let offsets = self.config.recovery_offsets().ok_or(EOPNOTSUPP)?;
+        if self.active.is_empty() || self.state.health.crashed() {
+            return Err(EIO);
+        }
+        let flights = self.active.len();
+        if !self.quarantine_budget.can_admit(flights) {
+            dev_err!(
+                self.drm.as_ref(),
+                "M3 GPU quarantine limit reached ({}/{}); fail-stop\n",
+                self.quarantine_budget.count(),
+                rec::QUARANTINE_LIMIT
+            );
+            return Err(EIO);
+        }
+        let start_ns = now_ns();
+        if !logic::admit(
+            start_ns,
+            &mut self.recovery_window_ns,
+            &mut self.recovery_window_count,
+        ) {
+            dev_err!(self.drm.as_ref(), "M3 GPU recovery storm; fail-stop\n");
+            return Err(EIO);
+        }
+        self.log_owners(trigger);
+        let vm = self.active[0].entries[0].0.vm.clone();
+        let mut blame_err = trigger;
+        let overall = Instant::<Monotonic>::now();
+        let mut rounds = 0u32;
+        let mut prev_gen: Option<u64> = None;
+        let mut blamed = false;
+        loop {
+            if overall.elapsed() > Delta::from_millis(rec::RECOVERY_BUDGET_MS) {
+                dev_err!(self.drm.as_ref(), "M3 GPU recovery exceeded overall budget\n");
+                return Err(ETIMEDOUT);
+            }
+            let wait_p1 = Instant::<Monotonic>::now();
+            loop {
+                if self.state.health.crashed() {
+                    return Err(EIO);
+                }
+                let phase = self.config.recovery_phase()?;
+                match logic::action(phase, false, true) {
+                    RecoveryAction::MarkAndAcknowledge => break,
+                    RecoveryAction::Wait => {
+                        if wait_p1.elapsed() > Delta::from_nanos(logic::EVENT_WAIT_NS as i64) {
+                            dev_err!(self.drm.as_ref(), "M3 GPU recovery phase 1 did not arrive\n");
+                            return Err(ETIMEDOUT);
+                        }
+                        self.config.drain(&self.drm)?;
+                        fsleep(Delta::from_millis(1));
+                    }
+                    _ => {
+                        dev_err!(self.drm.as_ref(), "M3 GPU recovery unexpected phase {}\n", phase);
+                        return Err(EPROTO);
+                    }
+                }
+            }
+            let generation = self.config.recovery_generation()?;
+            if prev_gen == Some(generation) {
+                dev_err!(self.drm.as_ref(), "M3 GPU recovery repeated generation {}\n", generation);
+                return Err(EPROTO);
+            }
+            prev_gen = Some(generation);
+            // Read MMU fault banks only once firmware has reached phase 1 (engines stopped
+            // and firmware waiting for host phase 2) so SGX+0xd800 cannot race with firmware.
+            if !blamed {
+                let mmu_fault = self.device.log_extended_fault_banks(&vm).unwrap_or(false);
+                if mmu_fault {
+                    blame_err = EIO;
+                }
+            }
+            let mut entries = 0usize;
+            let mut clear_tpc = false;
+            let mut non_tiler_stop = false;
+            for idx in 0..offsets.snapshot_entries {
+                let (flags, target) = self.config.read_recovery_snapshot(idx)?;
+                let Some(entry) = SnapshotEntry::decode(flags, target) else {
+                    break;
+                };
+                if rec::stopped_tiler(entry.flags) {
+                    clear_tpc = true;
+                } else {
+                    non_tiler_stop = true;
+                }
+                if entries < 4 {
+                    dev_info!(
+                        self.drm.as_ref(),
+                        "M3 recovery gen={} snapshot[{}]: flags={:#x} event={:#x} target={:#x}\n",
+                        generation,
+                        entries,
+                        entry.flags,
+                        entry.event,
+                        entry.target
+                    );
+                }
+                entries += 1;
+            }
+            let tiler_only = rec::tiler_only_stop(clear_tpc, non_tiler_stop);
+            if clear_tpc {
+                for batch in self.active.iter() {
+                    if let NativeJob::Render(j) = &mut self.jobs[batch.index] {
+                        let renders = batch.mixed.as_ref().map_or(batch.entries.len(), |m| m.renders);
+                        j.clear_active_tpc(batch.base, renders)?;
+                    }
+                }
+            }
+            if !blamed {
+                for (packet, _) in self.active.iter().flat_map(|b| b.entries.iter()) {
+                    latch_guilty(packet, blame_err);
+                }
+                blamed = true;
+            }
+            let ack_start = Instant::<Monotonic>::now();
+            self.config.write_recovery_phase(2)?;
+            let mut kicked = false;
+            loop {
+                if self.state.health.crashed() {
+                    return Err(EIO);
+                }
+                let phase = self.config.recovery_phase()?;
+                let cur_gen = if phase == 3 {
+                    self.config.recovery_generation()?
+                } else {
+                    generation
+                };
+                match logic::action(phase, true, cur_gen == generation) {
+                    RecoveryAction::Resume => break,
+                    RecoveryAction::Wait => {
+                        let elapsed = ack_start.elapsed();
+                        if !kicked && elapsed > Delta::from_nanos((logic::RECOVERY_BUDGET_NS / 2) as i64) {
+                            kicked = true;
+                            dev_warn!(self.drm.as_ref(), "M3 GPU recovery: no phase 3 in 500 ms; ringing control doorbell\n");
+                            let _ = Pin::new(&mut self.transport).send_message(0x21, 0x0084_0000_0000_0011);
+                        }
+                        if elapsed > Delta::from_nanos(logic::RECOVERY_BUDGET_NS as i64) {
+                            dev_err!(self.drm.as_ref(), "M3 GPU recovery phase 3 timed out (gen {})\n", generation);
+                            return Err(ETIMEDOUT);
+                        }
+                        self.config.drain(&self.drm)?;
+                        fsleep(Delta::from_millis(1));
+                    }
+                    _ => {
+                        dev_err!(self.drm.as_ref(), "M3 GPU recovery protocol error (phase={} gen={}/{})\n", phase, cur_gen, generation);
+                        return Err(EPROTO);
+                    }
+                }
+            }
+            self.config.write_recovery_phase(0)?;
+            self.config.note_recovered(generation);
+            dev_err!(
+                self.drm.as_ref(),
+                "M3 GPU recovery {} answered in {} ms ({} snapshot entries, clear_tpc={})\n",
+                generation,
+                ack_start.elapsed().as_millis(),
+                entries,
+                clear_tpc
+            );
+            let check_busy = crate::m3::m3_params::retire_mmio(self.device.soc())
+                & crate::m3::m3_params::RETIRE_MMIO_BUSY
+                != 0;
+            let drain_start = Instant::<Monotonic>::now();
+            let mut another_round = false;
+            loop {
+                self.config.drain(&self.drm)?;
+                let pipes_idle = self.config.pipes_idle()?;
+                let phase = self.config.recovery_phase()?;
+                let mut all_drained = pipes_idle;
+                if all_drained {
+                    // Honor the SoC's retire_mmio mask: do not probe core-clock-gated busy
+                    // registers (0xc020/0xc120) when RETIRE_MMIO_BUSY is omitted (e.g. G15G).
+                    // Only allow the discarded-FS fallback on a snapshot-proven tiler-only stop
+                    // once recovery is back in phase 0 (and fragment_read_only_pending verifies
+                    // that TA aborted without advancing TA_STAMP and FS_FW_STAMP never advanced).
+                    let engines_idle = tiler_only
+                        && phase == 0
+                        && (!check_busy
+                            || (self.device.pstate_register().unwrap_or(1) & 0xf) == 0
+                            || self.device.check_idle_parts(true, false).is_ok());
+                    for batch in self.active.iter() {
+                        let batch_drained = match &mut self.jobs[batch.index] {
+                            NativeJob::Render(j) => {
+                                j.queues_drained()?
+                                    || (engines_idle && j.fragment_read_only_pending()?)
+                            }
+                            job => job.queues_drained()?,
+                        };
+                        if !batch_drained {
+                            all_drained = false;
+                            break;
+                        }
+                        if let Some(mixed) = &batch.mixed {
+                            if !self.jobs[mixed.compute_index].queues_drained()? {
+                                all_drained = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if all_drained {
+                    self.config.note_recovered(generation);
+                    break;
+                }
+                if self.state.health.crashed() {
+                    return Err(EIO);
+                }
+                match logic::action(phase, false, true) {
+                    RecoveryAction::Wait => {}
+                    RecoveryAction::MarkAndAcknowledge => {
+                        another_round = true;
+                        break;
+                    }
+                    _ => {
+                        dev_err!(self.drm.as_ref(), "M3 GPU recovery invalid phase {} during drain\n", phase);
+                        return Err(EPROTO);
+                    }
+                }
+                if drain_start.elapsed() > Delta::from_millis(rec::RECOVERY_DRAIN_MS) {
+                    dev_err!(self.drm.as_ref(), "M3 GPU recovery stopped work did not drain\n");
+                    return Err(ETIMEDOUT);
+                }
+                fsleep(Delta::from_millis(1));
+            }
+            if !another_round {
+                break;
+            }
+            rounds += 1;
+            if rounds > rec::FURTHER_RECOVERIES {
+                dev_err!(self.drm.as_ref(), "M3 GPU recovery exceeded further rounds ({})\n", rounds);
+                return Err(EIO);
+            }
+        }
+        // Re-sync stamps/pool counters and mark faulting VM views for quarantine.
+        for batch in self.active.iter() {
+            self.jobs[batch.index].finish_recovery(&self.drm)?;
+            if let Some(mixed) = &batch.mixed {
+                self.jobs[mixed.compute_index].finish_recovery(&self.drm)?;
+            }
+        }
+        // Reserve capacity before draining active batches; fail and pin every stopped packet.
+        let active_packets: usize = self.active.iter().map(|b| b.entries.len()).sum();
+        let _ = self.quarantined_packets.reserve(active_packets, GFP_KERNEL);
+        self.quarantine_budget.charge(flights);
+        for batch in self.active.drain_all() {
+            for (packet, _) in batch.entries {
+                packet.finish(Err(blame_err));
+                if !self.quarantined_packets.iter().any(|q| Arc::ptr_eq(q, &packet)) {
+                    if self.quarantined_packets.push(packet.clone(), GFP_KERNEL).is_err() {
+                        core::mem::forget(packet);
+                    }
+                }
+            }
+        }
+        self.packets.clear();
+        self.gpu_pending = false;
+        self.state.health.set_gpu_pending(false);
+        self.recoveries = self.recoveries.saturating_add(1);
+        dev_err!(
+            self.drm.as_ref(),
+            "M3 GPU recovered ({} so far, gen {}, blame {:?}); guilty VM isolated\n",
+            self.recoveries,
+            prev_gen.unwrap_or(0),
+            blame_err
+        );
+        Ok(())
+    }
     /// Name the processes whose published commands were in flight when the GPU failed. Batches
     /// in flight share one VM, so this is normally one process; a VM shared between processes
     /// names each submitter once (the first four).
@@ -221,9 +525,10 @@ impl Inner {
         self.packets.retain(|p| self.active.iter().any(|b|b.entries.iter().any(|(q,_)|Arc::ptr_eq(p,q))));
     }
     fn fail_front(&mut self,error:Error) {
+        self.solo_next=false;
         if let Ok((packet,_))=self.pending.remove(0) {
             if !self.packet_active(&packet) && !self.fault_captured {packet.release_guard();}
-            packet.finish(Err(error));
+            packet.fail_packet(error);
         }
     }
     /// Signal every packet of `entries` (packets that continue past the batch included).
@@ -231,8 +536,8 @@ impl Inner {
         for (packet,_) in entries {packet.finish(result);}
     }
     /// Choose the next batch from the front of `pending`: the front packet's next commands of
-    /// one engine, and for render also the leading render commands of following packets of the
-    /// same VM, up to the ordered-batch limit.
+    /// one engine, and the leading commands of that engine of following packets of the same VM,
+    /// up to the ordered-batch limit and the batch's GPU-time budget.
     fn next_batch(&self,max:usize)->Result<KVec<(Arc<crate::m3::m3_submit::Packet>,usize)>> {
         let mut entries=KVec::new();
         let Some((packet,next))=self.pending.first() else {return Ok(entries);};
@@ -252,21 +557,24 @@ impl Inner {
             let started=self.jobs.iter().any(|job| matches!(job,NativeJob::Render(j) if j.started()));
             if started {crate::m3::m3_params::render_batch_size().min(max).max(1)} else {1}
         } else {
-            crate::m3::m3_params::compute_batch_size()
-                .clamp(1,crate::m3::m3_compute_storage::SLOTS)
+            crate::m3::m3_params::compute_batch_size(self.device.firmware().profile())
         };
         let same_engine=|c:&crate::m3::m3_submit::Command| render==matches!(c,crate::m3::m3_submit::Command::Render{..});
-        let per_pass=self.pass_cost.get(packet.vm.id());
+        let per_pass=if render {self.pass_cost.get(packet.vm.id())} else {self.compute_cost.get(packet.vm.id())};
         let budget=crate::m3::m3_params::render_batch_budget_ns(self.device.soc());
+        let explicit=crate::m3::m3_params::compute_batch_overridden();
         let in_flight:usize=self.active.iter().map(|b|b.entries.len()).sum();
         for (position,(candidate,start)) in self.pending.iter().enumerate() {
-            // Later packets join only render batches, only from their first command, and only
-            // for the VM the batch is bound to, while the batch's expected GPU time is within
-            // the budget.
-            if position>0 && !policy::may_join(render,*start,candidate.vm.same(&packet.vm),candidate.urgency==packet.urgency) {break;}
+            // Later packets join only from their first command, only for the VM the batch is
+            // bound to and at its urgency, while the batch's expected GPU time is within the
+            // budget. Each queued submission otherwise pays a full firmware round trip. An empty
+            // fence-only packet acts as an ordering barrier.
+            if position>0 && (self.solo_next || candidate.commands.is_empty()
+                || !policy::may_join(*start,candidate.vm.same(&packet.vm),
+                    candidate.urgency==packet.urgency)) {break;}
             let mut index=*start;
             while index<candidate.commands.len() && entries.len()<limit && same_engine(&candidate.commands[index]) {
-                if render && !policy::within_budget(per_pass,budget,in_flight+entries.len()) {return Ok(entries);}
+                if !policy::admits(render,position>0,explicit,per_pass,budget,in_flight+entries.len()) {return Ok(entries);}
                 entries.push((candidate.clone(),index),GFP_KERNEL)?;
                 index+=1;
             }
@@ -317,10 +625,27 @@ impl Inner {
         Ok(true)
     }
     /// Publish pending batches while allowed: one when none is active, more behind it with
-    /// asahi.m3_pipeline_depth > 1. Returns whether anything was published or failed.
+    /// aurora.m3_pipeline_depth > 1. Returns whether anything was published or failed.
     fn publish_next(&mut self)->bool {
+        if self.asleep { return false; }
         let mut progress=false;
         while !self.pending.is_empty() && self.state.healthy() {
+            while let Some((packet,_))=self.pending.first() {
+                if vm_failed(packet) {
+                    self.fail_front(EIO);
+                    progress=true;
+                } else if packet.commands.is_empty() {
+                    if !self.active.is_empty() {break;}
+                    if let Ok((packet,_))=self.pending.remove(0) {
+                        packet.retired();
+                        progress=true;
+                    }
+                } else {
+                    break;
+                }
+            }
+            if self.pending.is_empty()
+                || self.pending.first().is_some_and(|(p,_)|p.commands.is_empty()) {break;}
             match self.reseed_stamp_epochs() {
                 Ok(true)=>{},
                 Ok(false)=>break,
@@ -338,6 +663,7 @@ impl Inner {
             };
             match self.publish(&entries,base,overlap) {
                 Ok(batch)=>{
+                    self.solo_next=false;
                     // Consume the published commands from `pending`.
                     let Some((last,last_index))=entries.last().map(|(p,i)|(p.clone(),*i)) else {break;};
                     while let Some((packet,_))=self.pending.first() {
@@ -362,21 +688,35 @@ impl Inner {
                             self.t8122_verdict=true;
                         }
                         // A live ring WRITE or doorbell may have been published: keep packets
-                        // retained (self.packets) and fail them and everything in flight.
+                        // retained (self.packets) and fail them and everything in flight. The
+                        // error may come from before the batch's packets were marked.
+                        for (p,_) in entries.iter() {p.mark_published();}
                         self.capture_fault(error);
                         Self::finish_all(&entries,Err(error));
                         self.fail_active(error);
                         self.fail_pending(error);
                         return true;
-                    } else if overlap && error==EBUSY {
-                        // Not publishable behind the running batch (new VM binding or storage
-                        // growth): wait for it to retire.
-                        break;
                     } else {
-                        // Nothing reached the firmware: fail only the front packet, as a failed
-                        // execute() did before publication.
-                        self.fail_front(error);
-                        progress=true;
+                        // Nothing reached the firmware. A packet whose first command is in this
+                        // batch was never published before, so it is unpublished again if the
+                        // batch marked it: a later failure then releases its VM job guard.
+                        for (p,i) in entries.iter() {if policy::first_publication(*i) {p.clear_published();}}
+                        if overlap && error==EBUSY {
+                            // Not publishable behind the running batch (new VM binding or
+                            // storage growth): wait for it to retire.
+                            break;
+                        } else if !self.solo_next && entries.iter().any(|(p,_)|!Arc::ptr_eq(p,&entries[0].0)) {
+                            // Later packets joined, and the error may be theirs: retry the front
+                            // packet alone. If it publishes, the next packet is tried as the
+                            // front in turn, so only a packet that fails alone is failed.
+                            self.solo_next=true;
+                            progress=true;
+                        } else {
+                            // Fail only the front packet, as a failed execute() did before
+                            // publication.
+                            self.fail_front(error);
+                            progress=true;
+                        }
                     }
                 }
             }
@@ -406,9 +746,11 @@ impl Inner {
         for (p,_) in entries {
             if !self.packets.iter().any(|q| Arc::ptr_eq(q,p)) {self.packets.push(p.clone(),GFP_KERNEL).map_err(|_|early(ENOMEM))?;}
         }
-        // Before any producer state changes: an append the overlapping firmware consumes, or a
-        // partial publication, makes these packets visible to it.
-        for (p,_) in entries {p.mark_published();}
+        // Behind a running batch the firmware can consume an append without a new doorbell, so
+        // the packets count as published before any producer state changes. With nothing in
+        // flight they are marked only once every command is encoded (below): an encoding
+        // failure then leaves them unpublished.
+        if overlap {for (p,_) in entries {p.mark_published();}}
         let found=self.jobs.iter().position(|job| matches!((job,control),
             (NativeJob::Compute(_),crate::m3::m3_submit::Command::Compute(_)) |
             (NativeJob::Render(_),crate::m3::m3_submit::Command::Render{..})));
@@ -435,10 +777,10 @@ impl Inner {
                     }
                     let timestamps=p.timestamp_addresses(*next);
                     let coalesce=crate::m3::m3_compute_storage::coalesce_stamp_flush(
-                        p.wide_visibility[*next],timestamps,slot+1==batch_count);
+                        p.wide_visibility(*next),timestamps,slot+1==batch_count);
                     j.prepare_completion(coalesce)?;
                     j.set_user_timestamps(timestamps)?;
-                    j.set_attachments(&p.attachments[*next])?;
+                    j.set_attachments(p.compute_attachments(*next))?;
                 }
                 Ok(())
             })();
@@ -465,7 +807,7 @@ impl Inner {
                     let timed=timestamps.map(|pair|policy::stage_timestamps(internal_timestamps,chip,pair));
                     j.append(command,usc,coalesce,timed)?;
                     j.set_user_timestamps(timestamps)?;
-                    j.set_attachments(&p.render_attachments[*next])?;
+                    j.set_attachments(p.render_attachments(*next))?;
                     coalesced_stamps+=u64::from(coalesce);
                 }
                 Ok(())
@@ -500,6 +842,8 @@ impl Inner {
             packet.vm.mark_binding_published().map_err(early)?;
         }
         let publication_tick=if crate::debug::debug_enabled(crate::debug::DebugFlags::M3PassTiming) {physical_counter()} else {0};
+        // Every command is encoded and the next step tells the firmware about the batch.
+        for (p,_) in entries {p.mark_published();}
         self.state.health.set_gpu_pending(true);
         self.gpu_pending = true;
         let late=|e:Error|(e,true);
@@ -590,7 +934,7 @@ impl Inner {
                         let timed=timestamps.map(|pair|policy::stage_timestamps(internal_timestamps,self.device.soc().chip_id,pair));
                         j.append_after(command,usc,false,predecessor,timed)?;
                         j.set_user_timestamps(timestamps)?;
-                        j.set_attachments(&p.render_attachments[*i])?;
+                        j.set_attachments(p.render_attachments(*i))?;
                         dependencies+=usize::from(predecessor.is_some());
                         previous=Some((true,j.completion_dependency()?));
                     },
@@ -605,7 +949,7 @@ impl Inner {
                         // Final queue, timestamp and cache visibility are unchanged.
                         j.prepare_completion(false)?;
                         j.set_user_timestamps(p.timestamp_addresses(*i))?;
-                        j.set_attachments(&p.attachments[*i])?;
+                        j.set_attachments(p.compute_attachments(*i))?;
                         previous=Some((false,j.completion_dependency()?));
                         compute_slot+=1;
                     },
@@ -717,6 +1061,12 @@ impl Inner {
         if !self.state.healthy() || self.config.drain(&self.drm).is_err() {
             self.fail_active(EIO);return Err(EIO);
         }
+        if let Some(trigger) = self.config.take_recovery_trigger().unwrap_or(Some(EIO)) {
+            if let Err(e) = self.recover_extended(trigger) {
+                self.fail_active(e);return Err(e);
+            }
+            return Ok(true);
+        }
         // With later batches in flight, the oldest retires once its own last draw's stamps
         // have arrived; the last one is also checked for exact queue, event and engine idle.
         if self.active.len()>1 {
@@ -732,9 +1082,15 @@ impl Inner {
                     return Ok(true);
                 }
                 Ok(false)=>{
-                    let (expired,previous)=self.active.first().map(|b|(b.start.elapsed()>=Delta::from_secs(2),b.previous_events)).ok_or(EIO)?;
+                    let (expired,previous)=self.active.first().map(|b|(b.start.elapsed()>=Delta::from_secs(policy::batch_deadline_secs(b.entries.len())),b.previous_events)).ok_or(EIO)?;
                     if expired {
                         dev_err!(self.drm.as_ref(),"M3 pipelined completion events={} previous={}\n",self.config.completed_events,previous);
+                        if self.config.recovery_phase() == Ok(1) {
+                            if let Err(e) = self.recover_extended(ETIMEDOUT) {
+                                self.fail_active(e);return Err(e);
+                            }
+                            return Ok(true);
+                        }
                         self.fail_active(ETIMEDOUT);return Err(ETIMEDOUT);
                     }
                     return Ok(false);
@@ -808,7 +1164,7 @@ impl Inner {
                 if evented && batch.events_ns<0 {batch.events_ns=at;}
             }
             if let Some(t)=poll_start {batch.polling_ns+=t.elapsed().as_nanos();batch.polls+=1;}
-            (evented,batch.start.elapsed()>=Delta::from_secs(2),batch.previous_events)
+            (evented,batch.start.elapsed()>=Delta::from_secs(policy::batch_deadline_secs(batch.entries.len())),batch.previous_events)
         };
         if stamped && evented {
             let retire_mmio=crate::m3::m3_params::retire_mmio(self.device.soc());
@@ -853,6 +1209,12 @@ impl Inner {
         }
         if expired {
             dev_err!(self.drm.as_ref(),"M3 completion events={} previous={}\n",completed,previous);
+            if self.config.recovery_phase() == Ok(1) {
+                if let Err(e) = self.recover_extended(ETIMEDOUT) {
+                    self.fail_active(e);return Err(e);
+                }
+                return Ok(true);
+            }
             self.fail_active(ETIMEDOUT);return Err(ETIMEDOUT);
         }
         Ok(false)
@@ -906,6 +1268,8 @@ impl Inner {
             let vm=batch.entries[0].0.vm.id();
             self.pass_cost.record(vm,gpu_ns/batch_count as u64);
             self.render_initialized=true;
+        } else {
+            self.compute_cost.record(batch.entries[0].0.vm.id(),gpu_ns/batch_count as u64);
         }
         if crate::debug::debug_enabled(crate::debug::DebugFlags::M3PassTiming) {
             let observed_tick=physical_counter();
@@ -1119,14 +1483,40 @@ impl Runtime {
             }
         };
         Ok(Self { inner: ManuallyDrop::new(owner.write(Inner { transport, state, config, uat, window, drm, device,
-            jobs:KVec::new(),packets:KVec::new(),pending:KVec::new(),active:KVec::new(),gpu_pending:false,active_power_last:None,active_power_samples:0,fault_captured:false,timing:[[0;7];2],render_batches:[0;crate::m3::m3_pass_layout::SLOTS],
-            geometry:[GeometryTiming::default();32],geometry_overflow:0,coalesced_packets:0,coalesced_render_stamps:0,mixed_batches:0,pass_cost:policy::PassCosts::default(),render_initialized:false,t8122_verdict:false,
+            jobs:KVec::new(),packets:KVec::new(),pending:KVec::new(),active:KVec::new(),
+            quarantined_packets:KVec::new(),quarantine_budget:crate::m3::m3_recovery::QuarantineBudget::new(crate::m3::m3_recovery::QUARANTINE_LIMIT),
+            recovery_window_ns:0,recovery_window_count:0,recoveries:0,
+            gpu_pending:false,active_power_last:None,active_power_samples:0,fault_captured:false,timing:[[0;7];2],render_batches:[0;crate::m3::m3_pass_layout::SLOTS],
+            geometry:[GeometryTiming::default();32],geometry_overflow:0,coalesced_packets:0,coalesced_render_stamps:0,mixed_batches:0,pass_cost:policy::PassCosts::default(),compute_cost:policy::PassCosts::default(),render_initialized:false,asleep:false,sleep_held:false,t8122_verdict:false,solo_next:false,
             boot_step:crate::m3::t8122_start::BootStep::Publish })) })
     }
     pub(crate) fn drm(&self) -> driver::AsahiDevRef { self.inner.drm.clone() }
     pub(crate) fn health(&self) -> Arc<m3_rtkit::Health> { self.inner.state.health.clone() }
     /// The RTKit callbacks' state, which owns the completion worker.
     pub(crate) fn rtkit_state(&self) -> Arc<m3_rtkit::State> { self.inner.state.clone() }
+    pub(crate) fn freq_table(&self) -> crate::stats_m3::FreqTable { self.inner.config.freq_table() }
+    pub(crate) fn read_qualified_stats(&mut self) -> crate::g17::telemetry::Readout {
+        let inner: &mut Inner = &mut *self.inner;
+        let now_ns = <Monotonic as kernel::time::ClockSource>::ktime_get() as u64;
+        if inner.asleep {
+            return inner.config.read_asleep_stats(now_ns);
+        }
+        let healthy = !inner.fault_captured && inner.state.healthy();
+        inner.config.read_qualified_stats(&inner.device, healthy, now_ns)
+    }
+    pub(crate) fn suspend_stats(&mut self, suspended: bool) {
+        let inner: &mut Inner = &mut *self.inner;
+        // After an aborted deep sleep (`CompleteAction::Hold`), firmware stays
+        // stopped until the next real deep-sleep wake even after `PM_POST_SUSPEND`.
+        let suspended = suspended || inner.sleep_held;
+        let live = !inner.fault_captured && inner.state.healthy() && !inner.asleep;
+        if live {
+            let now_ns = <Monotonic as kernel::time::ClockSource>::ktime_get() as u64;
+            inner.config.stats_boundary(suspended, now_ns);
+        } else {
+            inner.config.suspend_stats(suspended);
+        }
+    }
     pub(crate) fn new_vm(&mut self, id: u64, range: core::ops::Range<u64>) -> Result<mmu::Vm> {
         use crate::util::RangeExt;
         let reserved_range=0x70_0000_0000..0x80_0000_0000;
@@ -1160,7 +1550,9 @@ impl Runtime {
         let mut guard=shared.lock();
         let inner=&mut *Option::as_mut(&mut *guard).ok_or(ENODEV)?.inner;
         if !inner.state.healthy() {return Err(EIO);}
-        if packet.commands.is_empty() || packet.commands.len()>256 {
+        if inner.sleep_held {return Err(EAGAIN);}
+        if vm_failed(&packet) {return Err(EIO);}
+        if packet.commands.len()>256 {
             pr_err!("M3 submit limit: commands={} maximum=256\n",packet.commands.len());
             return Err(E2BIG);
         }
@@ -1194,6 +1586,10 @@ impl Runtime {
     /// the next one. The worker drops the runtime lock between steps.
     pub(crate) fn service_job(&mut self)->Service {
         let chip=self.inner.device.soc().chip_id;
+        if self.inner.asleep && self.inner.active.is_empty() {
+            let _=self.inner.config.performance_request(chip,false);
+            return Service::Idle;
+        }
         let busy=self.inner.state.healthy() &&
             (!self.inner.active.is_empty() || !self.inner.pending.is_empty());
         if let Err(error)=self.inner.config.performance_request(chip,busy) {
@@ -1207,11 +1603,137 @@ impl Runtime {
         }
         result
     }
+
+    pub(crate) fn completion(&self) -> Option<Arc<crate::m3::m3_completion::Completion>> {
+        self.inner.state.completion.as_ref().cloned()
+    }
+
+    pub(crate) fn completion_paused(&self) -> bool {
+        self.inner.state.completion_paused()
+    }
+
+    pub(crate) fn set_completion_paused(&self, paused: bool) {
+        self.inner.state.set_completion_paused(paused);
+    }
+
+    pub(crate) fn sleep_hold(&mut self) -> Result {
+        if self.inner.fault_captured || !self.inner.state.healthy() {
+            return Err(EIO);
+        }
+        self.inner.asleep = true;
+        Ok(())
+    }
+
+    pub(crate) fn sleep_unhold(&mut self) {
+        self.inner.asleep = false;
+        self.inner.sleep_held = false;
+        self.inner.state.set_completion_paused(false);
+        crate::m3::m3_completion::queue(&self.inner.state);
+    }
+
+    /// Holds submission closed after an aborted deep sleep stopped the firmware. Fails any
+    /// queued unpublished packets with `EAGAIN` (non-fatal to client VMs) without marking the
+    /// GPU unhealthy, so the next real deep sleep can finish stopping and restart the firmware.
+    pub(crate) fn sleep_hold_until_deep_sleep(&mut self) {
+        self.inner.asleep = true;
+        self.inner.sleep_held = true;
+        self.inner.config.suspend_stats(true);
+        for (packet, _) in self.inner.pending.drain_all() {
+            if policy::release_unpublished(packet.may_be_published()) {
+                packet.release_guard();
+            }
+            packet.fail_packet(EAGAIN);
+        }
+    }
+
+    pub(crate) fn sleep_is_quiet(&mut self) -> Result<bool> {
+        let inner: &mut Inner = &mut *self.inner;
+        if inner.fault_captured || !inner.state.healthy() {
+            return Err(EIO);
+        }
+        if !inner.active.is_empty() {
+            return Ok(false);
+        }
+        inner.config.drain(&inner.drm)?;
+        if let Some(error) = inner.config.take_recovery_trigger()? {
+            inner.capture_fault(error);
+            inner.fail_pending(EIO);
+            return Err(EIO);
+        }
+        if inner.device.firmware().profile() == super::m3_profile::Profile::Extended {
+            if inner.config.recovery_phase()? != 0 {
+                return Ok(false);
+            }
+        }
+        if !inner.device.asc_running()? {
+            return Err(EIO);
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn sleep_rtkit_raw(&self) -> *mut kernel::bindings::apple_rtkit {
+        self.inner.transport.as_raw()
+    }
+
+    pub(crate) fn sleep_drop_perf(&mut self) {
+        let chip = self.inner.device.soc().chip_id;
+        let _ = self.inner.config.performance_request(chip, false);
+    }
+
+    /// Brings firmware back after a commit-time deep-sleep stop.
+    pub(crate) fn sleep_warm_restart(&mut self) -> Result {
+        let inner: &mut Inner = &mut *self.inner;
+        inner.device.restore_sgx_setup().inspect_err(|e| {
+            dev_err!(inner.drm.as_ref(), "M3 GPU: restore_sgx_setup failed: {:?}\n", e);
+        })?;
+        Pin::new(&mut inner.transport).warm_restart().inspect_err(|e| {
+            dev_err!(inner.drm.as_ref(), "M3 GPU: warm_restart failed: {:?}\n", e);
+        })?;
+        if let Ok((ctrl, status)) = inner.device.asc_regs() {
+            dev_info!(
+                inner.drm.as_ref(),
+                "M3 GPU: ASC before restart: ctrl={:#x} status={:#x}\n",
+                ctrl,
+                status
+            );
+        }
+        inner.device.restart_asc().inspect_err(|e| {
+            dev_err!(inner.drm.as_ref(), "M3 GPU: restart_asc failed: {:?}\n", e);
+        })?;
+        Pin::new(&mut inner.transport).boot().inspect_err(|e| {
+            dev_err!(inner.drm.as_ref(), "M3 GPU: RTKit boot after warm restart failed: {:?}\n", e);
+        })?;
+        inner.config.reset_recovery_gen();
+        let healthy = inner.state.healthy();
+        let running = Pin::new(&inner.transport).is_running();
+        if !healthy || !running {
+            dev_err!(
+                inner.drm.as_ref(),
+                "M3 GPU: post-restart state unhealthy (healthy={} running={})\n",
+                healthy,
+                running
+            );
+            return Err(EIO);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn sleep_fail(&mut self, error: Error) {
+        self.inner.asleep = false;
+        self.inner.sleep_held = false;
+        self.inner.state.set_completion_paused(false);
+        self.inner.state.health.mark_failed();
+        self.inner.fail_active(error);
+        self.inner.fail_pending(error);
+    }
     fn service_job_inner(&mut self)->Service {
         let inner: &mut Inner=&mut *self.inner;
         if inner.active.is_empty() {
             if inner.fault_captured || !inner.state.healthy() {inner.fail_pending(EIO);return Service::Idle;}
             if let Err(error)=inner.config.drain(&inner.drm) {
+                inner.capture_fault(error);inner.fail_pending(EIO);return Service::Idle;
+            }
+            if let Some(error) = inner.config.take_recovery_trigger().unwrap_or(Some(EIO)) {
                 inner.capture_fault(error);inner.fail_pending(EIO);return Service::Idle;
             }
             return if inner.publish_next() {Service::Progress} else {Service::Idle};
@@ -1293,6 +1815,7 @@ impl Runtime {
         while !self.inner.config.ready()? {
             let inner: &mut Inner = &mut *self.inner;
             inner.config.drain(&inner.drm)?;
+            if let Some(error) = inner.config.take_recovery_trigger()? { return Err(error); }
             if !inner.state.healthy() { return Err(EIO); }
             if deadline.elapsed() >= Delta::from_secs(2) { return Err(ETIMEDOUT); }
             fsleep(Delta::from_millis(1));
@@ -1300,7 +1823,7 @@ impl Runtime {
         self.retire_extended_control(first)?;
         self.inner.boot_step = BootStep::DeviceControl;
         // Each data master registers its two firmware engine classes.
-        for ordinal in 0..6 {
+        for ordinal in 0..super::m3_channel_format::ENGINE_CLASSES {
             let action = Action::Register { pipe: ordinal / 2, engine: ordinal % 2 + 1 };
             self.send_extended_control(action)?;
         }
@@ -1325,6 +1848,7 @@ impl Runtime {
         loop {
             let inner: &mut Inner = &mut *self.inner;
             inner.config.drain(&inner.drm)?;
+            if let Some(error) = inner.config.take_recovery_trigger()? { return Err(error); }
             if !inner.state.healthy() { return Err(EIO); }
             if inner.config.control_done(expected)? { return Ok(()); }
             if deadline.elapsed() >= Delta::from_secs(2) { return Err(ETIMEDOUT); }
@@ -1407,7 +1931,7 @@ fn adopt_uat(drm: &driver::AsahiDrmDevice, soc: &'static crate::m3::m3_soc::Soc,
     let range = |r: crate::m3::agx_resources::Region| r.base..r.base + r.size;
     let geometry = mmu::UatGeometry { ias: cfg.uat_ias.into(), oas: cfg.uat_oas };
     let regions = mmu::AdoptedRegions { handoff: range(handoff), ttbs: range(ttbs), kernel_root: tables.base };
-    let uat = mmu::Uat::new_adopted_with_user_upper(drm, geometry, &regions,
+    let uat = mmu::Uat::new_adopted_ram_with_user_upper(drm, geometry, &regions,
         profile == super::m3_profile::Profile::Legacy)?;
     let mut window = crate::g15::uat::Window::from_regions(handoff.base, ttbs.base, tables.base, shared_l2.base)?;
     window.bootstrap(drm.as_ref().as_ref(), &uat)?;
