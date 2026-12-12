@@ -52,6 +52,7 @@
 #include "dcp.h"
 #include "dcp-hdr-metadata.h"
 #include "dcp-hdcp-drv.h"
+#include "dcp-edr.h"
 #include "dcp-internal.h"
 #include "iomfb.h"
 #include "iomfb_internal.h"
@@ -1460,8 +1461,11 @@ static int iomfb_v27_rpc(struct apple_dcp *dcp, bool a500, bool on, bool flags)
 		ret = -ETIMEDOUT;
 	else if (rpc->status)
 		ret = -EREMOTEIO;
-	else if (rpc->output)
+	else if (rpc->output) {
 		WRITE_ONCE(dcp->pipe_enabled_h17p, !!rpc->power_state);
+		if (!rpc->power_state)
+			iomfb_edr_poweroff_v27(dcp);
+	}
 	kref_put(&rpc->ref, iomfb_v27_sleep_free);
 	return ret;
 }
@@ -7362,6 +7366,8 @@ static int dcp_crtc_modeset(struct drm_crtc *crtc,
 	    !dcp_hdr_output_supported(dcp))
 		dcp_hdr_infoframe_stop(dcp);
 	dcp_hdr_metadata_forget(dcp);
+	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0)
+		iomfb_edr_wind_down_v27(dcp);
 	iomfb_v27_idle_cache_invalidate(dcp);
 	dcp_mode_begin(&dcp->mode_state);
 	switch (dcp->fw_compat) {
@@ -8149,7 +8155,8 @@ static void iomfb_backlight_start(struct apple_dcp *dcp,
 	bool have_surface = false;
 	unsigned int i;
 
-	if ((!dcp_backlight_pending(dcp) && !READ_ONCE(dcp->edr_ramping)) ||
+	if ((!dcp_backlight_pending(dcp) && !READ_ONCE(dcp->edr_ramping) &&
+	     !READ_ONCE(dcp->edr_wind_down)) ||
 	    !READ_ONCE(dcp->mode_state.valid) || !scanout ||
 	    !dcp->connector || !dcp->connector->connected)
 		return;
@@ -8216,6 +8223,50 @@ static void iomfb_edr_tick(struct work_struct *work)
 
 	if (READ_ONCE(dcp->edr_ramping))
 		iomfb_backlight_kick(dcp);
+}
+
+/*
+ * Wind firmware 27 panel EDR down to 1.0 at SDR white before a power-off
+ * or mode set. Firmware 27 restores the last non-zero swap brightness when
+ * it enables the backlight again; if that level was boosted (SDR white x H),
+ * the panel keeps the 1 / H EDR scale without the boost until the next power
+ * cycle. Present the standing surface once at SDR white with scale and
+ * headroom 1.0 and settle the queue before blanking, A484(0), or mode set.
+ */
+void iomfb_edr_wind_down_v27(struct apple_dcp *dcp)
+{
+	if (!dcp || dcp->fw_compat != DCP_FIRMWARE_V_27_0 ||
+	    !dcp_has_panel(dcp) || !iomfb_uses_queue(dcp) ||
+	    READ_ONCE(dcp->crashed))
+		return;
+	WRITE_ONCE(dcp->edr_ramping, false);
+	if (dcp->iomfb.edr_tick.work.func)
+		cancel_delayed_work_sync(&dcp->iomfb.edr_tick);
+	if (dcp->edr_restart ||
+	    (dcp->edr_hm <= DCP_EDR_UNITY && !dcp->edr_sent))
+		return;
+	WRITE_ONCE(dcp->edr_wind_down, true);
+	iomfb_backlight_kick(dcp);
+	if (iomfb_queue_settle(dcp, msecs_to_jiffies(500)))
+		dev_warn(dcp->dev, "V27 EDR wind-down did not settle\n");
+	WRITE_ONCE(dcp->edr_wind_down, false);
+}
+
+/*
+ * Record that a firmware 27 panel's pipe powered off: hold EDR at 1.0 on
+ * wake presents until the firmware reports the backlight on again (D598),
+ * then restart the ramp from 1.0.
+ */
+void iomfb_edr_poweroff_v27(struct apple_dcp *dcp)
+{
+	if (!dcp || dcp->fw_compat != DCP_FIRMWARE_V_27_0 ||
+	    !dcp_has_panel(dcp))
+		return;
+	dcp->edr_restart = true;
+	WRITE_ONCE(dcp->edr_bl_off, true);
+	WRITE_ONCE(dcp->edr_ramping, false);
+	if (dcp->iomfb.edr_tick.work.func)
+		cancel_delayed_work(&dcp->iomfb.edr_tick);
 }
 
 /*
