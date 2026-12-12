@@ -404,6 +404,10 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 #endif
 			       );
 void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, struct drm_atomic_commit *commit);
+#if DCP_FW_H17(DCP_FW_VER)
+struct iomfb_atomic_input;
+void DCP_FW_NAME(iomfb_flush_input)(struct apple_dcp *dcp, const struct iomfb_atomic_input *in);
+#endif
 void DCP_FW_NAME(iomfb_poweron)(struct apple_dcp *dcp);
 bool DCP_FW_NAME(iomfb_poweroff)(struct apple_dcp *dcp);
 void DCP_FW_NAME(iomfb_sleep)(struct apple_dcp *dcp);

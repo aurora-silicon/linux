@@ -579,6 +579,7 @@ const char *iomfb_v27_missing_method(const struct dcp_method_entry *methods,
 
 #define iomfb_modeset_h17p iomfb_modeset_v27
 #define iomfb_flush_h17p iomfb_flush_v27
+#define iomfb_flush_input_h17p iomfb_flush_input_v27
 #define iomfb_poweron_h17p iomfb_poweron_v27
 #define iomfb_poweroff_h17p iomfb_poweroff_v27
 #define iomfb_sleep_h17p iomfb_sleep_v27
