@@ -8,7 +8,8 @@ graph's objects: `compute::Kit`; the pool pages and descriptor ring) are
 allocated without one, and binding them to the QID only stores:
 
 - `ComputePool::bind`, `kick::Queue::compute`, `Graph::new` and
-  `Queue::new_channel` allocate no device memory;
+  `Queue::new_channel` allocate no device memory. SUBMIT also provisions the
+  host queue, both FIFOs, the failure list and the reader count in the kit;
 - `Kit::new` allocates the kit through an Allocator.
 
 A compute SUBMIT allocates them (`Backend::provision_compute`): the pool pages
@@ -32,7 +33,7 @@ owner's spares, and what a queue gives back returns to its owner:
   restore) keeps the SUBMIT-prepared shared aperture, scheduler and owner reserves, and
   install_compute_shared() installs the aperture afterwards.
 
---mutation allocating-bind / allocating-graph / publication-allocates /
+--mutation allocating-bind / allocating-graph / publication-allocates / late-queue-storage /
 claim-after-provision / provision-in-enqueue / m5-reset-allocates / reset-fail-silent / closed-provision-ok / cold-boot-drops-prepared / free-returned / bind-other-owner / kit-needs-qid /
 keep-idle / return-before-unmap / submit-no-reclaim / reclaim-unbounded inject a fault and
 must be caught.
@@ -84,6 +85,11 @@ def sources(mutation):
             '        let Some((pages, ring)) = firmware.queues.take_set(self.owner, required) else {',
             '        let pages = super::freelist::Pages::for_compute(&alloc, required, None)?;\n'
             '        let Some((pages, ring)) = firmware.queues.take_set(self.owner, required) else {', 1)
+    elif mutation == 'late-queue-storage':
+        files['queue/compute.rs'] = files['queue/compute.rs'].replace(
+            '        ComputePool::prepare(&mut kit.pool, id.qid(), pages)?;',
+            '        let boxed = KBox::<Self>::new_uninit(GFP_KERNEL)?;\n'
+            '        ComputePool::prepare(&mut kit.pool, id.qid(), pages)?;', 1)
     elif mutation == 'claim-after-provision':
         files['queue/mod.rs'] = files['queue/mod.rs'].replace(
             '                    entry.claim = Some(super::context::ComputeClaim::new(&self.context));\n'
@@ -189,8 +195,19 @@ def structure(files):
     fresh = item(runtime, '    fn install_fresh(')
     checks = {
         'failed channel construction returns the kit, pages and ring to their owner':
-            ordered(channel, 'KBox::<Self>::new_uninit', 'Graph::map_binding(', 'install_row(', 'backing.take()')
+            ordered(channel, 'Graph::map_binding(', 'install_row(', 'backing.take()', 'boxed.write(Self {')
             and '?' not in channel.split('backing.take()', 1)[1],
+        'SUBMIT prepares host queue storage before channel construction':
+            ordered(item(files['queue/compute.rs'], 'impl Kit {'), 'KBox::<Queue>::new_uninit(',
+                    'active: Fifo::new()', 'replays: Fifo::new()', 'pending_failed: KVec::with_capacity(',
+                    'source_readers: Arc::new(')
+            and not re.search(r'GFP_KERNEL|Fifo::new\(|new_uninit\(', code(channel)),
+        'compute admission and pool growth reuse the caller batch':
+            all('DeferredBatch::publication(' not in code(item(runtime, signature))
+                for signature in ('    fn compute_packet(', '    fn ensure_compute(', '    fn build_compute(', '    fn grow_compute(')),
+        'collector overflow and replay reservation cannot enter direct reclaim':
+            all('GFP_KERNEL' not in code(item(runtime, signature))
+                for signature in ('    fn acquire_cold(', '    fn reserve_replays(')),
         'a failed build restores the reservation':
             ordered(fresh, 'Queue::new_channel(', 'cancel_compute(reservation)', 'put_back(self.owner, Some(pages), Some(ring), Some(kit))'),
         'M5 pool population uses the DRM opener':
@@ -728,7 +745,7 @@ def check(files):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--mutation', choices=['allocating-bind', 'allocating-graph', 'publication-allocates',
+    parser.add_argument('--mutation', choices=['allocating-bind', 'allocating-graph', 'publication-allocates', 'late-queue-storage',
                                                'claim-after-provision', 'provision-in-enqueue', 'm5-reset-allocates', 'reset-fail-silent', 'closed-provision-ok', 'cold-boot-drops-prepared', 'free-returned', 'bind-other-owner',
                                                'kit-needs-qid', 'keep-idle', 'return-before-unmap',
                                                'submit-no-reclaim', 'reclaim-unbounded', 'kit-kept-bound',

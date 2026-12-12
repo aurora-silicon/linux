@@ -769,11 +769,15 @@ struct ConfigIdentity {
     context: u32,
 }
 
-/// Everything a fresh compute queue needs but its pool pages and descriptor ring: the pool's
-/// control and state, the kick ring and the graph's objects. Allocated before a QID is reserved
-/// for it; [`Queue::new_channel`] binds it to one with stores only. Device memory: an installed
-/// queue keeps it until processor stop, past its first owner.
+/// Storage for a fresh compute queue apart from its pool pages and descriptor ring.
+/// SUBMIT allocates both firmware objects and host bookkeeping before publication
+/// can owe a fence. The installed queue keeps them past its first owner.
 pub(crate) struct Kit {
+    boxed: KBox<core::mem::MaybeUninit<Queue>>,
+    active: Fifo<Active>,
+    replays: Fifo<Arc<Packet>>,
+    pending_failed: KVec<(u64, kernel::dma_fence::Fence)>,
+    source_readers: Arc<core::sync::atomic::AtomicU32>,
     pool: crate::g17::freelist::PoolObjects,
     kick: kick::ComputeRing,
     graph: GraphObjects,
@@ -787,6 +791,11 @@ impl Kit {
         m5: bool,
     ) -> Result<Self> {
         Ok(Self {
+            boxed: KBox::<Queue>::new_uninit(GFP_KERNEL)?,
+            active: Fifo::new()?,
+            replays: Fifo::new()?,
+            pending_failed: KVec::with_capacity(IN_FLIGHT, GFP_KERNEL)?,
+            source_readers: Arc::new(core::sync::atomic::AtomicU32::new(0), GFP_KERNEL)?,
             pool: crate::g17::freelist::PoolObjects::new(alloc)?,
             kick: kick::ComputeRing::new(alloc)?,
             graph: GraphObjects::new(alloc, objects, operand_state, m5)?,
@@ -975,10 +984,6 @@ impl Queue {
     ) -> Result<KBox<Self>> {
         let (kit, pages, ring) = backing.as_mut().ok_or(ENOSPC)?;
         if id.engine() != DataMaster::Compute { return Err(EINVAL); }
-        let boxed = KBox::<Self>::new_uninit(GFP_KERNEL)?;
-        let (active, replays) = (Fifo::new()?, Fifo::new()?);
-        let pending_failed = KVec::with_capacity(IN_FLIGHT, GFP_KERNEL)?;
-        let source_readers = Arc::new(core::sync::atomic::AtomicU32::new(0), GFP_KERNEL)?;
         ComputePool::prepare(&mut kit.pool, id.qid(), pages)?;
         Graph::initialize(&mut kit.graph.graph, &context, pointers, m5)?;
         let kick_alias = kit.kick.map_client(context.vm())?;
@@ -991,9 +996,10 @@ impl Queue {
         // its owner. Every remaining step is an infallible ownership transfer.
         install_row(pool_descriptor(pages, id.qid())?)?;
         let (kit, pages, ring) = backing.take().expect("borrowed fresh backing");
-        let pool = ComputePool::bind(kit.pool, id.qid(), pages, context.vm().id());
-        let kick = kick::Queue::compute(kit.kick, id);
-        let graph = Graph::new(kit.graph, ring, pointers, operand_state, board, program, m5, mcache);
+        let Kit { boxed, active, replays, pending_failed, source_readers, pool, kick, graph } = kit;
+        let pool = ComputePool::bind(pool, id.qid(), pages, context.vm().id());
+        let kick = kick::Queue::compute(kick, id);
+        let graph = Graph::new(graph, ring, pointers, operand_state, board, program, m5, mcache);
         context.mark_published();
         context.note_compute_binding(true);
         crate::g17::trace::bind(crate::g17::trace::COMPUTE, kick.id().qid(), context.id(), 0);

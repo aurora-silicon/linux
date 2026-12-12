@@ -714,7 +714,7 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('no-guard', 'no-finish-enqueue'), []),
     'g17-compute-constructor-tests.py': [([], PASS)],
     'g17-compute-reserve-tests.py': [([], PASS)] + mutations(
-        '--mutation', ['allocating-bind', 'allocating-graph', 'publication-allocates',
+        '--mutation', ['allocating-bind', 'allocating-graph', 'publication-allocates', 'late-queue-storage',
                        'claim-after-provision', 'provision-in-enqueue', 'm5-reset-allocates',
                        'reset-fail-silent', 'closed-provision-ok', 'cold-boot-drops-prepared',
                        'free-returned', 'bind-other-owner', 'kit-needs-qid',
