@@ -331,6 +331,7 @@ static void apple_dart_test_before_attach(struct kunit *test)
 	dart->regs = (__force void __iomem *)kunit_kzalloc(test, SZ_16K, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, dart->regs);
 	spin_lock_init(&dart->lock);
+	spin_lock_init(&dart->managed_lock);
 	mutex_init(&domain->init_lock);
 	master.stream_maps[0].dart = dart;
 	__set_bit(0, master.stream_maps[0].sidmap);
@@ -485,6 +486,7 @@ static struct apple_dart *apple_dart_test_t8110(struct kunit *test, const char *
 	dart->version = 0x0202;
 	dart->num_streams = 1;
 	spin_lock_init(&dart->lock);
+	spin_lock_init(&dart->managed_lock);
 	pm_runtime_set_active(dart->dev);
 	pm_runtime_enable(dart->dev);
 	return dart;
@@ -702,6 +704,7 @@ static struct apple_dart *apple_dart_test_tunnel(struct kunit *test)
 	dart->num_streams = dart->hw->max_sid_count;
 	dart->tunneled = true;
 	spin_lock_init(&dart->lock);
+	spin_lock_init(&dart->managed_lock);
 	dev_set_drvdata(dart->dev, dart);
 	return dart;
 }
@@ -902,6 +905,7 @@ static void apple_dart_test_independent_remap_roots(struct kunit *test)
 	dart->regs = (__force void __iomem *)kunit_kzalloc(test, SZ_16K, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, dart->regs);
 	spin_lock_init(&dart->lock);
+	spin_lock_init(&dart->managed_lock);
 	mutex_init(&domain->init_lock);
 	domain->domain.type = IOMMU_DOMAIN_UNMANAGED;
 	test->priv = &commands;
@@ -1288,6 +1292,7 @@ static struct apple_dart *apple_dart_test_host_dart(struct kunit *test)
 	dart->version = 0x0203;
 	dart->power_gated = true;
 	spin_lock_init(&dart->lock);
+	spin_lock_init(&dart->managed_lock);
 	spin_lock_init(&dart->pm_gate_lock);
 	init_waitqueue_head(&dart->pm_wq);
 	pm_runtime_set_active(dart->dev);
@@ -2560,6 +2565,7 @@ static void apple_dart_test_four_setup(struct kunit *test, struct apple_dart_tes
 	dart->fw_mirror = true;
 	dart->fw_tree = true;
 	spin_lock_init(&dart->lock);
+	spin_lock_init(&dart->managed_lock);
 
 	/* Root entry 16 (1 TiB) -> table entry 0 -> page 1: the firmware's buffer. */
 	four->root = apple_dart_test_reserved_table(test);
