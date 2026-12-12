@@ -174,7 +174,7 @@ impl InitData {
             ),
             (None, None) => return Err(EINVAL),
         };
-        self.active_effort = super::active_effort(&opps, perf)?;
+        (self.active_effort, self.coarse_base_opp) = super::active_effort(&opps, perf)?;
         let hw_args = abi::HwDataArgs {
             chip_id: cfg.chip_id,
             windows,

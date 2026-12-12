@@ -2,6 +2,7 @@
 
 //! Collapse a logical prefix to its newest still-live firmware kick per QID.
 
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use super::{
     fw::kick::{KickDependency, KICK_BARRIERS_MAX},
     job::Order,
@@ -84,6 +85,10 @@ impl<T: Retention + Clone> FailureRecord<T> {
 /// stays below an entry still in flight, whose fence a consumer may yet read as unfinished.
 #[pin_data]
 pub(crate) struct FailureLog {
+    /// Monotonic failure count mirrored from `LogState::count` so healthy queues skip the lock.
+    count: AtomicU64,
+    /// Mirrors whether `LogState::entries` or `LogState::lost` is non-empty for lock-free `trim`.
+    has_entries: AtomicBool,
     #[pin]
     state: kernel::sync::Mutex<LogState>,
 }
@@ -106,6 +111,8 @@ impl FailureLog {
     pub(crate) fn new() -> Result<kernel::sync::Arc<Self>> {
         kernel::sync::Arc::pin_init(
             pin_init!(Self {
+                count: AtomicU64::new(0),
+                has_entries: AtomicBool::new(false),
                 state <- kernel::new_mutex!(LogState::default(), "g17::FailureLog"),
             }),
             GFP_KERNEL,
@@ -116,6 +123,9 @@ impl FailureLog {
     /// consumer that reads its producers' statuses after this finds those failed; failures past
     /// it count through the log.
     pub(crate) fn since(&self) -> u64 {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
         let state = self.state.lock();
         let entry = state.entries.iter().find(|&&(_, _, done)| !done).map(|&(count, _, _)| count);
         let lost = (state.lost_open.0 > 0).then_some(state.lost_open.1);
@@ -136,6 +146,8 @@ impl FailureLog {
         let mut state = self.state.lock();
         state.count += 1;
         let count = state.count;
+        self.has_entries.store(true, Ordering::Release);
+        self.count.store(count, Ordering::Release);
         if !enter(&mut state.entries, (count, sequence, false)) {
             state.lost = Some(count);
             if state.lost_open.0 == 0 {
@@ -158,6 +170,9 @@ impl FailureLog {
 
     /// Whether a command of this engine within `prefix` failed after `since`.
     pub(crate) fn failed(&self, since: u64, prefix: Option<u64>) -> bool {
+        if self.count.load(Ordering::Acquire) <= since {
+            return false;
+        }
         let state = self.state.lock();
         (prefix.is_some() && state.lost.is_some_and(|lost| lost > since))
             || state.entries.iter().any(|&(count, sequence, _)| {
@@ -177,9 +192,13 @@ impl FailureLog {
     /// stands for at least one (consumer, producer) pair that used to hold a completed fence, so
     /// the log never holds more than those fences did, plus the failures in flight.
     pub(crate) fn trim(&self, consumers: impl Iterator<Item = (u64, Option<u64>)>) {
+        if !self.has_entries.load(Ordering::Acquire) {
+            return;
+        }
         let mut guard = self.state.lock();
         let state = &mut *guard;
         if state.entries.is_empty() && state.lost.is_none() {
+            self.has_entries.store(false, Ordering::Release);
             return;
         }
         let mut consumers = consumers.peekable();
@@ -202,6 +221,9 @@ impl FailureLog {
             if state.lost_open.0 == 0 && reach_below(lost).is_none() {
                 state.lost = None;
             }
+        }
+        if state.entries.is_empty() && state.lost.is_none() {
+            self.has_entries.store(false, Ordering::Release);
         }
     }
 }
@@ -244,6 +266,33 @@ impl Frontier {
         }
         self.dependencies[self.count] = dependency;
         self.sequences[self.count] = sequence;
+        self.count += 1;
+        Ok(())
+    }
+
+    /// Merges `dependency` into the frontier using modular 40-bit kick timestamp order on a
+    /// matching QID, for callers combining dependencies from incompatible logical sequence spaces
+    /// (for example, same-queue prefixes and cross-queue firmware input sources).
+    pub(crate) fn insert_kick_order(&mut self, dependency: KickDependency) -> Result {
+        if let Some(index) = self
+            .as_slice()
+            .iter()
+            .position(|prior| prior.qid() == dependency.qid())
+        {
+            if dependency
+                .timestamp()
+                .is_later_than(self.dependencies[index].timestamp())
+            {
+                self.dependencies[index] = dependency;
+                self.sequences[index] = 0;
+            }
+            return Ok(());
+        }
+        if self.count == KICK_BARRIERS_MAX {
+            return Err(EIO);
+        }
+        self.dependencies[self.count] = dependency;
+        self.sequences[self.count] = 0;
         self.count += 1;
         Ok(())
     }
@@ -295,10 +344,12 @@ pub(crate) trait FenceOrder {
 /// dma_fence_unwrap_merge() would keep only it anyway, after comparing every pair of them. The
 /// latest is kept by comparison, so the order producers come in does not matter, and a scheduled
 /// fence of another context is waited for instead of dropped.
+#[cfg(CONFIG_KUNIT)]
 pub(crate) struct ProducerWaits<'a, F> {
     latest_scheduled: Option<&'a F>,
 }
 
+#[cfg(CONFIG_KUNIT)]
 impl<'a, F: FenceOrder> ProducerWaits<'a, F> {
     pub(crate) const fn new() -> Self {
         Self { latest_scheduled: None }
@@ -409,6 +460,33 @@ mod tests {
         log.end(second);
         log.trim(core::iter::empty());
         assert!(!log.failed(between, Some(1)));
+    }
+
+    #[test]
+    fn empty_fast_path_transitions_cleanly_across_failures_and_trim() {
+        let log = FailureLog::new().unwrap();
+        assert_eq!(log.since(), 0);
+        assert!(!log.failed(0, Some(10)));
+        log.trim(core::iter::empty());
+        assert_eq!(log.len(), 0);
+
+        let first = log.begin(5);
+        assert!(log.failed(0, Some(10)));
+        assert_eq!(log.since(), 0);
+        log.end(first);
+        let after = log.since();
+        assert_eq!(after, 1);
+        assert!(!log.failed(after, Some(10)));
+
+        log.trim(core::iter::empty());
+        assert_eq!(log.len(), 0);
+        assert!(!log.failed(0, Some(10)));
+        // Second failure after trimming back to empty must re-arm has_entries and count.
+        let second = log.begin(2);
+        assert!(log.failed(after, Some(10)));
+        log.end(second);
+        log.trim(core::iter::empty());
+        assert_eq!(log.len(), 0);
     }
 
     #[derive(Clone)]
@@ -529,5 +607,40 @@ mod tests {
         assert_eq!(frontier.include(Some(5), 5, 1, 0), Ok(()));
         assert_eq!(frontier.include(Some(5), 6, EIO.to_errno(), 0), Ok(()));
         assert_eq!(frontier.count, 0);
+    }
+
+    #[test]
+    fn kick_order_keeps_newer_dependency_across_sequence_spaces() {
+        use crate::g17::fw::kick::KickTimestamp;
+        let dep = |qid, ts| KickDependency::new(qid, KickTimestamp::new(ts).unwrap()).unwrap();
+        let mut frontier = Frontier::new();
+        frontier.insert_kick_order(dep(13, 85)).unwrap();
+        frontier.insert_kick_order(dep(13, 71)).unwrap();
+        assert_eq!(frontier.as_slice(), &[dep(13, 85)]);
+        frontier.insert_kick_order(dep(13, 92)).unwrap();
+        assert_eq!(frontier.as_slice(), &[dep(13, 92)]);
+        // Modular 40-bit wraparound: 3 follows (1 << 40) - 2.
+        let mut wrap = Frontier::new();
+        let near_max = (1u64 << 40) - 2;
+        wrap.insert_kick_order(dep(7, near_max)).unwrap();
+        wrap.insert_kick_order(dep(7, 3)).unwrap();
+        assert_eq!(wrap.as_slice(), &[dep(7, 3)]);
+        wrap.insert_kick_order(dep(7, near_max)).unwrap();
+        assert_eq!(wrap.as_slice(), &[dep(7, 3)]);
+    }
+
+    #[test]
+    fn kick_order_supersedes_sequenced_entry_on_same_qid() {
+        use crate::g17::fw::kick::KickTimestamp;
+        let dep = |qid, ts| KickDependency::new(qid, KickTimestamp::new(ts).unwrap()).unwrap();
+        // Mirrors compute_direct(): a firmware render input source is inserted with a non-zero
+        // publication sequence, then a newer same-queue render prefix on the same render QID is
+        // merged by kick timestamp order.
+        let mut frontier = Frontier::new();
+        frontier.insert(500, dep(13, 85)).unwrap();
+        frontier.insert_kick_order(dep(13, 71)).unwrap();
+        assert_eq!(frontier.as_slice(), &[dep(13, 85)]);
+        frontier.insert_kick_order(dep(13, 92)).unwrap();
+        assert_eq!(frontier.as_slice(), &[dep(13, 92)]);
     }
 }

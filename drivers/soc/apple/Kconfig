@@ -181,8 +181,12 @@ config APPLE_SOC_SLEEP
 	  /chosen/aurora,s2r-mailbox.
 
 	  Only SoCs whose sleep has been measured and tested are supported,
-	  each by its match data: today T8140, T8132, T6050 and T8103. On every other
+	  each by its match data: today T8140, T8132, T6030, T6050 and T8103. On every other
 	  SoC the driver doesn't bind, and s2idle stays the only system sleep.
+
+	  T8112 (M2) and T6020 (M2 Pro) have untested profiles: deep sleep is
+	  offered there only with apple_sleep.deep=1, and a sleep is a dry run
+	  that refuses before the commit unless apple_sleep.untested_commit=1.
 
 	  T6041 (M4 Max) has a driver of its own, t6041-sleep, which binds
 	  to an "apple,t6041-sleep" node and uses this driver's coprocessor
@@ -337,6 +341,18 @@ config APPLE_AOP
 
 	  Say 'y' here if you have an Apple laptop.
 
+config APPLE_AOP_VOICETRIGGER
+	tristate "Apple AOP voice trigger"
+	depends on APPLE_AOP
+	depends on PM_SLEEP
+	help
+	  The wake-word detector that runs on the "Always-on" Processor. It
+	  listens with a detection model userspace gives it and reports each
+	  detection through /dev/aop-voicetrigger; no audio reaches the host.
+	  The AOP keeps listening through suspend-to-idle.
+
+	  Say 'm' here if you want a wake word on an Apple laptop.
+
 config APPLE_SEP_FV_INTERFACE
 	bool
 
@@ -345,6 +361,25 @@ config APPLE_SEP_HDCP_INTERFACE
 	help
 	  The kernel interface through which the display driver runs HDCP 2.2
 	  authentication on the SEP. Selected by the SEP driver.
+
+config APPLE_TOUCHID_BUSY
+	bool
+	help
+	  Whether the Touch ID sensor is reading, shared by the SEP driver and
+	  the SMC input driver so that a power key press during a Touch ID
+	  match (the sensor is the power key on MacBooks) does not lock,
+	  suspend or power off the system. Selected by the SEP driver.
+
+config APPLE_TOUCHID_BUSY_KUNIT_TEST
+	bool "KUnit tests for the Touch ID busy window" if !KUNIT_ALL_TESTS
+	depends on APPLE_TOUCHID_BUSY && KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  Build tests for the window in which a power key press is ignored:
+	  received while a Touch ID capture runs or within a second after it
+	  ends, never received before it started. They check the arithmetic only,
+	  touch no global state and need no Apple hardware, so they are safe
+	  to run at any time.
 
 config APPLE_SEP
 	tristate "Apple SEP (Secure Enclave Processor)"
@@ -367,6 +402,7 @@ config APPLE_SEP
 	select CRYPTO_ECDH
 	select APPLE_SEP_FV_INTERFACE
 	select APPLE_SEP_HDCP_INTERFACE
+	select APPLE_TOUCHID_BUSY
 	select RUST_FW_LOADER_ABSTRACTIONS
 	help
 	  Driver for the Apple SEP (Secure Enclave Processor) on Apple silicon.
@@ -490,6 +526,19 @@ config APPLE_CLPC
 	  platform profiles (with or without a PMC parent).
 
 	  Say 'y' or 'm' here if you have an Apple SoC.
+
+config APPLE_AURA_HIBERNATE
+	def_bool y
+	depends on ARCH_APPLE && HIBERNATION && OF_EARLY_FLATTREE
+	help
+	  Under aura, the boot loader and the firmware keep memory alive
+	  below Linux's allocations, and on Apple M4 Pro boots the boot
+	  firmware places it at a different address every time. With
+	  aura's fixed layout (/chosen/aura,hibernate-layout) this keeps
+	  every reserved range out of the hibernation image; without it,
+	  hibernation and resume are refused instead of overwriting the
+	  running boot loader. The refusal is part of the hibernation
+	  support of these machines, so the option cannot be turned off.
 
 config APPLE_DISPLAY_GATE
 	bool "Apple internal display enable gate"
@@ -631,6 +680,27 @@ config APPLE_AURORA_BOOT_SECURITY_LOCKDOWN
 	  interfaces are then refused. A boot in audit or off mode is not
 	  locked down by this option; lockdown= on the command line still
 	  applies.
+
+config APPLE_AURORA_BOOT_SECURITY_KUNIT_TEST
+	tristate "KUnit tests for the Aurora boot security record" if !KUNIT_ALL_TESTS
+	depends on APPLE_AURORA_BOOT_SECURITY=y && KUNIT && OF_DYNAMIC
+	default KUNIT_ALL_TESTS
+	help
+	  Build boot records in the live device tree and check what the
+	  driver decides from them: which Stage 1 measurement makes the
+	  chain enforced, when a claimed "verified" state is demoted, which
+	  records are ignored, and what every file in
+	  /sys/firmware/aurora/boot_security/ shows for absent, empty,
+	  unterminated, short, long and oversized properties. The built-in
+	  init suite adds and removes a test /chosen/aurora,boot-security
+	  and skips when APPLE_AURORA_BOOT_SECURITY_LOCKDOWN is set. Both
+	  suites skip while the boot-security state is in use. The IMA
+	  submission case skips when IMA is enabled. No hardware is touched.
+
+	  The suites need the driver built in: a modular driver without a
+	  boot record does not load, and with one its state is in use.
+
+	  If unsure, say N.
 
 endmenu
 

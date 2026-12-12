@@ -35,13 +35,6 @@
 	apple,sleep-wake-type;
 	/* VDD_CIO: bit 8 set, bit 0 keeps port 0's CIO rail powered across sleep. */
 	apple,sleep-pmvc = <0x101>;
-
-	smc_gpio_low: gpio-low {
-		compatible = "apple,smc-low-gpio";
-		gpio-controller;
-		#gpio-cells = <2>;
-		apple,output-templates = <0xe 0x00800000>;
-	};
 };
 
 /* The 16-inch chassis has High Power mode */
@@ -56,21 +49,6 @@
 &aon_ptd {
 	apple,battery-record = <0x49467462 1 0x12 4>;
 	status = "okay";
-};
-
-&aop_spmi0 {
-	status = "okay";
-
-	stockholm: nfc@9 {
-		compatible = "apple,stockholm-nci";
-		reg = <9 SPMI_USID>;
-		interrupt-parent = <&aop_spmi0>;
-		interrupts = <229 IRQ_TYPE_EDGE_RISING>,
-			     <230 IRQ_TYPE_EDGE_RISING>,
-			     <227 IRQ_TYPE_EDGE_RISING>;
-		interrupt-names = "host-wake", "data-ready", "error";
-		enable-gpios = <&smc_gpio_low 0xe GPIO_ACTIVE_HIGH>;
-	};
 };
 
 &panel {
@@ -208,3 +186,14 @@
 &ps_uart0 {
 	status = "okay";
 };
+
+&t6040_sleep {
+	status = "okay";
+};
+
+&dcp {
+	apple,sleep-host-stop;
+	apple,display-power = <&dcp_power>;
+};
+
+#include "macbook-pro-16-lcd-camera-cutout.dtsi"

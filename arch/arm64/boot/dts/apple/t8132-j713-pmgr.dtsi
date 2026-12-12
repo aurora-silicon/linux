@@ -22,7 +22,7 @@
 };
 
 &ps_dwi {
-	status = "disabled";
+	status = "okay";
 };
 
 &ps_gpio {
@@ -189,7 +189,7 @@
 };
 
 &ps_aes {
-	status = "disabled";
+	status = "okay";
 };
 
 &ps_spi0 {

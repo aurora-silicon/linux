@@ -407,18 +407,20 @@ struct tipd_data {
 	int (*connect)(struct tps6598x *tps, u32 status);
 	int (*prepare)(struct tps6598x *tps);
 	void (*complete)(struct tps6598x *tps);
+	/* Stop what sends the controller commands; tipd_shutdown() */
+	void (*shutdown)(struct tps6598x *tps);
 };
 
 struct tps6598x {
-	/* Native H17 routes retain ENOSPC admission and their own HPD path. */
-	u8 h17_display:1;
+	/*
+	 * apple,no-hpd-synthesis: the display side gets only the HPD changes the
+	 * controller reports (the T8140 and T8142 ports).
+	 */
+	u8 no_hpd_synthesis:1;
 	/* On the list tipd_port_replug() looks a port up on, by its role switch; its replug. */
 	struct list_head port_node;
 	struct work_struct replug_work;
 	u8 replug_seconds;
-	/* The unlock key of a replug queued for a kept attach (cd321x_replug_kept_attach()). */
-	u8 kept_attach_key[4];
-	bool kept_attach_replug;
 	struct device *dev;
 	struct regmap *regmap;
 	struct mutex lock; /* device lock */
@@ -552,6 +554,7 @@ struct cd321x {
 	unsigned int rearm_resets;
 	bool dp_sink_reported;
 	bool dp_irq_hpd;
+	bool ssps_s3_sent;
 	/* A plug was in when the sleep began, and a wake's first port state is still to be applied */
 	bool sleep_plug;
 	bool wake_apply;
@@ -639,6 +642,13 @@ int tipd_usbw_locked(struct tps6598x *tps, u8 mode);
 #define TIPD_USBW_HIGH_SPEED	0x09
 #define TIPD_USBW_HAND_BACK	0x80
 #define TIPD_USBW_OFF		0x00
+/*
+ * The longest limit this driver gives a command (LDCM; SSPS S0 outside the sleep's rules). A
+ * command still running after that does not end on its own.
+ */
+#define TPS_CMD_MAX_MS			5000
+int tipd_cmd_wait_idle(struct tps6598x *tps, unsigned int timeout_ms, u32 *busy);
+int tipd_cmd_write_busy(struct tps6598x *tps, const char *cmd);
 
 /* Internal to tps6598x-core */
 int tps6598x_block_read(struct tps6598x *tps, u8 reg, void *val, size_t len);
@@ -657,6 +667,7 @@ int cd321x_sleep_events(struct tps6598x *tps, struct cd321x_sleep_state *st);
 int cd321x_wake_events(struct tps6598x *tps, u8 event[CD321X_WAKE_EVENT_LEN], u32 *status,
 		       u32 *data_status);
 void cd321x_revalidate(struct tps6598x *tps);
+int cd321x_cold_reset(struct tps6598x *tps);
 void tipd_usb_wake(struct tps6598x *tps, bool asleep);
 int tps6598x_exec_cmd_tmo(struct tps6598x *tps, const char *cmd,
 			  size_t in_len, const u8 *in_data,
@@ -686,6 +697,10 @@ static inline void tipd_debugfs_exit(void) { }
 
 #if IS_ENABLED(CONFIG_KUNIT)
 struct device_node;
+int tipd_board_lock_key(const char *compatible, u8 key[4]);
+int tps6598x_pr_swap(struct tps6598x *tps, enum typec_role role,
+		     u32 cmd_timeout_ms, u32 settle_timeout_us, u32 poll_us);
+int tps6598x_pr_set(struct typec_port *port, enum typec_role role);
 int sn201202x_select_irq_get(struct device_node *np, bool *select_polled);
 void cd321x_mux_failed(struct cd321x *cd321x, const char *what, int ret, bool held);
 void cd321x_mux_gave_up(struct cd321x *cd321x, unsigned int retries, unsigned int held_ms);
@@ -696,6 +711,7 @@ int cd321x_reboot_close(struct cd321x *cd321x);
 int cd321x_reboot_notify(struct notifier_block *nb, unsigned long action,
 			 void *data);
 int cd321x_session_pm(struct notifier_block *nb, unsigned long event, void *unused);
+void tipd_shutdown_usb4(struct tps6598x *tps);
 struct typec_thunderbolt_switch *
 cd321x_tbt_switch_get(struct device *dev, struct fwnode_handle *fwnode,
 		      bool *late);
