@@ -8276,6 +8276,7 @@ F:	drivers/accel/ane/
 F:	include/uapi/drm/ane_accel.h
 F:	tools/accel/ane-bench.py
 F:	tools/testing/selftests/drivers/ane/
+K:	\b(?:ane-run|test_ane_run)\.py\b
 
 DRM ACCEL DRIVERS FOR INTEL VPU
 M:	Karol Wachowski <karol.wachowski@linux.intel.com>
