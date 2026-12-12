@@ -604,9 +604,18 @@ static void avd_pm_perf_large_frame_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, avd->pm.perf_held);
 	KUNIT_EXPECT_EQ(test, fixture->perf_gets, 1U);
 
-	/* Idle releases asynchronously so inter-frame gaps reuse autosuspend. */
+	/* Idle within the hold window retains the floor and arms delayed release. */
 	avd_pm_perf_idle(avd);
+	KUNIT_EXPECT_TRUE(test, avd->pm.perf_held);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&avd->pm.perf_release_work));
+	KUNIT_EXPECT_EQ(test, fixture->perf_puts, 0U);
+
+	/* Once the deadline elapses without new frames, delayed release drops it. */
+	avd_pm_test_now_ns += AVD_PERF_HOLD_MS * NSEC_PER_MSEC;
+	flush_delayed_work(&avd->pm.perf_release_work);
 	KUNIT_EXPECT_FALSE(test, avd->pm.perf_held);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&avd->pm.perf_release_work));
+	KUNIT_EXPECT_EQ(test, avd->pm.perf_hold_until_ns, 0ULL);
 	KUNIT_EXPECT_EQ(test, fixture->perf_puts, 1U);
 	KUNIT_EXPECT_EQ(test, fixture->perf_sync_puts, 0U);
 
@@ -702,7 +711,64 @@ static void avd_pm_perf_concurrency_and_backlog_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, avd->pm.perf_held);
 	KUNIT_EXPECT_EQ(test, fixture->perf_gets, 3U);
 	avd_pm_perf_idle(avd);
+	KUNIT_EXPECT_TRUE(test, avd->pm.perf_held);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&avd->pm.perf_release_work));
+	/* New frame cancels pending delayed release and keeps the floor held. */
+	avd_pm_test_now_ns += 10ULL * NSEC_PER_MSEC;
+	avd_pm_perf_frame_start(avd, &stream_a, 1920, 1088,
+				AVD_PERF_INFLIGHT_HIGH, 1);
+	KUNIT_EXPECT_TRUE(test, avd->pm.perf_held);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&avd->pm.perf_release_work));
+	avd_pm_perf_idle(avd);
+	KUNIT_EXPECT_TRUE(test, avd->pm.perf_held);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&avd->pm.perf_release_work));
+	avd_pm_test_now_ns += AVD_PERF_HOLD_MS * NSEC_PER_MSEC;
+	flush_delayed_work(&avd->pm.perf_release_work);
 	KUNIT_EXPECT_FALSE(test, avd->pm.perf_held);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&avd->pm.perf_release_work));
+	KUNIT_EXPECT_EQ(test, fixture->perf_puts, 3U);
+	KUNIT_EXPECT_EQ(test, fixture->perf_sync_puts, 2U);
+}
+
+static void avd_pm_perf_idle_hold_release_test(struct kunit *test)
+{
+	struct avd_pm_test *fixture = test->priv;
+	struct avd_dev *avd = &fixture->avd;
+	int stream_a = 0;
+
+	avd_pm_test_enable_perf(avd);
+
+	/*
+	 * Model decoder power/control=on: one 5K frame retires after 5 ms and
+	 * nothing else is submitted, so neither a new frame nor perf_suspend()
+	 * ever runs. The delayed release must drop the perf reference once the
+	 * hold window expires.
+	 */
+	avd_pm_perf_frame_start(avd, &stream_a, 5120, 2880, 1, 1);
+	KUNIT_EXPECT_TRUE(test, avd->pm.perf_held);
+	KUNIT_EXPECT_EQ(test, fixture->perf_gets, 1U);
+
+	avd_pm_test_now_ns += 5ULL * NSEC_PER_MSEC;
+	avd_pm_perf_idle(avd);
+	KUNIT_EXPECT_TRUE(test, avd->pm.perf_held);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&avd->pm.perf_release_work));
+	KUNIT_EXPECT_EQ(test, fixture->perf_puts, 0U);
+
+	/* Early wakeup inside the hold window re-arms without releasing. */
+	avd_pm_test_now_ns += 100ULL * NSEC_PER_MSEC;
+	flush_delayed_work(&avd->pm.perf_release_work);
+	KUNIT_EXPECT_TRUE(test, avd->pm.perf_held);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&avd->pm.perf_release_work));
+	KUNIT_EXPECT_EQ(test, fixture->perf_puts, 0U);
+
+	/* Expiry releases the perf reference with no second idle or suspend. */
+	avd_pm_test_now_ns += AVD_PERF_HOLD_MS * NSEC_PER_MSEC;
+	flush_delayed_work(&avd->pm.perf_release_work);
+	KUNIT_EXPECT_FALSE(test, avd->pm.perf_held);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&avd->pm.perf_release_work));
+	KUNIT_EXPECT_EQ(test, avd->pm.perf_hold_until_ns, 0ULL);
+	KUNIT_EXPECT_EQ(test, fixture->perf_puts, 1U);
+	KUNIT_EXPECT_EQ(test, fixture->perf_sync_puts, 0U);
 }
 
 static void avd_pm_perf_clock_and_gap_reset_test(struct kunit *test)
@@ -826,6 +892,7 @@ static void avd_pm_test_exit(struct kunit *test)
 {
 	struct avd_pm_test *fixture = test->priv;
 
+	cancel_delayed_work_sync(&fixture->avd.pm.perf_release_work);
 	if (fixture->queue_initialized)
 		cancel_delayed_work_sync(&fixture->avd.queue_work);
 }
@@ -850,6 +917,7 @@ static struct kunit_case avd_pm_test_cases[] = {
 	KUNIT_CASE(avd_pm_perf_large_frame_test),
 	KUNIT_CASE(avd_pm_perf_rate_hysteresis_test),
 	KUNIT_CASE(avd_pm_perf_concurrency_and_backlog_test),
+	KUNIT_CASE(avd_pm_perf_idle_hold_release_test),
 	KUNIT_CASE(avd_pm_perf_clock_and_gap_reset_test),
 	KUNIT_CASE(avd_pm_perf_failed_park_and_recover_test),
 	KUNIT_CASE(avd_pm_perf_error_handling_test),
