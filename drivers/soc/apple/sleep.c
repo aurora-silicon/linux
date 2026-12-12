@@ -8280,10 +8280,12 @@ static bool apple_sleep_ave_boot_cycled;
 static bool apple_sleep_ave_boot_cycle_needed(const struct apple_sleep *s)
 {
 	unsigned int i;
+	u32 val;
 
 	if (!s->soc->has_ave || !s->cluster || !s->ps)
 		return false;
-	if (!(readl(s->cluster + CLUSTER_AVE) & CLUSTER_ON))
+	val = readl(s->cluster + CLUSTER_AVE);
+	if (!(val & CLUSTER_ON) || (val & CLUSTER_PENDING))
 		return false;
 	for (i = 0; i < s->soc->nave_domains; i++) {
 		if (readl(s->ps + s->soc->ave_domains[i]) & (PS_BUSY | PS_ACTUAL))
@@ -8325,10 +8327,16 @@ static int apple_sleep_ave_pd_init(struct apple_sleep *s)
 	/*
 	 * Cycle once before linking subdomains (which may defer until PMGR and
 	 * PMC register theirs), so an encoder DART probing before deferred
-	 * linking completes sees a cleanly powered complex.
+	 * linking completes sees a cleanly powered complex. Only mark done once
+	 * a cycle actually completes; propagate any timeout through child ref
+	 * cleanup so a failed raise never publishes an active genpd provider.
 	 */
-	if (!apple_sleep_ave_boot_cycled && !apple_sleep_ave_boot_cycle(s))
+	if (!apple_sleep_ave_boot_cycled && apple_sleep_ave_boot_cycle_needed(s)) {
+		ret = apple_sleep_ave_boot_cycle(s);
+		if (ret)
+			goto err_children;
 		apple_sleep_ave_boot_cycled = true;
+	}
 
 	s->ave_pd.name = "ave_complex";
 	s->ave_pd.power_on = apple_sleep_ave_pd_on;
@@ -8341,13 +8349,8 @@ static int apple_sleep_ave_pd_init(struct apple_sleep *s)
 		if (ret)
 			pm_genpd_remove(&s->ave_pd);
 	}
-	if (ret) {
-		for (i = 0; i < s->ave_nchildren; i++)
-			of_node_put(s->ave_children[i]);
-		s->ave_nchildren = 0;
-		s->ave_linked = 0;
-		return ret;
-	}
+	if (ret)
+		goto err_children;
 	s->ave_pd_owned = true;
 	ret = devm_add_action_or_reset(s->dev, apple_sleep_ave_pd_remove, s);
 	if (ret)
@@ -8362,6 +8365,13 @@ static int apple_sleep_ave_pd_init(struct apple_sleep *s)
 	}
 
 	return 0;
+
+err_children:
+	for (i = 0; i < s->ave_nchildren; i++)
+		of_node_put(s->ave_children[i]);
+	s->ave_nchildren = 0;
+	s->ave_linked = 0;
+	return ret;
 }
 
 static int apple_sleep_smc_scope_begin(void)

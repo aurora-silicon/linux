@@ -1454,6 +1454,15 @@ static void apple_sleep_test_ave_boot_cycle(struct kunit *test)
 	fake_ps[t8140_sleep_soc.ave_domains[0] / sizeof(u32)] = 0x0f002300;
 	fake_ps[t8140_sleep_soc.ave_domains[1] / sizeof(u32)] = 0x0f002300;
 	KUNIT_EXPECT_TRUE(test, apple_sleep_ave_boot_cycle_needed(s));
+	/* Static fake register never clears to 0 -> lower times out and propagates error. */
+	KUNIT_EXPECT_EQ(test, apple_sleep_ave_boot_cycle(s), -ETIMEDOUT);
+
+	/* Cluster transition already pending -> do not issue a conflicting lower. */
+	fake_cluster[CLUSTER_AVE / sizeof(u32)] = CLUSTER_ON | CLUSTER_PENDING;
+	KUNIT_EXPECT_FALSE(test, apple_sleep_ave_boot_cycle_needed(s));
+	KUNIT_EXPECT_EQ(test, apple_sleep_ave_boot_cycle(s), 0);
+	KUNIT_EXPECT_EQ(test, fake_cluster[CLUSTER_AVE / sizeof(u32)],
+			(u32)(CLUSTER_ON | CLUSTER_PENDING));
 
 	/* Already off -> no cycle, and boot_cycle leaves the register untouched. */
 	fake_cluster[CLUSTER_AVE / sizeof(u32)] = 0;
