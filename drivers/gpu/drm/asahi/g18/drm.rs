@@ -144,8 +144,12 @@ pub(crate) trait G18DrmRuntime: G18RenderJobSink {
     /// checked `kernel_range` against the M5/Mesa compact contract.
     fn new_user_vm(&self, id: u64, kernel_range: Range<u64>) -> Result<mmu::Vm>;
     /// Compute (K1). Only called when the adapter admits compute.
-    fn submit_compute(&self, _vm: &mmu::Vm, _command: &g17_uapi::TranslatedComputeCommand)
-        -> Result<G18RenderRetirement> {
+    fn submit_compute(
+        &self,
+        _vm: &mmu::Vm,
+        _command: &g17_uapi::TranslatedComputeCommand,
+        _timeout_ms: u32,
+    ) -> Result<G18RenderRetirement> {
         Err(ENOTSUPP)
     }
     /// Qualified statistics reader for `agx_stats` and DRM fdinfo.
@@ -181,6 +185,26 @@ pub(crate) const fn compute_resources_feature(admit_compute: bool) -> u64 {
     } else {
         0
     }
+}
+
+/// Feature bit for per-queue compute watchdog allowance
+/// (`drm_asahi_queue_create::compute_timeout_ms`). Advertised when the G18
+/// DRM adapter admits compute commands, and omitted when compute is disabled.
+pub(crate) const fn compute_timeout_feature(admit_compute: bool) -> u64 {
+    if admit_compute {
+        crate::file::DRM_ASAHI_FEATURE_COMPUTE_TIMEOUT
+    } else {
+        0
+    }
+}
+
+/// Effective host compute watchdog allowance for a G18 queue asking for
+/// `requested_ms`, capped by `maximum_ms` (`compute_timeout_max_ms`) and
+/// never below the G18 default (`JOB_WATCHDOG_MS`, 10 s).
+pub(crate) const fn compute_timeout_allowance_ms(requested_ms: u32, maximum_ms: u32) -> u32 {
+    let floor = crate::g18::boot::JOB_WATCHDOG_MS;
+    let clamped = if requested_ms < maximum_ms { requested_ms } else { maximum_ms };
+    if clamped > floor { clamped } else { floor }
 }
 
 /// Feature bit for compute commands carrying `DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS`.
@@ -318,6 +342,7 @@ impl gpu::Gpu for G18DrmGpu {
             params.features |= uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH as u64;
         }
         params.features |= compute_resources_feature(self.config.admit_compute);
+        params.features |= compute_timeout_feature(self.config.admit_compute);
         params.features |= compute_no_query_access_feature(self.config.admit_compute);
         params.features |= sample_locations_feature(self.config.admit_msaa4);
         params.features |= layered_msaa_48b_feature(self.config.admit_msaa4);
@@ -385,8 +410,8 @@ impl gpu::Gpu for G18DrmGpu {
             config: self.config, vm, window, usage,
             fences: FenceContexts::new(1, QUEUE_NAME, QUEUE_CLASS_KEY)?,
             jobs: self.jobs.clone(), failed: Arc::new(AtomicI32::new(0), GFP_KERNEL)?,
-            asynchronous: false, recent: [0; QUEUE_DEPTH], next: 0, last: 0,
-            submitted: [0, 0],
+            asynchronous: false, compute_timeout_ms: crate::g18::boot::JOB_WATCHDOG_MS,
+            recent: [0; QUEUE_DEPTH], next: 0, last: 0, submitted: [0, 0],
         };
         Ok(KBox::new(queue, GFP_KERNEL)?)
     }
@@ -604,6 +629,8 @@ struct G18Job {
     queue_failed: Arc<AtomicI32>,
     /// The submit ioctl that accepted the job, for its failure report.
     submission: u64,
+    /// Host watchdog allowance (ms) for compute commands in this job.
+    compute_timeout_ms: u32,
     pid: i32,
     comm: [u8; 16],
 }
@@ -682,7 +709,7 @@ impl G18Job {
                     }
                 }
                 Admitted::Compute(command, slots) => {
-                    let retired = self.runtime.submit_compute(vm, &command)?;
+                    let retired = self.runtime.submit_compute(vm, &command, self.compute_timeout_ms)?;
                     let t1 = counter_ticks().max(t0);
                     if let Some([start, _, _, end]) = retired.stage_ticks {
                         let hz = COMMAND_TIMESTAMP_HZ as u32;
@@ -945,6 +972,8 @@ struct G18Queue {
     failed: Arc<AtomicI32>,
     /// Created with DRM_ASAHI_QUEUE_CREATE_ASYNC_SUBMIT.
     asynchronous: bool,
+    /// Host watchdog allowance (ms) for compute commands on this queue.
+    compute_timeout_ms: u32,
     /// Sequence numbers of this queue's last [`QUEUE_DEPTH`] jobs, oldest at
     /// `next`, and of its last job.
     recent: [u64; QUEUE_DEPTH],
@@ -956,6 +985,18 @@ struct G18Queue {
 }
 
 impl queue::Queue for G18Queue {
+    fn set_compute_timeout(&mut self, requested_ms: u32) -> Result<u32> {
+        if !self.config.admit_compute {
+            return Err(EINVAL);
+        }
+        if self.last != 0 {
+            return Err(EBUSY);
+        }
+        let maximum = crate::module_parameters::compute_timeout_max_ms.value();
+        self.compute_timeout_ms = compute_timeout_allowance_ms(requested_ms, maximum);
+        Ok(self.compute_timeout_ms)
+    }
+
     /// Userspace that reads GPU results right after a submit returns (Mesa's
     /// G18G indirect dispatch sizes, before its fix) opts out by not setting
     /// the flag; its submissions keep returning once they have retired.
@@ -1025,7 +1066,8 @@ impl queue::Queue for G18Queue {
             mapping: Some(mapping), usage: self.usage.clone(), commands,
             result: result.clone(), inputs,
             fence, queue_failed: self.failed.clone(),
-            submission: submission_id, pid: task.pid(), comm,
+            submission: submission_id, compute_timeout_ms: self.compute_timeout_ms,
+            pid: task.pid(), comm,
         });
         let seq = match self.jobs.push(room, publication, job) {
             Ok(seq) => seq,
@@ -1351,6 +1393,19 @@ mod tests {
         let top = J873_GPU_PERF_STATES[J873_GPU_NUM_PERF_STATES as usize].0 * 1000;
         assert_eq!(j873_max_frequency_khz(), 1_735_000);
         assert_eq!(j873_max_frequency_khz(), top);
+    }
+
+    #[test]
+    fn compute_timeout_feature_and_clamping() {
+        use super::{compute_timeout_allowance_ms, compute_timeout_feature};
+        use crate::g18::boot::JOB_WATCHDOG_MS;
+        assert_eq!(compute_timeout_feature(true), crate::file::DRM_ASAHI_FEATURE_COMPUTE_TIMEOUT);
+        assert_eq!(compute_timeout_feature(false), 0);
+        assert_eq!(compute_timeout_allowance_ms(1_000, 30_000), JOB_WATCHDOG_MS);
+        assert_eq!(compute_timeout_allowance_ms(JOB_WATCHDOG_MS, 30_000), JOB_WATCHDOG_MS);
+        assert_eq!(compute_timeout_allowance_ms(20_000, 30_000), 20_000);
+        assert_eq!(compute_timeout_allowance_ms(60_000, 30_000), 30_000);
+        assert_eq!(compute_timeout_allowance_ms(20_000, 5_000), JOB_WATCHDOG_MS);
     }
 
     #[test]

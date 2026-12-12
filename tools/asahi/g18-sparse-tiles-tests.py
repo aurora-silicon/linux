@@ -114,6 +114,9 @@ const G18_UAPI_HAL_GENERATION: u32 = 300;
 fn compute_resources_feature(admit: bool) -> u64 {
     if admit { uapi::DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES } else { 0 }
 }
+fn compute_timeout_feature(admit: bool) -> u64 {
+    if admit { 1u64 << 36 } else { 0 }
+}
 fn compute_no_query_access_feature(admit: bool) -> u64 {
     if admit { uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS as u64 } else { 0 }
 }
