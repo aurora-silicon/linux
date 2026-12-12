@@ -16,8 +16,8 @@ struct nvkm_bios;
 #define NVBIOS_VIN_TYPE_V10		0x01
 #define NVBIOS_VIN_TYPE_V20		0x02
 
-#define NVBIOS_VIN_CAL_TYPE_V10		0x01
-#define NVBIOS_VIN_CAL_TYPE_V20		0x02
+#define NVBIOS_VIN_CAL_TYPE_V10		0x00
+#define NVBIOS_VIN_CAL_TYPE_V20		0x01
 
 #define NVBIOS_VIN_ID_UNDEFINED		0xff
 
