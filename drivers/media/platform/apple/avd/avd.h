@@ -499,6 +499,7 @@ int avd_vp9_next_tile(const u8 *data, u32 payload, bool last, u32 *offset,
 		      u32 *size);
 bool avd_vp9_frame_fits(const struct v4l2_ctrl_vp9_frame *frame, u32 width,
 			u32 height);
+u32 avd_vp9_seg_map_size(u32 width, u32 height);
 int avd_vp9_kunit_update_inter_probs(u8 tx16[2][2], bool *dangling_ptrs);
 int avd_vp9_kunit_error_done_preserves_last(bool *last_preserved,
 					    bool *seg_reset_preserved,

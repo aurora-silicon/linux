@@ -173,9 +173,15 @@ struct iomfb_m4_ext_mode {
  * sent with its swap's D590. At depth 2 a frame's flip event can be sent
  * before the firmware confirms that the frame replaced the previous one, so a
  * compositor may draw into a buffer that is still on screen.
+ *
+ * Depth 1 by default: a direct swap takes well under a millisecond once its
+ * DCP is qualified (dcp_m4_runtime_live()), so a frame a compositor commits
+ * for the next refresh makes it, and every flip event is the frame's own. At
+ * depth 2 nearly every flip event then comes with the previous frame's D590,
+ * a refresh before its own frame is shown.
  */
 #define DCP_M4_EXT_INFLIGHT	2
-static unsigned int t8132_ext_swap_depth = DCP_M4_EXT_INFLIGHT;
+static unsigned int t8132_ext_swap_depth = 1;
 
 static int t8132_ext_swap_depth_set(const char *val, const struct kernel_param *kp)
 {
@@ -189,7 +195,7 @@ static const struct kernel_param_ops t8132_ext_swap_depth_ops = {
 
 module_param_cb(t8132_ext_swap_depth, &t8132_ext_swap_depth_ops, &t8132_ext_swap_depth, 0644);
 MODULE_PARM_DESC(t8132_ext_swap_depth,
-		 "J713 external direct swaps in flight at most, 2 (default) or 1, from the next frame. At 2 a flip event can come before the firmware confirms the frame replaced the previous one, so a compositor may draw into a buffer still on screen; at 1 every flip event comes with its swap's completion");
+		 "J713 external direct swaps in flight at most, 1 (default) or 2, from the next frame. At 1 every flip event comes with its swap's completion; at 2 a flip event can come before the firmware confirms the frame replaced the previous one, so a compositor may draw into a buffer still on screen");
 
 struct iomfb_m4 {
 	struct apple_dcp *owner;
@@ -1073,7 +1079,7 @@ struct dcp_m4_runtime {
 	u32 background_id;
 	bool power_started, power_done;
 	bool scanout_started, scanout_done;
-	bool qualified; /* KMS startup qualification passed; see dcp_m4_runtime_live() */
+	bool qualified; /* full checks passed; see dcp_m4_runtime_live() */
 	void *scanout_cpu;
 	struct dcp_m4_frame scanout_frame;
 	/*
@@ -1277,12 +1283,26 @@ static int dcp_m4_runtime_health(struct dcp_m4_runtime *r)
  * that, per-message, per-swap and per-frame checks are only the failure latch;
  * RTKit crashes and protocol errors still latch it asynchronously. The full
  * checks remain available on demand through scanout_probe/pmp_vote reads.
+ *
+ * An external DCP has no KMS activation: it is qualified by the first full
+ * check that passes once its startup is complete, while it runs (neither
+ * stopped nor gated), and again after each stop (iomfb_m4_ext_stop() takes the
+ * qualification away with its DARTs). Otherwise every word sent to it would
+ * walk its firmware DART, a few milliseconds each, three or four times a frame.
  */
 static int dcp_m4_runtime_live(struct dcp_m4_runtime *r)
 {
+	struct iomfb_m4 *dcp = r->dcp;
+	int ret;
+
 	if (READ_ONCE(r->qualified))
-		return READ_ONCE(r->dcp->error);
-	return dcp_m4_runtime_health(r);
+		return READ_ONCE(dcp->error);
+	ret = dcp_m4_runtime_health(r);
+	/* Pairs with the release store of r->done in startup. */
+	if (!ret && dcp->external && smp_load_acquire(&r->done) &&
+	    !READ_ONCE(dcp->gated) && !READ_ONCE(dcp->ext_stopped))
+		WRITE_ONCE(r->qualified, true);
+	return ret;
 }
 
 static int dcp_m4_runtime_send(struct dcp_m4_runtime *r, u64 word)
@@ -2930,14 +2950,14 @@ int iomfb_m4_init(struct apple_dcp *owner)
 	unsigned int i;
 	int ret;
 	/* An external DCP the boot loader handed over: same firmware, no panel. */
-	bool external = of_device_is_compatible(dev->of_node, "apple,t8132-dcpext");
+	bool external = owner->hw.external_processor;
 
 	if (external && !apple_t8132_dcpext_m4_ready(dev->of_node))
 		return dev_err_probe(dev, -ENODEV, "external DCP not handed over\n");
 	if (!external && !apple_t8132_dcp_m4_ready(dev->of_node))
 		return dev_err_probe(dev, -ENODEV, "internal DCP not handed over\n");
 	abi = iomfb_m4_firmware_abi(dev->of_node);
-	if (!abi || (!external && !of_device_is_compatible(dev->of_node, "apple,t8132-dcp")))
+	if (!abi)
 		return dev_err_probe(dev, -ENODEV, "unqualified firmware 26.6.2 handoff\n");
 	if (!external) {
 		panel = dcp_m4_panel_from_dt(dev->of_node);
@@ -6689,7 +6709,8 @@ static int iomfb_m4_ext_stop(struct iomfb_m4 *dcp, bool runtime)
 		return -EALREADY;
 	if (!r || r->ext_qn || dcp->transaction.calls || !READ_ONCE(dcp->ext_dart_down))
 		return -EBUSY;
-	ret = dcp_m4_runtime_live(r);
+	/* The full checks, qualified or not: its DARTs are about to go off. */
+	ret = dcp_m4_runtime_health(r);
 	if (ret)
 		return ret;
 	/* Bound at probe: a device link cannot be added from a PM callback. */
@@ -6729,7 +6750,7 @@ static int iomfb_m4_ext_stop(struct iomfb_m4 *dcp, bool runtime)
 		    !READ_ONCE(dcp->ext_dart_down))
 			ret = -EBUSY;
 		else
-			ret = dcp_m4_runtime_live(r);
+			ret = dcp_m4_runtime_health(r);
 	}
 	if (!ret) {
 		step = "AFK drain";
@@ -6783,6 +6804,8 @@ static int iomfb_m4_ext_stop(struct iomfb_m4 *dcp, bool runtime)
 	/* From here on nothing may use the DCP's or its DARTs' registers. */
 	WRITE_ONCE(dcp->gated, true);
 	dcp->ext_stopped = true;
+	/* Stopped or unwound, it runs again only after a full check. */
+	WRITE_ONCE(r->qualified, false);
 	step = "display DART";
 	ret = iomfb_m4_ext_dart_off(dcp->ext_darts[1]);
 	if (!ret) {

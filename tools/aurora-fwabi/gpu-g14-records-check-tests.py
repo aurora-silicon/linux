@@ -10,7 +10,9 @@ must each fail; on the render side a changed Finalize opcode, a changed
 StartFragment size, a changed FinalizeFragment size, a misplaced Start or
 Finalize literal write and a dropped Finalize facts field must each fail;
 so must a changed Timestamp start flag, stream end word, end word size and
-render Timestamp word.
+render Timestamp word. G14X: a changed start shift, a moved G14X event slot,
+a changed G14X StartCompute advance and a dropped G14X register-list field
+must each fail.
 
 Usage: tools/aurora-fwabi/gpu-g14-records-check-tests.py [--mutation NAME]
 """
@@ -34,8 +36,8 @@ def sub_const(text, name, value):
     return new
 
 
-def rec(facts, name):
-    return facts['builds'][0]['records'][name]
+def rec(facts, name, gpu='G14G'):
+    return next(b for b in facts['builds'] if b['gpu'] == gpu)['records'][name]
 
 
 FACT_MUTATIONS = {
@@ -44,6 +46,9 @@ FACT_MUTATIONS = {
         'fields', [x for x in rec(f, 'start_compute')['fields'] if x[0] != '0x158']),
     'render-fact-field': lambda f: rec(f, 'finalize_fragment').__setitem__(
         'fields', [x for x in rec(f, 'finalize_fragment')['fields'] if x[0] != '0x9c']),
+    'g14x-advance': lambda f: rec(f, 'start_compute', 'G14X').__setitem__('advance', '0x170'),
+    'g14x-registers': lambda f: rec(f, 'start_compute', 'G14X').__setitem__(
+        'fields', [x for x in rec(f, 'start_compute', 'G14X')['fields'] if x[0] not in ('0x14', '0x8')]),
 }
 DRIVER_MUTATIONS = {
     'hand-opcode': lambda t: sub_const(t, 'START_COMPUTE', '13'),
@@ -55,6 +60,8 @@ DRIVER_MUTATIONS = {
     'hand-start-flag': lambda t: t.replace('const TIMESTAMP_START: u32 = 1 << 31;', 'const TIMESTAMP_START: u32 = 1 << 30;', 1),
     'hand-stream-end': lambda t: sub_const(t, 'STREAM_END', '0x4000_0003'),
     'hand-word-op': lambda t: sub_const(t, 'WORD_OP_BYTES', '8'),
+    'g14x-shift': lambda t: t.replace('    start_shift: 8,', '    start_shift: 4,', 1),
+    'g14x-slot': lambda t: sub_const(t, 'START_EVENT_SLOT_G14X', '0x174'),
 }
 RENDER_MUTATIONS = {
     'render-opcode': lambda t: t.replace('put32(s, fin, 6);', 'put32(s, fin, 9);', 1),
@@ -91,7 +98,10 @@ def main():
     assert rw >= 67, f'only {rw} render literal writes parsed'
     assert ('g14_v27_2_abi.rs', 'START_SEQUENCE') in chk.BINDINGS
     assert ('g14_v27_2_abi.rs', 'FINALIZE_FRAGMENT_RECORD') in chk.BINDINGS
-    print(f'PASS: {len(chk.BINDINGS)} G14G stream constants bound, {len(lits)} compute and {rw} render literal writes checked')
+    assert ('g14_v27_2_abi.rs', 'START_EVENT_SLOT_G14X') in chk.BINDINGS
+    assert any(b['gpu'] == 'G14X' for b in facts['builds']), 'no G14X build in the facts'
+    assert chk.start_shift(text) == 8, chk.start_shift(text)
+    print(f'PASS: {len(chk.BINDINGS)} G14G/G14X stream constants bound, {len(lits)} compute and {rw} render literal writes checked')
     return 0
 
 

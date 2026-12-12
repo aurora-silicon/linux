@@ -184,7 +184,8 @@ def fixture():
     ])
 
     front_untouched_fn = '#[derive(Copy, Clone, Debug, PartialEq, Eq)]\n' + item(render_src, 'pub(crate) enum Front {') \
-        + '\n' + item(render_src, 'fn record_sequence(') + '\n' + item(render_src, 'fn front_untouched_from(')
+        + '\n' + item(render_src, 'fn record_sequence(') + '\n' + item(render_src, 'fn front_untouched_from(') \
+        + '\n' + item(render_src, 'pub(crate) fn runs(')
     settle_fn = item(settle_src, 'pub(super) fn fail_render_packet(').replace('pub(super) ', '', 1) + '\n' + item(settle_src, '    fn fail_render_packet_reported(') + r'''
     // The report's text is not under test here: one host report through the real
     // Pair::report_timeout(), skipped for an unobserved teardown as the driver does.
@@ -408,6 +409,8 @@ impl Completion {
     fn classify(&self, class: recovery::Class) { self.class.set(Some(class)); }
     fn note_interrupted(&self) { self.interrupted.set(true); }
     fn interrupted(&self) -> bool { self.interrupted.get() }
+    // No restart left a leftover pass record here (`Pair::note_unlisted_restart`).
+    fn unlisted_start(&self) -> u64 { 0 }
     fn blamed(&self) -> bool { self.blamed.get() }
     fn replay_count(&self) -> u8 { self.replays.get() }
     fn begin_replay(&self) -> bool {

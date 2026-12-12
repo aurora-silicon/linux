@@ -461,7 +461,7 @@ Description:
 		when keystore is decided. Each reads "0" until its decision
 		is made. A large ready_ms with keystore "open" is an enclave
 		that was slow to advertise the key store; the driver waits
-		up to 90 s for it.
+		for it until the enclave has been quiet for 15 s.
 
 What:		/sys/bus/platform/devices/<unit>.sep/diag/endpoint_names
 Date:		November 2026
