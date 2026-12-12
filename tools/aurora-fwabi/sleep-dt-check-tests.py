@@ -14,7 +14,8 @@ moved to another PMGR instance's prefix (named-instance) and a define of a
 complete binding with no node (named-missing). On M3 (T8122): a define whose
 value differs from its node (m3-named-value) and a register value define that
 is no longer listed as a value, so it is taken as a word with no node
-(m3-value-word).
+(m3-value-word). M2 mutations change a controller value, an error window
+or a bank, or substitute an expression for an integer literal.
 
 Usage: tools/aurora-fwabi/sleep-dt-check-tests.py [--mutation NAME]
 """
@@ -34,6 +35,8 @@ spec.loader.exec_module(chk)
 H = Path(chk.SOC) / 'sleep-t8112.h'
 D = Path(chk.DTS) / 't8112-pmgr.dtsi'
 H3 = Path(chk.SOC) / 'sleep-t8122.h'
+PRO = Path(chk.SOC) / 'sleep-t6020.h'
+M2, _, MAX = (Path(chk.DTS) / f for f in chk.M2_PERIPHERALS)
 
 
 def drop_word(t):
@@ -81,7 +84,28 @@ def m3_value_word(t):
     return re.sub(r'\bT8122_PS_AUTO_IDLE\b', 'T8122_PS_AUTO_IDLE_FWABI', t)
 
 
-MUTATIONS = {'m3-named-value': (H3, m3_named_value), 'm3-value-word': (H3, m3_value_word),
+def change_define(name, value):
+    return lambda t: re.sub(rf'(#define {name}[ \t]+)\S+', rf'\g<1>{value}', t, count=1)
+
+
+def move_plane(t):
+    return t.replace('<0x2 0x9c000 0x0 0xc000>', '<0x2 0x98000 0x0 0xc000>', 1)
+
+
+def drop_bank(t):
+    return t.replace('<0x2 0x7000000 0x0 0x1000000>', '<0x2 0x8000000 0x0 0x1000000>', 1)
+
+
+MUTATIONS = {'m2-base': (H, change_define('T8112_MCC_PLANES_BASE', '0x200040000ULL')),
+             'm2-stride': (H, change_define('T8112_MCC_PLANE_STRIDE', '0x40000 + 1')),
+             'm2-count': (H, change_define('T8112_MCC_NPLANES', '3')),
+             'm2-pro': (PRO, change_define('T6020_AMCC_PLANES', '3')),
+             'm2-max': (PRO, change_define('T6021_AMCC_PLANES', '4')),
+             'm2-spacing': (PRO, change_define('T6021_MCC_STRIDE', '0x800000ULL')),
+             'm2-controller': (PRO, change_define('T6021_MCC3', '0x202000000ULL')),
+             'm2-extra': (PRO, change_define('T6021_MCC_EXTRA', '3')),
+             'm2-plane': (M2, move_plane), 'm2-bank': (MAX, drop_bank),
+             'm3-named-value': (H3, m3_named_value), 'm3-value-word': (H3, m3_value_word),
              'named-value': (H, named_value), 'named-instance': (H, named_instance),
              'named-missing': (H, named_missing), 'drop-word': (H, drop_word), 'repeat-word': (H, repeat_word), 'expression': (H, expression),
              'add-node': (D, add_node), 'child-node': (D, child_node), 'renamed-reg': (D, renamed_reg)}
@@ -96,17 +120,20 @@ def main():
         root = Path(tempfile.mkdtemp(prefix='sleep-dt-check-'))
         rels = {Path(chk.SOC) / h for h, *_ in chk.BINDINGS + chk.NAMED}
         rels |= {Path(chk.DTS) / b[2] for b in chk.BINDINGS + chk.NAMED}
+        rels |= {Path(chk.DTS) / f for f in chk.M2_PERIPHERALS}
         for rel in rels:
             (root / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(ROOT / rel, root / rel)
         rel, fn = MUTATIONS[a.mutation]
         before = (root / rel).read_text()
         after = fn(before)
-        assert after != before, f'mutation {a.mutation} did not apply'
+        if after == before:
+            raise RuntimeError(f'mutation {a.mutation} did not apply')
         (root / rel).write_text(after)
     errors = chk.check(root)
     print('\n'.join(errors))
-    assert not errors, 'a power-state list differs from the device tree'
+    assert not errors, 'a sleep profile differs from the device tree'
+    assert len(chk.check_m2_geometry(root)[1]) == 8
     assert len(chk.BINDINGS) >= 3
     _, bound, _ = chk.named(root)
     t8112 = {n for h, n in bound if h == 'sleep-t8112.h'}

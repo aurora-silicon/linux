@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Check the sleep profiles' power-state lists against the device tree.
+"""Check sleep power-state lists and M2 memory-controller windows against the device tree.
 
 Some suspend-to-RAM profiles (drivers/soc/apple/sleep-t*.h) carry "every
 power-state word" lists: the entry saves and lowers every PMGR domain, and
@@ -186,6 +186,94 @@ def named(root):
     return errors, bound, unbound
 
 
+M2_PERIPHERALS = ('t8112-peripherals.dtsi', 't6020-peripherals.dtsi', 't6021-peripherals.dtsi')
+
+
+def reg_windows(text, label):
+    """Read one node's reg as literal address/size pairs with two cells each."""
+    text = strip_comments(text)
+    node, = re.finditer(rf'^\s*{label}:\s*[\w-]+@[0-9a-fA-F]+\s*\{{', text, re.M)
+    body = top_level(block(text, node.end() - 1))
+    reg, = re.findall(r'^\s*reg\s*=\s*([^;]+);', body, re.M)
+    pairs = []
+    for entry in reg.split(','):
+        row = re.fullmatch(r'\s*<([^<>]*)>\s*', entry)
+        cells = row[1].split() if row else []
+        if len(cells) != 4 or not all(re.fullmatch(r'0x[0-9a-fA-F]+|0|[1-9]\d*', c) for c in cells):
+            raise ValueError(f'{label}: expected four literal cells in {entry.strip()}')
+        hi, lo, shi, slo = (int(x, 0) for x in cells)
+        pair = (hi << 32) | lo, (shi << 32) | slo
+        if max(hi, lo, shi, slo) >= 1 << 32 or not pair[1]:
+            raise ValueError(f'{label}: invalid window {entry.strip()}')
+        pairs.append(pair)
+    return pairs
+
+
+def m2_planes(mcc, errors):
+    """M2 MCC reg[1] spans all planes. Each has the same error windows."""
+    if len(mcc) < 2:
+        raise ValueError('T8112: no MCC plane aperture')
+    base, size = mcc[1]
+    inside = sorted((a - base, n) for a, n in errors if base <= a < base + size)
+    if not inside or inside[0][0] != 0:
+        raise ValueError('T8112: no error window at the first plane')
+    count = sum(n == inside[0][1] for _, n in inside)
+    stride, rest = divmod(size, count)
+    first = [(a, n) for a, n in inside if a < stride]
+    if (count < 2 or rest or any(a + n > stride for a, n in first) or
+            any(a + n > b for (a, n), (b, _) in zip(first, first[1:])) or
+            inside != [(i * stride + a, n) for i in range(count) for a, n in first]):
+        raise ValueError('T8112: inconsistent MCC plane windows')
+    return base, stride, count
+
+
+def m2_controllers(mcc, errors):
+    """The Pro and Max share two control windows followed by one window per controller."""
+    banks = mcc[2:]
+    if not banks or len(set(mcc)) != len(mcc) or [w for w in errors if w in mcc] != banks:
+        raise ValueError('MCC and error handler disagree on controller windows')
+    base, stride = banks[0]
+    if any(a != base + i * stride or n != stride for i, (a, n) in enumerate(banks)):
+        raise ValueError('nonuniform MCC controller windows')
+    return banks
+
+
+def m2_geometry(root):
+    def windows(path):
+        text = (root / DTS / path).read_text()
+        return reg_windows(text, 'm2_mcc'), reg_windows(text, 'm2_error_handler')
+
+    base, stride, count = m2_planes(*windows(M2_PERIPHERALS[0]))
+    pro, max_banks = (m2_controllers(*windows(p)) for p in M2_PERIPHERALS[1:])
+    if len(pro) < 4 or len(max_banks) <= len(pro) or max_banks[:len(pro)] != pro:
+        raise ValueError('T6021 must extend the T6020 MCC windows')
+    return {
+        'sleep-t8112.h': {'T8112_MCC_PLANES_BASE': base, 'T8112_MCC_PLANE_STRIDE': stride,
+                          'T8112_MCC_NPLANES': count},
+        'sleep-t6020.h': {'T6020_AMCC_PLANES': len(pro), 'T6021_AMCC_PLANES': len(max_banks),
+                          'T6021_MCC3': max_banks[3][0], 'T6021_MCC_STRIDE': max_banks[3][1],
+                          'T6021_MCC_EXTRA': len(max_banks) - len(pro)},
+    }
+
+
+def check_m2_geometry(root):
+    errors, bound = [], set()
+    try:
+        want = m2_geometry(root)
+    except ValueError as e:
+        return [f'M2 sleep windows: {e}'], bound
+    for header, symbols in want.items():
+        text = strip_comments((root / SOC / header).read_text())
+        for name, value in symbols.items():
+            defs = re.findall(rf'^[ \t]*#[ \t]*define[ \t]+{name}\b(.*)$', text, re.M)
+            m = re.fullmatch(r'\s+(0x[0-9a-fA-F]+|0|[1-9]\d*)(?:ULL)?\s*', defs[0]) if len(defs) == 1 else None
+            if not m or int(m[1], 0) != value:
+                errors.append(f'{header}: expected one {name} literal equal to {value:#x}')
+            else:
+                bound.add((header, name))
+    return errors, bound
+
+
 def check(root):
     errors = []
     for header, name, dtsi, inst in BINDINGS:
@@ -212,6 +300,7 @@ def check(root):
             errors.append(f'{header}: {name} != {dtsi} &{inst}: missing {[hex(x) for x in missing]}, '
                           f'not in the DT {[hex(x) for x in extra]}')
     errors += named(root)[0]
+    errors += check_m2_geometry(root)[0]
     return errors
 
 
@@ -225,6 +314,7 @@ def main():
     _, bound, unbound = named(a.root)
     for header, name in sorted(unbound):
         print(f'UNBOUND {header}: {name} (no DT node)')
+    print(f'{len(check_m2_geometry(a.root)[1])} M2 memory-controller constants checked')
     print(f'{len(BINDINGS)} power-state lists and {len(bound)} named power-state words checked against the '
           f'device tree, {len(errors)} mismatches, {len(unbound)} named words not in the DT')
     return 1 if errors else 0
