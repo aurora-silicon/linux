@@ -498,6 +498,16 @@ impl Submission {
         if !self.pubs_attached.load(Ordering::Acquire) {
             return Err(EBUSY);
         }
+        // The producer also takes state to publish and retire. A consumer's
+        // allocation can wait for that producer in reclaim. Once pubs_attached
+        // is visible the lists can only shrink, so size them under the lock,
+        // reserve without it and recheck the phases before copying anything.
+        let (publications, writers) = {
+            let state = self.state.lock();
+            (state.pending_pubs.len(), state.pending_timestamp_waits.len())
+        };
+        links.reserve(publications, GFP_KERNEL)?;
+        timestamp_waits.reserve(writers, GFP_KERNEL)?;
         let state = self.state.lock();
         if !state.pending_pubs.iter().any(|p| p.pending_without_probe()) {
             drop(state);
@@ -505,8 +515,6 @@ impl Submission {
             // instead of returning a successful conversion without a link.
             return if self.has_pending_publication() { Err(EBUSY) } else { Ok(false) };
         }
-        links.reserve(state.pending_pubs.len(), GFP_KERNEL)?;
-        timestamp_waits.reserve(state.pending_timestamp_waits.len(), GFP_KERNEL)?;
         for publication in state.pending_pubs.iter().filter(|p| p.pending_without_probe()) {
             if !links.iter().any(|known| Arc::ptr_eq(known, publication)) {
                 links.push_within_capacity(publication.clone()).map_err(|_| ENOMEM)?;

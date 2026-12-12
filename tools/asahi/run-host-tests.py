@@ -862,7 +862,8 @@ ASAHI_TESTS = {
                                    'render-counts-stamps-owed', 'render-dep-includes-stamps-owed'), []),
     'g17-m5-producer-chain-tests.py': [([], PASS),
                                        (['--mutation', 'probe-with-submission-locked'], KILL)]
-        + mutations('--mutation', ('links-skip-pending', 'links-drop-timestamp-waits',
+        + mutations('--mutation', ('reserve-with-producer-locked',
+                                   'links-skip-pending', 'links-drop-timestamp-waits',
                                    'links-ignore-pubs-attached', 'chain-duplicates-links',
                                    'retired-skips-pending', 'query-waits-render', 'query-waits-never',
                                    'attach-drops-timestamp-waits', 'clear-keeps-timestamp-waits',

@@ -37,6 +37,7 @@ G17 = ROOT / 'drivers/gpu/drm/asahi/g17'
 MUTATIONS = (
     'probe-with-submission-locked',
     # Compiled (behavioural) controls.
+    'reserve-with-producer-locked',
     'links-skip-pending',
     'links-drop-timestamp-waits',
     'links-ignore-pubs-attached',
@@ -225,6 +226,10 @@ class Extract:
         self.links = item(sub_impl, 'pub(super) fn pending_publication_links(')
         self.has_pub = item(sub_impl, 'pub(super) fn has_pending_publication(&self) -> bool {')
         self.mark = item(sub_impl, 'pub(super) fn mark_enqueued(&self) {')
+        self.links = mutate(self.links, '        links.reserve(publications, GFP_KERNEL)?;',
+                            '''        let locked = self.state.lock();
+        links.reserve(publications, GFP_KERNEL)?;
+        drop(locked);''', m, 'reserve-with-producer-locked')
         self.links = mutate(self.links, '''        for publication in state.pending_pubs.iter().filter(|p| p.pending_without_probe()) {
             if !links.iter().any(|known| Arc::ptr_eq(known, publication)) {
                 links.push_within_capacity(publication.clone()).map_err(|_| ENOMEM)?;
@@ -315,12 +320,23 @@ mod g17 { pub mod queue { pub mod budget {
     impl Budget { pub fn charge(self: &std::sync::Arc<Self>, _units: usize) -> Charge { Charge } }
 } } }
 
+// Model a reclaim callback during the consumer's reservations.
+thread_local! {
+    static ON_RESERVE: std::cell::RefCell<Option<Box<dyn FnMut()>>> = Default::default();
+}
+
 /// The kernel's KVec: fallible growth, push_within_capacity.
 struct KVec<T>(Vec<T>);
 impl<T> KVec<T> {
     const fn new() -> Self { Self(Vec::new()) }
     fn with_capacity(n: usize, _: Gfp) -> Result<Self> { Ok(Self(Vec::with_capacity(n))) }
-    fn reserve(&mut self, n: usize, _: Gfp) -> Result { self.0.reserve(n); Ok(()) }
+    fn reserve(&mut self, n: usize, _: Gfp) -> Result {
+        ON_RESERVE.with(|slot| {
+            if let Some(probe) = slot.borrow_mut().as_mut() { probe(); }
+        });
+        self.0.reserve(n);
+        Ok(())
+    }
     fn push(&mut self, v: T, _: Gfp) -> Result { self.0.push(v); Ok(()) }
     fn push_within_capacity(&mut self, v: T) -> core::result::Result<(), T> {
         if self.0.len() == self.0.capacity() { return Err(v); }
@@ -629,6 +645,29 @@ fn main() {
         assert_eq!(chain.add(&p.sub), Ok(false));
         assert_eq!(LOCKS.load(Ordering::Relaxed), before, "settled source chains lock-free");
         assert_eq!(chain.submissions.len(), 0);
+    }
+
+    // Reclaim can need the producer between sizing and copying either list.
+    // Finish the writer during the second reservation. No obsolete link or
+    // writer should escape after the producer state is reacquired.
+    {
+        let p = producer(&status);
+        let source = p.sub.clone();
+        let mut calls = 0;
+        ON_RESERVE.with(|slot| *slot.borrow_mut() = Some(Box::new(move || {
+            assert!(p.sub.state.0.try_lock().is_ok(), "reserve blocked producer completion");
+            calls += 1;
+            if calls == 2 {
+                finish_t(&p, Ok([0; 4]));
+                assert!(!p.b.is_pending());
+                assert!(!p.sub.has_pending_publication());
+            }
+        })));
+        let (mut links, mut waits) = (KVec::new(), KVec::new());
+        let result = source.pending_publication_links(&mut links, &mut waits);
+        ON_RESERVE.with(|slot| *slot.borrow_mut() = None);
+        assert_eq!(result, Ok(false), "source settled during allocation");
+        assert!(links.is_empty() && waits.is_empty());
     }
 
     // 7. A multi-command source: only its still-pending member publications are linked, its
