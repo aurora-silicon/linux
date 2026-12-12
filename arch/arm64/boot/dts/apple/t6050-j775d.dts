@@ -487,6 +487,33 @@
 #include "t6050-media.dtsi"
 #include "t6050-sep.dtsi"
 
+&i2c6 {
+	retimer@1b {
+		compatible = "apple,t6050-atcrt", "apple,atcrt";
+		reg = <0x1b>;
+	};
+};
+
+/* The front pair has a separate control bus on the first die. */
+&ps_i2c7 {
+	status = "okay";
+};
+
+&i2c7 {
+	clocks = <&clkref>;
+	status = "okay";
+
+	retimer@18 {
+		compatible = "apple,t6050-atcrt", "apple,atcrt";
+		reg = <0x18>;
+	};
+
+	retimer@19 {
+		compatible = "apple,t6050-atcrt", "apple,atcrt";
+		reg = <0x19>;
+	};
+};
+
 /*
  * The Mac Studio has no Touch ID sensor (ADT has no spi2/mesa node);
  * run the SEP without biometrics for hwrng and trusted keys.
