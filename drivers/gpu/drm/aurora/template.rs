@@ -148,6 +148,8 @@ impl Key {
             g17d,
             mesh_class,
             mesh_storage,
+            /* M5 renders run no ray-query stages (stock `render_ray_query: false`). */
+            ray: _,
         } = *a;
         let uapi::drm_aurora_pkt_render {
             ta_prior_render: _,

@@ -308,9 +308,30 @@ impl AuroraFile {
         /* Every queue takes the hint; only SKSM queues use it (sharing WorkNodes). */
         args.feat_compat |=
             u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_NO_QUERY_ACCESS);
+        if reg.spec.compute_channels() > 1 {
+            args.feat_compat |=
+                u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_MULTI_CHANNEL);
+        }
         if reg.compute_policy.is_some() {
             args.feat_compat |=
                 u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_RESOURCES);
+        }
+        if reg.fw.compute_ti_spill_launch() {
+            args.feat_compat |= u64::from(
+                uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_TI_SPILL_LAUNCH,
+            );
+        }
+        /* Ray queries wherever the tier encodes them, as stock runs ray traversal on every
+         * firmware here (`Variant::ray_traversal`, g16/params.rs:97-104): compute packets take
+         * their scratch and tables, and render packets their stages where stock takes
+         * `RENDER_RAY_QUERY`. */
+        if crate::ring::rt_tier(reg.spec) != crate::rt::Tier::None {
+            args.feat_compat |=
+                u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_RAY_QUERY);
+            if crate::ring::render_ray(reg.spec) {
+                args.feat_compat |=
+                    u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_RENDER_RAY_QUERY);
+            }
         }
         /* Every M5 takes render programs too, version 2 with mesh and object stages included, and
          * binds the mesh rendering buffer to task stages, its render pools built to their plans
@@ -325,10 +346,8 @@ impl AuroraFile {
                         uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_TASK_MESH_STORAGE,
                     );
         }
-        /* Where a queue runs its renders on two pairs, ordered by their attachments (stock
-         * takes them on every M5, `DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS`), and on Classic, whose
-         * firmware takes a render's fragment attachments (stock g16/engine.rs:4267-4273). */
-        if reg.spec.render_pairs() > 1 || reg.spec.is_classic() {
+        /* Split passes can depend on attachments even on a single M5 render pair. */
+        if crate::ring::RenderLimits::of(reg.spec).attachments {
             args.feat_compat |=
                 u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_RENDER_ATTACHMENTS);
         }
@@ -349,11 +368,9 @@ impl AuroraFile {
         }
         args.feat_compat |=
             u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_VM_STATUS_ERROR);
-        /* Every queue takes a compute command's exact render prefix: M5 waits for the newest
-         * render of the prefix still running on each pair (`exact_render_deps`), the other tiers
-         * for every earlier render, as for `prior_render` 1. */
+        /* Every tier waits for the render a compute's prior_render names (`ring::render_target`). */
         args.feat_compat |=
-            u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_EXACT_RENDER_PREFIX);
+            u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_RENDER_PRIOR);
         /* Only a queue with two render pairs can skip a later dependency.
          * Tiling still waits for the latest fragment on its own pair. */
         if reg.spec.render_pairs() > 1 {
@@ -751,6 +768,12 @@ impl AuroraFile {
         {
             return Err(EACCES);
         }
+        let render_scs = crate::queue::render_scs_pages(
+            reg.spec,
+            reg.topo.num_cores_total,
+            reg.topo.num_clusters_total,
+            args.render_scs_layout,
+        )?;
         let vm = file.inner().find_vm(args.vm_id)?;
         /* The queue holds this claim for its compute QID; a quarantine takes it over. */
         let claim = file.inner().quota.claim(QuotaKind::Queue)?;
@@ -763,12 +786,14 @@ impl AuroraFile {
             claim,
             reg.spec,
             reg.topo.num_clusters_total,
+            reg.topo.num_cores_total,
             reg.compute_policy,
             reg.fw.clone(),
             vm,
             queue_id,
             args.usc_exec_base,
             args.compute_timeout_ms,
+            render_scs,
             args.priority,
             &file.inner().usage,
             &file.inner().mem,
@@ -829,6 +854,15 @@ impl AuroraFile {
         args: &mut uapi::drm_aurora_kick,
         file: &drm::File<Self>,
     ) -> Result<u32> {
+        let q = file.inner().find_queue(args.queue_id)?;
+        q.kick(dev, file, args)?;
+        Ok(0)
+    }
+
+    pub(crate) fn with_kick_syncs(
+        args: &uapi::drm_aurora_kick,
+        run: impl FnOnce(&[uapi::drm_aurora_sync], &[uapi::drm_aurora_sync]) -> Result,
+    ) -> Result {
         if args.flags != 0 {
             return Err(EINVAL);
         }
@@ -839,13 +873,11 @@ impl AuroraFile {
             return Err(EINVAL);
         }
 
-        let q = file.inner().find_queue(args.queue_id)?;
         let in_count = args.in_sync_count as usize;
 
         const STACK_SYNCS: usize = 8;
         if total == 0 {
-            q.kick(dev, file, args.prod_bytes, &[], &[])?;
-            return Ok(0);
+            return run(&[], &[]);
         }
         if args.syncs_ptr == 0 {
             return Err(EINVAL);
@@ -866,14 +898,7 @@ impl AuroraFile {
                 core::slice::from_raw_parts_mut(stack_syncs.as_mut_ptr().cast::<u8>(), total * sz)
             };
             reader.read_slice(raw_bytes)?;
-            q.kick(
-                dev,
-                file,
-                args.prod_bytes,
-                &stack_syncs[..in_count],
-                &stack_syncs[in_count..total],
-            )?;
-            return Ok(0);
+            return run(&stack_syncs[..in_count], &stack_syncs[in_count..total]);
         }
 
         let mut syncs: KVec<uapi::drm_aurora_sync> = KVec::with_capacity(total, GFP_KERNEL)?;
@@ -886,13 +911,6 @@ impl AuroraFile {
             syncs.push(s, GFP_KERNEL)?;
         }
 
-        q.kick(
-            dev,
-            file,
-            args.prod_bytes,
-            &syncs[..in_count],
-            &syncs[in_count..],
-        )?;
-        Ok(0)
+        run(&syncs[..in_count], &syncs[in_count..])
     }
 }

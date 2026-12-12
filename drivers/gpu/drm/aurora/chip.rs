@@ -783,18 +783,14 @@ impl ChipSpec {
     /// DRM_AURORA_FEAT_COMPUTE_VISIBLE_COMPLETION is reported: on the M5 boards that do so in
     /// stock (`M5Board::firmware_cross_waits`; g17/mod.rs:3313-3317).
     pub(crate) fn firmware_cross_waits(&self) -> bool {
-        self.is_m5_family() && m5_board().firmware_cross_waits
+        self.m5.is_some_and(|board| board.firmware_cross_waits)
     }
 
     /// Firmware compute queues one command queue may spread its compute over: the board's on M5
     /// (`M5Board::compute_channels`), one elsewhere, as stock takes it for each queue
     /// (`compute_channels_per_owner`, g17/pairs.rs:69-92).
     pub(crate) fn compute_channels(&self) -> usize {
-        if self.is_m5_family() {
-            usize::from(m5_board().compute_channels.max(1))
-        } else {
-            1
-        }
+        self.m5.map_or(1, |board| usize::from(board.compute_channels))
     }
 
     /// Render pairs one command queue may run its renders on: its M5 board's

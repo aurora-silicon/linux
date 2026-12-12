@@ -41,11 +41,23 @@ void aurora_trace_irq(u8 phase, u8 is_sec, u8 ep, u64 msg)
 				 aurora_trace_counter());
 }
 
-void aurora_trace_publish(u8 engine, u32 qid, u64 stamp, struct dma_fence *fence)
+void aurora_trace_publish(u8 engine, u32 qid, u64 stamp, struct dma_fence *fence,
+			  u8 barriers)
 {
 	if (trace_aurora_publish_enabled())
 		trace_aurora_publish(engine, qid, stamp, fence ? fence->context : 0,
-				     fence ? fence->seqno : 0, aurora_trace_counter());
+				     fence ? fence->seqno : 0, barriers,
+				     aurora_trace_counter());
+}
+
+void aurora_trace_keep(u32 uq, u32 qid, u8 engine, u32 index, u8 reason,
+		       struct dma_fence *fence, u32 depth)
+{
+	if (trace_aurora_keep_enabled())
+		trace_aurora_keep(uq, qid, engine, index, reason,
+				  fence ? fence->context : 0,
+				  fence ? fence->seqno : 0, depth,
+				  aurora_trace_counter());
 }
 
 bool aurora_trace_vm_bind_enabled(void)

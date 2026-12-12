@@ -1,19 +1,21 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-//! A18 Pro admission of renders with mesh shading, as stock admits them (g17/traversal.rs,
-//! g17/runtime/traversal.rs:60-116). Its firmware loses or mixes up mesh output when two
-//! clients' renders with mesh shading run on the GPU together (stock `traversal_exclusion`,
-//! g17/fw/variant.rs:181). A client is a VM.
+//! A18 Pro admission of commands that trace rays and of renders with mesh shading, as stock
+//! admits them (g17/traversal.rs, g17/runtime/traversal.rs:60-130). Its firmware restarts the GPU
+//! or fails a compute command when another client's compute or ray-traversal command arrives
+//! beside one that traces rays, and loses or mixes up mesh output when two clients' renders with
+//! mesh shading run on the GPU together (stock `traversal_exclusion`, g17/fw/variant.rs:181). A
+//! client is a VM.
 //!
-//! - Renders with mesh shading run for one client at a time; the first client refused goes next.
-//! - A compute command waits while another client's such render is admitted and unfinished.
+//! - Commands that trace rays and renders with mesh shading run for one client at a time; the
+//!   first client refused goes next.
+//! - A compute command waits while another client's such command is admitted and unfinished.
 //!   The first that waited keeps other clients' further ones out until it has finished, which
 //!   bounds its wait.
 //!
 //! Other renders never wait. Only arrivals are ordered: a command already on its way to the GPU
 //! is not recalled. [`Admission`] is stock's state over job handles (its `traversal` is
-//! [`Admission::exclusive`] here: aurora traces no rays); [`Job`] is a command from its admission
-//! until it ends.
+//! [`Admission::exclusive`] here); [`Job`] is a command from its admission until it ends.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 use kernel::dma_fence::{Fence, RawDmaFence};

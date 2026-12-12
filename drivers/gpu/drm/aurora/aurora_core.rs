@@ -19,6 +19,7 @@ mod queue;
 mod regs;
 mod resources;
 mod ring;
+mod rt;
 mod shim;
 mod target;
 mod template;
@@ -299,6 +300,17 @@ mod tests {
         assert_eq!((ultra.chip_id, ultra.gpu_variant), (0x6050, 'D' as u32));
         assert!(core::ptr::eq(ok!(ultra.m5), &chip::M5_J775D));
         assert!(ok!(ultra.m5).g17d_forms);
+
+        /* Querying another spec must not depend on the board selected at probe. */
+        let compute =
+            |spec: &chip::ChipSpec| (spec.compute_channels(), spec.firmware_cross_waits());
+        assert_eq!(compute(pro), (3, true));
+        assert_eq!(compute(max), (1, true));
+        assert_eq!(compute(ultra), (1, false));
+        for spec in chip::CHIPS.iter().filter(|spec| spec.m5.is_none()) {
+            assert_eq!(compute(spec), (1, false));
+        }
+
         assert!(chip::select_t6050(0x0b06_1100, 0x0001_040a).is_none());
         assert!(chip::select_t6050(0x0b04_1100, 0x0002_040a).is_none());
         assert!(chip::select_t6050(0x0a04_1100, 0x0001_040a).is_none());
@@ -1485,6 +1497,7 @@ mod tests {
                 resource_control: resources::DEFAULT_RESOURCE_CONTROL,
                 resource_policy: resources::DEFAULT_RESOURCE_POLICY,
                 g17d: false,
+                ray: rt::ComputeRay::default(),
             };
             cmd::encode_sksm_compute_m5(&mut d, &args);
             let sub_seq = u64::from_le_bytes([
@@ -1556,6 +1569,7 @@ mod tests {
             resource_control: 0x94b,
             resource_policy: 0x200_0040_0020,
             g17d: false,
+            ray: rt::ComputeRay::default(),
         };
         cmd::encode_sksm_compute_m5(&mut d, &margs);
         /* The plan's resource words land in the main program's first resource writes. */
@@ -1646,6 +1660,7 @@ mod tests {
                 true,
                 false,
                 false,
+                false,
             );
             let types = u64::from_le_bytes([
                 ke[0x180], ke[0x181], ke[0x182], ke[0x183], ke[0x184], ke[0x185], ke[0x186],
@@ -1669,6 +1684,7 @@ mod tests {
             true,
             false,
             true,
+            false,
         );
         let hdr = u64::from_le_bytes([ke[0], ke[1], ke[2], ke[3], ke[4], ke[5], ke[6], ke[7]]);
         let r0 = u64::from_le_bytes([
@@ -1722,6 +1738,7 @@ mod tests {
             true,
             true,
             false,
+            false,
         );
         assert_eq!(rd64(&ke, 0x138), 1 << 6);
         assert_eq!(rd64(&ke, 0x140), 1 << 62);
@@ -1747,6 +1764,7 @@ mod tests {
             [Some((0x60, 89)), None, None, None],
             false,
             None,
+            false,
         );
         /* M5 TA implicit parent on kick #1 must be class 1 (completion), never 3; event_mask=0 */
         let ta_dep = u64::from_le_bytes([
@@ -1775,6 +1793,7 @@ mod tests {
             [Some((0x60, 89)), None, None, None],
             false,
             None,
+            false,
         );
         let ta_dep2 = u64::from_le_bytes([
             ke[0x180], ke[0x181], ke[0x182], ke[0x183], ke[0x184], ke[0x185], ke[0x186], ke[0x187],
@@ -1802,6 +1821,7 @@ mod tests {
             ],
             false,
             Some(4),
+            false,
         );
         /* M5 FS: own TA dep (1) + implicit parent (3 << 2) = 0xd */
         let fs_dep = u64::from_le_bytes([
@@ -1830,6 +1850,7 @@ mod tests {
             [None, None, None, None],
             true,
             Some(4),
+            false,
         );
         assert_eq!(rd64(&ke, 0x180), 1 | (3 << 2) | (1 << 4));
         assert_eq!(rd64(&ke, 0x020) & 0xffff_ffff, 0b111);
@@ -1851,6 +1872,7 @@ mod tests {
             [None, None, None, None],
             true,
             None,
+            false,
         );
         assert_eq!(rd64(&ke, 0x140), 1 << 62);
 
@@ -1938,6 +1960,7 @@ mod tests {
                 g17d: false,
                 mesh_class: resources::MESH_CLASS_NONE,
                 mesh_storage: 0,
+                ray: [rt::StageRay::default(); 2],
             };
             cmd::encode_sksm_render_m5(&mut ta, &mut fs, &rargs);
             /* The TA tail's descriptor value carries the mesh class's usage hint (stock
@@ -2187,6 +2210,7 @@ mod tests {
                 g17d: false,
                 mesh_class: resources::MESH_CLASS_NONE,
                 mesh_storage: 0,
+                ray: [rt::StageRay::default(); 2],
             }
         }
         /* A ring slot's two commands, filled with `fill`. */
@@ -2383,6 +2407,26 @@ mod tests {
         ));
         lost_slot.note_fault_hardirq(uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_LOST);
         assert_eq!(lost.error, ENODEV.to_errno());
+
+        /* An SKSM timeout records its own errno. A later device loss
+         * changes status but must leave the first error observable. */
+        let mut timed: uapi::drm_aurora_vm_status_page = Default::default();
+        let timed_slot = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new(9, core::ptr::from_mut(&mut timed)),
+            GFP_KERNEL,
+        ));
+        timed_slot.note_fault_errno_hardirq(
+            uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT,
+            ETIMEDOUT.to_errno(),
+        );
+        assert_eq!(timed.error, ETIMEDOUT.to_errno());
+        timed_slot.note_fault_hardirq(uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_LOST);
+        assert_eq!(
+            timed.status,
+            uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_LOST
+        );
+        assert_eq!(timed.error, ETIMEDOUT.to_errno());
+        timed_slot.detach_pages();
 
         /* After detach_pages(), subsequent hard-IRQ fault notifications must not touch pages */
         slot.detach_pages();
@@ -2640,24 +2684,17 @@ mod tests {
         for lim in [&m5, &g17p, &classic] {
             assert!(decode(&good, lim).is_ok());
         }
-        /* Both stages take render prefixes. The decoder checks the
-         * encoding and number_cmd checks the referenced queue ordinals. */
-        let p = ring::PRIOR_ORDINAL;
-        for lim in [&m5, &g17p, &classic] {
-            for (ta, frag) in [
-                (p | 1, 0),
-                (0, p | 7),
-                (p | 3, p | 9),
-                (1, p | (u64::MAX >> 1)),
-            ] {
-                let r = uapi::drm_aurora_pkt_render {
-                    ta_prior_render: ta,
-                    frag_prior_render: frag,
-                    ..good
-                };
-                assert!(decode(&r, lim).is_ok());
-            }
-        }
+        let older = uapi::drm_aurora_pkt_render {
+            ta_prior_render: 2,
+            frag_prior_render: 3,
+            ..good
+        };
+        assert!(decode(&older, &m5).is_ok());
+        let single = ring::RenderLimits {
+            render_prior: false,
+            ..m5
+        };
+        assert_eq!(decode(&older, &single).err(), Some(EINVAL));
         let prior = uapi::drm_aurora_pkt_render {
             ta_prior_render: 1,
             ta_prior_compute: 1,
@@ -2668,7 +2705,7 @@ mod tests {
         assert!(decode(&prior, &m5).is_ok());
         for bad in [
             uapi::drm_aurora_pkt_render {
-                ta_prior_render: 2,
+                ta_prior_render: 1 << 32,
                 ..good
             },
             uapi::drm_aurora_pkt_render {
@@ -2676,15 +2713,7 @@ mod tests {
                 ..good
             },
             uapi::drm_aurora_pkt_render {
-                frag_prior_render: 1 << 62,
-                ..good
-            },
-            uapi::drm_aurora_pkt_render {
-                ta_prior_render: p,
-                ..good
-            },
-            uapi::drm_aurora_pkt_render {
-                frag_prior_render: p,
+                frag_prior_render: u64::MAX,
                 ..good
             },
             uapi::drm_aurora_pkt_render {
@@ -2798,7 +2827,8 @@ mod tests {
         }
         let huge = base + (1 << 31) + 4;
         assert!(decode(base, huge, &sksm).is_ok());
-        /* The prior_* fields are booleans (stock g17/command.rs:443-449). */
+        /* prior_compute is a boolean and prior_render a count of renders back, below 2^32
+         * (stock g17/command.rs:443-449 refuses a barrier it cannot honour). */
         let decode_prior = |prior_render: u64, prior_compute: u64| {
             let mut buf = [0u8; 128];
             let hdr = uapi::drm_aurora_pkt_hdr {
@@ -2818,19 +2848,131 @@ mod tests {
             ring::decode_packet(buf.get(..hsz + csz).ok_or(EFAULT)?, &sksm, None).map(|_| ())
         };
         assert!(decode_prior(1, 1).is_ok());
-        assert_eq!(decode_prior(2, 0).err(), Some(EINVAL));
+        assert!(decode_prior(2, 0).is_ok());
+        assert!(decode_prior(u64::from(u32::MAX), 0).is_ok());
+        assert_eq!(decode_prior(1 << 32, 0).err(), Some(EINVAL));
+        assert_eq!(decode_prior(0, 2).err(), Some(EINVAL));
         assert_eq!(decode_prior(0, 1 << 40).err(), Some(EINVAL));
-        /* An exact render prefix (DRM_AURORA_FEAT_EXACT_RENDER_PREFIX): PRIOR_ORDINAL with an
-         * ordinal of at least 1; the bare bit names no render and is refused, and so is a value
-         * between 1 and it. Its end is checked against the queue's renders when it is numbered
-         * (`ring::number_cmd`). prior_compute stays a boolean. */
-        assert!(decode_prior(ring::PRIOR_ORDINAL | 1, 0).is_ok());
-        assert!(decode_prior(ring::PRIOR_ORDINAL | (u64::MAX >> 1), 1).is_ok());
-        assert_eq!(decode_prior(ring::PRIOR_ORDINAL, 0).err(), Some(EINVAL));
-        assert_eq!(decode_prior(1 << 62, 0).err(), Some(EINVAL));
-        assert_eq!(decode_prior(0, ring::PRIOR_ORDINAL | 1).err(), Some(EINVAL));
         assert_eq!(decode(base, huge, &classic).err(), Some(EINVAL));
         assert!(decode(base, huge - 4, &classic).is_ok());
+    }
+
+    /// A compute command waits for the render its `prior_render` names and the renders before
+    /// it, never a later one, as stock waits through the named prefix (g17/job.rs:56-107,
+    /// g16/engine.rs:2202-2212): with the renders numbered in ring order, a barrier on render k
+    /// waits for render k's FS kick only, on each pair the newest of renders 1..=k there.
+    #[test]
+    fn test_compute_waits_for_the_named_render_only() {
+        use crate::queue::{fs_kick_through, RenderLog, RenderMark, Through, RENDER_LOG};
+        let packet = |t: u32, prior: u64| {
+            let mut c = ring::DecodedCmd::zeroed();
+            c.pkt_type = t as u16;
+            c.compute.prior_render = prior;
+            c
+        };
+        let render = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER;
+        let compute = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE;
+        /* Ring order: r1 r2 r3 c(2) r4 r5 c(4) c(1) c(6) c(0). */
+        let order = [
+            (render, 0),
+            (render, 0),
+            (render, 0),
+            (compute, 2),
+            (render, 0),
+            (render, 0),
+            (compute, 4),
+            (compute, 1),
+            (compute, 6),
+            (compute, 0),
+        ];
+        let mut renders = 0;
+        let mut targets = [None; 10];
+        for ((t, prior), target) in order.iter().zip(targets.iter_mut()) {
+            let mut c = packet(*t, *prior);
+            ring::number(&mut c, &mut renders);
+            *target = ring::render_target(&c);
+        }
+        assert_eq!(renders, 5);
+        /* c(2) after r3 names r2; c(4) after r5 names r2; c(1) names r5; c(6) and c(0) none. */
+        assert_eq!(
+            targets,
+            [
+                None,
+                None,
+                None,
+                Some(2),
+                None,
+                None,
+                Some(2),
+                Some(5),
+                None,
+                None
+            ]
+        );
+
+        let mut log = ok!(RenderLog::new());
+        let mark = |seq: u64, pair: u8, kick: u64| RenderMark {
+            seq,
+            kick,
+            stamp: seq,
+            pair,
+            initbm: false,
+        };
+        /* r1..r5 on pair 0 at kicks 101..105. */
+        for seq in 1..=5u64 {
+            log.note(mark(seq, 0, 100 + seq));
+        }
+        let last = Some((44u32, 105u64));
+        /* A barrier on r2 waits for r2's kick, not r5's, the newest in flight. */
+        assert_eq!(log.through(2, 0), Through::At(mark(2, 0, 102)));
+        assert_eq!(fs_kick_through(last, log.through(2, 0)), Some((44, 102)));
+        assert_eq!(fs_kick_through(last, log.through(5, 0)), Some((44, 105)));
+        /* No render of pair 1: nothing to wait for there. */
+        assert_eq!(log.through(5, 1), Through::Nothing);
+        assert_eq!(fs_kick_through(None, log.through(5, 1)), None);
+        /* A recovery left kick 103 the newest still running: never a later one. */
+        assert_eq!(
+            fs_kick_through(Some((44, 103)), log.through(5, 0)),
+            Some((44, 103))
+        );
+        assert_eq!(fs_kick_through(None, log.through(5, 0)), None);
+
+        /* Two pairs: r6 on pair 1, r7 on pair 0. A barrier on r6 waits for r6 on pair 1 and for
+         * r5, the newest before it, on pair 0. */
+        log.note(mark(6, 1, 201));
+        log.note(mark(7, 0, 106));
+        assert_eq!(log.through(6, 1), Through::At(mark(6, 1, 201)));
+        assert_eq!(log.through(6, 0), Through::At(mark(5, 0, 105)));
+        assert_eq!(log.through(7, 0), Through::At(mark(7, 0, 106)));
+
+        /* A replay of r4 lands again after r7: a barrier on r4 or later waits for the replay. */
+        log.note(mark(4, 0, 107));
+        assert_eq!(log.through(4, 0), Through::At(mark(4, 0, 107)));
+        assert_eq!(log.through(3, 0), Through::At(mark(3, 0, 103)));
+
+        /* Classic wire stamps wrap while both sides of the boundary are still live. */
+        let mut classic = ok!(RenderLog::new());
+        for seq in 1..=3 {
+            classic.note(mark(seq, 0, (1 << 24) - 2 + seq));
+        }
+        for (seq, target) in [(1, 0xffff_ff00), (2, 0), (3, 0x100)] {
+            let expected = mark(seq, 0, (1 << 24) - 2 + seq);
+            assert_eq!(classic.through(seq, 0), Through::At(expected));
+            assert_eq!(expected.classic_target(), target);
+        }
+
+        /* Past the log's length the oldest numbers go, and no newer entry is replaced by an
+         * older number's replay. A barrier whose renders may have gone waits for the newest. */
+        let mut long = ok!(RenderLog::new());
+        let n = RENDER_LOG as u64 + 3;
+        for seq in 1..=n {
+            long.note(mark(seq, 0, 1000 + seq));
+        }
+        long.note(mark(2, 0, 9999));
+        assert_eq!(long.through(n, 0), Through::At(mark(n, 0, 1000 + n)));
+        assert_eq!(long.through(3, 0), Through::Newest);
+        assert_eq!(long.through(4, 0), Through::At(mark(4, 0, 1004)));
+        assert_eq!(long.through(n, 1), Through::Newest);
     }
 
     /// Classic renders of different VMs run side by side unless either has mesh shading, and
@@ -4480,7 +4622,7 @@ mod tests {
                     return None;
                 }
                 let at_head = (now - head.origin) / MS;
-                if sksm_renewal(head, at_head, 2000, true, None).is_none() {
+                if sksm_renewal(head, at_head, 2000, false, true, None).is_none() {
                     return Some((now - base) / MS);
                 }
                 head.next_expiry = now + POLL;
@@ -4524,7 +4666,7 @@ mod tests {
         let mut kept = sksm_head_watch(at(29_611), Some(account), POLL);
         let mut first = kept;
         assert_eq!(
-            sksm_renewal(&mut first, 31_611 - 2000, 2000, true, None),
+            sksm_renewal(&mut first, 31_611 - 2000, 2000, false, true, None),
             Some(Renewal::Replayed)
         );
         assert_eq!(run(&mut kept, 60_000), Some(35_611));
@@ -4541,9 +4683,10 @@ mod tests {
     #[test]
     fn test_sksm_watchdog_rules() {
         use fw::{sksm_allowance_ms, sksm_renewal, HeadWatch};
-        let sksm_renew = |h: &mut HeadWatch, at: u64, a: u32, shared: bool, b: Option<bool>| {
-            sksm_renewal(h, at, a, shared, b).is_some()
-        };
+        let sksm_renew =
+            |h: &mut HeadWatch, at: u64, a: u32, long: bool, shared: bool, b: Option<bool>| {
+                sksm_renewal(h, at, a, long, shared, b).is_some()
+            };
         /* Stock `allowance_ms`: never below the 2 s default, never above 30 s. */
         assert_eq!(sksm_allowance_ms(0), 2000);
         assert_eq!(sksm_allowance_ms(500), 2000);
@@ -4551,30 +4694,30 @@ mod tests {
         assert_eq!(sksm_allowance_ms(u32::MAX), 30_000);
         /* Under the default allowance a job alone on an idle GPU fails at its first expiry. */
         let mut h = HeadWatch::default();
-        assert!(!sksm_renew(&mut h, 2000, 2000, false, None));
+        assert!(!sksm_renew(&mut h, 2000, 2000, false, false, None));
         /* A longer allowance renews it, each poll beyond the default counted as shared. */
         let mut h = HeadWatch::default();
-        assert!(sksm_renew(&mut h, 2000, 10_000, false, None));
-        assert!(sksm_renew(&mut h, 8000, 10_000, false, None));
+        assert!(sksm_renew(&mut h, 2000, 10_000, false, false, None));
+        assert!(sksm_renew(&mut h, 8000, 10_000, false, false, None));
         assert_eq!(h.shared, 2);
-        assert!(!sksm_renew(&mut h, 10_000, 10_000, false, None));
+        assert!(!sksm_renew(&mut h, 10_000, 10_000, false, false, None));
         /* A shared GPU renews it 14 times, the allowance's polls included. */
         let mut h = HeadWatch::default();
         for _ in 0..14 {
-            assert!(sksm_renew(&mut h, 4000, 2000, true, None));
+            assert!(sksm_renew(&mut h, 4000, 2000, false, true, None));
         }
-        assert!(!sksm_renew(&mut h, 30_000, 2000, true, None));
+        assert!(!sksm_renew(&mut h, 30_000, 2000, false, true, None));
         /* Behind another VM's older command: excused 15 polls while that one is inside its
          * allowance, else deferred 8; then left waiting for that one's own watchdog. */
         let mut h = HeadWatch::default();
         for _ in 0..15 {
-            assert!(sksm_renew(&mut h, 4000, 2000, false, Some(true)));
+            assert!(sksm_renew(&mut h, 4000, 2000, false, false, Some(true)));
         }
         for _ in 0..8 {
-            assert!(sksm_renew(&mut h, 4000, 2000, false, Some(true)));
+            assert!(sksm_renew(&mut h, 4000, 2000, false, false, Some(true)));
         }
         assert_eq!((h.excused, h.deferrals), (15, 8));
-        assert!(sksm_renew(&mut h, 60_000, 2000, false, Some(false)));
+        assert!(sksm_renew(&mut h, 60_000, 2000, false, false, Some(false)));
     }
 
     /// The J700 integ-4p8 render-shared row (2026-12-10): the innocent client, asid 5, renders
@@ -5520,41 +5663,41 @@ mod tests {
         let quarantine = |kill| GraphRelease::Quarantine { kill };
         /* (healthy, stopped, drained, ack_unposted, killed, failed) */
         assert_eq!(
-            graph_release(true, false, true, false, false, false),
+            graph_release(true, false, true, false, false, false, false),
             GraphRelease::Release
         );
         /* Work still in it: its context is killed, once. */
         assert_eq!(
-            graph_release(true, false, false, false, false, false),
+            graph_release(true, false, false, false, false, false, false),
             quarantine(true)
         );
         assert_eq!(
-            graph_release(true, false, false, false, true, false),
+            graph_release(true, false, false, false, true, false, false),
             quarantine(false)
         );
         /* A killed context's drained graph waits for the kill's acknowledgement, unkilled
          * again. */
         assert_eq!(
-            graph_release(true, false, true, false, true, false),
+            graph_release(true, false, true, false, true, false, false),
             quarantine(false)
         );
         /* A channel-error ack firmware has not consumed names the queue: it stays. */
         assert_eq!(
-            graph_release(true, false, true, true, false, false),
+            graph_release(true, false, true, true, false, false, false),
             quarantine(true)
         );
         /* An unhealthy firmware that still runs takes no release and no kill. */
         assert_eq!(
-            graph_release(false, false, true, false, false, false),
+            graph_release(false, false, true, false, false, false, false),
             quarantine(false)
         );
         /* A stopped one runs nothing of it any more. */
         assert_eq!(
-            graph_release(false, true, false, false, false, false),
+            graph_release(false, true, false, false, false, false, false),
             GraphRelease::Free
         );
         assert_eq!(
-            graph_release(false, true, true, false, true, false),
+            graph_release(false, true, true, false, true, false, false),
             GraphRelease::Free
         );
     }
@@ -5570,21 +5713,21 @@ mod tests {
         let quarantine = |kill| GraphRelease::Quarantine { kill };
         /* (healthy, stopped, drained, ack_unposted, killed, failed) */
         assert_eq!(
-            graph_release(true, false, true, false, false, false),
+            graph_release(true, false, true, false, false, false, false),
             GraphRelease::Release
         );
         assert_eq!(
-            graph_release(true, false, true, false, false, true),
+            graph_release(true, false, true, false, false, true, false),
             quarantine(true)
         );
         /* Its other graphs, after the first one's kill: no second kill. */
         assert_eq!(
-            graph_release(true, false, true, false, true, true),
+            graph_release(true, false, true, false, true, true, false),
             quarantine(false)
         );
         /* A stopped firmware runs none of it. */
         assert_eq!(
-            graph_release(false, true, true, false, false, true),
+            graph_release(false, true, true, false, false, true, false),
             GraphRelease::Free
         );
         /* (killed, kill_acked, drained, restarted, stopped): the killed graph stays until the
@@ -6014,6 +6157,21 @@ mod tests {
         // SAFETY: `f` holds a reference.
         assert_eq!(unsafe { fence::fw_source(f.raw()) }, Some(src));
         assert_eq!(src.dep_word(), 0x12_3456_789a | (37 << 40));
+        /* A different channel or pair lacks the first one's parent dependency. Only
+         * another kick on the same channel or pair may elide the input wait. */
+        let mut waits = queue::FwWaits::new();
+        assert!(waits.adopt(&f, src.vm));
+        assert!(waits.untaken());
+        for (compute, channel) in [(true, 0), (false, 1), (true, 2), (false, 0), (true, 1)] {
+            let mut deps = [(0, 0, 0); 8];
+            assert!(waits.settled(compute, channel, src.gen));
+            assert_eq!(waits.take(compute, channel, &mut deps), 1);
+            assert_eq!(deps[0], (src.qid, src.ts, if compute { 1 } else { 2 }));
+            assert!(!waits.untaken());
+            assert!(waits.settled(compute, channel, src.gen));
+            assert_eq!(waits.take(compute, channel, &mut deps), 0);
+        }
+        assert!(!waits.settled(true, 0, src.gen + 1));
         /* The highest QID decodes whole, apart from the source's flags. */
         let (f2, s2) = ok!(slot.push(false));
         let top = fence::FwSource {
@@ -6299,7 +6457,7 @@ mod tests {
         let f = p.wait(seen, LONG);
         assert!(matches!(f, Ok(Some(_))));
         let Ok(Some(f)) = f else { return };
-        assert!(b.arm(&f));
+        assert!(b.arm(0, &f));
         fsleep(Delta::from_millis(5));
         assert_eq!(runs.load(Ordering::Acquire), 0);
         assert!(!shim::fence_is_signaled(f.raw()));
@@ -6337,7 +6495,7 @@ mod tests {
         let k = p.wait(seen, LONG);
         assert!(matches!(k, Ok(Some(_))));
         if let Ok(Some(k)) = k {
-            assert!(b.arm(&k));
+            assert!(b.arm(0, &k));
             assert!(shim::work_queue(pw));
             assert!(shim::fence_wait(k.raw(), 1000).is_ok());
             let mut waited = 0;
@@ -6757,81 +6915,6 @@ mod tests {
         let mut gate = None;
         assert!(next_wait(&mut gate, &mut waits, &mut failed).is_none());
         assert!(failed);
-        slot.abort_all(ECANCELED);
-    }
-
-    /// M5: a KICK's waits on another queue's kick go to the first kick on each compute channel
-    /// and each render pair, as a later kick there follows it through its parent, which a kick
-    /// on another channel or pair does not have: a second render of the KICK on the second pair
-    /// of an M5 Max, or a compute kick fanned out to a sibling channel, waits too. A second kick
-    /// on a channel or pair takes none; a KICK without such waits takes none anywhere.
-    #[test]
-    fn test_fw_waits_taken_per_ring() {
-        use queue::FwWaits;
-        const VM: u32 = 3;
-        /* KickEntry dependency classes: completion, and a render's tiling barrier. */
-        const COMPLETION: u64 = 1;
-        const TILING_BARRIER: u64 = 2;
-        let slot = ok!(kernel::sync::Arc::pin_init(
-            fence::StampSlot::new_with_base(6, 0, core::ptr::null_mut()),
-            GFP_KERNEL,
-        ));
-        let (child, _) = ok!(slot.push(true));
-        let src = fence::FwSource {
-            qid: 6,
-            ts: 0x41,
-            render: true,
-            vm: VM,
-            gen: 0,
-        };
-        fence::export_source(&child, src);
-        let mut deps = [(0u32, 0u64, 0u64); 4];
-
-        /* Nothing adopted: no kick takes anything, wherever it runs. */
-        let mut none = FwWaits::new();
-        assert!(!none.pending(true, 0));
-        assert!(!none.untaken());
-        for (compute, ring) in [(true, 0), (true, 1), (true, 2), (false, 0), (false, 1)] {
-            assert!(none.settled(compute, ring, 0));
-            assert_eq!(none.take(compute, ring, 0, &mut deps), 0);
-        }
-
-        let mut fw = FwWaits::new();
-        assert!(fw.adopt(&child, VM));
-        assert!(fw.untaken());
-        assert!(fw.pending(true, 0));
-
-        /* Two renders on the first pair, then two on the second: the first on each pair takes
-         * the wait, a tiling barrier on the fragment pass; the second on a pair follows the
-         * first. */
-        for pair in [0, 1] {
-            assert!(fw.settled(false, pair, 0));
-            deps = [(0, 0, 0); 4];
-            assert_eq!(fw.take(false, pair, 0, &mut deps), 1);
-            assert_eq!(deps[0], (6, 0x41, TILING_BARRIER));
-            assert!(fw.settled(false, pair, 0));
-            assert_eq!(fw.take(false, pair, 0, &mut deps[1..]), 0);
-            assert!(!fw.untaken());
-        }
-
-        /* Compute: the first kick, kept on the first channel while it is pending, takes the
-         * wait as a completion; later kicks fan out, and the first on each sibling channel
-         * takes it too. */
-        for ch in [0, 1, 2] {
-            assert_eq!(fw.pending(true, 0), ch == 0);
-            assert!(fw.settled(true, ch, 0));
-            deps = [(0, 0, 0); 4];
-            assert_eq!(fw.take(true, ch, 0, &mut deps), 1);
-            assert_eq!(deps[0], (6, 0x41, COMPLETION));
-            assert_eq!(fw.take(true, ch, 0, &mut deps[1..]), 0);
-            assert!(!fw.pending(true, 0));
-        }
-
-        /* After a recovery the wait's kick may be dead: the next kick on any ring defers it to
-         * the host instead of taking it (`fw_settle`). */
-        assert!(fw.pending(true, 1));
-        assert!(!fw.settled(true, 1, 1));
-        assert!(!fw.settled(false, 1, 1));
         slot.abort_all(ECANCELED);
     }
 
@@ -7780,7 +7863,7 @@ mod tests {
 
     /// The M5 Pro keeps one render pair per queue at depth 64, and the M5 Max takes two at 32
     /// each, as stock gives them (`pairs_for_clusters`, `render_depth_for`, g17/pairs.rs:43-67).
-    /// Only the M5 Max is offered the attachments that order its two pairs.
+    /// Both must see the attachment ranges of split passes.
     #[test]
     fn test_render_pairs_per_board() {
         let pro = ok!(chip::select_t6050(0x0b03_1100, 0x0011_020a));
@@ -7792,7 +7875,7 @@ mod tests {
         assert_eq!(queue::render_depth(true, 1), queue::sksm_render_slots(true));
         assert_eq!(queue::render_depth(true, max.render_pairs()), 32);
         assert_eq!(queue::render_depth(false, 1), 32);
-        assert!(!ring::RenderLimits::of(pro).attachments);
+        assert!(ring::RenderLimits::of(pro).attachments);
         assert!(ring::RenderLimits::of(max).attachments);
     }
 
@@ -7800,6 +7883,18 @@ mod tests {
     /// microsequence as stock writes them: each range 128-byte granular with its block count,
     /// then the count, and the finalize record's flag (`render_attachments_for`,
     /// g16/encode/render.rs:918-938). G17P, with one pair, is not offered them.
+    #[test]
+    fn test_compute_ti_spill_launch_profile() {
+        for (chip_id, spill) in [(0x6030, true), (0x8132, false), (0x8140, false)] {
+            let spec = ok!(chip::lookup_by_id(chip_id));
+            let profile = abi::select_profile(spec, core::ptr::null_mut());
+            assert_eq!(profile.compute_ti_spill_launch, spill);
+        }
+        assert!(!abi::PROFILE_HAL300_27_0.compute_ti_spill_launch);
+        assert!(!abi::PROFILE_HAL300_27_2.compute_ti_spill_launch);
+        assert!(!abi::PROFILE_HAL300_27_3.compute_ti_spill_launch);
+    }
+
     #[test]
     fn test_classic_fragment_attachments() {
         for (id, classic) in [(0x8132, true), (0x6030, true), (0x8140, false)] {
@@ -7907,9 +8002,13 @@ mod tests {
             render_join(&mine, [(0, 9, &near), (1, 5, &nearer)]),
             Some(0)
         );
-        /* Two whole-attachment renders never order on each other. */
+        /* Whole attachments still need ordering on intersecting byte ranges. */
         let whole = ok!(fp(0, true));
-        assert_eq!(render_join(&whole, [(0, 3, &ok!(fp(0x800, true)))]), None);
+        assert_eq!(
+            render_join(&whole, [(0, 3, &ok!(fp(0xfff, true)))]),
+            Some(0)
+        );
+        assert_eq!(render_join(&whole, [(0, 3, &ok!(fp(0x1000, true)))]), None);
         assert_eq!(render_join(&whole, [(0, 3, &near)]), Some(0));
         /* The joined pair takes the render below its depth, else the least loaded other. */
         let depth = queue::render_depth(true, 2);
@@ -10178,7 +10277,7 @@ mod tests {
                 threads: p[5],
             })?;
         }
-        policy.plan(&demand, priority)
+        policy.plan(&demand, priority, 0, 0)
     }
 
     #[test]
@@ -10294,7 +10393,7 @@ mod tests {
             Some(EINVAL)
         );
         /* No programs, no plan. */
-        assert_eq!(policy.plan(&policy.demand(), 2).err(), Some(EINVAL));
+        assert_eq!(policy.plan(&policy.demand(), 2, 0, 0).err(), Some(EINVAL));
         /* Topology the planner refuses. */
         assert!(resources::M5Policy::new(&chip::M5_J714, &[], 10).is_err());
         assert!(resources::M5Policy::new(&chip::M5_J714, &[0, 0], 10).is_err());
@@ -10730,6 +10829,86 @@ mod tests {
     }
 
     #[test]
+    fn test_keep_plan_empty_kick() {
+        use queue::{KeepPlan, KeepReason, LANE_COMPUTE, LANE_RENDER};
+        let why = (KeepReason::Waits, 0);
+        let mut empty = KeepPlan::new([true, true]);
+        ok!(empty.ensure_part(why));
+        assert_eq!(empty.parts.len(), 1);
+        let part = ok!(empty.parts.first());
+        assert_eq!(part.lane, LANE_RENDER);
+        assert!(part.cmds.is_empty());
+        assert!(part.after.is_none());
+
+        /* A real command already owns the output, even on the other lane. */
+        let mut work = KeepPlan::new([true, true]);
+        ok!(work.keep(LANE_COMPUTE, &ring::DecodedCmd::zeroed(), None, why, None));
+        ok!(work.ensure_part(why));
+        assert_eq!(work.parts.len(), 1);
+        let part = ok!(work.parts.first());
+        assert_eq!((part.lane, part.cmds.len()), (LANE_COMPUTE, 1));
+    }
+
+    #[test]
+    fn test_keep_plan_lanes() {
+        use queue::{After, KeepPlan, KeepReason, LANE_COMPUTE, LANE_RENDER};
+        let c = ring::DecodedCmd::zeroed();
+        let why = (KeepReason::BehindEngine, 0);
+        /* A held render lane keeps its commands in one part; the compute lane stays free. */
+        let mut p = KeepPlan::new([true, false]);
+        ok!(p.keep(LANE_RENDER, &c, None, why, None));
+        ok!(p.keep(LANE_RENDER, &c, None, why, None));
+        assert_eq!(p.parts.len(), 1);
+        assert_eq!(p.parts.first().map(|x| x.cmds.len()), Some(2));
+        assert_eq!(p.held, [true, false]);
+        /* A compute with a barrier on the kept renders publishes after this KICK's render part,
+         * whose later renders then go to a part of their own. */
+        let after = p.after_other(LANE_COMPUTE, Some(7));
+        assert!(matches!(after, Some(After::Part(0))));
+        ok!(p.keep(LANE_COMPUTE, &c, None, (KeepReason::Barrier, 2), after));
+        ok!(p.keep(LANE_RENDER, &c, None, why, None));
+        assert_eq!(p.parts.len(), 3);
+        assert_eq!(p.held, [true, true]);
+        assert_eq!(p.parts.get(1).map(|x| x.lane), Some(LANE_COMPUTE));
+        assert!(matches!(
+            p.parts.get(1).and_then(|x| x.after),
+            Some(After::Part(0))
+        ));
+        assert_eq!(
+            p.parts.get(2).map(|x| (x.lane, x.cmds.len())),
+            Some((LANE_RENDER, 1))
+        );
+        /* Without a part of that lane in the KICK, the backlog's newest, if any. */
+        let mut q = KeepPlan::new([true, false]);
+        assert!(matches!(
+            q.after_other(LANE_COMPUTE, Some(7)),
+            Some(After::Seq(7))
+        ));
+        assert!(q.after_other(LANE_COMPUTE, None).is_none());
+    }
+
+    #[test]
+    fn test_ring_barrier_bits() {
+        let compute = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
+        let render = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16;
+        let mut c = ring::DecodedCmd::zeroed();
+        c.pkt_type = compute;
+        assert_eq!(ring::barrier_bits(&c), 0);
+        c.compute.prior_render = 1;
+        assert_eq!(ring::barrier_bits(&c), 1);
+        c.compute.prior_compute = 1;
+        assert_eq!(ring::barrier_bits(&c), 3);
+        /* A render: any stage's barrier in bits 0-1, its tiling stage's in 2-3, its fragment
+         * stage's in 4-5. */
+        let mut r = ring::DecodedCmd::zeroed();
+        r.pkt_type = render;
+        r.render.ta_prior_compute = 1;
+        assert_eq!(ring::barrier_bits(&r), 0b00_1010);
+        r.render.frag_prior_render = 1;
+        assert_eq!(ring::barrier_bits(&r), 0b01_1011);
+    }
+
+    #[test]
     fn test_m5_initdata_abi_profiles() {
         let spec = ok!(chip::select_t6050(0x0b04_1100, 0x0011_040a));
         let topo = chip::Topology::discover(spec, core::ptr::null_mut(), 0, false);
@@ -10882,563 +11061,21 @@ mod tests {
         assert_eq!(rd32(&b3, 0x284a), 1);
     }
 
-    /// A queue's render packets in ring order, `ring::number_cmd`: a render, `R`; a compute
-    /// command, `C` with its `prior_render`.
-    fn exact_cmd(render: bool, prior_render: u64) -> ring::DecodedCmd {
-        let mut cmd = ring::DecodedCmd::zeroed();
-        if render {
-            cmd.pkt_type = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16;
-        } else {
-            cmd.pkt_type = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
-            cmd.compute.prior_render = prior_render;
-        }
-        cmd
-    }
-
-    /// The queue numbers its render packets 1, 2, ... in ring order (`ring::number_cmd`): a
-    /// compute command's exact render prefix (DRM_AURORA_PRIOR_ORDINAL | n) must end at a render
-    /// before it in the ring, else it is refused with EINVAL and the count does not move. The
-    /// legacy values 0 and 1 are taken anywhere, as before. Numbering is a function of the ring
-    /// position alone: a batch decoded again from the committed count (a retried or kept KICK)
-    /// gets the same ordinals.
     #[test]
-    fn test_exact_prefix_numbering() {
-        let p = ring::PRIOR_ORDINAL;
-        assert_eq!(ring::PriorRender::of(0), Some(ring::PriorRender::None));
-        assert_eq!(ring::PriorRender::of(1), Some(ring::PriorRender::All));
-        assert_eq!(
-            ring::PriorRender::of(p | 7),
-            Some(ring::PriorRender::Prefix(7))
-        );
-        assert_eq!(ring::PriorRender::of(p), None);
-        assert_eq!(ring::PriorRender::of(2), None);
-        assert_eq!(ring::PriorRender::of(p - 1), None);
-
-        /* Before any render: only 0 and 1. */
-        let mut ord = 0u64;
-        for v in [0, 1] {
-            let mut c = exact_cmd(false, v);
-            assert!(ring::number_cmd(&mut c, &mut ord).is_ok());
-            assert_eq!((c.render_ord, ord), (0, 0));
-        }
-        let mut c = exact_cmd(false, p | 1);
-        assert_eq!(ring::number_cmd(&mut c, &mut ord).err(), Some(EINVAL));
-        assert_eq!(ord, 0);
-
-        /* R1 R2 C(<=2) R3 C(<=1) C(<=3) C(<=4: refused) */
-        let mut ords = [0u64; 8];
-        let seq: [(bool, u64, bool); 7] = [
-            (true, 0, true),
-            (true, 0, true),
-            (false, p | 2, true),
-            (true, 0, true),
-            (false, p | 1, true),
-            (false, p | 3, true),
-            (false, p | 4, false),
-        ];
-        for (i, &(render, prior, ok)) in seq.iter().enumerate() {
-            let mut c = exact_cmd(render, prior);
-            let before = ord;
-            assert_eq!(ring::number_cmd(&mut c, &mut ord).is_ok(), ok);
-            if !ok {
-                assert_eq!(ord, before);
-            }
-            ords[i] = c.render_ord;
-        }
-        assert_eq!(&ords[..7], &[1, 2, 0, 3, 0, 0, 0]);
-        assert_eq!(ord, 3);
-
-        /* A batch numbered from the committed count 3, refused at its end, numbers the same
-         * when read again from 3; the count moves only with what is taken. */
-        let committed = 3u64;
-        let batch = [(true, 0u64), (false, p | 4), (true, 0), (false, p | 6)];
-        let mut first = [0u64; 4];
-        let mut o = committed;
-        let mut refused_at = None;
-        for (i, &(r, v)) in batch.iter().enumerate() {
-            let mut c = exact_cmd(r, v);
-            if ring::number_cmd(&mut c, &mut o).is_err() {
-                refused_at = Some(i);
-                break;
-            }
-            first[i] = c.render_ord;
-        }
-        assert_eq!(refused_at, Some(3));
-        assert_eq!(o, 5);
-        let mut again = [0u64; 4];
-        let mut o2 = committed;
-        for (i, &(r, v)) in batch.iter().take(3).enumerate() {
-            let mut c = exact_cmd(r, v);
-            assert!(ring::number_cmd(&mut c, &mut o2).is_ok());
-            again[i] = c.render_ord;
-        }
-        assert_eq!(first, again);
-        assert_eq!(&first[..3], &[4, 0, 5]);
-    }
-
-    /// One render a pair published, for `FsHist`: its ordinal, a kick timestamp made from it, a
-    /// stamp and the reset generation.
-    fn fs_entry(ord: u64, qid: u32, stamp: u64, rgen: u64) -> queue::FsHistEntry {
-        queue::FsHistEntry {
-            ord,
-            fs_qid: qid,
-            kick_ts: 1000 + ord,
-            stamp,
-            rgen,
-        }
-    }
-
-    /// A compute command with an exact render prefix waits on each busy pair for the newest
-    /// render of the prefix there still running, not for newer renders of either pair: with R1,
-    /// R3 on pair 0 and R2, R4 on pair 1 and newer R5 (pair 0), R6 (pair 1) running, a prefix
-    /// ending at R3 waits for R3 and R2, and one ending at R4 for R3 and R4. A prefix of
-    /// retired renders waits for nothing on that pair while a newer render of it still runs.
-    #[test]
-    fn test_exact_prefix_picks_render_n() {
-        let mut h = ok!(queue::FsHist::new());
-        let (q0, q1) = (11u32, 22u32);
-        h.push(0, fs_entry(1, q0, 1, 5));
-        h.push(1, fs_entry(2, q1, 1, 5));
-        h.push(0, fs_entry(3, q0, 2, 5));
-        h.push(1, fs_entry(4, q1, 2, 5));
-        h.push(0, fs_entry(5, q0, 3, 5));
-        h.push(1, fs_entry(6, q1, 3, 5));
-        let last = [Some((q0, 1005u64)), Some((q1, 1006u64))];
-        let busy = [true, true];
-        let p = ring::PRIOR_ORDINAL;
-        let deps = |n: u64, retired: [u64; 2]| {
-            queue::exact_render_deps(p | n, true, &h, busy, retired, 5, &last, 1)
-        };
-        /* Nothing retired. */
-        assert_eq!(deps(3, [0, 0]), [Some((q0, 1003, 1)), Some((q1, 1002, 1))]);
-        assert_eq!(deps(4, [0, 0]), [Some((q0, 1003, 1)), Some((q1, 1004, 1))]);
-        assert_eq!(deps(1, [0, 0]), [Some((q0, 1001, 1)), None]);
-        /* The whole history: the pairs' newest, as prior_render 1. */
-        assert_eq!(deps(6, [0, 0]), [Some((q0, 1005, 1)), Some((q1, 1006, 1))]);
-        assert_eq!(
-            queue::exact_render_deps(1, true, &h, busy, [0, 0], 5, &last, 1),
-            [Some((q0, 1005, 1)), Some((q1, 1006, 1))]
-        );
-        /* R1 (stamp 1 on pair 0) and R2 (stamp 1 on pair 1) retired, R3 to R6 running: a prefix
-         * ending at R2 waits for nothing; one ending at R3 for R3 alone. */
-        assert_eq!(deps(2, [1, 1]), [None, None]);
-        assert_eq!(deps(3, [1, 1]), [Some((q0, 1003, 1)), None]);
-        /* Pair 0 retired through R3 while R5 runs: a prefix ending at R4 waits for R4 alone. */
-        assert_eq!(deps(4, [2, 1]), [None, Some((q1, 1004, 1))]);
-        /* A pair without renders in flight is never waited for. */
-        assert_eq!(
-            queue::exact_render_deps(p | 6, true, &h, [false, true], [0, 0], 5, &last, 1),
-            [None, Some((q1, 1006, 1))]
-        );
-        /* The dependency class is the caller's (G17D forms take 2). */
-        assert_eq!(
-            queue::exact_render_deps(p | 3, true, &h, busy, [0, 0], 5, &last, 2),
-            [Some((q0, 1003, 2)), Some((q1, 1002, 2))]
-        );
-    }
-
-    /// Where the history cannot tell, the pair's newest render (`last_fs_kick`) is waited for, as
-    /// prior_render 1 does: a prefix whose renders on the pair may have been overwritten (more
-    /// than `FS_HIST` published since), one with a render of another reset generation (a
-    /// recovery may have changed its stamp and kick), an unnumbered render, or no history. A
-    /// history that never wrapped, without a render of the prefix, waits for nothing.
-    #[test]
-    fn test_exact_prefix_falls_back() {
-        let mut h = ok!(queue::FsHist::new());
-        let n_hist = queue::FS_HIST as u64;
-        /* Pair 0 published renders 1..=FS_HIST+2: 1 and 2 were overwritten; oldest kept is 3. */
-        for ord in 1..=n_hist + 2 {
-            h.push(0, fs_entry(ord, 11, ord, 9));
-        }
-        /* Oldest kept (stamp 3) is still in flight -> cannot tell whether 1..2 retired. */
-        assert_eq!(h.pick(0, 1, 0, 9), queue::FsPick::Fallback);
-        assert_eq!(h.pick(0, 2, 0, 9), queue::FsPick::Fallback);
-        assert_eq!(h.pick(0, 2, 2, 9), queue::FsPick::Fallback);
-        /* Once oldest kept (stamp 3) retired in the same reset generation, 1..2 retired too. */
-        assert_eq!(h.pick(0, 1, 3, 9), queue::FsPick::Skip);
-        assert_eq!(h.pick(0, 2, 3, 9), queue::FsPick::Skip);
-        assert_eq!(h.pick(0, 2, 60, 9), queue::FsPick::Skip);
-        /* Different reset generation on oldest kept stays conservative. */
-        assert_eq!(h.pick(0, 2, 60, 10), queue::FsPick::Fallback);
-        /* Render 3 is kept: the overwritten ones are older on the same pair and covered. */
-        assert_eq!(h.pick(0, 3, 0, 9), queue::FsPick::Wait(11, 1003));
-        assert_eq!(h.pick(0, 3, 3, 9), queue::FsPick::Skip);
-        assert_eq!(
-            h.pick(0, n_hist + 2, 0, 9),
-            queue::FsPick::Wait(11, 1000 + n_hist + 2)
-        );
-        /* Another reset generation. */
-        assert_eq!(h.pick(0, 3, 0, 10), queue::FsPick::Fallback);
-        /* Pair 1: nothing yet, then renders of other generations among the prefix. */
-        assert_eq!(h.pick(1, 5, 0, 9), queue::FsPick::Fallback);
-        h.push(1, fs_entry(4, 22, 1, 8));
-        h.push(1, fs_entry(6, 22, 2, 9));
-        assert_eq!(h.pick(1, 3, 0, 9), queue::FsPick::Skip);
-        assert_eq!(h.pick(1, 5, 0, 9), queue::FsPick::Fallback);
-        assert_eq!(h.pick(1, 6, 0, 9), queue::FsPick::Fallback);
-        /* A newer render of another generation outside the prefix does not matter. */
-        h.clear(1);
-        h.push(1, fs_entry(4, 22, 1, 9));
-        h.push(1, fs_entry(6, 22, 2, 10));
-        assert_eq!(h.pick(1, 5, 0, 9), queue::FsPick::Wait(22, 1004));
-        /* An unnumbered render. */
-        h.push(1, fs_entry(0, 22, 3, 9));
-        assert_eq!(h.pick(1, 5, 0, 9), queue::FsPick::Fallback);
-        /* A cleared pair (idle when cleared) holds nothing. */
-        h.clear(1);
-        assert_eq!(h.pick(1, 5, 0, 9), queue::FsPick::Fallback);
-        h.push(1, fs_entry(7, 23, 1, 9));
-        assert_eq!(h.pick(1, 5, 0, 9), queue::FsPick::Skip);
-        assert_eq!(h.pick(1, 7, 0, 9), queue::FsPick::Wait(23, 1007));
-        /* Two entries with one ordinal (a G17P replay): the later one. */
-        h.push(
-            1,
-            queue::FsHistEntry {
-                kick_ts: 2007,
-                stamp: 2,
-                ..fs_entry(7, 23, 2, 9)
-            },
-        );
-        assert_eq!(h.pick(1, 7, 0, 9), queue::FsPick::Wait(23, 2007));
-
-        /* The fallback is the pair's newest render, as prior_render 1. */
-        let last = [Some((11u32, 4242u64)), Some((23u32, 2007u64))];
-        let p = ring::PRIOR_ORDINAL;
-        assert_eq!(
-            queue::exact_render_deps(p | 1, true, &h, [true, true], [0, 0], 9, &last, 1),
-            [Some((11, 4242, 1)), None]
-        );
-        assert_eq!(
-            queue::exact_render_deps(p | 3, true, &h, [true, true], [0, 0], 10, &last, 1),
-            [Some((11, 4242, 1)), None]
-        );
-    }
-
-    /// prior_render 0 waits for no render and 1 for the newest render of every pair still
-    /// running, whatever the history holds; where the queue does not look a prefix up (G17P,
-    /// whose producer is its pair's newest render), a prefix waits as 1 does.
-    #[test]
-    fn test_exact_prefix_legacy_unchanged() {
-        let mut h = ok!(queue::FsHist::new());
-        h.push(0, fs_entry(1, 11, 1, 3));
-        h.push(1, fs_entry(2, 22, 1, 3));
-        h.push(0, fs_entry(3, 11, 2, 3));
-        let last = [Some((11u32, 1003u64)), Some((22u32, 1002u64))];
-        let p = ring::PRIOR_ORDINAL;
-        for exact in [false, true] {
-            for busy in [[true, true], [true, false], [false, true], [false, false]] {
-                for retired in [[0, 0], [2, 1]] {
-                    assert_eq!(
-                        queue::exact_render_deps(0, exact, &h, busy, retired, 3, &last, 1),
-                        [None, None]
-                    );
-                    let all = queue::exact_render_deps(1, exact, &h, busy, retired, 3, &last, 1);
-                    for pair in 0..2 {
-                        let newest = last[pair].filter(|_| busy[pair]).map(|(q, t)| (q, t, 1));
-                        assert_eq!(all[pair], newest);
-                    }
-                    let g17p =
-                        queue::exact_render_deps(p | 1, false, &h, busy, retired, 3, &last, 1);
-                    assert_eq!(g17p, all);
-                }
-            }
-        }
-    }
-
-    /// A render packet with its tiling and fragment render priors, for `ring::number_cmd`.
-    fn exact_render(ta: u64, frag: u64) -> ring::DecodedCmd {
-        let mut cmd = exact_cmd(true, 0);
-        cmd.render.ta_prior_render = ta;
-        cmd.render.frag_prior_render = frag;
-        cmd
-    }
-
-    /// A render's exact render prefix (DRM_AURORA_FEAT_EXACT_RENDER_PRIOR), tiling or fragment,
-    /// must end at a render before it in the ring, never at itself or a later one: else it is
-    /// refused with EINVAL and the count does not move. The render then takes the next ordinal.
-    #[test]
-    fn test_exact_render_prior_numbering() {
-        let p = ring::PRIOR_ORDINAL;
-        let mut ord = 0u64;
-        /* The queue's first render may name no earlier render. */
-        for (ta, frag) in [(p | 1, 0), (0, p | 1)] {
-            let mut c = exact_render(ta, frag);
-            assert_eq!(ring::number_cmd(&mut c, &mut ord).err(), Some(EINVAL));
-            assert_eq!((c.render_ord, ord), (0, 0));
-        }
-        /* R1 R2 R3(ta <= 2) R4(frag <= 3, ta 1) R5(ta <= 4, frag <= 2) */
-        let ok: [(u64, u64); 5] = [(0, 0), (1, 1), (p | 2, 0), (1, p | 3), (p | 4, p | 2)];
-        for (i, &(ta, frag)) in ok.iter().enumerate() {
-            let mut c = exact_render(ta, frag);
-            assert!(ring::number_cmd(&mut c, &mut ord).is_ok());
-            assert_eq!(c.render_ord, i as u64 + 1);
-        }
-        assert_eq!(ord, 5);
-        /* R6 naming itself or a later render, by either stage: refused, the count stays. */
-        for (ta, frag) in [(p | 6, 0), (0, p | 6), (p | 5, p | 7), (p | 9, 1)] {
-            let mut c = exact_render(ta, frag);
-            assert_eq!(ring::number_cmd(&mut c, &mut ord).err(), Some(EINVAL));
-            assert_eq!((c.render_ord, ord), (0, 5));
-        }
-        let mut c = exact_render(p | 5, p | 5);
-        assert!(ring::number_cmd(&mut c, &mut ord).is_ok());
-        assert_eq!((c.render_ord, ord), (6, 6));
-    }
-
-    #[test]
-    fn test_cross_pair_prior_adjacent_and_split() {
-        let p = ring::PRIOR_ORDINAL;
-        let mut cmd = exact_render(p | 3, p | 5);
-        cmd.render_ord = 6;
-        assert_eq!(queue::cross_pair_prior(&cmd, true), ring::PriorRender::All);
-        cmd.render_ord = 7;
-        assert_eq!(
-            queue::cross_pair_prior(&cmd, true),
-            ring::PriorRender::Prefix(5)
-        );
-        assert_eq!(queue::cross_pair_prior(&cmd, false), ring::PriorRender::All);
-        cmd.render.ta_prior_render = 1;
-        assert_eq!(queue::cross_pair_prior(&cmd, true), ring::PriorRender::All);
-    }
-
-    /// On M5 a render's tiling kick waits for the union of its tiling and fragment render priors
-    /// (`queue::render_prior`), never for fewer renders than either names: 1 on either stage
-    /// wins, else the longer prefix, else the one given. Where the queue does not look a prefix
-    /// up (`exact` false: other tiers, or no footprint), any prefix is 1. Its barriers cover the
-    /// renders they name from footprint ordering (`queue::overlap_after`): 1 covers every
-    /// earlier render, a prefix renders 1 to n, 0 none.
-    #[test]
-    fn test_exact_render_prior_union() {
-        use ring::PriorRender::{All, None as No, Prefix};
-        let p = ring::PRIOR_ORDINAL;
-        let cases: [(u64, u64, ring::PriorRender); 11] = [
-            (0, 0, No),
-            (1, 0, All),
-            (0, 1, All),
-            (p | 3, 1, All),
-            (1, p | 3, All),
-            (p | 3, 0, Prefix(3)),
-            (0, p | 2, Prefix(2)),
-            /* A tiling prefix past the fragment one (Borealis resolves them apart). */
-            (p | 5, p | 3, Prefix(5)),
-            (p | 3, p | 5, Prefix(5)),
-            /* A value the decoder refuses is taken as 1. */
-            (2, 0, All),
-            (0, p, All),
-        ];
-        for &(ta, frag, want) in cases.iter() {
-            assert_eq!(queue::render_prior(ta, frag, true), want);
-            assert_eq!(queue::render_prior(frag, ta, true), want);
-            let legacy = match want {
-                Prefix(_) => All,
-                w => w,
-            };
-            assert_eq!(queue::render_prior(ta, frag, false), legacy);
-        }
-        /* Never fewer renders than either stage names. */
-        for ta in [0, 1, p | 1, p | 4, p | 9] {
-            for frag in [0, 1, p | 2, p | 4, p | 7] {
-                let u = queue::render_prior(ta, frag, true);
-                for v in [ta, frag] {
-                    let within = match (ring::PriorRender::of(v), u) {
-                        (_, All) | (Some(No), _) => true,
-                        (Some(Prefix(a)), Prefix(b)) => b >= a,
-                        _ => false,
-                    };
-                    assert!(within);
-                }
-            }
-        }
-        assert_eq!(queue::overlap_after(No), Some(0));
-        assert_eq!(queue::overlap_after(All), None);
-        assert_eq!(queue::overlap_after(Prefix(4)), Some(4));
-        /* A prefix covers renders 1 to n alone: a later one in flight is still ordered by its
-         * footprint; so is every render for 0, and an unnumbered one always. */
-        assert!(!queue::uncovered(3, 4));
-        assert!(!queue::uncovered(4, 4));
-        assert!(queue::uncovered(5, 4));
-        assert!(queue::uncovered(1, 0));
-        assert!(queue::uncovered(0, 4));
-        assert!(queue::uncovered(0, 0));
-    }
-
-    /// One render of `FsHist` looked up whole (`FsLookup::Wait`).
-    fn fs_wait(ord: u64, qid: u32, stamp: u64) -> queue::FsLookup {
-        queue::FsLookup::Wait(fs_entry(ord, qid, stamp, 5))
-    }
-
-    /// Exercise each pair as the other pair for prefix selection. The kick on
-    /// the consumer's own pair still waits for its newest fragment.
-    #[test]
-    fn test_exact_render_prefix_waits_both_pairs() {
-        let mut h = ok!(queue::FsHist::new());
-        let (q0, q1) = (11u32, 22u32);
-        for ord in 1..=6u64 {
-            let pair = ((ord - 1) % 2) as usize;
-            h.push(pair, fs_entry(ord, [q0, q1][pair], ord.div_ceil(2), 5));
-        }
-        let newest = [Some((q0, 1005u64)), Some((q1, 1006u64))];
-        let wait = |pair: usize, n: u64, retired: u64| {
-            queue::exact_tiling_wait(h.lookup(pair, n, retired, 5), newest[pair], None)
-        };
-        /* Own pair 0 and other pair 1, nothing retired. */
-        assert_eq!(h.lookup(0, 3, 0, 5), fs_wait(3, q0, 2));
-        assert_eq!(wait(0, 3, 0), Some((q0, 1003)));
-        assert_eq!(wait(1, 3, 0), Some((q1, 1002)));
-        assert_eq!(wait(0, 4, 0), Some((q0, 1003)));
-        assert_eq!(wait(1, 4, 0), Some((q1, 1004)));
-        /* Renders past the prefix (R5, R6) are not waited for on either pair. */
-        for n in 1..=4u64 {
-            for pair in 0..2 {
-                assert_ne!(wait(pair, n, 0), newest[pair]);
-            }
-        }
-        /* The whole history is each pair's newest, as 1. */
-        assert_eq!(wait(0, 6, 0), newest[0]);
-        assert_eq!(wait(1, 6, 0), newest[1]);
-        /* R1 on pair 0 (stamp 1) retired, R3 running: the prefix ending at R2 waits on pair 0
-         * for nothing, on pair 1 for R2; one ending at R3 still for R3 on pair 0. */
-        assert_eq!(wait(0, 2, 1), None);
-        assert_eq!(wait(1, 2, 0), Some((q1, 1002)));
-        assert_eq!(wait(0, 3, 1), Some((q0, 1003)));
-        /* A prefix render running on the render's own pair is never skipped. */
-        for n in 1..=6u64 {
-            let own = h.lookup(0, n, 0, 5);
-            assert!(matches!(own, queue::FsLookup::Wait(_)));
-            assert!(queue::exact_tiling_wait(own, newest[0], None).is_some());
-        }
-    }
-
-    /// The other-pair overlap check is not suppressed by an exact prefix: a later render in
-    /// flight past the prefix whose attachments the render overlaps is still waited for, class
-    /// 2, on either pair, the later of it and the prefix's render on one pair (renders of a pair
-    /// end in order). Without a prefix render on the pair, the overlap alone. An unnumbered
-    /// overlap is not placed: the pair's newest.
-    #[test]
-    fn test_exact_render_prefix_keeps_overlaps() {
-        let (q0, q1) = (11u32, 22u32);
-        let newest = Some((q1, 1006u64));
-        /* Prefix n = 3: R2 on pair 1 is its render there, R6 past it overlaps. */
-        assert_eq!(
-            queue::exact_tiling_wait(fs_wait(2, q1, 1), newest, Some((6, (q1, 1006)))),
-            Some((q1, 1006))
-        );
-        assert_eq!(
-            queue::exact_tiling_wait(fs_wait(2, q1, 1), newest, Some((4, (q1, 1004)))),
-            Some((q1, 1004))
-        );
-        /* No overlap: the prefix's render alone. */
-        assert_eq!(
-            queue::exact_tiling_wait(fs_wait(2, q1, 1), newest, None),
-            Some((q1, 1002))
-        );
-        /* The prefix's renders on the pair retired (or none ran): the overlap alone. */
-        assert_eq!(
-            queue::exact_tiling_wait(queue::FsLookup::Skip, newest, Some((4, (q1, 1004)))),
-            Some((q1, 1004))
-        );
-        assert_eq!(
-            queue::exact_tiling_wait(queue::FsLookup::Skip, newest, None),
-            None
-        );
-        /* The same on the render's own pair. */
-        assert_eq!(
-            queue::exact_tiling_wait(fs_wait(3, q0, 2), Some((q0, 1005)), Some((5, (q0, 1005)))),
-            Some((q0, 1005))
-        );
-        /* The later of the two by ordinal, whichever it is. */
-        assert_eq!(
-            queue::exact_tiling_wait(fs_wait(5, q0, 3), Some((q0, 1007)), Some((4, (q0, 1004)))),
-            Some((q0, 1005))
-        );
-        /* An unnumbered overlap: the pair's newest, whatever the prefix gives. */
-        for look in [
-            fs_wait(2, q1, 1),
-            queue::FsLookup::Skip,
-            queue::FsLookup::Fallback,
-        ] {
-            assert_eq!(
-                queue::exact_tiling_wait(look, newest, Some((0, (q1, 1003)))),
-                newest
-            );
-        }
-        /* Pair choice: the renders a prefix covers take no part (`queue::uncovered`), so a render
-         * overlapping R2 (pair 1, covered) and R5 (pair 0, past n = 3) joins pair 0. */
-        let mut cmd = exact_render(ring::PRIOR_ORDINAL | 3, 0);
-        cmd.attachments.ranges[0] = (0x1000, 0x2000);
-        cmd.attachments.count = 1;
-        let me = ok!(queue::Footprint::of(&cmd));
-        let mut other = exact_render(0, 0);
-        other.attachments.ranges[0] = (0x1800, 0x1900);
-        other.attachments.count = 1;
-        let theirs = ok!(queue::Footprint::of(&other));
-        /* (pair, place, ordinal) */
-        let live = [(1usize, 9u64, 2u64), (0usize, 8u64, 5u64)];
-        let (lv, th) = (&live, &theirs);
-        let after = move |n: u64| {
-            lv.iter()
-                .filter(move |e| queue::uncovered(e.2, n))
-                .map(move |e| (e.0, e.1, th))
-        };
-        assert_eq!(queue::render_join(&me, after(3)), Some(0));
-        assert_eq!(queue::render_join(&me, after(0)), Some(1));
-        assert_eq!(queue::render_join(&me, after(5)), None);
-    }
-
-    /// Where the history cannot tell (a prefix render overwritten, of another reset generation,
-    /// unnumbered, or no history), the render's tiling kick waits for the pair's newest render,
-    /// as 1 does, on its own pair as on the other; with 1, and wherever the queue does not look
-    /// a prefix up, it is 1.
-    #[test]
-    fn test_exact_render_prefix_falls_back() {
-        let mut h = ok!(queue::FsHist::new());
-        let n_hist = queue::FS_HIST as u64;
-        for ord in 1..=n_hist + 2 {
-            h.push(0, fs_entry(ord, 11, ord, 9));
-        }
-        let newest = Some((11u32, 4242u64));
-        let wait =
-            |n: u64, rgen: u64| queue::exact_tiling_wait(h.lookup(0, n, 0, rgen), newest, None);
-        /* Overwritten. */
-        assert_eq!(wait(1, 9), newest);
-        assert_eq!(wait(2, 9), newest);
-        assert_eq!(wait(3, 9), Some((11, 1003)));
-        /* Another reset generation. */
-        assert_eq!(wait(3, 10), newest);
-        /* Fallback covers any overlap too. */
-        assert_eq!(
-            queue::exact_tiling_wait(h.lookup(0, 1, 0, 9), newest, Some((9, (11, 1009)))),
-            newest
-        );
-        /* No history, an unnumbered render. */
-        let mut e = ok!(queue::FsHist::new());
-        assert_eq!(e.lookup(1, 5, 0, 9), queue::FsLookup::Fallback);
-        e.push(1, fs_entry(0, 22, 1, 9));
-        assert_eq!(e.lookup(1, 5, 0, 9), queue::FsLookup::Fallback);
-        assert_eq!(
-            queue::exact_tiling_wait(e.lookup(1, 5, 0, 9), Some((22, 77)), None),
-            Some((22, 77))
-        );
-        /* `pick` is `lookup` without the render. */
-        for n in [1, 2, 3, n_hist + 2] {
-            for rgen in [9, 10] {
-                let want = match h.lookup(0, n, 0, rgen) {
-                    queue::FsLookup::Wait(e) => queue::FsPick::Wait(e.fs_qid, e.kick_ts),
-                    queue::FsLookup::Skip => queue::FsPick::Skip,
-                    queue::FsLookup::Fallback => queue::FsPick::Fallback,
-                };
-                assert_eq!(h.pick(0, n, 0, rgen), want);
-            }
-        }
-        /* 1, and a prefix where the queue does not look it up, are 1: covered from footprint
-         * ordering entirely, waiting for each pair's newest. */
-        let p = ring::PRIOR_ORDINAL;
-        assert_eq!(queue::render_prior(1, 0, true), ring::PriorRender::All);
-        assert_eq!(queue::render_prior(p | 3, 0, false), ring::PriorRender::All);
-        assert_eq!(
-            queue::overlap_after(queue::render_prior(p | 3, 0, false)),
-            None
-        );
+    fn test_other_pair_render_prior() {
+        let mut c = ring::DecodedCmd::zeroed();
+        c.rseq = 7;
+        assert_eq!(queue::cross_pair_prior(&c, true), Some(0));
+        c.render.frag_prior_render = 4;
+        assert_eq!(queue::cross_pair_prior(&c, true), Some(3));
+        assert_eq!(queue::cross_pair_prior(&c, false), None);
+        c.render.ta_prior_render = 2;
+        assert_eq!(queue::cross_pair_prior(&c, true), Some(5));
+        c.render.frag_prior_render = 1;
+        assert_eq!(queue::cross_pair_prior(&c, true), None);
+        c.render.frag_prior_render = 0;
+        c.render.ta_prior_render = 7;
+        assert_eq!(queue::cross_pair_prior(&c, true), None);
     }
 
     #[test]
@@ -12101,5 +11738,1617 @@ mod tests {
             assert_eq!(mb.holds_at_lock(i), 0);
         }
         assert_eq!(mb.holds.get(), 0);
+    }
+
+    /// A ray-query entry with `layout` and Mesa's G17P tables (`hk_queue.c`: 0x4000 bytes at
+    /// `pool`, entries 1..113, default program 0x10010020000 with control 0x16000000000).
+    fn mesa_ray_query(layout: u64, pool: u64) -> uapi::drm_aurora_ray_query {
+        uapi::drm_aurora_ray_query {
+            scs_layout: layout,
+            auxiliary: 0,
+            pad: 0,
+            intersection_pool: pool,
+            intersection_pool_bytes: 0x4000,
+            intersection_first: 1,
+            intersection_count: 112,
+            intersection_default_program: 0x100_1002_0000,
+            intersection_default_control: 0x160_0000_0000,
+        }
+    }
+
+    /// Gen1 scratch of Mesa's three G17P ray-query layouts (`hk_gen1_ray_query_scs_layout`)
+    /// sized as stock sizes it (g17/fw/compute.rs `ScratchRequest::new`): 791 pages per core is
+    /// stock's own compute-pool test value (g17/fw/compute_pool.rs:73-78), 989 its sizing note
+    /// for Mesa's layout (g16/hw.rs:1386-1391); its words are the native formulas.
+    #[test]
+    fn test_rt_gen1_scratch_matches_stock() {
+        let cases: [(u64, u16, u64, u64, u64); 4] = [
+            (0x0028_0000_6000_0070, 791, 0x40317, 0x160_0000, 0x70),
+            (0x0058_0000_6001_0070, 827, 0x4033b, 0x160_0000, 0x70),
+            (0x0130_0000_6001_0070, 989, 0x403dd, 0x160_0000, 0x70),
+            /* Stock's descriptor fixture: one clique, depth 8, one user byte. */
+            ((1 << 32) | (1 << 24) | 8, 90, 0x1005a, 0x101_0000, 8),
+        ];
+        for (layout, pages, size, window, stack) in cases {
+            let s = ok!(rt::Gen1Scratch::new(layout));
+            assert!(s.enabled());
+            assert_eq!(s.pages(), pages);
+            assert_eq!(s.size_word(), size);
+            assert_eq!(s.window_word(), window);
+            assert_eq!(s.stack_word(), stack);
+            assert_eq!(s.tail_word(rt::G17P_TAIL), 8);
+        }
+        /* Depth and cliques without a payload ask for nothing: the disabled words. */
+        let none = ok!(rt::Gen1Scratch::new(0x6000_0070));
+        assert!(!none.enabled());
+        assert_eq!(
+            (
+                none.size_word(),
+                none.window_word(),
+                none.stack_word(),
+                none.tail_word(8)
+            ),
+            (0, 0xff_0000, 8, 0)
+        );
+        /* More pages than the 16-bit request holds. */
+        assert!(rt::Gen1Scratch::new(0xffff_ffff_ffff_ffff).is_err());
+    }
+
+    /// G17P compute pools for a dispatch's scratch, stock's `compute_pool` tests
+    /// (g17/fw/compute_pool.rs:52-88).
+    #[test]
+    fn test_rt_g17p_compute_blocks_match_stock() {
+        assert_eq!(rt::g17p_compute_blocks(5, 0), Ok(21));
+        assert_eq!(rt::g17p_compute_blocks(16, 0), Ok(48));
+        assert_eq!(rt::g17p_compute_blocks(20, 791), Ok(60 + 63));
+        assert_eq!(rt::g17p_compute_blocks(5, 791), Ok(21 + 16));
+        assert_eq!(rt::g17p_compute_blocks(400, 0), Err(E2BIG));
+        assert_eq!(rt::g17p_compute_blocks(0, 0), Err(EINVAL));
+        /* Mesa's default layout on the A18 Pro's five and six cores. */
+        assert_eq!(rt::g17p_compute_blocks(5, 989), Ok(41));
+        assert_eq!(rt::g17p_compute_blocks(6, 989), Ok(45));
+    }
+
+    /// Intersection tables and the compute and render-stage rules (stock `IntersectionTables`,
+    /// g17/fw/compute.rs:270-355; `RayQueryStage::parse`, g17/fw/render_rt.rs:35-46): Mesa's
+    /// tables give AGXMetalG17P's six words; malformed ones, a compute auxiliary word on G17P, a
+    /// stage with scratch but no tables, and a set pad are refused.
+    #[test]
+    fn test_rt_tables_and_ray_rules() {
+        let layout = 0x0130_0000_6001_0070;
+        let q = mesa_ray_query(layout, 0x10_0040_0000);
+        let c = ok!(rt::ComputeRay::new(&q, rt::Tier::G17p));
+        assert!(c.traces() && c.scratch());
+        assert_eq!(
+            c.tables.gen1_words(),
+            [
+                0x10_0040_0080,
+                0xc000_3800,
+                0x6f_0000_0000,
+                0x3feff,
+                0x100_1002_0000,
+                0x160_0000_0000
+            ]
+        );
+        assert_eq!(
+            rt::ComputeRay::new(&q, rt::Tier::None).err(),
+            Some(EOPNOTSUPP)
+        );
+        let none = rt::ComputeRay::default();
+        assert!(!none.traces() && none.tables.gen1_words() == [0; 6]);
+        let bad = |edit: &dyn Fn(&mut uapi::drm_aurora_ray_query)| {
+            let mut b = q;
+            edit(&mut b);
+            rt::ComputeRay::new(&b, rt::Tier::G17p).err()
+        };
+        assert_eq!(bad(&|b| b.intersection_pool += 0x1000), Some(EINVAL));
+        assert_eq!(bad(&|b| b.intersection_count = 0), Some(EINVAL));
+        assert_eq!(bad(&|b| b.intersection_count = 128), Some(EINVAL));
+        assert_eq!(bad(&|b| b.intersection_default_control = 0), Some(EINVAL));
+        assert_eq!(bad(&|b| b.pad = 1), Some(EINVAL));
+        assert_eq!(bad(&|b| b.auxiliary = 8), Some(EINVAL));
+        assert_eq!(bad(&|b| b.auxiliary = 4), Some(EINVAL));
+        /* No tables, no other table word. */
+        assert_eq!(
+            bad(&|b| {
+                b.intersection_pool = 0;
+                b.intersection_pool_bytes = 0;
+            }),
+            Some(EINVAL)
+        );
+        /* A render stage: tables and scratch together, its auxiliary word 8..=32. */
+        assert!(ok!(rt::StageRay::new(&q)).enabled());
+        let mut aux = q;
+        aux.auxiliary = 32;
+        assert!(rt::StageRay::new(&aux).is_ok());
+        let mut lone = q;
+        lone.scs_layout = 0;
+        assert_eq!(rt::StageRay::new(&lone).err(), Some(EINVAL));
+        let zero: uapi::drm_aurora_ray_query = Default::default();
+        assert!(!ok!(rt::StageRay::new(&zero)).enabled());
+    }
+
+    /// A G17P dispatch with ray-traversal scratch: the SCS enable `0x017d9 = 1` first, every
+    /// checkpoint one later, the table and scratch words where the disabled ones were (stock
+    /// `ComputeDescriptor::write_zeroed`, g17/fw/compute.rs:413-470, 647-668), and its kick
+    /// header bit 61 with the first array binding one longer (g17/fw/kick.rs:475, 501-503;
+    /// `register_bindings`, g17/fw/compute.rs:736-751).
+    #[test]
+    fn test_g17p_compute_ray_words_and_kick() {
+        let mut d = [0u8; 0x1000];
+        let regs = |d: &[u8]| -> KVec<(u32, u64)> {
+            let n = usize::from(u16::from_le_bytes([*ok!(d.get(0x748)), *ok!(d.get(0x749))]));
+            let mut v = KVec::new();
+            for i in 0..n {
+                let o = 0x40 + i * 12;
+                let r = u32::from_le_bytes([
+                    *ok!(d.get(o)),
+                    *ok!(d.get(o + 1)),
+                    *ok!(d.get(o + 2)),
+                    *ok!(d.get(o + 3)),
+                ]);
+                let mut w = [0u8; 8];
+                w.copy_from_slice(ok!(d.get(o + 4..o + 12)));
+                ok!(v.push((r, u64::from_le_bytes(w)), GFP_KERNEL));
+            }
+            v
+        };
+        let ckpt = |d: &[u8]| -> [u16; 4] {
+            [0x18, 0x1a, 0x1c, 0x1e].map(|o| {
+                u16::from_le_bytes([
+                    d.get(o).copied().unwrap_or(0),
+                    d.get(o + 1).copied().unwrap_or(0),
+                ])
+            })
+        };
+        let mut args = cmd::SksmComputeArgs {
+            desc_low_va: 0x70_0404_0000,
+            preempt_gva: 0x70_0410_0000,
+            operand_gva: 0x70_0412_0000,
+            usage_gva: 0x70_0411_0000,
+            usage_fw_va: 0xffff_fc20_0050_0000,
+            cdm_base_va: 0x5a_fd00_0000,
+            cdm_end_va: 0x5a_fd00_0200,
+            sampler_heap_va: 0,
+            sampler_count: 0,
+            usc_exec_base: 0x100_0000_0000,
+            work_state_va: 0xffff_fc20_0060_0000,
+            work_state_word: 0,
+            free_list_slot: 1,
+            free_list_control_va: 0xffff_fc20_0070_0000,
+            stamp_va: 0xffff_fc20_0080_0300,
+            aux_stamp_va: 0xffff_fc20_0080_0308,
+            status_va: [0xffff_fc20_0080_0310, 0xffff_fc20_0080_0318],
+            ts_start_va: 0xffff_fc20_0090_0000,
+            ts_end_va: 0xffff_fc20_0090_0008,
+            qid: 1,
+            context_id: 6,
+            context_generation: 1,
+            kick_ts: 1,
+            kick_count: 0,
+            parent_pipelined: true,
+            stamp_val: 0x100,
+            num_clusters: 1,
+            matrix_ops: false,
+            resource_control: resources::DEFAULT_RESOURCE_CONTROL,
+            resource_policy: resources::DEFAULT_RESOURCE_POLICY,
+            g17d: false,
+            ray: rt::ComputeRay::default(),
+        };
+        cmd::encode_sksm_compute_g17p(&mut d, &args);
+        let plain = regs(&d);
+        assert_eq!(ckpt(&d), [39, 40, 40, 41]);
+        assert_eq!(plain.len(), 41);
+        assert!(plain.iter().all(|&(r, _)| r != 0x017d9));
+        args.ray = ok!(rt::ComputeRay::new(
+            &mesa_ray_query(0x0130_0000_6001_0070, 0x10_0040_0000),
+            rt::Tier::G17p
+        ));
+        cmd::encode_sksm_compute_g17p(&mut d, &args);
+        let rq = regs(&d);
+        assert_eq!(ckpt(&d), [40, 41, 41, 42]);
+        assert_eq!(rq.len(), 42);
+        assert_eq!(rq.first().copied(), Some((0x017d9, 1)));
+        let value = |r: u32| rq.iter().find(|&&(x, _)| x == r).map(|&(_, v)| v);
+        assert_eq!(value(0x1a089), Some(0x10_0040_0080));
+        assert_eq!(value(0x1a091), Some(0xc000_3800));
+        assert_eq!(value(0x1a059), Some(0x6f_0000_0000));
+        assert_eq!(value(0x1a061), Some(0x3feff));
+        assert_eq!(value(0x1a0b9), Some(0x100_1002_0000));
+        assert_eq!(value(0x1a0c1), Some(0x160_0000_0000));
+        assert_eq!(value(0x101d1), Some(0x403dd));
+        assert_eq!(value(0x0d479), Some(8));
+        assert_eq!(value(0x1a0e9), Some(0x70));
+        assert_eq!(value(0x1a141), Some(0));
+        assert_eq!(value(0x107a1), Some(0x160_0000));
+        /* Everything else in order, as without scratch. */
+        assert!(rq
+            .iter()
+            .skip(1)
+            .zip(plain.iter())
+            .all(|(&(a, _), &(b, _))| a == b));
+        let mut ke = [0u8; 0x200];
+        for scs in [false, true] {
+            cmd::encode_sksm_kick_entry(
+                &mut ke,
+                33,
+                2,
+                1,
+                0,
+                true,
+                &[],
+                0xffff_fc20_0010_0000,
+                0x70_0404_0000,
+                0xffff_fc20_0020_0000,
+                32,
+                6,
+                false,
+                false,
+                false,
+                scs,
+            );
+            let hdr = u64::from_le_bytes([ke[0], ke[1], ke[2], ke[3], ke[4], ke[5], ke[6], ke[7]]);
+            let r0 = u64::from_le_bytes([
+                ke[0x150], ke[0x151], ke[0x152], ke[0x153], ke[0x154], ke[0x155], ke[0x156],
+                ke[0x157],
+            ]);
+            assert_eq!(hdr >> 61 & 1, u64::from(scs));
+            assert_eq!(r0 >> 43, 39 + u64::from(scs));
+        }
+    }
+
+    /// Gen2 (M5) scratch as stock sizes and encodes it (g17/fw/m5/compute.rs `ScratchRequest`,
+    /// 192-243). The values are those of stock's code built for the host on the same layouts:
+    /// Mesa's M5 layout, stock's descriptor fixture, two levels (a third level's state), Mesa's
+    /// G17P layouts read as Gen2 (cliques alone enable it, unlike Gen1), and a deep stack.
+    #[test]
+    fn test_rt_gen2_scratch_matches_stock() {
+        let cases: [(u64, u16, u64, u64, u64, u64); 6] = [
+            (
+                0x0080_0000_2801_00e8,
+                0x2d8,
+                0x302d8,
+                0x128_0000,
+                0xe8,
+                0x12d_4000,
+            ),
+            (
+                (1 << 32) | (1 << 24) | 8,
+                0x6a,
+                0x1006a,
+                0x101_0000,
+                8,
+                0x6_8800,
+            ),
+            (0x0102_0008, 0x6a, 0x1006a, 0x101_0000, 8, 0x306_8800),
+            (
+                0x0130_0000_6001_0070,
+                0x3f3,
+                0x403f3,
+                0x160_0000,
+                0x70,
+                0x13e_c000,
+            ),
+            (0x6000_0070, 0x309, 0x40309, 0x160_0000, 0x70, 0x30_8000),
+            (
+                0x0001_0101_0400,
+                0xaa,
+                0x100aa,
+                0x101_0000,
+                0x400,
+                0x10a_8000,
+            ),
+        ];
+        for (layout, pages, size, window, stack, driver) in cases {
+            let s = ok!(rt::Gen2Scratch::new(layout));
+            assert!(s.enabled());
+            assert_eq!(
+                (
+                    s.pages(),
+                    s.size_word(),
+                    s.window_word(),
+                    s.stack_word(),
+                    s.driver_word()
+                ),
+                (pages, size, window, stack, driver)
+            );
+        }
+        /* No cliques, no scratch: the disabled words. */
+        let none = ok!(rt::Gen2Scratch::new(0x0001_0000_00ff_ffff));
+        assert!(!none.enabled());
+        assert_eq!(
+            (
+                none.pages(),
+                none.size_word(),
+                none.window_word(),
+                none.stack_word(),
+                none.driver_word()
+            ),
+            (0, 0, 0xff_0000, 8, 0)
+        );
+        /* The driver section's end past 24 bits; more pages than 16 bits hold. */
+        assert_eq!(rt::Gen2Scratch::new(0x0100_ffff).err(), Some(EINVAL));
+        assert_eq!(rt::Gen2Scratch::new(0xffff_ff00_0000).err(), Some(EINVAL));
+    }
+
+    /// An M5 dispatch's ray state (stock g17/command.rs:1003-1060): tables and Gen2 scratch
+    /// independent, the auxiliary allocation only with scratch and otherwise unchecked, the
+    /// reserved word zero; the table words stock's (`IntersectionTables::words`); every M5 takes
+    /// compute ray queries and no render stage (`render_ray_query: false`).
+    #[test]
+    fn test_rt_m5_compute_ray_rules() {
+        let mut q = mesa_ray_query(0x0080_0000_2801_00e8, 0x10_0040_0000);
+        q.auxiliary = 16;
+        let c = ok!(rt::ComputeRay::new(&q, rt::Tier::M5));
+        assert!(c.traces() && c.scratch() && !c.gen1.enabled());
+        assert_eq!((c.gen2.pages(), c.auxiliary), (0x2d8, 16));
+        assert_eq!(
+            c.tables.m5_words(),
+            [
+                0x8_0010_0040_0080,
+                0xc000_3800,
+                0x10_0040_0000,
+                1,
+                0x100_1002_0000,
+                0x160_0000_0000
+            ]
+        );
+        let edit = |f: &dyn Fn(&mut uapi::drm_aurora_ray_query)| {
+            let mut b = q;
+            f(&mut b);
+            rt::ComputeRay::new(&b, rt::Tier::M5)
+        };
+        assert!(edit(&|b| b.auxiliary = 0x1000).is_ok());
+        assert_eq!(edit(&|b| b.pad = 1).err(), Some(EINVAL));
+        assert_eq!(edit(&|b| b.scs_layout = 0x0100_ffff).err(), Some(EINVAL));
+        assert_eq!(edit(&|b| b.scs_layout = 0).err(), Some(EINVAL));
+        let tables = ok!(edit(&|b| {
+            b.scs_layout = 0;
+            b.auxiliary = 0;
+        }));
+        assert!(tables.traces() && !tables.scratch());
+        let lone = ok!(edit(&|b| {
+            b.intersection_pool = 0;
+            b.intersection_pool_bytes = 0;
+            b.intersection_first = 0;
+            b.intersection_count = 0;
+            b.intersection_default_program = 0;
+            b.intersection_default_control = 0;
+        }));
+        assert!(lone.scratch() && !lone.tables.enabled());
+        assert_eq!(lone.tables.m5_words(), [0; 6]);
+        assert_eq!(edit(&|b| b.intersection_count = 0).err(), Some(EINVAL));
+        let mut m5 = 0;
+        for spec in crate::chip::CHIPS.iter().filter(|s| s.is_m5_family()) {
+            assert_eq!(ring::rt_tier(spec), rt::Tier::M5);
+            assert!(!ring::render_ray(spec));
+            m5 += 1;
+        }
+        assert_eq!(m5, 3);
+    }
+
+    /// An M5 dispatch with ray-query scratch, with and without matrix: `0x17e1 = 1` first (before
+    /// matrix's `0x17f1`), `0x17d9 = 1` before matrix's `0x17e9` ahead of `0x10099`, every
+    /// checkpoint two later, the table and scratch words where the disabled ones were, and its
+    /// kick entry's bit 61 and first array binding (stock g17/fw/m5/compute.rs
+    /// `RegisterArgs::write`, `bindings`, 300-470). The same words as stock's encoder on these
+    /// inputs (word compare).
+    #[test]
+    fn test_m5_compute_ray_words_and_kick() {
+        let mut d = [0u8; 0x1000];
+        let regs = |d: &[u8]| -> KVec<(u32, u64)> {
+            let n = usize::from(u16::from_le_bytes([*ok!(d.get(0x748)), *ok!(d.get(0x749))]));
+            let mut v = KVec::new();
+            for i in 0..n {
+                let o = 0x40 + i * 12;
+                let r = u32::from_le_bytes([
+                    *ok!(d.get(o)),
+                    *ok!(d.get(o + 1)),
+                    *ok!(d.get(o + 2)),
+                    *ok!(d.get(o + 3)),
+                ]);
+                let mut w = [0u8; 8];
+                w.copy_from_slice(ok!(d.get(o + 4..o + 12)));
+                ok!(v.push((r, u64::from_le_bytes(w)), GFP_KERNEL));
+            }
+            v
+        };
+        let ckpt = |d: &[u8]| -> [u16; 4] {
+            [0x18, 0x1a, 0x1c, 0x1e].map(|o| {
+                u16::from_le_bytes([
+                    d.get(o).copied().unwrap_or(0),
+                    d.get(o + 1).copied().unwrap_or(0),
+                ])
+            })
+        };
+        let mut q = mesa_ray_query(0x0080_0000_2801_00e8, 0x10_0040_0000);
+        q.auxiliary = 16;
+        let ray = ok!(rt::ComputeRay::new(&q, rt::Tier::M5));
+        for matrix_ops in [false, true] {
+            let m = u16::from(matrix_ops);
+            let mut args = cmd::SksmComputeArgs {
+                desc_low_va: 0x70_0404_0000,
+                preempt_gva: 0x11_0408_0000,
+                operand_gva: 0x11_040a_0000,
+                usage_gva: 0x11_0409_0000,
+                usage_fw_va: 0xffff_fc20_0050_0000,
+                cdm_base_va: 0x5a_fd00_0000,
+                cdm_end_va: 0x5a_fd00_0200,
+                sampler_heap_va: 0,
+                sampler_count: 0,
+                usc_exec_base: 0x100_0000_0000,
+                work_state_va: 0xffff_fc20_0060_0000,
+                work_state_word: 0,
+                free_list_slot: 32,
+                free_list_control_va: 0xffff_fc20_0070_0000,
+                stamp_va: 0xffff_fc20_0080_0300,
+                aux_stamp_va: 0xffff_fc20_0080_0308,
+                status_va: [0xffff_fc20_0080_0310, 0xffff_fc20_0080_0318],
+                ts_start_va: 0xffff_fc20_0090_0000,
+                ts_end_va: 0xffff_fc20_0090_0008,
+                qid: 32,
+                context_id: 6,
+                context_generation: 1,
+                kick_ts: 1,
+                kick_count: 0,
+                parent_pipelined: true,
+                stamp_val: 0x100,
+                num_clusters: 2,
+                matrix_ops,
+                resource_control: resources::DEFAULT_RESOURCE_CONTROL,
+                resource_policy: resources::DEFAULT_RESOURCE_POLICY,
+                g17d: false,
+                ray: rt::ComputeRay::default(),
+            };
+            cmd::encode_sksm_compute_m5(&mut d, &args);
+            let plain = regs(&d);
+            assert_eq!(ckpt(&d), [37 + 2 * m, 39 + 2 * m, 39 + 2 * m, 40 + 2 * m]);
+            let pv = |r: u32| plain.iter().find(|&&(x, _)| x == r).map(|&(_, v)| v);
+            assert_eq!(pv(0x1a089), Some(0));
+            assert_eq!(pv(0x101d1), Some(0));
+            assert_eq!(pv(0x0d479), Some(0));
+            assert_eq!(pv(0x1a0e9), Some(8));
+            assert_eq!(pv(0x1a141), Some(0));
+            assert_eq!(pv(0x107a1), Some(0xff_0000 | (u64::from(m) << 25)));
+            assert!(plain.iter().all(|&(r, _)| r != 0x17e1 && r != 0x17d9));
+            args.ray = ray;
+            cmd::encode_sksm_compute_m5(&mut d, &args);
+            let rq = regs(&d);
+            assert_eq!(ckpt(&d), [39 + 2 * m, 41 + 2 * m, 41 + 2 * m, 42 + 2 * m]);
+            assert_eq!(rq.len(), plain.len() + 2);
+            assert_eq!(rq.first().copied(), Some((0x17e1, 1)));
+            if matrix_ops {
+                assert_eq!(rq.get(1).copied(), Some((0x17f1, 1)));
+            }
+            let at = |r: u32| rq.iter().position(|&(x, _)| x == r);
+            let last = ok!(at(0x10099));
+            assert_eq!(at(0x17d9), Some(last - 1 - usize::from(matrix_ops)));
+            if matrix_ops {
+                assert_eq!(at(0x17e9), Some(last - 1));
+            }
+            let value = |r: u32| rq.iter().find(|&&(x, _)| x == r).map(|&(_, v)| v);
+            assert_eq!(value(0x17d9), Some(1));
+            assert_eq!(value(0x1a089), Some(0x8_0010_0040_0080));
+            assert_eq!(value(0x1a091), Some(0xc000_3800));
+            assert_eq!(value(0x1a059), Some(0x10_0040_0000));
+            assert_eq!(value(0x1a061), Some(1));
+            assert_eq!(value(0x1a0b9), Some(0x100_1002_0000));
+            assert_eq!(value(0x1a0c1), Some(0x160_0000_0000));
+            assert_eq!(value(0x101d1), Some(0x302d8));
+            assert_eq!(value(0x0d479), Some(16));
+            assert_eq!(value(0x1a0e9), Some(0xe8));
+            assert_eq!(value(0x1a141), Some(0x12d_4000));
+            assert_eq!(value(0x107a1), Some(0x128_0000 | (u64::from(m) << 25)));
+            /* Everything else in order, as without scratch. */
+            let mut rest = rq.iter().filter(|&&(r, _)| r != 0x17e1 && r != 0x17d9);
+            assert!(plain
+                .iter()
+                .all(|&(a, _)| rest.next().map(|&(b, _)| b) == Some(a)));
+            let mut ke = [0u8; 0x200];
+            for scs in [false, true] {
+                cmd::encode_sksm_kick_entry(
+                    &mut ke,
+                    32,
+                    2,
+                    1,
+                    0,
+                    true,
+                    &[],
+                    0xffff_fc20_0010_0000,
+                    0x70_0404_0000,
+                    0xffff_fc20_0020_0000,
+                    32,
+                    6,
+                    true,
+                    false,
+                    matrix_ops,
+                    scs,
+                );
+                let hdr =
+                    u64::from_le_bytes([ke[0], ke[1], ke[2], ke[3], ke[4], ke[5], ke[6], ke[7]]);
+                let r0 = u64::from_le_bytes([
+                    ke[0x150], ke[0x151], ke[0x152], ke[0x153], ke[0x154], ke[0x155], ke[0x156],
+                    ke[0x157],
+                ]);
+                assert_eq!(hdr >> 61 & 1, u64::from(scs));
+                assert_eq!(hdr >> 63, u64::from(matrix_ops));
+                assert_eq!(
+                    r0 >> 43,
+                    37 + 2 * u64::from(scs) + 2 * u64::from(matrix_ops)
+                );
+            }
+        }
+    }
+
+    /// An M5 dispatch's pool holds its ray-query scratch: per enabled core the scratch pages,
+    /// their inventory and the auxiliary allocation (at least eight pages), and spill state's
+    /// twelve execution pages (stock `M5Policy::plan_compute_scs`, g17/render_resources.rs:
+    /// 370-401; `RenderBudget::{compute_scs_requirements, sizes}`, g17/fw/m5/pool_budget.rs:
+    /// 75-125). Reference values: that code of stock's built for the host on the same inputs,
+    /// (minimum, ideal, blocks, resource flags, pressure); without scratch, the plain plan's.
+    #[test]
+    fn test_m5_compute_scs_plan_matches_stock() {
+        let policy = ok!(j714s_policy());
+        let p16 = ok!(resources::M5Policy::new(&chip::M5_J714, &[0xff, 0xff], 10));
+        let mesa = ok!(rt::Gen2Scratch::new(0x0080_0000_2801_00e8)).pages();
+        let fixture = ok!(rt::Gen2Scratch::new((1 << 32) | (1 << 24) | 8)).pages();
+        #[allow(clippy::type_complexity)]
+        let cases: [(bool, [u32; 6], u8, u16, u32, u64, u64, usize, u64, u32); 16] = [
+            (
+                false,
+                [0, 0, 0, 0, 0, 64],
+                2,
+                0,
+                0,
+                0x180_0000,
+                0x380_0000,
+                14,
+                0x54b,
+                0xf5,
+            ),
+            (
+                false,
+                [0, 0, 0, 0, 0, 64],
+                2,
+                mesa,
+                0,
+                0x540_0000,
+                0x740_0000,
+                29,
+                0x54b,
+                0xf5,
+            ),
+            (
+                false,
+                [0, 0, 0, 0, 0, 64],
+                2,
+                mesa,
+                16,
+                0x540_0000,
+                0x740_0000,
+                29,
+                0x54b,
+                0xf5,
+            ),
+            (
+                false,
+                [0, 0, 0, 0, 0, 64],
+                2,
+                fixture,
+                300,
+                0x3c0_0000,
+                0x580_0000,
+                22,
+                0x54b,
+                0xf5,
+            ),
+            (
+                false,
+                [0, 0, 0, 0, 0, 64],
+                0,
+                mesa,
+                16,
+                0x5c0_0000,
+                0x7c0_0000,
+                31,
+                0x54b,
+                0xa3,
+            ),
+            (
+                false,
+                [0, 0, 0, 0, 0, 64],
+                0,
+                fixture,
+                300,
+                0x440_0000,
+                0x600_0000,
+                24,
+                0x54b,
+                0xa3,
+            ),
+            (
+                false,
+                [2048, 0, 0, 0, 0, 1024],
+                2,
+                mesa,
+                0,
+                0x840_0000,
+                0xec0_0000,
+                59,
+                0x94b,
+                0x200,
+            ),
+            (
+                false,
+                [2048, 0, 0, 0, 0, 1024],
+                2,
+                mesa,
+                16,
+                0x880_0000,
+                0xec0_0000,
+                59,
+                0x94b,
+                0x200,
+            ),
+            (
+                false,
+                [2048, 0, 0, 0, 0, 1024],
+                0,
+                mesa,
+                16,
+                0x900_0000,
+                0xf40_0000,
+                61,
+                0x94b,
+                0x200,
+            ),
+            (
+                false,
+                [2048, 0, 0, 0, 0, 1024],
+                2,
+                fixture,
+                300,
+                0x6c0_0000,
+                0xd00_0000,
+                52,
+                0x94b,
+                0x200,
+            ),
+            (
+                false,
+                [0, 0, 0, 0, 32768, 1024],
+                2,
+                mesa,
+                16,
+                0x5c0_0000,
+                0x740_0000,
+                29,
+                0x40054b,
+                0x102,
+            ),
+            (
+                true,
+                [0, 0, 0, 0, 0, 64],
+                2,
+                mesa,
+                16,
+                0x440_0000,
+                0x5c0_0000,
+                23,
+                0x54b,
+                0xf5,
+            ),
+            (
+                true,
+                [2048, 0, 0, 0, 0, 1024],
+                0,
+                mesa,
+                16,
+                0x740_0000,
+                0xc40_0000,
+                49,
+                0x94b,
+                0x200,
+            ),
+            (
+                true,
+                [0, 0, 0, 0, 32768, 1024],
+                2,
+                mesa,
+                0,
+                0x4c0_0000,
+                0x5c0_0000,
+                23,
+                0x40054b,
+                0x102,
+            ),
+            (
+                true,
+                [0, 0, 0, 0, 32768, 1024],
+                2,
+                mesa,
+                16,
+                0x4c0_0000,
+                0x600_0000,
+                24,
+                0x40054b,
+                0x102,
+            ),
+            (
+                true,
+                [0, 0, 0, 0, 32768, 1024],
+                0,
+                mesa,
+                16,
+                0x540_0000,
+                0x640_0000,
+                25,
+                0x40054b,
+                0xac,
+            ),
+        ];
+        for (small, p, prio, pages, aux, minimum, ideal, blocks, flags, pressure) in cases {
+            let pol = if small { &p16 } else { &policy };
+            let mut demand = pol.demand();
+            ok!(demand.include_compute(resources::ComputeStorage {
+                primary_bytes: p[0],
+                secondary_bytes: p[1],
+                linked_bytes: p[2],
+                minimum_primary_bytes: p[3],
+                threadgroup_bytes: p[4],
+                threads: p[5],
+            }));
+            let plan = ok!(pol.plan(&demand, prio, pages, aux));
+            assert_eq!(
+                (
+                    plan.minimum_bytes,
+                    plan.ideal_bytes,
+                    plan.geometry.blocks,
+                    plan.resource_control(),
+                    plan.pressure
+                ),
+                (minimum, ideal, blocks, flags, pressure)
+            );
+        }
+    }
+
+    /// A G17P compute graph still running a command with ray-traversal scratch is never killed
+    /// unless its context's compute failed (stock `exit_candidate`,
+    /// g17/queue/compute/exit.rs:100-121).
+    #[test]
+    fn test_graph_release_spares_traversal() {
+        use kernel::dma_fence::RawDmaFence;
+        use queue::{graph_release, GraphRelease};
+        assert_eq!(
+            graph_release(true, false, false, false, false, false, true),
+            GraphRelease::Quarantine { kill: false }
+        );
+        assert_eq!(
+            graph_release(true, false, false, false, false, true, true),
+            GraphRelease::Quarantine { kill: true }
+        );
+        assert_eq!(
+            graph_release(true, false, true, false, false, false, true),
+            GraphRelease::Release
+        );
+        /* A traversal the watchdog failed still runs: its fence ends, so it holds no other
+         * client out, but its queue is not killed until firmware retires it or a GPU restart
+         * discards it (the J700 hang row: a kill crashed the firmware 7 ms later). */
+        let slot = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(32, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        ));
+        let (f, s) = ok!(slot.push(true));
+        slot.set_ray(s, true, true);
+        assert!(slot.traversal_running());
+        slot.time_out_all(ETIMEDOUT);
+        assert_eq!(slot.in_flight(), 0);
+        assert!(shim::fence_is_signaled(f.raw()));
+        assert!(slot.traversal_running());
+        assert_eq!(slot.retire_hardirq(s, 1), 0);
+        assert!(!slot.traversal_running());
+        let (_g, s2) = ok!(slot.push(true));
+        slot.set_ray(s2, true, true);
+        slot.time_out_all(ETIMEDOUT);
+        assert!(slot.traversal_running());
+        slot.end_held_traversal();
+        assert!(!slot.traversal_running());
+        /* A command without scratch is not one. */
+        let (_h, s3) = ok!(slot.push(true));
+        slot.set_ray(s3, true, false);
+        slot.time_out_all(ETIMEDOUT);
+        assert!(!slot.traversal_running());
+    }
+
+    /// A long job, one that traces rays or builds acceleration structures, gets four polls on
+    /// top of its allowance before the sharing and blocker rules (stock `renew_execution`,
+    /// g17/timeout.rs:17-22, 151-157; `false_timeout`, g17/job.rs:617-660).
+    #[test]
+    fn test_sksm_long_job_execution_renewals() {
+        use fw::{sksm_head_watch, sksm_renewal, HeadWatch, Renewal};
+        let mut h = HeadWatch::default();
+        for at in [2000, 4000, 6000, 8000] {
+            assert_eq!(
+                sksm_renewal(&mut h, at, 2000, true, false, None),
+                Some(Renewal::Execution)
+            );
+        }
+        assert_eq!(h.execution, 4);
+        assert_eq!(sksm_renewal(&mut h, 10_000, 2000, true, false, None), None);
+        /* Then the sharing rule, as for any job. */
+        assert_eq!(
+            sksm_renewal(&mut h, 10_000, 2000, true, true, None),
+            Some(Renewal::Shared)
+        );
+        let mut short = HeadWatch::default();
+        assert_eq!(
+            sksm_renewal(&mut short, 2000, 2000, false, false, None),
+            None
+        );
+        /* A restart's replay keeps the execution renewals it had, as stock keeps a job's
+         * timeout data (g17/job.rs:605-616). */
+        let kept = sksm_head_watch(5, Some(h.account()), 2_000_000_000);
+        assert_eq!(kept.execution, 4);
+    }
+
+    /// G17P render pools for a queue's ray-query reservation, stock's `render_rt` tests
+    /// (g17/fw/render_rt.rs:119-157), and Mesa's default layout in both stages on the A18 Pro.
+    #[test]
+    fn test_rt_g17p_render_blocks_match_stock() {
+        for (cores, clusters) in [(5, 1), (6, 1), (8, 1), (10, 1), (16, 2), (20, 2)] {
+            assert_eq!(rt::g17p_render_blocks(cores, clusters, [0, 0], 1), Ok(44));
+        }
+        assert_eq!(rt::g17p_render_blocks(32, 4, [0, 0], 1), Ok(96));
+        assert_eq!(rt::g17p_render_blocks(40, 4, [0, 0], 1), Ok(120));
+        assert_eq!(rt::g17p_render_blocks(8, 4, [0, 0], 1), Ok(44));
+        assert_eq!(rt::g17p_render_blocks(64, 8, [0, 0], 2), Ok(192));
+        assert_eq!(rt::g17p_render_blocks(80, 8, [0, 0], 2), Ok(240));
+        assert_eq!(rt::g17p_render_blocks(20, 2, [64, 64], 1), Ok(44 + 12));
+        assert_eq!(rt::g17p_render_blocks(32, 4, [64, 64], 1), Ok(96 + 19));
+        assert_eq!(rt::g17p_render_blocks(40, 4, [64, 64], 1), Ok(120 + 23));
+        assert_eq!(rt::g17p_render_blocks(0, 4, [0, 0], 1), Err(EINVAL));
+        assert_eq!(rt::g17p_render_blocks(32, 0, [0, 0], 1), Err(EINVAL));
+        assert_eq!(rt::g17p_render_blocks(400, 4, [0, 0], 1), Err(E2BIG));
+        assert_eq!(rt::g17p_render_blocks(5, 1, [989, 989], 1), Ok(84));
+        assert_eq!(rt::g17p_render_blocks(6, 1, [989, 989], 1), Ok(91));
+    }
+
+    /// QUEUE_CREATE's render reservation: zero reserves nothing anywhere; a layout is taken on
+    /// the A18 Pro (stock `reserve_render_scs`, g17/queue/mod.rs:736-743) and refused where
+    /// renders run no ray queries.
+    #[test]
+    fn test_render_scs_reservation() {
+        let layout = 0x0130_0000_6001_0070;
+        let a18 = ok!(chip::CHIPS.iter().find(|c| c.chip_id == 0x8140));
+        let m5 = ok!(chip::CHIPS.iter().find(|c| c.chip_id == 0x6050));
+        assert_eq!(
+            queue::render_scs_pages(a18, 5, 1, [layout, 0]),
+            Ok([989, 0])
+        );
+        assert_eq!(queue::render_scs_pages(m5, 20, 2, [0, 0]), Ok([0, 0]));
+        assert_eq!(
+            queue::render_scs_pages(m5, 20, 2, [layout, layout]).err(),
+            Some(EOPNOTSUPP)
+        );
+        assert_eq!(
+            queue::render_scs_pages(a18, 5, 1, [0xffff_ffff_ffff_ffff, 0]).err(),
+            Some(EINVAL)
+        );
+    }
+
+    /// The G17P pool window: the two gaps the graphs' fixed slots leave in Mesa's kernel hole,
+    /// shared first fit by grown compute and render pools; `None` while no gap has room, which
+    /// the backlog worker waits on (a growth's ENOSPC, `pool_va_room`); a pool no gap could
+    /// ever hold refused at once (E2BIG), at its submission or QUEUE_CREATE.
+    #[test]
+    fn test_g17p_pool_window() {
+        use target::{VaArena, G17P_POOL_MAX_BYTES, G17P_POOL_WINDOW};
+        let [lo, hi] = G17P_POOL_WINDOW;
+        assert_eq!((lo.start, lo.end), (0x70_4400_0000, 0x70_6000_0000));
+        assert_eq!((hi.start, hi.end), (0x70_e000_0000, 0x71_0000_0000));
+        /* Clear of the compute slots [0x70_0400_0000, 0x70_4400_0000) and the render slots
+         * [0x70_6000_0000, 0x70_e000_0000), inside the hole [0x70_0000_0000, 0x71_0000_0000). */
+        assert!(lo.start >= 0x70_4400_0000 && lo.end <= 0x70_6000_0000);
+        assert!(hi.start >= 0x70_e000_0000 && hi.end <= 0x71_0000_0000);
+        let bytes = |blocks| queue::SksmPoolLayout::g17p_with_blocks(true, 0, blocks).total as u64;
+        /* Neo's largest render pool, Mesa's layout in both stages on 6 cores: 91 blocks. */
+        let pool = bytes(91);
+        assert_eq!(pool, 0x21_0000 + 91 * 0x10_0000);
+        let mut a = VaArena::new(lo.start, lo.end);
+        for i in 0..4 {
+            assert_eq!(
+                a.try_alloc(pool, chip::PAGE_SIZE as u64),
+                Ok(Some(lo.start + i * pool))
+            );
+        }
+        assert_eq!(a.try_alloc(pool, chip::PAGE_SIZE as u64), Ok(None));
+        assert!(a.contains(lo.start + pool) && !a.contains(lo.end));
+        a.free(lo.start + pool);
+        assert_eq!(
+            a.try_alloc(pool, chip::PAGE_SIZE as u64),
+            Ok(Some(lo.start + pool))
+        );
+        assert_eq!(a.alloc(pool, chip::PAGE_SIZE as u64), Err(ENOMEM));
+        /* The largest pool the larger gap holds, and none beyond. */
+        assert!(bytes(509) <= G17P_POOL_MAX_BYTES && bytes(510) > G17P_POOL_MAX_BYTES);
+        assert_eq!(queue::g17p_pool_fits(509), Ok(()));
+        assert_eq!(queue::g17p_pool_fits(510), Err(E2BIG));
+        assert_eq!(queue::g17p_pool_fits(rt::G17P_MAX_BLOCKS), Err(E2BIG));
+        let mut b = VaArena::new(hi.start, hi.end);
+        assert_eq!(
+            b.try_alloc(bytes(509), chip::PAGE_SIZE as u64),
+            Ok(Some(hi.start))
+        );
+        /* A growth refused for room is waited for; anything else fails the command. */
+        assert_eq!(queue::pool_va_room(Ok(())), Ok(Some(())));
+        assert_eq!(queue::pool_va_room(Err(ENOSPC)), Ok(None));
+        assert_eq!(queue::pool_va_room(Err(ENOMEM)), Err(ENOMEM));
+        assert_eq!(queue::POOL_VA_LIMIT_NS, 30_000_000_000);
+        let a18 = ok!(chip::CHIPS.iter().find(|c| c.chip_id == 0x8140));
+        let layout = 0x0130_0000_6001_0070;
+        assert_eq!(
+            queue::render_scs_pages(a18, 6, 1, [layout, layout]),
+            Ok([989, 989])
+        );
+    }
+
+    /// Classic SCS-capable UMA pools as stock sizes them (g16/rt.rs:139-250, rt_scs.rs:276-344):
+    /// whole 2 MiB rows over the base 8192 seeds, at most 126 rows so pool and 4 MiB freelist
+    /// fill one 256 MiB window; stock's sizing note (g16/hw.rs:1389-1393): Mesa's layout in both
+    /// stages on the T6030's 20 core slots needs 95 rows, 190 MiB.
+    #[test]
+    fn test_rt_classic_seeds_match_stock() {
+        use rt::classic::*;
+        assert_eq!(MAX_SCS_SEEDS, 126 * 512);
+        assert_eq!(window_bytes(MAX_SCS_SEEDS), POOL_WINDOW);
+        assert_eq!(
+            (
+                freelist_records(BASE_SEEDS),
+                freelist_records(BASE_SEEDS + 512)
+            ),
+            (16384, 0x80000)
+        );
+        assert_eq!(
+            (freelist_bytes(BASE_SEEDS), freelist_bytes(BASE_SEEDS + 512)),
+            (0x2_0000, 0x40_0000)
+        );
+        assert_eq!((row_words(BASE_SEEDS), row_words(95 * 512)), (128, 760));
+        assert_eq!(required_seeds(20, &[989, 989]), Ok(95 * 512));
+        assert_eq!(95 * 512 * SEED_BYTES, 190 << 20);
+        /* An 18-core M3 Pro and a 10-core M4: one dispatch needs, two make the pool. */
+        assert_eq!(required_seeds(18, &[989]), Ok(52 * 512));
+        assert_eq!(pool_seeds(18, [989, 0]), Ok(87 * 512));
+        assert_eq!(pool_seeds(10, [989, 0]), Ok(56 * 512));
+        assert_eq!(
+            Seeds::compute(18, 989),
+            Ok(Seeds {
+                needed: 52 * 512,
+                pool: 87 * 512
+            })
+        );
+        assert_eq!(Seeds::compute(18, 0), Ok(Seeds::default()));
+        /* Without scratch the base pool; beyond the largest pool E2BIG; no cores EINVAL. */
+        assert_eq!(required_seeds(20, &[]), Ok(BASE_SEEDS));
+        assert_eq!(required_seeds(20, &[0]), Ok(BASE_SEEDS));
+        assert_eq!(required_seeds(20, &[0xffff]), Err(E2BIG));
+        assert_eq!(Seeds::compute(20, 0xffff), Err(E2BIG));
+        assert_eq!(required_seeds(0, &[1]), Err(EINVAL));
+        /* Two stages at the larger one do not fit, the request alone does. */
+        assert_eq!(pool_seeds(20, [1400, 0]), Ok(72 * 512));
+        /* A job's commands share the pool that holds the largest of them. */
+        let a = Seeds {
+            needed: 52 * 512,
+            pool: 87 * 512,
+        };
+        let b = Seeds {
+            needed: 90 * 512,
+            pool: 0,
+        };
+        assert_eq!(
+            Seeds::default().fold(a).fold(b),
+            Seeds {
+                needed: 90 * 512,
+                pool: 90 * 512
+            }
+        );
+    }
+
+    /// A Classic VM's SCS units as stock places them (g16/hw.rs:1336-1398, g16/slots.rs:135-238,
+    /// g16/fw/buffer.rs:210-258): unit k's pool and then its freelist in its 256 MiB window from
+    /// 0x70_6000_0000, its records at the base unit's offsets from 0x70_b800_0000 + k * 64 MiB,
+    /// seeded with every seed and row, and its manager in UMA slot 1 + k.
+    #[test]
+    fn test_classic_scs_units() {
+        let seeds = 95 * 512;
+        let r = vm::classic_scs_ranges(0, seeds);
+        assert_eq!(r[0], (0x70_6000_0000, 190 << 20));
+        assert_eq!(r[1], (0x70_6000_0000 + (190 << 20), 0x40_0000));
+        assert_eq!(r[2], (0x70_b802_0000, 0x4000));
+        assert_eq!(r[3], (0x70_b803_0000, 0x4000));
+        assert_eq!(r[4], (0x70_b808_0000, 0x4_0000));
+        assert_eq!(r[5], (0x70_b804_0000, 0x4000));
+        let r1 = vm::classic_scs_ranges(1, rt::classic::MAX_SCS_SEEDS);
+        assert_eq!((r1[0].0, r1[2].0), (0x70_7000_0000, 0x70_bc02_0000));
+        assert_eq!(r1[1].0 + r1[1].1, 0x70_8000_0000);
+        let pool = r[0].0;
+        let q = |list, i| vm::classic_uma_qword(list, i, pool, seeds);
+        assert_eq!((q(false, 0), q(false, 1)), (pool, pool + 0x1000));
+        assert_eq!(
+            q(false, seeds as usize - 1),
+            pool + (u64::from(seeds) - 1) * 0x1000
+        );
+        assert_eq!(q(false, seeds as usize), 0);
+        assert_eq!((q(true, 0), q(true, 1)), ((1 << 61) | pool, 0));
+        assert_eq!(q(true, 8 * 94), (1 << 61) | (pool + 94 * 0x20_0000));
+        assert_eq!(q(true, 8 * 95), 0);
+        /* The base pool's words are those a 32 MiB pool always had. */
+        for i in [0, 8191, 8192, 8, 15 * 8, 16 * 8] {
+            assert_eq!(
+                vm::classic_uma_seed_qword(i % 8 == 0 && i < 16 * 8, i, pool),
+                vm::classic_uma_qword(i % 8 == 0 && i < 16 * 8, i, pool, 8192)
+            );
+        }
+        let mut d = [0u8; 0xa0];
+        vm::encode_classic_compute_uma_manager(
+            &mut d,
+            0xffff_fc20_0040_0000,
+            2,
+            r[1].0,
+            r[2].0,
+            0xffff_fc20_0040_0100,
+            seeds,
+            rt::classic::freelist_records(seeds),
+        );
+        let u32_at = |o: usize| {
+            u32::from_le_bytes([
+                *ok!(d.get(o)),
+                *ok!(d.get(o + 1)),
+                *ok!(d.get(o + 2)),
+                *ok!(d.get(o + 3)),
+            ])
+        };
+        let u64_at = |o: usize| u64::from(u32_at(o)) | (u64::from(u32_at(o + 4)) << 32);
+        assert_eq!(u64_at(0x00), 0xffff_fc20_0040_0000);
+        assert_eq!((u32_at(0x08), u32_at(0x10)), (2, 2));
+        assert_eq!((u64_at(0x14), u32_at(0x1c)), (r[1].0, 0x80000));
+        assert_eq!((u32_at(0x24), u32_at(0x2c)), (seeds, seeds));
+        assert_eq!((u64_at(0x30), u32_at(0x40), u32_at(0x48)), (r[2].0, 4, 760));
+        assert_eq!(u64_at(0x4c), 0xffff_fc20_0040_0100);
+        assert_eq!((u32_at(0x5c), u32_at(0x84), u32_at(0x94)), (1, 1, 2));
+    }
+
+    /// A Classic compute with ray state, as stock's G16 encodes it (g16/encode/compute.rs:83-128,
+    /// 420-546): `0x017e1 = 1` first and `0x017d9 = 1` last with scratch, the table and scratch
+    /// words with the Classic tail 0x2c, and StartCompute +0x40 (`START_SCS`) set; without ray
+    /// state the words Classic has always written.
+    #[test]
+    fn test_classic_compute_ray_words() {
+        let mut buf: KVec<u8> = ok!(KVec::with_capacity(0x1000, GFP_KERNEL));
+        ok!(buf.resize(0x1000, 0, GFP_KERNEL));
+        let base = cmd::ComputeEncodeParams {
+            desc_low_va: 0x70_0000_0000,
+            desc_fw_va: 0xffff_fc20_0010_0000,
+            cdm_base_va: 0x10_0000_4000,
+            cdm_end_va: 0x10_0000_8000,
+            usc_exec_base: 0x10_0000_0000,
+            preempt_va: 0xffff_fc20_0020_0000,
+            stamp_va: 0xffff_fc20_0030_0000,
+            context_id: 5,
+            stamp_val: 0x100,
+            event_slot: 15,
+            uma_slot: 1,
+            ..Default::default()
+        };
+        let regs = |b: &[u8]| -> KVec<(u32, u64)> {
+            let n = usize::from(u16::from_le_bytes([*ok!(b.get(0x728)), *ok!(b.get(0x729))]));
+            let mut v = KVec::new();
+            for i in 0..n {
+                let o = 0x20 + i * 12;
+                let r = u32::from_le_bytes([
+                    *ok!(b.get(o)),
+                    *ok!(b.get(o + 1)),
+                    *ok!(b.get(o + 2)),
+                    *ok!(b.get(o + 3)),
+                ]);
+                let mut w = [0u8; 8];
+                w.copy_from_slice(ok!(b.get(o + 4..o + 12)));
+                ok!(v.push((r, u64::from_le_bytes(w)), GFP_KERNEL));
+            }
+            v
+        };
+        let word = |v: &KVec<(u32, u64)>, r: u32| v.iter().find(|e| e.0 == r).map(|e| e.1);
+        let start_scs = |b: &[u8]| *ok!(b.get(0x900 + 0x40));
+        cmd::encode_classic_compute(&mut buf, None, &base);
+        let plain = regs(buf.as_slice());
+        assert_eq!(plain.len(), 25);
+        assert_eq!(ok!(plain.first()).0, 0x1a510);
+        assert_eq!(word(&plain, 0x017d9), None);
+        assert_eq!(word(&plain, 0x1a089), Some(0));
+        assert_eq!(word(&plain, 0x101d1), Some(0));
+        assert_eq!(word(&plain, 0x0d479), Some(0));
+        assert_eq!(word(&plain, 0x1a0e9), Some(8));
+        assert_eq!(word(&plain, 0x107a1), Some(0xff_0000));
+        assert_eq!(start_scs(buf.as_slice()), 0);
+
+        let q = mesa_ray_query(0x0130_0000_6001_0070, 0x10_0040_0000);
+        let ray = ok!(rt::ComputeRay::new(&q, rt::Tier::Classic));
+        let p = cmd::ComputeEncodeParams { ray, ..base };
+        cmd::encode_classic_compute(&mut buf, None, &p);
+        let v = regs(buf.as_slice());
+        assert_eq!(v.len(), 27);
+        assert_eq!(*ok!(v.first()), (0x017e1, 1));
+        assert_eq!(*ok!(v.last()), (0x017d9, 1));
+        /* The USC base stays just before the last record. */
+        assert_eq!(ok!(v.get(25)).0, 0x10071);
+        let tables = ray.tables.gen1_words();
+        for (r, w) in [0x1a089, 0x1a091, 0x1a059, 0x1a061, 0x1a0b9, 0x1a0c1]
+            .into_iter()
+            .zip(tables)
+        {
+            assert_eq!(word(&v, r), Some(w));
+        }
+        assert_eq!(*ok!(tables.first()), 0x10_0040_0080);
+        assert_eq!(word(&v, 0x101d1), Some(0x403dd));
+        assert_eq!(word(&v, 0x0d479), Some(0x2c));
+        assert_eq!(word(&v, 0x1a0e9), Some(0x70));
+        assert_eq!(word(&v, 0x107a1), Some(0x160_0000));
+        assert_eq!(start_scs(buf.as_slice()), 1);
+        /* Tables alone: their words, no brackets, no `START_SCS`. */
+        let mut t = q;
+        t.scs_layout = 0;
+        let p = cmd::ComputeEncodeParams {
+            ray: ok!(rt::ComputeRay::new(&t, rt::Tier::Classic)),
+            ..base
+        };
+        cmd::encode_classic_compute(&mut buf, None, &p);
+        let v = regs(buf.as_slice());
+        assert_eq!((v.len(), ok!(v.first()).0), (25, 0x1a510));
+        assert_eq!(word(&v, 0x1a089), Some(0x10_0040_0080));
+        assert_eq!(word(&v, 0x0d479), Some(0));
+        assert_eq!(start_scs(buf.as_slice()), 0);
+        /* Every Classic GPU here is generation 15 or later: Classic ray queries. */
+        for spec in crate::chip::CHIPS.iter().filter(|s| s.is_classic()) {
+            assert_eq!(ring::rt_tier(spec), rt::Tier::Classic);
+        }
+        let mut aux = q;
+        aux.auxiliary = 8;
+        assert_eq!(
+            rt::ComputeRay::new(&aux, rt::Tier::Classic).err(),
+            Some(EINVAL)
+        );
+    }
+
+    /// Classic render stages with ray queries, as stock's G16 encodes them (g16/encode/render.rs:
+    /// 89-142, 268-483, 569-865): the stage's tables and scratch words with the Classic tail, the
+    /// FS window with bit 9; with scratch `0x017e1 = 1` before the TA list and after 0x1739 in
+    /// the FS list, `0x017d9 = 1` last, and `START_SCS` at StartTA +0x60 and StartFS +0x78;
+    /// without ray queries the words Classic has always written.
+    #[test]
+    fn test_classic_render_ray_words() {
+        let mut w: KVec<u8> = ok!(KVec::with_capacity(0xca0, GFP_KERNEL));
+        ok!(w.resize(0xca0, 0, GFP_KERNEL));
+        let mut q: KVec<u8> = ok!(KVec::with_capacity(0x380, GFP_KERNEL));
+        ok!(q.resize(0x380, 0, GFP_KERNEL));
+        let r = cmd::ClassicRenderRefs::default();
+        let p = cmd::ClassicPassRefs::default();
+        let geo = cmd::ClassicGeometry::default();
+        let pkt = ring::DecodedCmd::zeroed().render;
+        let rq = mesa_ray_query(0x0130_0000_6001_0070, 0x10_0040_0000);
+        let ray = ok!(rt::StageRay::new(&rq));
+        let none = rt::StageRay::default();
+        let regs = |b: &[u8], at: usize, n_at: usize| -> KVec<(u32, u64)> {
+            let n = usize::from(u16::from_le_bytes([
+                *ok!(b.get(n_at)),
+                *ok!(b.get(n_at + 1)),
+            ]));
+            let mut v = KVec::new();
+            for i in 0..n {
+                let o = at + i * 12;
+                let r = u32::from_le_bytes([
+                    *ok!(b.get(o)),
+                    *ok!(b.get(o + 1)),
+                    *ok!(b.get(o + 2)),
+                    *ok!(b.get(o + 3)),
+                ]);
+                let mut x = [0u8; 8];
+                x.copy_from_slice(ok!(b.get(o + 4..o + 12)));
+                ok!(v.push((r, u64::from_le_bytes(x)), GFP_KERNEL));
+            }
+            v
+        };
+        let word = |v: &KVec<(u32, u64)>, r: u32| v.iter().find(|e| e.0 == r).map(|e| e.1);
+        let u32_at = |b: &[u8], o: usize| {
+            u32::from_le_bytes([
+                *ok!(b.get(o)),
+                *ok!(b.get(o + 1)),
+                *ok!(b.get(o + 2)),
+                *ok!(b.get(o + 3)),
+            ])
+        };
+        let tables = ray.tables.gen1_words();
+        for g15s in [false, true] {
+            let base_n = if g15s { 74 } else { 66 };
+            /* TA without, then with ray queries. */
+            cmd::encode_classic_ta_v26(
+                w.as_mut_slice(),
+                q.as_mut_slice(),
+                g15s,
+                &r,
+                &p,
+                &pkt,
+                &geo,
+                5,
+                0x100,
+                &none,
+            );
+            let v = regs(w.as_slice(), 0x40, 0x748);
+            assert_eq!(v.len(), base_n);
+            assert_eq!(word(&v, 0x017d9), None);
+            assert_eq!(word(&v, 0x1a099), Some(0));
+            assert_eq!(word(&v, 0x0d471), Some(0));
+            assert_eq!(word(&v, 0x1a0f1), Some(8));
+            assert_eq!(word(&v, 0x10799), Some(0xff_0000));
+            assert_eq!(u32_at(q.as_slice(), 0x60), 0);
+            cmd::encode_classic_ta_v26(
+                w.as_mut_slice(),
+                q.as_mut_slice(),
+                g15s,
+                &r,
+                &p,
+                &pkt,
+                &geo,
+                5,
+                0x100,
+                &ray,
+            );
+            let v = regs(w.as_slice(), 0x40, 0x748);
+            assert_eq!(v.len(), base_n + 2);
+            assert_eq!(*ok!(v.first()), (0x017e1, 1));
+            assert_eq!(*ok!(v.last()), (0x017d9, 1));
+            for (reg, t) in [0x1a099, 0x1a0a1, 0x1a069, 0x1a071, 0x1a0c9, 0x1a0d1]
+                .into_iter()
+                .zip(tables)
+            {
+                assert_eq!(word(&v, reg), Some(t));
+            }
+            assert_eq!(word(&v, 0x101c9), Some(0x403dd));
+            assert_eq!(word(&v, 0x0d471), Some(0x2c));
+            assert_eq!(word(&v, 0x1a0f1), Some(0x70));
+            assert_eq!(word(&v, 0x10799), Some(0x160_0000));
+            assert_eq!(u32_at(q.as_slice(), 0x60), 1);
+            /* FS without, then with ray queries. */
+            cmd::encode_classic_fs_v26(
+                w.as_mut_slice(),
+                q.as_mut_slice(),
+                g15s,
+                &r,
+                &p,
+                &pkt,
+                &geo,
+                5,
+                0x100,
+                &none,
+            );
+            let v = regs(w.as_slice(), 0x80, 0x788);
+            assert_eq!(v.len(), 82);
+            assert_eq!(word(&v, 0x10791), Some(0xff_0200));
+            assert_eq!(word(&v, 0x1a0f9), Some(8));
+            assert_eq!(u32_at(q.as_slice(), 0x78), 0);
+            cmd::encode_classic_fs_v26(
+                w.as_mut_slice(),
+                q.as_mut_slice(),
+                g15s,
+                &r,
+                &p,
+                &pkt,
+                &geo,
+                5,
+                0x100,
+                &ray,
+            );
+            let v = regs(w.as_slice(), 0x80, 0x788);
+            assert_eq!(v.len(), 84);
+            assert_eq!(*ok!(v.first()), (0x1739, 1));
+            assert_eq!(*ok!(v.get(1)), (0x017e1, 1));
+            assert_eq!(*ok!(v.last()), (0x017d9, 1));
+            for (reg, t) in [0x1a0a9, 0x1a0b1, 0x1a079, 0x1a081, 0x1a0d9, 0x1a0e1]
+                .into_iter()
+                .zip(tables)
+            {
+                assert_eq!(word(&v, reg), Some(t));
+            }
+            assert_eq!(word(&v, 0x101c1), Some(0x403dd));
+            assert_eq!(word(&v, 0x0d469), Some(0x2c));
+            assert_eq!(word(&v, 0x1a0f9), Some(0x70));
+            assert_eq!(word(&v, 0x10791), Some(0x160_0200));
+            assert_eq!(u32_at(q.as_slice(), 0x78), 1);
+        }
+    }
+
+    /// A Classic queue's render reservation and renders (stock `reserve_render_scs`,
+    /// g16/queue.rs:375-394; `check_render_ray`, g16/command.rs:1360-1384): both stages of one
+    /// render fit one SCS-capable pool, a render's stages fit the reservation (EINVAL), and its
+    /// allocator's pool is sized for the reservation, from 0x70_d000_0000 with its records past
+    /// the pair's (g16/hw.rs:1376-1404).
+    #[test]
+    fn test_classic_render_scs() {
+        use rt::classic::Seeds;
+        let layout = 0x0130_0000_6001_0070;
+        for spec in crate::chip::CHIPS.iter().filter(|s| s.is_classic()) {
+            assert!(ring::render_ray(spec));
+            assert_eq!(
+                queue::render_scs_pages(spec, 18, 3, [layout, layout]),
+                Ok([989, 989])
+            );
+            assert_eq!(
+                queue::render_scs_pages(spec, 18, 3, [0x1460_0000_6000_0000, 0]).err(),
+                Some(E2BIG)
+            );
+        }
+        assert_eq!(
+            Seeds::render(20, [989, 989], [989, 989]),
+            Ok(Seeds {
+                needed: 95 * 512,
+                pool: 95 * 512
+            })
+        );
+        assert_eq!(
+            Seeds::render(18, [989, 0], [989, 989]),
+            Ok(Seeds {
+                needed: 52 * 512,
+                pool: 87 * 512
+            })
+        );
+        assert_eq!(Seeds::render(18, [989, 989], [989, 0]), Err(EINVAL));
+        assert_eq!(Seeds::render(18, [1, 0], [0, 0]), Err(EINVAL));
+        assert_eq!(Seeds::render(18, [0, 0], [0, 0]), Ok(Seeds::default()));
+        let r = vm::classic_scs_render_ranges(95 * 512);
+        assert_eq!(r[0], (0x70_d000_0000, 190 << 20));
+        assert_eq!(r[1], (0x70_d000_0000 + (190 << 20), 0x40_0000));
+        assert_eq!(r[2], (0x70_1212_0000, 0x4000));
+        assert_eq!(r[3], (0x70_1213_0000, 0x4000));
+        let max = vm::classic_scs_render_ranges(rt::classic::MAX_SCS_SEEDS);
+        assert_eq!(max[1].0 + max[1].1, 0x70_e000_0000);
+    }
+
+    /// Classic scheduling of ray-tracing compute (stock g16/engine.rs:170-180, 2390-2465): it
+    /// shares the engine only with ray-tracing compute of its VM, so each kind waits for the
+    /// VM's computes of the other; and a long job's oldest command gets at least ten seconds
+    /// (g16/recovery/logic.rs:239-256).
+    #[test]
+    fn test_classic_rt_compute_rules() {
+        use kernel::dma_fence::RawDmaFence;
+        let slot = |qid| {
+            Value::value(kernel::sync::Arc::pin_init(
+                fence::StampSlot::new_with_base(qid, 0, core::ptr::null_mut()),
+                GFP_KERNEL,
+            ))
+        };
+        let (a, b) = (ok!(slot(8)), ok!(slot(9)));
+        let (plain, _) = ok!(a.push(true));
+        let (traced, _) = ok!(b.push(true));
+        let mut active = KVec::new();
+        ok!(active.push((1u32, plain.clone()), GFP_KERNEL));
+        ok!(active.push((1u32, traced.clone()), GFP_KERNEL));
+        let mut active_rt = KVec::new();
+        ok!(active_rt.push((1u32, traced.clone()), GFP_KERNEL));
+        let raw = |f: Option<kernel::dma_fence::Fence>| f.map(|f| f.raw());
+        assert_eq!(
+            raw(fw::rt_compute_blocker(&active, &active_rt, 1, true)),
+            Some(plain.raw())
+        );
+        assert_eq!(
+            raw(fw::rt_compute_blocker(&active, &active_rt, 1, false)),
+            Some(traced.raw())
+        );
+        /* Another VM's computes are `other_vms_fences`'s. */
+        assert!(fw::rt_compute_blocker(&active, &active_rt, 2, true).is_none());
+        /* Of one kind only: nothing to wait for. */
+        let only_rt: [(u32, kernel::dma_fence::Fence); 1] = [(1, traced.clone())];
+        assert!(fw::rt_compute_blocker(&only_rt, &active_rt, 1, true).is_none());
+        assert_eq!(fw::classic_long_deadline_ms(0), 0);
+        assert_eq!(fw::classic_long_deadline_ms(5000), 10_000);
+        assert_eq!(fw::classic_long_deadline_ms(10_000), 10_000);
+        assert_eq!(fw::classic_long_deadline_ms(30_000), 30_000);
+    }
+
+    /// A G17P render whose stages run ray queries: the SCS enable `0x017d9 = 1` second in the
+    /// stage's array (after 0x01748 in the tiling one, 0x01739 in the fragment one), every
+    /// checkpoint after it and the fragment's entry count one more, the stage's table and scratch
+    /// words, 0x10791 with bit 9 (stock g17/fw/render.rs:90-100, 606-668, 863-942, 1299-1308,
+    /// 1661-1673), and the stage's kick bit 61 (g17/queue/render.rs:1490-1493).
+    #[test]
+    fn test_g17p_render_ray_words_and_kick() {
+        let regs = |d: &[u8], at: usize, n_at: usize| -> KVec<(u32, u64)> {
+            let n = usize::from(u16::from_le_bytes([
+                *ok!(d.get(n_at)),
+                *ok!(d.get(n_at + 1)),
+            ]));
+            let mut v = KVec::new();
+            for i in 0..n {
+                let o = at + i * 12;
+                let r = u32::from_le_bytes([
+                    *ok!(d.get(o)),
+                    *ok!(d.get(o + 1)),
+                    *ok!(d.get(o + 2)),
+                    *ok!(d.get(o + 3)),
+                ]);
+                let mut w = [0u8; 8];
+                w.copy_from_slice(ok!(d.get(o + 4..o + 12)));
+                ok!(v.push((r, u64::from_le_bytes(w)), GFP_KERNEL));
+            }
+            v
+        };
+        let u16_at = |d: &[u8], o: usize| -> u16 {
+            u16::from_le_bytes([
+                d.get(o).copied().unwrap_or(0),
+                d.get(o + 1).copied().unwrap_or(0),
+            ])
+        };
+        let pkt = uapi::drm_aurora_pkt_render {
+            vdm_ctrl_stream_base: 0x5a_fd00_0000,
+            isp_scissor_base: 0x5a_fe00_0000,
+            width_px: 256,
+            height_px: 256,
+            layers: 1,
+            samples: 1,
+            sample_size_bytes: 4,
+            utile_width_px: 32,
+            utile_height_px: 32,
+            ..Default::default()
+        };
+        let stage = ok!(rt::StageRay::new(&mesa_ray_query(
+            0x0130_0000_6001_0070,
+            0x10_0040_0000
+        )));
+        let mut ta = KVec::new();
+        ok!(ta.resize(0x9c0, 0u8, GFP_KERNEL));
+        let mut fs = KVec::new();
+        ok!(fs.resize(0x2240, 0u8, GFP_KERNEL));
+        let base = cmd::SksmRenderArgs {
+            pkt: &pkt,
+            usc_exec_base: 0x100_0000_0000,
+            context_id: 6,
+            context_generation: 1,
+            pb_slot: 2,
+            cluster_affinity: 0,
+            fl_slot: 129,
+            fl_ctrl_va: 0xffff_fc20_0030_0000,
+            kick_record_va: 0xffff_fc20_0031_0000,
+            pb_va: 0xffff_fc20_0032_0000,
+            scene_va: 0xffff_fc20_0032_0480,
+            scene_end_va: 0xffff_fc20_0032_2c00,
+            pm_scratch: 0x0204_0040,
+            pm_metric: 0x0202_0041,
+            tilemap_va: 0x10_0210_0000,
+            layermeta_va: 0x10_0210_1000,
+            heapmeta_va: 0x10_0210_2000,
+            tpc_va: 0x10_0218_0000,
+            tpc_size: 0x4000,
+            gtp_va: [0; 8],
+            deflake_va: 0x10_0208_0000,
+            ta_status_va: 0x10_0208_4000,
+            fs_status_va: 0x10_0208_8000,
+            fs_status_fw_va: 0xffff_fc20_0033_8000,
+            aux_fb_va: 0x10_0208_c000,
+            ta_usage_fw_va: 0xffff_fc20_0033_4000,
+            fs_usage_fw_va: 0xffff_fc20_0033_8000,
+            timestamp_va: 0xffff_fc20_0034_0000,
+            ta_qid: 0,
+            fs_qid: 1,
+            ta_desc_low_va: 0x71_0008_0000,
+            fs_desc_low_va: 0x71_0008_4000,
+            ta_stamp_va: 0xffff_fc20_0035_0300,
+            ta_aux_stamp_va: 0xffff_fc20_0035_0308,
+            fs_stamp_va: 0xffff_fc20_0036_0300,
+            fs_aux_stamp_va: 0xffff_fc20_0036_0308,
+            ordinal: 0,
+            ta_kick_ts: 0x100,
+            fs_kick_ts: 0x100,
+            pass_seq: 0,
+            stamp_val: 0x100,
+            sgx_2104: 0,
+            sgx_210c: 0,
+            num_clusters: 1,
+            fragment_busy: false,
+            work_state_word: 0x40,
+            ta_ids: 0x5_0000_0007,
+            fs_ids: 0x5_0000_0006,
+            stages: resources::RENDER_DEFAULT_STAGES,
+            g17d: false,
+            mesh_class: resources::MESH_CLASS_NONE,
+            mesh_storage: 0,
+            ray: [rt::StageRay::default(); 2],
+        };
+        let (ta0, fs0) = cmd::encode_sksm_render_g17p(&mut ta, &mut fs, &base);
+        let ta_plain = regs(&ta, 0x60, 0x768);
+        let fs_plain = regs(&fs, 0xa0, 0x7a8);
+        assert_eq!((ta_plain.len(), fs_plain.len()), (73, 89));
+        assert_eq!((ta0[0], fs0[0]), (Some((0x060, 71)), Some((0x0a0, 86))));
+        let both = cmd::SksmRenderArgs {
+            ray: [stage, stage],
+            ..base
+        };
+        let (ta1, fs1) = cmd::encode_sksm_render_g17p(&mut ta, &mut fs, &both);
+        let ta_rq = regs(&ta, 0x60, 0x768);
+        let fs_rq = regs(&fs, 0xa0, 0x7a8);
+        assert_eq!((ta_rq.len(), fs_rq.len()), (74, 90));
+        assert_eq!((ta1[0], fs1[0]), (Some((0x060, 72)), Some((0x0a0, 87))));
+        assert_eq!(
+            [u16_at(&ta, 0x38), u16_at(&ta, 0x3a), u16_at(&ta, 0x3c)],
+            [72, 74, 74]
+        );
+        assert_eq!(
+            [
+                u16_at(&fs, 0x80),
+                u16_at(&fs, 0x82),
+                u16_at(&fs, 0x84),
+                u16_at(&fs, 0x88)
+            ],
+            [87, 88, 88, 90]
+        );
+        assert_eq!(ta_rq.get(1).copied(), Some((0x017d9, 1)));
+        assert_eq!(fs_rq.get(1).copied(), Some((0x017d9, 1)));
+        let value = |v: &[(u32, u64)], r: u32| v.iter().find(|&&(x, _)| x == r).map(|&(_, x)| x);
+        for (r, want) in [
+            (0x1a099, 0x10_0040_0080),
+            (0x1a0a1, 0xc000_3800),
+            (0x1a069, 0x6f_0000_0000),
+            (0x1a071, 0x3feff),
+            (0x1a0c9, 0x100_1002_0000),
+            (0x1a0d1, 0x160_0000_0000),
+            (0x101c9, 0x403dd),
+            (0x0d471, 8),
+            (0x1a0f1, 0x70),
+            (0x10799, 0x160_0000),
+        ] {
+            assert_eq!(value(&ta_rq, r), Some(want));
+        }
+        for (r, want) in [
+            (0x1a0a9, 0x10_0040_0080),
+            (0x1a0b1, 0xc000_3800),
+            (0x1a079, 0x6f_0000_0000),
+            (0x1a081, 0x3feff),
+            (0x1a0d9, 0x100_1002_0000),
+            (0x1a0e1, 0x160_0000_0000),
+            (0x101c1, 0x403dd),
+            (0x0d469, 8),
+            (0x1a0f9, 0x70),
+            (0x10791, 0x160_0200),
+        ] {
+            assert_eq!(value(&fs_rq, r), Some(want));
+        }
+        assert_eq!(value(&fs_plain, 0x10791), Some(0xff_0200));
+        /* Everything else in order, as without ray queries. */
+        let others = |v: &[(u32, u64)]| v.iter().filter(|&&(r, _)| r != 0x017d9).count();
+        assert_eq!((others(&ta_rq), others(&fs_rq)), (73, 89));
+        assert!(ta_rq
+            .iter()
+            .filter(|&&(r, _)| r != 0x017d9)
+            .zip(ta_plain.iter())
+            .all(|(&(a, _), &(b, _))| a == b));
+        let mut ke = [0u8; 0x200];
+        for scs in [false, true] {
+            cmd::encode_sksm_render_kick_entry(
+                &mut ke,
+                false,
+                true,
+                7,
+                2,
+                1,
+                0,
+                &[],
+                0,
+                0x70_6400_0000,
+                0,
+                32,
+                fs1,
+                false,
+                None,
+                scs,
+            );
+            let hdr = u64::from_le_bytes([ke[0], ke[1], ke[2], ke[3], ke[4], ke[5], ke[6], ke[7]]);
+            assert_eq!(hdr >> 61 & 1, u64::from(scs));
+        }
     }
 }

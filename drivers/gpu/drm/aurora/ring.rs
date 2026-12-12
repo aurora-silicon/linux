@@ -11,7 +11,10 @@
 use kernel::prelude::*;
 use kernel::uapi;
 
-use crate::resources::{ComputePlan, ComputeStorage, M5Policy, RenderPlan, RenderProgram};
+use crate::resources::{
+    ComputePlan, ComputeStorage, M5Policy, RenderDemand, RenderPlan, RenderProgram,
+};
+use crate::rt;
 
 pub(crate) const MAX_PKT_BYTES: u32 = uapi::DRM_AURORA_MAX_PKT_BYTES;
 pub(crate) const MAX_SAMPLER_COUNT: u32 = 0x10000;
@@ -96,9 +99,14 @@ pub(crate) struct RenderLimits {
     /// The compute flags the tier takes.
     pub(crate) compute_flags: u32,
     /// Render packets take `DRM_AURORA_SUB_ATTACHMENTS` (`DRM_AURORA_FEAT_RENDER_ATTACHMENTS`):
-    /// where a queue runs its renders on two pairs, which the attachments order, and on Classic,
-    /// whose firmware takes them.
+    /// M5 orders overlapping passes and Classic forwards the ranges to firmware.
     pub(crate) attachments: bool,
+    pub(crate) render_prior: bool,
+    /// The command set compute packets' `DRM_AURORA_SUB_RAY_QUERY` is checked for
+    /// (`DRM_AURORA_FEAT_COMPUTE_RAY_QUERY`); [`rt::Tier::None`] refuses it.
+    pub(crate) ray: rt::Tier,
+    /// Render packets take `DRM_AURORA_SUB_RAY_QUERY` (`DRM_AURORA_FEAT_RENDER_RAY_QUERY`).
+    pub(crate) render_ray: bool,
 }
 
 impl RenderLimits {
@@ -124,7 +132,10 @@ impl RenderLimits {
             classic: spec.is_classic(),
             render_flags,
             compute_flags,
-            attachments: spec.render_pairs() > 1 || spec.is_classic(),
+            attachments: spec.is_m5_family() || spec.is_classic(),
+            render_prior: spec.render_pairs() > 1,
+            ray: rt_tier(spec),
+            render_ray: render_ray(spec),
         }
     }
 
@@ -193,7 +204,33 @@ impl RenderLimits {
         render_flags: RENDER_FLAGS | M5_RENDER_FLAGS,
         compute_flags: M5_COMPUTE_FLAGS,
         attachments: true,
+        render_prior: true,
+        ray: rt::Tier::None,
+        render_ray: false,
     };
+}
+
+/// The command set `spec`'s compute ray queries are checked and encoded for: stock runs ray
+/// traversal on every tier here (`Variant::ray_traversal`, g17/fw/variant.rs:84-85, 180, 224;
+/// g16/params.rs:97-104 from generation 15, g16/command.rs:687-714 refusing it before).
+pub(crate) fn rt_tier(spec: &crate::chip::ChipSpec) -> rt::Tier {
+    if spec.is_m5_family() {
+        rt::Tier::M5
+    } else if spec.sched_tier == uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200 {
+        rt::Tier::G17p
+    } else if spec.is_classic() && spec.gpu_gen >= 15 {
+        rt::Tier::Classic
+    } else {
+        rt::Tier::None
+    }
+}
+
+/// Whether `spec`'s renders take ray-query stages: stock's `RENDER_RAY_QUERY` (HAL200,
+/// g17/fw/variant.rs:182; Classic where the chip takes render scratch, g16/hw.rs
+/// `supports_render_scs`: the T6030 and T8132, 303, 495, every Classic GPU here), never on M5
+/// (`render_ray_query: false`).
+pub(crate) fn render_ray(spec: &crate::chip::ChipSpec) -> bool {
+    matches!(rt_tier(spec), rt::Tier::G17p | rt::Tier::Classic)
 }
 
 /// What a queue can plan from a compute or render packet's `DRM_AURORA_SUB_RESOURCES`: the
@@ -233,89 +270,31 @@ pub(crate) struct DecodedCmd {
     pub(crate) render_plan: RenderPlan,
     /// A render's attachments; empty without the sub-block.
     pub(crate) attachments: Attachments,
-    /// A render's queue ordinal, 1-based in ring order (`number_cmd`); 0 for any other packet.
-    pub(crate) render_ord: u64,
+    /// The packet carried `DRM_AURORA_SUB_RAY_QUERY`.
+    pub(crate) has_ray: bool,
+    /// A compute packet's ray state; none without the sub-block.
+    pub(crate) compute_ray: rt::ComputeRay,
+    /// A render packet's vertex and fragment ray state; none without the sub-block.
+    pub(crate) render_ray: [rt::StageRay; 2],
+    /// The queue's renders in ring order up to this command, counted at its KICK
+    /// (`QueueInner::render_seq`): a render's own number from 1, and for a compute the number of
+    /// the renders before it, against which its `prior_render` names the one it waits for
+    /// (`render_target`).
+    pub(crate) rseq: u64,
 }
 
 impl DecodedCmd {
+    /// The command traces rays: tables or scratch in its dispatch or either render stage (stock
+    /// `Validated::traces_rays`, g17/command.rs:744-757).
+    pub(crate) fn traces_rays(&self) -> bool {
+        self.compute_ray.traces() || self.render_ray.iter().any(rt::StageRay::enabled)
+    }
+
     pub(crate) fn zeroed() -> Self {
         // SAFETY: all UAPI structs, `ComputePlan` and the remaining fields are plain-old-data
         // integers and booleans, for which zero is valid.
         unsafe { core::mem::zeroed() }
     }
-}
-
-/// `DRM_AURORA_PRIOR_ORDINAL`: a compute packet's `prior_render` with this bit names an exact
-/// render prefix of its queue (`DRM_AURORA_FEAT_EXACT_RENDER_PREFIX`). A render can name
-/// such a prefix with DRM_AURORA_FEAT_EXACT_RENDER_PRIOR.
-pub(crate) const PRIOR_ORDINAL: u64 = 1 << 63;
-
-/// What a compute packet's `prior_render` waits for.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum PriorRender {
-    /// 0: no render.
-    None,
-    /// 1: every earlier render of the queue.
-    All,
-    /// `PRIOR_ORDINAL | n`, n >= 1: the queue's renders 1 to n.
-    Prefix(u64),
-}
-
-impl PriorRender {
-    /// The form `v` is, or `None` for a value no kernel takes: 2 to `PRIOR_ORDINAL`, where
-    /// `PRIOR_ORDINAL` alone names an empty prefix.
-    pub(crate) fn of(v: u64) -> Option<Self> {
-        match v {
-            0 => Some(Self::None),
-            1 => Some(Self::All),
-            _ if v & PRIOR_ORDINAL != 0 && v != PRIOR_ORDINAL => {
-                Some(Self::Prefix(v & !PRIOR_ORDINAL))
-            }
-            _ => None,
-        }
-    }
-
-    /// The renders `self` or `other` names: every earlier render if either does, else the longer
-    /// prefix. Prefixes of one queue are nested, so their union is the longer one.
-    pub(crate) fn union(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::All, _) | (_, Self::All) => Self::All,
-            (Self::None, p) | (p, Self::None) => p,
-            (Self::Prefix(a), Self::Prefix(b)) => Self::Prefix(a.max(b)),
-        }
-    }
-}
-
-/// Number `cmd`, the queue's next non-NOP packet in ring order, against `ord`, the ordinal of the
-/// queue's last render before it: a render takes the next ordinal, and each packet's exact
-/// render prefix must end at most at `ord`, else it is refused (EINVAL). `ord` moves only with a
-/// render, and only once the packet is taken. Decoding a packet again from the same ring offset
-/// with the same `ord` numbers it the same: the ordinals follow ring positions alone.
-pub(crate) fn number_cmd(cmd: &mut DecodedCmd, ord: &mut u64) -> Result {
-    match u32::from(cmd.pkt_type) {
-        uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER => {
-            for prior in [cmd.render.ta_prior_render, cmd.render.frag_prior_render] {
-                if matches!(PriorRender::of(prior), Some(PriorRender::Prefix(n)) if n > *ord) {
-                    return Err(EINVAL);
-                }
-            }
-            let next = ord
-                .checked_add(1)
-                .filter(|n| n & PRIOR_ORDINAL == 0)
-                .ok_or(EINVAL)?;
-            cmd.render_ord = next;
-            *ord = next;
-        }
-        uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE => {
-            if let Some(PriorRender::Prefix(n)) = PriorRender::of(cmd.compute.prior_render) {
-                if n > *ord {
-                    return Err(EINVAL);
-                }
-            }
-        }
-        _ => {}
-    }
-    Ok(())
 }
 
 #[inline]
@@ -402,7 +381,7 @@ fn decode_compute_resources(
     pay_len: usize,
     count: u16,
     res: &PlanResources<'_>,
-) -> Result<ComputePlan> {
+) -> Result<RenderDemand> {
     let n = usize::from(count);
     if n == 0 || n > MAX_COMPUTE_PROGRAMS || pay_len != n * PROGRAM_SIZE {
         return Err(EINVAL);
@@ -413,7 +392,7 @@ fn decode_compute_resources(
             read_pod(pkt, pay_off + i * PROGRAM_SIZE).ok_or(EINVAL)?;
         demand.include_compute(ComputeStorage::from_uapi(&entry)?)?;
     }
-    res.policy.plan(&demand, res.priority)
+    Ok(demand)
 }
 
 /// Validate one render packet's `DRM_AURORA_SUB_RESOURCES` payload, `count` render programs
@@ -503,10 +482,14 @@ pub(crate) fn decode_packet(
                 || r.layers > MAX_FB_LAYERS
                 || (r.render_flags & !limits.render_flags) != 0
                 || r.sampler_count > MAX_SAMPLER_COUNT
-                || PriorRender::of(r.ta_prior_render).is_none()
-                || PriorRender::of(r.frag_prior_render).is_none()
                 || r.ta_prior_compute > 1
                 || r.frag_prior_compute > 1
+                || r.ta_prior_render.max(r.frag_prior_render)
+                    > if limits.render_prior {
+                        u64::from(u32::MAX)
+                    } else {
+                        1
+                    }
                 || r.pad_sampler != 0
                 || r.bg.pad != 0
                 || r.eot.pad != 0
@@ -521,12 +504,11 @@ pub(crate) fn decode_packet(
         }
         uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE => {
             let c: uapi::drm_aurora_pkt_compute = read_pod(pkt, off).ok_or(EINVAL)?;
-            /* prior_compute is a boolean and prior_render a boolean or an exact render prefix
-             * (`PriorRender`): like stock, which refuses a barrier it cannot honour
-             * (g17/command.rs:443-449), any other value is refused. Whether the prefix ends at
-             * a render before the packet is checked where the queue numbers it (`number_cmd`). */
+            /* prior_compute is a boolean and prior_render counts renders back (`render_target`):
+             * like stock, which refuses a barrier it cannot honour (g17/command.rs:443-449),
+             * any other value is refused. */
             if (c.compute_flags & !limits.compute_flags) != 0
-                || PriorRender::of(c.prior_render).is_none()
+                || c.prior_render > u64::from(u32::MAX)
                 || c.prior_compute > 1
                 || c.pad != 0
                 || c.pad1 != 0
@@ -541,6 +523,9 @@ pub(crate) fn decode_packet(
         _ => return Err(EINVAL),
     }
 
+    /* A compute packet's program storage, planned once every sub-block is read: the plan holds
+     * its ray-query scratch whichever comes first (stock `plan_compute_scs`). */
+    let mut compute_demand: Option<RenderDemand> = None;
     while off < pkt.len() {
         let rem = pkt.len() - off;
         if rem < SUB_SIZE {
@@ -570,8 +555,9 @@ pub(crate) fn decode_packet(
                     return Err(EINVAL);
                 }
                 if u32::from(hdr.type_) == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE {
-                    out.compute_plan =
-                        decode_compute_resources(pkt, pay_off, pay_len, sub.count, res)?;
+                    compute_demand = Some(decode_compute_resources(
+                        pkt, pay_off, pay_len, sub.count, res,
+                    )?);
                 } else if res.render {
                     out.render_plan =
                         decode_render_resources(pkt, pay_off, pay_len, sub.count, res)?;
@@ -605,17 +591,93 @@ pub(crate) fn decode_packet(
                 }
                 out.attachments = decode_attachments(pkt, pay_off, pay_len, sub.count)?;
             }
+            uapi::drm_aurora_sub_type_DRM_AURORA_SUB_RAY_QUERY => {
+                let compute =
+                    u32::from(hdr.type_) == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE;
+                if limits.ray == rt::Tier::None || (!compute && !limits.render_ray) {
+                    return Err(EOPNOTSUPP);
+                }
+                if out.has_ray {
+                    return Err(EINVAL);
+                }
+                let count = if compute { 1 } else { 2 };
+                if usize::from(sub.count) != count || pay_len != count * rt::RAY_QUERY_SIZE {
+                    return Err(EINVAL);
+                }
+                let entry = |i: usize| -> Result<uapi::drm_aurora_ray_query> {
+                    read_pod(pkt, pay_off + i * rt::RAY_QUERY_SIZE).ok_or(EINVAL)
+                };
+                if compute {
+                    out.compute_ray = rt::ComputeRay::new(&entry(0)?, limits.ray)?;
+                } else {
+                    out.render_ray = [
+                        rt::StageRay::new(&entry(0)?)?,
+                        rt::StageRay::new(&entry(1)?)?,
+                    ];
+                }
+                out.has_ray = true;
+            }
             _ => return Err(EINVAL),
         }
 
         off += sub_sz;
     }
 
+    /* M5: the pool is sized for the dispatch's scratch and its auxiliary allocation, from the
+     * dispatch's storage declarations; scratch without them is refused (stock `prepare_command`,
+     * g17/runtime/backend.rs:670-680). */
+    if let Some(demand) = compute_demand {
+        let res = resources.ok_or(EOPNOTSUPP)?;
+        let ray = &out.compute_ray;
+        out.compute_plan =
+            res.policy
+                .plan(&demand, res.priority, ray.gen2.pages(), ray.auxiliary)?;
+    } else if out.compute_ray.gen2.enabled() {
+        return Err(EINVAL);
+    }
+
     Ok(out)
+}
+
+/// The render a compute command of `cmd` waits for through its `prior_render`, by its number in
+/// the queue's ring order (`DecodedCmd::rseq`): `prior_render` renders back from the compute, 1
+/// for the render just before it, and with it every render before that one, as stock's barrier
+/// is a prefix of the queue's renders (`Order::new`, g17/job.rs:56-107, g16/command.rs:98-139).
+/// None for a compute without one, one naming more renders than the queue has had, and a render.
+pub(crate) fn render_target(cmd: &DecodedCmd) -> Option<u64> {
+    if cmd.pkt_type != uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16 {
+        return None;
+    }
+    let back = cmd.compute.prior_render;
+    (back != 0 && back <= cmd.rseq).then(|| cmd.rseq + 1 - back)
+}
+
+/// Number `cmd` in the queue's ring order (`DecodedCmd::rseq`), `renders` being the renders
+/// before it: a render takes the next number.
+pub(crate) fn number(cmd: &mut DecodedCmd, renders: &mut u64) {
+    if cmd.pkt_type == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16 {
+        *renders += 1;
+    }
+    cmd.rseq = *renders;
 }
 
 /// Read the next packet from the shared ring with a single TOCTOU-safe copy.
 /// Returns `Ok(None)` when ring is empty, `Ok(Some((cmd, is_nop)))` on packet.
+/// A decoded command's barriers on earlier work of its queue, as `aurora_publish` reports them:
+/// bit 0 on its renders, bit 1 on its compute (a compute's `prior_render` and `prior_compute`, or
+/// those of any stage of a render); bits 2-3 a render's tiling stage's and bits 4-5 its
+/// fragment stage's, each as render (1) and compute (2).
+pub(crate) fn barrier_bits(cmd: &DecodedCmd) -> u8 {
+    let b = |v: u64| u8::from(v != 0);
+    if cmd.pkt_type == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16 {
+        return b(cmd.compute.prior_render) | b(cmd.compute.prior_compute) << 1;
+    }
+    let r = &cmd.render;
+    let ta = b(r.ta_prior_render) | b(r.ta_prior_compute) << 1;
+    let frag = b(r.frag_prior_render) | b(r.frag_prior_compute) << 1;
+    (ta | frag) | ta << 2 | frag << 4
+}
+
 pub(crate) fn read_next(
     ring_data: &[u8],
     ring_mask: u32,

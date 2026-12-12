@@ -104,17 +104,36 @@ enum drm_aurora_cap_flags {
  * renders of a queue that run on different render pairs by them. Without this
  * bit, the sub-block is refused with EOPNOTSUPP.
  *
- * DRM_AURORA_FEAT_EXACT_RENDER_PREFIX: drm_aurora_pkt_compute.prior_render
- * also takes DRM_AURORA_PRIOR_ORDINAL | n: the command waits for the queue's
- * renders 1 to n only, numbered as below, and not for later ones. Kernels
- * without this bit refuse that form with EINVAL.
+ * DRM_AURORA_FEAT_COMPUTE_RAY_QUERY: DRM_AURORA_PKT_COMPUTE packets accept one
+ * DRM_AURORA_SUB_RAY_QUERY sub-block holding one struct drm_aurora_ray_query:
+ * the dispatch's shader-context scratch and intersection tables (stock's
+ * drm_asahi_cmd_compute scs_layout and the fields after prior_cdm). Without
+ * this bit, the sub-block is refused with EOPNOTSUPP.
  *
- * DRM_AURORA_FEAT_EXACT_RENDER_PRIOR: drm_aurora_pkt_render.ta_prior_render
- * and frag_prior_render also take DRM_AURORA_PRIOR_ORDINAL | n, with n at most
- * the number of render packets before the render packet in the ring: the
- * render waits for at least the queue's renders 1 to n. Later attachment
- * hazards can extend the wait. Userspace must cover all other dependencies
- * in the requested prefix. Without this bit use only 0 and 1.
+ * DRM_AURORA_FEAT_RENDER_RAY_QUERY: DRM_AURORA_PKT_RENDER packets accept one
+ * DRM_AURORA_SUB_RAY_QUERY sub-block holding two struct drm_aurora_ray_query,
+ * the vertex and the fragment stage (stock's drm_asahi_cmd_render ray_query),
+ * and QUEUE_CREATE accepts render_scs_layout. Only reported with
+ * DRM_AURORA_FEAT_COMPUTE_RAY_QUERY (stock's DRM_ASAHI_FEATURE_RENDER_RAY_QUERY).
+ *
+ * DRM_AURORA_FEAT_COMPUTE_TI_SPILL_LAUNCH: firmware on a HAL100 device
+ * accepts the HAL200 direct compute launch layout, including the
+ * thread-invariant spill reservation in word 1.
+ *
+ * DRM_AURORA_FEAT_COMPUTE_RENDER_PRIOR: struct drm_aurora_pkt_compute's
+ * prior_render counts renders back from the packet and names the one it waits
+ * for, as stock's barrier names a prefix of the queue's renders: the command
+ * then waits for that render and the renders before it, not for later ones.
+ * Without this bit, only 0 and 1 are taken.
+ *
+ * DRM_AURORA_FEAT_COMPUTE_MULTI_CHANNEL: independent compute packets on
+ * one queue can run on different firmware channels. A compute dependency
+ * on earlier dispatches must be explicit, including for end timestamps.
+ *
+ * DRM_AURORA_FEAT_EXACT_RENDER_PRIOR: a render stage can count back to an
+ * earlier render on this queue, as a compute packet does. Tiling still
+ * waits for the previous fragment on its own pair. Only the other pair
+ * may skip newer work, and overlapping attachment writes remain ordered.
  */
 enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_COMPUTE_RESOURCES		= 1ULL << 0,
@@ -126,8 +145,12 @@ enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_RENDER_RESOURCES_V2		= 1ULL << 6,
 	DRM_AURORA_FEAT_TASK_MESH_STORAGE		= 1ULL << 7,
 	DRM_AURORA_FEAT_RENDER_ATTACHMENTS		= 1ULL << 8,
-	DRM_AURORA_FEAT_EXACT_RENDER_PREFIX		= 1ULL << 9,
-	DRM_AURORA_FEAT_EXACT_RENDER_PRIOR		= 1ULL << 14,
+	DRM_AURORA_FEAT_COMPUTE_RAY_QUERY		= 1ULL << 9,
+	DRM_AURORA_FEAT_RENDER_RAY_QUERY		= 1ULL << 10,
+	DRM_AURORA_FEAT_COMPUTE_MULTI_CHANNEL		= 1ULL << 12,
+	DRM_AURORA_FEAT_COMPUTE_RENDER_PRIOR		= 1ULL << 13,
+	DRM_AURORA_FEAT_COMPUTE_TI_SPILL_LAUNCH		= 1ULL << 14,
+	DRM_AURORA_FEAT_EXACT_RENDER_PRIOR		= 1ULL << 15,
 };
 
 enum drm_aurora_sched_tier {
@@ -209,10 +232,15 @@ enum drm_aurora_vm_status_code {
  */
 struct drm_aurora_vm_status_page {
 	__u32 status;			/* enum drm_aurora_vm_status_code */
-	/* With DRM_AURORA_FEAT_VM_STATUS_ERROR: 0 while status is OK, then the
-	 * negative errno of the VM's first failure (-EIO for a fault, -ENODEV for
-	 * a lost device), which stays. Zero without the bit. */
+	/* With DRM_AURORA_FEAT_VM_STATUS_ERROR: zero until the first failure,
+	 * then its negative errno (e.g. -ETIMEDOUT for an SKSM timeout).
+	 * A later status change does not replace it. Zero without the bit. */
 	__s32 error;
+	/* 1 until the first deferred KICK fails on this VM. Cleared before
+	 * its output signals. Zero also means unknown on older kernels.
+	 * A cancelled KICK need not fault the VM.
+	 */
+	__u32 deferred_ok;
 };
 
 struct drm_aurora_vm_create {
@@ -351,6 +379,14 @@ struct drm_aurora_queue_create {
 	__u32 queue_id;			/* Output: queue ID */
 	__u64 ring_mmap_offset;		/* Output: RW mmap offset for submit ring */
 	__u64 progress_mmap_offset;	/* Output: RO mmap offset for progress page */
+	/*
+	 * With DRM_AURORA_FEAT_RENDER_RAY_QUERY: the largest shader-context scratch
+	 * layouts (struct drm_aurora_ray_query scs_layout) of the vertex and fragment
+	 * stages of the queue's renders, which size its render pool; 0 for a stage
+	 * without ray queries. A render whose stages need more is refused with
+	 * EINVAL. Zero otherwise; a shorter (older) struct reads both as zero.
+	 */
+	__u64 render_scs_layout[2];
 };
 
 struct drm_aurora_queue_destroy {
@@ -421,6 +457,7 @@ enum drm_aurora_sub_type {
 	DRM_AURORA_SUB_TIMESTAMPS	= 2, /* Direct GPU BO VA timestamp writes */
 	DRM_AURORA_SUB_RENDER_PROGRAMS_V2 = 3, /* M5 render program storage, version 2 */
 	DRM_AURORA_SUB_ATTACHMENTS	= 4, /* Ranges a render's tile stores may write */
+	DRM_AURORA_SUB_RAY_QUERY	= 5, /* Ray-query scratch and intersection tables */
 };
 
 struct drm_aurora_sub_hdr {
@@ -467,9 +504,11 @@ enum drm_aurora_render_flags {
 struct drm_aurora_pkt_render {
 	/*
 	 * 1: wait for the queue's previous render (or compute) before TA (or 3D)
-	 * starts; 0: do not. ta_prior_render and frag_prior_render also take
-	 * DRM_AURORA_PRIOR_ORDINAL | n, the queue's renders 1 to n
-	 * (DRM_AURORA_FEAT_EXACT_RENDER_PRIOR). Any other value is refused with EINVAL.
+	 * starts; 0: do not. With DRM_AURORA_FEAT_EXACT_RENDER_PRIOR,
+	 * ta_prior_render and frag_prior_render also accept a 32-bit count
+	 * back from this packet (2 names the penultimate render). A count
+	 * past the start of the queue keeps the full wait. Other values
+	 * are refused with EINVAL.
 	 */
 	__u64 ta_prior_render;
 	__u64 ta_prior_compute;
@@ -525,8 +564,9 @@ struct drm_aurora_pkt_render {
 /*
  * Compute flags each tier takes; any other is refused with EINVAL: USES_MATRIX and
  * VISIBLE_COMPLETION on HAL300, AS_BUILD on Classic and HAL200, NO_QUERY_ACCESS on every
- * tier. The driver puts no time
- * limit on a command, so an acceleration-structure build runs as long as it needs.
+ * tier. A command that builds acceleration structures (AS_BUILD) or traces rays
+ * (DRM_AURORA_SUB_RAY_QUERY) gets a longer execution allowance from the GPU
+ * watchdog, about ten seconds, and so do the commands submitted with it.
  */
 enum drm_aurora_compute_flags {
 	DRM_AURORA_COMPUTE_USES_MATRIX		= 1U << 0,
@@ -537,28 +577,25 @@ enum drm_aurora_compute_flags {
 	DRM_AURORA_COMPUTE_NO_QUERY_ACCESS	= 1U << 3,
 };
 
-/*
- * drm_aurora_pkt_compute.prior_render with DRM_AURORA_FEAT_EXACT_RENDER_PREFIX,
- * and drm_aurora_pkt_render.ta_prior_render and frag_prior_render with
- * DRM_AURORA_FEAT_EXACT_RENDER_PRIOR:
- * DRM_AURORA_PRIOR_ORDINAL | n waits for the queue's renders with ordinal 1 to
- * n. A queue numbers its render packets 1, 2, ... in ring order from its
- * creation, counting each one the kernel took off the ring (ring_cons moved
- * past it), whether it ran or not. n must be at least 1 and at most the number
- * of render packets before the packet in the ring; any other value is
- * refused with EINVAL. The kernel may wait for more renders than these, never
- * fewer.
- */
-#define DRM_AURORA_PRIOR_ORDINAL	(1ULL << 63)
-
 /**
  * Base compute packet (immediately follows drm_aurora_pkt_hdr).
+ *
+ * prior_render names the render of the queue the command waits for, with every
+ * render before it: n (1 to 2^32 - 1) is the n-th render before this packet in
+ * the queue's ring order, 1 the render just before it; 0 waits for none. The
+ * count runs over the packets the kernel took from the ring (a KICK's committed
+ * packets, see struct drm_aurora_kick): packets a failed KICK left uncommitted,
+ * which userspace overwrites, never count, and a KICK called again goes on
+ * counting where it stopped. A count past the queue's first render waits for
+ * none. Stock names the same render by its position in the ioctl
+ * (drm_asahi_cmd_header.vdm_barrier, 0 for the renders of earlier ioctls): the
+ * render at position k of an ioctl whose packet comes after p of its renders is
+ * p - k + 1 back, and 0 is p + 1 back. Counting from the packet, the name
+ * holds across a KICK that commits part of its packets.
+ * With DRM_AURORA_FEAT_COMPUTE_RENDER_PRIOR; without it only 0 and 1 are taken.
  */
 struct drm_aurora_pkt_compute {
-	/* 0: no wait; 1: wait for every earlier render of the queue;
-	 * DRM_AURORA_PRIOR_ORDINAL | n: wait for its renders 1 to n
-	 * (DRM_AURORA_FEAT_EXACT_RENDER_PREFIX). */
-	__u64 prior_render;
+	__u64 prior_render;		/* Renders back to the one waited for (0: none) */
 	__u64 prior_compute;		/* 1: wait for the queue's previous compute (0 or 1) */
 	__u64 cdm_ctrl_stream_base;
 	__u64 cdm_ctrl_stream_end;
@@ -692,6 +729,41 @@ struct drm_aurora_attachment {
 	__u64 size;			/* Bytes, non-zero; pointer + size does not wrap */
 	__u32 pad;			/* MBZ */
 	__u32 flags;			/* MBZ */
+};
+
+/*
+ * DRM_AURORA_SUB_RAY_QUERY payload: struct drm_aurora_ray_query entries, the
+ * sub-block header's count long: 1 on a DRM_AURORA_PKT_COMPUTE packet of a
+ * device reporting DRM_AURORA_FEAT_COMPUTE_RAY_QUERY, 2 (vertex, then
+ * fragment) on a DRM_AURORA_PKT_RENDER packet of a device reporting
+ * DRM_AURORA_FEAT_RENDER_RAY_QUERY. At most one per packet; it describes that
+ * packet only. An all-zero entry runs no ray queries. Malformed values are
+ * refused with EINVAL; the sub-block on any other packet type or device is
+ * refused with EOPNOTSUPP.
+ */
+
+/**
+ * struct drm_aurora_ray_query - Ray-query state of a dispatch or render stage.
+ *
+ * Mirrors struct drm_asahi_render_ray_query_stage. A compute dispatch's is
+ * stock's drm_asahi_cmd_compute scs_layout followed by the 48 bytes after its
+ * prior_cdm (auxiliary is cdm_auxiliary_allocation, pad is reserved).
+ */
+struct drm_aurora_ray_query {
+	/* Packed shader-context scratch layout: stack depth (bits 0:15), levels
+	 * (16:23), cliques (24:31), user bytes (32:47), driver bytes (48:63). */
+	__u64 scs_layout;
+	/* HAL300 compute: per-USC pages of the scratch's auxiliary storage, 0 or
+	 * 8..32. Render stage: the intersection table's auxiliary word, 0 or 8..32.
+	 * Zero otherwise. */
+	__u32 auxiliary;
+	__u32 pad;			/* MBZ */
+	__u64 intersection_pool;	/* 16 KiB aligned GPU VA of the table pool, 0 = none */
+	__u64 intersection_pool_bytes;	/* Multiple of 16 KiB */
+	__u32 intersection_first;	/* First 128-byte entry */
+	__u32 intersection_count;	/* Entries, less than 2^18 */
+	__u64 intersection_default_program;
+	__u64 intersection_default_control;
 };
 
 /* =========================================================================
