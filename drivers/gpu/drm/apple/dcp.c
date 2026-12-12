@@ -3205,7 +3205,8 @@ static unsigned long dcp_dptx_wait_linkcfg(struct apple_dcp *dcp, u32 port,
  * post-wait path drives HPD).
  */
 static int dcp_assert_hpd_before_link_wait(struct apple_dcp *dcp, u32 port,
-					   bool late_hpd, bool skip_fixed_hdmi)
+					   bool late_hpd, bool skip_fixed_hdmi,
+					   bool *sampled_low)
 {
 	bool typec = dcp_is_typec_output(dcp);
 	bool fixed_hdmi = !typec && !skip_fixed_hdmi &&
@@ -3217,6 +3218,7 @@ static int dcp_assert_hpd_before_link_wait(struct apple_dcp *dcp, u32 port,
 		return 0;
 	if (fixed_hdmi) {
 		level = gpiod_get_value_cansleep(dcp->hdmi_hpd);
+		*sampled_low = level == 0;
 		if (level <= 0)
 			return level < 0 ? level : -ENOLINK;
 	}
@@ -3236,7 +3238,7 @@ static int dcp_assert_hpd_before_link_wait(struct apple_dcp *dcp, u32 port,
  */
 static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable,
 				const struct dcp_fabric_session *session, bool cable,
-				bool recovery)
+				bool recovery, bool *released_low)
 {
 	/* T8122 dcpext: HPD only after the link wait, see dcp_ext_dptx_607() */
 	bool late_hpd = dcp_ext_dptx_607(dcp);
@@ -3251,7 +3253,7 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 	 */
 	bool dp2hdmi = dcp->hdmi_hpd && !dcp_is_typec_output(dcp) &&
 		       (dcp->fw_compat == DCP_FIRMWARE_V_13_5 || dcp->rtkit_adopted);
-	bool compact, withdrawn;
+	bool compact, withdrawn, sampled_low = false;
 	unsigned long timeout;
 	u64 generation;
 	u8 dfp_port;
@@ -3316,6 +3318,20 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 			*retryable = true;
 			ret = -EAGAIN;
 		}
+		goto out_unlock;
+	}
+
+	/*
+	 * Native ext272 drains the fixed HDMI work before masking its IRQ.
+	 * A debounced attach can have taken a fresh generation after the
+	 * drain started. Check admission under hpd_mutex before either
+	 * port can start a new request.
+	 */
+	if (dcp->ext272 && !dcp->external && dcp->hdmi_hpd &&
+	    dcp->fixed_connector_type == DRM_MODE_CONNECTOR_HDMIA &&
+	    !READ_ONCE(dcp->active_typec_route) &&
+	    !dcp->typec_work_enabled) {
+		ret = -ESTALE;
 		goto out_unlock;
 	}
 
@@ -3411,7 +3427,8 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 		ret = -ESTALE;
 		goto out_release;
 	}
-	ret = dcp_assert_hpd_before_link_wait(dcp, port, late_hpd, dp2hdmi);
+	ret = dcp_assert_hpd_before_link_wait(dcp, port, late_hpd, dp2hdmi,
+					      &sampled_low);
 	if (ret) {
 		if (ret == -ENOLINK)
 			dev_dbg(dcp->dev,
@@ -3592,7 +3609,10 @@ out_release:
 	 * must not keep the detach's route nor the next connect.
 	 */
 	if (!dcp_t8132_ext_hw(dcp)) {
-		dptxport_release_display(dcp->dptxport[port].service);
+		err = dptxport_release_display(dcp->dptxport[port].service);
+		/* A failed release or an unrelated -ENOLINK cannot authorize a retry. */
+		if (released_low && sampled_low && !err)
+			*released_low = true;
 		dcp->dptxport[port].connected = false;
 		goto out_unlock;
 	}
@@ -3656,7 +3676,7 @@ static int dcp_external_link_locked(struct apple_dcp *dcp)
 		return dcp->external_error;
 	if (!dcp->external_cable)
 		return -ENODEV;
-	ret = dcp_dptx_connect_raw(dcp, 0, &retryable, NULL, false, false);
+	ret = dcp_dptx_connect_raw(dcp, 0, &retryable, NULL, false, false, NULL);
 	if (ret && !retryable)
 		dcp->external_error = ret;
 	return ret;
@@ -4118,11 +4138,13 @@ irqreturn_t dcp_desktop_dp2hdmi_hpd(struct apple_dcp *dcp)
 	return IRQ_HANDLED;
 }
 
-int dcp_dptx_connect(struct apple_dcp *dcp, u32 port)
+int dcp_dptx_connect_report(struct apple_dcp *dcp, u32 port, bool *released_low)
 {
 	struct dcp_fabric_session session = {};
 	int ret;
 
+	if (released_low)
+		*released_low = false;
 	ret = dcp_ext_idle_wake(dcp);
 	if (ret)
 		return ret;
@@ -4133,13 +4155,13 @@ int dcp_dptx_connect(struct apple_dcp *dcp, u32 port)
 
 	if (!dcp_is_retained_external(dcp)) {
 		if (dcp_typec_sessionless(dcp)) {
-			ret = dcp_dptx_connect_raw(dcp, port, NULL, NULL, false, false);
+			ret = dcp_dptx_connect_raw(dcp, port, NULL, NULL, false, false, NULL);
 		} else {
 			scoped_guard(mutex, &dcp->hpd_mutex)
 				session = dcp_session_locked(dcp);
 			/* A tunnel's connection also needs its cable; DP-alt/HDMI do not. */
 			ret = dcp_dptx_connect_raw(dcp, port, NULL, &session,
-						   !!session.cookie, false);
+						   !!session.cookie, false, released_low);
 		}
 		if (!ret && !port)
 			ret = dcp_dptx_connect_tile(dcp);
@@ -4147,6 +4169,11 @@ int dcp_dptx_connect(struct apple_dcp *dcp, u32 port)
 	}
 	guard(mutex)(&dcp->external_lock);
 	return dcp_external_link_locked(dcp);
+}
+
+int dcp_dptx_connect(struct apple_dcp *dcp, u32 port)
+{
+	return dcp_dptx_connect_report(dcp, port, NULL);
 }
 
 #define DCP_EXTERNAL_STOP_RETRIES	3
@@ -4575,7 +4602,7 @@ static void dcp_typec_reconnect_work(struct work_struct *work)
 			if (!dcp_session_valid_locked(dcp, session, true))
 				return;
 		}
-		ret = dcp_dptx_connect_raw(dcp, 0, NULL, &session, true, recovery);
+		ret = dcp_dptx_connect_raw(dcp, 0, NULL, &session, true, recovery, NULL);
 		if (!ret)
 			ret = dcp_dptx_connect_tile(dcp);
 		if (dcp_t8132_ext_hw(dcp) && ret && ret != -ESTALE)
@@ -5488,7 +5515,7 @@ int dcp_dptx_recover_irq(struct apple_dcp *dcp)
 	mutex_unlock(&dcp->hpd_mutex);
 
 	/* Another delivered IRQ must confirm release before a failed attempt retries. */
-	return dcp_dptx_connect_raw(dcp, 0, NULL, checked, true, true);
+	return dcp_dptx_connect_raw(dcp, 0, NULL, checked, true, true, NULL);
 
 out_unlock:
 	mutex_unlock(&dcp->hpd_mutex);

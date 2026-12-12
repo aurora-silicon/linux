@@ -183,6 +183,7 @@ void dcp_fabric_shutdown_dptx(struct apple_dcp *dcp);
 
 /* DPTX operations supplied by the DCP firmware layer. */
 int dcp_dptx_connect(struct apple_dcp *dcp, u32 port);
+int dcp_dptx_connect_report(struct apple_dcp *dcp, u32 port, bool *released_low);
 int dcp_dptx_disconnect(struct apple_dcp *dcp, u32 port);
 int dcp_ext_idle_wake(struct apple_dcp *dcp);
 void dcp_ext_idle_kick(struct apple_dcp *dcp);

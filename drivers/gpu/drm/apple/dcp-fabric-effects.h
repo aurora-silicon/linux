@@ -102,33 +102,44 @@ struct dcp_fabric_hdmi_ops {
 	void (*rebalance)(void *ctx);
 	void (*waiting)(void *ctx);
 	void (*observed)(void *ctx, bool high, bool debounced);
-	void (*connect_fixed)(void *ctx);
+	bool (*connect_fixed)(void *ctx);
 };
 
-static inline void dcp_fabric_run_hdmi(const struct dcp_fabric_hdmi_ops *ops,
-				       void *ctx)
+/* Return the last fixed HPD sample, or a negative value if unavailable. */
+static inline int dcp_fabric_run_hdmi(const struct dcp_fabric_hdmi_ops *ops,
+				       void *ctx, bool from_irq)
 {
-	bool connected;
+	int connected;
 
 	if (ops->borrowed(ctx)) {
-		if (ops->keep_order(ctx) && ops->read_hpd(ctx)) {
+		if (ops->keep_order(ctx) && ops->read_hpd(ctx) > 0) {
 			ops->wait(ctx, DCP_HDMI_HPD_DEBOUNCE_MS);
-			if (ops->read_hpd(ctx))
+			if (ops->read_hpd(ctx) > 0)
 				ops->rebalance(ctx);
-		} else if (!ops->dual_stream(ctx) && ops->read_hpd(ctx)) {
+		} else if (!ops->dual_stream(ctx) && ops->read_hpd(ctx) > 0) {
 			ops->waiting(ctx);
 		}
-		return;
+		return -1;
 	}
 	connected = ops->read_hpd(ctx);
+	if (connected < 0)
+		return connected;
 	ops->observed(ctx, connected, false);
 	if (connected) {
 		ops->wait(ctx, DCP_HDMI_HPD_DEBOUNCE_MS);
 		connected = ops->read_hpd(ctx);
+		if (connected < 0)
+			return connected;
 		ops->observed(ctx, connected, true);
 	}
-	if (connected)
-		ops->connect_fixed(ctx);
+	/*
+	 * A fixed GPIO can fall after debounce but before AP HPD.
+	 * Propagate that low only if the request was released. The worker
+	 * keeps the confirmed high so it cannot trigger itself on failure.
+	 */
+	if (connected && ops->connect_fixed(ctx) && from_irq)
+		return 0;
+	return connected;
 }
 
 struct dcp_fabric_deactivate_ops {
