@@ -644,7 +644,18 @@ gp100_clk_update_power_cap_locked(struct gp100_clk *clk, bool force_poll)
 	if (use_sensor) {
 		int uw = nvkm_iccsense_read_all(icc);
 
-		if (uw >= 0) {
+		/*
+		 * Nonpositive shunt or bus samples can contribute zero on
+		 * every rail. A zero total cannot establish power headroom.
+		 * Keep polling and retain any tighter measured cap.
+		 */
+		if (!uw) {
+			if (sustained)
+				clk->pwr_cap_khz = min(sustained, clk->pwr_cap_khz);
+			return;
+		}
+
+		if (uw > 0) {
 			u64 limit_uw = gp100_clk_power_mw_to_uw(icc->power_w_max);
 			u64 crit_uw = icc->power_w_crit
 				      ? gp100_clk_power_mw_to_uw(icc->power_w_crit)
@@ -686,10 +697,15 @@ gp100_clk_update_power_cap_locked(struct gp100_clk *clk, bool force_poll)
 		}
 
 		clk->pwr_sensor_ok = false;
-		if (sustained && clk->cur_khz > sustained) {
+		/* A zero sample may already have brought us down to the
+		 * rated clock. Account for that cap so idle can recharge it.
+		 */
+		if (sustained && sustained < clk->hw_max_khz &&
+		    (clk->cur_khz > sustained || clk->pwr_cap_khz == sustained)) {
 			clk->boost_accum_ms = GP100_PWR_SENSORLESS_BOOST_MS;
 			clk->pwr_sustained_capped = true;
-			clk->pwr_cap_khz = sustained;
+			/* A measured power clamp may still be taking effect. */
+			clk->pwr_cap_khz = min(clk->pwr_cap_khz, sustained);
 		}
 		if (__ratelimit(&sens_rs))
 			nvkm_warn(subdev,
@@ -708,6 +724,10 @@ gp100_clk_update_power_cap_locked(struct gp100_clk *clk, bool force_poll)
 	 * (<= SPPLL0), bounded per tick.
 	 */
 	if (!sustained || clk->hw_max_khz <= sustained)
+		return;
+
+	/* Keep a tighter measured limit until the sensor is probed again. */
+	if (clk->pwr_cap_khz < sustained)
 		return;
 
 	if (clk->cur_khz > sustained) {
@@ -1721,6 +1741,15 @@ gp100_clk_plan_safe_stepdown(struct gp100_clk *clk, u32 req_khz,
 	return -EINVAL;
 }
 
+/* A host PWM write can fail after clock initialization. Check both
+ * fresh requests and the periodic guard for an already running clock.
+ */
+static bool
+gp100_clk_therm_fault(struct nvkm_therm *therm, int temp, int limit)
+{
+	return !therm || temp < 0 || temp >= limit || nvkm_therm_fan_degraded(therm);
+}
+
 static int
 gp100_clk_plan_gpc_locked(struct gp100_clk *clk, u32 req_khz,
 			  struct gp100_clk_plan *plan)
@@ -1734,7 +1763,7 @@ gp100_clk_plan_gpc_locked(struct gp100_clk *clk, u32 req_khz,
 	u32 ceiling_khz = 0, hw_cap_khz, target_khz, ddiv, actual_khz;
 	u32 max_uv = 0, min_uv = 0;
 	int temp = 50, cur_uv = -ENODEV;
-	bool therm_fault = false, has_ceiling = false, volt_rw;
+	bool has_ceiling = false, volt_rw;
 
 	memset(plan, 0, sizeof(*plan));
 
@@ -1744,11 +1773,8 @@ gp100_clk_plan_gpc_locked(struct gp100_clk *clk, u32 req_khz,
 	if (gp100_clk_device_lost(&clk->base))
 		return -ENODEV;
 
-	if (device->therm) {
+	if (device->therm)
 		temp = nvkm_therm_temp_get(device->therm);
-		if (temp < 0 || temp >= clk->therm_throttle_c)
-			therm_fault = true;
-	}
 
 	volt_rw = device->volt && nvkm_volt_can_set(device->volt);
 	if (device->volt) {
@@ -1769,7 +1795,7 @@ gp100_clk_plan_gpc_locked(struct gp100_clk *clk, u32 req_khz,
 		has_ceiling = true;
 	}
 
-	if (therm_fault) {
+	if (gp100_clk_therm_fault(device->therm, temp, clk->therm_throttle_c)) {
 		if (__ratelimit(&therm_rs))
 			nvkm_warn(subdev,
 				  "thermal guard (%d C, limit %d C): stepping down GPC clock\n",
@@ -2132,7 +2158,7 @@ gp100_clk_enforce_guard(struct nvkm_clk *base)
 
 	cur_khz = clk->cur_khz;
 
-	if (device->therm && (temp < 0 || temp >= clk->therm_throttle_c))
+	if (gp100_clk_therm_fault(device->therm, temp, clk->therm_throttle_c))
 		need_stepdown = true;
 
 	if (!need_stepdown && clk->pwr_cap_khz && cur_khz > clk->pwr_cap_khz)
@@ -2442,9 +2468,9 @@ gp100_clk_init(struct nvkm_clk *base)
 			clk->hw_max_khz = max3(sppll_max, boot_max, gpcpll_max);
 		}
 
-		if (device->therm && nvkm_therm_fan_degraded(device->therm)) {
+		if (!device->therm || nvkm_therm_fan_degraded(device->therm)) {
 			nvkm_warn(subdev,
-				  "fan control unavailable (PMU halted, PWM locked); keeping boot core clocks for thermal safety\n");
+				  "thermal monitoring or fan control unavailable; keeping boot core clocks\n");
 			base->allow_reclock = false;
 		} else if (clk->hw_max_khz >= GP100_GPC2CLK_MIN_KHZ) {
 			base->allow_reclock = true;
