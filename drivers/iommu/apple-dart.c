@@ -4527,6 +4527,16 @@ static struct iommu_domain apple_dart_blocked_domain = {
 	.ops = &apple_dart_blocked_ops,
 };
 
+static void apple_dart_free_master(struct apple_dart_master_cfg *cfg)
+{
+	struct apple_dart_stream_map *stream_map;
+	int i;
+
+	for_each_stream_map(i, cfg, stream_map)
+		apple_dart_v27_client_remove(stream_map);
+	kfree(cfg);
+}
+
 static struct iommu_device *apple_dart_probe_device(struct device *dev)
 {
 	struct apple_dart_master_cfg *cfg = dev_iommu_priv_get(dev);
@@ -4579,10 +4589,8 @@ static struct iommu_device *apple_dart_probe_device(struct device *dev)
 	return &cfg->stream_maps[0].dart->iommu;
 
 err_free_cfg:
-	for_each_stream_map(i, cfg, stream_map)
-		apple_dart_v27_client_remove(stream_map);
 	dev_iommu_priv_set(dev, NULL);
-	kfree(cfg);
+	apple_dart_free_master(cfg);
 	return ERR_PTR(ret);
 }
 
@@ -4622,9 +4630,7 @@ static void apple_dart_release_device(struct device *dev)
 		apple_dart_sleep_writer_put(stream_map->dart, gate);
 	}
 
-	for_each_stream_map(j, cfg, stream_map)
-		apple_dart_v27_client_remove(stream_map);
-	kfree(cfg);
+	apple_dart_free_master(cfg);
 }
 
 static struct iommu_domain *apple_dart_domain_alloc_paging(struct device *dev)
@@ -4806,36 +4812,34 @@ static int apple_dart_parse_dma_window(struct device *dev,
 	return 0;
 }
 
-static int apple_dart_of_xlate(struct device *dev,
-			       const struct of_phandle_args *args)
+static int apple_dart_configure_stream(struct device *dev, struct apple_dart *dart,
+				       const struct of_phandle_args *args)
 {
 	struct apple_dart_master_cfg *cfg = dev_iommu_priv_get(dev);
-	struct platform_device *iommu_pdev = of_find_device_by_node(args->np);
-	struct apple_dart *dart = platform_get_drvdata(iommu_pdev);
-	struct apple_dart *cfg_dart;
-	dma_addr_t dma_max;
-	dma_addr_t dma_min;
-	int i, sid;
+	struct apple_dart_stream_map *map;
+	dma_addr_t dma_min, dma_max;
+	int i, ret;
+	u32 sid;
 
-	put_device(&iommu_pdev->dev);
-
-	i = apple_dart_parse_dma_window(dev, dart, args, &dma_min, &dma_max);
-	if (i)
-		return i;
+	ret = apple_dart_parse_dma_window(dev, dart, args, &dma_min, &dma_max);
+	if (ret)
+		return ret;
 
 	sid = args->args[0];
-	if (dart->cold_gen3 && (dart->cold_gen3_pcie ? (sid < 0 || sid >= 253) :
-	    (sid < 0 || sid >= 32 || !(dart->cold_gen3_sids & BIT(sid)))))
+	if (sid >= dart->num_streams)
+		return -EINVAL;
+	if (dart->cold_gen3 && (dart->cold_gen3_pcie ? sid >= 253 :
+	    (sid >= 32 || !(dart->cold_gen3_sids & BIT(sid)))))
 		return -EPERM;
 	if (dart->isp_host && sid != 0 && sid != 12)
 		return -EINVAL;
 	if (dart->cold_ane && sid != 0)
 		return -EPERM;
 	if (dart->managed_sids &&
-	    (sid <= 0 || sid >= 16 || !(dart->managed_sids & BIT(sid))))
+	    (!sid || sid >= 16 || !(dart->managed_sids & BIT(sid))))
 		return -EINVAL;
 	if (apple_dart_has_borrowed(dart) &&
-	    (sid < 0 || sid >= dart->num_streams || !apple_dart_borrowed_sid(dart, sid) ||
+	    (!apple_dart_borrowed_sid(dart, sid) ||
 	     (cfg && cfg->stream_maps[0].dart)))
 		return -EINVAL;
 
@@ -4843,51 +4847,61 @@ static int apple_dart_of_xlate(struct device *dev,
 		cfg = kzalloc_obj(*cfg);
 		if (!cfg)
 			return -ENOMEM;
-		/* Will be ANDed with DART capabilities */
 		cfg->supports_bypass = true;
-		/* Will be ORed with DART capabilities*/
-		cfg->locked = false;
-		/* Will be merged with other DARTs to the common range. */
-		cfg->dma_min = dma_min;
-		cfg->dma_max = dma_max;
+		dev_iommu_priv_set(dev, cfg);
 	} else {
+		struct apple_dart *first = cfg->stream_maps[0].dart;
+
+		if (first->pgsize != dart->pgsize || first->ias != dart->ias)
+			return -EINVAL;
 		if (dma_min >= cfg->dma_max || cfg->dma_min >= dma_max) {
 			dev_err(dev, "non-overlapping DMA windows: %pad..%pad, %pad..%pad\n",
-				&dma_min, &dma_max,
-				&cfg->dma_min, &cfg->dma_max);
+				&dma_min, &dma_max, &cfg->dma_min, &cfg->dma_max);
 			return -EINVAL;
 		}
-		cfg->dma_min = max(dma_min, cfg->dma_min);
-		cfg->dma_max = min(dma_max, cfg->dma_max);
-	}
-	dev_iommu_priv_set(dev, cfg);
-
-	cfg_dart = cfg->stream_maps[0].dart;
-	if (cfg_dart) {
-		if (cfg_dart->pgsize != dart->pgsize)
-			return -EINVAL;
-		if (cfg_dart->ias != dart->ias)
-			return -EINVAL;
+		dma_min = max(dma_min, cfg->dma_min);
+		dma_max = min(dma_max, cfg->dma_max);
 	}
 
+	for (i = 0; i < MAX_DARTS_PER_DEVICE; i++) {
+		map = &cfg->stream_maps[i];
+		if (!map->dart || map->dart == dart)
+			break;
+	}
+	if (i == MAX_DARTS_PER_DEVICE)
+		return -EINVAL;
+
+	ret = apple_dart_v27_publish(dart, map, dev, sid, !map->dart);
+	if (ret)
+		return ret;
+
+	cfg->dma_min = dma_min;
+	cfg->dma_max = dma_max;
 	cfg->supports_bypass &= dart->supports_bypass && !dart->managed_sids && !dart->cold_ane;
 	cfg->locked |= dart->locked;
+	return 0;
+}
 
-	for (i = 0; i < MAX_DARTS_PER_DEVICE; ++i) {
-		if (cfg->stream_maps[i].dart == dart) {
-			return apple_dart_v27_publish(dart, &cfg->stream_maps[i], dev, sid, false);
-		}
+static int apple_dart_of_xlate(struct device *dev,
+			       const struct of_phandle_args *args)
+{
+	struct platform_device *pdev = of_find_device_by_node(args->np);
+	struct apple_dart *dart;
+	int ret = -ENODEV;
+
+	if (pdev) {
+		dart = platform_get_drvdata(pdev);
+		if (dart)
+			ret = apple_dart_configure_stream(dev, dart, args);
+		put_device(&pdev->dev);
 	}
-	for (i = 0; i < MAX_DARTS_PER_DEVICE; ++i) {
-		if (!cfg->stream_maps[i].dart) {
-			int ret = apple_dart_v27_publish(dart, &cfg->stream_maps[i], dev, sid, true);
 
-			if (!ret)
-				return ret;
-		}
+	/* The OF core drops the whole specifier list without a release on error. */
+	if (ret && dev_iommu_priv_get(dev)) {
+		apple_dart_free_master(dev_iommu_priv_get(dev));
+		dev_iommu_priv_set(dev, NULL);
 	}
-
-	return -EINVAL;
+	return ret;
 }
 
 #if IS_ENABLED(CONFIG_APPLE_DART_J713_DCP)

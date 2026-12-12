@@ -492,6 +492,51 @@ static struct apple_dart *apple_dart_test_t8110(struct kunit *test, const char *
 	return dart;
 }
 
+static void apple_dart_test_stream_bounds(struct kunit *test)
+{
+	struct of_phandle_args args = { .args_count = 1 };
+	struct apple_dart_master_cfg *cfg;
+	struct apple_dart *dart;
+	struct device *dev;
+
+	dart = apple_dart_test_t8110(test, "apple-dart-bounds");
+	dart->num_streams = 32;
+	dart->ias = 36;
+	dart->pgsize = SZ_16K;
+	dart->dma_max = DMA_BIT_MASK(36);
+	dev = kunit_device_register(test, "apple-dart-bounds-master");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	dev->iommu = kunit_kzalloc(test, sizeof(*dev->iommu), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dev->iommu);
+
+	scoped_guard(mutex, &iommu_probe_device_lock) {
+		args.args[0] = 32;
+		KUNIT_EXPECT_EQ(test, apple_dart_configure_stream(dev, dart, &args), -EINVAL);
+		KUNIT_EXPECT_PTR_EQ(test, dev_iommu_priv_get(dev), NULL);
+		args.args[0] = U32_MAX;
+		KUNIT_EXPECT_EQ(test, apple_dart_configure_stream(dev, dart, &args), -EINVAL);
+		KUNIT_EXPECT_PTR_EQ(test, dev_iommu_priv_get(dev), NULL);
+
+		args.args[0] = 31;
+		KUNIT_EXPECT_EQ(test, apple_dart_configure_stream(dev, dart, &args), 0);
+		cfg = dev_iommu_priv_get(dev);
+		KUNIT_EXPECT_NOT_NULL(test, cfg);
+		if (cfg) {
+			/* Reject a five-cell specifier before narrowing the aperture. */
+			args.args_count = 5;
+			args.args[0] = 32;
+			args.args[4] = SZ_16K;
+			KUNIT_EXPECT_EQ(test, apple_dart_configure_stream(dev, dart, &args),
+					-EINVAL);
+			KUNIT_EXPECT_EQ(test, cfg->dma_max, dart->dma_max);
+			KUNIT_EXPECT_EQ(test, cfg->stream_maps[0].sidmap[0], BIT(31));
+			apple_dart_free_master(cfg);
+		}
+	}
+	dev->iommu = NULL;
+	pm_runtime_disable(dart->dev);
+}
+
 static void apple_dart_test_unmap_flush_after_publish_failure(struct kunit *test)
 {
 	struct iommu_iotlb_gather gather = { .start = 0, .end = SZ_16K - 1 };
@@ -2968,6 +3013,7 @@ static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_strict_engines),
 	KUNIT_CASE(apple_dart_test_topology),
 	KUNIT_CASE(apple_dart_test_iommu_specifiers),
+	KUNIT_CASE(apple_dart_test_stream_bounds),
 	KUNIT_CASE(apple_dart_test_consumer_window),
 	KUNIT_CASE(apple_dart_test_t8122_consumer_window),
 	KUNIT_CASE(apple_dart_test_disjoint_consumer_window),
