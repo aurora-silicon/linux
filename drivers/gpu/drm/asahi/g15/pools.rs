@@ -56,6 +56,7 @@
 mod growth;
 
 use core::fmt;
+use core::sync::atomic::{AtomicU64, Ordering};
 use kernel::{
     device,
     prelude::*,
@@ -97,6 +98,14 @@ pub(crate) const CHUNK_BYTES: usize = growth::CHUNK_BLOCKS as usize * buffer::BL
 /// Client GVA of backing chunk `i`.
 pub(crate) const fn chunk_gva(i: usize) -> u64 {
     client::PB_HEAP + (i * CHUNK_BYTES) as u64
+}
+
+/// A new PB backing version ([`Pools::version`]): never 0 and never repeated, also across the
+/// pools of a restarted GPU, so a VM's cached version can only match the backing it mapped.
+fn backing_version() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    // One change per nanosecond would take 584 years to wrap.
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Physical backing of one chunk of PB blocks: a zeroed GEM kernel object of [`CHUNK_BYTES`],
@@ -198,6 +207,9 @@ pub(crate) struct Pools {
     /// The PB backing chunks, from the heap base (chunk `i` at [`chunk_gva`]`(i)`). Its
     /// capacity, reserved up front, is the whole heap's [`growth::MAX_CHUNKS`].
     chunks: KVec<PbChunk>,
+    /// Advanced at every change of `chunks`: a VM whose mappings were reconciled at this
+    /// version maps exactly the current chunks ([`VmState::map_heap`]).
+    version: u64,
     /// The PB growth ledger since the last (re)initialization.
     pub(crate) ledger: Ledger,
     /// C1 names the current initial pages.
@@ -429,6 +441,7 @@ impl Pools {
             pb_pages,
             pb_blocks,
             chunks,
+            version: backing_version(),
             ledger,
             c1_written: false,
             exhausted_logged: false,
@@ -582,7 +595,7 @@ impl Pools {
 
     /// Maps the backed chunks `vm` does not hold yet ([`VmState::map_heap`]).
     fn map_heap(&self, vm: &VmState) -> Result {
-        vm.map_heap(self.chunks.iter().map(PbChunk::gem))
+        vm.map_heap(self.version, self.chunks.iter().map(PbChunk::gem))
     }
 
     /// Frees the backing chunks from index `keep` on (their VM mappings are dropped by the
@@ -590,6 +603,7 @@ impl Pools {
     fn free_chunks(&mut self, keep: usize) -> usize {
         let freed = self.chunks.len().saturating_sub(keep);
         self.chunks.truncate(keep);
+        self.version = backing_version();
         self.ledger.unback_to(self.chunks.len() as u32);
         freed
     }
@@ -602,6 +616,7 @@ impl Pools {
         let chunk = PbChunk::new(&self.drm)?;
         let gem = chunk.gem();
         self.chunks.push(chunk, GFP_KERNEL)?;
+        self.version = backing_version();
         Ok(gem)
     }
 
@@ -616,6 +631,7 @@ impl Pools {
 
     pub(crate) fn truncate_chunks(&mut self, len: usize) {
         self.chunks.truncate(len);
+        self.version = backing_version();
     }
 
     pub(crate) fn backed_chunks(&self) -> usize {
@@ -718,7 +734,7 @@ impl Firmware {
                         for flight in self.engine.flights.iter() {
                             flight.job.vm.unmap_heap_above(backed);
                         }
-                        self.pools.chunks.truncate(backed);
+                        self.pools.truncate_chunks(backed);
                     }
                     dev_warn!(
                         self.dev(),
