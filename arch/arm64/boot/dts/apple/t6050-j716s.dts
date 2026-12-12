@@ -808,12 +808,14 @@
 };
 
 /*
- * Left-front port (ATC1): the USB4/Thunderbolt router and its PCIe tunnel. The J716sAP ADT's
- * /arm-io/acio1, acio-cpu1, dart-acio1, apciec1 and dart-apciec1 have the J714s's addresses,
- * interrupts, LSTX pin (AOP 79) and tunables, and the same host DROM (UID 1), so the J714s's
- * description is taken as it is, except for the PHY's CIO RX_TOP tunables.
+ * Left-front port (ATC1): the USB4/Thunderbolt router, its PCIe tunnel and its DisplayPort
+ * tunnel clocks. The J716sAP ADT's /arm-io/acio1, acio-cpu1, dart-acio1, apciec1 and
+ * dart-apciec1 have the J714s's addresses, interrupts, LSTX pin (AOP 79) and tunables, and the
+ * same host DROM (UID 1), so the J714s's description is taken as it is, except for the PHY's CIO
+ * RX_TOP tunables. Its atc-phy1 and atc1-dpin0..3 equal the K114sAP ADT's.
  */
 #include "t6050-j714s-left-usb4.dtsi"
+#include "t6050-atc1-dp-tunnel.dtsi"
 
 /*
  * The AOP GPIO controller for the router's LSTX pin. Only pin 79 of the AOP GPIO
