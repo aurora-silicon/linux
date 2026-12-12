@@ -7894,6 +7894,78 @@ bool iomfb_apply_backlight_h17p(struct apple_dcp *dcp,
 	return true;
 }
 
+bool iomfb_apply_backlight_v27(struct apple_dcp *dcp,
+			       const struct dcp_swap_submit_req_h17p *request,
+			       u8 *brightness_update, u64 *brightness_nits)
+{
+	struct iomfb_transaction *transaction = dcp->iomfb.active;
+	struct dcp_backlight_present present;
+	bool have_surface;
+	int ret;
+
+	lockdep_assert_held(&dcp->iomfb.lock);
+	*brightness_update = 0;
+	*brightness_nits = 0;
+
+	if (!dcp_backlight_active(dcp)) {
+		if (!dcp_has_panel(dcp)) {
+			u64 nits;
+
+			if (dcp->fw_compat != DCP_FIRMWARE_V_27_0)
+				return true;
+			if (!iomfb_present_has_surface_h17p(request))
+				return true;
+			if (xchg(&dcp->brightness.update, false)) {
+				if (dcp_ext_backlight_nits(dcp, &nits)) {
+					*brightness_update = 1;
+					*brightness_nits = nits;
+				} else if (dcp->connector &&
+					   READ_ONCE(dcp->connector->bl_level) >= 0) {
+					/* DisplayAttributes may still be on their way. */
+					smp_store_release(&dcp->brightness.update,
+							  true);
+				}
+			}
+			return true;
+		}
+		if (!dcp->brightness.maximum)
+			return false;
+		dcp->edr_present_sdr = 0;
+		return true;
+	}
+	if (!transaction || !dcp->brightness.maximum) {
+		/* The caller drops this present ("swap failed"): say why. */
+		dev_warn_ratelimited(dcp->dev,
+				     "present dropped: transaction %d brightness maximum %u\n",
+				     !!transaction, dcp->brightness.maximum);
+		return false;
+	}
+	have_surface = iomfb_present_has_surface_h17p(request);
+	/*
+	 * Firmware 27 takes a swap with no surface of its own (a plane removed
+	 * alone, every plane off) with the brightness block idle, as macOS sends
+	 * its cursor and clear swaps. The level waits for a present of a surface.
+	 */
+	if (!have_surface && dcp->fw_compat == DCP_FIRMWARE_V_27_0) {
+		dcp->edr_present_sdr = 0;
+		return true;
+	}
+	ret = dcp_backlight_prepare(dcp, have_surface, &present);
+	if (ret && ret != -EALREADY) {
+		dev_warn_ratelimited(dcp->dev,
+				     "present dropped: backlight prepare %d\n", ret);
+		return false;
+	}
+	if (!ret) {
+		transaction->backlight = present;
+		transaction->backlight_reserved = true;
+		*brightness_update = 1;
+		*brightness_nits = iomfb_nits_binary64_h17p(present.nits);
+	}
+	dcp->edr_present_sdr = present.nits;
+	return true;
+}
+
 void iomfb_present_failed_h17p(struct apple_dcp *dcp)
 {
 	struct iomfb_transaction *transaction = dcp->iomfb.active;

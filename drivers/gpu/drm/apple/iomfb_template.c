@@ -613,20 +613,21 @@ static void dcp_swap_submit(struct apple_dcp *dcp, bool oob,
 #endif
 
 	if (dcp->hw.iomfb_method_profile != DCP_IOMFB_METHODS_H17G) {
-		iomfb_serialize_present_h17p(&dcp->present_h17p, request);
-		if (!iomfb_apply_backlight_h17p(dcp, request, &dcp->present_h17p)) {
+#if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+		u8 brightness_update;
+		u64 brightness_nits;
+
+		if (!iomfb_apply_backlight_v27(dcp, request, &brightness_update,
+					       &brightness_nits)) {
 			if (cb)
 				cb(dcp, NULL, cookie);
 			return;
 		}
-#if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
 		if (dcp->v27_a407) {
 			/* The statements below on the A407 record. */
 			iomfb_serialize_present_v27_a407(&dcp->present_v27_a407, request);
-			dcp->present_v27_a407.swap.brightness_update =
-				dcp->present_h17p.swap[0x354] & 1;
-			dcp->present_v27_a407.swap.brightness_nits =
-				get_unaligned_le64(dcp->present_h17p.swap + 0x35e);
+			dcp->present_v27_a407.swap.brightness_update = brightness_update;
+			dcp->present_v27_a407.swap.brightness_nits = brightness_nits;
 			dcp_external_stamp_submit(dcp, &dcp->present_v27_a407.swap);
 			if (dcp_has_panel(dcp) && iomfb_present_has_surface_h17p(request))
 				dcp_edr_prepare_v27(dcp, &dcp->present_v27_a407.swap,
@@ -639,10 +640,8 @@ static void dcp_swap_submit(struct apple_dcp *dcp, bool oob,
 			return;
 		}
 		iomfb_serialize_present_v27(&dcp->present_v27, request);
-		dcp->present_v27.swap.brightness_update =
-			dcp->present_h17p.swap[0x354] & 1;
-		dcp->present_v27.swap.brightness_nits =
-			get_unaligned_le64(dcp->present_h17p.swap + 0x35e);
+		dcp->present_v27.swap.brightness_update = brightness_update;
+		dcp->present_v27.swap.brightness_nits = brightness_nits;
 		dcp_external_stamp_submit(dcp, &dcp->present_v27.swap);
 		/* A swap with no surface of its own carries no EDR step either. */
 		if (dcp_has_panel(dcp) && iomfb_present_has_surface_h17p(request))
@@ -651,6 +650,12 @@ static void dcp_swap_submit(struct apple_dcp *dcp, bool oob,
 					    dcp->edr_present_sdr);
 		data = &dcp->present_v27;
 #else
+		iomfb_serialize_present_h17p(&dcp->present_h17p, request);
+		if (!iomfb_apply_backlight_h17p(dcp, request, &dcp->present_h17p)) {
+			if (cb)
+				cb(dcp, NULL, cookie);
+			return;
+		}
 		data = &dcp->present_h17p;
 #endif
 	}
