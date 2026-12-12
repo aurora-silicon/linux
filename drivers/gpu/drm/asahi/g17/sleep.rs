@@ -1000,7 +1000,7 @@ impl Firmware {
             }
         };
         let drm = (*shared.drm.lock()).clone().ok_or(ENODEV)?;
-        let j813_order = cfg.chip_id == 0x8142;
+        let board = cfg.m5.ok_or(EINVAL)?;
         let t0 = super::now_ns();
 
         // Everything that can fail without the hardware first.
@@ -1064,20 +1064,15 @@ impl Firmware {
         self.bridge(true).inspect_err(at("bridge"))?;
         self.auto_on().inspect_err(at("auto on"))?;
         self.request(true);
-        if j813_order {
+        if board.secondary_first {
             // The boot that loaded the image left the GFX domain in automatic mode with
             // nothing powered, as at a cold boot: power it on as the probe does.
             // SAFETY: The helper only ioremaps and pokes the T8142 PMGR GPU power-state register.
             kernel::error::to_result(unsafe { asahi_j813_power_on_gfx() })
                 .inspect_err(at("GFX power"))?;
             self.bridge.regs.set_m5_start_control().inspect_err(at("start control"))?;
-            self.secondary.as_mut().ok_or(EINVAL)?.boot().inspect_err(at("secondary boot"))?;
-            self.primary.boot().inspect_err(at("primary boot"))?;
-            self.bridge.regs.enable_g17_gating().inspect_err(at("gating"))?;
-        } else {
-            self.primary.boot().inspect_err(at("primary boot"))?;
-            self.secondary.as_mut().ok_or(EINVAL)?.boot().inspect_err(at("secondary boot"))?;
         }
+        self.boot_m5_roles(board, &at)?;
 
         // Both roles built their kernel root and kernel-window table again.
         self.uat.invalidate_reserved_tables();
@@ -1107,29 +1102,7 @@ impl Firmware {
         ).inspect_err(at("attach"))?;
         self.uat.confirm_firmware_root_entries(root_entries).inspect_err(at("confirm"))?;
         self.uat.mirror_secondary_root().inspect_err(at("mirror"))?;
-        if j813_order {
-            for role in [Role::Secondary, Role::Primary] {
-                let (va, size) = super::initdata::InitData::fw_log(role);
-                let coprocessor = self.coprocessor(role)?;
-                coprocessor.publish_log_buffer(va, size).inspect_err(at("log buffer"))?;
-            }
-        } else {
-            self.bridge.regs.prepare_m5_firmware().inspect_err(at("M5 preparation"))?;
-        }
-        let ack = shared.variant.init_ack;
-        let primary_root = self.init.root_va(Role::Primary)?;
-        let secondary_root = self.init.root_va(Role::Secondary)?;
-        if j813_order {
-            let secondary = self.secondary.as_mut().ok_or(EINVAL)?;
-            secondary.init(secondary_root, ack).inspect_err(at("secondary InitData"))?;
-            secondary.notify(super::MSG_INITDATA_DONE)?;
-            self.primary.init(primary_root, ack).inspect_err(at("primary InitData"))?;
-            self.primary.notify(super::MSG_INITDATA_DONE)?;
-        } else {
-            self.primary.init(primary_root, ack).inspect_err(at("primary InitData"))?;
-            let secondary = self.secondary.as_mut().ok_or(EINVAL)?;
-            secondary.init(secondary_root, ack).inspect_err(at("secondary InitData"))?;
-        }
+        self.init_m5_roles(board, &at)?;
         let boot_ns = super::now_ns().saturating_sub(t0);
         self.primary.notify(super::MSG_POWER_ON_DONE)?;
         self.secondary.as_ref().ok_or(EINVAL)?.notify(super::MSG_POWER_ON_DONE)?;

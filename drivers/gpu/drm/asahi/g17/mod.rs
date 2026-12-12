@@ -894,6 +894,79 @@ impl Drop for Firmware {
 }
 
 impl Firmware {
+    /// The probe and a fresh firmware boot after restore use the same coprocessor order.
+    fn boot_m5_roles<F: FnOnce(&Error)>(
+        &mut self,
+        board: &fw::m5::initdata::Board,
+        at: impl Fn(&'static str) -> F,
+    ) -> Result {
+        // The J813's macOS 27.0 starts GFX1's coprocessor first and GFX's 330 ms later (aura's
+        // trace), the same way round as the InitData it publishes below.
+        if board.secondary_first {
+            self.secondary.as_mut().ok_or(EINVAL)?.boot().inspect_err(at("secondary boot"))?;
+            self.primary.boot().inspect_err(at("primary boot"))?;
+        } else {
+            self.primary.boot().inspect_err(at("primary boot"))?;
+            self.secondary.as_mut().ok_or(EINVAL)?.boot().inspect_err(at("secondary boot"))?;
+        }
+        // Both coprocessors run: clear the J813's Fender gating here, where macOS 27.0 clears it
+        // (it reads 0x6 and writes 0 after both ASCs are running and the first mailbox exchange).
+        if board.secondary_first {
+            self.bridge
+                .regs
+                .enable_g17_gating()
+                .inspect_err(at("G17 gating after the coprocessor boot"))?;
+        }
+        Ok(())
+    }
+
+    /// Both roots and their aliases must be ready before either endpoint starts.
+    fn init_m5_roles<F: FnOnce(&Error)>(
+        &mut self,
+        board: &fw::m5::initdata::Board,
+        at: impl Fn(&'static str) -> F,
+    ) -> Result {
+        let dev = self.primary.state.shared.dev.clone();
+        if board.secondary_first {
+            // The J813's log buffers, GFX1's first and then GFX's, in macOS 27.0's order and
+            // before any endpoint of theirs is started.
+            for role in [Role::Secondary, Role::Primary] {
+                let (va, size) = initdata::InitData::fw_log(role);
+                let coprocessor = match role {
+                    Role::Primary => &self.primary,
+                    Role::Secondary => self.secondary.as_ref().ok_or(EINVAL)?,
+                };
+                coprocessor.publish_log_buffer(va, size).inspect_err(at("log buffer"))?;
+            }
+        } else {
+            self.bridge
+                .regs
+                .prepare_m5_firmware()
+                .inspect_err(at("M5 preparation"))?;
+        }
+        let ack = self.variant.init_ack;
+        let primary_root = self.init.root_va(Role::Primary)?;
+        let secondary_root = self.init.root_va(Role::Secondary)?;
+        // The J813's macOS publishes and acknowledges GFX1's InitData first, then GFX's (its
+        // 25G76 trace); the M5 Pro's graph starts with the primary.
+        if board.secondary_first {
+            let secondary = self.secondary.as_mut().ok_or(EINVAL)?;
+            secondary.init(secondary_root, ack).inspect_err(at("secondary InitData"))?;
+            secondary.notify(MSG_INITDATA_DONE)?;
+            dev_info!(dev.as_ref(), "M5 secondary initdata acknowledged\n");
+            self.primary.init(primary_root, ack).inspect_err(at("primary InitData"))?;
+            self.primary.notify(MSG_INITDATA_DONE)?;
+            dev_info!(dev.as_ref(), "M5 primary initdata acknowledged\n");
+        } else {
+            self.primary.init(primary_root, ack).inspect_err(at("primary InitData"))?;
+            dev_info!(dev.as_ref(), "M5 primary initdata acknowledged\n");
+            let secondary = self.secondary.as_mut().ok_or(EINVAL)?;
+            secondary.init(secondary_root, ack).inspect_err(at("secondary InitData"))?;
+            dev_info!(dev.as_ref(), "M5 secondary initdata acknowledged\n");
+        }
+        Ok(())
+    }
+
     /// Parks every running instance before its CPU stops: the AP side goes
     /// quiesced and the firmware to sleep, each acknowledged. An instance that
     /// does not answer in time only gets a warning: its CPU stops anyway.
@@ -2325,7 +2398,7 @@ impl Gpu {
             // for theirs. Without a hold genpd gates it once it finds no active consumer, and
             // the GPU's cores can never come up: ps_gfx reads target 0xf with actual 0 while
             // the coprocessors run out of their own always-on island and report the GPU busy.
-            if cfg.chip_id == 0x8142 {
+            if board.secondary_first {
                 extern "C" {
                     fn asahi_j813_hold_power(dev: *mut core::ffi::c_void) -> core::ffi::c_int;
                     fn asahi_j813_power_on_gfx() -> core::ffi::c_int;
@@ -2858,7 +2931,7 @@ impl Gpu {
         // control is written first (macOS does it at platform init), the coprocessors are started
         // next, and the Fender gating is cleared only once both of them run -- not before them.
         // The other boards prepare both after the coprocessor boot (prepare_m5_firmware).
-        if cfg.chip_id == 0x8142 {
+        if board.secondary_first {
             regs.set_m5_start_control().inspect_err(at("M5 start control"))?;
         }
         let primary = Coprocessor::new(pdev, dev, cfg, &uat, shared, Role::Primary)
@@ -2938,24 +3011,7 @@ impl Gpu {
         let session = &mut **retained;
         // M5 renders take 64-byte metrics records.
         session.queues.metrics = metrics_ids;
-        // The J813's macOS 27.0 starts GFX1's coprocessor first and GFX's 330 ms later (aura's
-        // trace), the same way round as the InitData it publishes below.
-        if cfg.chip_id == 0x8142 {
-            session.secondary.as_mut().ok_or(EINVAL)?.boot().inspect_err(at("secondary boot"))?;
-            session.primary.boot().inspect_err(at("primary boot"))?;
-        } else {
-            session.primary.boot().inspect_err(at("primary boot"))?;
-            session.secondary.as_mut().ok_or(EINVAL)?.boot().inspect_err(at("secondary boot"))?;
-        }
-        // Both coprocessors run: clear the J813's Fender gating here, where macOS 27.0 clears it
-        // (it reads 0x6 and writes 0 after both ASCs are running and the first mailbox exchange).
-        if cfg.chip_id == 0x8142 {
-            session
-                .bridge
-                .regs
-                .enable_g17_gating()
-                .inspect_err(at("G17 gating after the coprocessor boot"))?;
-        }
+        session.boot_m5_roles(board, &at)?;
         // The firmware built its root and kernel-window tables while booting.
         session.uat.invalidate_reserved_tables();
         let root_entries = session
@@ -2986,44 +3042,7 @@ impl Gpu {
             .confirm_firmware_root_entries(root_entries)
             .inspect_err(at("root confirmation"))?;
         session.uat.mirror_secondary_root().inspect_err(at("secondary root"))?;
-        if cfg.chip_id == 0x8142 {
-            // The J813's log buffers, GFX1's first and then GFX's, in macOS 27.0's order and
-            // before any endpoint of theirs is started.
-            for role in [Role::Secondary, Role::Primary] {
-                let (va, size) = initdata::InitData::fw_log(role);
-                let coprocessor = match role {
-                    Role::Primary => &session.primary,
-                    Role::Secondary => session.secondary.as_ref().ok_or(EINVAL)?,
-                };
-                coprocessor.publish_log_buffer(va, size).inspect_err(at("log buffer"))?;
-            }
-        } else {
-            session
-                .bridge
-                .regs
-                .prepare_m5_firmware()
-                .inspect_err(at("M5 preparation"))?;
-        }
-        let ack = shared.variant.init_ack;
-        let primary_root = session.init.root_va(Role::Primary)?;
-        let secondary_root = session.init.root_va(Role::Secondary)?;
-        // The J813's macOS publishes and acknowledges GFX1's InitData first, then GFX's (its
-        // 25G76 trace); the M5 Pro's graph starts with the primary.
-        if cfg.chip_id == 0x8142 {
-            let secondary = session.secondary.as_mut().ok_or(EINVAL)?;
-            secondary.init(secondary_root, ack).inspect_err(at("secondary InitData"))?;
-            secondary.notify(MSG_INITDATA_DONE)?;
-            dev_info!(dev.as_ref(), "M5 secondary initdata acknowledged\n");
-            session.primary.init(primary_root, ack).inspect_err(at("primary InitData"))?;
-            session.primary.notify(MSG_INITDATA_DONE)?;
-            dev_info!(dev.as_ref(), "M5 primary initdata acknowledged\n");
-        } else {
-            session.primary.init(primary_root, ack).inspect_err(at("primary InitData"))?;
-            dev_info!(dev.as_ref(), "M5 primary initdata acknowledged\n");
-            let secondary = session.secondary.as_mut().ok_or(EINVAL)?;
-            secondary.init(secondary_root, ack).inspect_err(at("secondary InitData"))?;
-            dev_info!(dev.as_ref(), "M5 secondary initdata acknowledged\n");
-        }
+        session.init_m5_roles(board, &at)?;
         let secondary = session.secondary.as_mut().ok_or(EINVAL)?;
         session.primary.notify(MSG_POWER_ON_DONE)?;
         secondary.notify(MSG_POWER_ON_DONE)?;
