@@ -1271,7 +1271,11 @@ impl Runtime {
     }
 
     fn fail_all(&self, state: &mut State, error: Error) {
-        self.healthy.store(false, Ordering::Release);
+        // stop() also drains through here, after closing admission itself.
+        if self.healthy.swap(false, Ordering::Release) {
+            dev_err!(self.dev, "GPU marked crashed ({:?}), GET_PARAMS will return ENODEV until reboot\n",
+                     error);
+        }
         self.idle.notify_all();
         state.waiting_bind = None;
         state.waiting_ring = None;

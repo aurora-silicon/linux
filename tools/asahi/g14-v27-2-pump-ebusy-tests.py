@@ -262,7 +262,13 @@ macro_rules! container_of {{
     }};
 }}
 
-macro_rules! dev_err {{ ($dev:expr, $($t:tt)*) => {{ {{ let _ = $dev; }} }}; }}
+static CRASH_REPORTS: AtomicUsize = AtomicUsize::new(0);
+macro_rules! dev_err {{ ($dev:expr, $($t:tt)*) => {{ {{
+    let _ = $dev;
+    if stringify!($($t)*).contains("GET_PARAMS") {{
+        CRASH_REPORTS.fetch_add(1, Ordering::SeqCst);
+    }}
+}} }}; }}
 macro_rules! dev_warn {{ ($dev:expr, $($t:tt)*) => {{ {{ let _ = $dev; }} }}; }}
 macro_rules! dev_info {{ ($dev:expr, $($t:tt)*) => {{ {{ let _ = $dev; }} }}; }}
 macro_rules! dev_dbg {{ ($dev:expr, $($t:tt)*) => {{ {{ let _ = $dev; }} }}; }}
@@ -1791,7 +1797,26 @@ fn test_sleep_prepare_and_sleep_complete_during_ebusy_wait() {{
     assert_eq!(vm.vm_status.count(), 0);
 }}
 
+fn test_silent_render_timeout_reports_device_loss_once() {{
+    reset_clock();
+    let before = CRASH_REPORTS.load(Ordering::SeqCst);
+    let rt = Runtime::new();
+    let pkt = Packet::render(mmu::Vm::new(1), render::QueueRender::new());
+    assert_eq!(rt.submit(pkt.clone()), Ok(()));
+    rt.state.lock().as_ref().unwrap().root.render_done_flags[TILER].store(true, Ordering::SeqCst);
+    advance_ms(COMMAND_TIMEOUT_MS + 1);
+    rt.service();
+    assert_eq!(pkt.outcome(), Some(Err(ETIMEDOUT)));
+    assert!(!rt.healthy());
+    assert!(pkt.guard_quarantined.load(Ordering::SeqCst));
+    assert_eq!(CRASH_REPORTS.load(Ordering::SeqCst), before + 1);
+    rt.service();
+    rt.stop();
+    assert_eq!(CRASH_REPORTS.load(Ordering::SeqCst), before + 1);
+}}
+
 fn test_stop_during_ebusy_wait_no_deadlock() {{
+    let before = CRASH_REPORTS.load(Ordering::SeqCst);
     reset_clock();
     let rt = Runtime::new();
     let vm = mmu::Vm::new(13);
@@ -1810,6 +1835,7 @@ fn test_stop_during_ebusy_wait_no_deadlock() {{
     rx.recv_timeout(Duration::from_millis(500))
         .expect("DEADLOCK: Runtime::stop() hung during EBUSY wait");
     assert!(!rt.healthy());
+    assert_eq!(CRASH_REPORTS.load(Ordering::SeqCst), before);
     assert!(rt.notify.detached.load(Ordering::SeqCst));
     assert_eq!(pkt.outcome(), Some(Err(ENODEV)));
     assert!(pkt.guard_released.load(Ordering::SeqCst));
@@ -2042,13 +2068,14 @@ fn main() {{
     test_multi_command_packet_inflight_prefix_hang_still_poisons_vm();
     test_withdraw_front_and_nonfront_during_ebusy_wait();
     test_sleep_prepare_and_sleep_complete_during_ebusy_wait();
+    test_silent_render_timeout_reports_device_loss_once();
     test_stop_during_ebusy_wait_no_deadlock();
     test_doorbell_kick_error_during_ebusy_fails_runtime();
     test_empty_packet_preserves_same_queue_ordering();
     test_urgent_packet_preempting_ring_wait_gets_own_deadline();
     test_render_publishes_early_only_for_same_queue_fragment_waits();
     test_deferred_fragment_is_published_only_after_a_successful_predecessor();
-    println!("g14-v27-2-pump-ebusy-tests: all 18 cases passed");
+    println!("g14-v27-2-pump-ebusy-tests: all 19 cases passed");
 }}
 '''
 
