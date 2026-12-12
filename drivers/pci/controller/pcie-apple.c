@@ -10532,11 +10532,14 @@ static int apple_pcie_hib_dev_wakeup_check(struct pci_dev *pdev, void *data)
 	 * brcmfmac unconditionally calls device_wakeup_enable() at attach even
 	 * when WoWLAN is unconfigured or unsupported in deep sleep. Broadcom
 	 * Wi-Fi only keeps firmware alive for deep-sleep WoWLAN when its DT
-	 * node declares wakeup-source and the platform relays radio wakes
-	 * through the SMC.
+	 * node declares wakeup-source and apple,wowl-deep-hot-resume and the
+	 * platform relays radio wakes through the SMC. Without the hot-resume
+	 * property brcmfmac lets the radio sleep, so its port can lose power.
 	 */
 	if (pdev->driver && !strcmp(pdev->driver->name, "brcmfmac") &&
 	    (!of_property_read_bool(pdev->dev.of_node, "wakeup-source") ||
+	     !of_property_read_bool(pdev->dev.of_node,
+				    "apple,wowl-deep-hot-resume") ||
 	     !apple_sleep_radio_wake_relayed()))
 		return 0;
 

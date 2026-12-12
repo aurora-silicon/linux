@@ -118,6 +118,7 @@ struct device {
 
 struct device_node {
 	bool wakeup_source;
+	bool wowl_deep_hot_resume;
 };
 
 struct fwnode_handle { int dummy; };
@@ -251,7 +252,13 @@ static bool device_may_wakeup(struct device *dev)
 
 static bool of_property_read_bool(const struct device_node *np, const char *prop)
 {
-	return np && strcmp(prop, "wakeup-source") == 0 && np->wakeup_source;
+	if (!np)
+		return false;
+	if (strcmp(prop, "wakeup-source") == 0)
+		return np->wakeup_source;
+	if (strcmp(prop, "apple,wowl-deep-hot-resume") == 0)
+		return np->wowl_deep_hot_resume;
+	return false;
 }
 
 static bool apple_sleep_radio_wake_relayed(void)
@@ -532,9 +539,13 @@ int main(void)
 	assert(last_armed_pwren.smc_off_val == 0x01000000U);
 	assert(reset_desc.dir_out_calls == 0 && pwren_desc.set_val_calls == 0);
 
-	/* 9. Armed deep-sleep wakeup (brcmfmac with wakeup-source + SMC relay, or non-brcmfmac) skips arming */
+	/*
+	 * 9. Armed deep-sleep wakeup (brcmfmac with wakeup-source, apple,wowl-deep-hot-resume
+	 * and the SMC relay, or non-brcmfmac) skips arming
+	 */
 	commit_arm_calls = 0;
 	ep_np.wakeup_source = true;
+	ep_np.wowl_deep_hot_resume = true;
 	fake_radio_wake_relayed = false;
 	apple_pcie_hib_arm_commit_pwren(&pcie);
 	assert(commit_arm_calls == 1);
@@ -543,6 +554,13 @@ int main(void)
 	fake_radio_wake_relayed = true;
 	apple_pcie_hib_arm_commit_pwren(&pcie);
 	assert(commit_arm_calls == 0);
+
+	/* 9b. Relay and wakeup-source without apple,wowl-deep-hot-resume: the radio sleeps, so arm */
+	commit_arm_calls = 0;
+	ep_np.wowl_deep_hot_resume = false;
+	apple_pcie_hib_arm_commit_pwren(&pcie);
+	assert(commit_arm_calls == 1);
+	ep_np.wowl_deep_hot_resume = true;
 
 	commit_arm_calls = 0;
 	fake_ep.driver = &other_drv;
@@ -679,6 +697,10 @@ def apply_mutation(src: str, sleep_src: str, smc_src: str, mutation: str) -> tup
         old = "\t\tif (apple_pcie_hib_port_wakeup_armed(pcie, port))\n\t\t\tcontinue;"
         assert old in src
         return src.replace(old, "\t\tif (false && apple_pcie_hib_port_wakeup_armed(pcie, port))\n\t\t\tcontinue;", 1), sleep_src, smc_src
+    if mutation == "drop-hot-resume-gate":
+        old = "\t     !of_property_read_bool(pdev->dev.of_node,\n\t\t\t\t    \"apple,wowl-deep-hot-resume\") ||\n"
+        assert old in src
+        return src.replace(old, "", 1), sleep_src, smc_src
     if mutation == "pre-commit-pwren-off":
         old = "\tapple_sleep_pcie_pwren_perst(s);\n\ts->soc->ops->prepare_regs(s);"
         assert old in sleep_src
@@ -730,6 +752,7 @@ def main() -> int:
         "drop-asis-enoent",
         "noirq-hw-teardown",
         "drop-wakeup-check",
+        "drop-hot-resume-gate",
         "pre-commit-pwren-off",
         "pwren-before-prepare-regs",
         "drop-saved-committed-flag",

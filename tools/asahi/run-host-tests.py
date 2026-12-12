@@ -1141,6 +1141,7 @@ ASAHI_TESTS = {
                                    'drop-asis-enoent',
                                    'noirq-hw-teardown',
                                    'drop-wakeup-check',
+                                   'drop-hot-resume-gate',
                                    'pre-commit-pwren-off',
                                    'pwren-before-prepare-regs',
                                    'drop-saved-committed-flag',
