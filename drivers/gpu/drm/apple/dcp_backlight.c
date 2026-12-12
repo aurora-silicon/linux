@@ -1096,10 +1096,12 @@ static const struct backlight_ops dcp_backlight_ops_v14 = {
 };
 
 /*
- * M4 blanking and power across system sleep are owned by DRM
- * (dcp_poweroff()/dcp_poweron() via drm_mode_config_helper_{suspend,resume}).
+ * M4 and firmware-27 panel blanking and power across system sleep are owned by
+ * DRM (dcp_poweroff()/dcp_poweron() via drm_mode_config_helper_{suspend,resume}).
  * Omitting BL_CORE_SUSPENDRESUME avoids holding state->suspended across DRM
- * resume, which runs before the asynchronously registered apple-panel-bl.
+ * resume, which runs before the asynchronously registered apple-panel-bl and
+ * would otherwise present 0 nits across the firmware's enable-backlight
+ * transition.
  */
 static const struct backlight_ops dcp_backlight_ops_m4 = {
 	.get_brightness = dcp_get_brightness,
@@ -1111,7 +1113,7 @@ static const struct backlight_ops *dcp_backlight_select_ops(struct apple_dcp *dc
 {
 	if (iomfb_v14_7_panel_nits(dcp))
 		return &dcp_backlight_ops_v14;
-	if (iomfb_is_m4(dcp))
+	if (iomfb_is_m4(dcp) || dcp->fw_compat == DCP_FIRMWARE_V_27_0)
 		return &dcp_backlight_ops_m4;
 	return &dcp_backlight_ops;
 }
@@ -1469,6 +1471,11 @@ static void dcp_backlight_select_ops_test(struct kunit *test)
 		KUNIT_EXPECT_PTR_EQ(test, ops, &dcp_backlight_ops_m4);
 	else
 		KUNIT_EXPECT_PTR_EQ(test, ops, &dcp_backlight_ops);
+
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	ops = dcp_backlight_select_ops(dcp);
+	KUNIT_EXPECT_PTR_EQ(test, ops, &dcp_backlight_ops_m4);
+	KUNIT_EXPECT_EQ(test, ops->options & BL_CORE_SUSPENDRESUME, 0U);
 }
 
 static struct kunit_case dcp_backlight_ops_cases[] = {
