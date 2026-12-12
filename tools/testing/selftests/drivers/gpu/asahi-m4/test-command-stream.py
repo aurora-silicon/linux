@@ -4,6 +4,7 @@
 from common import kernel_root, output_dir, rustc, flat_bindings
 from abi import c_layout, differences, rust_layout
 
+import argparse
 import hashlib
 import json
 import pathlib
@@ -11,6 +12,9 @@ import re
 import subprocess
 import tempfile
 
+options = argparse.ArgumentParser(description=__doc__)
+options.add_argument('--mutation', choices=('skip-parse-mesh', 'skip-check-mesh', 'allow-reserved'))
+args = options.parse_args()
 ROOT = kernel_root()
 OUT = output_dir()
 SOURCE = ROOT / 'drivers/gpu/drm/asahi/g16/command.rs'
@@ -52,10 +56,26 @@ with tempfile.TemporaryDirectory(prefix='m4-m5-uapi-') as name:
 if errors:
     raise RuntimeError('Kernel UAPI ABI differs from the M5 bindings: ' + json.dumps(errors))
 command = SOURCE.read_text()
+# Mutate the extracted source only. Each pass has an independent negative control.
+mutations = {
+    'skip-parse-mesh': ('render_allowed_flags(cfg);', 'render_allowed_flags(cfg) | MESH_OUTPUT;'),
+    'skip-check-mesh': ('render_allowed_flags(context.cfg);',
+                        'render_allowed_flags(context.cfg) | crate::MESH_OUTPUT;'),
+    'allow-reserved': ('reserved1: u32_at(4),', 'reserved1: 0,'),
+}
+if args.mutation:
+    before, after = mutations[args.mutation]
+    assert command.count(before) == 1
+    command = command.replace(before, after)
 queue_src = (SOURCE.parent / 'queue.rs').read_text()
 poll_src = (SOURCE.parent / 'poll.rs').read_text()
 assert 'command::parse_stream(bytes, self.cfg)?' in queue_src and 'cfg: self.cfg,' in queue_src
-assert 'parsed.prepare(self.accepted, objects)?' in queue_src
+submit = queue_src[queue_src.index('fn submit_job('):]
+steps = ['command::parse_stream(bytes, self.cfg)?', 'parsed.prepare(self.accepted, objects)?',
+         'prepared.validate(', 'syncs.publish(', '*outputs_published = true',
+         'self.scheduler.push(', 'self.accepted[command::RENDER] +=',
+         'self.accepted[command::COMPUTE] +=']
+assert [submit.index(step) for step in steps] == sorted(submit.index(step) for step in steps)
 assert 'command::check_stream(' not in queue_src
 parse_idx = command.index('pub(crate) fn parse_stream(')
 prep_idx = command.index('impl ParsedStream {')
@@ -954,6 +974,41 @@ mod render_admission_tests {
     }
 
     #[test]
+    fn mesh_admission_on_qualified_peers_and_as_only_on_t6031() {
+        let vm = base_vm();
+        let mut cmd = base_cmd();
+        cmd.flags |= super::MESH_OUTPUT;
+        let mut r = super::render();
+        r.flags = super::MESH_OUTPUT;
+        let stream = super::entry(super::CMD_RENDER, &super::data(&r)[..256], [super::NONE; 2]);
+        // Synthetic positive bounds, independent of FEW_PRIMITIVES and cluster count.
+        for cfg in [hw::config(2, 15, true), hw::config(1, 15, false), hw::config(1, 16, true),
+                    hw::config(1, 14, false), hw::Config { max_mesh_workgroups: 0, ..hw::DEFAULT }] {
+            let ctx = Context {
+                vm: &vm, usc_base: 1 << 40, active_cores: cfg.num_clusters * 10,
+                render_scs: [0, 0], cfg: &cfg,
+            };
+            let expected = if cfg.gpu_generation == 14 || cfg.max_mesh_workgroups == 0 {
+                Err(EINVAL)
+            } else {
+                Ok(())
+            };
+            assert_eq!(super::parse_stream(&stream, &cfg).map(|_| ()), expected);
+            assert_eq!(check_render_for(&mut SpanBatch::new(), &ctx, &cmd, &[], &[]), expected);
+        }
+
+        let cfg = hw::Config { max_mesh_workgroups: 0, ..hw::config(4, 15, false) };
+        let mut build = super::compute();
+        build.flags = 1 << 2;
+        let mut batch = super::entry(super::CMD_COMPUTE, &super::data(&build), [super::NONE; 2]);
+        let parsed = super::parse_stream(&batch, &cfg).unwrap();
+        assert_eq!(parsed.counts, [0, 1]);
+        assert!(parsed.commands[0].long());
+        batch.extend(stream);
+        assert_eq!(super::parse_stream(&batch, &cfg).err(), Some(EINVAL));
+    }
+
+    #[test]
     fn few_primitives_flag_admitted_in_parse_and_render_check() {
         let vm = base_vm();
         let ctx_on = Context { vm: &vm, usc_base: 1 << 40, active_cores: 10, render_scs: [0, 0], cfg: &hw::DEFAULT };
@@ -1097,13 +1152,12 @@ with tempfile.TemporaryDirectory(prefix='m4-rust-command-') as directory:
     result=subprocess.run([str(binary),'--nocapture'],text=True,capture_output=True)
     print(result.stdout+result.stderr, end='')
     result.check_returncode()
-    print(result.stdout,end='')
     (OUT/'command-stream-host.log').write_text(result.stdout+result.stderr)
     (OUT/'command-stream-host.json').write_text(json.dumps({
         'source':str(SOURCE),'sha256':hashlib.sha256(SOURCE.read_bytes()).hexdigest(),
         'g17_source':str(ROOT/'drivers/gpu/drm/asahi/g17/command.rs'),
         'g17_sha256':hashlib.sha256(g17.encode()).hexdigest(),
         'uapi_generated':str(BINDINGS),'uapi_sha256':hashlib.sha256(BINDINGS.read_bytes()).hexdigest(),
-        'result':'pass','test_groups':16,
+        'result':'pass','test_groups':int(re.search(r'test result: ok\. (\d+) passed', result.stdout)[1]),
         'limitations':'Links complete production encoder/firmware helper modules; compiles isolated production G16 structural parser/reader and G17 framing/prefix parser with generated UAPI structs. G17 extension validators are stand-ins; does not exercise kernel VM/scheduler or hardware.'
     },indent=2)+'\n')
