@@ -78,6 +78,7 @@ extern "C" {
         hot_mc: *mut core::ffi::c_long,
         critical_mc: *mut core::ffi::c_long,
         limits_valid: *mut bool,
+        zone_reconfirm: *mut bool,
     ) -> i32;
 }
 
@@ -158,6 +159,7 @@ impl Cooling {
                 &mut hot_mc,
                 &mut critical_mc,
                 &mut limits_valid,
+                &mut power.zone_reconfirm,
             )
         };
         power.temperature_mc = mc as i64;
@@ -186,6 +188,7 @@ struct Sample {
     budget: u32,
     backstop: u32,
     zone_seq: u64,
+    zone_reconfirm: bool,
     zone_limits: Option<policy::ZoneLimits>,
 }
 
@@ -336,6 +339,7 @@ impl Power {
                 budget: pmp_initial,
                 backstop: COOLING_MAX,
                 zone_seq: 0,
+                zone_reconfirm: false,
                 zone_limits: None,
             },
             last_sample_ns: None,
@@ -515,12 +519,13 @@ impl Power {
                 self.sensor_errors += 1;
             }
             if !self.cooling.is_pmp {
-                self.zone_backstop.sample(
+                self.zone_backstop.sample_cached(
                     now,
                     self.sample.zone_seq,
                     self.sample.temperature_mc,
                     self.sample.zone_limits,
                     self.sensor_error.is_some(),
+                    self.sample.zone_reconfirm,
                 );
                 self.zone_backstop.observe(now, self.sample.governor);
                 self.sample.backstop = self.zone_backstop.level();

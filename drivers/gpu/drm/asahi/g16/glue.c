@@ -85,6 +85,7 @@ struct asahi_g16_cooling {
 	long zone_hot_mc;
 	long zone_critical_mc;
 	bool zone_limits_valid;
+	bool zone_reconfirm;
 	int zone_err;
 	bool startup_sampling;
 	/* Optional OPP-backed thermal power-actor model (from operating-points-v2). */
@@ -106,7 +107,7 @@ int asahi_g16_cooling_sample(struct asahi_g16_cooling *cooling, u64 now, bool id
 			     long *temperature, u32 *governor, u32 *power,
 			     u32 *backstop, u64 *zone_seq, long *release_mc,
 			     long *hot_mc, long *critical_mc,
-			     bool *limits_valid);
+			     bool *limits_valid, bool *zone_reconfirm);
 int asahi_g16_clpc_gpu_get(struct device *dev, struct apple_clpc_gpu **out);
 void asahi_g16_clpc_gpu_set_active(struct apple_clpc_gpu *gpu, bool active);
 void asahi_g16_clpc_gpu_set_busy(struct apple_clpc_gpu *gpu, unsigned int permille);
@@ -367,6 +368,13 @@ static void asahi_g16_zone_poll_fn(struct work_struct *work)
 	cooling->zone_critical_mc = limits_valid ? critical_mc : 0;
 	cooling->zone_limits_valid = limits_valid;
 	cooling->zone_err = ret;
+	/*
+	 * The GPU may stop sampling while idle. A later cool poll must not
+	 * erase a hard clamp before the GPU has seen it. Coalesce faults
+	 * until the next snapshot, keeping the latest reading for recovery.
+	 */
+	if (ret || !limits_valid || hottest <= 0 || hottest >= critical_mc)
+		cooling->zone_reconfirm = true;
 	spin_unlock(&cooling->zone_lock);
 
 	if (atomic_read(&cooling->stopping))
@@ -538,7 +546,7 @@ int asahi_g16_cooling_sample(struct asahi_g16_cooling *cooling, u64 now, bool id
 			     long *temperature, u32 *governor, u32 *power,
 			     u32 *backstop, u64 *zone_seq, long *release_mc,
 			     long *hot_mc, long *critical_mc,
-			     bool *limits_valid)
+			     bool *limits_valid, bool *zone_reconfirm)
 {
 	int ret;
 
@@ -548,6 +556,7 @@ int asahi_g16_cooling_sample(struct asahi_g16_cooling *cooling, u64 now, bool id
 	*hot_mc = 0;
 	*critical_mc = 0;
 	*limits_valid = false;
+	*zone_reconfirm = false;
 	if (!cooling->pmp_node) {
 		u64 seq, zone_ns;
 		long zone_mc, rel, hot, crit;
@@ -564,6 +573,8 @@ int asahi_g16_cooling_sample(struct asahi_g16_cooling *cooling, u64 now, bool id
 		crit = cooling->zone_critical_mc;
 		valid = cooling->zone_limits_valid;
 		zone_err = cooling->zone_err;
+		*zone_reconfirm = cooling->zone_reconfirm;
+		cooling->zone_reconfirm = false;
 		spin_unlock(&cooling->zone_lock);
 
 		*zone_seq = seq;
