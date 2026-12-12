@@ -438,6 +438,14 @@ impl Governor {
     /// The engine published work; it stays busy until [`Governor::idle`].
     pub(crate) fn busy(&mut self, now: u64) {
         if self.busy_since.is_none() {
+            let idle_window = now.wrapping_sub(self.window_ns);
+            if self.busy_ns == 0 && self.demand == FLOOR && idle_window >= WINDOW_NS {
+                // Close the stale idle window on burst entry so the incoming burst is
+                // measured cleanly over `RAMP_WINDOW_NS` instead of diluted against a
+                // long prior idle interval.
+                self.average = smooth(self.average, 0, idle_window);
+                self.window_ns = now;
+            }
             if let Some(idle_at) = self.idle_since.take() {
                 let gap = now.saturating_sub(idle_at);
                 if gap < BURST_GAP_NS {
@@ -603,6 +611,12 @@ impl ZoneBackstop {
 
     pub(crate) const fn level(&self) -> u32 {
         self.level
+    }
+
+    /// Whether the backstop is still confirming startup/fault recovery or stepping down,
+    /// so the thermal-zone poller should keep its fast cadence even while the GPU is idle.
+    pub(crate) const fn is_unsettled(&self) -> bool {
+        self.hard || self.level > 0
     }
 
     /// Incorporates one sampled temperature (millidegrees Celsius), poller sequence `seq`,
@@ -1444,5 +1458,67 @@ mod tests {
         assert_eq!(g.current_load_pct(T + WINDOW_NS, false), 25);
         assert_eq!(g.govern(T + 6 * WINDOW_NS, TOP, false), FLOOR);
         assert_eq!(g.current_load_pct(T + 6 * WINDOW_NS, false), 0);
+    }
+
+    #[test]
+    fn zone_backstop_is_unsettled_until_confirmed_and_released_to_zero() {
+        let limits = ZoneLimits {
+            release_mc: 85_000,
+            hot_mc: 100_000,
+            critical_mc: 110_000,
+        };
+        let mut z = ZoneBackstop::new();
+        assert!(z.is_unsettled());
+        let base = T;
+        for step in 1..=ZONE_CONFIRM_READS as u64 {
+            z.sample(
+                base + step * ZONE_CONFIRM_NS,
+                step,
+                45_000,
+                Some(limits),
+                false,
+            );
+            assert!(z.is_unsettled());
+        }
+        let c = base + (ZONE_CONFIRM_READS as u64) * ZONE_CONFIRM_NS;
+        for step in 1..COOLING_MAX as u64 {
+            z.sample(
+                c + step * ZONE_RELEASE_NS,
+                ZONE_CONFIRM_READS as u64 + step,
+                45_000,
+                Some(limits),
+                false,
+            );
+            assert!(z.is_unsettled());
+        }
+        z.sample(
+            c + (COOLING_MAX as u64) * ZONE_RELEASE_NS,
+            ZONE_CONFIRM_READS as u64 + COOLING_MAX as u64,
+            45_000,
+            Some(limits),
+            false,
+        );
+        assert_eq!(z.level(), 0);
+        assert!(!z.is_unsettled());
+    }
+
+    #[test]
+    fn stale_idle_window_resets_on_burst_entry_and_ramps_in_5ms() {
+        let mut g = started();
+        g.top = 8;
+        // Idle for 200 ms after the last window closed at T: without resetting the stale
+        // window on burst entry, 5 ms of busy time would dilute to 2% utilization and stay
+        // stuck at FLOOR until after the stale window closed.
+        let burst_start = T + 200_000_000;
+        let mut t = burst_start;
+        for _ in 0..20 {
+            g.busy(t);
+            g.idle(t + 200_000);
+            t += 250_000;
+        }
+        assert_eq!(t, burst_start + RAMP_WINDOW_NS);
+        g.busy(t);
+        assert!(g.ramp_due(t, 8));
+        assert_eq!(g.govern(t, 8, true), 8);
     }
 }

@@ -605,6 +605,23 @@ static void relink_other_profile_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, relink_test_connected(t));
 }
 
+/* An HDMI link lost with its CRTC still assigned needs a mode replay. */
+static void relink_active_hdmi_test(struct kunit *test)
+{
+	struct relink_test *t = relink_test_init(test);
+
+	t->dcp.hw.iomfb_method_profile = DCP_IOMFB_METHODS_DEFAULT;
+	t->dcp.fixed_connector_type = DRM_MODE_CONNECTOR_HDMIA;
+	t->dcp.fixed_connector = &t->con;
+	dcp_mode_invalidate(&t->dcp.mode_state);
+	relink_test_hotplug(t);
+
+	KUNIT_EXPECT_EQ(test, t->con.base.state->link_status, DRM_LINK_STATUS_BAD);
+	KUNIT_EXPECT_EQ(test, t->dcp.hotplug_retrains, 1U);
+	KUNIT_EXPECT_EQ(test, atomic_read(&t->modesets), 2);
+	KUNIT_EXPECT_TRUE(test, relink_test_link_up(t));
+}
+
 /* A route that bounces again during the probe leaves it to the new cable. */
 static void relink_newer_cable_test(struct kunit *test)
 {
@@ -932,6 +949,7 @@ static struct kunit_case relink_cases[] = {
 	KUNIT_CASE(relink_next_cable_test),
 	KUNIT_CASE(relink_inactive_crtc_test),
 	KUNIT_CASE(relink_other_profile_test),
+	KUNIT_CASE(relink_active_hdmi_test),
 	KUNIT_CASE(relink_newer_cable_test),
 	KUNIT_CASE(relink_no_state_test),
 	KUNIT_CASE(relink_userspace_off_test),

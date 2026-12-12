@@ -2094,6 +2094,7 @@ APPLE T8140 SOC AND J700 (MACBOOK NEO) SUPPORT
 M:	Ryan Murray <ryan@aurorasilicon.org>
 W:	https://aurora-silicon.github.io
 S:	Maintained
+F:	Documentation/ABI/testing/dev-aop-voicetrigger
 F:	Documentation/devicetree/bindings/cpu/apple,t8140-cpuidle.yaml
 F:	Documentation/devicetree/bindings/cpufreq/apple,cluster-cpufreq.yaml
 F:	Documentation/devicetree/bindings/dma/apple,t8140-pcie-bootstrap.yaml
@@ -2151,6 +2152,7 @@ F:	drivers/pci/controller/pcie-apple-t8140-bootstrap*
 F:	drivers/phy/apple/atc-j700-dp.h
 F:	drivers/rtc/rtc-apple-pmu.c
 F:	drivers/soc/apple/aop.rs
+F:	drivers/soc/apple/aop_voicetrigger.rs
 F:	drivers/soc/apple/aura-hibernate.c
 F:	drivers/soc/apple/mcc.c
 F:	drivers/soc/apple/rtkit-hib-handoff.c
@@ -2765,6 +2767,7 @@ F:	Documentation/devicetree/bindings/dma/apple,admac.yaml
 F:	Documentation/devicetree/bindings/dma/apple,pcie-piodma.yaml
 F:	Documentation/devicetree/bindings/dma/apple,pciec-piodma.yaml
 F:	Documentation/devicetree/bindings/gpio/apple,smc-gpio.yaml
+F:	Documentation/devicetree/bindings/gpu/apple,agx-t6031.yaml
 F:	Documentation/devicetree/bindings/gpu/apple,agx.yaml
 F:	Documentation/devicetree/bindings/hwmon/apple,smc-hwmon.yaml
 F:	Documentation/devicetree/bindings/i2c/apple,i2c.yaml

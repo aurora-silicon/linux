@@ -1023,7 +1023,7 @@ def poweroff_replug(root):
     claim = apple_function(root, 'dcp_typec_claim')
     assert claim and 'dcp->crtc_unplugs = dcp->typec_unplugs;' in claim
     iomfb = (root / 'drivers/gpu/drm/apple/iomfb.c').read_text()
-    modeset = block(iomfb, iomfb.index('int dcp_crtc_atomic_modeset('))
+    modeset = block(iomfb, iomfb.index('static int dcp_crtc_modeset('))
     assert 'dcp_typec_claim(dcp);' in modeset
 
     return r'''
@@ -2257,7 +2257,8 @@ static int __attribute__((unused)) dcp_typec_follow_check(struct apple_dcp *d, s
 { (void)d; (void)c; (void)s; (void)m; assert(!"route-follow without Type-C routes"); return -EINVAL; }
 """ + apple_function(root, 'dcp_typec_follows_crtc')
     prefix = prefix.replace('VRR_LIVE_HELPERS', internal_inline(root, 'dcp_fw_vrr_live') +
-                            internal_inline(root, 'dcp_vrr_live'), 1)
+                            internal_inline(root, 'dcp_vrr_live') +
+                            internal_inline(root, 'dcp_vrr_reselects'), 1)
     suffix = r"""
 int main(void)
 {
@@ -2386,9 +2387,10 @@ FW27_VRR    dcp.crashed = true;
     dcp.iomfb_template_pq = false;
     dcp.fw_compat = DCP_FIRMWARE_UNKNOWN;
 """
-    # Firmware 27: its externals change adaptive sync with a full mode set, as
-    # macOS switches between a timing's fixed and variable modes; the panel
-    # does not. A paired timing the pair cannot take fails the check.
+    # Firmware 27: a VRR_ENABLED change is never a mode set. The panel does
+    # not re-modeset, and an external output sets its mode again with the
+    # frame (dcp_vrr_reselect()). A paired timing the pair cannot take fails
+    # the check.
     fw27 = r"""    dcp.fw_compat = DCP_FIRMWARE_V_27_0;
     dcp.iomfb_template_pq = true;
     dcp.hw.iomfb_method_profile = 0;
@@ -2411,7 +2413,7 @@ FW27_VRR    dcp.crashed = true;
         state.old_crtc.vrr_enabled = old_vrr == 1;
         unsigned int checks = peer_checks;
         int actual = dcp_crtc_atomic_check(&crtc, &state);
-        bool expected = !panel && enable && old_vrr != 2 && (old_vrr == 1) != vrr;
+        bool expected = false;
         if (actual != (refuse ? -EINVAL : 0) || peer_checks != checks + 1 ||
             state.crtc.mode_changed != expected) {
             fprintf(stderr, "fw27 panel=%u enable=%u old_vrr=%u vrr=%u refuse=%u: got %d mode_changed=%d expected %d\n",

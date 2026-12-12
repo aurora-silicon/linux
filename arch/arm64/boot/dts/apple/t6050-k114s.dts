@@ -53,6 +53,10 @@
 /* The internal panel, handed over by the boot loader */
 #include "t6050-k114-display.dtsi"
 
+&panel {
+	apple,min-brightness = <10>;
+};
+
 /* Touch ID: the SEP and the Mesa sensor, with this Mac's own calibration and root key */
 #define T6050_TOUCHID_FIRMWARE	"apple/mesacal-k114s.bin", "apple/msrk-k114s.bin"
 #include "t6050-touchid.dtsi"

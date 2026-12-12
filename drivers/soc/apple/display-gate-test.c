@@ -734,6 +734,88 @@ static void __init gate_t6030_fast_die_preserves_existing(struct kunit *test)
 	of_node_put(args.np);
 }
 
+/*
+ * Expects @path to list @own power domains of its own, then, where the gate
+ * links engines, the T6030 report entry @entry, with @names when given.
+ */
+static void __init gt_expect_engine(struct kunit *test, const char *path, int own, u32 entry,
+				    const char *const *names, int nnames)
+{
+	struct device_node *np = gt_node(test, path), *report, *child, *want = NULL;
+	struct of_phandle_args args;
+	const char *name;
+	char full[16];
+	int i;
+
+	if (!IS_ENABLED(CONFIG_APPLE_T6030_GPU_PMP_LINK) || !entry) {
+		KUNIT_EXPECT_EQ(test, of_count_phandle_with_args(np, "power-domains",
+								 "#power-domain-cells"), own);
+		return;
+	}
+	KUNIT_ASSERT_EQ(test, of_count_phandle_with_args(np, "power-domains",
+							 "#power-domain-cells"), own + 1);
+	report = of_find_compatible_node(NULL, NULL, gt_t6030.report_compat);
+	KUNIT_ASSERT_NOT_NULL(test, report);
+	snprintf(full, sizeof(full), "report@%x", entry);
+	for_each_child_of_node(report, child) {
+		if (!strcmp(of_node_full_name(child), full)) {
+			want = child;
+			break;
+		}
+	}
+	of_node_put(report);
+	KUNIT_ASSERT_NOT_NULL_MSG(test, want, "no %s", full);
+	KUNIT_ASSERT_EQ(test, of_parse_phandle_with_args(np, "power-domains",
+							 "#power-domain-cells", own, &args), 0);
+	KUNIT_EXPECT_PTR_EQ(test, args.np, want);
+	of_node_put(args.np);
+	of_node_put(want);
+	KUNIT_EXPECT_EQ(test, of_property_count_strings(np, "power-domain-names"),
+			nnames ? nnames : -EINVAL);
+	for (i = 0; i < nnames; i++) {
+		KUNIT_ASSERT_EQ(test, of_property_read_string_index(np, "power-domain-names", i,
+								    &name), 0);
+		KUNIT_EXPECT_STREQ(test, name, names[i]);
+	}
+}
+
+/*
+ * The media engines, the ANE and the ISP get their PMP request after their own
+ * power domains, named "perf" where the domains are named; JPEG and AVD name
+ * their own "core". A disabled engine is left as it is.
+ */
+static void __init gate_t6030_engine_requests(struct kunit *test)
+{
+	static const char *const core_perf[] = { "core", "perf" };
+	static const char *const ane[] = { "sys", "cpu", "mpm", "td", "base", "perf" };
+	static const char *const ave[] = { "dma", "pipe4", "perf" };
+
+	gt_run(test);
+	gt_expect_enabled(test);
+	gt_expect_engine(test, "/soc/t6030-jpeg0", 1, 0xd, core_perf, 2);
+	gt_expect_engine(test, "/soc/t6030-jpeg1", 1, 0xd, core_perf, 2);
+	gt_expect_engine(test, "/soc/t6030-ave", 2, 0xa, ave, 3);
+	gt_expect_engine(test, "/soc/t6030-avd", 1, 0xb, core_perf, 2);
+	gt_expect_engine(test, "/soc/t6030-scaler", 2, 0xc, NULL, 0);
+	gt_expect_engine(test, "/soc/t6030-ane", 5, 0x5, ane, 6);
+	gt_expect_engine(test, "/soc/t6030-ane-odd", 2, 0, NULL, 0);
+	gt_expect_engine(test, "/soc/t6030-isp", 1, 0, NULL, 0);
+}
+
+/* Without the display handed over there is no PMP: the engines keep their domains. */
+static void __init gate_t6030_engines_untouched(struct kunit *test)
+{
+	gt_remove(test, gt_t6030.dcp, "apple,t6030-handoff");
+	gt_run(test);
+	gt_expect_untouched(test);
+	gt_expect_engine(test, "/soc/t6030-jpeg0", 1, 0, NULL, 0);
+	gt_expect_engine(test, "/soc/t6030-ave", 2, 0, NULL, 0);
+	gt_expect_engine(test, "/soc/t6030-ane", 5, 0, NULL, 0);
+	gt_expect_engine(test, "/soc/t6030-ane-odd", 2, 0, NULL, 0);
+	KUNIT_EXPECT_EQ(test, of_property_count_strings(gt_node(test, "/soc/t6030-jpeg0"),
+							"power-domain-names"), -EINVAL);
+}
+
 /* T8122: on by default, with the device tree's own PMP */
 
 static void __init gate_t8122_default_on(struct kunit *test)
@@ -1242,6 +1324,8 @@ static struct kunit_case gate_t6030_cases[] __refdata = {
 	KUNIT_CASE(gate_t6030_enabled_again),
 	KUNIT_CASE(gate_t6030_fast_die_effort),
 	KUNIT_CASE(gate_t6030_fast_die_preserves_existing),
+	KUNIT_CASE(gate_t6030_engine_requests),
+	KUNIT_CASE(gate_t6030_engines_untouched),
 	{}
 };
 
@@ -1661,6 +1745,58 @@ static void __init gate_t6041_max_no_display(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, of_count_phandle_with_args(display, "iommus", "#iommu-cells"), 1);
 }
 
+/*
+ * The display subsystem's iommus with one chain's DART appended, the way the
+ * M4 Pro staged path does it: dropping disabled DARTs. Returns the entry count
+ * and checks the last one is @dart.
+ */
+static int __init gt_iommus_append_dropping(struct kunit *test, struct device_node *display,
+					    struct device_node *dart)
+{
+	struct of_phandle_args args;
+	struct of_changeset cs;
+	int n;
+
+	of_changeset_init(&cs);
+	KUNIT_ASSERT_EQ(test, __gate_iommus_append(&cs, display, dart, true), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(&cs), 0);
+	n = of_count_phandle_with_args(display, "iommus", "#iommu-cells");
+	if (n > 0 && !of_parse_phandle_with_args(display, "iommus", "#iommu-cells", n - 1,
+						 &args)) {
+		KUNIT_EXPECT_PTR_EQ(test, args.np, dart);
+		KUNIT_EXPECT_EQ(test, args.args[0], 0);
+		of_node_put(args.np);
+	}
+	of_changeset_revert(&cs);
+	of_changeset_destroy(&cs);
+	return n;
+}
+
+/*
+ * A board whose ADT has no internal display (J773s) leaves the internal display
+ * DART disabled: the staged path drops it from the display subsystem's iommus,
+ * or of_iommu would give up on the whole list. An available one is kept.
+ */
+static void __init gate_t6041_iommus_drop_disabled(struct kunit *test)
+{
+	struct device_node *display = gt_node(test, "/display-subsystem");
+	struct device_node *dart = gt_node(test, t6041_max_stages[1].dart);
+	struct gate_test *t = test->priv;
+	struct device_node *internal;
+
+	internal = of_parse_phandle(display, "iommus", 0);
+	KUNIT_ASSERT_NOT_NULL(test, internal);
+	of_node_put(internal);
+	KUNIT_EXPECT_EQ(test, gt_iommus_append_dropping(test, display, dart), 2);
+
+	KUNIT_ASSERT_EQ(test, of_changeset_update_prop_string(&t->cs, internal, "status",
+							      "disabled"), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+	KUNIT_EXPECT_EQ(test, gt_iommus_append_dropping(test, display, dart), 1);
+	/* Reverted, the display subsystem names the internal DART again. */
+	KUNIT_EXPECT_EQ(test, of_count_phandle_with_args(display, "iommus", "#iommu-cells"), 1);
+}
+
 static void __init gt_set_dcp_fw(struct kunit *test, const char *path,
 				 const char *uuid, const u32 compat[3])
 {
@@ -1804,6 +1940,7 @@ static struct kunit_case gate_t6041_max_cases[] __refdata = {
 	KUNIT_CASE(gate_t6041_max_enabled_by_loader),
 	KUNIT_CASE(gate_t6041_max_missing_node),
 	KUNIT_CASE(gate_t6041_max_no_display),
+	KUNIT_CASE(gate_t6041_iommus_drop_disabled),
 	KUNIT_CASE(gate_t6041_max_unapproved_firmware27),
 	KUNIT_CASE(gate_t6041_max_v27_2),
 	KUNIT_CASE(gate_t6041_hdmi_select_dcpext0),

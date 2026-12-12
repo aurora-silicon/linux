@@ -15,8 +15,12 @@
 //!   reference, which keeps only the `mm_struct` itself). While the object's backing
 //!   is held (by the GPU, a CPU mapping, a dma-buf pin or a kernel vmap), its pages
 //!   are added to that mm's `MM_SHMEMPAGES` counter.
-//!   They are shmem pages, so this is where `oom_badness()`, the OOM report's
-//!   `rss_shmem` column and `RssShmem`/`VmRSS` in `/proc/<pid>/status` look. Pages
+//!   For shmem GEM objects they are shmem pages; `GEM_USERPTR` objects also charge
+//!   `MM_SHMEMPAGES` so `oom_badness()` still sees long-term pinned file or unmapped
+//!   pages even after CPU PTEs are unmapped (intentionally trading possible double
+//!   counting while CPU-mapped so OOM targets the GPU pinner rather than the
+//!   compositor). `oom_badness()`, the OOM report's `rss_shmem` column and
+//!   `RssShmem`/`VmRSS` in `/proc/<pid>/status` all read this counter. Pages
 //!   are uncharged when the last holder releases the backing (idle reclaim and purge
 //!   among them) and when the object is freed; the mm reference is dropped after the
 //!   last uncharge, so the counter is back to its own value before `__mmdrop()`

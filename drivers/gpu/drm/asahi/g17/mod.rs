@@ -2576,9 +2576,12 @@ impl Gpu {
         firmware: &fw::variant::Firmware,
         cores: (u32, u32),
     ) -> Result<(&'static fw::Variant, Option<&'static Config>)> {
-        let builds = match firmware {
+        let (builds, unmeasured) = match firmware {
             fw::variant::Firmware::Fixed(variant) => return Ok((variant, None)),
-            fw::variant::Firmware::Identified(builds) => builds,
+            fw::variant::Firmware::Identified(builds) => (builds, None),
+            fw::variant::Firmware::IdentifiedOrUnmeasured { builds, unmeasured } => {
+                (builds, Some(*unmeasured))
+            }
         };
         let version = Self::os_firmware_version(dev);
         // iBoot strings can be shared by OS releases. Prefer the reported release's
@@ -2592,7 +2595,21 @@ impl Gpu {
         // Measure the loaded TEXT once and try each build against it. A build that is not this
         // image is not an error while another one may be: only when none is, say what was
         // measured and what is supported.
-        let mut measured = Self::measure_text(dev)?;
+        let mut measured = match (Self::fw_text_described(dev), unmeasured) {
+            // An older loader: no fw-text region at all, at the one release that ran without it.
+            // Such loaders write no GPU node version on T8140; /chosen names the boot's release.
+            (false, Some(build))
+                if version.or_else(Self::chosen_os_version) == Some(build.os_version) =>
+            {
+                dev_info!(
+                    dev.as_ref(),
+                    "GPU firmware: {} (boot loader gives no fw-text region; not measured)\n",
+                    build.name
+                );
+                return Ok((build.variant, build.config));
+            }
+            _ => Self::measure_text(dev)?,
+        };
         let mut identified = None;
         for build in Iterator::chain(preferred, others) {
             let Some(image) = measured.find(build.images) else {
@@ -2637,6 +2654,52 @@ impl Gpu {
             version
         );
         Err(ENODEV)
+    }
+
+    /// The boot firmware's macOS release from `/chosen` (`aurora,os-fw-version`, else
+    /// `asahi,os-fw-version`, such as "26.6.2"), as (major, minor, patch). Only gates
+    /// [`fw::variant::Firmware::IdentifiedOrUnmeasured`]'s unmeasured build; anything that is
+    /// not two or three numbers is `None`.
+    fn chosen_os_version() -> Option<[u32; 3]> {
+        let chosen = kernel::of::chosen()?;
+        let raw = [
+            c_str!("aurora,os-fw-version"),
+            c_str!("asahi,os-fw-version"),
+        ]
+        .iter()
+        .find_map(|name| {
+            chosen
+                .get_property::<KVec<u8>>(name)
+                .ok()
+                .filter(|v| v.first().is_some_and(|&b| b != 0))
+        })?;
+        let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+        let mut parts = raw[..end].split(|&b| b == b'.');
+        let mut out = [0u32; 3];
+        for (i, slot) in out.iter_mut().enumerate() {
+            let Some(part) = parts.next() else {
+                // "27.2" is 27.2.0; one number alone is not a release.
+                return (i >= 2).then_some(out);
+            };
+            if part.is_empty() || part.len() > 4 || !part.iter().all(u8::is_ascii_digit) {
+                return None;
+            }
+            *slot = part.iter().fold(0, |n, &d| n * 10 + u32::from(d - b'0'));
+        }
+        parts.next().is_none().then_some(out)
+    }
+
+    /// Whether the boot loader described the loaded TEXT: the GPU node names a `fw-text` region
+    /// (else `ENODATA`) and the loader enabled it (else `ENODEV`). A described but bad region is
+    /// still measured, and refused there.
+    fn fw_text_described(dev: &AsahiDrmDevice) -> bool {
+        let Some(node) = dev.as_ref().as_ref().of_node() else {
+            return false;
+        };
+        !matches!(
+            node.reserved_mem_region_to_resource_byname(c_str!("fw-text")),
+            Err(e) if e == ENODATA || e == ENODEV
+        )
     }
 
     /// Measures the loaded TEXT (the `fw-text` region), with the DATA size of the `fw-data`
@@ -2751,6 +2814,8 @@ impl Gpu {
                 dev_err!(dev.as_ref(), "M5 bare-metal bootstrap failed at {}: {:?}\n", step, e)
             }
         };
+        // Before anything starts: a board may run only on the voltages this machine's loader read.
+        let perf = initdata::InitData::m5_perf_rows(dev, board).inspect_err(at("GPU voltages"))?;
         let uat = Arc::new(
             mmu::Uat::new(
                 dev.into(),
@@ -2890,7 +2955,7 @@ impl Gpu {
             .inspect_err(at("root adoption"))?;
         session
             .init
-            .build_m5(dev, &session.uat, board, shared.active_cores, shared.variant)
+            .build_m5(dev, &session.uat, board, shared.active_cores, shared.variant, &perf)
             .inspect_err(at("M5 graph"))?;
         session
             .init

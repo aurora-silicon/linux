@@ -5525,6 +5525,11 @@ impl SepData {
         if self.shutting_down.load(Relaxed) {
             return Err(ENODEV);
         }
+        // Userspace is thawed before the resume reaches the driver, and
+        // libfprint reopens the reader as soon as the lid opens: the sensor
+        // lease would refuse that open with EBUSY until then, and fprintd
+        // drops a reader whose open fails.
+        self.wait_until_awake()?;
         let mut session = self.bio_session.lock();
         self.wait_for_worker_exit(&mut session, true)?;
         bio::open(&mut session)?;

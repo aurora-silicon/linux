@@ -173,6 +173,9 @@ bool dcp_resolve_phys_mode(struct apple_dcp *dcp,
 unsigned int dcp_commit_scaling_mode(struct apple_dcp *dcp,
 				     struct drm_crtc *crtc,
 				     struct drm_atomic_commit *commit);
+bool apple_commit_underscan(struct apple_dcp *dcp, struct drm_crtc *crtc,
+			    struct drm_atomic_commit *commit,
+			    u32 *hborder, u32 *vborder);
 bool dcp_crtc_mode_fixup(struct drm_crtc *crtc,
 			 const struct drm_display_mode *mode,
 			 struct drm_display_mode *adjusted_mode);

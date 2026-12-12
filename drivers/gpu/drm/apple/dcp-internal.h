@@ -1218,6 +1218,10 @@ struct apple_dcp {
 	bool output_hdr;
 	bool output_edr;
 	bool edr_sent;
+	struct dcp_v13_color *v13_color;
+	atomic_t v13_color_epoch;
+	atomic_t v13_color_reset_gen;
+	atomic_t v13_color_retry_gen;
 	/*
 	 * Firmware 27.2 acked colour manager mode 0 after this PQ mode set on
 	 * an unpaired external display (dcp_v27_set_cm_mode()); every mode
@@ -1225,13 +1229,21 @@ struct apple_dcp {
 	 */
 	bool pq_cm_mode0;
 	/*
+	 * The panel's layer 0 was checked for an inherited colour curve this
+	 * firmware session (dcp_panel_clear_layer0_curve()); firmware start,
+	 * power off and sleep clear it.
+	 */
+	bool panel_curve_checked;
+	/*
 	 * EDR headroom the panel was last given, x1000 (0: not in use), the
 	 * SDR white in nits it was given for, and a power off since, after
-	 * which the ramp starts again from 1.0 (see dcp_edr_prepare()).
+	 * which the ramp starts again from 1.0 (see dcp_edr_prepare()), once
+	 * the firmware reports the backlight on again (edr_bl_off cleared).
 	 */
 	u32 edr_hm;
 	u32 edr_sdr;
 	bool edr_restart;
+	bool edr_bl_off;
 	/* Firmware 27: when the headroom last moved, and short of its target. */
 	ktime_t edr_step;
 	bool edr_ramping;
@@ -2129,6 +2141,8 @@ void dcp_swap_watchdog(struct work_struct *work);
 void disconnected_hpd_event(struct apple_connector *con);
 void iomfb_scanout_put_h17p(struct apple_dcp *dcp, struct iomfb_scanout_h17p *scanout);
 bool dcp_hdmi_pq_from_sdr(struct apple_dcp *dcp, bool mode_lost);
+bool dcp_vrr_reselect_due(struct apple_dcp *dcp, const struct drm_crtc_state *old,
+			  const struct drm_crtc_state *new);
 void iomfb_opaque_x_complete(struct apple_dcp *dcp, void *out, void *cookie);
 int iomfb_opaque_x_state(struct apple_dcp *dcp);
 int iomfb_enqueue_opaque_x(struct apple_dcp *dcp);
@@ -2143,6 +2157,13 @@ int iomfb_test_push_context(struct apple_dcp *dcp, enum dcp_context_id context,
 			    const struct dcp_method_entry *call, u32 in_len,
 			    u32 out_len, void *data, dcp_callback_t cb,
 			    void *cookie, bool unwind_on_err);
+int dcp_panel_clear_layer0_curve(struct apple_dcp *dcp);
+struct dcp_swap_v13_3;
+void iomfb_test_edr_prepare_v13_5(struct apple_dcp *dcp,
+				  struct dcp_swap_v13_3 *swap,
+				  bool carries, u32 sdr);
+void iomfb_test_v13_color_state(const struct apple_dcp *dcp,
+				bool *saved, u8 *applied, u8 *fail_count);
 #endif
 
 int dcp_backlight_init(struct apple_dcp *dcp, struct device *dev);
@@ -2153,6 +2174,11 @@ int dcp_backlight_update(struct apple_dcp *dcp);
 void dcp_backlight_s2r_restore(struct apple_dcp *dcp);
 s32 dcp_ext_backlight_value(struct apple_dcp *dcp);
 bool dcp_ext_backlight_nits(struct apple_dcp *dcp, u64 *nits);
+void dcp_v13_color_prepare(struct apple_dcp *dcp);
+void dcp_v13_color_chain(struct apple_dcp *dcp, dcp_callback_t done);
+void dcp_v13_color_mark_unknown(struct apple_dcp *dcp);
+void dcp_v13_color_reset(struct apple_dcp *dcp);
+void dcp_v13_color_retry(struct apple_dcp *dcp);
 bool dcp_has_panel(struct apple_dcp *dcp);
 bool dcp_paced_rates(struct apple_dcp *dcp);
 bool dcp_paced_fastset(struct apple_dcp *dcp, const struct drm_display_mode *old,
@@ -2179,13 +2205,14 @@ static inline void dcp_takeover_adopt_proven(struct apple_dcp *dcp)
 
 /*
  * Firmware interfaces whose swaps carry EDR, i.e. that the driver's EDR path
- * implements (dcp_edr_prepare()): desktop 26.x and firmware 27.  This is the
- * interface ABI, not the panel: whether a panel has EDR headroom comes from
- * its ADT (dcp_panel_edr()).
+ * implements (dcp_edr_prepare() / dcp_edr_prepare_v13_5()): firmware 13.5,
+ * desktop 26.x, and firmware 27.  This is the interface ABI, not the panel:
+ * whether a panel has EDR headroom comes from its ADT (dcp_panel_edr()).
  */
 static inline bool dcp_fw_swap_has_edr(struct apple_dcp *dcp)
 {
-	return dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||
+	return dcp->fw_compat == DCP_FIRMWARE_V_13_5 ||
+	       dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||
 	       dcp->fw_compat == DCP_FIRMWARE_V_27_0;
 }
 
@@ -2205,6 +2232,18 @@ static inline bool dcp_fw_vrr_live(const struct apple_dcp *dcp)
 static inline bool dcp_vrr_live(struct apple_dcp *dcp)
 {
 	return dcp_fw_vrr_live(dcp) && dcp->main_display && dcp_has_panel(dcp);
+}
+
+/*
+ * A firmware 27 external output takes adaptive sync only with a mode set: a
+ * new minimum rate on its live mode has no effect.  Setting the same mode
+ * again applies it, so a VRR_ENABLED change does that ahead of its frame
+ * (dcp_vrr_reselect()) and does not ask userspace for a mode set.
+ */
+static inline bool dcp_vrr_reselects(struct apple_dcp *dcp)
+{
+	return dcp->fw_compat == DCP_FIRMWARE_V_27_0 && !dcp->main_display &&
+	       !dcp_has_panel(dcp);
 }
 
 /*

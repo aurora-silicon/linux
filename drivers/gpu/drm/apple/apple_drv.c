@@ -59,6 +59,7 @@
 #include "apple_boot_display.h"
 #include "apple_resume.h"
 #include "dcp-hdr-metadata.h"
+#include "dcp-scale.h"
 #include "dcp.h"
 #include "dcp-ddc.h"
 #include "dcp-hdcp-drv.h"
@@ -85,6 +86,10 @@ struct apple_drm_private {
 	bool dark_held;
 	/* The "notch" connector property, on panels with notch rows (dcp-notch.h). */
 	struct drm_property *notch_prop;
+	/* "underscan" and its borders, on external outputs. */
+	struct drm_property *underscan_prop;
+	struct drm_property *underscan_hborder_prop;
+	struct drm_property *underscan_vborder_prop;
 	/* Re-probe after a "notch" change: userspace and the console. */
 	struct work_struct notch_hotplug;
 	/* The console took the display back: it re-probes its notch-free modes. */
@@ -107,10 +112,19 @@ static struct apple_drm_private *to_apple_drm(struct drm_device *drm)
 	return container_of(drm, struct apple_drm_private, drm);
 }
 
-/* A connector state with the panel's "notch" property. */
+enum apple_underscan {
+	APPLE_UNDERSCAN_OFF,
+	APPLE_UNDERSCAN_ON,
+	APPLE_UNDERSCAN_AUTO,	/* off: an overscanning sink is not detected */
+};
+
+/* A connector state with the "notch" and "underscan" properties. */
 struct apple_connector_state {
 	struct drm_connector_state base;
 	u8 notch;	/* enum dcp_notch_policy */
+	u8 underscan;	/* enum apple_underscan */
+	u8 underscan_hborder;
+	u8 underscan_vborder;
 };
 
 static struct apple_connector_state *
@@ -1061,6 +1075,59 @@ static void apple_commit_work(struct work_struct *work)
 				       commit_work));
 }
 
+/*
+ * Whether the picture on @crtc is inset, with the requested borders. Takes the
+ * connector from @commit, or the committed one that @dcp drives.
+ */
+bool apple_commit_underscan(struct apple_dcp *dcp, struct drm_crtc *crtc,
+			    struct drm_atomic_commit *commit,
+			    u32 *hborder, u32 *vborder)
+{
+	struct drm_connector_state *new;
+	struct apple_connector *aconn;
+	struct drm_connector *conn;
+	int i;
+
+	for_each_new_connector_in_state(commit, conn, new, i) {
+		struct apple_connector_state *s = to_apple_connector_state(new);
+
+		if (new->crtc != crtc || conn->funcs != &apple_connector_funcs)
+			continue;
+		if (hborder)
+			*hborder = s->underscan_hborder;
+		if (vborder)
+			*vborder = s->underscan_vborder;
+		return s->underscan == APPLE_UNDERSCAN_ON;
+	}
+
+	aconn = dcp ? READ_ONCE(dcp->connector) : NULL;
+	if (!aconn)
+		return false;
+	if (hborder)
+		*hborder = READ_ONCE(aconn->underscan_hborder);
+	if (vborder)
+		*vborder = READ_ONCE(aconn->underscan_vborder);
+	return READ_ONCE(aconn->underscan);
+}
+
+static void apple_commit_connector_underscan(struct drm_atomic_commit *state)
+{
+	struct drm_connector_state *new;
+	struct drm_connector *conn;
+	int i;
+
+	for_each_new_connector_in_state(state, conn, new, i) {
+		struct apple_connector_state *s = to_apple_connector_state(new);
+		struct apple_connector *aconn = to_apple_connector(conn);
+
+		if (conn->funcs != &apple_connector_funcs)
+			continue;
+		WRITE_ONCE(aconn->underscan_hborder, s->underscan_hborder);
+		WRITE_ONCE(aconn->underscan_vborder, s->underscan_vborder);
+		WRITE_ONCE(aconn->underscan, s->underscan == APPLE_UNDERSCAN_ON);
+	}
+}
+
 static void apple_commit_scaling_mode(struct drm_atomic_commit *state)
 {
 	struct drm_connector_state *new;
@@ -1149,6 +1216,7 @@ static int apple_atomic_commit(struct drm_device *dev,
 	 * back-to-back nonblocking plane-only commit never reads stale state.
 	 */
 	apple_commit_scaling_mode(state);
+	apple_commit_connector_underscan(state);
 
 	drm_atomic_commit_get(state);
 	if (nonblock)
@@ -1654,10 +1722,21 @@ static int apple_connector_atomic_set_property(struct drm_connector *connector,
 					       struct drm_connector_state *state,
 					       struct drm_property *property, u64 val)
 {
-	if (property != to_apple_drm(connector->dev)->notch_prop ||
-	    val > DCP_NOTCH_SHOWN)
+	struct apple_drm_private *apple = to_apple_drm(connector->dev);
+	struct apple_connector_state *s = to_apple_connector_state(state);
+
+	if (property == apple->notch_prop && val <= DCP_NOTCH_SHOWN)
+		s->notch = val;
+	else if (property == apple->underscan_prop && val <= APPLE_UNDERSCAN_AUTO)
+		s->underscan = val;
+	else if (property == apple->underscan_hborder_prop &&
+		 val <= DCP_UNDERSCAN_MAX_BORDER)
+		s->underscan_hborder = val;
+	else if (property == apple->underscan_vborder_prop &&
+		 val <= DCP_UNDERSCAN_MAX_BORDER)
+		s->underscan_vborder = val;
+	else
 		return -EINVAL;
-	to_apple_connector_state(state)->notch = val;
 	return 0;
 }
 
@@ -1665,11 +1744,27 @@ static int apple_connector_atomic_get_property(struct drm_connector *connector,
 					       const struct drm_connector_state *state,
 					       struct drm_property *property, u64 *val)
 {
-	if (property != to_apple_drm(connector->dev)->notch_prop)
+	struct apple_drm_private *apple = to_apple_drm(connector->dev);
+	const struct apple_connector_state *s = to_apple_connector_state(state);
+
+	if (property == apple->notch_prop)
+		*val = s->notch;
+	else if (property == apple->underscan_prop)
+		*val = s->underscan;
+	else if (property == apple->underscan_hborder_prop)
+		*val = s->underscan_hborder;
+	else if (property == apple->underscan_vborder_prop)
+		*val = s->underscan_vborder;
+	else
 		return -EINVAL;
-	*val = to_apple_connector_state(state)->notch;
 	return 0;
 }
+
+static const struct drm_prop_enum_list apple_underscan_names[] = {
+	{ APPLE_UNDERSCAN_OFF, "off" },
+	{ APPLE_UNDERSCAN_ON, "on" },
+	{ APPLE_UNDERSCAN_AUTO, "auto" },
+};
 
 static const struct drm_prop_enum_list apple_notch_names[] = {
 	{ DCP_NOTCH_HIDDEN, "hidden" },
@@ -2071,6 +2166,18 @@ static int apple_connector_mode_fastset(struct drm_connector *conn,
 	return 0;
 }
 
+/* The picture moves inside the same mode: the planes follow with a swap. */
+static bool apple_connector_underscan_changed(const struct drm_connector_state *old,
+					      const struct drm_connector_state *new)
+{
+	const struct apple_connector_state *a = to_apple_connector_state(old);
+	const struct apple_connector_state *b = to_apple_connector_state(new);
+
+	return a->underscan != b->underscan ||
+	       a->underscan_hborder != b->underscan_hborder ||
+	       a->underscan_vborder != b->underscan_vborder;
+}
+
 static int apple_connector_atomic_check(struct drm_connector *conn,
 					struct drm_atomic_commit *state)
 {
@@ -2133,6 +2240,15 @@ static int apple_connector_atomic_check(struct drm_connector *conn,
 				crtc_state->mode_changed = true;
 			}
 		}
+	}
+	if (apple_connector_underscan_changed(old, new)) {
+		crtc_state = drm_atomic_get_crtc_state(state, new->crtc);
+		if (IS_ERR(crtc_state))
+			return PTR_ERR(crtc_state);
+		ret = drm_atomic_add_affected_planes(state, new->crtc);
+		if (ret)
+			return ret;
+		crtc_state->planes_changed = true;
 	}
 	if (old->colorspace == new->colorspace &&
 	    old->color_format == new->color_format &&
@@ -2382,6 +2498,42 @@ static int apple_connector_attach_notch(struct drm_connector *connector)
 	return 0;
 }
 
+/*
+ * "underscan", "underscan hborder" and "underscan vborder", as on other
+ * drivers, for a TV that crops the edges of the picture: the display
+ * processor scales the picture into the area inside black borders.
+ */
+static int apple_connector_attach_underscan(struct drm_connector *connector)
+{
+	struct apple_drm_private *apple = to_apple_drm(connector->dev);
+	struct drm_device *drm = connector->dev;
+
+	if (connector->connector_type != DRM_MODE_CONNECTOR_DisplayPort &&
+	    connector->connector_type != DRM_MODE_CONNECTOR_HDMIA)
+		return 0;
+	if (!apple->underscan_prop)
+		apple->underscan_prop =
+			drm_property_create_enum(drm, 0, "underscan",
+						 apple_underscan_names,
+						 ARRAY_SIZE(apple_underscan_names));
+	if (!apple->underscan_hborder_prop)
+		apple->underscan_hborder_prop =
+			drm_property_create_range(drm, 0, "underscan hborder", 0,
+						  DCP_UNDERSCAN_MAX_BORDER);
+	if (!apple->underscan_vborder_prop)
+		apple->underscan_vborder_prop =
+			drm_property_create_range(drm, 0, "underscan vborder", 0,
+						  DCP_UNDERSCAN_MAX_BORDER);
+	if (!apple->underscan_prop || !apple->underscan_hborder_prop ||
+	    !apple->underscan_vborder_prop)
+		return -ENOMEM;
+	drm_object_attach_property(&connector->base, apple->underscan_prop,
+				   APPLE_UNDERSCAN_OFF);
+	drm_object_attach_property(&connector->base, apple->underscan_hborder_prop, 0);
+	drm_object_attach_property(&connector->base, apple->underscan_vborder_prop, 0);
+	return 0;
+}
+
 static int apple_connector_attach_scaling_mode(struct drm_connector *connector)
 {
 	static const u32 mask = BIT(DRM_MODE_SCALE_NONE) |
@@ -2397,7 +2549,7 @@ static int apple_connector_attach_scaling_mode(struct drm_connector *connector)
 	WRITE_ONCE(to_apple_connector(connector)->scaling_mode, def);
 	if (connector->state)
 		connector->state->scaling_mode = def;
-	return 0;
+	return apple_connector_attach_underscan(connector);
 }
 
 static int apple_connector_create(struct drm_device *drm,
