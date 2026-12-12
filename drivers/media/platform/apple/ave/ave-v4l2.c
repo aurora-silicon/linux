@@ -554,9 +554,15 @@ static int ave_s_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_MPEG_VIDEO_GOP_SIZE:
 		ctx->gop_size = ctrl->val;
 		break;
-	case V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME:
+	case V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME: {
+		const struct ave_fw_layout *fw = ctx->ave->layout;
+		enum ave_codec codec = ave_ctx_codec(ctx);
+
+		if (!fw || !fw->process[codec - 1].force_key)
+			return -EOPNOTSUPP;
 		WRITE_ONCE(ctx->force_key_frame, true);
 		break;
+	}
 	case V4L2_CID_MPEG_VIDEO_B_FRAMES:
 		ctx->b_frames = ctrl->val;
 		break;
