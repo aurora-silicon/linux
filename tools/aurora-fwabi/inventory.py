@@ -121,6 +121,8 @@ def generated():
     for check in ('sleep-dt-check', 'sleep-adt-check'):
         for header, name, *_ in module(check).BINDINGS:
             syms.add((f'drivers/soc/apple/{header}', name))
+    for header, name in module('sleep-dt-check').check_m2_geometry(ROOT)[1]:
+        syms.add((f'drivers/soc/apple/{header}', name))
     for header, name, *_ in module('sleep-adt-check').ADT_WORDS:
         syms.add((f'drivers/soc/apple/{header}', name))
     for check in ('sleep-dt-check', 'sleep-adt-check'):
@@ -254,6 +256,9 @@ RULES = [
      r'^static const u32 (t\d+\w*_ps\w*_all)\[\]',
      'PLANNED', f'{OWNER}: bind in sleep-adt-check.py (add the SoC\'s boards to sleep-adt.json) or sleep-dt-check.py',
      'ipsw'),
+    ('Sleep: M2 memory controllers', 'linux', r'drivers/soc/apple/sleep-t(?:8112|6020)\.h$',
+     r'^#define (T8112_MCC_(?:PLANES_BASE|PLANE_STRIDE|NPLANES)|T602[01]_AMCC_PLANES|T6021_MCC(?:3|_STRIDE|_EXTRA))\b',
+     'COMPUTED', f'{OWNER}: check the controller and error-handler windows in sleep-dt-check.py', 'ipsw'),
     ('Sleep: named PMGR power-state words', 'linux', r'drivers/soc/apple/sleep-t\d+\w*\.h$',
      # not the values written to a word (sleep-dt-check.py VALUES)
      r'^#define (?!T8122_PS_AUTO_IDLE\b|T6030_PS_GPU_AFR_(?:ON|AUTO)\b)(T\d+_(?:PS[A-Z]?|AON)_[A-Z0-9_]+)[ \t]+0x[0-9a-fA-F]+[ \t]*$',

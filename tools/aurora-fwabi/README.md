@@ -359,6 +359,14 @@ instance, and that dtsi comes from the restore image's ADT.
 `sleep-dt-check.py` (suite `fwabi-sleep-dt`) checks that each bound list is
 the same set, with no duplicates.
 
+On the M2 family the same check compares eight sleep constants with the
+memory-controller and error-handler nodes in the peripheral device trees.
+On T8112 it checks the plane base, count and spacing. On T6020 and T6021
+it checks both controller counts, the fourth controller base, the spacing
+and the number of extra controllers on T6021. T6022 has two dies and no
+binding to this single-die profile. These checks cover register locations.
+The contents saved and restored during sleep depend on the running Mac.
+
 The profiles also name single power-state words (`#define T8112_PS_GFX
 0x430`). `sleep-dt-check.py` binds each plain hex define of a `NAMED` prefix
 to the power-controller labelled `ps_<name>` under that prefix's PMGR
