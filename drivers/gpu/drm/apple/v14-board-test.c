@@ -4,7 +4,7 @@
  * and which DCP firmware image a record admits. The J516C (T6031) record
  * admits only the T6030 image, whose IOMFB layouts were validated, and
  * refuses every other. Which DCPs stamp their swaps: the internal panel of a
- * T6030 board, the J516C record and the J504 ProMotion panel; the J514C and
+ * T6030 board, the J516C and J514C records, and the J504 ProMotion panel; the
  * 60 Hz Air T8122 panels and external processors keep zero timestamps, byte
  * for byte.
  */
@@ -186,7 +186,7 @@ static void v14_board_unchanged(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, known);
 }
 
-/* The T6030, J516C and J504 ProMotion internal panels stamp their swaps. */
+/* The T6030, J516C, J514C and J504 ProMotion internal panels stamp their swaps. */
 static void v14_board_swap_timestamps(struct kunit *test)
 {
 	const struct dcp_v14_board *j516c_b, *j514c_b, *t6030_b, *j613_b, *j504_b;
@@ -200,14 +200,14 @@ static void v14_board_swap_timestamps(struct kunit *test)
 	KUNIT_ASSERT_TRUE(test, j516c_b && j514c_b && t6030_b && j613_b && j504_b);
 
 	KUNIT_EXPECT_TRUE(test, j516c_b->swap_timestamps);
-	KUNIT_EXPECT_FALSE(test, j514c_b->swap_timestamps);
+	KUNIT_EXPECT_TRUE(test, j514c_b->swap_timestamps);
 	KUNIT_EXPECT_TRUE(test, t6030_b->swap_timestamps);
 	KUNIT_EXPECT_FALSE(test, j613_b->swap_timestamps);
 	KUNIT_EXPECT_TRUE(test, j504_b->swap_timestamps);
 
 	KUNIT_EXPECT_TRUE(test, dcp_v14_board_stamps_swaps(j516c_b, false));
-	/* The J514C, the external role, the 60 Hz Air panel, no record. */
-	KUNIT_EXPECT_FALSE(test, dcp_v14_board_stamps_swaps(j514c_b, false));
+	KUNIT_EXPECT_TRUE(test, dcp_v14_board_stamps_swaps(j514c_b, false));
+	/* The external role, the 60 Hz Air panel, no record. */
 	KUNIT_EXPECT_FALSE(test, dcp_v14_board_stamps_swaps(j516c_b, true));
 	KUNIT_EXPECT_TRUE(test, dcp_v14_board_stamps_swaps(t6030_b, false));
 	KUNIT_EXPECT_FALSE(test, dcp_v14_board_stamps_swaps(j613_b, false));

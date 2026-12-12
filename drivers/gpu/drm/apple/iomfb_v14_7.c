@@ -250,6 +250,8 @@ static const struct dcp_v14_board dcp_v14_board_j514c = {
 	.handoff = "apple,t6031-handoff",
 	.promotion = true,
 	.log_bringup = true,
+	/* Its 120 Hz panel runs the J516C image: unstamped, it presents at 60 fps. */
+	.swap_timestamps = true,
 };
 
 static const struct dcp_v14_board *const dcp_v14_boards[] = {
