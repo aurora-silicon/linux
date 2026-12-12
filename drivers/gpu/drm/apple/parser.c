@@ -436,25 +436,20 @@ struct color_mode {
 	s64 score;
 };
 
-static int fill_color_mode(struct dcp_color_mode *color,
-			   struct color_mode *cmode)
+static bool valid_color_mode(const struct color_mode *c)
 {
-	if (cmode->id < 0 || cmode->id > U32_MAX)
-		return -EINVAL;
+	return c->id >= 0 && c->id <= U32_MAX && c->score >= 0 &&
+	       c->colorimetry >= 0 && c->colorimetry < DCP_COLORIMETRY_COUNT &&
+	       c->depth >= 8 && c->depth <= 12 &&
+	       c->dynamic_range >= 0 && c->dynamic_range < DCP_COLOR_YCBCR_RANGE_COUNT &&
+	       c->eotf >= 0 && c->eotf < DCP_EOTF_COUNT &&
+	       c->pixel_encoding >= 0 && c->pixel_encoding < DCP_COLOR_FORMAT_COUNT;
+}
 
+static void fill_color_mode(struct dcp_color_mode *color, const struct color_mode *cmode)
+{
 	if (color->score >= cmode->score)
-		return 0;
-
-	if (cmode->colorimetry < 0 || cmode->colorimetry >= DCP_COLORIMETRY_COUNT)
-		return -EINVAL;
-	if (cmode->depth < 8 || cmode->depth > 12)
-		return -EINVAL;
-	if (cmode->dynamic_range < 0 || cmode->dynamic_range >= DCP_COLOR_YCBCR_RANGE_COUNT)
-		return -EINVAL;
-	if (cmode->eotf < 0 || cmode->eotf >= DCP_EOTF_COUNT)
-		return -EINVAL;
-	if (cmode->pixel_encoding < 0 || cmode->pixel_encoding >= DCP_COLOR_FORMAT_COUNT)
-		return -EINVAL;
+		return;
 
 	color->score = cmode->score;
 	color->id = cmode->id;
@@ -463,8 +458,6 @@ static int fill_color_mode(struct dcp_color_mode *color,
 	color->colorimetry = cmode->colorimetry;
 	color->range = cmode->dynamic_range;
 	color->depth = cmode->depth;
-
-	return 0;
 }
 
 /* External SDR scanout must not select a wide-gamut mode by score alone. */
@@ -648,13 +641,6 @@ static void record_color_entry(struct dcp_display_mode *out,
 	static_assert(DCP_COLOR_YCBCR_RANGE_COUNT <= 2);
 	static_assert(DCP_COLORIMETRY_COUNT <= 32);
 
-	if (cmode->colorimetry < 0 || cmode->colorimetry >= DCP_COLORIMETRY_COUNT ||
-	    cmode->depth < 8 || cmode->depth > 12 ||
-	    cmode->dynamic_range < 0 || cmode->dynamic_range >= DCP_COLOR_YCBCR_RANGE_COUNT ||
-	    cmode->eotf < 0 || cmode->eotf >= DCP_EOTF_COUNT ||
-	    cmode->pixel_encoding < 0 || cmode->pixel_encoding >= DCP_COLOR_FORMAT_COUNT)
-		return;
-
 	entry.id = cmode->id;
 	entry.eotf = cmode->eotf;
 	entry.format = cmode->pixel_encoding;
@@ -709,7 +695,8 @@ static void collect_pq_mode(struct dcp_color_mode *pq, unsigned int *best_rank,
 		return;
 	if (rank > *best_rank)
 		pq->score = -1;
-	if (!fill_color_mode(pq, cmode) && downstream_420 && pq->id == cmode->id)
+	fill_color_mode(pq, cmode);
+	if (downstream_420 && pq->id == cmode->id)
 		pq->format = DCP_COLOR_FORMAT_YCBCR420;
 	*best_rank = rank;
 }
@@ -837,19 +824,17 @@ static int parse_color_modes(struct dcp_parse_ctx *handle,
 				goto out_free;
 		}
 
-		/*
-		 * Skip virtual or partial entries.  Remember the best virtual
-		 * one: the desktop 26.x firmware bootstraps its generic pipe
-		 * through it.
-		 */
-		if (is_virtual && cmode.score >= 0 && cmode.id >= 0 &&
-		    !fill_color_mode(&bootstrap, &cmode) && bootstrap.score >= 0) {
+		/* Partial entries must not affect PQ ranking or the SDR wire budget. */
+		if (!valid_color_mode(&cmode))
+			continue;
+
+		/* Desktop 26.x bootstraps its generic pipe with the best virtual entry. */
+		if (is_virtual) {
+			fill_color_mode(&bootstrap, &cmode);
 			out->has_bootstrap = true;
 			out->bootstrap_color_id = bootstrap.id;
-		}
-		if (is_virtual || cmode.score < 0 || cmode.id < 0 ||
-		    cmode.id > U32_MAX)
 			continue;
+		}
 
 		/*
 		 * DP-to-HDMI bridges downsample 4K60 YCbCr 4:4:4/4:2:2 to
@@ -875,29 +860,22 @@ static int parse_color_modes(struct dcp_parse_ctx *handle,
 			out->sdr_usable = true;
 		} else if (!external_sdr && cmode.eotf == DCP_EOTF_SDR_GAMMA &&
 			   !timing_color_contains(&limits->dsc_required, cmode.id)) {
-			out->sdr_unsafe = true;
-			if (cmode.depth >= 8 && cmode.depth <= 12 &&
-			    cmode.pixel_encoding >= 0 &&
-			    cmode.pixel_encoding < DCP_COLOR_FORMAT_COUNT) {
-				enum dcp_color_format wire_fmt = downstream_420 ?
-					DCP_COLOR_FORMAT_YCBCR420 :
-					cmode.pixel_encoding;
-				u8 bpp = color_wire_bpp(wire_fmt, cmode.depth);
+			enum dcp_color_format wire_fmt = downstream_420 ?
+				DCP_COLOR_FORMAT_YCBCR420 : cmode.pixel_encoding;
+			u8 bpp = color_wire_bpp(wire_fmt, cmode.depth);
 
-				if (bpp > out->sdr_unsafe_max_bpp)
-					out->sdr_unsafe_max_bpp = bpp;
-			}
+			out->sdr_unsafe = true;
+			if (bpp > out->sdr_unsafe_max_bpp)
+				out->sdr_unsafe_max_bpp = bpp;
 		}
 
 		if (external_sdr) {
 			unsigned int rank;
 
-			if (cmode.id <= U32_MAX &&
-			    timing_color_contains(&limits->dsc_required, cmode.id))
+			if (timing_color_contains(&limits->dsc_required, cmode.id))
 				continue;
 			rank = external_sdr_rank(&cmode);
-			if (cmode.id <= U32_MAX &&
-			    timing_color_contains(&limits->unsafe, cmode.id)) {
+			if (timing_color_contains(&limits->unsafe, cmode.id)) {
 				/*
 				 * Collect only a timing-local bounded RGB8 candidate.
 				 * Admission still requires current EDID and link proof.
@@ -927,9 +905,9 @@ static int parse_color_modes(struct dcp_parse_ctx *handle,
 				struct dcp_color_mode color = { .score = -1 };
 				unsigned int rank = sdr_default_rgb_rank(&cmode);
 
-				if (!fill_color_mode(&color, &cmode) && color.score >= 0 &&
-				    (rank > best_rgb_rank ||
-				     (rank == best_rgb_rank && color.score > out->sdr_rgb.score))) {
+				fill_color_mode(&color, &cmode);
+				if (rank > best_rgb_rank ||
+				    (rank == best_rgb_rank && color.score > out->sdr_rgb.score)) {
 					out->sdr_rgb = color;
 					best_rgb_rank = rank;
 				}
@@ -987,7 +965,8 @@ static int parse_color_modes(struct dcp_parse_ctx *handle,
 				continue;
 			if (rank > best_unsafe_pq_rank)
 				out->pq.score = -1;
-			if (!fill_color_mode(&out->pq, &c) && ds420 && out->pq.id == e->id)
+			fill_color_mode(&out->pq, &c);
+			if (ds420 && out->pq.id == e->id)
 				out->pq.format = DCP_COLOR_FORMAT_YCBCR420;
 			best_unsafe_pq_rank = rank;
 		}
