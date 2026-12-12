@@ -3083,6 +3083,11 @@ pub(crate) struct Board {
     /// HAL200 clients), requiring the kernel to fold the render pass's tilebuffer demand into the
     /// default M5 render plan.
     default_render_resources: bool,
+    /// Whether the GPU silicon is G17P (A18 Pro, HAL200) rather than M5 (HAL300): G17P uses
+    /// 9-bit `0x1c069`/`0x1c071` macro-tile block fields, G17P `0x16068` tile-state bit positions,
+    /// `0x10051` tile-buffer block counts, and the original `0x100b1`/`0x100d9`/`0x100b8`
+    /// fragment register addresses without M5's `0x1ca50..0x1ca78` or `0x153b1`/`0x153b9` writes.
+    g17p_regs: bool,
 }
 
 /// M5 Pro: two clusters of ten cores.
@@ -3124,6 +3129,7 @@ pub(crate) const J714: Board = Board {
     loader_required: false,
     compact_window: (0x10_0000_0000, 0x11_0000_0000),
     default_render_resources: false,
+    g17p_regs: false,
 };
 
 /// M5 Max: four clusters of ten cores.
@@ -3167,6 +3173,7 @@ pub(crate) const J716C: Board = Board {
     loader_required: false,
     compact_window: (0x10_0000_0000, 0x11_0000_0000),
     default_render_resources: false,
+    g17p_regs: false,
 };
 
 /// J775D's performance controllers run from P3.
@@ -3217,6 +3224,7 @@ pub(crate) const J775D: Board = Board {
     loader_required: false,
     compact_window: (0x10_0000_0000, 0x11_0000_0000),
     default_render_resources: false,
+    g17p_regs: false,
 };
 
 /// M5 (T8142, MacBook Air J813): one cluster of ten core slots, eight enabled. Values from the
@@ -3265,6 +3273,7 @@ pub(crate) const J813: Board = Board {
     loader_required: false,
     compact_window: (0x10_0000_0000, 0x11_0000_0000),
     default_render_resources: false,
+    g17p_regs: false,
 };
 
 /// The J813 on its macOS 27.2 (26B123) firmware: the same board on the common 26B123 graph.
@@ -3435,6 +3444,7 @@ pub(crate) const J700_26B123: Board = Board {
     // render objects (AGX_G17P_VDM_ALIAS_RESERVED_START..END).
     compact_window: (0x10_0200_0000, 0x10_8000_0000),
     default_render_resources: true,
+    g17p_regs: true,
 };
 
 /// The rows of the J700's loader-filled GPU table (both perf-states tables in firmware order)
@@ -4278,6 +4288,11 @@ impl Board {
     /// the pass's tilebuffer demand into the default M5 render plan.
     pub(crate) const fn default_render_resources(&self) -> bool {
         self.default_render_resources
+    }
+
+    /// Whether render register programs target G17P (A18 Pro) silicon rather than M5 silicon.
+    pub(crate) const fn g17p_regs(&self) -> bool {
+        self.g17p_regs
     }
 
     /// Whether a kick's waits on other queues' and the other engine's kicks stay in firmware
@@ -5541,6 +5556,7 @@ mod j700_26b123_tests {
             assert_eq!(board.compact_window(), BlockGeometry::M5_COMPACT);
             assert_eq!(board.compact_window_bytes(), 1u64 << 32);
             assert!(!board.default_render_resources());
+            assert!(!board.g17p_regs());
         }
 
         // J700 (G17P HAL200) uses +32 MiB..+2 GiB (AGX_G17P_VDM_ALIAS_RESERVED_START..END),
@@ -5550,6 +5566,7 @@ mod j700_26b123_tests {
         assert_eq!(j700, 0x10_0200_0000..0x10_8000_0000);
         assert_eq!(J700_26B123.compact_window_bytes(), 0x7e00_0000);
         assert!(J700_26B123.default_render_resources());
+        assert!(J700_26B123.g17p_regs());
         let mesa_ranges = [
             0x10_0000_0000u64..0x10_0008_0000u64,
             0x10_0080_0000u64..0x10_0200_0000u64,
