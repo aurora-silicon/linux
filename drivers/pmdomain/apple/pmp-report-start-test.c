@@ -981,13 +981,17 @@ static void pmp_fast_die_t6031_test(struct kunit *test)
 {
 	const struct apple_pmp_report_offsets *offs = NULL;
 	const struct of_device_id *id;
+	struct apple_pmp_report rep = {};
+	char buf[128] = {};
+	struct seq_file s = { .buf = buf, .size = sizeof(buf), .private = &rep };
+	u64 *regs;
 
 	for (id = apple_pmp_report_of_match; id->compatible[0]; id++)
 		if (!strcmp(id->compatible, "apple,t6031-pmp-v2-report"))
 			offs = id->data;
 	KUNIT_ASSERT_NOT_NULL(test, offs);
 
-	KUNIT_EXPECT_EQ(test, offs->status, 0x1 * 16);
+	KUNIT_ASSERT_EQ(test, offs->status, 0x1 * 16);
 	KUNIT_EXPECT_EQ(test, offs->tgt_read, 0x200 * 16);
 	KUNIT_EXPECT_EQ(test, offs->tgt_write, offs->update + 0x200 * 8);
 	KUNIT_EXPECT_EQ(test, offs->actual, 0x208 * 16);
@@ -997,6 +1001,119 @@ static void pmp_fast_die_t6031_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, offs->dvfs_first + offs->dvfs_count - 1, 0x23f);
 	KUNIT_EXPECT_TRUE(test, offs->starts_pmp);
 	KUNIT_EXPECT_TRUE(test, offs->devices_ordered);
+
+	/* J516C ptd-range: FAST-DIE-CE starts at entry 0x270. */
+	KUNIT_ASSERT_EQ(test, offs->fast_die, 0x270 * 16);
+	KUNIT_ASSERT_EQ(test, offs->fast_die_lanes, 3);
+	KUNIT_EXPECT_FALSE(test, offs->fast_die_wide);
+	regs = kunit_kzalloc(test, offs->fast_die + sizeof(*regs), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	regs[offs->status / sizeof(*regs)] = PMP_REPORT_READY;
+	regs[offs->fast_die / sizeof(*regs)] = PFD_OTHER | 0xa4ff8000;
+	rep.offsets = offs;
+	rep.base = (__force void __iomem *)regs;
+	KUNIT_ASSERT_EQ(test, apple_pmp_report_status_show(&s, NULL), 0);
+	KUNIT_EXPECT_STREQ(test, buf, "running: 1\nlane0: 0\nlane1: 128\nlane2: 255\n");
+
+	/* A subsequent read starts with the firmware already crashed. */
+	WRITE_ONCE(rep.crashed, true);
+	KUNIT_EXPECT_FALSE(test, apple_pmp_report_effort_valid(&rep));
+	s.count = 0;
+	memset(buf, 0, sizeof(buf));
+	KUNIT_ASSERT_EQ(test, apple_pmp_report_status_show(&s, NULL), 0);
+	KUNIT_EXPECT_STREQ(test, buf, "running: 0\n");
+}
+
+struct pfd_fault {
+	const char *name;
+	enum apple_pmp_effort_step step;
+	bool crash;
+	bool sram_lost;
+};
+
+static const struct pfd_fault pfd_faults[] = {
+	{ "healthy" },
+	{ "crash_before_read", PMP_EFFORT_BEFORE_READ, .crash = true },
+	{ "sram_lost_before_read", PMP_EFFORT_BEFORE_READ, .sram_lost = true },
+	{ "both_before_read", PMP_EFFORT_BEFORE_READ, .crash = true, .sram_lost = true },
+	{ "crash_after_read", PMP_EFFORT_AFTER_READ, .crash = true },
+	{ "sram_lost_after_read", PMP_EFFORT_AFTER_READ, .sram_lost = true },
+	{ "both_after_read", PMP_EFFORT_AFTER_READ, .crash = true, .sram_lost = true },
+};
+
+KUNIT_ARRAY_PARAM_DESC(pfd_fault, pfd_faults, name);
+
+struct pfd_sample {
+	struct apple_pmp_report *rep;
+	unsigned int reads;
+	bool sram_lost;
+};
+
+/* Invalidate only this test's report, leaving the READY word latched. */
+static void pfd_step(enum apple_pmp_effort_step step)
+{
+	struct kunit *test = kunit_get_current_test();
+	const struct pfd_fault *fault = test->param_value;
+	struct pfd_sample *sample = test->priv;
+
+	if (step == PMP_EFFORT_AFTER_READ)
+		sample->reads++;
+	if (step != fault->step)
+		return;
+	if (fault->crash)
+		WRITE_ONCE(sample->rep->crashed, true);
+	sample->sram_lost = fault->sram_lost;
+}
+
+static bool pfd_sram_ok(void)
+{
+	struct pfd_sample *sample = kunit_get_current_test()->priv;
+
+	return !sample->sram_lost;
+}
+
+static void pfd_check_status(struct kunit *test, struct pst *t, bool start)
+{
+	const struct pfd_fault *fault = test->param_value;
+	bool healthy = !fault->crash && !fault->sram_lost;
+	bool wide = t->rep.offsets->fast_die_wide;
+	struct pfd_sample sample = { .rep = &t->rep };
+	char buf[128] = {}, expected[128];
+	struct seq_file s = { .buf = buf, .size = sizeof(buf), .private = &t->rep };
+
+	test->priv = &sample;
+	t->rep.start = start ? &t->st : NULL;
+	t->rep.crashed = false;
+	snprintf(expected, sizeof(expected), "running: 1\n%s%s",
+		 start ? "start: idle\nstart_result: 0\nenabled: 0\n" : "",
+		 healthy ? "lane0: 90\nlane1: 15\nlane2: 195\n" : "");
+
+	KUNIT_ASSERT_EQ(test, apple_pmp_report_status_show(&s, NULL), 0);
+	test->priv = NULL;
+	KUNIT_EXPECT_EQ_MSG(test, sample.reads, healthy || fault->step == PMP_EFFORT_AFTER_READ,
+			    "wide=%d start=%d", wide, start);
+	KUNIT_EXPECT_STREQ_MSG(test, buf, expected, "wide=%d start=%d", wide, start);
+}
+
+static void pmp_fast_die_status_test(struct kunit *test)
+{
+	struct apple_pmp_report_offsets offs = pst_offsets;
+	struct pst *t = pst_new(test);
+	int wide;
+
+	offs.fast_die = PFD_EFFORT;
+	offs.fast_die_lanes = 3;
+	t->rep.offsets = &offs;
+	pst_write(t, offs.status, PMP_REPORT_READY);
+	pst_write(t, offs.fast_die, PFD_OTHER | PFD_LANES);
+	kunit_activate_static_stub(test, apple_pmp_effort_step, pfd_step);
+	kunit_activate_static_stub(test, apple_pmp_effort_sram_ok, pfd_sram_ok);
+
+	for (wide = 0; wide < 2; wide++) {
+		offs.fast_die_wide = wide;
+		pfd_check_status(test, t, false);
+		pfd_check_status(test, t, true);
+	}
 }
 
 static struct kunit_case pmp_fast_die_cases[] = {
@@ -1005,6 +1122,7 @@ static struct kunit_case pmp_fast_die_cases[] = {
 	KUNIT_CASE(pmp_fast_die_lookup_test),
 	KUNIT_CASE(pmp_fast_die_t6030_test),
 	KUNIT_CASE(pmp_fast_die_t6031_test),
+	KUNIT_CASE_PARAM(pmp_fast_die_status_test, pfd_fault_gen_params),
 	KUNIT_CASE(pmp_fast_die_t8132_test),
 	KUNIT_CASE(pmp_fast_die_t8142_test),
 	KUNIT_CASE(pmp_fast_die_t8152_test),
