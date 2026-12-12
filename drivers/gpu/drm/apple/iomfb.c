@@ -4799,9 +4799,12 @@ static bool dcp_publish_mode(struct apple_dcp *dcp, struct drm_connector *connec
 	spin_lock_irqsave(&dcp->metadata.lock, flags);
 	eligible = dcp->connector && &dcp->connector->base == connector &&
 		dcp_exception_mode_current_locked(dcp, source);
-	if (eligible)
+	if (eligible) {
 		/* drm_mode_probed_add only links a list under mode_config.mutex. */
 		drm_mode_probed_add(connector, copy);
+		/* A retry waiting for hpd_mutex must not queue another hotplug. */
+		dcp->rate_proof.retry_needed = false;
+	}
 	spin_unlock_irqrestore(&dcp->metadata.lock, flags);
 	if (!eligible)
 		drm_mode_destroy(connector->dev, copy);
