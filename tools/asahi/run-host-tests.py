@@ -176,6 +176,7 @@ ASAHI_TESTS = {
                                    'reverse-ina-channels',
                                    'ignore-ina-reset',
                                    'ignore-host-write',
+                                   'ignore-host-mode',
                                    'drop-pmu-power-cap',
                                    'drop-pmu-power-plm-gate',
                                    'drop-580-msgq-seq',

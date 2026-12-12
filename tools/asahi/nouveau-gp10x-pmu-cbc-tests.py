@@ -44,6 +44,10 @@ def build_source(mutation: str | None) -> str:
         "struct nv_pmu_init_msg {",
     )
     pmu_rpc_fn = extract_block(
+        iccsense_txt,
+        "bool\nnvkm_iccsense_ina3221_valid(",
+        "static int\nnvkm_iccsense_sensor_config(",
+    ) + extract_block(
         pmu_c_txt,
         "static int\ngp102_pmu_rpc_q(",
         "static void\ngp102_pmu_dtor(",
@@ -132,6 +136,10 @@ def build_source(mutation: str | None) -> str:
         new = ""
         assert old in pmu_rpc_fn, "mutation target missing"
         pmu_rpc_fn = pmu_rpc_fn.replace(old, new, 1)
+    elif mutation == "ignore-host-mode":
+        old = "sensor->type == NVBIOS_EXTDEV_INA3221 &&"
+        assert old in iccsense_pmu_fns, "mutation target missing"
+        iccsense_pmu_fns = iccsense_pmu_fns.replace(old, "false &&", 1)
     elif mutation == "ignore-host-write":
         old = "if (nvkm_iccsense_sensor_config(iccsense, sensor))"
         assert old in iccsense_pmu_fns, "mutation target missing"
@@ -353,6 +361,7 @@ struct nvkm_iccsense;
 struct nvkm_iccsense_sensor {
 	struct list_head head;
 	int i2c, addr, config;
+	u8 type, rail_mask;
 };
 struct nvkm_iccsense_rail {
 	struct list_head head;
@@ -674,9 +683,11 @@ enum nvkm_suspend_state { NVKM_SUSPEND_STATE_NONE = 0 };
 #define nvkm_iccsense(p) container_of((p), struct nvkm_iccsense, subdev)
 #define nvkm_trace(sd, ...) ((void)(sd))
 static int failed, reads, writes;
+static int expected_config = 7;
 static int nv_wr16i2cr(int bus, int addr, int reg, int config)
 {
-	assert(bus == 1 && reg == 0 && config == 7);
+	assert(bus == 1 && reg == 0 && (addr == 1 || addr == 2));
+	assert(config == (addr == 1 ? expected_config : 7));
 	writes++;
 	return addr == failed ? -EIO : 0;
 }
@@ -732,6 +743,22 @@ static void test_host_iccsense_resume(void)
 		assert(icc.data_valid && writes == 4);
 		assert(nvkm_iccsense_read_all(&icc) == 100000000 && reads == 2);
 	}
+
+	/* Successful writes can still leave a wired channel stale. */
+	a.type = NVBIOS_EXTDEV_INA3221;
+	a.rail_mask = BIT(0) | BIT(2);
+	const u16 invalid[] = { 0x5000, 0x5003, 0x5005, 0x5006, 0x4007, 0x1007, 0xd007 };
+
+	for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+		expected_config = a.config = invalid[i];
+		reads = writes = 0;
+		assert(!nvkm_iccsense_init(&icc.subdev));
+		assert(!icc.data_valid && writes == 2);
+		assert(nvkm_iccsense_read_all(&icc) == -ENODATA && !reads);
+	}
+	expected_config = a.config = 0x5007;
+	assert(!nvkm_iccsense_init(&icc.subdev));
+	assert(icc.data_valid && nvkm_iccsense_read_all(&icc) == 100000000);
 
 	/* A successful write cannot supply a missing monitor. */
 	icc.host_rails_valid = false;
@@ -1144,6 +1171,7 @@ def main() -> int:
         "reverse-ina-channels",
         "ignore-ina-reset",
         "ignore-host-write",
+        "ignore-host-mode",
         "drop-pmu-power-cap",
         "drop-pmu-power-plm-gate",
         "drop-580-msgq-seq",

@@ -116,14 +116,40 @@ nvkm_iccsense_ina3221_read(struct nvkm_iccsense *iccsense,
 				       40 * 8);
 }
 
+/* Neither reader triggers conversions between samples. */
+bool
+nvkm_iccsense_ina3221_valid(u16 cfg, u8 rail_mask)
+{
+	u16 required = 0x7; /* Continuous shunt and bus conversions */
+	int r;
+
+	/* CH1 through CH3 occupy bits 14 down to 12, below reset. */
+	for (r = 0; r < 3; r++) {
+		if (rail_mask & BIT(r))
+			required |= BIT(14 - r);
+	}
+	if ((cfg & BIT(15)) || (cfg & required) != required)
+		return false;
+
+	return rail_mask != 0;
+}
+
 static int
 nvkm_iccsense_sensor_config(struct nvkm_iccsense *iccsense,
 			    struct nvkm_iccsense_sensor *sensor)
 {
 	struct nvkm_subdev *subdev = &iccsense->subdev;
+	int ret;
 
 	nvkm_trace(subdev, "write config of extdev %i: 0x%04x\n", sensor->id, sensor->config);
-	return nv_wr16i2cr(sensor->i2c, sensor->addr, 0x00, sensor->config);
+	ret = nv_wr16i2cr(sensor->i2c, sensor->addr, 0x00, sensor->config);
+	if (ret)
+		return ret;
+	if (sensor->type == NVBIOS_EXTDEV_INA3221 &&
+	    !nvkm_iccsense_ina3221_valid(sensor->config, sensor->rail_mask))
+		return -ENODATA;
+
+	return 0;
 }
 
 static int
@@ -304,6 +330,7 @@ nvkm_iccsense_create_sensor(struct nvkm_iccsense *iccsense, u8 id)
 	sensor->type = extdev.type;
 	sensor->i2c = &i2c_bus->i2c;
 	sensor->addr = addr;
+	sensor->rail_mask = 0;
 	sensor->config = 0x0;
 	return sensor;
 }
@@ -398,6 +425,7 @@ nvkm_iccsense_oneinit(struct nvkm_subdev *subdev)
 				read = nvkm_iccsense_ina219_read;
 				break;
 			case NVBIOS_EXTDEV_INA3221:
+				sensor->rail_mask |= BIT(r);
 				read = nvkm_iccsense_ina3221_read;
 				break;
 			default:
