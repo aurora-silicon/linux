@@ -63,6 +63,19 @@ def mutate(code, name):
     elif name == "relax-on-dropout":
         old = "clk->pwr_cap_khz = min(clk->pwr_cap_khz, sustained);"
         new = "clk->pwr_cap_khz = sustained;"
+    elif name == "zero-as-headroom":
+        old = "if (!uw) {"
+        new = "if (false) {"
+        code = code.replace("if (uw > 0) {", "if (uw >= 0) {", 1)
+    elif name == "zero-loses-clamp":
+        old = "min(sustained, clk->pwr_cap_khz)"
+        new = "sustained"
+    elif name == "zero-strands-cap":
+        old = " || clk->pwr_cap_khz == sustained"
+        new = ""
+    elif name == "zero-disables-sensor":
+        old = "if (!uw) {"
+        new = old + "\n\t\t\tclk->pwr_sensor_ok = false;"
     elif name == "drop-floor":
         old = "\t\t\t\t     : floor_khz;"
         new = "\t\t\t\t     : 0;"
@@ -224,6 +237,64 @@ static void test_power_dropout(void)
 	c.cur_khz = HWMAX;
 	gp100_clk_update_power_cap_locked(&c, true);
 	assert(!c.pwr_sensor_ok && c.pwr_cap_khz == BOOST);
+}
+
+static void test_zero_power(void)
+{
+	struct nvkm_iccsense icc = {
+		.data_valid = true, .rails = true,
+		.power_w_max = 250000, .power_w_crit = 300000,
+		.reading = 300000000,
+	};
+	struct nvkm_device dev = { .iccsense = &icc };
+	struct gp100_clk c = mk();
+
+	c.base.subdev.device = &dev;
+	c.pwr_sensor_ok = true;
+	c.cur_khz = HWMAX;
+	gp100_clk_update_power_cap_locked(&c, true);
+	assert(c.pwr_cap_khz == BASE);
+
+	/* Zero before and after the drop must not release the critical cap. */
+	icc.reading = 0;
+	gp100_clk_update_power_cap_locked(&c, true);
+	assert(c.pwr_cap_khz == BASE && c.pwr_sensor_ok);
+	c.cur_khz = BASE;
+	gp100_clk_update_power_cap_locked(&c, true);
+	assert(c.pwr_cap_khz == BASE && c.pwr_sensor_ok);
+
+	/* Only a positive sample in the recovery band can relax the cap. */
+	icc.reading = 225000001;
+	gp100_clk_update_power_cap_locked(&c, true);
+	assert(c.pwr_cap_khz == BASE);
+	icc.reading--;
+	gp100_clk_update_power_cap_locked(&c, true);
+	assert(c.pwr_cap_khz == BASE + GP100_PWR_STEP_KHZ);
+
+	/* With no earlier clamp, bound a zero total by the VBIOS rating. */
+	c.pwr_cap_khz = c.cur_khz = HWMAX;
+	icc.reading = 0;
+	gp100_clk_update_power_cap_locked(&c, false);
+	assert(c.pwr_cap_khz == BOOST && c.pwr_sensor_ok);
+
+	/* Lose the sensor after reaching the rated clock. Only the normal
+	 * idle recharge should restore the sensorless burst budget.
+	 */
+	c.cur_khz = BOOST;
+	icc.reading = -1;
+	gp100_clk_update_power_cap_locked(&c, true);
+	assert(!c.pwr_sensor_ok && c.pwr_cap_khz == BOOST);
+	assert(c.boost_accum_ms == GP100_PWR_SENSORLESS_BOOST_MS);
+	c.cur_khz = SPPLL0;
+	fake_step_ms = GP100_PWR_MAX_TICK_MS;
+	for (u32 ms = GP100_PWR_MAX_TICK_MS; ms < GP100_PWR_SENSORLESS_BOOST_MS;
+	     ms += GP100_PWR_MAX_TICK_MS) {
+		gp100_clk_update_power_cap_locked(&c, false);
+		assert(c.pwr_cap_khz == BOOST);
+	}
+	gp100_clk_update_power_cap_locked(&c, false);
+	assert(!c.boost_accum_ms && c.pwr_cap_khz == HWMAX && !c.pwr_sensor_ok);
+	fake_step_ms = 1000;
 }
 
 static void test_therm_rate_limit(void)
@@ -442,6 +513,7 @@ int main(void)
 	t.degraded = true;
 	assert(gp100_clk_therm_fault(&t, 50, 83));
 	test_power_dropout();
+	test_zero_power();
 	test_therm_steps();
 	test_therm_rate_limit();
 	test_pin_replan();
@@ -463,6 +535,8 @@ def main():
                                                "step-from-cap",
                                                "drop-rate-limit",
                                                "critical-at-boost",
+                                               "zero-as-headroom", "zero-loses-clamp",
+                                               "zero-disables-sensor", "zero-strands-cap",
                                                "relax-on-dropout",
                                                "replan-every-poll",
                                                "no-failure-retry",
