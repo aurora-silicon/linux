@@ -82,6 +82,10 @@ ASAHI_TESTS = {
     'g18-compute-resources-feature-tests.py': [([], PASS)] + mutations(
         '--mutation', ['drop-g18', 'always-on', 'report-g17', 'colliding-bit',
                        'drop-parse-flag'], []),
+    'g18-compute-timeout-tests.py': [([], PASS)] + mutations(
+        '--mutation', ['drop-feature', 'always-on', 'drop-floor',
+                       'drop-ceiling', 'drop-admit-gate', 'drop-busy-gate',
+                       'drop-wait-timeout'], []),
     'g18-post-recovery-compute-tests.py': [([], PASS)] + mutations(
         '--mutation', ['drop-bound-context', 'drop-successful-retirement',
                        'drop-previous-pool-clear', 'clear-unverified-pool',
@@ -652,6 +656,19 @@ ASAHI_TESTS = {
     'g18-per-command-input-syncs-tests.py': [([], PASS)] +
         mutations('--mutation', ('drop-feature', 'drop-foreign-wait',
                                  'drop-input-error-check', 'wrong-bit'), []),
+    'g18-cumulative-signals-tests.py': [([], PASS)] +
+        mutations('--mutation', ('drop-feature', 'drop-file-admit', 'drop-prepare',
+                                 'drop-commit', 'drop-fail', 'drop-scope-walk',
+                                 'drop-empty-scope-recheck'), []),
+    'g18-exact-prior-barriers-tests.py': [([], PASS)] +
+        mutations('--mutation', ('drop-feature', 'drop-prior-check',
+                                 'advance-before-push', 'allow-same-batch-prior',
+                                 'wrong-bit'), []),
+    'g18-ordered-fragment-barriers-tests.py': [([], PASS)] +
+        mutations('--mutation', ('drop-fragment-barriers', 'drop-ordered-fragment-barriers',
+                                 'drop-ordered-partial-renders', 'drop-command-flag',
+                                 'drop-application-flag', 'wrong-flag-bit',
+                                 'wrong-feature-bit'), []),
     'g16-t6030-mesh-workgroups-tests.py': [([], PASS)] +
         mutations('--mutation', ('zero-t6030', 'drop-forward'), []),
     'g16-t8122-mesh-workgroups-tests.py': [([], PASS)] +
