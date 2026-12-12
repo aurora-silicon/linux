@@ -2453,5 +2453,6 @@
  * enables with its chain.
  */
 #include "t604x-usb4-typec.dtsi"
+#include "t6041-j575c-usb4.dtsi"
 #include "t6040-usb4-routers.dtsi"
 #include "t6041-j575c-usb4-port3.dtsi"
