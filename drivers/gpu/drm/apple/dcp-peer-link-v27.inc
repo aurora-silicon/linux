@@ -40,8 +40,15 @@ static int dcp_peer_disconnect_locked(struct apple_dcp *dcp)
 
 	lockdep_assert_held(&dcp->peer_link_lock);
 	ret = dcp_peer_retire_wait(dcp, false);
-	if (ret)
+	if (ret) {
+		/* A fixed HDMI reconnect can reuse the same session. If the
+		 * worker finishes the paired stop, the port still needs its
+		 * own ReleaseDisplay before the next RequestDisplay.
+		 */
+		if (READ_ONCE(port->connected))
+			port->release_owed = true;
 		return ret;
+	}
 	if (dcp->peer_release_late) {
 		enum afk_ticket_state state = READ_ONCE(dcp->peer_release.state);
 
