@@ -175,6 +175,8 @@ ASAHI_TESTS = {
                                    'drop-pmu-power-cap',
                                    'drop-pmu-power-plm-gate',
                                    'drop-580-msgq-seq',
+                                   'drop-msgq-size',
+                                   'drop-msgq-head',
                                    'drop-detach-notification',
                                    'drop-detach-status',
                                    'default-nvpmuls-true'), out()),

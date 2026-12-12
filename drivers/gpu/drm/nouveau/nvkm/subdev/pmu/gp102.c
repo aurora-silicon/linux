@@ -627,24 +627,24 @@ gp102_pmu_detach_rtos(struct gp102_pmu *gp102)
 		.hdr.function = 0x01,
 		.b_halt = 0,
 	};
-	u32 plm_pre = nvkm_falcon_rd32(falcon, 0x3c4);
-	u32 plm_post;
+	u32 plm;
 	int ret;
 
 	ret = gp102_pmu_rpc_q(pmu, 0, NV_PMU_UNIT_INIT_DGPU,
 			      &drpc, sizeof(drpc));
-	if (ret || drpc.hdr.flcn_status) {
-		nvkm_error(subdev, "PMU DETACH incomplete: ret=%d status=%u\n",
-			   ret, drpc.hdr.flcn_status);
+	if (ret || drpc.hdr.flcn_status || !drpc.hdr.exec_time_pmu_ns) {
+		nvkm_error(subdev, "PMU DETACH incomplete: ret=%d status=%u ns=%u\n",
+			   ret, drpc.hdr.flcn_status, drpc.hdr.exec_time_pmu_ns);
 		return;
 	}
-	plm_post = nvkm_falcon_rd32(falcon, 0x3c4);
+	plm = nvkm_falcon_rd32(falcon, 0x3c4);
+	if (plm == ~0U)
+		return;
 	nvkm_debug(subdev,
-		   "PMU DETACH HPQ ret=%d st=0x%02x ns=%u plm=0x%08x->0x%08x\n",
-		   ret, drpc.hdr.flcn_status, drpc.hdr.exec_time_pmu_ns,
-		   plm_pre, plm_post);
+		   "PMU DETACH HPQ ret=%d st=0x%02x ns=%u plm=0x%08x\n",
+		   ret, drpc.hdr.flcn_status, drpc.hdr.exec_time_pmu_ns, plm);
 
-	if ((plm_post & 0x00000010U) != 0U) {
+	if (plm & BIT(4)) {
 		nvkm_falcon_wr32(falcon, 0x0a4, 0x00000001);
 		nvkm_falcon_wr32(falcon, 0x058, 0x00000001);
 		nvkm_falcon_wr32(falcon, 0x004, 0x00000008);
@@ -803,10 +803,22 @@ gp102_pmu_rpc_q(struct nvkm_pmu *pmu, u8 q_idx, u8 unit_id, void *rpc,
 		elapsed = nvkm_msec(device, 1000,
 			mhead = nvkm_falcon_rd32(falcon, 0x4c8);
 			mtail = nvkm_falcon_rd32(falcon, 0x4cc);
+			/* Two all-ones reads look like an empty queue. Do not
+			 * touch the BAR again, even to dump a timed-out command.
+			 */
+			if (mhead >= NV_PMU_FBQ_MSG_NUM_ELEMENTS ||
+			    mtail >= NV_PMU_FBQ_MSG_NUM_ELEMENTS) {
+				ret = mhead == ~0U || mtail == ~0U ? -ENODEV : -EIO;
+				goto out;
+			}
 			if (mhead != mtail ||
 			    (nvkm_falcon_rd32(falcon, 0x100) & 0x00000010))
 				break;
 		);
+		if (nvkm_rd32(device, 0x000000) == ~0U) {
+			ret = -ENODEV;
+			goto out;
+		}
 		if (elapsed < 0 || mhead == mtail) {
 			nvkm_warn(subdev,
 				  "PMU RPC unit=0x%02x seq=%u timeout (cmdq=%u tail=%u msgq=%u/%u cpuctl=0x%08x exci=0x%08x mbox0=0x%08x mbox1=0x%08x bar0err=0x%08x fecs=%08x/%08x/%08x gpccs=%08x/%08x)\n",
@@ -849,11 +861,6 @@ gp102_pmu_rpc_q(struct nvkm_pmu *pmu, u8 q_idx, u8 unit_id, void *rpc,
 			goto out;
 		}
 
-		if (mtail >= NV_PMU_FBQ_MSG_NUM_ELEMENTS) {
-			ret = -EIO;
-			goto out;
-		}
-
 		melem_off = gp102->ss_msgq_off +
 			    mtail * NV_PMU_FBQ_MSG_ELEMENT_SIZE;
 		nvkm_kmap(gp102->ss_mem);
@@ -877,21 +884,29 @@ gp102_pmu_rpc_q(struct nvkm_pmu *pmu, u8 q_idx, u8 unit_id, void *rpc,
 			ret = -ETIMEDOUT;
 			goto out;
 		}
-		if (detach && rmsg.hdr.unit_id == NV_PMU_UNIT_INIT_DGPU &&
-		    rmsg.hdr.size == 0x14 && (mraw[1] & 0xffff00) == 0x010f00) {
-			notified = true;
-			if (replied)
-				break;
-			continue;
-		}
-
 		/* Skip async events while waiting for our synchronous reply. */
 		if (rmsg.hdr.ctrl_flags & BIT(2))
 			continue;
 
-		rseq = (rmsg.hdr.unit_id == NV_PMU_UNIT_INIT_DGPU &&
-			(mraw[1] & 0x00ffffffU) == 0x00040f00U) ?
-		       (u8)(mraw[5] & 0xffU) : rmsg.hdr.seq_id;
+		/* 580 CMDMGMT messages have a zero outer sequence. At wrap
+		 * it must not count as a reply, nor may a short message
+		 * supply a stale sequence from the previous slot contents.
+		 */
+		if (rmsg.hdr.unit_id == NV_PMU_UNIT_INIT_DGPU) {
+			if (rmsg.hdr.ctrl_flags || rmsg.hdr.seq_id)
+				continue;
+			if (detach && rmsg.hdr.size == 0x14 && mraw[1] == 0x010f00) {
+				notified = true;
+				if (replied)
+					break;
+				continue;
+			}
+			if (rmsg.hdr.size != 0x18 || mraw[1] != 0x040f00)
+				continue;
+			rseq = mraw[5] & 0xff;
+		} else {
+			rseq = rmsg.hdr.seq_id;
+		}
 		if (rseq != seq) {
 			nvkm_debug(subdev,
 				   "PMU RPC skipping seq=%u (want %u) unit=0x%02x\n",
@@ -907,12 +922,14 @@ gp102_pmu_rpc_q(struct nvkm_pmu *pmu, u8 q_idx, u8 unit_id, void *rpc,
 			goto out;
 		}
 
-		if (rmsg.hdr.unit_id != unit_id &&
-		    !(rmsg.hdr.unit_id == NV_PMU_UNIT_INIT_DGPU &&
-		      (mraw[1] & 0xffffff) == 0x040f00))
+		if (rmsg.hdr.unit_id != unit_id && rmsg.hdr.unit_id != NV_PMU_UNIT_INIT_DGPU)
 			continue;
 
 		/* Copy PMU's updated RPC struct back from the CMDQ slot. */
+		if (nvkm_rd32(device, 0x000000) == ~0U) {
+			ret = -ENODEV;
+			goto out;
+		}
 		nvkm_kmap(gp102->ss_mem);
 		nvkm_robj(gp102->ss_mem, elem_off + hdr_bytes, rpc, rpc_size);
 		nvkm_robj(gp102->ss_mem, elem_off, mraw, sizeof(mraw));
