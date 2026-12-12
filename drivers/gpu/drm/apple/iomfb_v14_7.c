@@ -298,6 +298,8 @@ struct apple_dcp_v14 {
 	bool ctm_valid;
 	/* The firmware refused a matrix: none is sent until reboot. */
 	bool ctm_disabled;
+	/* The firmware refused the readback: matrices are sent, not read back. */
+	bool ctm_get_refused;
 	u64 ctm_calls;
 	/* The last firmware backlight correction notification; not a nits target. */
 	u32 backlight_factor;
@@ -2645,9 +2647,9 @@ static int dcp_v14_status_show(struct seq_file *m, void *unused)
 	seq_printf(m, "backlight nits_enabled %d sent %u presents %llu brightness_only %llu refused %llu\n",
 		   dcp_v14_board_nits(v14), v14->nits_sent, v14->nits_presents,
 		   v14->brightness_presents, v14->nits_refused);
-	seq_printf(m, "ctm valid %d disabled %d calls %llu setter %#x getter %#x\n",
-		   v14->ctm_valid, v14->ctm_disabled, v14->ctm_calls, v14->ctm_status,
-		   v14->ctm_get_status);
+	seq_printf(m, "ctm valid %d disabled %d readback refused %d calls %llu setter %#x getter %#x\n",
+		   v14->ctm_valid, v14->ctm_disabled, v14->ctm_get_refused, v14->ctm_calls,
+		   v14->ctm_status, v14->ctm_get_status);
 	for (i = 0; i < 9; i++)
 		seq_printf(m, "ctm_readback[%u] %#llx\n", i, v14->ctm_readback[i]);
 	seq_printf(m, "buffers %u bytes %llu\nproperties %u raw %u\nanalytics %llu\n",
@@ -2819,7 +2821,11 @@ fail:
 /*
  * Sends the CRTC's colour matrix, then reads it back, under the RPC lock and
  * before the swap that should show it. Only on a board whose firmware image
- * has tested matrix methods; elsewhere the matrix is not sent.
+ * has tested matrix methods; elsewhere the matrix is not sent. A firmware that
+ * refuses the setter, or a readback that fails in transport, turns the matrix
+ * off until the next boot (ctm_disabled). A readback the firmware refuses does
+ * not undo a matrix the setter took: later matrices, identity too, are still
+ * sent, and only the readback stops (ctm_get_refused).
  *
  * Request: location (9) at 0, nine unaligned 64-bit coefficients at 4, a
  * null flag at 76, 3 bytes of padding (80 bytes in, 4 out). Readback: 80 in,
@@ -2860,6 +2866,10 @@ static int dcp_v14_ctm_locked(struct apple_dcp_v14 *v14,
 		v14->ctm_disabled = true;
 		return ret ? ret : -EIO;
 	}
+	if (v14->ctm_get_refused) {
+		v14->ctm_valid = true;
+		return 0;
+	}
 	/* Read back before the swap, under the same lock. */
 	memset(request + 4, 0, 76);
 	ret = dcp_v14_call(v14, v14->board->ctm_get, request, sizeof(request),
@@ -2870,10 +2880,15 @@ static int dcp_v14_ctm_locked(struct apple_dcp_v14 *v14,
 	dev_info_ratelimited(v14->dev, "CTM call %llu setter=%#x getter_transport=%d getter=%#x diagonal=%#llx,%#llx,%#llx\n",
 		 v14->ctm_calls, v14->ctm_status, ret, v14->ctm_get_status,
 		 v14->ctm_readback[0], v14->ctm_readback[4], v14->ctm_readback[8]);
-	if (ret || v14->ctm_get_status) {
-		dev_err(v14->dev, "CTM getter failed; colour matrix off until reboot\n");
+	if (ret) {
+		dev_err(v14->dev, "CTM getter transport=%d; colour matrix off until reboot\n", ret);
 		v14->ctm_disabled = true;
-		return ret ? ret : -EIO;
+		return ret;
+	}
+	if (v14->ctm_get_status) {
+		dev_warn(v14->dev, "CTM getter status=%#x; matrices still sent, not read back\n",
+			 v14->ctm_get_status);
+		v14->ctm_get_refused = true;
 	}
 	v14->ctm_valid = true;
 	return 0;
@@ -3979,6 +3994,7 @@ void iomfb_v14_7_poweroff(struct apple_dcp *dcp)
 #if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
 #include "iomfb_v14_7_external_audio_test.c"
 #include "iomfb_v14_7_external_modeset_test.c"
+#include "iomfb_v14_7_ctm_test.c"
 #include "iomfb_v14_7_backlight_test.c"
 #include "iomfb_v14_7_backlight_lifetime_test.c"
 #include "iomfb_v14_7_locked_mode_test.c"
