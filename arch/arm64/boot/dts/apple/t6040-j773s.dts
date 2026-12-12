@@ -429,6 +429,8 @@
  * speaker card.
  */
 &i2c1 {
+	status = "okay";
+
 	speaker: codec@38 {
 		compatible = "ti,sn012776", "ti,tas2764";
 		reg = <0x38>;
