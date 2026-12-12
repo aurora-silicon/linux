@@ -9288,12 +9288,12 @@ static int brcmf_setup_wiphybands(struct brcmf_cfg80211_info *cfg)
 	struct brcmf_pub *drvr = cfg->pub;
 	struct brcmf_if *ifp = brcmf_get_ifp(drvr, 0);
 	struct wiphy *wiphy = cfg_to_wiphy(cfg);
-	u32 nmode;
+	u32 nmode = 0;
 	u32 vhtmode = 0;
 	/* 2GHZ, 5GHZ, 60GHZ, 6GHZ */
 	u32 bw_cap[4] = { 0, 0, 0, 0 };
-	u32 rxchain;
-	u32 txchain;
+	u32 rxchain = 0;
+	u32 txchain = 0;
 	u32 nrxchain;
 	u32 ntxchain;
 	int err;
@@ -9303,8 +9303,8 @@ static int brcmf_setup_wiphybands(struct brcmf_cfg80211_info *cfg)
 	u32 rxstreams = 0;
 	u32 txbf_bfe_cap = 0;
 	u32 txbf_bfr_cap = 0;
-	u8 he_enable;
-	struct brcmf_he_defcap he_cap;
+	u8 he_enable = 0;
+	struct brcmf_he_defcap he_cap = {};
 	u32 ldpc_cap = 0;
 	u32 stbc_rx = 0;
 	u32 stbc_tx = 0;
