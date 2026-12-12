@@ -3043,10 +3043,7 @@ static void brcmf_pcie_setup(struct device *dev, int ret,
 	ret = brcmf_chip_get_raminfo(devinfo->ci);
 	if (ret) {
 		brcmf_err(bus, "Failed to get RAM info\n");
-		release_firmware(fw);
-		release_firmware(fwsig);
-		brcmf_fw_nvram_free(nvram);
-		goto fail;
+		goto release_fw;
 	}
 
 	/* Some of the firmwares have the size of the memory of the device
@@ -3062,7 +3059,7 @@ static void brcmf_pcie_setup(struct device *dev, int ret,
 	brcmf_pcie_select_core(devinfo, BCMA_CORE_PCIE2);
 	ret = brcmf_pcie_request_irq(devinfo);
 	if (ret)
-		goto fail;
+		goto release_fw;
 
 	fw_downloaded = true;
 	ret = brcmf_pcie_download_fw_nvram(devinfo, fw, fwsig, nvram, nvram_len);
@@ -3117,6 +3114,10 @@ static void brcmf_pcie_setup(struct device *dev, int ret,
 
 	return;
 
+release_fw:
+	release_firmware(fw);
+	release_firmware(fwsig);
+	brcmf_fw_nvram_free(nvram);
 fail:
 	brcmf_err(bus, "Dongle setup failed\n");
 	/* Without a download there is no firmware console or crash to report. */
