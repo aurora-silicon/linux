@@ -177,6 +177,20 @@
    "text_size": "0x14c000",
    "data_size": "0x12c000",
    "text_crc": "0x535c446a"
+  },
+  {
+   "soc": "t8112",
+   "build": "22G74",
+   "text_size": "0xd0000",
+   "data_size": "0x128000",
+   "text_crc": "0x25bfd039"
+  },
+  {
+   "soc": "t6022",
+   "build": "22G74",
+   "text_size": "0xf0000",
+   "data_size": "0x134000",
+   "text_crc": "0xc74f7bcc"
   }
  ]
 }

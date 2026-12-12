@@ -631,9 +631,9 @@ EXPORT_SYMBOL_GPL(ane_h16_fixed_sections_validate);
  * The scratch-backed 0x8c0 form has that tuple plus one intermediate-spill
  * tuple in the kind-3 payload at +0x890.  The two records use independent
  * mcache value types even though both name BAR 4 and their bit ranges overlap.
- * The 0x890 forms (H15 linear, H14) send no record. The H14 descriptor
- * carries a tuple of its own whose meaning to the firmware is not known, so
- * the firmware keeps its default DSID.
+ * The 0x890 forms (H15 linear, H14) and H15 0x8a0 (macOS 27.2 zin_ane_compiler
+ * 10.205, where +0x868 names BAR 5 which holds surface 0) send no prefetch
+ * record, so the firmware keeps its default DSID without clobbering BAR 5.
  */
 int ane_h16_custom_bars(const struct ane_h16_hwx_snapshot *snapshot,
 			const struct ane_h16_hwx *hwx, u32 dsid,
@@ -654,7 +654,8 @@ int ane_h16_custom_bars(const struct ane_h16_hwx_snapshot *snapshot,
 	c = (const u8 *)snapshot->bytes + hwx->program_offset;
 	*count = 0;
 	length = get_unaligned_le32(c + 4);
-	if (length == 0x890)
+	if (length == 0x890 ||
+	    (hwx->subtype == ANE_HWX_SUBTYPE_H15 && length == 0x8a0))
 		return 0;
 	if (length == 0x8b0) {
 		if (snapshot->size < 0x8b0 || hwx->program_offset > snapshot->size - 0x8b0)

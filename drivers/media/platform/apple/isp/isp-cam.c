@@ -1138,6 +1138,12 @@ static u64 isp_lsc_ratio(u64 m, u64 sum, u64 ref)
 		     LSC_RATIO_MAX);
 }
 
+static bool isp_shading_skip(struct apple_isp *isp, const char *reason)
+{
+	dev_dbg(isp->dev, "setfile: module shading skipped (%s)\n", reason);
+	return false;
+}
+
 /*
  * Correct this module's colour shading from its own NVM measurement.
  *
@@ -1178,15 +1184,17 @@ static bool isp_setfile_unit_shading(struct apple_isp *isp, void *data,
 	bool flip;
 	int t;
 
-	if (!sec || !lsc->valid || !lsc->data || lsc_size < 0x54)
-		return false;
+	if (!sec || lsc_size < 0x54)
+		return isp_shading_skip(isp, "missing or short shading section");
+	if (!lsc->valid || !lsc->data)
+		return isp_shading_skip(isp, "missing module grid");
 
 	w = get_unaligned_le16(data + sec + 6);
 	h = get_unaligned_le16(data + sec + 8);
 	plane_w = w / 2;
 	plane_h = h / 2;
 	if (!plane_w || !plane_h || w > 16384 || h > 16384)
-		return false;
+		return isp_shading_skip(isp, "frame dimensions");
 
 	sx = get_unaligned_le16(data + sec + 0xa + 2);
 	sy = get_unaligned_le16(data + sec + 0xa + 4);
@@ -1194,7 +1202,7 @@ static bool isp_setfile_unit_shading(struct apple_isp *isp, void *data,
 	gh = get_unaligned_le16(data + sec + 0xa + 16);
 	n = gw * gh;
 	if (!sx || !sy || sx > 1024 || sy > 1024 || gw < 2 || gh < 2)
-		return false;
+		return isp_shading_skip(isp, "grid spacing");
 	/* One grid shared by the four tables, no origin offset. */
 	for (t = 0; t < 4; t++) {
 		const void *rec = data + sec + 0xa + 18 * t;
@@ -1206,30 +1214,30 @@ static bool isp_setfile_unit_shading(struct apple_isp *isp, void *data,
 		    get_unaligned_le16(rec + 14) != gw ||
 		    get_unaligned_le16(rec + 16) != gh ||
 		    off + 2ULL * n > lsc_size)
-			return false;
+			return isp_shading_skip(isp, "table layout");
 		tab[t] = data + sec + off;
 	}
 
 	for (int i = 0; i < lsc->num_x; i++) {
 		xq[i] = isp_lsc_coord(lsc->x_coords[i]);
 		if (xq[i] < 0 || (i && xq[i] <= xq[i - 1]))
-			return false;
+			return isp_shading_skip(isp, "horizontal coordinates");
 	}
 	for (int j = 0; j < lsc->num_y; j++) {
 		yq[j] = isp_lsc_coord(lsc->y_coords[j]);
 		if (yq[j] < 0 || (j && yq[j] <= yq[j - 1]))
-			return false;
+			return isp_shading_skip(isp, "vertical coordinates");
 	}
 
 	for (u32 k = 0; k < n; k++)
 		for (t = 0; t < 4; t++)
 			if (!get_unaligned_le16(tab[t] + 2 * k))
-				return false;
+				return isp_shading_skip(isp, "zero stock gain");
 
 	/* The tables cover one colour plane: half the frame's pixels. */
 	cy = (s64)h / 2 + centre_dy;
 	if (cy <= 0 || cy >= h)
-		return false;
+		return isp_shading_skip(isp, "optical centre");
 	ref = min_t(u32, DIV_ROUND_CLOSEST((u32)cy / 2, sy), gh - 1) * gw +
 	      min_t(u32, DIV_ROUND_CLOSEST(w / 4, sx), gw - 1);
 	for (t = 0; t < 4; t++)
@@ -1242,7 +1250,7 @@ static bool isp_setfile_unit_shading(struct apple_isp *isp, void *data,
 	for (int f = 0; f < 2; f++) {
 		if (!isp_lsc_point(lsc, xq, yq, ref, gw, sx, sy, plane_w,
 				   plane_h, f, m, &ref_sum))
-			return false;
+			return isp_shading_skip(isp, "zero reference sample");
 		for (t = 0; t < 4; t++)
 			ref_r[t] = div64_u64(ref_sum << 16, m[t]);
 
@@ -1251,7 +1259,7 @@ static bool isp_setfile_unit_shading(struct apple_isp *isp, void *data,
 
 			if (!isp_lsc_point(lsc, xq, yq, k, gw, sx, sy, plane_w,
 					   plane_h, f, m, &sum))
-				return false;
+				return isp_shading_skip(isp, "zero interpolated sample");
 			for (t = 0; t < 4; t++)
 				s += get_unaligned_le16(tab[t] + 2 * k);
 			for (t = 0; t < 4; t++) {
@@ -1386,6 +1394,8 @@ static int isp_ch_load_setfile(struct apple_isp *isp, u32 ch)
 	if (isp->lsc.valid)
 		isp_setfile_unit_shading(isp, isp->data_surf->virt, len,
 					 &isp->lsc, setfile->snf_centre_dy);
+	else
+		isp_shading_skip(isp, "no valid cached grid");
 	isp_setfile_snf_radial(isp, isp->data_surf->virt, len,
 			       setfile->snf_centre_dy);
 

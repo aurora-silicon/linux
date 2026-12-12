@@ -3018,6 +3018,16 @@ static void connect_worker(struct work_struct *work)
 				      NULL, 0, true, GFP_KERNEL);
 	}
 	if (status == WLAN_STATUS_SUCCESS && !READ_ONCE(wifi->stopping)) {
+		/*
+		 * An autonomous band change leaves cfg80211 on the old BSS
+		 * and can stop broadcast reception, including ARP requests.
+		 * Leave roaming to the host, as on the other Centauri parts.
+		 */
+		int err = command(wifi, 0x20016, NULL, 0);
+
+		if (err)
+			command_refused(wifi, "disable autonomous roaming", err);
+
 		/* The firmware ran the handshake; without security there is none. */
 		if (!wifi->connect_open)
 			cfg80211_port_authorized(wifi->netdev, wifi->bssid,

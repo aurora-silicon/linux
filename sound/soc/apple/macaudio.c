@@ -3868,8 +3868,9 @@ static int macaudio_be_assign_tdm(struct snd_soc_pcm_runtime *rtd)
 	nslots = __fls(mask) + 1;
 
 	if (rtd->dai_link->num_codecs == 1) {
-		ret = snd_soc_dai_set_tdm_slot(snd_soc_rtd_to_codec(rtd, 0), mask,
-					       0, nslots, MACAUDIO_SLOTWIDTH);
+		dai = snd_soc_rtd_to_codec(rtd, 0);
+		ret = snd_soc_dai_set_tdm_slot(dai, mask, 0, nslots,
+					       MACAUDIO_SLOTWIDTH);
 
 		/*
 		 * Headphones get a pass on -ENOTSUPP (see the comment
@@ -3880,7 +3881,17 @@ static int macaudio_be_assign_tdm(struct snd_soc_pcm_runtime *rtd)
 		    (props->is_headphones || ma->cfg->amp == AMP_MAX98360A))
 			return 0;
 
-		return ret;
+		if (ret)
+			return ret;
+
+		if (props->codecs[0].idle_mode) {
+			ret = snd_soc_dai_set_tdm_idle(dai, props->codecs[0].idle_mask,
+						       0, props->codecs[0].idle_mode, 0);
+			if (ret < 0)
+				return ret;
+		}
+
+		return 0;
 	}
 
 	for_each_rtd_codec_dais(rtd, i, dai) {
@@ -3895,6 +3906,8 @@ static int macaudio_be_assign_tdm(struct snd_soc_pcm_runtime *rtd)
 		if (props->codecs[i].idle_mode) {
 			ret = snd_soc_dai_set_tdm_idle(dai, props->codecs[i].idle_mask,
 						       0, props->codecs[i].idle_mode, 0);
+			if (ret < 0)
+				return ret;
 		}
 	}
 

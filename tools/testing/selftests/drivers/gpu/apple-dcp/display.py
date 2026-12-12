@@ -1254,7 +1254,7 @@ def hdr_metadata(root):
         return raw + b'\0' * (-len(raw) % 4)
 
     body = struct.pack('<12H', 35400, 14600, 8500, 39850, 6550, 2300,
-                       15635, 16450, 1000, 50, 1000, 400)
+                       15635, 16450, 4000, 50, 1000, 400)
     obj = struct.pack('<I', 0xd3) + tag(1, 1, 2)
     obj += tag(0, 8, 5) + pad(b'Type\0')
     obj += tag(0, 9, 13) + pad(b'CEA-861:Type1')
@@ -1460,7 +1460,7 @@ int main(void)
         .eotf = 2, .metadata_type = 0,
         .display_primaries = { { 35400, 14600 }, { 8500, 39850 }, { 6550, 2300 } },
         .white_point = { 15635, 16450 },
-        .max_display_mastering_luminance = 1000, .min_display_mastering_luminance = 50,
+        .max_display_mastering_luminance = 4000, .min_display_mastering_luminance = 50,
         .max_cll = 1000, .max_fall = 400 } };
     u8 data[DCP_HDR_DATA_SIZE], msg[DCP_HDR_MSG_SIZE], reply[DCP_HDR_MSG_SIZE] = {0};
 
