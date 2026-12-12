@@ -65,6 +65,10 @@ def build_source(mutation: str | None) -> str:
         new = "if (device->chipset < 0x130 ||"
         assert old in plm_code, "mutation target missing"
         plm_code = plm_code.replace(old, new, 1)
+    elif mutation == "ignore-missing-rails":
+        old = "if (!iccsense->data_valid || list_empty(&iccsense->rails))"
+        assert old in power_code, "mutation target missing"
+        power_code = power_code.replace(old, "if (0)", 1)
     elif mutation == "swallow-power-error":
         old = "if (power < 0)"
         assert old in power_code, "mutation target missing"
@@ -176,7 +180,13 @@ static u32 nvkm_rd32(struct nvkm_device *d, u32 reg) {{
 
 enum {{ hwmon_power_input, hwmon_power_max, hwmon_power_crit }};
 #define DRM_SWITCH_POWER_ON 1
-struct nvkm_iccsense {{ u32 power_w_max, power_w_crit; int sample, reads; }};
+struct nvkm_iccsense {{
+	u32 power_w_max, power_w_crit;
+	int sample, reads;
+	bool data_valid;
+	unsigned int rails;
+}};
+#define list_empty(head) (*(head) == 0)
 struct nouveau_drm {{ struct nvkm_iccsense *icc; }};
 struct drm_device {{ int switch_power_state; struct nouveau_drm drm; }};
 struct device {{ struct drm_device *dev; }};
@@ -195,7 +205,10 @@ static int nvkm_iccsense_read_all(struct nvkm_iccsense *icc) {{
 #pragma GCC diagnostic pop
 
 static void test_power_read(void) {{
-	struct nvkm_iccsense icc = {{ .power_w_max = 150000, .power_w_crit = 180000 }};
+	struct nvkm_iccsense icc = {{
+		.power_w_max = 150000, .power_w_crit = 180000,
+		.data_valid = true, .rails = 1,
+	}};
 	struct drm_device drm = {{ .switch_power_state = DRM_SWITCH_POWER_ON, .drm.icc = &icc }};
 	struct device dev = {{ .dev = &drm }};
 	const int samples[] = {{ -EIO, -ETIMEDOUT, -ERANGE, 0, 45000000, INT_MAX }};
@@ -214,6 +227,25 @@ static void test_power_read(void) {{
 			assert(ret == 0 && val == icc.sample);
 		}}
 	}}
+
+	/* A registered input can lose its PMU rail over suspend. */
+	icc.reads = 0;
+	icc.sample = 0;
+	icc.data_valid = false;
+	icc.rails = 0;
+	val = LONG_MIN;
+	assert(nouveau_power_read(&dev, hwmon_power_input, 0, &val) == -ENODATA);
+	icc.data_valid = true;
+	assert(nouveau_power_read(&dev, hwmon_power_input, 0, &val) == -ENODATA);
+	icc.data_valid = false;
+	icc.rails = 1;
+	assert(nouveau_power_read(&dev, hwmon_power_input, 0, &val) == -ENODATA);
+	assert(val == LONG_MIN && icc.reads == 0);
+	assert(!nouveau_power_read(&dev, hwmon_power_max, 0, &val) && val == 150000000);
+	assert(!nouveau_power_read(&dev, hwmon_power_crit, 0, &val) && val == 180000000);
+	icc.data_valid = true;
+	assert(!nouveau_power_read(&dev, hwmon_power_input, 0, &val));
+	assert(val == 0 && icc.reads == 1);
 
 	icc.reads = 0;
 	drm.switch_power_state = 0;
@@ -343,7 +375,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", help="optional output scratch directory")
     ap.add_argument("--mutation", choices=["drop-fxp8-8", "drop-signed-shunt", "drop-pascal-plm-gate",
-                                          "swallow-power-error"])
+                                          "swallow-power-error", "ignore-missing-rails"])
     args = ap.parse_args()
 
     compilers = [c for c in ("clang", "gcc") if shutil.which(c)]

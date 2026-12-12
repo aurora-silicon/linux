@@ -521,6 +521,9 @@ nouveau_power_read(struct device *dev, u32 attr, int channel, long *val)
 	case hwmon_power_input:
 		if (drm_dev->switch_power_state != DRM_SWITCH_POWER_ON)
 			return -EINVAL;
+		/* The PMU rail can disappear on resume after hwmon registration. */
+		if (!iccsense->data_valid || list_empty(&iccsense->rails))
+			return -ENODATA;
 		power = nvkm_iccsense_read_all(iccsense);
 		if (power < 0)
 			return power;
