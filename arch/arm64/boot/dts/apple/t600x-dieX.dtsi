@@ -236,7 +236,7 @@
 		compatible = "apple,t6000-pmgr", "apple,pmgr", "syscon", "simple-mfd";
 		#address-cells = <1>;
 		#size-cells = <1>;
-		reg = <0x2 0x8e680000 0 0xc000>;
+		reg = <0x2 0x8e680000 0 0x10000>;
 	};
 
 	DIE_NODE(pinctrl_nub): pinctrl@2921f0000 {
