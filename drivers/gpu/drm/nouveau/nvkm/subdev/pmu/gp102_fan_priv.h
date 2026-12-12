@@ -13,6 +13,8 @@ struct gp102_fan {
 	u8 cooler[96] __aligned(4);
 	bool loaded;
 	u8 floor;
+	bool below_floor;
+	unsigned long below_since;
 	u64 timestamp;
 };
 

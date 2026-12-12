@@ -11,6 +11,8 @@ import tempfile
 
 NOUVEAU = Path(__file__).resolve().parents[2] / "drivers/gpu/drm/nouveau"
 PMU = NOUVEAU / "nvkm/subdev/pmu"
+HWMON = NOUVEAU / "nouveau_hwmon.c"
+THERM = NOUVEAU / "nvkm/subdev/therm"
 
 MUTATIONS = {
     "drop-link-check": (
@@ -19,6 +21,8 @@ MUTATIONS = {
     ),
     "drop-floor": ("gp102_fan_fraction(percent)", "gp102_fan_fraction(0)"),
     "drop-feedback-age": ("time_after(jiffies, READ_ONCE(fan->sampled) + HZ)", "false"),
+    "ignore-duty-loss": ("if (duty >= fan->floor)", "if (true)"),
+    "ignore-feedback-regression": ("timestamp < fan->timestamp", "false"),
     "ignore-cooler-set": (
         "ret = gp102_fan_rpc(fan, GP102_FAN_COOLER_SET, fan->cooler, 80, false);",
         "gp102_fan_rpc(fan, GP102_FAN_COOLER_SET, fan->cooler, 80, false); ret = 0;",
@@ -45,7 +49,12 @@ def source(mutation):
         fixture, SHIMS,
         section(NOUVEAU / "include/nvkm/subdev/pmu.h", "struct nvkm_pmu_fan {", "struct nvkm_pmu {"),
         section(NOUVEAU / "include/nvfw/pmu.h", "struct nv_pmu_rpc_hdr {", "};") + "};",
-        include("gp102_fan_priv.h"), encoder, MOCKS, controller, TESTS,
+        include("gp102_fan_priv.h"), encoder, MOCKS, controller, HWMON_MOCKS,
+        section(THERM / "base.c", "bool\nnvkm_therm_fan_degraded(", "static int\nnvkm_therm_update_trip("),
+        section(THERM / "gp100.c", "static int\ngp100_therm_fan_sense(", "static void\ngp100_therm_init("),
+        section(HWMON, "static int\nnouveau_pwm_read(", "static int\nnouveau_power_read("),
+        section(HWMON, "static int\nnouveau_pwm_write(", "static umode_t\nnouveau_is_visible("),
+        TESTS,
     ])
     if mutation:
         target, replacement = MUTATIONS[mutation]
@@ -81,6 +90,7 @@ typedef uint64_t u64;
 #define nvkm_error(...) ((void)0)
 #define HZ 1000UL
 #define time_after(a,b) ((long)((b) - (a)) < 0)
+#define time_after_eq(a,b) ((long)((a) - (b)) >= 0)
 #define msecs_to_jiffies(t) (t)
 static unsigned long jiffies;
 static void msleep(unsigned int t) { jiffies += t; }
@@ -131,6 +141,7 @@ struct bit_entry { u16 offset, length; u8 version; };
 struct dcb_gpio_func { u8 line, log[2]; };
 struct nvkm_memory { u8 bytes[0x13000]; bool mapped, dirty; };
 struct nvkm_device {
+	struct nvkm_pmu *pmu;
 	u16 chipset;
 	u32 crystal;
 	struct nvkm_bios *bios;
@@ -215,6 +226,32 @@ static void nvkm_bar_flush(struct nvkm_memory *m) { assert(!m->mapped); m->dirty
 static int nvkm_pmu_rpc(struct nvkm_pmu *, u8, void *, u16);
 """
 
+HWMON_MOCKS = r"""
+enum { DRM_SWITCH_POWER_ON = 1, NVKM_THERM_ATTR_FAN_MODE, hwmon_pwm_input, hwmon_pwm_enable };
+struct nvkm_therm;
+struct nvkm_therm_func { bool (*fan_degraded)(struct nvkm_therm *); };
+struct nvkm_therm {
+	struct { struct nvkm_device *device; } subdev;
+	struct nvkm_therm_func *func;
+	int (*attr_get)(struct nvkm_therm *, int);
+	int (*attr_set)(struct nvkm_therm *, int, int);
+	int (*fan_get)(struct nvkm_therm *);
+	int (*fan_set)(struct nvkm_therm *, int);
+};
+struct nouveau_drm { struct nvkm_therm *therm; };
+struct drm_device { int switch_power_state; struct nouveau_drm drm; };
+struct device { struct drm_device dev; };
+#define dev_get_drvdata(d) (&(d)->dev)
+#define nouveau_drm(d) (&(d)->drm)
+#define nvxx_therm(d) ((d)->therm)
+static int temperature;
+static int nvkm_therm_temp_get(struct nvkm_therm *t) { return temperature; }
+static int legacy_get(struct nvkm_therm *t) { return 77; }
+static int legacy_attr(struct nvkm_therm *t, int a) { return 0; }
+static int legacy_set(struct nvkm_therm *t, int a, int v) { return -EINVAL; }
+static bool legacy_degraded(struct nvkm_therm *t) { return false; }
+"""
+
 TESTS = r"""
 static int nvkm_pmu_rpc(struct nvkm_pmu *owner, u8 unit, void *buf, u16 size)
 {
@@ -276,6 +313,7 @@ static void fixture(void)
 		.bios = &bios, .gpio = &bios, .bar = &mem, .chipset = 0x134, .crystal = 27000,
 	};
 	pmu = (struct nvkm_pmu){ .subdev.device = &device };
+	device.pmu = &pmu;
 	mock = (typeof(mock)){ .enabled = true, .timestamp = 1, .rpm = 840, .pwm = 16384, .type = 2 };
 	crc_mismatch = false;
 	jiffies = 1;
@@ -430,6 +468,14 @@ static void test_feedback(void)
 	assert(pmu.fan->fault && !fan.work.pending);
 	gp102_fan_stop(&fan);
 
+	fixture();
+	mock.timestamp = 17;
+	assert(!start());
+	mock.timestamp--;
+	poll_once();
+	assert(pmu.fan->fault && !fan.work.pending);
+	gp102_fan_stop(&fan);
+
 	for (int i = 0; i < 7; ++i) {
 		fixture();
 		assert(!start());
@@ -447,6 +493,71 @@ static void test_feedback(void)
 		assert(pmu.fan->fault && !fan.work.pending && control(true, 1) == -EIO);
 		gp102_fan_stop(&fan);
 	}
+}
+
+static void test_hwmon(void)
+{
+	struct nvkm_therm_func func = { .fan_degraded = legacy_degraded };
+	struct nvkm_therm therm = {
+		.subdev.device = &device, .func = &func, .fan_get = legacy_get,
+		.attr_get = legacy_attr, .attr_set = legacy_set,
+	};
+	struct device hw = { .dev = { DRM_SWITCH_POWER_ON, { &therm } } };
+	long val = -1;
+
+	fixture();
+	assert(!nouveau_pwm_read(&hw, hwmon_pwm_input, 0, &val) && val == 77);
+	assert(!start());
+	assert(!nouveau_pwm_read(&hw, hwmon_pwm_enable, 0, &val) && val == 2);
+	assert(!nouveau_pwm_read(&hw, hwmon_pwm_input, 0, &val) && val == 25);
+	assert(gp100_therm_fan_sense(&therm) == 840);
+	hw.dev.switch_power_state = 0;
+	assert(nouveau_pwm_read(&hw, hwmon_pwm_input, 0, &val) == -EIO);
+	assert(nouveau_pwm_write(&hw, hwmon_pwm_enable, 0, 1) == -EIO);
+	hw.dev.switch_power_state = DRM_SWITCH_POWER_ON;
+	assert(!nouveau_pwm_write(&hw, hwmon_pwm_enable, 0, 1));
+	assert(!nouveau_pwm_write(&hw, hwmon_pwm_input, 0, 65));
+	assert(!nouveau_pwm_read(&hw, hwmon_pwm_enable, 0, &val) && val == 1);
+	mock.timestamp++;
+	poll_once();
+	assert(fan.below_floor && !pmu.fan->fault);
+	mock.pwm = 42579; /* 64.97 percent */
+	mock.timestamp++;
+	jiffies += HZ;
+	poll_once();
+	assert(!fan.below_floor && !pmu.fan->fault);
+	assert(!nouveau_pwm_read(&hw, hwmon_pwm_input, 0, &val) && val == 65);
+	assert(!nouveau_pwm_write(&hw, hwmon_pwm_enable, 0, 2));
+	temperature = 48;
+	mock.timestamp++;
+	mock.rpm = 0;
+	poll_once();
+	assert(gp100_therm_fan_sense(&therm) == 0 && !nvkm_therm_fan_degraded(&therm));
+	temperature = 55;
+	assert(nvkm_therm_fan_degraded(&therm));
+	temperature = 48;
+	jiffies += HZ + 1;
+	assert(nouveau_pwm_read(&hw, hwmon_pwm_enable, 0, &val) == -EIO);
+	assert(nouveau_pwm_read(&hw, hwmon_pwm_input, 0, &val) == -EIO);
+	assert(gp100_therm_fan_sense(&therm) == -EIO && nvkm_therm_fan_degraded(&therm));
+	gp102_fan_stop(&fan);
+
+	/* The controller acknowledges each write but duty stays at 25%. */
+	fixture();
+	jiffies = ULONG_MAX - 900;
+	assert(!start() && !control(true, 1) && !control(false, 85));
+	for (int i = 0; i <= 5; i++) {
+		assert(!control(false, 85 + (i & 1)));
+		mock.timestamp++;
+		poll_once();
+		assert(nvkm_therm_fan_degraded(&therm) == (i == 5));
+		jiffies += HZ / 5;
+	}
+	assert(pmu.fan->fault && !fan.work.pending);
+	assert(nouveau_pwm_read(&hw, hwmon_pwm_input, 0, &val) == -EIO);
+	assert(nouveau_pwm_read(&hw, hwmon_pwm_enable, 0, &val) == -EIO);
+	assert(gp100_therm_fan_sense(&therm) == -EIO);
+	gp102_fan_stop(&fan);
 }
 
 static void test_failures(void)
@@ -484,6 +595,7 @@ int main(void)
 	test_encode();
 	test_lifecycle();
 	test_feedback();
+	test_hwmon();
 	test_failures();
 	puts("PASS GP104 fan encoder, lifecycle, feedback and fault handling");
 	return 0;

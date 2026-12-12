@@ -121,8 +121,11 @@ gp102_fan_floor(struct gp102_fan *fan, u8 percent)
 	put_unaligned_le32(max(get_unaligned_le32(group + 16 + 0x14),
 			       gp102_fan_fraction(percent)), group + 16 + 0x14);
 	ret = gp102_fan_rpc(fan, GP102_FAN_COOLER_SET, group, 80, false);
-	if (!ret)
+	if (!ret) {
 		fan->floor = percent;
+		if (!percent)
+			fan->below_floor = false;
+	}
 	return ret;
 }
 
@@ -169,6 +172,7 @@ gp102_fan_sample(struct gp102_fan *fan)
 	const u8 *slot = group + 16;
 	u64 timestamp;
 	u32 rpm, pwm;
+	u8 duty;
 	int ret;
 
 	gp102_fan_group(group, 0x16);
@@ -179,13 +183,34 @@ gp102_fan_sample(struct gp102_fan *fan)
 	timestamp = get_unaligned_le64(slot + 4);
 	rpm = get_unaligned_le32(slot + 12);
 	pwm = get_unaligned_le32(slot + 16);
-	if (slot[0] != 2 || !timestamp || rpm > 10000 || pwm > BIT(16))
+	if (slot[0] != 2 || !timestamp || timestamp < fan->timestamp ||
+	    rpm > 10000 || pwm > BIT(16))
 		return -EIO;
-	if (timestamp != fan->timestamp) {
-		fan->timestamp = timestamp;
-		WRITE_ONCE(fan->base.rpm, rpm);
-		WRITE_ONCE(fan->base.sampled, jiffies);
+	if (timestamp == fan->timestamp)
+		return 0;
+
+	/*
+	 * SET acknowledges the object update before the periodic controller
+	 * applies it. Allow five policy periods to reach the requested duty.
+	 * Round to hwmon resolution so PWM quantization (e.g. 64.97% at
+	 * 65%) does not trip the guard. Repeated SETs cannot defer it.
+	 */
+	duty = DIV_ROUND_CLOSEST(pwm * 100U, BIT(16));
+	if (duty >= fan->floor) {
+		fan->below_floor = false;
+	} else if (!fan->below_floor) {
+		fan->below_since = jiffies;
+		fan->below_floor = true;
+	} else if (time_after_eq(jiffies, fan->below_since + HZ)) {
+		nvkm_error(&fan->pmu->subdev, "fan duty %u%% below minimum %u%%\n",
+			   duty, fan->floor);
+		return -EIO;
 	}
+
+	fan->timestamp = timestamp;
+	WRITE_ONCE(fan->base.duty, duty);
+	WRITE_ONCE(fan->base.rpm, rpm);
+	WRITE_ONCE(fan->base.sampled, jiffies);
 	return 0;
 }
 
@@ -259,6 +284,7 @@ gp102_fan_start(struct gp102_fan *fan, struct nvkm_pmu *pmu,
 	fan->pmu = pmu;
 	fan->timestamp = 0;
 	fan->floor = 0;
+	fan->below_floor = false;
 	ret = gp102_fan_rpc(fan, GP102_FAN_COOLER_SET, fan->cooler, 80, false);
 	if (!ret)
 		ret = gp102_fan_rpc(fan, GP102_FAN_POLICY_SET, policy, 112, false);

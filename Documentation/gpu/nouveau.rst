@@ -50,7 +50,10 @@ has the following semantics.
   Automatic mode removes the manual minimum. Mode 0 is unsupported.
 * ``pwm1`` accepts a percentage from 0 to 100 in manual mode. The PMU can
   demand higher duty at any time. Writing zero restores the VBIOS
-  minimum. Reads report measured duty in whole percent, which can differ
-  from the request due to temperature, PWM quantization and rounding.
-* ``fan1_input`` reports RPM. A stationary cooler may report zero. Failed
-  or stale feedback returns an error and prevents clock boosting.
+  minimum. Reads report measured duty rounded to the nearest percent.
+* ``fan1_input`` reports RPM. A stationary cooler may report zero.
+
+The driver samples duty and RPM together every 200 ms. Failed or stale
+feedback makes all three reads return an error and prevents boosting.
+The same guard applies if measured duty stays below the requested minimum
+for a second. A successful write alone does not confirm fan movement.

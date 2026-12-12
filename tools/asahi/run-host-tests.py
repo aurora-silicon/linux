@@ -161,7 +161,8 @@ ASAHI_TESTS = {
                                    'skip-bad0-engine-status'), out()),
     'nouveau-gp104-fan-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-floor', 'drop-feedback-age', 'ignore-cooler-set',
-                                   'drop-link-check'), out()),
+                                   'drop-link-check', 'ignore-duty-loss',
+                                   'ignore-feedback-regression'), out()),
     'nouveau-gp102-acr-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('whole-wpr', 'short-bld', 'wrap-bld', 'late-sentinel'), out()),
     'nouveau-gp10x-pmu-cbc-tests.py': [(out(), PASS)]

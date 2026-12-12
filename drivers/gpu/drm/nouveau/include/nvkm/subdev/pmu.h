@@ -9,6 +9,7 @@ struct nvkm_pmu_fan {
 	void (*stop)(struct nvkm_pmu_fan *fan);
 	unsigned long sampled;
 	u32 rpm;
+	u8 duty; /* measured percent */
 	bool running;
 	bool manual;
 	bool fault;
