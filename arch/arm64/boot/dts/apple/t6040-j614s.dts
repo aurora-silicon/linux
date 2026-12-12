@@ -26,6 +26,12 @@
 	brcm,board-type = "apple,mriya";
 };
 
+&smc {
+	apple,sleep-wake-type;
+	/* VDD_CIO: bit 8 set, bit 0 keeps port 0's CIO rail powered across sleep. */
+	apple,sleep-pmvc = <0x101>;
+};
+
 &panel {
 	compatible = "apple,panel-j614", "apple,panel-mini-led", "apple,panel";
 	width-mm = <302>;
