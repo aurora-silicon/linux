@@ -24,6 +24,8 @@
 /* ADT /arm-io/acio0: the left-back port's USB4/Thunderbolt router (end of file) */
 #define T6050_ATC0_USB4_ROUTER
 #include <dt-bindings/leds/common.h>
+/* The GPU in the M5 Max layout (t6050-gpu-g17c.dtsi), under its own bus */
+#define T6050_GPU_BUS
 #include "t6050-max.dtsi"
 
 / {
@@ -351,6 +353,7 @@
 };
 
 #include "t6050-peripherals.dtsi"
+#include "t6050-gpu-g17c.dtsi"
 
 /* Touch ID: the SEP and the Mesa sensor, with this Mac's own calibration and root key */
 #define T6050_TOUCHID_FIRMWARE	"apple/mesacal-j714c.bin", "apple/msrk-j714c.bin"
@@ -423,7 +426,7 @@
 	apple,pmp = <&pmp0>;
 };
 
-&sgx {
+&gpu {
 	power-domains = <&pmp0_gfx>;
 };
 
