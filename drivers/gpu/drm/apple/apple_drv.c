@@ -3158,7 +3158,8 @@ static bool apple_dcp_usable(struct device_node *np)
 	       (!of_device_is_compatible(np, "apple,t6030-dcpext") ||
 		dcp_t6030_ext_native(np)) &&
 	       (!of_device_is_compatible(np, "apple,t8140-dcpext") ||
-		dcp_h17p_external_supported(np)) &&
+		dcp_h17p_external_supported(np) ||
+		dcp_h17p_external_v27(np)) &&
 	       /* t6041_dcpext=0 keeps the T6041 external processors out. */
 	       (!of_device_is_compatible(np, "apple,t6041-dcpext") ||
 		dcp_t6041_ext_enabled()) &&
@@ -3277,6 +3278,7 @@ static int apple_drm_init_dcp(struct device *dev)
 
 			/* component_bind_all() established the matched provider lifetime. */
 			if (of_device_is_compatible(np, "apple,t8140-dcpext") &&
+			    !dcp_h17p_external_v27(np) &&
 			    !dcp_h17p_external_ready(np)) {
 				of_node_put(np);
 				return -ENODEV;
@@ -3299,8 +3301,9 @@ static int apple_drm_init_dcp(struct device *dev)
 						  num_dcp, dcp_ext, &encoder[num_dcp],
 						  &crtc_mask[num_dcp]);
 			if (ret) {
-				if (of_device_is_compatible(np, "apple,t8140-dcpext")) {
-					put_device(&dcp[num_dcp]->dev);
+				put_device(&dcp[num_dcp]->dev);
+				if (of_device_is_compatible(np, "apple,t8140-dcpext") &&
+				    !dcp_h17p_external_v27(np)) {
 					of_node_put(np);
 					return ret;
 				}

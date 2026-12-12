@@ -305,6 +305,15 @@ files a release in a comment, a log string or a profile name is no row, and
 a switch case, a comparison or a release a profile merely admits is CANNOT
 (input `none`: behaviour, not a firmware value). `--aura` imports and runs
 that checkout's `aura_fw_gen.py`, so point it only at a checkout you trust.
+
+The PMP inventory gives each explicit SRAM backup range its own row.
+`pmp-window-check.py` compares the two M4 profiles with `pmp-windows.json`.
+Each pair gives the data offset and length in bytes. The 25G83 fallback
+length still covers 26B123 and 26B131. The data starts one page later
+on both releases, so the check requires the firmware offset path and
+rejects a fixed `apple,sram-keep` in those device trees. The loader may
+still supply a range for the running image.
+
 The inventory is not committed: every PR that moved a row conflicted on a
 committed copy. Print it with `inventory.py --aura <aura main checkout>` (or
 write it with `--out FILE`; `INVENTORY.md` here is git-ignored). Its rows come
