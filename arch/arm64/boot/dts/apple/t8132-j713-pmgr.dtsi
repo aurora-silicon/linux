@@ -147,10 +147,6 @@
 	status = "okay";
 };
 
-&ps_i2c2 {
-	status = "disabled";
-};
-
 /* The SN012776 speaker amps. */
 &ps_i2c3 {
 	status = "okay";
