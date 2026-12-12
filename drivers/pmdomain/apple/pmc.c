@@ -1954,13 +1954,15 @@ static int apple_pmc_probe(struct platform_device *pdev)
 
 	pmp_node = of_parse_phandle(np, "apple,pmp", 0);
 	if (pmp_node && !of_property_read_u32(np, "apple,pmp-voter", &pmp_voter) &&
-	    !(of_device_is_available(pmp_node) && apple_pmp_has_board_values(pmp_node))) {
+	    (!IS_ENABLED(CONFIG_APPLE_PMP) ||
+	     !(of_device_is_available(pmp_node) && apple_pmp_has_board_values(pmp_node)))) {
 		/*
-		 * The boot loader did not hand this PMP over, so it never
-		 * starts. Run without its votes rather than wait for it, so
-		 * that the CLPC below still comes up.
+		 * The boot loader did not hand this PMP over, or this kernel
+		 * has no driver to start it, so it never starts. Run without
+		 * its votes rather than wait for it, so that the CLPC below
+		 * still comes up.
 		 */
-		dev_info(dev, "%pOF was not handed over; running without its votes\n",
+		dev_info(dev, "%pOF will not start; running without its votes\n",
 			 pmp_node);
 		of_node_put(pmp_node);
 		pmp_node = NULL;

@@ -1062,6 +1062,18 @@
 			#size-cells = <0x00>;
 			apple,static-voters = <0x01 0x03>;
 
+			/*
+			 * SoC fabric rail floor (rail 1, AP voter agent 3), as in
+			 * t6050-die0.dtsi: state 2 (800 mV) reaches the maximum
+			 * SOC_AFC clock and is the media engines' SOC_VMAX.
+			 */
+			pmc_soc_max: floor-soc-max {
+				label = "soc-vmax";
+				#power-domain-cells = <0x00>;
+				apple,rail = <0x01>;
+				apple,level = <0x02>;
+			};
+
 			clpc: performance-controller@1 {
 				compatible = "apple,t6050-clpc", "apple,t6041-clpc";
 				reg = <0x01>;
@@ -3435,7 +3447,8 @@
 				0x90a8000 0x00 0x4000>, <0x23 0x9100000 0x00 0x10000>;
 			reg-names = "code", "sram", "mbox", "ctrl";
 			interrupts = <0x00 0x00 0x971 0x04>, <0x00 0x00 0x972 0x04>;
-			power-domains = <&ps_avd_sys>;
+			power-domains = <&ps_avd_sys>, <&pmc_soc_max>;
+			power-domain-names = "core", "perf";
 			resets = <&ps_avd_sys>;
 			iommus = <&avd_dart 0x00>, <&avd_dart 0x01>, <&avd_dart 0x02>;
 			status = "okay";
@@ -5417,11 +5430,12 @@
 			         <&{/soc/iommu@2283080000} 0x00>,
 			         <&{/soc/iommu@2283080000} 0x0c>;
 			power-domains = <&{/soc/power-management@2380600000/power-controller@8000}>,
-			                <&{/soc/power-management@2380600000/power-controller@8008}>,
-			                <&{/soc/power-management@2380600000/power-controller@8010}>,
-			                <&{/soc/power-management@2380600000/power-controller@8018}>,
-			                <&{/soc/power-management@2380600000/power-controller@8020}>;
-			power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1";
+					<&{/soc/power-management@2380600000/power-controller@8008}>,
+					<&{/soc/power-management@2380600000/power-controller@8010}>,
+					<&{/soc/power-management@2380600000/power-controller@8018}>,
+					<&{/soc/power-management@2380600000/power-controller@8020}>,
+					<&pmc_soc_max>;
+			power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1", "perf";
 			clocks = <&{/soc/clock-controller@280600000} 0x1f7>;
 			status = "okay";
 		};
@@ -5467,11 +5481,12 @@
 			         <&{/soc/iommu@23a3080000} 0x00>,
 			         <&{/soc/iommu@23a3080000} 0x0c>;
 			power-domains = <&{/soc/power-management@2380600000/power-controller@8028}>,
-			                <&{/soc/power-management@2380600000/power-controller@8030}>,
-			                <&{/soc/power-management@2380600000/power-controller@8038}>,
-			                <&{/soc/power-management@2380600000/power-controller@8040}>,
-			                <&{/soc/power-management@2380600000/power-controller@8048}>;
-			power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1";
+					<&{/soc/power-management@2380600000/power-controller@8030}>,
+					<&{/soc/power-management@2380600000/power-controller@8038}>,
+					<&{/soc/power-management@2380600000/power-controller@8040}>,
+					<&{/soc/power-management@2380600000/power-controller@8048}>,
+					<&pmc_soc_max>;
+			power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1", "perf";
 			clocks = <&{/soc/clock-controller@280600000} 0x1f8>;
 			status = "okay";
 		};
@@ -5508,7 +5523,9 @@
 				0x00 0x4000>;
 			interrupts = <0x00 0x00 0x6b1 0x04 0x00 0x00 0x6d6 0x04>;
 			iommus = <&{/soc/iommu@48d020000} 0x01>;
-			power-domains = <&{/soc/power-management@280900000/power-controller@190}>;
+			power-domains = <&{/soc/power-management@280900000/power-controller@190}>,
+					<&pmc_soc_max>;
+			power-domain-names = "core", "perf";
 			status = "okay";
 			reg-names = "core", "wrapper", "aux", "ctrl", "ctrl1";
 			resets = <&{/soc/power-management@280900000/power-controller@190}>;
@@ -5538,7 +5555,9 @@
 			reg = <0x22 0x81000000 0x00 0x4000>;
 			interrupts = <0x00 0x00 0x54b 0x04>;
 			iommus = <&{/soc/iommu@2281020000} 0x00>;
-			power-domains = <&{/soc/power-management@2380600000/power-controller@1d0}>;
+			power-domains = <&{/soc/power-management@2380600000/power-controller@1d0}>,
+					<&pmc_soc_max>;
+			power-domain-names = "core", "perf";
 			clocks = <&{/soc/clock-controller@280600000} 0x1e6
 				&{/soc/clock-controller@280600000} 0x1e7>;
 			status = "okay";
@@ -5549,7 +5568,9 @@
 			reg = <0x22 0x81060000 0x00 0x4000>;
 			interrupts = <0x00 0x00 0x54e 0x04>;
 			iommus = <&{/soc/iommu@2281020000} 0x01>;
-			power-domains = <&{/soc/power-management@2380600000/power-controller@1d0}>;
+			power-domains = <&{/soc/power-management@2380600000/power-controller@1d0}>,
+					<&pmc_soc_max>;
+			power-domain-names = "core", "perf";
 			clocks = <&{/soc/clock-controller@280600000} 0x1e6
 				&{/soc/clock-controller@280600000} 0x1e7>;
 			status = "okay";
