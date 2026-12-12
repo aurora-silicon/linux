@@ -2817,7 +2817,8 @@ mod tests {
         }
         let huge = base + (1 << 31) + 4;
         assert!(decode(base, huge, &sksm).is_ok());
-        /* The prior_* fields are booleans (stock g17/command.rs:443-449). */
+        /* prior_compute is a boolean and prior_render a count of renders back, below 2^32
+         * (stock g17/command.rs:443-449 refuses a barrier it cannot honour). */
         let decode_prior = |prior_render: u64, prior_compute: u64| {
             let mut buf = [0u8; 128];
             let hdr = uapi::drm_aurora_pkt_hdr {
@@ -2837,10 +2838,120 @@ mod tests {
             ring::decode_packet(buf.get(..hsz + csz).ok_or(EFAULT)?, &sksm, None).map(|_| ())
         };
         assert!(decode_prior(1, 1).is_ok());
-        assert_eq!(decode_prior(2, 0).err(), Some(EINVAL));
+        assert!(decode_prior(2, 0).is_ok());
+        assert!(decode_prior(u64::from(u32::MAX), 0).is_ok());
+        assert_eq!(decode_prior(1 << 32, 0).err(), Some(EINVAL));
+        assert_eq!(decode_prior(0, 2).err(), Some(EINVAL));
         assert_eq!(decode_prior(0, 1 << 40).err(), Some(EINVAL));
         assert_eq!(decode(base, huge, &classic).err(), Some(EINVAL));
         assert!(decode(base, huge - 4, &classic).is_ok());
+    }
+
+    /// A compute command waits for the render its `prior_render` names and the renders before
+    /// it, never a later one, as stock waits through the named prefix (g17/job.rs:56-107,
+    /// g16/engine.rs:2202-2212): with the renders numbered in ring order, a barrier on render k
+    /// waits for render k's FS kick only, on each pair the newest of renders 1..=k there.
+    #[test]
+    fn test_compute_waits_for_the_named_render_only() {
+        use crate::queue::{fs_kick_through, RenderLog, RenderMark, Through, RENDER_LOG};
+        let packet = |t: u32, prior: u64| {
+            let mut c = ring::DecodedCmd::zeroed();
+            c.pkt_type = t as u16;
+            c.compute.prior_render = prior;
+            c
+        };
+        let render = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER;
+        let compute = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE;
+        /* Ring order: r1 r2 r3 c(2) r4 r5 c(4) c(1) c(6) c(0). */
+        let order = [
+            (render, 0),
+            (render, 0),
+            (render, 0),
+            (compute, 2),
+            (render, 0),
+            (render, 0),
+            (compute, 4),
+            (compute, 1),
+            (compute, 6),
+            (compute, 0),
+        ];
+        let mut renders = 0;
+        let mut targets = [None; 10];
+        for ((t, prior), target) in order.iter().zip(targets.iter_mut()) {
+            let mut c = packet(*t, *prior);
+            ring::number(&mut c, &mut renders);
+            *target = ring::render_target(&c);
+        }
+        assert_eq!(renders, 5);
+        /* c(2) after r3 names r2; c(4) after r5 names r2; c(1) names r5; c(6) and c(0) none. */
+        assert_eq!(
+            targets,
+            [
+                None,
+                None,
+                None,
+                Some(2),
+                None,
+                None,
+                Some(2),
+                Some(5),
+                None,
+                None
+            ]
+        );
+
+        let mut log = ok!(RenderLog::new());
+        let mark = |seq: u64, pair: u8, kick: u64| RenderMark {
+            seq,
+            kick,
+            stamp: seq,
+            pair,
+            initbm: false,
+        };
+        /* r1..r5 on pair 0 at kicks 101..105. */
+        for seq in 1..=5u64 {
+            log.note(mark(seq, 0, 100 + seq));
+        }
+        let last = Some((44u32, 105u64));
+        /* A barrier on r2 waits for r2's kick, not r5's, the newest in flight. */
+        assert_eq!(log.through(2, 0), Through::At(mark(2, 0, 102)));
+        assert_eq!(fs_kick_through(last, log.through(2, 0)), Some((44, 102)));
+        assert_eq!(fs_kick_through(last, log.through(5, 0)), Some((44, 105)));
+        /* No render of pair 1: nothing to wait for there. */
+        assert_eq!(log.through(5, 1), Through::Nothing);
+        assert_eq!(fs_kick_through(None, log.through(5, 1)), None);
+        /* A recovery left kick 103 the newest still running: never a later one. */
+        assert_eq!(
+            fs_kick_through(Some((44, 103)), log.through(5, 0)),
+            Some((44, 103))
+        );
+        assert_eq!(fs_kick_through(None, log.through(5, 0)), None);
+
+        /* Two pairs: r6 on pair 1, r7 on pair 0. A barrier on r6 waits for r6 on pair 1 and for
+         * r5, the newest before it, on pair 0. */
+        log.note(mark(6, 1, 201));
+        log.note(mark(7, 0, 106));
+        assert_eq!(log.through(6, 1), Through::At(mark(6, 1, 201)));
+        assert_eq!(log.through(6, 0), Through::At(mark(5, 0, 105)));
+        assert_eq!(log.through(7, 0), Through::At(mark(7, 0, 106)));
+
+        /* A replay of r4 lands again after r7: a barrier on r4 or later waits for the replay. */
+        log.note(mark(4, 0, 107));
+        assert_eq!(log.through(4, 0), Through::At(mark(4, 0, 107)));
+        assert_eq!(log.through(3, 0), Through::At(mark(3, 0, 103)));
+
+        /* Past the log's length the oldest numbers go, and no newer entry is replaced by an
+         * older number's replay. A barrier whose renders may have gone waits for the newest. */
+        let mut long = ok!(RenderLog::new());
+        let n = RENDER_LOG as u64 + 3;
+        for seq in 1..=n {
+            long.note(mark(seq, 0, 1000 + seq));
+        }
+        long.note(mark(2, 0, 9999));
+        assert_eq!(long.through(n, 0), Through::At(mark(n, 0, 1000 + n)));
+        assert_eq!(long.through(3, 0), Through::Newest);
+        assert_eq!(long.through(4, 0), Through::At(mark(4, 0, 1004)));
+        assert_eq!(long.through(n, 1), Through::Newest);
     }
 
     /// Classic renders of different VMs run side by side unless either has mesh shading, and
@@ -7663,6 +7774,18 @@ mod tests {
     /// microsequence as stock writes them: each range 128-byte granular with its block count,
     /// then the count, and the finalize record's flag (`render_attachments_for`,
     /// g16/encode/render.rs:918-938). G17P, with one pair, is not offered them.
+    #[test]
+    fn test_compute_ti_spill_launch_profile() {
+        for (chip_id, spill) in [(0x6030, true), (0x8132, false), (0x8140, false)] {
+            let spec = ok!(chip::lookup_by_id(chip_id));
+            let profile = abi::select_profile(spec, core::ptr::null_mut());
+            assert_eq!(profile.compute_ti_spill_launch, spill);
+        }
+        assert!(!abi::PROFILE_HAL300_27_0.compute_ti_spill_launch);
+        assert!(!abi::PROFILE_HAL300_27_2.compute_ti_spill_launch);
+        assert!(!abi::PROFILE_HAL300_27_3.compute_ti_spill_launch);
+    }
+
     #[test]
     fn test_classic_fragment_attachments() {
         for (id, classic) in [(0x8132, true), (0x6030, true), (0x8140, false)] {

@@ -316,6 +316,11 @@ impl AuroraFile {
             args.feat_compat |=
                 u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_RESOURCES);
         }
+        if reg.fw.compute_ti_spill_launch() {
+            args.feat_compat |= u64::from(
+                uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_TI_SPILL_LAUNCH,
+            );
+        }
         /* Ray queries wherever the tier encodes them, as stock runs ray traversal on every
          * firmware here (`Variant::ray_traversal`, g16/params.rs:97-104): compute packets take
          * their scratch and tables, and render packets their stages where stock takes
@@ -363,6 +368,9 @@ impl AuroraFile {
         }
         args.feat_compat |=
             u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_VM_STATUS_ERROR);
+        /* Every tier waits for the render a compute's prior_render names (`ring::render_target`). */
+        args.feat_compat |=
+            u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_RENDER_PRIOR);
         Ok(0)
     }
 

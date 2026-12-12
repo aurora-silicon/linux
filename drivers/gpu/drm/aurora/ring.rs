@@ -273,6 +273,11 @@ pub(crate) struct DecodedCmd {
     pub(crate) compute_ray: rt::ComputeRay,
     /// A render packet's vertex and fragment ray state; none without the sub-block.
     pub(crate) render_ray: [rt::StageRay; 2],
+    /// The queue's renders in ring order up to this command, counted at its KICK
+    /// (`QueueInner::render_seq`): a render's own number from 1, and for a compute the number of
+    /// the renders before it, against which its `prior_render` names the one it waits for
+    /// (`render_target`).
+    pub(crate) rseq: u64,
 }
 
 impl DecodedCmd {
@@ -281,9 +286,7 @@ impl DecodedCmd {
     pub(crate) fn traces_rays(&self) -> bool {
         self.compute_ray.traces() || self.render_ray.iter().any(rt::StageRay::enabled)
     }
-}
 
-impl DecodedCmd {
     pub(crate) fn zeroed() -> Self {
         // SAFETY: all UAPI structs, `ComputePlan` and the remaining fields are plain-old-data
         // integers and booleans, for which zero is valid.
@@ -498,10 +501,11 @@ pub(crate) fn decode_packet(
         }
         uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE => {
             let c: uapi::drm_aurora_pkt_compute = read_pod(pkt, off).ok_or(EINVAL)?;
-            /* The prior_* fields are booleans: like stock, which refuses a barrier it cannot
-             * honour (g17/command.rs:443-449), any other value is refused. */
+            /* prior_compute is a boolean and prior_render counts renders back (`render_target`):
+             * like stock, which refuses a barrier it cannot honour (g17/command.rs:443-449),
+             * any other value is refused. */
             if (c.compute_flags & !limits.compute_flags) != 0
-                || c.prior_render > 1
+                || c.prior_render > u64::from(u32::MAX)
                 || c.prior_compute > 1
                 || c.pad != 0
                 || c.pad1 != 0
@@ -630,6 +634,28 @@ pub(crate) fn decode_packet(
     }
 
     Ok(out)
+}
+
+/// The render a compute command of `cmd` waits for through its `prior_render`, by its number in
+/// the queue's ring order (`DecodedCmd::rseq`): `prior_render` renders back from the compute, 1
+/// for the render just before it, and with it every render before that one, as stock's barrier
+/// is a prefix of the queue's renders (`Order::new`, g17/job.rs:56-107, g16/command.rs:98-139).
+/// None for a compute without one, one naming more renders than the queue has had, and a render.
+pub(crate) fn render_target(cmd: &DecodedCmd) -> Option<u64> {
+    if cmd.pkt_type != uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16 {
+        return None;
+    }
+    let back = cmd.compute.prior_render;
+    (back != 0 && back <= cmd.rseq).then(|| cmd.rseq + 1 - back)
+}
+
+/// Number `cmd` in the queue's ring order (`DecodedCmd::rseq`), `renders` being the renders
+/// before it: a render takes the next number.
+pub(crate) fn number(cmd: &mut DecodedCmd, renders: &mut u64) {
+    if cmd.pkt_type == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16 {
+        *renders += 1;
+    }
+    cmd.rseq = *renders;
 }
 
 /// Read the next packet from the shared ring with a single TOCTOU-safe copy.

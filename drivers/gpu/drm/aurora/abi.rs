@@ -109,6 +109,7 @@ pub(crate) struct AbiProfile {
     pub(crate) minor: u32,
     pub(crate) patch: u32,
     pub(crate) initdata_root_size: usize,
+    pub(crate) compute_ti_spill_launch: bool,
 }
 
 static PROFILE_CLASSIC_27_2: AbiProfile = AbiProfile {
@@ -117,6 +118,14 @@ static PROFILE_CLASSIC_27_2: AbiProfile = AbiProfile {
     minor: 2,
     patch: 0,
     initdata_root_size: 0x4000,
+    compute_ti_spill_launch: false,
+};
+
+// Stock FwAbi::V26B123G15S carries the spill word on G15
+// (9ee3121648c4, drivers/gpu/drm/asahi/g16/hw.rs:895-902).
+static PROFILE_CLASSIC_G15_27_2: AbiProfile = AbiProfile {
+    compute_ti_spill_launch: true,
+    ..PROFILE_CLASSIC_27_2
 };
 
 static PROFILE_HAL200_26_6_2: AbiProfile = AbiProfile {
@@ -125,6 +134,7 @@ static PROFILE_HAL200_26_6_2: AbiProfile = AbiProfile {
     minor: 6,
     patch: 2,
     initdata_root_size: 0xc000,
+    compute_ti_spill_launch: false,
 };
 
 pub(crate) static PROFILE_HAL300_27_0: AbiProfile = AbiProfile {
@@ -133,6 +143,7 @@ pub(crate) static PROFILE_HAL300_27_0: AbiProfile = AbiProfile {
     minor: 0,
     patch: 0,
     initdata_root_size: 0xc000,
+    compute_ti_spill_launch: false,
 };
 
 pub(crate) static PROFILE_HAL300_27_2: AbiProfile = AbiProfile {
@@ -141,6 +152,7 @@ pub(crate) static PROFILE_HAL300_27_2: AbiProfile = AbiProfile {
     minor: 2,
     patch: 0,
     initdata_root_size: 0xc000,
+    compute_ti_spill_launch: false,
 };
 
 pub(crate) static PROFILE_HAL300_27_3: AbiProfile = AbiProfile {
@@ -149,12 +161,16 @@ pub(crate) static PROFILE_HAL300_27_3: AbiProfile = AbiProfile {
     minor: 3,
     patch: 0,
     initdata_root_size: 0xc000,
+    compute_ti_spill_launch: false,
 };
 
 /// Profile of the booted firmware. Classic parts run 27.2 and G17P runs 26.6.2; on M5 the
 /// device tree's `apple,firmware-version` names the build (27.0 when it is absent).
 pub(crate) fn select_profile(spec: &ChipSpec, dev: *mut bindings::device) -> &'static AbiProfile {
     match spec.sched_tier {
+        uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_CLASSIC if spec.is_classic_g15() => {
+            &PROFILE_CLASSIC_G15_27_2
+        }
         uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_CLASSIC => &PROFILE_CLASSIC_27_2,
         uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200 => &PROFILE_HAL200_26_6_2,
         _ => {

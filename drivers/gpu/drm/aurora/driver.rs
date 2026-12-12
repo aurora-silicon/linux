@@ -28,7 +28,7 @@ pub(crate) type AuroraDrmDevice<Ctx = drm::Normal> = drm::Device<AuroraDrmDriver
 
 const INFO: drm::driver::DriverInfo = drm::driver::DriverInfo {
     major: 3,
-    minor: 2,
+    minor: 3,
     patchlevel: 0,
     name: c"aurora-agx",
     desc: c"Aurora GPU driver for Apple Silicon AGX",

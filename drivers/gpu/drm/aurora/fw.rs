@@ -9894,6 +9894,10 @@ impl Firmware {
     }
 
     #[inline]
+    pub(crate) fn compute_ti_spill_launch(&self) -> bool {
+        self.profile.compute_ti_spill_launch
+    }
+
     pub(crate) fn fw_version(&self) -> (u32, u32, u32) {
         (self.profile.major, self.profile.minor, self.profile.patch)
     }
