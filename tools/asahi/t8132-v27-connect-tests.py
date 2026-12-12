@@ -232,6 +232,13 @@ MUTATIONS = {
                                                '\t\tif (!dcp->dptxport[port].release_timed_out ||\n'
                                                '\t\t    dcp->dptxport[port].release_owed)\n',
                                                '\t\tif (!dcp->dptxport[port].release_timed_out)\n'),
+    # A cancelled HPD blink hold is dropped while typec_blink_wq can still run and apply it.
+    'blink-drop-before-disable': ('dcp',
+                                  '\tdisable_delayed_work_sync(&dcp->typec_blink_wq);\n'
+                                  '\t/* A hold cancelled here is over: the next report is applied in full. */\n'
+                                  '\tdcp_typec_blink_drop(dcp);\n',
+                                  '\tdcp_typec_blink_drop(dcp);\n'
+                                  '\tdisable_delayed_work_sync(&dcp->typec_blink_wq);\n'),
 }
 
 
@@ -451,6 +458,8 @@ struct apple_dcp {
 	bool typec_reconnect_recovery, typec_unplug_pending;
 	struct dcp_fabric_session typec_reconnect_session;
 	struct delayed_work typec_reconnect_wq, placeholder_edid_wq, typec_dropped_wq;
+	/* Ends a Type-C sink's held HPD low (dcp_typec_blink_work()) */
+	struct delayed_work typec_blink_wq;
 	struct afk_ticket t8132_release;
 	struct work_struct t8132_port_work;
 	/* What dcp_disable_typec_work() and dcp_enable_typec_work() also stop and start */
@@ -761,6 +770,13 @@ static void dpavservep_detach(struct apple_dcp *d) { (void)d; abort(); }
 static void dcp_relink_enable(void *r, bool on) { (void)r; (void)on; }
 static void dcp_hdmi_disable(struct apple_dcp *d) { (void)d; }
 static void dcp_hdmi_enable(struct apple_dcp *d) { (void)d; }
+/* A hold that disabling typec_blink_wq cancelled: dropped only once the work cannot run. */
+static unsigned int blink_drops;
+static void dcp_typec_blink_drop(struct apple_dcp *d)
+{
+	assert(d->typec_blink_wq.work.disabled && !d->typec_blink_wq.pending);
+	blink_drops++;
+}
 static void dcp_announce_arm(struct apple_dcp *d) { (void)d; abort(); }
 static bool dcp_announce_owed(void *a) { (void)a; abort(); }
 '''
@@ -1730,6 +1746,23 @@ static void compact_cases(void)
 	puts("ok compact: a live binding's calls go out, waiting for ring space outside the admission");
 }
 
+/*
+ * A Type-C sink's HPD blink hold: its work stops and starts with the other
+ * Type-C work, and a hold its disable cancelled is dropped, not applied.
+ */
+static void blink_cases(void)
+{
+	setup(&j713_27);
+	blink_drops = 0;
+	dcp->typec_blink_wq.pending = true;
+	dcp_disable_typec_work(dcp, false);
+	assert(dcp->typec_blink_wq.work.disabled == 1 && !dcp->typec_blink_wq.pending);
+	assert(blink_drops == 1);
+	dcp_enable_typec_work(dcp);
+	assert(!dcp->typec_blink_wq.work.disabled);
+	puts("ok blink: the hold's work stops and starts with the Type-C work; a cancelled hold is dropped");
+}
+
 int main(void)
 {
 	connect_cases();
@@ -1740,6 +1773,7 @@ int main(void)
 	resume_cases();
 	lifetime_cases();
 	compact_cases();
+	blink_cases();
 	puts("PASS firmware-27.2 T8132 dcpext deferred connect, revocation, DPMS, release and its fence");
 	return 0;
 }

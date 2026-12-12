@@ -9047,6 +9047,9 @@ VISIBLE_IF_KUNIT void dcp_disable_typec_work(struct apple_dcp *dcp, bool release
 		dcp_relink_enable(&dcp->relink, false);
 	disable_delayed_work_sync(&dcp->typec_relink_wq);
 	disable_delayed_work_sync(&dcp->typec_dropped_wq);
+	disable_delayed_work_sync(&dcp->typec_blink_wq);
+	/* A hold cancelled here is over: the next report is applied in full. */
+	dcp_typec_blink_drop(dcp);
 	disable_delayed_work_sync(&dcp->announce_wq);
 	cancel_work_sync(&dcp->external_stop_work);
 	cancel_delayed_work_sync(&dcp->external_stop_retry_wq);
@@ -9072,6 +9075,7 @@ VISIBLE_IF_KUNIT void dcp_enable_typec_work(struct apple_dcp *dcp)
 	enable_delayed_work(&dcp->placeholder_edid_wq);
 	enable_delayed_work(&dcp->typec_relink_wq);
 	enable_delayed_work(&dcp->typec_dropped_wq);
+	enable_delayed_work(&dcp->typec_blink_wq);
 	scoped_guard(spinlock_irqsave, &dcp->relink_lock)
 		dcp_relink_enable(&dcp->relink, true);
 	enable_delayed_work(&dcp->announce_wq);
@@ -11392,6 +11396,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 			  dcp_placeholder_edid_work);
 	INIT_DELAYED_WORK(&dcp->typec_relink_wq, dcp_typec_relink_work);
 	INIT_DELAYED_WORK(&dcp->typec_dropped_wq, dcp_typec_dropped_work);
+	INIT_DELAYED_WORK(&dcp->typec_blink_wq, dcp_typec_blink_work);
 	spin_lock_init(&dcp->relink_lock);
 	INIT_DELAYED_WORK(&dcp->announce_wq, dcp_announce_work);
 	INIT_DELAYED_WORK(&dcp->bl_fallback_wq, dcp_work_backlight_fallback);
@@ -11428,6 +11433,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	disable_delayed_work(&dcp->placeholder_edid_wq);
 	disable_delayed_work(&dcp->typec_relink_wq);
 	disable_delayed_work(&dcp->typec_dropped_wq);
+	disable_delayed_work(&dcp->typec_blink_wq);
 	disable_delayed_work(&dcp->announce_wq);
 	disable_delayed_work(&dcp->link_recovery_wq);
 	disable_work(&dcp->tb_event_work);
