@@ -2249,9 +2249,15 @@ gp100_clk_enforce_guard(struct nvkm_clk *base)
 			     : clk->sppll0_khz;
 		if (!bios || cur_uv <= 0 ||
 		    (device->volt && nvkm_volt_can_set(device->volt) && !max_uv) ||
-		    (max_uv && (u32)cur_uv > max_uv) ||
-		    nvbios_vfe_gpc_max_khz(bios, cur_uv, temp, &ceiling_khz)) {
+		    (max_uv && (u32)cur_uv > max_uv)) {
 			force_stepdown = cur_uv <= 0;
+			need_stepdown = true;
+		} else if (nvbios_vfe_gpc_max_khz(bios, cur_uv, temp, &ceiling_khz)) {
+			/*
+			 * A valid curve at the controller maximum cannot
+			 * establish headroom at the current voltage.
+			 */
+			force_stepdown = true;
 			need_stepdown = true;
 		} else {
 			ceiling_khz = min(ceiling_khz, hw_cap_khz);
