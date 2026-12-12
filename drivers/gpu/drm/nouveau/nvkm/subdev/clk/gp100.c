@@ -1961,11 +1961,11 @@ gp100_clk_plan_gpc_locked(struct gp100_clk *clk, u32 req_khz,
 	}
 
 	/*
-	 * SPPLL0 can exceed the boot clock even without GPCPLL. The
-	 * ceiling at max_uv alone cannot establish boot voltage coverage.
+	 * At a higher temperature even a divider below the boot clock
+	 * can need more than boot voltage. Check the selected rate.
 	 */
-	if (volt_rw && actual_khz > clk->boot_gpc_khz &&
-	    gp100_clk_required_uv(device, actual_khz, temp, min_uv, max_uv, &plan->req_uv))
+	if (volt_rw && gp100_clk_required_uv(device, actual_khz, temp, min_uv,
+					     max_uv, &plan->req_uv))
 		return gp100_clk_plan_safe_stepdown(clk, req_khz, ceiling_khz,
 						    true, temp, plan);
 

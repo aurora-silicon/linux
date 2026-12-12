@@ -558,9 +558,15 @@ static void test_divider_voltage(void)
 	assert(!gp100_clk_plan_gpc_locked(&c, SPPLL0, false, &plan));
 	assert(plan.safe_stepdown && plan.khz <= c.boot_gpc_khz);
 
-	/* No extra voltage is needed for the first step below boot. */
+	/* The boot rail covers a lower divider until the curve falls. */
+	b.fail_uv = 0;
 	assert(!gp100_clk_plan_gpc_locked(&c, 1080000, false, &plan));
 	assert(plan.khz == 1080000 && plan.req_uv == c.boot_uv);
+	b.low_ceiling = 1079000;
+	assert(!gp100_clk_plan_gpc_locked(&c, 1080000, false, &plan));
+	assert(plan.khz == 1080000 && plan.req_uv >= b.threshold_uv);
+	assert(!gp100_clk_apply_plan_locked(&c, &plan, GP100_APPLY_AUTO));
+	assert(c.cur_khz == 1080000 && v.writes == 1 && v.uv == v.readback);
 
 	/* Read-only control still uses the measured rail. */
 	v.read_only = true;
