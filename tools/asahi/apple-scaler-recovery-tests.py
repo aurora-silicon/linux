@@ -60,6 +60,7 @@ struct device { int unused; };
 struct dev_pm_domain_list;
 struct reset_control { int unused; };
 struct v4l2_device { int unused; };
+struct media_device { int unused; };
 struct v4l2_ctrl_handler { int unused; };
 struct video_device { int unused; };
 struct v4l2_m2m_dev { int unused; };

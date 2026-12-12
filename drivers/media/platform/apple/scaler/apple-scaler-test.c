@@ -2859,9 +2859,9 @@ static void asc_test_msr23_film_grain_per_frame(struct kunit *test)
 static void asc_test_msr23_film_grain_scaling_lut(struct kunit *test)
 {
 	struct msr23_job job = {};
-	struct msr23_out out = {};
+	struct msr23_built out = {};
 	struct v4l2_ctrl_av1_film_grain *fg = &job.film_grain;
-	u8 *img;
+	u32 *img;
 	u32 w;
 
 	img = kunit_kzalloc(test, MSR23_IMG_LEN, GFP_KERNEL);
