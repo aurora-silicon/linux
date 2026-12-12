@@ -30,7 +30,9 @@
 #include <core/option.h>
 #include <subdev/acr.h>
 #include <subdev/bar.h>
+#include <subdev/bios.h>
 #include <subdev/bios/extdev.h>
+#include <subdev/bios/vfe.h>
 #include <subdev/devinit.h>
 #include <subdev/gsp.h>
 #include <subdev/iccsense.h>
@@ -456,6 +458,175 @@ gp102_pmu_restore_preos(struct gp102_pmu *gp102)
 		nvkm_devinit_preos(device->devinit);
 }
 
+static void gp102_pmu_fini(struct nvkm_pmu *pmu);
+
+static int
+gp102_pmu_vfe_var_cmd(struct nvkm_pmu *pmu, u8 command, u32 scratch)
+{
+	struct nv_pmu_rpc_perf_board_obj_grp_cmd *rpc;
+	const u32 size = struct_size(rpc, scratch, scratch / 4);
+	int ret;
+
+	rpc = kzalloc(size, GFP_KERNEL);
+	if (!rpc)
+		return -ENOMEM;
+
+	rpc->hdr.unit_id = NV_PMU_UNIT_PERF;
+	rpc->hdr.function = NV_PMU_PERF_RPC_BOARD_OBJ_GRP_CMD;
+	rpc->class_id = NV_PMU_PERF_CLASS_VFE_VAR;
+	rpc->command = command;
+
+	ret = gp102_pmu_rpc(pmu, NV_PMU_UNIT_PERF, rpc, size);
+	if (!ret && rpc->hdr.flcn_status) {
+		nvkm_debug(&pmu->subdev, "VFE_VAR cmd %u: flcn_status=0x%02x\n",
+			   command, rpc->hdr.flcn_status);
+		ret = -EIO;
+	}
+
+	kfree(rpc);
+	return ret;
+}
+
+/* Write a group header naming object 0 only; leaves the object zeroed. */
+static void
+gp102_pmu_vfe_var_hdr(struct gp102_pmu *gp102, u32 off, u32 obj_size)
+{
+	nvkm_fo64(gp102->ss_mem, off, 0, (NV_PMU_VFE_VAR_HDR_SIZE + obj_size) / 8);
+	nvkm_kmap(gp102->ss_mem);
+	nvkm_wo32(gp102->ss_mem, off + 0x00, NV_PMU_BOARD_OBJ_GRP_TYPE_E255 |
+					     NV_PMU_PERF_CLASS_VFE_VAR << 16);
+	nvkm_wo32(gp102->ss_mem, off + 0x04, 1); /* object slots */
+	nvkm_wo32(gp102->ss_mem, off + 0x08, BIT(0)); /* object mask */
+	nvkm_wo32(gp102->ss_mem, off + NV_PMU_VFE_VAR_HDR_SIZE,
+		  NV_PMU_VFE_VAR_TYPE_FUSE);
+	nvkm_done(gp102->ss_mem);
+}
+
+static void
+gp102_pmu_vfe_fuse_seg(struct gp102_pmu *gp102, u32 off,
+		       const struct nvbios_vfield *vf)
+{
+	nvkm_wo32(gp102->ss_mem, off + 0x00, 1); /* one segment */
+	nvkm_wo32(gp102->ss_mem, off + 0x04, 1); /* a register */
+	nvkm_wo32(gp102->ss_mem, off + 0x08, vf->lo | (u32)vf->hi << 8);
+	nvkm_wo32(gp102->ss_mem, off + 0x0c, vf->addr);
+}
+
+/* Both the returned version and the firmware's check must agree. */
+static bool
+gp102_pmu_vfe_fuse_valid(const struct nvbios_vfe_fuse *fuse, u32 ver, u32 raw, s32 val)
+{
+	if (!fuse->is_signed && raw >= BIT_ULL(fuse->val.hi - fuse->val.lo + 1))
+		return false;
+
+	return (ver & 0xff) == fuse->expected_ver && !(ver & 0xff00) &&
+	       raw && nvbios_vfe_fuse_valid(fuse, val);
+}
+
+static int
+gp102_pmu_vfe_fuse_read(struct gp102_pmu *gp102, u8 idx,
+			const struct nvbios_vfe_fuse *fuse, s32 *val)
+{
+	struct nvkm_pmu *pmu = &gp102->base;
+	struct nvkm_subdev *subdev = &pmu->subdev;
+	struct nvkm_bar *bar = subdev->device->bar;
+	u32 off = NV_PMU_SS_OFF_VFE_VAR_SET;
+	u32 eff, raw, ver;
+	int ret;
+
+	if (gp102_pmu_device_lost(subdev->device))
+		return -ENODEV;
+	gp102_pmu_vfe_var_hdr(gp102, off, NV_PMU_VFE_VAR_SET_SIZE);
+	off += NV_PMU_VFE_VAR_HDR_SIZE;
+	nvkm_kmap(gp102->ss_mem);
+	nvkm_wo32(gp102->ss_mem, off + 0x004, fuse->rmin);
+	nvkm_wo32(gp102->ss_mem, off + 0x008, fuse->rmax);
+	nvkm_wo32(gp102->ss_mem, off + 0x144, fuse->is_signed);
+	nvkm_wo32(gp102->ss_mem, off + 0x148, fuse->def);
+	nvkm_wo32(gp102->ss_mem, off + 0x14c, fuse->is_signed |
+					      (u32)fuse->expected_ver << 8 |
+					      BIT(24)); /* check version */
+	nvkm_wo32(gp102->ss_mem, off + 0x150, (u32)fuse->use_default << 8);
+	nvkm_wo32(gp102->ss_mem, off + 0x154, fuse->scale);
+	nvkm_wo32(gp102->ss_mem, off + 0x158, fuse->offset);
+	nvkm_wo32(gp102->ss_mem, off + 0x15c, fuse->val.id |
+					      (u32)fuse->ver.id << 8);
+	gp102_pmu_vfe_fuse_seg(gp102, off + 0x160, &fuse->val);
+	gp102_pmu_vfe_fuse_seg(gp102, off + 0x1a0, &fuse->ver);
+	nvkm_done(gp102->ss_mem);
+	nvkm_bar_flush(bar);
+
+	ret = gp102_pmu_vfe_var_cmd(pmu, NV_PMU_BOARD_OBJ_GRP_CMD_SET,
+				    NV_PMU_VFE_VAR_SET_SIZE);
+	if (ret)
+		return ret;
+
+	if (gp102_pmu_device_lost(subdev->device))
+		return -ENODEV;
+	off = NV_PMU_SS_OFF_VFE_VAR_STATUS;
+	gp102_pmu_vfe_var_hdr(gp102, off, NV_PMU_VFE_VAR_STATUS_SIZE);
+	nvkm_bar_flush(bar);
+
+	ret = gp102_pmu_vfe_var_cmd(pmu, NV_PMU_BOARD_OBJ_GRP_CMD_GET_STATUS,
+				    NV_PMU_VFE_VAR_STATUS_SIZE);
+	if (ret)
+		return ret;
+
+	if (gp102_pmu_device_lost(subdev->device))
+		return -ENODEV;
+	off += NV_PMU_VFE_VAR_HDR_SIZE;
+	nvkm_kmap(gp102->ss_mem);
+	eff = nvkm_ro32(gp102->ss_mem, off + 0x10);
+	raw = nvkm_ro32(gp102->ss_mem, off + 0x18);
+	ver = nvkm_ro32(gp102->ss_mem, off + 0x1c);
+	nvkm_done(gp102->ss_mem);
+
+	nvkm_debug(subdev, "VFE var %u version %u/%u%s\n",
+		   idx, ver & 0xff, fuse->expected_ver,
+		   ver & 0xff00 ? ", mismatch" : "");
+
+	/*
+	 * The V/F curve trusts this value with the core voltage, so a read
+	 * that is not plainly good keeps the worst-bin curve instead.
+	 */
+	if (!gp102_pmu_vfe_fuse_valid(fuse, ver, raw, eff))
+		return -ERANGE;
+
+	*val = eff;
+	return 0;
+}
+
+/*
+ * The speed-bin fuse that selects this GPU's V/F curve is only readable by
+ * the PMU.  Without it the VFE evaluator assumes the slowest bin.
+ */
+static void
+gp102_pmu_vfe_fuses(struct gp102_pmu *gp102)
+{
+	struct nvkm_subdev *subdev = &gp102->base.subdev;
+	struct nvkm_bios *bios = subdev->device->bios;
+	struct nvbios_vfe_fuse fuse;
+	int ret;
+	s32 val;
+	u8 i;
+
+	for (i = 0; (ret = nvbios_vfe_fuse_parse(bios, i, &fuse)) != -ENOENT; i++) {
+		if (ret)
+			continue;
+
+		ret = gp102_pmu_vfe_fuse_read(gp102, i, &fuse, &val);
+		if (!ret)
+			ret = nvbios_vfe_set_fuse_val(bios, i, val);
+		if (ret) {
+			nvbios_vfe_clear_fuse_vals(bios);
+			nvkm_warn(subdev, "VFE fuse %u unreadable (%d); assuming slowest speed bin\n",
+				  i, ret);
+			return;
+		}
+		nvkm_info(subdev, "using validated VFE fuse %u\n", i);
+	}
+}
+
 static int
 gp102_pmu_init(struct nvkm_pmu *pmu)
 {
@@ -468,6 +639,9 @@ gp102_pmu_init(struct nvkm_pmu *pmu)
 	s64 elapsed;
 	u64 ss_va;
 	int ret;
+
+	/* A resume that falls back to PRE_OS must drop the previous curve. */
+	nvbios_vfe_clear_fuse_vals(device->bios);
 
 	if (!nvkm_acr_managed_falcon(device, NVKM_ACR_LSF_PMU)) {
 		nvkm_debug(subdev, "PMU not ACR-managed; leaving PRE_OS active\n");
@@ -603,6 +777,13 @@ gp102_pmu_init(struct nvkm_pmu *pmu)
 			  ret);
 		gp102_pmu_restore_preos(gp102);
 		return ret;
+	}
+
+	gp102_pmu_vfe_fuses(gp102);
+	if (gp102_pmu_device_lost(device)) {
+		nvbios_vfe_clear_fuse_vals(device->bios);
+		gp102_pmu_fini(pmu);
+		return -ENODEV;
 	}
 
 	if (device->ltc) {

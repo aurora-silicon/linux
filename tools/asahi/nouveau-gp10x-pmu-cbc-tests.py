@@ -46,7 +46,7 @@ def build_source(mutation: str | None) -> str:
     recovery = extract_block(
         pmu_c_txt,
         "static bool\ngp102_pmu_device_lost(",
-        "static int\ngp102_pmu_init(",
+        "static void gp102_pmu_fini(",
     )
     pmu_rpc_fn = extract_block(
         pmu_c_txt,
