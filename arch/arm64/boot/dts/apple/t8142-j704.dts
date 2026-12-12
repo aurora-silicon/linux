@@ -470,6 +470,31 @@
 
 &sleep {
 	apple,display-coprocessors = <&dcp &dcpext0 &dcpext1>;
+	/* The SD reader's port (ADT pci-bridge2 function-perst and function-clkreq) */
+	apple,sd-perst = <&pinctrl_ap 194 GPIO_ACTIVE_LOW>;
+	apple,sd-clkreq = <166 2>;
+};
+
+/*
+ * The SD reader's link on port 2 (ADT /arm-io/apcie reg 20 and 22, and the root port's
+ * configuration space) runs on the shared block too: the sleep controller trains it again
+ * after a deep sleep, with the tables the loader publishes from pci-bridge2.
+ */
+&apcie_shared {
+	reg = <0x4 0x8c000000 0x0 0x4000>,
+	      <0x4 0x8f000000 0x0 0x40000>,
+	      <0x4 0x8f040000 0x0 0x20000>,
+	      <0x4 0x8e000000 0x0 0x24000>,
+	      <0x4 0x88028000 0x0 0x8000>,
+	      <0x4 0x8f010000 0x0 0x4000>,
+	      <0x1c 0xb0000000 0x0 0x1000>,
+	      <0x4 0x8d044000 0x0 0x4000>,
+	      <0x4 0x8a028000 0x0 0x8000>,
+	      <0x4 0x8f018000 0x0 0x4000>,
+	      <0x1c 0xb0010000 0x0 0x1000>;
+	reg-names = "rc", "phy-block", "phy-ip", "axi2af",
+		    "radio-port", "radio-lane", "radio-cfg", "clkgen",
+		    "sd-port", "sd-lane", "sd-cfg";
 };
 
 &hpm0 {
