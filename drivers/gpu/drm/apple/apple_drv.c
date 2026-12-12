@@ -744,11 +744,15 @@ static void apple_crtc_atomic_enable(struct drm_crtc *crtc,
 	     dcp_external_pipe_off(apple_crtc->dcp))) {
 		/* The HPD of the link dcp_poweron() reconnects precedes our mode set. */
 		WRITE_ONCE(dcp->typec_enable_pending, true);
-		dcp_poweron(apple_crtc->dcp);
+		ret = dcp_poweron(apple_crtc->dcp);
+		if (ret)
+			goto failed;
 		crtc_state->color_mgmt_changed = true;
 	} else if (crtc_state->active && drm_atomic_crtc_needs_modeset(crtc_state)) {
 		/* A cable generation can change while the CRTC stays active. */
-		dcp_external_recover(to_apple_crtc(crtc)->dcp);
+		ret = dcp_external_recover(to_apple_crtc(crtc)->dcp);
+		if (ret)
+			goto failed;
 	}
 	if (crtc_state->active) {
 		ret = dcp_crtc_atomic_modeset(crtc, commit);

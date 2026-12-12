@@ -14,6 +14,7 @@
 #include <linux/suspend.h>
 #include <linux/soc/apple/display.h>
 #include <linux/soc/apple/dp-tunnel.h>
+#include <linux/soc/apple/pmp-report.h>
 #include <linux/soc/apple/t8132.h>
 #include <linux/usb/typec_altmode.h>
 #include <linux/usb/typec_dp.h>
@@ -22,6 +23,7 @@
 #include <drm/drm_file.h>
 
 #include <kunit/static_stub.h>
+#include <kunit/visibility.h>
 
 #include "afk.h"
 #include "cec.h"
@@ -817,6 +819,12 @@ static int dcp_typec_route_activate(struct apple_dcp_typec_route *route,
 		ret = iomfb_m4_ext_idle_wake(dcp);
 	if (ret)
 		return ret;
+	ret = dcp_fabric_pmp_assert(dcp, "Type-C route");
+	if (ret) {
+		dcp_ext_idle_kick(dcp);
+		iomfb_m4_ext_idle_release(dcp);
+		return ret;
+	}
 
 	dcp_firmware_metadata_connection(dcp, READ_ONCE(dcp->typec_generation), false);
 
@@ -827,6 +835,7 @@ static int dcp_typec_route_activate(struct apple_dcp_typec_route *route,
 	 */
 	ret = dcp_dptx_disconnect(dcp, 0);
 	if (ret) {
+		dcp_fabric_pmp_idle(dcp);
 		dcp_ext_idle_kick(dcp);
 		iomfb_m4_ext_idle_release(dcp);
 		return ret;
@@ -836,6 +845,7 @@ static int dcp_typec_route_activate(struct apple_dcp_typec_route *route,
 		ret = mux_control_deselect(dcp->fixed_xbar);
 		dcp->fixed_route_selected = false;
 		if (ret) {
+			dcp_fabric_pmp_idle(dcp);
 			dcp_ext_idle_kick(dcp);
 			iomfb_m4_ext_idle_release(dcp);
 			return ret;
@@ -910,6 +920,7 @@ static int dcp_typec_route_activate(struct apple_dcp_typec_route *route,
 					"failed to restore fixed display route: %d\n",
 					restore_ret);
 		}
+		dcp_fabric_pmp_idle(dcp);
 		dcp_ext_idle_kick(dcp);
 		iomfb_m4_ext_idle_release(dcp);
 		return ret;
@@ -1147,6 +1158,7 @@ static int dcp_typec_route_deactivate(struct apple_dcp_typec_route *route)
 	}
 
 	iomfb_m4_ext_idle_release(dcp);
+	dcp_fabric_pmp_idle(dcp);
 	return 0;
 }
 
@@ -1320,6 +1332,8 @@ static bool dcp_hdmi_sample(struct apple_dcp *dcp, u64 generation, int level)
 	}
 	spin_unlock_irqrestore(&dcp->hdmi_presence_lock, flags);
 	dcp_hdmi_schedule(dcp);
+	if (!level)
+		dcp_fabric_pmp_idle(dcp);
 	return accepted;
 }
 
@@ -1594,10 +1608,282 @@ static void dcp_hdmi_recheck_work(struct work_struct *work)
 	mod_delayed_work(system_freezable_wq, &dcp->hdmi_recheck_wq, 0);
 }
 
+/*
+ * Idle PMP power-request withdrawal for display processors whose only
+ * power-domains entry is an acknowledged PMP report entry (e.g. T600x/T602x/
+ * T8112 dcp and dcpext; M3/M4/M5 manage idle via dcp_ext_idle_* instead).
+ *
+ * The PMP holds the display processor's power domain active while its report
+ * request bit is set. Withdrawing that request when an external pipeline has
+ * no attached display — or when an internal panel's hardware pipe has powered
+ * off (hard DPMS; soft-DPMS panels keep the pipe active and retain their
+ * request) — lets the PMP drop the idle domain without unbinding the driver.
+ * System sleep, hibernation freeze, and driver unbind restore the request
+ * before handing control back to the platform or firmware.
+ */
+static int dcp_hdmi_hpd_value(struct apple_dcp *dcp)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_hdmi_hpd_value, dcp);
+	return gpiod_get_value_cansleep(dcp->hdmi_hpd);
+}
+
+VISIBLE_IF_KUNIT int dcp_pmp_entry_request(const struct device_node *entry, bool on)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_pmp_entry_request, entry, on);
+	return apple_pmp_report_entry_request(entry, on);
+}
+
+static bool dcp_pmp_busy_external(struct apple_dcp *dcp)
+{
+	struct apple_connector *con;
+
+	/*
+	 * A retained session whose stop is outstanding or failed stays owned
+	 * (dcp_external_stop_locked()); keep the vote as route deactivation
+	 * keeps the route (dcp_typec_route_deactivate()).
+	 */
+	if (dcp_is_retained_external(dcp) &&
+	    (READ_ONCE(dcp->external_error) ||
+	     (READ_ONCE(dcp->external_power_attempted) &&
+	      !READ_ONCE(dcp->external_stopped))))
+		return true;
+	if (READ_ONCE(dcp->active_typec_route))
+		return true;
+	if (READ_ONCE(dcp->typec_cable_connected))
+		return true;
+	if (READ_ONCE(dcp->peer_reserved) || READ_ONCE(dcp->peer_owner))
+		return true;
+	if (dcp->hdmi_hpd) {
+		if (dcp_hdmi_settle_enabled(dcp)) {
+			unsigned long flags;
+			enum dcp_fabric_presence_state state;
+
+			spin_lock_irqsave(&dcp->hdmi_presence_lock, flags);
+			state = dcp->hdmi_presence.state;
+			spin_unlock_irqrestore(&dcp->hdmi_presence_lock, flags);
+			if (state != DCP_FABRIC_ABSENT)
+				return true;
+		} else if (dcp_hdmi_hpd_value(dcp) != 0) {
+			return true;
+		}
+	}
+	con = READ_ONCE(dcp->connector);
+	if (con && READ_ONCE(con->connected))
+		return true;
+	con = READ_ONCE(dcp->fixed_connector);
+	if (con && READ_ONCE(con->connected))
+		return true;
+	return false;
+}
+
+static int dcp_pmp_write_locked(struct apple_dcp *dcp, bool on, const char *why)
+{
+	int ret;
+
+	lockdep_assert_held(&dcp->pmp_req_lock);
+	ret = dcp_pmp_entry_request(dcp->pmp_req_entry, on);
+	if (!ret) {
+		dcp->pmp_req_state = on ? DCP_PMP_ASSERTED : DCP_PMP_WITHDRAWN;
+		return 0;
+	}
+	if (!on && ret == -EBUSY) {
+		dev_dbg(dcp->dev, "PMP request withdraw skipped (%s): %d\n",
+			why, ret);
+		return ret;
+	}
+	/*
+	 * A withdraw timeout means the request bit was cleared but the PMP did
+	 * not acknowledge dropping it in time. Re-assert so the hardware state
+	 * stays defined rather than leaving a dangling withdrawal.
+	 */
+	if (!on && ret == -ETIMEDOUT)
+		dcp_pmp_entry_request(dcp->pmp_req_entry, true);
+	dcp->pmp_req_state = DCP_PMP_UNKNOWN;
+	dev_warn(dcp->dev, "PMP request %s failed (%s): %d\n",
+		 on ? "assert" : "withdraw", why, ret);
+	return ret;
+}
+
+static void dcp_pmp_work(struct work_struct *work)
+{
+	struct apple_dcp *dcp = container_of(to_delayed_work(work),
+					     struct apple_dcp, pmp_req_wq);
+	unsigned long until;
+
+	guard(mutex)(&dcp->pmp_req_lock);
+	if (!dcp->pmp_req_entry || dcp->pmp_req_state == DCP_PMP_WITHDRAWN)
+		return;
+	if (dcp->pmp_req_crtc_on)
+		return;
+	if (!dcp->pmp_req_internal && dcp_pmp_busy_external(dcp))
+		return;
+
+	until = dcp->pmp_req_asserted + msecs_to_jiffies(DCP_PMP_IDLE_MS);
+	if (time_before(jiffies, until)) {
+		mod_delayed_work(system_freezable_wq, &dcp->pmp_req_wq,
+				 until - jiffies);
+		return;
+	}
+
+	if (!dcp_pmp_write_locked(dcp, false,
+				  dcp->pmp_req_internal ? "display pipe off" :
+							  "no display"))
+		dev_dbg(dcp->dev, "PMP request withdrawn: %s\n",
+			dcp->pmp_req_internal ? "display pipe off" :
+						"no display");
+}
+
+static void dcp_pmp_release(void *data)
+{
+	struct apple_dcp *dcp = data;
+	struct device_node *entry;
+
+	disable_delayed_work_sync(&dcp->pmp_req_wq);
+	scoped_guard(mutex, &dcp->pmp_req_lock) {
+		entry = dcp->pmp_req_entry;
+		if (entry && dcp->pmp_req_state != DCP_PMP_ASSERTED)
+			dcp_pmp_write_locked(dcp, true, "driver remove");
+		WRITE_ONCE(dcp->pmp_req_entry, NULL);
+	}
+	of_node_put(entry);
+}
+
+int dcp_fabric_pmp_probe(struct apple_dcp *dcp)
+{
+	bool internal = dcp->panel_identity && !dcp->dcpext;
+	struct device_node *entry;
+	int count, ret;
+
+	/*
+	 * Restrict to display processors whose sole power-domains entry is an
+	 * acknowledged PMP report entry. Internal panels that also carry PMGR
+	 * or multi-domain entries stay untouched.
+	 */
+	count = of_count_phandle_with_args(dcp->dev->of_node, "power-domains",
+					   "#power-domain-cells");
+	if (count != 1)
+		return 0;
+
+	entry = of_parse_phandle(dcp->dev->of_node, "power-domains", 0);
+	if (!entry)
+		return 0;
+	if (!of_device_is_compatible(entry, "apple,t6000-pmp-v2-report-entry") ||
+	    of_property_read_bool(entry, "apple,no-ack")) {
+		of_node_put(entry);
+		return 0;
+	}
+
+	scoped_guard(mutex, &dcp->pmp_req_lock) {
+		WRITE_ONCE(dcp->pmp_req_entry, entry);
+		dcp->pmp_req_state = DCP_PMP_ASSERTED;
+		dcp->pmp_req_asserted = jiffies;
+		dcp->pmp_req_internal = internal;
+		dcp->pmp_req_crtc_on = internal;
+	}
+
+	ret = devm_add_action_or_reset(dcp->dev, dcp_pmp_release, dcp);
+	if (ret)
+		return ret;
+
+	return 0;
+}
+
+int dcp_fabric_pmp_assert(struct apple_dcp *dcp, const char *why)
+{
+	int ret = 0;
+
+	if (!READ_ONCE(dcp->pmp_req_entry))
+		return 0;
+
+	scoped_guard(mutex, &dcp->pmp_req_lock) {
+		dcp->pmp_req_asserted = jiffies;
+		if (dcp->pmp_req_state != DCP_PMP_ASSERTED)
+			ret = dcp_pmp_write_locked(dcp, true, why);
+	}
+	cancel_delayed_work(&dcp->pmp_req_wq);
+	return ret;
+}
+
+int dcp_fabric_pmp_crtc_on(struct apple_dcp *dcp)
+{
+	int ret = 0;
+
+	if (!READ_ONCE(dcp->pmp_req_entry))
+		return 0;
+
+	scoped_guard(mutex, &dcp->pmp_req_lock) {
+		dcp->pmp_req_asserted = jiffies;
+		if (dcp->pmp_req_state != DCP_PMP_ASSERTED)
+			ret = dcp_pmp_write_locked(dcp, true, "CRTC enable");
+		if (!ret)
+			dcp->pmp_req_crtc_on = true;
+	}
+	cancel_delayed_work(&dcp->pmp_req_wq);
+	return ret;
+}
+
+void dcp_fabric_pmp_crtc_off(struct apple_dcp *dcp, bool stop_confirmed)
+{
+	if (!READ_ONCE(dcp->pmp_req_entry))
+		return;
+
+	scoped_guard(mutex, &dcp->pmp_req_lock) {
+		if (dcp->pmp_req_internal && !stop_confirmed)
+			return;
+		dcp->pmp_req_crtc_on = false;
+	}
+	dcp_fabric_pmp_idle(dcp);
+}
+
+void dcp_fabric_pmp_idle(struct apple_dcp *dcp)
+{
+	if (!READ_ONCE(dcp->pmp_req_entry))
+		return;
+
+	mod_delayed_work(system_freezable_wq, &dcp->pmp_req_wq,
+			 msecs_to_jiffies(DCP_PMP_IDLE_MS));
+}
+
+void dcp_fabric_pmp_stop(struct apple_dcp *dcp, const char *why)
+{
+	if (!READ_ONCE(dcp->pmp_req_entry))
+		return;
+
+	disable_delayed_work_sync(&dcp->pmp_req_wq);
+	guard(mutex)(&dcp->pmp_req_lock);
+	dcp->pmp_req_asserted = jiffies;
+	if (dcp->pmp_req_state != DCP_PMP_ASSERTED)
+		dcp_pmp_write_locked(dcp, true, why);
+}
+
+void dcp_fabric_pmp_resume(struct apple_dcp *dcp)
+{
+	if (!READ_ONCE(dcp->pmp_req_entry))
+		return;
+
+	scoped_guard(mutex, &dcp->pmp_req_lock) {
+		dcp->pmp_req_state = DCP_PMP_UNKNOWN;
+		dcp->pmp_req_asserted = jiffies;
+	}
+	dcp_fabric_pmp_idle(dcp);
+}
+
+void dcp_fabric_pmp_start(struct apple_dcp *dcp)
+{
+	if (!READ_ONCE(dcp->pmp_req_entry))
+		return;
+
+	enable_delayed_work(&dcp->pmp_req_wq);
+	dcp_fabric_pmp_idle(dcp);
+}
+
 static void dcp_hybrid_work(struct work_struct *work);
 
 void dcp_fabric_init(struct apple_dcp *dcp)
 {
+	mutex_init(&dcp->pmp_req_lock);
+	INIT_DELAYED_WORK(&dcp->pmp_req_wq, dcp_pmp_work);
+	disable_delayed_work(&dcp->pmp_req_wq);
 	spin_lock_init(&dcp->hdmi_presence_lock);
 	dcp->hdmi_presence.state = DCP_FABRIC_ABSENT;
 	dcp->hdmi_presence_prev = DCP_FABRIC_ABSENT;
@@ -6117,7 +6403,7 @@ static int dcp_hdmi_read_hpd(void *ctx)
 {
 	struct apple_dcp *dcp = ctx;
 
-	return gpiod_get_value_cansleep(dcp->hdmi_hpd);
+	return dcp_hdmi_hpd_value(dcp);
 }
 
 static void dcp_hdmi_wait(void *ctx, unsigned int ms)
@@ -6161,7 +6447,14 @@ static bool dcp_hdmi_connect_fixed(void *ctx)
 {
 	struct apple_dcp *dcp = ctx;
 	bool released_low = false;
-	int ret = dcp_fixed_output_select(dcp);
+	int ret;
+
+	ret = dcp_fabric_pmp_assert(dcp, "HDMI connect");
+	if (ret) {
+		dcp_hdmi_connect_failed(dcp, ret);
+		return false;
+	}
+	ret = dcp_fixed_output_select(dcp);
 
 	/*
 	 * A new HDMI attach gets its own retries. The converter's HPD pulses
@@ -6370,6 +6663,11 @@ void dcp_fabric_hdmi_retry(struct apple_dcp *dcp)
 		return;
 	}
 	dev_info(dcp->dev, "display retry: connecting the HDMI display again\n");
+	ret = dcp_fabric_pmp_assert(dcp, "HDMI connect");
+	if (ret) {
+		dcp_hdmi_connect_failed(dcp, ret);
+		return;
+	}
 	/* Releases a half-made connection; a no-op otherwise. */
 	ret = dcp_dptx_disconnect(dcp, 0);
 	if (ret) {
@@ -6569,7 +6867,7 @@ static void dcp_hdmi_update_locked(struct apple_dcp *dcp, bool from_irq)
 {
 	unsigned long flags;
 	u64 generation = 0;
-	int level = 0, last;
+	int level = 0, last, ret;
 	bool changed, track = false;
 
 	lockdep_assert_held(&dcp_typec_fabric_lock);
@@ -6577,8 +6875,30 @@ static void dcp_hdmi_update_locked(struct apple_dcp *dcp, bool from_irq)
 		spin_lock_irqsave(&dcp->hdmi_presence_lock, flags);
 		generation = dcp->hdmi_presence.generation;
 		spin_unlock_irqrestore(&dcp->hdmi_presence_lock, flags);
-		level = gpiod_get_value_cansleep(dcp->hdmi_hpd);
+		level = dcp_hdmi_hpd_value(dcp);
 		track = dcp_hdmi_sample(dcp, generation, level);
+		if (level != 0) {
+			ret = dcp_fabric_pmp_assert(dcp, "HDMI HPD");
+			if (ret) {
+				if (level > 0)
+					dcp_hdmi_connect_failed(dcp, ret);
+				return;
+			}
+		}
+	} else if (dcp->hdmi_hpd) {
+		level = dcp_hdmi_hpd_value(dcp);
+		if (level == 0) {
+			dcp_fabric_pmp_idle(dcp);
+		} else {
+			ret = dcp_fabric_pmp_assert(dcp, "HDMI HPD");
+			if (ret) {
+				if (level > 0)
+					dcp_hdmi_connect_failed(dcp, ret);
+				return;
+			}
+			if (level < 0)
+				return;
+		}
 	}
 	last = dcp_fabric_run_hdmi(&dcp_hdmi_ops, dcp, from_irq);
 	if (!track || last < 0 || (last > 0) == (level > 0))
@@ -6739,4 +7059,5 @@ int dcp_typec_test_link(struct platform_device *pdev, bool enabled)
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)
 #include "dcp-fabric-topology-test.c"
+#include "dcp-fabric-pmp-test.c"
 #endif

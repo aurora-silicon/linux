@@ -5586,8 +5586,7 @@ int dcp_takeover_trial(struct platform_device *pdev, const char **reason)
 		return -ENOMEM;
 	}
 
-	dcp_poweron(pdev);
-	if (dcp->crashed || d->poweron_result) {
+	if (dcp_poweron(pdev) || dcp->crashed || d->poweron_result) {
 		*reason = dcp->crashed ? "dcp-crashed-in-poweron" : "poweron-failed";
 		goto out;
 	}
@@ -7297,8 +7296,12 @@ static int dcp_crtc_modeset(struct drm_crtc *crtc,
 
 	if (READ_ONCE(dcp->ext272_pipe_off)) {
 		crtc_state = drm_atomic_get_new_crtc_state(commit, crtc);
-		if (crtc_state && crtc_state->active)
-			dcp_poweron(to_apple_crtc(crtc)->dcp);
+		if (crtc_state && crtc_state->active) {
+			int err = dcp_poweron(to_apple_crtc(crtc)->dcp);
+
+			if (err)
+				return err;
+		}
 	}
 
 	/* Disconnect cannot pass the admission check before these RPCs finish. */
@@ -7582,7 +7585,8 @@ static void dcp_desktop_ext_repower(struct apple_dcp *dcp, struct drm_crtc *crtc
 		return;
 	}
 	dev_dbg(dcp->dev, "re-powering the external pipe of an active CRTC\n");
-	dcp_poweron(to_apple_crtc(crtc)->dcp);
+	if (dcp_poweron(to_apple_crtc(crtc)->dcp))
+		return;
 	dcp_crtc_atomic_modeset(crtc, commit);
 }
 
