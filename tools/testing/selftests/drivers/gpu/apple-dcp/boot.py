@@ -364,15 +364,18 @@ static int of_property_read_variable_u32_array(const struct device_node *np, con
     int cells = of_property_count_u32_elems(np, name);
     const u32 *src;
 
-    if (cells < min || cells > max)
+    if (cells < min || (max && cells > max))
         return -EINVAL;
+    /* A zero maximum reads just the requested prefix, as in drivers/of/property.c. */
+    if (!max)
+        cells = min;
     src = !strcmp(name, "apple,firmware-version") ? np->fw : np->compat;
     memcpy(out, src, cells * sizeof(*out));
     return cells;
 }
 static int of_property_read_u32_array(const struct device_node *np, const char *name, u32 *out, int n)
 {
-    int ret = of_property_read_variable_u32_array(np, name, out, n, n);
+    int ret = of_property_read_variable_u32_array(np, name, out, n, 0);
 
     return ret < 0 ? ret : 0;
 }
