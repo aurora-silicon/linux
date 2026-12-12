@@ -5275,6 +5275,12 @@ Kernel parameters
 				on: Turn realloc on
 		realloc		same as realloc=on
 		noari		do not use PCIe ARI.
+		noiovbars	[PCI_IOV] Skip VF BAR sizing and disable SR-IOV
+				on devices that PCI identifies as Thunderbolt
+				or that sit behind a bridge identified as
+				Thunderbolt. This can leave more window space
+				for physical functions. A USB4 tunnel without
+				such identification is unaffected.
 		noats		[PCIE, Intel-IOMMU, AMD-IOMMU]
 				do not use PCIe ATS (and IOMMU device IOTLB).
 		pcie_scan_all	Scan all possible PCIe devices.  Otherwise we

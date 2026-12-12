@@ -148,7 +148,7 @@ static bool pcie_ats_disabled;
 /* If set, the PCI config space of each device is printed during boot. */
 bool pci_early_dump;
 
-/* If set, SR-IOV VF BARs are never sized; see pci=noiovbars in iov.c. */
+/* If set, skip VF BARs on Thunderbolt-attached devices; see pci=noiovbars in iov.c. */
 bool pci_noiovbars;
 
 bool pci_ats_disabled(void)
