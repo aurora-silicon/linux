@@ -596,6 +596,145 @@ static int __maybe_unused xts_decrypt(struct skcipher_request *req)
 	return skcipher_walk_done(&walk, 0);
 }
 
+#ifdef USE_V8_CRYPTO_EXTENSIONS
+#define ARM64_XTS_TWEAK_BATCH 16U
+
+static void arm64_ce_aes_xts_plain64_fallback(const u32 *rk1, const u32 *rk2,
+					      int rounds, u8 *dst,
+					      const u8 *src,
+					      unsigned int nbytes,
+					      unsigned int sector_size,
+					      u64 *iv_sector, u64 iv_step,
+					      bool encrypt, __le64 *tweaks)
+{
+	u8 *tw = (u8 *)tweaks;
+
+	while (nbytes >= sector_size) {
+		tweaks[0] = cpu_to_le64(*iv_sector);
+		tweaks[1] = 0;
+		if (encrypt)
+			ce_aes_xts_encrypt(dst, src, rk1, rounds,
+					   sector_size, rk2, tw, 1);
+		else
+			ce_aes_xts_decrypt(dst, src, rk1, rounds,
+					   sector_size, rk2, tw, 1);
+		dst += sector_size;
+		src += sector_size;
+		nbytes -= sector_size;
+		*iv_sector += iv_step;
+	}
+}
+
+void arm64_ce_aes_xts_plain64_crypt_segs(struct crypto_skcipher *tfm,
+					 const struct arm64_xts_seg *segs,
+					 unsigned int nr_segs,
+					 unsigned int sector_size,
+					 u64 iv_sector, u64 iv_step,
+					 bool encrypt)
+{
+	struct crypto_aes_xts_ctx *ctx = crypto_skcipher_ctx(tfm);
+	int rounds = 6 + ctx->key1.key_length / 4;
+	const u32 *rk1 = encrypt ? ctx->key1.key_enc : ctx->key1.key_dec;
+	const u32 *rk2 = ctx->key2.key_enc;
+	__le64 tweaks[ARM64_XTS_TWEAK_BATCH * 2];
+	u8 *tw = (u8 *)tweaks;
+	unsigned int s;
+
+	if (unlikely(!sector_size))
+		return;
+
+	scoped_ksimd() {
+		if (likely((sector_size & 127) == 0)) {
+			unsigned int seg_idx = 0;
+			unsigned int seg_off = 0;
+
+			while (seg_idx < nr_segs) {
+				unsigned int s_start = seg_idx;
+				unsigned int off_start = seg_off;
+				unsigned int batch = 0;
+				unsigned int i, tw_off = 0;
+
+				while (seg_idx < nr_segs &&
+				       batch < ARM64_XTS_TWEAK_BATCH) {
+					unsigned int rem = (segs[seg_idx].len - seg_off) /
+							   sector_size;
+					unsigned int take = min(rem,
+								ARM64_XTS_TWEAK_BATCH - batch);
+
+					if (!take) {
+						seg_idx++;
+						seg_off = 0;
+						continue;
+					}
+					batch += take;
+					seg_off += take * sector_size;
+					if (seg_off + sector_size > segs[seg_idx].len) {
+						seg_idx++;
+						seg_off = 0;
+					}
+				}
+				if (!batch)
+					break;
+
+				for (i = 0; i < batch; i++) {
+					tweaks[2 * i] = cpu_to_le64(iv_sector);
+					tweaks[2 * i + 1] = 0;
+					iv_sector += iv_step;
+				}
+				ce_aes_ecb_encrypt(tw, tw, rk2, rounds, batch);
+
+				s = s_start;
+				i = off_start;
+				while (tw_off < batch) {
+					unsigned int rem = (segs[s].len - i) / sector_size;
+					unsigned int take = min(rem, batch - tw_off);
+
+					if (!take) {
+						s++;
+						i = 0;
+						continue;
+					}
+					if (encrypt)
+						ce_aes_xts_encrypt_pretw(
+							segs[s].dst + i,
+							segs[s].src + i,
+							rk1, rounds, sector_size,
+							tw + tw_off * AES_BLOCK_SIZE,
+							take);
+					else
+						ce_aes_xts_decrypt_pretw(
+							segs[s].dst + i,
+							segs[s].src + i,
+							rk1, rounds, sector_size,
+							tw + tw_off * AES_BLOCK_SIZE,
+							take);
+					tw_off += take;
+					i += take * sector_size;
+					if (i + sector_size > segs[s].len) {
+						s++;
+						i = 0;
+					}
+				}
+			}
+		} else {
+			for (s = 0; s < nr_segs; s++)
+				arm64_ce_aes_xts_plain64_fallback(rk1, rk2, rounds,
+								  segs[s].dst,
+								  segs[s].src,
+								  segs[s].len,
+								  sector_size,
+								  &iv_sector,
+								  iv_step,
+								  encrypt,
+								  tweaks);
+		}
+	}
+
+	memzero_explicit(tweaks, sizeof(tweaks));
+}
+EXPORT_SYMBOL_GPL(arm64_ce_aes_xts_plain64_crypt_segs);
+#endif
+
 static struct skcipher_alg aes_algs[] = { {
 #if defined(USE_V8_CRYPTO_EXTENSIONS) || !IS_ENABLED(CONFIG_CRYPTO_AES_ARM64_BS)
 	.base = {
