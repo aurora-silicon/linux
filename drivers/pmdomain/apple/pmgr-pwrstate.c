@@ -141,23 +141,14 @@ static int apple_pmgr_ps_wait_parent(struct apple_pmgr_ps *ps, u32 *cur)
 
 /*
  * A power-on can stop with the actual state short of the target and bit 11
- * latched: on the T8140 ANE_SYS after system sleep the word reads 0x2b4f
- * (target 0xf, actual 0x4) and stays so. That is not a parent that comes up
- * late: gated again, the domain reaches actual 0 at once, but bit 11 stays
- * set and every later power-on stops the same way. Only a PS reset clears it.
- * Power the domain off, pulse the PS reset while it is off (its devices lose
- * their state there anyway), then request @reg, the on state, again.
- * Domains whose bit 11 means a parent that is not up yet (wait_parent) and
- * those with their own state contract are left alone.
- *
- * Never during a system sleep transition: there the power-on comes from the
- * genpd noirq resume, with the DARTs and the engine of the domain still in
- * their noirq phase. On the T8140 a recovery at that point hangs the machine:
- * in a suspend loop on the J700, kernels with it hung on 3 of 3 boots and came
- * back only through the watchdog, while kernels without it hung on none of 6,
- * two of which latched ANE_SYS and carried on with the ANE quarantined. The
- * power-on then fails as it did before, and genpd, which ignores errors in
- * that phase, keeps the domain requested on.
+ * (APPLE_PMGR_BUSY) latched: on T8140 and T8132 ANE_SYS the word reads 0x2b4f
+ * (target 0xf, actual 0x4). Pulsing APPLE_PMGR_PS_RESET to clear that latch on
+ * power-on hangs the SoC both during system sleep (T8140 J700: 3/3 boots hung
+ * to the watchdog vs 0/6 without it) and during runtime PM (T8132 J713:
+ * runtime ANE_SYS unpark hung immediately after the PS reset, followed by a
+ * PCIe/fabric timeout and watchdog reset). Leave a power-on latch failed with
+ * -ETIMEDOUT so apple_pmgr_ps_power_on() rolls back to PWRGATE outside system
+ * sleep and consumers never issue MMIO into a wedged domain.
  */
 /* Pulse the PS reset of a domain that is off with BUSY latched; it stays off. */
 static void apple_pmgr_ps_unlatch_off(struct apple_pmgr_ps *ps, u32 *cur)
@@ -173,37 +164,6 @@ static void apple_pmgr_ps_unlatch_off(struct apple_pmgr_ps *ps, u32 *cur)
 	if (*cur & APPLE_PMGR_BUSY)
 		dev_warn_ratelimited(ps->dev, "PS %s: off with BUSY latched: %#x\n",
 				     ps->genpd.name, *cur);
-}
-
-static int apple_pmgr_ps_clear_latch(struct apple_pmgr_ps *ps, u32 reg, u32 *cur)
-{
-	u32 off = (reg & ~APPLE_PMGR_PS_TARGET) | APPLE_PMGR_PS_PWRGATE;
-	int ret;
-
-	if (ps->system_sleep || ps->wait_parent || ps->strict_state ||
-	    ps->externally_clocked || !(*cur & APPLE_PMGR_BUSY) ||
-	    FIELD_GET(APPLE_PMGR_PS_ACTUAL, *cur) == APPLE_PMGR_PS_ACTIVE)
-		return -ETIMEDOUT;
-
-	regmap_write(ps->regmap, ps->offset, off);
-	ret = regmap_read_poll_timeout_atomic(ps->regmap, ps->offset, *cur,
-					      !FIELD_GET(APPLE_PMGR_PS_ACTUAL, *cur), 1,
-					      APPLE_PMGR_PS_SET_TIMEOUT);
-	if (ret)
-		return ret;
-	regmap_write(ps->regmap, ps->offset, off | APPLE_PMGR_PS_RESET);
-	ret = regmap_read_poll_timeout_atomic(ps->regmap, ps->offset, *cur,
-					      !(*cur & APPLE_PMGR_BUSY), 1,
-					      APPLE_PMGR_PS_SET_TIMEOUT);
-	regmap_write(ps->regmap, ps->offset, off);
-	if (ret)
-		return ret;
-	regmap_write(ps->regmap, ps->offset, reg);
-	return regmap_read_poll_timeout_atomic(ps->regmap, ps->offset, *cur,
-					       FIELD_GET(APPLE_PMGR_PS_ACTUAL, *cur) ==
-					       APPLE_PMGR_PS_ACTIVE &&
-					       !(*cur & APPLE_PMGR_BUSY), 1,
-					       APPLE_PMGR_PS_SET_TIMEOUT);
 }
 
 static int __apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate,
@@ -317,42 +277,27 @@ static int __apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate,
 	}
 
 	/*
-	 * Do not power-gate or PS-reset a domain when clearing auto-PM under
-	 * live consumer firmware: propagate the timeout with state intact.
+	 * Off only once BUSY clears too: macOS waits for (word & 0x8ff) == 0. The
+	 * actual state reads 0 a moment before the switch is done. BUSY still set
+	 * after this is a latch.
 	 */
-	if (ret < 0 && pstate == APPLE_PMGR_PS_ACTIVE && !clear_auto_pm) {
-		u32 stalled = cur;
-
-		if (!apple_pmgr_ps_clear_latch(ps, reg, &cur)) {
-			dev_info_ratelimited(ps->dev,
-					     "PS %s: power-on stopped at 0x%x with bit 11 latched; cleared by a PS reset\n",
-					     genpd->name, stalled);
-			ret = 0;
-		}
-	}
+	if (!ret && pstate != APPLE_PMGR_PS_ACTIVE && (cur & APPLE_PMGR_BUSY))
+		regmap_read_poll_timeout_atomic(ps->regmap, ps->offset, cur,
+						!(cur & APPLE_PMGR_BUSY), 1,
+						APPLE_PMGR_BUSY_SETTLE_US);
 
 	/*
 	 * A domain can reach off with BUSY latched: on T8140 both ISP CPU cores do,
 	 * every time they go down under Linux. macOS leaves them off with it clear,
 	 * and the sleep engine, which powers them up itself in a wake that keeps DRAM
 	 * up, stalls on a latched one until its watchdog resets the SoC. Only a PS
-	 * reset clears it, and the domain is off, so pulse one as on the power-on
-	 * path.
+	 * reset clears it, and the domain is off, so pulse one there.
 	 *
 	 * T8140 only. Other SoCs do not need it: on T8112 the gfx domain reaches
 	 * off with BUSY set before every system sleep and is fine left that way,
 	 * while a PS reset of a domain whose block is still busy can reset the
 	 * whole SoC (a hung ANE does on T8112).
 	 */
-	/*
-	 * Off only once BUSY clears too: macOS waits for (word & 0x8ff) == 0. The
-	 * actual state reads 0 a moment before the switch is done. BUSY still set
-	 * after this is a latch.
-	 */
-	if (!ret && ps->macos_lower && pstate != APPLE_PMGR_PS_ACTIVE && (cur & APPLE_PMGR_BUSY))
-		regmap_read_poll_timeout_atomic(ps->regmap, ps->offset, cur,
-						!(cur & APPLE_PMGR_BUSY), 1,
-						APPLE_PMGR_BUSY_SETTLE_US);
 
 	if (!ret && pstate != APPLE_PMGR_PS_ACTIVE && (cur & APPLE_PMGR_BUSY) &&
 	    !FIELD_GET(APPLE_PMGR_PS_ACTUAL, cur) && !ps->wait_parent &&
