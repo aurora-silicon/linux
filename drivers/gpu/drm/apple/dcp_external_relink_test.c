@@ -406,6 +406,8 @@ static struct relink_test *relink_test_init(struct kunit *test)
 	mutex_init(&dcp->dcpavserv.lock);
 	dcp_modes_init(dcp);
 	spin_lock_init(&dcp->metadata.lock);
+	spin_lock_init(&dcp->hdr.lock);
+	spin_lock_init(&dcp->backlight.lock);
 	spin_lock_init(&dcp->mode_state.lock);
 	INIT_DELAYED_WORK(&dcp->announce_wq, dcp_announce_work);
 	INIT_WORK(&dcp->vblank_wq, relink_test_noop);
