@@ -710,6 +710,12 @@
  */
 #include "t8152-j873-nvme.dtsi"
 #include "t8152-j873-usb.dtsi"
+
+/* ATC2 is hardwired to the front hub on the Mac mini. */
+&atc2_phy {
+	apple,fixed-usb3;
+};
+
 #include "t8152-j873-ethernet.dtsi"
 #include "t8152-j873-audio.dtsi"
 #include "t8152-j873-dcp.dtsi"
