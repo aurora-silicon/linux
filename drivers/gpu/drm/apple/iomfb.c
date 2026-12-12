@@ -1791,6 +1791,41 @@ void iomfb_v27_idle_cache_on_displayed(struct apple_dcp *dcp)
 	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
 }
 
+/*
+ * Each slot owns a reference, even if two slots point at the same fb.
+ * Detach under v27_idle_lock and put after unlocking. A submitted swap
+ * owns its reference independently until completion, abort or reset.
+ */
+struct iomfb_v27_blm_refs {
+	struct drm_framebuffer *pending;
+	struct drm_framebuffer *active;
+	struct drm_framebuffer *inflight;
+};
+
+static void iomfb_v27_blm_detach_locked(struct apple_dcp *dcp,
+					struct iomfb_v27_blm_refs *refs)
+{
+	lockdep_assert_held(&dcp->v27_idle_lock);
+
+	refs->pending = dcp->v27_blm_pending_fb;
+	refs->active = dcp->v27_blm_fb;
+	dcp->v27_blm_pending_fb = NULL;
+	dcp->v27_blm_fb = NULL;
+	dcp->v27_blm_pending_valid = false;
+	dcp->v27_blm_valid = false;
+	dcp->v27_blm_rem = 0;
+}
+
+static void iomfb_v27_blm_put_refs(const struct iomfb_v27_blm_refs *refs)
+{
+	if (refs->pending)
+		drm_framebuffer_put(refs->pending);
+	if (refs->active)
+		drm_framebuffer_put(refs->active);
+	if (refs->inflight)
+		drm_framebuffer_put(refs->inflight);
+}
+
 void iomfb_v27_blm_on_present(struct apple_dcp *dcp,
 			      struct drm_framebuffer *fb,
 			      dma_addr_t iova,
@@ -1799,7 +1834,7 @@ void iomfb_v27_blm_on_present(struct apple_dcp *dcp,
 			      const struct dcp_rect *dst_rect,
 			      u32 refresh_hz, bool valid)
 {
-	struct drm_framebuffer *old_pending, *old_active;
+	struct iomfb_v27_blm_refs refs = {};
 	unsigned long flags;
 	bool armed;
 
@@ -1814,12 +1849,8 @@ void iomfb_v27_blm_on_present(struct apple_dcp *dcp,
 	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
 	dcp->v27_idle_gen++;
 	dcp->v27_idle_closed = false;
-	old_pending = dcp->v27_blm_pending_fb;
-	old_active = dcp->v27_blm_fb;
-	dcp->v27_blm_fb = NULL;
+	iomfb_v27_blm_detach_locked(dcp, &refs);
 	dcp->v27_blm_iova = 0;
-	dcp->v27_blm_valid = false;
-	dcp->v27_blm_rem = 0;
 	if (armed) {
 		dcp->v27_blm_pending_fb = fb;
 		dcp->v27_blm_pending_iova = iova;
@@ -1829,15 +1860,10 @@ void iomfb_v27_blm_on_present(struct apple_dcp *dcp,
 		dcp->v27_blm_pending_hz = refresh_hz;
 		dcp->v27_blm_pending_valid = true;
 	} else {
-		dcp->v27_blm_pending_fb = NULL;
 		dcp->v27_blm_pending_iova = 0;
-		dcp->v27_blm_pending_valid = false;
 	}
 	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
-	if (old_pending)
-		drm_framebuffer_put(old_pending);
-	if (old_active)
-		drm_framebuffer_put(old_active);
+	iomfb_v27_blm_put_refs(&refs);
 	if (!armed)
 		cancel_delayed_work(&dcp->v27_idle_cache_work);
 }
@@ -1907,31 +1933,30 @@ void iomfb_v27_blm_kick(struct apple_dcp *dcp)
 		drm_framebuffer_put(old_pending);
 }
 
+static void iomfb_v27_idle_invalidate_locked(struct apple_dcp *dcp,
+					     struct iomfb_v27_blm_refs *refs)
+{
+	lockdep_assert_held(&dcp->v27_idle_lock);
+
+	dcp->v27_idle_gen++;
+	dcp->v27_idle_pending_valid = false;
+	dcp->v27_idle_template_valid = false;
+	iomfb_v27_blm_detach_locked(dcp, refs);
+	dcp->v27_blm_pending_iova = 0;
+	dcp->v27_blm_iova = 0;
+}
+
 void iomfb_v27_idle_cache_invalidate(struct apple_dcp *dcp)
 {
-	struct drm_framebuffer *old_pending, *old_active;
+	struct iomfb_v27_blm_refs refs = {};
 	unsigned long flags;
 
 	if (dcp->fw_compat != DCP_FIRMWARE_V_27_0)
 		return;
 	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
-	dcp->v27_idle_gen++;
-	dcp->v27_idle_pending_valid = false;
-	dcp->v27_idle_template_valid = false;
-	old_pending = dcp->v27_blm_pending_fb;
-	old_active = dcp->v27_blm_fb;
-	dcp->v27_blm_pending_fb = NULL;
-	dcp->v27_blm_fb = NULL;
-	dcp->v27_blm_pending_iova = 0;
-	dcp->v27_blm_iova = 0;
-	dcp->v27_blm_pending_valid = false;
-	dcp->v27_blm_valid = false;
-	dcp->v27_blm_rem = 0;
+	iomfb_v27_idle_invalidate_locked(dcp, &refs);
 	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
-	if (old_pending)
-		drm_framebuffer_put(old_pending);
-	if (old_active)
-		drm_framebuffer_put(old_active);
+	iomfb_v27_blm_put_refs(&refs);
 	cancel_delayed_work(&dcp->v27_idle_cache_work);
 }
 
@@ -1942,30 +1967,16 @@ void iomfb_v27_idle_cache_invalidate(struct apple_dcp *dcp)
  */
 void iomfb_v27_idle_cache_cancel(struct apple_dcp *dcp)
 {
-	struct drm_framebuffer *old_pending, *old_active;
+	struct iomfb_v27_blm_refs refs = {};
 	unsigned long flags;
 
 	if (dcp->fw_compat != DCP_FIRMWARE_V_27_0)
 		return;
 	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
 	dcp->v27_idle_closed = true;
-	dcp->v27_idle_gen++;
-	dcp->v27_idle_pending_valid = false;
-	dcp->v27_idle_template_valid = false;
-	old_pending = dcp->v27_blm_pending_fb;
-	old_active = dcp->v27_blm_fb;
-	dcp->v27_blm_pending_fb = NULL;
-	dcp->v27_blm_fb = NULL;
-	dcp->v27_blm_pending_iova = 0;
-	dcp->v27_blm_iova = 0;
-	dcp->v27_blm_pending_valid = false;
-	dcp->v27_blm_valid = false;
-	dcp->v27_blm_rem = 0;
+	iomfb_v27_idle_invalidate_locked(dcp, &refs);
 	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
-	if (old_pending)
-		drm_framebuffer_put(old_pending);
-	if (old_active)
-		drm_framebuffer_put(old_active);
+	iomfb_v27_blm_put_refs(&refs);
 	cancel_delayed_work_sync(&dcp->v27_idle_cache_work);
 	if (iomfb_uses_queue(dcp)) {
 		mutex_lock(&dcp->iomfb.lock);
@@ -1976,13 +1987,13 @@ void iomfb_v27_idle_cache_cancel(struct apple_dcp *dcp)
 /* Confirmed firmware stop or transport reset: no prior RPCs can complete. */
 void iomfb_v27_idle_cache_reset(struct apple_dcp *dcp)
 {
-	struct drm_framebuffer *old_pending, *old_active, *old_inflight;
+	struct iomfb_v27_blm_refs refs = {};
 	unsigned long flags;
 
 	if (dcp->fw_compat != DCP_FIRMWARE_V_27_0)
 		return;
 	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
-	dcp->v27_idle_gen++;
+	iomfb_v27_idle_invalidate_locked(dcp, &refs);
 	dcp->v27_idle_release_seq++;
 	dcp->v27_idle_state = DCP_V27_IDLE_STATE_OFF;
 	dcp->v27_idle_fences = 0;
@@ -1993,28 +2004,12 @@ void iomfb_v27_idle_cache_reset(struct apple_dcp *dcp)
 	dcp->v27_idle_swap_pending = false;
 	dcp->v27_idle_swap_id = 0;
 	dcp->v27_idle_method_set = false;
-	dcp->v27_idle_pending_valid = false;
-	dcp->v27_idle_template_valid = false;
 	dcp->v27_idle_closed = false;
-	old_pending = dcp->v27_blm_pending_fb;
-	old_active = dcp->v27_blm_fb;
-	old_inflight = dcp->v27_blm_inflight_fb;
-	dcp->v27_blm_pending_fb = NULL;
-	dcp->v27_blm_fb = NULL;
-	dcp->v27_blm_inflight_fb = NULL;
-	dcp->v27_blm_pending_iova = 0;
-	dcp->v27_blm_iova = 0;
-	dcp->v27_blm_pending_valid = false;
-	dcp->v27_blm_valid = false;
 	dcp->v27_blm_swap_pending = false;
-	dcp->v27_blm_rem = 0;
+	refs.inflight = dcp->v27_blm_inflight_fb;
+	dcp->v27_blm_inflight_fb = NULL;
 	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
-	if (old_pending)
-		drm_framebuffer_put(old_pending);
-	if (old_active)
-		drm_framebuffer_put(old_active);
-	if (old_inflight)
-		drm_framebuffer_put(old_inflight);
+	iomfb_v27_blm_put_refs(&refs);
 }
 
 static bool iomfb_v27_idle_cache_fw_pinned_locked(struct apple_dcp *dcp)
@@ -2045,30 +2040,18 @@ static bool iomfb_v27_idle_cache_dma_pinned(struct apple_dcp *dcp)
  */
 void iomfb_v27_idle_cache_release_obj(struct apple_dcp *dcp)
 {
-	struct drm_framebuffer *old_pending = NULL, *old_active = NULL;
-	struct drm_framebuffer *old_inflight = NULL;
+	struct iomfb_v27_blm_refs refs = {};
 	unsigned long flags;
 
 	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0) {
 		spin_lock_irqsave(&dcp->v27_idle_lock, flags);
-		old_pending = dcp->v27_blm_pending_fb;
-		old_active = dcp->v27_blm_fb;
-		dcp->v27_blm_pending_fb = NULL;
-		dcp->v27_blm_fb = NULL;
-		dcp->v27_blm_pending_valid = false;
-		dcp->v27_blm_valid = false;
-		dcp->v27_blm_rem = 0;
+		iomfb_v27_blm_detach_locked(dcp, &refs);
 		if (!dcp->retain_dma && !dcp->v27_blm_swap_pending) {
-			old_inflight = dcp->v27_blm_inflight_fb;
+			refs.inflight = dcp->v27_blm_inflight_fb;
 			dcp->v27_blm_inflight_fb = NULL;
 		}
 		spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
-		if (old_pending)
-			drm_framebuffer_put(old_pending);
-		if (old_active)
-			drm_framebuffer_put(old_active);
-		if (old_inflight)
-			drm_framebuffer_put(old_inflight);
+		iomfb_v27_blm_put_refs(&refs);
 	}
 	if (!dcp->v27_idle_obj || dcp->retain_dma ||
 	    iomfb_v27_idle_cache_dma_pinned(dcp))
