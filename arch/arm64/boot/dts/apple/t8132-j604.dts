@@ -140,6 +140,8 @@
 
 &aop_audio {
 	apple,chassis-name = "J604";
+	apple,hpai-indicator = <&dcp>;
+	apple,lpai-indicator = <&dcp>;
 	apple,machine-kind = "MacBook Pro";
 };
 

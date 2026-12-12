@@ -5,6 +5,7 @@
  * Copyright (C) 2023 The Asahi Linux Contributors
  */
 
+#include <linux/capture_privacy.h>
 #include <linux/crc32.h>
 #include <linux/io.h>
 #include <linux/iommu.h>
@@ -977,9 +978,9 @@ static int apple_isp_pm_post_notify(struct notifier_block *nb, unsigned long eve
 
 /*
  * The node of the DCP presenting the software camera indicator
- * (apple,camera-indicator). A working provider requires a confirmed present
- * before streaming. Look up the device at stream start so a DCP that binds
- * after the ISP can still provide the indicator.
+ * (apple,camera-indicator). A board that provides this property requires a
+ * confirmed present before streaming. The DCP device is looked up when a
+ * stream starts, since it may probe after the ISP.
  */
 static struct device_node *apple_isp_indicator_node(struct device *dev)
 {
@@ -1009,6 +1010,7 @@ static int apple_isp_probe(struct platform_device *pdev)
 	isp->hw = of_device_get_match_data(dev);
 	isp->capture_indicator_required =
 		of_property_present(dev->of_node, "apple,camera-indicator");
+	isp->camera_light = of_property_read_bool(dev->of_node, "apple,camera-privacy-led");
 	isp->dcp_np = apple_isp_indicator_node(dev);
 	platform_set_drvdata(pdev, isp);
 	dev_set_drvdata(dev, isp);
@@ -1234,7 +1236,7 @@ destroy_wq:
 detach_genpd:
 	apple_isp_detach_genpd(isp);
 free_isp:
-	put_device(isp->dcp);
+	capture_privacy_release(isp->privacy);
 	of_node_put(isp->dcp_np);
 	kfree(isp->sensor_configs);
 	/* Nothing else can reach it before the video device is registered. */
@@ -1264,7 +1266,7 @@ static void apple_isp_remove(struct platform_device *pdev)
 	apple_isp_free_iommu(isp);
 	destroy_workqueue(isp->wq);
 	apple_isp_detach_genpd(isp);
-	put_device(isp->dcp);
+	capture_privacy_release(isp->privacy);
 	of_node_put(isp->dcp_np);
 	/* Freed now, or when the last open file is closed. */
 	v4l2_device_put(&isp->v4l2_dev);

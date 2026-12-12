@@ -407,13 +407,18 @@ struct apple_isp {
 	struct device *dev;
 	const struct apple_isp_hw *hw;
 	/*
-	 * The DCP presenting the software camera indicator (apple,camera-indicator):
-	 * its node from probe, its device once found when a stream starts.
+	 * The display next to the camera (apple,camera-indicator), whose
+	 * capture privacy indicator every stream needs, and the admission held
+	 * from before the firmware stream starts until it has drained.
 	 */
 	struct device_node *dcp_np;
-	struct device *dcp;
+	struct capture_privacy_handle *privacy;
 	bool capture_indicator_required;
+	/* The camera has its own hardware in-use light (apple,camera-privacy-led). */
+	bool camera_light;
 	bool capture_indicator_asserted;
+	/* The indicator can no longer be shown: no frame is delivered. */
+	bool privacy_revoked;
 	enum isp_firmware_version fw_compat;
 	u32 platform_id;
 	u32 temporal_filter;

@@ -177,7 +177,7 @@ static bool apple_isp_camera_indicator(const struct apple_isp *isp)
 	return isp->dcp;
 }
 
-static int apple_isp_dcp_indicator_set(void *dcp, bool on)
+static int apple_isp_privacy_set(struct apple_isp *isp, bool on)
 {
 	return 0;
 }

@@ -568,8 +568,9 @@
 /* The camera. The loader sets the platform ID from the ADT isp0 sensor-type (0x73). */
 #include "t6050-isp.dtsi"
 
+/* This camera has a hardware in-use light. */
 &isp0 {
-	/delete-property/ apple,camera-indicator;
+	apple,camera-privacy-led;
 };
 
 /*
@@ -605,11 +606,6 @@
 };
 
 #include "t6050-aop.dtsi"
-
-&aop_audio {
-	/delete-property/ apple,hpai-indicator;
-	/delete-property/ apple,lpai-indicator;
-};
 
 #include "macbook-pro-14-lcd-camera-cutout.dtsi"
 
