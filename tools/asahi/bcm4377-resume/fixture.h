@@ -61,6 +61,7 @@ struct ring { bool enabled; };
 struct pci_dev;
 struct device { struct pci_dev *pci; };
 struct pci_dev {
+	bool state_saved;
 	int irq;
 	struct device dev;
 	void *data;
@@ -231,11 +232,21 @@ static int apple_radio_sleep_endpoint_prepare(struct device *d,
 static int apple_radio_sleep_endpoint_suspended(struct device *d) { return 0; }
 static int apple_radio_sleep_endpoint_resume(struct device *d) { return 0; }
 static void apple_radio_sleep_endpoint_resumed(struct device *d, int result) {}
-static int wake_irq_error;
+static int wake_irq_error, pci_save_error;
+static unsigned int wake_irq_disarms;
 static unsigned int wake_irq_calls, pci_save_calls;
-static void pci_save_state(struct pci_dev *p) { pci_save_calls++; }
+static int pci_save_state(struct pci_dev *p)
+{
+	pci_save_calls++;
+	/* PCI marks the state saved before saving extended capabilities. */
+	p->state_saved = true;
+	return pci_save_error;
+}
 static int enable_irq_wake(int irq) { wake_irq_calls++; return wake_irq_error; }
-static void disable_irq_wake(int irq) {}
+static void disable_irq_wake(int irq)
+{
+	wake_irq_disarms++;
+}
 /* Boot ROM state behind BAR2, and the PCI services around the post-sleep FLR. */
 static u32 rom_stage, rom_rti;
 static u16 pci_command = PCI_COMMAND_MEMORY;
