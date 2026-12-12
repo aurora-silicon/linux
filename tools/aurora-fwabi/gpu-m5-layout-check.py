@@ -7,7 +7,8 @@ The facts list the words the macOS 27.0 (26A428) and 27.2 (26B123) GPU drivers f
 power policy, status B and status config objects. This check proves:
 
   WORDS  every offset in WORDS is a word of that width in 26A428, and in 26B123 where the driver's bands move it;
-         no two constants of one object share or overlap a word
+         no two constants of one object share or overlap a word. This includes the M5 Pro/Max power-target
+         block (+0x150/+0x154/+0x16c); the common-interface block's reason word +0x144 is no word here
   BANDS  M5_26B123_POLICY_BANDS and M5_26B123_STATUS_CONFIG_BANDS are in order without gaps, each band ends after it
          starts, the last ends at the object's own size constant (SIZES, resolved through the 26A428 allocation size
          table), and they move every 26A428 word
@@ -40,7 +41,10 @@ WORDS = [('M5_HW_AUX_PERF_STATE', 'hw_data', 4), ('M5_HW_CORE_SLOTS', 'hw_data',
          ('M5_RECOVERY_DETAIL', 'status_b', 8), ('M5_RECOVERY_STATE', 'status_b', 4),
          ('M5_HOST_RECOVERY', 'status_b', 4), ('M5_PROGRESS', 'status_b', 4),
          ('M5_STATUS_CONFIG_HISTORY', 'status_config', 8), ('M5_STATUS_CONFIG_HISTORY_GENERATION', 'status_config', 4),
-         ('M5_STATUS_CONFIG_LINK_WORD', 'status_config', 4), ('M5_STATUS_CONFIG_LINK_PTR', 'status_config', 8)]
+         ('M5_STATUS_CONFIG_LINK_WORD', 'status_config', 4), ('M5_STATUS_CONFIG_LINK_PTR', 'status_config', 8),
+         ('M5PRO_STATUS_CONFIG_POWER_TARGET_ENABLE', 'status_config', 4),
+         ('M5PRO_STATUS_CONFIG_POWER_TARGET_MW', 'status_config', 4),
+         ('M5PRO_STATUS_CONFIG_POWER_TARGET_REASON', 'status_config', 4)]
 BINDINGS = sorted((SOURCE, name) for name, *_ in WORDS)
 
 
