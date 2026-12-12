@@ -299,6 +299,16 @@ mod tests {
         assert_eq!((ultra.chip_id, ultra.gpu_variant), (0x6050, 'D' as u32));
         assert!(core::ptr::eq(ok!(ultra.m5), &chip::M5_J775D));
         assert!(ok!(ultra.m5).g17d_forms);
+
+        /* Querying another spec must not depend on the board selected at probe. */
+        let compute = |spec: &chip::ChipSpec| (spec.compute_channels(), spec.firmware_cross_waits());
+        assert_eq!(compute(pro), (3, true));
+        assert_eq!(compute(max), (1, true));
+        assert_eq!(compute(ultra), (1, false));
+        for spec in chip::CHIPS.iter().filter(|spec| spec.m5.is_none()) {
+            assert_eq!(compute(spec), (1, false));
+        }
+
         assert!(chip::select_t6050(0x0b06_1100, 0x0001_040a).is_none());
         assert!(chip::select_t6050(0x0b04_1100, 0x0002_040a).is_none());
         assert!(chip::select_t6050(0x0a04_1100, 0x0001_040a).is_none());
