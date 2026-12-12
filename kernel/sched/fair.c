@@ -15200,6 +15200,8 @@ static __latent_entropy void sched_balance_softirq(void)
 	sched_balance_domains(this_rq, idle);
 }
 
+#define MISFIT_ROTATE_SLICES	16ULL
+
 /*
  * Misfit rotation.
  *
@@ -15322,7 +15324,7 @@ static void misfit_rotate_trigger(struct rq *rq)
 
 	/* Preemption must not restart a CPU-bound task's misfit interval. */
 	if (p->se.sum_exec_runtime - p->misfit_runtime <
-	    4ULL * sysctl_sched_base_slice)
+	    MISFIT_ROTATE_SLICES * sysctl_sched_base_slice)
 		return;
 
 	if (READ_ONCE(rq->misfit_rotate_p))
