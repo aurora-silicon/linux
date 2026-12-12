@@ -3064,8 +3064,6 @@ static int apple_probe_typec_ports(struct drm_device *drm,
 	return 0;
 }
 
-static bool apple_t8132_main_external_present(void);
-
 static int apple_get_fb_resource(struct device *dev, const char *name,
 				 struct resource *fb_r)
 {
@@ -3150,7 +3148,7 @@ static const struct of_device_id apple_dcp_id_tbl[] = {
 	{},
 };
 
-static bool apple_t8132_main_external_present(void)
+bool apple_t8132_main_external_present(void)
 {
 	struct device_node *np = of_find_compatible_node(NULL, NULL,
 							 "apple,t8132-dcp");

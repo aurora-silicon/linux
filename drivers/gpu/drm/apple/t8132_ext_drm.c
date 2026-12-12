@@ -1340,7 +1340,8 @@ int t8132_ext_drm_init(struct drm_device *drm)
 			break;
 		}
 	}
-	if (!any_ready)
+	/* The fixed HDMI pipe can be the only output handed over. */
+	if (!any_ready && !apple_t8132_main_external_present())
 		return 0;
 	/* Sleep handling for the outputs of one DRM device only. */
 	mutex_lock(&t8132_ext_reg_lock);

@@ -14,6 +14,8 @@ struct drm_device;
 struct drm_plane;
 struct drm_atomic_commit;
 
+bool apple_t8132_main_external_present(void);
+
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8132)
 int t8132_ext_drm_init(struct drm_device *drm);
 /* First in the DRM device's teardown: the sleep handling and the work stopped. */
