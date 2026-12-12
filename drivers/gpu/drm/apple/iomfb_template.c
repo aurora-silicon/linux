@@ -410,13 +410,11 @@ struct dcp_wait_cookie {
 	u32 status;
 	bool replied;
 	/*
-	 * An unpaired mode set in the dcp_ext_vrr_staged() case (vrr_staged):
-	 * whichever of the adaptive sync minimum's reply (DCP_MODESET_FOLLOWUP)
-	 * and the waiter giving up (DCP_MODESET_ABANDONED) moves the stage
-	 * first from DCP_MODESET_WAITING decides whether the mode, bound here,
-	 * is sent. vrr_refused: the firmware refused that minimum.
+	 * Firmware 27 binds the timing to its minimum-rate request. Either
+	 * its reply or a timeout claims the follow-up. Only a staged
+	 * external display keeps its previous minimum on refusal.
 	 */
-	bool vrr_staged, vrr_refused;
+	bool vrr_mode_bound, vrr_staged, vrr_refused;
 	atomic_t stage;
 	struct dcp_set_digital_out_mode_req mode;
 };
@@ -4832,31 +4830,15 @@ static void dcp_on_set_adaptive_sync(struct apple_dcp *dcp, void *out,
 {
 	struct dcp_wait_cookie *wait = cookie;
 
-	/*
-	 * Unstaged: as before. The stage below, used only in the
-	 * dcp_ext_vrr_staged() case, keeps a retry behind this mode on the
-	 * queued fw 27 transport: this reply runs under iomfb.lock, a push
-	 * from the reply chain goes out at once, and every other push
-	 * queues. On 12.3, 13.3 and 14.7 the reply bypasses iomfb.lock and a
-	 * push bypasses the queue, so the legacy behaviour stays there.
-	 */
-	if (!wait->vrr_staged) {
-#if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
-		if (!out || get_unaligned_le32(out)) {
-			wait->status = -EOPNOTSUPP;
-			complete(&wait->done);
-			kref_put(&wait->refcount, release_wait_cookie);
-			return;
-		}
-#endif
+	/* Older firmware sends the current mode from its reply callback. */
+	if (!wait->vrr_mode_bound) {
 		dcp_set_digital_out_mode(dcp, false, &dcp->mode,
 					 complete_set_digital_out_mode, cookie);
 		return;
 	}
 
-	/* No reply: set no mode; iomfb_modeset() fails on the missing reply. */
 	if (!out) {
-		wait->status = -EOPNOTSUPP;
+		wait->status = -EIO;
 		complete(&wait->done);
 		kref_put(&wait->refcount, release_wait_cookie);
 		return;
@@ -4872,16 +4854,23 @@ static void dcp_on_set_adaptive_sync(struct apple_dcp *dcp, void *out,
 		kref_put(&wait->refcount, release_wait_cookie);
 		return;
 	}
-	/*
-	 * A refused minimum still needs the mode: without it the mode set
-	 * ends with no timing. The firmware keeps its previous minimum, so
-	 * iomfb_modeset() keeps the VRR state that goes with it.
-	 */
 	if (get_unaligned_le32(out)) {
 		WRITE_ONCE(wait->vrr_refused, true);
-		dev_warn(dcp->dev,
-			 "adaptive sync minimum refused (%#x), setting the mode and keeping the previous VRR state\n",
-			 get_unaligned_le32(out));
+		if (wait->vrr_staged) {
+			dev_warn(dcp->dev,
+				 "adaptive sync minimum refused (%#x), keeping the previous VRR state\n",
+				 get_unaligned_le32(out));
+		} else if (dcp_vrr_live(dcp)) {
+			/* Keep the opted-in panel lit at fixed refresh. */
+			WRITE_ONCE(dcp->vrr_failed, true);
+			dev_warn(dcp->dev, "adaptive sync refused (%#x), using fixed refresh\n",
+				 get_unaligned_le32(out));
+		} else {
+			wait->status = -EOPNOTSUPP;
+			complete(&wait->done);
+			kref_put(&wait->refcount, release_wait_cookie);
+			return;
+		}
 	}
 	dcp_set_digital_out_mode(dcp, false, &wait->mode,
 				 complete_set_digital_out_mode, cookie);
@@ -4914,22 +4903,22 @@ static void dcp_set_adaptive_sync(struct apple_dcp *dcp, u32 min_vrr,
 }
 
 /*
- * Send the minimum of an unpaired mode set. In the dcp_ext_vrr_staged()
- * case its reply sends the mode bound here, not a later dcp->mode, and
- * the other cases send dcp->mode as before (dcp_on_set_adaptive_sync()).
+ * A firmware 27 reply must use this request's timing even if the caller
+ * times out and a retry replaces dcp->mode before the callback runs.
  */
 static void dcp_modeset_adaptive_sync(struct apple_dcp *dcp,
 				      struct dcp_wait_cookie *cookie,
 				      const struct dcp_display_mode *mode,
 				      u32 min_vrr)
 {
-	if (dcp_ext_vrr_staged(dcp)) {
+	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0) {
 		cookie->mode = (struct dcp_set_digital_out_mode_req){
 			.color_mode_id = mode->color_mode_id,
 			.timing_mode_id = mode->timing_mode_id
 		};
 		atomic_set(&cookie->stage, DCP_MODESET_WAITING);
-		cookie->vrr_staged = true;
+		cookie->vrr_mode_bound = true;
+		cookie->vrr_staged = dcp_ext_vrr_staged(dcp);
 	}
 	dcp_set_adaptive_sync(dcp, min_vrr, cookie);
 }
@@ -5156,10 +5145,10 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	 * Give up before the reference goes. The reply callback and this
 	 * waiter both move the stage from DCP_MODESET_WAITING, and only the
 	 * first does: after this, a late minimum reply sends no mode. If the
-	 * reply came first, it holds iomfb.lock through its mode push, so a
-	 * retry cannot overtake this request's mode.
+	 * reply came first, the bound timing cannot change. On the queued
+	 * transport iomfb.lock also keeps a retry behind the mode push.
 	 */
-	if (ret <= 0 && cookie->vrr_staged &&
+	if (ret <= 0 && cookie->vrr_mode_bound &&
 	    atomic_cmpxchg(&cookie->stage, DCP_MODESET_WAITING,
 			   DCP_MODESET_ABANDONED) == DCP_MODESET_WAITING)
 		dev_info(dcp->dev, "adaptive sync minimum not answered, no mode sent\n");
@@ -5202,19 +5191,20 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 			dev_info(dcp->dev, "set_digital_out_mode returned %#x\n",
 				 READ_ONCE(cookie->status));
 	}
-	/*
-	 * Staged: the adaptive sync minimum (stage still waiting) or the mode
-	 * after it (stage at followup) got no reply, so no mode is known to
-	 * be set.
-	 */
-	if (cookie->vrr_staged && !READ_ONCE(cookie->replied)) {
-		if (atomic_read(&cookie->stage) != DCP_MODESET_FOLLOWUP)
+	/* A refused minimum without a fallback, or a missing reply. */
+	if (cookie->vrr_mode_bound && !READ_ONCE(cookie->replied)) {
+		ret = (int)READ_ONCE(cookie->status);
+		if (!cookie->vrr_staged)
+			dcp->vrr_enabled = false;
+		if (ret == -EOPNOTSUPP)
+			dev_err(dcp->dev, "adaptive sync refused, no mode set\n");
+		else if (atomic_read(&cookie->stage) != DCP_MODESET_FOLLOWUP)
 			dev_err(dcp->dev, "adaptive sync minimum got no reply, no mode set\n");
 		else
 			dev_err(dcp->dev,
 				"set_digital_out_mode after the adaptive sync minimum got no reply\n");
 		kref_put(&cookie->refcount, release_wait_cookie);
-		return -EIO;
+		return ret == -EOPNOTSUPP ? ret : -EIO;
 	}
 #if DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER < DCP_FW_VERSION(27, 0, 0)
 	if (dcp_is_ext26(dcp)) {
@@ -5228,11 +5218,13 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	}
 #endif
 	vrr_refused = READ_ONCE(cookie->vrr_refused);
+	if (vrr_refused && !cookie->vrr_staged)
+		dcp->vrr_enabled = false;
 	kref_put(&cookie->refcount, release_wait_cookie);
 	/*
-	 * A refused minimum leaves the firmware on its previous one: keep the
-	 * VRR state that goes with it, so VRR timestamps follow the firmware
-	 * and the next mode set sends the minimum again.
+	 * A staged external display keeps the previous minimum on refusal.
+	 * A live panel falls back to fixed refresh above. Only a successful
+	 * request arms the new minimum.
 	 */
 	if (!vrr_refused) {
 		dcp->vrr_enabled = vrr;
@@ -5285,24 +5277,31 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 
 /*
  * The instances whose panel can take VRR_ENABLED live (dcp_vrr_live()):
- * desktop 26.6, and the 13.3 one that firmware 13.5 runs.
+ * desktop 26.6, the 13.3 one that firmware 13.5 runs, and firmware 27.
  */
 #define DCP_VRR_LIVE \
-	(DCP_FW_DESKTOP_26(DCP_FW_VER) || DCP_FW_VER == DCP_FW_VERSION(13, 3, 0))
+	(DCP_FW_DESKTOP_26(DCP_FW_VER) || \
+	 DCP_FW_VER == DCP_FW_VERSION(13, 3, 0) || \
+	 (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0)))
 
 #if DCP_VRR_LIVE
 /*
  * VRR_ENABLED on a live VRR timing.  The firmware takes a new minimum rate
- * (IOMFBParameter 14) without a mode set: the mode's own minimum lets the
- * display follow the frames, the nominal rate holds it fixed.  Sent ahead
- * of the frame's colour updates and swap, which @next continues with.
- * Returns true when it took over the frame.
+ * (IOMFBParameter 14, or 15 on firmware 27) without a mode set: the mode's
+ * own minimum lets the display follow the frames, the nominal rate holds it
+ * fixed.  Sent ahead of the frame's colour updates and swap, which @next
+ * continues with.  Returns true when it took over the frame.
  */
 static bool dcp_vrr_update(struct apple_dcp *dcp, struct drm_crtc_state *crtc_state,
 			   dcp_callback_t next)
 {
 	struct dcp_set_parameter_dcp param = {
-		.param = IOMFBPARAM_ADAPTIVE_SYNC,
+		.param =
+#if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+		15,
+#else
+		IOMFBPARAM_ADAPTIVE_SYNC,
+#endif
 		.count = 3,
 	};
 

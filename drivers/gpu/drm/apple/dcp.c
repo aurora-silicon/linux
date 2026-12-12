@@ -2772,23 +2772,24 @@ int dcp_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commit *commi
 	 * the next frame, without a mode set (see dcp_vrr_update()), once a
 	 * mode set has armed adaptive sync: every mode set of a VRR timing
 	 * does.  Compositors toggle VRR_ENABLED in page flips that do not
-	 * allow a mode set, and a forced one fails them.  On desktop 26.6 an
-	 * adopted boot mode starts fixed (!dcp->vrr_enabled), so enabling
-	 * VRR_ENABLED the first time still needs one mode set there; firmware
-	 * 13.5 sets the mode of every enable.  Other template pipes change
-	 * adaptive sync inside iomfb_modeset() via a full mode set, except
-	 * firmware 27: its panels do not re-modeset on VRR, and its external
-	 * outputs set their mode again with the frame (dcp_vrr_reselect()).
+	 * allow a mode set, and a forced one fails them.  On desktop 26.6 and
+	 * opted-in firmware 27 panels an adopted boot mode starts fixed, so
+	 * the first enable needs one mode set to arm adaptive sync. Firmware
+	 * 13.5 sets the mode on every enable. Other firmware 27 panels stay
+	 * fixed and external outputs reselect their mode with the frame.
+	 * Other template pipes change adaptive sync inside iomfb_modeset().
 	 */
 	if (READ_ONCE(dcp->iomfb_template_pq) &&
 	    !dcp_vrr_reselects(dcp) &&
 	    !(dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
-	      (dcp->main_display || dcp_has_panel(dcp))) &&
+	      (dcp->main_display || dcp_has_panel(dcp)) &&
+	      !dcp_fw_vrr_live(dcp)) &&
 	    crtc_state->enable &&
 	    !(dcp_vrr_live(dcp) &&
 	      (READ_ONCE(dcp->vrr_enabled) || !crtc_state->vrr_enabled ||
 	       READ_ONCE(dcp->vrr_failed) ||
-	       dcp->fw_compat != DCP_FIRMWARE_V_26_6_DESKTOP))) {
+	       (dcp->fw_compat != DCP_FIRMWARE_V_26_6_DESKTOP &&
+		dcp->fw_compat != DCP_FIRMWARE_V_27_0)))) {
 		struct drm_crtc_state *old =
 			drm_atomic_get_old_crtc_state(commit, crtc);
 
@@ -10985,6 +10986,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	    (dcp->index < 1 || dcp->index > dcp->hw.s2r_indexed_layouts))
 		return dev_err_probe(dev, -EINVAL, "invalid external display index\n");
 	of_property_read_u32(dev->of_node, "apple,dcp-endpoint", &dcp->peer_endpoint);
+	dcp->fw27_vrr_live = of_property_read_bool(dev->of_node, "apple,fw27-vrr-live");
 	if (of_property_read_bool(dev->of_node, "apple,typec-hybrid-first"))
 		dcp_typec_hybrid_first_dt();
 	if (of_property_read_bool(dev->of_node, "apple,sleep-host-stop")) {

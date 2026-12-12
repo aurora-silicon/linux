@@ -1185,8 +1185,10 @@ struct apple_dcp {
 	 * VRR_ENABLED live (dcp_vrr_live()), see dcp_vrr_update().
 	 */
 	struct dcp_vrr_floor vrr_floor;
-	/* An adaptive swap that timed out keeps fixed refresh until the next boot. */
+	/* A swap timeout or panel refusal keeps fixed refresh until reboot. */
 	bool vrr_failed;
+	/* DT apple,fw27-vrr-live: panel qualified for firmware 27 adaptive sync. */
+	bool fw27_vrr_live;
 	/* The frame's colour matrix, sent after an adaptive sync update. */
 	struct iomfb_set_matrix_req vrr_matrix;
 	struct {
@@ -2219,15 +2221,17 @@ static inline bool dcp_fw_swap_has_edr(struct apple_dcp *dcp)
 
 /*
  * Firmware whose internal panel takes VRR_ENABLED on its live mode, through
- * the adaptive sync minimum rate (see dcp_vrr_update()): desktop 26.6 and
- * 13.5.  The external processors ignore a new minimum on a live mode.  Both
- * report the range of the panel's ProMotion timing as two zero fields, for
- * the panel's own 24 Hz to nominal range (see dcp_modes_replace()).
+ * the adaptive sync minimum rate (see dcp_vrr_update()): desktop 26.6, 13.5,
+ * and firmware 27 panels opted in by DT (apple,fw27-vrr-live).  The external
+ * processors ignore a new minimum on a live mode.  They report the range of
+ * the panel's ProMotion timing as two zero fields, for the panel's own 24 Hz
+ * to nominal range (see dcp_modes_replace()).
  */
 static inline bool dcp_fw_vrr_live(const struct apple_dcp *dcp)
 {
 	return dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||
-	       dcp->fw_compat == DCP_FIRMWARE_V_13_5;
+	       dcp->fw_compat == DCP_FIRMWARE_V_13_5 ||
+	       (dcp->fw_compat == DCP_FIRMWARE_V_27_0 && dcp->fw27_vrr_live);
 }
 
 static inline bool dcp_vrr_live(struct apple_dcp *dcp)
