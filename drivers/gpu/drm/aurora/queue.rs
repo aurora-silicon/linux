@@ -1030,6 +1030,40 @@ struct OutputAnchor {
     scope: Option<(Fence, shim::OutFence)>,
 }
 
+#[derive(Default)]
+struct KickOutputs {
+    stack: [Option<OutSync>; 4],
+    len: usize,
+    heap: KVec<OutSync>,
+    anchor: Option<OutputAnchor>,
+    published: bool,
+}
+
+struct PendingKick {
+    /// libdrm retries the same ioctl from the same thread. Hold a task reference so a later
+    /// thread cannot match this one through PID reuse.
+    caller: ARef<kernel::task::Task>,
+    request: uapi::drm_aurora_kick,
+    outputs: KickOutputs,
+    fence: Option<shim::OutFence>,
+}
+
+impl PendingKick {
+    fn matches(&self, args: &uapi::drm_aurora_kick) -> bool {
+        let old = &self.request;
+        self.caller.as_ptr() == kernel::task::Task::current_raw()
+            && old.flags == args.flags
+            && old.prod_bytes == args.prod_bytes
+            && old.in_sync_count == args.in_sync_count
+            && old.out_sync_count == args.out_sync_count
+            && old.syncs_ptr == args.syncs_ptr
+    }
+}
+
+fn retry_kick(e: Error) -> bool {
+    matches!(e, EAGAIN | EINTR | ERESTARTSYS)
+}
+
 struct StampRollback<'a> {
     slot: &'a StampSlot,
     stamp: u64,
@@ -5300,6 +5334,18 @@ impl Drop for SksmRenderGraph {
     }
 }
 
+impl KickOutputs {
+    fn attach(&mut self, fence: Fence) -> Result {
+        attach_out_syncs(
+            &mut self.stack,
+            self.len,
+            core::mem::take(&mut self.heap),
+            self.anchor.take(),
+            fence,
+        )
+    }
+}
+
 /// Install the submission in the queue anchor and export its completion scope to every output.
 /// Only the anchor itself accumulates earlier submissions through its own chain.
 fn attach_out_syncs(
@@ -5637,9 +5683,9 @@ pub(crate) struct Queue {
     /// Ended with EIO: the failure a failed kick's out-syncs carry (`failed_fence`), allocated
     /// up front so that installing it cannot fail.
     failed: Fence,
-    /// The last kick returned to be retried (EAGAIN or a signal) after it committed a packet:
-    /// the retry has published work even when it commits none itself.
-    resumed_published: core::sync::atomic::AtomicBool,
+    /// Serializes ioctl submissions and owns the validated outputs of a partial KICK.
+    #[pin]
+    pending_kick: Mutex<Option<PendingKick>>,
     /// A `shim::OutFence` (`into_raw`) kept for the next kick, or null: the fence its out-syncs
     /// get once it published, allocated before it commits (`OutFenceLease`).
     out_fence: core::sync::atomic::AtomicPtr<core::ffi::c_void>,
@@ -6582,7 +6628,7 @@ impl Queue {
                 stamp_slot,
                 render_stamp_slot,
                 failed,
-                resumed_published: core::sync::atomic::AtomicBool::new(false),
+                pending_kick <- new_mutex!(None),
                 out_fence: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
                 inner <- new_mutex!(QueueInner {
                     cons_bytes: 0,
@@ -7167,22 +7213,88 @@ impl Queue {
         }
     }
 
-    /// Transactional kick: validate all syncs and decode up to 32 packets BEFORE
-    /// mutating ring consumer or touching hardware.
+    /// Keep the validated outputs and their aggregate fence across a partial KICK retry.
     pub(crate) fn kick(
         &self,
+        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
+        file: &kernel::drm::File<AuroraFile>,
+        args: &uapi::drm_aurora_kick,
+    ) -> Result {
+        let mut pending = self.pending_kick.lock();
+        let (mut outputs, mut out) = match pending.take() {
+            Some(saved) if saved.matches(args) => (
+                saved.outputs,
+                OutFenceLease {
+                    queue: self,
+                    fence: saved.fence,
+                },
+            ),
+            old => {
+                if let Some(saved) = old {
+                    self.abandon_kick(saved);
+                }
+                (
+                    KickOutputs::default(),
+                    OutFenceLease {
+                        queue: self,
+                        fence: None,
+                    },
+                )
+            }
+        };
+        let res = AuroraFile::with_kick_syncs(args, |inputs, signals| {
+            self.kick_syncs(
+                ddev,
+                file,
+                args.prod_bytes,
+                inputs,
+                signals,
+                &mut outputs,
+                &mut out,
+            )
+        });
+        let Err(e) = res else { return res };
+        if !outputs.published {
+            return Err(e);
+        }
+        if retry_kick(e) {
+            *pending = Some(PendingKick {
+                caller: ARef::from(&**kernel::current!()),
+                request: *args,
+                outputs,
+                fence: out.fence.take(),
+            });
+            return Err(e);
+        }
+        /* A resumed KICK can fail before it reaches kick_failed(), e.g. reading its sync array. */
+        self.kick_failed(e, true, &mut outputs, &mut out)
+    }
+
+    fn abandon_kick(&self, mut saved: PendingKick) {
+        let mut out = OutFenceLease {
+            queue: self,
+            fence: saved.fence,
+        };
+        let _ = self.kick_failed(ECANCELED, true, &mut saved.outputs, &mut out);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn kick_syncs<'a>(
+        &'a self,
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         file: &kernel::drm::File<AuroraFile>,
         prod_bytes: u32,
         in_syncs: &[uapi::drm_aurora_sync],
         out_syncs: &[uapi::drm_aurora_sync],
+        outputs: &mut KickOutputs,
+        out: &mut OutFenceLease<'a>,
     ) -> Result {
         if in_syncs.len() > MAX_IN_SYNCS || out_syncs.len() > MAX_OUT_SYNCS {
             return Err(EINVAL);
         }
         self.stamp_slot.drain_retired_timestamps();
         self.render_stamp_slot.drain_retired_timestamps();
-        let resumed = self.resumed_published.load(Ordering::Relaxed);
+        let resumed = outputs.published;
 
         /* Phase 1: Look up and validate all input & output syncobjs upfront
          * (stack-backed fast path for <= 4 syncs avoids kmalloc/kfree per kick) */
@@ -7224,6 +7336,76 @@ impl Queue {
             }
         }
 
+        if !resumed {
+            *outputs = Self::prepare_outputs(file, out_syncs)?;
+            *out = OutFenceLease::take(self);
+        }
+        let stopped = if out.fence.is_none() {
+            Some(ENOMEM)
+        } else if !self.fw.is_healthy() {
+            Some(self.fw.stopped_error())
+        } else if self.vm.is_faulted() {
+            Some(EIO)
+        } else {
+            None
+        };
+        if let Some(e) = stopped {
+            return self.kick_failed(e, resumed, outputs, out);
+        }
+
+        /* In-fences cost the ioctl nothing: one that has signalled cleanly, or that firmware
+         * waits for (`FwWaits`: on the M5 boards that take them, another queue's kick of this
+         * VM), lets the kick publish now; one whose kick another queue keeps unpublished keeps
+         * this one in the backlog until that kick is published, then firmware waits for it
+         * (`publication_waits`); any other keeps it until it has signalled (`Deferred`). */
+        let mut fw_waits = FwWaits::new();
+        let mut waits: KVec<Fence> = KVec::new();
+        let mut inputs: KVec<Fence> = KVec::new();
+        let firmware_cross_waits = self.spec.firmware_cross_waits();
+        /* No in-fence (`heap_wait` fills only behind a full `stack_wait`): nothing to sort. */
+        let in_fences = if stack_wait_len == 0 {
+            &[][..]
+        } else {
+            &stack_wait[..stack_wait_len]
+        };
+        for f in core::iter::Iterator::chain(in_fences.iter().flatten(), heap_wait.iter()) {
+            let signaled = shim::fence_is_signaled(f.raw());
+            if signaled && shim::fence_error(f.raw()) == 0 {
+                continue;
+            }
+            if !signaled && firmware_cross_waits && fw_waits.adopt(f, self.vm.id) {
+                continue;
+            }
+            let sorted = if !signaled && firmware_cross_waits {
+                publication_waits(f, self.vm.id, &mut waits)
+            } else {
+                Ok(false)
+            };
+            let pushed = sorted.and_then(|published| {
+                let to = if published { &mut inputs } else { &mut waits };
+                Ok(to.push(f.clone(), GFP_KERNEL)?)
+            });
+            if let Err(e) = pushed {
+                return self.kick_failed(e, resumed, outputs, out);
+            }
+        }
+        self.kick_core(
+            ddev,
+            Some(prod_bytes),
+            &mut fw_waits,
+            waits,
+            inputs,
+            outputs,
+            out,
+            resumed,
+        )
+        .map(|_| ())
+    }
+
+    fn prepare_outputs(
+        file: &kernel::drm::File<AuroraFile>,
+        out_syncs: &[uapi::drm_aurora_sync],
+    ) -> Result<KickOutputs> {
         let mut stack_out: [Option<OutSync>; 4] = [const { None }; 4];
         let mut stack_out_len = 0usize;
         let mut heap_out: KVec<OutSync> = KVec::new();
@@ -7299,91 +7481,13 @@ impl Queue {
             }
         }
 
-        let anchor = anchor_idx.map(|index| OutputAnchor { index, scope });
-
-        /* From here on the outputs are known: every failure goes through `kick_failed`. The
-         * fence they get once something is published is allocated now, before any commit; a
-         * failure to allocate it is a refusal. */
-        let mut out = OutFenceLease::take(self);
-        let stopped = if out.fence.is_none() {
-            Some(ENOMEM)
-        } else if !self.fw.is_healthy() {
-            Some(self.fw.stopped_error())
-        } else if self.vm.is_faulted() {
-            Some(EIO)
-        } else {
-            None
-        };
-        if let Some(e) = stopped {
-            return self.kick_failed(
-                e,
-                resumed,
-                &mut stack_out,
-                stack_out_len,
-                heap_out,
-                anchor,
-                &mut out,
-            );
-        }
-
-        /* In-fences cost the ioctl nothing: one that has signalled cleanly, or that firmware
-         * waits for (`FwWaits`: on the M5 boards that take them, another queue's kick of this
-         * VM), lets the kick publish now; one whose kick another queue keeps unpublished keeps
-         * this one in the backlog until that kick is published, then firmware waits for it
-         * (`publication_waits`); any other keeps it until it has signalled (`Deferred`). */
-        let mut fw_waits = FwWaits::new();
-        let mut waits: KVec<Fence> = KVec::new();
-        let mut inputs: KVec<Fence> = KVec::new();
-        let firmware_cross_waits = self.spec.firmware_cross_waits();
-        /* No in-fence (`heap_wait` fills only behind a full `stack_wait`): nothing to sort. */
-        let in_fences = if stack_wait_len == 0 {
-            &[][..]
-        } else {
-            &stack_wait[..stack_wait_len]
-        };
-        for f in core::iter::Iterator::chain(in_fences.iter().flatten(), heap_wait.iter()) {
-            let signaled = shim::fence_is_signaled(f.raw());
-            if signaled && shim::fence_error(f.raw()) == 0 {
-                continue;
-            }
-            if !signaled && firmware_cross_waits && fw_waits.adopt(f, self.vm.id) {
-                continue;
-            }
-            let sorted = if !signaled && firmware_cross_waits {
-                publication_waits(f, self.vm.id, &mut waits)
-            } else {
-                Ok(false)
-            };
-            let pushed = sorted.and_then(|published| {
-                let to = if published { &mut inputs } else { &mut waits };
-                Ok(to.push(f.clone(), GFP_KERNEL)?)
-            });
-            if let Err(e) = pushed {
-                return self.kick_failed(
-                    e,
-                    resumed,
-                    &mut stack_out,
-                    stack_out_len,
-                    heap_out,
-                    anchor,
-                    &mut out,
-                );
-            }
-        }
-        self.kick_core(
-            ddev,
-            Some(prod_bytes),
-            &mut fw_waits,
-            waits,
-            inputs,
-            &mut stack_out,
-            stack_out_len,
-            heap_out,
-            anchor,
-            &mut out,
-            resumed,
-        )
-        .map(|_| ())
+        Ok(KickOutputs {
+            stack: stack_out,
+            len: stack_out_len,
+            heap: heap_out,
+            anchor: anchor_idx.map(|index| OutputAnchor { index, scope }),
+            published: false,
+        })
     }
 
     /// Publish a kick's commands: the ring's up to `ring_prod`, for a KICK, or with `None` those
@@ -7401,10 +7505,7 @@ impl Queue {
         fw_waits: &mut FwWaits,
         waits: KVec<Fence>,
         inputs: KVec<Fence>,
-        stack_out: &mut [Option<OutSync>; 4],
-        stack_out_len: usize,
-        heap_out: KVec<OutSync>,
-        anchor: Option<OutputAnchor>,
+        outputs: &mut KickOutputs,
         out: &mut OutFenceLease<'_>,
         resumed: bool,
     ) -> Result<Next> {
@@ -7545,7 +7646,7 @@ impl Queue {
             };
             drop(g);
             return self
-                .kick_failed(e, resumed, stack_out, stack_out_len, heap_out, anchor, out)
+                .kick_failed(e, resumed, outputs, out)
                 .map(|()| Next::Done);
         }
 
@@ -7602,15 +7703,7 @@ impl Queue {
                 .and_then(|()| self.keep_parts(&mut g, plan, waits, inputs, fw_waits, out));
             g.pkt_buf = pkt_buf;
             drop(g);
-            return self.kept_outputs(
-                kept,
-                resumed,
-                stack_out,
-                stack_out_len,
-                heap_out,
-                anchor,
-                out,
-            );
+            return self.kept_outputs(kept, resumed, outputs, out);
         }
         let mut cmds = core::mem::take(&mut g.cmds_scratch);
         let mut pkt_buf = core::mem::take(&mut g.pkt_buf);
@@ -10637,15 +10730,7 @@ impl Queue {
         }
         drop(g);
         if let Some(kept) = kept {
-            return self.kept_outputs(
-                kept,
-                resumed || last_fence.is_some(),
-                stack_out,
-                stack_out_len,
-                heap_out,
-                anchor,
-                out,
-            );
+            return self.kept_outputs(kept, resumed || last_fence.is_some(), outputs, out);
         }
 
         if let Err(e) = res {
@@ -10658,18 +10743,10 @@ impl Queue {
              * a submission for a busy GPU: its jobs wait as dependencies. */
             let e = if e == ETIMEDOUT { EAGAIN } else { e };
             return self
-                .kick_failed(
-                    e,
-                    resumed || last_fence.is_some(),
-                    stack_out,
-                    stack_out_len,
-                    heap_out,
-                    anchor,
-                    out,
-                )
+                .kick_failed(e, resumed || last_fence.is_some(), outputs, out)
                 .map(|()| Next::Done);
         }
-        self.resumed_published.store(false, Ordering::Relaxed);
+        outputs.published = false;
         if last_fence.is_some() {
             self.fw.arm_progress_watchdog();
         }
@@ -10718,13 +10795,13 @@ impl Queue {
                  * another still runs. The output fence was allocated before the commit. */
                 let Some(of) = out.fence.take() else {
                     return self
-                        .kick_failed(EIO, true, stack_out, stack_out_len, heap_out, anchor, out)
+                        .kick_failed(EIO, true, outputs, out)
                         .map(|()| Next::Done);
                 };
                 of.arm(&leaves[..n], None)
             }
         };
-        attach_out_syncs(stack_out, stack_out_len, heap_out, anchor, final_fence)?;
+        outputs.attach(final_fence)?;
         Ok(Next::Done)
     }
 
@@ -11000,36 +11077,24 @@ impl Queue {
 
     /// The outputs of a KICK kept in the backlog (`keep_parts`): the fence that resolves once
     /// it has published, or, when it could not be kept, the failure.
-    #[allow(clippy::too_many_arguments)]
     fn kept_outputs(
         &self,
         kept: Result<Fence>,
         published: bool,
-        stack_out: &mut [Option<OutSync>; 4],
-        stack_out_len: usize,
-        heap_out: KVec<OutSync>,
-        anchor: Option<OutputAnchor>,
+        outputs: &mut KickOutputs,
         out: &mut OutFenceLease<'_>,
     ) -> Result<Next> {
         match kept {
             Ok(fence) => {
-                self.resumed_published.store(false, Ordering::Relaxed);
+                outputs.published = false;
                 if published {
                     self.fw.arm_progress_watchdog();
                 }
-                attach_out_syncs(stack_out, stack_out_len, heap_out, anchor, fence)?;
+                outputs.attach(fence)?;
                 Ok(Next::Done)
             }
             Err(e) => self
-                .kick_failed(
-                    e,
-                    published,
-                    stack_out,
-                    stack_out_len,
-                    heap_out,
-                    anchor,
-                    out,
-                )
+                .kick_failed(e, published, outputs, out)
                 .map(|()| Next::Done),
         }
     }
@@ -11136,7 +11201,7 @@ impl Queue {
         self.mem.charging(|| loop {
             /* What the kept kicks need built, outside the queue's lock. */
             self.prebuild(&reg);
-            let mut stack_out: [Option<OutSync>; 4] = [const { None }; 4];
+            let mut outputs = KickOutputs::default();
             let mut out = OutFenceLease::take(self);
             match self.kick_core(
                 &reg,
@@ -11144,10 +11209,7 @@ impl Queue {
                 &mut FwWaits::new(),
                 KVec::new(),
                 KVec::new(),
-                &mut stack_out,
-                0,
-                KVec::new(),
-                None,
+                &mut outputs,
                 &mut out,
                 false,
             ) {
@@ -11421,41 +11483,33 @@ impl Queue {
     /// published work has, carrying the error, so an exported fence never reports plain success
     /// for work that was dropped (g17/fence.rs:1864-1911 `fail_unsubmitted`, `Outputs`); ENOMEM
     /// and ENOSPC after a commit are EIO (`submit_result`).
-    #[allow(clippy::too_many_arguments)]
     fn kick_failed(
         &self,
         e: Error,
         published: bool,
-        stack_out: &mut [Option<OutSync>; 4],
-        stack_out_len: usize,
-        heap_out: KVec<OutSync>,
-        anchor: Option<OutputAnchor>,
+        outputs: &mut KickOutputs,
         out: &mut OutFenceLease<'_>,
     ) -> Result {
         if published {
             self.fw.arm_progress_watchdog();
         }
-        if e == EAGAIN || e == EINTR || e == ERESTARTSYS {
-            if published {
-                self.resumed_published.store(true, Ordering::Relaxed);
-            }
+        if retry_kick(e) {
+            outputs.published = published;
             return Err(e);
         }
-        self.resumed_published.store(false, Ordering::Relaxed);
+        outputs.published = false;
         let refusal = e == ENOMEM || e == ENOSPC;
         if refusal && !published {
             return Err(e);
         }
         let failed = self.failed_fence(published, out);
-        attach_out_syncs(stack_out, stack_out_len, heap_out, anchor, failed)?;
+        outputs.attach(failed)?;
         Err(if refusal { EIO } else { e })
     }
 
     /// The fence a failed kick's out-syncs get: once `published` work exists, one that ends
     /// when this queue's pending work has, carrying `self.failed`'s EIO, armed in the kick's
-    /// preallocated output fence; else `self.failed`, which has ended. `self.failed` alone only
-    /// when a retried kick (which published before) could not allocate the output fence before
-    /// it began, like stock's preallocated `allocation_failure` for unpublished submissions.
+    /// preallocated fence, retained across retries. Otherwise use the completed `self.failed`.
     fn failed_fence(&self, published: bool, out: &mut OutFenceLease<'_>) -> Fence {
         if !published {
             return self.failed.clone();
@@ -12475,6 +12529,9 @@ impl PinnedDrop for Queue {
     fn drop(self: Pin<&mut Self>) {
         /* No kept kick publishes from here on, so none claims the second pair again; then out of
          * the second-pair list before anything else (`SiblingOwner`). */
+        if let Some(saved) = self.pending_kick.lock().take() {
+            self.abandon_kick(saved);
+        }
         self.close_backlog();
         self.unclaim_render_sibling();
         let of = self.out_fence.swap(core::ptr::null_mut(), Ordering::AcqRel);
@@ -12502,5 +12559,73 @@ impl PinnedDrop for Queue {
         if let Some(released) = released {
             self.finish_held(released);
         }
+    }
+}
+
+#[kernel::macros::kunit_tests(aurora_kick_outputs)]
+mod kick_output_tests {
+    use super::*;
+
+    fn retry_timeline() -> Result<bool> {
+        let timeline = SyncObj::new_kunit()?;
+        let slot = Arc::pin_init(
+            StampSlot::new_with_base(0, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        )?;
+        let (published, stamp) = slot.push(true)?;
+        let mut outputs = KickOutputs::default();
+        outputs.stack[0] = Some((
+            timeline.clone(),
+            uapi::drm_aurora_sync_type_DRM_AURORA_SYNC_TIMELINE_SYNCOBJ,
+            1,
+            Some(FenceChain::new()?),
+        ));
+        outputs.len = 1;
+        outputs.published = true;
+        let request = uapi::drm_aurora_kick {
+            prod_bytes: 32,
+            out_sync_count: 1,
+            ..Default::default()
+        };
+        let mut saved = PendingKick {
+            caller: ARef::from(&**kernel::current!()),
+            request,
+            outputs,
+            fence: Some(shim::OutFence::new().ok_or(ENOMEM)?),
+        };
+
+        if !saved.matches(&request) || timeline.fence_get().is_some() {
+            return Ok(false);
+        }
+        let another = uapi::drm_aurora_kick {
+            prod_bytes: 64,
+            ..request
+        };
+        if saved.matches(&another) {
+            return Ok(false);
+        }
+        // Terminal retry failure uses the prepared nodes and waits for the published prefix.
+        let failed = saved
+            .fence
+            .take()
+            .ok_or(EINVAL)?
+            .arm(&[published.raw()], Some(EIO));
+        saved.outputs.attach(failed.clone())?;
+        let point = timeline
+            .fence_get()
+            .ok_or(EINVAL)?
+            .chain_find_seqno(1)?
+            .ok_or(EINVAL)?;
+        if shim::fence_is_signaled(point.raw()) {
+            return Ok(false);
+        }
+        slot.retire_hardirq(stamp, 1);
+        Ok(shim::fence_is_signaled(point.raw())
+            && shim::fence_error(failed.raw()) == EIO.to_errno())
+    }
+
+    #[test]
+    fn test_partial_kick_timeline_waits_for_published_prefix_on_error() {
+        assert!(matches!(retry_timeline(), Ok(true)));
     }
 }

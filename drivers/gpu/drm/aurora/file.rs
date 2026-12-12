@@ -818,6 +818,15 @@ impl AuroraFile {
         args: &mut uapi::drm_aurora_kick,
         file: &drm::File<Self>,
     ) -> Result<u32> {
+        let q = file.inner().find_queue(args.queue_id)?;
+        q.kick(dev, file, args)?;
+        Ok(0)
+    }
+
+    pub(crate) fn with_kick_syncs(
+        args: &uapi::drm_aurora_kick,
+        run: impl FnOnce(&[uapi::drm_aurora_sync], &[uapi::drm_aurora_sync]) -> Result,
+    ) -> Result {
         if args.flags != 0 {
             return Err(EINVAL);
         }
@@ -828,13 +837,11 @@ impl AuroraFile {
             return Err(EINVAL);
         }
 
-        let q = file.inner().find_queue(args.queue_id)?;
         let in_count = args.in_sync_count as usize;
 
         const STACK_SYNCS: usize = 8;
         if total == 0 {
-            q.kick(dev, file, args.prod_bytes, &[], &[])?;
-            return Ok(0);
+            return run(&[], &[]);
         }
         if args.syncs_ptr == 0 {
             return Err(EINVAL);
@@ -855,14 +862,7 @@ impl AuroraFile {
                 core::slice::from_raw_parts_mut(stack_syncs.as_mut_ptr().cast::<u8>(), total * sz)
             };
             reader.read_slice(raw_bytes)?;
-            q.kick(
-                dev,
-                file,
-                args.prod_bytes,
-                &stack_syncs[..in_count],
-                &stack_syncs[in_count..total],
-            )?;
-            return Ok(0);
+            return run(&stack_syncs[..in_count], &stack_syncs[in_count..total]);
         }
 
         let mut syncs: KVec<uapi::drm_aurora_sync> = KVec::with_capacity(total, GFP_KERNEL)?;
@@ -875,13 +875,6 @@ impl AuroraFile {
             syncs.push(s, GFP_KERNEL)?;
         }
 
-        q.kick(
-            dev,
-            file,
-            args.prod_bytes,
-            &syncs[..in_count],
-            &syncs[in_count..],
-        )?;
-        Ok(0)
+        run(&syncs[..in_count], &syncs[in_count..])
     }
 }
