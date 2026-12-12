@@ -201,7 +201,7 @@ struct apple_pmp_start {
 	const struct apple_pmp_start_ops *ops;
 	const struct apple_pmp_start_timing *timing;
 	struct work_struct work;
-	bool queued, enabled;
+	bool queued, enabled, ready;
 	struct completion started;
 	int result;
 	bool stopping;

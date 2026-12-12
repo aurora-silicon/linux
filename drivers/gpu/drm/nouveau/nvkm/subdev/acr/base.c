@@ -102,7 +102,9 @@ static int
 nvkm_acr_load(struct nvkm_acr *acr)
 {
 	struct nvkm_subdev *subdev = &acr->subdev;
+	struct nvkm_device *device = subdev->device;
 	struct nvkm_acr_lsf *rtos = nvkm_acr_rtos(acr);
+	bool reset_pmu = false;
 	u64 start, limit;
 	int ret;
 
@@ -111,9 +113,33 @@ nvkm_acr_load(struct nvkm_acr *acr)
 		return 0;
 	}
 
+	/*
+	 * When PMU is the ACR RTOS owner while ACR HS load executes on SEC2
+	 * (GP102..GP108), VBIOS PRE_OS is still running on PMU in LS mode.
+	 * Reset PMU into a clean halted NS state before booting ACR load so
+	 * the HS loader can bootstrap PMU into the new LS RTOS image.
+	 */
+	if (rtos && rtos->id == NVKM_ACR_LSF_PMU && rtos->falcon) {
+		ret = nvkm_falcon_get(rtos->falcon, subdev);
+		if (ret)
+			return ret;
+		nvkm_falcon_wr32(rtos->falcon, 0x014, 0xffffffff);
+		ret = nvkm_falcon_reset(rtos->falcon);
+		nvkm_falcon_put(rtos->falcon, subdev);
+		if (ret) {
+			if (nvkm_rd32(device, 0x000000) != 0xffffffffU)
+				nvkm_devinit_preos(device->devinit);
+			return ret;
+		}
+		reset_pmu = true;
+	}
+
 	ret = acr->func->init(acr);
-	if (ret)
+	if (ret) {
+		if (reset_pmu && nvkm_rd32(device, 0x000000) != 0xffffffffU)
+			nvkm_devinit_preos(device->devinit);
 		return ret;
+	}
 
 	acr->func->wpr_check(acr, &start, &limit);
 
@@ -121,7 +147,20 @@ nvkm_acr_load(struct nvkm_acr *acr)
 		nvkm_error(subdev, "WPR not configured as expected: "
 				   "%016llx-%016llx vs %016llx-%016llx\n",
 			   acr->wpr_start, acr->wpr_end, start, limit);
+		if (reset_pmu && nvkm_rd32(device, 0x000000) != 0xffffffffU)
+			nvkm_devinit_preos(device->devinit);
 		return -EIO;
+	}
+
+	if (reset_pmu) {
+		nvkm_debug(subdev,
+			   "post-ACR regs: pmu(sctl=%08x cpuctl=%08x bv=%08x) sec2(sctl=%08x cpuctl=%08x bv=%08x)\n",
+			   nvkm_rd32(device, 0x10a240),
+			   nvkm_rd32(device, 0x10a100),
+			   nvkm_rd32(device, 0x10a104),
+			   nvkm_rd32(device, 0x087240),
+			   nvkm_rd32(device, 0x087100),
+			   nvkm_rd32(device, 0x087104));
 	}
 
 	acr->done = true;

@@ -252,7 +252,7 @@ struct backlight_device {struct backlight_properties props;void *data;bool ops_l
 struct apple_dcp {
     int fw_compat;bool quiescing,crashed;
     struct {int iomfb_method_profile;} hw;
-    struct {u32 maximum,nits,dac;bool update;struct backlight_device *bl_dev;
+    struct {u32 maximum,nits,dac;bool update,off;struct backlight_device *bl_dev;
         u32 level,fade_from,fade_to;bool fading;unsigned long fade_start;int fade_work;
         struct dcp_bl_presented presented;} brightness;
     struct {bool lock;struct dcp_backlight_state state;unsigned long fade_start;

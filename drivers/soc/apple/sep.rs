@@ -160,16 +160,16 @@ const LATE_ATTACH_DEFERS: u32 = 3;
 const BRINGUP_PAUSE_STEP_MS: u32 = 100;
 
 // How long the bring-up waits for the key store to be advertised, and a
-// trusted-key caller for the bring-up to end. Both waits end on the event
-// itself (the EP_SKS advertisement, `trusted_ready`), so a healthy boot never
-// waits this long; on expiry the key store counts as absent and callers get
-// an error. The bound covers a J700 that advertised the key store about 43 s
-// after boot (commit fdcf9537f07b), about twice that. Regular-root boots now
-// see it within 2 s of attach on every Mac; why the J700 was that slow, and
-// whether an early (initrd) load still is, is open:
-// https://github.com/aurora-silicon/linux/issues/2323. A trusted-key caller
-// waits inside key_construction_mutex: see issue 2313.
-const EXCHANGE_TIMEOUT_MS: time::Msecs = 90000;
+// caller outside key_construction_mutex (sysfs `complete_attach`,
+// `/dev/sep-key`) for the bring-up to end. Both waits end on the event itself
+// (the EP_SKS advertisement, `trusted_ready`), so a healthy boot never waits
+// this long; on expiry the key store counts as absent and callers get an
+// error. The bring-up wait counts quiet time since the last message from the
+// enclave and the caller wait starts when the caller asks, so neither counts
+// time before probe. Across 545 J700 boots, probe to key store open took
+// 1.448-1.466 s, root or initrd load alike; a key store seen "43 s after boot"
+// was a late module load: https://github.com/aurora-silicon/linux/issues/2323.
+const EXCHANGE_TIMEOUT_MS: time::Msecs = 15000;
 
 const PHASE_ATTACH: u32 = 0;
 const PHASE_EXCHANGE: u32 = 1;

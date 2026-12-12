@@ -594,6 +594,7 @@
 		reg-names = "code", "mbox", "ctrl", "wrap", "dma";
 		power-domains = <&ps_avd>;
 		iommus = <&avd_dart 0>, <&avd_dart 1>, <&avd_dart 2>;
+		dma-coherent;
 		status = "disabled";
 	};
 

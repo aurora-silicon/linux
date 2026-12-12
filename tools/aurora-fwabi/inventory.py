@@ -32,6 +32,9 @@ With --aura, the aura
 release rows that aura's tools/fwabi/aura_fw_gen.py checks against a restore
 image's iBoot string are GENERATED too.
 
+A row DRIVER_OWN names is CANNOT ('none'): the size or place of a buffer the
+driver allocates for itself, which no restore image holds.
+
 A rule whose symbol group is empty counts the lines it matches as one row per
 file; a line a symbol rule already claimed is not counted again there.
 
@@ -69,16 +72,36 @@ def generated():
         syms.add((f'drivers/gpu/drm/asahi/{path}', name))
     for path, name in module('gpu-struct-check').BINDINGS:
         syms.add((f'drivers/gpu/drm/asahi/{path}', name))
+    for path, name in module('gpu-cluster-check').BINDINGS:
+        syms.add((f'drivers/gpu/drm/asahi/{path}', name))
     for path, name in module('gpu-g14-records-check').BINDINGS:
         syms.add((f'drivers/gpu/drm/asahi/{path}', name))
+    for path, name in module('gpu-g14-objects-check').BINDINGS:
+        syms.add((f'drivers/gpu/drm/asahi/{path}', name))
     for path, name in module('gpu-struct-layout-check').BINDINGS:
+        syms.add((f'drivers/gpu/drm/asahi/{path}', name))
+    for path, name in module('gpu-fw-access-check').BINDINGS:
+        syms.add((f'drivers/gpu/drm/asahi/{path}', name))
+    for path, name in module('gpu-g14-commands-check').BINDINGS:
+        syms.add((f'drivers/gpu/drm/asahi/{path}', name))
+    for path, name in module('gpu-initdata-shapes-check').BINDINGS:
+        syms.add((f'drivers/gpu/drm/asahi/{path}', name))
+    for path, name in module('gpu-g14-queues-check').BINDINGS:
+        syms.add((f'drivers/gpu/drm/asahi/{path}', name))
+    for path, name in module('gpu-g14-values-check').BINDINGS:
+        syms.add((f'drivers/gpu/drm/asahi/{path}', name))
+    for path, name in module('gpu-m5-layout-check').BINDINGS:
         syms.add((f'drivers/gpu/drm/asahi/{path}', name))
     for path, name in module('gpu-ver-layout-check').BINDINGS:
         syms.add((f'drivers/gpu/drm/asahi/{path}', name))
     ave = json.loads((ROOT / 'drivers/media/platform/apple/ave/ave-fw-facts.json').read_text())
+    preloads = module('ave-fw-gen').FIXED_PRELOADS
     for e in ave['builds']:
-        syms.add(('drivers/media/platform/apple/ave/ave.h',
-                  f"AVE_FW_TEXT_CRC_{e['soc'].upper()}_{e['build'].upper()}"))
+        key = f"AVE_FW_TEXT_CRC_{e['soc'].upper()}_{e['build'].upper()}"
+        if key in preloads:
+            syms.add(('drivers/media/platform/apple/ave/ave-drv.c', preloads[key]))
+        else:
+            syms.add(('drivers/media/platform/apple/ave/ave.h', key))
     dcp = module('dcp-fw-gen')
     for source, table, _ in dcp.BINDINGS:
         syms.add((f'drivers/gpu/drm/apple/{source}', table))
@@ -98,6 +121,8 @@ def generated():
     for check in ('sleep-dt-check', 'sleep-adt-check'):
         for header, name, *_ in module(check).BINDINGS:
             syms.add((f'drivers/soc/apple/{header}', name))
+    for header, name, *_ in module('sleep-adt-check').ADT_WORDS:
+        syms.add((f'drivers/soc/apple/{header}', name))
     for check in ('sleep-dt-check', 'sleep-adt-check'):
         for header, name in module(check).named(ROOT)[1]:
             syms.add((f'drivers/soc/apple/{header}', name))
@@ -203,6 +228,9 @@ RULES = [
     ('AVE firmware build keys', 'linux', r'drivers/media/platform/apple/ave/ave\.h$',
      r'#define (AVE_FW_TEXT_CRC_\w+)\b',
      'COMPUTED', f'{OWNER}: add the build to ave-fw-facts.json', 'ipsw'),
+    ('AVE fixed preload sizes and CRCs', 'linux', r'drivers/media/platform/apple/ave/ave-drv\.c$',
+     r'struct ave_variant (' + '|'.join(module('ave-fw-gen').FIXED_PRELOADS.values()) + r')\s*=',
+     'COMPUTED', f'{OWNER}: add the build to ave-fw-facts.json', 'ipsw'),
     ('AVE command layouts', 'linux', r'drivers/media/platform/apple/ave/ave-layout\.c$',
      r'(?:static )?const struct \w+ (\w+)\s*=',
      'PLANNED', f'{OWNER}: AVE field-offset stage on the encoder kext as shipped in the kernelcache', 'ipsw'),
@@ -222,15 +250,13 @@ RULES = [
      r'const (REGISTERS_V27_2\w*): &\[RegisterV27_2\]',
      'COMPUTED', f'{OWNER}: SGX-relative, physical and host-placed SGX slots bound by '
      'gpu-regslot-check.py; slot 0 on G13G/G14G and the active MCC set come from the ADT at boot (live)', 'ipsw'),
-    ('PMP SRAM keep windows', 'linux', r'drivers/soc/apple/pmp\.rs$',
-     r'(sram_backup)\s*:',
-     'COMPUTED', f'{OWNER}: pmp stage (__DATA window per image); generator not written', 'ipsw'),
     ('Sleep: PMGR power-state lists', 'linux', r'drivers/soc/apple/sleep(?:-t\d+[\w-]*)?\.[ch]$',
      r'^static const u32 (t\d+\w*_ps\w*_all)\[\]',
      'PLANNED', f'{OWNER}: bind in sleep-adt-check.py (add the SoC\'s boards to sleep-adt.json) or sleep-dt-check.py',
      'ipsw'),
     ('Sleep: named PMGR power-state words', 'linux', r'drivers/soc/apple/sleep-t\d+\w*\.h$',
-     r'^#define (T\d+_(?:PS[A-Z]?|AON)_[A-Z0-9_]+)[ \t]+0x[0-9a-fA-F]+[ \t]*$',
+     # not the values written to a word (sleep-dt-check.py VALUES)
+     r'^#define (?!T8122_PS_AUTO_IDLE\b|T6030_PS_GPU_AFR_(?:ON|AUTO)\b)(T\d+_(?:PS[A-Z]?|AON)_[A-Z0-9_]+)[ \t]+0x[0-9a-fA-F]+[ \t]*$',
      'PLANNED', f'{OWNER}: bind in sleep-dt-check.py NAMED (DT label ps_<name>), or in sleep-adt-check.py NAMED '
      '(restore-image ADT /arm-io/pmgr devices by name) where the DT has no node', 'ipsw'),
     ('Sleep / PMGR restore values', 'linux', r'drivers/soc/apple/sleep-t\d+\w*\.h$',
@@ -249,7 +275,53 @@ RULES = [
 ]
 
 
+# Sizes and places the driver chooses for its own buffers, and which queues it uses: no restore image holds the value.
+# {path: {reason: symbols}}
+OWN_PLACE = 'the driver places this in a buffer of its own and hands the firmware its address'
+OWN_SIZE = 'the driver\'s own buffer size: room for what it writes, not a size the firmware reads'
+OWN_TEST = 'a test buffer size'
+OWN_QUEUE = 'which of the firmware\'s queues or priorities the driver uses, or how much it queues'
+DRIVER_OWN = {
+    'drivers/gpu/drm/asahi/g14_v27_2_abi.rs': {
+        OWN_SIZE: ('COMMAND_BUFFER_GRANULE', 'CONTROL_WORD_BYTES', 'VERTEX_STREAM_BYTES', 'FRAGMENT_STREAM_BYTES'),
+        OWN_PLACE: ('LATCH_IN_TIMESTAMPS', 'RENDER_STAMP_PAIR'),
+        OWN_QUEUE: ('COMPUTE_QUEUE_INDEX',),
+        OWN_TEST: ('SLACK', 'POOL_COMMAND_STRIDE', 'POOL_STREAM_STRIDE'),
+    },
+    'drivers/gpu/drm/asahi/gpu/v27_2.rs': {
+        OWN_SIZE: ('COMMAND_STRIDE', 'STREAM_STRIDE'),
+        OWN_PLACE: ('QUEUE_RECORDS',),
+        OWN_QUEUE: ('PRIORITY_GROUP', 'PRIORITY_ROW', 'RENDER_GROUP', 'QUEUE_CAPACITY'),
+    },
+    'drivers/gpu/drm/asahi/g14_v27_2_render.rs': {
+        OWN_PLACE: ('INITBUF_AT', 'OWN_BARRIER_AT'),
+        OWN_SIZE: ('OWN_BARRIER_SIZE',),
+    },
+    'drivers/gpu/drm/asahi/m5/initdata.rs': {
+        OWN_PLACE: ('SECONDARY_EXTRA_VIEW_OFFSET',), OWN_SIZE: ('HW_DATA_BUNDLE_MIN_ALLOC',)},
+    'drivers/gpu/drm/asahi/g17/fw/m5/initdata.rs': {
+        OWN_PLACE: ('SECONDARY_EXTRA_VIEW_OFFSET',), OWN_SIZE: ('HW_DATA_BUNDLE_MIN_ALLOC',)},
+    'drivers/gpu/drm/asahi/g18/fw/initdata.rs': {
+        OWN_PLACE: ('SECONDARY_EXTRA_VIEW_OFFSET',), OWN_SIZE: ('HW_DATA_BUNDLE_MIN_ALLOC', 'HW_DATA_BUNDLE_SIZE')},
+}
+
 IMAGE_AREA = 'GPU loaded-image sizes and segment VAs (per driver block)'
+
+
+def pmp_rows(root):
+    """Report each explicit sleep range under its own driver profile."""
+    pmp = module('pmp-window-check')
+    src, trees = pmp.sources(root)
+    _, bound = pmp.check(src, trees, json.loads(pmp.FACTS.read_text()))
+    rows = []
+    for name, line, _ in pmp.profiles(src):
+        done = name in bound
+        rows.append({'area': 'PMP SRAM keep windows', 'repo': 'linux', 'path': pmp.DRIVER,
+                     'symbol': name, 'lines': [line], 'input': 'ipsw',
+                     'status': 'GENERATED' if done else 'COMPUTED',
+                     'note': 'bound by pmp-window-check.py' if done else
+                     f'{OWNER}: compare the fallback with the PMP data window for each release'})
+    return rows
 
 
 def image_rows():
@@ -426,11 +498,15 @@ def scan(roots):
                 st, note, inp = 'CANNOT', AURA_GATE, 'none'
             if area == AURA_OS_AREA and not done and sym in AURA_NO_IMAGE:
                 st, note, inp = 'CANNOT', f'iBoot string read on a running Mac: {AURA_NO_IMAGE[sym]}', 'live'
+            own = next((why for why, names in DRIVER_OWN.get(path, {}).items() if which == 'linux' and sym in names), None)
+            if own and not done:
+                st, note, inp = 'CANNOT', own, 'none'
             rows.append({'area': area, 'repo': which, 'path': path, 'symbol': sym, 'lines': lines,
                          'status': st, 'input': inp, 'note': note})
     fold_gates(rows)
     if 'linux' in listing:
         rows += image_rows()
+        rows += pmp_rows(roots['linux'])
     return rows
 
 
