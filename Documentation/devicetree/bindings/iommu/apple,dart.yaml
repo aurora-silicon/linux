@@ -197,10 +197,10 @@ properties:
     type: boolean
     description: >
       Set when the DART's consumer keeps its power and clock through
-      system sleep and keeps running: the DART must too, so the driver
-      leaves it alone in its system suspend and resume instead of saving
-      and restoring it. Example: the T6050 USB controllers, which stay
-      live across sleep.
+      suspend-to-idle and suspend-to-RAM and continues to issue DMA,
+      as the T6050 USB controllers do. The DART must remain powered and
+      programmed during those transitions. This does not apply to
+      hibernation, which loses the DART state across power-off.
 
   apple,sleep-prepare:
     $ref: /schemas/types.yaml#/definitions/uint32-matrix
