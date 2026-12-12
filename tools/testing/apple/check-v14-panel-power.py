@@ -106,6 +106,8 @@ static bool dcp_v14_bl_dpms_applies(struct apple_dcp_v14 *v14, struct apple_dcp 
 static void dcp_backlight_dpms(struct apple_dcp *dcp, bool on)
 {
     assert(dcp->v14 && !dcp->v14->typec);
+    if (on)
+        assert(!dcp->v14->panel_off && dcp->v14->lid != 2);
     backlight_on = on;
 }
 static bool dcp_v14_present_locked(struct apple_dcp_v14 *v14, void *fb, u32 width,
@@ -197,14 +199,16 @@ static void refused_transition(bool on, int error)
 
     firmware = (struct firmware){.on = on, .refuse_method = 472, .transport = error};
     black_frames = releases = 0;
+    backlight_on = false;
     transition(&dcp);
+    assert(!backlight_on);
     assert(v14.panel_off == on);
     assert(firmware.calls == (on ? 2 : 1));
     /* A refusal must leave the state retryable, particularly a failed wake. */
     firmware.calls = 0;
     firmware.refuse_method = 0;
     transition(&dcp);
-    assert(v14.panel_off == !on);
+    assert(v14.panel_off == !on && backlight_on == on);
     assert(firmware.calls == (on ? 2 : 1) && firmware.method[firmware.calls - 1] == 472);
 }
 
@@ -249,17 +253,18 @@ static void clamshell(void)
     struct apple_dcp dcp = {.v14 = &v14, .clamshell_crtc_on = true};
 
     firmware = (struct firmware){.closed = true};
+    backlight_on = false;
     black_frames = releases = 0;
     iomfb_v14_7_set_lid(&dcp, true);
     assert(v14.panel_off && v14.lid == 2 && firmware.calls == 2 && black_frames == 1);
     iomfb_v14_7_poweroff(&dcp);
     assert(v14.panel_blank && firmware.calls == 2 && black_frames == 1);
     iomfb_v14_7_poweron(&dcp);
-    assert(v14.panel_off && firmware.calls == 2);
+    assert(v14.panel_off && firmware.calls == 2 && !backlight_on);
     firmware.closed = false;
     firmware.on = true;
     iomfb_v14_7_set_lid(&dcp, false);
-    assert(!v14.panel_off && v14.lid == 1 && firmware.calls == 4);
+    assert(!v14.panel_off && v14.lid == 1 && firmware.calls == 4 && backlight_on);
     assert(firmware.method[2] == 475 && firmware.method[3] == 472);
     v14.typec = true;
     v14.panel_off = true;

@@ -3596,7 +3596,7 @@ out:
 	return ret;
 }
 
-static void dcp_v14_panel_on_locked(struct apple_dcp_v14 *v14);
+static void dcp_v14_panel_on_locked(struct apple_dcp *dcp);
 
 int iomfb_v14_7_modeset(struct apple_dcp *dcp, struct drm_crtc_state *crtc_state)
 {
@@ -3625,7 +3625,7 @@ int iomfb_v14_7_modeset(struct apple_dcp *dcp, struct drm_crtc_state *crtc_state
 	if (dcp->v14 && READ_ONCE(dcp->v14->clamshell) && READ_ONCE(dcp->v14->panel_off)) {
 		mutex_lock(&dcp->v14->lock);
 		dcp->v14->panel_blank = false;
-		dcp_v14_panel_on_locked(dcp->v14);
+		dcp_v14_panel_on_locked(dcp);
 		mutex_unlock(&dcp->v14->lock);
 		dcp_clamshell_changed(dcp);
 	}
@@ -3717,12 +3717,16 @@ static void dcp_v14_panel_off_locked(struct apple_dcp_v14 *v14)
  * a second external display at power-on and the panel gets no frame. Called
  * with the lock held.
  */
-static void dcp_v14_panel_on_locked(struct apple_dcp_v14 *v14)
+static void dcp_v14_panel_on_locked(struct apple_dcp *dcp)
 {
+	struct apple_dcp_v14 *v14 = dcp->v14;
 	int ret;
 
-	if (v14->lid == 2 || v14->typec || !v14->panel_off || v14->failed)
+	if (v14->lid == 2 || v14->typec || v14->failed)
 		return;
+	if (!v14->panel_off)
+		goto backlight;
+
 	/* Select the panel before each wake unless lid events own the route. */
 	if (!v14->clamshell || !v14->lid) {
 		__le32 state = cpu_to_le32(1);
@@ -3735,15 +3739,19 @@ static void dcp_v14_panel_on_locked(struct apple_dcp_v14 *v14)
 		v14->lid = 1;
 	}
 	ret = dcp_v14_power_call(v14, true);
-	if (!ret) {
-		v14->panel_off = false;
-		v14->ctm_valid = false;
-	}
-	if (ret)
+	if (ret) {
 		dev_warn(v14->dev, "panel on (A472(1)) refused: %d; it stays dark until its CRTC is switched on again\n",
 			 ret);
-	else
-		dev_info(v14->dev, "panel on (A472(1)): 0\n");
+		return;
+	}
+	v14->panel_off = false;
+	v14->ctm_valid = false;
+	dev_info(v14->dev, "panel on (A472(1)): 0\n");
+
+backlight:
+	/* Queue brightness for the next present only after a successful wake. */
+	if (dcp_v14_bl_dpms_applies(v14, dcp))
+		dcp_backlight_dpms(dcp, true);
 }
 
 /*
@@ -3918,7 +3926,7 @@ void iomfb_v14_7_set_lid(struct apple_dcp *dcp, bool closed)
 		if (!READ_ONCE(dcp->clamshell_crtc_on))
 			v14->panel_blank = true;
 	} else if (!v14->panel_blank) {
-		dcp_v14_panel_on_locked(v14);
+		dcp_v14_panel_on_locked(dcp);
 	}
 out:
 	mutex_unlock(&v14->lock);
@@ -3929,10 +3937,6 @@ out:
 void iomfb_v14_7_poweron(struct apple_dcp *dcp)
 {
 	struct apple_dcp_v14 *v14 = dcp->v14;
-
-	/* The next present restores a level only after Linux has set one. */
-	if (dcp->v14 && !READ_ONCE(dcp->v14->typec) && dcp_v14_bl_dpms_applies(dcp->v14, dcp))
-		dcp_backlight_dpms(dcp, true);
 
 	/*
 	 * The mode set powers a display on the J613 internal pipe's Type-C
@@ -3950,7 +3954,7 @@ void iomfb_v14_7_poweron(struct apple_dcp *dcp)
 	 */
 	if (v14->panel_off && v14->lid == 2)
 		dev_warn_once(dcp->dev, "panel CRTC on with the lid closed: the panel stays off until the lid opens\n");
-	dcp_v14_panel_on_locked(v14);
+	dcp_v14_panel_on_locked(dcp);
 	mutex_unlock(&v14->lock);
 	if (v14->clamshell)
 		dcp_clamshell_changed(dcp);
