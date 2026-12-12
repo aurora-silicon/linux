@@ -118,8 +118,8 @@ def mutate(code, name):
         old = "force_stepdown = cur_uv <= 0 || (max_uv && max_uv < min_uv);"
         new = "force_stepdown = max_uv && max_uv < min_uv;"
     elif name == "ignore-planner-voltage":
-        old = "force_stepdown || cur_uv <= 0 ||"
-        new = "force_stepdown ||"
+        old = "mode == GP100_PLAN_PARK || cur_uv <= 0 ||"
+        new = "mode == GP100_PLAN_PARK ||"
     elif name == "write-on-volt-error":
         old = "if (plan->need_volt && cur_uv <= 0) {"
         new = old + "\n\t\tnvkm_volt_set_uv(device->volt, plan->req_uv, 1);"
@@ -342,7 +342,13 @@ static int nvbios_vfe_gpc_max_khz(struct nvkm_bios *b, u32 uv, int temp, u32 *ou
 #define READ_ONCE(x) (x)
 #define gp100_clk_slaves_synced(c,k) true
 #define gp100_clk_sync_slaves_locked(c,k) true
-#define gp100_clk_restore_boot_locked(c) (-EINVAL)
+static int gp100_clk_restore_boot_locked(struct gp100_clk *c)
+{
+	c->cur_src = GP100_SRC_NAFLL;
+	c->cur_khz = c->boot_gpc_khz;
+	c->reclocked = false;
+	return 0;
+}
 #define gp100_gpcpll_powerdown_locked(c) ((void)0)
 #define gp100_clk_park_sppll0_locked(c,d) (0)
 #define gp100_clk_apply_gpcpll_locked(c,p) ((c)->pll_writes++, (c)->cur_khz = (p)->khz, 0)
@@ -506,11 +512,11 @@ static void test_pwm_boundary(void)
 	c.gpcpll.vco1.max_freq = HWMAX;
 	c.cur_src = GP100_SRC_GPCPLL;
 	c.boot_uv = 700000;
-	assert(!gp100_clk_plan_gpc_locked(&c, TOP_OPP, false, &plan));
+	assert(!gp100_clk_plan_gpc_locked(&c, TOP_OPP, GP100_PLAN_LIMIT, &plan));
 	assert(plan.khz == TOP_OPP && plan.req_uv == 920000);
 
 	b.threshold_uv++;
-	assert(!gp100_clk_plan_gpc_locked(&c, TOP_OPP, false, &plan));
+	assert(!gp100_clk_plan_gpc_locked(&c, TOP_OPP, GP100_PLAN_LIMIT, &plan));
 	assert(plan.req_uv > 920000 && plan.req_uv <= 940000);
 	/* The 20 mV PWM step rounds a successful raise up to 940 mV. */
 	v.base.uv = 900000;
@@ -521,16 +527,16 @@ static void test_pwm_boundary(void)
 	/* Keep lowering when an intermediate duty can cover the request. */
 	v.base.uv = 900000;
 	v.base.readback = 960000;
-	assert(!gp100_clk_plan_gpc_locked(&c, TOP_OPP, false, &plan));
+	assert(!gp100_clk_plan_gpc_locked(&c, TOP_OPP, GP100_PLAN_LIMIT, &plan));
 	assert(!gp100_clk_apply_plan_locked(&c, &plan, GP100_APPLY_AUTO));
 	assert(v.base.writes == 3 && v.base.uv == (int)plan.req_uv);
 	b.threshold_uv--;
 	b.fail_uv = 920000;
-	assert(!gp100_clk_plan_gpc_locked(&c, TOP_OPP, false, &plan));
+	assert(!gp100_clk_plan_gpc_locked(&c, TOP_OPP, GP100_PLAN_LIMIT, &plan));
 	assert(plan.req_uv > 920000 && plan.req_uv <= 940000);
 	b.fail_uv = 0;
 	c.boot_uv = 920001;
-	assert(!gp100_clk_plan_gpc_locked(&c, TOP_OPP, false, &plan));
+	assert(!gp100_clk_plan_gpc_locked(&c, TOP_OPP, GP100_PLAN_LIMIT, &plan));
 	assert(plan.req_uv == c.boot_uv);
 
 	/* Switch to the independent THERM divider, then lose the controller. */
@@ -560,7 +566,7 @@ static void test_divider_voltage(void)
 	c.boot_gpc_khz = b.low_ceiling;
 
 	/* The undivided SPPLL0 clock can be faster than boot. */
-	assert(!gp100_clk_plan_gpc_locked(&c, SPPLL0, false, &plan));
+	assert(!gp100_clk_plan_gpc_locked(&c, SPPLL0, GP100_PLAN_LIMIT, &plan));
 	assert(plan.src == GP100_SRC_SPPLL0 && plan.khz == SPPLL0);
 	assert(plan.req_uv >= b.threshold_uv && plan.req_uv <= (u32)v.readback);
 	assert(!gp100_clk_apply_plan_locked(&c, &plan, GP100_APPLY_AUTO));
@@ -568,22 +574,22 @@ static void test_divider_voltage(void)
 
 	/* A failed inverse lookup cannot authorize the same high divider. */
 	b.fail_uv = c.boot_uv;
-	assert(!gp100_clk_plan_gpc_locked(&c, SPPLL0, false, &plan));
+	assert(!gp100_clk_plan_gpc_locked(&c, SPPLL0, GP100_PLAN_LIMIT, &plan));
 	assert(plan.safe_stepdown && plan.khz <= c.boot_gpc_khz);
 
 	/* The boot rail covers a lower divider until the curve falls. */
 	b.fail_uv = 0;
-	assert(!gp100_clk_plan_gpc_locked(&c, 1080000, false, &plan));
+	assert(!gp100_clk_plan_gpc_locked(&c, 1080000, GP100_PLAN_LIMIT, &plan));
 	assert(plan.khz == 1080000 && plan.req_uv == c.boot_uv);
 	b.low_ceiling = 1079000;
-	assert(!gp100_clk_plan_gpc_locked(&c, 1080000, false, &plan));
+	assert(!gp100_clk_plan_gpc_locked(&c, 1080000, GP100_PLAN_LIMIT, &plan));
 	assert(plan.khz == 1080000 && plan.req_uv >= b.threshold_uv);
 	assert(!gp100_clk_apply_plan_locked(&c, &plan, GP100_APPLY_AUTO));
 	assert(c.cur_khz == 1080000 && v.writes == 1 && v.uv == v.readback);
 
 	/* Read-only control still uses the measured rail. */
 	v.read_only = true;
-	assert(!gp100_clk_plan_gpc_locked(&c, SPPLL0, false, &plan));
+	assert(!gp100_clk_plan_gpc_locked(&c, SPPLL0, GP100_PLAN_LIMIT, &plan));
 	assert(plan.khz == SPPLL0 && !plan.need_volt && plan.read_only_uv == (u32)v.uv);
 }
 
@@ -607,7 +613,7 @@ static void test_temperature_change(void)
 		c.boot_gpc_khz = 1215000;
 
 		/* At 53 C this divider still fits at boot voltage. */
-		assert(!gp100_clk_plan_gpc_locked(&c, 1080000, false, &plan));
+		assert(!gp100_clk_plan_gpc_locked(&c, 1080000, GP100_PLAN_LIMIT, &plan));
 		assert(plan.khz == 1080000 && plan.req_uv == c.boot_uv);
 
 		/* At 54 C the same rate needs at least 900 mV. */
@@ -619,6 +625,70 @@ static void test_temperature_change(void)
 			assert(plan.safe_stepdown && c.cur_khz == SPPLL0 / 4);
 			assert(!v.writes);
 		}
+	}
+}
+
+static void test_boot_window(void)
+{
+	struct gp100_clk c = mk();
+	struct nvkm_therm t = { .temp = 54 };
+	struct nvkm_volt v = { .uv = 750000, .min_uv = 700000 };
+	struct nvkm_bios b = { .ceiling = HWMAX, .threshold_uv = 900000,
+			       .low_ceiling = 1215000 };
+	struct nvkm_device dev = { .therm = &t, .volt = &v, .bios = &b };
+	u32 actual;
+
+	c.base.subdev.device = &dev;
+	c.gpc_writable = c.boot_saved = c.reclocked = true;
+	c.cur_src = GP100_SRC_SPPLL0;
+	c.cur_khz = SPPLL0;
+	c.boot_uv = v.uv;
+	c.boot_gpc_khz = b.low_ceiling;
+
+	/* A devfreq ceiling just below boot must select the divider. */
+	assert(!gp100_clk_set_gpc_khz(&c.base, 1200000, &actual));
+	assert(actual == 1080000 && c.cur_khz == actual);
+
+	/* A manual P-state can still match the measured boot clock. */
+	c.staged_req_khz = 1200000;
+	c.staged_valid = c.pinned = true;
+	assert(!gp100_clk_prog(&c.base));
+	assert(c.cur_src == GP100_SRC_NAFLL && c.cur_khz == c.boot_gpc_khz);
+
+	/* At the new ceiling the guard and the pin retry must agree. */
+	c.want_khz = c.boot_gpc_khz;
+	b.low_ceiling = 1200000;
+	gp100_clk_enforce_guard(&c.base);
+	assert(c.cur_src == GP100_SRC_SPPLL0 && c.cur_khz == 1080000);
+	gp100_clk_enforce_guard(&c.base);
+	assert(c.cur_khz == 1080000 && !v.writes);
+
+	/* A cooler sample allows recovery at boot voltage. */
+	b.low_ceiling = c.boot_gpc_khz;
+	t.reads = 0;
+	t.temp = 53;
+	gp100_clk_enforce_guard(&c.base);
+	assert(c.cur_khz == c.boot_gpc_khz && !v.writes);
+
+	/* Warm between planning and the switch or the voltage drop. */
+	for (int high = 0; high < 2; high++) {
+		struct gp100_clk_plan plan;
+
+		c.cur_src = GP100_SRC_SPPLL0;
+		c.cur_ddiv = high ? 0 : 6;
+		c.cur_khz = high ? SPPLL0 : SPPLL0 / 4;
+		v.uv = high ? 1000000 : 750000;
+		b.warm_ceiling = 1200000;
+		t.reads = 0;
+		t.temp = 53;
+		assert(!gp100_clk_plan_gpc_locked(&c, c.boot_gpc_khz, GP100_PLAN_PSTATE, &plan));
+		assert(plan.src == GP100_SRC_NAFLL);
+		assert(!gp100_clk_apply_plan_locked(&c, &plan, GP100_APPLY_MANUAL));
+		if (high)
+			assert(c.cur_khz == c.boot_gpc_khz && v.uv == 1000000);
+		else
+			assert(plan.safe_stepdown && c.cur_khz == SPPLL0 / 4);
+		assert(!v.writes);
 	}
 }
 
@@ -639,12 +709,12 @@ static void test_empty_voltage_range(void)
 
 	/* A single valid point still permits a PLL plan. */
 	c.boot_uv = 1000000;
-	assert(!gp100_clk_plan_gpc_locked(&c, TOP_OPP, false, &plan));
+	assert(!gp100_clk_plan_gpc_locked(&c, TOP_OPP, GP100_PLAN_LIMIT, &plan));
 	assert(plan.khz == TOP_OPP && plan.req_uv == c.boot_uv);
 
 	/* No voltage satisfies both bounds. Keep the rail untouched. */
 	c.boot_uv++;
-	assert(!gp100_clk_plan_gpc_locked(&c, TOP_OPP, false, &plan));
+	assert(!gp100_clk_plan_gpc_locked(&c, TOP_OPP, GP100_PLAN_LIMIT, &plan));
 	assert(plan.safe_stepdown && !plan.need_volt);
 	assert(plan.khz == gp100_clk_lowest_opp_khz(SPPLL0));
 	gp100_clk_enforce_guard(&c.base);
@@ -653,14 +723,14 @@ static void test_empty_voltage_range(void)
 	/* The controller minimum can also exceed the live limit. */
 	c.boot_uv = 750000;
 	v.min_uv = 1000001;
-	assert(!gp100_clk_plan_gpc_locked(&c, TOP_OPP, false, &plan));
+	assert(!gp100_clk_plan_gpc_locked(&c, TOP_OPP, GP100_PLAN_LIMIT, &plan));
 	assert(plan.safe_stepdown && !plan.need_volt);
 	assert(!gp100_clk_apply_plan_locked(&c, &plan, GP100_APPLY_AUTO));
 	assert(c.cur_khz == gp100_clk_lowest_opp_khz(SPPLL0) && !v.writes);
 
 	/* A read-only rail uses the measured value, independent of PWM limits. */
 	v.read_only = true;
-	assert(!gp100_clk_plan_gpc_locked(&c, TOP_OPP, false, &plan));
+	assert(!gp100_clk_plan_gpc_locked(&c, TOP_OPP, GP100_PLAN_LIMIT, &plan));
 	assert(plan.khz == TOP_OPP && !plan.need_volt && plan.read_only_uv == 1000000);
 }
 
@@ -695,7 +765,7 @@ static void test_same_pll_voltage_limit(void)
 
 		/* Apply a fresh request with a surplus inside the limit. */
 		b.threshold_uv = 990000;
-		assert(!gp100_clk_plan_gpc_locked(&c, TOP_OPP, false, &plan));
+		assert(!gp100_clk_plan_gpc_locked(&c, TOP_OPP, GP100_PLAN_LIMIT, &plan));
 		assert(plan.req_uv < 1000000 && plan.req_uv >= 990000);
 		assert(!gp100_clk_apply_plan_locked(&c, &plan, GP100_APPLY_AUTO));
 		assert(v.uv == 1000000 && v.writes == (readings[i] > 1000000));
@@ -789,7 +859,7 @@ static void test_writable_voltage_loss(enum gp100_clk_apply_mode mode)
 		c.gpcpll.vco1.max_freq = HWMAX;
 		c.cur_src = GP100_SRC_GPCPLL;
 		c.boot_uv = 750000;
-		assert(!gp100_clk_plan_gpc_locked(&c, BASE, false, &plan));
+		assert(!gp100_clk_plan_gpc_locked(&c, BASE, GP100_PLAN_LIMIT, &plan));
 		assert(plan.need_volt && plan.khz == BASE);
 
 		/* A lower GPCPLL request still needs a known voltage. */
@@ -802,7 +872,7 @@ static void test_writable_voltage_loss(enum gp100_clk_apply_mode mode)
 		/* The planner must also catch a fault that clears before apply. */
 		c.cur_src = GP100_SRC_GPCPLL;
 		c.cur_khz = TOP_OPP;
-		assert(!gp100_clk_plan_gpc_locked(&c, BASE, false, &plan));
+		assert(!gp100_clk_plan_gpc_locked(&c, BASE, GP100_PLAN_LIMIT, &plan));
 		assert(plan.src == GP100_SRC_SPPLL0);
 		assert(plan.khz == gp100_clk_lowest_opp_khz(SPPLL0));
 	}
@@ -868,7 +938,7 @@ static void test_fan_during_raise(void)
 			v.read_only = true;
 			v.uv = 1000000;
 		}
-		assert(!gp100_clk_plan_gpc_locked(&c, TOP_OPP, false, &plan));
+		assert(!gp100_clk_plan_gpc_locked(&c, TOP_OPP, GP100_PLAN_LIMIT, &plan));
 		assert(plan.khz == TOP_OPP);
 		if (i == 1)
 			v.trip_on_raise = &t;
@@ -951,7 +1021,7 @@ static void test_read_only_voltage(enum gp100_clk_apply_mode mode)
 		c.cur_src = GP100_SRC_SPPLL0;
 		c.cur_khz = SPPLL0;
 		c.boot_uv = 750000;
-		assert(!gp100_clk_plan_gpc_locked(&c, TOP_OPP, false, &plan));
+		assert(!gp100_clk_plan_gpc_locked(&c, TOP_OPP, GP100_PLAN_LIMIT, &plan));
 		assert(plan.khz == TOP_OPP && !plan.need_volt);
 
 		/* Also cover guard and manual requests at matching coefficients. */
@@ -1437,6 +1507,7 @@ int main(void)
 	test_fan_fault_voltage_loss();
 	test_divider_voltage();
 	test_temperature_change();
+	test_boot_window();
 	test_empty_voltage_range();
 	test_same_pll_voltage_limit();
 	test_guard_live_curve();
@@ -1546,6 +1617,7 @@ def main():
         extract_func(clk_c, "gp100_clk_plan_gpc_locked("),
         extract_func(clk_c, "gp100_clk_enforce_guard("),
         extract_func(clk_c, "gp100_clk_prog("),
+        extract_func(clk_c, "gp100_clk_set_gpc_khz("),
     ])
     if args.mutation:
         funcs = mutate(funcs, args.mutation)

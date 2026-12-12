@@ -119,6 +119,12 @@ enum gp100_clk_apply_mode {
 	GP100_APPLY_GUARD,
 };
 
+enum gp100_clk_plan_mode {
+	GP100_PLAN_LIMIT,
+	GP100_PLAN_PSTATE,
+	GP100_PLAN_PARK,
+};
+
 enum gp100_clk_src_mode {
 	GP100_SRC_NAFLL = 0,
 	GP100_SRC_SPPLL0,
@@ -1788,7 +1794,7 @@ gp100_clk_therm_fault(struct nvkm_therm *therm, int temp, int limit)
 
 static int
 gp100_clk_plan_gpc_locked(struct gp100_clk *clk, u32 req_khz,
-			  bool force_stepdown, struct gp100_clk_plan *plan)
+			  enum gp100_clk_plan_mode mode, struct gp100_clk_plan *plan)
 {
 	static DEFINE_RATELIMIT_STATE(guard_rs, 5 * HZ, 1);
 	static DEFINE_RATELIMIT_STATE(vfe_rs, 5 * HZ, 1);
@@ -1797,7 +1803,7 @@ gp100_clk_plan_gpc_locked(struct gp100_clk *clk, u32 req_khz,
 	struct nvkm_device *device = subdev->device;
 	struct nvkm_bios *bios = device->bios;
 	u32 ceiling_khz = 0, hw_cap_khz, target_khz, ddiv, actual_khz;
-	u32 max_uv = 0, min_uv = 0;
+	u32 max_uv = 0, min_uv = 0, min_div_khz;
 	int temp = 50, cur_uv = -ENODEV;
 	bool has_ceiling = false, volt_rw;
 
@@ -1847,7 +1853,7 @@ gp100_clk_plan_gpc_locked(struct gp100_clk *clk, u32 req_khz,
 	/* A writable voltage limit says nothing about the live rail. Keep
 	 * earlier guard faults binding even if the new sample has recovered.
 	 */
-	if (force_stepdown || cur_uv <= 0 ||
+	if (mode == GP100_PLAN_PARK || cur_uv <= 0 ||
 	    gp100_clk_therm_fault(device->therm, temp, clk->therm_throttle_c)) {
 		if (__ratelimit(&guard_rs))
 			nvkm_warn(subdev,
@@ -1922,15 +1928,26 @@ gp100_clk_plan_gpc_locked(struct gp100_clk *clk, u32 req_khz,
 	}
 
 	/*
-	 * Stay on boot NAFLL whenever boot itself fits within the live
-	 * ceiling and the requested target matches boot clock within 25 MHz
-	 * (e.g. P8 = 1215 MHz gpc2clk / 607.5 MHz core).
+	 * Allow for measurement error when matching a manual P-state to
+	 * boot NAFLL. A guard or devfreq limit must never round up to boot.
+	 * The guard can have stepped down because the live rail no longer
+	 * covers boot. Check the voltage we would restore before retrying
+	 * that clock, even if it fits at the controller maximum.
 	 */
+	min_div_khz = (clk->sppll0_khz * 2) / 64;
 	if (clk->boot_gpc_khz && clk->boot_gpc_khz <= ceiling_khz &&
-	    abs((int)target_khz - (int)clk->boot_gpc_khz) <= 25000) {
-		plan->src = GP100_SRC_NAFLL;
-		plan->khz = clk->boot_gpc_khz;
-		return 0;
+	    (mode == GP100_PLAN_PSTATE || clk->boot_gpc_khz <= req_khz) &&
+	    (abs((int)target_khz - (int)clk->boot_gpc_khz) <= 25000 ||
+	     min_div_khz > ceiling_khz)) {
+		u32 boot_limit;
+
+		if (!volt_rw || (plan->req_uv >= min_uv &&
+				 !nvbios_vfe_gpc_max_khz(bios, plan->req_uv, temp, &boot_limit) &&
+				 clk->boot_gpc_khz <= boot_limit)) {
+			plan->src = GP100_SRC_NAFLL;
+			plan->khz = clk->boot_gpc_khz;
+			return 0;
+		}
 	}
 
 	actual_khz = gp100_clk_select_sppll0_khz(clk->sppll0_khz, target_khz,
@@ -1939,18 +1956,10 @@ gp100_clk_plan_gpc_locked(struct gp100_clk *clk, u32 req_khz,
 		actual_khz = gp100_clk_select_sppll0_khz(clk->sppll0_khz,
 							 target_khz, 1, &ddiv);
 		if (!actual_khz) {
-			u32 min_div_khz = (clk->sppll0_khz * 2) / 64;
-
 			if (min_div_khz && min_div_khz <= ceiling_khz) {
 				ddiv = 62;
 				actual_khz = min_div_khz;
-			} else if (clk->boot_gpc_khz &&
-				   clk->boot_gpc_khz <= ceiling_khz) {
-				plan->src = GP100_SRC_NAFLL;
-				plan->khz = clk->boot_gpc_khz;
-				return 0;
-			}
-			if (!actual_khz) {
+			} else {
 				if (__ratelimit(&ceil_rs))
 					nvkm_warn(subdev,
 						  "live GPC ceiling %u kHz below selectable range (min %u kHz)\n",
@@ -2077,7 +2086,7 @@ gp100_clk_refresh_temp(struct gp100_clk *clk, struct gp100_clk_plan *plan,
 	u32 ceiling, max_uv = 0;
 	int temp;
 
-	if (plan->safe_stepdown || plan->src == GP100_SRC_NAFLL)
+	if (plan->safe_stepdown)
 		return true;
 	if (!device->therm)
 		return false;
@@ -2091,6 +2100,12 @@ gp100_clk_refresh_temp(struct gp100_clk *clk, struct gp100_clk_plan *plan,
 
 	if (plan->need_volt)
 		max_uv = nvkm_volt_max_uv(device->volt, temp);
+	/* Boot uses the saved voltage, not a new operating point. */
+	if (lowering && plan->src == GP100_SRC_NAFLL)
+		return plan->req_uv <= max_uv &&
+		       !nvbios_vfe_gpc_max_khz(device->bios, plan->req_uv, temp, &ceiling) &&
+		       ceiling >= plan->khz;
+
 	if (lowering) {
 		u32 min_uv = max(device->volt->min_uv, clk->boot_uv);
 		u32 req_uv;
@@ -2414,7 +2429,8 @@ gp100_clk_enforce_guard(struct nvkm_clk *base)
 			step_req = ceiling_khz;
 
 		clk->pin_up_khz = 0;
-		if (!gp100_clk_plan_gpc_locked(clk, step_req, force_stepdown, &plan))
+		if (!gp100_clk_plan_gpc_locked(clk, step_req, force_stepdown ?
+					       GP100_PLAN_PARK : GP100_PLAN_LIMIT, &plan))
 			gp100_clk_apply_plan_locked(clk, &plan,
 						    GP100_APPLY_GUARD);
 	} else if (gp100_clk_is_pinned(base) && clk->want_khz > cur_khz) {
@@ -2429,7 +2445,7 @@ gp100_clk_enforce_guard(struct nvkm_clk *base)
 		if (clk->therm_cap_khz)
 			up_khz = min(up_khz, clk->therm_cap_khz);
 		if (gp100_clk_pin_replan_due(clk, up_khz, temp, max_uv)) {
-			int ret = gp100_clk_plan_gpc_locked(clk, up_khz, false, &plan);
+			int ret = gp100_clk_plan_gpc_locked(clk, up_khz, GP100_PLAN_PSTATE, &plan);
 
 			/*
 			 * A fault during recovery can replace the raise with a
@@ -2785,7 +2801,7 @@ gp100_clk_calc(struct nvkm_clk *base, struct nvkm_cstate *cstate)
 	mutex_lock(&clk->lock);
 	clk->staged_valid = false;
 	if (req_khz) {
-		ret = gp100_clk_plan_gpc_locked(clk, req_khz, false, &plan);
+		ret = gp100_clk_plan_gpc_locked(clk, req_khz, GP100_PLAN_PSTATE, &plan);
 		if (!ret) {
 			clk->staged_req_khz = req_khz;
 			clk->staged_valid = true;
@@ -2814,7 +2830,7 @@ gp100_clk_prog(struct nvkm_clk *base)
 	clk->want_khz = req_khz;
 	clk->pin_up_khz = 0;
 
-	ret = gp100_clk_plan_gpc_locked(clk, req_khz, false, &plan);
+	ret = gp100_clk_plan_gpc_locked(clk, req_khz, GP100_PLAN_PSTATE, &plan);
 	if (!ret)
 		ret = gp100_clk_apply_plan_locked(clk, &plan,
 						  GP100_APPLY_MANUAL);
@@ -2847,7 +2863,7 @@ gp100_clk_set_gpc_khz(struct nvkm_clk *base, u32 gpc2_khz, u32 *actual_khz)
 	}
 
 	clk->want_khz = gpc2_khz;
-	ret = gp100_clk_plan_gpc_locked(clk, gpc2_khz, false, &plan);
+	ret = gp100_clk_plan_gpc_locked(clk, gpc2_khz, GP100_PLAN_LIMIT, &plan);
 	if (!ret)
 		ret = gp100_clk_apply_plan_locked(clk, &plan, GP100_APPLY_AUTO);
 
