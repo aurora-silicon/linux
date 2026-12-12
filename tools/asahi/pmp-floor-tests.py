@@ -137,6 +137,21 @@ static int busy(void)
 	CHECK(!pmp_floor_fw_live(3100, 100, 3200));
 	CHECK(pmp_floor_fw_span(3000, 6000, 6100, 3000, 1000) == 1000);
 	CHECK(!pmp_floor_fw_live(6000, 1000, 8000));
+	/* Short legacy AGX windows (< 30 ms) and long low-utilization windows. */
+	CHECK(pmp_floor_ticks_to_ns(0, 24000000) == 0);
+	CHECK(pmp_floor_ticks_to_ns(240000, 24000000) == 10 * MS);
+	CHECK(pmp_floor_ticks_to_ns(60000000, 24000000) == 2500 * MS);
+	CHECK(pmp_floor_ticks_to_ns(1000, 0) == 0);
+	CHECK(pmp_floor_ticks_to_ns(~0ULL, 1) == ~0ULL);
+	CHECK(pmp_floor_fw_busy_pct(24 * MS, 24 * MS, 30 * MS) == 80);
+	CHECK(pmp_floor_fw_busy_pct(8 * MS, 8 * MS, 30 * MS) == 26);
+	CHECK(pmp_floor_fw_busy_pct(40 * MS, 200 * MS, 30 * MS) == 20);
+	CHECK(pmp_floor_fw_busy_pct(0, 0, 30 * MS) == 0);
+	CHECK(pmp_floor_fw_fresh(3100, 8, 30, 3129));
+	CHECK(!pmp_floor_fw_fresh(3100, 8, 30, 3130));
+	CHECK(pmp_floor_fw_fresh(3100, 100, 30, 3199));
+	CHECK(!pmp_floor_fw_fresh(3100, 100, 30, 3200));
+	CHECK(!pmp_floor_fw_fresh(3100, 0, 30, 3100));
 	/* Large counters above ULLONG_MAX / 100 must not overflow busy * 100. */
 	CHECK(pmp_floor_busy_pct(~0ULL - 1, ~0ULL) == 99);
 	CHECK(pmp_floor_busy_pct((~0ULL / 100) * 100, ~0ULL) == 99);
@@ -1089,6 +1104,9 @@ FW_ACCOUNT_HARNESS = r"""
 #define per_cpu_ptr(p, cpu) (&(p)[cpu])
 #define msecs_to_jiffies(ms) (ms)
 #define PMP_FLOOR_SAMPLE_MS 30
+#define MSEC_PER_SEC 1000
+#define min(a, b) ((a) < (b) ? (a) : (b))
+#define div_u64(a, b) ((a) / (b))
 #define lockdep_assert_held(l) assert(*(l))
 #define spin_lock_irqsave(l, flags) do { (void)(l); (flags) = 0; } while (0)
 #define spin_unlock_irqrestore(l, flags) do { (void)(l); (void)(flags); } while (0)
@@ -1101,7 +1119,7 @@ struct pmp_floor {
 	struct { unsigned int gpu_busy_pct; } cfg;
 	struct delayed_work work;
 	struct pmp_floor_idle *idle;
-	u64 fw_busy_ns, fw_admitted, fw_end, fw_span;
+	u64 fw_busy_ns, fw_wall_ns, fw_admitted, fw_end, fw_span;
 	unsigned int fw_gpu_pct;
 	bool fw_active;
 };
@@ -1128,6 +1146,7 @@ def fw_account_checks():
     # report credits busy_ns, or natural expiry is broken.
     src = SRC.read_text()
     fns = ''.join(block(src, f) for f in ('static bool pmp_floor_cancel_idle(',
+                                          'static u64 pmp_floor_fw_min_span(',
                                           'static bool pmp_floor_fw_demand(',
                                           'void apple_pmp_floor_gpu_account(',
                                           'static u64 pmp_floor_gpu_busy_ns(',
@@ -1142,7 +1161,7 @@ int main(void)
 		.idle = idle,
 	};
 	unsigned int fw_pct = 0;
-	u64 fw_busy = 0;
+	u64 fw_busy = 0, fw_wall = 0;
 
 	pmp_floor_gpu.wake = &f;
 
@@ -1188,12 +1207,12 @@ int main(void)
 	/* Previous window remains live through tick 2299 and expires naturally at 2300. */
 	mock_fw_now = 2299;
 	assert(pmp_floor_fw_demand(&f));
-	pmp_floor_gpu_busy_ns(&f, 0, NULL, &fw_pct, &fw_busy);
-	assert(fw_pct == 75 && fw_busy == 75000000ULL);
+	pmp_floor_gpu_busy_ns(&f, 0, NULL, &fw_pct, &fw_busy, &fw_wall);
+	assert(fw_pct == 75 && fw_busy == 75000000ULL && fw_wall == 100000000ULL);
 	mock_fw_now = 2300;
 	assert(!pmp_floor_fw_demand(&f));
-	pmp_floor_gpu_busy_ns(&f, 0, NULL, &fw_pct, &fw_busy);
-	assert(fw_pct == 0 && fw_busy == 75000000ULL);
+	pmp_floor_gpu_busy_ns(&f, 0, NULL, &fw_pct, &fw_busy, &fw_wall);
+	assert(fw_pct == 0 && fw_busy == 75000000ULL && fw_wall == 100000000ULL);
 
 	/* New live window [2200, 2300], then explicit all-zero power-transition reset. */
 	mock_fw_now = 2301;
@@ -1205,8 +1224,8 @@ int main(void)
 	apple_pmp_floor_gpu_account(0, 0, 0, 0, 0);
 	assert(f.fw_span == 0 && f.fw_gpu_pct == 0 && f.fw_busy_ns == 155000000ULL);
 	assert(!pmp_floor_fw_demand(&f));
-	pmp_floor_gpu_busy_ns(&f, 0, NULL, &fw_pct, &fw_busy);
-	assert(fw_pct == 0 && fw_busy == 155000000ULL);
+	pmp_floor_gpu_busy_ns(&f, 0, NULL, &fw_pct, &fw_busy, &fw_wall);
+	assert(fw_pct == 0 && fw_busy == 155000000ULL && fw_wall == 200000000ULL);
 
 	/* Stale pre-reset window cannot resurrect demand; post-reset window succeeds. */
 	mock_fw_now = 2306;
@@ -1224,11 +1243,28 @@ int main(void)
 	assert(f.fw_span == 50 && f.fw_end == 2450 && f.fw_gpu_pct == 0);
 	assert(!pmp_floor_fw_demand(&f));
 
+	/* A short report remains useful for scheduling after its live span ends. */
+	f.work.pending = false;
+	idle[0].work.pending = true;
+	mock_fw_now = 2470;
+	apple_pmp_floor_gpu_account(2450, 2458, 1000, 9000000ULL, 100);
+	assert(!idle[0].work.pending && f.work.pending && pmp_floor_fw_demand(&f));
+	pmp_floor_gpu_busy_ns(&f, 0, NULL, &fw_pct, &fw_busy, &fw_wall);
+	assert(!fw_pct && fw_busy == 223000000ULL && fw_wall == 348000000ULL);
+	/* Overlap cannot lengthen the fresh interval or credit either counter. */
+	apple_pmp_floor_gpu_account(2457, 2465, 1000, 8000000ULL, 100);
+	assert(f.fw_busy_ns == fw_busy && f.fw_wall_ns == fw_wall);
+	mock_fw_now = 2488;
+	assert(!pmp_floor_fw_demand(&f));
+
 	printf("pmp-floor: firmware GPU window accounting passed\n");
 	return 0;
 }
 """
     mutants = {
+        'uncapped-busy': ('min(busy_ns, wall_ns)', 'busy_ns'),
+        'no-short-rearm': ('pmp_floor_fw_fresh(end, span, pmp_floor_fw_min_span(rate), now)',
+                           'pmp_floor_fw_live(end, span, now)'),
         'dup-clears-demand': ('if (span && pct <= 100 && start >= f->fw_end) {',
                               'if (1) {'),
         'reset-ignored': ('if (!start && !end && !hz && !busy_ns && !pct) {',
