@@ -75,8 +75,10 @@ static int dcp_dptx_connect(struct apple_dcp *d, unsigned port)
  return connect_result;
 }
 static int dcp_dptx_connect_raw(struct apple_dcp *d, unsigned port, void *unused,
-                              struct dcp_fabric_session *s, bool cable, bool recovery)
-{ assert(!unused && s->id == 1 && cable && !recovery); return dcp_dptx_connect(d, port); }
+                              struct dcp_fabric_session *s, bool cable, bool recovery,
+                              bool cold_converter)
+{ assert(!unused && s->id == 1 && cable && !recovery && !cold_converter);
+  return dcp_dptx_connect(d, port); }
 static int dcp_dptx_connect_tile(struct apple_dcp *d)
 { assert(!d->hpd_mutex); tiles++; return 0; }
 ''' + defines + '\n' + production + r'''
@@ -646,8 +648,10 @@ int main(void)
         session = (r / 'drivers/gpu/drm/apple/dcp-fabric-session.h').read_text()
         prefix = prefix.replace(old, block(session, 'struct dcp_fabric_session {') + ';\n'
             'static int dcp_dptx_connect_raw(struct apple_dcp *d, u32 port, bool *waiting,\n'
-            ' const struct dcp_fabric_session *session, bool cable, bool recovery)\n'
-            '{ assert(port == 0); assert(!session && !cable && !recovery); *waiting = false; raw_links++;')
+            ' const struct dcp_fabric_session *session, bool cable, bool recovery,\n'
+            ' bool cold_converter)\n'
+            '{ assert(port == 0); assert(!session && !cable && !recovery && !cold_converter);\n'
+            ' *waiting = false; raw_links++;')
         prefix += ('/* Only a Type-C (non-H17P) output queues the session reconnect. */\n'
                    'static void __attribute__((unused)) dcp_queue_typec_reconnect(struct apple_dcp *d, unsigned long delay)\n'
                    '{ (void)d; (void)delay; assert(!"Type-C session reconnect for H17P"); }\n')
@@ -776,7 +780,10 @@ def bounce(root):
     old_raw = old_raw[:old_raw.index('return raw_error; }') + len('return raw_error; }')]
     sessions = bool(SESSION_RAW.search(dcp))
     swap(old_raw, 'static int dcp_dptx_connect_raw(struct apple_dcp *, u32, bool *' +
-         (', const struct dcp_fabric_session *, bool, bool' if sessions else '') + ');')
+         (', const struct dcp_fabric_session *, bool, bool, bool' if sessions else '') + ');')
+    if 'release_timed_out' in raw:
+        # The port remembers a release the firmware did not answer.
+        swap(' void *service, *atcphy;', ' bool release_timed_out; void *service, *atcphy;')
     swap('static int dptxport_set_hpd(void *p, bool on)\n{ (void)p; assert(!on); return hpd_error; }',
          '/* The route powers a desktop 26.x PHY at connect: nothing to do for this scenario. */\n'
          'static int __attribute__((unused)) dcp_typec_phy_on(struct apple_dcp *d) { (void)d; return 0; }\n'
@@ -946,6 +953,9 @@ int main(void)
                      '/* Never reached: the H17P external link passes no session. */\n'
                      'static bool dcp_session_valid_locked(struct apple_dcp *d, struct dcp_fabric_session s, bool cable)\n'
                      '{ (void)d; (void)s; (void)cable; assert(!"session check for a sessionless link"); return false; }\n')
+    if 'dcp_dp2hdmi_link_optional(' in raw:
+        # The fixed DP2HDMI test as the driver has it; this Type-C scenario never passes it.
+        firmware += internal_inline(root, 'dcp_dp2hdmi_link_optional')
     if 'dcp_is_t8132_ext(' in raw:
         # An H17P display is not a T8132 dcpext: no compact teardown answers to wait for.
         swap(' struct { bool active; } split;',
@@ -1200,6 +1210,202 @@ int main(void)
  dcp_poweroff(&pdev);
  assert(dpms_offs == 1 && poweroffs == 1);
  puts("stale CRTC power-off ownership passed");
+ return 0;
+}
+'''
+
+
+def converter(root):
+    """The HDMI converter is powered down only where a cold connect is handled.
+
+    The power-down and wake of dcp-fabric.c with the GPIOs, HPD and the work
+    queue modelled. 13.5 firmware and an adopted session are managed; other
+    firmware, the desktop 26.x output and a pipeline lent to a Type-C display
+    keep the converter powered as before. A sleep path that switches the
+    GPIO itself leaves it neither on for good nor off at a connect, and the
+    firmware restart after a deep sleep, which powers it up itself, queues
+    the power-down again, as do the end of a lend, the replug after a
+    firmware 27 sleep and the restart of a native 27.2 external DCP.
+    """
+    restart = apple_function(root, 'dcp_s2r_restart_done')
+    on = 'gpiod_set_value_cansleep(dcp->dp2hdmi_pwren, 1);'
+    idle = 'dcp_fabric_hdmi_converter_idle(dcp);'
+    assert on in restart and idle in restart[restart.rindex(on):], 'dcp_s2r_restart_done'
+    release = apple_function(root, 'dcp_typec_route_deactivate')
+    back = 'dcp->connector_type = dcp->fixed_connector_type;'
+    assert back in release and idle in release[release.index(back):], 'dcp_typec_route_deactivate'
+    v27 = root / 'drivers/gpu/drm/apple/dcp-v27-sleep.inc'
+    sleep = v27.read_text() if v27.exists() else ''
+    replug_call = 'dcp_v27_hdmi_replug(dcp, '
+    if replug_call in sleep:
+        replug = block(sleep, 'static void dcp_v27_ext_replug(')
+        assert replug_call in replug and idle in replug[replug.index(replug_call):], \
+            'dcp_v27_ext_replug'
+    ext272 = root / 'drivers/gpu/drm/apple/dcp-t6030-ext272.inc'
+    native = ext272.read_text() if ext272.exists() else ''
+    reinit_call = 'dcp_fabric_hdmi_reinit(dcp, '
+    if reinit_call in native:
+        resume = block(native, 'static int dcp_ext272_resume(')
+        irq_on = 'dcp_s2r_hdmi_irq_enable(dcp);'
+        assert reinit_call in resume and irq_on in resume[resume.index(reinit_call):], \
+            'dcp_ext272_resume'
+        assert idle in resume[resume.index(irq_on):], 'dcp_ext272_resume'
+    names = ('dcp_hdmi_converter_managed', 'dcp_hdmi_converter_set',
+             'dcp_fabric_hdmi_converter_wake', 'dcp_fabric_hdmi_converter_idle',
+             'dcp_hdmi_converter_off_work')
+    funcs = ''
+    for name in names:
+        func = apple_function(root, name)
+        assert func, name
+        funcs += func
+    link = internal_inline(root, 'dcp_dp2hdmi_link_optional')
+    assert link, 'dcp_dp2hdmi_link_optional'
+    fabric = (root / 'drivers/gpu/drm/apple/dcp-fabric.c').read_text()
+    delay = [d for d in source_defines(fabric) if d.startswith('#define DCP_HDMI_CONVERTER_OFF_MS')]
+    assert len(delay) == 1, 'DCP_HDMI_CONVERTER_OFF_MS'
+    return r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+typedef uint32_t u32;
+#define READ_ONCE(x) (x)
+#define guard(x) fake_guard
+#define fake_guard(x) ((void)(x))
+#define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
+#define to_delayed_work(w) container_of(w, struct delayed_work, work)
+#define msecs_to_jiffies(x) (x)
+#define dev_info(...) ((void)0)
+enum { DCP_FIRMWARE_V_12_3, DCP_FIRMWARE_V_13_5, DCP_FIRMWARE_V_26_6_DESKTOP, DCP_FIRMWARE_V_27_0 };
+struct work_struct { int unused; };
+struct delayed_work { struct work_struct work; bool pending; unsigned long delay; };
+struct gpio { int level, writes; };
+struct workqueue_struct;
+struct apple_dcp {
+ void *dev;
+ struct gpio *dp2hdmi_pwren, *hdmi_hpd;
+ int hdmi_hpd_irq, fw_compat, hdmi_converter_lock;
+ bool external_native, rtkit_adopted, typec, hdmi_converter_on;
+ struct delayed_work hdmi_converter_off_wq;
+ void *active_typec_route;
+ struct { bool connected; } dptxport[1];
+};
+static struct workqueue_struct *system_freezable_wq;
+static int dcp_typec_fabric_lock, disconnects;
+static bool dcp_is_typec_output(struct apple_dcp *d) { return d->typec; }
+static void gpiod_set_value_cansleep(struct gpio *g, int v) { g->level = v; g->writes++; }
+static int gpiod_get_value_cansleep(struct gpio *g) { return g->level; }
+static bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *w, unsigned long delay)
+{ (void)wq; if (w->pending) return false; w->pending = true; w->delay = delay; return true; }
+static bool cancel_delayed_work(struct delayed_work *w) { bool was = w->pending; w->pending = false; return was; }
+static int dcp_dptx_disconnect(struct apple_dcp *d, u32 port)
+{ disconnects++; d->dptxport[port].connected = false; return 0; }
+bool dcp_fabric_hdmi_converter_wake(struct apple_dcp *dcp);
+void dcp_fabric_hdmi_converter_idle(struct apple_dcp *dcp);
+''' + delay[0] + '\n' + link + funcs + r'''
+static struct gpio pwren, hpd;
+static struct apple_dcp dcp;
+/* As probe leaves it: converter powered, no display. */
+static void init(int fw, bool adopted)
+{
+ pwren = (struct gpio){ .level = 1 }; hpd = (struct gpio){ 0 };
+ dcp = (struct apple_dcp){ .dp2hdmi_pwren = &pwren, .hdmi_hpd = &hpd, .hdmi_hpd_irq = 42,
+                           .fw_compat = fw, .rtkit_adopted = adopted, .hdmi_converter_on = true };
+ disconnects = 0;
+}
+static void run_off(void)
+{
+ assert(dcp.hdmi_converter_off_wq.pending);
+ dcp.hdmi_converter_off_wq.pending = false;
+ dcp_hdmi_converter_off_work(&dcp.hdmi_converter_off_wq.work);
+}
+/* Not managed: no power-down is queued and a connect touches nothing. */
+static void kept(void)
+{
+ int writes = pwren.writes;
+
+ dcp_fabric_hdmi_converter_idle(&dcp);
+ assert(!dcp.hdmi_converter_off_wq.pending && pwren.level == 1);
+ hpd.level = 1;
+ assert(!dcp_fabric_hdmi_converter_wake(&dcp));
+ assert(pwren.level == 1 && pwren.writes == writes);
+}
+int main(void)
+{
+ /* 13.5: down after the delay, up again and reported cold at the next connect. */
+ init(DCP_FIRMWARE_V_13_5, false);
+ dcp_fabric_hdmi_converter_idle(&dcp);
+ assert(dcp.hdmi_converter_off_wq.pending && dcp.hdmi_converter_off_wq.delay == DCP_HDMI_CONVERTER_OFF_MS);
+ run_off();
+ assert(pwren.level == 0 && !dcp.hdmi_converter_on);
+ hpd.level = 1;
+ assert(dcp_fabric_hdmi_converter_wake(&dcp));
+ assert(pwren.level == 1 && dcp.hdmi_converter_on && !dcp.hdmi_converter_off_wq.pending);
+ /* A warm connect is not cold. */
+ assert(!dcp_fabric_hdmi_converter_wake(&dcp));
+ /* HPD back before the delay ran out: nothing powered down. */
+ hpd.level = 0; dcp_fabric_hdmi_converter_idle(&dcp);
+ hpd.level = 1; dcp_fabric_hdmi_converter_idle(&dcp);
+ assert(!dcp.hdmi_converter_off_wq.pending && pwren.level == 1);
+ /* HPD up by the time the work runs: nothing powered down either. */
+ hpd.level = 0; dcp_fabric_hdmi_converter_idle(&dcp);
+ hpd.level = 1; run_off();
+ assert(pwren.level == 1);
+ /* A port nothing released is released before the power-down. */
+ hpd.level = 0; dcp.dptxport[0].connected = true;
+ dcp_fabric_hdmi_converter_idle(&dcp); run_off();
+ assert(disconnects == 1 && !dcp.dptxport[0].connected && pwren.level == 0);
+ puts("case 13.5 complete");
+
+ /* A session a boot stage handed over: managed whatever its firmware. */
+ init(DCP_FIRMWARE_V_27_0, true);
+ dcp_fabric_hdmi_converter_idle(&dcp); run_off();
+ assert(pwren.level == 0);
+ puts("case adopted complete");
+
+ /* Firmware whose cold connect would time out: powered as before. */
+ init(DCP_FIRMWARE_V_27_0, false); kept();
+ init(DCP_FIRMWARE_V_12_3, false); kept();
+ puts("case cold-connect-unhandled complete");
+
+ /* The desktop 26.x output connects on its own path, adopted or not. */
+ init(DCP_FIRMWARE_V_26_6_DESKTOP, true); kept();
+ init(DCP_FIRMWARE_V_26_6_DESKTOP, false); kept();
+ puts("case desktop complete");
+
+ /* No HPD interrupt, or an external-native processor: not this driver's to power. */
+ init(DCP_FIRMWARE_V_13_5, false); dcp.hdmi_hpd_irq = 0; kept();
+ init(DCP_FIRMWARE_V_13_5, false); dcp.external_native = true; kept();
+ puts("case not-held complete");
+
+ /* A pipeline lent to a Type-C display is not powered down meanwhile. */
+ init(DCP_FIRMWARE_V_13_5, false);
+ dcp_fabric_hdmi_converter_idle(&dcp);
+ dcp.typec = true; run_off();
+ assert(pwren.level == 1 && dcp.hdmi_converter_on);
+ dcp_fabric_hdmi_converter_idle(&dcp);
+ assert(!dcp.hdmi_converter_off_wq.pending);
+ /* Given back, as dcp_typec_route_deactivate() does: down after the delay. */
+ dcp.typec = false;
+ dcp_fabric_hdmi_converter_idle(&dcp); run_off();
+ assert(pwren.level == 0 && !dcp.hdmi_converter_on);
+ puts("case lent complete");
+
+ /* A sleep path powered the converter up behind this driver's back. */
+ init(DCP_FIRMWARE_V_13_5, false);
+ dcp_fabric_hdmi_converter_idle(&dcp); run_off();
+ assert(pwren.level == 0 && !dcp.hdmi_converter_on);
+ pwren.level = 1;
+ dcp_fabric_hdmi_converter_idle(&dcp); run_off();
+ assert(pwren.level == 0);
+ /* Or down, with a display attached: the next connect powers it again. */
+ hpd.level = 1;
+ assert(dcp_fabric_hdmi_converter_wake(&dcp) && pwren.level == 1);
+ pwren.level = 0;
+ dcp_fabric_hdmi_converter_wake(&dcp);
+ assert(pwren.level == 1);
+ puts("case sleep-writes complete");
  return 0;
 }
 '''

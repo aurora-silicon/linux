@@ -3231,10 +3231,11 @@ static int dcp_assert_hpd_before_link_wait(struct apple_dcp *dcp, u32 port,
  * link that never came up was withdrawn and the firmware acknowledged that.
  * With a @session, every step checks that it is still the live one, and a
  * revoked session returns -ESTALE without touching the new one's state.
+ * @cold_converter says that the HDMI converter was just powered up.
  */
 static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable,
 				const struct dcp_fabric_session *session, bool cable,
-				bool recovery)
+				bool recovery, bool cold_converter)
 {
 	/* T8122 dcpext: HPD only after the link wait, see dcp_ext_dptx_607() */
 	bool late_hpd = dcp_ext_dptx_607(dcp);
@@ -3247,9 +3248,8 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 	 * Treat the timeout as non-fatal there, as the compact and late-HPD
 	 * cases do, instead of withdrawing the display.
 	 */
-	bool dp2hdmi = dcp->hdmi_hpd && !dcp_is_typec_output(dcp) &&
-		       (dcp->fw_compat == DCP_FIRMWARE_V_13_5 || dcp->rtkit_adopted);
-	bool compact, withdrawn;
+	bool dp2hdmi = dcp_dp2hdmi_link_optional(dcp);
+	bool compact, withdrawn = false;
 	unsigned long timeout;
 	u64 generation;
 	u8 dfp_port;
@@ -3317,8 +3317,22 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 		goto out_unlock;
 	}
 
-	if (dcp->dptxport[port].connected)
-		goto out_unlock;
+	if (dcp->dptxport[port].connected) {
+		if (!dcp->dptxport[port].release_timed_out ||
+		    dcp->dptxport[port].release_owed)
+			goto out_unlock;
+		/*
+		 * The firmware may have released the display after all and now
+		 * waits for a new request: release it again and connect anew.
+		 */
+		dev_info(dcp->dev, "DPTX port %u: its last release timed out, releasing it again\n",
+			 port);
+		ret = dptxport_release_display(dcp->dptxport[port].service);
+		if (ret)
+			goto out_unlock;
+		dcp->dptxport[port].connected = false;
+		dcp->dptxport[port].release_timed_out = false;
+	}
 	/*
 	 * A release an earlier connect owes goes first, as a detach sends it.
 	 * A timed-out release may still hold the port, or have settled with a
@@ -3399,6 +3413,7 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 	 * failed: whatever fails releases it as a detach does.
 	 */
 	dcp->dptxport[port].connected = true;
+	dcp->dptxport[port].release_timed_out = false;
 	if (ret) {
 		dev_err(dcp->dev,
 			"dcp_dptx_connect: failed to request display: %d\n",
@@ -3441,10 +3456,18 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 	}
 	timeout = dcp_uses_t6020_tunnel_flow(dcp) ?
 		  DPTX_TUNNEL_CONNECT_TIMEOUT : DPTX_CONNECT_TIMEOUT;
-	ret = dcp_dptx_wait_linkcfg(dcp, port, timeout,
-				    !compact && !late_hpd &&
-				    dcp_watches_tunnel_withdrawal(),
-				    &withdrawn);
+	/*
+	 * A converter just powered up needs longer to boot than this wait,
+	 * and its port does not need the link configuration (below): do not
+	 * hold the caller's locks for a wait that cannot succeed.
+	 */
+	if (dp2hdmi && cold_converter)
+		ret = 0;
+	else
+		ret = dcp_dptx_wait_linkcfg(dcp, port, timeout,
+					    !compact && !late_hpd &&
+					    dcp_watches_tunnel_withdrawal(),
+					    &withdrawn);
 	/* A revoked wait must not disconnect or publish readiness for a new session. */
 	if (!dcp_connect_session_valid(dcp, session, cable, recovery))
 		return -ESTALE;
@@ -3654,7 +3677,7 @@ static int dcp_external_link_locked(struct apple_dcp *dcp)
 		return dcp->external_error;
 	if (!dcp->external_cable)
 		return -ENODEV;
-	ret = dcp_dptx_connect_raw(dcp, 0, &retryable, NULL, false, false);
+	ret = dcp_dptx_connect_raw(dcp, 0, &retryable, NULL, false, false, false);
 	if (ret && !retryable)
 		dcp->external_error = ret;
 	return ret;
@@ -3994,6 +4017,7 @@ static int dcp_desktop_dptx_connect(struct apple_dcp *dcp, u32 port)
 		goto out_unlock;
 	}
 	dptx->connected = true;
+	dptx->release_timed_out = false;
 
 	/*
 	 * The firmware does not take HPD from the DP2HDMI converter on its
@@ -4119,6 +4143,7 @@ irqreturn_t dcp_desktop_dp2hdmi_hpd(struct apple_dcp *dcp)
 int dcp_dptx_connect(struct apple_dcp *dcp, u32 port)
 {
 	struct dcp_fabric_session session = {};
+	bool cold = false;
 	int ret;
 
 	ret = dcp_ext_idle_wake(dcp);
@@ -4129,15 +4154,20 @@ int dcp_dptx_connect(struct apple_dcp *dcp, u32 port)
 	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP && !dcp_is_typec_output(dcp))
 		return dcp_desktop_dptx_connect(dcp, port);
 
+	/* The converter of the HDMI output is powered down while no display is attached. */
+	if (!dcp_is_typec_output(dcp))
+		cold = dcp_fabric_hdmi_converter_wake(dcp);
+
 	if (!dcp_is_retained_external(dcp)) {
 		if (dcp_typec_sessionless(dcp)) {
-			ret = dcp_dptx_connect_raw(dcp, port, NULL, NULL, false, false);
+			ret = dcp_dptx_connect_raw(dcp, port, NULL, NULL, false, false,
+						   cold);
 		} else {
 			scoped_guard(mutex, &dcp->hpd_mutex)
 				session = dcp_session_locked(dcp);
 			/* A tunnel's connection also needs its cable; DP-alt/HDMI do not. */
 			ret = dcp_dptx_connect_raw(dcp, port, NULL, &session,
-						   !!session.cookie, false);
+						   !!session.cookie, false, cold);
 		}
 		if (!ret && !port)
 			ret = dcp_dptx_connect_tile(dcp);
@@ -4573,7 +4603,7 @@ static void dcp_typec_reconnect_work(struct work_struct *work)
 			if (!dcp_session_valid_locked(dcp, session, true))
 				return;
 		}
-		ret = dcp_dptx_connect_raw(dcp, 0, NULL, &session, true, recovery);
+		ret = dcp_dptx_connect_raw(dcp, 0, NULL, &session, true, recovery, false);
 		if (!ret)
 			ret = dcp_dptx_connect_tile(dcp);
 		if (dcp_t8132_ext_hw(dcp) && ret && ret != -ESTALE)
@@ -5105,6 +5135,13 @@ static int dcp_dptx_release_locked(struct apple_dcp *dcp, u32 port)
 				 port);
 			ret = 0;
 		}
+		/*
+		 * A timed-out release leaves the port held; the next connect
+		 * releases it again, except where a firmware-27 ticket or
+		 * release_owed already follows the release.
+		 */
+		dcp->dptxport[port].release_timed_out =
+			ret == -ETIMEDOUT && !ticket && !owed;
 		if (ret)
 			return ret;
 		dcp->dptxport[port].connected = false;
@@ -5486,7 +5523,7 @@ int dcp_dptx_recover_irq(struct apple_dcp *dcp)
 	mutex_unlock(&dcp->hpd_mutex);
 
 	/* Another delivered IRQ must confirm release before a failed attempt retries. */
-	return dcp_dptx_connect_raw(dcp, 0, NULL, checked, true, true);
+	return dcp_dptx_connect_raw(dcp, 0, NULL, checked, true, true, false);
 
 out_unlock:
 	mutex_unlock(&dcp->hpd_mutex);
@@ -6939,6 +6976,7 @@ static int dcp_enable_dp2hdmi_hpd(struct apple_dcp *dcp)
 
 	if (dcp->hdmi_hpd_irq)
 		dcp_fabric_run_resume(&dcp_resume_ops, dcp);
+	dcp_fabric_hdmi_converter_idle(dcp);
 
 	return 0;
 }
@@ -8795,6 +8833,7 @@ VISIBLE_IF_KUNIT void dcp_disable_typec_work(struct apple_dcp *dcp, bool release
 	}
 	disable_delayed_work_sync(&dcp->hotplug_retrain_retry_wq);
 	disable_delayed_work_sync(&dcp->hybrid_wq);
+	disable_delayed_work_sync(&dcp->hdmi_converter_off_wq);
 }
 
 VISIBLE_IF_KUNIT void dcp_enable_typec_work(struct apple_dcp *dcp)
@@ -8813,6 +8852,7 @@ VISIBLE_IF_KUNIT void dcp_enable_typec_work(struct apple_dcp *dcp)
 	enable_work(&dcp->t8132_port_work);
 	enable_delayed_work(&dcp->hotplug_retrain_retry_wq);
 	enable_delayed_work(&dcp->hybrid_wq);
+	enable_delayed_work(&dcp->hdmi_converter_off_wq);
 	dcp_hdmi_enable(dcp);
 	scoped_guard(mutex, &dcp->hpd_mutex)
 		dcp->typec_work_enabled = true;
@@ -11201,9 +11241,11 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 		}
 
 		/*
-		 * Power DP2HDMI on as it is required for the HPD irq.
-		 * TODO: check if one is sufficient for the hpd to save power
-		 *       on battery powered Macbooks.
+		 * Power the connector and the DP2HDMI converter on. Where a
+		 * cold connect is handled, the converter is powered down again
+		 * while no display is attached (dcp_fabric_hdmi_converter_idle()):
+		 * HPD then needs only the connector's supply, as measured on the
+		 * J314s.
 		 */
 		dcp->hdmi_pwren = devm_gpiod_get_optional(dev, "hdmi-pwren", GPIOD_OUT_HIGH);
 		if (IS_ERR(dcp->hdmi_pwren) && dcp->external_native) {
@@ -11224,6 +11266,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 		}
 		if (IS_ERR(dcp->dp2hdmi_pwren))
 			return PTR_ERR(dcp->dp2hdmi_pwren);
+		dcp->hdmi_converter_on = !!dcp->dp2hdmi_pwren;
 		/* The converter rails must be stable before DCP requests the link. */
 		if ((fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||
 		     (fw_compat == DCP_FIRMWARE_V_27_0 && dcp->desktop_external)) &&
@@ -14316,6 +14359,8 @@ static void dcp_s2r_restart_done(struct apple_dcp *dcp, int ret)
 				gpiod_set_value_cansleep(dcp->dp2hdmi_pwren, 1);
 		}
 		dcp_fixed_hdmi_reconnect(dcp, false);
+		/* Powered up above, display or not: down again if none is attached. */
+		dcp_fabric_hdmi_converter_idle(dcp);
 	}
 	if (ext)
 		dcp_s2r_hdmi_irq_enable(dcp);
@@ -16625,6 +16670,7 @@ restore:
 	/* Observe future edges before sampling any edges lost in sleep. */
 	if (dcp->hdmi_hpd_irq)
 		dcp_fabric_run_resume(&dcp_resume_ops, dcp);
+	dcp_fabric_hdmi_converter_idle(dcp);
 	if (dcp->external_native)
 		enable_work(&dcp->external_audio_work);
 

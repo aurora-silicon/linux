@@ -143,6 +143,9 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
     static void __attribute__((unused)) dcp_bind_connector(struct apple_dcp *d,struct apple_connector *c) { WRITE_ONCE(d->connector,c); }
     '''+''.join(apple_function(ROOT,name) for name in ('apple_connector_invalidate_edid','apple_connector_set_pipeline','dcp_modes_end_typec','dcp_typec_port_busy','dcp_tb_events_retire'))
     pos=actual.index('static int dcp_typec_route_deactivate(')
+    if 'dcp_fabric_hdmi_converter_idle(' in block(dcp,dcp.rindex('static int dcp_typec_route_deactivate(')):
+        # No pipeline in these scenarios has an HDMI converter to power down.
+        extra+='    static void dcp_fabric_hdmi_converter_idle(struct apple_dcp *d) { (void)d; }\n'
     actual=actual[:pos]+extra+actual[pos:]
     # The fabric core split: availability is the real dcp_fabric_available() over
     # the real ownership (SAFE lease included) and HDMI presence of the pipeline.

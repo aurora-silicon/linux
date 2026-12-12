@@ -938,6 +938,13 @@ static void dcp_v27_ext_replug(struct apple_dcp *dcp, bool wake)
 	hdmi = dcp_v27_hdmi_replug(dcp, s && s->phase == V27_FAILED);
 	if (s)
 		s->ext_hdmi = hdmi;
+	/*
+	 * The replug powers the HDMI converter up, display or not, and the sleep
+	 * dropped a pending power-down with the Type-C work it disabled: down again
+	 * if no display is attached. A processor that stays down is left as it is.
+	 */
+	if (!s || s->phase != V27_FAILED)
+		dcp_fabric_hdmi_converter_idle(dcp);
 	if (!s || !(wake ? s->ext_wake : s->ext_torn))
 		return;
 	if (wake)
