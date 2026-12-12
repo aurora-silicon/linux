@@ -921,7 +921,7 @@ impl Firmware {
     }
 
     fn publish_prefix_into(&mut self, job: &Arc<Job>, f: &mut Flight) -> Result {
-        // The PB backing is mapped into the job's VM before anything of the prefix is changed.
+        // Check PB ownership before changing any of this prefix.
         // Nothing is published when that fails, so the error must not be EIO (which reports a
         // queue WRITE that advanced).
         self.map_pb(&job.vm)

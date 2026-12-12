@@ -76,6 +76,7 @@ fn pstate_show(shared: &Arc<Shared>, f: &mut fmt::Formatter<'_>) -> fmt::Result 
 impl Shared {
     /// One poll pass (the poll work item).
     pub(crate) fn run_poll(self: Arc<Self>) {
+        let _signalling = kernel::dma_fence::SignallingGuard::new();
         let mut done = Completions::new();
         {
             let mut state = self.state.lock();
@@ -107,6 +108,7 @@ impl Shared {
     /// accepted (the engine failed: EIO) and the caller fails it; once accepted, its fence is
     /// signalled by the engine, also on failure.
     pub(crate) fn submit(self: &Arc<Self>, job: Arc<Job>) -> Result {
+        let _signalling = kernel::dma_fence::SignallingGuard::new();
         let mut done = Completions::new();
         let accepted = {
             let mut state = self.state.lock();

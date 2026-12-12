@@ -129,7 +129,7 @@ impl Events {
                 );
             } else if kind == event::PB_GROW {
                 if self.grow.len() < GROW_QUEUE {
-                    self.grow.push(w, GFP_KERNEL)?;
+                    self.grow.push_within_capacity(w).map_err(|_| ENOSPC)?;
                 } else {
                     self.grow_lost = self.grow_lost.wrapping_add(1);
                 }

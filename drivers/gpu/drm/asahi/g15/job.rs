@@ -128,6 +128,7 @@ pub(crate) struct Job {
     /// Retains the VM's mappings (deferred unmaps, deferred VM close) while the firmware may
     /// access them.
     _guard: crate::cleanup::Deferred<MappingGuard>,
+    _render_pin: Option<super::pools::RenderPin>,
     #[pin]
     completion: Mutex<CompletionLink>,
     /// Pushed to the scheduler: from now on the job counts as submitted work of its VM.
@@ -148,6 +149,7 @@ impl Job {
         fence: JobFence,
         timestamps: KVec<Arc<timestamp::Bound>>,
         guard: mmu::VmJobGuard,
+        render_pin: Option<super::pools::RenderPin>,
     ) -> Result<Arc<Self>> {
         let progress = super::engine::Progress::new(commands.len());
         let guard = crate::cleanup::Deferred::new(MappingGuard {
@@ -167,6 +169,7 @@ impl Job {
                 progress,
                 _timestamps: timestamps,
                 _guard: guard,
+                _render_pin: render_pin,
                 completion <- new_mutex!(CompletionLink::default(), "g15::Job::completion"),
                 accepted: AtomicBool::new(false),
                 collateral: AtomicBool::new(false),

@@ -10,9 +10,8 @@
 //!   ([`object::Objects::clients`]) as driver mappings at their fixed GVAs, and reserve
 //!   [`super::hw::client::CLIENT_APERTURE`], the pass-slot range and the PB page list
 //!   (`vm.install_driver_mappings`): user binds there fail (EINVAL). The aperture holds the
-//!   whole PB range. Map the initial posting and reserve here, then catch up with growth
-//!   before publication (`Firmware::map_pb`) and at refill for the running VM
-//!   ([`VmState::map_heap`], [`VmState::map_chunk`]);
+//!   whole PB range. Map the initial posting and reserve here, then install the growth suffix
+//!   during render SUBMIT, before publishing a fence ([`VmState::map_heap`]);
 //! - leave it unbound until a runnable job needs a TTBAT slot. Each published job holds
 //!   its binding through completion; failed published jobs retain theirs until their last
 //!   reference drops (until reboot for jobs retained after a fail-stop).
@@ -108,7 +107,7 @@ struct HeapMapping {
 }
 
 /// The PB heap chunks mapped in a VM, in heap order (chunk `i` at `chunk_gva(i)`). After
-/// registration, changes require the device lock (refill, publication, idle reclaim).
+/// registration, changes require the PB preparation lock (render SUBMIT or idle trim).
 #[pin_data]
 struct HeapMappings {
     #[pin]
@@ -187,14 +186,8 @@ impl VmState {
         Ok(())
     }
 
-    /// Maps the newly backed chunk `i` into this VM (the VM of a flight, at a refill).
-    pub(crate) fn map_chunk(&self, i: usize, gem: ARef<gem::Object>) -> Result {
-        let mut heap = self.heap.list.lock();
-        if i < heap.len() {
-            // Already mapped (a flight of the same VM came first).
-            return Ok(());
-        }
-        self.map_one(&mut heap, i, gem)
+    pub(crate) fn initial_heap(&self) -> &[ARef<gem::Object>] {
+        &self.registry.initial_heap
     }
 
     /// Unmaps the heap chunks from index `keep` on.
@@ -283,8 +276,8 @@ impl Registry {
     /// that takes VM locks: not under the registry lock.
     pub(crate) fn open(&self) -> Result<KVec<Arc<VmState>>> {
         let vms = self.vms.lock();
-        // Idle reclaim holds the device lock. A failed snapshot leaves each VM
-        // to discard stale aliases at its next publication.
+        // Fail-stop needs the registry lock. A missed VM discards stale
+        // aliases under the preparation lock at the next render SUBMIT.
         let mut out = KVec::with_capacity(vms.len(), GFP_NOWAIT)?;
         for state in vms.iter() {
             out.push_within_capacity(state.clone())?;
