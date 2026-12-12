@@ -142,7 +142,8 @@ ASAHI_TESTS = {
                                    'fini-without-enable', 'oob-engine',
                                    'elcg-gate-sec2', 'dedup-engine'), out()),
     'nouveau-gp10x-devfreq-load-tests.py': [(out(), PASS)]
-        + mutations('--mutation', ('no-nesting', 'drop-open-interval',
+        + mutations('--mutation', ('merge-peak', 'first-match', 'snap-outlier',
+                                   'no-nesting', 'drop-open-interval',
                                    'no-restart', 'no-reset',
                                    'underflow'), out()),
     'nouveau-gp10x-idle-mclk-tests.py': [(out(), PASS)]
