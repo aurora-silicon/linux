@@ -7,8 +7,7 @@ use crate::driver::AsahiDrmDevice;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicU8, Ordering};
 use kernel::{
     bindings, c_str,
-    cpu::CpuId,
-    cpumask::Cpumask,
+    cpumask::{Cpumask, CpumaskVar},
     dma_fence::{Fence, FenceContexts, RawDmaFence, UserFence},
     drm::sched,
     new_mutex,
@@ -130,6 +129,10 @@ pub(crate) struct Packet {
     pub(crate) order: Order,
     pub(crate) completion: Arc<Completion>,
     pub(crate) footprint: Option<Arc<super::hazard::Footprint>>,
+    /// A compute command's hold on its owner's spare compute backing.
+    _claim: Option<super::context::ComputeClaim>,
+    /// A render command's hold on its context's armed render pool.
+    _render_claim: Option<super::freelist::RenderClaim>,
     /// Number of render passes in the submit ioctl that created this packet.
     pub(crate) batch_renders: u16,
     inputs: KVVec<Fence>,
@@ -146,6 +149,8 @@ pub(crate) struct Packet {
     /// When the job's watchdog allowance ends (host ns, [`super::timeout::Allowance::end`]):
     /// zero under the default allowance, `u64::MAX` for a longer one not yet placed.
     allowance_end: AtomicU64,
+    /// Its queue's budget units for this state ([`super::queue::budget`]).
+    _charge: super::queue::budget::Charge,
     /// Another VM's watchdog took the rest of the allowance away
     /// ([`super::timeout::Verdict::forfeits`]).
     forfeited: AtomicBool,
@@ -174,6 +179,9 @@ impl Packet {
         inputs: KVVec<Fence>,
         shared_inputs: Option<super::sync_input::CommandInputs>,
         producers: Option<Producers>,
+        claim: Option<super::context::ComputeClaim>,
+        render_claim: Option<super::freelist::RenderClaim>,
+        charge: super::queue::budget::Charge,
     ) -> Result<Arc<Self>> {
         if command.is_none() {
             return Err(EINVAL);
@@ -189,6 +197,8 @@ impl Packet {
             order,
             completion,
             footprint,
+            _claim: claim,
+            _render_claim: render_claim,
             batch_renders,
             inputs,
             shared_inputs,
@@ -198,6 +208,7 @@ impl Packet {
             early: AtomicI32::new(0),
             backlog: AtomicBool::new(false),
             allowance_end: AtomicU64::new(0),
+            _charge: charge,
             forfeited: AtomicBool::new(false),
             first_excuse: AtomicU64::new(0),
             ordinal: AtomicU64::new(0),
@@ -419,10 +430,10 @@ fn check_status(fence: &Fence) -> Result {
 /// It performs all completion signalling after releasing the device mutex.
 pub(crate) trait Backend: Send + Sync {
     /// Device detector retained by render completions after queue teardown.
-    fn input_sources(&self, _inputs: &[crate::file::SyncItem])
+    fn input_sources(&self, _inputs: &super::sync_input::CollectedInputs)
         -> Option<Arc<super::sync_input::Sources>> { None }
     /// Firmware input sources for a render consumer (same-execution M5 queues only).
-    fn render_input_sources(&self, _inputs: &[crate::file::SyncItem])
+    fn render_input_sources(&self, _inputs: &super::sync_input::CollectedInputs)
         -> Option<Arc<super::sync_input::Sources>> { None }
 
     fn feed(&self) -> Option<Arc<super::feed::Feed>> {
@@ -432,7 +443,7 @@ pub(crate) trait Backend: Send + Sync {
     /// The device accepts command submission (an M5 GPU before its queues take submission
     /// does not).
     fn supports_submission(&self) -> bool { true }
-    /// Whether this backend's scheduler workers run in their queue creator's cluster.
+    /// Whether this backend's scheduler workers are kept on the most capable CPUs.
     fn creator_cluster_scheduling(&self) -> bool { false }
     /// Whether to keep compute input completion waits and wait on the host for other-engine
     /// prefix producers: without the G17D forms an M5 kick may start while its ring
@@ -463,6 +474,12 @@ pub(crate) trait Backend: Send + Sync {
     /// Validate compute sizing without reserving a physical channel. Queued
     /// commands may wait on a host signal submitted after this ioctl returns.
     fn ensure_compute(&self, command: &super::command::Validated) -> Result;
+    /// Re-arm a vacated render pool in the client's SUBMIT ioctl before any command is queued,
+    /// so cgroup/capacity refusals fail SUBMIT rather than publication. The returned claim keeps
+    /// the pool armed until each render command holds its own ([`Self::claim_render`]).
+    fn provision_render(&self) -> Result<Option<super::freelist::RenderClaim>> { Ok(None) }
+    /// Per-command hold on the context's armed render pool ([`Self::provision_render`]).
+    fn claim_render(&self) -> Option<super::freelist::RenderClaim> { None }
     fn render_scs_blocks(&self, pages: [u16; 2]) -> Result<usize> {
         if pages != [0; 2] { return Err(EINVAL); }
         Ok(super::fw::freelist::RENDER_BLOCKS)
@@ -1268,6 +1285,16 @@ impl Fences {
     }
 }
 
+/// Sets `cpus` to the possible CPUs of the highest capacity. Returns whether that is a strict,
+/// non-empty subset of the possible CPUs: false where every CPU has the same capacity.
+fn max_capacity_cpus(cpus: &mut Cpumask) -> bool {
+    unsafe extern "C" {
+        fn asahi_max_capacity_cpus(mask: *mut bindings::cpumask) -> bool;
+    }
+    // SAFETY: `cpus` is a valid, writable cpumask for the duration of the call.
+    unsafe { asahi_max_capacity_cpus(cpus.as_raw()) }
+}
+
 impl<B: Backend> Scheduler<B> {
     /// `allowance_ms`: the watchdog allowance of each job ([`super::timeout::allowance_ms`]);
     /// the watchdog still polls every [`TIMEOUT_MS`].
@@ -1279,13 +1306,14 @@ impl<B: Backend> Scheduler<B> {
     pub(crate) fn new_submit_queue(backend: &B) -> Result<Arc<workqueue::OwnedQueue>> {
         let queue = workqueue::OwnedQueue::new_unbound_reclaim(c_str!("aurora_g17_submit"), true)?;
         if backend.creator_cluster_scheduling() {
-            // The run and free work stays in the creating CPU's cluster, as the event work
-            // follows the submitter, instead of wherever an unbound worker last ran.
-            let cluster = Cpumask::cluster_of(CpuId::current());
-            // Without a cpu-map in the device tree each CPU is its own cluster: the queue then
-            // stays unrestricted rather than tied to the one CPU that created it.
-            if cluster.weight() > 1 {
-                queue.restrict(cluster)?;
+            // The run and free work stays on the most capable CPUs. Within them the queue's
+            // affinity pods (the CPUs sharing a cache) keep it beside the submitter, as the event
+            // work follows the submitter. Restricting to the creating CPU's cluster instead kept
+            // a whole session's run and free work on the efficiency cores whenever the queue was
+            // created there. Where every CPU has the same capacity the queue stays unrestricted.
+            let mut cpus = CpumaskVar::new_zero(GFP_KERNEL)?;
+            if max_capacity_cpus(&mut cpus) {
+                queue.restrict(&cpus)?;
             }
         }
         Ok(Arc::new(queue, GFP_KERNEL)?)

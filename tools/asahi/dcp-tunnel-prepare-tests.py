@@ -431,6 +431,7 @@ static unsigned int connect_oob_calls, queue_reconnect_calls;
 
 static unsigned int dcp_fabric_dpin_slot(unsigned int dpin) { return dpin & 1; }
 static bool dcp_is_t8132_ext(const struct apple_dcp *dcp) { (void)dcp; return false; }
+static bool dcp_t8132_ext_hw(const struct apple_dcp *dcp) { (void)dcp; return false; }
 static int dcp_t8132_hdmi_phy_set(struct apple_dcp *dcp, bool on)
 { (void)dcp; (void)on; return 0; }
 static bool dcp_typec_route_no_dp_alt(struct apple_dcp_typec_route *r) { (void)r; return false; }
@@ -452,8 +453,7 @@ static int dcp_t8132_crossbar_down_locked(struct apple_dcp *dcp,
 					  const char *why)
 { (void)dcp; (void)r; (void)why; return 0; }
 static void t8132_ext_drm_hotplug(void *dev) { (void)dev; }
-static bool of_machine_is_compatible(const char *compat)
-{ (void)compat; return false; }
+static bool dcp_fabric_t6030_xbar(void) { return false; }
 static int apple_dp_tunnel_t6030_pclk(unsigned int src, unsigned int dpin)
 { (void)src; (void)dpin; return 0; }
 static int dcp_dpxbar_link(struct mux_control *mux, bool up)

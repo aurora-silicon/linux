@@ -178,6 +178,11 @@
  * The route stays disabled here, like dcpext's: the display gate enables it
  * together with dcpext. The front connector has one endpoint per pipeline
  * that can drive it, as on the M1 Pro/Max laptops.
+ *
+ * The phys below make the panel's DCP a consumer of atcphy1 on every
+ * firmware, also where the route stays disabled: the panel probes after the
+ * ATC PHY, and a kernel without PHY_APPLE_ATC makes it wait for the
+ * deferred-probe timeout.
  */
 &dcp {
 	phys = <&atcphy1 PHY_TYPE_DP>;
@@ -225,3 +230,5 @@
 		};
 	};
 };
+
+#include "macbook-air-13-camera-cutout.dtsi"

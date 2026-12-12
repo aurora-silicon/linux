@@ -196,6 +196,7 @@
 		power-domains = <&ps_dispext0_cpu>;
 		dma-coherent;
 		apple,dp-source = <1>;
+		apple,hdcp-channels = <7 8>;
 		apple,usb-c-ports = <&dcpext1_iboot>;
 		apple,hdmi;
 		/* ADT dp2hdmi-gpio0 function-hdmi_hpd */
@@ -276,6 +277,7 @@
 		power-domains = <&ps_dispext1_cpu>;
 		dma-coherent;
 		apple,dp-source = <2>;
+		apple,hdcp-channels = <9 10>;
 
 		scanout {
 			iommus = <&dispext1_dart 0>;
