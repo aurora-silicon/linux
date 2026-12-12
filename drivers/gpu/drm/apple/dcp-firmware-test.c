@@ -1718,6 +1718,70 @@ static void dcp_ext272_dark_wake_keeps_stopped(struct kunit *test)
 }
 #endif
 
+/*
+ * A processor whose clock aperture comes from match data (hw.firmware_clock,
+ * e.g. T8140) must still populate disp_firmware_base[] for every display
+ * window and the appended bandwidth scratch window so firmware 27 map_reg
+ * and D003 RT-bandwidth callbacks report real physical bases instead of 0.
+ */
+static void dcp_firmware_clock_disp_bases(struct kunit *test)
+{
+	static const struct resource fw_clock = DEFINE_RES_MEM(0x302800000ULL, 0xbc000);
+	static const char reg_names[] =
+		"coproc\0disp-0\0disp-1\0disp-2\0disp-3\0disp-4";
+	struct {
+		struct platform_device pdev;
+		struct resource res[6];
+		struct property prop;
+		struct device_node node;
+		struct apple_dcp dcp;
+	} *fx;
+	unsigned int i;
+
+	fx = kunit_kzalloc(test, sizeof(*fx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fx);
+
+	fx->res[0] = (struct resource)DEFINE_RES_MEM_NAMED(0x412e00000ULL, 0x10000, "coproc");
+	fx->res[1] = (struct resource)DEFINE_RES_MEM_NAMED(0x410000000ULL, 0x200000, "disp-0");
+	fx->res[2] = (struct resource)DEFINE_RES_MEM_NAMED(0x410200000ULL, 0x100000, "disp-1");
+	fx->res[3] = (struct resource)DEFINE_RES_MEM_NAMED(0x410300000ULL, 0x100000, "disp-2");
+	fx->res[4] = (struct resource)DEFINE_RES_MEM_NAMED(0x410400000ULL, 0x100000, "disp-3");
+	fx->res[5] = (struct resource)DEFINE_RES_MEM_NAMED(0x410500000ULL, 0x100000, "disp-4");
+
+	fx->prop = (struct property) {
+		.name = "reg-names",
+		.length = sizeof(reg_names),
+		.value = (void *)reg_names,
+	};
+	fx->node.properties = &fx->prop;
+
+	fx->pdev.num_resources = ARRAY_SIZE(fx->res);
+	fx->pdev.resource = fx->res;
+	fx->pdev.dev.of_node = &fx->node;
+
+	fx->dcp.dev = &fx->pdev.dev;
+	fx->dcp.hw.firmware_clock = &fw_clock;
+	fx->dcp.hw.firmware_display_windows = 5;
+	fx->dcp.hw.firmware_scratch = 0x20000;
+	fx->dcp.hw.firmware_request = 0x68000;
+
+	KUNIT_ASSERT_EQ(test, dcp_get_disp_regs(&fx->dcp), 0);
+	KUNIT_EXPECT_EQ(test, fx->dcp.nr_disp_registers, 6U);
+	KUNIT_EXPECT_EQ(test, fx->dcp.disp_bw_scratch_index, 5U);
+	KUNIT_EXPECT_EQ(test, fx->dcp.disp_bw_scratch_offset, 0x20000U);
+
+	for (i = 0; i < 5; i++)
+		KUNIT_EXPECT_EQ(test, fx->dcp.disp_firmware_base[i],
+				(u64)fx->res[i + 1].start);
+
+	KUNIT_EXPECT_EQ(test, fx->dcp.disp_firmware_base[5],
+			(u64)fw_clock.start);
+	KUNIT_EXPECT_EQ(test,
+			fx->dcp.disp_firmware_base[fx->dcp.disp_bw_scratch_index] +
+			fx->dcp.disp_bw_scratch_offset,
+			0x302820000ULL);
+}
+
 static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_firmware_13_5_compat),
 	KUNIT_CASE(dcp_firmware_xrgb_alpha_flags),
@@ -1725,6 +1789,7 @@ static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_firmware_27_empty_clock_table),
 	KUNIT_CASE(dcp_firmware_27_pin_precedence),
 	KUNIT_CASE(dcp_firmware_27_h17p_variant),
+	KUNIT_CASE(dcp_firmware_clock_disp_bases),
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8132)
 	KUNIT_CASE(dcp_firmware_t8132_per_node_handoff),
 #endif
