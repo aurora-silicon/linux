@@ -171,6 +171,40 @@
 	apple,cpu-memory-floor = <0x21 2 0x25 4>;
 };
 
+/* AUTO_ENABLE must not gate the ANE CPU behind the cold-started firmware. */
+&ps_ane_sys {
+	apple,no-auto-pm;
+};
+
+&ps_ane_cpu {
+	apple,no-auto-pm;
+};
+
+&ane0_dart0 {
+	status = "okay";
+};
+
+&ane0_dart1 {
+	status = "okay";
+};
+
+&ane0_dart2 {
+	status = "okay";
+};
+
+&ane0 {
+	dma-coherent;
+	/* ADT dapf-instance-0: inclusive CPU addresses, in record order. */
+	apple,dapf-ranges = /bits/ 64 <0x292280520 0x292280523>,
+			    /bits/ 64 <0x2922805a0 0x2922805c3>,
+			    /bits/ 64 <0x292829a9c 0x292829a9f>,
+			    /bits/ 64 <0x38d468000 0x38d468003>,
+			    /bits/ 64 <0x40a468000 0x40a468003>;
+	/* Default layout; the loader supplies per-boot physical reservations. */
+	apple,firmware-iovas = /bits/ 64 <0x10000000000 0x100000c8000>;
+	status = "okay";
+};
+
 /*
  * External display on any of the three USB-C ports: dcpext0 is crossbar state 0
  * of each ATC and its DPTX target is the ATC index. The display gate enables it

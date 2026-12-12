@@ -55,6 +55,19 @@
    "digest": "1b2ad7eac6842a18851be966a7d166bd737e43c2dec3f90ddc6b6f0e82585b75"
   },
   {
+   "soc": "t6031",
+   "build": "26b123",
+   "also": ["26B131"],
+   "rule": "ane_h15_preload_27_2_t6031",
+   "text_size": "0xc8000",
+   "data_size": "0x2a4000",
+   "text_zero": ["0xc573a", "0xc575a"],
+   "patchbay": ["0x65e8", "0x6829"],
+   "records": 40,
+   "data_zero": ["0x18830", "0x18de0"],
+   "digest": "e7ddc54c7b73ab8cf9319863efbfedce52c3ee21ac86923f0683ed3c1405a9fc"
+  },
+  {
    "soc": "t8112",
    "build": "26b123",
    "also": ["26B131"],
