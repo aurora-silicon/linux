@@ -550,7 +550,7 @@ int tipd_cmd_write_busy(struct tps6598x *tps, const char *cmd)
 }
 EXPORT_SYMBOL_GPL(tipd_cmd_write_busy);
 
-static int tps6598x_dr_set(struct typec_port *port, enum typec_data_role role)
+VISIBLE_IF_KUNIT int tps6598x_dr_set(struct typec_port *port, enum typec_data_role role)
 {
 	const char *cmd = (role == TYPEC_DEVICE) ? "SWUF" : "SWDF";
 	struct tps6598x *tps = typec_get_drvdata(port);
@@ -574,7 +574,7 @@ static int tps6598x_dr_set(struct typec_port *port, enum typec_data_role role)
 	if (ret)
 		goto out_unlock;
 
-	if (role != TPS_STATUS_TO_TYPEC_DATAROLE(status)) {
+	if (!(status & TPS_STATUS_PLUG_PRESENT) || role != TPS_STATUS_TO_TYPEC_DATAROLE(status)) {
 		ret = -EPROTO;
 		goto out_unlock;
 	}
@@ -586,6 +586,7 @@ out_unlock:
 
 	return ret;
 }
+EXPORT_SYMBOL_IF_KUNIT(tps6598x_dr_set);
 
 /*
  * After a PR_Swap is accepted, the initial sink waits up to tPSSourceOff
