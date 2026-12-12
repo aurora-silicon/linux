@@ -13,8 +13,20 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 source = (ROOT / 'drivers/pmdomain/apple/pmgr-pwrstate.c').read_text()
-start = source.index('static bool apple_pmgr_t6030_atc3_usb_needs_always_on(')
-end = source.index('\n}\n', source.index('static bool apple_pmgr_ps_always_on(', start)) + 3
+
+
+def predicate(name):
+    pattern = r'^static bool ' + re.escape(name) + r'\([^;{]*\)\n\{.*?^\}$'
+    match = re.search(pattern, source, re.MULTILINE | re.DOTALL)
+    if not match:
+        raise ValueError(f'cannot extract {name} from pmgr-pwrstate.c')
+    return match.group()
+
+
+predicates = '\n'.join((
+    predicate('apple_pmgr_t6030_atc3_usb_needs_always_on'),
+    predicate('apple_pmgr_ps_always_on'),
+))
 constant = re.search(r'^#define APPLE_PMGR_T8122_PMS_C1PPT\s+.*$', source, re.M).group()
 constant += '\n' + re.search(r'^#define APPLE_PMGR_T6030_ATC3_USB\s+.*$', source, re.M).group()
 harness = r'''
@@ -43,7 +55,7 @@ static bool of_property_read_bool(struct device_node *n, const char *p)
 static unsigned int compatible_checks;
 static bool of_device_is_compatible(struct device_node *n, const char *c)
 { compatible_checks++; return !strcmp(n->compatible, c); }
-''' + constant + '\n' + source[start:end] + r'''
+''' + constant + '\n' + predicates + r'''
 int main(void)
 {
     struct device_node n = { "apple,t8122-pmgr-pwrstate", false };
