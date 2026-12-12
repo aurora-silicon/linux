@@ -49,6 +49,12 @@ int main(void)
 	/* J575d front ports use the same slices as the first two rear ports, on die 1. */
 	assert(apple_pciec_msi_irq_index(4, 0, 1, 1886, 1, 1, 1) == 2);
 	assert(apple_pciec_msi_irq_index(4, 0, 1, 1918, 1, 1, 1) == 2);
+	/* J775d reuses the first two rear MSI slices on the front die. */
+	assert(apple_pciec_msi_irq_index(4, 0, 0, 1952, 1, 1, 0) == 2);
+	assert(apple_pciec_msi_irq_index(4, 0, 1, 1952, 1, 1, 1) == 2);
+	assert(apple_pciec_msi_irq_index(4, 0, 1, 1984, 1, 1, 1) == 2);
+	assert(apple_pciec_msi_irq_index(4, 0, 0, 1952, 1, 1, 1) < 0);
+	assert(apple_pciec_msi_irq_index(4, 0, 1, 1984, 1, 1, 0) < 0);
 	/* Disallowed multi-die, mismatched die, wrong type/flags or wrong cell count. */
 	assert(apple_pciec_msi_irq_index(4, 0, 0, 1886, 1, 1, 1) < 0);
 	assert(apple_pciec_msi_irq_index(4, 0, 0, 1886, 1, 1, -1) < 0);
