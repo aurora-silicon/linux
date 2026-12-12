@@ -8463,8 +8463,8 @@ static enum dcp_firmware_version dcp_check_firmware_version(struct device *dev)
 	int ret;
 
 	/*
-	 * T6050 and T8142 dcpext were introduced on firmware 27 and have no
-	 * older interface.
+	 * T6050, T8142 dcpext, and T8152 internal DCP were introduced on
+	 * firmware 27 and have no older interface.
 	 */
 	if (hw->firmware_compat == DCP_FIRMWARE_V_27_0) {
 		ret = dcp_read_fw_version(dev, "apple,firmware-compat", compat_str);
@@ -18161,6 +18161,18 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8142_dcpext = {
 	.typec_route_after_phy = true,
 };
 
+/*
+ * T8152 (J804) internal panel DCP: iBoot leaves the 27.2 firmware running with
+ * its locked Gen3 display DARTs in the 1 TiB + 64 GiB window (41-bit DVA).
+ */
+static const struct apple_dcp_hw_data apple_dcp_hw_t8152 = {
+	.firmware_dma_bits = 41,
+	.num_dptx_ports = 0,
+	.adopt_live_session = true,
+	.firmware_compat = DCP_FIRMWARE_V_27_0,
+	.only_120hz_modes = true,
+};
+
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8152)
 /*
  * T8152 (J873g): the DCP and both DCPEXTs, driven through the firmware's
@@ -18181,6 +18193,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8152_iboot = {
 
 static const struct of_device_id of_match[] = {
 	{ .compatible = "apple,t8142-dcpext", .data = &apple_dcp_hw_t8142_dcpext },
+	{ .compatible = "apple,t8152-dcp", .data = &apple_dcp_hw_t8152 },
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8152)
 	{ .compatible = "apple,t8152-dcp-iboot", .data = &apple_dcp_hw_t8152_iboot },
 #endif
