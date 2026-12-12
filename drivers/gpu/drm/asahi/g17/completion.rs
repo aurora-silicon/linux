@@ -179,6 +179,12 @@ impl Destinations {
         vas
     }
 
+    /// Whether the host publishes any timestamp of this command, firmware window stamps
+    /// included: [`Destination::write_window`] still confirms the value, or writes it after a
+    /// miss, before the command's fence signals, and only the fragment end stamp ever goes
+    /// through the window. A later command's fence, and a GPU query read or reset, must stay
+    /// ordered behind that host step, so a window stamp keeps the command an ordered
+    /// [`Publication`] like any other.
     pub(crate) fn has_outputs(&self) -> bool {
         self.stamps.iter().any(Option::is_some)
     }
@@ -379,7 +385,7 @@ impl ComputeTimestampCache {
     /// queued, so a smaller cache refills and frees a page for nearly every command.
     const RETAINED: usize = 256;
     /// The cache grows to `RETAINED` only in contexts that queue that deep.
-    const INITIAL: usize = 8;
+    const INITIAL: usize = 32;
 
     pub(crate) fn new() -> Result<Arc<Self>> {
         let pages = KVec::with_capacity(Self::INITIAL, GFP_KERNEL)?;
@@ -506,6 +512,10 @@ pub(crate) struct Completion {
     /// A firmware restart listed this command as in flight. Until a replay
     /// republishes it from the start, it never reports success.
     interrupted: AtomicBool,
+    /// The tiler start a firmware restart left in this render group's half-written pass record
+    /// while its table did not list the group (0: none): the firmware did not hold it in flight,
+    /// so that record shows nothing running ([`Self::note_unlisted_start`]).
+    unlisted_start: AtomicU64,
     firmware_consumer: AtomicBool,
     class: AtomicU8,
 }
@@ -581,6 +591,7 @@ impl Completion {
                 replay_timeout: AtomicBool::new(false),
                 blamed: AtomicBool::new(false),
                 interrupted: AtomicBool::new(false),
+                unlisted_start: AtomicU64::new(0),
                 firmware_consumer: AtomicBool::new(false),
                 class: AtomicU8::new(0),
             }),
@@ -618,6 +629,7 @@ impl Completion {
                 replay_timeout: AtomicBool::new(false),
                 blamed: AtomicBool::new(false),
                 interrupted: AtomicBool::new(false),
+                unlisted_start: AtomicU64::new(0),
                 firmware_consumer: AtomicBool::new(false),
                 class: AtomicU8::new(0),
             }),
@@ -686,8 +698,8 @@ impl Completion {
     pub(crate) fn clear_source_published(&self) {
         self.output.output().member.clear_published();
     }
-    pub(super) fn set_source_ready(&self, ready: Fence) {
-        self.output.output().member.set_source_ready(ready);
+    pub(super) fn set_source_ready(&self, compute: bool, ready: Fence) {
+        self.output.output().member.set_source_ready(compute, ready);
     }
     pub(super) fn needs_source_ready(&self) -> bool {
         self.output.output().member.needs_source_ready()
@@ -784,6 +796,9 @@ impl Completion {
             .is_ok();
         if accepted {
             self.clear_source_published();
+            if let Some(sources) = &self.sources {
+                sources.release();
+            }
             self.replay_timeout.store(true, Ordering::Release);
             // Callers replay only work proven not to have started; the new
             // publication runs from the beginning and reports its own result.
@@ -803,6 +818,11 @@ impl Completion {
     pub(crate) fn has_firmware_consumer(&self) -> bool {
         self.firmware_consumer.load(Ordering::Acquire)
             || self.output.output().member.has_firmware_consumer()
+    }
+
+    /// Whether a consumer on another logical queue named this command's submission in firmware.
+    pub(crate) fn has_cross_queue_consumer(&self) -> bool {
+        self.output.output().member.has_firmware_consumer()
     }
 
     pub(crate) fn take_replay_timeout(&self) -> bool {
@@ -896,6 +916,16 @@ impl Completion {
 
     pub(crate) fn interrupted(&self) -> bool {
         self.interrupted.load(Ordering::Acquire)
+    }
+
+    /// A firmware restart did not list this render group while its pass record read `start`
+    /// with no fragment end. A record still reading `start` later is that leftover, not a run.
+    pub(crate) fn note_unlisted_start(&self, start: u64) {
+        self.unlisted_start.store(start, Ordering::Release);
+    }
+
+    pub(crate) fn unlisted_start(&self) -> u64 {
+        self.unlisted_start.load(Ordering::Acquire)
     }
 
     /// Whether the fence has been signalled (completed or failed).
@@ -1194,5 +1224,11 @@ mod window_tests {
         assert!(!dest.allows_window());
         assert_eq!(dest.window_vas(), [0; 4]);
         assert!(!dest.handed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn compute_timestamp_cache_initial_covers_typical_pipeline() {
+        assert!(ComputeTimestampCache::INITIAL >= 32);
+        assert!(ComputeTimestampCache::INITIAL <= ComputeTimestampCache::RETAINED);
     }
 }

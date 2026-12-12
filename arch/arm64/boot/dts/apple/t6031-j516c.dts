@@ -12,6 +12,7 @@
 #include "t6031.dtsi"
 #include "t6031-dcp.dtsi"
 #include "t603x-j514-j516.dtsi"
+#include "qspi-nvram.dtsi"
 
 / {
 	compatible = "apple,j516c", "apple,t6031", "apple,arm-platform";
@@ -24,6 +25,8 @@
 
 &mtp_mt {
 	firmware-name = "apple/tpmtfw-j516c.bin";
+	/* Palm classes flicker onto fingers for single reports. */
+	apple,palm-debounce;
 };
 
 &mesa {
@@ -43,7 +46,6 @@
 
 &wifi0 {
 	brcm,board-type = "apple,jura";
-	wakeup-source;
 };
 
 &bluetooth0 {
@@ -164,22 +166,17 @@
 	};
 };
 
+&pmp_report {
+	/* SOC/fabric state 2 (class 0x21), DCS state 4 (class 0x25) on CPU/GPU demand. */
+	apple,cpu-memory-floor = <0x21 2 0x25 4>;
+};
+
 /*
  * External display on any of the three USB-C ports: dcpext0 is crossbar state 0
  * of each ATC and its DPTX target is the ATC index. The display gate enables it
  * and the routes once the boot loader has readied its firmware.
  */
 &dcpext0 {
-	apple,connector-type = "USB-C";
-	phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>,
-	       <&atcphy2 PHY_TYPE_DP>;
-	phy-names = "typec0", "typec1", "typec2";
-	mux-controls = <&atcphy0_xbar 0>, <&atcphy1_xbar 0>,
-		       <&atcphy2_xbar 0>;
-	mux-control-names = "typec0", "typec1", "typec2";
-	apple,typec-mux-indices = <0 0 0>;
-	apple,typec-dptx-phys = <0 1 2>;
-
 	typec-routes {
 		#address-cells = <1>;
 		#size-cells = <0>;
@@ -257,3 +254,27 @@
 		};
 	};
 };
+
+/*
+ * NUB OCLA is an on-chip logic analyzer with no consumer here. The boot
+ * loader leaves it off; let genpd keep it off instead of forcing it on.
+ */
+&ps_nub_ocla {
+	/delete-property/ apple,always-on;
+};
+
+/* The ASC window ends at its mailbox (sio_mbox, +0x8000), as on T6030 and T6041. */
+&sio {
+	reg = <0x3 0x91c00000 0 0x8000>,
+	      <0x3 0x91850000 0 0x4000>;
+};
+
+/*
+ * The T6031 video decoder snoops the CPU caches. Set here, not in
+ * t6031.dtsi, because the T6034 boards share that file and are untested.
+ */
+&avd {
+	dma-coherent;
+};
+
+#include "macbook-pro-16-lcd-camera-cutout.dtsi"

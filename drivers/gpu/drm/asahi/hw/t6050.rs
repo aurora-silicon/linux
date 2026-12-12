@@ -47,6 +47,7 @@ pub(crate) const CONFIG: Config = Config {
     adopt_root_entries: true,
     fabric_bridge: false,
     sleep_restart: false,
+    hib_keep_clients: false,
     recovery_slot_keys: None,
     gpu_generation: GpuGen::G17,
     max_mesh_workgroups: 0,
@@ -180,6 +181,7 @@ pub(crate) const CONFIG_MAX: Config = Config {
     adopt_root_entries: true,
     fabric_bridge: false,
     sleep_restart: false,
+    hib_keep_clients: false,
     recovery_slot_keys: None,
     gpu_generation: GpuGen::G17,
     max_mesh_workgroups: 0,
@@ -214,6 +216,36 @@ pub(crate) const CONFIG_MAX: Config = Config {
                 ],
             }],
             variant: &crate::g17::fw::variant::V26C5035_M5,
+            config: None,
+        },
+        // The 27.2 build of the Mac17,10 to Mac17,13 restore image (K114, K116), which iBoot
+        // loads on the K114c and K116c: the a000 images of both roles. Its records and sections
+        // sit where 26B123's do; only the text differs. Computed from the 26B8125 restore image.
+        crate::g17::fw::variant::Build {
+            os_version: [27, 2, 0],
+            name: "27.2 (26B8125), G17C",
+            images: &[crate::fwid::FirmwareBuild {
+                name: "26B8125 for T6050 G17C, primary then secondary",
+                text_size: 0xa4000,
+                data_size: 0x184000,
+                entropy: &[[0x49ea4, 0x49f87], [0x9d92c, 0x9da0f]],
+                boot_filled: &[
+                    (0x224, 4),
+                    (0x23c, 8),
+                    (0x49764, 0x740),
+                    (0x49ea4, 0x231),
+                    (0x50224, 4),
+                    (0x5023c, 8),
+                    (0x9d1ec, 0x740),
+                    (0x9d92c, 0x231),
+                ],
+                text_sha256: [
+                    0x38, 0xff, 0xcb, 0xc0, 0xa2, 0x35, 0xd6, 0x62, 0x0c, 0x7e, 0xfd, 0x35, 0xe2,
+                    0x82, 0x2b, 0x6b, 0xd9, 0x28, 0xbb, 0x1d, 0x47, 0x81, 0xb8, 0x93, 0x41, 0x6d,
+                    0xe6, 0x66, 0x2b, 0x41, 0x82, 0x6c,
+                ],
+            }],
+            variant: &crate::g17::fw::variant::V26B123_M5,
             config: None,
         },
         // The 27.2 (26B123) a000 images: the records and boot-filled ranges sit where the G17S
@@ -323,6 +355,7 @@ pub(crate) const CONFIG_ULTRA: Config = Config {
     adopt_root_entries: true,
     fabric_bridge: false,
     sleep_restart: false,
+    hib_keep_clients: false,
     recovery_slot_keys: None,
     gpu_generation: GpuGen::G17,
     max_mesh_workgroups: 0,

@@ -11,6 +11,10 @@
 #include <kunit/device.h>
 #include <kunit/static_stub.h>
 #include <kunit/test.h>
+#include <linux/completion.h>
+#include <linux/delay.h>
+#include <linux/kthread.h>
+#include <linux/sched/task.h>
 
 #define PF_DEFAULT	0xa5000077	/* desired 7, actual 7, unknown upper bits */
 #define PF_VOTE_IDLE	0x0f		/* target on, hardware gated: idle */
@@ -141,16 +145,22 @@ static void pf_test_exit(struct kunit *test)
 
 	if (!f)
 		return;
-	apple_pmgr_gpu_sleep_set(NULL, false);
+	if (f->published) {
+		scoped_guard(rwsem_write, &apple_pmgr_inst_sem) {
+			/* Pairs with the acquire in the driver's readers. */
+			smp_store_release(&apple_pmgr_misc_inst, NULL);
+		}
+	}
+	scoped_guard(mutex, &f->misc.lock) {
+		f->misc.sleeping = true;
+		apple_pmgr_gpu_sleep_set(NULL, false);
+	}
 	cancel_delayed_work_sync(&f->misc.idle_work);
 	cancel_delayed_work_sync(&f->misc.idle_work_prompt);
+	cancel_delayed_work_sync(&f->misc.idle_work);
 	pf_gpu_reset();
 	WRITE_ONCE(idle_fabric_pstate, f->saved_idle_pstate);
 	WRITE_ONCE(idle_fabric_pstate_explicit, f->saved_idle_pstate_explicit);
-	if (f->published) {
-		/* Pairs with the acquire in the driver's readers. */
-		smp_store_release(&apple_pmgr_misc_inst, NULL);
-	}
 }
 
 static void pf_publish(struct pf_test *f)
@@ -1643,6 +1653,197 @@ static void pf_t8103_disp_scaling_test(struct kunit *test)
 	apple_pmgr_gpu_busy_put();
 }
 
+static void pf_param_upper_bound_and_sleep_test(struct kunit *test)
+{
+	struct pf_test *f = test->priv;
+	struct apple_pmgr_misc *misc = &f->misc;
+
+	pf_publish(f);
+
+	/* Values above the boot active p-state must be rejected. */
+	KUNIT_EXPECT_EQ(test, idle_fabric_pstate_set("8", NULL), -EINVAL);
+	KUNIT_EXPECT_EQ(test, idle_fabric_pstate, 0U);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&misc->idle_work));
+
+	/*
+	 * Parameter writes while sleeping must store the value for resume
+	 * without queueing idle_work or touching MMIO via idle_stop().
+	 */
+	scoped_guard(mutex, &misc->lock)
+		misc->sleeping = true;
+	KUNIT_EXPECT_EQ(test, idle_fabric_pstate_set("1", NULL), 0);
+	KUNIT_EXPECT_EQ(test, idle_fabric_pstate, 1U);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&misc->idle_work));
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&misc->idle_work_prompt));
+
+	pf_set_low(f, 0xa5000071);
+	KUNIT_EXPECT_EQ(test, idle_fabric_pstate_set("0", NULL), 0);
+	KUNIT_EXPECT_EQ(test, idle_fabric_pstate, 0U);
+	KUNIT_EXPECT_EQ(test, readl(f->fabric), 0xa5000071U);
+	KUNIT_EXPECT_EQ(test, misc->fabric_now, 1U);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&misc->idle_work));
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&misc->idle_work_prompt));
+
+	scoped_guard(mutex, &misc->lock)
+		misc->sleeping = false;
+}
+
+struct pf_stop_race_state {
+	struct task_struct *worker;
+	struct completion go;
+	struct completion done;
+	bool abort;
+	int ret;
+};
+
+static int pf_stop_race_worker_fn(void *data)
+{
+	struct pf_stop_race_state *st = data;
+
+	if (wait_for_completion_interruptible_timeout(&st->go,
+						      msecs_to_jiffies(2000)) > 0 &&
+	    !READ_ONCE(st->abort))
+		st->ret = idle_fabric_pstate_set("0", NULL);
+	complete_all(&st->done);
+
+	while (!kthread_should_stop())
+		schedule_timeout_interruptible(msecs_to_jiffies(10));
+	return 0;
+}
+
+static void pf_stop_race_cleanup(void *data)
+{
+	struct pf_stop_race_state *st = data;
+
+	WRITE_ONCE(st->abort, true);
+	complete(&st->go);
+	if (st->worker) {
+		kthread_stop(st->worker);
+		put_task_struct(st->worker);
+		st->worker = NULL;
+	}
+}
+
+static void pf_idle_stop_cross_requeue_race_test(struct kunit *test)
+{
+	struct pf_test *f = test->priv;
+	struct apple_pmgr_misc *misc = &f->misc;
+	struct pf_stop_race_state *st;
+	bool running = false;
+	unsigned long deadline;
+	unsigned long rem;
+
+	st = kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, st);
+	init_completion(&st->go);
+	init_completion(&st->done);
+	st->ret = -EIO;
+
+	st->worker = kthread_create(pf_stop_race_worker_fn, st,
+				    "pmgr-stop-race");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(st->worker));
+	get_task_struct(st->worker);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, pf_stop_race_cleanup, st),
+			0);
+	wake_up_process(st->worker);
+
+	pf_publish(f);
+	WRITE_ONCE(idle_fabric_pstate, 1);
+
+	/*
+	 * Hold misc->lock while idle_work_prompt starts running so it pauses
+	 * at the mutex entry, then race idle_fabric_pstate_set("0") against
+	 * it. After clearing idle_fabric_pstate to 0, neither delayed work
+	 * may remain pending.
+	 */
+	mutex_lock(&misc->lock);
+	mod_delayed_work(system_freezable_power_efficient_wq,
+			 &misc->idle_work_prompt, 0);
+	deadline = jiffies + msecs_to_jiffies(2000);
+	while (time_before(jiffies, deadline)) {
+		if (work_busy(&misc->idle_work_prompt.work) & WORK_BUSY_RUNNING) {
+			running = true;
+			break;
+		}
+		usleep_range(1000, 2000);
+	}
+	if (running) {
+		usleep_range(5000, 6000);
+		complete(&st->go);
+		msleep(20);
+	}
+	mutex_unlock(&misc->lock);
+
+	rem = running ? wait_for_completion_timeout(&st->done,
+						    msecs_to_jiffies(2000)) : 0;
+	pf_stop_race_cleanup(st);
+	KUNIT_ASSERT_TRUE(test, running);
+	KUNIT_ASSERT_GT(test, rem, 0UL);
+	KUNIT_EXPECT_EQ(test, st->ret, 0);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&misc->idle_work));
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&misc->idle_work_prompt));
+}
+
+static void pf_complete_recovers_unconfirmed_disp_test(struct kunit *test)
+{
+	struct pf_test *f = test->priv;
+	struct apple_pmgr_misc *misc = &f->misc;
+	void __iomem *disp;
+	void *disp_mem;
+
+	disp_mem = kunit_kzalloc(test, sizeof(u32), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, disp_mem);
+	disp = (__force void __iomem *)disp_mem;
+	writel(0xa5000022, disp);
+
+	misc->devices[DEV_DISP].base = disp;
+	misc->devices[DEV_DISP].active_state = 3;
+	misc->devices[DEV_DISP].suspend_state = 3;
+	misc->disp_now = U32_MAX;
+	misc->sleeping = true;
+
+	/*
+	 * Even with all idle scaling disabled, complete() must schedule
+	 * idle_work when DEV_DISP failed to confirm active on resume_noirq.
+	 */
+	apple_pmgr_misc_complete(misc->dev);
+	KUNIT_EXPECT_FALSE(test, misc->sleeping);
+	KUNIT_EXPECT_TRUE(test, flush_delayed_work(&misc->idle_work));
+	cancel_delayed_work_sync(&misc->idle_work);
+	cancel_delayed_work_sync(&misc->idle_work_prompt);
+}
+
+static void pf_raise_disp_unsettled_when_lowered_test(struct kunit *test)
+{
+	struct pf_test *f = test->priv;
+	struct apple_pmgr_misc *misc = &f->misc;
+	void __iomem *disp;
+	void *disp_mem;
+
+	disp_mem = kunit_kzalloc(test, sizeof(u32), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, disp_mem);
+	disp = (__force void __iomem *)disp_mem;
+
+	misc->idle_disp_pstate = 0;
+	misc->devices[DEV_DISP].base = disp;
+	misc->devices[DEV_DISP].active_state = 3;
+	misc->devices[DEV_DISP].suspend_state = 2;
+	/*
+	 * disp_now tracks a driver-lowered p-state (!= U32_MAX) while hardware
+	 * reports ACTUAL=3, DESIRED=2 so settled_below_active() is false.
+	 * raise_disp() must still write active_state instead of polling without
+	 * writing.
+	 */
+	misc->disp_now = 2;
+	writel(0xa5000032, disp);
+
+	scoped_guard(mutex, &misc->lock)
+		KUNIT_EXPECT_EQ(test, apple_pmgr_raise_disp(misc), 0);
+	KUNIT_EXPECT_EQ(test, misc->disp_now, 3U);
+	KUNIT_EXPECT_EQ(test, readl(disp), 0xa5000033U);
+}
+
 static int pf_suite_init(struct kunit_suite *suite)
 {
 	struct of_changeset cs;
@@ -1699,6 +1900,10 @@ static struct kunit_case apple_pmgr_fabric_test_cases[] = {
 	KUNIT_CASE(pf_match_data_test),
 	KUNIT_CASE(pf_t8103_gpu_tracking_and_step_test),
 	KUNIT_CASE(pf_t8103_disp_scaling_test),
+	KUNIT_CASE(pf_param_upper_bound_and_sleep_test),
+	KUNIT_CASE(pf_idle_stop_cross_requeue_race_test),
+	KUNIT_CASE(pf_complete_recovers_unconfirmed_disp_test),
+	KUNIT_CASE(pf_raise_disp_unsettled_when_lowered_test),
 	KUNIT_CASE(pf_gov_tiers_and_hysteresis_test),
 	KUNIT_CASE(pf_gov_gpu_inflight_and_ratelimit_test),
 	KUNIT_CASE(pf_tiered_eval_order_and_timers_test),

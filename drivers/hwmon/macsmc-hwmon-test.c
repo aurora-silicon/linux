@@ -266,10 +266,73 @@ static void macsmc_hwmon_test_die_never_valid_and_recovery(struct kunit *test)
 }
 #endif
 
+#if IS_ENABLED(CONFIG_THERMAL)
+#define TREND_TRIP	100000
+
+static enum thermal_trend trend_rule(int temp, int ref)
+{
+	return macsmc_hwmon_die_trend_rule(temp, ref, true, TREND_TRIP);
+}
+
+/* Between 3 C under and 1 C over the trip the cooling states hold. */
+static void macsmc_hwmon_test_die_trend_band(struct kunit *test)
+{
+	int temp;
+
+	for (temp = TREND_TRIP - 3000; temp <= TREND_TRIP + 1000; temp += 250) {
+		KUNIT_EXPECT_EQ(test, trend_rule(temp, temp - 500), THERMAL_TREND_STABLE);
+		KUNIT_EXPECT_EQ(test, trend_rule(temp, temp + 500), THERMAL_TREND_STABLE);
+	}
+}
+
+/* Outside the band a reading steps the states only while it moves away. */
+static void macsmc_hwmon_test_die_trend_steps(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, trend_rule(102000, 101500), THERMAL_TREND_RAISING);
+	KUNIT_EXPECT_EQ(test, trend_rule(102000, 102500), THERMAL_TREND_STABLE);
+	KUNIT_EXPECT_EQ(test, trend_rule(96000, 96500), THERMAL_TREND_DROPPING);
+	KUNIT_EXPECT_EQ(test, trend_rule(96000, 95500), THERMAL_TREND_STABLE);
+	KUNIT_EXPECT_EQ(test, trend_rule(60000, 61000), THERMAL_TREND_DROPPING);
+}
+
+/* A poll without a new reading holds, except 5 C over the trip. */
+static void macsmc_hwmon_test_die_trend_stale(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, trend_rule(102000, 102000), THERMAL_TREND_STABLE);
+	KUNIT_EXPECT_EQ(test, trend_rule(96000, 96000), THERMAL_TREND_STABLE);
+	KUNIT_EXPECT_EQ(test, trend_rule(105001, 105001), THERMAL_TREND_RAISING);
+	KUNIT_EXPECT_EQ(test, trend_rule(105500, 107000), THERMAL_TREND_RAISING);
+	KUNIT_EXPECT_EQ(test, trend_rule(104000, 104000), THERMAL_TREND_STABLE);
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_die_trend_rule(96000, 0, false, TREND_TRIP),
+			THERMAL_TREND_STABLE);
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_die_trend_rule(106000, 0, false, TREND_TRIP),
+			THERMAL_TREND_RAISING);
+}
+
+/* Trip values near the int limits must not overflow the band arithmetic. */
+static void macsmc_hwmon_test_die_trend_limits(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_die_trend_rule(INT_MAX, INT_MAX - 1, true, INT_MAX),
+			THERMAL_TREND_STABLE);
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_die_trend_rule(100000, 100000, true, INT_MIN),
+			THERMAL_TREND_RAISING);
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_die_trend_rule(INT_MIN, INT_MIN + 1, true, INT_MAX),
+			THERMAL_TREND_DROPPING);
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_die_trend_rule(INT_MIN + 1, INT_MIN, true, INT_MAX),
+			THERMAL_TREND_STABLE);
+}
+#endif
+
 static struct kunit_case macsmc_hwmon_test_cases[] = {
 	KUNIT_CASE(macsmc_hwmon_test_failed_temp_keeps_slot),
 	KUNIT_CASE(macsmc_hwmon_test_temp_label),
 	KUNIT_CASE(macsmc_hwmon_test_find_temp),
+#if IS_ENABLED(CONFIG_THERMAL)
+	KUNIT_CASE(macsmc_hwmon_test_die_trend_band),
+	KUNIT_CASE(macsmc_hwmon_test_die_trend_steps),
+	KUNIT_CASE(macsmc_hwmon_test_die_trend_stale),
+	KUNIT_CASE(macsmc_hwmon_test_die_trend_limits),
+#endif
 #if IS_ENABLED(CONFIG_THERMAL) && IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST)
 	KUNIT_CASE(macsmc_hwmon_test_die_skips_no_data),
 	KUNIT_CASE(macsmc_hwmon_test_die_never_valid_and_recovery),
@@ -308,6 +371,10 @@ struct macsmc_fan_test {
 	u8 mode[2];
 	u32 target[2];
 	u8 ftst;
+	struct apple_smc_key_info fbad_info;
+	u8 fbad[4];
+	size_t fbad_short_read;
+	int fbad_reads;
 	int writes;
 	int ftst_writes;
 	int refused;
@@ -335,6 +402,18 @@ static int fan_test_read(struct apple_smc *smc, smc_key key, void *buf, size_t s
 	u32 value;
 	int i = fan_test_index(key);
 
+	if (key == SMC_KEY(FBAD)) {
+		t->fbad_reads++;
+		KUNIT_EXPECT_EQ(t->test, size, t->fbad_info.size);
+		if (key == t->fail_read_key)
+			return -EIO;
+		if (size > sizeof(t->fbad))
+			return -EINVAL;
+		if (t->fbad_short_read)
+			size = min(size, t->fbad_short_read);
+		memcpy(buf, t->fbad, size);
+		return size;
+	}
 	if (key == t->fail_read_key)
 		return -EIO;
 	if (key == SMC_KEY(TCMb) || key == SMC_KEY(TVD0)) {
@@ -469,6 +548,9 @@ static int macsmc_fan_test_init(struct kunit *test)
 static void macsmc_fan_test_exit(struct kunit *test)
 {
 	struct macsmc_fan_test *t = test->priv;
+
+	if (!t)
+		return;
 
 	/* The SMC model only answers inside the test, so the watch never runs by itself. */
 	cancel_delayed_work_sync(&t->hwmon.fan.watch);
@@ -1228,7 +1310,73 @@ static void macsmc_fan_test_no_limit_refuses(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->writes, 0);
 }
 
+static int fan_test_fault_info(struct apple_smc *smc, smc_key key,
+			       struct apple_smc_key_info *info)
+{
+	struct macsmc_fan_test *t = container_of(smc, struct macsmc_fan_test, smc);
+
+	KUNIT_EXPECT_EQ(t->test, key, SMC_KEY(FBAD));
+	if (!t->fbad_info.type_code)
+		return -ENOENT;
+	*info = t->fbad_info;
+	return 0;
+}
+
+static void macsmc_fan_test_fault_mask(struct kunit *test)
+{
+	struct macsmc_fan_test *t = test->priv;
+	static const struct {
+		const char *type;
+		u8 size;
+		u8 bytes[4];
+		u32 mask;
+	} valid[] = {
+		{ "hex_", 1, { 0x80 }, 0x80 },
+		{ "hex_", 2, { 0x02, 0x81 }, 0x8102 },
+		{ "hex_", 4, { 0x04, 0x03, 0x02, 0x81 }, 0x81020304 },
+		{ "ui8 ", 1, { 0 }, 0 },
+		{ "ui8 ", 1, { 0x80 }, 0x80 },
+		{ "ui16", 2, { 0x02, 0x81 }, 0x8102 },
+		{ "ui32", 4, { 0x04, 0x03, 0x02, 0x81 }, 0x81020304 },
+	};
+	int i;
+
+	kunit_activate_static_stub(test, apple_smc_get_key_info, fan_test_fault_info);
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_fan_fault_mask(&t->smc), 0);
+	t->fbad_info.flags = APPLE_SMC_READABLE;
+	for (i = 0; i < ARRAY_SIZE(valid); i++) {
+		t->fbad_info.type_code = _SMC_KEY(valid[i].type);
+		t->fbad_info.size = valid[i].size;
+		memcpy(t->fbad, valid[i].bytes, valid[i].size);
+		KUNIT_EXPECT_EQ(test, macsmc_hwmon_fan_fault_mask(&t->smc), valid[i].mask);
+	}
+	t->fail_read_key = SMC_KEY(FBAD);
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_fan_fault_mask(&t->smc), 0);
+	t->fail_read_key = 0;
+	t->fbad_info.flags = APPLE_SMC_WRITABLE;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_fan_fault_mask(&t->smc), 0);
+	t->fbad_info.flags = APPLE_SMC_READABLE;
+	t->fbad_info.size = 3;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_fan_fault_mask(&t->smc), 0);
+	t->fbad_info.type_code = SMC_KEY(hex_);
+	t->fbad_info.size = 8;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_fan_fault_mask(&t->smc), 0);
+	t->fbad_info.size = 4;
+	t->fbad_info.type_code = SMC_KEY(si32);
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_fan_fault_mask(&t->smc), 0);
+	KUNIT_EXPECT_EQ(test, t->fbad_reads, ARRAY_SIZE(valid) + 1);
+
+	t->fbad_info.type_code = SMC_KEY(hex_);
+	t->fbad_info.size = 4;
+	t->fbad[0] = 0x02;
+	t->fbad[1] = 0x81;
+	t->fbad_short_read = 2;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_fan_fault_mask(&t->smc), 0);
+	KUNIT_EXPECT_EQ(test, t->fbad_reads, ARRAY_SIZE(valid) + 2);
+}
+
 static struct kunit_case macsmc_fan_test_cases[] = {
+	KUNIT_CASE(macsmc_fan_test_fault_mask),
 	KUNIT_CASE(macsmc_fan_test_stopped_manual_busy),
 	KUNIT_CASE(macsmc_fan_test_manual_busy_timeout),
 	KUNIT_CASE(macsmc_fan_test_spinning),

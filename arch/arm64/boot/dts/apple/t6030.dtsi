@@ -34,6 +34,7 @@
 		compatible = "apple,t6030-clpc", "apple,clpc";
 		apple,smc = <&smc>;
 		apple,power-key-id = "PHPC";
+		apple,low-power-gpu-cap;
 		apple,low-power-smc-notice;
 	};
 
@@ -766,6 +767,7 @@
 				<&ps_isp_cpu>, <&ps_isp_fe>, <&ps_dprx>,
 				<&ps_isp_secure>, <&ps_isp_be>, <&ps_isp_clr>;
 			apple,dart-vm-size = <0x0 0xa0000000>;
+			apple,ane = <&ane>;
 
 			status = "disabled";
 		};
@@ -817,6 +819,11 @@
 				<0x3 0x0b100000 0x0 0x10000>;
 			reg-names = "code", "sram", "mbox", "ctrl";
 			iommus = <&avd_dart 0>;
+			/*
+			 * The decoder snoops the CPU caches, as on T8103 and T8122:
+			 * frames are mapped cached and need no cache maintenance.
+			 */
+			dma-coherent;
 		};
 
 		avd_dart: iommu@30b010000 {
@@ -926,6 +933,8 @@
 
 		pmp_report: pmp_report@3503c0000 {
 			compatible = "apple,t6030-pmp-v2-report";
+			apple,pmp-tables = <&pmp>;
+			apple,cpu-memory-floor = <0x21 2 0x25 4>;
 			reg = <0x3 0x503c0000 0x0 0x20000>;
 			power-domains = <&ps_pms_sram>;
 			#address-cells = <1>;
@@ -1626,6 +1635,13 @@
 						bits = <3 1>;
 					};
 				};
+			};
+
+			/* ADT spmi-spitfireE1 */
+			pmic@9 {
+				compatible = "apple,spitfire-pmic", "apple,spmi-nvmem";
+				reg = <0x9 SPMI_USID>;
+				read-only;
 			};
 		};
 
@@ -2745,7 +2761,7 @@
 
 / {
 	/*
-	 * CPU thermal backstop on the hottest SoC die sensor (MACSMC_SOC_DIE_SENSOR_ID,
+	 * SoC die thermal backstop on the hottest SoC die sensor (MACSMC_SOC_DIE_SENSOR_ID,
 	 * 1000). The ADT (/arm-io/pmp/iop-pmp-nub temp-sensor and fast-die-ctrl-loop,
 	 * identical on J514s and J516s) sets 100 C average, 110 C hot-spot target, and
 	 * 125 C sochot critical maximum.
@@ -2754,8 +2770,8 @@
 	 *   skips fused-off core keys on binned 11-core SKUs.
 	 * - sustainable-power (30 W) sits just above the 29.9 W full-speed CPU EM
 	 *   (5.3 W E-cluster + 24.6 W P-cluster) so the power allocator does not
-	 *   throttle below the 110 C hot-spot target while shedding CPU power cleanly
-	 *   above it; critical requires three consecutive 125 C samples.
+	 *   throttle CPUs below the 110 C hot-spot target while shedding CPU and GPU
+	 *   power cleanly above it; critical requires three consecutive 125 C samples.
 	 */
 	thermal-zones {
 		soc-die-thermal {
@@ -2813,6 +2829,11 @@
 						<&cpu_p03 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
 						<&cpu_p04 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
 						<&cpu_p05 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+
+				map-gpu {
+					trip = <&soc_die_passive>;
+					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 				};
 			};
 		};

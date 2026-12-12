@@ -298,10 +298,7 @@
 
 /*
  * SMC sensors, as on J714s: the shared fan, power, voltage and current keys,
- * plus every readable float T* key through apple,discover-temperatures in
- * t6050-die0.dtsi. A key this SMC lacks only drops its channel. Discovery
- * refuses to run once any temperature channel exists, so the shared
- * temperature nodes and apple,soc-die-keys go.
+ * plus temperature key discovery in t6050-die0.dtsi.
  *
  * The four boards' ADTs carry the same SMC node; all four are dual-fan
  * MacBook Pros like J714s and J716s. The T6050 SMC spells the fan mode keys
@@ -314,7 +311,6 @@
 
 &smc_hwmon {
 	status = "okay";
-	/delete-property/ apple,soc-die-keys;
 	/delete-node/ temperature-TH0x;
 	/delete-node/ temperature-TB0T;
 	/delete-node/ temperature-TCHP;
@@ -492,6 +488,7 @@
 /* macOS offers High Power mode on all 14- and 16-inch M5 Pro/Max MacBook Pros */
 &clpc {
 	apple,high-power-mode;
+	apple,low-power-smc-notice;
 };
 
 &aop_accel {

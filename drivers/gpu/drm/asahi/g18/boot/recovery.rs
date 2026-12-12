@@ -37,7 +37,7 @@ const RECOVERY_HALT_POLLS: u32 = 2000; // x 1 ms
 const RECOVERY_RESET_POLLS: u32 = 5000; // x 1 ms
 /// A job that has neither retired nor been recovered by the firmware after
 /// this long is hung; the host then requests the recovery itself.
-const JOB_WATCHDOG_MS: u32 = 10_000;
+pub(crate) const JOB_WATCHDOG_MS: u32 = 10_000;
 /// After a recovery, how long the ended job's queues may take to show that
 /// the firmware consumed it.
 const RECOVERED_RETIRE_MS: u32 = 2000;
@@ -392,10 +392,23 @@ impl G18Session {
     /// stays stalled, and only a recovery ends that render.
     /// Timing is wall clock; most jobs retire within a few hundred
     /// microseconds, so polling starts fine and backs off.
-    pub(super) fn wait_job<F>(&mut self, label: &str, mut retired: F) -> Result<JobEnd>
+    pub(super) fn wait_job<F>(&mut self, label: &str, retired: F) -> Result<JobEnd>
     where
         F: FnMut(&mut Self, u32, bool, bool) -> Result<bool>,
     {
+        self.wait_job_with_timeout(label, JOB_WATCHDOG_MS, retired)
+    }
+
+    pub(super) fn wait_job_with_timeout<F>(
+        &mut self,
+        label: &str,
+        watchdog_ms: u32,
+        mut retired: F,
+    ) -> Result<JobEnd>
+    where
+        F: FnMut(&mut Self, u32, bool, bool) -> Result<bool>,
+    {
+        let watchdog_ms = watchdog_ms.max(JOB_WATCHDOG_MS);
         let mut recovery: Option<G18Recovery> = None;
         let mut since = Instant::<Monotonic>::now();
         let mut reported = 0u32;
@@ -431,7 +444,7 @@ impl G18Session {
                 if ms >= RECOVERED_RETIRE_MS {
                     return Ok(JobEnd::Stranded(ended));
                 }
-            } else if ms >= JOB_WATCHDOG_MS {
+            } else if ms >= watchdog_ms {
                 dev_err!(self.device(), "G18_JOB_WATCHDOG {} ms={}: requesting recovery\n", label, ms);
                 recovery = Some(self.recover(label, true)?);
                 since = Instant::<Monotonic>::now();

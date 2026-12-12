@@ -411,6 +411,8 @@ pub(crate) struct Engine {
     pub(crate) chan_wait: bool,
     /// A ready job waits for an ASID held by a completing failed job.
     pub(crate) slot_wait: bool,
+    /// Busy/idle edge tracking reported to the PMP CPU memory-floor governor.
+    pub(crate) pmp_floor: super::power::PmpFloorBusy,
     /// Progress tracking of the oldest prefix.
     pub(crate) progress_flight: u64,
     pub(crate) progress: [Option<u32>; 3],
@@ -455,6 +457,7 @@ impl Engine {
             rebuild_live: false,
             chan_wait: false,
             slot_wait: false,
+            pmp_floor: super::power::PmpFloorBusy::new(),
             progress_flight: 0,
             progress: [None; 3],
             stats: Stats::default(),
@@ -1228,6 +1231,9 @@ impl Firmware {
         }
         // Compute on channel 2, then FS on channel 1, then TA on channel 0.
         let mut posted = writes;
+        if posted.is_ok() && (computes != 0 || renders != 0) {
+            self.engine.pmp_floor.report(true);
+        }
         if posted.is_ok() && computes != 0 {
             let rec = SubmitRecord {
                 qinfo: self.graph.compute.qinfo.va,
