@@ -110,6 +110,7 @@ typedef uint64_t u64;
 #define cancel_delayed_work(w) ((void)(w))
 #define cancel_delayed_work_sync(w) ((void)(w))
 #define VISIBLE_IF_KUNIT
+#define KUNIT_STATIC_STUB_REDIRECT(...) ((void)0)
 #define DCP_FIRMWARE_V_26_6_DESKTOP 266
 #define DCP_FIRMWARE_V_27_0 270
 #define DCP_TB_STICKY_MS 1
