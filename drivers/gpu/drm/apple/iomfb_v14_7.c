@@ -1598,7 +1598,7 @@ static void dcp_v14_crashed(void *cookie, const void *crashlog, size_t crashlog_
 	dcp_v14_link_fail(&v14->link);
 }
 
-static void dcp_v14_recv(void *cookie, u8 endpoint, u64 message)
+static void dcp_v14_recv_timed(void *cookie, u8 endpoint, u64 message, u64 received_ns)
 {
 	struct apple_dcp_v14 *v14 = cookie;
 	/* NULL once removal has started; removal waits for this callback. */
@@ -1637,7 +1637,13 @@ static void dcp_v14_recv(void *cookie, u8 endpoint, u64 message)
 		dev_dbg(v14->dev, "ignored endpoint %#x message %#llx\n", endpoint, message);
 		return;
 	}
-	dcp_v14_link_receive(&v14->link, message);
+	dcp_v14_link_receive(&v14->link, message, received_ns);
+}
+
+/* Messages RTKit buffered without a receive time (across sleep). */
+static void dcp_v14_recv(void *cookie, u8 endpoint, u64 message)
+{
+	dcp_v14_recv_timed(cookie, endpoint, message, 0);
 }
 
 /*
@@ -1712,6 +1718,7 @@ static void dcp_v14_shmem_destroy(void *cookie, struct apple_rtkit_shmem *bfr)
 static const struct apple_rtkit_ops dcp_v14_rtkit_ops = {
 	.crashed = dcp_v14_crashed,
 	.recv_message = dcp_v14_recv,
+	.recv_message_timed = dcp_v14_recv_timed,
 	.shmem_setup = dcp_v14_shmem_setup,
 	.shmem_destroy = dcp_v14_shmem_destroy,
 };
@@ -3137,15 +3144,21 @@ static bool dcp_v14_present_locked(struct apple_dcp_v14 *v14, struct drm_framebu
 	return true;
 }
 
+/*
+ * @received_ns, if set, gets the mailbox receive time of the validated swap
+ * completion, or 0 if it is not known.
+ */
 static bool dcp_v14_present(struct apple_dcp_v14 *v14, struct drm_framebuffer *fb,
 			    u32 width, u32 height, u32 dst_y,
-			    const struct drm_crtc_state *ctm_state)
+			    const struct drm_crtc_state *ctm_state, u64 *received_ns)
 {
 	struct drm_framebuffer *retired = NULL;
 	bool shown;
 
 	mutex_lock(&v14->lock);
 	shown = dcp_v14_present_locked(v14, fb, width, height, dst_y, ctm_state, &retired);
+	if (shown && received_ns)
+		*received_ns = v14->link.completed_swap_ns;
 	mutex_unlock(&v14->lock);
 	if (retired)
 		drm_framebuffer_put(retired);
@@ -3633,6 +3646,7 @@ void iomfb_v14_7_flush(struct apple_dcp *dcp, struct drm_crtc *crtc,
 	bool typec = dcp->v14 && READ_ONCE(dcp->v14->typec);
 	bool ext = dcp->external || typec;
 	u32 width = 0, height = 0;
+	u64 received_ns = 0;
 
 	if (!p)
 		p = crtc->primary->state;
@@ -3669,8 +3683,10 @@ void iomfb_v14_7_flush(struct apple_dcp *dcp, struct drm_crtc *crtc,
 		dcp_v14_configure_backlight(dcp);
 	dcp->swap_start = ktime_get();
 	if (dcp->v14 && dcp_v14_present(dcp->v14, fb, width, height,
-					typec ? 0 : dcp->notch_height, cs)) {
-		dcp_drm_crtc_page_flip(dcp, ktime_get());
+					typec ? 0 : dcp->notch_height, cs,
+					&received_ns)) {
+		/* The flip completed when the D589 arrived, not when this worker ran. */
+		dcp_drm_crtc_page_flip(dcp, received_ns ? ns_to_ktime(received_ns) : ktime_get());
 		/*
 		 * The swap completed: the framebuffers this commit and earlier
 		 * ones displaced are no longer read. The session pins what it
