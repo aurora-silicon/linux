@@ -439,7 +439,23 @@ impl FenceContexts {
 
     /// Create a new fence in a given context index.
     pub fn new_fence<T: FenceOps>(&self, context: u32, inner: T) -> Result<UniqueFence<T>> {
-        if context > self.count {
+        self.alloc_fence(context, inner, bindings::GFP_KERNEL)
+    }
+
+    /// Create a fence without direct reclaim, for example when progress on
+    /// another published fence depends on this allocation. Callers must also
+    /// handle allocation failure without reclaiming memory.
+    pub fn new_fence_nowait<T: FenceOps>(&self, context: u32, inner: T) -> Result<UniqueFence<T>> {
+        self.alloc_fence(context, inner, bindings::GFP_NOWAIT)
+    }
+
+    fn alloc_fence<T: FenceOps>(
+        &self,
+        context: u32,
+        inner: T,
+        flags: bindings::gfp_t,
+    ) -> Result<UniqueFence<T>> {
+        if context >= self.count {
             return Err(EINVAL);
         }
 
@@ -449,7 +465,7 @@ impl FenceContexts {
                 core::ptr::null_mut(),
                 FenceObject::<T>::SIZE,
                 1,
-                bindings::GFP_KERNEL | bindings::__GFP_ZERO,
+                flags | bindings::__GFP_ZERO,
                 bindings::NUMA_NO_NODE,
             ) as *mut FenceObject<T>
         };

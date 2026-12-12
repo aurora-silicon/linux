@@ -78,17 +78,17 @@ mod wire;
 
 use core::any::Any;
 use core::ops::Range;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use kernel::{
     c_str,
     device::{self, Core},
-    impl_has_delayed_work, new_delayed_work, new_mutex, of, platform,
+    impl_has_delayed_work, impl_has_work, new_delayed_work, new_mutex, new_work, of, platform,
     prelude::*,
     sync::{aref::ARef, Arc, Mutex},
     time::hrtimer::{ArcHrTimerHandle, HrTimer},
     uapi,
-    workqueue::{DelayedWork, WorkItem},
+    workqueue::{DelayedWork, Work, WorkItem},
 };
 
 use crate::driver::AsahiDrmDevice as AsahiDevice;
@@ -253,6 +253,7 @@ pub(crate) fn activate() {
 
 /// Work item ID of the poll work.
 const POLL_WORK: u64 = 0;
+const TRIM_WORK: u64 = 1;
 
 /// Device state shared with the RTKit callbacks and the poll work.
 #[pin_data]
@@ -285,9 +286,27 @@ pub(crate) struct Shared {
     pub(crate) resnap: HrTimer<Shared>,
     #[pin]
     pub(crate) resnap_handle: Mutex<Option<ArcHrTimerHandle<Shared>>>,
+    /// Serializes render admission and idle teardown. Never taken by a fence producer.
+    #[pin]
+    pb_growth: Mutex<KVec<pools::PbChunk>>,
+    /// Pins include renders waiting for input fences and retained failures.
+    pb_pins: AtomicUsize,
+    #[pin]
+    trim: Work<Shared, TRIM_WORK>,
     /// The device lock. `None` before boot completes.
     #[pin]
     pub(crate) state: Mutex<Option<KBox<Firmware>>>,
+}
+
+impl_has_work! {
+    impl HasWork<Shared, TRIM_WORK> for Shared { self.trim }
+}
+
+impl WorkItem<TRIM_WORK> for Shared {
+    type Pointer = Arc<Shared>;
+    fn run(this: Arc<Shared>) {
+        this.trim_backing();
+    }
 }
 
 impl_has_delayed_work! {
@@ -449,6 +468,9 @@ impl Gpu {
                 poll <- new_delayed_work!("g15::Shared::poll"),
                 resnap <- HrTimer::new(),
                 resnap_handle <- new_mutex!(None, "g15::Shared::resnap_handle"),
+                pb_growth <- new_mutex!(KVec::new(), "g15::Shared::pb_growth"),
+                pb_pins: AtomicUsize::new(0),
+                trim <- new_work!("g15::Shared::trim"),
                 state <- new_mutex!(None, "g15::Shared::state"),
             }),
             GFP_KERNEL,
@@ -550,7 +572,7 @@ impl Firmware {
             let graph = graph::Graphs::new(dev, &mut objects)?;
             let slots = slots::Slots::new(&mut objects)?;
             let pools = pools::Pools::new(dev, &mut objects)?;
-            let vms = vm::Registry::new()?;
+            let vms = vm::Registry::new(&objects, &pools)?;
             let slot = KBox::<Firmware>::new_uninit(GFP_KERNEL)?;
             Ok((graph, slots, pools, vms, slot))
         })();

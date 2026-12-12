@@ -7,7 +7,7 @@
    (`packet.order.wait_through[0]`) and active renders. The production gate is compiled on
    the host and evaluated with active and inactive render work.
 2. `Backend::render_direct()` (`runtime/render/direct.rs`) gathers the lent pair's own
-   dependencies and allocates the source holds before `Port::render`, computes the hazards
+   dependencies and filters the preallocated source holds before `Port::render`, computes the hazards
    under `Port::render`, and takes `Port::m5_outer` (which every M5 compute publisher needs)
    only after both, immediately before reserving the outer room for the publication.
 """
@@ -82,6 +82,11 @@ def build_harness(mutation=None):
         render_direct = render_direct.replace(old, '', 1)
         anchor = 'let render = port.render_lock();'
         render_direct = render_direct.replace(anchor, anchor + '\n            ' + old, 1)
+    elif mutation == 'allocate-holds':
+        anchor = 'let own_frag_qid = pair.qids()[1];'
+        assert anchor in render_direct
+        render_direct = render_direct.replace(
+            anchor, 'let mut holds = KVec::with_capacity(qid_holds.len(), GFP_KERNEL)?;\n' + anchor, 1)
     elif mutation == 'holds-under-render-lock':
         old = 'let render = port.render_lock();'
         assert old in render_direct
@@ -100,7 +105,8 @@ def build_harness(mutation=None):
         render_direct,
         'let mut dependencies = pair.own_dependencies(self.owner, packet)?;',
         'dependencies.compute_count = loan.compute_count;',
-        'let mut holds = KVec::with_capacity(qid_holds.len(), GFP_KERNEL)?;',
+        'let own_frag_qid = pair.qids()[1];',
+        'inputs.storage.holds.retain(|(qid, _)| *qid != own_frag_qid);',
         'let render = port.render_lock();',
         'if !lease.is_current() {\n                return Err(EBUSY);',
         'self.admission.publication_barriers(',
@@ -134,6 +140,8 @@ fn gate(render_seen: bool, active: u32, wait_through: [Option<u64>; 2]) -> bool 
 }}
 
 fn main() {{
+    assert!({str('GFP_KERNEL' not in render_direct).lower()},
+            "render_direct must reuse the submission's source storage without reclaim");
     assert!({str(lock_order_ok).lower()},
             "render_direct must gather dependencies and holds before Port::render, hazards under it, then m5_outer");
     // A compute-only context never needs the render registry.
@@ -154,7 +162,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--mutation', choices=['blanket-render-seen', 'ignore-render-prefix',
                                                'outer-before-dependencies', 'outer-before-hazards',
-                                               'holds-under-render-lock', 'hazards-unlocked'])
+                                               'holds-under-render-lock', 'hazards-unlocked', 'allocate-holds'])
     args = parser.parse_args()
     src = build_harness(args.mutation)
     rustc = os.environ.get('HOSTRUSTC', 'rustc')

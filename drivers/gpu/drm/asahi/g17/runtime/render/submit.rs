@@ -953,12 +953,13 @@ impl crate::g17::Firmware {
         packet: &Arc<Packet>,
         sources: &Arc<crate::g17::sync_input::Sources>,
         dependencies: &mut crate::g17::queue::render::RenderDependencies,
-    ) -> Result<(KVec<crate::g17::sync_input::Hold>, u128, u64, u64, u64)> {
+        storage: &mut crate::g17::sync_input::SourceStorage,
+    ) -> Result<(u128, u64, u64, u64)> {
         if !self.init.is_m5() {
             return Err(EINVAL);
         }
         sources.check()?;
-        let mut holds = KVec::with_capacity(sources.sources.len(), GFP_KERNEL)?;
+        let crate::g17::sync_input::SourceStorage { holds, deps, .. } = storage;
         let mut waited_compute: u128 = 0;
         let mut render_sources: u64 = 0;
         let mut multi_sources: u64 = 0;
@@ -982,7 +983,7 @@ impl crate::g17::Firmware {
                 return Err(EAGAIN);
             }
             let mut found_members: usize = 0;
-            let mut compute_deps: KVec<crate::g17::queue::compute::SourceDependency> = KVec::new();
+            deps.clear();
             for mut queue in self
                 .queues
                 .compute
@@ -997,16 +998,16 @@ impl crate::g17::Firmware {
                     &packet.context,
                 )? {
                     found_members += matched;
-                    compute_deps.push(dep, GFP_KERNEL)?;
+                    deps.push_within_capacity(dep).map_err(|_| EIO)?;
                 }
             }
-            let mut render_deps: KVec<crate::g17::queue::compute::SourceDependency> = KVec::new();
+            let compute_count = deps.len();
             let render_matched = self.queues.render.render_source_dependencies(
                 source,
                 packet.completion.status(),
                 generation,
                 &packet.context,
-                &mut render_deps,
+                deps,
             )?;
             if render_matched != 0 {
                 found_members += render_matched;
@@ -1018,19 +1019,17 @@ impl crate::g17::Firmware {
                 {
                     found_members = 1;
                     render_sources |= 1u64 << index;
-                    render_deps.push(dep, GFP_KERNEL)?;
+                    deps.push_within_capacity(dep).map_err(|_| EIO)?;
                 }
             }
             if source.submission.source_status()? {
-                drop(compute_deps);
-                drop(render_deps);
+                deps.clear();
                 continue;
             }
             let needed = usize::from(source.submission.unretired_members());
             if needed == 0 {
                 if source.submission.source_status()? {
-                    drop(compute_deps);
-                    drop(render_deps);
+                    deps.clear();
                     continue;
                 }
                 return Err(EAGAIN);
@@ -1041,16 +1040,16 @@ impl crate::g17::Firmware {
             if source.submission.is_multi_member() {
                 multi_sources |= 1u64 << index;
             }
-            for (_, dependency, _, _, hold, same_execution) in compute_deps {
+            for (_, dependency, _, _, hold, same_execution) in deps.drain(..compute_count) {
                 if !same_execution {
                     return Err(EINVAL);
                 }
                 dependencies.push_input_source(dependency, false)?;
                 waited_compute |= 1u128 << dependency.qid();
                 waited_sources |= 1u64 << index;
-                holds.push(hold, GFP_KERNEL)?;
+                holds.push_within_capacity((dependency.qid(), hold)).map_err(|_| EIO)?;
             }
-            for (_, dependency, _, _, hold, same_execution) in render_deps {
+            for (_, dependency, _, _, hold, same_execution) in deps.drain(..) {
                 if !same_execution {
                     return Err(EINVAL);
                 }
@@ -1060,13 +1059,13 @@ impl crate::g17::Firmware {
                 dependencies.push_input_source(dependency, true)?;
                 waited_sources |= 1u64 << index;
                 if dependency.qid() != target_qids[1] {
-                    holds.push(hold, GFP_KERNEL)?;
+                    holds.push_within_capacity((dependency.qid(), hold)).map_err(|_| EIO)?;
                 } else {
                     drop(hold);
                 }
             }
         }
-        Ok((holds, waited_compute, render_sources, multi_sources, waited_sources))
+        Ok((waited_compute, render_sources, multi_sources, waited_sources))
     }
 
     pub(super) fn publish_render(
@@ -1095,10 +1094,13 @@ impl crate::g17::Firmware {
         let mut dependencies = self.queues.render_dependencies(owner, packet, state)?;
         dependencies.sibling_in_flight = self.queues.sibling_render_in_flight(slot, owner);
         packet.check_firmware_producers()?;
-        let resolved_sources = if let Some(sources) = packet.completion.sources().cloned() {
+        let resolved_sources = if let Some(sources) = packet.completion.sources() {
             let pair_qids = self.queues.render.entry(slot)?.pair.as_ref().ok_or(EIO)?.qids();
-            let resolved = self.resolve_render_inputs(pair_qids, packet, &sources, &mut dependencies)?;
-            Some((sources, resolved))
+            let mut inputs = sources.borrow_storage()?;
+            let resolved = self.resolve_render_inputs(
+                pair_qids, packet, sources, &mut dependencies, &mut inputs.storage,
+            )?;
+            Some((sources, inputs, resolved))
         } else {
             None
         };
@@ -1191,9 +1193,8 @@ impl crate::g17::Firmware {
         }
         if packet.is_published() {
             self.queues.render.entry_mut(slot)?.published = true;
-            if let Some((sources, (holds, waited_compute, render_sources, multi_sources, waited_sources))) =
-                resolved_sources
-            {
+            if let Some((sources, inputs, resolved)) = resolved_sources {
+                let (waited_compute, render_sources, multi_sources, waited_sources) = resolved;
                 for queue in self
                     .queues
                     .compute
@@ -1217,7 +1218,7 @@ impl crate::g17::Firmware {
                         crate::g17::sync_input::note_multi_source();
                     }
                 }
-                sources.set_holds(holds);
+                inputs.commit();
                 crate::g17::sync_input::note_published();
             }
         } else if result.is_err() {

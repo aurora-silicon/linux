@@ -28,9 +28,9 @@ static PAGES:AtomicUsize=AtomicUsize::new(0);
 struct FirmwarePages;
 impl Clone for FirmwarePages {fn clone(&self)->Self{PAGES.fetch_add(1,Ordering::SeqCst);FirmwarePages}}
 impl Drop for FirmwarePages {fn drop(&mut self){assert!(PAGES.fetch_sub(1,Ordering::SeqCst)>0,"pages freed twice");}}
-impl Context {fn note_compute_binding(&self,_:bool){} fn retain_firmware_pages(&self)->FirmwarePages{PAGES.fetch_add(1,Ordering::SeqCst);FirmwarePages} fn new(live:&Arc<AtomicUsize>)->Arc<Self>{live.fetch_add(1,Ordering::SeqCst);Arc::new(Self{live:live.clone()})}}
+impl Context {fn vm(&self)->u64{1} fn note_compute_binding(&self,_:bool){} fn retain_firmware_pages(&self)->FirmwarePages{PAGES.fetch_add(1,Ordering::SeqCst);FirmwarePages} fn new(live:&Arc<AtomicUsize>)->Arc<Self>{live.fetch_add(1,Ordering::SeqCst);Arc::new(Self{live:live.clone()})}}
 impl Drop for Context {fn drop(&mut self){self.live.fetch_sub(1,Ordering::SeqCst);}}
-struct Binding {context:Arc<Context>,pool_alias:Option<u64>,descriptors:Option<u64>}
+struct Binding {context:Arc<Context>,}
 struct Previous {context:Arc<Context>,binding:Option<Binding>,publication:Option<(u64,u64)>,moved:bool}
 // A G17P compute pool is sized in blocks; M5's geometry does not reach this queue.
 #[derive(Clone,Copy,Debug,PartialEq)] enum ComputeCapacity{Blocks(usize)}
@@ -47,8 +47,8 @@ struct Queue {
  source_hint:ReaderHint,source_readers:AtomicU32,backing_owner:Option<u64>,newest_kick:Option<u64>,newest_work:Option<Arc<WorkStateLease>>,
 }
 fn idle(live:&Arc<AtomicUsize>)->Queue{Queue{owner:Some(1),channel_index:0,binding_noted:false,installed:true,growing:false,channel_error:false,growth:None,
- free_list_generation:0,configuration:None,retained_owner:None,pool_phase:PoolPhase::Populated,release_sent_ns:None,pool:Pool{pages:Some(Pages(10,21)),fail:false},
- binding:Some(Binding{context:Context::new(live),pool_alias:Some(1),descriptors:Some(2)}),previous:None,graph:Graph,
+ free_list_generation:0,configuration:None,retained_owner:None,pool_phase:PoolPhase::Populated,release_sent_ns:None,pool:Pool{pages:Some(Pages(10,21,1)),fail:false},
+ binding:Some(Binding{context:Context::new(live),}),previous:None,graph:Graph,
  active:Fifo{len:0},replays:Fifo{len:0},quarantined:false,released:false,retirement_ready:true,
  retired_by_teardown:false,released_at:0,exit:None,needs_fresh_backing:false,source_hint:ReaderHint,source_readers:AtomicU32::new(0),backing_owner:Some(1),newest_kick:None,newest_work:None}}
 impl Queue {
@@ -60,13 +60,15 @@ impl Queue {
     replace = item((ROOT / 'freelist.rs').read_text(), 'pub(crate) fn replace_pages(')
     observe = item((ROOT / 'runtime.rs').read_text(), 'pub(super) fn observe_pool_releases(').replace('pub(super) ', '').replace('super::initdata::', 'initdata::').replace('super::channel::', 'g17::channel::')
     return text + r'''
-const EAGAIN:i32=-11;const EFAULT:i32=-14;
+const EAGAIN:i32=-11;const EFAULT:i32=-14;const EPERM:i32=-1;
 static CONSUMER:AtomicU32=AtomicU32::new(0);
 static PRODUCER:AtomicU32=AtomicU32::new(3);
-// A page list's address and its block count.
-struct Pages(u64,usize);
+// A page list's address, block count and owning VM. The alias travels with the pages.
+struct Pages(u64,usize,u64);
+type ComputePages=Pages;
 struct PoolDescriptor;
 impl Pages {
+ fn belongs_to(&self,vm:u64)->bool{self.2==vm}
  fn page_list_va(&self)->u64{self.0}
  fn fits_capacity(&self,required:ComputeCapacity)->bool{let ComputeCapacity::Blocks(blocks)=required;self.1>=blocks}
  fn descriptor(&self,_:u16)->Result<PoolDescriptor>{Ok(PoolDescriptor)}
@@ -75,7 +77,7 @@ mod mmu {pub type KernelMapping=u64;}
 mod g17 {
  pub fn now_ns()->u64{crate::now_ns()}
  pub mod channel {pub fn observe_control(_:u32,_:u32){}}
- pub mod freelist {pub(crate) use crate::Pages; pub fn control_consumed(c:u32,_:u32,t:u32)->crate::Result<bool>{Ok(c==t)}}
+ pub mod freelist {pub(crate) use crate::ComputePages; pub fn control_consumed(c:u32,_:u32,t:u32)->crate::Result<bool>{Ok(c==t)}}
  pub mod initdata {
   pub struct InitData {pub fail:bool}
   impl InitData {
@@ -98,11 +100,11 @@ impl Pool {
 enum ControlRecord {FreeListRelease(u64)}
 struct Rings;
 impl Rings {fn publish_control(_:&initdata::InitData,_:&ControlRecord)->Result<u32>{Ok(3)}}
-struct Vacated {_alias:Option<u64>,pages:Option<Pages>,_descriptors:Option<u64>,ring:Option<u64>,park:Option<ParkedRing>,_kit:Option<()>,owner:Option<u64>,returns:Option<()>}
+struct Vacated {pages:Option<Pages>,ring:Option<u64>,park:Option<ParkedRing>,_kit:Option<()>,owner:Option<u64>,returns:Option<()>}
 // The owners' spare backing: what a queue gives back stays its owner's while it has commands.
 fn keep_backing(_:&(),_:&mut Vacated){}
 impl Vacated {
- fn parked(ring:ParkedRing)->Self{Self{_alias:None,pages:None,_descriptors:None,ring:None,park:Some(ring),_kit:None,owner:None,returns:None}}
+ fn parked(ring:ParkedRing)->Self{Self{pages:None,ring:None,park:Some(ring),_kit:None,owner:None,returns:None}}
  fn take_park(&mut self)->Option<ParkedRing>{self.park.take()}
 }
 thread_local!{static STAMP:std::cell::Cell<u32>=std::cell::Cell::new(0);}
@@ -112,6 +114,7 @@ mod retirement {
 }
 struct WorkStateLease; impl WorkStateLease {fn stamps_due(&self)->Result<bool>{Ok(true)}}
 type DescriptorRing=u64;
+trait Park{fn park(self)->Self;} impl Park for u64{fn park(self)->Self{self}}
 struct ParkedRing {_ring:u64,_owner:Option<FirmwarePages>,qid:u8,newest_kick:u64,work:Option<Arc<WorkStateLease>>}
 ''' + item(source,'fn stamp_owed(') + '\n' + item(source,'fn ring_owed(') + '\nimpl ParkedRing {\n' + item(source,'pub(crate) fn qid(&self) -> u8 {\n        self.qid') + '\n' + item(source,'pub(crate) fn releasable(') + '\n}\n' + r'''
 ''' + '#[derive(Clone, Copy)]\n' + item(source, 'pub(crate) struct Growth') + r'''
@@ -181,23 +184,26 @@ fn main(){
  for failure in 0..2 {
   let mut q=idle(&live);q.retirement_ready=true;q.begin_growth(&init,ComputeCapacity::Blocks(40)).unwrap();
   let token=q.growth_token().unwrap();CONSUMER.store(3,Ordering::SeqCst);
-  let mut pages=Some(Pages(20,40));let mut alias=Some(30);
+  let mut pages=Some(Pages(20,40,1));
   q.pool.fail=failure==0;
-  assert!(q.finish_growth(&initdata::InitData{fail:failure==1},&mut pages,&mut alias).is_err());
+  assert!(q.finish_growth(&initdata::InitData{fail:failure==1},&mut pages).is_err());
   assert_eq!(pages.as_ref().unwrap().0,20,"failed rearm preserves tentative pages");
   assert_eq!(q.pool.pages.as_ref().unwrap().0,10,"failed rearm preserves old pages");
-  assert_eq!(alias,Some(30));assert_eq!(q.binding.as_ref().unwrap().pool_alias,Some(1));
+  assert_eq!(pages.as_ref().unwrap().2,1);assert_eq!(q.pool.pages.as_ref().unwrap().2,1);
   q.abort_growth(token).unwrap();assert!(q.observe_vacancy(3,3,false,true).unwrap().is_some());
  }
  let mut q=idle(&live);q.retirement_ready=true;q.begin_growth(&init,ComputeCapacity::Blocks(40)).unwrap();
- let token=q.growth_token().unwrap();let mut pages=Some(Pages(20,39));let mut alias=Some(30);
+ let token=q.growth_token().unwrap();let mut pages=Some(Pages(20,39,1));
  // The fresh backing must hold what the growth began for.
- assert_eq!(q.finish_growth(&init,&mut pages,&mut alias).err(),Some(EAGAIN),"undersized backing must not commit");
- assert!(q.growing);assert_eq!(q.pool.pages.as_ref().unwrap().0,10);assert_eq!(alias,Some(30));
- let mut pages=Some(Pages(20,40));
- let old=q.finish_growth(&init,&mut pages,&mut alias).unwrap();
+ assert_eq!(q.finish_growth(&init,&mut pages).err(),Some(EAGAIN),"undersized backing must not commit");
+ assert!(q.growing);assert_eq!(q.pool.pages.as_ref().unwrap().0,10);assert_eq!(pages.as_ref().unwrap().2,1);
+ let mut foreign=Some(Pages(30,40,2));
+ assert_eq!(q.finish_growth(&init,&mut foreign).err(),Some(EPERM),"a different VM's backing cannot commit");
+ assert_eq!(foreign.unwrap().2,2);assert!(q.growing);assert_eq!(q.pool.pages.as_ref().unwrap().0,10);
+ let mut pages=Some(Pages(20,40,1));
+ let old=q.finish_growth(&init,&mut pages).unwrap();
  assert_eq!(q.release_sent_ns,None,"committed replacement clears the witnessed release deadline");
- assert_eq!(old.pages.unwrap().0,10);assert_eq!(old._alias,Some(1));assert!(pages.is_none());assert!(alias.is_none());
+ let old=old.pages.unwrap();assert_eq!((old.0,old.2),(10,1));assert!(pages.is_none());
  assert_eq!(q.pool.pages.as_ref().unwrap().0,20);assert_eq!(q.abort_growth(token).unwrap(),None,"committed growth cannot be aborted");
  // A ring the firmware may still store through is parked, and the queue is vacant at once.
  STAMP.with(|s|s.set(0x4d00));
@@ -242,6 +248,7 @@ def main():
     cases = [('fixed', source),
              ('missing-abort-transfer', source.replace('self.growing = false;\n        self.growth = None;\n        self.release_owner().map(Some)', 'self.release_owner().map(Some)')),
              ('ignore-growth-target', source.replace('if !pages.as_ref().ok_or(EINVAL)?.fits_capacity(target) {', 'if false {')),
+             ('ignore-growth-vm', source.replace('if !fresh.belongs_to(binding.context.vm()) {', 'if false {')),
              ('ignore-consumption', source.replace('if !crate::g17::freelist::control_consumed(consumer, producer, cursor)? {', 'if false {')),
              ('ignore-collector-pressure', source.replace('if !deferred.vacated_room() { break; }', '')),
              ('park-without-owner', source.replace('let owner = self.binding.as_ref()', 'let owner: Option<FirmwarePages> = None; let _ = self.binding.as_ref()')),

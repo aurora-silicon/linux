@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only OR MIT
-"""Run the G15 PB growth answer and its on-demand backing, actual bodies, against a model.
+"""Exercise G15 PB preparation, growth replies and idle reclaim against host services.
 
-The harness extracts from drivers/gpu/drm/asahi/g15/pools.rs Firmware::answer_growth(),
-answer_request(), map_pb(), refill_backing(), note_idle(), reclaim_check(), free_backing() and
-reclaim_delay_ns(), Pools::soft_max(), map_heap(), free_chunks() and back_chunk(), PbChunk,
-chunk_gva(), CHUNK_BYTES and Pools::new's PB backing statements; from vm.rs VmState::map_one(),
-map_heap(), map_chunk() and unmap_heap_above(); pb_max_blocks() from params.rs, whose
-pb_blocks(), pb_reclaim(), pb_idle_ns() and pb_reclaim_blocks() must return the fixed hw.rs tuning
-values; the PB sizes, tuning and PB leaf word from hw.rs; Prot::from_pte() and
-is_cached_noncoherent() from pgtable.rs; and the g15_pb_max_blocks default from asahi_core.rs.
-It includes pools/growth.rs, fw/buffer.rs and fw/channels.rs whole. The bodies run against a model of the firmware objects, the GEM backing allocation, the shared layer's map_at()
+The harness runs production bodies from drivers/gpu/drm/asahi/g15/pools.rs for render
+preparation, release, growth admission, posting and reclaim. It also extracts the heap mapping
+methods from vm.rs, PB backing statements from Pools::new, and pb_max_blocks() from params.rs.
+The harness checks pb_blocks(), pb_reclaim(), pb_idle_ns() and pb_reclaim_blocks() against
+the tuning values in hw.rs. It imports PB sizes, tuning and the PB leaf word from hw.rs,
+Prot::from_pte() and is_cached_noncoherent() from pgtable.rs, and the g15_pb_max_blocks
+default from asahi_core.rs. It includes pools/growth.rs, fw/buffer.rs and fw/channels.rs whole.
+The bodies run against a model of the firmware objects, locks, work queue, GEM backing, map_at()
 and the DEVCTL wait, which logs every allocation, alias map, unmap, free, block record, barrier,
 producer store, reply and log line in order. Allocation and alias map failures can be injected.
-Source checks: publish_prefix_into() starts with the PB catch-up, and pools.rs asserts the PB leaf
-GPU-only at compile time.
+Source checks cover VM setup, render preparation before scheduling, the one-VM publication
+check and the PB leaf assertion. Host guards reject GEM allocations, mapping, unmapping and
+final GEM releases under the device lock or in a simulated fence path.
 
 What it shows:
 - a poll pass answers only the requests queued when it starts, in order; one the reply's wait
@@ -29,19 +29,16 @@ What it shows:
   exactly is not;
 - invalid requests (type, slot, stale counter, epoch, no live render) get no reply, and requests
   rejected so allocate nothing;
-- the backing: the chunks of the initial posting and one reserve chunk when the GPU starts;
-  chunks of 16 MiB, backed after the replies of a pass (never between them) while fewer than a
-  reserve chunk remain, mapped into the VM of the flights before any record or producer names
-  their blocks, never past the heap; with the reserve dry a request waits at the head of the
-  queue, keeps its counter and is answered once a chunk is backed; a chunk that cannot be mapped
-  into the running VM is dropped again; a pending re-initialization backs nothing while no
-  render is published, and still backs for a render published before it; a failed reply keeps
-  everything;
-- a VM's aliases are the chunks, contiguous from the heap's start; a VM that runs after another
-  grew the backing maps it first (at publication); a partial catch-up keeps the aliases made; a
-  chunk freed and backed again (an idle reclaim) is unmapped and mapped again at publication;
-- the one-VM rule: a catch-up with a flight of another VM is refused (EPROTO) before anything
-  is mapped;
+- startup backs and maps the initial posting and its reserve. Before a render can run,
+  SUBMIT backs all remaining chunks in the device heap and maps them at fixed addresses in the
+  submitting VM. A second VM shares the backing. Failures leave the initial mappings, previous
+  users and ledger intact. Publication and growth replies require no new mappings;
+- failure injection at the ledger boundary checks clipping and request order with a dry
+  reserve, even though a successful render preflight prepares the entire heap;
+- the one-VM rule rejects publication behind a flight of another VM;
+- submitted renders pin the backing before the first flight. Cancelling the last render wakes
+  the idle poller even before scheduler handoff. The trim worker checks the pin count before
+  the VM snapshot and the engine state after the snapshot;
 - the idle reclaim, actual reclaim_check(), free_backing() and note_idle() over a clock: a heavy
   client that exits with nothing rendered after it is re-initialized after 50 ms with the backing
   kept, and the kept backing is freed after the long idle, its posted count kept until the InitBM;
@@ -49,16 +46,16 @@ What it shows:
   driven as the idle poll work arms it (reclaim_delay_ns()), the same exit wakes at 50 ms and at
   the long idle and arms nothing after; an idle reclaim arms nothing once its re-initialization
   is pending;
-- nothing grown since the initialization (an initial posting above half the maximum, or a
-  reclaim floor below it): no re-initialization and nothing armed;
+- a device with only its startup backing has no idle reclaim scheduled. After even a light
+  render, the extra backing can be reclaimed;
 - the actual reclaim keeps the posted count until the next render's InitBM (a model of the
   publication: map_pb() first, then for a render prefix with a re-initialization pending the
   ledger reset of Pools::init()): the same client rendering again after 60 ms re-posts the
   initial blocks and grows again from the kept backing with nothing allocated; after 1.1 s it
   grows again over freshly backed chunks, each mapped before it is posted; a compute-only
   submission between the reclaim and the InitBM maps, backs and posts nothing;
-- a reclaim whose walk of the VMs fails counts nothing freed; the VM's next publication drops
-  its stale aliases and releases the pages;
+- a failed VM snapshot keeps all backing and aliases intact. A new VM reuses the same heap
+  until a successful trim can release the pages;
 - the ledger reset of Pools::init() re-posts from the backing without allocating;
 - the PB leaf decodes as GPU-only, not cached-noncoherent: dropping an alias is a plain unmap;
 - Ledger::new() is Ledger::new() as of dba2a110de00 (the carried upstream constructor), capped at
@@ -70,6 +67,8 @@ refusal or an unanswered request. The model's VMs have no open/closed state: tha
 whose jobs still run keeps its aliases comes from the VM lifetime source (Job and VmJobGuard
 hold the VM), not from these tests. The ledger reset is not a recovery. The shared layer's
 mapping is modelled, not run.
+
+The simulated interleavings are deterministic and do not test kernel thread scheduling.
 
 With --mutations, each mutation below must fail its intended test with the expected message, and
 the control (a driver maximum of the whole 4096-block heap) must pass, held by the ledger's cap.
@@ -96,6 +95,9 @@ PARAMS = f"{G15}/params.rs"
 HW = f"{G15}/hw.rs"
 CORE = "drivers/gpu/drm/asahi/asahi_core.rs"
 ENGINE = f"{G15}/engine.rs"
+QUEUE = f"{G15}/queue.rs"
+JOB = f"{G15}/job.rs"
+RECOVERY = f"{G15}/recovery.rs"
 VM = f"{G15}/vm.rs"
 PGTABLE = "drivers/gpu/drm/asahi/pgtable.rs"
 OLD_REF = "dba2a110de00743eeecd41edf23e54ede4491d5e"
@@ -167,25 +169,37 @@ MUTATIONS = {
     # Grant without the backing: neither wait nor clip.
     'grant-without-backing': [(GROWTH, '        if room != 0 && self.spare() == 0 {\n            return Answer::Wait;\n        }\n', ''),
                               (GROWTH, 'count: GROW_STEP.min(room).min(self.spare()),', 'count: GROW_STEP.min(room),')],
-    # Allocate before the pass's answers.
-    'refill-before-answers': [(POOLS, '        self.refill_backing();\n        Ok(())', '        Ok(())'),
-                              (POOLS, '        let queued = self.events.grow.len();\n',
-                               '        self.refill_backing();\n        let queued = self.events.grow.len();\n')],
-    # Back a chunk without mapping it into the running VM.
-    'refill-maps-no-flight': (POOLS, '                    flight.job.vm.map_chunk(i, gem.clone())?;\n',
-                              '                    let _ = (flight, i, gem.clone());\n'),
+    # Incomplete preparation must not leave a hole, even above the soft limit.
+    'preflight-one-short': (POOLS, 'while keep + growth.len() < MAX_CHUNKS as usize {',
+                            'while keep + growth.len() + 1 < MAX_CHUNKS as usize {'),
+    'preflight-without-aliases': (POOLS, 'Iterator::chain(initial.iter().cloned(), growth.iter().map(PbChunk::gem))',
+                                  'initial.iter().cloned()'),
+    'preflight-charge-client': (POOLS, 'crate::memacct::device_memory(|| PbChunk::new(&drm))?',
+                                'PbChunk::new(&drm)?'),
+    # A reclaiming allocation or mapping while holding the device lock blocks the poller.
+    'preflight-locked-allocation': (POOLS, 'let initial = vm.initial_heap();',
+                                    'let _locked = self.state.lock();\n        let initial = vm.initial_heap();'),
+    'preflight-locked-map': (POOLS, '            vm.map_heap(Iterator::chain(',
+                             '            let _locked = self.state.lock();\n            vm.map_heap(Iterator::chain('),
     # Drop a request that waits for backing.
     'no-wait-requeue': (POOLS, '                    if self.events.grow.insert_within_capacity(0, request).is_err() {\n'
                                '                        self.pools.stats.bad += 1;\n                    }\n', ''),
-    # Keep a chunk that the running VM could not map.
-    'refill-failure-keeps-chunk': (POOLS, '                        self.pools.chunks.truncate(backed);\n', ''),
-    # Back chunks while a re-initialization is pending.
-    'refill-during-reinit': (POOLS, '        if self.recovery.reinit && !render {\n            return;\n        }\n', ''),
-    # Skip the refill on any pending re-initialization, also with a live render (a stall).
-    'refill-skip-with-live-render': (POOLS, 'if self.recovery.reinit && !render {', 'if self.recovery.reinit {'),
-    # Refill for any live flight, also compute-only ones that cannot ask for growth.
-    'refill-for-any-flight': (POOLS, 'if self.recovery.reinit && !render {',
-                              'if self.recovery.reinit && self.engine.flights.is_empty() {'),
+    'rollback-keeps-chunks': (POOLS, '            growth.truncate(old);', ''),
+    'rollback-keeps-aliases': (POOLS, '            vm.unmap_heap_above(keep);', ''),
+    'rollback-drops-shared': (POOLS, '            growth.truncate(old);', '            growth.truncate(0);'),
+    # A render can be blocked on a dependency or cancelled before it has a flight.
+    'missed-pin-wakeup': (POOLS, '            self.shared.poll_now();', ''),
+    'trim-ignores-pin': (POOLS, 'if growth.is_empty() || self.pb_pins.load(Ordering::Acquire) != 0 {',
+                         'if growth.is_empty() {'),
+    'trim-holds-device': (POOLS, '        let states = match vms.open() {',
+                          '        let _locked = self.state.lock();\n        let states = match vms.open() {'),
+    'spin-on-blocked-trim': (POOLS, '.filter(|delay| *delay != 0 || ledger.posted != ledger.initial)', ''),
+    'spin-on-queued-trim': (POOLS, '.filter(|delay| *delay != 0)', ''),
+    'light-scene-reinit': (POOLS, 'if ledger.posted == ledger.initial && level >= 2 && idle {',
+                          'if false {'),
+    'trim-while-frozen': (POOLS, '                || fw.engine.frozen\n', ''),
+    'trim-without-restart': (POOLS, '                || (!fw.recovery.reinit && fw.pools.ledger.posted != fw.pools.ledger.initial)\n', ''),
+    'trim-during-recovery': (POOLS, '                || (fw.recovery.reinit && !fw.pools.reclaim_pending)\n', ''),
     # Keep a VM's alias of a chunk that was freed and backed again.
     'map-without-identity': (VM, '                if core::ptr::eq(&*have.gem, &*gem) {', '                if true {'),
     # Stop the reclaim check on a reclaim's pending re-initialization (the kept backing stays).
@@ -258,19 +272,22 @@ MUTATIONS = {
     # Arm the poll with nothing grown.
     'delay-nothing-grown': (GROWTH, '        let grown = self.posted > self.initial;\n', '        let grown = true;\n'),
     # Reset the posted count at the idle reclaim instead of at the next render's InitBM.
-    'reinit-at-idle-reclaim': (POOLS, '        if level >= 2 && idle {\n            freed = self.free_backing();\n',
-                               '        if level >= 2 && idle {\n            self.pools.ledger.reinit();\n            freed = self.free_backing();\n'),
+    'reinit-at-idle-reclaim': (POOLS, '        if level >= 2 && idle {\n            self.free_backing();\n',
+                               '        if level >= 2 && idle {\n            self.pools.ledger.reinit();\n            self.free_backing();\n'),
     # Reset the posted count at any reclaim instead of at the next render's InitBM.
     'reinit-at-any-reclaim': (POOLS, '        self.pools.reclaim_pending = true;\n',
                               '        self.pools.reclaim_pending = true;\n        self.pools.ledger.reinit();\n'),
-    # Count the chunks freed although the VMs could not be walked.
-    'freed-without-walk': (POOLS, '                );\n                0\n            }\n        };\n',
-                           '                );\n                dropped\n            }\n        };\n'),
+    # Lose the current generation by treating a failed snapshot as an empty registry.
+    'freed-without-walk': (POOLS, '                return;\n            }\n        };\n        let keep = {',
+                           '                KVec::new()\n            }\n        };\n        let keep = {'),
     # Catch up without the one-VM check.
     'no-activation-guard': (POOLS, '.filter(|f| !core::ptr::eq(&*f.job.vm, vm))', '.filter(|_| false)'),
     # Back the whole heap when the GPU starts.
     'initial-backs-whole-heap': (POOLS, 'for _ in 0..Ledger::chunks_for(ledger.initial) {',
                                  'for _ in 0..growth::MAX_CHUNKS {'),
+    # Leave the reserve to be mapped at first publication.
+    'late-initial-reserve': (POOLS, 'self.chunks.iter().take(keep)',
+                            'self.chunks.iter().take(keep.saturating_sub(1))'),
     # Growth chunks of 32 MiB.
     'chunks-above-16mib': (GROWTH, 'pub(crate) const CHUNK_BLOCKS: u32 = 128;', 'pub(crate) const CHUNK_BLOCKS: u32 = 256;'),
     # A firmware-visible cached PB leaf (its drop would ask the firmware to flush).
@@ -280,7 +297,7 @@ MUTATIONS = {
 
 # The test each mutation must fail, and a piece of its failure message.
 INTENDED = {
-    'drain-until-empty': ('queued_snapshot_keeps_order', 'replies in the first pass'),
+    'drain-until-empty': ('queued_snapshot_keeps_order', 'reply exceeded the entry snapshot'),
     'skip-last-queued': ('queued_snapshot_keeps_order', 'replies in the first pass'),
     'return-after-request-error': ('unprocessed_request_does_not_end_the_pass', 'requests taken in the pass'),
     'three-refusals': ('default_growth_to_exhaustion', 'want Some(Log("warn"'),
@@ -293,29 +310,41 @@ INTENDED = {
     'soft-max-unclamped': ('soft_max_bounds', 'soft_max, param 0'),
     'uncapped-ledger': ('constructor_is_the_old_one_capped', 'new(true, '),
     'grant-without-backing': ('dry_reserve_waits_and_keeps_order', 'record of block'),
-    'refill-before-answers': ('allocation_follows_the_replies', 'allocation before a reply'),
-    'refill-maps-no-flight': ('growth_backs_before_posting', 'record of block'),
+    'preflight-one-short': ('growth_backs_before_posting', 'preflight left part of the heap unbacked'),
+    'preflight-without-aliases': ('growth_backs_before_posting', 'preflight missed aliases'),
+    'preflight-charge-client': ('growth_backs_before_posting', 'device heap charged to submitter'),
+    'preflight-locked-allocation': ('growth_backs_before_posting', 'GEM allocation on a fence path'),
+    'preflight-locked-map': ('growth_backs_before_posting', 'GPUVM map on a fence path'),
     'no-wait-requeue': ('dry_reserve_waits_and_keeps_order', 'waiting request lost'),
-    'refill-failure-keeps-chunk': ('refill_map_failure_drops_the_chunk', 'chunk kept after a failed map'),
-    'refill-during-reinit': ('pending_reinit_without_flights_backs_nothing', 'backed during a pending re-initialization'),
-    'refill-skip-with-live-render': ('pending_reinit_with_a_live_render_refills', 'growth request stranded'),
-    'refill-for-any-flight': ('pending_reinit_with_compute_only_backs_nothing', 'backed for a compute-only flight'),
+    'rollback-keeps-chunks': ('failed_preflight_unwinds_only_new_backing', 'failed preflight kept new backing'),
+    'rollback-keeps-aliases': ('failed_preflight_unwinds_only_new_backing', 'VM aliases differ from the chunks'),
+    'rollback-drops-shared': ('failed_second_vm_keeps_the_running_heap', 'existing growth discarded'),
+    'missed-pin-wakeup': ('submitted_renders_pin_before_publication', 'last pin did not wake the poller'),
+    'trim-ignores-pin': ('trim_rechecks_a_new_render_pin', 'worker ignored a new pin'),
+    'trim-holds-device': ('light_render_releases_the_unused_reserve', 'registry snapshot on a fence path'),
+    'spin-on-blocked-trim': ('submitted_renders_pin_before_publication', 'poller spun on a pinned heap'),
+    'spin-on-queued-trim': ('trim_rechecks_a_new_render_pin', 'poller spun on a queued trim'),
+    'light-scene-reinit': ('light_render_releases_the_unused_reserve', 'reinitialized an unchanged posting'),
+    'trim-while-frozen': ('trim_rechecks_state_after_snapshot', 'trimmed after the engine froze'),
+    'trim-without-restart': ('trim_rechecks_restart_state', 'trimmed a grown heap without restart'),
+    'trim-during-recovery': ('trim_rechecks_restart_state', 'trimmed during recovery'),
     'map-without-identity': ('freed_chunks_are_mapped_again', 'alias of another object'),
-    'pending-reinit-stops-free': ('client_boundary_reinit_arms_the_long_idle', 'poll woke in a loop'),
+    'pending-reinit-stops-free': ('client_boundary_reinit_arms_the_long_idle', 'kept backing not freed'),
     'old-reinit-guards': ('client_boundary_reinit_arms_the_long_idle', 'kept backing not freed'),
     'pending-reinit-arms-nothing': ('client_boundary_reinit_arms_the_long_idle', 'kept backing not freed'),
-    'pending-delay-from-drain': ('client_boundary_reinit_arms_the_long_idle', 'poll woke in a loop'),
+    'pending-delay-from-drain': ('client_boundary_reinit_arms_the_long_idle', 'kept backing not freed'),
     'pending-free-at-level-1': ('client_boundary_reinit_at_level_1_keeps_the_backing', 'freed at level 1'),
     'reclaim-pending-not-set': ('client_boundary_reinit_frees_without_a_render', 'kept backing not freed'),
-    'free-on-recovery-reinit': ('recovery_reinit_frees_nothing', 'freed for a recovery'),
+    'free-on-recovery-reinit': ('recovery_reinit_frees_nothing', 'queued trim for a recovery'),
     'reclaim-due-nothing-grown': ('nothing_grown_reinitializes_nothing', 're-initialization with nothing grown (64 blocks, floor 32)'),
     'drain-due-nothing-grown': ('nothing_grown_reinitializes_nothing', 're-initialization with nothing grown (3000 blocks'),
-    'delay-nothing-grown': ('nothing_grown_arms_nothing', 'poll woke in a loop'),
+    'delay-nothing-grown': ('nothing_grown_arms_nothing', 'armed with nothing grown'),
     'reinit-at-idle-reclaim': ('same_client_render_after_1_1s', 'posted count reset before the InitBM (1500)'),
     'reinit-at-any-reclaim': ('same_client_render_after_60ms', 'posted count reset before the InitBM'),
-    'freed-without-walk': ('failed_vm_walk_counts_nothing_freed', 'freed counted with the VM walk failed'),
+    'freed-without-walk': ('failed_vm_walk_preserves_the_generation', 'lost backing after a failed VM walk'),
     'no-activation-guard': ('catch_up_refuses_flights_of_another_vm', 'catch-up with a flight of another VM'),
     'initial-backs-whole-heap': ('startup_backs_the_initial_blocks', 'startup allocation'),
+    'late-initial-reserve': ('startup_backs_the_initial_blocks', 'initial reserve missing before publication'),
     'chunks-above-16mib': ('growth_backs_before_posting', 'a growth chunk above 16 MiB'),
     'pb-leaf-fw-visible': ('pb_leaf_is_gpu_only', 'PB leaf not GPU-only'),
 }
@@ -368,10 +397,50 @@ pub const ENOMEM: Error = Error(-12);
 pub const ENOSPC: Error = Error(-28);
 pub const EBUSY: Error = Error(-16);
 pub const EPROTO: Error = Error(-71);
+pub const EOVERFLOW: Error = Error(-75);
+pub mod workqueue {
+    pub struct Queue;
+    pub fn system_unbound() -> Queue { Queue }
+    impl Queue {
+        pub fn enqueue<T: std::ops::Deref<Target=crate::g15::firmware::Shared>, const ID: u64>(
+            &self, work: T
+        ) -> bool {
+            !work.trim_queued.replace(true)
+        }
+    }
+}
 pub mod prelude {
     pub use crate::{static_assert, Error, Result, EBUSY, EINVAL, EIO, ENODEV, ENOMEM, ENOSPC, KVec, GFP_KERNEL};
 }
 pub type ARef<T> = std::sync::Arc<T>;
+
+/// Kernel operations that can block fence progress are forbidden in these scopes.
+pub struct NoReclaim;
+impl NoReclaim {
+    pub fn enter() -> Self {
+        FORBIDDEN.with(|n| n.set(n.get() + 1));
+        Self
+    }
+}
+impl Drop for NoReclaim {
+    fn drop(&mut self) {
+        FORBIDDEN.with(|n| n.set(n.get() - 1));
+    }
+}
+pub fn may_block(op: &str) {
+    if !std::thread::panicking() {
+        assert_eq!(FORBIDDEN.with(|n| n.get()), 0, "{op} on a fence path or under the device lock");
+    }
+}
+pub mod memacct {
+    pub fn device_memory<T>(f: impl FnOnce() -> T) -> T {
+        let old = crate::DEVICE_MEMORY.with(|v| v.replace(true));
+        let result = f();
+        crate::DEVICE_MEMORY.with(|v| v.set(old));
+        result
+    }
+}
+
 #[derive(Copy, Clone)]
 pub struct Flags;
 pub const GFP_KERNEL: Flags = Flags;
@@ -379,6 +448,7 @@ pub const GFP_KERNEL: Flags = Flags;
 pub struct KVec<T>(pub Vec<T>);
 impl<T> KVec<T> {
     pub fn with_capacity(n: usize, _: Flags) -> Result<Self> {
+        may_block("vector allocation");
         Ok(KVec(Vec::with_capacity(n)))
     }
     pub fn push(&mut self, value: T, _: Flags) -> Result {
@@ -404,16 +474,24 @@ impl<T> KVec<T> {
     pub fn last(&self) -> Option<&T> {
         self.0.last()
     }
-    pub fn truncate(&mut self, n: usize) {
-        self.0.truncate(n)
+    pub fn new() -> Self {
+        Self(Vec::new())
     }
     pub fn reserve(&mut self, n: usize, _: Flags) -> Result {
+        may_block("vector reserve");
         self.0.reserve(n);
         Ok(())
+    }
+    pub fn truncate(&mut self, n: usize) {
+        self.0.truncate(n)
     }
     pub fn iter(&self) -> std::slice::Iter<'_, T> {
         self.0.iter()
     }
+}
+impl<T> std::ops::Deref for KVec<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] { &self.0 }
 }
 /// A kernel mutex, single-threaded here.
 pub struct Mutex<T>(pub RefCell<T>);
@@ -448,6 +526,10 @@ pub enum Ev {
     Unmap(u32, u64),
 }
 thread_local! {
+    pub static FORBIDDEN: Cell<usize> = Cell::new(0);
+    pub static DEVICE_MEMORY: Cell<bool> = Cell::new(false);
+    pub static DEVICE_ALLOCS: Cell<usize> = Cell::new(0);
+    pub static ALLOC_OK_BEFORE_FAIL: Cell<u32> = Cell::new(0);
     pub static LOG: RefCell<Vec<Ev>> = RefCell::new(Vec::new());
     pub static PARAM: Cell<u32> = Cell::new(PARAM_DEFAULT);
     pub static PARAM_BLOCKS: Cell<u32> = Cell::new(PB_BLOCKS_DEFAULT);
@@ -522,6 +604,7 @@ pub mod gem {
     }
     impl Drop for Object {
         fn drop(&mut self) {
+            crate::may_block("GEM release");
             crate::ev(crate::Ev::Free(self.id));
         }
     }
@@ -548,6 +631,7 @@ pub mod mmu {
     }
     impl Drop for KernelMapping {
         fn drop(&mut self) {
+            crate::may_block("GPUVM unmap");
             crate::ev(crate::Ev::Unmap(self.slot, self.gva));
         }
     }
@@ -566,6 +650,7 @@ pub mod mmu {
             prot: Prot,
             guard: bool,
         ) -> Result<KernelMapping> {
+            crate::may_block("GPUVM map");
             assert!(!guard);
             // The shared layer maps whatever size it is given: the whole object, exactly.
             assert_eq!(size, gem.size, "alias size differs from its object");
@@ -610,20 +695,27 @@ MODEL = r'''
         pub struct HeapMappings {
             pub list: Mutex<KVec<HeapMapping>>,
         }
+        /// Immutable inventory shared by VMs. Kept separate from the live VM list
+        /// to avoid retaining the model through its own registry.
+        pub struct Inventory {
+            pub initial_heap: KVec<ARef<gem::Object>>,
+        }
         pub struct VmState {
+            pub registry: Arc<Inventory>,
             pub id: u64,
             pub slot: u32,
             pub vm: mmu::Vm,
             pub heap: Arc<HeapMappings>,
         }
         impl VmState {
-            pub fn new(slot: u32) -> Arc<Self> {
+            pub fn new(slot: u32, registry: Arc<Inventory>) -> Arc<Self> {
                 Arc::new(VmState {
+                    registry,
                     // Keep VM identity distinct from the modeled hardware slot.
                     id: 0x10000 + u64::from(slot),
                     slot,
                     vm: mmu::Vm::new(slot),
-                    heap: Arc::new(HeapMappings { list: Mutex::new(KVec(Vec::new())) }),
+                    heap: Arc::new(HeapMappings { list: Mutex::new(HEAP_LIST.unwrap()) }),
                 })
             }
         }
@@ -636,9 +728,11 @@ MODEL = r'''
             }
         }
         pub struct Flight {
+            pub pin: Option<RenderPin>,
             pub job: Job,
         }
         pub struct Engine {
+            pub shared: Option<Arc<Shared>>,
             pub flights: Vec<Flight>,
             /// Jobs accepted and not fully published.
             pub pending: Vec<u32>,
@@ -656,14 +750,20 @@ MODEL = r'''
         }
         /// vm.rs's Registry: the VMs whose client handle may still be open.
         pub struct Registry {
-            pub vms: Vec<Arc<VmState>>,
+            pub initial: Arc<Inventory>,
+            pub vms: Mutex<Vec<Arc<VmState>>>,
+            pub freeze_on_snapshot: Cell<Option<Arc<Shared>>>,
         }
         impl Registry {
             pub fn open(&self) -> Result<KVec<Arc<VmState>>> {
+                crate::may_block("registry snapshot");
                 if crate::fail(&crate::FAIL_OPEN) {
                     return Err(ENOMEM);
                 }
-                Ok(KVec(self.vms.clone()))
+                if let Some(shared) = self.freeze_on_snapshot.take() {
+                    shared.state.lock().as_deref_mut().unwrap().engine.frozen = true;
+                }
+                Ok(KVec(self.vms.lock().clone()))
             }
         }
         pub struct Receipts {
@@ -723,15 +823,48 @@ MODEL = r'''
             pub reclaim_pending: bool,
         }
         impl Pools {
-            pub fn chunk_count(&self) -> usize {
-                self.chunks.len()
-            }
             pub fn chunk_capacity(&self) -> usize {
                 self.chunks.capacity()
             }
-            /// The backing objects' ids, in heap order.
-            pub fn chunk_ids(&self) -> Vec<u32> {
-                self.chunks.iter().map(|c| c.backing.gem.id).collect()
+        }
+
+        /// A device lock also excludes memory operations which could wait for
+        /// another job to finish. The host controls when the queued trim runs.
+        struct DeviceState(RefCell<Option<Box<Firmware>>>);
+        struct Guard<'a>(std::cell::RefMut<'a, Option<Box<Firmware>>>, crate::NoReclaim);
+        impl std::ops::Deref for Guard<'_> {
+            type Target = Option<Box<Firmware>>;
+            fn deref(&self) -> &Self::Target { &self.0 }
+        }
+        impl std::ops::DerefMut for Guard<'_> {
+            fn deref_mut(&mut self) -> &mut Self::Target { &mut self.0 }
+        }
+        impl DeviceState {
+            fn lock(&self) -> Guard<'_> {
+                Guard(self.0.borrow_mut(), crate::NoReclaim::enter())
+            }
+        }
+        pub struct Shared {
+            dev: (),
+            state: DeviceState,
+            pb_growth: Mutex<KVec<PbChunk>>,
+            pub pb_pins: AtomicUsize,
+            pub trim_queued: Cell<bool>,
+            pub polls: Cell<usize>,
+        }
+        impl Shared {
+            fn new() -> Arc<Self> {
+                Arc::new(Self {
+                    dev: (),
+                    state: DeviceState(RefCell::new(None)),
+                    pb_growth: Mutex::new(KVec::new()),
+                    pb_pins: AtomicUsize::new(0),
+                    trim_queued: Cell::new(false),
+                    polls: Cell::new(0),
+                })
+            }
+            fn poll_now(&self) {
+                self.polls.set(self.polls.get() + 1);
             }
         }
         pub struct Queue(pub std::collections::VecDeque<[u32; 14]>);
@@ -762,7 +895,8 @@ MODEL = r'''
             pub next_counter: u32,
             pub ask_after_reply: bool,
             pub reply_fails: bool,
-            pub replies_this_pass: u32,
+            pub queued_this_pass: usize,
+            pub replies_this_pass: usize,
         }
         impl FwModel {
             pub fn request(&mut self) -> [u32; 14] {
@@ -784,27 +918,72 @@ MODEL = r'''
             pub init: Init,
             pub engine: Engine,
             pub recovery: Recovery,
-            pub vms: Registry,
+            pub vms: Arc<Registry>,
             pub renders: Vec<u32>,
             pub fw: FwModel,
         }
         pub const HEAP: u64 = super::hw::client::PB_HEAP;
         impl Firmware {
-            /// The VM with context 5 runs: one flight, its PB backing mapped (map_pb, as at the
-            /// start of its prefix's publication).
+            /// Prepare a render as in SUBMIT, then publish it.
             pub fn new() -> Self {
-                let vm = VmState::new(5);
                 let mut f = Self::without_flights();
-                f.engine.flights.push(Flight { job: Job { vm: vm.clone() } });
-                f.vms.vms.push(vm.clone());
-                f.map_pb(&vm).unwrap();
+                let vm = f.new_vm(5);
+                let pin = f.prepare(&vm).unwrap();
+                f.activate(&vm).unwrap();
+                f.engine.flights.push(Flight { job: Job { vm }, pin: Some(pin) });
                 crate::take();
                 f
+            }
+            pub fn new_vm(&self, slot: u32) -> Arc<VmState> {
+                let vm = VmState::new(slot, self.vms.initial.clone());
+                vm.map_heap(vm.initial_heap().iter().cloned()).unwrap();
+                self.vms.vms.lock().push(vm.clone());
+                vm
+            }
+            pub fn shared(&self) -> &Arc<Shared> {
+                self.engine.shared.as_ref().unwrap()
+            }
+            pub fn chunk_ids(&self) -> Vec<u32> {
+                let growth = self.shared().pb_growth.lock();
+                self.pools.chunks.iter().chain(growth.iter()).map(|c| c.backing.gem.id).collect()
+            }
+            /// Device callbacks borrow the very same firmware the host drives.
+            /// The temporary empty state allocates no backing or aliases.
+            fn with_shared<T>(&mut self, run: impl FnOnce(&Arc<Shared>) -> T) -> T {
+                let shared = self.shared().clone();
+                let empty = Self::from_chunks(self.pools.drm.clone(), self.pools.ledger, KVec::new());
+                let owned = Box::new(std::mem::replace(self, empty));
+                *shared.state.lock() = Some(owned);
+                let result = run(&shared);
+                let owned = shared.state.lock().take().unwrap();
+                *self = *owned;
+                result
+            }
+            pub fn prepare(&mut self, vm: &VmState) -> Result<RenderPin> {
+                self.with_shared(|s| s.prepare_render(vm))
+            }
+            pub fn activate(&mut self, vm: &VmState) -> Result {
+                let _fence = crate::NoReclaim::enter();
+                self.map_pb(vm)
+            }
+            pub fn check_idle(&mut self) {
+                let _fence = crate::NoReclaim::enter();
+                self.note_idle();
+                self.reclaim_check();
+            }
+            pub fn run_trim(&mut self) {
+                if self.shared().trim_queued.replace(false) {
+                    self.with_shared(|s| s.trim_backing());
+                }
             }
             /// Pools::new's PB backing: the initial chunks and the reserve, room for the heap.
             pub fn without_flights() -> Self {
                 let drm = ARef::new(AsahiDevice);
                 let (ledger, chunks) = pools_new_backing(&drm).unwrap();
+                Self::from_chunks(drm, ledger, chunks)
+            }
+            fn from_chunks(drm: ARef<AsahiDevice>, ledger: Ledger, chunks: KVec<PbChunk>) -> Self {
+                let initial_heap = KVec(chunks.iter().map(PbChunk::gem).collect());
                 Firmware {
                     events: Events { grow: Queue(Default::default()) },
                     pools: Pools {
@@ -825,9 +1004,13 @@ MODEL = r'''
                         },
                     },
                     init: Init { control: Some(std::sync::Arc::new(Ctl { epoch: 0x1_0000_0003 })) },
-                    engine: Engine { flights: Vec::new(), pending: Vec::new(), frozen: false },
+                    engine: Engine { shared: Some(Shared::new()), flights: Vec::new(), pending: Vec::new(), frozen: false },
                     recovery: Recovery { reinit: false, armed: None, failed: None },
-                    vms: Registry { vms: Vec::new() },
+                    vms: Arc::new(Registry {
+                        initial: Arc::new(Inventory { initial_heap }),
+                        vms: Mutex::new(Vec::new()),
+                        freeze_on_snapshot: Cell::new(None),
+                    }),
                     renders: vec![1],
                     fw: FwModel {
                         ctx: 5,
@@ -835,6 +1018,7 @@ MODEL = r'''
                         next_counter: 0,
                         ask_after_reply: false,
                         reply_fails: false,
+                        queued_this_pass: 0,
                         replies_this_pass: 0,
                     },
                 }
@@ -849,6 +1033,7 @@ MODEL = r'''
                 assert!(wait);
                 crate::ev(crate::Ev::Reply(reply.words));
                 self.fw.replies_this_pass += 1;
+                assert!(self.fw.replies_this_pass <= self.fw.queued_this_pass, "reply exceeded the entry snapshot");
                 assert!(self.fw.replies_this_pass <= 64, "unbounded answering in one poll pass");
                 // The reply's wait drains the rings: the firmware's next request may queue now.
                 if self.fw.ask_after_reply {
@@ -867,7 +1052,9 @@ MODEL = r'''
             }
             /// One poll pass.
             pub fn pass(&mut self) {
+                self.fw.queued_this_pass = self.events.grow.len();
                 self.fw.replies_this_pass = 0;
+                let _fence = crate::NoReclaim::enter();
                 assert_eq!(self.answer_growth(), Ok(()));
             }
             /// What Pools::init() does to the ledger.
@@ -888,6 +1075,7 @@ mod pb_growth_tests {
     use crate::g15::pools::{chunk_gva, CHUNK_BYTES};
     use crate::g15::pgtable::Prot;
     use crate::{EPROTO, FAIL_ALLOC, FAIL_MAP};
+    use std::sync::atomic::Ordering;
     use std::sync::Arc;
     use crate::g15::fw::buffer::{self, grow_reply, BLOCK_LIST_RECORDS, GROW_STEP};
     use crate::g15::fw::channels::devctl;
@@ -968,7 +1156,6 @@ mod pb_growth_tests {
 
     fn levels_only(evs: Vec<Ev>) -> Vec<Ev> {
         evs.into_iter()
-            .filter(|e| !is_backing(e) && !matches!(e, Ev::Log(_, m) if m.starts_with("PB heap:")))
             .map(|e| match e {
                 Ev::Log(l, _) => Ev::Log(l, String::new()),
                 e => e,
@@ -1093,7 +1280,6 @@ mod pb_growth_tests {
         f.queue();
         f.queue();
         take();
-        let mapped = f.pools.ledger.backed as u64;
         f.pass();
         let log = take();
         let replies: Vec<u32> = log
@@ -1185,7 +1371,7 @@ mod pb_growth_tests {
         assert_eq!(log.len(), 4);
         assert_eq!(f.pools.stats.bad, 4);
         let mut fresh = Ledger::new(tuning::PB_GROW, params::pb_blocks(), tuning::PB_MAX_BLOCKS);
-        fresh.backed = Ledger::chunks_for(fresh.initial) * CHUNK_BLOCKS;
+        fresh.backed = MAX_BLOCKS;
         assert_eq!(f.pools.ledger, fresh);
         // No render published: not live.
         f.renders[0] = 0;
@@ -1212,7 +1398,7 @@ mod pb_growth_tests {
     fn assert_cursor(f: &Firmware, vm: &VmState, chunks: usize) {
         let heap = vm.heap.list.lock();
         assert_eq!(heap.len(), chunks, "VM aliases differ from the chunks");
-        let ids = f.pools.chunk_ids();
+        let ids = f.chunk_ids();
         for (i, m) in heap.iter().enumerate() {
             assert_eq!(m._mapping.gva, chunk_gva(i), "aliases not contiguous from the heap's start");
             assert_eq!(m._mapping.size, CHUNK_BYTES);
@@ -1273,16 +1459,37 @@ mod pb_growth_tests {
         assert_eq!((f.pools.ledger.backed, f.pools.chunk_count()), (chunks as u32 * CHUNK_BLOCKS, chunks));
         assert_eq!(f.pools.chunk_capacity(), MAX_CHUNKS as usize);
         assert!(max <= MAX_CHUNKS * CHUNK_BLOCKS);
-        // The first prefix of a VM maps the backing, nothing else.
-        let vm = VmState::new(7);
-        f.engine.flights.push(Flight { job: Job { vm: vm.clone() } });
-        f.map_pb(&vm).unwrap();
+        // After VM creation, even the first publication needs no GPUVM operation.
+        let vm = VmState::new(7, f.vms.initial.clone());
+        assert_eq!(vm.heap.list.lock().capacity(), MAX_CHUNKS as usize);
+        let initial = f.pools.initial_chunks().unwrap();
+        vm.map_heap(initial.iter().cloned()).unwrap();
+        FAIL_MAP.with(|c| c.set(1));
+        assert_eq!(vm.heap.list.lock().len(), chunks, "initial reserve missing before publication");
+        f.activate(&vm).expect("first publication entered map_at");
+        assert_eq!(FAIL_MAP.with(|c| c.replace(0)), 1);
         let want: Vec<Ev> = (0..chunks).map(|i| Ev::Map(7, chunk_gva(i), CHUNK_BYTES, i as u32 + 1)).collect();
         assert_eq!(take(), want);
         assert_cursor(&f, &vm, chunks);
         // Mapping again maps nothing.
-        f.map_pb(&vm).unwrap();
+        f.activate(&vm).unwrap();
         assert!(take().is_empty());
+    }
+
+    #[test]
+    fn failed_initial_mapping_releases_only_its_aliases() {
+        let f = Firmware::without_flights();
+        let initial = f.pools.initial_chunks().unwrap();
+        take();
+        let vm = VmState::new(7, f.vms.initial.clone());
+        crate::MAP_OK_BEFORE_FAIL.with(|c| c.set(1));
+        FAIL_MAP.with(|c| c.set(1));
+        assert_eq!(vm.map_heap(initial.iter().cloned()), Err(ENOMEM));
+        drop(vm);
+        assert_eq!(take(), [Ev::Map(7, chunk_gva(0), CHUNK_BYTES, 1), Ev::Unmap(7, chunk_gva(0))]);
+        let retry = VmState::new(8, f.vms.initial.clone());
+        retry.map_heap(initial.iter().cloned()).unwrap();
+        assert_cursor(&f, &retry, f.pools.chunk_count());
     }
 
     #[test]
@@ -1294,61 +1501,99 @@ mod pb_growth_tests {
     #[test]
     fn growth_backs_before_posting() {
         defaults();
-        let mut f = Firmware::new();
-        let start = f.pools.ledger.backed as u64;
+        let mut f = Firmware::without_flights();
+        let vm = f.new_vm(5);
         let first_chunks = f.pools.chunk_count();
+        let start = f.pools.ledger.backed as u64;
+        take();
+        let pin = f.prepare(&vm).unwrap();
+        assert_eq!(f.pools.ledger.posted, 64, "preflight advanced the producer");
+        assert_eq!(f.pools.ledger.backed, MAX_BLOCKS, "preflight left part of the heap unbacked");
+        let mut log = take();
+        let allocs: Vec<usize> = log.iter()
+            .filter_map(|e| if let Ev::Alloc(_, b) = e { Some(*b) } else { None })
+            .collect();
+        assert!(allocs.iter().all(|b| *b <= 16 << 20), "a growth chunk above 16 MiB");
+        assert_eq!(CHUNK_BLOCKS as u64 * BLOCK_BYTES, 16 << 20);
+        assert_eq!(allocs.len() + first_chunks, MAX_CHUNKS as usize, "incomplete render backing");
+        assert_eq!(crate::DEVICE_ALLOCS.with(|n| n.get()), allocs.len(), "device heap charged to submitter");
+        assert_eq!(count(&log, |e| matches!(e, Ev::Map(5, ..))), allocs.len(), "preflight missed aliases");
+        assert_eq!(f.pools.stats.refills, allocs.len() as u64);
+        assert_cursor(&f, &vm, MAX_CHUNKS as usize);
+
+        // Deny every mapping and allocation from publication through exhaustion.
+        FAIL_ALLOC.with(|n| n.set(1));
+        FAIL_MAP.with(|n| n.set(1));
+        f.activate(&vm).unwrap();
+        f.engine.flights.push(Flight { job: Job { vm }, pin: Some(pin) });
         f.fw.ask_after_reply = true;
         f.queue();
-        take();
         let mut passes = 0;
         while !f.events.grow.is_empty() {
             f.pass();
             passes += 1;
             assert!(passes <= 1000, "growth did not end");
         }
-        let log = take();
+        let answers = take();
+        assert_eq!(count(&answers, is_backing), 0, "growth touched the mappings");
+        assert_eq!(FAIL_ALLOC.with(|n| n.replace(0)), 1);
+        assert_eq!(FAIL_MAP.with(|n| n.replace(0)), 1);
+        log.extend(answers);
         assert_posted_backed(&log, 5, start);
-        // 16 MiB chunks, backed as the reserve needs them: up to the whole heap, no further.
-        let allocs: Vec<usize> = log
-            .iter()
-            .filter_map(|e| if let Ev::Alloc(_, b) = e { Some(*b) } else { None })
-            .collect();
-        assert!(allocs.iter().all(|b| *b <= 16 << 20), "a growth chunk above 16 MiB");
-        assert_eq!(CHUNK_BLOCKS as u64 * BLOCK_BYTES, 16 << 20);
-        assert_eq!(allocs.len() + first_chunks, MAX_CHUNKS as usize);
-        assert_eq!(f.pools.ledger.backed, MAX_BLOCKS);
+        assert_eq!(f.pools.ledger.posted, CAP);
         assert_eq!(f.pools.stats.waits, 0);
-        assert_eq!(f.pools.stats.refills, allocs.len() as u64);
         assert_eq!(count(&log, |e| matches!(e, Ev::Free(_) | Ev::Unmap(..))), 0);
         assert_cursor(&f, &f.engine.flights[0].job.vm, f.pools.chunk_count());
     }
 
     #[test]
-    fn allocation_follows_the_replies() {
-        let mut f = Firmware::new();
-        // Below the reserve line: the pass's answers come first, then the chunk.
-        f.pools.ledger.posted = f.pools.ledger.backed - growth_reserve() + 1;
-        f.queue();
-        f.queue();
-        take();
-        f.pass();
-        let log = take();
-        let last_reply = log.iter().rposition(|e| matches!(e, Ev::Reply(_))).expect("replies");
-        let first_alloc = log.iter().position(|e| matches!(e, Ev::Alloc(..))).expect("a refill");
-        assert!(first_alloc > last_reply, "allocation before a reply: {log:?}");
-        assert_eq!(count(&log, |e| matches!(e, Ev::Reply(_))), 2);
-        assert_eq!(f.pools.stats.refills, 1);
+    fn failed_preflight_unwinds_only_new_backing() {
+        for map_failure in [false, true] {
+            let mut f = Firmware::without_flights();
+            let vm = f.new_vm(5);
+            let initial_ids = f.chunk_ids();
+            let ledger = f.pools.ledger;
+            take();
+            if map_failure {
+                crate::MAP_OK_BEFORE_FAIL.with(|c| c.set(3));
+                FAIL_MAP.with(|c| c.set(1));
+            } else {
+                crate::ALLOC_OK_BEFORE_FAIL.with(|c| c.set(3));
+                FAIL_ALLOC.with(|c| c.set(1));
+            }
+            assert!(matches!(f.prepare(&vm), Err(ENOMEM)), "partial preparation was accepted");
+            let log = take();
+            assert_eq!(f.pools.ledger, ledger, "failed preflight advanced the ledger");
+            assert_eq!(f.chunk_ids(), initial_ids, "failed preflight kept new backing");
+            assert_eq!(f.shared().pb_pins.load(Ordering::Acquire), 0, "failed render left a pin");
+            assert_cursor(&f, &vm, initial_ids.len());
+            let maps = count(&log, |e| matches!(e, Ev::Map(5, ..)));
+            assert_eq!(maps, if map_failure { 3 } else { 0 });
+            assert_eq!(count(&log, |e| matches!(e, Ev::Unmap(5, ..))), maps, "failed aliases retained");
+            let mut allocated = Vec::new();
+            let mut freed = Vec::new();
+            for e in log {
+                match e {
+                    Ev::Alloc(id, _) => allocated.push(id),
+                    Ev::Free(id) => freed.push(id),
+                    _ => {}
+                }
+            }
+            assert_eq!(allocated.len(), if map_failure { MAX_CHUNKS as usize - initial_ids.len() } else { 3 });
+            freed.sort_unstable();
+            assert_eq!(freed, allocated, "partial preparation leaked a chunk");
+            let _retry = f.prepare(&vm).unwrap();
+            assert_cursor(&f, &vm, MAX_CHUNKS as usize);
+        }
     }
 
-    fn growth_reserve() -> u32 {
-        crate::g15::pools::growth::RESERVE_BLOCKS
-    }
-
+    /// Force a shorter ledger than the successfully staged backing, to exercise
+    /// clipping and waiting defensively without assuming more pages will arrive.
     #[test]
     fn dry_reserve_waits_and_keeps_order() {
         let mut f = Firmware::new();
+        f.pools.ledger.unback_to(f.pools.ledger.keep_chunks());
         let start = f.pools.ledger.backed as u64;
-        FAIL_ALLOC.with(|c| c.set(1000));
         let mut log = Vec::new();
         let mut waited = None;
         for _ in 0..40 {
@@ -1369,14 +1614,13 @@ mod pb_growth_tests {
         assert_eq!(queued, vec![waited], "waiting request lost");
         assert_eq!(f.pools.ledger.next_request, waited);
         assert!(f.pools.stats.waits >= 1);
-        // The allocator recovers: this pass still waits, then backs a chunk; the next answers.
-        FAIL_ALLOC.with(|c| c.set(0));
+        // Unchanged capacity cannot consume the request or attempt a refill.
         f.pass();
         let log = take();
         assert!(!log.iter().any(|e| matches!(e, Ev::Reply(_))));
-        assert_eq!(count(&log, |e| matches!(e, Ev::Alloc(..))), 1);
-        assert_eq!(count(&log, |e| matches!(e, Ev::Map(5, ..))), 1);
-        let mapped = f.pools.ledger.backed as u64;
+        assert_eq!(count(&log, is_backing), 0);
+        // Restore the ledger to the already prepared backing.
+        f.pools.ledger.backed = MAX_BLOCKS;
         f.pass();
         let log = take();
         let replies: Vec<u32> = log
@@ -1385,55 +1629,30 @@ mod pb_growth_tests {
             .collect();
         assert_eq!(replies, vec![waited]);
         assert!(f.events.grow.is_empty());
-        assert_posted_backed(&log, 5, mapped);
+        assert_posted_backed(&log, 5, MAX_BLOCKS as u64);
     }
 
-    #[test]
-    fn refill_map_failure_drops_the_chunk() {
-        let mut f = Firmware::new();
-        let chunks = f.pools.chunk_count();
-        let backed = f.pools.ledger.backed;
-        f.pools.ledger.posted = backed - growth_reserve() + 1;
-        FAIL_MAP.with(|c| c.set(1));
-        take();
-        f.pass();
-        let log = take();
-        assert_eq!(f.pools.chunk_count(), chunks, "chunk kept after a failed map");
-        let backing: Vec<&Ev> = log.iter().filter(|e| is_backing(e)).collect();
-        assert!(matches!(backing[..], [Ev::Alloc(id, _), Ev::Free(free)] if id == free), "{backing:?}");
-        assert_eq!(f.pools.ledger.backed, backed);
-        assert!(log.iter().any(|e| matches!(e, Ev::Log("warn", m) if m.contains("backing chunk"))));
-        assert_cursor(&f, &f.engine.flights[0].job.vm, chunks);
-        // The next pass backs it.
-        f.pass();
-        assert_eq!(f.pools.chunk_count(), chunks + 1);
-        assert_cursor(&f, &f.engine.flights[0].job.vm, chunks + 1);
-    }
-
-    /// A pending re-initialization with nothing published (a reclaim, or a recovery that
-    /// failed the flights): the posted count is about to drop, so nothing is backed.
     #[test]
     fn pending_reinit_without_flights_backs_nothing() {
         let mut f = Firmware::without_flights();
-        f.pools.ledger.posted = f.pools.ledger.backed - growth_reserve() + 1;
+        f.pools.ledger.posted = f.pools.ledger.backed;
         f.recovery.reinit = true;
         take();
         f.pass();
         assert_eq!(count(&take(), is_backing), 0, "backed during a pending re-initialization");
         f.recovery.reinit = false;
         f.pass();
-        assert_eq!(f.pools.stats.refills, 1);
+        assert_eq!(f.pools.stats.refills, 0);
     }
 
-    /// A pending re-initialization with only compute published (no render can ask for
-    /// growth): nothing is backed.
     #[test]
     fn pending_reinit_with_compute_only_backs_nothing() {
-        let mut f = Firmware::new();
-        f.renders[0] = 0;
-        f.pools.ledger.posted = f.pools.ledger.backed;
+        let mut f = Firmware::without_flights();
+        let vm = f.new_vm(5);
         f.recovery.reinit = true;
         take();
+        publish(&mut f, &vm, false);
+        f.pools.ledger.posted = f.pools.ledger.backed;
         for _ in 0..4 {
             f.pass();
         }
@@ -1441,32 +1660,23 @@ mod pb_growth_tests {
         assert_eq!(f.pools.stats.refills, 0);
     }
 
-    /// A render published before the re-initialization was set (the flights behind a fragment
-    /// kill) still asks for growth: with its reserve used up, the refill must still back
-    /// chunks, or the request waits until the deadline.
+    /// A render behind a fragment kill still asks for growth during recovery.
     #[test]
-    fn pending_reinit_with_a_live_render_refills() {
-        let mut f = Firmware::new(); // one live render
+    fn pending_reinit_with_a_live_render_grows() {
+        let mut f = Firmware::new();
         let start = f.pools.ledger.backed as u64;
-        f.pools.ledger.posted = f.pools.ledger.backed;
+        f.pools.ledger.posted = f.pools.ledger.keep_chunks() * CHUNK_BLOCKS;
+        let posted = f.pools.ledger.posted;
         f.recovery.reinit = true;
         f.queue();
         take();
-        for _ in 0..4 {
-            f.pass();
-        }
-        let s = &f.pools.stats;
-        assert!(
-            f.events.grow.is_empty(),
-            "growth request stranded: posted={} backed={} waits={} refills={}",
-            f.pools.ledger.posted,
-            f.pools.ledger.backed,
-            s.waits,
-            s.refills
-        );
-        // The request waits one pass for the chunk; the grant's pass tops the reserve up.
-        assert_eq!((s.waits, s.refills, s.requests), (1, 2, 1));
-        assert_posted_backed(&take(), 5, start);
+        f.pass();
+        assert!(f.events.grow.is_empty(), "growth request stranded");
+        assert_eq!(f.pools.ledger.posted, posted + GROW_STEP);
+        assert_eq!((f.pools.stats.waits, f.pools.stats.requests), (0, 1));
+        let log = take();
+        assert_eq!(count(&log, is_backing), 0);
+        assert_posted_backed(&log, 5, start);
     }
 
     #[test]
@@ -1484,51 +1694,56 @@ mod pb_growth_tests {
     }
 
     #[test]
-    fn other_vms_catch_up_before_they_run() {
+    fn other_vms_prepare_while_one_runs() {
         let mut f = Firmware::new();
         let a = f.engine.flights[0].job.vm.clone();
         grow_to(&mut f, 200);
         take();
         let chunks = f.pools.chunk_count();
-        assert_eq!(chunks, 3);
-        // A's work retires; a new VM runs next: it maps every chunk first.
-        f.engine.flights.clear();
-        let b = VmState::new(6);
-        f.engine.flights.push(Flight { job: Job { vm: b.clone() } });
-        f.fw.ctx = 6;
-        f.map_pb(&b).unwrap();
+        assert_eq!(chunks, MAX_CHUNKS as usize);
+        let b = f.new_vm(6);
+        let pin = f.prepare(&b).unwrap();
         let log = take();
         assert_eq!(count(&log, |e| matches!(e, Ev::Map(6, ..))), chunks);
         assert_eq!(count(&log, |e| matches!(e, Ev::Alloc(..))), 0);
         assert_cursor(&f, &b, chunks);
-        // B grows the backing; A, behind, catches up when it runs again.
+        assert_cursor(&f, &a, chunks);
+        assert_eq!(f.activate(&b), Err(EPROTO));
+        f.engine.flights.clear();
+        f.activate(&b).unwrap();
+        f.engine.flights.push(Flight { job: Job { vm: b }, pin: Some(pin) });
+        f.fw.ctx = 6;
         grow_to(&mut f, 300);
         let log = take();
         assert_posted_backed(&log, 6, chunks as u64 * CHUNK_BLOCKS as u64);
-        assert_eq!(count(&log, |e| matches!(e, Ev::Map(5, ..))), 0);
-        assert_eq!(f.pools.chunk_count(), chunks + 1);
+        assert_eq!(count(&log, is_backing), 0);
         f.engine.flights.clear();
-        f.engine.flights.push(Flight { job: Job { vm: a.clone() } });
-        f.map_pb(&a).unwrap();
-        assert_cursor(&f, &a, f.pools.chunk_count());
+        publish(&mut f, &a, true);
+        assert_eq!(count(&take(), is_backing), 0);
+        assert_cursor(&f, &a, chunks);
     }
 
     #[test]
-    fn partial_catch_up_keeps_the_aliases_made() {
+    fn failed_second_vm_keeps_the_running_heap() {
         let mut f = Firmware::new();
         grow_to(&mut f, 200);
-        let chunks = f.pools.chunk_count();
-        f.engine.flights.clear();
-        let b = VmState::new(6);
-        f.engine.flights.push(Flight { job: Job { vm: b.clone() } });
+        let a = f.engine.flights[0].job.vm.clone();
+        let b = f.new_vm(6);
+        let ids = f.chunk_ids();
+        let ledger = f.pools.ledger;
         take();
-        // The third alias cannot be made: two held.
         crate::MAP_OK_BEFORE_FAIL.with(|c| c.set(2));
         FAIL_MAP.with(|c| c.set(1));
-        assert_eq!(f.map_pb(&b), Err(ENOMEM));
+        assert!(matches!(f.prepare(&b), Err(ENOMEM)));
+        assert_eq!(f.chunk_ids(), ids, "existing growth discarded on second VM failure");
+        assert_eq!(f.pools.ledger, ledger);
+        assert_eq!(f.shared().pb_pins.load(Ordering::Acquire), 1);
+        assert_cursor(&f, &a, ids.len());
         assert_cursor(&f, &b, 2);
-        f.map_pb(&b).unwrap();
-        assert_cursor(&f, &b, chunks);
+        assert_eq!(count(&take(), |e| matches!(e, Ev::Unmap(5, _) | Ev::Free(_))), 0);
+        grow_to(&mut f, 2100);
+        let _retry = f.prepare(&b).unwrap();
+        assert_cursor(&f, &b, ids.len());
     }
 
     /// The ledger reset of Pools::init(), not a full recovery.
@@ -1569,17 +1784,16 @@ mod pb_growth_tests {
         crate::PARAM_RECLAIM_BLOCKS.with(|r| r.set(crate::PB_RECLAIM_BLOCKS_DEFAULT));
     }
 
-    /// A prefix of `vm` published as engine.rs does it: publish_prefix_into() first catches the
-    /// VM up (map_pb(), before the flight is added), and a render prefix with a
-    /// re-initialization pending does the InitBM (Pools::init()'s ledger reset) and clears
-    /// `reinit` at its publication. `render`: the prefix has renders.
+    /// An accepted render pins its backing before the scheduler handoff.
+    /// Apply InitBM only after checking the active VM.
     fn publish(f: &mut Firmware, vm: &Arc<VmState>, render: bool) {
-        f.map_pb(vm).unwrap();
+        let pin = render.then(|| f.prepare(vm).unwrap());
+        f.activate(vm).unwrap();
         if render && f.recovery.reinit {
             f.reset_ledger();
             f.recovery.reinit = false;
         }
-        f.engine.flights.push(Flight { job: Job { vm: vm.clone() } });
+        f.engine.flights.push(Flight { job: Job { vm: vm.clone() }, pin });
         let i = f.engine.flights.len() - 1;
         if f.renders.len() <= i {
             f.renders.resize(i + 1, 0);
@@ -1589,10 +1803,8 @@ mod pb_growth_tests {
         f.note_idle();
     }
 
-    /// What a reclaim leaves behind in a VM that was not walked (a closed VM no longer in the
-    /// registry, whose accepted jobs may still run): its aliases of freed chunks go, and chunks
-    /// backed again at the same GVA are mapped from their new objects at its next publication.
-    /// The reclaims are the actual idle reclaim; the posted count stays until the InitBM.
+    /// Skip one VM in the registry snapshot as a fault injection. Its stale
+    /// aliases keep the old pages until the next preparation compares identities.
     #[test]
     fn freed_chunks_are_mapped_again() {
         defaults();
@@ -1604,7 +1816,7 @@ mod pb_growth_tests {
         // A's work retires and A leaves the registry; the idle reclaim frees the chunks above
         // the kept two without walking A.
         f.engine.flights.clear();
-        f.vms.vms.clear();
+        f.vms.vms.lock().clear();
         let t0 = now();
         check_at(&mut f, t0);
         check_at(&mut f, t0 + 1_000_000_000);
@@ -1613,8 +1825,7 @@ mod pb_growth_tests {
         take();
         // B runs: its first render re-initializes; it grows the backing again, new objects at
         // the old GVAs.
-        let b = VmState::new(6);
-        f.vms.vms.push(b.clone());
+        let b = f.new_vm(6);
         publish(&mut f, &b, true);
         assert_eq!(f.pools.ledger.posted, 64);
         grow_to(&mut f, 1100);
@@ -1627,28 +1838,30 @@ mod pb_growth_tests {
         assert_cursor(&f, &a, chunks);
         assert_eq!(count(&log, |e| matches!(e, Ev::Unmap(5, _))), chunks - 2);
         assert_eq!(count(&log, |e| matches!(e, Ev::Map(5, ..))), chunks - 2);
-        // Another idle reclaim walks B, not A: with fewer chunks than A maps, A's aliases past
-        // the backing go at its next catch-up.
+        // Another reclaim walks B only. A's aliases keep the previous
+        // backing until its next preparation, even with no B submission.
         f.engine.flights.clear();
         let t1 = now();
         check_at(&mut f, t1);
         check_at(&mut f, t1 + 1_000_000_000);
         assert_eq!(f.pools.chunk_count(), 2);
         assert_cursor(&f, &b, 2);
-        f.map_pb(&a).unwrap();
-        assert_cursor(&f, &a, 2);
+        take();
+        let _pin = f.prepare(&a).unwrap();
+        assert_cursor(&f, &a, chunks);
+        assert_eq!(count(&take(), |e| matches!(e, Ev::Free(_))), chunks - 2);
     }
 
-    /// A reclaim whose walk of the VM registry fails: the chunks leave the backing, but a VM's
-    /// aliases still hold their pages, so nothing is counted freed; the VM drops its stale
-    /// aliases at its next publication, and only then are the pages released.
+    /// A failed snapshot must not strand the old pages in A's aliases while another VM
+    /// allocates a second heap. The next successful trim must find both VMs.
     #[test]
-    fn failed_vm_walk_counts_nothing_freed() {
+    fn failed_vm_walk_preserves_the_generation() {
         defaults();
         let mut f = Firmware::new();
         let a = f.engine.flights[0].job.vm.clone();
         grow_to(&mut f, 1500);
-        let chunks = f.pools.chunk_count();
+        let ids = f.chunk_ids();
+        let ledger = f.pools.ledger;
         f.engine.flights.clear();
         let t0 = now();
         check_at(&mut f, t0);
@@ -1656,17 +1869,25 @@ mod pb_growth_tests {
         crate::FAIL_OPEN.with(|c| c.set(1));
         check_at(&mut f, t0 + 1_000_000_000);
         let log = take();
-        assert_eq!(f.pools.chunk_count(), 2);
-        assert_eq!(f.pools.stats.freed, 0, "freed counted with the VM walk failed");
+        assert_eq!(f.pools.ledger, ledger, "lost backing after a failed VM walk");
+        assert_eq!(f.chunk_ids(), ids);
+        assert_eq!(f.pools.stats.freed, 0);
         assert!(log.iter().any(|e| matches!(e, Ev::Log("warn", m) if m.contains("could not walk the VMs"))));
-        assert!(log.iter().any(|e| matches!(e, Ev::Log("info", m) if m.contains(" 0 chunks freed"))));
-        assert_eq!(count(&log, |e| matches!(e, Ev::Free(_))), 0, "pages released while aliases hold them");
-        assert_eq!(a.heap.list.lock().len(), chunks);
-        // A's next publication drops the stale aliases: the pages go.
-        publish(&mut f, &a, true);
-        let log = take();
-        assert_eq!(count(&log, |e| matches!(e, Ev::Free(_))), chunks - 2);
+        assert_eq!(count(&log, is_backing), 0);
+        assert_cursor(&f, &a, ids.len());
+
+        let b = f.new_vm(6);
+        let pin = f.prepare(&b).unwrap();
+        assert_eq!(f.chunk_ids(), ids);
+        assert_cursor(&f, &a, ids.len());
+        assert_cursor(&f, &b, ids.len());
+        assert_eq!(count(&take(), |e| matches!(e, Ev::Alloc(..) | Ev::Free(_) | Ev::Unmap(..))), 0);
+        drop(pin);
+        check_at(&mut f, t0 + 2_000_000_000);
         assert_cursor(&f, &a, 2);
+        assert_cursor(&f, &b, 2);
+        assert_eq!(f.pools.stats.freed as usize, ids.len() - 2);
+        assert_eq!(count(&take(), |e| matches!(e, Ev::Free(_))), ids.len() - 2);
     }
 
     /// One client idles 60 ms after a heavy scene (more than half the maximum posted) and
@@ -1780,8 +2001,142 @@ mod pb_growth_tests {
     /// poll pass runs it.
     fn check_at(f: &mut Firmware, t: u64) {
         crate::NOW.with(|n| n.set(t));
-        f.note_idle();
-        f.reclaim_check();
+        f.check_idle();
+        f.run_trim();
+    }
+
+    /// SUBMIT can fail after preparing the first render but before handing it to the
+    /// scheduler. No pending job or flight will ever wake the idle poller.
+    #[test]
+    fn cancelled_first_render_starts_the_idle_clock() {
+        let mut f = Firmware::without_flights();
+        let vm = f.new_vm(5);
+        let pin = f.prepare(&vm).unwrap();
+        assert_eq!(f.shared().polls.get(), 0);
+        take();
+        {
+            let _fence = crate::NoReclaim::enter();
+            drop(pin);
+        }
+        assert_eq!(f.shared().polls.get(), 1, "cancelled render stranded its backing");
+        assert_eq!(f.shared().pb_pins.load(Ordering::Acquire), 0);
+        assert_eq!(count(&take(), is_backing), 0);
+        let t0 = now();
+        assert_eq!(idle_polls(&mut f, 8), [t0 + 1_004_000_000]);
+        assert!(!f.recovery.reinit && !f.pools.reclaim_pending);
+        assert_cursor(&f, &vm, 2);
+        assert_eq!(count(&take(), |e| matches!(e, Ev::Free(_))), MAX_CHUNKS as usize - 2);
+    }
+
+    #[test]
+    fn submitted_renders_pin_before_publication() {
+        let mut f = Firmware::without_flights();
+        let vm = f.new_vm(5);
+        let first = f.prepare(&vm).unwrap();
+        let second = f.prepare(&vm).unwrap();
+        let ids = f.chunk_ids();
+        let t0 = now();
+        take();
+        check_at(&mut f, t0);
+        check_at(&mut f, t0 + 1_100_000_000);
+        assert_eq!(f.shared().pb_pins.load(Ordering::Acquire), 2, "missing pre-publication pin");
+        assert_eq!(f.chunk_ids(), ids, "trimmed with input fences pending");
+        assert_eq!(f.reclaim_delay_ns(), None, "poller spun on a pinned heap");
+        let previous = f.shared().polls.get();
+        drop(second);
+        assert_eq!(f.shared().polls.get(), previous, "non-final pin scheduled reclaim");
+        check_at(&mut f, t0 + 2_000_000_000);
+        assert_eq!(count(&take(), is_backing), 0);
+        assert_cursor(&f, &vm, ids.len());
+        // Both jobs are cancelled before the scheduler ever enqueues them.
+        drop(first);
+        assert_eq!(f.shared().polls.get(), previous + 1, "last pin did not wake the poller");
+        check_at(&mut f, t0 + 2_000_000_001);
+        assert_cursor(&f, &vm, 2);
+        assert_eq!(f.pools.stats.freed as usize, ids.len() - 2);
+    }
+
+    #[test]
+    fn trim_rechecks_a_new_render_pin() {
+        let mut f = Firmware::new();
+        let vm = f.engine.flights[0].job.vm.clone();
+        grow_to(&mut f, 1500);
+        f.engine.flights.clear();
+        let t0 = now();
+        check_at(&mut f, t0);
+        crate::NOW.with(|n| n.set(t0 + 1_000_000_000));
+        take();
+        f.check_idle();
+        assert!(f.shared().trim_queued.get(), "trim not queued");
+        assert_eq!(f.reclaim_delay_ns(), None, "poller spun on a queued trim");
+        assert_eq!(count(&take(), is_backing), 0, "poll did the work of the trimmer");
+        let ids = f.chunk_ids();
+        // SUBMIT claims the heap while the already queued work waits.
+        let pin = f.prepare(&vm).unwrap();
+        f.run_trim();
+        assert_eq!(f.chunk_ids(), ids, "worker ignored a new pin");
+        assert_cursor(&f, &vm, ids.len());
+        assert_eq!(count(&take(), is_backing), 0);
+        drop(pin);
+        check_at(&mut f, t0 + 1_100_000_000);
+        assert_cursor(&f, &vm, 2);
+    }
+
+    #[test]
+    fn trim_rechecks_state_after_snapshot() {
+        let mut f = Firmware::new();
+        let vm = f.engine.flights[0].job.vm.clone();
+        f.engine.flights.clear();
+        let t0 = now();
+        check_at(&mut f, t0);
+        f.vms.freeze_on_snapshot.set(Some(f.shared().clone()));
+        take();
+        check_at(&mut f, t0 + 1_000_000_000);
+        assert!(f.engine.frozen, "snapshot did not run");
+        assert_eq!(count(&take(), is_backing), 0, "trimmed after the engine froze");
+        assert_cursor(&f, &vm, MAX_CHUNKS as usize);
+        f.engine.frozen = false;
+        check_at(&mut f, t0 + 1_100_000_000);
+        assert_cursor(&f, &vm, 2);
+    }
+
+    #[test]
+    fn trim_rechecks_restart_state() {
+        for recovery in [false, true] {
+            let mut f = Firmware::new();
+            let vm = f.engine.flights[0].job.vm.clone();
+            grow_to(&mut f, 1500);
+            f.engine.flights.clear();
+            let t0 = now();
+            check_at(&mut f, t0);
+            crate::NOW.with(|n| n.set(t0 + 1_000_000_000));
+            f.check_idle();
+            assert!(f.shared().trim_queued.get());
+            // The idle decision no longer holds. Either a recovery owns the
+            // restart or no restart is pending for this grown posting.
+            f.pools.reclaim_pending = false;
+            f.recovery.reinit = recovery;
+            take();
+            f.run_trim();
+            let why = if recovery { "trimmed during recovery" } else { "trimmed a grown heap without restart" };
+            assert_eq!(count(&take(), is_backing), 0, "{why}");
+            assert_cursor(&f, &vm, MAX_CHUNKS as usize);
+        }
+    }
+
+    #[test]
+    fn light_render_releases_the_unused_reserve() {
+        let mut f = Firmware::new();
+        let vm = f.engine.flights[0].job.vm.clone();
+        assert_eq!(f.pools.ledger.posted, f.pools.ledger.initial);
+        f.engine.flights.clear();
+        let t0 = now();
+        let wakes = idle_polls(&mut f, 8);
+        assert_eq!(wakes, [t0 + 1_004_000_000], "unused staged capacity was not reclaimed");
+        assert!(!f.recovery.reinit && !f.pools.reclaim_pending, "reinitialized an unchanged posting");
+        assert_eq!(f.pools.stats.reclaims, 0);
+        assert_eq!(f.pools.chunk_count(), 2);
+        assert_cursor(&f, &vm, 2);
     }
 
     /// A heavy client (more than half the maximum posted) exits and nothing renders after it:
@@ -1844,9 +2199,11 @@ mod pb_growth_tests {
     fn nothing_grown_reinitializes_nothing() {
         for (blocks, floor) in [(64, 32), (3000, 1024)] {
             defaults();
+            // Exercise the restart decision independently of level-2 physical trim.
+            crate::PARAM_RECLAIM.with(|r| r.set(1));
             crate::PARAM_BLOCKS.with(|b| b.set(blocks));
             crate::PARAM_RECLAIM_BLOCKS.with(|b| b.set(floor));
-            let mut f = Firmware::new();
+            let mut f = Firmware::without_flights();
             assert_eq!(f.pools.ledger.posted, blocks);
             f.engine.flights.clear();
             let t0 = now();
@@ -1871,7 +2228,10 @@ mod pb_growth_tests {
         let t0 = now();
         check_at(&mut f, t0);
         assert_eq!(f.reclaim_delay_ns(), None, "armed for a recovery's re-initialization");
-        check_at(&mut f, t0 + 5_000_000_000);
+        crate::NOW.with(|n| n.set(t0 + 5_000_000_000));
+        f.check_idle();
+        assert!(!f.shared().trim_queued.get(), "queued trim for a recovery");
+        f.run_trim();
         assert_eq!(f.pools.chunk_count(), chunks, "freed for a recovery's re-initialization");
         assert_eq!(f.pools.stats.reclaims, 0);
     }
@@ -1882,8 +2242,8 @@ mod pb_growth_tests {
     fn idle_polls(f: &mut Firmware, limit: usize) -> Vec<u64> {
         let mut wakes = Vec::new();
         loop {
-            f.note_idle();
-            f.reclaim_check();
+            f.check_idle();
+            f.run_trim();
             let Some(ns) = f.reclaim_delay_ns() else {
                 return wakes;
             };
@@ -1941,8 +2301,7 @@ mod pb_growth_tests {
             defaults();
             crate::PARAM_BLOCKS.with(|b| b.set(blocks));
             crate::PARAM_RECLAIM_BLOCKS.with(|b| b.set(floor));
-            let mut f = Firmware::new();
-            f.engine.flights.clear();
+            let mut f = Firmware::without_flights();
             let wakes = idle_polls(&mut f, 8);
             assert!(wakes.is_empty(), "armed with nothing grown ({blocks} blocks, floor {floor}): {} wakes", wakes.len());
             assert!(!f.recovery.reinit);
@@ -1969,9 +2328,8 @@ mod pb_growth_tests {
     #[test]
     fn catch_up_refuses_flights_of_another_vm() {
         let mut f = Firmware::new();
-        let b = VmState::new(6);
-        f.engine.flights.push(Flight { job: Job { vm: b.clone() } });
-        assert_eq!(f.map_pb(&b), Err(EPROTO), "catch-up with a flight of another VM");
+        let b = VmState::new(6, f.vms.initial.clone());
+        assert_eq!(f.activate(&b), Err(EPROTO), "catch-up with a flight of another VM");
         assert_eq!(b.heap.list.lock().len(), 0);
         assert_eq!(count(&take(), is_backing), 0);
     }
@@ -2073,7 +2431,7 @@ def main():
         raise SystemExit('embedded Ledger::new() differs from ' + OLD_REF)
 
     def run(mutation):
-        paths = (POOLS, GROWTH, BUFFER, CHANNELS, INITDATA, PARAMS, HW, CORE, ENGINE, PGTABLE, VM)
+        paths = (POOLS, GROWTH, BUFFER, CHANNELS, INITDATA, PARAMS, HW, CORE, ENGINE, PGTABLE, VM, QUEUE, JOB, RECOVERY)
         src = {path: read(path) for path in paths}
         if mutation:
             spec = {**MUTATIONS, **CONTROLS}[mutation]
@@ -2085,34 +2443,49 @@ def main():
         bodies = [item(pools, s) for s in ('    pub(crate) fn answer_growth(&mut self) -> Result {',
                                            '    fn answer_request(&mut self, request: &[u32; 14]) -> Result<bool> {',
                                            '    pub(crate) fn map_pb(&mut self, vm: &VmState) -> Result {',
-                                           '    pub(crate) fn refill_backing(&mut self) {',
                                            '    pub(crate) fn note_idle(&mut self) {',
                                            '    pub(crate) fn reclaim_check(&mut self) {',
-                                           '    fn free_backing(&mut self) -> usize {',
+                                           '    fn free_backing(&mut self) {',
                                            '    pub(crate) fn reclaim_delay_ns(&self) -> Option<u64> {')]
         soft_max = item(pools, '    pub(crate) fn soft_max(&self) -> u32 {')
-        pools_methods = (item(pools, '    fn map_heap(&self, vm: &VmState) -> Result {') + '\n' +
-                         item(pools, '    fn free_chunks(&mut self, keep: usize) -> usize {') + '\n' +
-                         item(pools, '    fn back_chunk(&mut self) -> Result<ARef<gem::Object>> {'))
-        chunk = item(pools, 'struct PbChunk {') + '\n' + item(pools, 'impl PbChunk {')
+        pools_methods = (item(pools, '    pub(crate) fn initial_chunks(&self)') + '\n' +
+                         'pub ' + item(pools, 'fn chunk_count(&self) -> usize {'))
+        chunk = item(pools, 'pub(super) struct PbChunk {') + '\n' + item(pools, 'impl PbChunk {')
+        render = '\n'.join(item(pools, marker) for marker in (
+            'pub(crate) struct RenderPin {', 'impl Drop for RenderPin {', 'impl Shared {'))
         chunk_geometry = (re.search(r'^pub\(crate\) const CHUNK_BYTES: usize = [^;]+;', pools, re.M).group(0) + '\n' +
                           item(pools, 'pub(crate) const fn chunk_gva(i: usize) -> u64 {'))
         vm_src = src[VM]
+        new_vm = item(vm_src, 'pub(crate) fn new_vm(')
+        if new_vm.index('state.map_heap(registry.initial_heap.iter().cloned())?') > new_vm.index('registry.vms.lock()'):
+            raise SystemExit('the initial heap must be mapped before VM registration')
+        heap_list = re.search(r'let list = (KVec::with_capacity\(.*?\))\?;', new_vm).group(1)
         vm_methods = '\n'.join(item(vm_src, s) for s in (
             '    fn map_one(&self, heap: &mut KVec<HeapMapping>, i: usize, gem: ARef<gem::Object>) -> Result {',
             '    pub(crate) fn map_heap(&self, gems: impl Iterator<Item = ARef<gem::Object>>) -> Result {',
-            '    pub(crate) fn map_chunk(&self, i: usize, gem: ARef<gem::Object>) -> Result {',
+            '    pub(crate) fn initial_heap(&self)',
             '    pub(crate) fn unmap_heap_above(&self, keep: usize) {'))
         start = pools.index(POOLS_NEW_BACKING[0])
         end = pools.index(POOLS_NEW_BACKING[1], start)
         pools_new_backing = pools[start:end]
         if pools.count(PB_LEAF_ASSERT) != 1:
             raise SystemExit('pools.rs does not assert the PB leaf GPU-only')
-        # Every prefix maps the PB into its VM before anything else.
+        submit = item(src[QUEUE], '    fn submit_job(')
+        guard = 'if submission.counts[command::RENDER] != 0'
+        if not (submit.index(guard) < submit.index('self.shared.prepare_render(&self.vm)?') <
+                submit.index('self.timeline.next()?') < submit.index('Job::new(') <
+                submit.index('render_pin,') < submit.index('self.scheduler.push(')):
+            raise SystemExit('render preparation must precede timeline publication and scheduler handoff')
+        if '_render_pin: render_pin' not in item(src[JOB], 'impl Job {'):
+            raise SystemExit('job must hold a render pin until its last reference')
+        recovery = item(src[RECOVERY], '    fn answer_growth_drain(')
+        if any(site in recovery for site in ('refill_backing', 'map_chunk', 'map_heap', 'PbChunk::new')):
+            raise SystemExit('recovery must only use staged backing')
+        # Every prefix still checks exclusivity before touching any queue.
         prefix_into = item(src[ENGINE], '    fn publish_prefix_into(&mut self, job: &Arc<Job>, f: &mut Flight) -> Result {')
         statements = [l.strip() for l in prefix_into.splitlines()[1:] if l.strip() and not l.strip().startswith('//')]
         if not statements[0].startswith('self.map_pb(&job.vm)'):
-            raise SystemExit('publish_prefix_into does not start with the PB catch-up')
+            raise SystemExit('publish_prefix_into does not start with the PB exclusivity check')
         pgtable = src[PGTABLE]
         pg_consts = '\n'.join(re.search(rf'^const {n}: \w+ = [^;]+;', pgtable, re.M).group(0)
                               for n in ('UAT_AP_SHIFT', 'UAT_AP_BITS', 'UAT_HIGH_BITS_SHIFT', 'UAT_MEMATTR_SHIFT',
@@ -2166,7 +2539,8 @@ def main():
         control = consts(item(src[INITDATA], 'pub(crate) mod control {'), ['HALT_COUNT'])
         growth = src[GROWTH]
         clamp_fn = item(growth, 'const fn clamp(v: u32, lo: u32, hi: u32) -> u32 {')
-        tested = (''.join(bodies) + soft_max + pools_methods + chunk + chunk_geometry + vm_methods +
+        tested = (''.join(bodies) + soft_max + pools_methods + chunk + chunk_geometry + vm_methods + heap_list +
+                  render + submit + recovery +
                   pools_new_backing + pb_max_blocks + growth +
                   src[BUFFER] + sizes + tuning + pte + prot)
         dir = out / (mutation or 'actual')
@@ -2177,12 +2551,14 @@ def main():
                 f'pub const PB_BLOCKS_DEFAULT: u32 = {blocks_default};\n' +
                 ''.join(f'pub const {k}: u32 = {v};\n' for k, v in reclaim_defaults.items()) +
                 'pub mod g15 {\n'
+                '    const TRIM_WORK: u64 = 1;\n'
                 '    pub mod fw {\n'
                 f'        #[path = "{dir / "channels.rs"}"] pub mod channels;\n'
                 f'        #[path = "{dir / "buffer.rs"}"] pub mod buffer;\n'
                 '        pub mod initdata { pub mod control {\n' + control + '\n} }\n'
                 '    }\n'
                 f'    pub mod pools {{ #[path = "{dir / "growth.rs"}"] pub mod growth;\n'
+                '        pub(crate) use growth::MAX_CHUNKS;\n'
                 '        use super::fw::buffer;\n        use super::hw::client;\n' + chunk_geometry + '\n    }\n'
                 '    pub mod hw {\n'
                 '        pub mod sizes {\n' + sizes + '\n}\n'
@@ -2199,8 +2575,10 @@ def main():
                 '        pub struct HeldPages;\n'
                 '        pub fn gpu_backing(_: &crate::driver::AsahiDevice, bytes: usize)\n'
                 '            -> Result<(crate::gem::ObjectRef, HeldPages)> {\n'
-                '            if crate::fail(&crate::FAIL_ALLOC) { return Err(ENOMEM); }\n'
+                '            crate::may_block("GEM allocation");\n'
+                '            if !crate::fail(&crate::ALLOC_OK_BEFORE_FAIL) && crate::fail(&crate::FAIL_ALLOC) { return Err(ENOMEM); }\n'
                 '            let id = crate::NEXT_ID.with(|n| { let id = n.get(); n.set(id + 1); id });\n'
+                '            if crate::DEVICE_MEMORY.with(|v| v.get()) { crate::DEVICE_ALLOCS.with(|n| n.set(n.get()+1)); }\n'
                 '            crate::ev(crate::Ev::Alloc(id, bytes));\n'
                 '            Ok((crate::gem::ObjectRef { gem: crate::ARef::new(crate::gem::Object { id, size: bytes }) }, HeldPages))\n'
                 '        }\n'
@@ -2213,7 +2591,8 @@ def main():
                 '    impl OldLedger {\n' + OLD_LEDGER_NEW + '\n    }\n' + clamp_fn + '\n'
                 '    pub mod firmware {\n'
                 '        use crate::prelude::*;\n'
-                '        use std::cell::Cell;\n'
+                '        use std::cell::{Cell, RefCell};\n'
+                '        use std::sync::atomic::{AtomicUsize, Ordering};\n'
                 '        use super::fw::buffer::{self, block_ctl};\n'
                 '        use super::fw::channels::DevCtl;\n'
                 '        use super::fw::initdata::control;\n'
@@ -2222,10 +2601,11 @@ def main():
                 '        use super::pools::{chunk_gva, CHUNK_BYTES};\n'
                 '        use super::object::{self, HeldPages};\n'
                 '        use crate::driver::AsahiDevice;\n'
-                '        use crate::{gem, mmu, ARef, Mutex};\n'
+                '        use crate::{gem, mmu, ARef, Mutex, EOVERFLOW};\n'
+                '        use super::pools::MAX_CHUNKS;\n'
                 '        use std::sync::Arc;\n' +
-                MODEL.replace('p.RESET', reset).replace('POOLS_NEW_BACKING', '') +
-                chunk + '\n'
+                MODEL.replace('p.RESET', reset).replace('HEAP_LIST', heap_list) +
+                chunk + '\n' + render + '\n'
                 '        /// Pools::new\'s PB backing, verbatim.\n'
                 '        pub fn pools_new_backing(dev: &AsahiDevice) -> Result<(Ledger, KVec<PbChunk>)> {\n' +
                 pools_new_backing + '        Ok((ledger, chunks))\n        }\n'
@@ -2270,7 +2650,7 @@ def main():
     result = run(a.mutation)
     receipt = {'compiler': compiler, 'rustc_version': rustc_version, 'ref': a.ref, 'old_ref': OLD_REF, 'old_reference_checked_against_git': old_git is not None,
                **result,
-               'scope': 'Actual answer_growth/answer_request/map_pb/refill_backing/soft_max/pb_max_blocks, '
+               'scope': 'Actual answer_growth/answer_request/map_pb/prepare_render/trim_backing/soft_max/pb_max_blocks, '
                         'the PB chunk and VM heap-mapping bodies, pools/growth.rs, '
                         'fw/buffer.rs and fw/channels.rs over a model of the firmware objects with an '
                         'ordered access log, and Ledger::new against its body at '

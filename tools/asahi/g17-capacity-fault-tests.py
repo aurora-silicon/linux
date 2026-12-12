@@ -58,10 +58,19 @@ fn now_ns() -> u64 { 123 }
 mod g17 { pub(crate) mod job {
     pub(crate) fn fence_status(fence: &crate::CompletionFence) -> i32 { fence.0.load(std::sync::atomic::Ordering::SeqCst) }
 } }
-struct Gfp;
-const GFP_KERNEL: Gfp = Gfp;
+struct Gfp(bool);
+const GFP_KERNEL: Gfp = Gfp(true);
+const GFP_NOWAIT: Gfp = Gfp(false);
+static REFUSE_NOTE: AtomicU32 = AtomicU32::new(0);
 struct KVec<T>(Vec<T>);
-impl<T> KVec<T> { fn push(&mut self, value: T, _: Gfp) -> Result { self.0.push(value); Ok(()) } }
+impl<T> KVec<T> {
+    fn push(&mut self, value: T, flags: Gfp) -> Result {
+        assert!(!flags.0, "failure tracking can reclaim");
+        if REFUSE_NOTE.swap(0, Ordering::SeqCst) != 0 { return Err(-12); }
+        self.0.push(value);
+        Ok(())
+    }
+}
 impl<T> std::ops::Deref for KVec<T> { type Target = Vec<T>; fn deref(&self) -> &Vec<T> { &self.0 } }
 impl<T> std::ops::DerefMut for KVec<T> { fn deref_mut(&mut self) -> &mut Vec<T> { &mut self.0 } }
 struct Context { id: u64, live: Arc<AtomicUsize>, killed: AtomicU32 }
@@ -303,9 +312,14 @@ fn main() {
     let mut queue = fault(&live);
     queue.spared_deferred = true;
     let mut queued = Vec::new();
+    REFUSE_NOTE.store(1, Ordering::SeqCst);
+    let result = queue.release_witnessed_inner(0, true, |_| Ok(()), &mut |event| { queued.push(event); Ok(()) });
+    assert_eq!(result, Err(-12), "lost a failure note");
+    assert!(queued.is_empty() && queue.pending_failed.is_empty());
+    assert_eq!(queue.active.len, 1, "lost the packet on allocation failure");
     assert_eq!(queue.release_witnessed_inner(0, true, |_| Ok(()), &mut |_| Err(EBUSY)), Err(EBUSY));
     assert_eq!(queue.active.len, 1);
-    queue.pending_failed.clear(); // Noted by the refused attempt, which stays retained.
+    assert_eq!(queue.pending_failed.len(), 1, "the refused attempt must still block consumers");
     queue.release_witnessed_inner(0, true, |_| Ok(()), &mut |event| { queued.push(event); Ok(()) }).unwrap();
     assert!(matches!(queued.pop(), Some(Deferred::Retired(_, Err(ENODATA)))));
     assert_eq!((queue.active.len, queue.replays.len), (0, 0));
@@ -313,9 +327,9 @@ fn main() {
     assert_eq!(pending(&queue), vec![7], "a spared failure is noted until its fence signals");
     queue.pending_failed[0].1.0.store(ENODATA, Ordering::SeqCst);
     let second = command(8);
-    queue.note_pending_failed(&second);
+    queue.note_pending_failed(&second).unwrap();
     assert_eq!(pending(&queue), vec![8], "a signalled failure is dropped");
-    queue.note_pending_failed(&command(9));
+    queue.note_pending_failed(&command(9)).unwrap();
     assert_eq!(pending(&queue), vec![8, 9]);
     queue.clear_owner(true);
     assert_eq!(pending(&queue), Vec::<u64>::new(), "a new owner has no pending failures");
@@ -354,7 +368,10 @@ def main():
                 ('missing-idle-close', source.replace(idle_fix, ''), False),
                 ('missing-fault-release', source.replace(fault_fix, '', 1), False),
                 ('missing-kill-release', source.replace('Previous::retire_witnessed(&mut self.previous);\n        self.exit', 'self.exit'), False),
-                ('spared-failure-unnoted', source.replace('self.note_pending_failed(&packet);', ''), False),
+                ('spared-failure-unnoted', source.replace('self.note_pending_failed(&packet)?;', ''), False),
+                ('reclaim-note', source.replace('                GFP_NOWAIT,', '                GFP_KERNEL,'), False),
+                ('swallow-note-error', source.replace('self.note_pending_failed(&packet)?;', 'let _ = self.note_pending_failed(&packet);'), False),
+                ('duplicate-note', source.replace('if !self.pending_failed.iter().any(|(sequence, _)| *sequence == packet.order.sequence) {', 'if true {'), False),
                 ('signalled-failure-kept', source.replace('if crate::g17::job::fence_status(&self.pending_failed[i].1) != 0 {', 'if false {'), False),
                 ('owner-keeps-failures', source.replace('        self.pending_failed.clear();\n        if stamp', '        if stamp'), False),
                 ('missing-reclaim-wake', source.replace('self.queue_events();', ''), False),

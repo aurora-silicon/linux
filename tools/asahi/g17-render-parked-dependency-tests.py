@@ -257,6 +257,7 @@ fn packet(status: &Arc<VmStatus>, order: Order, command: g17::command::Validated
 
 pub struct Flags;
 pub const GFP_KERNEL: Flags = Flags;
+pub const GFP_NOWAIT: Flags = Flags;
 pub struct KVec<T>(Vec<T>);
 impl<T> KVec<T> { fn push(&mut self, value: T, _: Flags) -> Result { self.0.push(value); Ok(()) } }
 impl<T> std::ops::Deref for KVec<T> { type Target = Vec<T>; fn deref(&self) -> &Vec<T> { &self.0 } }
@@ -446,7 +447,7 @@ mod tests {
                 let mut state = backend.shared.state.lock();
                 let queue = &mut state.as_deref_mut().unwrap().queues.compute;
                 queue.replays.pop_front().unwrap();
-                queue.note_pending_failed(&command);
+                queue.note_pending_failed(&command).unwrap();
                 backend.shared.progress.notify();
             });
             let (backend, command) = (self.backend.clone(), self.command.clone());

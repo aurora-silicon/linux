@@ -181,7 +181,7 @@ def build(mutation=None):
         'pub(crate) fn has_replays(&self)', 'pub(crate) fn configuring(&self)', 'pub(crate) fn context(&self)',
         'pub(crate) fn bind_sibling(', 'pub(crate) fn bind_owner(&mut self', 'pub(crate) fn backing_free_for(',
     ]).replace('pub(crate) ', 'pub ').replace('mmu::Vm', 'Vm') \
-        .replace('crate::g17::freelist::Pages', 'Pages').replace('crate::g17::initdata::InitData', 'InitData') \
+        .replace('crate::g17::freelist::ComputePages', 'Pages').replace('crate::g17::initdata::InitData', 'InitData') \
         .replace('crate::g17::now_ns()', 'now_ns()').replace('crate::g17::freelist::control_consumed', 'control_consumed')
     pool_fns = '\n'.join(item(freelist, signature) for signature in [
         'pub(crate) fn populated(&self)', 'pub(crate) fn serves(&self', 'pub(crate) fn take_pages(',
@@ -194,7 +194,7 @@ def build(mutation=None):
     ] if True) + '\n' + source_fn
     registry_fns = registry_fns.replace('pub(super) ', '').replace('super::freelist::ComputeCapacity', 'ComputeCapacity') \
         .replace('super::pairs::', '').replace('super::initdata::InitData', 'InitData') \
-        .replace('crate::g17::freelist::Pages', 'Pages').replace('compute::DescriptorRing', 'DescriptorRing') \
+        .replace('crate::g17::freelist::ComputePages', 'Pages').replace('compute::DescriptorRing', 'DescriptorRing') \
         .replace('super::freelist::PoolDescriptor', 'PoolDescriptor').replace('compute::Vacated', 'Vacated').replace('compute::MAX_PARKED', 'MAX_PARKED')
     enum = item(runtime, 'pub(super) enum SiblingSource').replace('pub(super) ', '')
     pairs_fns = '\n'.join([
@@ -226,7 +226,7 @@ def build(mutation=None):
             '&& (channel_index == 0\n                || firmware.queues.next_sibling_index(self.owner, self.compute_channels)\n'
             '                    == Some(channel_index));',
             'firmware.queues.take_set(self.owner, required)',
-            'firmware.queues.rearm_compute(qid, self.owner, &mut pages, &mut ring)',
+            'firmware.queues.rearm_compute(', 'qid, self.owner, &self.context, &mut pages, &mut ring,',
             'firmware.queues.put_back(self.owner, pages, ring, None)', 'firmware.init.install_compute_pool(descriptor)',
             'firmware.queues.bind_rearmed(qid, self.owner, &self.context, channel_index)'),
         'the primary re-arms channel 0': 'self.rearm_vacant(qid, 0, required,' in build_compute,
@@ -289,12 +289,17 @@ impl FirmwarePages { fn kill_unfinished(&self) -> bool { false } }
 
 #[derive(Debug)]
 pub struct Pages(u32);
-pub struct DescriptorRing;
+pub type ComputePages = Pages;
+impl Pages { fn belongs_to(&self, vm: &Vm) -> bool { self.0 == vm.id() } }
+pub struct DescriptorRing(u32);
+impl DescriptorRing {
+    fn belongs_to(&self, vm: &Vm) -> bool { self.0 == vm.id() }
+    fn park(self) -> Self { self }
+}
 #[derive(Debug, PartialEq)]
 pub struct PoolDescriptor(u32);
 pub struct InitData { control_cursor: std::cell::Cell<u32> }
-pub struct KernelMapping;
-pub struct Vacated { _alias: Option<KernelMapping>, pages: Option<Pages>, _descriptors: Option<KernelMapping>, ring: Option<DescriptorRing>, park: Option<ParkedRing>, _kit: Option<()>, owner: Option<u64>, returns: Option<()> }
+pub struct Vacated { pages: Option<Pages>, ring: Option<DescriptorRing>, park: Option<ParkedRing>, _kit: Option<()>, owner: Option<u64>, returns: Option<()> }
 impl Vacated { fn take_park(&mut self) -> Option<ParkedRing> { self.park.take() } }
 pub struct ParkedRing { _ring: DescriptorRing, _owner: Option<FirmwarePages>, qid: u8, newest_kick: u64, work: Option<()> }
 const MAX_PARKED: usize = 2;
@@ -326,8 +331,8 @@ impl Graph {
     fn vacate_ring(&mut self) -> Option<DescriptorRing> { self.ring.take() }
     fn stamp(&self) -> Result<u32> { Ok(0) }
 }
-pub struct Binding { context: Arc<Context>, pool_alias: Option<KernelMapping>, descriptors: Option<KernelMapping> }
-pub struct Pool { id: u16, client_vm: u32, pages: Option<Pages>, cap: u32 }
+pub struct Binding { context: Arc<Context> }
+pub struct Pool { id: u16, pages: Option<Pages>, cap: u32 }
 impl Pool {
 @@POOL@@
     fn fits_capacity(&self, required: ComputeCapacity) -> bool { self.pages.is_some() && self.cap >= required.0 }
@@ -361,8 +366,7 @@ impl Queue {
         if !self.pool.serves(context.vm()) {
             return Err(EPERM);
         }
-        self.pool.client_vm = context.vm().id();
-        self.binding = Some(Binding { context, pool_alias: None, descriptors: None });
+        self.binding = Some(Binding { context });
         self.owner = Some(owner);
         self.channel_index = channel_index;
         self.rearm_for = None;
@@ -424,9 +428,9 @@ fn bound(qid: u8, owner: u64, context: &Arc<Context>, active: usize) -> Queue {
         pool_phase: PoolPhase::Populated, needs_fresh_backing: false, exit: None, owner: Some(owner),
         released: false, retirement_ready: true, quarantined: false, active: Fifo { len: active },
         replays: Fifo { len: 0 }, previous: None, source_hint: SourceHint, source_readers: AtomicU32::new(0),
-        rearm_for: None, pool: Pool { id: u16::from(qid), client_vm: context.vm().id(), pages: Some(Pages(1)), cap: 16 },
-        graph: Graph { ring: Some(DescriptorRing), m5: true },
-        binding: Some(Binding { context: context.clone(), pool_alias: None, descriptors: None }),
+        rearm_for: None, pool: Pool { id: u16::from(qid), pages: Some(Pages(context.vm().id())), cap: 16 },
+        graph: Graph { ring: Some(DescriptorRing(context.vm().id())), m5: true },
+        binding: Some(Binding { context: context.clone() }),
         release_sent_ns: None, free_list_generation: 1, released_at: 0, claims: 0, awaiting_witness: false,
         channel_index: 0, sustained: true, retained_owner: None, backing_owner: Some(owner), newest_kick: None, newest_work: None,
     }
@@ -447,7 +451,6 @@ fn vacant(qid: u8, released_at: u64) -> Queue {
     let mut queue = released(qid, 0, released_at);
     queue.pool_phase = PoolPhase::Vacant;
     queue.pool.pages = None;
-    queue.pool.client_vm = 0;
     queue.graph.ring = None;
     queue
 }
@@ -476,7 +479,10 @@ fn add_sibling(reg: &mut Registry, init: &InitData, owner: u64, context: &Arc<Co
                 reg.release_rearm(qid, owner);
                 return Ok(false);
             }
-            let (descriptor, _vacated) = reg.rearm_compute(qid, owner, &mut Some(Pages(2)), &mut Some(DescriptorRing))?;
+            let vm = context.vm().id();
+            let (descriptor, _vacated) = reg.rearm_compute(
+                qid, owner, context, &mut Some(Pages(vm)), &mut Some(DescriptorRing(vm)),
+            )?;
             assert_eq!(descriptor, PoolDescriptor(u32::from(qid)), "the re-armed queue's row is written");
             reg.bind_rearmed(qid, owner, context, channel_index)?;
             Ok(true)
@@ -526,6 +532,16 @@ fn main() {
     assert!(reg.wants_compute_sibling(B, &b, 3, req));
     assert_eq!(reg.bind_reusable_sibling(B, &b, 3, req), Ok(Some(false)), "nothing warm to bind at once");
     assert_eq!(reg.sibling_source(B, &b, req), Some(SiblingSource::Vacant(11)));
+    // A malformed reserve cannot write the pool header or transfer either view.
+    for (pool_vm, ring_vm) in [(b.vm(), c.vm()), (c.vm(), b.vm())] {
+        let mut pages = Some(Pages(pool_vm.id()));
+        let mut ring = Some(DescriptorRing(ring_vm.id()));
+        assert!(matches!(reg.rearm_compute(11, B, &b, &mut pages, &mut ring), Err(EPERM)));
+        assert!(pages.is_some() && ring.is_some());
+        let queue = reg.queue(11);
+        assert_eq!(queue.pool_phase, PoolPhase::Vacant);
+        assert!(queue.pool.pages.is_none() && queue.graph.ring.is_none());
+    }
     assert_eq!(add_sibling(&mut reg, &init, B, &b), Ok(true));
     {
         let q = reg.queue(11);
@@ -600,9 +616,8 @@ fn main() {
             q.channel_index = 0;
             q.released = false;
             q.pool_phase = PoolPhase::Vacant;
-            q.pool.pages = Some(Pages(3));
+            q.pool.pages = Some(Pages(vm));
             q.pool_phase = PoolPhase::Populated;
-            q.pool.client_vm = vm;
             q.sustained = true;
             q.active.len = 2;
         }

@@ -138,7 +138,12 @@ mod pools {
 mod vm {
     use super::*;
     pub struct Registry;
-    impl Registry { pub fn new() -> Result<Arc<Self>> { step(4)?; Ok(Arc::new(Self)) } }
+    impl Registry {
+        pub fn new(_: &object::Objects, _: &pools::Pools) -> Result<Arc<Self>> {
+            step(4)?;
+            Ok(Arc::new(Self))
+        }
+    }
 }
 mod engine { pub struct Engine; impl Engine { pub fn new() -> Self { Self } } }
 mod recovery { pub struct Recovery; impl Recovery { pub fn new() -> Self { Self } } }
@@ -302,7 +307,10 @@ def main():
                    ["git", "show", CONTROL_REF + ":drivers/gpu/drm/asahi/g15/mod.rs"],
                    cwd=ROOT, text=True))
         variants["consume-orphan-before-allocation"] = source.replace(orphan, item(old, "    pub(crate) fn orphan("))
-        variants["unguarded-registry-allocation"] = source.replace(backend, item(old, "    fn start_backend("))
+        # The historical backend built an empty registry. Use its original
+        # constructor signature for this control only, keeping the old body intact.
+        legacy = source.replace("new(_: &object::Objects, _: &pools::Pools)", "new()")
+        variants["unguarded-registry-allocation"] = legacy.replace(backend, item(old, "    fn start_backend("))
         variants["ignore-pmp-readiness-error"] = source.replace(
             "let ret = unsafe { boot::glue::asahi_g15_pmp_ready() };",
             "let _ret = unsafe { boot::glue::asahi_g15_pmp_ready() }; let ret = 0;")

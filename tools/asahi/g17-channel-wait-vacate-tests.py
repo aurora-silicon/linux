@@ -180,18 +180,9 @@ const EIO: i32 = -5;
 const EAGAIN: i32 = -11;
 const ENODEV: i32 = -19;
 const ENOSPC: i32 = -28;
-const GFP_KERNEL: () = ();
+static RECLAIM_BATCHES: AtomicUsize = AtomicUsize::new(0);
 const MSG_CONTROL_NOTIFY: u32 = 1;
 type Result<T = ()> = std::result::Result<T, i32>;
-
-struct KVec<T>(Vec<T>);
-impl<T> KVec<T> {
-    fn with_capacity(cap: usize, _: ()) -> Result<Self> { Ok(Self(Vec::with_capacity(cap))) }
-    fn push(&mut self, val: T, _: ()) -> Result { self.0.push(val); Ok(()) }
-    fn len(&self) -> usize { self.0.len() }
-    fn sort_unstable(&mut self) where T: Ord { self.0.sort_unstable(); }
-    fn iter(&self) -> std::slice::Iter<'_, T> { self.0.iter() }
-}
 
 fn now_ns() -> u64 { 1_000_000_000 }
 fn fence(_: Ordering) {}
@@ -342,7 +333,11 @@ struct DeferredBatch {
     bindings: Vec<u32>,
 }
 impl DeferredBatch {
-    fn reclaim() -> Result<Self> { Ok(Self { render: vec![], vacated: vec![], bindings: vec![] }) }
+    fn empty() -> Self { Self { render: vec![], vacated: vec![], bindings: vec![] } }
+    fn reclaim() -> Result<Self> {
+        RECLAIM_BATCHES.fetch_add(1, Ordering::SeqCst);
+        Ok(Self::empty())
+    }
     fn finish(self) {}
 }
 
@@ -491,6 +486,9 @@ fn main() {
         assert!(q11.release_sent, "forced pool qid=11 must publish release immediately");
     }
 
+    assert_eq!(RECLAIM_BATCHES.load(Ordering::SeqCst), 0,
+        "a channel wait must not allocate a reclaim batch");
+
     // 3. Backing-pressure wait (reclaim_backing=true) still evicts warm idle compute pools.
     {
         let b = make_backend(vec![
@@ -509,6 +507,9 @@ fn main() {
             assert!(q.release_sent, "backing-pressure wait must vacate warm pool qid={}", q.qid);
         }
     }
+
+    assert_eq!(RECLAIM_BATCHES.load(Ordering::SeqCst), 1,
+        "SUBMIT must provide room for vacated pool backing");
 
     // 4. rebind_compute() marks an undersized same-VM released pool when no fresh QID fits,
     //    and reclaim_capacity(false) then publishes its release immediately.
@@ -562,6 +563,30 @@ fn main() {
         let q10 = fw.queues.compute[0].as_ref().unwrap().queue.as_deref().unwrap();
         assert!(q10.owner().is_none(), "stolen channel must be detached");
         assert!(q10.needs_fresh_backing(), "stolen undersized same-VM channel must require fresh backing");
+    }
+
+    // More candidates than the release budget, including a forced pool
+    // and equal timestamps. Later entries displace earlier, newer ones.
+    {
+        let mut forced = Queue::idle_released(16, 1, 16, 600);
+        forced.require_fresh_backing();
+        let b = make_backend(vec![
+            Queue::idle_released(15, 1, 16, 300),
+            Queue::idle_released(14, 1, 16, 200),
+            Queue::idle_released(13, 1, 16, 200),
+            Queue::idle_released(12, 1, 16, 200),
+            Queue::idle_released(11, 1, 16, 100),
+            forced,
+        ], false);
+        let mut state = b.shared.state.lock();
+        let registry = &mut state.as_deref_mut().unwrap().queues;
+        assert_eq!(registry.vacate_idle_pools(&InitData, 0, now_ns(), 0).unwrap(),
+                   (4, Some(Registry::POOL_RETRY_NS)));
+        let sent: Vec<_> = registry.compute.iter().flatten()
+            .filter_map(|entry| entry.queue.as_deref())
+            .filter(|q| q.release_sent).map(|q| q.qid()).collect();
+        assert_eq!(sent, [13, 12, 11, 16], "release the four oldest (timestamp, QID) keys");
+        assert_eq!(registry.vacate_idle_pools(&InitData, 0, now_ns(), 0).unwrap(), (2, None));
     }
 
     println!("PASS channel-occupancy waits spare warm compute pools, publish forced releases, and handle undersized same-VM pools");

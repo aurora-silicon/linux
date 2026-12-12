@@ -680,6 +680,7 @@ impl KernelMapping {
         // As in map_at_with_guards, the fallible allocator operation must not
         // own DMA-reservation references whose Drop would reacquire this lock.
         let node = anchor.0.as_mut().split_tail(size as u64, KernelMappingInner {
+            root: inner.ttb(),
             owner: owner_ref.clone(), uat_inner: inner.uat_inner.clone(), prot,
             bo: None, _gem: None, offset: self.0.offset, mapped_size: size, private: None,
         });

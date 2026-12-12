@@ -97,21 +97,6 @@ fn errno(result: &Result) -> i32 {
     }
 }
 
-/// Queues `job`'s completion once. Without memory for the entry the job stays referenced
-/// forever and never completes (logged).
-pub(crate) fn push_completion(done: &mut Completions, job: &Arc<Job>, result: Result) {
-    if done.iter().any(|(queued, _)| Arc::ptr_eq(queued, job)) {
-        return;
-    }
-    if done.push((job.clone(), result), GFP_KERNEL).is_err() {
-        pr_err!(
-            "G15: no memory to complete job {}; it is retained\n",
-            job.id
-        );
-        core::mem::forget(job.clone());
-    }
-}
-
 /// Hang and recovery state.
 pub(crate) struct Recovery {
     /// Host deadline and compute no-progress deadline, monotonic ns; [`logic::EXPIRED`] (0)
@@ -471,7 +456,7 @@ impl Firmware {
         self.fail_all_vms(EIO);
         let pending = core::mem::take(&mut self.engine.pending);
         for job in pending.iter() {
-            push_completion(done, job, Err(EIO));
+            done.push(job, Err(EIO));
             // A partly published job already ran commands: its owners stay retained.
             if self.job_partly_published(job) {
                 self.retain(job);
@@ -487,7 +472,7 @@ impl Firmware {
         self.engine.pmp_floor.report(false);
         for flight in flights.iter() {
             for job in Iterator::chain(core::iter::once(&flight.job), flight.group.iter()) {
-                push_completion(done, job, Err(error));
+                done.push(job, Err(error));
                 self.retain(job);
             }
         }
@@ -505,7 +490,7 @@ impl Firmware {
         {
             return;
         }
-        if self.engine.retained.push(job.clone(), GFP_KERNEL).is_err() {
+        if self.engine.retained.push(job.clone(), GFP_NOWAIT).is_err() {
             core::mem::forget(job.clone());
         }
     }
@@ -722,57 +707,13 @@ impl Firmware {
         (error, recovered)
     }
 
-    /// Deadline-bounded PB backing refill for the recovery drain so post-resume growth cannot
-    /// stall permanently on reserve exhaustion while still honoring `deadline_ns`.
-    fn refill_backing_until(&mut self, deadline_ns: u64) {
-        let render = (0..self.engine.flights.len()).any(|i| self.receipts(i).renders != 0);
-        if self.recovery.reinit && !render {
-            return;
-        }
-        while self.pools.ledger.refill_due() && super::engine::now_ns() < deadline_ns {
-            let result = (|| -> Result {
-                let gem = self.pools.back_one_chunk()?;
-                let i = self.pools.chunk_count() - 1;
-                for flight in self.engine.flights.iter() {
-                    flight.job.vm.map_chunk(i, gem.clone())?;
-                }
-                Ok(())
-            })();
-            match result {
-                Ok(()) => {
-                    self.pools.ledger.back_chunk();
-                    self.pools.stats.refills += 1;
-                }
-                Err(e) => {
-                    let backed = self.pools.backed_chunks();
-                    if self.pools.chunk_count() > backed {
-                        for flight in self.engine.flights.iter() {
-                            flight.job.vm.unmap_heap_above(backed);
-                        }
-                        self.pools.truncate_chunks(backed);
-                    }
-                    dev_warn!(
-                        self.dev(),
-                        "PB heap: drain backing chunk {} failed: {} ({} of {} blocks posted)\n",
-                        backed,
-                        e.to_errno(),
-                        self.pools.ledger.posted,
-                        self.pools.ledger.backed
-                    );
-                    return;
-                }
-            }
-        }
-    }
-
     /// Bounded PB growth answer loop for the recovery drain: stops before posting once
     /// `deadline_ns` has elapsed, the firmware halted, the transport failed, or the DEVCTL ring
-    /// has an unconsumed record, bounds every DEVCTL 7 wait and backing refill to `deadline_ns`,
+    /// has an unconsumed record, bounds every DEVCTL 7 wait to `deadline_ns`,
     /// and returns `(acknowledged_replies, devctl_failed)`.
     fn answer_growth_drain(&mut self, deadline_ns: u64) -> (u64, bool) {
         let before = self.pools.stats.replies_ok;
         let mut devctl_failed = false;
-        let mut waited = false;
         let queued = self.events.grow.len();
         for _ in 0..queued {
             if super::engine::now_ns() >= deadline_ns
@@ -807,8 +748,6 @@ impl Firmware {
                     if self.events.grow.insert_within_capacity(0, request).is_err() {
                         self.pools.stats.bad += 1;
                     }
-                    waited = true;
-                    self.refill_backing_until(deadline_ns);
                     break;
                 }
                 Err(e) => {
@@ -823,14 +762,6 @@ impl Firmware {
                     );
                 }
             }
-        }
-        if !devctl_failed
-            && !waited
-            && super::engine::now_ns() < deadline_ns
-            && self.transport_error().is_none()
-            && !self.init.halted().unwrap_or(true)
-        {
-            self.refill_backing_until(deadline_ns);
         }
         (self.pools.stats.replies_ok.saturating_sub(before), devctl_failed)
     }

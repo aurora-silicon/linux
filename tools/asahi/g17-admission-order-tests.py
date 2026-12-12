@@ -490,8 +490,12 @@ def release_fixture():
     pending = '\n'.join(item(teardown, name) for name in [
         'pub(crate) fn new(', 'pub(crate) fn releasing(', 'fn find(', 'fn insert(',
         'pub(crate) fn close(', 'pub(crate) fn take_consumed('])
+    compute = (ROOT / 'runtime.rs').read_text()
+    reclaim = item(compute, 'fn reclaim_compute_spare(')
+    assert 'reclaim_compute_spare()' in item(compute, 'fn reserve_compute_reclaiming(')
+    assert 'reclaim_compute_spare()' in item(compute, 'fn build_compute(')
     runtime = '\n'.join(item(render, name) for name in [
-        'pub(super) fn reclaim_unused_render_spare(',
+        'pub(super) fn reclaim_unused_render_spare(', 'pub(super) fn take_unused_render_spare(',
         'pub(super) fn hold_render_slot(', 'pub(super) fn sync_render_holds(',
         'fn render_slot_held(']).replace('pub(super) fn', 'pub fn').replace('KBox::into_inner(pair).park()', '(*pair).park()')
     render_state = '\n'.join(item(render_exit, name) for name in [
@@ -592,6 +596,7 @@ mod g17 {
         pub fn now_ns() -> u64 { 1 }
         pub struct Active { pub stamps_owed: bool }
         pub struct Pair {
+            pub warm: bool,
             pub quarantined: bool,
             pub active: Vec<Active>,
             pub context: Arc<Context>,
@@ -603,21 +608,50 @@ mod g17 {
             pub fn release_owner(&mut self) { self.owner = None; }
             pub fn detachable(&self) -> Result<bool> { Ok(!self.quarantined && self.active.is_empty()) }
             pub fn reusable(&self) -> Result<bool> { Ok(self.owner.is_none() && self.detachable()?) }
-            pub fn can_yield_unused(&self) -> Result<bool> { Ok(false) }
+            pub fn can_yield_unused(&self) -> Result<bool> { Ok(self.warm) }
             pub fn buffer_id(&self) -> u8 { 0 }
             pub fn park(self) -> ((), ()) { ((), ()) }
         }
         #[derive(Clone, Copy)]
         pub struct Qid(pub u8);
         impl Qid { pub fn qid(self) -> u8 { self.0 } }
-        pub struct Qids;
+        #[derive(Default)]
+        pub struct Qids { pub unpublished: bool, pub fail: bool, pub cancelled: usize }
         impl Qids {
-            pub fn can_cancel_unpublished(&self, _: Qid) -> bool { false }
-            pub fn cancel_unpublished(&mut self, _: Qid) -> Result { Ok(()) }
+            pub fn can_cancel_unpublished(&self, _: Qid) -> bool { self.unpublished }
+            pub fn cancel_unpublished(&mut self, _: Qid) -> Result {
+                if self.fail { return Err(EIO); }
+                self.cancelled += 1;
+                Ok(())
+            }
+        }
+        pub static FAIL_WORK: AtomicBool = AtomicBool::new(false);
+        pub static CLEANUP: Mutex<Vec<UnusedRenderSpare>> = Mutex::new(Vec::new());
+        const GFP_NOWAIT: bool = true;
+        const GFP_KERNEL: bool = false;
+        pub struct ReclaimedSpare(Option<UnusedRenderSpare>);
+        impl ReclaimedSpare {
+            fn new_with_flags(value: Option<UnusedRenderSpare>, nowait: bool) -> Result<Self> {
+                assert!(nowait, "cleanup allocation can reclaim");
+                if FAIL_WORK.swap(false, Ordering::SeqCst) { return Err(crate::ENOMEM); }
+                Ok(Self(value))
+            }
+        }
+        impl std::ops::Deref for ReclaimedSpare {
+            type Target = Option<UnusedRenderSpare>;
+            fn deref(&self) -> &Self::Target { &self.0 }
+        }
+        impl std::ops::DerefMut for ReclaimedSpare {
+            fn deref_mut(&mut self) -> &mut Self::Target { &mut self.0 }
+        }
+        impl Drop for ReclaimedSpare {
+            fn drop(&mut self) {
+                if let Some(spare) = self.0.take() { CLEANUP.lock().unwrap().push(spare); }
+            }
         }
         pub struct Buffers;
         impl Buffers { pub fn unreserve_owner(&mut self, _: u8) -> Result { Ok(()) } }
-        pub struct UnusedRenderSpare { _entry: Option<Entry>, _binding: Option<()> }
+        pub struct UnusedRenderSpare { entry: Option<Entry>, _binding: Option<()> }
         pub struct Reservation { pub owner: u64, pub ids: [Qid; 2] }
         pub struct Entry {
             pub reservation: Reservation,
@@ -651,6 +685,7 @@ mod g17 {
             pub buffers: Buffers,
         }
         impl Registry {
+            pub """ + reclaim + r"""
             pub fn release_compute(&mut self, _: u64) -> Result { Ok(()) }
             pub fn close_reserve(&mut self, _: u64) -> Option<()> { None }
             pub fn note_build_room(&self) {}
@@ -750,6 +785,7 @@ fn device(pairs: &[(usize, &Arc<Context>)]) -> Arc<Shared> {
             reservation: Reservation { owner: owner(*slot), ids: [Qid((*slot * 2) as u8), Qid((*slot * 2 + 1) as u8)] },
             context: Some((*context).clone()),
             pair: Some(Box::new(Pair {
+                warm: false,
                 quarantined: false,
                 active: Vec::new(),
                 context: (*context).clone(),
@@ -774,7 +810,7 @@ fn device(pairs: &[(usize, &Arc<Context>)]) -> Arc<Shared> {
             entries,
         },
         teardown: g17::teardown::Pending::new().unwrap(),
-        qids: Qids,
+        qids: Qids::default(),
         buffers: Buffers,
     };
     Arc::new(Shared { state: DeviceLock(Mutex::new(Some(Box::new(Firmware { queues, recovery: Recovery })))), channels: Channels })
@@ -1022,7 +1058,44 @@ fn spare_detach_keeps_exit_kill_ownership() {
     });
 }
 
+// Model a worker that cannot unmap until the publisher has returned.
+// Even a failed cancellation must leave the context held by that worker.
+fn compute_spare_cleanup() {
+    use g17::runtime::{CLEANUP, FAIL_WORK};
+    for fail in [false, true] {
+        let ctx = context(0x50);
+        let shared = device(&[(2, &ctx)]);
+        with(&shared, |firmware| {
+            let queues = &mut firmware.queues;
+            queues.admission.state.lock().released |= bit(2);
+            queues.render.entries[2].as_mut().unwrap().pair.as_mut().unwrap().warm = true;
+            assert!(queues.reclaim_compute_spare().unwrap().is_none(), "published IDs must stay");
+            queues.qids.unpublished = true;
+            FAIL_WORK.store(true, SeqCst);
+            assert!(matches!(queues.reclaim_compute_spare(), Err(ENOMEM)));
+            assert!(queues.render.entries[2].is_some());
+            assert_eq!(queues.admission.state.lock().owners[2], owner(2));
+            assert_eq!(queues.qids.cancelled, 0);
+            queues.qids.fail = fail;
+            let result = queues.reclaim_compute_spare();
+            if fail {
+                assert!(matches!(result, Err(EIO)));
+            } else {
+                assert!(matches!(result, Ok(Some(_))));
+                assert_eq!(queues.qids.cancelled, 2);
+            }
+            assert!(queues.render.entries[2].is_none());
+        });
+        assert!(Arc::strong_count(&ctx) > 1, "publisher released render mappings inline");
+        let mut worker = CLEANUP.lock().unwrap();
+        assert_eq!(worker.len(), 1);
+        worker.clear();
+        assert_eq!(Arc::strong_count(&ctx), 1);
+    }
+}
+
 fn main() {
+    compute_spare_cleanup();
     closed_owner_release();
     failed_close_is_redone();
     work_and_lent_pairs();
@@ -1034,6 +1107,10 @@ fn main() {
 
 # Each drops one part of the runtime's hold rule.
 RELEASE_MUTATIONS = {
+    'spare-reclaims': ('ReclaimedSpare::new_with_flags(None, GFP_NOWAIT)',
+                       'ReclaimedSpare::new_with_flags(None, GFP_KERNEL)'),
+    'spare-inline-error': ('self.take_unused_render_spare(None, true, &mut spare)?;',
+                           '*spare = self.reclaim_unused_render_spare(None, true)?;'),
     'spare-detach-reassigns': ('let claimed = if detach {\n                    self.admission\n                        .release_unused_sibling(slot as u8, expected, true)\n                } else {\n                    self.admission\n                        .reassign_unused_spare(slot as u8, expected, owner)\n                };',
                                'let claimed = self.admission.reassign_unused_spare(slot as u8, expected, owner);'),
     'hold-ignores-release': ('pair.unreusable_work() || teardown.releasing(pair.context())', 'pair.unreusable_work()'),

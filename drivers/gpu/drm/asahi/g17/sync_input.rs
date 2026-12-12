@@ -591,6 +591,74 @@ pub(super) fn retired_source_complete(
     retired && !pending_publication()
 }
 
+/// Scratch shared by the direct and device-mutex publication attempts of one
+/// command. A source can span several physical queues, so one slot per source
+/// is insufficient. Each queue contributing a hold covers at least one member.
+#[derive(Default)]
+pub(super) struct SourceStorage {
+    pub(super) holds: KVec<(u8, Hold)>,
+    pub(super) native: KVec<NativeWait>,
+    pub(super) deps: KVec<super::queue::compute::SourceDependency>,
+    pub(super) snapshots: KVec<super::fence::PublishedSource>,
+}
+
+impl SourceStorage {
+    fn new(sources: &[Source]) -> Result<Self> {
+        let mut total = 0usize;
+        let mut largest = 0usize;
+        for source in sources {
+            let count = usize::from(source.submission.source_members());
+            total = total.checked_add(count).ok_or(EOVERFLOW)?;
+            largest = largest.max(count);
+        }
+        // Native waits fold by QID. The other two lists are drained after
+        // each source. Single-member snapshots are read directly.
+        let waits = total.min(super::kick::COMPUTE_CHANNELS);
+        let snapshots = if largest > 1 { largest } else { 0 };
+        Ok(Self {
+            holds: KVec::with_capacity(total, GFP_KERNEL_ACCOUNT)?,
+            native: KVec::with_capacity(waits, GFP_KERNEL_ACCOUNT)?,
+            deps: KVec::with_capacity(largest, GFP_KERNEL_ACCOUNT)?,
+            snapshots: KVec::with_capacity(snapshots, GFP_KERNEL_ACCOUNT)?,
+        })
+    }
+}
+
+struct SourceReserve {
+    available: Option<SourceStorage>,
+    released: bool,
+}
+
+/// Take the storage out under a short lock. No lock nests over the producer
+/// queues, the device lock, or the port. An abandoned attempt returns all
+/// its reader loans, including those in partially resolved dependencies.
+pub(super) struct SourceLease<'a> {
+    reserve: &'a Mutex<SourceReserve>,
+    pub(super) storage: SourceStorage,
+    published: bool,
+}
+
+impl SourceLease<'_> {
+    pub(super) fn commit(mut self) {
+        self.published = true;
+    }
+}
+
+impl Drop for SourceLease<'_> {
+    fn drop(&mut self) {
+        self.storage.deps.clear();
+        self.storage.native.clear();
+        self.storage.snapshots.clear();
+        let mut reserve = self.reserve.lock();
+        // A direct kick can retire between dropping its queue lock and
+        // committing the loans here. Never restore a retired command's holds.
+        if !self.published || reserve.released {
+            self.storage.holds.clear();
+        }
+        reserve.available = Some(core::mem::take(&mut self.storage));
+    }
+}
+
 #[pin_data]
 pub(super) struct Sources {
     inputs: KVec<Fence>,
@@ -604,7 +672,7 @@ pub(super) struct Sources {
     chained_timestamp_waits: KVec<Fence>,
     chained: KVec<Arc<Submission>>,
     #[pin]
-    holds: Mutex<KVec<Hold>>,
+    reserve: Mutex<SourceReserve>,
 }
 impl Sources {
     pub(super) fn new(
@@ -614,6 +682,8 @@ impl Sources {
         publication_waits: KVec<Fence>,
         chain: Chain,
     ) -> Result<Arc<Self>> {
+        // On allocation failure the submitter keeps its normal host waits.
+        let storage = SourceStorage::new(&sources)?;
         CONVERTED.fetch_add(1, Ordering::Relaxed);
         if !publication_waits.is_empty() { PENDING.fetch_add(1, Ordering::Relaxed); }
         let Chain { links, timestamp_waits: chained_timestamp_waits, submissions: chained } = chain;
@@ -621,7 +691,10 @@ impl Sources {
             inputs, sources, coalesced_errors, publication_waits,
             links <- new_mutex!(links, "G17 source publication links"),
             chained_timestamp_waits, chained,
-            holds <- new_mutex!(KVec::new(), "G17 source binding loans"),
+            reserve <- new_mutex!(
+                SourceReserve { available: Some(storage), released: false },
+                "G17 source binding loans"
+            ),
         }), GFP_KERNEL)
     }
     /// The pending publications the consumer's own publication must be chained behind. Taken
@@ -645,11 +718,22 @@ impl Sources {
         for submission in &self.coalesced_errors { submission.source_status()?; }
         Ok(())
     }
-    pub(super) fn set_holds(&self, holds: KVec<Hold>) {
-        let old = core::mem::replace(&mut *self.holds.lock(), holds);
-        drop(old);
+    pub(super) fn borrow_storage(&self) -> Result<SourceLease<'_>> {
+        let mut reserve = self.reserve.lock();
+        if reserve.available.as_ref().is_some_and(|storage| !storage.holds.is_empty()) {
+            return Err(EAGAIN);
+        }
+        let storage = reserve.available.take().ok_or(EAGAIN)?;
+        reserve.released = false;
+        Ok(SourceLease { reserve: &self.reserve, storage, published: false })
     }
-    pub(super) fn release(&self) { self.set_holds(KVec::new()); }
+    pub(super) fn release(&self) {
+        let mut reserve = self.reserve.lock();
+        reserve.released = true;
+        if let Some(storage) = &mut reserve.available {
+            storage.holds.clear();
+        }
+    }
 }
 
 

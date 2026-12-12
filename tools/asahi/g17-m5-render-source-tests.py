@@ -283,7 +283,7 @@ def structural(mutation):
             'merged.insert_kick_order(dependency)?;',
             'self.publish_compute_raw(', 'if packet.is_published() {',
             'if is_render || is_multi {', 'source.submission.note_firmware_consumer();',
-            'sources.set_holds(holds);')
+            'lease.commit();')
 
     enqueue = item(queue, '    fn enqueue(')
     ordered('queue/mod.rs', enqueue,
@@ -442,6 +442,7 @@ def build_rust_harness(mutation):
                               'if !self.firmware_source || !self.enqueued.load(Ordering::Acquire) {',
                               'if !self.firmware_source {',
                               mutation, 'ready-before-enqueued')
+    sub_clear_published = item(sub_impl, 'pub(super) fn clear_published(&self) {')
     sub_set_published = item(sub_impl, 'pub(super) fn set_published(&self, source: PublishedSource) {')
     sub_set_published_multi = item(sub_impl, 'fn set_published_multi(&self, source: PublishedSource) {')
     sub_set_published_multi = mutate(
@@ -542,6 +543,16 @@ struct PublishedSource {{
     epoch: u64, published: u64, dependency: KickDependency, stamp_va: u64,
     execution_share: u64, readers: Arc<AtomicU32>, render: bool,
 }}
+trait ReservedPush<T> {{
+    fn push_reserved(&mut self, value: T) -> Result;
+}}
+impl<T> ReservedPush<T> for Vec<T> {{
+    fn push_reserved(&mut self, value: T) -> Result {{
+        if self.len() == self.capacity() {{ return Err(EIO); }}
+        self.push(value);
+        Ok(())
+    }}
+}}
 struct SubState {{
     work: Option<()>,
     ready: Option<Fence>,
@@ -579,7 +590,7 @@ impl Submission {{
             state: Mutex::new(SubState {{
                 work: if source_members == 1 {{ Some(()) }} else {{ None }},
                 ready: None, ready_compute: None, published: None,
-                published_multi: Vec::new(), published_multi_epoch: 0, published_multi_count: 0,
+                published_multi: Vec::with_capacity(usize::from(source_members)), published_multi_epoch: 0, published_multi_count: 0,
                 released: false,
             }}),
             vm_status: Some(()),
@@ -604,15 +615,7 @@ impl Submission {{
     fn is_multi_member(&self) -> bool {{ self.source_members > 1 }}
     fn unretired_members(&self) -> u8 {{ self.unretired.load(Ordering::Acquire) }}
     fn mark_enqueued(&self) {{ self.enqueued.store(true, Ordering::Release); }}
-    fn clear_published(&self) {{
-        self.published_epoch.store(0, Ordering::Release);
-        self.multi_published_any.store(false, Ordering::Release);
-        let mut s = self.state.lock().unwrap();
-        s.published = None;
-        s.published_multi.clear();
-        s.published_multi_count = 0;
-        s.published_multi_epoch = 0;
-    }}
+    {host(sub_clear_published)}
     fn source_status(&self) -> Result<bool> {{
         if self.failed.load(Ordering::Acquire) || self.error.load(Ordering::Acquire) != 0 {{
             return Err(PRODUCER_FAILED);
@@ -633,8 +636,8 @@ impl Submission {{
     }}
     {host(sub_ready_fences)}
     {host(sub_set_published)}
-    {host(sub_set_published_multi).replace("else if state.published_multi.push(source, GFP_KERNEL).is_err() {\n            self.published_epoch.store(0, Ordering::Release);\n            return;\n        }", "else { state.published_multi.push(source); }")}
-    {host(sub_published_sources).replace("KVec<PublishedSource>", "Vec<PublishedSource>").replace("return out.push(source.clone(), GFP_KERNEL).is_ok();", "out.push(source.clone()); return true;").replace("if out.reserve(state.published_multi.len(), GFP_KERNEL).is_err() {\n            return false;\n        }", "out.reserve(state.published_multi.len());").replace("if out.push_within_capacity(source.clone()).is_err() {\n                out.clear();\n                return false;\n            }", "out.push(source.clone());")}
+    {host(sub_set_published_multi).replace("push_within_capacity", "push_reserved")}
+    {host(sub_published_sources).replace("KVec<PublishedSource>", "Vec<PublishedSource>").replace("push_within_capacity", "push_reserved")}
     {host(sub_set_ready)}
 }}
 struct FakeAggregate(Arc<Submission>);
@@ -1000,7 +1003,7 @@ fn main() {{
     }});
     assert!(sub2.published_source(7).is_none(), "multi-member source must not publish a single-kick snapshot");
     assert!(!sub2.has_published_epoch(7), "partial multi-member source must not expose published_epoch before all members publish");
-    let mut multi_out = Vec::new();
+    let mut multi_out = Vec::with_capacity(2);
     assert!(!sub2.published_sources(7, &mut multi_out));
     sub2.set_published(PublishedSource {{
         epoch: 7, published: 100, dependency: KickDependency {{ qid: 6, kick: 100 }}, stamp_va: 0,
@@ -1008,6 +1011,19 @@ fn main() {{
     }});
     assert!(sub2.has_published_epoch(7), "complete multi-member source exposes published_epoch");
     assert!(sub2.published_sources(7, &mut multi_out));
+    assert_eq!(multi_out.len(), 2);
+    let mut short = Vec::with_capacity(1);
+    assert!(!sub2.published_sources(7, &mut short));
+    assert!(short.is_empty(), "a truncated snapshot cannot escape");
+    let original = sub2.state.lock().unwrap().published_multi.as_ptr();
+    sub2.clear_published();
+    assert!(!sub2.has_published_epoch(7));
+    for mut snapshot in multi_out.drain(..) {{
+        snapshot.epoch = 8;
+        sub2.set_published(snapshot);
+    }}
+    assert_eq!(sub2.state.lock().unwrap().published_multi.as_ptr(), original);
+    assert!(sub2.published_sources(8, &mut multi_out));
     assert_eq!(multi_out.len(), 2);
     assert!(sub2.published_source(7).is_none(), "single-kick published_source remains None for multi-member");
     sub2.state.lock().unwrap().work = None;
@@ -1023,7 +1039,7 @@ fn main() {{
     let m0 = Member::new(&sub2);
     let m1 = Member::new(&sub2);
     m0.note_retired();
-    assert!(!sub2.has_published_epoch(7), "partial retirement must invalidate multi-member snapshot");
+    assert!(!sub2.has_published_epoch(8), "partial retirement must invalidate multi-member snapshot");
     assert_eq!(sub2.unretired_members(), 1);
     assert_eq!(sub2.source_status(), Ok(false), "retiring member 0 of 2 must not mark submission retired");
     m0.note_retired();

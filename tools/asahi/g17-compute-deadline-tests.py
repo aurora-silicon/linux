@@ -109,7 +109,7 @@ const PRODUCER_FAILED:i32=ECANCELED;
 #[derive(Default)]struct DeferredBatch{failed:usize}
 type PublicationBatch<'a>=DeferredBatch;
 impl DeferredBatch{
- fn publication()->Result<Self>{Ok(Self::default())}
+ fn publication()->Result<Self>{panic!("admission allocated a second batch")}
  fn ensure(&mut self)->Result<&mut DeferredBatch>{Ok(self)}
  fn is_idle(&self)->bool{self.failed==0}
  fn finish(&mut self){
@@ -175,9 +175,10 @@ impl Backend{
   assert!(spent.iter().sum::<u64>()<=total+1,"waits are timed once each");
   REPORTED.store(most,Ordering::SeqCst);
  }
- // The real ensure_compute forwards the original context into this allocation
- // boundary. Each success loses its binding before the publication mutex.
- fn build_compute(&self,_:usize,admission:&Admission<'_>)->Result{
+ // Admission hands the drained batch to the builder. Each success loses
+ // its binding before the publication mutex.
+ fn build_compute(&self,_:usize,admission:&Admission<'_>,deferred:&mut DeferredBatch)->Result{
+  assert!(deferred.is_idle(),"admission left the publication batch busy");
   admission.check()?;CALLS.fetch_add(1,Ordering::SeqCst);advance(500_000_000);Ok(())
  }
 ''' + ensure + '\n' + packet + r'''
@@ -240,11 +241,11 @@ fn main(){
  let check=||Ok(());NOW.store(WORK_RING_WAIT_NS,Ordering::SeqCst);
  let admission=Admission::new(WORK_RING_WAIT_NS,&check);
  assert!(matches!(b.shared.preparations.enter_until(&admission),Err(EBUSY)),"spent budget before available gate");
- assert_eq!(b.ensure_compute(0,&admission),Err(EBUSY),"spent budget before nested admission");
+ assert_eq!(b.ensure_compute(0,&admission,&mut DeferredBatch::default()),Err(EBUSY),"spent budget before nested admission");
  // A pending drain witness extends a shorter admission to the recovery wait.
  MODE.store(2,Ordering::SeqCst);NOW.store(0,Ordering::SeqCst);
  let admission=Admission::new(WORK_RING_WAIT_NS,&check);
- assert_eq!(b.ensure_compute(0,&admission),Err(EBUSY));
+ assert_eq!(b.ensure_compute(0,&admission,&mut DeferredBatch::default()),Err(EBUSY));
  assert!(now_ns()>=RECOVERY_WAIT_NS&&now_ns()<=RECOVERY_WAIT_NS+10_000_000,"a pending witness waits out the recovery extension");
  for cancel in [false,true] {
   NOW.store(0,Ordering::SeqCst);CLOSED.store(true,Ordering::SeqCst);
@@ -300,6 +301,10 @@ def main():
         ('publication-unchecked', source.replace(CHECK_PUBLICATION, 'deferred.finish();'), 'failed predecessor'),
         ('untimed-publication', source.replace('admission.timed(wait, || self.wait_release(progress, observed, &admission))?;', 'self.wait_release(progress, observed, &admission)?;'), 'the report names the wait'),
     ]
+    mutants.append(('allocate-admission-batch', source.replace(
+        'Backend::ensure_compute(self, required, &admission, deferred)',
+        'Backend::ensure_compute(self, required, &admission, &mut DeferredBatch::publication()?)'),
+        'admission allocated a second batch'))
     # Bind the old unbounded mutant with the review's eventual cancellation.
     mutants[1] = (mutants[1][0], mutants[1][1].replace('for mode in 0..4 {', 'CANCEL.store(PUBLICATION_WAIT_NS+10_000_000_000,Ordering::SeqCst);\n for mode in 0..4 {'), mutants[1][2])
     with tempfile.TemporaryDirectory(prefix='g17-compute-deadline-') as tmp:

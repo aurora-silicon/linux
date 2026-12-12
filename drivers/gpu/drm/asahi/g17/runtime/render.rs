@@ -96,7 +96,7 @@ impl Entry {
 
 /// Unpublished objects removed together, then destroyed outside the device lock.
 pub(super) struct UnusedRenderSpare {
-    _entry: Option<Entry>,
+    entry: Option<Entry>,
     _binding: Option<crate::g17::queue::render::RetiredBinding>,
 }
 
@@ -360,8 +360,21 @@ impl Registry {
         owner: Option<u64>,
         require_ids: bool,
     ) -> Result<Option<UnusedRenderSpare>> {
+        let mut removed = None;
+        self.take_unused_render_spare(owner, require_ids, &mut removed)?;
+        Ok(removed)
+    }
+
+    /// Transfer the entry to the caller before the first fallible cancellation.
+    /// Compute supplies a deferred slot so even an error cannot unmap inline.
+    pub(super) fn take_unused_render_spare(
+        &mut self,
+        owner: Option<u64>,
+        require_ids: bool,
+        removed: &mut Option<UnusedRenderSpare>,
+    ) -> Result {
         if owner.is_some_and(|owner| owner == 0 || self.admission.owns_live_slot(owner)) {
-            return Ok(None);
+            return Ok(());
         }
         // Prefer an empty reservation or an already parked channel, then a
         // reusable or warmed unpublished pair, then an idle drained published
@@ -452,8 +465,11 @@ impl Registry {
                     continue;
                 }
                 if owner.is_none() {
-                    let entry = self.render.take_entry(slot);
-                    if let Some(entry) = entry.as_ref() {
+                    let spare = removed.insert(UnusedRenderSpare {
+                        entry: self.render.take_entry(slot),
+                        _binding: None,
+                    });
+                    if let Some(entry) = &spare.entry {
                         for id in entry.reservation.ids {
                             self.qids.cancel_unpublished(id)?;
                         }
@@ -462,10 +478,7 @@ impl Registry {
                         }
                         self.note_build_room();
                     }
-                    return Ok(Some(UnusedRenderSpare {
-                        _entry: entry,
-                        _binding: None,
-                    }));
+                    return Ok(());
                 }
                 let mut binding = None;
                 if warm {
@@ -483,13 +496,14 @@ impl Registry {
                     entry.pair.as_mut().ok_or(EIO)?.release_owner();
                     self.hold_render_slot(slot);
                 }
-                return Ok(Some(UnusedRenderSpare {
-                    _entry: None,
+                *removed = Some(UnusedRenderSpare {
+                    entry: None,
                     _binding: binding,
-                }));
+                });
+                return Ok(());
             }
         }
-        Ok(None)
+        Ok(())
     }
 
     /// Slots whose live-sibling claim can be dropped under admission's lock
@@ -617,7 +631,7 @@ impl Registry {
                         self.note_build_room();
                     }
                     return Ok(Some(UnusedRenderSpare {
-                        _entry: entry,
+                        entry,
                         _binding: None,
                     }));
                 }
@@ -638,7 +652,7 @@ impl Registry {
                     self.hold_render_slot(slot);
                 }
                 return Ok(Some(UnusedRenderSpare {
-                    _entry: None,
+                    entry: None,
                     _binding: binding,
                 }));
             }
@@ -2024,7 +2038,7 @@ impl RenderState {
             if let Some((matched, dep)) =
                 pair.source_dependency_counted(source, status, epoch, consumer)?
             {
-                out.push(dep, GFP_KERNEL)?;
+                out.push_within_capacity(dep).map_err(|_| EIO)?;
                 total += matched;
             }
         }
