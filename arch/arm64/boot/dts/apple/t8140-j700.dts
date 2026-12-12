@@ -2117,11 +2117,11 @@
  * boot. The NAND temperature is described above as Storage (NAND).
  */
 &smc_hwmon {
-	/delete-node/ power-PMVR;
-	/delete-node/ power-PHPC;
-	/delete-node/ temperature-TH0x;
-	/delete-node/ temperature-TCHP;
-	/delete-node/ temperature-TW0P;
+	/delete-node/ power-pmvr;
+	/delete-node/ power-phpc;
+	/delete-node/ temperature-th0x;
+	/delete-node/ temperature-tchp;
+	/delete-node/ temperature-tw0p;
 };
 
 &pcie0 {
