@@ -58,7 +58,7 @@ def mutate(code, name):
         old = "\t    max_uv == clk->pin_up_max_uv &&"
         new = "\t    1 &&"
     elif name == "ignore-fan-failure":
-        old = " || nvkm_therm_fan_degraded(therm)"
+        old = " || nvkm_therm_fan_degraded(therm, temp)"
         new = ""
     elif name == "relax-on-dropout":
         old = "clk->pwr_cap_khz = min(clk->pwr_cap_khz, sustained);"
@@ -99,7 +99,11 @@ static ktime_t ktime_get(void) { fake_now_ms += fake_step_ms; return fake_now_ms
 static s64 ktime_ms_delta(ktime_t a, ktime_t b) { return a - b; }
 
 struct nvkm_therm { bool degraded; };
-static bool nvkm_therm_fan_degraded(struct nvkm_therm *t) { return t->degraded; }
+static bool nvkm_therm_fan_degraded(struct nvkm_therm *t, int temp)
+{
+	assert(temp >= 0);
+	return t->degraded;
+}
 typedef uint64_t u64;
 #define GP100_PWR_STEP_KHZ 100000U
 #define GP100_PWR_SENSORLESS_BOOST_MS 30000U

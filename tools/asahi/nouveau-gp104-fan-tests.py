@@ -22,6 +22,8 @@ MUTATIONS = {
     "drop-floor": ("gp102_fan_fraction(percent)", "gp102_fan_fraction(0)"),
     "drop-feedback-age": ("time_after(jiffies, READ_ONCE(fan->sampled) + HZ)", "false"),
     "ignore-duty-loss": ("if (duty >= fan->floor)", "if (true)"),
+    "ignore-manual-stall": ("fan->floor > fan->stop_duty || ", ""),
+    "ignore-hot-stall": ("temp >= 55 || ", ""),
     "ignore-feedback-regression": ("timestamp < fan->timestamp", "false"),
     "ignore-cooler-set": (
         "ret = gp102_fan_rpc(fan, GP102_FAN_COOLER_SET, fan->cooler, 80, false);",
@@ -51,6 +53,8 @@ def source(mutation):
         section(NOUVEAU / "include/nvfw/pmu.h", "struct nv_pmu_rpc_hdr {", "};") + "};",
         include("gp102_fan_priv.h"), encoder, MOCKS, controller, HWMON_MOCKS,
         section(THERM / "base.c", "bool\nnvkm_therm_fan_degraded(", "static int\nnvkm_therm_update_trip("),
+        section(THERM.parent / "clk/gp100.c", "static bool\ngp100_clk_therm_fault(",
+                "static int\ngp100_clk_plan_gpc_locked("),
         section(THERM / "gp100.c", "static int\ngp100_therm_fan_sense(", "static void\ngp100_therm_init("),
         section(HWMON, "static int\nnouveau_pwm_read(", "static int\nnouveau_power_read("),
         section(HWMON, "static int\nnouveau_pwm_write(", "static umode_t\nnouveau_is_visible("),
@@ -244,8 +248,6 @@ struct device { struct drm_device dev; };
 #define dev_get_drvdata(d) (&(d)->dev)
 #define nouveau_drm(d) (&(d)->drm)
 #define nvxx_therm(d) ((d)->therm)
-static int temperature;
-static int nvkm_therm_temp_get(struct nvkm_therm *t) { return temperature; }
 static int legacy_get(struct nvkm_therm *t) { return 77; }
 static int legacy_attr(struct nvkm_therm *t, int a) { return 0; }
 static int legacy_set(struct nvkm_therm *t, int a, int v) { return -EINVAL; }
@@ -339,7 +341,7 @@ static void fixture(void)
 	for (int i = 0; i < 3; ++i) {
 		p[0x11 + i] = 25U << i;
 		put_unaligned_le16((i + 1) * 32 * 32, p + 0x15 + 4 * i);
-		put_unaligned_le16((u16[]){320, 1600, 3200}[i], p + 0x17 + 4 * i);
+		put_unaligned_le16((u16[]){0, 1600, 3200}[i], p + 0x17 + 4 * i);
 	}
 }
 
@@ -353,11 +355,12 @@ static int start(void)
 
 static void test_encode(void)
 {
-	u8 cooler[96], policy[128];
-	const u8 *cs = cooler + 16, *ps = policy + 16;
+	u8 policy[128];
+	const u8 *cs = fan.cooler + 16, *ps = policy + 16;
 
 	fixture();
-	assert(!gp102_fan_config(&device, cooler, policy));
+	assert(!gp102_fan_config(&device, &fan, policy));
+	assert(fan.stop_duty == 25 && fan.pivot_duty == 50);
 	assert(cs[0] == 2 && cs[6] && cs[7] == 4 && cs[8] == 13);
 	assert(get_unaligned_le32(cs + 0x0c) == 320 && get_unaligned_le32(cs + 0x10) == 3200);
 	assert(get_unaligned_le32(cs + 0x14) == 16384 && get_unaligned_le32(cs + 0x1c) == 1500);
@@ -528,18 +531,37 @@ static void test_hwmon(void)
 	assert(!fan.below_floor && !pmu.fan->fault);
 	assert(!nouveau_pwm_read(&hw, hwmon_pwm_input, 0, &val) && val == 65);
 	assert(!nouveau_pwm_write(&hw, hwmon_pwm_enable, 0, 2));
-	temperature = 48;
+	mock.pwm = 23593; /* 36% in automatic, below the running pivot */
 	mock.timestamp++;
 	mock.rpm = 0;
 	poll_once();
-	assert(gp100_therm_fan_sense(&therm) == 0 && !nvkm_therm_fan_degraded(&therm));
-	temperature = 55;
-	assert(nvkm_therm_fan_degraded(&therm));
-	temperature = 48;
+	assert(gp100_therm_fan_sense(&therm) == 0 && !gp100_clk_therm_fault(&therm, 48, 83));
+	assert(gp100_clk_therm_fault(&therm, 55, 83));
+	assert(gp100_clk_therm_fault(&therm, -ENODEV, 83));
+	assert(!control(true, 1));
+	for (int i = 0; i <= 10; i++) {
+		/* Automatic stop floor, above it, then above the running pivot. */
+		assert(!control(false, i < 2 ? 25 + i : 85));
+		mock.pwm = i < 2 ? 23593 : 55706;
+		mock.timestamp++;
+		jiffies += HZ / 5;
+		poll_once();
+		assert(!pmu.fan->fault && !pmu.fan->rpm);
+		assert(gp100_clk_therm_fault(&therm, 60, 83));
+		assert(gp100_clk_therm_fault(&therm, 48, 83) == (i != 0));
+	}
+	assert(!control(true, 2));
+	mock.timestamp++;
+	poll_once();
+	assert(gp100_clk_therm_fault(&therm, 48, 83));
+	mock.rpm = 840;
+	mock.timestamp++;
+	poll_once();
+	assert(!gp100_clk_therm_fault(&therm, 60, 83));
 	jiffies += HZ + 1;
 	assert(nouveau_pwm_read(&hw, hwmon_pwm_enable, 0, &val) == -EIO);
 	assert(nouveau_pwm_read(&hw, hwmon_pwm_input, 0, &val) == -EIO);
-	assert(gp100_therm_fan_sense(&therm) == -EIO && nvkm_therm_fan_degraded(&therm));
+	assert(gp100_therm_fan_sense(&therm) == -EIO && gp100_clk_therm_fault(&therm, 48, 83));
 	gp102_fan_stop(&fan);
 
 	/* The controller acknowledges each write but duty stays at 25%. */
@@ -550,7 +572,7 @@ static void test_hwmon(void)
 		assert(!control(false, 85 + (i & 1)));
 		mock.timestamp++;
 		poll_once();
-		assert(nvkm_therm_fan_degraded(&therm) == (i == 5));
+		assert(gp100_clk_therm_fault(&therm, 48, 83) == (i == 5));
 		jiffies += HZ / 5;
 	}
 	assert(pmu.fan->fault && !fan.work.pending);

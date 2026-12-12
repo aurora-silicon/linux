@@ -10,6 +10,7 @@ struct nvkm_pmu_fan {
 	unsigned long sampled;
 	u32 rpm;
 	u8 duty; /* measured percent */
+	bool spin_required;
 	bool running;
 	bool manual;
 	bool fault;

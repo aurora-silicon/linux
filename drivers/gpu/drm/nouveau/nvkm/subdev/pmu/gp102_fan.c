@@ -33,12 +33,13 @@ gp102_fan_table(struct nvkm_bios *bios, u32 ptr, u8 header, u8 stride)
 }
 
 static int
-gp102_fan_config(struct nvkm_device *device, u8 *cooler, u8 *policy)
+gp102_fan_config(struct nvkm_device *device, struct gp102_fan *fan, u8 *policy)
 {
 	struct nvkm_bios *bios = device->bios;
 	struct dcb_gpio_func pwm, tach;
 	struct bit_entry bit;
 	const u8 *c, *p;
+	int ret;
 
 	if (!bios || !device->gpio || bios->version.major != 0x86 ||
 	    bios->version.chip != 4 || bios->version.minor != 0x60 ||
@@ -50,8 +51,15 @@ gp102_fan_config(struct nvkm_device *device, u8 *cooler, u8 *policy)
 
 	c = gp102_fan_table(bios, bit.offset + 0x58, 4, 26);
 	p = gp102_fan_table(bios, bit.offset + 0x5c, 5, 53);
-	return gp102_fan_encode(c, 26, p, 53, device->crystal * 1000, pwm.line,
-				tach.line, pwm.log[0] & 1, cooler, policy);
+	ret = gp102_fan_encode(c, 26, p, 53, device->crystal * 1000, pwm.line,
+			       tach.line, pwm.log[0] & 1, fan->cooler, policy);
+	if (ret)
+		return ret;
+	if (get_unaligned_le16(p + 0x17) || !get_unaligned_le16(p + 0x1b))
+		return -EOPNOTSUPP;
+	fan->stop_duty = p[0x11];
+	fan->pivot_duty = p[0x12];
+	return 0;
 }
 
 /*
@@ -208,6 +216,14 @@ gp102_fan_sample(struct gp102_fan *fan)
 	}
 
 	fan->timestamp = timestamp;
+	/*
+	 * This RPM policy can idle at zero even with PWM above its first
+	 * point. A manual floor above that point or measured duty at the
+	 * running pivot requires tach feedback. Inhibit boost during
+	 * spin-up without latching a fault or stopping the controller.
+	 */
+	WRITE_ONCE(fan->base.spin_required,
+		   fan->floor > fan->stop_duty || duty >= fan->pivot_duty);
 	WRITE_ONCE(fan->base.duty, duty);
 	WRITE_ONCE(fan->base.rpm, rpm);
 	WRITE_ONCE(fan->base.sampled, jiffies);
@@ -273,7 +289,7 @@ gp102_fan_start(struct gp102_fan *fan, struct nvkm_pmu *pmu,
 		return -EBUSY;
 	}
 
-	ret = gp102_fan_config(device, fan->cooler, policy);
+	ret = gp102_fan_config(device, fan, policy);
 	if (ret) {
 		nvkm_warn(&pmu->subdev, "unqualified fan configuration (%d)\n", ret);
 		mutex_unlock(&fan->lock);

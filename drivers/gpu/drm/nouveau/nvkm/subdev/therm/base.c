@@ -47,15 +47,15 @@ nvkm_therm_fan_hw_controlled(struct nvkm_therm *therm)
 }
 
 bool
-nvkm_therm_fan_degraded(struct nvkm_therm *therm)
+nvkm_therm_fan_degraded(struct nvkm_therm *therm, int temp)
 {
 	if (!therm || !therm->func->fan_degraded)
 		return false;
 	if (therm->subdev.device->pmu && therm->subdev.device->pmu->fan) {
 		struct nvkm_pmu_fan *fan = therm->subdev.device->pmu->fan;
 
-		return nvkm_pmu_fan_stale(fan) ||
-		       (!READ_ONCE(fan->rpm) && nvkm_therm_temp_get(therm) >= 55);
+		return nvkm_pmu_fan_stale(fan) || temp < 0 ||
+		       (!READ_ONCE(fan->rpm) && (temp >= 55 || READ_ONCE(fan->spin_required)));
 	}
 	return therm->func->fan_degraded(therm);
 }

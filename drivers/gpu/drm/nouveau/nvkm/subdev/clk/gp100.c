@@ -1715,7 +1715,7 @@ gp100_clk_plan_safe_stepdown(struct gp100_clk *clk, u32 req_khz,
 static bool
 gp100_clk_therm_fault(struct nvkm_therm *therm, int temp, int limit)
 {
-	return !therm || temp < 0 || temp >= limit || nvkm_therm_fan_degraded(therm);
+	return !therm || temp < 0 || temp >= limit || nvkm_therm_fan_degraded(therm, temp);
 }
 
 static int
@@ -2256,7 +2256,7 @@ gp100_clk_init(struct nvkm_clk *base)
 	struct nvkm_device *device = subdev->device;
 	struct nvkm_bios *bios = device->bios;
 	int cur_uv = -ENODEV;
-	int temp = 50, tbl_temp;
+	int temp = 50, tbl_temp, sampled_temp = -ENODEV;
 	s32 tmin_c;
 	u32 plm, max_uv = 0;
 	bool volt_rw;
@@ -2382,10 +2382,9 @@ gp100_clk_init(struct nvkm_clk *base)
 	}
 
 	if (device->therm) {
-		int t = nvkm_therm_temp_get(device->therm);
-
-		if (t > 0 && t < 120)
-			temp = t;
+		sampled_temp = nvkm_therm_temp_get(device->therm);
+		if (sampled_temp > 0 && sampled_temp < 120)
+			temp = sampled_temp;
 	}
 	base->temp = temp;
 
@@ -2437,7 +2436,7 @@ gp100_clk_init(struct nvkm_clk *base)
 			clk->hw_max_khz = max3(sppll_max, boot_max, gpcpll_max);
 		}
 
-		if (!device->therm || nvkm_therm_fan_degraded(device->therm)) {
+		if (gp100_clk_therm_fault(device->therm, sampled_temp, clk->therm_throttle_c)) {
 			nvkm_warn(subdev,
 				  "thermal monitoring or fan control unavailable; keeping boot core clocks\n");
 			base->allow_reclock = false;

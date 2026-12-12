@@ -12,6 +12,7 @@ struct gp102_fan {
 	struct delayed_work work;
 	u8 cooler[96] __aligned(4);
 	bool loaded;
+	u8 stop_duty, pivot_duty;
 	u8 floor;
 	bool below_floor;
 	unsigned long below_since;
