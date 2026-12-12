@@ -36,6 +36,10 @@
 	status = "okay";
 };
 
+&apcie1_piodma {
+	status = "okay";
+};
+
 /* The mics and the ambient light sensor, as on the M1 iMacs; untested here. */
 &aop_mbox {
 	status = "okay";
@@ -72,7 +76,11 @@
 
 / {
 	sound: sound {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
 		dai-link@1 {
+			reg = <1>;
 			link-name = "Headphone Jack";
 
 			cpu {
@@ -86,6 +94,10 @@
 };
 
 #include "isp-imx364.dtsi"
+
+&dcp {
+	apple,camera-indicator-surface = <3>;
+};
 
 &isp {
 	apple,platform-id = <10>;

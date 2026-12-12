@@ -113,6 +113,12 @@
 &aop_audio {
 	apple,chassis-name = "J715";
 	apple,machine-kind = "MacBook Air";
+	/*
+	 * The low-power microphone ring: the stream of the ADT's
+	 * lp-mic-io-buffer-device (dart-aop mapper-admac-base-ns, shared
+	 * with admac1).
+	 */
+	iommus = <&aop_dart 8>;
 };
 
 /*
@@ -218,6 +224,8 @@
  * between the two PHYs.
  */
 &atcphy0 {
+	/* As on the J713 (t8132-j713.dts): both ports run DisplayPort alt mode. */
+	apple,dp-alt-mode;
 	apple,tunable-cio-common =
 		<0x800 0x3f0000 0x230000>,
 		<0x2224 0xc00 0x800>,
@@ -243,6 +251,7 @@
 };
 
 &atcphy1 {
+	apple,dp-alt-mode;
 	apple,tunable-cio-common =
 		<0x800 0x3f0000 0x230000>,
 		<0x2224 0xc00 0x800>,
@@ -274,5 +283,15 @@
 &dcp {
 	apple,panel-width-mm = <327>;
 	apple,panel-height-mm = <211>;
+
+	panel: panel {
+		compatible = "apple,panel-j715", "apple,panel";
+		/* 2880x1864 at 224 ppi; 64 notch rows above the desktop. */
+		width-mm = <327>;
+		height-mm = <211>;
+		adj-height-mm = <204>;
+		apple,max-brightness = <500>;
+	};
 };
 
+#include "macbook-air-15-camera-cutout.dtsi"

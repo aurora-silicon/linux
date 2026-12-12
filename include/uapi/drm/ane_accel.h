@@ -46,6 +46,7 @@ extern "C" {
 #define DRM_ANE_CHIP_H14	14
 #define DRM_ANE_CHIP_H16	16
 #define DRM_ANE_CHIP_H17	17
+#define DRM_ANE_CHIP_H18	18
 
 /* ABI version 1: entries of &drm_ane_submit.handles */
 #define DRM_ANE_TILE_COUNT	0x20
@@ -102,7 +103,7 @@ extern "C" {
  * @size: Out. Bytes of this structure that the driver filled in.
  * @abi_version: Out. %DRM_ANE_ABI_V1, %DRM_ANE_ABI_V2 or %DRM_ANE_ABI_V3.
  * @chip_family: Out. %DRM_ANE_CHIP_H13, %DRM_ANE_CHIP_H14,
- *	%DRM_ANE_CHIP_H16 or %DRM_ANE_CHIP_H17.
+ *	%DRM_ANE_CHIP_H16, %DRM_ANE_CHIP_H17 or %DRM_ANE_CHIP_H18.
  * @section_size: Out. Size of the &drm_ane_section entries that PROG_LOAD
  *	reads, or 0 if the driver has no PROG_LOAD.
  * @bind_size: Out. Size of the &drm_ane_generic_bind entries that PROG_LOAD
@@ -350,6 +351,10 @@ struct drm_ane_h16_buffer {
  * prefix of it, rounded up to whole pages; read for any surface, write for
  * an input. The pages stay valid until the mapping is gone, also after the
  * program closed; they are never given to another program before that.
+ *
+ * mmap() never waits for a parked engine to boot, for system sleep, or for
+ * contended session locks while holding the process mmap lock; it queues an
+ * asynchronous wake when parked and returns -EAGAIN so callers retry.
  */
 #define DRM_ANE_H16_MMAP_OFFSET(i)	((__u64)((i) + 1) << 32)
 

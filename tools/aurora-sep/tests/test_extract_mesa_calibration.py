@@ -75,7 +75,7 @@ def fragmented_record():
     return wrap_comb(tlv(0x30, ia5(b"IMG4") + im4p + ia5(b"IM4M") + ia5(b"FSCl")))
 
 
-def apfs_image(record, unindexed=b"", extents=(7, 9), more_files=(), extent_blocks=1):
+def apfs_image(record, unindexed=b"", extents=(7, 9), more_files=(), extent_blocks=1, tree_depth=0):
     """A minimal valid APFS container whose one file holds record, with its first
     block in 7 and its second in 9. unindexed follows, in no file. more_files gives
     the extents of further files, each extent_blocks long."""
@@ -86,14 +86,15 @@ def apfs_image(record, unindexed=b"", extents=(7, 9), more_files=(), extent_bloc
         struct.pack_into("<Q", b, 0, extractor._apfs_fletcher64(bytes(b)))
         return bytes(b)
 
-    def btree_leaf(entries, fixed=False):
+    def btree_node(entries, fixed=False, level=0, root=True):
         b = bytearray(bs)
-        flags = extractor.APFS_BTNODE_ROOT | 0x2 | (extractor.APFS_BTNODE_FIXED if fixed else 0)
-        struct.pack_into("<HHI", b, 32, flags, 0, len(entries))
+        flags = (extractor.APFS_BTNODE_ROOT if root else 0) | (0x2 if level == 0 else 0)
+        flags |= extractor.APFS_BTNODE_FIXED if fixed else 0
+        struct.pack_into("<HHI", b, 32, flags, level, len(entries))
         toc_len = len(entries) * (4 if fixed else 8)
         struct.pack_into("<HH", b, 40, 0, toc_len)
         key_start = 56 + toc_len
-        val_end = bs - 40
+        val_end = bs - 40 if root else bs
         kcur = 0
         vcur = 0
         for idx, (k, v) in enumerate(entries):
@@ -105,6 +106,8 @@ def apfs_image(record, unindexed=b"", extents=(7, 9), more_files=(), extent_bloc
             else:
                 struct.pack_into("<HHHH", b, 56 + idx * 8, kcur, len(k), vcur, len(v))
             kcur += len(k)
+        if root and level:
+            struct.pack_into("<I", b, bs - 40, extractor.APFS_BTREE_PHYSICAL)
         return seal(b)
 
     # Layout:
@@ -124,7 +127,7 @@ def apfs_image(record, unindexed=b"", extents=(7, 9), more_files=(), extent_bloc
     nx_om = bytearray(bs)
     struct.pack_into("<Q", nx_om, 48, 2)
     blocks[1] = seal(nx_om)
-    blocks[2] = btree_leaf([
+    blocks[2] = btree_node([
         (struct.pack("<QQ", 100, 1), struct.pack("<IIQ", 0, bs, 3)),
     ], fixed=True)
 
@@ -138,18 +141,23 @@ def apfs_image(record, unindexed=b"", extents=(7, 9), more_files=(), extent_bloc
     vol_om = bytearray(bs)
     struct.pack_into("<Q", vol_om, 48, 5)
     blocks[4] = seal(vol_om)
-    blocks[5] = btree_leaf([
+    blocks[5] = btree_node([
         (struct.pack("<QQ", 200, 1), struct.pack("<IIQ", 0, bs, 6)),
     ], fixed=True)
 
     file_type = extractor.APFS_TYPE_FILE_EXTENT << 60
-    blocks[6] = btree_leaf([
+    blocks[6] = btree_node([
         (struct.pack("<QQ", file_type | (42 + i), n * length),
          struct.pack("<QQ", length, block))
         for i, file_extents in enumerate((extents, *more_files))
         for length in [extent_blocks * bs if i else bs]
         for n, block in enumerate(file_extents)
-    ])
+    ], root=tree_depth == 0)
+    for level in range(1, tree_depth + 1):
+        child = len(blocks)
+        blocks.append(blocks[6])
+        blocks[6] = btree_node([(struct.pack("<QQ", file_type | 42, 0), struct.pack("<Q", child))],
+                               level=level, root=level == tree_depth)
 
     blocks[7] = record[:bs]
     blocks[8] = b"\x55" * bs
@@ -482,6 +490,18 @@ class CalibrationExtractorTests(unittest.TestCase):
                 self.assertIn(limit, errors.getvalue())
                 self.assertFalse(output.exists())
 
+    def test_apfs_depth_limits_refuse_linear_fallback(self):
+        record, other = fragmented_record(), synthetic_fsc2_image()
+        image = apfs_image(record, other, tree_depth=2)
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "isc.img"
+            source.write_bytes(image)
+            self.assertEqual(extractor.scan_input(source), [(7 * 4096, record), (10 * 4096, other)])
+            for depth, message in [(0, "omap too deep"), (1, "FS tree too deep")]:
+                with self.subTest(depth=depth), patch.object(extractor, "APFS_MAX_TREE_DEPTH", depth):
+                    with self.assertRaisesRegex(RuntimeError, message):
+                        extractor.scan_input(source)
+
     def test_apfs_holes_and_excess_extents_are_refused(self):
         record = fragmented_record()
         for extents in ((7, 0), (7, 99)):
@@ -489,6 +509,65 @@ class CalibrationExtractorTests(unittest.TestCase):
                 self.assertEqual(self.scan_image(apfs_image(record, extents=extents)), ([], []))
         with self.assertRaisesRegex(RuntimeError, "more APFS extents"):
             self.scan_image(apfs_image(record, extents=(7, 9) * 6))
+
+    def test_discover_isc_inputs_ignores_usb_pcie_loop_decoys_and_partlabel(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sys_bus = root / "sys/bus/platform"
+            (sys_bus / "drivers").mkdir(parents=True)
+            sys_block = root / "sys/class/block"
+            sys_block.mkdir(parents=True)
+            dev_root = root / "dev"
+            dev_root.mkdir(parents=True)
+
+            def add_part(name, rel_dev, plat_rel, driver, devtype="partition"):
+                dev_dir = root / "sys/devices" / rel_dev
+                dev_dir.mkdir(parents=True, exist_ok=True)
+                if plat_rel is not None:
+                    plat = root / "sys/devices" / plat_rel
+                    plat.mkdir(parents=True, exist_ok=True)
+                    if not (plat / "subsystem").exists():
+                        (plat / "subsystem").symlink_to(sys_bus)
+                    if driver is not None:
+                        drv = sys_bus / "drivers" / driver
+                        drv.mkdir(parents=True, exist_ok=True)
+                        if not (plat / "driver").exists():
+                            (plat / "driver").symlink_to(drv)
+                (dev_dir / "uevent").write_text(
+                    f"DEVNAME={name}\nDEVTYPE={devtype}\n"
+                    f"PARTNAME={extractor.ISC_PARTITION_NAME}\n"
+                )
+                (sys_block / name).symlink_to(dev_dir)
+                node = dev_root / name
+                node.write_bytes(b"")
+                return node
+
+            usb = add_part(
+                "sda1",
+                "platform/soc/382280000.usb/xhci-hcd.0.auto/usb1/block/sda/sda1",
+                "platform/soc/382280000.usb/xhci-hcd.0.auto",
+                "xhci-hcd",
+            )
+            add_part(
+                "nvme1n1p1",
+                "platform/soc/690000000.pcie/pci0000:00/nvme/nvme1/nvme1n1/nvme1n1p1",
+                "platform/soc/690000000.pcie",
+                "pcie-apple",
+            )
+            add_part("loop0p1", "virtual/block/loop0/loop0p1", None, None)
+            by_partlabel = dev_root / "disk/by-partlabel"
+            by_partlabel.mkdir(parents=True)
+            (by_partlabel / extractor.ISC_PARTITION_NAME).symlink_to(usb)
+
+            self.assertEqual(extractor.discover_isc_inputs(sys_block, dev_root), [])
+
+            ans = add_part(
+                "nvme0n1p1",
+                "platform/soc/27bcc0000.nvme/nvme/nvme0/nvme0n1/nvme0n1p1",
+                "platform/soc/27bcc0000.nvme",
+                "nvme-apple",
+            )
+            self.assertEqual(extractor.discover_isc_inputs(sys_block, dev_root), [ans])
 
 
 if __name__ == "__main__":

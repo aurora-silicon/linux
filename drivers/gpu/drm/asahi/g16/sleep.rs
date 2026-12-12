@@ -88,8 +88,10 @@ impl Firmware {
     /// The run bit and the RTKit handshake, with the firmware's state as it was left. `held`:
     /// the stop masked the mailbox's receive interrupt, which comes back with the receive path.
     fn sleep_restart(&mut self, held: bool) -> Result {
-        // Start the next render on each pass slot fresh after the firmware restarts.
+        // Start the next render on each pass slot fresh after the firmware restarts, and the
+        // next compute of every UMA manager left bound from a reloaded record.
         self.pools.invalidate();
+        self.slots.restart_compute_uma();
         self.session.rtkit.warm_restart()?;
         if held {
             // SAFETY: The RTKit handle lasts until reboot; the stop masked the interrupt once.
@@ -105,7 +107,27 @@ impl Firmware {
         }
         self.session.regs.set_asc_control(control | ASC_RUN)?;
         regs::mb();
-        self.session.rtkit.boot()
+        self.session.rtkit.boot()?;
+        if self.session.idle_power_off() {
+            match super::channel::devctl_submit(
+                &mut self.session,
+                &mut self.channels,
+                &mut self.events,
+                &self.init,
+                &super::fw::channels::DevCtl::idle_power_off(true),
+                true,
+            ) {
+                Ok(()) | Err(EAGAIN) => {}
+                Err(error) => {
+                    dev_warn!(
+                        self.session.dev.as_ref(),
+                        "G16: post-sleep idle_power_off re-arm failed: {:?}\n",
+                        error
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -176,6 +198,16 @@ impl Shared {
             // SAFETY: See above.
             drop(unsafe { Arc::from_raw(Arc::as_ptr(self)) });
         }
+        // SAFETY: Same contract for the idle UMA shrink delayed work of this Shared.
+        let shrink_cancelled = unsafe {
+            let work = Work::raw_get(DelayedWork::raw_as_work(&self.uma_shrink));
+            let delayed = kernel::container_of!(work, bindings::delayed_work, work);
+            bindings::cancel_delayed_work_sync(delayed)
+        };
+        if shrink_cancelled {
+            // SAFETY: See above.
+            drop(unsafe { Arc::from_raw(Arc::as_ptr(self)) });
+        }
         self.events.drain();
         self.events_unbound.drain();
         // `sleeping` is already set, so draining queued scrubs under `scrub_queue`
@@ -189,6 +221,7 @@ impl Shared {
             drop(item);
         }
         self.scrub_wq.drain();
+        self.grow_wq.drain();
         self.feed.pause();
         self.feed_wq.drain();
         self.feed.release_floor();
@@ -322,6 +355,7 @@ impl Shared {
                                 }
                             }
                             firmware.power.release_clpc_now();
+                            firmware.events.invalidate_statistics();
                             self.active_flights.store(0, Ordering::Release);
                             Ok(())
                         } else {
@@ -378,12 +412,15 @@ impl Shared {
                                 );
                             }
                         }
-                        firmware.sleep_restart(held)
+                        firmware.sleep_restart(held).map(|()| {
+                            firmware.events.invalidate_statistics();
+                        })
                     })
                 }
                 _ => self.raise_domain(),
             }
         };
+        self.sleep_epoch.fetch_add(1, Ordering::AcqRel);
         self.sleeping.store(false, Ordering::Release);
         match result {
             Ok(()) => {
@@ -484,6 +521,10 @@ impl Gpu {
         let _ = self.shared.sleep_up(held, restore_sram);
     }
 }
+
+/// g16 has not opted into hibernation-restore containment; it keeps its
+/// current behaviour via the no-op default.
+impl crate::gpu::HibRestoreContain for Gpu {}
 
 /// # Safety
 ///

@@ -7,6 +7,7 @@
 
 #include <linux/bitops.h>
 #include <linux/bitfield.h>
+#include <linux/debugfs.h>
 #include <linux/err.h>
 #include <linux/init.h>
 #include <linux/iopoll.h>
@@ -22,6 +23,8 @@
 #include <linux/reset-controller.h>
 #include <linux/module.h>
 #include <linux/soc/apple/pmc.h>
+#include <linux/mutex.h>
+#include <linux/seq_file.h>
 #include <linux/soc/apple/pmgr-pwrstate.h>
 #include <linux/soc/apple/sleep.h>
 #include <linux/soc/apple/t8132.h>
@@ -44,7 +47,11 @@
 #define APPLE_PMGR_PS_CLKGATE   0x4
 #define APPLE_PMGR_PS_PWRGATE   0x0
 
-#define APPLE_PMGR_PS_SET_TIMEOUT 100
+/*
+ * Match the 5 ms power-state wait used by system sleep: some domains
+ * (e.g. T8112 ps_ane_base after deep sleep) take 1-2 ms to ramp on.
+ */
+#define APPLE_PMGR_PS_SET_TIMEOUT 5000
 /* How long a lowered domain may report BUSY while its switch finishes */
 #define APPLE_PMGR_BUSY_SETTLE_US 1000
 #define APPLE_PMGR_PS_CONSUMER_TIMEOUT 1000
@@ -111,6 +118,10 @@ struct apple_pmgr_ps {
 	} retention[APPLE_PMGR_PS_MAX_RETENTION];
 	/* Two bridge link words of the block behind this state, usable while it is on. */
 	void __iomem *bridge;
+	/* Read-only boot census: probe's own read of the state word, and its result */
+	u32 census_reg;
+	int census_ret;
+	struct list_head census_node;
 };
 
 #define genpd_to_apple_pmgr_ps(_genpd) container_of(_genpd, struct apple_pmgr_ps, genpd)
@@ -269,8 +280,9 @@ static int __apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate,
 		/*
 		 * GFX can remain clock-gated with bit 11 set on noirq resume,
 		 * even after genpd has powered its AFR parent on. Wait for that
-		 * hardware dependency separately, then allow the usual 100 us
-		 * for the actual state. A missing parent must still fail.
+		 * hardware dependency separately, then allow the usual
+		 * transition timeout for the actual state. A missing parent
+		 * must still fail.
 		 * Use delay-based polling so the wait is bounded even while
 		 * timekeeping is suspended.
 		 */
@@ -364,10 +376,9 @@ report:
 				    "PS %s: Failed to reach power state 0x%x (requested 0x%x, now: 0x%x)\n",
 				    genpd->name, pstate, reg, cur);
 
-	if (auto_enable) {
-		if (ps->auto_pm_opt_in && (ret < 0 || !FIELD_GET(APPLE_PMGR_PS_AUTO, cur))) {
-			if (!ret)
-				ps->no_auto_enable = true;
+	if (!ret && auto_enable) {
+		if (ps->auto_pm_opt_in && !FIELD_GET(APPLE_PMGR_PS_AUTO, cur)) {
+			ps->no_auto_enable = true;
 		} else {
 			/* Not all devices implement this; this is a no-op where not implemented. */
 			reg |= APPLE_PMGR_AUTO_ENABLE;
@@ -391,6 +402,9 @@ static int apple_pmgr_ps_is_active(struct apple_pmgr_ps *ps)
 	int ret;
 
 	ret = regmap_read(ps->regmap, ps->offset, &reg);
+	/* Probe's only caller: the boot census reuses this read rather than adding one. */
+	ps->census_reg = reg;
+	ps->census_ret = ret;
 	if (ret && ps->needs_reset_idle_wait)
 		return ret;
 	/* The J713 GFX admission needs an actual-state ACK, not target/auto. */
@@ -469,7 +483,9 @@ static int apple_pmgr_ps_power_off(struct generic_pm_domain *genpd)
 	 * Its driver took it down for the sleep and raises it in its own order. Gating it
 	 * here would take its parents too, and genpd would raise them all first at the wake.
 	 */
-	if (ps->system_sleep && apple_sleep_domain_is_down(ps->dev->of_node))
+	if (ps->system_sleep &&
+	    (apple_sleep_domain_is_down(ps->dev->of_node) ||
+	     apple_sleep_domain_kept(ps->dev->of_node)))
 		return -EBUSY;
 
 	ret = apple_pmgr_ps_set(genpd, APPLE_PMGR_PS_PWRGATE, false);
@@ -718,15 +734,16 @@ static int apple_pmgr_ps_suspend_noirq(struct device *dev)
  * its own order. A domain someone else raised before the sleep, and still at that
  * target, stays theirs.
  */
-static int apple_pmgr_ps_resume_noirq(struct device *dev)
+/*
+ * Put the hardware back to genpd's view of the domain. With @lower, a domain genpd
+ * has off is power-gated too; without it only one genpd has on is brought up.
+ */
+static void apple_pmgr_ps_resync(struct device *dev, bool lower)
 {
 	struct apple_pmgr_ps *ps = dev_get_drvdata(dev);
 	unsigned long flags;
 	u32 reg;
 	int ret;
-
-	if (!pm_resume_via_firmware() || ps->firmware_owned)
-		return 0;
 
 	/*
 	 * The wake resets each word's minimum state with the rest, and probe is the only
@@ -746,13 +763,16 @@ static int apple_pmgr_ps_resume_noirq(struct device *dev)
 
 	if (ps->inherited_on || ps->auto_managed || ps->sleep_driver_owned ||
 	    apple_sleep_domain_is_down(dev->of_node))
-		return 0;
+		return;
 
 	spin_lock_irqsave(&ps->genpd.slock, flags);
 	ret = regmap_read(ps->regmap, ps->offset, &reg);
 	if (!ret) {
 		if (ps->genpd.status == GENPD_STATE_OFF) {
 			u32 target = FIELD_GET(APPLE_PMGR_PS_TARGET, reg);
+
+			if (!lower)
+				goto unlock;
 
 			/*
 			 * Lowering an AOP-raised audio domain here leaves the internal
@@ -771,9 +791,36 @@ static int apple_pmgr_ps_resume_noirq(struct device *dev)
 							auto_enable);
 		}
 	}
+unlock:
 	spin_unlock_irqrestore(&ps->genpd.slock, flags);
 	if (ret)
 		dev_err(dev, "PS %s: resync after sleep failed: %d\n", ps->genpd.name, ret);
+}
+
+static int apple_pmgr_ps_resume_noirq(struct device *dev)
+{
+	struct apple_pmgr_ps *ps = dev_get_drvdata(dev);
+
+	if (!pm_resume_via_firmware() || ps->firmware_owned)
+		return 0;
+	apple_pmgr_ps_resync(dev, true);
+
+	return 0;
+}
+
+/*
+ * Hibernation restore. genpd powers a domain on only when the image has it off, but
+ * the boot that loaded the image may have gated one the image has on: one whose
+ * devices it didn't bind, at its restore quiesce. A register block in it stalls the
+ * bus at the first access. Domains are suppliers of their consumers, so this runs
+ * before any consumer's restore callbacks. Nothing is gated here.
+ */
+static int apple_pmgr_ps_restore_noirq(struct device *dev)
+{
+	struct apple_pmgr_ps *ps = dev_get_drvdata(dev);
+
+	if (!ps->firmware_owned)
+		apple_pmgr_ps_resync(dev, false);
 
 	return 0;
 }
@@ -935,6 +982,21 @@ static void apple_pmgr_ps_release_parents(struct dev_pm_domain_list *parents)
 	dev_pm_domain_detach_list(parents);
 }
 
+static int apple_pmgr_ps_check_parents(struct device_node *node)
+{
+	struct of_phandle_iterator it;
+	int ret;
+
+	of_for_each_phandle(&it, ret, node, "power-domains", "#power-domain-cells", -1) {
+		if (!of_device_is_available(it.node)) {
+			of_node_put(it.node);
+			return -ENODEV;
+		}
+	}
+
+	return ret == -ENOENT ? 0 : ret;
+}
+
 /* Explicit DT policy wins; only the T8122 PPT needs the legacy fallback. */
 static bool apple_pmgr_ps_always_on(struct device_node *node, u32 offset,
 				   const char *name)
@@ -1018,14 +1080,213 @@ static void apple_pmgr_ps_probe_auto_enable(struct apple_pmgr_ps *ps)
 			   ps->no_auto_pm ? 0 : APPLE_PMGR_AUTO_ENABLE);
 }
 
-static int apple_pmgr_ps_probe(struct platform_device *pdev)
+/*
+ * Read-only census of domains the loader left clock gated (target and actual
+ * CLKGATE). It classifies, it never lowers: no cleanup writer exists, so the
+ * eligible set is empty whatever the census reports. A future writer needs an
+ * exclusive reservation shared with attach, a complete dependency inventory
+ * and a terminal hardware ACK (aurora-silicon/linux#4939 broke the J413 ISP by
+ * raising set4 at attach). The census uses probe's own state word read and the
+ * DT only: no MMIO and no genpd state at all.
+ */
+enum apple_pmgr_census {
+	APPLE_PMGR_CENSUS_CANDIDATE,
+	APPLE_PMGR_CENSUS_NOT_CLKGATE,
+	APPLE_PMGR_CENSUS_FIRMWARE,
+	APPLE_PMGR_CENSUS_ALWAYS_ON,
+	APPLE_PMGR_CENSUS_STRICT,
+	APPLE_PMGR_CENSUS_AUTO_PM,
+	APPLE_PMGR_CENSUS_POLICY,
+	APPLE_PMGR_CENSUS_VETOED,
+	APPLE_PMGR_CENSUS_TOPOLOGY,
+	APPLE_PMGR_CENSUS_CONSUMER,
+	APPLE_PMGR_CENSUS_UNOBSERVED,
+	APPLE_PMGR_CENSUS_IN_FLIGHT,
+	APPLE_PMGR_CENSUS_COUNT,
+};
+
+static const char *const apple_pmgr_census_names[APPLE_PMGR_CENSUS_COUNT] = {
+	[APPLE_PMGR_CENSUS_CANDIDATE] = "boot-clkgate",
+	[APPLE_PMGR_CENSUS_NOT_CLKGATE] = "not-clkgate",
+	[APPLE_PMGR_CENSUS_FIRMWARE] = "firmware-managed",
+	[APPLE_PMGR_CENSUS_ALWAYS_ON] = "always-on",
+	[APPLE_PMGR_CENSUS_STRICT] = "strict",
+	[APPLE_PMGR_CENSUS_AUTO_PM] = "auto-pm",
+	[APPLE_PMGR_CENSUS_POLICY] = "policy",
+	[APPLE_PMGR_CENSUS_VETOED] = "vetoed",
+	[APPLE_PMGR_CENSUS_TOPOLOGY] = "topology",
+	[APPLE_PMGR_CENSUS_CONSUMER] = "multi-domain-consumer",
+	[APPLE_PMGR_CENSUS_UNOBSERVED] = "unobserved",
+	[APPLE_PMGR_CENSUS_IN_FLIGHT] = "in-flight",
+};
+
+/* Runtime labels of domains reported to break boot when lowered (J516s, T6030) */
+static const char *const apple_pmgr_census_veto[] = {
+	"dwi", "pmgr_soc_ocla", "pms_fpwm0", "pms_fpwm1", "pms_fpwm2", "pms_fpwm3", "pms_fpwm4",
+};
+
+/* What other DT nodes make of a domain: a subdomain's parent, or one of several of a consumer */
+#define APPLE_PMGR_CENSUS_HAS_CHILD	BIT(0)
+#define APPLE_PMGR_CENSUS_MULTI		BIT(1)
+
+/*
+ * @nparents: its own power-domains count (-ENOENT if it has none);
+ * @refs: APPLE_PMGR_CENSUS_* flags from the nodes naming it.
+ */
+static enum apple_pmgr_census apple_pmgr_ps_census_classify(const struct apple_pmgr_ps *ps,
+							    bool always_on, int nparents,
+							    int refs)
+{
+	u32 reg = ps->census_reg;
+
+	if (ps->firmware_owned || ps->consumer_switched || ps->inherited_on)
+		return APPLE_PMGR_CENSUS_FIRMWARE;
+	if (always_on || (ps->genpd.flags & GENPD_FLAG_ALWAYS_ON))
+		return APPLE_PMGR_CENSUS_ALWAYS_ON;
+	if (ps->strict_state || ps->externally_clocked || ps->wait_parent)
+		return APPLE_PMGR_CENSUS_STRICT;
+	if (ps->auto_managed || ps->auto_pm_opt_in || ps->no_auto_pm || ps->no_auto_enable)
+		return APPLE_PMGR_CENSUS_AUTO_PM;
+	if (ps->sleep_retained || ps->sleep_driver_owned || ps->sleep_wakeup_path ||
+	    ps->force_disable || ps->force_reset || ps->macos_lower || ps->min_state)
+		return APPLE_PMGR_CENSUS_POLICY;
+	if (match_string(apple_pmgr_census_veto, ARRAY_SIZE(apple_pmgr_census_veto),
+			 ps->genpd.name) >= 0)
+		return APPLE_PMGR_CENSUS_VETOED;
+	/* Only an absent property is "no parents": a malformed list is not. */
+	if (refs < 0 || (nparents != -ENOENT && nparents != 1) ||
+	    (refs & APPLE_PMGR_CENSUS_HAS_CHILD))
+		return APPLE_PMGR_CENSUS_TOPOLOGY;
+	/* An ordered multi-domain consumer (the J413 ISP's 18) has predecessors genpd can't see. */
+	if (refs & APPLE_PMGR_CENSUS_MULTI)
+		return APPLE_PMGR_CENSUS_CONSUMER;
+	if (ps->census_ret)
+		return APPLE_PMGR_CENSUS_UNOBSERVED;
+	if (FIELD_GET(APPLE_PMGR_PS_TARGET, reg) != FIELD_GET(APPLE_PMGR_PS_ACTUAL, reg) ||
+	    (reg & (APPLE_PMGR_RESET | APPLE_PMGR_PS_RESET | APPLE_PMGR_BUSY |
+		    APPLE_PMGR_DEV_DISABLE | APPLE_PMGR_AUTO_ENABLE | APPLE_PMGR_PS_MIN)))
+		return APPLE_PMGR_CENSUS_IN_FLIGHT;
+	if (FIELD_GET(APPLE_PMGR_PS_TARGET, reg) != APPLE_PMGR_PS_CLKGATE)
+		return APPLE_PMGR_CENSUS_NOT_CLKGATE;
+	return APPLE_PMGR_CENSUS_CANDIDATE;
+}
+
+static DEFINE_MUTEX(apple_pmgr_census_lock);
+static LIST_HEAD(apple_pmgr_census_list);
+
+/* Under apple_pmgr_census_lock: @ps's flags from every node that names it. */
+static int apple_pmgr_ps_census_refs(const struct apple_pmgr_ps *ps)
+{
+	struct device_node *np;
+	int refs = 0;
+
+	if (!ps->dev->of_node)
+		return 0;
+	for_each_node_with_property(np, "power-domains") {
+		struct of_phandle_iterator it;
+		int err, len, n;
+
+		if (!of_get_property(np, "power-domains", &len) || !len || len % sizeof(phandle))
+			goto incomplete;
+		n = of_count_phandle_with_args(np, "power-domains", "#power-domain-cells");
+		if (n < 1)
+			goto incomplete;
+		of_for_each_phandle(&it, err, np, "power-domains", "#power-domain-cells", -1) {
+			/* A null entry anywhere hides a parent or child we can't see. */
+			if (!it.node)
+				goto incomplete;
+			if (it.node != ps->dev->of_node)
+				continue;
+			if (of_property_present(np, "#power-domain-cells"))
+				refs |= APPLE_PMGR_CENSUS_HAS_CHILD;
+			else if (n != 1)
+				refs |= APPLE_PMGR_CENSUS_MULTI;
+		}
+		if (err != -ENOENT)
+			goto incomplete;
+	}
+	return refs;
+
+incomplete:
+	of_node_put(np);
+	return -EINVAL;
+}
+
+static enum apple_pmgr_census apple_pmgr_ps_census(const struct apple_pmgr_ps *ps)
+{
+	struct device_node *node = ps->dev->of_node;
+
+	return apple_pmgr_ps_census_classify(ps,
+		apple_pmgr_ps_always_on(node, ps->offset, ps->genpd.name),
+		of_count_phandle_with_args(node, "power-domains", "#power-domain-cells"),
+		apple_pmgr_ps_census_refs(ps));
+}
+
+static int apple_pmgr_census_show(struct seq_file *m, void *v)
+{
+	const char *board = "unknown", *sysfw = "unknown", *osfw = "unknown";
+	struct list_head *domains = m->private;
+	unsigned int count[APPLE_PMGR_CENSUS_COUNT] = {};
+	struct apple_pmgr_ps *ps;
+	int i;
+
+	of_property_read_string(of_root, "compatible", &board);
+	of_property_read_string(of_chosen, "asahi,system-fw-version", &sysfw);
+	of_property_read_string(of_chosen, "asahi,os-fw-version", &osfw);
+	seq_printf(m, "# board %s system-fw %s os-fw %s\n", board, sysfw, osfw);
+	seq_puts(m, "# probe-time state words; read-only, no cleanup writer: eligible 0\n");
+	mutex_lock(&apple_pmgr_census_lock);
+	list_for_each_entry(ps, domains, census_node) {
+		enum apple_pmgr_census c = apple_pmgr_ps_census(ps);
+
+		count[c]++;
+		seq_printf(m, "%pOF policy-floor=%u %s %s %#x ", ps->dev->of_node, ps->min_state,
+			   dev_name(ps->dev), ps->genpd.name, ps->offset);
+		if (ps->census_ret)
+			seq_printf(m, "unobserved(%d) ", ps->census_ret);
+		else
+			seq_printf(m, "%#010x ", ps->census_reg);
+		seq_printf(m, "%s\n", apple_pmgr_census_names[c]);
+	}
+	mutex_unlock(&apple_pmgr_census_lock);
+	for (i = 0; i < APPLE_PMGR_CENSUS_COUNT; i++)
+		seq_printf(m, "# %s: %u\n", apple_pmgr_census_names[i], count[i]);
+	seq_puts(m, "# eligible: 0\n");
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(apple_pmgr_census);
+
+static void apple_pmgr_ps_census_del(void *data)
+{
+	struct apple_pmgr_ps *ps = data;
+
+	mutex_lock(&apple_pmgr_census_lock);
+	list_del(&ps->census_node);
+	mutex_unlock(&apple_pmgr_census_lock);
+}
+
+/* Diagnostics only: a failure here leaves the domain out of the census, not the probe failed. */
+static void apple_pmgr_ps_census_add(struct apple_pmgr_ps *ps)
+{
+	static struct dentry *file;
+
+	mutex_lock(&apple_pmgr_census_lock);
+	if (!file)
+		file = debugfs_create_file("apple_pmgr_boot_census", 0400, NULL,
+					   &apple_pmgr_census_list, &apple_pmgr_census_fops);
+	list_add_tail(&ps->census_node, &apple_pmgr_census_list);
+	mutex_unlock(&apple_pmgr_census_lock);
+	if (devm_add_action(ps->dev, apple_pmgr_ps_census_del, ps))
+		apple_pmgr_ps_census_del(ps);
+}
+
+static int apple_pmgr_ps_probe_with_regmap(struct platform_device *pdev,
+					   struct regmap *regmap)
 {
 	struct device *dev = &pdev->dev;
 	struct device_node *node = dev->of_node;
 	struct apple_pmgr_ps *ps;
-	struct regmap *regmap;
 	struct dev_pm_domain_list *parents = NULL;
-	struct of_phandle_iterator it;
 	resource_size_t bridge;
 	int ret;
 	const char *name;
@@ -1050,10 +1311,6 @@ static int apple_pmgr_ps_probe(struct platform_device *pdev)
 		strict_state = of_device_is_compatible(tvm, "apple,t8132-gfx-tvm");
 	of_node_put(tvm);
 
-	regmap = syscon_node_to_regmap(node->parent);
-	if (IS_ERR(regmap))
-		return PTR_ERR(regmap);
-
 	ps = devm_kzalloc(dev, sizeof(*ps), GFP_KERNEL);
 	if (!ps)
 		return -ENOMEM;
@@ -1065,6 +1322,7 @@ static int apple_pmgr_ps_probe(struct platform_device *pdev)
 	ps->needs_reset_idle_wait = t8132;
 	ps->macos_lower = of_device_is_compatible(node, "apple,t8140-pmgr-pwrstate");
 	ps->strict_state = strict_state;
+	ps->census_ret = -ENODATA;
 
 	ret = of_property_read_string(node, "label", &name);
 	if (ret < 0) {
@@ -1132,6 +1390,10 @@ static int apple_pmgr_ps_probe(struct platform_device *pdev)
 	if (ps->auto_managed &&
 	    (ps->firmware_owned || ps->no_auto_pm || ps->no_auto_enable || t8132))
 		return dev_err_probe(dev, -EINVAL, "conflicting auto-managed power policy\n");
+
+	ret = apple_pmgr_ps_check_parents(node);
+	if (ret < 0)
+		return dev_err_probe(dev, ret, "parent power domain unavailable\n");
 
 	ret = of_property_read_u32(node, "apple,min-state", &ps->min_state);
 	if (ret == 0 && ps->min_state <= APPLE_PMGR_PS_ACTIVE &&
@@ -1220,38 +1482,25 @@ static int apple_pmgr_ps_probe(struct platform_device *pdev)
 	}
 	WRITE_ONCE(apple_pmgr_genpd_runtime_suspend, ps->genpd.domain.ops.runtime_suspend);
 
-	ret = of_genpd_add_provider_simple(node, &ps->genpd);
-	if (ret < 0) {
-		dev_err(dev, "of_genpd_add_provider_simple failed\n");
-		return ret;
-	}
-
 	ret = apple_pmgr_ps_hold_parents(ps, active, &parents);
 	if (ret < 0)
-		goto err_remove;
+		goto err_remove_domain;
 
-	of_for_each_phandle(&it, ret, node, "power-domains", "#power-domain-cells", -1) {
-		struct of_phandle_args parent, child;
-
-		parent.np = it.node;
-		parent.args_count = of_phandle_iterator_args(&it, parent.args, MAX_PHANDLE_ARGS);
-		child.np = node;
-		child.args_count = 0;
-		ret = of_genpd_add_subdomain(&parent, &child);
-
-		if (ret == -EPROBE_DEFER) {
-			of_node_put(parent.np);
-			goto err_remove;
-		} else if (ret < 0) {
-			dev_err(dev, "failed to add to parent domain: %d (%s -> %s)\n",
-				ret, it.node->name, node->name);
-			of_node_put(parent.np);
-			goto err_remove;
-		}
+	ret = of_genpd_add_subdomains(node, &ps->genpd);
+	if (ret < 0) {
+		ret = dev_err_probe(dev, ret, "failed to add to parent power domains\n");
+		goto err_parents;
 	}
 
 	/* The subdomain links hold the parents now. */
 	apple_pmgr_ps_release_parents(parents);
+	parents = NULL;
+
+	ret = of_genpd_add_provider_simple(node, &ps->genpd);
+	if (ret < 0) {
+		dev_err(dev, "of_genpd_add_provider_simple failed\n");
+		goto err_remove_domain;
+	}
 
 	/*
 	 * Do not participate in regular PM; parent power domains are handled via the
@@ -1270,12 +1519,26 @@ static int apple_pmgr_ps_probe(struct platform_device *pdev)
 	if (ret < 0)
 		goto err_remove;
 
+	apple_pmgr_ps_census_add(ps);
 	return 0;
 err_remove:
-	apple_pmgr_ps_release_parents(parents);
 	of_genpd_del_provider(node);
+err_parents:
+	apple_pmgr_ps_release_parents(parents);
+err_remove_domain:
 	pm_genpd_remove(&ps->genpd);
 	return ret;
+}
+
+static int apple_pmgr_ps_probe(struct platform_device *pdev)
+{
+	struct regmap *regmap;
+
+	regmap = syscon_node_to_regmap(pdev->dev.of_node->parent);
+	if (IS_ERR(regmap))
+		return PTR_ERR(regmap);
+
+	return apple_pmgr_ps_probe_with_regmap(pdev, regmap);
 }
 
 /* A reset witness, not a request to override another consumer's vote. */
@@ -1875,7 +2138,12 @@ arch_initcall(apple_pmgr_ps_auto_init);
 
 static const struct dev_pm_ops apple_pmgr_ps_pm_ops = {
 	LATE_SYSTEM_SLEEP_PM_OPS(apple_pmgr_ps_suspend_late, apple_pmgr_ps_resume_early)
-	NOIRQ_SYSTEM_SLEEP_PM_OPS(apple_pmgr_ps_suspend_noirq, apple_pmgr_ps_resume_noirq)
+	.suspend_noirq = pm_sleep_ptr(apple_pmgr_ps_suspend_noirq),
+	.resume_noirq = pm_sleep_ptr(apple_pmgr_ps_resume_noirq),
+	.freeze_noirq = pm_sleep_ptr(apple_pmgr_ps_suspend_noirq),
+	.thaw_noirq = pm_sleep_ptr(apple_pmgr_ps_resume_noirq),
+	.poweroff_noirq = pm_sleep_ptr(apple_pmgr_ps_suspend_noirq),
+	.restore_noirq = pm_sleep_ptr(apple_pmgr_ps_restore_noirq),
 };
 
 static struct platform_driver apple_pmgr_ps_driver = {

@@ -17,6 +17,7 @@ import tempfile
 
 
 ISC_PARTITION_NAME = "iBootSystemContainer"
+ANS_DRIVER = "nvme-apple"
 SYS_BLOCK = Path("/sys/class/block")
 DEV_ROOT = Path("/dev")
 SCAN_CHUNK_SIZE = 4 * 1024 * 1024
@@ -305,16 +306,48 @@ def find_comb_calibrations(data):
     return results
 
 
+def _is_ans_internal(block_device):
+    """True iff the nearest platform-bus ancestor is bound to nvme-apple."""
+    try:
+        cur = block_device.resolve()
+    except OSError:
+        return False
+    while cur.parent != cur:
+        cur = cur.parent
+        subsystem = cur / "subsystem"
+        if not subsystem.exists():
+            continue
+        try:
+            subsys_name = subsystem.resolve().name
+        except OSError:
+            continue
+        if subsys_name != "platform":
+            continue
+        driver = cur / "driver"
+        if not driver.exists():
+            return False
+        try:
+            return driver.resolve().name == ANS_DRIVER
+        except OSError:
+            return False
+    return False
+
+
 def discover_isc_inputs(sys_block=SYS_BLOCK, dev_root=DEV_ROOT):
-    """Find every iSC by GPT partition name, independent of disk numbering."""
+    """Find iBootSystemContainer partitions below the embedded ANS NVMe controller.
+
+    Mirrors drivers/soc/apple/store_shim.c: ignores USB, PCIe/Thunderbolt, and
+    loop decoys even when /dev/disk/by-partlabel/iBootSystemContainer points at
+    one. Pass an explicit path on the command line for raw dumps or chroots.
+    """
     candidates = []
     try:
         block_devices = sorted(sys_block.iterdir())
     except OSError as error:
-        block_devices = []
-        sysfs_error = error
-    else:
-        sysfs_error = None
+        raise RuntimeError(
+            f"cannot inspect {sys_block}: {error}; pass the iSC block device "
+            "or a raw partition dump explicitly"
+        ) from error
 
     for block_device in block_devices:
         try:
@@ -325,19 +358,20 @@ def discover_isc_inputs(sys_block=SYS_BLOCK, dev_root=DEV_ROOT):
                     properties[key] = value
         except OSError:
             continue
+        if properties.get("DEVTYPE") != "partition":
+            continue
         if properties.get("PARTNAME") != ISC_PARTITION_NAME:
+            continue
+        if not _is_ans_internal(block_device):
             continue
         device_name = properties.get("DEVNAME", block_device.name)
         if device_name.startswith("/dev/"):
             device_name = device_name[5:]
+        if not device_name or "/" in device_name or device_name in (".", ".."):
+            continue
         device = dev_root / device_name
         if device.exists():
             candidates.append(device)
-
-    # This standard udev link also covers chroots where /sys is unavailable.
-    by_partlabel = dev_root / "disk/by-partlabel" / ISC_PARTITION_NAME
-    if by_partlabel.exists():
-        candidates.append(by_partlabel)
 
     # Preserve order while removing aliases or duplicate sysfs entries.
     unique = []
@@ -350,11 +384,6 @@ def discover_isc_inputs(sys_block=SYS_BLOCK, dev_root=DEV_ROOT):
         if identity not in seen:
             seen.add(identity)
             unique.append(candidate)
-    if not unique and sysfs_error is not None:
-        raise RuntimeError(
-            f"cannot inspect {sys_block} and {by_partlabel} is unavailable: "
-            f"{sysfs_error}"
-        ) from sysfs_error
     return unique
 
 
@@ -438,7 +467,7 @@ def _apfs_omap_lookup(fd, bs, total_blocks, omap_paddr, oid, max_xid, budget):
                 raise ValueError("APFS object deleted")
             return target, vflags
         paddr = struct.unpack_from("<Q", best[1], 0)[0]
-    raise ValueError("APFS omap too deep")
+    raise RuntimeError("APFS omap too deep")
 
 
 def _apfs_collect_extents(fd, bs, total_blocks, vol_omap, root_oid, vol_xid, budget):
@@ -458,7 +487,7 @@ def _apfs_collect_extents(fd, bs, total_blocks, vol_omap, root_oid, vol_xid, bud
     def walk(cur_level, cur_entries, depth):
         nonlocal extents
         if depth > APFS_MAX_TREE_DEPTH:
-            raise ValueError("APFS FS tree too deep")
+            raise RuntimeError("APFS FS tree too deep")
         if cur_level == 0:
             for key, val in cur_entries:
                 if len(key) < 16 or len(val) < 16:
