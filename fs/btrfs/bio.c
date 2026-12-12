@@ -1025,10 +1025,22 @@ static int btrfs_submit_split_verified_read(struct btrfs_bio *bbio,
 
 	while (bbio->bio.bi_iter.bi_size > tail_bytes) {
 		struct btrfs_bio *split;
-		size_t slice_csum = (part_bytes >> fs_info->sectorsize_bits) *
-				    fs_info->csum_size;
+		u64 piece = part_bytes;
+		size_t slice_csum;
 
-		split = btrfs_split_bio(fs_info, bbio, part_bytes);
+		/*
+		 * Lead the fine-grained layout with two larger pieces.
+		 * When queue merging is enabled, blk-mq can flush the
+		 * plug as soon as the next request follows a 128 KiB head.
+		 */
+		if (part_bytes == SZ_64K && tail_bytes == SZ_64K &&
+		    length >= SZ_512K &&
+		    length - bbio->bio.bi_iter.bi_size < SZ_256K)
+			piece = SZ_128K;
+		slice_csum = (piece >> fs_info->sectorsize_bits) *
+			     fs_info->csum_size;
+
+		split = btrfs_split_bio(fs_info, bbio, piece);
 		if (IS_ERR(split))
 			break;
 		if (defer) {
@@ -1041,7 +1053,7 @@ static int btrfs_submit_split_verified_read(struct btrfs_bio *bbio,
 				split->csum = kmalloc(slice_csum, GFP_NOFS);
 				if (!split->csum) {
 					btrfs_bio_end_io(split, BLK_STS_RESOURCE);
-					smap->physical += part_bytes;
+					smap->physical += piece;
 					csum_off += slice_csum;
 					break;
 				}
@@ -1053,7 +1065,7 @@ static int btrfs_submit_split_verified_read(struct btrfs_bio *bbio,
 		split->bio.bi_opf |= REQ_NOMERGE;
 		btrfs_bio_counter_inc_split(fs_info);
 		btrfs_submit_bio(&split->bio, NULL, smap, mirror_num);
-		smap->physical += part_bytes;
+		smap->physical += piece;
 		csum_off += slice_csum;
 	}
 
