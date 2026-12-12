@@ -71,6 +71,7 @@ extern "C" {
 #define DRM_ANE_H16_EXEC	0x08
 #define DRM_ANE_H16_EXPORT_DMABUF	0x09
 #define DRM_ANE_H16_EXEC_SYNC	0x0a
+#define DRM_ANE_SUBMIT_BATCH	0x0c
 
 /* ABI version 3: host-built program sections that H16_LOAD places */
 #define DRM_ANE_H16_SECTION_GENERIC		1
@@ -176,6 +177,32 @@ struct drm_ane_submit {
 	__u32 handles[DRM_ANE_TILE_COUNT];
 	__u32 btsp_handle;
 	__u32 pad;
+};
+
+#define DRM_ANE_SUBMIT_BATCH_MAX	64
+
+/**
+ * struct drm_ane_submit_batch - DRM_IOCTL_ANE_SUBMIT_BATCH argument
+ *	(ABI version 1)
+ * @submits_ptr: In. User pointer to an array of @count struct
+ *	drm_ane_submit, each validated and executed exactly as a
+ *	DRM_IOCTL_ANE_SUBMIT.
+ * @count: In. Number of submits, 1 to %DRM_ANE_SUBMIT_BATCH_MAX.
+ * @flags: Must be zero.
+ *
+ * One system call for a run of independent submits: the driver takes
+ * the engine once and runs the jobs back to back, so each job after
+ * the first skips the syscall boundary, the per-ioctl PM reference and
+ * the mutex release/reacquire of separate SUBMIT ioctls. Execution and
+ * completion semantics per job are identical to SUBMIT: the ioctl
+ * returns after the last job completed, output buffers visible to the
+ * CPU. On an error the ioctl returns the first failing job's error and
+ * jobs before it did complete.
+ */
+struct drm_ane_submit_batch {
+	__u64 submits_ptr;
+	__u32 count;
+	__u32 flags;
 };
 
 /**
@@ -453,6 +480,9 @@ struct drm_ane_h16_exec_sync {
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_ANE_BO_FREE, struct drm_ane_bo_free)
 #define DRM_IOCTL_ANE_SUBMIT \
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_ANE_SUBMIT, struct drm_ane_submit)
+#define DRM_IOCTL_ANE_SUBMIT_BATCH \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_ANE_SUBMIT_BATCH, \
+		 struct drm_ane_submit_batch)
 #define DRM_IOCTL_ANE_PROG_LOAD \
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_ANE_PROG_LOAD, struct drm_ane_prog_load)
 #define DRM_IOCTL_ANE_PROC_CREATE \
