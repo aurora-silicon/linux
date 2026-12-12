@@ -426,7 +426,110 @@ static void deauth_request_check_test(struct kunit *test)
 			-EOPNOTSUPP);
 }
 
+static void eapol_completion_test(struct kunit *test)
+{
+	struct centauri_t6050_wifi *wifi;
+	struct net_device_stats *stats;
+	unsigned int last = EAPOL_TX_SLOTS - 1;
+
+	wifi = kunit_kzalloc(test, sizeof(*wifi), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, wifi);
+	wifi->netdev = kunit_kzalloc(test, sizeof(*wifi->netdev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, wifi->netdev);
+	spin_lock_init(&wifi->data_tx_lock);
+	stats = &wifi->netdev->stats;
+
+	/* Cookie 1 ends a two-frame span across the ring boundary. */
+	wifi->eapol_length[last] = 64;
+	wifi->eapol_length[0] = 100;
+	wifi->eapol_inflight = 2;
+	__set_bit(last, wifi->eapol_pending);
+	__set_bit(0, wifi->eapol_pending);
+	spin_lock_bh(&wifi->data_tx_lock);
+	eapol_complete(wifi, 1, 2, BIT(0), 0x83);
+	eapol_complete(wifi, 1, 2, BIT(0), 0x83);
+	spin_unlock_bh(&wifi->data_tx_lock);
+	KUNIT_EXPECT_EQ(test, wifi->data_tx_bad, 1U);
+	KUNIT_EXPECT_EQ(test, wifi->eapol_inflight, 0);
+	KUNIT_EXPECT_TRUE(test, bitmap_empty(wifi->eapol_pending, EAPOL_TX_SLOTS));
+	KUNIT_EXPECT_FALSE(test, wifi->eapol_failed);
+	KUNIT_EXPECT_EQ(test, stats->tx_packets, 2UL);
+	KUNIT_EXPECT_EQ(test, stats->tx_bytes, 164UL);
+
+	/* Neither an invalid count nor a hole may partially retire a span. */
+	wifi->eapol_length[0] = 120;
+	wifi->eapol_length[2] = 60;
+	wifi->eapol_inflight = 2;
+	__set_bit(0, wifi->eapol_pending);
+	__set_bit(2, wifi->eapol_pending);
+	spin_lock_bh(&wifi->data_tx_lock);
+	eapol_complete(wifi, 0, 0, 0, 0);
+	eapol_complete(wifi, EAPOL_TX_SLOTS + 1, 0, 0, 0);
+	eapol_complete(wifi, 1, 1, 0, 0);
+	eapol_complete(wifi, 1, 0, BIT(0), 0);
+	eapol_complete(wifi, 1, EAPOL_TX_SLOTS, BIT(0), 0);
+	eapol_complete(wifi, 3, 3, BIT(0), 0);
+	eapol_complete(wifi, 2, 2, BIT(0), 0);
+	spin_unlock_bh(&wifi->data_tx_lock);
+	KUNIT_EXPECT_EQ(test, wifi->data_tx_bad, 8U);
+	KUNIT_EXPECT_TRUE(test, wifi->eapol_failed);
+	KUNIT_EXPECT_EQ(test, wifi->eapol_inflight, 2);
+	KUNIT_EXPECT_EQ(test, wifi->eapol_length[0], 120);
+	KUNIT_EXPECT_TRUE(test, test_bit(0, wifi->eapol_pending));
+	KUNIT_EXPECT_EQ(test, stats->tx_packets, 2UL);
+}
+
+static void eapol_rejoin_test(struct kunit *test)
+{
+	struct centauri_t6050_wifi *wifi;
+
+	wifi = kunit_kzalloc(test, sizeof(*wifi), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, wifi);
+	wifi->netdev = kunit_kzalloc(test, sizeof(*wifi->netdev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, wifi->netdev);
+	spin_lock_init(&wifi->data_tx_lock);
+
+	/* An old error cannot fail the new key or release the new buffer. */
+	wifi->eapol_length[0] = 100;
+	wifi->eapol_inflight = 1;
+	wifi->eapol_failed = true;
+	__set_bit(0, wifi->eapol_pending);
+	spin_lock_bh(&wifi->data_tx_lock);
+	eapol_reset(wifi, false);
+	wifi->eapol_length[1] = 64;
+	wifi->eapol_inflight++;
+	__set_bit(1, wifi->eapol_pending);
+	eapol_complete(wifi, 1, 0, 0, 1);
+	spin_unlock_bh(&wifi->data_tx_lock);
+	KUNIT_EXPECT_FALSE(test, wifi->eapol_failed);
+	KUNIT_EXPECT_EQ(test, wifi->netdev->stats.tx_errors, 1UL);
+	KUNIT_EXPECT_EQ(test, wifi->eapol_inflight, 1);
+	KUNIT_EXPECT_TRUE(test, test_bit(1, wifi->eapol_pending));
+
+	spin_lock_bh(&wifi->data_tx_lock);
+	eapol_complete(wifi, 2, 0, 0, 1);
+	spin_unlock_bh(&wifi->data_tx_lock);
+	KUNIT_EXPECT_TRUE(test, wifi->eapol_failed);
+	KUNIT_EXPECT_EQ(test, wifi->netdev->stats.tx_errors, 2UL);
+	KUNIT_EXPECT_EQ(test, wifi->netdev->stats.tx_packets, 0UL);
+	KUNIT_EXPECT_EQ(test, wifi->eapol_inflight, 0);
+
+	/* A newly opened ring has no outstanding DMA from the last boot. */
+	wifi->eapol_length[2] = 100;
+	wifi->eapol_inflight = 1;
+	__set_bit(2, wifi->eapol_pending);
+	spin_lock_bh(&wifi->data_tx_lock);
+	eapol_reset(wifi, true);
+	spin_unlock_bh(&wifi->data_tx_lock);
+	KUNIT_EXPECT_EQ(test, wifi->eapol_length[2], 0);
+	KUNIT_EXPECT_EQ(test, wifi->eapol_inflight, 0);
+	KUNIT_EXPECT_TRUE(test, bitmap_empty(wifi->eapol_pending, EAPOL_TX_SLOTS));
+	KUNIT_EXPECT_FALSE(test, wifi->eapol_failed);
+}
+
 static struct kunit_case centauri_t6050_wifi_test_cases[] = {
+	KUNIT_CASE(eapol_completion_test),
+	KUNIT_CASE(eapol_rejoin_test),
 	KUNIT_CASE_PARAM(connect_classify_test, connect_case_gen_params),
 	KUNIT_CASE(connect_band_test),
 	KUNIT_CASE(connect_roam_state_test),

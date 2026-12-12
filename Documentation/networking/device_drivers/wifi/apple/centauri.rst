@@ -53,7 +53,9 @@ Both Wi-Fi backends implement ``cfg80211`` station-mode interfaces with:
   and treat firmware status ``342`` (handle already retired) as benign.
 * **Security & Offload:** Open networks (2.4/5 GHz), WPA2-PSK,
   WPA2-PSK-SHA256, and WPA3-SAE (``NL80211_EXT_FEATURE_4WAY_HANDSHAKE_STA_PSK``
-  and ``NL80211_EXT_FEATURE_SAE_OFFLOAD``). Supported ciphers include
+  and ``NL80211_EXT_FEATURE_SAE_OFFLOAD``). On T6050 hosts also
+  WPA2-Enterprise (802.1X) without fast transition, where the client runs
+  EAP and the 4-way handshake. Supported ciphers include
   CCMP-128, GCMP-128, GCMP-256, BIP-CMAC-128, and mixed-mode WPA2 TKIP
   group cipher (disallowed with SAE and on 6 GHz). Autonomous firmware
   roam scans are suspended after association (command ``0x20016``) unless

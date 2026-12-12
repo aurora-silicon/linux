@@ -77,6 +77,7 @@ struct centauri_t6050_wifi {
     bool data_paused;
     bool reply_valid, command_probe, pm_prepared, pm_wowlan_armed;
     bool data_tx_busy[DATA_TX_SLOTS];
+    u16 eapol_inflight;
     bool host_events_fallback_logged;
     bool configured, tx_paused, transport_paused, host_sleep_sent, transport_sleep_sent;
     bool regulatory_deferred, station_signal_valid, disconnect_event;
@@ -458,6 +459,11 @@ int main(void)
     assert(call_registered_suspend(&wiphy, &wowlan) == 1);
     wifi.command_failed = false;
     assert(!doorbells && !wifi.pm_disconnect.seen);
+
+    wifi.eapol_inflight = 1;
+    assert(data_tx_in_flight(&wifi));
+    wifi.eapol_inflight = 0;
+    assert(!data_tx_in_flight(&wifi));
 
     firmware_status = 326;
     wifi.data_tx_busy[0] = true;
