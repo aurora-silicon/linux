@@ -113,6 +113,13 @@
 	};
 };
 
+&i2c2 {
+	retimer@1a {
+		compatible = "apple,t8132-atcrt", "apple,atcrt";
+		reg = <0x1a>;
+	};
+};
+
 &atcphy2 {
 	status = "okay";
 
