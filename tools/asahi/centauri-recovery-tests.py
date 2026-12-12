@@ -55,6 +55,8 @@ struct centauri_t6050_rewake {
     struct pci_dev *bridge, *control, *beta;
     unsigned slot, generation, work_generation;
     bool active, rerun, force_recycle, fault_only, fault_gave_up, beta_fallback;
+    bool beta_fault, fault_beta;
+    unsigned int beta_unbinds;
     int error, node;
     void *arena;
     struct kref ref;
@@ -282,6 +284,8 @@ struct centauri_t6050_rewake {
     dma_addr_t arena_dma;
     size_t arena_size;
     bool beta_lease;
+    bool beta_fault, fault_beta;
+    unsigned int beta_unbinds;
     struct kref ref;
 };
 static int cen_recovery_lock, cen_recovery_owners, lease_error, release_error;
@@ -406,6 +410,8 @@ struct centauri_t6050_rewake {
     dma_addr_t firmware_dma, descriptor_dma;
     size_t firmware_size;
     bool control_lease, fault_only, fault_gave_up, teardown_active;
+    bool beta_fault, fault_beta;
+    unsigned int beta_unbinds;
     struct kref ref;
 };
 struct centauri_t6050 {
@@ -553,6 +559,8 @@ struct centauri_t6050_rewake {
     struct pci_dev *bridge, *control;
     unsigned slot, generation, work_generation, fault_count, fault_gen;
     bool active, rerun, force_recycle, fault_only, fault_gave_up, control_lease;
+    bool beta_fault, fault_beta;
+    unsigned int beta_unbinds;
     int error, node;
     unsigned long fault_at[3];
     struct kref ref;
