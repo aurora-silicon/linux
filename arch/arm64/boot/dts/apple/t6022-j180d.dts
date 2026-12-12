@@ -33,6 +33,12 @@
 		ethernet1 = &ethernet1;
 		nvram = &nvram;
 		serial0 = &serial0;
+		/*
+		 * The loader sets up and enables each SIO it finds by alias.
+		 * The die 0 HDMI port's audio (dpaudio1) is fed by the die 0
+		 * SIO; t6022-jxxxd.dtsi only aliases the die 1 one as sio1.
+		 */
+		sio = &sio;
 		usb4-0-acio = &usb4_0_acio;
 		usb4-0-nhi = &usb4_0_nhi;
 		usb4-1-acio = &usb4_1_acio;
@@ -686,8 +692,11 @@
 	sound: sound {
 		compatible = "apple,j180-macaudio", "apple,macaudio";
 		model = "Mac Pro J180";
+		#address-cells = <1>;
+		#size-cells = <0>;
 
 		dai-link@0 {
+			reg = <0>;
 			link-name = "Speakers";
 			/*
 			* DANGER ZONE: You can blow your speakers!
@@ -706,6 +715,7 @@
 		};
 
 		dai-link@1 {
+			reg = <1>;
 			link-name = "Headphone Jack";
 
 			cpu {
@@ -1047,19 +1057,19 @@
 };
 
 &pcie_ge {
-	status = "ok";
+	status = "okay";
 };
 
 &pcie_ge_dart {
-	status = "ok";
+	status = "okay";
 };
 
 &pcie_ge_die1 {
-	status = "ok";
+	status = "okay";
 };
 
 &pcie_ge_dart_die1 {
-	status = "ok";
+	status = "okay";
 };
 
 /*

@@ -102,7 +102,7 @@ def classic_unit(unit):
             unit = 'struct apple_dcp_afkep { void *wq; };\n' + unit
         for name, expression in (('afk_host_idle', '1'), ('iomfb_ext26_retain_epoch', '0'),
                 ('apple_rtkit_flush_rx', '((void)0)'), ('flush_workqueue', '((void)0)'),
-                ('flush_work', '((void)0)'), ('queue_work', '0'),
+                ('flush_work', '((void)0)'), ('queue_work', '((void)0)'),
                 ('dcp_modes_begin_attachment', '((void)0)')):
             if name + '(' in unit and not re.search(r'^(?:static )?[^\n;]+\b' + name + r'\([^;]*\)\s*\{', unit, re.M):
                 unit = '#define ' + name + '(...) ' + expression + '\n' + unit
@@ -175,7 +175,7 @@ def atc_function(source, name):
 # The runtime PM wrappers of a PHY that powers down while idle (T8132 idle_power_off).
 # Fixture PHYs leave idle_rpm false, so the wrappers must not reach runtime PM; older
 # sources have none and atc_function() then yields ''.
-ATC_RPM = ('atcphy_rpm_get', 'atcphy_rpm_busy', 'atcphy_rpm_sync', 'atcphy_rpm_put')
+ATC_RPM = ('atcphy_rpm_get', 'atcphy_rpm_busy', 'atcphy_rpm_sync_locked', 'atcphy_rpm_sync', 'atcphy_rpm_put')
 
 
 def atc_cio_helpers(source):
@@ -254,10 +254,24 @@ def atc_set_mode_prototypes(source):
     It moves a T8132 device role to USB2 and restores SuperSpeed on a host swap
     through atcphy_mux_switch(), which atc_mux_without_pm() emits with the mux,
     after the role functions in some fixtures.
+
+    A fixed-hub host that starts with its PIPE handoff owed queues a retry, which
+    runs from a work item once the controller runs. The fixtures leave it out:
+    tools/asahi/atc-usb3-tests.py checks the queueing, the KUnit tests the work.
     """
-    if 'atcphy_mux_switch(' not in block(source, 'static int atcphy_usb3_set_mode('):
-        return ''
-    return 'static int atcphy_mux_switch(struct apple_atcphy *atcphy, enum atcphy_mode target_mode);\n'
+    set_mode = block(source, 'static int atcphy_usb3_set_mode(')
+    result = ''
+    if 'atcphy_mux_switch(' in set_mode:
+        result += (
+            'static int atcphy_mux_check(const struct apple_atcphy *atcphy, enum atcphy_mode mode);\n'
+            'static int atcphy_mux_switch(struct apple_atcphy *atcphy, enum atcphy_mode target_mode);\n'
+        )
+    if 'atcphy_pipe_retry_queue(' in set_mode:
+        result += (
+            'static void atcphy_pipe_retry_queue(struct apple_atcphy *atcphy)\n'
+            '{\n\t(void)atcphy;\n}\n'
+        )
+    return result
 
 
 def atc_mux_without_pm(source):

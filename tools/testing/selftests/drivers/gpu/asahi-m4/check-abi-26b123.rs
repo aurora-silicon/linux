@@ -23,6 +23,16 @@ mod board {
     #[path = "@KERNEL@/drivers/gpu/drm/asahi/g16/board/data.rs"]
     pub mod data;
 }
+mod g17 {
+    pub mod telemetry {
+        #[derive(Clone, Copy)]
+        pub struct Protocol;
+        impl Protocol {
+            pub const NONE: Self = Self;
+            pub const PSTATE_8MS: Self = Self;
+        }
+    }
+}
 #[path = "@KERNEL@/drivers/gpu/drm/asahi/g16/hw.rs"]
 mod backend_hw;
 #[path = "@KERNEL@/drivers/gpu/drm/asahi/g16/fw/mod.rs"]
@@ -281,9 +291,9 @@ fn compute_work(out: &std::path::Path) {
     assert!(w[0x89b..0x8ab].iter().all(|&b| b == 0));
     assert!(w[0x8e0..compute::SEQ_EMBEDDED].iter().all(|&b| b == 0), "beyond the cached prefix");
     assert_eq!(&w[compute::SEQ_EMBEDDED..compute::SEQ_EMBEDDED + compute::SEQ_SIZE], &q[..]);
-    // Separate uncached descriptor_fw: work+0x86a and seq+0x160 point to descriptor_fw,
+    // Separate descriptor_fw: work+0x86a and seq+0x160 point to descriptor_fw,
     // compute_uma_manager_image matches the embedded descriptor layout, and displaced-reuse
-    // validation checks manager::INDEX against r.uma_slot.
+    // validation of private descriptors checks manager::INDEX against r.uma_slot.
     let r_sep = encode::ComputeRefs { descriptor_fw: f + 0x580000, ..r };
     let (mut w_sep, mut q_sep) = ([0xa5; compute::WORK_SIZE], [0xa5; compute::SEQ_SIZE]);
     encode::encode_compute_for(
@@ -306,26 +316,65 @@ fn compute_work(out: &std::path::Path) {
     bad_idx[fw::graph::manager::INDEX..fw::graph::manager::INDEX + 4]
         .copy_from_slice(&(r_sep.uma_slot + 1).to_le_bytes());
     assert!(encode::validate_compute_descriptor(&r_sep, &bad_idx, r_sep.submitted - 1).is_err());
+    // A VM-shared manager is a slot record the host fills before publication
+    // (`SharedComputeUmaInner::init_record`) and never reads back: WORK anchored to the record's
+    // own VA, the physical slot, the counter pointer, the allocator cursors and total at their
+    // seed, then COMPLETED at the host's submission count.
     let mut shared_desc = fw::buffer::compute_uma_manager_image(
         r_sep.descriptor_fw, r_sep.uma_slot, r_sep.pool_state_gva, r_sep.page_list_gva,
         r_sep.counter_fw, 8192, fw::graph::manager::UNK_1C_VALUE,
     );
+    let word = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+    assert_eq!(r64(&shared_desc, fw::graph::manager::WORK), r_sep.descriptor_fw, "self VA");
+    assert_eq!(word(&shared_desc, fw::graph::manager::INDEX), r_sep.uma_slot, "physical slot");
+    assert_eq!(r64(&shared_desc, fw::graph::manager::COUNTER), r_sep.counter_fw, "counter pointer");
+    assert_eq!(
+        (
+            word(&shared_desc, 0x20),
+            word(&shared_desc, 0x24),
+            word(&shared_desc, 0x28),
+            word(&shared_desc, 0x2c),
+        ),
+        (0, 8192, 0, 8192),
+        "head, tail, flag and total at their seed",
+    );
+    assert_eq!(r64(&shared_desc, fw::graph::manager::COMPLETED), 0);
     shared_desc[fw::graph::manager::COMPLETED..fw::graph::manager::COMPLETED + 8]
         .copy_from_slice(&(r_sep.submitted - 1).to_le_bytes());
     assert_eq!(
-        encode::validate_shared_compute_descriptor(&r_sep, &shared_desc, r_sep.submitted - 1),
-        Ok(r_sep.submitted),
+        r64(&shared_desc, fw::graph::manager::COMPLETED),
+        r_sep.submitted - 1,
+        "initial completion ordinal"
     );
-    assert!(
-        encode::validate_shared_compute_descriptor(&r_sep, &desc, r_sep.submitted - 1).is_err()
+    assert_ne!(
+        &shared_desc[..8],
+        &desc[..8],
+        "a shared record is self-anchored, not work-anchored"
     );
-    let mut bad_shared = shared_desc;
-    bad_shared[fw::graph::manager::INDEX..fw::graph::manager::INDEX + 4]
-        .copy_from_slice(&(r_sep.uma_slot + 1).to_le_bytes());
-    assert!(
-        encode::validate_shared_compute_descriptor(&r_sep, &bad_shared, r_sep.submitted - 1)
-            .is_err()
+    // Without user timestamps, 26B123's Timestamp operations name the unit's uncached ITS pair as
+    // their destinations (its internal ticks in the ASC-cached work image can stay invisible to
+    // the host, #5487); 25G83, which writes ITS itself, leaves the pair empty.
+    for (layout, internal) in [(&compute::V25G83, false), (&compute::V26B123, true)] {
+        let (mut w, mut q) = ([0xa5; compute::WORK_SIZE], [0xa5; compute::SEQ_SIZE]);
+        encode::encode_compute_for(layout, &r, &c, &att, &[0; 2], 1, 1, 1, &mut w, &mut q).unwrap();
+        let pair = if internal { [r.its, r.its + 8] } else { [0, 0] };
+        assert_eq!([r64(&w, 0x844), r64(&w, 0x84c)], pair, "destination pair");
+        for record in [compute::TS_START, compute::TS_END] {
+            assert_eq!(r64(&q, record + 0x24), if internal { r.work + 0x844 } else { 0 });
+            assert_eq!(r64(&q, record + 0xc), r.work + 0x834, "internal ITS pointers unchanged");
+        }
+    }
+    // User timestamps keep their own destinations on either ABI.
+    let (mut w, mut q) = ([0xa5; compute::WORK_SIZE], [0xa5; compute::SEQ_SIZE]);
+    encode::encode_compute_for(&compute::V26B123, &r, &c, &att, &ts, 1, 1, 1, &mut w, &mut q)
+        .unwrap();
+    assert_eq!([r64(&w, 0x844), r64(&w, 0x84c)], ts);
+    // Only the unit's own ITS pair may stand in for a timestamp alias.
+    let other = [r.its + 0x40, r.its + 0x48];
+    let alias = encode::encode_compute_for(
+        &compute::V26B123, &r, &c, &att, &other, 1, 1, 1, &mut w, &mut q,
     );
+    assert!(alias.is_err());
     for (name, (w, q)) in ["25g83", "26b123"].iter().zip(&images) {
         let mut all = w.to_vec(); all.extend(q);
         std::fs::write(out.join(format!("compute-{name}.bin")), all).unwrap();
@@ -523,8 +572,15 @@ fn catalog() {
     assert_eq!(FW_26B123.leaves.map(|l| l.len()), Some(0));
     // Device control.
     let (a, b) = (FwAbi::V25G83.devctl(), FwAbi::V26B123.devctl());
-    assert_eq!((a.import_globals, a.start, a.nop, a.grow_reply), (0x34, 0x0a, 0x1a, 7));
-    assert_eq!((b.import_globals, b.start, b.nop, b.grow_reply), (0x35, 0x0a, 0x19, 7));
+    assert_eq!((a.import_globals, a.nop, a.grow_reply), (0x34, 0x1a, 7));
+    assert_eq!((b.import_globals, b.nop, b.grow_reply), (0x35, 0x19, 7));
+    for layout in [&wire::V26B123, &wire::G15S_26B123] {
+        let mut globals = vec![0u8; layout.object_size[wire::id::GLOBALS]];
+        wire::set_runtime_idle_delays(layout, &mut globals).unwrap();
+        assert_eq!(&globals[0x9bc..0x9c0], &40u32.to_le_bytes());
+        assert_eq!(&globals[0x9c0..0x9c4], &2u32.to_le_bytes());
+        assert_eq!(&globals[0x30..0x34], &[0; 4]);
+    }
     // FirmwareData, selectors, register map.
     let (v25, v26) = (FW_25G83.initdata.unwrap(), FW_26B123.initdata.unwrap());
     let (d25, d26) = (&v25.firmware_data, &v26.firmware_data);
@@ -684,7 +740,7 @@ fn main() {
         assert_eq!((r32(&pb, 0x0c), r32(&pb, 0x10)), (3, 3));
     }
     assert!(backend_hw::t8132::CONFIG.supports_render_scs);
-    assert!(!backend_hw::t6030::CONFIG.supports_render_scs);
+    assert!(backend_hw::t6030::CONFIG.supports_render_scs);
     t6031_is_refused();
     ring_test::check(wire::G15S_26B123.tx, 2, 5);
     g15s_26b123();

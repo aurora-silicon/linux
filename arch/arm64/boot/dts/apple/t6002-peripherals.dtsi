@@ -8,6 +8,7 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 771 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_ane_sys>;
+		status = "disabled";
 	};
 
 	aic_timebase: timer@28e148000 {
@@ -369,6 +370,7 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 798 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_ane1_sys>;
+		status = "disabled";
 	};
 
 	ane1_dart1: iommu@509810000 {
@@ -418,56 +420,6 @@
 		interrupts = <AIC_IRQ 0 1307 IRQ_TYPE_LEVEL_HIGH>;
 	};
 
-	apciec0_dart: iommu@721008000 {
-		compatible = "apple,t8110-dart";
-		reg = <0x7 0x21008000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 0 1198 IRQ_TYPE_LEVEL_HIGH>;
-		#iommu-cells = <1>;
-		power-domains = <&ps_atc0_pcie>;
-		status = "disabled";
-	};
-
-	apciec0_piodma: dma-controller@722000000 {
-		compatible = "apple,t6000-pciec-piodma", "apple,pciec-piodma";
-		reg = <0x7 0x22000000 0x0 0x4000>,
-		      <0x7 0x22004000 0x0 0x4000>,
-		      <0x7 0x22008000 0x0 0x4000>,
-		      <0x7 0x20008000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 0 1199 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&apciec0_dart 15>;
-		status = "disabled";
-	};
-
-	apciec0: pcie@730000000 {
-		compatible = "apple,t6000-pciec";
-		reg = <0x7 0x30000000 0x0 0x10000000>,
-		      <0x7 0x20000000 0x0 0x4000>,
-		      <0x7 0x21000000 0x0 0x8000>,
-		      <0x7 0x20004000 0x0 0x4000>,
-		      <0x7 0x20200000 0x0 0x4000>,
-		      <0x7 0x21010000 0x0 0x4000>,
-		      <0x7 0x2100c000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 0 1197 IRQ_TYPE_LEVEL_HIGH>;
-		power-domains = <&ps_atc0_pcie>;
-		device_type = "pci";
-		reg-names = "config", "rc", "port0", "fabric", "debug", "ltssm", "intr2axi";
-		msi-controller;
-		msi-parent = <&apciec0>;
-		msi-ranges = <&aic AIC_IRQ 0 1614 IRQ_TYPE_EDGE_RISING 32>;
-		iommu-map = <0 &apciec0_dart 0 0x40>;
-		iommu-map-mask = <0x3f>;
-		bus-range = <0 0x7f>;
-		#address-cells = <3>;
-		#size-cells = <2>;
-		ranges = <0x43000000 0x8 0x0 0x8 0x0 0x2 0x0>,
-		         <0x2000000 0x0 0x100000 0xa 0x100000 0x0 0x3ff00000>,
-		         <0x42000000 0x0 0x40000000 0xa 0x40000000 0x0 0x40000000>;
-		status = "disabled";
-	};
-
 	atc1_dpin0: displayport@b01e50000 {
 		compatible = "apple,t6000-dpin", "apple,dpin";
 		reg = <0xb 0x01e50000 0x0 0x4000>;
@@ -480,56 +432,6 @@
 		reg = <0xb 0x01e58000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1355 IRQ_TYPE_LEVEL_HIGH>;
-	};
-
-	apciec1_dart: iommu@b21008000 {
-		compatible = "apple,t8110-dart";
-		reg = <0xb 0x21008000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 0 1215 IRQ_TYPE_LEVEL_HIGH>;
-		#iommu-cells = <1>;
-		power-domains = <&ps_atc1_pcie>;
-		status = "disabled";
-	};
-
-	apciec1_piodma: dma-controller@b22000000 {
-		compatible = "apple,t6000-pciec-piodma", "apple,pciec-piodma";
-		reg = <0xb 0x22000000 0x0 0x4000>,
-		      <0xb 0x22004000 0x0 0x4000>,
-		      <0xb 0x22008000 0x0 0x4000>,
-		      <0xb 0x20008000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 0 1216 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&apciec1_dart 15>;
-		status = "disabled";
-	};
-
-	apciec1: pcie@b30000000 {
-		compatible = "apple,t6000-pciec";
-		reg = <0xb 0x30000000 0x0 0x10000000>,
-		      <0xb 0x20000000 0x0 0x4000>,
-		      <0xb 0x21000000 0x0 0x8000>,
-		      <0xb 0x20004000 0x0 0x4000>,
-		      <0xb 0x20200000 0x0 0x4000>,
-		      <0xb 0x21010000 0x0 0x4000>,
-		      <0xb 0x2100c000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 0 1214 IRQ_TYPE_LEVEL_HIGH>;
-		power-domains = <&ps_atc1_pcie>;
-		device_type = "pci";
-		reg-names = "config", "rc", "port0", "fabric", "debug", "ltssm", "intr2axi";
-		msi-controller;
-		msi-parent = <&apciec1>;
-		msi-ranges = <&aic AIC_IRQ 0 1646 IRQ_TYPE_EDGE_RISING 32>;
-		iommu-map = <0 &apciec1_dart 0 0x40>;
-		iommu-map-mask = <0x3f>;
-		bus-range = <0 0x7f>;
-		#address-cells = <3>;
-		#size-cells = <2>;
-		ranges = <0x43000000 0xc 0x0 0xc 0x0 0x2 0x0>,
-		         <0x2000000 0x0 0x100000 0xe 0x100000 0x0 0x3ff00000>,
-		         <0x42000000 0x0 0x40000000 0xe 0x40000000 0x0 0x40000000>;
-		status = "disabled";
 	};
 
 	atc2_dpin0: displayport@f01e50000 {
@@ -546,56 +448,6 @@
 		interrupts = <AIC_IRQ 0 1403 IRQ_TYPE_LEVEL_HIGH>;
 	};
 
-	apciec2_dart: iommu@f21008000 {
-		compatible = "apple,t8110-dart";
-		reg = <0xf 0x21008000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 0 1232 IRQ_TYPE_LEVEL_HIGH>;
-		#iommu-cells = <1>;
-		power-domains = <&ps_atc2_pcie>;
-		status = "disabled";
-	};
-
-	apciec2_piodma: dma-controller@f22000000 {
-		compatible = "apple,t6000-pciec-piodma", "apple,pciec-piodma";
-		reg = <0xf 0x22000000 0x0 0x4000>,
-		      <0xf 0x22004000 0x0 0x4000>,
-		      <0xf 0x22008000 0x0 0x4000>,
-		      <0xf 0x20008000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 0 1233 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&apciec2_dart 15>;
-		status = "disabled";
-	};
-
-	apciec2: pcie@f30000000 {
-		compatible = "apple,t6000-pciec";
-		reg = <0xf 0x30000000 0x0 0x10000000>,
-		      <0xf 0x20000000 0x0 0x4000>,
-		      <0xf 0x21000000 0x0 0x8000>,
-		      <0xf 0x20004000 0x0 0x4000>,
-		      <0xf 0x20200000 0x0 0x4000>,
-		      <0xf 0x21010000 0x0 0x4000>,
-		      <0xf 0x2100c000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 0 1231 IRQ_TYPE_LEVEL_HIGH>;
-		power-domains = <&ps_atc2_pcie>;
-		device_type = "pci";
-		reg-names = "config", "rc", "port0", "fabric", "debug", "ltssm", "intr2axi";
-		msi-controller;
-		msi-parent = <&apciec2>;
-		msi-ranges = <&aic AIC_IRQ 0 1678 IRQ_TYPE_EDGE_RISING 32>;
-		iommu-map = <0 &apciec2_dart 0 0x40>;
-		iommu-map-mask = <0x3f>;
-		bus-range = <0 0x7f>;
-		#address-cells = <3>;
-		#size-cells = <2>;
-		ranges = <0x43000000 0x10 0x0 0x10 0x0 0x2 0x0>,
-		         <0x2000000 0x0 0x100000 0x12 0x100000 0x0 0x3ff00000>,
-		         <0x42000000 0x0 0x40000000 0x12 0x40000000 0x0 0x40000000>;
-		status = "disabled";
-	};
-
 	atc3_dpin0: displayport@1301e50000 {
 		compatible = "apple,t6000-dpin", "apple,dpin";
 		reg = <0x13 0x01e50000 0x0 0x4000>;
@@ -610,60 +462,11 @@
 		interrupts = <AIC_IRQ 0 1451 IRQ_TYPE_LEVEL_HIGH>;
 	};
 
-	apciec3_dart: iommu@1321008000 {
-		compatible = "apple,t8110-dart";
-		reg = <0x13 0x21008000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 0 1249 IRQ_TYPE_LEVEL_HIGH>;
-		#iommu-cells = <1>;
-		power-domains = <&ps_atc3_pcie>;
-		status = "disabled";
-	};
-
-	apciec3_piodma: dma-controller@1322000000 {
-		compatible = "apple,t6000-pciec-piodma", "apple,pciec-piodma";
-		reg = <0x13 0x22000000 0x0 0x4000>,
-		      <0x13 0x22004000 0x0 0x4000>,
-		      <0x13 0x22008000 0x0 0x4000>,
-		      <0x13 0x20008000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 0 1250 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&apciec3_dart 15>;
-		status = "disabled";
-	};
-
-	apciec3: pcie@1330000000 {
-		compatible = "apple,t6000-pciec";
-		reg = <0x13 0x30000000 0x0 0x10000000>,
-		      <0x13 0x20000000 0x0 0x4000>,
-		      <0x13 0x21000000 0x0 0x8000>,
-		      <0x13 0x20004000 0x0 0x4000>,
-		      <0x13 0x20200000 0x0 0x4000>,
-		      <0x13 0x21010000 0x0 0x4000>,
-		      <0x13 0x2100c000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 0 1248 IRQ_TYPE_LEVEL_HIGH>;
-		power-domains = <&ps_atc3_pcie>;
-		device_type = "pci";
-		reg-names = "config", "rc", "port0", "fabric", "debug", "ltssm", "intr2axi";
-		msi-controller;
-		msi-parent = <&apciec3>;
-		msi-ranges = <&aic AIC_IRQ 0 1710 IRQ_TYPE_EDGE_RISING 32>;
-		iommu-map = <0 &apciec3_dart 0 0x40>;
-		iommu-map-mask = <0x3f>;
-		bus-range = <0 0x7f>;
-		#address-cells = <3>;
-		#size-cells = <2>;
-		ranges = <0x43000000 0x14 0x0 0x14 0x0 0x2 0x0>,
-		         <0x2000000 0x0 0x100000 0x16 0x100000 0x0 0x3ff00000>,
-		         <0x42000000 0x0 0x40000000 0x16 0x40000000 0x0 0x40000000>;
-		status = "disabled";
-	};
 };
 
 &die1 {
 	ane2_dart0: iommu@285800000 {
-		compatible = "apple,t6000-dart", "apple,t8110-dart";
+		compatible = "apple,t6000-dart";
 		reg = <0x2 0x85800000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1 771 IRQ_TYPE_LEVEL_HIGH>;
@@ -678,24 +481,25 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1 771 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_ane_sys_die1>;
+		status = "disabled";
 	};
 
 	ane2_dart1: iommu@285810000 {
-		compatible = "apple,t6000-dart", "apple,t8110-dart";
+		compatible = "apple,t6000-dart";
 		reg = <0x2 0x85810000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1 771 IRQ_TYPE_LEVEL_HIGH>;
-		power-domains = <&ps_ane_sys_die1>;
+		power-domains = <&ps_ane_sys_cpu_die1>;
 		#iommu-cells = <1>;
 		status = "disabled";
 	};
 
 	ane2_dart2: iommu@285820000 {
-		compatible = "apple,t6000-dart", "apple,t8110-dart";
+		compatible = "apple,t6000-dart";
 		reg = <0x2 0x85820000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1 771 IRQ_TYPE_LEVEL_HIGH>;
-		power-domains = <&ps_ane_sys_die1>;
+		power-domains = <&ps_ane_sys_cpu_die1>;
 		#iommu-cells = <1>;
 		status = "disabled";
 	};
@@ -955,6 +759,7 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1 798 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_ane1_sys_die1>;
+		status = "disabled";
 	};
 
 	ane3_dart1: iommu@509810000 {
@@ -1004,56 +809,6 @@
 		interrupts = <AIC_IRQ 1 1307 IRQ_TYPE_LEVEL_HIGH>;
 	};
 
-	apciec4_dart: iommu@721008000 {
-		compatible = "apple,t8110-dart";
-		reg = <0x7 0x21008000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 1 1198 IRQ_TYPE_LEVEL_HIGH>;
-		#iommu-cells = <1>;
-		power-domains = <&ps_atc0_pcie_die1>;
-		status = "disabled";
-	};
-
-	apciec4_piodma: dma-controller@722000000 {
-		compatible = "apple,t6000-pciec-piodma", "apple,pciec-piodma";
-		reg = <0x7 0x22000000 0x0 0x4000>,
-		      <0x7 0x22004000 0x0 0x4000>,
-		      <0x7 0x22008000 0x0 0x4000>,
-		      <0x7 0x20008000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 1 1199 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&apciec4_dart 15>;
-		status = "disabled";
-	};
-
-	apciec4: pcie@730000000 {
-		compatible = "apple,t6000-pciec";
-		reg = <0x7 0x30000000 0x0 0x10000000>,
-		      <0x7 0x20000000 0x0 0x4000>,
-		      <0x7 0x21000000 0x0 0x8000>,
-		      <0x7 0x20004000 0x0 0x4000>,
-		      <0x7 0x20200000 0x0 0x4000>,
-		      <0x7 0x21010000 0x0 0x4000>,
-		      <0x7 0x2100c000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 1 1197 IRQ_TYPE_LEVEL_HIGH>;
-		power-domains = <&ps_atc0_pcie_die1>;
-		device_type = "pci";
-		reg-names = "config", "rc", "port0", "fabric", "debug", "ltssm", "intr2axi";
-		msi-controller;
-		msi-parent = <&apciec4>;
-		msi-ranges = <&aic AIC_IRQ 1 1614 IRQ_TYPE_EDGE_RISING 32>;
-		iommu-map = <0 &apciec4_dart 0 0x40>;
-		iommu-map-mask = <0x3f>;
-		bus-range = <0 0x7f>;
-		#address-cells = <3>;
-		#size-cells = <2>;
-		ranges = <0x43000000 0x28 0x0 0x8 0x0 0x2 0x0>,
-		         <0x2000000 0x0 0x100000 0xa 0x100000 0x0 0x3ff00000>,
-		         <0x42000000 0x0 0x40000000 0xa 0x40000000 0x0 0x40000000>;
-		status = "disabled";
-	};
-
 	atc5_dpin0: displayport@b01e50000 {
 		compatible = "apple,t6000-dpin", "apple,dpin";
 		reg = <0xb 0x01e50000 0x0 0x4000>;
@@ -1068,55 +823,6 @@
 		interrupts = <AIC_IRQ 1 1355 IRQ_TYPE_LEVEL_HIGH>;
 	};
 
-	apciec5_dart: iommu@b21008000 {
-		compatible = "apple,t8110-dart";
-		reg = <0xb 0x21008000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 1 1215 IRQ_TYPE_LEVEL_HIGH>;
-		#iommu-cells = <1>;
-		power-domains = <&ps_atc1_pcie_die1>;
-		status = "disabled";
-	};
-
-	apciec5_piodma: dma-controller@b22000000 {
-		compatible = "apple,t6000-pciec-piodma", "apple,pciec-piodma";
-		reg = <0xb 0x22000000 0x0 0x4000>,
-		      <0xb 0x22004000 0x0 0x4000>,
-		      <0xb 0x22008000 0x0 0x4000>,
-		      <0xb 0x20008000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 1 1216 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&apciec5_dart 15>;
-		status = "disabled";
-	};
-
-	apciec5: pcie@b30000000 {
-		compatible = "apple,t6000-pciec";
-		reg = <0xb 0x30000000 0x0 0x10000000>,
-		      <0xb 0x20000000 0x0 0x4000>,
-		      <0xb 0x21000000 0x0 0x8000>,
-		      <0xb 0x20004000 0x0 0x4000>,
-		      <0xb 0x20200000 0x0 0x4000>,
-		      <0xb 0x21010000 0x0 0x4000>,
-		      <0xb 0x2100c000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 1 1214 IRQ_TYPE_LEVEL_HIGH>;
-		power-domains = <&ps_atc1_pcie_die1>;
-		device_type = "pci";
-		reg-names = "config", "rc", "port0", "fabric", "debug", "ltssm", "intr2axi";
-		msi-controller;
-		msi-parent = <&apciec5>;
-		msi-ranges = <&aic AIC_IRQ 1 1646 IRQ_TYPE_EDGE_RISING 32>;
-		iommu-map = <0 &apciec5_dart 0 0x40>;
-		iommu-map-mask = <0x3f>;
-		bus-range = <0 0x7f>;
-		#address-cells = <3>;
-		#size-cells = <2>;
-		ranges = <0x43000000 0x2c 0x0 0xc 0x0 0x2 0x0>,
-		         <0x2000000 0x0 0x100000 0xe 0x100000 0x0 0x3ff00000>,
-		         <0x42000000 0x0 0x40000000 0xe 0x40000000 0x0 0x40000000>;
-		status = "disabled";
-	};
 };
 
 / {
@@ -1462,6 +1168,7 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1128 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_fpwm1>;
+		status = "disabled";
 	};
 };
 

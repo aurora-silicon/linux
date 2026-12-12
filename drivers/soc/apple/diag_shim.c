@@ -117,6 +117,7 @@ static struct {
 	atomic_t sse_events;
 	atomic_t hibe;
 	atomic_t skdl;
+	atomic_t srep;
 	atomic_t xarm_failures;
 	atomic_t unhandled;
 	/* Failure counts that cover one bind: they start at 0 when it registers. */
@@ -426,6 +427,9 @@ static ssize_t restore_show(struct device *dev, struct device_attribute *attr,
 	case SEP_DIAG_RESTORE_UNPROVEN:
 		state = "unproven";
 		break;
+	case SEP_DIAG_RESTORE_REFUSED:
+		state = "refused";
+		break;
 	default:
 		state = "unknown";
 		break;
@@ -708,6 +712,13 @@ static ssize_t skdl_show(struct device *dev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_RO(skdl);
 
+static ssize_t srep_show(struct device *dev, struct device_attribute *attr,
+			 char *buf)
+{
+	return sep_diag_offer_emit(buf, &sep_diag.srep);
+}
+static DEVICE_ATTR_RO(srep);
+
 static ssize_t xarm_failures_show(struct device *dev,
 				  struct device_attribute *attr, char *buf)
 {
@@ -804,6 +815,7 @@ static struct attribute *sep_diag_attrs[] = {
 	&dev_attr_sse_events.attr,
 	&dev_attr_hibe.attr,
 	&dev_attr_skdl.attr,
+	&dev_attr_srep.attr,
 	&dev_attr_xarm_failures.attr,
 	&dev_attr_unhandled_messages.attr,
 	&dev_attr_sensor_bringup_failures.attr,
@@ -841,6 +853,10 @@ int sep_diag_register(struct device *dev, const char *profile,
 	atomic_set(&sep_diag.trusted, SEP_DIAG_TRUSTED_UNKNOWN);
 	/* So do the failure counts: they are documented as counts since probe. */
 	sep_diag_bind_counts_reset(&sep_diag.bind);
+	/* And the attach and bring-up times and the key store's state. */
+	atomic64_set(&sep_diag.attach_ns, 0);
+	atomic64_set(&sep_diag.ready_ns, 0);
+	atomic_set(&sep_diag.keystore, SEP_DIAG_KEYSTORE_UNKNOWN);
 
 	ret = devm_device_add_group(dev, &sep_diag_group);
 	if (ret)
@@ -929,6 +945,9 @@ void sep_diag_set_offer(u8 endpoint, int state)
 		break;
 	case SEP_DIAG_EP_SKDL:
 		atomic_set(&sep_diag.skdl, state);
+		break;
+	case SEP_DIAG_EP_SREP:
+		atomic_set(&sep_diag.srep, state);
 		break;
 	}
 }

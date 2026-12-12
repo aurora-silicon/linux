@@ -31,6 +31,8 @@
 struct asahi_sleep_pd {
 	struct notifier_block nb;
 	bool active;
+	/* The firmware runs until the commit of a firmware-driven sleep stops it. */
+	bool deep;
 };
 
 /* IRQ-safe domains invoke power notifiers in atomic context. */
@@ -70,7 +72,8 @@ int asahi_sleep_pd_suspend_noirq_hold(struct device *dev, bool hold_firmware)
 	struct asahi_sleep_pd *hold;
 	int ret;
 
-	if (pm_suspend_via_firmware() && !hold_firmware)
+	hold = devres_find(dev, asahi_sleep_pd_release, NULL, NULL);
+	if (pm_suspend_via_firmware() && !hold_firmware && !(hold && hold->deep))
 		return 0;
 
 	/*
@@ -113,6 +116,18 @@ int asahi_sleep_pd_suspend_noirq_hold(struct device *dev, bool hold_firmware)
 
 	hold->active = true;
 	return 0;
+}
+
+/*
+ * A firmware-driven sleep whose commit stops the firmware, past the last refusal: the
+ * domain stays up under it until then, as across a suspend-to-idle.
+ */
+void asahi_sleep_pd_hold_deep(struct device *dev, bool hold_deep)
+{
+	struct asahi_sleep_pd *hold = devres_find(dev, asahi_sleep_pd_release, NULL, NULL);
+
+	if (hold)
+		hold->deep = hold_deep;
 }
 
 int asahi_sleep_pd_suspend_noirq(struct device *dev)

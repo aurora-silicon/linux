@@ -13,6 +13,7 @@
 #include "t6031-dcp.dtsi"
 #include "t603x-j514-j516.dtsi"
 #include "t6031-j514-j516-sleep.dtsi"
+#include "qspi-nvram.dtsi"
 
 / {
 	compatible = "apple,j516m", "apple,t6034", "apple,arm-platform";
@@ -21,6 +22,11 @@
 
 &mtp_mt {
 	firmware-name = "apple/tpmtfw-j516m.bin";
+};
+
+&mesa {
+	/* Per-device factory data from this Mac's own iBoot system container. */
+	firmware-name = "apple/mesacal-j516m.bin";
 };
 
 &port00 {
@@ -83,3 +89,5 @@
 		reg = <0x8>;
 	};
 };
+
+#include "macbook-pro-16-lcd-camera-cutout.dtsi"
