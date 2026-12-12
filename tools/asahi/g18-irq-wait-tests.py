@@ -53,7 +53,7 @@ def main() -> int:
         assert mutated_block != block
         boot_text = boot_text.replace(block, mutated_block, 1)
     elif args.mutation == "drop-wait-event":
-        block = extract_block(rec_text, "pub(super) fn wait_job<F>(")
+        block = extract_block(rec_text, "pub(super) fn wait_job_with_timeout<F>(")
         mutated_block = block.replace(
             "self.events.wait_us(seen, wait_us);",
             "fsleep(Delta::from_micros(poll_interval_us(us)));",
@@ -62,7 +62,7 @@ def main() -> int:
         assert mutated_block != block
         rec_text = rec_text.replace(block, mutated_block, 1)
     elif args.mutation == "snapshot-after-poll":
-        block = extract_block(rec_text, "pub(super) fn wait_job<F>(")
+        block = extract_block(rec_text, "pub(super) fn wait_job_with_timeout<F>(")
         mutated_block = block.replace(
             "        loop {\n            let seen = self.events.seq();\n            if seen != last_event_seq {",
             "        loop {\n            if let Some(serviced) = self.poll_faults(label)? {\n            let seen = self.events.seq();",
@@ -83,7 +83,7 @@ def main() -> int:
     early_block = extract_block(boot_text, "fn recv_message_early(")
     recv_block = extract_block(boot_text, "fn recv_message(")
     crashed_block = extract_block(boot_text, "fn crashed(\n        data:")
-    wait_block = extract_block(rec_text, "pub(super) fn wait_job<F>(")
+    wait_block = extract_block(rec_text, "pub(super) fn wait_job_with_timeout<F>(")
     fallback_fn = extract_block(rec_text, "pub(super) const fn event_wait_fallback_us(").replace("pub(super) ", "")
 
     has_early_events_wake = (
