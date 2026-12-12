@@ -173,10 +173,9 @@ gp100_devfreq_reset(struct gp100_devfreq *df)
 		  GP100_PMU_IDLE_COUNT_RESET);
 	nvkm_wr32(device, GP100_PMU_IDLE_INTR_STATUS, 1);
 
-	gp100_clk_take_busy_ns(df->clk);
+	gp100_clk_take_busy_ns(df->clk, &df->last_update);
 	df->busy_time = 0;
 	df->total_time = 0;
-	df->last_update = ktime_get();
 }
 
 static void
@@ -185,10 +184,10 @@ gp100_devfreq_update_util(struct gp100_devfreq *df)
 	struct nvkm_device *device = df->clk->subdev.device;
 	u64 busy_cycles, total_cycles, fence_ns;
 	u32 intr_status, norm, fence_norm = 0;
-	ktime_t now = ktime_get();
+	ktime_t now;
 
+	fence_ns = gp100_clk_take_busy_ns(df->clk, &now);
 	df->total_time = ktime_us_delta(now, df->last_update);
-	fence_ns = gp100_clk_take_busy_ns(df->clk);
 	if (df->total_time > 0)
 		fence_norm = (u32)min_t(u64, GP100_PMU_BUSY_NORM_MAX,
 					div64_u64(fence_ns * GP100_PMU_BUSY_NORM_MAX,
