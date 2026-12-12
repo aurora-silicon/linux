@@ -4498,6 +4498,13 @@ static void __init gate_t8132_legacy_fb(void)
 /* The M4 firmware uses the main DCP and the PHY's legacy operations. */
 static void __init gate_t8132_main_hdmi(void)
 {
+	/* The live tree retains this property after the one-time handoff. */
+	static char phy_compat[] = "apple,t8122-dptx-phy\0apple,dptx-phy";
+	static struct property compatible = {
+		.name = "compatible",
+		.length = sizeof(phy_compat),
+		.value = phy_compat,
+	};
 	struct device_node *dcp __free(device_node) = of_find_node_by_path("dcp");
 	struct device_node *display __free(device_node) = NULL;
 	struct device_node *phy_domain __free(device_node) = NULL;
@@ -4536,8 +4543,7 @@ static void __init gate_t8132_main_hdmi(void)
 	if (!of_property_present(phy_domain, "apple,always-on"))
 		ret = of_changeset_add_prop_bool(cs, phy_domain, "apple,always-on");
 	if (!ret)
-		ret = of_changeset_update_prop_string(cs, nodes[T8132_HDMI_PHY],
-						      "compatible", "apple,t8122-dptx-phy");
+		ret = of_changeset_update_property(cs, nodes[T8132_HDMI_PHY], &compatible);
 	for (i = 0; !ret && i < T8132_HDMI_NR; i++)
 		ret = of_changeset_update_prop_string(cs, nodes[i], "status", "okay");
 	if (!ret)
