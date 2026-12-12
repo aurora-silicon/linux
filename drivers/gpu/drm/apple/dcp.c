@@ -10622,6 +10622,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	if (hw->iomfb_method_profile == DCP_IOMFB_METHODS_H17P_EXTERNAL &&
 	    !dcp_h17p_external_supported(dev->of_node)) {
 		dev_err(dev, "Unsupported external display hardware or firmware handoff\n");
+		dcp_typec_routes_disable_dev(dev);
 		return -ENODEV;
 	}
 
