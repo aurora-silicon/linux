@@ -188,7 +188,8 @@ static u32 apple_wdt_deadline_arm(struct apple_wdt *wdt, unsigned int timeout_s)
 		apple_wdt_write_ap_config(wdt, APPLE_WDT_RECONFIG_NO_AWL);
 
 	now = apple_wdt_smc_now_seconds();
-	dl = now + timeout_s;
+	/* Cover both a new backstop and one adopted from the previous kernel. */
+	dl = now + min(timeout_s, APPLE_WDT_DEADLINE_TIMEOUT_MAX);
 	if (dl < now)
 		dl = U32_MAX;
 	/* 0 is the disarm sentinel used by the SMC and by sleep.c. */
@@ -353,6 +354,11 @@ static int apple_wdt_set_timeout(struct watchdog_device *wdd, unsigned int s)
 
 	ticks = apple_wdt_timeout_ticks(wdt, s);
 	if (wdt->reconfig) {
+		/* An armed WD2 ignores counter writes. Rewind before shortening the bark. */
+		if (readl(wdt->regs + APPLE_WDT_WD2_CTRL) & APPLE_WDT_CTRL_IRQ_EN) {
+			apple_wdt_wd2_arm(wdt, ticks);
+			return 0;
+		}
 		writel_relaxed(0, wdt->regs + APPLE_WDT_WD2_CUR_TIME);
 		writel_relaxed(ticks, wdt->regs + APPLE_WDT_WD2_BARK_TIME);
 	} else {
@@ -529,14 +535,11 @@ static int apple_wdt_hib_arm(void)
 		s = hibernation_restore_timeout;
 		if (!s)
 			return 0;
-		if (s > APPLE_WDT_DEADLINE_TIMEOUT_MAX)
-			s = APPLE_WDT_DEADLINE_TIMEOUT_MAX;
 		dl = apple_wdt_deadline_arm(wdt, s);
 		wdt->hib_backstop = true;
 		set_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
-		pr_info("hibernation backstop: SMC AP deadline %u (cntpct %u, boottime %u, +%u s)\n",
-			dl, apple_wdt_smc_now_seconds(),
-			(u32)ktime_get_boottime_seconds(), s);
+		pr_info("hibernation backstop: SMC AP deadline %u (cntpct %u, boottime %u)\n",
+			dl, apple_wdt_smc_now_seconds(), (u32)ktime_get_boottime_seconds());
 		return 0;
 	}
 	if (!wdt->reconfig) {
@@ -691,10 +694,9 @@ static int apple_wdt_probe(struct platform_device *pdev)
 
 				wdt->hib_backstop = true;
 				set_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
-				apple_wdt_deadline_arm(wdt, s);
-				dev_info(dev,
-					 "adopting running SMC AP deadline 0x%x, refreshing to %u s\n",
-					 deadline, s);
+				deadline = apple_wdt_deadline_arm(wdt, s);
+				dev_info(dev, "adopted SMC AP deadline, refreshed to 0x%x\n",
+					 deadline);
 			} else {
 				apple_wdt_set_timeout(&wdt->wdd, wdt->wdd.timeout);
 			}
@@ -899,4 +901,56 @@ MODULE_LICENSE("Dual MIT/GPL");
 
 #if IS_ENABLED(CONFIG_APPLE_WATCHDOG_KUNIT_TEST)
 #include "apple_wdt-test.c"
+
+static void apple_wdt_running_timeout(struct kunit *test)
+{
+	struct apple_wdt_test *ctx = test->priv;
+	struct apple_wdt *wdt = &ctx->wdt;
+	u32 reconfig = 0xa0000000;
+
+	wdt->reconfig = (void __iomem __force *)&reconfig;
+	apple_wdt_test_set(ctx, APPLE_WDT_WD2_CTRL, APPLE_WDT_CTRL_IRQ_EN |
+			   APPLE_WDT_CTRL_IRQ_STATUS);
+	apple_wdt_test_set(ctx, APPLE_WDT_WD2_CUR_TIME, 10 * APPLE_WDT_TEST_RATE);
+	KUNIT_ASSERT_EQ(test, apple_wdt_set_timeout(&wdt->wdd, 1), 0);
+	apple_wdt_test_expect(ctx, APPLE_WDT_WD2_CUR_TIME, 0);
+	apple_wdt_test_expect(ctx, APPLE_WDT_WD2_BARK_TIME, APPLE_WDT_TEST_RATE);
+	apple_wdt_test_expect(ctx, APPLE_WDT_WD2_BITE_TIME, U32_MAX);
+	apple_wdt_test_expect(ctx, APPLE_WDT_WD2_CTRL, APPLE_WDT_CTRL_IRQ_EN);
+	apple_wdt_test_check(test);
+	KUNIT_EXPECT_EQ(test, apple_wdt_get_timeleft(&wdt->wdd), 1);
+	KUNIT_EXPECT_EQ(test, reconfig, 0xa0000000 | APPLE_WDT_RECONFIG_NO_AWL |
+			APPLE_WDT_RECONFIG_WD2);
+}
+
+static void apple_wdt_deadline_limit(struct kunit *test)
+{
+	struct apple_wdt_test *ctx = test->priv;
+	struct apple_wdt *wdt = &ctx->wdt;
+	u32 deadline, now;
+
+	wdt->deadline = (void __iomem __force *)&deadline;
+	now = apple_wdt_smc_now_seconds();
+	apple_wdt_deadline_arm(wdt, U32_MAX);
+	KUNIT_EXPECT_GE(test, deadline, now + APPLE_WDT_DEADLINE_TIMEOUT_MAX);
+	KUNIT_EXPECT_LE(test, deadline, apple_wdt_smc_now_seconds() +
+			APPLE_WDT_DEADLINE_TIMEOUT_MAX);
+	apple_wdt_deadline_arm(wdt, 0);
+	KUNIT_EXPECT_GT(test, deadline, 0U);
+	KUNIT_EXPECT_LE(test, deadline, max(1U, apple_wdt_smc_now_seconds()));
+}
+
+static struct kunit_case apple_wdt_rearm_cases[] = {
+	KUNIT_CASE(apple_wdt_running_timeout),
+	KUNIT_CASE(apple_wdt_deadline_limit),
+	{}
+};
+
+static struct kunit_suite apple_wdt_rearm_suite = {
+	.name = "apple_wdt-rearm",
+	.init = apple_wdt_test_init,
+	.test_cases = apple_wdt_rearm_cases,
+};
+
+kunit_test_suite(apple_wdt_rearm_suite);
 #endif
