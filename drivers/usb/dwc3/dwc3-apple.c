@@ -1402,7 +1402,9 @@ static int dwc3_apple_init(struct dwc3_apple *appledwc, enum dwc3_apple_state st
 			goto core_exit;
 		}
 		break;
-	case DWC3_APPLE_DEVICE:
+	case DWC3_APPLE_DEVICE: {
+		struct dwc3 *dwc = &appledwc->dwc;
+
 		/*
 		 * Apple's USB2 PHY does not exit USB 2.0 L1 (LPM) cleanly in
 		 * device mode: after a brief idle on an LPM-capable host root
@@ -1411,13 +1413,27 @@ static int dwc3_apple_init(struct dwc3_apple *appledwc, enum dwc3_apple_state st
 		 * gadget LPM so the device does not advertise LPM in its BOS
 		 * descriptor or set DCFG.LPMCap.
 		 */
-		appledwc->dwc.usb2_gadget_lpm_disable = true;
-		ret = dwc3_gadget_init(&appledwc->dwc);
+		dwc->usb2_gadget_lpm_disable = true;
+		/*
+		 * DWC_usb31 1.90a so09 (T6000) deadlocks its device list
+		 * processor (GDBGLSP[0]=0x20000000, DSTS.COREIDLE=0) on
+		 * STARTTRANSFER to any periodic (Interrupt) endpoint in USB2
+		 * mode, wedging ep0 (host SET_CONFIGURATION -110, teardown
+		 * "wait for SETUP phase timed out"). Later so10 steppings
+		 * (T8112, T8122) do not hit this. On USB 2.0 (FS/HS),
+		 * interrupt and bulk transactions are wire-identical and the
+		 * host drives the polling interval, so program Interrupt
+		 * endpoints as Bulk in DEPCFG on so09.
+		 */
+		dwc->int_ep_as_bulk_quirk =
+			DWC3_VER_TYPE_IS_WITHIN(DWC31, 190A, SO09, SO09);
+		ret = dwc3_gadget_init(dwc);
 		if (ret) {
 			dev_err(appledwc->dev, "Failed to initialize gadget, ret=%d\n", ret);
 			goto core_exit;
 		}
 		break;
+	}
 	default:
 		/* Unreachable unless there's a bug in this driver */
 		WARN_ON_ONCE(1);
