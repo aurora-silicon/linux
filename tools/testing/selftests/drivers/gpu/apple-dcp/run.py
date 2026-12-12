@@ -118,6 +118,7 @@ def main():
         ('edid', 'service-rebind', edid.rebind, ((),), ()),
         ('edid', 'provider-admission', edid.admission, ((),), ()),
         ('edid', 'ordered-rx', edid.rx_progress, ((),), ('-pthread',)),
+        ('edid', 'hdmi-forum-edid', edid.hdmi_extensions, ((),), ()),
         ('rate', 'parser-policy', lambda r: rate.policy(r)['unit'], ((),), ()),
         ('rate', 'publication-hpd', rate.hotplug, ((),), ()),
         ('rate', 'panel-dimensions', rate.panel_dimensions, ((),), ()),
