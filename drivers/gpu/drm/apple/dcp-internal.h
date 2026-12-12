@@ -1247,6 +1247,8 @@ struct apple_dcp {
 	/* Firmware 27: when the headroom last moved, and short of its target. */
 	ktime_t edr_step;
 	bool edr_ramping;
+	/* Firmware 27: wind EDR down to 1.0 at SDR white on the next swap. */
+	bool edr_wind_down;
 	/* SDR white in nits of the present being built (H17P backlight) */
 	u32 edr_present_sdr;
 	struct dcp_set_digital_out_mode_req mode;
@@ -2159,6 +2161,9 @@ int iomfb_test_push_context(struct apple_dcp *dcp, enum dcp_context_id context,
 			    u32 out_len, void *data, dcp_callback_t cb,
 			    void *cookie, bool unwind_on_err);
 int dcp_panel_clear_layer0_curve(struct apple_dcp *dcp);
+struct dcp_swap_v27;
+void dcp_edr_prepare_v27(struct apple_dcp *dcp, struct dcp_swap_v27 *swap,
+			 bool carries, u32 sdr);
 struct dcp_swap_v13_3;
 void iomfb_test_edr_prepare_v13_5(struct apple_dcp *dcp,
 				  struct dcp_swap_v13_3 *swap,

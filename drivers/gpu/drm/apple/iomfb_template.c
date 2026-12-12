@@ -489,20 +489,60 @@ static void dcp_external_stamp_submit(struct apple_dcp *dcp, struct dcp_swap_v27
  * brightness-only presents to carry it on (iomfb_edr_tick()).  @carries:
  * the swap already carries a brightness change; @sdr: its SDR white.
  */
-static void dcp_edr_prepare_v27(struct apple_dcp *dcp, struct dcp_swap_v27 *swap,
-				bool carries, u32 sdr)
+VISIBLE_IF_KUNIT void dcp_edr_prepare_v27(struct apple_dcp *dcp,
+					  struct dcp_swap_v27 *swap,
+					  bool carries, u32 sdr)
 {
 	u32 cur = dcp->edr_hm ?: DCP_EDR_UNITY, target = DCP_EDR_UNITY, cap, next;
 	u32 prev_sdr = dcp->edr_sdr;
 	bool restart = dcp->edr_restart;
+	bool wind_down = READ_ONCE(dcp->edr_wind_down);
 	ktime_t now = ktime_get();
 	s64 us;
 	u64 bri;
 
 	dcp->edr_restart = false;
 	WRITE_ONCE(dcp->edr_ramping, false);
-	if ((!dcp->output_edr && !dcp->edr_hm) || !sdr)
+	if (!sdr)
 		return;
+	if (wind_down) {
+		WRITE_ONCE(dcp->edr_wind_down, false);
+		WRITE_ONCE(dcp->v27_blm_edr, true);
+		swap->brightness_update = 1;
+		swap->brightness_nits = dcp_binary64_ratio(sdr, 1);
+		swap->bl_flags[2] = 1;
+		swap->edr_scale = dcp_binary64_ratio(1, 1);
+		swap->bl_flags[4] = 1;
+		swap->edr_headroom = dcp_binary64_ratio(1, 1);
+		dcp->edr_sdr = sdr;
+		dcp->edr_hm = dcp->output_edr ? DCP_EDR_UNITY : 0;
+		dcp->edr_sent = false;
+		return;
+	}
+	if (!dcp->output_edr && !dcp->edr_hm)
+		return;
+	/*
+	 * After a power off the firmware turns the backlight on with what the
+	 * first presents carry. Sending boosted brightness before the backlight
+	 * is enabled leaves the panel with the 1 / H EDR scale and no boost
+	 * until the next power cycle. Hold EDR at 1.0 (SDR white) until the
+	 * firmware reports the backlight on (enable_backlight_message_ap_gated),
+	 * then ramp from 1.0.
+	 */
+	if (restart && READ_ONCE(dcp->edr_bl_off)) {
+		WRITE_ONCE(dcp->v27_blm_edr, true);
+		swap->brightness_update = 1;
+		swap->brightness_nits = dcp_binary64_ratio(sdr, 1);
+		swap->bl_flags[2] = 1;
+		swap->edr_scale = dcp_binary64_ratio(1, 1);
+		swap->bl_flags[4] = 1;
+		swap->edr_headroom = dcp_binary64_ratio(1, 1);
+		dcp->edr_sdr = sdr;
+		dcp->edr_restart = true;
+		dcp->edr_hm = dcp->output_edr ? DCP_EDR_UNITY : 0;
+		dcp->edr_sent = false;
+		return;
+	}
 	cap = dcp_edr_target(READ_ONCE(dcp->panel.peak_nits), sdr, dcp->panel.edr_ceiling);
 	if (dcp->output_edr)
 		target = cap;
@@ -1890,6 +1930,13 @@ static void iomfbep_cb_enable_backlight_message_ap_gated(struct apple_dcp *dcp,
 		schedule_work(&dcp->bl_update_wq);
 	return;
 #elif DCP_FW_H17(DCP_FW_VER)
+	/* The backlight is on: a held EDR ramp starts (dcp_edr_prepare_v27()). */
+	WRITE_ONCE(dcp->edr_bl_off, false);
+	if (dcp_has_panel(dcp) && dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
+	    dcp->output_edr && dcp->edr_restart) {
+		WRITE_ONCE(dcp->edr_ramping, true);
+		mod_delayed_work(system_dfl_wq, &dcp->iomfb.edr_tick, 0);
+	}
 	/* H17P carries the level only in presents; ask for one more. */
 	if (dcp->hw.iomfb_method_profile != DCP_IOMFB_METHODS_H17G) {
 		if (dcp_has_panel(dcp) && dcp_backlight_active(dcp) &&
@@ -5135,12 +5182,15 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 #endif
 	if ((mode->vrr || dcp->vrr_enabled) &&
 	    dcp->hw.iomfb_method_profile !=
-	    DCP_IOMFB_METHODS_H17P_EXTERNAL)
+	    DCP_IOMFB_METHODS_H17P_EXTERNAL) {
+		iomfb_edr_wind_down_v27(dcp);
 		dcp_modeset_adaptive_sync(dcp, cookie, mode,
 					  vrr ? mode->min_vrr : 0);
-	else
+	} else {
+		iomfb_edr_wind_down_v27(dcp);
 		dcp_set_digital_out_mode(dcp, false, &dcp->mode,
 					 complete_set_digital_out_mode, cookie);
+	}
 
 	/*
 	 * The DCP firmware has an internal timeout of ~8 seconds for

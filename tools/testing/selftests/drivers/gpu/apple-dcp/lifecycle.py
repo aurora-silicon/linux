@@ -1090,6 +1090,7 @@ static bool dcp_hib_gated(const struct apple_dcp *d) { (void)d; return false; }
 static bool dcp_t6041_dpms_capable(struct apple_dcp *d) { return d->t6041_dpms; }
 /* The T8140 display power cycle has its own test on hardware; here it only has to be reached. */
 static void iomfb_v27_idle_cache_cancel(struct apple_dcp *d) { (void)d; }
+static void iomfb_edr_wind_down_v27(struct apple_dcp *d) { (void)d; }
 static bool dcp_dpms_power_off(struct apple_dcp *d) { dpms_offs++; return d->dpms_stop_ok; }
 static bool __attribute__((unused)) dcp_has_panel(struct apple_dcp *d) { return !d->typec_output; }
 static void __attribute__((unused)) iomfb_blank_h17p(struct apple_dcp *d)
