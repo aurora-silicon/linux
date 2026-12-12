@@ -484,6 +484,26 @@ static void macsmc_charge_behaviours_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->nops, 0U);
 }
 
+static void macsmc_charge_threshold_access_test(struct kunit *test)
+{
+	struct macsmc_charge_test *t = test->priv;
+	enum power_supply_property start = POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD;
+	enum power_supply_property end = POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD;
+
+	KUNIT_EXPECT_FALSE(test, macsmc_battery_property_is_writeable(&t->psy, end));
+	t->power.has_chls = true;
+	KUNIT_EXPECT_TRUE(test, macsmc_battery_property_is_writeable(&t->psy, end));
+	KUNIT_EXPECT_FALSE(test, macsmc_battery_property_is_writeable(&t->psy, start));
+	KUNIT_EXPECT_EQ(test, charge_test_set(t, start, 75), -EINVAL);
+
+	t->power.has_chls = false;
+	t->power.has_chwa = true;
+	KUNIT_EXPECT_TRUE(test, macsmc_battery_property_is_writeable(&t->psy, end));
+	KUNIT_EXPECT_FALSE(test, macsmc_battery_property_is_writeable(&t->psy, start));
+	KUNIT_EXPECT_EQ(test, charge_test_set(t, start, 75), -EINVAL);
+	KUNIT_EXPECT_EQ(test, t->nops, 0U);
+}
+
 /* The end threshold keeps the force-discharge bit only while there is a limit. */
 static void macsmc_charge_end_threshold_test(struct kunit *test)
 {
@@ -1355,6 +1375,7 @@ static struct kunit_case macsmc_charge_test_cases[] = {
 	KUNIT_CASE(macsmc_charge_inflow_on_fault_test),
 	KUNIT_CASE(macsmc_charge_chie_key_info_test),
 	KUNIT_CASE(macsmc_charge_behaviours_test),
+	KUNIT_CASE(macsmc_charge_threshold_access_test),
 	KUNIT_CASE(macsmc_charge_end_threshold_test),
 	KUNIT_CASE(macsmc_charge_end_threshold_fault_test),
 	KUNIT_CASE(macsmc_charge_auto_discharge_test),

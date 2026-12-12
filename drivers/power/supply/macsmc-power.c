@@ -969,22 +969,13 @@ static int macsmc_battery_set_charge_property(struct macsmc_power *power,
 {
 	lockdep_assert_held(&power->charge_lock);
 
-	if ((psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD ||
-	     psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD) &&
-	    (val->intval < 0 || val->intval > 100))
-		return -EINVAL;
-
 	switch (psp) {
 	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
 		return macsmc_battery_set_charge_behaviour(power, val->intval);
-	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
-		/*
-			* Ignore, we allow writes so userspace isn't confused but this is
-			* not configurable independently, it always is end - 5 or 100 depending
-			* on the end_threshold setting.
-			*/
-		return 0;
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+		if (val->intval < 0 || val->intval > 100)
+			return -EINVAL;
+
 		if (power->has_chls) {
 			u16 kval;
 			int ret;
@@ -1043,8 +1034,8 @@ static int macsmc_battery_property_is_writeable(struct power_supply *psy,
 	switch (psp) {
 	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
 		return true;
-	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+		/* The start threshold follows the end threshold on both keys. */
 		return power->has_chwa || power->has_chls;
 	default:
 		return false;
