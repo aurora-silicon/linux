@@ -3191,13 +3191,13 @@ static int dcp_push_context(struct apple_dcp *dcp, enum dcp_context_id context,
 		dma_wmb();
 	ret = dcp_send_message_ret(dcp, IOMFB_ENDPOINT,
 				       dcpep_msg(context, data_len, offset));
-	if (ret && unwind_on_err && iomfb_uses_queue(dcp) &&
-	    ch->depth == depth + 1) {
+	if (ret && unwind_on_err && ch->depth == depth + 1) {
 		ch->callbacks[depth] = NULL;
 		ch->cookies[depth] = NULL;
 		ch->output[depth] = NULL;
 		ch->end[depth] = 0;
-		WRITE_ONCE(ch->depth, depth);
+		smp_store_release(&ch->depth, depth);
+		iomfb_channels_idle_wake(dcp);
 	}
 	/* Only a successful transport send can establish the readiness boundary. */
 	if (dcp_is_ext26(dcp) && !memcmp(call->tag, "A473", 4) && in_len == 16 &&
