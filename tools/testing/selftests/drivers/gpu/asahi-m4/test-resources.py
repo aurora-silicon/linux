@@ -191,7 +191,9 @@ pub mod g16 {
                 Arc::new(Self(crate::cleanup::Deferred::new(objects)?), 0)
             }
         }
-        pub struct Factory;
+        pub struct Factory { pub wide_render_scs: bool }
+        #[allow(non_upper_case_globals)]
+        pub const Factory: Factory = Factory { wide_render_scs: false };
         std::thread_local!{
             pub static RENDER_UMA_POOL: std::cell::RefCell<Option<Arc<super::resources::RenderUmaPool>>> = const { std::cell::RefCell::new(None) };
             pub static PB_RECORD_POOL: std::cell::RefCell<Option<Arc<super::resources::PbRecordPool>>> = const { std::cell::RefCell::new(None) };
@@ -6409,7 +6411,9 @@ occ_code = (
     + item(resources_source, 'impl Drop for ComputeUmaOccupancy {')
 )
 map_client_at_fn = item(object_source, 'pub(crate) fn map_client_at(')
-assert 'object.cached_cpu' in map_client_at_fn and 'hw::client::DYNAMIC' in map_client_at_fn, 'map_client_at must reject cached CPU objects and bound gva inside DYNAMIC'
+assert 'object.cached_cpu' in map_client_at_fn
+assert 'hw::client::dynamic(private.wide_render_scs)' in map_client_at_fn
+assert 'gva < dynamic.start || end > dynamic.end' in map_client_at_fn
 assert map_client_at_fn.index('self.mappings.reserve(1, GFP_KERNEL)?;') < map_client_at_fn.index('vm.map_at('), 'map_client_at must reserve mapping storage before mapping'
 pools_source = (production/'pools.rs').read_text()
 pb_epoch_inner = item(pools_source, 'pub(crate) struct PbEpochInner {')

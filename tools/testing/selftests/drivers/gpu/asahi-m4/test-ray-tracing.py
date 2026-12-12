@@ -175,10 +175,14 @@ impl SpanBatch {
         cover(vm, start, end, read, write)
     }
 }
-struct Context<'a> { vm: &'a mmu::Vm, usc_base: u64, active_cores: u32, render_scs: [u16; 2] }
+struct Context<'a> {
+    vm: &'a mmu::Vm, usc_base: u64, active_cores: u32, render_scs: [u16; 2],
+    wide_render_scs: bool,
+}
 mod queue_test {
     use super::*;
-    struct Config { supports_render_scs: bool }
+    struct Config { chip_id: u32, supports_render_scs: bool }
+    impl Config { @WIDE@ }
     struct Queue { cfg: Config, accepted: [u64; 2], active_cores: u32, render_scs: [u16; 2] }
     const EBUSY: i32 = -16;
     struct Error;
@@ -203,6 +207,19 @@ mod queue_test {
         q.accepted = [1, 0];
         assert_eq!(q.reserve_render_scs([0, 0]), Err(EBUSY));
         assert_eq!(q.render_scs, [pages, 0]);
+    }
+
+    #[test]
+    fn wide_render_reservation() {
+        let mut q = Queue {
+            cfg: Config { chip_id: 0x6031, supports_render_scs: false },
+            accepted: [0; 2], active_cores: 40, render_scs: [0; 2],
+        };
+        let word = 0x0130000060010070;
+        assert_eq!(q.reserve_render_scs([word; 2]), Err(-95));
+        q.cfg.supports_render_scs = true;
+        assert_eq!(q.reserve_render_scs([word; 2]), Ok(()));
+        assert_eq!(q.render_scs, [989; 2]);
     }
 }
 pub mod bindings { pub const EOPNOTSUPP: u32 = 95; }
@@ -664,7 +681,13 @@ with tempfile.TemporaryDirectory(prefix='m4-rust-rt-') as name:
     for part in ['compute.rs', 'render.rs']:
         (staged / 'encode' / part).write_text((BACKEND / 'encode' / part).read_text())
     (staged / 'encode.rs').write_text(encode_source + gates)
-    source = harness
+    # Existing synthetic queues model the standard window, including the 40-core
+    # negative control. Only the explicit T6031 fixture gets the wide map.
+    source = harness.replace('Config { supports_render_scs:',
+                             'Config { chip_id: 0, supports_render_scs:')
+    source = source.replace('Context { vm: &vm, usc_base:',
+                            'Context { wide_render_scs: false, vm: &vm, usc_base:')
+    source = source.replace('@WIDE@', function(hw, 'wide_render_scs'))
     for key, value in {'@FLAT@': str(FLAT), '@ADMISSION@': admission, '@CONVERSION@': conversion,
                        '@RESERVE@': reserve, '@LONG@': long, '@CLIENT@': client}.items():
         source = source.replace(key, value)

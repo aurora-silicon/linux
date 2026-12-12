@@ -363,6 +363,8 @@ pub(crate) struct Submission {
 
 /// What the per-command checks need.
 pub(crate) struct Context<'a> {
+    /// Render pool geometry selected at device startup.
+    pub(crate) wide_render_scs: bool,
     /// The submitting VM.
     pub(crate) vm: &'a mmu::Vm,
     /// The queue's USC window base.
@@ -1361,7 +1363,7 @@ fn check_intersection(
 /// Per-command render ray-query admission. A render's scratch must fit what its queue
 /// reserved (`render_scs_layout`): the render's UMA pool was sized for that (EINVAL beyond it,
 /// as on the M4 Pro). Returns the SCS-capable pool the render runs on, sized for the
-/// reservation ([`super::rt::pool_seeds`]).
+/// reservation ([`crate::rt_scs::pool_seeds`]).
 fn check_render_ray(
     batch: &mut SpanBatch,
     context: &Context<'_>,
@@ -1374,12 +1376,14 @@ fn check_render_ray(
         return Ok(super::rt::ScsSeeds::NONE);
     }
     let pages = stages.map(|stage| stage.scratch.pages());
-    let needed = super::rt::required_seeds(context.active_cores, &pages)?;
-    let reserved = super::rt::required_seeds(context.active_cores, &context.render_scs)?;
+    let geometry = super::rt::render_geometry(context.wide_render_scs);
+    let needed = crate::rt_scs::required_seeds(&geometry, context.active_cores, &pages)?;
+    let reserved =
+        crate::rt_scs::required_seeds(&geometry, context.active_cores, &context.render_scs)?;
     if needed > reserved {
         return Err(EINVAL);
     }
-    let pool = super::rt::pool_seeds(context.active_cores, context.render_scs)?;
+    let pool = crate::rt_scs::pool_seeds(&geometry, context.active_cores, context.render_scs)?;
     Ok(super::rt::ScsSeeds { needed, pool })
 }
 
