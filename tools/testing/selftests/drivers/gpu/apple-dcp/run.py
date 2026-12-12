@@ -72,6 +72,8 @@ def main():
         ('display', 'panel-dac-words', display.dac_words, ((),), ()),
         ('display', 'panel-takeover-registration', desktop.brightness_takeover, ((),), ()),
         ('display', 'panel-brightness-commit', display.brightness_commit, ((),), ()),
+        ('display', 'v27-panel-brightness', desktop.v27_brightness,
+         (('errors',), ('sleep',), ('blank',), ('dpms',)), ()),
         ('display', 'camera-indicator-dpms', display.indicator_dpms, ((),), ()),
         ('display', 'camera-indicator-non-h17-desktop26', lambda r: display.indicator_non_h17(r, True), ((),), ('-Wno-unused-function',)),
         ('display', 'camera-indicator-non-h17-classic', lambda r: display.indicator_non_h17(r, False), ((),), ('-Wno-unused-function',)),
