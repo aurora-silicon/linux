@@ -1013,6 +1013,93 @@ static void hwx_h15_test(struct kunit *test)
 	}
 }
 
+static void hwx_h15_admission_test(struct kunit *test)
+{
+	struct hwx_fixture *f = fixture_h15_perf(test, false);
+	struct ane_h16_hwx *info;
+	u8 *original, *bytes, *sym, *cmd, *section;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	info = kunit_kzalloc(test, sizeof(*info), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, info);
+	KUNIT_ASSERT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, info), 0);
+	KUNIT_ASSERT_EQ(test, info->subtype, ANE_HWX_SUBTYPE_H15);
+
+	/* Reject a misaligned input and a task missing its final word. */
+	cmd = f->bytes + f->program;
+	cmd[0x60]++;
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, info), -ENOEXEC);
+	cmd[0x60]--;
+	section = f->bytes + f->text_command + 72;
+	put_unaligned_le64(52, section + 40);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, info), -ENOEXEC);
+	put_unaligned_le64(56, section + 40);
+
+	/* Leave room for two more tensor commands before the task stream. */
+	bytes = kunit_kzalloc(test, SZ_64K, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, bytes);
+	memcpy(bytes, f->bytes, f->cursor);
+	memcpy(bytes + SZ_32K, f->bytes + SZ_16K, SZ_32K);
+	original = f->bytes;
+	f->bytes = bytes;
+	f->size = SZ_64K;
+	cmd = bytes + f->text_command;
+	put_unaligned_le64(SZ_32K, cmd + 40);
+	put_unaligned_le32(SZ_32K, cmd + 72 + 48);
+	put_unaligned_le32(SZ_32K + 64, cmd + 72 + 80 + 48);
+
+	for (i = 2; i < 4; i++) {
+		u64 vm = 0x30000000 + (i + 2) * SZ_16K;
+		char name[] = { 'i', '0' + i, 0 };
+
+		section = fixture_segment(f, "__FVMLIB", vm, SZ_16K, 0, 1, 6, 1);
+		fixture_section(section, "__FVMLIB", "__const", vm, SZ_16K, 0, 14, 0x21);
+		put_unaligned_le64(vm, bytes + f->program + 0x60 + i * 16);
+		cmd = fixture_command(f, 0x40, 32);
+		put_unaligned_le64(0x18, cmd + 8);
+		put_unaligned_le64(vm, cmd + 16);
+		memcpy(cmd + 24, name, sizeof(name));
+		cmd = fixture_command(f, 4, 0xd48);
+		memcpy(cmd, bytes + f->tensor[0], 0xd48);
+		cmd[0xd3d] = '0' + i;
+		memcpy(cmd + get_unaligned_le32(cmd + 0x7c), name, sizeof(name));
+	}
+
+	/* Reserve room for the fifth segment without moving the symbol data. */
+	sym = bytes + f->cursor + 152;
+	memcpy(sym, original + f->symbols, 32);
+	memcpy(sym + 64, original + f->strings, 8);
+	memcpy(sym + 72, "i2\0i3", 6);
+	for (i = 2; i < 4; i++) {
+		cmd = sym + i * 16;
+		memcpy(cmd, sym, 16);
+		put_unaligned_le32(8 + (i - 2) * 3, cmd);
+		cmd[5] = i + 3;
+		put_unaligned_le64(0x30000000 + (i + 2) * SZ_16K, cmd + 8);
+	}
+	cmd = bytes + f->symtab;
+	put_unaligned_le32(sym - bytes, cmd + 8);
+	put_unaligned_le32(4, cmd + 12);
+	put_unaligned_le32(sym - bytes + 64, cmd + 16);
+	put_unaligned_le32(14, cmd + 20);
+	put_unaligned_le32(f->commands, bytes + 16);
+	put_unaligned_le32(f->cursor - 32, bytes + 20);
+	KUNIT_ASSERT_EQ(test, ane_h16_hwx_validate(bytes, f->size, info), 0);
+	KUNIT_EXPECT_EQ(test, info->surface_count, 4U);
+
+	/* Only the declared length changes. All file ranges stay in the fixture. */
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(bytes, ANE_H16_HWX_MAX, info), 0);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(bytes, ANE_H16_HWX_MAX + 1, info),
+			-ENOEXEC);
+
+	section = fixture_segment(f, "__FVMLIB", 0x30018000, SZ_16K, 0, 1, 6, 1);
+	fixture_section(section, "__FVMLIB", "__const", 0x30018000, SZ_16K, 0, 14, 0x21);
+	put_unaligned_le32(f->commands, bytes + 16);
+	put_unaligned_le32(f->cursor - 32, bytes + 20);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(bytes, f->size, info), -ENOEXEC);
+}
+
 static void hwx_h15_linear_hint_test(struct kunit *test)
 {
 	struct hwx_fixture *f = fixture_h15_perf(test, false);
@@ -1145,6 +1232,7 @@ static struct kunit_case hwx_cases[] = {
 	KUNIT_CASE(hwx_h17_zin_test),
 	KUNIT_CASE(hwx_h17_h18_scratch_free_text_flags_test),
 	KUNIT_CASE(hwx_h15_test),
+	KUNIT_CASE(hwx_h15_admission_test),
 	KUNIT_CASE(hwx_h15_linear_hint_test),
 	KUNIT_CASE(hwx_h15_notes_test),
 	KUNIT_CASE(hwx_h15_symbols_test),
