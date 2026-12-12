@@ -560,6 +560,14 @@ Kernel parameters
 			WFI loses there. With this flag idle=nop spins the
 			idle loop as elsewhere.
 
+	apple_privacy.dangerous_bypass=
+			[ARM64,EARLY] Allow Apple camera and microphone capture
+			with the kernel privacy indicators bypassed. Unsafe and intended
+			for testing only. Set to 1 to enable, or 0 (default) to
+			keep normal admission. Enabling it taints the kernel
+			with TAINT_USER and logs warnings at boot and capture
+			start. This setting is only parsed at boot.
+
 	apparmor=	[APPARMOR] Disable or enable AppArmor at boot time
 			Format: { "0" | "1" }
 			See security/apparmor/Kconfig help text
@@ -7627,14 +7635,6 @@ Kernel parameters
 			It can be used multiple times for multiple shmem THP sizes.
 			See Documentation/admin-guide/mm/transhuge.rst for more
 			details.
-
-	thunderbolt.dp_video_counter=
-			[HW,ARM64]
-			Format: <bool>
-			Enable diagnostic counter 0 on the DP video path's
-			host and downstream ingress hops on the right-hand
-			USB-C route of the Apple M2 Pro and M2 Max laptops. Read counters through Thunderbolt
-			debugfs. This is a load-time setting. Default: false.
 
 	thunderbolt_apple.dp_display=
 			[HW,ARM64]

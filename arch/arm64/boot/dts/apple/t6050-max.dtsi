@@ -207,19 +207,25 @@
 
 #if defined(T6050_J714C) || defined(T6050_J716C)
 	/*
-	 * /arm-io/nub-spmi-a1: reg[0] 0x8a1a8000, generation 4, a bus of USB-C PD controllers (the
-	 * board's). They are polled, as on nub-spmi-a0, so the bus takes no interrupt.
+	 * /arm-io/nub-spmi-a1: reg[0] 0x8a1a8000, reg[1] 0x8a1a4000 (fault queue), generation 4,
+	 * interrupt 763, a bus of USB-C PD controllers (the board's).
 	 */
 	nub_spmi_a1: spmi@28a1a8000 {
 		compatible = "apple,t6050-spmi", "apple,t8142-spmi";
-		reg = <0x2 0x8a1a8000 0x0 0x4000>;
+		reg = <0x2 0x8a1a8000 0x0 0x4000>,
+		      <0x2 0x8a1a4000 0x0 0x4000>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 0 763 IRQ_TYPE_LEVEL_HIGH>;
 		#address-cells = <2>;
 		#size-cells = <0>;
 	};
 #endif
 };
 
-#if defined(T6050_J714C) || defined(T6050_J714S) || defined(T6050_J716C) || defined(T6050_K114C)
+/* Boards whose ADT has ATC2's USB4 router (acio2) define T6050_ATC2_USB4_ROUTER. */
+#ifdef T6050_ATC2_USB4_ROUTER
 /*
  * ATC2's USB4/Thunderbolt router (ADT /arm-io/acio2, acio-cpu2 and dart-acio2), powered per
  * connection: the PHY enters CIO mode, then the router's domains come on (ATC2_CIO, _PCIE, _USB,
@@ -456,7 +462,6 @@
 			reg-names = "config", "rc", "port0", "fabric", "debug", "ltssm", "intr2axi";
 			/* The port's: link events and INTx */
 			interrupts = <AIC_IRQ 0 1469 IRQ_TYPE_LEVEL_HIGH>;
-			interrupt-names = "port0";
 			power-domains = <&ps_atc2_pcie>;
 			/* No boot loader hands the port over: the kernel cold-initializes it. */
 			apple,pciec-kernel-init;
@@ -541,3 +546,5 @@
 		};
 	};
 };
+
+#include "t6050-cpu-thermal.dtsi"

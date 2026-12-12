@@ -137,7 +137,7 @@ static int led_pwm_add(struct device *dev, struct led_pwm_priv *priv,
 		pwm_init_state(led_data->pwm, &led_data->pwmstate);
 		if (led_data->pwmstate.period) {
 			dev_info(dev,
-				 "no PWM period read back for %s; using %llu ns and leaving the output unchanged\n",
+				 "no PWM period read back for %s; using %llu ns and leaving the PWM unchanged\n",
 				 led->name, led_data->pwmstate.period);
 			break;
 		}

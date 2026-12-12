@@ -8,7 +8,7 @@ struct platform_device;
 struct dcp_sound_cookie;
 
 int dcp_audiosrv_prepare(struct device *dev, struct dcp_sound_cookie *cookie);
-int dcp_audiosrv_startlink(struct device *dev, struct dcp_sound_cookie *cookie);
+int dcp_audiosrv_startlink(struct device *dev, struct dcp_sound_cookie *cookie, u64 *gen);
 int dcp_audiosrv_stoplink(struct device *dev);
 int dcp_audiosrv_unprepare(struct device *dev);
 int dcp_audiosrv_get_elements(struct device *dev, void *elements, size_t maxsize);
@@ -18,6 +18,12 @@ int dcp_audio_sink_eld(struct device *dev, u8 *eld, size_t size);
 void dcpaud_connect(struct platform_device *pdev, bool connected);
 void dcpaud_disconnect(struct platform_device *pdev);
 void dcpaud_refresh_eld(struct platform_device *pdev);
+#if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
+bool dcpaud_kunit_refresh_eld(struct device *dcp_dev, u8 *stored_eld,
+			      bool connected);
+#endif
+int dcp_audio_dma_get(struct device *dev);
+void dcp_audio_dma_put(struct device *dev);
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
 /* Native link methods for 14.7 and desktop 26.x external roles. */

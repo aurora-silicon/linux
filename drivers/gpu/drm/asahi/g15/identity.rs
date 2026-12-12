@@ -3,7 +3,8 @@
 //! Exact firmware and hardware identity.
 //!
 //! The firmware build is the SHA-256 of TEXT with the 8 entropy bytes after the single
-//! `GKTS\x08\0\0\0` marker zeroed, plus the segment sizes, looked up in the SoC
+//! `GKTS\x08\0\0\0` marker zeroed (and, for a build that declares `boot_filled` ranges, those
+//! iBoot-populated ranges zeroed too), plus the segment sizes, looked up in the SoC
 //! configuration's `firmware` list; the hardware revision is checked against its `hw_ids` at
 //! start ([`super::boot`]). An unknown build or revision is refused with its measured identity;
 //! an unknown build's refusal also says what to report so that it can be pinned. The pure
@@ -70,12 +71,10 @@ impl From<&FirmwareBuild> for Measured {
 
 /// Identifies the loaded firmware build: the pinned build, or `None` for a build admitted by
 /// its digest prefix (`g15_accept_text_prefix`).
-/// With `allow_prefix` false, only a complete pinned identity may be admitted.
 pub(crate) fn firmware(
     dev: &device::Device,
     adt: &super::adt::GpuAdt,
     builds: &'static [FirmwareBuild],
-    allow_prefix: bool,
 ) -> Result<Option<&'static FirmwareBuild>> {
     let size = usize::try_from(adt.text.end - adt.text.start)?;
     let data_size = adt.data.end - adt.data.start;
@@ -95,18 +94,29 @@ pub(crate) fn firmware(
         marker: u32::try_from(at)?,
         sha256: glue::sha256(&copy),
     };
-    // A qualified build pins only on the machine it names.
-    let qualified = builds
-        .iter()
-        .map(|b| (Measured::from(b), b.machine.map_or(true, glue::machine)));
-    // A profile may require exact identities even after its first build is
-    // pinned. Empty profiles remain measurement-only in either policy.
-    let accept_prefix = if !allow_prefix || builds.is_empty() {
-        0
-    } else {
-        super::params::accept_text_prefix()
-    };
-    match lookup::verdict(&m, qualified, accept_prefix) {
+    // A qualified build pins only on the machine it names. Exact GKTS-only rows take priority;
+    // a build with `boot_filled` ranges is streamed through SHA-256 with those ranges replaced
+    // by zeros, without allocating a second copy of TEXT.
+    let qualified = builds.iter().map(|b| {
+        (
+            Measured::from(b),
+            b.machine.map_or(true, glue::machine),
+            b.boot_filled,
+        )
+    });
+    match lookup::verdict_normalized(
+        &m,
+        qualified,
+        super::params::accept_text_prefix(),
+        |ranges| {
+            lookup::validate_boot_filled(copy.len(), ranges).then(|| {
+                glue::sha256_stream(|update| {
+                    let ok = lookup::stream_boot_filled(&copy, ranges, update);
+                    debug_assert!(ok);
+                })
+            })
+        },
+    ) {
         Verdict::Pinned(i) => {
             let build = builds.get(i).ok_or(EINVAL)?;
             dev_info!(dev, "GPU firmware build: {}\n", build.name);
