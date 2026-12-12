@@ -183,6 +183,7 @@ ASAHI_TESTS = {
                                    'drop-msgq-head',
                                    'drop-detach-notification',
                                    'drop-detach-status',
+                                   'ignore-detach-failure',
                                    'default-nvpmuls-true'), out()),
     'nouveau-gp10x-iccsense-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-fxp8-8',
