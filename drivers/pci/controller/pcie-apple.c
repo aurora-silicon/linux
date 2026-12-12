@@ -677,6 +677,9 @@ struct apple_pcie {
 	ktime_t			t6050_link_up;
 	/* Endpoint requests warm reset after link shutdown (no radio wake armed). */
 	bool			t6050_reset_before_sleep;
+	/* Functions the endpoint driver will re-enumerate after a warm reset. */
+	u8			t6050_reset_slot;
+	u8			t6050_retired_fns;
 	/* Endpoint kept its firmware alive for this sleep; skip the wake warm reset. */
 	bool			t6050_keep_alive;
 	unsigned long		t6050_parked;
@@ -6712,6 +6715,7 @@ static int apple_pcie_t6050_pm_notify(struct notifier_block *nb, unsigned long a
 	/* A suspend that never shuts the link down gives no reset: the last wake's doesn't count */
 	pcie->t6050_warm_done = false;
 	pcie->t6050_link_up = 0;
+	pcie->t6050_retired_fns = 0;
 	pcie->t6050_reset_before_sleep = false;
 	pcie->t6050_keep_alive = false;
 	/*
@@ -7000,11 +7004,13 @@ EXPORT_SYMBOL_GPL(apple_pcie_t6050_link_up_time);
  * sleeping. This does not implement selective radio wake or hold a reset signal asserted.
  * The wake resets the endpoint again before the link comes up.
  */
-void apple_pcie_t6050_sleep_reset(struct pci_dev *bridge)
+void apple_pcie_t6050_sleep_reset(struct pci_dev *control, u8 retired_fns)
 {
-	struct apple_pcie *pcie = apple_pcie_t6050_from_bridge(bridge);
+	struct apple_pcie *pcie = apple_pcie_t6050_from_bridge(control->bus->self);
 
 	if (pcie && pcie->t6050_warm.count) {
+		pcie->t6050_reset_slot = PCI_SLOT(control->devfn);
+		pcie->t6050_retired_fns = retired_fns;
 		pcie->t6050_keep_alive = false;
 		pcie->t6050_reset_before_sleep = true;
 	}
@@ -7023,10 +7029,44 @@ void apple_pcie_t6050_sleep_keep_alive(struct pci_dev *bridge)
 
 	if (pcie) {
 		pcie->t6050_keep_alive = true;
+		pcie->t6050_retired_fns = 0;
 		pcie->t6050_reset_before_sleep = false;
 	}
 }
 EXPORT_SYMBOL_GPL(apple_pcie_t6050_sleep_keep_alive);
+
+static bool apple_pcie_t6050_config_unavailable(struct pci_host_bridge *bridge,
+						struct pci_dev *dev)
+{
+	struct apple_pcie *pcie = pci_host_bridge_priv(bridge);
+	struct pci_dev *rp = dev->bus->self;
+	struct apple_pcie_port *port;
+
+	if (pm_suspend_target_state != PM_SUSPEND_MEM)
+		return false;
+
+	/*
+	 * A parked root cannot answer until the SMC restores power. The
+	 * unpark path owns a separate saved image and restores it before
+	 * rescan. As soon as the port is accessible, normal PM applies.
+	 */
+	if (dev->bus == bridge->bus && !PCI_FUNC(dev->devfn)) {
+		port = apple_pcie_port_from_root(pcie, dev);
+		return port && port->cold_rp_state &&
+		       (READ_ONCE(pcie->t6050_cold_lost) & BIT(port->idx));
+	}
+
+	/*
+	 * Only a completed reset retires the secondary functions. Control
+	 * is still present in ROM and must resume to start re-enumeration.
+	 */
+	return pcie->t6050_woke && pcie->t6050_warm_done &&
+	       !pcie->t6050_keep_alive && !pcie->t6050_lost &&
+	       !READ_ONCE(pcie->t6050_down) && rp && rp->bus == bridge->bus &&
+	       apple_pcie_port_from_root(pcie, rp) == pcie->t6050_port &&
+	       PCI_SLOT(dev->devfn) == pcie->t6050_reset_slot &&
+	       (pcie->t6050_retired_fns & BIT(PCI_FUNC(dev->devfn)));
+}
 
 /* In the noirq suspend, the link just shut down for the sleep. */
 static int apple_pcie_t6050_reset_for_sleep(struct apple_pcie *pcie)
@@ -7437,6 +7477,8 @@ static int apple_pcie_probe(struct platform_device *pdev)
 		pci_walk_bus(bridge->bus, apple_pcie_tunnel_keep_d0, NULL);
 	if (pcie->hw->adopt_link)
 		apple_pcie_t6050_sleep_probe(pdev, pcie);
+	if (pcie->t6050_pm_nb.notifier_call)
+		bridge->resume_config_unavailable = apple_pcie_t6050_config_unavailable;
 	apple_pcie_t8132_sleep_probe(pdev, pcie);
 
 	apple_radio_register(pdev, pcie);
