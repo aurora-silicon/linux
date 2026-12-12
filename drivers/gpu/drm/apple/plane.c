@@ -1338,6 +1338,8 @@ struct drm_plane *apple_plane_init_v14_7(struct drm_device *dev,
 #include "iomfb_m4_present.h"
 
 static const u32 dcp_primary_formats_v26_6[] = {
+	DRM_FORMAT_XRGB2101010,
+	DRM_FORMAT_ARGB2101010,
 	DRM_FORMAT_XRGB8888,
 	DRM_FORMAT_ARGB8888,
 };
