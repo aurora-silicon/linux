@@ -741,6 +741,12 @@ struct dcp_s2r_test_ops;
 /* After a failed HPD read in dcp_hdmi_off_unplug_work() */
 #define DCP_HDMI_OFF_RETRY_MS	500
 
+enum dcp_hdmi_reconnect_action {
+	DCP_HDMI_RECONNECT_NONE = 0,
+	DCP_HDMI_RECONNECT_UNPLUG,
+	DCP_HDMI_RECONNECT_POWEROFF,
+};
+
 struct apple_dcp {
 	struct dcp_camera_indicator camera_ind;
 	/* Generation-specific wire/transaction state, sharing the common KMS owner. */
@@ -1382,6 +1388,16 @@ struct apple_dcp {
 	bool s2r_active;
 	bool s2r_stopped;
 	bool s2r_hdmi_irq_disabled;
+	/* Fixed HDMI attachment state under dcp_typec_fabric_lock. */
+	enum dcp_hdmi_reconnect_action hdmi_reconnect_action;
+	/* A desktop HDMI connect owed once dcp_typec_fabric_lock is dropped. */
+	bool hdmi_desktop_connect;
+	/* The latest desktop HPD reading taken since that connect was drained is low. */
+	bool hdmi_desktop_low;
+	unsigned int hdmi_hpd_retries;
+	bool hdmi_s2r_reported;		/* Reported before the sleep IRQ mask. */
+	bool hdmi_release_retry;	/* Firmware still owns the reported port. */
+	bool hdmi_unplug_notify_owed;	/* Notify the fabric after release. */
 	/* DPMS off stopped the firmware and lowered the domains; DPMS on brings them back. */
 	bool dpms_powered_off;
 	/* Firmware-27 internal panel soft-powered off on DPMS off via plain A484(0). */
@@ -1442,6 +1458,10 @@ struct apple_dcp {
 	bool s2r_start_stuck;
 #if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
 	const struct dcp_s2r_test_ops *s2r_test_ops;
+	/* Fixed-port link requests from the IRQ thread or its retry work. */
+	void (*test_poweroff)(struct apple_dcp *dcp, bool pipe_unplugged);
+	int (*test_dptx_connect)(struct apple_dcp *dcp, u32 port);
+	int (*test_dptx_release)(struct apple_dcp *dcp, u32 port);
 #endif
 	/* Firmware started by the resume, panel still dark: DPMS on lights it. */
 	bool s2r_prewarmed;
@@ -1714,6 +1734,8 @@ struct apple_dcp {
 	bool hdmi_crtc_off;
 	bool hdmi_off_ready;
 	bool hdmi_off_unplug_disabled;
+	bool hdmi_off_unplug_armed;
+	s64 hdmi_off_unplug_edges;
 	struct mutex hdmi_off_lock;
 	struct delayed_work hdmi_off_unplug_wq;
 	bool typec_follow_start;
@@ -1763,6 +1785,9 @@ struct apple_dcp {
 	struct apple_connector *fixed_connector;
 	struct apple_connector *typec_connector;
 	int hdmi_hpd_irq;
+	atomic64_t hdmi_hpd_edges;
+	bool hdmi_hpd_count_only;
+	bool hdmi_hpd_suppressed;
 
 	/* H17P policy shared by backlight, commit, and reply workers. */
 	struct {
@@ -1893,6 +1918,8 @@ struct apple_dcp {
 	bool hib_irq_disabled;
 	/* The fixed (HDMI) DP PHY given back at prepare, see dcp.c. */
 	bool hib_fixed_phy_off;
+	/* The desktop fixed PHY powered at probe and its release, see dcp.c. */
+	struct dcp_desktop_phy_hold *desktop_phy_hold;
 	/* Link work stopped and the link released at hibernation prepare. */
 	bool hib_link_released;
 	bool hib_ext_start_pending;
@@ -2080,7 +2107,15 @@ void dcp_announce_work(struct work_struct *work);
 void dcp_external_crtc_released(struct apple_dcp *dcp);
 bool dcp_external_has_sink(struct apple_dcp *dcp);
 void dcp_external_link_fault(struct apple_dcp *dcp);
-irqreturn_t dcp_desktop_dp2hdmi_hpd(struct apple_dcp *dcp);
+void dcp_fabric_set_hdmi_reconnect(struct apple_dcp *dcp, enum dcp_hdmi_reconnect_action action);
+#if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
+bool dcp_fabric_test_locked(void);
+#endif
+bool dcp_hdmi_owns_output(struct apple_dcp *dcp);
+void dcp_hdmi_poweroff_unplugged(struct apple_dcp *dcp);
+void disconnected_hpd_event(struct apple_connector *con);
+bool dcp_hdmi_off_hotplug(struct apple_dcp *dcp, bool connected);
+int dcp_desktop_dp2hdmi_hpd(struct apple_dcp *dcp);
 
 /* A KUnit test can wait here for the work it races with. */
 static inline void dcp_test_point(struct apple_dcp *dcp, enum dcp_test_point point)
@@ -2096,6 +2131,7 @@ static inline void dcp_test_point(struct apple_dcp *dcp, enum dcp_test_point poi
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
 struct dcp_s2r_test_ops {
+	int (*hdmi_sink_irq)(struct apple_dcp *dcp);
 	int (*map_power)(struct apple_dcp *dcp, void __iomem **ps,
 			 void __iomem **pwrgate, void __iomem **pmc);
 	void (*ps_sync)(struct apple_dcp *dcp, void __iomem *reg);
@@ -2121,7 +2157,6 @@ void dcp_platform_shutdown(struct platform_device *pdev);
 void dcp_disable_typec_work(struct apple_dcp *dcp, bool release_cable);
 void dcp_enable_typec_work(struct apple_dcp *dcp);
 void dcp_swap_watchdog(struct work_struct *work);
-void disconnected_hpd_event(struct apple_connector *con);
 void iomfb_scanout_put_h17p(struct apple_dcp *dcp, struct iomfb_scanout_h17p *scanout);
 bool dcp_hdmi_pq_from_sdr(struct apple_dcp *dcp, bool mode_lost);
 bool dcp_vrr_reselect_due(struct apple_dcp *dcp, const struct drm_crtc_state *old,

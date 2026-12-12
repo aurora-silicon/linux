@@ -643,6 +643,57 @@ static void dcp_typec_routes_available_children(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, dcp_has_available_typec_routes(&parent));
 }
 
+/*
+ * A fixed output is optional where Type-C routes depend on the processor:
+ * a native T6030 external processor, or a node with an available route.
+ */
+static void dcp_fixed_output_optional_routes(struct kunit *test)
+{
+	static const char disabled[] = "disabled";
+	static const char okay[] = "okay";
+	struct property child_status = {
+		.name = "status", .length = sizeof(disabled), .value = (void *)disabled,
+	};
+	struct device_node child = {
+		.name = "route", .full_name = "route@0", .properties = &child_status,
+	};
+	struct device_node routes = {
+		.name = "typec-routes", .full_name = "typec-routes",
+	};
+	struct device_node np = {
+		.name = "dcp", .full_name = "dcp",
+	};
+	struct device dev = { .init_name = "dcp-fixed-output-test", .of_node = &np };
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	of_node_init(&child);
+	of_node_init(&routes);
+	of_node_init(&np);
+	dcp->dev = &dev;
+
+	/* A fixed output alone: its failure ends the probe. */
+	KUNIT_EXPECT_FALSE(test, dcp_fixed_output_optional(dcp));
+
+	/* Only disabled routes: nothing waits for this processor's routes. */
+	np.child = &routes;
+	routes.parent = &np;
+	routes.child = &child;
+	child.parent = &routes;
+	KUNIT_EXPECT_FALSE(test, dcp_fixed_output_optional(dcp));
+
+	/* An available route beside the fixed output (a hybrid pipeline). */
+	child_status.length = sizeof(okay);
+	child_status.value = (void *)okay;
+	KUNIT_EXPECT_TRUE(test, dcp_fixed_output_optional(dcp));
+
+	/* A native T6030 external processor, whatever its routes. */
+	child_status.length = sizeof(disabled);
+	child_status.value = (void *)disabled;
+	dcp->external_native = true;
+	KUNIT_EXPECT_TRUE(test, dcp_fixed_output_optional(dcp));
+}
+
 static void dcp_test_ext_idle_cleanup(void *data)
 {
 	struct apple_dcp *dcp = data;
@@ -1142,7 +1193,7 @@ static void dcp_ext_idle_failed_suspend(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, dcp_v27_late_stop(v27_dcp->sleep_v27), 0);
 		KUNIT_EXPECT_EQ(test, (int)v27_dcp->sleep_v27->phase, (int)V27_STOPPED);
 		KUNIT_EXPECT_EQ(test, dcp_v27_late_disarm(v27_dcp->sleep_v27, true), 0);
-		KUNIT_EXPECT_EQ(test, dcp_v27_sleep_resume(v27_dcp), 0);
+		KUNIT_EXPECT_EQ(test, dcp_v27_sleep_resume(v27_dcp, false), 0);
 		KUNIT_EXPECT_FALSE(test, dcp_v27_sleep_active(v27_dcp));
 		KUNIT_EXPECT_EQ(test, (int)v27_dcp->sleep_v27->phase, (int)V27_LIVE);
 		KUNIT_EXPECT_FALSE(test, v27_dcp->sleep_v27->ext_failed_dark);
@@ -1157,7 +1208,7 @@ static void dcp_ext_idle_failed_suspend(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, dcp_v27_late_arm(v27_dcp->sleep_v27), 0);
 		KUNIT_EXPECT_EQ(test, dcp_v27_late_disarm(v27_dcp->sleep_v27, false), 0);
 		KUNIT_EXPECT_EQ(test, (int)v27_dcp->sleep_v27->phase, (int)V27_PREPARED);
-		KUNIT_EXPECT_EQ(test, dcp_v27_sleep_resume(v27_dcp), 0);
+		KUNIT_EXPECT_EQ(test, dcp_v27_sleep_resume(v27_dcp, false), 0);
 		KUNIT_EXPECT_FALSE(test, dcp_v27_sleep_active(v27_dcp));
 		KUNIT_EXPECT_TRUE(test, v27_dcp->ext_idle_domains_off);
 		KUNIT_EXPECT_TRUE(test, v27_dcp->crashed);
@@ -1831,6 +1882,7 @@ static struct kunit_case dcp_firmware_cases[] = {
 #endif
 	KUNIT_CASE(dcp_firmware_27_t6030_boot_rate),
 	KUNIT_CASE(dcp_typec_routes_available_children),
+	KUNIT_CASE(dcp_fixed_output_optional_routes),
 	KUNIT_CASE(dcp_h17p_external_refusal_disables_routes),
 	KUNIT_CASE(dcp_ext_idle_s2r_disp_dart_gate),
 	KUNIT_CASE(dcp_ext_idle_audio_dma_pin),

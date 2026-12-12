@@ -1089,7 +1089,7 @@ struct fabric_fake {
 	struct dcp_fabric_route *best;
 	enum fabric_fake_effect trace[64];
 	unsigned int count, reads, wait_ms, plans, attempts[2], releasing;
-	unsigned int failed_activations, nr_typec_routes;
+	unsigned int failed_activations, nr_typec_routes, observations;
 	int levels[3], activate_error, deactivate_error;
 	bool borrowed, frozen, connector, irq_enabled, inject_edge;
 	bool selected, fixed_live, has_xbar, t6030, t6020_xbar, persistent;
@@ -1160,6 +1160,9 @@ static void fabric_fake_rebalance(void *ctx)
 
 static void fabric_fake_observed(void *ctx, bool high, bool debounced)
 {
+	struct fabric_fake *f = ctx;
+
+	f->observations++;
 }
 
 static void fabric_fake_restore_phy(void *ctx)
@@ -1488,6 +1491,29 @@ static const struct dcp_fabric_rebalance_ops fabric_fake_rebalance_ops = {
 	.deactivate = fabric_fake_deactivate_one,
 	.activate = fabric_fake_activate_one,
 };
+
+static void fabric_hdmi_read_error_test(struct kunit *test)
+{
+	struct fabric_fake f;
+	unsigned int borrowed, sample;
+
+	for (borrowed = 0; borrowed < 2; borrowed++) {
+		for (sample = 0; sample < 2; sample++) {
+			fabric_fake_init(&f, test, sample == 1);
+			f.borrowed = borrowed;
+			f.levels[0] = 1;
+			f.levels[sample] = -EIO;
+
+			KUNIT_EXPECT_EQ(test, dcp_fabric_run_hdmi(&fabric_fake_hdmi_ops, &f),
+					-EIO);
+			KUNIT_EXPECT_EQ(test, f.reads, sample + 1);
+			KUNIT_EXPECT_EQ(test, f.observations, 0U);
+			KUNIT_ASSERT_EQ(test, f.count, sample);
+			if (sample)
+				KUNIT_EXPECT_EQ(test, f.trace[0], FX_WAIT);
+		}
+	}
+}
 
 static void fabric_effect_s8_test(struct kunit *test)
 {
@@ -3145,6 +3171,7 @@ static struct kunit_case fabric_tests[] = {
 	KUNIT_CASE(fabric_presence_wrap_test),
 	KUNIT_CASE(fabric_masked_edge_test),
 	KUNIT_CASE_PARAM(fabric_wiring_test, fabric_wiring_gen_params),
+	KUNIT_CASE(fabric_hdmi_read_error_test),
 	KUNIT_CASE(fabric_effect_s8_test),
 	KUNIT_CASE(fabric_effect_s16_test),
 	KUNIT_CASE(fabric_effect_s32_test),

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /* Copyright 2022 Sven Peter <sven@svenpeter.dev> */
 
+#include <kunit/static_stub.h>
+
 #include <linux/unaligned.h>
 #include <linux/bitfield.h>
 #include <linux/completion.h>
@@ -318,11 +320,15 @@ int dptxport_set_hpd_timeout(struct apple_epic_service *service, bool hpd,
 
 int dptxport_set_hpd(struct apple_epic_service *service, bool hpd)
 {
+	unsigned int ms;
+
+	KUNIT_STATIC_STUB_REDIRECT(dptxport_set_hpd, service, hpd);
+
 	/*
 	 * A firmware 27 plug that never reported its display answers the HPD low only once
 	 * its own waits have run out (dcp_v27_ext_withdraw()).
 	 */
-	unsigned int ms = hpd ? 0 : READ_ONCE(service->ep->dcp->v27_hpd_low_ms);
+	ms = hpd ? 0 : READ_ONCE(service->ep->dcp->v27_hpd_low_ms);
 
 	return dptxport_set_hpd_timeout(service, hpd, ms ?: MSEC_PER_SEC);
 }
