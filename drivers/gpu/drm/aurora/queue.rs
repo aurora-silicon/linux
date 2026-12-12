@@ -843,9 +843,39 @@ pub(crate) fn pool_wait<F>(from_kick: bool, retire: Option<F>) -> PoolWait<F> {
     }
 }
 
+/// A G17P pool growth's result as `Queue::await_fw` takes it: the pool window had no room for
+/// it (ENOSPC, nothing changed) is something to wait for (`POOL_VA_LIMIT_NS`).
+pub(crate) fn pool_va_room(grown: Result) -> Result<Option<()>> {
+    match grown {
+        Ok(()) => Ok(Some(())),
+        Err(e) if e == ENOSPC => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Refuse a G17P pool of `blocks` blocks that no gap of the pool window could ever hold (E2BIG,
+/// as stock refuses one its page list cannot, `rt::G17P_MAX_BLOCKS`): it would wait for room
+/// forever.
+pub(crate) fn g17p_pool_fits(blocks: usize) -> Result {
+    let total = u64::try_from(SksmPoolLayout::g17p_with_blocks(false, 0, blocks).total)
+        .map_err(|_| E2BIG)?;
+    if total > crate::target::G17P_POOL_MAX_BYTES {
+        return Err(E2BIG);
+    }
+    Ok(())
+}
+
 /// How long the backlog worker waits for firmware to drain a graph whose M5 pool it replaces,
 /// as the poll that waited for it did (10 000 tries 50 us apart): ETIMEDOUT then.
 pub(crate) const POOL_DRAIN_LIMIT_NS: u64 = 500_000_000;
+
+/// How long the backlog worker waits for room in the G17P pool window (`GrownObj::new_g17p_pool`,
+/// ENOSPC) for a pool it grows or makes: stock's publication waits for room in its shared lower
+/// window (`wait_channels`, g17/runtime.rs:2259-2262) within the packet's admission budget
+/// (`QUEUE_WAIT_NS`, g17/preparation.rs:60), and fails it with EBUSY once that runs out
+/// (`Admission::check`, g17/preparation.rs:103-107). Every pool freed from the window asks for
+/// an event pass (`Firmware::free_g17p_pool_va`), which wakes the wait.
+pub(crate) const POOL_VA_LIMIT_NS: u64 = 30_000_000_000;
 
 /// What a wait for firmware to free something left (`Queue::await_fw`).
 enum Awaited<T> {
@@ -1719,17 +1749,23 @@ impl SksmPoolLayout {
             } else {
                 SKSM_G17P_COMPUTE_BLOCKS
             };
-            let table_bytes = G17P_POOL_PAGE_LIST_BYTES + G17P_POOL_RUN_LIST_BYTES;
-            Self {
-                is_m5,
-                is_render,
-                gva,
-                dir_entries: 0,
-                blocks,
-                blk_bytes: G17P_POOL_BLOCK_BYTES,
-                table_bytes,
-                total: table_bytes + blocks * G17P_POOL_BLOCK_BYTES,
-            }
+            Self::g17p_with_blocks(is_render, gva, blocks)
+        }
+    }
+
+    /// A G17P pool of `blocks` 1 MiB blocks at `gva`: the page list and run list, then the
+    /// blocks (stock `Pages::new`, g17/freelist.rs).
+    pub(crate) const fn g17p_with_blocks(is_render: bool, gva: u64, blocks: usize) -> Self {
+        let table_bytes = G17P_POOL_PAGE_LIST_BYTES + G17P_POOL_RUN_LIST_BYTES;
+        Self {
+            is_m5: false,
+            is_render,
+            gva,
+            dir_entries: 0,
+            blocks,
+            blk_bytes: G17P_POOL_BLOCK_BYTES,
+            table_bytes,
+            total: table_bytes + blocks * G17P_POOL_BLOCK_BYTES,
         }
     }
 
@@ -1995,6 +2031,34 @@ impl SksmPoolLayout {
         fl_ctrl.clean_range(0, 0x100);
         fw.sksm_install_page_pool_m5(fl_slot, &row);
     }
+
+    /// G17P: point a free-list control already in use at this pool and install the pool in the
+    /// same page-pool row, keeping the control's firmware-completed counter (+0x54) and the
+    /// free-list state, as stock `write_pages` does when a compute pool's backing changes
+    /// (`ComputePool::initialize_control`, g17/freelist.rs:1190-1220, 1279-1285).
+    fn reinstall_g17p(&self, fw: &Firmware, fl_slot: u32, fl_ctrl: &FwObj, fl_state: &FwObj) {
+        let mut completed = [0u8; 8];
+        let mut state = [0u8; 0x40];
+        // SAFETY: `fl_ctrl` is a 16 KiB coherent DMA page; `0x54 + 8` is inside its first 0x80.
+        unsafe {
+            shim::flush_inval_range(fl_ctrl.cpu.add(0x40), 64);
+            core::ptr::copy_nonoverlapping(fl_ctrl.cpu.add(0x54), completed.as_mut_ptr(), 8);
+            let cs = core::slice::from_raw_parts_mut(fl_ctrl.cpu, 0x80);
+            cmd::encode_sksm_freelist_g17p(
+                cs,
+                &mut state,
+                fl_slot,
+                self.gva,
+                self.gva + G17P_POOL_PAGE_LIST_BYTES as u64,
+                fl_state.gpu_va,
+                self.blocks as u32,
+                self.is_render,
+            );
+            cs[0x54..0x5c].copy_from_slice(&completed);
+        }
+        fl_ctrl.clean_range(0, 0x80);
+        fw.sksm_install_page_pool_g17p(fl_slot, self.gva, self.blocks);
+    }
 }
 
 /// The SKSM compute graph of one compute QID: its retained set and its bulk.
@@ -2073,6 +2137,9 @@ pub(crate) struct SksmComputeGraph {
     /// Since when (ns) a command has waited for firmware to drain the graph before its M5 pool
     /// is replaced (`POOL_DRAIN_LIMIT_NS`).
     grow_since: Option<u64>,
+    /// Since when (ns) a command has waited for room in the G17P pool window for the pool it
+    /// grows or makes (`POOL_VA_LIMIT_NS`).
+    pool_va_since: Option<u64>,
     m5_installed: bool,
     /// The item producer an M5 install was published up to, the reset generation it was
     /// published in and when (ns, `shim::timer_ns`), until firmware consumed it
@@ -3407,6 +3474,7 @@ impl SksmComputeGraph {
             wn_since: None,
             room_since: None,
             grow_since: None,
+            pool_va_since: None,
             m5_installed: false,
             m5_install_end: None,
             consume_since: None,
@@ -3578,6 +3646,52 @@ impl SksmComputeGraph {
         Ok(())
     }
 
+    /// G17P: grow this queue's private-memory pool to `blocks` 1 MiB blocks for a dispatch's
+    /// ray-traversal scratch, as stock grows a compute queue's pool to a command's capacity
+    /// (`compute_pool::required_blocks`, `ComputeQueue::{begin_growth, finish_growth}`,
+    /// g17/runtime.rs:1918-2030, g17/queue/compute.rs:2719-2800): the caller drained the queue,
+    /// then a free list firmware has seen is released (`FreeListRelease`) before the larger
+    /// pool's control replaces it in the same page-pool row. Its VA comes from the G17P pool
+    /// window; it is charged to the device memory budget. ENOSPC while the window has no room:
+    /// the caller waits (`Queue::await_fw`). Any failure before the install leaves the pool in
+    /// use as it was. The pool goes with the graph's check-in (`restore_default_pool`,
+    /// `unbind_vm`), as `grow_m5_pool`'s does.
+    fn grow_g17p_pool(
+        &mut self,
+        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
+        vm: &Vm,
+        blocks: usize,
+    ) -> Result {
+        if self.is_m5 || self.mapped_vm_id != vm.id || blocks > crate::rt::G17P_MAX_BLOCKS {
+            return Err(EINVAL);
+        }
+        if self.pool_blocks() >= blocks {
+            return Ok(());
+        }
+        if !self.is_drained() {
+            return Err(EAGAIN);
+        }
+        let bytes = SksmPoolLayout::g17p_with_blocks(false, 0, blocks).total as u64;
+        let obj = GrownObj::new_g17p_pool(ddev, &self.fw, vm, bytes)?;
+        let pool = SksmPoolLayout::g17p_with_blocks(false, obj.gva, blocks);
+        let installed = pool.seed_tables(obj.mem()).and_then(|()| {
+            if self.submitted > 0 && !self.fw.sksm_release_freelist(self.fl_gen, self.fl_slot) {
+                return Err(EIO);
+            }
+            Ok(())
+        });
+        if let Err(e) = installed {
+            vm.unmap_internal_ranges(&[(obj.gva, obj.bytes)]);
+            return Err(e);
+        }
+        pool.reinstall_g17p(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
+        self.fw.sync_and_tlbi_fw();
+        if let Some(old) = self.grown_pool.replace(GrownPool { obj, blocks }) {
+            vm.unmap_internal_ranges(&[(old.obj.gva, old.obj.bytes)]);
+        }
+        Ok(())
+    }
+
     /// Put the default pool back in the page-pool row and the free-list control, as growth
     /// installs a larger one, so a graph checked back into the pool uses its default pool again.
     /// At check-in only: after the queue's free list was released, or when the queue never
@@ -3586,9 +3700,12 @@ impl SksmComputeGraph {
         if self.grown_pool.is_none() {
             return;
         }
-        self.layout()
-            .pool()
-            .reinstall_m5(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
+        let pool = self.layout().pool();
+        if self.is_m5 {
+            pool.reinstall_m5(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
+        } else {
+            pool.reinstall_g17p(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
+        }
         self.fw.sync_and_tlbi_fw();
     }
 
@@ -3860,10 +3977,11 @@ pub(crate) struct SksmRenderGraph {
     /// G17P: bytes of the graph's USC pool.
     rpool_bytes: usize,
     /// M5: the pool this owner's renders run with, built to their plans
-    /// (`ensure_m5_render_pool`); `None` before the owner's first render and once the graph
-    /// leaves its VM.
+    /// (`ensure_m5_render_pool`); G17P: the one built for its queue's ray-query reservation
+    /// (`ensure_g17p_render_pool`). `None` before the owner's first render (G17P: while its
+    /// renders run on the default pool) and once the graph leaves its VM.
     plan_pool: Option<GrownPool>,
-    /// M5: a render ran with `plan_pool`, so firmware has used its free list.
+    /// A render ran since the pool in use was installed, so firmware has used its free list.
     plan_pool_used: bool,
     ta_item_prod: u32,
     fs_item_prod: u32,
@@ -3878,6 +3996,9 @@ pub(crate) struct SksmRenderGraph {
     /// Since when (ns) a command has waited for firmware to drain the graph before its M5 pool
     /// is replaced (`POOL_DRAIN_LIMIT_NS`).
     grow_since: Option<u64>,
+    /// Since when (ns) a command has waited for room in the G17P pool window for the pool it
+    /// grows or makes (`POOL_VA_LIMIT_NS`).
+    pool_va_since: Option<u64>,
     /// The graph's firmware object ID, the predecessor of each of its renders' IDs
     /// (`cmd::render_object_ids`).
     obj_pred: u32,
@@ -4143,6 +4264,62 @@ impl SksmRenderGraph {
             );
         }
         self.fw.sync_and_tlbi_fw();
+        Ok(())
+    }
+
+    /// G17P: blocks of the pool this owner's renders run on: the one built for its reservation,
+    /// else the graph's default pool.
+    fn g17p_pool_blocks(&self) -> usize {
+        self.plan_pool
+            .as_ref()
+            .map_or(SKSM_G17P_RENDER_BLOCKS, |p| p.blocks)
+    }
+
+    /// G17P: give this owner's renders a pool of `blocks` blocks, as stock builds a context's
+    /// render pool to its ray-query reservation (`reserve_render_blocks`, `Context::render_pool`,
+    /// g17/context.rs:1008-1069; `render_rt::required_blocks`). The graph's default pool lives in
+    /// its slot, which a larger one does not fit: the larger one takes its VA from the G17P
+    /// pool window (ENOSPC while it has no room: the caller waits, `Queue::await_fw`), is
+    /// charged to the device memory budget and mapped in the client VM and the firmware lower
+    /// table, and goes with the graph's next bind (`unbind_vm` frees it, the bind installs the
+    /// default pool again). One renders have used is replaced only once the pair drained (the
+    /// caller retired its renders): its free list is released (`FreeListRelease`) and the new
+    /// pool installed in the same page-pool row, keeping the completed counter, as a compute
+    /// pool grows (`grow_g17p_pool`). Any failure leaves the pool in use installed and mapped.
+    fn ensure_g17p_render_pool(
+        &mut self,
+        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
+        vm: &Vm,
+        blocks: usize,
+    ) -> Result {
+        if self.is_m5 || self.mapped_vm_id != vm.id || blocks > crate::rt::G17P_MAX_BLOCKS {
+            return Err(EINVAL);
+        }
+        if self.g17p_pool_blocks() >= blocks {
+            return Ok(());
+        }
+        if self.plan_pool_used && !self.is_drained() {
+            return Err(EAGAIN);
+        }
+        let bytes = SksmPoolLayout::g17p_with_blocks(true, 0, blocks).total as u64;
+        let obj = GrownObj::new_g17p_pool(ddev, &self.fw, vm, bytes)?;
+        let pool = SksmPoolLayout::g17p_with_blocks(true, obj.gva, blocks);
+        let installed = pool.seed_tables(obj.mem()).and_then(|()| {
+            if self.plan_pool_used && !self.fw.sksm_release_freelist(self.fl_gen, self.fl_slot) {
+                return Err(EIO);
+            }
+            Ok(())
+        });
+        if let Err(e) = installed {
+            vm.unmap_internal_ranges(&[(obj.gva, obj.bytes)]);
+            return Err(e);
+        }
+        pool.reinstall_g17p(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
+        self.fw.sync_and_tlbi_fw();
+        if let Some(old) = self.plan_pool.replace(GrownPool { obj, blocks }) {
+            vm.unmap_internal_ranges(&[(old.obj.gva, old.obj.bytes)]);
+        }
+        self.plan_pool_used = false;
         Ok(())
     }
 
@@ -5066,6 +5243,7 @@ impl SksmRenderGraph {
                 wn_since: None,
                 room_since: None,
                 grow_since: None,
+                pool_va_since: None,
                 obj_pred,
                 cluster_affinity: 0,
                 m5_installed: false,
@@ -5682,6 +5860,9 @@ pub(crate) struct Queue {
     event_id: u32,
     pub(crate) usc_exec_base: u64,
     pub(crate) compute_timeout_ms: u32,
+    /// Per-core scratch pages the queue's vertex and fragment stages reserved at creation
+    /// (`render_scs_layout`, [`render_scs_pages`]); zero for a stage without ray queries.
+    render_scs: [u16; 2],
     /// The owning file's busy time.
     usage: Arc<EngineTime>,
     /// The owning file's memory, and the memory cgroup what the backlog worker allocates for
@@ -5700,6 +5881,8 @@ pub(crate) struct Queue {
     pub(crate) vm: Arc<Vm>,
     spec: &'static ChipSpec,
     num_clusters: u32,
+    /// Enabled GPU cores, which ray-query scratch is sized for (stock `active_cores`).
+    num_cores: u32,
     /// Compute private-memory planner (`DRM_AURORA_FEAT_COMPUTE_RESOURCES`).
     compute_policy: Option<M5Policy>,
     fw: Arc<Firmware>,
@@ -6372,7 +6555,11 @@ pub(crate) enum GraphRelease {
 /// second kill of a killed context made the firmware fault on the killed pair's own tiling queue.
 /// A closed context whose compute failed is killed even when its graphs drained, as stock's
 /// `kill_route` takes the kill through the compute exit for it
-/// (g17/runtime/compute_exit.rs:124-134, 469-477).
+/// (g17/runtime/compute_exit.rs:124-134, 469-477). A G17P compute graph still running a command
+/// with ray-traversal scratch (`traversal`) is never killed unless its context's compute failed:
+/// on the A18 Pro, killing a traversal that stopped making progress crashed the firmware or
+/// stalled every later render, so it stays quarantined until its commands retire (stock
+/// `active_traversal`, `exit_candidate`, g17/queue/compute/exit.rs:100-121).
 pub(crate) const fn graph_release(
     healthy: bool,
     stopped: bool,
@@ -6380,12 +6567,13 @@ pub(crate) const fn graph_release(
     ack_unposted: bool,
     killed: bool,
     failed: bool,
+    traversal: bool,
 ) -> GraphRelease {
     if healthy && drained && !ack_unposted && !killed && !failed {
         GraphRelease::Release
     } else if !stopped {
         GraphRelease::Quarantine {
-            kill: healthy && !killed,
+            kill: healthy && !killed && (!traversal || failed),
         }
     } else {
         GraphRelease::Free
@@ -6490,6 +6678,40 @@ unsafe impl Send for Queue {}
 // SAFETY: All interior state is synchronized.
 unsafe impl Sync for Queue {}
 
+/// QUEUE_CREATE's `render_scs_layout`: the per-core scratch pages of the largest ray-query layouts
+/// of the queue's vertex and fragment stages, which its renders' scratch must fit (stock
+/// `reserve_render_scs`, g17/queue/mod.rs:736-743, g16/queue.rs:378-394). Zero layouts reserve
+/// nothing anywhere; another layout is refused with EOPNOTSUPP where renders run no ray queries,
+/// with EINVAL when malformed, and with E2BIG when no render pool of `cores` enabled cores in
+/// `clusters` holds it, or the G17P pool window cannot (`g17p_pool_fits`).
+pub(crate) fn render_scs_pages(
+    spec: &ChipSpec,
+    cores: u32,
+    clusters: u32,
+    layouts: [u64; 2],
+) -> Result<[u16; 2]> {
+    if layouts == [0; 2] {
+        return Ok([0; 2]);
+    }
+    if !ring::render_ray(spec) {
+        return Err(EOPNOTSUPP);
+    }
+    let pages = [
+        crate::rt::Gen1Scratch::new(layouts[0])?.pages(),
+        crate::rt::Gen1Scratch::new(layouts[1])?.pages(),
+    ];
+    /* Classic: both stages of one render at a time fit an SCS-capable pool (stock
+     * `reserve_render_scs`, g16/queue.rs:375-394). */
+    if spec.is_classic() {
+        crate::rt::classic::required_seeds(cores, &pages)?;
+        return Ok(pages);
+    }
+    let pairs = u8::try_from(spec.render_pairs()).map_err(|_| EINVAL)?;
+    let blocks = crate::rt::g17p_render_blocks(cores, clusters, pages, pairs)?;
+    g17p_pool_fits(blocks)?;
+    Ok(pages)
+}
+
 impl Queue {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
@@ -6499,12 +6721,14 @@ impl Queue {
         qid_claim: QuotaClaim,
         spec: &'static ChipSpec,
         num_clusters: u32,
+        num_cores: u32,
         compute_policy: Option<M5Policy>,
         fw: Arc<Firmware>,
         vm: Arc<Vm>,
         id: u32,
         usc_exec_base: u64,
         compute_timeout_ms: u32,
+        render_scs: [u16; 2],
         priority: u32,
         usage: &Arc<EngineTime>,
         mem: &Arc<gem::FileMem>,
@@ -6638,6 +6862,7 @@ impl Queue {
                 event_id,
                 usc_exec_base,
                 compute_timeout_ms,
+                render_scs,
                 usage: usage.clone(),
                 mem: mem.clone(),
                 policy,
@@ -6649,6 +6874,7 @@ impl Queue {
                 vm,
                 spec,
                 num_clusters: num_clusters.max(1),
+                num_cores: num_cores.max(1),
                 compute_policy: if spec.is_m5_family() { compute_policy } else { None },
                 fw,
                 dev: ARef::from(&**ddev),
@@ -6812,6 +7038,9 @@ impl Queue {
     /// M5 render plan whose pool the render-pool arena could never hold. A compute plan's pool is
     /// admitted where it is placed and charged, up to the board's inventory, as in stock
     /// (`VaArena`, `GrownPool`).
+    /// A G17P dispatch's ray-traversal scratch must fit a compute pool's page list (E2BIG, stock
+    /// `required_blocks`, g17/fw/compute_pool.rs:37-50, checked at its submission), and that
+    /// pool the G17P pool window (`g17p_pool_fits`).
     fn plan_fits(&self, cmd: &DecodedCmd) -> Result {
         if cmd.has_resources
             && cmd.pkt_type != uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16
@@ -6824,7 +7053,61 @@ impl Queue {
             self.vm
                 .check_attachments(att.ranges.get(..att.count).ok_or(EINVAL)?)?;
         }
+        let need = self.compute_pool_need(cmd)?;
+        if !cmd.has_resources && need != 0 {
+            g17p_pool_fits(need)?;
+        }
+        /* Classic: the scratch fits an SCS-capable pool (E2BIG, stock `check_compute_ray`,
+         * g16/command.rs:1386-1402, checked at its submission). */
+        if self.spec.is_classic()
+            && cmd.pkt_type == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16
+        {
+            crate::rt::classic::Seeds::compute(self.num_cores, cmd.compute_ray.gen1.pages())?;
+        }
+        /* A render's stage scratch must fit what its queue reserved: its render pool was sized
+         * for that (EINVAL beyond it, stock g17/queue/mod.rs:292-299). */
+        if cmd.render_ray.iter().any(|s| s.scratch.enabled()) {
+            let pages = cmd.render_ray.map(|s| s.scratch.pages());
+            if self.spec.is_classic() {
+                crate::rt::classic::Seeds::render(self.num_cores, pages, self.render_scs)?;
+            } else if self.g17p_render_blocks(pages)? > self.g17p_render_blocks(self.render_scs)? {
+                return Err(EINVAL);
+            }
+        }
         Ok(())
+    }
+
+    /// Blocks of the G17P render pool of this queue's renders with `pages` of stage scratch per
+    /// core (stock `render_scs_blocks`, g17/runtime/backend.rs:685-692).
+    fn g17p_render_blocks(&self, pages: [u16; 2]) -> Result<usize> {
+        let pairs = u8::try_from(self.spec.render_pairs()).map_err(|_| EINVAL)?;
+        crate::rt::g17p_render_blocks(self.num_cores, self.num_clusters, pages, pairs)
+    }
+
+    /// The blocks of the render pool this queue's G17P renders run on, beyond a render graph's
+    /// default pool: its reservation's (`render_scs`), else zero.
+    fn g17p_render_need(&self) -> Result<usize> {
+        if self.spec.is_classic() || self.spec.is_m5_family() || self.render_scs == [0; 2] {
+            return Ok(0);
+        }
+        self.g17p_render_blocks(self.render_scs)
+    }
+
+    /// The blocks of the compute pool `cmd` runs on beyond its graph's default pool: an M5
+    /// compute plan's, a G17P dispatch's with ray-traversal scratch (stock
+    /// `Backend::compute_capacity`, g17/runtime.rs:3676-3688), else zero.
+    fn compute_pool_need(&self, cmd: &DecodedCmd) -> Result<usize> {
+        if cmd.pkt_type != uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16 {
+            return Ok(0);
+        }
+        if cmd.has_resources {
+            return Ok(cmd.compute_plan.geometry.blocks);
+        }
+        let scratch = cmd.compute_ray.gen1;
+        if !scratch.enabled() || self.spec.is_classic() {
+            return Ok(0);
+        }
+        crate::rt::g17p_compute_blocks(self.num_cores, scratch.pages())
     }
 
     fn m5_render_need(&self, cmd: &DecodedCmd) -> Result<PoolGeometry> {
@@ -7759,6 +8042,9 @@ impl Queue {
         let mut plan = KeepPlan::new(core::array::from_fn(|l| {
             !classic && g.backlog.get(l).is_some_and(|b| !b.is_empty())
         }));
+        let mut kick_long = false;
+        let mut kick_scs = crate::rt::classic::Seeds::default();
+        let mut kick_render_scs = crate::rt::classic::Seeds::default();
         let res: Result = (|| loop {
             cmds.clear();
             let mut tmp_cons = g.cons_bytes;
@@ -7794,6 +8080,44 @@ impl Queue {
                 self.fw.poke_clpc();
             }
 
+            /* Every command of a submission with a long one, a command that traces rays or builds
+             * acceleration structures, gets the long execution allowance, so ordered helpers do
+             * not time out waiting for it (stock `select_submission`, g17/timeout.rs:43-48):
+             * the commands of the batch that holds it, and every later one of the KICK. */
+            kick_long |= cmds.iter().any(|c| {
+                /* Tables, not scratch alone (stock `long_job`, g17/command.rs:989-990,
+                 * 1077-1081; `Command::long`, g16/command.rs:226-237). */
+                let traces = c.compute_ray.tables.enabled()
+                    || c.render_ray.iter().any(|s| s.tables.enabled());
+                traces
+                    || (u32::from(c.pkt_type) == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE
+                        && c.compute.compute_flags
+                            & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_AS_BUILD
+                            != 0)
+            });
+            let long = kick_long;
+            /* Classic: every compute of a submission with scratch runs on the VM's SCS-capable
+             * units, whose pools hold the largest of them (stock `Cache::prepare`,
+             * g16/resources.rs:2561-2576): the computes of the batch that holds one, and every
+             * later one of the KICK. */
+            if self.spec.is_classic() {
+                for c in cmds.iter() {
+                    if u32::from(c.pkt_type) == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE {
+                        kick_scs = kick_scs.fold(crate::rt::classic::Seeds::compute(
+                            self.num_cores,
+                            c.compute_ray.gen1.pages(),
+                        )?);
+                    } else {
+                        kick_render_scs = kick_render_scs.fold(crate::rt::classic::Seeds::render(
+                            self.num_cores,
+                            c.render_ray.map(|s| s.scratch.pages()),
+                            self.render_scs,
+                        )?);
+                    }
+                }
+            }
+            let scs = kick_scs;
+            let render_scs = kick_render_scs;
             'cmds: for (ci, cmd) in cmds.iter().enumerate() {
                 /* The command before it was kept (`blocked`): a KICK keeps it in its lane and
                  * goes on; the backlog worker puts its kept kick back. */
@@ -7877,15 +8201,35 @@ impl Queue {
                             if g.classic_comp.is_none() {
                                 return Err(ENODEV);
                             }
-                            /* The VM's first compute: its pool is made on the backlog worker. */
-                            if prepare_on_worker(
-                                self.vm.classic_compute_ready(),
-                                ring_prod.is_some(),
-                            ) {
-                                blocked = Some((ci, tmp_cons, None, KeepReason::Build));
-                                continue 'cmds;
+                            if scs.needed != 0 {
+                                /* The VM's first command with scratch: its SCS-capable units are
+                                 * made on the backlog worker. They never grow: one made smaller
+                                 * refuses the command (stock `Cache::prepare`,
+                                 * g16/resources.rs:2626-2645). */
+                                let have = self.vm.classic_scs_seeds();
+                                if have != 0 && have < scs.needed {
+                                    return Err(E2BIG);
+                                }
+                                if prepare_on_worker(have != 0, ring_prod.is_some()) {
+                                    blocked = Some((ci, tmp_cons, None, KeepReason::Build));
+                                    continue 'cmds;
+                                }
+                                self.vm.ensure_classic_scs(ddev, &self.fw, scs.pool)?;
+                                if self.vm.classic_scs_seeds() < scs.needed {
+                                    return Err(E2BIG);
+                                }
+                            } else {
+                                /* The VM's first compute: its pool is made on the backlog
+                                 * worker. */
+                                if prepare_on_worker(
+                                    self.vm.classic_compute_ready(),
+                                    ring_prod.is_some(),
+                                ) {
+                                    blocked = Some((ci, tmp_cons, None, KeepReason::Build));
+                                    continue 'cmds;
+                                }
+                                self.vm.ensure_classic_compute_mapped(ddev, &self.fw)?;
                             }
-                            self.vm.ensure_classic_compute_mapped(ddev, &self.fw)?;
                         } else {
                             let probe_geo = ClassicGeometry::new(
                                 &cmd.render,
@@ -7922,6 +8266,29 @@ impl Queue {
                              * else it keeps the render, and the rest of the KICK, for the backlog
                              * worker, which leases and prepares the pair (`prebuild`). A slot whose
                              * last job has not finished keeps it too, behind that job's fence. */
+                            /* A KICK with stage scratch runs its renders on the VM's SCS-capable
+                             * render allocator, made on the backlog worker at its first such
+                             * render (stock `Cache::prepare`, g16/resources.rs:2689-2695). */
+                            if render_scs.needed != 0 {
+                                let have = self.vm.classic_scs_render_seeds();
+                                if have != 0 && have < render_scs.needed {
+                                    return Err(E2BIG);
+                                }
+                                if have == 0 {
+                                    if prepare_on_worker(false, ring_prod.is_some()) {
+                                        blocked = Some((ci, tmp_cons, None, KeepReason::Build));
+                                        continue 'cmds;
+                                    }
+                                    self.vm.ensure_classic_scs_render(
+                                        ddev,
+                                        &self.fw,
+                                        render_scs.pool,
+                                    )?;
+                                    if self.vm.classic_scs_render_seeds() < render_scs.needed {
+                                        return Err(E2BIG);
+                                    }
+                                }
+                            }
                             match self.vm.lock_classic_render(
                                 ddev,
                                 &self.fw,
@@ -7929,6 +8296,38 @@ impl Queue {
                                 ring_prod.is_some(),
                             )? {
                                 ClassicRenderLock::Locked(st, rgen) => {
+                                    let state = (*st).as_ref().ok_or(ENODEV)?;
+                                    let want = render_scs.needed != 0;
+                                    /* The allocator's manager names the pair's UMA slot,
+                                     * written on the backlog worker for each pair the VM
+                                     * leases. */
+                                    if want
+                                        && !self.vm.classic_scs_render_ready(
+                                            render_scs.needed,
+                                            state.pipe.pair_id,
+                                        )?
+                                    {
+                                        if ring_prod.is_some() {
+                                            blocked = Some((ci, tmp_cons, None, KeepReason::Build));
+                                            continue 'cmds;
+                                        }
+                                        self.vm.prepare_classic_scs_render(state.pipe.pair_id)?;
+                                    }
+                                    /* A render of the other kind than the pair's last waits for
+                                     * the pair to drain: a base and an SCS render never share
+                                     * an active UMA descriptor slot (stock `reusable_mode`,
+                                     * g16/pools.rs:1098-1108). */
+                                    if state.pipe.scs_mode != want
+                                        && state.stamp_slot.in_flight() > 0
+                                    {
+                                        blocked = Some((
+                                            ci,
+                                            tmp_cons,
+                                            state.stamp_slot.latest_pending(),
+                                            KeepReason::ClassicSlot,
+                                        ));
+                                        continue 'cmds;
+                                    }
                                     classic_render = Some((st, rgen))
                                 }
                                 /* Kept behind the slot's last job, if any, as stock's G16
@@ -8168,14 +8567,24 @@ impl Queue {
                      * g17/runtime/render/pools.rs). A KICK keeps the command, and the rest of the
                      * KICK, for the backlog worker; the worker requeues it behind the newest
                      * kick to retire (`pool_wait`) with the queue's lock released, then grows. */
-                    let pool_retire = if is_compute && cmd.has_resources {
+                    let pool_retire = if is_compute {
+                        let need = self.compute_pool_need(cmd)?;
                         let held = g.comp_graph(comp_ch).map_or(0, |sc| sc.pool_blocks());
-                        (held < cmd.compute_plan.geometry.blocks)
-                            .then(|| comp_slot.latest_pending())
+                        (held < need).then(|| comp_slot.latest_pending())
                     } else if !is_compute && self.spec.is_m5_family() {
                         let need = self.m5_render_need(cmd)?;
                         let sr = g.render_graph(rend_pair)?;
                         (!sr.plan_pool_holds(&need)).then(|| {
+                            sr.plan_pool_used
+                                .then(|| rend_slot.latest_pending())
+                                .flatten()
+                        })
+                    } else if !is_compute && self.g17p_render_need()? != 0 {
+                        /* G17P: a queue that reserved render scratch runs its renders on a pool
+                         * built for it (stock `Context::render_pool`, g17/context.rs:1016-1069). */
+                        let need = self.g17p_render_need()?;
+                        let sr = g.render_graph(rend_pair)?;
+                        (sr.g17p_pool_blocks() < need).then(|| {
                             sr.plan_pool_used
                                 .then(|| rend_slot.latest_pending())
                                 .flatten()
@@ -8324,12 +8733,12 @@ impl Queue {
                                     &self.stamp_slot,
                                 )?);
                             }
+                            let need = self.compute_pool_need(cmd)?;
                             let sc: &mut SksmComputeGraph = g.comp_graph(comp_ch)?;
-                            if cmd.has_resources
-                                && sc.pool_blocks() < cmd.compute_plan.geometry.blocks
-                            {
-                                /* Size the M5 pool for this packet's plan before its fence exists,
-                                 * once firmware drained the graph (`POOL_DRAIN_LIMIT_NS`). */
+                            if sc.pool_blocks() < need {
+                                /* Size the pool for this packet's plan (M5) or ray-traversal
+                                 * scratch (G17P) before its fence exists, once firmware drained
+                                 * the graph (`POOL_DRAIN_LIMIT_NS`). */
                                 let (drained, since) = self.await_fw(
                                     || Ok(sc.is_drained().then_some(())),
                                     sc.grow_since,
@@ -8342,7 +8751,24 @@ impl Queue {
                                     blocked = Some((ci, tmp_cons, next_pass, KeepReason::Pool));
                                     continue 'cmds;
                                 }
-                                sc.grow_m5_pool(ddev, &self.vm, &cmd.compute_plan.geometry)?;
+                                if self.spec.is_m5_family() {
+                                    sc.grow_m5_pool(ddev, &self.vm, &cmd.compute_plan.geometry)?;
+                                } else {
+                                    /* No room in the pool window: wait for a pool to go. */
+                                    let va_since = sc.pool_va_since;
+                                    let (grown, since) = self.await_fw(
+                                        || pool_va_room(sc.grow_g17p_pool(ddev, &self.vm, need)),
+                                        va_since,
+                                        ring_prod.is_some(),
+                                        POOL_VA_LIMIT_NS,
+                                        || EBUSY,
+                                    );
+                                    sc.pool_va_since = since;
+                                    if let Awaited::Pending(next_pass) = grown? {
+                                        blocked = Some((ci, tmp_cons, next_pass, KeepReason::Pool));
+                                        continue 'cmds;
+                                    }
+                                }
                             }
                             if sc.last_reset_gen != prep_rgen {
                                 sc.last_reset_gen = prep_rgen;
@@ -8448,6 +8874,42 @@ impl Queue {
                                     }
                                 }
                                 sr.ensure_m5_render_pool(ddev, &self.vm, &need)?;
+                            } else {
+                                let need = self.g17p_render_need()?;
+                                if need > sr.g17p_pool_blocks() {
+                                    if sr.plan_pool_used {
+                                        let (drained, since) = self.await_fw(
+                                            || Ok(sr.is_drained().then_some(())),
+                                            sr.grow_since,
+                                            ring_prod.is_some(),
+                                            POOL_DRAIN_LIMIT_NS,
+                                            || ETIMEDOUT,
+                                        );
+                                        sr.grow_since = since;
+                                        if let Awaited::Pending(next_pass) = drained? {
+                                            blocked =
+                                                Some((ci, tmp_cons, next_pass, KeepReason::Pool));
+                                            continue 'cmds;
+                                        }
+                                    }
+                                    let va_since = sr.pool_va_since;
+                                    let (made, since) = self.await_fw(
+                                        || {
+                                            pool_va_room(
+                                                sr.ensure_g17p_render_pool(ddev, &self.vm, need),
+                                            )
+                                        },
+                                        va_since,
+                                        ring_prod.is_some(),
+                                        POOL_VA_LIMIT_NS,
+                                        || EBUSY,
+                                    );
+                                    sr.pool_va_since = since;
+                                    if let Awaited::Pending(next_pass) = made? {
+                                        blocked = Some((ci, tmp_cons, next_pass, KeepReason::Pool));
+                                        continue 'cmds;
+                                    }
+                                }
                             }
                             match self.install_m5_render(
                                 sr,
@@ -8594,6 +9056,19 @@ impl Queue {
                     };
                     stamp_prep.barriers = ring::barrier_bits(cmd);
 
+                    /* Classic: a compute that runs ray-tracing work, on the VM's SCS-capable units
+                     * or with tables or an AS build (stock `rt_compute`, g16/engine.rs:2946-2948;
+                     * `ComputeCommand::is_rt`, g16/command.rs:213-216). */
+                    let classic_rt = is_compute
+                        && (scs.needed != 0
+                            || cmd.compute_ray.traces()
+                            || cmd.compute.compute_flags
+                                & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_AS_BUILD
+                                != 0);
+                    /* An SCS manager page firmware's table no longer names, dropped after the
+                     * kick gate (`Firmware::classic_scs_bind`). */
+                    let mut _scs_freed: Option<Arc<crate::vm::ClassicScsFw>> = None;
+
                     /* Classic cross-VM claim, taken before enter_kick_gate and alive until
                      * classic_note_{compute,render}() runs. Another VM's work keeping it out
                      * keeps the rest of the kick (`Deferred`): nothing waits for it here. */
@@ -8606,7 +9081,8 @@ impl Queue {
                         let claim = if is_compute {
                             /* The queue's pipe, by its fences' context (`self.failed`'s). */
                             let pipe = shim::fence_context_seqno(self.failed.raw()).0;
-                            self.fw.classic_begin_compute(self.vm.id, pipe, turn)?
+                            self.fw
+                                .classic_begin_compute(self.vm.id, pipe, turn, classic_rt)?
                         } else {
                             let mesh = cmd.render.render_flags
                                 & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_MESH_OUTPUT
@@ -8614,12 +9090,20 @@ impl Queue {
                             /* A render priming its pair's parameter buffer runs alone: into
                              * an idle engine, with nothing published behind it until it
                              * retires, as stock's G16 engine runs it. */
+                            let want_scs = render_scs.needed != 0;
                             let initbm = classic_render.as_ref().is_some_and(|(st, rgen)| {
-                                st.as_ref()
-                                    .and_then(|st| st.pipe.pool.as_deref())
-                                    .is_some_and(|rp| {
-                                        Vm::classic_render_initbm(rp, self.vm.id, *rgen)
+                                st.as_ref().is_some_and(|st| {
+                                    st.pipe.pool.as_deref().is_some_and(|rp| {
+                                        Vm::classic_render_initbm(
+                                            rp,
+                                            self.vm.id,
+                                            *rgen,
+                                            st.pipe.scs_mode != want_scs,
+                                            want_scs
+                                                .then(|| self.vm.classic_scs_render_submitted()),
+                                        )
                                     })
+                                })
                             });
                             self.fw
                                 .classic_begin_render(self.vm.id, mesh, initbm, turn)?
@@ -8635,15 +9119,18 @@ impl Queue {
                         None
                     };
 
-                    /* A18 Pro: a render with mesh shading runs for one VM at a time, and another
-                     * VM's compute waits for it; other renders never wait. Asked last, once the
-                     * command can run. A command kept out waits for the job's fence on the
-                     * backlog worker, as stock admits at publication: the KICK keeps it, and the
-                     * rest of the KICK, with its place in line (`mesh_ticket`). */
-                    let exclusive = !is_compute
-                        && cmd.render.render_flags
-                            & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_MESH_OUTPUT
-                            != 0;
+                    /* A18 Pro: a command that traces rays, or a render with mesh shading, runs
+                     * for one VM at a time, and another VM's compute waits for it; other renders
+                     * never wait (stock `Backend::exclusive`, g17/runtime/traversal.rs:88-118).
+                     * Asked last, once the command can run. A command kept out waits for the
+                     * job's fence on the backlog worker, as stock admits at publication: the
+                     * KICK keeps it, and the rest of the KICK, with its place in line
+                     * (`mesh_ticket`). */
+                    let exclusive = cmd.traces_rays()
+                        || (!is_compute
+                            && cmd.render.render_flags
+                                & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_MESH_OUTPUT
+                                != 0);
                     if (exclusive || is_compute)
                         && self.spec.sched_tier
                             == uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200
@@ -8715,8 +9202,15 @@ impl Queue {
                                     .push_full(&mut stamp_prep, ts_writes, fw_times)?;
                             let rollback = StampRollback::new(&self.stamp_slot, stamp_val);
                             /* Bumps the UMA "submitted" counter firmware reads: only once the
-                             * fence exists, so a failed push never leaves it one ahead. */
-                            let pool = self.vm.commit_classic_compute_pool(&self.fw)?;
+                             * fence exists, so a failed push never leaves it one ahead. A KICK
+                             * with scratch runs on the VM's SCS-capable units. */
+                            let (pool, scs_unit) = if scs.needed != 0 {
+                                let (refs, _seeds, k, page) = self.vm.commit_classic_scs()?;
+                                (refs, Some((k, page)))
+                            } else {
+                                (self.vm.commit_classic_compute_pool(&self.fw)?, None)
+                            };
+                            self.stamp_slot.set_ray(stamp_val, long, false);
                             let pipe: &mut ClassicCompPipe =
                                 &mut **g.classic_comp.as_mut().ok_or(ENODEV)?;
                             let cl_room = room.as_mut().ok_or(ENODEV)?;
@@ -8775,6 +9269,7 @@ impl Queue {
                                 compute_index: comp_idx,
                                 binding_generation: self.vm.binding_generation(),
                                 is_g15s: is_g15_abi,
+                                ray: cmd.compute_ray,
                             };
 
                             // SAFETY: `cw_off + 0x3040 <= CL_WORK_TOTAL_BYTES`.
@@ -8863,7 +9358,11 @@ impl Queue {
                                 "compute doorbell refused",
                             );
                             pipe.registered = true;
-                            self.fw.classic_note_compute(self.vm.id, fence.clone());
+                            self.fw
+                                .classic_note_compute(self.vm.id, fence.clone(), classic_rt);
+                            if let Some((k, page)) = scs_unit.as_ref() {
+                                _scs_freed = self.fw.classic_scs_bind(*k, page, &fence);
+                            }
                             g.last_was_compute = true;
                             fence
                         } else {
@@ -8969,6 +9468,11 @@ impl Queue {
                             sc.needs_reconfig = false;
                             let (prev_ts, kick_ts) = self.fw.qid_next_ts(comp_qid);
                             comp_slot.set_kick(stamp_val, kick_ts);
+                            comp_slot.set_ray(
+                                stamp_val,
+                                long,
+                                !is_m5 && cmd.compute_ray.gen1.enabled(),
+                            );
                             let parent_ts = sc.kick_parent.take(prev_ts);
                             /* A kick without a parent, or whose parent has retired, pipelines on
                              * it (stock `parent_dependency`, `g17/fw/m5/compute.rs:54-60`). */
@@ -9057,6 +9561,7 @@ impl Queue {
                                     resources::DEFAULT_RESOURCE_POLICY
                                 },
                                 g17d: is_m5 && crate::chip::m5_board().g17d_forms,
+                                ray: cmd.compute_ray,
                             };
 
                             // SAFETY: `desc_off + 0x1000 <= descriptors.size`.
@@ -9110,6 +9615,7 @@ impl Queue {
                                     is_m5,
                                     is_m5 && crate::chip::m5_board().g17d_forms,
                                     matrix_ops,
+                                    cmd.compute_ray.scratch(),
                                 );
                             }
 
@@ -9350,12 +9856,29 @@ impl Queue {
                             st.stamp_slot
                                 .push_full(&mut stamp_prep, ts_writes, fw_times)?;
                         let rollback = StampRollback::new(&st.stamp_slot, stamp_val);
+                        /* On the VM's SCS-capable allocator with stage scratch in the KICK; a new
+                         * InitBM epoch when the pair's last render was of the other kind (it
+                         * drained, above). */
+                        let want_scs = render_scs.needed != 0;
+                        let mode_changed = st.pipe.scs_mode != want_scs;
+                        let mut scs_guard = self.vm.lock_classic_scs_render();
+                        let scs_alloc = if want_scs {
+                            Some(&mut **(*scs_guard).as_mut().ok_or(ENODEV)?)
+                        } else {
+                            None
+                        };
+                        let scs_page = scs_alloc.as_deref().map(Vm::classic_scs_render_page);
                         let (acq, reset_changed) = Vm::classic_render_acquire(
                             st.pipe.pool.as_deref().ok_or(ENODEV)?,
                             self.vm.id,
                             rslot,
                             prepared_rgen,
+                            mode_changed,
+                            scs_alloc,
                         );
+                        drop(scs_guard);
+                        st.pipe.scs_mode = want_scs;
+                        st.stamp_slot.set_ray(stamp_val, long, false);
                         rollback.commit();
                         st.last_render_had_initbm = acq.init_buffer;
                         if acq.init_buffer {
@@ -9476,6 +9999,7 @@ impl Queue {
                                 &geo,
                                 self.vm.asid(),
                                 target_stamp,
+                                &cmd.render_ray[0],
                             );
                             cmd::encode_classic_fs_v26(
                                 fs_w,
@@ -9487,6 +10011,7 @@ impl Queue {
                                 &geo,
                                 self.vm.asid(),
                                 target_stamp,
+                                &cmd.render_ray[1],
                             );
                             cmd::encode_classic_fs_attachments(
                                 fs_s,
@@ -9724,6 +10249,9 @@ impl Queue {
                         pipe.slot_ta_head[rslot] = ta_head;
                         pipe.slot_fs_head[rslot] = fs_head;
                         pipe.registered = true;
+                        if let Some(page) = scs_page.as_ref() {
+                            _scs_freed = pipe.scs_bound.bind(page, &fence);
+                        }
                         /* A stop the sweep of which missed this push (see below). */
                         if !self.fw.is_healthy() {
                             st.stamp_slot.abort_all(EIO);
@@ -9867,6 +10395,7 @@ impl Queue {
                         let (prev_ts, kick_ts) = self.fw.qid_next_ts(sr.ta_qid);
                         let _ = self.fw.qid_next_ts(sr.fs_qid);
                         rend_slot.set_kick(stamp_val, kick_ts);
+                        rend_slot.set_ray(stamp_val, long, false);
                         /* The parent's predecessor, once the pair has a previous pass (stock
                          * g17/kick.rs:927-932 `ancestor`); only the G17D forms name it. */
                         let ancestor =
@@ -10102,6 +10631,7 @@ impl Queue {
                                 resources::MESH_CLASS_NONE
                             },
                             mesh_storage,
+                            ray: cmd.render_ray,
                         };
 
                         let (ta_rce, fs_rce) = if let Some(tpl) = sr.template.as_deref_mut() {
@@ -10295,6 +10825,7 @@ impl Queue {
                                     fs_rce,
                                     false,
                                     None,
+                                    cmd.render_ray[1].scratch.enabled(),
                                 );
                             }
                             shim::dsb_sy();
@@ -10324,6 +10855,7 @@ impl Queue {
                                     ta_rce,
                                     false,
                                     None,
+                                    cmd.render_ray[0].scratch.enabled(),
                                 );
                             }
                             shim::dsb_sy();
@@ -10439,6 +10971,7 @@ impl Queue {
                                     ta_rce,
                                     g17d,
                                     None,
+                                    false,
                                 );
                                 let fs_ke = core::slice::from_raw_parts_mut(
                                     sr.fs_kick_ring.cpu.add(ke_off),
@@ -10460,6 +10993,7 @@ impl Queue {
                                     fs_rce,
                                     g17d,
                                     ancestor,
+                                    false,
                                 );
                                 publish_sksm_work_node_wc(
                                     sr.ctx.cpu(),
@@ -11810,7 +12344,7 @@ impl Queue {
         let classic = self.spec.is_classic();
         if classic {
             let compute = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
-            let (computes, renders) = {
+            let (computes, renders, scs, render_scs) = {
                 let g = self.inner.lock();
                 let rest = || {
                     g.backlog
@@ -11818,13 +12352,44 @@ impl Queue {
                         .filter_map(Fifo::first)
                         .flat_map(|d| d.cmds.iter().skip(d.next))
                 };
+                /* The SCS-capable pool its computes with scratch run on (`kick_core`'s
+                 * `kick_scs`); an error is the publication's to report. */
+                let scs = rest().filter(|c| c.pkt_type == compute).fold(
+                    crate::rt::classic::Seeds::default(),
+                    |a, c| {
+                        crate::rt::classic::Seeds::compute(
+                            self.num_cores,
+                            c.compute_ray.gen1.pages(),
+                        )
+                        .map_or(a, |b| a.fold(b))
+                    },
+                );
+                /* And the SCS-capable allocator its renders with stage scratch run on. */
+                let render_scs = rest().filter(|c| c.pkt_type != compute).fold(
+                    crate::rt::classic::Seeds::default(),
+                    |a, c| {
+                        crate::rt::classic::Seeds::render(
+                            self.num_cores,
+                            c.render_ray.map(|s| s.scratch.pages()),
+                            self.render_scs,
+                        )
+                        .map_or(a, |b| a.fold(b))
+                    },
+                );
                 (
                     rest().any(|c| c.pkt_type == compute),
                     rest().any(|c| c.pkt_type != compute),
+                    scs,
+                    render_scs,
                 )
             };
-            /* The VM's compute pool a kept compute needs, made here, outside the queue's lock. */
-            if computes && !self.vm.classic_compute_ready() {
+            /* The VM's compute pool, or SCS-capable units, a kept compute needs, made here,
+             * outside the queue's lock. */
+            if scs.needed != 0 {
+                if self.vm.classic_scs_seeds() == 0 {
+                    let _ = self.vm.ensure_classic_scs(ddev, &self.fw, scs.pool);
+                }
+            } else if computes && !self.vm.classic_compute_ready() {
                 let _ = self.vm.ensure_classic_compute_mapped(ddev, &self.fw);
             }
             if renders {
@@ -11832,6 +12397,11 @@ impl Queue {
                 let _ = self
                     .vm
                     .ensure_classic_render_ready(ddev, &self.fw, &self.usage, false);
+                if render_scs.needed != 0 && self.vm.classic_scs_render_seeds() == 0 {
+                    let _ = self
+                        .vm
+                        .ensure_classic_scs_render(ddev, &self.fw, render_scs.pool);
+                }
             }
             return;
         }
@@ -12138,6 +12708,7 @@ impl Queue {
             ack_unposted,
             sc.ctx.killed(),
             failed,
+            !sc.is_m5 && slot.traversal_running(),
         );
         if route == GraphRelease::Release {
             if sc.submitted > 0 {
@@ -12263,6 +12834,7 @@ impl Queue {
             ack_unposted,
             sr.ctx.killed(),
             failed,
+            false,
         );
         if route == GraphRelease::Release {
             if sr.submitted > 0 {

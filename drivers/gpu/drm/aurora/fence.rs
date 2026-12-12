@@ -450,6 +450,12 @@ struct StampEntry {
     /// Classic: a render that runs InitBM, counted in flight until it leaves the ring
     /// (`note_initbm`).
     initbm: bool,
+    /// The command traces rays or builds acceleration structures: the watchdog gives it the
+    /// execution renewals (`set_ray`, stock `Validated::long_job`).
+    long: bool,
+    /// G17P compute: the command runs with ray-traversal scratch (`set_ray`), and so is never
+    /// killed while it runs (stock `active_traversal`, g17/queue/compute/exit.rs:100-115).
+    traversal: bool,
 }
 
 /// What the SKSM watchdog has granted a command (`fw::HeadWatch`): when it first reached the head
@@ -460,6 +466,8 @@ pub(crate) struct WatchAccount {
     pub(crate) shared: u8,
     pub(crate) deferrals: u8,
     pub(crate) excused: u32,
+    /// The execution renewals a long job had (stock `execution_renewals`).
+    pub(crate) execution: u8,
 }
 
 impl StampEntry {
@@ -484,6 +492,8 @@ impl StampEntry {
             firmware_consumer: false,
             producer: None,
             initbm: false,
+            long: false,
+            traversal: false,
         }
     }
 }
@@ -762,6 +772,12 @@ struct StampSlotInner {
     /// Classic: the device's count of InitBM renders in flight (`note_initbm`), once this slot
     /// had one.
     initbm_live: Option<Arc<AtomicU32>>,
+    /// The newest command with ray-traversal scratch the watchdog failed while firmware still
+    /// ran it (`time_out_all`), 0 for none: it still runs until firmware retires it, or a GPU
+    /// restart discards it (`end_held_traversal`), as stock keeps such a command among its
+    /// queue's active ones after its watchdog failed it (`active_traversal`,
+    /// g17/queue/compute/exit.rs:100-115).
+    held_traversal: u64,
 }
 
 /// A failed command's QoS owners (`StampSlotInner::held_qos`): the stamp it retires at, and
@@ -1008,6 +1024,7 @@ impl StampSlot {
                 held_qos: [HeldQos::NONE; STAMP_RING_SIZE],
                 held_qos_len: 0,
                 initbm_live: None,
+                held_traversal: 0,
             }),
             settled_unfinished: AtomicU64::new(0),
             retired_mirror: AtomicU64::new(base_stamp),
@@ -1217,6 +1234,8 @@ impl StampSlot {
                 firmware_consumer: false,
                 producer: None,
                 initbm: false,
+                long: false,
+                traversal: false,
             },
         );
         g.head = g.head.wrapping_add(1);
@@ -1306,6 +1325,51 @@ impl StampSlot {
         if g.ring[idx].stamp_value == stamp {
             g.ring[idx].kick = kick;
         }
+    }
+
+    /// Mark the newest command, `stamp`, before its kick is published: it is a `long` job (it
+    /// traces rays or builds acceleration structures, or comes in the same submission as one,
+    /// stock `select_submission`, g17/timeout.rs:43-48), and it runs with ray-traversal scratch
+    /// (`traversal`).
+    pub(crate) fn set_ray(&self, stamp: u64, long: bool, traversal: bool) {
+        let mut g = self.inner.lock();
+        if g.head == g.tail {
+            return;
+        }
+        let idx = g.head.wrapping_sub(1) & STAMP_RING_MASK;
+        if g.ring[idx].stamp_value == stamp {
+            g.ring[idx].long = long;
+            g.ring[idx].traversal = traversal;
+        }
+    }
+
+    /// Whether the oldest pending command is a long job (`set_ray`).
+    pub(crate) fn head_long(&self) -> bool {
+        let g = self.inner.lock();
+        g.head != g.tail && g.ring[g.tail & STAMP_RING_MASK].long
+    }
+
+    /// Whether a pending command runs with ray-traversal scratch and firmware has not reported
+    /// it failed (stock `active_traversal`, g17/queue/compute/exit.rs:100-115: a traversal the
+    /// firmware reported failed no longer runs).
+    ///
+    /// One the watchdog failed still runs while firmware holds it (`held_traversal`): its fence
+    /// has ended, so it holds no other client out of the GPU (`admission`), but it is never
+    /// killed. Killing one on the A18 Pro crashed the firmware 7 ms later (the J700 hang row).
+    pub(crate) fn traversal_running(&self) -> bool {
+        let g = self.inner.lock();
+        if g.held_traversal != 0 {
+            return true;
+        }
+        let mut i = g.tail;
+        while i != g.head {
+            let e = &g.ring[i & STAMP_RING_MASK];
+            if e.traversal && e.failed.is_none() {
+                return true;
+            }
+            i = i.wrapping_add(1);
+        }
+        false
     }
 
     /// The newest command, `stamp`, was published in `qos` on `owners` (at most two): they
@@ -2209,12 +2273,15 @@ impl StampSlot {
                 retired += 1;
             }
             /* Commands the watchdog failed that firmware has now retired give up their QoS
-             * owners (`time_out_all`). */
+             * owners (`time_out_all`), and a traversal among them runs no more. */
             if g.held_qos_len != 0 {
                 let upto = g.retired_stamp;
                 g.complete_held_qos(Some(upto));
             }
             retired_hw = g.retired_stamp;
+            if g.held_traversal != 0 && g.held_traversal <= g.retired_stamp {
+                g.held_traversal = 0;
+            }
             self.retired_mirror
                 .store(g.retired_stamp, Ordering::Release);
             if retired != 0 && g.watch && !g.worker.is_null() {
@@ -2269,6 +2336,12 @@ impl StampSlot {
         self.abort(err, true);
     }
 
+    /// A GPU restart discarded every command firmware held: a traversal the watchdog failed runs
+    /// no more (`held_traversal`), as stock's recovery ends one (g17/recovery.rs:391-425).
+    pub(crate) fn end_held_traversal(&self) {
+        self.inner.lock().held_traversal = 0;
+    }
+
     fn abort(&self, err: Error, hold_qos: bool) {
         let mut count = 0usize;
         let mut to_signal: [Option<Fence>; STAMP_RING_SIZE] = [const { None }; STAMP_RING_SIZE];
@@ -2284,6 +2357,11 @@ impl StampSlot {
                     } else {
                         g.ring[idx].timestamps = Some(ts_list);
                     }
+                }
+                /* A traversal the watchdog fails still runs until firmware retires it; one
+                 * firmware reported failed no longer runs. */
+                if hold_qos && g.ring[idx].traversal && g.ring[idx].failed.is_none() {
+                    g.held_traversal = g.held_traversal.max(g.ring[idx].stamp_value);
                 }
                 /* A command firmware reported failed keeps its own error. */
                 let e = g.ring[idx].failed.take().unwrap_or(err);

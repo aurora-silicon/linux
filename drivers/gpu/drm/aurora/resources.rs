@@ -14,8 +14,9 @@
 //! `Sizes::geometry`), `fw/m5/pool.rs` (`PoolGeometry::g17s`) and `render_resources.rs`
 //! (`M5Policy::{new, plan_compute, plan}`, `Programs::{parse, validate, demands}`), including
 //! every constant, with the mesh and object stages of `Programs::parse_v2` and
-//! `RenderDemand::include_mesh`. Only the paths without SCS scratch are left out: the UAPI has
-//! no ray-query SCS layout, so `*_scs_requirements` would never add to a request.
+//! `RenderDemand::include_mesh`, and a dispatch's ray-query scratch
+//! (`RenderBudget::compute_scs_requirements`, `M5Policy::plan_compute_scs`). Render-stage
+//! scratch stays out: Mesa never asks for it, and drm/aurora refuses it.
 
 use kernel::prelude::*;
 use kernel::uapi;
@@ -607,16 +608,19 @@ impl RenderDemand {
             minimum_bytes: u64::from(self.minimum_pages) << 12,
             ideal_bytes: u64::from(self.ideal_pages) << 12,
             render_target_pages: count(render_target)?,
+            has_spill: false,
         })
     }
 }
 
-/// Stock `Requirements` of a compute request without SCS spill or self reservation.
+/// Stock `Requirements` of a request without self reservation: with SCS scratch, its spill
+/// state (`has_spill`).
 #[derive(Clone, Copy)]
 struct Requirements {
     minimum_bytes: u64,
     ideal_bytes: u64,
     render_target_pages: u32,
+    has_spill: bool,
 }
 
 /// Shared-pool private-memory budget (stock `RenderBudget`): counts describe hardware and
@@ -655,6 +659,30 @@ impl Budget {
         })
     }
 
+    /// Compute SCS storage is private to each enabled USC: the dispatch's pages, their 1 MiB
+    /// inventory and its auxiliary allocation, at least the eight-page tail, per enabled core;
+    /// it brings spill state (stock `RenderBudget::compute_scs_requirements`,
+    /// g17/fw/m5/pool_budget.rs:75-94).
+    fn compute_scs_requirements(
+        &self,
+        mut request: Requirements,
+        pages: u16,
+        auxiliary_pages: u32,
+    ) -> Result<Requirements> {
+        if pages != 0 {
+            let small = u64::from(pages);
+            let per_core = add(
+                add(small, small.div_ceil(256))?,
+                u64::from(auxiliary_pages.max(8)),
+            )?;
+            let bytes = mul(mul(per_core, u64::from(self.active_cores))?, 4096)?;
+            request.minimum_bytes = add(request.minimum_bytes, bytes)?;
+            request.ideal_bytes = add(request.ideal_bytes, bytes)?;
+            request.has_spill = true;
+        }
+        Ok(request)
+    }
+
     /// Stock `RenderBudget::sizes` with `History::default()`: nothing is retained between
     /// plans, so live demand alone sizes the pool.
     fn sizes(&self, request: Requirements) -> Result<(u64, u64)> {
@@ -662,8 +690,16 @@ impl Budget {
         if request.minimum_bytes < reserved || request.ideal_bytes < reserved {
             return Err(EINVAL);
         }
-        // Every enabled USC has execution-state storage (no spill state without SCS).
-        let execution = mul(u64::from(self.active_cores), 64 << 12)?;
+        // Every enabled USC has execution-state storage. Programs with spill state add twelve
+        // pages (stock g17/fw/m5/pool_budget.rs:120-125).
+        let execution = mul(
+            u64::from(self.active_cores),
+            if request.has_spill {
+                76 << 12
+            } else {
+                64 << 12
+            },
+        )?;
         let constant = mul(
             u64::from(self.constant_pages),
             u64::from(self.active_kicks - 1) << 12,
@@ -868,15 +904,25 @@ impl M5Policy {
         self.demand
     }
 
-    /// Plan `demand` for a queue of firmware priority class `priority`. The UMA pool class
-    /// of realtime (class 0) keeps three kicks resident, every other class two.
-    pub(crate) fn plan(&self, demand: &RenderDemand, priority: u8) -> Result<ComputePlan> {
+    /// Plan `demand` for a queue of firmware priority class `priority`, with `pages` of ray-query
+    /// scratch per core and an auxiliary allocation of `auxiliary_pages` (none: zero). The UMA
+    /// pool class of realtime (class 0) keeps three kicks resident, every other class two (stock
+    /// `M5Policy::plan_compute`, `plan_compute_scs`, g17/render_resources.rs:366-401).
+    pub(crate) fn plan(
+        &self,
+        demand: &RenderDemand,
+        priority: u8,
+        pages: u16,
+        auxiliary_pages: u32,
+    ) -> Result<ComputePlan> {
         let (budget, active_kicks) = match priority {
             0 => (&self.budgets[0], 3),
             1..=3 => (&self.budgets[1], 2),
             _ => return Err(EINVAL),
         };
-        let (minimum_bytes, ideal_bytes) = budget.sizes(demand.requirements()?)?;
+        let request =
+            budget.compute_scs_requirements(demand.requirements()?, pages, auxiliary_pages)?;
+        let (minimum_bytes, ideal_bytes) = budget.sizes(request)?;
         let block = self.board.block_bytes() as u64;
         if ideal_bytes % block != 0 {
             return Err(EINVAL);

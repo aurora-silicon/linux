@@ -80,7 +80,20 @@ pub(crate) struct ComputeEncodeParams {
     /// The VM's binding generation (`Vm::binding_generation`).
     pub(crate) binding_generation: u8,
     pub(crate) is_g15s: bool,
+    /// The dispatch's ray state (stock `ComputeRt`, g16/encode/compute.rs:94-128, built by
+    /// `compute_rt`, g16/engine.rs:4551-4566): its table and scratch words, and with scratch the
+    /// SCS brackets and `START_SCS`. Zeroed is none: the words Classic has always written.
+    pub(crate) ray: crate::rt::ComputeRay,
 }
+
+/// The first and last register records of a Classic compute item with scratch, as macOS 27.2 on
+/// the J773g writes them (stock `RAY_QUERY_FIRST`, `RAY_QUERY_LAST`, g16/encode/compute.rs:83-88).
+const CLASSIC_RAY_QUERY_FIRST: (u32, u64) = (0x017e1, 1);
+const CLASSIC_RAY_QUERY_LAST: (u32, u64) = (0x017d9, 1);
+/// StartCompute's `START_SCS`: set when the item's register list enables scratch, so firmware
+/// keeps the SCS state through its idle teardown while the item runs (stock
+/// g16/fw/work/compute.rs:40-44).
+const CLASSIC_START_COMPUTE_SCS: usize = 0x40;
 
 /// Initialize a Classic 27.2 (26B123) scheduling context (0x38 bytes).
 pub(crate) fn encode_classic_sched_ctx(dst: &mut [u8]) {
@@ -266,25 +279,38 @@ pub(crate) struct SksmComputeArgs {
     pub(crate) resource_policy: u64,
     /// M5: the board takes the G17D host encodings (`M5Board::g17d_forms`).
     pub(crate) g17d: bool,
+    /// The dispatch's ray-query scratch and intersection tables (`DRM_AURORA_SUB_RAY_QUERY`).
+    pub(crate) ray: crate::rt::ComputeRay,
 }
 
 /// Encode wire-exact G17P HAL200 (26A428) ComputeDescriptor (0x1000-byte prefix).
+///
+/// A dispatch with ray-traversal scratch writes the SCS enable `0x017d9 = 1` first and every
+/// checkpoint moves by one (stock `ComputeDescriptor::write_zeroed`, g17/fw/compute.rs:647-668);
+/// its tables and scratch take the six table words and `0x101d1`, `0x0d479`, `0x1a0e9`,
+/// `0x1a141`, `0x107a1` (g17/fw/compute.rs:413-470), the disabled words otherwise.
 pub(crate) fn encode_sksm_compute_g17p(d: &mut [u8], a: &SksmComputeArgs) {
     d[..0x1000].fill(0);
     let key = (u64::from(a.context_id) << 8) | u64::from(a.work_state_word & 0x3f);
     let pre = a.preempt_gva;
     let op = a.operand_gva;
+    let scratch = a.ray.gen1;
+    let ift = a.ray.tables.gen1_words();
+    let scs = u16::from(scratch.enabled());
 
     put_u32(d, 0x000, 3);
     put_u32(d, 0x00c, a.context_id);
     put_u64(d, 0x010, a.work_state_va);
-    put_u16(d, 0x018, 39);
-    put_u16(d, 0x01a, 40);
-    put_u16(d, 0x01c, 40);
-    put_u16(d, 0x01e, 41);
+    put_u16(d, 0x018, 39 + scs);
+    put_u16(d, 0x01a, 40 + scs);
+    put_u16(d, 0x01c, 40 + scs);
+    put_u16(d, 0x01e, 41 + scs);
 
     let n_main = {
         let mut rw = RegWriter::new(d, 0x040);
+        if scratch.enabled() {
+            rw.push(0x017d9, 1);
+        }
         rw.push(0x1a510, pre);
         rw.push(0x1a420, a.cdm_base_va);
         rw.push(0x1a4d0, pre + 0x1480);
@@ -298,17 +324,18 @@ pub(crate) fn encode_sksm_compute_g17p(d: &mut [u8], a: &SksmComputeArgs) {
         rw.push(0x1a440, 0x1_5402_4201);
         rw.push(0x1a458, 0x10c0_8860);
         rw.push(0x101d9, 0x1c);
-        rw.push(0x1a089, 0);
-        rw.push(0x1a091, 0);
-        rw.push(0x1a059, 0);
-        rw.push(0x1a061, 0);
-        rw.push(0x1a0b9, 0);
-        rw.push(0x1a0c1, 0);
-        rw.push(0x101d1, 0);
-        rw.push(0x0d479, 0);
-        rw.push(0x1a0e9, 8);
+        rw.push(0x1a089, ift[0]);
+        rw.push(0x1a091, ift[1]);
+        rw.push(0x1a059, ift[2]);
+        rw.push(0x1a061, ift[3]);
+        rw.push(0x1a0b9, ift[4]);
+        rw.push(0x1a0c1, ift[5]);
+        rw.push(0x101d1, scratch.size_word());
+        rw.push(0x0d479, scratch.tail_word(crate::rt::G17P_TAIL));
+        rw.push(0x1a0e9, scratch.stack_word());
+        /* Gen1 publishes no level region: the driver word stays zero. */
         rw.push(0x1a141, 0);
-        rw.push(0x107a1, 0x00ff_0000);
+        rw.push(0x107a1, scratch.window_word());
         rw.push(0x0a599, 0x0060_0040_0020);
         rw.push(0x0d411, 0x0002_0000_0001);
         rw.push(0x1a540, SKSM_COMP_OBJ_IDS);
@@ -379,6 +406,12 @@ pub(crate) fn encode_sksm_compute_g17p(d: &mut [u8], a: &SksmComputeArgs) {
 }
 
 /// Encode wire-exact M5 HAL300 ComputeDescriptor (0x1000-byte prefix).
+///
+/// A dispatch with ray-query scratch writes `0x017e1 = 1` first and `0x017d9 = 1` before
+/// `0x10099`, each ahead of the matrix bracket's, and every checkpoint moves by two; its tables,
+/// scratch and auxiliary allocation take the six table words and `0x101d1`, `0x0d479`,
+/// `0x1a0e9`, `0x1a141`, `0x107a1` (stock `ComputeDescriptor::populate`,
+/// g17/fw/m5/compute.rs:241-243, 576-690), the disabled words otherwise.
 pub(crate) fn encode_sksm_compute_m5(d: &mut [u8], a: &SksmComputeArgs) {
     d[..0x1000].fill(0);
     let key = (u64::from(a.context_id) << 8) | u64::from(a.work_state_word & 0x3f);
@@ -429,7 +462,10 @@ pub(crate) fn encode_sksm_compute_m5(d: &mut [u8], a: &SksmComputeArgs) {
         )
     };
 
-    let ckpt_add: u16 = if a.matrix_ops { 2 } else { 0 };
+    let scratch = a.ray.gen2;
+    let scs = scratch.enabled();
+    let ift = a.ray.tables.m5_words();
+    let ckpt_add: u16 = 2 * u16::from(a.matrix_ops) + 2 * u16::from(scs);
     put_u32(d, 0x000, 3);
     put_u64(d, 0x004, submit_seq);
     put_u32(d, 0x00c, a.context_id);
@@ -441,6 +477,9 @@ pub(crate) fn encode_sksm_compute_m5(d: &mut [u8], a: &SksmComputeArgs) {
 
     let n_main = {
         let mut rw = RegWriter::new(d, 0x040);
+        if scs {
+            rw.push(0x17e1, 1);
+        }
         if a.matrix_ops {
             rw.push(0x17f1, 1);
         }
@@ -456,17 +495,20 @@ pub(crate) fn encode_sksm_compute_m5(d: &mut [u8], a: &SksmComputeArgs) {
         rw.push(0x0a599, a.resource_policy);
         rw.push(0x1a458, dispatch);
         rw.push(0x101d9, 0x1c);
-        rw.push(0x1a089, 0);
-        rw.push(0x1a091, 0);
-        rw.push(0x1a059, 0);
-        rw.push(0x1a061, 0);
-        rw.push(0x1a0b9, 0);
-        rw.push(0x1a0c1, 0);
-        rw.push(0x101d1, 0);
-        rw.push(0x0d479, 0);
-        rw.push(0x1a0e9, 8);
-        rw.push(0x1a141, 0);
-        rw.push(0x107a1, 0x00ff_0000 | (u64::from(a.matrix_ops) << 25));
+        rw.push(0x1a089, ift[0]);
+        rw.push(0x1a091, ift[1]);
+        rw.push(0x1a059, ift[2]);
+        rw.push(0x1a061, ift[3]);
+        rw.push(0x1a0b9, ift[4]);
+        rw.push(0x1a0c1, ift[5]);
+        rw.push(0x101d1, scratch.size_word());
+        rw.push(0x0d479, u64::from(a.ray.auxiliary));
+        rw.push(0x1a0e9, scratch.stack_word());
+        rw.push(0x1a141, scratch.driver_word());
+        rw.push(
+            0x107a1,
+            scratch.window_word() | (u64::from(a.matrix_ops) << 25),
+        );
         rw.push(0x1a540, obj_ids);
         rw.push(0x014a9, obj_ids);
         rw.push(0x0a351, obj_ids);
@@ -477,6 +519,9 @@ pub(crate) fn encode_sksm_compute_m5(d: &mut [u8], a: &SksmComputeArgs) {
         rw.push(0x14070, a.usage_gva | 1);
         rw.push(0x10229, op + region * 2 + 0x800);
         rw.push(0x140a8, op + aux_off);
+        if scs {
+            rw.push(0x17d9, 1);
+        }
         if a.matrix_ops {
             rw.push(0x17e9, 1);
         }
@@ -545,9 +590,15 @@ pub(crate) fn encode_sksm_kick_entry(
     is_m5: bool,
     g17d: bool,
     matrix_ops: bool,
+    scs: bool,
 ) {
     dst[..0x200].fill(0);
     let mut header = (ts << 2) | (u64::from(qid) << 42) | ((u64::from(prio)) << 59);
+    /* The descriptor's register program has an SCS bracket (stock `KickEntry::SCS_ENABLED`,
+     * g17/fw/kick.rs:475, 501-503). */
+    if scs {
+        header |= 1u64 << 61;
+    }
     if is_m5 && matrix_ops {
         header |= 1u64 << 63;
     }
@@ -602,14 +653,13 @@ pub(crate) fn encode_sksm_kick_entry(
         put_u64(dst, 0x138, 4);
     }
 
+    /* The main array's first checkpoint (stock `ComputeDescriptor::register_bindings`,
+     * g17/fw/compute.rs:736-751): one more with the G17P SCS enable; on M5 two more with the SCS
+     * bracket and two with the matrix one (`bindings`, g17/fw/m5/compute.rs:449-457). */
     let ckpt0: u64 = if is_m5 {
-        if matrix_ops {
-            39
-        } else {
-            37
-        }
+        37 + 2 * u64::from(scs) + 2 * u64::from(matrix_ops)
     } else {
-        39
+        39 + u64::from(scs)
     };
     let r0 = ((desc_low_va + 0x040) >> 5) | (ckpt0 << 43);
     let r1 = ((desc_low_va + 0x760) >> 5) | (4u64 << 43);
@@ -1016,8 +1066,13 @@ pub(crate) fn encode_classic_compute(
     put_u32(w, 0x00c, p.context_id);
     put_u64(w, 0x010, notifier_fw);
 
+    let scs = p.ray.scratch();
+    let [i0, i1, i2, i3, i4, i5] = p.ray.tables.gen1_words();
     let n = {
         let mut rw = RegWriter::new(w, 0x020);
+        if scs {
+            rw.push(CLASSIC_RAY_QUERY_FIRST.0, CLASSIC_RAY_QUERY_FIRST.1);
+        }
         rw.push(0x1a510, p.preempt_va);
         rw.push(0x1a420, p.cdm_base_va);
         rw.push(0x1a4d0, p.preempt_va + preempt_tail);
@@ -1030,16 +1085,16 @@ pub(crate) fn encode_classic_compute(
             rw.push(0x12091, 0x1c);
         }
         rw.push(0x101d9, 0x1c);
-        rw.push(0x1a089, 0);
-        rw.push(0x1a091, 0);
-        rw.push(0x1a059, 0);
-        rw.push(0x1a061, 0);
-        rw.push(0x1a0b9, 0);
-        rw.push(0x1a0c1, 0);
-        rw.push(0x101d1, 0);
-        rw.push(0x0d479, 0);
-        rw.push(0x1a0e9, 8);
-        rw.push(0x107a1, 0x00ff_0000);
+        rw.push(0x1a089, i0);
+        rw.push(0x1a091, i1);
+        rw.push(0x1a059, i2);
+        rw.push(0x1a061, i3);
+        rw.push(0x1a0b9, i4);
+        rw.push(0x1a0c1, i5);
+        rw.push(0x101d1, p.ray.gen1.size_word());
+        rw.push(0x0d479, p.ray.gen1.tail_word(crate::rt::CLASSIC_TAIL));
+        rw.push(0x1a0e9, p.ray.gen1.stack_word());
+        rw.push(0x107a1, p.ray.gen1.window_word());
         rw.push(0x0a599, 0x132_0040_0020);
         rw.push(0x0d411, 0x2_0000_0001);
         rw.push(0x1a540, 1);
@@ -1047,6 +1102,9 @@ pub(crate) fn encode_classic_compute(
         rw.push(0x0a351, 1);
         if !p.is_g15s && p.usc_exec_base != 0 && (p.usc_exec_base & 0xffff_ffff) == 0 {
             rw.push(0x10071, p.usc_exec_base);
+        }
+        if scs {
+            rw.push(CLASSIC_RAY_QUERY_LAST.0, CLASSIC_RAY_QUERY_LAST.1);
         }
         rw.count
     };
@@ -1098,6 +1156,7 @@ pub(crate) fn encode_classic_compute(
     put_u32(&mut seq, 0x02c, p.context_id);
     put_u32(&mut seq, 0x030, 1);
     put_u32(&mut seq, 0x038, p.compute_index);
+    put_u32(&mut seq, CLASSIC_START_COMPUTE_SCS, u32::from(scs));
     put_u64(&mut seq, 0x044, p.desc_fw_va + 0x76c);
     put_u32(&mut seq, 0x050, 1);
     put_u64(&mut seq, 0x160, descriptor_fw);
@@ -1501,6 +1560,78 @@ static CLASSIC_FS_SEL_G15S: [u32; 82] = [
     0xa341,
 ];
 
+/// The registers of a Classic render stage's ray-query words, in `classic_stage_rt` order: TA
+/// 0x1a099.., FS 0x1a0a9.. tables, then size, tail, stack and window.
+const CLASSIC_TA_RT_REGS: [u32; 10] = [
+    0x1a099, 0x1a0a1, 0x1a069, 0x1a071, 0x1a0c9, 0x1a0d1, 0x101c9, 0xd471, 0x1a0f1, 0x10799,
+];
+const CLASSIC_FS_RT_REGS: [u32; 10] = [
+    0x1a0a9, 0x1a0b1, 0x1a079, 0x1a081, 0x1a0d9, 0x1a0e1, 0x101c1, 0xd469, 0x1a0f9, 0x10791,
+];
+/// StartTA's and StartFS's `START_SCS` (stock g16/fw/work.rs:83-85, 193-195).
+const CLASSIC_START_TA_SCS: usize = 0x60;
+const CLASSIC_START_FS_SCS: usize = 0x78;
+
+/// Put a Classic render stage's ray-query words (stock `StageRt` from `stage_rt`,
+/// g16/engine.rs:4568-4580; g16/encode/render.rs:94-120) into `val`, the values of `sel`: its
+/// tables, scratch size, the Classic tail, stack and window, `window_bits` set in the window
+/// (the FS's bit 9). Without ray queries these are the words Classic has always written.
+fn classic_stage_rt(
+    sel: &[u32],
+    val: &mut [u64],
+    regs: &[u32; 10],
+    rt: &crate::rt::StageRay,
+    window_bits: u64,
+) {
+    let [t0, t1, t2, t3, t4, t5] = rt.tables.gen1_words();
+    let words = [
+        t0,
+        t1,
+        t2,
+        t3,
+        t4,
+        t5,
+        rt.scratch.size_word(),
+        rt.scratch.tail_word(crate::rt::CLASSIC_TAIL),
+        rt.scratch.stack_word(),
+        rt.scratch.window_word() | window_bits,
+    ];
+    for (r, word) in regs.iter().zip(words) {
+        if let Some(v) = sel.iter().position(|s| s == r).and_then(|i| val.get_mut(i)) {
+            *v = word;
+        }
+    }
+}
+
+/// Write a Classic render stage's register records at `base`, and with scratch (`scs`) stock's
+/// SCS enable pair: `0x017e1 = 1` before record `at` and `0x017d9 = 1` after the last
+/// (`stage_regs` with `RENDER_SCS_ENABLE`, g16/encode/render.rs:89-142). Returns the count.
+fn classic_stage_regs(
+    w: &mut [u8],
+    base: usize,
+    sel: &[u32],
+    val: &[u64],
+    scs: bool,
+    at: usize,
+) -> u16 {
+    let mut n = 0usize;
+    let mut put = |w: &mut [u8], r: u32, v: u64| {
+        put_u32(w, base + n * 12, r);
+        put_u64(w, base + n * 12 + 4, v);
+        n += 1;
+    };
+    for (i, (&r, &v)) in sel.iter().zip(val).enumerate() {
+        if scs && i == at {
+            put(w, CLASSIC_RAY_QUERY_FIRST.0, CLASSIC_RAY_QUERY_FIRST.1);
+        }
+        put(w, r, v);
+    }
+    if scs {
+        put(w, CLASSIC_RAY_QUERY_LAST.0, CLASSIC_RAY_QUERY_LAST.1);
+    }
+    n as u16
+}
+
 /// Wire-exact Classic 27.2 (26B123 G16G & G15S) TA descriptor (0x940 B) + microsequence (0x300 B).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_classic_ta_v26(
@@ -1513,6 +1644,7 @@ pub(crate) fn encode_classic_ta_v26(
     geo: &ClassicGeometry,
     ctx: u32,
     target: u32,
+    rt: &crate::rt::StageRay,
 ) {
     const TA_TILER_CFG: u64 = 0x0003 | (0x006b << 16) | (0x0012 << 32) | (0x003a << 48);
     const G16G_PTC: u64 = 0x20 | (0x40 << 16) | (0x60 << 32);
@@ -1531,8 +1663,11 @@ pub(crate) fn encode_classic_ta_v26(
         })) & 0x7f_ffff_fffe)
         | ((scratch & (1 << 42)) >> 3);
 
+    /* With scratch, `0x017e1 = 1` opens the TA list (stock `encode_ta_rt`, g16/encode/
+     * render.rs:363, 442). */
+    let scs = rt.scratch.enabled();
     let count: u16 = if !is_g15s {
-        let val: [u64; 66] = [
+        let mut val: [u64; 66] = [
             1,
             0x200,
             compact_va(p.tilemap_gva),
@@ -1600,13 +1735,10 @@ pub(crate) fn encode_classic_ta_v26(
             u64::from(r.uuid),
             r.usc_base,
         ];
-        for (i, (&sel, &v)) in CLASSIC_TA_SEL_G16G.iter().zip(val.iter()).enumerate() {
-            put_u32(w, 0x40 + i * 12, sel);
-            put_u64(w, 0x40 + i * 12 + 4, v);
-        }
-        66
+        classic_stage_rt(&CLASSIC_TA_SEL_G16G, &mut val, &CLASSIC_TA_RT_REGS, rt, 0);
+        classic_stage_regs(w, 0x40, &CLASSIC_TA_SEL_G16G, &val, scs, 0)
     } else {
-        let val: [u64; 74] = [
+        let mut val: [u64; 74] = [
             0x200,
             compact_va(p.tilemap_gva),
             compact_va(p.tilemap_gva),
@@ -1682,11 +1814,8 @@ pub(crate) fn encode_classic_ta_v26(
             compact_va(p.scene_list_gva),
             scratch_word,
         ];
-        for (i, (&sel, &v)) in CLASSIC_TA_SEL_G15S.iter().zip(val.iter()).enumerate() {
-            put_u32(w, 0x40 + i * 12, sel);
-            put_u64(w, 0x40 + i * 12 + 4, v);
-        }
-        74
+        classic_stage_rt(&CLASSIC_TA_SEL_G15S, &mut val, &CLASSIC_TA_RT_REGS, rt, 0);
+        classic_stage_regs(w, 0x40, &CLASSIC_TA_SEL_G15S, &val, scs, 0)
     };
 
     put_u64(w, 0x04, r.counter[0]);
@@ -1725,6 +1854,7 @@ pub(crate) fn encode_classic_ta_v26(
     put_u32(q, 0x044, ctx);
     put_u32(q, 0x048, 1);
     put_u32(q, 0x050, r.parameter_id);
+    put_u32(q, CLASSIC_START_TA_SCS, u32::from(scs));
     put_u64(q, 0x064, work + 0x784);
     put_u64(q, 0x06c, work + 0x8a8);
     put_u32(q, 0x07c, r.uuid);
@@ -1786,6 +1916,7 @@ pub(crate) fn encode_classic_fs_v26(
     geo: &ClassicGeometry,
     ctx: u32,
     target: u32,
+    rt: &crate::rt::StageRay,
 ) {
     const G16G_PTC: u64 = 0x20 | (0x40 << 16) | (0x60 << 32);
     const G15S_FS_PTC: u64 = 0x20 | (0x40 << 16) | (0x9f << 32);
@@ -1808,9 +1939,12 @@ pub(crate) fn encode_classic_fs_v26(
     let bgobjvals = u64::from(isp_bgobjvals(pkt));
     let wh: u64 = (u64::from(pkt.height_px) << 32) | u64::from(pkt.width_px);
     let rt_win: u64 = 0xff0000 | (1 << 9);
+    /* With scratch, `0x017e1 = 1` follows 0x1739 in the FS list (stock `encode_fs_rt`,
+     * g16/encode/render.rs:672, 759). */
+    let scs = rt.scratch.enabled();
 
-    if !is_g15s {
-        let val: [u64; 82] = [
+    let count = if !is_g15s {
+        let mut val: [u64; 82] = [
             1,
             u64::from(geo.utile_config),
             pkt.eot.rsrc_spec,
@@ -1894,12 +2028,16 @@ pub(crate) fn encode_classic_fs_v26(
             compact_va(p.scene_list_gva),
             r.usc_base,
         ];
-        for (i, (&sel, &v)) in CLASSIC_FS_SEL_G16G.iter().zip(val.iter()).enumerate() {
-            put_u32(w, 0x80 + i * 12, sel);
-            put_u64(w, 0x80 + i * 12 + 4, v);
-        }
+        classic_stage_rt(
+            &CLASSIC_FS_SEL_G16G,
+            &mut val,
+            &CLASSIC_FS_RT_REGS,
+            rt,
+            1 << 9,
+        );
+        classic_stage_regs(w, 0x80, &CLASSIC_FS_SEL_G16G, &val, scs, 1)
     } else {
-        let val: [u64; 82] = [
+        let mut val: [u64; 82] = [
             1,
             u64::from(geo.utile_config),
             pkt.eot.rsrc_spec,
@@ -1983,11 +2121,15 @@ pub(crate) fn encode_classic_fs_v26(
             u64::from(r.uuid),
             u64::from(r.uuid),
         ];
-        for (i, (&sel, &v)) in CLASSIC_FS_SEL_G15S.iter().zip(val.iter()).enumerate() {
-            put_u32(w, 0x80 + i * 12, sel);
-            put_u64(w, 0x80 + i * 12 + 4, v);
-        }
-    }
+        classic_stage_rt(
+            &CLASSIC_FS_SEL_G15S,
+            &mut val,
+            &CLASSIC_FS_RT_REGS,
+            rt,
+            1 << 9,
+        );
+        classic_stage_regs(w, 0x80, &CLASSIC_FS_SEL_G15S, &val, scs, 1)
+    };
 
     put_u32(w, 0x00, 1);
     put_u64(w, 0x04, r.counter[1]);
@@ -2014,8 +2156,8 @@ pub(crate) fn encode_classic_fs_v26(
     }
     put_u32(w, 0x78, geo.tiles);
     put_u64(w, 0x780, p.fs_work_gva + 0x80);
-    put_u16(w, 0x788, 82);
-    put_u16(w, 0x78a, 82 * 12);
+    put_u16(w, 0x788, count);
+    put_u16(w, 0x78a, count * 12);
     put_u64(w, 0x7a0, pkt.isp_dbias_base);
     put_u64(w, 0x7b0, pkt.isp_scissor_base);
     put_u64(w, 0x7c0, pkt.isp_oclqry_base);
@@ -2079,6 +2221,7 @@ pub(crate) fn encode_classic_fs_v26(
     put_u32(q, 0x05c, ctx);
     put_u32(q, 0x060, 1);
     put_u32(q, 0x068, r.parameter_id);
+    put_u32(q, CLASSIC_START_FS_SCS, u32::from(scs));
     put_u64(q, 0x07c, work + 0xa58);
     put_u64(q, 0x084, work + 0xbf0);
     put_u32(q, 0x0a0, r.uuid);
@@ -2496,9 +2639,13 @@ pub(crate) fn encode_sksm_render_kick_entry(
     reg_ckpts: [Option<(u64, u8)>; 4],
     g17d: bool,
     ancestor: Option<u64>,
+    scs: bool,
 ) {
     dst[..0x200].fill(0);
-    let header = (ts << 2) | (u64::from(qid) << 42) | ((u64::from(prio)) << 59);
+    /* Bit 61: the stage's register program has an SCS bracket (stock `KickEntry::SCS_ENABLED`,
+     * g17/fw/kick.rs:475, 501-503; g17/queue/render.rs:1490-1493). */
+    let header =
+        (ts << 2) | (u64::from(qid) << 42) | ((u64::from(prio)) << 59) | (u64::from(scs) << 61);
     put_u64(dst, 0x000, header);
     put_u64(dst, 0x010, desc_fw_va);
     put_u64(dst, 0x018, queue_va);
@@ -2629,6 +2776,9 @@ pub(crate) struct SksmRenderArgs<'a> {
     pub(crate) mesh_class: u8,
     /// M5: the TA mesh rendering buffer register (0x1ca48) of a task-stage render, else 0.
     pub(crate) mesh_storage: u64,
+    /// G17P: the vertex and fragment stages' ray-query scratch and tables
+    /// (`DRM_AURORA_SUB_RAY_QUERY`).
+    pub(crate) ray: [crate::rt::StageRay; 2],
 }
 
 /// The usage hint of an M5 tiling command, by the render's mesh class: an ordinary render, one
@@ -2812,8 +2962,17 @@ pub(crate) fn encode_sksm_render_g17p(
     let deflake_20 = compact_va(a.deflake_va + 0x20) & 0xffff_ffff;
     let deflake_2a0 = compact_va(a.deflake_va + 0x2a0) & 0xffff_ffff;
     let vdm = compact_va(p.vdm_ctrl_stream_base);
+    /* A stage with ray-query scratch writes the SCS enable 0x017d9 = 1 second in its array, and
+     * every checkpoint after it moves by one (stock `TA_SCS_ENABLE_INDEX`,
+     * `FRAGMENT_SCS_ENABLE_INDEX`, g17/fw/render.rs:90-100, 1299-1308, 1661-1673); its tables and
+     * scratch take the table and scratch words (g17/fw/render.rs:606-668, 863-942). */
+    let [ta_rt, fs_rt] = a.ray;
+    let ta_scs = u16::from(ta_rt.scratch.enabled());
+    let fs_scs = u16::from(fs_rt.scratch.enabled());
+    let ta_ift = ta_rt.tables.gen1_words();
+    let fs_ift = fs_rt.tables.gen1_words();
 
-    /* ---- TA Descriptor (0x9c0 B, 73 registers at +0x60) ---- */
+    /* ---- TA Descriptor (0x9c0 B, 73 registers at +0x60, 74 with SCS) ---- */
     put_u32(ta, 0x000, 0);
     put_u64(ta, 0x004, a.ordinal.wrapping_mul(2).wrapping_add(1));
     put_u32(ta, 0x00c, a.context_id);
@@ -2822,9 +2981,9 @@ pub(crate) fn encode_sksm_render_g17p(
     put_u64(ta, 0x020, a.pb_va);
     put_u64(ta, 0x028, a.scene_va);
     put_u64(ta, 0x030, a.scene_end_va);
-    put_u16(ta, 0x038, 71);
-    put_u16(ta, 0x03a, 73);
-    put_u16(ta, 0x03c, 73);
+    put_u16(ta, 0x038, 71 + ta_scs);
+    put_u16(ta, 0x03a, 73 + ta_scs);
+    put_u16(ta, 0x03c, 73 + ta_scs);
     put_u32(
         ta,
         0x048,
@@ -2834,6 +2993,9 @@ pub(crate) fn encode_sksm_render_g17p(
     let n_ta = {
         let mut rw = RegWriter::new(ta, 0x060);
         rw.push(0x01748, 1);
+        if ta_scs != 0 {
+            rw.push(0x017d9, 1);
+        }
         rw.push(0x10141, 0x200);
         rw.push(0x1c039, tilemap);
         rw.push(0x1c9c8, tilemap);
@@ -2879,16 +3041,16 @@ pub(crate) fn encode_sksm_render_g17p(
         rw.push(0x1c898, 0);
         rw.push(0x101e1, 0x1c);
         rw.push(0x1c9e8, d.layer_mode & 0x47ff);
-        rw.push(0x1a099, 0);
-        rw.push(0x1a0a1, 0);
-        rw.push(0x1a069, 0);
-        rw.push(0x1a071, 0);
-        rw.push(0x1a0c9, 0);
-        rw.push(0x1a0d1, 0);
-        rw.push(0x101c9, 0);
-        rw.push(0x0d471, 0);
-        rw.push(0x1a0f1, 8);
-        rw.push(0x10799, 0x00ff_0000);
+        rw.push(0x1a099, ta_ift[0]);
+        rw.push(0x1a0a1, ta_ift[1]);
+        rw.push(0x1a069, ta_ift[2]);
+        rw.push(0x1a071, ta_ift[3]);
+        rw.push(0x1a0c9, ta_ift[4]);
+        rw.push(0x1a0d1, ta_ift[5]);
+        rw.push(0x101c9, ta_rt.scratch.size_word());
+        rw.push(0x0d471, ta_rt.scratch.tail_word(crate::rt::G17P_TAIL));
+        rw.push(0x1a0f1, ta_rt.scratch.stack_word());
+        rw.push(0x10799, ta_rt.scratch.window_word());
         rw.push(0x1c830, u64::from(a.pb_slot));
         rw.push(0x1ca30, a.pm_scratch);
         rw.push(0x16c39, a.pm_scratch);
@@ -2981,15 +3143,18 @@ pub(crate) fn encode_sksm_render_g17p(
     put_u32(fs, 0x068, p.isp_merge_upper_x);
     put_u32(fs, 0x06c, p.isp_merge_upper_y);
     put_u64(fs, 0x078, d.tiles_x * d.tiles_y);
-    put_u16(fs, 0x080, 86);
-    put_u16(fs, 0x082, 87);
-    put_u16(fs, 0x084, 87);
-    put_u16(fs, 0x088, 89);
+    put_u16(fs, 0x080, 86 + fs_scs);
+    put_u16(fs, 0x082, 87 + fs_scs);
+    put_u16(fs, 0x084, 87 + fs_scs);
+    put_u16(fs, 0x088, 89 + fs_scs);
     fs[0x090] = a.pass_seq;
 
     let n_f0 = {
         let mut rw = RegWriter::new(fs, 0x0a0);
         rw.push(0x01739, 1);
+        if fs_scs != 0 {
+            rw.push(0x017d9, 1);
+        }
         rw.push(0x10009, d.utile_config);
         rw.push(0x15379, p.eot.rsrc_spec);
         rw.push(0x15381, d.eot_va);
@@ -3006,7 +3171,7 @@ pub(crate) fn encode_sksm_render_g17p(
         rw.push(0x16030, d.macro_size);
         rw.push(0x100d9, d.screen);
         rw.push(0x0a301, 0);
-        rw.push(0x10791, 0x00ff_0000 | (1 << 9));
+        rw.push(0x10791, fs_rt.scratch.window_word() | (1 << 9));
         rw.push(0x16098, a.heapmeta_va);
         rw.push(0x15109, p.isp_scissor_base);
         rw.push(0x15101, p.isp_dbias_base);
@@ -3057,15 +3222,15 @@ pub(crate) fn encode_sksm_render_g17p(
         rw.push(0x101e9, 0x1c);
         rw.push(0x160a8, 0);
         rw.push(0x16068, tile_state);
-        rw.push(0x1a0a9, 0);
-        rw.push(0x1a0b1, 0);
-        rw.push(0x1a079, 0);
-        rw.push(0x1a081, 0);
-        rw.push(0x1a0d9, 0);
-        rw.push(0x1a0e1, 0);
-        rw.push(0x101c1, 0);
-        rw.push(0x0d469, 0);
-        rw.push(0x1a0f9, 8);
+        rw.push(0x1a0a9, fs_ift[0]);
+        rw.push(0x1a0b1, fs_ift[1]);
+        rw.push(0x1a079, fs_ift[2]);
+        rw.push(0x1a081, fs_ift[3]);
+        rw.push(0x1a0d9, fs_ift[4]);
+        rw.push(0x1a0e1, fs_ift[5]);
+        rw.push(0x101c1, fs_rt.scratch.size_word());
+        rw.push(0x0d469, fs_rt.scratch.tail_word(crate::rt::G17P_TAIL));
+        rw.push(0x1a0f9, fs_rt.scratch.stack_word());
         rw.push(0x0a5a9, 0x0060_0040_0020);
         rw.push(0x0d429, 0x0002_0000_0001);
         rw.push(0x160e0, a.fs_ids);
@@ -3208,9 +3373,9 @@ pub(crate) fn encode_sksm_render_g17p(
     fs[0x222d] = 1;
 
     (
-        [Some((0x060, 71)), None, None, None],
+        [Some((0x060, 71 + ta_scs as u8)), None, None, None],
         [
-            Some((0x0a0, 86)),
+            Some((0x0a0, 86 + fs_scs as u8)),
             Some((0x7c0, 16)),
             Some((0xee0, 23)),
             Some((0x1600, 10)),

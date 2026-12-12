@@ -220,6 +220,25 @@ pub(crate) const M5_DEFAULT_POOL_SLOT: u64 = 0x1000_0000;
 /// canonical range's end.
 pub(crate) const M5_POOL_ARENA_START: u64 = M5_DEFAULT_POOLS + 32 * M5_DEFAULT_POOL_SLOT;
 
+/// G17P: the window the compute and render pools grown for ray queries share
+/// (`SksmComputeGraph::grow_g17p_pool`, `SksmRenderGraph::ensure_g17p_render_pool`), as stock
+/// places every compute and render pool in one lower window (`Allocator::lower_pool`, the A18
+/// Pro's `WIDE_LOWER`, hw/t8140.rs:204-211): all of Mesa's kernel hole `[0x70_0000_0000,
+/// 0x71_0000_0000)` (`vm.rs`) that the graphs' fixed slots leave, its two gaps: between the compute
+/// graphs' 32 slots `[0x70_0400_0000, 0x70_4400_0000)` and the render graphs'
+/// `[0x70_6000_0000, 0x70_e000_0000)`, and after the latter.
+pub(crate) const G17P_POOL_WINDOW: [core::ops::Range<u64>; 2] = [
+    0x70_4400_0000..0x70_6000_0000,
+    0x70_e000_0000..0x71_0000_0000,
+];
+/// The largest pool the window can ever place: its larger gap. A pool beyond it is refused
+/// (E2BIG) when it is asked for, never waited for.
+pub(crate) const G17P_POOL_MAX_BYTES: u64 = 0x2000_0000;
+const _: () = {
+    assert!(G17P_POOL_WINDOW[0].end - G17P_POOL_WINDOW[0].start <= G17P_POOL_MAX_BYTES);
+    assert!(G17P_POOL_WINDOW[1].end - G17P_POOL_WINDOW[1].start == G17P_POOL_MAX_BYTES);
+};
+
 /// First-fit allocator of GPU VA in `[start, end)` for objects the driver places itself: grown
 /// render targets and M5 compute pools. An arena of objects mapped in the firmware's lower
 /// table, which every context shares, is device-wide.
@@ -248,6 +267,11 @@ impl VaArena {
     /// Reserve `bytes` (a whole number of pages) at the lowest address aligned to `align` (a
     /// power of two, at least a page) that has room. `ENOMEM` when no free range is large enough.
     pub(crate) fn alloc(&mut self, bytes: u64, align: u64) -> Result<u64> {
+        self.try_alloc(bytes, align)?.ok_or(ENOMEM)
+    }
+
+    /// As `alloc`, `None` when no free range is large enough.
+    pub(crate) fn try_alloc(&mut self, bytes: u64, align: u64) -> Result<Option<u64>> {
         if bytes == 0
             || bytes % PAGE_SIZE as u64 != 0
             || !align.is_power_of_two()
@@ -265,13 +289,18 @@ impl VaArena {
             at = align_up(e, align);
         }
         if idx == self.used.len() && (at > self.end || self.end - at < bytes) {
-            return Err(ENOMEM);
+            return Ok(None);
         }
         self.used.reserve(1, GFP_KERNEL)?;
         self.used
             .insert_within_capacity(idx, (at, at + bytes))
             .map_err(|_| ENOMEM)?;
-        Ok(at)
+        Ok(Some(at))
+    }
+
+    /// Whether `gva` is in the arena's span.
+    pub(crate) fn contains(&self, gva: u64) -> bool {
+        (self.start..self.end).contains(&gva)
     }
 
     /// Give back the range starting at `start`. Never allocates.
@@ -383,6 +412,8 @@ enum VaFrom {
     Pools,
     /// The M5 render pools' arena (`Firmware::alloc_render_pool_va`).
     RenderPools,
+    /// The G17P pool window (`Firmware::alloc_g17p_pool_va`).
+    G17pPools,
     /// The client VM's own window (`Vm::alloc_window_va`): the object is mapped there only.
     Window,
 }
@@ -456,8 +487,9 @@ impl GrownObj {
         }
     }
 
-    /// Allocate, charge and map an M5 compute pool of `bytes` (page aligned) at VA from the
-    /// pools' arena. On failure nothing stays mapped, reserved or charged.
+    /// Allocate, charge and map a compute pool of `bytes` (page aligned), grown for an M5 plan or
+    /// a G17P dispatch's ray-traversal scratch, at VA from the pools' arena. On failure nothing
+    /// stays mapped, reserved or charged.
     pub(crate) fn new_pool(
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         fw: &Arc<Firmware>,
@@ -467,7 +499,21 @@ impl GrownObj {
         Self::alloc(ddev, fw, vm, VaFrom::Pools, bytes, false, WHOLE)
     }
 
-    /// As `new_pool`, at VA from the M5 render-pool arena, for a render pool's backing.
+    /// G17P: a compute or render pool grown for ray queries, at VA from the G17P pool window.
+    /// ENOSPC, with nothing allocated, while the window has no room for it: the caller waits for
+    /// another pool to go, as stock's placement in its lower window is refused and waited for
+    /// (`place_lower`, g17/freelist.rs:317-366). On any other failure nothing stays mapped,
+    /// reserved or charged.
+    pub(crate) fn new_g17p_pool(
+        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
+        fw: &Arc<Firmware>,
+        vm: &Vm,
+        bytes: u64,
+    ) -> Result<Self> {
+        Self::alloc(ddev, fw, vm, VaFrom::G17pPools, bytes, false, WHOLE)
+    }
+
+    /// As `new_pool`, at VA from the render-pool arena, for an M5 render pool's backing.
     pub(crate) fn new_render_pool(
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         fw: &Arc<Firmware>,
@@ -505,23 +551,38 @@ impl GrownObj {
             Place::Whole { align } => (bytes, align),
         };
         let size = usize::try_from(bytes).map_err(|_| ENOMEM)?;
+        /* A G17P pool takes its VA before its pages, so a full window allocates nothing (stock
+         * refuses a placement it refused before without allocating again, `place_lower`). */
+        let g17p_va = if from == VaFrom::G17pPools {
+            Some(fw.alloc_g17p_pool_va(span)?.ok_or(ENOSPC)?)
+        } else {
+            None
+        };
+        let release = |e: Error| {
+            if let Some(va) = g17p_va {
+                fw.free_g17p_pool_va(va);
+            }
+            e
+        };
         /* A kernel object: counted, never refused (`gem::Ledger`). */
         let charge =
             ddev.registration_data_with(|reg| gem::MemReservation::kernel(&reg.ledger, bytes));
         let bound_dev: &kernel::device::Device<kernel::device::Bound> = ddev.as_ref().as_ref();
         let mem = if cpu {
-            PinnedPages::new_mapped(bound_dev.as_raw(), size)?
+            PinnedPages::new_mapped(bound_dev.as_raw(), size)
         } else {
-            PinnedPages::new(bound_dev.as_raw(), size)?
-        };
+            PinnedPages::new(bound_dev.as_raw(), size)
+        }
+        .map_err(release)?;
         if mem.size() as u64 != bytes {
-            return Err(EINVAL);
+            return Err(release(EINVAL));
         }
         let gva = match from {
             VaFrom::Targets => fw.alloc_target_va(span, align)?,
             VaFrom::Pools => fw.alloc_pool_va(span)?,
             VaFrom::Window => vm.alloc_window_va(span, align)?,
             VaFrom::RenderPools => fw.alloc_render_pool_va(span, align)?,
+            VaFrom::G17pPools => g17p_va.ok_or(EINVAL)?,
         };
         let obj = Self {
             fw: fw.clone(),
@@ -587,6 +648,10 @@ impl Drop for GrownObj {
             VaFrom::RenderPools => {
                 self.fw.unmap_lower_range(self.gva, self.bytes);
                 self.fw.free_render_pool_va(self.gva);
+            }
+            VaFrom::G17pPools => {
+                self.fw.unmap_lower_range(self.gva, self.bytes);
+                self.fw.free_g17p_pool_va(self.gva);
             }
             VaFrom::Window => {}
         }

@@ -316,6 +316,18 @@ impl AuroraFile {
             args.feat_compat |=
                 u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_RESOURCES);
         }
+        /* Ray queries wherever the tier encodes them, as stock runs ray traversal on every
+         * firmware here (`Variant::ray_traversal`, g16/params.rs:97-104): compute packets take
+         * their scratch and tables, and render packets their stages where stock takes
+         * `RENDER_RAY_QUERY`. */
+        if crate::ring::rt_tier(reg.spec) != crate::rt::Tier::None {
+            args.feat_compat |=
+                u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_RAY_QUERY);
+            if crate::ring::render_ray(reg.spec) {
+                args.feat_compat |=
+                    u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_RENDER_RAY_QUERY);
+            }
+        }
         /* Every M5 takes render programs too, version 2 with mesh and object stages included, and
          * binds the mesh rendering buffer to task stages, its render pools built to their plans
          * (stock `M5_FEATURES`, g17/mod.rs:1332-1343, 3305-3311). */
@@ -734,9 +746,6 @@ impl AuroraFile {
         {
             return Err(EINVAL);
         }
-        if args.render_scs_layout != [0; 2] {
-            return Err(EOPNOTSUPP);
-        }
         if args.priority == uapi::drm_aurora_queue_priority_DRM_AURORA_PRIORITY_HIGH
             // SAFETY: `capable()` reads the current ioctl task's credentials.
             && !unsafe { bindings::capable(bindings::CAP_SYS_NICE as i32) }
@@ -745,6 +754,12 @@ impl AuroraFile {
         {
             return Err(EACCES);
         }
+        let render_scs = crate::queue::render_scs_pages(
+            reg.spec,
+            reg.topo.num_cores_total,
+            reg.topo.num_clusters_total,
+            args.render_scs_layout,
+        )?;
         let vm = file.inner().find_vm(args.vm_id)?;
         /* The queue holds this claim for its compute QID; a quarantine takes it over. */
         let claim = file.inner().quota.claim(QuotaKind::Queue)?;
@@ -757,12 +772,14 @@ impl AuroraFile {
             claim,
             reg.spec,
             reg.topo.num_clusters_total,
+            reg.topo.num_cores_total,
             reg.compute_policy,
             reg.fw.clone(),
             vm,
             queue_id,
             args.usc_exec_base,
             args.compute_timeout_ms,
+            render_scs,
             args.priority,
             &file.inner().usage,
             &file.inner().mem,

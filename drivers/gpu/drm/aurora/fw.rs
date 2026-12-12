@@ -29,7 +29,9 @@ use crate::power::{self, Governor};
 use crate::qos::{QosOwner, SksmQos};
 use crate::regs;
 use crate::shim::{self, AppleMbox, IoRegion};
-use crate::target::{target_arena_end, target_arena_start, VaArena, M5_POOL_ARENA_START};
+use crate::target::{
+    target_arena_end, target_arena_start, VaArena, G17P_POOL_WINDOW, M5_POOL_ARENA_START,
+};
 use crate::uat::{
     Uat, PTE_FW_CACHED_RW, PTE_FW_SHARED_RW, PTE_GPU_FW_SHARED_RW, PTE_GPU_SHARED_RW,
 };
@@ -121,6 +123,14 @@ pub(crate) struct ClassicRenderPipe {
     /// When the pair last went back to the pool idle (`return_classic_render_pipe`); `None`
     /// until then.
     pub(crate) idle_since: Option<Instant<Monotonic>>,
+    /// The pair's renders run on its VM's SCS-capable render allocator
+    /// (`Vm::ensure_classic_scs_render`), not its own: a render of the other kind waits for the
+    /// pair to drain and starts a new InitBM epoch, as stock never lets a base and an SCS render
+    /// share an active UMA descriptor slot (`reusable_mode`, g16/pools.rs:1098-1108).
+    pub(crate) scs_mode: bool,
+    /// What firmware's UMA manager table names for the pair's slot of an SCS allocator
+    /// (`ScsBinding::bind`).
+    pub(crate) scs_bound: ScsBinding,
 }
 
 pub(crate) const CLASSIC_RENDER_MAX_PAIRS: usize = 20;
@@ -806,6 +816,10 @@ struct SksmRenderGraphPool {
 /// with mesh shading, which never overlap another VM's render (stock g16/engine.rs:203-213).
 pub(crate) struct ClassicEngineTrack {
     active_comps: KVec<(u32, Fence)>,
+    /// The computes of `active_comps` that run ray-tracing work (`classic_begin_compute`).
+    active_rt: KVec<(u32, Fence)>,
+    /// The VMs of ray-tracing computes being published.
+    pub_rt: KVec<u32>,
     /// Each VM's newest render, and its newest render with mesh shading.
     active_renders: KVec<(u32, Fence)>,
     active_mesh: KVec<(u32, Fence)>,
@@ -910,6 +924,8 @@ impl ClassicEngineTrack {
     pub(crate) fn new() -> Self {
         Self {
             active_comps: KVec::new(),
+            active_rt: KVec::new(),
+            pub_rt: KVec::new(),
             active_renders: KVec::new(),
             active_mesh: KVec::new(),
             pub_comps: KVec::new(),
@@ -1166,6 +1182,91 @@ pub(crate) fn vm_pipe_blocker(
     (n + publishing >= limit).then(|| others[..n].first().and_then(|o| o.2.cloned()))
 }
 
+/// Classic: a compute of `vm_id` that runs ray-tracing work (`rt`: scratch, tables or an AS
+/// build, or a command of a KICK with scratch) or does not, and its VM's computes in flight
+/// (`active`, those of them that run such work in `active_rt`): one of the other kind to publish
+/// behind, as stock's SCS compute shares the engine only with SCS compute of its own VM, an SCS
+/// item another compute overlaps reporting completion before its stores land
+/// (`scs_compute_conflict`, g16/engine.rs:170-180). Another VM's computes keep both kinds out
+/// already (`other_vms_fences`).
+pub(crate) fn rt_compute_blocker(
+    active: &[(u32, Fence)],
+    active_rt: &[(u32, Fence)],
+    vm_id: u32,
+    rt: bool,
+) -> Option<Fence> {
+    let is_rt = |f: &Fence| active_rt.iter().any(|(_, r)| r.raw() == f.raw());
+    active
+        .iter()
+        .filter(|(id, f)| *id == vm_id && !shim::fence_is_signaled(f.raw()))
+        .find(|(_, f)| is_rt(f) != rt)
+        .map(|(_, f)| f.clone())
+}
+
+/// Classic: what firmware's UMA manager table names for one SCS unit's slot
+/// (`Firmware::classic_scs_bind`).
+pub(crate) struct ScsBinding {
+    /// The manager page the slot's last SCS command published with.
+    bound: Option<Arc<crate::vm::ClassicScsFw>>,
+    /// The page that one replaced, until the command that replaced it retires.
+    replaced: Option<(Arc<crate::vm::ClassicScsFw>, Fence)>,
+}
+
+impl ScsBinding {
+    pub(crate) const NONE: Self = Self {
+        bound: None,
+        replaced: None,
+    };
+
+    /// `page` is what firmware's UMA manager table names for the slot from the command with
+    /// `fence` on. The page it replaced is kept until that command retires, as stock leases a
+    /// manager until a later command on its slot retires (`PrivateComputeUma::uma_lease`,
+    /// g16/slots.rs:101-105; `RenderUmaLease`, g16/pools.rs:303-313); returned once it may go,
+    /// for the caller to drop outside the kick gate. Never allocates.
+    pub(crate) fn bind(
+        &mut self,
+        page: &Arc<crate::vm::ClassicScsFw>,
+        fence: &Fence,
+    ) -> Option<Arc<crate::vm::ClassicScsFw>> {
+        let mut freed = None;
+        if self
+            .replaced
+            .as_ref()
+            .is_some_and(|(_, f)| shim::fence_is_signaled(f.raw()))
+        {
+            freed = self.replaced.take().map(|(p, _)| p);
+        }
+        if self.bound.as_ref().is_some_and(|b| Arc::ptr_eq(b, page)) {
+            return freed;
+        }
+        if let Some(old) = self.bound.replace(page.clone()) {
+            if self.replaced.is_none() {
+                self.replaced = Some((old, fence.clone()));
+            } else {
+                /* Pages change with the VM, and a command that binds another VM's page waits
+                 * for every command before it on the slot (`classic_begin_compute`; a render
+                 * pair changes VM only once idle), the one that replaced the older page
+                 * included: unreachable. Firmware may name it still, so it stays. */
+                core::mem::forget(old);
+            }
+        }
+        freed
+    }
+}
+
+/// Classic: the deadline, ms, of a pipe or pair whose oldest pending command is a long job (it
+/// traces rays or builds acceleration structures, or comes in the same KICK as one,
+/// `StampSlot::set_ray`): at least stock's ten seconds, unless the deadline is off (zero)
+/// (`LONG_DEADLINE_MS`, `long_deadline_ms`, g16/recovery/logic.rs:239-256).
+pub(crate) const fn classic_long_deadline_ms(ms: u32) -> u32 {
+    const LONG_DEADLINE_MS: u32 = 10_000;
+    if ms == 0 || ms >= LONG_DEADLINE_MS {
+        ms
+    } else {
+        LONG_DEADLINE_MS
+    }
+}
+
 /// What a Classic publication claim found (`Firmware::classic_begin_compute`).
 /// What A18 Pro admission says of a command (`Firmware::admit_mesh`).
 #[derive(Clone)]
@@ -1201,6 +1302,8 @@ pub(crate) struct ClassicSubmitGuard<'a> {
     vm_id: u32,
     is_compute: bool,
     mesh: bool,
+    /// A compute that runs ray-tracing work.
+    rt: bool,
 }
 
 impl Drop for ClassicSubmitGuard<'_> {
@@ -1208,6 +1311,9 @@ impl Drop for ClassicSubmitGuard<'_> {
         let mut tr = self.fw.classic_engine_track.lock();
         if self.is_compute {
             remove_vm(&mut tr.pub_comps, self.vm_id);
+            if self.rt {
+                remove_vm(&mut tr.pub_rt, self.vm_id);
+            }
         } else {
             tr.release_render(self.vm_id, self.mesh);
         }
@@ -2090,6 +2196,8 @@ pub(crate) struct HeadWatch {
     pub(crate) shared: u8,
     pub(crate) deferrals: u8,
     pub(crate) excused: u32,
+    /// The execution renewals a long job had (stock `execution_renewals`).
+    pub(crate) execution: u8,
 }
 
 impl HeadWatch {
@@ -2100,6 +2208,7 @@ impl HeadWatch {
             shared: self.shared,
             deferrals: self.deferrals,
             excused: self.excused,
+            execution: self.execution,
         }
     }
 }
@@ -2128,6 +2237,7 @@ pub(crate) fn sksm_head_watch(
         head.shared = a.shared;
         head.deferrals = a.deferrals;
         head.excused = a.excused;
+        head.execution = a.execution;
     }
     head
 }
@@ -2137,6 +2247,8 @@ pub(crate) fn sksm_head_watch(
 pub(crate) enum Renewal {
     /// Inside the allowance its queue asked for.
     Allowance,
+    /// A long job past its allowance (`renew_execution`).
+    Execution,
     /// The first expiry after a restart published it again.
     Replayed,
     /// The GPU is shared.
@@ -2152,13 +2264,15 @@ pub(crate) enum Renewal {
 /// Whether the SKSM watchdog renews a head at an expiry (`Firmware::check_sksm_head`), and why,
 /// by stock G17's rules in their order (`false_timeout`, g17/job.rs:612-660; g17/timeout.rs): a
 /// head a restart published again passes its first expiry (`HeadWatch::replayed`); it has been
-/// at the head `at_head_ms` of its queue's `allowance_ms`; the GPU is `shared` by the sharing
-/// rule; `blocker` is another VM's older pending command, `Some(true)` while that one is inside
-/// its own longer allowance. Counts the renewal in `head`.
+/// at the head `at_head_ms` of its queue's `allowance_ms`; it is a `long` job, one that traces
+/// rays or builds acceleration structures (`Validated::long_job`); the GPU is `shared` by the
+/// sharing rule; `blocker` is another VM's older pending command, `Some(true)` while that one is
+/// inside its own longer allowance. Counts the renewal in `head`.
 pub(crate) fn sksm_renewal(
     head: &mut HeadWatch,
     at_head_ms: u64,
     allowance_ms: u32,
+    long: bool,
     shared: bool,
     blocker: Option<bool>,
 ) -> Option<Renewal> {
@@ -2170,6 +2284,12 @@ pub(crate) fn sksm_renewal(
             head.shared = (head.shared + 1).min(SKSM_SHARED_RENEWALS);
         }
         return Some(Renewal::Allowance);
+    }
+    /* A long job gets four more polls, ten seconds in all (`renew_execution`,
+     * g17/timeout.rs:151-157). */
+    if long && head.execution < SKSM_EXECUTION_RENEWALS {
+        head.execution += 1;
+        return Some(Renewal::Execution);
     }
     if shared && head.shared < SKSM_SHARED_RENEWALS {
         head.shared += 1;
@@ -2340,6 +2460,9 @@ const SKSM_DEFAULT_ALLOWANCE_MS: u32 = SKSM_POLL_MS;
 const SKSM_ALLOWANCE_MAX_MS: u32 = 30_000;
 /// Polls a job is renewed while the GPU is shared (`SHARED_RENEWALS`, g17/timeout.rs:158-165).
 const SKSM_SHARED_RENEWALS: u8 = 14;
+/// Polls a long job is renewed on top of its allowance: native ray traversal and AS builds can
+/// exceed one poll (`EXECUTION_RENEWALS`, g17/timeout.rs:17-22).
+const SKSM_EXECUTION_RENEWALS: u8 = 4;
 /// Some command retired this recently: the GPU is live (`LIVENESS_NS`, g17/timeout.rs:167-170).
 const SKSM_LIVENESS_NS: u64 = 5_000_000_000;
 /// Polls a job waiting behind another VM's older work is deferred (`MAX_RENEWALS`,
@@ -2631,6 +2754,10 @@ pub(crate) struct Firmware {
     quarantined_classic_render: Mutex<[Option<ClassicRenderQuarantine>; CLASSIC_RENDER_MAX_PAIRS]>,
     #[pin]
     classic_engine_track: Mutex<ClassicEngineTrack>,
+    /// Classic: what firmware's UMA manager table names for each SCS unit's slot
+    /// (`classic_scs_bind`).
+    #[pin]
+    classic_scs_bound: Mutex<[ScsBinding; crate::vm::CLASSIC_SCS_UNITS]>,
     /// The firmware's event passes, for work that waits on the next one: a command whose M5
     /// install firmware has not consumed yet (`Queue::install_m5_compute`). Each event pass
     /// notifies it, as each of stock's notifies its `progress` domain
@@ -2678,9 +2805,11 @@ pub(crate) struct Firmware {
      * to pick or give back a range. */
     sksm_target_arena: Mutex<VaArena>,
     #[pin]
-    /* M5: GPU VA of the compute pools grown for a plan (`target.rs`); a leaf lock. */
+    /* GPU VA of the compute pools grown for an M5 plan (`target.rs`); on G17P the first gap of
+     * the pool window (`G17P_POOL_WINDOW`). A leaf lock. */
     m5_pool_arena: Mutex<VaArena>,
-    /// M5: the arena render pools take their VA from (`queue::M5_RENDER_POOL_ARENA`).
+    /// The arena M5 render pools take their VA from (`queue::M5_RENDER_POOL_ARENA`); on G17P the
+    /// second gap of the pool window (`G17P_POOL_WINDOW`).
     #[pin]
     sksm_render_pool_arena: Mutex<VaArena>,
     #[pin]
@@ -2874,6 +3003,7 @@ impl Firmware {
                 quarantined_classic_comp <- new_mutex!([const { None }; CLASSIC_COMP_MAX_PIPES]),
                 quarantined_classic_render <- new_mutex!([const { None }; CLASSIC_RENDER_MAX_PAIRS]),
                 classic_engine_track <- new_mutex!(ClassicEngineTrack::new()),
+                classic_scs_bound <- new_mutex!([const { ScsBinding::NONE }; crate::vm::CLASSIC_SCS_UNITS]),
                 progress,
                 mesh_admission <- new_mutex!(Admission::new()),
                 mesh_busy: AtomicBool::new(false),
@@ -2894,17 +3024,22 @@ impl Firmware {
                     target_arena_start(spec.is_m5_family()),
                     target_arena_end(spec.is_m5_family()),
                 )),
-                m5_pool_arena <- new_mutex!(VaArena::new(
-                    M5_POOL_ARENA_START,
-                    crate::vm::M5_CANONICAL_RESV_END,
-                )),
+                m5_pool_arena <- new_mutex!(if spec.is_m5_family() {
+                    VaArena::new(M5_POOL_ARENA_START, crate::vm::M5_CANONICAL_RESV_END)
+                } else if spec.is_classic() {
+                    VaArena::new(0, 0)
+                } else {
+                    VaArena::new(G17P_POOL_WINDOW[0].start, G17P_POOL_WINDOW[0].end)
+                }),
                 sksm_render_pool_arena <- new_mutex!(if spec.is_m5_family() {
                     VaArena::new(
                         crate::queue::M5_RENDER_POOL_ARENA.start,
                         crate::queue::M5_RENDER_POOL_ARENA.end,
                     )
-                } else {
+                } else if spec.is_classic() {
                     VaArena::new(0, 0)
+                } else {
+                    VaArena::new(G17P_POOL_WINDOW[1].start, G17P_POOL_WINDOW[1].end)
                 }),
                 sksm_tvb_queue <- new_spinlock_irq!(TvbGrowQueue {
                     ring: [TvbGrowReq {
@@ -6813,11 +6948,17 @@ impl Firmware {
     /// many other pipes as the chip lets one VM use (`vm_pipe_blocker`). The caller then defers
     /// the command (`queue.rs` `Deferred`), as stock's G16 engine keeps such a command in its
     /// pending list and never waits in the ioctl (g16/engine.rs:1-13, g16/job.rs:3-15).
+    ///
+    /// A compute that runs ray-tracing work (`rt`) also waits for its VM's other computes, and
+    /// one that does not for its VM's ray-tracing ones (`rt_compute_blocker`); while any runs,
+    /// the VM's compute stays on one pipe, as stock's runs on its pipe 0 alone then
+    /// (`has_compute_pipe_for_vm`, `choose_compute_pipe`, g16/engine.rs:2390-2465).
     pub(crate) fn classic_begin_compute(
         &self,
         vm_id: u32,
         pipe: u64,
         turn: ClassicTurn,
+        rt: bool,
     ) -> Result<ClassicClaim<'_>> {
         if !self.is_healthy() {
             return Err(EIO);
@@ -6848,7 +6989,19 @@ impl Firmware {
             tr.note_waiter(turn, vm_id, None, now);
             return Ok(ClassicClaim::Blocked(None));
         }
-        let limit = usize::from(self.spec.vm_compute_pipes);
+        tr.active_rt
+            .retain(|(_, f)| !shim::fence_is_signaled(f.raw()));
+        if let Some(f) = rt_compute_blocker(&tr.active_comps, &tr.active_rt, vm_id, rt) {
+            return Ok(ClassicClaim::Blocked(Some(f)));
+        }
+        if !rt && tr.pub_rt.contains(&vm_id) {
+            return Ok(ClassicClaim::Blocked(None));
+        }
+        let limit = if rt {
+            1
+        } else {
+            usize::from(self.spec.vm_compute_pipes)
+        };
         if let Some(f) = vm_pipe_blocker(&tr.active_comps, &tr.pub_comps, vm_id, pipe, limit) {
             return Ok(ClassicClaim::Blocked(f));
         }
@@ -6862,12 +7015,21 @@ impl Firmware {
          * not allocate: one entry per claim still publishing. */
         let pending = tr.pub_comps.len() + 1;
         tr.active_comps.reserve(pending, GFP_KERNEL)?;
+        if rt {
+            let pending = tr.pub_rt.len() + 1;
+            tr.active_rt.reserve(pending, GFP_KERNEL)?;
+            tr.pub_rt.reserve(1, GFP_KERNEL)?;
+        }
         tr.pub_comps.push(vm_id, GFP_KERNEL)?;
+        if rt {
+            let _ = tr.pub_rt.push_within_capacity(vm_id);
+        }
         Ok(ClassicClaim::Held(ClassicSubmitGuard {
             fw: self,
             vm_id,
             is_compute: true,
             mesh: false,
+            rt,
         }))
     }
 
@@ -6935,12 +7097,14 @@ impl Firmware {
             vm_id,
             is_compute: false,
             mesh,
+            rt: false,
         }))
     }
 
-    /// Record a published Classic compute of `vm_id`, in the kick gate: the entry was reserved
-    /// by its claim (`classic_begin_compute`), so this never allocates or fails.
-    pub(crate) fn classic_note_compute(&self, vm_id: u32, fence: Fence) {
+    /// Record a published Classic compute of `vm_id` (running ray-tracing work if `rt`), in the
+    /// kick gate: the entries were reserved by its claim (`classic_begin_compute`), so this never
+    /// allocates or fails.
+    pub(crate) fn classic_note_compute(&self, vm_id: u32, fence: Fence, rt: bool) {
         let mut tr = self.classic_engine_track.lock();
         let mut i = 0usize;
         while i < tr.active_comps.len() {
@@ -6950,7 +7114,23 @@ impl Firmware {
                 i += 1;
             }
         }
+        if rt {
+            tr.active_rt
+                .retain(|(_, f)| !shim::fence_is_signaled(f.raw()));
+            let _ = tr.active_rt.push_within_capacity((vm_id, fence.clone()));
+        }
         let _ = tr.active_comps.push_within_capacity((vm_id, fence));
+    }
+
+    /// Classic: SCS unit `k`'s manager page `page` is what firmware's UMA manager table names for
+    /// the unit's slot from the command with `fence` on, in the kick gate (`ScsBinding::bind`).
+    pub(crate) fn classic_scs_bind(
+        &self,
+        k: usize,
+        page: &Arc<crate::vm::ClassicScsFw>,
+        fence: &Fence,
+    ) -> Option<Arc<crate::vm::ClassicScsFw>> {
+        self.classic_scs_bound.lock().get_mut(k)?.bind(page, fence)
     }
 
     /// Record a published Classic render of `vm_id`, in the kick gate; reserved by its claim
@@ -7504,6 +7684,9 @@ impl Firmware {
                         let Some(ent) = slots[qid].as_ref() else {
                             continue;
                         };
+                        /* The restart discarded what firmware ran: a ray traversal the watchdog
+                         * failed runs no more, and its queue may be killed when it closes. */
+                        ent.slot.end_held_traversal();
                         /* G17P: the commands were marked before firmware resumed. A guilty VM's
                          * all fail now with EIO and a lost device; every other VM's interrupted
                          * ones end with ECANCELED, kept out of its status, in order behind what
@@ -8188,6 +8371,8 @@ impl Firmware {
                     registered: false,
                     pool: None,
                     idle_since: None,
+                    scs_mode: false,
+                    scs_bound: ScsBinding::NONE,
                 },
                 GFP_KERNEL,
             )?)
@@ -8578,6 +8763,37 @@ impl Firmware {
     /// Give back the render-pool arena range at `gva`.
     pub(crate) fn free_render_pool_va(&self, gva: u64) {
         self.sksm_render_pool_arena.lock().free(gva);
+    }
+
+    /// G17P: reserve `bytes` of the pool window for a compute or render pool grown for ray
+    /// queries, at the lowest address of either gap that holds them, both kinds alike, as stock
+    /// places its pools in one lower window (`Allocator::lower_pool`); `None` while neither has
+    /// room, as stock's placement is refused (`place_lower`).
+    pub(crate) fn alloc_g17p_pool_va(&self, bytes: u64) -> Result<Option<u64>> {
+        if let Some(va) = self
+            .m5_pool_arena
+            .lock()
+            .try_alloc(bytes, PAGE_SIZE as u64)?
+        {
+            return Ok(Some(va));
+        }
+        self.sksm_render_pool_arena
+            .lock()
+            .try_alloc(bytes, PAGE_SIZE as u64)
+    }
+
+    /// Give back the pool-window range at `gva`, and run an event pass, which wakes the commands
+    /// waiting for room (`Queue::await_fw`), as stock's freed lower VA lets refused placements
+    /// try again (`LowerFreed`, g17/freelist.rs:377-389).
+    pub(crate) fn free_g17p_pool_va(&self, gva: u64) {
+        let mut first = self.m5_pool_arena.lock();
+        if first.contains(gva) {
+            first.free(gva);
+        } else {
+            drop(first);
+            self.sksm_render_pool_arena.lock().free(gva);
+        }
+        self.request_event_pass();
     }
 
     /// Bytes the grown-target arena spans.
@@ -9293,6 +9509,10 @@ impl Firmware {
                 let Some(since) = e.slot.progress_since() else {
                     continue;
                 };
+                let mut w = w;
+                if e.slot.head_long() {
+                    w.timeout_ms = classic_long_deadline_ms(w.timeout_ms);
+                }
                 let deadline = since.saturating_add(u64::from(w.timeout_ms) * 1_000_000);
                 if now > deadline {
                     stalled = Some((w, e.asid, e.slot.in_flight()));
@@ -9381,9 +9601,11 @@ impl Firmware {
     ///   Past both, stock spares it (fails it with ENODATA, its VM kept); drm/aurora keeps it
     ///   waiting instead, as that blocker's own watchdog settles it.
     ///
-    /// Otherwise its own VM's work timed out. drm/aurora's commands carry no hint of a long
-    /// (ray traversal or acceleration-structure build) job, so stock's execution renewals
-    /// (`renew_execution`, g17/timeout.rs:151-157) do not apply.
+    /// Otherwise its own VM's work timed out. A long job, one that traces rays or builds
+    /// acceleration structures or comes in the same KICK as one (`StampSlot::set_ray`), first
+    /// gets stock's four execution renewals past its allowance (`renew_execution`,
+    /// g17/timeout.rs:151-157), and on G17P another queue's long compute job beside it counts as
+    /// sharing (`long_job_beside`, g17/runtime/backend.rs:861-869).
     fn check_sksm_head(
         &self,
         slots: &mut [Option<SlotEntry>; MAX_QIDS as usize],
@@ -9415,10 +9637,22 @@ impl Firmware {
             let asid = e.asid;
             let allowance = sksm_allowance_ms(e.slot.allowance_ms());
             let at_head = now.saturating_sub(head.origin);
+            let long = e.slot.head_long();
+            /* G17P: other work retiring, or another queue's long compute job running beside this
+             * long job, though neither retires until it ends (`long_job_beside`,
+             * g17/runtime/backend.rs:861-869). */
             let shared = if self.spec.is_m5_family() {
                 own != 0 && facts.newest > own && live(facts.newest_at)
             } else {
                 live(facts.retired_at)
+                    || (long
+                        && slots.iter().enumerate().any(|(j, o)| {
+                            j != i
+                                && o.as_ref().is_some_and(|o| {
+                                    o.watch.is_some_and(|w| w.sksm.is_some_and(|w| !w.render))
+                                        && o.slot.head_long()
+                                })
+                        }))
             };
             /* Another VM's oldest command published before this one, still pending; `true`
              * while it is inside its own longer allowance. */
@@ -9444,6 +9678,7 @@ impl Firmware {
                 &mut head,
                 at_head_ms,
                 allowance,
+                long,
                 shared,
                 blocker.map(|(_, inside)| inside),
             );
@@ -9545,6 +9780,7 @@ impl Firmware {
             unsafe { kernel::device::Device::from_raw(self.raw_dev) };
         let reason = match why {
             Renewal::Allowance => "inside its allowance",
+            Renewal::Execution => "it traces rays or builds acceleration structures",
             Renewal::Replayed => "a restart published it again; its renewals are kept",
             Renewal::Shared => "the GPU is shared",
             Renewal::Excused => "behind another VM's older command inside that one's allowance",
@@ -10080,13 +10316,19 @@ impl Firmware {
         {
             let mut tr = self.classic_engine_track.lock();
             tr.active_comps.clear();
+            tr.active_rt.clear();
             tr.active_renders.clear();
             tr.active_mesh.clear();
             tr.pub_comps.clear();
+            tr.pub_rt.clear();
             tr.pub_renders.clear();
             tr.pub_mesh.clear();
         }
         let _ = self.classic_comp_pool.lock().take();
+        let _ = core::mem::replace(
+            &mut *self.classic_scs_bound.lock(),
+            [const { ScsBinding::NONE }; crate::vm::CLASSIC_SCS_UNITS],
+        );
         shim::work_destroy(work);
         shim::work_destroy(event_work);
         shim::work_destroy(pass_work);
