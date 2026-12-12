@@ -181,6 +181,28 @@ static const struct apple_soc_edac_range t8140_error_ranges[] = {
 };
 
 /*
+ * T8142: three SEP lines (0-2), one PMGR line (3), four AMCC lines (4-7),
+ * eight DCS lines (8-15), ten NI lines (16-25: six SoC NIs, two AFI MCC NIs,
+ * one AFC MCC NI and one GFX NI), and trailing NSI/CLLT/PIO lines (26-30).
+ * AMCC, DCS and the trailing blocks stay unclaimed, matching the T6041,
+ * T8132 and T8152 policy.
+ */
+static const struct apple_soc_edac_range t8142_error_ranges[] = {
+	{ 0, 3, "sep" },
+	{ 3, 1, "pmgr" },
+	{ 16, 1, "ni0" },
+	{ 17, 1, "ni1" },
+	{ 18, 1, "ni2" },
+	{ 19, 1, "ni3" },
+	{ 20, 1, "ni4" },
+	{ 21, 1, "ni5" },
+	{ 22, 1, "ni6" },
+	{ 23, 1, "ni7" },
+	{ 24, 1, "ni8" },
+	{ 25, 1, "ni9" },
+};
+
+/*
  * T8152: three SEP lines (0-2), two PMGR lines (3-4), four AMCC lines (5-8),
  * eight DCS lines (9-16), ten NI lines (17-26: six SoC NIs, two AFI MCC NIs,
  * one AFC MCC NI and one GFX NI), and trailing NSI/CLLT/PIO/PSD/GPCE/IPCE/
@@ -265,6 +287,12 @@ static const struct apple_soc_edac_hw t8140_error_hw = {
 	.num_irqs = 26,
 };
 
+static const struct apple_soc_edac_hw t8142_error_hw = {
+	.ranges = t8142_error_ranges,
+	.nranges = ARRAY_SIZE(t8142_error_ranges),
+	.num_irqs = 31,
+};
+
 static const struct apple_soc_edac_hw t8152_error_hw = {
 	.ranges = t8152_error_ranges,
 	.nranges = ARRAY_SIZE(t8152_error_ranges),
@@ -298,6 +326,11 @@ static const struct apple_soc_edac_hw t8122_event_hw = {
 
 static const struct apple_soc_edac_hw t8132_event_hw = {
 	.num_irqs = 12,
+	.event_log = true,
+};
+
+static const struct apple_soc_edac_hw t8142_event_hw = {
+	.num_irqs = 13,
 	.event_log = true,
 };
 
@@ -1034,6 +1067,7 @@ VISIBLE_IF_KUNIT const struct of_device_id apple_soc_edac_of_match[] = {
 	{ .compatible = "apple,t8122-error-handler", .data = &t8122_error_hw },
 	{ .compatible = "apple,t8132-error-handler", .data = &t8132_error_hw },
 	{ .compatible = "apple,t8140-error-handler", .data = &t8140_error_hw },
+	{ .compatible = "apple,t8142-error-handler", .data = &t8142_error_hw },
 	{ .compatible = "apple,t8152-error-handler", .data = &t8152_error_hw },
 	{ .compatible = "apple,t6000-event-log", .data = &t6000_event_hw },
 	{ .compatible = "apple,t6030-event-log", .data = &t6030_event_hw },
@@ -1043,6 +1077,7 @@ VISIBLE_IF_KUNIT const struct of_device_id apple_soc_edac_of_match[] = {
 	{ .compatible = "apple,t8122-event-log", .data = &t8122_event_hw },
 	{ .compatible = "apple,t8132-event-log", .data = &t8132_event_hw },
 	{ .compatible = "apple,t8140-event-log", .data = &t8140_event_hw },
+	{ .compatible = "apple,t8142-event-log", .data = &t8142_event_hw },
 	{ .compatible = "apple,t8152-event-log", .data = &t8152_event_hw },
 	{ }
 };

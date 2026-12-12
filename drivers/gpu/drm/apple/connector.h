@@ -109,6 +109,11 @@ struct apple_connector {
 	/* Committed DRM scaling mode; read locklessly during mode probing. */
 	u8 scaling_mode;
 
+	/* Committed "underscan" properties: off, or the borders per side. */
+	bool underscan;
+	u8 underscan_hborder;
+	u8 underscan_vborder;
+
 	/*
 	 * Content Protection (dcp-hdcp-drv.h): the property is attached, and
 	 * what the last commit asked for. Written by the commit tail, read by

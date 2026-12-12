@@ -819,6 +819,17 @@ int isp_cmd_ch_ae_stability_to_stable_set(struct apple_isp *isp, u32 chan,
 	return CISP_SEND_IN(isp, args);
 }
 
+int isp_cmd_ch_max_frame_rate_allow_set(struct apple_isp *isp, u32 chan,
+					u32 framerate)
+{
+	struct cmd_ch_max_frame_rate_allow_set args = {
+		.opcode = CISP_OPCODE(CISP_CMD_CH_MAX_FRAME_RATE_ALLOW),
+		.chan = chan,
+		.framerate = framerate,
+	};
+	return CISP_SEND_IN(isp, args);
+}
+
 int isp_cmd_ch_ae_frame_rate_max_get(struct apple_isp *isp, u32 chan,
 				     struct cmd_ch_ae_frame_rate_max_get *args)
 {

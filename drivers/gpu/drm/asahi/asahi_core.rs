@@ -52,6 +52,7 @@ mod queue;
 mod queue_share;
 mod regs;
 mod retain;
+mod rt_scs;
 mod slotalloc;
 mod stats;
 mod stats_busy;
@@ -199,7 +200,7 @@ module! {
         },
         compute_timeout_max_ms: u32 {
             default: 30000,
-            description: "G17: longest compute watchdog allowance a queue may set, ms (floor 2000)",
+            description: "G17/G18: longest compute watchdog allowance a queue may set, ms (floor 2000 on G17, 10000 on G18)",
         },
         g15_deadline_ms: u32 {
             default: 5000,

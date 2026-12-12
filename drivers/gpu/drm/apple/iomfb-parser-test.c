@@ -272,6 +272,141 @@ static void iomfb_callback_tail_test(struct kunit *test)
 					   DCP_CB_TAIL));
 }
 
+static bool iomfb_nested_reply_callback(struct apple_dcp *dcp, int tag, void *out, void *in)
+{
+	put_unaligned_le32(get_unaligned_le32(in) ^ 0x0f0f0f0fU, out);
+	return false;
+}
+
+/* Nested callbacks get distinct shadow slots so overlapping offsets never clobber replies. */
+static void iomfb_nested_deferred_reply_test(struct kunit *test)
+{
+	struct apple_dcp *dcp = test->priv;
+	iomfb_cb_handler *handlers;
+	struct dcp_packet_header *rec0, *rec1, *rec2;
+	size_t size = sizeof(*rec0) + 8 + 4;
+
+	handlers = kunit_kcalloc(test, IOMFB_MAX_CB, sizeof(*handlers), GFP_KERNEL);
+	rec0 = kunit_kzalloc(test, size, GFP_KERNEL);
+	rec1 = kunit_kzalloc(test, size, GFP_KERNEL);
+	rec2 = kunit_kzalloc(test, size, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, handlers);
+	KUNIT_ASSERT_NOT_NULL(test, rec0);
+	KUNIT_ASSERT_NOT_NULL(test, rec1);
+	KUNIT_ASSERT_NOT_NULL(test, rec2);
+
+	handlers[114] = iomfb_nested_reply_callback;
+	dcp->cb_handlers = handlers;
+	dcp->fw_compat = DCP_FIRMWARE_V_12_3;
+
+	memcpy(rec0->tag, "411D", 4);
+	rec0->in_len = 8;
+	rec0->out_len = 4;
+	put_unaligned_le32(0x11223344U, rec0 + 1);
+
+	memcpy(rec1->tag, "411D", 4);
+	rec1->in_len = 8;
+	rec1->out_len = 4;
+	put_unaligned_le32(0x55667788U, rec1 + 1);
+
+	memcpy(rec2->tag, "411D", 4);
+	rec2->in_len = 8;
+	rec2->out_len = 4;
+	put_unaligned_le32(0x99aabbccU, rec2 + 1);
+
+	/* Dispatch outer callback at 0x100, then nested callbacks at 0x100 and 0x80. */
+	dcpep_handle_cb(dcp, DCP_CONTEXT_CB, rec0, size, 0x100);
+	KUNIT_ASSERT_FALSE(test, dcp->crashed);
+	KUNIT_ASSERT_EQ(test, dcp->ch_cb.depth, 1);
+
+	dcpep_handle_cb(dcp, DCP_CONTEXT_CB, rec1, size, 0x100);
+	KUNIT_ASSERT_FALSE(test, dcp->crashed);
+	KUNIT_ASSERT_EQ(test, dcp->ch_cb.depth, 2);
+
+	dcpep_handle_cb(dcp, DCP_CONTEXT_CB, rec2, size, 0x80);
+	KUNIT_ASSERT_FALSE(test, dcp->crashed);
+	KUNIT_ASSERT_EQ(test, dcp->ch_cb.depth, 3);
+
+	/* Each depth retains its own private reply untouched by nested records or tail clears. */
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(dcp->ch_cb.output[0]), 0x11223344U ^ 0x0f0f0f0fU);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(dcp->ch_cb.output[1]), 0x55667788U ^ 0x0f0f0f0fU);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(dcp->ch_cb.output[2]), 0x99aabbccU ^ 0x0f0f0f0fU);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32((u8 *)(rec0 + 1) + 8), 0U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32((u8 *)(rec1 + 1) + 8), 0U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32((u8 *)(rec2 + 1) + 8), 0U);
+
+	/* Committing LIFO writes each reply only to its own shared record. */
+	dcp_cb_reply_commit(&dcp->ch_cb, dcp_pop_depth(&dcp->ch_cb.depth));
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32((u8 *)(rec2 + 1) + 8), 0x99aabbccU ^ 0x0f0f0f0fU);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32((u8 *)(rec1 + 1) + 8), 0U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32((u8 *)(rec0 + 1) + 8), 0U);
+
+	dcp_cb_reply_commit(&dcp->ch_cb, dcp_pop_depth(&dcp->ch_cb.depth));
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32((u8 *)(rec1 + 1) + 8), 0x55667788U ^ 0x0f0f0f0fU);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32((u8 *)(rec0 + 1) + 8), 0U);
+
+	dcp_cb_reply_commit(&dcp->ch_cb, dcp_pop_depth(&dcp->ch_cb.depth));
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32((u8 *)(rec0 + 1) + 8), 0x11223344U ^ 0x0f0f0f0fU);
+	KUNIT_EXPECT_EQ(test, dcp->ch_cb.depth, 0);
+}
+
+static unsigned int iomfb_test_sends;
+static u64 iomfb_test_last_send;
+
+static int iomfb_count_send(struct apple_dcp *dcp, u8 endpoint, u64 message)
+{
+	iomfb_test_sends++;
+	iomfb_test_last_send = message;
+	return 0;
+}
+
+/* Only an ack for the live callback on top of the stack reaches the mailbox. */
+static void iomfb_stale_ack_test(struct kunit *test)
+{
+	struct apple_dcp *dcp = test->priv;
+	struct dcp_packet_header *record;
+	u32 shared_reply = 0xdeadbeefU;
+
+	record = kunit_kzalloc(test, sizeof(*record) + 4, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, record);
+	init_waitqueue_head(&dcp->channels_idle_wq);
+	iomfb_test_sends = 0;
+	dcp->test_send = iomfb_count_send;
+
+	/* Empty stack after reset: no underflow to 255 and no send. */
+	dcp->ch_cb.depth = 0;
+	dcp_ack(dcp, DCP_CONTEXT_CB);
+	KUNIT_EXPECT_EQ(test, dcp->ch_cb.depth, 0);
+	KUNIT_EXPECT_EQ(test, iomfb_test_sends, 0U);
+
+	/* A command frame on top is neither popped, committed nor acked. */
+	dcp->ch_cb.depth = 1;
+	dcp->ch_cb.command[0] = true;
+	dcp->ch_cb.cb_reply[0] = &shared_reply;
+	dcp->ch_cb.cb_reply_len[0] = sizeof(shared_reply);
+	dcp_ack(dcp, DCP_CONTEXT_CB);
+	KUNIT_EXPECT_EQ(test, dcp->ch_cb.depth, 1);
+	KUNIT_EXPECT_EQ(test, shared_reply, 0xdeadbeefU);
+	KUNIT_EXPECT_EQ(test, iomfb_test_sends, 0U);
+
+	/* Out-of-range depth and an invalid context send nothing. */
+	dcp->ch_cb.depth = DCP_MAX_CALL_DEPTH + 1;
+	dcp_ack(dcp, DCP_CONTEXT_CB);
+	KUNIT_EXPECT_EQ(test, dcp->ch_cb.depth, DCP_MAX_CALL_DEPTH + 1);
+	dcp_ack(dcp, DCP_NUM_CONTEXTS);
+	KUNIT_EXPECT_EQ(test, iomfb_test_sends, 0U);
+
+	/* Control: a deferred callback is acked exactly once. */
+	dcp->ch_cb.depth = 0;
+	dcp->fw_compat = DCP_FIRMWARE_V_12_3;
+	iomfb_push_deferred_callback(test, dcp, record);
+	dcp_ack(dcp, DCP_CONTEXT_CB);
+	KUNIT_EXPECT_EQ(test, dcp->ch_cb.depth, 0);
+	KUNIT_EXPECT_EQ(test, iomfb_test_sends, 1U);
+	KUNIT_EXPECT_EQ(test, iomfb_test_last_send, dcpep_ack(DCP_CONTEXT_CB));
+	KUNIT_EXPECT_EQ(test, atomic_read(&dcp->pending_acks), 0);
+}
+
 static struct kunit_case iomfb_parser_cases[] = {
 	KUNIT_CASE(iomfb_tag_test),
 	KUNIT_CASE(iomfb_short_callback_test),
@@ -282,6 +417,8 @@ static struct kunit_case iomfb_parser_cases[] = {
 	KUNIT_CASE(iomfb_legacy_callback_lengths_test),
 	KUNIT_CASE(iomfb_ack_pending_callback_test),
 	KUNIT_CASE(iomfb_callback_tail_test),
+	KUNIT_CASE(iomfb_nested_deferred_reply_test),
+	KUNIT_CASE(iomfb_stale_ack_test),
 	{}
 };
 

@@ -167,6 +167,28 @@ static void avd_vp9_frame_fits_test(struct kunit *test)
 }
 
 /*
+ * The map covers every 8x8 block at 3 bits: 1440x2560 (an Instagram VP9
+ * rendition) needs 21600 bytes, more than the 16 KiB page the old per-width
+ * size rounded up to. Measured on T6040: 1408x1984 (16368 bytes) decoded
+ * bit-exact, 1344x2112 (16632 bytes) did not.
+ */
+static void avd_vp9_seg_map_size_test(struct kunit *test)
+{
+	static const u32 sizes[][2] = {
+		{ 64, 64 }, { 1080, 1920 }, { 1344, 2112 }, { 1440, 2560 },
+		{ 2560, 1440 }, { 4096, 2176 },
+	};
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(sizes); i++) {
+		u32 w = sizes[i][0], h = sizes[i][1];
+
+		KUNIT_EXPECT_GE(test, avd_vp9_seg_map_size(w, h),
+				DIV_ROUND_UP(DIV_ROUND_UP(w, 8) * DIV_ROUND_UP(h, 8) * 3, 8));
+	}
+	KUNIT_EXPECT_EQ(test, avd_vp9_seg_map_size(1440, 2560), 23 * 40 * 24);
+}
+
+/*
  * A frame larger than the OUTPUT format is refused when the control is set,
  * once the OUTPUT queue streams and the format can no longer follow it.
  */
@@ -315,6 +337,7 @@ static void avd_vp9_bad_ref_preserves_state_test(struct kunit *test)
 
 static struct kunit_case avd_vp9_test_cases[] = {
 	KUNIT_CASE(avd_vp9_frame_fits_test),
+	KUNIT_CASE(avd_vp9_seg_map_size_test),
 	KUNIT_CASE(avd_vp9_try_frame_size_test),
 	KUNIT_CASE_PARAM(avd_vp9_tiling_test, avd_vp9_tiling_gen_params),
 	KUNIT_CASE_PARAM(avd_vp9_tiles_test, avd_vp9_tiles_gen_params),

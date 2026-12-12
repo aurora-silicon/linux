@@ -40,7 +40,7 @@ pub(crate) fn set_page_tlbi(enabled: bool) {
 const UAT_UPPER_HALF: usize = 1 << 63;
 
 /// Whether `va` lies in the upper half, where leaves may be global.
-fn may_be_global(va: usize) -> bool {
+pub(crate) fn may_be_global(va: usize) -> bool {
     va & UAT_UPPER_HALF != 0
 }
 

@@ -37,6 +37,18 @@ static void isp_vb2_set_min_buffers(struct apple_isp *isp);
 /* Capture rates offered to userspace, in frames per second */
 static const unsigned int isp_frame_rates[] = { 30, 25, 24, 20, 15 };
 
+static unsigned int isp_num_rates(unsigned int extra)
+{
+	return ARRAY_SIZE(isp_frame_rates) + !!extra;
+}
+
+static unsigned int isp_rate_at(unsigned int extra, unsigned int index)
+{
+	if (index < ARRAY_SIZE(isp_frame_rates))
+		return isp_frame_rates[index];
+	return extra;
+}
+
 struct isp_buflist_buffer {
 	u64 iovas[ISP_MAX_PLANES];
 	u32 flags[ISP_MAX_PLANES];
@@ -980,12 +992,12 @@ static int isp_vidioc_enum_frameintervals(struct file *file, void *fh,
 					  struct v4l2_frmivalenum *interval)
 {
 	struct apple_isp *isp = video_drvdata(file);
+	unsigned int extra;
 	int i;
 
-	if (interval->index >= ARRAY_SIZE(isp_frame_rates))
-		return -EINVAL;
-
 	if (isp_is_desk_file(file)) {
+		if (interval->index >= ARRAY_SIZE(isp_frame_rates))
+			return -EINVAL;
 		if (interval->pixel_format != V4L2_PIX_FMT_NV12 ||
 		    interval->width != isp->desk_preset.output_dim.x ||
 		    interval->height != isp->desk_preset.output_dim.y)
@@ -1010,23 +1022,30 @@ static int isp_vidioc_enum_frameintervals(struct file *file, void *fh,
 	if (i == isp->num_presets)
 		return -EINVAL;
 
+	extra = interval->pixel_format == V4L2_PIX_FMT_P010 ? 0 :
+		apple_isp_fast_rate(isp, isp->presets[i].output_dim);
+	if (interval->index >= isp_num_rates(extra))
+		return -EINVAL;
+
 	interval->type = V4L2_FRMIVAL_TYPE_DISCRETE;
 	interval->discrete.numerator = 1;
-	interval->discrete.denominator = isp_frame_rates[interval->index];
+	interval->discrete.denominator = isp_rate_at(extra, interval->index);
 	return 0;
 }
 
 /* Returns the supported rate whose frame interval is closest to @tpf. */
-static unsigned int isp_closest_frame_rate(const struct v4l2_fract *tpf)
+static unsigned int isp_closest_frame_rate(const struct v4l2_fract *tpf,
+					   unsigned int extra)
 {
-	unsigned int best = isp_frame_rates[0];
+	unsigned int n = isp_num_rates(extra);
+	unsigned int best = isp_rate_at(extra, 0);
 
 	/*
 	 * |n/d - 1/r| = |n * r - d| / (d * r), so the closest rate has the
 	 * smallest |n * r - d| / r; compare those by cross-multiplying.
 	 */
-	for (int i = 1; i < ARRAY_SIZE(isp_frame_rates); i++) {
-		unsigned int rate = isp_frame_rates[i];
+	for (unsigned int i = 1; i < n; i++) {
+		unsigned int rate = isp_rate_at(extra, i);
 		u64 err = abs_diff((u64)tpf->numerator * rate,
 				   (u64)tpf->denominator);
 		u64 best_err = abs_diff((u64)tpf->numerator * best,
@@ -1100,6 +1119,12 @@ static int isp_vidioc_set_format(struct file *file, void *fh,
 		return err;
 
 	isp_get_sp_pix_format(isp, f, fmt);
+
+	/* A rate above 30 holds only for the sizes that offer it. */
+	if (isp->frame_rate > ISP_FRAME_RATE_DEFAULT &&
+	    (fmt->pixelformat == V4L2_PIX_FMT_P010 ||
+	     isp->frame_rate != apple_isp_fast_rate(isp, preset->output_dim)))
+		isp->frame_rate = ISP_FRAME_RATE_DEFAULT;
 
 	isp->vbq.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
 	isp_vb2_set_min_buffers(isp);
@@ -1200,10 +1225,19 @@ static int isp_vidioc_set_param(struct file *file, void *fh,
 		return -EBUSY;
 
 	/* A zero interval selects the nominal rate. */
-	if (!tpf->numerator || !tpf->denominator)
+	if (!tpf->numerator || !tpf->denominator) {
 		*rate = ISP_FRAME_RATE_DEFAULT;
-	else
-		*rate = isp_closest_frame_rate(tpf);
+	} else {
+		unsigned int extra = 0;
+
+		if (!isp_is_desk_file(file)) {
+			struct isp_format *fmt = isp_get_current_format(isp);
+
+			if (fmt->pixelformat != V4L2_PIX_FMT_P010)
+				extra = apple_isp_fast_rate(isp, fmt->preset->output_dim);
+		}
+		*rate = isp_closest_frame_rate(tpf, extra);
+	}
 
 	a->parm.capture.capability = V4L2_CAP_TIMEPERFRAME;
 	a->parm.capture.readbuffers = 0;

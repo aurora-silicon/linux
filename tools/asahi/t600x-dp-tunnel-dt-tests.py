@@ -108,9 +108,9 @@ int main(int argc, char **argv)
 \t\t\treturn 1;
 \t\t}}
 \t\t/* Secondary connector pins to Type-C-only CRTC (bit 1), skipping hybrid (bit 0). */
-\t\tu32 sec_mask = 0;
-\t\tsec_mask = dcp_fabric_port_crtc_mask(true, ordered, false, sec_mask, 1u << 0);
-\t\tsec_mask = dcp_fabric_port_crtc_mask(true, ordered, true, sec_mask, 1u << 1);
+\t\tu32 sec_mask = dcp_fabric_port_crtc_mask(true, ordered,
+\t\t\t\t\t\t\t (1u << 0) | (1u << 1),
+\t\t\t\t\t\t\t 1u << 1, 1u << 1);
 \t\tif (sec_mask != (1u << 1)) {{
 \t\t\tfprintf(stderr, "unexpected secondary CRTC mask: %#x\\n", sec_mask);
 \t\t\treturn 1;

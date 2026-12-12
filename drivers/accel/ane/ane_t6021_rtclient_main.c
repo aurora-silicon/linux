@@ -104,6 +104,7 @@
 #include "ane_stats.h"
 #include "ane_pm.h"
 #include "ane_fw_ids.h"
+#include "ane_mem.h"
 #include "ane_t6021.h"
 #include "ane_t6021_boot.h"
 #include "ane_t6021_lifetime.h"
@@ -2376,13 +2377,17 @@ static int ane_t6021_bo_init_locked(struct drm_device *drm, void *data,
 		atomic64_sub(PAGE_ALIGN(args->size), &ane_t6021_bo_total_bytes);
 		return -ENOSPC;
 	}
+	if (!ane_mem_has_headroom(PAGE_ALIGN(args->size))) {
+		atomic64_sub(PAGE_ALIGN(args->size), &ane_t6021_bo_total_bytes);
+		return -ENOMEM;
+	}
 	bo = kzalloc_obj(*bo);
 	if (!bo) {
 		atomic64_sub(PAGE_ALIGN(args->size), &ane_t6021_bo_total_bytes);
 		return -ENOMEM;
 	}
 	bo->cpu = dma_alloc_coherent(drm->dev, args->size, &bo->dma,
-				     GFP_KERNEL);
+				     GFP_KERNEL | __GFP_RETRY_MAYFAIL | __GFP_NOWARN);
 	if (!bo->cpu) {
 		atomic64_sub(PAGE_ALIGN(args->size), &ane_t6021_bo_total_bytes);
 		kfree(bo);

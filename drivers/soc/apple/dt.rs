@@ -413,6 +413,12 @@ fn node_at_address(base: u64) -> Option<DtNode> {
 }
 
 pub(crate) const SENSOR_COMPATIBLE: &CStr = c"apple,mesa-fingerprint";
+pub(crate) const SENSOR_R3_COMPATIBLE: &CStr = c"apple,mesa-r3-fingerprint";
+
+/// True when the device tree explicitly describes an R3-generation Mesa sensor.
+pub(crate) fn has_r3_sensor() -> bool {
+    DtNode::find_compatible(SENSOR_R3_COMPATIBLE).is_some()
+}
 
 const SENSOR_NODE_NAME: &CStr = c"mesa@0";
 

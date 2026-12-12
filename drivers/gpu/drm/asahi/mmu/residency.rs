@@ -561,6 +561,41 @@ impl Drop for VmShrinker {
     }
 }
 
+/// Only uncached aliases can use reclaim's direct leaf removal. The private
+/// reservation excludes mapping changes until backing release. The GEM mutex
+/// protects the alias list and must not block a pressure scan.
+fn reclaimable_aliases(
+    _reservation: &gpuvm::PrivateGpuVmGuard<'_, VmInner>,
+    bo: &gpuvm::GpuVmBo<VmInner>,
+) -> bool {
+    use kernel::bindings;
+
+    // SAFETY: The private BO and its GEM object are retained by the linked VAs.
+    let (list, mutex) = unsafe {
+        let raw = bo.as_raw();
+        (
+            &raw const (*raw).list.gpuva,
+            &raw mut (*(*raw).obj).gpuva.lock,
+        )
+    };
+    // SAFETY: This is the initialized GEM GPUVA mutex and holds no Rust data.
+    let Some(_lock) = (unsafe { kernel::sync::Mutex::<()>::from_raw(mutex) }).try_lock() else {
+        return false;
+    };
+    // SAFETY: The mutex protects the list links, and the reservation protects flags.
+    unsafe {
+        let mut node = (*list).next;
+        while node != list.cast_mut() {
+            let va = kernel::container_of!(node, bindings::drm_gpuva, gem.entry);
+            if (*va).flags & GPUVA_CACHED != 0 {
+                return false;
+            }
+            node = (*node).next;
+        }
+    }
+    true
+}
+
 impl Vm {
     pub(crate) fn close_idle_reclaim(&self) {
         if let Some(gate) = self.residency.as_ref() {
@@ -612,7 +647,7 @@ impl Vm {
         let mut pages = 0usize;
         // SAFETY: Counting changes no logical mapping/list. Private BOs share
         // this reservation; linked aliases retain their borrowed BO and GEM.
-        let _ = unsafe { inner.for_each_private_bo(|_, bo| {
+        let _ = unsafe { inner.for_each_private_bo(|inner, bo| {
             let object = bo.obj();
             // Count retained backing on idle VMs, including pages that CPU faults populated
             // after idle reclaim released the table, and purgeable contents even if it did.
@@ -630,7 +665,11 @@ impl Vm {
             } else {
                 idle && object.keep_resident() == kept
             };
-            if object.idle_reclaim_candidate() && counted && releasable {
+            if object.idle_reclaim_candidate()
+                && counted
+                && releasable
+                && reclaimable_aliases(inner, bo)
+            {
                 pages = pages.saturating_add(if advised {
                     object.size() / kernel::page::PAGE_SIZE
                 } else {
@@ -672,7 +711,10 @@ impl Vm {
         let _ = unsafe { inner.for_each_private_bo(|inner, bo| {
             if purged >= target { return Ok(false); }
             let object = bo.obj();
-            if !object.idle_reclaim_candidate() || object.madv_locked() <= 0 {
+            if !object.idle_reclaim_candidate()
+                || object.madv_locked() <= 0
+                || !reclaimable_aliases(inner, bo)
+            {
                 return Ok(true);
             }
             {
@@ -767,7 +809,10 @@ impl Vm {
             let _ = unsafe { inner.for_each_private_bo(|inner, bo| {
                 if unpinned >= target { return Ok(false); }
                 let object = bo.obj();
-                if !object.idle_reclaim_candidate() || object.keep_resident() != keep_pass {
+                if !object.idle_reclaim_candidate()
+                    || object.keep_resident() != keep_pass
+                    || !reclaimable_aliases(inner, bo)
+                {
                     return Ok(true);
                 }
                 {

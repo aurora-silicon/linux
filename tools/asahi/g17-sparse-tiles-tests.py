@@ -291,7 +291,7 @@ def main() -> int:
 
     has_g17_route = (
         'reg_data.gpu.as_any().is::<crate::g17::Gpu>()' in file_text
-        and 'return Self::vm_bind_g17(data, file);' in file_text
+        and 'return Self::vm_bind_g17(data, file, reg_data.gpu.sparse_tiles());' in file_text
     )
     if args.mutation == 'drop-g17-route':
         has_g17_route = False

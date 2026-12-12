@@ -734,6 +734,43 @@ static void isp_test_call_size_table(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, isp->num_presets, ARRAY_SIZE(isp_call_sizes) + 1);
 }
 
+static void isp_test_uncropped_frame_bounds(struct kunit *test)
+{
+	static const struct {
+		struct coord input, reply;
+		unsigned int count;
+	} cases[] = {
+		/* A rejected frame leaves just the source and square crop. */
+		{ { 3040, 5760 }, { 3200, 5760 }, 2 },
+		{ { 3040, 5760 }, { 3040, 6000 }, 2 },
+		{ { 16386, 5760 }, { 16386, 5760 }, 2 },
+		{ { 3040, 32772 }, { 3040, 32772 }, 2 },
+		{ { 3040, 5760 }, { 3040, 5760 }, 3 },
+	};
+	struct apple_isp *isp = isp_test_capture_alloc(test);
+	struct isp_sensor_config cached = {};
+	struct cmd_ch_camera_config *cfg = (void *)cached.reply;
+	struct isp_preset source = {
+		.output_dim = { 640, 480 }, .crop_size = { 640, 480 },
+	};
+
+	isp->sensor_configs = &cached;
+	isp->num_sensor_configs = 1;
+	for (unsigned int i = 0; i < ARRAY_SIZE(cases); i++) {
+		source.input_dim = cases[i].input;
+		isp->presets = &source;
+		isp->num_presets = 1;
+		cfg->in_width = cases[i].reply.x;
+		cfg->in_height = cases[i].reply.y;
+		cfg->in_width2 = cfg->in_width;
+		cfg->in_height2 = cfg->in_height / 2;
+		KUNIT_ASSERT_EQ(test, isp_add_call_sizes(isp), 0);
+		KUNIT_ASSERT_EQ(test, isp->num_presets, cases[i].count);
+	}
+	KUNIT_EXPECT_EQ(test, isp->presets[2].output_dim.x, 3040);
+	KUNIT_EXPECT_EQ(test, isp->presets[2].output_dim.y, 2880);
+}
+
 static void isp_test_call_size_capabilities(struct kunit *test)
 {
 	struct apple_isp *isp = isp_test_capture_alloc(test);
@@ -1441,6 +1478,13 @@ static void isp_test_unit_shading(struct kunit *test)
 		lsc.x_coords[2] = lsc.x_coords[1];
 		KUNIT_EXPECT_FALSE(test, isp_setfile_unit_shading(isp, data, len, &lsc, 0));
 		lsc.x_coords[2] = coords[2];
+		lsc.y_coords[2] = lsc.y_coords[1];
+		KUNIT_EXPECT_FALSE(test, isp_setfile_unit_shading(isp, data, len, &lsc, 0));
+		lsc.y_coords[2] = coords[2];
+		KUNIT_EXPECT_FALSE(test, isp_setfile_unit_shading(isp, data, 0, &lsc, 0));
+		lsc.valid = false;
+		KUNIT_EXPECT_FALSE(test, isp_setfile_unit_shading(isp, data, len, &lsc, 0));
+		lsc.valid = true;
 		/* a shading centre below the frame */
 		KUNIT_EXPECT_FALSE(test, isp_setfile_unit_shading(isp, data, len, &lsc, 600));
 		nvm[3 * ISP_TEST_US_N + 7] = cpu_to_le16(0xfc00);
@@ -1552,16 +1596,26 @@ static void isp_test_mlvnr_config_switch(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.mode, 2);
 	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.enter_gain, 0);
 	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.exit_gain, 0);
+	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.enter_fps, 30);
 	KUNIT_EXPECT_EQ(test, cap.sharpness_calls, 1);
 	KUNIT_EXPECT_EQ(test, cap.last_sharpness.strength, ISP_MLVNR_SHARPNESS);
+
+	/* Desk View passes its own frame rate to MLVNR rather than main's. */
+	isp->has_desk_view = true;
+	isp->desk_frame_rate = 25;
+	isp->active_vbq = &isp->desk_vbq;
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_mlvnr(isp, 0, true), 0);
+	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.enter_fps, 25);
+	isp->active_vbq = NULL;
+	isp->has_desk_view = false;
 
 	/* After an endpoint failure, keep binned config and restore sharpness. */
 	isp->ane_failed = true;
 	KUNIT_EXPECT_FALSE(test, isp_resolve_mlvnr_preset(isp, &binned, &active));
 	KUNIT_EXPECT_EQ(test, active.index, 8);
 	KUNIT_EXPECT_EQ(test, isp_ch_configure_mlvnr(isp, 0, false), 0);
-	KUNIT_EXPECT_EQ(test, cap.mlvnr_calls, 1);
-	KUNIT_EXPECT_EQ(test, cap.sharpness_calls, 2);
+	KUNIT_EXPECT_EQ(test, cap.mlvnr_calls, 2);
+	KUNIT_EXPECT_EQ(test, cap.sharpness_calls, 3);
 	KUNIT_EXPECT_EQ(test, cap.last_sharpness.strength, ISP_DEFAULT_SHARPNESS);
 	isp->ane_failed = false;
 
@@ -1570,9 +1624,9 @@ static void isp_test_mlvnr_config_switch(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, isp_resolve_mlvnr_preset(isp, &binned, &active));
 	KUNIT_EXPECT_EQ(test, active.index, 8);
 	KUNIT_EXPECT_EQ(test, isp_ch_configure_mlvnr(isp, 0, false), 0);
-	KUNIT_EXPECT_EQ(test, cap.mlvnr_calls, 2);
+	KUNIT_EXPECT_EQ(test, cap.mlvnr_calls, 3);
 	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.mode, 0);
-	KUNIT_EXPECT_EQ(test, cap.sharpness_calls, 3);
+	KUNIT_EXPECT_EQ(test, cap.sharpness_calls, 4);
 	KUNIT_EXPECT_EQ(test, cap.last_sharpness.strength, ISP_DEFAULT_SHARPNESS);
 }
 
@@ -1653,6 +1707,15 @@ static void isp_test_face_detection_gate(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, isp->face_detection);
 	KUNIT_EXPECT_EQ(test, enables, 1);
 	KUNIT_ASSERT_EQ(test, v4l2_ctrl_s_ctrl(isp->face_detect, 1), 0);
+
+	/* Desk View skips face detection even when the control is enabled. */
+	isp->has_desk_view = true;
+	isp->active_vbq = &isp->desk_vbq;
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_face_detection(isp, 0), 0);
+	KUNIT_EXPECT_FALSE(test, isp->face_detection);
+	KUNIT_EXPECT_EQ(test, enables, 1);
+	isp->active_vbq = NULL;
+	isp->has_desk_view = false;
 
 	/* Older firmware is left as it was. */
 	isp->hw = &hw_legacy;
@@ -1800,11 +1863,53 @@ static void isp_test_desk_view_commands(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, trace->word[i][0], 30U * ISP_FRAME_RATE_SCALE);
 }
 
+static void isp_test_fast_60fps_crop_and_mlvnr(struct kunit *test)
+{
+	static const struct apple_isp_hw hw_t8132 = {
+		.gen = ISP_GEN_T6040,
+		.fw_abi = ISP_FW_ABI_H17,
+		.scl1 = true,
+		.meta_size = ISP_META_SIZE_T8140,
+		.fps60 = true,
+	};
+	struct apple_isp *isp = isp_test_nv12_alloc(test, ISP_IMX958_2224_01);
+	struct isp_test_nv12_trace *trace;
+	struct isp_preset fast;
+	int i;
+
+	isp->hw = &hw_t8132;
+	isp->cmd_virt = kunit_kzalloc(test, 0x400, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, isp->cmd_virt);
+	trace = kunit_kzalloc(test, sizeof(*trace), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, trace);
+	test->priv = trace;
+
+	/* 60 fps uses the same undistorted 2688x1512 crop as config 6 1080p. */
+	KUNIT_ASSERT_TRUE(test, isp_cut_fast(isp, (struct coord){ 1920, 1080 }, &fast));
+	KUNIT_EXPECT_EQ(test, fast.index, 7U);
+	KUNIT_EXPECT_EQ(test, fast.crop_offset.x, 176U);
+	KUNIT_EXPECT_EQ(test, fast.crop_offset.y, 684U);
+	KUNIT_EXPECT_EQ(test, fast.crop_size.x, 2688U);
+	KUNIT_EXPECT_EQ(test, fast.crop_size.y, 1512U);
+
+	/* 60 fps disables MLVNR and keeps default sharpness even with ANE up. */
+	isp->ane_set = true;
+	isp->frame_rate = 60;
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), 0);
+	i = isp_test_find(trace, CISP_CMD_APPLE_CH_MLVNR_MODE_CONFIG_SET);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][0], 0U);
+	i = isp_test_find(trace, CISP_CMD_CH_SHARPNESS_SET);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][1], ISP_DEFAULT_SHARPNESS);
+}
+
 static struct kunit_case isp_cam_test_cases[] = {
 	KUNIT_CASE(isp_test_call_crop),
 	KUNIT_CASE(isp_test_call_crop_bounds),
 	KUNIT_CASE(isp_test_call_size_table),
 	KUNIT_CASE(isp_test_call_size_capabilities),
+	KUNIT_CASE(isp_test_uncropped_frame_bounds),
 	KUNIT_CASE(isp_test_setfile_failure_stops_setup),
 	KUNIT_CASE(isp_test_optional_setfile_continues_setup),
 	KUNIT_CASE(isp_test_command_ack_failures),
@@ -1838,6 +1943,7 @@ static struct kunit_case isp_cam_test_cases[] = {
 	KUNIT_CASE(isp_test_unit_shading),
 	KUNIT_CASE(isp_test_desk_view_preset),
 	KUNIT_CASE(isp_test_desk_view_commands),
+	KUNIT_CASE(isp_test_fast_60fps_crop_and_mlvnr),
 	{}
 };
 

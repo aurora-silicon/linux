@@ -847,7 +847,7 @@ impl Vm {
         // mm::Node and are untouched; GPUVM's embedded kernel cutout is skipped.
         // Closed admission and zero accepted jobs make whole-node teardown safe.
         let mut inner = self.gpuvm.lock_inner();
-        let result = inner.unmap_all(VmInner::unmap_gpuva);
+        let result = inner.with_deferred_tlbi(|inner| inner.unmap_all(VmInner::unmap_gpuva));
         if result.is_ok() {
             self.untrack_shared_range(user.start, user.end - user.start);
         }
@@ -901,6 +901,23 @@ impl Drop for VmJobGuard {
 }
 
 impl Vm {
+    fn drain_unmaps(&self, unmaps: &mut [bind::PreparedUserUnmap]) -> Result {
+        if unmaps.is_empty() {
+            return Ok(());
+        }
+        let mut inner = self.gpuvm.lock_inner();
+        inner.with_deferred_tlbi(|inner| {
+            let mut first_error = None;
+            for unmap in unmaps {
+                if let Err(error) = self.unmap_prepared_locked(inner, unmap) {
+                    // Keep retiring accepted ranges after a failed one.
+                    first_error.get_or_insert(error);
+                }
+            }
+            first_error.map_or(Ok(()), Err)
+        })
+    }
+
     /// Admission stays closed to new jobs while the exec lock is acquired for cleanup.
     /// Recheck queued cleanup and reopen under the same lock used to append it.
     fn drain_mappings(&self, lifetime: &VmLifetime) {
@@ -909,7 +926,7 @@ impl Vm {
         let mut failure = None;
         loop {
             let close = state.close_ranges.take();
-            let unmaps = core::mem::take(&mut state.unmaps);
+            let mut unmaps = core::mem::take(&mut state.unmaps);
             let objects = core::mem::take(&mut state.objects);
             drop(state);
             if let Some((user, kernel)) = close {
@@ -917,14 +934,11 @@ impl Vm {
                     failure.get_or_insert(error);
                     pr_err!("MMU: deferred VM close failed\n");
                 }
-            } else {
-                for mut unmap in unmaps {
-                    if let Err(error) = self.unmap_prepared_cleanup(&mut unmap) {
-                        failure.get_or_insert(error);
-                        pr_err!("MMU: deferred user unmap failed\n");
-                    }
-                }
+            } else if let Err(error) = self.drain_unmaps(&mut unmaps) {
+                failure.get_or_insert(error);
+                pr_err!("MMU: deferred user unmap failed\n");
             }
+            drop(unmaps);
             for object in objects {
                 if let Err(error) = self.drop_mappings_before(&object.gem, object.bind_sequence) {
                     failure.get_or_insert(error);

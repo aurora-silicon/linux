@@ -193,12 +193,102 @@ static void apple_g17_hardirq_fast_defer_and_flood_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx.slow_calls, 0U);
 }
 
+struct apple_v4_burst_ctx {
+	struct apple_mbox_msg seen[8];
+	unsigned int count;
+	unsigned int remaining;
+};
+
+static void apple_v4_burst_load(struct apple_mbox *mbox, unsigned int idx)
+{
+	writeq(0x1000ULL + idx, mbox->regs + mbox->hw->i2a_recv0);
+	writeq(0x20U + idx, mbox->regs + mbox->hw->i2a_recv1);
+	writel(0, mbox->regs + mbox->hw->i2a_control);
+}
+
+static void apple_v4_burst_rx(struct apple_mbox *mbox,
+			      struct apple_mbox_msg msg, void *cookie)
+{
+	struct apple_v4_burst_ctx *ctx = cookie;
+
+	if (ctx->count < ARRAY_SIZE(ctx->seen))
+		ctx->seen[ctx->count] = msg;
+	ctx->count++;
+	ctx->remaining--;
+	if (ctx->remaining)
+		apple_v4_burst_load(mbox, ctx->count);
+	else
+		writel(mbox->hw->control_empty, mbox->regs + mbox->hw->i2a_control);
+}
+
+static void apple_v4_outer_lock_drain_test(struct kunit *test)
+{
+	struct apple_mbox mbox_m3 = { .hw = &apple_mbox_m3_hw };
+	struct apple_mbox mbox_g17 = {
+		.hw = &apple_mbox_t8140_ascwrap_v6_hw,
+		.ascwrap_v6 = { .role = APPLE_MBOX_ASCWRAP_V6_ROLE_GFX },
+	};
+	struct apple_mbox mbox_threaded = {
+		.hw = &apple_mbox_asc_hw,
+		.rx_threaded = true,
+	};
+	struct apple_v4_burst_ctx ctx = { .remaining = 8 };
+	struct apple_mbox mbox = {
+		.hw = &apple_mbox_asc_hw,
+		.rx = apple_v4_burst_rx,
+		.cookie = &ctx,
+		.active = true,
+	};
+	struct apple_mbox_msg popped;
+	void *regs = kunit_kzalloc(test, APPLE_ASC_MBOX_I2A_RECV1 + sizeof(u64),
+				   GFP_KERNEL);
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	mbox.regs = (void __iomem *)regs;
+	spin_lock_init(&mbox.rx_lock);
+	raw_spin_lock_init(&mbox.rx_hw_lock);
+
+	KUNIT_EXPECT_TRUE(test, apple_mbox_rx_uses_outer_lock(&mbox));
+	KUNIT_EXPECT_FALSE(test, apple_mbox_rx_uses_outer_lock(&mbox_m3));
+	KUNIT_EXPECT_FALSE(test, apple_mbox_rx_uses_outer_lock(&mbox_g17));
+	KUNIT_EXPECT_FALSE(test, apple_mbox_rx_uses_outer_lock(&mbox_threaded));
+
+	/* Drain an 8-message ASC v4 burst in FIFO order under rx_lock alone. */
+	apple_v4_burst_load(&mbox, 0);
+	KUNIT_EXPECT_EQ(test, apple_mbox_recv_irq(0, &mbox), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, ctx.count, 8U);
+	for (i = 0; i < 8; i++) {
+		KUNIT_EXPECT_EQ(test, ctx.seen[i].msg0, 0x1000ULL + i);
+		KUNIT_EXPECT_EQ(test, ctx.seen[i].msg1, 0x20U + i);
+	}
+	/* Empty FIFO returns 0 on explicit poll, poll_one, and recv_nowait. */
+	KUNIT_EXPECT_EQ(test, apple_mbox_poll(&mbox), 0);
+	KUNIT_EXPECT_EQ(test, apple_mbox_poll_one(&mbox), 0);
+	KUNIT_EXPECT_EQ(test, apple_mbox_recv_nowait(&mbox, &popped), 0);
+
+	/* poll_one and recv_nowait each pop one message cleanly on ASC v4. */
+	ctx.count = 0;
+	ctx.remaining = 1;
+	apple_v4_burst_load(&mbox, 3);
+	KUNIT_EXPECT_EQ(test, apple_mbox_poll_one(&mbox), 1);
+	KUNIT_EXPECT_EQ(test, ctx.count, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.seen[0].msg0, 0x1003ULL);
+	KUNIT_EXPECT_EQ(test, ctx.seen[0].msg1, 0x23U);
+
+	apple_v4_burst_load(&mbox, 5);
+	KUNIT_EXPECT_EQ(test, apple_mbox_recv_nowait(&mbox, &popped), 1);
+	KUNIT_EXPECT_EQ(test, popped.msg0, 0x1005ULL);
+	KUNIT_EXPECT_EQ(test, popped.msg1, 0x25U);
+}
+
 static struct kunit_case apple_g17_stall_cases[] = {
 	KUNIT_CASE(apple_g17_rx_flood_bounded_test),
 	KUNIT_CASE(apple_g17_hardirq_fast_defer_and_flood_test),
 	KUNIT_CASE(apple_g17_v8_excluded_test),
 	KUNIT_CASE(apple_g17_tx_stall_bounded_test),
 	KUNIT_CASE(apple_g17_rx_util_min_test),
+	KUNIT_CASE(apple_v4_outer_lock_drain_test),
 	{ }
 };
 static struct kunit_suite apple_g17_stall_suite = {

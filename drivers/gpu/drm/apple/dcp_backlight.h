@@ -319,7 +319,12 @@ static inline int dcp_bl_dpms(struct dcp_backlight_state *state, bool on)
 /*
  * Desktop 26.x power cycles reset the deferred retry budget as dcp_bl_dpms()
  * does, while keeping an uncontrolled inherited/default level untouched until
- * userspace chooses one.
+ * userspace chooses one.  A power change jumps; a target chosen while off is
+ * restored on enable.  The power-on that ends a system sleep comes before the
+ * backlight core's resume clears its suspend and blank marks: the first
+ * present would carry 0 nits, and the firmware turns the backlight on at that
+ * level.  Light it now, as dcp_bl_wake_lit() does on firmware 27; the core's
+ * resume then changes nothing, or restores a blank of the user's own.
  */
 static inline void dcp_bl_desktop_power(struct dcp_backlight_state *state,
 					bool on)
@@ -329,6 +334,12 @@ static inline void dcp_bl_desktop_power(struct dcp_backlight_state *state,
 	state->retries = 0;
 	state->retry_report = false;
 	state->dpms_off = !on;
+	if (on && state->suspended) {
+		/* As dcp_bl_wake_lit(): the core's resume that follows is no request. */
+		state->wake_resume_pending = true;
+		state->suspended = false;
+		state->core_blank = false;
+	}
 	if (state->controlled)
 		dcp_bl_jump(state);
 }

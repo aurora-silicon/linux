@@ -527,8 +527,6 @@
 		             <AIC_IRQ 197 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 311 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 198 IRQ_TYPE_LEVEL_HIGH>;
-		/* Shared status windows do not grant AP ownership. */
-		status = "disabled";
 	};
 
 	aop2_secure_mbox: mailbox@5e067c000 {
@@ -606,7 +604,11 @@
 		             <AIC_IRQ 134 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 1056 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 1142 IRQ_TYPE_LEVEL_HIGH>;
-		/* Shared status windows do not grant AP ownership. */
+		/*
+		 * Source 0 (PMGR +0x38090/+0x76000) stays asserted at cold boot
+		 * after W1C acknowledge; keep disabled until its clear path is
+		 * qualified.
+		 */
 		status = "disabled";
 	};
 

@@ -12,6 +12,7 @@
 #include <linux/thunderbolt.h>
 
 struct tb_port;
+struct tb_switch;
 
 enum nhi_fw_mode {
 	NHI_FW_SAFE_MODE,
@@ -87,7 +88,20 @@ struct tb_nhi_ring_layout {
  *			    paths and adapters have been enabled, including
  *			    adoption of an enabled tunnel at domain startup
  * @pci_tunnel_deactivate: Release native host state acquired by the
- *			  PCIe post-activation hook
+ *			  PCIe post-activation hook. Both run with tb->lock
+ *			  held, so neither may wait for PCI function drivers
+ *			  to probe or unbind: a network driver takes
+ *			  rtnl_mutex, which thunderbolt_net holds while it
+ *			  takes tb->lock.
+ * @pci_tunnel_disapprove_begin: Run without tb->lock, and outside the
+ *				 authorized attribute's active protection,
+ *				 before router @sw's authorization is
+ *				 withdrawn, while its PCIe tunnel is still up:
+ *				 the host can drop what it enumerated behind
+ *				 that tunnel in order. Returns whether
+ *				 @pci_tunnel_disapprove_end must follow.
+ * @pci_tunnel_disapprove_end: Run without tb->lock after that, whether or
+ *			       not the authorization was withdrawn
  * @usb3_tunnel_changed: NHI specific hook run after the host router's USB3
  *			 tunnel has been enabled (@active), including adoption
  *			 of an enabled tunnel at domain startup, and before it
@@ -150,6 +164,8 @@ struct tb_nhi_ops {
 	void (*ring_configure)(struct tb_ring *ring, u32 flags, u32 e2e_flags);
 	int (*pci_tunnel_pre_activate)(struct tb_nhi *nhi);
 	int (*pci_tunnel_post_activate)(struct tb_nhi *nhi);
+	bool (*pci_tunnel_disapprove_begin)(struct tb_nhi *nhi, struct tb_switch *sw);
+	void (*pci_tunnel_disapprove_end)(struct tb_nhi *nhi, struct tb_switch *sw);
 	int (*pci_tunnel_deactivate)(struct tb_nhi *nhi);
 	int (*usb3_tunnel_changed)(struct tb_nhi *nhi, bool active);
 	int (*dp_tunnel_pre_activate)(struct tb_nhi *nhi, struct tb_port *in,

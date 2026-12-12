@@ -109,6 +109,10 @@ def build_harness(mutation=None):
         parked_impl = parked_impl.replace('packet.context.inc_render_active();', '', 1)
         parked_drop = parked_drop.replace('self.packet.context.dec_render_active();', '', 1)
         replay_fn = replay_fn.replace('let parked = ParkedReplay::new(packet.clone());', '', 1)
+    elif mutation == 'zero-seq-render-merge':
+        target = 'direct_frontier.insert_kick_order(*dep)'
+        assert direct_fn.count(target) == 1, 'mutation target missing in compute_direct()'
+        direct_fn = direct_fn.replace(target, 'direct_frontier.insert(0, *dep)', 1)
 
     no_render_seen_bail = '|| self.context.render_seen()' not in direct_fn
     park_handoff_ok = ordered_ok(
@@ -128,7 +132,7 @@ def build_harness(mutation=None):
         'firmware.recovery.pending()',
         'firmware.queues.render.replay_parked()',
         'firmware.queues.render_prefix(self.owner, packet)',
-        'direct_frontier.insert(0, *dep)',
+        'direct_frontier.insert_kick_order(*dep)',
         'let mut queue = target_cell.lock()?;',
         'queue.publish(',
         'direct_frontier.as_slice(),',
@@ -455,6 +459,7 @@ def main():
         'ignore-replay-parked',
         'drop-active-dec',
         'drop-count-on-park',
+        'zero-seq-render-merge',
     ])
     args = parser.parse_args()
     src = build_harness(args.mutation)

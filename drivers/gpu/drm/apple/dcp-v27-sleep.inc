@@ -502,8 +502,6 @@ static int dcp_v27_rtkit_cycle(struct apple_dcp *dcp, unsigned int pause_ms)
 static bool dcp_v27_sleep_selected(struct apple_dcp *dcp)
 {
 	return apple_sleep_v27_late() && dcp->v27_sleep_transport &&
-		(of_device_is_compatible(dcp->dev->of_node, "apple,t6050-dcp") ||
-		 of_device_is_compatible(dcp->dev->of_node, "apple,t6050-dcpext")) &&
 		dcp->hw.adopt_live_session && dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
 		dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_DEFAULT;
 }
@@ -514,8 +512,7 @@ static bool dcp_v27_sleep_active(struct apple_dcp *dcp)
 }
 static bool dcp_v27_external(struct apple_dcp *dcp)
 {
-	/* dcp->external is a T6030 policy flag; a T6050 DCPEXT is known by its compatible. */
-	return of_device_is_compatible(dcp->dev->of_node, "apple,t6050-dcpext");
+	return dcp->hw.external_processor;
 }
 static void dcp_v27_sleep_invalidate(struct apple_dcp *dcp)
 {
@@ -2693,6 +2690,7 @@ static void dcp_v27_dpms_off_locked(struct apple_dcp *dcp)
 	    READ_ONCE(dcp->crashed))
 		return;
 
+	iomfb_edr_wind_down_v27(dcp);
 	iomfb_pause_presentation(dcp, true);
 	ret = iomfb_queue_settle(dcp, msecs_to_jiffies(500));
 	if (ret) {
@@ -2709,6 +2707,7 @@ static void dcp_v27_dpms_off_locked(struct apple_dcp *dcp)
 		 * so the next enable or PM handoff reconciles via A484(1).
 		 */
 		dev_warn(dcp->dev, "V27 DPMS off: plain A484(0) timed out; deferring recovery to wake\n");
+		iomfb_edr_poweroff_v27(dcp);
 		WRITE_ONCE(dcp->v27_dpms_soft_off, true);
 		WRITE_ONCE(dcp->v27_dpms_uncertain, true);
 		return;

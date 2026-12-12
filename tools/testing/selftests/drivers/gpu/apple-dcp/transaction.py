@@ -85,8 +85,11 @@ def controls(ROOT):
     #define symbol_put(fn) ((void)0)
     struct typec_displayport_data { u32 status,conf; };
     static int gpiod_get_value_cansleep(void *p);
-    static int dcp_dpxbar_preselect(struct mux_control *m,int s) { (void)m;(void)s;return 0; }
-    static int dcp_dpxbar_tunnel_select_source(struct mux_control *m,int s) { (void)m;(void)s;return 0; }
+    static int preselect_error;
+    static int dcp_dpxbar_preselect(struct mux_control *m,int s) { (void)m;(void)s;return preselect_error; }
+    static int tunnel_source_resets;
+    static struct mux_control *tunnel_source_reset_mux;
+    static int dcp_dpxbar_tunnel_select_source(struct mux_control *m,int s) { if (s == -1) { tunnel_source_resets++; tunnel_source_reset_mux = m; } return 0; }
     static int __attribute__((unused)) apple_atc_dp_tunnel_rate(void *p,unsigned n,unsigned rate) { (void)p;(void)n;(void)rate;return 0; }
     static int xbar_error __attribute__((unused)),xbar_calls;
 static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar_calls++;return xbar_error; }
@@ -109,9 +112,9 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
     static int dcp_dptx_connect_oob(void *dev,unsigned n) { (void)dev;(void)n;connect_calls++;display.external_cable=true;display.dptxport[0].connected=true;display.typec_cable_connected=true;connector.connected=true;return 0; }
     static void dcp_retrain_oob(struct connector *c) { (void)c; }
     static bool dcp_typec_sink_relink(struct apple_dcp *d) { (void)d;return false; }
-    /* An M1/M2 crossbar is not the T8142 or T6041 layout, and an M1/M2 port has no fixed-CRTC connectors. */
-    static bool dcp_xbar_t8142(struct mux_control *m) { (void)m;return false; }
-    static bool dcp_xbar_t6041(struct mux_control *m) { (void)m;return false; }
+    /* An M1/M2 crossbar supports preselect, and an M1/M2 port has no fixed-CRTC connectors. */
+    static bool xbar_idle_unselected;
+    static bool dcp_dpxbar_idle_unselected(struct mux_control *m) { (void)m;return xbar_idle_unselected; }
     static bool dcp_typec_fixed_crtcs(void) { return false; }
     /* Deactivation retires queued DP IN events and drains their work. */
     static int tb_event_cancels;
@@ -242,6 +245,18 @@ static int late_finish_error(struct typec_mux_dev *m,struct typec_mux_state *s) 
       phy_provider.finish=NULL;
       assert(typec_mux_set(&mux,&safe)==0&&!port.owner&&!port.safe_pending&&xbar_calls==1);
      }
+     if(argv[1][0]=='t') {
+      struct mux_control tunnel_xbar={0};
+      preselect_error=-EOPNOTSUPP;xbar_idle_unselected=false;
+      route.active_xbar=&tunnel_xbar;route.tunnel=true;route.xbar_up=false;route.mux_index=1;
+      assert(dcp_typec_route_deactivate(&route)==-EOPNOTSUPP);
+      assert(route.deactivate_error==-EOPNOTSUPP&&route.selected&&route.tunnel&&tunnel_source_resets==0);
+      initial(&c);preselect_error=-EOPNOTSUPP;xbar_idle_unselected=true;
+      route.active_xbar=&tunnel_xbar;route.tunnel=true;route.xbar_up=false;route.mux_index=1;
+      assert(dcp_typec_route_deactivate(&route)==0);
+      assert(!route.deactivate_error&&!route.selected&&!route.tunnel&&!route.active_xbar&&tunnel_source_resets==1&&tunnel_source_reset_mux==&tunnel_xbar);
+      puts("PASS never-activated tunnel releases pipeline and resets T602X source selector when idle_unselected");
+     }
      return 0;
     }
     '''
@@ -253,6 +268,7 @@ static int late_finish_error(struct typec_mux_dev *m,struct typec_mux_state *s) 
     check('failed-safe-allows-new-dp-admission',actual,(('dp',),))
     check('altmode-safe-skips-quiescence',actual,(('altmode',),))
     check('connected-irq-hpd-to-firmware',actual,(('irq',),))
+    check('never-activated-tunnel-idle-unselected',actual,(('tunnel-idle',),))
 
     # Exact production dcp_dptx_sink_irq(): passed-through, reconnect fallback,
     # disconnect-error stop, and no-link/unavailable guards.

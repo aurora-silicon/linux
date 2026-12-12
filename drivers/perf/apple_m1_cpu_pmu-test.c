@@ -164,6 +164,10 @@ static const struct m1pmu_test_variant m1pmu_test_variants[] = {
 	  m3_pmu_map_event, m3_pmu_get_event_idx, m3_pmu_map_pmuv3_event,
 	  m4_pmu_enable_event, m1_pmu_reset, &m3_pmu_events_attr_group,
 	  &m4_pmu_format_attr_group, ARMPMU_EVT_63BIT },
+	{ "apple,t6031-pmu", "apple_t6031_pmu", GENMASK(9, 0),
+	  m3_pmu_map_event, m3_pmu_get_event_idx, m3_pmu_map_pmuv3_event,
+	  m4_pmu_enable_event, m1_pmu_reset, &m3_pmu_events_attr_group,
+	  &m4_pmu_format_attr_group, ARMPMU_EVT_63BIT },
 	{ "apple,t8122-pmu", "apple_t8122_pmu", GENMASK(9, 0),
 	  m3_pmu_map_event, m3_pmu_get_event_idx, m3_pmu_map_pmuv3_event,
 	  m4_pmu_enable_event, m1_pmu_reset, &m3_pmu_events_attr_group,
@@ -637,6 +641,7 @@ static void m1pmu_test_m3(struct kunit *test)
 {
 	static const char *const compats[] = {
 		"apple,t6030-pmu",
+		"apple,t6031-pmu",
 		"apple,t8122-pmu",
 	};
 	size_t c;

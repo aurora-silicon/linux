@@ -372,7 +372,6 @@ impl Registry {
         vm: &mmu::Vm,
         aliases: &[ClientAlias],
     ) -> Result<(KVec<mmu::KernelMapping>, KVec<Range<u64>>)> {
-        let mut mappings = KVec::with_capacity(aliases.len() + 1, GFP_KERNEL)?;
         // Every M4 client root owns a fresh zeroed 64 KiB context store. It is not a
         // shared firmware object and cannot alias another client's context. The mapping
         // retains its GEM pin until all queues/jobs and deferred closes have retired.
@@ -380,28 +379,31 @@ impl Registry {
         let registered = context.gem.dev().registration_guard().ok_or(ENODEV)?;
         let parent: &kernel::platform::Device<kernel::device::Bound> = registered.as_ref();
         gem::prepare_new_object(&context.gem, parent.as_ref())?;
-        mappings.push(
-            vm.map_at(
+        // One exec lock for the context and every alias. Each mapping pins its own GEM; on a
+        // failure the partial mappings drop after the exec lock is released, and an adopted
+        // tree that failed retains its node (mmu::Vm::map_at_many).
+        let mut maps = KVec::with_capacity(aliases.len() + 1, GFP_KERNEL)?;
+        maps.push(
+            (
                 0x1000000000,
                 0x10000,
-                &context.gem,
+                &*context.gem,
                 mmu::Prot::from_pte(hw::pte::LEAF_NC),
-                false,
-            )?,
+            ),
             GFP_KERNEL,
         )?;
         for alias in aliases {
-            mappings.push(
-                vm.map_at(
+            maps.push(
+                (
                     alias.gva,
                     alias.size,
-                    &alias.gem,
+                    &*alias.gem,
                     mmu::Prot::from_pte(alias.leaf),
-                    false,
-                )?,
+                ),
                 GFP_KERNEL,
             )?;
         }
+        let mappings = vm.map_at_many(&maps)?;
         let ranges = reserved_ranges();
         let mut reserved = KVec::with_capacity(ranges.len(), GFP_KERNEL)?;
         for range in ranges {

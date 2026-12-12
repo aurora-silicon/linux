@@ -356,6 +356,7 @@ static void apple_pcie_port_writel(struct apple_pcie_port *p, u32 v, unsigned o)
 static void apple_pcie_tunnel_stop(struct apple_pcie_port *p) { (void)p; pci_tunnel_stops++; }
 static void apple_pcie_rid2sid_write(struct apple_pcie_port *p, int slot, u32 v) { (void)p; (void)slot; (void)v; abort(); }
 static void apple_pcie_port_unregister_irqs(struct apple_pcie_port *p) { (void)p; }
+static void apple_pcie_port_storm_cancel(struct apple_pcie_port *p) { (void)p; }
 static void irq_set_chained_handler(unsigned i, void *f) { (void)i; (void)f; }
 static void synchronize_rcu(void) {}
 static void irq_dispose_mapping(unsigned i) { (void)i; }

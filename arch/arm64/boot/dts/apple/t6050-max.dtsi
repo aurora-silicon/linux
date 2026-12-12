@@ -546,3 +546,5 @@
 		};
 	};
 };
+
+#include "t6050-cpu-thermal.dtsi"

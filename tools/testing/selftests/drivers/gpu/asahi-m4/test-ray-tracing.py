@@ -158,6 +158,7 @@ mod fw {
     #[path = "@BACKEND@/fw/work.rs"] pub mod work;
 }
 #[path = "@BACKEND@/encode.rs"] mod encode;
+#[path = "@BACKEND@/../rt_scs.rs"] mod rt_scs;
 #[path = "@BACKEND@/rt.rs"] mod rt;
 #[path = "@BACKEND@/recovery/logic.rs"] mod logic;
 use encode::{ComputeRt, StageRt};
@@ -451,11 +452,11 @@ fn scratch_requests_follow_the_gen1_section_model() {
 #[test]
 fn scs_sizing_is_the_m4_pro_formula_in_whole_rows() {
     // Per core: pages + ceil(pages / 256) + 8.
-    assert_eq!(rt::extra_pages(10, 791), Ok(10 * (791 + 4 + 8)));
-    assert_eq!(rt::extra_pages(10, 256), Ok(10 * (256 + 1 + 8)));
-    assert_eq!(rt::extra_pages(10, 257), Ok(10 * (257 + 2 + 8)));
-    assert_eq!(rt::extra_pages(10, 0), Ok(0));
-    assert_eq!(rt::extra_pages(0, 791), Err(EINVAL));
+    assert_eq!(rt_scs::extra_pages(10, 791), Ok(10 * (791 + 4 + 8)));
+    assert_eq!(rt_scs::extra_pages(10, 256), Ok(10 * (256 + 1 + 8)));
+    assert_eq!(rt_scs::extra_pages(10, 257), Ok(10 * (257 + 2 + 8)));
+    assert_eq!(rt_scs::extra_pages(10, 0), Ok(0));
+    assert_eq!(rt_scs::extra_pages(0, 791), Err(EINVAL));
     assert_eq!(rt::required_seeds(10, &[]), Ok(8192));
     assert_eq!(rt::required_seeds(10, &[0, 0]), Ok(8192));
     // Mesa's three T1 layouts on a 10-core M4: base 8192 + 10 x (pages + pages/256 + 8).
@@ -498,7 +499,7 @@ fn scs_sizing_is_the_m4_pro_formula_in_whole_rows() {
     for cores in 1..=10 { for pages in [89u16, 200, 500, 791, 1000] {
         if let Ok(seeds) = rt::required_seeds(cores, &[pages]) {
             assert_eq!(seeds % rt::SEEDS_PER_ROW, 0);
-            assert!(u64::from(seeds) >= 8192 + rt::extra_pages(cores, pages).unwrap() && seeds <= rt::MAX_SCS_SEEDS);
+            assert!(u64::from(seeds) >= 8192 + rt_scs::extra_pages(cores, pages).unwrap() && seeds <= rt::MAX_SCS_SEEDS);
         }
     }}
 }

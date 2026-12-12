@@ -836,8 +836,32 @@ allOf:
           items:
             - const: clock-154
             - const: clock-194
-        apple,clock-ids: false
         apple,firmware-physical-regs: false
+  # The T8140 DCP's two clocks are its disp0 provider clocks 0x154 and 0x194
+  # (ADT /arm-io/disp0 clock-ids): firmware 27 asks for them by index in
+  # this order. Other DCPs with these clock names have no provider clocks.
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,t8140-dcp
+    then:
+      properties:
+        apple,clock-ids:
+          items:
+            - const: 0x154
+            - const: 0x194
+    else:
+      if:
+        not:
+          properties:
+            compatible:
+              contains:
+                enum: ['apple,t6050-dcp', 'apple,t6050-dcpext',
+                       'apple,t8142-dcp', 'apple,t8142-dcpext']
+      then:
+        properties:
+          apple,clock-ids: false
   # T8142 runs both 26.x and 27.0 DCP firmware. The 26.x paths use the first
   # clock; firmware 27 asks for the provider clocks of apple,clock-ids by
   # index, as firmware-0 and firmware-1.

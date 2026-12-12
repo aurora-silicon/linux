@@ -51,6 +51,7 @@
 		      <0x5 0x01100000 0x0 0x10000>;
 		reg-names = "code", "sram", "mbox", "ctrl";
 		iommus = <&avd_dart 0>, <&avd_dart 1>, <&avd_dart 2>;
+		dma-coherent;
 	};
 
 };

@@ -1457,8 +1457,13 @@ static void apple_smc_dark_wake(struct apple_smc *smc)
 		smc->dark_wakes++;
 		return;
 	}
-	/* Without a sleep policy, honor the sleep driver's PMGR SMC-only classification. */
-	if (!smc->sleep_policy && !apple_sleep_wake_smc_only())
+	/*
+	 * Honor the sleep driver's PMGR classification, with or without a sleep policy: a reason
+	 * in the SMC's record makes no dark wake when another armed source woke the SoC, such as
+	 * the PMU's RTC alarm. The record can still name a port event from before (a USB-C plug
+	 * that already woke the last sleep), and that RTC wake has to reach user space.
+	 */
+	if (!apple_sleep_wake_smc_only())
 		return;
 	/* One reason alone, and one the board names */
 	if (!smc->wake_record || !is_power_of_2(smc->wake_record) ||

@@ -9,6 +9,10 @@ IOMFB callbacks must drain before A500 and before idle. If idle is still
 refused while the CPU continues running (control RUN set, not crashed), the
 driver must restore AP power and leave the firmware live instead of marking
 dcp->crashed = true and cold-stopping live firmware on the next sleep.
+
+Before the withdrawal, and again before A500, a DPTX call that timed out but
+that the firmware still works on (its slot taken, afk_host_idle() false) must
+be answered first, within one shared deadline, and a crash ends the wait.
 """
 
 from __future__ import annotations
@@ -52,6 +56,19 @@ MUTATIONS: dict[str, tuple[str, str]] = {
     "skip-idle-undo": (
         "\t\tdcp_s2r_idle_undo(dcp);\n",
         "\t\t/* mutation: skip dcp_s2r_idle_undo */\n",
+    ),
+    "skip-dptx-settle": (
+        "\tdcp_s2r_ext_dptx_settle(dcp, settle, \"before the withdrawal\");\n",
+        "\t/* mutation: no wait for unanswered DPTX calls before the withdrawal */\n",
+    ),
+    "separate-dptx-deadlines": (
+        "\tdcp_s2r_ext_dptx_settle(dcp, settle, \"after the withdrawal\");\n",
+        "\tdcp_s2r_ext_dptx_settle(dcp, ktime_add_ms(ktime_get(), DCP_V27_EXT_WITHDRAW_MS),\n"
+        "\t\t\t\t\"after the withdrawal\");\n",
+    ),
+    "dptx-wait-ignores-crash": (
+        "\t\tif (!busy || READ_ONCE(dcp->crashed))\n",
+        "\t\tif (!busy)\n",
     ),
     "skip-fixed-hdmi-reconnect": (
         "\t\tif (!dcp_is_typec_output(dcp) && dcp->hdmi_hpd &&\n"
@@ -100,7 +117,19 @@ struct apple_connector {
 
 struct apple_dcp_afkep {
 	struct workqueue_struct *wq;
+	unsigned int endpoint;
+	/* a timed-out call the firmware has not answered yet */
+	bool unanswered;
 };
+
+/* Mocked time in ms; usleep_range() advances it. */
+typedef long long ktime_t;	/* s64, as in the kernel */
+static ktime_t fake_now_ms;
+static ktime_t ktime_get(void) { return fake_now_ms; }
+static ktime_t ktime_add_ms(ktime_t t, long long ms) { return t + ms; }
+static bool ktime_after(ktime_t a, ktime_t b) { return a > b; }
+static long long ktime_ms_delta(ktime_t a, ktime_t b) { return a - b; }
+#define DCP_V27_EXT_WITHDRAW_MS 15000
 
 struct apple_dcp {
 	struct device *dev;
@@ -144,6 +173,7 @@ enum event_kind {
 	EV_FIXED_HDMI_RECONNECT,
 	EV_HDMI_IRQ_ENABLE,
 	EV_STOP_CRASHED,
+	EV_DPTX_ANSWERED,
 };
 
 struct event {
@@ -151,7 +181,7 @@ struct event {
 	int arg;
 };
 
-static struct event log_events[128];
+static struct event log_events[32768];
 static size_t log_len;
 
 static void record(enum event_kind kind, int arg)
@@ -182,6 +212,10 @@ static int hdmi_irq_enable_calls;
 static int fixed_hdmi_reconnect_calls;
 static int stop_crashed_calls;
 static int stop_streams_calls;
+/* afk_host_idle() checks before the late answer lands (<0: never), and before a crash (<0: none) */
+static int dptx_answer_after;
+static int dptx_crash_after;
+static int dptx_idle_checks;
 
 static void reset_mocks(void)
 {
@@ -209,6 +243,10 @@ static void reset_mocks(void)
 	fixed_hdmi_reconnect_calls = 0;
 	stop_crashed_calls = 0;
 	stop_streams_calls = 0;
+	fake_now_ms = 0;
+	dptx_answer_after = 0;
+	dptx_crash_after = -1;
+	dptx_idle_checks = 0;
 }
 
 static u32 readl(void *addr)
@@ -239,7 +277,21 @@ static void cancel_delayed_work_sync(struct delayed_work *w)
 static void usleep_range(unsigned long min, unsigned long max)
 {
 	(void)min;
-	(void)max;
+	fake_now_ms += max / 1000;
+}
+
+static struct apple_dcp *active_dcp;
+
+static bool afk_host_idle(struct apple_dcp_afkep *ep)
+{
+	dptx_idle_checks++;
+	if (dptx_crash_after >= 0 && dptx_idle_checks > dptx_crash_after)
+		active_dcp->crashed = true;
+	if (ep->unanswered && dptx_answer_after >= 0 && dptx_idle_checks > dptx_answer_after) {
+		ep->unanswered = false;
+		record(EV_DPTX_ANSWERED, (int)ep->endpoint);
+	}
+	return !ep->unanswered;
 }
 
 static int apple_rtkit_poll(struct apple_rtkit *rtk)
@@ -281,8 +333,6 @@ static int apple_rtkit_sleep_stop(struct apple_rtkit *rtk, void *control)
 	}
 	return ret;
 }
-
-static struct apple_dcp *active_dcp;
 
 static int apple_rtkit_sleep_stop_wrap(struct apple_rtkit *rtk, void *control)
 {
@@ -423,6 +473,10 @@ static void init_dcp(struct apple_dcp *dcp, struct device *dev, struct apple_rtk
 	wq2->id = 20;
 	ep1->wq = wq1;
 	ep2->wq = wq2;
+	ep1->endpoint = 0x2a;
+	ep2->endpoint = 0x29;
+	ep1->unanswered = false;
+	ep2->unanswered = false;
 
 	dcp->dev = dev;
 	dcp->rtk = rtk;
@@ -454,7 +508,8 @@ int main(void)
 	assert(ret == 0);
 	assert(dcp.s2r_stopped && dcp.s2r_fw_down && !dcp.crashed);
 	assert(flush_work_calls == 2);
-	assert(flush_wq_calls == 2);
+	/* the DPTX endpoint's queue before and after the withdrawal, then both in the quiesce */
+	assert(flush_wq_calls == 4);
 	assert(wait_channels_idle_calls == 2);
 	assert(sleep_stop_calls == 1);
 	{
@@ -562,6 +617,54 @@ int main(void)
 	assert(fixed_hdmi_reconnect_calls == 0);
 	assert(hdmi_irq_enable_calls == 0);
 
+	/*
+	 * 7. A connect timed out just before the sleep: the firmware still works on
+	 * that DPTX call. Its late answer comes before the withdrawal, which comes
+	 * before A500 and the idle stop.
+	 */
+	reset_mocks();
+	init_dcp(&dcp, &dev, &rtk, &con, &tcon, &ep1, &ep2, &wq1, &wq2);
+	dcp.is_typec = true;
+	ep1.unanswered = true;
+	dptx_answer_after = 3;
+	ret = dcp_s2r_ext_suspend(&dcp);
+	assert(ret == 0);
+	{
+		int ans = find_event_after(0, EV_DPTX_ANSWERED);
+		int disc = find_event_after(0, EV_DISCONNECT);
+		int a500 = find_event_after(0, EV_A500);
+		int stop = find_event_after(0, EV_SLEEP_STOP);
+		assert(ans >= 0 && disc > ans && a500 > disc && stop > a500);
+	}
+	assert(fake_now_ms < 100);
+
+	/*
+	 * 8. An answer that never comes: both waits together end at one 15 s
+	 * deadline, and the sleep goes on as before.
+	 */
+	reset_mocks();
+	init_dcp(&dcp, &dev, &rtk, &con, &tcon, &ep1, &ep2, &wq1, &wq2);
+	dcp.is_typec = true;
+	ep1.unanswered = true;
+	dptx_answer_after = -1;
+	ret = dcp_s2r_ext_suspend(&dcp);
+	assert(ret == 0);
+	assert(find_event_after(0, EV_DPTX_ANSWERED) < 0);
+	assert(find_event_after(0, EV_DISCONNECT) >= 0 && find_event_after(0, EV_A500) >= 0);
+	assert(dcp.s2r_stopped && sleep_stop_calls == 1);
+	assert(fake_now_ms >= DCP_V27_EXT_WITHDRAW_MS && fake_now_ms <= DCP_V27_EXT_WITHDRAW_MS + 50);
+
+	/* 9. The DCP crashes while its DPTX call is unanswered: the wait ends at once. */
+	reset_mocks();
+	init_dcp(&dcp, &dev, &rtk, &con, &tcon, &ep1, &ep2, &wq1, &wq2);
+	dcp.is_typec = true;
+	ep1.unanswered = true;
+	dptx_answer_after = -1;
+	dptx_crash_after = 2;
+	(void)dcp_s2r_ext_suspend(&dcp);
+	assert(dcp.crashed);
+	assert(fake_now_ms < 100);
+
 	return 0;
 }
 """
@@ -591,6 +694,7 @@ def main() -> int:
         [
             function(source, "dcp_s2r_ext_quiesce_endpoints"),
             function(source, "dcp_s2r_ext_idle_stop"),
+            function(source, "dcp_s2r_ext_dptx_settle"),
             function(source, "dcp_s2r_ext_suspend"),
         ]
     )
@@ -614,7 +718,8 @@ def main() -> int:
 
     print(
         "PASS dcp_s2r_ext_idle: pre-A500/pre-idle quiesce ordered; no idle retry; "
-        "live refusal preserves firmware and restores Type-C/HDMI; crash stays latched"
+        "live refusal preserves firmware and restores Type-C/HDMI; crash stays latched; "
+        "unanswered DPTX calls answered before the withdrawal, one bounded deadline"
     )
     return 0
 

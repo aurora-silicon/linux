@@ -102,14 +102,27 @@ allOf:
       properties:
         compatible:
           contains:
-            enum:
-              - apple,t6050-scaler
-              - apple,t8142-scaler
+            const: apple,t6050-scaler
     then:
       properties:
         power-domains:
           minItems: 2
           maxItems: 2
+      required:
+        - clocks
+        - power-domains
+        - resets
+
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,t8142-scaler
+    then:
+      properties:
+        power-domains:
+          minItems: 2
+          maxItems: 3
       required:
         - clocks
         - power-domains

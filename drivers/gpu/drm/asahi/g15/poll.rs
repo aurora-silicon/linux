@@ -454,6 +454,7 @@ impl Firmware {
         if self.engine.flights.is_empty() {
             // Drained: a gap until the next publication.
             self.engine.stats.idle_from_ns = now_ns();
+            self.engine.pmp_floor.report(false);
         }
         // The next prefix starts executing about now.
         self.renew_deadlines();

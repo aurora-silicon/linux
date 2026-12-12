@@ -133,9 +133,17 @@ struct UniqueGpuVm {
     defer_queue: Rc<RefCell<Vec<Rc<gem::Object>>>>,
     newest_bind: u64,
     unmap_err: Option<i32>,
+    batching: bool,
 }
 
 impl UniqueGpuVm {
+    fn with_deferred_tlbi(&mut self, unmap: impl FnOnce(&mut Self) -> Result) -> Result {
+        self.batching = true;
+        let result = unmap(self);
+        self.batching = false;
+        result
+    }
+
     fn find_bo(&self, gem: &gem::Object) -> Option<GpuVmBo> {
         let mapped = self.mapped.borrow();
         let obj = mapped.as_ref()?;
@@ -151,6 +159,7 @@ impl UniqueGpuVm {
     }
 
     fn bo_unmap(&mut self, _ctx: &mut StepContext, _bo: &GpuVmBo) -> Result {
+        assert!(self.batching);
         if let Some(err) = self.unmap_err {
             return Err(err);
         }
@@ -167,6 +176,7 @@ struct VmExec {
 
 impl Drop for VmExec {
     fn drop(&mut self) {
+        assert!(!self.unique_gpuvm.batching);
         self.lock_held.set(false);
     }
 }
@@ -188,6 +198,7 @@ impl GpuVm {
                 defer_queue: self.defer_queue.clone(),
                 newest_bind: self.newest_bind.get(),
                 unmap_err: self.unmap_err.get(),
+                batching: false,
             },
             lock_held: self.lock_held.clone(),
         })

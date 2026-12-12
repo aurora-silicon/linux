@@ -626,6 +626,41 @@ static struct apple_mbox_msg apple_mbox_read_msg(struct apple_mbox *mbox)
 	return msg;
 }
 
+static bool apple_mbox_pop_fifo(struct apple_mbox *mbox,
+				struct apple_mbox_msg *msg)
+{
+	u32 mbox_ctrl = readl_relaxed(mbox->regs + mbox->hw->i2a_control);
+
+	if (apple_mbox_rx_empty(mbox, mbox_ctrl))
+		return false;
+
+	*msg = apple_mbox_read_msg(mbox);
+	return true;
+}
+
+static bool apple_mbox_pop_hw_locked(struct apple_mbox *mbox,
+				     struct apple_mbox_msg *msg)
+{
+	if (mbox->rx_deferred_valid) {
+		*msg = mbox->rx_deferred;
+		mbox->rx_deferred_valid = false;
+		return true;
+	}
+	return apple_mbox_pop_fifo(mbox, msg);
+}
+
+/*
+ * Ordinary non-threaded mailboxes without mailbox-level IRQ controls
+ * (including ASC v4) never register apple_mbox_recv_hardirq() and never
+ * populate rx_deferred_valid. Every RX reader, poller, callback swap, and
+ * teardown already holds rx_lock, so per-pop rx_hw_lock pairs are redundant.
+ */
+static bool apple_mbox_rx_uses_outer_lock(const struct apple_mbox *mbox)
+{
+	return !mbox->rx_threaded && !apple_mbox_is_g17(mbox) &&
+	       !mbox->hw->has_irq_controls;
+}
+
 /* Opt-in primitives: do not inherit the normal sender/poller's wait budgets. */
 int apple_mbox_send_nowait(struct apple_mbox *mbox, struct apple_mbox_msg msg)
 {
@@ -665,19 +700,15 @@ int apple_mbox_recv_nowait(struct apple_mbox *mbox, struct apple_mbox_msg *msg)
 		ret = -ENODEV;
 	else if (mbox->hw->is_ascwrap_v8)
 		ret = -EOPNOTSUPP;
-	else {
+	else if (apple_mbox_rx_uses_outer_lock(mbox)) {
+		if (apple_mbox_pop_fifo(mbox, msg))
+			ret = 1;
+	} else {
 		unsigned long hw_flags;
 
 		raw_spin_lock_irqsave(&mbox->rx_hw_lock, hw_flags);
-		if (mbox->rx_deferred_valid) {
-			*msg = mbox->rx_deferred;
-			mbox->rx_deferred_valid = false;
+		if (apple_mbox_pop_hw_locked(mbox, msg))
 			ret = 1;
-		} else if (!apple_mbox_rx_empty(mbox,
-		    readl_relaxed(mbox->regs + mbox->hw->i2a_control))) {
-			*msg = apple_mbox_read_msg(mbox);
-			ret = 1;
-		}
 		if (mbox->hw->has_irq_controls)
 			writel_relaxed(mbox->hw->irq_bit_recv_not_empty,
 				       mbox->regs + mbox->hw->irq_ack);
@@ -832,8 +863,10 @@ static int apple_mbox_poll_locked(struct apple_mbox *mbox)
 {
 	struct apple_mbox_msg msg;
 	int ret = 0;
-	u32 mbox_ctrl;
 	u32 budget = apple_mbox_is_g17(mbox) ? APPLE_G17_MBOX_RX_BUDGET : U32_MAX;
+	bool outer_only = apple_mbox_rx_uses_outer_lock(mbox);
+
+	lockdep_assert_held(&mbox->rx_lock);
 
 	/* A stopped receiver may still have firmware traffic in its FIFO. */
 	if (!mbox->rx)
@@ -853,22 +886,19 @@ static int apple_mbox_poll_locked(struct apple_mbox *mbox)
 			return ret;
 		}
 	}
+	if (outer_only) {
+		while (budget-- && apple_mbox_pop_fifo(mbox, &msg)) {
+			mbox->rx(mbox, msg, mbox->cookie);
+			ret++;
+		}
+		return ret;
+	}
 	while (budget--) {
 		unsigned long hw_flags;
-		bool got = false;
+		bool got;
 
 		raw_spin_lock_irqsave(&mbox->rx_hw_lock, hw_flags);
-		if (mbox->rx_deferred_valid) {
-			msg = mbox->rx_deferred;
-			mbox->rx_deferred_valid = false;
-			got = true;
-		} else {
-			mbox_ctrl = readl_relaxed(mbox->regs + mbox->hw->i2a_control);
-			if (!apple_mbox_rx_empty(mbox, mbox_ctrl)) {
-				msg = apple_mbox_read_msg(mbox);
-				got = true;
-			}
-		}
+		got = apple_mbox_pop_hw_locked(mbox, &msg);
 		raw_spin_unlock_irqrestore(&mbox->rx_hw_lock, hw_flags);
 		if (!got)
 			break;
@@ -1081,7 +1111,7 @@ int apple_mbox_poll_one(struct apple_mbox *mbox)
 {
 	struct apple_mbox_msg msg;
 	unsigned long flags;
-	u32 control;
+	bool got;
 	int ret = 0;
 
 	spin_lock_irqsave(&mbox->rx_lock, flags);
@@ -1095,27 +1125,18 @@ int apple_mbox_poll_one(struct apple_mbox *mbox)
 	}
 	if (!mbox->rx)
 		goto out;
-	{
+	if (apple_mbox_rx_uses_outer_lock(mbox)) {
+		got = apple_mbox_pop_fifo(mbox, &msg);
+	} else {
 		unsigned long hw_flags;
-		bool got = false;
 
 		raw_spin_lock_irqsave(&mbox->rx_hw_lock, hw_flags);
-		if (mbox->rx_deferred_valid) {
-			msg = mbox->rx_deferred;
-			mbox->rx_deferred_valid = false;
-			got = true;
-		} else {
-			control = readl_relaxed(mbox->regs + mbox->hw->i2a_control);
-			if (!apple_mbox_rx_empty(mbox, control)) {
-				msg = apple_mbox_read_msg(mbox);
-				got = true;
-			}
-		}
+		got = apple_mbox_pop_hw_locked(mbox, &msg);
 		raw_spin_unlock_irqrestore(&mbox->rx_hw_lock, hw_flags);
-		if (got) {
-			mbox->rx(mbox, msg, mbox->cookie);
-			ret = 1;
-		}
+	}
+	if (got) {
+		mbox->rx(mbox, msg, mbox->cookie);
+		ret = 1;
 	}
 out:
 	spin_unlock_irqrestore(&mbox->rx_lock, flags);

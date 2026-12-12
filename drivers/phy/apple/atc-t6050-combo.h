@@ -755,10 +755,23 @@ static int combo_reset_deassert(struct reset_controller_dev *reset, unsigned lon
 	 * its own power-off, and no mode request follows to start it: a system sleep given up
 	 * after the controllers stopped at its entry but before the PHY's own stop at its last
 	 * step (combo_suspend_late()), which therefore has nothing to bring back, or a role
-	 * change on the same plug. Start it here, before the reset goes, as the mode's start
-	 * does. After a real sleep no mode is up yet (combo_resume_noirq()): still -ENOLINK,
-	 * and the mode request starts USB2 as before.
+	 * change on the same plug. On native USB3 ports (COMBO_USB), the controller's power-off
+	 * also quiesced the PHY (clearing usb_prepared) while combo_mode stayed up; restart
+	 * COMBO_USB before bringing USB2 and the controller back. Leave DP2 out here: restarting
+	 * its PHY without DCP retraining would leave the display link unconfigured. After a real
+	 * sleep no mode is up yet (combo_resume_noirq() sets COMBO_SAFE): still -ENOLINK, and
+	 * the port controller's next mode request starts the PHY as before.
 	 */
+	if (!dp->s2idle_frozen && !dp->controller_active && !dp->pipe_active &&
+	    !dp->usb_prepared && !dp->cio_prepared && !dp->enabled &&
+	    dp->combo_mode == COMBO_USB &&
+	    dp->orientation != TYPEC_ORIENTATION_NONE) {
+		ret = combo_stop(dp, dp->aon_kept);
+		if (!ret)
+			ret = combo_start(dp, COMBO_USB);
+		if (ret)
+			return ret == -ENOLINK ? ret : -EIO;
+	}
 	ret = combo_usb2_start(dp);
 	if (ret)
 		return ret == -ENOLINK ? ret : -EIO;

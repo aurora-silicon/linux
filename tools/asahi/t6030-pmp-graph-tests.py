@@ -36,6 +36,9 @@ def main():
     overlay = (ROOT / 'drivers/soc/apple/t6030-pmp.dtso').read_text()
     entries = []
     gpu_requests = []
+    # The engines' own requests (ANE0, ISP, AVE, AVD, the scaler, JPEG): soc-device records 5, 6, 0xa-0xd.
+    engine_regs = {0x5, 0x6, 0xa, 0xb, 0xc, 0xd}
+    engine_requests = []
     for node in re.findall(r'report@[0-9a-f]+\s*\{(.*?)\n\s*\};', overlay, re.S):
         reg = int(re.search(r'reg = <(0x[0-9a-f]+|[0-9]+)>', node)[1], 0)
         # The GPU's AGX request (reg 4) is made by the GPU driver through
@@ -47,10 +50,19 @@ def main():
             assert not any(p in node for p in ('apple,always-on;', 'apple,no-ack;',
                                                'apple,defer-startup-ack;', 'apple,irq-safe;'))
             continue
+        # The engines request their soc-device through genpd while their drivers run them, never through
+        # the PMP start: keep them out of the startup graph as well, and require that none can seed a
+        # request or hold the start. Only ANE0's record has the ACK flag.
+        if reg in engine_regs:
+            engine_requests.append(reg)
+            assert not any(p in node for p in ('apple,always-on;', 'apple,defer-startup-ack;', 'apple,irq-safe;'))
+            assert ('apple,no-ack;' in node) == (reg != 0x5)
+            continue
         entries.append((reg, 'apple,always-on;' in node, 'apple,no-ack;' in node, 'apple,defer-startup-ack;' in node,
                         'apple,irq-safe;' in node))
     assert len(entries) == 4
     assert len(gpu_requests) == 1
+    assert sorted(engine_requests) == sorted(engine_regs)
     entry_data = ',\n'.join('{%d, %d, %d, %d, %d}' % e for e in entries)
     names = ['static int apple_pmp_report_record(', 'static int apple_pmp_report_bit(', 'static int apple_pmp_start_check_layout(',
              'static int apple_pmp_start_describe(', 'static void apple_pmp_start_finish(',

@@ -546,7 +546,7 @@ static int isp_add_call_sizes(struct apple_isp *isp)
 	struct isp_preset candidate;
 	u32 square = 0;
 
-	presets = devm_kcalloc(isp->dev, sources + ARRAY_SIZE(isp_call_sizes) + 1,
+	presets = devm_kcalloc(isp->dev, sources + ARRAY_SIZE(isp_call_sizes) + 2,
 			       sizeof(*presets), GFP_KERNEL);
 	if (!presets)
 		return -ENOMEM;
@@ -564,6 +564,48 @@ static int isp_add_call_sizes(struct apple_isp *isp)
 			square = max(square, side);
 	}
 	num = isp_append_size(presets, num, sources, (struct coord){ square, square });
+
+	/*
+	 * Expose the full uncropped active sensor frame (e.g. 3040x2880 on
+	 * IMX958 config 6) so userspace GPU dewarp/Center Stage can run on the
+	 * exact uncropped ISP output macOS uses without double-cropping.
+	 */
+	for (unsigned int i = 0; i < sources; i++) {
+		const struct isp_preset *src = &presets[i];
+		const struct cmd_ch_camera_config *cfg;
+		struct coord frame;
+		bool exists = false;
+
+		if (src->index >= isp->num_sensor_configs)
+			continue;
+		cfg = (const struct cmd_ch_camera_config *)
+			isp->sensor_configs[src->index].reply;
+		if (src->input_dim.x != cfg->in_width ||
+		    src->input_dim.y != cfg->in_height ||
+		    !isp_sensor_config_frame(cfg, &frame) ||
+		    frame.x > 16384 || frame.y > 16384)
+			continue;
+		for (unsigned int j = 0; j < num; j++) {
+			if (presets[j].output_dim.x == frame.x &&
+			    presets[j].output_dim.y == frame.y) {
+				exists = true;
+				break;
+			}
+		}
+		if (!exists) {
+			presets[num++] = (struct isp_preset){
+				.index = src->index,
+				.input_dim = src->input_dim,
+				.crop_offset = { 0, 0 },
+				.crop_size = frame,
+				.output_dim = frame,
+				.p010 = src->p010,
+				.max_rate = src->max_rate,
+			};
+			break;
+		}
+	}
+
 	isp->presets = presets;
 	isp->num_presets = num;
 	return 0;
@@ -595,6 +637,50 @@ bool apple_isp_init_desk_view(struct apple_isp *isp)
 
 	isp->desk_preset = cut;
 	return true;
+}
+
+/*
+ * Of the IMX958's 13 sensor configs, 0, 7 and 12 are single-exposure modes
+ * timed for 60 frames per second (rate limit 0x3c08 = 60.03 in 8.8 for
+ * config 7). Config 7 reads the same 3040x2880 window as config 6, once
+ * instead of twice. With fps60=Y, sizes up to 1920x1080 (excluding Desk View)
+ * are offered at 60 fps and stream from config 7.
+ */
+static bool fps60 = true;
+module_param(fps60, bool, 0644);
+MODULE_PARM_DESC(fps60,
+		 "T8132: offer 1920x1080, 1280x720 and 640x480 at 60 fps, from the sensor's 60 fps mode (default: on)");
+
+#define ISP_FRAME_RATE_FAST 60
+
+static const struct isp_preset isp_wide_fast_source = {
+	.index = 7,
+	.input_dim = { 3040, 2880 },
+	.crop_offset = { 176, 684 },
+	.crop_size = { 2688, 1512 },
+	.output_dim = { 1920, 1080 },
+	.max_rate = 0x3c08,
+};
+
+static bool isp_cut_fast(struct apple_isp *isp, struct coord dim,
+			 struct isp_preset *fast)
+{
+	if (!READ_ONCE(fps60) || !isp->hw->fps60 ||
+	    dim.x * dim.y > 1920 * 1080 ||
+	    (dim.x == isp_desk_source.output_dim.x &&
+	     dim.y == isp_desk_source.output_dim.y))
+		return false;
+	if (!isp_size_from_crop(&isp_wide_fast_source, dim, fast))
+		return false;
+	fast->max_rate = isp_wide_fast_source.max_rate;
+	return true;
+}
+
+unsigned int apple_isp_fast_rate(struct apple_isp *isp, struct coord dim)
+{
+	struct isp_preset fast;
+
+	return isp_cut_fast(isp, dim, &fast) ? ISP_FRAME_RATE_FAST : 0;
 }
 
 static void isp_ch_desk_view(struct apple_isp *isp, u32 ch)
@@ -1095,6 +1181,12 @@ static u64 isp_lsc_ratio(u64 m, u64 sum, u64 ref)
 		     LSC_RATIO_MAX);
 }
 
+static bool isp_shading_skip(struct apple_isp *isp, const char *reason)
+{
+	dev_dbg(isp->dev, "setfile: module shading skipped (%s)\n", reason);
+	return false;
+}
+
 /*
  * Correct this module's colour shading from its own NVM measurement.
  *
@@ -1135,15 +1227,17 @@ static bool isp_setfile_unit_shading(struct apple_isp *isp, void *data,
 	bool flip;
 	int t;
 
-	if (!sec || !lsc->valid || !lsc->data || lsc_size < 0x54)
-		return false;
+	if (!sec || lsc_size < 0x54)
+		return isp_shading_skip(isp, "missing or short shading section");
+	if (!lsc->valid || !lsc->data)
+		return isp_shading_skip(isp, "missing module grid");
 
 	w = get_unaligned_le16(data + sec + 6);
 	h = get_unaligned_le16(data + sec + 8);
 	plane_w = w / 2;
 	plane_h = h / 2;
 	if (!plane_w || !plane_h || w > 16384 || h > 16384)
-		return false;
+		return isp_shading_skip(isp, "frame dimensions");
 
 	sx = get_unaligned_le16(data + sec + 0xa + 2);
 	sy = get_unaligned_le16(data + sec + 0xa + 4);
@@ -1151,7 +1245,7 @@ static bool isp_setfile_unit_shading(struct apple_isp *isp, void *data,
 	gh = get_unaligned_le16(data + sec + 0xa + 16);
 	n = gw * gh;
 	if (!sx || !sy || sx > 1024 || sy > 1024 || gw < 2 || gh < 2)
-		return false;
+		return isp_shading_skip(isp, "grid spacing");
 	/* One grid shared by the four tables, no origin offset. */
 	for (t = 0; t < 4; t++) {
 		const void *rec = data + sec + 0xa + 18 * t;
@@ -1163,30 +1257,30 @@ static bool isp_setfile_unit_shading(struct apple_isp *isp, void *data,
 		    get_unaligned_le16(rec + 14) != gw ||
 		    get_unaligned_le16(rec + 16) != gh ||
 		    off + 2ULL * n > lsc_size)
-			return false;
+			return isp_shading_skip(isp, "table layout");
 		tab[t] = data + sec + off;
 	}
 
 	for (int i = 0; i < lsc->num_x; i++) {
 		xq[i] = isp_lsc_coord(lsc->x_coords[i]);
 		if (xq[i] < 0 || (i && xq[i] <= xq[i - 1]))
-			return false;
+			return isp_shading_skip(isp, "horizontal coordinates");
 	}
 	for (int j = 0; j < lsc->num_y; j++) {
 		yq[j] = isp_lsc_coord(lsc->y_coords[j]);
 		if (yq[j] < 0 || (j && yq[j] <= yq[j - 1]))
-			return false;
+			return isp_shading_skip(isp, "vertical coordinates");
 	}
 
 	for (u32 k = 0; k < n; k++)
 		for (t = 0; t < 4; t++)
 			if (!get_unaligned_le16(tab[t] + 2 * k))
-				return false;
+				return isp_shading_skip(isp, "zero stock gain");
 
 	/* The tables cover one colour plane: half the frame's pixels. */
 	cy = (s64)h / 2 + centre_dy;
 	if (cy <= 0 || cy >= h)
-		return false;
+		return isp_shading_skip(isp, "optical centre");
 	ref = min_t(u32, DIV_ROUND_CLOSEST((u32)cy / 2, sy), gh - 1) * gw +
 	      min_t(u32, DIV_ROUND_CLOSEST(w / 4, sx), gw - 1);
 	for (t = 0; t < 4; t++)
@@ -1199,7 +1293,7 @@ static bool isp_setfile_unit_shading(struct apple_isp *isp, void *data,
 	for (int f = 0; f < 2; f++) {
 		if (!isp_lsc_point(lsc, xq, yq, ref, gw, sx, sy, plane_w,
 				   plane_h, f, m, &ref_sum))
-			return false;
+			return isp_shading_skip(isp, "zero reference sample");
 		for (t = 0; t < 4; t++)
 			ref_r[t] = div64_u64(ref_sum << 16, m[t]);
 
@@ -1208,7 +1302,7 @@ static bool isp_setfile_unit_shading(struct apple_isp *isp, void *data,
 
 			if (!isp_lsc_point(lsc, xq, yq, k, gw, sx, sy, plane_w,
 					   plane_h, f, m, &sum))
-				return false;
+				return isp_shading_skip(isp, "zero interpolated sample");
 			for (t = 0; t < 4; t++)
 				s += get_unaligned_le16(tab[t] + 2 * k);
 			for (t = 0; t < 4; t++) {
@@ -1343,6 +1437,8 @@ static int isp_ch_load_setfile(struct apple_isp *isp, u32 ch)
 	if (isp->lsc.valid)
 		isp_setfile_unit_shading(isp, isp->data_surf->virt, len,
 					 &isp->lsc, setfile->snf_centre_dy);
+	else
+		isp_shading_skip(isp, "no valid cached grid");
 	isp_setfile_snf_radial(isp, isp->data_surf->virt, len,
 			       setfile->snf_centre_dy);
 
@@ -1358,7 +1454,8 @@ static int isp_ch_load_setfile(struct apple_isp *isp, u32 ch)
 	return err;
 }
 
-static int isp_ch_configure_frame_rate(struct apple_isp *isp, u32 ch)
+static int isp_ch_configure_frame_rate(struct apple_isp *isp, u32 ch,
+				       u16 max_rate)
 {
 	u32 rate = isp_get_stream_frame_rate(isp) * ISP_FRAME_RATE_SCALE;
 	u32 min_rate = rate;
@@ -1370,6 +1467,12 @@ static int isp_ch_configure_frame_rate(struct apple_isp *isp, u32 ch)
 	 */
 	if (v4l2_ctrl_g_ctrl(isp->exposure_priority))
 		min_rate = ISP_FRAME_RATE_MIN * ISP_FRAME_RATE_SCALE;
+
+	if (max_rate) {
+		err = isp_cmd_ch_max_frame_rate_allow_set(isp, ch, max_rate);
+		if (err)
+			return err;
+	}
 
 	err = isp_cmd_ch_ae_frame_rate_max_set(isp, ch, rate);
 	if (err)
@@ -1467,6 +1570,7 @@ static int isp_ch_configure_face_detection(struct apple_isp *isp, u32 ch)
 
 	isp->face_detection = false;
 	if (isp->hw->fw_abi != ISP_FW_ABI_H17 || !isp_ane_mlvnr_usable(isp) ||
+	    isp_stream_is_desk(isp) ||
 	    !isp->face_detect || !v4l2_ctrl_g_ctrl(isp->face_detect))
 		return 0;
 
@@ -1493,7 +1597,8 @@ static int isp_ch_configure_mlvnr(struct apple_isp *isp, u32 ch, bool enable)
 		return isp_cmd_ch_sharpness_set(isp, ch, ISP_DEFAULT_SHARPNESS);
 	}
 	err = isp_cmd_apple_ch_mlvnr_mode_config_set(isp, ch, 2, 0, 0,
-						     isp->frame_rate, 0);
+						     isp_get_stream_frame_rate(isp),
+						     0);
 	if (err)
 		return err;
 	return isp_cmd_ch_sharpness_set(isp, ch, ISP_MLVNR_SHARPNESS);
@@ -1617,10 +1722,19 @@ static int isp_ch_configure_capture(struct apple_isp *isp, u32 ch)
 		return err;
 
 select_config:
-	mlvnr_ok = !isp_is_p010(isp) &&
-		   isp_resolve_mlvnr_preset(isp, fmt->preset, &active);
-	if (isp_is_p010(isp))
+	if (isp_is_p010(isp)) {
+		mlvnr_ok = false;
 		active = *fmt->preset;
+	} else if (!isp_stream_is_desk(isp) &&
+		   isp->frame_rate > ISP_FRAME_RATE_DEFAULT &&
+		   isp_cut_fast(isp, fmt->preset->output_dim, &active)) {
+		mlvnr_ok = false;
+	} else {
+		if (!isp_stream_is_desk(isp) &&
+		    isp->frame_rate > ISP_FRAME_RATE_DEFAULT)
+			isp->frame_rate = ISP_FRAME_RATE_DEFAULT;
+		mlvnr_ok = isp_resolve_mlvnr_preset(isp, fmt->preset, &active);
+	}
 
 	err = isp_cmd_ch_sbs_enable(isp, ch, 1);
 	if (err)
@@ -1661,7 +1775,7 @@ select_config:
 	 * without them the firmware waits for a raw pool from the host.
 	 */
 	if (h17) {
-		err = isp_ch_configure_frame_rate(isp, ch);
+		err = isp_ch_configure_frame_rate(isp, ch, active.max_rate);
 		if (err)
 			return err;
 
@@ -1717,7 +1831,7 @@ select_config:
 		return err;
 
 	if (!h17) {
-		err = isp_ch_configure_frame_rate(isp, ch);
+		err = isp_ch_configure_frame_rate(isp, ch, active.max_rate);
 		if (err)
 			return err;
 	}

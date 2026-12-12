@@ -14,6 +14,7 @@
 #include <linux/overflow.h>
 #include <linux/platform_device.h>
 #include <linux/pm_wakeirq.h>
+#include <linux/pm_wakeup.h>
 #include <linux/rtc.h>
 #include <linux/slab.h>
 #include <linux/unaligned.h>
@@ -408,6 +409,13 @@ static irqreturn_t macsmc_rtc_alarm_irq(int irq, void *data)
 	macsmc_rtc_program_alarm(rtc, 0);
 	mutex_unlock(&rtc->alarm_lock);
 
+	/*
+	 * The alarm is consumed here, so it can't wake the system again: an alarm that goes
+	 * off while the system is on its way into a sleep, or in a dark wake, has to end it.
+	 * The RTC core's wakeup is a soft one, which a sleep without wakeup_count goes
+	 * through, and that sleep then has nothing left to wake it.
+	 */
+	pm_wakeup_hard_event(rtc->dev);
 	rtc_update_irq(rtc->rtc_dev, 1, RTC_AF | RTC_IRQF);
 
 	return IRQ_HANDLED;

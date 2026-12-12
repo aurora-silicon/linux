@@ -628,4 +628,19 @@ mod tests {
         wrap.insert_kick_order(dep(7, near_max)).unwrap();
         assert_eq!(wrap.as_slice(), &[dep(7, 3)]);
     }
+
+    #[test]
+    fn kick_order_supersedes_sequenced_entry_on_same_qid() {
+        use crate::g17::fw::kick::KickTimestamp;
+        let dep = |qid, ts| KickDependency::new(qid, KickTimestamp::new(ts).unwrap()).unwrap();
+        // Mirrors compute_direct(): a firmware render input source is inserted with a non-zero
+        // publication sequence, then a newer same-queue render prefix on the same render QID is
+        // merged by kick timestamp order.
+        let mut frontier = Frontier::new();
+        frontier.insert(500, dep(13, 85)).unwrap();
+        frontier.insert_kick_order(dep(13, 71)).unwrap();
+        assert_eq!(frontier.as_slice(), &[dep(13, 85)]);
+        frontier.insert_kick_order(dep(13, 92)).unwrap();
+        assert_eq!(frontier.as_slice(), &[dep(13, 92)]);
+    }
 }

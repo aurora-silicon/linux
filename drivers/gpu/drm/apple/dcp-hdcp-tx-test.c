@@ -35,6 +35,7 @@ struct fake {
 	bool stored;
 	int revoked_ids;		/* returned by revoked() */
 	unsigned int m_rejects;		/* M' checks the SEP fails first */
+	u8 stream_type;			/* the SEP's stream message carried */
 	unsigned int l_rejects;		/* L' checks the SEP fails first */
 	bool sep_busy;			/* the SEP is not available */
 	bool encryption;
@@ -183,6 +184,7 @@ static int fake_sep_stream(void *ctx, u32 ch, u8 stream_id, u8 type,
 	struct fake *f = ctx;
 
 	sep_log(f, 'm');
+	f->stream_type = type;
 	if (f->m_rejects) {
 		f->m_rejects--;
 		return -EACCES;
@@ -313,7 +315,8 @@ static void tx_stored_km_type0(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, wrote(f, DP_HDCP_2_2_REG_EDKEY_KS_OFFSET, 16));
 	KUNIT_EXPECT_TRUE(test, wrote(f, DP_HDCP_2_2_REG_RIV_OFFSET, 8));
 	KUNIT_EXPECT_TRUE(test, wrote(f, DP_HDCP_2_2_REG_STREAM_TYPE_OFFSET, 1));
-	KUNIT_EXPECT_EQ(test, *reg(f, DP_HDCP_2_2_REG_STREAM_TYPE_OFFSET), 0);
+	/* The SEP encrypts for a receiver as type 1, whatever was asked for. */
+	KUNIT_EXPECT_EQ(test, *reg(f, DP_HDCP_2_2_REG_STREAM_TYPE_OFFSET), 1);
 	KUNIT_EXPECT_FALSE(test, reported(f, DCP_HDCP_PROGRESS_H_VERIFIED));
 	KUNIT_EXPECT_EQ(test, f->reports[f->nreports - 1],
 			DCP_HDCP_PROGRESS_ENCRYPTED);
@@ -364,13 +367,14 @@ static void tx_repeater_types(struct kunit *test)
 		/* The ack carries V's low half. */
 		KUNIT_EXPECT_TRUE(test, wrote(f, DP_HDCP_2_2_REG_V_OFFSET, 16));
 		KUNIT_EXPECT_EQ(test, *reg(f, DP_HDCP_2_2_REG_V_OFFSET), 0x22);
-		/* seq_num_M 0, k 1, stream 0 with the type asked for. */
+		/* seq_num_M 0, k 1, stream 0, type 1 whatever was asked for. */
 		KUNIT_EXPECT_TRUE(test, wrote(f, DP_HDCP_2_2_REG_SEQ_NUM_M_OFFSET, 7));
 		sm = reg(f, DP_HDCP_2_2_REG_SEQ_NUM_M_OFFSET);
 		KUNIT_EXPECT_EQ(test, get_unaligned_be24(sm), 0);
 		KUNIT_EXPECT_EQ(test, get_unaligned_be16(sm + 3), 1);
 		KUNIT_EXPECT_EQ(test, sm[5], 0);
-		KUNIT_EXPECT_EQ(test, sm[6], type);
+		KUNIT_EXPECT_EQ(test, sm[6], 1);
+		KUNIT_EXPECT_EQ(test, f->stream_type, 1);
 		KUNIT_EXPECT_EQ(test, tx.seq_num_m, 1);
 		KUNIT_EXPECT_FALSE(test, wrote(f, DP_HDCP_2_2_REG_STREAM_TYPE_OFFSET, 1));
 		KUNIT_EXPECT_TRUE(test, reported(f, DCP_HDCP_PROGRESS_LIST_VERIFIED));
@@ -400,6 +404,8 @@ static void tx_type1_refused_downstream_legacy(struct kunit *test)
 		f = fake_new(test, &tx, true, 0);
 		reg(f, DP_HDCP_2_2_REG_RXINFO_OFFSET)[1] |= legacy[i];
 		KUNIT_EXPECT_EQ(test, dcp_hdcp_authenticate(&tx), 0);
+		KUNIT_EXPECT_EQ(test, reg(f, DP_HDCP_2_2_REG_SEQ_NUM_M_OFFSET)[6], 0);
+		KUNIT_EXPECT_EQ(test, f->stream_type, 0);
 	}
 }
 

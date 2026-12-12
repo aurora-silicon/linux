@@ -1762,7 +1762,7 @@ mod ta_mode_tests {
     fn selected(firmware: &Firmware, os_version: [u32; 3]) -> &'static Variant {
         match firmware {
             Firmware::Fixed(variant) => variant,
-            Firmware::Identified(builds) => {
+            Firmware::Identified(builds) | Firmware::IdentifiedOrUnmeasured { builds, .. } => {
                 let mut matching = builds.iter().filter(|b| b.os_version == os_version);
                 let build = matching.next().unwrap();
                 assert!(matching.next().is_none());

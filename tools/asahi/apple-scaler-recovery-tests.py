@@ -24,9 +24,11 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 DRIVER = 'drivers/media/platform/apple/scaler'
 FUNCTIONS = ('asc_read', 'asc_write', 'asc_hw_init', 'asc_reset_engine', 'asc_complete',
-             'asc_finish', 'asc_recover', 'asc_abort', 'asc_irq', 'asc_watchdog')
+             'asc_disable_irq', 'asc_enable_irq', 'asc_finish', 'asc_recover', 'asc_abort',
+             'asc_irq', 'asc_watchdog')
 # Older revisions have no reset helper and no abort path; newer ones no asc_recover().
-OPTIONAL = {'asc_reset_engine', 'asc_complete', 'asc_abort', 'asc_recover'}
+OPTIONAL = {'asc_reset_engine', 'asc_complete', 'asc_disable_irq', 'asc_enable_irq',
+            'asc_abort', 'asc_recover'}
 CASES = ('done', 'decompress-error', 'decompress-error-running', 'timeout-idle', 'timeout',
          'timeout-stuck', 'timeout-dart-save-fail', 'timeout-dart-restore-fail',
          'late-error', 'spurious')
@@ -46,6 +48,8 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 typedef unsigned long resource_size_t;
 #define __iomem
+#define VISIBLE_IF_KUNIT static
+#define KUNIT_STATIC_STUB_REDIRECT(...) do { } while (0)
 #define BIT(n) (1U << (n))
 #define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
 typedef int irqreturn_t;
@@ -208,7 +212,9 @@ static int pm_runtime_put_sync_suspend(struct device *d)
 	}
 	return 0;
 }
+static int watchdog_cancel_syncs;
 static bool cancel_delayed_work(struct delayed_work *w) { (void)w; return true; }
+static bool cancel_delayed_work_sync(struct delayed_work *w) { (void)w; watchdog_cancel_syncs++; return true; }
 static void disable_irq(unsigned int irq) { (void)irq; hw.irq_depth++; hw.irq_off_event = ++hw.events; }
 static void enable_irq(unsigned int irq) { (void)irq; hw.irq_depth--; hw.irq_on_event = ++hw.events; }
 
@@ -216,7 +222,7 @@ static void enable_irq(unsigned int irq) { (void)irq; hw.irq_depth--; hw.irq_on_
 static struct vb2_v4l2_buffer src_buf, dst_buf;
 static struct vb2_v4l2_buffer *src_q, *dst_q;
 static struct { int n; enum vb2_buffer_state state; bool running, line; int event; } done[4];
-static int ndone, job_finishes;
+static int ndone, job_finishes, job_finish_irq_depth;
 static struct vb2_v4l2_buffer *v4l2_m2m_src_buf_remove(struct v4l2_m2m_ctx *m) { struct vb2_v4l2_buffer *b = src_q; (void)m; src_q = NULL; return b; }
 static struct vb2_v4l2_buffer *v4l2_m2m_dst_buf_remove(struct v4l2_m2m_ctx *m) { struct vb2_v4l2_buffer *b = dst_q; (void)m; dst_q = NULL; return b; }
 static void vb2_set_plane_payload(struct vb2_buffer *b, unsigned int p, unsigned long n) { (void)b; (void)p; (void)n; }
@@ -228,7 +234,13 @@ static void v4l2_m2m_buf_done(struct vb2_v4l2_buffer *b, enum vb2_buffer_state s
 		done[ndone] = (__typeof__(done[0])){ ndone, state, hw.running, line(), ++hw.events };
 	ndone++;
 }
-static void v4l2_m2m_job_finish(struct v4l2_m2m_dev *m, struct v4l2_m2m_ctx *c) { (void)m; (void)c; job_finishes++; }
+static void v4l2_m2m_job_finish(struct v4l2_m2m_dev *m, struct v4l2_m2m_ctx *c)
+{
+	(void)m;
+	(void)c;
+	job_finish_irq_depth = hw.irq_depth;
+	job_finishes++;
+}
 '''
 
 MAIN = r'''
@@ -243,7 +255,8 @@ static void start(bool running, u32 status, bool latched, int stuck)
 	memset(&hw, 0, sizeof(hw));
 	memset(&dart, 0, sizeof(dart));
 	memset(done, 0, sizeof(done));
-	ndone = job_finishes = autosuspend_puts = 0;
+	ndone = job_finishes = autosuspend_puts = watchdog_cancel_syncs = 0;
+	job_finish_irq_depth = -1;
 	memset(&asc, 0, sizeof(asc));
 	memset(&ctx, 0, sizeof(ctx));
 	asc.regs = regs;
@@ -277,6 +290,7 @@ static void returned(enum vb2_buffer_state state)
 {
 	CHECK(ndone == 2);
 	CHECK(job_finishes == 1);
+	CHECK(job_finish_irq_depth == 0);
 	for (int i = 0; i < ndone && i < 2; i++) {
 		CHECK(done[i].state == state);
 		CHECK(!done[i].running);
@@ -309,6 +323,7 @@ int main(int argc, char **argv)
 	if (!strcmp(c, "done")) {
 		start(false, ASC_IRQ_DONE, false, 0);
 		CHECK(asc_irq(asc.irq, &asc) == IRQ_HANDLED);
+		CHECK(watchdog_cancel_syncs == 1);
 		returned(VB2_BUF_STATE_DONE);
 		ready();
 		CHECK(hw.resets == 0);
@@ -316,6 +331,7 @@ int main(int argc, char **argv)
 		/* Malformed lossless input: the engine reports a decompress error. */
 		start(!strcmp(c, "decompress-error-running"), ASC_IRQ_DECOMPRESS_ERROR, true, 0);
 		CHECK(asc_irq(asc.irq, &asc) == IRQ_HANDLED);
+		CHECK(watchdog_cancel_syncs == 1);
 		returned(VB2_BUF_STATE_ERROR);
 		CHECK(hw.resets >= 1);
 		for (int i = 0; i < ndone && i < 2; i++)
@@ -410,7 +426,7 @@ int main(int argc, char **argv)
 
 def function(text, name):
     # A definition: 'static', its type (maybe on a line of its own), the name.
-    match = re.search(r'^static[^;{}()]*?\b' + re.escape(name) + r'\([^;{}]*\)\s*\{', text, re.M)
+    match = re.search(r'^(?:static|VISIBLE_IF_KUNIT)[^;{}()]*?\b' + re.escape(name) + r'\([^;{}]*\)\s*\{', text, re.M)
     if not match:
         return None
     start = text.index('{', match.start())

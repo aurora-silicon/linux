@@ -427,6 +427,14 @@ impl ParkedPair {
 }
 
 impl Prepared {
+    /// The install failed before [`Self::finish_install`] handed anything to the firmware:
+    /// the new graph is unmapped at once when dropped (`Memory::withdraw_exposure`).
+    pub(crate) fn withdraw_exposure(&self) {
+        if let Some(memory) = self.memory.as_ref() {
+            memory.withdraw_exposure();
+        }
+    }
+
     /// Called after the registry revalidates its preparation epoch and parked pair identity.
     pub(crate) fn finish_install(
         &mut self,

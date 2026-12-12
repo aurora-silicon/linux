@@ -74,6 +74,8 @@ struct dcp_ext272 {
 	struct apple_dart_v27_cycle *disp_dart;
 	/* Started at probe/bind; stopped (RUN off) by a suspend; its domains lowered by it */
 	bool running, stopped, powered_off;
+	/* Kept stopped through a dark wake; restarted on the next resume or sleep end */
+	bool dark_held;
 	/* Stopped without its idle: its transport is reset before it runs again */
 	bool cold;
 	/* Sleep RPCs (A534/A550) ran at suspend: send wake counterpart after restart */
@@ -412,6 +414,7 @@ static void dcp_ext272_unbind_native(struct apple_dcp *dcp)
 		return;
 	x->running = false;
 	x->stopped = false;
+	x->dark_held = false;
 	x->rpcs_sent = false;
 	WRITE_ONCE(dcp->ext272_pipe_off, false);
 }
@@ -514,6 +517,10 @@ static int dcp_ext272_probe(struct apple_dcp *dcp)
 	ret = iomfb_start_rtkit(dcp);
 	if (ret)
 		goto stop;
+	why = "PM notifier registration failed";
+	ret = dcp_s2r_pm_register(dcp);
+	if (ret)
+		goto stop;
 	dcp_ext272_services_start(dcp);
 	x->running = true;
 	dev_info(dev, "TEST ext272: idle-only firmware 27.2 session running (control %#x at handoff, status %#x)\n",
@@ -559,8 +566,14 @@ static int dcp_ext272_suspend(struct apple_dcp *dcp)
 	int ret = 0;
 
 	/* Never started, unbound, or left stopped by a resume that failed: as it is. */
-	if (!x->running || x->stopped || IS_ERR_OR_NULL(dcp->rtk) || !dcp->coproc_reg)
+	if (!x->running || IS_ERR_OR_NULL(dcp->rtk) || !dcp->coproc_reg)
 		return 0;
+	if (x->stopped) {
+		/* Kept down through a dark wake: still owns its domains until resume. */
+		if (x->dark_held)
+			device_set_wakeup_path(dcp->dev);
+		return 0;
+	}
 	control = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
 	if (!pm_suspend_via_firmware() || !READ_ONCE(ext272_stop)) {
 		dcp_ext272_gates_log(dcp, "at suspend, firmware left running");
@@ -751,6 +764,19 @@ static int dcp_ext272_resume(struct apple_dcp *dcp)
 
 	if (!x->running || !x->stopped || IS_ERR_OR_NULL(dcp->rtk) || !dcp->coproc_reg)
 		return 0;
+	/*
+	 * A dark wake goes back to sleep with user space frozen and outputs off.
+	 * Keep the external processor stopped until a full wake (or sleep end),
+	 * matching dcp_s2r_resume(): restarting and reconnecting HDMI here gets
+	 * interrupted milliseconds later by the dark re-suspend and crashes the
+	 * firmware mid-connect.
+	 */
+	if (pm_dark_wake()) {
+		x->dark_held = true;
+		dev_info(dcp->dev, "dark wake: firmware and output stay off\n");
+		return 0;
+	}
+	x->dark_held = false;
 	control = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
 	step = "power-on";
 	if (x->powered_off) {
@@ -873,6 +899,20 @@ lost:
 		step, ret);
 	return 0;
 }
+
+/*
+ * The suspend after a dark wake ended without resuming this processor: bring it
+ * back now before the display subsystem restores outputs.
+ */
+static void dcp_ext272_dark_finish(struct apple_dcp *dcp)
+{
+	struct dcp_ext272 *x = dcp->ext272;
+
+	if (!x || !x->dark_held || pm_dark_wake())
+		return;
+	dev_info(dcp->dev, "dark wake over without a resume: restarting firmware\n");
+	dcp_ext272_resume(dcp);
+}
 #else
 static int dcp_ext272_init_native(struct apple_dcp *dcp) { return 0; }
 static void dcp_ext272_mark_running(struct apple_dcp *dcp) {}
@@ -884,4 +924,5 @@ static int dcp_ext272_probe(struct apple_dcp *dcp)
 }
 static int dcp_ext272_suspend(struct apple_dcp *dcp) { return 0; }
 static int dcp_ext272_resume(struct apple_dcp *dcp) { return 0; }
+static void dcp_ext272_dark_finish(struct apple_dcp *dcp) {}
 #endif

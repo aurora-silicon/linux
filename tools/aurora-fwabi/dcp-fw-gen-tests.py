@@ -7,7 +7,8 @@ a firmware interface in dcp-fw-gen.py BINDINGS, every IOMFB_METHOD tag of it
 is a method of that interface in drivers/gpu/drm/apple/dcp-fw-facts.json, and
 the generated 27.2 shape table parses back to the facts. Mutations prove the
 check reads the tags: dropping a method a driver table calls, or renumbering
-every method by one, must fail.
+every method by one, must fail. A renumbered table (SHAPE_BASES) must give
+each method its base tag's sizes; shifting the sizes by one tag must fail.
 
 The backend labels of version_utils.h that --labels binds (LABELS) must pass
 its rule. Mutations prove it reads the dispatch and the facts: swapping the
@@ -39,6 +40,10 @@ def drop_used(methods, source, table):
 MUTATIONS = {
     'drop-used': drop_used,
     'renumber': lambda methods, source, table: [[f'A{int(t[1:]) + 1:03d}', i, o] for t, i, o in methods],
+    # Same tags, each with its neighbour's sizes: only the shape check of a renumbered table sees it.
+    'shape-shift': lambda methods, source, table: [[t, *methods[(n + 1) % len(methods)][1:]]
+                                                   for n, (t, _, _) in enumerate(methods)]
+                   if (source.name, table) in gen.SHAPE_BASES else methods,
 }
 # Mutations of the --labels inputs (dcp.c text or the facts), applied by themselves.
 LABEL_MUTATIONS = ('label-swap', 'label-release')
@@ -90,6 +95,10 @@ def main():
             p.write_text(json.dumps(f))
             methods = gen.load(p, interface)
         gen.check(methods, (gen.DCP / source).read_text(), table)
+        if (source, table) in gen.SHAPE_BASES:
+            base_table, base_interface = gen.SHAPE_BASES[(source, table)]
+            gen.check_shapes(methods, gen.load(gen.DCP / 'dcp-fw-facts.json', base_interface),
+                             (gen.DCP / source).read_text(), table, base_table)
     methods = gen.load(gen.DCP / 'dcp-fw-facts.json', '27.2')
     text = gen.emit(methods, '27.2')
     back = {t: (int(i, 16), int(o, 16)) for t, i, o in re.findall(r'\{ "(A\d{3})", (0x[0-9a-f]+), (0x[0-9a-f]+) \}', text)}

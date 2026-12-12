@@ -6,7 +6,7 @@ import re
 import sys
 
 source = pathlib.Path(sys.argv[1]).read_text()
-start = source.index("\ttotal_epic_size = sizeof(*ehdr) +", source.index("static int afk_send_epic_token", source.index("int afk_receive_message")))
+start = source.index("\ttotal_epic_size = sizeof(*ehdr) +", source.index("static int afk_epic_publish_locked", source.index("int afk_receive_message")))
 end = source.index("\n\thdr = hdr2 = NULL;", start)
 block = source[start:end]
 header = pathlib.Path(sys.argv[1]).with_name("afk.h").read_text()

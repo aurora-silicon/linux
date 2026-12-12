@@ -100,6 +100,16 @@
    "text_crc": "0x99fc929a"
   },
   {
+   "soc": "t8140",
+   "build": "26B123",
+   "also": [
+    "26B131"
+   ],
+   "text_size": "0x154000",
+   "data_size": "0x130000",
+   "text_crc": "0xa945c267"
+  },
+  {
    "soc": "t8142",
    "build": "26B123",
    "also": [
@@ -167,6 +177,20 @@
    "text_size": "0x14c000",
    "data_size": "0x12c000",
    "text_crc": "0x535c446a"
+  },
+  {
+   "soc": "t8112",
+   "build": "22G74",
+   "text_size": "0xd0000",
+   "data_size": "0x128000",
+   "text_crc": "0x25bfd039"
+  },
+  {
+   "soc": "t6022",
+   "build": "22G74",
+   "text_size": "0xf0000",
+   "data_size": "0x134000",
+   "text_crc": "0xc74f7bcc"
   }
  ]
 }

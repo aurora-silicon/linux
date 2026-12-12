@@ -406,8 +406,9 @@ static void macsmc_reboot_test_ac_mode_visible(struct kunit *test)
 
 /*
  * off1 and phra are atomic writes. On a booted SMC that has not entered
- * atomic mode they are refused, and the handlers return at once instead of
- * waiting for the power to go (mdelay(100), then a warning).
+ * atomic mode they are refused. The restart handler returns at once; the
+ * power-off handler retries a refused off1 three times, 100 ms apart, and
+ * then returns. Neither waits for the power to go (5 s, then a warning).
  */
 static void macsmc_reboot_test_atomic_refused(struct kunit *test)
 {
@@ -423,7 +424,8 @@ static void macsmc_reboot_test_atomic_refused(struct kunit *test)
 
 	start = ktime_get();
 	KUNIT_EXPECT_EQ(test, macsmc_power_off(&data), NOTIFY_OK);
-	KUNIT_EXPECT_LT(test, ktime_ms_delta(ktime_get(), start), 50);
+	KUNIT_EXPECT_GE(test, ktime_ms_delta(ktime_get(), start), 300);
+	KUNIT_EXPECT_LT(test, ktime_ms_delta(ktime_get(), start), 1000);
 	start = ktime_get();
 	KUNIT_EXPECT_EQ(test, macsmc_restart(&data), NOTIFY_OK);
 	KUNIT_EXPECT_LT(test, ktime_ms_delta(ktime_get(), start), 50);
