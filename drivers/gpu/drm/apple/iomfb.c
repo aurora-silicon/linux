@@ -5625,9 +5625,10 @@ static bool dcp_hdr_output_supported(struct apple_dcp *dcp)
 }
 
 /*
- * A desktop 26.x or firmware 27 panel with EDR headroom (dcp_panel_edr())
- * keeps its SDR link and shows PQ content as EDR, given the panel's peak
- * (see res_max_panel_brightness()).
+ * A firmware 13.5, desktop 26.x, or firmware 27 panel with EDR headroom
+ * (dcp_panel_edr()) keeps its SDR link and shows PQ content as EDR, given
+ * the panel's peak (ADT LmaxProduct on 13.5/27, res_max_panel_brightness()
+ * on desktop 26.x).
  */
 static bool dcp_panel_edr_supported(struct apple_dcp *dcp)
 {
@@ -5826,9 +5827,10 @@ bool dcp_hdr_metadata_live(struct platform_device *pdev)
 
 /*
  * Whether @pdev switches between SDR and PQ shown as EDR without a mode set:
- * a desktop 26.x panel keeps its SDR link either way, and PQ only changes how
- * the swaps tag their surfaces and the EDR values they carry
- * (dcp_edr_prepare()).  macOS turns EDR on and off on a live panel too.
+ * a firmware 13.5, desktop 26.x, or firmware 27 panel keeps its SDR link
+ * either way, and PQ changes how the swaps tag their surfaces and the EDR
+ * values they carry (plus the v13.5 ColorManager block sync).  macOS turns
+ * EDR on and off on a live panel too.
  */
 bool dcp_edr_live(struct platform_device *pdev)
 {
@@ -6042,6 +6044,467 @@ fail:
 	return ret;
 }
 
+#define DCP_V13_BLOCK_COLOR_MATRIX	0x32U
+#define DCP_V13_BLOCK_COLOR_CURVE	0x33U
+#define DCP_V13_BLOCK_DATA_SIZE		0x40U
+#define DCP_V13_CURVE_TYPE_PQ_EOTF	7U
+#define DCP_V13_CURVE_CHANNEL_MASK	7U	/* all 3 RGB channels */
+#define DCP_V13_COLOR_CURVE_EDR		BIT(0)
+#define DCP_V13_COLOR_MATRIX_EDR	BIT(1)
+#define DCP_V13_COLOR_CURVE_UNKNOWN	BIT(2)
+#define DCP_V13_COLOR_MATRIX_UNKNOWN	BIT(3)
+#define DCP_V13_COLOR_UNKNOWN_SHIFT	2U
+#define DCP_V13_COLOR_KNOWN_MASK	(DCP_V13_COLOR_CURVE_EDR | \
+					 DCP_V13_COLOR_MATRIX_EDR)
+#define DCP_V13_COLOR_UNKNOWN_MASK	(DCP_V13_COLOR_CURVE_UNKNOWN | \
+					 DCP_V13_COLOR_MATRIX_UNKNOWN)
+#define DCP_V13_COLOR_MAX_FAILS		3U
+
+/*
+ * ITU-R BT.2020 (D65) -> ICC XYZ (D50, Bradford chromatic adaptation),
+ * row-major IEEE-754 binary32.  Composed by firmware 13.5 with its inherited
+ * slot-1 XYZ(D50)->Display P3 matrix to yield exact BT.2020->Display P3.
+ */
+static const u32 dcp_v13_bt2020_to_xyz_d50[9] = {
+	0x3f2c6933U, 0x3e29a5b6U, 0x3e000cbeU,
+	0x3e8edeabU, 0x3f2ce360U, 0x3d3ad49dU,
+	0xbafd6cebU, 0x3cf59e98U, 0x3f4bfe67U,
+};
+
+struct dcp_v13_color {
+	struct dcp_iomfb_set_block_req req;
+	u8 sdr_curve[DCP_V13_BLOCK_DATA_SIZE];
+	u8 sdr_matrix[DCP_V13_BLOCK_DATA_SIZE];
+	dcp_callback_t done;
+	u32 chain_epoch;
+	u32 applied_epoch;
+	u32 reset_gen;
+	u32 retry_gen;
+	u8 applied;
+	u8 read_mask;
+	u8 fail_count;
+	bool saved;
+	bool has_curve;
+	bool has_matrix;
+	bool target_edr;
+};
+
+static const struct dcp_method_entry dcp_v13_set_block_method = {
+	.name = "iomfbep_set_block",
+	.tag = { 'A', '1', '1', '9' },
+};
+
+static const struct dcp_method_entry dcp_v13_get_block_method = {
+	.name = "iomfbep_get_block",
+	.tag = { 'A', '1', '2', '0' },
+};
+
+static void dcp_v13_fill_block_args(struct dcp_iomfb_block_args *args,
+				    u32 block_type)
+{
+	args->block_type = cpu_to_le32(block_type);
+	args->params[0] = 0;
+	args->params[1] = 0;
+	if (block_type == DCP_V13_BLOCK_COLOR_MATRIX) {
+		args->params[2] = 0;
+		args->param_count = cpu_to_le32(3);
+	} else {
+		args->params[2] = cpu_to_le64(DCP_V13_CURVE_CHANNEL_MASK);
+		args->params[3] = 0;
+		args->param_count = cpu_to_le32(4);
+	}
+}
+
+static bool dcp_v13_matrix_is_bt2020(const u8 data[DCP_V13_BLOCK_DATA_SIZE])
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(dcp_v13_bt2020_to_xyz_d50); i++) {
+		if (get_unaligned_le32(data + 16 + i * 4) !=
+		    dcp_v13_bt2020_to_xyz_d50[i])
+			return false;
+	}
+	return true;
+}
+
+static u8 dcp_v13_color_dirty(const struct dcp_v13_color *c, bool edr)
+{
+	u8 avail = (c->has_curve ? DCP_V13_COLOR_CURVE_EDR : 0) |
+		   (c->has_matrix ? DCP_V13_COLOR_MATRIX_EDR : 0);
+	u8 want = edr ? avail : 0;
+
+	return (((c->applied & DCP_V13_COLOR_KNOWN_MASK) ^ want) |
+		((c->applied & DCP_V13_COLOR_UNKNOWN_MASK) >>
+		 DCP_V13_COLOR_UNKNOWN_SHIFT)) & avail;
+}
+
+static u32 dcp_v13_color_normalize(const struct apple_dcp *dcp,
+				   struct dcp_v13_color *c)
+{
+	u32 epoch = (u32)atomic_read(&dcp->v13_color_epoch);
+	u32 reset_gen, retry_gen;
+
+	smp_rmb();
+	reset_gen = (u32)atomic_read(&dcp->v13_color_reset_gen);
+	retry_gen = (u32)atomic_read(&dcp->v13_color_retry_gen);
+	if (c->reset_gen != reset_gen) {
+		c->saved = false;
+		c->has_curve = false;
+		c->has_matrix = false;
+		c->read_mask = 0;
+		c->applied = 0;
+		c->fail_count = 0;
+		c->reset_gen = reset_gen;
+		c->applied_epoch = epoch;
+		c->retry_gen = retry_gen;
+	} else if (c->applied_epoch != epoch) {
+		if (c->saved)
+			c->applied = DCP_V13_COLOR_UNKNOWN_MASK;
+		c->fail_count = 0;
+		c->applied_epoch = epoch;
+		c->retry_gen = retry_gen;
+	} else if (c->retry_gen != retry_gen) {
+		c->fail_count = 0;
+		c->retry_gen = retry_gen;
+	}
+	return epoch;
+}
+
+static bool dcp_v13_color_needs_sync(struct apple_dcp *dcp,
+				     const struct dcp_v13_color *c, bool edr)
+{
+	if (!dcp_panel_edr_supported(dcp) || dcp->fw_compat != DCP_FIRMWARE_V_13_5)
+		return false;
+	if (c->fail_count >= DCP_V13_COLOR_MAX_FAILS)
+		return false;
+	if (!c->saved)
+		return edr;
+	return dcp_v13_color_dirty(c, edr) != 0;
+}
+
+void dcp_v13_color_mark_unknown(struct apple_dcp *dcp)
+{
+	atomic_inc(&dcp->v13_color_epoch);
+}
+
+void dcp_v13_color_reset(struct apple_dcp *dcp)
+{
+	atomic_inc(&dcp->v13_color_reset_gen);
+	smp_wmb();
+	atomic_inc(&dcp->v13_color_epoch);
+}
+
+void dcp_v13_color_retry(struct apple_dcp *dcp)
+{
+	atomic_inc(&dcp->v13_color_retry_gen);
+}
+
+/* Lazily allocate v13.5 color state in sleepable flush context on first EDR. */
+void dcp_v13_color_prepare(struct apple_dcp *dcp)
+{
+	struct dcp_v13_color *c;
+	u32 epoch, reset_gen, retry_gen;
+
+	if (smp_load_acquire(&dcp->v13_color) || !READ_ONCE(dcp->output_edr) ||
+	    !dcp_panel_edr_supported(dcp) || dcp->fw_compat != DCP_FIRMWARE_V_13_5)
+		return;
+	c = devm_kzalloc(dcp->dev, sizeof(*c), GFP_KERNEL);
+	if (!c)
+		return;
+	epoch = (u32)atomic_read(&dcp->v13_color_epoch);
+	smp_rmb();
+	reset_gen = (u32)atomic_read(&dcp->v13_color_reset_gen);
+	retry_gen = (u32)atomic_read(&dcp->v13_color_retry_gen);
+	c->applied_epoch = epoch;
+	c->reset_gen = reset_gen;
+	c->retry_gen = retry_gen;
+	smp_store_release(&dcp->v13_color, c);
+}
+
+static void dcp_v13_color_advance(struct apple_dcp *dcp,
+				  struct dcp_v13_color *c, bool rollback);
+
+static void dcp_v13_color_finish(struct apple_dcp *dcp, struct dcp_v13_color *c)
+{
+	dcp_callback_t done = c->done;
+
+	c->done = NULL;
+	if (done)
+		done(dcp, NULL, NULL);
+}
+
+static bool dcp_v13_color_abort_if_stale(struct apple_dcp *dcp,
+					 struct dcp_v13_color *c)
+{
+	bool had_done;
+
+	if ((u32)atomic_read(&dcp->v13_color_epoch) == c->chain_epoch)
+		return false;
+	had_done = c->done != NULL;
+	c->done = NULL;
+	if (had_done)
+		schedule_work(&dcp->vblank_wq);
+	return true;
+}
+
+static void dcp_v13_color_fail(struct apple_dcp *dcp, struct dcp_v13_color *c,
+			       const char *what, int err)
+{
+	if (c->fail_count <= DCP_V13_COLOR_MAX_FAILS)
+		c->fail_count++;
+	dev_warn_ratelimited(dcp->dev, "v13.5 %s failed: %d\n", what, err);
+	if (c->fail_count == DCP_V13_COLOR_MAX_FAILS)
+		dev_err(dcp->dev,
+			"v13.5 color sync disabled after %u failures; will retry on next EDR toggle or modeset\n",
+			c->fail_count);
+}
+
+static bool dcp_v13_color_maybe_rollback(struct apple_dcp *dcp,
+					 struct dcp_v13_color *c, u8 bit)
+{
+	if (bit != DCP_V13_COLOR_MATRIX_EDR || !c->target_edr ||
+	    !(c->applied & DCP_V13_COLOR_CURVE_EDR) ||
+	    c->fail_count != DCP_V13_COLOR_MAX_FAILS)
+		return false;
+	/*
+	 * Matrix write failed permanently after curve write succeeded: roll
+	 * the curve back to SDR once so the panel is not left with PQ EOTF +
+	 * P3 primaries.
+	 */
+	c->target_edr = false;
+	dcp_v13_color_advance(dcp, c, true);
+	return true;
+}
+
+static void dcp_v13_get_done(struct apple_dcp *dcp, void *out, void *cookie)
+{
+	struct dcp_v13_color *c = smp_load_acquire(&dcp->v13_color);
+	const struct dcp_iomfb_get_block_resp *resp = out;
+	u8 bit = (u8)(uintptr_t)cookie;
+	bool is_curve = bit == DCP_V13_COLOR_CURVE_EDR;
+
+	if (!c || dcp_v13_color_abort_if_stale(dcp, c))
+		return;
+	if (!resp || le32_to_cpu(resp->status)) {
+		dcp_v13_color_fail(dcp, c,
+				   is_curve ? "SDR curve read" : "SDR matrix read",
+				   resp ? -EREMOTEIO : -EIO);
+		dcp_v13_color_finish(dcp, c);
+		return;
+	}
+	if (is_curve) {
+		u32 type = get_unaligned_le32(resp->data + 8);
+
+		if (get_unaligned_le32(resp->data) == DCP_IOMFB_COLOR_CURVE_VERSION &&
+		    type && type != DCP_V13_CURVE_TYPE_PQ_EOTF) {
+			memcpy(c->sdr_curve, resp->data, sizeof(c->sdr_curve));
+			c->has_curve = true;
+		}
+	} else {
+		if (get_unaligned_le32(resp->data) == DCP_IOMFB_COLOR_CURVE_VERSION &&
+		    !dcp_v13_matrix_is_bt2020(resp->data)) {
+			memcpy(c->sdr_matrix, resp->data, sizeof(c->sdr_matrix));
+			c->has_matrix = true;
+		}
+	}
+	c->read_mask |= bit;
+	if ((c->read_mask & DCP_V13_COLOR_KNOWN_MASK) == DCP_V13_COLOR_KNOWN_MASK)
+		c->saved = true;
+	c->fail_count = 0;
+	dcp_v13_color_advance(dcp, c, false);
+}
+
+static void dcp_v13_set_done(struct apple_dcp *dcp, void *out, void *cookie)
+{
+	struct dcp_v13_color *c = smp_load_acquire(&dcp->v13_color);
+	const __le32 *status = out;
+	u8 bit = (u8)(uintptr_t)cookie;
+	bool is_curve = bit == DCP_V13_COLOR_CURVE_EDR;
+
+	if (!c || dcp_v13_color_abort_if_stale(dcp, c))
+		return;
+	if (!status || le32_to_cpu(*status)) {
+		dcp_v13_color_fail(dcp, c,
+				   is_curve ? (c->target_edr ? "EDR PQ curve set" :
+							       "SDR curve restore") :
+					      (c->target_edr ? "EDR BT.2020 matrix set" :
+							       "SDR matrix restore"),
+				   status ? -EREMOTEIO : -EIO);
+		if (dcp_v13_color_maybe_rollback(dcp, c, bit))
+			return;
+		dcp_v13_color_finish(dcp, c);
+		return;
+	}
+	c->applied &= ~(bit | (bit << DCP_V13_COLOR_UNKNOWN_SHIFT));
+	if (c->target_edr)
+		c->applied |= bit;
+	if (c->fail_count < DCP_V13_COLOR_MAX_FAILS)
+		c->fail_count = 0;
+	dcp_v13_color_advance(dcp, c, false);
+}
+
+static void dcp_v13_color_push(struct apple_dcp *dcp, struct dcp_v13_color *c,
+			       const struct dcp_method_entry *method,
+			       void *in, u32 in_len, u32 out_len,
+			       dcp_callback_t cb, u8 bit)
+{
+	u32 depth;
+	int ret;
+
+	if (READ_ONCE(dcp->crashed) || READ_ONCE(dcp->quiescing)) {
+		dcp_v13_color_finish(dcp, c);
+		return;
+	}
+	depth = smp_load_acquire(&dcp->ch_cmd.depth);
+	if (depth) {
+		dev_dbg_ratelimited(dcp->dev,
+				    "v13.5 color sync deferred: ch_cmd busy (depth=%u)\n",
+				    depth);
+		dcp_v13_color_finish(dcp, c);
+		return;
+	}
+
+	ret = dcp_push_context(dcp, DCP_CONTEXT_CMD, method, in_len, out_len,
+			       in, cb, (void *)(uintptr_t)bit, true);
+	if (ret) {
+		dcp_v13_color_fail(dcp, c, method->name, ret);
+		if (!smp_load_acquire(&dcp->ch_cmd.depth)) {
+			if (method == &dcp_v13_set_block_method &&
+			    dcp_v13_color_maybe_rollback(dcp, c, bit))
+				return;
+			dcp_v13_color_finish(dcp, c);
+		} else {
+			c->done = NULL;
+			schedule_work(&dcp->vblank_wq);
+		}
+	}
+}
+
+static void dcp_v13_color_advance(struct apple_dcp *dcp,
+				  struct dcp_v13_color *c, bool rollback)
+{
+	bool edr = c->target_edr;
+	u8 dirty, bit;
+
+	if (dcp_v13_color_abort_if_stale(dcp, c))
+		return;
+	if (!rollback && !dcp_v13_color_needs_sync(dcp, c, edr)) {
+		dcp_v13_color_finish(dcp, c);
+		return;
+	}
+
+	if (edr && !c->saved) {
+		struct dcp_iomfb_get_block_req req = {};
+		u32 block_type;
+
+		bit = !(c->read_mask & DCP_V13_COLOR_CURVE_EDR) ?
+			DCP_V13_COLOR_CURVE_EDR : DCP_V13_COLOR_MATRIX_EDR;
+		block_type = bit == DCP_V13_COLOR_CURVE_EDR ?
+			DCP_V13_BLOCK_COLOR_CURVE : DCP_V13_BLOCK_COLOR_MATRIX;
+		dcp_v13_fill_block_args(&req.args, block_type);
+		req.data_size = cpu_to_le64(DCP_V13_BLOCK_DATA_SIZE);
+		dcp_v13_color_push(dcp, c, &dcp_v13_get_block_method,
+				   &req, sizeof(req),
+				   sizeof(struct dcp_iomfb_get_block_resp),
+				   dcp_v13_get_done, bit);
+		return;
+	}
+
+	dirty = dcp_v13_color_dirty(c, edr);
+	if (!dirty) {
+		dcp_v13_color_finish(dcp, c);
+		return;
+	}
+
+	bit = (dirty & DCP_V13_COLOR_CURVE_EDR) ?
+		DCP_V13_COLOR_CURVE_EDR : DCP_V13_COLOR_MATRIX_EDR;
+	memset(&c->req, 0, sizeof(c->req));
+	c->req.data_size = cpu_to_le64(DCP_V13_BLOCK_DATA_SIZE);
+	if (bit == DCP_V13_COLOR_CURVE_EDR) {
+		dcp_v13_fill_block_args(&c->req.args, DCP_V13_BLOCK_COLOR_CURVE);
+		if (edr) {
+			put_unaligned_le32(DCP_IOMFB_COLOR_CURVE_VERSION, c->req.data);
+			put_unaligned_le32(DCP_V13_CURVE_TYPE_PQ_EOTF, c->req.data + 8);
+		} else {
+			memcpy(c->req.data, c->sdr_curve, sizeof(c->sdr_curve));
+		}
+	} else {
+		dcp_v13_fill_block_args(&c->req.args, DCP_V13_BLOCK_COLOR_MATRIX);
+		if (edr) {
+			unsigned int i;
+
+			put_unaligned_le32(DCP_IOMFB_COLOR_CURVE_VERSION, c->req.data);
+			for (i = 0; i < ARRAY_SIZE(dcp_v13_bt2020_to_xyz_d50); i++)
+				put_unaligned_le32(dcp_v13_bt2020_to_xyz_d50[i],
+						   c->req.data + 16 + i * 4);
+		} else {
+			memcpy(c->req.data, c->sdr_matrix, sizeof(c->sdr_matrix));
+		}
+	}
+	dcp_v13_color_push(dcp, c, &dcp_v13_set_block_method,
+			   &c->req, sizeof(c->req), sizeof(__le32),
+			   dcp_v13_set_done, bit);
+}
+
+/*
+ * Firmware 13.5 boots with iBoot's Display P3 / sRGB layer-0 degamma curve
+ * (block 0x33 slot 0, 64 bytes) and P3->XYZ(D50) matrix (block 0x32 slot 0,
+ * 64 bytes) active in ColorManager, overriding GenPipe's per-surface PQ EOTF
+ * and BT.2020 CSC.  Unlike firmware 27.2, A119 rejects zero-length clears and
+ * setting curve type 0 makes GenPipe skip degamma completely; switch layer-0
+ * slot 0 to PQ EOTF (type 7) + BT.2020->XYZ(D50) while panel EDR is active and
+ * restore the saved SDR blocks when returning to SDR.
+ *
+ * Runs inline on the v13.5 swap command chain before do_swap(), using the
+ * non-queued ch_cmd stream without blocking the DRM commit thread.
+ */
+void dcp_v13_color_chain(struct apple_dcp *dcp, dcp_callback_t done)
+{
+	struct dcp_v13_color *c = smp_load_acquire(&dcp->v13_color);
+	bool edr = READ_ONCE(dcp->output_edr);
+	u32 epoch;
+
+	if (!c) {
+		done(dcp, NULL, NULL);
+		return;
+	}
+	WARN_ON_ONCE(c->done);
+	epoch = dcp_v13_color_normalize(dcp, c);
+	if (!dcp_v13_color_needs_sync(dcp, c, edr)) {
+		done(dcp, NULL, NULL);
+		return;
+	}
+	c->chain_epoch = epoch;
+	c->target_edr = edr;
+	c->done = done;
+	dcp_v13_color_advance(dcp, c, false);
+}
+
+#if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)
+void iomfb_test_v13_color_state(const struct apple_dcp *dcp,
+				bool *saved, u8 *applied, u8 *fail_count)
+{
+	struct dcp_v13_color *c = smp_load_acquire(&dcp->v13_color);
+
+	if (!c) {
+		if (saved)
+			*saved = false;
+		if (applied)
+			*applied = 0;
+		if (fail_count)
+			*fail_count = 0;
+		return;
+	}
+	dcp_v13_color_normalize(dcp, c);
+	if (saved)
+		*saved = c->saved;
+	if (applied)
+		*applied = c->applied;
+	if (fail_count)
+		*fail_count = c->fail_count;
+}
+#endif
+
 /* Follow a colour state change that dcp_edr_live() let through without a mode set. */
 static void dcp_edr_sync(struct apple_dcp *dcp, struct drm_crtc *crtc,
 			 struct drm_atomic_commit *commit)
@@ -6056,8 +6519,9 @@ static void dcp_edr_sync(struct apple_dcp *dcp, struct drm_crtc *crtc,
 		dcp_panel_clear_layer0_curve(dcp);
 	if (edr == dcp->output_edr)
 		return;
+	dcp_v13_color_retry(dcp);
 	dev_dbg(dcp->dev, "EDR %s without a mode set\n", edr ? "on" : "off");
-	dcp->output_edr = edr;
+	WRITE_ONCE(dcp->output_edr, edr);
 }
 
 /*
@@ -6858,8 +7322,9 @@ static int dcp_crtc_modeset(struct drm_crtc *crtc,
 
 	dcp_crtc_color_request(dcp, crtc, commit, &dcp->color_req);
 	dcp->pq_requested = dcp->color_req.eotf == HDMI_EOTF_SMPTE_ST2084;
-	dcp->output_edr = dcp->pq_requested && dcp_panel_edr_supported(dcp) &&
-			  dcp_crtc_bt2020(dcp, crtc, commit);
+	WRITE_ONCE(dcp->output_edr,
+		   dcp->pq_requested && dcp_panel_edr_supported(dcp) &&
+		   dcp_crtc_bt2020(dcp, crtc, commit));
 	dcp->pq_requested &= dcp_hdr_output_supported(dcp);
 	if (dcp->color_req.eotf == HDMI_EOTF_TRADITIONAL_GAMMA_SDR ||
 	    !dcp_hdr_output_supported(dcp))
@@ -6873,6 +7338,8 @@ static int dcp_crtc_modeset(struct drm_crtc *crtc,
 		break;
 	case DCP_FIRMWARE_V_13_5:
 		ret = iomfb_modeset_v13_3(dcp, crtc_state);
+		if (!ret)
+			dcp_v13_color_retry(dcp);
 		break;
 	case DCP_FIRMWARE_V_14_7_TEMPLATE:
 		ret = iomfb_modeset_v14_7_0(dcp, crtc_state);
