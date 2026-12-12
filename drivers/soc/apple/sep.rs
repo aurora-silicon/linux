@@ -884,6 +884,9 @@ struct SepData {
     // the configured user's.
     #[pin]
     account_gates: Mutex<userbag::AccountGates>,
+    // Only for the configured user. Never held across I/O or a capture.
+    #[pin]
+    bio_clocks: Mutex<sbio::ConfiguredClocks>,
 
     // The biometric user a match addresses while a touch-gated call on a
     // user-bag key waits (see `BioSubject`); none means the configured user.
@@ -1448,6 +1451,7 @@ impl SepData {
                 cold_match_contexts <- new_mutex!(KVec::new()),
                 user_bags <- new_mutex!(userbag::LoadedBags::new()),
                 account_gates <- new_mutex!(userbag::AccountGates::new()),
+                bio_clocks <- new_mutex!(sbio::ConfiguredClocks::at_boot()),
                 bio_subject <- new_mutex!(None),
                 sensor_kept: Atomic::new(false),
                 sensor_reset_in_capture: Atomic::new(false),

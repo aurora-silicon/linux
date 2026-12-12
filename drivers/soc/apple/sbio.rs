@@ -163,6 +163,58 @@ fn lockout_after_failures(failures: u32, enclave_lockout: bool) -> bool {
     failures >= VERIFY_RETRY_LIMIT || enclave_lockout
 }
 
+/// The configured user has an independent, opt-in password wait after
+/// boot. Until the first unlock, the time limits run from boot. No event
+/// in another account or a boot-wait-only request advances these clocks.
+pub(crate) struct ConfiguredClocks {
+    unlock_s: u64,
+    password_s: u64,
+    match_s: Option<u64>,
+    dropped: bool,
+}
+
+impl ConfiguredClocks {
+    pub(crate) const fn at_boot() -> Self {
+        Self {
+            unlock_s: 0,
+            password_s: 0,
+            match_s: None,
+            dropped: false,
+        }
+    }
+
+    fn expired(&self, now_s: u64) -> Option<crate::userbag::Refusal> {
+        crate::userbag::biometry_time_allowed(now_s, self.unlock_s, self.password_s, self.match_s)
+            .err()
+    }
+
+    fn matched(&mut self, now_s: u64) {
+        self.match_s = Some(now_s);
+        self.unlock_s = now_s;
+    }
+
+    fn password(&mut self, now_s: u64) {
+        self.password_s = now_s;
+        self.unlock_s = now_s;
+        self.dropped = false;
+    }
+}
+
+fn configured_clock_s() -> u64 {
+    shim::boottime_ns() / 1_000_000_000
+}
+
+/// Expiry alone asks for the password without blaming failed matches.
+fn configured_lockout(
+    locked: bool,
+    after_boot: bool,
+    expired: bool,
+    failed_attempts: bool,
+    failures: u32,
+) -> bio::Lockout {
+    bio::Lockout::new(locked || expired, after_boot, locked && failed_attempts, failures)
+}
+
 fn lockout_record_locked(raw: &[u8; LOCKOUT_RECORD_LEN]) -> bool {
     raw[..LOCKOUT_MAGIC.len()] == LOCKOUT_MAGIC
         && u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) == LOCKOUT_LOCKED
@@ -233,6 +285,70 @@ mod lockout_tests {
         // The wait after boot is not a lockout after failed matches.
         let waiting = Lockout::new(false, true, false, 0);
         assert_eq!(waiting.flags & LOCKOUT_FLAG_FAILED_ATTEMPTS, 0);
+    }
+
+    #[test]
+    fn configured_time_limits() {
+        use crate::userbag::Refusal::{NoPasswordIn156hAndNoBiometryIn4h, NoUnlockIn48h};
+
+        const H: u64 = 3600;
+        let mut clocks = ConfiguredClocks::at_boot();
+        assert_eq!(clocks.expired(0), None);
+        assert_eq!(clocks.expired(48 * H), None);
+        assert_eq!(clocks.expired(48 * H + 1), Some(NoUnlockIn48h));
+        clocks.password(49 * H);
+        for hour in [89, 129, 169, 201] {
+            assert_eq!(clocks.expired(hour * H), None);
+            clocks.matched(hour * H);
+        }
+        assert_eq!(clocks.expired(205 * H), None);
+        assert_eq!(clocks.expired(205 * H + 1), Some(NoPasswordIn156hAndNoBiometryIn4h));
+        clocks.password(206 * H);
+        assert_eq!(clocks.expired(206 * H), None);
+        assert_eq!(clocks.expired(254 * H + 1), Some(NoUnlockIn48h));
+    }
+
+    #[test]
+    fn configured_password_and_match_windows_are_independent() {
+        use crate::userbag::Refusal::NoPasswordIn156hAndNoBiometryIn4h;
+
+        const H: u64 = 3600;
+        let mut clocks = ConfiguredClocks::at_boot();
+        for hour in [40, 80, 120, 151] {
+            clocks.matched(hour * H);
+        }
+        assert_eq!(clocks.expired(156 * H), None);
+        assert_eq!(clocks.expired(156 * H + 1), Some(NoPasswordIn156hAndNoBiometryIn4h));
+        clocks.password(157 * H);
+        for hour in [197, 237, 277, 313] {
+            clocks.matched(hour * H);
+        }
+        assert_eq!(clocks.expired(317 * H), None);
+        assert_eq!(clocks.expired(317 * H + 1), Some(NoPasswordIn156hAndNoBiometryIn4h));
+    }
+
+    #[test]
+    fn configured_expiry_does_not_claim_failed_matches() {
+        use bio::{
+            LOCKOUT_FLAG_AFTER_BOOT, LOCKOUT_FLAG_EVERY_PASSWORD, LOCKOUT_FLAG_FAILED_ATTEMPTS,
+        };
+
+        let clocks = ConfiguredClocks::at_boot();
+        let expired = clocks.expired(48 * 3600 + 1).is_some();
+        let state = configured_lockout(false, false, expired, false, 2);
+        assert_eq!(state.locked, 1);
+        assert_eq!(state.failures, 2);
+        assert_eq!(state.reserved, 0);
+        assert_eq!(state.flags, LOCKOUT_FLAG_EVERY_PASSWORD);
+        let boot = configured_lockout(false, true, expired, false, 0);
+        assert_eq!(boot.flags, LOCKOUT_FLAG_EVERY_PASSWORD | LOCKOUT_FLAG_AFTER_BOOT);
+        let both = configured_lockout(true, true, expired, true, VERIFY_RETRY_LIMIT);
+        assert_eq!(
+            both.flags,
+            LOCKOUT_FLAG_EVERY_PASSWORD | LOCKOUT_FLAG_AFTER_BOOT | LOCKOUT_FLAG_FAILED_ATTEMPTS
+        );
+        let fresh = configured_lockout(false, false, false, false, 0);
+        assert_eq!(fresh.locked, 0);
     }
 
     #[test]
@@ -2934,10 +3050,20 @@ impl SepData {
         // not ask the user to touch the sensor for it.
         if domain.is_none() && self.bio_lockout.load(Relaxed) {
             if !self.bio_lockout_logged.xchg(true, Relaxed) {
-                dev_info_refusal!(
-                    self.dev,
-                    "verify: Touch ID is locked after too many failed attempts; refusing without a capture until a password authentication re-arms it\n"
-                );
+                if lockout_after_failures(
+                    self.bio_nomatch_streak.load(Relaxed),
+                    self.enclave_reports_state(LOCK_STATE_LOCKOUT | LOCK_STATE_BIO_LOCKOUT),
+                ) {
+                    dev_info_refusal!(
+                        self.dev,
+                        "verify: Touch ID is locked after too many failed attempts; refusing without a capture until a password authentication re-arms it\n"
+                    );
+                } else {
+                    dev_info_refusal!(
+                        self.dev,
+                        "verify: Touch ID needs a password before the next capture\n"
+                    );
+                }
             }
             self.finish_verify(
                 bio::VerifyOutcome::Failed(ENROL_STATUS_LOCKOUT),
@@ -2949,6 +3075,16 @@ impl SepData {
             let outcome = self.enter_lockout();
             self.finish_verify(outcome, [0u8; bio::TOKEN_LEN]);
             return;
+        }
+        if domain.is_none() {
+            if let Some(expiry) = self.configured_expiry() {
+                self.drop_biometric_tokens(expiry);
+                self.finish_verify(
+                    bio::VerifyOutcome::Failed(ENROL_STATUS_LOCKOUT),
+                    [0u8; bio::TOKEN_LEN],
+                );
+                return;
+            }
         }
         if self.enclave_reports_state(LOCK_STATE_CATACOMB_CORRUPTED) {
             dev_err_ratelimited!(
@@ -3298,6 +3434,7 @@ impl SepData {
         match &outcome {
             _ if domain.is_some() => {}
             bio::VerifyOutcome::Matched(_) => {
+                self.bio_clocks.lock().matched(configured_clock_s());
                 self.bio_nomatch_streak.store(0, Relaxed);
                 self.enclave_failures_owed.store(false, Relaxed);
             }
@@ -5989,9 +6126,12 @@ impl SepData {
                 failures,
                 self.enclave_reports_state(LOCK_STATE_LOCKOUT | LOCK_STATE_BIO_LOCKOUT),
             );
-        let state = bio::Lockout::new(
+        // Report expiry even before the first refused verify. Reading
+        // either node must never start work on the sensor.
+        let state = configured_lockout(
             locked,
             self.bio_after_boot.load(Relaxed),
+            self.configured_expiry().is_some(),
             failed_attempts,
             failures,
         );
@@ -6097,10 +6237,23 @@ impl SepData {
                     "Touch ID: re-armed after a password authentication; cleared the lockout recorded before the restart\n"
                 );
             }
+            self.bio_clocks.lock().password(configured_clock_s());
             return Ok(());
         }
         let user = crate::sbio::UserId::new(SBIO_PROBE_USER_ID).ok_or(EINVAL)?;
-        if !self.bio_lockout.load(Relaxed) {
+        // No outstanding expiry: keep the ordinary password path independent
+        // of a capture waiting for the user. Check and advance as one step.
+        let fresh = {
+            let mut clocks = self.bio_clocks.lock();
+            let now_s = configured_clock_s();
+            if self.bio_lockout.load(Relaxed) || clocks.dropped || clocks.expired(now_s).is_some() {
+                false
+            } else {
+                clocks.password(now_s);
+                true
+            }
+        };
+        if fresh {
             self.clear_failures_after_password(user);
             return Ok(());
         }
@@ -6109,15 +6262,25 @@ impl SepData {
         let rearmed = loop {
             self.wait_until_awake()?;
             let _writer = self.catacomb_writer.lock();
-            if !self.bio_lockout.load(Relaxed) {
-                // Another re-arm got there first.
+            // An expiry visible in LOCKOUT_STATE may have prompted the
+            // password before a verify. Recheck under the capture lock.
+            let pending = if self.bio_lockout.load(Relaxed) {
+                None
+            } else if let Some(expiry) = self.configured_expiry() {
+                Some(expiry)
+            } else {
+                // Another full re-arm completed first.
                 return Ok(());
-            }
+            };
             if !self.capture_begin() {
                 continue;
             }
+            if let Some(expiry) = pending {
+                self.drop_biometric_tokens(expiry);
+            }
             let outcome = self.clear_enclave_lockout(user);
             if outcome.is_some() {
+                self.bio_clocks.lock().password(configured_clock_s());
                 self.bio_nomatch_streak.store(0, Relaxed);
                 self.bio_lockout_logged.store(false, Relaxed);
                 self.bio_lockout.store(false, Relaxed);
@@ -6150,6 +6313,70 @@ impl SepData {
             );
         }
         Ok(())
+    }
+
+    fn configured_expiry(&self) -> Option<crate::userbag::Refusal> {
+        self.bio_clocks.lock().expired(configured_clock_s())
+    }
+
+    /// The clocks ran out: Touch ID needs the password again. As on macOS,
+    /// end any open match operation and have the enclave drop the user's
+    /// biometric tokens (DropBiometricTokens); then lock as for too many
+    /// failed attempts, so the password's re-arm restores it, and keep the
+    /// lock across a restart. Called with the sensor lock held.
+    fn drop_biometric_tokens(&self, age: crate::userbag::Refusal) {
+        let why = match age {
+            crate::userbag::Refusal::NoUnlockIn48h => {
+                c"Touch ID has not unlocked and no password was used for 48 hours"
+            }
+            _ => c"no password was used for 156 hours and Touch ID has not unlocked for 4 hours",
+        };
+        dev_info_ratelimited!(
+            self.dev,
+            "Touch ID: {}; it needs the password again (dropping the biometric tokens)\n",
+            why
+        );
+        // macOS sends the drop first, whether or not a match operation is
+        // open, and only then cancels an open unlock match.
+        if let Some(user) = crate::sbio::UserId::new(SBIO_PROBE_USER_ID) {
+            let since = self.bio_lock_state_seq.load(Relaxed);
+            if self.send(crate::sbio::encode_drop_biometric_tokens(&user)).is_err() {
+                dev_warn_ratelimited!(
+                    self.dev,
+                    "Touch ID: the DropBiometricTokens message was not sent; the host refuses matching until the password all the same\n"
+                );
+            } else {
+                match self.await_lock_state(user.value() as u32, since, LOCK_STATE_WAIT_MS) {
+                    Some(state) if state & LOCK_STATE_UNLOCK_TOKEN == 0 => dev_info_ratelimited!(
+                        self.dev,
+                        "Touch ID: the enclave dropped the biometric tokens of user {} (lock state {:#06x}, unlock token gone)\n",
+                        SBIO_PROBE_USER_ID,
+                        state
+                    ),
+                    Some(state) => dev_warn_ratelimited!(
+                        self.dev,
+                        "Touch ID: after DropBiometricTokens the enclave still reports the unlock token for user {} (lock state {:#06x}); the host refuses matching until the password all the same\n",
+                        SBIO_PROBE_USER_ID,
+                        state
+                    ),
+                    None => dev_warn_ratelimited!(
+                        self.dev,
+                        "Touch ID: the enclave announced no lock state after DropBiometricTokens; the host refuses matching until the password all the same\n"
+                    ),
+                }
+            }
+        }
+        self.end_match_scope(c"the biometric tokens' expiry");
+        self.bio_clocks.lock().dropped = true;
+        self.bio_lockout.store(true, Relaxed);
+        self.bio_lockout_logged.store(true, Relaxed);
+        if !self.write_lockout_record(true) {
+            dev_warn_ratelimited!(
+                self.dev,
+                "Touch ID: could not record the lock in {}; it ends at the next restart\n",
+                LOCKOUT_RECORD
+            );
+        }
     }
 
     /// A password authentication while Touch ID is not locked. On macOS the
@@ -6285,7 +6512,23 @@ impl SepData {
             "Touch ID: re-arm: password verification of the designated bag answered status 0, returned flags {:#x}\n",
             flags
         );
+        let tokens_dropped = self.bio_clocks.lock().dropped;
         let confirmed = match self.await_lock_state(notify_user, since, LOCK_STATE_WAIT_MS) {
+            Some(state) if tokens_dropped && state & LOCK_STATE_UNLOCK_TOKEN == 0 => {
+                dev_err_ratelimited!(
+                    self.dev,
+                    "Touch ID: re-arm: the enclave did not restore the unlock token (state {:#06x}); Touch ID stays locked\n",
+                    state
+                );
+                return None;
+            }
+            None if tokens_dropped => {
+                dev_err_ratelimited!(
+                    self.dev,
+                    "Touch ID: re-arm: the enclave announced no lock state after the password, so the dropped unlock token is not known to be back; Touch ID stays locked\n"
+                );
+                return None;
+            }
             Some(state) if state & LOCK_STATE_NEEDS_PASSWORD != 0 => {
                 dev_err_ratelimited!(
                     self.dev,
@@ -8919,6 +9162,25 @@ const fn encode_sbio(opcode: u16, marker: u8, seq: u16) -> Message {
 }
 
 static_assert!(encode_sbio(0x73, transfer::MARKER_FIRST, 0).msg0 == 0x0000_0073_fc08);
+
+/// Tag of DropBiometricTokens: the enclave drops the user's biometric tokens,
+/// and Touch ID stops standing in for the password until a password
+/// verification of the user's key bag restores them. Unlike a transaction it
+/// is one in-band word, like the enclave's own notices: the tag, a zero
+/// middle field and the user in the high word. There is no reply; the
+/// enclave announces the user's new lock state instead.
+const SBIO_TAG_DROP_BIOMETRIC_TOKENS: u8 = 0x72;
+
+pub(crate) const fn encode_drop_biometric_tokens(user: &UserId) -> Message {
+    Message {
+        msg0: (EP_SBIO as u64)
+            | ((SBIO_TAG_DROP_BIOMETRIC_TOKENS as u64) << MSG_TAG_SHIFT)
+            | ((user.value() as u32 as u64) << 32),
+        msg1: 0,
+    }
+}
+
+static_assert!(encode_drop_biometric_tokens(&UserId(1000)).msg0 == 0x0000_03e8_0000_7208);
 
 pub(crate) fn encode_sbio_raw(opcode: u16, seq: u16) -> Option<Message> {
     Some(encode_sbio(opcode, transfer::MARKER_FIRST, seq))
