@@ -56,6 +56,10 @@
 #include "pmp-floor-gov.h"
 #include "pmp-handoff.h"
 
+#if IS_ENABLED(CONFIG_APPLE_PMP_REPORT_START_KUNIT_TEST)
+#include <kunit/static_stub.h>
+#endif
+
 #define PMP_REPORT_READY 0x1
 
 /* How often a report that defers requests checks whether the PMP runs. */
@@ -382,11 +386,26 @@ EXPORT_SYMBOL_GPL(apple_pmp_report_ane_perf);
 
 static struct dentry *apple_pmp_report_debugfs;
 
+enum apple_pmp_effort_step {
+	PMP_EFFORT_BEFORE_READ,
+	PMP_EFFORT_AFTER_READ,
+};
+
+static void apple_pmp_effort_step(enum apple_pmp_effort_step step)
+{
+#if IS_ENABLED(CONFIG_APPLE_PMP_REPORT_START_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_pmp_effort_step, step);
+#endif
+}
+
 static u32 apple_pmp_report_fast_die_word(const struct apple_pmp_report *rep)
 {
 	void __iomem *reg = rep->base + rep->offsets->fast_die;
+	u32 word;
 
-	return rep->offsets->fast_die_wide ? lower_32_bits(readq(reg)) : readl(reg);
+	word = rep->offsets->fast_die_wide ? lower_32_bits(readq(reg)) : readl(reg);
+	apple_pmp_effort_step(PMP_EFFORT_AFTER_READ);
+	return word;
 }
 
 /**
@@ -442,10 +461,18 @@ EXPORT_SYMBOL_GPL(apple_pmp_report_fast_die_effort);
 static void apple_pmp_start_show(struct seq_file *s, struct apple_pmp_start *st);
 static bool apple_pmp_start_holding_nonseed(const struct apple_pmp_start *st, u64 *seed);
 
+static bool apple_pmp_effort_sram_ok(void)
+{
+#if IS_ENABLED(CONFIG_APPLE_PMP_REPORT_START_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_pmp_effort_sram_ok);
+#endif
+	return apple_sleep_pmp_sram_ok();
+}
+
 /* A crash can leave READY and the effort word latched in SRAM. */
 static bool apple_pmp_report_effort_valid(const struct apple_pmp_report *rep)
 {
-	return !READ_ONCE(rep->crashed) && apple_sleep_pmp_sram_ok();
+	return !READ_ONCE(rep->crashed) && apple_pmp_effort_sram_ok();
 }
 
 /* Read only the documented status and fast-die entries, never the aperture. */
@@ -460,6 +487,7 @@ static int apple_pmp_report_status_show(struct seq_file *s, void *unused)
 	seq_printf(s, "running: %u\n", running);
 	if (rep->start)
 		apple_pmp_start_show(s, rep->start);
+	apple_pmp_effort_step(PMP_EFFORT_BEFORE_READ);
 	/* The start mutex may have blocked us since the status read. */
 	if (!running || !offs->fast_die || !apple_pmp_report_effort_valid(rep))
 		return 0;
