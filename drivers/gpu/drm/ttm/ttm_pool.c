@@ -780,6 +780,22 @@ static unsigned int ttm_pool_alloc_find_order(unsigned int highest,
 	return min_t(unsigned int, highest, __fls(alloc->remaining_pages));
 }
 
+static int ttm_pool_max_order(struct ttm_pool *pool,
+			      const struct ttm_pool_alloc_state *alloc)
+{
+	size_t pages;
+
+	if (!alloc->dma_addr || ttm_pool_uses_dma_alloc(pool))
+		return MAX_PAGE_ORDER;
+
+	/* Each multi-page allocation is mapped by a single dma_map_page(). */
+	pages = dma_max_mapping_size(pool->dev) >> PAGE_SHIFT;
+	if (!pages)
+		return -E2BIG;
+
+	return min_t(unsigned int, MAX_PAGE_ORDER, __fls(pages));
+}
+
 static int __ttm_pool_alloc(struct ttm_pool *pool, struct ttm_tt *tt,
 			    const struct ttm_operation_ctx *ctx,
 			    struct ttm_pool_alloc_state *alloc,
@@ -807,9 +823,13 @@ static int __ttm_pool_alloc(struct ttm_pool *pool, struct ttm_tt *tt,
 	else
 		gfp_flags |= GFP_HIGHUSER;
 
+	r = ttm_pool_max_order(pool, alloc);
+	if (r < 0)
+		return r;
+
 	page_caching = tt->caching;
 	allow_pools = true;
-	for (order = ttm_pool_alloc_find_order(MAX_PAGE_ORDER, alloc);
+	for (order = ttm_pool_alloc_find_order(r, alloc);
 	     alloc->remaining_pages;
 	     order = ttm_pool_alloc_find_order(order, alloc)) {
 		struct ttm_pool_type *pt;
