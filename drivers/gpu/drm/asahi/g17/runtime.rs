@@ -82,6 +82,9 @@ struct ComputeEntry {
 /// aliases) after that mutex is released and then cancels the reservation.
 type Uninstalled = (ComputeReservation, KBox<compute::Queue>);
 
+/// Only never-published render identities can be returned to compute.
+type ReclaimedSpare = crate::cleanup::Deferred<Option<render::UnusedRenderSpare>>;
+
 /// One place per compute channel of an owner. An owner holds at most `COMPUTE_CHANNELS_MAX`
 /// channels, so what its channels give up under the device mutex is kept here without
 /// allocating there, and is dropped or finished only after that mutex is released.
@@ -1499,16 +1502,26 @@ impl Registry {
         Ok(reservation)
     }
 
-    /// Reserves a fresh compute channel, storing any cancelled unpublished
-    /// render spare in `reclaimed` so the caller drops its backing off-lock.
+    /// A warm render spare can own VM mappings. Reserve its destruction work
+    /// before changing admission or cancelling either ID. This only runs under
+    /// QID pressure. The IDs were never published, so their reuse needs no
+    /// firmware witness and does not wait on a VM reservation.
+    fn reclaim_compute_spare(&mut self) -> Result<Option<ReclaimedSpare>> {
+        let mut spare = ReclaimedSpare::new_with_flags(None, GFP_NOWAIT)?;
+        self.take_unused_render_spare(None, true, &mut spare)?;
+        Ok(if spare.is_some() { Some(spare) } else { None })
+    }
+
+    /// Reserves a fresh compute channel and hands any cancelled spare to
+    /// the caller for off-lock cleanup.
     fn reserve_compute_reclaiming(
         &mut self,
         owner: u64,
-        reclaimed: &mut Option<render::UnusedRenderSpare>,
+        reclaimed: &mut Option<ReclaimedSpare>,
     ) -> Result<ComputeReservation> {
         let demand = self.admission.render_demand(0);
         if !self.qids.compute_fits(demand) && self.qids.compute_fits_with_reclaim(demand, 2) {
-            *reclaimed = self.reclaim_unused_render_spare(None, true)?;
+            *reclaimed = self.reclaim_compute_spare()?;
         }
         self.reserve_compute(owner)
     }
@@ -2421,7 +2434,7 @@ impl Backend {
                                 let extra = if reclaimed.is_some() {
                                     None
                                 } else {
-                                    firmware.queues.reclaim_unused_render_spare(None, true)?
+                                    firmware.queues.reclaim_compute_spare()?
                                 };
                                 drop(state);
                                 drop(reclaimed);

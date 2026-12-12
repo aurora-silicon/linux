@@ -702,7 +702,7 @@ ASAHI_TESTS = {
                                    'close-unheld', 'hold-after-release', 'put-back-own-work',
                                    'sync-skips-lent', 'lent-close-unheld', 'parked-stays-held',
                                    'sync-clobbers', 'sync-no-wake', 'close-twice', 'latch-before-close',
-                                   'spare-detach-reassigns'), []),
+                                   'spare-detach-reassigns', 'spare-reclaims', 'spare-inline-error'), []),
     'g17-queue-id-wakeup-tests.py': [([], PASS)]
         + mutations('--mutation', ('no-qos-wake', 'no-render-id-wake', 'no-qos-cancel',
                                    'no-render-id-cancel', 'no-qos-precheck',

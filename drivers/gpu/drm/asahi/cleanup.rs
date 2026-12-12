@@ -80,7 +80,7 @@ impl<T: Send + 'static> WorkItem for Item<T> {
     }
 }
 
-/// Allocate the destruction work before publication; final handoff cannot fail.
+/// Reserve destruction work before taking ownership. Final handoff cannot fail.
 pub(crate) struct Deferred<T: Send + 'static>(Option<Pin<KBox<Item<T>>>>);
 
 impl<T: Send + 'static> Deferred<T> {
@@ -88,12 +88,18 @@ impl<T: Send + 'static> Deferred<T> {
     pub(crate) const HEAP_BYTES: usize = core::mem::size_of::<Item<T>>();
 
     pub(crate) fn new(value: T) -> Result<Self> {
+        Self::new_with_flags(value, GFP_KERNEL)
+    }
+
+    /// A publisher can prepare an empty slot without reclaim before detaching
+    /// an object whose destructor takes a reservation.
+    pub(crate) fn new_with_flags(value: T, flags: kernel::alloc::Flags) -> Result<Self> {
         let item = KBox::pin_init(
             pin_init!(Item {
                 value,
                 work <- new_work!("Aurora timestamp cleanup"),
             }),
-            GFP_KERNEL,
+            flags,
         )?;
         Ok(Self(Some(item)))
     }
