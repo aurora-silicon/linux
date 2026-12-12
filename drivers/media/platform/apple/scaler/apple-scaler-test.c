@@ -2824,6 +2824,14 @@ static void asc_test_msr23_film_grain_per_frame(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, msr23_build(&job, img, &out), 0);
 	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B0 + 0x64) & GENMASK(21, 17), (u32)BIT(17));
 
+	/* Frame 1b: non-request control persists across subsequent jobs without req */
+	memset(img, 0, MSR23_IMG_LEN);
+	KUNIT_ASSERT_EQ(test, asc_kunit_msr23_prepare_job(ctx, NULL, &job), 0);
+	KUNIT_EXPECT_TRUE(test, job.film_grain_en);
+	KUNIT_EXPECT_EQ(test, (u32)job.film_grain.grain_seed, 0x1234U);
+	KUNIT_ASSERT_EQ(test, msr23_build(&job, img, &out), 0);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B0 + 0x64) & GENMASK(21, 17), (u32)BIT(17));
+
 	/* Frame 2: real queued media request omitting grain control -> grain stage bypassed */
 	memset(img, 0, MSR23_IMG_LEN);
 	req = kzalloc_obj(*req);
@@ -2845,6 +2853,26 @@ static void asc_test_msr23_film_grain_per_frame(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, msr23_build(&job, img, &out), 0);
 	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B0 + 0x64) & GENMASK(21, 17),
 			(u32)(BIT(19) | BIT(20) | BIT(21)));
+
+	/* Frame 2b: non-request control remains active after a grain-omitting request */
+	memset(img, 0, MSR23_IMG_LEN);
+	KUNIT_ASSERT_EQ(test, asc_kunit_msr23_prepare_job(ctx, NULL, &job), 0);
+	KUNIT_EXPECT_TRUE(test, job.film_grain_en);
+	KUNIT_EXPECT_EQ(test, (u32)job.film_grain.grain_seed, 0x1234U);
+
+	/* Invalid non-request film grain is rejected at S_EXT_CTRLS without poisoning state */
+	{
+		struct v4l2_ctrl_av1_film_grain bad = fg;
+
+		bad.ar_coeff_lag = 4;
+		KUNIT_EXPECT_EQ(test,
+				v4l2_ctrl_s_ctrl_compound(ctrl, V4L2_CTRL_TYPE_AV1_FILM_GRAIN,
+							  &bad),
+				-EINVAL);
+		KUNIT_ASSERT_EQ(test, asc_kunit_msr23_prepare_job(ctx, NULL, &job), 0);
+		KUNIT_EXPECT_TRUE(test, job.film_grain_en);
+		KUNIT_EXPECT_EQ(test, (u32)job.film_grain.grain_seed, 0x1234U);
+	}
 
 	/* Frame 3: identical APPLY_GRAIN payload re-supplied -> grain stage enabled again */
 	memset(img, 0, MSR23_IMG_LEN);

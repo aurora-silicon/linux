@@ -988,8 +988,8 @@ static void asc_return_bufs(struct vb2_queue *q, enum vb2_buffer_state state)
 	}
 }
 
-static int msr23_job_of(const struct apple_scaler_ctx *ctx, struct msr23_job *job);
-static void asc_clear_film_grain(struct apple_scaler_ctx *ctx);
+static int msr23_job_of(const struct apple_scaler_ctx *ctx, struct msr23_job *job,
+			bool use_fg);
 
 static void asc_grab_ctrls(struct apple_scaler_ctx *ctx, bool grab)
 {
@@ -1014,7 +1014,7 @@ static int asc_start_streaming(struct vb2_queue *q, unsigned int count)
 	 * rather than fail every job.
 	 */
 	if (ctx->asc->variant->fw_fronted && vb2_is_streaming(other) &&
-	    msr23_job_of(ctx, &job)) {
+	    msr23_job_of(ctx, &job, true)) {
 		dev_dbg(ctx->asc->dev, "MSR23: %.4s %ux%u -> %.4s %ux%u not supported\n",
 			(char *)&ctx->src.pixelformat, ctx->src.width, ctx->src.height,
 			(char *)&ctx->dst.pixelformat, ctx->dst.width, ctx->dst.height);
@@ -1040,10 +1040,8 @@ static void asc_stop_streaming(struct vb2_queue *q)
 				  v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx);
 
 	asc_return_bufs(q, VB2_BUF_STATE_ERROR);
-	if (!vb2_is_streaming(other)) {
+	if (!vb2_is_streaming(other))
 		asc_grab_ctrls(ctx, false);
-		asc_clear_film_grain(ctx);
-	}
 }
 
 static int asc_buf_out_validate(struct vb2_buffer *vb)
@@ -1097,6 +1095,13 @@ static int asc_queue_init(void *priv, struct vb2_queue *src, struct vb2_queue *d
 
 /* ---- controls --------------------------------------------------------- */
 
+static int asc_try_ctrl(struct v4l2_ctrl *c)
+{
+	if (c->id == V4L2_CID_STATELESS_AV1_FILM_GRAIN)
+		return msr23_check_film_grain(c->p_new.p_av1_film_grain);
+	return 0;
+}
+
 static int asc_s_ctrl(struct v4l2_ctrl *c)
 {
 	struct apple_scaler_ctx *ctx = container_of(c->handler, struct apple_scaler_ctx, hdl);
@@ -1113,13 +1118,15 @@ static int asc_s_ctrl(struct v4l2_ctrl *c)
 		return 0;
 	case V4L2_CID_STATELESS_AV1_FILM_GRAIN:
 		memcpy(&ctx->film_grain, c->p_new.p_av1_film_grain, sizeof(ctx->film_grain));
-		ctx->film_grain_set = true;
+		ctx->film_grain_set = !!(ctx->film_grain.flags &
+					 V4L2_AV1_FILM_GRAIN_FLAG_APPLY_GRAIN);
 		return 0;
 	}
 	return -EINVAL;
 }
 
 static const struct v4l2_ctrl_ops asc_ctrl_ops = {
+	.try_ctrl = asc_try_ctrl,
 	.s_ctrl = asc_s_ctrl,
 };
 
@@ -1932,7 +1939,8 @@ static bool msr23_full(const struct v4l2_pix_format_mplane *f)
  * conversion the engine would do through R'G'B', which the builder does not
  * cover.
  */
-static int msr23_job_of(const struct apple_scaler_ctx *ctx, struct msr23_job *job)
+static int msr23_job_of(const struct apple_scaler_ctx *ctx, struct msr23_job *job,
+			bool use_fg)
 {
 	const struct v4l2_pix_format_mplane *s = &ctx->src, *d = &ctx->dst;
 	const struct asc_format *sf = asc_find_format(s->pixelformat);
@@ -1953,44 +1961,47 @@ static int msr23_job_of(const struct apple_scaler_ctx *ctx, struct msr23_job *jo
 	job->rotate = ctx->rotate;
 	job->hflip = ctx->hflip;
 	job->vflip = ctx->vflip;
-	/* s_ctrl writes the film grain under the handler lock (a request's setup) */
-	if (ctx->fh.ctrl_handler)
-		mutex_lock(ctx->hdl.lock);
-	if (ctx->film_grain_set) {
-		job->film_grain_en = true;
-		job->film_grain = ctx->film_grain;
+	/* s_ctrl writes the film grain under the handler lock */
+	if (use_fg) {
+		if (ctx->fh.ctrl_handler)
+			mutex_lock(ctx->hdl.lock);
+		if (ctx->film_grain_set) {
+			job->film_grain_en = true;
+			job->film_grain = ctx->film_grain;
+		}
+		if (ctx->fh.ctrl_handler)
+			mutex_unlock(ctx->hdl.lock);
 	}
-	if (ctx->fh.ctrl_handler)
-		mutex_unlock(ctx->hdl.lock);
 	return msr23_check(job);
 }
 
-static void asc_clear_film_grain(struct apple_scaler_ctx *ctx)
-{
-	if (ctx->fh.ctrl_handler)
-		mutex_lock(ctx->hdl.lock);
-	ctx->film_grain_set = false;
-	if (ctx->fh.ctrl_handler)
-		mutex_unlock(ctx->hdl.lock);
-}
-
 /*
- * Apply a frame's request controls, snapshot the MSR23 job, and drop the
- * saved film grain so a later frame that omits the control bypasses block 4.
+ * Apply a frame's request controls and snapshot the MSR23 job. A request that
+ * omits the film grain control bypasses block 4 without clearing ctx->film_grain,
+ * keeping ctx->film_grain_set in sync with VIDIOC_G_EXT_CTRLS and avoiding
+ * lock/drop races against concurrent non-request VIDIOC_S_EXT_CTRLS.
  */
 static int msr23_prepare_job(struct apple_scaler_ctx *ctx,
 			     struct media_request *req,
 			     struct msr23_job *job)
 {
+	bool use_fg = true;
 	int ret;
 
-	if (req)
-		asc_clear_film_grain(ctx);
+	if (req) {
+		struct v4l2_ctrl_handler *req_hdl;
+
+		req_hdl = v4l2_ctrl_request_hdl_find(req, &ctx->hdl);
+		use_fg = req_hdl &&
+			 v4l2_ctrl_request_hdl_ctrl_find(req_hdl,
+							 V4L2_CID_STATELESS_AV1_FILM_GRAIN);
+		if (req_hdl)
+			v4l2_ctrl_request_hdl_put(req_hdl);
+	}
 	ret = v4l2_ctrl_request_setup(req, &ctx->hdl);
 	if (!ret)
-		ret = msr23_job_of(ctx, job);
+		ret = msr23_job_of(ctx, job, use_fg);
 	v4l2_ctrl_request_complete(req, &ctx->hdl);
-	asc_clear_film_grain(ctx);
 	return ret;
 }
 

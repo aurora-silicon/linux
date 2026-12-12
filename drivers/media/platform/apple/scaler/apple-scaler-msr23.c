@@ -702,31 +702,37 @@ int msr23_check(const struct msr23_job *job)
 				    !s->rgb, &csc))
 			return -EINVAL;
 	}
-	if (job->film_grain_en &&
-	    (job->film_grain.flags & V4L2_AV1_FILM_GRAIN_FLAG_APPLY_GRAIN)) {
-		const struct v4l2_ctrl_av1_film_grain *fg = &job->film_grain;
-		unsigned int i;
-
-		/* the AV1 ranges; the scaling points strictly increase (7.18.3.4) */
-		if (fg->ar_coeff_lag > 3 || fg->grain_scaling_minus_8 > 3 ||
-		    fg->ar_coeff_shift_minus_6 > 3 || fg->grain_scale_shift > 3 ||
-		    fg->num_y_points > V4L2_AV1_MAX_NUM_Y_POINTS ||
-		    fg->num_cb_points > V4L2_AV1_MAX_NUM_CB_POINTS ||
-		    fg->num_cr_points > V4L2_AV1_MAX_NUM_CR_POINTS)
-			return -EINVAL;
-		for (i = 1; i < fg->num_y_points; i++)
-			if (fg->point_y_value[i] <= fg->point_y_value[i - 1])
-				return -EINVAL;
-		for (i = 1; i < fg->num_cb_points; i++)
-			if (fg->point_cb_value[i] <= fg->point_cb_value[i - 1])
-				return -EINVAL;
-		for (i = 1; i < fg->num_cr_points; i++)
-			if (fg->point_cr_value[i] <= fg->point_cr_value[i - 1])
-				return -EINVAL;
-	}
+	if (job->film_grain_en && msr23_check_film_grain(&job->film_grain))
+		return -EINVAL;
 	return 0;
 }
 EXPORT_SYMBOL_IF_KUNIT(msr23_check);
+
+int msr23_check_film_grain(const struct v4l2_ctrl_av1_film_grain *fg)
+{
+	unsigned int i;
+
+	if (!(fg->flags & V4L2_AV1_FILM_GRAIN_FLAG_APPLY_GRAIN))
+		return 0;
+
+	/* the AV1 ranges; the scaling points strictly increase (7.18.3.4) */
+	if (fg->ar_coeff_lag > 3 || fg->grain_scaling_minus_8 > 3 ||
+	    fg->ar_coeff_shift_minus_6 > 3 || fg->grain_scale_shift > 3 ||
+	    fg->num_y_points > V4L2_AV1_MAX_NUM_Y_POINTS ||
+	    fg->num_cb_points > V4L2_AV1_MAX_NUM_CB_POINTS ||
+	    fg->num_cr_points > V4L2_AV1_MAX_NUM_CR_POINTS)
+		return -EINVAL;
+	for (i = 1; i < fg->num_y_points; i++)
+		if (fg->point_y_value[i] <= fg->point_y_value[i - 1])
+			return -EINVAL;
+	for (i = 1; i < fg->num_cb_points; i++)
+		if (fg->point_cb_value[i] <= fg->point_cb_value[i - 1])
+			return -EINVAL;
+	for (i = 1; i < fg->num_cr_points; i++)
+		if (fg->point_cr_value[i] <= fg->point_cr_value[i - 1])
+			return -EINVAL;
+	return 0;
+}
 
 struct msr23_fg_scratch {
 	s16 y[AV1_GRAIN_Y_H][AV1_GRAIN_Y_W];

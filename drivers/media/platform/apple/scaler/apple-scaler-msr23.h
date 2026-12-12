@@ -124,6 +124,7 @@ struct msr23_built {
 };
 
 bool msr23_format_ok(u32 fourcc);
+int msr23_check_film_grain(const struct v4l2_ctrl_av1_film_grain *fg);
 int msr23_check(const struct msr23_job *job);
 int msr23_build(const struct msr23_job *job, u32 *img, struct msr23_built *out);
 
