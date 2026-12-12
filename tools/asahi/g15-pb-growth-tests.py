@@ -4,7 +4,7 @@
 
 The harness extracts from drivers/gpu/drm/asahi/g15/pools.rs Firmware::answer_growth(),
 answer_request(), map_pb(), refill_backing(), note_idle(), reclaim_check(), free_backing() and
-reclaim_delay_ns(), Pools::soft_max(), map_heap(), free_chunks() and back_chunk(), PbChunk,
+reclaim_delay_ns(), Pools::soft_max(), initial_chunks(), map_heap(), free_chunks() and back_chunk(), PbChunk,
 chunk_gva(), CHUNK_BYTES and Pools::new's PB backing statements; from vm.rs VmState::map_one(),
 map_heap(), map_chunk() and unmap_heap_above(); pb_max_blocks() from params.rs, whose
 pb_blocks(), pb_reclaim(), pb_idle_ns() and pb_reclaim_blocks() must return the fixed hw.rs tuning
@@ -37,6 +37,8 @@ What it shows:
   into the running VM is dropped again; a pending re-initialization backs nothing while no
   render is published, and still backs for a render published before it; a failed reply keeps
   everything;
+- the initial posting and reserve map before first publication, which can then run with
+  alias mapping disabled. A failed early mapping releases any aliases already installed.
 - a VM's aliases are the chunks, contiguous from the heap's start; a VM that runs after another
   grew the backing maps it first (at publication); a partial catch-up keeps the aliases made; a
   chunk freed and backed again (an idle reclaim) is unmapped and mapped again at publication;
@@ -271,6 +273,9 @@ MUTATIONS = {
     # Back the whole heap when the GPU starts.
     'initial-backs-whole-heap': (POOLS, 'for _ in 0..Ledger::chunks_for(ledger.initial) {',
                                  'for _ in 0..growth::MAX_CHUNKS {'),
+    # Leave the reserve to be mapped at first publication.
+    'late-initial-reserve': (POOLS, 'self.chunks.iter().take(keep)',
+                            'self.chunks.iter().take(keep.saturating_sub(1))'),
     # Growth chunks of 32 MiB.
     'chunks-above-16mib': (GROWTH, 'pub(crate) const CHUNK_BLOCKS: u32 = 128;', 'pub(crate) const CHUNK_BLOCKS: u32 = 256;'),
     # A firmware-visible cached PB leaf (its drop would ask the firmware to flush).
@@ -316,6 +321,7 @@ INTENDED = {
     'freed-without-walk': ('failed_vm_walk_counts_nothing_freed', 'freed counted with the VM walk failed'),
     'no-activation-guard': ('catch_up_refuses_flights_of_another_vm', 'catch-up with a flight of another VM'),
     'initial-backs-whole-heap': ('startup_backs_the_initial_blocks', 'startup allocation'),
+    'late-initial-reserve': ('startup_backs_the_initial_blocks', 'first publication entered map_at'),
     'chunks-above-16mib': ('growth_backs_before_posting', 'a growth chunk above 16 MiB'),
     'pb-leaf-fw-visible': ('pb_leaf_is_gpu_only', 'PB leaf not GPU-only'),
 }
@@ -406,10 +412,6 @@ impl<T> KVec<T> {
     }
     pub fn truncate(&mut self, n: usize) {
         self.0.truncate(n)
-    }
-    pub fn reserve(&mut self, n: usize, _: Flags) -> Result {
-        self.0.reserve(n);
-        Ok(())
     }
     pub fn iter(&self) -> std::slice::Iter<'_, T> {
         self.0.iter()
@@ -623,7 +625,7 @@ MODEL = r'''
                     id: 0x10000 + u64::from(slot),
                     slot,
                     vm: mmu::Vm::new(slot),
-                    heap: Arc::new(HeapMappings { list: Mutex::new(KVec(Vec::new())) }),
+                    heap: Arc::new(HeapMappings { list: Mutex::new(HEAP_LIST.unwrap()) }),
                 })
             }
         }
@@ -790,14 +792,14 @@ MODEL = r'''
         }
         pub const HEAP: u64 = super::hw::client::PB_HEAP;
         impl Firmware {
-            /// The VM with context 5 runs: one flight, its PB backing mapped (map_pb, as at the
-            /// start of its prefix's publication).
+            /// VM creation maps the initial chunks before the first prefix catches up.
             pub fn new() -> Self {
                 let vm = VmState::new(5);
                 let mut f = Self::without_flights();
-                f.engine.flights.push(Flight { job: Job { vm: vm.clone() } });
+                vm.map_heap(f.pools.initial_chunks().unwrap().iter().cloned()).unwrap();
                 f.vms.vms.push(vm.clone());
                 f.map_pb(&vm).unwrap();
+                f.engine.flights.push(Flight { job: Job { vm } });
                 crate::take();
                 f
             }
@@ -1273,16 +1275,36 @@ mod pb_growth_tests {
         assert_eq!((f.pools.ledger.backed, f.pools.chunk_count()), (chunks as u32 * CHUNK_BLOCKS, chunks));
         assert_eq!(f.pools.chunk_capacity(), MAX_CHUNKS as usize);
         assert!(max <= MAX_CHUNKS * CHUNK_BLOCKS);
-        // The first prefix of a VM maps the backing, nothing else.
+        // After VM creation, even the first publication needs no GPUVM operation.
         let vm = VmState::new(7);
-        f.engine.flights.push(Flight { job: Job { vm: vm.clone() } });
-        f.map_pb(&vm).unwrap();
+        assert_eq!(vm.heap.list.lock().capacity(), MAX_CHUNKS as usize);
+        let initial = f.pools.initial_chunks().unwrap();
+        vm.map_heap(initial.iter().cloned()).unwrap();
+        FAIL_MAP.with(|c| c.set(1));
+        f.map_pb(&vm).expect("first publication entered map_at");
+        assert_eq!(FAIL_MAP.with(|c| c.replace(0)), 1);
         let want: Vec<Ev> = (0..chunks).map(|i| Ev::Map(7, chunk_gva(i), CHUNK_BYTES, i as u32 + 1)).collect();
         assert_eq!(take(), want);
         assert_cursor(&f, &vm, chunks);
         // Mapping again maps nothing.
         f.map_pb(&vm).unwrap();
         assert!(take().is_empty());
+    }
+
+    #[test]
+    fn failed_initial_mapping_releases_only_its_aliases() {
+        let f = Firmware::without_flights();
+        let initial = f.pools.initial_chunks().unwrap();
+        take();
+        let vm = VmState::new(7);
+        crate::MAP_OK_BEFORE_FAIL.with(|c| c.set(1));
+        FAIL_MAP.with(|c| c.set(1));
+        assert_eq!(vm.map_heap(initial.iter().cloned()), Err(ENOMEM));
+        drop(vm);
+        assert_eq!(take(), [Ev::Map(7, chunk_gva(0), CHUNK_BYTES, 1), Ev::Unmap(7, chunk_gva(0))]);
+        let retry = VmState::new(8);
+        retry.map_heap(initial.iter().cloned()).unwrap();
+        assert_cursor(&f, &retry, f.pools.chunk_count());
     }
 
     #[test]
@@ -2091,13 +2113,18 @@ def main():
                                            '    fn free_backing(&mut self) -> usize {',
                                            '    pub(crate) fn reclaim_delay_ns(&self) -> Option<u64> {')]
         soft_max = item(pools, '    pub(crate) fn soft_max(&self) -> u32 {')
-        pools_methods = (item(pools, '    fn map_heap(&self, vm: &VmState) -> Result {') + '\n' +
+        pools_methods = (item(pools, '    pub(crate) fn initial_chunks(&self)') + '\n' +
+                         item(pools, '    fn map_heap(&self, vm: &VmState) -> Result {') + '\n' +
                          item(pools, '    fn free_chunks(&mut self, keep: usize) -> usize {') + '\n' +
                          item(pools, '    fn back_chunk(&mut self) -> Result<ARef<gem::Object>> {'))
         chunk = item(pools, 'struct PbChunk {') + '\n' + item(pools, 'impl PbChunk {')
         chunk_geometry = (re.search(r'^pub\(crate\) const CHUNK_BYTES: usize = [^;]+;', pools, re.M).group(0) + '\n' +
                           item(pools, 'pub(crate) const fn chunk_gva(i: usize) -> u64 {'))
         vm_src = src[VM]
+        new_vm = item(vm_src, 'pub(crate) fn new_vm(')
+        if new_vm.index('state.map_heap(registry.initial_heap.iter().cloned())?') > new_vm.index('registry.vms.lock()'):
+            raise SystemExit('the initial heap must be mapped before VM registration')
+        heap_list = re.search(r'let list = (KVec::with_capacity\(.*?\))\?;', new_vm).group(1)
         vm_methods = '\n'.join(item(vm_src, s) for s in (
             '    fn map_one(&self, heap: &mut KVec<HeapMapping>, i: usize, gem: ARef<gem::Object>) -> Result {',
             '    pub(crate) fn map_heap(&self, gems: impl Iterator<Item = ARef<gem::Object>>) -> Result {',
@@ -2166,7 +2193,7 @@ def main():
         control = consts(item(src[INITDATA], 'pub(crate) mod control {'), ['HALT_COUNT'])
         growth = src[GROWTH]
         clamp_fn = item(growth, 'const fn clamp(v: u32, lo: u32, hi: u32) -> u32 {')
-        tested = (''.join(bodies) + soft_max + pools_methods + chunk + chunk_geometry + vm_methods +
+        tested = (''.join(bodies) + soft_max + pools_methods + chunk + chunk_geometry + vm_methods + heap_list +
                   pools_new_backing + pb_max_blocks + growth +
                   src[BUFFER] + sizes + tuning + pte + prot)
         dir = out / (mutation or 'actual')
@@ -2183,6 +2210,7 @@ def main():
                 '        pub mod initdata { pub mod control {\n' + control + '\n} }\n'
                 '    }\n'
                 f'    pub mod pools {{ #[path = "{dir / "growth.rs"}"] pub mod growth;\n'
+                '        pub(crate) use growth::MAX_CHUNKS;\n'
                 '        use super::fw::buffer;\n        use super::hw::client;\n' + chunk_geometry + '\n    }\n'
                 '    pub mod hw {\n'
                 '        pub mod sizes {\n' + sizes + '\n}\n'
@@ -2224,7 +2252,7 @@ def main():
                 '        use crate::driver::AsahiDevice;\n'
                 '        use crate::{gem, mmu, ARef, Mutex};\n'
                 '        use std::sync::Arc;\n' +
-                MODEL.replace('p.RESET', reset).replace('POOLS_NEW_BACKING', '') +
+                MODEL.replace('p.RESET', reset).replace('HEAP_LIST', heap_list) +
                 chunk + '\n'
                 '        /// Pools::new\'s PB backing, verbatim.\n'
                 '        pub fn pools_new_backing(dev: &AsahiDevice) -> Result<(Ledger, KVec<PbChunk>)> {\n' +

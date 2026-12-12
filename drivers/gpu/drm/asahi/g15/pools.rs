@@ -9,8 +9,9 @@
 //!   demand in chunks of [`growth::CHUNK_BLOCKS`] blocks (16 MiB) from the heap base: when the
 //!   GPU starts, the chunks of the initial posting and one reserve chunk
 //!   ([`growth::Ledger::chunks_for`]). The backing ([`PbChunk`]) is mapped only into user VMs, at
-//!   the fixed client GVA: each VM's before its prefixes are published ([`Firmware::map_pb`]),
-//!   and a chunk backed later also into the VM of the flights; nothing names its pages through
+//!   the fixed client GVA. Each VM maps the initial chunks at creation, catches up on growth
+//!   before publication ([`Firmware::map_pb`]) and maps new chunks while in flight.
+//!   Nothing names its pages through
 //!   the host window or context 0 (the records hold client GVAs only). Initial
 //!   `tuning::PB_BLOCKS` (64), at most [`super::hw::tuning::PB_MAX_BLOCKS`] (4095) posted, so the
 //!   producer never returns to 0; the firmware is given [`Pools::soft_max`] (default 3072) as
@@ -72,7 +73,7 @@ use super::Firmware;
 use crate::driver::AsahiDrmDevice as AsahiDevice;
 use crate::{gem, mmu};
 
-pub(crate) use growth::{Answer, IdleClock, Ledger};
+pub(crate) use growth::{Answer, IdleClock, Ledger, MAX_CHUNKS};
 
 static_assert!(buffer::MAX_BLOCKS == sizes::PB_BLOCKS);
 static_assert!(buffer::MAX_PAGES == sizes::PB_PAGES);
@@ -580,6 +581,21 @@ impl Pools {
         super::params::pb_max_blocks().clamp(self.ledger.initial, self.ledger.max)
     }
 
+    /// Snapshot the initial posting and reserve once, before the engine starts. Idle
+    /// reclaim always keeps these objects. Later chunks can change identity at the
+    /// same address and must be checked against the live heap at publication.
+    pub(crate) fn initial_chunks(&self) -> Result<KVec<ARef<gem::Object>>> {
+        let keep = self.ledger.keep_chunks() as usize;
+        if self.chunks.len() < keep {
+            return Err(EINVAL);
+        }
+        let mut chunks = KVec::with_capacity(keep, GFP_KERNEL)?;
+        for chunk in self.chunks.iter().take(keep) {
+            chunks.push(chunk.gem(), GFP_KERNEL)?;
+        }
+        Ok(chunks)
+    }
+
     /// Maps the backed chunks `vm` does not hold yet ([`VmState::map_heap`]).
     fn map_heap(&self, vm: &VmState) -> Result {
         vm.map_heap(self.chunks.iter().map(PbChunk::gem))
@@ -601,7 +617,7 @@ impl Pools {
         }
         let chunk = PbChunk::new(&self.drm)?;
         let gem = chunk.gem();
-        self.chunks.push(chunk, GFP_KERNEL)?;
+        self.chunks.push_within_capacity(chunk).map_err(|_| ENOSPC)?;
         Ok(gem)
     }
 

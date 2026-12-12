@@ -550,7 +550,7 @@ impl Firmware {
             let graph = graph::Graphs::new(dev, &mut objects)?;
             let slots = slots::Slots::new(&mut objects)?;
             let pools = pools::Pools::new(dev, &mut objects)?;
-            let vms = vm::Registry::new()?;
+            let vms = vm::Registry::new(&objects, &pools)?;
             let slot = KBox::<Firmware>::new_uninit(GFP_KERNEL)?;
             Ok((graph, slots, pools, vms, slot))
         })();

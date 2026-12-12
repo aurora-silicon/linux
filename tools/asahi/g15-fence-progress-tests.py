@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only OR MIT
-"""Exercise G15 enqueue, completion and fail-stop with host jobs and locks.
+"""Exercise G15 enqueue, completion, fail-stop and VM pruning with host jobs and locks.
 
 The fixture denies growth after startup and gives the completion FIFO no
 allocation API. It models fence callbacks, not kernel locking or GPU execution.
@@ -62,6 +62,20 @@ mod kernel {
 struct Mutex<T>(RefCell<T>);
 impl<T> Mutex<T> {
     fn lock(&self) -> RefMut<'_, T> { self.0.borrow_mut() }
+}
+struct Registry { vms: Mutex<Vec<Arc<VmState>>> }
+impl Registry {
+    // PRUNE
+}
+struct VmState { vm: Vm }
+struct Vm { closed: bool, registry: std::sync::Weak<Registry> }
+impl Vm { fn is_closed(&self) -> bool { self.closed } }
+impl Drop for Vm {
+    fn drop(&mut self) {
+        if let Some(registry) = self.registry.upgrade() {
+            assert!(registry.vms.0.try_borrow().is_ok(), "VM dropped under registry lock");
+        }
+    }
 }
 #[derive(Default)]
 struct Progress { pending: AtomicBool }
@@ -143,6 +157,17 @@ impl Firmware {
 }
 
 fn main() {
+    // A closed last entry replaces another closed entry. Recheck its slot,
+    // release the final reference off-lock and leave live VMs registered.
+    let registry = Arc::new(Registry { vms: Mutex(RefCell::new(Vec::new())) });
+    for closed in [true, false, true, false, true] {
+        let vm = Vm { closed, registry: Arc::downgrade(&registry) };
+        registry.vms.lock().push(Arc::new(VmState { vm }));
+    }
+    registry.prune();
+    assert_eq!(registry.vms.lock().len(), 2);
+    assert!(registry.vms.lock().iter().all(|state| !state.vm.is_closed()));
+
     let mut done = Completions::new();
     complete_all(Completions::new());
     let jobs: Vec<_> = (0..6).map(Job::new).collect();
@@ -220,6 +245,7 @@ fn main() {
 
 
 MUTATIONS = (
+    ("locked-prune", "drop(vms);", "", "VM dropped under registry lock"),
     ("lost-error", "link.result = Some(result);", "link.result = Some(result.or(Ok(())));",
      "first result, exactly once, in FIFO order"),
     ("duplicate", "if link.result.is_some() {", "if false {", "duplicate stole a completion"),
@@ -239,8 +265,10 @@ def main():
     job = (G15 / "job.rs").read_text()
     engine = (G15 / "engine.rs").read_text()
     recovery = (G15 / "recovery.rs").read_text()
+    vm = (G15 / "vm.rs").read_text()
     source = FIXTURE
     for label, body in (
+        ("PRUNE", item(vm, "fn prune(&self)")),
         ("LINK", item(job, "#[derive(Default)]\nstruct CompletionLink")),
         ("FIFO_IMPL", item(job, "impl Completions {")),
         ("FIFO", item(job, "pub(crate) struct Completions {")),
