@@ -11,6 +11,10 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 MUTATIONS = {
+    "reject-lower": ("if (exact || !common_mhz)", "if (true)"),
+    "relax-mixed": ("if (exact || !common_mhz)", "if (!common_mhz)"),
+    "stale-fr": ("next.fr_mask = 0;", ""),
+    "ignore-scale": ("nvbios_nafll_master_bound(common_mhz, ratio[i])", "common_mhz"),
     "unknown-fll": ("if (e->type != NVBIOS_NAFLL_TYPE_AVFS)", "if (false)"),
     "single-sram-user": ("shared[e->vin_idx_sram] |=", "shared[e->vin_idx_sram] ="),
     "sram-table-index": ("shared[e->vin_idx_sram] |= BIT(e->id)",
@@ -322,6 +326,48 @@ static void test_ratio_plan(void)
 	assert(!plan.fr_mask);
 	assert(!nvbios_nafll_plan_at_most(&bios, &f, 2, 65535, &plan));
 	assert(plan.mhz[2] == 1237);
+
+	/* Two FLLs sharing a domain must select the same regime. */
+	f.entries[3] = f.entries[1];
+	f.entries[3].ffr_cutoff_freq_mhz = 870;
+	f.count = 4;
+	assert(nvbios_nafll_plan(&bios, &f, 2, 1237, &plan) == -EINVAL);
+	assert(!plan.domains && !plan.fr_mask && !plan.mhz[2]);
+	assert(!nvbios_nafll_plan_at_most(&bios, &f, 2, 1237, &plan));
+	assert(plan.mhz[2] == 1193 && plan.mhz[1] == 870 && plan.mhz[4] == 656);
+	assert(plan.fr_mask == BIT(2));
+
+	/* Lowering one rate can enter another domain's disagreement band. */
+	f.entries[4] = f.entries[2];
+	f.entries[4].ffr_cutoff_freq_mhz = 1200;
+	f.entries[5] = f.entries[0];
+	f.entries[5].ffr_cutoff_freq_mhz = 540;
+	f.count = 6;
+	assert(!nvbios_nafll_plan_at_most(&bios, &f, 2, 1237, &plan));
+	assert(plan.mhz[2] == 983 && plan.mhz[1] == 717 && plan.mhz[4] == 540);
+	assert(!plan.fr_mask);
+	assert(!nvbios_nafll_plan(&bios, &f, 2, 983, &plan));
+	assert(nvbios_nafll_plan(&bios, &f, 2, 984, &plan) == -EINVAL);
+
+	/* All FLLs agree above the highest cutoff. Do not lower that rate. */
+	f.entries[1].ffr_cutoff_freq_mhz = 880;
+	assert(!nvbios_nafll_plan_at_most(&bios, &f, 2, 1237, &plan));
+	assert(plan.mhz[2] == 1237 && plan.fr_mask == plan.domains);
+
+	/* A later domain can change a regime already assigned this pass. */
+	f.entries[4].ffr_cutoff_freq_mhz = 1237;
+	assert(!nvbios_nafll_plan_at_most(&bios, &f, 2, 1237, &plan));
+	assert(plan.mhz[2] == 983 && !plan.fr_mask);
+	f.entries[4].ffr_cutoff_freq_mhz = 1200;
+	f.entries[1].ffr_cutoff_freq_mhz = 903;
+	f.entries[3].ffr_cutoff_freq_mhz = 0;
+	assert(nvbios_nafll_plan_at_most(&bios, &f, 2, 1237, &plan) == -EINVAL);
+	assert(!plan.domains && !plan.fr_mask && !plan.mhz[1]);
+	f.entries[3].ffr_cutoff_freq_mhz = 870;
+	f.entries[3].type = 0x7f;
+	assert(nvbios_nafll_plan_at_most(&bios, &f, 2, 1237, &plan) == -EINVAL);
+	assert(!plan.domains && !plan.fr_mask && !plan.mhz[2]);
+	f.count = 3;
 
 	/* Reject each invalid companion even when the master fits. */
 	wr16(rom, p + 1, 679);

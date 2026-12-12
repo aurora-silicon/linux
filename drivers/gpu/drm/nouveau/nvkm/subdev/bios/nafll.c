@@ -352,10 +352,13 @@ nvbios_nafll_parse(struct nvkm_bios *bios, struct nvbios_vin_table *vin,
  * inclusive and uses the domain clock (e.g. GPC2CLK), in MHz. Compare
  * in kHz so the first fractional MHz above it selects FR.
  */
-enum nvbios_nafll_regime
-nvbios_nafll_regime(const struct nvbios_nafll_table *nafll, u8 domain, u32 target_khz)
+static enum nvbios_nafll_regime
+nvbios_nafll_domain_regime(const struct nvbios_nafll_table *nafll, u8 domain,
+			   u32 target_khz, u16 *common_mhz)
 {
 	enum nvbios_nafll_regime regime = NVBIOS_NAFLL_REGIME_INVALID;
+	bool mixed = false;
+	u16 lowest = 0;
 	u8 i;
 
 	if (!nafll || !target_khz || nafll->count > NVBIOS_NAFLL_MAX_ENTRIES)
@@ -372,11 +375,24 @@ nvbios_nafll_regime(const struct nvbios_nafll_table *nafll, u8 domain, u32 targe
 
 		next = target_khz <= e->ffr_cutoff_freq_mhz * 1000U ?
 		       NVBIOS_NAFLL_REGIME_FFR : NVBIOS_NAFLL_REGIME_FR;
+		if (regime == NVBIOS_NAFLL_REGIME_INVALID || e->ffr_cutoff_freq_mhz < lowest)
+			lowest = e->ffr_cutoff_freq_mhz;
 		if (regime != NVBIOS_NAFLL_REGIME_INVALID && regime != next)
-			return NVBIOS_NAFLL_REGIME_INVALID;
+			mixed = true;
 		regime = next;
 	}
+	if (mixed) {
+		if (common_mhz)
+			*common_mhz = lowest;
+		return NVBIOS_NAFLL_REGIME_INVALID;
+	}
 	return regime;
+}
+
+enum nvbios_nafll_regime
+nvbios_nafll_regime(const struct nvbios_nafll_table *nafll, u8 domain, u32 target_khz)
+{
+	return nvbios_nafll_domain_regime(nafll, domain, target_khz, NULL);
 }
 
 #define CLK_DOMAIN_MASTER	1
@@ -457,6 +473,13 @@ nvbios_nafll_program(struct nvkm_bios *bios, const struct nvbios_clock_tables *t
 	return 0;
 }
 
+/* Last master MHz for which floor(master * ratio / 100) <= ceiling. */
+static u32
+nvbios_nafll_master_bound(u16 ceiling, u8 ratio)
+{
+	return (ceiling * 100U + 99) / ratio;
+}
+
 /*
  * Check the geometry of a ratio program in whole domain MHz. The caller
  * must independently validate the voltage curve, calibration and live caps.
@@ -517,12 +540,7 @@ nvbios_nafll_build_plan(struct nvkm_bios *bios, const struct nvbios_nafll_table 
 		if (!ratio[domain])
 			return -ERANGE;
 
-		/*
-		 * For floor(master * ratio / 100) <= max, the product
-		 * must be strictly below (max + 1) * 100. Keep the last
-		 * whole MHz that fits, even for non-integral ratios.
-		 */
-		bound = (nvbios_rd16(bios, slave + 1) * 100U + 99) / ratio[domain];
+		bound = nvbios_nafll_master_bound(nvbios_rd16(bios, slave + 1), ratio[domain]);
 		if (limit > bound)
 			limit = bound;
 		next.domains |= BIT(domain);
@@ -532,17 +550,36 @@ nvbios_nafll_build_plan(struct nvkm_bios *bios, const struct nvbios_nafll_table 
 	if (!limit || (exact && limit != master_mhz))
 		return -ERANGE;
 
+recompute:
+	next.fr_mask = 0;
 	for (i = 0; i < t.dom_count; i++) {
 		enum nvbios_nafll_regime regime;
+		u16 common_mhz = 0;
 
 		if (!(next.domains & BIT(i)))
 			continue;
 		next.mhz[i] = limit * ratio[i] / 100;
 		if (!next.mhz[i])
 			return -ERANGE;
-		regime = nvbios_nafll_regime(nafll, i, next.mhz[i] * 1000U);
-		if (regime == NVBIOS_NAFLL_REGIME_INVALID)
-			return -EINVAL;
+		regime = nvbios_nafll_domain_regime(nafll, i, next.mhz[i] * 1000U,
+						    &common_mhz);
+		if (regime == NVBIOS_NAFLL_REGIME_INVALID) {
+			u32 bound;
+
+			if (exact || !common_mhz)
+				return -EINVAL;
+
+			/*
+			 * Between differing cutoffs the group cannot agree.
+			 * Drop to the last common fixed rate and recheck all
+			 * domains. Each domain forces at most one such drop.
+			 */
+			bound = nvbios_nafll_master_bound(common_mhz, ratio[i]);
+			if (bound >= limit)
+				return -ERANGE;
+			limit = bound;
+			goto recompute;
+		}
 		if (regime == NVBIOS_NAFLL_REGIME_FR)
 			next.fr_mask |= BIT(i);
 	}
