@@ -204,7 +204,12 @@ static void pcie_aspm_sleep_restore(struct pci_dev *p, int state) {
  aspm_restores++; aspm_suppressed_mask &= ~state;
 }
 static int enable_irq_wake(int irq) {(void)irq;return wake_error;}
-static int pci_save_state(struct pci_dev *p) {if(save_error)return save_error;aspm_at_pci_save=aspm_suppressed_mask;p->state_saved=true;return 0;}
+static int pci_save_state(struct pci_dev *p) {
+ /* PCI saves the header before a capability save can fail. */
+ p->state_saved=true;
+ aspm_at_pci_save=aspm_suppressed_mask;
+ return save_error;
+}
 static int irq_depth; static unsigned kicks, sync_irqs, bar_reads, resumed_calls;
 static int last_resumed_err;
 static bool device_present, sleep_owned, relayed;
@@ -563,6 +568,12 @@ for(int up=0;up<2;up++)for(int fail=0;fail<2;fail++) {
   assert(bus.state==BRCMF_BUS_UP && !msgbuf.tx_suspended && devinfo.timer && !ndev[0].stopped);
   assert(!d0_informs && !removes && !probes);cases++;
  }
+ /* A partial PCI save must not survive a failed wake-enabled suspend. */
+ reset();devinfo.wowl_irq=devinfo.wowl_enabled=true;save_error=-ENOMEM;
+ assert(brcmf_pcie_pm_enter_D3(&device)==-ENOMEM);
+ assert(!pdev.state_saved && !devinfo.wowl_sleeping && !devinfo.irq_wake_enabled);
+ assert(bus.state==BRCMF_BUS_UP && !msgbuf.tx_suspended && devinfo.timer);
+ assert(devinfo.intr && devinfo.unmasked && !ndev[0].stopped);cases++;
  /* Apple firmware in s2idle without WoWLAN stays in D0: no D3 inform, the
   * PCI state is saved so PCI PM keeps the power state, TX is fenced as for
   * D3, and the resume neither informs D0 nor reprobes. */

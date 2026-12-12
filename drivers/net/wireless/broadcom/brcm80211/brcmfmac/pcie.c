@@ -3720,6 +3720,8 @@ static int brcmf_pcie_wowl_sleep(struct device *dev)
 
 	ret = pci_save_state(devinfo->pdev);
 	if (ret) {
+		/* PCI sets state_saved before saving all capabilities. */
+		devinfo->pdev->state_saved = false;
 		brcmf_pcie_disable_irq_wake(devinfo);
 		goto fail;
 	}
@@ -3753,6 +3755,7 @@ static int brcmf_pcie_s2idle_sleep(struct device *dev)
 
 	ret = pci_save_state(devinfo->pdev);
 	if (ret) {
+		devinfo->pdev->state_saved = false;
 		brcmf_pcie_intr_enable(devinfo);
 		brcmf_bus_change_state(bus, BRCMF_BUS_UP);
 		brcmf_msgbuf_resume(bus->drvr);
