@@ -66,6 +66,12 @@ def mutate(code, name):
     elif name == "cache-pin-stepdown":
         old = "if (ret || plan.safe_stepdown)"
         new = "if (ret)"
+    elif name == "raise-before-fan-check":
+        old = "raise_uv && !cooling_fault"
+        new = "raise_uv"
+    elif name == "skip-late-fan-check":
+        old = "(cooling_fault ||\n\t     gp100_clk_therm_fault(device->therm, plan->temp_c, clk->therm_throttle_c))"
+        new = "cooling_fault"
     elif name == "drop-volt-key":
         old = "\t    max_uv == clk->pin_up_max_uv &&"
         new = "\t    1 &&"
@@ -201,6 +207,7 @@ struct nvkm_volt {
 	int uv, writes, reads, raise_error, readback, fail_read;
 	u32 min_uv;
 	bool recover, read_only;
+	struct nvkm_therm *trip_on_raise;
 };
 struct nvkm_device {
 	struct nvkm_iccsense *iccsense;
@@ -292,6 +299,8 @@ static int nvkm_volt_set_uv(struct nvkm_volt *v, u32 uv, int direction)
 {
 	v->writes++;
 	if (direction == 1) {
+		if (v->trip_on_raise)
+			v->trip_on_raise->degraded = true;
 		v->uv = v->readback;
 		return v->raise_error;
 	}
@@ -529,12 +538,48 @@ static void test_raise_failure(enum gp100_clk_apply_mode mode)
 	}
 }
 
+static void test_fan_during_raise(void)
+{
+	/* Lose cooling before the voltage write, during it, or with no write. */
+	for (int i = 0; i < 3; i++) {
+		struct gp100_clk c = mk();
+		struct nvkm_therm t = { .temp = 54 };
+		struct nvkm_volt v = { .uv = 950000, .readback = 1000000 };
+		struct nvkm_bios b = { .ceiling = HWMAX };
+		struct nvkm_device dev = { .therm = &t, .volt = &v, .bios = &b };
+		struct gp100_clk_plan plan;
+
+		c.base.subdev.device = &dev;
+		c.gpc_writable = c.boot_saved = c.reclocked = c.gpcpll_valid = true;
+		c.gpcpll.vco1.max_freq = HWMAX;
+		c.cur_src = GP100_SRC_SPPLL0;
+		c.cur_khz = SPPLL0;
+		c.boot_uv = 750000;
+		c.boot_gpc_khz = 1215000;
+		if (i == 2) {
+			v.read_only = true;
+			v.uv = 1000000;
+		}
+		assert(!gp100_clk_plan_gpc_locked(&c, TOP_OPP, false, &plan));
+		assert(plan.khz == TOP_OPP);
+		if (i == 1)
+			v.trip_on_raise = &t;
+		else
+			t.degraded = true;
+		assert(!gp100_clk_apply_plan_locked(&c, &plan, GP100_APPLY_AUTO));
+		assert(plan.safe_stepdown && c.cur_khz == gp100_clk_lowest_opp_khz(SPPLL0));
+		assert(plan.khz == c.cur_khz);
+		assert(v.writes == (i == 2 ? 0 : i + 1));
+	}
+}
+
 static void test_raise_supported(void)
 {
 	struct gp100_clk c = mk();
 	struct nvkm_volt v = { .uv = 800000, .readback = 850000 };
 	struct nvkm_bios b = { .ceiling = BASE };
-	struct nvkm_device dev = { .volt = &v, .bios = &b };
+	struct nvkm_therm t = { .temp = 54 };
+	struct nvkm_device dev = { .therm = &t, .volt = &v, .bios = &b };
 	struct gp100_clk_plan plan = {
 		.src = GP100_SRC_GPCPLL, .khz = TOP_OPP,
 		.need_volt = true, .req_uv = 1000000,
@@ -1050,6 +1095,7 @@ int main(void)
 	test_raise_failure(GP100_APPLY_GUARD);
 	test_raise_failure(GP100_APPLY_MANUAL);
 	test_raise_supported();
+	test_fan_during_raise();
 	test_read_only_voltage(GP100_APPLY_AUTO);
 	test_read_only_voltage(GP100_APPLY_MANUAL);
 	test_read_only_voltage(GP100_APPLY_GUARD);
@@ -1086,6 +1132,8 @@ def main():
                                                "no-failure-retry",
                                                "skip-pin-stepdown",
                                                "cache-pin-stepdown",
+                                               "raise-before-fan-check",
+                                               "skip-late-fan-check",
                                                "drop-volt-key",
                                                "ignore-fan-failure",
                                                "forget-thermal-fault",

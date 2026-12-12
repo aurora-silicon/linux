@@ -2019,6 +2019,7 @@ gp100_clk_apply_plan_locked(struct gp100_clk *clk,
 	struct nvkm_device *device = subdev->device;
 	struct nvkm_bios *bios = device->bios;
 	int cur_uv = -ENODEV;
+	bool raise_uv, cooling_fault;
 	int ret;
 
 	if (!clk->gpc_writable || !clk->boot_saved)
@@ -2084,6 +2085,14 @@ gp100_clk_apply_plan_locked(struct gp100_clk *clk,
 		return 0;
 
 	/*
+	 * Fan feedback can change independently of the clock lock. Check
+	 * before raising Vcore and remember a fault through the clock check.
+	 */
+	raise_uv = plan->need_volt && cur_uv > 0 && plan->req_uv > (u32)cur_uv;
+	cooling_fault = raise_uv && plan->khz > clk->cur_khz &&
+			gp100_clk_therm_fault(device->therm, plan->temp_c, clk->therm_throttle_c);
+
+	/*
 	 * Strict V/F invariant: raise voltage and verify VFE headroom BEFORE
 	 * raising clock frequency.
 	 */
@@ -2096,7 +2105,7 @@ gp100_clk_apply_plan_locked(struct gp100_clk *clk,
 		 */
 		if (plan->src != GP100_SRC_SPPLL0 || plan->khz > clk->cur_khz)
 			return cur_uv ?: -EIO;
-	} else if (plan->need_volt && plan->req_uv > (u32)cur_uv) {
+	} else if (raise_uv && !cooling_fault) {
 		u32 verified_khz = 0;
 		int new_uv;
 
@@ -2131,6 +2140,16 @@ gp100_clk_apply_plan_locked(struct gp100_clk *clk,
 			plan->need_volt = false;
 		}
 		cur_uv = new_uv;
+	}
+
+	/* Feedback may also expire during the voltage write and readback. */
+	if (plan->khz > clk->cur_khz &&
+	    (cooling_fault ||
+	     gp100_clk_therm_fault(device->therm, plan->temp_c, clk->therm_throttle_c))) {
+		ret = gp100_clk_plan_safe_stepdown(clk, plan->khz, 0, false,
+						   plan->temp_c, plan);
+		if (ret)
+			return ret;
 	}
 
 	/* Lower slave clocks before lowering GPC or Vcore. */
