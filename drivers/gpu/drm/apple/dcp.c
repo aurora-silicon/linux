@@ -14278,14 +14278,39 @@ out:
 	return ret;
 }
 
+static bool dcp_s2r_ps_is_off(u32 val)
+{
+	return !(val & (GENMASK(7, 4) | GENMASK(3, 0) | BIT(28)));
+}
+
 /* Power kept: lowered as DPMS off does. A failed flush left the GAPF slice faulting that. */
 static int dcp_s2r_refused_domains_off(struct apple_dcp *dcp)
 {
+	const struct dcp_s2r_layout *l = dcp_s2r_layout(dcp);
 	int ret;
 
 	/* Not over domains an earlier failed start left up: see dcp_s2r_start_stuck(). */
 	if (dcp->s2r_start_stuck)
 		return -EIO;
+	if (l) {
+		void __iomem *ps, *pwrgate, *pmc;
+		bool all_off = false;
+
+		if (!dcp_s2r_map_power(dcp, &ps, &pwrgate, &pmc))
+			all_off = dcp_s2r_ps_is_off(readl(ps + l->disp_cpu)) &&
+				  dcp_s2r_ps_is_off(readl(ps + l->disp_fe)) &&
+				  (!l->disp_sys ||
+				   dcp_s2r_ps_is_off(readl(ps + l->disp_sys)));
+		dcp_s2r_unmap_power(dcp, ps, pwrgate, pmc);
+		if (all_off) {
+			dcp->s2r_domains_up = false;
+			if (dcp->hw.s2r_ext) {
+				dcp->ext_idle_domains_off = true;
+				dcp->ext_idle_power = DCP_EXT_POWER_OFF;
+			}
+			return 0;
+		}
+	}
 	ret = dcp->s2r_dcp_dart ? apple_dart_gapf_ready(dcp->s2r_dcp_dart) : -ENODEV;
 
 	return ret ?: dcp_s2r_domains_off(dcp);
