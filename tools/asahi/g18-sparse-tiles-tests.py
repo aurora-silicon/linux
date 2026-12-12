@@ -58,6 +58,7 @@ mod uapi {
     pub const DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED: u64 = 1 << 48;
     pub const DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS: u64 = 1 << 53;
     pub const drm_asahi_feature_DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS: u32 = 1 << 10;
+    pub const drm_asahi_feature_DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS: u32 = 1 << 12;
     pub const drm_asahi_feature_DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS: u32 = 1 << 30;
     pub const drm_asahi_bind_flags_DRM_ASAHI_BIND_READ: u32 = 1 << 0;
     pub const drm_asahi_bind_flags_DRM_ASAHI_BIND_WRITE: u32 = 1 << 1;
