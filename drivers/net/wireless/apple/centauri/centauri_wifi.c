@@ -93,6 +93,15 @@ static bool station_link_addresses;
 module_param(station_link_addresses, bool, 0400);
 MODULE_PARM_DESC(station_link_addresses, "Diagnostic: use the netdev address for each firmware link in this single-link WPA2 client");
 
+/*
+ * One data direction's frames since start, for the power save guard. A window
+ * counted under another ps_gen (gen) starts over.
+ */
+struct centauri_wifi_ps_window {
+	unsigned long start;
+	unsigned int frames, gen;
+};
+
 struct centauri_rx_snapshot {
 	__le32 version, count;
 	struct {
@@ -133,6 +142,10 @@ struct centauri_wifi {
 	bool connecting, connected, connect_event, disconnect_event;
 	bool disconnect_pending, roam_moving;
 	bool connect_privacy;
+	/* The joined link's ciphers, and Michael MIC failures to report */
+	u32 connect_pairwise, connect_group;
+	bool mic_failure_pending;
+	u32 mic_failures;
 	bool associated, pmk_seen, pmk_matches;
 	u8 expected_pmk[32];
 	u16 connect_status, disconnect_reason;
@@ -230,6 +243,26 @@ struct centauri_wifi {
 	u8 hw_channels[REPLY_SIZE], system_caps[REPLY_SIZE];
 	u8 stats_reply[REPLY_SIZE];
 	struct debugfs_blob_wrapper hw_channels_blob, system_caps_blob;
+	/*
+	 * Power save as cfg80211 last set it (command 7), and whether ps_work
+	 * holds it off for a burst of traffic. Written under wifi->lock.
+	 */
+	bool ps_user, ps_suppressed;
+	/* ps_note() saw a burst of traffic; ps_worker() takes it. */
+	atomic_t ps_burst_requested;
+	/*
+	 * Changes, under wifi->lock, whenever cfg80211 changes power save or a
+	 * connect ends: a hold ps_work started (ps_hold_gen), or frames a
+	 * window counted, under another value are stale.
+	 */
+	unsigned int ps_gen, ps_hold_gen;
+	/* Protects ps_tx between net_transmit() and ps_invalidate(). */
+	spinlock_t ps_tx_lock;
+	/* Frames seen in the current window: ps_rx under lock, ps_tx under ps_tx_lock. */
+	struct centauri_wifi_ps_window ps_rx, ps_tx;
+	/* The last sample of ps_work and the last time it found traffic. */
+	unsigned long ps_frames, ps_sampled_at, ps_busy_at;
+	struct delayed_work ps_work;
 };
 
 /* These helpers require wifi->lock, including from the connect worker. */
@@ -463,11 +496,63 @@ static int rx_poll(struct napi_struct *napi, int budget)
 	return done;
 }
 
+/*
+ * Power save costs throughput and latency while frames flow: hold it off
+ * (ps_worker()) as soon as one direction carries PS_BUSY_FRAMES in a
+ * PS_WINDOW, and give it back after PS_IDLE_TIME below PS_IDLE_FRAMES a
+ * second. Nothing is held off while cfg80211 has power save off.
+ */
+#define PS_WINDOW (HZ / 4)
+#define PS_BUSY_FRAMES 64
+#define PS_IDLE_FRAMES 32
+#define PS_IDLE_TIME (2 * HZ)
+#define PS_SAMPLE (HZ / 2)
+
+/* Count frames of one direction. Caller holds that direction's lock. */
+static void ps_note(struct centauri_wifi *wifi,
+		    struct centauri_wifi_ps_window *window, unsigned int frames)
+{
+	unsigned int gen = READ_ONCE(wifi->ps_gen);
+
+	/* Nothing to hold off while cfg80211 has power save off. */
+	if (!READ_ONCE(wifi->ps_user))
+		return;
+	if (window->gen != gen ||
+	    time_after(jiffies, window->start + PS_WINDOW)) {
+		window->start = jiffies;
+		window->frames = 0;
+		window->gen = gen;
+	}
+	window->frames += frames;
+	if (window->frames >= PS_BUSY_FRAMES && !READ_ONCE(wifi->ps_suppressed)) {
+		window->frames = 0;
+		atomic_set(&wifi->ps_burst_requested, 1);
+		/* Now, ahead of a stale sample still waiting. */
+		mod_delayed_work(system_percpu_wq, &wifi->ps_work, 0);
+	}
+}
+
+/*
+ * Power save changed in cfg80211, or a connect ended: a burst seen, frames
+ * counted toward one or a hold started before no longer count. Caller holds
+ * wifi->lock (which also serializes ps_rx).
+ */
+static void ps_invalidate(struct centauri_wifi *wifi)
+{
+	lockdep_assert_held(&wifi->lock);
+	WRITE_ONCE(wifi->ps_gen, wifi->ps_gen + 1);
+	wifi->ps_rx.frames = 0;
+	spin_lock_bh(&wifi->ps_tx_lock);
+	wifi->ps_tx.frames = 0;
+	spin_unlock_bh(&wifi->ps_tx_lock);
+	atomic_set(&wifi->ps_burst_requested, 0);
+}
+
 /* Called with wifi->lock, including during connect/command polling. */
 static void drain_data_rx(struct centauri_wifi *wifi)
 {
 	u16 head, tail, post;
-	unsigned int processed = 0;
+	unsigned int processed = 0, delivered = 0;
 	bool consumed = false, reposted = false;
 	struct sk_buff_head frames;
 
@@ -552,6 +637,7 @@ static void drain_data_rx(struct centauri_wifi *wifi)
 				wifi->netdev->stats.rx_packets++;
 				wifi->netdev->stats.rx_bytes += frame_length;
 				__skb_queue_tail(&frames, skb);
+				delivered++;
 			} else {
 				wifi->netdev->stats.rx_dropped++;
 			}
@@ -578,6 +664,8 @@ static void drain_data_rx(struct centauri_wifi *wifi)
 		dma_wmb();
 		writel(1, wifi->a.bar + 0x1050);
 	}
+	if (delivered)
+		ps_note(wifi, &wifi->ps_rx, delivered);
 	if (!skb_queue_empty(&frames)) {
 		spin_lock_bh(&wifi->rx_gro_queue.lock);
 		skb_queue_splice_tail_init(&frames, &wifi->rx_gro_queue);
@@ -1486,6 +1574,11 @@ static void drain_control(struct centauri_wifi *wifi, bool pm_command)
 					wifi->disconnect_event = true;
 					wifi->disconnect_pending = false;
 				}
+				/* A TKIP frame failed its Michael MIC (no details) */
+				if (command == 0x80000006) {
+					wifi->mic_failures++;
+					wifi->mic_failure_pending = true;
+				}
 				if (wifi->connecting && command != 0x80000000 &&
 				    command != 0x80000001 && command != 0x80000030 &&
 				    command != 0x80000005 && command != 0x80000050)
@@ -1788,12 +1881,144 @@ static void channels_apply(struct centauri_wifi *wifi)
 		 counted[0], counted[1], counted[2], list[0]);
 }
 
+/*
+ * The size of the PPE thresholds of an EHT capabilities element whose MCS map
+ * field holds @mcs bytes, or -1 when the element is not exactly the size its
+ * fields give.
+ */
+static int eht_elem_ppe_size(const u8 *elem, unsigned int mcs)
+{
+	const struct ieee80211_eht_cap_elem_fixed *fixed =
+		(const void *)(elem + 3);
+	unsigned int len = elem[1] - 1, ppe = 0;
+
+	if (len < sizeof(*fixed) + mcs)
+		return -1;
+	if (fixed->phy_cap_info[5] &
+	    IEEE80211_EHT_PHY_CAP5_PPE_THRESHOLD_PRESENT) {
+		if (len < sizeof(*fixed) + mcs + 2)
+			return -1;
+		ppe = ieee80211_eht_ppe_size(get_unaligned_le16(elem + 3 +
+								sizeof(*fixed) +
+								mcs),
+					     fixed->phy_cap_info);
+	}
+	return len == sizeof(*fixed) + mcs + ppe ? ppe : -1;
+}
+
+/*
+ * Read an EHT capabilities element against the HE capabilities it came with.
+ * The size of its MCS map field follows the 5 and 6 GHz channel widths (80,
+ * 160 and 320 MHz, or a 20 MHz-only map without any). Without a 5 or 6 GHz
+ * width it follows 40 MHz on 2.4 GHz instead, when HE lists that, whose map
+ * has the layout of the 80 MHz one. Only an element of exactly the size its
+ * fields give, with widths that build on each other and with spatial streams
+ * both ways in its base MCS range, is taken. Returns the size of the MCS map
+ * field, or 0 when the element is not usable.
+ */
+static unsigned int eht_caps_from_elem(const struct ieee80211_he_cap_elem *he,
+				       const u8 *elem,
+				       struct ieee80211_sta_eht_cap *eht)
+{
+	const struct ieee80211_eht_cap_elem_fixed *fixed =
+		(const void *)(elem + 3);
+	const u8 *map = elem + 3 + sizeof(*fixed);
+	struct ieee80211_he_cap_elem he_5ghz = *he;
+	unsigned int mcs;
+	u8 width;
+	int ppe;
+
+	he_5ghz.phy_cap_info[0] &=
+		~(IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_IN_2G |
+		  IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_RU_MAPPING_IN_2G);
+	width = he_5ghz.phy_cap_info[0];
+	if ((width & IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G &&
+	     !(width & IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_80MHZ_IN_5G)) ||
+	    (fixed->phy_cap_info[0] & IEEE80211_EHT_PHY_CAP0_320MHZ_IN_6GHZ &&
+	     !(width & IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G)))
+		return 0;
+	mcs = ieee80211_eht_mcs_nss_size(&he_5ghz, fixed, false);
+	/* No 5 or 6 GHz width: 40 MHz on 2.4 GHz picks the 80 MHz layout. */
+	if (mcs == 4 &&
+	    he->phy_cap_info[0] & IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_IN_2G)
+		mcs = 3;
+	ppe = eht_elem_ppe_size(elem, mcs);
+	/* MCS 0-7 in the 20 MHz-only map, MCS 0-9 in the others. */
+	if (ppe < 0 || ppe > sizeof(eht->eht_ppe_thres) ||
+	    !(map[0] & IEEE80211_EHT_MCS_NSS_RX) ||
+	    !(map[0] & IEEE80211_EHT_MCS_NSS_TX))
+		return 0;
+
+	memset(eht, 0, sizeof(*eht));
+	eht->has_eht = true;
+	eht->eht_cap_elem = *fixed;
+	memcpy(&eht->eht_mcs_nss_supp, map, mcs);
+	memcpy(eht->eht_ppe_thres, map + mcs, ppe);
+	return mcs;
+}
+
+/*
+ * Fit the firmware's EHT capabilities to band @band (0 for 2.4 GHz, 1 for 5,
+ * 2 for 6): 160 MHz only where the band's HE capabilities list it, the MCS
+ * maps of the widths left, the 6 GHz duplicate mode on 6 GHz only and the
+ * maximum MPDU length on 2.4 GHz only (5 and 6 GHz take it from VHT and HE).
+ * No band gets 320 MHz: the channel list (channels_apply()) describes widths
+ * up to 160 MHz, so it cannot say which 6 GHz channels take 320 MHz. A band
+ * whose map layout the element does not carry (20 MHz only against a wider
+ * one) gets no EHT.
+ */
+static void eht_band_caps(struct ieee80211_sband_iftype_data *data,
+			  const struct ieee80211_sta_eht_cap *base,
+			  unsigned int base_mcs, unsigned int band)
+{
+	struct ieee80211_sta_eht_cap *eht = &data->eht_cap;
+	u8 *phy = eht->eht_cap_elem.phy_cap_info;
+	bool narrow, base_narrow = base_mcs == 4;
+	unsigned int mcs;
+
+	*eht = *base;
+	phy[0] &= ~IEEE80211_EHT_PHY_CAP0_320MHZ_IN_6GHZ;
+	phy[1] &= ~IEEE80211_EHT_PHY_CAP1_BEAMFORMEE_SS_320MHZ_MASK;
+	phy[2] &= ~IEEE80211_EHT_PHY_CAP2_SOUNDING_DIM_320MHZ_MASK;
+	phy[3] &= ~IEEE80211_EHT_PHY_CAP3_SOUNDING_DIM_320MHZ_MASK;
+	phy[6] &= ~IEEE80211_EHT_PHY_CAP6_MCS15_SUPP_320MHZ;
+	phy[7] &= ~(IEEE80211_EHT_PHY_CAP7_NON_OFDMA_UL_MU_MIMO_320MHZ |
+		    IEEE80211_EHT_PHY_CAP7_MU_BEAMFORMER_320MHZ);
+	if (band != 2)
+		phy[6] &= ~IEEE80211_EHT_PHY_CAP6_EHT_DUP_6GHZ_SUPP;
+	if (band != 0)
+		eht->eht_cap_elem.mac_cap_info[0] &=
+			~IEEE80211_EHT_MAC_CAP0_MAX_MPDU_LEN_MASK;
+	if (!(data->he_cap.he_cap_elem.phy_cap_info[0] &
+	      IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G)) {
+		phy[1] &= ~IEEE80211_EHT_PHY_CAP1_BEAMFORMEE_SS_160MHZ_MASK;
+		phy[2] &= ~IEEE80211_EHT_PHY_CAP2_SOUNDING_DIM_160MHZ_MASK;
+		phy[6] &= ~IEEE80211_EHT_PHY_CAP6_MCS15_SUPP_160MHZ;
+		phy[7] &= ~(IEEE80211_EHT_PHY_CAP7_NON_OFDMA_UL_MU_MIMO_160MHZ |
+			    IEEE80211_EHT_PHY_CAP7_MU_BEAMFORMER_160MHZ);
+	}
+	mcs = ieee80211_eht_mcs_nss_size(&data->he_cap.he_cap_elem,
+					 &eht->eht_cap_elem, false);
+	narrow = mcs == 4;
+	if (narrow != base_narrow || mcs > base_mcs) {
+		memset(eht, 0, sizeof(*eht));
+		return;
+	}
+	memset((u8 *)&eht->eht_mcs_nss_supp + mcs, 0,
+	       sizeof(eht->eht_mcs_nss_supp) - mcs);
+}
+
 static bool band_caps_from_firmware(struct centauri_wifi *wifi)
 {
 	const u8 *caps = wifi->system_caps;
 	const u8 *ht_elem = NULL, *vht_elem = NULL, *he_elem = NULL;
-	size_t size = wifi->system_caps_blob.size, pos = 0, mcs;
+	const u8 *eht_elem = NULL;
+	size_t size = wifi->system_caps_blob.size, pos = 0, mcs, ppe;
+	struct ieee80211_sta_he_cap base_he = {};
+	struct ieee80211_sta_eht_cap base_eht = {};
+	unsigned int band, eht_mcs = 0;
 	u32 vht_cap = 0;
+	u8 ampdu_density = 0;
 
 	while (pos + 4 <= size) {
 		u16 tag = get_unaligned_le16(caps + pos);
@@ -1814,8 +2039,14 @@ static bool band_caps_from_firmware(struct centauri_wifi *wifi)
 			vht_elem = value;
 		if (tag == WLAN_EID_EXTENSION && length >= 3 + 6 + 11 + 4 &&
 		    value[0] == WLAN_EID_EXTENSION && value[1] == length - 2 &&
-		    value[2] == WLAN_EID_EXT_HE_CAPABILITY)
+		    value[2] == WLAN_EID_EXT_HE_CAPABILITY &&
+		    ieee80211_he_capa_size_ok(value + 3, value[1] - 1))
 			he_elem = value;
+		if (tag == WLAN_EID_EXTENSION &&
+		    length >= 3 + sizeof(struct ieee80211_eht_cap_elem_fixed) &&
+		    value[0] == WLAN_EID_EXTENSION && value[1] == length - 2 &&
+		    value[2] == WLAN_EID_EXT_EHT_CAPABILITY)
+			eht_elem = value;
 		pos += 4 + length;
 	}
 
@@ -1834,6 +2065,7 @@ static bool band_caps_from_firmware(struct centauri_wifi *wifi)
 		ht_cap.mcs = ht->mcs;
 		wifi->bands[0].ht_cap = ht_cap;
 		wifi->bands[1].ht_cap = ht_cap;
+		ampdu_density = ht_cap.ampdu_density;
 	}
 
 	if (vht_elem) {
@@ -1848,66 +2080,72 @@ static bool band_caps_from_firmware(struct centauri_wifi *wifi)
 	if (!he_elem)
 		return false;
 
-	{
-		struct ieee80211_sta_he_cap base_he = {};
-		unsigned int band;
+	memcpy(&base_he.he_cap_elem, he_elem + 3, sizeof(base_he.he_cap_elem));
+	memset(&base_he.he_mcs_nss_supp, 0xff, sizeof(base_he.he_mcs_nss_supp));
+	mcs = ieee80211_he_mcs_nss_size(&base_he.he_cap_elem);
+	memcpy(&base_he.he_mcs_nss_supp,
+	       he_elem + 3 + sizeof(base_he.he_cap_elem), mcs);
+	ppe = he_elem[1] - 1 - sizeof(base_he.he_cap_elem) - mcs;
+	if (base_he.he_cap_elem.phy_cap_info[6] &
+	    IEEE80211_HE_PHY_CAP6_PPE_THRESHOLD_PRESENT)
+		memcpy(base_he.ppe_thres,
+		       he_elem + 3 + sizeof(base_he.he_cap_elem) + mcs,
+		       min(ppe, sizeof(base_he.ppe_thres)));
+	base_he.has_he = true;
+	if (eht_elem)
+		eht_mcs = eht_caps_from_elem(&base_he.he_cap_elem, eht_elem,
+					     &base_eht);
 
-		memcpy(&base_he.he_cap_elem, he_elem + 3,
-		       sizeof(base_he.he_cap_elem));
-		mcs = he_elem[1] - 1 - sizeof(base_he.he_cap_elem);
-		memcpy(&base_he.he_mcs_nss_supp,
-		       he_elem + 3 + sizeof(base_he.he_cap_elem),
-		       min(mcs, sizeof(base_he.he_mcs_nss_supp)));
-		if (mcs > sizeof(base_he.he_mcs_nss_supp))
-			memcpy(base_he.ppe_thres,
-			       he_elem + 3 + sizeof(base_he.he_cap_elem) +
-				       sizeof(base_he.he_mcs_nss_supp),
-			       min(mcs - sizeof(base_he.he_mcs_nss_supp),
-				   sizeof(base_he.ppe_thres)));
-		base_he.has_he = true;
+	for (band = 0; band < ARRAY_SIZE(wifi->iftype_data); band++) {
+		struct ieee80211_sband_iftype_data *data =
+			&wifi->iftype_data[band];
+		struct ieee80211_he_mcs_nss_supp *he_mcs =
+			&data->he_cap.he_mcs_nss_supp;
 
-		for (band = 0; band < 3; band++) {
-			struct ieee80211_sband_iftype_data *data =
-				&wifi->iftype_data[band];
+		memset(data, 0, sizeof(*data));
+		data->types_mask = BIT(NL80211_IFTYPE_STATION);
+		data->he_cap = base_he;
+		if (band == 0) {
+			u8 *phy = data->he_cap.he_cap_elem.phy_cap_info;
 
-			memset(data, 0, sizeof(*data));
-			data->types_mask = BIT(NL80211_IFTYPE_STATION);
-			data->he_cap = base_he;
-			if (band == 0) {
-				data->he_cap.he_cap_elem.phy_cap_info[0] &=
-					IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_IN_2G;
-				data->he_cap.he_mcs_nss_supp.rx_mcs_160 =
-					cpu_to_le16(0xffff);
-				data->he_cap.he_mcs_nss_supp.tx_mcs_160 =
-					cpu_to_le16(0xffff);
-				data->he_cap.he_mcs_nss_supp.rx_mcs_80p80 =
-					cpu_to_le16(0xffff);
-				data->he_cap.he_mcs_nss_supp.tx_mcs_80p80 =
-					cpu_to_le16(0xffff);
-			} else {
-				data->he_cap.he_cap_elem.phy_cap_info[0] &=
-					~IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_IN_2G;
-			}
-			if (band == 2) {
-				u32 ampdu_exp = u32_get_bits(vht_cap,
-					IEEE80211_VHT_CAP_MAX_A_MPDU_LENGTH_EXPONENT_MASK);
-				u16 capa;
-
-				capa = u16_encode_bits(ampdu_exp,
-						       IEEE80211_HE_6GHZ_CAP_MAX_AMPDU_LEN_EXP) |
-				       u16_encode_bits(vht_cap & IEEE80211_VHT_CAP_MAX_MPDU_MASK,
-						       IEEE80211_HE_6GHZ_CAP_MAX_MPDU_LEN) |
-				       u16_encode_bits(WLAN_HT_CAP_SM_PS_DISABLED,
-						       IEEE80211_HE_6GHZ_CAP_SM_PS);
-				if (vht_cap & IEEE80211_VHT_CAP_RX_ANTENNA_PATTERN)
-					capa |= IEEE80211_HE_6GHZ_CAP_RX_ANTPAT_CONS;
-				if (vht_cap & IEEE80211_VHT_CAP_TX_ANTENNA_PATTERN)
-					capa |= IEEE80211_HE_6GHZ_CAP_TX_ANTPAT_CONS;
-				data->he_6ghz_capa.capa = cpu_to_le16(capa);
-			}
-			_ieee80211_set_sband_iftype_data(&wifi->bands[band],
-							 data, 1);
+			phy[0] &= IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_IN_2G |
+				  IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_RU_MAPPING_IN_2G;
+			phy[1] &= ~IEEE80211_HE_PHY_CAP1_PREAMBLE_PUNC_RX_MASK;
+			phy[4] &= ~IEEE80211_HE_PHY_CAP4_BEAMFORMEE_MAX_STS_ABOVE_80MHZ_MASK;
+			phy[5] &= ~IEEE80211_HE_PHY_CAP5_BEAMFORMEE_NUM_SND_DIM_ABOVE_80MHZ_MASK;
+			phy[8] &= ~(IEEE80211_HE_PHY_CAP8_20MHZ_IN_160MHZ_HE_PPDU |
+				    IEEE80211_HE_PHY_CAP8_80MHZ_IN_160MHZ_HE_PPDU);
+			he_mcs->rx_mcs_160 = cpu_to_le16(0xffff);
+			he_mcs->tx_mcs_160 = cpu_to_le16(0xffff);
+			he_mcs->rx_mcs_80p80 = cpu_to_le16(0xffff);
+			he_mcs->tx_mcs_80p80 = cpu_to_le16(0xffff);
+		} else {
+			data->he_cap.he_cap_elem.phy_cap_info[0] &=
+				~(IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_IN_2G |
+				  IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_RU_MAPPING_IN_2G);
 		}
+		if (band == 2) {
+			u32 ampdu_exp = u32_get_bits(vht_cap,
+				IEEE80211_VHT_CAP_MAX_A_MPDU_LENGTH_EXPONENT_MASK);
+			u16 capa;
+
+			capa = u16_encode_bits(ampdu_exp,
+					       IEEE80211_HE_6GHZ_CAP_MAX_AMPDU_LEN_EXP) |
+			       u16_encode_bits(ampdu_density,
+					       IEEE80211_HE_6GHZ_CAP_MIN_MPDU_START) |
+			       u16_encode_bits(vht_cap & IEEE80211_VHT_CAP_MAX_MPDU_MASK,
+					       IEEE80211_HE_6GHZ_CAP_MAX_MPDU_LEN) |
+			       u16_encode_bits(WLAN_HT_CAP_SM_PS_DISABLED,
+					       IEEE80211_HE_6GHZ_CAP_SM_PS);
+			if (vht_cap & IEEE80211_VHT_CAP_RX_ANTENNA_PATTERN)
+				capa |= IEEE80211_HE_6GHZ_CAP_RX_ANTPAT_CONS;
+			if (vht_cap & IEEE80211_VHT_CAP_TX_ANTENNA_PATTERN)
+				capa |= IEEE80211_HE_6GHZ_CAP_TX_ANTPAT_CONS;
+			data->he_6ghz_capa.capa = cpu_to_le16(capa);
+		}
+		if (eht_mcs)
+			eht_band_caps(data, &base_eht, eht_mcs, band);
+		_ieee80211_set_sband_iftype_data(&wifi->bands[band], data, 1);
 	}
 	return true;
 }
@@ -2458,10 +2696,12 @@ static bool rsn_lists_akm(const u8 *body, size_t size, u32 akm)
 #define CONNECT_AUTH_OPEN 0
 #define CONNECT_AUTH_SAE 3
 #define CONNECT_AKM_NONE 0
+#define CONNECT_AKM_WPA_PSK 2
 #define CONNECT_AKM_PSK 4
 #define CONNECT_AKM_PSK_SHA256 6
 #define CONNECT_AKM_SAE 8
 #define CONNECT_CIPHER_NONE 0
+#define CONNECT_CIPHER_TKIP 3
 #define CONNECT_CIPHER_CCMP 4
 #define CONNECT_CIPHER_GCMP 7
 #define CONNECT_CIPHER_GCMP_256 8
@@ -2469,6 +2709,8 @@ static bool rsn_lists_akm(const u8 *body, size_t size, u32 akm)
 static int firmware_pairwise_cipher(u32 suite)
 {
 	switch (suite) {
+	case WLAN_CIPHER_SUITE_TKIP:
+		return CONNECT_CIPHER_TKIP;
 	case WLAN_CIPHER_SUITE_CCMP:
 		return CONNECT_CIPHER_CCMP;
 	case WLAN_CIPHER_SUITE_GCMP:
@@ -2498,6 +2740,12 @@ static bool cipher_pair_supported(u32 pairwise, u32 group, u32 akm)
 {
 	if (firmware_pairwise_cipher(pairwise) < 0)
 		return false;
+	/*
+	 * A TKIP link has no management frame protection, which SAE and the
+	 * SHA-256 PSK are used with, and its group key cannot be stronger.
+	 */
+	if (pairwise == WLAN_CIPHER_SUITE_TKIP)
+		return group == WLAN_CIPHER_SUITE_TKIP && akm == WLAN_AKM_SUITE_PSK;
 	if (group == pairwise)
 		return true;
 	if (group == WLAN_CIPHER_SUITE_TKIP)
@@ -2535,6 +2783,45 @@ static int select_rsn(const u8 *body, size_t size, u32 akm, u32 pairwise,
 	put_unaligned_be32(akm, selected + offset + 2);
 	memcpy(selected + offset + 6, body + tail, size - tail);
 	return offset + 6 + size - tail;
+}
+
+/* The WPA (version 1) element's suites: 00-50-f2 and a type. */
+#define WPA_SELECTOR(type) ((WLAN_OUI_MICROSOFT << 8) | (type))
+
+static u32 wpa_cipher(u32 selector)
+{
+	switch (selector) {
+	case WPA_SELECTOR(2):
+		return WLAN_CIPHER_SUITE_TKIP;
+	case WPA_SELECTOR(4):
+		return WLAN_CIPHER_SUITE_CCMP;
+	default:
+		return 0;
+	}
+}
+
+/*
+ * Check the body of the WPA element the supplicant sends for a WPA (version 1)
+ * network: version 1, the group cipher, one pairwise cipher and the PSK, the
+ * only key management the firmware takes from the host. The firmware is given
+ * the element as it is.
+ */
+static int check_wpa(const u8 *body, size_t size, u32 pairwise, u32 group)
+{
+	if (size < 22 ||
+	    get_unaligned_be32(body) !=
+		    ((WLAN_OUI_MICROSOFT << 8) | WLAN_OUI_TYPE_MICROSOFT_WPA) ||
+	    get_unaligned_le16(body + 4) != 1)
+		return -EINVAL;
+	if (!cipher_pair_supported(pairwise, group, WLAN_AKM_SUITE_PSK))
+		return -EOPNOTSUPP;
+	if (wpa_cipher(get_unaligned_be32(body + 6)) != group ||
+	    get_unaligned_le16(body + 10) != 1 ||
+	    wpa_cipher(get_unaligned_be32(body + 12)) != pairwise ||
+	    get_unaligned_le16(body + 16) != 1 ||
+	    get_unaligned_be32(body + 18) != WPA_SELECTOR(2))
+		return -EOPNOTSUPP;
+	return 0;
 }
 
 static const u32 connect_akms[] = {
@@ -2620,7 +2907,7 @@ static int wifi_connect(struct wiphy *wiphy, struct net_device *netdev,
 	const u8 *bssid = params->bssid ?: params->bssid_hint;
 	struct ieee80211_channel *channel = params->channel ?: params->channel_hint;
 	struct cfg80211_bss *bss = NULL;
-	const u8 *rsn = NULL;
+	const u8 *rsn = NULL, *wpa = NULL;
 	u8 rsn_body[255], target[255], ssid[35];
 	u8 *payload = wifi->connect_payload;
 	size_t size = 130, rsn_size = 0, rsn_prefix, rsn_tail;
@@ -2667,27 +2954,39 @@ static int wifi_connect(struct wiphy *wiphy, struct net_device *netdev,
 			goto validate_done;
 		}
 		rsn = cfg80211_find_ie(WLAN_EID_RSN, params->ie, params->ie_len);
-		if (!rsn) {
+		if (!rsn && (params->crypto.wpa_versions & NL80211_WPA_VERSION_1))
+			wpa = cfg80211_find_vendor_ie(WLAN_OUI_MICROSOFT,
+						      WLAN_OUI_TYPE_MICROSOFT_WPA,
+						      params->ie, params->ie_len);
+		if (wpa) {
+			ret = akm_usable(&params->crypto, WLAN_AKM_SUITE_PSK) ?
+				check_wpa(wpa + 2, wpa[1], pairwise, group) :
+				-EOPNOTSUPP;
+			if (ret)
+				goto validate_done;
+			akm = WLAN_AKM_SUITE_PSK;
+		} else if (!rsn) {
 			ret = -EINVAL;
 			goto validate_done;
+		} else {
+			offset = rsn_caps_offset(rsn + 2, rsn[1]);
+			if (offset < 0) {
+				ret = -EINVAL;
+				goto validate_done;
+			}
+			mfpc = get_unaligned_le16(rsn + 2 + offset) & BIT(7);
+			akm = connect_akm(&params->crypto, rsn + 2, rsn[1], target,
+					  target_rsn(wiphy, params, target), mfpc,
+					  pairwise, group);
+			ret = akm ? select_rsn(rsn + 2, rsn[1], akm, pairwise, group,
+					       rsn_body) :
+				    -EOPNOTSUPP;
+			if (ret < 0)
+				goto validate_done;
+			rsn_size = ret;
+			sae = akm == WLAN_AKM_SUITE_SAE;
+			ret = 0;
 		}
-		offset = rsn_caps_offset(rsn + 2, rsn[1]);
-		if (offset < 0) {
-			ret = -EINVAL;
-			goto validate_done;
-		}
-		mfpc = get_unaligned_le16(rsn + 2 + offset) & BIT(7);
-		akm = connect_akm(&params->crypto, rsn + 2, rsn[1], target,
-				  target_rsn(wiphy, params, target), mfpc,
-				  pairwise, group);
-		ret = akm ? select_rsn(rsn + 2, rsn[1], akm, pairwise, group,
-				       rsn_body) :
-			    -EOPNOTSUPP;
-		if (ret < 0)
-			goto validate_done;
-		rsn_size = ret;
-		sae = akm == WLAN_AKM_SUITE_SAE;
-		ret = 0;
 	}
 validate_done:
 	if (ret < 0) {
@@ -2792,6 +3091,9 @@ validate_done:
 	}
 	wifi->connect_channel = channel;
 	wifi->connect_privacy = !open_net;
+	wifi->connect_pairwise = pairwise;
+	wifi->connect_group = group;
+	wifi->mic_failure_pending = false;
 	memcpy(wifi->ssid, params->ssid, params->ssid_len);
 	wifi->ssid_len = params->ssid_len;
 	memset(payload, 0, sizeof(wifi->connect_payload));
@@ -2800,7 +3102,8 @@ validate_done:
 	payload[7] = ieee80211_frequency_to_channel(channel->center_freq);
 	payload[8] = band;
 	payload[0x46] = sae ? CONNECT_AUTH_SAE : CONNECT_AUTH_OPEN;
-	payload[0x47] = open_net ? CONNECT_AKM_NONE : firmware_akm(akm);
+	payload[0x47] = open_net ? CONNECT_AKM_NONE :
+		wpa ? CONNECT_AKM_WPA_PSK : firmware_akm(akm);
 	put_unaligned_le16(fw_cipher, payload + 0x48);
 	if (!open_net && !sae) {
 		put_unaligned_le16(32, payload + 0x4a);
@@ -2815,8 +3118,11 @@ validate_done:
 	ssid[2] = params->ssid_len;
 	memcpy(ssid + 3, params->ssid, params->ssid_len);
 	append_tlv(payload, &size, 342, ssid, 3 + params->ssid_len);
-	if (!open_net) {
+	if (wpa)
+		append_tlv(payload, &size, WLAN_EID_VENDOR_SPECIFIC, wpa + 2, wpa[1]);
+	else if (!open_net)
 		append_tlv(payload, &size, WLAN_EID_RSN, rsn_body, rsn_size);
+	if (!open_net) {
 		if (sae) {
 			put_unaligned_le16(params->crypto.sae_pwd_len, password);
 			memcpy(password + 2, params->crypto.sae_pwd,
@@ -2829,7 +3135,7 @@ validate_done:
 	}
 	append_tlv(payload, &size, 376, mld_defaults, sizeof(mld_defaults));
 	wifi->connect_size = size;
-	if (open_net) {
+	if (open_net || wpa) {
 		if (params->ie_len)
 			memcpy(wifi->request_ie, params->ie, params->ie_len);
 		wifi->request_ie_size = params->ie_len;
@@ -3013,6 +3319,7 @@ static void connect_worker(struct work_struct *work)
 	bool roam = wifi->roam_moving;
 
 	status = !ret && wifi->connect_status == 0 ? WLAN_STATUS_SUCCESS : WLAN_STATUS_UNSPECIFIED_FAILURE;
+	ps_invalidate(wifi);
 	WRITE_ONCE(wifi->connected, status == WLAN_STATUS_SUCCESS);
 	/* Order connected visible before clearing connecting for wifi_deauth(). */
 	smp_wmb();
@@ -3093,6 +3400,9 @@ static void connect_worker(struct work_struct *work)
 			netif_wake_queue(wifi->netdev);
 		mod_delayed_work(system_percpu_wq, &wifi->link_work,
 				 msecs_to_jiffies(20));
+		/* A restore the firmware refused while the link was down. */
+		if (wifi->ps_suppressed)
+			mod_delayed_work(system_percpu_wq, &wifi->ps_work, 0);
 	}
 	mutex_unlock(&wifi->lock);
 }
@@ -3148,12 +3458,29 @@ static int cqm_rssi_poll_locked(struct centauri_wifi *wifi, s32 *signal)
 			      &wifi->cqm_rssi_last, *signal);
 }
 
+/*
+ * The key a Michael MIC failure is reported for, or -1 when the link uses no
+ * TKIP. The firmware's event does not say which key failed: only the group key
+ * is TKIP when the pairwise key is not; with TKIP for both it is reported as
+ * the pairwise key's. Either way the supplicant counts it towards the TKIP
+ * countermeasures.
+ */
+static int mic_failure_key(u32 pairwise, u32 group)
+{
+	if (pairwise == WLAN_CIPHER_SUITE_TKIP)
+		return NL80211_KEYTYPE_PAIRWISE;
+	if (group == WLAN_CIPHER_SUITE_TKIP)
+		return NL80211_KEYTYPE_GROUP;
+	return -1;
+}
+
 static void link_worker(struct work_struct *work)
 {
 	struct centauri_wifi *wifi = container_of(to_delayed_work(work), struct centauri_wifi, link_work);
 	bool was_connected, disconnected, alpha_halted, local = false;
 	u16 reason = WLAN_REASON_UNSPECIFIED;
-	int cqm_event = -1;
+	u8 bssid[ETH_ALEN];
+	int cqm_event = -1, mic_key = -1;
 	s32 cqm_signal = 0;
 
 	mutex_lock(&wifi->lock);
@@ -3170,6 +3497,7 @@ static void link_worker(struct work_struct *work)
 		reason = wifi->disconnect_reason ?: WLAN_REASON_UNSPECIFIED;
 		local = wifi->disconnect_local;
 		WRITE_ONCE(wifi->connected, false);
+		ps_invalidate(wifi);
 		wifi->station_signal_valid = false;
 		wifi->station_noise_valid = false;
 		wifi->station_tx_retrans_valid = false;
@@ -3195,8 +3523,22 @@ static void link_worker(struct work_struct *work)
 		wifi->station_phy_dump_at = jiffies - HZ;
 	} else if (was_connected && !alpha_halted) {
 		cqm_event = cqm_rssi_poll_locked(wifi, &cqm_signal);
+		if (wifi->mic_failure_pending)
+			mic_key = mic_failure_key(wifi->connect_pairwise,
+						  wifi->connect_group);
+		memcpy(bssid, wifi->bssid, ETH_ALEN);
 	}
+	wifi->mic_failure_pending = false;
 	mutex_unlock(&wifi->lock);
+	if (mic_key >= 0) {
+		dev_warn_ratelimited(&wifi->control->pdev->dev,
+				     "Michael MIC failure (%s key, %u so far)\n",
+				     mic_key == NL80211_KEYTYPE_PAIRWISE ?
+					     "pairwise" : "group",
+				     wifi->mic_failures);
+		cfg80211_michael_mic_failure(wifi->netdev, bssid, mic_key, -1,
+					     NULL, GFP_KERNEL);
+	}
 	if (cqm_event >= 0)
 		cfg80211_cqm_rssi_notify(wifi->netdev, cqm_event, cqm_signal,
 					 GFP_KERNEL);
@@ -3294,6 +3636,7 @@ static int fw_disconnect_locked(struct centauri_wifi *wifi,
 	wifi->disconnect_pending = false;
 	connected = wifi->connected;
 	WRITE_ONCE(wifi->connected, false);
+	ps_invalidate(wifi);
 	wifi->station_signal_valid = false;
 	wifi->station_noise_valid = false;
 	wifi->station_tx_retrans_valid = false;
@@ -3399,6 +3742,79 @@ static int wifi_deauth(struct wiphy *wiphy, struct net_device *netdev,
 	return wifi_disconnect(wiphy, netdev, request->reason_code);
 }
 
+/*
+ * Hold power save off when ps_note() reports a burst, and give it back once
+ * the link has been idle for PS_IDLE_TIME, is gone, or the hold went stale
+ * (ps_invalidate()). Runs every PS_SAMPLE while it holds power save off, and
+ * otherwise only for a burst; a run without one is a sample, which never
+ * starts a hold. A refused restore keeps the hold and is tried again at the
+ * next sample while the link lasts, or at the next association once it is
+ * gone. Suspend stops it; resume, or a suspend that fails, starts it again
+ * (ps_restart()).
+ */
+static void ps_worker(struct work_struct *work)
+{
+	struct centauri_wifi *wifi =
+		container_of(to_delayed_work(work), struct centauri_wifi,
+			     ps_work);
+	unsigned long frames, now, elapsed;
+	bool burst, rearm = false;
+	int ret;
+	u8 mode;
+
+	now = jiffies;
+	mutex_lock(&wifi->lock);
+	frames = wifi->netdev->stats.rx_packets +
+		 wifi->netdev->stats.tx_packets;
+	burst = atomic_xchg(&wifi->ps_burst_requested, 0);
+	if (READ_ONCE(wifi->stopping) || !wifi->configured ||
+	    READ_ONCE(wifi->transport_paused) || wifi->host_sleep_sent ||
+	    READ_ONCE(wifi->pm_failed))
+		goto out;
+	if (!wifi->ps_suppressed) {
+		mode = 3;
+		if (!burst || !wifi->ps_user || !wifi->connected ||
+		    command(wifi, 7, &mode, sizeof(mode)))
+			goto out;
+		WRITE_ONCE(wifi->ps_suppressed, true);
+		wifi->ps_hold_gen = wifi->ps_gen;
+		wifi->ps_busy_at = now;
+		rearm = true;
+	} else {
+		elapsed = now - wifi->ps_sampled_at;
+		if ((frames - wifi->ps_frames) * HZ >= PS_IDLE_FRAMES * elapsed)
+			wifi->ps_busy_at = now;
+		rearm = wifi->ps_user && wifi->connected &&
+			wifi->ps_hold_gen == wifi->ps_gen &&
+			time_before(now, wifi->ps_busy_at + PS_IDLE_TIME);
+		if (!rearm) {
+			mode = 0;
+			ret = wifi->ps_user ?
+				command(wifi, 7, &mode, sizeof(mode)) : 0;
+			/*
+			 * A refused restore keeps the hold: the next sample
+			 * tries again, or the next association without a link.
+			 */
+			if (!ret || READ_ONCE(wifi->stopping))
+				WRITE_ONCE(wifi->ps_suppressed, false);
+			else
+				rearm = wifi->connected;
+		}
+	}
+	wifi->ps_frames = frames;
+	wifi->ps_sampled_at = now;
+out:
+	mutex_unlock(&wifi->lock);
+	if (rearm)
+		schedule_delayed_work(&wifi->ps_work, PS_SAMPLE);
+}
+
+static void ps_restart(struct centauri_wifi *wifi)
+{
+	if (READ_ONCE(wifi->ps_suppressed))
+		schedule_delayed_work(&wifi->ps_work, 0);
+}
+
 static int wifi_power_mgmt(struct wiphy *wiphy, struct net_device *netdev,
 			   bool enabled, int timeout)
 {
@@ -3410,9 +3826,22 @@ static int wifi_power_mgmt(struct wiphy *wiphy, struct net_device *netdev,
 	mutex_lock(&wifi->lock);
 	if (READ_ONCE(wifi->transport_paused))
 		ret = -EBUSY;
+	else if (!wifi->configured || READ_ONCE(wifi->stopping))
+		ret = -ENETDOWN;
+	else if (enabled && wifi->ps_suppressed)
+		/* ps_worker() turns it on once the traffic stops. */
+		ret = 0;
 	else
-		ret = wifi->configured ? command(wifi, 7, &mode, sizeof(mode)) :
-					 -ENETDOWN;
+		ret = command(wifi, 7, &mode, sizeof(mode));
+	if (!ret) {
+		bool changed = wifi->ps_user != enabled;
+
+		WRITE_ONCE(wifi->ps_user, enabled);
+		if (!enabled)
+			WRITE_ONCE(wifi->ps_suppressed, false);
+		if (changed)
+			ps_invalidate(wifi);
+	}
 	mutex_unlock(&wifi->lock);
 	return ret;
 }
@@ -4028,6 +4457,9 @@ static netdev_tx_t net_transmit(struct sk_buff *skb, struct net_device *netdev)
 	}
 	sk_pacing_shift_update(skb->sk, DATA_TX_PACING_SHIFT);
 	skb_queue_tail(&wifi->data_tx_queue, skb);
+	spin_lock(&wifi->ps_tx_lock);
+	ps_note(wifi, &wifi->ps_tx, 1);
+	spin_unlock(&wifi->ps_tx_lock);
 	if (skb_queue_len(&wifi->data_tx_queue) >= DATA_TX_QUEUE_LIMIT)
 		netif_stop_queue(netdev);
 	mod_delayed_work(system_percpu_wq, &wifi->link_work, 0);
@@ -5083,11 +5515,13 @@ int centauri_wifi_register(struct centauri *c)
 	wifi->control = c;
 	mutex_init(&wifi->lock);
 	mutex_init(&wifi->fwlog_lock);
+	spin_lock_init(&wifi->ps_tx_lock);
 	skb_queue_head_init(&wifi->data_tx_queue);
 	skb_queue_head_init(&wifi->rx_gro_queue);
 	INIT_WORK(&wifi->scan_work, scan_worker);
 	INIT_WORK(&wifi->connect_work, connect_worker);
 	INIT_DELAYED_WORK(&wifi->link_work, link_worker);
+	INIT_DELAYED_WORK(&wifi->ps_work, ps_worker);
 	ret = centauri_alpha_resources(c, &wifi->a);
 	if (ret)
 		goto failed;
@@ -5354,6 +5788,8 @@ int centauri_wifi_resume(struct centauri *c)
 	mutex_unlock(&wifi->lock);
 	if (request_recovery)
 		centauri_recovery_request(c, "resume: Alpha wake failed");
+	if (!ret)
+		ps_restart(wifi);
 	return ret;
 }
 
@@ -5404,6 +5840,8 @@ static int centauri_wifi_suspend_alpha(struct centauri *c)
 	cancel_work_sync(&wifi->scan_work);
 	cancel_work_sync(&wifi->connect_work);
 	cancel_delayed_work_sync(&wifi->link_work);
+	cancel_delayed_work_sync(&wifi->ps_work);
+	atomic_set(&wifi->ps_burst_requested, 0);
 
 	mutex_lock(&wifi->lock);
 	ret = alpha_host_power(wifi, true, &host_posted);
@@ -5432,6 +5870,8 @@ static int centauri_wifi_suspend_alpha(struct centauri *c)
 	mutex_unlock(&wifi->lock);
 	if (request_recovery)
 		centauri_recovery_request(c, recovery_why);
+	if (ret)
+		ps_restart(wifi);
 	return ret;
 }
 
@@ -5475,6 +5915,7 @@ void centauri_wifi_unregister(struct centauri *c)
 	debugfs_remove(wifi->fwlog_status_file);
 	debugfs_remove(wifi->fwlog_buffer_file);
 	debugfs_remove(wifi->fwlog_ack_file);
+	cancel_delayed_work_sync(&wifi->ps_work);
 	cancel_scan(wifi);
 	cancel_work_sync(&wifi->connect_work);
 	cancel_delayed_work_sync(&wifi->link_work);
