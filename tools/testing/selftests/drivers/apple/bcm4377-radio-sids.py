@@ -170,7 +170,6 @@ static void apple_dart_writel(struct apple_dart *d, u32 v, unsigned o)
         d->regs[o/4] = v & ~DART_T8110_TCR_BYPASS_DAPF;
     } else d->regs[o/4]=v;
 }
-static void writel(u32 v, void *p) { (void)v; (void)p; abort(); }
 static int find_first_bit(const unsigned long *p, int max)
 { int sid; for_each_set_bit(sid,p,max) return sid; return max; }
 static u64 virt_to_phys(void *p) { return (uintptr_t)p; }

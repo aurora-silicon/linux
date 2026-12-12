@@ -997,8 +997,12 @@ static struct apple_dart_domain *to_dart_domain(struct iommu_domain *dom)
  * locked streams keep firmware-owned roots and filtering state of their own,
  * and their static remaps come from apple,remap-streams.
  */
-static bool apple_dart_remaps_streams(struct apple_dart *dart)
+static bool apple_dart_remaps_streams(struct apple_dart *dart, unsigned int target)
 {
+	/* T8110 can address 256 streams but its TCR names only 16 targets. */
+	if (dart->hw->type == DART_T8110 && target > FIELD_GET(DART_T8110_TCR_REMAP, U32_MAX))
+		return false;
+
 	return dart->hw->enable_remap && !dart->tunneled &&
 	       !dart->per_stream && !dart->managed_sids;
 }
@@ -1016,22 +1020,18 @@ apple_dart_hw_enable_translation(struct apple_dart_stream_map *stream_map, int l
 	WARN_ON(levels != 3 && levels != 4);
 	WARN_ON(levels == 4 && !dart->four_level);
 
-	if (!apple_dart_remaps_streams(dart)) {
-		for_each_set_bit(sid, stream_map->sidmap, dart->num_streams)
+	remap_to = find_first_bit(stream_map->sidmap, dart->num_streams);
+	if (remap_to >= dart->num_streams)
+		return;
+
+	apple_dart_writel(dart, tcr, DART_TCR(dart, remap_to));
+	sid = remap_to + 1;
+	for_each_set_bit_from(sid, stream_map->sidmap, dart->num_streams) {
+		if (apple_dart_remaps_streams(dart, remap_to))
+			dart->hw->enable_remap(dart, sid, remap_to);
+		else
 			apple_dart_writel(dart, tcr, DART_TCR(dart, sid));
-		return;
 	}
-
-	/* Search for first enabled sid and enable translation. */
-	sid = find_first_bit(stream_map->sidmap, dart->num_streams);
-	if (sid >= dart->num_streams)
-		return;
-	writel(tcr, dart->regs + DART_TCR(dart, sid));
-
-	/* Enable remapping for the remaining used sids. */
-	remap_to = sid++;
-	for_each_set_bit_from(sid, stream_map->sidmap, dart->num_streams)
-		dart->hw->enable_remap(dart, sid, remap_to);
 }
 
 static void apple_dart_hw_disable_dma(struct apple_dart_stream_map *stream_map)
@@ -1064,27 +1064,15 @@ static void apple_dart_hw_set_ttbr(struct apple_dart_stream_map *stream_map,
 	int sid;
 
 	WARN_ON(paddr & ((1 << dart->hw->ttbr_shift) - 1));
-	if (!apple_dart_remaps_streams(dart)) {
-		for_each_set_bit(sid, stream_map->sidmap, dart->num_streams)
-			apple_dart_writel(dart,
-					   dart->hw->ttbr_valid |
-					   (paddr >> dart->hw->ttbr_shift) <<
-					   dart->hw->ttbr_addr_field_shift,
-					   DART_TTBR(dart, sid, idx));
-		return;
+	for_each_set_bit(sid, stream_map->sidmap, dart->num_streams) {
+		apple_dart_writel(dart, dart->hw->ttbr_valid |
+				  (paddr >> dart->hw->ttbr_shift) <<
+				  dart->hw->ttbr_addr_field_shift,
+				  DART_TTBR(dart, sid, idx));
+		/* Only a representable first SID can supply the other roots. */
+		if (apple_dart_remaps_streams(dart, sid))
+			break;
 	}
-
-	/* Search for the first used stream and set its TTBR. All other sids
-	 * of this DART are handled via the remap feature and must not set a
-	 * valid TTBR.
-	 */
-	sid = find_first_bit(stream_map->sidmap, dart->num_streams);
-	if (sid >= dart->num_streams)
-		return;
-
-	writel(dart->hw->ttbr_valid |
-	       (paddr >> dart->hw->ttbr_shift) << dart->hw->ttbr_addr_field_shift,
-	       dart->regs + DART_TTBR(dart, sid, idx));
 }
 
 static void apple_dart_hw_clear_ttbr(struct apple_dart_stream_map *stream_map,

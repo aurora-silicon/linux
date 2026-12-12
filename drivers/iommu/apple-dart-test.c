@@ -754,6 +754,45 @@ static struct apple_dart *apple_dart_test_tunnel(struct kunit *test)
 	return dart;
 }
 
+static void apple_dart_test_remap_target(struct kunit *test)
+{
+	struct apple_dart *dart = apple_dart_test_tunnel(test);
+	struct apple_dart_stream_map map = { .dart = dart };
+	u32 remap = DART_T8110_TCR_REMAP_ENABLE | FIELD_PREP(DART_T8110_TCR_REMAP, 15);
+	u32 root = DART_T8110_TTBR_VALID | BIT(8);
+
+	dart->tunneled = false;
+	dart->hw = &apple_dart_hw_t8110;
+	dart->num_streams = DART_MAX_STREAMS;
+
+	/* A high source can still use the last encodable target. */
+	__set_bit(15, map.sidmap);
+	__set_bit(255, map.sidmap);
+	apple_dart_hw_set_ttbr(&map, 0, SZ_1M);
+	apple_dart_hw_enable_translation(&map, 3);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TTBR(dart, 15, 0)), root);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, 15)), dart->hw->tcr_enabled);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TTBR(dart, 255, 0)), 0U);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, 255)), remap);
+
+	/* Target 16 must not wrap to stream 0. Both streams need roots. */
+	__clear_bit(15, map.sidmap);
+	__set_bit(16, map.sidmap);
+	apple_dart_hw_set_ttbr(&map, 0, SZ_1M);
+	apple_dart_hw_enable_translation(&map, 3);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TTBR(dart, 16, 0)), root);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, 16)), dart->hw->tcr_enabled);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TTBR(dart, 255, 0)), root);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, 255)), dart->hw->tcr_enabled);
+
+	KUNIT_ASSERT_EQ(test, apple_dart_suspend(dart->dev), 0);
+	memset_io(dart->regs, 0, APPLE_DART_TEST_REGS_SIZE);
+	KUNIT_ASSERT_EQ(test, apple_dart_resume(dart->dev), 0);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TTBR(dart, 255, 0)), root);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, 255)), dart->hw->tcr_enabled);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, 0)), 0U);
+}
+
 static void apple_dart_test_tunnel_restore(struct kunit *test)
 {
 	struct apple_dart *dart = apple_dart_test_tunnel(test);
@@ -3018,6 +3057,7 @@ static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_t8122_consumer_window),
 	KUNIT_CASE(apple_dart_test_disjoint_consumer_window),
 	KUNIT_CASE(apple_dart_test_invalid_consumer_window),
+	KUNIT_CASE(apple_dart_test_remap_target),
 	KUNIT_CASE(apple_dart_test_independent_remap_roots),
 	KUNIT_CASE(apple_dart_test_before_attach),
 	KUNIT_CASE(apple_dart_test_locked_handoff),
