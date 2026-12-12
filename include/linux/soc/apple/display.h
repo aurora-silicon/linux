@@ -108,6 +108,7 @@ static inline bool apple_t6041_dcpext_v27_2(const struct device_node *np)
 /*
  * Capture drivers own these kinds from admission through their last sample.
  * Admission succeeds only after the internal panel confirms the matching mix.
+ * On camera start, -EOPNOTSUPP means there is no supported indicator provider.
  */
 enum apple_dcp_capture_kind {
 	APPLE_DCP_CAPTURE_CAMERA,
@@ -124,16 +125,25 @@ enum apple_dcp_capture_kind {
  */
 #define APPLE_DCP_CAPTURE_PANEL_OFF 2
 
+static inline bool apple_dcp_camera_indicator_described(const struct device_node *np)
+{
+	return of_node_name_eq(np, "dcp") &&
+		of_property_present(np, "apple,camera-indicator-surface");
+}
+
 #if IS_REACHABLE(CONFIG_DRM_APPLE)
 int apple_dcp_capture_indicator_set(struct device *dcp, enum apple_dcp_capture_kind kind,
 				   bool on);
 int apple_dcp_capture_start(struct device *dcp, enum apple_dcp_capture_kind kind);
+bool apple_dcp_capture_indicator_visible(struct device *dcp, enum apple_dcp_capture_kind kind);
 bool apple_dcp_camera_indicator_unsupported(const struct device_node *np);
 #else
 static inline int apple_dcp_capture_indicator_set(struct device *dcp,
 						  enum apple_dcp_capture_kind kind, bool on)
 {
-	return on ? -ENODEV : 0;
+	if (!on)
+		return 0;
+	return kind == APPLE_DCP_CAPTURE_CAMERA ? -EOPNOTSUPP : -ENODEV;
 }
 
 static inline int apple_dcp_capture_start(struct device *dcp, enum apple_dcp_capture_kind kind)
@@ -141,9 +151,15 @@ static inline int apple_dcp_capture_start(struct device *dcp, enum apple_dcp_cap
 	return -ENODEV;
 }
 
-static inline bool apple_dcp_camera_indicator_unsupported(const struct device_node *np)
+static inline bool apple_dcp_capture_indicator_visible(struct device *dcp,
+						       enum apple_dcp_capture_kind kind)
 {
 	return false;
+}
+
+static inline bool apple_dcp_camera_indicator_unsupported(const struct device_node *np)
+{
+	return apple_dcp_camera_indicator_described(np);
 }
 #endif
 

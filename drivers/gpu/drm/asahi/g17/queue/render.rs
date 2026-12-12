@@ -706,6 +706,10 @@ impl Pair {
     pub(crate) fn published_in_flight(&self) -> bool {
         !self.quarantined && self.active.iter().any(|active| active.outer_published)
     }
+    /// Moves with every render this pair publishes.
+    pub(crate) fn published_ordinal(&self) -> u64 {
+        self.ordinal
+    }
     pub(crate) fn room(&self) -> bool {
         !self.quarantined && self.owner.is_some() && self.prepared.is_none() && self.active.room()
     }
@@ -2699,7 +2703,8 @@ impl Pair {
 
     /// A published unretired group whose tiler started and whose fragment end is unwritten, with
     /// its pass record. Groups an earlier recovery listed or blamed are skipped: a restart drops
-    /// started groups, so their records stay half-written without anything running.
+    /// started groups, so their records stay half-written without anything running. So is a
+    /// record a restart that did not list the group left behind ([`runs`]).
     fn running(&self) -> Option<(&Active, [u64; 2])> {
         self.active
             .iter()
@@ -2711,8 +2716,27 @@ impl Pair {
             })
             .find_map(|active| {
                 let pass = observation::snapshot(&self.memory, active.ticket.ordinal).ok()?.pass;
-                (pass[0] != 0 && pass[1] == 0).then_some((active, pass))
+                runs(pass, active.packet.completion.unlisted_start()).then_some((active, pass))
             })
+    }
+
+    /// A firmware restart listed none of this pair's commands: the firmware did not hold any of
+    /// its groups in flight. Read while firmware is halted, before it resumes: each fresh group
+    /// whose record reads its tiler start without a fragment end keeps that start as a leftover
+    /// ([`runs`]). A group that runs again writes a new start.
+    pub(crate) fn note_unlisted_restart(&self) {
+        for active in self.active.iter().filter(|active| {
+            active.outer_published
+                && !active.stamps_owed
+                && !active.packet.completion.interrupted()
+                && !active.packet.completion.blamed()
+        }) {
+            if let Ok(snapshot) = observation::snapshot(&self.memory, active.ticket.ordinal) {
+                if let Some(start) = unlisted_start(snapshot.pass) {
+                    active.packet.completion.note_unlisted_start(start);
+                }
+            }
+        }
     }
 
     /// The owner of the `running` group and its tiler start, read while firmware is halted.
@@ -3858,6 +3882,18 @@ pub(crate) struct PreparedBinding {
     initial_packet: u64,
 }
 
+impl PreparedBinding {
+    /// The rebind failed before [`Pair::bind_owner`] handed anything to the firmware: a
+    /// graph built for another context is unmapped at once when dropped
+    /// (`memory::Memory::withdraw_exposure`). A same-context rebind keeps the installed graph
+    /// and carries none.
+    pub(crate) fn withdraw_exposure(&self) {
+        if let Some(memory) = self.memory.as_ref() {
+            memory.withdraw_exposure();
+        }
+    }
+}
+
 /// The registry retains displaced backing until this exact context's release
 /// is acknowledged. A warm binding retains the old context without its graph.
 pub(crate) struct RetiredBinding {
@@ -4951,6 +4987,21 @@ mod ta_notify_tests {
         assert!(ta_notify_for_depth(u64::MAX - 3, usize::MAX, 64, usize::MAX, 32));
         assert!(!ta_notify_for_depth(u64::MAX, 1, 1, usize::MAX, 32));
     }
+}
+
+/// A group's pass record shows it running: its tiler start is written, its fragment end is not,
+/// and the start is not the one a restart that did not list the group left behind (`unlisted`, 0
+/// for none). On 25G83 such a leftover read as running through five restarts at a rate of one
+/// per ~130 ms (2026-12-08 15:03 UTC, m4.266): the oldest "running" render, it was suspected
+/// twice and its VM, the compositor's, was failed.
+pub(crate) fn runs(pass: [u64; 2], unlisted: u64) -> bool {
+    pass[0] != 0 && pass[1] == 0 && pass[0] != unlisted
+}
+
+/// The start a restart that did not list a group leaves as a leftover: its record's tiler start,
+/// when its fragment end is unwritten.
+pub(crate) fn unlisted_start(pass: [u64; 2]) -> Option<u64> {
+    (pass[0] != 0 && pass[1] == 0).then_some(pass[0])
 }
 
 /// The state [`Pair::front_untouched`] reads for a pair's oldest fresh group.

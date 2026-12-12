@@ -243,8 +243,6 @@
 
 &aop_audio {
 	apple,chassis-name = "J493";
-	apple,hpai-indicator = <&dcp>;
-	apple,lpai-indicator = <&dcp>;
 	apple,machine-kind = "MacBook Pro";
 };
 
@@ -348,7 +346,6 @@
 
 &isp {
 	apple,platform-id = <6>;
-	apple,camera-indicator = <&dcp>;
 };
 
 &pmp_report_isp_sys {

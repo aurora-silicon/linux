@@ -2679,6 +2679,7 @@ static struct apple_rtkit *__apple_rtkit_init(struct device *dev, void *cookie,
 	INIT_WORK(&rtk->m5_saved.work, apple_rtkit_m5_saved_work);
 	INIT_KFIFO(rtk->sync_ack_fifo);
 	INIT_WORK(&rtk->sync_ack_work, apple_rtkit_sync_ack_work);
+	INIT_KFIFO(rtk->polled_echoes);
 
 	ret = apple_rtkit_inherit_buffers(rtk, buffers, count);
 	if (ret)
@@ -3844,18 +3845,130 @@ static int apple_rtkit_sleep_idle(struct apple_rtkit *rtk, void __iomem *cpu_con
 	return 0;
 }
 
-/* With interrupts off: room in the FIFO, then the message. */
-static bool apple_rtkit_polled_send(struct apple_rtkit *rtk, struct apple_mbox_msg msg)
+/* The polled idle's mailbox access, which the tests replace with a model. */
+static bool apple_rtkit_polled_ready(struct apple_rtkit *rtk)
 {
-	int i;
+#if IS_ENABLED(CONFIG_APPLE_RTKIT_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_rtkit_polled_ready, rtk);
+#endif
+	return apple_mbox_send_ready(rtk->mbox);
+}
 
-	for (i = 0; !apple_mbox_send_ready(rtk->mbox); i++) {
-		if (i == APPLE_RTKIT_POLLED_LOOPS)
-			return false;
-		udelay(APPLE_RTKIT_POLLED_STEP_US);
+static int apple_rtkit_polled_tx(struct apple_rtkit *rtk, struct apple_mbox_msg msg)
+{
+#if IS_ENABLED(CONFIG_APPLE_RTKIT_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_rtkit_polled_tx, rtk, msg);
+#endif
+	return apple_mbox_send(rtk->mbox, msg, true);
+}
+
+static void apple_rtkit_polled_poll(struct apple_rtkit *rtk)
+{
+#if IS_ENABLED(CONFIG_APPLE_RTKIT_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_rtkit_polled_poll, rtk);
+#endif
+	apple_mbox_poll(rtk->mbox);
+}
+
+static void apple_rtkit_polled_lost(struct apple_rtkit *rtk, struct apple_mbox_msg msg, int err)
+{
+	if (!READ_ONCE(rtk->polled_echo_err))
+		dev_err(rtk->dev, "RTKit: echo of ep %#x %#llx lost while idling: %d\n",
+			msg.msg1, msg.msg0, err);
+	WRITE_ONCE(rtk->polled_echo_err, err);
+}
+
+/*
+ * An echo owed while idling: sent now if the send FIFO has room and none is
+ * queued before it, else queued for the polled wait. Never waits, so the
+ * receive FIFO keeps draining while the co-processor's is full. Called with
+ * rx_lock held, as the receive interrupt may still be live and queue its own.
+ */
+static void apple_rtkit_polled_echo(struct apple_rtkit *rtk, struct apple_mbox_msg msg)
+{
+	int ret;
+
+	lockdep_assert_held(&rtk->mbox->rx_lock);
+	if (kfifo_is_empty(&rtk->polled_echoes) && apple_rtkit_polled_ready(rtk)) {
+		ret = apple_rtkit_polled_tx(rtk, msg);
+		if (ret)
+			apple_rtkit_polled_lost(rtk, msg, ret);
+	} else if (!kfifo_put(&rtk->polled_echoes, msg)) {
+		apple_rtkit_polled_lost(rtk, msg, -ENOSPC);
 	}
+}
 
-	return !apple_mbox_send(rtk->mbox, msg, true);
+/*
+ * One step of a polled wait: what has come in is handled, then the queued
+ * echoes are sent, oldest first, while the send FIFO has room.
+ * Return: 0 with none owed, -EBUSY with some still queued, or the error that
+ * lost one.
+ */
+static int apple_rtkit_polled_step(struct apple_rtkit *rtk)
+{
+	struct apple_mbox_msg msg;
+	unsigned long flags;
+	int ret, busy = 0;
+
+	apple_rtkit_polled_poll(rtk);
+	/* The receive interrupt may be live, queueing under rx_lock. */
+	spin_lock_irqsave(&rtk->mbox->rx_lock, flags);
+	while (!READ_ONCE(rtk->polled_echo_err) && kfifo_peek(&rtk->polled_echoes, &msg)) {
+		if (!apple_rtkit_polled_ready(rtk)) {
+			busy = -EBUSY;
+			break;
+		}
+		ret = apple_rtkit_polled_tx(rtk, msg);
+		kfifo_skip(&rtk->polled_echoes);
+		if (ret)
+			apple_rtkit_polled_lost(rtk, msg, ret);
+	}
+	spin_unlock_irqrestore(&rtk->mbox->rx_lock, flags);
+
+	return READ_ONCE(rtk->polled_echo_err) ?: busy;
+}
+
+/*
+ * Echoes still owed as normal receive returns, from the window after the last
+ * wait or a wait that gave up, go to the acknowledgment work rather than being
+ * dropped: the firmware may still be running.
+ */
+static void apple_rtkit_polled_handoff_locked(struct apple_rtkit *rtk)
+{
+	struct apple_mbox_msg msg;
+	bool queued = false;
+
+	lockdep_assert_held(&rtk->mbox->rx_lock);
+	while (kfifo_get(&rtk->polled_echoes, &msg)) {
+		if (kfifo_put(&rtk->sync_ack_fifo, msg))
+			queued = true;
+		else
+			apple_rtkit_polled_lost(rtk, msg, -ENOSPC);
+	}
+	if (queued)
+		apple_rtkit_saved_queue(rtk, system_highpri_wq, &rtk->sync_ack_work);
+}
+
+/*
+ * Room to send a request, once the queued echoes have gone, draining the
+ * receive FIFO meanwhile: a co-processor blocked on a full receive FIFO stops
+ * reading its own. Busy-waits up to 200 ms.
+ */
+static int apple_rtkit_polled_room(struct apple_rtkit *rtk)
+{
+	int i, ret;
+
+	for (i = 0; ; i++) {
+		ret = READ_ONCE(rtk->polled_echo_err);
+		if (ret)
+			return ret;
+		if (kfifo_is_empty(&rtk->polled_echoes) && apple_rtkit_polled_ready(rtk))
+			return 0;
+		if (i == APPLE_RTKIT_POLLED_LOOPS)
+			return -ETIMEDOUT;
+		udelay(APPLE_RTKIT_POLLED_STEP_US);
+		apple_rtkit_polled_step(rtk);
+	}
 }
 
 /*
@@ -3872,8 +3985,7 @@ static void apple_rtkit_polled_rx(struct apple_mbox *mbox, struct apple_mbox_msg
 	rtk->polled_seen++;
 	rtk->polled_last = msg;
 	if (apple_rtkit_oslog_owed_msg(rtk, ep, msg.msg0)) {
-		if (!apple_rtkit_polled_send(rtk, msg))
-			dev_err(rtk->dev, "RTKit: oslog echo failed while idling\n");
+		apple_rtkit_polled_echo(rtk, msg);
 	} else if (ep == APPLE_RTKIT_EP_MGMT) {
 		u8 type = FIELD_GET(APPLE_RTKIT_MGMT_TYPE, msg.msg0);
 		unsigned int state = FIELD_GET(APPLE_RTKIT_MGMT_PWR_STATE, msg.msg0);
@@ -3882,8 +3994,8 @@ static void apple_rtkit_polled_rx(struct apple_mbox *mbox, struct apple_mbox_msg
 			rtk->iop_power_state = state;
 		else if (type == APPLE_RTKIT_MGMT_SET_AP_PWR_STATE_ACK)
 			rtk->ap_power_state = state;
-	} else if (apple_rtkit_notification_msg(ep, msg.msg0) && apple_mbox_send_ready(mbox)) {
-		apple_mbox_send(mbox, msg, true);
+	} else if (apple_rtkit_notification_msg(ep, msg.msg0)) {
+		apple_rtkit_polled_echo(rtk, msg);
 	}
 	if (!matched)
 		return;
@@ -3904,28 +4016,31 @@ static int apple_rtkit_polled_state(struct apple_rtkit *rtk, u8 type, unsigned i
 			FIELD_PREP(APPLE_RTKIT_MGMT_PWR_STATE, APPLE_RTKIT_PWR_STATE_IDLE),
 		.msg1 = APPLE_RTKIT_EP_MGMT,
 	};
-	int i;
+	int i, ret;
 
-	for (i = 0; !apple_mbox_send_ready(rtk->mbox); i++) {
-		if (i == APPLE_RTKIT_POLLED_LOOPS)
-			return -ETIMEDOUT;
-		udelay(APPLE_RTKIT_POLLED_STEP_US);
-	}
+	ret = apple_rtkit_polled_room(rtk);
+	if (ret)
+		return ret;
+	/* An acknowledgment drained while waiting for room was not of this request. */
+	if (ack)
+		WRITE_ONCE(rtk->polled_matched, false);
 	if (ack || READ_ONCE(rtk->ans_hold)) {
-		int ret = apple_mbox_send(rtk->mbox, msg, true);
-
+		ret = apple_rtkit_polled_tx(rtk, msg);
 		if (ret)
 			return ret;
 	} else {
-		apple_mbox_send(rtk->mbox, msg, true);
+		apple_rtkit_polled_tx(rtk, msg);
 	}
 
+	/* Done once acknowledged with no echo still owed. */
 	for (i = 0; i < APPLE_RTKIT_POLLED_LOOPS; i++) {
-		apple_mbox_poll(rtk->mbox);
-		/* Pairs with the release in apple_rtkit_polled_rx(): *state is stored first. */
-		if (ack && smp_load_acquire(&rtk->polled_matched))
+		ret = apple_rtkit_polled_step(rtk);
+		if (ret && ret != -EBUSY)
+			return ret;
+		/* Pairs with the release in apple_rtkit_polled_rx(), which stores *state first. */
+		if (!ret && ack && smp_load_acquire(&rtk->polled_matched))
 			return READ_ONCE(*state) == APPLE_RTKIT_PWR_STATE_IDLE ? 0 : -EINVAL;
-		if (!ack && READ_ONCE(*state) == APPLE_RTKIT_PWR_STATE_IDLE)
+		if (!ret && !ack && READ_ONCE(*state) == APPLE_RTKIT_PWR_STATE_IDLE)
 			return 0;
 		udelay(APPLE_RTKIT_POLLED_STEP_US);
 		*us += APPLE_RTKIT_POLLED_STEP_US;
@@ -3939,18 +4054,26 @@ void apple_rtkit_polled_begin(struct apple_rtkit *rtk)
 	unsigned long flags;
 	u64 owed;
 
+	/*
+	 * Under rx_lock, with the polled callback, which a live receive interrupt
+	 * may run at once: the queue's only producers hold it. The last end
+	 * handed its echoes on.
+	 */
 	spin_lock_irqsave(&rtk->mbox->rx_lock, flags);
+	kfifo_reset(&rtk->polled_echoes);
+	WRITE_ONCE(rtk->polled_echo_err, 0);
 	apple_rtkit_set_rx_locked(rtk, apple_rtkit_polled_rx);
-	spin_unlock_irqrestore(&rtk->mbox->rx_lock, flags);
-
-	apple_mbox_poll(rtk->mbox);
+	/* A counter left for the receive work, which can't run now, is older than what waits. */
 	owed = xchg(&rtk->oslog_owed, 0);
 	if (owed) {
 		struct apple_mbox_msg echo = { .msg0 = owed, .msg1 = APPLE_RTKIT_EP_OSLOG };
 
-		if (!apple_rtkit_polled_send(rtk, echo))
-			dev_err(rtk->dev, "RTKit: oslog echo failed before the polled exchange\n");
+		apple_rtkit_polled_echo(rtk, echo);
 	}
+	spin_unlock_irqrestore(&rtk->mbox->rx_lock, flags);
+
+	/* Then what's already waiting is answered, or the firmware may not go idle. */
+	apple_rtkit_polled_poll(rtk);
 	rtk->polled_seen = 0;
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_polled_begin);
@@ -3962,6 +4085,7 @@ void apple_rtkit_polled_end(struct apple_rtkit *rtk)
 	rtk->polled_mask = 0;
 	spin_lock_irqsave(&rtk->mbox->rx_lock, flags);
 	apple_rtkit_set_rx_locked(rtk, apple_rtkit_rx);
+	apple_rtkit_polled_handoff_locked(rtk);
 	spin_unlock_irqrestore(&rtk->mbox->rx_lock, flags);
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_polled_end);
@@ -3969,17 +4093,25 @@ EXPORT_SYMBOL_GPL(apple_rtkit_polled_end);
 int apple_rtkit_polled_exchange(struct apple_rtkit *rtk, u8 ep, u64 msg, u64 mask, u64 want)
 {
 	struct apple_mbox_msg m = { .msg0 = msg, .msg1 = ep };
-	int i;
+	int i, ret;
 
 	rtk->polled_ep = ep;
 	rtk->polled_want = want;
 	rtk->polled_matched = false;
 	rtk->polled_mask = mask;
-	if (!apple_rtkit_polled_send(rtk, m))
+	ret = apple_rtkit_polled_room(rtk);
+	if (ret == -ETIMEDOUT)
+		return -EIO;
+	if (ret)
+		return ret;
+	WRITE_ONCE(rtk->polled_matched, false);
+	if (apple_rtkit_polled_tx(rtk, m))
 		return -EIO;
 	for (i = 0; i < APPLE_RTKIT_POLLED_LOOPS; i++) {
-		apple_mbox_poll(rtk->mbox);
-		if (rtk->polled_matched)
+		ret = apple_rtkit_polled_step(rtk);
+		if (ret && ret != -EBUSY)
+			return ret;
+		if (!ret && READ_ONCE(rtk->polled_matched))
 			return 0;
 		udelay(APPLE_RTKIT_POLLED_STEP_US);
 	}
@@ -4013,8 +4145,9 @@ EXPORT_SYMBOL_GPL(apple_rtkit_polled_ap_idle);
  * sleep; busy-waits up to 200 ms for room to send and up to 200 ms for the
  * acknowledgment.
  * Return: 0 once the co-processor has acknowledged IDLE, -EINVAL if it
- * acknowledged another state, -ETIMEDOUT if no acknowledgment came, or the
- * error of sending the request.
+ * acknowledged another state, -ETIMEDOUT if no acknowledgment came or an echo
+ * was still owed, -ENOSPC if an owed echo did not fit the queue, or the error
+ * of sending the request or an echo.
  */
 int apple_rtkit_polled_iop_idle(struct apple_rtkit *rtk, unsigned int *us)
 {
@@ -4038,28 +4171,11 @@ EXPORT_SYMBOL_GPL(apple_rtkit_polled_iop_idle);
 int apple_rtkit_sleep_idle_polled(struct apple_rtkit *rtk, void __iomem *cpu_control,
 				  unsigned int *us)
 {
-	unsigned long flags;
-	u64 owed;
 	u32 status;
 	int ret;
 
 	*us = 0;
-	spin_lock_irqsave(&rtk->mbox->rx_lock, flags);
-	apple_rtkit_set_rx_locked(rtk, apple_rtkit_polled_rx);
-	spin_unlock_irqrestore(&rtk->mbox->rx_lock, flags);
-
-	/* What's already waiting is answered first, or the firmware may not go idle. */
-	apple_mbox_poll(rtk->mbox);
-	/* Then a counter left for the receive work, which can't run now. */
-	owed = xchg(&rtk->oslog_owed, 0);
-	if (owed) {
-		struct apple_mbox_msg echo = { .msg0 = owed, .msg1 = APPLE_RTKIT_EP_OSLOG };
-
-		if (!apple_rtkit_polled_send(rtk, echo))
-			dev_err(rtk->dev, "RTKit: oslog echo failed before the idle\n");
-	}
-
-	rtk->polled_seen = 0;
+	apple_rtkit_polled_begin(rtk);
 	ret = apple_rtkit_polled_state(rtk, APPLE_RTKIT_MGMT_SET_AP_PWR_STATE,
 				       &rtk->ap_power_state, us, false);
 	if (ret)
@@ -4111,9 +4227,7 @@ int apple_rtkit_sleep_idle_polled(struct apple_rtkit *rtk, void __iomem *cpu_con
 						APPLE_RTKIT_POLLED_STEP_US, 5000);
 	}
 
-	spin_lock_irqsave(&rtk->mbox->rx_lock, flags);
-	apple_rtkit_set_rx_locked(rtk, apple_rtkit_rx);
-	spin_unlock_irqrestore(&rtk->mbox->rx_lock, flags);
+	apple_rtkit_polled_end(rtk);
 
 	return ret;
 }

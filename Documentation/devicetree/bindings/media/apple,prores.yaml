@@ -96,7 +96,16 @@ allOf:
           maxItems: 2
 
         power-domains:
-          maxItems: 1
+          minItems: 1
+          items:
+            - description: The engine's power domain
+            - description: Performance request held while the engine works
+
+        power-domain-names:
+          minItems: 1
+          items:
+            - const: core
+            - const: perf
 
         resets:
           maxItems: 1
@@ -255,12 +264,15 @@ allOf:
                         enum:
                           - apple,t6041-prores
                 then:
+                  description:
+                    apr0 has the core, wrapper and aux windows; apr1, outside
+                    the SCODEC block, has only core and wrapper.
                   properties:
                     reg:
-                      minItems: 3
+                      minItems: 2
                       maxItems: 3
                     reg-names:
-                      minItems: 3
+                      minItems: 2
                       maxItems: 3
                     interrupts:
                       maxItems: 1
