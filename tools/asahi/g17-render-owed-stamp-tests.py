@@ -37,7 +37,11 @@ This verifies that:
 - `Backend::defer_timeout()`, `Registry::render_timeout_decision()`,
   `Firmware::fail_render_packet()`, and `Pair::fail_after_observation()` return
   cleanly (`Decision::Retire` / `None` / `Ok(())` / `Ok(false)`) for groups that
-  retired stampless rather than failing them or quarantining running successors.
+  retired stampless rather than failing them or quarantining running successors;
+- `replay_abandoned()` parks each dropped group, and `retire_front_command()` notes each executed
+  one, in its admission record (`Packet::reset_publication_for_replay()`,
+  `Completion::note_render_parked_for_replay()`, `Completion::note_render_executed()`) inside
+  `Host::with_render_lock()`, exactly once.
 
 Each `--mutation` restores one defect or drops one guard and must fail.
 """
@@ -82,15 +86,19 @@ def fixture():
     render_src = (G17 / 'queue/render.rs').read_text()
     replay_src = (G17 / 'replay.rs').read_text()
     completion_src = (G17 / 'completion.rs').read_text()
+    job_src = (G17 / 'job.rs').read_text()
     settle_src = (G17 / 'runtime/render/settle.rs').read_text()
     rt_render_src = (G17 / 'runtime/render.rs').read_text()
     backend_src = (G17 / 'runtime/backend.rs').read_text()
     timeout_src = (G17 / 'timeout.rs').read_text()
     depth = re.search(r'pub\(crate\) const RENDER_DEPTH: u8 = (\d+);',
                       (ROOT / 'hw/t8140.rs').read_text()).group(1)
+    depth_max = re.search(r'pub\(crate\) const RENDER_DEPTH_MAX: u8 = (\d+);',
+                          (ROOT / 'hw/t8140.rs').read_text()).group(1)
 
     retired = '\n'.join([
-        f'const DEPTH: usize = {depth};',
+        f'pub(crate) const DEPTH: usize = {depth};',
+        f'const DEPTH_MAX: usize = {depth_max};',
         line(retirement_src, 'const MAX_GROUP_ITEMS:'),
         item(retirement_src, 'pub(crate) struct Cursors {', True),
         item(retirement_src, 'impl Cursors {'),
@@ -140,6 +148,8 @@ def fixture():
         'pub(crate) fn stamp_waiting(',
         'pub(crate) fn expire_stamp_wait(',
         'pub(crate) fn report_timeout(',
+        'fn timeout_front(',
+        'pub(crate) fn front_is(',
         'fn selected(',
         'pub(crate) fn timeout_head(',
         'pub(crate) fn contains_packet(',
@@ -173,7 +183,33 @@ def fixture():
         'pub(crate) fn take_retired_binding(',
     ])
 
-    settle_fn = item(settle_src, 'pub(super) fn fail_render_packet(').replace('pub(super) ', '', 1)
+    front_untouched_fn = '#[derive(Copy, Clone, Debug, PartialEq, Eq)]\n' + item(render_src, 'pub(crate) enum Front {') \
+        + '\n' + item(render_src, 'fn record_sequence(') + '\n' + item(render_src, 'fn front_untouched_from(') \
+        + '\n' + item(render_src, 'pub(crate) fn runs(')
+    settle_fn = item(settle_src, 'pub(super) fn fail_render_packet(').replace('pub(super) ', '', 1) + '\n' + item(settle_src, '    fn fail_render_packet_reported(') + r'''
+    // The report's text is not under test here: one host report through the real
+    // Pair::report_timeout(), skipped for an unobserved teardown as the driver does.
+    fn report_render_timeout(&self, slot: usize, packet: &Arc<Packet>, stamps: [u32; 2], state: u32,
+                             _resample: bool) -> bool {
+        if packet.completion.status().unobserved_teardown(ETIMEDOUT)
+            && !crate::debug::debug_enabled(crate::debug::DebugFlags::VerboseFaults)
+        {
+            return true;
+        }
+        let init = &self.init;
+        let stamp_of = |qid: u8| init.stamp(qid).ok().map(|s| s.load(Ordering::Relaxed));
+        let Some(pair) = self.queues.render.entries.get(slot).and_then(Option::as_ref)
+            .and_then(|entry| entry.pair.as_ref()) else {
+            return true;
+        };
+        // An older group still at the head: reported again once it retired.
+        if !pair.front_is(packet) {
+            return false;
+        }
+        pair.report_timeout(stamps, state, &stamp_of);
+        true
+    }
+'''
     registry_fns = '\n'.join(
         item(rt_render_src, sig).replace('pub(in crate::g17) ', '', 1)
         for sig in [
@@ -183,12 +219,21 @@ def fixture():
         ]
     )
     defer_timeout_fn = item(backend_src, '    fn defer_timeout(')
+    hazard_record_fns = '\n'.join(item(completion_src, sig) for sig in [
+        'pub(crate) fn note_render_parked_for_replay(',
+        'pub(crate) fn note_render_executed(',
+    ])
+    reset_fn = item(job_src, 'pub(crate) fn reset_publication_for_replay(')
+    render_lock_fn = item(render_src, 'fn with_render_lock(&self, f: impl FnOnce())')
+    # The firmware host serializes against direct publication with the port's render lock.
+    locked = item(rt_render_src, 'fn with_render_lock(&self, f: impl FnOnce())')
+    assert locked.index('let _render = self.firmware.port.render_lock();') < locked.index('f();')
 
     return r'''
 #![allow(warnings)]
 use std::cell::{Cell, RefCell, RefMut};
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{fence, Ordering};
+use std::sync::atomic::{fence, AtomicU8, Ordering};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -202,9 +247,20 @@ pub const ETIMEDOUT: Error = Error(-110);
 pub const ECANCELED: Error = Error(-125);
 pub const ENODATA: Error = Error(-61);
 
+pub struct Flags;
+pub const GFP_KERNEL: Flags = Flags;
+pub struct KVec<T>(Vec<T>);
+impl<T> KVec<T> {
+    pub fn with_capacity(capacity: usize, _: Flags) -> Result<Self> { Ok(KVec(Vec::with_capacity(capacity))) }
+    pub fn push(&mut self, value: T, _: Flags) -> Result { self.0.push(value); Ok(()) }
+}
+impl<T> std::ops::Deref for KVec<T> { type Target = Vec<T>; fn deref(&self) -> &Vec<T> { &self.0 } }
+impl<T> std::ops::DerefMut for KVec<T> { fn deref_mut(&mut self) -> &mut Vec<T> { &mut self.0 } }
+
 thread_local! {
     static NOW: Cell<u64> = Cell::new(1_000_000_000);
     static WARNS: RefCell<Vec<String>> = RefCell::new(Vec::new());
+    static RENDER_LOCK: Cell<bool> = Cell::new(false);
 }
 pub fn now_ns() -> u64 { NOW.with(|now| now.get()) }
 fn advance(ns: u64) { NOW.with(|now| now.set(now.get() + ns)); }
@@ -232,6 +288,10 @@ mod module_parameters {
 
 mod g17 {
     pub(crate) fn now_ns() -> u64 { crate::now_ns() }
+    pub(crate) mod pairs {
+        pub(crate) fn render_heavy_run(run: u8, _start: u64, _end: u64) -> u8 { run }
+        pub(crate) fn sustained(_run: u8) -> bool { false }
+    }
     pub(crate) mod completion {
 ''' + line(completion_src, 'pub(crate) const MAX_REPLAYS:') + r'''
     }
@@ -267,7 +327,7 @@ mod qos {
 
 mod retirement {
     use core::sync::atomic::{fence, Ordering};
-    use crate::{Result, EIO, EINVAL, EOVERFLOW};
+    use crate::{Result, EIO, EINVAL, EOVERFLOW, KVec, GFP_KERNEL};
 ''' + retired + r'''
 }
 
@@ -293,8 +353,23 @@ impl WorkState {
     fn drained(&self) -> Result<bool> { Ok(self.drained.get()) }
 }
 
+/// The admission record of a render: which transitions it saw, each under the render lock.
+#[derive(Default)]
+pub struct RenderLease { parked: Cell<usize>, executed: Cell<usize> }
+impl RenderLease {
+    fn noted(count: &Cell<usize>) {
+        assert!(RENDER_LOCK.with(|held| held.get()), "hazard records change under the render lock");
+        count.set(count.get() + 1);
+    }
+    fn note_parked_for_replay(&self) { Self::noted(&self.parked); }
+    fn note_executed(&self) { Self::noted(&self.executed); }
+}
+pub struct RenderSlot(RefCell<Option<RenderLease>>);
+impl RenderSlot { fn lock(&self) -> RefMut<'_, Option<RenderLease>> { self.0.borrow_mut() } }
+
 pub struct Completion {
     status: Arc<VmStatus>,
+    render: RenderSlot,
     slot: Cell<Option<u8>>,
     work: WorkState,
     class: Cell<Option<recovery::Class>>,
@@ -311,6 +386,7 @@ impl Completion {
     fn new(status: Arc<VmStatus>, slot: u8, drained: bool) -> Arc<Self> {
         Arc::new(Self {
             status,
+            render: RenderSlot(RefCell::new(Some(RenderLease::default()))),
             slot: Cell::new(Some(slot)),
             work: WorkState { drained: Cell::new(drained) },
             class: Cell::new(None),
@@ -333,6 +409,8 @@ impl Completion {
     fn classify(&self, class: recovery::Class) { self.class.set(Some(class)); }
     fn note_interrupted(&self) { self.interrupted.set(true); }
     fn interrupted(&self) -> bool { self.interrupted.get() }
+    // No restart left a leftover pass record here (`Pair::note_unlisted_restart`).
+    fn unlisted_start(&self) -> u64 { 0 }
     fn blamed(&self) -> bool { self.blamed.get() }
     fn replay_count(&self) -> u8 { self.replays.get() }
     fn begin_replay(&self) -> bool {
@@ -352,6 +430,11 @@ impl Completion {
         }
     }
     fn quarantine_render(&self) { self.quarantined.set(true); }
+    /// How often the admission record was parked for replay and noted as executed.
+    fn recorded(&self) -> (usize, usize) {
+        self.render.lock().as_ref().map(|lease| (lease.parked.get(), lease.executed.get())).unwrap()
+    }
+''' + hazard_record_fns + r'''
     fn signal(&self, result: Result<[u64; 4]>) { self.results.borrow_mut().push(result); }
     fn result(&self) -> Option<Result<[u64; 4]>> { self.results.borrow().first().copied() }
     fn signal_count(&self) -> usize { self.results.borrow().len() }
@@ -393,6 +476,8 @@ impl Context {
     fn inc_render_active(&self) {}
     fn dec_render_active(&self) {}
     fn vm(&self) -> &Vm { &self.vm }
+    // No closed failed context awaits its kill in these cases (`Context::kill_pending`).
+    fn kill_pending(&self) -> bool { false }
     fn id(&self) -> u32 { self.id }
 }
 
@@ -400,6 +485,7 @@ pub struct Packet {
     completion: Arc<Completion>,
     context: Arc<Context>,
     allowance: Cell<bool>,
+    publication: AtomicU8,
 }
 impl Packet {
     // Compute-allowance forfeit (main, after this test was written): the render
@@ -409,7 +495,7 @@ impl Packet {
     fn engine(&self) -> Engine { Engine::Render }
     fn check_firmware_producers(&self) -> Result { Ok(()) }
     fn within_allowance(&self, _: u64) -> bool { self.allowance.get() }
-    fn reset_publication_for_replay(&self) {}
+''' + reset_fn + r'''
 }
 
 pub struct KickTimestamp;
@@ -458,6 +544,7 @@ impl RenderMemory {
         let [start, end] = self.pass(ordinal)?;
         Ok([start, start, start, end])
     }
+    fn mark_auxiliary_dirty(&mut self) {}
 }
 
 mod observation {
@@ -476,6 +563,8 @@ mod observation {
 use observation::snapshot;
 
 pub trait Host {
+''' + render_lock_fn + r'''
+    fn note_render_sustained(&mut self, _slot: u8, _sustained: bool) {}
     fn epoch(&self) -> Result<(u64, u32)>;
     fn generation(&self) -> u64;
     fn stamps(&self, qids: [u8; 2]) -> Result<[u32; 2]>;
@@ -518,6 +607,11 @@ impl FakeHost {
     }
 }
 impl Host for FakeHost {
+    fn with_render_lock(&self, f: impl FnOnce()) {
+        assert!(!RENDER_LOCK.with(|held| held.replace(true)), "the render lock does not nest");
+        f();
+        RENDER_LOCK.with(|held| held.set(false));
+    }
     fn epoch(&self) -> Result<(u64, u32)> {
         self.epoch_reads.set(self.epoch_reads.get() + 1);
         Ok((self.generation, self.recovery_state))
@@ -559,6 +653,9 @@ fn completion_noted(qids: [u8; 2], masks: [u64; 2]) -> bool {
     masks[fragment / 64] & (1u64 << (fragment % 64)) != 0
 }
 
+static RENDER_REPLAY_PARKED: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+
 ''' + item(render_src, 'struct Active {') + r'''
 
 ''' + '\n'.join(item(render_src, sig) for sig in [
@@ -584,6 +681,7 @@ pub struct Pair {
     free_list: FreeList,
     terminal: Option<(Arc<VmStatus>, Error)>,
     executed_generation: Option<u64>,
+    heavy_run: u8,
     drain_failures: u32,
     drain_retry_at: u64,
     context_update: bool,
@@ -608,7 +706,12 @@ impl Pair {
         !self.quarantined && self.active.iter().any(|active| active.outer_published)
     }
 ''' + obs_methods + '\n' + pair_methods + r'''
+    // The publication detail of a timeout report reads kick rings and command memory the
+    // model does not have; it only prints.
+    fn report_timeout_publication(&self, _front: &Active, _stamp_of: &dyn Fn(u8) -> Option<u32>) {}
+
 }
+''' + front_untouched_fn + r'''
 
 pub struct BorrowedDeps(Vec<Arc<Packet>>);
 impl BorrowedDeps {
@@ -773,8 +876,8 @@ mod tests {
             guilty_released: false,
             collateral_at: None,
             prepared: None,
-            active: Tracker::new(),
-            replay: Tracker::new(),
+            active: Tracker::with_capacity(retirement::DEPTH).unwrap(),
+            replay: Tracker::with_capacity(retirement::DEPTH).unwrap(),
             replay_since: None,
             published_completions: None,
             memory: RenderMemory {
@@ -789,6 +892,7 @@ mod tests {
             free_list: FreeList { id: 1, counters: Cell::new([0, 0]) },
             terminal: None,
             executed_generation: None,
+            heavy_run: 0,
             drain_failures: 0,
             drain_retry_at: 0,
             context_update: false,
@@ -814,6 +918,7 @@ mod tests {
             completion: Completion::new(status.clone(), pair.slot, drained),
             context: ctx.clone(),
             allowance: Cell::new(false),
+            publication: AtomicU8::new(2),
         });
         let win = Window::new(base, 2, CAP).unwrap();
         let prev = Cursors { done: base, read: base, write: base };
@@ -827,6 +932,7 @@ mod tests {
         pair.ordinal = pair.ordinal.max(ordinal + 1);
         pair.active.push(Active {
             published,
+            epoch: 0,
             qos_completed: false,
             flist_completed: false,
             outer_published: true,
@@ -840,6 +946,7 @@ mod tests {
             abandoned_since: None,
             stamp_wait_since: None,
             stamps_owed: false,
+            render_cache_recorded: false,
         }).ok().unwrap();
         packet
     }
@@ -929,7 +1036,7 @@ mod tests {
             "executed-unstamped quarantined pair must not leak blocker_failed=1");
 
         // Cross-VM timeout attribution sees no blocker behind an executed-unstamped pair.
-        let own = Head { vm: 69959, published: 200, finished: false, failed: false, excused: false };
+        let own = Head { vm: 69959, published: 200, finished: false, failed: false, excused: false, kill_pending: false };
         let excuse = Excuse { used: 0, limit: 15 };
         let verdict = attribute(own, 0, excuse, pair.timeout_head().into_iter());
         assert_eq!(verdict.blocker, None);
@@ -1125,6 +1232,10 @@ mod tests {
             "fail_render_packet must exit on retired_held(p1) without a second timeout report: {:?}", warns);
         assert!(warns[0].contains("render timeout slot 5 ordinal 11"),
             "real report_timeout must inspect unretired ordinal 11, got: {:?}", warns);
+        assert!(warns[0].contains("work state pending"),
+            "real report_timeout must log undrained work state, got: {:?}", warns);
+        assert!(warns[0].contains("outer published, flist pending"),
+            "real report_timeout must log outer_published and flist_completed, got: {:?}", warns);
 
         // p1 retired on its pass record; pair is NOT quarantined; p2 is untouched; VM NOT poisoned!
         assert_eq!(p1.completion.result(), Some(Ok([210, 210, 210, 300])));
@@ -1153,6 +1264,14 @@ mod tests {
         assert_eq!(p2.completion.result(), Some(Err(ETIMEDOUT)));
         assert_eq!(p1.completion.signal_count(), 1, "owed p1 keeps its Ok result");
         assert_eq!(*status.recorded.borrow(), vec![ETIMEDOUT]);
+        let warns = take_warns();
+        assert_eq!(warns.len(), 1, "p2 timeout must report once: {:?}", warns);
+        assert!(warns[0].contains("render timeout slot 5 ordinal 12"),
+            "p2 timeout must inspect ordinal 12, got: {:?}", warns);
+        assert!(warns[0].contains("work state drained"),
+            "p2 timeout must log drained work state, got: {:?}", warns);
+        assert!(warns[0].contains("outer published, flist pending"),
+            "p2 timeout must log outer/flist state, got: {:?}", warns);
     }
 
     #[test]
@@ -1195,7 +1314,7 @@ mod tests {
         // p1 has not started yet (pass == [0, 0]).
         assert!(Arc::ptr_eq(&pair.oldest_packet().unwrap(), &p1),
             "oldest_packet must skip leading owed p0");
-        assert_eq!(pair.front_untouched(), Some(true),
+        assert_eq!(pair.front_untouched(), Some(Front::Unstarted(12)),
             "front_untouched must inspect unretired p1, not already-executed owed p0");
         // Once p0 is the only entry, oldest_packet and front_untouched are None.
         let mut all_owed = make_pair(74, false).0;
@@ -1419,7 +1538,7 @@ mod tests {
         // Add an older live blocker of another VM (vm=99, published=150) between tp0 (100) and tp1 (200).
         fw.queues.compute.push(Some(ComputeEntry {
             queue: Some(Box::new(ComputeQueueStub {
-                head: Some(Head { vm: 99, published: 150, finished: false, failed: false, excused: false }),
+                head: Some(Head { vm: 99, published: 150, finished: false, failed: false, excused: false, kill_pending: false }),
             })),
         }));
 
@@ -1452,6 +1571,56 @@ mod tests {
             Some(Decision::Spare),
             "render_timeout_decision still attributes unretired tp1 normally"
         );
+    }
+
+    #[test]
+    fn parking_and_execution_are_recorded_once_under_the_render_lock() {
+        let (mut pair, ctx, status) = make_pair(99, false);
+        let p0 = push_group(&mut pair, &ctx, &status, 10, 100, 0, true);
+        let p1 = push_group(&mut pair, &ctx, &status, 11, 101, 2, true);
+        let p2 = push_group(&mut pair, &ctx, &status, 12, 102, 4, true);
+        let mut batch = DeferredBatch::new();
+        let mut host = FakeHost::new([stamp(11), stamp(11)]);
+
+        // The first group executes and retires with its stamps.
+        finish_gpu(&pair, 10, [100, 200], 2);
+        assert_eq!(pair.retire(None, 1, 0, &mut host, &mut |e| batch.push(e)), Ok(true));
+        batch.finish();
+        assert_eq!(p0.completion.result(), Some(Ok([100, 100, 100, 200])));
+        assert_eq!(p0.completion.recorded(), (0, 1), "an executed render is noted once");
+
+        // The firmware dropped the other two unexecuted: both are parked after the grace.
+        let mut cursors = pair.memory.cursors.get();
+        for c in &mut cursors { c.done = 6; c.read = 6; }
+        pair.memory.cursors.set(cursors);
+        pair.memory.job_list_empty.set(true);
+        host.set_stamps([stamp(13), stamp(13)]);
+        assert_eq!(pair.retire(None, 1, 0, &mut host, &mut |e| batch.push(e)), Ok(false));
+        assert_eq!((p1.completion.recorded(), p2.completion.recorded()), ((0, 0), (0, 0)));
+        advance(ABANDON_GRACE_NS);
+        assert_eq!(pair.retire(None, 1, 0, &mut host, &mut |e| batch.push(e)), Ok(true));
+        assert_eq!((pair.active.len(), pair.replay.len()), (0, 2));
+        for p in [&p1, &p2] {
+            assert_eq!(p.completion.recorded(), (1, 0), "a parked render drops its discarded kick");
+            assert_eq!(p.publication.load(Ordering::Acquire), 1, "it publishes again");
+            assert_eq!(p.completion.result(), None);
+        }
+
+        // A group retired without its stamps executed too; its late stamp notes nothing again.
+        let (mut pair, ctx, status) = make_pair(100, false);
+        let late = push_group(&mut pair, &ctx, &status, 10, 100, 0, true);
+        finish_gpu(&pair, 10, [100, 200], 2);
+        host.set_stamps([stamp(10), stamp(10)]);
+        assert_eq!(pair.note_stamp_wait([stamp(10), stamp(10)], 0, now_ns()), Ok(false));
+        advance(STAMP_FALLBACK_NS);
+        assert_eq!(pair.retire(None, 1, 0, &mut host, &mut |e| batch.push(e)), Ok(true));
+        assert!(pair.retired_held(&late));
+        assert_eq!(late.completion.recorded(), (0, 1));
+        host.set_stamps([stamp(11), stamp(11)]);
+        assert_eq!(pair.retire(None, 1, 0, &mut host, &mut |e| batch.push(e)), Ok(true));
+        batch.finish();
+        assert_eq!(late.completion.recorded(), (0, 1));
+        assert!(!RENDER_LOCK.with(|held| held.get()));
     }
 
     #[test]
@@ -1551,9 +1720,9 @@ MUTATIONS = {
          '        if let Some(front) = self.active.front_mut() {'),
     ],
     'report-timeout-front-only': [
-        ('        let Some(front) = self\n            .active\n            .iter()\n'
+        ('        self.active\n            .iter()\n'
          '            .find(|active| !active.stamps_owed)\n            .or_else(|| self.active.front())',
-         '        let Some(front) = self.active.front()'),
+         '        self.active.front()'),
     ],
     'retire-no-step-past': [
         ('                    Ok(retirement::Poll::Pending) | Ok(retirement::Poll::Retry) => {\n'
@@ -1578,11 +1747,9 @@ MUTATIONS = {
          '        if self.quarantined\n            || self.active.len() == 0\n'
          '            || self.replay.len() != 0'),
     ],
-    'settle-fails-retired': [
-        ('            if pair.replay_contains(packet)\n                || !pair.contains_packet(packet)\n'
-         '                || pair.retired_held(packet)\n            {',
-         '            if pair.replay_contains(packet) || !pair.contains_packet(packet) {'),
-    ],
+    # No 'settle-fails-retired' mutant: fail_render_packet_reported() reports a packet once per
+    # call (its `reported` flag), so dropping the retired_held() exit no longer shows as a
+    # second timeout report, the only effect this model observed.
     'fail-after-obs-includes-owed': [
         ('        if !self\n            .active\n            .iter()\n'
          '            .any(|a| !a.stamps_owed && Arc::ptr_eq(&a.packet, packet))\n        {',
@@ -1596,12 +1763,16 @@ MUTATIONS = {
          '        self.active.front().map(|active| active.packet.clone())'),
     ],
     'untouched-includes-owed': [
-        ('pub(crate) fn front_untouched(&self) -> Option<bool> {\n        let front = self\n'
-         '            .active\n            .iter()\n'
-         '            .find(|active| active.outer_published && !active.stamps_owed)?;',
-         'pub(crate) fn front_untouched(&self) -> Option<bool> {\n        let front = self\n'
-         '            .active\n            .iter()\n'
-         '            .find(|active| active.outer_published)?;'),
+        ('pub(crate) fn front_untouched(&self) -> Option<Front> {\n'
+         '        front_untouched_from(\n'
+         '            self.active\n'
+         '                .iter()\n'
+         '                .filter(|active| active.outer_published && !active.stamps_owed)',
+         'pub(crate) fn front_untouched(&self) -> Option<Front> {\n'
+         '        front_untouched_from(\n'
+         '            self.active\n'
+         '                .iter()\n'
+         '                .filter(|active| active.outer_published)'),
     ],
     'oldest-spared-includes-owed': [
         ('pub(crate) fn oldest_spared(&self) -> Option<bool> {\n        self.active\n'
@@ -1636,9 +1807,9 @@ MUTATIONS = {
     ],
     'interrupted-exact-falls-through': [
         ('            .filter(|active| active.outer_published)\n'
-         '            .find(|active| (active.ticket.ordinal.wrapping_add(1) as u32) & 0xff_ffff == sequence)',
+         '            .find(|active| record_sequence(active.ticket.ordinal) == sequence)',
          '            .filter(|active| active.outer_published && !active.stamps_owed)\n'
-         '            .find(|active| (active.ticket.ordinal.wrapping_add(1) as u32) & 0xff_ffff == sequence)'),
+         '            .find(|active| record_sequence(active.ticket.ordinal) == sequence)'),
     ],
     'interrupted-fallback-includes-owed': [
         ('        match self\n            .active\n            .iter()\n'
@@ -1693,6 +1864,20 @@ MUTATIONS = {
     'render-timeout-decision-includes-owed': [
         ('.find(|pair| pair.contains_packet(packet) && !pair.retired_held(packet))',
          '.find(|pair| pair.contains_packet(packet))'),
+    ],
+    'park-outside-render-lock': [
+        ('host.with_render_lock(|| packet.reset_publication_for_replay());',
+         'packet.reset_publication_for_replay();'),
+    ],
+    'park-keeps-kick': [
+        ('        self.completion.note_render_parked_for_replay();\n', ''),
+    ],
+    'executed-outside-render-lock': [
+        ('host.with_render_lock(|| front.packet.completion.note_render_executed());',
+         'front.packet.completion.note_render_executed();'),
+    ],
+    'executed-not-noted': [
+        ('        host.with_render_lock(|| front.packet.completion.note_render_executed());\n', ''),
     ],
     'visit-contexts-includes-owed': [
         ('pub(crate) fn visit_contexts(&self, visit: &mut dyn FnMut(u32)) {\n'

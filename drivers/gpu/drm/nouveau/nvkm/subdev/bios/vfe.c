@@ -371,22 +371,18 @@ nvbios_clk_prog_gpc_vfe(struct nvkm_bios *bios, u8 *vfe_idx, u16 *fmax_mhz)
 	return 0;
 }
 
-int
-nvbios_vfe_gpc_max_khz(struct nvkm_bios *bios, u32 uv, s32 temp_c,
-		       u32 *gpc2_khz)
+static int
+nvbios_vfe_eval_idx(struct nvkm_bios *bios, u8 vfe_idx, u32 uv, s32 temp_c,
+		    u32 *out_f32)
 {
 	struct bit_entry bit_P;
-	u32 vfe, vbase, ebase, f2_f32;
+	u32 vfe, vbase, ebase;
 	u32 vars[NVBIOS_VFE_MAX_VARS] = {};
 	bool var_valid[NVBIOS_VFE_MAX_VARS] = {};
-	u8 ver, hsz, vsz, vcnt, esz, ecnt, vfe_idx, i;
-	u16 fmax_mhz = 0;
-	s32 mhz2;
-	int ret;
+	u8 ver, hsz, vsz, vcnt, esz, ecnt, i;
 
-	ret = nvbios_clk_prog_gpc_vfe(bios, &vfe_idx, &fmax_mhz);
-	if (ret)
-		return ret;
+	if (vfe_idx == 0xff)
+		return -ENOENT;
 
 	if (bit_entry(bios, 'P', &bit_P) || bit_P.version != 2 ||
 	    bit_P.length < 0x24)
@@ -462,8 +458,25 @@ nvbios_vfe_gpc_max_khz(struct nvkm_bios *bios, u32 uv, s32 temp_c,
 		var_valid[i] = nvbios_f32_is_finite(vars[i]);
 	}
 
-	ret = nvbios_vfe_eval_equ(bios, ebase, esz, ecnt, vfe_idx,
-				  vars, var_valid, vcnt, 0, &f2_f32);
+	return nvbios_vfe_eval_equ(bios, ebase, esz, ecnt, vfe_idx,
+				   vars, var_valid, vcnt, 0, out_f32);
+}
+
+int
+nvbios_vfe_gpc_max_khz(struct nvkm_bios *bios, u32 uv, s32 temp_c,
+		       u32 *gpc2_khz)
+{
+	u32 f2_f32;
+	u8 vfe_idx;
+	u16 fmax_mhz = 0;
+	s32 mhz2;
+	int ret;
+
+	ret = nvbios_clk_prog_gpc_vfe(bios, &vfe_idx, &fmax_mhz);
+	if (ret)
+		return ret;
+
+	ret = nvbios_vfe_eval_idx(bios, vfe_idx, uv, temp_c, &f2_f32);
 	if (ret)
 		return ret;
 
@@ -475,5 +488,113 @@ nvbios_vfe_gpc_max_khz(struct nvkm_bios *bios, u32 uv, s32 temp_c,
 		mhz2 = fmax_mhz;
 
 	*gpc2_khz = (u32)mhz2 * 1000U;
+	return 0;
+}
+
+/*
+ * Lowest temperature of the VFE temperature variable's valid input range:
+ * the coolest point at which the VBIOS V/F curve is defined.
+ */
+int
+nvbios_vfe_temp_min_c(struct nvkm_bios *bios, s32 *temp_c)
+{
+	struct bit_entry bit_P;
+	u32 vfe, vbase;
+	u8 ver, hsz, vsz, vcnt, i;
+
+	if (bit_entry(bios, 'P', &bit_P) || bit_P.version != 2 ||
+	    bit_P.length < 0x24)
+		return -ENOENT;
+
+	vfe = nvbios_rd32(bios, bit_P.offset + 0x20);
+	if (!vfe)
+		return -ENOENT;
+
+	ver  = nvbios_rd08(bios, vfe + 0x00);
+	hsz  = nvbios_rd08(bios, vfe + 0x01);
+	vsz  = nvbios_rd08(bios, vfe + 0x02);
+	vcnt = nvbios_rd08(bios, vfe + 0x03);
+	if (ver != 0x30 || vsz < 0x11)
+		return -EINVAL;
+
+	vbase = vfe + hsz;
+	for (i = 0; i < vcnt; i++) {
+		u32 v = vbase + (u32)i * vsz;
+		u32 rmin = nvbios_rd32(bios, v + 0x01);
+
+		if (nvbios_rd08(bios, v + 0x00) != NVBIOS_VFE_VAR_TEMP)
+			continue;
+		if (!nvbios_f32_is_finite(rmin))
+			return -ERANGE;
+		*temp_c = nvbios_f32_to_s32(rmin);
+		return 0;
+	}
+
+	return -ENOENT;
+}
+
+int
+nvbios_vfe_rel_max_uv(struct nvkm_bios *bios, u8 rel_idx, s32 temp_c,
+		      u32 *rel_uv)
+{
+	u32 uv_f32;
+	s32 uv;
+	int ret;
+
+	ret = nvbios_vfe_eval_idx(bios, rel_idx, 0, temp_c, &uv_f32);
+	if (ret)
+		return ret;
+
+	uv = nvbios_f32_to_s32(uv_f32);
+	if (uv <= 0)
+		return -EINVAL;
+
+	*rel_uv = (u32)uv;
+	return 0;
+}
+
+int
+nvbios_vfe_gpc_min_uv(struct nvkm_bios *bios, u32 gpc2_khz, s32 temp_c,
+		      u32 min_uv, u32 max_uv, u32 *req_uv)
+{
+	u32 f_khz = 0, lo, hi;
+	int ret;
+
+	if (!gpc2_khz || !min_uv || min_uv > max_uv)
+		return -EINVAL;
+
+	ret = nvbios_vfe_gpc_max_khz(bios, max_uv, temp_c, &f_khz);
+	if (ret)
+		return ret;
+	if (f_khz < gpc2_khz)
+		return -ERANGE;
+
+	ret = nvbios_vfe_gpc_max_khz(bios, min_uv, temp_c, &f_khz);
+	if (ret)
+		return ret;
+	if (f_khz >= gpc2_khz) {
+		*req_uv = min_uv;
+		return 0;
+	}
+
+	/*
+	 * Binary search [min_uv, max_uv] to 6.25 mV resolution so the
+	 * returned voltage is guaranteed to satisfy nvbios_vfe_gpc_max_khz().
+	 */
+	lo = min_uv;
+	hi = max_uv;
+	while (hi - lo > 6250U) {
+		u32 mid = lo + (hi - lo) / 2U;
+
+		ret = nvbios_vfe_gpc_max_khz(bios, mid, temp_c, &f_khz);
+		if (ret)
+			return ret;
+		if (f_khz >= gpc2_khz)
+			hi = mid;
+		else
+			lo = mid;
+	}
+
+	*req_uv = hi;
 	return 0;
 }

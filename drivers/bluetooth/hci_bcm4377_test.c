@@ -5,6 +5,9 @@
  * the radio: BAR0 and the shared ring state are plain kernel memory.
  */
 #include <kunit/test.h>
+#include <linux/delay.h>
+#include <linux/kthread.h>
+#include <linux/vmalloc.h>
 
 #define BCM4377_TEST_BAR0_SIZE 0x200
 
@@ -235,12 +238,439 @@ static void bcm4377_fixup_codecs_v2_ignored_test(struct kunit *test)
 	}
 }
 
+struct bcm4377_kunit_cfg {
+	u32 regs[64];
+	bool absent;
+};
+
+static int bcm4377_kunit_cfg_read(struct pci_bus *bus, unsigned int devfn,
+				  int where, int size, u32 *val)
+{
+	struct bcm4377_kunit_cfg *cfg = bus->sysdata;
+	u32 word;
+
+	if (where < 0 || where + size > sizeof(cfg->regs))
+		return PCIBIOS_BAD_REGISTER_NUMBER;
+	if (cfg->absent) {
+		*val = size == 1 ? 0xff : (size == 2 ? 0xffff : 0xffffffff);
+		return PCIBIOS_SUCCESSFUL;
+	}
+	word = cfg->regs[where / 4];
+	if (size == 1)
+		*val = (word >> ((where & 3) * 8)) & 0xff;
+	else if (size == 2)
+		*val = (word >> ((where & 2) * 8)) & 0xffff;
+	else
+		*val = word;
+	return PCIBIOS_SUCCESSFUL;
+}
+
+static int bcm4377_kunit_cfg_write(struct pci_bus *bus, unsigned int devfn,
+				   int where, int size, u32 val)
+{
+	struct bcm4377_kunit_cfg *cfg = bus->sysdata;
+
+	if (where < 0 || where + size > sizeof(cfg->regs) || size != 4)
+		return PCIBIOS_BAD_REGISTER_NUMBER;
+	if (cfg->absent)
+		return PCIBIOS_SUCCESSFUL;
+	cfg->regs[where / 4] = val;
+	return PCIBIOS_SUCCESSFUL;
+}
+
+static struct pci_ops bcm4377_kunit_pci_ops = {
+	.read = bcm4377_kunit_cfg_read,
+	.write = bcm4377_kunit_cfg_write,
+};
+
+static void bcm4377_kunit_vfree(void *ptr)
+{
+	vfree(ptr);
+}
+
+static struct bcm4377_kunit_cfg *bcm4377_test_attach_pci(struct kunit *test,
+							 struct bcm4377_data *bcm4377)
+{
+	struct bcm4377_kunit_cfg *cfg;
+	struct pci_bus *bus;
+	struct pci_dev *pdev = bcm4377->pdev;
+
+	cfg = kunit_kzalloc(test, sizeof(*cfg), GFP_KERNEL);
+	bus = kunit_kzalloc(test, sizeof(*bus), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, cfg);
+	KUNIT_ASSERT_NOT_NULL(test, bus);
+
+	cfg->regs[PCI_VENDOR_ID / 4] =
+		PCI_VENDOR_ID_BROADCOM | ((u32)BCM4388_DEVICE_ID << 16);
+	cfg->regs[PCI_COMMAND / 4] = PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER;
+
+	bus->ops = &bcm4377_kunit_pci_ops;
+	bus->sysdata = cfg;
+	pdev->bus = bus;
+	pdev->devfn = PCI_DEVFN(0, 1);
+	pdev->vendor = PCI_VENDOR_ID_BROADCOM;
+	pdev->device = BCM4388_DEVICE_ID;
+	dev_set_drvdata(&pdev->dev, bcm4377);
+	bcm4377->hw = &bcm4377_hw_variants[BCM4388];
+	return cfg;
+}
+
+static void bcm4377_mmio_ready_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_kunit_cfg *cfg = bcm4377_test_attach_pci(test, ctx->bcm4377);
+
+	KUNIT_EXPECT_TRUE(test, bcm4377_mmio_ready(ctx->pdev));
+
+	cfg->absent = true;
+	KUNIT_EXPECT_FALSE(test, bcm4377_mmio_ready(ctx->pdev));
+	cfg->absent = false;
+
+	cfg->regs[PCI_COMMAND / 4] = 0;
+	KUNIT_EXPECT_FALSE(test, bcm4377_mmio_ready(ctx->pdev));
+
+	cfg->regs[PCI_COMMAND / 4] = 0xffff;
+	KUNIT_EXPECT_FALSE(test, bcm4377_mmio_ready(ctx->pdev));
+}
+
+static void bcm4377_resume_absent_skips_bar0_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+	struct bcm4377_kunit_cfg *cfg = bcm4377_test_attach_pci(test, bcm4377);
+
+	cfg->absent = true;
+	bcm4377->quiesced = true;
+	bcm4377->resume_powered = true;
+	/* NULL BAR0 ensures any unguarded MMIO access faults the test. */
+	bcm4377->bar0 = NULL;
+
+	KUNIT_EXPECT_EQ(test, bcm4377_resume(&ctx->pdev->dev), -ENODEV);
+	KUNIT_EXPECT_FALSE(test, bcm4377->quiesced);
+	KUNIT_EXPECT_FALSE(test, bcm4377->resume_powered);
+}
+
+static void bcm4377_resume_mmio_disabled_skips_bar0_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+	struct bcm4377_kunit_cfg *cfg = bcm4377_test_attach_pci(test, bcm4377);
+
+	cfg->regs[PCI_COMMAND / 4] = 0;
+	bcm4377->quiesced = true;
+	bcm4377->resume_powered = true;
+	bcm4377->bar0 = NULL;
+
+	KUNIT_EXPECT_EQ(test, bcm4377_resume(&ctx->pdev->dev), -ENODEV);
+	KUNIT_EXPECT_FALSE(test, bcm4377->quiesced);
+	KUNIT_EXPECT_FALSE(test, bcm4377->resume_powered);
+}
+
+static void bcm4377_read_rom_ready_guards_bar2_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+	struct bcm4377_kunit_cfg *cfg = bcm4377_test_attach_pci(test, bcm4377);
+	bool ready = true;
+
+	/* NULL BAR2 ensures any unguarded MMIO read faults the test. */
+	bcm4377->bar2 = NULL;
+
+	cfg->absent = true;
+	KUNIT_EXPECT_EQ(test, bcm4377_read_rom_ready(bcm4377, "absent", &ready), -EIO);
+	cfg->absent = false;
+
+	cfg->regs[PCI_COMMAND / 4] = 0;
+	KUNIT_EXPECT_EQ(test, bcm4377_read_rom_ready(bcm4377, "no-mmio", &ready), -EIO);
+}
+
+static void bcm4377_read_rom_ready_cold_rom_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+	struct bcm4377_kunit_cfg *cfg = bcm4377_test_attach_pci(test, bcm4377);
+	size_t bar2_sz = bcm4377->hw->bar2_offset + BCM4377_BAR2_RTI_STATUS + sizeof(u32);
+	bool ready = false;
+	void *bar2;
+
+	bar2 = vzalloc(bar2_sz);
+	KUNIT_ASSERT_NOT_NULL(test, bar2);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, bcm4377_kunit_vfree, bar2), 0);
+	bcm4377->bar2 = (void __iomem *)bar2;
+
+	KUNIT_EXPECT_EQ(test, bcm4377_read_rom_ready(bcm4377, "cold", &ready), 0);
+	KUNIT_EXPECT_TRUE(test, ready);
+	KUNIT_EXPECT_EQ(test, cfg->regs[BCM4377_PCIECFG_BAR0_WINDOW1 / 4],
+			bcm4377->hw->bar0_window1);
+}
+
+static void bcm4377_clamp_acl_mtu_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct hci_dev *hdev;
+
+	hdev = kunit_kzalloc(test, sizeof(*hdev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, hdev);
+	hci_set_drvdata(hdev, ctx->bcm4377);
+
+	hdev->acl_mtu = 2586;
+	hdev->le_mtu = 251;
+	bcm4377_clamp_acl_mtu(hdev);
+	KUNIT_EXPECT_EQ(test, hdev->acl_mtu, 2586);
+	KUNIT_EXPECT_EQ(test, hdev->le_mtu, 251);
+
+	hdev->acl_mtu = BCM4377_MAX_ACL_SIZE;
+	hdev->le_mtu = BCM4377_MAX_ACL_SIZE;
+	bcm4377_clamp_acl_mtu(hdev);
+	KUNIT_EXPECT_EQ(test, hdev->acl_mtu, BCM4377_MAX_ACL_SIZE);
+	KUNIT_EXPECT_EQ(test, hdev->le_mtu, BCM4377_MAX_ACL_SIZE);
+
+	hdev->acl_mtu = BCM4377_MAX_ACL_SIZE + 1;
+	hdev->le_mtu = 8192;
+	bcm4377_clamp_acl_mtu(hdev);
+	KUNIT_EXPECT_EQ(test, hdev->acl_mtu, BCM4377_MAX_ACL_SIZE);
+	KUNIT_EXPECT_EQ(test, hdev->le_mtu, BCM4377_MAX_ACL_SIZE);
+}
+
+/*
+ * An event arriving for a disabled transfer ring must be ignored without
+ * advancing the host head, shared ring_state, or ringing the doorbell.
+ */
+static void bcm4377_handle_event_disabled_ring_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+	struct bcm4377_transfer_ring *ring = &bcm4377->hci_d2h_ring;
+	u8 payload[8] = { 0 };
+
+	ring->ring_id = BCM4377_XFER_RING_HCI_D2H;
+	ring->doorbell = BCM4377_DOORBELL_HCI_D2H;
+	ring->n_entries = 8;
+	ring->virtual = true;
+	ring->enabled = false;
+	spin_lock_init(&ring->lock);
+
+	bcm4377_handle_event(bcm4377, ring, 0,
+			     BCM4377_XFER_RING_FLAG_PAYLOAD_IN_FOOTER,
+			     HCI_EVENT_PKT, payload, sizeof(payload),
+			     sizeof(payload));
+
+	KUNIT_EXPECT_EQ(test, ring->head, 0);
+	KUNIT_EXPECT_EQ(test,
+			le16_to_cpu(bcm4377->ring_state->xfer_ring_head[ring->ring_id]),
+			0);
+	KUNIT_EXPECT_EQ(test, ioread32(bcm4377->bar0 + BCM4377_BAR0_DOORBELL), 0U);
+}
+
+/*
+ * If enqueueing the CREATE_XFER_RING control message fails, the transfer ring
+ * must stay disabled with head 0 and no doorbell write.
+ */
+static void bcm4377_create_transfer_ring_enqueue_error_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+	struct bcm4377_transfer_ring *ctrl = &bcm4377->control_h2d_ring;
+	struct bcm4377_transfer_ring *ring = &bcm4377->hci_d2h_ring;
+	int ret;
+
+	/* Make control_h2d_ring full so bcm4377_enqueue() fails immediately. */
+	ctrl->ring_id = BCM4377_XFER_RING_CONTROL;
+	ctrl->payload_size = BCM4377_CONTROL_MSG_SIZE;
+	ctrl->allow_wait = true;
+	ctrl->n_entries = 4;
+	ctrl->head = 3;
+	spin_lock_init(&ctrl->lock);
+	bcm4377->ring_state->xfer_ring_tail[ctrl->ring_id] = cpu_to_le16(0);
+
+	ring->ring_id = BCM4377_XFER_RING_HCI_D2H;
+	ring->doorbell = BCM4377_DOORBELL_HCI_D2H;
+	ring->virtual = true;
+	ring->n_entries = 16;
+	spin_lock_init(&ring->lock);
+
+	ret = bcm4377_create_transfer_ring(bcm4377, ring);
+
+	KUNIT_EXPECT_LT(test, ret, 0);
+	KUNIT_EXPECT_FALSE(test, ring->enabled);
+	KUNIT_EXPECT_EQ(test, ring->head, 0);
+	KUNIT_EXPECT_EQ(test,
+			le16_to_cpu(bcm4377->ring_state->xfer_ring_head[ring->ring_id]),
+			0);
+	KUNIT_EXPECT_EQ(test, ioread32(bcm4377->bar0 + BCM4377_BAR0_DOORBELL), 0U);
+}
+
+struct bcm4377_kunit_ctrl_responder {
+	struct bcm4377_data *bcm4377;
+	u16 fail_create_xfer_ring_id;
+	u16 destroyed_xfer_rings[8];
+	size_t n_destroyed_xfer_rings;
+};
+
+static void bcm4377_kunit_stop_kthread(void *data)
+{
+	kthread_stop(data);
+}
+
+static int bcm4377_kunit_ctrl_responder_fn(void *data)
+{
+	struct bcm4377_kunit_ctrl_responder *resp = data;
+	struct bcm4377_data *bcm4377 = resp->bcm4377;
+	struct bcm4377_transfer_ring *ctrl = &bcm4377->control_h2d_ring;
+	const size_t slot = sizeof(struct bcm4377_xfer_ring_entry) + ctrl->payload_size;
+	u16 tail = 0;
+
+	while (!kthread_should_stop()) {
+		struct bcm4377_xfer_ring_entry *entry;
+		const u8 *payload;
+		u16 raw_msgid;
+		u8 msg_type;
+		bool ack = true;
+		unsigned long flags;
+
+		spin_lock_irqsave(&ctrl->lock, flags);
+		if (tail == ctrl->head) {
+			spin_unlock_irqrestore(&ctrl->lock, flags);
+			usleep_range(500, 1000);
+			continue;
+		}
+
+		entry = ctrl->ring + tail * slot;
+		payload = ctrl->ring + tail * slot + sizeof(*entry);
+		raw_msgid = le16_to_cpu(entry->id);
+		msg_type = payload[0];
+
+		if (msg_type == BCM4377_CONTROL_MSG_CREATE_XFER_RING) {
+			const struct bcm4377_create_transfer_ring_msg *msg =
+				(const void *)payload;
+
+			if (le16_to_cpu(msg->ring_id) == resp->fail_create_xfer_ring_id)
+				ack = false;
+		} else if (msg_type == BCM4377_CONTROL_MSG_DESTROY_XFER_RING) {
+			const struct bcm4377_destroy_transfer_ring_msg *msg =
+				(const void *)payload;
+
+			if (resp->n_destroyed_xfer_rings <
+			    ARRAY_SIZE(resp->destroyed_xfer_rings))
+				resp->destroyed_xfer_rings[resp->n_destroyed_xfer_rings++] =
+					le16_to_cpu(msg->ring_id);
+		}
+
+		tail = (tail + 1) % ctrl->n_entries;
+		bcm4377->ring_state->xfer_ring_tail[ctrl->ring_id] = cpu_to_le16(tail);
+		spin_unlock_irqrestore(&ctrl->lock, flags);
+
+		if (ack)
+			bcm4377_handle_ack(bcm4377, ctrl, raw_msgid);
+	}
+
+	return 0;
+}
+
+static void bcm4377_test_init_cring(struct kunit *test,
+				    struct bcm4377_completion_ring *ring,
+				    enum bcm4377_completion_ring_id id)
+{
+	ring->ring_id = id;
+	ring->n_entries = 4;
+	ring->ring = kunit_kzalloc(test,
+				   ring->n_entries *
+					   sizeof(struct bcm4377_completion_ring_entry),
+				   GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ring->ring);
+}
+
+/*
+ * When creating hci_d2h_ring fails in bcm4377_hci_open_rings(), unwind must
+ * destroy hci_h2d_ring (not the uncreated hci_d2h_ring) and disable it.
+ */
+static void bcm4377_hci_open_rings_d2h_fail_unwind_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+	struct bcm4377_transfer_ring *ctrl = &bcm4377->control_h2d_ring;
+	struct bcm4377_kunit_ctrl_responder *resp;
+	struct task_struct *task;
+	size_t ctrl_slot;
+	int ret;
+
+	resp = kunit_kzalloc(test, sizeof(*resp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, resp);
+
+	ctrl->ring_id = BCM4377_XFER_RING_CONTROL;
+	ctrl->doorbell = BCM4377_DOORBELL_CONTROL;
+	ctrl->payload_size = BCM4377_CONTROL_MSG_SIZE;
+	ctrl->allow_wait = true;
+	ctrl->n_entries = 32;
+	spin_lock_init(&ctrl->lock);
+	ctrl_slot = sizeof(struct bcm4377_xfer_ring_entry) + ctrl->payload_size;
+	ctrl->ring = kunit_kzalloc(test, ctrl->n_entries * ctrl_slot, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctrl->ring);
+	ctrl->events = kunit_kcalloc(test, ctrl->n_entries, sizeof(*ctrl->events),
+				     GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctrl->events);
+
+	bcm4377_test_init_cring(test, &bcm4377->hci_acl_ack_ring,
+				BCM4377_ACK_RING_HCI_ACL);
+	bcm4377_test_init_cring(test, &bcm4377->hci_acl_event_ring,
+				BCM4377_EVENT_RING_HCI_ACL);
+	bcm4377_test_init_cring(test, &bcm4377->sco_ack_ring,
+				BCM4377_ACK_RING_SCO);
+	bcm4377_test_init_cring(test, &bcm4377->sco_event_ring,
+				BCM4377_EVENT_RING_SCO);
+
+	bcm4377->hci_h2d_ring.ring_id = BCM4377_XFER_RING_HCI_H2D;
+	bcm4377->hci_h2d_ring.doorbell = BCM4377_DOORBELL_HCI_H2D;
+	bcm4377->hci_h2d_ring.n_entries = 16;
+	spin_lock_init(&bcm4377->hci_h2d_ring.lock);
+
+	bcm4377->hci_d2h_ring.ring_id = BCM4377_XFER_RING_HCI_D2H;
+	bcm4377->hci_d2h_ring.doorbell = BCM4377_DOORBELL_HCI_D2H;
+	bcm4377->hci_d2h_ring.virtual = true;
+	bcm4377->hci_d2h_ring.n_entries = 16;
+	spin_lock_init(&bcm4377->hci_d2h_ring.lock);
+
+	resp->bcm4377 = bcm4377;
+	resp->fail_create_xfer_ring_id = BCM4377_XFER_RING_HCI_D2H;
+
+	task = kthread_run(bcm4377_kunit_ctrl_responder_fn, resp,
+			   "bcm4377-kunit-ctrl");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, bcm4377_kunit_stop_kthread,
+						  task),
+			0);
+
+	ret = bcm4377_hci_open_rings(bcm4377);
+	kunit_release_action(test, bcm4377_kunit_stop_kthread, task);
+
+	KUNIT_EXPECT_EQ(test, ret, -ETIMEDOUT);
+	KUNIT_ASSERT_EQ(test, resp->n_destroyed_xfer_rings, 1U);
+	KUNIT_EXPECT_EQ(test, resp->destroyed_xfer_rings[0],
+			BCM4377_XFER_RING_HCI_H2D);
+	KUNIT_EXPECT_FALSE(test, bcm4377->hci_h2d_ring.enabled);
+	KUNIT_EXPECT_FALSE(test, bcm4377->hci_d2h_ring.enabled);
+	KUNIT_EXPECT_FALSE(test, bcm4377->sco_event_ring.enabled);
+	KUNIT_EXPECT_FALSE(test, bcm4377->sco_ack_ring.enabled);
+	KUNIT_EXPECT_FALSE(test, bcm4377->hci_acl_event_ring.enabled);
+	KUNIT_EXPECT_FALSE(test, bcm4377->hci_acl_ack_ring.enabled);
+}
+
 static struct kunit_case bcm4377_test_cases[] = {
 	KUNIT_CASE(bcm4377_enqueue_uses_host_head_test),
 	KUNIT_CASE(bcm4377_footer_event_len_test),
 	KUNIT_CASE(bcm4377_fixup_codecs_v2_bcm4388_test),
 	KUNIT_CASE(bcm4377_fixup_codecs_v2_multi_vendor_test),
 	KUNIT_CASE(bcm4377_fixup_codecs_v2_ignored_test),
+	KUNIT_CASE(bcm4377_mmio_ready_test),
+	KUNIT_CASE(bcm4377_resume_absent_skips_bar0_test),
+	KUNIT_CASE(bcm4377_resume_mmio_disabled_skips_bar0_test),
+	KUNIT_CASE(bcm4377_read_rom_ready_guards_bar2_test),
+	KUNIT_CASE(bcm4377_read_rom_ready_cold_rom_test),
+	KUNIT_CASE(bcm4377_clamp_acl_mtu_test),
+	KUNIT_CASE(bcm4377_handle_event_disabled_ring_test),
+	KUNIT_CASE(bcm4377_create_transfer_ring_enqueue_error_test),
+	KUNIT_CASE(bcm4377_hci_open_rings_d2h_fail_unwind_test),
 	{}
 };
 
