@@ -320,7 +320,7 @@
 	thermal-zones {
 		cpu-e0-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			thermal-sensors = <&smc_hwmon 4>;	/* Te04 */
@@ -373,7 +373,7 @@
 
 		cpu-e1-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			thermal-sensors = <&smc_hwmon 5>;	/* Te08 */
@@ -426,7 +426,7 @@
 
 		cpu-e2-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			thermal-sensors = <&smc_hwmon 6>;	/* Te0C */
@@ -479,7 +479,7 @@
 
 		cpu-e3-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			thermal-sensors = <&smc_hwmon 7>;	/* Te0R */
@@ -532,7 +532,7 @@
 
 		cpu-p0-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			thermal-sensors = <&smc_hwmon 8>;	/* Tp00 */
@@ -585,7 +585,7 @@
 
 		cpu-p1-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			thermal-sensors = <&smc_hwmon 9>;	/* Tp04 */
@@ -638,7 +638,7 @@
 
 		cpu-p2-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			thermal-sensors = <&smc_hwmon 10>;	/* Tp0C */
@@ -691,7 +691,7 @@
 
 		cpu-p3-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			thermal-sensors = <&smc_hwmon 11>;	/* Tp0G */
@@ -744,7 +744,7 @@
 
 		cpu-p4-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			thermal-sensors = <&smc_hwmon 12>;	/* Tp0O */
@@ -797,7 +797,7 @@
 
 		cpu-p5-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			thermal-sensors = <&smc_hwmon 13>;	/* Tp0R */
@@ -850,7 +850,7 @@
 
 		cpu-p6-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			thermal-sensors = <&smc_hwmon 14>;	/* Tp0X */
@@ -903,7 +903,7 @@
 
 		cpu-p7-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			thermal-sensors = <&smc_hwmon 15>;	/* Tp0a */
@@ -956,7 +956,7 @@
 
 		cpu-p8-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			thermal-sensors = <&smc_hwmon 16>;	/* Tp0p */
@@ -1009,7 +1009,7 @@
 
 		cpu-p9-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			thermal-sensors = <&smc_hwmon 17>;	/* Tp0u */
@@ -1062,7 +1062,7 @@
 
 		cpu-p10-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			thermal-sensors = <&smc_hwmon 18>;	/* Tp0y */
@@ -1115,7 +1115,7 @@
 
 		cpu-p11-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			thermal-sensors = <&smc_hwmon 19>;	/* Tp12 */
@@ -1168,7 +1168,7 @@
 
 		cpu-p12-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			thermal-sensors = <&smc_hwmon 20>;	/* Tp16 */
@@ -1221,7 +1221,7 @@
 
 		cpu-p13-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			thermal-sensors = <&smc_hwmon 21>;	/* Tp1E */
