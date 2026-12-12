@@ -92,6 +92,12 @@ mod file {
         super::uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_SPARSE_TILES as u64;
 }
 
+mod g17 {
+    pub mod sync_output {
+        pub const FEATURE_CUMULATIVE_SIGNALS: u64 = 1 << 29;
+    }
+}
+
 mod g18 {
     pub mod fw {
         pub mod initdata {

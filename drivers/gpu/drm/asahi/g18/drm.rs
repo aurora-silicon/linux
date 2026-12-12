@@ -332,6 +332,7 @@ impl gpu::Gpu for G18DrmGpu {
         // first command, so PER_COMMAND_INPUT_SYNCS holds a fortiori.
         params.features |=
             u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS);
+        params.features |= crate::g17::sync_output::FEATURE_CUMULATIVE_SIGNALS;
         // Every hardware command runs sequentially to retirement on the
         // serialized job queue before any command of a later submission starts,
         // and admit() validates prior_vdm/prior_cdm against this queue's
@@ -436,13 +437,56 @@ struct OutputPublication {
     fence: Option<UserFence<G18SubmissionFence>>,
     syncs: KVVec<file::SyncItem>,
     input_count: usize,
+    cumulative: Option<crate::g17::sync_output::SignalBundle>,
     result: Result,
 }
 
 impl OutputPublication {
+    fn new(
+        fence: UserFence<G18SubmissionFence>,
+        mut syncs: KVVec<file::SyncItem>,
+        input_count: usize,
+    ) -> Self {
+        let cumulative = syncs[input_count..]
+            .iter_mut()
+            .find_map(|sync| sync.cumulative.take());
+        Self {
+            fence: Some(fence),
+            syncs,
+            input_count,
+            cumulative,
+            result: Err(ECANCELED),
+        }
+    }
+
+    fn prepare_cumulative(&mut self, compute_only: bool) -> Result {
+        let (Some(fence), Some(bundle)) = (&self.fence, &mut self.cumulative) else {
+            return Ok(());
+        };
+        bundle.prepare(&Fence::from_fence(fence), compute_only)
+    }
+
     fn install(&mut self) {
         let Some(fence) = &self.fence else { return };
+        if let Some(bundle) = &mut self.cumulative {
+            bundle.commit();
+            return;
+        }
         let fence = Fence::from_fence(fence);
+        for mut sync in self.syncs.drain(self.input_count..) {
+            if let Some(chain) = sync.chain_fence.take() {
+                sync.syncobj.add_point(chain, &fence, sync.timeline_value);
+            } else { sync.syncobj.replace_fence(Some(&fence)); }
+        }
+    }
+
+    fn install_failure(&mut self) {
+        let Some(fence) = &self.fence else { return };
+        let fence = Fence::from_fence(fence);
+        if let Some(bundle) = &mut self.cumulative {
+            bundle.fail(&fence);
+            return;
+        }
         for mut sync in self.syncs.drain(self.input_count..) {
             if let Some(chain) = sync.chain_fence.take() {
                 sync.syncobj.add_point(chain, &fence, sync.timeline_value);
@@ -494,7 +538,7 @@ impl Drop for OutputPublication {
         // this adapter's fences in a syncobj does not wait for it.
         fence.signal();
         if !untouched_refusal(false, &self.result) {
-            self.install();
+            self.install_failure();
         }
     }
 }
@@ -940,9 +984,7 @@ impl queue::Queue for G18Queue {
         // another driver's fence holds no slot meanwhile.
         let room = self.jobs.wait_room()?;
         let synchronous = !self.asynchronous || syncs.len() == in_sync_count;
-        let mut publication = OutputPublication {
-            fence: Some(fence), syncs, input_count: in_sync_count, result: Err(ECANCELED),
-        };
+        let mut publication = OutputPublication::new(fence, syncs, in_sync_count);
         let accepted = (|| {
             let slot = KBox::<G18Job>::new_uninit(GFP_KERNEL)?;
             let result = if synchronous {
@@ -952,6 +994,9 @@ impl queue::Queue for G18Queue {
             };
             let inputs = publication.input_fences()?;
             let (vm_job, commands, batch) = self.prepare(cmdbuf_raw, objects)?;
+            let compute_only = !commands.is_empty()
+                && commands.iter().all(|c| matches!(c, Admitted::Compute(..)));
+            publication.prepare_cumulative(compute_only)?;
             let mapping = crate::cleanup::Deferred::new(JobMappingGuard {
                 _vm_job: vm_job,
                 vm: self.vm.clone(),
