@@ -4,6 +4,27 @@
 extern crate self as kernel;
 use std::cell::{Cell, RefCell};
 use std::ffi::CStr;
+
+macro_rules! fmt {
+    ($($arg:tt)*) => { format_args!($($arg)*) };
+}
+
+pub mod str {
+    pub struct CString(std::ffi::CString);
+
+    impl CString {
+        pub fn try_from_fmt(args: std::fmt::Arguments<'_>) -> crate::Result<Self> {
+            std::ffi::CString::new(args.to_string()).map(Self).map_err(|_| crate::EINVAL)
+        }
+    }
+
+    impl std::ops::Deref for CString {
+        type Target = std::ffi::CStr;
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+}
 use std::ops::{Deref, DerefMut};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

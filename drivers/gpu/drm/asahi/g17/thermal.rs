@@ -850,27 +850,51 @@ impl Governor {
         requested() || self.pending()
     }
 
-    /// Learn the calibrated maximum from the budget word before the first change.
+    /// Learn the calibrated maximum from the budget word before the first change. Afterwards a
+    /// word that no longer holds the last published budget (the firmware's initialization data
+    /// written again, after a sleep or a recovery) is owed a write.
     pub(crate) fn set_maximum(&mut self, current_mw: u32) {
         if self.maximum_mw == 0 && i64::from(current_mw) >= FLOOR_MW {
             self.maximum_mw = current_mw;
             self.budget_mw = current_mw;
+        } else if self.maximum_mw != 0 && current_mw != self.budget_mw {
+            self.unpublished = true;
         }
     }
 
     /// The calibrated maximum to publish while the controller may not govern (stopping, or the
     /// target gone), if the budget word may differ from it.
     pub(crate) fn restore(&mut self) -> Option<u32> {
+        self.restore_capped(0)
+    }
+
+    /// As [`Self::restore`], but at most `cap_mw` (the low-power profile's GPU cap, 0 for none)
+    /// while the controller does not govern.
+    pub(crate) fn restore_capped(&mut self, cap_mw: u32) -> Option<u32> {
         self.active = false;
         self.integral_mw = 0;
         self.converged_mw = 0;
         self.target_offset_mc = 0;
-        if self.maximum_mw == 0 || (self.budget_mw == self.maximum_mw && !self.unpublished) {
+        if self.maximum_mw == 0 {
             return None;
         }
-        self.budget_mw = self.maximum_mw;
+        let budget = self.capped(i64::from(self.maximum_mw), cap_mw) as u32;
+        if self.budget_mw == budget && !self.unpublished {
+            return None;
+        }
+        self.budget_mw = budget;
         self.unpublished = false;
         Some(self.budget_mw)
+    }
+
+    /// A budget the governor would publish, at most `cap_mw` (0 for no cap), as it is published:
+    /// the calibrated maximum, or below it a multiple of [`STEP_MW`]. The cap is the platform's
+    /// power limit for the whole GPU, so it is not raised to [`FLOOR_MW`], the thermal
+    /// controller's own lowest budget; it is at least one step.
+    fn capped(&self, desired: i64, cap_mw: u32) -> i64 {
+        let maximum = i64::from(self.maximum_mw);
+        let desired = if cap_mw != 0 { desired.min(i64::from(cap_mw).max(STEP_MW)) } else { desired };
+        if desired >= maximum { maximum } else { desired - desired % STEP_MW }
     }
 
     /// The budget last returned for publishing did not reach the firmware: the next step or
@@ -963,11 +987,12 @@ impl Governor {
         self.maximum_mw != 0 && self.active && self.recent_activity(now_ns)
     }
 
-    /// One control step with the hotspot temperature, the GPU's current draw (mW) and whether the
-    /// firmware's emergency clamp is active. Returns the budget to publish (if it changed) and
+    /// One control step with the hotspot temperature, the GPU's current draw (mW), whether the
+    /// firmware's emergency clamp is active and the low-power profile's GPU cap (mW, 0 for none;
+    /// it applies while the GPU is busy). Returns the budget to publish (if it changed) and
     /// whether to run again.
-    pub(crate) fn tick(&mut self, temp_mc: Option<i32>, power_mw: u32, clamped: bool, now_ns: u64)
-        -> (Option<u32>, bool)
+    pub(crate) fn tick(&mut self, temp_mc: Option<i32>, power_mw: u32, clamped: bool, cap_mw: u32,
+        now_ns: u64) -> (Option<u32>, bool)
     {
         let maximum = i64::from(self.maximum_mw);
         let idle = now_ns.saturating_sub(self.last_activity_ns) >= IDLE_RESTORE_NS;
@@ -1040,7 +1065,7 @@ impl Governor {
                 }
             }
         };
-        let desired = if desired >= maximum { maximum } else { desired - desired % STEP_MW };
+        let desired = self.capped(desired, if idle { 0 } else { cap_mw });
         let publish = (desired != i64::from(self.budget_mw) || self.unpublished).then(|| {
             self.budget_mw = desired as u32;
             self.unpublished = false;
@@ -1048,5 +1073,80 @@ impl Governor {
         });
         let again = (!idle && requested()) || self.pending();
         (publish, again)
+    }
+}
+
+/// Reason word written alongside a CLPC low-power target in the M5 status config.
+pub(crate) const POWER_TARGET_REASON_LOW_POWER: u32 = 0x3120_0003;
+/// Reason word written when restoring the M5 status config's initial maximum target.
+pub(crate) const POWER_TARGET_REASON_RESTORE: u32 = 0x3000_001d;
+
+/// Fast host power-target controller backed by the M5 status-config words
+/// (`+0x128` enable, `+0x12c` target mW, `+0x144` reason). Keeps low-power
+/// capping decoupled from the slow Region C thermal budget governor.
+pub(crate) struct PowerTarget {
+    /// The firmware's own target, read when the first cap went in; restored when the cap goes.
+    maximum_mw: u32,
+    published: Option<(u32, u32)>,
+    pending: bool,
+    /// A cap is in force or its restore is still owed. Until then the status-config words are
+    /// neither latched nor written, so a GPU without a low-power cap keeps the firmware's own
+    /// (possibly changing) target untouched.
+    engaged: bool,
+}
+
+impl PowerTarget {
+    pub(crate) const fn new() -> Self {
+        Self { maximum_mw: 0, published: None, pending: false, engaged: false }
+    }
+
+    /// Returns `(target_mw, reason)` to publish for the requested CLPC cap (`0`: uncapped),
+    /// given the live status-config target `current_mw`. Nothing is written until a non-zero
+    /// cap below the firmware's target is requested; the write that restores that target ends
+    /// the engagement, so the uncapped state leaves the words alone again.
+    pub(crate) fn apply(&mut self, cap_mw: u32, current_mw: u32) -> Option<(u32, u32)> {
+        if !self.engaged {
+            if cap_mw == 0 || current_mw == 0 || cap_mw >= current_mw {
+                return None;
+            }
+            self.engaged = true;
+            self.maximum_mw = current_mw;
+            self.published = Some((current_mw, POWER_TARGET_REASON_RESTORE));
+        } else if let Some((published_mw, _)) = self.published {
+            // The live word no longer holds what was last published (for example after the
+            // firmware's initialization data was set up again on wake or recovery).
+            if current_mw != published_mw {
+                self.published = None;
+            }
+        }
+        let desired = if cap_mw > 0 && cap_mw < self.maximum_mw {
+            (cap_mw, POWER_TARGET_REASON_LOW_POWER)
+        } else {
+            (self.maximum_mw, POWER_TARGET_REASON_RESTORE)
+        };
+        if desired.1 == POWER_TARGET_REASON_RESTORE {
+            // publish_failed() engages again if this write fails.
+            self.engaged = false;
+        }
+        if self.published == Some(desired) && !self.pending {
+            return None;
+        }
+        self.published = Some(desired);
+        self.pending = false;
+        Some(desired)
+    }
+
+    /// Restore the firmware's target if a cap is in force or its restore is owed.
+    pub(crate) fn restore(&mut self, current_mw: u32) -> Option<(u32, u32)> {
+        self.apply(0, current_mw)
+    }
+
+    pub(crate) fn publish_failed(&mut self) {
+        self.pending = true;
+        self.engaged = true;
+    }
+
+    pub(crate) fn pending(&self) -> bool {
+        self.pending
     }
 }

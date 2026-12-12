@@ -175,7 +175,7 @@ def atomic_suite(apple, output):
     code = common + error_functions() + shim_module(apple) + crc_module(apple)
     reader = (apple / 'catacomb.rs').read_text()
     atomic = fixture('atomic.rs').replace('catacomb::read_checked(PRIVATE_TYPE_CATACOMB_USER)',
-        'catacomb::read(PRIVATE_TYPE_CATACOMB_USER)' if 'fn read(kind: u8) -> Result<' in reader
+        'catacomb::read(PRIVATE_TYPE_CATACOMB_USER)' if 'fn read(slot: impl Into<Slot>) -> Result<' in reader
         else 'Ok(catacomb::read(PRIVATE_TYPE_CATACOMB_USER))')
     code += source_module('catacomb', apple / 'catacomb.rs') + atomic
     sbio = (apple / 'sbio.rs').read_text()
@@ -194,7 +194,7 @@ SUITES = {'atomic': atomic_suite}
 
 TEST_COUNTS = {'atomic': 38}
 
-MUTATIONS = {'atomic': ('catacomb.rs', 'shim::replace_file(path, &head, blob)', 'let file = shim::StoreFile::open_trunc(path)?;\nfile.write_all(0, &head)?;\nfile.write_all(HEADER as u64, blob)?;\nfile.sync()', 'partial_payload_error_preserves')}
+MUTATIONS = {'atomic': ('catacomb.rs', 'shim::replace_file(&path, &head, blob)', 'let file = shim::StoreFile::open_trunc(&path)?;\nfile.write_all(0, &head)?;\nfile.write_all(HEADER as u64, blob)?;\nfile.sync()', 'partial_payload_error_preserves')}
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

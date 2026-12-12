@@ -252,6 +252,10 @@ impl SepData {
     fn with_host_store<R>(&self, f: impl FnOnce(&()) -> R) -> Option<R> {
         Some(f(&()))
     }
+    // This fixture runs synchronously, with no verification worker.
+    fn wait_for_worker_exit(&self, _: &mut std::cell::RefMut<'_, ()>, _: bool) -> Result<()> {
+        Ok(())
+    }
     fn wait_until_awake(&self) -> Result<()> {
         Ok(())
     }
