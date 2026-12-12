@@ -3383,6 +3383,12 @@ mod compute_horizon_scope {
             },
             recovery: RecState { last_retired },
         };
+        // A missing or conflicting ASID hint cannot assign guilt from unfinished
+        // stamps alone. Explicit snapshot attribution must still work afterwards.
+        let mut guilty=0;
+        fw.recovery_prepare_suspects(st(0,0,0,0),16,None,|_|guilty+=1).unwrap();
+        assert_eq!(guilty,0);
+        assert!(fw.engine.flights.iter().all(|f|f.recovery_suspect && !f.doomed));
         assert!(fw.recovery_prepare(1, 16, 0x100, st(0, 0, 0, 0)).is_ok());
         assert_eq!(fw.recovery_prepare_suspects(st(0, 0, 0, 0), 16, Some(2), |_| {}), Ok(()));
         assert!(!fw.engine.flights[0].doomed);
