@@ -325,10 +325,8 @@ impl AuroraFile {
                         uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_TASK_MESH_STORAGE,
                     );
         }
-        /* Where a queue runs its renders on two pairs, ordered by their attachments (stock
-         * takes them on every M5, `DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS`), and on Classic, whose
-         * firmware takes a render's fragment attachments (stock g16/engine.rs:4267-4273). */
-        if reg.spec.render_pairs() > 1 || reg.spec.is_classic() {
+        /* Split passes can depend on attachments even on a single M5 render pair. */
+        if crate::ring::RenderLimits::of(reg.spec).attachments {
             args.feat_compat |=
                 u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_RENDER_ATTACHMENTS);
         }

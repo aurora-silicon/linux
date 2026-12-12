@@ -7599,7 +7599,7 @@ mod tests {
 
     /// The M5 Pro keeps one render pair per queue at depth 64, and the M5 Max takes two at 32
     /// each, as stock gives them (`pairs_for_clusters`, `render_depth_for`, g17/pairs.rs:43-67).
-    /// Only the M5 Max is offered the attachments that order its two pairs.
+    /// Both must see the attachment ranges of split passes.
     #[test]
     fn test_render_pairs_per_board() {
         let pro = ok!(chip::select_t6050(0x0b03_1100, 0x0011_020a));
@@ -7611,7 +7611,7 @@ mod tests {
         assert_eq!(queue::render_depth(true, 1), queue::sksm_render_slots(true));
         assert_eq!(queue::render_depth(true, max.render_pairs()), 32);
         assert_eq!(queue::render_depth(false, 1), 32);
-        assert!(!ring::RenderLimits::of(pro).attachments);
+        assert!(ring::RenderLimits::of(pro).attachments);
         assert!(ring::RenderLimits::of(max).attachments);
     }
 

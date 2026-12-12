@@ -613,7 +613,7 @@ impl Footprint {
     }
 }
 
-/// A render in flight on a pair of a queue of two, which later renders are ordered against by
+/// An M5 render in flight, which later renders are ordered against by
 /// their footprints (stock `InFlight`, g17/queue/admission.rs:42-60): its stamp on its pair's
 /// slot, its place among the queue's renders, its fragment kick and its footprint.
 #[derive(Clone, Copy)]
@@ -622,6 +622,25 @@ struct LiveRender {
     seq: u64,
     fs_kick: (u32, u64),
     footprint: Footprint,
+}
+
+/// An API pass split into streams can have no barrier between them. Look back only
+/// through unretired stamps, newest first. One class 2 wait covers all older fragments
+/// on this pair. Stamps are consecutive and the current render has reserved `stamp`.
+fn prior_fragment(
+    live: &[Option<LiveRender>],
+    footprint: &Footprint,
+    retired: u64,
+    stamp: u64,
+) -> Option<(u32, u64)> {
+    for prev in (retired.saturating_add(1)..stamp).rev().take(live.len()) {
+        if let Some(entry) = &live[prev as usize % live.len()] {
+            if entry.stamp == prev && footprint.overlaps(&entry.footprint) {
+                return Some(entry.fs_kick);
+            }
+        }
+    }
+    None
 }
 
 /// The pair a render of a queue of two goes to by its footprint, as stock plans an owner's
@@ -5510,7 +5529,7 @@ struct QueueInner {
     /// Per render pair, the FS QID and kick timestamp of its last render (after a GPU recovery,
     /// of its newest render the recovery left running).
     last_fs_kick: [Option<(u32, u64)>; RENDER_PAIRS_MAX],
-    /// A queue of two pairs: each pair's renders in flight with a footprint, `render_depth` per
+    /// M5: each pair's renders in flight with a footprint, `render_depth` per
     /// pair, indexed by stamp (`LiveRender`).
     render_live: Option<KVVec<Option<LiveRender>>>,
     render_live_seq: u64,
@@ -6534,11 +6553,11 @@ impl Queue {
             core::ptr::write_bytes(prog_ptr.cast::<u8>(), 0, PAGE_SIZE);
         }
 
-        /* A queue that may run its renders on two pairs keeps their footprints. */
-        let render_live = if spec.render_pairs() > 1 {
+        /* One 64-entry window on M5 Pro, two 32-entry windows on M5 Max. */
+        let render_live = if spec.is_m5_family() {
             let mut live = KVVec::new();
             live.resize(
-                RENDER_PAIRS_MAX * render_depth(true, RENDER_PAIRS_MAX),
+                spec.render_pairs() * render_depth(true, spec.render_pairs()),
                 None,
                 GFP_KERNEL,
             )?;
@@ -9763,16 +9782,27 @@ impl Queue {
                         } else {
                             None
                         };
-                        /* Without such a barrier, the newest render in flight on the other pair
-                         * whose footprint this one overlaps (stock `publication_barriers`,
-                         * g17/queue/admission.rs:2119-2194). */
+                        /* Split passes need the latest overlapping fragment on each pair. */
                         let footprint = Footprint::of(cmd).filter(|_| g.render_live.is_some());
-                        let hazard_fs_kick = match footprint.as_ref() {
-                            Some(f) if !render_covered(cmd) => self
-                                .render_overlap(&g, f, Some(other_pair))
-                                .map(|(_, fs_kick)| fs_kick),
-                            _ => None,
-                        };
+                        let mut hazards = [None; RENDER_PAIRS_MAX];
+                        if let (Some(f), Some(live)) = (footprint.as_ref(), g.render_live.as_ref())
+                        {
+                            if !render_covered(cmd) {
+                                let depth = render_depth(true, self.spec.render_pairs());
+                                let start = rend_pair * depth;
+                                hazards[rend_pair] = prior_fragment(
+                                    &live[start..start + depth],
+                                    f,
+                                    rend_slot.retired_lockless(),
+                                    stamp_val,
+                                );
+                                if other_fs_kick.is_some() {
+                                    hazards[other_pair] = self
+                                        .render_overlap(&g, f, Some(other_pair))
+                                        .map(|(_, fs_kick)| fs_kick);
+                                }
+                            }
+                        }
                         let sr: &mut SksmRenderGraph = g.render_graph(rend_pair)?;
                         let wn_turn = match (wn.take(), wn_share.take()) {
                             (Some(claim), _) => WnTurn::Own(claim),
@@ -10200,13 +10230,9 @@ impl Queue {
                             ta_deps[ta_deps_len] = (oqid, ots, 2u64);
                             ta_deps_len += 1;
                         }
-                        /* An overlap on the other pair orders this render's tiling behind that
-                         * render's fragment pass, class 2: stock does so on M5, where partial
-                         * renders are ordered, while another pair of the queue is busy
-                         * (`render_barriers`, g17/queue/render.rs:1077-1088), and a render
-                         * touching another's attachments never starts tiling before the other's
-                         * fragment pass is done (M5 render barrier rule). */
-                        if let Some((hqid, hts)) = hazard_fs_kick {
+                        /* Without an explicit barrier, wait for the newest overlapping fragment
+                         * on each pair, including our own. Independent renders still overlap. */
+                        for (hqid, hts) in hazards.into_iter().flatten() {
                             ta_deps[ta_deps_len] = (hqid, hts, 2u64);
                             ta_deps_len += 1;
                         }
@@ -10547,7 +10573,7 @@ impl Queue {
                         g.render_live_seq = g.render_live_seq.wrapping_add(1);
                         let seq = g.render_live_seq;
                         if let Some(live) = g.render_live.as_mut() {
-                            let per_pair = live.len() / RENDER_PAIRS_MAX;
+                            let per_pair = render_depth(true, self.spec.render_pairs());
                             live[rend_pair * per_pair + (stamp_val as usize) % per_pair] =
                                 footprint.map(|footprint| LiveRender {
                                     stamp: stamp_val,
