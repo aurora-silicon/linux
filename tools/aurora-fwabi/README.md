@@ -63,12 +63,16 @@ that must fail.
   is an offset into the GPU's SGX block, and per chip the windows at fixed
   physical addresses and the SGX windows the host places, from the restore
   image's kernelcache) against the 27.2 register tables in `hw/t*.rs`. Every
-  SGX-relative slot must be in the table as `Sgx(offset)` with its size and
-  a relative address equal to the offset; every `Physical` window and
-  host-placed `Sgx` window must be a slot of the chip, at its first window
-  and with its size (an uninstalled window only has to start there). Slots
-  the table leaves out, extra windows of multi-window slots and the
-  ADT-sourced slot 0 of G13G/G14G are listed, not failed. The M1
+  computed slot must appear in the table. SGX-relative slots must use
+  `Sgx(offset)` with the same relative address. Physical and host-placed
+  SGX slots must have a zero relative address. Each installed slot must
+  match its single window's base and size. Only the MCache, streaming
+  codec and ANE doorbell physical slots may omit the mapping. For these
+  the checker verifies the first base and reports any extra windows.
+  On G14X it also checks that the selected default MCC mask sets one low
+  bit per distinct MCache window in slot 3. The check covers the driver
+  default only. It cannot verify a live `active-mcc-bit-vector`. G13G/G14G slot 0
+  comes from the ADT and is reported separately. The M1
   Pro/Max/Ultra class (G13X) carries the same SGX-relative slots as the M1
   (G13G); its chips get facts with its 27.2 table.
 
@@ -163,6 +167,11 @@ that must fail.
   reason). RegionCPrefix: every legacy (25G83, 25G76) region C field must land,
   after the driver's +4 split at +0x38, on a G18G (26A428, 26B123) builder field,
   apart from two listed drops; the three words it writes must be G18G fields.
+  For G16X on 26B123, the check compares the G16S and G16C configuration IDs,
+  the 23 power-state offsets and the six positions where the variants differ.
+  It checks that the startup code passes both sets of overrides and places
+  the power limit in the enabled target group. Tuning values stay out of the
+  facts file.
 
 - `gpu-g14-objects-check.py`: `drivers/gpu/drm/asahi/gpu-g14-objects.json`
   (per G14 family, the allocation size of every init-data object of the macOS
@@ -296,6 +305,15 @@ files a release in a comment, a log string or a profile name is no row, and
 a switch case, a comparison or a release a profile merely admits is CANNOT
 (input `none`: behaviour, not a firmware value). `--aura` imports and runs
 that checkout's `aura_fw_gen.py`, so point it only at a checkout you trust.
+
+The PMP inventory gives each explicit SRAM backup range its own row.
+`pmp-window-check.py` compares the two M4 profiles with `pmp-windows.json`.
+Each pair gives the data offset and length in bytes. The 25G83 fallback
+length still covers 26B123 and 26B131. The data starts one page later
+on both releases, so the check requires the firmware offset path and
+rejects a fixed `apple,sram-keep` in those device trees. The loader may
+still supply a range for the running image.
+
 The inventory is not committed: every PR that moved a row conflicted on a
 committed copy. Print it with `inventory.py --aura <aura main checkout>` (or
 write it with `--out FILE`; `INVENTORY.md` here is git-ignored). Its rows come
