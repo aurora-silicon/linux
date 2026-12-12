@@ -278,21 +278,23 @@ pub mod fw {
                 pub(crate) clusters: u32,
                 pub(crate) g17d: bool,
                 pub(crate) j813: bool,
+                pub(crate) g17p: bool,
             }
             impl Board {
                 pub(crate) const fn g17d_forms(&self) -> bool { self.g17d }
                 pub(crate) const fn j813_forms(&self) -> bool { self.j813 }
+                pub(crate) const fn g17p_regs(&self) -> bool { self.g17p }
             }
             pub(crate) static GRAPH_STD: Graph = Graph { common26: false };
             pub(crate) static GRAPH_COMMON26: Graph = Graph { common26: true };
             pub(crate) static J716C: Board = Board {
-                graph: &GRAPH_STD, clusters: 4, g17d: false, j813: false,
+                graph: &GRAPH_STD, clusters: 4, g17d: false, j813: false, g17p: false,
             };
             pub(crate) static J775D: Board = Board {
-                graph: &GRAPH_STD, clusters: 8, g17d: true, j813: false,
+                graph: &GRAPH_STD, clusters: 8, g17d: true, j813: false, g17p: false,
             };
             pub(crate) static J813: Board = Board {
-                graph: &GRAPH_COMMON26, clusters: 1, g17d: false, j813: true,
+                graph: &GRAPH_COMMON26, clusters: 1, g17d: false, j813: true, g17p: false,
             };
         }
         pub(crate) mod compute {
