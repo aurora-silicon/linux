@@ -402,15 +402,16 @@ static unsigned int macsmc_battery_charge_behaviours(struct macsmc_power *power)
 {
 	unsigned int behaviours = 0;
 
-	if (power->has_ch0i || power->has_ch0c || power->has_chte ||
-	    power->has_chls || power->has_chie)
-		behaviours |= BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO);
 	if (power->has_ch0i || power->has_ch0j || power->has_chie)
 		behaviours |= BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE);
 	if (power->has_chte || power->has_ch0c || power->has_chls)
 		behaviours |= BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE);
 	if (power->has_chls)
 		behaviours |= BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO_DISCHARGE);
+
+	/* Every supported override can be released by selecting auto. */
+	if (behaviours)
+		behaviours |= BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO);
 
 	return behaviours;
 }

@@ -450,7 +450,7 @@ static void macsmc_charge_behaviours_test(struct kunit *test)
 
 		KUNIT_EXPECT_EQ_MSG(test, !!(got & BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO)),
 				    p->has_ch0i || p->has_ch0c || p->has_chte ||
-				    p->has_chls || p->has_chie,
+				    p->has_chls || p->has_ch0j || p->has_chie,
 				    "combo %u", combo);
 		KUNIT_EXPECT_EQ_MSG(test,
 				    !!(got & BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE)),
