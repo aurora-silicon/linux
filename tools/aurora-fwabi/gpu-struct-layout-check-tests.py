@@ -8,7 +8,9 @@ change, an AuxPerfTable field widened, a RegionCPrefix split moved, a written
 RegionCPrefix word moved, a dropped builder field, a listed-dropped legacy
 field the G18G builder stores again, and a listed-unwritten field the builder
 starts to store must each fail; so must a dropped 26B123 register-table entry
-offset.
+offset, a moved power-configuration offset, a dropped power-configuration field
+and a dropped completion-ring callee. The 26B123 G16X cases change the
+configuration ID, the common and override slots and the power limit source.
 
 Usage: tools/aurora-fwabi/gpu-struct-layout-check-tests.py [--mutation NAME]
 """
@@ -27,13 +29,29 @@ spec.loader.exec_module(chk)
 
 V25 = 'drivers/gpu/drm/asahi/' + chk.V25G83
 V26 = 'drivers/gpu/drm/asahi/' + chk.V26B123
+PRO = 'drivers/gpu/drm/asahi/hw/t6040.rs'
+MAX = 'drivers/gpu/drm/asahi/hw/t6041.rs'
+INIT = 'drivers/gpu/drm/asahi/' + chk.STARTUP
 # name -> (file, old, new)
 SOURCE_MUTATIONS = {
+    'pro-config': (PRO, 'hardware_words: &[(0x10d4, 19)]', 'hardware_words: &[(0x10d4, 20)]'),
+    'max-config': (V26, '(0x10d4, 20)', '(0x10d8, 20)'),
+    'pro-slot': (PRO, '(0x14, ', '(0x1c, '),
+    'pro-duplicate': (PRO, '(0x14, ', '(0x18, '),
+    'max-extra': (MAX, 'power_state_words: &[]', 'power_state_words: &[(0x18, 0)]'),
+    'pro-detached': (PRO, 'v26b123: Some(&CHIP_26B123)', 'v26b123: None'),
+    'hw-unused': (INIT, 'overrides: soc.hardware_words', 'overrides: &[]'),
+    'power-unused': (INIT, 'state.init(max_power_mw, soc.power_state_words)', 'state.init(max_power_mw, &[])'),
+    'power-ignored': (V26, 'override_words(&mut self.0, overrides)', 'Ok(())'),
+    'power-disabled': (V26, '(0x128, 1)', '(0x128, 0)'),
+    'power-limit': (V26, '(0x12c, max_power_mw)', '(0x12c, 0)'),
+    'power-offset': (V26, '(0x624, ', '(0x620, '),
     'hand-padding': (V25, '    pub(crate) unk_e88: [u8; 8],', '    pub(crate) unk_e88: [u8; 0xc],'),
     'hand-aux': (V25, '    pub(crate) max_state: [u32; 2],', '    pub(crate) max_state: [u64; 2],'),
     # A u8 scalar is checked like any other scalar (only u8 arrays are opaque spacers).
-    'hand-u8': (V25, '    pub(crate) unk_2618: [u8; 4],',
-                '    pub(crate) unk_2618: u8,\n    pub(crate) unk_2619: [u8; 3],'),
+    'hand-u8': (V25, '    pub(crate) unk_eec: [u8; 0x18],',
+                '    pub(crate) unk_eec: u8,\n    pub(crate) unk_eed: [u8; 0x17],'),
+    'hand-power-offset': (V25, 'const LEAKAGE_OFFSET: usize = 0x642c;', 'const LEAKAGE_OFFSET: usize = 0x6428;'),
     'hand-prefix-split': (V26, 'self.0[0x3c..].copy_from_slice(&old[0x38..0xffc]);',
                           'self.0[0x40..].copy_from_slice(&old[0x38..0xff8]);'),
     'hand-prefix-word': (V26, 'self.0[0x9dc..0x9e0].copy_from_slice(&50u32.to_le_bytes());',
@@ -42,7 +60,9 @@ SOURCE_MUTATIONS = {
 
 
 def build(facts, name):
-    return next(b for b in facts['builds'] if b['build'] == name)
+    # the G16X entry where a build has one: it is the one the 25G83 structs are checked against
+    found = [b for b in facts['builds'] if b['build'] == name]
+    return next((b for b in found if b['gpu'] == 'G16X'), found[0])
 
 
 def drop(facts, name, obj, off):
@@ -55,7 +75,12 @@ def add(facts, name, obj, off, size):
 
 
 FACT_MUTATIONS = {
+    'fact-variant': lambda f: f['g16x_startup']['variant_fields'].pop(),
+    'fact-config': lambda f: f['g16x_startup']['config_ids'].update(g16c=19),
+    'fact-zone': lambda f: f['g16x_startup']['power_fields']['zone'].pop(),
     'fact-field': lambda f: drop(f, '25G83', 'hw_data', 0xe90),
+    'fact-power-field': lambda f: drop(f, '25G83', 'policy', 0x6318),
+    'fact-callee': lambda f: build(f, '25G83')['hw_objects']['hw_data'].__setitem__('refs', []),
     'fact-dropped-stored': lambda f: add(f, '26B123', 'region_c', 0x270, 8),
     'fact-unwritten-stored': lambda f: add(f, '25G83', 'hw_data', 0x664, 4),
     'fact-register-entry': lambda f: build(f, '26B123')['hw_objects']['hw_data'].__setitem__(
@@ -77,9 +102,15 @@ def main():
         tmp = tempfile.TemporaryDirectory()
         root = Path(tmp.name)
         shutil.copytree(ROOT / chk.FW, root / chk.FW)
+        for file in (PRO, MAX, INIT):
+            (root / file).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / file, root / file)
         path = root / rel
         text = path.read_text()
-        assert text.count(old) == 1, f'mutation {a.mutation} did not apply'
+        # The harness counts a failed assertion as a detected regression.
+        # A stale mutation is a setup error and must fail the harness instead.
+        if text.count(old) != 1:
+            raise SystemExit(f'mutation {a.mutation} did not apply')
         path.write_text(text.replace(old, new))
     errors, n, p = chk.check(root, facts)
     print('\n'.join(errors))
@@ -87,6 +118,7 @@ def main():
     assert n >= 104, f'only {n} struct fields checked'
     assert p >= 900, f'only {p} region C moves checked'
     assert (chk.V25G83, 'HwData25G83') in chk.BINDINGS and (chk.V26B123, 'RegionCPrefix') in chk.BINDINGS
+    assert (chk.V25G83, 'AON_POINTER') in chk.BINDINGS
     assert (chk.V26B123, 'RegisterTable') in chk.BINDINGS
     print(f'PASS: {n} struct fields and {p} region C moves checked; {len(chk.BINDINGS)} structs bound')
     return 0

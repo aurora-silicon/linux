@@ -398,53 +398,82 @@ const struct ane_fw_platform ane_t8132_platform = {
 	.next_build = &ane_t8132_platform_26b123,
 };
 
+#define ANE_T8140_PLATFORM						\
+	.soc = 0x8140,							\
+	.chip_family = 17,						\
+	.ane_type = 0x200,						\
+	.hwx_subtype = 9,						\
+	.task_generation = 19,						\
+	.interrupt_count = 2,						\
+	/* T8140 IRQ 0 drains replies and events from all F2H channels. */	\
+	.irq_role = ANE_FW_IRQ_CHANNELS,				\
+	.owner = ANE_FW_OWNER_EXCLAVE,					\
+	.reg_names = ane_h17_reg_names,					\
+	.reg_sizes = ane_h17_reg_sizes,					\
+	.reg_count = ARRAY_SIZE(ane_h17_reg_names),			\
+	.wrapper = 0x1600000,						\
+	.mailbox = 0x1608000,						\
+	.scratch = 0x1880020,						\
+	.doorbell = 0x1884000,						\
+	/* ADT dart-isp dapf-instance-0: 0x401660000..0x401660003. */	\
+	.peer_doorbell = 0x1660000,					\
+	.peer_doorbell_value = 0x1,					\
+	.peer_spill_dsid = 0xe,						\
+	.irq_status = 0x188c000,					\
+	.irq_ack = 0x1890000,						\
+	.stream_mask = BIT(0),						\
+	.boot_qualified = true,						\
+	.firmware_preloaded = true,					\
+	.safe_reset = false,						\
+	/* 25G83 boots this firmware in Exclave mode (SPEC-ANE-SLEEP-H17.md). */	\
+	.exclave_mode_stop = true,					\
+	.macos_sleep = true,						\
+	/*								\
+	 * Off: on 25G83 SUSPEND is still not taken after 0x31 (C7), so sleep	\
+	 * cycles the engine cold and replays every program behind its handle.	\
+	 */								\
+	.sleep_warm = false,						\
+	/* Cold AP-direct acquisition is staged before any power or DMA write.	\
+	 * The observer uses the measured H17 26.6.2 register layout.	\
+	 */								\
+	.pmgr_sys = 0x290,						\
+	.pmgr_cpu = 0xc000,						\
+	.pmgr_subblock = 0xc008,					\
+	.dart_compatible = "apple,t8140-ane-dart",			\
+	.dart_revision = 0x203,						\
+	.dapf_count = 4
+
+/*
+ * The macOS 27.2 (26B123) firmware, which 27.2.1 (26B131) ships unchanged
+ * (h17_ane_fw_theia_d9x, RTKit 3514.41.1): iBoot preloads TEXT 0xbc000 and
+ * DATA 0x2b0000, DATA at 0x100_000b_c000, the 27.2 layout of T6050 and
+ * T8142. Its TEXT has the two sections the loader fills, ce_env (0x4000
+ * bytes at 0xb4f80) and text_env (0x20 at 0xb8f80); the code pin is the
+ * image's TEXT with both zeroed.
+ */
+static const u8 ane_t8140_code_26b123[] = {
+	0x41, 0x22, 0x9f, 0x2b, 0xa4, 0xce, 0x5a, 0x4b,
+	0xf1, 0xbd, 0x4a, 0xdc, 0xfd, 0x62, 0x24, 0xb0,
+	0x53, 0x3c, 0xd4, 0xee, 0x3a, 0x2a, 0xc0, 0xf1,
+	0x3e, 0x28, 0x35, 0x48, 0x05, 0x0a, 0xe1, 0xe5,
+};
+
+static const struct ane_fw_platform ane_t8140_platform_26b123 = {
+	ANE_T8140_PLATFORM,
+	.build_name = "27.2 26B123",
+	.preload_dva = { 0x10000000000, 0x100000bc000 },
+	.preload_size = { 0xbc000, 0x2b0000 },
+	.text_code_pin = ane_t8140_code_26b123,
+	.text_env = { { 0xb4f80, 0x4000 }, { 0xb8f80, 0x20 } },
+};
+
 const struct ane_fw_platform ane_h17_platform = {
-	.soc = 0x8140,
-	.chip_family = 17,
-	.ane_type = 0x200,
-	.hwx_subtype = 9,
-	.task_generation = 19,
-	.interrupt_count = 2,
-	/* T8140 IRQ 0 drains replies and events from all F2H channels. */
-	.irq_role = ANE_FW_IRQ_CHANNELS,
-	.owner = ANE_FW_OWNER_EXCLAVE,
-	.reg_names = ane_h17_reg_names,
-	.reg_sizes = ane_h17_reg_sizes,
-	.reg_count = ARRAY_SIZE(ane_h17_reg_names),
-	.wrapper = 0x1600000,
-	.mailbox = 0x1608000,
-	.scratch = 0x1880020,
-	.doorbell = 0x1884000,
-	/* ADT dart-isp dapf-instance-0: 0x401660000..0x401660003. */
-	.peer_doorbell = 0x1660000,
-	.peer_doorbell_value = 0x1,
-	.peer_spill_dsid = 0xe,
-	.irq_status = 0x188c000,
-	.irq_ack = 0x1890000,
+	ANE_T8140_PLATFORM,
+	.build_name = "26.6.2 25G83",
 	.preload_dva = { 0x10000000000, 0x100000c0000 },
 	.preload_size = { 0xc0000, 0x2ac000 },
-	.stream_mask = BIT(0),
-	.boot_qualified = true,
-	.firmware_preloaded = true,
-	.safe_reset = false,
-	/* 25G83 boots this firmware in Exclave mode (SPEC-ANE-SLEEP-H17.md). */
-	.exclave_mode_stop = true,
-	.macos_sleep = true,
-	/*
-	 * Off: on 25G83 SUSPEND is still not taken after 0x31 (C7), so sleep
-	 * cycles the engine cold and replays every program behind its handle.
-	 */
-	.sleep_warm = false,
-	/* Cold AP-direct acquisition is staged before any power or DMA write.
-	 * The observer uses the measured H17 26.6.2 register layout.
-	 */
-	.pmgr_sys = 0x290,
-	.pmgr_cpu = 0xc000,
-	.pmgr_subblock = 0xc008,
-	.dart_compatible = "apple,t8140-ane-dart",
-	.dart_revision = 0x203,
-	.dapf_count = 4,
 	.text_pin = ane_h17_text_pin_26_6_2,
+	.next_build = &ane_t8140_platform_26b123,
 };
 
 /*
@@ -579,6 +608,27 @@ static const u8 ane_t6050_code_26b8125[] = {
 	0xab, 0xa8, 0x94, 0x4e, 0x44, 0xe4, 0x31, 0xa8,
 };
 
+/*
+ * The macOS 27.3 (26C5035r) firmware on T6050 (K114c M5 Max): iBoot preloads
+ * TEXT 0xec000 at 0x100_0000_0000 and DATA 0x280000 at 0x100_000e_c000 (same
+ * 0x36c000 combined span as 27.0 and 27.2). Pinned by the exact SHA-256 of
+ * the iBoot-preloaded TEXT segment verified on live K114c hardware.
+ */
+static const u8 ane_t6050_text_pin_26c5035[] = {
+	0xd1, 0x66, 0xdb, 0x76, 0x14, 0x7c, 0x79, 0xda,
+	0x72, 0x93, 0x48, 0x51, 0xf0, 0xd4, 0x6a, 0x32,
+	0x06, 0x4f, 0xbe, 0xba, 0xb9, 0x9c, 0xd1, 0x35,
+	0x28, 0x6e, 0xca, 0x48, 0x66, 0xa2, 0xfb, 0xaf,
+};
+
+static const struct ane_fw_platform ane_t6050_platform_26c5035 = {
+	ANE_T6050_PLATFORM,
+	.build_name = "27.3 26C5035r",
+	.preload_dva = { 0x10000000000, 0x100000ec000 },
+	.preload_size = { 0xec000, 0x280000 },
+	.text_pin = ane_t6050_text_pin_26c5035,
+};
+
 static const struct ane_fw_platform ane_t6050_platform_26b123 = {
 	ANE_T6050_PLATFORM,
 	.build_name = "27.2 26B123/26B8125",
@@ -587,6 +637,7 @@ static const struct ane_fw_platform ane_t6050_platform_26b123 = {
 	.text_code_pin = ane_t6050_code_26b123,
 	.text_code_pin_alt = ane_t6050_code_26b8125,
 	.text_env = { { 0xb4f80, 0x4000 }, { 0xb8f80, 0x20 } },
+	.next_build = &ane_t6050_platform_26c5035,
 };
 
 /*

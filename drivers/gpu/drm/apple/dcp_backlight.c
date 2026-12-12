@@ -743,7 +743,6 @@ unsigned int dcp_backlight_retry_delay(struct apple_dcp *dcp)
 	return delay;
 }
 
-/* Power changes jump; a target chosen while off is restored on enable. */
 void dcp_backlight_desktop_power(struct apple_dcp *dcp, bool on)
 {
 	unsigned long flags;
@@ -1081,6 +1080,7 @@ static int dcp_set_brightness(struct backlight_device *bd)
 		return 0;
 	}
 	dcp->brightness.fading = false;
+	dcp->brightness.off = !brightness;
 	dcp->brightness.level = brightness;
 	dcp->brightness.dac = calculate_dac(dcp, brightness);
 	dcp->brightness.update = true;

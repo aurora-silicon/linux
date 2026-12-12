@@ -44,8 +44,7 @@ pub(in crate::g17) struct M5Encode {
     board: &'static m::Board,
     layout: &'static m::M5Layout,
     common26: bool,
-    aon_va: u64,
-    aon: usize,
+    aon: Option<(u64, usize)>,
     region_a: usize,
     fwctl: usize,
     kick_shared: usize,
@@ -56,31 +55,31 @@ pub(in crate::g17) struct M5Encode {
 
 impl InitData {
     /// The HW data's performance rows: the board's tables, with this part's voltages where the
-    /// boot loader filled the GPU node's operating points from the ADT.
-    fn m5_perf_rows(dev: &AsahiDrmDevice, board: &m::Board) -> m::M5PerfRows {
-        match Self::m5_loader_perf_rows(dev, board) {
-            Ok(rows) => {
-                dev_info!(dev.as_ref(), "GPU voltages from the boot loader's ADT tables: {} states differ from the board's\n",
-                    rows.changed_states(board));
-                rows
-            }
-            Err(None) => m::M5PerfRows::of_board(board),
-            Err(Some(why)) => {
-                dev_warn!(dev.as_ref(), "GPU operating points not used ({:?}), the board's tables instead\n",
-                    why);
-                m::M5PerfRows::of_board(board)
-            }
+    /// boot loader filled the GPU node's operating points from the ADT. A board that requires
+    /// the loader's has no others.
+    pub(crate) fn m5_perf_rows(dev: &AsahiDrmDevice, board: &m::Board) -> Result<m::M5PerfRows> {
+        let loader = Self::m5_loader_perf_rows(dev, board);
+        match &loader {
+            Ok(rows) => dev_info!(dev.as_ref(), "GPU voltages from the boot loader's ADT tables: {} states differ from the board's\n",
+                rows.changed_states(board)),
+            Err(m::LoaderOppError::NotFilled) => (),
+            Err(why) => dev_warn!(dev.as_ref(), "GPU operating points not used: {:?}\n", why),
         }
+        m::M5PerfRows::or_board(board, loader).ok_or_else(|| {
+            dev_err!(dev.as_ref(), "no GPU voltages from the boot loader, not starting the GPU\n");
+            ENODEV
+        })
     }
 
-    /// `Err(None)` where there is nothing to take: no table, or the DT's zero placeholders.
+    /// `NotFilled` where there is nothing to take: no table, or the DT's zero placeholders.
     fn m5_loader_perf_rows(
         dev: &AsahiDrmDevice,
         board: &m::Board,
-    ) -> core::result::Result<m::M5PerfRows, Option<m::LoaderOppError>> {
-        let shape = Some(m::LoaderOppError::Shape);
-        let node = dev.as_ref().as_ref().of_node().ok_or(None)?;
-        let main = node.parse_phandle(c_str!("operating-points-v2"), 0).ok_or(None)?;
+    ) -> core::result::Result<m::M5PerfRows, m::LoaderOppError> {
+        let shape = m::LoaderOppError::Shape;
+        let none = m::LoaderOppError::NotFilled;
+        let node = dev.as_ref().as_ref().of_node().ok_or(none)?;
+        let main = node.parse_phandle(c_str!("operating-points-v2"), 0).ok_or(none)?;
         let main = Self::m5_loader_opps(&main).map_err(|_| shape)?;
         let aux = match node.parse_phandle(c_str!("apple,afr-opp"), 0) {
             None => None,
@@ -102,7 +101,6 @@ impl InitData {
         };
         m::M5PerfRows::with_loader_voltages(board, &main,
             aux.as_ref().map(|(opps, floor)| (&opps[..], *floor)))
-            .map_err(|why| (why != m::LoaderOppError::NotFilled).then_some(why))
     }
 
     /// The entries of a loader-filled operating-point table.
@@ -321,6 +319,7 @@ impl InitData {
         board: &'static m::Board,
         active_cores: u32,
         variant: &crate::g17::fw::Variant,
+        perf: &m::M5PerfRows,
     ) -> Result {
         use mmu::{PROT_FW_SHARED_RW as RW, PROT_FW_SHARED_RO as RO,
                   PROT_GPU_SHARED_RW as GPU};
@@ -359,8 +358,15 @@ impl InitData {
                 self.fw_log_objects[role] = Some(object);
             }
         }
-        let aon_va = if common26 { COMMON26_AON } else { AON };
-        let aon = self.add(fixed_controller(aon_va, m::M5_AON_PTD_SIZE)?)?;
+        // A build without the AON PTD (the G17P's 26B123) gets no AON object; its policy names
+        // none.
+        let aon = match board.graph.aon_ptd {
+            true => {
+                let va = if common26 { COMMON26_AON } else { AON };
+                Some((va, self.add(fixed_controller(va, m::M5_AON_PTD_SIZE)?)?))
+            }
+            false => None,
+        };
         self.bundle = self.add(fixed_controller(BUNDLE, shared.total)?)?;
         self.pb = self.add(fixed(PB, mmu::UAT_PGSZ, RW)?)?;
         self.page_pool = self.add(fixed(UMA, mmu::UAT_PGSZ, RW)?)?;
@@ -411,11 +417,9 @@ impl InitData {
                     mmu::PROT_FW_MMIO_RW)?, GFP_KERNEL)?;
             }
         }
-        let enabled_cores = active_cores;
-        let perf = Self::m5_perf_rows(dev, board);
         self.m5_encode = Some(M5Encode {
-            board, layout, common26, aon_va, aon, region_a, fwctl, kick_shared, perf, completions,
-            enabled_cores,
+            board, layout, common26, aon, region_a, fwctl, kick_shared, perf: *perf, completions,
+            enabled_cores: active_cores,
         });
         self.encode_m5()?;
         dev_info!(dev.as_ref(), "M5 firmware graph ready: private {:#x}+{:#x}, shared {:#x}+{:#x}\n",
@@ -427,16 +431,19 @@ impl InitData {
     /// a cold boot after a hibernation.
     fn encode_m5(&mut self) -> Result {
         let M5Encode {
-            board, layout, common26, aon_va, aon, region_a, fwctl: _, kick_shared: _, perf,
+            board, layout, common26, aon, region_a, fwctl: _, kick_shared: _, perf,
             completions, enabled_cores,
         } = self.m5_encode.ok_or(EINVAL)?;
         let profile = self.graph.profile;
         let private = self.graph.private;
         let shared = self.graph.shared;
-        m::encode_common26_aon_ptd(board, &mut self.object_mut(aon)?.bytes_mut()[..m::M5_AON_PTD_SIZE])
-            .map_err(|_| EINVAL)?;
+        if let Some((_, aon)) = aon {
+            m::encode_common26_aon_ptd(board,
+                &mut self.object_mut(aon)?.bytes_mut()[..m::M5_AON_PTD_SIZE])
+                .map_err(|_| EINVAL)?;
+        }
         if common26 {
-            m::encode_common26_board_region_c(
+            m::encode_common26_board_region_c(board,
                 &mut self.object_mut(self.region_c)?.bytes_mut()[..m::REGION_C_SIZE])
                 .map_err(|_| EINVAL)?;
             m::encode_common26_private_cluster(board.graph.profile, PRIVATE, FWCTL,
@@ -469,7 +476,9 @@ impl InitData {
         )
         .map_err(|_| EINVAL)?;
         let bindings = m::M5PolicyBindings {
-            state: PRIVATE + private.policy_state as u64, aon_ptd: aon_va, boot_timestamp: 0,
+            state: PRIVATE + private.policy_state as u64,
+            aon_ptd: aon.map_or(0, |(va, _)| va),
+            boot_timestamp: 0,
         };
         if common26 {
             m::encode_common26_bundle_policy(board, bindings, self.object_mut(self.bundle)?.bytes_mut())
@@ -542,9 +551,12 @@ impl InitData {
         let mut objects = KVec::new();
         for index in [
             self.cluster, self.region_c, self.roots, encode.region_a, encode.fwctl, self.qos,
-            encode.kick_shared, encode.aon, self.bundle,
+            encode.kick_shared, self.bundle,
         ] {
             objects.push(index, GFP_KERNEL)?;
+        }
+        if let Some((_, aon)) = encode.aon {
+            objects.push(aon, GFP_KERNEL)?;
         }
         for index in Iterator::chain(self.fw_log_objects.into_iter(), self.completion_rings).flatten() {
             objects.push(index, GFP_KERNEL)?;

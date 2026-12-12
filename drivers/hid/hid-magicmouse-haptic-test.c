@@ -106,26 +106,26 @@ static void test_mtp_light_and_firm_scaling(struct kunit *test)
 					   &strength, &softness);
 	KUNIT_EXPECT_EQ(test, strength, 41);
 
-	/* Firm press: 35 * 13 / 10 = 46. */
+	/* Firm press: 35 * 5 / 4 rounds to 44. */
 	magicmouse_haptic_resolve_waveform(false, HID_HP_WAVEFORMPRESS & HID_USAGE,
 					   sample_mtp_press, sample_mtp_press,
 					   MAGICMOUSE_CLICK_FIRM, 0, 0,
 					   &strength, &softness);
-	KUNIT_EXPECT_EQ(test, strength, 46);
+	KUNIT_EXPECT_EQ(test, strength, 44);
 
-	/* Firm release: 20 * 6 / 5 = 24. */
+	/* Firm release uses the Medium strength. */
 	magicmouse_haptic_resolve_waveform(false, HID_HP_WAVEFORMRELEASE & HID_USAGE,
 					   sample_mtp_release, sample_mtp_press,
 					   MAGICMOUSE_CLICK_FIRM, 0, 0,
 					   &strength, &softness);
-	KUNIT_EXPECT_EQ(test, strength, 24);
+	KUNIT_EXPECT_EQ(test, strength, 20);
 
-	/* Firm deep: 48 * 13 / 10 = 62. */
+	/* Firm deep: 48 * 5 / 4 = 60. */
 	magicmouse_haptic_resolve_waveform(false, APPLE_HP_WAVEFORMDEEPCLICK & HID_USAGE,
 					   NULL, sample_mtp_press,
 					   MAGICMOUSE_CLICK_FIRM, 0, 0,
 					   &strength, &softness);
-	KUNIT_EXPECT_EQ(test, strength, 62);
+	KUNIT_EXPECT_EQ(test, strength, 60);
 }
 
 static void test_spi_and_overrides(struct kunit *test)
@@ -189,12 +189,12 @@ static void test_tone_shaping(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, body[9], 0x06);
 	KUNIT_EXPECT_EQ(test, body[14], 0x03);
 
-	/* Firm normal press scales tones proportionally (13/10): 5->7, 6->8, 3->4. */
+	/* Firm normal press scales tones proportionally by 5/4. */
 	memcpy(body, sample_mtp_press, sizeof(body));
 	magicmouse_haptic_shape_body(body, sizeof(body),
 				     HID_HP_WAVEFORMPRESS & HID_USAGE,
-				     46, 0xa8, MAGICMOUSE_CLICK_FIRM);
-	KUNIT_EXPECT_EQ(test, body[4], 0x07);
+				     44, 0xa8, MAGICMOUSE_CLICK_FIRM);
+	KUNIT_EXPECT_EQ(test, body[4], 0x06);
 	KUNIT_EXPECT_EQ(test, body[9], 0x08);
 	KUNIT_EXPECT_EQ(test, body[14], 0x04);
 
@@ -208,14 +208,12 @@ static void test_tone_shaping(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, body[9], 0);
 	KUNIT_EXPECT_EQ(test, body[14], 0);
 
-	/* Firm release tones scale by 6/5 matching base release scaling (5->6, 6->7, 3->4). */
+	/* Firm release preserves the entire Medium waveform, including tones. */
 	memcpy(body, sample_mtp_press, sizeof(body));
 	magicmouse_haptic_shape_body(body, sizeof(body),
 				     HID_HP_WAVEFORMRELEASE & HID_USAGE,
-				     24, 0xa8, MAGICMOUSE_CLICK_FIRM);
-	KUNIT_EXPECT_EQ(test, body[4], 0x06);
-	KUNIT_EXPECT_EQ(test, body[9], 0x07);
-	KUNIT_EXPECT_EQ(test, body[14], 0x04);
+				     body[1], body[2], MAGICMOUSE_CLICK_FIRM);
+	KUNIT_EXPECT_MEMEQ(test, body, sample_mtp_press, sizeof(body));
 
 	/* NULL body is a safe no-op. */
 	magicmouse_haptic_shape_body(NULL, sizeof(body),
