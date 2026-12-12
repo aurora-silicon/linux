@@ -8660,6 +8660,10 @@ void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 
 	dcp_desktop_ext_repower(dcp, crtc, commit);
 	if (dcp->fw_compat == DCP_FIRMWARE_V_14_7) {
+		if (READ_ONCE(dcp->mode_state.valid) && dcp->connector &&
+		    READ_ONCE(dcp->connector->connected) &&
+		    !(to_apple_atomic_state(commit)->failed_routes & drm_crtc_mask(crtc)))
+			dcp_edr_sync(dcp, crtc, commit);
 		iomfb_v14_7_flush(dcp, crtc, commit);
 		return;
 	}
