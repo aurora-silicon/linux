@@ -153,6 +153,7 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('no-nesting', 'drop-open-interval',
                                    'no-restart', 'no-reset',
                                    'underflow', 'early-fence', 'early-poll'), out()),
+    'nouveau-gp10x-pmu-load-tests.py': [(out(), PASS)],
     'nouveau-gp10x-idle-mclk-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-disp-active-guard',
                                    'drop-idle-hysteresis',
