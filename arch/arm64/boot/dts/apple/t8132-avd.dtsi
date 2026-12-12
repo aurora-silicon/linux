@@ -28,7 +28,8 @@
 		interrupts = <AIC_IRQ 948 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 949 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&avd_dart 0>;
-		power-domains = <&ps_avd_sys>;
+		dma-coherent;
+		power-domains = <&pmp_report_avd_sys>;
 		resets = <&ps_avd_sys>;
 		status = "disabled";
 	};

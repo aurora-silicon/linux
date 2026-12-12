@@ -23,35 +23,56 @@ const fn modinfo<const N: usize>(bytes: &[u8]) -> [u8; N] {
     out
 }
 
+/// One `__param` entry of this backend, emitted as `kernel::module!` emits its own: every
+/// hand-written parameter of the G18 backend is declared through this macro.
+///
+/// The entry must be `#[used(compiler)]`, as in rust/macros/module.rs. A plain `#[used]` is
+/// `#[used(linker)]` on ELF targets: its section gets SHF_GNU_RETAIN, the module link keeps it
+/// apart from the module's other `__param` input sections, and the module loader then refuses
+/// the whole module ("cannot create duplicate filename '/module/aurora/sections/__param'"), so no
+/// GPU of any generation probes.
+///
+/// `$name` is the parameter's name as a string; built in, it gets the `aurora.` prefix.
+macro_rules! g18_kernel_param {
+    ($static:ident, $name:expr, ops: $ops:expr, perm: $perm:expr, arg: $arg:expr $(,)?) => {
+        #[link_section = "__param"]
+        #[used(compiler)]
+        static $static: kernel::module_param::KernelParam =
+            kernel::module_param::KernelParam::new(kernel::bindings::kernel_param {
+                name: kernel::str::as_char_ptr_in_const_context(if cfg!(MODULE) {
+                    kernel::c_str!($name)
+                } else {
+                    kernel::c_str!(concat!("aurora.", $name))
+                }),
+                // `__this_module` is constructed by the kernel at load time and is not
+                // freed until the module is unloaded. A raw address avoids a reference to
+                // the mutable extern static.
+                #[cfg(MODULE)]
+                mod_: &raw mut kernel::bindings::__this_module,
+                #[cfg(not(MODULE))]
+                mod_: core::ptr::null_mut(),
+                ops: $ops,
+                perm: $perm,
+                level: -1,
+                flags: 0,
+                __bindgen_anon_1: kernel::bindings::kernel_param__bindgen_ty_1 { arg: $arg },
+            });
+    };
+}
+pub(crate) use g18_kernel_param;
+
 macro_rules! g18_param {
     ($name:ident: $ty:ident = $default:expr, $ops:ident, $description:literal) => {
         pub(crate) static $name: ModuleParamAccess<$ty> = ModuleParamAccess::new($default);
 
         const _: () = {
-            #[link_section = "__param"]
-            #[used(compiler)]
-            static PARAM: kernel::module_param::KernelParam =
-                kernel::module_param::KernelParam::new(kernel::bindings::kernel_param {
-                    name: kernel::str::as_char_ptr_in_const_context(if cfg!(MODULE) {
-                        kernel::c_str!(stringify!($name))
-                    } else {
-                        kernel::c_str!(concat!("aurora.", stringify!($name)))
-                    }),
-                    // `__this_module` is constructed by the kernel at load time and is not
-                    // freed until the module is unloaded. A raw address avoids a reference to
-                    // the mutable extern static.
-                    #[cfg(MODULE)]
-                    mod_: &raw mut kernel::bindings::__this_module,
-                    #[cfg(not(MODULE))]
-                    mod_: core::ptr::null_mut(),
-                    ops: core::ptr::from_ref(&$ops),
-                    perm: 0, // Will not appear in sysfs
-                    level: -1,
-                    flags: 0,
-                    __bindgen_anon_1: kernel::bindings::kernel_param__bindgen_ty_1 {
-                        arg: $name.as_void_ptr(),
-                    },
-                });
+            g18_kernel_param!(
+                PARAM,
+                stringify!($name),
+                ops: core::ptr::from_ref(&$ops),
+                perm: 0, // Will not appear in sysfs
+                arg: $name.as_void_ptr(),
+            );
 
             #[cfg(MODULE)]
             const TYPE: &[u8] =
@@ -88,7 +109,7 @@ g18_param!(g18_render_variant: u32 = 0, PARAM_OPS_U32,
 g18_param!(g18_render_profile: u32 = 1, PARAM_OPS_U32,
     "Stage 9 G18GFX01 v2 profile: 1=colour-a, 2=colour-b, 4=fragment-witness (colour only). Gears profile3 is offline only and refused by H1. Every other stage, including the default stage10, requires 1");
 g18_param!(g18_admit_compute: u32 = 1, PARAM_OPS_U32,
-    "G18 DRM adapter: 1 admits single-dispatch compute commands (K1). 0 refuses them");
+    "G18 DRM adapter: 1 (default) advertises DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES and admits compute commands including the G18 compute resource suffix (K1). 0 refuses compute commands and leaves the feature unadvertised");
 g18_param!(g18_admit_msaa4: u32 = 1, PARAM_OPS_U32,
     "G18 DRM adapter (g18_initdata_test=10 only): 1 (default) admits exactly the native 4x MSAA render (4 samples, 32x16 utiles, sample positions 0xeaa26e26, 8-byte samples, one layer, no depth/stencil) with its native 4x command fields; Mesa needs AGX_G18_MSAA4=1 to submit it. 0 refuses every multisampled render");
 g18_param!(g18_admit_graphics_scratch: u32 = 1, PARAM_OPS_U32,

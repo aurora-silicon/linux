@@ -8,9 +8,44 @@ use crate::{g18::buffer::object::MappedObject, g18::runtime::graphics_memory::G1
         G18ParameterBuffer, G18PbAddresses, G18PbPolicy, G18QueuedPass, G18PbReadback}};
 use crate::{driver::AsahiDrmDevice, g18::fw::render_params::G17pRenderParameters,
     g18::address_map as va, g18::fw::render as regs, g18::fw::render_command as cmd,
-    g18::fw::render_assembly::{self as assembly, EncodedJob, RenderVariant}, mmu};
+    g18::fw::render_assembly::{self as assembly, RenderVariant}, g18::fw::sksm::M5SksmRce, mmu};
 use core::sync::atomic::{fence, Ordering};
 use kernel::prelude::*;
+
+/// An encoded render: its RCE records; the cached copy of its TA and 3D
+/// commands (`G18_TA_COMMAND_BYTES` + `G18_3D_COMMAND_BYTES`, about 11 KiB)
+/// lives in [`EncodeScratch::commands`] on [`G18GraphicsJob`] so audits compare
+/// read-back without reallocating per frame.
+pub(crate) struct EncodedJob { pub rce: [[M5SksmRce; 4]; 2] }
+
+/// Preallocated scratch storage reused by [`G18GraphicsJob::encode`] and
+/// [`G18GraphicsJob::encode_scratch_inputs`] so per-frame application encoding
+/// performs no heap allocation.
+pub(crate) struct EncodeScratch {
+    pub(crate) inputs: KBox<cmd::G18RenderCommandInputs>,
+    workspace: KBox<assembly::Workspace>,
+    commands: KVec<u8>,
+}
+
+impl EncodeScratch {
+    #[inline(never)]
+    fn new() -> Result<Self> {
+        let inputs = KBox::new(cmd::G18RenderCommandInputs::default(), GFP_KERNEL)?;
+        let mut workspace = KBox::<assembly::Workspace>::new_uninit(GFP_KERNEL)?;
+        // SAFETY: Workspace contains only integer scalars and integer arrays;
+        // zero is valid for every field. Initialize the allocation in place.
+        unsafe { core::ptr::write_bytes(workspace.as_mut_ptr(), 0, 1); }
+        // SAFETY: Every byte of `workspace` was just zero-initialized.
+        let workspace = unsafe { workspace.assume_init() };
+        let commands = KVec::from_elem(0u8,
+            cmd::G18_TA_COMMAND_BYTES + cmd::G18_3D_COMMAND_BYTES, GFP_KERNEL)?;
+        Ok(Self { inputs, workspace, commands })
+    }
+
+    pub(crate) fn commands(&self) -> (&[u8], &[u8]) {
+        self.commands.split_at(cmd::G18_TA_COMMAND_BYTES)
+    }
+}
 
 pub(crate) struct G18GraphicsJob {
     // Payload's context lease retracts before the additional job mappings drop.
@@ -25,6 +60,7 @@ pub(crate) struct G18GraphicsJob {
     pub parameters: G17pRenderParameters,
     pub controls: regs::G18RenderControls,
     variant: RenderVariant,
+    encode_scratch: EncodeScratch,
     encoded: Option<EncodedJob>,
     audited: bool,
 }
@@ -105,7 +141,7 @@ impl G18GraphicsJob {
             metrics_high: va::PB_METRICS_HIGH, metrics_low: va::PB_METRICS_LOW,
             scene_scratch_low: va::PB_SCENE_SCRATCH, blocks_low: va::PB_BLOCKS,
             discard_low: va::PB_DISCARD, user_view_delta: 0,
-        }, G18PbPolicy { blocks: 8, capacity: 1650, pm_154: 550, pm_15c: 1650,
+        }, G18PbPolicy { blocks: crate::g18::uapi::render_policy::PB_BLOCKS, capacity: crate::g18::uapi::render_policy::PB_CAPACITY, pm_154: 550, pm_15c: 1650,
             pm_1d4: 0, scene_count: 80, scene: 1, slot: 0, generation: 1 })?;
         parameter_buffer.alias_low_window(program.vm(), program.vm(), va::COMPACT_BIAS)?;
         p.cycle = parameter_buffer.scene_cycle();
@@ -127,8 +163,11 @@ impl G18GraphicsJob {
             entry_low: [va::GRAPHICS_ENTRY_LOW, va::GRAPHICS_ENTRY_LOW + 0x20000],
             graph: va::GRAPHICS_QUEUE_HIGH,
         })?;
-        let mut job = KBox::init(try_init!(Self { program, aliases, targets, graph, signals, scheduler, queues, parameter_buffer,
-            parameters: p, controls, variant, encoded: None, audited: false }), GFP_KERNEL)?;
+        let encode_scratch = EncodeScratch::new()?;
+        let mut job = KBox::init(try_init!(Self {
+            program, aliases, targets, graph, signals, scheduler, queues, parameter_buffer,
+            parameters: p, controls, variant, encode_scratch, encoded: None, audited: false,
+        }), GFP_KERNEL)?;
         job.audit_mappings(uat)?;
         if job.program.output()?.1 != 65536 { return Err(EIO); }
         job.log_objects(dev);
@@ -225,15 +264,14 @@ impl G18GraphicsJob {
             let digest=self.program.terminated_digest(self.parameters.encoder)?;
             dev_info!(dev.as_ref(), "G18_RENDER_DIGEST name=terminated-vdm-page fnv={:#018x}\n",digest);
         }
-        let expected=self.encoded.as_ref().ok_or(EINVAL)?.digests;
+        if self.encoded.is_none() { return Err(EINVAL); }
+        let (ta_expected, fr_expected) = self.encode_scratch.commands();
         self.graph.with_bytes_mut(|bytes| {
             let ta=&bytes[..cmd::G18_TA_COMMAND_BYTES];
             let fr=&bytes[assembly::FRAGMENT_OFFSET..assembly::FRAGMENT_OFFSET+cmd::G18_3D_COMMAND_BYTES];
-            let f=crate::g18::fw::graphics_payload::fnv64;
-            let actual=[f(ta),f(fr),f(&ta[0x60..0x60+91*12]),f(&fr[0xa0..0xa0+92*12]),
-                f(&fr[0x7c0..0x7c0+17*12]),f(&fr[0xee0..0xee0+24*12]),f(&fr[0x1600..0x1600+12*12])];
-            if actual!=expected {return Err(EIO);}
-            for (name,digest) in assembly::DIGEST_NAMES.iter().zip(actual) {
+            if ta!=ta_expected || fr!=fr_expected {return Err(EIO);}
+            // Equal to the read-back: hash the cached copy, not the write-combined graph.
+            for (name,digest) in assembly::DIGEST_NAMES.iter().zip(assembly::digests(ta_expected,fr_expected)) {
                 dev_info!(dev.as_ref(), "G18_RENDER_DIGEST name={} fnv={:#018x}\n",name,digest);
             }
             Ok(())
@@ -257,6 +295,17 @@ impl G18GraphicsJob {
     pub(crate) fn stamps(&mut self) -> Result<[u32;2]> {
         Ok([self.signals.read_u32(va::GRAPHICS_SIGNALS+0x4000+9*4)?,
             self.signals.read_u32(va::GRAPHICS_SIGNALS+0x4000+10*4)?])
+    }
+    /// Read the four firmware-written hardware stage timestamps
+    /// `[ta_start, ta_end, frag_start, frag_end]` from `GRAPHICS_SIGNALS + 0xc000..0xc020`.
+    pub(crate) fn stage_timestamps(&mut self) -> Result<[u64; 4]> {
+        fence(Ordering::Acquire);
+        Ok([
+            self.signals.read_u64(va::GRAPHICS_SIGNALS + 0xc000)?,
+            self.signals.read_u64(va::GRAPHICS_SIGNALS + 0xc008)?,
+            self.signals.read_u64(va::GRAPHICS_SIGNALS + 0xc010)?,
+            self.signals.read_u64(va::GRAPHICS_SIGNALS + 0xc018)?,
+        ])
     }
     /// A firmware recovery ended this frame after its queues consumed it, so
     /// no stage will write its stamps. Publish them from the host; a stage
@@ -286,38 +335,82 @@ impl G18GraphicsJob {
         (inputs, open)
     }
 
+    /// The cached TA and 3D commands of the current encoded render.
+    pub(crate) fn encoded_commands(&self) -> Result<(&[u8], &[u8])> {
+        if self.encoded.is_none() { return Err(EINVAL); }
+        Ok(self.encode_scratch.commands.split_at(cmd::G18_TA_COMMAND_BYTES))
+    }
+
+    /// The [`assembly::digests`] of the cached commands, for the logs.
+    pub(crate) fn encoded_digests(&self) -> Result<[u64; 7]> {
+        let (ta, fragment) = self.encoded_commands()?;
+        Ok(assembly::digests(ta, fragment))
+    }
+
     /// Caller has allocated/retained PB and pool owners and filled all native
     /// fields. In particular a default resource word is not an admitted policy.
     #[inline(never)]
     pub(crate) fn encode(&mut self, _dev: &AsahiDrmDevice, inputs: &cmd::G18RenderCommandInputs) -> Result {
-        if self.encoded.is_some() || self.controls.ta.resource_word == 0
-            || self.controls.fragment.resource_word == 0
-            || inputs.context_id != u32::from(self.context_id())
-            || inputs.scheduler_record != self.scheduler_record()?
+        self.encode_with(inputs)
+    }
+
+    /// Encode using [`EncodeScratch::inputs`] populated in place by the caller,
+    /// performing no heap allocation.
+    #[inline(never)]
+    pub(crate) fn encode_scratch_inputs(&mut self, _dev: &AsahiDrmDevice) -> Result {
+        let context = u32::from(self.context_id());
+        let scheduler_record = self.scheduler_record()?;
+        Self::encode_into_scratch(context, scheduler_record, &self.parameters, &self.controls,
+            &self.encode_scratch.inputs, &mut self.encode_scratch.workspace,
+            &mut self.encode_scratch.commands, &mut self.graph, &mut self.encoded)
+    }
+
+    fn encode_with(&mut self, inputs: &cmd::G18RenderCommandInputs) -> Result {
+        let context = u32::from(self.context_id());
+        let scheduler_record = self.scheduler_record()?;
+        Self::encode_into_scratch(context, scheduler_record, &self.parameters, &self.controls,
+            inputs, &mut self.encode_scratch.workspace,
+            &mut self.encode_scratch.commands, &mut self.graph, &mut self.encoded)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_into_scratch(
+        context: u32,
+        scheduler_record: u64,
+        parameters: &G17pRenderParameters,
+        controls: &regs::G18RenderControls,
+        inputs: &cmd::G18RenderCommandInputs,
+        workspace: &mut assembly::Workspace,
+        commands: &mut KVec<u8>,
+        graph: &mut MappedObject,
+        encoded: &mut Option<EncodedJob>,
+    ) -> Result {
+        if encoded.is_some() || controls.ta.resource_word == 0
+            || controls.fragment.resource_word == 0
+            || inputs.context_id != context
+            || inputs.scheduler_record != scheduler_record
             || inputs.ta.pb_state == 0 || inputs.ta.pb_state != inputs.fragment.pm_state
             || inputs.ta.uma_state == 0 || inputs.ta.uma_state != inputs.fragment.uma_state {
             return Err(EINVAL);
         }
-        let mut workspace = KBox::<assembly::Workspace>::new_uninit(GFP_KERNEL)?;
         // SAFETY: Workspace contains only integer scalars and integer arrays;
-        // zero is valid for every field. Initialize the allocation in place.
-        unsafe { core::ptr::write_bytes(workspace.as_mut_ptr(), 0, 1); }
-        let mut workspace = unsafe { workspace.assume_init() };
+        // zero is valid for every field.
+        unsafe { core::ptr::write_bytes(core::ptr::from_mut(workspace), 0, 1); }
+        commands.fill(0);
         // Encode in cached memory and copy the commands to the write-combined
-        // graph at once: the encoder and its digests read what they write.
-        let mut commands = KVec::from_elem(0u8, cmd::G18_TA_COMMAND_BYTES + cmd::G18_3D_COMMAND_BYTES,
-            GFP_KERNEL)?;
+        // graph at once: the encoder reads what it writes. The cached copy is
+        // kept in `commands` for the audit's comparison.
         let (ta, fragment) = commands.split_at_mut(cmd::G18_TA_COMMAND_BYTES);
-        let encoded = assembly::encode_into(ta.try_into().map_err(|_| EINVAL)?,
+        let rce = assembly::encode_into(ta.try_into().map_err(|_| EINVAL)?,
             fragment.try_into().map_err(|_| EINVAL)?,
-            &self.parameters, &self.controls, inputs, &mut workspace).map_err(|_| EINVAL)?;
-        self.graph.with_bytes_mut(|bytes| {
+            parameters, controls, inputs, workspace).map_err(|_| EINVAL)?;
+        graph.with_bytes_mut(|bytes| {
             let (ta_page, rest) = bytes.split_at_mut(assembly::FRAGMENT_OFFSET);
             ta_page[..cmd::G18_TA_COMMAND_BYTES].copy_from_slice(ta);
             rest[..cmd::G18_3D_COMMAND_BYTES].copy_from_slice(fragment);
             Ok(())
         })?;
-        self.encoded = Some(encoded);
+        *encoded = Some(EncodedJob { rce });
         fence(Ordering::SeqCst);
         Ok(())
     }
@@ -363,7 +456,7 @@ impl G18GraphicsJob {
             ("pb-metrics", va::PB_METRICS_LOW, 0x4000, self.context_id()),
             ("pb-scene-scratch", va::PB_SCENE_SCRATCH, 0x4000, self.context_id()),
             ("pb-discard", va::PB_DISCARD, 0x8000, self.context_id()),
-            ("pb-blocks", va::PB_BLOCKS, 8*0x80000, self.context_id()),
+            ("pb-blocks", va::PB_BLOCKS, crate::g18::uapi::render_policy::PB_BLOCKS as usize*0x80000, self.context_id()),
             ("uma-state", va::GRAPHICS_UMA_STATE, 0xa0, 0),
             ("uma-counter", va::GRAPHICS_UMA_COUNTER, 8, 0),
             ("uma-list", va::GRAPHICS_UMA_LIST, 0x2000, 0),

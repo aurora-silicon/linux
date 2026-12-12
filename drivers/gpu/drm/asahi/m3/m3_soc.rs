@@ -53,12 +53,12 @@ pub(crate) enum PstateTable {
 
 /// Optional userspace features advertised for a SoC (`DRM_ASAHI_GET_PARAMS`). The runtime
 /// implements them the same way on every SoC; a SoC advertises one once it has been validated
-/// there. Soft faults are never advertised: the runtime does not apply `asahi.fault_control`.
+/// there. Soft faults are never advertised: the runtime does not apply `aurora.fault_control`.
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct Features {
     /// `DRM_ASAHI_FEATURE_COMPUTE_WIDE_VISIBILITY`.
     pub(crate) compute_wide_visibility: bool,
-    /// `DRM_ASAHI_FEATURE_FRAGMENT_DEPENDENCY`, while `asahi.m3_early_tiling` is set.
+    /// `DRM_ASAHI_FEATURE_FRAGMENT_DEPENDENCY`, while `aurora.m3_early_tiling` is set.
     pub(crate) fragment_dependency: bool,
 }
 
@@ -74,14 +74,16 @@ pub(crate) struct MtrMasks {
 }
 
 /// Where the boot loader exports a SoC's decoded GPU leakage fuse values, in `/chosen`, and the
-/// boot loader switch that makes them this boot's leakage.
+/// boot loader switch that makes them this boot's leakage. Each holds the `aurora,` name, then
+/// the `asahi,` name older boot loaders write (LEGACY-ASAHI(2027-02-28): drop it once every
+/// supported aura writes the `aurora,` names).
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct LeakFuse {
     /// Two cells, value 1 then value 2, encoded as `apple,core-leak-coef` is.
-    pub(crate) values: &'static CStr,
+    pub(crate) values: [&'static CStr; 2],
     /// The switch: the boot loader uses the values exactly when it holds the string "1" (the
     /// two bytes `1\0`), the form it copies from its configuration line.
-    pub(crate) switch: &'static CStr,
+    pub(crate) switch: [&'static CStr; 2],
 }
 
 /// Where the runtime places the HwData object (`m3_init_storage::HARDWARE_DATA`), when it is not
@@ -113,9 +115,6 @@ pub(crate) struct Soc {
     pub(crate) board: &'static str,
     /// GPU node compatible.
     pub(crate) gpu: &'static str,
-    /// Boards the runtime starts on by default and registers a render node on. On a T8122 it
-    /// starts on no other board, whatever `asahi.m3_backend` says (`m3_params::t8122_backend`).
-    pub(crate) validated_boards: &'static [&'static [u8]],
     /// GPU clusters, and core slots per cluster.
     pub(crate) clusters: u32,
     pub(crate) cores_per_cluster: u32,
@@ -156,7 +155,7 @@ pub(crate) struct Soc {
     pub(crate) power_from_boot_loader: bool,
     /// Code the runtime runs after admission that still holds another SoC's values.
     pub(crate) unported: &'static [&'static str],
-    /// The GPU registers read after every job by default (`asahi.m3_retire_mmio` bits).
+    /// The GPU registers read after every job by default (`aurora.m3_retire_mmio` bits).
     pub(crate) retire_mmio: u64,
     /// The MTR sensor masks, when they are not the hardware configuration's.
     pub(crate) mtr_masks: Option<MtrMasks>,
@@ -166,7 +165,7 @@ pub(crate) struct Soc {
     pub(crate) registers: RegisterSet,
     /// Globals +0x7d0, which gates the firmware's frequency-feedback cap: the firmware measures
     /// the GPU clock against the requested performance state and, while this is 1, caps the
-    /// state on a shortfall (`asahi.m3_ut_engagement` overrides it).
+    /// state on a shortfall (`aurora.m3_ut_engagement` overrides it).
     pub(crate) ut_engagement: u32,
     /// The highest GPU power target, in mW, while the boot loader's power model is a stand-in:
     /// the operating points' powers are scaled down together so that the highest is this.
@@ -268,13 +267,13 @@ pub(crate) fn by_chip(chip_id: u32) -> Option<&'static Soc> {
 
 /// T8122 (M3, G15G): one die, one cluster of ten core slots (eight or ten of them active).
 ///
-/// The compatibles, the mailbox and its interrupts are the T8122 device tree's. The identity is
-/// the one the T8122 identity gate admits (`t8122_admission`: family 7, variant 2, revision 0x20,
-/// core slots in the first core-mask word only), with the die count of the AGX3 identification
-/// table (`hw::agx3::T8122`). The hardware configuration is `hw::t8122`; power configuration
-/// comes from the boot loader. Startup uses the guarded `t8122_start` path, which selects this
-/// table's values by default on admitted Air boards and adds a performance-state cap. Explicit
-/// `asahi.t8122_start=0` disables startup; firmware, board and resource admission still apply.
+/// The compatibles, the mailbox and its interrupts are the T8122 device tree's. The identity is the
+/// one the T8122 identity gate admits (`t8122_admission`: family 7, variant 2, revision 0x20, core
+/// slots in the first core-mask word only), with one die. The hardware configuration is
+/// `hw::t8122`; power configuration comes from the boot loader. Startup uses the guarded
+/// `t8122_start` path, which selects this table's values by default on admitted Air boards and adds
+/// a performance-state cap. Explicit `aurora.t8122_start=0` disables startup; firmware, board and
+/// resource admission still apply.
 pub(crate) static T8122: Soc = Soc {
     name: "T8122",
     gpu_name: "G15G",
@@ -284,9 +283,8 @@ pub(crate) static T8122: Soc = Soc {
     gpu_revision_id: hw::GpuRevisionID::C0,
     board: "apple,t8122",
     gpu: "apple,agx-t8122",
-    // The M3 MacBook Airs (13" J613, 15" J615). Allowed, not validated: the runtime has not run
-    // on either, and starts only behind a boot loader that hands the GPU over.
-    validated_boards: &[b"apple,j613", b"apple,j615"],
+    // The runtime starts only behind a boot loader that hands the GPU over
+    // (`m3_board::handed_over`).
     clusters: 1,
     cores_per_cluster: 10,
     mailbox_compatibles: &[
@@ -364,8 +362,14 @@ pub(crate) static T8122: Soc = Soc {
     // Exported on a J613 on every boot; used only with the boot loader's switch, which also makes
     // value 1 its apple,core-leak-coef and the base of its operating points' powers.
     leak_fuse: Some(LeakFuse {
-        values: c_str!("asahi,t8122-gpu-leak-fuse"),
-        switch: c_str!("asahi,t8122-gpu-fuse-leakage"),
+        values: [
+            c_str!("aurora,t8122-gpu-leak-fuse"),
+            c_str!("asahi,t8122-gpu-leak-fuse"),
+        ],
+        switch: [
+            c_str!("aurora,t8122-gpu-fuse-leakage"),
+            c_str!("asahi,t8122-gpu-fuse-leakage"),
+        ],
     }),
     per_cluster_voltages: false,
 };
