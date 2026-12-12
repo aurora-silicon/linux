@@ -222,28 +222,46 @@ u32 ane_tm_status(struct ane_device *ane)
 	return tm_read32(ane, TM_STATUS);
 }
 
-int ane_tm_enqueue(struct ane_device *ane, struct ane_request *req)
+static int ane_tm_submit_fail(struct ane_device *ane, struct ane_request *req,
+			      int err, u32 finished);
+
+/* The hardware task queue holds two descriptor slots: the BAR1/NID1 bank
+ * (slot 0) and the BAR2/NID2 bank (slot 1). Only slot 0 was ever used --
+ * loading slot 1 and ringing the doorbell a second time lets the task
+ * manager start the next descriptor the moment the current one finishes.
+ */
+int ane_tm_enqueue(struct ane_device *ane, struct ane_request *req, int slot)
 {
 	int qid = req->qid;
 
+	/* Queue ownership word: written for every enqueue, not just slot 0,
+	 * so a batch that resumes on slot 1 after a mid-batch drain (which
+	 * clears TQ_STATUS when the queue is handed back) still re-arms it. */
 	tq_write32(ane, TQ_STATUS(qid), 0x1);
 
 	for (int bdx = 0; bdx < DRM_ANE_TILE_COUNT; bdx++)
-		tq_write32(ane, TQ_BAR1(qid, bdx), req->bar[bdx]);
+		tq_write32(ane, slot ? TQ_BAR2(qid, bdx) : TQ_BAR1(qid, bdx),
+			   req->bar[bdx]);
 
-	tq_write32(ane, TQ_SIZE1(qid), ((req->td_size >> 2) - 1) << 0x10);
-	tq_write32(ane, TQ_ADDR1(qid), req->btsp_iova);
-	tq_write32(ane, TQ_NID1(qid), (req->nid & 0xff) << 8 | 1);
+	tq_write32(ane, slot ? TQ_SIZE2(qid) : TQ_SIZE1(qid),
+		   ((req->td_size >> 2) - 1) << 0x10);
+	tq_write32(ane, slot ? TQ_ADDR2(qid) : TQ_ADDR1(qid), req->btsp_iova);
+	tq_write32(ane, slot ? TQ_NID2(qid) : TQ_NID1(qid),
+		   (req->nid & 0xff) << 8 | 1);
 
 	return 0;
 }
 
-static void ane_tm_push_tq(struct ane_device *ane, struct ane_request *req)
+static void ane_tm_push_tq(struct ane_device *ane, struct ane_request *req,
+			   int slot)
 {
 	int qid = req->qid;
 
-	tm_write32(ane, TM_ADDR, tq_read32(ane, TQ_ADDR1(qid)));
-	tm_write32(ane, TM_INFO, tq_read32(ane, TQ_SIZE1(qid)) | req->td_count);
+	tm_write32(ane, TM_ADDR,
+		   tq_read32(ane, slot ? TQ_ADDR2(qid) : TQ_ADDR1(qid)));
+	tm_write32(ane, TM_INFO,
+		   tq_read32(ane, slot ? TQ_SIZE2(qid) : TQ_SIZE1(qid)) |
+			   req->td_count);
 	tm_write32(ane, TM_PUSH, TQ_PRTY_TABLE[qid] | (qid & 7) << 8); // magic
 }
 
@@ -262,8 +280,12 @@ u32 ane_last_tmst;
  */
 #define ANE_TM_EVENTS_MAX 0x1000
 
+/* Drain both IRQ event lines, counting events that match req (its nid and
+ * final task index) into ev[line]. Identical submits (a SUBMIT_BATCH run)
+ * post indistinguishable events, so callers track counts per line, not
+ * presence. Returns -EIO on an impossible count, else TM_IS_IDLE. */
 static int ane_tm_collect_events(struct ane_device *ane,
-				 struct ane_request *req, u32 *finished)
+				 struct ane_request *req, u32 ev[2])
 {
 	for (unsigned int line = 0; line < 2; line++) {
 		u32 count = tm_read32(ane, TM_IRQ_EVTC(line));
@@ -278,11 +300,11 @@ static int ane_tm_collect_events(struct ane_device *ane,
 			tm_read32(ane, TM_IRQ_UNK2(line));
 			if (req && info == (0x05000000 | (req->nid << 16) |
 					    (req->td_count - 1)))
-				*finished |= BIT(line);
+				ev[line]++;
 		}
 	}
 	tm_write32(ane, TM_IRQ_ACK, tm_read32(ane, TM_IRQ_ACK) | 2);
-	return *finished == 3 && (tm_read32(ane, TM_STATUS) & TM_IS_IDLE);
+	return tm_read32(ane, TM_STATUS) & TM_IS_IDLE;
 }
 
 /* read_poll_timeout op: consult the DART latch before any engine access.
@@ -291,11 +313,33 @@ static int ane_tm_collect_events(struct ane_device *ane,
  * latched fault without ever reading the wedged engine.
  */
 static int ane_tm_poll_step(struct ane_device *ane, struct ane_request *req,
-			    u32 *finished)
+			    u32 *ev)
 {
+	int idle;
+
 	if (ane_dart_faulted(ane, NULL, NULL))
 		return -EIO;
-	return ane_tm_collect_events(ane, req, finished);
+	idle = ane_tm_collect_events(ane, req, ev);
+	if (idle < 0)
+		return idle;
+	return ev[0] && ev[1] && idle;
+}
+
+/* Pipelined wait: a job is complete once each event line posted `need`
+ * matching events; the batch tail also waits for the engine to go idle.
+ * Mid-batch waits must NOT require idle -- the next job is running. */
+static int ane_tm_pipe_poll_step(struct ane_device *ane,
+				 struct ane_request *req, u32 *ev,
+				 u32 need, int final)
+{
+	int idle;
+
+	if (ane_dart_faulted(ane, NULL, NULL))
+		return -EIO;
+	idle = ane_tm_collect_events(ane, req, ev);
+	if (idle < 0)
+		return idle;
+	return ev[0] >= need && ev[1] >= need && (!final || idle);
 }
 
 static void ane_tm_log_queue(struct ane_device *ane, int qid, const char *when)
@@ -418,7 +462,7 @@ static void ane_tm_wedge_final(struct ane_device *ane, const char *reason)
 
 int ane_tm_execute(struct ane_device *ane, struct ane_request *req)
 {
-	u32 finished = 0;
+	u32 ev[2] = { 0, 0 };
 	u32 fault_status = 0;
 	u64 fault_iova = 0;
 	struct ane_dart_scratch *scratch = ane->scratch;
@@ -429,14 +473,14 @@ int ane_tm_execute(struct ane_device *ane, struct ane_request *req)
 	lockdep_assert_held(&ane->engine_lock);
 	ane_dart_mask(ane);
 
-	err = ane_tm_collect_events(ane, NULL, &finished);
+	err = ane_tm_collect_events(ane, NULL, ev);
 	if (err < 0)
 		goto wedge;
 	/* Order the CPU writes to the request buffers and the event
 	 * acknowledgments before the queue writes that start the engine.
 	 */
 	wmb();
-	ane_tm_push_tq(ane, req);
+	ane_tm_push_tq(ane, req, 0);
 
 	for (;;) {
 		if (ktime_compare(ktime_get(), deadline) >= 0) {
@@ -454,7 +498,7 @@ int ane_tm_execute(struct ane_device *ane, struct ane_request *req)
 		err = read_poll_timeout(ane_tm_poll_step, status,
 					status != 0 || ktime_compare(ktime_get(), deadline) >= 0,
 					1, 1000000, false,
-					ane, req, &finished);
+					ane, req, ev);
 		if (!err && status < 0)
 			err = status;
 		if (!err && !status)
@@ -524,6 +568,18 @@ int ane_tm_execute(struct ane_device *ane, struct ane_request *req)
 
 wedge:
 	ane_dart_unmask(ane);
+	return ane_tm_submit_fail(ane, req, err,
+				  (ev[0] ? 1 : 0) | (ev[1] ? 2 : 0));
+}
+
+/* Shared completion-failure tail: mark wedged (first failure only), wedge
+ * permanently when retention says this failure class cannot heal, abort
+ * the hung queue where the task manager still listens, then attempt the
+ * one bounded engine recovery. Callers unmask the DART first.
+ */
+static int ane_tm_submit_fail(struct ane_device *ane, struct ane_request *req,
+			      int err, u32 finished)
+{
 	if (atomic_xchg(&ane->wedged, 1) == 0) {
 		__module_get(THIS_MODULE);
 		dev_err(ane->dev,
@@ -561,6 +617,95 @@ wedge:
 		dev_err(ane->dev,
 			"recovery failed; submissions disabled, resources retained while DMA may be active; retry reset or reboot\n");
 	return err;
+}
+
+/*
+ * Pipelined submit (SUBMIT_BATCH): split the synchronous
+ * enqueue+push+wait into a kick (drain events, enqueue into TQ slot,
+ * doorbell) and a wait (completion events for that job; idle only on the
+ * last job). Kicking job i+1 into the other TQ slot before waiting for
+ * job i keeps a descriptor staged in hardware so the engine rolls from
+ * one job into the next without a host round-trip.
+ */
+int ane_tm_kick(struct ane_device *ane, struct ane_request *req, int slot,
+		u32 *ev)
+{
+	int err;
+
+	lockdep_assert_held(&ane->engine_lock);
+	err = ane_tm_collect_events(ane, req, ev);
+	if (err < 0)
+		return err;
+	ane_tm_enqueue(ane, req, slot);
+	wmb();
+	ane_tm_push_tq(ane, req, slot);
+	dev_dbg(ane->dev,
+		"kick q%d slot%d: vacant %#x hw %#x pending %#x\n", req->qid,
+		slot, tq_read32(ane, TQ_VACANT(req->qid)),
+		tq_read32(ane, TQ_HW_STATUS(req->qid)),
+		tq_read32(ane, TQ_PENDING(req->qid)));
+	return 0;
+}
+
+int ane_tm_wait_pipe(struct ane_device *ane, struct ane_request *req,
+		     u32 *ev, u32 need, int slot, bool final)
+{
+	ktime_t deadline = ktime_add_ms(ktime_get(), 1000);
+	int err, status;
+	u32 nid;
+
+	lockdep_assert_held(&ane->engine_lock);
+	for (;;) {
+		if (ktime_compare(ktime_get(), deadline) >= 0) {
+			err = -ETIMEDOUT;
+			break;
+		}
+		err = read_poll_timeout(ane_tm_pipe_poll_step, status,
+					status != 0 || ktime_compare(ktime_get(), deadline) >= 0,
+					1, 1000000, false,
+					ane, req, ev, need, final);
+		if (!err && status < 0)
+			err = status;
+		if (!err && !status)
+			err = -ETIMEDOUT;
+		if (ane_dart_faulted(ane, NULL, NULL)) {
+			/* No scratch-drain in the pipelined path: the next
+			 * job is already staged, so a drained retry could
+			 * interleave with it. A fault is fatal to the
+			 * batch here.
+			 */
+			err = -EIO;
+			break;
+		}
+		break;
+	}
+	if (err) {
+		ane_dart_unmask(ane);
+		return ane_tm_submit_fail(ane, req, err,
+					  (ev[0] ? 1 : 0) | (ev[1] ? 2 : 0));
+	}
+
+	/* Slot retirement is a last-job privilege: a mid-batch wait's
+	 * descriptor slot may already hold a newer job's write (parity
+	 * reuse), so it must neither be compared against this job's nid
+	 * nor have its valid bit cleared. The batch tail validates the
+	 * last descriptor and hands the queue back fully clean. */
+	if (final) {
+		nid = tq_read32(ane, slot ? TQ_NID2(req->qid) : TQ_NID1(req->qid));
+		if (((nid >> 8) & 0xff) != req->nid) {
+			ane_dart_unmask(ane);
+			return ane_tm_submit_fail(ane, req, -EIO,
+						  (ev[0] ? 1 : 0) | (ev[1] ? 2 : 0));
+		}
+		tq_write32(ane, TQ_NID1(req->qid),
+			   tq_read32(ane, TQ_NID1(req->qid)) & ~TQ_NID_VALID);
+		tq_write32(ane, TQ_NID2(req->qid),
+			   tq_read32(ane, TQ_NID2(req->qid)) & ~TQ_NID_VALID);
+		rmb();
+		tq_write32(ane, TQ_STATUS(req->qid), 0x0);
+	}
+	ane->recovery_unproven = 0;
+	return 0;
 }
 
 /*
