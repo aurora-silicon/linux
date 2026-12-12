@@ -13,6 +13,8 @@
 #include <subdev/bios/bit.h>
 #include <subdev/bios/nafll.h>
 
+#define BIT_C_OFF_CLOCK_DOMAINS		0x08
+#define BIT_C_OFF_CLOCK_PROGRAMS	0x0c
 #define BIT_C_OFF_FLL_TABLE		0x10
 #define BIT_C_OFF_VIN_TABLE		0x14
 
@@ -303,4 +305,161 @@ nvbios_nafll_regime(const struct nvbios_nafll_table *nafll, u8 domain, u32 targe
 		regime = next;
 	}
 	return regime;
+}
+
+#define CLK_DOMAIN_MASTER	1
+#define CLK_DOMAIN_SLAVE	2
+#define CLK_PROG_MASTER_RATIO	0
+#define CLK_PROG_SLAVE		2
+#define CLK_PROG_SOURCE_FLL	0x20
+
+struct nvbios_clock_tables {
+	u32 dom, prog, stride;
+	u8 dom_size, dom_count;
+	u8 prog_size, prog_count;
+	u8 slave_size, slave_count;
+};
+
+static int
+nvbios_nafll_clocks(struct nvkm_bios *bios, struct nvbios_clock_tables *t)
+{
+	struct bit_entry bit;
+	u32 dom, prog, dh, ph;
+	u8 vf_size, vf_count;
+
+	if (!bios || bit_entry(bios, 'C', &bit) || bit.version != 2)
+		return -ENOENT;
+
+	if (bit.length < BIT_C_OFF_CLOCK_PROGRAMS + 4 ||
+	    !nvbios_range_ok(bios, bit.offset, bit.length))
+		return -EINVAL;
+	dom = nvbios_rd32(bios, bit.offset + BIT_C_OFF_CLOCK_DOMAINS);
+	prog = nvbios_rd32(bios, bit.offset + BIT_C_OFF_CLOCK_PROGRAMS);
+	if (!nvbios_range_ok(bios, dom, 7) || !nvbios_range_ok(bios, prog, 8))
+		return -EINVAL;
+	if (nvbios_rd08(bios, dom) != 0x10 || nvbios_rd08(bios, prog) != 0x10)
+		return -EOPNOTSUPP;
+
+	dh = nvbios_rd08(bios, dom + 1);
+	t->dom_size = nvbios_rd08(bios, dom + 2);
+	t->dom_count = nvbios_rd08(bios, dom + 3);
+	if (dh < 7 || t->dom_size < 9 || !t->dom_count || t->dom_count > 32 ||
+	    !nvbios_range_ok(bios, dom, dh + t->dom_count * t->dom_size))
+		return -EINVAL;
+	t->dom = dom + dh;
+
+	ph = nvbios_rd08(bios, prog + 1);
+	t->prog_size = nvbios_rd08(bios, prog + 2);
+	t->prog_count = nvbios_rd08(bios, prog + 3);
+	t->slave_size = nvbios_rd08(bios, prog + 4);
+	t->slave_count = nvbios_rd08(bios, prog + 5);
+	vf_size = nvbios_rd08(bios, prog + 6);
+	vf_count = nvbios_rd08(bios, prog + 7);
+	t->stride = t->prog_size + t->slave_count * t->slave_size + vf_count * vf_size;
+	if (ph < 8 || t->prog_size < 5 || t->slave_size < 3 ||
+	    !t->prog_count || !t->slave_count || !vf_count || vf_size < 2 ||
+	    !nvbios_range_ok(bios, prog, ph + t->prog_count * t->stride))
+		return -EINVAL;
+	t->prog = prog + ph;
+	return 0;
+}
+
+/*
+ * Accept only a single FLL program per domain. Combining independent
+ * program maxima and ratios can describe a point no program supports.
+ */
+static int
+nvbios_nafll_program(struct nvkm_bios *bios, const struct nvbios_clock_tables *t,
+		     u8 domain, u8 type, u32 mhz, u32 *program)
+{
+	u32 d = t->dom + domain * t->dom_size;
+	u8 first = nvbios_rd08(bios, d + 1);
+	u8 last = nvbios_rd08(bios, d + 2);
+	u32 p;
+
+	if (first >= t->prog_count || first != last)
+		return -EOPNOTSUPP;
+	p = t->prog + first * t->stride;
+	if ((nvbios_rd08(bios, p) & 0x7f) != (CLK_PROG_SOURCE_FLL | type))
+		return -EOPNOTSUPP;
+	if (!mhz || mhz > nvbios_rd16(bios, p + 1))
+		return -ERANGE;
+
+	if (program)
+		*program = p;
+	return 0;
+}
+
+/*
+ * Check the geometry of a ratio program in whole domain MHz. The caller
+ * must independently validate the voltage curve, calibration and live caps.
+ */
+int
+nvbios_nafll_plan(struct nvkm_bios *bios, const struct nvbios_nafll_table *nafll,
+		  u8 master, u16 master_mhz, struct nvbios_nafll_plan *plan)
+{
+	struct nvbios_nafll_plan next = {};
+	struct nvbios_clock_tables t;
+	u32 required, p, d;
+	int ret;
+	u8 i;
+
+	if (!plan)
+		return -EINVAL;
+	memset(plan, 0, sizeof(*plan));
+	ret = nvbios_nafll_clocks(bios, &t);
+	if (ret)
+		return ret;
+	if (master >= t.dom_count)
+		return -EINVAL;
+	d = t.dom + master * t.dom_size;
+	if ((nvbios_rd08(bios, d) & 0x1f) != CLK_DOMAIN_MASTER)
+		return -EINVAL;
+	ret = nvbios_nafll_program(bios, &t, master, CLK_PROG_MASTER_RATIO, master_mhz, &p);
+	if (ret)
+		return ret;
+
+	required = BIT(master);
+	for (i = 0; i < t.dom_count; i++) {
+		d = t.dom + i * t.dom_size;
+		if ((nvbios_rd08(bios, d) & 0x1f) == CLK_DOMAIN_SLAVE &&
+		    (nvbios_rd08(bios, d + 3) & 0x0f) == master)
+			required |= BIT(i);
+	}
+
+	next.domains = BIT(master);
+	next.mhz[master] = master_mhz;
+	for (i = 0; i < t.slave_count; i++) {
+		u32 s = p + t.prog_size + i * t.slave_size;
+		u8 domain = nvbios_rd08(bios, s);
+		u32 mhz;
+
+		if (domain == 0xff)
+			continue;
+		if (domain >= t.dom_count || !(required & BIT(domain)) ||
+		    (next.domains & BIT(domain)))
+			return -EINVAL;
+		mhz = (u32)master_mhz * nvbios_rd08(bios, s + 1) / 100;
+		ret = nvbios_nafll_program(bios, &t, domain, CLK_PROG_SLAVE, mhz, NULL);
+		if (ret)
+			return ret;
+		next.domains |= BIT(domain);
+		next.mhz[domain] = mhz;
+	}
+	if (next.domains != required)
+		return -EINVAL;
+
+	for (i = 0; i < t.dom_count; i++) {
+		enum nvbios_nafll_regime regime;
+
+		if (!(next.domains & BIT(i)))
+			continue;
+		regime = nvbios_nafll_regime(nafll, i, next.mhz[i] * 1000U);
+		if (regime == NVBIOS_NAFLL_REGIME_INVALID)
+			return -EINVAL;
+		if (regime == NVBIOS_NAFLL_REGIME_FR)
+			next.fr_mask |= BIT(i);
+	}
+	*plan = next;
+	return 0;
 }
