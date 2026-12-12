@@ -17,6 +17,7 @@ int apple_drm_link_device(struct device *consumer,
 			  const struct device_node *display_node);
 int apple_drm_t6030_link_device(struct device *consumer);
 int apple_drm_t6031_link_device(struct device *consumer);
+int apple_drm_t6034_link_device(struct device *consumer);
 int apple_drm_t8132_link_device(struct device *consumer);
 
 /* T6041 DCP image shipped with macOS 27.2 (26B123). */

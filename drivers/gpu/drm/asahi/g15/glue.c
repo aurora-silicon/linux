@@ -45,7 +45,7 @@ void asahi_g15_pmp_put(struct device *dev);
 bool asahi_g15_reserved_uat(u32 index, u64 start, u64 size);
 
 /*
- * The boot loader enables the T6030/T6031 GPU node only when its
+ * The boot loader enables the T6030/T6031/T6034 GPU node only when its
  * chosen.asahi,t603x-gpu setting is on; otherwise the node stays disabled,
  * the adapter never probes and nothing says why native G15 is absent. Name
  * the setting once, at module activation, on a machine whose /chosen has it
@@ -58,6 +58,7 @@ void asahi_g15_report_loader_gpu(void)
 		const char *compatible;
 	} socs[] = {
 		{ "t6031-gpu", "apple,agx-t6031" },
+		{ "t6034-gpu", "apple,agx-t6034" },
 		{ "t6030-gpu", "apple,agx-t6030" },
 	};
 	struct device_node *chosen, *np;
@@ -161,8 +162,8 @@ int asahi_g15_pmp_prepare(struct device *dev)
 }
 
 /*
- * T6031 has no PMP vote, but its first firmware start follows the native
- * display as T6030's does: defer until that display is up. The display can
+ * T6031 and T6034 need no PMP vote. Like T6030, both defer their first
+ * firmware start until the native display is up. The display can
  * be off for this boot (no handoff, or not requested), so say once why. An
  * enabled display that is not published yet is said once too: if it never
  * comes up (its DCP refused or failed to bind), that line is why the GPU
@@ -171,18 +172,29 @@ int asahi_g15_pmp_prepare(struct device *dev)
 int asahi_g15_display_prepare(struct device *dev)
 {
 	struct device_node *np;
+	const char *compatible;
 	int ret;
 
-	if (!dev->of_node || !of_device_is_compatible(dev->of_node, "apple,agx-t6031"))
+	if (!dev->of_node)
 		return -ENODEV;
-	ret = apple_drm_t6031_link_device(dev);
+	if (of_device_is_compatible(dev->of_node, "apple,agx-t6031")) {
+		compatible = "apple,t6031-display-subsystem";
+		ret = apple_drm_t6031_link_device(dev);
+	} else if (of_device_is_compatible(dev->of_node, "apple,agx-t6034")) {
+		compatible = "apple,t6034-display-subsystem";
+		ret = apple_drm_t6034_link_device(dev);
+	} else {
+		return -ENODEV;
+	}
 	if (ret != -EPROBE_DEFER)
 		return ret;
-	np = of_find_compatible_node(NULL, NULL, "apple,t6031-display-subsystem");
+	np = of_find_compatible_node(NULL, NULL, compatible);
 	if (!np || !of_device_is_available(np))
-		dev_info_once(dev, "G15: waiting for the T6031 native display, which this boot did not enable (it needs the boot loader's display handoff)\n");
+		dev_info_once(dev, "G15: waiting for %s (needs the boot loader's display handoff)\n",
+			      compatible);
 	else
-		dev_info_once(dev, "G15: waiting for the T6031 native display to come up: the GPU firmware starts only after the display is published\n");
+		dev_info_once(dev, "G15: waiting for %s before starting the GPU firmware\n",
+			      compatible);
 	of_node_put(np);
 	return ret;
 }
