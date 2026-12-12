@@ -2903,6 +2903,7 @@ F:	Documentation/admin-guide/media/apple-ave.rst
 F:	Documentation/devicetree/bindings/media/apple,t8140-ave.yaml
 F:	drivers/media/platform/apple/ave/
 F:	tools/asahi/ave*-tests.py
+K:	\b(?:test|validate)_main10\.py\b
 
 ARM/APPLE PRORES VIDEO ENCODER DRIVER
 M:	Ryan Murray <ryan@aurorasilicon.org>
