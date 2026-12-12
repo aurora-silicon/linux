@@ -1797,6 +1797,7 @@ def readiness(root):
         boot_display = text[text.index('enum apple_boot_display_class {'):text.rindex('#endif')]
     production = '\n'.join((
         function(dcp, 'bool dcp_h17p_external_supported('),
+        function(dcp, 'bool dcp_h17p_external_v27(') if 'bool dcp_h17p_external_v27(' in dcp else '',
         function(dcp, 'bool dcp_h17p_external_ready('),
         # A failed T8122 dcpext stays bound without a pipeline; none fails here.
         apple_function(root, 'dcp_ext_unusable'),
@@ -1993,6 +1994,24 @@ static u64 msecs_to_jiffies(unsigned int ms) { return ms; }
 static bool time_after_eq64(u64 a, u64 b) { return a >= b; }
 static int dcp_comp_bind(struct device *d, void *master_data, void *data)
 { (void)d; (void)master_data; (void)data; return preflight_error; }
+#define scnprintf snprintf
+struct dcp_method_entry { int dummy; };
+enum { DCP_V27_VARIANT_H17P = 1 };
+static const struct dcp_method_entry h17p_v27_methods_stub = { 1 };
+static const struct dcp_method_entry *iomfb_v27_variant_methods(const char *compat, int variant)
+{
+    return (variant == DCP_V27_VARIANT_H17P && !strcmp(compat, "27.2.0")) ?
+        &h17p_v27_methods_stub : NULL;
+}
+static bool iomfb_v27_missing_method(const struct dcp_method_entry *m, unsigned int *missing)
+{
+    *missing = m ? 0 : 1;
+    return !m;
+}
+static bool dcp_is_retained_external(struct apple_dcp *dcp)
+{
+    return dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17P_EXTERNAL;
+}
 static void dcp_disable_typec_work(struct apple_dcp *d, bool quiesce)
 { disables++; d->quiescing = quiesce; }
 static int component_add(struct device *d, const void *ops)
@@ -2077,6 +2096,22 @@ int main(void)
     try_bind();
     assert(bind_attempts == 1 && bind_result == 0 && probes[0] == 1 && !probes[1]);
     assert(start_report_flushes == 1);
+
+    /* Firmware 27.2.0 with a complete H17P table is admitted; 27.3.0 without one is rejected. */
+    initial(false);
+    {
+        u32 v27_2[] = {27, 2, 0};
+        memcpy(nodes[1].firmware, v27_2, sizeof(v27_2));
+        memcpy(nodes[1].compat, v27_2, sizeof(v27_2));
+    }
+    assert(dcp_h17p_external_v27(&nodes[1]) && match_providers() == 2 && matches.includes[1]);
+    initial(false);
+    {
+        u32 v27_3[] = {27, 3, 0};
+        memcpy(nodes[1].firmware, v27_3, sizeof(v27_3));
+        memcpy(nodes[1].compat, v27_3, sizeof(v27_3));
+    }
+    assert(!dcp_h17p_external_v27(&nodes[1]) && match_providers() == 1 && !matches.includes[1]);
 
     /* Delayed external provider remains in the match; the master must wait. */
     initial(true);
