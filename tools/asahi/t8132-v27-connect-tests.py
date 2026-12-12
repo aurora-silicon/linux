@@ -413,6 +413,8 @@ struct apple_dcp {
 	     external_link_ready, external_error, placeholder_retried, main_display, rtkit_adopted,
 	     ext_idle_paused;
 	bool desktop_external, ext272_pipe_off;
+	struct dcp_ext272 *ext272;
+	struct apple_dcp_typec_route *active_typec_route;
 	int fixed_connector_type;
 	void *hdmi_hpd;
 	int connector_type, external_retries;
@@ -861,7 +863,7 @@ static void connect_cases(void)
 	at_link_wait = revoke;
 	scoped_guard(mutex, &dcp->hpd_mutex)
 		dcp->typec_reconnect_session = dcp_session_locked(dcp);
-	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, true) == -ESTALE);
+	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, true, NULL) == -ESTALE);
 	puts("ok connect: revoked during the link wait: not reported connected");
 
 	/* Revoked before the work starts: no DPTX call at all. */
@@ -1226,7 +1228,7 @@ static void fence_cases(void)
 	scoped_guard(mutex, &dcp->hpd_mutex)
 		dcp->typec_reconnect_session = dcp_session_locked(dcp);
 	nrpcs = 0;
-	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false) == -EBUSY);
+	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false, NULL) == -EBUSY);
 	assert(dcp->t8132_release_late && nrpcs == 0);
 	puts("ok fence: only the answer frees a held port, never a connect");
 
@@ -1236,7 +1238,7 @@ static void fence_cases(void)
 	dcp->typec_cable_connected = true;
 	scoped_guard(mutex, &dcp->hpd_mutex)
 		dcp->typec_reconnect_session = dcp_session_locked(dcp);
-	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false) == 0);
+	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false, NULL) == 0);
 	assert(orphans_dropped == 1 && hpd_high);
 	/* A new attachment revokes the session and ends its wait at once. */
 	setup(&j713_26);
@@ -1245,7 +1247,7 @@ static void fence_cases(void)
 	scoped_guard(mutex, &dcp->hpd_mutex)
 		dcp->typec_reconnect_session = dcp_session_locked(dcp);
 	at_fence_wait = m4_reattach;
-	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false) == -ESTALE);
+	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false, NULL) == -ESTALE);
 	assert(fence_wait_spent == 0 && !hpd_high);
 	/* So does the CRTC's power-off, for a connect that must not wake it. */
 	setup(&j713_26);
@@ -1254,7 +1256,7 @@ static void fence_cases(void)
 	scoped_guard(mutex, &dcp->hpd_mutex)
 		dcp->typec_reconnect_session = dcp_session_locked(dcp);
 	at_fence_wait = dpms_off;
-	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, true) == -ESTALE);
+	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, true, NULL) == -ESTALE);
 	assert(fence_wait_spent == 0 && !hpd_high);
 	puts("ok fence: the M4 backend's wait, ended by its answers, a revocation or DPMS");
 }
@@ -1438,7 +1440,7 @@ static void failed_connect_cases(void)
 	nrpcs = 0; release_ret = 0; set_hpd_high_ret = 0;
 	scoped_guard(mutex, &dcp->hpd_mutex)
 		dcp->typec_reconnect_session = dcp_session_locked(dcp);
-	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false) == 0);
+	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false, NULL) == 0);
 	assert(!strcmp(rpcs[0], "release") && !strcmp(rpcs[1], "validate") && hpd_high);
 	assert(!dcp->dptxport[0].release_owed);
 	/* A release owed and refused again: no connect. */
@@ -1450,7 +1452,7 @@ static void failed_connect_cases(void)
 	nrpcs = 0; set_hpd_high_ret = 0;
 	scoped_guard(mutex, &dcp->hpd_mutex)
 		dcp->typec_reconnect_session = dcp_session_locked(dcp);
-	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false) == -EIO);
+	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false, NULL) == -EIO);
 	assert(nrpcs == 1 && dcp->dptxport[0].release_owed && !hpd_high);
 	puts("ok failed connect: a release refused is owed to the next release or connect");
 
@@ -1464,18 +1466,18 @@ static void failed_connect_cases(void)
 	scoped_guard(mutex, &dcp->hpd_mutex)
 		dcp->typec_reconnect_session = dcp_session_locked(dcp);
 	set_hpd_high_ret = -EIO; release_ret = -EIO;
-	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false) == -EIO);
+	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false, NULL) == -EIO);
 	assert(rpc_count("release") == 1);
 	assert(!dcp->dptxport[0].connected && !dcp->dptxport[0].release_owed);
 	nrpcs = 0; set_hpd_high_ret = 0;
-	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false) == 0);
+	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false, NULL) == 0);
 	assert(!rpc_seen("release") && hpd_high && dcp->dptxport[0].connected);
 	setup(&other_27);
 	dcp->typec_cable_connected = true;
 	scoped_guard(mutex, &dcp->hpd_mutex)
 		dcp->typec_reconnect_session = dcp_session_locked(dcp);
 	set_hpd_high_ret = -EIO; release_ret = -EIO;
-	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false) == -EIO);
+	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false, NULL) == -EIO);
 	nrpcs = 0;
 	assert(dcp_dptx_disconnect_oob(&pdev, 0) == 0 && !rpc_seen("release"));
 	puts("ok failed connect: another processor's refused release keeps nothing");
@@ -1575,7 +1577,7 @@ static void compact_cases(void)
 		scoped_guard(mutex, &dcp->hpd_mutex)
 			dcp->typec_reconnect_session = dcp_session_locked(dcp);
 		revoke_after_checks = i;
-		dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false);
+		dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false, NULL);
 		if (revoked_at < 0)
 			continue;
 		revoked++;
@@ -1594,7 +1596,7 @@ static void compact_cases(void)
 		dcp->typec_reconnect_session = dcp_session_locked(dcp);
 	ring_full = 1;
 	at_sleep = revoke;
-	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false) == -ESTALE);
+	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false, NULL) == -ESTALE);
 	assert(nrpcs == 0 && space_waits == 1 && !desyncs && !hpd_high);
 	puts("ok compact: revoked while its call waits for ring space: refused at the next try");
 
@@ -1605,7 +1607,7 @@ static void compact_cases(void)
 	scoped_guard(mutex, &dcp->hpd_mutex)
 		dcp->typec_reconnect_session = dcp_session_locked(dcp);
 	ring_full = 2;
-	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false) == 0);
+	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false, NULL) == 0);
 	assert(hpd_high && gated_calls == 5 && rpc_seen("connect") && rpc_seen("request"));
 	assert(space_waits == 1 && !desyncs && !dcp->tb_lock.held);
 	puts("ok compact: a live binding's calls go out, waiting for ring space outside the admission");
