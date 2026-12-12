@@ -41,7 +41,7 @@ T8132 (both lists) and T8122 (its "ps-aon" list) carry no list: their driver
 reads every word the running board's own ADT marks in /arm-io/pmgr "ps-regs" at
 the probe (.ps_adt), and iBoot's tree leaves out what a board doesn't have.
 ADT_PROFILES names those: their header must not carry the list, and every board
-of that PMGR here must have a nonempty one.
+built for the profile must have a nonempty list without duplicate words.
 
 sleep-adt.json holds those per-board lists (and, for boards of a NAMED
 binding, the reg and word of each name the headers ask for) with the build
@@ -75,6 +75,7 @@ _spec = importlib.util.spec_from_file_location('sleep_dt_check', Path(__file__).
 _dt = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_dt)
 array = _dt.array
+DTBS = Path(_dt.DTS) / 'Makefile'
 
 # (header under drivers/soc/apple, u32 array, ADT pmgr compatible, reg index / block, boards)
 BINDINGS = [
@@ -599,6 +600,9 @@ def profile(text, name):
 def check_adt_profiles(root, boards):
     """Each ADT_PROFILES profile reads its lists from the ADT, and every board has them."""
     errors = []
+    # Use an independent board list so dropping a restore record cannot
+    # silently drop its check. Firmware variants build the same board twice.
+    targets = re.sub(r'#.*', '', (root / DTBS).read_text()).split()
     for header, name, compat, regs in ADT_PROFILES:
         body = profile((root / SOC / header).read_text(), name)
         if body is None:
@@ -609,13 +613,27 @@ def check_adt_profiles(root, boards):
         for reg in regs:
             if re.search(rf'\.{FIELDS[reg]}\s*=', body):
                 errors.append(f'{header}: {name} carries .{FIELDS[reg]}, which the probe reads from the ADT')
-        owners = sorted(b for b, v in boards.items() if v['pmgr'] == compat)
-        if not owners:
-            errors.append(f'{name}: no {compat} board in {DATA}')
-        for board in owners:
+        soc = compat.partition(',')[2]
+        expected = {t.removesuffix('.dtb').split('-')[1] for t in targets
+                    if t.startswith(soc + '-') and t.endswith('.dtb')}
+        if not expected:
+            errors.append(f'{name}: no {soc} board in {DTBS}')
+        owners = {b for b, v in boards.items() if v.get('pmgr') == compat}
+        for board in sorted(expected - owners):
+            errors.append(f'{name}: board {board} has no {compat} record in {DATA}')
+        # Keep checking restore boards even before their DTBs land.
+        for board in sorted(owners):
             for reg in regs:
-                if not boards[board]['ps'].get(str(reg)):
-                    errors.append(f'{name}: board {board} ADT {compat} marks no word in list {reg}')
+                where = f'{name}: board {board} ADT {compat} list {reg}'
+                words = boards[board].get('ps', {}).get(str(reg))
+                if not isinstance(words, list) or not words:
+                    errors.append(f'{where} has no words')
+                    continue
+                if any(not isinstance(w, str) or not re.fullmatch(r'0[xX][0-9a-fA-F]+', w) for w in words):
+                    errors.append(f'{where} has an invalid offset')
+                    continue
+                if len({int(w, 16) for w in words}) != len(words):
+                    errors.append(f'{where} repeats a word')
     return errors
 
 

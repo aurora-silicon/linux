@@ -433,8 +433,12 @@ the copy aura keeps in the `/reserved-memory` phram node labelled `adt`. The
 tree iBoot hands over leaves out the blocks a board doesn't have (J773g on
 27.2: 123 of the restore image's 158 `ps` words, 18 of its 20 `ps-aon` words),
 which no SoC-wide list can follow. `ADT_PROFILES` names those profiles: their
-header must carry no such list, and every board of that PMGR in
-`sleep-adt.json` must have a nonempty one.
+headers must carry no such list. For each profile the checker takes the board
+names from the Apple DTB Makefile and requires a matching PMGR record in
+`sleep-adt.json` for each board. It also checks any additional restore records
+for that PMGR. Each required list must be nonempty and free of duplicate
+offsets, just as the driver requires when it reads the live tree. The live
+and restore lists can differ.
 
 Regenerate with `sleep-adt-check.py --from-adt --build BUILD DeviceTree.bin...`
 using the im4p payloads (`ipsw extract --dtree`, then `ipsw img4 im4p

@@ -14,8 +14,10 @@ word of that name moved (named-adt-word) and a named board missing from the
 data (named-board); on T6030, the GPU block's AFR word moved (m3-gpu-word)
 and the AFR define moved out of the T6030_PS_GPU_ prefix into the reg-0 one
 (m3-gpu-prefix); a profile that reads its lists from the ADT given a table
-back (adt-table) or without its .ps_adt (adt-flag), and a board of such a
-profile whose ADT list is empty (adt-empty). For the M5 and A18 Pro lists
+back (adt-table) or without its .ps_adt (adt-flag), and a profile with an
+empty ADT list (adt-empty), missing board (adt-missing), wrong PMGR
+(adt-pmgr), repeated word (adt-repeat) or new DTB without data (adt-new).
+For the M5 and A18 Pro lists
 (ADT_WORDS): a word dropped (words-drop), repeated (words-repeat) or moved off
 the ADT's words (words-extra), a T6050 word dropped (t6050-drop), moved to
 another block (t6050-block) or a no_ps word dropped (t6050-no-ps), a listed
@@ -231,6 +233,25 @@ def adt_empty(t):
     return json.dumps(d)
 
 
+def adt_missing(t):
+    d = json.loads(t)
+    del d['boards']['j623']
+    return json.dumps(d)
+
+
+def adt_pmgr(t):
+    d = json.loads(t)
+    d['boards']['j434']['pmgr'] = 'pmgr1,t8132'
+    return json.dumps(d)
+
+
+def adt_repeat(t):
+    d = json.loads(t)
+    words = d['boards']['j624']['ps']['0']
+    words.append(f'0x{int(words[0], 16):08x}')
+    return json.dumps(d)
+
+
 def words_drop(t):
     return re.sub(r'(t8142_ps_all\[\] = \{[^}]*?)0x110, ', r'\1', t, count=1)
 
@@ -358,6 +379,10 @@ MUTATIONS = {'t6020-omit': (TABLE, t6020_row('')),
              'named-gpu-reg': (Path(chk.SOC) / 'sleep-t6030.h', named_gpu_reg),
              'adt-table': (Path(chk.SOC) / 'sleep-t8122.h', adt_table),
              'adt-flag': (Path(chk.SOC) / 'sleep.c', adt_flag),
+             'adt-new': (chk.DTBS, lambda t: t + 'dtb-$(CONFIG_ARCH_APPLE) += t8132-j999.dtb\n'),
+             'adt-missing': (Path(chk.DATA), adt_missing),
+             'adt-pmgr': (Path(chk.DATA), adt_pmgr),
+             'adt-repeat': (Path(chk.DATA), adt_repeat),
              'adt-empty': (Path(chk.DATA), adt_empty)}
 
 
@@ -375,7 +400,8 @@ def main():
         root = Path(tempfile.mkdtemp(prefix='sleep-adt-check-'))
         for rel in ({Path(chk.SOC) / h for h, *_ in chk.BINDINGS + chk.NAMED} |
                     {Path(chk.SOC) / h for h, *_ in chk.ADT_PROFILES + chk.ADT_WORDS} |
-                    {Path(chk.SOC) / h for h in ('sleep-t6050.h', 'sleep-t6050-common-power.inc', chk.T6020_TABLES)} | {Path(chk.DATA)}):
+                    {Path(chk.SOC) / h for h in ('sleep-t6050.h', 'sleep-t6050-common-power.inc', chk.T6020_TABLES)} |
+                    {Path(chk.DATA), chk.DTBS}):
             (root / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(ROOT / rel, root / rel)
         rel, fn = MUTATIONS[a.mutation]
