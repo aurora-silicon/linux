@@ -39,6 +39,7 @@ gp102_fan_config(struct nvkm_device *device, struct gp102_fan *fan, u8 *policy)
 	struct dcb_gpio_func pwm, tach;
 	struct bit_entry bit;
 	const u8 *c, *p;
+	u32 stop, pivot, rpm, period, spin_rpm, rise;
 	int ret;
 
 	if (!bios || !device->gpio || bios->version.major != 0x86 ||
@@ -55,8 +56,24 @@ gp102_fan_config(struct nvkm_device *device, struct gp102_fan *fan, u8 *policy)
 			       tach.line, pwm.log[0] & 1, fan->cooler, policy);
 	if (ret)
 		return ret;
-	if (get_unaligned_le16(p + 0x17) || !get_unaligned_le16(p + 0x1b))
+	/*
+	 * Zero tach readings occur on this board near the zero-RPM point,
+	 * even with nonzero duty. Require rotation once the interpolated
+	 * target reaches one revolution per policy period. This is a host
+	 * guard, independent of the PMU's filtered target and startup time.
+	 * Interpolate the first segment in S11.5 before rounding to degrees.
+	 */
+	stop = get_unaligned_le16(p + 0x15);
+	pivot = get_unaligned_le16(p + 0x19);
+	rpm = get_unaligned_le16(p + 0x1b);
+	period = get_unaligned_le16(p + 3);
+	if (get_unaligned_le16(p + 0x17) || !period)
 		return -EOPNOTSUPP;
+	spin_rpm = DIV_ROUND_UP(60U * MSEC_PER_SEC, period);
+	if (rpm < spin_rpm)
+		return -EOPNOTSUPP;
+	rise = DIV_ROUND_UP((pivot - stop) * spin_rpm, rpm);
+	WRITE_ONCE(fan->base.spin_temp, DIV_ROUND_UP(stop + rise, 32));
 	fan->stop_duty = p[0x11];
 	fan->pivot_duty = p[0x12];
 	return 0;

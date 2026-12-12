@@ -102,11 +102,11 @@ static s64 fake_step_ms = 1000;
 static ktime_t ktime_get(void) { fake_now_ms += fake_step_ms; return fake_now_ms; }
 static s64 ktime_ms_delta(ktime_t a, ktime_t b) { return a - b; }
 
-struct nvkm_therm { bool degraded, zero_rpm; int temp; };
+struct nvkm_therm { bool degraded, zero_rpm; int temp, spin_temp; };
 static bool nvkm_therm_fan_degraded(struct nvkm_therm *t, int temp)
 {
 	assert(temp >= 0);
-	return t->degraded || (t->zero_rpm && temp >= 55);
+	return t->degraded || (t->zero_rpm && temp >= t->spin_temp);
 }
 typedef uint64_t u64;
 #define GP100_PWR_STEP_KHZ 100000U
@@ -223,9 +223,9 @@ static void test_guard_fault_recovery(void)
 {
 	struct nvkm_therm samples[] = {
 		{ .temp = -ENODEV },
-		{ .temp = 55, .zero_rpm = true },
+		{ .temp = 55, .zero_rpm = true, .spin_temp = 55 },
 		{ .temp = 48, .degraded = true },
-		{ .temp = 54, .zero_rpm = true }, /* ordinary power cap only */
+		{ .temp = 54, .zero_rpm = true, .spin_temp = 55 }, /* ordinary power cap only */
 	};
 	struct nvkm_bios bios = { .ceiling = HWMAX };
 	struct nvkm_device dev = { .bios = &bios, .volt = &bios };

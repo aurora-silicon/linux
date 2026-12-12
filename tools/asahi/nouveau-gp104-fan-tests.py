@@ -24,7 +24,7 @@ MUTATIONS = {
     "ignore-duty-loss": ("if (duty >= fan->floor)", "if (true)"),
     "ignore-manual-stall": ("fan->floor > fan->stop_duty || ", ""),
     "delay-spin-check": ("if (percent > fan->stop_duty)", "if (false)"),
-    "ignore-hot-stall": ("temp >= 55 || ", ""),
+    "ignore-hot-stall": ("temp >= READ_ONCE(fan->spin_temp) || ", ""),
     "ignore-feedback-regression": ("timestamp < fan->timestamp", "false"),
     "ignore-cooler-set": (
         "ret = gp102_fan_rpc(fan, GP102_FAN_COOLER_SET, fan->cooler, 80, false);",
@@ -87,6 +87,8 @@ typedef uint64_t u64;
 #define BIT(i) (1U << (i))
 #define max(x,y) ((x) > (y) ? (x) : (y))
 #define DIV_ROUND_CLOSEST(x,d) (((x) + (d) / 2) / (d))
+#define DIV_ROUND_UP(x,d) (((x) + (d) - 1) / (d))
+#define MSEC_PER_SEC 1000
 #define container_of(p,t,m) ((t *)((char *)(p) - offsetof(t, m)))
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x,v) ((x) = (v))
@@ -362,6 +364,7 @@ static void test_encode(void)
 	fixture();
 	assert(!gp102_fan_config(&device, &fan, policy));
 	assert(fan.stop_duty == 25 && fan.pivot_duty == 50);
+	assert(fan.base.spin_temp == 37); /* 32 + 240 / 50, rounded up */
 	assert(cs[0] == 2 && cs[6] && cs[7] == 4 && cs[8] == 13);
 	assert(get_unaligned_le32(cs + 0x0c) == 320 && get_unaligned_le32(cs + 0x10) == 3200);
 	assert(get_unaligned_le32(cs + 0x14) == 16384 && get_unaligned_le32(cs + 0x1c) == 1500);
@@ -373,6 +376,15 @@ static void test_encode(void)
 	assert(get_unaligned_le32(ps + 0x34) == 512 * 256);
 	assert(get_unaligned_le32(ps + 0x40) == 50 * 256);
 
+	put_unaligned_le16(150, bios.data + 0xb5 + 3);
+	assert(!gp102_fan_config(&device, &fan, policy));
+	assert(fan.base.spin_temp == 40); /* 400 RPM at 150 ms */
+	put_unaligned_le16(0, bios.data + 0xb5 + 3);
+	assert(!start() && !mock.calls);
+	fixture();
+	put_unaligned_le16(239, bios.data + 0xb5 + 0x1b);
+	assert(!start() && !mock.calls);
+	fixture();
 	crc_mismatch = true;
 	assert(!start() && !mock.calls);
 	crc_mismatch = false;
@@ -511,7 +523,11 @@ static void test_hwmon(void)
 
 	fixture();
 	assert(!nouveau_pwm_read(&hw, hwmon_pwm_input, 0, &val) && val == 77);
+	/* Shift the synthetic RPM curve by 12 C. Keep its 50 RPM/C slope. */
+	for (int i = 0; i < 3; i++)
+		put_unaligned_le16((44 + 32 * i) * 32, bios.data + 0xb5 + 0x15 + i * 4);
 	assert(!start());
+	assert(pmu.fan->spin_temp == 49);
 	assert(!nouveau_pwm_read(&hw, hwmon_pwm_enable, 0, &val) && val == 2);
 	assert(!nouveau_pwm_read(&hw, hwmon_pwm_input, 0, &val) && val == 25);
 	assert(gp100_therm_fan_sense(&therm) == 840);
@@ -537,7 +553,7 @@ static void test_hwmon(void)
 	mock.rpm = 0;
 	poll_once();
 	assert(gp100_therm_fan_sense(&therm) == 0 && !gp100_clk_therm_fault(&therm, 48, 83));
-	assert(gp100_clk_therm_fault(&therm, 55, 83));
+	assert(gp100_clk_therm_fault(&therm, 49, 83));
 	assert(gp100_clk_therm_fault(&therm, -ENODEV, 83));
 	assert(!control(true, 1));
 	for (int i = 0; i <= 10; i++) {
