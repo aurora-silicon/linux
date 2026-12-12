@@ -645,3 +645,55 @@ int main(void)
 }
 '''
     return prefix
+
+
+def hdmi_audio_rates(root):
+    """Check the firmware's signed 64-bit StreamSampleRate against ALSA."""
+    import rate
+
+    source = (root / 'drivers/gpu/drm/apple/parser.c').read_text()
+    header = (root / 'drivers/gpu/drm/apple/parser.h').read_text()
+    native = (root / 'sound/core/pcm_native.c').read_text()
+    misc = (root / 'sound/core/pcm_misc.c').read_text()
+    fixture = rate.parser_fixture(root)
+    unit = fixture['prefix'].split('struct drm_display_mode {', 1)[0] + r"""
+#define SNDRV_PCM_RATE_KNOT (1U << 31)
+struct snd_pcm_hw_constraint_list { unsigned int count; const unsigned int *list; };
+"""
+    unit += block(native, 'static const unsigned int rates[] =') + ';\n'
+    unit += block(native, 'const struct snd_pcm_hw_constraint_list snd_pcm_known_rates =') + ';\n'
+    unit += block(misc, 'unsigned int snd_pcm_rate_to_rate_bit(') + '\n'
+    unit += block(header, 'struct dcp_parse_ctx {') + ';\n'
+    unit += source[source.index('enum dcp_parse_type {'):source.index('static const void *parse_bytes')]
+    for marker in ('static const void *parse_bytes(', 'static const struct dcp_parse_tag *parse_tag(',
+                   'static const struct dcp_parse_tag *parse_tag_of_type(', 'static int parse_int_bound(',
+                   'static int parse_int(', 'static int parse_sample_rate_bit('):
+        unit += block(source, marker) + '\n'
+    return unit + r"""
+int main(void)
+{
+    const s64 hdmi[] = { 32000, 44100, 48000, 88200, 96000, 176400, 192000 };
+    const s64 offsets[] = { 0, 1LL << 32, -(1LL << 32) };
+    u32 wire[3] = { (4U << 24) | 8 };
+    unsigned int bit;
+
+    for (unsigned int i = 0; i < ARRAY_SIZE(hdmi); i++) {
+        for (unsigned int j = 0; j < ARRAY_SIZE(offsets); j++) {
+            struct dcp_parse_ctx ctx = { .blob = wire, .len = sizeof(wire) };
+            s64 rate = hdmi[i] + offsets[j];
+            memcpy(wire + 1, &rate, sizeof(rate));
+            bit = ~0U;
+            assert(!parse_sample_rate_bit(&ctx, &bit) && ctx.pos == sizeof(wire));
+            assert(bit == (j ? 0 : snd_pcm_rate_to_rate_bit(hdmi[i])));
+        }
+    }
+    struct dcp_parse_ctx ctx = { .blob = wire, .len = sizeof(wire) };
+    s64 unknown = 12345;
+    memcpy(wire + 1, &unknown, sizeof(unknown));
+    assert(!parse_sample_rate_bit(&ctx, &bit) && !bit);
+    ctx.pos = 0;
+    ctx.len--;
+    assert(parse_sample_rate_bit(&ctx, &bit) == -EINVAL);
+    return 0;
+}
+"""

@@ -2305,6 +2305,12 @@ static int parse_sample_rate_bit(struct dcp_parse_ctx *handle, unsigned int *rat
 	if (ret)
 		return ret;
 
+	/* Do not truncate an unknown 64-bit rate into a supported ALSA rate. */
+	if (rate < 0 || rate > U32_MAX) {
+		*ratebit = 0;
+		return 0;
+	}
+
 	*ratebit = snd_pcm_rate_to_rate_bit(rate);
 	if (*ratebit == SNDRV_PCM_RATE_KNOT) {
 		/*
