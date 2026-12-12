@@ -259,9 +259,10 @@ static unsigned int max_write_size = 0;
 module_param(max_write_size, uint, 0644);
 MODULE_PARM_DESC(max_write_size, "Maximum size of a write request");
 
-static bool inline_bulk_writes = true;
+static bool inline_bulk_writes;
 module_param(inline_bulk_writes, bool, 0644);
-MODULE_PARM_DESC(inline_bulk_writes, "Allow inline encryption of bulk writes on devices that request it");
+MODULE_PARM_DESC(inline_bulk_writes,
+		 "Encrypt eligible bulk writes inline (default: off)");
 
 static unsigned get_max_request_sectors(struct dm_target *ti, struct bio *bio, bool no_split)
 {
