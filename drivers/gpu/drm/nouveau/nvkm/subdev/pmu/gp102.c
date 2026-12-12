@@ -516,7 +516,15 @@ gp102_pmu_vfe_fuse_seg(struct gp102_pmu *gp102, u32 off,
 static bool
 gp102_pmu_vfe_fuse_valid(const struct nvbios_vfe_fuse *fuse, u32 ver, u32 raw, s32 val)
 {
-	if (!fuse->is_signed && raw >= BIT_ULL(fuse->val.hi - fuse->val.lo + 1))
+	/*
+	 * Only unsigned, unity-scale readings have a verified conversion.
+	 * Widen before adding the signed offset so a wrap cannot turn an
+	 * inconsistent reply into an apparently valid speed bin.
+	 */
+	if (fuse->is_signed || fuse->scale != 0x1000)
+		return false;
+	if (raw >= BIT_ULL(fuse->val.hi - fuse->val.lo + 1) ||
+	    (s64)raw + fuse->offset != val)
 		return false;
 
 	return (ver & 0xff) == fuse->expected_ver && !(ver & 0xff00) &&

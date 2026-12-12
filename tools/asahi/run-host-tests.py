@@ -144,7 +144,8 @@ ASAHI_TESTS = {
     'nouveau-gp10x-vfe-fuse-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('round-integer', 'cache-rounded',
                                    'accept-low', 'partial-field',
-                                   'short-reg-table', 'raw-width',
+                                   'short-reg-table', 'raw-width', 'ignore-scaling',
+                                   'ignore-effective', 'signed-reply', 'wrap-offset',
                                    'map-after-set', 'read-after-status',
                                    'skip-type-check', 'ignore-override',
                                    'vfield-any-id', 'vfield-any-reg',

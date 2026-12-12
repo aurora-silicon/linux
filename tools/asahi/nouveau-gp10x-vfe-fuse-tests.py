@@ -28,7 +28,19 @@ MUTATIONS = {
         "(u32)rcnt * resz > bios->size - rtbl - 3", "false",
     ),
     "raw-width": (
-        "!fuse->is_signed && raw >= BIT_ULL", "false && raw >= BIT_ULL",
+        "raw >= BIT_ULL(fuse->val.hi - fuse->val.lo + 1) ||", "",
+    ),
+    "wrap-offset": (
+        "(s64)raw + fuse->offset != val", "(s32)(raw + fuse->offset) != val",
+    ),
+    "ignore-scaling": (
+        "fuse->scale != 0x1000", "false",
+    ),
+    "ignore-effective": (
+        "(s64)raw + fuse->offset != val", "false",
+    ),
+    "signed-reply": (
+        "fuse->is_signed || fuse->scale", "false || fuse->scale",
     ),
     "skip-type-check": (
         "\tif (nvbios_rd08(bios, v + 0x00) != NVBIOS_VFE_VAR_FUSE)\n\t\treturn -EINVAL;\n",
@@ -431,8 +443,23 @@ static void test_fuse_parse(void)
 	assert(gp102_pmu_vfe_fuse_valid(&fuse, 1, 1800, 1797));
 	assert(!gp102_pmu_vfe_fuse_valid(&fuse, 2, 1800, 1797));
 	assert(!gp102_pmu_vfe_fuse_valid(&fuse, 0x101, 1800, 1797));
+	assert(!gp102_pmu_vfe_fuse_valid(&fuse, 1, 1800, 2082));
+	fuse.offset = 1797;
 	assert(!gp102_pmu_vfe_fuse_valid(&fuse, 1, 0, 1797));
+	fuse.offset = 1797 - 4096;
 	assert(!gp102_pmu_vfe_fuse_valid(&fuse, 1, 4096, 1797));
+	fuse.offset = -3;
+	fuse.scale = 0x800;
+	assert(!gp102_pmu_vfe_fuse_valid(&fuse, 1, 1800, 1797));
+	fuse.scale = 0x1000;
+	fuse.is_signed = true;
+	assert(!gp102_pmu_vfe_fuse_valid(&fuse, 1, 1800, 1797));
+	fuse.is_signed = false;
+	fuse.val.hi = 31;
+	fuse.offset = 1798;
+	assert(!gp102_pmu_vfe_fuse_valid(&fuse, 1, U32_MAX, 1797));
+	fuse.offset = -3;
+	assert(gp102_pmu_vfe_fuse_valid(&fuse, 1, 1800, 1797));
 	assert(!gp102_pmu_vfe_fuse_valid(&fuse, 1, 2086, 2083));
 
 	/* A read outside the curve's range is refused, not rounded into it. */
