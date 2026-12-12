@@ -1938,6 +1938,18 @@ static bool dcp_hdmi_converter_set(struct apple_dcp *dcp, bool on)
 }
 
 /*
+ * Power the converter down for a firmware-driven sleep and record it as off,
+ * so the connect on resume knows the converter is cold-booting and skips the
+ * 2 s wait for link configuration.
+ */
+void dcp_fabric_hdmi_converter_sleep_off(struct apple_dcp *dcp)
+{
+	if (!dcp->dp2hdmi_pwren)
+		return;
+	dcp_hdmi_converter_set(dcp, false);
+}
+
+/*
  * An HDMI display is about to be connected: power its converter if it was
  * down, and return true if it was. It needs a little over two seconds to
  * boot, longer than the connect's wait for the link configuration, so that

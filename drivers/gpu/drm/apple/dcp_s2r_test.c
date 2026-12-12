@@ -988,8 +988,37 @@ static void dcp_s2r_remove_unregisters_pm_notifiers(struct kunit *test)
 #endif
 }
 
+/*
+ * T6000's external DCPs lose their power in a deep sleep as the internal one does: both
+ * are stopped for it (hw.sleep_13_5), and only the external one, which has no panel,
+ * gives its DPTX link back first.
+ */
+static void dcp_s2r_t6000_dcpext_sleep_13_5(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+
+	dcp->hw = apple_dcp_hw_t6000_dcpext;
+	KUNIT_EXPECT_TRUE(test, dcp->hw.sleep_13_5);
+	KUNIT_EXPECT_TRUE(test, dcp->hw.sleep_dp2hdmi_off);
+	/* Not the 13.5 restart path, which has no T6000 layout. */
+	KUNIT_EXPECT_FALSE(test, dcp_s2r_13_5_is_ext(dcp));
+	KUNIT_EXPECT_TRUE(test, dcp_sleep_13_5_ext(dcp));
+	/* A refused sleep power-cycles it and starts it with an IOP init, as the panel's. */
+	KUNIT_EXPECT_TRUE(test, dcp_sleep_13_5_cold(dcp));
+
+	dcp->hw = apple_dcp_hw_t6000;
+	dcp->panel.width_mm = 302;
+	KUNIT_EXPECT_TRUE(test, dcp->hw.sleep_13_5);
+	KUNIT_EXPECT_FALSE(test, dcp_sleep_13_5_ext(dcp));
+	KUNIT_EXPECT_TRUE(test, dcp_sleep_13_5_cold(dcp));
+}
+
 static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_south_pmgr_layout),
+	KUNIT_CASE(dcp_s2r_t6000_dcpext_sleep_13_5),
 	KUNIT_CASE(dcp_s2r_t8103_13_5_layout),
 	KUNIT_CASE(dcp_s2r_t8103_13_5_resume_order),
 	KUNIT_CASE(dcp_s2r_t8103_13_5_resume_dart_fail),
