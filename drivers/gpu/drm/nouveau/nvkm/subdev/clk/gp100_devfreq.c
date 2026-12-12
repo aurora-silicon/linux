@@ -10,13 +10,19 @@
 #include <linux/math64.h>
 #include <linux/pm_opp.h>
 #include <linux/slab.h>
+#include <linux/workqueue.h>
 
+#include <core/option.h>
 #include <subdev/clk.h>
+#include <subdev/fb.h>
 
 #include "nouveau_drv.h"
 #include "gp100.h"
 
 #define GP100_PMU_BUSY_NORM_MAX		1000U
+#define GP100_MCLK_IDLE_PARK_MS		3000U
+#define GP100_MCLK_IDLE_NORM_MAX	50U
+#define GP100_MCLK_WAKE_NORM_MIN	100U
 
 #define GP100_PMU_IDLE_CNTR_TOTAL	0U
 #define GP100_PMU_IDLE_CNTR_BUSY	4U
@@ -35,19 +41,60 @@
 #define GP100_PMU_IDLE_CTRL_ALWAYS	0x3U
 #define GP100_PMU_IDLE_MASK_GR_CE2	(BIT(0) | BIT(21))
 
-#define GP100_DEVFREQ_MAX_OPPS		12U
+#define GP100_DEVFREQ_MAX_OPPS		32U
+#define GP100_DEVFREQ_PLL_STEP_KHZ	250000U
 
 struct gp100_devfreq {
 	struct devfreq *devfreq;
 	struct nvkm_clk *clk;
 	struct devfreq_dev_profile profile;
 	struct devfreq_simple_ondemand_data gov_data;
+	struct work_struct stop_work;
+	atomic_t stop_queued;
 	unsigned long opp_hz[GP100_DEVFREQ_MAX_OPPS];
 	unsigned int nr_opps;
+	unsigned long min_hz;
 	ktime_t busy_time;
 	ktime_t total_time;
 	ktime_t last_update;
+	u32 last_norm;
+	u32 last_dt_ms;
+	u32 mclk_idle_ms;
+	bool idle_mclk_enabled;
+	bool mclk_parked;
 };
+
+enum gp100_mclk_idle_action {
+	GP100_MCLK_IDLE_NONE = 0,
+	GP100_MCLK_IDLE_PARK,
+	GP100_MCLK_IDLE_UNPARK,
+};
+
+static enum gp100_mclk_idle_action
+gp100_devfreq_idle_mclk_step(u32 *idle_ms, bool parked, bool pinned,
+			     bool disp_active, bool at_min_freq,
+			     u32 busy_norm, u32 dt_ms)
+{
+	if (pinned || disp_active || !at_min_freq ||
+	    busy_norm >= GP100_MCLK_WAKE_NORM_MIN) {
+		*idle_ms = 0;
+		return parked ? GP100_MCLK_IDLE_UNPARK : GP100_MCLK_IDLE_NONE;
+	}
+
+	if (busy_norm <= GP100_MCLK_IDLE_NORM_MAX) {
+		u32 add = min_t(u32, dt_ms, 500U);
+
+		if (*idle_ms < GP100_MCLK_IDLE_PARK_MS)
+			*idle_ms = min_t(u32, *idle_ms + add,
+					 GP100_MCLK_IDLE_PARK_MS);
+		if (!parked && *idle_ms >= GP100_MCLK_IDLE_PARK_MS)
+			return GP100_MCLK_IDLE_PARK;
+	} else {
+		*idle_ms = 0;
+	}
+
+	return GP100_MCLK_IDLE_NONE;
+}
 
 static struct gp100_devfreq *
 dev_to_gp100_devfreq(struct device *dev)
@@ -63,6 +110,34 @@ dev_to_gp100_devfreq(struct device *dev)
 		return NULL;
 
 	return gp100_clk_get_devfreq(nvkm_clk(subdev));
+}
+
+static void
+gp100_devfreq_stop_work(struct work_struct *work)
+{
+	struct gp100_devfreq *df = container_of(work, struct gp100_devfreq,
+						stop_work);
+	struct devfreq *devfreq = READ_ONCE(df->devfreq);
+
+	if (!IS_ERR_OR_NULL(devfreq))
+		devfreq_suspend_device(devfreq);
+}
+
+/*
+ * The devfreq monitor keeps polling until gp100_clk_fini() removes it, which
+ * on a surprise removal only happens late in the driver remove. Once the GPU
+ * is gone, stop the monitor (it cannot be suspended from its own callback)
+ * instead of failing every poll.
+ */
+static bool
+gp100_devfreq_lost(struct gp100_devfreq *df)
+{
+	if (!gp100_clk_device_lost(df->clk))
+		return false;
+
+	if (!atomic_xchg(&df->stop_queued, 1))
+		schedule_work(&df->stop_work);
+	return true;
 }
 
 static void
@@ -98,6 +173,7 @@ gp100_devfreq_reset(struct gp100_devfreq *df)
 		  GP100_PMU_IDLE_COUNT_RESET);
 	nvkm_wr32(device, GP100_PMU_IDLE_INTR_STATUS, 1);
 
+	gp100_clk_take_busy_ns(df->clk);
 	df->busy_time = 0;
 	df->total_time = 0;
 	df->last_update = ktime_get();
@@ -107,11 +183,16 @@ static void
 gp100_devfreq_update_util(struct gp100_devfreq *df)
 {
 	struct nvkm_device *device = df->clk->subdev.device;
-	u64 busy_cycles, total_cycles;
-	u32 intr_status, norm;
+	u64 busy_cycles, total_cycles, fence_ns;
+	u32 intr_status, norm, fence_norm = 0;
 	ktime_t now = ktime_get();
 
 	df->total_time = ktime_us_delta(now, df->last_update);
+	fence_ns = gp100_clk_take_busy_ns(df->clk);
+	if (df->total_time > 0)
+		fence_norm = (u32)min_t(u64, GP100_PMU_BUSY_NORM_MAX,
+					div64_u64(fence_ns * GP100_PMU_BUSY_NORM_MAX,
+						  (u64)df->total_time * 1000U));
 
 	busy_cycles = nvkm_rd32(device,
 				GP100_PMU_IDLE_COUNT(GP100_PMU_IDLE_CNTR_BUSY)) &
@@ -136,7 +217,20 @@ gp100_devfreq_update_util(struct gp100_devfreq *df)
 				      total_cycles);
 	}
 
+	/*
+	 * The PMU counter only sees the graphics and copy engines. A client
+	 * that waits for each job (latency-bound) also waits on the front
+	 * end, host and completion path, which run slower at low clocks
+	 * without showing up there, so its engine load stays low at every
+	 * clock while its throughput still scales with the clock. Count the
+	 * time any waited-on fence is outstanding as busy as well, as the
+	 * panfrost/lima devfreq code does with jobs in flight.
+	 */
+	norm = max(norm, fence_norm);
+
 	df->busy_time = div_u64(df->total_time * norm, GP100_PMU_BUSY_NORM_MAX);
+	df->last_norm = norm;
+	df->last_dt_ms = (u32)min_t(u64, div_u64(df->total_time, 1000U), 500U);
 	df->last_update = now;
 }
 
@@ -187,7 +281,7 @@ gp100_devfreq_get_cur_freq(struct device *dev, unsigned long *freq)
 	struct gp100_devfreq *df = dev_to_gp100_devfreq(dev);
 	int gpc2_khz;
 
-	if (!df)
+	if (!df || gp100_devfreq_lost(df))
 		return -ENODEV;
 
 	gpc2_khz = nvkm_clk_read(df->clk, nv_clk_src_gpc);
@@ -199,24 +293,87 @@ gp100_devfreq_get_cur_freq(struct device *dev, unsigned long *freq)
 	return 0;
 }
 
+static void
+gp100_devfreq_apply_idle_mclk(struct gp100_devfreq *df,
+			      enum gp100_mclk_idle_action action)
+{
+	struct nvkm_device *device = df->clk->subdev.device;
+	struct nvkm_ram *ram;
+	int ret;
+
+	if (action == GP100_MCLK_IDLE_NONE || !df->idle_mclk_enabled ||
+	    !device->fb || !device->fb->ram)
+		return;
+
+	ram = device->fb->ram;
+	if (action == GP100_MCLK_IDLE_UNPARK) {
+		ret = gp100_ram_set_idle_park(ram, false);
+		if (!ret) {
+			df->mclk_parked = false;
+		} else if (ret != -EBUSY) {
+			df->mclk_parked = false;
+			df->idle_mclk_enabled = false;
+		}
+	} else if (action == GP100_MCLK_IDLE_PARK) {
+		ret = gp100_ram_set_idle_park(ram, true);
+		if (!ret)
+			df->mclk_parked = true;
+		else if (ret == -EBUSY)
+			df->mclk_idle_ms = 0;
+		else
+			df->idle_mclk_enabled = false;
+	}
+}
+
 static int
 gp100_devfreq_target(struct device *dev, unsigned long *freq, u32 flags)
 {
 	struct gp100_devfreq *df = dev_to_gp100_devfreq(dev);
+	struct nvkm_device *device;
 	struct nvkm_clk *base;
+	enum gp100_mclk_idle_action mclk_act = GP100_MCLK_IDLE_NONE;
 	u32 gpc2_req_khz, actual_khz = 0;
+	bool pinned;
 	int ret;
 
-	if (!df)
+	if (!df || gp100_devfreq_lost(df))
 		return -ENODEV;
 
 	base = df->clk;
+	device = base->subdev.device;
+	pinned = gp100_clk_is_pinned(base);
+
+	if (df->idle_mclk_enabled && device->fb && device->fb->ram) {
+		struct nvkm_ram *ram = device->fb->ram;
+		bool disp_active = gp100_ram_display_active(device);
+
+		/*
+		 * Channel allocation, job submission, and atomic modeset
+		 * unpark synchronously before work hits the GPU; resync local
+		 * state from RAM first.
+		 */
+		df->mclk_parked = gp100_ram_is_idle_parked(ram);
+		if (!gp100_ram_idle_park_supported(ram)) {
+			df->idle_mclk_enabled = false;
+			df->mclk_parked = false;
+		} else {
+			mclk_act = gp100_devfreq_idle_mclk_step(&df->mclk_idle_ms,
+								df->mclk_parked,
+								pinned,
+								disp_active,
+								*freq <= df->min_hz,
+								df->last_norm,
+								df->last_dt_ms);
+			if (mclk_act == GP100_MCLK_IDLE_UNPARK)
+				gp100_devfreq_apply_idle_mclk(df, mclk_act);
+		}
+	}
 
 	/*
 	 * Respect an explicit user pstate pin for the active power source
 	 * only, while keeping the thermal and live VFE ceiling guard running.
 	 */
-	if (gp100_clk_is_pinned(base)) {
+	if (pinned) {
 		gp100_clk_enforce_guard(base);
 		ret = gp100_devfreq_get_cur_freq(dev, freq);
 		if (!ret)
@@ -238,6 +395,10 @@ gp100_devfreq_target(struct device *dev, unsigned long *freq, u32 flags)
 
 	*freq = gp100_devfreq_account_opp(df,
 					  (unsigned long)actual_khz * 500UL);
+
+	if (mclk_act == GP100_MCLK_IDLE_PARK && *freq <= df->min_hz)
+		gp100_devfreq_apply_idle_mclk(df, mclk_act);
+
 	return 0;
 }
 
@@ -313,6 +474,7 @@ gp100_devfreq_init(struct nvkm_clk *base, struct gp100_devfreq **pdevfreq)
 		return -ENOMEM;
 
 	df->clk = base;
+	INIT_WORK(&df->stop_work, gp100_devfreq_stop_work);
 
 	/*
 	 * Register every selectable SPPLL0 half-step divider down to
@@ -338,6 +500,44 @@ gp100_devfreq_init(struct nvkm_clk *base, struct gp100_devfreq **pdevfreq)
 	if (boot_khz >= GP100_GPC2CLK_MIN_KHZ && boot_khz <= max_khz)
 		gp100_devfreq_add_opp_khz(df, device->dev, boot_khz, max_khz);
 
+	/*
+	 * Register evenly spaced GPCPLL OPPs above SPPLL0 up to the VBIOS
+	 * maximum, always keeping the VBIOS base point and top VBIOS boost
+	 * rung distinct (>2% gap).
+	 */
+	if (max_khz > sppll0_khz) {
+		u32 top_khz = gp100_clk_snap_gpcpll_khz(base, max_khz);
+		u32 base_khz = gp100_clk_base_gpc_khz(base);
+		u32 base_snap = 0;
+		u32 start_khz = sppll0_khz + GP100_DEVFREQ_PLL_STEP_KHZ;
+		u32 khz;
+
+		if (!top_khz)
+			top_khz = max_khz;
+
+		if (base_khz > sppll0_khz && base_khz <= top_khz) {
+			base_snap = gp100_clk_snap_gpcpll_khz(base, base_khz);
+			if (base_snap > sppll0_khz && base_snap <= top_khz)
+				gp100_devfreq_add_opp_khz(df, device->dev,
+							  base_snap, max_khz);
+		}
+
+		for (khz = start_khz; khz < top_khz;
+		     khz += GP100_DEVFREQ_PLL_STEP_KHZ) {
+			u32 snapped = gp100_clk_snap_gpcpll_khz(base, khz);
+
+			if (!snapped || snapped <= sppll0_khz)
+				continue;
+			/* Leave >=3% margin below top_khz so top_khz stays distinct. */
+			if ((top_khz - snapped) * 100U < top_khz * 3U)
+				continue;
+			gp100_devfreq_add_opp_khz(df, device->dev, snapped,
+						  max_khz);
+		}
+
+		gp100_devfreq_add_opp_khz(df, device->dev, top_khz, max_khz);
+	}
+
 	if (!df->nr_opps) {
 		kfree(df);
 		return 0;
@@ -347,6 +547,10 @@ gp100_devfreq_init(struct nvkm_clk *base, struct gp100_devfreq **pdevfreq)
 		min_hz = min(min_hz, df->opp_hz[i]);
 		max_hz = max(max_hz, df->opp_hz[i]);
 	}
+	df->min_hz = min_hz;
+	df->idle_mclk_enabled =
+		nvkm_boolopt(device->cfgopt, "NvGp100IdleMclk", true) &&
+		device->fb && gp100_ram_idle_park_supported(device->fb->ram);
 
 	gp100_pmu_init_idle_counters(device);
 	gp100_devfreq_reset(df);
@@ -360,7 +564,7 @@ gp100_devfreq_init(struct nvkm_clk *base, struct gp100_devfreq **pdevfreq)
 			cur_khz = actual_khz;
 	}
 	df->profile.timer = DEVFREQ_TIMER_DELAYED;
-	df->profile.polling_ms = 50;
+	df->profile.polling_ms = 100;
 	df->profile.initial_freq =
 		gp100_devfreq_account_opp(df, (cur_khz > 0)
 					      ? (unsigned long)cur_khz * 500UL
@@ -381,6 +585,7 @@ gp100_devfreq_init(struct nvkm_clk *base, struct gp100_devfreq **pdevfreq)
 		long err = PTR_ERR(df->devfreq);
 
 		*pdevfreq = NULL;
+		disable_work_sync(&df->stop_work);
 		dev_pm_opp_remove_all_dynamic(device->dev);
 		kfree(df);
 		nvkm_debug(subdev, "devfreq unavailable (%ld); manual pstate still active\n",
@@ -388,8 +593,9 @@ gp100_devfreq_init(struct nvkm_clk *base, struct gp100_devfreq **pdevfreq)
 		return 0;
 	}
 
-	nvkm_info(subdev, "devfreq enabled (simple_ondemand, core %lu..%lu MHz)\n",
-		  min_hz / 1000000UL, max_hz / 1000000UL);
+	nvkm_info(subdev, "devfreq enabled (simple_ondemand, core %lu..%lu MHz%s)\n",
+		  min_hz / 1000000UL, max_hz / 1000000UL,
+		  df->idle_mclk_enabled ? ", idle MCLK park" : "");
 	return 0;
 }
 
@@ -402,6 +608,14 @@ gp100_devfreq_fini(struct nvkm_clk *base, struct gp100_devfreq **pdevfreq)
 		return;
 
 	*pdevfreq = NULL;
+	/*
+	 * A callback that looked up df before it was unpublished can still
+	 * queue stop_work until devfreq_remove_device() has drained it.
+	 * Disable (not just cancel) the work first: an in-flight stop_work
+	 * finishes while df->devfreq is still registered, and any later
+	 * schedule_work() is a no-op, so nothing runs after kfree(df).
+	 */
+	disable_work_sync(&df->stop_work);
 	if (df->devfreq)
 		devfreq_remove_device(df->devfreq);
 	if (base->subdev.device->dev)

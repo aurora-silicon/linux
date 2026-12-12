@@ -2127,7 +2127,7 @@ nv132_chipset = {
 	.ltc      = { 0x00000001, gp102_ltc_new },
 	.mc       = { 0x00000001, gp100_mc_new },
 	.mmu      = { 0x00000001, gp100_mmu_new },
-	.therm    = { 0x00000001, gp100_therm_new },
+	.therm    = { 0x00000001, gp102_therm_new },
 	.pci      = { 0x00000001, gp100_pci_new },
 	.pmu      = { 0x00000001, gp102_pmu_new },
 	.privring = { 0x00000001, gm200_privring_new },
@@ -2164,7 +2164,7 @@ nv134_chipset = {
 	.ltc      = { 0x00000001, gp102_ltc_new },
 	.mc       = { 0x00000001, gp100_mc_new },
 	.mmu      = { 0x00000001, gp100_mmu_new },
-	.therm    = { 0x00000001, gp100_therm_new },
+	.therm    = { 0x00000001, gp102_therm_new },
 	.pci      = { 0x00000001, gp100_pci_new },
 	.pmu      = { 0x00000001, gp102_pmu_new },
 	.privring = { 0x00000001, gm200_privring_new },
@@ -2201,7 +2201,7 @@ nv136_chipset = {
 	.ltc      = { 0x00000001, gp102_ltc_new },
 	.mc       = { 0x00000001, gp100_mc_new },
 	.mmu      = { 0x00000001, gp100_mmu_new },
-	.therm    = { 0x00000001, gp100_therm_new },
+	.therm    = { 0x00000001, gp102_therm_new },
 	.pci      = { 0x00000001, gp100_pci_new },
 	.pmu      = { 0x00000001, gp102_pmu_new },
 	.privring = { 0x00000001, gm200_privring_new },
@@ -2238,7 +2238,7 @@ nv137_chipset = {
 	.ltc      = { 0x00000001, gp102_ltc_new },
 	.mc       = { 0x00000001, gp100_mc_new },
 	.mmu      = { 0x00000001, gp100_mmu_new },
-	.therm    = { 0x00000001, gp100_therm_new },
+	.therm    = { 0x00000001, gp102_therm_new },
 	.pci      = { 0x00000001, gp100_pci_new },
 	.pmu      = { 0x00000001, gp102_pmu_new },
 	.privring = { 0x00000001, gm200_privring_new },
@@ -2275,7 +2275,7 @@ nv138_chipset = {
 	.ltc      = { 0x00000001, gp102_ltc_new },
 	.mc       = { 0x00000001, gp100_mc_new },
 	.mmu      = { 0x00000001, gp100_mmu_new },
-	.therm    = { 0x00000001, gp100_therm_new },
+	.therm    = { 0x00000001, gp102_therm_new },
 	.pci      = { 0x00000001, gp100_pci_new },
 	.pmu      = { 0x00000001, gp102_pmu_new },
 	.privring = { 0x00000001, gm200_privring_new },
@@ -3188,7 +3188,10 @@ nvkm_device_ctor(const struct nvkm_device_func *func,
 	mmio_base = device->func->resource_addr(device, NVKM_BAR0_PRI);
 	mmio_size = device->func->resource_size(device, NVKM_BAR0_PRI);
 
-	device->pri = ioremap(mmio_base, mmio_size);
+	if (nvkm_device_bar_nonposted(device, NVKM_BAR0_PRI))
+		device->pri = ioremap_np(mmio_base, mmio_size);
+	else
+		device->pri = ioremap(mmio_base, mmio_size);
 	if (device->pri == NULL) {
 		nvdev_error(device, "unable to map PRI\n");
 		ret = -ENOMEM;

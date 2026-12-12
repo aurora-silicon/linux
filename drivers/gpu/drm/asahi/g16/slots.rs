@@ -6,7 +6,9 @@
 //! flight together, in publication order; both render units alternate slot 33, one at a time. Firmware retirement and a later
 //! distinct retired owner are both required before reuse.
 //! Private backing and old VM leases survive until a distinct replacement fully retires.
-//! Aborted storage remains mapped and quarantined. Pool cursors are never scrubbed.
+//! Aborted storage remains mapped and quarantined, except that render pass slots a passed abort
+//! left come back once a later render retires ([`Slots::abandon`]). Pool cursors are never
+//! scrubbed.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use kernel::{prelude::*, sync::Arc};
@@ -140,6 +142,10 @@ pub(crate) enum Placement {
     /// other records at their own client addresses, sharing ledger index and UMA slot `1 + k`
     /// with base unit k.
     Scs { seeds: u32 },
+    /// A VM's shared compute UMA pool of more than the base seeds
+    /// ([`super::hw::Config::compute_seeds`]): the pool, its freelist and its pool table in
+    /// one large window ([`client::large_compute_pool`]). Never a unit's or a render pool.
+    Large { seeds: u32 },
 }
 
 impl Placement {
@@ -147,6 +153,7 @@ impl Placement {
         match self {
             Placement::Base => client::compute_pool(k),
             Placement::Scs { .. } => client::scs_compute_pool(k),
+            Placement::Large { .. } => client::large_compute_pool(k),
         }
     }
     /// The base of the unit's list, preempt, auxiliary and context records.
@@ -154,20 +161,40 @@ impl Placement {
         match self {
             Placement::Base => client::compute_state(k),
             Placement::Scs { .. } => client::scs_compute_records(k),
+            // Its pool table follows the freelist ([`Self::list`]).
+            Placement::Large { .. } => self.freelist(k),
         }
     }
-    /// The unit's freelist: a base unit's at its state, an SCS unit's right after its pool.
+    /// The unit's freelist: a base unit's at its state, an SCS or large one right after its
+    /// pool.
     pub(crate) fn freelist(self, k: u64) -> u64 {
         match self {
             Placement::Base => client::compute_state(k),
-            Placement::Scs { .. } => self.pool(k) + self.pool_bytes() as u64,
+            Placement::Scs { .. } | Placement::Large { .. } => {
+                self.pool(k) + self.pool_bytes() as u64
+            }
+        }
+    }
+    /// The pool table: at the list offset from the state, a large pool's after its freelist.
+    pub(crate) fn list(self, k: u64) -> u64 {
+        match self {
+            Placement::Large { .. } => self.freelist(k) + self.freelist_bytes() as u64,
+            _ => self.state(k) + client::COMPUTE_LIST_OFF,
+        }
+    }
+    /// The placement of a VM's shared compute UMA pool of `seeds` pages.
+    pub(crate) fn shared_compute(seeds: u32) -> Self {
+        if seeds > super::rt::BASE_SEEDS {
+            Placement::Large { seeds }
+        } else {
+            Placement::Base
         }
     }
     /// Freelist entries of the unit's pool.
     pub(crate) fn seeds(self) -> u32 {
         match self {
             Placement::Base => super::rt::BASE_SEEDS,
-            Placement::Scs { seeds } => seeds,
+            Placement::Scs { seeds } | Placement::Large { seeds } => seeds,
         }
     }
     /// Bytes of the unit's pool: its seeds of 4 KiB.
@@ -193,12 +220,29 @@ impl Placement {
                     Ok(())
                 }
             }
+            // Its pool, freelist and pool table fit one large window.
+            Placement::Large { seeds } => {
+                if seeds <= super::rt::BASE_SEEDS
+                    || seeds % super::rt::SEEDS_PER_ROW != 0
+                    || super::rt::window_bytes(seeds) + 0x4000 > client::LARGE_COMPUTE_STRIDE
+                {
+                    Err(E2BIG)
+                } else {
+                    Ok(())
+                }
+            }
         }
     }
 }
 const _: () = assert!(
     sizes::POOL_BYTES == super::rt::BASE_SEEDS as u64 * super::rt::SEED_BYTES
         && super::rt::window_bytes(super::rt::MAX_SCS_SEEDS) <= client::SCS_POOL_WINDOW
+);
+const _: () = assert!(
+    sizes::BASE_COMPUTE_SEEDS == super::rt::BASE_SEEDS
+        && sizes::T6031_COMPUTE_SEEDS % super::rt::SEEDS_PER_ROW == 0
+        && super::rt::window_bytes(sizes::T6031_COMPUTE_SEEDS) + 0x4000
+            <= client::LARGE_COMPUTE_STRIDE
 );
 
 /// Initializes a pool before it is first exposed, or reseeds a drained shared pool
@@ -301,6 +345,10 @@ impl ComputeSlot {
         cmds: &UnitCmds,
     ) -> Result<Self> {
         placement.check()?;
+        // A large pool is only ever a VM's shared one; its window holds no unit records.
+        if matches!(placement, Placement::Large { .. }) {
+            return Err(EINVAL);
+        }
         let sh = Class::Shared;
         let state = placement.state(k);
         // Keep the per-VM UMA manager descriptor and submission counter in one VM-free Class::Fw
@@ -868,6 +916,9 @@ pub(crate) struct SlotStats {
     pub(crate) uma_rebuilds: u64,
     pub(crate) uma_reseeds: u64,
     pub(crate) uma_invalidations: u64,
+    /// Render pass slots abandoned by a passed abort and released by a later retirement
+    /// ([`Slots::abandon`]).
+    pub(crate) pass_releases: u64,
 }
 
 /// Displacement ledger and VM leases of the compute units (see [`Slots`]).
@@ -1143,6 +1194,11 @@ impl ScrubQueue {
     }
 }
 
+/// Render pass slots kept idle while renders are in flight, so that a recovery abandoning all
+/// of them still leaves one to claim for the render that releases them
+/// ([`Lifetime::admits`]).
+const RENDER_RESERVE: u32 = 2;
+
 /// Displacement ledger and VM leases of the render pass slots (see [`Slots`]).
 pub(crate) struct RenderOwners {
     lifetime: Lifetime<{ sizes::RENDER_SLOTS }>,
@@ -1218,7 +1274,7 @@ impl Slots {
             render: KBox::init(
                 init!(RenderOwners {
                     // Every render queue pair feeds the TA and FS engines in publication order.
-                    lifetime: Lifetime::new(true).ordered(),
+                    lifetime: Lifetime::new(true).ordered().reserve(RENDER_RESERVE),
                     owner: [const { None }; sizes::RENDER_SLOTS],
                     pending_retarget: [None; sizes::RENDER_SLOTS],
                     pending_owner: [const { None }; sizes::RENDER_SLOTS],
@@ -1341,6 +1397,9 @@ impl Slots {
     /// Whether one of the first `n` render pass slots can be claimed now.
     #[allow(dead_code)]
     pub(crate) fn pass_available(&self, n: usize) -> bool {
+        if !self.render.lifetime.admits(self.pass_busy) {
+            return false;
+        }
         let mut saw_scrubbing = false;
         let limit = n.min(sizes::RENDER_SLOTS);
         for k in 0..limit {
@@ -1512,11 +1571,7 @@ impl Slots {
                     self.scrub.waiter.store(true, Ordering::SeqCst);
                 }
                 if !self.scrub.is_scrubbing(k) {
-                    self.render.owner[k] = None;
-                    self.render.arena[k] = None;
-                    self.render.scrub_full[k] = true;
-                    self.render.last_full[k] = true;
-                    self.scrub.clear_clean(k);
+                    self.drop_pass_lease(k);
                 } else {
                     remaining = true;
                 }
@@ -1525,6 +1580,43 @@ impl Slots {
             }
         }
         remaining
+    }
+    /// Forgets the last owner of idle, displaced render pass slot `k`.
+    fn drop_pass_lease(&mut self, k: usize) {
+        self.render.owner[k] = None;
+        self.render.arena[k] = None;
+        self.render.scrub_full[k] = true;
+        self.render.last_full[k] = true;
+        self.scrub.clear_clean(k);
+    }
+    /// Releases the leases of VM `vm_id`, which has no render left, on the render pass slots
+    /// `slots`, so that the arena backing them can go while the VM stays open. A lease may go in
+    /// the state [`Self::reclaim_closed`] needs. Returns `false`, and releases nothing, if one
+    /// may not yet.
+    pub(crate) fn release_idle_passes(
+        &mut self,
+        vm_id: u64,
+        slots: core::ops::Range<usize>,
+    ) -> bool {
+        let owns = |lease: &Option<Arc<super::vm::VmState>>| {
+            lease.as_ref().is_some_and(|vm| vm.id == vm_id)
+        };
+        for k in slots.clone() {
+            let idle = self.pass_busy & (1u64 << k) == 0
+                && self.render.lifetime.available(k)
+                && self.render.pending_owner[k].is_none()
+                && self.render.pending_arena[k].is_none()
+                && !self.scrub.is_scrubbing(k);
+            if owns(&self.render.pending_owner[k]) || (owns(&self.render.owner[k]) && !idle) {
+                return false;
+            }
+        }
+        for k in slots {
+            if owns(&self.render.owner[k]) {
+                self.drop_pass_lease(k);
+            }
+        }
+        true
     }
     /// Compute units published and not yet retired.
     pub(crate) fn compute_published(&self) -> u32 {
@@ -1756,6 +1848,9 @@ impl Slots {
         geo: &Geometry,
         picked: u64,
     ) -> Option<usize> {
+        if !self.render.lifetime.admits(self.pass_busy | picked) {
+            return None;
+        }
         let n = arena.passes.len().min(sizes::RENDER_SLOTS);
         let mut fallback = None;
         let mut saw_scrubbing = false;
@@ -1816,6 +1911,9 @@ impl Slots {
         picked: u64,
         vm_id: Option<u64>,
     ) -> Option<usize> {
+        if !self.render.lifetime.admits(self.pass_busy | picked) {
+            return None;
+        }
         let n = resources.render_passes().ok()?.min(sizes::RENDER_SLOTS);
         let mut same_clean_partial = None;
         let mut same_dirty = None;
@@ -2474,6 +2572,7 @@ impl Slots {
                 }
             }
         }
+        let released = p.take_released();
         self.compute.lifetime = c;
         self.render.lifetime = p;
         let clean_scrub = f.scrub_gen == self.scrub_gen;
@@ -2503,6 +2602,21 @@ impl Slots {
                 self.render.scrub_full[k] = false;
             }
         }
+        // Abandoned pass slots this retirement released: the aborted owners' leases become the
+        // last owners, as their retirement would have made them. They stay due a full scrub.
+        let mut mask = released;
+        while mask != 0 {
+            let k = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if k < sizes::RENDER_SLOTS {
+                self.render.owner[k] = self.render.pending_owner[k].take();
+                self.render.arena[k] = self.render.pending_arena[k].take();
+            }
+        }
+        self.stats.pass_releases = self
+            .stats
+            .pass_releases
+            .saturating_add(released.count_ones().into());
         self.pass_busy &= !f.pass_mask;
         f.slot_count = 0;
         f.compute_pipe = 0;
@@ -2512,6 +2626,16 @@ impl Slots {
         Ok(())
     }
     pub(crate) fn quarantine(&mut self, f: &mut Claims) {
+        self.hold(f, false);
+    }
+    /// A passed abort: the firmware will not run the flight again. Its compute units stay
+    /// quarantined; its render pass slots are abandoned until a render published after this
+    /// retires ([`Lifetime::abandon`]), which proves the TA and FS engines moved past them as
+    /// it proves a retired owner displaced. Until then they count as quarantined.
+    pub(crate) fn abandon(&mut self, f: &mut Claims) {
+        self.hold(f, true);
+    }
+    fn hold(&mut self, f: &mut Claims, abandon_passes: bool) {
         // The aborted manager stays quarantined with its slot; no other rebuild trusts a seed.
         if f.uma_rec != NO_UMA_RECORD {
             self.distrust_compute_uma_seeds();
@@ -2535,7 +2659,11 @@ impl Slots {
         while mask != 0 {
             let k = mask.trailing_zeros() as usize;
             mask &= mask - 1;
-            self.render.lifetime.quarantine(k);
+            if abandon_passes {
+                self.render.lifetime.abandon(k);
+            } else {
+                self.render.lifetime.quarantine(k);
+            }
             self.render.pending_retarget[k] = None;
             self.render.scrub_full[k] = true;
             self.scrub.clear_clean(k);

@@ -11,12 +11,14 @@
 #include <linux/array_size.h>
 #include <linux/bits.h>
 #include <linux/errno.h>
+#include <linux/export.h>
+#include <linux/limits.h>
 #include <linux/log2.h>
 #include <linux/math.h>
-#include <linux/minmax.h>
-#include <linux/export.h>
 #include <linux/math64.h>
+#include <linux/minmax.h>
 #include <linux/module.h>
+#include <linux/overflow.h>
 #include <linux/string.h>
 #include <linux/wordpart.h>
 
@@ -91,6 +93,8 @@ void asc_lossless_geom(u32 width, u32 height, struct asc_lossless_geom *g)
 	u32 tx = DIV_ROUND_UP(width, 32), ty = DIV_ROUND_UP(height, 32);
 	u32 grid = roundup_pow_of_two(max3(tx, ty, 64u));
 
+	if (!g)
+		return;
 	g->tiles_x = tx;
 	g->y_pitch = tx * 1024;
 	g->y_meta = ty * g->y_pitch;
@@ -186,7 +190,7 @@ int asc_csc_compute(enum v4l2_ycbcr_encoding enc,
 	s64 kg;
 	int i;
 
-	if (asc_luma_coefs(enc, &l))
+	if (!csc || asc_luma_coefs(enc, &l))
 		return -EINVAL;
 	kg = one - l.kr - l.kb;
 	memset(csc, 0, sizeof(*csc));
@@ -267,6 +271,27 @@ struct asc_dma_regs {
 	u32 plane_width, plane_height;
 	u32 meta;	/* first metadata address slot */
 	u32 flag;	/* or-ed into layout-adjacent words on the write side */
+	bool addr32;	/* 32-bit plane and metadata address slots (MSR10) */
+};
+
+/*
+ * MSR10 (T8103) uses 32-bit plane and metadata DMA address slots (matching its
+ * 32-bit DART IOVA space), which shifts the remaining RDMA registers by -0x24
+ * (4-byte alignment gap plus 4+4 address words) and WDMA registers by -0x18
+ * (3+3 address words) relative to MSR12+, and uses bit 11 on WDMA control words.
+ */
+static const struct asc_dma_regs asc_rdma_msr10 = {
+	.layout = 0x180, .code = 0x184, .sampling = 0x188, .plane = 0x194,
+	.stride = 0x1b4, .offset = 0x1c4, .swizzle = 0x1d4, .size = 0x1d8,
+	.plane_width = 0x210, .plane_height = 0x220, .meta = 0x1a4, .flag = 0,
+	.addr32 = true,
+};
+
+static const struct asc_dma_regs asc_wdma_msr10 = {
+	.layout = 0x280, .code = 0x284, .sampling = 0x288, .plane = 0x290,
+	.stride = 0x2a8, .offset = 0x2b4, .swizzle = 0x2c0, .size = 0x2c4,
+	.plane_width = 0x2f0, .plane_height = 0x2fc, .meta = 0x29c, .flag = BIT(11),
+	.addr32 = true,
 };
 
 static const struct asc_dma_regs asc_rdma = {
@@ -303,14 +328,22 @@ static void asc_emit_image(struct asc_emit *e, const struct asc_dma_regs *r,
 	for (i = 0; i < nplanes; i++) {
 		u64 dva = i < f->planes ? img->dva[i] : 0;
 
-		asc_emit(e, r->plane + 8 * i, lower_32_bits(dva));
-		asc_emit(e, r->plane + 8 * i + 4, upper_32_bits(dva));
+		if (r->addr32) {
+			asc_emit(e, r->plane + 4 * i, lower_32_bits(dva));
+		} else {
+			asc_emit(e, r->plane + 8 * i, lower_32_bits(dva));
+			asc_emit(e, r->plane + 8 * i + 4, upper_32_bits(dva));
+		}
 		asc_emit(e, r->stride + 4 * i, i < f->planes ? img->stride[i] : 0);
 	}
 	/* Metadata addresses follow the plane address slots. */
 	for (i = 0; f->lossless && i < f->planes; i++) {
-		asc_emit(e, r->meta + 8 * i, lower_32_bits(img->meta[i]));
-		asc_emit(e, r->meta + 8 * i + 4, upper_32_bits(img->meta[i]));
+		if (r->addr32) {
+			asc_emit(e, r->meta + 4 * i, lower_32_bits(img->meta[i]));
+		} else {
+			asc_emit(e, r->meta + 8 * i, lower_32_bits(img->meta[i]));
+			asc_emit(e, r->meta + 8 * i + 4, upper_32_bits(img->meta[i]));
+		}
 	}
 	for (i = 0; i < 3; i++)
 		asc_emit(e, r->offset + 4 * i, 0);
@@ -327,20 +360,23 @@ static void asc_emit_image(struct asc_emit *e, const struct asc_dma_regs *r,
 static void asc_emit_memory(struct asc_emit *e, const struct asc_job *job)
 {
 	const struct asc_format *s = job->src.fmt, *d = job->dst.fmt;
+	u32 rdma_base = job->msr10 ? 0x1e0 : 0x204;
+	u32 wdma_base = job->msr10 ? 0x2cc : 0x2e4;
 	u32 wide = s->wide ? BIT(1) : 0;
 	unsigned int i;
 
 	for (i = 0; i < 4; i++) {
-		asc_emit(e, 0x204 + 4 * i, 0x0007d311);
-		asc_emit(e, 0x214 + 4 * i, 0x00000707);
-		asc_emit(e, 0x224 + 4 * i, 0x00000020);
+		asc_emit(e, rdma_base + 4 * i, 0x0007d311);
+		asc_emit(e, rdma_base + 0x10 + 4 * i, 0x00000707);
+		asc_emit(e, rdma_base + 0x20 + 4 * i, 0x00000020);
 	}
 	for (i = 0; i < 3; i++) {
-		asc_emit(e, 0x2e4 + 4 * i, 0x000ac211);
-		asc_emit(e, 0x2f0 + 4 * i, 0x0c0ac207);
-		asc_emit(e, 0x2fc + 4 * i, 0x04000620);
+		asc_emit(e, wdma_base + 4 * i, 0x000ac211);
+		asc_emit(e, wdma_base + 0x0c + 4 * i, 0x0c0ac207);
+		asc_emit(e, wdma_base + 0x18 + 4 * i, 0x04000620);
 	}
-	asc_emit(e, 0x254, 1);
+	if (!job->msr10)
+		asc_emit(e, 0x254, 1);
 
 	for (i = 0; i < 4; i++)
 		asc_emit(e, 0x13800 + 4 * i, 0);
@@ -567,8 +603,11 @@ EXPORT_SYMBOL_IF_KUNIT(asc_filter_for);
 s16 asc_filter_coef(const struct asc_filter *f, unsigned int taps, unsigned int tap,
 		    unsigned int slot)
 {
-	int k = (int)tap - (int)(taps / 2) + ASC_FILTER_TAPS / 2;
+	s64 k;
 
+	if (!f || slot >= ASC_FILTER_PHASES || tap >= taps)
+		return 0;
+	k = (s64)tap - (s64)(taps / 2) + ASC_FILTER_TAPS / 2;
 	if (k < 0 || k >= ASC_FILTER_TAPS)
 		return 0;
 	if (slot < ASC_FILTER_PHASES / 2)
@@ -614,7 +653,8 @@ static void asc_emit_axis(struct asc_emit *e, const struct asc_job *job, bool ho
 	if (in != out) {
 		f = asc_filter_for(step);
 		flags |= BIT(0) | (step > BIT(ASC_RATIO_SHIFT) ? 0xf << 5 : 0x3 << 5);
-		init = (s32)asc_div_round(((s64)in - out) << ASC_RATIO_SHIFT, 2 * (s64)out);
+		init = (s32)asc_div_round(((s64)in - out) * (s64)BIT(ASC_RATIO_SHIFT),
+					  2 * (s64)out);
 	}
 	cinit = sub_to_sub ? 2 * init : init;
 	init = clamp(init, ASC_DDA_MIN, ASC_DDA_MAX);
@@ -704,6 +744,53 @@ static const struct asc_reg asc_job_fixed_msr20[] = {
 	{ 0x2e318, 0x02550000 },
 };
 
+static bool asc_image_ok(const struct asc_image *img, bool msr10)
+{
+	const struct asc_format *f = img->fmt;
+	unsigned int i;
+	u64 min_stride;
+
+	if (!f || f->msr23_only || !f->hsub || !f->vsub || !f->planes ||
+	    f->planes > ASC_MAX_PLANES || !img->width || !img->height)
+		return false;
+	if (img->width % f->hsub || img->height % f->vsub)
+		return false;
+	if (msr10) {
+		for (i = 0; i < f->planes; i++) {
+			if (img->dva[i] > U32_MAX)
+				return false;
+			if (f->lossless && img->meta[i] > U32_MAX)
+				return false;
+		}
+	}
+	if (f->lossless) {
+		u64 tx = DIV_ROUND_UP_ULL(img->width, 32);
+		u64 ty = DIV_ROUND_UP_ULL(img->height, 32);
+		u64 grid, y_pitch, c_pitch, bytes;
+
+		if (tx > U32_MAX / 1024 || ty > U32_MAX / 1024)
+			return false;
+		grid = roundup_pow_of_two(max3(tx, ty, 64ULL));
+		y_pitch = tx * 1024;
+		c_pitch = tx * 512;
+		bytes = ty * y_pitch + grid * grid * 32 + ty * c_pitch + grid * grid * 8;
+		if (bytes > U32_MAX)
+			return false;
+		return img->stride[0] >= y_pitch && img->stride[1] >= c_pitch;
+	}
+	if (check_mul_overflow((u64)img->width, (u64)f->bpp[0], &min_stride) ||
+	    img->stride[0] < min_stride)
+		return false;
+	if (f->planes > 1) {
+		u64 cw = img->width / f->hsub;
+
+		if (check_mul_overflow(cw, (u64)f->bpp[1], &min_stride) ||
+		    img->stride[1] < min_stride)
+			return false;
+	}
+	return true;
+}
+
 /**
  * asc_job_build - register writes for one job, in order
  * @job: the conversion; each axis scales by up to ASC_MAX_SCALE either way
@@ -715,11 +802,16 @@ static const struct asc_reg asc_job_fixed_msr20[] = {
  */
 int asc_job_build(const struct asc_job *job, struct asc_reg *w, unsigned int max)
 {
-	const struct asc_format *s = job->src.fmt, *d = job->dst.fmt;
+	const struct asc_format *s, *d;
 	struct asc_emit e = { .w = w, .max = max };
 	unsigned int i;
 
-	if (!s || !d || !asc_scale_ok(job->src.width, job->dst.width) ||
+	if (!job || (!w && max) || (job->msr10 && job->msr20))
+		return -EINVAL;
+	s = job->src.fmt;
+	d = job->dst.fmt;
+	if (!asc_image_ok(&job->src, job->msr10) || !asc_image_ok(&job->dst, job->msr10) ||
+	    !asc_scale_ok(job->src.width, job->dst.width) ||
 	    !asc_scale_ok(job->src.height, job->dst.height))
 		return -EINVAL;
 	/* The lossless layouts are converted at 1:1 only. */
@@ -730,8 +822,8 @@ int asc_job_build(const struct asc_job *job, struct asc_reg *w, unsigned int max
 		return -EINVAL;
 
 	asc_emit(&e, ASC_CSC_CTRL, ASC_CSC_CTRL_BYPASS);
-	asc_emit_image(&e, &asc_rdma, &job->src);
-	asc_emit_image(&e, &asc_wdma, &job->dst);
+	asc_emit_image(&e, job->msr10 ? &asc_rdma_msr10 : &asc_rdma, &job->src);
+	asc_emit_image(&e, job->msr10 ? &asc_wdma_msr10 : &asc_wdma, &job->dst);
 	asc_emit_memory(&e, job);
 	/*
 	 * Alpha fill: constant opaque alpha for R'G'B' written from a source

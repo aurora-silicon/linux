@@ -102,7 +102,8 @@ def build(mutation=None):
         base = re.search(r'^    \.\.(\w+)$', body, re.M)
         assert own or base, name
         boards[name] = int(own.group(1)) if own else boards[base.group(1)]
-    assert set(boards) == {'J714', 'J716C', 'J775D', 'J813', 'J813_26B123', 'J704', 'J704_26B123'}, boards
+    assert set(boards) == {'J714', 'J716C', 'J775D', 'J813', 'J813_26B123', 'J704', 'J704_26B123',
+                           'J700_26B123'}, boards
     board_table = ',\n'.join(f'    ("{name}", {n})' for name, n in boards.items())
     channels_fn = item(initdata, 'pub(crate) const fn compute_channels(').replace('pub(crate) ', '')
 
@@ -117,6 +118,7 @@ def build(mutation=None):
         re.search(r'const MULTI_PAIRS: u8 = [^;]+;', pairs).group(0),
         re.search(r'static PAIRS: AtomicU8 = AtomicU8::new\(\d+\);', pairs).group(0),
         re.search(r'static COMPUTE_CHANNELS: AtomicU8 = AtomicU8::new\(\d+\);', pairs).group(0),
+        item(pairs, 'pub(crate) const fn pairs_for_clusters('),
         item(pairs, 'pub(crate) fn select_board('),
         item(pairs, 'pub(crate) fn per_owner('),
         item(pairs, 'pub(crate) fn compute_channels_per_owner('),

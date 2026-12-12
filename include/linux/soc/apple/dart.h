@@ -53,6 +53,9 @@ int apple_dart_dcp_dispext_map(struct device *piodma, unsigned int sid, u64 phys
 int apple_dart_dcp_dispext_stream_ok(struct device *piodma, unsigned int sid);
 /* A host-written surface in SID0 of an external display DART (Normal-NC CPU view). */
 void *apple_dart_dcp_dispext_scanout_alloc(struct device *piodma, size_t size, u64 *dva);
+/* Map an existing SID0 scanout surface's pages into a peer external display DART's SID0. */
+int apple_dart_dcp_dispext_scanout_map_peer(struct device *src_piodma, u64 src_dva,
+					    struct device *peer_piodma, u64 *peer_dva);
 /* An adopted external display DART's state after its power-up; reads only. */
 int apple_dart_dcp_dispext_state(struct device_node *consumer);
 /*
@@ -155,6 +158,13 @@ static inline void *apple_dart_dcp_dispext_scanout_alloc(struct device *piodma, 
 	return ERR_PTR(-EOPNOTSUPP);
 }
 
+static inline int apple_dart_dcp_dispext_scanout_map_peer(struct device *src_piodma, u64 src_dva,
+							  struct device *peer_piodma,
+							  u64 *peer_dva)
+{
+	return -EOPNOTSUPP;
+}
+
 static inline void *apple_dart_dcp_scanout_alloc(struct device *dev, size_t size, dma_addr_t *dva)
 {
 	return ERR_PTR(-EOPNOTSUPP);
@@ -242,6 +252,8 @@ u32 apple_dart_enabled_streams(struct device *dev);
 int apple_dart_display_keep(struct device *dev, u32 streams, bool save);
 /* The display streams turned off read disabled and the DART has nothing in flight. */
 int apple_dart_display_streams_idle(struct device *dev, u32 streams);
+void apple_dart_display_unpowered(struct device *dev);
+int apple_dart_display_restore(struct device *dev);
 /* A GAPF slice released before its coprocessor's CPU domain comes up after a wake. */
 int apple_dart_gapf_ready(struct device *dev);
 /* A display DART whose domain goes off at runtime while others still map into it. */
@@ -281,6 +293,15 @@ static inline int apple_dart_display_streams_saved(struct device *dev, u32 strea
 }
 
 static inline u32 apple_dart_enabled_streams(struct device *dev)
+{
+	return 0;
+}
+
+static inline void apple_dart_display_unpowered(struct device *dev)
+{
+}
+
+static inline int apple_dart_display_restore(struct device *dev)
 {
 	return 0;
 }

@@ -77,7 +77,7 @@ def main():
         print("# SKIP: requires the matching kernel source tree")
         return 4
     source = source.read_text()
-    print("TAP version 13\n1..13", flush=True)
+    print("TAP version 13\n1..15", flush=True)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     preamble = r'''
 #include <assert.h>
@@ -97,6 +97,7 @@ static unsigned warns __attribute__((unused));
 #define dev_err(...) ((void)0)
 #define dev_dbg(...) ((void)0)
 #define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
 #define lockdep_assert_held(x) ((void)0)
 static void fake_guard(void *p) { (void)p; }
 static void delay_event(char type, unsigned n);
@@ -106,7 +107,7 @@ static void fsleep(unsigned n) { (void)n; }
 '''
     declarations = r'''
 struct apple_tunable { unsigned id; };
-struct atcphy_hw { int gen; bool usb2_only, has_usb2phy_reg, park_pipe_unlocked; u32 usb2phy_sig_host;
+struct atcphy_hw { int gen; bool usb2_only, has_usb2phy_reg, park_pipe_unlocked, no_ss_device, restore_after_pd_off, has_t8140_dp; u32 usb2phy_sig_host;
     u32 cfg_offset, sync_reset; };
 enum suspend_state { PM_SUSPEND_TO_IDLE = 1, PM_SUSPEND_MEM = 3 };
 static enum suspend_state pm_suspend_target_state;
@@ -119,14 +120,15 @@ struct apple_atcphy {
     const struct atcphy_hw *hw;
     struct device *dev;
     bool t8132_ss, t8132_common_owned, t8132_suspended, t8132_failed, host_active, dwc3_running;
-    bool ss_tunables, mode_dirty, pipe_pending, swap_lanes;
-    bool cio_tunables, t8132_dp_alt, fixed_usb2, hibernated, pd_was_off, idle_rpm;
+    bool ss_tunables, mode_dirty, pipe_pending, swap_lanes, usb_off_pending, usb_off_drained, usb2_device;
+    unsigned dp_usb_context_valid, dp_usb_context_dirty;
+    bool cio_tunables, cio_powered, t8132_dp_alt, fixed_usb2, fixed_ss, hibernated, pd_was_off, pd_state_forgotten, idle_rpm;
     bool t8103_dummy_pending, t8103_usb3_workaround, fixed_usb3, cio_only;
     struct device *pd_hold;
     bool pd_hold_sleep, pd_hold_released;
     unsigned tunnel_users;
     struct { bool prepared, changed, restored; } cio_sleep;
-    int mode, pipe_state, lock;
+    int mode, typec_mode, pipe_state, lock;
     struct { void *regs, *resource; struct apple_tunable *tunable; } t8132_banks[6];
     struct { struct apple_tunable *lane_usb3[2], *usb2phy_reg_dflt, *usb3_dp; } tunables;
     struct { void *core, *usb2phy, *usb2phy_reg, *pipehandler; } regs;
@@ -153,12 +155,16 @@ static void pd_sync_off(void)
 static void dev_pm_genpd_suspend(struct device *d) { assert(d == &hold_dev); pd_suspended++; pd_sync_off(); }
 static void dev_pm_genpd_resume(struct device *d) { assert(d == &hold_dev); pd_off = false; pd_suspended--; }
 static struct apple_atcphy *phy_get_drvdata(struct phy *p) { return p->atc; }
+static int atcphy_usb2_device_mode(int m) { return (m == 2 || m == 3) ? 1 : m; }
 /* T8152 only: these rows run T8132, which never reaches it. */
 static void atcphy_lanes_down_t8152(struct apple_atcphy *a) { (void)a; assert(0); }
 static u32 core[0x24000/4], usb2[0x4000/4], pipe_regs[0x4000/4];
 static unsigned tunes[16], tune_count, reset_releases, bist_phase, writes, core_reads;
 static unsigned stall_power, stall_bist, expected_tunes, stall_sleep;
 static bool stop_response, stall_shim, stall_rcal, trace;
+/* The J773g front ports' STATUS2 transitions and PIPE handler writes (fixed SuperSpeed lanes). */
+static bool slow_status2, trace_pipe;
+static unsigned status2_hold;
 struct event { char type; u32 off, value, interval, bound; };
 static struct event events[512];
 static unsigned nevents, release_event;
@@ -181,6 +187,9 @@ static u32 readl(const void *p)
 {
     if ((uintptr_t)p >= (uintptr_t)core && (uintptr_t)p < (uintptr_t)core + sizeof(core))
         core_reads++;
+    /* STATUS2 bit 7 reads set twice before it clears, as macOS saw it on the J773g front ports. */
+    if (slow_status2 && p == core + ACIOPHY_BIST_MAC_USBPHY_STATUS2/4 && status2_hold && !--status2_hold)
+        core[ACIOPHY_BIST_MAC_USBPHY_STATUS2/4] &= ~BIT(7);
     return *(const u32 *)p;
 }
 static void writel(u32 value, void *p)
@@ -189,6 +198,8 @@ static void writel(u32 value, void *p)
     writes++;
     if ((uintptr_t)p>=(uintptr_t)core && (uintptr_t)p<(uintptr_t)core+sizeof(core))
         event('w',(uintptr_t)p-(uintptr_t)core,value,0,0);
+    if (trace_pipe && (uintptr_t)p>=(uintptr_t)pipe_regs && (uintptr_t)p<(uintptr_t)pipe_regs+sizeof(pipe_regs))
+        event('q',(uintptr_t)p-(uintptr_t)pipe_regs,value,0,0);
     if (p == core + AUS_COMMON_SHIM_BLK_BIAS_REG/4 && (value&BIT(1)) && !stall_rcal)
         core[AUS_COMMON_DIG_RCAL1/4]=BIT(0);
     if (p == core + ATCPHY_POWER_CTRL/4) {
@@ -209,6 +220,10 @@ static void writel(u32 value, void *p)
             core[ACIOPHY_BIST_MAC_USBPHY_STATUS2/4] = stall_bist == 1 ? BIT(7) : 0;
         if (!stop_response && bist_phase == 2)
             core[ACIOPHY_BIST_MAC_USBPHY_STATUS2/4] = stall_bist == 2 ? 0 : BIT(6);
+        if (slow_status2 && !stop_response && bist_phase <= 2) {
+            core[ACIOPHY_BIST_MAC_USBPHY_STATUS2/4] = bist_phase == 1 ? 0x84 : 0xc4;
+            status2_hold = stall_bist == bist_phase ? 0 : 2;
+        }
     }
     *(u32 *)p = value;
 }
@@ -229,15 +244,20 @@ static u32 core_read32(struct apple_atcphy *a, u32 off) { return readl(a->regs.c
         (v) = readl(p); if (condition) { poll_ret=0; break; } \
     } poll_ret; })
 static int atcphy_disable_dp_aux(struct apple_atcphy *a) { (void)a; assert(0); return -1; }
+static int j700_usb_restore(struct apple_atcphy *a, enum atcphy_mode m) { (void)a; (void)m; assert(0); return 0; }
 /* No DP tunnel clock, DP alt mode or CIO runs on this port: the stops are no-ops. */
 static int atc_t8122_tunnel_stop(struct apple_atcphy *a) { (void)a; tunnel_stops++; return 0; }
 static void atcphy_dp_stop_t8122(struct apple_atcphy *a) { (void)a; dp_stops++; }
-static void atcphy_dp_aux_on_t8122(struct apple_atcphy *a) { (void)a; assert(0); }
+static int atcphy_dp_aux_on_t8122(struct apple_atcphy *a) { (void)a; assert(0); return 0; }
 static void atcphy_t8132_cio_start(struct apple_atcphy *a) { (void)a; assert(0); }
 static const struct atcphy_mode_configuration *
 atcphy_get_mode_config(struct apple_atcphy *a, enum atcphy_mode m) { (void)a; (void)m; assert(0); return 0; }
 static inline bool pm_runtime_status_suspended(struct device *d) { (void)d; return rpm_suspended; }
-static inline void atcphy_restore_after_pd_off(struct apple_atcphy *a) { (void)a; }
+static inline int atcphy_restore_after_pd_off(struct apple_atcphy *a) { (void)a; return 0; }
+static inline void atcphy_rpm_sync_locked(struct apple_atcphy *a) { (void)a; }
+static int atcphy_configure_t8132(struct apple_atcphy *atcphy, enum atcphy_mode mode);
+static int atcphy_configure(struct apple_atcphy *atcphy, enum atcphy_mode mode) { return atcphy_configure_t8132(atcphy, mode); }
+static inline void atcphy_apply_axi2af_tunables(struct apple_atcphy *a) { (void)a; }
 static void apple_tunable_apply(void *regs, struct apple_tunable *t)
 {
     (void)regs;
@@ -445,6 +465,13 @@ int main(void)
     assert(atcphy_suspend(&dev)==-EBUSY);
     init(&a); a.mode_dirty=true;
     assert(atcphy_suspend(&dev)==-EBUSY && !a.t8132_common_owned);
+    /* Deep sleep tears down an idle non-CIO common epoch once DWC3 is stopped. */
+    init(&a);
+    assert(!atcphy_configure_t8132(&a,APPLE_ATCPHY_MODE_USB3));
+    pm_suspend_target_state=PM_SUSPEND_MEM;
+    assert(!atcphy_suspend(&dev) && !a.t8132_common_owned && a.t8132_suspended);
+    assert(!atcphy_resume(&dev) && !a.t8132_suspended);
+    pm_suspend_target_state=0;
     init(&a); a.t8132_ss=a.ss_tunables=false; a.mode_dirty=true;
     assert(!atcphy_suspend(&dev) && !a.t8132_suspended);
     struct atcphy_hw old_hw=hw; old_hw.gen=ATCPHY_GENERATION_T8103;
@@ -492,7 +519,8 @@ static struct task_struct glue_task, other_task, *current_task = &glue_task, *lo
 #define lockdep_assert_held(x) assert(lock_owner == current)
 struct device { const char *of_node; bool registered, bound; };
 struct platform_device { struct device dev; };
-struct dwc3 { int dr_mode, current_dr_role; bool dis_u3_susphy_quirk; struct platform_device *xhci;
+struct dwc3 { int dr_mode, current_dr_role; bool dis_u3_susphy_quirk, usb2_gadget_lpm_disable;
+    struct platform_device *xhci;
     enum usb_device_speed maximum_speed; };
 ''' + hw_defs(dwc) + r'''struct dwc3_apple { struct dwc3 dwc; struct device *dev;
     const struct dwc3_apple_hw *hw; void *usb2_phy, *usb3_phy, *role_sw; int lock, state;
@@ -527,7 +555,7 @@ static void dwc3_apple_gadget_high_speed(struct dwc3_apple *a)
 { if (a->dwc.maximum_speed <= USB_SPEED_HIGH) return; a->dwc.maximum_speed = USB_SPEED_HIGH; high_speed++; }
 static void dwc3_apple_set_ptrcap(struct dwc3_apple *a, int cap) { (void)a; (void)cap; }
 static void dwc3_enable_susphy(struct dwc3 *d, bool on) { susphy_on = on && !d->dis_u3_susphy_quirk; }
-static int dwc3_gadget_init(struct dwc3 *d) { (void)d; gadget_calls++; return 0; }
+static int dwc3_gadget_init(struct dwc3 *d) { assert(d->usb2_gadget_lpm_disable); gadget_calls++; return 0; }
 static int phy_reset(void *phy) { (void)phy; return 0; }
 static void apple_sleep_usb_slp_ddr(bool on) { slp_votes += on ? 1 : -1; }
 /* T6040 resets the PIPE it routed before xHCI starts, see dwc3_apple_usb3_mode_before_start(). */
@@ -1062,14 +1090,14 @@ struct phy { unsigned type; };
 struct dwc3 {
     struct device *dev;unsigned num_usb3_ports,num_usb2_ports;
     struct phy *usb3_generic_phy[1],*usb2_generic_phy[1];void *usb3_phy,*usb2_phy;
-    const void *glue_ops;bool dis_u3_susphy_quirk;
+    const void *glue_ops;bool dis_u3_susphy_quirk,gadget_suspended,usb2_gadget_lpm_disable;
 };
 ''' + hw_defs(dwc) + r'''struct dwc3_apple {
     struct dwc3 dwc; struct device *dev; const struct dwc3_apple_hw *hw;
     void *mmio_resource,*reset,*usb2_phy;
     int lock,state; bool core_active,core_exit_pending,reset_pending,shutting_down,fixed_hub;
     unsigned usb2_power_off_pending,usb3_power_off_pending,hub_port;
-    bool host_only,idle_rpm,rpm_held,dt_dis_u3_susphy,sleep_ddr,sleep_in_place;
+    bool host_only,idle_rpm,rpm_held,dt_dis_u3_susphy,sleep_ddr,sleep_in_place,sleep_gadget_off,sleep_dead;
     int sleep_pm_lock,sleep_start_work,sleep_stop_work,hub_check;
 };
 #define to_dwc3_apple(d) ((struct dwc3_apple *)(d))
@@ -1358,6 +1386,138 @@ int main(void)
         downgraded=loader.replace('if (ret != -ENOENT)', 'if (false)',1)
         assert downgraded!=loader
         run(Path(directory),"loader-negative-invalid-downgrade",downgraded,expect_failure=True)
+        fixed_stubs = r'''
+static unsigned pipe_checks, configures;
+static int check_ret;
+static int atcphy_pipehandler_check(struct apple_atcphy *a) { (void)a; pipe_checks++; return check_ret; }
+/* Recorded as one step; the mux sequence itself is covered by tools/asahi/atc-usb3-tests.py. */
+static void atcphy_pipehandler_set_mux(struct apple_atcphy *a, u32 data, u32 clk)
+{
+    (void)a; event('m',data,clk,0,0);
+    pipe_regs[PIPEHANDLER_MUX_CTRL/4]=(data&7)|((clk&7)<<3);
+}
+static int atcphy_configure_t8132(struct apple_atcphy *, enum atcphy_mode);
+static int atcphy_configure(struct apple_atcphy *a, enum atcphy_mode m)
+{ configures++; return atcphy_configure_t8132(a,m); }
+'''
+        fixed_tests = mode4_tests[:mode4_tests.index("int main(void)")] + r'''
+#define Q(o,v) {'q',o,v,0,0}
+#define M(d,c) {'m',d,c,0,0}
+static void fixed_init(struct apple_atcphy *a)
+{
+    mode4_init(a,false); a->fixed_ss=a->fixed_usb2=true; a->typec_mode=APPLE_ATCPHY_MODE_USB3_DP;
+    slow_status2=trace_pipe=true; status2_hold=pipe_checks=configures=0; check_ret=0;
+    /* What macOS 27.2 read on the J773g front ports before its PIPE handover. */
+    core[ACIOPHY_BIST_CFG1/4]=0x180;
+    pipe_regs[PIPEHANDLER_OVERRIDE_VALUES/4]=0x16;
+    pipe_regs[PIPEHANDLER_NONSELECTED_OVERRIDE/4]=0x1332;
+    pipe_regs[PIPEHANDLER_MUX_CTRL/4]=0x22;
+}
+static unsigned find(unsigned from,char type,u32 off)
+{
+    for(unsigned i=from;i<nevents;i++) if(events[i].type==type && events[i].off==off) return i;
+    assert(!"event not found"); return 0;
+}
+int main(void)
+{
+    struct apple_atcphy a;
+    /* The handover of the J773g trace, write for write: no PIPE lock, receiver-valid alone. */
+    fixed_init(&a); a.mode=APPLE_ATCPHY_MODE_USB3_DP; a.t8132_common_owned=true; trace=true;
+    assert(!atcphy_route_fixed_ss(&a));
+    const struct event route[]={Q(PIPEHANDLER_OVERRIDE_VALUES,0x10),Q(PIPEHANDLER_OVERRIDE,1),
+        W(0x17000,0x181),W(0x17088,0x4100000),W(0x1708c,0x220),
+        W(0x17000,0x185),P(0x17000,10,10000),W(0x17000,0x181),P(0x17080,10,130000),
+        W(0x17004,4),U(10),W(0x17004,0),
+        W(0x17088,0x6100000),W(0x1708c,0x220),U(10),
+        W(0x17000,0x185),P(0x17000,10,10000),W(0x17000,0x181),P(0x17080,10,130000),
+        W(0x17004,4),U(10),W(0x17004,0),
+        Q(PIPEHANDLER_NONSELECTED_OVERRIDE,0x333),W(0x1708c,0),
+        W(0x17000,0x185),P(0x17000,10,10000),W(0x17000,0x181),W(0x17000,0x180),
+        M(PIPEHANDLER_MUX_CTRL_DATA_USB3,PIPEHANDLER_MUX_CTRL_CLK_USB3),
+        Q(PIPEHANDLER_OVERRIDE,0),Q(PIPEHANDLER_OVERRIDE,0)};
+    unsigned count=sizeof(route)/sizeof(route[0]);
+    expect_trace(0,route,count); assert(nevents==count);
+    /* Phase 2 ends on STATUS2 0x44, not on its first 0xc4. */
+    assert(core[ACIOPHY_BIST_MAC_USBPHY_STATUS2/4]==0x44);
+    assert(pipe_checks==1 && !pipe_regs[PIPEHANDLER_LOCK_REQ/4]);
+    assert(!(pipe_regs[PIPEHANDLER_NONSELECTED_OVERRIDE/4]&PIPEHANDLER_DUMMY_PHY_EN));
+    assert(a.pipe_state==ATCPHY_PIPEHANDLER_STATE_USB3 && !a.pipe_pending && !a.t8132_failed);
+    /* A transition that never completes fails the epoch and leaves the handover pending. */
+    for(unsigned phase=1;phase<=2;phase++) {
+        fixed_init(&a); a.mode=APPLE_ATCPHY_MODE_USB3_DP; a.t8132_common_owned=true; stall_bist=phase;
+        assert(atcphy_route_fixed_ss(&a)==-ETIMEDOUT && bist_phase==phase);
+        assert(a.t8132_failed && a.pipe_pending && a.pipe_state==ATCPHY_PIPEHANDLER_STATE_DUMMY);
+        assert(!pipe_regs[PIPEHANDLER_OVERRIDE/4] && pipe_regs[PIPEHANDLER_MUX_CTRL/4]==0x22);
+        assert(pipe_regs[PIPEHANDLER_NONSELECTED_OVERRIDE/4]==0x1332);
+        unsigned before=writes; atcphy_fixed_ss_start(&a);
+        assert(writes==before && !configures);
+    }
+    /* From off: the mode4 epoch with its common start, then the handover, once. */
+    fixed_init(&a); trace=true;
+    atcphy_fixed_ss_start(&a);
+    assert(configures==1 && a.mode==APPLE_ATCPHY_MODE_USB3_DP && a.t8132_common_owned && !a.mode_dirty);
+    unsigned expected[]={0,1,2,3,4,6,8,5};
+    assert(tune_count==8 && !memcmp(expected,tunes,sizeof(expected)) && reset_releases==1);
+    assert((core[0x60/4]&0xfff)==0x489 && (core[0x64/4]&0x1ffff)==0x110 && !(core[ATCPHY_MISC/4]&BIT(2)));
+    unsigned rcal=find(release_event,'p',AUS_COMMON_DIG_RCAL1);
+    assert(find(0,'q',PIPEHANDLER_OVERRIDE_VALUES)>rcal && a.pipe_state==ATCPHY_PIPEHANDLER_STATE_USB3);
+    /* Started and routed: nothing to do; in mode but parked: the handover alone. */
+    unsigned before=writes; atcphy_fixed_ss_start(&a); assert(writes==before && configures==1);
+    a.pipe_state=ATCPHY_PIPEHANDLER_STATE_DUMMY; bist_phase=0;
+    atcphy_fixed_ss_start(&a);
+    assert(configures==1 && bist_phase==3 && a.pipe_state==ATCPHY_PIPEHANDLER_STATE_USB3);
+    puts("ok 14 - fixed SuperSpeed lanes: the J773g handover before the reset release, latched failures");
+    /* Sleep lifecycle: s2idle keeps the running host; deep sleep stops then cold-restarts steps 2-7. */
+    struct device dev = { &a };
+    fixed_init(&a);
+    atcphy_fixed_ss_start(&a);
+    a.dwc3_running = true;
+    pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+    assert(!atcphy_suspend(&dev) && a.t8132_suspended && a.t8132_common_owned);
+    assert(!atcphy_resume(&dev) && !a.t8132_suspended && a.pipe_state == ATCPHY_PIPEHANDLER_STATE_USB3);
+    /* Deep sleep refuses an active common epoch until the host parks PIPE and powers OFF. */
+    pm_suspend_target_state = PM_SUSPEND_MEM;
+    assert(atcphy_suspend(&dev) == -EBUSY && !a.t8132_suspended);
+    a.dwc3_running = false;
+    a.pipe_state = ATCPHY_PIPEHANDLER_STATE_DUMMY;
+    stop_response = true;
+    assert(!atcphy_configure_t8132(&a, APPLE_ATCPHY_MODE_OFF));
+    assert(!a.t8132_common_owned && a.mode == APPLE_ATCPHY_MODE_OFF);
+    assert(!atcphy_suspend(&dev) && a.t8132_suspended);
+    assert(!atcphy_resume(&dev) && !a.t8132_suspended);
+    /* After deep sleep power-off, registers read 0 (clamp cleared); fixed_ss_start restores everything. */
+    stop_response = false;
+    core[ATCPHY_POWER_CTRL/4] = 0;
+    core[ATCPHY_POWER_STAT/4] = 0;
+    core[ATCPHY_MISC/4] = 0;
+    tune_count = reset_releases = bist_phase = 0;
+    atcphy_fixed_ss_start(&a);
+    assert(configures == 2 && a.mode == APPLE_ATCPHY_MODE_USB3_DP && a.t8132_common_owned);
+    assert(!a.mode_dirty && !a.t8132_failed && tune_count == 8 && reset_releases == 1);
+    assert(bist_phase == 3 && a.pipe_state == ATCPHY_PIPEHANDLER_STATE_USB3);
+    puts("ok 15 - fixed SuperSpeed lanes: s2idle retention and deep-sleep stop/cold-restart lifecycle");
+    return 0;
+}
+'''
+        fixed_names = names + ["atcphy_route_fixed_ss", "atcphy_fixed_ss_start"]
+        fixed_program = preamble + defines(source)
+        for name in ["atcphy_generation", "atcphy_mode", "atcphy_pipehandler_state", "atcphy_t8132_bank"]:
+            fixed_program += enum(source, name)
+        fixed_program += declarations.replace(
+            "static int atcphy_configure(struct apple_atcphy *atcphy, enum atcphy_mode mode) { return atcphy_configure_t8132(atcphy, mode); }\n",
+            "", 1) + fixed_stubs
+        fixed_program += "\n".join(function(source, name) for name in fixed_names) + fixed_tests
+        run(Path(directory), "atc-fixed-ss", fixed_program)
+        # The first T8132 condition, bit 6 alone.
+        old_phase2 = fixed_program.replace("(reg & status2_done) == BIT(6)",
+                                           "(reg & (status2_done & BIT(6))) == BIT(6)", 1)
+        assert old_phase2 != fixed_program
+        run(Path(directory), "fixed-ss-negative-phase2-bit6", old_phase2, expect_failure=True)
+        locked = fixed_program.replace("\tatcphy->pipe_pending = true;\n\n\tclear32(pipe + PIPEHANDLER_OVERRIDE_VALUES,",
+                                       "\tatcphy->pipe_pending = true;\n\tset32(pipe + PIPEHANDLER_LOCK_REQ, PIPEHANDLER_LOCK_EN);\n\n"
+                                       "\tclear32(pipe + PIPEHANDLER_OVERRIDE_VALUES,", 1)
+        assert locked != fixed_program
+        run(Path(directory), "fixed-ss-negative-lock", locked, expect_failure=True)
     return 0
 
 

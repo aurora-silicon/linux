@@ -113,10 +113,6 @@
 	status = "okay";
 };
 
-&cpu_pmu {
-	status = "okay";
-};
-
 &dockchannel {
 	status = "okay";
 };
@@ -160,31 +156,10 @@
 };
 
 &aop_audio {
-	/* The microphone card's name: AppleJ815HPAI. */
+	/* The microphone card's id: AppleJ815Mic. */
 	apple,chassis-name = "J815";
 	/* ADT iop-audio-controller/audio-speaker: 6 slots, 12 sense words. */
 	apple,speaker-amps = <6>;
-};
-
-&aop {
-	/*
-	 * The inertial sensor: ADT iop-aop-nub accel and gyro. The boot loader
-	 * copies their calibration from the ADT into these nodes; without it
-	 * the services stay off. devmotion6 gets a device only if the firmware
-	 * announces it.
-	 */
-	aop_accel: accel {
-		compatible = "apple,t8142-aop-accel", "apple,aop-accel";
-		label = "accel-base";
-	};
-
-	aop_gyro: gyro {
-		compatible = "apple,t8142-aop-gyro", "apple,aop-gyro";
-	};
-
-	aop_devmotion: devmotion6 {
-		compatible = "apple,t8142-aop-devmotion6", "apple,aop-devmotion6";
-	};
 };
 
 /* Names as in speakersafetyd's j815.conf; slots from ADT speaker-config. */
@@ -224,8 +199,11 @@
 	sound {
 		compatible = "apple,j815-macaudio", "apple,macaudio";
 		model = "MacBook Air J815";
+		#address-cells = <1>;
+		#size-cells = <0>;
 
 		dai-link@1 {
+			reg = <1>;
 			/*
 			 * ADT speaker-config order: macaudio gives codec k playback
 			 * slot k (left in 0, 2, 4; right in 1, 3, 5) as macOS does.
@@ -421,6 +399,15 @@
 	status = "okay";
 };
 
+/*
+ * ADT /arm-io/aon-ptd ptd_data_table: the battery record ("IFtb", layout 1,
+ * slots 0x56-0x59). Only its peek aperture is read.
+ */
+&aon_ptd {
+	apple,battery-record = <0x49467462 1 0x56 4>;
+	status = "okay";
+};
+
 /* The port controllers follow the sleep's command rules (tipd: woken first, read at intervals) */
 &hpm0 {
 	apple,sleep-ssps-rules;
@@ -431,21 +418,12 @@
 };
 
 /*
- * The MagSafe 3 port's PD controller: ADT hpm5 on nub-spmi-a0, SID 8, port-type
- * 0x11. It has no USB data path, so it gets no connector node; tipd registers a
- * Type-C port and a power supply for it, as on J714s. The bus is polled on
- * T8142, so like hpm0 and hpm1 it has no interrupts. Its ADT features-supported
- * is <3>, "Power In" only: no liquid detection.
+ * The MagSafe 3 port's PD controller (t8142-magsafe.dtsi, from t8142-j813-usb.dtsi)
+ * follows the system's sleep and its rules, as on hpm0/hpm1 and J714s's hpm5.
  */
-&nub_spmi_a0 {
-	hpm5: usb-pd@8 {
-		compatible = "apple,sn201202x";
-		reg = <0x8 SPMI_USID>;
-		apple,no-liquid-detection;
-		/* Follow the system's sleep and its rules, as on hpm0/hpm1 and J714s's hpm5. */
-		apple,sleep-ssps;
-		apple,sleep-ssps-rules;
-	};
+&hpm5 {
+	apple,sleep-ssps;
+	apple,sleep-ssps-rules;
 };
 
 #include "t8142-j813-j815-sleep.dtsi"
@@ -464,3 +442,5 @@
  * display ADMACs, as on the J813, whose ADT these blocks match.
  */
 #include "t8142-j813-dpaudio.dtsi"
+
+#include "macbook-air-15-camera-cutout.dtsi"
