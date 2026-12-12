@@ -411,6 +411,7 @@ ASAHI_TESTS = {
                                    'unassoc-l1-hold', 'unassoc-l1-release',
                                    'unassoc-l1-suspend-freeze', 'unassoc-l1-d3-sync',
                                    'd3-absent-bar0', 'd3-isr-guard', 'd3-euclean-clear',
+                                   'd3-skip-cto-recovery', 'd3-allones-hot',
                                    's2idle-d0-absent-bar0', 's2idle-d0-cold-reprobe',
                                    's2idle-d0-allones-reprobe', 'wowl-deep-relay',
                                    'wowl-deep-msi', 'wowl-deep-report', 'wowl-deep-arm'), out()),
