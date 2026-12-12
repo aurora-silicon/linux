@@ -167,6 +167,11 @@ that must fail.
   reason). RegionCPrefix: every legacy (25G83, 25G76) region C field must land,
   after the driver's +4 split at +0x38, on a G18G (26A428, 26B123) builder field,
   apart from two listed drops; the three words it writes must be G18G fields.
+  For G16X on 26B123, the check compares the G16S and G16C configuration IDs,
+  the 23 power-state offsets and the six positions where the variants differ.
+  It checks that the startup code passes both sets of overrides and places
+  the power limit in the enabled target group. Tuning values stay out of the
+  facts file.
 
 - `gpu-g14-objects-check.py`: `drivers/gpu/drm/asahi/gpu-g14-objects.json`
   (per G14 family, the allocation size of every init-data object of the macOS
