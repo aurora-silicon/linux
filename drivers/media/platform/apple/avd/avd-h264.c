@@ -931,6 +931,8 @@ static void avd_h264_cap_stop(struct avd_ctx *ctx)
 	bank->busy = false;
 	kvfree(ctx->job.segments);
 	ctx->job.segments = NULL;
+	ctx->job.max = 0;
+	ctx->job.cap = 0;
 }
 
 static void avd_h264_stop(struct avd_ctx *ctx)
@@ -1112,21 +1114,28 @@ static int avd_h264_realloc_slices(struct avd_ctx *ctx, size_t max_slices)
 	kfree(tmp);
 
 	/* a slice that arrives before the frame's header has no job table yet */
-	if (!ctx->job.segments)
+	if (!ctx->job.segments || !ctx->job.max)
 		return 0;
 
-	tmp = ctx->job.segments;
-	ctx->job.segments = kvcalloc(alloc_slice_num + 1,
-				     sizeof(*ctx->job.segments), GFP_KERNEL);
-	if (!ctx->job.segments) {
-		ctx->job.segments = tmp;
-		return -ENOMEM;
-	}
+	if (alloc_slice_num + 1 > ctx->job.cap) {
+		tmp = ctx->job.segments;
+		ctx->job.segments = kvcalloc(alloc_slice_num + 1,
+					     sizeof(*ctx->job.segments),
+					     GFP_KERNEL);
+		if (!ctx->job.segments) {
+			ctx->job.segments = tmp;
+			return -ENOMEM;
+		}
 
-	memcpy(ctx->job.segments, tmp,
-	       sizeof(*ctx->job.segments) * (ctx->job.num + 1));
+		memcpy(ctx->job.segments, tmp,
+		       sizeof(*ctx->job.segments) * (ctx->job.num + 1));
+		kvfree(tmp);
+		ctx->job.cap = alloc_slice_num + 1;
+	} else {
+		for (size_t i = ctx->job.max; i < alloc_slice_num + 1; i++)
+			ctx->job.segments[i].num = 0;
+	}
 	ctx->job.max = alloc_slice_num + 1;
-	kvfree(tmp);
 
 	return 0;
 }
@@ -1366,6 +1375,8 @@ static bool avd_h264_flush_held(struct avd_ctx *ctx,
 			avd_h264_discard_held(ctx, dst);
 			kvfree(ctx->job.segments);
 			ctx->job.segments = NULL;
+			ctx->job.max = 0;
+			ctx->job.cap = 0;
 		}
 	}
 	buf->bank = 0;
@@ -1395,6 +1406,8 @@ static int avd_h264_run_frame(struct avd_ctx *ctx, struct avd_h264_run *run)
 	}
 	kvfree(ctx->job.segments);
 	ctx->job.segments = NULL;
+	ctx->job.max = 0;
+	ctx->job.cap = 0;
 
 	if (run->base.bufs.src->flags & V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF) {
 		dev_dbg_ratelimited(ctx->dev->dev,
@@ -1692,7 +1705,7 @@ static int avd_h264_run(struct avd_ctx *ctx)
 		stream_hdr(ctx, &run);
 	}
 
-	if (!ctx->job.segments) {
+	if (!ctx->job.segments || !ctx->job.max) {
 		ret = -EINVAL;
 		goto err_free_jobs;
 	}
@@ -1714,6 +1727,8 @@ err_free_jobs:
 	avd_h264_abort_picture(ctx, run.base.bufs.dst);
 	kvfree(ctx->job.segments);
 	ctx->job.segments = NULL;
+	ctx->job.max = 0;
+	ctx->job.cap = 0;
 	avd_run_postamble(ctx, &run.base);
 	return ret;
 }

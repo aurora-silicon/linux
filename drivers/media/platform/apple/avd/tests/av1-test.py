@@ -378,7 +378,7 @@ int main(int argc,char **argv){
  }
  puts("PASS: AV1 firmware pool sizes, sparse masks, FIFO bounds, per-engine dispatch, all producer barriers, exhaustion, reset/error and reuse");
  for(unsigned int i=0;i<5;i++){free(dst[i].av1_cdfs);avd_buf_free(&dev,&dst[i].av1_seg);free(dst[i].base.vb.vb2_buf.cpu);}
- free(program.cpu);free(queue.sram);free(dev.ctrl);free(dev.mbox);
+ free(ctx.job.segments);free(program.cpu);free(queue.sram);free(dev.ctrl);free(dev.mbox);
  puts("PASS: AV1 coherent adaptive CDF inheritance, PP CDF persistence, error discard, poisoned CAPTURE, request lookahead, banks, PP retirement, exhaustion, failures and legacy fallback");
 }
 '''
@@ -448,7 +448,7 @@ int main(int argc,char **argv){
    memset((u8 *)dst[0].base.vb.vb2_buf.cpu+cdf-dst[0].av1.seg_size,0x36,dst[0].av1.seg_size);
   }
  }
- avd_av1_stop(&ctx);free(program.cpu);
+ avd_av1_stop(&ctx);free(ctx.job.segments);free(program.cpu);
  for(unsigned int i=0;i<2;i++)free(dst[i].base.vb.vb2_buf.cpu);
 }
 '''
