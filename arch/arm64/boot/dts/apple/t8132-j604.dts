@@ -421,10 +421,46 @@
 
 /*
  * The SD card reader, a GL9755 (ADT pci-bridge2/pcie-sdreader), powered by
- * the SMC's gP19 (function-sd_pwr_en).
+ * the SMC's gP19 (function-sd_pwr_en). Its stream is SID 1 on dart-apcie2
+ * (ADT pcie-sdreader iommu-parent mapper-apcie2, reg 1); the port runs
+ * ordinary RID-to-SID routing next to the managed radio port.
+ *
+ * Explicit status = "okay" is required on ps_apcie_gp and ps_apcie_sys_gp
+ * so t8132_pmgr_policy() does not inject status = "disabled" from the J713
+ * baseline and block dart_apcie2 from probing; keep ps_apcie_sys_gp
+ * always-on while pcie0 has no explicit power-domains reference.
+ *
+ * The GL9755's card detect and write protect are active high (ADT
+ * pcie-sdreader card-detect-polarity and write-protect-polarity = 1).
  */
+&ps_apcie_gp {
+	status = "okay";
+};
+
+&ps_apcie_sys_gp {
+	apple,always-on;
+	status = "okay";
+};
+
 &port02 {
 	pwren-gpios = <&smc_gpio 0x19 GPIO_ACTIVE_HIGH>;
+	status = "okay";
+
+	sdhci0: mmc@0,0 {
+		compatible = "pci17a0,9755";
+		reg = <0x20000 0 0 0 0>;
+		cd-inverted;
+		wp-inverted;
+	};
+};
+
+&dart_apcie2 {
+	status = "okay";
+};
+
+&pcie0 {
+	iommu-map = <0x100 &dart_apcie0 1 2>,
+		    <0x200 &dart_apcie2 1 1>;
 };
 
 /*
