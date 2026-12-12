@@ -130,6 +130,7 @@ ASAHI_TESTS = {
                                    'drop-nonposted-fault-migrate',
                                    'drop-vm-bind-page-check',
                                    'drop-push-iomem', 'drop-acquire-iomap-np'), out()),
+    'nouveau-gp10x-vfe-math-tests.py': [(out(), PASS)],
     'nouveau-gp10x-fan-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-hysteresis-deadband',
                                    'drop-sensor-err-failsafe',
