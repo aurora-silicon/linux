@@ -2051,6 +2051,14 @@
 	};
 };
 
+&i2c5 {
+	status = "okay";
+};
+
+&ps_i2c5 {
+	status = "okay";
+};
+
 &aop {
 	nonposted-mmio;
 };
