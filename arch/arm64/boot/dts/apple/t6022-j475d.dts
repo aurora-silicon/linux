@@ -24,8 +24,12 @@
 		atcphy5 = &atcphy1_die1;
 		usb4-4-acio = &usb4_0_acio_die1;
 		usb4-4-nhi = &usb4_0_nhi_die1;
+		usb4-4-pcie-adapter = &usb4_0_acio_die1;
+		usb4-4-pcie = &apciec0_die1;
 		usb4-5-acio = &usb4_1_acio_die1;
 		usb4-5-nhi = &usb4_1_nhi_die1;
+		usb4-5-pcie-adapter = &usb4_1_acio_die1;
+		usb4-5-pcie = &apciec1_die1;
 
 		/delete-property/ dcp;
 		/delete-property/ sio;
@@ -270,6 +274,11 @@
 };
 
 #include "hwmon-fan-dual.dtsi"
+
+/* The J475d ADT lists only acio4/apciec4 and acio5/apciec5 on die 1. */
+&usb4_2_pcie_tunnel_die1 {
+	status = "disabled";
+};
 
 /* delete unused USB nodes on die 1 */
 /delete-node/ &dwc3_2_dart_0_die1;

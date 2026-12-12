@@ -619,7 +619,8 @@
 			bus-range = <0x0 0x7f>;
 			#address-cells = <3>;
 			#size-cells = <2>;
-			ranges = <0x43000000 0x8 0x0
+			/* The parent adds the die offset on the CPU side only. */
+			ranges = <0x43000000 (0x8 + DIE_NO * 0x20) 0x0
 				  0x8 0x0 0x2 0x0>,
 				 <0x02000000 0x0 0x00100000
 				  0xa 0x00100000 0x0 0x3ff00000>,
@@ -848,7 +849,7 @@
 			bus-range = <0x0 0x7f>;
 			#address-cells = <3>;
 			#size-cells = <2>;
-			ranges = <0x43000000 0xc 0x0
+			ranges = <0x43000000 (0xc + DIE_NO * 0x20) 0x0
 				  0xc 0x0 0x2 0x0>,
 				 <0x02000000 0x0 0x00100000
 				  0xe 0x00100000 0x0 0x3ff00000>,
@@ -1077,7 +1078,7 @@
 			bus-range = <0x0 0x7f>;
 			#address-cells = <3>;
 			#size-cells = <2>;
-			ranges = <0x43000000 0x10 0x0
+			ranges = <0x43000000 (0x10 + DIE_NO * 0x20) 0x0
 				  0x10 0x0 0x2 0x0>,
 				 <0x02000000 0x0 0x00100000
 				  0x12 0x00100000 0x0 0x3ff00000>,
@@ -1190,7 +1191,8 @@
 
 		power-domains = <&DIE_NODE(ps_atc3_cio)>,
 				<&DIE_NODE(ps_atc3_cio_pcie)>,
-				<&DIE_NODE(ps_atc3_cio_usb)>;
+				<&DIE_NODE(ps_atc3_cio_usb)>,
+				<&DIE_NODE(ps_atc3_pcie)>;
 
 		thunderbolt-switch;
 
@@ -1261,7 +1263,7 @@
 #ifdef APPLE_T602X_NON_ULTRA
 	DIE_NODE(usb4_3_pcie_tunnel): usb4-pcie-tunnel-3 {
 #else
-	DIE_NODE(usb4_3_pcie_tunnel): usb4-pcie-tunnel@1320000000 {
+	DIE_NODE(usb4_3_pcie_tunnel): usb4-pcie-tunnel-3@1320000000 {
 #endif
 		#address-cells = <2>;
 		#size-cells = <2>;
@@ -1320,7 +1322,7 @@
 			bus-range = <0x0 0x7f>;
 			#address-cells = <3>;
 			#size-cells = <2>;
-			ranges = <0x43000000 0x14 0x0
+			ranges = <0x43000000 (0x14 + DIE_NO * 0x20) 0x0
 				  0x14 0x0 0x2 0x0>,
 				 <0x02000000 0x0 0x00100000
 				  0x16 0x00100000 0x0 0x3ff00000>,
