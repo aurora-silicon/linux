@@ -246,7 +246,58 @@ def words_board(t):
     return json.dumps(d)
 
 
-MUTATIONS = {'words-drop': (Path(chk.SOC) / 'sleep.c', words_drop),
+def t6020_control():
+    # An extra name at one location is an alias. Only the first page
+    # and the four banks the profile saves contribute words.
+    regs = b''.join(struct.pack('<3I', i, base, 0) for i, base in
+                    [(0, 0x100), (1, 0), (2, 0x100), (44, 0), (2, 0x4000), (3, 0x100), (0, 0)])
+
+    def dev(triple, word, name):
+        return bytes(10) + bytes([word, triple]) + bytes(20) + name.encode().ljust(16, b'\0')
+
+    def payload(devices):
+        return adt(node([('name', b'pmgr\0'), ('ps-regs', regs), ('devices', devices)]))
+
+    data = (dev(0, 1, 'AIC') + dev(0, 1, 'ALIAS') + dev(1, 1, 'AON') + dev(2, 1, 'EAST') +
+            dev(3, 0, 'GPX') + dev(4, 0, 'ISP') + dev(5, 0, 'SOUTH') + dev(6, 0, 'ECPU0_0') +
+            dev(0, 8, 'PMS_FPWM0') + dev(1, 0, 'VIRTUAL'))
+    assert chk.t6020_locations(payload(data)) == {'0': ['0x108'], '1': ['0x8'], '2': ['0x108'], '44': ['0x0']}
+    for bad in (data[:-1], data + dev(7, 0, 'INVALID'), dev(0, 1, 'ONLY')):
+        try:
+            chk.t6020_locations(payload(bad))
+        except ValueError:
+            continue
+        raise AssertionError('accepted incomplete T602x devices')
+    source = (ROOT / chk.SOC / chk.T6020_TABLES).read_text()
+    rows = chk.t6020_table(source)
+    assert sum(map(len, rows.values())) == 213
+    assert rows == chk.t6020_table(source.replace('false', 'true'))
+
+
+def t6020_row(replacement):
+    return lambda t: t.replace('{ T6020_PS, false, 0x100 },', replacement, 1)
+
+
+def t6020_adt(t):
+    d = json.loads(t)
+    d['boards']['j475c']['sleep_words']['44'].pop()
+    return json.dumps(d)
+
+
+def t6020_missing(t):
+    d = json.loads(t)
+    del d['boards']['j414s']['sleep_words']
+    return json.dumps(d)
+
+
+TABLE = Path(chk.SOC) / chk.T6020_TABLES
+MUTATIONS = {'t6020-omit': (TABLE, t6020_row('')),
+             't6020-duplicate': (TABLE, t6020_row('{ T6020_PS, false, 0x108 },')),
+             't6020-offset': (TABLE, t6020_row('{ T6020_PS, false, 0x140 },')),
+             't6020-block': (TABLE, t6020_row('{ T6020_PS_EAST, false, 0x100 },')),
+             't6020-expression': (TABLE, t6020_row('{ T6020_PS, false, 0x100 + 8 },')),
+             't6020-adt': (Path(chk.DATA), t6020_adt), 't6020-missing': (Path(chk.DATA), t6020_missing),
+             'words-drop': (Path(chk.SOC) / 'sleep.c', words_drop),
              'words-repeat': (Path(chk.SOC) / 'sleep.c', words_repeat),
              'words-extra': (Path(chk.SOC) / 'sleep.c', words_extra),
              't6050-drop': (Path(chk.SOC) / 'sleep-t6050-common-power.inc', t6050_drop),
@@ -273,6 +324,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--mutation', choices=sorted(MUTATIONS))
     a = ap.parse_args()
+    if not a.mutation:
+        t6020_control()
     synthetic()
     split()
     regenerate()
@@ -281,13 +334,14 @@ def main():
         root = Path(tempfile.mkdtemp(prefix='sleep-adt-check-'))
         for rel in ({Path(chk.SOC) / h for h, *_ in chk.BINDINGS + chk.NAMED} |
                     {Path(chk.SOC) / h for h, *_ in chk.ADT_PROFILES + chk.ADT_WORDS} |
-                    {Path(chk.SOC) / h for h in ('sleep-t6050.h', 'sleep-t6050-common-power.inc')} | {Path(chk.DATA)}):
+                    {Path(chk.SOC) / h for h in ('sleep-t6050.h', 'sleep-t6050-common-power.inc', chk.T6020_TABLES)} | {Path(chk.DATA)}):
             (root / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(ROOT / rel, root / rel)
         rel, fn = MUTATIONS[a.mutation]
         before = (root / rel).read_text()
         after = fn(before)
-        assert after != before, f'mutation {a.mutation} did not apply'
+        if after == before:
+            raise SystemExit(f'mutation {a.mutation} did not apply')
         (root / rel).write_text(after)
     errors, _, _ = chk.check(root)
     print('\n'.join(errors))

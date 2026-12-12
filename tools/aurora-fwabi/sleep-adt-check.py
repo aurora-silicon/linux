@@ -331,6 +331,12 @@ def from_adt(paths, build, root):
             entry['ps'] = {str(r): [hex(x) for x in v] for r, v in sorted(lists.items())}
         if compat in named:
             entry['names'] = names
+        if board in T6020_BOARDS + T6021_BOARDS:
+            try:
+                entry['sleep_words'] = t6020_locations(adt)
+            except (ValueError, KeyError, struct.error) as e:
+                stale.append(f'{p}: {board}: {e}')
+                continue
         boards[board] = entry
         n += 1
     if stale:
@@ -342,6 +348,69 @@ def from_adt(paths, build, root):
     path.write_text('{"boards": {\n%s\n}}\n' % ',\n'.join(lines))
     print(f'{n} boards from build {build} -> {DATA}')
     return 0
+
+
+T6020_TABLES = 'sleep-t6020-tables.h'
+T6020_REGS = {'T6020_PS': 0, 'T6020_PS_AON': 1, 'T6020_PS_EAST': 2, 'T6020_PS_GFX': 44}
+
+
+def t6020_locations(adt):
+    """Device locations in the four banks the T6020 sleep table saves."""
+    pmgr = adt_child(adt_parse(adt)[0], 'arm-io', 'pmgr')
+    if not pmgr:
+        raise ValueError('no T602x PMGR')
+    devices, regs = pmgr[0]['devices'], pmgr[0]['ps-regs']
+    if len(devices) % 48 or len(regs) % 12 or any(i >= len(regs) // 12 for i in devices[11::48]):
+        raise ValueError('invalid T602x PMGR device or register index')
+    names = {devices[i + 32:i + 48].split(b'\0')[0].decode() for i in range(0, len(devices), 48)}
+    banks = {reg: set() for reg in T6020_REGS.values()}
+    # This profile covers the first page of each bank. It excludes CPU
+    # and CPM words, the PWM group and the AON zero placeholder.
+    for name, locations in ps_names(adt, names).items():
+        for reg, offset in locations:
+            if reg not in banks or offset >= 0x4000:
+                continue
+            if reg == 0 and (offset < 0x100 or name.startswith('PMS_FPWM')):
+                continue
+            if reg == 1 and offset == 0:
+                continue
+            banks[reg].add(offset)
+    if not all(banks.values()):
+        raise ValueError('missing T602x sleep bank')
+    return {str(k): [hex(x) for x in sorted(v)] for k, v in sorted(banks.items())}
+
+
+def t6020_table(text):
+    """Return bank offsets only. The off flag and operation order are runtime policy."""
+    text = _dt.strip_comments(text)
+    body, = re.findall(r'static\s+const\s+struct\s+t6020_ps_word\s+t6020_ps_words\[\]\s*=\s*\{(.*?)\};', text, re.S)
+    words = {str(reg): [] for reg in T6020_REGS.values()}
+    row = re.compile(r'\s*\{\s*(\w+)\s*,\s*(?:true|false)\s*,\s*(0x[0-9a-fA-F]+)\s*\}\s*,')
+    pos = 0
+    while body[pos:].strip():
+        m = row.match(body, pos)
+        if not m or m[1] not in T6020_REGS:
+            raise ValueError(f'invalid bank or nonliteral row at {body[pos:].strip()[:60]!r}')
+        words[str(T6020_REGS[m[1]])].append(int(m[2], 16))
+        pos = m.end()
+    for reg, offsets in words.items():
+        if not offsets or len(set(offsets)) != len(offsets):
+            raise ValueError(f'empty or repeated sleep words in register {reg}')
+    return {k: [hex(x) for x in sorted(v)] for k, v in words.items()}
+
+
+def check_t6020_table(root, boards):
+    try:
+        have = t6020_table((root / SOC / T6020_TABLES).read_text())
+    except ValueError as e:
+        return [f'{T6020_TABLES}: {e}']
+    errors = []
+    for board in T6020_BOARDS + T6021_BOARDS:
+        entry = boards.get(board, {})
+        expected = 'pmgr1,t6020' if board in T6020_BOARDS else 'pmgr1,t6021'
+        if entry.get('pmgr') != expected or entry.get('sleep_words') != have:
+            errors.append(f'{T6020_TABLES}: t6020_ps_words differs from {board} ADT')
+    return errors
 
 
 def check(root):
@@ -384,6 +453,7 @@ def check(root):
     errors += check_adt_words(root, boards, failed)
     errors += named(root, boards)[0]
     errors += check_adt_profiles(root, boards)
+    errors += check_t6020_table(root, boards)
     return errors, notes, failed
 
 
