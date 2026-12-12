@@ -485,7 +485,7 @@ static struct spihid_test_ops *spihid_test_ops_init(struct kunit *test,
  * enabled the IRQ must have stopped the handler and powered the controller
  * off by the time it returns.
  */
-static void spihid_test_probe_fails(struct kunit *test, bool boot)
+static void spihid_test_probe_fails(struct kunit *test, bool boot, int expected)
 {
 	struct spihid_test *ctx = test->priv;
 	struct spihid_apple *orig = ctx->spihid;
@@ -500,7 +500,7 @@ static void spihid_test_probe_fails(struct kunit *test, bool boot)
 
 	ret = spihid_apple_core_probe(spi, &t->ops);
 
-	KUNIT_EXPECT_EQ(test, ret, -ENODEV);
+	KUNIT_EXPECT_EQ(test, ret, expected);
 	KUNIT_EXPECT_STREQ(test, t->log, "on irq-on irq-off off ");
 	KUNIT_EXPECT_EQ(test, t->irq_enabled, 0);
 	KUNIT_EXPECT_EQ(test, t->power_at_irq_off, SPIHID_PWR_OFF);
@@ -513,13 +513,22 @@ static void spihid_test_probe_fails(struct kunit *test, bool boot)
 /* No boot message: probe gives up waiting for the device to boot. */
 static void spihid_test_probe_boot_timeout(struct kunit *test)
 {
-	spihid_test_probe_fails(test, false);
+	spihid_test_probe_fails(test, false, -ENODEV);
 }
 
 /* Booted, but the device information never comes. */
 static void spihid_test_probe_info_timeout(struct kunit *test)
 {
-	spihid_test_probe_fails(test, true);
+	spihid_test_probe_fails(test, true, -ENODEV);
+}
+
+static void spihid_test_probe_info_error(struct kunit *test)
+{
+	struct spihid_test *ctx = test->priv;
+
+	ctx->spi_error = -EIO;
+	spihid_test_probe_fails(test, true, -EIO);
+	KUNIT_EXPECT_EQ(test, ctx->writes, 1);
 }
 
 /* Remove stops the IRQ, and with it report delivery, before the HID devices go. */
@@ -763,6 +772,7 @@ static struct kunit_case spihid_test_cases[] = {
 	KUNIT_CASE(spihid_test_mngt_report_desc),
 	KUNIT_CASE(spihid_test_probe_boot_timeout),
 	KUNIT_CASE(spihid_test_probe_info_timeout),
+	KUNIT_CASE(spihid_test_probe_info_error),
 	KUNIT_CASE(spihid_test_remove_irq_first),
 	KUNIT_CASE(spihid_test_device_info_strings),
 	KUNIT_CASE(spihid_test_short_continuation),
