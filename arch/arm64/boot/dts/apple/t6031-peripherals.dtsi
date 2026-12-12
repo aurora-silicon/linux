@@ -923,10 +923,10 @@
 	};
 
 	/*
-	 * H15 Neural Engine, ADT-derived only. The ADT's two ASC windows lie inside
-	 * "engine" and are not repeated. iBoot preloads the ANE firmware on T6031
-	 * the way it does on T8122, so the node marks itself preloaded; the driver
-	 * stays unqualified on T603x and refuses to start, logging the refusal.
+	 * H15 Neural Engine. The ADT's two ASC windows lie inside "engine" and
+	 * are not repeated. iBoot preloads the ANE firmware on T6031 the way
+	 * it does on T8122; boards with a verified preload pin enable the node
+	 * and its three DARTs while leaving the ASC mailbox disabled.
 	 */
 	ane0: ane@3c8000000 {
 		compatible = "apple,t6031-ane";
@@ -940,11 +940,20 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 983 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&ane0_dart0 0>, <&ane0_dart1 0>, <&ane0_dart2 0>;
+		dma-coherent;
 		power-domains = <&ps_ane_sys>, <&ps_ane_cpu>, <&ps_ane_mpm>,
 				<&ps_ane_td>, <&ps_ane_base>;
 		mboxes = <&ane0_mbox>;
 		apple,ane-type = <0xe0>;
 		apple,firmware-preloaded;
+		/* ADT dapf-instance-0: inclusive CPU addresses, in record order. */
+		apple,dapf-ranges = /bits/ 64 <0x292280520 0x292280523>,
+				    /bits/ 64 <0x2922805a0 0x2922805c3>,
+				    /bits/ 64 <0x292829a9c 0x292829a9f>,
+				    /bits/ 64 <0x38d468000 0x38d468003>,
+				    /bits/ 64 <0x40a468000 0x40a468003>;
+		/* Default layout; the loader supplies per-boot physical reservations. */
+		apple,firmware-iovas = /bits/ 64 <0x10000000000 0x100000c8000>;
 		status = "disabled";
 	};
 };

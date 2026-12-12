@@ -255,6 +255,22 @@
 	};
 };
 
+&ane0_dart0 {
+	status = "okay";
+};
+
+&ane0_dart1 {
+	status = "okay";
+};
+
+&ane0_dart2 {
+	status = "okay";
+};
+
+&ane0 {
+	status = "okay";
+};
+
 /*
  * NUB OCLA is an on-chip logic analyzer with no consumer here. The boot
  * loader leaves it off; let genpd keep it off instead of forcing it on.
