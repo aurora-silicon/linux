@@ -282,6 +282,17 @@ static unsigned int dcp_commit_scaling_mode(struct apple_dcp *dcp, void *crtc, s
 }
 '''
         prefix += block(plane, 'static bool apple_plane_is_scaled(') + '\n'
+        if 'apple_commit_underscan(' in plane:
+            prefix += r'''
+#define HAS_UNDERSCAN 1
+static bool host_underscan;
+static bool apple_commit_underscan(struct apple_dcp *dcp, void *crtc, struct drm_atomic_commit *commit, u32 *hborder, u32 *vborder) {
+ if (hborder) *hborder = 0;
+ if (vborder) *vborder = 0;
+ return host_underscan;
+}
+'''
+            prefix += block(plane, 'static int apple_plane_map_scaled(') + '\n'
         prefix += block(plane, 'static int apple_plane_check_scaled(') + '\n'
     else:
         prefix += '#define HAS_HW_SCALING 0\n'
@@ -550,6 +561,23 @@ int main(int argc,char **argv) {
   state.base.src=(struct drm_rect){0,0,5124<<16,3328<<16};
   state.base.dst=(struct drm_rect){0,0,5124,3328};
   assert(check()==-ERANGE);
+
+#ifdef HAS_UNDERSCAN
+  /* Underscan on 1080p: a full-screen plane gets borders; one at 32 px or 2x keeps its size. */
+  crtc_state.mode=(struct drm_display_mode){.hdisplay=1920,.vdisplay=1080};
+  crtc_state.adjusted_mode=crtc_state.mode;
+  static const unsigned int rects[][4]={{640,360,320,180},{32,32,32,32},{1920,1080,1920,1080}};
+  for(unsigned int i=0;i<3;i++){
+   state.base.src=(struct drm_rect){0,0,rects[i][0]<<16,rects[i][1]<<16};
+   state.base.dst=(struct drm_rect){0,0,rects[i][2],rects[i][3]};
+   assert(check()==0);
+   host_underscan=true;assert(check()==0);assert(state.has_scaled_dst);
+   if(i<2) assert(state.scaled_dst.w==rects[i][2]&&state.scaled_dst.h==rects[i][3]);
+   else assert(state.scaled_dst.w==1768&&state.scaled_dst.h==982);
+   host_underscan=false;
+  }
+  crtc_state.adjusted_mode=(struct drm_display_mode){.hdisplay=2560,.vdisplay=1664};
+#endif
 
   /* Scaled destination mapping below 32 px rejected with -EINVAL. */
   crtc_state.mode=(struct drm_display_mode){.hdisplay=5120,.vdisplay=3328};

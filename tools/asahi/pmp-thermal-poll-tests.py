@@ -330,22 +330,52 @@ static u64 hold_ms(bool cpus_idle, int power_error, unsigned int gpu_mw)
 	return (mock_now_ns - start) / 1000000;
 }
 
-/* Ten idle minutes with one reading every @dark_ms: no error, only slow polls. */
+/*
+ * Ten idle minutes with one reading every @dark_ms: no error, slow polls
+ * outside the bounded dark-span fast window [HOLD, HOLD + DARK_FAST).
+ */
 static void idle_rate(unsigned int dark_ms, int power_error, unsigned int gpu_mw)
 {
-	unsigned int polls = 0;
-	u64 end, read_ns;
+	const u64 hold_ns = APPLE_PMP_GATED_HOLD_NS;
+	const u64 fast_end_ns = hold_ns + APPLE_PMP_DARK_FAST_NS;
+	const unsigned int max_fast_per_span =
+		APPLE_PMP_DARK_FAST_NS / (APPLE_PMP_POLL_MS * 1000000ULL);
+	unsigned int polls = 0, fast_polls = 0, span_fast = 0;
+	u64 end, read_ns, elapsed_ms;
 
 	settle(power_error, gpu_mw);
 	read_ns = mock_now_ns;
 	end = mock_now_ns + 600000000000ULL;
 	for (; mock_now_ns < end; polls++) {
+		bool fast_step = pmp_thermal.fast_poll;
+
 		sensors_dark = mock_now_ns - read_ns < dark_ms * 1000000ULL;
 		assert(sample(true) == 0);
-		if (!sensors_dark)
+		if (fast_step) {
+			fast_polls++;
+			span_fast++;
+			assert(span_fast <= max_fast_per_span);
+		}
+		if (!sensors_dark) {
+			assert(!pmp_thermal.fast_poll);
 			read_ns = mock_now_ns;
+			span_fast = 0;
+		} else {
+			u64 age = mock_now_ns - read_ns;
+			bool in_window = age >= hold_ns && age < fast_end_ns;
+
+			assert(pmp_thermal.fast_poll == in_window);
+		}
 	}
-	assert(polls == 600000 / APPLE_PMP_SLOW_POLL_MS);
+	elapsed_ms = (u64)(polls - fast_polls) * APPLE_PMP_SLOW_POLL_MS +
+		     (u64)fast_polls * APPLE_PMP_POLL_MS;
+	assert(elapsed_ms >= 600000 && elapsed_ms < 600000 + APPLE_PMP_SLOW_POLL_MS);
+	if (dark_ms * 1000000ULL < hold_ns) {
+		assert(fast_polls == 0);
+		assert(polls == 600000 / APPLE_PMP_SLOW_POLL_MS);
+	} else {
+		assert(fast_polls > 0);
+	}
 }
 
 static void dark_sensor_tests(void)

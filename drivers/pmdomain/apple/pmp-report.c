@@ -5,6 +5,10 @@
  * Copyright The Asahi Linux Contributors
  */
 
+#ifdef CONFIG_ARM64
+#include <asm/arch_timer.h>
+#endif
+#include <clocksource/arm_arch_timer.h>
 #include <linux/atomic.h>
 #include <linux/bitfield.h>
 #include <linux/completion.h>
@@ -80,11 +84,15 @@
  * @pwrstate: with @starts_pmp, the compatible of the SoC's PMGR power states
  * @devices_ordered: with @starts_pmp, soc-device record i holds device ID
  *	i + 1
+ * @floor_ordered_slots: CPU memory floor admission also accepts EACC for
+ *	EACC0 and requires the CPU clients to own the first SOC-DEV-DVFS
+ *	entries, in soc-device record order
  * @floor_all_clients: a CPU memory floor is stored to every CPU client's
  *	entry (the E and P clusters), and no request entry is ever read
  * @floor_confirm: the first DVFS-STATE response follows a CPU memory floor
  * @start_at_probe: with @starts_pmp, start the PMP once it is handed over,
  *	without waiting for a consumer to ask for it
+ * @floor_through_sleep_entry: publish the CPU memory floor from .prepare to .suspend
  * @update: base offset of the per-entry update aperture (8 bytes each)
  * @dvfs_first: first entry index in the SOC-DEV-DVFS range
  * @dvfs_count: number of entries in the SOC-DEV-DVFS range
@@ -109,9 +117,11 @@ struct apple_pmp_report_offsets {
 	const char *fallback;
 	const char *pwrstate;
 	bool devices_ordered;
+	bool floor_ordered_slots;
 	bool floor_all_clients;
 	bool floor_confirm;
 	bool start_at_probe;
+	bool floor_through_sleep_entry;
 };
 
 struct apple_pmp_start;
@@ -430,6 +440,7 @@ int apple_pmp_report_fast_die_effort(const struct device_node *np,
 EXPORT_SYMBOL_GPL(apple_pmp_report_fast_die_effort);
 
 static void apple_pmp_start_show(struct seq_file *s, struct apple_pmp_start *st);
+static bool apple_pmp_start_holding_nonseed(const struct apple_pmp_start *st, u64 *seed);
 
 /* Read only the documented status and fast-die entries, never the aperture. */
 static int apple_pmp_report_status_show(struct seq_file *s, void *unused)
@@ -664,13 +675,25 @@ void apple_pmp_report_wake(struct device *pmp, bool lost_power)
 			continue;
 		spin_lock_irqsave(&rep->lock, flags);
 		val = lost_power ? rep->sleep_request : readq(rep->base + offs->tgt_read);
-		writeq(apple_pmp_request_word(val, rep->known, rep->shadow),
-		       rep->base + offs->tgt_write);
-		for (i = 0; rep->dvfs_shadow && i < offs->dvfs_count; i++)
-			if (rep->dvfs_shadow[i])
-				writeq(rep->dvfs_shadow[i],
-				       rep->base + offs->update + 8 * (offs->dvfs_first + i));
-		want = rep->shadow & ~rep->no_ack;
+		{
+			u64 seed;
+
+			if (apple_pmp_start_holding_nonseed(rep->start, &seed)) {
+				writeq(apple_pmp_request_word(val, rep->known & seed,
+							      rep->shadow & seed),
+				       rep->base + offs->tgt_write);
+				want = (rep->shadow & seed) & ~rep->no_ack;
+			} else {
+				writeq(apple_pmp_request_word(val, rep->known, rep->shadow),
+				       rep->base + offs->tgt_write);
+				for (i = 0; rep->dvfs_shadow && i < offs->dvfs_count; i++)
+					if (rep->dvfs_shadow[i])
+						writeq(rep->dvfs_shadow[i],
+						       rep->base + offs->update +
+						       8 * (offs->dvfs_first + i));
+				want = rep->shadow & ~rep->no_ack;
+			}
+		}
 		WRITE_ONCE(rep->defer, false);
 		spin_unlock_irqrestore(&rep->lock, flags);
 
@@ -1016,12 +1039,22 @@ struct apple_pmp_start {
 	bool queued;
 	/* The PMP nodes were enabled: the PMP may run, until the next reboot. */
 	bool enabled;
+	/* Start succeeded and non-seed requests may be written (protected by rep->lock). */
+	bool ready;
 	struct completion started;
 	int result;
 	bool stopping;
 	unsigned int waiters;
 	struct completion waiters_done;
 };
+
+static bool apple_pmp_start_holding_nonseed(const struct apple_pmp_start *st, u64 *seed)
+{
+	if (!st || st->ready)
+		return false;
+	*seed = st->seed;
+	return true;
+}
 
 /* Reports that start their PMP; serializes startup requests and waiters. */
 static LIST_HEAD(apple_pmp_starts);
@@ -1363,11 +1396,44 @@ static int apple_pmp_start_describe(struct apple_pmp_report *rep,
 
 static void apple_pmp_start_finish(struct apple_pmp_start *st, int result)
 {
+	struct apple_pmp_report *rep = st->rep;
+	const struct apple_pmp_report_offsets *offs = rep->offsets;
+	unsigned long flags;
+	unsigned int slot;
+	u64 want = 0, val;
+
 	scoped_guard(mutex, &apple_pmp_start_mutex) {
 		if (!st->stopping)
 			st->result = result;
+		if (!st->stopping && !result) {
+			spin_lock_irqsave(&rep->lock, flags);
+			st->ready = true;
+			if (!rep->defer && apple_sleep_pmp_sram_ok()) {
+				u64 nonseed = rep->known & ~st->seed;
+
+				if (nonseed & rep->shadow) {
+					val = readq(rep->base + offs->tgt_read);
+					val = apple_pmp_request_word(val, nonseed, rep->shadow);
+					writeq(val, rep->base + offs->tgt_write);
+					want = (nonseed & rep->shadow) & ~rep->no_ack;
+				}
+				for (slot = 0; rep->dvfs_shadow && slot < offs->dvfs_count; slot++)
+					if (rep->dvfs_shadow[slot])
+						writeq(rep->dvfs_shadow[slot],
+						       rep->base + offs->update +
+						       8 * (offs->dvfs_first + slot));
+			}
+			spin_unlock_irqrestore(&rep->lock, flags);
+		}
 		complete_all(&st->started);
 	}
+	if (want && !READ_ONCE(rep->crashed) &&
+	    readq_poll_timeout(rep->base + offs->actual, val,
+			       (val & want) == want || READ_ONCE(st->stopping) ||
+			       READ_ONCE(rep->crashed),
+			       1000, 1000000))
+		dev_warn(rep->dev, "PMP did not acknowledge deferred requests %#llx (ack %#llx)\n",
+			 want, val);
 	if (result && READ_ONCE(st->enabled))
 		dev_err(st->rep->dev,
 			"%s PMP start failed (%d) after the PMP was enabled: it may keep running until the next reboot. Reboot to stop it; to boot without starting it: %s, or nomodeset\n",
@@ -1899,6 +1965,8 @@ struct pmp_floor {
 	/* The DVFS-STATE response follows the floor (J613). */
 	bool confirm;
 	bool admitted, enabled, stopped, suspended, faulted;
+	/* Published by .prepare for a deep sleep, not by demand; .suspend drops it. */
+	bool sleep_raised;
 	const char *why;	/* refusal or fault reason */
 	unsigned int start_polls;
 	u64 initial, word, writes;
@@ -1911,6 +1979,11 @@ struct pmp_floor {
 	u64 *cpu_idle, *cpu_wall;
 	unsigned int *cluster_sum;	/* per sample, indexed by the cluster's first CPU */
 	u64 gpu_prev, last_ns;
+	unsigned long next_sample;
+	/* Legacy firmware windows, protected by pmp_floor_gpu.lock. */
+	u64 fw_busy_ns, fw_admitted, fw_end, fw_span;
+	unsigned int fw_gpu_pct;
+	bool fw_active;
 	unsigned int cpu_pct, cpu_sum, gpu_pct, reason, raise_reason;
 	/* Counters. */
 	u64 samples, raises, drops, raise_ok, raise_unconfirmed;
@@ -1925,6 +1998,16 @@ static struct {
 	struct pmp_floor *wake;
 } pmp_floor_gpu = { .lock = __SPIN_LOCK_UNLOCKED(pmp_floor_gpu.lock) };
 
+/* Legacy AGX firmware timestamps use the physical system counter. */
+static u64 pmp_floor_fw_now(void)
+{
+#ifdef CONFIG_ARM64
+	return __arch_counter_get_cntpct_stable();
+#else
+	return 0;
+#endif
+}
+
 /* Cancel every CPU's deferrable sampler; true if one was pending. Atomic-safe. */
 static bool pmp_floor_cancel_idle(struct pmp_floor *f)
 {
@@ -1934,6 +2017,19 @@ static bool pmp_floor_cancel_idle(struct pmp_floor *f)
 	for_each_possible_cpu(cpu)
 		pending |= cancel_delayed_work(&per_cpu_ptr(f->idle, cpu)->work);
 	return pending;
+}
+
+/* A timed worker may run before the shared deadline; preserve a fresh report. */
+static bool pmp_floor_fw_demand(struct pmp_floor *f)
+{
+	unsigned long flags;
+	bool demand;
+
+	spin_lock_irqsave(&pmp_floor_gpu.lock, flags);
+	demand = pmp_floor_fw_live(f->fw_end, f->fw_span, pmp_floor_fw_now()) &&
+		 f->fw_gpu_pct >= f->cfg.gpu_busy_pct;
+	spin_unlock_irqrestore(&pmp_floor_gpu.lock, flags);
+	return demand;
 }
 
 static void pmp_floor_queue(struct pmp_floor *f)
@@ -1951,8 +2047,8 @@ static void pmp_floor_queue(struct pmp_floor *f)
 	 * then samples within a period. A GPU busy edge moves it back.
 	 * Already pending samplers stay as they are.
 	 */
-	if (!f->gov.raised) {
-		cancel_delayed_work(&f->work);
+	if (!f->gov.raised && f->gpu_pct < f->cfg.gpu_busy_pct && !pmp_floor_fw_demand(f)) {
+		/* A report arriving during this sample may have queued timed work. */
 		cpus_read_lock();
 		for_each_online_cpu(cpu)
 			queue_delayed_work_on(cpu, system_freezable_power_efficient_wq,
@@ -1996,7 +2092,63 @@ void apple_pmp_floor_gpu_activity(bool busy)
 }
 EXPORT_SYMBOL_GPL(apple_pmp_floor_gpu_activity);
 
-static u64 pmp_floor_gpu_busy_ns(u64 now, u64 *edges)
+/**
+ * apple_pmp_floor_gpu_account() - credit a completed GPU utilization window
+ * @start: firmware counter at the start of the measurement
+ * @end: firmware counter at the end
+ * @hz: firmware counter frequency
+ * @busy_ns: time spent busy in that window, in nanoseconds
+ * @pct: measured utilization (0..100), or zero on a power transition
+ *
+ * The legacy firmware supplies measured windows instead of submission edges.
+ * One window can span many governor samples. Keep its measured percentage
+ * for one reporting interval, capped at one second if the firmware stops.
+ * An all-zero call clears the active window on a power transition; invalid,
+ * duplicate or older reports are ignored without clearing live demand.
+ */
+void apple_pmp_floor_gpu_account(u64 start, u64 end, u64 hz, u64 busy_ns, unsigned int pct)
+{
+	struct pmp_floor *f;
+	unsigned long flags;
+
+	spin_lock_irqsave(&pmp_floor_gpu.lock, flags);
+	f = pmp_floor_gpu.wake;
+	if (f && f->fw_active) {
+		if (!start && !end && !hz && !busy_ns && !pct) {
+			f->fw_span = 0;
+			f->fw_gpu_pct = 0;
+		} else {
+			u64 now = pmp_floor_fw_now();
+			u32 rate = arch_timer_get_rate();
+			u64 span = rate && hz == rate ?
+				pmp_floor_fw_span(start, end, now, f->fw_admitted, rate) : 0;
+
+			/*
+			 * Legacy AGX timestamps run on the architectural system counter.
+			 * Ignore invalid, duplicate and older reports so a live window
+			 * expires on its own span instead of being cleared early.
+			 */
+			if (span && pct <= 100 && start >= f->fw_end) {
+				f->fw_span = span;
+				f->fw_end = end;
+				f->fw_gpu_pct = pct;
+				f->fw_busy_ns += busy_ns;
+				if (pct >= f->cfg.gpu_busy_pct &&
+				    pmp_floor_fw_live(end, span, now)) {
+					pmp_floor_cancel_idle(f);
+					queue_delayed_work(system_freezable_power_efficient_wq,
+							   &f->work,
+							   msecs_to_jiffies(PMP_FLOOR_SAMPLE_MS));
+				}
+			}
+		}
+	}
+	spin_unlock_irqrestore(&pmp_floor_gpu.lock, flags);
+}
+EXPORT_SYMBOL_GPL(apple_pmp_floor_gpu_account);
+
+static u64 pmp_floor_gpu_busy_ns(struct pmp_floor *f, u64 now, u64 *edges,
+				 unsigned int *fw_pct, u64 *fw_busy)
 {
 	unsigned long flags;
 	u64 ns;
@@ -2007,6 +2159,11 @@ static u64 pmp_floor_gpu_busy_ns(u64 now, u64 *edges)
 		ns += now - pmp_floor_gpu.since;
 	if (edges)
 		*edges = pmp_floor_gpu.edges;
+	if (fw_pct)
+		*fw_pct = pmp_floor_fw_live(f->fw_end, f->fw_span, pmp_floor_fw_now()) ?
+			  f->fw_gpu_pct : 0;
+	if (fw_busy)
+		*fw_busy = f->fw_busy_ns;
 	spin_unlock_irqrestore(&pmp_floor_gpu.lock, flags);
 	return ns;
 }
@@ -2059,9 +2216,9 @@ static void pmp_floor_raise(struct pmp_floor *f, u64 now)
 	f->raised_at = now;
 	f->raise_reason = f->reason;
 	if (__ratelimit(&f->rs))
-		dev_info(f->dev, "memory floor raise (%s%s cpu=%u%% sum=%u%% gpu=%u%%) word %#llx DVFS-STATE before %#llx\n",
-			 f->reason & 1 ? "cpu" : "", f->reason & 2 ? "gpu" : "",
-			 f->cpu_pct, f->cpu_sum, f->gpu_pct, f->word, f->resp[0]);
+		dev_dbg(f->dev, "memory floor raise (%s%s cpu=%u%% sum=%u%% gpu=%u%%) word %#llx DVFS-STATE before %#llx\n",
+			f->reason & 1 ? "cpu" : "", f->reason & 2 ? "gpu" : "",
+			f->cpu_pct, f->cpu_sum, f->gpu_pct, f->word, f->resp[0]);
 }
 
 /* Publish the explicit valid floor 0 if anything above it was written. */
@@ -2082,15 +2239,31 @@ static void pmp_floor_release(struct pmp_floor *f, u64 now, const char *why)
 	pmp_floor_write(f, PMP_FLOOR_VALID);
 	pmp_floor_expect(f, false, now);
 	if (was && __ratelimit(&f->rs))
-		dev_info(f->dev, "memory floor release (%s) after %llu ms held, valid floor 0 published\n",
-			 why, div_u64(now - f->raised_at, NSEC_PER_MSEC));
+		dev_dbg(f->dev, "memory floor release (%s) after %llu ms held, valid floor 0 published\n",
+			why, div_u64(now - f->raised_at, NSEC_PER_MSEC));
 	else if (!was)
-		dev_info(f->dev, "memory floor release (%s), valid floor 0 published\n", why);
+		dev_dbg(f->dev, "memory floor release (%s), valid floor 0 published\n", why);
+}
+
+/* Serialize report admission and wakeups with sleep, disable and fault. */
+static void pmp_floor_fw_enable(struct pmp_floor *f, bool active)
+{
+	unsigned long flags;
+
+	lockdep_assert_held(&f->lock);
+	spin_lock_irqsave(&pmp_floor_gpu.lock, flags);
+	f->fw_active = active;
+	f->fw_admitted = active ? pmp_floor_fw_now() : 0;
+	f->fw_span = 0;
+	f->fw_end = 0;
+	f->fw_gpu_pct = 0;
+	spin_unlock_irqrestore(&pmp_floor_gpu.lock, flags);
 }
 
 static void pmp_floor_fault(struct pmp_floor *f, u64 now, const char *why)
 {
 	f->faulted = true;
+	pmp_floor_fw_enable(f, false);
 	f->why = why;
 	pmp_floor_release(f, now, why);
 	dev_warn(f->dev, "memory floor fault: %s; governor stopped, valid floor 0 published (DVFS-STATE %#llx/%#llx/%#llx/%#llx)\n",
@@ -2115,9 +2288,9 @@ static void pmp_floor_check(struct pmp_floor *f, u64 now)
 			f->raise_ok++;
 			f->last_confirm_us = div_u64(now - f->confirm_since, NSEC_PER_USEC);
 			if (__ratelimit(&f->rs))
-				dev_info(f->dev, "memory floor %#llx confirmed in %llu us: DVFS-STATE %#llx/%#llx/%#llx/%#llx\n",
-					 f->target, f->last_confirm_us,
-					 f->resp[0], f->resp[1], f->resp[2], f->resp[3]);
+				dev_dbg(f->dev, "memory floor %#llx confirmed in %llu us: DVFS-STATE %#llx/%#llx/%#llx/%#llx\n",
+					f->target, f->last_confirm_us,
+					f->resp[0], f->resp[1], f->resp[2], f->resp[3]);
 		} else if (timeout) {
 			f->confirm_raise = false;
 			f->raise_unconfirmed++;
@@ -2132,15 +2305,16 @@ static void pmp_floor_check(struct pmp_floor *f, u64 now)
 		f->drop_ok++;
 		f->last_confirm_us = div_u64(now - f->confirm_since, NSEC_PER_USEC);
 		if (__ratelimit(&f->rs))
-			dev_info(f->dev, "memory floor release confirmed in %llu us: DVFS-STATE %#llx/%#llx/%#llx/%#llx\n",
-				 f->last_confirm_us, f->resp[0], f->resp[1],
-				 f->resp[2], f->resp[3]);
+			dev_dbg(f->dev, "memory floor release confirmed in %llu us: DVFS-STATE %#llx/%#llx/%#llx/%#llx\n",
+				f->last_confirm_us, f->resp[0], f->resp[1],
+				f->resp[2], f->resp[3]);
 	} else if (pmp_floor_drop_timeout(now, f->confirm_since, 0, false,
 					  PMP_FLOOR_CONFIRM_MS)) {
 		f->confirm_drop = false;
 		f->drop_unconfirmed++;
 		/* Floor 0 is already published; nothing further is written. */
 		f->faulted = true;
+		pmp_floor_fw_enable(f, false);
 		f->why = "release unconfirmed: DVFS-STATE did not change after floor 0";
 		dev_warn(f->dev, "memory floor fault: %s (%#llx/%#llx/%#llx/%#llx); governor stopped\n",
 			 f->why, f->resp[0], f->resp[1], f->resp[2], f->resp[3]);
@@ -2149,6 +2323,9 @@ static void pmp_floor_check(struct pmp_floor *f, u64 now)
 
 static void pmp_floor_prime(struct pmp_floor *f)
 {
+	pmp_floor_fw_enable(f, f->admitted && f->enabled && !f->faulted &&
+			    !f->suspended && !f->stopped);
+	f->gpu_pct = 0;
 	f->primed = false;
 	f->gov.streak = 0;
 }
@@ -2200,15 +2377,16 @@ static void pmp_floor_sample_cpus(struct pmp_floor *f, u64 period,
 static void pmp_floor_sample(struct pmp_floor *f)
 {
 	u64 now = ktime_get_ns(), gpu, period = (u64)PMP_FLOOR_SAMPLE_MS * NSEC_PER_MSEC;
-	unsigned int cpct = 0, csum = 0;
+	unsigned int cpct = 0, csum = 0, fw_pct;
 	enum pmp_floor_action act;
 
 	f->samples++;
 	pmp_floor_sample_cpus(f, period, &cpct, &csum);
-	gpu = pmp_floor_gpu_busy_ns(now, NULL);
+	gpu = pmp_floor_gpu_busy_ns(f, now, NULL, &fw_pct, NULL);
 	f->cpu_pct = cpct;
 	f->cpu_sum = csum;
 	f->gpu_pct = f->primed ? pmp_floor_busy_pct(gpu - f->gpu_prev, now - f->last_ns) : 0;
+	f->gpu_pct = max(f->gpu_pct, fw_pct);
 	f->gpu_prev = gpu;
 	f->last_ns = now;
 	f->reason = (f->primed && pmp_floor_cpu_demand(&f->cfg, cpct, csum)) |
@@ -2228,20 +2406,16 @@ static void pmp_floor_sample(struct pmp_floor *f)
 	}
 }
 
-static void pmp_floor_run(struct pmp_floor *f, bool idle)
+static void pmp_floor_run(struct pmp_floor *f)
 {
-	u64 half = (u64)PMP_FLOOR_SAMPLE_MS * NSEC_PER_MSEC / 2;
-
 	mutex_lock(&f->lock);
 	if (!f->stopped && !f->suspended && !f->faulted && f->enabled &&
 	    apple_sleep_pmp_sram_ok()) {
-		/*
-		 * Several running CPUs' samplers expire together; the first
-		 * samples and the others only re-arm, keeping one period.
-		 */
-		if (!idle || f->gov.raised || !f->primed ||
-		    ktime_get_ns() - f->last_ns >= half)
+		/* Timed and deferrable workers can expire together. Count the period once. */
+		if (!f->primed || time_after_eq(jiffies, f->next_sample)) {
+			f->next_sample = jiffies + msecs_to_jiffies(PMP_FLOOR_SAMPLE_MS);
 			pmp_floor_sample(f);
+		}
 		pmp_floor_queue(f);
 	}
 	mutex_unlock(&f->lock);
@@ -2249,14 +2423,14 @@ static void pmp_floor_run(struct pmp_floor *f, bool idle)
 
 static void pmp_floor_work(struct work_struct *work)
 {
-	pmp_floor_run(container_of(to_delayed_work(work), struct pmp_floor, work), false);
+	pmp_floor_run(container_of(to_delayed_work(work), struct pmp_floor, work));
 }
 
 static void pmp_floor_idle_work(struct work_struct *work)
 {
 	struct pmp_floor_idle *i = container_of(to_delayed_work(work), struct pmp_floor_idle, work);
 
-	pmp_floor_run(i->f, true);
+	pmp_floor_run(i->f);
 }
 
 /*
@@ -2275,8 +2449,8 @@ static int pmp_floor_admit(struct pmp_floor *f)
 	lockdep_assert_held(&f->lock);
 	dev = of_get_property(f->pmp, "apple,tunable-soc-device", &dlen);
 	rng = of_get_property(f->pmp, "apple,tunable-ptd-range", &rlen);
-	f->why = pmp_floor_tables_check(dev, dlen > 0 ? dlen : 0, rng, rlen > 0 ? rlen : 0,
-					&f->layout);
+	f->why = pmp_floor_tables_check_ordered(dev, dlen > 0 ? dlen : 0, rng, rlen > 0 ? rlen : 0,
+						&f->layout, rep->offsets->floor_ordered_slots);
 	if (f->why)
 		return -EINVAL;
 	res = platform_get_resource(to_platform_device(f->dev), IORESOURCE_MEM, 0);
@@ -2295,11 +2469,9 @@ static int pmp_floor_admit(struct pmp_floor *f)
 	if (f->all) {
 		unsigned int i;
 
-		/* The global DVFS state is up before any device floor. */
-		if (!f->resp[0]) {
-			f->why = "DVFS-STATE not ready";
-			return -EIO;
-		}
+		/* The global DVFS state is up before any device floor; retried until it is. */
+		if (!f->resp[0])
+			return -EAGAIN;
 		f->others = 0;
 		for (i = 0; i < f->layout.clients; i++)
 			if (i != PMP_FLOOR_PACC0)
@@ -2330,9 +2502,11 @@ static void pmp_floor_start_work(struct work_struct *work)
 		goto out;
 	status = apple_sleep_pmp_sram_ok() ?
 		 readq(f->rep->base + f->rep->offsets->status) : 0;
-	if (status != PMP_REPORT_READY) {
+	ret = status == PMP_REPORT_READY ? pmp_floor_admit(f) : -EAGAIN;
+	if (ret == -EAGAIN) {
 		if (++f->start_polls >= PMP_FLOOR_START_POLLS) {
-			f->why = "PMP never reported READY";
+			f->why = status == PMP_REPORT_READY ? "DVFS-STATE not ready" :
+				 "PMP never reported READY";
 			dev_warn(f->dev, "memory floor refused: %s (status %#llx)\n",
 				 f->why, status);
 		} else {
@@ -2340,7 +2514,6 @@ static void pmp_floor_start_work(struct work_struct *work)
 		}
 		goto out;
 	}
-	ret = pmp_floor_admit(f);
 	if (ret) {
 		dev_warn(f->dev, "memory floor refused: %s (%d); nothing written\n", f->why, ret);
 		goto out;
@@ -2482,6 +2655,7 @@ static ssize_t enable_store(struct device *dev, struct device_attribute *a,
 			pmp_floor_prime(f);
 			pmp_floor_queue(f);
 		} else {
+			pmp_floor_fw_enable(f, false);
 			pmp_floor_release(f, ktime_get_ns(), "disabled");
 		}
 	}
@@ -2493,12 +2667,14 @@ static DEVICE_ATTR_RW(enable);
 static ssize_t status_show(struct device *dev, struct device_attribute *a, char *buf)
 {
 	struct pmp_floor *f = pmp_floor_of(dev);
-	u64 now, edges, gpu, held;
+	u64 now = ktime_get_ns(), edges, fw_busy, gpu;
+	u64 held;
 	int n;
 
+	gpu = pmp_floor_gpu_busy_ns(f, now, &edges, NULL, &fw_busy);
+	gpu += fw_busy;
 	mutex_lock(&f->lock);
 	now = ktime_get_ns();
-	gpu = pmp_floor_gpu_busy_ns(now, &edges);
 	if (f->admitted && !f->stopped)
 		pmp_floor_read_state(f);
 	held = f->held_ns + (f->gov.raised ? now - f->raised_at : 0);
@@ -2684,6 +2860,54 @@ static void apple_pmp_report_shutdown(struct platform_device *pdev)
 		pmp_floor_stop(rep->floor, "shutdown");
 }
 
+/*
+ * Deep sleep entry on T6030 and T8122. On macOS 27.2 (J516s, an external display on
+ * DCPEXT0), the CPU clients' DVFS requests are still up when the external DCP
+ * powers down for the sleep; macOS ramps them down over the next 0.3 s, then
+ * leaves the PMP alone for 0.9 s before its no-demand votes and the commit.
+ * An idle Linux has had its floor at level 0 for seconds by then, and the wake
+ * from such a sleep often hangs. Publish the floor here, before any device suspends; tasks
+ * and the governor's freezable work are frozen, so it stays up until
+ * .suspend, which runs after the display coprocessors' and publishes level 0
+ * as before. The commit comes seconds later.
+ */
+static int apple_pmp_report_prepare(struct device *dev)
+{
+	struct apple_pmp_report *rep = dev_get_drvdata(dev);
+	struct pmp_floor *f = rep ? rep->floor : NULL;
+
+	if (!f || !rep->offsets->floor_through_sleep_entry || !pm_suspend_via_firmware())
+		return 0;
+	mutex_lock(&f->lock);
+	if (f->admitted && f->enabled && !f->stopped && !f->faulted && !f->gov.raised) {
+		u64 now = ktime_get_ns();
+
+		f->gov.raised = true;
+		f->sleep_raised = true;
+		pmp_floor_raise(f, now);
+		dev_info(f->dev, "memory floor published for the sleep entry, word %#llx\n",
+			 f->word);
+	}
+	mutex_unlock(&f->lock);
+	return 0;
+}
+
+/* A sleep that ended before .suspend: the governor drops the floor when it finds no demand. */
+static void apple_pmp_report_complete(struct device *dev)
+{
+	struct apple_pmp_report *rep = dev_get_drvdata(dev);
+	struct pmp_floor *f = rep ? rep->floor : NULL;
+
+	if (!f)
+		return;
+	mutex_lock(&f->lock);
+	if (f->sleep_raised) {
+		f->sleep_raised = false;
+		pmp_floor_queue(f);
+	}
+	mutex_unlock(&f->lock);
+}
+
 /* System sleep: publish level 0 first, and sample again after resume. */
 static int apple_pmp_report_suspend(struct device *dev)
 {
@@ -2694,6 +2918,8 @@ static int apple_pmp_report_suspend(struct device *dev)
 		return 0;
 	mutex_lock(&f->lock);
 	WRITE_ONCE(f->suspended, true);
+	f->sleep_raised = false;
+	pmp_floor_fw_enable(f, false);
 	if (f->admitted && !f->stopped)
 		pmp_floor_release(f, ktime_get_ns(), "suspend");
 	mutex_unlock(&f->lock);
@@ -2718,8 +2944,11 @@ static int apple_pmp_report_resume(struct device *dev)
 	return 0;
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(apple_pmp_report_pm_ops, apple_pmp_report_suspend,
-				apple_pmp_report_resume);
+static const struct dev_pm_ops apple_pmp_report_pm_ops = {
+	.prepare = apple_pmp_report_prepare,
+	.complete = apple_pmp_report_complete,
+	SYSTEM_SLEEP_PM_OPS(apple_pmp_report_suspend, apple_pmp_report_resume)
+};
 
 /*
  * Whether to wait for the PMP to run. A report that names an enabled PMP in
@@ -2886,6 +3115,7 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t6030 = {
 	 * PMP running too, whether or not a display or GPU driver asks for it.
 	 */
 	.start_at_probe = true,
+	.floor_through_sleep_entry = true,
 	/*
 	 * macOS keeps bit 16 (storage/ANS, 0x10000) set in the request word
 	 * across the sleep commit; withdrawing it in suspend_late drops the
@@ -2916,6 +3146,8 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t8122 = {
 	.name = "T8122",
 	.fallback = "chosen.aurora,t8122-dcp=0 in the boot loader's configuration",
 	.pwrstate = "apple,t8122-pmgr-pwrstate",
+	/* The sleep entry is XNU's, traced on T6030; see apple_pmp_report_prepare(). */
+	.floor_through_sleep_entry = true,
 };
 
 /* The same PTD apertures; its startup belongs to the native PMP supplier. */
@@ -2930,19 +3162,28 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_j613_25g83 = {
 /*
  * T6031, from the J516C ADT ptd-range: SOC-DEV-PS-REQ at PTD index 0x200
  * (read 0x2000, update 0x10000 + 0x1000), SOC-DEV-PS-ACK at 0x208 (0x2080),
- * PMP-STATUS at 0x1 (0x10): the T6020 apertures. Its soc-device records are
- * in ID order, as on T6030.
+ * SOC-DEV-DVFS at 0x210..0x23f (48 entries), FAST-DIE-CE at 0x270 (0x2700;
+ * E, P0, P1) and PMP-STATUS at 0x1 (0x10): the T6020 apertures. Its soc-device
+ * records are in ID order, as on T6030. Like T600x it has three CPU clients
+ * (EACC0 or EACC, PACC0, PACC1), and a CPU memory floor is stored to each.
  */
 static const struct apple_pmp_report_offsets apple_pmp_offsets_t6031 = {
 	.tgt_read = 0x2000,
 	.tgt_write = 0x11000,
+	.update = 0x10000,
+	.dvfs_first = 0x210,
+	.dvfs_count = 48,
 	.actual = 0x2080,
 	.status = 0x10,
+	.fast_die = 0x2700,
+	.fast_die_lanes = 3,
 	.starts_pmp = true,
 	.name = "T6031",
 	.fallback = "chosen.aurora,t6031-dcp=0 in the boot loader's configuration",
 	.pwrstate = "apple,t6031-pmgr-pwrstate",
 	.devices_ordered = true,
+	.floor_ordered_slots = true,
+	.floor_all_clients = true,
 };
 
 /* The fast die-temperature report is the low two bytes of entry 0x1c1. */
@@ -2978,15 +3219,20 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t6041 = {
 
 /*
  * T8132 (M4): the PMP node's ptd-range table names PTD entries 1 (PMP-STATUS),
- * 392 (SOC-DEV-PS-REQ), 400 (SOC-DEV-PS-ACK) and 465 (FAST-DIE-CE, two
- * lanes). Its fast-die-ctrl-ce-map puts the EACC loop on lane 0 and the PACC
- * and ANE loops on lane 1, and the clpc node's ptd-ranges include it. A boot
- * trace of macOS under the hypervisor reads FAST-DIE-CE as one 128-bit access
- * and no PTD word 32 bits wide, so the effort is read as a 64-bit word.
+ * 392 (SOC-DEV-PS-REQ), 400 (SOC-DEV-PS-ACK), 408..431 (SOC-DEV-DVFS) and
+ * 465 (FAST-DIE-CE, two lanes). Reads are 16 bytes per entry from the base
+ * and writes 8 bytes per entry from base + 0x10000. Its fast-die-ctrl-ce-map
+ * puts the EACC loop on lane 0 and the PACC and ANE loops on lane 1, and the
+ * clpc node's ptd-ranges include it. A boot trace of macOS under the hypervisor
+ * reads FAST-DIE-CE as one 128-bit access and no PTD word 32 bits wide, so the
+ * effort is read as a 64-bit word.
  */
 static const struct apple_pmp_report_offsets apple_pmp_offsets_t8132 = {
 	.tgt_read = 0x1880,
 	.tgt_write = 0x10c40,
+	.update = 0x10000,
+	.dvfs_first = 408,
+	.dvfs_count = 24,
 	.actual = 0x1900,
 	.status = 0x10,
 	.fast_die = 0x1d10,
@@ -3029,6 +3275,8 @@ static const struct of_device_id apple_pmp_report_of_match[] = {
 	{ .compatible = "apple,t8132-pmp-v2-report", .data = &apple_pmp_offsets_t8132 },
 	{ .compatible = "apple,t8140-pmp-v2-report", .data = &apple_pmp_offsets_t8140 },
 	{ .compatible = "apple,t8142-pmp-v2-report", .data = &apple_pmp_offsets_t8142 },
+	/* T8152: the ADT's ptd-range lists T8142's entries at the same places. */
+	{ .compatible = "apple,t8152-pmp-v2-report", .data = &apple_pmp_offsets_t8142 },
 	{}
 };
 
@@ -3088,7 +3336,8 @@ static int apple_pmp_report_set_state(struct apple_pmp_report *rep, u32 id,
 		rep->shadow |= bit_val;
 	else
 		rep->shadow &= ~bit_val;
-	ready = !rep->defer && apple_sleep_pmp_sram_ok();
+	ready = !rep->defer && apple_sleep_pmp_sram_ok() &&
+		(!rep->start || (rep->start->seed & bit_val) || rep->start->ready);
 	if (ready) {
 		val = readq(rep->base + rep->offsets->tgt_read);
 		val &= ~bit_val;
@@ -3391,13 +3640,19 @@ EXPORT_SYMBOL_GPL(apple_pmp_report_set_t6030_gfx);
  * back after storing it: the read retires the pending PTD update before the
  * PMP handles it, and the request is lost.
  */
-static void apple_pmp_report_dvfs_write(struct apple_pmp_report *rep, u32 entry, u64 val)
+static void apple_pmp_report_dvfs_write(struct apple_pmp_report *rep, u32 id,
+					u32 entry, u64 val, bool enable)
 {
+	bool held;
 	unsigned long flags;
 
 	spin_lock_irqsave(&rep->lock, flags);
-	rep->dvfs_shadow[entry - rep->offsets->dvfs_first] = val;
-	if (!rep->defer && apple_sleep_pmp_sram_ok())
+	held = rep->start && !(rep->start->seed & BIT_ULL(id)) && !rep->start->ready;
+	if (held && !enable)
+		rep->dvfs_shadow[entry - rep->offsets->dvfs_first] = 0;
+	else
+		rep->dvfs_shadow[entry - rep->offsets->dvfs_first] = val;
+	if (!rep->defer && !held && apple_sleep_pmp_sram_ok())
 		writeq(val, rep->base + rep->offsets->update + 8 * entry);
 	spin_unlock_irqrestore(&rep->lock, flags);
 }
@@ -3464,10 +3719,12 @@ static int apple_pmp_report_entry_set_state(struct generic_pm_domain *genpd, boo
 			continue;
 		/* The device request is admitted first and the level dropped first. */
 		if (ent->dvfs && !enable)
-			apple_pmp_report_dvfs_write(rep, ent->dvfs_entry, ent->dvfs_off);
+			apple_pmp_report_dvfs_write(rep, ent->id, ent->dvfs_entry,
+						    ent->dvfs_off, false);
 		ret = apple_pmp_report_set_state(rep, ent->id, enable, ent->no_ack);
 		if (ent->dvfs && enable && !ret)
-			apple_pmp_report_dvfs_write(rep, ent->dvfs_entry, ent->dvfs_on);
+			apple_pmp_report_dvfs_write(rep, ent->id, ent->dvfs_entry,
+						    ent->dvfs_on, true);
 		break;
 	}
 	rcu_read_unlock();

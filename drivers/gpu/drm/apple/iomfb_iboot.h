@@ -111,6 +111,11 @@ struct dcp_iboot {
 	struct drm_crtc crtc;
 	struct drm_encoder encoder;
 	struct drm_connector connector;
+
+	/* Content Protection state for the iBoot connector (dcp-hdcp.c). */
+	bool hdcp_attached;
+	bool hdcp_want;
+	u8 hdcp_type;
 };
 
 static inline struct dcp_iboot *to_dcp_iboot(struct drm_device *drm)

@@ -701,6 +701,11 @@ static const struct apple_sio_aes_data apple_sio_aes_v5 = {
 	.dma_bits = 42,
 };
 
+static const struct apple_sio_aes_data apple_sio_aes_v6 = {
+	.revision = 6,
+	.dma_bits = 42,
+};
+
 static const struct of_device_id apple_sio_aes_of_match[] = {
 	{ .compatible = "apple,t8103-aes", .data = &apple_sio_aes_v3 },
 	{ .compatible = "apple,t6000-aes", .data = &apple_sio_aes_v3 },
@@ -717,6 +722,7 @@ static const struct of_device_id apple_sio_aes_of_match[] = {
 	{ .compatible = "apple,t8132-aes", .data = &apple_sio_aes_v5 },
 	{ .compatible = "apple,t8140-aes", .data = &apple_sio_aes_v5 },
 	{ .compatible = "apple,t8142-aes", .data = &apple_sio_aes_v5 },
+	{ .compatible = "apple,t8152-aes", .data = &apple_sio_aes_v6 },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, apple_sio_aes_of_match);
