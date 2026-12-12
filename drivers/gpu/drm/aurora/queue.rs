@@ -1711,7 +1711,7 @@ pub(crate) const SKSM_RENDER_MAPS: [GraphMap<RendObj>; 12] = [
 ];
 
 /// The render graphs' compact-window slices: 32 of them from here, 64 MiB each on M5, whose
-/// window of 64 renders needs 0x2cf8000 bytes (its TVB ends there), and 32 MiB on G17P.
+/// window of 64 renders needs 0x3578000 bytes (its TVB ends there), and 32 MiB on G17P.
 /// Grown target objects take VA
 /// from the arena that starts where the last slice ends (`target.rs`).
 pub(crate) const SKSM_RENDER_COMPACT_BASE: u64 = 0x10_0200_0000;
@@ -1732,8 +1732,8 @@ const _: () = assert!(crate::fw::SKSM_RENDER_GRAPH_SLOTS == 32);
 /* The M5 TVB, from 28 MiB into its slice (`SksmRenderLayout::range`), ends inside the slice, and
  * its block addresses fit the 48-entry lists `create` and `scrub_retained` build. */
 const _: () = assert!(
-    0x01c0_0000 + (cmd::M5_TVB_BLOCKS as u64 - 1) * 0x88000 + 0x80000 == 0x02cf_8000
-        && 0x02cf_8000 <= sksm_render_compact_slice(true)
+    0x01c0_0000 + (cmd::M5_TVB_BLOCKS as u64 - 1) * 0x88000 + 0x80000 == 0x0357_8000
+        && 0x0357_8000 <= sksm_render_compact_slice(true)
         && cmd::M5_TVB_BLOCKS <= 48
 );
 
