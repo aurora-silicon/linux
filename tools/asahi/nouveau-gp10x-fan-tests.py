@@ -71,6 +71,10 @@ def build_source(mutation: str | None) -> str:
         new = "else if (0 && !(cpuctl & GP100_PMU_FALCON_CPUCTL_HALTED)) {"
         assert old in gp100_code, "mutation target missing"
         gp100_code = gp100_code.replace(old, new, 1)
+    elif mutation == "ignore-missing-policy":
+        old = "else if (!therm->fan->bios.policy.valid)"
+        assert old in gp100_code
+        gp100_code = gp100_code.replace(old, "else if (false)", 1)
     elif mutation == "reverse-probe":
         old = "inverted ? cur_duty - 1 : cur_duty + 1"
         assert old in gp100_code
@@ -452,6 +456,7 @@ static void init_mock_therm(struct gp100_therm *gt, struct nvkm_device *dev,
 	fan->bios.min_duty = 0;
 	fan->bios.max_duty = 100;
 	fan->bios.pwm_freq = 27000;
+	fan->bios.policy.valid = true;
 
 	gt->base.subdev.device = dev;
 	gt->base.fan = fan;
@@ -467,12 +472,28 @@ static void test_ownership_probe_and_safe_fallback(void)
 
 	/* Case A: PMU/PREOS active (HALTED=0) -> zero PWM writes, firmware fallback */
 	init_mock_therm(&gt, &dev, &gpio, &fan, 0x00000020, false);
+	fan.bios.policy.valid = false;
 	assert(gp100_therm_fan_hw_controlled(&gt.base) == true);
 	assert(gp100_therm_fan_degraded(&gt.base) == false);
 	assert(dev.mmio.pwm_writes == 0);
-	assert(fan.bios.policy.valid); /* default policy seeded cleanly */
+	assert(!fan.bios.policy.valid); /* PREOS retains its own curve. */
 	assert(gp100_fan_pwm_set(&gt.base, 16, 1000, 500) == -EACCES);
 	assert(dev.mmio.pwm_writes == 0);
+
+	/* A missing policy cannot be replaced with a made-up host curve. */
+	for (int ls = 0; ls < 2; ls++) {
+		g_pmu_ls_ready = ls;
+		init_mock_therm(&gt, &dev, &gpio, &fan, ls ? 0x20 : 0x10, false);
+		fan.bios.policy.valid = false;
+		assert(gp100_therm_fan_degraded(&gt.base));
+		assert(!fan.bios.policy.valid);
+		assert(gp100_fan_pwm_set(&gt.base, 16, 1000, 500) == -EACCES);
+		assert(!dev.mmio.pwm_writes);
+	}
+	g_pmu_ls_ready = false;
+	init_mock_therm(&gt, &dev, &gpio, &fan, 0xffffffff, false);
+	assert(gp100_therm_fan_degraded(&gt.base));
+	assert(!dev.mmio.pwm_writes);
 
 	/* Case B: PMU halted (HALTED=1) + PLM-locked 0x10eb14 -> degraded safety flag */
 	init_mock_therm(&gt, &dev, &gpio, &fan, 0x00000010, true);
@@ -489,6 +510,8 @@ static void test_ownership_probe_and_safe_fallback(void)
 	assert(gp100_therm_fan_hw_controlled(&gt.base) == false);
 	assert(gp100_therm_fan_degraded(&gt.base) == false);
 	assert(dev.mmio.reg_pwm_duty == 0x2b0); /* original restored after probe */
+	assert(gp100_fan_pwm_set(&gt.base, 16, 1000, 1001) == -EINVAL);
+	assert(dev.mmio.pwm_writes == 2);
 	assert(gp100_fan_pwm_set(&gt.base, 16, 1000, 400) == 0);
 	assert(dev.mmio.reg_pwm_duty == 400);
 	assert(dev.mmio.reg_pwm_div == 0x190003e8); /* high bits preserved */

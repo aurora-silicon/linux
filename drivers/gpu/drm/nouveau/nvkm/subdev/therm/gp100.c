@@ -61,33 +61,11 @@ gp100_temp_get(struct nvkm_therm *therm)
 }
 
 static void
-gp100_fan_apply_default_policy(struct nvbios_therm_fan *bios)
-{
-	if (bios->policy.valid)
-		return;
-
-	bios->policy.valid = true;
-	bios->policy.sampling_ms = 200;
-	bios->policy.temp_min = 45;
-	bios->policy.temp_mid = 83;
-	bios->policy.temp_max = 95;
-	bios->policy.pwm_min = clamp_t(u8, 30, bios->min_duty, bios->max_duty);
-	bios->policy.pwm_mid = clamp_t(u8, 65, bios->policy.pwm_min,
-				       bios->max_duty);
-	bios->policy.pwm_max = clamp_t(u8, 100, bios->policy.pwm_mid,
-				       bios->max_duty);
-	bios->policy.hysteresis = 2;
-	bios->linear_min_temp = bios->policy.temp_min;
-	bios->linear_max_temp = bios->policy.temp_max;
-}
-
-static void
 gp100_fan_probe_ownership(struct gp100_therm *gt)
 {
 	struct nvkm_therm *therm = &gt->base;
 	struct nvkm_subdev *subdev = &therm->subdev;
 	struct nvkm_device *device = subdev->device;
-	const char *curve_src = "VBIOS";
 	const char *reason;
 	u32 cpuctl;
 
@@ -97,14 +75,10 @@ gp100_fan_probe_ownership(struct gp100_therm *gt)
 	if (!therm->fan || strcmp(therm->fan->type, "PWM") != 0)
 		return;
 
-	if (!therm->fan->bios.policy.valid) {
-		gp100_fan_apply_default_policy(&therm->fan->bios);
-		curve_src = "default";
-	}
-
 	cpuctl = nvkm_rd32(device, GP100_PMU_FALCON_CPUCTL);
 	if (cpuctl == 0xffffffff) {
-		reason = "GPU MMIO unavailable, using firmware curve";
+		WRITE_ONCE(gt->fan_degraded, true);
+		reason = "cannot determine fan ownership";
 	} else if (!(cpuctl & GP100_PMU_FALCON_CPUCTL_HALTED) &&
 		   !nvkm_pmu_ls_ready(device->pmu)) {
 		/*
@@ -115,6 +89,10 @@ gp100_fan_probe_ownership(struct gp100_therm *gt)
 		 * runs the safe PWM write-verify probe for the VBIOS curve.
 		 */
 		reason = "PMU/PREOS active, using firmware curve";
+	} else if (!therm->fan->bios.policy.valid) {
+		/* Without PREOS only a validated board curve can drive PWM. */
+		WRITE_ONCE(gt->fan_degraded, true);
+		reason = "no VBIOS fan policy for host control";
 	} else {
 		u32 div_reg = nvkm_rd32(device, GP100_FAN_PWM_DIV);
 		u32 duty_reg = nvkm_rd32(device, GP100_FAN_PWM_DUTY);
@@ -152,42 +130,16 @@ gp100_fan_probe_ownership(struct gp100_therm *gt)
 					reason = "SW temperature-driven fan control active";
 				} else {
 					WRITE_ONCE(gt->fan_degraded, true);
-					reason = "PMU halted and PWM locked; fan frozen";
+					reason = "PWM probe rejected";
 				}
 			}
 		}
 	}
 
 	if (READ_ONCE(gt->fan_degraded))
-		nvkm_warn(subdev,
-			  "fan: %s dual-slope curve %uC/%u%% -> %uC/%u%% -> %uC/%u%% (hyst=%uC, %u Hz, duty %u..%u%%); %s\n",
-			  curve_src,
-			  therm->fan->bios.policy.temp_min,
-			  therm->fan->bios.policy.pwm_min,
-			  therm->fan->bios.policy.temp_mid,
-			  therm->fan->bios.policy.pwm_mid,
-			  therm->fan->bios.policy.temp_max,
-			  therm->fan->bios.policy.pwm_max,
-			  therm->fan->bios.policy.hysteresis,
-			  therm->fan->bios.pwm_freq,
-			  therm->fan->bios.min_duty,
-			  therm->fan->bios.max_duty,
-			  reason);
+		nvkm_warn(subdev, "fan: %s\n", reason);
 	else
-		nvkm_info(subdev,
-			  "fan: %s dual-slope curve %uC/%u%% -> %uC/%u%% -> %uC/%u%% (hyst=%uC, %u Hz, duty %u..%u%%); %s\n",
-			  curve_src,
-			  therm->fan->bios.policy.temp_min,
-			  therm->fan->bios.policy.pwm_min,
-			  therm->fan->bios.policy.temp_mid,
-			  therm->fan->bios.policy.pwm_mid,
-			  therm->fan->bios.policy.temp_max,
-			  therm->fan->bios.policy.pwm_max,
-			  therm->fan->bios.policy.hysteresis,
-			  therm->fan->bios.pwm_freq,
-			  therm->fan->bios.min_duty,
-			  therm->fan->bios.max_duty,
-			  reason);
+		nvkm_info(subdev, "fan: %s\n", reason);
 }
 
 static bool
@@ -246,7 +198,7 @@ gp100_fan_pwm_set(struct nvkm_therm *therm, int line, u32 divs, u32 duty)
 	if (gp100_therm_fan_hw_controlled(therm))
 		return -EACCES;
 
-	if (!divs || divs > GP100_FAN_PWM_MASK || duty > GP100_FAN_PWM_MASK)
+	if (!divs || divs > GP100_FAN_PWM_MASK || duty > divs)
 		return -EINVAL;
 
 	nvkm_mask(device, GP100_FAN_PWM_DIV, GP100_FAN_PWM_MASK, divs);

@@ -95,9 +95,13 @@ def generated():
     for path, name in module('gpu-ver-layout-check').BINDINGS:
         syms.add((f'drivers/gpu/drm/asahi/{path}', name))
     ave = json.loads((ROOT / 'drivers/media/platform/apple/ave/ave-fw-facts.json').read_text())
+    preloads = module('ave-fw-gen').FIXED_PRELOADS
     for e in ave['builds']:
-        syms.add(('drivers/media/platform/apple/ave/ave.h',
-                  f"AVE_FW_TEXT_CRC_{e['soc'].upper()}_{e['build'].upper()}"))
+        key = f"AVE_FW_TEXT_CRC_{e['soc'].upper()}_{e['build'].upper()}"
+        if key in preloads:
+            syms.add(('drivers/media/platform/apple/ave/ave-drv.c', preloads[key]))
+        else:
+            syms.add(('drivers/media/platform/apple/ave/ave.h', key))
     dcp = module('dcp-fw-gen')
     for source, table, _ in dcp.BINDINGS:
         syms.add((f'drivers/gpu/drm/apple/{source}', table))
@@ -224,6 +228,9 @@ RULES = [
     ('AVE firmware build keys', 'linux', r'drivers/media/platform/apple/ave/ave\.h$',
      r'#define (AVE_FW_TEXT_CRC_\w+)\b',
      'COMPUTED', f'{OWNER}: add the build to ave-fw-facts.json', 'ipsw'),
+    ('AVE fixed preload sizes and CRCs', 'linux', r'drivers/media/platform/apple/ave/ave-drv\.c$',
+     r'struct ave_variant (' + '|'.join(module('ave-fw-gen').FIXED_PRELOADS.values()) + r')\s*=',
+     'COMPUTED', f'{OWNER}: add the build to ave-fw-facts.json', 'ipsw'),
     ('AVE command layouts', 'linux', r'drivers/media/platform/apple/ave/ave-layout\.c$',
      r'(?:static )?const struct \w+ (\w+)\s*=',
      'PLANNED', f'{OWNER}: AVE field-offset stage on the encoder kext as shipped in the kernelcache', 'ipsw'),
@@ -243,9 +250,6 @@ RULES = [
      r'const (REGISTERS_V27_2\w*): &\[RegisterV27_2\]',
      'COMPUTED', f'{OWNER}: SGX-relative, physical and host-placed SGX slots bound by '
      'gpu-regslot-check.py; slot 0 on G13G/G14G and the active MCC set come from the ADT at boot (live)', 'ipsw'),
-    ('PMP SRAM keep windows', 'linux', r'drivers/soc/apple/pmp\.rs$',
-     r'(sram_backup)\s*:',
-     'COMPUTED', f'{OWNER}: pmp stage (__DATA window per image); generator not written', 'ipsw'),
     ('Sleep: PMGR power-state lists', 'linux', r'drivers/soc/apple/sleep(?:-t\d+[\w-]*)?\.[ch]$',
      r'^static const u32 (t\d+\w*_ps\w*_all)\[\]',
      'PLANNED', f'{OWNER}: bind in sleep-adt-check.py (add the SoC\'s boards to sleep-adt.json) or sleep-dt-check.py',
@@ -302,6 +306,22 @@ DRIVER_OWN = {
 }
 
 IMAGE_AREA = 'GPU loaded-image sizes and segment VAs (per driver block)'
+
+
+def pmp_rows(root):
+    """Report each explicit sleep range under its own driver profile."""
+    pmp = module('pmp-window-check')
+    src, trees = pmp.sources(root)
+    _, bound = pmp.check(src, trees, json.loads(pmp.FACTS.read_text()))
+    rows = []
+    for name, line, _ in pmp.profiles(src):
+        done = name in bound
+        rows.append({'area': 'PMP SRAM keep windows', 'repo': 'linux', 'path': pmp.DRIVER,
+                     'symbol': name, 'lines': [line], 'input': 'ipsw',
+                     'status': 'GENERATED' if done else 'COMPUTED',
+                     'note': 'bound by pmp-window-check.py' if done else
+                     f'{OWNER}: compare the fallback with the PMP data window for each release'})
+    return rows
 
 
 def image_rows():
@@ -486,6 +506,7 @@ def scan(roots):
     fold_gates(rows)
     if 'linux' in listing:
         rows += image_rows()
+        rows += pmp_rows(roots['linux'])
     return rows
 
 
