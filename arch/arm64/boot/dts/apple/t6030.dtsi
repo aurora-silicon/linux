@@ -547,6 +547,15 @@
 			#performance-domain-cells = <0>;
 		};
 
+		sio_dart: iommu@289004000 {
+			compatible = "apple,t6030-dart", "apple,t8110-dart";
+			reg = <0x2 0x89004000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 901 IRQ_TYPE_LEVEL_HIGH>;
+			#iommu-cells = <1>;
+			power-domains = <&ps_sio>;
+		};
+
 		i2c1: i2c@289014000 {
 			compatible = "apple,t6030-i2c", "apple,t8103-i2c";
 			reg = <0x2 0x89014000 0x0 0x4000>;
@@ -654,15 +663,6 @@
 			status = "disabled";
 		};
 
-		sio_dart: iommu@289004000 {
-			compatible = "apple,t6030-dart", "apple,t8110-dart";
-			reg = <0x2 0x89004000 0x0 0x4000>;
-			interrupt-parent = <&aic>;
-			interrupts = <AIC_IRQ 901 IRQ_TYPE_LEVEL_HIGH>;
-			#iommu-cells = <1>;
-			power-domains = <&ps_sio>;
-		};
-
 		sio_mbox: mbox@289c08000 {
 			compatible = "apple,t6030-asc-mailbox", "apple,asc-mailbox-v4";
 			reg = <0x2 0x89c08000 0x0 0x4000>;
@@ -693,12 +693,12 @@
 		admac: dma-controller@28b200000 {
 			compatible = "apple,t6030-admac", "apple,t8122-admac";
 			reg = <0x2 0x8b200000 0x0 0x34000>;
-			#dma-cells = <1>;
-			dma-channels = <24>;
 			interrupts-extended = <0>,
 					      <&aic AIC_IRQ 888 IRQ_TYPE_LEVEL_HIGH>,
 					      <0>,
 					      <0>;
+			#dma-cells = <1>;
+			dma-channels = <24>;
 			iommus = <&sio_dart 2>;
 			power-domains = <&ps_sio_adma>;
 			resets = <&ps_audio_p>;
