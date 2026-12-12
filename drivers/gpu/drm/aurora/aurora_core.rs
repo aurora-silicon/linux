@@ -2394,6 +2394,26 @@ mod tests {
         lost_slot.note_fault_hardirq(uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_LOST);
         assert_eq!(lost.error, ENODEV.to_errno());
 
+        /* An SKSM timeout records its own errno. A later device loss
+         * changes status but must leave the first error observable. */
+        let mut timed: uapi::drm_aurora_vm_status_page = Default::default();
+        let timed_slot = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new(9, core::ptr::from_mut(&mut timed)),
+            GFP_KERNEL,
+        ));
+        timed_slot.note_fault_errno_hardirq(
+            uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT,
+            ETIMEDOUT.to_errno(),
+        );
+        assert_eq!(timed.error, ETIMEDOUT.to_errno());
+        timed_slot.note_fault_hardirq(uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_LOST);
+        assert_eq!(
+            timed.status,
+            uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_LOST
+        );
+        assert_eq!(timed.error, ETIMEDOUT.to_errno());
+        timed_slot.detach_pages();
+
         /* After detach_pages(), subsequent hard-IRQ fault notifications must not touch pages */
         slot.detach_pages();
         slot.note_fault_hardirq(uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT);

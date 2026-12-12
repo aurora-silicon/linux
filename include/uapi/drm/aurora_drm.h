@@ -200,9 +200,9 @@ enum drm_aurora_vm_status_code {
  */
 struct drm_aurora_vm_status_page {
 	__u32 status;			/* enum drm_aurora_vm_status_code */
-	/* With DRM_AURORA_FEAT_VM_STATUS_ERROR: 0 while status is OK, then the
-	 * negative errno of the VM's first failure (-EIO for a fault, -ENODEV for
-	 * a lost device), which stays. Zero without the bit. */
+	/* With DRM_AURORA_FEAT_VM_STATUS_ERROR: zero until the first failure,
+	 * then its negative errno (e.g. -ETIMEDOUT for an SKSM timeout).
+	 * A later status change does not replace it. Zero without the bit. */
 	__s32 error;
 	/* 1 until the first deferred KICK fails on this VM. Cleared before
 	 * its output signals. Zero also means unknown on older kernels.
