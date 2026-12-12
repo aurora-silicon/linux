@@ -170,6 +170,9 @@
 #include "t6050-peripherals.dtsi"
 #include "t6050-media.dtsi"
 
+/* The headphone jack's CS42L84 on i2c2 (its pinctrl_ap reserves no ranges) */
+#include "t6050-jack.dtsi"
+
 /*
  * Rear ports 1 and 2's USB4 routers with their PCIe and DP tunnels, and rear port 1 (ATC0, hpm0,
  * the debug port) itself. The J873s ADT has acio0-2, acio-cpu0-2, dart-acio0-2 and apciec0-2
