@@ -511,8 +511,7 @@ fn historical_priors_enforce_entry_bounds() {
     assert_eq!(order.wait_through,[Some(5),Some(7)]);
     assert!(!order.ready([6,6],[6,6]));
     assert!(order.ready([6,7],[6,7]));
-    // Same-engine and same-VM cross-engine commands may follow published predecessors
-    // (ordered on the hardware engine rings and cross-engine ring barriers).
+    // Same-engine and compute-to-render predecessors may be published but still running.
     let compute=Order::new([0,2],[0,0],[NONE,NONE],[0,2],COMPUTE).unwrap();
     assert!(!compute.ready([0,1],[0,1]));
     assert!(compute.ready([0,1],[0,2]));
@@ -522,7 +521,10 @@ fn historical_priors_enforce_entry_bounds() {
     assert!(render.ready([0,2],[0,2]));
     let compute_after_render=Order::new([2,0],[0,0],[NONE,NONE],[2,0],COMPUTE).unwrap();
     assert!(!compute_after_render.ready([1,0],[1,0]));
-    assert!(compute_after_render.ready([1,0],[2,0]));
+    assert!(!compute_after_render.ready([1,0],[2,0]));
+    assert!(compute_after_render.ready([2,0],[2,0]));
+    let independent=Order::new([2,0],[0,0],[NONE,NONE],[0,0],COMPUTE).unwrap();
+    assert!(independent.ready([1,0],[2,0]));
     let render_next=Order::new([2,0],[0,0],[NONE,NONE],[2,0],RENDER).unwrap();
     assert!(!render_next.ready([1,0],[1,0]));
     assert!(render_next.ready([1,0],[2,0]));
