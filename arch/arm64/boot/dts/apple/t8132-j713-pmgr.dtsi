@@ -442,6 +442,11 @@
 	status = "okay";
 };
 
+/* Match the embedded policy without staging a native handoff update. */
+&ps_sep {
+	status = "okay";
+};
+
 &ps_isp_cpu {
 	status = "okay";
 };
