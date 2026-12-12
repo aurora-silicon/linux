@@ -117,6 +117,21 @@ def build_source(mutation: str | None) -> str:
         new = "0)"
         assert old in pmu_rpc_fn, "mutation target missing"
         pmu_rpc_fn = pmu_rpc_fn.replace(old, new, 1)
+    elif mutation == "ignore-ina-mode":
+        old = "u16 required = 0x7;"
+        new = "u16 required = 0;"
+        assert old in pmu_rpc_fn, "mutation target missing"
+        pmu_rpc_fn = pmu_rpc_fn.replace(old, new, 1)
+    elif mutation == "reverse-ina-channels":
+        old = "required |= BIT(14 - r);"
+        new = "required |= BIT(12 + r);"
+        assert old in pmu_rpc_fn, "mutation target missing"
+        pmu_rpc_fn = pmu_rpc_fn.replace(old, new, 1)
+    elif mutation == "ignore-ina-reset":
+        old = "(cfg & BIT(15)) || "
+        new = ""
+        assert old in pmu_rpc_fn, "mutation target missing"
+        pmu_rpc_fn = pmu_rpc_fn.replace(old, new, 1)
     elif mutation == "drop-pmu-power-cap":
         old = "if (mw > NVKM_ICCSENSE_PMU_MAX_MW)"
         new = "if (0 && mw > NVKM_ICCSENSE_PMU_MAX_MW)"
@@ -387,6 +402,8 @@ static int g_mock_rpc_mode; /* 0=ok, 1=async_then_ok, 2=rc_unhandled, 3=timeout,
 static u8  g_mock_rpc_reply_status;
 static u32 g_mock_rpc_reply_extra;
 static u16 g_mock_ina_regs[256];
+static bool g_fail_ina_config;
+static unsigned int g_ina_config_reads;
 static struct gp102_pmu *g_active_pmu;
 
 #define nvkm_warn(s, fmt, ...) ((void)(s))
@@ -598,6 +615,11 @@ static void nvkm_falcon_wr32(struct nvkm_falcon *f, u32 addr, u32 val)
 					sizeof(struct nv_pmu_rpc_cmd));
 			u16 v = g_mock_ina_regs[irpc->index[0]];
 			irpc->hdr.flcn_status = g_mock_rpc_reply_status;
+			if (!irpc->index[0]) {
+				g_ina_config_reads++;
+				if (g_fail_ina_config)
+					irpc->hdr.flcn_status = 1;
+			}
 			irpc->data[0] = (u8)(v >> 8);
 			irpc->data[1] = (u8)(v & 0xff);
 			mock_push_msg(cmd.hdr.unit_id, 0, cmd.hdr.seq_id);
@@ -969,9 +991,44 @@ static void test_pmu_i2c_ina3221_power(void)
 	g_mock_ina_regs[0x04] = (u16)(1500 << 3);
 	g_mock_ina_regs[0x05] = (u16)(250 << 3);  /* 250 * 40uV = 10000uV -> 2A */
 	g_mock_ina_regs[0x06] = (u16)(1500 << 3);
+
+	/* Stale data registers can still yield a plausible positive total. */
+	mw = 123;
+	g_fail_ina_config = true;
+	assert(gp102_pmu_power_mw(&pmu.base, &mw) == -EIO);
+	assert(!pmu.ina_validated && mw == 123);
+	g_fail_ina_config = false;
+
+	for (u16 mode = 0; mode < 7; mode++) {
+		g_mock_ina_regs[0] = 0x7000 | mode;
+		assert(gp102_pmu_power_mw(&pmu.base, &mw) == -ENODATA);
+		assert(!pmu.ina_validated && mw == 123);
+	}
+	g_mock_ina_regs[0] = 0xffff;
+	assert(gp102_pmu_power_mw(&pmu.base, &mw) == -ENODATA);
+	assert(!pmu.ina_validated && mw == 123);
+
+	/* Channel two is off. Accept only a board using channels one and three. */
+	g_mock_ina_regs[0] = 0x5127;
+	assert(gp102_pmu_power_mw(&pmu.base, &mw) == -ENODATA);
+	assert(!pmu.ina_validated && mw == 123);
+	icc.pmu_sensor.rail_mask = BIT(0) | BIT(2);
+	assert(!gp102_pmu_power_mw(&pmu.base, &mw));
+	assert(pmu.ina_validated && mw == 36000U);
+
+	pmu.ina_validated = false;
+	icc.pmu_sensor.rail_mask = BIT(0);
+	g_mock_ina_regs[0] = 0x1127;
+	assert(gp102_pmu_power_mw(&pmu.base, &mw) == -ENODATA);
+	assert(!pmu.ina_validated && mw == 36000U);
+	icc.pmu_sensor.rail_mask = 0x7;
+	g_mock_ina_regs[0] = 0x7127;
 	assert(gp102_pmu_power_mw(&pmu.base, &mw) == 0);
 	assert(pmu.ina_validated);
 	assert(mw == 36000U);
+	g_ina_config_reads = 0;
+	assert(!gp102_pmu_power_mw(&pmu.base, &mw));
+	assert(!g_ina_config_reads && mw == 36000U);
 	g_mock_rpc_mode = 0;
 }
 
@@ -1022,6 +1079,9 @@ def main() -> int:
         "drop-cbc-bounds",
         "drop-once-clear",
         "drop-rpc-heap-check",
+        "ignore-ina-mode",
+        "reverse-ina-channels",
+        "ignore-ina-reset",
         "drop-pmu-power-cap",
         "drop-pmu-power-plm-gate",
         "drop-580-msgq-seq",

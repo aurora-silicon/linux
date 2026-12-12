@@ -976,6 +976,7 @@ gp102_pmu_power_mw(struct nvkm_pmu *pmu, u32 *mw)
 
 		if (!gp102->ina_validated) {
 			u16 mfg = 0, die = 0, cfg = 0;
+			u16 required = 0x7; /* Continuous shunt and bus conversions */
 
 			ret = gp102_pmu_i2c_rd16(pmu, s->i2c_port, s->addr,
 						 0xfe, &mfg);
@@ -991,8 +992,23 @@ gp102_pmu_power_mw(struct nvkm_pmu *pmu, u32 *mw)
 					  s->i2c_port, s->addr, mfg, die);
 				return -ENODEV;
 			}
-			(void)gp102_pmu_i2c_rd16(pmu, s->i2c_port, s->addr,
+			ret = gp102_pmu_i2c_rd16(pmu, s->i2c_port, s->addr,
 						 0x00, &cfg);
+			if (ret)
+				return ret;
+
+			/*
+			 * We only read the monitor, never trigger conversions.
+			 * Each wired rail must update both measurements. CH1
+			 * through CH3 occupy bits 14 down to 12, below reset.
+			 */
+			for (r = 0; r < 3; r++) {
+				if (s->rail_mask & BIT(r))
+					required |= BIT(14 - r);
+			}
+			if ((cfg & BIT(15)) || (cfg & required) != required)
+				return -ENODATA;
+
 			nvkm_info(subdev,
 				  "PMU I2C INA3221 verified on port %u addr 0x%02x (mfg=0x%04x die=0x%04x cfg=0x%04x rails=0x%x)\n",
 				  s->i2c_port, s->addr, mfg, die, cfg,
