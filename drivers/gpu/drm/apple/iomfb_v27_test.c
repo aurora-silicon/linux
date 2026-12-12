@@ -54,6 +54,8 @@ struct v27_idle_test {
 	struct apple_dcp dcp;
 	struct apple_crtc crtc;
 	struct apple_connector connector;
+	struct drm_framebuffer replay_fb;
+	unsigned int replay_freed;
 	struct work_struct ack_work;
 	u64 pending_ack;
 	bool has_pending_ack;
@@ -431,6 +433,89 @@ static void v27_idle_unwind_preserves_outer_callback_and_pin_test(struct kunit *
 	KUNIT_EXPECT_GT(test, kref_read(&dcp->dev->kobj.kref), base_dev_refs);
 	iomfb_v27_idle_cache_release_obj(dcp);
 	KUNIT_EXPECT_NOT_NULL(test, dcp->v27_idle_obj);
+}
+
+static void v27_replay_fb_free(struct kref *ref)
+{
+	struct v27_idle_test *t = container_of(ref, struct v27_idle_test,
+					      replay_fb.base.refcount);
+
+	lockdep_assert_not_held(&t->dcp.v27_idle_lock);
+	t->replay_freed++;
+}
+
+static struct v27_idle_test *v27_replay_test_init(struct kunit *test)
+{
+	struct v27_idle_test *t = v27_idle_test_init(test, false);
+	struct apple_dcp *dcp = &t->dcp;
+	const char *missing;
+	unsigned int num_missing;
+
+	KUNIT_ASSERT_EQ(test, dcp_v27_admission("27.2.0", &dcp->v27_methods,
+						&missing, &num_missing), DCP_V27_ADMITTED);
+	dcp->panel.has_mini_led = true;
+	kref_init(&t->replay_fb.base.refcount);
+	t->replay_fb.base.free_cb = v27_replay_fb_free;
+	dcp->v27_blm_inflight_fb = &t->replay_fb;
+	dcp->v27_blm_swap_pending = true;
+	dcp->v27_idle_swap_pending = true;
+	dcp->v27_idle_swap_id = V27_IDLE_TEST_SWAP_ID;
+	return t;
+}
+
+static void v27_replay_late_completion_test(struct kunit *test)
+{
+	struct v27_idle_test *t = v27_replay_test_init(test);
+	struct apple_dcp *dcp = &t->dcp;
+
+	/* The displayed frame is also the one submitted for backlight settling. */
+	drm_framebuffer_get(&t->replay_fb);
+	dcp->v27_blm_fb = &t->replay_fb;
+	dcp->v27_blm_valid = true;
+	dcp->v27_blm_iova = 0x4000;
+	dcp->v27_idle_template_valid = true;
+	iomfb_v27_idle_cache_invalidate(dcp);
+	KUNIT_EXPECT_EQ(test, drm_framebuffer_read_refcount(&t->replay_fb), 1U);
+	KUNIT_EXPECT_NULL(test, dcp->v27_blm_fb);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_blm_valid);
+	KUNIT_EXPECT_EQ(test, dcp->v27_blm_iova, 0);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_template_valid);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_closed);
+
+	iomfb_v27_idle_cache_cancel(dcp);
+	iomfb_v27_idle_cache_release_obj(dcp);
+	KUNIT_EXPECT_TRUE(test, dcp->v27_idle_closed);
+	KUNIT_EXPECT_PTR_EQ(test, dcp->v27_blm_inflight_fb, &t->replay_fb);
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_idle_cache_swap_complete(dcp, 0));
+	KUNIT_EXPECT_EQ(test, t->replay_freed, 0U);
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_idle_cache_swap_complete(dcp, V27_IDLE_TEST_SWAP_ID));
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_idle_cache_swap_complete(dcp, V27_IDLE_TEST_SWAP_ID));
+	KUNIT_EXPECT_NULL(test, dcp->v27_blm_inflight_fb);
+	KUNIT_EXPECT_EQ(test, t->replay_freed, 1U);
+}
+
+static void v27_replay_reset_test(struct kunit *test)
+{
+	struct v27_idle_test *t = v27_replay_test_init(test);
+	struct apple_dcp *dcp = &t->dcp;
+
+	drm_framebuffer_get(&t->replay_fb);
+	dcp->v27_blm_pending_fb = &t->replay_fb;
+	dcp->v27_blm_pending_valid = true;
+	dcp->v27_blm_pending_iova = 0x4000;
+	iomfb_v27_idle_cache_cancel(dcp);
+	KUNIT_EXPECT_NULL(test, dcp->v27_blm_pending_fb);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_blm_pending_valid);
+	KUNIT_EXPECT_EQ(test, dcp->v27_blm_pending_iova, 0);
+	KUNIT_EXPECT_EQ(test, drm_framebuffer_read_refcount(&t->replay_fb), 1U);
+
+	iomfb_v27_idle_cache_reset(dcp);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_closed);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_blm_swap_pending);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_swap_pending);
+	KUNIT_EXPECT_EQ(test, dcp->v27_idle_swap_id, 0U);
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_idle_cache_swap_complete(dcp, V27_IDLE_TEST_SWAP_ID));
+	KUNIT_EXPECT_EQ(test, t->replay_freed, 1U);
 }
 
 static int v27_idle_test_fb_dirty(struct drm_framebuffer *fb,
@@ -2163,6 +2248,8 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_rt_bw_short_slot_test),
 	KUNIT_CASE(v27_idle_failed_submit_unwind_test),
 	KUNIT_CASE(v27_idle_unwind_preserves_outer_callback_and_pin_test),
+	KUNIT_CASE(v27_replay_late_completion_test),
+	KUNIT_CASE(v27_replay_reset_test),
 	KUNIT_CASE(v27_idle_profile_default_off_test),
 	KUNIT_CASE(v27_idle_skips_unshadowed_fbdev_test),
 	KUNIT_CASE(v27_idle_skips_scaled_geometry_test),
