@@ -68,6 +68,7 @@ static struct {
 };
 
 #define SEP_TA_REASM_MAX	16384
+#define SEP_TA_B6_ID		0xb6
 #define SEP_TA_B6_LEN		10818
 #define SEP_TA_DIRECT_MAX	42
 #define SEP_TA_CHUNK_OUT	39
@@ -251,7 +252,8 @@ static bool sep_ta_deliver_logical(const u8 *rep, size_t rlen)
 		complete(&sep_ta_rx.done);
 		return true;
 	}
-	if (sep_ta_rx.cap_armed && rep[0] == 0xb6 && rlen == SEP_TA_B6_LEN) {
+	if (sep_ta_rx.cap_armed && rep[0] == SEP_TA_B6_ID &&
+	    rlen == SEP_TA_B6_LEN) {
 		memcpy(sep_ta_rx.cap_buf, rep, SEP_TA_B6_LEN);
 		WRITE_ONCE(sep_ta_rx.cap_ready, true);
 		return true;

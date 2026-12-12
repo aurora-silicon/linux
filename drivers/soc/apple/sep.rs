@@ -1008,7 +1008,7 @@ struct SepData {
     // write-only `ta_session` parameter re-runs a session by hand.
     stac_ta_session: Atomic<bool>,
     #[pin]
-    pub(crate) ta_bio_device: Mutex<Option<[u8; 20]>>,
+    pub(crate) ta_bio_device: Mutex<Option<[u8; sbio::TA_DEVICE_RECORD_LEN]>>,
 
     // The HDCP endpoint (see `hdcp`): its buffers, the sessions per slot
     // (held for a whole step, so one exchange is in flight), the reply wait,
@@ -1518,7 +1518,7 @@ impl SepData {
                 stac_layout: Atomic::new(0),
                 stac_absent_logged: Atomic::new(false),
                 stac_ta_session: Atomic::new(true),
-                ta_bio_device <- new_mutex!(Option::<[u8; 20]>::None),
+                ta_bio_device <- new_mutex!(Option::<[u8; sbio::TA_DEVICE_RECORD_LEN]>::None),
                 ool_hdcp <- new_mutex!(Some(ool_hdcp)),
                 hdcp_state <- new_mutex!(hdcp::State::new()),
                 hdcp_rx <- new_mutex!(hdcp::Exchange::new()),
