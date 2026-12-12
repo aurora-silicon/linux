@@ -151,14 +151,14 @@
 #include "hwmon-mini.dtsi"
 
 &smc_hwmon {
-	/delete-node/ temperature-TH0x;
-	/delete-node/ temperature-TW0P;
+	/delete-node/ temperature-th0x;
+	/delete-node/ temperature-tw0p;
 
 	/*
 	 * The T6050 SMC spells the fan mode key F0md, as on J714s, J716s, K116s
 	 * and J775d. No apple,fan-manual-control: the SMC drives the fan.
 	 */
-	fan-F0Ac {
+	fan-f0ac {
 		apple,fan-mode = "F0md";
 	};
 };

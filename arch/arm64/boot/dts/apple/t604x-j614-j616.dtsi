@@ -2661,11 +2661,11 @@
 	 * key unlocks them, and returns them to system mode when the
 	 * request is dropped.
 	 */
-	fan-F0Ac {
+	fan-f0ac {
 		apple,fan-manual-control;
 	};
 
-	fan-F1Ac {
+	fan-f1ac {
 		apple,fan-manual-control;
 	};
 };
