@@ -678,9 +678,15 @@ impl job::Backend for Backend {
         let Some(policy) = self.shared.render_policy else { return Ok(()) };
         let priority = self.context.policy().priority();
         match command {
-            Validated::Render { resources, plan, .. } => {
-                let programs = resources.as_deref().ok_or(EINVAL)?;
-                *plan = Some(policy.plan(programs, priority)?);
+            Validated::Render { pass, resources, plan, .. } => {
+                *plan = Some(
+                    if self.shared.m5_board.is_some_and(|board| board.default_render_resources()) {
+                        policy.plan_with_pass_floor(resources.as_deref(), pass, priority)?
+                    } else {
+                        let programs = resources.as_deref().ok_or(EINVAL)?;
+                        policy.plan(programs, priority)?
+                    },
+                );
                 // The M5 target layout refuses the passes the M5 path cannot run. Derive it
                 // here, so that SUBMIT returns the refusal before anything is queued, and keep
                 // the window its pairs reserve for choosing their count (`render_pairs`).
