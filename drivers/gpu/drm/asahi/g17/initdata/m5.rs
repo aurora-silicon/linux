@@ -454,8 +454,12 @@ impl InitData {
                 .map_err(|_| EINVAL)?;
         }
         // The policy encoders write the 26A428 layout; a build with another one gets it laid out
-        // in place, within its own allocation.
+        // in place, within its own allocation. Builds whose status-config map carries
+        // `derived_words` then derive the status-config body directly from that laid-out policy.
         if !common26 {
+            if self.m5_status_config.derived_words.is_some() && controller_defaults.is_none() {
+                return Err(EINVAL);
+            }
             let policy = self.m5_policy;
             let policy_end = shared.policy.checked_add(policy.size).ok_or(EINVAL)?;
             if policy_end > shared.block_68 {
@@ -468,6 +472,16 @@ impl InitData {
                 &mut self.object_mut(self.bundle)?.bytes_mut()[shared.policy..policy_end],
             )
             .map_err(|_| EINVAL)?;
+            if self.m5_status_config.derived_words.is_some() {
+                let map = self.m5_status_config;
+                let config = private.status_config;
+                let config_end = config.checked_add(map.size).ok_or(EINVAL)?;
+                let (bundle, cluster) = self.object_pair_mut(self.bundle, self.cluster)?;
+                let policy_slice = bundle.bytes().get(shared.policy..policy_end).ok_or(EINVAL)?;
+                let status_slice = cluster.bytes_mut().get_mut(config..config_end).ok_or(EINVAL)?;
+                m::encode_m5_status_config_from_policy(map, board, policy_slice, status_slice)
+                    .map_err(|_| EINVAL)?;
+            }
         }
         if let Some(microseconds) = board.idle_standby_us {
             m::set_m5_region_idle_standby(self.object_mut(self.region_c)?.bytes_mut(), microseconds)

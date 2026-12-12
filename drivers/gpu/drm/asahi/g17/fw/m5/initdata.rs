@@ -1544,18 +1544,20 @@ pub(crate) const COMMON26_STATUS_CONFIG_BANDS: &[LayoutBand] = &[
     band(0x5cc, 0x628, 0x18, Evidence::ProducerChecked),
 ];
 
-/// Status config 26A428 -> 26B123 (macOS 27.2), in 26A428 offsets. The status config grows from 0x780 to 0x790 bytes (allocation size table entry 13).
+/// Status config 26A428 -> 26B123/26C5035r (27.2/27.3), in 26A428 offsets. The status config
+/// grows from 0x780 to 0x790 bytes (allocation size table entry 13).
 ///
-/// From +0x5b4 the object holds two controller blocks, at +0x5b4 and +0x610, of 0x5c bytes
-/// each. 26B123 inserts two words into each block, an override slot at block +0x28 and its
-/// value at block +0x58, so a block grows to 0x64 bytes and everything after the second one
-/// moves by 0x10, the link word and pointer (0x774/0x778 -> 0x784/0x788) and the submission
-/// history (0x73c/0x74c/0x750 -> 0x74c/0x75c/0x760) included.
+/// Builds whose [`M5StatusConfigMap::derived_words`] is `Some` populate the status-config body
+/// directly from the laid-out policy via [`encode_m5_status_config_from_policy`]; only the tail
+/// offsets that shift by +0x10 (submission history 0x73c/0x74c/0x750 -> 0x74c/0x75c/0x760 and
+/// link word/pointer 0x774/0x778 -> 0x784/0x788) are relocated through these bands.
 ///
 /// InitData captured from macOS 27.2 on a J716s shows the link pointer at 0x788 (the word at
-/// 0x778, where 26A428 keeps it, is null) and the link word 1 at 0x784. The capture does not
-/// separate a block of 0x64 bytes from one of 0x5c, so where inside the two blocks the 0x10 bytes
-/// sit, and the history offsets that follow from the same shift, are not confirmed.
+/// 0x778, where 26A428 keeps it, is null) and the link word 1 at 0x784; the submission-history
+/// offsets follow from the same +0x10 tail shift and remain inferred.
+///
+/// Keep the complete layout for the host ABI check, including the inferred positions of
+/// body fields. Only the final band is a relocation rule for the policy-derived encoder.
 pub(crate) const M5_26B123_STATUS_CONFIG_BANDS: &[LayoutBand] = &[
     band(0x000, 0x5dc, 0, Evidence::Inferred),
     band(0x5dc, 0x608, 0x4, Evidence::Inferred),
@@ -1567,12 +1569,6 @@ pub(crate) const M5_26B123_STATUS_CONFIG_BANDS: &[LayoutBand] = &[
 /// Status-config size of 26B123 (entry 13 of its allocation size table).
 pub(crate) const M5_26B123_STATUS_CONFIG_SIZE: usize =
     ABI_ALLOCATION_SIZES_26B123_M5[ALLOC_STATUS_CONFIG];
-
-/// The words 26B123 has and 26A428 does not, at 26B123 offsets: the override slot of each
-/// controller block (0x5dc and 0x640, zero) and its value (0x60c = 5000 and 0x670 = 0), as read
-/// from InitData captured from macOS 27.2 on a J716s.
-pub(crate) const M5_26B123_STATUS_CONFIG_INSERTED: &[(usize, u32)] =
-    &[(0x5dc, 0), (0x60c, 5000), (0x640, 0), (0x670, 0)];
 
 fn write_relocated_words(
     words: &[(usize, u32)],
@@ -2292,6 +2288,141 @@ pub(crate) const M5_STATUS_CONFIG_HISTORY: usize = 0x73c;
 pub(crate) const M5_STATUS_CONFIG_HISTORY_GENERATION: usize = 0x74c;
 pub(crate) const M5_STATUS_CONFIG_HISTORY_SLOTS: usize = 0x750;
 
+/// Source of a policy-derived status-config word ([`M5StatusConfigMap::derived_words`]).
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(crate) enum StatusConfigWord {
+    /// The policy's 32-bit word at this offset of the build's policy layout. Some sit in the
+    /// policy's byte-packed blocks, at offsets that are not word aligned.
+    Policy(usize),
+    /// The policy's byte at this offset: the status config holds the flag as a word.
+    PolicyByte(usize),
+    /// A value the policy does not hold (for example from the shared 25G76 status config).
+    Value(u32),
+}
+
+/// The word at `offset` of the status config every M5 build is given
+/// ([`M5_25G76_STATUS_CONFIG_WORDS`], 25G76 offsets), for a table that holds the same word at
+/// another offset. Fails to build if that config has no word there.
+const fn m5_status_config_word(offset: usize) -> u32 {
+    let mut index = 0;
+    while index < M5_25G76_STATUS_CONFIG_WORDS.len() {
+        if M5_25G76_STATUS_CONFIG_WORDS[index].0 == offset {
+            return M5_25G76_STATUS_CONFIG_WORDS[index].1;
+        }
+        index += 1;
+    }
+    panic!("no such word in the M5 status config");
+}
+
+/// Look up a board's core-type-specific word slice, falling back to `default`.
+fn core_words_for<'a>(
+    by_core: &'a [(u32, &'a [(usize, u32)])],
+    default: &'a [(usize, u32)],
+    board: &Board,
+) -> &'a [(usize, u32)] {
+    for &(core, words) in by_core {
+        if core == board.core_revision.0 {
+            return words;
+        }
+    }
+    default
+}
+
+/// The 26B123/26C5035r status-config body derived directly from the laid-out policy across M5
+/// core types (G17S, G17C, G17D): two GPU power-controller records (+0xc8 and +0xf0), two
+/// 0x2c-byte records at +0x1e8 and +0x214, the controller block at +0x5f4 and the boost block at
+/// +0x6a4. Every entry is non-zero in at least one M5 policy or the shared 25G76 status config
+/// ([`m5_status_config_word`]); core-type-specific words the policy does not carry sit in
+/// [`M5StatusConfigMap::words_by_core`].
+const M5_26B123_STATUS_CONFIG_WORDS: [(usize, StatusConfigWord); 62] = {
+    use StatusConfigWord::{Policy as P, PolicyByte as B, Value as V};
+    [
+        // The policy's +0x44a0 controller block, between the shared status config's +0x010 and
+        // +0x020 words.
+        (0x010, V(m5_status_config_word(0x010))),
+        (0x014, P(0x45b4)),
+        (0x018, P(0x45c4)),
+        (0x01c, P(0x45d0)),
+        (0x020, V(m5_status_config_word(0x020))),
+        // The two GPU power-controller records of the policy (+0x2324 and +0x2cfc).
+        (0x0c8, P(0x23a0)),
+        (0x0cc, P(0x234c)),
+        (0x0d8, P(0x2380)),
+        (0x0dc, P(0x2370)),
+        (0x0f0, P(0x2d78)),
+        (0x0f4, P(0x2d24)),
+        (0x100, P(0x2d58)),
+        (0x104, P(0x2d48)),
+        // Words of the policy's +0x3fd8 block. +0x130 to +0x138 are the shared status config's
+        // +0x108 to +0x110: two of these policy words, then its own +0x110 word.
+        (0x118, P(0x401e)),
+        (0x11c, P(0x406e)),
+        (0x130, P(0x3ffe)),
+        (0x134, P(0x3fee)),
+        (0x138, V(m5_status_config_word(0x110))),
+        // The maximum power, two gains, and controller configuration word.
+        (0x154, P(0xad0)),
+        (0x158, P(0xab0)),
+        (0x15c, P(0xaa0)),
+        (0x180, P(0x477c)),
+        // The policy's two byte-packed records at +0x41cc and +0x438c.
+        (0x1e8, B(0x41cc)),
+        (0x1f0, B(0x41ce)),
+        (0x1f4, P(0x41d2)),
+        (0x1f8, B(0x41ee)),
+        (0x1fc, P(0x41f2)),
+        (0x200, B(0x420e)),
+        (0x204, P(0x4212)),
+        (0x214, B(0x438c)),
+        (0x21c, B(0x438e)),
+        (0x220, P(0x4392)),
+        (0x224, B(0x43ae)),
+        (0x228, P(0x43b2)),
+        (0x22c, B(0x43ce)),
+        (0x230, P(0x43d2)),
+        // The controller block from +0x48ec: its words, the core-slot count (+0x5fc from policy
+        // +0x490c), the four threshold slots (of which M5_26B123_POLICY_CONTROLLER_WORDS_G17D
+        // writes +0x4920, +0x4928 and +0x492c), and the second word of the auxiliary pair
+        // (+0x678 from policy +0x4a14; +0x674 is absent from the policy and kept in
+        // `words_by_core`).
+        (0x5f4, P(0x48ec)),
+        (0x5f8, P(0x49d8)),
+        (0x5fc, P(0x490c)),
+        (0x600, P(0x4920)),
+        (0x604, P(0x4924)),
+        (0x608, P(0x4928)),
+        (0x60c, P(0x492c)),
+        (0x658, P(0x49e4)),
+        (0x65c, P(0x4ad0)),
+        (0x678, P(0x4a14)),
+        // The boost block, from the policy's byte-packed one at +0xbf4 (+0x6ac stays 0).
+        (0x6a4, B(0xbf4)),
+        (0x6a8, P(0xbf5)),
+        (0x6b0, P(0xbfd)),
+        (0x6b4, P(0xc01)),
+        (0x6b8, P(0xc05)),
+        (0x6bc, P(0xc09)),
+        (0x6c0, P(0xc0d)),
+        (0x6c4, P(0xc11)),
+        (0x6c8, P(0xc15)),
+        (0x6cc, P(0xc19)),
+        (0x6d0, P(0xc1d)),
+        // Words of the policy's +0x4adc block, the shared status config's +0x60c word, and the
+        // two caps: the top state x 100 and the one below it.
+        (0x6dc, P(0x4b24)),
+        (0x6e0, P(0x4b14)),
+        (0x6e4, V(m5_status_config_word(0x60c))),
+        (0x6e8, P(0x4b34)),
+        (0x6f8, P(0x4b30)),
+    ]
+};
+
+/// Core-type-specific 26B123 status-config words not carried in the 26B123 policy, the shared
+/// status config, or the J775D ADT GPU node. On G17D, +0x674 = 900 sits beside +0x678 (1600, from
+/// policy +0x4a14) and is validated compatible with 26B123 firmware on J775D; G17S and G17C keep
+/// 0 there until checked against their own 27.2 status configs.
+const M5_26B123_STATUS_CONFIG_WORDS_G17D: &[(usize, u32)] = &[(0x674, 900)];
+
 /// Where one firmware build keeps the status-config fields the driver knows by their 26A428
 /// offsets.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -2300,8 +2431,13 @@ pub(crate) struct M5StatusConfigMap {
     pub(crate) size: usize,
     /// 26A428 offset -> this build's offset; empty for 26A428 itself.
     pub(crate) bands: &'static [LayoutBand],
-    /// Words this build has and 26A428 does not, at this build's offsets.
-    pub(crate) inserted: &'static [(usize, u32)],
+    /// Policy-derived body words at this build's offsets. When `Some`,
+    /// [`encode_m5_primary_status_b_for`] leaves the body zeroed (writing only the link word and
+    /// pointer) and [`encode_m5_status_config_from_policy`] populates it from the laid-out policy.
+    pub(crate) derived_words: Option<&'static [(usize, StatusConfigWord)]>,
+    /// Core-type-specific status-config words the policy does not hold, at this build's offsets:
+    /// `(core_type, &[(offset, value)])`.
+    pub(crate) words_by_core: &'static [(u32, &'static [(usize, u32)])],
 }
 
 impl M5StatusConfigMap {
@@ -2316,18 +2452,26 @@ impl M5StatusConfigMap {
             None
         }
     }
+
+    /// Core-type-specific status-config words for `board`.
+    fn words_for(&self, board: &Board) -> &'static [(usize, u32)] {
+        core_words_for(self.words_by_core, &[], board)
+    }
 }
 
 pub(crate) const M5_26A428_STATUS_CONFIG: M5StatusConfigMap = M5StatusConfigMap {
     size: M5_STATUS_CONFIG_SIZE,
     bands: &[],
-    inserted: &[],
+    derived_words: None,
+    words_by_core: &[],
 };
 
 pub(crate) const M5_26B123_STATUS_CONFIG: M5StatusConfigMap = M5StatusConfigMap {
     size: M5_26B123_STATUS_CONFIG_SIZE,
-    bands: M5_26B123_STATUS_CONFIG_BANDS,
-    inserted: M5_26B123_STATUS_CONFIG_INSERTED,
+    // Only the tail uses the old offsets. The policy supplies the body.
+    bands: M5_26B123_STATUS_CONFIG_BANDS.last_chunk::<1>().unwrap(),
+    derived_words: Some(&M5_26B123_STATUS_CONFIG_WORDS),
+    words_by_core: &[(M5_CORE_TYPE_G17D, M5_26B123_STATUS_CONFIG_WORDS_G17D)],
 };
 
 pub(crate) const M5_HW_DATA_INSERT: usize = 0x267c;
@@ -3474,6 +3618,10 @@ const J704_REGION_C_WORDS: [(usize, u32); 4] = [
     (0x09c, J704_PERF_LIMIT),
 ];
 
+/// Every M5 board definition checked by the compile-time invariants below.
+const M5_BOARDS: [&Board; 7] =
+    [&J714, &J716C, &J775D, &J813, &J813_26B123, &J704, &J704_26B123];
+
 // Every board runs at least one compute channel per command queue and no more than the per-owner
 // channel arrays hold.
 const _: () = {
@@ -3481,7 +3629,7 @@ const _: () = {
     assert!(J714.policy_words.is_empty() && J716C.policy_words.is_empty());
     assert!(J775D.policy_words.is_empty());
     assert!(J704.graph.profile.is_common26() && J704_26B123.graph.profile.is_common26());
-    let mut boards = [&J714, &J716C, &J775D, &J813, &J813_26B123, &J704, &J704_26B123].as_slice();
+    let mut boards = M5_BOARDS.as_slice();
     while let [board, rest @ ..] = boards {
         assert!(board.compute_channels >= 1);
         assert!(board.compute_channels as usize <= crate::g17::pairs::COMPUTE_CHANNELS_MAX);
@@ -3523,10 +3671,9 @@ const _: () = {
         }
         wi += 1;
     }
-    let boards = [&J714, &J716C, &J775D, &J813, &J813_26B123, &J704, &J704_26B123];
     let mut bi = 0;
-    while bi < boards.len() {
-        let board = boards[bi];
+    while bi < M5_BOARDS.len() {
+        let board = M5_BOARDS[bi];
         assert!(board.gpu_cores > 0);
         let enabled_at = hw_offset(board, M5_HW_ENABLED_CORES);
         let mut hi = 0;
@@ -3635,23 +3782,31 @@ pub(crate) const M5_26B123_POLICY_SIZE: usize = ABI_ALLOCATION_SIZES_26B123_M5[A
 ///
 /// - 0x492c, the word of the 4-byte insert at 26A428 +0x491c: 5000.
 /// - 0x4a14 (26A428 0x49fc, which the J714 defaults write as 500): 1600.
+/// - 0x82b4, the enable word following the copied GPU temperature-sensor channel masks: 1.
 ///
-/// Both read as given in InitData captured from macOS 27.2 on a J716s (G17S).
+/// The first two read as given in InitData captured from macOS 27.2 on a J716s (G17S); +0x82b4
+/// is validated compatible with 26B123 on J775D and remains to be checked against G17S/G17C.
 pub(crate) const M5_26B123_POLICY_CONTROLLER_WORDS: &[(usize, u32)] =
-    &[(0x492c, 5000), (0x4a14, 1600)];
+    &[(0x492c, 5000), (0x4a14, 1600), (0x82b4, 1)];
 
 /// The 26B123 policy controller input words for the G17D core type (M5 Ultra), at 26B123
 /// offsets: 2500 at 0x4920 and 800 at 0x4928 (26A428 0x4910 and 0x4918, 3500 and 3000 in the J714
-/// defaults), 1100 at 0x492c, 0 at 0x49e4 (26A428 0x49cc, 1 in the J714 defaults) and 1600 at
-/// 0x4a14. The J716s capture was taken on a G17S part (HW data core type 0x18) and does not cover
-/// these values.
+/// defaults), 1100 at 0x492c, 0 at 0x49e4 (26A428 0x49cc, 1 in the J714 defaults), 1600 at
+/// 0x4a14, and 1 at 0x82b4 following the copied sensor-channel masks. The J716s capture was
+/// taken on a G17S part (HW data core type 0x18) and does not cover these values.
 pub(crate) const M5_26B123_POLICY_CONTROLLER_WORDS_G17D: &[(usize, u32)] = &[
     (0x4920, 2500),
     (0x4928, 800),
     (0x492c, 1100),
     (0x49e4, 0),
     (0x4a14, 1600),
+    (0x82b4, 1),
 ];
+
+/// Ranges copied within the laid-out 26B123/26C5035r policy after controller words: `(dst, src,
+/// len)`. Copies the 0x28-byte GPU temperature-sensor channel masks from +0x4bd4 into +0x828c
+/// after the state pointer.
+const M5_26B123_POLICY_COPIES: &[(usize, usize, usize)] = &[(0x828c, 0x4bd4, 0x28)];
 
 /// The HW-data core type of the G17D (M5 Ultra) parts.
 const M5_CORE_TYPE_G17D: u32 = 0x1a;
@@ -3669,6 +3824,11 @@ pub(crate) struct M5PolicyMap {
     /// other core type.
     pub(crate) controller_words_by_core: &'static [(u32, &'static [(usize, u32)])],
     pub(crate) controller_words: &'static [(usize, u32)],
+    /// Offset in this build's laid-out policy where the GPU core-slot count (`board.gpu_cores`)
+    /// is written when `controller_defaults` is true.
+    pub(crate) core_slots_offset: Option<usize>,
+    /// Intra-policy byte copies `(dst, src, len)` applied after `controller_words`.
+    pub(crate) policy_copies: &'static [(usize, usize, usize)],
 }
 
 impl M5PolicyMap {
@@ -3686,12 +3846,7 @@ impl M5PolicyMap {
 
     /// This build's controller-configuration words for `board`.
     fn controller_words_for(&self, board: &Board) -> &'static [(usize, u32)] {
-        for &(core, words) in self.controller_words_by_core {
-            if core == board.core_revision.0 {
-                return words;
-            }
-        }
-        self.controller_words
+        core_words_for(self.controller_words_by_core, self.controller_words, board)
     }
 }
 
@@ -3700,6 +3855,8 @@ pub(crate) const M5_26A428_POLICY: M5PolicyMap = M5PolicyMap {
     bands: &[],
     controller_words_by_core: &[],
     controller_words: &[],
+    core_slots_offset: None,
+    policy_copies: &[],
 };
 
 pub(crate) const M5_26B123_POLICY: M5PolicyMap = M5PolicyMap {
@@ -3707,13 +3864,15 @@ pub(crate) const M5_26B123_POLICY: M5PolicyMap = M5PolicyMap {
     bands: M5_26B123_POLICY_BANDS,
     controller_words_by_core: &[(M5_CORE_TYPE_G17D, M5_26B123_POLICY_CONTROLLER_WORDS_G17D)],
     controller_words: M5_26B123_POLICY_CONTROLLER_WORDS,
+    core_slots_offset: Some(0x490c),
+    policy_copies: M5_26B123_POLICY_COPIES,
 };
 
 /// The power-policy map of an M5 firmware build.
 pub(crate) const fn m5_policy(layouts: M5Layouts) -> &'static M5PolicyMap {
     match layouts {
         M5Layouts::V26A428 => &M5_26A428_POLICY,
-        _ => &M5_26B123_POLICY,
+        M5Layouts::V26B123 | M5Layouts::V26C5035 => &M5_26B123_POLICY,
     }
 }
 
@@ -3760,10 +3919,69 @@ const _: () = {
     ));
 };
 
+const _: () = {
+    // Every M5-graph board supplies controller defaults so policy-derived status configs read
+    // real policy words.
+    let mut bi = 0;
+    while bi < M5_BOARDS.len() {
+        if !M5_BOARDS[bi].graph.profile.is_common26() {
+            assert!(M5_BOARDS[bi].controller_defaults.is_some());
+        }
+        bi += 1;
+    }
+    if let Some(slots_offset) = M5_26B123_POLICY.core_slots_offset {
+        assert!(slots_offset + 4 <= M5_26B123_POLICY_SIZE);
+    }
+    let mut pi = 0;
+    while pi < M5_26B123_POLICY.policy_copies.len() {
+        let (dst, src, len) = M5_26B123_POLICY.policy_copies[pi];
+        assert!(src + len <= M5_26B123_POLICY_SIZE);
+        assert!(dst + len <= M5_26B123_POLICY_SIZE);
+        pi += 1;
+    }
+    // Policy-derived status-config words stay sorted, word-aligned, inside the 26B123 status
+    // config, and clear of its link word and pointer; per-core words stay disjoint from them.
+    let link = match M5_26B123_STATUS_CONFIG.relocate(M5_STATUS_CONFIG_LINK_WORD) {
+        Some(link) => link,
+        None => panic!("no link word"),
+    };
+    let words = &M5_26B123_STATUS_CONFIG_WORDS;
+    let mut index = 0;
+    while index < words.len() {
+        let offset = words[index].0;
+        assert!(offset % 4 == 0 && offset + 4 <= link);
+        assert!(index == 0 || words[index - 1].0 < offset);
+        let source = match words[index].1 {
+            StatusConfigWord::Policy(at) => at + 4,
+            StatusConfigWord::PolicyByte(at) => at + 1,
+            StatusConfigWord::Value(_) => 0,
+        };
+        assert!(source <= M5_26B123_POLICY_SIZE);
+        index += 1;
+    }
+    let mut row = 0;
+    while row < M5_26B123_STATUS_CONFIG.words_by_core.len() {
+        let core_words = M5_26B123_STATUS_CONFIG.words_by_core[row].1;
+        let mut ci = 0;
+        while ci < core_words.len() {
+            let offset = core_words[ci].0;
+            assert!(offset % 4 == 0 && offset + 4 <= link);
+            let mut wi = 0;
+            while wi < words.len() {
+                assert!(words[wi].0 != offset);
+                wi += 1;
+            }
+            ci += 1;
+        }
+        row += 1;
+    }
+};
+
 /// Lays out the power policy the M5 encoders wrote at 26A428 offsets into `policy[..0x126b0]`
 /// as `map` says, in place: every band moves, highest first, and the bytes no band covers are
-/// zeroed. With `controller_defaults`, the build's controller-configuration words for `board`
-/// follow. For 26A428 nothing changes.
+/// zeroed. With `controller_defaults`, the build's controller-configuration words for `board`,
+/// its GPU core-slot count (`board.gpu_cores`), and its intra-policy copies follow. For 26A428
+/// nothing changes.
 pub(crate) fn relayout_m5_policy(
     map: &M5PolicyMap,
     board: &Board,
@@ -3773,40 +3991,137 @@ pub(crate) fn relayout_m5_policy(
     if policy.len() != map.size {
         return Err(InitdataError::BufferSize);
     }
-    if map.bands.is_empty() {
-        return Ok(());
-    }
-    if !expands_in_place(map.bands, M5_POLICY_SIZE, map.size) {
-        return Err(InitdataError::BufferSize);
-    }
-    // A band's target lies over its own source and the higher bands, which have moved already.
-    for band in map.bands.iter().rev() {
-        let target = band
-            .start
-            .checked_add_signed(band.delta)
-            .ok_or(InitdataError::BufferSize)?;
-        policy.copy_within(band.start..band.end, target);
-    }
-    let mut end = 0;
-    for band in map.bands {
-        let target = band
-            .start
-            .checked_add_signed(band.delta)
-            .ok_or(InitdataError::BufferSize)?;
-        policy[end..target].fill(0);
-        end = target + (band.end - band.start);
-    }
-    policy[end..].fill(0);
     if controller_defaults {
-        for &(offset, value) in map.controller_words_for(board) {
+        if let Some(slots_offset) = map.core_slots_offset {
+            if board.gpu_cores == 0 {
+                return Err(InitdataError::InterfaceMismatch);
+            }
+            if slots_offset
+                .checked_add(4)
+                .is_none_or(|word_end| word_end > policy.len())
+            {
+                return Err(InitdataError::BufferSize);
+            }
+        }
+        for &(offset, _) in map.controller_words_for(board) {
             if offset
                 .checked_add(4)
                 .is_none_or(|word_end| word_end > policy.len())
             {
                 return Err(InitdataError::BufferSize);
             }
+        }
+        for &(dst, src, len) in map.policy_copies {
+            if src.checked_add(len).is_none_or(|end| end > policy.len())
+                || dst.checked_add(len).is_none_or(|end| end > policy.len())
+            {
+                return Err(InitdataError::BufferSize);
+            }
+        }
+    }
+    if !map.bands.is_empty() {
+        if !expands_in_place(map.bands, M5_POLICY_SIZE, map.size) {
+            return Err(InitdataError::BufferSize);
+        }
+        // A band's target lies over its own source and the higher bands, which have moved already.
+        for band in map.bands.iter().rev() {
+            let target = band
+                .start
+                .checked_add_signed(band.delta)
+                .ok_or(InitdataError::BufferSize)?;
+            policy.copy_within(band.start..band.end, target);
+        }
+        let mut end = 0;
+        for band in map.bands {
+            let target = band
+                .start
+                .checked_add_signed(band.delta)
+                .ok_or(InitdataError::BufferSize)?;
+            policy[end..target].fill(0);
+            end = target + (band.end - band.start);
+        }
+        policy[end..].fill(0);
+    }
+    if controller_defaults {
+        for &(offset, value) in map.controller_words_for(board) {
             put_u32(policy, offset, value);
         }
+        if let Some(slots_offset) = map.core_slots_offset {
+            put_u32(policy, slots_offset, board.gpu_cores);
+        }
+        for &(dst, src, len) in map.policy_copies {
+            policy.copy_within(src..src + len, dst);
+        }
+    }
+    Ok(())
+}
+
+/// Populates a policy-derived status-config body (`map.derived_words` and `map.words_by_core`)
+/// directly from the laid-out `policy`. Expects `out` to have been initialized by
+/// [`encode_m5_primary_status_b_for`], which skips legacy words when `map.derived_words` is
+/// `Some` and writes only the link word and pointer at the tail.
+pub(crate) fn encode_m5_status_config_from_policy(
+    map: &M5StatusConfigMap,
+    board: &Board,
+    policy: &[u8],
+    out: &mut [u8],
+) -> Result<(), InitdataError> {
+    if out.len() != map.size {
+        return Err(InitdataError::BufferSize);
+    }
+    let Some(words) = map.derived_words else {
+        return Ok(());
+    };
+    let link_word = map
+        .relocate(M5_STATUS_CONFIG_LINK_WORD)
+        .ok_or(InitdataError::BufferSize)?;
+    if link_word > out.len() {
+        return Err(InitdataError::BufferSize);
+    }
+    for &(offset, word) in words {
+        if offset.checked_add(4).is_none_or(|end| end > link_word) {
+            return Err(InitdataError::BufferSize);
+        }
+        match word {
+            StatusConfigWord::Policy(at) => {
+                let end = at.checked_add(4).ok_or(InitdataError::BufferSize)?;
+                if policy.get(at..end).is_none() {
+                    return Err(InitdataError::BufferSize);
+                }
+            }
+            StatusConfigWord::PolicyByte(at) => {
+                if policy.get(at).is_none() {
+                    return Err(InitdataError::BufferSize);
+                }
+            }
+            StatusConfigWord::Value(_) => {}
+        }
+    }
+    for &(offset, _) in map.words_for(board) {
+        if offset.checked_add(4).is_none_or(|end| end > link_word) {
+            return Err(InitdataError::BufferSize);
+        }
+    }
+    for &(offset, word) in words {
+        let value = match word {
+            StatusConfigWord::Policy(at) => {
+                let end = at.checked_add(4).ok_or(InitdataError::BufferSize)?;
+                let bytes = policy
+                    .get(at..end)
+                    .ok_or(InitdataError::BufferSize)?
+                    .try_into()
+                    .map_err(|_| InitdataError::BufferSize)?;
+                u32::from_le_bytes(bytes)
+            }
+            StatusConfigWord::PolicyByte(at) => {
+                u32::from(*policy.get(at).ok_or(InitdataError::BufferSize)?)
+            }
+            StatusConfigWord::Value(value) => value,
+        };
+        put_u32(out, offset, value);
+    }
+    for &(offset, value) in map.words_for(board) {
+        put_u32(out, offset, value);
     }
     Ok(())
 }
@@ -4521,7 +4836,9 @@ pub(crate) fn encode_m5_primary_status_b_for(
         COMMON26_STATUS_B_LINK_PTR,
         status_b + (config + link_word) as u64,
     );
-    write_m5_status_config_words(map, &mut out[config..end])?;
+    if map.derived_words.is_none() {
+        write_m5_status_config_words(map, &mut out[config..end])?;
+    }
     put_u32(out, config + link_word, 1);
     put_u64(
         out,
@@ -4531,9 +4848,8 @@ pub(crate) fn encode_m5_primary_status_b_for(
     Ok(())
 }
 
-/// Writes the 25G76 status-config words through the 26A428 bands and then `map`, followed by
-/// the words the build inserted. For 26A428 this is
-/// `write_relocated_words(M5_25G76_STATUS_CONFIG_WORDS, 0, COMMON26_STATUS_CONFIG_BANDS, out)`.
+/// Writes the 25G76 status-config words through the 26A428 bands and then `map`. For 26A428 this
+/// is `write_relocated_words(M5_25G76_STATUS_CONFIG_WORDS, 0, COMMON26_STATUS_CONFIG_BANDS, out)`.
 fn write_m5_status_config_words(
     map: &M5StatusConfigMap,
     out: &mut [u8],
@@ -4552,12 +4868,6 @@ fn write_m5_status_config_words(
                 *out.get_mut(target).ok_or(InitdataError::BufferSize)? = byte;
             }
         }
-    }
-    for &(offset, value) in map.inserted {
-        if offset.checked_add(4).is_none_or(|end| end > out.len()) {
-            return Err(InitdataError::BufferSize);
-        }
-        put_u32(out, offset, value);
     }
     Ok(())
 }
@@ -5182,6 +5492,241 @@ mod core_count_tests {
             assert_eq!(read_u32(&out, 0x10dc), board.gpu_cores);
             assert_eq!(read_u32(&out, enabled_offset), enabled);
         }
+    }
+}
+
+#[kernel::macros::kunit_tests(asahi_g17_m5_status_config)]
+mod status_config_tests {
+    use super::*;
+    use kernel::alloc::{flags::GFP_KERNEL, KVec};
+
+    const TEST_FWCTL: u64 = 0xffff_fc20_001c_0000;
+    const TEST_FWCTL_RING: u64 = TEST_FWCTL + COMMON26_FWCTL_RING_OFFSET as u64;
+    const TEST_STATUS_B: u64 = 0xffff_fc20_0002_0000;
+
+    fn word_at(buf: &[u8], offset: usize) -> u32 {
+        u32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap())
+    }
+
+    fn u64_at(buf: &[u8], offset: usize) -> u64 {
+        u64::from_le_bytes(buf[offset..offset + 8].try_into().unwrap())
+    }
+
+    fn first_unexpected_nonzero_status(
+        status: &[u8],
+        link_word: usize,
+        mapped: &[(usize, StatusConfigWord)],
+        core_words: &[(usize, u32)],
+    ) -> Option<usize> {
+        for (idx, &byte) in status.iter().enumerate() {
+            if byte == 0 {
+                continue;
+            }
+            let in_link = (link_word..link_word + 12).contains(&idx);
+            let in_mapped = mapped.iter().any(|&(off, _)| (off..off + 4).contains(&idx));
+            let in_core = core_words.iter().any(|&(off, _)| (off..off + 4).contains(&idx));
+            if !in_link && !in_mapped && !in_core {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn v26a428_keeps_legacy_status_config_and_unchanged_policy() {
+        assert!(M5_26A428_STATUS_CONFIG.derived_words.is_none());
+        assert!(M5_26A428_POLICY.core_slots_offset.is_none());
+        assert!(M5_26A428_POLICY.policy_copies.is_empty());
+
+        let layout = &M5_LAYOUT_26A428;
+        let span = layout.status_b_span();
+        let config = layout.status_config_in_status_b();
+        let mut status_b = KVec::from_elem(0u8, span, GFP_KERNEL).unwrap();
+        assert_eq!(
+            encode_m5_primary_status_b_for(
+                &M5_26A428_STATUS_CONFIG,
+                config,
+                TEST_FWCTL,
+                TEST_FWCTL_RING,
+                TEST_STATUS_B,
+                &mut status_b,
+            ),
+            Ok(()),
+        );
+        let status = &status_b[config..config + M5_26A428_STATUS_CONFIG.size];
+        assert_eq!(word_at(status, 0x010), m5_status_config_word(0x010));
+        assert_eq!(word_at(status, M5_STATUS_CONFIG_LINK_WORD), 1);
+        assert_eq!(
+            u64_at(status, M5_STATUS_CONFIG_LINK_PTR),
+            TEST_STATUS_B + COMMON26_STATUS_B_LINK_WORD as u64,
+        );
+
+        let mut policy = KVec::from_elem(0x3cu8, M5_26A428_POLICY.size, GFP_KERNEL).unwrap();
+        assert_eq!(relayout_m5_policy(&M5_26A428_POLICY, &J775D, true, &mut policy), Ok(()));
+        assert!(policy.iter().all(|&b| b == 0x3c));
+    }
+
+    #[test]
+    fn v26b123_primary_status_b_skips_legacy_words_and_trims_body_bands() {
+        assert_eq!(M5_26B123_STATUS_CONFIG.bands.len(), 1);
+        assert_eq!(M5_26B123_STATUS_CONFIG.relocate(0x604), None);
+        assert_eq!(M5_26B123_STATUS_CONFIG.relocate(M5_STATUS_CONFIG_HISTORY), Some(0x74c));
+        assert_eq!(M5_26B123_STATUS_CONFIG.relocate(M5_STATUS_CONFIG_LINK_WORD), Some(0x784));
+
+        let layout = &M5_LAYOUT_26B123;
+        let map = &M5_26B123_STATUS_CONFIG;
+        let span = layout.status_b_span();
+        let config = layout.status_config_in_status_b();
+        let link_word = map.relocate(M5_STATUS_CONFIG_LINK_WORD).unwrap();
+        let mut status_b = KVec::from_elem(0xAAu8, span, GFP_KERNEL).unwrap();
+        assert_eq!(
+            encode_m5_primary_status_b_for(
+                map,
+                config,
+                TEST_FWCTL,
+                TEST_FWCTL_RING,
+                TEST_STATUS_B,
+                &mut status_b,
+            ),
+            Ok(()),
+        );
+        let status = &status_b[config..config + map.size];
+        assert_eq!(word_at(status, link_word), 1);
+        assert_eq!(
+            u64_at(status, link_word + 4),
+            TEST_STATUS_B + COMMON26_STATUS_B_LINK_WORD as u64,
+        );
+        assert_eq!(first_unexpected_nonzero_status(status, link_word, &[], &[]), None);
+    }
+
+    #[test]
+    fn policy_derived_status_config_pins_j714_j716c_and_j775d_words() {
+        let profile = RootProfile::for_m5_layouts(M5Layouts::V26B123);
+        let layout = profile.m5_layout().unwrap();
+        let map = profile.m5_status_config();
+        let policy_map = m5_policy(M5Layouts::V26B123);
+        let span = layout.status_b_span();
+        let config = layout.status_config_in_status_b();
+        let link_word = map.relocate(M5_STATUS_CONFIG_LINK_WORD).unwrap();
+        let bindings = M5PolicyBindings {
+            state: 0xffff_fc20_0002_8000,
+            aon_ptd: 0xffff_fc20_001d_0000,
+            boot_timestamp: 0,
+        };
+
+        let cases: &[(&Board, u32, u32, u32, u32, u32, u32, u32)] = &[
+            (&J714, 20, 98_884, 3500, 3000, 5000, 1, 0),
+            (&J716C, 40, 196_098, 3500, 3000, 5000, 1, 0),
+            (&J775D, 80, 345_262, 2500, 800, 1100, 0, 900),
+        ];
+        for &(board, slots, max_mw, w600, w608, w60c, w658, w674) in cases {
+            let mut status_b = KVec::from_elem(0x55u8, span, GFP_KERNEL).unwrap();
+            assert_eq!(
+                encode_m5_primary_status_b_for(
+                    map,
+                    config,
+                    TEST_FWCTL,
+                    TEST_FWCTL_RING,
+                    TEST_STATUS_B,
+                    &mut status_b,
+                ),
+                Ok(()),
+            );
+            let mut bundle = KVec::from_elem(0u8, layout.shared.total, GFP_KERNEL).unwrap();
+            assert_eq!(encode_m5_bundle_policy_for_layout(layout, bindings, &mut bundle), Ok(()));
+            let defaults = board.controller_defaults.unwrap();
+            assert_eq!(defaults(&mut bundle), Ok(()));
+            let policy_start = layout.shared.policy;
+            let policy_end = policy_start + policy_map.size;
+            let policy = &mut bundle[policy_start..policy_end];
+            assert_eq!(relayout_m5_policy(policy_map, board, true, policy), Ok(()));
+
+            assert_eq!(word_at(policy, 0x490c), slots);
+            assert_eq!(&policy[0x828c..0x828c + 0x28], &policy[0x4bd4..0x4bd4 + 0x28]);
+            assert_eq!(word_at(policy, 0x82b4), 1);
+
+            let status = &mut status_b[config..config + map.size];
+            assert_eq!(encode_m5_status_config_from_policy(map, board, policy, status), Ok(()));
+
+            // Pinned values independent of the encoder table.
+            assert_eq!(word_at(status, 0x010), m5_status_config_word(0x010));
+            assert_eq!(word_at(status, 0x020), m5_status_config_word(0x020));
+            assert_eq!(word_at(status, 0x138), m5_status_config_word(0x110));
+            assert_eq!(word_at(status, 0x154), max_mw);
+            assert_eq!(word_at(status, 0x180), 0xe);
+            assert_eq!(word_at(status, 0x5f4), 1);
+            assert_eq!(word_at(status, 0x5fc), slots);
+            assert_eq!(word_at(status, 0x600), w600);
+            assert_eq!(word_at(status, 0x604), 1000);
+            assert_eq!(word_at(status, 0x608), w608);
+            assert_eq!(word_at(status, 0x60c), w60c);
+            assert_eq!(word_at(status, 0x658), w658);
+            assert_eq!(word_at(status, 0x674), w674);
+            assert_eq!(word_at(status, 0x678), 1600);
+            assert_eq!(word_at(status, 0x6e4), m5_status_config_word(0x60c));
+            assert_eq!(word_at(status, 0x6e8), 1300);
+            assert_eq!(word_at(status, 0x6f8), 1200);
+            assert_eq!(word_at(status, link_word), 1);
+            assert_eq!(
+                u64_at(status, link_word + 4),
+                TEST_STATUS_B + COMMON26_STATUS_B_LINK_WORD as u64,
+            );
+
+            if board.core_revision.0 == M5_CORE_TYPE_G17D {
+                const J775D_EXPECTED: [(usize, u32); 62] = [
+                    (0x010, 0x1f), (0x014, 0x3c23d70b), (0x018, 0x3e8f5c29), (0x01c, 0x28),
+                    (0x020, 0x1), (0x0c8, 0x2af8), (0x0cc, 0x1f40), (0x0d8, 0x42080000),
+                    (0x0dc, 0x40ad5555), (0x0f0, 0x2bc0), (0x0f4, 0x1f40), (0x100, 0x42080000),
+                    (0x104, 0x40855555), (0x118, 0x26ac), (0x11c, 0xc8), (0x130, 0x42c80000),
+                    (0x134, 0x43c80000), (0x138, 0xc8), (0x154, 0x544ae), (0x158, 0x3ba3d70a),
+                    (0x15c, 0x3da3d70b), (0x180, 0xe), (0x1e8, 0x1), (0x1f0, 0x1),
+                    (0x1f4, 0x4), (0x1f8, 0x1), (0x1fc, 0x1), (0x200, 0x1),
+                    (0x204, 0x1), (0x214, 0x1), (0x21c, 0x1), (0x220, 0x4),
+                    (0x224, 0x1), (0x228, 0x1), (0x22c, 0x1), (0x230, 0x1),
+                    (0x5f4, 0x1), (0x5f8, 0x64), (0x5fc, 0x50), (0x600, 0x9c4),
+                    (0x604, 0x3e8), (0x608, 0x320), (0x60c, 0x44c), (0x658, 0x0),
+                    (0x65c, 0x64), (0x678, 0x640), (0x6a4, 0x1), (0x6a8, 0x4),
+                    (0x6b0, 0x14), (0x6b4, 0x1f40), (0x6b8, 0x12c), (0x6bc, 0xfa0),
+                    (0x6c0, 0x12c), (0x6c4, 0x7d0), (0x6c8, 0x12c), (0x6cc, 0x3e8),
+                    (0x6d0, 0x190), (0x6dc, 0x41700000), (0x6e0, 0x40a00000), (0x6e4, 0x20),
+                    (0x6e8, 0x514), (0x6f8, 0x4b0),
+                ];
+                for &(off, expected) in &J775D_EXPECTED {
+                    assert_eq!(word_at(status, off), expected);
+                }
+            }
+
+            let mapped = map.derived_words.unwrap();
+            assert_eq!(
+                first_unexpected_nonzero_status(status, link_word, mapped, map.words_for(board)),
+                None,
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_buffer_sizes_are_rejected() {
+        let policy = KVec::from_elem(0u8, M5_26B123_POLICY.size, GFP_KERNEL).unwrap();
+        let mut status = KVec::from_elem(0x5au8, M5_26B123_STATUS_CONFIG.size, GFP_KERNEL).unwrap();
+        assert_eq!(
+            encode_m5_status_config_from_policy(
+                &M5_26B123_STATUS_CONFIG,
+                &J775D,
+                &policy,
+                &mut status[..M5_26B123_STATUS_CONFIG.size - 4],
+            ),
+            Err(InitdataError::BufferSize),
+        );
+        assert_eq!(
+            encode_m5_status_config_from_policy(
+                &M5_26B123_STATUS_CONFIG,
+                &J775D,
+                &policy[..0x1000],
+                &mut status,
+            ),
+            Err(InitdataError::BufferSize),
+        );
+        assert!(status.iter().all(|&b| b == 0x5a));
     }
 }
 
