@@ -4813,84 +4813,72 @@
 			compatible = "apple,t6050-dpin", "apple,dpin";
 			reg = <0x02 0xa1e50000 0x00 0x4000>;
 			interrupts = <0x00 0x00 0x643 0x04>;
-			status = "disabled";
 		};
 
 		dpin@2a1e58000 {
 			compatible = "apple,t6050-dpin", "apple,dpin";
 			reg = <0x02 0xa1e58000 0x00 0x4000>;
 			interrupts = <0x00 0x00 0x644 0x04>;
-			status = "disabled";
 		};
 
 		dpin@2a1e68000 {
 			compatible = "apple,t6050-dpin", "apple,dpin";
 			reg = <0x02 0xa1e68000 0x00 0x4000>;
 			interrupts = <0x00 0x00 0x649 0x04>;
-			status = "disabled";
 		};
 
 		dpin@2a1e70000 {
 			compatible = "apple,t6050-dpin", "apple,dpin";
 			reg = <0x02 0xa1e70000 0x00 0x4000>;
 			interrupts = <0x00 0x00 0x64a 0x04>;
-			status = "disabled";
 		};
 
 		dpin@2a9e50000 {
 			compatible = "apple,t6050-dpin", "apple,dpin";
 			reg = <0x02 0xa9e50000 0x00 0x4000>;
 			interrupts = <0x00 0x00 0x663 0x04>;
-			status = "disabled";
 		};
 
 		dpin@2a9e58000 {
 			compatible = "apple,t6050-dpin", "apple,dpin";
 			reg = <0x02 0xa9e58000 0x00 0x4000>;
 			interrupts = <0x00 0x00 0x664 0x04>;
-			status = "disabled";
 		};
 
 		dpin@2a9e68000 {
 			compatible = "apple,t6050-dpin", "apple,dpin";
 			reg = <0x02 0xa9e68000 0x00 0x4000>;
 			interrupts = <0x00 0x00 0x669 0x04>;
-			status = "disabled";
 		};
 
 		dpin@2a9e70000 {
 			compatible = "apple,t6050-dpin", "apple,dpin";
 			reg = <0x02 0xa9e70000 0x00 0x4000>;
 			interrupts = <0x00 0x00 0x66a 0x04>;
-			status = "disabled";
 		};
 
 		dpin@381e50000 {
 			compatible = "apple,t6050-dpin", "apple,dpin";
 			reg = <0x03 0x81e50000 0x00 0x4000>;
 			interrupts = <0x00 0x00 0x683 0x04>;
-			status = "disabled";
 		};
 
 		dpin@381e58000 {
 			compatible = "apple,t6050-dpin", "apple,dpin";
 			reg = <0x03 0x81e58000 0x00 0x4000>;
 			interrupts = <0x00 0x00 0x684 0x04>;
-			status = "disabled";
 		};
 
 		dpin@381e68000 {
 			compatible = "apple,t6050-dpin", "apple,dpin";
 			reg = <0x03 0x81e68000 0x00 0x4000>;
 			interrupts = <0x00 0x00 0x689 0x04>;
-			status = "disabled";
 		};
 
 		dpin@381e70000 {
 			compatible = "apple,t6050-dpin", "apple,dpin";
 			reg = <0x03 0x81e70000 0x00 0x4000>;
 			interrupts = <0x00 0x00 0x68a 0x04>;
-			status = "disabled";
 		};
 
 		aic-timebase@280580000 {
@@ -5679,28 +5667,24 @@
 			compatible = "apple,t6050-dpin", "apple,dpin";
 			reg = <0x03 0x89e50000 0x00 0x4000>;
 			interrupts = <0x00 0x00 0x6a3 0x04>;
-			status = "disabled";
 		};
 
 		dpin@389e58000 {
 			compatible = "apple,t6050-dpin", "apple,dpin";
 			reg = <0x03 0x89e58000 0x00 0x4000>;
 			interrupts = <0x00 0x00 0x6a4 0x04>;
-			status = "disabled";
 		};
 
 		dpin@389e68000 {
 			compatible = "apple,t6050-dpin", "apple,dpin";
 			reg = <0x03 0x89e68000 0x00 0x4000>;
 			interrupts = <0x00 0x00 0x6a9 0x04>;
-			status = "disabled";
 		};
 
 		dpin@389e70000 {
 			compatible = "apple,t6050-dpin", "apple,dpin";
 			reg = <0x03 0x89e70000 0x00 0x4000>;
 			interrupts = <0x00 0x00 0x6aa 0x04>;
-			status = "disabled";
 		};
 	};
 
