@@ -13,6 +13,7 @@
 #define T6050_ATC2_USB4_ROUTER
 #include "t6050-atc2-usb4.dtsi"
 #include "t6050-studio-audio.dtsi"
+#include "t6050-j775d-front.dtsi"
 
 / {
 	compatible = "apple,j775d", "apple,t6050", "apple,arm-platform";
