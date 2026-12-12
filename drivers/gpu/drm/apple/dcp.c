@@ -13326,6 +13326,8 @@ static int dcp_s2r_ext_suspend(struct apple_dcp *dcp)
 
 	dcp_drain_for_sleep(dcp);
 	cancel_delayed_work_sync(&dcp->swap_watchdog_wq);
+	if (!external && dcp->fw_compat == DCP_FIRMWARE_V_27_0)
+		iomfb_edr_wind_down_v27(dcp);
 	iomfb_pause_presentation(dcp, true);
 	dcp_typec_end_unplugged_for_sleep(dcp);
 	if (iomfb_queue_settle(dcp, msecs_to_jiffies(500))) {
@@ -14692,6 +14694,8 @@ static void dcp_ext_idle_off_work(struct work_struct *work)
 
 	dcp_drain_for_sleep(dcp);
 	cancel_delayed_work_sync(&dcp->swap_watchdog_wq);
+	if (!external && dcp->fw_compat == DCP_FIRMWARE_V_27_0)
+		iomfb_edr_wind_down_v27(dcp);
 	iomfb_pause_presentation(dcp, true);
 	if (iomfb_queue_settle(dcp, msecs_to_jiffies(500))) {
 		iomfb_pause_presentation(dcp, false);
@@ -18590,6 +18594,8 @@ static int dcp_t6041_stop_dev(struct apple_dcp *dcp, bool external, bool recommi
 	if (relink)
 		dcp_ext_link_down(dcp);
 	cancel_delayed_work_sync(&dcp->swap_watchdog_wq);
+	if (!external && dcp->fw_compat == DCP_FIRMWARE_V_27_0)
+		iomfb_edr_wind_down_v27(dcp);
 	iomfb_pause_presentation(dcp, true);
 	iomfb_queue_settle(dcp, msecs_to_jiffies(500));
 	if (v27_ext)
@@ -18665,8 +18671,6 @@ static int dcp_t6041_stop_dev(struct apple_dcp *dcp, bool external, bool recommi
 								      DCP_EXT_D572_MS :
 								      DCP_S2R_D572_TIMEOUT_MS);
 
-				if (dcp->fw_compat == DCP_FIRMWARE_V_27_0)
-					iomfb_edr_wind_down_v27(dcp);
 				WRITE_ONCE(dcp->s2r_dart_err, 0);
 				if (!bound_d572) {
 					reinit_completion(&dcp->s2r_dart_done);
