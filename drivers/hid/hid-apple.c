@@ -19,6 +19,7 @@
 
 #include <linux/device.h>
 #include <linux/hid.h>
+#include <linux/hid-apple-ta.h>
 #include <linux/jiffies.h>
 #include <linux/module.h>
 #include <linux/slab.h>
@@ -127,6 +128,7 @@ struct apple_sc {
 	DECLARE_BITMAP(pressed_numlock, KEY_CNT);
 	struct timer_list battery_timer;
 	struct apple_sc_backlight *backlight;
+	struct apple_ta_device *ta;
 };
 
 struct apple_key_translation {
@@ -1062,6 +1064,9 @@ static int apple_probe(struct hid_device *hdev,
 			goto out_err;
 	}
 
+	if (hdev->bus == BUS_BLUETOOTH)
+		asc->ta = apple_ta_bt_attach(hdev);
+
 	return 0;
 
 out_err:
@@ -1076,6 +1081,10 @@ static void apple_remove(struct hid_device *hdev)
 {
 	struct apple_sc *asc = hid_get_drvdata(hdev);
 
+	if (asc->ta) {
+		apple_ta_bt_detach(asc->ta);
+		asc->ta = NULL;
+	}
 	if (asc->quirks & APPLE_RDESC_BATTERY)
 		timer_delete_sync(&asc->battery_timer);
 	if (asc->backlight)
@@ -1333,11 +1342,25 @@ static bool apple_match(struct hid_device *hdev, bool ignore_special_driver)
 	return true;
 }
 
+static int apple_raw_event(struct hid_device *hdev, struct hid_report *report,
+			   u8 *data, int size)
+{
+	struct apple_sc *asc = hid_get_drvdata(hdev);
+
+	if (asc && asc->ta && size >= 1 &&
+	    (data[0] == 0x20 || data[0] == 0x21 || data[0] == 0x22)) {
+		apple_ta_bt_report(asc->ta, data, size);
+		return 1;
+	}
+	return 0;
+}
+
 static struct hid_driver apple_driver = {
 	.name = "apple",
 	.id_table = apple_devices,
 	.match = apple_match,
 	.report_fixup = apple_report_fixup,
+	.raw_event = apple_raw_event,
 	.probe = apple_probe,
 	.remove = apple_remove,
 	.event = apple_event,
