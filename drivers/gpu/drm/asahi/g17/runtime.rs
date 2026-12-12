@@ -4123,14 +4123,14 @@ impl Backend {
         Some((frontier, native, holds, cross_qid_mask))
     }
 
-    /// Resolves same-VM, same-execution single-member firmware sources lock-free for an M5 render
-    /// consumer's tiling kick. Multi-member, unpublished, cross-epoch, non-M5, or cross-execution
+    /// Resolves same-VM, same-execution firmware sources lock-free for an M5 or T6041 render
+    /// consumer's tiling kick. Unpublished, cross-epoch, disallowed, or cross-execution
     /// sources return `None` so the device-mutex path (`publish_render`) handles them.
     pub(super) fn resolve_direct_render_sources(
         &self,
         port: &super::port::Port,
         generation: u64,
-        m5: bool,
+        allow_render_inputs: bool,
         sources: &super::sync_input::Sources,
     ) -> Option<(
         [super::fw::kick::KickDependency; super::queue::render::RENDER_INPUT_SOURCES_MAX],
@@ -4140,7 +4140,7 @@ impl Backend {
         u64,
         u64,
     )> {
-        if !m5 {
+        if !allow_render_inputs {
             return None;
         }
         let consumer_share = self.context.execution_share_id();

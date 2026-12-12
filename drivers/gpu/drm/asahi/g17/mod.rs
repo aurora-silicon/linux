@@ -25,7 +25,7 @@ pub(crate) mod availability;
 mod buffer;
 mod calibration;
 mod channel;
-mod command;
+pub(crate) mod command;
 pub(crate) use command::Attachments;
 // M5 render encodings, reached only once the M5 render runtime is wired.
 #[allow(dead_code)]
@@ -42,7 +42,7 @@ mod trace;
 pub(crate) use dependency::inherited_error;
 mod capacity;
 mod event;
-mod feed;
+pub(crate) mod feed;
 mod fence;
 mod freelist;
 pub(crate) mod fw;
@@ -276,6 +276,12 @@ pub(crate) struct Config {
     pub(crate) max_mesh_workgroups: u32,
     /// The firmware builds this SoC runs.
     pub(crate) firmware: fw::variant::Firmware,
+    /// Per-SoC host CPU feed and completion-receive policy.
+    pub(crate) feed_policy: &'static feed::Policy,
+    /// Allow non-M5 render pairs to publish firmware source snapshots and resolve cross-queue
+    /// firmware render barriers when queues share a UAT execution context
+    /// (`execution_share_id != 0`).
+    pub(crate) firmware_render_barriers: bool,
     /// Layouts of the command buffers that follow the GPU's core layout.
     pub(crate) core_layout: CoreLayout,
 }
@@ -1157,10 +1163,11 @@ impl Firmware {
     ) -> Result {
         // The performance-controller demand follows the requested effort; the firmware is
         // given, and the state records, the published value (InitData::submission_effort).
+        let bound = state.bound() || (shared.feed.waited_counts_as_bound() && state.waited());
         let published = init.submission_effort(
             effort,
             state.waited(),
-            state.bound(),
+            bound,
             state.compute_waited(),
         );
         port.set_effort_full(effort == power::FULL_EFFORT);
@@ -1275,10 +1282,12 @@ impl Firmware {
             return None;
         }
         let (configured_ms, user_overridden) = power::idle_hold_policy();
+        let bound = self.effort.bound()
+            || (self.primary.state.shared.feed.waited_counts_as_bound() && self.effort.waited());
         let hold_ms = power::effective_idle_hold_ms(
             configured_ms,
             self.init.uses_base_for_light_work() && !user_overridden,
-            self.effort.bound(),
+            bound,
             self.effort.compute_waited(),
         );
         for _ in 0..2 {
@@ -1447,6 +1456,7 @@ struct Shared {
     /// Shutdown removes this owning backedge after joining device work.
     #[pin]
     drm: Mutex<Option<AsahiDevRef>>,
+    firmware_render_barriers: bool,
     clusters: u32,
     active_cores: u32,
     variant: &'static fw::Variant,
@@ -2349,6 +2359,8 @@ impl Gpu {
             fw::m5::pool::select_render_pool(board);
             thermal::select_board(board);
             pairs::select_board(board);
+        } else if variant.multi_pair_render && id.num_clusters >= 4 {
+            pairs::select_clusters(id.num_clusters);
         }
 
         let geometry = mmu::UatGeometry {
@@ -2379,11 +2391,7 @@ impl Gpu {
         // Firmware command timestamps count the system time base at its own 24 MHz, not at
         // the CPU counter's rate (CNTFRQ_EL0 is 1 GHz on T6040 and T8140).
         let feed = feed::Feed::new(
-            if m5 {
-                &feed::Policy::M5
-            } else {
-                &feed::Policy::DEFAULT
-            },
+            cfg.feed_policy,
             crate::hw::t8140::resources::COMMAND_TIMESTAMP_HZ,
         )?;
         let alternate = cfg.core_layout.cores.is_some_and(|(clusters, cores)| {
@@ -2430,6 +2438,7 @@ impl Gpu {
             pin_init!(Shared {
                 drm <- new_mutex!(Some(dev.into()), "g17::Shared::drm"),
                 dev: dev.as_ref().as_ref().into(),
+                firmware_render_barriers: cfg.firmware_render_barriers,
                 clusters: id.num_clusters,
                 active_cores,
                 variant,
@@ -2547,7 +2556,7 @@ impl Gpu {
             .port
             .store(Arc::as_ptr(&firmware.port).cast_mut(), Ordering::Release);
         *gpu.shared.state.lock() = Some(firmware);
-        if m5 && submits {
+        if submits {
             let raw = Arc::into_raw(gpu.shared.clone()).cast_mut().cast();
             // SAFETY: `raw` is a valid `Arc<Shared>` reference released in `stop_rt_events()`.
             let rt = unsafe { asahi_g17_rt_events_create(rt_events_thunk, raw) };
@@ -3377,6 +3386,9 @@ impl gpu::Gpu for Gpu {
         // The M5 command set reports it with M5_FEATURES.
         if !variant.m5_commands && variant.render_stage_prefixes {
             params.features |= crate::file::DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2;
+        }
+        if !variant.m5_commands && variant.whole_attachment_renders {
+            params.features |= crate::file::DRM_ASAHI_FEATURE_WHOLE_ATTACHMENT_RENDERS;
         }
         if !variant.m5_commands && variant.max_tile_buffer >= command::TILE_BUFFER_48K {
             params.features |= crate::file::DRM_ASAHI_FEATURE_TILE_BUFFER_48K;

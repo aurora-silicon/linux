@@ -157,6 +157,7 @@ struct Variant {
     fragment_busy: bool,
     few_primitives: bool,
     render_stage_prefixes: bool,
+    whole_attachment_renders: bool,
     max_tile_buffer: u64,
     render_ray_query: bool,
 }
@@ -214,6 +215,7 @@ fn mock_gpu(chip_id: u32, m5_commands: bool) -> Gpu {
                 fragment_busy: false,
                 few_primitives: true,
                 render_stage_prefixes: true,
+                whole_attachment_renders: chip_id == 0x6041 && !m5_commands,
                 max_tile_buffer: command::TILE_BUFFER_48K,
                 render_ray_query: true,
             },
