@@ -243,9 +243,6 @@ RULES = [
      r'const (REGISTERS_V27_2\w*): &\[RegisterV27_2\]',
      'COMPUTED', f'{OWNER}: SGX-relative, physical and host-placed SGX slots bound by '
      'gpu-regslot-check.py; slot 0 on G13G/G14G and the active MCC set come from the ADT at boot (live)', 'ipsw'),
-    ('PMP SRAM keep windows', 'linux', r'drivers/soc/apple/pmp\.rs$',
-     r'(sram_backup)\s*:',
-     'COMPUTED', f'{OWNER}: pmp stage (__DATA window per image); generator not written', 'ipsw'),
     ('Sleep: PMGR power-state lists', 'linux', r'drivers/soc/apple/sleep(?:-t\d+[\w-]*)?\.[ch]$',
      r'^static const u32 (t\d+\w*_ps\w*_all)\[\]',
      'PLANNED', f'{OWNER}: bind in sleep-adt-check.py (add the SoC\'s boards to sleep-adt.json) or sleep-dt-check.py',
@@ -302,6 +299,22 @@ DRIVER_OWN = {
 }
 
 IMAGE_AREA = 'GPU loaded-image sizes and segment VAs (per driver block)'
+
+
+def pmp_rows(root):
+    """Report each explicit sleep range under its own driver profile."""
+    pmp = module('pmp-window-check')
+    src, trees = pmp.sources(root)
+    _, bound = pmp.check(src, trees, json.loads(pmp.FACTS.read_text()))
+    rows = []
+    for name, line, _ in pmp.profiles(src):
+        done = name in bound
+        rows.append({'area': 'PMP SRAM keep windows', 'repo': 'linux', 'path': pmp.DRIVER,
+                     'symbol': name, 'lines': [line], 'input': 'ipsw',
+                     'status': 'GENERATED' if done else 'COMPUTED',
+                     'note': 'bound by pmp-window-check.py' if done else
+                     f'{OWNER}: compare the fallback with the PMP data window for each release'})
+    return rows
 
 
 def image_rows():
@@ -486,6 +499,7 @@ def scan(roots):
     fold_gates(rows)
     if 'linux' in listing:
         rows += image_rows()
+        rows += pmp_rows(roots['linux'])
     return rows
 
 
