@@ -37,6 +37,7 @@ BINDINGS = [
     ('hw/t8103.rs', 'REGISTERS_V27_2', '26B123', 'G13G', 't8103'),
     ('hw/t8112.rs', 'REGISTERS_V27_2', '26B123', 'G14G', 't8112'),
     ('hw/t602x.rs', 'REGISTERS_V27_2_T6020', '26B123', 'G14X', 't6020'),
+    ('hw/t602x.rs', 'REGISTERS_V27_2_T6021', '26B123', 'G14X', 't6021'),
 ]
 
 # Classes whose slot 0 (AIC software interrupt) the host takes from the ADT.
