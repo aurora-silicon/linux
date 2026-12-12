@@ -38,6 +38,8 @@ SOURCE_EDITS = {
     'commented-row': (r'\{ "26B123", [^}]*AVE_FW_TEXT_CRC_T8112_26B123[^}]*\},', r'/* \g<0> */'),
     'literal-crc': (r'(struct ave_variant ave_t8112 = \{[^}]*\.text_crc = )0x\w+,', r'\g<1>0x1,'),
     'missing-size': (r'(struct ave_variant ave_t6022 = \{[^}]*)\.fw_text_size = 0x\w+,', r'\1'),
+    'conflicting-crc': (r'(\{ "25G83", 0x128000, 0x128000, )0 \}', r'\1AVE_FW_TEXT_CRC_T6040_25G83 }'),
+    'missing-zero': (r'(\{ "25G83", 0x14c000, 0x130000, )0,', r'\1AVE_FW_TEXT_CRC_T6041_25G83,'),
     'size-selected': (r'(\{ "25G83", 0x14c000, )0x12c000, 0,', r'\g<1>0x128000, 0,'),
 }
 

@@ -83,8 +83,11 @@ def check(builds, header, source, *, emitted=False):
         if not emitted and key in SIZE_TABLES:
             table = tables.get(SIZE_TABLES[key], '')
             sizes = re.findall(r'\{\s*"(\w+)",\s*(0x[\da-fA-F]+),\s*(0x[\da-fA-F]+),\s*0\s*[,}]', table)
-            mine = [(name, text, data, key) for name, text, data in sizes
-                    if (name, int(text, 16), int(data, 16)) == (b['build'], b['text'], b['data'])]
+            # A size-selected row and every explicit reference must each agree.
+            selected = [(name, text, data, key) for name, text, data in sizes
+                        if (name, int(text, 16), int(data, 16)) == (b['build'], b['text'], b['data'])]
+            assert len(selected) == 1, f'{key}: expected one size-selected row in {SIZE_TABLES[key]}'
+            mine.extend(selected)
         for name, text, data, _ in mine:
             assert name == b['build'], f"{b['define']}: row names build {name}"
             assert (int(text, 16), int(data, 16)) == (b['text'], b['data']), \

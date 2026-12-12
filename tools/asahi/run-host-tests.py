@@ -1307,6 +1307,8 @@ SUITES = [
     ('fwabi-ave-gen-literal-crc', FWABI, ['python3', '-I', '-B', 'ave-fw-gen-tests.py', '--mutation', 'literal-crc'], KILL),
     ('fwabi-ave-gen-missing-size', FWABI, ['python3', '-I', '-B', 'ave-fw-gen-tests.py', '--mutation', 'missing-size'], KILL),
     ('fwabi-ave-gen-size-selected', FWABI, ['python3', '-I', '-B', 'ave-fw-gen-tests.py', '--mutation', 'size-selected'], KILL),
+    ('fwabi-ave-gen-conflicting-crc', FWABI, ['python3', '-I', '-B', 'ave-fw-gen-tests.py', '--mutation', 'conflicting-crc'], KILL),
+    ('fwabi-ave-gen-missing-zero', FWABI, ['python3', '-I', '-B', 'ave-fw-gen-tests.py', '--mutation', 'missing-zero'], KILL),
     ('fwabi-isp-gen', FWABI, ['python3', '-I', '-B', 'isp-fw-gen-tests.py']),
     ('fwabi-isp-gen-fact-opcode', FWABI, ['python3', '-I', '-B', 'isp-fw-gen-tests.py', '--mutation', 'fact-opcode'], KILL),
     ('fwabi-isp-gen-fact-size', FWABI, ['python3', '-I', '-B', 'isp-fw-gen-tests.py', '--mutation', 'fact-size'], KILL),
