@@ -5835,6 +5835,213 @@ bool dcp_edr_live(struct platform_device *pdev)
 	return dcp_panel_edr_supported(platform_get_drvdata(pdev));
 }
 
+#define DCP_IOMFB_BLOCK_COLOR_CURVE	0x34U
+#define DCP_IOMFB_COLOR_CURVE_SIZE	0x290U
+#define DCP_IOMFB_COLOR_CURVE_VERSION	1U
+#define DCP_IOMFB_BLOCK_MAX_DATA	4096U
+
+/* The arguments the IOMFB block get and set calls both start with. */
+struct dcp_iomfb_block_args {
+	__le64 task;
+	__le32 block_type;
+	__le32 block_index;
+	__le64 params[8];
+	__le32 param_count;
+} __packed;
+
+struct dcp_iomfb_get_block_req {
+	struct dcp_iomfb_block_args args;
+	__le64 data_size;
+} __packed;
+
+struct dcp_iomfb_get_block_resp {
+	u8 data[DCP_IOMFB_BLOCK_MAX_DATA];
+	__le32 status;
+} __packed;
+
+struct dcp_iomfb_set_block_req {
+	struct dcp_iomfb_block_args args;
+	u8 data[DCP_IOMFB_BLOCK_MAX_DATA];
+	__le64 data_size;
+	u8 reserved[16];
+} __packed;
+
+static_assert(sizeof(struct dcp_iomfb_get_block_req) == 0x5c);
+static_assert(sizeof(struct dcp_iomfb_get_block_resp) == 0x1004);
+static_assert(sizeof(struct dcp_iomfb_set_block_req) == 0x106c);
+static_assert(offsetof(struct dcp_iomfb_set_block_req, data_size) == 0x1054);
+
+/*
+ * One block call on its own IOMFB transaction, with the references of
+ * dcp_v27_set_cm_mode(): the transaction's release owns one and the caller
+ * the other, so a reply that comes after the wait gave up lands in memory
+ * the transaction still owns.  @buf holds the request, then the reply.
+ */
+struct dcp_block_rpc {
+	struct iomfb_transaction transaction;
+	struct kref ref;
+	struct completion done;
+	const struct dcp_method_entry *method;
+	u32 in_len;
+	u32 out_len;
+	bool replied;
+	u8 buf[];
+};
+
+static void dcp_block_rpc_free(struct kref *ref)
+{
+	kfree(container_of(ref, struct dcp_block_rpc, ref));
+}
+
+static void dcp_block_rpc_release(struct iomfb_transaction *transaction)
+{
+	struct dcp_block_rpc *rpc =
+		container_of(transaction, struct dcp_block_rpc, transaction);
+
+	kref_put(&rpc->ref, dcp_block_rpc_free);
+}
+
+static void dcp_block_rpc_done(struct apple_dcp *dcp, void *out, void *cookie)
+{
+	struct dcp_block_rpc *rpc = cookie;
+
+	if (out) {
+		memcpy(rpc->buf + rpc->in_len, out, rpc->out_len);
+		WRITE_ONCE(rpc->replied, true);
+	}
+	complete(&rpc->done);
+}
+
+static void dcp_block_rpc_start(struct apple_dcp *dcp,
+				struct iomfb_transaction *transaction)
+{
+	struct dcp_block_rpc *rpc =
+		container_of(transaction, struct dcp_block_rpc, transaction);
+
+	/* A send that did not go out is unwound and gets no callback. */
+	if (dcp_push_context(dcp, dcp_call_context(dcp, false), rpc->method,
+			     rpc->in_len, rpc->out_len, rpc->buf,
+			     dcp_block_rpc_done, rpc, true))
+		complete(&rpc->done);
+}
+
+static int dcp_block_call(struct apple_dcp *dcp, enum dcpep_method method,
+			  const void *in, u32 in_len, void *out, u32 out_len)
+{
+	struct dcp_block_rpc *rpc;
+	int ret;
+
+	rpc = kzalloc_flex(*rpc, buf, in_len + out_len);
+	if (!rpc)
+		return -ENOMEM;
+	kref_init(&rpc->ref);
+	init_completion(&rpc->done);
+	rpc->transaction.start = dcp_block_rpc_start;
+	rpc->transaction.release = dcp_block_rpc_release;
+	rpc->method = &dcp->v27_methods[method];
+	rpc->in_len = in_len;
+	rpc->out_len = out_len;
+	memcpy(rpc->buf, in, in_len);
+	kref_get(&rpc->ref);
+	ret = iomfb_queue(dcp, &rpc->transaction);
+	if (ret)
+		dcp_block_rpc_release(&rpc->transaction);
+	else if (!wait_for_completion_timeout(&rpc->done, msecs_to_jiffies(500)))
+		ret = -ETIMEDOUT;
+	else if (!READ_ONCE(rpc->replied))
+		ret = -EIO;
+	else
+		memcpy(out, rpc->buf + in_len, out_len);
+	kref_put(&rpc->ref, dcp_block_rpc_free);
+	return ret;
+}
+
+/* Layer 0, slot 0 of the colour curve block, for the channels in @mask. */
+static void dcp_layer0_curve_args(struct dcp_iomfb_block_args *args, u64 mask)
+{
+	args->block_type = cpu_to_le32(DCP_IOMFB_BLOCK_COLOR_CURVE);
+	args->params[2] = cpu_to_le64(mask);
+	args->param_count = cpu_to_le32(4);
+}
+
+/* Write an empty curve, its version word alone, to the channels in @mask. */
+static int dcp_set_layer0_curve(struct apple_dcp *dcp, u64 mask)
+{
+	struct dcp_iomfb_set_block_req *req __free(kfree) = kzalloc_obj(*req);
+	__le32 status;
+	int ret;
+
+	if (!req)
+		return -ENOMEM;
+	dcp_layer0_curve_args(&req->args, mask);
+	put_unaligned_le32(DCP_IOMFB_COLOR_CURVE_VERSION, req->data);
+	req->data_size = cpu_to_le64(DCP_IOMFB_COLOR_CURVE_SIZE);
+	ret = dcp_block_call(dcp, dcpep_v27_set_block_a119, req, sizeof(*req),
+			     &status, sizeof(status));
+	if (ret)
+		return ret;
+	return status ? -EREMOTEIO : 0;
+}
+
+/*
+ * A built-in panel with EDR headroom can come up with a colour curve on
+ * layer 0, restored from persistent display settings.  While it is active
+ * the firmware runs PQ surfaces through that SDR curve scaled by 100
+ * instead of its own PQ EOTF, and HDR output above about 10 nits clips to
+ * white.  Read layer 0 slot 0 of the curve block; if it holds an active
+ * curve (version 1, non-zero type), write an empty curve to all three
+ * channels (mask 7) and then to the first alone (mask 1).  The firmware
+ * then treats the layer as having no curve and uses the surface's own
+ * EOTF; the panel's calibration is left alone.
+ *
+ * Done once per firmware session (dcp->panel_curve_checked), so a failing
+ * call is not repeated on every frame.  Only queue pipes serialise the
+ * calls against swaps, and only the 27.2 table names them.
+ */
+VISIBLE_IF_KUNIT int dcp_panel_clear_layer0_curve(struct apple_dcp *dcp)
+{
+	struct dcp_iomfb_get_block_resp *resp __free(kfree) = NULL;
+	struct dcp_iomfb_get_block_req *req __free(kfree) = NULL;
+	u32 curve_type;
+	int ret;
+
+	if (!dcp_panel_edr_supported(dcp) || !iomfb_uses_queue(dcp) ||
+	    !dcp->v27_methods ||
+	    !dcp->v27_methods[dcpep_v27_get_block_a120].tag[0] ||
+	    READ_ONCE(dcp->panel_curve_checked))
+		return 0;
+	WRITE_ONCE(dcp->panel_curve_checked, true);
+
+	req = kzalloc_obj(*req);
+	resp = kzalloc_obj(*resp);
+	if (!req || !resp)
+		return -ENOMEM;
+	dcp_layer0_curve_args(&req->args, 7);
+	req->data_size = cpu_to_le64(DCP_IOMFB_COLOR_CURVE_SIZE);
+	ret = dcp_block_call(dcp, dcpep_v27_get_block_a120, req, sizeof(*req),
+			     resp, sizeof(*resp));
+	if (!ret && resp->status)
+		ret = -EREMOTEIO;
+	if (ret)
+		goto fail;
+
+	curve_type = get_unaligned_le32(resp->data + 8);
+	if (get_unaligned_le32(resp->data) != DCP_IOMFB_COLOR_CURVE_VERSION ||
+	    !curve_type)
+		return 0;
+	ret = dcp_set_layer0_curve(dcp, 7) ?: dcp_set_layer0_curve(dcp, 1);
+	if (ret)
+		goto fail;
+	dev_info(dcp->dev,
+		 "cleared inherited layer-0 color curve (type %u) for panel EDR\n",
+		 curve_type);
+	return 0;
+
+fail:
+	dev_warn(dcp->dev, "layer-0 color curve not cleared: %d\n", ret);
+	return ret;
+}
+
 /* Follow a colour state change that dcp_edr_live() let through without a mode set. */
 static void dcp_edr_sync(struct apple_dcp *dcp, struct drm_crtc *crtc,
 			 struct drm_atomic_commit *commit)
@@ -5845,6 +6052,8 @@ static void dcp_edr_sync(struct apple_dcp *dcp, struct drm_crtc *crtc,
 		return;
 	edr = dcp_crtc_eotf(dcp, crtc, commit) == HDMI_EOTF_SMPTE_ST2084 &&
 	      dcp_crtc_bt2020(dcp, crtc, commit);
+	if (edr)
+		dcp_panel_clear_layer0_curve(dcp);
 	if (edr == dcp->output_edr)
 		return;
 	dev_dbg(dcp->dev, "EDR %s without a mode set\n", edr ? "on" : "off");
@@ -6691,8 +6900,11 @@ static int dcp_crtc_modeset(struct drm_crtc *crtc,
 			  dcp->fw_compat);
 		break;
 	}
-	if (!ret)
+	if (!ret) {
 		WRITE_ONCE(dcp->hdmi_link_settled, true);
+		if (dcp->output_edr)
+			dcp_panel_clear_layer0_curve(dcp);
+	}
 
 	action = dcp_mode_finish(&dcp->mode_state, !ret, dcp->connector ?
 				&dcp->connector->connected : NULL);
