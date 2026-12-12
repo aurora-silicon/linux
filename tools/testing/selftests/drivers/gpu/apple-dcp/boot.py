@@ -235,6 +235,7 @@ def _v27_prelude(root):
                'static inline bool apple_t6041_dcp_any_v27_2(',
                'static inline bool apple_t6041_dcp_v27_2(',
                'static inline bool apple_t6041_dcpext_v27_2(',
+               'static inline bool apple_t6031_dcp_any_v27_2(',
                'static inline bool apple_t6031_dcp_v27_2(',
                'static inline bool\napple_t6031_dcpext_v27_2_for_internal(',
                'static inline bool apple_t6031_dcpext_v27_2(',
@@ -305,6 +306,8 @@ struct device_node {
     u32 dcp_ready;
     bool has_dcpext_ready;
     u32 dcpext_ready;
+    int t6031_ready_cells;
+    u32 t6031_ready;
 };
 struct device {
     struct device_node *of_node;
@@ -356,6 +359,8 @@ static int of_property_count_u32_elems(const struct device_node *np, const char 
         return np->fw_cells;
     if (!strcmp(name, "apple,firmware-compat"))
         return np->compat_cells;
+    if (!strcmp(name, "apple,t6031-dcpext-firmware-ready"))
+        return np->t6031_ready_cells;
     return -1;
 }
 static int of_property_read_variable_u32_array(const struct device_node *np, const char *name,
@@ -408,6 +413,10 @@ static bool of_property_present(const struct device_node *np, const char *name)
 static bool apple_t8122_25g83_board(void) { return false; }
 static int of_property_read_u32(const struct device_node *np, const char *name, u32 *out)
 {
+    if (np && !strcmp(name, "apple,t6031-dcpext-firmware-ready") && np->t6031_ready_cells > 0) {
+        *out = np->t6031_ready;
+        return 0;
+    }
     if (np && !strcmp(name, "apple,t8132-dcp-firmware-ready") && np->has_dcp_ready) {
         *out = np->dcp_ready;
         return 0;
@@ -812,6 +821,70 @@ int main(void)
     puts("PASS T8132 M4 backend only on its firmware path; a T8132 dcpext on the 27.2 image runs the 27.2 table on any board");
     puts("PASS T8132 internal DCP with the 27.2 image and its firmware-27 clocks runs the 27.2 table; without them nothing changes");
     puts("PASS T8132 internal DCP on the 27.2 image joins the DRM device on any board; off the M4 path nothing else does");
+    return 0;
+}
+'''
+
+
+def t6031_dcpext_v27_admission(root):
+    return _v27_prelude(root) + r'''
+static struct device_node ext;
+static const struct apple_dcp_hw_data hw;
+static struct device dev = { .of_node = &ext, .hw = &hw };
+
+static void expect(bool admitted)
+{
+    assert(apple_t6031_dcpext_v27_2(&ext) == admitted);
+    assert(dcp_check_firmware_version(&dev) ==
+           (admitted ? DCP_FIRMWARE_V_27_0 : DCP_FIRMWARE_UNKNOWN));
+    assert(!of_node_refs);
+}
+
+int main(void)
+{
+    struct device_node internal = {
+        .compatible = "apple,t6031-dcp", .uuid = APPLE_T6031_DCP_26B123_UUID,
+        .uuid_count = 1, .fw = { 27, 2, 0 }, .fw_cells = 3,
+        .compat = { 27, 2, 0 }, .compat_cells = 3,
+    };
+
+    ext = internal;
+    ext.compatible = "apple,t6031-dcpext";
+    of_nodes[0] = &ext;
+    /* The UUID can survive withdrawal of the reservation. */
+    expect(false);
+    ext.t6031_ready_cells = 1;
+    ext.t6031_ready = 1;
+    expect(true);
+    ext.uuid = APPLE_T6031_DCP_26B131_UUID;
+    expect(true);
+    ext.t6031_ready = 2;
+    expect(true);
+    ext.t6031_ready = 0; expect(false);
+    ext.t6031_ready = 3; expect(false);
+    ext.t6031_ready = 1;
+    ext.t6031_ready_cells = 2; expect(false);
+    ext.t6031_ready_cells = 1;
+    ext.uuid_count = 0; expect(false);
+    ext.uuid_count = 2; expect(false);
+    ext.uuid_count = 1;
+    ext.uuid = APPLE_T8122_DCP_26B131_UUID; expect(false);
+    ext.uuid = APPLE_T6031_DCP_26B123_UUID;
+    ext.fw[1] = 0; expect(false);
+    ext.fw[1] = 2;
+    ext.compat[2] = 1; expect(false);
+    ext.compat[2] = 0;
+    expect(true);
+
+    /* An internal DCP takes precedence even if its handoff is incomplete. */
+    of_nodes[1] = &internal;
+    internal.uuid_count = 0; expect(false);
+    internal.uuid_count = 1;
+    ext.uuid_count = 0;
+    ext.t6031_ready_cells = 0;
+    expect(true);
+    ext.fw_cells = 2; expect(false);
+    puts("PASS T6031 external image selection with and without an internal DCP");
     return 0;
 }
 '''

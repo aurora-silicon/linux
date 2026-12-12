@@ -109,6 +109,7 @@ def main():
         ('boot', 'syslog-policy', boot.syslog, ((),), ()),
         ('boot', 'v27-panel-handoff', boot.v27_panel_handoff, ((),), ()),
         ('boot', 't6041-v27-admission', boot.t6041_v27_admission, ((),), ()),
+        ('boot', 't6031-dcpext-v27-admission', boot.t6031_dcpext_v27_admission, ((),), ()),
         ('boot', 't8122-dcpext-v27-admission', boot.t8122_dcpext_v27_admission, ((),), ()),
         ('boot', 'v27-tag-translation', boot.v27_tag_translation, ((),), ()),
         ('edid', 'dpavserv-start', edid.startup, ((),), ()),
