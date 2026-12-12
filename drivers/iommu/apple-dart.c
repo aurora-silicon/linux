@@ -5180,6 +5180,7 @@ static struct iommu_group *apple_dart_device_group(struct device *dev)
 	struct apple_dart_master_cfg *group_master_cfg;
 	struct iommu_group *group = NULL;
 	struct iommu_group *res = ERR_PTR(-EINVAL);
+	bool seen = false;
 
 	mutex_lock(&apple_dart_groups_lock);
 
@@ -5188,11 +5189,11 @@ static struct iommu_group *apple_dart_device_group(struct device *dev)
 			struct iommu_group *stream_group =
 				stream_map->dart->sid2group[sid];
 
-			if (group && group != stream_group) {
-				res = ERR_PTR(-EINVAL);
+			/* An unassigned first stream must match the rest too. */
+			if (seen && group != stream_group)
 				goto out;
-			}
 
+			seen = true;
 			group = stream_group;
 		}
 	}
@@ -5209,9 +5210,10 @@ static struct iommu_group *apple_dart_device_group(struct device *dev)
 #endif
 		group = generic_device_group(dev);
 
-	res = ERR_PTR(-ENOMEM);
-	if (!group)
+	if (IS_ERR(group)) {
+		res = group;
 		goto out;
+	}
 
 	group_master_cfg = iommu_group_get_iommudata(group);
 	if (group_master_cfg) {
@@ -5220,16 +5222,15 @@ static struct iommu_group *apple_dart_device_group(struct device *dev)
 		ret = apple_dart_merge_master_cfg(group_master_cfg, cfg);
 		if (ret) {
 			dev_err(dev, "Failed to merge DART IOMMU groups.\n");
-			iommu_group_put(group);
 			res = ERR_PTR(ret);
-			goto out;
+			goto put_group;
 		}
 	} else {
 		group_master_cfg = kmemdup(cfg, sizeof(*group_master_cfg),
 					   GFP_KERNEL);
 		if (!group_master_cfg) {
-			iommu_group_put(group);
-			goto out;
+			res = ERR_PTR(-ENOMEM);
+			goto put_group;
 		}
 
 		iommu_group_set_iommudata(group, group_master_cfg,
@@ -5244,6 +5245,12 @@ static struct iommu_group *apple_dart_device_group(struct device *dev)
 
 out:
 	mutex_unlock(&apple_dart_groups_lock);
+	return res;
+
+put_group:
+	/* apple_dart_release_group() takes the same lock on the final put. */
+	mutex_unlock(&apple_dart_groups_lock);
+	iommu_group_put(group);
 	return res;
 }
 
