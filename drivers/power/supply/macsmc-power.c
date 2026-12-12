@@ -698,6 +698,17 @@ static int macsmc_battery_get_capacity_level(struct macsmc_power *power)
 		return POWER_SUPPLY_CAPACITY_LEVEL_NORMAL;
 }
 
+static void macsmc_battery_init_cells(struct macsmc_power *power)
+{
+	u8 cells;
+
+	if (apple_smc_read_u8(power->smc, SMC_KEY(BNCB), &cells) || !cells)
+		return;
+
+	power->num_cells = cells;
+	power->nominal_voltage_mv = MACSMC_NOMINAL_CELL_VOLTAGE_MV * cells;
+}
+
 static u16 macsmc_b0rm_to_mah(struct macsmc_power *power, u16 b0rm)
 {
 	return power->b0rm_native ? b0rm : swab16(b0rm);
@@ -741,6 +752,13 @@ static int macsmc_battery_get_property(struct power_supply *psy,
 	s16 vs16;
 	s32 vs32;
 	bool flag;
+
+	if (!power->num_cells &&
+	    (psp == POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN ||
+	     psp == POWER_SUPPLY_PROP_ENERGY_FULL_DESIGN ||
+	     psp == POWER_SUPPLY_PROP_ENERGY_FULL ||
+	     psp == POWER_SUPPLY_PROP_ENERGY_NOW))
+		return -ENODATA;
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
@@ -1471,8 +1489,7 @@ static int macsmc_power_probe(struct platform_device *pdev)
 		macsmc_read_identity(smc, SMC_KEY(BMDT), power->mfg_date,
 				     sizeof(power->mfg_date));
 
-		apple_smc_read_u8(power->smc, SMC_KEY(BNCB), &power->num_cells);
-		power->nominal_voltage_mv = MACSMC_NOMINAL_CELL_VOLTAGE_MV * power->num_cells;
+		macsmc_battery_init_cells(power);
 
 		/* Enable critical shutdown notifications by reading status once */
 		macsmc_battery_read_bcf0(power, &val32);
