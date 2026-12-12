@@ -8294,6 +8294,7 @@ static bool apple_sleep_ave_boot_cycle_needed(const struct apple_sleep *s)
 	return true;
 }
 
+/* Return 1 after a complete cycle, 0 if skipped, or a negative error. */
 static int apple_sleep_ave_boot_cycle(struct apple_sleep *s)
 {
 	u32 val;
@@ -8310,7 +8311,8 @@ static int apple_sleep_ave_boot_cycle(struct apple_sleep *s)
 		return ret;
 	}
 
-	return apple_sleep_ave_pd_on(&s->ave_pd);
+	ret = apple_sleep_ave_pd_on(&s->ave_pd);
+	return ret ?: 1;
 }
 
 /* The complex as the parent of the encoders' domains, or left to .prepare if none is enabled. */
@@ -8331,11 +8333,12 @@ static int apple_sleep_ave_pd_init(struct apple_sleep *s)
 	 * a cycle actually completes; propagate any timeout through child ref
 	 * cleanup so a failed raise never publishes an active genpd provider.
 	 */
-	if (!apple_sleep_ave_boot_cycled && apple_sleep_ave_boot_cycle_needed(s)) {
+	if (!apple_sleep_ave_boot_cycled) {
 		ret = apple_sleep_ave_boot_cycle(s);
-		if (ret)
+		if (ret < 0)
 			goto err_children;
-		apple_sleep_ave_boot_cycled = true;
+		if (ret > 0)
+			apple_sleep_ave_boot_cycled = true;
 	}
 
 	s->ave_pd.name = "ave_complex";
