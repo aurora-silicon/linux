@@ -136,7 +136,7 @@ ASAHI_TESTS = {
                                    'drop-rate-limit', 'critical-at-boost', 'ignore-fan-failure',
                                    'relax-on-dropout',
                                    'zero-as-headroom', 'zero-loses-clamp',
-                                   'zero-disables-sensor', 'zero-strands-cap',
+                                   'zero-disables-sensor', 'zero-strands-cap', 'idle-loses-clamp',
                                    'replan-every-poll', 'no-failure-retry',
                                    'drop-volt-key',
                                    'drop-floor'), out()),

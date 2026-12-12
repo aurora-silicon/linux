@@ -713,6 +713,10 @@ gp100_clk_update_power_cap_locked(struct gp100_clk *clk, bool force_poll)
 	if (!sustained || clk->hw_max_khz <= sustained)
 		return;
 
+	/* Keep a tighter measured limit until the sensor is probed again. */
+	if (clk->pwr_cap_khz < sustained)
+		return;
+
 	if (clk->cur_khz > sustained) {
 		u32 remain = GP100_PWR_SENSORLESS_BOOST_MS -
 			     min(clk->boost_accum_ms,

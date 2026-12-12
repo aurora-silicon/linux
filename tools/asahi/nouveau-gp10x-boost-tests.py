@@ -63,6 +63,9 @@ def mutate(code, name):
     elif name == "relax-on-dropout":
         old = "clk->pwr_cap_khz = min(clk->pwr_cap_khz, sustained);"
         new = "clk->pwr_cap_khz = sustained;"
+    elif name == "idle-loses-clamp":
+        old = "if (clk->pwr_cap_khz < sustained)"
+        new = "if (false)"
     elif name == "zero-as-headroom":
         old = "if (!uw) {"
         new = "if (false) {"
@@ -211,24 +214,39 @@ static void test_power_dropout(void)
 	struct nvkm_iccsense icc = {
 		.data_valid = true, .rails = true,
 		.power_w_max = 250000, .power_w_crit = 300000,
-		.reading = 300000000,
 	};
 	struct nvkm_device dev = { .iccsense = &icc };
-	struct gp100_clk c = mk();
+	struct gp100_clk c;
 
-	c.base.subdev.device = &dev;
-	c.pwr_sensor_ok = true;
-	c.cur_khz = HWMAX;
-	gp100_clk_update_power_cap_locked(&c, true);
-	assert(c.pwr_cap_khz == BASE);
+	/* Lose telemetry either side of the critical step-down. */
+	for (int settled = 0; settled < 2; settled++) {
+		c = mk();
+		c.base.subdev.device = &dev;
+		c.pwr_sensor_ok = true;
+		c.cur_khz = HWMAX;
+		icc.reading = 300000000;
+		gp100_clk_update_power_cap_locked(&c, true);
+		assert(c.pwr_cap_khz == BASE);
 
-	/* The next poll fails before the critical step-down takes effect. */
-	icc.reading = -1;
-	gp100_clk_update_power_cap_locked(&c, true);
-	assert(!c.pwr_sensor_ok && c.pwr_cap_khz == BASE);
-	c.cur_khz = BASE;
-	gp100_clk_update_power_cap_locked(&c, false);
-	assert(c.pwr_cap_khz == BASE);
+		if (settled)
+			c.cur_khz = BASE;
+		icc.reading = -1;
+		gp100_clk_update_power_cap_locked(&c, true);
+		assert(!c.pwr_sensor_ok && c.pwr_cap_khz == BASE);
+		c.cur_khz = BASE;
+		gp100_clk_update_power_cap_locked(&c, false);
+		assert(c.pwr_cap_khz == BASE);
+
+		/* Idle can recharge a burst, but cannot prove headroom. */
+		c.cur_khz = SPPLL0;
+		fake_step_ms = GP100_PWR_MAX_TICK_MS;
+		for (u32 ms = 0; ms < GP100_PWR_SENSORLESS_BOOST_MS;
+		     ms += GP100_PWR_MAX_TICK_MS) {
+			gp100_clk_update_power_cap_locked(&c, false);
+			assert(c.pwr_cap_khz == BASE);
+		}
+		fake_step_ms = 1000;
+	}
 
 	/* Without an earlier clamp, loss at peak still stops the burst. */
 	c = mk();
@@ -537,7 +555,7 @@ def main():
                                                "critical-at-boost",
                                                "zero-as-headroom", "zero-loses-clamp",
                                                "zero-disables-sensor", "zero-strands-cap",
-                                               "relax-on-dropout",
+                                               "relax-on-dropout", "idle-loses-clamp",
                                                "replan-every-poll",
                                                "no-failure-retry",
                                                "drop-volt-key",
