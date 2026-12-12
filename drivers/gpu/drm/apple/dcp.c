@@ -12807,11 +12807,8 @@ static int dcp_ext_idle_suspend(struct apple_dcp *dcp)
 	cancel_delayed_work_sync(&dcp->ext_idle_wq);
 
 	guard(mutex)(&dcp->ext_idle_lock);
-	if (dcp->ext_idle_state == DCP_EXT_IDLE_OFF) {
-		if (dcp_t6041_ext_idle_capable(dcp))
-			return 0;
+	if (dcp->ext_idle_state == DCP_EXT_IDLE_OFF)
 		return dcp_ext_idle_wake_locked(dcp);
-	}
 	if (dcp->ext_idle_domains_off)
 		return dcp->ext_idle_err ?: -EIO;
 	return 0;
@@ -13718,14 +13715,6 @@ static int dcp_platform_suspend(struct device *dev)
 
 		if (idle_ret)
 			return idle_ret;
-		if (dcp_t6041_ext_idle_capable(dcp) &&
-		    READ_ONCE(dcp->ext_idle_state) == DCP_EXT_IDLE_OFF) {
-			dcp_disable_typec_work(dcp, false);
-			if (dcp->hdmi_hpd_irq)
-				disable_irq(dcp->hdmi_hpd_irq);
-			dcp->ext_idle_suspended = true;
-			return 0;
-		}
 	}
 	/*
 	 * A firmware-27 external display processor that none of the stops above took: a deep
@@ -13913,14 +13902,6 @@ static int dcp_platform_resume(struct device *dev)
 
 	if (dcp->s2r_stopped)
 		return dcp_s2r_resume(dcp);
-
-	if (dcp->ext_idle_suspended) {
-		dcp->ext_idle_suspended = false;
-		dcp_enable_typec_work(dcp);
-		if (dcp->hdmi_hpd_irq)
-			dcp_fabric_run_resume(&dcp_resume_ops, dcp);
-		return 0;
-	}
 
 	if (iomfb_is_m4(dcp)) {
 		int ret = iomfb_m4_resume(dcp);
@@ -15688,15 +15669,7 @@ static int dcp_t6041_ext_idle_resume_one(struct device *dev, void *data)
 
 	if (!dcp || !dcp->ext_idle_initialized || !dcp_t6041_ext_idle_capable(dcp))
 		return 0;
-	if (dcp->ext_idle_suspended) {
-		dcp->ext_idle_suspended = false;
-		if (dcp->hdmi_pwren)
-			gpiod_set_value_cansleep(dcp->hdmi_pwren, 1);
-		dcp_enable_typec_work(dcp);
-		if (dcp->hdmi_hpd_irq)
-			dcp_fabric_run_resume(&dcp_resume_ops, dcp);
-	} else if (READ_ONCE(dcp->ext_idle_state) == DCP_EXT_IDLE_OFF &&
-		   dcp->hdmi_hpd_irq) {
+	if (READ_ONCE(dcp->ext_idle_state) == DCP_EXT_IDLE_OFF && dcp->hdmi_hpd_irq) {
 		if (dcp->hdmi_pwren)
 			gpiod_set_value_cansleep(dcp->hdmi_pwren, 1);
 		dcp_fabric_hdmi_resume(dcp);
