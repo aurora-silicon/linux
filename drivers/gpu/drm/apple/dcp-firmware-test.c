@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Included by dcp.c to exercise probe's firmware admission without hardware. */
 #include <kunit/device.h>
+#include <kunit/of.h>
 #include <kunit/test.h>
 
 static void dcp_firmware_13_5_compat(struct kunit *test)
@@ -1769,6 +1770,41 @@ static void dcp_ext272_dark_wake_keeps_stopped(struct kunit *test)
 }
 #endif
 
+/*
+ * When an H17P external DCP rejects an unsupported firmware release (such as
+ * 27.2), it must disable its Type-C display routes so port controllers naming
+ * them as their mode-switch do not defer indefinitely.
+ */
+static void dcp_h17p_external_refusal_disables_routes(struct kunit *test)
+{
+	struct platform_device pdev = {
+		.dev = {
+			.init_name = "dcp-h17p-ext-route-test",
+			.driver = &apple_platform_driver.driver,
+		},
+	};
+	struct device_node *dcp_np, *route_np;
+	unsigned int refs;
+
+	KUNIT_ASSERT_EQ(test, of_overlay_apply_kunit(test, dcp_h17p_ext_route_test), 0);
+	dcp_np = of_find_node_by_path("/dcp-h17p-ext-route-test/dcpext");
+	KUNIT_ASSERT_NOT_NULL(test, dcp_np);
+	of_node_put_kunit(test, dcp_np);
+
+	route_np = of_find_node_by_path("/dcp-h17p-ext-route-test/dcpext/typec-routes/route@0");
+	KUNIT_ASSERT_NOT_NULL(test, route_np);
+	of_node_put_kunit(test, route_np);
+
+	KUNIT_ASSERT_TRUE(test, of_device_is_available(route_np));
+	refs = kref_read(&route_np->kobj.kref);
+
+	pdev.dev.of_node = dcp_np;
+	KUNIT_ASSERT_NOT_NULL(test, of_device_get_match_data(&pdev.dev));
+	KUNIT_EXPECT_EQ(test, dcp_platform_probe_pipe(&pdev), -ENODEV);
+	KUNIT_EXPECT_FALSE(test, of_device_is_available(route_np));
+	KUNIT_EXPECT_EQ(test, kref_read(&route_np->kobj.kref), refs);
+}
+
 static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_firmware_13_5_compat),
 	KUNIT_CASE(dcp_firmware_xrgb_alpha_flags),
@@ -1782,6 +1818,7 @@ static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_firmware_27_t6030_boot_rate),
 	KUNIT_CASE(dcp_typec_routes_available_children),
 	KUNIT_CASE(dcp_fixed_output_optional_routes),
+	KUNIT_CASE(dcp_h17p_external_refusal_disables_routes),
 	KUNIT_CASE(dcp_ext_idle_s2r_disp_dart_gate),
 	KUNIT_CASE(dcp_ext_idle_audio_dma_pin),
 	KUNIT_CASE(dcp_v27_ext_wake_transport_errors),

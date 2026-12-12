@@ -22,6 +22,10 @@ ROOT = Path(__file__).resolve().parents[2]
 ASAHI = ROOT / 'drivers/gpu/drm/asahi'
 G18_RENDER = ASAHI / 'g18/fw/render.rs'
 G18_APP = ASAHI / 'g18/uapi/application.rs'
+G18_DRM = ASAHI / 'g18/drm.rs'
+UAPI_H = ROOT / 'include/uapi/drm/asahi_drm.h'
+FEATURE_NAME = 'DRM_ASAHI_FEATURE_G18_LAYERED_MSAA_48B'
+REPORT_LINE = '        params.features |= layered_msaa_48b_feature(self.config.admit_msaa4);'
 
 MUTATIONS = {
     'drop-layered-mrt': [
@@ -49,6 +53,16 @@ MUTATIONS = {
          '&& !(msaa4 && is_multisample_command(command)))',
          '&& !is_multisample_command(command))'),
     ],
+    'advertise-feature-when-msaa-off': [
+        ('g18/drm.rs',
+         '    if admit_msaa4 {\n        uapi::DRM_ASAHI_FEATURE_G18_LAYERED_MSAA_48B as u64',
+         '    if true {\n        uapi::DRM_ASAHI_FEATURE_G18_LAYERED_MSAA_48B as u64'),
+    ],
+    'wrong-feature-bit': [
+        ('uapi',
+         '#define DRM_ASAHI_FEATURE_G18_LAYERED_MSAA_48B ((1ULL) << 55)',
+         '#define DRM_ASAHI_FEATURE_G18_LAYERED_MSAA_48B ((1ULL) << 54)'),
+    ],
 }
 
 
@@ -67,6 +81,8 @@ def load_sources(mutation):
     files = {
         'g18/fw/render.rs': G18_RENDER.read_text(),
         'g18/uapi/application.rs': G18_APP.read_text(),
+        'g18/drm.rs': G18_DRM.read_text(),
+        'uapi': UAPI_H.read_text(),
     }
     for name, old, new in MUTATIONS.get(mutation, []):
         assert name in files, (mutation, name)
@@ -78,6 +94,14 @@ def load_sources(mutation):
 def build_harness(files):
     render = files['g18/fw/render.rs']
     app = files['g18/uapi/application.rs']
+    drm = files['g18/drm.rs']
+    uapi = files['uapi']
+
+    m_bit = re.search(rf'#define\s+{FEATURE_NAME}\s+\(\(1ULL\)\s*<<\s*(\d+)\)', uapi)
+    assert m_bit, f'missing {FEATURE_NAME} in asahi_drm.h'
+    feature_bit = int(m_bit.group(1))
+    assert REPORT_LINE in drm, 'G18DrmGpu::get_params() must wire layered_msaa_48b_feature'
+    feature_fn = item(drm, 'pub(crate) const fn layered_msaa_48b_feature(').replace('pub(crate) ', '')
 
     render_consts = '\n'.join([
         re.search(r'pub\(crate\) const G18_MSAA4_UTILE:[^;]+;', render).group(0),
@@ -94,6 +118,7 @@ def build_harness(files):
         'const RENDER_PROCESS_EMPTY_TILES: u32 = 1 << 0;',
         'const RENDER_RSRC_SPEC_HI: u32 = 1 << 6;',
         'const RENDER_DBIAS_IS_INT: u32 = 1 << 7;',
+        'const RENDER_FRAGMENT_BARRIERS: u32 = 1 << 20;',
         re.search(r'const G18_MAX_RENDER_DIMENSION:[^;]+;', app).group(0),
         re.search(r'const G18_RENDER_FLAGS:[^;]+;', app).group(0),
         re.search(r'const ZLS_STENCIL_TRANSFER:[^;]+;', app).group(0),
@@ -119,6 +144,8 @@ def build_harness(files):
         .replace('@@APP_CONSTS@@', app_consts)
         .replace('@@APP_FNS@@', app_fns)
         .replace('@@PASSES_SAMPLES@@', str(passes_samples).lower())
+        .replace('@@FEATURE_BIT@@', str(feature_bit))
+        .replace('@@FEATURE_FN@@', feature_fn)
     )
 
 
@@ -350,7 +377,21 @@ fn main() {
         );
     }
 
+    check_feature_bit();
     println!("PASS: G18 layered MSAA 48B MRT and uncompressed D16/D32/S8 admission");
+}
+
+mod uapi {
+    pub const DRM_ASAHI_FEATURE_G18_LAYERED_MSAA_48B: u64 = 1u64 << @@FEATURE_BIT@@;
+}
+
+@@FEATURE_FN@@
+
+fn check_feature_bit() {
+    assert_eq!(uapi::DRM_ASAHI_FEATURE_G18_LAYERED_MSAA_48B, 1u64 << 55,
+               "DRM_ASAHI_FEATURE_G18_LAYERED_MSAA_48B must be bit 55");
+    assert_eq!(layered_msaa_48b_feature(true), uapi::DRM_ASAHI_FEATURE_G18_LAYERED_MSAA_48B);
+    assert_eq!(layered_msaa_48b_feature(false), 0);
 }
 '''
 

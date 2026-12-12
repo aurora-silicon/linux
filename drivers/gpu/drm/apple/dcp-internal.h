@@ -1231,6 +1231,12 @@ struct apple_dcp {
 	 */
 	bool pq_cm_mode0;
 	/*
+	 * The panel's layer 0 was checked for an inherited colour curve this
+	 * firmware session (dcp_panel_clear_layer0_curve()); firmware start,
+	 * power off and sleep clear it.
+	 */
+	bool panel_curve_checked;
+	/*
 	 * EDR headroom the panel was last given, x1000 (0: not in use), the
 	 * SDR white in nits it was given for, and a power off since, after
 	 * which the ramp starts again from 1.0 (see dcp_edr_prepare()), once
@@ -2169,6 +2175,7 @@ int iomfb_test_push_context(struct apple_dcp *dcp, enum dcp_context_id context,
 			    const struct dcp_method_entry *call, u32 in_len,
 			    u32 out_len, void *data, dcp_callback_t cb,
 			    void *cookie, bool unwind_on_err);
+int dcp_panel_clear_layer0_curve(struct apple_dcp *dcp);
 #endif
 
 int dcp_backlight_init(struct apple_dcp *dcp, struct device *dev);

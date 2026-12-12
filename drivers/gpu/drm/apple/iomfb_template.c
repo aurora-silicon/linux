@@ -6,6 +6,7 @@
 
 #include <clocksource/arm_arch_timer.h>
 #include <linux/align.h>
+#include <linux/atomic.h>
 #include <linux/bitmap.h>
 #include <linux/clk.h>
 #include <linux/completion.h>
@@ -330,6 +331,22 @@ struct dcp_wait_cookie {
 	struct completion done;
 	u32 status;
 	bool replied;
+	/*
+	 * An unpaired mode set in the dcp_ext_vrr_staged() case (vrr_staged):
+	 * whichever of the adaptive sync minimum's reply (DCP_MODESET_FOLLOWUP)
+	 * and the waiter giving up (DCP_MODESET_ABANDONED) moves the stage
+	 * first from DCP_MODESET_WAITING decides whether the mode, bound here,
+	 * is sent. vrr_refused: the firmware refused that minimum.
+	 */
+	bool vrr_staged, vrr_refused;
+	atomic_t stage;
+	struct dcp_set_digital_out_mode_req mode;
+};
+
+enum {
+	DCP_MODESET_WAITING,
+	DCP_MODESET_FOLLOWUP,
+	DCP_MODESET_ABANDONED,
 };
 
 static void release_wait_cookie(struct kref *ref)
@@ -3440,6 +3457,7 @@ void DCP_FW_NAME(iomfb_sleep)(struct apple_dcp *dcp)
 	}
 	/* The firmware comes back from sleep in its own CM mode. */
 	WRITE_ONCE(dcp->pq_cm_mode0, false);
+	WRITE_ONCE(dcp->panel_curve_checked, false);
 #endif
 
 #if DCP_FW_H17(DCP_FW_VER)
@@ -4670,21 +4688,91 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	return ret;
 }
 #else
+/*
+ * The case whose unpaired mode set stages its adaptive sync minimum
+ * (dcp_modeset_adaptive_sync()): a firmware 27 method table that has both
+ * the parameter and the digital out mode methods, on the queued IOMFB
+ * transport, on an external display: not the main display, not the H17P
+ * external profile, and no panel (on K114s, a full panel modeset after an
+ * adaptive-sync change hit an APT assertion at both 24 and 48 Hz, #3107).
+ * A panel is one with a width (dcp_has_panel()) or a panel node at probe
+ * (panel_identity, set before bind and kept until unbind, so every mode set
+ * sees the same answer). Every other display keeps the unstaged path.
+ */
+static bool dcp_ext_vrr_staged(struct apple_dcp *dcp)
+{
+#if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+	const struct dcp_method_entry *methods = dcp->v27_methods;
+
+	return dcp->fw_compat == DCP_FIRMWARE_V_27_0 && methods &&
+	       methods[dcpep_set_parameter_dcp].tag[0] &&
+	       methods[dcpep_set_digital_out_mode].tag[0] &&
+	       iomfb_uses_queue(dcp) && !dcp->main_display &&
+	       !dcp_has_panel(dcp) && !dcp->panel_identity &&
+	       dcp->hw.iomfb_method_profile != DCP_IOMFB_METHODS_H17P_EXTERNAL;
+#else
+	return false;
+#endif
+}
+
 /* DCP applies Adaptive Sync changes when the display mode is reselected. */
 static void dcp_on_set_adaptive_sync(struct apple_dcp *dcp, void *out,
 				     void *cookie)
 {
-#if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
-	if (!out || get_unaligned_le32(out)) {
-		struct dcp_wait_cookie *wait = cookie;
+	struct dcp_wait_cookie *wait = cookie;
 
+	/*
+	 * Unstaged: as before. The stage below, used only in the
+	 * dcp_ext_vrr_staged() case, keeps a retry behind this mode on the
+	 * queued fw 27 transport: this reply runs under iomfb.lock, a push
+	 * from the reply chain goes out at once, and every other push
+	 * queues. On 12.3, 13.3 and 14.7 the reply bypasses iomfb.lock and a
+	 * push bypasses the queue, so the legacy behaviour stays there.
+	 */
+	if (!wait->vrr_staged) {
+#if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+		if (!out || get_unaligned_le32(out)) {
+			wait->status = -EOPNOTSUPP;
+			complete(&wait->done);
+			kref_put(&wait->refcount, release_wait_cookie);
+			return;
+		}
+#endif
+		dcp_set_digital_out_mode(dcp, false, &dcp->mode,
+					 complete_set_digital_out_mode, cookie);
+		return;
+	}
+
+	/* No reply: set no mode; iomfb_modeset() fails on the missing reply. */
+	if (!out) {
 		wait->status = -EOPNOTSUPP;
 		complete(&wait->done);
 		kref_put(&wait->refcount, release_wait_cookie);
 		return;
 	}
-#endif
-	dcp_set_digital_out_mode(dcp, false, &dcp->mode,
+	/*
+	 * A reply after iomfb_modeset() gave up sends no mode: the caller
+	 * already failed the mode set, and a retry may be under way.
+	 */
+	if (atomic_cmpxchg(&wait->stage, DCP_MODESET_WAITING,
+			   DCP_MODESET_FOLLOWUP) != DCP_MODESET_WAITING) {
+		dev_warn(dcp->dev,
+			 "adaptive sync minimum replied after the mode set timed out, no mode set\n");
+		kref_put(&wait->refcount, release_wait_cookie);
+		return;
+	}
+	/*
+	 * A refused minimum still needs the mode: without it the mode set
+	 * ends with no timing. The firmware keeps its previous minimum, so
+	 * iomfb_modeset() keeps the VRR state that goes with it.
+	 */
+	if (get_unaligned_le32(out)) {
+		WRITE_ONCE(wait->vrr_refused, true);
+		dev_warn(dcp->dev,
+			 "adaptive sync minimum refused (%#x), setting the mode and keeping the previous VRR state\n",
+			 get_unaligned_le32(out));
+	}
+	dcp_set_digital_out_mode(dcp, false, &wait->mode,
 				 complete_set_digital_out_mode, cookie);
 }
 
@@ -4714,6 +4802,27 @@ static void dcp_set_adaptive_sync(struct apple_dcp *dcp, u32 min_vrr,
 			      cookie);
 }
 
+/*
+ * Send the minimum of an unpaired mode set. In the dcp_ext_vrr_staged()
+ * case its reply sends the mode bound here, not a later dcp->mode, and
+ * the other cases send dcp->mode as before (dcp_on_set_adaptive_sync()).
+ */
+static void dcp_modeset_adaptive_sync(struct apple_dcp *dcp,
+				      struct dcp_wait_cookie *cookie,
+				      const struct dcp_display_mode *mode,
+				      u32 min_vrr)
+{
+	if (dcp_ext_vrr_staged(dcp)) {
+		cookie->mode = (struct dcp_set_digital_out_mode_req){
+			.color_mode_id = mode->color_mode_id,
+			.timing_mode_id = mode->timing_mode_id
+		};
+		atomic_set(&cookie->stage, DCP_MODESET_WAITING);
+		cookie->vrr_staged = true;
+	}
+	dcp_set_adaptive_sync(dcp, min_vrr, cookie);
+}
+
 int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 			       struct drm_crtc_state *crtc_state
 #if DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER < DCP_FW_VERSION(27, 0, 0)
@@ -4729,6 +4838,7 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	bool paired = false;
 	bool keep_mode = false;
 	bool vrr;
+	bool vrr_refused;
 	int ret;
 
 	if (!mode)
@@ -4916,7 +5026,8 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	if ((mode->vrr || dcp->vrr_enabled) &&
 	    dcp->hw.iomfb_method_profile !=
 	    DCP_IOMFB_METHODS_H17P_EXTERNAL)
-		dcp_set_adaptive_sync(dcp, vrr ? mode->min_vrr : 0, cookie);
+		dcp_modeset_adaptive_sync(dcp, cookie, mode,
+					  vrr ? mode->min_vrr : 0);
 	else
 		dcp_set_digital_out_mode(dcp, false, &dcp->mode,
 					 complete_set_digital_out_mode, cookie);
@@ -4930,6 +5041,17 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 					  msecs_to_jiffies(8500));
 
 	dev_info(dcp->dev, "set_digital_out_mode finished:%d\n", ret);
+	/*
+	 * Give up before the reference goes. The reply callback and this
+	 * waiter both move the stage from DCP_MODESET_WAITING, and only the
+	 * first does: after this, a late minimum reply sends no mode. If the
+	 * reply came first, it holds iomfb.lock through its mode push, so a
+	 * retry cannot overtake this request's mode.
+	 */
+	if (ret <= 0 && cookie->vrr_staged &&
+	    atomic_cmpxchg(&cookie->stage, DCP_MODESET_WAITING,
+			   DCP_MODESET_ABANDONED) == DCP_MODESET_WAITING)
+		dev_info(dcp->dev, "adaptive sync minimum not answered, no mode sent\n");
 
 	if (ret == 0) {
 		dev_info(dcp->dev, "set_digital_out_mode timed out\n");
@@ -4969,6 +5091,20 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 			dev_info(dcp->dev, "set_digital_out_mode returned %#x\n",
 				 READ_ONCE(cookie->status));
 	}
+	/*
+	 * Staged: the adaptive sync minimum (stage still waiting) or the mode
+	 * after it (stage at followup) got no reply, so no mode is known to
+	 * be set.
+	 */
+	if (cookie->vrr_staged && !READ_ONCE(cookie->replied)) {
+		if (atomic_read(&cookie->stage) != DCP_MODESET_FOLLOWUP)
+			dev_err(dcp->dev, "adaptive sync minimum got no reply, no mode set\n");
+		else
+			dev_err(dcp->dev,
+				"set_digital_out_mode after the adaptive sync minimum got no reply\n");
+		kref_put(&cookie->refcount, release_wait_cookie);
+		return -EIO;
+	}
 #if DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER < DCP_FW_VERSION(27, 0, 0)
 	if (dcp_is_ext26(dcp)) {
 		ret = READ_ONCE(cookie->replied) && !READ_ONCE(cookie->status) ? 0 : -EREMOTEIO;
@@ -4980,11 +5116,20 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 		return ret;
 	}
 #endif
+	vrr_refused = READ_ONCE(cookie->vrr_refused);
 	kref_put(&cookie->refcount, release_wait_cookie);
-	dcp->vrr_enabled = vrr;
-	if (vrr && dcp_vrr_live(dcp))
-		dcp_vrr_floor_arm(&dcp->vrr_floor, mode->min_vrr, mode->max_vrr,
-				  drm_mode_vrefresh(&crtc_state->mode) << 16);
+	/*
+	 * A refused minimum leaves the firmware on its previous one: keep the
+	 * VRR state that goes with it, so VRR timestamps follow the firmware
+	 * and the next mode set sends the minimum again.
+	 */
+	if (!vrr_refused) {
+		dcp->vrr_enabled = vrr;
+		if (vrr && dcp_vrr_live(dcp))
+			dcp_vrr_floor_arm(&dcp->vrr_floor, mode->min_vrr,
+					  mode->max_vrr,
+					  drm_mode_vrefresh(&crtc_state->mode) << 16);
+	}
 	/* A firmware 27 pair took them on both engines (dcp_peer_finish_v27()). */
 	if (dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17P_EXTERNAL ||
 	    (dcp->fw_compat == DCP_FIRMWARE_V_27_0 && !dcp_has_panel(dcp) && !paired))
@@ -5682,6 +5827,7 @@ static void dcp_started(struct apple_dcp *dcp, void *data, void *cookie)
 /* These sessions program the catalogue's colour ID and tag PQ surfaces. */
 static void iomfb_template_start(struct apple_dcp *dcp)
 {
+	WRITE_ONCE(dcp->panel_curve_checked, false);
 	WRITE_ONCE(dcp->iomfb_template_pq, true);
 	dcp_start_signal(dcp, false, dcp_started, NULL);
 }
@@ -5706,20 +5852,30 @@ void DCP_FW_NAME(iomfb_shutdown)(struct apple_dcp *dcp)
 	}
 #endif
 
-	cookie = kzalloc_obj(*cookie);
-	if (!cookie)
-		return;
-	cookie->status = ~0U;
-	init_completion(&cookie->done);
-	kref_init(&cookie->refcount);
-	kref_get(&cookie->refcount);
-	dcp_set_power_state(dcp, DCP_POWER_OOB, &req, complete_set_powerstate, cookie);
-	ret = wait_for_completion_timeout(&cookie->done, msecs_to_jiffies(1000));
-	if (ret > 0 && dcp_power_stop_confirmed(cookie))
-		dcp_release_all_retained_framebuffers(dcp);
-	else
-		dev_warn(dcp->dev, "shutdown scanout stop was not confirmed\n");
-	kref_put(&cookie->refcount, release_wait_cookie);
+	/*
+	 * A firmware that is down (crashed, or lost in a deep sleep) takes no
+	 * call, so asking it to stop scanout only waits out the timeout. Its
+	 * buffers stay retained, as after an unconfirmed stop.
+	 */
+	if (READ_ONCE(dcp->crashed)) {
+		dev_info(dcp->dev, "shutdown scanout stop skipped: firmware is down\n");
+	} else {
+		cookie = kzalloc_obj(*cookie);
+		if (!cookie)
+			return;
+		cookie->status = ~0U;
+		init_completion(&cookie->done);
+		kref_init(&cookie->refcount);
+		kref_get(&cookie->refcount);
+		dcp_set_power_state(dcp, DCP_POWER_OOB, &req, complete_set_powerstate, cookie);
+		ret = wait_for_completion_timeout(&cookie->done, msecs_to_jiffies(1000));
+		if (ret > 0 && dcp_power_stop_confirmed(cookie))
+			dcp_release_all_retained_framebuffers(dcp);
+		else
+			dev_warn(dcp->dev, "shutdown scanout stop was not confirmed\n");
+		kref_put(&cookie->refcount, release_wait_cookie);
+	}
+
 #if !DCP_FW_H17(DCP_FW_VER)
 	dcp_indicator_swap_reset(dcp);
 #endif
