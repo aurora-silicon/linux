@@ -420,11 +420,11 @@ ASAHI_TESTS = {
     'avd-pp-count-tests.py': [([], PASS),
                               (['--ref', '255761f1d55f8dcf3e2c24d17095439237ad6f72'], KILL)],
     'bcm4377-completion-tests.py': [([], PASS)],
-    # The old revision is the one before the J493 hardware-table ID match.
-    'bcm4377-id-tests.py': [(out() + ['--old-ref', '87ddae1397f6f70817cb57df76477a86bdf96424'], PASS)],
+    # The old revision is the board-gated one (J493 only), before the chip flag.
+    'bcm4377-id-tests.py': [(out() + ['--old-ref', '8935b9f50620e'], PASS)],
     # These mutations are caught inside the test, which then exits 0.
     'bcm4377-resume-tests.py': [(out(), PASS)]
-        + mutations('--mutation', ('epoch', 'close', 'producer-fence', 'active-fence', 'board',
+        + mutations('--mutation', ('epoch', 'close', 'producer-fence', 'active-fence', 'chip',
                                    'rom-reset', 'rom-recheck', 'rom-rebind', 'rom-irq-guard',
                                    'flush-frozen-firmware', 'fail-sleep-on-recovery-error',
                                    'unlocked-recovery-reset', 'resume-mmio-guard',

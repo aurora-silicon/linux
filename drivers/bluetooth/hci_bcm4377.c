@@ -550,6 +550,7 @@ struct bcm4377_hw {
 	unsigned long broken_mws_transport_config : 1;
 	unsigned long broken_le_coded : 1;
 	unsigned long broken_le_ext_adv_report_phy : 1;
+	unsigned long recover_resume_timeout : 1;
 	unsigned long broken_codecs_v2_layout : 1;
 
 	int (*send_calibration)(struct bcm4377_data *bcm4377);
@@ -1754,20 +1755,33 @@ static void bcm4377_setup_retry_work(struct work_struct *work)
 	queue_work(hdev->req_workqueue, &hdev->power_on);
 }
 
+/*
+ * The in-place recovery after a resume is selected by the controller, not by
+ * the board: the stall is a behaviour of the chip and its firmware. Chips
+ * without the flag keep the rebind recovery of bcm4377_hci_reset(). BCM4387
+ * (M1 Pro/Max, M2) has shown no command timeout after s2idle (J316s, J413:
+ * over 1700 cycles), so it is not flagged.
+ */
 static bool bcm4377_resume_recovery_supported(struct bcm4377_data *bcm4377)
 {
-	return bcm4377->hw->id == 0x4378 &&
-	       of_machine_is_compatible("apple,j493");
+	return bcm4377->hw->recover_resume_timeout;
 }
 
-static bool bcm4377_resume_recovery_allowed(struct hci_dev *hdev)
+static void bcm4377_queue_rebind(struct bcm4377_data *bcm4377,
+				 const char *why, bool failure);
+
+static bool bcm4377_resume_recovery_safe(struct hci_dev *hdev)
 {
-	return hdev_is_powered(hdev) &&
-	       !hci_dev_test_flag(hdev, HCI_SETUP) &&
+	return !hci_dev_test_flag(hdev, HCI_SETUP) &&
 	       !hci_dev_test_flag(hdev, HCI_UNREGISTER) &&
 	       !hci_dev_test_flag(hdev, HCI_USER_CHANNEL) &&
 	       !hci_dev_test_flag(hdev, HCI_RFKILLED) &&
 	       !hci_dev_test_flag(hdev, HCI_POWERING_DOWN);
+}
+
+static bool bcm4377_resume_recovery_allowed(struct hci_dev *hdev)
+{
+	return hdev_is_powered(hdev) && bcm4377_resume_recovery_safe(hdev);
 }
 
 static void bcm4377_resume_recovery_invalidate(struct bcm4377_data *bcm4377)
@@ -1775,12 +1789,13 @@ static void bcm4377_resume_recovery_invalidate(struct bcm4377_data *bcm4377)
 	unsigned long flags;
 
 	spin_lock_irqsave(&bcm4377->resume_lock, flags);
-	bcm4377->resume_epoch++;
 	bcm4377->resume_armed = false;
 	bcm4377->resume_pending = 0;
-	/* A normal power cycle starts a new runtime-recovery context. */
-	if (!bcm4377->resume_recovering)
+	/* The close within hci_reset_dev_sync() belongs to the active epoch. */
+	if (!bcm4377->resume_recovering) {
+		bcm4377->resume_epoch++;
 		bcm4377->resume_guarded = false;
+	}
 	spin_unlock_irqrestore(&bcm4377->resume_lock, flags);
 }
 
@@ -1809,6 +1824,10 @@ static int bcm4377_resume_recovery_sync(struct hci_dev *hdev, void *data)
 	ret = hci_reset_dev_sync(hdev);
 	spin_lock_irqsave(&bcm4377->resume_lock, flags);
 	bcm4377->resume_recovering = false;
+	/* A failed reopen leaves HCI down, so check only the shutdown flags. */
+	if (ret && epoch == bcm4377->resume_epoch && !bcm4377->resume_blocked &&
+	    bcm4377_resume_recovery_safe(hdev))
+		bcm4377_queue_rebind(bcm4377, "in-place resume recovery failed", true);
 	spin_unlock_irqrestore(&bcm4377->resume_lock, flags);
 	return ret;
 }
@@ -4011,6 +4030,12 @@ static const struct bcm4377_hw bcm4377_hw_variants[] = {
 		.broken_mws_transport_config = true,
 		.broken_le_coded = true,
 		.broken_le_ext_adv_report_phy = true,
+		/*
+		 * After a powered resume the first command can time out; one
+		 * in-place transport reset brings it back (seen on J493). The
+		 * M1 MacBook Air/Pro, Mac mini and iMac use the same chip.
+		 */
+		.recover_resume_timeout = true,
 		.send_calibration = bcm4378_send_calibration,
 		.send_ptb = bcm4378_send_ptb,
 	},
