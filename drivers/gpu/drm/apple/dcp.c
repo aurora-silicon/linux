@@ -18665,6 +18665,8 @@ static int dcp_t6041_stop_dev(struct apple_dcp *dcp, bool external, bool recommi
 								      DCP_EXT_D572_MS :
 								      DCP_S2R_D572_TIMEOUT_MS);
 
+				if (dcp->fw_compat == DCP_FIRMWARE_V_27_0)
+					iomfb_edr_wind_down_v27(dcp);
 				WRITE_ONCE(dcp->s2r_dart_err, 0);
 				if (!bound_d572) {
 					reinit_completion(&dcp->s2r_dart_done);
@@ -18678,6 +18680,7 @@ static int dcp_t6041_stop_dev(struct apple_dcp *dcp, bool external, bool recommi
 							ret);
 						goto err_unwind;
 					}
+					iomfb_edr_poweroff_v27(dcp);
 				} else {
 					_dcp_poweroff(dcp, false);
 				}
