@@ -141,6 +141,15 @@
 	status = "okay";
 };
 
+/* The Air policy keeps the HDMI and card reader buses off. */
+&ps_i2c0 {
+	status = "okay";
+};
+
+&ps_i2c4 {
+	status = "okay";
+};
+
 &sound_jack {
 	compatible = "apple,j604-macaudio-jack", "apple,macaudio";
 	model = "MacBook Pro J604 Jack";

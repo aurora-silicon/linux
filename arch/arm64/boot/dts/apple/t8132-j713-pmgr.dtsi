@@ -147,6 +147,11 @@
 	status = "okay";
 };
 
+/* The retimers on I2C2 also need this gate in the embedded policy. */
+&ps_i2c2 {
+	status = "okay";
+};
+
 /* The SN012776 speaker amps. */
 &ps_i2c3 {
 	status = "okay";
