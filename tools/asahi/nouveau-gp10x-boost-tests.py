@@ -69,6 +69,9 @@ def mutate(code, name):
     elif name == "raise-before-fan-check":
         old = "raise_uv && !cooling_fault"
         new = "raise_uv"
+    elif name == "reuse-previous-pin":
+        old = "clk->want_khz = req_khz;\n\tclk->pin_up_khz = 0;"
+        new = "clk->want_khz = req_khz;"
     elif name == "skip-late-fan-check":
         old = "(cooling_fault ||\n\t     gp100_clk_therm_fault(device->therm, plan->temp_c, clk->therm_throttle_c))"
         new = "cooling_fault"
@@ -242,6 +245,8 @@ struct gp100_clk {
 	u32 pwr_cap_khz, boost_accum_ms;
 	bool pwr_sensor_ok, pwr_sustained_capped;
 	u32 want_khz;
+	bool staged_valid;
+	u32 staged_req_khz;
 	u32 pin_up_khz;
 	int pin_up_temp_c;
 	u32 pin_up_max_uv;
@@ -988,6 +993,47 @@ static int run_loop(double g_w_per_c, int secs, double *t_peak, u32 *khz_end)
 	return 0;
 }
 
+static void test_manual_repin(void)
+{
+	struct gp100_clk c = mk();
+	struct nvkm_therm t = { .temp = 54 };
+	struct nvkm_volt v = { .uv = 1000000, .readback = 1000000 };
+	struct nvkm_bios b = { .ceiling = HWMAX };
+	struct nvkm_device dev = { .volt = &v, .bios = &b, .therm = &t };
+
+	c.base.subdev.device = &dev;
+	c.gpc_writable = c.boot_saved = c.reclocked = c.gpcpll_valid = true;
+	c.gpcpll.vco1.max_freq = HWMAX;
+	c.pinned = true;
+	c.cur_src = GP100_SRC_GPCPLL;
+	c.cur_khz = BASE;
+	c.boot_uv = 750000;
+	c.boot_gpc_khz = 1215000;
+	fake_step_ms = 0;
+
+	/* The guard has already restored this pin once. */
+	gp100_clk_enforce_guard(&c.base);
+	assert(c.cur_khz == TOP_OPP && c.pin_up_khz == TOP_OPP);
+
+	/* Select a low state, then pin high during a transient rail fault. */
+	c.staged_valid = true;
+	c.staged_req_khz = SPPLL0;
+	assert(!gp100_clk_prog(&c.base) && c.cur_khz == SPPLL0);
+	c.staged_valid = true;
+	c.staged_req_khz = TOP_OPP;
+	v.fail_read = v.reads + 1;
+	assert(!gp100_clk_prog(&c.base));
+	assert(c.cur_khz == gp100_clk_lowest_opp_khz(SPPLL0));
+	assert(c.want_khz == TOP_OPP);
+
+	/* Same temperature and voltage limit as the previous success. */
+	v.uv = 1000000;
+	fake_now_ms += GP100_GUARD_POLL_MS;
+	gp100_clk_enforce_guard(&c.base);
+	assert(c.cur_khz == TOP_OPP && !c.pin_up_failed);
+	fake_step_ms = 1000;
+}
+
 static void test_pin_stepdown(void)
 {
 	/* Read 1 is the guard, 2 is planning, 3 is applying the raise. */
@@ -1103,6 +1149,7 @@ int main(void)
 	test_zero_power();
 	test_therm_steps();
 	test_therm_rate_limit();
+	test_manual_repin();
 	test_pin_stepdown();
 	test_pin_replan();
 	test_closed_loop();
@@ -1134,6 +1181,7 @@ def main():
                                                "cache-pin-stepdown",
                                                "raise-before-fan-check",
                                                "skip-late-fan-check",
+                                               "reuse-previous-pin",
                                                "drop-volt-key",
                                                "ignore-fan-failure",
                                                "forget-thermal-fault",
@@ -1173,6 +1221,7 @@ def main():
         extract_func(clk_c, "gp100_clk_apply_plan_locked("),
         extract_func(clk_c, "gp100_clk_plan_gpc_locked("),
         extract_func(clk_c, "gp100_clk_enforce_guard("),
+        extract_func(clk_c, "gp100_clk_prog("),
     ])
     if args.mutation:
         funcs = mutate(funcs, args.mutation)

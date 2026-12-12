@@ -2684,7 +2684,9 @@ gp100_clk_prog(struct nvkm_clk *base)
 	}
 	req_khz = clk->staged_req_khz;
 	clk->staged_valid = false;
+	/* A cached recovery belongs to the previous manual request. */
 	clk->want_khz = req_khz;
+	clk->pin_up_khz = 0;
 
 	ret = gp100_clk_plan_gpc_locked(clk, req_khz, false, &plan);
 	if (!ret)
