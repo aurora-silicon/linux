@@ -443,21 +443,20 @@ static int ane_h16_power_down(struct ane_h16_device *h)
 			h->boot.transport_ops->write_barrier(h->boot.ctx);
 			usleep_range(50, 100);
 		}
-		for (i = h->powered; i-- > 1; ) {
+		for (i = h->powered; i-- > 1; )
 			pm_runtime_put_sync(h->power[i]);
-			if (cold_platform) {
-				ret = apple_pmgr_ps_verify_state(h->power[i], false);
-				if (ret && ret != -EINVAL && ret != -EOPNOTSUPP && ret != -EPERM) {
-					dev_err(h->dev,
-						"H16 ANE: domain %u did not settle off (%d); holding DARTs and sys powered\n",
-						i, ret);
-					keep_darts = true;
-				}
-			}
-		}
 		WRITE_ONCE(h->engine_on, false);
 	}
 	if (cold_platform && h->sys_on) {
+		for (i = h->powered; i-- > 1; ) {
+			ret = apple_pmgr_ps_verify_state(h->power[i], false);
+			if (ret && ret != -EINVAL && ret != -EOPNOTSUPP && ret != -EPERM) {
+				dev_err(h->dev,
+					"H16 ANE: domain %u did not settle off (%d); holding DARTs and sys powered\n",
+					i, ret);
+				keep_darts = true;
+			}
+		}
 		for (i = 0; i < ARRAY_SIZE(h->dart); i++) {
 			ret = apple_dart_wait_drained(h->dart[i], ANE_H16_DART_IDLE_TIMEOUT_US);
 			if (ret && ret != -EOPNOTSUPP && ret != -ENODEV) {
