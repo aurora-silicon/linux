@@ -93,6 +93,9 @@ bool dcp_peer_swap_complete_v27(struct apple_dcp *dcp, u32 id, ktime_t now, bool
 				void (*report)(struct apple_dcp *, u32, ktime_t, bool));
 int dcp_set_crc(struct drm_crtc *crtc, bool enabled);
 int dcp_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commit *commit);
+bool dcp_crtc_vrr_floor_modeset(struct drm_crtc *crtc,
+				const struct drm_display_mode *phys,
+				bool vrr_enabled, u32 old_hz, u32 new_hz);
 int dcp_get_connector_type(struct platform_device *pdev);
 bool dcp_fw_compat_is_12_x(struct platform_device *pdev);
 bool dcp_fw_compat_is_14_7(struct platform_device *pdev);
@@ -176,6 +179,9 @@ unsigned int dcp_commit_scaling_mode(struct apple_dcp *dcp,
 bool apple_commit_underscan(struct apple_dcp *dcp, struct drm_crtc *crtc,
 			    struct drm_atomic_commit *commit,
 			    u32 *hborder, u32 *vborder);
+bool apple_commit_vrr_min_changed(struct drm_crtc *crtc,
+				  struct drm_atomic_commit *commit,
+				  u32 *old_hz, u32 *new_hz);
 bool dcp_crtc_mode_fixup(struct drm_crtc *crtc,
 			 const struct drm_display_mode *mode,
 			 struct drm_display_mode *adjusted_mode);

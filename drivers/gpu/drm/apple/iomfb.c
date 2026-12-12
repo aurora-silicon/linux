@@ -6822,6 +6822,25 @@ dcp_find_mode(struct apple_dcp *dcp, const struct drm_display_mode *mode)
 	return NULL;
 }
 
+/*
+ * The adaptive sync minimum (16.16 Hz) of a mode set of the VRR timing
+ * @mode: its own minimum, or the "vrr min hz" floor of the connector this
+ * DCP drives, as committed (apple_commit_connector_vrr_min()).  Mode sets
+ * without a commit (hotplug, wake, a reselect) read the same value, so a
+ * floor holds across paired and unpaired timings alike.
+ */
+u32 dcp_mode_vrr_minimum(struct apple_dcp *dcp, const struct dcp_display_mode *mode)
+{
+	struct apple_connector *connector = READ_ONCE(dcp->connector);
+	u32 floor_hz = connector ? READ_ONCE(connector->vrr_min_hz) : 0;
+	u32 minimum = dcp_vrr_floor_minimum(mode->min_vrr, mode->max_vrr, floor_hz);
+
+	if (minimum != mode->min_vrr)
+		dev_info(dcp->dev, "VRR floor %u Hz: adaptive sync minimum %#x (timing %#x-%#x)\n",
+			 floor_hz, minimum, mode->min_vrr, mode->max_vrr);
+	return minimum;
+}
+
 /* The user may own drm_display_mode, so we need to search for our copy */
 bool lookup_mode(struct apple_dcp *dcp, const struct drm_display_mode *mode,
 		 struct dcp_display_mode *out)
@@ -7592,15 +7611,18 @@ static void dcp_desktop_ext_repower(struct apple_dcp *dcp, struct drm_crtc *crtc
 
 /*
  * Does the commit from @old to @new change adaptive sync alone, on an output
- * that takes it only with a mode set (dcp_vrr_reselects())?  A commit that is
- * a mode set anyway applies it there.
+ * that takes it only with a mode set (dcp_vrr_reselects())?  That is
+ * VRR_ENABLED, or "vrr min hz" (@floor_changed) while VRR_ENABLED is set.  A
+ * commit that is a mode set anyway applies it there.
  */
 VISIBLE_IF_KUNIT bool dcp_vrr_reselect_due(struct apple_dcp *dcp,
 					   const struct drm_crtc_state *old,
-					   const struct drm_crtc_state *new)
+					   const struct drm_crtc_state *new,
+					   bool floor_changed)
 {
 	return dcp_vrr_reselects(dcp) && old && new && new->active &&
-	       old->vrr_enabled != new->vrr_enabled &&
+	       (old->vrr_enabled != new->vrr_enabled ||
+		(floor_changed && new->vrr_enabled)) &&
 	       !drm_atomic_crtc_needs_modeset(new) &&
 	       READ_ONCE(dcp->mode_state.valid) && dcp->connector &&
 	       READ_ONCE(dcp->connector->connected);
@@ -7616,15 +7638,30 @@ static void dcp_vrr_reselect(struct apple_dcp *dcp, struct drm_crtc *crtc,
 			     struct drm_atomic_commit *commit)
 {
 	struct drm_crtc_state *new = drm_atomic_get_new_crtc_state(commit, crtc);
+	struct drm_crtc_state *old = drm_atomic_get_old_crtc_state(commit, crtc);
+	u32 old_hz = 0, new_hz = 0;
+	bool floor_changed;
 	int ret;
 
-	if (!dcp_vrr_reselect_due(dcp, drm_atomic_get_old_crtc_state(commit, crtc), new))
+	floor_changed = apple_commit_vrr_min_changed(crtc, commit, &old_hz, &new_hz);
+	if (!dcp_vrr_reselect_due(dcp, old, new, floor_changed))
 		return;
 
 	/* A timing without adaptive sync has none to change. */
 	struct dcp_display_mode *mode __free(kfree) = kmalloc_obj(*mode);
 
-	if (!mode || !lookup_mode(dcp, dcp_crtc_phys_mode(new), mode) || !mode->vrr)
+	if (!mode) {
+		/* The committed state is not on the output: set it again later. */
+		dcp_mode_invalidate(&dcp->mode_state);
+		dcp_queue_hotplug(dcp->connector);
+		return;
+	}
+	if (!lookup_mode(dcp, dcp_crtc_phys_mode(new), mode) || !mode->vrr)
+		return;
+	/* A new floor that leaves this timing's minimum as it is changes nothing. */
+	if (old->vrr_enabled == new->vrr_enabled &&
+	    dcp_vrr_floor_minimum(mode->min_vrr, mode->max_vrr, old_hz) ==
+	    dcp_vrr_floor_minimum(mode->min_vrr, mode->max_vrr, new_hz))
 		return;
 
 	ret = dcp_crtc_modeset(crtc, commit, true);

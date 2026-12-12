@@ -796,6 +796,35 @@ static void parser_bad_geometry(struct kunit *test)
 	}
 }
 
+/*
+ * "vrr min hz" against a timing's VRR range: 0 or a floor at or under the
+ * minimum keeps the minimum, a higher one replaces it up to 1 Hz under the
+ * maximum, and a fixed, inverted or 1 Hz wide range is left alone.
+ */
+static void parser_vrr_floor_minimum(struct kunit *test)
+{
+	/* A 3840x2160 144 Hz HDMI timing: 40 Hz to just under 144 Hz. */
+	const u32 lo = 40U << 16, hi = (144U << 16) - 52;
+	/* 48000/1001 Hz, as a fractional timing reports it. */
+	const u32 frac = 3142578;
+
+	KUNIT_EXPECT_EQ(test, dcp_vrr_floor_minimum(lo, hi, 0), lo);
+	KUNIT_EXPECT_EQ(test, dcp_vrr_floor_minimum(lo, hi, 30), lo);
+	KUNIT_EXPECT_EQ(test, dcp_vrr_floor_minimum(lo, hi, 40), lo);
+	KUNIT_EXPECT_EQ(test, dcp_vrr_floor_minimum(lo, hi, 72), 72U << 16);
+	KUNIT_EXPECT_EQ(test, dcp_vrr_floor_minimum(lo, hi, 142), 142U << 16);
+	KUNIT_EXPECT_EQ(test, dcp_vrr_floor_minimum(lo, hi, 143), 142U << 16);
+	KUNIT_EXPECT_EQ(test, dcp_vrr_floor_minimum(lo, hi, DCP_VRR_MIN_HZ_MAX),
+			142U << 16);
+	KUNIT_EXPECT_EQ(test, dcp_vrr_floor_minimum(lo, 144U << 16, 200), 143U << 16);
+	KUNIT_EXPECT_EQ(test, dcp_vrr_floor_minimum(frac, 120U << 16, 48), 48U << 16);
+	KUNIT_EXPECT_EQ(test, dcp_vrr_floor_minimum(frac, 120U << 16, 47), frac);
+	KUNIT_EXPECT_EQ(test, dcp_vrr_floor_minimum(lo, 41U << 16, 60), lo);
+	KUNIT_EXPECT_EQ(test, dcp_vrr_floor_minimum(0, 0, 60), 0U);
+	KUNIT_EXPECT_EQ(test, dcp_vrr_floor_minimum(lo, lo, 60), lo);
+	KUNIT_EXPECT_EQ(test, dcp_vrr_floor_minimum(1U << 16, 1U << 16, 60), 1U << 16);
+}
+
 static void parser_notch_vrr(struct kunit *test)
 {
 	struct parser_record record = valid_record(7, 10);
@@ -3315,6 +3344,7 @@ static struct kunit_case parser_cases[] = {
 	KUNIT_CASE(parser_horizontal_rate),
 	KUNIT_CASE(parser_bad_score),
 	KUNIT_CASE(parser_notch_vrr),
+	KUNIT_CASE(parser_vrr_floor_minimum),
 	KUNIT_CASE(parser_vrr_empty_range),
 	KUNIT_CASE(parser_replacement),
 	KUNIT_CASE(parser_held_keeps_edid),
