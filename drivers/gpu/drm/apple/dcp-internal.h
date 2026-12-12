@@ -2135,6 +2135,9 @@ struct dcp_s2r_test_ops {
 #endif
 
 #if IS_ENABLED(CONFIG_KUNIT)
+struct dcp_swap_v27;
+void dcp_edr_prepare_v27(struct apple_dcp *dcp, struct dcp_swap_v27 *swap,
+			 bool carries, u32 sdr);
 void dcp_work_register_backlight(struct work_struct *work);
 void dcp_comp_unbind(struct device *dev, struct device *main, void *data);
 void dcp_platform_shutdown(struct platform_device *pdev);
@@ -2161,9 +2164,6 @@ int iomfb_test_push_context(struct apple_dcp *dcp, enum dcp_context_id context,
 			    u32 out_len, void *data, dcp_callback_t cb,
 			    void *cookie, bool unwind_on_err);
 int dcp_panel_clear_layer0_curve(struct apple_dcp *dcp);
-struct dcp_swap_v27;
-void dcp_edr_prepare_v27(struct apple_dcp *dcp, struct dcp_swap_v27 *swap,
-			 bool carries, u32 sdr);
 struct dcp_swap_v13_3;
 void iomfb_test_edr_prepare_v13_5(struct apple_dcp *dcp,
 				  struct dcp_swap_v13_3 *swap,
