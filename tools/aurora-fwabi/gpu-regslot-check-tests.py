@@ -66,6 +66,10 @@ def phys_base(t):
     return t.replace('reg(8, Physical(0x27d050000),', 'reg(8, Physical(0x27d054000),', 1)
 
 
+def phys_temperature(t):
+    return t.replace('reg(1, Physical(0x28e478000),', 'reg(1, Physical(0x28e460000),', 1)
+
+
 def phys_size(t):
     return t.replace('reg(1, Physical(0x23b2e8000), 0x1000,', 'reg(1, Physical(0x23b2e8000), 0x2000,', 1)
 
@@ -172,6 +176,7 @@ def aic_extra(t):
 MUTATIONS = {'hand-size': (T8103, hand_size), 'hand-drop': (T8103, hand_drop),
              'hand-relative': (T602X, hand_relative), 'hand-extra': (T602X, hand_extra),
              'hand-expression': (T8103, hand_expression), 'fact-offset': (FACTS, fact_offset),
+             'phys-temperature': (T602X, phys_temperature),
              'phys-base': (T8112, phys_base), 'phys-size': (T8103, phys_size), 'phys-extra': (T8112, phys_extra),
              'host-move': (T602X, host_move), 'fact-window': (FACTS, fact_window),
              'phys-drop': (T602X, phys_drop), 'phys-relative': (T8112, phys_relative),
@@ -205,7 +210,7 @@ def main():
         errors, bound = [str(e)], 0
     print('\n'.join(errors))
     assert not errors, 'a register table differs from the facts'
-    assert bound == len(chk.BINDINGS) >= 3
+    assert bound == len(chk.BINDINGS) >= 4
     print(f'PASS: {bound} register tables carry their class\'s and chip\'s computed slots')
 
 

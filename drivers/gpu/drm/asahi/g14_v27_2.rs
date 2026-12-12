@@ -656,13 +656,15 @@ pub(crate) struct Started<'a> {
 }
 
 /// The 27.2 record layout of the GPU family. G13G and G14G share one; G14X (the
-/// multi-cluster G14S) has its own.
+/// multi-cluster G14S and G14C) has its own.
 pub(crate) fn family_layout(cfg: &hw::HwConfig) -> Result<&'static g14_v27_2_abi::Layout> {
     match (cfg.gpu_gen, cfg.gpu_variant) {
         (hw::GpuGen::G13, _) | (hw::GpuGen::G14, hw::GpuVariant::G) => {
             Ok(&g14_v27_2_abi::LAYOUT_G14G)
         }
-        (hw::GpuGen::G14, hw::GpuVariant::S) => Ok(&g14_v27_2_abi::LAYOUT_G14X),
+        (hw::GpuGen::G14, hw::GpuVariant::S | hw::GpuVariant::C) => {
+            Ok(&g14_v27_2_abi::LAYOUT_G14X)
+        }
         _ => Err(ENODEV),
     }
 }
