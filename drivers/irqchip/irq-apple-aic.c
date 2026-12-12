@@ -419,6 +419,16 @@ static const struct aic_info aic3_t8142_info __initconst = {
 	.fw_suspend = true,
 };
 
+static const struct aic_info aic3_t8152_info __initconst = {
+	.version = 3,
+	.irq_cfg = AIC3_IRQ_CFG,
+	.fast_ipi = true,
+	.local_fast_ipi = true,
+	.vm_timer_fiq_readonly = true,
+	/* AIC3 as on T8142: its configuration is lost with the SoC's power in a deep sleep. */
+	.fw_suspend = true,
+};
+
 static const struct of_device_id aic_info_match[] = {
 	{ .compatible = "apple,t6050-aic3", .data = &aic3_t6050_info },
 	{
@@ -432,6 +442,10 @@ static const struct of_device_id aic_info_match[] = {
 	{
 		.compatible = "apple,t8142-aic3",
 		.data = &aic3_t8142_info,
+	},
+	{
+		.compatible = "apple,t8152-aic3",
+		.data = &aic3_t8152_info,
 	},
 	{
 		.compatible = "apple,t6041-aic3",

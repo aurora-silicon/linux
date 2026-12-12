@@ -1240,6 +1240,9 @@ void apple_mbox_set_recv_enabled(struct apple_mbox *mbox, bool enabled)
 	unsigned long flags;
 	u32 val;
 
+	if (mbox->hw->counted_fifo)
+		return;
+
 	spin_lock_irqsave(&mbox->rx_lock, flags);
 	val = readl_relaxed(mbox->regs + mbox->hw->i2a_control);
 	val = enabled ? val | APPLE_ASC_MBOX_CONTROL_RECV_ENABLE :
@@ -1248,6 +1251,12 @@ void apple_mbox_set_recv_enabled(struct apple_mbox *mbox, bool enabled)
 	spin_unlock_irqrestore(&mbox->rx_lock, flags);
 }
 EXPORT_SYMBOL_GPL(apple_mbox_set_recv_enabled);
+
+bool apple_mbox_is_counted_fifo(const struct apple_mbox *mbox)
+{
+	return mbox->hw->counted_fifo;
+}
+EXPORT_SYMBOL_GPL(apple_mbox_is_counted_fifo);
 
 /**
  * apple_mbox_set_send_enabled() - Set or clear the inbox enable in the send control word

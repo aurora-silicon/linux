@@ -16154,9 +16154,9 @@ static int dcp_platform_suspend(struct device *dev)
 	/* Its power sequences may crash the DCP and blank the panel. */
 	if (dcp_takeover_was_aborted(dcp))
 		return -EBUSY;
-	/* The iBoot interface's display stays powered across system sleep. */
+	/* Stop T8152 iBoot DCPs on deep sleep so firmware drops its PSD votes. */
 	if (dcp_is_iboot(dcp))
-		return 0;
+		return dcp_iboot_suspend(dcp);
 	/* TEST: the 27.2 idle-only session's stop (dcp-t6030-ext272.inc). */
 	if (dcp->ext272)
 		return dcp_ext272_suspend(dcp);
@@ -16532,7 +16532,7 @@ static int dcp_platform_resume(struct device *dev)
 	if (dcp_takeover_was_aborted(dcp))
 		return 0;
 	if (dcp_is_iboot(dcp))
-		return 0;
+		return dcp_iboot_resume(dcp);
 	if (dcp->ext272)
 		return dcp_ext272_resume(dcp);
 

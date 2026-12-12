@@ -1325,6 +1325,7 @@
 
 #include "t8152-j873-usb4.dtsi"
 #include "t8152-j804-dcpext.dtsi"
+#include "t8152-j804-sleep.dtsi"
 
 &stockholm {
 	enable-gpios = <&smc_pcio 2 GPIO_ACTIVE_HIGH>;
