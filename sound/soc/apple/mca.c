@@ -1715,12 +1715,12 @@ static u8 mca_cluster_saved_kind(struct mca_cluster *cl)
 	return 0;
 }
 
-static int __maybe_unused apple_mca_suspend_late(struct device *dev)
+static int apple_mca_save(struct device *dev)
 {
 	struct mca_data *mca = dev_get_drvdata(dev);
 	int i, j, n = 0;
 
-	if (!pm_suspend_via_firmware() || pm_runtime_status_suspended(dev))
+	if (pm_runtime_status_suspended(dev))
 		return 0;
 
 	for (i = 0; i < mca->nclusters; i++) {
@@ -1748,12 +1748,12 @@ static int __maybe_unused apple_mca_suspend_late(struct device *dev)
 	return 0;
 }
 
-static int __maybe_unused apple_mca_resume_early(struct device *dev)
+static int apple_mca_restore(struct device *dev)
 {
 	struct mca_data *mca = dev_get_drvdata(dev);
 	int i, j, n = 0;
 
-	if (!pm_resume_via_firmware() || pm_runtime_status_suspended(dev))
+	if (pm_runtime_status_suspended(dev))
 		return 0;
 
 	for (i = 0; i < mca->nclusters; i++) {
@@ -1794,8 +1794,67 @@ static int __maybe_unused apple_mca_resume_early(struct device *dev)
 	return 0;
 }
 
+static void apple_mca_discard_saved(struct device *dev)
+{
+	struct mca_data *mca = dev_get_drvdata(dev);
+	int i;
+
+	for (i = 0; i < mca->nclusters; i++)
+		mca->clusters[i].saved_kind = 0;
+}
+
+static int __maybe_unused apple_mca_suspend_late(struct device *dev)
+{
+	if (!pm_suspend_via_firmware())
+		return 0;
+
+	return apple_mca_save(dev);
+}
+
+static int __maybe_unused apple_mca_resume_early(struct device *dev)
+{
+	if (!pm_resume_via_firmware())
+		return 0;
+
+	return apple_mca_restore(dev);
+}
+
+#ifdef CONFIG_HIBERNATION
+static int apple_mca_freeze_late(struct device *dev)
+{
+	return apple_mca_save(dev);
+}
+
+static int apple_mca_thaw_early(struct device *dev)
+{
+	apple_mca_discard_saved(dev);
+	return 0;
+}
+
+static int apple_mca_restore_early(struct device *dev)
+{
+	if (!pm_hibernate_restored_cold()) {
+		apple_mca_discard_saved(dev);
+		return 0;
+	}
+	return apple_mca_restore(dev);
+}
+#endif
+
 static const struct dev_pm_ops apple_mca_pm_ops = {
-	LATE_SYSTEM_SLEEP_PM_OPS(apple_mca_suspend_late, apple_mca_resume_early)
+	.suspend_late = pm_sleep_ptr(apple_mca_suspend_late),
+	.resume_early = pm_sleep_ptr(apple_mca_resume_early),
+#ifdef CONFIG_HIBERNATION
+	.freeze_late = apple_mca_freeze_late,
+	.thaw_early = apple_mca_thaw_early,
+	.poweroff_late = apple_mca_freeze_late,
+	.restore_early = apple_mca_restore_early,
+#else
+	.freeze_late = pm_sleep_ptr(apple_mca_suspend_late),
+	.thaw_early = pm_sleep_ptr(apple_mca_resume_early),
+	.poweroff_late = pm_sleep_ptr(apple_mca_suspend_late),
+	.restore_early = pm_sleep_ptr(apple_mca_resume_early),
+#endif
 };
 
 static struct platform_driver apple_mca_driver = {

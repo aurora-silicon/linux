@@ -192,7 +192,7 @@
 	 * the four-word request packet carries 36-bit addresses even though
 	 * ADT piodma-num-address-bits is 42 (#3345).
 	 */
-	apcie0_piodma: dma-controller@490030000 {
+	apcie0_piodma: dma@490030000 {
 		compatible = "apple,t8132-pcie-piodma", "apple,pcie-piodma";
 		reg = <0x4 0x90030000 0x0 0x4000>,
 		      <0x4 0x90034000 0x0 0x4000>,
@@ -367,7 +367,7 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1040 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 1042 IRQ_TYPE_LEVEL_HIGH>;
-		power-domains = <&ps_msr>, <&ps_msr_ase_core>;
+		power-domains = <&pmp_report_msr>, <&ps_msr_ase_core>;
 		iommus = <&dart_scaler0 0>, <&dart_scaler0 1>;
 		clocks = <&peripheral_clocks 399>;
 		status = "okay";
@@ -378,7 +378,7 @@
 		reg = <0x3 0xa5000000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1019 IRQ_TYPE_LEVEL_HIGH>;
-		power-domains = <&ps_jpg>;
+		power-domains = <&ps_jpg>, <&pmp_report_jpg>;
 		iommus = <&dart_jpeg00 0>;
 		clocks = <&peripheral_clocks 322>, <&peripheral_clocks 323>;
 		status = "okay";
@@ -389,7 +389,7 @@
 		reg = <0x3 0xa5060000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1022 IRQ_TYPE_LEVEL_HIGH>;
-		power-domains = <&ps_jpg>;
+		power-domains = <&ps_jpg>, <&pmp_report_jpg>;
 		iommus = <&dart_jpeg10 0>;
 		clocks = <&peripheral_clocks 322>, <&peripheral_clocks 323>;
 		status = "okay";
@@ -408,8 +408,9 @@
 		             <AIC_IRQ 966 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 965 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_venc_dma>, <&ps_venc_pipe4>,
-				<&ps_venc_pipe5>, <&ps_venc_me0>, <&ps_venc_me1>;
-		power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1";
+				<&ps_venc_pipe5>, <&ps_venc_me0>, <&ps_venc_me1>,
+				<&pmp_report_venc_sys>;
+		power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1", "perf";
 		iommus = <&dart_ave0 0>, <&dart_ave0 15>,
 			 <&dart_ave1 0>, <&dart_ave1 15>;
 		clocks = <&peripheral_clocks 430>;

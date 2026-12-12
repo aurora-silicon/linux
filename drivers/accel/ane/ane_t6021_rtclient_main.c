@@ -104,6 +104,7 @@
 #include "ane_stats.h"
 #include "ane_pm.h"
 #include "ane_fw_ids.h"
+#include "ane_mem.h"
 #include "ane_t6021.h"
 #include "ane_t6021_boot.h"
 #include "ane_t6021_lifetime.h"
@@ -2376,13 +2377,17 @@ static int ane_t6021_bo_init_locked(struct drm_device *drm, void *data,
 		atomic64_sub(PAGE_ALIGN(args->size), &ane_t6021_bo_total_bytes);
 		return -ENOSPC;
 	}
+	if (!ane_mem_has_headroom(PAGE_ALIGN(args->size))) {
+		atomic64_sub(PAGE_ALIGN(args->size), &ane_t6021_bo_total_bytes);
+		return -ENOMEM;
+	}
 	bo = kzalloc_obj(*bo);
 	if (!bo) {
 		atomic64_sub(PAGE_ALIGN(args->size), &ane_t6021_bo_total_bytes);
 		return -ENOMEM;
 	}
 	bo->cpu = dma_alloc_coherent(drm->dev, args->size, &bo->dma,
-				     GFP_KERNEL);
+				     GFP_KERNEL | __GFP_RETRY_MAYFAIL | __GFP_NOWARN);
 	if (!bo->cpu) {
 		atomic64_sub(PAGE_ALIGN(args->size), &ane_t6021_bo_total_bytes);
 		kfree(bo);
@@ -4581,6 +4586,10 @@ static const struct ane_t602x_soc ane_t8142_soc = {
 	.platform = &ane_t8142_platform,
 };
 
+static const struct ane_t602x_soc ane_t8152_soc = {
+	.platform = &ane_t8152_platform,
+};
+
 static const struct of_device_id ane_rtclient_of_match[] = {
 	{ .compatible = "apple,t6020-ane", .data = &ane_t6020_soc },
 	{ .compatible = "apple,t6021-ane", .data = &ane_t6021_soc },
@@ -4592,6 +4601,7 @@ static const struct of_device_id ane_rtclient_of_match[] = {
 	{ .compatible = "apple,t8140-ane", .data = &ane_h17_soc },
 	{ .compatible = "apple,t6050-ane", .data = &ane_t6050_soc },
 	{ .compatible = "apple,t8142-ane", .data = &ane_t8142_soc },
+	{ .compatible = "apple,t8152-ane", .data = &ane_t8152_soc },
 	{ .compatible = "apple,t6030-ane", .data = &ane_t6030_soc },
 	{ .compatible = "apple,t6031-ane", .data = &ane_t6031_soc },
 	{ }

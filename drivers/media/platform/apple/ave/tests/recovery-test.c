@@ -817,8 +817,39 @@ static void quarantine_no_witness(void)
 	assert(!ave.failed_sessions && !ave.failed_count);
 }
 
+/* A stream outside the domain refuses the start before any mailbox write. */
+static void dart_audit_before_mailbox(void)
+{
+	static u32 bank[0x1800 / 4];
+	static u8 ipc[SZ_16K], cfg[SZ_16K], log[AVE_LOG_BYTES];
+
+	init();
+	memset(bank, 0, sizeof(bank));
+	ave.ipc = (struct ave_buf){ .cpu = ipc, .alloc = sizeof(ipc) };
+	ave.boot_cfg = (struct ave_buf){ .cpu = cfg, .alloc = sizeof(cfg) };
+	ave.log = (struct ave_buf){ .cpu = log, .alloc = sizeof(log), .size = sizeof(log) };
+	ave.dart_regs[0] = bank;
+	ave.n_darts = 1;
+	bank[AVE_DART_PARAMS4 / 4] = 2;
+	bank[AVE_DART_TCR(0) / 4] = AVE_DART_TCR_TRANSLATE;
+	bank[AVE_DART_TTBR(0) / 4] = 0x80001;
+	bank[AVE_DART_TCR(1) / 4] = AVE_DART_TCR_BYPASS;
+	/* A refused start leaves a state the next attempt accepts. */
+	for (unsigned int attempt = 0; attempt < 2; attempt++) {
+		assert(ave_fw_boot(&ave) == -EPERM);
+		assert(ave_fw_idle(&ave));
+		assert(!ave.fw_ever_ran && !ave.data_dirty);
+	}
+	/* Control: a clean DART goes on to publish the boot words and start. */
+	bank[AVE_DART_TCR(1) / 4] = 0;
+	assert(ave_fw_boot(&ave) == -ETIMEDOUT);
+	assert(mailbox[AVE_MBOX_SCRATCH(0) / 4] == AVE_BOOT_MAGIC);
+	assert(ave.fw_ever_ran && ave.boot_unanswered);
+}
+
 int main(void)
 {
+	dart_audit_before_mailbox();
 	cpu_dart_filter();
 	quarantine_churn();
 	quarantine_no_witness();

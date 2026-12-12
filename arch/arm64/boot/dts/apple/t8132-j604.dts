@@ -343,6 +343,15 @@
 	wakeup-source;
 };
 
+/* The SMC's wake reasons (J604 ADT, smc-pmu event_name-bitN). */
+&smc {
+	apple,wake-reasons = <0 8 9 10 11 12 13 40 41 42 43 44 45 48>;
+	apple,wake-reason-names = "pwrbtn", "lid", "sdconn", "codec", "charger",
+				  "ipd", "wifibt", "acattach", "acdetach",
+				  "USB-C_plug", "USB2_plug", "USB2_wake", "aupo",
+				  "rtc";
+};
+
 &bluetooth0 {
 	brcm,board-type = "apple,guam";
 };
@@ -446,13 +455,11 @@
  * read returns sixteen zero bytes and apple_sep gates the sensor.
  */
 &mesa {
+	compatible = "apple,mesa-r3-fingerprint", "apple,mesa-fingerprint";
 	/delete-property/ spi-cpol;
 	spi-cpha;
-	/*
-	 * Per-device factory data from this Mac's own iBoot system container:
-	 * the calibration, and the signed root key the nonce session loads.
-	 */
-	firmware-name = "apple/mesacal-j604.bin", "apple/msrk-j604.bin";
+	/* Per-device factory data from this Mac's own iBoot system container. */
+	firmware-name = "apple/mesacal-j604.bin";
 };
 
 #include "hwmon-common.dtsi"
@@ -842,3 +849,5 @@
 		};
 	};
 };
+
+#include "macbook-pro-14-lcd-camera-cutout.dtsi"

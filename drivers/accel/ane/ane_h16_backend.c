@@ -22,6 +22,7 @@
 #include <linux/soc/apple/pmgr-pwrstate.h>
 #include <linux/soc/apple/pmp-report.h>
 #include <linux/scatterlist.h>
+#include <linux/sched/signal.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -33,6 +34,7 @@
 #include "ane_fw_sleep.h"
 #include "ane_fw_platform.h"
 #include "ane_h16_accel.h"
+#include "ane_mem.h"
 #include "ane_h16_boot.h"
 #include "ane_h16_preload.h"
 #include "ane_t6021_lifetime.h"
@@ -1208,6 +1210,29 @@ static void ane_h16_sleep_unblock(struct ane_h16_device *h)
 		wake_up_all(&h->session.wake);
 }
 
+/*
+ * The cold cycle powers the engine off and boots the firmware again from the
+ * preload, so nothing of the old firmware has to survive the transition. That
+ * holds for an image as well: hibernation and restore take the suspend path.
+ * A warm sleep keeps firmware state across it that an image cannot carry, so
+ * there they stay refused.
+ */
+static unsigned long ane_h16_sleep_event(const struct ane_h16_device *h, unsigned long event)
+{
+	if (h->boot.soc->sleep_warm)
+		return event;
+	switch (event) {
+	case PM_HIBERNATION_PREPARE:
+	case PM_RESTORE_PREPARE:
+		return PM_SUSPEND_PREPARE;
+	case PM_POST_HIBERNATION:
+	case PM_POST_RESTORE:
+		return PM_POST_SUSPEND;
+	default:
+		return event;
+	}
+}
+
 static int ane_h16_pm_event(struct notifier_block *nb, unsigned long event, void *unused)
 {
 	struct ane_h16_device *h = container_of(nb, struct ane_h16_device, pm_notifier);
@@ -1226,6 +1251,7 @@ static int ane_h16_pm_event(struct notifier_block *nb, unsigned long event, void
 			dev_warn_once(h->dev, ANE_FW_SLEEP_REFUSED);
 		return ane_fw_sleep_event(event, pinned);
 	}
+	event = ane_h16_sleep_event(h, event);
 	if (event == PM_POST_SUSPEND) {
 		ane_h16_sleep_resume(h);
 		ane_h16_sleep_unblock(h);
@@ -1264,7 +1290,7 @@ static int ane_h16_pm_event(struct notifier_block *nb, unsigned long event, void
 		dev_warn_once(h->dev, ANE_FW_SLEEP_REFUSED);
 		return NOTIFY_BAD;
 	}
-	/* Hibernation and restore stay refused. */
+	/* With a warm sleep, hibernation and restore stay refused. */
 	if (ane_fw_sleep_refused_cycle(event, pinned, true)) {
 		dev_warn_once(h->dev, ANE_FW_SLEEP_REFUSED);
 		return NOTIFY_BAD;
@@ -1551,16 +1577,35 @@ static int ane_h16_alloc_prot(struct ane_h16_device *h, u64 dva, size_t size, in
 	    (dva != ANE_H16_PROGRAM_ANY && dva != ANE_H16_SHARED_ANY &&
 	     !IS_ALIGNED(dva, SZ_16K)))
 		return -EINVAL;
+	if (dva == ANE_H16_PROGRAM_ANY && !ane_mem_has_headroom(size))
+		return -ENOMEM;
 	m = kzalloc_obj(*m);
 	if (!m)
 		return -ENOMEM;
 	m->size = size;
 	ret = -ENOMEM;
-	m->pages = kvcalloc(size / PAGE_SIZE, sizeof(*m->pages), GFP_KERNEL);
+	m->pages = kvcalloc(size / PAGE_SIZE, sizeof(*m->pages),
+			    dva == ANE_H16_PROGRAM_ANY
+				? (GFP_KERNEL_ACCOUNT | __GFP_RETRY_MAYFAIL | __GFP_NOWARN)
+				: GFP_KERNEL);
 	if (!m->pages)
 		goto free;
 	for (i = 0; i < size / SZ_16K; i++) {
-		struct page *page = alloc_pages(GFP_KERNEL | __GFP_ZERO, order);
+		gfp_t page_gfp = dva == ANE_H16_PROGRAM_ANY
+			? (GFP_KERNEL_ACCOUNT | __GFP_ZERO | __GFP_RETRY_MAYFAIL | __GFP_NOWARN)
+			: (GFP_KERNEL | __GFP_ZERO);
+		struct page *page;
+
+		if (dva == ANE_H16_PROGRAM_ANY) {
+			if (fatal_signal_pending(current)) {
+				ret = -EINTR;
+				goto free;
+			}
+			if ((i & 255) == 0 &&
+			    !ane_mem_has_headroom((u64)(size / SZ_16K - i) * SZ_16K))
+				goto free;
+		}
+		page = alloc_pages(page_gfp, order);
 
 		if (!page)
 			goto free;
@@ -1572,7 +1617,10 @@ static int ane_h16_alloc_prot(struct ane_h16_device *h, u64 dva, size_t size, in
 	m->cpu = vmap(m->pages, size / PAGE_SIZE, VM_MAP, PAGE_KERNEL);
 	if (!m->cpu)
 		goto free;
-	ret = sg_alloc_table_from_pages(&sgt, m->pages, size / PAGE_SIZE, 0, size, GFP_KERNEL);
+	ret = sg_alloc_table_from_pages(&sgt, m->pages, size / PAGE_SIZE, 0, size,
+					dva == ANE_H16_PROGRAM_ANY
+						? (GFP_KERNEL_ACCOUNT | __GFP_RETRY_MAYFAIL | __GFP_NOWARN)
+						: GFP_KERNEL);
 	if (ret)
 		goto free;
 	mutex_lock(&h->window_lock);
@@ -1752,7 +1800,7 @@ static void ane_h16_irq_pause(struct ane_h16_device *h, u64 waited_ns)
 		return;
 	}
 	ret = wait_event_hrtimeout(h->irq_wq, READ_ONCE(h->irq_seq) != seq,
-				   us_to_ktime(min_us));
+				   us_to_ktime(max_t(u32, min_us, 1000)));
 	scoped_guard(spinlock_irqsave, &h->irq_lock) {
 		if (ret)
 			h->irq_timeouts++;
@@ -2363,6 +2411,7 @@ int apple_ane_peer_attach(struct apple_ane *ane, const struct apple_ane_peer *pe
 		ret = -EBUSY;
 		goto unlock;
 	}
+	mcache = h->boot.peer_mcache;
 	h->peer = *peer;
 	ret = ane_h16_peer_map_pages(h, 0, peer->tx, peer->ring_size, &tx);
 	if (!ret)
@@ -2383,6 +2432,7 @@ int apple_ane_peer_attach(struct apple_ane *ane, const struct apple_ane_peer *pe
 		.afpp_dva = afpp,
 		.afpp_size = peer->networks ? peer->networks_size : 0,
 		.spill_dsid = peer->networks ? soc->peer_spill_dsid : 0,
+		.mcache_ready = h->boot.peer_mcache_ready,
 	};
 	/* Map requests may follow SET2 at once. */
 	h->session.peer_empty_irqs = 0;
@@ -2882,12 +2932,12 @@ out:
 }
 
 /*
- * How long dynamic power gating stays off after the last EXECUTE. macOS 27.0
- * on the J616s keeps it off across a run of back-to-back requests and turns
- * it back on about 1 ms after the last one (two 0x002d per run, not per
- * request); toggling it per request costs about 50 us of each EXECUTE ack.
+ * How long dynamic power gating stays off after the last EXECUTE. Hold across
+ * idle gaps up to 50 ms (>= 20 FPS) to avoid per-frame dynamic gate close and
+ * ~50 us synchronous h16_gate(0) reopen RPCs while staying well below
+ * ANE_H16_PERF_IDLE_MS (100 ms).
  */
-#define ANE_H16_GATE_HOLD_NS (2 * NSEC_PER_MSEC)
+#define ANE_H16_GATE_HOLD_NS (50 * NSEC_PER_MSEC)
 
 /* After startup: one program session and the ABI 3 accel node. */
 static int ane_h16_program_stage(struct ane_h16_device *h)

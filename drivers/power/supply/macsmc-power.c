@@ -24,6 +24,7 @@
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
 #include <linux/reboot.h>
+#include <linux/suspend.h>
 #include <linux/workqueue.h>
 
 #include <kunit/static_stub.h>
@@ -138,6 +139,14 @@ struct macsmc_power {
 	bool orderly_shutdown_triggered;
 
 	struct delayed_work dbg_log_work;
+#ifdef CONFIG_HIBERNATION
+	struct {
+		bool chls_valid;
+		u16 chls;
+		bool chwa_valid;
+		bool chwa;
+	} hib_saved;
+#endif
 };
 
 static int macsmc_log_power_set(const char *val, const struct kernel_param *kp);
@@ -1577,7 +1586,63 @@ static void macsmc_power_complete(struct device *dev)
 		power_supply_changed(power->ac);
 }
 
+#ifdef CONFIG_HIBERNATION
+static int macsmc_power_freeze(struct device *dev)
+{
+	struct macsmc_power *power = dev_get_drvdata(dev);
+	u16 chls;
+	bool chwa;
+
+	guard(mutex)(&power->charge_lock);
+	power->hib_saved.chls_valid = false;
+	power->hib_saved.chwa_valid = false;
+
+	if (power->has_chls &&
+	    apple_smc_read_u16(power->smc, SMC_KEY(CHLS), &chls) == 0) {
+		power->hib_saved.chls = chls;
+		power->hib_saved.chls_valid = true;
+	} else if (power->has_chwa &&
+		   apple_smc_read_flag(power->smc, SMC_KEY(CHWA), &chwa) == 0) {
+		power->hib_saved.chwa = chwa;
+		power->hib_saved.chwa_valid = true;
+	}
+	return 0;
+}
+
+static int macsmc_power_restore(struct device *dev)
+{
+	struct macsmc_power *power = dev_get_drvdata(dev);
+	int ret;
+
+	if (!pm_hibernate_restored_cold())
+		return 0;
+
+	guard(mutex)(&power->charge_lock);
+	if (power->hib_saved.chls_valid) {
+		ret = apple_smc_write_u16(power->smc, SMC_KEY(CHLS),
+					  power->hib_saved.chls);
+		if (ret < 0)
+			dev_warn(dev, "hibernation restore: failed to restore CHLS (%#x): %d\n",
+				 power->hib_saved.chls, ret);
+		power->hib_saved.chls_valid = false;
+	} else if (power->hib_saved.chwa_valid) {
+		ret = apple_smc_write_flag(power->smc, SMC_KEY(CHWA),
+					   power->hib_saved.chwa);
+		if (ret < 0)
+			dev_warn(dev, "hibernation restore: failed to restore CHWA (%u): %d\n",
+				 power->hib_saved.chwa, ret);
+		power->hib_saved.chwa_valid = false;
+	}
+	return 0;
+}
+#endif
+
 static const struct dev_pm_ops macsmc_power_pm_ops = {
+#ifdef CONFIG_HIBERNATION
+	.freeze = macsmc_power_freeze,
+	.poweroff = macsmc_power_freeze,
+	.restore = macsmc_power_restore,
+#endif
 	.complete = pm_sleep_ptr(macsmc_power_complete),
 };
 

@@ -955,7 +955,7 @@ fn test_early_refusals_and_cache_lifecycle() {
     assert_eq!(submit(&mut mem, &dev, &vm2, &cmd_with(Some(da)), false), SubmitOutcome::Ok(13));
     // While unretired, a second submit MUST stay Fatal (never misclassified as Refused).
     assert_eq!(submit(&mut mem, &dev, &vm2, &cmd_with(Some(da)), true), SubmitOutcome::Fatal(EBUSY));
-    mem.retire_recovered_application_compute(13).unwrap();
+    mem.retire_recovered_application_compute(13, 0, false).unwrap();
     {
         let job = mem.application_compute.as_ref().unwrap();
         assert!(job.aliases.is_empty() && job.driver_preempt.is_none()

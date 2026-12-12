@@ -249,11 +249,12 @@ struct drm_asahi_params_global {
 	/**
 	 * @max_mesh_workgroups: Upper bound on the mesh shader workgroups the
 	 * GPU runs at once, across all its cores, whatever their shape.
-	 * Userspace may size per-workgroup storage from it; a workgroup that
-	 * finds no free slot still makes progress once another one finishes,
-	 * so the bound decides speed, not correctness. Zero means unknown.
-	 * Older kernels leave it untouched, so userspace must zero-initialize
-	 * the reply buffer.
+	 * Userspace sizes per-workgroup storage from it and relies on it: a
+	 * workgroup may hold its storage while it waits on other workgroups,
+	 * so fewer slots than running workgroups can deadlock. It must never
+	 * be lower than the real concurrency. Zero means unknown. Older
+	 * kernels leave it untouched, so userspace must zero-initialize the
+	 * reply buffer.
 	 */
 	__u32 max_mesh_workgroups;
 
@@ -416,7 +417,7 @@ enum drm_asahi_feature {
 	/** @DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2: M5: versioned render storage. */
 	DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2 = (1UL) << 18,
 
-	/** @DRM_ASAHI_FEATURE_SPARSE_TILES: M5: DRM_ASAHI_BIND_SPARSE_TILE. */
+	/** @DRM_ASAHI_FEATURE_SPARSE_TILES: VM_BIND accepts DRM_ASAHI_BIND_SPARSE_TILE. */
 	DRM_ASAHI_FEATURE_SPARSE_TILES = (1UL) << 19,
 
 	/** @DRM_ASAHI_FEATURE_COMPUTE_MATRIX: M5: compute matrix instructions. */
@@ -695,6 +696,39 @@ enum drm_asahi_feature {
  */
 #define DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS ((1ULL) << 53)
 
+/*
+ * DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS: G18: render commands accept
+ * arbitrary packed 4-bit (x, y) sample positions in multisample_control
+ * within the active sample count's byte mask (0xff for 1x, 0xffff for 2x,
+ * 0xffffffff for 4x), rather than only the default positions (0x88, 0x44cc,
+ * 0xeaa26e26). Without this bit, non-default sample positions are refused
+ * with ENOTSUPP. A feature bit like those of enum drm_asahi_feature,
+ * defined here like bit 32.
+ */
+#define DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS ((1ULL) << 54)
+
+/*
+ * DRM_ASAHI_FEATURE_G18_LAYERED_MSAA_48B: G18: layered (2..=2048 layers)
+ * 2x and 4x multisampled renders accept 48-byte samples (96 KiB tiles) and
+ * optional uncompressed depth/stencil attachments, besides the earlier 8- and
+ * 16-byte color-only layered MSAA envelope. Without this bit, userspace must
+ * keep layered MSAA passes within the 32 KiB / 16-byte envelope. A feature
+ * bit like those of enum drm_asahi_feature, defined here like bit 32.
+ */
+#define DRM_ASAHI_FEATURE_G18_LAYERED_MSAA_48B ((1ULL) << 55)
+
+/*
+ * DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE: G18: firmware partial-render
+ * store programs force depth store (ZLS bit 19, plus compressed store bit 6
+ * when a depth aux buffer is attached) whenever a depth attachment is bound,
+ * even when the render-pass boundary ZLS word clears depth store (e.g.
+ * STORE_OP_DONT_CARE / precise final ZLS store elision). Without this bit,
+ * G18 partial-render store programs copy zls_control verbatim for depth, so
+ * userspace must keep depth store forced on passes that may overflow TVB. A
+ * feature bit like those of enum drm_asahi_feature, defined here like bit 32.
+ */
+#define DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE ((1ULL) << 56)
+
 #define DRM_ASAHI_PARAM_GROUP_VM_STATUS 1
 #define DRM_ASAHI_PARAM_GROUP_QUEUE_LIMITS 2
 
@@ -740,6 +774,9 @@ struct drm_asahi_vm_status {
  * and execution context, returning an allocation error if resources run out.
  * @max_in_flight_per_queue: Hardware scheduler credits per queue. Software
  * may enqueue additional jobs, which wait behind preceding work/dependencies.
+ * SUBMIT sleeps, interruptibly, while the queue's pending jobs already hold
+ * the state the kernel allows one queue (about 2048 jobs), and takes the
+ * submission once earlier jobs have finished.
  * @flags: Reserved, zero.
  * @pad: Reserved, zero.
  *
@@ -1118,8 +1155,12 @@ enum drm_asahi_bind_flags {
 	DRM_ASAHI_BIND_SINGLE_PAGE = (1L << 3),
 
 	/**
-	 * @DRM_ASAHI_BIND_SPARSE_TILE: Reserved for the M5 runtime
-	 * (DRM_ASAHI_FEATURE_SPARSE_TILES). This kernel rejects it.
+	 * @DRM_ASAHI_BIND_SPARSE_TILE: Combined with DRM_ASAHI_BIND_SINGLE_PAGE,
+	 * fill the VA range from per-VM kernel sparse tiles (a zero tile for
+	 * read-only binds, a writable sink for writable binds) while the GEM
+	 * handle only anchors the GPUVA. Requires
+	 * DRM_ASAHI_FEATURE_SPARSE_TILES; without it the bind fails with
+	 * -EINVAL.
 	 */
 	DRM_ASAHI_BIND_SPARSE_TILE = (1L << 4),
 
@@ -1137,6 +1178,12 @@ enum drm_asahi_bind_flags {
 	 * (G17 PublishedRoots and G18/T8152 is_no_peer: the PTEs are downgraded
 	 * to uncached and TLB-invalidated before unmap). Elsewhere the bind
 	 * fails with -EOPNOTSUPP.
+	 *
+	 * Where the flag is accepted, binding a userptr object
+	 * (DRM_IOCTL_ASAHI_GEM_USERPTR) or a PRIME-imported dma-buf with it
+	 * fails with -EINVAL: those pages belong to the caller's address space
+	 * or to another exporter, so the driver cannot control later CPU
+	 * writes to them.
 	 */
 	DRM_ASAHI_BIND_CACHED = (1L << 5),
 };
@@ -1182,6 +1229,16 @@ struct drm_asahi_gem_bind_op {
 /**
  * struct drm_asahi_vm_bind - Arguments passed to
  * DRM_IOCTL_ASAHI_VM_BIND
+ *
+ * On GPUs that validate a batch as a whole, every operation is validated
+ * and prepared before the first mapping changes, then committed in array
+ * order. The kernel sparse tiles and the page tables of every mapping are
+ * allocated before the first operation commits, so failing to allocate
+ * them preserves existing user mappings. Other commit-time errors,
+ * including -ENOMEM from a GPUVA split, may leave earlier operations of
+ * the batch applied. Userspace that keeps metadata of its own about the
+ * mappings must not assume that the batch either fully applied or did not
+ * apply.
  */
 struct drm_asahi_vm_bind {
 	/** @vm_id: The ID of the VM to bind to */
