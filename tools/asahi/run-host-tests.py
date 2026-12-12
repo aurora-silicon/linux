@@ -656,6 +656,10 @@ ASAHI_TESTS = {
         mutations('--mutation', ('drop-feature', 'drop-file-admit', 'drop-prepare',
                                  'drop-commit', 'drop-fail', 'drop-scope-walk',
                                  'drop-empty-scope-recheck'), []),
+    'g18-exact-prior-barriers-tests.py': [([], PASS)] +
+        mutations('--mutation', ('drop-feature', 'drop-prior-check',
+                                 'advance-before-push', 'allow-same-batch-prior',
+                                 'wrong-bit'), []),
     'g18-ordered-fragment-barriers-tests.py': [([], PASS)] +
         mutations('--mutation', ('drop-fragment-barriers', 'drop-ordered-fragment-barriers',
                                  'drop-ordered-partial-renders', 'drop-command-flag',
