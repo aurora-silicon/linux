@@ -332,10 +332,31 @@
 };
 
 /*
- * The HDMI port is dispext0 through ATC2's DisplayPort PHY (ADT atc-phy2,
- * atc2-dpxbar, no USB controller) and a DP-to-HDMI converter at i2c0 0x08
- * (pcon0), with hot-plug on AOP GPIO 41. ATC2 stays off with dispext0.
+ * The HDMI port is dispext0 through ATC2's DisplayPort PHY (ADT
+ * /arm-io/atc-phy2, atc2-dpxbar, no USB controller) and a DP-to-HDMI
+ * converter at /arm-io/i2c0/pcon0 (0x08), with hot-plug and power rails
+ * from /arm-io/dp2hdmi-gpio0 (function-hdmi_hpd on AOP GPIO 41,
+ * function-hdmi_pwr_en on SMC gP0f, function-dp2hdmi_pwr_en on SMC gP1a).
  */
+&atcphy2 {
+	status = "okay";
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@2 {
+			reg = <2>;
+			atcphy2_dp: endpoint {
+				remote-endpoint = <&dcpext0_hdmi>;
+			};
+		};
+	};
+};
+
+&atc2_dpxbar {
+	status = "okay";
+};
 
 &wifi0 {
 	/* ADT /arm-io/wlan module-instance */
@@ -468,9 +489,22 @@
 #include "t8132-j604-hwmon-rails.dtsi"
 
 /*
- * The PMGR domains of the USB-C ports this board wires beyond ATC0/ATC1, as
- * the M4 firmware path's policy enables ATC0/ATC1's.
+ * The PMGR domains of the ATC blocks this board wires beyond ATC0/ATC1 (ATC2
+ * for the fixed HDMI DisplayPort PHY, ATC3 for the right USB-C port), as the
+ * M4 firmware path's policy enables ATC0/ATC1's.
  */
+&ps_atc2_common {
+	status = "okay";
+};
+
+&ps_atc2_usb_aon {
+	status = "okay";
+};
+
+&ps_atc2_usb {
+	status = "okay";
+};
+
 &ps_atc3_common {
 	status = "okay";
 };
@@ -530,11 +564,10 @@
 #include "t8132-j604-atcphy-tunables.dtsi"
 
 /*
- * External displays over USB-C: both pipes (dcpext0/1), routed through each
- * port's display crossbar to its ATC PHY in DisplayPort alt mode. The left
- * ports sit on ATC0/ATC1 with typec0/typec1 as on the J713, the right port on
- * ATC3 with typec3 (its PHY is marked above). The HDMI port (ATC2) is not
- * described here.
+ * External displays: both pipes (dcpext0/1), routed through each port's
+ * display crossbar to its ATC PHY. The left USB-C ports sit on ATC0/ATC1 with
+ * typec0/typec1 as on the J713, the right USB-C port on ATC3 with typec3, and
+ * the HDMI port on ATC2 as dcpext0's fixed DisplayPort output.
  */
 &atcphy0 {
 	apple,dp-alt-mode;
@@ -577,27 +610,49 @@
 };
 
 /*
- * dcpext0's Type-C routes, UFP mux selector 2 on each ATC crossbar
- * (cells 0/1/2: DP PHY, DP IN0, DP IN1). The routes are disabled here; the
- * display gate enables them only for a dcpext the boot loader handed over,
- * since a USB-C port controller waits for every available route.
+ * dcpext0: hybrid external pipeline driving the fixed HDMI port on ATC2
+ * (ADT /arm-io/atc-phy2, atc2-dpxbar, /arm-io/dp2hdmi-gpio0) and Type-C
+ * routes on ATC0/ATC1/ATC3, all using UFP mux selector 2 on each ATC
+ * crossbar (cells 0/1/2: DP PHY, DP IN0, DP IN1). The Type-C routes stay
+ * disabled here; the display gate enables them only for a dcpext the boot
+ * loader handed over, since a USB-C port controller waits for every available
+ * route.
  */
 &dcpext0 {
-	apple,connector-type = "USB-C";
-	phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>, <&atcphy3 PHY_TYPE_DP>;
-	phy-names = "typec0", "typec1", "typec2";
-	mux-controls = <&atc0_dpxbar 0>, <&atc1_dpxbar 0>,
+	apple,connector-type = "HDMI-A";
+	hdmi-hpd-gpios = <&pinctrl_aop 41 GPIO_ACTIVE_HIGH>;
+	hdmi-pwren-gpios = <&smc_gpio 15 GPIO_ACTIVE_HIGH>;
+	dp2hdmi-pwren-gpios = <&smc_gpio 26 GPIO_ACTIVE_HIGH>;
+	phys = <&atcphy2 PHY_TYPE_DP>,
+	       <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>, <&atcphy3 PHY_TYPE_DP>;
+	phy-names = "dp-phy", "typec0", "typec1", "typec2";
+	mux-controls = <&atc2_dpxbar 0>,
+		       <&atc0_dpxbar 0>, <&atc1_dpxbar 0>,
 		       <&atc0_dpxbar 1>, <&atc0_dpxbar 2>,
 		       <&atc1_dpxbar 1>, <&atc1_dpxbar 2>,
 		       <&atc3_dpxbar 0>, <&atc3_dpxbar 1>, <&atc3_dpxbar 2>;
-	mux-control-names = "typec0", "typec1",
+	mux-control-names = "dp-xbar", "typec0", "typec1",
 			    "typec0-dpin0", "typec0-dpin1",
 			    "typec1-dpin0", "typec1-dpin1",
 			    "typec2", "typec2-dpin0", "typec2-dpin1";
+	mux-index = <2>;
+	apple,dptx-phy = <2>;
 	apple,typec-mux-indices = <2 2 2>;
 	apple,typec-dptx-phys = <0 1 3>;
 
 	status = "okay";
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@1 {
+			reg = <1>;
+			dcpext0_hdmi: endpoint {
+				remote-endpoint = <&atcphy2_dp>;
+			};
+		};
+	};
 
 	typec-routes {
 		#address-cells = <1>;

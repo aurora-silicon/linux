@@ -4286,9 +4286,10 @@ static int apple_atc_tunnel_pclk(struct apple_atcphy *atcphy, unsigned int sourc
 	 ((req) ? AUSPLL_APB_CMD_OVERRIDE_REQ : 0))
 
 /*
- * T8132 DisplayPort alt mode: the DP lanes and AUX sit in the core window at
- * the T8122 offsets and run the T8122 sequences. Only on a port whose board
- * description says it is wired for it (apple,dp-alt-mode).
+ * T8132 DisplayPort: the DP lanes and AUX sit in the core window at the T8122
+ * offsets and run the T8122 sequences. Enabled on a port whose board
+ * description wires it for DisplayPort, either in Type-C alt mode
+ * (apple,dp-alt-mode) or directly to a display controller (port@2).
  */
 static bool atcphy_t8132_dp_on(const struct apple_atcphy *atcphy)
 {
@@ -9492,8 +9493,13 @@ static int atcphy_probe(struct platform_device *pdev)
 
 	atcphy->dev = dev;
 	atcphy->np = dev->of_node;
-	atcphy->t8132_dp_alt = atcphy->hw->gen == ATCPHY_GENERATION_T8132 &&
-			       of_property_read_bool(dev->of_node, "apple,dp-alt-mode");
+	if (atcphy->hw->gen == ATCPHY_GENERATION_T8132) {
+		struct device_node *dp_ep __free(device_node) =
+			of_graph_get_endpoint_by_regs(dev->of_node, 2, -1);
+
+		atcphy->t8132_dp_alt = of_property_read_bool(dev->of_node, "apple,dp-alt-mode") ||
+				       dp_ep;
+	}
 	atcphy->fixed_usb3 = of_property_read_bool(dev->of_node, "apple,fixed-usb3");
 	atcphy->cio_only = atcphy->hw->typec_cio_only && !atcphy->fixed_usb3;
 	apple_atc_tunnel_wiring(atcphy);
@@ -10540,12 +10546,15 @@ static int atcphy_suspend(struct device *dev)
 	 * host or as a device: the glue then keeps the controller, and with it
 	 * the power domain this PHY shares, on across system sleep, so the link
 	 * stays as it is. So does one in CIO mode, whose domain the PHY holds
-	 * itself until the resume: the router's power states do not keep it.
-	 * Without either, or in a deeper sleep state, it is lost.
+	 * itself until the resume: the router's power states do not keep it;
+	 * or a four-lane DP-only PHY (fixed or on a USB-C port) whose display
+	 * controller holds its power domain via wakeup_path. Without any of
+	 * these, or in a deeper sleep state, it is lost.
 	 */
 	if (atcphy->t8132_common_owned &&
 	    (pm_suspend_target_state != PM_SUSPEND_TO_IDLE ||
-	     !(atcphy->dwc3_running || atcphy_cio_can_hold(atcphy))))
+	     !(atcphy->dwc3_running || atcphy_cio_can_hold(atcphy) ||
+	       (atcphy->mode == APPLE_ATCPHY_MODE_DP && dev->power.wakeup_path))))
 		return -EBUSY;
 	atcphy->pd_hold_sleep = pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
 				atcphy_cio_can_hold(atcphy);

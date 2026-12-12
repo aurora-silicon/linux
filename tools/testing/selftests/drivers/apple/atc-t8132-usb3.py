@@ -138,7 +138,7 @@ struct phy;
 struct phy_ops { int (*init)(struct phy *); int (*exit)(struct phy *); int (*power_off)(struct phy *); };
 struct phy { struct apple_atcphy *atc; unsigned power_count,init_count,mutex;
     const struct phy_ops *ops;void *pwr; };
-struct device { struct apple_atcphy *atc; };
+struct device { struct apple_atcphy *atc; struct { bool wakeup_path; } power; };
 static struct apple_atcphy *dev_get_drvdata(struct device *d) { return d->atc; }
 /*
  * genpd's system-sleep accounting of ATCn_USB: the PHY and its syscore hold device.
@@ -814,7 +814,8 @@ int main(void)
             assert control != role_program, name
             run(Path(directory), name + "-negative-control", control, expect_failure=True, expect=expect)
         permissive = program.replace(
-            "(pm_suspend_target_state != PM_SUSPEND_TO_IDLE ||\n\t     !(atcphy->dwc3_running || atcphy_cio_can_hold(atcphy)))", "false", 1)
+            "(pm_suspend_target_state != PM_SUSPEND_TO_IDLE ||\n\t     !(atcphy->dwc3_running || atcphy_cio_can_hold(atcphy) ||\n\t       (atcphy->mode == APPLE_ATCPHY_MODE_DP && dev->power.wakeup_path)))",
+            "false", 1)
         assert permissive != program
         run(Path(directory), "suspend-deep-negative-control", permissive, expect_failure=True)
         host_only = program.replace(
@@ -825,7 +826,7 @@ int main(void)
             "!(atcphy->dwc3_running ||", "!(atcphy->t8132_ss ||", 1)
         assert no_reset != program
         run(Path(directory), "suspend-reset-negative-control", no_reset, expect_failure=True)
-        no_cio = program.replace(" || atcphy_cio_can_hold(atcphy))))", ")))", 1)
+        no_cio = program.replace(" || atcphy_cio_can_hold(atcphy)", "", 1)
         assert no_cio != program
         run(Path(directory), "suspend-cio-negative-control", no_cio, expect_failure=True)
         mode_only = program.replace(

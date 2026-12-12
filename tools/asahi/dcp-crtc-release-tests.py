@@ -304,6 +304,8 @@ static unsigned int dcp_fabric_dpin_slot(unsigned int n) { return n; }
 static void dcp_tb_clear_owner_locked(struct apple_dcp_typec_port *p, struct apple_dcp_typec_route **s)
 { (void)p; *s = NULL; }
 static int gpiod_get_value_cansleep(void *g) { (void)g; return 0; }
+/* No fixed HDMI port here: dcp.hdmi_hpd is NULL, so there is nothing to give back. */
+static void dcp_hdmi_give_back_locked(struct apple_dcp *d) { (void)d; }
 static void dcp_typec_pipeline_freed(void) { }
 '''
 

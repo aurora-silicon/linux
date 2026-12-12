@@ -429,7 +429,8 @@ struct apple_dcp {
 	/* What dcp_disable_typec_work() and dcp_enable_typec_work() also stop and start */
 	struct { bool stopped; } announce;
 	struct delayed_work typec_relink_wq, announce_wq, external_stop_retry_wq, hdmi_settle_wq,
-			    hdmi_recheck_wq, link_recovery_wq, hotplug_retrain_retry_wq, hybrid_wq;
+			    hdmi_recheck_wq, hdmi_sync_wq, link_recovery_wq,
+			    hotplug_retrain_retry_wq, hybrid_wq;
 	struct work_struct external_stop_work, tb_event_work;
 	struct mutex tb_event_lock;
 	unsigned int tb_events;

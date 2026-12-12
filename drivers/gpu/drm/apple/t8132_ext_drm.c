@@ -1284,6 +1284,10 @@ static int t8132_ext_out_init(struct drm_device *drm, struct platform_device *pd
 		goto err_crtc;
 	out->encoder.possible_crtcs = drm_crtc_mask(&out->crtc);
 	ret = drm_connector_init(drm, &out->connector, &t8132_ext_connector_funcs,
+				 of_property_match_string(pdev->dev.of_node,
+							  "apple,connector-type",
+							  "HDMI-A") >= 0 ?
+				 DRM_MODE_CONNECTOR_HDMIA :
 				 DRM_MODE_CONNECTOR_DisplayPort);
 	if (ret)
 		goto err_encoder;

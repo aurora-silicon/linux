@@ -3377,7 +3377,8 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 	ret = dptxport_connect(dcp->dptxport[port].service,
 			       dfp_port,
 			       dcp->dptx_phy, dcp->dptx_die,
-			       dcp_is_typec_output(dcp) && !dcp_ext_dptx_607(dcp));
+			       (dcp_is_typec_output(dcp) || (t8132 && dcp->hdmi_hpd)) &&
+			       !dcp_ext_dptx_607(dcp));
 	if (ret == -ESTALE)
 		goto out_unlock;
 	if (ret) {
@@ -3546,7 +3547,7 @@ out_withdraw:
 	 * A T8132 dcpext's release lowers only the HPD of a connected port, so
 	 * a withdrawn one lowers its HPD here.
 	 */
-	if (t8132 && dcp_is_typec_output(dcp) &&
+	if (t8132 && (dcp_is_typec_output(dcp) || dcp->hdmi_hpd) &&
 	    dptx_service_available(&dcp->dptxport[port])) {
 		err = dptxport_set_hpd(dcp->dptxport[port].service, false);
 		if (err)
@@ -5009,7 +5010,7 @@ static void dcp_t8132_dptx_teardown_log(struct apple_dcp *dcp, u32 port,
  * after the call timed out is the call's orphan's (see
  * dcp_dptx_release_locked()).
  */
-static void dcp_t8132_hpd_low(struct apple_dcp *dcp, u32 port)
+void dcp_t8132_hpd_low(struct apple_dcp *dcp, u32 port)
 {
 	int ret;
 
@@ -8787,6 +8788,7 @@ VISIBLE_IF_KUNIT void dcp_disable_typec_work(struct apple_dcp *dcp, bool release
 	dcp_hdmi_disable(dcp);
 	disable_delayed_work_sync(&dcp->hdmi_settle_wq);
 	disable_delayed_work_sync(&dcp->hdmi_recheck_wq);
+	disable_delayed_work_sync(&dcp->hdmi_sync_wq);
 	disable_delayed_work_sync(&dcp->link_recovery_wq);
 	disable_work_sync(&dcp->tb_event_work);
 	scoped_guard(mutex, &dcp->tb_event_lock) {
@@ -8809,6 +8811,7 @@ VISIBLE_IF_KUNIT void dcp_enable_typec_work(struct apple_dcp *dcp)
 	enable_delayed_work(&dcp->announce_wq);
 	enable_delayed_work(&dcp->hdmi_settle_wq);
 	enable_delayed_work(&dcp->hdmi_recheck_wq);
+	enable_delayed_work(&dcp->hdmi_sync_wq);
 	enable_delayed_work(&dcp->link_recovery_wq);
 	enable_work(&dcp->tb_event_work);
 	enable_work(&dcp->t8132_port_work);
@@ -9970,15 +9973,16 @@ static bool dcp_fixed_phy_disabled(struct device *dev)
 }
 
 /*
- * A T6030 external processor's fixed (HDMI) output is optional. Its Type-C
- * routes must register whatever happens to that output: every USB-C port
- * lists them and waits for them, as the panel's DRM device waits for this
- * processor. Keep deferring while the HDMI parts may still appear, then go
- * on as a Type-C-only pipe. Elsewhere the error ends the probe, as before.
+ * A T6030 or adopted T8132 external processor's fixed (HDMI) output is
+ * optional. Its Type-C routes must register whatever happens to that output:
+ * every USB-C port lists them and waits for them, as the panel's DRM device
+ * waits for a T6030 processor. Keep deferring while the HDMI parts may still
+ * appear, then go on as a Type-C-only pipe. Elsewhere the error ends the
+ * probe, as before.
  */
 static int dcp_fixed_output_error(struct apple_dcp *dcp, int err, const char *what)
 {
-	if (!dcp->external_native)
+	if (!dcp->external_native && !dcp_is_t8132_ext(dcp))
 		return err;
 	if (err == -EPROBE_DEFER) {
 		err = driver_deferred_probe_check_state(dcp->dev);
@@ -9999,6 +10003,7 @@ static int dcp_fixed_output_error(struct apple_dcp *dcp, int err, const char *wh
 	/* A requested HPD interrupt stays disabled: nothing enables it now. */
 	dcp->hdmi_hpd_irq = 0;
 	dcp->hdmi_hpd = NULL;
+	dcp->hdmi = NULL;
 	dcp->hdmi_pwren = NULL;
 	dcp->dp2hdmi_pwren = NULL;
 	dcp->phy = NULL;
@@ -10123,6 +10128,99 @@ static void dcp_t8132_ext_routes(struct apple_dcp *dcp)
 	}
 	dev_info(dcp->dev, "%u Type-C display route(s) registered, no DP alt mode\n",
 		 dcp->nr_typec_routes);
+}
+
+/*
+ * Acquire the fixed HDMI output's suppliers for an adopted T8132 external DCP
+ * before live RTKit adoption starts, so any supplier deferral returns
+ * -EPROBE_DEFER cleanly without retaining a session. The PHY and crossbar stay
+ * idle until HDMI HPD is high.
+ */
+static int dcp_t8132_ext_fixed_probe(struct apple_dcp *dcp)
+{
+	struct device *dev = dcp->dev;
+	u32 mux_index;
+	int ret;
+
+	if (dcp_fixed_phy_disabled(dev))
+		return dcp_fixed_output_error(dcp, -ENODEV, "dp-phy");
+	dcp->phy = devm_phy_optional_get(dev, "dp-phy");
+	if (IS_ERR(dcp->phy))
+		return dcp_fixed_output_error(dcp, PTR_ERR(dcp->phy), "dp-phy");
+	if (!dcp->phy)
+		return 0;
+	dcp->fixed_phy = dcp->phy;
+
+	dcp->hdmi_hpd = devm_gpiod_get_optional(dev, "hdmi-hpd", GPIOD_IN);
+	if (IS_ERR(dcp->hdmi_hpd))
+		return dcp_fixed_output_error(dcp, PTR_ERR(dcp->hdmi_hpd), "hdmi-hpd");
+
+	dcp->hdmi_pwren = devm_gpiod_get_optional(dev, "hdmi-pwren", GPIOD_OUT_HIGH);
+	if (IS_ERR(dcp->hdmi_pwren))
+		return dcp_fixed_output_error(dcp, PTR_ERR(dcp->hdmi_pwren), "hdmi-pwren");
+
+	dcp->dp2hdmi_pwren = devm_gpiod_get_optional(dev, "dp2hdmi-pwren", GPIOD_OUT_HIGH);
+	if (IS_ERR(dcp->dp2hdmi_pwren))
+		return dcp_fixed_output_error(dcp, PTR_ERR(dcp->dp2hdmi_pwren),
+					      "dp2hdmi-pwren");
+
+	if (!of_property_read_u32(dev->of_node, "mux-index", &mux_index)) {
+		dcp->fixed_mux_index = mux_index;
+		dcp->xbar = devm_mux_control_get(dev, "dp-xbar");
+		if (IS_ERR(dcp->xbar))
+			return dcp_fixed_output_error(dcp, PTR_ERR(dcp->xbar), "dp-xbar");
+		dcp->fixed_xbar = dcp->xbar;
+
+		dcp->typec_mux = fwnode_typec_mux_get(dev_fwnode(dev));
+		if (IS_ERR(dcp->typec_mux)) {
+			ret = PTR_ERR(dcp->typec_mux);
+			dcp->typec_mux = NULL;
+			return dcp_fixed_output_error(dcp, ret, "typec-mux");
+		}
+		ret = devm_add_action_or_reset(dev, dcp_release_fixed_route, dcp);
+		if (ret)
+			return dcp_fixed_output_error(dcp, ret, "fixed route cleanup");
+	}
+
+	ret = dcp_hdmi_init(dcp);
+	if (ret)
+		return dcp_fixed_output_error(dcp, ret, "hdmi service");
+	if (dcp->hdmi_hpd) {
+		int irq = gpiod_to_irq(dcp->hdmi_hpd);
+
+		if (irq < 0)
+			return dcp_fixed_output_error(dcp, irq, "hdmi-hpd interrupt");
+		dcp->hdmi_hpd_irq = irq;
+		ret = devm_request_threaded_irq(dev, dcp->hdmi_hpd_irq,
+						dcp_dp2hdmi_hpd_edge, dcp_dp2hdmi_hpd,
+						IRQF_ONESHOT | IRQF_NO_AUTOEN |
+						IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING,
+						"dp2hdmi-hpd-irq", dcp);
+		if (ret < 0)
+			return dcp_fixed_output_error(dcp, ret, "hdmi-hpd interrupt");
+	}
+
+	return 0;
+}
+
+static void dcp_t8132_ext_hdmi_start(struct apple_dcp *dcp)
+{
+	bool connected;
+
+	if (!dcp->fixed_phy || !dcp->hdmi_hpd)
+		return;
+	if (dcp->hdmi_pwren || dcp->dp2hdmi_pwren)
+		msleep(100);
+	dcp_hdmi_enable(dcp);
+	enable_delayed_work(&dcp->hdmi_settle_wq);
+	enable_delayed_work(&dcp->hdmi_recheck_wq);
+	enable_delayed_work(&dcp->hdmi_sync_wq);
+	connected = gpiod_get_value_cansleep(dcp->hdmi_hpd) > 0;
+	dev_info(dcp->dev, "DP2HDMI HPD at start: connected:%d\n", connected);
+	if (connected)
+		dcp_t8132_hdmi_connect(dcp);
+	if (dcp->hdmi_hpd_irq)
+		dcp_fabric_run_resume(&dcp_resume_ops, dcp);
 }
 
 static int dcp_s2r_pm_register(struct apple_dcp *dcp);
@@ -11039,8 +11137,14 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, dcp);
 
 	if (iomfb_is_m4(dcp)) {
-		dcp->fixed_connector_type = DRM_MODE_CONNECTOR_eDP;
-		dcp->connector_type = DRM_MODE_CONNECTOR_eDP;
+		if (dcp->hw.external_processor) {
+			ret = dcp_t8132_ext_fixed_probe(dcp);
+			if (ret)
+				return ret;
+		} else {
+			dcp->fixed_connector_type = DRM_MODE_CONNECTOR_eDP;
+			dcp->connector_type = DRM_MODE_CONNECTOR_eDP;
+		}
 		bitmap_zero(dcp->iomfb_surfaces, DCP_MAX_PLANES);
 		set_bit(0, dcp->iomfb_surfaces);
 		ret = iomfb_m4_init(dcp);
@@ -11056,6 +11160,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 				ret = iomfb_m4_adopt_external(dcp);
 			if (!ret) {
 				dcp_t8132_ext_routes(dcp);
+				dcp_t8132_ext_hdmi_start(dcp);
 				iomfb_m4_ext_idle_kick(dcp);
 			}
 			return ret;
@@ -11661,6 +11766,13 @@ static void dcp_platform_remove(struct platform_device *pdev)
 	if (dcp_t8132_ext_m4_node(pdev->dev.of_node)) {
 		/* Enabled with its Type-C routes, see dcp_t8132_ext_routes(). */
 		if (dcp) {
+			if (dcp->hdmi_hpd_irq)
+				disable_irq(dcp->hdmi_hpd_irq);
+			dcp_hdmi_disable(dcp);
+			disable_delayed_work_sync(&dcp->hdmi_settle_wq);
+			disable_delayed_work_sync(&dcp->hdmi_recheck_wq);
+			disable_delayed_work_sync(&dcp->hdmi_sync_wq);
+			dcp_t8132_hdmi_disconnect(dcp);
 			disable_delayed_work_sync(&dcp->typec_reconnect_wq);
 			iomfb_m4_ext_idle_close(dcp, true);
 		}
@@ -11745,6 +11857,10 @@ VISIBLE_IF_KUNIT void dcp_platform_shutdown(struct platform_device *pdev)
 	}
 
 	if (dcp && iomfb_is_m4(dcp)) {
+		if (dcp->hdmi_hpd_irq)
+			disable_irq(dcp->hdmi_hpd_irq);
+		disable_delayed_work_sync(&dcp->hdmi_sync_wq);
+		dcp_t8132_hdmi_disconnect(dcp);
 		dcp_comp_unbind(&pdev->dev, NULL, NULL);
 		return;
 	}
@@ -15546,11 +15662,27 @@ static void dcp_t8132_sleep_release(struct apple_dcp *dcp)
 	if (dptx_service_available(&dcp->dptxport[0]) &&
 	    READ_ONCE(dcp->dptxport[0].connected))
 		iomfb_m4_ext_relink_expect(dcp);
-	dcp_t8132_hpd_low(dcp, 0);
-	/* Released whatever the firmware answers (dcp_dptx_release_locked()). */
-	dcp_dptx_disconnect(dcp, 0);
-	dcp_typec_route_park(dcp);
+	if (!READ_ONCE(dcp->active_typec_route) && dcp->fixed_phy && dcp->hdmi_hpd) {
+		dcp_t8132_hdmi_disconnect(dcp);
+	} else {
+		dcp_t8132_hpd_low(dcp, 0);
+		/* Released whatever the firmware answers (dcp_dptx_release_locked()). */
+		dcp_dptx_disconnect(dcp, 0);
+		dcp_typec_route_park(dcp);
+	}
 	dcp->t8132_sleep_released = true;
+}
+
+static void dcp_t8132_hdmi_resume(struct apple_dcp *dcp, bool released)
+{
+	if (!dcp->hdmi_hpd_irq)
+		return;
+	if (!released) {
+		dcp_hdmi_enable(dcp);
+		enable_delayed_work(&dcp->hdmi_sync_wq);
+		dcp_t8132_hdmi_queue_sync(dcp);
+	}
+	dcp_fabric_run_resume(&dcp_resume_ops, dcp);
 }
 
 /* After the sleep, or a suspend that failed: the route back, then the link. */
@@ -15559,6 +15691,16 @@ static void dcp_t8132_sleep_reconnect(struct apple_dcp *dcp)
 	if (!dcp->t8132_sleep_released)
 		return;
 	dcp->t8132_sleep_released = false;
+	if (!READ_ONCE(dcp->active_typec_route) && dcp->fixed_phy && dcp->hdmi_hpd) {
+		bool connected = gpiod_get_value_cansleep(dcp->hdmi_hpd) > 0;
+
+		scoped_guard(mutex, &dcp->hpd_mutex)
+			iomfb_m4_ext_relink_arm(dcp, connected);
+		dcp_enable_typec_work(dcp);
+		if (connected)
+			dcp_t8132_hdmi_queue_sync(dcp);
+		return;
+	}
 	dcp_typec_route_unpark(dcp);
 	/*
 	 * A display unplugged from now on (or already) is not waited for: an
@@ -16243,12 +16385,21 @@ static int dcp_platform_suspend(struct device *dev)
 	 * (iomfb_m4_suspend()).
 	 */
 	if (iomfb_is_m4(dcp)) {
+		bool released;
 		int ret;
 
+		if (dcp->hdmi_hpd_irq)
+			disable_irq(dcp->hdmi_hpd_irq);
 		dcp_t8132_sleep_release(dcp);
+		released = dcp->t8132_sleep_released;
+		if (!released && dcp->hdmi_hpd_irq) {
+			dcp_hdmi_disable(dcp);
+			disable_delayed_work_sync(&dcp->hdmi_sync_wq);
+		}
 		ret = iomfb_m4_suspend(dcp);
 		if (ret) {
 			dcp_t8132_sleep_reconnect(dcp);
+			dcp_t8132_hdmi_resume(dcp, released);
 			return ret;
 		}
 		dcp_t8132_sleep_stopped(dcp);
@@ -16588,9 +16739,11 @@ static int dcp_platform_resume(struct device *dev)
 	fw_runs = dcp_sleep_13_5_start(dcp);
 
 	if (iomfb_is_m4(dcp)) {
+		bool released = dcp->t8132_sleep_released;
 		int ret = iomfb_m4_resume(dcp);
 
 		dcp_t8132_sleep_reconnect(dcp);
+		dcp_t8132_hdmi_resume(dcp, released);
 		return ret;
 	}
 	if (READ_ONCE(dcp->ext_dead))

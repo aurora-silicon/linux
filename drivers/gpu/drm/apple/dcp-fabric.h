@@ -176,6 +176,9 @@ void dcp_fabric_init(struct apple_dcp *dcp);
 void dcp_fabric_hdmi_resume(struct apple_dcp *dcp);
 void dcp_fabric_hdmi_reinit(struct apple_dcp *dcp, const char *why);
 void dcp_fabric_hdmi_retry(struct apple_dcp *dcp);
+int dcp_t8132_hdmi_connect(struct apple_dcp *dcp);
+void dcp_t8132_hdmi_disconnect(struct apple_dcp *dcp);
+void dcp_t8132_hdmi_queue_sync(struct apple_dcp *dcp);
 void dcp_dp2hdmi_record_edge(struct apple_dcp *dcp);
 irqreturn_t dcp_dp2hdmi_hpd_edge(int irq, void *data);
 irqreturn_t dcp_dp2hdmi_hpd(int irq, void *data);
@@ -184,6 +187,7 @@ void dcp_fabric_shutdown_dptx(struct apple_dcp *dcp);
 /* DPTX operations supplied by the DCP firmware layer. */
 int dcp_dptx_connect(struct apple_dcp *dcp, u32 port);
 int dcp_dptx_disconnect(struct apple_dcp *dcp, u32 port);
+void dcp_t8132_hpd_low(struct apple_dcp *dcp, u32 port);
 int dcp_ext_idle_wake(struct apple_dcp *dcp);
 void dcp_ext_idle_kick(struct apple_dcp *dcp);
 bool dcp_is_external_h17p(struct apple_dcp *dcp);

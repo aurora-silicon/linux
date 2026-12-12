@@ -162,6 +162,8 @@ struct iomfb_m4_ext_mode {
 	s64 score;
 	/* Its colour element is one the timing lists as needing DSC */
 	bool dsc;
+	/* Only an unsafe colour element exists, see dcp_m4_ext_pick_color() */
+	bool unsafe;
 };
 
 /* A scratch-only realtime bandwidth mailbox (D003) is this long */
@@ -3512,6 +3514,7 @@ static int dcp_m4_ext_pick_preferred(struct iomfb_m4 *dcp, u64 capacity, const c
 	unsigned int n = dcp->ext_mode_count;
 	u64 native = 0;
 	u32 width = 0, height = 0;
+	bool safe_pref = false;
 	int best = -1;
 
 	for (unsigned int k = 0; k < dcp->ext_pref_count; k++)
@@ -3527,11 +3530,18 @@ static int dcp_m4_ext_pick_preferred(struct iomfb_m4 *dcp, u64 capacity, const c
 			height = e[i].mode.vdisplay;
 			native = (u64)width * height;
 		}
+	for (unsigned int i = 0; native && i < n; i++)
+		if (dcp_m4_ext_same_size(&e[i].mode, width, height) && !e[i].dsc &&
+		    !e[i].unsafe && dcp_m4_ext_sink_preferred(dcp, &e[i]) &&
+		    dcp_m4_ext_fits(&e[i], capacity) &&
+		    dcp_m4_ext_mhz(&e[i].mode) >= DCP_M4_EXT_MIN_MHZ)
+			safe_pref = true;
 	for (unsigned int i = 0; native && i < n; i++) {
 		u64 mhz = dcp_m4_ext_mhz(&e[i].mode), best_mhz;
 		bool pref, best_pref;
 
 		if (!dcp_m4_ext_same_size(&e[i].mode, width, height) || e[i].dsc ||
+		    (e[i].unsafe && (safe_pref || !dcp_m4_ext_sink_preferred(dcp, &e[i]))) ||
 		    !dcp_m4_ext_fits(&e[i], capacity) || mhz < DCP_M4_EXT_MIN_MHZ)
 			continue;
 		if (best < 0) {
@@ -3597,8 +3607,8 @@ int iomfb_m4_ext_get_modes(struct apple_dcp *owner, struct drm_connector *connec
 			mode->type |= DRM_MODE_TYPE_PREFERRED;
 			preferred = mode;
 		}
-		/* A DSC mode is never the fallback either: the user picks one. */
-		if (!dcp->ext_modes[i].dsc &&
+		/* A DSC or unsafe-only mode is never the fallback either: the user picks one. */
+		if (!dcp->ext_modes[i].dsc && !dcp->ext_modes[i].unsafe &&
 		    (!fallback || (mode->hdisplay == 1920 && mode->vdisplay == 1080 &&
 				   drm_mode_vrefresh(mode) == 60)))
 			fallback = mode;
@@ -4564,10 +4574,18 @@ static_assert(sizeof(struct dcp_m4_mode_info_req) == 0x7c);
  * needs no DSC over one that does, then Default RGB colorimetry (the sink's
  * native gamut) over sRGB/BT.709 over others, then full range, then the higher
  * score. Never PQ or HLG.
+ *
+ * Timings above HDMI 1.4's 340 MHz clock behind DP-to-HDMI 2.0/2.1 bridges
+ * list every RGB colour element in UnsafeColorElementIDs (while sometimes
+ * still listing safe YUV 4:2:2 / downstream 4:2:0 fallback elements). Fall
+ * back to the best 8-bpc RGB SDR element there when no safe RGB SDR element
+ * exists for the timing.
  */
 struct dcp_m4_ext_pick {
 	struct dcp_color_element best;
+	struct dcp_color_element best_unsafe;
 	bool found;
+	bool found_unsafe;
 };
 
 static unsigned int dcp_m4_ext_color_rank(const struct dcp_color_element *e)
@@ -4582,26 +4600,42 @@ static unsigned int dcp_m4_ext_color_rank(const struct dcp_color_element *e)
 	return space + (e->range == DCP_COLOR_YCBCR_RANGE_FULL ? 1 : 0);
 }
 
+static bool dcp_m4_ext_color_better(const struct dcp_color_element *e,
+				    const struct dcp_color_element *best)
+{
+	unsigned int rank = dcp_m4_ext_color_rank(e);
+	unsigned int best_rank = dcp_m4_ext_color_rank(best);
+
+	if (e->depth != best->depth)
+		return e->depth < best->depth;
+	if (e->dsc_required != best->dsc_required)
+		return !e->dsc_required;
+	if (rank != best_rank)
+		return rank > best_rank;
+	return e->score > best->score;
+}
+
 static void dcp_m4_ext_pick_color(void *data, const struct dcp_color_element *e)
 {
 	struct dcp_m4_ext_pick *p = data;
-	unsigned int rank, best_rank;
 
-	if (e->is_virtual || e->unsafe || e->id < 0 || e->id > U32_MAX || e->score < 0 ||
+	if (e->is_virtual || e->id < 0 || e->id > U32_MAX || e->score < 0 ||
 	    e->depth <= 0 || e->encoding != DCP_COLOR_FORMAT_RGB ||
 	    e->eotf != DCP_EOTF_SDR_GAMMA || (e->dsc_required && e->depth != 8))
 		return;
-	rank = dcp_m4_ext_color_rank(e);
-	best_rank = p->found ? dcp_m4_ext_color_rank(&p->best) : 0;
-	if (p->found && (e->depth > p->best.depth ||
-			 (e->depth == p->best.depth &&
-			  (e->dsc_required > p->best.dsc_required ||
-			   (e->dsc_required == p->best.dsc_required &&
-			    (rank < best_rank ||
-			     (rank == best_rank && e->score <= p->best.score)))))))
+	if (e->unsafe) {
+		if (e->depth != 8)
+			return;
+		if (!p->found_unsafe || dcp_m4_ext_color_better(e, &p->best_unsafe)) {
+			p->best_unsafe = *e;
+			p->found_unsafe = true;
+		}
 		return;
-	p->best = *e;
-	p->found = true;
+	}
+	if (!p->found || dcp_m4_ext_color_better(e, &p->best)) {
+		p->best = *e;
+		p->found = true;
+	}
 }
 
 static bool dcp_m4_ext_timing_color(const void *blob, u32 size, u32 timing,
@@ -4612,11 +4646,17 @@ static bool dcp_m4_ext_timing_color(const void *blob, u32 size, u32 timing,
 	int ret = dcp_parse_timing_colors(blob, size, timing, dcp_m4_ext_pick_color, &p,
 					  &interlaced);
 
-	if (!ret && interlaced)
+	if (ret || interlaced)
 		return false;
-	if (!ret && p.found)
+	if (p.found) {
 		*out = p.best;
-	return !ret && p.found;
+		return true;
+	}
+	if (p.found_unsafe) {
+		*out = p.best_unsafe;
+		return true;
+	}
+	return false;
 }
 
 /*
@@ -4670,10 +4710,13 @@ static bool dcp_m4_ext_cache_modes(struct iomfb_m4 *dcp, const void *blob, u32 s
 		list[kept].fw_preferred = m->firmware_preferred;
 		list[kept].score = m->score;
 		list[kept].dsc = color.dsc_required;
-		if (color.dsc_required)
-			dev_dbg(dcp->dev, "timing %u %ux%u@%d: DSC colour %u\n",
+		list[kept].unsafe = color.unsafe;
+		if (color.dsc_required || color.unsafe)
+			dev_dbg(dcp->dev, "timing %u %ux%u@%d: %s%scolour %u\n",
 				m->timing_mode_id, m->mode.hdisplay, m->mode.vdisplay,
-				drm_mode_vrefresh(&m->mode), (u32)color.id);
+				drm_mode_vrefresh(&m->mode),
+				color.unsafe ? "unsafe-only " : "",
+				color.dsc_required ? "DSC " : "", (u32)color.id);
 		kept++;
 	}
 	kfree(modes);
@@ -7036,6 +7079,7 @@ static void iomfb_m4_ext_idle_work(struct work_struct *work)
 		goto out;
 	}
 	if (work_busy(&owner->typec_reconnect_wq.work) ||
+	    work_busy(&owner->hdmi_sync_wq.work) ||
 	    work_busy(&owner->tb_event_work) ||
 	    r->ext_qn || dcp->transaction.calls) {
 		iomfb_m4_ext_idle_retry_locked(dcp);

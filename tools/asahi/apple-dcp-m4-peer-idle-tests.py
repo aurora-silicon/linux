@@ -76,7 +76,7 @@ struct apple_dcp {
 	struct dptx_port dptxport[2];
 	void *active_typec_route;
 	bool quiescing, typec_cable_connected;
-	struct delayed_work typec_reconnect_wq;
+	struct delayed_work typec_reconnect_wq, hdmi_sync_wq;
 	struct work_struct tb_event_work;
 };
 struct dcp_peer_tiling { bool vftg, member; };
