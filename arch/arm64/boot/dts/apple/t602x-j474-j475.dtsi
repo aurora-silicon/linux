@@ -16,6 +16,14 @@
  */
 
 #include "t600x-j375.dtsi"
+#include "t602x-atcrt.dtsi"
+
+&i2c6 {
+	retimer@1b {
+		compatible = "apple,t6020-atcrt", "apple,atcrt";
+		reg = <0x1b>;
+	};
+};
 
 &framebuffer0 {
 	power-domains = <&ps_dispext0_cpu0>, <&ps_dptx_phy_ps>;

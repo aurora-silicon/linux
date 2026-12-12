@@ -11,6 +11,7 @@
 
 #include "t6021.dtsi"
 #include "t602x-j474-j475.dtsi"
+#include "t602x-pcon0.dtsi"
 
 / {
 	compatible = "apple,j475c", "apple,t6021", "apple,arm-platform";

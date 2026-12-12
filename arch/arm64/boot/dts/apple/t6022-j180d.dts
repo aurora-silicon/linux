@@ -12,6 +12,8 @@
 #include "t6022.dtsi"
 #include "t6022-jxxxd.dtsi"
 #include "t6022-pcie-ge.dtsi"
+#include "t602x-atcrt.dtsi"
+#include "t602x-pcon0.dtsi"
 
 / {
 	compatible = "apple,j180d", "apple,t6022", "apple,arm-platform";
@@ -318,6 +320,25 @@
 
 &typec5 {
 	label = "USB-C Back 4";
+};
+
+&i2c6 {
+	retimer@1b {
+		compatible = "apple,t6020-atcrt", "apple,atcrt";
+		reg = <0x1b>;
+	};
+};
+
+&i2c7 {
+	retimer@1a {
+		compatible = "apple,t6020-atcrt", "apple,atcrt";
+		reg = <0x1a>;
+	};
+
+	retimer@1b {
+		compatible = "apple,t6020-atcrt", "apple,atcrt";
+		reg = <0x1b>;
+	};
 };
 
 /* USB Type C Front */
