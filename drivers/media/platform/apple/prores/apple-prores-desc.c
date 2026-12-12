@@ -8,7 +8,9 @@
 #include <linux/errno.h>
 #include <linux/export.h>
 #include <linux/kernel.h>
+#include <linux/math64.h>
 #include <linux/module.h>
+#include <linux/overflow.h>
 #include <linux/sizes.h>
 #include <linux/string.h>
 #include <linux/unaligned.h>
@@ -142,7 +144,7 @@ static u32 apr_qm_field(u8 weight)
 
 u32 apr_qmat_reg(const u8 *qmat, unsigned int index)
 {
-	if (index >= 32)
+	if (!qmat || index >= 32)
 		return 0;
 	return apr_qm_field(qmat[2 * index + 1]) << 12 |
 	       apr_qm_field(qmat[2 * index]);
@@ -199,10 +201,11 @@ EXPORT_SYMBOL_IF_KUNIT(apr_dc_scale_reg);
 #define D_FH_WIDTH		0x084
 #define D_FH_HEIGHT		0x086
 #define D_FH_FORMAT		0x088
-#define D_FH_PRIMARIES		0x089
-#define D_FH_TRANSFER		0x08a
-#define D_FH_MATRIX		0x08b
-#define D_FH_ALPHA		0x08c
+/* 0x089: aspect and frame rate, both unspecified (zero). */
+#define D_FH_PRIMARIES		0x08a
+#define D_FH_TRANSFER		0x08b
+#define D_FH_MATRIX		0x08c
+#define D_FH_ALPHA		0x08d
 #define D_FH_FLAGS		0x08f
 #define D_FH_BYTES		0x94
 /* Rate control: coefficient budgets in bytes per macroblock, Q3 */
@@ -295,12 +298,29 @@ static u64 apr_eighths_f32_floor(u64 n)
 void apr_frame_budget(enum apr_profile profile, u32 width, u32 height,
 		      u32 *target, u32 *max)
 {
-	u64 m = apr_hq_budget((u64)width * height) * apr_profile_policy[profile].num /
-		apr_profile_policy[profile].den;
+	u64 hq, m, t;
 
+	if ((unsigned int)profile >= APR_PROFILES) {
+		*target = 0;
+		*max = 0;
+		return;
+	}
+	hq = apr_hq_budget((u64)width * height);
+	if (check_mul_overflow(hq, (u64)apr_profile_policy[profile].num, &m)) {
+		*target = U32_MAX;
+		*max = U32_MAX;
+		return;
+	}
+	m /= apr_profile_policy[profile].den;
 	m = round_down(max_t(u64, m, SZ_4K), SZ_4K);
-	*target = 8 * m / 9;
-	*max = apr_eighths_f32_floor(9ULL * *target);
+	if (check_mul_overflow(m, 8ULL, &t)) {
+		*target = U32_MAX;
+		*max = U32_MAX;
+		return;
+	}
+	t = min_t(u64, t / 9, U32_MAX);
+	*target = t;
+	*max = min_t(u64, apr_eighths_f32_floor(9ULL * t), U32_MAX);
 }
 EXPORT_SYMBOL_IF_KUNIT(apr_frame_budget);
 
@@ -316,24 +336,31 @@ static u16 apr_mb_budget(u32 bytes, u32 slices, u32 mbs)
 /* Slices per picture: full slices per row, then the remainder in powers of two. */
 u32 apr_slice_count(u32 width, u32 height, u32 log2_slice)
 {
-	u32 mbw = DIV_ROUND_UP(width, 16), mbh = DIV_ROUND_UP(height, 16);
+	u64 mbw, mbh, per_row, total;
 
-	return (hweight32(mbw & (BIT(log2_slice) - 1)) + (mbw >> log2_slice)) * mbh;
+	if (!width || !height || log2_slice >= 32)
+		return 0;
+	mbw = DIV_ROUND_UP_ULL(width, 16);
+	mbh = DIV_ROUND_UP_ULL(height, 16);
+	per_row = hweight32(mbw & (BIT(log2_slice) - 1)) + (mbw >> log2_slice);
+	if (check_mul_overflow(per_row, mbh, &total) || total > U32_MAX)
+		return U32_MAX;
+	return total;
 }
 EXPORT_SYMBOL_IF_KUNIT(apr_slice_count);
 
-int apr_build_desc(const struct apr_frame *f, u8 *desc)
+static int apr_build_desc_common(const struct apr_frame *f, u8 *desc)
 {
 	bool is444 = apr_input_is_444(f->input);
 	bool deep = f->input == APR_INPUT_422_16 || f->input == APR_INPUT_444_16;
-	enum apr_qtable table = apr_profile_qtable(f->profile);
-	u32 min_luma, min_chroma, cmd, slices, mbs, target, max;
-	unsigned int i;
+	u32 min_luma, min_chroma, cmd, slices;
 
-	if (f->profile >= APR_PROFILES || is444 != apr_profile_is_444(f->profile))
+	if ((unsigned int)f->input > APR_INPUT_444_16 ||
+	    (unsigned int)f->profile >= APR_PROFILES ||
+	    is444 != apr_profile_is_444(f->profile))
 		return -EINVAL;
 	if (!f->width || !f->height || f->width > U16_MAX || f->height > U16_MAX ||
-	    f->width & 1)
+	    (!is444 && f->width & 1))
 		return -EINVAL;
 	min_luma = f->width * (deep ? 2 : 1);
 	min_chroma = min_luma * (is444 ? 2 : 1);
@@ -346,8 +373,6 @@ int apr_build_desc(const struct apr_frame *f, u8 *desc)
 	slices = apr_slice_count(f->width, f->height, APR_SLICE_LOG2);
 	if (slices > U16_MAX)
 		return -EINVAL;
-	mbs = DIV_ROUND_UP(f->width, 16) * DIV_ROUND_UP(f->height, 16);
-	apr_frame_budget(f->profile, f->width, f->height, &target, &max);
 
 	memset(desc, 0, APR_DESC_BYTES);
 
@@ -369,6 +394,24 @@ int apr_build_desc(const struct apr_frame *f, u8 *desc)
 	put_unaligned_le64(f->luma, desc + D_LUMA);
 	put_unaligned_le64(f->chroma, desc + D_CHROMA);
 	put_unaligned_le64(0, desc + D_ALPHA);
+
+	return 0;
+}
+
+int apr_build_desc(const struct apr_frame *f, u8 *desc)
+{
+	bool is444 = apr_input_is_444(f->input);
+	enum apr_qtable table = apr_profile_qtable(f->profile);
+	u32 slices, mbs, target, max;
+	unsigned int i;
+	int ret;
+
+	ret = apr_build_desc_common(f, desc);
+	if (ret)
+		return ret;
+	slices = apr_slice_count(f->width, f->height, APR_SLICE_LOG2);
+	mbs = DIV_ROUND_UP(f->width, 16) * DIV_ROUND_UP(f->height, 16);
+	apr_frame_budget(f->profile, f->width, f->height, &target, &max);
 
 	put_unaligned_be16(slices, desc + D_SLICES);
 	desc[D_SLICE_LOG2] = APR_SLICE_LOG2 << 4;
@@ -404,6 +447,461 @@ int apr_build_desc(const struct apr_frame *f, u8 *desc)
 EXPORT_SYMBOL_IF_KUNIT(apr_build_desc);
 
 /*
+ * T6000 constants: Copyright The Asahi Linux Contributors.
+ * MIT license: see m1n1-LICENSE.
+ * Descriptor v0 (APR a0). Source: MIT m1n1 f3ac615eb137,
+ * proxyclient/m1n1/hw/prores.py:7-111 and
+ * proxyclient/experiments/prores.py:592-644. Only the input/output prefix
+ * is shared with v1. The rate-control block is v1's, 0x20 bytes earlier:
+ * the target and maximum Q3 bytes per macroblock at 0xf0/0xf2 take the same
+ * per-profile budgets, so every profile lands on its data rate. (The public
+ * experiment's 0xffff limits leave the engine unbudgeted.)
+ */
+int apr_build_desc_v0(const struct apr_frame *f, u8 *desc)
+{
+	bool is444 = apr_input_is_444(f->input);
+	enum apr_qtable table = apr_profile_qtable(f->profile);
+	u32 slices, mbs, target, max;
+	unsigned int i;
+	int ret;
+
+	ret = apr_build_desc_common(f, desc);
+	if (ret)
+		return ret;
+	slices = apr_slice_count(f->width, f->height, APR_SLICE_LOG2);
+	mbs = DIV_ROUND_UP(f->width, 16) * DIV_ROUND_UP(f->height, 16);
+	apr_frame_budget(f->profile, f->width, f->height, &target, &max);
+
+	/* Frame header, including the legacy aspect/rate byte at 0x065. */
+	put_unaligned_be16(D_FH_BYTES, desc + 0x058);
+	desc[0x05b] = is444 ? 1 : 0;
+	memcpy(desc + 0x05c, "aurr", 4);
+	put_unaligned_be16(f->width, desc + 0x060);
+	put_unaligned_be16(f->height, desc + 0x062);
+	desc[0x064] = (is444 ? 3 : 2) << 6;
+	desc[0x066] = f->primaries;
+	desc[0x067] = f->transfer;
+	desc[0x068] = f->matrix;
+	/* No alpha. Both quantisation matrices are included in the header. */
+	desc[0x06b] = 3;
+	/* Deprecated slice count at 0x0ec stays zero, as in m1n1. */
+	desc[0x0ee] = APR_SLICE_LOG2 << 4;
+	desc[0x0ef] = apr_profile_policy[f->profile].quant_index;
+	put_unaligned_le16(apr_mb_budget(target, slices, mbs), desc + 0x0f0);
+	put_unaligned_le16(apr_mb_budget(max, slices, mbs), desc + 0x0f2);
+	put_unaligned_le64(APR_RC_THRESHOLDS, desc + 0x0f4);
+	put_unaligned_le32(0x2c8080, desc + 0x0fc);
+	for (i = 0; i < ARRAY_SIZE(apr_rc_beta); i++)
+		put_unaligned_le32(apr_rc_beta[i], desc + 0x100 + 4 * i);
+	for (i = 0; i < 16; i++)
+		put_unaligned_le32(APR_RC_QUANT, desc + 0x110 + 4 * i);
+	put_unaligned_le32(table << 4 | 3, desc + 0x150);
+	return 0;
+}
+EXPORT_SYMBOL_IF_KUNIT(apr_build_desc_v0);
+
+/* Non-RAW decode descriptor version 0, used on every APR variant. */
+#define DD_COMMAND		0x000
+#define  DD_COMMAND_BFF		BIT(14)
+#define  DD_COMMAND_IRQ		BIT(12)
+#define  DD_COMMAND_COLOR	(2 << 8)
+#define  DD_COMMAND_RAW		BIT(6)
+#define  DD_COMMAND_CHROMA_422	(2 << 2)
+#define  DD_COMMAND_CHROMA_444	(3 << 2)
+#define  DD_COMMAND_DEPTH_16	3
+#define DD_COMMAND_EXT		0x004
+#define DD_INPUT		0x008
+#define DD_INPUT_X		0x010
+#define DD_INPUT_Y		0x012
+#define DD_INPUT_WIDTH		0x014
+#define DD_INPUT_HEIGHT		0x016
+#define DD_OUTPUT_X		0x018
+#define DD_OUTPUT_Y		0x01a
+#define DD_OUTPUT_WIDTH		0x01c
+#define DD_OUTPUT_HEIGHT	0x01e
+#define DD_LUMA_STRIDE		0x020
+#define DD_CHROMA_STRIDE	0x022
+#define DD_ALPHA_STRIDE		0x024
+#define DD_LUMA			0x028
+#define DD_LUMA_METADATA	0x030
+#define DD_CHROMA		0x038
+#define DD_CHROMA_METADATA	0x040
+#define DD_ALPHA		0x048
+#define DD_ALPHA_METADATA	0x050
+#define DD_CRC_CONTROL		0x090
+
+int apr_build_decode_desc(const struct apr_decode_frame *f, u8 *desc)
+{
+	bool is444 = apr_input_is_444(f->output);
+	bool deep = f->output == APR_INPUT_422_16 ||
+		    f->output == APR_INPUT_444_16;
+	u32 min_luma, min_chroma, command;
+
+	if ((unsigned int)f->output > APR_INPUT_444_16 || !f->width ||
+	    !f->height || f->width > U16_MAX || f->height > U16_MAX ||
+	    (!is444 && f->width & 1))
+		return -EINVAL;
+	min_luma = f->width * (deep ? 2 : 1);
+	min_chroma = min_luma * (is444 ? 2 : 1);
+	if (f->luma_stride % 64 || f->chroma_stride % 64 ||
+	    f->luma_stride < min_luma || f->chroma_stride < min_chroma ||
+	    f->luma_stride / 64 > U16_MAX ||
+	    f->chroma_stride / 64 > U16_MAX || !f->input || !f->luma ||
+	    !f->chroma)
+		return -EINVAL;
+
+	memset(desc, 0, APR_DECODE_DESC_BYTES);
+	command = (u32)f->job_id << 16 | DD_COMMAND_IRQ | DD_COMMAND_COLOR |
+		  (is444 ? DD_COMMAND_CHROMA_444 : DD_COMMAND_CHROMA_422);
+	if (deep)
+		command |= DD_COMMAND_DEPTH_16;
+	if (f->bottom_field_first)
+		command |= DD_COMMAND_BFF;
+	put_unaligned_le32(command, desc + DD_COMMAND);
+	put_unaligned_le32(0, desc + DD_COMMAND_EXT);
+	put_unaligned_le64(f->input, desc + DD_INPUT);
+	put_unaligned_le16(0, desc + DD_INPUT_X);
+	put_unaligned_le16(0, desc + DD_INPUT_Y);
+	put_unaligned_le16(f->width, desc + DD_INPUT_WIDTH);
+	put_unaligned_le16(f->height, desc + DD_INPUT_HEIGHT);
+	put_unaligned_le16(0, desc + DD_OUTPUT_X);
+	put_unaligned_le16(0, desc + DD_OUTPUT_Y);
+	put_unaligned_le16(f->width, desc + DD_OUTPUT_WIDTH);
+	put_unaligned_le16(f->height, desc + DD_OUTPUT_HEIGHT);
+	put_unaligned_le16(f->luma_stride / 64, desc + DD_LUMA_STRIDE);
+	put_unaligned_le16(f->chroma_stride / 64, desc + DD_CHROMA_STRIDE);
+	put_unaligned_le16(0, desc + DD_ALPHA_STRIDE);
+	put_unaligned_le64(f->luma, desc + DD_LUMA);
+	put_unaligned_le64(0, desc + DD_LUMA_METADATA);
+	put_unaligned_le64(f->chroma, desc + DD_CHROMA);
+	put_unaligned_le64(0, desc + DD_CHROMA_METADATA);
+	put_unaligned_le64(0, desc + DD_ALPHA);
+	put_unaligned_le64(0, desc + DD_ALPHA_METADATA);
+	put_unaligned_le32(3, desc + DD_CRC_CONTROL);
+	return 0;
+}
+EXPORT_SYMBOL_IF_KUNIT(apr_build_decode_desc);
+
+/* ProRes RAW 128-byte (0x80) decode descriptor: 4 half-res 16-bit Bayer planes. */
+#define RD_STRIDE0		0x020
+#define RD_STRIDE1		0x022
+#define RD_STRIDE2		0x024
+#define RD_STRIDE3		0x026
+#define RD_PLANE0		0x028
+#define RD_PLANE1		0x030
+#define RD_PLANE2		0x038
+#define RD_PLANE3		0x040
+#define RD_CRC_CONTROL		0x048
+
+int apr_build_raw_decode_desc(const struct apr_raw_decode_frame *f, u8 *desc)
+{
+	u32 command;
+	u16 stride_units;
+
+	if (!f->width || !f->height || (f->width & 1) || (f->height & 1) ||
+	    f->width > U16_MAX || f->height > U16_MAX)
+		return -EINVAL;
+	if (f->stride % 64 || f->stride < f->width ||
+	    f->stride / 64 > U16_MAX || !f->input || !f->planes[0] ||
+	    !f->planes[1] || !f->planes[2] || !f->planes[3])
+		return -EINVAL;
+
+	memset(desc, 0, APR_RAW_DECODE_DESC_BYTES);
+	command = (u32)f->job_id << 16 | DD_COMMAND_IRQ | DD_COMMAND_RAW |
+		  DD_COMMAND_DEPTH_16;
+	stride_units = f->stride / 64;
+	put_unaligned_le32(command, desc + DD_COMMAND);
+	put_unaligned_le32(0, desc + DD_COMMAND_EXT);
+	put_unaligned_le64(f->input, desc + DD_INPUT);
+	put_unaligned_le16(0, desc + DD_INPUT_X);
+	put_unaligned_le16(0, desc + DD_INPUT_Y);
+	put_unaligned_le16(f->width, desc + DD_INPUT_WIDTH);
+	put_unaligned_le16(f->height, desc + DD_INPUT_HEIGHT);
+	put_unaligned_le16(0, desc + DD_OUTPUT_X);
+	put_unaligned_le16(0, desc + DD_OUTPUT_Y);
+	put_unaligned_le16(f->width, desc + DD_OUTPUT_WIDTH);
+	put_unaligned_le16(f->height, desc + DD_OUTPUT_HEIGHT);
+	put_unaligned_le16(stride_units, desc + RD_STRIDE0);
+	put_unaligned_le16(stride_units, desc + RD_STRIDE1);
+	put_unaligned_le16(stride_units, desc + RD_STRIDE2);
+	put_unaligned_le16(stride_units, desc + RD_STRIDE3);
+	/* Hardware plane slots are (R, Gb, Gr, B); output layout is (R, Gr, Gb, B). */
+	put_unaligned_le64(f->planes[0], desc + RD_PLANE0);
+	put_unaligned_le64(f->planes[2], desc + RD_PLANE1);
+	put_unaligned_le64(f->planes[1], desc + RD_PLANE2);
+	put_unaligned_le64(f->planes[3], desc + RD_PLANE3);
+	put_unaligned_le32(3, desc + RD_CRC_CONTROL);
+	return 0;
+}
+EXPORT_SYMBOL_IF_KUNIT(apr_build_raw_decode_desc);
+
+/* Slice-size entries copied per block; 256 bytes of stack. */
+#define APR_SLICE_CHUNK		128
+/*
+ * Slices per picture, which bounds the CPU walk of the slice table. Both
+ * fields of an interlaced frame have the same geometry and the same bound.
+ */
+#define APR_MAX_SLICES		262144
+
+/*
+ * The decode descriptor carries no input length: the engine follows the
+ * frame's own sizes. Every size it consumes must therefore be checked against
+ * the payload here, before the engine is programmed, and on a copy userspace
+ * cannot write (see apr_fill_decode_frame()). Each field is read once into a
+ * local, so that a parse of a buffer that changes under it, as at QBUF, still
+ * stays in bounds.
+ */
+static int apr_parse_picture(const u8 *data, u32 bytes, u32 width,
+			     u32 height, bool interlaced, bool alpha,
+			     u32 max_slices, u32 *picture_size, u32 *slices)
+{
+	u32 header, size, table_bytes, pos, min_size, coded, count;
+	u32 log2_slice, field_height, slice_header, i;
+
+	if (bytes < 8)
+		return -EINVAL;
+	header = data[0] >> 3;
+	size = get_unaligned_be32(data + 1);
+	count = get_unaligned_be16(data + 5);
+	log2_slice = data[7] >> 4;
+	if (header < 8 || header > size || size > bytes || log2_slice > 3 ||
+	    (data[7] & 0xf))
+		return -EINVAL;
+	field_height = interlaced ? DIV_ROUND_UP(height, 2) : height;
+	*slices = apr_slice_count(width, field_height, log2_slice);
+	/* Our encoder writes 0 here; anything else must match the geometry. */
+	if (count && count != *slices)
+		return -EINVAL;
+	if (*slices < 9 || *slices > max_slices ||
+	    check_mul_overflow(*slices, 2U, &table_bytes) ||
+	    check_add_overflow(header, table_bytes, &min_size) ||
+	    min_size > size)
+		return -EINVAL;
+	/*
+	 * The decoder's source buffers are mapped uncached, where each load is
+	 * a fabric round trip: copy the table in blocks, then walk the copy.
+	 * A slice header gives the coded Y and Cb sizes, and the Cr size too
+	 * when the frame has alpha; the rest of the slice is Cr (or alpha).
+	 */
+	slice_header = alpha ? 8 : 6;
+	pos = min_size;
+	for (i = 0; i < *slices; i += APR_SLICE_CHUNK) {
+		__be16 chunk[APR_SLICE_CHUNK];
+		u32 n = min(*slices - i, (u32)APR_SLICE_CHUNK), j;
+
+		memcpy(chunk, data + header + 2 * i, 2 * n);
+		for (j = 0; j < n; j++) {
+			u32 slice = be16_to_cpu(chunk[j]), hdr;
+			u8 sh[8];
+
+			if (slice < slice_header || slice > size - pos)
+				return -EINVAL;
+			memcpy(sh, data + pos, slice_header);
+			hdr = sh[0] >> 3;
+			coded = get_unaligned_be16(sh + 2) +
+				get_unaligned_be16(sh + 4);
+			if (alpha)
+				coded += get_unaligned_be16(sh + 6);
+			if (hdr < slice_header || hdr > slice ||
+			    coded > slice - hdr)
+				return -EINVAL;
+			pos += slice;
+		}
+	}
+	*picture_size = size;
+	return 0;
+}
+
+int apr_parse_frame(const u8 *data, size_t bytes, struct apr_prores_info *info)
+{
+	const u8 *header;
+	u32 frame_size, header_size, min_header, offset;
+	u64 pixels;
+	unsigned int i;
+	int ret;
+
+	if (!data || !info || bytes < 28 || bytes > U32_MAX)
+		return -EINVAL;
+	frame_size = get_unaligned_be32(data);
+	if (frame_size != bytes || memcmp(data + 4, "icpf", 4))
+		return -EINVAL;
+	header = data + 8;
+	header_size = get_unaligned_be16(header);
+	if (header_size < 20 || header_size > frame_size - 8 ||
+	    get_unaligned_be16(header + 2) > 1)
+		return -EINVAL;
+	min_header = 20 + 64 * hweight8(header[19] & 3);
+	if (header_size < min_header)
+		return -EINVAL;
+
+	memset(info, 0, sizeof(*info));
+	info->frame_size = frame_size;
+	info->width = get_unaligned_be16(header + 8);
+	info->height = get_unaligned_be16(header + 10);
+	info->chroma = header[12] >> 6;
+	info->frame_type = (header[12] >> 2) & 3;
+	info->alpha = header[17] & 0xf;
+	info->primaries = header[14];
+	info->transfer = header[15];
+	info->matrix = header[16];
+	pixels = (u64)info->width * info->height;
+	if (info->width < 16 || info->height < 16 || pixels > 0x10000000 ||
+	    (info->chroma != 2 && info->chroma != 3) || info->frame_type > 2 ||
+	    (info->chroma == 2 && info->width & 1) || info->alpha > 2 ||
+	    (info->alpha && info->chroma != 3))
+		return -EINVAL;
+	info->pictures = info->frame_type ? 2 : 1;
+	offset = 8 + header_size;
+	for (i = 0; i < info->pictures; i++) {
+		if (offset > frame_size)
+			return -EINVAL;
+		info->picture_offset[i] = offset;
+		ret = apr_parse_picture(data + offset, frame_size - offset,
+					info->width, info->height,
+					info->pictures == 2, info->alpha,
+					APR_MAX_SLICES, &info->picture_size[i],
+					&info->slices[i]);
+		if (ret)
+			return ret;
+		if (check_add_overflow(offset, info->picture_size[i], &offset))
+			return -EINVAL;
+	}
+	return offset == frame_size ? 0 : -EINVAL;
+}
+EXPORT_SYMBOL_IF_KUNIT(apr_parse_frame);
+
+u32 apr_ring_advance(u32 ptr, u32 bytes, u32 ring_bytes)
+{
+	u32 offset = ptr & APR_RING_OFFSET_MASK;
+	u32 generation = ptr & APR_RING_GENERATION;
+	u64 wraps;
+	u32 rem;
+
+	if (!ring_bytes || ring_bytes > APR_RING_GENERATION)
+		return 0;
+	wraps = div_u64_rem((u64)offset + bytes, ring_bytes, &rem);
+	if (wraps & 1)
+		generation ^= APR_RING_GENERATION;
+	return generation | rem;
+}
+EXPORT_SYMBOL_IF_KUNIT(apr_ring_advance);
+
+/*
+ * Ring pointers carry a generation bit above the offset, so a pointer names
+ * one of 2 * ring_bytes positions and a full ring differs from an empty one.
+ */
+static u32 apr_ring_pos(u32 ptr, u32 ring_bytes)
+{
+	return (ptr & APR_RING_OFFSET_MASK) +
+	       (ptr & APR_RING_GENERATION ? ring_bytes : 0);
+}
+
+/* Bytes from @from forward to @to. */
+u32 apr_ring_distance(u32 from, u32 to, u32 ring_bytes)
+{
+	u32 span;
+
+	if (!ring_bytes || ring_bytes > APR_RING_GENERATION)
+		return 0;
+	span = 2 * ring_bytes;
+	return (apr_ring_pos(to, ring_bytes) + span -
+		apr_ring_pos(from, ring_bytes)) % span;
+}
+EXPORT_SYMBOL_IF_KUNIT(apr_ring_distance);
+
+/* Bytes the producer may still write; @done is what the engine consumed. */
+u32 apr_ring_free(u32 done, u32 head, u32 ring_bytes)
+{
+	u32 used = apr_ring_distance(done, head, ring_bytes);
+
+	return used < ring_bytes ? ring_bytes - used : 0;
+}
+EXPORT_SYMBOL_IF_KUNIT(apr_ring_free);
+
+/*
+ * Has the consumer @tail moved past the descriptor that ends at @end? @done
+ * is the start of the oldest descriptor still owned by the engine.
+ */
+bool apr_ring_passed(u32 done, u32 end, u32 tail, u32 ring_bytes)
+{
+	return apr_ring_distance(done, end, ring_bytes) <=
+	       apr_ring_distance(done, tail, ring_bytes);
+}
+EXPORT_SYMBOL_IF_KUNIT(apr_ring_passed);
+
+/* A tail the engine reports must lie between what it consumed and the head. */
+bool apr_ring_tail_valid(u32 done, u32 tail, u32 head, u32 ring_bytes)
+{
+	return ring_bytes && ring_bytes <= APR_RING_GENERATION &&
+	       !(tail & ~APR_RING_PTR_MASK) &&
+	       (tail & APR_RING_OFFSET_MASK) < ring_bytes &&
+	       apr_ring_distance(done, tail, ring_bytes) <=
+	       apr_ring_distance(done, head, ring_bytes);
+}
+EXPORT_SYMBOL_IF_KUNIT(apr_ring_tail_valid);
+
+/*
+ * Decode job ids are device-wide and never 0: the engine reports the id of
+ * the last job it finished, and that report reads 0 after a reset, before
+ * any job has run.
+ */
+u16 apr_next_job_id(u16 id)
+{
+	return id == U16_MAX ? 1 : id + 1;
+}
+EXPORT_SYMBOL_IF_KUNIT(apr_next_job_id);
+
+/*
+ * Has the engine finished job @id, given the last finished id @done_id?
+ * Jobs finish in ring order and far fewer than 2^15 are ever outstanding,
+ * so the signed distance decides, across the wrap as well.
+ */
+bool apr_job_id_done(u16 done_id, u16 id)
+{
+	return (u16)(done_id - id) < 0x8000;
+}
+EXPORT_SYMBOL_IF_KUNIT(apr_job_id_done);
+
+/*
+ * Classify @done_id, the last finished id ST1 reports, against @next_id, the
+ * id the next decode job gets. 0 is what ST1 reads before any job finished
+ * since the reset. Ids from @next_id on, half the id space, are not issued
+ * yet; the other half are issued ids, finished or still in the ring.
+ */
+enum apr_done_id apr_job_id_check(u16 done_id, u16 next_id)
+{
+	if (!done_id)
+		return APR_DONE_ID_NONE;
+	if (apr_job_id_done(done_id, next_id))
+		return APR_DONE_ID_FUTURE;
+	return APR_DONE_ID_ISSUED;
+}
+EXPORT_SYMBOL_IF_KUNIT(apr_job_id_check);
+
+/* No further job may enter the ring with @jobs in it, @encodes of them encodes. */
+bool apr_jobs_full(unsigned int jobs, unsigned int encodes)
+{
+	return jobs >= APR_MAX_INFLIGHT || encodes >= APR_ENCODE_MAX_INFLIGHT;
+}
+EXPORT_SYMBOL_IF_KUNIT(apr_jobs_full);
+
+void apr_ring_write(u8 *ring, u32 ring_bytes, u32 ptr, const u8 *desc,
+		    u32 desc_bytes)
+{
+	u32 offset = ptr & APR_RING_OFFSET_MASK;
+	u32 first;
+
+	if (!ring || !desc || !ring_bytes || offset >= ring_bytes ||
+	    desc_bytes > ring_bytes)
+		return;
+	first = min(desc_bytes, ring_bytes - offset);
+	memcpy(ring + offset, desc, first);
+	if (first != desc_bytes)
+		memcpy(ring, desc + first, desc_bytes - first);
+}
+EXPORT_SYMBOL_IF_KUNIT(apr_ring_write);
+
+/*
  * A finished frame starts with its big-endian length, which counts the whole
  * frame, followed by the 'icpf' frame identifier.
  */
@@ -420,3 +918,123 @@ int apr_check_output(const u8 *out, size_t capacity, u32 *frame_bytes)
 	return 0;
 }
 EXPORT_SYMBOL_IF_KUNIT(apr_check_output);
+
+#define APR_RAW_HEADER_MIN	72
+
+static const u16 apr_raw_default_curve[8] = {
+	0, 512, 1024, 2048, 4096, 8192, 16384, 32768,
+};
+
+/*
+ * Validate an untrusted ProRes RAW ('prrf') frame before passing it to the
+ * engine. Header layout and tile bounds follow the public FFmpeg prores_raw
+ * bitstream format. Trailing metadata ('psim'/'eomd'/padding) after the last
+ * tile is permitted within @frame_size.
+ */
+int apr_parse_raw_frame(const u8 *data, size_t bytes, struct apr_raw_info *info)
+{
+	const u8 *header;
+	u32 frame_size, header_size, min_header, pos, table_bytes, tw16;
+	u32 nb_tw, nb_th, nb_tiles, i;
+	u64 pixels;
+	u16 flags;
+
+	if (!data || !info || bytes < 8 + APR_RAW_HEADER_MIN || bytes > U32_MAX)
+		return -EINVAL;
+	frame_size = get_unaligned_be32(data);
+	if (frame_size != bytes || memcmp(data + 4, "prrf", 4))
+		return -EINVAL;
+	header = data + 8;
+	header_size = get_unaligned_be16(header);
+	if (header_size < APR_RAW_HEADER_MIN || header_size > frame_size - 8)
+		return -EINVAL;
+
+	memset(info, 0, sizeof(*info));
+	info->frame_size = frame_size;
+	info->header_size = header_size;
+	info->version = header[3];
+	if (info->version > 1)
+		return -EINVAL;
+	info->width = get_unaligned_be16(header + 8);
+	info->height = get_unaligned_be16(header + 10);
+	pixels = (u64)info->width * info->height;
+	if (info->width < 16 || info->height < 16 || (info->width & 1) ||
+	    (info->height & 1) || pixels > 0x10000000)
+		return -EINVAL;
+
+	info->bayer_pattern = get_unaligned_be16(header + 16) & 3;
+	info->sensel_range = get_unaligned_be16(header + 18);
+	flags = get_unaligned_be16(header + 70);
+	info->flags = flags;
+	info->tile_align = (flags >> 1) & 7;
+	if (info->tile_align > 4)
+		return -EINVAL;
+
+	min_header = APR_RAW_HEADER_MIN;
+	if (flags & BIT(0))
+		min_header += 64;
+	if (flags & BIT(4))
+		min_header += 16;
+	if (header_size < min_header)
+		return -EINVAL;
+
+	pos = APR_RAW_HEADER_MIN;
+	if (flags & BIT(0)) {
+		memcpy(info->qmat, header + pos, 64);
+		pos += 64;
+	} else {
+		memset(info->qmat, 1, 64);
+	}
+	if (flags & BIT(4)) {
+		for (i = 0; i < 8; i++)
+			info->lin_curve[i] = get_unaligned_be16(header + pos + 2 * i);
+		pos += 16;
+	} else {
+		memcpy(info->lin_curve, apr_raw_default_curve,
+		       sizeof(info->lin_curve));
+	}
+
+	tw16 = DIV_ROUND_UP(info->width, 16);
+	nb_tw = (tw16 >> info->tile_align) +
+		hweight32(tw16 & (BIT(info->tile_align) - 1));
+	nb_th = DIV_ROUND_UP(info->height, 16);
+	if (check_mul_overflow(nb_tw, nb_th, &nb_tiles) ||
+	    !nb_tiles || nb_tiles > APR_MAX_SLICES)
+		return -EINVAL;
+	info->nb_tw = nb_tw;
+	info->nb_th = nb_th;
+	info->nb_tiles = nb_tiles;
+
+	info->tile_table_offset = 8 + header_size;
+	if (check_mul_overflow(nb_tiles, 2U, &table_bytes) ||
+	    check_add_overflow(info->tile_table_offset, table_bytes, &pos) ||
+	    pos > frame_size)
+		return -EINVAL;
+	info->tiles_offset = pos;
+
+	for (i = 0; i < nb_tiles; i += APR_SLICE_CHUNK) {
+		__be16 chunk[APR_SLICE_CHUNK];
+		u32 n = min(nb_tiles - i, (u32)APR_SLICE_CHUNK), j;
+
+		memcpy(chunk, data + info->tile_table_offset + 2 * i, 2 * n);
+		for (j = 0; j < n; j++) {
+			u32 tile = be16_to_cpu(chunk[j]);
+			u32 thdr, coded;
+			u8 th[8];
+
+			if (tile < 8 || tile > frame_size - pos)
+				return -EINVAL;
+			memcpy(th, data + pos, 8);
+			thdr = th[0] >> 3;
+			coded = get_unaligned_be16(th + 2) +
+				get_unaligned_be16(th + 4) +
+				get_unaligned_be16(th + 6);
+			if (thdr < 8 || thdr > tile || coded > tile - thdr)
+				return -EINVAL;
+			pos += tile;
+		}
+	}
+	info->tiles_end = pos;
+	return 0;
+}
+EXPORT_SYMBOL_IF_KUNIT(apr_parse_raw_frame);

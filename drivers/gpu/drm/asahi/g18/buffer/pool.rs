@@ -34,11 +34,11 @@ const BLOCK_DATA_STRIDE: u64 = 0x20_0000;
 const STATE_BYTES: usize = g18_uma::G18_POOL_STATE_BYTES;
 /// Hardware UMA slot of this boot's single pool. Native
 /// `AGXUSCPrivMemPool::prepareLocked` takes it from the accelerator's ID
-/// manager (accelerator+0x13b98, 0x100 IDs, init 0xfffffe0008c458f4); the
+/// manager (accelerator+0x13b98, 0x100 IDs, init); the
 /// first grant on a fresh accelerator is 0. The same ID is the tag15 +0x46
 /// firmware pool slot (descriptor+0x7a8) and the low half of register 0x10241.
 pub(crate) const G18_UMA_HARDWARE_SLOT: u32 = 0;
-/// prepareLocked rejects IDs >= 0x100 (0xfffffe0008c8f334): 0x8000 bytes.
+/// prepareLocked rejects IDs >= 0x100: 0x8000 bytes.
 const UMA_TABLE_SLOTS: usize = 0x100;
 
 #[derive(Debug, Copy, Clone)]
@@ -86,6 +86,9 @@ pub(crate) struct G18UmaPoolMemory {
     low_bias: u64,
     hardware_slot: u32,
     block_stride: u64,
+    /// The client VM an application path last aliased the scratch blocks
+    /// into; None before the first.
+    client_vm: Option<u64>,
 }
 
 impl G18UmaPoolMemory {
@@ -109,8 +112,27 @@ impl G18UmaPoolMemory {
             || !self.process_aliases.is_empty() {
             return Err(EINVAL);
         }
+        self.clear_scratch_for(vm)?;
         self.alias_into_process(dev, uat, vm)?;
         Ok(core::mem::replace(&mut self.process_aliases, KVec::new()))
+    }
+
+    /// The scratch blocks hold the private memory of the last client VM's
+    /// threads. Storage released by that VM may still hold its data; clear
+    /// it before another VM maps it (construction leaves it zero). The
+    /// directory, block list, state and descriptor are kept: they name the
+    /// pool's own objects and the hardware owns their allocation cursors.
+    /// The caller proved the pool's last job retired and dropped the
+    /// previous VM's aliases. The same VM again clears nothing.
+    fn clear_scratch_for(&mut self, vm: &mmu::Vm) -> Result {
+        if self.client_vm.is_some_and(|id| id != vm.id()) {
+            for block in self.scratch.iter_mut() {
+                block.with_bytes_mut(|bytes| { bytes.fill(0); Ok(()) })?;
+            }
+            fence(Ordering::SeqCst);
+        }
+        self.client_vm = Some(vm.id());
+        Ok(())
     }
 
     /// The retained backing plan; application compute bounds its SMA pair by it.
@@ -283,6 +305,7 @@ impl G18UmaPoolMemory {
             descriptor_loaded: false,
             render: false, low_bias, hardware_slot,
             block_stride: if low_bias == 0 { BLOCK_DATA_STRIDE } else { 0x300000 },
+            client_vm: None,
         })
     }
 
@@ -533,7 +556,7 @@ impl G18UmaPoolMemory {
         Ok(G18UmaPoolBinding { state: self.state.iova(), generation: 0, slot: self.hardware_slot })
     }
 
-    /// Native `prepareLocked` 0xfffffe0008c8f308..0x8c8f390 on a pool's first
+    /// Native `prepareLocked` on a pool's first
     /// use: store the hardware slot at state+0x08 (only when it differs), then
     /// `halLoadUMADesc` packs state[..0x7c] with the four SMA words into
     /// table[slot]. Plain host stores; native has no barrier or cache
@@ -675,12 +698,9 @@ impl G18UmaPoolMemory {
         if !self.render || self.scratch.len() != crate::g18::uapi::render_policy::uma_blocks() as usize { return Err(EINVAL); }
         let mut pages = 0;
         let mut audit = |high: u64, low: u64, bytes: usize| -> Result {
-            for offset in (0..bytes).step_by(mmu::UAT_PGSZ) {
-                let pa = uat.kernel_vm().translate_iova(high + offset as u64)?;
-                if vm.translate_iova(low + offset as u64)? != pa
-                    || uat.kernel_lower_vm().translate_iova(low + offset as u64)? != pa { return Err(EFAULT); }
-                pages += 1;
-            }
+            let count = uat.kernel_vm().verify_pages_match(high, vm, low, bytes)?;
+            uat.kernel_vm().verify_pages_match(high, uat.kernel_lower_vm(), low, bytes)?;
+            pages += count;
             Ok(())
         };
         for (i, page) in self.directory.iter().enumerate() {

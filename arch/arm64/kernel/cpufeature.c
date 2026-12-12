@@ -788,6 +788,7 @@ struct arm64_ftr_override __read_mostly id_aa64mmfr2_override;
 struct arm64_ftr_override __read_mostly id_aa64mmfr4_override;
 struct arm64_ftr_override __read_mostly id_aa64pfr0_override;
 struct arm64_ftr_override __read_mostly id_aa64pfr1_override;
+struct arm64_ftr_override __read_mostly id_aa64pfr2_override;
 struct arm64_ftr_override __read_mostly id_aa64zfr0_override;
 struct arm64_ftr_override __read_mostly id_aa64smfr0_override;
 struct arm64_ftr_override __read_mostly id_aa64isar1_override;
@@ -832,7 +833,8 @@ static const struct __ftr_reg_entry {
 			       &id_aa64pfr0_override),
 	ARM64_FTR_REG_OVERRIDE(SYS_ID_AA64PFR1_EL1, ftr_id_aa64pfr1,
 			       &id_aa64pfr1_override),
-	ARM64_FTR_REG(SYS_ID_AA64PFR2_EL1, ftr_id_aa64pfr2),
+	ARM64_FTR_REG_OVERRIDE(SYS_ID_AA64PFR2_EL1, ftr_id_aa64pfr2,
+			       &id_aa64pfr2_override),
 	ARM64_FTR_REG_OVERRIDE(SYS_ID_AA64ZFR0_EL1, ftr_id_aa64zfr0,
 			       &id_aa64zfr0_override),
 	ARM64_FTR_REG_OVERRIDE(SYS_ID_AA64SMFR0_EL1, ftr_id_aa64smfr0,
@@ -1734,7 +1736,7 @@ early_param("arm64.user16k_deny_late_cpu", user16k_deny_late_cpu_setup);
 static bool has_user4k_granule(const struct arm64_cpu_capabilities *entry,
 			     int scope)
 {
-	/* Without user4k=on no alternative granule is offered or reported. */
+	/* With user4k=off no alternative granule is offered or reported. */
 	if (!user4k_enabled())
 		return false;
 #ifdef CONFIG_ARM64_USER4K_KUNIT_TEST
@@ -2418,6 +2420,22 @@ static bool can_trap_icv_dir_el1(const struct arm64_cpu_capabilities *entry,
 		MIDR_ALL_VERSIONS(MIDR_APPLE_M2_AVALANCHE_PRO),
 		MIDR_ALL_VERSIONS(MIDR_APPLE_M2_BLIZZARD_MAX),
 		MIDR_ALL_VERSIONS(MIDR_APPLE_M2_AVALANCHE_MAX),
+		MIDR_ALL_VERSIONS(MIDR_APPLE_M4_DONAN_E),
+		MIDR_ALL_VERSIONS(MIDR_APPLE_M4_DONAN_P),
+		MIDR_ALL_VERSIONS(MIDR_APPLE_T6040_E),
+		MIDR_ALL_VERSIONS(MIDR_APPLE_T6040_P),
+		MIDR_ALL_VERSIONS(MIDR_APPLE_TAHITI_E),
+		MIDR_ALL_VERSIONS(MIDR_APPLE_TAHITI_P),
+		MIDR_ALL_VERSIONS(MIDR_APPLE_T8142_E),
+		MIDR_ALL_VERSIONS(MIDR_APPLE_T8142_P),
+		MIDR_ALL_VERSIONS(MIDR_APPLE_T6050_064),
+		MIDR_ALL_VERSIONS(MIDR_APPLE_T6050_065),
+		MIDR_ALL_VERSIONS(MIDR_APPLE_T6050_068),
+		MIDR_ALL_VERSIONS(MIDR_APPLE_T6050_069),
+		MIDR_ALL_VERSIONS(MIDR_APPLE_T6050_06C),
+		MIDR_ALL_VERSIONS(MIDR_APPLE_T6050_06D),
+		MIDR_ALL_VERSIONS(MIDR_APPLE_T8152_E),
+		MIDR_ALL_VERSIONS(MIDR_APPLE_T8152_P),
 		{},
 	};
 	struct arm_smccc_res res = {};
@@ -2623,31 +2641,6 @@ test_has_gicv5_legacy(const struct arm64_cpu_capabilities *entry, int scope)
 		return false;
 
 	return !!(read_sysreg_s(SYS_ICC_IDR0_EL1) & ICC_IDR0_EL1_GCIE_LEGACY);
-}
-
-/*
- * Apple T8152 (M6) cores clear architectural state across WFIT, the FP/SIMD
- * registers included. __delay() would execute it from any context, including
- * the cpufreq transition polling that load-driven governors run on a CPU
- * whose current task still has live FP/SIMD state: on J873 (M6) 25-56% of
- * SHA-256 runs gave wrong results under schedutil. Treat WFxT as absent
- * there, as arm64.nowfxt does, so __delay() uses WFE. T8142 (M5) was not
- * measured; it is included because apple_m5_needs_wait_save() groups its
- * cores with T8152 for this state loss.
- */
-static bool has_wfxt(const struct arm64_cpu_capabilities *entry, int scope)
-{
-	static const struct midr_range apple_wfxt_loses_state[] = {
-		MIDR_ALL_VERSIONS(MIDR_CPU_MODEL(ARM_CPU_IMP_APPLE, 0x062)),
-		MIDR_ALL_VERSIONS(MIDR_CPU_MODEL(ARM_CPU_IMP_APPLE, 0x063)),
-		MIDR_ALL_VERSIONS(MIDR_CPU_MODEL(ARM_CPU_IMP_APPLE, 0x072)),
-		MIDR_ALL_VERSIONS(MIDR_CPU_MODEL(ARM_CPU_IMP_APPLE, 0x073)),
-		{}
-	};
-
-	if (is_midr_in_range_list(apple_wfxt_loses_state))
-		return false;
-	return has_cpuid_feature(entry, scope);
 }
 
 static const struct arm64_cpu_capabilities arm64_features[] = {
@@ -3154,7 +3147,7 @@ static const struct arm64_cpu_capabilities arm64_features[] = {
 		.desc = "WFx with timeout",
 		.capability = ARM64_HAS_WFXT,
 		.type = ARM64_CPUCAP_SYSTEM_FEATURE,
-		.matches = has_wfxt,
+		.matches = has_cpuid_feature,
 		ARM64_CPUID_FIELDS(ID_AA64ISAR2_EL1, WFxT, IMP)
 	},
 	{

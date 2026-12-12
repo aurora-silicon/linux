@@ -26,6 +26,29 @@ extern "C" {
     fn sep_sensor_irq_arm();
     fn sep_sensor_irq_wait(timeout_ms: c_uint) -> c_int;
     fn sep_sensor_firmware_name(index: c_uint) -> *const c_char;
+    fn apple_touchid_busy_begin();
+    fn apple_touchid_busy_end();
+}
+
+/// Marks the sensor as reading for as long as it lives (see
+/// `drivers/soc/apple/touchid_busy.c`): on MacBooks the sensor is the power
+/// key, and the SMC input driver ignores a power key press while one of these
+/// is alive and for a moment after the last one drops, as macOS does.
+pub(crate) struct Reading(());
+
+impl Reading {
+    pub(crate) fn begin() -> Reading {
+        // SAFETY: no arguments; the counter it bumps lives in built-in code.
+        unsafe { apple_touchid_busy_begin() };
+        Reading(())
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        // SAFETY: pairs with the `apple_touchid_busy_begin()` in `begin()`.
+        unsafe { apple_touchid_busy_end() };
+    }
 }
 
 /// The calibration blob's name from the board description, or `None` when the
@@ -91,7 +114,6 @@ impl CsTiming {
 pub(crate) enum PowerSource {
     None,
     NodeProperty,
-    ChipLine,
     /// Rails switched by the SMC on J700.
     SmcRails,
 }
@@ -100,7 +122,6 @@ impl PowerSource {
     fn from_wire(v: c_int) -> PowerSource {
         match v {
             1 => PowerSource::NodeProperty,
-            2 => PowerSource::ChipLine,
             3 => PowerSource::SmcRails,
             _ => PowerSource::None,
         }
@@ -110,7 +131,6 @@ impl PowerSource {
         match self {
             PowerSource::None => c"none — no power line was taken",
             PowerSource::NodeProperty => c"the sensor node's own gpios property",
-            PowerSource::ChipLine => c"/soc/pinctrl@39b028000 line 122, taken by device-tree node",
             PowerSource::SmcRails => c"the sensor node's SMC-switched rails (apple,smc-power-key)",
         }
     }
@@ -842,6 +862,11 @@ pub(crate) fn read_capture(length: u32) -> core::result::Result<Capture, Capture
     buf.resize(len, 0xff, GFP_KERNEL)
         .map_err(|_| CaptureError::NoMemory)?;
 
+    // Install the wiping owner before SPI can write image bytes. Both bus
+    // failures and rejected checksums must wipe the receive buffer too.
+    let mut capture = Capture(buf);
+    let buf = &mut capture.0;
+
     // SAFETY: `cmd` is `READ_CMD_LEN` bytes and `buf` is `len` bytes; both live
     // across the call, and the shim writes only into the receive buffer.
     let rc = unsafe {
@@ -867,7 +892,7 @@ pub(crate) fn read_capture(length: u32) -> core::result::Result<Capture, Capture
         });
     }
 
-    Ok(Capture(buf))
+    Ok(capture)
 }
 
 #[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
@@ -950,5 +975,32 @@ mod status_tests {
             }
         }
         assert_eq!(lifts, 3);
+    }
+
+    // Touch ID's lift detector is not the J700's alone. It reads the state
+    // byte and the finger bit, nothing that names the part, so a status from
+    // any Mesa revision a profile names decodes to the same verdict: 0x3352
+    // (M1, M1 Pro/Max, M2, M2 Pro/Max, M3) as well as 0x3356 (J700, J616s,
+    // J616c, J713). The idle status carries the revision, and it reads back.
+    #[test]
+    fn lift_detection_is_the_same_for_every_sensor_revision() {
+        for id in KNOWN_IDENTIFIERS {
+            let [lo, hi] = id.to_le_bytes();
+            let ident = [lo, hi, 0x02, 0x02];
+            let idle = Status::parse(&rx(0x00, 0x00, 0x0c, ident));
+            assert_eq!(idle.identifier_to_register().map(|i| i.value()), Some(id));
+            for (bytes, off) in [
+                (rx(0x00, 0x00, 0x0c, ident), true),
+                (rx(0x00, 0x00, 0x5c, ident), true),
+                (rx(0x00, 0x00, 0x0e, ident), false),
+                (rx(0x11, 0x06, 0x0c, [0, 0, 0, 0]), true),
+                (rx(0x11, 0x02, 0x0e, [0x80, 0, 0, 0x80]), false),
+                (rx(0x13, 0x00, 0x0e, [0, 0, 0, 0]), false),
+                (rx(0x07, 0x00, 0x8e, [0, 0x72, 0, 0]), false),
+                (rx(STATE_NEEDS_PATCH, 0x00, 0x0c, [0, 0, 0, 0]), true),
+            ] {
+                assert_eq!(Status::parse(&bytes).finger_off(), off);
+            }
+        }
     }
 }

@@ -84,6 +84,143 @@ static void backlight_range_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 600U);
 }
 
+static void backlight_floor_test(struct kunit *test)
+{
+	struct dcp_backlight_state state = {};
+	struct dcp_backlight_present present;
+
+	KUNIT_EXPECT_EQ(test, dcp_bl_set_minimum(&state, 10), -ENODATA);
+	KUNIT_ASSERT_EQ(test, dcp_bl_init(&state, 1000, false, 0, true, 500), 0);
+	KUNIT_EXPECT_EQ(test, dcp_bl_set_minimum(&state, 1000), -ERANGE);
+	KUNIT_EXPECT_EQ(test, state.minimum, 0U);
+	/* Without a floor zero is a level like any other. */
+	state.controlled = true;
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 0, false, false), 0);
+	KUNIT_EXPECT_EQ(test, state.target, 0U);
+
+	/* With one, zero and every level below it become the floor. */
+	KUNIT_ASSERT_EQ(test, dcp_bl_init(&state, 1000, false, 0, true, 500), 0);
+	KUNIT_ASSERT_EQ(test, dcp_bl_set_minimum(&state, 10), 0);
+	state.controlled = true;
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 0, false, false), 0);
+	KUNIT_EXPECT_EQ(test, state.target, 10U);
+	KUNIT_ASSERT_EQ(test, dcp_bl_prepare(&state, true, &present), 0);
+	KUNIT_EXPECT_EQ(test, present.nits, 10U);
+	KUNIT_EXPECT_TRUE(test, dcp_bl_complete(&state, present.sequence, true));
+	KUNIT_EXPECT_EQ(test, state.actual, 10U);
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 9, false, false), 0);
+	KUNIT_EXPECT_EQ(test, state.target, 10U);
+	KUNIT_EXPECT_EQ(test, dcp_bl_prepare(&state, true, &present), -EALREADY);
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 11, false, false), 0);
+	KUNIT_EXPECT_EQ(test, state.target, 11U);
+	KUNIT_EXPECT_EQ(test, dcp_bl_request(&state, 1001, false, false), -ERANGE);
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 1000, false, false), 0);
+	KUNIT_EXPECT_EQ(test, state.target, 1000U);
+
+	/* Display off is not a request: it presents zero and wakes at the floor. */
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 0, false, false), 0);
+	KUNIT_ASSERT_EQ(test, dcp_bl_dpms(&state, false), 0);
+	KUNIT_ASSERT_EQ(test, dcp_bl_prepare(&state, true, &present), 0);
+	KUNIT_EXPECT_EQ(test, present.nits, 0U);
+	KUNIT_EXPECT_TRUE(test, dcp_bl_complete(&state, present.sequence, true));
+	KUNIT_ASSERT_EQ(test, dcp_bl_dpms(&state, true), 0);
+	KUNIT_ASSERT_EQ(test, dcp_bl_prepare(&state, true, &present), 0);
+	KUNIT_EXPECT_EQ(test, present.nits, 10U);
+	KUNIT_EXPECT_TRUE(test, dcp_bl_complete(&state, present.sequence, true));
+
+	/* A new level can be requested while blanking. */
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 0, true, false), 0);
+	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 0U);
+	KUNIT_EXPECT_EQ(test, state.target, 10U);
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 0, false, false), 0);
+	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 10U);
+
+	/* A loader level below the floor stays across blank and suspend. */
+	KUNIT_ASSERT_EQ(test, dcp_bl_init(&state, 1000, true, 4, false, 0), 0);
+	KUNIT_ASSERT_EQ(test, dcp_bl_set_minimum(&state, 10), 0);
+	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 4U);
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 4, true, false), 0);
+	KUNIT_EXPECT_EQ(test, state.target, 4U);
+	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 0U);
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 4, false, false), 0);
+	KUNIT_EXPECT_EQ(test, state.target, 4U);
+	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 4U);
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 4, false, true), 0);
+	KUNIT_EXPECT_EQ(test, state.target, 4U);
+	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 0U);
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 4, false, false), 0);
+	KUNIT_EXPECT_EQ(test, state.target, 4U);
+	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 4U);
+
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 4, false, false), 0);
+	KUNIT_EXPECT_EQ(test, state.target, 10U);
+
+	/* A same-level write while already blanked still takes the floor. */
+	KUNIT_ASSERT_EQ(test, dcp_bl_init(&state, 1000, true, 4, false, 0), 0);
+	KUNIT_ASSERT_EQ(test, dcp_bl_set_minimum(&state, 10), 0);
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 4, true, false), 0);
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 4, true, false), 0);
+	KUNIT_EXPECT_EQ(test, state.target, 10U);
+	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 0U);
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 10, false, false), 0);
+	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 10U);
+
+	/*
+	 * Firmware 27 wake clears blank/suspend early: the matching backlight
+	 * core resume keeps a loader level below the floor, and only a later
+	 * request raises it.
+	 */
+	KUNIT_ASSERT_EQ(test, dcp_bl_init(&state, 1000, true, 4, false, 0), 0);
+	KUNIT_ASSERT_EQ(test, dcp_bl_set_minimum(&state, 10), 0);
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 4, true, true), 0);
+	KUNIT_EXPECT_EQ(test, dcp_bl_wake_lit(&state), 4);
+	KUNIT_ASSERT_EQ(test, dcp_bl_prepare(&state, true, &present), 0);
+	KUNIT_EXPECT_EQ(test, present.nits, 4U);
+	KUNIT_EXPECT_TRUE(test, dcp_bl_complete(&state, present.sequence, true));
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 4, false, false), 0);
+	KUNIT_EXPECT_EQ(test, state.target, 4U);
+	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 4U);
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 4, false, false), 0);
+	KUNIT_EXPECT_EQ(test, state.target, 10U);
+
+	/* Same wake path when only core_blank was set (v27_keep_level=1). */
+	KUNIT_ASSERT_EQ(test, dcp_bl_init(&state, 1000, true, 4, false, 0), 0);
+	KUNIT_ASSERT_EQ(test, dcp_bl_set_minimum(&state, 10), 0);
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 4, true, false), 0);
+	KUNIT_EXPECT_EQ(test, dcp_bl_wake_lit(&state), 4);
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 4, false, false), 0);
+	KUNIT_EXPECT_EQ(test, state.target, 4U);
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 4, false, false), 0);
+	KUNIT_EXPECT_EQ(test, state.target, 10U);
+
+	/* wake_lit while already unblanked does not exempt a later request. */
+	KUNIT_ASSERT_EQ(test, dcp_bl_init(&state, 1000, true, 4, false, 0), 0);
+	KUNIT_ASSERT_EQ(test, dcp_bl_set_minimum(&state, 10), 0);
+	KUNIT_EXPECT_EQ(test, dcp_bl_wake_lit(&state), 4);
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 4, false, false), 0);
+	KUNIT_EXPECT_EQ(test, state.target, 10U);
+
+	/*
+	 * An uninherited default below the floor (e.g. M4 120-nit default
+	 * with a higher floor) is raised before the first present.
+	 */
+	KUNIT_ASSERT_EQ(test, dcp_bl_init(&state, 500, false, 0, true, 120), 0);
+	KUNIT_ASSERT_EQ(test, dcp_bl_set_minimum(&state, 150), 0);
+	KUNIT_EXPECT_EQ(test, state.target, 150U);
+	KUNIT_EXPECT_EQ(test, state.actual, 150U);
+	dcp_bl_jump(&state);
+	KUNIT_ASSERT_EQ(test, dcp_bl_prepare(&state, true, &present), 0);
+	KUNIT_EXPECT_EQ(test, present.nits, 150U);
+	KUNIT_EXPECT_TRUE(test, dcp_bl_complete(&state, present.sequence, true));
+
+	/* A late loader hint below the floor still overrides the default. */
+	KUNIT_ASSERT_EQ(test, dcp_bl_init(&state, 500, false, 0, true, 120), 0);
+	KUNIT_ASSERT_EQ(test, dcp_bl_set_minimum(&state, 150), 0);
+	KUNIT_EXPECT_TRUE(test, dcp_bl_report(&state, 40));
+	KUNIT_EXPECT_EQ(test, state.target, 40U);
+	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 40U);
+}
+
 static void backlight_dpms_cycles_test(struct kunit *test)
 {
 	struct dcp_backlight_state state;
@@ -157,6 +294,43 @@ static void backlight_suspend_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 0U);
 	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 400, false, false), 0);
 	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 400U);
+}
+
+static void backlight_m4_resume_dpms_order_test(struct kunit *test)
+{
+	struct dcp_backlight_state state;
+	struct dcp_backlight_present present;
+
+	/*
+	 * Without BL_CORE_SUSPENDRESUME (M4), DRM DPMS owns blank/unblank
+	 * across system sleep so swap #1 on resume immediately carries the
+	 * restored nits without waiting for apple-panel-bl to resume.
+	 */
+	KUNIT_ASSERT_EQ(test, dcp_bl_init(&state, 600, false, 0, true, 160), 0);
+	dcp_bl_jump(&state);
+	KUNIT_ASSERT_EQ(test, dcp_bl_prepare(&state, true, &present), 0);
+	KUNIT_EXPECT_EQ(test, present.nits, 160U);
+	KUNIT_EXPECT_TRUE(test, dcp_bl_complete(&state, present.sequence, true));
+
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 350, false, false), 0);
+	KUNIT_ASSERT_EQ(test, dcp_bl_prepare(&state, true, &present), 0);
+	KUNIT_EXPECT_EQ(test, present.nits, 350U);
+	KUNIT_EXPECT_TRUE(test, dcp_bl_complete(&state, present.sequence, true));
+
+	/* System sleep: DRM calls dcp_poweroff -> dpms(false), never suspended=true. */
+	KUNIT_ASSERT_EQ(test, dcp_bl_dpms(&state, false), 0);
+	KUNIT_EXPECT_FALSE(test, state.suspended);
+	KUNIT_ASSERT_EQ(test, dcp_bl_prepare(&state, true, &present), 0);
+	KUNIT_EXPECT_EQ(test, present.nits, 0U);
+	KUNIT_EXPECT_TRUE(test, dcp_bl_complete(&state, present.sequence, true));
+
+	/* System resume: DRM calls dcp_poweron -> dpms(true); swap #1 lights panel. */
+	KUNIT_ASSERT_EQ(test, dcp_bl_dpms(&state, true), 0);
+	KUNIT_ASSERT_EQ(test, dcp_bl_prepare(&state, true, &present), 0);
+	KUNIT_EXPECT_EQ(test, present.nits, 350U);
+	KUNIT_EXPECT_TRUE(test, dcp_bl_complete(&state, present.sequence, true));
+	KUNIT_EXPECT_EQ(test, state.actual, 350U);
+	KUNIT_EXPECT_FALSE(test, state.dirty);
 }
 
 static void backlight_surface_and_busy_test(struct kunit *test)
@@ -601,6 +775,122 @@ static void backlight_desktop_swap_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, state.level, 0U);
 }
 
+static void backlight_desktop_power_resets_retries_test(struct kunit *test)
+{
+	struct dcp_backlight_state state = {};
+	struct dcp_backlight_swap swap = {};
+	unsigned int i;
+
+	/* Uncontrolled desktop state stays uncontrolled and clean on power cycles. */
+	KUNIT_ASSERT_EQ(test, dcp_bl_init(&state, 600, false, 0, true, 300), 0);
+	state.preserve_inherited = true;
+	dcp_bl_desktop_power(&state, false);
+	KUNIT_EXPECT_TRUE(test, state.dpms_off);
+	KUNIT_EXPECT_FALSE(test, state.controlled);
+	KUNIT_EXPECT_FALSE(test, state.dirty);
+	dcp_bl_desktop_power(&state, true);
+	KUNIT_EXPECT_FALSE(test, state.dpms_off);
+	KUNIT_EXPECT_FALSE(test, state.controlled);
+	KUNIT_EXPECT_FALSE(test, state.dirty);
+
+	/* Exhaust the retry budget before display power-off. */
+	KUNIT_ASSERT_EQ(test, dcp_bl_init(&state, 600, true, 300, false, 0), 0);
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 500, false, false), 0);
+	for (i = 0; i <= DCP_BL_RETRY_MAX; i++) {
+		KUNIT_ASSERT_EQ(test, dcp_bl_swap_prepare(&state, &swap, 10 + i, true), 0);
+		KUNIT_EXPECT_TRUE(test, dcp_bl_swap_finish(&state, &swap, 10 + i, true, false));
+	}
+	KUNIT_EXPECT_EQ(test, state.retries, (u8)(DCP_BL_RETRY_MAX + 1));
+	KUNIT_EXPECT_EQ(test, dcp_bl_retry_delay(&state), 0U);
+	KUNIT_EXPECT_TRUE(test, dcp_bl_retry_exhausted_report(&state));
+	KUNIT_EXPECT_FALSE(test, dcp_bl_retry_exhausted_report(&state));
+
+	/* Power-off and power-on re-arm the retry budget and exhaustion report. */
+	dcp_bl_desktop_power(&state, false);
+	KUNIT_EXPECT_TRUE(test, state.dpms_off);
+	KUNIT_EXPECT_EQ(test, state.retries, 0U);
+	KUNIT_EXPECT_FALSE(test, state.retry_report);
+	KUNIT_EXPECT_TRUE(test, state.dirty);
+	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 0U);
+
+	dcp_bl_desktop_power(&state, true);
+	KUNIT_EXPECT_FALSE(test, state.dpms_off);
+	KUNIT_EXPECT_EQ(test, state.retries, 0U);
+	KUNIT_EXPECT_TRUE(test, state.dirty);
+	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 500U);
+
+	for (i = 0; i <= DCP_BL_RETRY_MAX; i++) {
+		KUNIT_ASSERT_EQ(test, dcp_bl_swap_prepare(&state, &swap, 20 + i, true), 0);
+		KUNIT_EXPECT_TRUE(test, dcp_bl_swap_finish(&state, &swap, 20 + i, true, false));
+		KUNIT_EXPECT_EQ(test, dcp_bl_retry_delay(&state),
+				i < DCP_BL_RETRY_MAX ? (DCP_BL_RETRY_BASE_MS << i) : 0U);
+	}
+	KUNIT_EXPECT_TRUE(test, dcp_bl_retry_exhausted_report(&state));
+
+	/* An unread retry_report is cleared by a desktop power cycle. */
+	KUNIT_ASSERT_EQ(test, dcp_bl_init(&state, 600, true, 300, false, 0), 0);
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 400, false, false), 0);
+	for (i = 0; i <= DCP_BL_RETRY_MAX; i++) {
+		KUNIT_ASSERT_EQ(test, dcp_bl_swap_prepare(&state, &swap, 30 + i, true), 0);
+		KUNIT_EXPECT_TRUE(test, dcp_bl_swap_finish(&state, &swap, 30 + i, true, false));
+	}
+	KUNIT_EXPECT_TRUE(test, state.retry_report);
+	dcp_bl_desktop_power(&state, false);
+	KUNIT_EXPECT_EQ(test, state.retries, 0U);
+	KUNIT_EXPECT_FALSE(test, state.retry_report);
+	dcp_bl_desktop_power(&state, true);
+
+	/* S2R reset drops both the in-flight state and the pending desktop swap. */
+	KUNIT_ASSERT_EQ(test, dcp_bl_swap_prepare(&state, &swap, 40, true), 0);
+	KUNIT_EXPECT_TRUE(test, state.in_flight);
+	KUNIT_EXPECT_TRUE(test, swap.pending);
+	dcp_bl_swap_reset(&state, &swap);
+	KUNIT_EXPECT_FALSE(test, state.in_flight);
+	KUNIT_EXPECT_FALSE(test, swap.pending);
+	KUNIT_EXPECT_EQ(test, state.retries, 0U);
+	KUNIT_EXPECT_FALSE(test, state.retry_report);
+	KUNIT_EXPECT_FALSE(test, dcp_bl_swap_finish(&state, &swap, 40, true, true));
+}
+
+/* A desktop 26.x power-on that ends a sleep presents the level, not the suspend's 0. */
+static void backlight_desktop_resume_lit_test(struct kunit *test)
+{
+	struct dcp_backlight_state state;
+	struct dcp_backlight_present present;
+
+	KUNIT_ASSERT_EQ(test, dcp_bl_init(&state, 600, true, 400, false, 0), 0);
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 400, false, false), 0);
+	/* The backlight core's suspend, then the CRTC's power-off. */
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 400, true, true), 0);
+	dcp_bl_desktop_power(&state, false);
+	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 0U);
+	/* The resume's power-on comes before the core's resume. */
+	dcp_bl_desktop_power(&state, true);
+	KUNIT_ASSERT_EQ(test, dcp_bl_prepare(&state, true, &present), 0);
+	KUNIT_EXPECT_EQ(test, present.nits, 400U);
+	KUNIT_EXPECT_TRUE(test, dcp_bl_complete(&state, present.sequence, true));
+	/* The core's resume then changes nothing; a blank of the user's own comes back. */
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 400, false, false), 0);
+	KUNIT_EXPECT_FALSE(test, state.dirty);
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 400, true, false), 0);
+	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 0U);
+	/* A power cycle outside a sleep keeps that blank. */
+	dcp_bl_desktop_power(&state, false);
+	dcp_bl_desktop_power(&state, true);
+	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 0U);
+
+	/* As after dcp_bl_wake_lit(): the core's resume keeps a loader level below the floor. */
+	KUNIT_ASSERT_EQ(test, dcp_bl_init(&state, 1000, true, 4, false, 0), 0);
+	KUNIT_ASSERT_EQ(test, dcp_bl_set_minimum(&state, 10), 0);
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 4, true, true), 0);
+	dcp_bl_desktop_power(&state, false);
+	dcp_bl_desktop_power(&state, true);
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 4, false, false), 0);
+	KUNIT_EXPECT_EQ(test, state.target, 4U);
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 4, false, false), 0);
+	KUNIT_EXPECT_EQ(test, state.target, 10U);
+}
+
 static void backlight_reports_keep_target_test(struct kunit *test)
 {
 	struct dcp_backlight_state state;
@@ -652,6 +942,7 @@ static void edr_ceiling_test(struct kunit *test)
 static void edr_target_test(struct kunit *test)
 {
 	u32 ceiling = dcp_edr_ceiling(EDR_TEST_CEILING);
+	u32 zero_sdr = 0;
 
 	/* Bright SDR white: the peak sets the headroom. */
 	KUNIT_EXPECT_EQ(test, dcp_edr_target(EDR_TEST_PEAK, 400, ceiling), 3000U);
@@ -663,7 +954,7 @@ static void edr_target_test(struct kunit *test)
 	/* No headroom above the peak, and none to give with no SDR white. */
 	KUNIT_EXPECT_EQ(test, dcp_edr_target(EDR_TEST_PEAK, 1200, ceiling), 1000U);
 	KUNIT_EXPECT_EQ(test, dcp_edr_target(EDR_TEST_PEAK, 1500, ceiling), 1000U);
-	KUNIT_EXPECT_EQ(test, dcp_edr_target(EDR_TEST_PEAK, 0, ceiling), 1000U);
+	KUNIT_EXPECT_EQ(test, dcp_edr_target(EDR_TEST_PEAK, READ_ONCE(zero_sdr), ceiling), 1000U);
 	KUNIT_EXPECT_EQ(test, dcp_edr_target(10000, 1, 0), 10000000U);
 }
 
@@ -760,14 +1051,107 @@ static void edr_start_ramp_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_edr_next(hm, DCP_EDR_UNITY, 6, 6), DCP_EDR_UNITY);
 }
 
+/* Swaps @us apart from @from to @to; returns their number, each step checked. */
+static unsigned int edr_timed_ramp(struct kunit *test, u32 from, u32 to, u32 us,
+				   u32 lo, u32 hi)
+{
+	u32 cap = max(from, to), hm = from;
+	unsigned int swaps = 0;
+
+	while (hm != to) {
+		u32 next = dcp_edr_next_timed(hm, to, cap, 60, 60, us);
+		u32 ratio = div_u64((u64)next * 100000, hm);
+
+		/* Each step's ratio x100000, but for the last one. */
+		if (next != to) {
+			KUNIT_EXPECT_GE(test, ratio, lo);
+			KUNIT_EXPECT_LE(test, ratio, hi);
+		}
+		hm = next;
+		KUNIT_ASSERT_LT(test, ++swaps, 1000U);
+	}
+	return swaps;
+}
+
+static void edr_timed_ramp_test(struct kunit *test)
+{
+	/* macOS's ramp up: x1.0555 per 24 Hz frame, 1.2 to 16 in 2.0 s. */
+	KUNIT_EXPECT_EQ(test, edr_timed_ramp(test, 1200, 16000, 41667, 105450, 105650), 49U);
+	/* Down: x0.9893 per 120 Hz refresh, 16 to 1.2 in 2.0 s. */
+	KUNIT_EXPECT_EQ(test, edr_timed_ramp(test, 16000, 1200, 8333, 98800, 98980), 237U);
+	/* The rate is in time: 1.0 to 16 in about 2.15 s at any cadence. */
+	KUNIT_EXPECT_EQ(test, edr_timed_ramp(test, 1000, 16000, 12000, 101400, 101700), 181U);
+	KUNIT_EXPECT_EQ(test, edr_timed_ramp(test, 1000, 16000, DCP_EDR_HOLDOFF_US,
+					     106600, 106700), 43U);
+	/* No time yet: still one step. */
+	KUNIT_EXPECT_EQ(test, dcp_edr_next_timed(1000, 16000, 16000, 60, 60, 0), 1001U);
+	KUNIT_EXPECT_EQ(test, dcp_edr_next_timed(16000, 1000, 16000, 60, 60, 0), 15999U);
+	KUNIT_EXPECT_EQ(test, dcp_edr_next_timed(16000, 16000, 16000, 60, 60, 8333), 16000U);
+}
+
+static void edr_timed_limits_test(struct kunit *test)
+{
+	/* Above what the peak leaves, at once: SDR white rose to 200 nits. */
+	KUNIT_EXPECT_EQ(test, dcp_edr_next_timed(16000, 8000, 8000, 60, 200, 8333), 8000U);
+	KUNIT_EXPECT_EQ(test, dcp_edr_next_timed(12000, 1000, 8000, 60, 200, 8333), 8000U);
+	/* SDR white falling mid-ramp holds the panel level, up to the target. */
+	KUNIT_EXPECT_EQ(test, dcp_edr_next_timed(4000, 16000, 16000, 60, 50, 8333), 4800U);
+	KUNIT_EXPECT_EQ(test, dcp_edr_next_timed(15000, 16000, 16000, 60, 30, 8333), 16000U);
+}
+
+/*
+ * DAC firmware after a boot with display power cycles (J414s, 13.5) and
+ * after a system sleep.  The report goes to 0 with the power-off present
+ * and no report follows the one that lights the panel again; both
+ * sequences must end at the level the panel shows.
+ */
+static void backlight_presented_boot_resume_test(struct kunit *test)
+{
+	struct dcp_bl_presented boot = {}, resume = {};
+	int reported;
+
+	/* Fresh boot: only the loader's level is known, from its report. */
+	reported = 140;
+	KUNIT_EXPECT_EQ(test, dcp_bl_presented_actual(&boot, reported), 140);
+	/* systemd-backlight restores 500, and a present carries it. */
+	dcp_bl_presented_set(&boot, 500);
+	KUNIT_EXPECT_EQ(test, dcp_bl_presented_actual(&boot, reported), 500);
+	/* DPMS off: the clear swap takes the panel to 0, and the firmware says so. */
+	dcp_bl_presented_set(&boot, 0);
+	reported = 0;
+	KUNIT_EXPECT_EQ(test, dcp_bl_presented_actual(&boot, reported), 0);
+	/* DPMS on: the first present carries 500 again; no report follows. */
+	dcp_bl_presented_set(&boot, 500);
+	KUNIT_EXPECT_EQ(test, dcp_bl_presented_actual(&boot, reported), 500);
+
+	/* System sleep: the backlight core presents 0, then the clear swap. */
+	dcp_bl_presented_set(&resume, 500);
+	dcp_bl_presented_set(&resume, 0);
+	reported = 0;
+	dcp_bl_presented_set(&resume, 0);
+	/* Power-on carries the core's 0; the core's resume then presents 500. */
+	dcp_bl_presented_set(&resume, 0);
+	KUNIT_EXPECT_EQ(test, dcp_bl_presented_actual(&resume, reported), 0);
+	dcp_bl_presented_set(&resume, 500);
+	reported = 500;
+	KUNIT_EXPECT_EQ(test, dcp_bl_presented_actual(&resume, reported), 500);
+
+	/* Boot ends in the state resume does, even with a stale 0 report. */
+	KUNIT_EXPECT_EQ(test, dcp_bl_presented_actual(&boot, 0),
+			dcp_bl_presented_actual(&resume, 500));
+}
+
 static struct kunit_case backlight_cases[] = {
+	KUNIT_CASE(backlight_presented_boot_resume_test),
 	KUNIT_CASE(backlight_reports_keep_target_test),
 	KUNIT_CASE(backlight_millinits_takeover_test),
 	KUNIT_CASE(backlight_takeover_test),
 	KUNIT_CASE(backlight_range_test),
+	KUNIT_CASE(backlight_floor_test),
 	KUNIT_CASE(backlight_dpms_cycles_test),
 	KUNIT_CASE(backlight_blanked_target_test),
 	KUNIT_CASE(backlight_suspend_test),
+	KUNIT_CASE(backlight_m4_resume_dpms_order_test),
 	KUNIT_CASE(backlight_surface_and_busy_test),
 	KUNIT_CASE(backlight_reject_test),
 	KUNIT_CASE(backlight_inflight_dpms_test),
@@ -778,6 +1162,8 @@ static struct kunit_case backlight_cases[] = {
 	KUNIT_CASE(backlight_fallback_same_level_test),
 	KUNIT_CASE(backlight_seed_known_test),
 	KUNIT_CASE(backlight_desktop_swap_test),
+	KUNIT_CASE(backlight_desktop_power_resets_retries_test),
+	KUNIT_CASE(backlight_desktop_resume_lit_test),
 	KUNIT_CASE(backlight_fade_test),
 	KUNIT_CASE(backlight_fade_restart_test),
 	KUNIT_CASE(backlight_fade_blank_test),
@@ -786,6 +1172,8 @@ static struct kunit_case backlight_cases[] = {
 	KUNIT_CASE(edr_low_end_steady_test),
 	KUNIT_CASE(edr_fade_monotonic_test),
 	KUNIT_CASE(edr_start_ramp_test),
+	KUNIT_CASE(edr_timed_ramp_test),
+	KUNIT_CASE(edr_timed_limits_test),
 	{}
 };
 

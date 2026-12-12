@@ -112,6 +112,14 @@ struct typec_mux_desc {
 	 * it from typec_mux_timeout_transient().
 	 */
 	bool transient_timeouts;
+	/*
+	 * DisplayPort pin D comes beside a USB 3 link this provider already runs
+	 * without that link stopping: the lanes USB 3 runs on stay as they are,
+	 * so the USB role does not have to stop for the change. Only the
+	 * provider that owns the port's lanes may declare it, and its word holds
+	 * for the whole port (typec_mux_dp_joins_usb()).
+	 */
+	bool dp_joins_usb;
 };
 
 #if IS_ENABLED(CONFIG_TYPEC)
@@ -125,6 +133,7 @@ int typec_mux_begin(struct typec_mux *mux, struct typec_mux_state *state);
 int typec_mux_apply(struct typec_mux *mux);
 bool typec_mux_safe_after_role(struct typec_mux *mux);
 bool typec_mux_timeout_transient(struct typec_mux *mux);
+bool typec_mux_dp_joins_usb(struct typec_mux *mux);
 int typec_mux_end(struct typec_mux *mux);
 void typec_mux_abort(struct typec_mux *mux);
 int typec_mux_prepare(struct typec_mux *mux, struct typec_mux_state *state);
@@ -159,6 +168,11 @@ static inline bool typec_mux_safe_after_role(struct typec_mux *mux)
 }
 
 static inline bool typec_mux_timeout_transient(struct typec_mux *mux)
+{
+	return false;
+}
+
+static inline bool typec_mux_dp_joins_usb(struct typec_mux *mux)
 {
 	return false;
 }
@@ -212,6 +226,9 @@ enum typec_thunderbolt_switch_state {
 	TYPEC_THUNDERBOLT_SWITCH_OFF,
 	TYPEC_THUNDERBOLT_SWITCH_TBT,
 	TYPEC_THUNDERBOLT_SWITCH_USB4,
+	/* Close topology admission, reject native tunnels, stop before freezer. */
+	TYPEC_THUNDERBOLT_SWITCH_SLEEP,
+	TYPEC_THUNDERBOLT_SWITCH_WAKE,
 };
 
 /**
@@ -240,12 +257,20 @@ typedef int (*typec_thunderbolt_switch_set_fn_t)(struct typec_thunderbolt_switch
  * @set: Callback invoked with the cable details on connection changes
  * @name: Optional switch name, the parent device name is used if not set
  * @drvdata: Private data
+ * @pd_ordered_stop: The switch must be stopped by the Type-C port driver,
+ *	before tasks freeze and at shutdown, ahead of the USB role and PHY
+ *	(TYPEC_THUNDERBOLT_SWITCH_SLEEP / _OFF), instead of on its own
+ * @sleep_stop: With @pd_ordered_stop, whether the sleep being entered powers
+ *	the switch off and so needs the ordered stop; asked at
+ *	PM_SUSPEND_PREPARE. NULL means every sleep does.
  */
 struct typec_thunderbolt_switch_desc {
 	struct fwnode_handle *fwnode;
 	typec_thunderbolt_switch_set_fn_t set;
 	const char *name;
 	void *drvdata;
+	bool pd_ordered_stop;
+	bool (*sleep_stop)(struct typec_thunderbolt_switch_dev *sw);
 };
 
 #if IS_ENABLED(CONFIG_TYPEC)
@@ -253,6 +278,9 @@ struct typec_thunderbolt_switch_desc {
 struct typec_thunderbolt_switch *
 fwnode_typec_thunderbolt_switch_get(struct fwnode_handle *fwnode);
 void typec_thunderbolt_switch_put(struct typec_thunderbolt_switch *sw);
+bool typec_thunderbolt_switch_is_live(struct typec_thunderbolt_switch *sw);
+bool typec_thunderbolt_switch_pd_ordered_stop(struct typec_thunderbolt_switch *sw);
+bool typec_thunderbolt_switch_sleep_stop(struct typec_thunderbolt_switch *sw);
 int typec_thunderbolt_switch_set(struct typec_thunderbolt_switch *sw,
 				 const struct typec_thunderbolt_switch_data *data);
 int typec_thunderbolt_switch_register_notifier(struct typec_thunderbolt_switch *sw,
@@ -300,6 +328,24 @@ typec_thunderbolt_switch_register(struct device *parent,
 				  const struct typec_thunderbolt_switch_desc *desc)
 {
 	return ERR_PTR(-EOPNOTSUPP);
+}
+
+static inline bool
+typec_thunderbolt_switch_is_live(struct typec_thunderbolt_switch *sw)
+{
+	return false;
+}
+
+static inline bool
+typec_thunderbolt_switch_pd_ordered_stop(struct typec_thunderbolt_switch *sw)
+{
+	return false;
+}
+
+static inline bool
+typec_thunderbolt_switch_sleep_stop(struct typec_thunderbolt_switch *sw)
+{
+	return false;
 }
 
 static inline int

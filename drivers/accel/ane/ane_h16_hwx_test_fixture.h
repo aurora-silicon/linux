@@ -87,7 +87,8 @@ static struct hwx_fixture *fixture_create(struct kunit *test, bool mixed, bool k
 	f->text_command = f->cursor;
 	text_section = fixture_segment(f, "__TEXT", text, SZ_32K, SZ_16K, 5,
 				       mixed ? 4 : 0, 2);
-	fixture_section(text_section, "__TEXT", "__text", text, 64, SZ_16K,
+	/* The one task ends the section: H16 refuses bytes after the last task. */
+	fixture_section(text_section, "__TEXT", "__text", text, 60, SZ_16K,
 			14, kernel ? 0x128 : 0x28);
 	fixture_section(text_section + 80, "__TEXT", "__const", text + 64,
 			SZ_16K, SZ_16K + 64, 6, 0x26);
@@ -116,13 +117,13 @@ static struct hwx_fixture *fixture_create(struct kunit *test, bool mixed, bool k
 		put_unaligned_le64(kern, c + 0x90);
 	put_unaligned_le64(text, c + 0x810);
 	put_unaligned_le32(4, c + 0x820);
-	put_unaligned_le32(16, c + 0x824);
+	put_unaligned_le32(15, c + 0x824);
 	put_unaligned_le32(1, c + 0x830);
 	put_unaligned_le32(U32_MAX, c + 0x838);
 	put_unaligned_le32(U32_MAX, c + 0x83c);
 	put_unaligned_le32(0xffff, c + 0x844);
 	put_unaligned_le32(mixed ? 0x8b8 : 0x898, c + 0x848);
-	put_unaligned_le32(0x10, c + 0x860);
+	put_unaligned_le32(1, c + 0x860);
 	put_unaligned_le32(4, c + 0x868);
 	put_unaligned_le32(mixed ? 4 : 2, c + 0x870);
 	put_unaligned_le32(mixed ? 2 : 7, c + 0x878);
@@ -207,6 +208,32 @@ static struct hwx_fixture *fixture_create(struct kunit *test, bool mixed, bool k
 	put_unaligned_le32(f->commands, f->bytes + 16);
 	put_unaligned_le32(f->cursor - 32, f->bytes + 20);
 	put_unaligned_le32(0x200000, f->bytes + 24);
+	return f;
+}
+
+/* H15 descriptor with a performance record and the first surface at BAR 5. */
+static struct hwx_fixture *fixture_h15_perf(struct kunit *test, bool mixed)
+{
+	struct hwx_fixture *f = fixture_create(test, mixed, false);
+	u8 *c, *text, *section;
+
+	if (!f)
+		return NULL;
+	put_unaligned_le32(ANE_HWX_SUBTYPE_H15, f->bytes + 8);
+	put_unaligned_le32(4, f->bytes + f->text_command + 68);
+	c = f->bytes + f->program;
+	memmove(c + 0x60, c + 0x70, 32);
+	memset(c + 0x80, 0, 16);
+	put_unaligned_le32(5, c + 0x868);
+
+	/* Eight header words, then a single register write. */
+	text = f->bytes + SZ_16K;
+	section = f->bytes + f->text_command + 72;
+	put_unaligned_le32(10 << 16, text + 16);
+	put_unaligned_le32(0x4100 / 4, text + 48);
+	put_unaligned_le32(0, text + 52);
+	put_unaligned_le64(56, section + 40);
+	put_unaligned_le32(14, c + 0x824);
 	return f;
 }
 

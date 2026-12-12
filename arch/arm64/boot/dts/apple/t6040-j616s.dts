@@ -20,10 +20,35 @@
 /* ADT /arm-io/wlan module-instance */
 &wifi0 {
 	brcm,board-type = "apple,hostomel";
+	/* WLAN host wake (PCIe WAKE#), active high */
+	wake-gpios = <&pinctrl 39 GPIO_ACTIVE_HIGH>;
+	wakeup-source;
 };
 
 &bluetooth0 {
 	brcm,board-type = "apple,hostomel";
+	/* Bluetooth host wake (PCIe WAKE#), active high */
+	wake-gpios = <&pinctrl 40 GPIO_ACTIVE_HIGH>;
+};
+
+&smc {
+	apple,sleep-wake-type;
+	/* VDD_CIO: bit 8 set, bit 0 keeps port 0's CIO rail powered across sleep. */
+	apple,sleep-pmvc = <0x101>;
+};
+
+/* The 16-inch chassis has High Power mode */
+&clpc {
+	apple,high-power-mode;
+};
+
+/*
+ * ADT /arm-io/aon-ptd ptd_data_table: the battery record ("IFtb", layout 1,
+ * slots 0x12-0x15). Only its peek aperture is read.
+ */
+&aon_ptd {
+	apple,battery-record = <0x49467462 1 0x12 4>;
+	status = "okay";
 };
 
 &panel {
@@ -31,8 +56,6 @@
 	width-mm = <345>;
 	height-mm = <223>;
 	adj-height-mm = <216>;
-	/* "Wide color (P3)" in the Apple technical specifications */
-	apple,color-gamut = "display-p3";
 };
 
 &aop_audio {
@@ -51,6 +74,9 @@
 
 &mtp_mt {
 	firmware-name = "apple/tpmtfw-j616s.bin";
+	/* Fingers reach a tool area of 2475 here: palms by class only, above it. */
+	apple,palm-classes;
+	apple,palm-class-tool-major = <2475>;
 };
 
 /*
@@ -61,22 +87,140 @@
 	firmware-name = "apple/mesacal-j616s.bin", "apple/msrk-j616s.bin";
 };
 
-&ps_jpg {
+&i2c4 {
+	sd_card_control: card-control@20 {
+		compatible = "apple,t6041-sd-card-control", "apple,sd-card-control";
+		reg = <0x20>;
+	};
+};
+
+&i2c8 {
+	display_pcon: display-converter@8 {
+		compatible = "apple,t6041-display-pcon", "apple,display-pcon";
+		reg = <0x8>;
+	};
+};
+
+/*
+ * Panel timing controller. Its chip select is AP GPIO 34.
+ *
+ * The downstream bus stays disabled: with the panel on, the controller
+ * answers every access request with a refusal (acknowledgment 3), and
+ * with the panel off its registers read back as zero, so the TMP103
+ * panel sensors cannot be reached from the AP.
+ */
+&ps_spi4 {
 	status = "okay";
 };
 
-&jpeg0_dart {
+&spi4 {
+	cs-gpios = <&pinctrl 34 GPIO_ACTIVE_LOW>;
+	status = "okay";
+
+	tcon: panel-controller@0 {
+		compatible = "parade,dp855";
+		reg = <0>;
+		spi-max-frequency = <1000000>;
+		spi-cs-setup-delay-ns = <20>;
+		spi-cs-hold-delay-ns = <20>;
+
+		i2c {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+
+			temperature-sensor@70 {
+				compatible = "ti,tmp103";
+				reg = <0x70>;
+				read-only;
+				status = "disabled";
+			};
+
+			/*
+			 * 0x71 is also the panel source driver write-protect
+			 * endpoint on this bus, which the driver never reaches.
+			 */
+			temperature-sensor@71 {
+				compatible = "ti,tmp103";
+				reg = <0x71>;
+				read-only;
+				status = "disabled";
+			};
+
+			temperature-sensor@72 {
+				compatible = "ti,tmp103";
+				reg = <0x72>;
+				read-only;
+				status = "disabled";
+			};
+		};
+	};
+};
+
+&i2c6 {
+	retimer@18 {
+		compatible = "apple,t6041-atcrt", "apple,atcrt";
+		reg = <0x18>;
+	};
+	retimer@19 {
+		compatible = "apple,t6041-atcrt", "apple,atcrt";
+		reg = <0x19>;
+	};
+	retimer@1a {
+		compatible = "apple,t6041-atcrt", "apple,atcrt";
+		reg = <0x1a>;
+	};
+};
+
+/*
+ * USB4/Thunderbolt on all three Type-C ports: typec0 (left back, ACIO0), typec1 (left front,
+ * ACIO1) and typec2 (right, ACIO2); the J616s ADT has acio0-2, dart-acio0-2 and acio-cpu0-2.
+ */
+#include "t6040-usb4-routers.dtsi"
+
+/*
+ * The internal PCIe controller (Wi-Fi/Bluetooth, SD reader) needs APCIE_GP,
+ * APCIE_SYS_GP and APCIE_PHY_SW on top of the always-on ANS/APCIE_ST*
+ * states (ADT apcie0 clock-gates). iBoot leaves them on. The driver keeps
+ * internal links up through suspend-to-idle and cannot retrain them after
+ * a power cycle, so describe them as always-on: Linux now holds what it
+ * needs instead of relying on iBoot's state.
+ */
+&ps_apcie_gp {
+	apple,always-on;
 	status = "okay";
 };
 
-&jpeg0 {
+&ps_apcie_sys_gp {
+	apple,always-on;
 	status = "okay";
 };
 
-&jpeg1_dart {
+&ps_apcie_phy_sw {
+	apple,always-on;
 	status = "okay";
 };
 
-&jpeg1 {
+&pcie0 {
+	power-domains = <&ps_apcie_sys_gp>, <&ps_apcie_phy_sw>;
+};
+
+/* The debug UART on the DebugUSB port; it is not the console. */
+&serial0 {
 	status = "okay";
 };
+
+&ps_uart0 {
+	status = "okay";
+};
+
+&t6040_sleep {
+	status = "okay";
+};
+
+&dcp {
+	apple,sleep-host-stop;
+	apple,display-power = <&dcp_power>;
+};
+
+#include "macbook-pro-16-lcd-camera-cutout.dtsi"

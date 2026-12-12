@@ -9,14 +9,23 @@
 
 /dts-v1/;
 
+/*
+ * PMP manages system power states, as on the J314s: the ANE, GPU, AVD and
+ * JPEG send it their performance requests, and the board idles lower.
+ */
+#define APPLE_USE_PMP
+
 #include "t6000.dtsi"
 #include "t600x-j314-j316.dtsi"
+#include "t6000-hwmon-rails.dtsi"
 
 / {
 	compatible = "apple,j316s", "apple,t6000", "apple,arm-platform";
 	model = "Apple MacBook Pro (16-inch, M1 Pro, 2021)";
 
 	aliases {
+		rtc0 = &smc_rtc;
+		rtc1 = &pmu_rtc;
 		sep = &sep;
 	};
 };
@@ -67,12 +76,37 @@
 	adj-height-mm = <216>;
 };
 
+#include "t6000-j314-j316-sleep.dtsi"
+
 &aop_audio {
 	apple,chassis-name = "J316";
 	apple,machine-kind = "MacBook Pro";
+};
+
+&nub_spmi1 {
+	pmic@e {
+		compatible = "apple,maverick-pmic", "apple,spmi-nvmem";
+		reg = <0xe SPMI_USID>;
+		read-only;
+		status = "disabled";
+	};
 };
 
 &sound {
 	compatible = "apple,j316-macaudio", "apple,macaudio";
 	model = "MacBook Pro J316";
 };
+
+&dcp {
+	apple,camera-indicator-surface = <3>;
+};
+
+&isp {
+};
+
+/* ATC3 is HDMI-only on laptops; keep tunnel 3 PIODMA disabled. */
+&apciec3_piodma {
+	status = "disabled";
+};
+
+#include "macbook-pro-16-lcd-camera-cutout.dtsi"

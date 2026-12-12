@@ -14,12 +14,13 @@
 #define APPLE_PMP_POWER_STALE_NS 3000000000ULL
 
 struct apple_pmp_power_policy {
-	unsigned long long last_ns, change_ns, tune_ns;
+	/* zero_ns: the last zero CPU rail read since the last real sample, or 0. */
+	unsigned long long last_ns, change_ns, tune_ns, zero_ns;
 	long long credit_mj;
 	int sustainable_mw, allowed_mw, total_mw, filtered_mc;
 	unsigned int level[3], next_release, good;
 	unsigned int active;
-	bool initialized, fault;
+	bool initialized, fault, unbudgeted;
 };
 
 /* SMC little-endian IEEE binary32 Watts -> mW. Reject NaN/Inf, negative,
@@ -53,6 +54,20 @@ static inline void apple_pmp_power_init(struct apple_pmp_power_policy *s)
 	};
 }
 
+/* A Mac whose fan the SMC appears to run on the heat the SoC makes: the
+ * energy budget above is the fanless Airs' and takes that heat away, so the
+ * fan stops and power stays near the floor. Such a board keeps the die guard as its
+ * limit; the rails are still read, and a fault or a gap in them still selects
+ * full protection and recovers one step per second, as on the Airs.
+ */
+static inline void apple_pmp_power_init_unbudgeted(struct apple_pmp_power_policy *s)
+{
+	apple_pmp_power_init(s);
+	s->sustainable_mw = 0;
+	s->allowed_mw = 0;
+	s->unbudgeted = true;
+}
+
 /* A newly attached consumer starts restricted. An absent consumer cannot
  * absorb releases or be selected as a way to reduce measured consumption.
  */
@@ -76,6 +91,97 @@ static inline void apple_pmp_power_fail(struct apple_pmp_power_policy *s)
 	s->good = 0;
 }
 
+/* Release the largest weighted restriction, round-robin on ties. */
+static inline void apple_pmp_power_release(struct apple_pmp_power_policy *s,
+					   unsigned long long now,
+					   const unsigned int weight[3])
+{
+	unsigned int i, chosen = 3;
+
+	for (i = 0; i < 3; i++) {
+		unsigned int candidate = (s->next_release + i) % 3;
+
+		if ((s->active & (1U << candidate)) && s->level[candidate] &&
+		    (chosen == 3 ||
+		    s->level[candidate] * weight[candidate] >
+		    s->level[chosen] * weight[chosen]))
+			chosen = candidate;
+	}
+	if (chosen < 3) {
+		s->level[chosen]--;
+		s->next_release = (chosen + 1) % 3;
+	}
+	s->change_ns = now;
+}
+
+/* Time since the SMC last answered a rail read. A zero CPU rail read is an
+ * answer: apple_pmp_power_missing() bounds a run of them itself, so a real
+ * sample after a held run is no telemetry gap.
+ */
+static inline unsigned long long apple_pmp_power_since(const struct apple_pmp_power_policy *s,
+						       unsigned long long now)
+{
+	unsigned long long seen = s->zero_ns > s->last_ns ? s->zero_ns : s->last_ns;
+
+	return seen ? now - seen : 0;
+}
+
+/* On an unbudgeted board die temperature does not drive an energy bucket.
+ * While every die sensor is dark (-ENODATA) and the SMC rails were read, keep
+ * the rail sum and sample timestamp current so a >2 s idle dark span does not
+ * trip the gap fault on the next valid die reading. A genuine >2 s telemetry
+ * gap still fails closed, and any prior fault stays latched until valid die
+ * samples confirm recovery.
+ */
+static inline void apple_pmp_power_dark(struct apple_pmp_power_policy *s,
+					unsigned long long now,
+					const unsigned int mw[3])
+{
+	unsigned long long dt = s->last_ns ? now - s->last_ns : 0;
+	unsigned int i;
+
+	if (!s->unbudgeted)
+		return;
+	if (apple_pmp_power_since(s, now) > 2000000000ULL) {
+		apple_pmp_power_fail(s);
+		s->last_ns = now;
+		s->zero_ns = 0;
+		return;
+	}
+	s->zero_ns = 0;
+	if (s->last_ns && dt < 400000000ULL)
+		return;
+	s->last_ns = now;
+	s->total_mw = 0;
+	for (i = 0; i < 3; i++)
+		if (s->active & (1U << i))
+			s->total_mw += mw[i];
+}
+
+/* A rail read that the SMC answered with zero on both CPU rails carries no
+ * sample. An unbudgeted board takes no limit from the rails, so it holds the
+ * levels while the zero read comes at most 2 s after the last real sample, and
+ * fails closed on every zero read after that. The time of the last real sample
+ * never moves: the CPU guard and the GPU still expire the levels
+ * APPLE_PMP_POWER_STALE_NS after it, and only a real sample starts recovery.
+ * A budgeted board fails closed at once, as before, so missing telemetry never
+ * refills its energy bucket. Returns true if held.
+ */
+static inline bool apple_pmp_power_missing(struct apple_pmp_power_policy *s,
+					   unsigned long long now)
+{
+	if (!s->unbudgeted) {
+		apple_pmp_power_fail(s);
+		s->last_ns = now;
+		return false;
+	}
+	s->zero_ns = now;
+	if (s->last_ns && now - s->last_ns <= 2000000000ULL)
+		return true;
+	apple_pmp_power_fail(s);
+	return false;
+}
+
 static inline void apple_pmp_power_sample(struct apple_pmp_power_policy *s,
 		unsigned long long now, const unsigned int mw[3], int mc, int error)
 {
@@ -87,13 +193,15 @@ static inline void apple_pmp_power_sample(struct apple_pmp_power_policy *s,
 	 */
 	static const unsigned int weight[3] = {1, 1, 4};
 	unsigned int i, chosen = 3;
-	bool gap = dt > 2000000000ULL;
+	bool gap = apple_pmp_power_since(s, now) > 2000000000ULL;
 
 	if (error || gap) {
 		apple_pmp_power_fail(s);
 		s->last_ns = now;
+		s->zero_ns = 0;
 		return;
 	}
+	s->zero_ns = 0;
 	/* Repeated reads do not advance the control clock or confirmation. */
 	if (s->last_ns && dt < 400000000ULL)
 		return;
@@ -104,7 +212,7 @@ static inline void apple_pmp_power_sample(struct apple_pmp_power_policy *s,
 			s->total_mw += mw[i];
 	if (!s->initialized) {
 		s->initialized = true;
-		s->credit_mj = mc < 75000 ? APPLE_PMP_BURST_MJ : 0;
+		s->credit_mj = mc < 75000 && !s->unbudgeted ? APPLE_PMP_BURST_MJ : 0;
 		s->filtered_mc = mc;
 		s->tune_ns = now;
 	}
@@ -114,6 +222,12 @@ static inline void apple_pmp_power_sample(struct apple_pmp_power_policy *s,
 		return;
 	s->fault = false;
 	s->filtered_mc += (mc - s->filtered_mc) * (long long)ms / (long long)(5000 + ms);
+	if (s->unbudgeted) {
+		/* Release one step per second; nothing restricts again. */
+		if (now - s->change_ns >= 1000000000ULL)
+			apple_pmp_power_release(s, now, weight);
+		return;
+	}
 	if (s->total_mw > s->sustainable_mw)
 		s->credit_mj -= (s->total_mw - s->sustainable_mw) * (long long)ms / 1000;
 	else if (mc < 75000)
@@ -163,20 +277,7 @@ static inline void apple_pmp_power_sample(struct apple_pmp_power_policy *s,
 		 * This restores graphics headroom before spending it on CPU stress.
 		 * Fault recovery still restores only one step per elapsed interval.
 		 */
-		for (i = 0; i < 3; i++) {
-			unsigned int candidate = (s->next_release + i) % 3;
-
-			if ((s->active & (1U << candidate)) && s->level[candidate] &&
-			    (chosen == 3 ||
-			    s->level[candidate] * weight[candidate] >
-			    s->level[chosen] * weight[chosen]))
-				chosen = candidate;
-		}
-		if (chosen < 3) {
-			s->level[chosen]--;
-			s->next_release = (chosen + 1) % 3;
-		}
-		s->change_ns = now;
+		apple_pmp_power_release(s, now, weight);
 	}
 }
 

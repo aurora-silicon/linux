@@ -23,7 +23,11 @@ extern "C" {
  *   PROC_CREATE and EXEC.
  * - ane_t6021 on H16 (T6041) and H17 (T8140) implements ABI version
  *   %DRM_ANE_ABI_V3: GET_CAPS, H16_LOAD and H16_EXEC. The node exists only
- *   after the staged opt-in reached its program stage.
+ *   after the staged opt-in reached its program stage. DRM_IOCTL_VERSION
+ *   minor 1 adds surface mappings (%DRM_ANE_H16_MMAP_OFFSET) and
+ *   %DRM_ANE_H16_EXEC_IN_PLACE. Minor 2 adds dma-buf surface export
+ *   (%DRM_IOCTL_ANE_H16_EXPORT_DMABUF) and asynchronous fenced execution
+ *   (%DRM_IOCTL_ANE_H16_EXEC_SYNC).
  *
  * The DRM_IOCTL_VERSION major and &drm_ane_get_caps.abi_version both give
  * the ABI version. The two versions share the ioctl numbers and the
@@ -42,6 +46,7 @@ extern "C" {
 #define DRM_ANE_CHIP_H14	14
 #define DRM_ANE_CHIP_H16	16
 #define DRM_ANE_CHIP_H17	17
+#define DRM_ANE_CHIP_H18	18
 
 /* ABI version 1: entries of &drm_ane_submit.handles */
 #define DRM_ANE_TILE_COUNT	0x20
@@ -64,6 +69,8 @@ extern "C" {
 #define DRM_ANE_EXEC		0x06
 #define DRM_ANE_H16_LOAD	0x07
 #define DRM_ANE_H16_EXEC	0x08
+#define DRM_ANE_H16_EXPORT_DMABUF	0x09
+#define DRM_ANE_H16_EXEC_SYNC	0x0a
 
 /* ABI version 3: host-built program sections that H16_LOAD places */
 #define DRM_ANE_H16_SECTION_GENERIC		1
@@ -96,7 +103,7 @@ extern "C" {
  * @size: Out. Bytes of this structure that the driver filled in.
  * @abi_version: Out. %DRM_ANE_ABI_V1, %DRM_ANE_ABI_V2 or %DRM_ANE_ABI_V3.
  * @chip_family: Out. %DRM_ANE_CHIP_H13, %DRM_ANE_CHIP_H14,
- *	%DRM_ANE_CHIP_H16 or %DRM_ANE_CHIP_H17.
+ *	%DRM_ANE_CHIP_H16, %DRM_ANE_CHIP_H17 or %DRM_ANE_CHIP_H18.
  * @section_size: Out. Size of the &drm_ane_section entries that PROG_LOAD
  *	reads, or 0 if the driver has no PROG_LOAD.
  * @bind_size: Out. Size of the &drm_ane_generic_bind entries that PROG_LOAD
@@ -155,7 +162,12 @@ struct drm_ane_bo_free {
  * @pad: Must be zero.
  *
  * A successful SUBMIT returns after the engine completed the work, with the
- * output buffers visible to the CPU.
+ * output buffers visible to the CPU. While it runs, the engine reaches only
+ * the buffers in @handles and @btsp_handle. The driver reports an error
+ * if it handles an address fault. On devices where the IOMMU handles the
+ * fault separately, SUBMIT may still return success. The buffers are put
+ * into the device address space by the SUBMIT that names them. A SUBMIT
+ * can also fail with -ENOMEM when there is no memory to map them.
  */
 struct drm_ane_submit {
 	__u64 tsk_size;
@@ -333,22 +345,104 @@ struct drm_ane_h16_buffer {
 	__u64 size;
 };
 
+/*
+ * mmap() offset of surface @i of the loaded program (ABI version 3, accel
+ * minor 1). A mapping starts at the surface's first byte and may cover a
+ * prefix of it, rounded up to whole pages; read for any surface, write for
+ * an input. The pages stay valid until the mapping is gone, also after the
+ * program closed; they are never given to another program before that.
+ *
+ * mmap() never waits for a parked engine to boot, for system sleep, or for
+ * contended session locks while holding the process mmap lock; it queues an
+ * asynchronous wake when parked and returns -EAGAIN so callers retry.
+ */
+#define DRM_ANE_H16_MMAP_OFFSET(i)	((__u64)((i) + 1) << 32)
+
+/* H16_EXEC flags */
+/*
+ * Run on the surfaces in place: inputs are what the caller wrote through
+ * its mappings, the output stays in its surface and is not poisoned
+ * first. @buffers_ptr must be 0; @count is still the surface count.
+ */
+#define DRM_ANE_H16_EXEC_IN_PLACE	(1u << 0)
+
 /**
  * struct drm_ane_h16_exec - DRM_IOCTL_ANE_H16_EXEC argument (ABI version 3)
  * @buffers_ptr: In. Pointer to struct drm_ane_h16_buffer[@count], one entry
  *	per surface in the order that H16_LOAD reported.
  * @count: In. The surface count of the loaded program.
- * @flags: In. No flags are defined: must be zero.
+ * @flags: In. 0, or %DRM_ANE_H16_EXEC_IN_PLACE.
  *
  * A successful H16_EXEC returns after the firmware reported the end of the
- * request, with the output copied to its buffer. The driver keeps all
- * firmware-visible memory private: inputs are copied in before the request
- * and the output is copied out after it.
+ * request, with the output copied to its buffer (or left in its surface for
+ * %DRM_ANE_H16_EXEC_IN_PLACE). Programs, sections and scratch stay in
+ * private kernel mappings. Without the flag inputs are copied in before the
+ * request and the output is copied out after it; with it the caller reads
+ * and writes the surfaces through its own mappings.
  */
 struct drm_ane_h16_exec {
 	__u64 buffers_ptr;
 	__u32 count;
 	__u32 flags;
+};
+
+/**
+ * struct drm_ane_h16_export_dmabuf - DRM_IOCTL_ANE_H16_EXPORT_DMABUF argument
+ *	(ABI version 3, accel minor 2)
+ * @index: In. Surface index of the loaded program (0 to surface_count - 1).
+ * @flags: In. %DRM_CLOEXEC and/or %DRM_RDWR (for input surfaces).
+ *	Output surfaces are read-only and reject %DRM_RDWR with -EACCES.
+ * @fd: Out. Exported dma-buf file descriptor backed by the surface pages.
+ * @pad: Must be zero.
+ *
+ * Exports surface @index of the loaded program as a dma-buf fd whose pages
+ * stay valid until the last dma-buf reference is closed, also after the
+ * program is closed or quarantined. %DRM_RDWR controls CPU mmap and kernel
+ * vmap write access: read-only exports (outputs and inputs without %DRM_RDWR)
+ * are exported O_RDONLY, reject writable CPU mmap with -EACCES, and omit
+ * kernel vmap so dma_buf_vmap() returns -EINVAL. Device importers attach with
+ * standard DRM PRIME DMA_BIDIRECTIONAL mappings.
+ */
+struct drm_ane_h16_export_dmabuf {
+	__u32 index;
+	__u32 flags;
+	__s32 fd;
+	__u32 pad;
+};
+
+/* H16_EXEC_SYNC flags (extends H16_EXEC flags) */
+/*
+ * Return an output sync_file fd in @out_fence_fd and run the execution
+ * asynchronously in the kernel once @in_fence_fd (if >= 0) signals.
+ */
+#define DRM_ANE_H16_EXEC_SYNC_OUT_FENCE	(1u << 1)
+
+/**
+ * struct drm_ane_h16_exec_sync - DRM_IOCTL_ANE_H16_EXEC_SYNC argument
+ *	(ABI version 3, accel minor 2)
+ * @buffers_ptr: In. Must be 0 (in-place execution only).
+ * @count: In. The surface count of the loaded program.
+ * @flags: In. Must include %DRM_ANE_H16_EXEC_IN_PLACE; optionally
+ *	%DRM_ANE_H16_EXEC_SYNC_OUT_FENCE to return an output sync_file fd.
+ * @in_fence_fd: In. Optional input sync_file fd to wait on in-kernel before
+ *	starting execution, or -1 for no wait.
+ * @out_fence_fd: Out. Returned sync_file fd signaled when execution finishes
+ *	(when %DRM_ANE_H16_EXEC_SYNC_OUT_FENCE is set), or -1 otherwise.
+ *
+ * Fenced execution on the loaded program's surfaces in place. When
+ * %DRM_ANE_H16_EXEC_SYNC_OUT_FENCE is omitted, the ioctl waits synchronously
+ * for @in_fence_fd (if >= 0) and runs execution before returning, setting
+ * @out_fence_fd to -1. When %DRM_ANE_H16_EXEC_SYNC_OUT_FENCE is set, the ioctl
+ * returns immediately with a sync_file fd in @out_fence_fd, dispatching from
+ * the input dma_fence callback without waking userspace and signaling
+ * @out_fence_fd on completion (carrying any error on failure or quarantine).
+ */
+struct drm_ane_h16_exec_sync {
+	__u64 buffers_ptr;
+	__u32 count;
+	__u32 flags;
+	__s32 in_fence_fd;
+	__s32 out_fence_fd;
 };
 
 #define DRM_IOCTL_ANE_GET_CAPS \
@@ -369,6 +463,12 @@ struct drm_ane_h16_exec {
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_ANE_H16_LOAD, struct drm_ane_h16_load)
 #define DRM_IOCTL_ANE_H16_EXEC \
 	DRM_IOW(DRM_COMMAND_BASE + DRM_ANE_H16_EXEC, struct drm_ane_h16_exec)
+#define DRM_IOCTL_ANE_H16_EXPORT_DMABUF \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_ANE_H16_EXPORT_DMABUF, \
+		 struct drm_ane_h16_export_dmabuf)
+#define DRM_IOCTL_ANE_H16_EXEC_SYNC \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_ANE_H16_EXEC_SYNC, \
+		 struct drm_ane_h16_exec_sync)
 
 #if defined(__cplusplus)
 }

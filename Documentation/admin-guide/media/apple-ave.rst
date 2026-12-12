@@ -49,6 +49,10 @@ T6000 (M1 Pro) and T8112 (M2) have probe-only support in this driver. Their
 device tree nodes and both encoder DARTs remain disabled. The firmware
 handoff must reserve their preloaded TEXT (0xd0000 bytes) and DATA
 (0x128000 bytes), preserve the ADT remap addresses and export both CRCs.
+The M1 Max (T6001) encoder matches as T6000 but gets its own build of the
+firmware, with TEXT 0xec000 and DATA 0x134000 bytes and TEXT CRC
+``65d16c38``; the segment sizes select the build and only that CRC is
+admitted with them.
 An enabled node with a valid handoff may bind, but encoding is refused with
 an informational message until per-SoC command constants, MCC DSID and the
 firmware CRCs have been qualified. The T8140 command constants are never a
@@ -67,21 +71,67 @@ those nodes. A probe with a valid handoff reports the verified CRCs without
 starting the coprocessor. An unknown layout refuses stream start before
 allocating session buffers or acquiring runtime power.
 
+T8103 (M1) with the macOS 27.2 firmware (TEXT 0x114000, DATA 0x128000)
+encodes H.264 and HEVC. The bootloader fills the 64-bit cell at TEXT 0x423c
+with the firmware's alias of DATA, as it does for the 6070 builds; with the cell
+zeroed the TEXT CRC is ``b6616340``. The firmware boots on the
+boot configuration handshake as device 7 with handshake type 7 and speaks the
+26B123 command layout; the coprocessor registers and their start are the
+T8112 ones. TEXT starts the encoder's DART window at address 0, as on every
+M1-family encoder. The encoder and both of its DARTs are enabled in the T8103
+device tree; without the firmware handoff the driver declines to bind.
+
+The M1 bootloader points the coprocessor's code base at TEXT's physical
+address, and the firmware reaches DATA through its own alias, the address in
+the TEXT link cell. Both pass through the address filter of the encoder's CPU
+DART, which the device tree names as that DART's ``dapf`` window and which only
+the bootloader programs, from the ADT. Before every start the driver reads the
+filter and refuses to start the coprocessor, with the filter's entries in the
+log, unless it admits TEXT and the DATA alias. The ``dart_audit`` debugfs file
+shows the filter and that verdict without starting anything. A deep sleep clears
+the filter's enable bits and keeps its ranges; the DART driver keeps the
+entries the bootloader programmed and writes them back on resume, so encoding
+continues after a wake.
+
+T8122 (M3) with the macOS 27.2 firmware (TEXT 0x134000, DATA 0x128000, TEXT
+CRC ``918d70d3``) encodes H.264 and HEVC: the firmware boots on the boot
+configuration handshake as device 17 with handshake type 17 and speaks the
+26B123 command layout, while the coprocessor registers and their start are the
+T8112 ones. The rest of the M3 generation (T6030, T6031 and both dies of T6032)
+is probe-only. Its encoders have the T8112 register windows, interrupt order and
+power states, but their firmware builds have not been seen yet, so no build
+size is pinned: any
+loader-verified handoff binds, the probe logs both segment sizes and CRCs,
+and the coprocessor is never started. The nodes stay disabled until the
+loader hands their firmware over.
+
 Command sizes, offsets, descriptor groups, constants, Process subtype and
 buffer sizes are selected by the verified TEXT CRC, independently of the
-SoC match data. Only ``69c54454`` currently selects an encoding layout.
+SoC match data. ``69c54454`` and ``68d5f9f6`` select the 9003.78.0 layout and
+``87279429`` (T6050) and ``8a3784bd`` (T8142) the 26A428 one.
 There is no fallback layout and zero is not a wildcard CRC. Hardware boot
 qualification is a separate requirement; presenting the J700 CRC on T6041
 does not authorize the J700 boot sequence.
 
 The driver describes the command layout observed on J616s with macOS 27.0
 26A428, including counted Start groups, packed AVC fields and sized Process
-descriptors. It is deliberately absent from the CRC lookup: its TEXT CRC
-and its relationship to the firmware supplied to Linux are still unknown.
-The boot-config words, coprocessor start registers, DMA aperture and output
-metadata/slice-header extraction also need qualification before encoding
-can be enabled. The 26A428 capture and the J700 capture used different OS
+descriptors. The M5 Pro and Max (T6050) firmware that the loader hands over
+with macOS 27.0 installed, TEXT CRC ``87279429``, selects it. On T6050,
+macOS's boot configuration, coprocessor start and handshake follow the 9003
+transport (device 28, device type 28, after clearing the SVE idle word at
+mailbox +0x118), and H.264 encodes. This layout's slots have no slice-header
+buffer; an HEVC slice header comes back in the slot's 16 KiB buffer, the only
+per-slot buffer its Process command carries, and must start with an Annex B
+start code. The 26A428 capture and the J700 capture used different OS
 versions; a SoC compatible cannot identify a command ABI.
+
+The M5 (T8142) with a macOS 27.0 stub gets the same firmware version
+(AppleAVE2FW 9013.45.1) built for its chip: TEXT 0x154000, DATA 0x12c000,
+TEXT CRC ``8a3784bd``. AppleAVE2 and the firmware share one device table, in
+which T8142 is device 27; the driver boots it and names it in the handshake
+as device 27, device type 27, and clears the SVE idle word at mailbox +0x118
+as on T6050 (both chips use the same SVE register block). Its start has not
+been traced under macOS.
 
 The public API continues to offer 8-bit NV12 and VBR/CBR. CQ and Main10
 layout facts are exercised by host tests without exposing new V4L2 modes.
@@ -101,7 +151,7 @@ checkout, add ``--compare-baseline /path/to/old/drivers/media/platform/apple/ave
 Private capture comparisons must keep captured images outside the source tree
 and mask only addresses, session tokens, clocks and host bookkeeping fields.
 
-With debugfs mounted, ``apple-ave/last_start_h264``,
+With debugfs mounted, ``apple-ave-<dev>/last_start_h264``,
 ``last_start_hevc``, ``last_process0_h264`` and ``last_process0_hevc`` hold the
 last Start command built and the first Process command of the last session,
 for comparison with reference captures.
@@ -139,8 +189,16 @@ Limits
   (twice the average when left at 0), or CBR. In CBR mode, frames are padded
   with filler data once more than half a second of bit rate has gone unused,
   as macOS does; the driver adds the filler itself if the firmware does not.
-  Constant quality is not offered. ``BITRATE`` may change while streaming and applies from the next
-  frame; ``FORCE_KEY_FRAME`` makes the next frame an IDR.
+  ``BITRATE_MODE_CQ`` codes every frame with one QP taken from
+  ``CONSTANT_QUALITY`` (0-100, 100 best) through the table macOS uses for
+  the same quality. ``BITRATE`` may change while streaming and applies from
+  the next frame; ``FORCE_KEY_FRAME`` makes the next frame an IDR.
+- ``Prioritize Speed Over Quality`` (driver-private boolean,
+  ``V4L2_CID_APPLE_AVE_PRIORITIZE_SPEED`` = codec class base ``0x1200``, off by
+  default) is VideoToolbox's PrioritizeEncodingSpeedOverQuality: it sets the
+  firmware's throughput mode to 5 instead of 3. It applies to HEVC (Main
+  and Main 10) above 1280x720 and is read when streaming starts. H.264 is not faster with it, on macOS either, so it has no effect
+  there.
 - Either three B-frames or none (``B_FRAMES`` 3 or 0). H.264 Baseline and a
   GOP size of 1 never use them.
 - The level control is a minimum: the driver raises it to what the size,

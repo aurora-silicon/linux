@@ -25,6 +25,7 @@ struct device_link {
 static pthread_mutex_t apple_g15_display_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct device *apple_t6030_display;
 static struct device *apple_t6031_display;
+static struct device *apple_t8132_display;
 static struct device_node display_node = { "apple,t6030-display-subsystem" },
 			  gpu_node = { "apple,agx-t6030" },
 			  other_node = { "apple,display-subsystem" },
@@ -67,10 +68,6 @@ static bool of_device_is_compatible(const struct device_node *n,
 static bool of_machine_is_compatible(const char *name)
 {
 	return !strcmp(machine, name);
-}
-static bool asahi_g15_board(void)
-{
-	return of_machine_is_compatible("apple,t6030");
 }
 static struct device *get_device(struct device *dev)
 {

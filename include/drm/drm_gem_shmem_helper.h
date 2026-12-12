@@ -38,11 +38,28 @@ struct drm_gem_shmem_object {
 	bool reclaimable_cpu_mappings;
 
 	/**
-	 * @pages_no_reclaim: Disable direct reclaim during backing population.
-	 * Set before drm_gem_shmem_init(). Drivers that can fail a large pin
-	 * request cheaply may opt in; background reclaim remains enabled.
+	 * @pages_bounded_reclaim: Populate the backing with direct reclaim that
+	 * neither swaps nor writes back (no __GFP_IO or __GFP_FS): clean page
+	 * cache is released, and the allocation fails quickly and without the
+	 * OOM killer when nothing clean is left. Set before
+	 * drm_gem_shmem_init(). Drivers that pin large objects in one go and
+	 * can fail the request cheaply may opt in.
 	 */
-	bool pages_no_reclaim;
+	bool pages_bounded_reclaim;
+
+	/**
+	 * @pages_changed: Optional. Called under base.resv whenever the number
+	 * of pages that back the object changes, with that number: all of the
+	 * object's pages while @pages exists, otherwise the populated entries of
+	 * @cpu_pages. Every holder of @pages counts in @pages_use_count: CPU
+	 * VMAs other than revocable ones, pins (dma-buf attachments), kernel
+	 * vmaps and the device SG table. The pages that CPU faults populate in
+	 * revocable VMAs are held until the VMAs are revoked or the last of
+	 * them is closed. The driver can account the backing for each holder
+	 * from this. Set before the object is published.
+	 */
+	void (*pages_changed)(struct drm_gem_shmem_object *shmem,
+			      unsigned long resident);
 
 	/**
 	 * @cpu_pages: Pages populated one at a time by CPU faults on revocable

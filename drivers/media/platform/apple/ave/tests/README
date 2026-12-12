@@ -21,8 +21,8 @@ profiles, B-frame settings, rates, CBR/VBR and forced-key-frame fields.
 interface emits synthetic commands; capture inputs and generated artifacts
 must stay outside the public source tree. Compare only with the matching
 firmware layout, mask enumerated pointer fields and host-only headers, and
-report inherited differences explicitly. The 26A428 description is not
-reachable through the runtime CRC lookup.
+report inherited differences explicitly. Only the T6050 build (TEXT CRC
+87279429) reaches the 26A428 description through the runtime CRC lookup.
 
 The host shim intentionally uses stdint types, Linux's private ENOTSUPP
 value and side-effect-free calls to kernel-like arithmetic macros. Those
@@ -58,6 +58,44 @@ expiry boundaries, with staggered attempts and across jiffies wrap. Run with
 ../.kunitconfig using tools/testing/kunit/kunit.py. The existing
 tools/asahi/ave-pm-tests.py also checks the #651 sleep rollback contract.
 
+OUTPUT input address
+--------------------
+
+Run python3 run-input.py for ASan/UBSan checks of the production
+ave_sess_input(). The fake DMA boundary makes each DART address the host
+address of the memory behind it, and the test reads the picture there as the
+encoder does (p->ch luma lines, then p->ch / 2 chroma lines after p->height
+luma lines). It sweeps every 64-byte data_offset vb2 accepts, for MMAP and
+imported buffers, and checks that each accepted address has the whole read
+inside the OUTPUT buffer or the slot's bounce copy, that a whole picture
+after a non-zero data_offset is still used in place, and that tightly packed
+lines are moved to the encoder's stride unchanged.
+
+Channel descriptor checks
+-------------------------
+
+Run python3 run-ipc.py for ASan/UBSan checks of the production channel parser
+(ave_ipc_parse_channels with the 6070 transport). ipc-boundary.h routes every
+read of the channel area through a fake firmware that rewrites a descriptor
+field (ring size, ring address or name) right after the host has read it, and
+can assert that no descriptor byte is fetched twice. Each case must parse the
+rings a well-behaved firmware publishes and hand over exactly the validated
+host-to-firmware slots; the rest of the IPC window must stay untouched.
+An argument (slots, addr, name or once) runs a single case.
+
+MCTF streaming tool
+-------------------
+
+On a machine with the MCTF video device and a lossless-capable platform
+scaler, python3 mctf-stream.py streams NV12 1920x1080 frames through
+scaler -> MCTF (V4L2_PIX_FMT_APPLE_L8V0) -> scaler with dmabufs (synthetic
+noise with a moving square, or -i a raw NV12 file), and prints per-frame
+latency, the standard deviation of the frame-to-frame luma difference in a
+static region for input and output, and whether the OUTPUT timestamps came
+back on CAPTURE. -l sets the MCTF Level, -o keeps the filtered frames. It
+needs only the Python 3 standard library. The apple-ave-mctf KUnit suite
+covers the command images and format negotiation.
+
 Hardware procedure (requires a qualified firmware/SoC and an approved lane)
 -------------------------------------------------------------------------
 
@@ -65,7 +103,7 @@ Hardware procedure (requires a qualified firmware/SoC and an approved lane)
    enable the normal PM/genpd tracing available in the test kernel. Confirm a
    fresh AVC and HEVC encode can each complete and decode correctly.
 2. Start a long encode with several OUTPUT and CAPTURE buffers queued. While
-   it runs, as root write 1 to /sys/kernel/debug/apple-ave/inject_wedge.
+   it runs, as root write 1 to /sys/kernel/debug/apple-ave-<dev>/inject_wedge.
    This software fault marks the current firmware broken and suppresses the
    recovery Halt attempt, modelling a command timeout without malformed DMA
    commands. It does not reproduce a real DART overrun or a firmware deadlock.

@@ -8,10 +8,12 @@
 #include <linux/mfd/core.h>
 #include <linux/mfd/macsmc.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/nvmem-consumer.h>
 #include <linux/platform_device.h>
 #include <linux/reboot.h>
 #include <linux/slab.h>
+#include <linux/sysfs.h>
 
 struct macsmc_reboot_nvmem {
 	struct nvmem_cell *shutdown_flag;
@@ -33,10 +35,39 @@ enum boot_stage {
 	BOOT_STAGE_KERNEL_STARTED	= 0x30, /* Normal OS booting */
 };
 
+/*
+ * The PMU's power-on policy byte: bit 0 set keeps the machine off when power returns after a
+ * loss, bit 5 set keeps it off when power is connected (bit 5 clear powers it on at connect
+ * whatever bit 0 says). Changes are read-modify-write: the other bits are the PMU's.
+ */
+#define PM_SETTING_NO_RESTORE		BIT(0)
+#define PM_SETTING_NO_POWER_ON_CONNECT	BIT(5)
+#define PM_SETTING_AC_POWER_MASK	(PM_SETTING_NO_RESTORE | PM_SETTING_NO_POWER_ON_CONNECT)
+
+enum ac_power_mode {
+	AC_POWER_OFF,		/* stay off */
+	AC_POWER_RESTORE,	/* power on after a power loss if it was on */
+	AC_POWER_ALWAYS,	/* power on whenever power is connected */
+};
+
+static const char * const ac_power_modes[] = {
+	[AC_POWER_OFF]		= "off",
+	[AC_POWER_RESTORE]	= "restore",
+	[AC_POWER_ALWAYS]	= "always",
+};
+
+static const u8 ac_power_mode_bits[] = {
+	[AC_POWER_OFF]		= PM_SETTING_NO_RESTORE | PM_SETTING_NO_POWER_ON_CONNECT,
+	[AC_POWER_RESTORE]	= PM_SETTING_NO_POWER_ON_CONNECT,
+	[AC_POWER_ALWAYS]	= PM_SETTING_NO_RESTORE,
+};
+
 struct macsmc_reboot {
 	struct device *dev;
 	struct apple_smc *smc;
 	struct notifier_block reboot_notify;
+	struct nvmem_cell *pm_setting;
+	struct mutex pm_setting_lock;
 
 	union {
 		struct macsmc_reboot_nvmem nvm;
@@ -67,7 +98,9 @@ static int nvmem_cell_get_u8(struct nvmem_cell *cell)
 
 static int nvmem_cell_set_u8(struct nvmem_cell *cell, u8 val)
 {
-	return nvmem_cell_write(cell, &val, sizeof(val));
+	int ret = nvmem_cell_write(cell, &val, sizeof(val));
+
+	return ret < 0 ? ret : 0;
 }
 
 /*
@@ -96,15 +129,30 @@ static int macsmc_prepare_atomic(struct sys_off_data *data)
 static int macsmc_power_off(struct sys_off_data *data)
 {
 	struct macsmc_reboot *reboot = data->cb_data;
+	int ret, i;
 
 	dev_info(reboot->dev, "Issuing power off (off1)\n");
 
-	if (apple_smc_write_u32_atomic(reboot->smc, SMC_KEY(MBSE), SMC_KEY(off1)) < 0) {
-		dev_err(reboot->dev, "Failed to issue MBSE = off1 (power_off)\n");
-	} else {
+	/*
+	 * The next handler is PSCI SYSTEM_OFF. Under a monitor that has no
+	 * power-off path it resets the machine instead, so a slow or refused
+	 * off1 must not hand over to it after only 100 ms: retry a refused
+	 * command and give an accepted one time to take effect.
+	 */
+	for (i = 0; i < 3; i++) {
+		ret = apple_smc_write_u32_atomic(reboot->smc, SMC_KEY(MBSE), SMC_KEY(off1));
+		if (ret >= 0)
+			break;
+		dev_warn(reboot->dev, "MBSE = off1 refused (%d), attempt %d\n", ret, i + 1);
 		mdelay(100);
-		WARN_ONCE(1, "Unable to power off system\n");
 	}
+	if (ret < 0) {
+		dev_err(reboot->dev, "Failed to issue MBSE = off1 (power_off)\n");
+		return NOTIFY_OK;
+	}
+	for (i = 0; i < 50; i++)
+		mdelay(100);
+	WARN_ONCE(1, "Unable to power off system: off1 accepted, power still on after 5 s\n");
 
 	return NOTIFY_OK;
 }
@@ -198,10 +246,99 @@ static void macsmc_power_init_error_counts(struct macsmc_reboot *reboot)
 		dev_err(reboot->dev, "Failed to reset boot_error_count\n");
 }
 
+static enum ac_power_mode macsmc_ac_power_mode(u8 val)
+{
+	if (!(val & PM_SETTING_NO_POWER_ON_CONNECT))
+		return AC_POWER_ALWAYS;
+	if (val & PM_SETTING_NO_RESTORE)
+		return AC_POWER_OFF;
+	return AC_POWER_RESTORE;
+}
+
+static ssize_t ac_power_mode_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct macsmc_reboot *reboot = dev_get_drvdata(dev);
+	enum ac_power_mode mode;
+	int val, i, len = 0;
+
+	val = nvmem_cell_get_u8(reboot->pm_setting);
+	if (val < 0)
+		return val;
+	mode = macsmc_ac_power_mode(val);
+
+	for (i = 0; i < ARRAY_SIZE(ac_power_modes); i++)
+		len += sysfs_emit_at(buf, len, i == mode ? "[%s] " : "%s ", ac_power_modes[i]);
+	buf[len - 1] = '\n';
+
+	return len;
+}
+
+static ssize_t ac_power_mode_store(struct device *dev, struct device_attribute *attr,
+				   const char *buf, size_t n)
+{
+	struct macsmc_reboot *reboot = dev_get_drvdata(dev);
+	int mode, val, ret;
+	u8 new;
+
+	mode = sysfs_match_string(ac_power_modes, buf);
+	if (mode < 0)
+		return mode;
+
+	mutex_lock(&reboot->pm_setting_lock);
+	val = nvmem_cell_get_u8(reboot->pm_setting);
+	if (val < 0) {
+		ret = val;
+		goto out;
+	}
+	new = (val & ~PM_SETTING_AC_POWER_MASK) | ac_power_mode_bits[mode];
+	ret = new == val ? 0 : nvmem_cell_set_u8(reboot->pm_setting, new);
+	if (!ret && new != val)
+		dev_info(dev, "PM setting %02x => %02x (ac_power_mode %s)\n", val, new,
+			 ac_power_modes[mode]);
+out:
+	mutex_unlock(&reboot->pm_setting_lock);
+
+	return ret < 0 ? ret : n;
+}
+static DEVICE_ATTR_RW(ac_power_mode);
+
+static struct attribute *macsmc_reboot_attrs[] = {
+	&dev_attr_ac_power_mode.attr,
+	NULL
+};
+
+static umode_t macsmc_reboot_attr_visible(struct kobject *kobj, struct attribute *attr, int n)
+{
+	struct macsmc_reboot *reboot = dev_get_drvdata(kobj_to_dev(kobj));
+
+	return reboot && reboot->pm_setting ? attr->mode : 0;
+}
+
+static const struct attribute_group macsmc_reboot_group = {
+	.attrs = macsmc_reboot_attrs,
+	.is_visible = macsmc_reboot_attr_visible,
+};
+__ATTRIBUTE_GROUPS(macsmc_reboot);
+
+static u8 macsmc_last_shutdown_cause(struct apple_smc *smc)
+{
+	struct apple_smc_key_info info;
+	u8 cause;
+
+	if (apple_smc_get_key_info(smc, SMC_KEY(MESS), &info) < 0 ||
+	    !(info.flags & APPLE_SMC_READABLE) ||
+	    info.type_code != __SMC_KEY('u', 'i', '8', ' ') ||
+	    info.size != sizeof(cause) || apple_smc_read_u8(smc, SMC_KEY(MESS), &cause))
+		return 0;
+
+	return cause;
+}
+
 static int macsmc_reboot_probe(struct platform_device *pdev)
 {
 	struct apple_smc *smc = dev_get_drvdata(pdev->dev.parent);
 	struct macsmc_reboot *reboot;
+	u8 cause;
 	int ret, i;
 
 	/*
@@ -237,6 +374,18 @@ static int macsmc_reboot_probe(struct platform_device *pdev)
 		reboot->nvm_cells[i] = cell;
 	}
 
+	/* Optional: the power-on policy byte, for ac_power_mode */
+	mutex_init(&reboot->pm_setting_lock);
+	reboot->pm_setting = devm_nvmem_cell_get(&pdev->dev, "pm_setting");
+	if (IS_ERR(reboot->pm_setting)) {
+		ret = PTR_ERR(reboot->pm_setting);
+		if (ret == -EPROBE_DEFER)
+			return ret;
+		if (ret != -ENOENT)
+			dev_warn(&pdev->dev, "Missing NVMEM cell pm_setting (%d)\n", ret);
+		reboot->pm_setting = NULL;
+	}
+
 	/* Set the boot_stage to indicate we're running the OS kernel */
 	if (reboot->nvm.boot_stage &&
 	    nvmem_cell_set_u8(reboot->nvm.boot_stage, BOOT_STAGE_KERNEL_STARTED) < 0)
@@ -263,7 +412,19 @@ static int macsmc_reboot_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret,
 				     "Failed to register restart prepare handler\n");
-	ret = devm_register_sys_off_handler(&pdev->dev, SYS_OFF_MODE_RESTART, SYS_OFF_PRIO_HIGH,
+	/*
+	 * Restart through the SoC watchdog first (apple_wdt registers its
+	 * restart handler at priority 128) and keep the SMC as the fallback.
+	 * An SMC restart (MBSE = phra) intermittently never completes: the
+	 * SMC takes the machine down but it does not come back, and the
+	 * hardware watchdog that systemd-shutdown armed for the reboot never
+	 * fires either, so the Mac stays off until it is power-cycled or
+	 * reset over USB-C. On an M2 Mac mini that was 5 of 68 warm reboots;
+	 * restarting through the watchdog bite instead, 0 of 70. The SMC is
+	 * still told a restart is coming (macsmc_reboot_notify()) and still
+	 * handles power-off.
+	 */
+	ret = devm_register_sys_off_handler(&pdev->dev, SYS_OFF_MODE_RESTART, SYS_OFF_PRIO_DEFAULT,
 					    macsmc_restart, reboot);
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret, "Failed to register restart handler\n");
@@ -271,6 +432,10 @@ static int macsmc_reboot_probe(struct platform_device *pdev)
 	ret = devm_register_reboot_notifier(&pdev->dev, &reboot->reboot_notify);
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret, "Failed to register reboot notifier\n");
+
+	cause = macsmc_last_shutdown_cause(smc);
+	if (cause)
+		dev_info(&pdev->dev, "Last shutdown cause (MESS): 0x%02x\n", cause);
 
 	dev_info(&pdev->dev, "Handling reboot and poweroff requests via SMC\n");
 
@@ -287,6 +452,7 @@ static struct platform_driver macsmc_reboot_driver = {
 	.driver = {
 		.name = "macsmc-reboot",
 		.of_match_table = macsmc_reboot_of_table,
+		.dev_groups = macsmc_reboot_groups,
 	},
 	.probe = macsmc_reboot_probe,
 };
@@ -295,3 +461,7 @@ module_platform_driver(macsmc_reboot_driver);
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_DESCRIPTION("Apple SMC reboot/poweroff driver");
 MODULE_AUTHOR("Hector Martin <marcan@marcan.st>");
+
+#if IS_ENABLED(CONFIG_POWER_RESET_MACSMC_KUNIT_TEST)
+#include "macsmc-reboot-test.c"
+#endif

@@ -95,7 +95,7 @@ static void v14_bl_swap_unchanged_without_level(struct kunit *test)
 
 	KUNIT_ASSERT_NOT_NULL(test, swap);
 	KUNIT_ASSERT_NOT_NULL(test, plain);
-	dcp_v14_encode_surface(surface, 3456 * 4, 3456, 2160, true);
+	dcp_v14_encode_surface(surface, DCP_V14_FORMAT_BGRA, 3456 * 4, 3456, 2160, true);
 	dcp_v14_encode_swap(plain, 7, DCP_V14_BLACK, surface, 0x100000000ULL, 3456, 2160, 74,
 			    DCP_V14_LAYER);
 	dcp_v14_encode_swap(swap, 7, DCP_V14_BLACK, surface, 0x100000000ULL, 3456, 2160, 74,
@@ -117,49 +117,63 @@ static bool v14_bl_ctx_dcp_is(const void *ctx, const char *compat)
 	return !strcmp(((const char *const *)ctx)[0], compat);
 }
 
-static bool v14_bl_ctx_machine_is(const void *ctx, const char *compat)
+/* The DCP's panel node compatible; NULL: no panel node. */
+static bool v14_bl_ctx_panel_is(const void *ctx, const char *compat)
 {
-	return !strcmp(((const char *const *)ctx)[1], compat);
+	const char *panel = ((const char *const *)ctx)[1];
+
+	return panel && !strcmp(panel, compat);
 }
 
-/* Only admitted T6030, J516C and J613 internal panels carry levels. */
+static const struct dcp_v14_board *v14_bl_board(const char *const *ctx, bool *known)
+{
+	return dcp_v14_board_select(v14_bl_ctx_dcp_is, v14_bl_ctx_panel_is, ctx, known);
+}
+
+/*
+ * The level block follows the record's panel_nits: the T6030 (J514S, J516S),
+ * J613, J615, J504 and J516C records carry it, the J514C record does not. A
+ * record is selected by the DCP and its panel node.
+ */
 static void v14_bl_boards(struct kunit *test)
 {
-	static const char *const t6030_j516s[] = { "apple,t6030-dcp", "apple,j516s" };
-	static const char *const t6030_j514s[] = { "apple,t6030-dcp", "apple,j514s" };
-	static const char *const j613[] = { "apple,t8122-dcp", "apple,j613" };
-	static const char *const j615[] = { "apple,t8122-dcp", "apple,j615" };
-	static const char *const j516c[] = { "apple,t6031-dcp", "apple,j516c" };
-	static const char *const other_t6030[] = { "apple,t6030-dcp", "apple,other" };
+	static const char *const t6030_j516[] = { "apple,t6030-dcp", "apple,panel-j516" };
+	static const char *const t6030_j514[] = { "apple,t6030-dcp", "apple,panel-j514" };
+	static const char *const j613[] = { "apple,t8122-dcp", "apple,panel-j613" };
+	static const char *const j615[] = { "apple,t8122-dcp", "apple,panel-j615" };
+	static const char *const t8122_no_panel[] = { "apple,t8122-dcp", NULL };
+	static const char *const j504[] = { "apple,t8122-dcp", "apple,panel-j504" };
+	static const char *const j516c[] = { "apple,t6031-dcp", "apple,panel-j516" };
+	static const char *const j514c[] = { "apple,t6031-dcp", "apple,panel-j514" };
+	static const char *const t6031_no_panel[] = { "apple,t6031-dcp", NULL };
 	const struct dcp_v14_board *board;
 	bool known;
 
-	board = dcp_v14_board_select(v14_bl_ctx_dcp_is, v14_bl_ctx_machine_is, t6030_j516s, &known);
-	KUNIT_ASSERT_NOT_NULL(test, board);
+	board = v14_bl_board(t6030_j516, &known);
+	KUNIT_ASSERT_PTR_EQ(test, board, &dcp_v14_board_t6030);
 	KUNIT_EXPECT_TRUE(test, board->panel_nits);
-	KUNIT_EXPECT_TRUE(test, dcp_v14_panel_nits_admit(board, v14_bl_ctx_machine_is,
-							 t6030_j516s));
-	board = dcp_v14_board_select(v14_bl_ctx_dcp_is, v14_bl_ctx_machine_is, t6030_j514s, &known);
-	KUNIT_ASSERT_NOT_NULL(test, board);
+	board = v14_bl_board(t6030_j514, &known);
+	KUNIT_ASSERT_PTR_EQ(test, board, &dcp_v14_board_t6030);
+	board = v14_bl_board(j613, &known);
+	KUNIT_ASSERT_PTR_EQ(test, board, &dcp_v14_board_j613);
 	KUNIT_EXPECT_TRUE(test, board->panel_nits);
-	KUNIT_EXPECT_TRUE(test, dcp_v14_panel_nits_admit(board, v14_bl_ctx_machine_is,
-							 t6030_j514s));
-	board = dcp_v14_board_select(v14_bl_ctx_dcp_is, v14_bl_ctx_machine_is, other_t6030, &known);
-	KUNIT_ASSERT_NOT_NULL(test, board);
-	KUNIT_EXPECT_FALSE(test, dcp_v14_panel_nits_admit(board, v14_bl_ctx_machine_is,
-							  other_t6030));
-	board = dcp_v14_board_select(v14_bl_ctx_dcp_is, v14_bl_ctx_machine_is, j613, &known);
-	KUNIT_ASSERT_NOT_NULL(test, board);
+	board = v14_bl_board(j615, &known);
+	KUNIT_ASSERT_PTR_EQ(test, board, &dcp_v14_board_j615);
 	KUNIT_EXPECT_TRUE(test, board->panel_nits);
-	KUNIT_EXPECT_TRUE(test, dcp_v14_panel_nits_admit(board, v14_bl_ctx_machine_is, j613));
-	KUNIT_EXPECT_FALSE(test, dcp_v14_panel_nits_admit(board, v14_bl_ctx_machine_is, j615));
-	board = dcp_v14_board_select(v14_bl_ctx_dcp_is, v14_bl_ctx_machine_is, j615, &known);
-	KUNIT_ASSERT_NOT_NULL(test, board);
+	board = v14_bl_board(j504, &known);
+	KUNIT_ASSERT_PTR_EQ(test, board, &dcp_v14_board_j504);
+	KUNIT_EXPECT_TRUE(test, board->panel_nits);
+	board = v14_bl_board(j516c, &known);
+	KUNIT_ASSERT_PTR_EQ(test, board, &dcp_v14_board_j516c);
+	KUNIT_EXPECT_TRUE(test, board->panel_nits);
+	board = v14_bl_board(j514c, &known);
+	KUNIT_ASSERT_PTR_EQ(test, board, &dcp_v14_board_j514c);
 	KUNIT_EXPECT_FALSE(test, board->panel_nits);
-	board = dcp_v14_board_select(v14_bl_ctx_dcp_is, v14_bl_ctx_machine_is, j516c, &known);
-	KUNIT_ASSERT_NOT_NULL(test, board);
-	KUNIT_EXPECT_TRUE(test, board->panel_nits);
-	KUNIT_EXPECT_TRUE(test, dcp_v14_panel_nits_admit(board, v14_bl_ctx_machine_is, j516c));
+	/* Without a panel node a T8122 or T6031 DCP gets no record. */
+	KUNIT_EXPECT_NULL(test, v14_bl_board(t8122_no_panel, &known));
+	KUNIT_EXPECT_TRUE(test, known);
+	KUNIT_EXPECT_NULL(test, v14_bl_board(t6031_no_panel, &known));
+	KUNIT_EXPECT_TRUE(test, known);
 }
 
 static void v14_bl_gate_transitions(struct kunit *test)
@@ -313,6 +327,8 @@ static struct v14_bl_fixture v14_bl_fixture(struct kunit *test,
 	f.v14->dcp = f.dcp;
 	f.v14->started = true;
 	mutex_init(&f.v14->lock);
+	/* As at bind: the session's link, with no RTKit behind it. */
+	dcp_v14_link_init(&f.v14->link, dev, NULL);
 	INIT_DELAYED_WORK(&f.v14->backlight_work, dcp_v14_backlight_work);
 	spin_lock_init(&f.v14->bl_gate_lock);
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, v14_bl_fixture_stop, f.v14), 0);
@@ -348,13 +364,13 @@ static bool v14_bl_queued(struct apple_dcp_v14 *v14)
 }
 
 /*
- * The production paths on J615 and J514C: no policy is consulted, no
+ * The production paths on J514C: no policy is consulted, no
  * level is encoded, the work does nothing, sleep leaves the gate alone.
  */
 static void v14_bl_other_boards_untouched(struct kunit *test)
 {
 	const struct dcp_v14_board *boards[] = {
-		&dcp_v14_board_j615, &dcp_v14_board_j514c,
+		&dcp_v14_board_j514c,
 	};
 	struct dcp_backlight_present present;
 	unsigned int i;
@@ -472,6 +488,11 @@ static void v14_bl_t6030_swap_levels(struct kunit *test)
 	v14_bl_swap_levels(test, &dcp_v14_board_t6030);
 }
 
+static void v14_bl_j615_swap_levels(struct kunit *test)
+{
+	v14_bl_swap_levels(test, &dcp_v14_board_j615);
+}
+
 static void v14_bl_j613_swap_levels(struct kunit *test)
 {
 	v14_bl_swap_levels(test, &dcp_v14_board_j613);
@@ -554,6 +575,25 @@ static void v14_bl_t6030_work(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, dcp_backlight_pending(f.dcp));
 }
 
+/*
+ * A present without a surface cannot apply a new level: it carries the last
+ * completed one and reserves nothing, so it is still sent, and the request
+ * waits for the next present with a surface.
+ */
+static void v14_bl_surfaceless_present(struct kunit *test)
+{
+	struct v14_bl_fixture f = v14_bl_fixture(test, &dcp_v14_board_t6030, true);
+	struct dcp_backlight_present p = { .nits = U32_MAX };
+
+	v14_bl_request(test, f.dcp, 250);
+	KUNIT_EXPECT_EQ(test, dcp_backlight_prepare(f.dcp, false, &p), -EALREADY);
+	KUNIT_EXPECT_EQ(test, p.nits, DCP_V14_NITS_DEFAULT);
+	KUNIT_EXPECT_TRUE(test, f.dcp->backlight.state.dirty);
+	KUNIT_EXPECT_FALSE(test, f.dcp->backlight.state.in_flight);
+	KUNIT_ASSERT_EQ(test, dcp_backlight_prepare(f.dcp, true, &p), 0);
+	KUNIT_EXPECT_EQ(test, p.nits, 250U);
+}
+
 static struct kunit_case v14_backlight_cases[] = {
 	KUNIT_CASE(v14_bl_binary64),
 	KUNIT_CASE(v14_bl_level_block),
@@ -562,10 +602,12 @@ static struct kunit_case v14_backlight_cases[] = {
 	KUNIT_CASE(v14_bl_gate_transitions),
 	KUNIT_CASE(v14_bl_plan),
 	KUNIT_CASE(v14_bl_policy),
+	KUNIT_CASE(v14_bl_surfaceless_present),
 	KUNIT_CASE(v14_bl_other_boards_untouched),
 	KUNIT_CASE(v14_bl_external_untouched),
 	KUNIT_CASE(v14_bl_t6030_swap_levels),
 	KUNIT_CASE(v14_bl_j613_swap_levels),
+	KUNIT_CASE(v14_bl_j615_swap_levels),
 	KUNIT_CASE(v14_bl_t6030_gate),
 	KUNIT_CASE(v14_bl_t6030_work),
 	{}

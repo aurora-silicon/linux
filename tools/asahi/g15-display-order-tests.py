@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only OR MIT
-"""Run the actual G15 native-display start-order bodies on host models.
+"""Run the actual G15/G16 native-display start-order bodies on host models.
 
-The publication slots, the shared link helper and both SoC wrappers are taken
-from drivers/gpu/drm/apple/apple_drv.c, the T6031 glue from g15/glue.c and
-admit() from g15/boot.rs, unchanged. OF lookups, device references, links and
+The publication slots, the shared link helper and the SoC wrappers are taken
+from drivers/gpu/drm/apple/apple_drv.c, the T6031 glue from g15/glue.c, the
+T8132 glue from g16/glue.c and admit() from g15/boot.rs, unchanged. OF lookups, device references, links and
 the admission steps are host models; no device or firmware is touched. Each
 mutant must build and fail an intended assertion.
 """
@@ -19,6 +19,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 APPLE = "drivers/gpu/drm/apple/apple_drv.c"
 GLUE = "drivers/gpu/drm/asahi/g15/glue.c"
+GLUE16 = "drivers/gpu/drm/asahi/g16/glue.c"
 BOOT = "drivers/gpu/drm/asahi/g15/boot.rs"
 MODULE = "drivers/gpu/drm/asahi/g15/mod.rs"
 
@@ -36,11 +37,15 @@ def item(text, marker):
 def c_source(root):
     apple = (root / APPLE).read_text()
     glue = (root / GLUE).read_text()
+    glue16 = (root / GLUE16).read_text()
     state = [line for line in apple.splitlines()
              if line in ("static DEFINE_MUTEX(apple_g15_display_lock);",
                          "static struct device *apple_t6030_display;",
-                         "static struct device *apple_t6031_display;")]
-    assert len(state) == 3, f"publication state not found: {state}"
+                         "static struct device *apple_t6031_display;",
+                         "static struct device *apple_t8132_display;",
+                         "#define APPLE_DRM_PUBLISHED_MAX 8",
+                         "static struct device *apple_drm_published[APPLE_DRM_PUBLISHED_MAX];")]
+    assert len(state) == 6, f"publication state not found: {state}"
     bodies = [item(apple, marker) for marker in (
         "\nstatic struct device **apple_g15_display_slot(struct device *dev)\n{",
         "\nstatic int apple_g15_display_publish(struct device *dev)\n{",
@@ -48,8 +53,13 @@ def c_source(root):
         "\nstatic int apple_g15_link_device(",
         "\nint apple_drm_t6030_link_device(struct device *consumer)\n{",
         "\nint apple_drm_t6031_link_device(struct device *consumer)\n{",
+        "\nint apple_drm_t8132_link_device(struct device *consumer)\n{",
+        "\nstatic int apple_drm_display_publish(struct device *dev)\n{",
+        "\nstatic void apple_drm_display_withdraw(struct device *dev)\n{",
+        "\nint apple_drm_link_device(",
     )]
     bodies.append(item(glue, "\nint asahi_g15_display_prepare(struct device *dev)\n{"))
+    bodies.append(item(glue16, "\nint asahi_g16_display_prepare(struct device *dev, const char *display_compat)\n{"))
     return "\n".join(state) + "\n\n" + "\n\n".join(bodies) + "\n"
 
 
@@ -63,8 +73,10 @@ C_PREFIX = r'''
 #define ENODEV 19
 #define EBUSY 16
 #define EINVAL 22
+#define ENOSPC 28
 #define EPROBE_DEFER 517
 #define DL_FLAG_AUTOREMOVE_CONSUMER 1u
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define EXPORT_SYMBOL_GPL(sym) extern int sym##_exported
 
 struct device_node { const char *compatible; bool available; int refs; };
@@ -126,11 +138,16 @@ static const char *scenario;
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "%s:%d: %s\n", scenario, __LINE__, #c); exit(1); } } while (0)
 
 static struct device_node gpu31 = { "apple,agx-t6031", true }, gpu30 = { "apple,agx-t6030", true };
+static struct device_node gpu8132 = { "apple,agx-t8132", true }, gpu8122 = { "apple,agx-t8122", true };
+static struct device_node disp8132 = { "apple,t8132-display-subsystem", false };
+static struct device_node disp8122 = { "apple,t8122-display-subsystem", false };
 static struct device_node disp31 = { "apple,t6031-display-subsystem", false };
 static struct device_node disp30 = { "apple,t6030-display-subsystem", true };
 static struct device_node other = { "apple,display-subsystem", true };
 static struct device g31 = { &gpu31 }, g30 = { &gpu30 }, none = { NULL };
 static struct device d31 = { &disp31 }, d31b = { &disp31 }, d30 = { &disp30 }, dother = { &other };
+static struct device g8132 = { &gpu8132 }, d8132 = { &disp8132 };
+static struct device g8122 = { &gpu8122 }, d8122 = { &disp8122 }, d8122b = { &disp8122 };
 
 static void machine(const char *soc, const char *board)
 {
@@ -146,8 +163,12 @@ static void clean(void)
 static int prepare(struct device *dev) { int ret = asahi_g15_display_prepare(dev); clean(); return ret; }
 static int link30(struct device *dev) { int ret = apple_drm_t6030_link_device(dev); clean(); return ret; }
 static int link31(struct device *dev) { int ret = apple_drm_t6031_link_device(dev); clean(); return ret; }
+static int link8132(struct device *dev) { int ret = apple_drm_t8132_link_device(dev); clean(); return ret; }
+static int prepare16(struct device *dev, const char *compat) { int ret = asahi_g16_display_prepare(dev, compat); clean(); return ret; }
 static int publish(struct device *dev) { int ret = apple_g15_display_publish(dev); clean(); return ret; }
 static void withdraw(struct device *dev) { apple_g15_display_withdraw(dev); clean(); }
+static int publish_drm(struct device *dev) { int ret = apple_drm_display_publish(dev); clean(); return ret; }
+static void withdraw_drm(struct device *dev) { apple_drm_display_withdraw(dev); clean(); }
 
 int main(int argc, char **argv)
 {
@@ -206,6 +227,76 @@ int main(int argc, char **argv)
 		withdraw(&d30);
 		CHECK(d30.refs == 0 && link30(&g30) == -EPROBE_DEFER);
 		CHECK(link30(&g31) == -ENODEV);
+	} else if (!strcmp(scenario, "g16-t6030")) {
+		machine("apple,t6030", "apple,j516s");
+		disp30.available = false;
+		CHECK(prepare16(&g30, "apple,t6030-display-subsystem") == 0 && links_made == 0);
+		nodes[2] = NULL;
+		CHECK(prepare16(&g30, "apple,t6030-display-subsystem") == 0 && links_made == 0);
+		nodes[2] = &disp30;
+		disp30.available = true;
+		CHECK(prepare16(&g30, "apple,t6030-display-subsystem") == -EPROBE_DEFER && links_made == 0);
+		CHECK(publish_drm(&d30) == 0 && d30.refs == 1);
+		CHECK(prepare16(&g30, "apple,t6030-display-subsystem") == 0 && links_made == 1 && last_link.supplier == &d30);
+		withdraw_drm(&d30);
+		CHECK(d30.refs == 0 && prepare16(&g30, "apple,t6030-display-subsystem") == -EPROBE_DEFER);
+	} else if (!strcmp(scenario, "t8132")) {
+		/* No handed-over display: G16 starts on the boot framebuffer, said once. */
+		machine("apple,t8132", "apple,j713");
+		nodes[0] = &gpu8132;
+		nodes[1] = &disp8132;
+		CHECK(prepare16(&g8132, "apple,t8132-display-subsystem") == 0 && infos == 1 && links_made == 0);
+		nodes[1] = NULL;
+		CHECK(prepare16(&g8132, "apple,t8132-display-subsystem") == 0 && infos == 1 && links_made == 0);
+		nodes[1] = &disp8132;
+		/* A handed-over display: wait for its own publication, said once, then link. */
+		disp8132.available = true;
+		CHECK(prepare16(&g8132, "apple,t8132-display-subsystem") == -EPROBE_DEFER && infos == 2 && links_made == 0);
+		CHECK(publish_drm(&d31) == 0 && prepare16(&g8132, "apple,t8132-display-subsystem") == -EPROBE_DEFER && links_made == 0);
+		withdraw_drm(&d31);
+		CHECK(publish_drm(&d8132) == 0 && d8132.refs == 1);
+		CHECK(prepare16(&g8132, "apple,t8132-display-subsystem") == 0 && links_made == 1);
+		CHECK(last_link.consumer == &g8132 && last_link.supplier == &d8132 &&
+		      last_link.flags == DL_FLAG_AUTOREMOVE_CONSUMER);
+		CHECK(publish(&d31) == 0 && link8132(&g8132) == -EPROBE_DEFER && links_made == 1);
+		withdraw(&d31);
+		CHECK(publish(&d8132) == 0 && d8132.refs == 2);
+		CHECK(link8132(&g8132) == 0 && links_made == 2 && last_link.supplier == &d8132);
+		CHECK(link8132(&g31) == -ENODEV && link8132(&none) == -ENODEV);
+		withdraw_drm(&d8132);
+		CHECK(d8132.refs == 1 && prepare16(&g8132, "apple,t8132-display-subsystem") == -EPROBE_DEFER);
+		withdraw(&d8132);
+		CHECK(d8132.refs == 0 && link8132(&g8132) == -EPROBE_DEFER);
+		CHECK(publish(&d8132) == 0);
+		machine("apple,t6031", "apple,j516c");
+		CHECK(link8132(&g8132) == -ENODEV && links_made == 2);
+	} else if (!strcmp(scenario, "g16-other-row")) {
+		/* Another hardware row selects its display supplier from match data without probing branches. */
+		machine("apple,t8122", "apple,j615");
+		nodes[0] = &gpu8122;
+		nodes[1] = &disp8122;
+		CHECK(prepare16(&g8122, NULL) == -EINVAL && prepare16(&g8122, "") == -EINVAL);
+		CHECK(prepare16(&g8122, "apple,t8122-display-subsystem") == 0 && infos == 1 && links_made == 0);
+		nodes[1] = NULL;
+		CHECK(prepare16(&g8122, "apple,t8122-display-subsystem") == 0 && infos == 1 && links_made == 0);
+		nodes[1] = &disp8122;
+		disp8122.available = true;
+		CHECK(prepare16(&g8122, "apple,t8122-display-subsystem") == -EPROBE_DEFER && infos == 2 && links_made == 0);
+		CHECK(publish_drm(&d8132) == 0 && prepare16(&g8122, "apple,t8122-display-subsystem") == -EPROBE_DEFER && links_made == 0);
+		CHECK(publish_drm(&d8122) == 0 && d8122.refs == 1);
+		CHECK(publish_drm(&d8122) == 0 && d8122.refs == 1);
+		CHECK(publish_drm(&d8122b) == -EBUSY && d8122b.refs == 0);
+		withdraw_drm(&d8122b);
+		CHECK(prepare16(&none, "apple,t8122-display-subsystem") == -EINVAL && links_made == 0);
+		CHECK(prepare16(&g8122, "apple,t8122-display-subsystem") == 0 && links_made == 1);
+		CHECK(last_link.consumer == &g8122 && last_link.supplier == &d8122 &&
+		      last_link.flags == DL_FLAG_AUTOREMOVE_CONSUMER);
+		link_fail = 1;
+		CHECK(prepare16(&g8122, "apple,t8122-display-subsystem") == -EINVAL);
+		link_fail = 0;
+		withdraw_drm(&d8122);
+		CHECK(d8122.refs == 0 && prepare16(&g8122, "apple,t8122-display-subsystem") == -EPROBE_DEFER);
+		withdraw_drm(&d8132);
 	} else {
 		CHECK(!"unknown scenario");
 	}
@@ -213,7 +304,7 @@ int main(int argc, char **argv)
 }
 '''
 
-C_SCENARIOS = ["disabled", "absent", "pending", "ready", "isolation", "foreign", "t6030"]
+C_SCENARIOS = ["disabled", "absent", "pending", "ready", "isolation", "foreign", "t6030", "g16-t6030", "t8132", "g16-other-row"]
 
 C_MUTANTS = {
     "unpublished-succeeds": ("if (!*display)\n\t\treturn -EPROBE_DEFER;", "if (!*display)\n\t\treturn 0;"),
@@ -221,6 +312,13 @@ C_MUTANTS = {
     "pending-display-silent": (re.compile(r"\telse\n\t\tdev_info_once\(dev,[^;]*;\n"), ""),
     "t6031-reads-t6030-slot": ("&apple_t6031_display);", "&apple_t6030_display);"),
     "t6031-published-as-t6030": ("return &apple_t6031_display;", "return &apple_t6030_display;"),
+    "t8132-reads-t6031-slot": ("&apple_t8132_display);", "&apple_t6031_display);"),
+    "t8132-published-as-t6031": ("return &apple_t8132_display;", "return &apple_t6031_display;"),
+    "g16-ignores-handed-over-display": ("handed_over = np && of_device_is_available(np);", "handed_over = false;"),
+    "g16-waits-without-display": ("\t\treturn 0;\n\t}\n\tret = apple_drm_link_device(dev, np);",
+                                  "\t\treturn -EPROBE_DEFER;\n\t}\n\tret = apple_drm_link_device(dev, np);"),
+    "drm-link-unpublished-succeeds": ("\t\t}\n\t}\n\treturn -EPROBE_DEFER;", "\t\t}\n\t}\n\treturn 0;"),
+    "drm-link-wrong-node": ("apple_drm_published[i]->of_node == display_node", "apple_drm_published[i]->of_node != NULL"),
     "no-machine-check": ("!of_machine_is_compatible(machine) ||", ""),
     "withdraw-keeps-display": ("*slot = NULL;", ";"),
     "publish-without-reference": ("*slot = get_device(dev);", "*slot = dev;"),
@@ -241,10 +339,10 @@ const EPROBE_DEFER: Error = Error(-517);
 macro_rules! dev_err { ($($args:tt)*) => {{}}; }
 macro_rules! dev_info { ($($args:tt)*) => {{}}; }
 macro_rules! dev_warn { ($($args:tt)*) => {{ warned(); }}; }
-struct State { board: bool, machine: bool, pmp: i32, display: i32, sleep_hold: bool, asc_fail: bool }
+struct State { machine: bool, pmp: i32, display: i32, sleep_hold: bool, asc_fail: bool }
 thread_local! {
     static CALLS: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
-    static STATE: RefCell<State> = const { RefCell::new(State { board: true, machine: true, pmp: 0, display: 0, sleep_hold: true, asc_fail: false }) };
+    static STATE: RefCell<State> = const { RefCell::new(State { machine: true, pmp: 0, display: 0, sleep_hold: true, asc_fail: false }) };
     static HOLD: RefCell<Option<bool>> = const { RefCell::new(None) };
     static WARNINGS: RefCell<u32> = const { RefCell::new(0) };
 }
@@ -291,7 +389,6 @@ mod regs {
 }
 mod glue {
     use super::{call, STATE};
-    pub fn board() -> bool { call("board"); STATE.with(|s| s.borrow().board) }
     pub fn machine(_: &str) -> bool { call("machine"); STATE.with(|s| s.borrow().machine) }
     pub unsafe fn asahi_g15_pmp_prepare(_: *mut core::ffi::c_void) -> core::ffi::c_int { call("pmp"); STATE.with(|s| s.borrow().pmp) }
     pub unsafe fn asahi_g15_display_prepare(_: *mut core::ffi::c_void) -> core::ffi::c_int { call("display"); STATE.with(|s| s.borrow().display) }
@@ -302,12 +399,12 @@ struct Admitted { regs: regs::Regs, adt: adt::GpuAdt, board_images: u32 }
 '''
 
 RS_MAIN = r'''
-static T6031: Config = Config { platform: hw::Platform::DeviceTree, machine: "apple,j516c", name: "T6031 G15C", firmware: (), board: hw::Board::Blob };
+static T6031: Config = Config { platform: hw::Platform::DeviceTree, machine: "apple,t6031", name: "T6031 G15C", firmware: (), board: hw::Board::Blob };
 static T6030: Config = Config { platform: hw::Platform::AdtWithPmp, machine: "apple,t6030", name: "T6030 G15S", firmware: (), board: hw::Board::Templates };
 const TAIL: [&str; 6] = ["adt", "identity", "coherent", "board_images", "regs", "hold"];
 fn run(cfg: &'static Config, machine: bool, pmp: i32, display: i32) -> (Result<()>, Vec<&'static str>) {
     CALLS.with(|c| c.borrow_mut().clear());
-    STATE.with(|s| *s.borrow_mut() = State { board: true, machine, pmp, display, sleep_hold: true, asc_fail: false });
+    STATE.with(|s| *s.borrow_mut() = State { machine, pmp, display, sleep_hold: true, asc_fail: false });
     HOLD.with(|h| *h.borrow_mut() = None);
     WARNINGS.with(|w| *w.borrow_mut() = 0);
     let pdev = platform::Device(device::Device, Core(PhantomData));
@@ -321,8 +418,9 @@ fn main() {
     assert_eq!(run(&T6031, true, 0, -19), (Err(ENODEV), vec!["machine", "display"]), "T6031 refusal stops admission");
     assert_eq!(run(&T6031, true, 0, 0), (Ok(()), with_tail(&["machine", "display"])), "T6031 admitted after its display");
     assert_eq!(run(&T6031, false, 0, 0), (Err(ENODEV), vec!["machine"]), "the machine check comes first");
-    assert_eq!(run(&T6030, true, 0, -517), (Ok(()), with_tail(&["board", "pmp"])), "T6030 path unchanged");
-    assert_eq!(run(&T6030, true, -517, 0), (Err(EPROBE_DEFER), vec!["board", "pmp"]), "T6030 still defers on its PMP link");
+    assert_eq!(run(&T6030, true, 0, -517), (Ok(()), with_tail(&["machine", "pmp"])), "T6030 is admitted by its SoC and PMP link, not its display");
+    assert_eq!(run(&T6030, true, -517, 0), (Err(EPROBE_DEFER), vec!["machine", "pmp"]), "T6030 still defers on its PMP link");
+    assert_eq!(run(&T6030, false, 0, 0), (Err(ENODEV), vec!["machine"]), "T6030: another SoC is refused before any PMP vote");
 @SLEEP_HOLD_CHECKS@
 }
 '''
@@ -333,7 +431,7 @@ HOLD_SLEEP = ('    pub fn hold_power(_: &super::device::Device, sleep_hold: bool
 SLEEP_HOLD_RUN = r'''
 fn run_hold(cfg: &'static Config, sleep_hold: bool, asc_fail: bool) -> (Result<()>, Vec<&'static str>, Option<bool>, u32) {
     CALLS.with(|c| c.borrow_mut().clear());
-    STATE.with(|s| *s.borrow_mut() = State { board: true, machine: true, pmp: 0, display: 0, sleep_hold, asc_fail });
+    STATE.with(|s| *s.borrow_mut() = State { machine: true, pmp: 0, display: 0, sleep_hold, asc_fail });
     HOLD.with(|h| *h.borrow_mut() = None);
     WARNINGS.with(|w| *w.borrow_mut() = 0);
     let pdev = platform::Device(device::Device, Core(PhantomData));
@@ -346,10 +444,10 @@ SLEEP_HOLD_CHECKS = r'''
     // The system-sleep hold: T6031 only, and only while g15_sleep_hold is on; off is warned about.
     assert_eq!(run_hold(&T6031, true, false), (Ok(()), with_tail(&["machine", "display"]), Some(true), 0), "T6031 holds gfx through sleep");
     assert_eq!(run_hold(&T6031, false, false), (Ok(()), with_tail(&["machine", "display"]), Some(false), 1), "g15_sleep_hold=0: no sleep hold, one warning");
-    assert_eq!(run_hold(&T6030, true, false), (Ok(()), with_tail(&["board", "pmp"]), Some(false), 0), "T6030 never holds through sleep");
+    assert_eq!(run_hold(&T6030, true, false), (Ok(()), with_tail(&["machine", "pmp"]), Some(false), 0), "T6030 never holds through sleep");
     // The ASC read comes before the hold: a failure there leaves no hold behind.
     assert_eq!(run_hold(&T6031, true, true), (Err(EIO), before_hold(&["machine", "display"]), None, 0), "T6031: ASC failure takes no hold");
-    assert_eq!(run_hold(&T6030, true, true), (Err(EIO), before_hold(&["board", "pmp"]), None, 0), "T6030: ASC failure takes no hold");
+    assert_eq!(run_hold(&T6030, true, true), (Err(EIO), before_hold(&["machine", "pmp"]), None, 0), "T6030: ASC failure takes no hold");
 '''
 SLEEP_HOLD_MUTANTS = {
     "sleep-hold-any-platform": ("let sleep_hold = t6031 && params::sleep_hold();", "let sleep_hold = params::sleep_hold();"),
@@ -363,6 +461,11 @@ RS_MUTANTS = {
     "display-refusal-ignored": ("dev_err!(dev, \"native display not admitted: {:?}\\n\", err);\n            }\n            return Err(err);",
                                 "dev_err!(dev, \"native display not admitted: {:?}\\n\", err);\n            }"),
     "display-order-skipped": ("let ret = unsafe { glue::asahi_g15_display_prepare(dev.as_raw().cast()) };", "let ret = 0;"),
+    # The machine check moved behind the PMP vote (or the display wait).
+    "machine-check-after-vote": (re.compile(r"(    if !glue::machine\(cfg\.machine\) \{.*?\n    \}\n)(    if pmp \{.*?\n    \}\n)", re.S),
+                                 r"\2\1"),
+    # Only the board-pinned T6031 checks its machine, as before the T6030 board list went.
+    "t6030-machine-unchecked": ("if !glue::machine(cfg.machine) {", "if !pmp && !glue::machine(cfg.machine) {"),
 }
 
 
@@ -422,9 +525,10 @@ def static_checks(root):
     assert compat.findall(autoload) == ["apple,agx-t6030", "apple,agx-t6031"], "autoload table"
     assert compat.findall(matched) == ["apple,agx-t6030", "apple,agx-t6031"], "match table"
     init = item(apple, "\nstatic int apple_drm_init(struct device *dev)\n{")
-    order = [init.index(s) for s in ("drm_dev_register(", "drm_client_setup_with_fourcc(", "apple_g15_display_publish(dev)")]
+    order = [init.index(s) for s in ("drm_dev_register(", "drm_client_setup_with_fourcc(", "apple_g15_display_publish(dev)", "apple_drm_display_publish(dev)")]
     assert order == sorted(order), "publication must follow DRM registration and client setup"
     uninit = item(apple, "\nstatic void apple_drm_uninit(struct device *dev)\n{")
+    assert uninit.index("apple_drm_display_withdraw(dev)") < uninit.index("component_unbind_all("), "withdraw before unbind"
     assert uninit.index("apple_g15_display_withdraw(dev)") < uninit.index("component_unbind_all("), "withdraw before unbind"
     assert "apple_t6030_display_publish" not in apple and "apple_t6030_display_withdraw" not in apple
     pmp = item(glue, "\nint asahi_g15_pmp_prepare(struct device *dev)\n{")

@@ -25,6 +25,7 @@
 		atcphy1 = &atcphy1;
 		atcphy2 = &atcphy2;
 		bluetooth0 = &bluetooth0;
+		keyboard = &keyboard;
 		serial0 = &serial0;
 		wifi0 = &wifi0;
 
@@ -86,6 +87,7 @@
 
 &mtp {
 	status = "okay";
+	apple,rtkit-keep-running;
 };
 
 &mtp_mbox {
@@ -232,6 +234,7 @@
 		local-mac-address = [00 10 18 00 00 10];
 		apple,antenna-sku = "XX";
 		brcm,ccode-map-trivial;
+		wakeup-source;
 	};
 
 	bluetooth0: bluetooth@0,1 {
@@ -275,11 +278,19 @@
 	status = "okay";
 };
 
+/* The sensor is on the logic board, in the base. */
+&aop_accel {
+	label = "accel-base";
+};
+
 / {
 	sound: sound {
 		/* compatible is set per machine */
+		#address-cells = <1>;
+		#size-cells = <0>;
 
 		dai-link@0 {
+			reg = <0>;
 			link-name = "Speakers";
 			dai-tdm-idle-mode-0 = "zero";
 			dai-tdm-idle-mode-3 = "zero";
@@ -300,6 +311,7 @@
 		};
 
 		dai-link@1 {
+			reg = <1>;
 			link-name = "Headphone Jack";
 
 			cpu {
@@ -632,13 +644,31 @@
 	};
 };
 
+/*
+ * DRM owns swap slots 0 and 1 on the internal DCP (no apple,iomfb-surfaces),
+ * so the software camera indicator takes slot 3, as verified on J516s.
+ */
+&dcp {
+	apple,camera-indicator-surface = <3>;
+};
+
 &isp {
 	apple,platform-id = <9>;
 };
 
 #include "isp-imx558-cfg0.dtsi"
 
-#include "spi1-nvram.dtsi"
 #include "hwmon-common.dtsi"
 #include "hwmon-fan-dual.dtsi"
 #include "hwmon-laptop.dtsi"
+
+/* Panel control remains firmware-owned until the host transport is supported. */
+&spi4 {
+	tcon: panel-controller@0 {
+		compatible = "parade,dp855";
+		reg = <0>;
+		status = "disabled";
+	};
+};
+
+/* Both microphones wait for the display's indicator. */

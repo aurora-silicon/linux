@@ -18,6 +18,7 @@
 #include <media/v4l2-mem2mem.h>
 #include <media/videobuf2-dma-contig.h>
 
+#include "../apple-video-nr.h"
 #include "ave.h"
 #include "ave-regs.h"
 
@@ -76,6 +77,29 @@ static bool ave_fmt_listed(const u32 *list, unsigned int n, u32 fourcc)
 	return false;
 }
 
+/*
+ * HEVC Main 10 (P010 input): supported on 9003, counted (26A428/26B123),
+ * and 6070 layouts, whose Starts map every field that changes with bit depth.
+ */
+static bool ave_main10_supported(const struct ave_dev *ave)
+{
+	return ave->layout && (ave->layout->counted ||
+			       ave->layout->kind == AVE_LAYOUT_9003 ||
+			       ave->layout->kind == AVE_LAYOUT_6070);
+}
+
+/*
+ * Whether raw @fourcc can be encoded to @coded on @ave. P010 is only the
+ * input of HEVC Main 10: H.264 has no 10-bit profile here.
+ */
+static bool ave_raw_fmt_ok(const struct ave_dev *ave, u32 coded, u32 fourcc)
+{
+	if (fourcc == V4L2_PIX_FMT_NV12)
+		return true;
+	return fourcc == V4L2_PIX_FMT_P010 && coded == V4L2_PIX_FMT_HEVC &&
+	       ave_main10_supported(ave);
+}
+
 /* HEVC Main tier levels 5 to 5.2 allow at most this many luma samples. */
 #define AVE_HEVC_MAX_SAMPLES	8912896
 
@@ -92,13 +116,15 @@ static void ave_clamp_size(u32 coded, u32 *w, u32 *h)
  * Raw NV12 or P010, one buffer: Y plane, then interleaved CbCr at half
  * height. P010 holds 10-bit samples in the high bits of 16-bit words; it
  * is the input for HEVC Main 10. @coded is the context's coded format,
- * which limits the size.
+ * which limits the size and the formats: a raw format @coded cannot take
+ * becomes NV12, and ENUM_FMT does not list it for @coded.
  */
-static void ave_fill_raw(struct v4l2_pix_format_mplane *f, u32 coded)
+static void ave_fill_raw(const struct ave_dev *ave,
+			 struct v4l2_pix_format_mplane *f, u32 coded)
 {
 	u32 stride, height, bytes;
 
-	if (f->pixelformat != V4L2_PIX_FMT_P010 || coded != V4L2_PIX_FMT_HEVC)
+	if (!ave_raw_fmt_ok(ave, coded, f->pixelformat))
 		f->pixelformat = V4L2_PIX_FMT_NV12;
 	bytes = f->pixelformat == V4L2_PIX_FMT_P010 ? 2 : 1;
 	ave_clamp_size(coded, &f->width, &f->height);
@@ -137,7 +163,13 @@ static void ave_reset_fmts(struct ave_ctx *ctx)
 	struct v4l2_pix_format_mplane *src = &ctx->src_fmt, *dst = &ctx->dst_fmt;
 
 	memset(dst, 0, sizeof(*dst));
-	dst->pixelformat = V4L2_PIX_FMT_H264;
+	/*
+	 * OUTPUT formats follow the CAPTURE format, and clients such as
+	 * GStreamer list them before choosing a codec. Start on HEVC where it
+	 * takes P010 so that list has every raw format the device takes.
+	 */
+	dst->pixelformat = ave_main10_supported(ctx->ave) ? V4L2_PIX_FMT_HEVC :
+							     V4L2_PIX_FMT_H264;
 	dst->width = AVE_DEFAULT_W;
 	dst->height = AVE_DEFAULT_H;
 	ave_fill_coded(dst);
@@ -145,7 +177,7 @@ static void ave_reset_fmts(struct ave_ctx *ctx)
 	memset(src, 0, sizeof(*src));
 	src->width = dst->width;
 	src->height = dst->height;
-	ave_fill_raw(src, dst->pixelformat);
+	ave_fill_raw(ctx->ave, src, dst->pixelformat);
 	src->colorspace = V4L2_COLORSPACE_REC709;
 	src->xfer_func = V4L2_XFER_FUNC_DEFAULT;
 	src->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
@@ -154,6 +186,7 @@ static void ave_reset_fmts(struct ave_ctx *ctx)
 	dst->xfer_func = src->xfer_func;
 	dst->ycbcr_enc = src->ycbcr_enc;
 	dst->quantization = src->quantization;
+	ctx->colorimetry_set = false;
 
 	ctx->timeperframe = (struct v4l2_fract){ 1, 30 };
 }
@@ -176,19 +209,30 @@ static int ave_enum_fmt_cap(struct file *file, void *priv, struct v4l2_fmtdesc *
 	return 0;
 }
 
+/* The raw formats the current coded format can take, as the encoder spec asks. */
 static int ave_enum_fmt_out(struct file *file, void *priv, struct v4l2_fmtdesc *f)
 {
-	if (f->index >= ARRAY_SIZE(ave_raw_fmts))
-		return -EINVAL;
-	f->pixelformat = ave_raw_fmts[f->index];
-	return 0;
+	struct ave_ctx *ctx = ave_file_to_ctx(file);
+	unsigned int n = 0;
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(ave_raw_fmts); i++) {
+		if (!ave_raw_fmt_ok(ctx->ave, ctx->dst_fmt.pixelformat, ave_raw_fmts[i]))
+			continue;
+		if (n++ == f->index) {
+			f->pixelformat = ave_raw_fmts[i];
+			return 0;
+		}
+	}
+	return -EINVAL;
 }
 
 static int ave_enum_framesizes(struct file *file, void *priv, struct v4l2_frmsizeenum *fs)
 {
+	struct ave_ctx *ctx = ave_file_to_ctx(file);
+
 	if (fs->index ||
 	    (!ave_fmt_listed(ave_coded_fmts, ARRAY_SIZE(ave_coded_fmts), fs->pixel_format) &&
-	     !ave_fmt_listed(ave_raw_fmts, ARRAY_SIZE(ave_raw_fmts), fs->pixel_format)))
+	     !ave_raw_fmt_ok(ctx->ave, ctx->dst_fmt.pixelformat, fs->pixel_format)))
 		return -EINVAL;
 	fs->type = V4L2_FRMSIZE_TYPE_STEPWISE;
 	fs->stepwise = (struct v4l2_frmsize_stepwise){
@@ -220,7 +264,7 @@ static int ave_try_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 	struct ave_ctx *ctx = ave_file_to_ctx(file);
 	struct v4l2_pix_format_mplane *pix = &f->fmt.pix_mp;
 
-	ave_fill_raw(pix, ctx->dst_fmt.pixelformat);
+	ave_fill_raw(ctx->ave, pix, ctx->dst_fmt.pixelformat);
 	if (pix->colorspace == V4L2_COLORSPACE_DEFAULT) {
 		pix->colorspace = ctx->src_fmt.colorspace;
 		pix->xfer_func = ctx->src_fmt.xfer_func;
@@ -230,21 +274,58 @@ static int ave_try_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 	return 0;
 }
 
+/*
+ * P010 can only be encoded as HEVC Main 10, so S_FMT selects it: a client
+ * that keeps the default profile (GStreamer's v4l2h265enc, FFmpeg) gets a
+ * session for 10-bit input too, and reading the control afterwards gives
+ * the profile the stream has. Going back to NV12 undoes only a Main 10
+ * that S_FMT chose; one the client set stays and is refused at STREAMON,
+ * as is Main set after S_FMT on P010.
+ */
+static void ave_sync_hevc_profile(struct ave_ctx *ctx)
+{
+	/* Only HEVC takes P010, so with H.264 this only undoes an automatic Main 10. */
+	bool ten = ctx->src_fmt.pixelformat == V4L2_PIX_FMT_P010;
+	s32 cur;
+
+	if (!ctx->hevc_profile_ctrl)
+		return;
+	cur = v4l2_ctrl_g_ctrl(ctx->hevc_profile_ctrl);
+	if (ten && cur != V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10) {
+		v4l2_ctrl_s_ctrl(ctx->hevc_profile_ctrl, V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10);
+		ctx->hevc_profile_auto = true;
+	} else if (!ten && cur == V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10 &&
+		   ctx->hevc_profile_auto) {
+		v4l2_ctrl_s_ctrl(ctx->hevc_profile_ctrl, V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN);
+		ctx->hevc_profile_auto = false;
+	}
+}
+
 static int ave_s_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 {
 	struct ave_ctx *ctx = ave_file_to_ctx(file);
 	struct vb2_queue *vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, f->type);
+	struct vb2_queue *out_vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx,
+						   V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
 	struct v4l2_pix_format_mplane *pix = &f->fmt.pix_mp;
+	bool raw_ok;
 
 	if (vb2_is_busy(vq))
 		return -EBUSY;
 	/* The coded format comes first; the raw side follows its size. */
 	ave_fill_coded(pix);
+	/* A raw format the new codec cannot take (P010 for H.264) becomes NV12. */
+	raw_ok = ave_raw_fmt_ok(ctx->ave, pix->pixelformat, ctx->src_fmt.pixelformat);
+	if (!raw_ok && vb2_is_busy(out_vq))
+		return -EBUSY;
 	pix->colorspace = ctx->src_fmt.colorspace;
 	pix->xfer_func = ctx->src_fmt.xfer_func;
 	pix->ycbcr_enc = ctx->src_fmt.ycbcr_enc;
 	pix->quantization = ctx->src_fmt.quantization;
 	ctx->dst_fmt = *pix;
+	if (!raw_ok)
+		ave_fill_raw(ctx->ave, &ctx->src_fmt, pix->pixelformat);
+	ave_sync_hevc_profile(ctx);
 	return 0;
 }
 
@@ -253,6 +334,7 @@ static int ave_s_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 	struct ave_ctx *ctx = ave_file_to_ctx(file);
 	struct vb2_queue *vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, f->type);
 	struct v4l2_pix_format_mplane *pix = &f->fmt.pix_mp;
+	bool explicit_color = pix->colorspace != V4L2_COLORSPACE_DEFAULT;
 	int ret;
 
 	if (vb2_is_busy(vq))
@@ -261,6 +343,9 @@ static int ave_s_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 	if (ret)
 		return ret;
 	ctx->src_fmt = *pix;
+	if (explicit_color)
+		ctx->colorimetry_set = true;
+	ave_sync_hevc_profile(ctx);
 
 	/* The coded size follows the raw size (crop is the whole frame). */
 	ctx->dst_fmt.width = pix->width;
@@ -328,6 +413,9 @@ static int ave_s_parm(struct file *file, void *priv, struct v4l2_streamparm *a)
 		*t = (struct v4l2_fract){ 1, 1 };
 	ctx->timeperframe = *t;
 	a->parm.output.capability = V4L2_CAP_TIMEPERFRAME;
+	if (ctx->ave->layout && ctx->ave->layout->rate_control)
+		WRITE_ONCE(ctx->fps_now,
+			   ave_fps_pack(t->denominator, t->numerator));
 	return 0;
 }
 
@@ -420,6 +508,9 @@ static int ave_s_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_MPEG_VIDEO_BITRATE_MODE:
 		ctx->bitrate_mode = ctrl->val;
 		break;
+	case V4L2_CID_MPEG_VIDEO_CONSTANT_QUALITY:
+		ctx->quality = ctrl->val;
+		break;
 	case V4L2_CID_MPEG_VIDEO_BITRATE:
 		WRITE_ONCE(ctx->bitrate, ctrl->val);
 		break;
@@ -457,7 +548,12 @@ static int ave_s_ctrl(struct v4l2_ctrl *ctrl)
 		ctx->hevc_max_qp = ctrl->val;
 		break;
 	case V4L2_CID_MPEG_VIDEO_HEVC_PROFILE:
+		/* ave_sync_hevc_profile() sets the flag again after its own change. */
 		ctx->hevc_profile = ctrl->val;
+		ctx->hevc_profile_auto = false;
+		break;
+	case V4L2_CID_APPLE_AVE_PRIORITIZE_SPEED:
+		ctx->prioritize_speed = ctrl->val;
 		break;
 	case V4L2_CID_MPEG_VIDEO_HEADER_MODE:
 	case V4L2_CID_MIN_BUFFERS_FOR_OUTPUT:
@@ -472,19 +568,45 @@ static const struct v4l2_ctrl_ops ave_ctrl_ops = {
 	.s_ctrl = ave_s_ctrl,
 };
 
+static const struct v4l2_ctrl_config ave_ctrl_prioritize_speed = {
+	.ops = &ave_ctrl_ops,
+	.id = V4L2_CID_APPLE_AVE_PRIORITIZE_SPEED,
+	.name = "Prioritize Speed Over Quality",
+	.type = V4L2_CTRL_TYPE_BOOLEAN,
+	.max = 1,
+	.step = 1,
+};
+
 static int ave_init_ctrls(struct ave_ctx *ctx)
 {
 	struct v4l2_ctrl_handler *hdl = &ctx->hdl;
 	const struct v4l2_ctrl_ops *ops = &ave_ctrl_ops;
 	struct v4l2_ctrl *c;
 
-	v4l2_ctrl_handler_init(hdl, 17);
+	v4l2_ctrl_handler_init(hdl, 19);
 
-	/* Constant quality needs a quality-to-QP mapping that is not known yet. */
-	v4l2_ctrl_new_std_menu(hdl, ops, V4L2_CID_MPEG_VIDEO_BITRATE_MODE,
-			       V4L2_MPEG_VIDEO_BITRATE_MODE_CBR,
-			       BIT(V4L2_MPEG_VIDEO_BITRATE_MODE_CQ),
-			       V4L2_MPEG_VIDEO_BITRATE_MODE_VBR);
+	/*
+	 * A 6070 layout without rate_control runs constant quality only;
+	 * with rate_control it also offers CBR and VBR (default stays CQ).
+	 */
+	if (ctx->ave->layout && ctx->ave->layout->rate_control)
+		v4l2_ctrl_new_std_menu(hdl, ops, V4L2_CID_MPEG_VIDEO_BITRATE_MODE,
+				       V4L2_MPEG_VIDEO_BITRATE_MODE_CQ,
+				       ~(BIT(V4L2_MPEG_VIDEO_BITRATE_MODE_VBR) |
+					 BIT(V4L2_MPEG_VIDEO_BITRATE_MODE_CBR) |
+					 BIT(V4L2_MPEG_VIDEO_BITRATE_MODE_CQ)),
+				       V4L2_MPEG_VIDEO_BITRATE_MODE_CQ);
+	else if (ctx->ave->layout && ctx->ave->layout->kind == AVE_LAYOUT_6070)
+		v4l2_ctrl_new_std_menu(hdl, ops, V4L2_CID_MPEG_VIDEO_BITRATE_MODE,
+				       V4L2_MPEG_VIDEO_BITRATE_MODE_CQ,
+				       ~BIT(V4L2_MPEG_VIDEO_BITRATE_MODE_CQ),
+				       V4L2_MPEG_VIDEO_BITRATE_MODE_CQ);
+	else
+		v4l2_ctrl_new_std_menu(hdl, ops, V4L2_CID_MPEG_VIDEO_BITRATE_MODE,
+				       V4L2_MPEG_VIDEO_BITRATE_MODE_CQ, 0,
+				       V4L2_MPEG_VIDEO_BITRATE_MODE_VBR);
+	/* Constant quality: 100 is the best; same scale as VideoToolbox's 0.0-1.0. */
+	v4l2_ctrl_new_std(hdl, ops, V4L2_CID_MPEG_VIDEO_CONSTANT_QUALITY, 0, 100, 1, 50);
 	v4l2_ctrl_new_std(hdl, ops, V4L2_CID_MPEG_VIDEO_BITRATE, 100000, 100000000, 1,
 			  4000000);
 	/*
@@ -519,17 +641,31 @@ static int ave_init_ctrls(struct ave_ctx *ctx)
 	v4l2_ctrl_new_std(hdl, ops, V4L2_CID_MPEG_VIDEO_H264_MIN_QP, 0, 51, 1, 0);
 	v4l2_ctrl_new_std(hdl, ops, V4L2_CID_MPEG_VIDEO_H264_MAX_QP, 0, 51, 1, 51);
 
-	/* Main 10 takes P010 input; the profile is checked against it at STREAMON. */
-	v4l2_ctrl_new_std_menu(hdl, ops, V4L2_CID_MPEG_VIDEO_HEVC_PROFILE,
-			       V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10,
-			       ~(BIT(V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN) |
-				 BIT(V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10)),
-			       V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN);
+	/*
+	 * Main 10 takes P010 input: S_FMT sets the profile from the raw format
+	 * and STREAMON checks it. It is offered only where it is mapped.
+	 */
+	if (ave_main10_supported(ctx->ave))
+		ctx->hevc_profile_ctrl =
+			v4l2_ctrl_new_std_menu(hdl, ops, V4L2_CID_MPEG_VIDEO_HEVC_PROFILE,
+					       V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10,
+					       ~(BIT(V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN) |
+						 BIT(V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10)),
+					       V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN);
+	else
+		ctx->hevc_profile_ctrl =
+			v4l2_ctrl_new_std_menu(hdl, ops, V4L2_CID_MPEG_VIDEO_HEVC_PROFILE,
+					       V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN,
+					       ~BIT(V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN),
+					       V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN);
 	v4l2_ctrl_new_std_menu(hdl, ops, V4L2_CID_MPEG_VIDEO_HEVC_LEVEL,
 			       V4L2_MPEG_VIDEO_HEVC_LEVEL_5_1, 0,
 			       V4L2_MPEG_VIDEO_HEVC_LEVEL_1);
 	v4l2_ctrl_new_std(hdl, ops, V4L2_CID_MPEG_VIDEO_HEVC_MIN_QP, 0, 51, 1, 0);
 	v4l2_ctrl_new_std(hdl, ops, V4L2_CID_MPEG_VIDEO_HEVC_MAX_QP, 0, 51, 1, 51);
+
+	/* Off by default: macOS also codes for quality unless asked. */
+	v4l2_ctrl_new_custom(hdl, &ave_ctrl_prioritize_speed, NULL);
 
 	/* The firmware holds up to five frames; one more keeps it fed. */
 	c = v4l2_ctrl_new_std(hdl, ops, V4L2_CID_MIN_BUFFERS_FOR_OUTPUT, 1, 32, 1,
@@ -591,6 +727,11 @@ static int ave_buf_prepare(struct vb2_buffer *vb)
 
 	if (vb2_plane_size(vb, 0) < f->plane_fmt[0].sizeimage)
 		return -EINVAL;
+	/* MCTF copies a whole picture from data_offset on. */
+	if (ctx->mctf && V4L2_TYPE_IS_OUTPUT(vb->type) &&
+	    !ave_mctf_input_fits(vb2_plane_size(vb, 0), vb->planes[0].data_offset,
+				 ave_mctf_input_bytes(f)))
+		return -EINVAL;
 	/* Keep what the client filled in, so its layout can be checked. */
 	if (V4L2_TYPE_IS_OUTPUT(vb->type) && !vb2_get_plane_payload(vb, 0))
 		vb2_set_plane_payload(vb, 0, f->plane_fmt[0].sizeimage);
@@ -627,7 +768,7 @@ static void ave_return_bufs(struct ave_ctx *ctx, struct vb2_queue *q,
 
 /* Sessions */
 
-static int ave_session_index(struct ave_dev *ave, struct ave_ctx *ctx)
+int ave_session_index(struct ave_dev *ave, struct ave_ctx *ctx)
 {
 	for (unsigned int i = 0; i < AVE_MAX_SESSIONS; i++)
 		if (ave->sessions[i] == ctx)
@@ -645,10 +786,10 @@ static unsigned int ave_session_count(struct ave_dev *ave)
 }
 
 /*
- * Drain (with @flush), stop and close the session in the firmware. The
+ * Drain normally, or Flush an aborted 6070 stream, then Stop and Close. The
  * last session to go halts the firmware. Caller holds hw_lock.
  */
-static void ave_session_close(struct ave_ctx *ctx, bool flush)
+static void ave_session_close(struct ave_ctx *ctx, bool drain)
 {
 	struct ave_dev *ave = ctx->ave;
 	struct ave_session *sess = ctx->sess;
@@ -658,13 +799,35 @@ static void ave_session_close(struct ave_ctx *ctx, bool flush)
 	if (!sess || idx < 0)
 		return;
 	if (sess->fw_open && ave->fw_state == AVE_FW_RUNNING) {
+		int err = 0;
+
 		/* Complete is a barrier: answered after every frame before it. */
-		if (flush && sess->frames && !ave_cmd_complete(ctx, AVE_DRAIN_COMPLETES))
+		if (drain && sess->frames) {
+			err = ave_cmd_complete(ctx, AVE_DRAIN_COMPLETES);
+			if (!err)
+				err = ave_ipc_settle(ave, AVE_FRAME_WAIT_MS);
+		} else if (!drain && sess->handed &&
+			   !ave->layout->abi->transport->boot_config &&
+			   !ave_cmd_flush(ctx)) {
 			ave_ipc_settle(ave, AVE_FRAME_WAIT_MS);
-		if (ave->fw_state == AVE_FW_RUNNING)
-			ave_cmd_close(ctx);
+		}
+		if (ave->fw_state == AVE_FW_RUNNING) {
+			int cerr = ave_cmd_close(ctx);
+
+			err = err ?: cerr;
+		}
+		/*
+		 * An MCTF session whose Complete or Close went unanswered, or
+		 * with frames still out, stays live in the firmware: fail the
+		 * firmware so only a proven power cycle ends it.
+		 */
+		if (ctx->mctf && (err || sess->busy) &&
+		    ave->fw_state == AVE_FW_RUNNING) {
+			dev_err(ave->dev, "MCTF session close not confirmed (%d, %u frames out)\n",
+				err, sess->busy);
+			ave_fw_mark_broken(ave, err ?: -EBUSY, "Close");
+		}
 	}
-	sess->fw_open = false;
 	ave->sessions[idx] = NULL;
 	if (!ave_session_count(ave))
 		ave_fw_halt(ave);
@@ -679,14 +842,36 @@ static int ave_session_attach(struct ave_ctx *ctx)
 {
 	struct ave_dev *ave = ctx->ave;
 	struct ave_session *sess = ctx->sess;
+	unsigned int max_sessions = ave->layout->max_sessions ?: AVE_MAX_SESSIONS;
 	int idx = -1, ret;
 
 	lockdep_assert_held(&ave->hw_lock);
-	for (unsigned int i = 0; i < AVE_MAX_SESSIONS && idx < 0; i++)
+	for (unsigned int i = 0; i < max_sessions && idx < 0; i++)
 		if (!ave->sessions[i])
 			idx = i;
 	if (idx < 0) {
-		dev_err(ave->dev, "already encoding %u streams\n", AVE_MAX_SESSIONS);
+		dev_err(ave->dev, "already encoding %u streams\n", max_sessions);
+		return -EBUSY;
+	}
+	/*
+	 * A session stopped beside a running one keeps its memory until the
+	 * last session ends and the coprocessor loses power (ave_sess_reap()).
+	 * Starting and stopping sessions next to one that stays open would
+	 * keep all of it: once as many stopped sessions wait as the encoder
+	 * runs at once, refuse another before the firmware is given anything.
+	 * Without a reset proof (witness_unusable) the reap never frees them
+	 * this boot, so then the limit holds with no session running too.
+	 */
+	if (ave->witness_unusable && ave->failed_count >= AVE_MAX_SESSIONS) {
+		dev_warn_once(ave->dev,
+			      "%u stopped sessions wait for a reset proof this firmware does not give; not starting more\n",
+			      ave->failed_count);
+		return -EBUSY;
+	}
+	if (ave_session_count(ave) && ave->failed_count >= AVE_MAX_SESSIONS) {
+		dev_err_ratelimited(ave->dev,
+				    "%u stopped sessions wait for the encoder to power off; not starting another\n",
+				    ave->failed_count);
 		return -EBUSY;
 	}
 	if (!ave_session_count(ave)) {
@@ -702,9 +887,11 @@ static int ave_session_attach(struct ave_ctx *ctx)
 	sess->frames = 0;
 	sess->nudged = false;
 	ave->sessions[idx] = ctx;
-	ret = ave_cmd_open(ctx);
+	ret = ctx->mctf ? ave_sess_mctf_borrow(ctx) : 0;
 	if (!ret)
-		ret = ave_cmd_start(ctx);
+		ret = ave_cmd_open(ctx);
+	if (!ret)
+		ret = ctx->mctf ? ave_mctf_cmd_start(ctx) : ave_cmd_start(ctx);
 	if (ret)
 		ave_session_close(ctx, false);
 	return ret;
@@ -756,6 +943,9 @@ static void ave_session_free(struct ave_ctx *ctx)
 		if (s->src)
 			v4l2_m2m_buf_done(s->src, VB2_BUF_STATE_ERROR);
 		s->src = NULL;
+		if (s->dst)
+			v4l2_m2m_buf_done(s->dst, VB2_BUF_STATE_ERROR);
+		s->dst = NULL;
 	}
 	atomic_set(&ctx->ready, 0);
 	ave_sess_destroy(ctx);
@@ -767,15 +957,26 @@ static void ave_session_free(struct ave_ctx *ctx)
 static int ave_session_begin(struct ave_ctx *ctx)
 {
 	struct ave_dev *ave = ctx->ave;
+	struct iommu_domain *domain;
 	struct ave_session *sess;
 	bool pm_lost;
 	int ret;
 
 	if (ctx->sess)
 		return 0;
-	ret = ave_fw_check_build(ave);
+	/* The domain type can still change (DMA to DMA-FQ) while bound. */
+	domain = iommu_get_domain_for_dev(ave->dev);
+	if (!domain || !ave_domain_type_safe(domain->type)) {
+		dev_err(ave->dev,
+			"encoder DMA domain is not strict (type %#x); refusing to start\n",
+			domain ? domain->type : 0);
+		return -EPERM;
+	}
+	ret = ctx->mctf ? ave_mctf_check_build(ave) : ave_fw_check_build(ave);
 	if (ret)
 		return ret;
+	if (ave->layout->max_sessions == 1 && READ_ONCE(ave->sessions[0]))
+		return -EBUSY;
 	if (READ_ONCE(ave->sessions[0]) && READ_ONCE(ave->sessions[1]))
 		return -EBUSY;
 	/* A halted firmware restarts only from reset: let the power go first. */
@@ -811,7 +1012,7 @@ static int ave_session_begin(struct ave_ctx *ctx)
  * Open and Start it again with the same parameters; its next frame is an
  * IDR with fresh parameter sets, so the stream stays decodable.
  */
-static int ave_session_reopen(struct ave_ctx *ctx)
+int ave_session_reopen(struct ave_ctx *ctx)
 {
 	bool pm_lost;
 	int ret;
@@ -904,7 +1105,7 @@ static void ave_stop_streaming(struct vb2_queue *q)
 		WRITE_ONCE(ctx->failed, false);
 }
 
-static const struct vb2_ops ave_qops = {
+const struct vb2_ops ave_qops = {
 	.queue_setup = ave_queue_setup,
 	.buf_prepare = ave_buf_prepare,
 	.buf_queue = ave_buf_queue,
@@ -993,7 +1194,8 @@ static bool ave_deliver(struct ave_ctx *ctx)
 		v4l2_m2m_buf_copy_metadata(s->src, dst);
 		dst->flags &= ~(V4L2_BUF_FLAG_KEYFRAME | V4L2_BUF_FLAG_PFRAME |
 				V4L2_BUF_FLAG_BFRAME | V4L2_BUF_FLAG_LAST);
-		dst->flags |= key ? V4L2_BUF_FLAG_KEYFRAME : V4L2_BUF_FLAG_PFRAME;
+		dst->flags |= key ? V4L2_BUF_FLAG_KEYFRAME :
+			      s->bframe ? V4L2_BUF_FLAG_BFRAME : V4L2_BUF_FLAG_PFRAME;
 		dst->sequence = ctx->dst_sequence++;
 
 		sess->done_head = (sess->done_head + 1) % AVE_MAX_SLOTS;
@@ -1062,7 +1264,7 @@ static int ave_encode_one(struct ave_ctx *ctx)
 	ret = ave_sess_input(ctx, slot, src, &input);
 	if (!ret)
 		ret = ave_cmd_process(ctx, slot, src, input, READ_ONCE(ctx->bitrate),
-				      xchg(&ctx->force_key_frame, false));
+				      xchg(&ctx->force_key_frame, false), last);
 	if (ret) {
 		v4l2_m2m_buf_done(src, VB2_BUF_STATE_ERROR);
 		return ret;
@@ -1091,6 +1293,25 @@ static int ave_encode_one(struct ave_ctx *ctx)
 }
 
 /*
+ * Prepare an empty CAPTURE buffer to end a drain. A recycled buffer still
+ * carries the previous frame's timestamp, timecode and flags, so clear them
+ * before marking it LAST.
+ */
+void ave_v4l2_mark_empty_last(struct vb2_v4l2_buffer *dst, u32 sequence)
+{
+	vb2_set_plane_payload(&dst->vb2_buf, 0, 0);
+	dst->vb2_buf.timestamp = 0;
+	dst->vb2_buf.copied_timestamp = 0;
+	memset(&dst->timecode, 0, sizeof(dst->timecode));
+	dst->field = V4L2_FIELD_NONE;
+	dst->flags &= ~(V4L2_BUF_FLAG_KEYFRAME | V4L2_BUF_FLAG_PFRAME |
+			V4L2_BUF_FLAG_BFRAME | V4L2_BUF_FLAG_TIMECODE |
+			V4L2_BUF_FLAG_TSTAMP_SRC_MASK);
+	dst->flags |= V4L2_BUF_FLAG_LAST;
+	dst->sequence = sequence;
+}
+
+/*
  * End of a drain: flush and close the session, deliver what is left and
  * finish with a LAST buffer. Caller holds hw_lock; returns true once the
  * LAST buffer is out.
@@ -1115,15 +1336,13 @@ static bool ave_finish_drain(struct ave_ctx *ctx)
 	dst = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
 	if (!dst)
 		return false;
-	vb2_set_plane_payload(&dst->vb2_buf, 0, 0);
-	dst->flags |= V4L2_BUF_FLAG_LAST;
-	dst->sequence = ctx->dst_sequence++;
+	ave_v4l2_mark_empty_last(dst, ctx->dst_sequence++);
 	v4l2_m2m_buf_done(dst, VB2_BUF_STATE_DONE);
 	return true;
 }
 
 /* The firmware or the session failed: return everything, fail the queues. */
-static void ave_job_fail(struct ave_ctx *ctx, int err)
+void ave_job_fail(struct ave_ctx *ctx, int err)
 {
 	struct ave_dev *ave = ctx->ave;
 	struct v4l2_m2m_ctx *m2m = ctx->fh.m2m_ctx;
@@ -1366,7 +1585,8 @@ int ave_v4l2_register(struct ave_dev *ave)
 	int ret;
 
 	mutex_init(&ave->vdev_lock);
-	ave->wq = alloc_ordered_workqueue("apple-ave", WQ_MEM_RECLAIM);
+	ave->wq = alloc_ordered_workqueue("ave-%s", WQ_MEM_RECLAIM,
+					  dev_name(ave->dev));
 	if (!ave->wq)
 		return -ENOMEM;
 	INIT_WORK(&ave->irq_work, ave_irq_work);
@@ -1396,11 +1616,16 @@ int ave_v4l2_register(struct ave_dev *ave)
 	vdev->device_caps = V4L2_CAP_VIDEO_M2M_MPLANE | V4L2_CAP_STREAMING;
 	video_set_drvdata(vdev, ave);
 
-	ret = video_register_device(vdev, VFL_TYPE_VIDEO, -1);
+	ret = video_register_device(vdev, VFL_TYPE_VIDEO, APPLE_M2M_VIDEO_NR);
 	if (ret)
 		goto err_m2m;
+	ret = ave_mctf_register(ave);
+	if (ret)
+		goto err_vdev;
 	return 0;
 
+err_vdev:
+	video_unregister_device(vdev);
 err_m2m:
 	v4l2_m2m_release(ave->m2m_dev);
 err_v4l2:
@@ -1415,6 +1640,7 @@ err_wq:
 
 void ave_v4l2_unregister(struct ave_dev *ave)
 {
+	ave_mctf_unregister(ave);
 	video_unregister_device(&ave->vdev);
 	v4l2_m2m_release(ave->m2m_dev);
 	v4l2_device_unregister(&ave->v4l2_dev);

@@ -6,8 +6,11 @@
 /* Toplevel file. Relies on dhd_linux.c to send commands to the dongle. */
 
 #include <linux/kernel.h>
+#include <linux/smp.h>
 #include <linux/etherdevice.h>
+#include <linux/inetdevice.h>
 #include <linux/module.h>
+#include <linux/suspend.h>
 #include <linux/vmalloc.h>
 #include <net/cfg80211.h>
 #include <net/netlink.h>
@@ -88,7 +91,61 @@
 
 #define BRCMF_ND_INFO_TIMEOUT		msecs_to_jiffies(2000)
 
+/*
+ * Bound wiphy-lock hold while waiting for firmware's terminal event
+ * after BRCMF_C_DISASSOC cancels an in-flight offloaded join.
+ */
+#define BRCMF_JOIN_CANCEL_TIMEOUT	msecs_to_jiffies(1000)
+
 #define BRCMF_PS_MAX_TIMEOUT_MS		2000
+/*
+ * PM2 sleep return used when nobody set a timeout, which is the normal
+ * case: cfg80211 passes -1 unless wext set one. With power save on, a
+ * BCM4388 (J604) drew 101, 102 and 106.5 mW on the Wi-Fi rail at 10, 20
+ * and 50 ms, then 123, 151.5 and 357.5 mW at 100, 200 and 2000 ms, with
+ * no ping lost at any value. On a BCM4378 (J313), 20 ms drew 329 mW less
+ * than 2000 ms for +4.3 ms average RTT. 20 ms is in the flat part of that
+ * curve. It is not read from the firmware: both chips boot with a 200 ms
+ * return, which is above the flat part.
+ */
+#define BRCMF_PS_NAP_TIMEOUT_MS		20
+/*
+ * The nap only pays off on a quiet link. Under load the firmware sleeps
+ * in every gap longer than the nap: at 20 ms a BCM4387 (J316s) lost 13 %
+ * of its LAN bulk rate and gained 3.9 ms of RTT. So the primary interface
+ * naps only while it moves fewer than BRCMF_PS_NAP_BUSY_FPS frames a
+ * second, sampled every BRCMF_PS_NAP_SAMPLE_MS, and keeps the 2000 ms
+ * return it always had while it moves more. Idle chatter (ARP, mDNS, NTP,
+ * keepalives, a 1 Hz ping) is a few frames a second; a transfer that a
+ * nap slows down is hundreds to thousands (a TCP ACK clock alone is
+ * hundreds), so 50 is an order of magnitude from both. The sampler runs
+ * on a deferrable timer: it never wakes an idle CPU, and under traffic
+ * the interrupts keep the CPU awake, so it switches within one sample.
+ */
+#define BRCMF_PS_NAP_BUSY_FPS		50
+#define BRCMF_PS_NAP_BULK_FPS		250
+#define BRCMF_PS_NAP_IDLE_TICKS		3
+#define BRCMF_PS_NAP_IDLE_DTIM		3
+#define BRCMF_PS_NAP_IDLE_FPS		2
+#define BRCMF_PS_NAP_BUSY_TIMEOUT_MS	200
+#define BRCMF_PS_NAP_DEEP_TIMEOUT_MS	10
+#define BRCMF_PS_NAP_BCN_RET_MS		10
+#define BRCMF_PS_NAP_BCN_RET_DEFAULT_MS	50
+#define BRCMF_PS_NAP_SAMPLE_MS		1000
+
+#define BRCMF_LPAS_UNICAST_FILTER_ID	100
+#define BRCMF_LPAS_MAGIC_FILTER_ID	101
+#define BRCMF_LPAS_MAGIC_ETH_FILTER_ID	102
+#define BRCMF_LPAS_IP4_FILTER_ID	103
+#define BRCMF_LPAS_IP6_FILTER_ID	(BRCMF_LPAS_IP4_FILTER_ID + \
+					 BRCMF_LPAS_MAX_IP4)
+/* The start of a magic packet: six 0xff bytes and the station address. */
+#define BRCMF_LPAS_MAGIC_PREFIX_LEN	(ETH_ALEN * 2)
+/* Magic packet: six 0xff bytes, then the station address sixteen times. */
+#define BRCMF_LPAS_MAGIC_LEN		(ETH_ALEN * 17)
+#define BRCMF_LPAS_PKT_FILTER_MODE	1
+#define BRCMF_LPAS_PKT_FILTER_PATTERN	0	/* fixed-offset pattern match */
+#define BRCMF_LPAS_PKT_FILTER_MAGIC	1	/* magic pattern, offset or later */
 
 /* Dump obss definitions */
 #define ACS_MSRMNT_DELAY		80
@@ -224,7 +281,7 @@ static struct ieee80211_channel __wl_6ghz_channels[] = {
 	CHAN6G(217),	CHAN6G(221), CHAN6G(225), CHAN6G(229), CHAN6G(233),
 };
 
-struct ieee80211_sband_iftype_data sdata[NUM_NL80211_BANDS];
+static struct ieee80211_sband_iftype_data sdata[NUM_NL80211_BANDS];
 
 /* Band templates duplicated per wiphy. The channel info
  * above is added to the band during setup.
@@ -1665,17 +1722,21 @@ static int brcmf_set_pmk(struct brcmf_if *ifp, const u8 *pmk_data, u16 pmk_len)
 	return brcmf_set_wsec(ifp, pmk_data, pmk_len, 0);
 }
 
-static void brcmf_link_down(struct brcmf_cfg80211_vif *vif, u16 reason,
+static bool brcmf_link_down(struct brcmf_cfg80211_vif *vif, u16 reason,
 			    bool locally_generated)
 {
 	struct brcmf_cfg80211_info *cfg = wiphy_to_cfg(vif->wdev.wiphy);
 	struct brcmf_pub *drvr = cfg->pub;
 	bool bus_up = drvr->bus_if->state == BRCMF_BUS_UP;
+	bool disassoc_sent = false;
 	s32 err = 0;
 
 	brcmf_dbg(TRACE, "Enter\n");
 
 	if (test_and_clear_bit(BRCMF_VIF_STATUS_CONNECTED, &vif->sme_state)) {
+		if (vif->wdev.iftype == NL80211_IFTYPE_STATION ||
+		    vif->wdev.iftype == NL80211_IFTYPE_P2P_CLIENT)
+			brcmf_net_setcarrier(vif->ifp, false);
 		if (bus_up) {
 			brcmf_dbg(INFO, "Call WLC_DISASSOC to stop excess roaming\n");
 			err = brcmf_fil_cmd_data_set(vif->ifp,
@@ -1683,6 +1744,8 @@ static void brcmf_link_down(struct brcmf_cfg80211_vif *vif, u16 reason,
 			if (err)
 				bphy_err(drvr, "WLC_DISASSOC failed (%d)\n",
 					 err);
+			else
+				disassoc_sent = true;
 		}
 
 		if ((vif->wdev.iftype == NL80211_IFTYPE_STATION) ||
@@ -1701,6 +1764,7 @@ static void brcmf_link_down(struct brcmf_cfg80211_vif *vif, u16 reason,
 		vif->profile.use_fwsup = BRCMF_PROFILE_FWSUP_NONE;
 	}
 	brcmf_dbg(TRACE, "Exit\n");
+	return disassoc_sent;
 }
 
 static s32 brcmf_cfg80211_join_ibss(struct wiphy *wiphy,
@@ -2001,6 +2065,9 @@ brcmf_set_wsec_mode(struct net_device *ndev,
 			break;
 		case WLAN_CIPHER_SUITE_CCMP:
 			pval = AES_ENABLED;
+			/* SAE offload builds its own RSNE; select CCMP explicitly. */
+			algos = KEY_ALGO_MASK(CRYPTO_ALGO_AES_CCM);
+			mask = algos | KEY_ALGO_MASK(CRYPTO_ALGO_AES_GCM256);
 			break;
 		case WLAN_CIPHER_SUITE_AES_CMAC:
 			pval = AES_ENABLED;
@@ -2453,6 +2520,114 @@ static void brcmf_connect_set_target(struct brcmf_cfg80211_profile *profile,
 		eth_zero_addr(profile->bssid);
 }
 
+static bool brcmf_join_canceling(struct brcmf_cfg80211_vif *vif)
+{
+	/* Pairs with brcmf_set_join_canceling(): observe completion setup. */
+	return smp_load_acquire(&vif->join_canceling);
+}
+
+static void brcmf_set_join_canceling(struct brcmf_cfg80211_vif *vif,
+				     bool pending)
+{
+	/* Publish preceding setup/teardown before callbacks observe the flag. */
+	smp_store_release(&vif->join_canceling, pending);
+}
+
+/* Reset the station firmware, which ends any join, keeping its power mode. */
+static int brcmf_station_reset(struct brcmf_if *ifp)
+{
+	u32 pm_mode;
+	int err;
+
+	err = brcmf_fil_cmd_int_get(ifp, BRCMF_C_GET_PM, &pm_mode);
+	if (!err)
+		err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_DOWN, 1);
+	if (!err)
+		err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_UP, 1);
+	if (!err)
+		err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_PM, pm_mode);
+	return err;
+}
+
+/*
+ * A replacement must not inherit completion of the cancelled firmware join.
+ * Keep the old profile until its terminal event. The callback signals this
+ * waiter without taking the wiphy lock held by the connect operation.
+ *
+ * A first cancel that times out fails the old host request and returns -EBUSY,
+ * still ignoring the old join's events. The next connect cancels again. If that
+ * also sees no terminal event, the station firmware is reset with the flag
+ * still set, which ends the join for certain, and the connect is refused once
+ * more. A later connect admits a replacement only once no firmware event is
+ * still queued, so no event of the old join can reach it.
+ */
+static int brcmf_cancel_pending_join(struct brcmf_if *ifp)
+{
+	struct brcmf_cfg80211_vif *vif = ifp->vif;
+	struct brcmf_scb_val_le scb = {
+		.val = cpu_to_le32(WLAN_REASON_DEAUTH_LEAVING),
+	};
+	struct cfg80211_connect_resp_params failed = {
+		.status = WLAN_STATUS_AUTH_TIMEOUT,
+	};
+	bool retry = brcmf_join_canceling(vif);
+	int err;
+
+	if (retry && vif->join_reset) {
+		if (!brcmf_fweh_idle(ifp->drvr))
+			return -EBUSY;
+		vif->join_reset = false;
+		goto cancelled;
+	}
+	reinit_completion(&vif->join_cancel_done);
+	brcmf_set_join_canceling(vif, true);
+	/*
+	 * Order the flag before the CONNECTING test. brcmf_notify_connect_status()
+	 * tests the flag before it ends a join and clears CONNECTING, so one of
+	 * the two sees the other.
+	 */
+	smp_mb();
+	if (!retry && !test_bit(BRCMF_VIF_STATUS_CONNECTING, &vif->sme_state))
+		goto ended;
+	memcpy(scb.ea, vif->profile.bssid, ETH_ALEN);
+	err = brcmf_fil_cmd_data_set(ifp, BRCMF_C_DISASSOC, &scb, sizeof(scb));
+	if (err) {
+		if (!retry)
+			brcmf_set_join_canceling(vif, false);
+		return -EBUSY;
+	}
+	if (!wait_for_completion_timeout(&vif->join_cancel_done,
+					 BRCMF_JOIN_CANCEL_TIMEOUT)) {
+		/* The old join ended through the normal path just before the flag. */
+		if (!retry &&
+		    !test_bit(BRCMF_VIF_STATUS_CONNECTING, &vif->sme_state))
+			goto ended;
+		if (!retry) {
+			/* Fail the old host request once; keep ignoring its events. */
+			if (test_and_clear_bit(BRCMF_VIF_STATUS_CONNECTING,
+					       &vif->sme_state))
+				cfg80211_connect_done(ifp->ndev, &failed, GFP_KERNEL);
+			return -EBUSY;
+		}
+		brcmf_dbg(CONN, "cancelled join sent no terminal event twice: resetting the station\n");
+		if (!brcmf_station_reset(ifp))
+			vif->join_reset = true;
+		return -EBUSY;
+	}
+cancelled:
+	clear_bit(BRCMF_VIF_STATUS_CONNECTING, &vif->sme_state);
+	clear_bit(BRCMF_VIF_STATUS_CONNECTED, &vif->sme_state);
+	clear_bit(BRCMF_VIF_STATUS_EAP_SUCCESS, &vif->sme_state);
+	clear_bit(BRCMF_VIF_STATUS_ASSOC_SUCCESS, &vif->sme_state);
+	brcmf_set_join_canceling(vif, false);
+	return 0;
+
+ended:
+	/* Nothing left to cancel; a join that succeeded keeps the link. */
+	brcmf_set_join_canceling(vif, false);
+	return test_bit(BRCMF_VIF_STATUS_CONNECTED, &vif->sme_state) ? -EBUSY : 0;
+}
+
 static s32
 brcmf_cfg80211_connect(struct wiphy *wiphy, struct net_device *ndev,
 		       struct cfg80211_connect_params *params)
@@ -2473,6 +2648,20 @@ brcmf_cfg80211_connect(struct wiphy *wiphy, struct net_device *ndev,
 	s32 err = 0;
 
 	brcmf_dbg(TRACE, "Enter\n");
+	if (ifp->vif->wdev.iftype == NL80211_IFTYPE_STATION &&
+	    (test_bit(BRCMF_VIF_STATUS_CONNECTING, &ifp->vif->sme_state) ||
+	     brcmf_join_canceling(ifp->vif))) {
+		/* Only a firmware-supplicant join is cancelled; a reset one is fenced for all. */
+		if (ifp->vif->wdev.connected ||
+		    (!ifp->vif->join_reset &&
+		     profile->use_fwsup != BRCMF_PROFILE_FWSUP_SAE &&
+		     profile->use_fwsup != BRCMF_PROFILE_FWSUP_PSK))
+			return -EBUSY;
+		err = brcmf_cancel_pending_join(ifp);
+		if (err)
+			return err;
+	}
+
 	if (!check_vif_up(ifp->vif))
 		return -EIO;
 
@@ -2592,13 +2781,6 @@ brcmf_cfg80211_connect(struct wiphy *wiphy, struct net_device *ndev,
 			err = brcmf_set_pmk(ifp, params->crypto.psk,
 					    BRCMF_WSEC_MAX_PSK_LEN);
 		else if (profile->use_fwsup == BRCMF_PROFILE_FWSUP_SAE) {
-			/* clean up user-space RSNE */
-			if (brcmf_fil_iovar_data_set(ifp, "wpaie", NULL, 0)) {
-				bphy_err(
-					drvr,
-					"failed to clean up user-space RSNE\n");
-				goto done;
-			}
 			err = brcmf_fwvid_set_sae_password(ifp, &params->crypto);
 			if (!err && params->crypto.psk)
 				err = brcmf_set_pmk(ifp, params->crypto.psk,
@@ -2675,6 +2857,7 @@ brcmf_cfg80211_disconnect(struct wiphy *wiphy, struct net_device *ndev,
 	clear_bit(BRCMF_VIF_STATUS_CONNECTING, &ifp->vif->sme_state);
 	clear_bit(BRCMF_VIF_STATUS_EAP_SUCCESS, &ifp->vif->sme_state);
 	clear_bit(BRCMF_VIF_STATUS_ASSOC_SUCCESS, &ifp->vif->sme_state);
+	brcmf_net_setcarrier(ifp, false);
 	cfg80211_disconnected(ndev, reason_code, NULL, 0, true, GFP_KERNEL);
 
 	memcpy(&scbval.ea, &profile->bssid, ETH_ALEN);
@@ -3463,12 +3646,248 @@ brcmf_cfg80211_dump_station(struct wiphy *wiphy, struct wireless_dev *wdev,
 	return -ENOENT;
 }
 
+/* Call with ps_nap.lock held. Best-effort beacon listen/return update. */
+static void brcmf_ps_nap_set_dtim(struct brcmf_cfg80211_info *cfg,
+				  struct brcmf_if *ifp, u8 dtim, u32 bcn_ret)
+{
+	s32 fwerr = 0;
+	int err;
+
+	if (cfg->ps_nap.dtim_unsupported)
+		return;
+
+	err = brcmf_fil_iovar_int_set_fwerr(ifp, "bcn_li_bcn", 0, &fwerr);
+	if (!err)
+		err = brcmf_fil_iovar_int_set_fwerr(ifp, "bcn_li_dtim", dtim,
+						    &fwerr);
+	if (err) {
+		if ((err == -EBADE && fwerr == -BRCMF_FW_UNSUPPORTED) ||
+		    err == -EOPNOTSUPP) {
+			brcmf_dbg(INFO,
+				  "adaptive bcn_li_dtim=%u unsupported (%d, fw %d), disabling\n",
+				  dtim, err, fwerr);
+			cfg->ps_nap.dtim_unsupported = true;
+		} else {
+			brcmf_dbg(INFO,
+				  "adaptive bcn_li_dtim=%u failed (%d, fw %d), will retry\n",
+				  dtim, err, fwerr);
+		}
+		return;
+	}
+	cfg->ps_nap.applied_dtim = dtim;
+
+	err = brcmf_fil_iovar_int_set(ifp, "pm2_bcn_sleep_ret", bcn_ret);
+	if (err) {
+		brcmf_dbg(INFO,
+			  "adaptive pm2_bcn_sleep_ret=%u failed (%d), will retry\n",
+			  bcn_ret, err);
+		return;
+	}
+	cfg->ps_nap.applied_bcn_ret_ms = bcn_ret;
+}
+
+static void brcmf_ps_nap_roamed(struct brcmf_cfg80211_info *cfg)
+{
+	mutex_lock(&cfg->ps_nap.lock);
+	cfg->ps_nap.dtim_prd_valid = false;
+	mutex_unlock(&cfg->ps_nap.lock);
+}
+
+/* Call with ps_nap.lock held. */
+static void brcmf_ps_nap_start(struct brcmf_cfg80211_info *cfg)
+{
+	struct net_device *ndev = cfg_to_ndev(cfg);
+
+	cfg->ps_nap.frames = ndev->stats.rx_packets + ndev->stats.tx_packets;
+	cfg->ps_nap.stamp = jiffies;
+	queue_delayed_work(system_power_efficient_wq, &cfg->ps_nap.work,
+			   msecs_to_jiffies(BRCMF_PS_NAP_SAMPLE_MS));
+}
+
+/*
+ * Write the nap again and restart the sampler from the idle state. Used when
+ * the firmware may no longer hold what ps_nap tracks: after the primary
+ * interface comes back up and after resume. Call with ps_nap.lock held.
+ */
+static void brcmf_ps_nap_resync(struct brcmf_cfg80211_info *cfg,
+				struct brcmf_if *ifp)
+{
+	if (!cfg->ps_nap.armed || !cfg->ps_nap.up)
+		return;
+
+	cfg->ps_nap.idle_ticks = 0;
+	cfg->ps_nap.dtim_prd_valid = false;
+	brcmf_ps_nap_set_dtim(cfg, ifp, 1, BRCMF_PS_NAP_BCN_RET_DEFAULT_MS);
+	if (brcmf_fil_iovar_int_set(ifp, "pm2_sleep_ret",
+				    BRCMF_PS_NAP_TIMEOUT_MS)) {
+		/* Leave applied_ret_ms 0 so the next sample retries. */
+		cfg->ps_nap.applied_ret_ms = 0;
+	} else {
+		cfg->ps_nap.applied_ret_ms = BRCMF_PS_NAP_TIMEOUT_MS;
+	}
+	brcmf_ps_nap_start(cfg);
+}
+
+/*
+ * Stop the sampler. With @disarm the user's power-save setting changed and
+ * the nap is forgotten; without it the primary interface went down and the
+ * nap comes back with it. Must not be called with ps_nap.lock held.
+ */
+static void brcmf_ps_nap_stop(struct brcmf_cfg80211_info *cfg, bool disarm)
+{
+	bool restore_dtim = false;
+
+	mutex_lock(&cfg->ps_nap.lock);
+	if (cfg->ps_nap.up &&
+	    (cfg->ps_nap.applied_dtim > 1 ||
+	     (cfg->ps_nap.applied_bcn_ret_ms &&
+	      cfg->ps_nap.applied_bcn_ret_ms != BRCMF_PS_NAP_BCN_RET_DEFAULT_MS)))
+		restore_dtim = true;
+	if (disarm)
+		cfg->ps_nap.armed = false;
+	else
+		cfg->ps_nap.up = false;
+	cfg->ps_nap.idle_ticks = 0;
+	cfg->ps_nap.dtim_prd_valid = false;
+	mutex_unlock(&cfg->ps_nap.lock);
+	/* The work rechecks armed and up under the lock and does not requeue. */
+	cancel_delayed_work_sync(&cfg->ps_nap.work);
+
+	if (restore_dtim) {
+		struct brcmf_if *ifp = brcmf_get_ifp(cfg->pub, 0);
+
+		mutex_lock(&cfg->ps_nap.lock);
+		if (ifp && check_vif_up(ifp->vif) &&
+		    (cfg->ps_nap.applied_dtim > 1 ||
+		     (cfg->ps_nap.applied_bcn_ret_ms &&
+		      cfg->ps_nap.applied_bcn_ret_ms != BRCMF_PS_NAP_BCN_RET_DEFAULT_MS)))
+			brcmf_ps_nap_set_dtim(cfg, ifp, 1,
+					      BRCMF_PS_NAP_BCN_RET_DEFAULT_MS);
+		mutex_unlock(&cfg->ps_nap.lock);
+	}
+}
+
+static void brcmf_ps_nap_work(struct work_struct *work)
+{
+	struct brcmf_cfg80211_info *cfg =
+		container_of(to_delayed_work(work), struct brcmf_cfg80211_info,
+			     ps_nap.work);
+	struct brcmf_if *ifp = brcmf_get_ifp(cfg->pub, 0);
+	unsigned long frames, now = jiffies, dt;
+	u64 fps;
+	u32 want_ret, want_bcn_ret;
+	u8 want_dtim;
+
+	mutex_lock(&cfg->ps_nap.lock);
+	if (!cfg->ps_nap.armed || !cfg->ps_nap.up || !ifp ||
+	    !check_vif_up(ifp->vif))
+		goto out;
+
+	frames = ifp->ndev->stats.rx_packets + ifp->ndev->stats.tx_packets;
+	dt = now - cfg->ps_nap.stamp;
+	if (!dt)
+		dt = 1;
+	fps = div64_ul((u64)(frames - cfg->ps_nap.frames) * HZ, dt);
+	cfg->ps_nap.frames = frames;
+	cfg->ps_nap.stamp = now;
+
+	if (fps <= BRCMF_PS_NAP_IDLE_FPS) {
+		if (cfg->ps_nap.idle_ticks < BRCMF_PS_NAP_IDLE_TICKS)
+			cfg->ps_nap.idle_ticks++;
+	} else {
+		cfg->ps_nap.idle_ticks = 0;
+	}
+
+	bool queried_dtim = false;
+
+	if (cfg->ps_nap.idle_ticks >= BRCMF_PS_NAP_IDLE_TICKS) {
+		want_ret = BRCMF_PS_NAP_DEEP_TIMEOUT_MS;
+		if (!cfg->ps_nap.dtim_unsupported &&
+		    test_bit(BRCMF_VIF_STATUS_CONNECTED, &ifp->vif->sme_state)) {
+			want_bcn_ret = BRCMF_PS_NAP_BCN_RET_MS;
+			if (cfg->ps_nap.dtim_prd_valid &&
+			    cfg->ps_nap.applied_bcn_ret_ms == BRCMF_PS_NAP_BCN_RET_MS) {
+				want_dtim = cfg->ps_nap.applied_dtim;
+			} else {
+				u32 dtim_prd = 1;
+
+				if (!brcmf_fil_cmd_int_get(ifp, BRCMF_C_GET_DTIMPRD,
+							   &dtim_prd)) {
+					queried_dtim = true;
+					if (dtim_prd >= 1 && dtim_prd < 3)
+						want_dtim = min_t(int, BRCMF_PS_NAP_IDLE_DTIM,
+								  6 / (int)dtim_prd);
+					else
+						want_dtim = 1;
+				} else {
+					want_dtim = 1;
+				}
+			}
+		} else {
+			cfg->ps_nap.dtim_prd_valid = false;
+			want_dtim = 1;
+			want_bcn_ret = BRCMF_PS_NAP_BCN_RET_DEFAULT_MS;
+		}
+	} else if (fps <= BRCMF_PS_NAP_BUSY_FPS) {
+		cfg->ps_nap.dtim_prd_valid = false;
+		want_ret = BRCMF_PS_NAP_TIMEOUT_MS;
+		want_dtim = 1;
+		want_bcn_ret = BRCMF_PS_NAP_BCN_RET_DEFAULT_MS;
+	} else if (fps <= BRCMF_PS_NAP_BULK_FPS) {
+		cfg->ps_nap.dtim_prd_valid = false;
+		want_ret = BRCMF_PS_NAP_BUSY_TIMEOUT_MS;
+		want_dtim = 1;
+		want_bcn_ret = BRCMF_PS_NAP_BCN_RET_DEFAULT_MS;
+	} else {
+		cfg->ps_nap.dtim_prd_valid = false;
+		want_ret = BRCMF_PS_MAX_TIMEOUT_MS;
+		want_dtim = 1;
+		want_bcn_ret = BRCMF_PS_NAP_BCN_RET_DEFAULT_MS;
+	}
+
+	if (want_dtim != cfg->ps_nap.applied_dtim ||
+	    want_bcn_ret != cfg->ps_nap.applied_bcn_ret_ms)
+		brcmf_ps_nap_set_dtim(cfg, ifp, want_dtim, want_bcn_ret);
+
+	if (queried_dtim && cfg->ps_nap.applied_dtim == want_dtim &&
+	    cfg->ps_nap.applied_bcn_ret_ms == want_bcn_ret)
+		cfg->ps_nap.dtim_prd_valid = true;
+
+	if (want_ret != cfg->ps_nap.applied_ret_ms &&
+	    !brcmf_fil_iovar_int_set(ifp, "pm2_sleep_ret", want_ret))
+		cfg->ps_nap.applied_ret_ms = want_ret;
+
+	queue_delayed_work(system_power_efficient_wq, &cfg->ps_nap.work,
+			   msecs_to_jiffies(BRCMF_PS_NAP_SAMPLE_MS));
+out:
+	mutex_unlock(&cfg->ps_nap.lock);
+}
+
+/*
+ * Best-effort dynamic RX-chain power save (2x2 -> 1x1 SMPS during quiet
+ * windows). Probe via get first so unsupported firmware never errors.
+ */
+static void brcmf_set_rxchain_pwrsave(struct brcmf_if *ifp, bool enable)
+{
+	s32 rxchain_ps = 0;
+
+	if (brcmf_fil_iovar_int_get(ifp, "rxchain_pwrsave_enable", &rxchain_ps))
+		return;
+
+	if (enable) {
+		brcmf_fil_iovar_int_set(ifp, "rxchain_pwrsave_quiet_time", 10);
+		brcmf_fil_iovar_int_set(ifp, "rxchain_pwrsave_pps", 10);
+	}
+	brcmf_fil_iovar_int_set(ifp, "rxchain_pwrsave_enable", enable ? 1 : 0);
+}
+
 static s32
 brcmf_cfg80211_set_power_mgmt(struct wiphy *wiphy, struct net_device *ndev,
 			   bool enabled, s32 timeout)
 {
 	s32 pm;
 	s32 err = 0;
+	bool nap;
 	struct brcmf_cfg80211_info *cfg = wiphy_to_cfg(wiphy);
 	struct brcmf_if *ifp = netdev_priv(ndev);
 	struct brcmf_pub *drvr = cfg->pub;
@@ -3483,8 +3902,22 @@ brcmf_cfg80211_set_power_mgmt(struct wiphy *wiphy, struct net_device *ndev,
 	 * FW later while initializing the dongle
 	 */
 	cfg->pwr_save = enabled;
+	if (ifp->bsscfgidx == 0)
+		brcmf_ps_nap_stop(cfg, true);
 	if (!check_vif_up(ifp->vif)) {
-
+		if (ifp->bsscfgidx == 0 && enabled && timeout < 0 &&
+		    ifp->vif->wdev.iftype == NL80211_IFTYPE_STATION) {
+			mutex_lock(&cfg->ps_nap.lock);
+			cfg->ps_nap.armed = true;
+			cfg->ps_nap.applied_ret_ms = 0;
+			if (!cfg->ps_nap.applied_bcn_ret_ms)
+				cfg->ps_nap.applied_bcn_ret_ms = BRCMF_PS_NAP_BCN_RET_DEFAULT_MS;
+			if (!cfg->ps_nap.applied_dtim)
+				cfg->ps_nap.applied_dtim = 1;
+			cfg->ps_nap.idle_ticks = 0;
+			cfg->ps_nap.dtim_prd_valid = false;
+			mutex_unlock(&cfg->ps_nap.lock);
+		}
 		brcmf_dbg(INFO, "Device is not ready, storing the value in cfg_info struct\n");
 		goto done;
 	}
@@ -3504,11 +3937,33 @@ brcmf_cfg80211_set_power_mgmt(struct wiphy *wiphy, struct net_device *ndev,
 		else
 			bphy_err(drvr, "error (%d)\n", err);
 	}
+	if (ifp->bsscfgidx == 0)
+		brcmf_set_rxchain_pwrsave(ifp, pm == PM_FAST &&
+					  ifp->vif->wdev.iftype == NL80211_IFTYPE_STATION);
 
+	/* Nap only where the load can be watched: see BRCMF_PS_NAP_BUSY_FPS. */
+	nap = timeout < 0 && pm == PM_FAST && ifp->bsscfgidx == 0 &&
+	      ifp->vif->wdev.iftype == NL80211_IFTYPE_STATION;
 	err = brcmf_fil_iovar_int_set(ifp, "pm2_sleep_ret",
+				nap ? BRCMF_PS_NAP_TIMEOUT_MS :
 				min_t(u32, timeout, BRCMF_PS_MAX_TIMEOUT_MS));
-	if (err)
+	if (err) {
 		bphy_err(drvr, "Unable to set pm timeout, (%d)\n", err);
+	} else if (nap) {
+		mutex_lock(&cfg->ps_nap.lock);
+		cfg->ps_nap.applied_ret_ms = BRCMF_PS_NAP_TIMEOUT_MS;
+		if (!cfg->ps_nap.applied_bcn_ret_ms)
+			cfg->ps_nap.applied_bcn_ret_ms = BRCMF_PS_NAP_BCN_RET_DEFAULT_MS;
+		if (!cfg->ps_nap.applied_dtim)
+			cfg->ps_nap.applied_dtim = 1;
+		cfg->ps_nap.idle_ticks = 0;
+		cfg->ps_nap.dtim_prd_valid = false;
+		cfg->ps_nap.armed = true;
+		/* Going down already stopped the sampler: leave it to up. */
+		if (cfg->ps_nap.up)
+			brcmf_ps_nap_start(cfg);
+		mutex_unlock(&cfg->ps_nap.lock);
+	}
 
 done:
 	brcmf_dbg(TRACE, "Exit\n");
@@ -4314,6 +4769,652 @@ static s32 brcmf_wowl_nd_results(struct brcmf_if *ifp,
 
 #ifdef CONFIG_PM
 
+static int brcmf_lpas_eventmask_get(struct brcmf_if *ifp, u8 *mask,
+				    size_t mask_len)
+{
+	struct brcmf_eventmsgs_ext_le *eventmsgs;
+	size_t size;
+	int err;
+
+	if (!brcmf_feat_is_enabled(ifp, BRCMF_FEAT_EVENT_MSGS_EXT))
+		return brcmf_fil_iovar_data_get(ifp, "event_msgs", mask,
+						 mask_len);
+
+	size = sizeof(*eventmsgs) + mask_len;
+	eventmsgs = kzalloc(size, GFP_KERNEL);
+	if (!eventmsgs)
+		return -ENOMEM;
+
+	eventmsgs->version = EVENTMSGS_VER;
+	eventmsgs->command = EVENTMSGS_NONE;
+	eventmsgs->len = mask_len;
+	eventmsgs->maxgetsize = mask_len;
+	err = brcmf_fil_iovar_data_get(ifp, "event_msgs_ext", eventmsgs,
+					      size);
+	if (!err && eventmsgs->len < mask_len)
+		err = -EMSGSIZE;
+	if (!err)
+		memcpy(mask, eventmsgs->mask, mask_len);
+
+	kfree(eventmsgs);
+	return err;
+}
+
+static int brcmf_lpas_eventmask_set(struct brcmf_if *ifp, const u8 *mask,
+				    size_t mask_len)
+{
+	struct brcmf_eventmsgs_ext_le *eventmsgs;
+	size_t size;
+	int err;
+
+	if (!brcmf_feat_is_enabled(ifp, BRCMF_FEAT_EVENT_MSGS_EXT))
+		return brcmf_fil_iovar_data_set(ifp, "event_msgs", mask,
+						 mask_len);
+
+	size = sizeof(*eventmsgs) + mask_len;
+	eventmsgs = kzalloc(size, GFP_KERNEL);
+	if (!eventmsgs)
+		return -ENOMEM;
+
+	eventmsgs->version = EVENTMSGS_VER;
+	eventmsgs->command = EVENTMSGS_SET_MASK;
+	eventmsgs->len = mask_len;
+	memcpy(eventmsgs->mask, mask, mask_len);
+	err = brcmf_fil_iovar_data_set(ifp, "event_msgs_ext", eventmsgs,
+					      size);
+
+	kfree(eventmsgs);
+	return err;
+}
+
+static int brcmf_lpas_eventmask_enable(u8 *mask, size_t mask_len,
+				       enum brcmf_fweh_event_code event)
+{
+	if (event / 8 >= mask_len)
+		return -EOVERFLOW;
+
+	setbit(mask, event);
+	return 0;
+}
+
+static int brcmf_lpas_filter_add(struct brcmf_if *ifp, u32 id, u32 type,
+				 u32 offset, const u8 *mask, const u8 *pattern,
+				 size_t len)
+{
+	struct brcmf_pkt_filter_le *filter;
+	size_t head = offsetof(struct brcmf_pkt_filter_le,
+			       u.pattern.mask_and_pattern);
+	int err;
+
+	filter = kzalloc(head + 2 * len, GFP_KERNEL);
+	if (!filter)
+		return -ENOMEM;
+
+	filter->id = cpu_to_le32(id);
+	filter->type = cpu_to_le32(type);
+	filter->negate_match = cpu_to_le32(0);
+	filter->u.pattern.offset = cpu_to_le32(offset);
+	filter->u.pattern.size_bytes = cpu_to_le32(len);
+	/* mask_and_pattern[] is the protocol's variable-length wire tail:
+	 * len mask bytes followed by len pattern bytes.
+	 */
+	memcpy((u8 *)filter + head, mask, len);
+	memcpy((u8 *)filter + head + len, pattern, len);
+
+	err = brcmf_fil_iovar_data_set(ifp, "pkt_filter_add", filter,
+				       head + 2 * len);
+	kfree(filter);
+	return err;
+}
+
+static int brcmf_lpas_filter_enable(struct brcmf_if *ifp, u32 id, bool enable)
+{
+	struct brcmf_pkt_filter_enable_le filter = {
+		.id = cpu_to_le32(id),
+		.enable = cpu_to_le32(enable),
+	};
+
+	return brcmf_fil_iovar_data_set(ifp, "pkt_filter_enable", &filter,
+					 sizeof(filter));
+}
+
+static int brcmf_lpas_filter_remove(struct brcmf_if *ifp, u32 id)
+{
+	int err, ret;
+
+	ret = brcmf_lpas_filter_enable(ifp, id, false);
+	err = brcmf_fil_iovar_int_set(ifp, "pkt_filter_delete", id);
+	return ret ? ret : err;
+}
+
+/* Install one filter and enable it; on failure leave nothing behind. */
+static int brcmf_lpas_filter_install(struct brcmf_if *ifp, u32 id, u32 type,
+				     u32 offset, const u8 *mask,
+				     const u8 *pattern, size_t len)
+{
+	int err;
+
+	err = brcmf_lpas_filter_add(ifp, id, type, offset, mask, pattern, len);
+	if (err)
+		return err;
+	err = brcmf_lpas_filter_enable(ifp, id, true);
+	if (err)
+		brcmf_fil_iovar_int_set(ifp, "pkt_filter_delete", id);
+	return err;
+}
+
+static void brcmf_lpas_filter_track(struct brcmf_cfg80211_wowl *wowl, u32 id)
+{
+	if (!WARN_ON(wowl->n_lpas_filters >= BRCMF_LPAS_MAX_FILTERS))
+		wowl->lpas_filter_ids[wowl->n_lpas_filters++] = id;
+}
+
+static int brcmf_lpas_filters_remove(struct brcmf_if *ifp,
+				     struct brcmf_cfg80211_wowl *wowl)
+{
+	int i, err, ret = 0;
+
+	for (i = 0; i < wowl->n_lpas_filters; i++) {
+		err = brcmf_lpas_filter_remove(ifp, wowl->lpas_filter_ids[i]);
+		if (err && !ret)
+			ret = err;
+	}
+	wowl->n_lpas_filters = 0;
+	return ret;
+}
+
+/* One element of a pattern-list filter, matched with an all-ones mask. */
+struct brcmf_lpas_el {
+	u16 base;
+	u16 rel;
+	u16 len;
+	bool neg;
+	const void *data;
+};
+
+/* Install a type 2 filter that matches when every element matches. The
+ * offsets count from protocol headers the firmware finds itself, so IPv4
+ * options and the LLC/SNAP header of the 802.11 frame do not move them.
+ */
+static int brcmf_lpas_list_filter_install(struct brcmf_if *ifp, u32 id,
+					  const struct brcmf_lpas_el *el,
+					  int n)
+{
+	size_t head = offsetof(struct brcmf_pkt_filter_le, u);
+	struct brcmf_pkt_filter_listel_le *e;
+	struct brcmf_pkt_filter_list_le *list;
+	struct brcmf_pkt_filter_le *filter;
+	size_t size = sizeof(*list);
+	u8 *buf, *p;
+	int i, err;
+
+	for (i = 0; i < n; i++)
+		size += sizeof(*e) + 2 * el[i].len;
+
+	buf = kzalloc(head + size, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	filter = (struct brcmf_pkt_filter_le *)buf;
+	filter->id = cpu_to_le32(id);
+	filter->type = cpu_to_le32(BRCMF_PKT_FILTER_TYPE_PATTERN_LIST);
+	filter->negate_match = cpu_to_le32(0);
+
+	list = (struct brcmf_pkt_filter_list_le *)(buf + head);
+	list->list_cnt = n;
+	list->totsize = cpu_to_le16(size);
+	p = list->elements;
+	for (i = 0; i < n; i++) {
+		e = (struct brcmf_pkt_filter_listel_le *)p;
+		e->rel_offs = cpu_to_le16(el[i].rel);
+		e->base_offs = cpu_to_le16(el[i].base);
+		e->size_bytes = cpu_to_le16(el[i].len);
+		e->match_flags = cpu_to_le16(el[i].neg ?
+					     BRCMF_PKT_FILTER_MFLAG_NEG : 0);
+		memset(e->mask_and_data, 0xff, el[i].len);
+		memcpy(e->mask_and_data + el[i].len, el[i].data, el[i].len);
+		p += sizeof(*e) + 2 * el[i].len;
+	}
+
+	err = brcmf_fil_iovar_data_set(ifp, "pkt_filter_add", buf, head + size);
+	kfree(buf);
+	if (err)
+		return err;
+	err = brcmf_lpas_filter_enable(ifp, id, true);
+	if (err)
+		brcmf_fil_iovar_int_set(ifp, "pkt_filter_delete", id);
+	return err;
+}
+
+static int brcmf_lpas_own_ip4(struct net_device *ndev, __be32 *ip4, int max)
+{
+	const struct in_ifaddr *ifa;
+	struct in_device *in_dev;
+	int n = 0;
+
+	rcu_read_lock();
+	in_dev = __in_dev_get_rcu(ndev);
+	if (in_dev) {
+		in_dev_for_each_ifa_rcu(ifa, in_dev) {
+			if (n == max)
+				break;
+			ip4[n++] = ifa->ifa_local;
+		}
+	}
+	rcu_read_unlock();
+	return n;
+}
+
+/*
+ * On unicast frames the firmware matches only patterns near the
+ * headers: the whole magic sequence after the UDP header never matches,
+ * at a fixed offset or with the magic filter type. Unicast magic packets
+ * are matched instead by addressing and the start of the sequence: UDP
+ * to one of our addresses whose payload starts with six 0xff bytes and
+ * the station address, and the same start right after an EtherType
+ * 0x0842 header. Each filter is optional; an address the firmware has no
+ * room for only loses its unicast wake.
+ */
+static void brcmf_lpas_ucast_filters_install(struct brcmf_if *ifp,
+					     struct brcmf_cfg80211_wowl *wowl,
+					     const __be32 *ip4, int n_ip4)
+{
+	static const u8 ethertype_wol[] = { 0x08, 0x42 };
+	static const u8 proto_udp = IPPROTO_UDP;
+	u8 prefix[BRCMF_LPAS_MAGIC_PREFIX_LEN];
+	struct brcmf_lpas_el el[3];
+	int i, n = 0, err;
+	u32 id;
+
+	memset(prefix, 0xff, ETH_ALEN);
+	memcpy(prefix + ETH_ALEN, ifp->ndev->dev_addr, ETH_ALEN);
+
+	el[0] = (struct brcmf_lpas_el){ BRCMF_PKT_FILTER_BASE_ETH_H, 12,
+					sizeof(ethertype_wol), false,
+					ethertype_wol };
+	el[1] = (struct brcmf_lpas_el){ BRCMF_PKT_FILTER_BASE_ETH_D, 0,
+					sizeof(prefix), false, prefix };
+	err = brcmf_lpas_list_filter_install(ifp,
+					     BRCMF_LPAS_MAGIC_ETH_FILTER_ID,
+					     el, 2);
+	if (!err) {
+		brcmf_lpas_filter_track(wowl, BRCMF_LPAS_MAGIC_ETH_FILTER_ID);
+		n++;
+	}
+
+	el[2] = (struct brcmf_lpas_el){ BRCMF_PKT_FILTER_BASE_UDP_D, 0,
+					sizeof(prefix), false, prefix };
+
+	for (i = 0; i < n_ip4; i++) {
+		id = BRCMF_LPAS_IP4_FILTER_ID + i;
+		/* IPv4 destination address, then protocol. */
+		el[0] = (struct brcmf_lpas_el){ BRCMF_PKT_FILTER_BASE_IP4_H, 16,
+						4, false, &ip4[i] };
+		el[1] = (struct brcmf_lpas_el){ BRCMF_PKT_FILTER_BASE_IP4_H, 9,
+						1, false, &proto_udp };
+		err = brcmf_lpas_list_filter_install(ifp, id, el, 3);
+		if (err)
+			break;
+		brcmf_lpas_filter_track(wowl, id);
+		n++;
+	}
+
+	for (i = 0; i < ifp->ipv6addr_idx && i < NDOL_MAX_ENTRIES; i++) {
+		id = BRCMF_LPAS_IP6_FILTER_ID + i;
+		/* IPv6 destination address, then next header. */
+		el[0] = (struct brcmf_lpas_el){ BRCMF_PKT_FILTER_BASE_IP6_H, 24,
+						sizeof(struct in6_addr), false,
+						&ifp->ipv6_addr_tbl[i] };
+		el[1] = (struct brcmf_lpas_el){ BRCMF_PKT_FILTER_BASE_IP6_H, 6,
+						1, false, &proto_udp };
+		err = brcmf_lpas_list_filter_install(ifp, id, el, 3);
+		if (err)
+			break;
+		brcmf_lpas_filter_track(wowl, id);
+		n++;
+	}
+
+	brcmf_dbg(INFO, "%d unicast magic filters (%d IPv4, %d IPv6 addresses)\n",
+		  n, n_ip4, ifp->ipv6addr_idx);
+}
+
+/*
+ * Forward-on-match filters decide which frames reach (and so wake) the
+ * host during the associated sleep. "any" passes every unicast frame
+ * with a fixed-offset pattern filter, as public DHD's minimal suspend
+ * policy does. A magic-packet trigger uses the firmware's magic pattern
+ * filter for broadcast frames, which matches the sequence at the given
+ * offset or anywhere later, so one filter from the start of the Ethernet
+ * payload covers UDP over IPv4 and IPv6 and EtherType 0x0842; unicast
+ * magic packets get the address filters above. ARP, neighbour discovery
+ * and ICMP echo are answered by their offloads.
+ */
+static int brcmf_lpas_filters_install(struct brcmf_if *ifp,
+				      struct cfg80211_wowlan *trig,
+				      struct brcmf_cfg80211_wowl *wowl,
+				      const __be32 *ip4, int n_ip4)
+{
+	static const u8 ucast_mask[] = { 0x01 }, ucast_pattern[] = { 0x00 };
+	u8 mask[BRCMF_LPAS_MAGIC_LEN], magic[BRCMF_LPAS_MAGIC_LEN];
+	int i, err;
+
+	if (trig->any) {
+		err = brcmf_lpas_filter_install(ifp,
+						BRCMF_LPAS_UNICAST_FILTER_ID,
+						BRCMF_LPAS_PKT_FILTER_PATTERN, 0,
+						ucast_mask, ucast_pattern, 1);
+		if (err)
+			return err;
+		brcmf_lpas_filter_track(wowl, BRCMF_LPAS_UNICAST_FILTER_ID);
+		return 0;
+	}
+
+	memset(mask, 0xff, sizeof(mask));
+	memset(magic, 0xff, ETH_ALEN);
+	for (i = 1; i <= 16; i++)
+		memcpy(magic + i * ETH_ALEN, ifp->ndev->dev_addr, ETH_ALEN);
+
+	err = brcmf_lpas_filter_install(ifp, BRCMF_LPAS_MAGIC_FILTER_ID,
+					BRCMF_LPAS_PKT_FILTER_MAGIC, ETH_HLEN,
+					mask, magic, sizeof(magic));
+	if (err)
+		return err;
+	brcmf_lpas_filter_track(wowl, BRCMF_LPAS_MAGIC_FILTER_ID);
+
+	brcmf_lpas_ucast_filters_install(ifp, wowl, ip4, n_ip4);
+	return 0;
+}
+
+/*
+ * Power save of the associated sleep: PM_FAST, listening to every DTIM
+ * beacon and staying awake long enough after one for the buffered
+ * broadcast frames, so a single broadcast magic packet reaches the
+ * firmware. The firmware keeps its own value for any it does not know.
+ */
+static const struct {
+	const char *name;
+	u32 val;
+} brcmf_lpas_sleep_params[] = {
+	{ "bcn_li_dtim", 1 },
+	{ "bcn_li_bcn", 0 },
+	{ "pm2_sleep_ret", 15 },
+	{ "pm2_bcn_sleep_ret", 50 },
+	{ "pm_bcmc_wait", 65000 },
+	{ "pm_bcmc_moredata_wait", 30000 },
+};
+
+static_assert(ARRAY_SIZE(brcmf_lpas_sleep_params) <=
+	      BRCMF_LPAS_MAX_SLEEP_PARAMS);
+
+static void brcmf_lpas_sleep_params_set(struct brcmf_if *ifp,
+					struct brcmf_cfg80211_wowl *wowl)
+{
+	int i;
+
+	wowl->sleep_params_set = 0;
+	for (i = 0; i < ARRAY_SIZE(brcmf_lpas_sleep_params); i++) {
+		if (brcmf_fil_iovar_int_get(ifp, brcmf_lpas_sleep_params[i].name,
+					    &wowl->pre_sleep_params[i]))
+			continue;
+		if (brcmf_fil_iovar_int_set(ifp, brcmf_lpas_sleep_params[i].name,
+					    brcmf_lpas_sleep_params[i].val))
+			continue;
+		__set_bit(i, &wowl->sleep_params_set);
+	}
+}
+
+static int brcmf_lpas_sleep_params_restore(struct brcmf_if *ifp,
+					   struct brcmf_cfg80211_wowl *wowl)
+{
+	int i, err, ret = 0;
+
+	for (i = 0; i < ARRAY_SIZE(brcmf_lpas_sleep_params); i++) {
+		if (!test_and_clear_bit(i, &wowl->sleep_params_set))
+			continue;
+		err = brcmf_fil_iovar_int_set(ifp,
+					      brcmf_lpas_sleep_params[i].name,
+					      wowl->pre_sleep_params[i]);
+		if (err && !ret)
+			ret = err;
+	}
+	return ret;
+}
+
+/* Answer ICMP echo to our IPv4 address in the firmware, if it can. */
+static void brcmf_lpas_icmp_offload(struct brcmf_if *ifp,
+				    struct brcmf_cfg80211_wowl *wowl,
+				    const __be32 *ip4, int n_ip4)
+{
+	wowl->icmp_changed = false;
+	if (!n_ip4 || brcmf_fil_iovar_int_get(ifp, "icmp", &wowl->pre_icmp))
+		return;
+	if (brcmf_fil_iovar_data_set(ifp, "icmp_hostip", &ip4[0],
+				     sizeof(ip4[0])))
+		return;
+	if (brcmf_fil_iovar_int_set(ifp, "icmp", 1))
+		return;
+	wowl->icmp_changed = true;
+}
+
+static int brcmf_lpas_icmp_restore(struct brcmf_if *ifp,
+				   struct brcmf_cfg80211_wowl *wowl)
+{
+	if (!wowl->icmp_changed)
+		return 0;
+	wowl->icmp_changed = false;
+	return brcmf_fil_iovar_int_set(ifp, "icmp", wowl->pre_icmp);
+}
+
+static void brcmf_lpas_restore_offloads(struct brcmf_if *ifp,
+					struct brcmf_cfg80211_wowl *wowl)
+{
+	brcmf_fil_iovar_int_set(ifp, "ndoe", wowl->pre_ndoe);
+	brcmf_fil_iovar_int_set(ifp, "arpoe", wowl->pre_arpoe);
+	brcmf_fil_iovar_int_set(ifp, "arp_ol", wowl->pre_arp_ol);
+}
+
+static int brcmf_restore_lpas(struct brcmf_cfg80211_info *cfg,
+			      struct brcmf_if *ifp)
+{
+	struct brcmf_cfg80211_wowl *wowl = &cfg->wowl;
+	int err, ret = 0;
+
+#define BRCMF_LPAS_RESTORE(_expr) do { \
+	err = (_expr); \
+	if (err && !ret) \
+		ret = err; \
+} while (0)
+
+	BRCMF_LPAS_RESTORE(brcmf_fil_iovar_int_set(ifp, "lpas", 0));
+	BRCMF_LPAS_RESTORE(brcmf_lpas_eventmask_set(ifp,
+						    wowl->lpas_event_mask,
+						    wowl->lpas_event_mask_len));
+	BRCMF_LPAS_RESTORE(brcmf_fil_iovar_int_set(ifp, "nolinkup",
+						      wowl->pre_nolinkup));
+	BRCMF_LPAS_RESTORE(brcmf_fil_iovar_int_set(ifp, "pkt_filter_mode",
+						      wowl->pre_pkt_filter_mode));
+	BRCMF_LPAS_RESTORE(brcmf_lpas_filters_remove(ifp, wowl));
+	BRCMF_LPAS_RESTORE(brcmf_lpas_icmp_restore(ifp, wowl));
+	BRCMF_LPAS_RESTORE(brcmf_fil_iovar_int_set(ifp, "ndoe",
+						      wowl->pre_ndoe));
+	BRCMF_LPAS_RESTORE(brcmf_fil_iovar_int_set(ifp, "arpoe",
+						      wowl->pre_arpoe));
+	BRCMF_LPAS_RESTORE(brcmf_fil_iovar_int_set(ifp, "arp_ol",
+						      wowl->pre_arp_ol));
+	BRCMF_LPAS_RESTORE(brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_PM,
+						    wowl->pre_pmmode));
+	BRCMF_LPAS_RESTORE(brcmf_lpas_sleep_params_restore(ifp, wowl));
+
+#undef BRCMF_LPAS_RESTORE
+
+	brcmf_bus_wowl_config(cfg->pub->bus_if, false);
+	kfree(wowl->lpas_event_mask);
+	wowl->lpas_event_mask = NULL;
+	wowl->lpas_event_mask_len = 0;
+	wowl->lpas = false;
+	wowl->active = false;
+
+	if (ret)
+		bphy_err(cfg->pub, "LPAS restore failed (%d)\n", ret);
+	return ret;
+}
+
+static int brcmf_configure_lpas(struct brcmf_cfg80211_info *cfg,
+				struct brcmf_if *ifp,
+				struct cfg80211_wowlan *trig)
+{
+	struct brcmf_cfg80211_wowl *wowl = &cfg->wowl;
+	u8 *saved_mask = NULL, *sleep_mask = NULL;
+	size_t mask_len = cfg->pub->fweh->event_mask_len;
+	bool offloads_changed = false;
+	bool filter_mode_changed = false;
+	bool nolinkup_changed = false;
+	bool events_changed = false;
+	bool pm_changed = false;
+	bool lpas_attempted = false;
+	__be32 ip4[BRCMF_LPAS_MAX_IP4];
+	int n_ip4, err;
+
+	if (!test_bit(BRCMF_VIF_STATUS_CONNECTED, &ifp->vif->sme_state)) {
+		err = -ENOTCONN;
+		goto fail;
+	}
+	if (brcmf_is_apmode_operating(cfg->wiphy)) {
+		err = -EOPNOTSUPP;
+		goto fail;
+	}
+
+	err = brcmf_fil_cmd_int_get(ifp, BRCMF_C_GET_PM, &wowl->pre_pmmode);
+	if (err)
+		goto fail;
+	err = brcmf_fil_iovar_int_get(ifp, "arp_ol", &wowl->pre_arp_ol);
+	if (err)
+		goto fail;
+	err = brcmf_fil_iovar_int_get(ifp, "arpoe", &wowl->pre_arpoe);
+	if (err)
+		goto fail;
+	err = brcmf_fil_iovar_int_get(ifp, "ndoe", &wowl->pre_ndoe);
+	if (err)
+		goto fail;
+	err = brcmf_fil_iovar_int_get(ifp, "nolinkup", &wowl->pre_nolinkup);
+	if (err)
+		goto fail;
+	err = brcmf_fil_iovar_int_get(ifp, "pkt_filter_mode",
+					&wowl->pre_pkt_filter_mode);
+	if (err)
+		goto fail;
+
+	saved_mask = kzalloc(mask_len, GFP_KERNEL);
+	sleep_mask = kzalloc(mask_len, GFP_KERNEL);
+	if (!saved_mask || !sleep_mask) {
+		err = -ENOMEM;
+		goto fail;
+	}
+	err = brcmf_lpas_eventmask_get(ifp, saved_mask, mask_len);
+	if (err)
+		goto fail;
+	/*
+	 * Every event the firmware sends during the sleep is an interrupt and
+	 * so a wake: keep only the link loss and supplicant events.
+	 */
+	err = brcmf_lpas_eventmask_enable(sleep_mask, mask_len, BRCMF_E_LINK);
+	if (err)
+		goto fail;
+	err = brcmf_lpas_eventmask_enable(sleep_mask, mask_len,
+					  BRCMF_E_DEAUTH);
+	if (err)
+		goto fail;
+	err = brcmf_lpas_eventmask_enable(sleep_mask, mask_len,
+					  BRCMF_E_DEAUTH_IND);
+	if (err)
+		goto fail;
+	err = brcmf_lpas_eventmask_enable(sleep_mask, mask_len,
+					  BRCMF_E_DISASSOC_IND);
+	if (err)
+		goto fail;
+	err = brcmf_lpas_eventmask_enable(sleep_mask, mask_len,
+					  BRCMF_E_PSK_SUP);
+	if (err)
+		goto fail;
+
+	n_ip4 = brcmf_lpas_own_ip4(ifp->ndev, ip4, ARRAY_SIZE(ip4));
+
+	pm_changed = true;
+	brcmf_lpas_sleep_params_set(ifp, wowl);
+	err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_PM, PM_FAST);
+	if (err)
+		goto rollback;
+
+	offloads_changed = true;
+	err = brcmf_configure_arp_nd_offload(ifp, true);
+	if (err)
+		goto rollback;
+	brcmf_lpas_icmp_offload(ifp, wowl, ip4, n_ip4);
+
+	err = brcmf_fil_iovar_int_set(ifp, "pkt_filter_mode",
+					   BRCMF_LPAS_PKT_FILTER_MODE);
+	if (err)
+		goto rollback;
+	filter_mode_changed = true;
+
+	/* The firmware arms a sleep filter as a host-wake source only when it
+	 * is added and enabled while LPAS is already on.
+	 */
+	lpas_attempted = true;
+	err = brcmf_fil_iovar_int_set(ifp, "lpas", 1);
+	if (err)
+		goto rollback;
+
+	err = brcmf_lpas_filters_install(ifp, trig, wowl, ip4, n_ip4);
+	if (err)
+		goto rollback;
+
+	err = brcmf_fil_iovar_int_set(ifp, "nolinkup", 1);
+	if (err)
+		goto rollback;
+	nolinkup_changed = true;
+	err = brcmf_lpas_eventmask_set(ifp, sleep_mask, mask_len);
+	if (err)
+		goto rollback;
+	events_changed = true;
+
+	wowl->lpas_event_mask = saved_mask;
+	wowl->lpas_event_mask_len = mask_len;
+	wowl->lpas = true;
+	wowl->active = true;
+	brcmf_bus_wowl_config(cfg->pub->bus_if, true);
+	kfree(sleep_mask);
+	return 0;
+
+rollback:
+	if (lpas_attempted)
+		brcmf_fil_iovar_int_set(ifp, "lpas", 0);
+	if (events_changed)
+		brcmf_lpas_eventmask_set(ifp, saved_mask, mask_len);
+	if (nolinkup_changed)
+		brcmf_fil_iovar_int_set(ifp, "nolinkup", wowl->pre_nolinkup);
+	if (filter_mode_changed)
+		brcmf_fil_iovar_int_set(ifp, "pkt_filter_mode",
+					wowl->pre_pkt_filter_mode);
+	brcmf_lpas_filters_remove(ifp, wowl);
+	if (offloads_changed) {
+		brcmf_lpas_icmp_restore(ifp, wowl);
+		brcmf_lpas_restore_offloads(ifp, wowl);
+	}
+	if (pm_changed) {
+		brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_PM, wowl->pre_pmmode);
+		brcmf_lpas_sleep_params_restore(ifp, wowl);
+	}
+fail:
+	kfree(sleep_mask);
+	kfree(saved_mask);
+	wowl->lpas = false;
+	wowl->active = false;
+	bphy_err(cfg->pub, "LPAS setup failed (%d), using disconnect fallback\n",
+		 err);
+	return err;
+}
+
 static void brcmf_report_wowl_wakeind(struct wiphy *wiphy, struct brcmf_if *ifp)
 {
 	struct brcmf_cfg80211_info *cfg = wiphy_to_cfg(wiphy);
@@ -4385,6 +5486,19 @@ static void brcmf_report_wowl_wakeind(struct wiphy *wiphy, struct brcmf_if *ifp)
 
 #else
 
+static int brcmf_restore_lpas(struct brcmf_cfg80211_info *cfg,
+			      struct brcmf_if *ifp)
+{
+	return -EOPNOTSUPP;
+}
+
+static int brcmf_configure_lpas(struct brcmf_cfg80211_info *cfg,
+				struct brcmf_if *ifp,
+				struct cfg80211_wowlan *trig)
+{
+	return -EOPNOTSUPP;
+}
+
 static void brcmf_report_wowl_wakeind(struct wiphy *wiphy, struct brcmf_if *ifp)
 {
 }
@@ -4398,10 +5512,21 @@ static s32 brcmf_cfg80211_resume(struct wiphy *wiphy)
 	struct brcmf_cfg80211_info *cfg = wiphy_to_cfg(wiphy);
 	struct net_device *ndev = cfg_to_ndev(cfg);
 	struct brcmf_if *ifp = netdev_priv(ndev);
+	s32 err = 0;
 
 	brcmf_dbg(TRACE, "Enter\n");
 
+	/* Radio stayed off across a dark wake; do not touch dead firmware. */
+	if (cfg->pub->bus_if->dark_held)
+		return 0;
+
 	if (cfg->wowl.active) {
+		if (cfg->wowl.lpas) {
+			cfg80211_report_wowlan_wakeup(&ifp->vif->wdev, NULL,
+						GFP_KERNEL);
+			err = brcmf_restore_lpas(cfg, ifp);
+			goto out;
+		}
 		brcmf_report_wowl_wakeind(wiphy, ifp);
 		brcmf_fil_iovar_int_set(ifp, "wowl_clear", 0);
 		brcmf_config_wowl_pattern(ifp, "clr", NULL, 0, NULL, 0);
@@ -4409,6 +5534,7 @@ static s32 brcmf_cfg80211_resume(struct wiphy *wiphy)
 			brcmf_configure_arp_nd_offload(ifp, true);
 		brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_PM,
 				      cfg->wowl.pre_pmmode);
+		brcmf_bus_wowl_config(cfg->pub->bus_if, false);
 		cfg->wowl.active = false;
 		if (cfg->wowl.nd_enabled) {
 			brcmf_cfg80211_sched_scan_stop(cfg->wiphy, ifp->ndev, 0);
@@ -4417,26 +5543,121 @@ static s32 brcmf_cfg80211_resume(struct wiphy *wiphy)
 					    brcmf_notify_sched_scan_results);
 			cfg->wowl.nd_enabled = false;
 		}
+	} else if (ifp->vif &&
+		   ifp->vif->wdev.iftype == NL80211_IFTYPE_STATION &&
+		   test_bit(BRCMF_VIF_STATUS_READY, &ifp->vif->sme_state)) {
+		u32 pm_mode;
+		int pm_err;
+		bool pending, was_canceling;
+
+		/* Keep the configured power mode across wireless reinitialization. */
+		pm_err = brcmf_fil_cmd_int_get(ifp, BRCMF_C_GET_PM, &pm_mode);
+		if (pm_err) {
+			if (!cfg->radio_downed) {
+				err = pm_err;
+				goto out;
+			}
+			err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_UP, 1);
+			if (!err)
+				cfg->radio_downed = false;
+			err = err ?: pm_err;
+			goto out;
+		}
+		/*
+		 * DOWN ends any firmware join. Ignore that join's events from here,
+		 * and let the next connect admit a replacement only once none is
+		 * still queued (brcmf_cancel_pending_join()).
+		 */
+		pending = test_bit(BRCMF_VIF_STATUS_CONNECTING, &ifp->vif->sme_state);
+		was_canceling = brcmf_join_canceling(ifp->vif);
+		if (pending || was_canceling) {
+			reinit_completion(&ifp->vif->join_cancel_done);
+			brcmf_set_join_canceling(ifp->vif, true);
+		}
+		err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_DOWN, 1);
+		if (err) {
+			/* No DOWN, so the join was not ended: stop ignoring its events. */
+			if (!was_canceling)
+				brcmf_set_join_canceling(ifp->vif, false);
+			goto out;
+		}
+		if (brcmf_join_canceling(ifp->vif))
+			ifp->vif->join_reset = true;
+		if (pending &&
+		    test_and_clear_bit(BRCMF_VIF_STATUS_CONNECTING,
+				       &ifp->vif->sme_state)) {
+			struct cfg80211_connect_resp_params failed = {
+				.status = WLAN_STATUS_AUTH_TIMEOUT,
+			};
+
+			cfg80211_connect_done(ifp->ndev, &failed, GFP_KERNEL);
+		}
+		err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_UP, 1);
+		if (err)
+			goto out;
+		cfg->radio_downed = false;
+		err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_PM, pm_mode);
+		brcmf_dbg(CONN, "wireless reinit pm=%u result=%d\n", pm_mode,
+			  err);
+	} else if (cfg->radio_downed) {
+		u32 pm_mode;
+		int pm_err;
+
+		pm_err = brcmf_fil_cmd_int_get(ifp, BRCMF_C_GET_PM, &pm_mode);
+		err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_UP, 1);
+		if (err)
+			goto out;
+		cfg->radio_downed = false;
+		if (!pm_err) {
+			err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_PM, pm_mode);
+			brcmf_dbg(CONN, "wireless radio up pm=%u result=%d\n", pm_mode,
+				  err);
+		} else {
+			err = pm_err;
+		}
 	}
+out:
 	cfg->suspended = false;
+	/* LPAS or a firmware reset may have changed pm2_sleep_ret. */
+	mutex_lock(&cfg->ps_nap.lock);
+	brcmf_ps_nap_resync(cfg, ifp);
+	mutex_unlock(&cfg->ps_nap.lock);
 	brcmf_cfg80211_update_country(cfg);
-	return 0;
+	return err;
 }
 
-static void brcmf_configure_wowl(struct brcmf_cfg80211_info *cfg,
-				 struct brcmf_if *ifp,
-				 struct cfg80211_wowlan *wowl)
+static int brcmf_keepalive_start(struct brcmf_if *ifp,
+				 unsigned int interval);
+
+static int brcmf_configure_wowl(struct brcmf_cfg80211_info *cfg,
+				struct brcmf_if *ifp,
+				struct cfg80211_wowlan *wowl)
 {
+	struct brcmf_pub *drvr = cfg->pub;
 	u32 wowl_config;
 	struct brcmf_wowl_wakeind_le wowl_wakeind;
+	bool arp_nd_disabled = false;
+	bool pm_saved = false;
+	int err;
 	u32 i;
 
 	brcmf_dbg(TRACE, "Suspend, wowl config.\n");
 
-	if (!brcmf_feat_is_enabled(ifp, BRCMF_FEAT_WOWL_ARP_ND))
-		brcmf_configure_arp_nd_offload(ifp, false);
-	brcmf_fil_cmd_int_get(ifp, BRCMF_C_GET_PM, &cfg->wowl.pre_pmmode);
-	brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_PM, PM_MAX);
+	if (!brcmf_feat_is_enabled(ifp, BRCMF_FEAT_WOWL_ARP_ND)) {
+		err = brcmf_configure_arp_nd_offload(ifp, false);
+		if (err)
+			goto fail;
+		arp_nd_disabled = true;
+	}
+
+	err = brcmf_fil_cmd_int_get(ifp, BRCMF_C_GET_PM,
+					&cfg->wowl.pre_pmmode);
+	if (err)
+		goto fail;
+	pm_saved = true;
+	err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_PM, PM_MAX);
+	if (err)
+		goto fail;
 
 	wowl_config = 0;
 	if (wowl->disconnect)
@@ -4446,24 +5667,34 @@ static void brcmf_configure_wowl(struct brcmf_cfg80211_info *cfg,
 	if ((wowl->patterns) && (wowl->n_patterns)) {
 		wowl_config |= BRCMF_WOWL_NET;
 		for (i = 0; i < wowl->n_patterns; i++) {
-			brcmf_config_wowl_pattern(ifp, "add",
+			err = brcmf_config_wowl_pattern(ifp, "add",
 				(u8 *)wowl->patterns[i].pattern,
 				wowl->patterns[i].pattern_len,
 				(u8 *)wowl->patterns[i].mask,
 				wowl->patterns[i].pkt_offset);
+			if (err)
+				goto fail;
 		}
 	}
 	if (wowl->nd_config) {
-		brcmf_cfg80211_sched_scan_start(cfg->wiphy, ifp->ndev,
-						wowl->nd_config);
+		err = brcmf_cfg80211_sched_scan_start(cfg->wiphy, ifp->ndev,
+						       wowl->nd_config);
+		if (err)
+			goto fail;
 		wowl_config |= BRCMF_WOWL_PFN_FOUND;
 
 		cfg->wowl.nd_data_completed = false;
-		cfg->wowl.nd_enabled = true;
 		/* Now reroute the event for PFN to the wowl function. */
 		brcmf_fweh_unregister(cfg->pub, BRCMF_E_PFN_NET_FOUND);
-		brcmf_fweh_register(cfg->pub, BRCMF_E_PFN_NET_FOUND,
-				    brcmf_wowl_nd_results);
+		err = brcmf_fweh_register(cfg->pub, BRCMF_E_PFN_NET_FOUND,
+					  brcmf_wowl_nd_results);
+		if (err) {
+			brcmf_fweh_register(cfg->pub, BRCMF_E_PFN_NET_FOUND,
+					    brcmf_notify_sched_scan_results);
+			brcmf_cfg80211_sched_scan_stop(cfg->wiphy, ifp->ndev, 0);
+			goto fail;
+		}
+		cfg->wowl.nd_enabled = true;
 	}
 	if (wowl->gtk_rekey_failure)
 		wowl_config |= BRCMF_WOWL_GTK_FAILURE;
@@ -4471,12 +5702,47 @@ static void brcmf_configure_wowl(struct brcmf_cfg80211_info *cfg,
 		wowl_config |= BRCMF_WOWL_UNASSOC;
 
 	memcpy(&wowl_wakeind, "clear", 6);
-	brcmf_fil_iovar_data_set(ifp, "wowl_wakeind", &wowl_wakeind,
-				 sizeof(wowl_wakeind));
-	brcmf_fil_iovar_int_set(ifp, "wowl", wowl_config);
-	brcmf_fil_iovar_int_set(ifp, "wowl_activate", 1);
+	err = brcmf_fil_iovar_data_set(ifp, "wowl_wakeind", &wowl_wakeind,
+				       sizeof(wowl_wakeind));
+	if (err)
+		goto fail;
+	err = brcmf_fil_iovar_int_set(ifp, "wowl", wowl_config);
+	if (err)
+		goto fail;
+	err = brcmf_fil_iovar_int_set(ifp, "wowl_activate", 1);
+	if (err)
+		goto fail;
+	err = brcmf_keepalive_start(ifp, 30);
+	if (err)
+		goto fail;
 	brcmf_bus_wowl_config(cfg->pub->bus_if, true);
 	cfg->wowl.active = true;
+	return 0;
+
+fail:
+	/* Undo partial setup before asking cfg80211 to take its normal
+	 * disconnect path. Rollback is best effort; the setup error is the
+	 * reason retention was refused.
+	 */
+	brcmf_bus_wowl_config(cfg->pub->bus_if, false);
+	brcmf_fil_iovar_int_set(ifp, "wowl_clear", 0);
+	brcmf_config_wowl_pattern(ifp, "clr", NULL, 0, NULL, 0);
+	if (cfg->wowl.nd_enabled) {
+		brcmf_cfg80211_sched_scan_stop(cfg->wiphy, ifp->ndev, 0);
+		brcmf_fweh_unregister(cfg->pub, BRCMF_E_PFN_NET_FOUND);
+		brcmf_fweh_register(cfg->pub, BRCMF_E_PFN_NET_FOUND,
+				    brcmf_notify_sched_scan_results);
+		cfg->wowl.nd_enabled = false;
+	}
+	if (pm_saved)
+		brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_PM,
+				      cfg->wowl.pre_pmmode);
+	if (arp_nd_disabled)
+		brcmf_configure_arp_nd_offload(ifp, true);
+	cfg->wowl.active = false;
+	bphy_err(drvr, "WoWLAN setup failed (%d), using disconnect fallback\n",
+		 err);
+	return err;
 }
 
 static int brcmf_keepalive_start(struct brcmf_if *ifp, unsigned int interval)
@@ -4504,8 +5770,16 @@ static s32 brcmf_cfg80211_suspend(struct wiphy *wiphy,
 	struct net_device *ndev = cfg_to_ndev(cfg);
 	struct brcmf_if *ifp = netdev_priv(ndev);
 	struct brcmf_cfg80211_vif *vif;
+	int err;
 
 	brcmf_dbg(TRACE, "Enter\n");
+
+	/* LPAS owns pm2_sleep_ret until resume re-arms the nap sampler. */
+	cancel_delayed_work_sync(&cfg->ps_nap.work);
+
+	/* Still suspended from before a dark wake; keep firmware untouched. */
+	if (cfg->pub->bus_if->dark_held)
+		goto exit;
 
 	/* if the primary net_device is not READY there is nothing
 	 * we can do but pray resume goes smoothly.
@@ -4521,6 +5795,20 @@ static s32 brcmf_cfg80211_suspend(struct wiphy *wiphy,
 	if (test_bit(BRCMF_SCAN_STATUS_BUSY, &cfg->scan_status))
 		brcmf_abort_scanning(cfg);
 
+	/* An in-band MSI cannot wake the host once the link goes down, so
+	 * refuse WoWLAN for a deeper sleep than suspend-to-idle instead of
+	 * failing the whole system suspend. cfg80211 then leaves every
+	 * interface (AP and P2P-GO included) and suspends again without it.
+	 */
+	if (wowl && cfg->pub->bus_if->wowl_s2idle_only &&
+	    !cfg->pub->bus_if->wowl_deep_relay &&
+	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE) {
+		bphy_info_once(cfg->pub,
+			       "WoWLAN wakes only from suspend-to-idle here, sleeping without it\n");
+		cfg->scan_status = 0;
+		return 1;
+	}
+
 	if (wowl == NULL) {
 		brcmf_bus_wowl_config(cfg->pub->bus_if, false);
 		list_for_each_entry(vif, &cfg->vif_list, list) {
@@ -4530,22 +5818,51 @@ static s32 brcmf_cfg80211_suspend(struct wiphy *wiphy,
 			 * disassociate from AP to save power while system is
 			 * in suspended state
 			 */
-			brcmf_link_down(vif, WLAN_REASON_UNSPECIFIED, true);
+			reinit_completion(&vif->link_down);
 			/* Make sure WPA_Supplicant receives all the event
 			 * generated due to DISASSOC call to the fw to keep
-			 * the state fw and WPA_Supplicant state consistent
+			 * the state fw and WPA_Supplicant state consistent:
+			 * wait for the firmware's link down, at most 500 ms.
+			 * An interface that sent no DISASSOC has none coming.
 			 */
-			brcmf_delay(500);
+			if (brcmf_link_down(vif, WLAN_REASON_UNSPECIFIED, true) &&
+			    !wait_for_completion_timeout(&vif->link_down,
+							 msecs_to_jiffies(500)))
+				brcmf_dbg(INFO, "no link down event after the DISASSOC\n");
 		}
 		/* Configure MPC */
 		brcmf_set_mpc(ifp, 1);
 
-	} else {
-		/* Configure WOWL parameters */
-		brcmf_configure_wowl(cfg, ifp, wowl);
+		/*
+		 * Bring the firmware radio down when sleeping without WoWLAN
+		 * so an un-aborted background scan cannot keep emitting events
+		 * or assert the host wake line across S2R commit. Record this
+		 * so brcmf_cfg80211_resume() brings the radio back up for any
+		 * interface type (including non-station s2idle).
+		 */
+		cfg->radio_downed = false;
+		if (!brcmf_fil_cmd_int_set(ifp, BRCMF_C_DOWN, 1))
+			cfg->radio_downed = true;
 
-		/* Prevent disassociation due to inactivity with keep-alive */
-		brcmf_keepalive_start(ifp, 30);
+	} else if (brcmf_feat_is_enabled(ifp, BRCMF_FEAT_WOWL)) {
+		/* Configure WOWL parameters */
+		err = brcmf_configure_wowl(cfg, ifp, wowl);
+		if (err) {
+			cfg->scan_status = 0;
+			return 1;
+		}
+	} else if (brcmf_feat_is_enabled(ifp, BRCMF_FEAT_LPAS) &&
+		   cfg->pub->bus_if->wowl_transport &&
+		   cfg->pub->bus_if->wowl_wake &&
+		   (wowl->any || wowl->magic_pkt)) {
+		err = brcmf_configure_lpas(cfg, ifp, wowl);
+		if (err) {
+			cfg->scan_status = 0;
+			return 1;
+		}
+	} else {
+		cfg->scan_status = 0;
+		return 1;
 	}
 
 exit:
@@ -5970,6 +7287,7 @@ static int brcmf_cfg80211_get_channel(struct wiphy *wiphy,
 	struct net_device *ndev = wdev->netdev;
 	struct brcmf_pub *drvr = cfg->pub;
 	struct brcmu_chan ch;
+	struct brcmf_if *ifp;
 	enum nl80211_band band = 0;
 	enum nl80211_chan_width width = 0;
 	u32 chanspec;
@@ -5978,7 +7296,17 @@ static int brcmf_cfg80211_get_channel(struct wiphy *wiphy,
 	if (!ndev || drvr->bus_if->state != BRCMF_BUS_UP)
 		return -ENODEV;
 
-	err = brcmf_fil_iovar_int_get(netdev_priv(ndev), "chanspec", &chanspec);
+	/* AWDL has no operating channel: the firmware moves the interface
+	 * through its availability-window channel sequence, and the AWDL
+	 * bsscfg rejects the chanspec query. Report no channel, as for an
+	 * interface that is not on one, rather than logging an error each
+	 * time nl80211 describes awdl0 (its removal notification does).
+	 */
+	ifp = netdev_priv(ndev);
+	if (ifp->is_awdl)
+		return -ENODATA;
+
+	err = brcmf_fil_iovar_int_get(ifp, "chanspec", &chanspec);
 	if (err) {
 		bphy_err(drvr, "chanspec failed (%d)\n", err);
 		return err;
@@ -6334,6 +7662,8 @@ struct brcmf_cfg80211_vif *brcmf_alloc_vif(struct brcmf_cfg80211_info *cfg,
 	vif->wdev.wiphy = cfg->wiphy;
 	vif->wdev.iftype = type;
 	init_completion(&vif->mgmt_tx);
+	init_completion(&vif->link_down);
+	init_completion(&vif->join_cancel_done);
 
 	brcmf_init_prof(&vif->profile);
 
@@ -6769,6 +8099,8 @@ brcmf_bss_roaming_done(struct brcmf_cfg80211_info *cfg,
 	brcmf_get_assoc_ies(cfg, ifp);
 	memcpy(profile->bssid, e->addr, ETH_ALEN);
 	brcmf_update_bss_info(cfg, ifp);
+	if (ifp->bsscfgidx == 0)
+		brcmf_ps_nap_roamed(cfg);
 
 	buf = kzalloc(WL_BSS_INFO_MAX, GFP_KERNEL);
 	if (buf == NULL) {
@@ -6835,6 +8167,21 @@ done:
 	return err;
 }
 
+/* Whether cfg80211 has a BSS entry for @bssid (the firmware's may be gone). */
+static bool brcmf_bss_known(struct brcmf_cfg80211_info *cfg, const u8 *bssid)
+{
+	struct cfg80211_bss *bss;
+
+	if (is_zero_ether_addr(bssid))
+		return false;
+	bss = cfg80211_get_bss(cfg_to_wiphy(cfg), NULL, bssid, NULL, 0,
+			       IEEE80211_BSS_TYPE_ESS, IEEE80211_PRIVACY_ANY);
+	if (!bss)
+		return false;
+	cfg80211_put_bss(cfg_to_wiphy(cfg), bss);
+	return true;
+}
+
 static s32
 brcmf_bss_connect_done(struct brcmf_cfg80211_info *cfg,
 		       struct net_device *ndev, const struct brcmf_event_msg *e,
@@ -6853,7 +8200,25 @@ brcmf_bss_connect_done(struct brcmf_cfg80211_info *cfg,
 		memset(&conn_params, 0, sizeof(conn_params));
 		if (completed) {
 			brcmf_get_assoc_ies(cfg, ifp);
-			brcmf_update_bss_info(cfg, ifp);
+			if (brcmf_update_bss_info(cfg, ifp) &&
+			    !brcmf_bss_known(cfg, profile->bssid)) {
+				/*
+				 * A link-up that raced the join's teardown (a
+				 * disconnect for system sleep, say) leaves the
+				 * firmware with no BSS to report, and cfg80211
+				 * has none either: it would reject the success
+				 * with a WARN in __cfg80211_connect_result and
+				 * another in __cfg80211_port_authorized. Report
+				 * the join as failed and drop the firmware's
+				 * half-made association instead.
+				 */
+				brcmf_dbg(CONN, "connected BSS %pM unknown, join failed\n",
+					  profile->bssid);
+				brcmf_fil_cmd_data_set(ifp, BRCMF_C_DISASSOC, NULL, 0);
+				completed = false;
+			}
+		}
+		if (completed) {
 			set_bit(BRCMF_VIF_STATUS_CONNECTED,
 				&ifp->vif->sme_state);
 			conn_params.status = WLAN_STATUS_SUCCESS;
@@ -6951,6 +8316,20 @@ brcmf_notify_connect_status(struct brcmf_if *ifp,
 		brcmf_proto_delete_peer(ifp->drvr, ifp->ifidx, (u8 *)e->addr);
 	}
 
+	if (brcmf_join_canceling(ifp->vif)) {
+		bool terminal =
+			(e->event_code == BRCMF_E_SET_SSID &&
+			 e->status != BRCMF_E_STATUS_SUCCESS) ||
+			(e->event_code == BRCMF_E_LINK && !e->flags) ||
+			e->event_code == BRCMF_E_DEAUTH ||
+			e->event_code == BRCMF_E_DEAUTH_IND ||
+			e->event_code == BRCMF_E_DISASSOC_IND;
+
+		if (terminal)
+			complete(&ifp->vif->join_cancel_done);
+		return 0;
+	}
+
 	if (brcmf_is_apmode(ifp->vif)) {
 		err = brcmf_notify_connect_status_ap(cfg, ndev, e, data);
 	} else if (brcmf_is_linkup(ifp->vif, e)) {
@@ -6969,6 +8348,7 @@ brcmf_notify_connect_status(struct brcmf_if *ifp,
 		brcmf_net_setcarrier(ifp, true);
 	} else if (brcmf_is_linkdown(ifp->vif, e)) {
 		brcmf_dbg(CONN, "Linkdown\n");
+		complete(&ifp->vif->link_down);
 		if (!brcmf_is_ibssmode(ifp->vif) &&
 		    (test_bit(BRCMF_VIF_STATUS_CONNECTED,
 			      &ifp->vif->sme_state) ||
@@ -7009,6 +8389,9 @@ brcmf_notify_roaming_status(struct brcmf_if *ifp,
 	struct brcmf_cfg80211_info *cfg = ifp->drvr->config;
 	u32 event = e->event_code;
 	u32 status = e->status;
+
+	if (brcmf_join_canceling(ifp->vif))
+		return 0;
 
 	if (event == BRCMF_E_ROAM && status == BRCMF_E_STATUS_SUCCESS) {
 		if (test_bit(BRCMF_VIF_STATUS_CONNECTED,
@@ -7197,6 +8580,8 @@ static void brcmf_deinit_priv_mem(struct brcmf_cfg80211_info *cfg)
 	cfg->wowl.nd = NULL;
 	kfree(cfg->wowl.nd_info);
 	cfg->wowl.nd_info = NULL;
+	kfree(cfg->wowl.lpas_event_mask);
+	cfg->wowl.lpas_event_mask = NULL;
 	kfree(cfg->escan_info.escan_buf);
 	cfg->escan_info.escan_buf = NULL;
 }
@@ -7763,8 +9148,11 @@ static void brcmf_update_vht_cap(struct ieee80211_supported_band *band,
 }
 
 static void brcmf_update_he_cap(struct ieee80211_supported_band *band,
-				struct ieee80211_sband_iftype_data *data)
+				struct ieee80211_sband_iftype_data *data,
+				u32 bw_cap[4])
 {
+	bool has_160 = band->band != NL80211_BAND_2GHZ &&
+		       (bw_cap[band->band] & WLC_BW_160MHZ_BIT);
 	int idx = 1;
 	struct ieee80211_sta_he_cap *he_cap = &data->he_cap;
 	struct ieee80211_he_cap_elem *he_cap_elem = &he_cap->he_cap_elem;
@@ -7798,12 +9186,27 @@ static void brcmf_update_he_cap(struct ieee80211_supported_band *band,
 
 	he_cap_elem->mac_cap_info[4] = IEEE80211_HE_MAC_CAP4_AMSDU_IN_AMPDU;
 
-	/* HE PHY Capabilities Information */
-	he_cap_elem->phy_cap_info[0] =
-		IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_IN_2G |
-		IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_80MHZ_IN_5G |
-		IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G;
-	;
+	/*
+	 * HE PHY Capabilities Information.
+	 *
+	 * The channel width set is per band (IEEE 802.11ax 9.4.2.248.3):
+	 * B0 is the 2.4 GHz bit, B1 and B2 apply to 5 GHz and 6 GHz.
+	 * 40/80 MHz stays on in 5 GHz and 6 GHz as before (80 MHz is
+	 * mandatory there, see brcmf_update_vht_cap()). 160 MHz follows the
+	 * firmware's per-band "bw_cap", the same source the VHT capability
+	 * uses, so it is only reported when the radio can use it. This runs
+	 * again when the wiphy bands are rebuilt, so set the field whole.
+	 */
+	if (band->band == NL80211_BAND_2GHZ) {
+		he_cap_elem->phy_cap_info[0] =
+			IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_IN_2G;
+	} else {
+		he_cap_elem->phy_cap_info[0] =
+			IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_80MHZ_IN_5G;
+		if (has_160)
+			he_cap_elem->phy_cap_info[0] |=
+				IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G;
+	}
 
 	he_cap_elem->phy_cap_info[1] =
 		IEEE80211_HE_PHY_CAP1_LDPC_CODING_IN_PAYLOAD;
@@ -7844,10 +9247,14 @@ static void brcmf_update_he_cap(struct ieee80211_supported_band *band,
 		IEEE80211_HE_PHY_CAP7_MAX_NC_1;
 
 	he_cap_elem->phy_cap_info[8] =
-		IEEE80211_HE_PHY_CAP8_HE_ER_SU_PPDU_4XLTF_AND_08_US_GI |
-		IEEE80211_HE_PHY_CAP8_20MHZ_IN_40MHZ_HE_PPDU_IN_2G |
-		IEEE80211_HE_PHY_CAP8_20MHZ_IN_160MHZ_HE_PPDU |
-		IEEE80211_HE_PHY_CAP8_80MHZ_IN_160MHZ_HE_PPDU;
+		IEEE80211_HE_PHY_CAP8_HE_ER_SU_PPDU_4XLTF_AND_08_US_GI;
+	if (band->band == NL80211_BAND_2GHZ)
+		he_cap_elem->phy_cap_info[8] |=
+			IEEE80211_HE_PHY_CAP8_20MHZ_IN_40MHZ_HE_PPDU_IN_2G;
+	if (has_160)
+		he_cap_elem->phy_cap_info[8] |=
+			IEEE80211_HE_PHY_CAP8_20MHZ_IN_160MHZ_HE_PPDU |
+			IEEE80211_HE_PHY_CAP8_80MHZ_IN_160MHZ_HE_PPDU;
 
 	he_cap_elem->phy_cap_info[9] =
 		IEEE80211_HE_PHY_CAP9_TX_1024_QAM_LESS_THAN_242_TONE_RU |
@@ -7858,8 +9265,9 @@ static void brcmf_update_he_cap(struct ieee80211_supported_band *band,
 	/* HE Supported MCS and NSS Set */
 	he_mcs->rx_mcs_80 = cpu_to_le16(0xfffa);
 	he_mcs->tx_mcs_80 = cpu_to_le16(0xfffa);
-	he_mcs->rx_mcs_160 = cpu_to_le16(0xfffa);
-	he_mcs->tx_mcs_160 = cpu_to_le16(0xfffa);
+	/* 0xffff: no spatial stream is supported at 160 MHz */
+	he_mcs->rx_mcs_160 = cpu_to_le16(has_160 ? 0xfffa : 0xffff);
+	he_mcs->tx_mcs_160 = cpu_to_le16(has_160 ? 0xfffa : 0xffff);
 	/* HE 6 GHz band capabilities */
 	if (band->band == NL80211_BAND_6GHZ) {
 		u16 capa = 0;
@@ -7872,8 +9280,7 @@ static void brcmf_update_he_cap(struct ieee80211_supported_band *band,
 				  IEEE80211_VHT_CAP_MAX_MPDU_LENGTH_11454);
 		he_6ghz_capa->capa = cpu_to_le16(capa);
 	}
-	band->n_iftype_data = idx;
-	band->iftype_data = data;
+	_ieee80211_set_sband_iftype_data(band, data, idx);
 }
 
 static int brcmf_setup_wiphybands(struct brcmf_cfg80211_info *cfg)
@@ -7988,7 +9395,7 @@ static int brcmf_setup_wiphybands(struct brcmf_cfg80211_info *cfg)
 					     txbf_bfe_cap, txbf_bfr_cap,
 					     ldpc_cap, stbc_rx, stbc_tx);
 		if (he_enable)
-			brcmf_update_he_cap(band, &sdata[band->band]);
+			brcmf_update_he_cap(band, &sdata[band->band], bw_cap);
 	}
 
 	return 0;
@@ -8202,6 +9609,10 @@ static const struct wiphy_wowlan_support brcmf_wowlan_support = {
 	.pattern_min_len = 1,
 	.max_pkt_offset = 1500,
 };
+
+static const struct wiphy_wowlan_support brcmf_lpas_wowlan_support = {
+	.flags = WIPHY_WOWLAN_ANY | WIPHY_WOWLAN_MAGIC_PKT,
+};
 #endif
 
 static void brcmf_wiphy_wowl_params(struct wiphy *wiphy, struct brcmf_if *ifp)
@@ -8210,6 +9621,11 @@ static void brcmf_wiphy_wowl_params(struct wiphy *wiphy, struct brcmf_if *ifp)
 	struct brcmf_cfg80211_info *cfg = wiphy_to_cfg(wiphy);
 	struct brcmf_pub *drvr = cfg->pub;
 	struct wiphy_wowlan_support *wowl;
+
+	if (!brcmf_feat_is_enabled(ifp, BRCMF_FEAT_WOWL)) {
+		wiphy->wowlan = &brcmf_lpas_wowlan_support;
+		return;
+	}
 
 	wowl = kmemdup(&brcmf_wowlan_support, sizeof(brcmf_wowlan_support),
 		       GFP_KERNEL);
@@ -8329,7 +9745,10 @@ static int brcmf_setup_wiphy(struct wiphy *wiphy, struct brcmf_if *ifp)
 				   BRCMF_VNDR_CMDS_LAST - 1 :
 				   BRCMF_VNDR_CMDS_AWDL - 1;
 
-	if (brcmf_feat_is_enabled(ifp, BRCMF_FEAT_WOWL))
+	if (brcmf_feat_is_enabled(ifp, BRCMF_FEAT_WOWL) ||
+	    (brcmf_feat_is_enabled(ifp, BRCMF_FEAT_LPAS) &&
+	     ifp->drvr->bus_if->wowl_transport &&
+	     ifp->drvr->bus_if->wowl_wake))
 		brcmf_wiphy_wowl_params(wiphy, ifp);
 	err = brcmf_fil_cmd_data_get(ifp, BRCMF_C_GET_BANDLIST, &bandlist,
 				     sizeof(bandlist));
@@ -8441,6 +9860,24 @@ static s32 brcmf_config_dongle(struct brcmf_cfg80211_info *cfg)
 
 	brcmf_configure_arp_nd_offload(ifp, true);
 
+	if (ifp->bsscfgidx == 0) {
+		bool enable_ps = cfg->pwr_save &&
+				 wdev->iftype == NL80211_IFTYPE_STATION;
+
+		brcmf_set_rxchain_pwrsave(ifp, enable_ps);
+		if (enable_ps &&
+		    !brcmf_fil_iovar_int_set(ifp, "pm2_sleep_ret",
+					     BRCMF_PS_NAP_TIMEOUT_MS)) {
+			mutex_lock(&cfg->ps_nap.lock);
+			cfg->ps_nap.applied_ret_ms = BRCMF_PS_NAP_TIMEOUT_MS;
+			cfg->ps_nap.applied_bcn_ret_ms = BRCMF_PS_NAP_BCN_RET_DEFAULT_MS;
+			cfg->ps_nap.applied_dtim = 1;
+			cfg->ps_nap.idle_ticks = 0;
+			cfg->ps_nap.armed = true;
+			mutex_unlock(&cfg->ps_nap.lock);
+		}
+	}
+
 	err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_FAKEFRAG, 1);
 	if (err) {
 		bphy_err(drvr, "failed to set frameburst mode\n");
@@ -8470,17 +9907,19 @@ static s32 __brcmf_cfg80211_down(struct brcmf_if *ifp)
 	 * from AP to save power
 	 */
 	if (check_vif_up(ifp->vif)) {
-		brcmf_link_down(ifp->vif, WLAN_REASON_UNSPECIFIED, true);
-
-		/* Make sure WPA_Supplicant receives all the event
-		   generated due to DISASSOC call to the fw to keep
-		   the state fw and WPA_Supplicant state consistent
-		 */
-		brcmf_delay(500);
+		if (brcmf_link_down(ifp->vif, WLAN_REASON_UNSPECIFIED, true)) {
+			/* Make sure WPA_Supplicant receives all the events
+			 * generated due to DISASSOC call to the fw to keep
+			 * the fw and WPA_Supplicant state consistent.
+			 */
+			brcmf_delay(500);
+		}
 	}
 
 	brcmf_abort_scanning(cfg);
 	clear_bit(BRCMF_VIF_STATUS_READY, &ifp->vif->sme_state);
+	ifp->vif->join_reset = false;
+	brcmf_set_join_canceling(ifp->vif, false);
 
 	return 0;
 }
@@ -8493,6 +9932,21 @@ s32 brcmf_cfg80211_up(struct net_device *ndev)
 
 	mutex_lock(&cfg->usr_sync);
 	err = __brcmf_cfg80211_up(ifp);
+	if (!err && ifp->bsscfgidx == 0) {
+		brcmf_set_rxchain_pwrsave(ifp, cfg->pwr_save &&
+					  ifp->vif->wdev.iftype == NL80211_IFTYPE_STATION);
+		/* Bring the nap back if power save kept it armed over down. */
+		mutex_lock(&cfg->ps_nap.lock);
+		cfg->ps_nap.up = true;
+		if (cfg->ps_nap.armed)
+			brcmf_ps_nap_resync(cfg, ifp);
+		else if (cfg->ps_nap.applied_dtim > 1 ||
+			 (cfg->ps_nap.applied_bcn_ret_ms &&
+			  cfg->ps_nap.applied_bcn_ret_ms != BRCMF_PS_NAP_BCN_RET_DEFAULT_MS))
+			brcmf_ps_nap_set_dtim(cfg, ifp, 1,
+					      BRCMF_PS_NAP_BCN_RET_DEFAULT_MS);
+		mutex_unlock(&cfg->ps_nap.lock);
+	}
 	mutex_unlock(&cfg->usr_sync);
 
 	return err;
@@ -8503,6 +9957,10 @@ s32 brcmf_cfg80211_down(struct net_device *ndev)
 	struct brcmf_if *ifp = netdev_priv(ndev);
 	struct brcmf_cfg80211_info *cfg = ifp->drvr->config;
 	s32 err = 0;
+
+	/* No sampler iovar may race the teardown below. */
+	if (ifp->bsscfgidx == 0)
+		brcmf_ps_nap_stop(cfg, false);
 
 	mutex_lock(&cfg->usr_sync);
 	err = __brcmf_cfg80211_down(ifp);
@@ -8886,9 +10344,16 @@ static int brcmf_cfg80211_update_country(struct brcmf_cfg80211_info *cfg)
 		 * As such, we force the bands to be re-set the first
 		 * time we try to set a country for real.
 		 */
-		if (err != -EAGAIN)
+		if (err != -EAGAIN) {
+			bphy_info_once(drvr, "country %c%c: no firmware code for it (%d)\n",
+				       cfg->country_alpha2[0],
+				       cfg->country_alpha2[1], err);
 			return err;
+		}
 		if (!cfg->force_band_setup) {
+			brcmf_info("country %c%c already set in firmware (%.3s rev %d)\n",
+				   cfg->country_alpha2[0], cfg->country_alpha2[1],
+				   ccreq.ccode, le32_to_cpu(ccreq.rev));
 			cfg->country_pending = false;
 			return 0;
 		}
@@ -8898,6 +10363,9 @@ static int brcmf_cfg80211_update_country(struct brcmf_cfg80211_info *cfg)
 		bphy_err(drvr, "Firmware rejected country setting\n");
 		return err;
 	}
+	brcmf_info("country %c%c set in firmware (%.3s rev %d)\n",
+		   cfg->country_alpha2[0], cfg->country_alpha2[1], ccreq.ccode,
+		   le32_to_cpu(ccreq.rev));
 	err = brcmf_setup_wiphybands(cfg);
 	if (err)
 		return err;
@@ -8961,7 +10429,8 @@ static void brcmf_free_wiphy(struct wiphy *wiphy)
 		kfree(wiphy->bands[NL80211_BAND_6GHZ]);
 	}
 #if IS_ENABLED(CONFIG_PM)
-	if (wiphy->wowlan != &brcmf_wowlan_support)
+	if (wiphy->wowlan != &brcmf_wowlan_support &&
+	    wiphy->wowlan != &brcmf_lpas_wowlan_support)
 		kfree(wiphy->wowlan);
 #endif
 }
@@ -8995,6 +10464,8 @@ struct brcmf_cfg80211_info *brcmf_cfg80211_attach(struct brcmf_pub *drvr,
 	init_vif_event(&cfg->vif_event);
 	wiphy_delayed_work_init(&cfg->awdl_timeout, brcmf_awdl_timeout);
 	wiphy_work_init(&cfg->awdl_cleanup, brcmf_awdl_cleanup);
+	INIT_DEFERRABLE_WORK(&cfg->ps_nap.work, brcmf_ps_nap_work);
+	mutex_init(&cfg->ps_nap.lock);
 	INIT_LIST_HEAD(&cfg->vif_list);
 	cfg->force_band_setup = true;
 
@@ -9160,6 +10631,7 @@ void brcmf_cfg80211_detach(struct brcmf_cfg80211_info *cfg)
 	brcmf_pno_detach(cfg);
 	brcmf_btcoex_detach(cfg);
 	wiphy_unregister(cfg->wiphy);
+	cancel_delayed_work_sync(&cfg->ps_nap.work);
 	wl_deinit_priv(cfg);
 	cancel_work_sync(&cfg->escan_timeout_work);
 	brcmf_free_wiphy(cfg->wiphy);

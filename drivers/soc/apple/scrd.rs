@@ -24,6 +24,9 @@ const SCRD_INIT_LOG_LEVEL: u8 = 0x28;
 
 const SCRD_POLICY_TOUCHID_ENROLLMENT: &[u8] = b"TouchIdEnrollment";
 
+/// The policy a boot-policy request's owner context is verified for.
+const SCRD_POLICY_BOOT_POLICY: &[u8] = b"BootPolicy";
+
 /// The policy an unlock evaluation asks for. Its context waits for a
 /// biometric match instead of being satisfied in advance.
 const SCRD_POLICY_DEVICE_OWNER_BIOMETRY: &[u8] = b"DeviceOwnerAuthenticationWithBiometrics";
@@ -111,6 +114,41 @@ pub(crate) fn scrd_context_externalize(handle: &[u8; SCRD_ACM_HANDLE_LEN]) -> Sc
     }
 }
 
+/// Command 0x03 for the boot-policy requests: verify the owner context for
+/// the `BootPolicy` policy as a preflight, after its password was accepted.
+pub(crate) fn scrd_verify_boot_policy(handle: &[u8; SCRD_ACM_HANDLE_LEN]) -> ScrdCommand {
+    let mut payload = [0u8; SCRD_MAX_LOGICAL];
+    scrd_header(&mut payload, SCRD_CMD_VERIFY_POLICY, 0, 1);
+    let mut n = 8;
+    payload[n..n + SCRD_ACM_HANDLE_LEN].copy_from_slice(handle);
+    n += SCRD_ACM_HANDLE_LEN;
+    payload[n..n + SCRD_POLICY_BOOT_POLICY.len()].copy_from_slice(SCRD_POLICY_BOOT_POLICY);
+    n += SCRD_POLICY_BOOT_POLICY.len() + 1;
+    // preflight
+    payload[n] = 1;
+    // then the u32 flags and u32 parameter count, both zero
+    n += 1 + 4 + 4;
+    ScrdCommand {
+        request: SCRD_REQUEST_COMMAND,
+        payload,
+        payload_len: n,
+        name: c"SCRD_VERIFY_POLICY",
+    }
+}
+
+/// A command that carries nothing but a context.
+pub(crate) fn scrd_context_command(command: u8, handle: &[u8; SCRD_ACM_HANDLE_LEN]) -> ScrdCommand {
+    let mut payload = [0u8; SCRD_MAX_LOGICAL];
+    scrd_header(&mut payload, command, 0, 1);
+    payload[8..8 + SCRD_ACM_HANDLE_LEN].copy_from_slice(handle);
+    ScrdCommand {
+        request: SCRD_REQUEST_COMMAND,
+        payload,
+        payload_len: 8 + SCRD_ACM_HANDLE_LEN,
+        name: c"SCRD_CONTEXT",
+    }
+}
+
 pub(crate) fn scrd_verify_touchid_enrollment(handle: &[u8; SCRD_ACM_HANDLE_LEN]) -> ScrdCommand {
     let mut payload = [0u8; SCRD_MAX_LOGICAL];
     scrd_header(&mut payload, SCRD_CMD_VERIFY_POLICY, 0, 1);
@@ -128,6 +166,35 @@ pub(crate) fn scrd_verify_touchid_enrollment(handle: &[u8; SCRD_ACM_HANDLE_LEN])
         payload_len: n,
         name: c"SCRD_VERIFY_POLICY",
     }
+}
+
+const SCRD_CMD_VERIFY_ACL_CONSTRAINT: u8 = 0x20;
+const SCRD_ACL_VERSION: u8 = 2;
+
+/// Command 0x20: evaluate one operation's access-control constraint (a DER
+/// set, as in a key's ACL) on the context, as LocalAuthentication does before
+/// and after a Touch ID match for a key operation. Laid out as macOS sends it:
+/// header, context, u32 constraint length, constraint, u32 operation length,
+/// operation, a 1 byte, two zero u32 words.
+pub(crate) fn scrd_verify_acl_constraint(
+    handle: &[u8; SCRD_ACM_HANDLE_LEN],
+    constraint: &[u8],
+    operation: &[u8],
+) -> Result<KVec<u8>> {
+    let mut out = KVec::new();
+    let mut header = [0u8; SCRD_MAX_LOGICAL];
+    scrd_header(&mut header, SCRD_CMD_VERIFY_ACL_CONSTRAINT, 0, SCRD_ACL_VERSION);
+    out.extend_from_slice(&header[..8], GFP_KERNEL)?;
+    out.extend_from_slice(handle, GFP_KERNEL)?;
+    let clen = u32::try_from(constraint.len()).map_err(|_| EINVAL)?;
+    out.extend_from_slice(&clen.to_le_bytes(), GFP_KERNEL)?;
+    out.extend_from_slice(constraint, GFP_KERNEL)?;
+    let olen = u32::try_from(operation.len()).map_err(|_| EINVAL)?;
+    out.extend_from_slice(&olen.to_le_bytes(), GFP_KERNEL)?;
+    out.extend_from_slice(operation, GFP_KERNEL)?;
+    out.push(1, GFP_KERNEL)?;
+    out.extend_from_slice(&[0u8; 8], GFP_KERNEL)?;
+    Ok(out)
 }
 
 /// The reference of a tracked context-create reply, or `None` for any

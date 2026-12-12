@@ -27,8 +27,8 @@ spec.loader.exec_module(fixture)
 pre = fixture.PRELUDE
 pre = pre.replace('typedef uint8_t u8;', 'typedef uint8_t u8; typedef uint16_t u16; typedef int8_t s8; typedef int16_t s16; typedef int64_t s64;')
 pre = pre.replace('#define AVD_MAX_INST 512', '#define AVD_MAX_INST 512\n#define AVD_CODEC_HEVC 0')
-pre = pre.replace('struct vb2_buffer { struct { size_t length; } planes[1]; dma_addr_t dma; };',
-                  'struct vb2_buffer { struct { size_t length; } planes[1]; dma_addr_t dma; void *cpu; size_t payload; u64 timestamp; struct {void *req;} req_obj; };')
+pre = pre.replace('struct vb2_buffer { struct { size_t length; bool dbuf_mapped; } planes[1]; dma_addr_t dma;\n unsigned int memory; };',
+                  'struct vb2_buffer { struct { size_t length; bool dbuf_mapped; void *dbuf; } planes[1]; dma_addr_t dma;\n unsigned int memory; void *cpu; size_t payload; u64 timestamp; struct {void *req;} req_obj; };')
 header = (AVD / 'avd.h').read_text()
 a = header.index('struct avd_av1_decoded_buffer_info {')
 b = header.index('\n};', a) + 3
@@ -73,9 +73,19 @@ static unsigned int avd_qfw_picture_banks(const struct avd_dev *, unsigned int);
 static bool vp_feature=true;
 static bool avd_qfw_has_vp_done(const struct avd_dev *d){return d->queued&&vp_feature;}
 static void *vb2_plane_vaddr(struct vb2_buffer *b,int p){(void)p;return b->cpu;}
+/* The tests' single tile entry lies inside the first MiB of the bitstream buffer. */
+static unsigned long vb2_get_plane_payload(struct vb2_buffer *b,unsigned int p){(void)b;(void)p;return 1UL<<20;}
 static struct vb2_v4l2_buffer *current_src,*current_dst;
 static struct vb2_v4l2_buffer *v4l2_m2m_next_src_buf(void *m){(void)m;return current_src;}
-struct v4l2_ctrl {unsigned int id; union {void *p;} p_cur;};
+static struct vb2_v4l2_buffer *v4l2_m2m_next_dst_buf(void *m){(void)m;return current_dst;}
+struct device;
+struct v4l2_ctrl {unsigned int id; unsigned int elems, elem_size; union {void *p;} p_cur;};
+static void v4l2_ctrl_lock(struct v4l2_ctrl *c){(void)c;}
+static void v4l2_ctrl_unlock(struct v4l2_ctrl *c){(void)c;}
+static void *kmemdup_array(const void *p,size_t n,size_t size,int f){
+ (void)f;void *d=calloc(n?n:1,size);if(d)memcpy(d,p,n*size);return d;}
+/* The run-time format check has its own KUnit suite (avd-fmt-test.c). */
+static int avd_check_run_image_fmt(struct avd_ctx *ctx,int f){(void)ctx;(void)f;return 0;}
 struct v4l2_ctrl_ref {struct v4l2_ctrl_ref *next; struct v4l2_ctrl *ctrl; bool p_req_valid; union {void *p;} p_req;};
 struct v4l2_ctrl_handler {struct v4l2_ctrl_ref *ctrl_refs;};
 #define list_for_each_entry(ref,head,node) for((ref)=*(head);(ref);(ref)=(ref)->next)
@@ -90,12 +100,14 @@ static unsigned int request_gets,request_puts;
 static struct v4l2_ctrl_handler *v4l2_ctrl_request_hdl_find(void *req,void *h){(void)h;assert(req==&request_hdl);request_gets++;return &request_hdl;}
 static void v4l2_ctrl_request_hdl_put(struct v4l2_ctrl_handler *h){assert(h==&request_hdl);request_puts++;}
 static struct v4l2_ctrl *v4l2_ctrl_find(void *h,u32 id){
- (void)h;controls[0].p_cur.p=&seq;controls[1].p_cur.p=&params;controls[2].p_cur.p=&tile;controls[3].p_cur.p=&grain;
+ (void)h;controls[0].p_cur.p=&seq;controls[1].p_cur.p=&params;controls[2].p_cur.p=&tile;controls[2].elems=1;controls[2].elem_size=sizeof(tile);controls[3].p_cur.p=&grain;
  if(id==V4L2_CID_STATELESS_AV1_SEQUENCE)return &controls[0];
  if(id==V4L2_CID_STATELESS_AV1_FRAME)return &controls[1];
  if(id==V4L2_CID_STATELESS_AV1_TILE_GROUP_ENTRY)return &controls[2];
  return &controls[3];
 }
+static int avd_ctrl_copy(struct avd_ctx *ctx,u32 id,void *dst,size_t size){
+ (void)ctx;memcpy(dst,v4l2_ctrl_find(NULL,id)->p_cur.p,size);return 0;}
 static void avd_run_preamble(struct avd_ctx *ctx,struct avd_run *run){
  (void)ctx;memset(run,0,sizeof(*run));run->bufs.src=current_src;run->bufs.dst=current_dst;
  run->coded_in=current_src->vb2_buf.dma;run->comp_out=current_dst->vb2_buf.dma;
@@ -104,10 +116,11 @@ static void avd_run_preamble(struct avd_ctx *ctx,struct avd_run *run){
 static void avd_run_postamble(struct avd_ctx *ctx,struct avd_run *run){(void)ctx;(void)run;}
 static int avd_init_job(struct avd_ctx *ctx,int codec,size_t segments){
  free(ctx->job.segments);ctx->job.codec=codec;ctx->job.num=0;
- ctx->job.segments=calloc(segments,sizeof(*ctx->job.segments));return ctx->job.segments?0:-ENOMEM;
+ ctx->job.segments=calloc(segments,sizeof(*ctx->job.segments));ctx->job.overflow=false;ctx->job.max=ctx->job.segments?segments:0;return ctx->job.segments?0:-ENOMEM;
 }
 static int avd_submit_job(struct avd_ctx *ctx);
 '''
+pre += fixture.ix_grid_fixture(AVD)
 
 
 def without_includes(s):
@@ -183,8 +196,9 @@ static void flag_table(struct avd_av1_bank *b){
   f.reference_frame_ts[5]++;assert(!avd_av1_depends(&f,b));f.reference_frame_ts[5]--;
  }
  f.primary_ref_frame=2;f.flags=V4L2_AV1_FRAME_FLAG_USE_REF_FRAME_MVS;f.reference_frame_ts[5]=b->timestamp;
- assert(avd_av1_depends(&f,b));f.primary_ref_frame=7;assert(avd_av1_depends(&f,b));
- f.reference_frame_ts[5]++;assert(!avd_av1_depends(&f,b));
+ assert(!avd_av1_depends(&f,b));b->vp_done=false;assert(avd_av1_depends(&f,b));
+ f.primary_ref_frame=7;assert(avd_av1_depends(&f,b));
+ f.reference_frame_ts[5]++;assert(!avd_av1_depends(&f,b));b->vp_done=true;
  puts("PASS: AV1 flag table (primary, consumer/producer CDF flags, segmentation enabled/update_map, every refresh mask), actual slot and MV dependencies");
 }
 int main(int argc,char **argv){
@@ -243,7 +257,9 @@ int main(int argc,char **argv){
  p->bank[0].flags=0;assert(avd_av1_ready(&ctx));p->bank[0].flags=V4L2_AV1_FRAME_FLAG_DISABLE_FRAME_END_UPDATE_CDF;
  p->bank[0].seg_flags=V4L2_AV1_SEGMENTATION_FLAG_ENABLED|V4L2_AV1_SEGMENTATION_FLAG_UPDATE_MAP;
  assert(!avd_av1_ready(&ctx));p->bank[0].seg_flags=0;
- request_params.flags|=V4L2_AV1_FRAME_FLAG_USE_REF_FRAME_MVS;assert(!avd_av1_ready(&ctx));request_params.flags&=~V4L2_AV1_FRAME_FLAG_USE_REF_FRAME_MVS;
+ request_params.flags|=V4L2_AV1_FRAME_FLAG_USE_REF_FRAME_MVS;assert(avd_av1_ready(&ctx));
+ p->bank[0].vp_done=false;assert(!avd_av1_ready(&ctx));p->bank[0].vp_done=true;
+ request_params.flags&=~V4L2_AV1_FRAME_FLAG_USE_REF_FRAME_MVS;
  assert(avd_av1_ready(&ctx));params=request_params;
  /* Model adaptive VP output distinct from input and poisoned CAPTURE. */
  assert(p->bank[0].codec.bufs.probs_out.addr!=p->bank[0].codec.bufs.probs.addr);
@@ -328,8 +344,9 @@ int main(int argc,char **argv){
   p->bank[n].seg_flags=V4L2_AV1_SEGMENTATION_FLAG_ENABLED|V4L2_AV1_SEGMENTATION_FLAG_UPDATE_MAP;
   request_params.segmentation.flags=V4L2_AV1_SEGMENTATION_FLAG_ENABLED;
   assert(!avd_av1_ready(&ctx));request_params.segmentation.flags=0;p->bank[n].seg_flags=0;
-  request_params.flags|=V4L2_AV1_FRAME_FLAG_USE_REF_FRAME_MVS;
-  assert(!avd_av1_ready(&ctx));request_params.flags&=~V4L2_AV1_FRAME_FLAG_USE_REF_FRAME_MVS;
+  request_params.flags|=V4L2_AV1_FRAME_FLAG_USE_REF_FRAME_MVS;assert(avd_av1_ready(&ctx));
+  p->bank[n].vp_done=false;assert(!avd_av1_ready(&ctx));p->bank[n].vp_done=true;
+  request_params.flags&=~V4L2_AV1_FRAME_FLAG_USE_REF_FRAME_MVS;
  }
  /* Reset/error retirement must release the saved bank, irrespective of builder. */
  for(unsigned int n=3;n>0;n--){

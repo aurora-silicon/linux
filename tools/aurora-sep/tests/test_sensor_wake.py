@@ -35,6 +35,10 @@ class SensorWakeTest(unittest.TestCase):
 #![allow(dead_code, unused_variables)]
 use std::cell::RefCell;
 macro_rules! dev_warn { ($($args:tt)*) => {} }
+macro_rules! dev_info_refusal { ($($args:tt)*) => {} }
+macro_rules! dev_warn_ratelimited { ($($args:tt)*) => {} }
+macro_rules! dev_info_ratelimited { ($($args:tt)*) => {} }
+macro_rules! dev_dbg { ($($args:tt)*) => {} }
 macro_rules! dev_info { ($($args:tt)*) => {} }
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 mod shim { pub fn boottime_ns()->u64 {0} }
@@ -48,6 +52,7 @@ mod registration {
 ''' + patch_loaded + r'''
 }
 macro_rules! dev_err { ($($args:tt)*) => {} }
+macro_rules! dev_err_ratelimited { ($($args:tt)*) => {} }
 mod kernel { pub mod time {
  pub struct Delta;
  impl Delta { pub fn from_millis(_:i64)->Self {Self} }
@@ -87,11 +92,11 @@ mod sensor {
   pub fn patch_ack(&self)->u8 {self.ack}
  }
 }
-struct Driver { profile: Profile, sensor_power_ns: AtomicU64 }
+struct Driver { sensor_kept: std::sync::atomic::AtomicBool, profile: Profile, sensor_power_ns: AtomicU64 }
 impl Driver {
- fn new()->Self { Driver { profile: Profile { nonce_session: false }, sensor_power_ns: AtomicU64::new(0) } }
+ fn new()->Self { Driver { sensor_kept: false.into(), profile: Profile { nonce_session: false }, sensor_power_ns: AtomicU64::new(0) } }
  fn sensor_ms(&self)->u64 {0}
- fn register_sensor(&self,_:&sensor::Identifier)->bool {
+ fn register_sensor(&self,_:&sensor::Identifier,_:&mut bool)->bool {
   MOCK.with(|m| {let mut m=m.borrow_mut();assert_eq!(m.reads,1);m.registered=true;}); true
  }
  fn bringup_may_continue(&self,_:&std::ffi::CStr)->bool {
@@ -112,8 +117,8 @@ fn main() {
   (Some(sensor::Status{state:0,ack:0,silent:false}),true,Some(0)),
  ] {
   MOCK.with(|m| *m.borrow_mut()=Mock{next,..Mock::default()});
-  let driver = Driver { profile: Profile { nonce_session: true }, sensor_power_ns: AtomicU64::new(0) };
-  assert_eq!(driver.wake_sensor().is_some(),ready);
+  let driver = Driver { sensor_kept: false.into(), profile: Profile { nonce_session: true }, sensor_power_ns: AtomicU64::new(0) };
+  assert_eq!(driver.wake_sensor(&mut false).is_some(),ready);
   MOCK.with(|m| {let m=m.borrow();assert_eq!(m.reads,2);assert!(m.registered);assert_eq!(m.patch,patch);});
  }
  // Without a nonce session the status is read after registration too, and
@@ -125,7 +130,7 @@ fn main() {
  ] {
   MOCK.with(|m| *m.borrow_mut()=Mock{next,..Mock::default()});
   let driver = Driver::new();
-  assert_eq!(driver.wake_sensor().is_some(),ready);
+  assert_eq!(driver.wake_sensor(&mut false).is_some(),ready);
   MOCK.with(|m| {let m=m.borrow();assert_eq!(m.reads,2);assert!(m.registered);assert_eq!(m.patch,patch);});
  }
  // A suspend that begins once register_sensor() has returned stops the
@@ -136,8 +141,8 @@ fn main() {
  // the session.
  for nonce_session in [false, true] {
   MOCK.with(|m| *m.borrow_mut()=Mock{next:Some(sensor::Status{state:0,ack:0,silent:false}),suspend:true,..Mock::default()});
-  let driver = Driver { profile: Profile { nonce_session }, sensor_power_ns: AtomicU64::new(0) };
-  assert!(driver.wake_sensor().is_none());
+  let driver = Driver { sensor_kept: false.into(), profile: Profile { nonce_session }, sensor_power_ns: AtomicU64::new(0) };
+  assert!(driver.wake_sensor(&mut false).is_none());
   MOCK.with(|m| {let m=m.borrow();assert_eq!(m.reads,1);assert!(m.registered);assert_eq!(m.patch,None);});
  }
 }

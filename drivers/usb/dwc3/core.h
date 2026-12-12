@@ -1002,10 +1002,20 @@ struct dwc3_scratchpad_array {
  *				need to be passed on to glue layer
  * @pre_set_role: Notify glue of role switch notifications
  * @pre_run_stop: Notify run stop enable/disable information to glue
+ * @pre_host_resume: Before xHCI touches the core at a system resume; an error keeps it away,
+ *		     and a positive value says the core lost its state and was set up again
+ * @post_host_resume: After xHCI has resumed and started the host controller at a system resume;
+ *		      runs only when xhci_resume() succeeded
+ * @usb3_host_route: Sets up the USB3 PHY for xHCI's SuperSpeed root hub, which then leaves
+ *		     that PHY alone; runs after xhci_reset(), before xhci_run() starts the
+ *		     host controller, and an error fails xHCI's probe
  */
 struct dwc3_glue_ops {
 	void	(*pre_set_role)(struct dwc3 *dwc, enum usb_role role);
 	void	(*pre_run_stop)(struct dwc3 *dwc, bool is_on);
+	int	(*pre_host_resume)(struct dwc3 *dwc);
+	int	(*post_host_resume)(struct dwc3 *dwc);
+	int	(*usb3_host_route)(struct dwc3 *dwc);
 };
 
 /**
@@ -1021,7 +1031,9 @@ struct dwc3_glue_ops {
  * @ep0_in_setup: one control transfer is completed and enter setup phase
  * @lock: for synchronizing
  * @mutex: for mode switching
- * @connect_mutex: for the pull-up and err_recovery_work
+ * @connect_mutex: for the pull-up, gadget PM suspend/resume and err_recovery_work
+ * @gadget_suspended: true while a glue driver holds the gadget suspended
+ *	across a sleep epoch; serialized by @connect_mutex
  * @dev: pointer to our struct device
  * @sysdev: pointer to the DMA-capable device
  * @xhci: pointer to our xHCI child
@@ -1218,8 +1230,9 @@ struct dwc3 {
 	/* mode switching lock */
 	struct mutex		mutex;
 
-	/* serializes pull-up run/stop vs error recovery */
+	/* serializes pull-up run/stop, gadget suspend/resume and error recovery */
 	struct mutex		connect_mutex;
+	bool			gadget_suspended;
 
 	struct device		*dev;
 	struct device		*sysdev;

@@ -12,6 +12,7 @@
 #include <linux/thunderbolt.h>
 
 struct tb_port;
+struct tb_switch;
 
 enum nhi_fw_mode {
 	NHI_FW_SAFE_MODE,
@@ -87,7 +88,25 @@ struct tb_nhi_ring_layout {
  *			    paths and adapters have been enabled, including
  *			    adoption of an enabled tunnel at domain startup
  * @pci_tunnel_deactivate: Release native host state acquired by the
- *			  PCIe post-activation hook
+ *			  PCIe post-activation hook. Both run with tb->lock
+ *			  held, so neither may wait for PCI function drivers
+ *			  to probe or unbind: a network driver takes
+ *			  rtnl_mutex, which thunderbolt_net holds while it
+ *			  takes tb->lock.
+ * @pci_tunnel_disapprove_begin: Run without tb->lock, and outside the
+ *				 authorized attribute's active protection,
+ *				 before router @sw's authorization is
+ *				 withdrawn, while its PCIe tunnel is still up:
+ *				 the host can drop what it enumerated behind
+ *				 that tunnel in order. Returns whether
+ *				 @pci_tunnel_disapprove_end must follow.
+ * @pci_tunnel_disapprove_end: Run without tb->lock after that, whether or
+ *			       not the authorization was withdrawn
+ * @usb3_tunnel_changed: NHI specific hook run after the host router's USB3
+ *			 tunnel has been enabled (@active), including adoption
+ *			 of an enabled tunnel at domain startup, and before it
+ *			 is disabled. For a host whose USB controller has to be
+ *			 switched over to the router by hand.
  * @dp_tunnel_pre_activate: NHI specific hook run after DP hops are programmed
  *			    and before VE/AE. USB4 DPTX Discovery belongs here.
  * @dp_tunnel_post_activate: NHI specific hook run after a DP tunnel's
@@ -100,8 +119,33 @@ struct tb_nhi_ring_layout {
  *			      meanwhile, so the tunnel is kept instead of being
  *			      torn down at the DPRX timeout. Called with the
  *			      domain lock held.
+ * @dp_tunnel_retirable: Whether the host waits for a display pipeline for the
+ *			  DP tunnel @generation from host DP IN adapter @in
+ *			  with no attempt to hand it to a display under way,
+ *			  so that a re-link held for a display reading its
+ *			  DPRX may be decided again. Only a hint: the re-link
+ *			  itself goes through @dp_tunnel_retire_waiting.
+ *			  Called with the domain lock held.
+ * @dp_tunnel_retire_waiting: For a re-link of the DP tunnel @generation from
+ *			       host DP IN adapter @in: if the host waits for a
+ *			       display pipeline for it and no attempt to hand
+ *			       it to a display is under way, retire its display
+ *			       handoff, as dp_tunnel_changed() does when it
+ *			       goes, so that none starts. %false if a display
+ *			       may be using it. Called with the domain lock held.
+ * @add_links: NHI specific hook that makes the native ports tunneled
+ *	       through this host (PCIe) resume after the NHI, like the device
+ *	       links tb_acpi_add_links() creates from firmware tables. Returns
+ *	       %true if the host orders all of its tunneled native ports, so
+ *	       none is left without a link.
  * @is_present: Whether the device is currently present on the parent bus
+ * @link_lost: Called with the domain lock held when the router or host
+ *	       connected to a lane adapter of the host router is unplugged.
+ *	       Lets the NHI recover a port whose link went down while the
+ *	       cable stays attached.
  * @init_interrupts: NHI specific interrupt initialization hook
+ * @router_sleep: Enter host-router sleep with the control channel running
+ * @router_wake: Start the host router's links again after its controller restarted
  * @reset_interface: Resets the host interface
  */
 struct tb_nhi_ops {
@@ -120,18 +164,27 @@ struct tb_nhi_ops {
 	void (*ring_configure)(struct tb_ring *ring, u32 flags, u32 e2e_flags);
 	int (*pci_tunnel_pre_activate)(struct tb_nhi *nhi);
 	int (*pci_tunnel_post_activate)(struct tb_nhi *nhi);
+	bool (*pci_tunnel_disapprove_begin)(struct tb_nhi *nhi, struct tb_switch *sw);
+	void (*pci_tunnel_disapprove_end)(struct tb_nhi *nhi, struct tb_switch *sw);
 	int (*pci_tunnel_deactivate)(struct tb_nhi *nhi);
+	int (*usb3_tunnel_changed)(struct tb_nhi *nhi, bool active);
 	int (*dp_tunnel_pre_activate)(struct tb_nhi *nhi, struct tb_port *in,
 				      struct tb_port *out);
 	int (*dp_tunnel_post_activate)(struct tb_nhi *nhi, struct tb_port *in,
 				       struct tb_port *out, u64 generation);
 	void (*dp_tunnel_deactivate)(struct tb_nhi *nhi, struct tb_port *in,
 				     struct tb_port *out, u64 generation);
+	bool (*add_links)(struct tb_nhi *nhi);
 	bool (*is_present)(struct tb_nhi *nhi);
+	void (*link_lost)(struct tb_nhi *nhi);
 	void (*dp_tunnel_changed)(struct tb_nhi *nhi, u8 in_port, u64 generation, bool active);
 	bool (*dp_tunnel_awaits_display)(struct tb_nhi *nhi, struct tb_port *in);
+	bool (*dp_tunnel_retirable)(struct tb_nhi *nhi, struct tb_port *in, u64 generation);
+	bool (*dp_tunnel_retire_waiting)(struct tb_nhi *nhi, struct tb_port *in, u64 generation);
 	int (*init_interrupts)(struct tb_nhi *nhi);
 	void (*reset_interface)(struct tb_nhi *nhi);
+	int (*router_sleep)(struct tb_nhi *nhi);
+	int (*router_wake)(struct tb_nhi *nhi);
 };
 
 /*
@@ -216,6 +269,35 @@ struct tb_nhi_ops {
 #define QUIRK_KEEP_TUNNELS				BIT(7)
 /* The links of the host router must not enter CL states. */
 #define QUIRK_NO_HOST_CLX				BIT(8)
+/* The links of the domain must stay symmetric. */
+#define QUIRK_NO_ASYM					BIT(9)
+/* Gen4 links of the domain run with link recovery enabled on both ends. */
+#define QUIRK_GEN4_LINK_RECOVERY			BIT(10)
+/*
+ * The host router's firmware runs its TMU, and enhanced uni-directional
+ * mode takes the host's own constants, see tmu.c.
+ */
+#define QUIRK_HOST_TMU					BIT(11)
+/* The host router has no vendor operation that saves its state for a sleep in place. */
+#define QUIRK_CIO_NO_ROUTER_STATE			BIT(12)
+/*
+ * After a sleep in place the host router's links are waited for only as long as a cold
+ * start's training takes, twice over, and a peer that is not back by then is retired as
+ * unplugged; a saved state the router does not take back leaves it as from a cold start.
+ */
+#define QUIRK_CIO_WAKE_GIVES_UP				BIT(13)
+/*
+ * TEST: the sleep in place exchanges the control frames macOS sends to this router (run
+ * mxt6): the PCIe and USB3 paths are left as they are for the sleep and written again
+ * after it, a router below the host sleeps with every wake of its lane adapters and its
+ * PCIe and USB3 wakes enabled, the host's own wake and sleep words are written by its NHI,
+ * and routers are enumerated with a 10 ms notification timeout.
+ */
+#define QUIRK_CIO_MACOS_FRAMES				BIT(14)
+/* Reinitialize device-router TMUs in bi-directional HiFi mode. */
+#define QUIRK_TMU_HIFI_BI				BIT(15)
+/* Do not send USB4 retimer sideband scans on this domain's links. */
+#define QUIRK_NO_RETIMER_SCAN				BIT(16)
 
 /* Host display policies are independent of which optional hooks are installed. */
 #define TB_HOST_DP_NOTIFY		BIT(0)
@@ -231,6 +313,13 @@ struct tb_nhi_ops {
  * being set up again at HBR2 first.
  */
 #define TB_HOST_DP_SHARED_RATE		BIT(6)
+/*
+ * Run the host DP IN adapters' bandwidth allocation mode as the host's own
+ * OS does: 1 Gb/s granularity, and the connection manager acknowledges a
+ * DPTX bandwidth request by holding CM Ack until the adapter has cleared
+ * the request.
+ */
+#define TB_HOST_DP_BW_HELD_ACK		BIT(7)
 
 /*
  * Minimal number of vectors when we use MSI-X. Two for control channel

@@ -8,8 +8,10 @@
 #include <linux/list.h>
 #include <linux/maple_tree.h>
 #include <linux/mutex.h>
+#include <linux/notifier.h>
 #include <linux/types.h>
 #include <linux/spinlock.h>
+#include <linux/workqueue.h>
 
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
@@ -18,6 +20,7 @@
 
 #define APPLE_ISP_DEVICE_NAME "apple-isp"
 #define APPLE_ISP_CARD_NAME "FaceTime HD Camera"
+#define APPLE_ISP_DESK_CARD_NAME "Desk View Camera"
 
 #define ISP_MAX_CHANNELS      6
 #define ISP_IPC_MESSAGE_SIZE  64
@@ -79,6 +82,7 @@ enum isp_firmware_version {
 	ISP_FIRMWARE_V_12_4,
 	ISP_FIRMWARE_V_13_5,
 	ISP_FIRMWARE_V_14_7,
+	ISP_FIRMWARE_V_26_6_2,
 };
 
 struct isp_surf {
@@ -91,6 +95,8 @@ struct isp_surf {
 	dma_addr_t iova;
 	void *virt;
 	refcount_t refcount;
+	/* The ID the firmware got for a SHAREDMALLOC surface, 0 for none. */
+	u32 id;
 	bool gc;
 	bool submitted;
 	bool iova_reserved; /* @iova comes from &apple_isp.iovas */
@@ -98,13 +104,16 @@ struct isp_surf {
 
 struct isp_message {
 	u64 arg0;
-	u64 arg1;
-	u64 arg2;
-	u64 arg3;
-	u64 arg4;
-	u64 arg5;
-	u64 arg6;
-	u64 arg7;
+	/* Written before arg0, which marks the message valid. */
+	struct_group(payload,
+		u64 arg1;
+		u64 arg2;
+		u64 arg3;
+		u64 arg4;
+		u64 arg5;
+		u64 arg6;
+		u64 arg7;
+	);
 } __packed;
 static_assert(sizeof(struct isp_message) == ISP_IPC_MESSAGE_SIZE);
 
@@ -154,6 +163,8 @@ struct isp_preset {
 	struct coord crop_size;
 	/* Processed P010 geometry established by preview or a config reply. */
 	bool p010;
+	/* The sensor config's own rate limit, fps in 8.8; 0: not sent */
+	u16 max_rate;
 };
 
 struct apple_isp_hw {
@@ -162,6 +173,7 @@ struct apple_isp_hw {
 	u64 pmu_base;
 
 	int dsid_count;
+	const u64 *dsid_clr_bases;
 	/* windows of the H17 multi broadcast-clear command, the unused all ones */
 	u8 dsid_slots;
 	u64 dsid_clr_base0;
@@ -194,6 +206,7 @@ struct apple_isp_hw {
 	u32 mbox2_offset;
 	/* further interrupt enable and routing words (ISP17a) */
 	bool mbox_irq_route;
+	bool mbox_extra_enables;
 	/* coprocessor control register, 0 for ISP_COPROC_CONTROL */
 	u32 coproc_control;
 	/* coprocessor status register, 0 for ISP_COPROC_STATUS */
@@ -204,6 +217,13 @@ struct apple_isp_hw {
 	 * quiesced; otherwise they stay busy and never run again.
 	 */
 	u32 coproc_quiesce;
+
+	/*
+	 * The ISP doorbell the ANE rings for the ANE peer endpoint (see
+	 * isp-ane.c), and the value it writes; 0 without the endpoint.
+	 */
+	u64 peer_doorbell;
+	u32 peer_doorbell_value;
 
 	/* windows mapped 1:1 for the firmware */
 	const struct isp_mmio_window *fw_mmio;
@@ -216,6 +236,13 @@ struct apple_isp_hw {
 	 */
 	const struct isp_dapf_window *dapf;
 	unsigned int num_dapf;
+	u32 dapf_sidmask;
+
+	/*
+	 * The boot loader gives the address filter windows from the ADT, in
+	 * apple,dapf-ranges, instead of dapf; fw_mmio is then made from them.
+	 */
+	bool dapf_from_dt;
 
 	/* ISP_GPIO_6 boot mode */
 	u32 boot_mode;
@@ -238,11 +265,20 @@ struct apple_isp_hw {
 	bool fw_restore;
 
 	/*
-	 * The firmware can be started only once per system boot, so once
-	 * started it is kept running while the driver is bound. It starts at
-	 * probe, or at the first stream with deferred_start.
+	 * The firmware isn't started for each stream: once started it is kept
+	 * running while the driver is bound. It starts at probe, or at the
+	 * first stream with deferred_start.
 	 */
 	bool resident_fw;
+
+	/* Resident firmware that starts again after a stop, from its own memory */
+	bool fw_restart;
+
+	/*
+	 * Derive fw_mmio from the first IOMMU DART's apple,dapf-ranges (and
+	 * optional apple,dapf-ctrl), excluding broad non-MMIO filter entries.
+	 */
+	bool fw_mmio_from_dart_dapf;
 
 	/*
 	 * Start the firmware, and detect the camera, at the first stream
@@ -254,6 +290,26 @@ struct apple_isp_hw {
 
 	/* The xx24 setfiles' lens shading strides need zeroing (T8142). */
 	bool setfile_stride_fixup;
+
+	/*
+	 * Firmware that starts again (fw_restore) only with what the device
+	 * tree may lack: the DART address filter registers and the location
+	 * of the data segment. Without them it is kept resident instead.
+	 */
+	bool resident_fallback;
+
+	/*
+	 * Firmware that starts again stays up this long after a stream, so
+	 * that a stream started again soon, as applications do when they
+	 * reopen the camera, does not wait for another firmware start.
+	 */
+	unsigned int fw_idle_ms;
+
+	/* Expose Desk View (1920x1440 NV12, config 6 + tile GDC) as a second video device. */
+	bool desk_view;
+
+	/* Offer 1080p60 / 720p60 / 480p60 from IMX958 sensor config 7 when fps60=Y. */
+	bool fps60;
 };
 
 enum isp_sensor_id {
@@ -305,6 +361,7 @@ enum isp_sensor_id {
 	ISP_IMX853_7622_01,
 	ISP_IMX913_7523_01,
 	ISP_IMX958_2224_01,
+	ISP_IMX958_2226_01,
 	ISP_VD56G0_6221_01,
 	ISP_VD56G0_6222_01,
 };
@@ -328,29 +385,64 @@ struct isp_format {
 	size_t total_size;
 };
 
+#define ISP_LSC_LEGACY_MAX_GRID_X	23
+#define ISP_LSC_LEGACY_MAX_GRID_Y	17
+#define ISP_LSC_LEGACY_MAX_DATA_SIZE	1564
+#define ISP_LSC_MAX_GRID_X		27
+#define ISP_LSC_MAX_GRID_Y		38
+#define ISP_LSC_MAX_DATA_SIZE		0x2010
+
+struct isp_permodule_lsc {
+	bool valid;
+	u8 num_x;
+	u8 num_y;
+	u8 bit_depth;
+	u16 data_size;
+	u32 x_coords[ISP_LSC_MAX_GRID_X];
+	u32 y_coords[ISP_LSC_MAX_GRID_Y];
+	u8 *data;
+};
+
 struct apple_isp {
 	struct device *dev;
 	const struct apple_isp_hw *hw;
+	/*
+	 * The DCP presenting the software camera indicator (apple,camera-indicator):
+	 * its node from probe, its device once found when a stream starts.
+	 */
+	struct device_node *dcp_np;
+	struct device *dcp;
+	bool capture_indicator_required;
+	bool capture_indicator_asserted;
 	enum isp_firmware_version fw_compat;
 	u32 platform_id;
 	u32 temporal_filter;
 	u32 cam_connections_scheme;
+	bool center_stage;
 	struct isp_preset *presets;
 	int num_presets;
+	/* Optional DT apple,mlvnr-sensor-config = <from to> override. */
+	bool has_mlvnr_config;
+	u32 mlvnr_config_from;
+	u32 mlvnr_config_to;
+	struct coord mlvnr_input_dim;
 	/* Read-only sensor configuration replies, cached before video registration. */
 	unsigned int num_sensor_configs;
 	struct isp_sensor_config *sensor_configs;
 
 	int num_channels;
 	struct isp_format fmts[ISP_MAX_CHANNELS];
+	struct isp_permodule_lsc lsc;
 	unsigned int current_ch;
 
 	struct video_device vdev;
+	struct video_device desk_vdev;
 	struct media_device mdev;
 	struct v4l2_device v4l2_dev;
 	struct v4l2_ctrl_handler ctrl_handler;
 	struct v4l2_ctrl *exposure_priority;
 	struct v4l2_ctrl *power_line_frequency;
+	struct v4l2_ctrl *face_detect;
 	/* read-only exposure report of the last frame, NULL without one */
 	struct v4l2_ctrl *gain;
 	struct v4l2_ctrl *exposure;
@@ -358,6 +450,15 @@ struct apple_isp {
 	u32 frame_gain;
 	u32 frame_exposure_us;
 	struct vb2_queue vbq;
+	struct vb2_queue desk_vbq;
+	/* Active streaming queue (main or Desk View), under video_lock */
+	struct vb2_queue *active_vbq;
+	struct isp_preset desk_preset;
+	struct isp_format desk_fmt;
+	unsigned int desk_frame_rate;
+	bool has_desk_view;
+	bool desk_registered;
+	bool fw_desk_dirty;
 	struct mutex video_lock;
 	unsigned int sequence;
 	/* capture rate in frames per second, changes under video_lock */
@@ -390,13 +491,42 @@ struct apple_isp {
 		u64 heap_base;
 		u64 heap_top;
 		u64 data_top; /* 0 unless the bootloader loads the data */
+		/* the coprocessor's reset vector at the first start */
+		u64 entry;
+		/* the coprocessor has run since probe */
+		bool started;
 	} fw;
 	/* changes under video_lock once the video device is registered */
 	enum isp_fw_state fw_state;
+	/* First IPC failure; cleared only after fresh channel initialization. */
+	int ipc_error;
+	/* End the current receive invocation before resident reclamation. */
+	bool ipc_quiescing;
+	/* firmware that starts again, idling until fw_idle_work stops it */
+	bool fw_idle;
+	struct delayed_work fw_idle_work;
+	/*
+	 * Firmware that crashed cannot power the camera module down (its
+	 * status light stays on): it is started once more and stopped cleanly.
+	 */
+	struct delayed_work fw_recover_work;
+	bool fw_recovering;
 	/* the camera was detected; until then a deferred start is pending */
 	bool camera_detected;
 	/* configurations the firmware has, once a deferred start detected them */
 	u32 num_fw_presets;
+
+	/* stops idle resident firmware before a system sleep */
+	struct notifier_block pm_nb;
+	/* After the ANE's own PM_POST_SUSPEND: see apple_isp_pm_notify(). */
+	struct notifier_block pm_post_nb;
+	/* pm_post_nb got this sleep's prepare, so it gets its post too. */
+	bool pm_post_armed;
+
+	/* stopped for system sleep, to start again on resume */
+	bool fw_sleep_stopped;
+	/* restarts a stream that ran across that sleep, see apple_isp_resume() */
+	struct work_struct resume_work;
 
 	struct isp_surf *ipc_surf;
 	struct isp_surf *extra_surf;
@@ -406,6 +536,19 @@ struct apple_isp {
 	void *fw_data;
 	void *fw_data_copy;
 	size_t fw_data_size;
+	/* and the boot loader's heap memory, where it provides it */
+	void *fw_heap;
+	void *fw_heap_copy;
+	size_t fw_heap_size;
+	/*
+	 * With hw->fw_restart, across a hibernation: the CRC32 of the firmware
+	 * text segment at the freeze. The boot that resumes the image must have
+	 * loaded the same text again for the firmware to start (apple_isp_restore()).
+	 */
+	u32 fw_text_crc;
+	bool fw_text_crc_valid;
+	/* hw, as this device runs it (see apple_isp_select_hw()) */
+	struct apple_isp_hw hw_local;
 	struct isp_surf *log_surf;
 	struct isp_surf *bt_surf;
 	struct isp_surf *meta_surfs[ISP_MAX_BUFFERS];
@@ -416,7 +559,37 @@ struct apple_isp {
 	 */
 	struct list_head gc;
 	struct list_head gc_released;
-	struct mutex gc_lock; /* protects @gc and @gc_released */
+	struct mutex gc_lock; /* protects @gc, @gc_released and @surf_id */
+	/* the last SHAREDMALLOC surface ID given to the firmware */
+	u32 surf_id;
+	/*
+	 * The ANE the firmware runs its networks on (isp-ane.c): its rings,
+	 * whether the ANE side is attached, and whether the firmware has the
+	 * endpoint.
+	 */
+	struct apple_ane *ane;
+	struct isp_surf *ane_rings[2];
+	/*
+	 * The ANE networks file (isp-ane.c), read once; no pages: not read yet.
+	 * ane_net_missing: its absence was reported.
+	 */
+	struct page **ane_net_pages;
+	unsigned int ane_net_npages;
+	struct sg_table ane_net_sgt;
+	size_t ane_net_size;
+	bool ane_net_missing;
+	phys_addr_t ane_doorbell;
+	u32 ane_doorbell_value;
+	bool ane_attached;
+	bool ane_set;
+	/*
+	 * ane_untested: the endpoint was set and no stream has started since.
+	 * ane_failed: a stream failed that way, so no endpoint until reload.
+	 */
+	bool ane_untested;
+	bool ane_failed;
+	/* Face detection was enabled for this stream and starts with it. */
+	bool face_detection;
 	struct workqueue_struct *wq;
 
 	int num_ipc_chans;
@@ -454,6 +627,8 @@ struct apple_isp {
 	 * resident firmware cannot be started again before the next boot.
 	 */
 	bool ipc_failed;
+	/* The coprocessor control word holds the start word this driver wrote */
+	bool coproc_left;
 };
 
 struct isp_chan_ops {
@@ -515,9 +690,39 @@ static inline bool isp_has_p010(struct apple_isp *isp)
 	return false;
 }
 
+static inline bool isp_is_desk_queue(const struct apple_isp *isp,
+				     const struct vb2_queue *vq)
+{
+	return vq == &isp->desk_vbq;
+}
+
+static inline bool isp_stream_is_desk(const struct apple_isp *isp)
+{
+	return isp->active_vbq == &isp->desk_vbq;
+}
+
+static inline struct isp_format *isp_get_stream_format(struct apple_isp *isp)
+{
+	return isp_stream_is_desk(isp) ? &isp->desk_fmt :
+					 isp_get_current_format(isp);
+}
+
+static inline struct isp_format *isp_get_queue_format(struct apple_isp *isp,
+						      const struct vb2_queue *vq)
+{
+	return isp_is_desk_queue(isp, vq) ? &isp->desk_fmt :
+					    isp_get_current_format(isp);
+}
+
+static inline unsigned int isp_get_stream_frame_rate(const struct apple_isp *isp)
+{
+	return isp_stream_is_desk(isp) ? isp->desk_frame_rate :
+					 isp->frame_rate;
+}
+
 static inline bool isp_is_p010(struct apple_isp *isp)
 {
-	return isp_get_current_format(isp)->pixelformat == V4L2_PIX_FMT_P010;
+	return isp_get_stream_format(isp)->pixelformat == V4L2_PIX_FMT_P010;
 }
 
 static inline unsigned int isp_num_rendered(struct apple_isp *isp)

@@ -125,7 +125,7 @@ impl Mapping {
         if size == 0 {
             return Err(EINVAL);
         }
-        let mode = super::boot::glue::memory_mode(phys, size as u64)?;
+        let mode = super::memory_mode(phys, size as u64)?;
         if mode == bindings::MEMREMAP_WC as u32 {
             return Self::write_combined(phys, size);
         }
@@ -151,6 +151,21 @@ impl Mapping {
     /// Physical address of byte 0.
     pub(crate) fn phys(&self) -> u64 {
         self.phys
+    }
+
+    /// Cleans the whole mapping to the point of coherency when it is the kernel's cacheable
+    /// mapping of reserved System RAM ([`Self::region`]); device and write-combined mappings
+    /// need nothing.
+    pub(crate) fn clean_poc(&self) {
+        if self.kind != Kind::WriteBack {
+            return;
+        }
+        let start = self.raw.addr();
+        // SAFETY: `start..start + maxsize` is this live mapping; cleaning a cacheable range has
+        // no other effect.
+        unsafe {
+            bindings::dcache_clean_poc(start as _, (start + self.raw.size()) as _);
+        }
     }
 }
 
@@ -237,6 +252,7 @@ impl Regs {
 
     /// Reads the identification words and the enabled-core mask (once the GPU is powered). A
     /// SoC with more than 32 core slots carries the mask in two words.
+    #[cfg(CONFIG_DRM_ASAHI_G15)]
     pub(crate) fn identity(&self, cfg: &super::Config) -> Result<Identity> {
         let version = self.sgx.io().try_read32(SGX_ID)?;
         let counts = self.sgx.io().try_read32(SGX_ID + 0x10)?;

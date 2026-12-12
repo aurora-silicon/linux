@@ -19,6 +19,17 @@ maintainers:
 
 allOf:
   - $ref: dma-controller.yaml#
+  - if:
+      not:
+        properties:
+          compatible:
+            contains:
+              enum:
+                - apple,t6050-display-admac
+                - apple,t8152-display-admac
+    then:
+      properties:
+        apple,admac-control: false
 
 properties:
   compatible:
@@ -44,6 +55,20 @@ properties:
       - items:
           - const: apple,t6041-admac
           - const: apple,t8132-admac
+      - const: apple,t8152-admac
+      - items:
+          - const: apple,t6050-admac
+          - const: apple,t8140-admac
+      - description:
+          A display engine's own ADMAC (ADT "self-actuated"), which
+          feeds the engine's DisplayPort/HDMI audio.
+        oneOf:
+          - enum:
+              - apple,t6050-display-admac
+              - apple,t8152-display-admac
+          - items:
+              - const: apple,t8142-display-admac
+              - const: apple,t6050-display-admac
 
   reg:
     maxItems: 1
@@ -87,6 +112,12 @@ properties:
 
   resets:
     maxItems: 1
+
+  apple,admac-control:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      The display ADMAC's control block, its LLT escalation detector (see
+      apple,admac-control.yaml).
 
 required:
   - compatible

@@ -198,6 +198,7 @@
 #include <linux/export.h>
 #include <linux/file.h>
 #include <linux/fs.h>
+#include <linux/moduleparam.h>
 #include <linux/sched/signal.h>
 #include <linux/sync_file.h>
 #include <linux/uaccess.h>
@@ -212,6 +213,12 @@
 
 #include "drm_internal.h"
 
+static bool syncobj_timeline_direct_wait = true;
+module_param_named(syncobj_timeline_direct_wait,
+		   syncobj_timeline_direct_wait, bool, 0644);
+MODULE_PARM_DESC(syncobj_timeline_direct_wait,
+		 "Wait on a timeline point's contained fence when all older points are complete");
+
 struct syncobj_wait_entry {
 	struct list_head node;
 	struct task_struct *task;
@@ -222,6 +229,72 @@ struct syncobj_wait_entry {
 
 static void syncobj_wait_syncobj_func(struct drm_syncobj *syncobj,
 				      struct syncobj_wait_entry *wait);
+
+/*
+ * Check whether every predecessor of a timeline chain node is already
+ * signaled using only monotonic flag checks (no driver callbacks, safe under
+ * syncobj->lock). A prior node whose wait was previously bypassed by
+ * drm_syncobj_direct_wait_fence() never had dma_fence_signal() called on the
+ * chain wrapper itself, even though its contained fence and earlier nodes are
+ * already signaled.
+ */
+static bool drm_syncobj_chain_prev_signaled(struct dma_fence *prev)
+{
+	unsigned int steps = 0;
+
+	while (prev) {
+		struct dma_fence_chain *prev_chain;
+		struct dma_fence *next;
+
+		if (test_bit(DMA_FENCE_FLAG_SIGNALED_BIT, &prev->flags)) {
+			dma_fence_put(prev);
+			return true;
+		}
+		prev_chain = to_dma_fence_chain(prev);
+		if (!prev_chain || !prev_chain->fence ||
+		    !test_bit(DMA_FENCE_FLAG_SIGNALED_BIT,
+			      &prev_chain->fence->flags) ||
+		    ++steps > 8) {
+			dma_fence_put(prev);
+			return false;
+		}
+		rcu_read_lock();
+		next = dma_fence_get_rcu_safe(&prev_chain->prev);
+		rcu_read_unlock();
+		dma_fence_put(prev);
+		prev = next;
+	}
+	return true;
+}
+
+/*
+ * A chain node is the conjunction of its contained fence and its predecessor.
+ * Once the predecessor is signaled it remains so, making the contained fence
+ * an equivalent wait target. Waiting on it directly avoids the chain's
+ * irq_work propagation without changing the timeline stored in the syncobj.
+ */
+static struct dma_fence *drm_syncobj_direct_wait_fence(struct dma_fence *fence)
+{
+	struct dma_fence_chain *chain;
+	struct dma_fence *contained, *prev;
+
+	if (!syncobj_timeline_direct_wait || !fence)
+		return fence;
+
+	chain = to_dma_fence_chain(fence);
+	if (!chain)
+		return fence;
+
+	rcu_read_lock();
+	prev = dma_fence_get_rcu_safe(&chain->prev);
+	rcu_read_unlock();
+	if (!drm_syncobj_chain_prev_signaled(prev))
+		return fence;
+
+	contained = dma_fence_get(chain->fence);
+	dma_fence_put(fence);
+	return contained;
+}
 
 struct syncobj_eventfd_entry {
 	struct list_head node;
@@ -283,7 +356,7 @@ static void drm_syncobj_fence_add_wait(struct drm_syncobj *syncobj,
 	} else if (!fence) {
 		wait->fence = dma_fence_get_stub();
 	} else {
-		wait->fence = fence;
+		wait->fence = drm_syncobj_direct_wait_fence(fence);
 	}
 	spin_unlock(&syncobj->lock);
 }
@@ -471,6 +544,8 @@ int drm_syncobj_find_fence(struct drm_file *file_private,
 			 */
 			if (!*fence)
 				*fence = dma_fence_get_stub();
+			else
+				*fence = drm_syncobj_direct_wait_fence(*fence);
 
 			goto out;
 		}
@@ -1025,7 +1100,7 @@ static void syncobj_wait_syncobj_func(struct drm_syncobj *syncobj,
 	} else if (!fence) {
 		wait->fence = dma_fence_get_stub();
 	} else {
-		wait->fence = fence;
+		wait->fence = drm_syncobj_direct_wait_fence(fence);
 	}
 
 	wake_up_process(wait->task);
@@ -1131,7 +1206,7 @@ static signed long drm_syncobj_array_wait_timeout(struct drm_syncobj **syncobjs,
 		}
 
 		if (fence)
-			entries[i].fence = fence;
+			entries[i].fence = drm_syncobj_direct_wait_fence(fence);
 		else
 			entries[i].fence = dma_fence_get_stub();
 
@@ -1490,6 +1565,8 @@ syncobj_eventfd_entry_func(struct drm_syncobj *syncobj,
 		 * so that the eventfd still gets signaled below.
 		 */
 		fence = dma_fence_get_stub();
+	} else {
+		fence = drm_syncobj_direct_wait_fence(fence);
 	}
 
 	list_del_init(&entry->node);

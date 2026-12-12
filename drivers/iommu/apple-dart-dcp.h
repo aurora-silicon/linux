@@ -33,6 +33,8 @@ struct apple_dart_dcp {
 	DECLARE_BITMAP(arena, DCP_DART_ENTRIES); /* SID0 retained surfaces only. */
 	/* SID0 arena slices claimed as remappable host windows. */
 	DECLARE_BITMAP(window, DCP_DART_ENTRIES);
+	/* Number of contiguous slices (1..2) owned by a window starting at root. */
+	u8 window_slices[DCP_DART_ENTRIES];
 	unsigned long retained; /* SID0 pages pinned after an uncertain unmap. */
 	u32 ttbr;
 	unsigned int sid;
@@ -68,65 +70,96 @@ struct apple_dart_dcp {
 	} while (0)
 
 /*
- * J713 external display DART: its power not confirmed since sleep (from
- * suspend until its firmware powers it up again): no register of it may be
- * read or written, and nothing is retired for that.
+ * A power-gated display DART (see struct apple_dart): its power not
+ * confirmed since it may have gone off (from sleep, or from a power-down by
+ * its DCP, until it is confirmed on again): no register of it may be read or
+ * written, and nothing is retired for that.
  */
-static inline bool apple_dart_dispext_unconfirmed(const struct apple_dart *dart)
+static inline bool apple_dart_pm_unconfirmed(const struct apple_dart *dart)
 {
-	return dart->dispext && READ_ONCE(dart->dispext_unverified);
+	return dart->power_gated && READ_ONCE(dart->pm_unverified);
 }
 
 /*
- * A use of an external display DART's registers, taken at the start of an
+ * A use of a power-gated display DART's registers, taken at the start of an
  * operation and dropped at its end, and only with its power confirmed:
- * false (the caller returns -EAGAIN, nothing retired) from sleep until its
- * next confirmed power-up. Inside it the operation's steps, flushes included,
- * run unchecked: an invalidation (sleep) waits for it to end. Any other
- * DART: always true, no count.
+ * false (the caller returns -EAGAIN, nothing retired) from the moment it may
+ * go off until its next confirmed power-up. Inside it the operation's steps,
+ * flushes included, run unchecked: an invalidation waits for it to end. Any
+ * other DART: always true, no count.
  */
-static inline bool apple_dart_dispext_get(struct apple_dart *dart)
+static inline bool apple_dart_pm_get(struct apple_dart *dart)
 {
 	unsigned long flags;
 	bool ok;
 
-	if (!dart->dispext)
+	if (!dart->power_gated)
 		return true;
-	spin_lock_irqsave(&dart->dispext_pm_lock, flags);
-	ok = !dart->dispext_unverified;
+	spin_lock_irqsave(&dart->pm_gate_lock, flags);
+	ok = !dart->pm_unverified;
 	if (ok)
-		dart->dispext_users++;
-	spin_unlock_irqrestore(&dart->dispext_pm_lock, flags);
+		dart->pm_users++;
+	spin_unlock_irqrestore(&dart->pm_gate_lock, flags);
 	return ok;
 }
 
-static inline void apple_dart_dispext_put(struct apple_dart *dart)
+static inline void apple_dart_pm_put(struct apple_dart *dart)
 {
 	unsigned long flags;
 
-	if (!dart->dispext)
+	if (!dart->power_gated)
 		return;
-	spin_lock_irqsave(&dart->dispext_pm_lock, flags);
-	if (!--dart->dispext_users)
-		wake_up_all(&dart->dispext_wq);
-	spin_unlock_irqrestore(&dart->dispext_pm_lock, flags);
+	spin_lock_irqsave(&dart->pm_gate_lock, flags);
+	if (!--dart->pm_users)
+		wake_up_all(&dart->pm_wq);
+	spin_unlock_irqrestore(&dart->pm_gate_lock, flags);
 }
 
 /*
- * Sleep: no power confirmed from now on, a new generation (a check
- * still under way confirms nothing), and every use in flight waited for.
- * @suspend: asleep until the matching resume (no check runs then).
+ * Sleep or a power-down: no power confirmed from now on, a new generation (a
+ * check still under way confirms nothing), and every use in flight waited
+ * for. @suspend: asleep until the matching resume (no check runs then).
  */
-static inline void apple_dart_dispext_invalidate(struct apple_dart *dart, bool suspend)
+static inline void apple_dart_pm_invalidate(struct apple_dart *dart, bool suspend)
 {
 	unsigned long flags;
 
-	spin_lock_irqsave(&dart->dispext_pm_lock, flags);
-	dart->dispext_unverified = true;
-	dart->dispext_sleeping = suspend;
-	dart->dispext_gen++;
-	spin_unlock_irqrestore(&dart->dispext_pm_lock, flags);
-	wait_event(dart->dispext_wq, !READ_ONCE(dart->dispext_users));
+	spin_lock_irqsave(&dart->pm_gate_lock, flags);
+	dart->pm_unverified = true;
+	dart->pm_sleeping = suspend;
+	dart->pm_gen++;
+	spin_unlock_irqrestore(&dart->pm_gate_lock, flags);
+	wait_event(dart->pm_wq, !READ_ONCE(dart->pm_users));
+}
+
+/*
+ * The locks of every borrowed stream of @dart, in a fixed order (SID23, then
+ * SID0, then SID16). An internal display DART's host_off changes only with
+ * all of them held, so under any one of them it is stable: while it is set,
+ * the DART's DCP has it powered down (or powering down), and its generic DMA
+ * streams (SID0, SID23) update their page tables in memory only, with no
+ * register used; its power-up flushes every translation, with these locks
+ * held, before it enables the streams again.
+ */
+static void __maybe_unused apple_dart_host_lock(struct apple_dart *dart, unsigned long *flags)
+{
+	struct apple_dart_dcp *streams[] = { dart->dcp, dart->frontend[0], dart->frontend[1] };
+	unsigned int held = 0;
+
+	local_irq_save(*flags);
+	for (unsigned int i = 0; i < ARRAY_SIZE(streams); i++)
+		if (streams[i])
+			spin_lock_nested(&streams[i]->lock, held++);
+}
+
+static void __maybe_unused apple_dart_host_unlock(struct apple_dart *dart, unsigned long flags)
+{
+	struct apple_dart_dcp *streams[] = { dart->frontend[1], dart->frontend[0], dart->dcp };
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(streams); i++)
+		if (streams[i])
+			spin_unlock(&streams[i]->lock);
+	local_irq_restore(flags);
 }
 
 /* Every borrowed stream of @dart, for one reason. */
@@ -160,9 +193,19 @@ struct apple_dart_dcp_allocation {
 };
 
 /* SID0 slices for the retained copy surfaces; generic DMA gets the other free ones. */
-#define DCP_DART_SCANOUT_SLOTS	4
-/* An external display DART's SID0 arena: the surfaces and host windows. */
-#define DCP_DART_DISPEXT_SLOTS	10
+#define DCP_DART_SCANOUT_SLOTS		4
+/*
+ * An external display DART's SID0 arena (reserved at admission, before mode
+ * selection): up to 18 x 32-MiB slices (576 MiB of the 64-GiB aperture, +256 MiB
+ * over the previous 10-slice cap, leaving >63 GiB unreserved; external SID0 has
+ * no generic DMA consumer and allocates no physical RAM until surfaces are used).
+ */
+#define DCP_DART_DISPEXT_SLOTS		18
+/* Up to two contiguous 32-MiB slices (64 MiB) per external surface or window. */
+#define DCP_DART_DISPEXT_MAX_SLICES	2
+#define DCP_DART_DISPEXT_MAX_SIZE	(DCP_DART_DISPEXT_MAX_SLICES * DCP_DART_SLICE)
+/* Total retained external SID0 surface budget (fits 4K + 5K upgrade and D201). */
+#define DCP_DART_DISPEXT_SCANOUT_MAX	(6 * DCP_DART_SLICE)
 
 static bool apple_dart_has_borrowed(struct apple_dart *dart)
 {
@@ -207,7 +250,7 @@ static bool apple_dart_dcp_registers(struct apple_dart_dcp *dcp)
 	struct apple_dart *dart = dcp->dart;
 	u32 protect, ttbr, tcr, streams;
 
-	/* An external display DART's callers hold a use of it (apple_dart_dispext_get()). */
+	/* An external display DART's callers hold a use of it (apple_dart_pm_get()). */
 	if (READ_ONCE(dcp->failed))
 		return false;
 	protect = readl(dart->regs + DART_T8110_PROTECT);
@@ -370,6 +413,27 @@ static int apple_dart_dcp_arena(struct apple_dart_dcp *dcp)
 	return slots >= DCP_DART_SCANOUT_SLOTS ? 0 : -ENOSPC;
 }
 
+/*
+ * The @i-th memory-region entry of @consumer in *@node, NULL for one whose
+ * node is disabled. A tree may carry disabled placeholders for regions only
+ * another handoff fills, as the J713's dcpextN text, data and heap for the
+ * 27.2 image, after which the 26.6.2 boot loader appends its own regions. A
+ * disabled node reserves nothing, so the borrowed path neither checks nor
+ * maps it. A phandle that resolves to no node is still refused.
+ */
+static int apple_dart_dcp_region(struct device_node *consumer, int i,
+				 struct device_node **node)
+{
+	*node = of_parse_phandle(consumer, "memory-region", i);
+	if (!*node)
+		return -EINVAL;
+	if (!of_device_is_available(*node)) {
+		of_node_put(*node);
+		*node = NULL;
+	}
+	return 0;
+}
+
 /* Snapshot only this consumer's real no-map reservations, before table admission. */
 static int apple_dart_dcp_leaf_regions(struct apple_dart_dcp *dcp)
 {
@@ -391,8 +455,11 @@ static int apple_dart_dcp_leaf_regions(struct apple_dart_dcp *dcp)
 		struct resource res;
 		struct reserved_mem *rmem;
 
-		node = of_parse_phandle(consumer, "memory-region", i);
-		if (!node) { ret = -EINVAL; break; }
+		ret = apple_dart_dcp_region(consumer, i, &node);
+		if (ret)
+			break;
+		if (!node)
+			continue;
 		rmem = of_reserved_mem_lookup(node);
 		if (!of_property_read_bool(node, "no-map") ||
 		    of_address_to_resource(node, 0, &res) || !rmem ||
@@ -404,6 +471,8 @@ static int apple_dart_dcp_leaf_regions(struct apple_dart_dcp *dcp)
 			break;
 		dcp->leaf_regions[dcp->nr_leaf_regions++] = res;
 	}
+	if (!ret && !dcp->nr_leaf_regions)
+		ret = -EINVAL;
 out:
 	of_node_put(consumer);
 	return ret;
@@ -486,8 +555,13 @@ static bool apple_dart_dcp_leaf_safe(const struct apple_dart_dcp *dcp, u64 leaf)
 				 IORES_DESC_NONE) == REGION_DISJOINT;
 }
 
+/*
+ * Import SID @sid, whose tables live in [@start, @end); @firmware supplies the
+ * rest of the ADT description. Passed by reference: the tables are ~0.5 KiB.
+ */
 static int apple_dart_dcp_import(struct apple_dart *dart, unsigned int sid,
-				 struct dcp_adt_tables bounds, struct apple_dart_dcp **result)
+				 const struct dcp_adt_tables *firmware, u64 start, u64 end,
+				 struct apple_dart_dcp **result)
 {
 	struct apple_dart_dcp *dcp;
 	u64 root_pa;
@@ -506,7 +580,7 @@ static int apple_dart_dcp_import(struct apple_dart *dart, unsigned int sid,
 			"DCP admission: lock=%d type=%u streams=%u page=%u IAS/OAS=%u/%u range=%pad..%pad TCR%u=%08x enabled=%08x\n",
 			dart->locked, dart->hw->type, dart->num_streams, dart->pgsize,
 			dart->ias, dart->oas, &dart->dma_min, &dart->dma_max, sid, tcr, enabled);
-	ret = apple_dart_dcp_excluded(dart, bounds.start, bounds.end);
+	ret = apple_dart_dcp_excluded(dart, start, end);
 	if (ret)
 		return dev_err_probe(dart->dev, ret, "DCP table storage is not excluded memory\n");
 	dcp = apple_dart_retained_alloc(dart, sizeof(*dcp));
@@ -514,7 +588,9 @@ static int apple_dart_dcp_import(struct apple_dart *dart, unsigned int sid,
 		return -ENOMEM;
 	dcp->dart = dart;
 	dcp->sid = sid;
-	dcp->firmware = bounds;
+	dcp->firmware = *firmware;
+	dcp->firmware.start = start;
+	dcp->firmware.end = end;
 	ret = apple_dart_dcp_excluded_regions(dcp);
 	if (ret)
 		return dev_err_probe(dart->dev, ret, "invalid reserved-memory leaf exclusions\n");
@@ -528,17 +604,17 @@ static int apple_dart_dcp_import(struct apple_dart *dart, unsigned int sid,
 	INIT_LIST_HEAD(&dcp->shared);
 	dcp->ttbr = readl(dart->regs + DART_TTBR(dart, sid, 0));
 	root_pa = ((u64)dcp->ttbr >> 2) << 14;
-	if ((dcp->ttbr & 3) != 1 || (sid != 23 && root_pa != bounds.start) ||
-	    !dcp_dart_contains(bounds.start, bounds.end, root_pa, DCP_DART_PAGE))
+	if ((dcp->ttbr & 3) != 1 || (sid != 23 && root_pa != start) ||
+	    !dcp_dart_contains(start, end, root_pa, DCP_DART_PAGE))
 		return dev_err_probe(dart->dev, -EINVAL,
 			"DCP admission: TTBR%u=%08x root=%llx outside ADT [%llx,%llx) or invalid flags\n",
-			sid, dcp->ttbr, root_pa, bounds.start, bounds.end);
-	storage = apple_dart_retained_memremap(dart, bounds.start, bounds.end - bounds.start);
+			sid, dcp->ttbr, root_pa, start, end);
+	storage = apple_dart_retained_memremap(dart, start, end - start);
 	if (IS_ERR(storage))
 		return PTR_ERR(storage);
 	if (!storage)
 		return -ENOMEM;
-	dcp->root = (u64 *)(storage + root_pa - bounds.start);
+	dcp->root = (u64 *)(storage + root_pa - start);
 	for (unsigned int i = 0; i < DCP_DART_ENTRIES; i++) {
 		u64 pte = READ_ONCE(dcp->root[i]);
 		u64 pa = dcp_dart_pte_phys(pte);
@@ -550,16 +626,16 @@ static int apple_dart_dcp_import(struct apple_dart *dart, unsigned int sid,
 		dcp->entry[i] = pte;
 		if (!pte)
 			continue;
-		if (pa == root_pa || !dcp_dart_contains(bounds.start, bounds.end, pa, DCP_DART_PAGE))
+		if (pa == root_pa || !dcp_dart_contains(start, end, pa, DCP_DART_PAGE))
 			return dev_err_probe(dart->dev, -EINVAL,
 				"DCP admission: root[%u]=%016llx child=%llx outside ADT [%llx,%llx) or aliases root\n",
-				i, pte, pa, bounds.start, bounds.end);
+				i, pte, pa, start, end);
 		for (unsigned int j = 0; j < i; j++)
 			if (dcp->entry[j] && dcp_dart_pte_phys(dcp->entry[j]) == pa)
 				return dev_err_probe(dart->dev, -EINVAL,
 					"DCP admission: roots %u and %u alias child=%llx\n",
 					j, i, pa);
-		dcp->table[i] = (u64 *)(storage + pa - bounds.start);
+		dcp->table[i] = (u64 *)(storage + pa - start);
 		set_bit(i, dcp->foreign);
 		if (sid != 23) {
 			dcp->expected[i] = apple_dart_retained_alloc(dart, DCP_DART_PAGE);
@@ -610,7 +686,7 @@ static int apple_dart_dcp_prepare(struct apple_dart *dart)
 
 	if (ret)
 		return dev_err_probe(dart->dev, ret, "cannot validate existing ADT table handoff\n");
-	return apple_dart_dcp_import(dart, 23, tables, &dart->dcp);
+	return apple_dart_dcp_import(dart, 23, &tables, tables.start, tables.end, &dart->dcp);
 }
 
 static bool apple_dart_dcp_iova(u64 iova)
@@ -640,10 +716,22 @@ static phys_addr_t apple_dart_dcp_translate(struct apple_dart_dcp *dcp, u64 iova
 		goto out;
 	}
 	/*
+	 * Powered down by its DCP (stable under this lock): no register, so
+	 * only the host-owned leaves, which expected[] mirrors.
+	 */
+	if (READ_ONCE(dcp->dart->host_off)) {
+		if (!test_bit(root, dcp->foreign) && dcp->expected[root]) {
+			pte = dcp->expected[root][leaf];
+			if (pte)
+				phys = dcp_dart_pte_phys(pte) | (iova & (DCP_DART_PAGE - 1));
+		}
+		goto out;
+	}
+	/*
 	 * An external display DART's registers only inside a use of them (its
 	 * power confirmed, a sleep waits for it): none, no lookup.
 	 */
-	if (dcp->failed || !apple_dart_dispext_get(dcp->dart))
+	if (dcp->failed || !apple_dart_pm_get(dcp->dart))
 		goto out;
 	used = true;
 	if (!apple_dart_dcp_registers(dcp))
@@ -675,7 +763,7 @@ static phys_addr_t apple_dart_dcp_translate(struct apple_dart_dcp *dcp, u64 iova
 out:
 	spin_unlock_irqrestore(&dcp->lock, flags);
 	if (used)
-		apple_dart_dispext_put(dcp->dart);
+		apple_dart_pm_put(dcp->dart);
 	return phys;
 }
 
@@ -820,7 +908,7 @@ put_node:
  */
 static int apple_dart_dispext_prepare(struct apple_dart *dart)
 {
-	struct dcp_adt_tables firmware, bounds;
+	struct dcp_adt_tables firmware;
 	struct dcp_adt_frontend frontend;
 	struct apple_dart_dcp *borrowed;
 	int ret;
@@ -835,10 +923,8 @@ static int apple_dart_dispext_prepare(struct apple_dart *dart)
 		return dev_err_probe(dart->dev, ret, "tables not described\n");
 	if (!(frontend.seen & 4) || frontend.end[1] <= frontend.start[1])
 		return dev_err_probe(dart->dev, -ENODEV, "no SID16 table region\n");
-	bounds = firmware;
-	bounds.start = frontend.start[1];
-	bounds.end = frontend.end[1];
-	ret = apple_dart_dcp_import(dart, 16, bounds, &borrowed);
+	ret = apple_dart_dcp_import(dart, 16, &firmware, frontend.start[1], frontend.end[1],
+				    &borrowed);
 	if (ret)
 		return ret;
 	if (!apple_dart_dcp_registers(borrowed))
@@ -859,10 +945,8 @@ static int apple_dart_dispext_prepare(struct apple_dart *dart)
 		dev_info(dart->dev, "no SID0 table region: SID0 left alone\n");
 		return 0;
 	}
-	bounds = firmware;
-	bounds.start = frontend.start[0];
-	bounds.end = frontend.end[0];
-	ret = apple_dart_dcp_import(dart, 0, bounds, &borrowed);
+	ret = apple_dart_dcp_import(dart, 0, &firmware, frontend.start[0], frontend.end[0],
+				    &borrowed);
 	if (ret || !apple_dart_dcp_registers(borrowed)) {
 		dev_warn(dart->dev, "SID0 not adopted (%d); SID16 is\n", ret);
 		return 0;
@@ -938,12 +1022,10 @@ static int apple_dart_frontend_prepare(struct apple_dart *dart)
 	if (ret)
 		return ret;
 	for (unsigned int i = 0; i < 2; i++) {
-		struct dcp_adt_tables bounds = firmware;
 		struct device_node *node;
 
-		bounds.start = frontend.start[i];
-		bounds.end = frontend.end[i];
-		ret = apple_dart_dcp_import(dart, i ? 16 : 0, bounds, &borrowed[i]);
+		ret = apple_dart_dcp_import(dart, i ? 16 : 0, &firmware, frontend.start[i],
+					    frontend.end[i], &borrowed[i]);
 		if (ret)
 			return ret;
 		node = of_find_node_by_path(i ? "disp0_piodma" : "disp0");
@@ -994,10 +1076,19 @@ static const struct attribute_group apple_dart_frontend_group = {
 	.attrs = apple_dart_frontend_attrs,
 };
 
+/*
+ * Per-DCP retained-layout admission: internal or external M4 handoff,
+ * requiring the qualified 26.6.2 firmware alongside the DCP node's readiness
+ * marker (or absent marker for older boot loaders on the internal DCP).
+ */
+static bool apple_dart_dcp_firmware(const struct device_node *np)
+{
+	return apple_t8132_dcp_m4_ready(np) || apple_t8132_dcpext_m4_ready(np);
+}
+
 static int apple_dart_dcp_validate(struct apple_dart_dcp *dcp, struct device *dev)
 {
 	struct device_node *node;
-	const char *uuid;
 	unsigned int count = 0;
 	unsigned int oslogs = 0;
 	u32 seen = 0;
@@ -1018,8 +1109,7 @@ static int apple_dart_dcp_validate(struct apple_dart_dcp *dcp, struct device *de
 	if (!of_device_is_compatible(dev->of_node,
 				     dcp->dart->dcp_instance == &dcp_adt_internal ?
 				     "apple,t8132-dcp" : "apple,t8132-dcpext") ||
-	    of_property_read_string(dev->of_node, "apple,firmware-uuid", &uuid) ||
-	    strcmp(uuid, "81BAF476-679D-3CC0-8C6A-E6B6FA659D5E") ||
+	    !apple_dart_dcp_firmware(dev->of_node) ||
 	    (dcp->owner && dcp->owner != dev))
 		return -ENODEV;
 	/* Do not silently skip malformed ranges or allocation failures in a list helper. */
@@ -1032,9 +1122,11 @@ static int apple_dart_dcp_validate(struct apple_dart_dcp *dcp, struct device *de
 		unsigned int matches = 0;
 		int bytes;
 
-		node = of_parse_phandle(dev->of_node, "memory-region", i);
+		ret = apple_dart_dcp_region(dev->of_node, i, &node);
+		if (ret)
+			return ret;
 		if (!node)
-			return -EINVAL;
+			continue;
 		if (!of_device_is_compatible(node, "apple,asc-mem") ||
 		    !of_property_read_bool(node, "no-map") ||
 		    of_address_to_resource(node, 0, &res)) {
@@ -1359,6 +1451,14 @@ static size_t apple_dart_dcp_unmap(struct apple_dart_dcp *dcp, u64 iova,
 	size_t unmapped;
 
 	/*
+	 * An internal display DART that its DCP powers down: no use of its
+	 * registers is needed. Under the stream's lock __apple_dart_dcp_unmap()
+	 * sees whether the DART is powered (apple_dart_host_lock()), and while it
+	 * is not, only updates the page tables.
+	 */
+	if (dcp->dart->ps_prot)
+		return __apple_dart_dcp_unmap(dcp, iova, size, count, gather);
+	/*
 	 * On an external display DART, only inside a use of its registers.
 	 * Returning 0 (nothing unmapped) is not safe for general DMA teardown:
 	 * the caller would take the IOVA as unmapped and reuse it, or free
@@ -1367,13 +1467,13 @@ static size_t apple_dart_dcp_unmap(struct apple_dart_dcp *dcp, u64 iova,
 	 * has no generic DMA user (its host mappings are the private window and
 	 * scanout APIs, which never come through here).
 	 */
-	if (!apple_dart_dispext_get(dcp->dart)) {
+	if (!apple_dart_pm_get(dcp->dart)) {
 		dev_err_ratelimited(dcp->dart->dev, "SID%u unmap at %llx while unconfirmed since sleep: refused\n",
 				    dcp->sid, iova);
 		return 0;
 	}
 	unmapped = __apple_dart_dcp_unmap(dcp, iova, size, count, gather);
-	apple_dart_dispext_put(dcp->dart);
+	apple_dart_pm_put(dcp->dart);
 	return unmapped;
 }
 
@@ -1411,8 +1511,13 @@ static size_t __apple_dart_dcp_unmap(struct apple_dart_dcp *dcp, u64 iova,
 	while (cleared < count && dcp->table[root][leaf + cleared])
 		WRITE_ONCE(dcp->table[root][leaf + cleared++], 0);
 	dma_wmb();
-	/* Strict SID0: invalidate before the IOVA or its pages can be reused. */
-	if (cleared && dcp->sid == 0 && apple_dart_dcp_flush(dcp)) {
+	/*
+	 * Strict SID0: invalidate before the IOVA or its pages can be reused.
+	 * Not while its DCP has the DART powered down: nothing is cached then,
+	 * and the power-up flushes before it enables the streams.
+	 */
+	if (cleared && dcp->sid == 0 && !READ_ONCE(dcp->dart->host_off) &&
+	    apple_dart_dcp_flush(dcp)) {
 		/* A stale translation may survive: republish the leaves and keep the pages. */
 		for (size_t i = 0; i < cleared; i++)
 			WRITE_ONCE(dcp->table[root][leaf + i], dcp->expected[root][leaf + i]);

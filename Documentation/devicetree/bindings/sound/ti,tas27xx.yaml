@@ -49,6 +49,12 @@ properties:
     maxItems: 1
     description: GPIO used to control the state of the device.
 
+  ti,sleep-keep-sdz:
+    type: boolean
+    description:
+      Use software shutdown for firmware sleep and keep the shared SDZ
+      line asserted high if the amplifier acknowledges shutdown.
+
   interrupts:
     maxItems: 1
 
@@ -121,6 +127,14 @@ properties:
   ti,vmon-slot-no:
     $ref: /schemas/types.yaml#/definitions/uint32
     description: TDM TX voltage sense time slot.
+
+  ti,bclk-ratio:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    enum: [250]
+    description:
+      Fixed BCLK/FS ratio of the TDM frame, for a frame the amplifier's ratio
+      auto-detection does not accept (250 BCLKs on the Mac mini (M6, J873)
+      speaker).
 
   '#sound-dai-cells':
     # The codec has a single DAI, the #sound-dai-cells=<1>; case is left in for backward

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#include <kunit/static_stub.h>
 #include "mt7932.h"
 
-static void mt_scan_finish_work(struct work_struct *work);
 static void mt_scan_timeout_work(struct work_struct *work);
 static int mt_scan_submit_next(struct mt7932 *m);
 static int mt_scan_admit(struct mt7932 *m);
@@ -15,7 +15,14 @@ struct mt7932 *mt_from_wiphy(struct wiphy *wiphy)
 	return *(struct mt7932 **)wiphy_priv(wiphy);
 }
 
-static void mt_scan_finish_work(struct work_struct *work)
+void mt_scan_complete(struct cfg80211_scan_request *request,
+		      struct cfg80211_scan_info *info)
+{
+	KUNIT_STATIC_STUB_REDIRECT(mt_scan_complete, request, info);
+	cfg80211_scan_done(request, info);
+}
+
+void mt_scan_finish_work(struct work_struct *work)
 {
 	struct mt7932 *m = container_of(work, struct mt7932, scan_finish_work);
 	struct cfg80211_scan_request *request;
@@ -57,13 +64,14 @@ static void mt_scan_finish_work(struct work_struct *work)
 		if (ret) {
 			WRITE_ONCE(m->link_failed, true);
 			dev_err(&m->pdev->dev, "SCAN_RETIREMENT_FAILED: %d; recovery required\n", ret);
+			mt_request_recovery(m, "a cancelled scan couldn't be retired");
 		}
 	}
 	mutex_unlock(&m->command_mutex);
 	if (request) {
 		dev_dbg(&m->pdev->dev, "SCAN_FINISHED: seq=%u aborted=%u received-BSS=%llu\n",
 			cancel[0], info.aborted, m->beacons);
-		cfg80211_scan_done(request, &info);
+		mt_scan_complete(request, &info);
 	}
 }
 
@@ -185,6 +193,7 @@ static int mt_scan_submit_next(struct mt7932 *m)
 	unsigned int count = 0, i;
 	unsigned long flags;
 	bool passive = false;
+	u8 seq;
 	int ret;
 
 	/* 2/5/6 GHz active/passive pairs. Never put a NO_IR
@@ -217,20 +226,11 @@ static int mt_scan_submit_next(struct mt7932 *m)
 	}
 	if (!count)
 		return 1;
-	spin_lock_irqsave(&m->response_lock, flags);
-	if (m->scan_aborted || !mt_rf_allowed(m) || m->disconnecting ||
-	    (m->scan_home_channel && !m->connected)) {
-		spin_unlock_irqrestore(&m->response_lock, flags);
-		return -ECANCELED;
-	}
-	m->scan_seq = m->scan_seq % 127 + 1;
-	m->scan_finished = false;
-	reinit_completion(&m->scan_done);
-	spin_unlock_irqrestore(&m->response_lock, flags);
-	ret = mt7932_scan_body(body, sizeof(body), m->scan_seq,
+	seq = m->scan_seq % 127 + 1;
+	ret = mt7932_scan_body(body, sizeof(body), seq,
 			       m->scan_band == 1 ? NL80211_BAND_2GHZ :
 			       m->scan_band == 2 ? NL80211_BAND_5GHZ : NL80211_BAND_6GHZ,
-				 channels, count);
+			       channels, count);
 	if (ret >= 0 && passive) {
 		if (m->scan_home_channel)
 			mt7932_scan_passive(body);
@@ -244,13 +244,33 @@ static int mt_scan_submit_next(struct mt7932 *m)
 	for (i = 0; ret >= 0 && !passive && i < request->n_ssids; i++)
 		ret = mt7932_scan_ssid_slot(body, request->ssids[i].ssid,
 					    request->ssids[i].ssid_len);
-	if (ret >= 0) {
-		schedule_delayed_work(&m->scan_timeout_work, msecs_to_jiffies(60000));
-		ret = mt_request(m, 3, true, true, false, body, sizeof(body));
+	if (ret < 0)
+		return ret;
+	spin_lock_irqsave(&m->response_lock, flags);
+	if (m->scan_aborted || !mt_rf_allowed(m) || m->disconnecting ||
+	    (m->scan_home_channel && !m->connected)) {
+		spin_unlock_irqrestore(&m->response_lock, flags);
+		return -ECANCELED;
 	}
-	if (!ret)
+	m->scan_seq = seq;
+	m->scan_finished = false;
+	reinit_completion(&m->scan_done);
+	spin_unlock_irqrestore(&m->response_lock, flags);
+	schedule_delayed_work(&m->scan_timeout_work, msecs_to_jiffies(60000));
+	ret = mt_request(m, 3, true, true, false, body, sizeof(body));
+	if (ret < 0) {
+		/*
+		 * Unwaited mt_request() only fails before ringing the doorbell
+		 * (or once stopping), so the firmware never owns this batch.
+		 */
+		spin_lock_irqsave(&m->response_lock, flags);
+		m->scan_finished = true;
+		complete(&m->scan_done);
+		spin_unlock_irqrestore(&m->response_lock, flags);
+	} else {
 		dev_dbg(&m->pdev->dev, "SCAN_SUBMITTED: seq=%u band=%u channels=%u passive=%u\n",
 			m->scan_seq, m->scan_band, count, passive);
+	}
 	return ret;
 }
 
@@ -262,8 +282,9 @@ static int mt_scan_submit_next(struct mt7932 *m)
 int mt_connect_discover(struct mt7932 *m)
 {
 	u8 body[0x4d4], channels[MT7932_SCAN_CHANNELS], cancel[4] = {};
-	unsigned long flags;
+	unsigned long flags, timeout;
 	unsigned int attempt, band, i, count;
+	u8 seq;
 	int ret = 0;
 
 	m->connect_heard_since = ktime_get_boottime_ns();
@@ -304,17 +325,8 @@ int mt_connect_discover(struct mt7932 *m)
 		}
 		if (!count)
 			continue;
-		spin_lock_irqsave(&m->response_lock, flags);
-		if (m->connect_cancelled || m->connect_error || !mt_rf_allowed(m)) {
-			spin_unlock_irqrestore(&m->response_lock, flags);
-			return -ECANCELED;
-		}
-		reinit_completion(&m->discovery_done);
-		m->scan_seq = m->scan_seq % 127 + 1;
-		m->discovering = true;
-		m->discovery_finished = false;
-		spin_unlock_irqrestore(&m->response_lock, flags);
-		ret = mt7932_scan_body(body, sizeof(body), m->scan_seq,
+		seq = m->scan_seq % 127 + 1;
+		ret = mt7932_scan_body(body, sizeof(body), seq,
 				       sband->band, channels, count);
 		if (ret >= 0) {
 			/* NO_IR forbids probes, not listening. A missing candidate in
@@ -326,13 +338,33 @@ int mt_connect_discover(struct mt7932 *m)
 			ret = mt7932_scan_options(body, passive ? NULL : m->connect_ssid,
 						  passive ? 0 : m->connect_ssid_length, NULL, 0);
 		}
-		if (ret >= 0)
-			ret = mt_request(m, 3, true, true, false, body, sizeof(body));
+		if (ret < 0)
+			return ret;
+		spin_lock_irqsave(&m->response_lock, flags);
+		if (m->connect_cancelled || m->connect_error || !mt_rf_allowed(m)) {
+			spin_unlock_irqrestore(&m->response_lock, flags);
+			return -ECANCELED;
+		}
+		reinit_completion(&m->discovery_done);
+		m->scan_seq = seq;
+		m->discovering = true;
+		m->discovery_finished = false;
+		spin_unlock_irqrestore(&m->response_lock, flags);
+		ret = mt_request(m, 3, true, true, false, body, sizeof(body));
 		dev_dbg(&m->pdev->dev, "CONNECT_DISCOVERY_SCAN: seq=%u band=%u channels=%u passive=%u status=%d\n",
 			m->scan_seq, band, count, passive, ret);
+		if (ret < 0) {
+			spin_lock_irqsave(&m->response_lock, flags);
+			m->discovering = false;
+			m->discovery_finished = true;
+			if (m->connect_cancelled)
+				ret = -ECANCELED;
+			spin_unlock_irqrestore(&m->response_lock, flags);
+			return ret;
+		}
+		timeout = msecs_to_jiffies(mt7932_scan_discovery_timeout(body));
 		mutex_unlock(&m->command_mutex);
-		if (!ret && !wait_for_completion_timeout(&m->discovery_done,
-				msecs_to_jiffies(mt7932_scan_discovery_timeout(body))))
+		if (!wait_for_completion_timeout(&m->discovery_done, timeout))
 			ret = -ETIMEDOUT;
 		mutex_lock(&m->command_mutex);
 		/* Cancellation wakes the waiter, but is not a firmware completion.
@@ -349,6 +381,7 @@ int mt_connect_discover(struct mt7932 *m)
 		spin_lock_irqsave(&m->response_lock, flags);
 		if (!m->discovery_finished) {
 			m->link_failed = true;
+			mt_request_recovery(m, "the firmware didn't end a discovery scan");
 			ret = ret ?: -ETIMEDOUT;
 		}
 		m->discovering = false;
@@ -425,7 +458,8 @@ int mt_scan(struct wiphy *wiphy, struct cfg80211_scan_request *request)
 	m->scan_home_channel = m->connected ? m->connect_channel : 0;
 	m->scan_home_band = m->connect_band;
 	m->scan_request = request;
-	m->scan_finished = m->scan_aborted = false;
+	m->scan_finished = true;
+	m->scan_aborted = false;
 	spin_unlock_irqrestore(&m->response_lock, flags);
 	ret = mt_scan_submit_next(m);
 	if (ret < 0) {
@@ -564,7 +598,8 @@ static void mt_cal_work(struct work_struct *work)
 	int ret;
 
 	mutex_lock(&m->command_mutex);
-	if (!READ_ONCE(m->rf_ready))
+	/* Stopped for a sleep, the requests wait for the restart. */
+	if (!READ_ONCE(m->rf_ready) || READ_ONCE(m->hif_suspended))
 		goto unlock;
 	ret = mt_request_input(m, &oca, "mediatek/mt7932/oca2.bin");
 	if (ret)
@@ -633,12 +668,15 @@ int mt_register_interface(struct mt7932 *m)
 	INIT_WORK(&m->connect_work, mt_connect_work);
 	INIT_WORK(&m->disconnect_work, mt_disconnect_work);
 	INIT_WORK(&m->power_work, mt_power_work);
+	INIT_WORK(&m->wow_work, mt_wow_work);
 	init_completion(&m->assoc_start);
 	init_completion(&m->assoc_done);
 	init_completion(&m->disconnect_done);
 	init_completion(&m->discovery_done);
 	init_completion(&m->scan_done);
-	m->peer_alloc = BIT(0) | BIT(19);
+	m->station_alloc = BIT(0) | BIT(19);
+	m->wtbl_alloc = BIT(0) | BIT(19);
+	m->wmm_alloc = BIT(0);
 	INIT_DELAYED_WORK(&m->scan_timeout_work, mt_scan_timeout_work);
 	m->netdev = netdev;
 	ret = register_netdev(netdev);
@@ -673,6 +711,11 @@ int mt_enable_scan(struct mt7932 *m)
 		return ret;
 	if (READ_ONCE(m->interface_up)) {
 		ret = mt_set_bss(m, true);
+		if (ret)
+			return ret;
+	}
+	if (IS_ENABLED(CONFIG_MT7932_AWDL) && READ_ONCE(m->awdl.interface_up)) {
+		ret = mt_awdl_activate(m);
 		if (ret)
 			return ret;
 	}
@@ -719,7 +762,13 @@ void mt_packet_receive(struct mt7932 *m, const u8 *packet, size_t length)
 					ieee80211_channel_to_frequency(frame.channel, frame.band));
 	if (!channel || (channel->flags & IEEE80211_CHAN_DISABLED))
 		return;
+	if (IS_ENABLED(CONFIG_MT7932_AWDL) && frame.bss == MT7932_AWDL_BSS_INDEX) {
+		mt_awdl_receive(m, &frame);
+		return;
+	}
 	if (frame.translated) {
+		if (frame.bss)
+			return;
 		mt_data_receive(m, &frame);
 		return;
 	}

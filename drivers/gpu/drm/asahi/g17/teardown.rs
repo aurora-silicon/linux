@@ -4,7 +4,7 @@
 //! private-memory release and control-ring consumption are separate ownership witnesses.
 //! The device mutex serializes this state with the Registry's displaced graph ownership.
 
-use super::{context::Context, freelist::control_consumed, fw::channels::SchedulerStateRelease};
+use super::{context::Context, freelist::control_consumed};
 use core::sync::atomic::{fence, Ordering};
 use kernel::{prelude::*, sync::Arc};
 
@@ -82,7 +82,9 @@ pub(crate) trait Host {
     fn compute_idle(&self, context: &Arc<Context>) -> bool;
     fn flists_released(&self, context: &Arc<Context>) -> bool;
     fn control_backpressured(&self) -> bool;
-    fn publish(&mut self, record: &SchedulerStateRelease) -> Result<u32>;
+    /// Publishes the release of the scheduler page at `page_va`, identity bytes in record
+    /// order, in the family's record.
+    fn publish_release(&mut self, page_va: u64, id: [u8; 4]) -> Result<u32>;
     fn notify(&mut self) -> Result;
     fn detach(&mut self, context: &Arc<Context>) -> Result;
     fn report(&mut self, context: &Arc<Context>, failure: Failure);
@@ -108,6 +110,12 @@ impl Pending {
 
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// Drop every pending scheduler-release without talking to firmware: the
+    /// coprocessors are already stopped and a cold boot must not replay them.
+    pub(crate) fn abandon_for_cold_boot(&mut self) {
+        self.entries.clear();
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -171,20 +179,22 @@ impl Pending {
     }
 
     /// No allocation is needed at close. A scheduler page never exposed to firmware requires
-    /// no release, unless the Registry already retained one of its displaced graphs.
-    pub(crate) fn close(&mut self, context: &Arc<Context>, now: u64) -> Result {
+    /// no release, unless the Registry already retained one of its displaced graphs. Returns
+    /// whether the context waits here for a release.
+    pub(crate) fn close(&mut self, context: &Arc<Context>, now: u64) -> Result<bool> {
         if let Some(index) = self.find(context) {
             let entry = &mut self.entries[index];
             if entry.phase == Phase::Deferred {
                 entry.phase = Phase::Draining;
                 entry.armed = now;
             }
-            return Ok(());
+            return Ok(true);
         }
         if context.is_published() {
             self.insert(context, Phase::Draining, now)?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Publish in insertion order. Mandatory control replies and a full control ring stop this
@@ -203,7 +213,11 @@ impl Pending {
                     }
                     continue;
                 }
+                // A queue the kernel closed for its still open client holds the context until
+                // the client closes it: its scheduler is released, and the context reclaimed, only
+                // after that. Its guilty work went with the kill already.
                 if entry.phase != Phase::Draining
+                    || entry.context.held_by_open_client()
                     || !host.render_idle(&entry.context)?
                     || !host.flists_released(&entry.context)
                     || !host.compute_idle(&entry.context)
@@ -215,11 +229,7 @@ impl Pending {
                 }
                 let result = (|| {
                     let id = entry.context.release_identity()?;
-                    let record = SchedulerStateRelease::new(
-                        entry.context.scheduler_va(),
-                        [id[3], id[0], id[1], id[2]],
-                    );
-                    host.publish(&record)
+                    host.publish_release(entry.context.scheduler_va(), [id[3], id[0], id[1], id[2]])
                 })();
                 let next = match result {
                     Ok(next) => next,

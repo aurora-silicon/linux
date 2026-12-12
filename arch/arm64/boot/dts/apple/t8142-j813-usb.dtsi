@@ -64,12 +64,13 @@
 		hpm0: usb-pd@c {
 			compatible = "apple,sn201202x";
 			reg = <0xc SPMI_USID>;
+			apple,no-hpd-synthesis;
 
 			typec0: connector {
 				compatible = "usb-c-connector";
 				label = "USB-C Left-front";
 				power-role = "dual";
-				data-role = "host";
+				data-role = "dual";
 
 				ports {
 					#address-cells = <1>;
@@ -98,7 +99,7 @@
 		reg = <4 0x02280000 0 0xcd00>, <4 0x0228cd00 0 0x4b00>;
 		reg-names = "dwc3-core", "dwc3-apple";
 		interrupts = <AIC_IRQ 1511 IRQ_TYPE_LEVEL_HIGH>;
-		dr_mode = "host";
+		dr_mode = "otg";
 		usb-role-switch;
 		role-switch-default-mode = "host";
 		iommus = <&dwc3_0_dart_0 0>, <&dwc3_0_dart_1 1>;
@@ -132,6 +133,7 @@
 		power-domains = <&ps_atc0_usb>;
 		#iommu-cells = <1>;
 		apple,dma-range = <0x100 0x4000 0 0xffff0000>;
+		status = "okay";
 	};
 
 	dwc3_0_dart_1: iommu@402f80000 {
@@ -209,12 +211,13 @@
 	hpm1: usb-pd@a {
 		compatible = "apple,sn201202x";
 		reg = <0xa SPMI_USID>;
+		apple,no-hpd-synthesis;
 
 		typec1: connector {
 			compatible = "usb-c-connector";
 			label = "USB-C Left-rear";
 			power-role = "dual";
-			data-role = "host";
+			data-role = "dual";
 
 			ports {
 				#address-cells = <1>;
@@ -244,7 +247,7 @@
 		reg = <4 0x0a280000 0 0xcd00>, <4 0x0a28cd00 0 0x4b00>;
 		reg-names = "dwc3-core", "dwc3-apple";
 		interrupts = <AIC_IRQ 1574 IRQ_TYPE_LEVEL_HIGH>;
-		dr_mode = "host";
+		dr_mode = "otg";
 		usb-role-switch;
 		role-switch-default-mode = "host";
 		iommus = <&dwc3_1_dart_0 0>, <&dwc3_1_dart_1 1>;
@@ -278,6 +281,7 @@
 		power-domains = <&ps_atc1_usb>;
 		#iommu-cells = <1>;
 		apple,dma-range = <0x100 0x4000 0 0xffff0000>;
+		status = "okay";
 	};
 
 	dwc3_1_dart_1: iommu@40af80000 {
@@ -321,3 +325,5 @@
 		};
 	};
 };
+
+#include "t8142-magsafe.dtsi"
