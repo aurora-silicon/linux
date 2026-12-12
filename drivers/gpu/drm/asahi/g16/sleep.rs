@@ -107,7 +107,27 @@ impl Firmware {
         }
         self.session.regs.set_asc_control(control | ASC_RUN)?;
         regs::mb();
-        self.session.rtkit.boot()
+        self.session.rtkit.boot()?;
+        if self.session.idle_power_off() {
+            match super::channel::devctl_submit(
+                &mut self.session,
+                &mut self.channels,
+                &mut self.events,
+                &self.init,
+                &super::fw::channels::DevCtl::idle_power_off(true),
+                true,
+            ) {
+                Ok(()) | Err(EAGAIN) => {}
+                Err(error) => {
+                    dev_warn!(
+                        self.session.dev.as_ref(),
+                        "G16: post-sleep idle_power_off re-arm failed: {:?}\n",
+                        error
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -201,6 +221,7 @@ impl Shared {
             drop(item);
         }
         self.scrub_wq.drain();
+        self.grow_wq.drain();
         self.feed.pause();
         self.feed_wq.drain();
         self.feed.release_floor();
@@ -500,6 +521,10 @@ impl Gpu {
         let _ = self.shared.sleep_up(held, restore_sram);
     }
 }
+
+/// g16 has not opted into hibernation-restore containment; it keeps its
+/// current behaviour via the no-op default.
+impl crate::gpu::HibRestoreContain for Gpu {}
 
 /// # Safety
 ///

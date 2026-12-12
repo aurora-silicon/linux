@@ -231,9 +231,11 @@ Description:
 				the next boot.
 		absent		The device tree says the machine has no
 				fingerprint sensor (apple,no-biometric-sensor
-				on the SEP node): /dev/sep-bio is not
-				published. The keybag, trusted keys and
-				/dev/sep-bio-rearm work as elsewhere.
+				on the SEP node, or a J700 firmware handoff
+				that left the sensor SPI controller disabled):
+				/dev/sep-bio is not published. The keybag,
+				trusted keys and /dev/sep-bio-rearm work as
+				elsewhere.
 		=========	============================================
 
 		There is no read-only install: the xart_writes and
@@ -459,7 +461,7 @@ Description:
 		when keystore is decided. Each reads "0" until its decision
 		is made. A large ready_ms with keystore "open" is an enclave
 		that was slow to advertise the key store; the driver waits
-		up to 90 s for it.
+		for it until the enclave has been quiet for 15 s.
 
 What:		/sys/bus/platform/devices/<unit>.sep/diag/endpoint_names
 Date:		November 2026

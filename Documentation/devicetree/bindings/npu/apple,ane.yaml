@@ -55,6 +55,7 @@ properties:
           - apple,t8132-ane
           - apple,t8140-ane
           - apple,t8142-ane
+          - apple,t8152-ane
       - items:
           - const: apple,t6001-ane
           - const: apple,ane
@@ -114,11 +115,11 @@ properties:
 
   iommus:
     description:
-      Stream 0 of each of the three DARTs. On T6041 the ANE's MPM also uses
-      stream 11 of each DART; the firmware drives that stream itself and it
-      is not described here.
+      Stream 0 of each of the three DARTs (four on T8152). On T6041 the ANE's
+      MPM also uses stream 11 of each DART; the firmware drives that stream
+      itself and it is not described here.
     minItems: 3
-    maxItems: 3
+    maxItems: 4
 
   power-domains:
     description:
@@ -164,7 +165,7 @@ properties:
     $ref: /schemas/types.yaml#/definitions/uint64-array
     items:
       - enum: [0x800000000, 0x10000000000]
-      - enum: [0x8000d8000, 0x100000b0000, 0x100000bc000, 0x100000c0000, 0x100000c8000]
+      - enum: [0x8000d8000, 0x100000b0000, 0x100000bc000, 0x100000c0000, 0x100000c4000, 0x100000c8000]
     description:
       Device addresses of the preloaded TEXT and DATA segments. The bootloader
       supplies the physical reservations. The device addresses are fixed by the
@@ -176,7 +177,7 @@ properties:
 
   apple,dapf-ranges:
     $ref: /schemas/types.yaml#/definitions/uint64-matrix
-    minItems: 4
+    minItems: 3
     maxItems: 5
     items:
       items:
@@ -203,7 +204,7 @@ properties:
 
   apple,ane-type:
     $ref: /schemas/types.yaml#/definitions/uint32
-    enum: [0x80, 0xb0, 0xc0, 0xe0, 0x100, 0x110, 0x200, 0x210, 0x220]
+    enum: [0x80, 0xb0, 0xc0, 0xe0, 0x100, 0x110, 0x200, 0x210, 0x220, 0x310]
     description: Firmware generation identifier supplied by the bootloader
 
   dma-coherent:
@@ -279,6 +280,40 @@ allOf:
   - if:
       properties:
         compatible:
+          const: apple,t8152-ane
+    then:
+      properties:
+        apple,ane-type:
+          const: 0x310
+        apple,dapf-ranges:
+          maxItems: 3
+        interrupts:
+          minItems: 2
+        iommus:
+          minItems: 4
+          maxItems: 4
+        power-domains:
+          maxItems: 1
+        reg:
+          minItems: 4
+          maxItems: 4
+        reg-names:
+          items:
+            - const: engine
+            - const: pmgr
+            - const: pwgate
+            - const: mailbox
+      required:
+        - apple,dapf-ranges
+    else:
+      properties:
+        apple,dapf-ranges:
+          minItems: 4
+        iommus:
+          maxItems: 3
+  - if:
+      properties:
+        compatible:
           enum:
             - apple,t8140-ane
             - apple,t8142-ane
@@ -343,8 +378,17 @@ allOf:
             - status
     else:
       properties:
-        apple,clpc: false
         performance-domains: false
+  - if:
+      not:
+        properties:
+          compatible:
+            enum:
+              - apple,t6050-ane
+              - apple,t8152-ane
+    then:
+      properties:
+        apple,clpc: false
   - if:
       required:
         - apple,preload-data-sha256
@@ -365,6 +409,7 @@ allOf:
             - apple,t8132-ane
             - apple,t8140-ane
             - apple,t8142-ane
+            - apple,t8152-ane
       required:
         - memory-region
     then:
@@ -497,6 +542,7 @@ allOf:
               - apple,t6050-ane
               - apple,t8122-ane
               - apple,t8142-ane
+              - apple,t8152-ane
               - apple,t8132-ane
               - apple,t6030-ane
               - apple,t6031-ane
@@ -535,6 +581,7 @@ allOf:
                 - apple,t6050-ane
                 - apple,t8122-ane
                 - apple,t8142-ane
+                - apple,t8152-ane
                 - apple,t8132-ane
                 - apple,t6030-ane
                 - apple,t6031-ane
@@ -558,6 +605,7 @@ allOf:
               - apple,t6050-ane
               - apple,t8122-ane
               - apple,t8142-ane
+              - apple,t8152-ane
               - apple,t8132-ane
     then:
       properties:
@@ -740,6 +788,7 @@ allOf:
                 - apple,t8132-ane
                 - apple,t6001-ane
                 - apple,t8142-ane
+                - apple,t8152-ane
     then:
       properties:
         power-domains:

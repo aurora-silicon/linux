@@ -1476,6 +1476,13 @@ static int avd_color_size(int h, int w)
 	return ALIGN(w, 128) * ALIGN(h, 128) / 16;
 }
 
+/*
+ * A picture stores everything a later picture can inherit from it (AV1 7.20)
+ * with its own CAPTURE buffer: these fields, the motion field and segment ids
+ * at the buffer's tail, and the CDFs at the tail or in its bank. Later pictures
+ * find it through reference_frame_ts, so refresh_frame_flags is never read;
+ * V4L2_CID_APPLE_AVD_AV1_REFRESH_UNUSED tells userspace so. Keep it that way.
+ */
 static void update_dec_buf_info(struct avd_decoded_buffer *buf,
 				const struct v4l2_ctrl_av1_sequence *seq,
 				const struct v4l2_ctrl_av1_frame *frame)
