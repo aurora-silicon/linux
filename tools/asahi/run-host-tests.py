@@ -133,6 +133,7 @@ ASAHI_TESTS = {
                                    'busy-by-achieved-clock',
                                    'step-from-cap',
                                    'drop-rate-limit', 'critical-at-boost', 'ignore-fan-failure',
+                                   'relax-on-dropout',
                                    'replan-every-poll', 'no-failure-retry',
                                    'drop-volt-key',
                                    'drop-floor'), out()),

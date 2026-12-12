@@ -676,7 +676,8 @@ gp100_clk_update_power_cap_locked(struct gp100_clk *clk, bool force_poll)
 		if (sustained && clk->cur_khz > sustained) {
 			clk->boost_accum_ms = GP100_PWR_SENSORLESS_BOOST_MS;
 			clk->pwr_sustained_capped = true;
-			clk->pwr_cap_khz = sustained;
+			/* A measured power clamp may still be taking effect. */
+			clk->pwr_cap_khz = min(clk->pwr_cap_khz, sustained);
 		}
 		if (__ratelimit(&sens_rs))
 			nvkm_warn(subdev,

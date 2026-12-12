@@ -60,6 +60,9 @@ def mutate(code, name):
     elif name == "ignore-fan-failure":
         old = " || nvkm_therm_fan_degraded(therm)"
         new = ""
+    elif name == "relax-on-dropout":
+        old = "clk->pwr_cap_khz = min(clk->pwr_cap_khz, sustained);"
+        new = "clk->pwr_cap_khz = sustained;"
     elif name == "drop-floor":
         old = "\t\t\t\t     : floor_khz;"
         new = "\t\t\t\t     : 0;"
@@ -97,7 +100,24 @@ static s64 ktime_ms_delta(ktime_t a, ktime_t b) { return a - b; }
 
 struct nvkm_therm { bool degraded; };
 static bool nvkm_therm_fan_degraded(struct nvkm_therm *t) { return t->degraded; }
-struct nvkm_subdev { int dummy; };
+typedef uint64_t u64;
+#define GP100_PWR_STEP_KHZ 100000U
+#define GP100_PWR_SENSORLESS_BOOST_MS 30000U
+#define GP100_PWR_MAX_TICK_MS 5000U
+#define min_t(t, a, b) min((t)(a), (t)(b))
+#define nvkm_warn nvkm_info
+#define nvkm_debug nvkm_info
+#define ktime_add_ms(t, ms) ((t) + (ms))
+#define div_u64(x, d) ((x) / (d))
+#define list_empty(head) (!*(head))
+struct nvkm_iccsense {
+	bool data_valid, rails;
+	u32 power_w_max, power_w_crit;
+	int reading;
+};
+static int nvkm_iccsense_read_all(struct nvkm_iccsense *icc) { return icc->reading; }
+struct nvkm_device { struct nvkm_iccsense *iccsense; };
+struct nvkm_subdev { struct nvkm_device *device; };
 struct nvkm_clk { struct nvkm_subdev subdev; u32 base_khz; u32 boost_khz; };
 struct gp100_clk {
 	struct nvkm_clk base;
@@ -109,6 +129,9 @@ struct gp100_clk {
 	int therm_hyst_c;
 	u32 therm_cap_khz;
 	ktime_t therm_last_tick;
+	ktime_t pwr_last_tick;
+	u32 pwr_cap_khz, boost_accum_ms;
+	bool pwr_sensor_ok, pwr_sustained_capped;
 	u32 want_khz;
 	u32 pin_up_khz;
 	int pin_up_temp_c;
@@ -168,6 +191,39 @@ static void test_sustained_cap(void)
 	c = mk();
 	c.base_gpc_khz = 0;
 	assert(gp100_clk_base_cap_khz(&c) == SPPLL0);
+}
+
+static void test_power_dropout(void)
+{
+	struct nvkm_iccsense icc = {
+		.data_valid = true, .rails = true,
+		.power_w_max = 250000, .power_w_crit = 300000,
+		.reading = 300000000,
+	};
+	struct nvkm_device dev = { .iccsense = &icc };
+	struct gp100_clk c = mk();
+
+	c.base.subdev.device = &dev;
+	c.pwr_sensor_ok = true;
+	c.cur_khz = HWMAX;
+	gp100_clk_update_power_cap_locked(&c, true);
+	assert(c.pwr_cap_khz == BASE);
+
+	/* The next poll fails before the critical step-down takes effect. */
+	icc.reading = -1;
+	gp100_clk_update_power_cap_locked(&c, true);
+	assert(!c.pwr_sensor_ok && c.pwr_cap_khz == BASE);
+	c.cur_khz = BASE;
+	gp100_clk_update_power_cap_locked(&c, false);
+	assert(c.pwr_cap_khz == BASE);
+
+	/* Without an earlier clamp, loss at peak still stops the burst. */
+	c = mk();
+	c.base.subdev.device = &dev;
+	c.pwr_sensor_ok = true;
+	c.cur_khz = HWMAX;
+	gp100_clk_update_power_cap_locked(&c, true);
+	assert(!c.pwr_sensor_ok && c.pwr_cap_khz == BOOST);
 }
 
 static void test_therm_rate_limit(void)
@@ -385,6 +441,7 @@ int main(void)
 	assert(gp100_clk_therm_fault(&t, 83, 83));
 	t.degraded = true;
 	assert(gp100_clk_therm_fault(&t, 50, 83));
+	test_power_dropout();
 	test_therm_steps();
 	test_therm_rate_limit();
 	test_pin_replan();
@@ -406,6 +463,7 @@ def main():
                                                "step-from-cap",
                                                "drop-rate-limit",
                                                "critical-at-boost",
+                                               "relax-on-dropout",
                                                "replan-every-poll",
                                                "no-failure-retry",
                                                "drop-volt-key",
@@ -420,6 +478,8 @@ def main():
         extract_func(clk_c, "gp100_clk_sustained_cap_khz("),
         extract_func(clk_c, "gp100_clk_base_cap_khz("),
         extract_func(clk_c, "gp100_clk_therm_fault("),
+        extract_func(clk_c, "gp100_clk_power_mw_to_uw("),
+        extract_func(clk_c, "gp100_clk_update_power_cap_locked("),
         extract_func(clk_c, "gp100_clk_update_therm_cap_locked("),
         extract_func(clk_c, "gp100_clk_pin_replan_due("),
     ])
