@@ -3334,7 +3334,7 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 		if (ret)
 			goto out_unlock;
 	}
-	if (dcp->external)
+	if (dcp->external || (!port && dcp_is_v27_external(dcp)))
 		smp_store_release(&dcp->external_link_ready, false);
 	/* Its calls go out under the provider's admission from here. */
 	dcp_dptx_gate_arm(dcp, port ? NULL : session);
@@ -3522,6 +3522,13 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 		}
 		smp_store_release(&dcp->external_link_ready, true);
 		mutex_unlock(&dcp->hpd_mutex);
+	} else if (!port && dcp_is_v27_external(dcp)) {
+		/* The second port of a tiled display does not own the audio jack. */
+		guard(mutex)(&dcp->hpd_mutex);
+		if (dcp->dptxport[0].connected && !READ_ONCE(dcp->crashed)) {
+			/* Publish the handshake to av_native_sink_present(). */
+			smp_store_release(&dcp->external_link_ready, true);
+		}
 	}
 
 	if (dcp->avep)
@@ -5040,7 +5047,7 @@ static int dcp_dptx_release_locked(struct apple_dcp *dcp, u32 port)
 	int ret;
 
 	lockdep_assert_held(&dcp->hpd_mutex);
-	if (dcp->external)
+	if (dcp->external || (!port && dcp_is_v27_external(dcp)))
 		smp_store_release(&dcp->external_link_ready, false);
 	if (dptx_service_available(&dcp->dptxport[port]) &&
 	    (dcp->dptxport[port].connected || dcp->dptxport[port].release_owed)) {

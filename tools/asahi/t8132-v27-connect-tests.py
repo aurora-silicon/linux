@@ -73,12 +73,14 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 DCP = (ROOT / 'drivers/gpu/drm/apple/dcp.c').read_text()
+INTERNAL = (ROOT / 'drivers/gpu/drm/apple/dcp-internal.h').read_text()
 FABRIC = (ROOT / 'drivers/gpu/drm/apple/dcp-fabric.c').read_text()
 SESSION = (ROOT / 'drivers/gpu/drm/apple/dcp-fabric-session.h').read_text()
 TICKET = re.sub(r'^#include.*\n', '', (ROOT / 'drivers/gpu/drm/apple/afk-ticket.h').read_text(), flags=re.M)
 AFK = (ROOT / 'drivers/gpu/drm/apple/afk.c').read_text()
-SOURCES = {'dcp': DCP, 'fabric': FABRIC, 'session': SESSION, 'afk': AFK}
+SOURCES = {'dcp': DCP, 'internal': INTERNAL, 'fabric': FABRIC, 'session': SESSION, 'afk': AFK}
 FUNCTIONS = [
+    ('internal', 'dcp_is_v27_external'),
     ('session', 'dcp_fabric_session_valid'),
     ('fabric', 'dcp_t8132_ext_m4_node'), ('fabric', 'dcp_is_t8132_ext'),
     ('fabric', 'dcp_t8132_ext_hw'), ('fabric', 'dcp_t8132_late_release'),
@@ -377,6 +379,7 @@ static bool cancel_delayed_work(struct delayed_work *w) { bool was = w->pending;
 static bool cancel_delayed_work_sync(struct delayed_work *w) { return cancel_delayed_work(w); }
 
 /* Display */
+enum { DPTX_ENDPOINT, DPTX_ENDPOINT_V2 };
 enum { DCP_FIRMWARE_V_26_6 = 26, DCP_FIRMWARE_V_27_0 = 27, DCP_FIRMWARE_H17P = 17,
        DCP_FIRMWARE_V_26_6_DESKTOP = 260, DCP_FIRMWARE_V_12_3 = 12, DCP_FIRMWARE_V_13_5 = 13 };
 enum { DRM_MODE_CONNECTOR_DisplayPort = 10, DRM_MODE_CONNECTOR_HDMIA = 11, DRM_MODE_CONNECTOR_USB = 32 };
@@ -402,6 +405,7 @@ struct apple_connector { struct platform_device *dcp; struct work_struct hotplug
 struct apple_dcp {
 	struct device *dev;
 	int fw_compat;
+	struct { u32 num_dptx_ports; u8 dptx_endpoint; } hw;
 	struct mutex hpd_mutex, tb_lock, dptx_gate_lock;
 	struct task_struct *dptx_gate_task;
 	u64 dptx_gate_cookie;
@@ -750,6 +754,8 @@ static void setup(struct device_node *node)
 	pdev.dev.of_node = node;
 	d.dev = &pdev.dev;
 	d.fw_compat = node->v27_2 ? DCP_FIRMWARE_V_27_0 : DCP_FIRMWARE_V_26_6;
+	d.hw.num_dptx_ports = 1;
+	d.hw.dptx_endpoint = node == &other_27 ? DPTX_ENDPOINT_V2 : DPTX_ENDPOINT;
 	d.phy = &d;
 	d.dptx_tunnel = true;
 	d.typec_work_enabled = true;
@@ -828,6 +834,7 @@ static void connect_cases(void)
 	run_work();
 	assert(nrpcs == 4 && rpc_seen("validate") && rpc_seen("request") && hpd_high);
 	assert(dcp->dptxport[0].connected && !warns);
+	assert(!dcp->external_link_ready);
 	/* Every call of the tunnel's connect went out under the provider's admission. */
 	assert(gated_calls == 4 && !dcp->dptx_gate_task && !dcp->dptx_gate_lock.held);
 	puts("ok connect: the deferred connect of a live tunnel lights it");
@@ -1456,6 +1463,7 @@ static void failed_connect_cases(void)
 	 * the next connect.
 	 */
 	setup(&other_27);
+	dcp->external_link_ready = true; /* Stale state from a previous connection. */
 	dcp->typec_cable_connected = true;
 	scoped_guard(mutex, &dcp->hpd_mutex)
 		dcp->typec_reconnect_session = dcp_session_locked(dcp);
@@ -1463,9 +1471,14 @@ static void failed_connect_cases(void)
 	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false) == -EIO);
 	assert(rpc_count("release") == 1);
 	assert(!dcp->dptxport[0].connected && !dcp->dptxport[0].release_owed);
+	assert(!dcp->external_link_ready);
 	nrpcs = 0; set_hpd_high_ret = 0;
 	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false) == 0);
 	assert(!rpc_seen("release") && hpd_high && dcp->dptxport[0].connected);
+	assert(dcp->external_link_ready);
+	release_ret = 0;
+	assert(dcp_dptx_disconnect_oob(&pdev, 0) == 0);
+	assert(!dcp->external_link_ready);
 	setup(&other_27);
 	dcp->typec_cable_connected = true;
 	scoped_guard(mutex, &dcp->hpd_mutex)
