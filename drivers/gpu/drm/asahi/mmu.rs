@@ -439,6 +439,27 @@ impl MappingEpoch {
 #[must_use = "retain until the mapping mutation and its invalidations finish"]
 struct MappingMutation(Option<Arc<MappingEpoch>>);
 
+impl MappingMutation {
+    fn begin(state: Option<Arc<MappingEpoch>>) -> Self {
+        if let Some(state) = state.as_ref() {
+            state.writers.fetch_add(1, Ordering::Relaxed);
+            state.visible.swap(u64::MAX, Ordering::AcqRel);
+        }
+        Self(state)
+    }
+
+    fn begin_and_advance(state: Option<Arc<MappingEpoch>>, epoch: &mut Option<u64>) -> Self {
+        let guard = Self::begin(state);
+        if let Some(state) = guard.0.as_ref() {
+            *epoch = epoch.and_then(|value| value.checked_add(1));
+            state
+                .pending
+                .store(epoch.unwrap_or(u64::MAX), Ordering::Relaxed);
+        }
+        guard
+    }
+}
+
 impl Drop for MappingMutation {
     fn drop(&mut self) {
         if let Some(epoch) = self.0.as_ref() {
@@ -612,7 +633,7 @@ pub(crate) struct VmReadGuard<'a>(gpuvm::GpuVmInnerGuard<'a, VmInner>);
 
 #[cfg(any(CONFIG_DRM_ASAHI_UAT_ADOPTION, CONFIG_DRM_ASAHI_G16))]
 impl VmReadGuard<'_> {
-    #[cfg(CONFIG_DRM_ASAHI_G16)]
+    #[cfg(any(CONFIG_DRM_ASAHI_G15, CONFIG_DRM_ASAHI_G16))]
     pub(crate) fn epoch(&self) -> Option<u64> {
         self.0.epoch
     }
@@ -1339,25 +1360,11 @@ impl VmInner {
     /// covers stays mapped, so the epoch keeps its value and the proofs stay valid; cached
     /// validation still pauses until the leaf writes finish.
     fn mapping_addition(&mut self) -> MappingMutation {
-        let state = self.mapping_epoch.clone();
-        if let Some(state) = state.as_ref() {
-            state.writers.fetch_add(1, Ordering::Relaxed);
-            state.visible.swap(u64::MAX, Ordering::AcqRel);
-        }
-        MappingMutation(state)
+        MappingMutation::begin(self.mapping_epoch.clone())
     }
 
     fn mapping_mutation(&mut self) -> MappingMutation {
-        let state = self.mapping_epoch.clone();
-        if let Some(state) = state.as_ref() {
-            state.writers.fetch_add(1, Ordering::Relaxed);
-            state.visible.swap(u64::MAX, Ordering::AcqRel);
-            self.epoch = self.epoch.and_then(|epoch| epoch.checked_add(1));
-            state
-                .pending
-                .store(self.epoch.unwrap_or(u64::MAX), Ordering::Relaxed);
-        }
-        MappingMutation(state)
+        MappingMutation::begin_and_advance(self.mapping_epoch.clone(), &mut self.epoch)
     }
 
     /// Returns the slot index, if this VM is bound.
@@ -2925,7 +2932,12 @@ impl Vm {
             GFP_KERNEL,
         )?;
 
-        let mapping_epoch = if uat_inner.firmware != UatFirmware::Handoff || uat_inner.m4_adopted {
+        // Adopted user VMs (G15) track it too: every user leaf change runs under
+        // `mapping_mutation()` or `mapping_addition()`, and submit validation caches by it.
+        let mapping_epoch = if uat_inner.firmware != UatFirmware::Handoff
+            || uat_inner.m4_adopted
+            || !is_kernel
+        {
             Some(Arc::new(MappingEpoch::new(), GFP_KERNEL)?)
         } else {
             None
@@ -5460,6 +5472,105 @@ pub(crate) fn pick_returned(
         }
     }
     best.map(|id| (id, true)).or(waiting.map(|id| (id, false)))
+}
+
+#[kernel::macros::kunit_tests(asahi_mmu_mapping_epoch)]
+mod mapping_epoch_tests {
+    use super::*;
+
+    #[test]
+    fn starts_at_zero() {
+        assert_eq!(MappingEpoch::new().snapshot(), Some(0));
+    }
+
+    #[test]
+    fn addition_preserves_the_published_epoch() -> Result {
+        let state = Arc::new(MappingEpoch::new(), GFP_KERNEL)?;
+        let mut epoch = Some(0);
+        let change = MappingMutation::begin_and_advance(Some(state.clone()), &mut epoch);
+        drop(change);
+        assert_eq!(state.snapshot(), Some(1));
+
+        let addition = MappingMutation::begin(Some(state.clone()));
+        assert_eq!(state.snapshot(), None);
+        drop(addition);
+        assert_eq!(state.snapshot(), Some(1));
+        Ok(())
+    }
+
+    #[test]
+    fn mutation_publishes_the_next_epoch_on_drop() -> Result {
+        let state = Arc::new(MappingEpoch::new(), GFP_KERNEL)?;
+        let mut epoch = Some(0);
+        let change = MappingMutation::begin_and_advance(Some(state.clone()), &mut epoch);
+        assert_eq!(state.snapshot(), None);
+        assert_eq!(epoch, Some(1));
+        drop(change);
+        assert_eq!(state.snapshot(), Some(1));
+        Ok(())
+    }
+
+    #[test]
+    fn batch_hides_changes_through_deferred_invalidation() -> Result {
+        let state = Arc::new(MappingEpoch::new(), GFP_KERNEL)?;
+        let mut epoch = Some(0);
+        let batch = MappingMutation::begin(Some(state.clone()));
+        assert_eq!(state.snapshot(), None);
+        let unmap = MappingMutation::begin_and_advance(Some(state.clone()), &mut epoch);
+        assert_eq!(state.snapshot(), None);
+        drop(unmap);
+        // VM_BIND flushes deferred invalidations here, with only the batch guard held.
+        assert_eq!(state.snapshot(), None);
+        drop(batch);
+        assert_eq!(state.snapshot(), Some(1));
+        Ok(())
+    }
+
+    #[test]
+    fn nested_mutations_publish_only_the_last_epoch() -> Result {
+        let state = Arc::new(MappingEpoch::new(), GFP_KERNEL)?;
+        let mut epoch = Some(0);
+        let outer = MappingMutation::begin_and_advance(Some(state.clone()), &mut epoch);
+        assert_eq!(state.snapshot(), None);
+        let inner = MappingMutation::begin_and_advance(Some(state.clone()), &mut epoch);
+        assert_eq!(state.snapshot(), None);
+        drop(inner);
+        assert_eq!(state.snapshot(), None);
+        drop(outer);
+        assert_eq!(state.snapshot(), Some(2));
+        Ok(())
+    }
+
+    #[test]
+    fn disabled_tracking_stays_disabled() {
+        let mut epoch = None;
+        let addition = MappingMutation::begin(None);
+        let change = MappingMutation::begin_and_advance(None, &mut epoch);
+        assert!(addition.0.is_none());
+        assert!(change.0.is_none());
+        drop(change);
+        drop(addition);
+        assert_eq!(epoch, None);
+    }
+
+    #[test]
+    fn reserved_epoch_and_overflow_never_restore_visibility() -> Result {
+        let state = Arc::new(MappingEpoch::new(), GFP_KERNEL)?;
+        let mut epoch = Some(u64::MAX - 2);
+        for (local, visible) in [
+            (Some(u64::MAX - 1), Some(u64::MAX - 1)),
+            (Some(u64::MAX), None),
+            (None, None),
+            (None, None),
+        ] {
+            let change = MappingMutation::begin_and_advance(Some(state.clone()), &mut epoch);
+            assert_eq!(state.snapshot(), None);
+            drop(change);
+            assert_eq!(epoch, local);
+            assert_eq!(state.snapshot(), visible);
+        }
+        Ok(())
+    }
 }
 
 #[kernel::macros::kunit_tests(asahi_mmu_execution_context)]

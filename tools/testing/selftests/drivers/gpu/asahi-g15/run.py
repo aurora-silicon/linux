@@ -100,6 +100,8 @@ extern crate self as kernel;
 pub mod prelude {
     pub type Error = i32;
     pub type Result<T = ()> = std::result::Result<T, Error>;
+    pub const ENOENT: Error = -2;
+    pub const EACCES: Error = -13;
     pub const EINVAL: Error = -22;
     pub const EFAULT: Error = -14;
     pub const ENOSPC: Error = -28;
@@ -111,8 +113,21 @@ macro_rules! pr_warn { ($($arg:tt)*) => { let _ = format_args!($($arg)*); } }
 macro_rules! static_assert { ($e:expr) => { const _: () = assert!($e); } }
 pub mod mmu {
     use crate::prelude::*;
+    use std::cell::{Cell, RefCell};
+    use std::ops::Range;
     pub const UAT_PGSZ: usize = 0x4000;
     pub const UAT_PGMSK: usize = UAT_PGSZ - 1;
+    /// Addresses from here on are mapped and readable without backing in the mock VM.
+    pub const SYNTHETIC: u64 = 1 << 40;
+    thread_local! {
+        /// covers_range() calls: the page-table walks made.
+        pub static WALKS: Cell<u32> = Cell::new(0);
+        /// The VM's mapping epoch (None while a mutation is in progress).
+        pub static EPOCH: Cell<Option<u64>> = Cell::new(Some(0));
+        /// Mapped but not GPU-writable.
+        pub static READ_ONLY: RefCell<Vec<Range<u64>>> = RefCell::new(Vec::new());
+    }
+    /// Bytes `0..len` are mapped, as is everything from [`SYNTHETIC`] on.
     pub struct Vm(pub Vec<u8>);
     pub type VmReadGuard<'a> = Vm;
     impl Vm {
@@ -122,26 +137,23 @@ pub mod mmu {
             out.copy_from_slice(self.0.get(start..end).ok_or(EFAULT)?);
             Ok(())
         }
+        pub fn epoch(&self) -> Option<u64> {
+            EPOCH.with(|e| e.get())
+        }
+        pub fn covers_range(&mut self, first: u64, size: u64, _read: bool, write: bool) -> bool {
+            WALKS.with(|w| w.set(w.get() + 1));
+            let end = first + size;
+            let mapped = first >= SYNTHETIC || end <= self.0.len() as u64;
+            let read_only = READ_ONLY.with(|r| r.borrow().iter().any(|ro| ro.start < end && first < ro.end));
+            mapped && !(write && read_only)
+        }
     }
 }
-mod command {
-    use crate::{mmu, prelude::*};
-    use std::cell::Cell;
-    pub const USC_WINDOW: u64 = 1 << 32;
-    /// Addresses from here on are mapped and readable without backing in the mock VM.
-    pub const SYNTHETIC: u64 = 1 << 40;
-    thread_local! {
-        /// cover() calls: the page checks the walk made.
-        pub static COVERS: Cell<u32> = Cell::new(0);
-    }
-    pub fn cover(vm: &mut mmu::VmReadGuard<'_>, start: u64, end: u64, _: bool, _: bool) -> Result {
-        COVERS.with(|c| c.set(c.get() + 1));
-        if start >= SYNTHETIC {
-            return Ok(());
-        }
-        let mut bytes = vec![0; usize::try_from(end - start).map_err(|_| EINVAL)?];
-        vm.read_user(start, &mut bytes)
-    }
+mod command { pub const USC_WINDOW: u64 = 1 << 32; }
+mod hw { pub const USER_RANGE: core::ops::Range<u64> = 0x4000..(1 << 48); }
+mod vm {
+    pub const RESERVED: core::ops::Range<u64> = 0x7000_0000..0x7000_8000;
+    pub fn reserved_ranges() -> [core::ops::Range<u64>; 1] { [RESERVED] }
 }
 mod params { pub fn stream_gate() -> bool { true } }
 '''
@@ -149,7 +161,10 @@ mod params { pub fn stream_gate() -> bool { true } }
 GATE_CASES = r'''
 #[cfg(test)]
 mod gate_regressions {
-    use crate::{gate, mmu, prelude::*};
+    use crate::{gate, mmu, prelude::*, proof::ProofCache};
+    fn cdm(vm: &mut mmu::Vm, usc: u64, base: u64) -> Result {
+        gate::cdm(vm, &mut ProofCache::new(), usc, base)
+    }
     fn vm(words: &[u32]) -> mmu::Vm {
         let mut bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         bytes.resize(bytes.len() + 256, 0);
@@ -157,34 +172,34 @@ mod gate_regressions {
     }
     #[test]
     fn terminator_and_known_barrier() {
-        assert_eq!(gate::cdm(&mut vm(&[0x40000000]), 0, 0), Ok(()));
-        assert_eq!(gate::cdm(&mut vm(&[0x60000160, 0x40000000]), 0, 0), Ok(()));
+        assert_eq!(cdm(&mut vm(&[0x40000000]), 0, 0), Ok(()));
+        assert_eq!(cdm(&mut vm(&[0x60000160, 0x40000000]), 0, 0), Ok(()));
     }
     #[test]
     fn cyclic_links_are_rejected() {
-        assert_eq!(gate::cdm(&mut vm(&[0x20000000, 0]), 0, 0), Err(EINVAL));
+        assert_eq!(cdm(&mut vm(&[0x20000000, 0]), 0, 0), Err(EINVAL));
     }
     /// Words of 4 bytes that fill the byte budget: the root block and one per link.
     const BUDGET_WORDS: usize = 65 * 0x10000 / 4;
     #[test]
     fn byte_budget_requires_a_terminator() {
-        assert_eq!(gate::cdm(&mut vm(&vec![0x60000160; BUDGET_WORDS + 1]), 0, 0), Err(EINVAL));
+        assert_eq!(cdm(&mut vm(&vec![0x60000160; BUDGET_WORDS + 1]), 0, 0), Err(EINVAL));
     }
     #[test]
     fn final_record_may_terminate() {
         let mut words = vec![0x60000160; BUDGET_WORDS + 1];
         words[BUDGET_WORDS - 1] = 0x40000000;
-        assert_eq!(gate::cdm(&mut vm(&words), 0, 0), Ok(()));
+        assert_eq!(cdm(&mut vm(&words), 0, 0), Ok(()));
         words[BUDGET_WORDS - 1] = 0x60000160;
         words[BUDGET_WORDS] = 0x40000000;
-        assert_eq!(gate::cdm(&mut vm(&words), 0, 0), Err(EINVAL));
+        assert_eq!(cdm(&mut vm(&words), 0, 0), Err(EINVAL));
     }
     #[test]
     fn more_than_8192_records_are_admitted() {
         // 1024 draws of ten records each, as a tessellated multi-draw writes them.
         let mut words = vec![0x60000160; 10240];
         words.push(0x40000000);
-        assert_eq!(gate::cdm(&mut vm(&words), 0, 0), Ok(()));
+        assert_eq!(cdm(&mut vm(&words), 0, 0), Ok(()));
     }
     #[test]
     fn link_budget_still_bounds_the_walk() {
@@ -194,16 +209,16 @@ mod gate_regressions {
             words.extend([0x20000000, (i + 1) * 8]);
         }
         words.push(0x40000000);
-        assert_eq!(gate::cdm(&mut vm(&words), 0, 0), Err(EINVAL));
+        assert_eq!(cdm(&mut vm(&words), 0, 0), Err(EINVAL));
         let mut words = Vec::new();
         for i in 0..64u32 {
             words.extend([0x20000000, (i + 1) * 8]);
         }
         words.push(0x40000000);
-        assert_eq!(gate::cdm(&mut vm(&words), 0, 0), Ok(()));
+        assert_eq!(cdm(&mut vm(&words), 0, 0), Ok(()));
     }
     /// The USC window of these cases and its first program, both in the mock's mapped range.
-    const USC: u64 = crate::command::SYNTHETIC;
+    const USC: u64 = mmu::SYNTHETIC;
     /// A 24-byte indirect launch of the window's first program with its arguments at `args`.
     fn indirect(args: u64) -> [u32; 6] {
         [0x10080000, ((USC >> 38) as u32) << 22, (USC >> 6) as u32,
@@ -215,10 +230,11 @@ mod gate_regressions {
         words.push(0x40000000);
         words
     }
+    /// The walk's result and the page-table walks it made.
     fn covers(words: &[u32]) -> (Result, u32) {
-        crate::command::COVERS.with(|c| c.set(0));
-        let r = gate::cdm(&mut vm(words), USC, 0);
-        (r, crate::command::COVERS.with(|c| c.get()))
+        mmu::WALKS.with(|c| c.set(0));
+        let r = cdm(&mut vm(words), USC, 0);
+        (r, mmu::WALKS.with(|c| c.get()))
     }
     const PAGE: u64 = mmu::UAT_PGSZ as u64;
     #[test]
@@ -226,10 +242,10 @@ mod gate_regressions {
         // 1000 launches with their arguments in one page: the program page and that page.
         let base = 2 * USC;
         assert_eq!(covers(&launches(1000, |i| base + (i as u64 % 100) * 12)), (Ok(()), 2));
-        // Alternating between two pages: one check per change of page.
-        assert_eq!(covers(&launches(10, |i| base + (i as u64 % 2) * PAGE)), (Ok(()), 11));
-        // Arguments that cross a page are checked each time.
-        assert_eq!(covers(&launches(3, |_| base + PAGE - 8)), (Ok(()), 4));
+        // Alternating between two pages: each page is walked once, then proven.
+        assert_eq!(covers(&launches(10, |i| base + (i as u64 % 2) * PAGE)), (Ok(()), 3));
+        // Arguments that cross a page are checked each time, but walked once.
+        assert_eq!(covers(&launches(3, |_| base + PAGE - 8)), (Ok(()), 2));
     }
     #[test]
     fn page_check_budget_bounds_the_walk() {
@@ -248,9 +264,122 @@ mod gate_regressions {
     }
     #[test]
     fn malformed_and_unreadable_streams_are_rejected() {
-        assert_eq!(gate::cdm(&mut vm(&[0xffffffff]), 0, 0), Err(EINVAL));
-        assert_eq!(gate::cdm(&mut vm(&[0x20000000, 2]), 0, 0), Err(EINVAL));
-        assert_eq!(gate::cdm(&mut mmu::Vm(vec![]), 0, 0), Err(EFAULT));
+        assert_eq!(cdm(&mut vm(&[0xffffffff]), 0, 0), Err(EINVAL));
+        assert_eq!(cdm(&mut vm(&[0x20000000, 2]), 0, 0), Err(EINVAL));
+        assert_eq!(cdm(&mut mmu::Vm(vec![]), 0, 0), Err(EFAULT));
+    }
+}
+'''
+
+PROOF_CASES = r'''
+#[cfg(test)]
+mod proof_regressions {
+    use crate::{gate, mmu, prelude::*, proof::{cover, ProofCache}};
+    const PAGE: u64 = mmu::UAT_PGSZ as u64;
+    /// A VM with `pages` pages mapped from 0, at epoch 0, nothing read-only.
+    fn vm(pages: u64) -> mmu::Vm {
+        mmu::EPOCH.with(|e| e.set(Some(0)));
+        mmu::READ_ONLY.with(|r| r.borrow_mut().clear());
+        mmu::Vm(vec![0; (pages * PAGE) as usize])
+    }
+    /// The result of one check and the page-table walks it made.
+    fn walk(vm: &mut mmu::Vm, p: &mut ProofCache, start: u64, end: u64, w: bool) -> (Result, u32) {
+        mmu::WALKS.with(|c| c.set(0));
+        let r = cover(vm, p, start, end, !w, w);
+        (r, mmu::WALKS.with(|c| c.get()))
+    }
+    #[test]
+    fn hit_skips_the_walk() {
+        let (mut v, mut p) = (vm(64), ProofCache::new());
+        assert_eq!(walk(&mut v, &mut p, PAGE, 9 * PAGE, false), (Ok(()), 1));
+        assert_eq!(walk(&mut v, &mut p, PAGE, 9 * PAGE, false), (Ok(()), 0));
+        // Any sub-span of a proof, at any offset in its pages.
+        assert_eq!(walk(&mut v, &mut p, 3 * PAGE + 5, 4 * PAGE - 3, false), (Ok(()), 0));
+        // Past the proof: walked.
+        assert_eq!(walk(&mut v, &mut p, 8 * PAGE, 10 * PAGE, false), (Ok(()), 1));
+        // Adjacent read proofs merged: one proof covers both.
+        assert_eq!(walk(&mut v, &mut p, PAGE, 10 * PAGE, false), (Ok(()), 0));
+    }
+    #[test]
+    fn mutation_invalidates() {
+        let (mut v, mut p) = (vm(64), ProofCache::new());
+        assert_eq!(walk(&mut v, &mut p, 32 * PAGE, 33 * PAGE, false), (Ok(()), 1));
+        // Unmapped: the epoch advances, the cached proof no longer applies.
+        v.0.truncate((16 * PAGE) as usize);
+        mmu::EPOCH.with(|e| e.set(Some(1)));
+        assert_eq!(walk(&mut v, &mut p, 32 * PAGE, 33 * PAGE, false), (Err(ENOENT), 2));
+        // While a mutation is in progress there is no epoch: nothing is cached.
+        mmu::EPOCH.with(|e| e.set(None));
+        assert_eq!(walk(&mut v, &mut p, PAGE, 2 * PAGE, false), (Ok(()), 1));
+        assert_eq!(walk(&mut v, &mut p, PAGE, 2 * PAGE, false), (Ok(()), 1));
+    }
+    #[test]
+    fn addition_preserves() {
+        let (mut v, mut p) = (vm(16), ProofCache::new());
+        assert_eq!(walk(&mut v, &mut p, PAGE, 4 * PAGE, false), (Ok(()), 1));
+        // A new mapping of unmapped addresses keeps the epoch.
+        v.0.resize((64 * PAGE) as usize, 0);
+        assert_eq!(walk(&mut v, &mut p, PAGE, 4 * PAGE, false), (Ok(()), 0));
+        assert_eq!(walk(&mut v, &mut p, 32 * PAGE, 33 * PAGE, false), (Ok(()), 1));
+    }
+    #[test]
+    fn read_proof_is_not_a_write_proof() {
+        let (mut v, mut p) = (vm(16), ProofCache::new());
+        mmu::READ_ONLY.with(|r| r.borrow_mut().push(4 * PAGE..8 * PAGE));
+        assert_eq!(walk(&mut v, &mut p, 4 * PAGE, 8 * PAGE, false), (Ok(()), 1));
+        assert_eq!(walk(&mut v, &mut p, 4 * PAGE, 8 * PAGE, true), (Err(EACCES), 2));
+        // A writable neighbour is not merged into the read-only proof.
+        assert_eq!(walk(&mut v, &mut p, 8 * PAGE, 9 * PAGE, true), (Ok(()), 1));
+        assert_eq!(walk(&mut v, &mut p, 7 * PAGE, 9 * PAGE, true), (Err(EACCES), 2));
+        // Nor does a write-only proof prove reads.
+        assert_eq!(walk(&mut v, &mut p, 8 * PAGE, 9 * PAGE, false), (Ok(()), 1));
+    }
+    #[test]
+    fn error_precedence_is_unchanged() {
+        let (mut v, mut p) = (vm(16), ProofCache::new());
+        let reserved = crate::vm::RESERVED;
+        assert_eq!(walk(&mut v, &mut p, PAGE, PAGE, false), (Err(EINVAL), 0));
+        assert_eq!(walk(&mut v, &mut p, u64::MAX - 8, u64::MAX, false), (Err(EINVAL), 0));
+        assert_eq!(walk(&mut v, &mut p, reserved.start, reserved.start + 8, false), (Err(ENOENT), 0));
+        // A reserved range wins over a range outside the user range.
+        assert_eq!(walk(&mut v, &mut p, reserved.end - 8, 1 << 50, false), (Err(ENOENT), 0));
+        assert_eq!(walk(&mut v, &mut p, 0, 8, false), (Err(EINVAL), 0));
+        assert_eq!(walk(&mut v, &mut p, reserved.end, 1 << 50, false), (Err(EINVAL), 0));
+        assert_eq!(walk(&mut v, &mut p, 32 * PAGE, 33 * PAGE, false), (Err(ENOENT), 2));
+    }
+    #[test]
+    fn a_full_cache_starts_over() {
+        let (mut v, mut p) = (vm(512), ProofCache::new());
+        // 200 separate proofs: past the cache, each still checked correctly.
+        for i in 0..200 {
+            assert_eq!(walk(&mut v, &mut p, 2 * i * PAGE + PAGE, 2 * i * PAGE + 2 * PAGE, false).0, Ok(()));
+        }
+        assert_eq!(walk(&mut v, &mut p, 399 * PAGE, 400 * PAGE, false), (Ok(()), 0));
+        assert_eq!(walk(&mut v, &mut p, PAGE, 2 * PAGE, false), (Ok(()), 1));
+    }
+    #[test]
+    fn cdm_proofs_persist_across_submits() {
+        const USC: u64 = mmu::SYNTHETIC;
+        let launch = |args: u64| [0x10080000, ((USC >> 38) as u32) << 22, (USC >> 6) as u32,
+            0x40000000 | ((USC >> 40) & 0xff) as u32, (args >> 32) as u32 & 0xffff, args as u32];
+        let base = 2 * USC;
+        let mut words: Vec<u32> = (0..8).flat_map(|i| launch(base + (i % 4) * 2 * PAGE)).collect();
+        words.push(0x40000000);
+        let mut bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        bytes.resize(bytes.len() + 256, 0);
+        let mut v = mmu::Vm(bytes);
+        mmu::EPOCH.with(|e| e.set(Some(0)));
+        let mut p = ProofCache::new();
+        let walks = |v: &mut mmu::Vm, p: &mut ProofCache| {
+            mmu::WALKS.with(|c| c.set(0));
+            let r = gate::cdm(v, p, USC, 0);
+            (r, mmu::WALKS.with(|c| c.get()))
+        };
+        // The program and four argument pages, then nothing on the next SUBMIT.
+        assert_eq!(walks(&mut v, &mut p), (Ok(()), 5));
+        assert_eq!(walks(&mut v, &mut p), (Ok(()), 0));
+        mmu::EPOCH.with(|e| e.set(Some(1)));
+        assert_eq!(walks(&mut v, &mut p), (Ok(()), 5));
     }
 }
 '''
@@ -317,6 +446,7 @@ def main():
         # checks that canonical normal/G17 UAPI remains unchanged; there is no global
         # Rust bindgen header selector in this integration.
         harness = RUST_PREFIX + f'\n#[path = "{G15 / "gate.rs"}"] mod gate;\n'
+        harness += f'#[path = "{G15 / "proof.rs"}"] mod proof;\n'
         encode = (G15 / "encode.rs").read_text()
         start = encode.index("pub(crate) const fn stamp_seed(")
         end = encode.index("\n}", start) + 2
@@ -357,7 +487,7 @@ fn firmware_stamp_wrap() {
                     "} pub mod pools {\n" +
                     f'#[path = "{G15 / "pools/growth.rs"}"] pub mod growth;\n' + "}}\n")
         rust_source = temp / "host.rs"
-        rust_source.write_text(harness + GATE_CASES)
+        rust_source.write_text(harness + GATE_CASES + PROOF_CASES)
         subprocess.run([os.environ.get("HOSTRUSTC", "rustc"), "--edition=2021", "--test",
                         str(rust_source), "-o", str(temp / "host")], check=True)
         rust = subprocess.run([str(temp / "host")]).returncode

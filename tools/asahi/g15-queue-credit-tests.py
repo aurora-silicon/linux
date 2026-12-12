@@ -59,6 +59,7 @@ struct Scheduler{trace:StdArc<Trace>}
 impl Scheduler{fn new(dev:&Device)->Result<Self>{if failure(3){Err(ENOMEM)}else{Ok(Self{trace:dev.trace.clone()})}}}
 impl Drop for Scheduler{fn drop(&mut self){let n=self.trace.counter.load(Ordering::SeqCst);assert!(n>0,"scheduler must drain before credit release");self.trace.drains.lock().unwrap().push(n);}}
 struct Timeline;impl Timeline{fn new()->Result<Arc<Self>>{if failure(2){Err(ENOMEM)}else{Ok(Arc::wrap(Self))}}}
+struct ProofCache;impl ProofCache{fn new_boxed()->Result<KBox<Self>>{if failure(6){Err(ENOMEM)}else{Ok(KBox(Box::new(Self)))}}}
 __STATE__
 __CREDIT__
 __CREDIT_IMPL__
@@ -83,8 +84,8 @@ fn main(){
  assert_eq!(*gpu.shared.dev.trace.drains.lock().unwrap(),(1..=58).rev().collect::<Vec<_>>(),"every scheduler drains before its capacity returns");
  assert!(new(&gpu,0,2,0x100000000).is_ok(),"capacity reusable after drain");
  assert_eq!(count(&gpu),0);
- // Failure at lookup/timeline/scheduler/state/outerKBox must never leak a credit.
- for point in 1..=5{
+ // Failure at lookup/timeline/scheduler/state/outerKBox/proofs must never leak a credit.
+ for point in 1..=6{
   let gpu=setup();FAIL.with(|f|f.set(point));assert!(new(&gpu,0,2,0x100000000).is_err());FAIL.with(|f|f.set(0));
   assert_eq!(count(&gpu),0,"allocation failure must return logical credit");
   let drains=gpu.shared.dev.trace.drains.lock().unwrap().clone();
@@ -108,7 +109,7 @@ fn main(){
  ready.wait();assert_eq!(successes.load(Ordering::SeqCst),58,"concurrent reservations respect shared cap");assert_eq!(count(&gpu),58,"concurrent reservations respect shared cap");release.wait();for t in threads{t.join().unwrap();}assert_eq!(count(&gpu),0,"concurrent releases return capacity");
  // An already-corrupt/saturated counter must not wrap into an admitted credit.
  gpu.shared.logical_queues.store(u32::MAX,Ordering::SeqCst);assert!(matches!(QueueCredit::acquire(&gpu.shared),Err(ENOMEM)));assert_eq!(count(&gpu),u32::MAX);
- println!("PASS actual Queue::new/field order/credit:58/59,5 allocation failures,admission negatives,16-thread CAS and saturation");
+ println!("PASS actual Queue::new/field order/credit:58/59,6 allocation failures,admission negatives,16-thread CAS and saturation");
 }
 '''
 

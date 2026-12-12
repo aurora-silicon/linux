@@ -66,6 +66,7 @@ mod params;
 mod poll;
 mod pools;
 mod power;
+mod proof;
 mod queue;
 mod recovery;
 pub(crate) mod regs;

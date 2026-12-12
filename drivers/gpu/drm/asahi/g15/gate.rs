@@ -11,14 +11,15 @@
 //! (`w0 & 0xff7fffff == 0x08080000`) and 24 B (0x10080000); every program VA inside the queue's
 //! 4 GiB USC window, 64-aligned, first 64 bytes readable; an indirect launch's 12 argument bytes
 //! readable. A program or argument page found good is not checked again in the same walk, and a
-//! walk checks at most [`CDM_MAX_PAGE_CHECKS`] pages. Client memory is read through the VM's
+//! walk checks at most [`CDM_MAX_PAGE_CHECKS`] pages; a check the queue's span proofs cover
+//! (`super::proof`) does not walk the page tables. Client memory is read through the VM's
 //! page tables with a point-of-coherency clean+invalidate of the lines ([`mmu::Vm::read_user`]:
 //! the GPU may have written it). `g15_stream_gate=0` disables both gates (encoder bring-up only).
 
 use core::sync::atomic::{AtomicU32, Ordering};
 use kernel::prelude::*;
 
-use super::{command::cover, command::USC_WINDOW, params};
+use super::{command::USC_WINDOW, params, proof::cover, proof::ProofCache};
 use crate::mmu;
 
 const VDM_ROOT: u32 = 0x21000960;
@@ -112,17 +113,29 @@ struct Checked {
 
 /// One page check of `[start, end)` under the walk's page budget: ENOSPC once the budget is
 /// spent.
-fn check(vm: &mut mmu::VmReadGuard<'_>, start: u64, end: u64, count: &mut u32) -> Result {
+fn check(
+    vm: &mut mmu::VmReadGuard<'_>,
+    proofs: &mut ProofCache,
+    start: u64,
+    end: u64,
+    count: &mut u32,
+) -> Result {
     if *count >= CDM_MAX_PAGE_CHECKS {
         return Err(ENOSPC);
     }
     *count += 1;
-    cover(vm, start, end, true, false)
+    cover(vm, proofs, start, end, true, false)
 }
 
 /// A launch's program: inside the queue's 4 GiB USC window, 64-aligned, first block readable.
 /// The last proven program page is not checked again.
-fn program(vm: &mut mmu::VmReadGuard<'_>, usc: u64, address: u64, checked: &mut Checked) -> Result {
+fn program(
+    vm: &mut mmu::VmReadGuard<'_>,
+    proofs: &mut ProofCache,
+    usc: u64,
+    address: u64,
+    checked: &mut Checked,
+) -> Result {
     if address < usc || address - usc >= USC_WINDOW || address & 63 != 0 {
         return Err(EINVAL);
     }
@@ -131,21 +144,26 @@ fn program(vm: &mut mmu::VmReadGuard<'_>, usc: u64, address: u64, checked: &mut 
     if checked.program == Some(page) {
         return Ok(());
     }
-    check(vm, address, address + 64, &mut checked.count)?;
+    check(vm, proofs, address, address + 64, &mut checked.count)?;
     checked.program = Some(page);
     Ok(())
 }
 
 /// An indirect launch's 12 argument bytes: readable. The last proven argument page is not
 /// checked again; arguments that cross a page are checked each time.
-fn arguments(vm: &mut mmu::VmReadGuard<'_>, address: u64, checked: &mut Checked) -> Result {
+fn arguments(
+    vm: &mut mmu::VmReadGuard<'_>,
+    proofs: &mut ProofCache,
+    address: u64,
+    checked: &mut Checked,
+) -> Result {
     let end = address.checked_add(12).ok_or(EINVAL)?;
     let page = address & !(mmu::UAT_PGMSK as u64);
     let within = (end - 1) & !(mmu::UAT_PGMSK as u64) == page;
     if within && checked.args == Some(page) {
         return Ok(());
     }
-    check(vm, address, end, &mut checked.count)?;
+    check(vm, proofs, address, end, &mut checked.count)?;
     if within {
         checked.args = Some(page);
     }
@@ -170,7 +188,12 @@ pub(crate) fn vdm(vm: &mut mmu::VmReadGuard<'_>, va: u64) -> Result {
 /// CDM admission: walks the stream from its base through no-return links until TERMINATE,
 /// admitting only the known G15S records: direct launch (40), indirect launch (36/24), barriers
 /// (4), link (8).
-pub(crate) fn cdm(vm: &mut mmu::VmReadGuard<'_>, usc: u64, base: u64) -> Result {
+pub(crate) fn cdm(
+    vm: &mut mmu::VmReadGuard<'_>,
+    proofs: &mut ProofCache,
+    usc: u64,
+    base: u64,
+) -> Result {
     if !params::stream_gate() {
         return Ok(());
     }
@@ -216,7 +239,7 @@ pub(crate) fn cdm(vm: &mut mmu::VmReadGuard<'_>, usc: u64, base: u64) -> Result 
             if w[1] & 0xffff != 0 || w[3] != 0x40 || (w[2] >> 26) != ((w[1] >> 16) & 0x3f) {
                 return Err(reject("CDM direct launch", va, &w));
             }
-            match program(vm, usc, address, &mut checked) {
+            match program(vm, proofs, usc, address, &mut checked) {
                 Err(error) if error == EINVAL => return Err(reject("CDM program", va, &w)),
                 Err(error) if error == ENOSPC => {
                     return Err(reject("CDM page check budget", va, &w))
@@ -241,8 +264,8 @@ pub(crate) fn cdm(vm: &mut mmu::VmReadGuard<'_>, usc: u64, base: u64) -> Result 
             {
                 return Err(reject("CDM indirect launch", va, &w));
             }
-            let result = program(vm, usc, address, &mut checked)
-                .and_then(|()| arguments(vm, indirect, &mut checked));
+            let result = program(vm, proofs, usc, address, &mut checked)
+                .and_then(|()| arguments(vm, proofs, indirect, &mut checked));
             match result {
                 Err(error) if error == EINVAL => return Err(reject("CDM indirect", va, &w)),
                 Err(error) if error == ENOSPC => {
