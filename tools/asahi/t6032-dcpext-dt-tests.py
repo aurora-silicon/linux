@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Verify the display handoff aliases, DARTs and local power domains on both dies."""
+"""Verify shared and standalone DCP handoffs, including both dies on J575d."""
 
 import argparse
 from pathlib import Path
@@ -15,10 +15,28 @@ def build(board, args):
         '-I', ROOT / 'scripts/dtc/include-prefixes',
         ROOT / f'arch/arm64/boot/dts/apple/{board}.dts',
     ])
+    if board == 't6032-j575d' and args.mutation == 'add-internal':
+        source += (b'\n/ { test-dcp { compatible = "test,dcp", "apple,t6031-dcp";'
+                   b' status = "disabled"; }; };\n')
+    elif board == 't6031-j516c' and args.mutation == 'drop-internal':
+        source += b'\n&dcp { /delete-property/ compatible; };\n'
     dtb = args.output / f'{board}.dtb'
     subprocess.run([args.dtc, '-q', '-@', '-I', 'dts', '-O', 'dtb', '-o', dtb],
                    input=source, check=True)
     return dtb
+
+
+def check_processors(dtc, dtb, internal, external):
+    # The selector searches the entire tree, even disabled nodes without
+    # aliases. An internal compatible anywhere selects the shared image.
+    tree = subprocess.check_output([dtc, '-q', '-I', 'dtb', '-O', 'dts', dtb], text=True)
+    # Older dtc versions print string lists as a single NUL-separated string.
+    compatibles = [line.lower().replace(r'\0', '","') for line in tree.splitlines()
+                   if line.lstrip().startswith('compatible = ')]
+    for name, expected in (('apple,t6031-dcp', internal), ('apple,t6031-dcpext', external)):
+        count = sum(f'"{name}"' in line for line in compatibles)
+        assert count == expected, f'{dtb.name}: found {count} {name} nodes, expected {expected}'
+    print(f'{dtb.name}: {internal} internal and {external} external processors')
 
 
 def check(dtb, index):
@@ -71,14 +89,21 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--dtc', required=True)
     ap.add_argument('--output', type=Path, required=True)
+    ap.add_argument('--mutation', choices=('add-internal', 'drop-internal'))
     args = ap.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
-    check(build('t6031-j516c', args), 0)
+    laptop = build('t6031-j516c', args)
+    check_processors(args.dtc, laptop, internal=1, external=4)
+    check(laptop, 0)
     studio = build('t6032-j575d', args)
+    check_processors(args.dtc, studio, internal=0, external=8)
     for index in range(8):
         check(studio, index)
     print('PASS: J516c dcpext0 and J575d dcpext0..7')
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except AssertionError as exc:
+        raise SystemExit(f'Assertion failed: {exc}')
