@@ -1513,6 +1513,7 @@ def profile(root):
     profiles = clock + "\n" + "\n".join(block(marker) + ";" for marker in (
         "static const struct apple_dcp_hw_data apple_dcp_hw_t8140 =",
         "static const struct apple_dcp_hw_data apple_dcp_hw_t8140_external =",
+        "static const struct apple_dcp_hw_data apple_dcp_hw_t8140_dcpext_v27 =",
     ))
     admission = block("static int dcp_get_disp_regs(")
     headers = "\n".join(line for name in ("dcp-external-bw.h", "dcp-link.h")
@@ -1556,6 +1557,7 @@ static int format_disp_name(char *out, size_t size, const char *format, int inde
 }
 #define snprintf format_disp_name
 #define DCP_FIRMWARE_H17P 3
+#define DCP_FIRMWARE_V_27_0 4
 #define DCP_IOMFB_METHODS_H17P_EXTERNAL 2
 #define DCP_V27_VARIANT_H17P 1
 #define DCP_V27_VARIANT_NONE 2
@@ -1568,13 +1570,14 @@ struct platform_device { struct device dev; int num_resources; struct resource r
 #define to_platform_device(d) ((struct platform_device *)(d))
 /* Resource-profile tests carry, but never dereference, the sleep layout. */
 static const unsigned dcp_s2r_t8140;
+static const unsigned dcp_s2r_t8140_ext;
 struct apple_dcp_hw_data {
     const void *s2r_layout;
     unsigned num_dptx_ports; bool adopt_live_session;
     int iomfb_method_profile,firmware_compat,v27_variant;
     const struct resource *firmware_clock;
     u32 firmware_display_windows,firmware_scratch,firmware_request;
-    bool s2r,s2r_ext,external_processor,supports_interchange,surface_element_geometry;
+    bool s2r,s2r_ext,s2r_no_secure_port,sink_metadata_edid,fw27_no_clock_ids,ext_failsafe,external_processor,supports_interchange,surface_element_geometry;
 };
 struct apple_dcp {
     struct device *dev; struct apple_dcp_hw_data hw;
@@ -1635,6 +1638,9 @@ int main(void)
     assert(apple_dcp_hw_t8140_external.num_dptx_ports==1 && !apple_dcp_hw_t8140_external.adopt_live_session);
     assert(apple_dcp_hw_t8140_external.firmware_display_windows==4);
     assert(apple_dcp_hw_t8140_external.firmware_scratch==0x28000 && apple_dcp_hw_t8140_external.firmware_request==0x70000);
+    assert(apple_dcp_hw_t8140_dcpext_v27.external_processor && apple_dcp_hw_t8140_dcpext_v27.num_dptx_ports==1 && apple_dcp_hw_t8140_dcpext_v27.adopt_live_session);
+    assert(apple_dcp_hw_t8140_dcpext_v27.firmware_display_windows==4);
+    assert(apple_dcp_hw_t8140_dcpext_v27.firmware_scratch==0x28000 && apple_dcp_hw_t8140_dcpext_v27.firmware_request==0x70000);
     for(unsigned named=0;named<2;named++) {
         reset(true,named);assert(dcp_get_disp_regs(&d)==0);
         assert(d.nr_disp_registers==5 && d.disp_bw_scratch_index==4);
@@ -1644,6 +1650,12 @@ int main(void)
         assert(!apple_dcp_h17p_rt_bw_encode_reply(&request,&reply,d.disp_bw_scratch_res.start+d.disp_bw_scratch_offset,d.disp_bw_doorbell_res.start));
         assert(reply.config.scratch==0x302828000ULL && reply.config.clock_request==0x302870000ULL && !reply.status);
         request.config_null=1;assert(apple_dcp_h17p_rt_bw_encode_reply(&request,&reply,0,0)==-EINVAL);
+        reset(true,named);d.hw=apple_dcp_hw_t8140_dcpext_v27;assert(dcp_get_disp_regs(&d)==0);
+        assert(d.nr_disp_registers==5 && d.disp_bw_scratch_index==4);
+        assert(d.disp_bw_scratch_res.start+d.disp_bw_scratch_offset==0x302828000ULL);
+        assert(d.disp_bw_doorbell_res.start==0x302870000ULL && resource_size(&d.disp_bw_doorbell_res)==4);
+        reset(true,named);d.hw=apple_dcp_hw_t8140_dcpext_v27;provider.resources[4].start+=4;assert(dcp_get_disp_regs(&d)==-EINVAL);
+        reset(true,named);d.hw=apple_dcp_hw_t8140_dcpext_v27;node.count=4;provider.num_resources=5;assert(dcp_get_disp_regs(&d)==-EINVAL);
         reset(false,named);assert(dcp_get_disp_regs(&d)==0 && d.nr_disp_registers==6);
         assert(d.disp_bw_scratch_offset==0x20000 && d.disp_bw_doorbell_res.start==0x302868000ULL);
         reset(true,named);provider.resources[4].start+=4;assert(dcp_get_disp_regs(&d)==-EINVAL);

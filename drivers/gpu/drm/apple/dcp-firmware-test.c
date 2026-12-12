@@ -1850,10 +1850,10 @@ static void dcp_firmware_clock_disp_bases(struct kunit *test)
 static void dcp_firmware_27_t8140_external_profile(struct kunit *test)
 {
 	static const char reg_names[] =
-		"coproc\0disp-0\0disp-1\0disp-2\0disp-3";
+		"coproc\0disp-0\0disp-1\0disp-2\0disp-3\0disp-4";
 	struct {
 		struct platform_device pdev;
-		struct resource res[5];
+		struct resource res[6];
 		struct property props[2];
 		struct device_node node;
 		struct apple_dcp dcp;
@@ -1868,6 +1868,7 @@ static void dcp_firmware_27_t8140_external_profile(struct kunit *test)
 	fx->res[2] = (struct resource)DEFINE_RES_MEM_NAMED(0x416240000ULL, 0x10000, "disp-1");
 	fx->res[3] = (struct resource)DEFINE_RES_MEM_NAMED(0x4163ac000ULL, 0x4000, "disp-2");
 	fx->res[4] = (struct resource)DEFINE_RES_MEM_NAMED(0x416800000ULL, 0x800000, "disp-3");
+	fx->res[5] = (struct resource)DEFINE_RES_MEM_NAMED(0x302800000ULL, 0xbc000, "disp-4");
 
 	fx->props[0] = (struct property) {
 		.name = "reg-names",
@@ -1891,11 +1892,14 @@ static void dcp_firmware_27_t8140_external_profile(struct kunit *test)
 
 	KUNIT_ASSERT_NOT_NULL(test, fx->dcp.v27_methods);
 	KUNIT_EXPECT_TRUE(test, fx->dcp.hw.adopt_live_session);
+	KUNIT_EXPECT_TRUE(test, fx->dcp.hw.fw27_no_clock_ids);
 	KUNIT_EXPECT_TRUE(test, fx->dcp.hw.ext_failsafe);
 	KUNIT_EXPECT_TRUE(test, dcp_s2r_ext_capable(&fx->dcp));
 	KUNIT_EXPECT_PTR_EQ(test, dcp_s2r_layout(&fx->dcp), &dcp_s2r_t8140_ext);
 
 	KUNIT_ASSERT_EQ(test, dcp_get_disp_regs(&fx->dcp), 0);
+	KUNIT_ASSERT_EQ(test, dcp_firmware_clocks_v27(&fx->dcp), 0);
+	KUNIT_EXPECT_EQ(test, fx->dcp.num_firmware_clocks, 0U);
 	KUNIT_EXPECT_EQ(test, fx->dcp.nr_disp_registers, 5U);
 	KUNIT_EXPECT_EQ(test, fx->dcp.disp_bw_scratch_index, 4U);
 	KUNIT_EXPECT_EQ(test, fx->dcp.disp_bw_scratch_offset, 0x28000U);
