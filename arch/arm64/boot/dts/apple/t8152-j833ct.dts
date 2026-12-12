@@ -2,6 +2,7 @@
 /dts-v1/;
 
 #include "t8152.dtsi"
+#include <dt-bindings/gpio/gpio.h>
 
 / {
 	model = "Apple iMac (J833ct)";
@@ -9,12 +10,29 @@
 	chassis-type = "all-in-one";
 };
 
-/*
- * Stockholm NFC is present on J833ct with the same SMC pcIO enable command
- * (0x0016000000800000) as J873g and J804, but J833ct does not enable &smc
- * yet so there is no smc_pcio provider for enable-gpios. Keep aop_spmi0
- * enabled and disable only the follower until &smc is wired on J833ct.
- */
+&pinctrl_ap {
+	/* ADT no-restore-gpio-pins */
+	gpio-reserved-ranges = <78 2>, <208 1>;
+	status = "okay";
+};
+
+&smc {
+	apple,notifications;
+
+	hwmon {
+		compatible = "apple,smc-hwmon";
+		apple,discover-temperatures;
+	};
+
+	smc_pcio: gpio {
+		compatible = "apple,smc-pcio-gpio";
+		gpio-controller;
+		#gpio-cells = <2>;
+		/* Stockholm VEN is the only output used here. */
+		apple,output-commands = /bits/ 64 <0x0016000000800000>;
+	};
+};
+
 &stockholm {
-	status = "disabled";
+	enable-gpios = <&smc_pcio 0 GPIO_ACTIVE_HIGH>;
 };
