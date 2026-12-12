@@ -23,8 +23,14 @@ def extract_func(path, signature):
 
 def mutate(code, name):
     if name == "react-only-at-limit":
-        old = "\tint soft_c = clk->therm_throttle_c - clk->therm_hyst_c;"
+        old = "\tint soft_c = clk->therm_target_c;"
         new = "\tint soft_c = clk->therm_throttle_c;"
+    elif name == "target-as-limit":
+        old = "policy_c + 2 * hyst"
+        new = "policy_c"
+    elif name == "ignore-sensor-limit":
+        old = "min(limit, policy_c + 2 * hyst)"
+        new = "policy_c + 2 * hyst"
     elif name == "drop-recovery":
         old = "\t\tclk->therm_cap_khz = min(clk->hw_max_khz,\n\t\t\t\t\t clk->therm_cap_khz + GP100_THERM_STEP_KHZ);"
         new = "\t\t/* mutated: no recovery */"
@@ -88,6 +94,7 @@ HARNESS_HEAD = r"""
 #include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -112,7 +119,12 @@ static s64 fake_step_ms = 1000;
 static ktime_t ktime_get(void) { fake_now_ms += fake_step_ms; return fake_now_ms; }
 static s64 ktime_ms_delta(ktime_t a, ktime_t b) { return a - b; }
 
-struct nvkm_therm { bool degraded, zero_rpm; int temp, spin_temp; };
+struct thrs { int temp; int hysteresis; };
+struct nvkm_therm {
+	bool degraded, zero_rpm;
+	int temp, spin_temp;
+	struct { struct thrs thrs_down_clock, thrs_critical; } bios_sensor;
+};
 static bool nvkm_therm_fan_degraded(struct nvkm_therm *t, int temp)
 {
 	assert(temp >= 0);
@@ -143,6 +155,15 @@ struct nvkm_device {
 	struct nvkm_volt *volt;
 };
 struct nvkm_subdev { struct nvkm_device *device; };
+#define GP100_THERM_DEFAULT_THROTTLE_C 95
+
+static int fake_policy_c;
+static int gp100_bios_therm_policy_rated_c(struct nvkm_bios *bios)
+{
+	(void)bios;
+	return fake_policy_c;
+}
+
 struct nvkm_clk { struct nvkm_subdev subdev; u32 base_khz; u32 boost_khz; };
 struct gp100_clk {
 	struct nvkm_clk base;
@@ -150,6 +171,7 @@ struct gp100_clk {
 	u32 hw_max_khz;
 	u32 base_gpc_khz;
 	u32 cur_khz, cur_src, cur_ddiv, cur_gpcpll_coeff, boot_uv, boot_gpc_khz;
+	int therm_target_c;
 	int therm_throttle_c;
 	int therm_hyst_c;
 	u32 therm_cap_khz;
@@ -238,8 +260,9 @@ static struct gp100_clk mk(void)
 	c.base.boost_khz = BOOST;
 	c.cur_khz = TOP_OPP;
 	c.want_khz = TOP_OPP;
-	c.therm_throttle_c = 83;
-	c.therm_hyst_c = 2;
+	c.therm_target_c = 83;
+	c.therm_throttle_c = 89;
+	c.therm_hyst_c = 3;
 	return c;
 }
 
@@ -299,6 +322,43 @@ static void test_fan_fault_voltage_loss(void)
 		assert(gp100_clk_apply_plan_locked(&c, &up, GP100_APPLY_AUTO) == -EIO);
 		assert(!v.writes && c.cur_khz == gp100_clk_lowest_opp_khz(SPPLL0));
 	}
+}
+
+static void test_therm_setup(void)
+{
+	struct nvkm_therm therm = { .bios_sensor = {
+		.thrs_down_clock = { 95, 3 }, .thrs_critical = { 105, 5 } } };
+	struct nvkm_device dev = { .therm = &therm };
+	struct gp100_clk c = mk();
+
+	c.base.subdev.device = &dev;
+
+	/* A VBIOS policy is the target; the fail-safe sits two bands above. */
+	fake_policy_c = 83;
+	gp100_clk_therm_setup(&c);
+	assert(c.therm_target_c == 83 && c.therm_throttle_c == 89);
+	assert(c.therm_hyst_c == 3);
+
+	/* The sensor's down-clock threshold always bounds the fail-safe. */
+	fake_policy_c = 91;
+	gp100_clk_therm_setup(&c);
+	assert(c.therm_target_c == 91 && c.therm_throttle_c == 95);
+	fake_policy_c = 94;
+	gp100_clk_therm_setup(&c);
+	assert(c.therm_target_c == 92 && c.therm_throttle_c == 95);
+	therm.bios_sensor.thrs_critical.temp = 85;
+	fake_policy_c = 83;
+	gp100_clk_therm_setup(&c);
+	assert(c.therm_target_c == 82 && c.therm_throttle_c == 85);
+
+	/* No policy, or no thermal subdev: one band below the threshold. */
+	therm.bios_sensor.thrs_critical.temp = 105;
+	fake_policy_c = 0;
+	gp100_clk_therm_setup(&c);
+	assert(c.therm_target_c == 92 && c.therm_throttle_c == 95);
+	dev.therm = NULL;
+	gp100_clk_therm_setup(&c);
+	assert(c.therm_target_c == 93 && c.therm_throttle_c == 95);
 }
 
 static void test_sustained_cap(void)
@@ -370,10 +430,10 @@ static void test_therm_rate_limit(void)
 	c.cur_khz = HWMAX;
 	c.want_khz = HWMAX;
 	for (i = 0; i < 10; i++)
-		gp100_clk_update_therm_cap_locked(&c, 82);
+		gp100_clk_update_therm_cap_locked(&c, 84);
 	assert(c.therm_cap_khz == HWMAX - GP100_THERM_STEP_KHZ);
 	for (i = 0; i < 10; i++)
-		gp100_clk_update_therm_cap_locked(&c, 82);
+		gp100_clk_update_therm_cap_locked(&c, 84);
 	assert(c.therm_cap_khz == HWMAX - 2 * GP100_THERM_STEP_KHZ);
 	/* Recovery is paced the same way. */
 	for (i = 0; i < 10; i++)
@@ -392,11 +452,11 @@ static void test_therm_steps(void)
 	assert(c.therm_cap_khz == HWMAX);	/* lazily initialised, no throttle */
 
 	/* The first step comes off the running clock, so it bites at once. */
-	gp100_clk_update_therm_cap_locked(&c, 81);	/* limit - hyst */
+	gp100_clk_update_therm_cap_locked(&c, 83);	/* target */
 	assert(c.therm_cap_khz == TOP_OPP - GP100_THERM_STEP_KHZ);
-	gp100_clk_update_therm_cap_locked(&c, 80);	/* deadband: hold */
+	gp100_clk_update_therm_cap_locked(&c, 81);	/* deadband: hold */
 	assert(c.therm_cap_khz == TOP_OPP - GP100_THERM_STEP_KHZ);
-	gp100_clk_update_therm_cap_locked(&c, 79);	/* two bands below: up */
+	gp100_clk_update_therm_cap_locked(&c, 80);	/* a band below: up */
 	assert(c.therm_cap_khz == TOP_OPP);
 	gp100_clk_update_therm_cap_locked(&c, 70);
 	assert(c.therm_cap_khz == HWMAX);
@@ -407,29 +467,29 @@ static void test_therm_steps(void)
 	c.want_khz = floor;
 	c.cur_khz = floor;
 	for (i = 0; i < 100; i++)
-		gp100_clk_update_therm_cap_locked(&c, 82);
+		gp100_clk_update_therm_cap_locked(&c, 84);
 	assert(c.therm_cap_khz == HWMAX);
 
 	/* Hot while devfreq ramps down on its own: hold. */
 	c.want_khz = 2000000;
 	c.cur_khz = 3000000;
-	gp100_clk_update_therm_cap_locked(&c, 82);
+	gp100_clk_update_therm_cap_locked(&c, 84);
 	assert(c.therm_cap_khz == HWMAX);
 
 	/* Busy at the top operating point, cap above it: step below it. */
 	c.want_khz = TOP_OPP;
 	c.cur_khz = TOP_OPP;
-	gp100_clk_update_therm_cap_locked(&c, 82);
+	gp100_clk_update_therm_cap_locked(&c, 84);
 	assert(c.therm_cap_khz == TOP_OPP - GP100_THERM_STEP_KHZ);
 
 	/* Busy, clock already an operating point below the cap: step again. */
 	c.cur_khz = TOP_OPP - OPP_STEP;
-	gp100_clk_update_therm_cap_locked(&c, 82);
+	gp100_clk_update_therm_cap_locked(&c, 84);
 	assert(c.therm_cap_khz == TOP_OPP - OPP_STEP - GP100_THERM_STEP_KHZ);
 
 	/* Busy at the cap: step from the cap. */
 	c.cur_khz = c.therm_cap_khz;
-	gp100_clk_update_therm_cap_locked(&c, 82);
+	gp100_clk_update_therm_cap_locked(&c, 84);
 	assert(c.therm_cap_khz == TOP_OPP - OPP_STEP - 2 * GP100_THERM_STEP_KHZ);
 
 	/* A failed sensor read leaves the cap alone (planner fails safe). */
@@ -444,7 +504,7 @@ static void test_therm_steps(void)
 	c.hw_max_khz = 3700000;
 	c.cur_khz = 3366000;
 	c.want_khz = c.hw_max_khz;
-	gp100_clk_update_therm_cap_locked(&c, 82);
+	gp100_clk_update_therm_cap_locked(&c, 84);
 	assert(c.therm_cap_khz == 3366000 - GP100_THERM_STEP_KHZ);
 
 	/* Never below the lowest selectable operating point. */
@@ -553,19 +613,20 @@ static void test_closed_loop(void)
 	double peak;
 	u32 khz;
 
-	/* Good airflow: equilibrium well below the limit, full rated boost. */
+	/* Good airflow: equilibrium below the target, full rated boost. */
 	run_loop(4.0, 600, &peak, &khz);
-	assert(peak < 81.0);
+	assert(peak < 83.0);
 	assert(khz == opp_at_or_below(BOOST));
 
-	/* Starved airflow: hold below the rated limit, no cliff to SPPLL0. */
+	/* Starved airflow: hold at the target, clear of the SPPLL0 fail-safe. */
 	run_loop(1.9, 600, &peak, &khz);
-	assert(peak < 83.0);
+	assert(peak >= 83.0 && peak < 86.0);
 	assert(khz > SPPLL0 && khz < BOOST);
 }
 
 int main(void)
 {
+	test_therm_setup();
 	test_sustained_cap();
 	struct nvkm_therm t = { 0 };
 
@@ -592,6 +653,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--mutation", choices=("react-only-at-limit",
+                                               "target-as-limit",
+                                               "ignore-sensor-limit",
                                                "drop-recovery",
                                                "sustained-at-base",
                                                "step-while-idle",
@@ -617,6 +680,8 @@ def main():
     plans = source[source.index("enum gp100_clk_apply_mode {"):source.index("struct gp100_slave_clk {")]
     funcs = "\n".join([
         extract_func(clk_c, "gp100_clk_lowest_opp_khz(u32 sppll0_khz)\n"),
+        extract_func(clk_c, "gp100_clk_therm_hyst_c("),
+        extract_func(clk_c, "gp100_clk_therm_setup("),
         extract_func(clk_c, "gp100_clk_sustained_cap_khz("),
         extract_func(clk_c, "gp100_clk_base_cap_khz("),
         extract_func(clk_c, "gp100_clk_therm_fault("),

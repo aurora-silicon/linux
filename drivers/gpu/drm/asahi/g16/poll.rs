@@ -140,6 +140,8 @@ impl Shared {
             super::power::policy::CLPC_IDLE_HOLD_NS
         } else if firmware.power.utilization.decaying() {
             super::power::policy::WINDOW_NS
+        } else if firmware.power.backstop_releasing() {
+            super::power::policy::ZONE_RELEASE_NS
         } else {
             let ms = firmware.power.startup_poll_ms();
             if ms == 0 {
