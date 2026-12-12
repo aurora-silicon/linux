@@ -2,7 +2,7 @@
 /*
  * Copyright (C) Aurora Silicon Contributors
  *
- * Aurora GPU UAPI 3 (DRM driver "aurora-agx" 3.2) — clean-slate Apple Silicon AGX DRM UAPI.
+ * Aurora GPU UAPI 3 (DRM driver "aurora-agx" 3.3) — clean-slate Apple Silicon AGX DRM UAPI.
  *
  * Design invariants (always-on, never feature-negotiated):
  * - Async shared-memory submission rings mapped per queue (zero payload copy_from_user).
@@ -116,6 +116,16 @@ enum drm_aurora_cap_flags {
  * and QUEUE_CREATE accepts render_scs_layout. Only reported with
  * DRM_AURORA_FEAT_COMPUTE_RAY_QUERY (stock's DRM_ASAHI_FEATURE_RENDER_RAY_QUERY).
  *
+ * DRM_AURORA_FEAT_COMPUTE_TI_SPILL_LAUNCH: firmware on a HAL100 device
+ * accepts the HAL200 direct compute launch layout, including the
+ * thread-invariant spill reservation in word 1.
+ *
+ * DRM_AURORA_FEAT_COMPUTE_RENDER_PRIOR: struct drm_aurora_pkt_compute's
+ * prior_render counts renders back from the packet and names the one it waits
+ * for, as stock's barrier names a prefix of the queue's renders: the command
+ * then waits for that render and the renders before it, not for later ones.
+ * Without this bit, only 0 and 1 are taken.
+ *
  * DRM_AURORA_FEAT_COMPUTE_MULTI_CHANNEL: independent compute packets on
  * one queue can run on different firmware channels. A compute dependency
  * on earlier dispatches must be explicit, including for end timestamps.
@@ -133,6 +143,8 @@ enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_COMPUTE_RAY_QUERY		= 1ULL << 9,
 	DRM_AURORA_FEAT_RENDER_RAY_QUERY		= 1ULL << 10,
 	DRM_AURORA_FEAT_COMPUTE_MULTI_CHANNEL		= 1ULL << 12,
+	DRM_AURORA_FEAT_COMPUTE_RENDER_PRIOR		= 1ULL << 13,
+	DRM_AURORA_FEAT_COMPUTE_TI_SPILL_LAUNCH		= 1ULL << 14,
 };
 
 enum drm_aurora_sched_tier {
@@ -557,9 +569,23 @@ enum drm_aurora_compute_flags {
 
 /**
  * Base compute packet (immediately follows drm_aurora_pkt_hdr).
+ *
+ * prior_render names the render of the queue the command waits for, with every
+ * render before it: n (1 to 2^32 - 1) is the n-th render before this packet in
+ * the queue's ring order, 1 the render just before it; 0 waits for none. The
+ * count runs over the packets the kernel took from the ring (a KICK's committed
+ * packets, see struct drm_aurora_kick): packets a failed KICK left uncommitted,
+ * which userspace overwrites, never count, and a KICK called again goes on
+ * counting where it stopped. A count past the queue's first render waits for
+ * none. Stock names the same render by its position in the ioctl
+ * (drm_asahi_cmd_header.vdm_barrier, 0 for the renders of earlier ioctls): the
+ * render at position k of an ioctl whose packet comes after p of its renders is
+ * p - k + 1 back, and 0 is p + 1 back. Counting from the packet, the name
+ * holds across a KICK that commits part of its packets.
+ * With DRM_AURORA_FEAT_COMPUTE_RENDER_PRIOR; without it only 0 and 1 are taken.
  */
 struct drm_aurora_pkt_compute {
-	__u64 prior_render;		/* 1: wait for the queue's previous render (0 or 1) */
+	__u64 prior_render;		/* Renders back to the one waited for (0: none) */
 	__u64 prior_compute;		/* 1: wait for the queue's previous compute (0 or 1) */
 	__u64 cdm_ctrl_stream_base;
 	__u64 cdm_ctrl_stream_end;

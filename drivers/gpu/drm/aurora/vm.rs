@@ -3193,6 +3193,29 @@ impl Vm {
         })
     }
 
+    /// `classic_render_barrier_info` for one render: its FS target `target` on pair `pair_id`,
+    /// which ran InitBM if `initbm`. None once it cannot be in flight: the VM holds no render in
+    /// flight, holds another pair, or holds a lease of the pair whose stamps have not reached
+    /// `target` (an earlier lease's render, which ended before the pair went back).
+    pub(crate) fn classic_render_barrier_through(
+        &self,
+        pair_id: u32,
+        target: u32,
+        initbm: bool,
+    ) -> Option<(u64, u32, u32, bool)> {
+        let guard = self.classic_render_pipe.lock();
+        guard.as_ref().and_then(|st| {
+            let live = st.pipe.submitted > 0 && st.stamp_slot.in_flight() > 0;
+            let reached = st.pipe.last_target.wrapping_sub(target) < 0x8000_0000;
+            (live && st.pipe.pair_id == pair_id && reached).then_some((
+                st.pipe.rgraph.gpu_va + CL_R_FS_USER_STAMP_OFF as u64,
+                target,
+                st.pipe.fs_event_id,
+                initbm,
+            ))
+        })
+    }
+
     pub(crate) fn latest_classic_render_fence(&self) -> Option<Fence> {
         let guard = self.classic_render_pipe.lock();
         guard.as_ref().and_then(|st| st.stamp_slot.latest_pending())
