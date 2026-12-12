@@ -99,6 +99,15 @@ struct macsmc_hwmon_sensor {
 	s32 no_data_below;
 };
 
+/* The binding limits apple,soc-die-keys to 32 entries. */
+#define MACSMC_MAX_DIE_KEYS	32
+
+struct macsmc_hwmon_die_group {
+	char label[MAX_LABEL_LENGTH];
+	unsigned int count;
+	struct macsmc_hwmon_sensor *members[MACSMC_MAX_DIE_KEYS];
+};
+
 struct macsmc_hwmon_fan {
 	struct macsmc_hwmon_sensor now;
 	struct macsmc_hwmon_sensor min;
@@ -174,6 +183,9 @@ struct macsmc_hwmon {
 	/* Chip + sensor types + NULL */
 	const struct hwmon_channel_info *channel_infos[1 + NUM_SENSOR_TYPES + 1];
 	struct macsmc_hwmon_sensors temp;
+	/* Reporting channels follow all physical temperature channels. */
+	struct macsmc_hwmon_die_group *groups;
+	unsigned int group_count;
 	struct macsmc_hwmon_sensors volt;
 	struct macsmc_hwmon_sensors curr;
 	struct macsmc_hwmon_sensors power;
@@ -255,7 +267,12 @@ static int macsmc_hwmon_read_label(struct device *dev,
 
 	switch (type) {
 	case hwmon_temp:
-		*str = hwmon->temp.sensors[channel].label;
+		if (channel >= hwmon->temp.count + hwmon->group_count)
+			return -EOPNOTSUPP;
+		if (channel >= hwmon->temp.count)
+			*str = hwmon->groups[channel - hwmon->temp.count].label;
+		else
+			*str = hwmon->temp.sensors[channel].label;
 		break;
 	case hwmon_in:
 		*str = hwmon->volt.sensors[channel].label;
@@ -1251,6 +1268,35 @@ static void macsmc_hwmon_fans_restore_action(void *data)
 	macsmc_hwmon_fans_restore(hwmon);
 }
 
+/*
+ * A partial maximum can hide the hottest member. Require every sample,
+ * including on the first read, without changing the thermal zone's history.
+ */
+static int macsmc_hwmon_read_group(struct apple_smc *smc,
+				   const struct macsmc_hwmon_die_group *group, long *val)
+{
+	long hottest = LONG_MIN;
+	unsigned int i;
+
+	for (i = 0; i < group->count; i++) {
+		struct macsmc_hwmon_sensor *sensor = group->members[i];
+		long value;
+		int ret;
+
+		ret = macsmc_hwmon_read_key(smc, sensor, 1000, &value);
+		if (ret)
+			return ret;
+		if (sensor->has_no_data_below && value < sensor->no_data_below)
+			return -ENODATA;
+		if (value < MACSMC_DIE_MIN_MC || value > MACSMC_DIE_MAX_MC)
+			return -ERANGE;
+		hottest = max(hottest, value);
+	}
+
+	*val = hottest;
+	return 0;
+}
+
 static int macsmc_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
 			     u32 attr, int channel, long *val)
 {
@@ -1259,7 +1305,15 @@ static int macsmc_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
 
 	switch (type) {
 	case hwmon_temp: {
-		struct macsmc_hwmon_sensor *sensor = &hwmon->temp.sensors[channel];
+		struct macsmc_hwmon_sensor *sensor;
+
+		if (channel >= hwmon->temp.count) {
+			channel -= hwmon->temp.count;
+			if (channel >= hwmon->group_count || attr != hwmon_temp_input)
+				return -EOPNOTSUPP;
+			return macsmc_hwmon_read_group(hwmon->smc, &hwmon->groups[channel], val);
+		}
+		sensor = &hwmon->temp.sensors[channel];
 
 		if (attr == hwmon_temp_crit) {
 			/* The guard limit, on the guard channels only (see is_visible). */
@@ -1343,6 +1397,10 @@ static umode_t macsmc_hwmon_is_visible(const void *data,
 		sensor = &hwmon->power.sensors[channel];
 		break;
 	case hwmon_temp:
+		if (channel >= hwmon->temp.count + hwmon->group_count)
+			return 0;
+		if (channel >= hwmon->temp.count)
+			return attr == hwmon_temp_input || attr == hwmon_temp_label ? 0444 : 0;
 		sensor = &hwmon->temp.sensors[channel];
 		break;
 	case hwmon_fan:
@@ -2553,6 +2611,93 @@ static const struct hwmon_channel_info *const macsmc_chip_channel_info =
 static const struct hwmon_channel_info *const macsmc_chip_channel_info_no_tz =
 	HWMON_CHANNEL_INFO(chip, 0);
 
+/* Resolve explicit keys, never the order or spelling of the channel labels. */
+static bool macsmc_hwmon_init_group(struct macsmc_hwmon *hwmon, const char *label,
+				    const char * const *keys, unsigned int count)
+{
+	struct macsmc_hwmon_die_group *group = &hwmon->groups[hwmon->group_count];
+	unsigned int i, j;
+
+	if (!count || count > ARRAY_SIZE(group->members) || !*label || isspace(*label) ||
+	    strlen(label) + sizeof(" max") > sizeof(group->label))
+		return false;
+	for (i = 0; label[i]; i++)
+		if (!isprint(label[i]))
+			return false;
+	snprintf(group->label, sizeof(group->label), "%s max", label);
+	for (i = 0; i < hwmon->group_count; i++)
+		if (!strcmp(group->label, hwmon->groups[i].label))
+			return false;
+
+	for (i = 0; i < count; i++) {
+		struct macsmc_hwmon_sensor *sensor;
+
+		if (strlen(keys[i]) != 4)
+			return false;
+		for (j = 0; j < 4; j++)
+			if (!isalnum(keys[i][j]))
+				return false;
+		/* A temperature child can also expose this key outside the die zone. */
+		for (j = 0; j < hwmon->temp.count; j++) {
+			sensor = &hwmon->temp.sensors[j];
+			if (sensor->die && sensor->macsmc_key == _SMC_KEY(keys[i]))
+				break;
+		}
+		if (j == hwmon->temp.count || !(sensor->info.flags & APPLE_SMC_READABLE) ||
+		    (sensor->info.flags & APPLE_SMC_FUNCTION) ||
+		    sensor->info.type_code != __SMC_KEY('f', 'l', 't', ' ') ||
+		    sensor->info.size != sizeof(u32))
+			return false;
+		for (j = 0; j < i; j++)
+			if (group->members[j] == sensor)
+				return false;
+		group->members[i] = sensor;
+	}
+
+	group->count = count;
+	hwmon->group_count++;
+	return true;
+}
+
+static void macsmc_hwmon_parse_groups(struct macsmc_hwmon *hwmon)
+{
+	struct device_node *np = hwmon->dev->of_node;
+	const char *keys[MACSMC_MAX_DIE_KEYS], *label;
+	unsigned int groups = 0;
+	int count;
+
+	for_each_child_of_node_with_prefix(np, child, "die-group-")
+		groups++;
+	if (!groups || !hwmon->die_count)
+		return;
+#if IS_ENABLED(CONFIG_THERMAL)
+	if (of_property_present(np, "#thermal-sensor-cells") &&
+	    hwmon->temp.count + groups > MACSMC_SOC_DIE_SENSOR_ID) {
+		dev_warn(hwmon->dev, "Die groups would overlap the SoC die sensor ID\n");
+		return;
+	}
+#endif
+
+	hwmon->groups = devm_kcalloc(hwmon->dev, groups, sizeof(*hwmon->groups), GFP_KERNEL);
+	if (!hwmon->groups)
+		return;
+
+	for_each_child_of_node_with_prefix(np, child, "die-group-") {
+		if (hwmon->group_count >= groups)
+			break;
+		if (!of_device_is_available(child))
+			continue;
+		count = of_property_count_strings(child, "apple,sensor-keys");
+		if (count <= 0 || count > ARRAY_SIZE(keys) ||
+		    of_property_read_string_array(child, "apple,sensor-keys",
+						  keys, count) != count ||
+		    of_property_count_strings(child, "label") != 1 ||
+		    of_property_read_string(child, "label", &label) ||
+		    !macsmc_hwmon_init_group(hwmon, label, keys, count))
+			dev_warn(hwmon->dev, "Skipping invalid or incomplete %pOFn\n", child);
+	}
+}
+
 static int macsmc_hwmon_create_infos(struct macsmc_hwmon *hwmon)
 {
 	struct hwmon_channel_info *channel_info;
@@ -2599,14 +2744,21 @@ static int macsmc_hwmon_create_infos(struct macsmc_hwmon *hwmon)
 	}
 
 	if (hwmon->temp.count) {
-		channel_info = &hwmon->temp.channel_info;
-		channel_info->type = hwmon_temp;
-		channel_info->config = devm_kcalloc(hwmon->dev, hwmon->temp.count + 1,
-						    sizeof(u32), GFP_KERNEL);
-		if (!channel_info->config)
+		unsigned int count = hwmon->temp.count + hwmon->group_count;
+		unsigned int j;
+		u32 *configs;
+
+		configs = devm_kcalloc(hwmon->dev, count + 1, sizeof(*configs), GFP_KERNEL);
+		if (!configs)
 			return -ENOMEM;
 
-		macsmc_hwmon_populate_configs((u32 *)channel_info->config, &hwmon->temp);
+		macsmc_hwmon_populate_configs(configs, &hwmon->temp);
+		for (j = hwmon->temp.count; j < count; j++)
+			configs[j] = HWMON_T_INPUT | HWMON_T_LABEL;
+
+		channel_info = &hwmon->temp.channel_info;
+		channel_info->type = hwmon_temp;
+		channel_info->config = configs;
 		hwmon->channel_infos[i++] = channel_info;
 	}
 
@@ -2726,6 +2878,7 @@ static int macsmc_hwmon_probe(struct platform_device *pdev)
 	if (hwmon->fan.count)
 		macsmc_hwmon_parse_guard_keys(hwmon);
 
+	macsmc_hwmon_parse_groups(hwmon);
 	ret = macsmc_hwmon_create_infos(hwmon);
 	if (ret)
 		return ret;
