@@ -1401,6 +1401,8 @@ void dm_accept_partial_bio(struct bio *bio, unsigned int n_sectors)
 		BUG_ON(op == REQ_OP_ZONE_APPEND);
 	}
 
+	if (n_sectors < bio_sectors)
+		bio_clear_flag(bio, BIO_CRYPT_INLINE_WRITE);
 	*tio->len_ptr -= bio_sectors - n_sectors;
 	bio->bi_iter.bi_size = n_sectors << SECTOR_SHIFT;
 
@@ -1825,6 +1827,9 @@ static blk_status_t __split_and_process_bio(struct clone_info *ci)
 	} else {
 		clone = alloc_tio(ci, ti, 0, &len, GFP_NOIO);
 	}
+	/* Only the final target extent can carry the upper write's hint. */
+	if (bio_flagged(ci->bio, BIO_CRYPT_INLINE_WRITE) && len == ci->sector_count)
+		bio_set_flag(clone, BIO_CRYPT_INLINE_WRITE);
 	__map_bio(clone);
 
 	ci->sector += len;

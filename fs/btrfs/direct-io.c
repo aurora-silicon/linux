@@ -887,6 +887,10 @@ static void btrfs_dio_submit_io(const struct iomap_iter *iter, struct bio *bio,
 			refcount_inc(&dio_data->ordered->refs);
 			bbio->ordered = dio_data->ordered;
 			bbio->pipeline_write = true;
+			if (dio_data->sync_direct_write &&
+			    file_offset + dip->bytes == bbio->ordered->file_offset +
+							bbio->ordered->num_bytes)
+				bio_set_flag(bio, BIO_CRYPT_INLINE_WRITE);
 		} else {
 			int ret;
 

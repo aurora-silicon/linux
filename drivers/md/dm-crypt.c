@@ -2504,8 +2504,11 @@ static void kcryptd_queue_crypt(struct dm_crypt_io *io)
 		}
 	}
 
-	if (cc->fast_xts && io->base_bio->bi_iter.bi_size <= SZ_16K &&
-	    in_task() && !irqs_disabled() &&
+	if (cc->fast_xts && in_task() && !irqs_disabled() &&
+	    (io->base_bio->bi_iter.bi_size <= SZ_16K ||
+	     (bio_op(io->base_bio) == REQ_OP_WRITE &&
+	      io->base_bio->bi_iter.bi_size <= SZ_256K &&
+	      bio_flagged(io->base_bio, BIO_CRYPT_INLINE_WRITE))) &&
 	    !(io->base_bio->bi_opf & REQ_SWAP) && !current_is_kswapd() &&
 	    !(current->flags & PF_MEMALLOC)) {
 		if (bio_data_dir(io->base_bio) == READ) {
