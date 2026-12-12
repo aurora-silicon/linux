@@ -3270,6 +3270,8 @@ static int apple_rtkit_boot_common(struct apple_rtkit *rtk, bool early_ap_power,
 		if (before_ap)
 			before_ap(data);
 		ret = apple_rtkit_set_ap_power_state(rtk, APPLE_RTKIT_PWR_STATE_ON);
+		if (ret == -ETIME)
+			dev_err(rtk->dev, "RTKit: AP power-on timed out: %d\n", ret);
 	}
 
 	if (!ret && rtk->pwrgate_wake_pending) {
