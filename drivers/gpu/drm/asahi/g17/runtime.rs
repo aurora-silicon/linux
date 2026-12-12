@@ -119,7 +119,7 @@ impl ComputeCell {
                 last_published: core::sync::atomic::AtomicU64::new(0),
                 sustained: core::sync::atomic::AtomicBool::new(false),
             }),
-            GFP_KERNEL,
+            GFP_NOWAIT,
         )
     }
 
@@ -1471,6 +1471,10 @@ impl Registry {
             .position(Option::is_none)
             .ok_or_else(|| self.compute_admission_error(
                 crate::g17::capacity::refused(crate::g17::capacity::Site::ComputeSlots)))?;
+        // A cached cell can outlive its slot. Give this incarnation a new
+        // cell without direct reclaim, before consuming an identity or QID.
+        // Once reserve_for succeeds only infallible stores may follow.
+        let queue = ComputeSlot::new()?;
         let identity = self.identities.reserve(1)?.start;
         let (reclaimable, installed) = self.reclaimable_render_slots()?;
         let qids = &mut self.qids;
@@ -1489,7 +1493,7 @@ impl Registry {
         let reservation = ComputeReservation { slot, id, owner };
         self.compute[slot] = Some(ComputeEntry {
             reservation,
-            queue: ComputeSlot::new()?,
+            queue,
         });
         self.compute_occupied_mask |= 1u128 << slot;
         Ok(reservation)

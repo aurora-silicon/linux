@@ -30,9 +30,11 @@ def fixture():
     events = (ROOT / 'runtime/events.rs').read_text()
     predicate = '.any(|queue| queue.retirement_polling() || queue.pool_release_pending())'
     assert events.count(predicate) == 1
+    cell = item(item(runtime, 'impl ComputeCell {'), 'fn new(')
+    assert 'GFP_NOWAIT' in cell and 'GFP_KERNEL' not in cell, 'compute cell allocation can reclaim'
     methods = '\n'.join(item(runtime, name) for name in [
         'fn compute_admission_error(', 'pub(super) fn reserve_compute(',
-        'pub(super) fn reserve_compute_channel(']).replace('pub(super) ', '').replace('queue: ComputeSlot::new()?', 'queue: None')
+        'pub(super) fn reserve_compute_channel(']).replace('pub(super) ', '').replace('ComputeSlot::new()', 'new_slot()')
     pending = item(compute, 'pub(crate) fn pool_release_pending(') + '\n' + \
         item(compute, 'pub(crate) fn release_settling(')
     return r'''
@@ -74,6 +76,13 @@ struct Id { qid: u8 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ComputeReservation { slot: usize, id: Id, owner: u64 }
 type ComputeSlot = Option<Box<compute::Queue>>;
+static FAIL_CELL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn new_slot() -> Result<ComputeSlot> {
+    if FAIL_CELL.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        return Err(-12);
+    }
+    Ok(None)
+}
 struct ComputeEntry { reservation: ComputeReservation, queue: ComputeSlot }
 struct Admission; impl Admission {fn queues(&self)->u32{4}
     fn reserve_compute_with_budget<T>(&self, _: u64, _: u64, reserve: impl FnOnce(usize) -> Result<(T, bool, usize)>) -> Result<T> {
@@ -147,6 +156,14 @@ fn main() {
     }
     // Pending releases do not throttle spare physical capacity or hide errors.
     let mut registry = state(PoolPhase::ReleaseSent(u32::MAX), true);
+    // Reject the cell allocation after selecting a free slot. Even a
+    // never-published QID cannot be reclaimed without a registry entry.
+    FAIL_CELL.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(registry.reserve_compute(200), Err(-12));
+    assert!(registry.qids.free, "cell failure leaked a physical QID");
+    assert_eq!(registry.identities.next, 100, "cell failure spent an identity");
+    assert!(registry.compute[4].is_none());
+    assert_eq!(registry.compute_occupied_mask, 0b1111);
     let reservation = registry.reserve_compute(200).unwrap();
     assert_eq!(reservation.slot, 4);
     assert_eq!(reservation.id.qid, FIRST_COMPUTE_QID);
@@ -183,12 +200,16 @@ def main():
     code = fixture()
     with tempfile.TemporaryDirectory(prefix='g17-pool-release-') as directory:
         root = Path(directory)
-        for mutation in ['fixed', 'no-wake', 'terminal-admission']:
+        for mutation in ['fixed', 'no-wake', 'terminal-admission', 'late-cell']:
             current = code
             if mutation == 'no-wake':
                 current = current.replace('queue.retirement_polling() || queue.pool_release_pending()', 'queue.retirement_polling()')
             elif mutation == 'terminal-admission':
                 current = current.replace('.map_err(|error| self.compute_admission_error(error))?', '?')
+            elif mutation == 'late-cell':
+                current = current.replace('let queue = new_slot()?;', '').replace(
+                    'let reservation = ComputeReservation { slot, id, owner };',
+                    'let queue = new_slot()?; let reservation = ComputeReservation { slot, id, owner };')
             if mutation != 'fixed':
                 assert current != code, f'vacuous mutation: {mutation}'
             path = root / (mutation + '.rs')
@@ -201,6 +222,7 @@ def main():
                 print(result.stdout.strip())
             else:
                 expected = {
+                    'late-cell': 'cell failure leaked a physical QID',
                     'no-wake': 'release needs a worker wake',
                     'terminal-admission': 'pending release is temporary',
                 }[mutation]
