@@ -652,6 +652,10 @@ ASAHI_TESTS = {
     'g18-per-command-input-syncs-tests.py': [([], PASS)] +
         mutations('--mutation', ('drop-feature', 'drop-foreign-wait',
                                  'drop-input-error-check', 'wrong-bit'), []),
+    'g18-exact-prior-barriers-tests.py': [([], PASS)] +
+        mutations('--mutation', ('drop-feature', 'drop-prior-check',
+                                 'advance-before-push', 'allow-same-batch-prior',
+                                 'wrong-bit'), []),
     'g18-ordered-fragment-barriers-tests.py': [([], PASS)] +
         mutations('--mutation', ('drop-fragment-barriers', 'drop-ordered-fragment-barriers',
                                  'drop-ordered-partial-renders', 'drop-command-flag',
