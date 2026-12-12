@@ -465,6 +465,8 @@ struct apple_dart {
 	u32 power_retained : 1;
 	/* State a consumer saved for a firmware-driven suspend and will restore. */
 	u32 sleep_saved : 1;
+	/* apple,keep-live-across-sleep: its consumer stays running through sleep. */
+	u32 keep_live : 1;
 	/* Its prepare list stopped the streams, and TLB commands wait for the restore. */
 	u32 sleep_gated : 1;
 	/* Locked roots may hold firmware slots that mirror Linux mappings. */
@@ -7010,6 +7012,8 @@ static int apple_dart_probe(struct platform_device *pdev)
 	dart->restore_on_power_up = cold_ane_gen3 ||
 				    of_property_read_bool(dev->of_node,
 							  "apple,restore-on-power-up");
+	dart->keep_live =
+		of_property_read_bool(dev->of_node, "apple,keep-live-across-sleep");
 	ret = apple_dart_dapf_parse(pdev, dart);
 	if (ret)
 		return ret;
@@ -9300,9 +9304,47 @@ int apple_dart_display_restore(struct device *dev)
 }
 EXPORT_SYMBOL_GPL(apple_dart_display_restore);
 
+/*
+ * A live USB controller still issues DMA during suspend, so keep both
+ * its DART and the supplier domain awake through the noirq phase.
+ * Hibernation cannot retain either across power loss. Keep all its
+ * callbacks on the normal path to restore the image kernel's mappings.
+ */
+static int apple_dart_pm_suspend(struct device *dev)
+{
+	struct apple_dart *dart = dev_get_drvdata(dev);
+
+	if (!dart->keep_live)
+		return apple_dart_system_suspend(dev);
+
+	device_set_awake_path(dev);
+	return 0;
+}
+
+static int apple_dart_pm_resume(struct device *dev)
+{
+	struct apple_dart *dart = dev_get_drvdata(dev);
+
+	return dart->keep_live ? 0 : apple_dart_system_resume(dev);
+}
+
+static int apple_dart_pm_suspend_noirq(struct device *dev)
+{
+	struct apple_dart *dart = dev_get_drvdata(dev);
+
+	return dart->keep_live ? 0 : apple_dart_sys_suspend_noirq(dev);
+}
+
+static int apple_dart_pm_resume_noirq(struct device *dev)
+{
+	struct apple_dart *dart = dev_get_drvdata(dev);
+
+	return dart->keep_live ? 0 : apple_dart_sys_resume_noirq(dev);
+}
+
 static const struct dev_pm_ops apple_dart_pm_ops = {
-	.suspend = pm_sleep_ptr(apple_dart_system_suspend),
-	.resume = pm_sleep_ptr(apple_dart_system_resume),
+	.suspend = pm_sleep_ptr(apple_dart_pm_suspend),
+	.resume = pm_sleep_ptr(apple_dart_pm_resume),
 	.freeze = pm_sleep_ptr(apple_dart_system_suspend),
 	.thaw = pm_sleep_ptr(apple_dart_system_resume),
 	.poweroff = pm_sleep_ptr(apple_dart_system_suspend),
@@ -9311,7 +9353,12 @@ static const struct dev_pm_ops apple_dart_pm_ops = {
 #else
 	.restore = pm_sleep_ptr(apple_dart_system_resume),
 #endif
-	NOIRQ_SYSTEM_SLEEP_PM_OPS(apple_dart_sys_suspend_noirq, apple_dart_sys_resume_noirq)
+	.suspend_noirq = pm_sleep_ptr(apple_dart_pm_suspend_noirq),
+	.resume_noirq = pm_sleep_ptr(apple_dart_pm_resume_noirq),
+	.freeze_noirq = pm_sleep_ptr(apple_dart_sys_suspend_noirq),
+	.thaw_noirq = pm_sleep_ptr(apple_dart_sys_resume_noirq),
+	.poweroff_noirq = pm_sleep_ptr(apple_dart_sys_suspend_noirq),
+	.restore_noirq = pm_sleep_ptr(apple_dart_sys_resume_noirq),
 	RUNTIME_PM_OPS(apple_dart_suspend, apple_dart_resume, NULL)
 };
 
