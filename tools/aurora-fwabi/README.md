@@ -449,13 +449,13 @@ Current run (27.2 facts, 46 call sites): 43 agree. The three that do not:
 |---|---|---|---|
 | `iomfb_v12_3.c` | 12.3 (21E230) | `dcp_methods` | 24: 16 ok, 8 no-fact |
 | `iomfb_v13_3.c` | 13.5 (22G74) | `dcp_methods` | 25: 17 ok, 8 no-fact |
-| `iomfb_v14_7_tpl.c` | 14.7 (23H124, 23J30, 23J220) | `dcp_methods` | 24: 17 ok, 5 no-fact, 1 MISMATCH (`abort_swaps_dcp`, as on 27.x), 1 not-compiled |
+| `iomfb_v14_7_tpl.c` | 14.7 (23H124, 23J30, 23J220) | `dcp_methods` | 24: 18 ok, 5 no-fact, 1 not-compiled |
 | `iomfb_v26_6_desktop.c` | 26.6.2 (25F84, 25G76, 25G83) | `dcp_methods` | 31: 31 ok |
 | `dcp.c` `--only dcp-peer-v26_6.inc` | 26.6.2 | `dcp_methods` (`--table-source iomfb_v26_6_desktop.c`) | 27: 25 ok, 2 not-in-table (the peer helpers' own push, tag set at run time) |
 | `dcp.c` `--only 'dcp-peer-*v27.inc'` | 27.2 (`--tag-table dcp_methods_27_0`); 27.0 (no `--tag-table`: `iomfb_v27_tag()` sends 27.0 tags unchanged) | `dcp_methods_27_2` / `_0` (`--table-source iomfb_v27.c`) | 38: 27.2 33 ok, 4 not-in-table (3 run-time tags, the helper's own push), 1 no-fact (the J714s A407 entry, sent as written; 27.2 has no A407); 27.0 34 ok, 4 not-in-table |
 | `iomfb_h17p.c` | 26.6.2-h17p (25F84, 25G76, 25G83) | `dcp_methods` | 45: 32 ok, 11 not-in-table, 2 not-compiled |
-| `iomfb_v27.c` | 27.0 (26A428) | `dcp_methods_27_0` | 46: 41 ok, 4 MISMATCH (the same four calls, 27.0 tags A408/A479), 1 not-in-table |
-| `iomfb_v27.c` | 27.2 (26B123, 26B131) | `dcp_methods_27_2` | 46: 42 ok, 4 MISMATCH (above) |
+| `iomfb_v27.c` | 27.0 (26A428) | `dcp_methods_27_0` | 46: 42 ok, 3 MISMATCH (the same three swap submissions), 1 not-in-table |
+| `iomfb_v27.c` | 27.2 (26B123, 26B131) | `dcp_methods_27_2` | 46: 43 ok, 3 MISMATCH (above) |
 | `iomfb_v27.c` | 27.3 (26C5035r) | `dcp_methods_27_3` | 46: 19 ok, 27 not-in-table |
 
 - A call through a method entry of its own (`.tag = { 'A', '4', '0', '6' }`,
