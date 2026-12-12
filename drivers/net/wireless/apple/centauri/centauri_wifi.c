@@ -10,6 +10,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_net.h>
+#include <linux/property.h>
 #include <linux/rtnetlink.h>
 #include <linux/seq_file.h>
 #include <linux/suspend.h>
@@ -129,6 +130,8 @@ struct centauri_wifi {
 	size_t reply_capacity, reply_size;
 	bool stopping;
 	bool transport_paused, transport_sleep_sent, host_sleep_sent, pm_failed;
+	/* WoWLAN: armed by cfg80211 for this sleep; the sleep kept the association */
+	bool wowlan_armed, wowlan_sleep;
 	bool host_events_fallback_logged;
 	bool connecting, connected, connect_event, disconnect_event;
 	bool disconnect_pending, roam_moving;
@@ -3970,6 +3973,61 @@ out:
 	return ret;
 }
 
+static bool alpha_suspend_busy(struct centauri_wifi *wifi, bool allow_connected)
+{
+	lockdep_assert_held(&wifi->lock);
+	return wifi->transport_paused || wifi->pm_failed || wifi->connecting ||
+		wifi->disconnect_pending || READ_ONCE(wifi->stopping) ||
+		(wifi->connected && (!allow_connected || wifi->disconnect_event));
+}
+
+#ifdef CONFIG_PM
+/*
+ * WoWLAN "any": keep the association through a deep sleep. The firmware runs
+ * on through it, and is told the host sleeps while associated, so it goes on
+ * reporting the connection's loss. No packet patterns are programmed. Offered
+ * only with wakeup-source on the control function's node (centauri_wifi_register()).
+ */
+static const struct wiphy_wowlan_support centauri_wowlan_support = {
+	.flags = WIPHY_WOWLAN_ANY,
+};
+
+static bool wowlan_can_arm(struct centauri_wifi *wifi)
+{
+	return wifi->configured && wifi->connected && !wifi->scan_request &&
+		!alpha_suspend_busy(wifi, true) &&
+		readl(wifi->a.bar + 8) == 2 && readl(wifi->a.bar + 0xc) == 2;
+}
+
+/*
+ * Returning 1 has cfg80211 leave the network first, as without WoWLAN. Only a
+ * deep sleep tells the firmware the host sleeps (centauri_wifi_suspend()); across
+ * s2idle nothing would service the link, so it is left as before.
+ */
+static int wifi_suspend(struct wiphy *wiphy, struct cfg80211_wowlan *wowlan)
+{
+	struct centauri_wifi *wifi = *(struct centauri_wifi **)wiphy_priv(wiphy);
+	bool armed;
+
+	mutex_lock(&wifi->lock);
+	armed = wowlan && wowlan->any && pm_suspend_via_firmware() &&
+		wowlan_can_arm(wifi);
+	wifi->wowlan_armed = armed;
+	mutex_unlock(&wifi->lock);
+	return wowlan && !armed ? 1 : 0;
+}
+
+static int wifi_resume(struct wiphy *wiphy)
+{
+	struct centauri_wifi *wifi = *(struct centauri_wifi **)wiphy_priv(wiphy);
+
+	mutex_lock(&wifi->lock);
+	wifi->wowlan_armed = false;
+	mutex_unlock(&wifi->lock);
+	return 0;
+}
+#endif
+
 static const struct cfg80211_ops wifi_ops = {
 	.scan = wifi_scan,
 	.abort_scan = wifi_abort_scan,
@@ -3982,6 +4040,10 @@ static const struct cfg80211_ops wifi_ops = {
 	.dump_station = wifi_dump_station,
 	.get_channel = wifi_get_channel,
 	.dump_survey = wifi_dump_survey,
+#ifdef CONFIG_PM
+	.suspend = wifi_suspend,
+	.resume = wifi_resume,
+#endif
 	.set_cqm_rssi_config = wifi_set_cqm_rssi_config,
 };
 
@@ -5114,6 +5176,14 @@ int centauri_wifi_register(struct centauri *c)
 	wifi->wiphy->n_akm_suites = ARRAY_SIZE(akm_suites);
 	wifi->wiphy->max_num_akm_suites = CFG80211_MAX_NUM_AKM_SUITES;
 	wiphy_ext_feature_set(wifi->wiphy, NL80211_EXT_FEATURE_4WAY_HANDSHAKE_STA_PSK);
+#ifdef CONFIG_PM
+	/*
+	 * "any" is a host wake trigger, so it is offered only where the board
+	 * describes a working wake path from the N1.
+	 */
+	if (device_property_read_bool(&c->pdev->dev, "wakeup-source"))
+		wifi->wiphy->wowlan = &centauri_wowlan_support;
+#endif
 	wiphy_ext_feature_set(wifi->wiphy, NL80211_EXT_FEATURE_SAE_OFFLOAD);
 	centauri_wifi_set_address(wifi);
 	ret = radio_start(wifi);
@@ -5218,13 +5288,23 @@ static int alpha_transport_state(struct centauri_wifi *wifi, bool asleep,
 #define CEN_HOST_EVENTS_LEGACY	85
 #define CEN_HOST_EVENTS_FULL	91
 
+/*
+ * The events the firmware still passes to a sleeping host: unassociated, the
+ * ones the host acts on at the wake; associated (WoWLAN), also the connection's
+ * loss, the disconnect, the scan quota and the keepalive and service wakes.
+ */
+static const u8 host_sleep_events[] = { 24, 26, 27, 15, 51, 8, 9, 10, 84 };
+static const u8 host_sleep_events_wowlan[] = {
+	79, 83, 3, 4, 33, 24, 26, 27, 15, 51, 8, 9, 10, 84,
+};
+
 static int alpha_host_power_send(struct centauri_wifi *wifi, bool asleep,
 				 u8 event_count, bool *posted)
 {
-	static const u8 sleep_events[] = { 24, 26, 27, 15, 51, 8, 9, 10, 84 };
+	const u8 *sleep_events = host_sleep_events;
 	u8 payload[3 + 5 + 4 + 1 + CEN_HOST_EVENTS_FULL] = {};
 	u8 events[1 + CEN_HOST_EVENTS_FULL] = {};
-	u8 sleep_option = 1;
+	u8 sleep_option = 1, state = 3;
 	size_t size = 3;
 	unsigned int i;
 	int ret;
@@ -5235,11 +5315,17 @@ static int alpha_host_power_send(struct centauri_wifi *wifi, bool asleep,
 	if (readl(wifi->a.bar + 8) != 2)
 		return -EIO;
 	if (asleep) {
-		put_unaligned_le16(3, payload);
-		payload[2] = 3;
+		/* Sleep state 1 keeps the association, 3 is the unassociated sleep. */
+		events[0] = ARRAY_SIZE(host_sleep_events);
+		if (wifi->wowlan_sleep) {
+			state = 1;
+			sleep_events = host_sleep_events_wowlan;
+			events[0] = ARRAY_SIZE(host_sleep_events_wowlan);
+		}
+		put_unaligned_le16(state, payload);
+		payload[2] = state;
 		append_tlv(payload, &size, 303, &sleep_option, sizeof(sleep_option));
-		events[0] = ARRAY_SIZE(sleep_events);
-		memcpy(events + 1, sleep_events, sizeof(sleep_events));
+		memcpy(events + 1, sleep_events, events[0]);
 	} else {
 		events[0] = event_count;
 		for (i = 0; i < event_count; i++)
@@ -5248,9 +5334,10 @@ static int alpha_host_power_send(struct centauri_wifi *wifi, bool asleep,
 	append_tlv(payload, &size, 280, events, 1 + event_count);
 	ret = command_control(wifi, 6, payload, size, true, posted);
 	dev_dbg(&wifi->control->pdev->dev,
-		"Alpha firmware host %s (events=%u tlv280=%u): ret=%d status=%u exec=%u\n",
-		asleep ? "sleep" : "awake", events[0], 1 + event_count, ret,
-		wifi->reply_status, readl(wifi->a.bar + 8));
+		"Alpha firmware host %s (state=%u events=%u tlv280=%u): ret=%d status=%u exec=%u\n",
+		asleep ? "sleep" : "awake", asleep ? state : 0, events[0],
+		1 + event_count, ret, wifi->reply_status,
+		readl(wifi->a.bar + 8));
 	return ret;
 }
 
@@ -5325,7 +5412,7 @@ static int alpha_resume_locked(struct centauri_wifi *wifi)
 	wifi->station_beacon_at = jiffies - HZ;
 	wifi->station_phy_dump_at = jiffies - HZ;
 	if (wifi->connected && !READ_ONCE(wifi->stopping)) {
-		if (netif_running(wifi->netdev))
+		if (!wifi->disconnect_event && netif_running(wifi->netdev))
 			netif_wake_queue(wifi->netdev);
 		mod_delayed_work(system_percpu_wq, &wifi->link_work, 0);
 	}
@@ -5347,6 +5434,16 @@ int centauri_wifi_resume(struct centauri *c)
 		return 0;
 	mutex_lock(&wifi->lock);
 	ret = alpha_resume_locked(wifi);
+	if (wifi->wowlan_sleep && !ret)
+		drain(wifi);
+	if (wifi->wowlan_sleep)
+		dev_info(&c->pdev->dev,
+			 "Wi-Fi slept associated (WoWLAN): resume rc=%d, %s\n", ret,
+			 ret ? "wake failed" :
+			 wifi->connected && !wifi->disconnect_event ?
+				 "association kept" : "disconnected");
+	wifi->wowlan_armed = false;
+	wifi->wowlan_sleep = false;
 	if (ret) {
 		WRITE_ONCE(wifi->pm_failed, true);
 		request_recovery = !READ_ONCE(wifi->stopping);
@@ -5367,8 +5464,9 @@ static int centauri_wifi_suspend_alpha(struct centauri *c)
 	int ret, restore;
 
 	mutex_lock(&wifi->lock);
-	if (wifi->transport_paused || wifi->pm_failed || wifi->connected ||
-	    wifi->connecting || wifi->disconnect_pending || READ_ONCE(wifi->stopping)) {
+	/* Associated only when cfg80211 armed WoWLAN for this sleep (wifi_suspend()). */
+	if (alpha_suspend_busy(wifi, wifi->wowlan_armed)) {
+		wifi->wowlan_armed = false;
 		mutex_unlock(&wifi->lock);
 		return -EBUSY;
 	}
@@ -5381,9 +5479,8 @@ static int centauri_wifi_suspend_alpha(struct centauri *c)
 		mutex_unlock(&wifi->lock);
 		cancel_scan(wifi);
 		mutex_lock(&wifi->lock);
-		if (wifi->transport_paused || wifi->pm_failed || wifi->connected ||
-		    wifi->connecting || wifi->scan_request || wifi->disconnect_pending ||
-		    READ_ONCE(wifi->stopping)) {
+		if (wifi->scan_request || alpha_suspend_busy(wifi, wifi->wowlan_armed)) {
+			wifi->wowlan_armed = false;
 			mutex_unlock(&wifi->lock);
 			return -EBUSY;
 		}
@@ -5391,11 +5488,13 @@ static int centauri_wifi_suspend_alpha(struct centauri *c)
 	if (!wifi->configured || readl(wifi->a.bar + 8) != 2 || readl(wifi->a.bar + 0xc) != 2) {
 		bool halted = !READ_ONCE(wifi->stopping) && readl(wifi->a.bar + 8) != 2;
 
+		wifi->wowlan_armed = false;
 		mutex_unlock(&wifi->lock);
 		if (halted)
 			centauri_recovery_request(c, "suspend: Alpha stage");
 		return -EIO;
 	}
+	wifi->wowlan_sleep = wifi->connected;
 	mutex_lock(&wifi->fwlog_lock);
 	WRITE_ONCE(wifi->transport_paused, true);
 	mutex_unlock(&wifi->fwlog_lock);
@@ -5415,6 +5514,8 @@ static int centauri_wifi_suspend_alpha(struct centauri *c)
 			wifi->transport_sleep_sent = true;
 	}
 	if (ret) {
+		wifi->wowlan_armed = false;
+		wifi->wowlan_sleep = false;
 		restore = alpha_resume_locked(wifi);
 		if (restore) {
 			WRITE_ONCE(wifi->pm_failed, true);

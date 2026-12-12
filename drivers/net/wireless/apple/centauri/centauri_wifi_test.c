@@ -173,6 +173,68 @@ static void centauri_suspend_host_power_fail_unwind_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, centauri_wifi_stalled(f->c));
 }
 
+#ifdef CONFIG_PM
+static void centauri_wowlan_preflight_test(struct kunit *test)
+{
+	struct centauri_pm_fixture *f = centauri_pm_fixture_alloc(test);
+	struct centauri_wifi *wifi = f->wifi;
+
+	mutex_lock(&wifi->lock);
+	wifi->connected = true;
+	f->bar[2] = 2;
+	f->bar[3] = 2;
+	KUNIT_EXPECT_FALSE(test, wowlan_can_arm(wifi));
+	wifi->configured = true;
+	KUNIT_EXPECT_TRUE(test, wowlan_can_arm(wifi));
+
+	wifi->pm_failed = true;
+	KUNIT_EXPECT_FALSE(test, wowlan_can_arm(wifi));
+	wifi->pm_failed = false;
+	wifi->disconnect_pending = true;
+	KUNIT_EXPECT_FALSE(test, wowlan_can_arm(wifi));
+	wifi->disconnect_pending = false;
+	wifi->disconnect_event = true;
+	KUNIT_EXPECT_FALSE(test, wowlan_can_arm(wifi));
+	wifi->disconnect_event = false;
+	f->bar[3] = 0;
+	KUNIT_EXPECT_FALSE(test, wowlan_can_arm(wifi));
+	mutex_unlock(&wifi->lock);
+}
+
+static void centauri_wowlan_abort_test(struct kunit *test)
+{
+	struct centauri_pm_fixture *f = centauri_pm_fixture_alloc(test);
+	struct centauri_wifi *wifi = f->wifi;
+
+	/* Keep the ring full and suppress link polling on the fake device. */
+	put_unaligned_le16(1, f->context + 2);
+	disable_delayed_work_sync(&wifi->link_work);
+	wifi->configured = true;
+	wifi->connected = true;
+	f->bar[2] = 2;
+	f->bar[3] = 2;
+
+	/* An unarmed station cannot suspend while connected. */
+	KUNIT_EXPECT_EQ(test, centauri_wifi_suspend_alpha(f->c), -EBUSY);
+
+	/* Link loss can arrive between cfg80211 and device suspend. */
+	wifi->wowlan_armed = true;
+	wifi->disconnect_event = true;
+	KUNIT_EXPECT_EQ(test, centauri_wifi_suspend_alpha(f->c), -EBUSY);
+	KUNIT_EXPECT_FALSE(test, wifi->wowlan_armed);
+	KUNIT_EXPECT_FALSE(test, wifi->wowlan_sleep);
+
+	/* A healthy, armed link reaches the full ring and must unwind. */
+	wifi->disconnect_event = false;
+	wifi->wowlan_armed = true;
+	KUNIT_EXPECT_EQ(test, centauri_wifi_suspend_alpha(f->c), -ENOSPC);
+	KUNIT_EXPECT_FALSE(test, wifi->wowlan_armed);
+	KUNIT_EXPECT_FALSE(test, wifi->wowlan_sleep);
+	KUNIT_EXPECT_FALSE(test, wifi->transport_paused);
+	KUNIT_EXPECT_TRUE(test, f->c->recover_deferred);
+}
+#endif
+
 static void centauri_suspend_transport_posted_timeout_test(struct kunit *test)
 {
 	struct centauri_pm_fixture *f = centauri_pm_fixture_alloc(test);
@@ -535,6 +597,10 @@ static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE(centauri_deauth_request_check_test),
 	KUNIT_CASE(centauri_suspend_precheck_unwedged_test),
 	KUNIT_CASE(centauri_suspend_host_power_fail_unwind_test),
+#ifdef CONFIG_PM
+	KUNIT_CASE(centauri_wowlan_preflight_test),
+	KUNIT_CASE(centauri_wowlan_abort_test),
+#endif
 	KUNIT_CASE(centauri_suspend_transport_posted_timeout_test),
 	KUNIT_CASE(centauri_resume_failure_recovery_test),
 	KUNIT_CASE(centauri_suspend_cancels_active_scan_test),
