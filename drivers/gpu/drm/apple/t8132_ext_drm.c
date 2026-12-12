@@ -10,7 +10,11 @@
  * directly from its framebuffer where it can be (mapped in a SID0 window of
  * the DCP's display DART), else copied into a SID0 surface; either way it is
  * swapped in, its flip completed with the swap (D590).
+ *
+ * A display whose backlight the DCP drives gets a backlight device on its
+ * connector, as on the other DCPs (dcp_backlight.c).
  */
+#include <linux/backlight.h>
 #include <linux/device.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-mapping.h>
@@ -112,6 +116,14 @@ struct t8132_ext_out {
 	struct drm_framebuffer *refused_fb[8];
 	const char *refused_why[8];
 	unsigned int refused_next;
+	/*
+	 * The backlight device, while a display with a backlight is connected:
+	 * registered and dropped by bl_work, dropped once the connector is
+	 * unregistered. bl_commit_work sends a level that no frame carried.
+	 */
+	struct backlight_device *bl_dev;
+	struct work_struct bl_work;
+	struct work_struct bl_commit_work;
 };
 
 static DEFINE_SPINLOCK(t8132_ext_lock);
@@ -735,6 +747,118 @@ static int t8132_ext_get_modes(struct drm_connector *connector)
 	return count;
 }
 
+/*
+ * Until a level is chosen the display runs at its highest, which the device
+ * reports; systemd-backlight writes what it reads back when it has nothing
+ * saved, which changes nothing.
+ */
+static int t8132_ext_bl_update_status(struct backlight_device *bd)
+{
+	struct t8132_ext_out *out = bl_get_data(bd);
+	struct apple_dcp *owner = t8132_ext_owner(out);
+	int level = bd->props.brightness;
+
+	if (!owner || (iomfb_m4_ext_backlight_level(owner) < 0 &&
+		       level == bd->props.max_brightness))
+		return 0;
+	iomfb_m4_ext_backlight_set(owner, level);
+	/* From a work item: a slider's writes collapse into a few commits. */
+	if (!READ_ONCE(out->dying))
+		queue_work(system_freezable_wq, &out->bl_commit_work);
+	return 0;
+}
+
+/* DRM owns the display's power: fbdev blanking changes nothing. */
+static bool t8132_ext_bl_controls_device(struct backlight_device *bd,
+					 struct device *display_dev)
+{
+	return false;
+}
+
+static const struct backlight_ops t8132_ext_bl_ops = {
+	.update_status = t8132_ext_bl_update_status,
+	.controls_device = t8132_ext_bl_controls_device,
+};
+
+static void t8132_ext_bl_register(struct t8132_ext_out *out, u32 max, int level)
+{
+	struct backlight_properties props = {
+		.type = BACKLIGHT_RAW,
+		.max_brightness = max,
+		.brightness = level < 0 ? max : min_t(u32, level, max),
+	};
+	struct backlight_device *bd;
+	char name[32];
+
+	/* The name of the other DCPs' external backlights, for its sort order. */
+	snprintf(name, sizeof(name), "dcp-%s-bl", out->connector.name);
+	bd = backlight_device_register(name, out->connector.kdev, out, &t8132_ext_bl_ops, &props);
+	if (IS_ERR(bd)) {
+		drm_warn(out->connector.dev, "%s: failed to register backlight: %pe\n",
+			 out->connector.name, bd);
+		return;
+	}
+	out->bl_dev = bd;
+}
+
+static void t8132_ext_bl_work(struct work_struct *work)
+{
+	struct t8132_ext_out *out = container_of(work, struct t8132_ext_out, bl_work);
+	struct apple_dcp *owner = t8132_ext_owner(out);
+	u32 max = owner ? iomfb_m4_ext_backlight_max(owner) : 0;
+	int level;
+
+	/* The scale is the display's own range. */
+	if (out->bl_dev && out->bl_dev->props.max_brightness != max) {
+		backlight_device_unregister(out->bl_dev);
+		out->bl_dev = NULL;
+	}
+	if (!max || out->bl_dev)
+		return;
+	level = iomfb_m4_ext_backlight_level(owner);
+	t8132_ext_bl_register(out, max, level);
+	/* The level, chosen before or the highest, goes out on a static desktop too. */
+	if (!READ_ONCE(out->dying))
+		queue_work(system_freezable_wq, &out->bl_commit_work);
+}
+
+/* The CRTC's current frame presented again, which carries the level. */
+static void t8132_ext_bl_commit_work(struct work_struct *work)
+{
+	struct t8132_ext_out *out = container_of(work, struct t8132_ext_out, bl_commit_work);
+	struct drm_modeset_acquire_ctx ctx;
+	struct drm_crtc_state *crtc_state;
+	struct drm_atomic_commit *state;
+	int ret;
+
+	state = drm_atomic_commit_alloc(out->crtc.dev);
+	if (!state)
+		return;
+	drm_modeset_acquire_init(&ctx, 0);
+	state->acquire_ctx = &ctx;
+retry:
+	crtc_state = drm_atomic_get_crtc_state(state, &out->crtc);
+	ret = PTR_ERR_OR_ZERO(crtc_state);
+	if (!ret && crtc_state->active) {
+		ret = drm_atomic_add_affected_planes(state, &out->crtc);
+		if (!ret)
+			ret = drm_atomic_commit(state);
+	}
+	if (ret == -EDEADLK) {
+		drm_atomic_commit_clear(state);
+		ret = drm_modeset_backoff(&ctx);
+		if (!ret)
+			goto retry;
+	}
+	drm_atomic_commit_put(state);
+	drm_modeset_drop_locks(&ctx);
+	drm_modeset_acquire_fini(&ctx);
+	/* The next frame carries the level anyway. */
+	if (ret)
+		drm_dbg_kms(out->crtc.dev, "%s: backlight commit: %d\n",
+			    out->connector.name, ret);
+}
+
 static void t8132_ext_hotplug_work(struct work_struct *work)
 {
 	struct t8132_ext_out *out = container_of(work, struct t8132_ext_out, hotplug_work);
@@ -743,6 +867,8 @@ static void t8132_ext_hotplug_work(struct work_struct *work)
 	drm_kms_helper_connector_hotplug_event(&out->connector);
 	if (owner)
 		av_audio_sink_changed(owner);
+	/* A display that went takes its backlight with it. */
+	schedule_work(&out->bl_work);
 }
 
 /* Registered: hotplug reports from the DCP are passed on from now. */
@@ -766,6 +892,8 @@ static int t8132_ext_late_register(struct drm_connector *connector)
 
 		if (owner)
 			av_audio_sink_changed(owner);
+		/* A display may have connected before. */
+		schedule_work(&out->bl_work);
 	}
 	return ret;
 }
@@ -809,6 +937,12 @@ static void t8132_ext_early_unregister(struct drm_connector *connector)
 			t8132_ext_live[i] = NULL;
 	spin_unlock_irqrestore(&t8132_ext_lock, flags);
 	cancel_work_sync(&out->hotplug_work);
+	cancel_work_sync(&out->bl_work);
+	/* A child of the connector's device, which goes next. */
+	if (out->bl_dev)
+		backlight_device_unregister(out->bl_dev);
+	out->bl_dev = NULL;
+	cancel_work_sync(&out->bl_commit_work);
 }
 
 static const struct drm_connector_funcs t8132_ext_connector_funcs = {
@@ -894,6 +1028,18 @@ void t8132_ext_drm_flip_done(struct device *dcpext)
 	for (unsigned int i = 0; i < T8132_EXT_MAX; i++)
 		if (t8132_ext_live[i] && &t8132_ext_live[i]->pdev->dev == dcpext)
 			t8132_ext_send_event(t8132_ext_live[i]);
+	spin_unlock_irqrestore(&t8132_ext_lock, flags);
+}
+
+void t8132_ext_drm_backlight(struct device *dcpext)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&t8132_ext_lock, flags);
+	for (unsigned int i = 0; i < T8132_EXT_MAX; i++)
+		if (t8132_ext_live[i] && &t8132_ext_live[i]->pdev->dev == dcpext &&
+		    !t8132_ext_live[i]->dying)
+			schedule_work(&t8132_ext_live[i]->bl_work);
 	spin_unlock_irqrestore(&t8132_ext_lock, flags);
 }
 
@@ -1223,6 +1369,8 @@ void t8132_ext_drm_fini(struct drm_device *drm)
 		WRITE_ONCE(out->dying, true);
 		spin_unlock_irqrestore(&t8132_ext_lock, flags);
 		cancel_work_sync(&out->hotplug_work);
+		cancel_work_sync(&out->bl_work);
+		cancel_work_sync(&out->bl_commit_work);
 		cancel_delayed_work_sync(&out->flip_work);
 		owner = t8132_ext_owner(out);
 		if (out->sleep_entered && owner) {
@@ -1257,6 +1405,8 @@ static int t8132_ext_out_init(struct drm_device *drm, struct platform_device *pd
 		dev_warn(&pdev->dev, "no PM link to the DRM device\n");
 	INIT_WORK(&out->hotplug_work, t8132_ext_hotplug_work);
 	INIT_DELAYED_WORK(&out->flip_work, t8132_ext_flip_work);
+	INIT_WORK(&out->bl_work, t8132_ext_bl_work);
+	INIT_WORK(&out->bl_commit_work, t8132_ext_bl_commit_work);
 	/* The CRTC this plane may use is the next one initialised. */
 	ret = drm_universal_plane_init(drm, &out->plane, BIT(drm->mode_config.num_crtc),
 				       &t8132_ext_plane_funcs, t8132_ext_formats,
