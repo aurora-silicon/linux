@@ -960,6 +960,16 @@ gp100_pll_calc_mnp(const struct nvbios_pll *pll, u32 target_khz,
 			*n_out = best_n;
 		if (p_out)
 			*p_out = best_p;
+
+		/*
+		 * Devfreq reuses the result as a ceiling.  Truncating a
+		 * fractional kHz can rule out the selected coefficients on
+		 * the next request and understate the rate for VFE checks.
+		 * N was rounded down, so rounding the result up still fits
+		 * target_khz.  Keep the original ranking of candidates.
+		 */
+		if ((u64)best_khz * best_m * best_p < (u64)pll->refclk * best_n)
+			best_khz++;
 	}
 
 	return best_khz;

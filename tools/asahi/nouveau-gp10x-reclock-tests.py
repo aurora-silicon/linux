@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Host tests for GP102/GP104/GP106/GP107 VBIOS MCLK, FBPA, PATRAM, and slave clock logic."""
+"""Host tests for GP102/GP104/GP106/GP107 VBIOS MCLK, FBPA, PATRAM, and PLL logic."""
 
 import argparse
 from pathlib import Path
@@ -45,6 +45,10 @@ def mutate(code, name):
         new = "\t\t/* mutated: fbp disable ignored */"
         assert old in code, "fbpa fuse mask target missing"
         return code.replace(old, new, 1)
+    if name == "truncate-pll-opp":
+        old = "best_khz++;"
+        assert old in code
+        return code.replace(old, "(void)0;", 1)
     raise ValueError(f"unknown mutation: {name}")
 
 
@@ -65,6 +69,7 @@ typedef uint64_t u64;
 #define BIT(n) (1U << (n))
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define U32_MAX ((u32)~0U)
+#define max_t(type, x, y) ({ type _x = (x); type _y = (y); _x > _y ? _x : _y; })
 #define min_t(type, x, y) ({ type _x = (x); type _y = (y); _x < _y ? _x : _y; })
 #define DIV_ROUND_CLOSEST_ULL(x, d) (((x) + ((d) / 2ULL)) / (d))
 static inline u64 div_u64(u64 a, u32 b) { return a / b; }
@@ -756,6 +761,40 @@ static void test_gp107_gddr5_and_fbvddq_guard(void)
 	assert(target == 810);
 }
 
+static void test_pll_opp_roundtrip(void)
+{
+	const struct nvbios_pll pll = {
+		.refclk = 25000, .min_p = 1, .max_p = 2,
+		.vco1 = {
+			.min_freq = 900000, .max_freq = 1100000,
+			.min_inputfreq = 8000, .max_inputfreq = 9000,
+			.min_m = 3, .max_m = 3, .min_n = 108, .max_n = 132,
+		},
+	};
+	const u32 targets[] = { 1010000, 1000000, 505000, 500000, 1100000, 1200000 };
+
+	assert(!gp100_pll_calc_mnp(&pll, 449999, NULL, NULL, NULL));
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(targets); i++) {
+		u8 m, n, p, m2, n2, p2;
+		u32 opp, rate;
+		u64 numerator;
+
+		rate = gp100_pll_calc_mnp(&pll, targets[i], &m, &n, &p);
+		opp = gp100_pll_calc_mnp(&pll, targets[i], NULL, NULL, NULL);
+		assert(opp && opp == rate && opp <= targets[i]);
+		assert(gp100_pll_calc_mnp(&pll, opp, &m2, &n2, &p2) == rate);
+		assert(m == m2 && n == n2 && p == p2);
+		numerator = (u64)pll.refclk * n;
+		assert((u64)(opp - 1) * m * p < numerator);
+		assert((u64)opp * m * p >= numerator);
+	}
+
+	/* N = 121 needs the first whole kHz above 1008333 1/3. */
+	assert(gp100_pll_calc_mnp(&pll, 1008334, NULL, NULL, NULL) == 1008334);
+	assert(gp100_pll_calc_mnp(&pll, 1008333, NULL, NULL, NULL) == 1000000);
+}
+
 static void test_slave_clocks_and_bounds(void)
 {
 	u8 rom[0x400];
@@ -787,6 +826,7 @@ int main(void)
 	test_gp102_gddr5x();
 	test_gp106_gddr5_fixed_fbvddq();
 	test_gp107_gddr5_and_fbvddq_guard();
+	test_pll_opp_roundtrip();
 	test_slave_clocks_and_bounds();
 	puts("PASS: all nouveau GP102/GP104/GP106/GP107 host tests");
 	return 0;
@@ -799,7 +839,8 @@ def main():
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--mutation", choices=("drop-fbvddq-match-guard",
                                                "drop-gddr5-type04-req",
-                                               "drop-fbpa-fuse-mask"))
+                                               "drop-fbpa-fuse-mask",
+                                               "truncate-pll-opp"))
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
 
@@ -821,6 +862,7 @@ def main():
         extract_func(ram_c, "gp100_ram_active_fbpa_mask("),
         extract_func(ram_c, "gp100_ram_select_vbios_target("),
         extract_func(clk_c, "gp100_bios_parse_slaves("),
+        extract_func(clk_c, "gp100_pll_calc_mnp("),
     ])
 
     if args.mutation:
