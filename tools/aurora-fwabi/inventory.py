@@ -95,9 +95,13 @@ def generated():
     for path, name in module('gpu-ver-layout-check').BINDINGS:
         syms.add((f'drivers/gpu/drm/asahi/{path}', name))
     ave = json.loads((ROOT / 'drivers/media/platform/apple/ave/ave-fw-facts.json').read_text())
+    preloads = module('ave-fw-gen').FIXED_PRELOADS
     for e in ave['builds']:
-        syms.add(('drivers/media/platform/apple/ave/ave.h',
-                  f"AVE_FW_TEXT_CRC_{e['soc'].upper()}_{e['build'].upper()}"))
+        key = f"AVE_FW_TEXT_CRC_{e['soc'].upper()}_{e['build'].upper()}"
+        if key in preloads:
+            syms.add(('drivers/media/platform/apple/ave/ave-drv.c', preloads[key]))
+        else:
+            syms.add(('drivers/media/platform/apple/ave/ave.h', key))
     dcp = module('dcp-fw-gen')
     for source, table, _ in dcp.BINDINGS:
         syms.add((f'drivers/gpu/drm/apple/{source}', table))
@@ -223,6 +227,9 @@ RULES = [
      'none'),
     ('AVE firmware build keys', 'linux', r'drivers/media/platform/apple/ave/ave\.h$',
      r'#define (AVE_FW_TEXT_CRC_\w+)\b',
+     'COMPUTED', f'{OWNER}: add the build to ave-fw-facts.json', 'ipsw'),
+    ('AVE fixed preload sizes and CRCs', 'linux', r'drivers/media/platform/apple/ave/ave-drv\.c$',
+     r'struct ave_variant (' + '|'.join(module('ave-fw-gen').FIXED_PRELOADS.values()) + r')\s*=',
      'COMPUTED', f'{OWNER}: add the build to ave-fw-facts.json', 'ipsw'),
     ('AVE command layouts', 'linux', r'drivers/media/platform/apple/ave/ave-layout\.c$',
      r'(?:static )?const struct \w+ (\w+)\s*=',
