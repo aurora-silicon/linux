@@ -984,6 +984,8 @@ static void asc_return_bufs(struct vb2_queue *q, enum vb2_buffer_state state)
 						      v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
 		if (!vbuf)
 			break;
+		if (state != VB2_BUF_STATE_QUEUED && vbuf->vb2_buf.req_obj.req)
+			v4l2_ctrl_request_complete(vbuf->vb2_buf.req_obj.req, &ctx->hdl);
 		v4l2_m2m_buf_done(vbuf, state);
 	}
 }
@@ -2224,6 +2226,10 @@ static void msr23_work(struct work_struct *work)
 	src = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
 	dst = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
 	if (!m->started) {
+		struct media_request *req = src ? src->vb2_buf.req_obj.req : NULL;
+
+		if (req)
+			v4l2_ctrl_request_complete(req, &ctx->hdl);
 		ret = -EIO;	/* the core did not come back (resume): fail, never touch it */
 	} else if (src && dst) {
 		struct media_request *req = src->vb2_buf.req_obj.req;
