@@ -15,7 +15,8 @@ changes under the fence lock. This is not GPU execution. Checks:
   output while its last command is still outstanding, then queue destruction
   cancels that command (`fail_while_owned(ECANCELED)`). The fence keeps the
   success its waiters saw, no WARN fires, and the submission state is still
-  released by the last owner. Unscoped and scoped outputs.
+  released by the last owner. The VM never counts the late cancellation as an
+  error fence. Unscoped and scoped outputs.
 - The early signal landing just before the member takes the fence lock, and the
   two racing on separate threads: never a WARN, and the error a waiter can read
   is the one the fence had when it signalled.
@@ -25,6 +26,8 @@ then fail:
 - `unlocked-member-done`: the old member_done (set_error, then a separate signal).
 - `set-error-when-signalled`: the helper sets the error even on a signalled fence.
 - `check-outside-lock`: the helper tests the signalled bit before taking the lock.
+- `count-late-cancellation`: the count changes despite an earlier successful signal.
+- `count-after-locked-signal`: the error is signalled before the counter is stored.
 """
 import argparse
 import os
@@ -36,7 +39,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 G17 = ROOT / 'drivers/gpu/drm/asahi/g17'
 
-MUTATIONS = ('unlocked-member-done', 'set-error-when-signalled', 'check-outside-lock')
+MUTATIONS = ('unlocked-member-done', 'set-error-when-signalled', 'check-outside-lock',
+             'count-late-cancellation', 'count-after-locked-signal')
 
 
 def item(source, signature):
@@ -61,6 +65,7 @@ def fence_source(mutation):
     parts = [
         item(text, 'unsafe extern "C" {\n    fn asahi_g17_finish_fence('),
         item(text, 'fn finish_exported('),
+        item(text, '#[no_mangle]\npub(super) unsafe extern "C" fn asahi_g17_count_fence_error('),
         item(text, 'pub(crate) struct ExportFence {'),
         item(text, 'fn waited(flag: &AtomicBool) {'),
         item(text, 'fn unwaited(flag: &AtomicBool) {'),
@@ -88,7 +93,8 @@ def fence_source(mutation):
     source = replace(source, 'state <- new_mutex!(', 'state: new_mutex!(')
     source = replace(source, 'work <- new_mutex!(', 'work: new_mutex!(')
     if mutation == 'unlocked-member-done':
-        source = replace(source, 'finish_exported(fence, error, fence.scoped);',
+        source = replace(source, 'finish_exported(fence, error, fence.scoped, status);',
+                         'if let Some(vm) = status { vm.count_fence_error(); } '
                          'if error != 0 { fence.set_error(Error::from_errno(error)); } fence.signal();')
     return source
 
@@ -104,6 +110,15 @@ def scope_source(mutation):
     source = '\n\n'.join(parts)
     if mutation == 'set-error-when-signalled':
         source = replace(source, 'if (first && error)', 'if (error)')
+    elif mutation == 'count-late-cancellation':
+        source = replace(source, 'if (first && error) {', 'if (error) {')
+        source = replace(source, 'dma_fence_set_error(fence, error);',
+                         'if (first) dma_fence_set_error(fence, error);')
+    elif mutation == 'count-after-locked-signal':
+        source = replace(source, '\t\tif (vm_status)\n\t\t\tasahi_g17_count_fence_error(vm_status);', '')
+        source = replace(source, 'dma_fence_signal_locked(fence);',
+                         'dma_fence_signal_locked(fence);\n'
+                         '\tif (first && error && vm_status) asahi_g17_count_fence_error(vm_status);')
     elif mutation == 'check-outside-lock':
         source = replace(source, '\tdma_fence_lock_irqsave(fence, flags);\n\tfirst = !dma_fence_test_signaled_flag(fence);\n',
                          '\tfirst = !dma_fence_test_signaled_flag(fence);\n\tdma_fence_lock_irqsave(fence, flags);\n')
@@ -133,6 +148,10 @@ struct dma_fence {
 	int signals;
 	int error_at_signal;
 };
+
+/* Each failure callback and its signal run synchronously on one thread. */
+static __thread bool counted;
+void host_note_count(void) { counted = true; }
 
 static int total_warns;
 static struct dma_fence *race_fence;
@@ -185,6 +204,8 @@ static void dma_fence_signal_locked(struct dma_fence *fence)
 	if (__atomic_fetch_or(&fence->flags, 1ul << DMA_FENCE_FLAG_SIGNALED_BIT, __ATOMIC_ACQ_REL) &
 	    (1ul << DMA_FENCE_FLAG_SIGNALED_BIT))
 		return;
+	assert(!fence->error || counted);
+	counted = false;
 	fence->error_at_signal = fence->error;
 	fence->signals++;
 }
@@ -219,7 +240,8 @@ static void scope_complete(struct asahi_g17_scope *scope) { (void)scope; abort()
 static void scope_defer_list(struct llist_node *nodes) { if (nodes) abort(); }
 
 void asahi_g17_signal_fence(struct dma_fence *fence);
-bool asahi_g17_finish_fence(struct dma_fence *fence, int error, bool scoped);
+bool asahi_g17_finish_fence(struct dma_fence *fence, int error, bool scoped, const void *vm_status);
+void asahi_g17_count_fence_error(const void *vm_status);
 '''
 
 C_EPILOGUE = r'''
@@ -367,7 +389,18 @@ pub mod g17 {
     pub mod sync_input {
 @REFUSAL@
     }
-    pub mod status { pub struct VmStatus; }
+    pub mod status {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        #[derive(Default)]
+        pub struct VmStatus(pub AtomicU64);
+        impl VmStatus {
+            pub fn count_fence_error(&self) {
+                unsafe extern "C" { fn host_note_count(); }
+                self.0.fetch_add(1, Ordering::Release);
+                unsafe { host_note_count() };
+            }
+        }
+    }
     pub mod completion {
         pub struct Publication;
         impl Publication {
@@ -389,12 +422,13 @@ pub mod g17 {
         pub struct Context;
         pub struct WorkStateLease(Arc<super::status::VmStatus>);
         impl WorkStateLease {
-            pub fn deferred(_context: Arc<Context>) -> crate::Result<Self> { Ok(Self(Arc::new(super::status::VmStatus))) }
+            pub fn deferred(_context: Arc<Context>) -> crate::Result<Self> { Ok(Self(Arc::new(super::status::VmStatus::default()))) }
             pub fn status(&self) -> &Arc<super::status::VmStatus> { &self.0 }
         }
     }
     pub mod fence {
         use super::context::{Context, WorkStateLease};
+        use super::status::VmStatus;
         use crate::kernel::{bindings, dma_fence::{Fence, RawDmaFence, UserFence}, sync::{Arc, Mutex}};
         use crate::{arc_new, arc_pin_init, Error, KVec, Result, EBUSY, ECANCELED, EIO, ENOMEM, GFP_KERNEL};
         use crate::{race_before_lock, seen, warns, Seen};
@@ -421,7 +455,9 @@ fn main() {
 SCENARIOS = r'''
 fn new_aggregate(scoped: bool) -> Aggregate {
     let mut export = ExportFence {
-        source: Some(Submission::with_work(None, false).unwrap()),
+        source: Some(Submission::with_work_and_status(
+            None, Some(Arc::new(VmStatus::default())), 0, false, 0, false,
+        ).unwrap()),
         scoped,
         compute_only: false,
         waited: AtomicBool::new(false),
@@ -429,6 +465,10 @@ fn new_aggregate(scoped: bool) -> Aggregate {
     };
     export.scoped = scoped;
     Aggregate(UserFence::new(export))
+}
+
+fn counted(aggregate: &Aggregate) -> u64 {
+    aggregate.source().vm_status.as_ref().unwrap().0.load(Ordering::Acquire)
 }
 
 fn released(aggregate: &Aggregate) -> bool {
@@ -452,6 +492,7 @@ fn decided_by_last_member() {
         member.complete(Ok(()));
         let raw = aggregate.0.raw();
         assert_eq!(seen(raw), Seen { signalled: true, error: 0, error_at_signal: 0, signals: 1 });
+        assert_eq!(counted(&aggregate), 0);
         assert!(aggregate.source().state.lock().ready.is_none(), "success releases the state");
         drop(member);
         assert!(released(&aggregate));
@@ -461,6 +502,7 @@ fn decided_by_last_member() {
         let raw = aggregate.0.raw();
         assert_eq!(seen(raw), Seen { signalled: true, error: EIO.to_errno(),
                                      error_at_signal: EIO.to_errno(), signals: 1 });
+        assert_eq!(counted(&aggregate), 1);
         assert!(aggregate.source().state.lock().ready.is_some(), "a failure keeps the state until its owner goes");
         drop(member);
         assert!(released(&aggregate));
@@ -486,6 +528,7 @@ fn early_signal_then_cancel() {
         assert_eq!(seen(raw), Seen { signalled: true, error: 0, error_at_signal: 0, signals: 1 });
         member.complete(Err(ECANCELED));
         assert_eq!(warns(), 0, "dma_fence_set_error() on a signalled output fence (scoped={})", scoped);
+        assert_eq!(counted(&aggregate), 0, "a prior success never counts");
         assert_eq!(seen(raw), Seen { signalled: true, error: 0, error_at_signal: 0, signals: 1 },
                    "the output must keep the success its waiters saw (scoped={})", scoped);
         drop(member);
@@ -501,6 +544,7 @@ fn early_signal_before_lock() {
         race_before_lock(raw);
         member.complete(Err(ECANCELED));
         assert_eq!(warns(), 0, "dma_fence_set_error() after a racing signal (scoped={})", scoped);
+        assert_eq!(counted(&aggregate), 0, "a racing success never counts");
         assert_eq!(seen(raw), Seen { signalled: true, error: 0, error_at_signal: 0, signals: 1 },
                    "the error changed after the fence signalled (scoped={})", scoped);
     }
@@ -537,6 +581,7 @@ fn early_signal_races_cancel() {
         assert_eq!(warns(), 0, "dma_fence_set_error() raced a signal in round {}", round);
         assert_eq!(seen.signals, 1);
         assert_eq!(seen.error, seen.error_at_signal, "the error changed after the fence signalled");
+        assert_eq!(counted(&aggregate), u64::from(seen.error != 0), "count disagrees with signal");
         if seen.error == 0 { early += 1 } else { late += 1 }
         drop(member);
         assert!(released(&aggregate));
@@ -571,7 +616,7 @@ def main():
         # Source rules: the output fence is decided only through the locked helper.
         fence = (G17 / 'fence.rs').read_text()
         member_done = item(fence, '    fn member_done(&self, fence: &UserFence<ExportFence>, result: Result)')
-        assert 'finish_exported(fence, error, fence.scoped);' in member_done
+        assert 'finish_exported(fence, error, fence.scoped, status);' in member_done
         assert '.set_error(' not in member_done and '.signal()' not in member_done
         assert 'self.complete.swap(true, Ordering::AcqRel)' in item(fence, '    pub(crate) fn complete(')
 

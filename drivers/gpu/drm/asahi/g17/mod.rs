@@ -3430,6 +3430,11 @@ impl gpu::Gpu for Gpu {
         true
     }
 
+    // Both the aggregate fence and errors installed before enqueue count on G17.
+    fn supports_vm_fence_error_count(&self) -> bool {
+        true
+    }
+
     // get_params() reports DRM_ASAHI_FEATURE_SPARSE_TILES on every G17 variant.
     fn sparse_tiles(&self) -> bool {
         true

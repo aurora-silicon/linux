@@ -1010,9 +1010,11 @@ ASAHI_TESTS = {
                                    'unexposed-head', 'queue-records-no-flush', 'queue-records-early-flush',
                                    'queue-records-until-stop', 'channel-unconsumed-release',
                                    'client-uncached', 'client-skips-reuse', 'client-charged-pages'), []),
+    'g17-fence-error-count-tests.py': [([], PASS), (['--mutations'], PASS)],
     'g17-output-fence-tests.py': [([], PASS)]
         + mutations('--mutation', ('unlocked-member-done', 'set-error-when-signalled',
-                                   'check-outside-lock'), []),
+                                   'check-outside-lock', 'count-late-cancellation',
+                                   'count-after-locked-signal'), []),
     'g17-owner-release-order-tests.py': [([], PASS)],
     'g17-pool-release-tests.py': [([], PASS)],
     'g17-submit-outputs-tests.py': [([], PASS)] + mutations('--mutation', ['merge-across-binary'], []),

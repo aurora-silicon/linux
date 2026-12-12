@@ -178,7 +178,8 @@ static void scope_defer_list(struct llist_node *nodes)
  * dma_fence_set_error() must neither follow nor race the signal.
  * Returns whether this call signalled @fence.
  */
-static bool signal_with_error(struct dma_fence *fence, int error)
+static bool signal_with_error(struct dma_fence *fence, int error,
+			      const void *vm_status)
 {
 	unsigned long flags;
 	bool cookie, first;
@@ -186,15 +187,20 @@ static bool signal_with_error(struct dma_fence *fence, int error)
 	cookie = dma_fence_begin_signalling();
 	dma_fence_lock_irqsave(fence, flags);
 	first = !dma_fence_test_signaled_flag(fence);
-	if (first && error)
+	if (first && error) {
+		/* Count before waiters can observe the signalled error. */
+		if (vm_status)
+			asahi_g17_count_fence_error(vm_status);
 		dma_fence_set_error(fence, error);
+	}
 	dma_fence_signal_locked(fence);
 	dma_fence_unlock_irqrestore(fence, flags);
 	dma_fence_end_signalling(cookie);
 	return first;
 }
 
-static bool signal_draining_scopes(struct dma_fence *fence, int error)
+static bool signal_draining_scopes(struct dma_fence *fence, int error,
+				   const void *vm_status)
 {
 	struct llist_head ready = LLIST_HEAD_INIT(ready);
 	struct llist_node *nodes, *node, *next;
@@ -208,12 +214,12 @@ static bool signal_draining_scopes(struct dma_fence *fence, int error)
 	 */
 	preempt_disable();
 	if (__this_cpu_read(active_scopes)) {
-		first = signal_with_error(fence, error);
+		first = signal_with_error(fence, error, vm_status);
 		preempt_enable();
 		return first;
 	}
 	__this_cpu_write(active_scopes, &ready);
-	first = signal_with_error(fence, error);
+	first = signal_with_error(fence, error, vm_status);
 	for (;;) {
 		/* An interrupt must not append after the final empty test. */
 		local_irq_save(flags);
@@ -245,14 +251,15 @@ static bool signal_draining_scopes(struct dma_fence *fence, int error)
 
 void asahi_g17_signal_fence(struct dma_fence *fence)
 {
-	signal_draining_scopes(fence, 0);
+	signal_draining_scopes(fence, 0, NULL);
 }
 
-bool asahi_g17_finish_fence(struct dma_fence *fence, int error, bool scoped)
+bool asahi_g17_finish_fence(struct dma_fence *fence, int error, bool scoped,
+			    const void *vm_status)
 {
 	if (scoped)
-		return signal_draining_scopes(fence, error);
-	return signal_with_error(fence, error);
+		return signal_draining_scopes(fence, error, vm_status);
+	return signal_with_error(fence, error, vm_status);
 }
 
 static void scope_arrived(struct asahi_g17_scope *scope, int error)

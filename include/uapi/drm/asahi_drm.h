@@ -671,6 +671,21 @@ enum drm_asahi_feature {
 #define DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM ((1ULL) << 49)
 
 /*
+ * DRM_ASAHI_FEATURE_VM_FENCE_ERROR_COUNT: GET_PARAMS supports
+ * DRM_ASAHI_PARAM_GROUP_VM_FENCE_ERROR_MIRROR, which registers a userspace
+ * word that counts the SUBMIT ioctls of a VM whose output fence ended with an
+ * error. The kernel counts each failure before signalling the output fence
+ * or installing an already failed fence. For a submission without
+ * DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ_CUMULATIVE outputs, compare the word before
+ * submission and after all its outputs have signalled. If fewer than 2^64
+ * failures occurred on the VM between reads, equal values rule out failure
+ * of any of those outputs.
+ * Registration may still be refused. A feature bit like those of enum
+ * drm_asahi_feature, defined here like bit 32.
+ */
+#define DRM_ASAHI_FEATURE_VM_FENCE_ERROR_COUNT ((1ULL) << 50)
+
+/*
  * DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES: G18: compute commands accept
  * DRM_ASAHI_COMPUTE_G18_RESOURCES. The payload is a complete struct
  * drm_asahi_cmd_compute_g18: the 200-byte compute command followed by the
@@ -739,6 +754,13 @@ enum drm_asahi_feature {
  */
 #define DRM_ASAHI_PARAM_GROUP_VM_STATUS_MIRROR 3
 
+/**
+ * define DRM_ASAHI_PARAM_GROUP_VM_FENCE_ERROR_MIRROR - GET_PARAMS group for
+ * struct drm_asahi_vm_fence_error_mirror, available with
+ * DRM_ASAHI_FEATURE_VM_FENCE_ERROR_COUNT
+ */
+#define DRM_ASAHI_PARAM_GROUP_VM_FENCE_ERROR_MIRROR 4
+
 /* GET_PARAMS group VM_STATUS is an in/out query on the calling file's VM.
  * Set pointer to this structure and size to sizeof(structure).
  * vm_id selects the VM; flags and pad must be zero. error is output only.
@@ -796,9 +818,13 @@ struct drm_asahi_queue_limits {
  * group DRM_ASAHI_PARAM_GROUP_VM_STATUS_MIRROR
  *
  * Registers a 32-bit word in a GEM object of the calling file. The kernel
- * keeps its own reference to the object for the lifetime of the VM status,
- * zeroes the word, and from then on keeps it equal to the VM status error
+ * keeps its own reference to the object until the VM is destroyed,
+ * stores the VM's first reported error in the word (0 if none), and from
+ * then on keeps it equal to the VM status error
  * (see &drm_asahi_vm_status.error). Each VM accepts one registration.
+ * Overlap with this VM's fence error count in the same object fails with
+ * EINVAL.
+ * A VM that does not exist or is being destroyed fails with ENOENT.
  * EOPNOTSUPP means that userspace must keep using
  * DRM_ASAHI_PARAM_GROUP_VM_STATUS.
  */
@@ -817,6 +843,53 @@ struct drm_asahi_vm_status_mirror {
 };
 
 /**
+ * struct drm_asahi_vm_fence_error_mirror - VM fence error count registration,
+ * GET_PARAMS group DRM_ASAHI_PARAM_GROUP_VM_FENCE_ERROR_MIRROR
+ *
+ * Registers a 64-bit word in a GEM object of the calling file. The kernel
+ * keeps its own reference to the object until the VM is destroyed, sets the
+ * word to the VM's current count, and from then on keeps it equal to the
+ * number of this VM's SUBMIT ioctls whose output fence ended with an error
+ * (any errno, including ECANCELED and ENODATA, which leave the VM status at
+ * 0). The count starts at zero and increments modulo 2^64 before the kernel
+ * signals each such fence or installs an already failed fence. Userspace
+ * must dedicate the word to this mirror and only read it, with an aligned
+ * atomic acquire load.
+ *
+ * Each such SUBMIT counts one, whether or not it named output syncs, so a
+ * submission split across several SUBMITs counts once per failed SUBMIT.
+ * That includes a SUBMIT that fails and installs an error fence in its
+ * outputs instead; the kernel counts it before installing it. A SUBMIT
+ * refused before it has an output fence (invalid arguments, queue or sync
+ * list) counts nothing. Refusals and retries that leave the outputs
+ * untouched do not count. A DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ_CUMULATIVE output
+ * may also carry an earlier point's error, which only that point's SUBMIT
+ * counts, if it is one of this VM's.
+ *
+ * Each VM accepts one registration (EBUSY for a second one). EINVAL: nonzero
+ * flags, a zero handle, an offset that is not 8-byte aligned or outside the
+ * object, overlap with this VM's status word in the same object, an object
+ * larger than 64 KiB, a VM without a status, or a request size over 4 KiB
+ * or with nonzero bytes past this struct. ENOENT: missing,
+ * foreign or destroyed vm_id, or missing handle. EOPNOTSUPP: the device does
+ * not count fence errors (DRM_ASAHI_FEATURE_VM_FENCE_ERROR_COUNT is clear);
+ * kernels without this group fail it with EINVAL.
+ */
+struct drm_asahi_vm_fence_error_mirror {
+	/** @vm_id: VM whose fence errors are counted */
+	__u32 vm_id;
+
+	/** @handle: GEM object holding the word, at most 64 KiB in size */
+	__u32 handle;
+
+	/** @offset: Byte offset of the word in the object, 8-byte aligned */
+	__u64 offset;
+
+	/** @flags: MBZ */
+	__u64 flags;
+};
+
+/**
  * struct drm_asahi_get_params - Arguments passed to DRM_IOCTL_ASAHI_GET_PARAMS
  */
 struct drm_asahi_get_params {
@@ -827,7 +900,11 @@ struct drm_asahi_get_params {
 	 * DRM_ASAHI_PARAM_GROUP_QUEUE_LIMITS when
 	 * DRM_ASAHI_FEATURE_INDEPENDENT_QUEUES is set, or
 	 * DRM_ASAHI_PARAM_GROUP_VM_STATUS_MIRROR when
-	 * DRM_ASAHI_FEATURE_VM_STATUS_MIRROR is set. Any other group, or a
+	 * DRM_ASAHI_FEATURE_VM_STATUS_MIRROR is set, or
+	 * DRM_ASAHI_PARAM_GROUP_VM_FENCE_ERROR_MIRROR when
+	 * DRM_ASAHI_FEATURE_VM_FENCE_ERROR_COUNT is set. With that bit clear,
+	 * DRM_ASAHI_PARAM_GROUP_VM_FENCE_ERROR_MIRROR fails with EOPNOTSUPP, or
+	 * with EINVAL on kernels that predate it. Any other group, or any other
 	 * group whose feature bit is clear, fails with EINVAL.
 	 */
 	__u32 param_group;
