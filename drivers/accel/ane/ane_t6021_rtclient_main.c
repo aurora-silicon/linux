@@ -249,8 +249,8 @@ struct ane_h16_process {
 	struct list_head owner_node;
 	struct ane_h16_hwx_snapshot original;
 	struct ane_h16_request_key key;
-	struct ane_h16_resource resources[ANE_H16_SURFACES];
-	struct ane_legacy_buffer mappings[ANE_H16_SURFACES];
+	struct ane_h16_resource resources[ANE_H16_LEGACY_SURFACES];
+	struct ane_legacy_buffer mappings[ANE_H16_LEGACY_SURFACES];
 	u32 resource_count;
 };
 
@@ -2061,8 +2061,8 @@ static int ane_rtclient_h16_call(struct ane_rtclient *ane, struct drm_file *file
 {
 	struct ane_t6021_fd *fd = file->driver_priv;
 	struct ane_h16_process *process = NULL, *p;
-	struct ane_h16_execute_buffer buffers[ANE_H16_SURFACES];
-	struct ane_t6021_bo *bos[ANE_H16_SURFACES] = {};
+	struct ane_h16_execute_buffer buffers[ANE_H16_LEGACY_SURFACES];
+	struct ane_t6021_bo *bos[ANE_H16_LEGACY_SURFACES] = {};
 	struct drm_ane_exec_io *ios;
 	struct ane_h16_pending request = {};
 	struct ane_h16_execute call = {};
@@ -2070,7 +2070,7 @@ static int ane_rtclient_h16_call(struct ane_rtclient *ane, struct drm_file *file
 	int ret = -EOPNOTSUPP;
 
 	if (!fd || user->pad || user->priority != 5 || user->count < 2 ||
-	    user->count > ANE_H16_SURFACES || user->timeout_ms > 30000)
+	    user->count > ANE_H16_LEGACY_SURFACES || user->timeout_ms > 30000)
 		return -EINVAL;
 	ios = memdup_user(u64_to_user_ptr(user->io_ptr),
 			  array_size(user->count, sizeof(*ios)));
@@ -2586,7 +2586,8 @@ static int ane_t6021_get_caps_ioctl(struct drm_device *drm, void *data,
 		return -EINVAL;
 
 	*args = (struct drm_ane_get_caps) {
-		.size = sizeof(*args),
+		/* The ABI 3 limits after the first 32 bytes stay zero. */
+		.size = offsetof(struct drm_ane_get_caps, h16_max_surfaces),
 		.abi_version = DRM_ANE_ABI_V2,
 		.chip_family = DRM_ANE_CHIP_H14,
 		.section_size = sizeof(struct drm_ane_section),
