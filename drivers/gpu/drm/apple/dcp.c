@@ -1970,7 +1970,7 @@ static void dcp_delayed_vblank(struct work_struct *work)
 	crtc = READ_ONCE(dcp->crtc);
 	if (!crtc)
 		return;
-	mdelay(5);
+	fsleep(5000);
 	dcp_drm_crtc_vblank(crtc);
 }
 
@@ -6809,6 +6809,7 @@ static void _dcp_poweroff(struct apple_dcp *dcp, bool pipe_unplugged)
 		break;
 	}
 	WRITE_ONCE(dcp->hdmi_link_settled, false);
+	WRITE_ONCE(dcp->panel_curve_checked, false);
 	/* The link set up again starts without HDR10 metadata. */
 	scoped_guard(spinlock_irqsave, &dcp->hdr.lock) {
 		dcp->active_color.score = -1;
@@ -8227,22 +8228,21 @@ static int dcp_get_disp_regs(struct apple_dcp *dcp)
 		dcp->disp_bw_doorbell_res.start += dcp->hw.firmware_request;
 		dcp->disp_bw_doorbell_res.end = dcp->disp_bw_doorbell_res.start + 3;
 		dcp->disp_registers[count] = &dcp->disp_bw_scratch_res;
-		dcp->nr_disp_registers = count + 1;
-		return 0;
-	}
-
-	/* load pmgr bandwidth scratch resource and offset */
-	ret = dcp_get_bw_scratch_reg(dcp, count);
-	if (ret < 0)
-		return ret;
-	count += ret;
-
-	/* load pmgr bandwidth doorbell resource if present (only on t8103) */
-	if (of_property_present(dcp->dev->of_node, "apple,bw-doorbell")) {
-		ret = dcp_get_bw_doorbell_reg(dcp, count);
+		count += 1;
+	} else {
+		/* load pmgr bandwidth scratch resource and offset */
+		ret = dcp_get_bw_scratch_reg(dcp, count);
 		if (ret < 0)
 			return ret;
-		count += 1;
+		count += ret;
+
+		/* load pmgr bandwidth doorbell resource if present (only on t8103) */
+		if (of_property_present(dcp->dev->of_node, "apple,bw-doorbell")) {
+			ret = dcp_get_bw_doorbell_reg(dcp, count);
+			if (ret < 0)
+				return ret;
+			count += 1;
+		}
 	}
 
 	dcp->nr_disp_registers = count;
@@ -10621,6 +10621,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	if (hw->iomfb_method_profile == DCP_IOMFB_METHODS_H17P_EXTERNAL &&
 	    !dcp_h17p_external_supported(dev->of_node)) {
 		dev_err(dev, "Unsupported external display hardware or firmware handoff\n");
+		dcp_typec_routes_disable_dev(dev);
 		return -ENODEV;
 	}
 

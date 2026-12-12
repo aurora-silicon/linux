@@ -402,9 +402,15 @@ static int ane_h16_load_ioctl(struct drm_device *drm, void *data, struct drm_fil
 	if (!ret)
 		ret = ane_h16_hwx_snapshot_from_user(u64_to_user_ptr(args->hwx_ptr),
 						     args->hwx_size, &snapshot);
-	if (ret == -ENOEXEC && __ratelimit(&h16_load_ioctl_reject_rs))
-		a->session->ops->log(a->session->ctx, "LOAD rejected: hwx",
-				     snapshot.info.fail_at, args->hwx_size);
+	/* Import may have raced unplug. Only use a live session for diagnostics. */
+	if (ret == -ENOEXEC && drm_dev_enter(drm, &idx)) {
+		struct ane_h16_session *s = a->session;
+
+		if (s && s->ops && s->ops->log && __ratelimit(&h16_load_ioctl_reject_rs))
+			s->ops->log(s->ctx, "LOAD rejected: hwx",
+				    snapshot.info.fail_at, args->hwx_size);
+		drm_dev_exit(idx);
+	}
 	if (ret) {
 		mutex_lock(&f->lock);
 		goto unlock;

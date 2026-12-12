@@ -97,6 +97,7 @@ static void ane_h16_load_admission_test(struct kunit *test)
 	n->f.loading = false;
 
 	/* Admitted, the section table faults; the file can load again. */
+	KUNIT_ASSERT_EQ(test, kunit_attach_mm(), 0);
 	KUNIT_EXPECT_EQ(test, ane_h16_load_call(n, &args), -EFAULT);
 	KUNIT_EXPECT_NULL(test, n->f.program);
 	KUNIT_EXPECT_FALSE(test, n->f.loading);
