@@ -1280,6 +1280,7 @@ struct apple_dcp {
 	bool ext_idle_disp_saved;
 	bool ext_idle_unsupported;
 	bool ext_idle_initialized;
+	bool t6041_ext_idle; /* Runtime idle uses the host display power chain. */
 	unsigned int peer_waking;
 	unsigned int peer_idle_users;
 
