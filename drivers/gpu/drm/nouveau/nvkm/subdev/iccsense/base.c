@@ -180,6 +180,25 @@ nvkm_iccsense_i2c_plm_locked(struct nvkm_device *device, u8 port, u32 *plm_out)
 	return plm != 0xffffffffU && !(plm & NV_PMGR_I2C_PLM_WRITE_L0);
 }
 
+/* The PMU reader can sample only one external monitor. */
+static bool
+nvkm_iccsense_pmu_covers(const struct nvbios_iccsense *table, u8 id)
+{
+	int i, r;
+
+	for (i = 0; i < table->nr_entry; i++) {
+		const struct pwr_rail_t *rail = &table->rail[i];
+
+		if (rail->mode != 1 || rail->extdev_id == id)
+			continue;
+		for (r = 0; r < rail->resistor_count && r < 3; r++) {
+			if (rail->resistors[r].enabled && rail->resistors[r].uohm)
+				return false;
+		}
+	}
+	return true;
+}
+
 static void *
 nvkm_iccsense_dtor(struct nvkm_subdev *subdev)
 {
@@ -389,6 +408,10 @@ nvkm_iccsense_oneinit(struct nvkm_subdev *subdev)
 			list_add_tail(&rail->head, &iccsense->rails);
 		}
 	}
+
+	if (iccsense->pmu_sensor.valid &&
+	    !nvkm_iccsense_pmu_covers(&stbl, iccsense->pmu_sensor.extdev_id))
+		iccsense->pmu_sensor.valid = false;
 	kfree(stbl.rail);
 	return 0;
 }

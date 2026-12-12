@@ -168,6 +168,30 @@ static void put32(u8 *b, size_t o, u32 v) {{
 	b[o+2] = (v >> 16) & 0xff; b[o+3] = (v >> 24) & 0xff;
 }}
 
+static void test_pmu_coverage(void) {{
+	struct pwr_rail_t rails[3] = {{0}};
+	struct nvbios_iccsense table = {{ .nr_entry = 3, .rail = rails }};
+
+	rails[0].mode = 1;
+	rails[0].extdev_id = 4;
+	rails[0].resistor_count = 3;
+	rails[0].resistors[2].enabled = true;
+	rails[0].resistors[2].uohm = 5000;
+	rails[2] = rails[0];
+	assert(nvkm_iccsense_pmu_covers(&table, 4));
+	rails[2].extdev_id = 7;
+	assert(!nvkm_iccsense_pmu_covers(&table, 4));
+	assert(!nvkm_iccsense_pmu_covers(&table, 7));
+	rails[2].mode = 0;
+	assert(nvkm_iccsense_pmu_covers(&table, 4));
+	rails[2].mode = 1;
+	rails[2].resistors[2].enabled = false;
+	assert(nvkm_iccsense_pmu_covers(&table, 4));
+	rails[2].resistors[2].enabled = true;
+	rails[2].resistors[2].uohm = 0;
+	assert(nvkm_iccsense_pmu_covers(&table, 4));
+}}
+
 int main(void) {{
 	/* 1. GTX 1080 VBIOS ICCSENSE v2.0 UFXP8.8 entry (5/5/2 mOhm, cfg 0x7407) */
 	u8 rom[256] = {{0}};
@@ -261,6 +285,7 @@ int main(void) {{
 	dev.chipset = 0x162;
 	assert(!nvkm_iccsense_i2c_plm_locked(&dev, 2, &plm_out));
 
+	test_pmu_coverage();
 	return 0;
 }}
 """
