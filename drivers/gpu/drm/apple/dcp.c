@@ -1676,12 +1676,13 @@ static void dcp_panel_read_adt(struct apple_dcp *dcp)
 	 */
 	dcp->panel.edr_ceiling = dcp_edr_ceiling(panel.edr_potential_headroom);
 	/*
-	 * Firmware 13.5 and 27 report no peak (desktop 26.x:
+	 * Firmware 13.5, 14.7 and 27 report no peak (desktop 26.x:
 	 * res_max_panel_brightness()).  The ADT's LmaxProduct gives it (1600
 	 * nits on XDR panels).  Only a peak above the SDR range gives headroom.
 	 */
 	if (dcp->panel.edr_ceiling &&
 	    (dcp->fw_compat == DCP_FIRMWARE_V_27_0 ||
+	     dcp->fw_compat == DCP_FIRMWARE_V_14_7 ||
 	     dcp->fw_compat == DCP_FIRMWARE_V_13_5)) {
 		u32 peak = panel.lmax_product >> 16;
 
@@ -9449,6 +9450,8 @@ static int dcp_comp_bind_pipe(struct device *dev, struct device *main, void *dat
 			av_audiosrv_reports_restart(dcp);
 			return 0;
 		}
+		if (!panel_np && dcp->panel_identity)
+			dcp_panel_read_adt(dcp);
 		ret = iomfb_v14_7_bind(dcp);
 		/* Balances the disable at probe, as below. */
 		if (!ret) {
