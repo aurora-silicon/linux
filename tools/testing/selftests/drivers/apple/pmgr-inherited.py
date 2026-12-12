@@ -184,7 +184,9 @@ static void pm_genpd_remove(struct generic_pm_domain *g) { (void)g; }
 static void of_genpd_del_provider(struct device_node *n) { (void)n; }
 static int devm_reset_controller_register(struct device *d, struct reset_controller_dev *r)
 { (void)d; (void)r; reset_count++; return 0; }
-#define of_for_each_phandle(it,ret,...) for ((ret)=0; false; )
+/* The inherited T8132 fixture has no T6030 ATC PHY nodes. */
+#define for_each_compatible_node(np, ...) for ((np) = NULL; (np); (np) = NULL)
+#define of_for_each_phandle(it,ret,...) for ((ret) = 0; (ret) != 0; )
 static int of_genpd_add_subdomains(struct device_node *np, struct generic_pm_domain *g)
 { (void)np; (void)g; return 0; }
 '''
@@ -197,7 +199,7 @@ static int apple_pmgr_ps_set(struct generic_pm_domain *g, u32 state, bool auto_e
              "apple_pmgr_ps_power_off", "apple_pmgr_reset_assert", "apple_pmgr_reset_deassert",
              "apple_pmgr_reset_reset", "apple_pmgr_reset_status", "apple_pmgr_reset_xlate",
              "apple_pmgr_ps_hold_parents", "apple_pmgr_ps_release_parents",
-             "apple_pmgr_ps_check_parents",
+             "apple_pmgr_ps_check_parents", "apple_pmgr_t6030_atc3_usb_needs_always_on",
              "apple_pmgr_ps_always_on", "apple_pmgr_ps_probe_auto_enable",
              "apple_pmgr_ps_probe_with_regmap", "apple_pmgr_ps_probe"]
     tests = r'''
