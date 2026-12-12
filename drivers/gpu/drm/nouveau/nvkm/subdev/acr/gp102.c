@@ -69,7 +69,8 @@ gp102_acr_wpr_patch(struct nvkm_acr *acr, s64 adjust)
 			    lsb.tail.bl_data_size < lsfw->func->bld_size ||
 			    (u64)lsb.tail.bl_data_off + lsb.tail.bl_data_size > size)
 				return -EIO;
-			lsfw->func->bld_patch(acr, lsb.tail.bl_data_off, adjust);
+			if (lsfw->func->bld_patch)
+				lsfw->func->bld_patch(acr, lsb.tail.bl_data_off, adjust);
 			break;
 		}
 	}
@@ -126,7 +127,8 @@ gp102_acr_wpr_build(struct nvkm_acr *acr, struct nvkm_acr_lsf *rtos)
 				    lsfw->img.size);
 
 		/* Write bootloader data. */
-		lsfw->func->bld_write(acr, lsfw->offset.bld, lsfw);
+		if (lsfw->func->bld_write)
+			lsfw->func->bld_write(acr, lsfw->offset.bld, lsfw);
 	}
 
 	/* Finalise WPR. */
@@ -169,10 +171,17 @@ gp102_acr_wpr_layout(struct nvkm_acr *acr)
 		lsfw->offset.img = wpr;
 		wpr += lsfw->img.size;
 
-		wpr  = ALIGN(wpr, 256);
-		lsfw->offset.bld = wpr;
-		lsfw->bl_data_size = ALIGN(lsfw->func->bld_size, 256);
-		wpr += lsfw->bl_data_size;
+		if (lsfw->func->bld_write) {
+			wpr  = ALIGN(wpr, 256);
+			lsfw->offset.bld = wpr;
+			lsfw->bl_data_size = ALIGN(lsfw->func->bld_size, 256);
+			wpr += lsfw->bl_data_size;
+		} else if (lsfw->func->bld_size &&
+			   lsfw->img.size >= lsfw->func->bld_size) {
+			lsfw->offset.bld = lsfw->offset.img + lsfw->img.size -
+					   lsfw->func->bld_size;
+			lsfw->bl_data_size = lsfw->func->bld_size;
+		}
 	}
 
 	return wpr;

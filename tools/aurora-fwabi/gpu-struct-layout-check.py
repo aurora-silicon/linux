@@ -40,7 +40,8 @@ nested structs) and proves:
 
   STARTUP      the 26B123 G16X hardware configuration ID and power-state
                fields, including which words differ after the chip overrides.
-               The check does not qualify the controller tuning.
+               The two limiter indices must agree with the relative performance
+               tables. The check does not qualify the controller tuning.
 
 Usage: tools/aurora-fwabi/gpu-struct-layout-check.py [--facts JSON] [--root DIR]
 """
@@ -345,6 +346,20 @@ def check_startup(asahi, text, facts, errs):
             errs.append(f'PowerState: target disabled at {enable:#x}')
         if [o for o, v in power.items() if v == 'max_power_mw'] != [target]:
             errs.append(f'PowerState: expected the power limit at {target:#x}')
+        # The map includes the off state. The limiter names the highest two
+        # logical indices in hundredths of a state.
+        states = Layouts(source((asahi / 'g17/fw/initdata.rs').read_text())).consts['PERF_STATES']
+        if states < 2:
+            raise ValueError('expected at least two performance states')
+        require(text, f'relative_words: Option<([u32; {states}], [u32; {states}])>', 'HardwareArgs')
+        require(text, f'''for index in 0..{states} {{
+            self.word32(0x19e4 + index * 4, relative_a[index]);
+            self.word32(0x1a24 + index * 4, relative_b[index]);
+        }}''', 'HardwareData')
+        _, _, _, upper, lower = map(int0, fields['limiter'])
+        for off, index in ((upper, states - 1), (lower, states - 2)):
+            if power.get(off) != index * 100:
+                errs.append(f'PowerState: expected limiter index {index} at {off:#x}')
         # HardwareData and PowerState supply the G16C defaults.
         for path, gpu, hw_slots, power_slots in [('hw/t6040.rs', 'g16s', [config], variant),
                                                  ('hw/t6041.rs', 'g16c', [], [])]:
@@ -359,7 +374,8 @@ def check_startup(asahi, text, facts, errs):
             if sorted(changes) != sorted(power_slots):
                 errs.append(f'{path}: wrong G16X power-state override locations')
             for off, value in changes.items():
-                if off not in power or off in (enable, target) or value in (power.get(off), 'max_power_mw'):
+                if (off not in power or off in (enable, target, upper, lower)
+                        or value in (power.get(off), 'max_power_mw')):
                     errs.append(f'{path}: invalid power-state override at {off:#x}')
     except (AttributeError, KeyError, TypeError, ValueError) as e:
         errs.append(f'G16X startup: {e}')

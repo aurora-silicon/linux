@@ -38,6 +38,7 @@ struct nvkm_subdev;
 struct nvkm_acr;
 struct funcs {
     u32 bld_size;
+    bool bld_write;
     void (*bld_patch)(struct nvkm_acr *, u32, s64);
 };
 struct nvkm_acr_lsfw {
@@ -69,7 +70,7 @@ static void patch(struct nvkm_acr *acr, u32 off, s64 adjust)
 """
 
 TESTS = r"""
-static struct funcs ops = { .bld_patch = patch };
+static struct funcs ops = { .bld_write = true, .bld_patch = patch };
 static struct nvkm_acr_lsfw fw = { .id = 7, .func = &ops, .img.size = 1024 };
 static struct nvkm_acr acr = { .wpr = shadow, .lsfw = &fw };
 

@@ -62,17 +62,18 @@ that must fail.
   (per firmware build and GPU class, the register-table slots whose window
   is an offset into the GPU's SGX block, and per chip the windows at fixed
   physical addresses and the SGX windows the host places, from the restore
-  image's kernelcache) against the 27.2 register tables in `hw/t*.rs`. Every
+  image) against the 27.2 register tables selected by `hw/t*.rs`. Every
   computed slot must appear in the table. SGX-relative slots must use
   `Sgx(offset)` with the same relative address. Physical and host-placed
   SGX slots must have a zero relative address. Each installed slot must
-  match its single window's base and size. Only the MCache, streaming
-  codec and ANE doorbell physical slots may omit the mapping. For these
+  match its single window's base and size. The G13G and G14G software
+  interrupt page in slot 0 must match its base and size and stay unmapped.
+  G14X installs slot 0. The MCache, streaming codec and ANE doorbell
+  physical slots may omit the mapping. For these
   the checker verifies the first base and reports any extra windows.
   On G14X it also checks that the selected default MCC mask sets one low
   bit per distinct MCache window in slot 3. The check covers the driver
-  default only. It cannot verify a live `active-mcc-bit-vector`. G13G/G14G slot 0
-  comes from the ADT and is reported separately. The M1
+  default only. It cannot verify a live `active-mcc-bit-vector`. The M1
   Pro/Max/Ultra class (G13X) carries the same SGX-relative slots as the M1
   (G13G); its chips get facts with its 27.2 table.
 
@@ -170,8 +171,10 @@ that must fail.
   For G16X on 26B123, the check compares the G16S and G16C configuration IDs,
   the 23 power-state offsets and the six positions where the variants differ.
   It checks that the startup code passes both sets of overrides and places
-  the power limit in the enabled target group. Tuning values stay out of the
-  facts file.
+  the power limit in the enabled target group. The two limiter indices must
+  match the highest two states in the logical performance map. Both relative
+  tables and their write loop must cover that map. Tuning values stay out of
+  the facts file.
 
 - `gpu-g14-objects-check.py`: `drivers/gpu/drm/asahi/gpu-g14-objects.json`
   (per G14 family, the allocation size of every init-data object of the macOS
@@ -359,6 +362,14 @@ instance, and that dtsi comes from the restore image's ADT.
 `sleep-dt-check.py` (suite `fwabi-sleep-dt`) checks that each bound list is
 the same set, with no duplicates.
 
+On the M2 family the same check compares eight sleep constants with the
+memory-controller and error-handler nodes in the peripheral device trees.
+On T8112 it checks the plane base, count and spacing. On T6020 and T6021
+it checks both controller counts, the fourth controller base, the spacing
+and the number of extra controllers on T6021. T6022 has two dies and no
+binding to this single-die profile. These checks cover register locations.
+The contents saved and restored during sleep depend on the running Mac.
+
 The profiles also name single power-state words (`#define T8112_PS_GFX
 0x430`). `sleep-dt-check.py` binds each plain hex define of a `NAMED` prefix
 to the power-controller labelled `ps_<name>` under that prefix's PMGR
@@ -379,6 +390,13 @@ carry the ADT's name). The data is in `sleep-adt.json` under each board's
 `names`; all eight M2 Pro/Max/Ultra boards agree at 26B123 (the ps-south
 words on the Max/Ultra boards only). In the inventory a bound word is
 GENERATED and no longer counted in its file's CANNOT row.
+
+T6040 uses the same `PS_` prefix for two PMGR blocks and for state values.
+`NAMED` checks 13 offsets against the 26B123 ADTs for J614s, J616s and
+J773s. `PS_FAB2_SOC` selects block 0. The other 12 select block 1, including
+the SIO endpoints I2C0 and UART6. All three boards report `pmgr1,t6041`.
+The board list keeps that binding specific to the M4 Pro sleep profile.
+Wake order and the values written to those words remain outside this check.
 
 Where the DT lists only part of the PMGR, the list comes from the board's
 restore-image ADT instead. `sleep-adt-check.py` (suite `fwabi-sleep-adt`)

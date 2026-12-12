@@ -25,6 +25,8 @@ word the ADT now has (words-known) and a board missing (words-board). The contro
 into a copy: a payload of an unbound SoC is skipped, and a payload of a board
 already in the data that no longer parses fails without writing; a payload
 of an unbound SoC or without a target-type is reported as SKIP.
+T6040 mutations drop a required define, move a SIO endpoint or change
+the block of the FAB2_SOC word on one board.
 
 Usage: tools/aurora-fwabi/sleep-adt-check-tests.py [--mutation NAME]
 """
@@ -54,8 +56,8 @@ def node(props, kids=()):
     return struct.pack('<II', len(props), len(kids)) + b''.join(prop(k, v) for k, v in props) + b''.join(kids)
 
 
-def adt(pmgr):
-    return node([('name', b'device-tree\0'), ('target-type', b'J999\0')],
+def adt(pmgr, target='J999'):
+    return node([('name', b'device-tree\0'), ('target-type', target.encode() + b'\0')],
                 [node([('name', b'arm-io\0')], [pmgr])])
 
 
@@ -92,7 +94,7 @@ def regenerate():
     before = (tmp / chk.DATA).read_text()
 
     def payload(target, pmgr):
-        b = adt(pmgr).replace(b'J999\0', target.encode() + b'\0')
+        b = adt(pmgr, target)
         f = tmp / f'{target}.bin'
         f.write_bytes(b)
         return str(f)
@@ -111,6 +113,26 @@ def regenerate():
     assert (tmp / chk.DATA).read_text() == before, 'an unbound SoC or a nameless board was written'
     assert chk.from_adt([broken], 'TEST', tmp) == 1, 'a known board that no longer parses was skipped'
     assert (tmp / chk.DATA).read_text() == before, 'the data was written despite a stale board'
+    def grouped(compat, devices):
+        entries = b''.join(struct.pack('<8I', 0, 0, 0, 0, block << 24 | off, 0, 1 << 16, 0)
+                           + name.encode().ljust(16, b'\0') for name, (block, off) in devices.items())
+        return node([('name', b'pmgr\0'), ('compatible', compat), ('ps-groups', b'\0' * 12),
+                     ('devices', entries)])
+
+    # A changed layout or missing name must leave the old file intact.
+    partial = {'I2C0': (1, 0x10)}
+    for target, compat in [('J514S', b'pmgr1,t6030\0'), ('J614S', b'pmgr1,t6041\0')]:
+        assert chk.from_adt([payload(target, grouped(compat, partial))], 'TEST', tmp) == 1
+        assert (tmp / chk.DATA).read_text() == before
+    # A Max board shares the PMGR compatible but has a different sleep driver.
+    words = {name: (bind[3], value) for h, _, name, value, bind in chk.named_defines(tmp)
+             if h == 'sleep-t6040.h'}
+    pmgr = grouped(b'pmgr1,t6041\0', words)
+    assert chk.from_adt([payload('J614S', pmgr), payload('J614C', pmgr)], 'TEST', tmp) == 0
+    got = json.loads((tmp / chk.DATA).read_text())['boards']
+    expected = {k: [[b, hex(o)]] for k, (b, o) in words.items()}
+    assert got['j614s'] == {'build': 'TEST', 'pmgr': 'pmgr1,t6041', 'names': expected}
+    assert 'j614c' not in got
 
 
 def split():
@@ -122,6 +144,8 @@ def split():
     props = [('name', b'pmgr\0'), ('compatible', b'pmgr1,t9999\0'), ('devices', devices)]
     got = chk.ps_words(adt(node(props + [('ps-groups', b'\0' * 12)])))
     assert got == {'cores': {0: [0]}, 'ps': {0: [0x100, 0x108]}, 'no_ps': {0: [0x110], 1: [0]}}, got
+    assert chk.ps_names(adt(node(props + [('ps-groups', b'\0' * 12)])), {'A', 'D'}) == {
+        'A': [[0, 0x100]], 'D': [[1, 0]]}
     assert chk.ps_words(adt(node(props + [('ps-groups', b''), ('ps-regs', b'')]))) is None
 
 
@@ -177,6 +201,20 @@ def m3_gpu_word(t):
 
 def m3_gpu_prefix(t):
     return re.sub(r'\bT6030_PS_GPU_AFR\b(?!_)', 'T6030_PS_AFR', t)
+
+
+def t6040_drop(t):
+    return re.sub(r'^#define PS_ANS\b.*$', '', t, flags=re.M)
+
+
+def t6040_sio(t):
+    return re.sub(r'(#define PS_SIO_FIRST\s+)0x150', r'\g<1>0x158', t, count=1)
+
+
+def t6040_block(t):
+    d = json.loads(t)
+    d['boards']['j773s']['names']['FAB2_SOC'][0][0] = 1
+    return json.dumps(d)
 
 
 def adt_table(t):
@@ -257,6 +295,9 @@ MUTATIONS = {'words-drop': (Path(chk.SOC) / 'sleep.c', words_drop),
              'words-board': (Path(chk.DATA), words_board), 't6050-core': (Path(chk.DATA), t6050_core),
              'm3-gpu-word': (Path(chk.SOC) / 'sleep-t6030.h', m3_gpu_word),
              'm3-gpu-prefix': (Path(chk.SOC) / 'sleep-t6030.h', m3_gpu_prefix),
+             't6040-drop': (Path(chk.SOC) / 'sleep-t6040.h', t6040_drop),
+             't6040-sio': (Path(chk.SOC) / 'sleep-t6040.h', t6040_sio),
+             't6040-block': (Path(chk.DATA), t6040_block),
              'named-define': (Path(chk.SOC) / 'sleep-t6020.h', named_define),
              'named-adt-word': (Path(chk.DATA), named_adt_word), 'named-board': (Path(chk.DATA), named_board),
              'drop-word': (Path(chk.SOC) / 'sleep-t6030.h', drop_word),
@@ -287,7 +328,8 @@ def main():
         rel, fn = MUTATIONS[a.mutation]
         before = (root / rel).read_text()
         after = fn(before)
-        assert after != before, f'mutation {a.mutation} did not apply'
+        if after == before:
+            raise SystemExit(f'mutation {a.mutation} did not apply')
         (root / rel).write_text(after)
     errors, _, _ = chk.check(root)
     print('\n'.join(errors))
@@ -298,6 +340,8 @@ def main():
     assert len(bound) >= 107, f'named words bound: {len(bound)}'
     t6030 = {d for h, d in bound if h == 'sleep-t6030.h'}
     assert len(t6030) >= 33 and 'T6030_PS_GPU_AFR' in t6030, f'T6030 named words bound: {len(t6030)}'
+    t6040 = {d for h, d in bound if h == 'sleep-t6040.h'}
+    assert len(t6040) == 13 and {'PS_SIO_FIRST', 'PS_SIO_LAST', 'PS_FAB2_SOC'} <= t6040, t6040
     print(f'PASS: {len(chk.BINDINGS) + len(chk.ADT_WORDS)} power-state lists and {len(bound)} named power-state words equal the ADT '
           f'of their boards, {len(chk.ADT_PROFILES)} profiles read theirs from the ADT')
     return 0
