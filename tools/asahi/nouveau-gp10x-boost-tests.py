@@ -511,6 +511,18 @@ static void test_pwm_boundary(void)
 	b.threshold_uv++;
 	assert(!gp100_clk_plan_gpc_locked(&c, TOP_OPP, false, &plan));
 	assert(plan.req_uv > 920000 && plan.req_uv <= 940000);
+	/* The 20 mV PWM step rounds a successful raise up to 940 mV. */
+	v.base.uv = 900000;
+	v.base.readback = 940000;
+	assert(!gp100_clk_apply_plan_locked(&c, &plan, GP100_APPLY_AUTO));
+	assert(v.base.writes == 1 && v.base.uv == 940000);
+
+	/* Keep lowering when an intermediate duty can cover the request. */
+	v.base.uv = 900000;
+	v.base.readback = 960000;
+	assert(!gp100_clk_plan_gpc_locked(&c, TOP_OPP, false, &plan));
+	assert(!gp100_clk_apply_plan_locked(&c, &plan, GP100_APPLY_AUTO));
+	assert(v.base.writes == 3 && v.base.uv == (int)plan.req_uv);
 	b.threshold_uv--;
 	b.fail_uv = 920000;
 	assert(!gp100_clk_plan_gpc_locked(&c, TOP_OPP, false, &plan));

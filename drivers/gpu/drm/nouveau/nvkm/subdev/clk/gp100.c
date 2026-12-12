@@ -2198,6 +2198,17 @@ gp100_clk_apply_plan_locked(struct gp100_clk *clk,
 			if (ret)
 				return ret;
 			plan->need_volt = false;
+		} else if ((u32)new_uv > plan->req_uv && (u32)new_uv <= plan->max_uv &&
+			   plan->req_uv > clk->boot_uv) {
+			u32 lower = nvkm_volt_floor_uv(device->volt, new_uv - 1);
+
+			/*
+			 * The PWM rounded up. If the previous step is too low,
+			 * keep the verified step instead of requesting it again
+			 * after the clock switch.
+			 */
+			if (lower && lower < plan->req_uv)
+				plan->req_uv = new_uv;
 		}
 		cur_uv = new_uv;
 	}
