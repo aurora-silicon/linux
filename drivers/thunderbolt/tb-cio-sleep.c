@@ -204,30 +204,40 @@ static int tb_cio_wait_links(struct tb *tb)
 }
 
 /*
- * Mark the routers behind @sw that stopped answering since the router resume,
- * as it marks those that did not come back. Return whether there are any.
+ * Return the number of routers lost during replay, or a negative error if
+ * we could not check the topology. A failed local request says nothing
+ * about whether a peer is still connected.
  */
-static bool tb_cio_retire_gone(struct tb_switch *sw)
+static int tb_cio_retire_gone(struct tb_switch *sw)
 {
 	struct tb_port *port;
-	bool gone = false;
+	int gone = 0;
 	u32 id;
 
 	tb_switch_for_each_port(sw, port) {
 		struct tb_switch *peer;
+		int ret;
 
 		if (!tb_port_has_remote(port))
 			continue;
 		peer = port->remote->sw;
 		if (peer->is_unplugged)
 			continue;
-		if (!tb_sw_read(peer, &id, TB_CFG_SWITCH, 0, 1)) {
-			gone |= tb_cio_retire_gone(peer);
+
+		ret = tb_sw_read(peer, &id, TB_CFG_SWITCH, 0, 1);
+		if (ret == -ENOTCONN || ret == -ETIMEDOUT) {
+			tb_port_warn(port, "lost during the CIO wake, disconnecting\n");
+			tb_sw_set_unplugged(peer);
+			gone++;
 			continue;
 		}
-		tb_port_warn(port, "lost during the CIO wake, disconnecting\n");
-		tb_sw_set_unplugged(peer);
-		gone = true;
+		if (ret)
+			return ret;
+
+		ret = tb_cio_retire_gone(peer);
+		if (ret < 0)
+			return ret;
+		gone += ret;
 	}
 	return gone;
 }
@@ -324,7 +334,7 @@ replay:
 			/* Only a wake can lose a router, and only behind a host that answers. */
 			if (!host_pci_lost ||
 			    tb_sw_read(tb->root_switch, &id, TB_CFG_SWITCH, 0, 1) ||
-			    !tb_cio_retire_gone(tb->root_switch))
+			    tb_cio_retire_gone(tb->root_switch) <= 0)
 				goto fail;
 			tb_warn(tb, "CIO wake: a router left during the tunnel replay (%d)\n", ret);
 			goto replay;

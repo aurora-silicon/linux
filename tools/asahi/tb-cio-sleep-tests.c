@@ -54,7 +54,8 @@ static inline void tb_warn(void *tb, const char *fmt, ...)
 struct tb_port;
 static bool dock_lost;
 /* Gone since the router resume: the dock, and the host router itself. */
-static bool dock_gone, host_gone;
+static bool host_gone;
+static int peer_read_error;
 static int link_waits, enumerated;
 static int tb_wait_for_port(struct tb_port *p, bool w)
 {
@@ -406,7 +407,9 @@ static int tb_sw_read(struct tb_switch *s, void *value, int space, int off, int 
 	assert(physical && ctl && tb.lock && !s->is_unplugged);
 	assert(space == TB_CFG_SWITCH && !off && count == 1);
 	*(u32 *)value = 0;
-	return (s == &root ? host_gone : dock_gone) ? -EIO : 0;
+	if (s == &root)
+		return host_gone ? -ETIMEDOUT : 0;
+	return peer_read_error;
 }
 
 static void tb_sw_set_unplugged(struct tb_switch *s)
@@ -693,7 +696,7 @@ static void setup(void)
 	nth = 1;
 	physical = ctl = clients_awake = true;
 	uid_wrong = dock_lost = false;
-	dock_gone = false;
+	peer_read_error = 0;
 	host_gone = false;
 	link_waits = router_wakes = enumerated = 0;
 }
@@ -734,6 +737,25 @@ static void complete(void)
 	for (int i = 0; i < 2; i++)
 		assert(!paths[i].sleep_hops && !tunnels[i].sleep_paused);
 }
+static const struct replay_case {
+	int peer_error;
+	bool dead_host;
+	bool unwind;
+	bool second_tunnel;
+	bool non_pci;
+	bool retire;
+} replay_cases[] = {
+	{ .peer_error = -ENOTCONN, .retire = true },
+	{ .peer_error = -ETIMEDOUT, .second_tunnel = true, .retire = true },
+	{ .peer_error = -ENOTCONN, .non_pci = true, .retire = true },
+	{ .peer_error = -ENOTCONN, .dead_host = true },
+	{ .peer_error = -ENOTCONN, .unwind = true },
+	{ .peer_error = 0 },
+	{ .peer_error = -ENOMEM },
+	{ .peer_error = -EACCES },
+	{ .peer_error = -EIO },
+};
+
 int main(void)
 {
 	unsigned int cases = 0;
@@ -843,7 +865,8 @@ int main(void)
 	 * unplug as well. A replay that fails with the dock or the host router in any other
 	 * state, or in the suspend's unwind, fails the wake.
 	 */
-	for (int n = 0; n < 6; n++) {
+	for (size_t n = 0; n < ARRAY_SIZE(replay_cases); n++) {
+		const struct replay_case *test = &replay_cases[n];
 		bool pci_lost = false;
 
 		setup();
@@ -852,24 +875,25 @@ int main(void)
 		assert(!tb_cio_sleep(&tb));
 		poweroff();
 		physical = true;
-		dock_gone = n != 2;
-		host_gone = n == 3;
-		tunnels[0].pci = n != 5;
-		/* Point 4, adapter and hop writes: the first tunnel, then the second one. */
-		inject(4, n == 1 ? 6 : 1);
-		if (n >= 2 && n <= 4) {
-			assert(tb_cio_wake(&tb, n == 4 ? NULL : &pci_lost) == -EIO);
+		peer_read_error = test->peer_error;
+		host_gone = test->dead_host;
+		tunnels[0].pci = !test->non_pci;
+		/* Fail the first adapter write on the selected tunnel. */
+		inject(4, test->second_tunnel ? 6 : 1);
+		if (!test->retire) {
+			assert(tb_cio_wake(&tb, test->unwind ? NULL : &pci_lost) == -EIO);
 			assert(cm.cio_changed && !child.is_unplugged && !pci_lost);
-			dock_gone = false;
+			peer_read_error = 0;
 			host_gone = false;
 			assert(!tb_cio_wake(&tb, &pci_lost) && !pci_lost);
 			check_restored();
 		} else {
 			assert(!tb_cio_wake(&tb, &pci_lost));
-			assert(pci_lost == (n != 5) && child.is_unplugged && resumes == 1);
+			assert(pci_lost == !test->non_pci && child.is_unplugged && resumes == 1);
 			assert(!cm.cio_changed && !cm.cio_ctl_stopped && !cm.cio_router.valid);
-			assert(tunnels[0].sleep_changed == (n != 1) && tunnels[1].sleep_changed);
-			assert(adapters == (n == 1));
+			assert(tunnels[0].sleep_changed == !test->second_tunnel &&
+			       tunnels[1].sleep_changed);
+			assert(adapters == test->second_tunnel);
 		}
 		complete();
 		cases++;
