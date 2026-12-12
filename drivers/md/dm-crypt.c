@@ -3626,6 +3626,43 @@ static bool crypt_can_fast_xts(struct crypt_config *cc)
 #endif
 }
 
+static bool apple_xts_pcore_queue;
+module_param(apple_xts_pcore_queue, bool, 0444);
+MODULE_PARM_DESC(apple_xts_pcore_queue,
+		 "Prefer performance cores for the J314s internal XTS crypto queue");
+
+/*
+ * Keep the existing reclaim-capable unbound queue for allocating writes.
+ * Its mask also affects small reads and fallback work on this mapping.
+ * Keep a failed preference non-fatal, just like the dedicated read pool.
+ */
+static void crypt_prefer_pcore_queue(struct crypt_config *cc)
+{
+	struct device *dev;
+	cpumask_var_t mask;
+	unsigned int i;
+
+	if (!apple_xts_pcore_queue || !cc->nr_pcores || !cc->nonrot ||
+	    cc->sector_size != SECTOR_SIZE ||
+	    test_bit(DM_CRYPT_NO_WRITE_WORKQUEUE, &cc->flags) ||
+	    test_bit(DM_CRYPT_HIGH_PRIORITY, &cc->flags) ||
+	    !of_machine_is_compatible("apple,j314s"))
+		return;
+
+	for (dev = disk_to_dev(cc->dev->bdev->bd_disk); dev; dev = dev->parent)
+		if (of_device_is_compatible(dev->of_node, "apple,nvme-ans2"))
+			break;
+	if (!dev || !zalloc_cpumask_var(&mask, GFP_KERNEL))
+		return;
+
+	for (i = 0; i < cc->nr_pcores; i++)
+		if (cc->pcore_workers[i].is_top)
+			cpumask_set_cpu(cc->pcore_workers[i].cpu, mask);
+
+	workqueue_set_default_cpumask(cc->crypt_queue, mask);
+	free_cpumask_var(mask);
+}
+
 /*
  * On heterogeneous CPUs (reported via arch_scale_cpu_capacity()), create one
  * dedicated kthread worker per performance core with a full-capacity
@@ -3950,6 +3987,7 @@ static int crypt_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 	cc->fast_xts = crypt_can_fast_xts(cc);
 	cc->nonrot = !blk_queue_rot(bdev_get_queue(cc->dev->bdev));
 	crypt_init_pcore_workers(cc);
+	crypt_prefer_pcore_queue(cc);
 
 	spin_lock_init(&cc->write_thread_lock);
 	cc->write_tree = RB_ROOT;
