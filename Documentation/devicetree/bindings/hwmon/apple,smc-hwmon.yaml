@@ -28,7 +28,7 @@ $defs:
         $ref: /schemas/types.yaml#/definitions/string
         pattern: "^[A-Za-z0-9]{4}$"
         description: The SMC FourCC key of the desired sensor.
-          Must match the node's suffix.
+          Preserve the key's case even when the node name is lowercase.
 
       label:
         description: Human-readable name for the sensor
