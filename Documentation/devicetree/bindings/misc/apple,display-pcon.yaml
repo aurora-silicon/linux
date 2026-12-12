@@ -21,6 +21,7 @@ properties:
           - apple,t8122-display-pcon
           - apple,t6030-display-pcon
           - apple,t6031-display-pcon
+          - apple,t6050-display-pcon
       - const: apple,display-pcon
 
   reg:
