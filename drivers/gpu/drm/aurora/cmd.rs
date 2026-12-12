@@ -2221,10 +2221,10 @@ pub(crate) const fn sksm_pb_page_list_geometry(is_m5: bool) -> (usize, usize, us
     }
 }
 
-/// M5 tiler heap blocks a render graph holds: stock's floor for every render's heap
-/// (`Layout::new`, `g17/buffer/target.rs:133`, `TVB_INITIAL_PAGES.len()`), 32 blocks of 512 KiB
-/// (`BlockGeometry::M5_BLOCK_BYTES`, `g17/buffer/geometry.rs`), 16 MiB.
-pub(crate) const M5_TVB_BLOCKS: usize = 32;
+/// Back each M5 render graph with 24 MiB of tiler memory. Geometry-heavy passes can
+/// exhaust 16 MiB. This uses all 48 entries in the initial block lists without growing
+/// the lists or changing the parameter buffer limits.
+pub(crate) const M5_TVB_BLOCKS: usize = 48;
 /// M5 PB graph: block capacity (the inventory ring's slots, `+0x38`; `+0x7c` is this many blocks
 /// of pages). Stock sizes it from memory in groups of 33 blocks (`parameter_capacity`,
 /// `g17/fw/m5/pool.rs:110-119`) and lays out its block table and page list from it

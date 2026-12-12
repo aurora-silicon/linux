@@ -3754,9 +3754,8 @@ mod tests {
          * after a run (four compute and three render graphs, all clients gone). An M5 render
          * graph no longer holds a pool (64 MiB of blocks, an 8 MiB directory and a 16 KiB block
          * list, 73,744 KiB): its owners' pools are built to their plans and go with them. Its
-         * TVB is stock's 16 MiB floor (`cmd::M5_TVB_BLOCKS`), 8 MiB more than the 8 MiB TVB of
-         * that measurement (18,784 KiB). */
-        for (is_m5, compute_kib, render_kib) in [(true, 40_976, 26_976), (false, 23_616, 55_456)] {
+         * TVB backing grows with the block count. The other objects use 10,592 KiB. */
+        for (is_m5, compute_kib, render_kib) in [(true, 40_976, 35_168), (false, 23_616, 55_456)] {
             for qid in 32..64u32 {
                 assert_eq!(
                     queue::SksmComputeLayout::new(is_m5, qid).pinned_bytes(),
@@ -4020,16 +4019,16 @@ mod tests {
     fn test_m5_tvb_initial_size_and_pb_header() {
         let rd = |b: &[u8], o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
         let slice = queue::sksm_render_compact_slice(true);
-        /* Every M5 render graph starts with stock's 16 MiB heap floor: 32 blocks of 512 KiB at a
+        /* Every M5 render graph starts with 48 blocks of 512 KiB at a
          * 544 KiB stride (32 KiB guards), inside its own slice; G17P is unchanged. */
         for pair in 0..fw::SKSM_RENDER_GRAPH_SLOTS as u32 {
             let lay = queue::SksmRenderLayout::new(true, pair);
-            assert_eq!(lay.tvb_geometry(), (32, 0x80000, 0x88000));
-            assert_eq!(lay.tvb_bytes(), 16 << 20);
+            assert_eq!(lay.tvb_geometry(), (48, 0x80000, 0x88000));
+            assert_eq!(lay.tvb_bytes(), 24 << 20);
             let (va, len) = lay.range(queue::RendObj::Tvb);
             let base = queue::SKSM_RENDER_COMPACT_BASE + u64::from(pair) * slice;
             assert_eq!(va, base + 0x01c0_0000);
-            assert_eq!(len, 31 * 0x88000 + 0x80000);
+            assert_eq!(len, 47 * 0x88000 + 0x80000);
             assert!(va + len <= base + slice);
             /* Nothing else of the graph's slice lies in its TVB. */
             for &(o, n) in lay.client_ranges().iter() {
@@ -4045,7 +4044,7 @@ mod tests {
         assert_eq!(cmd::M5_PB_CAPACITY, 231);
         assert_eq!(cmd::M5_PB_NORMAL_BLOCKS, 77);
 
-        /* The PB graph of a fresh 32-block heap, whatever the memory held before. */
+        /* The PB graph of a fresh 48-block heap, whatever the memory held before. */
         let n = cmd::M5_TVB_BLOCKS;
         let mut blocks = [0u64; 48];
         for (i, b) in blocks.iter_mut().take(n).enumerate() {
