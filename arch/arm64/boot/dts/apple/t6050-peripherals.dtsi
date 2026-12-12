@@ -1579,77 +1579,6 @@
 		status = "disabled";
 	};
 
-
-
-
-
-
-/* Boards describing ATC0's USB4 router describe this DART with its PCIe tunnel instead. */
-#if !defined(T6050_J714S) && !defined(T6050_J716C) && !defined(T6050_ATC0_USB4_ROUTER)
-	apciec0_dart: iommu@2a4000000 {
-		compatible = "apple,t6050-dart", "apple,t8110-dart";
-		reg = <0x2 0xa4000000 0x0 0x20000>;
-		interrupts = <AIC_IRQ 0 1406 IRQ_TYPE_LEVEL_HIGH>;
-		#iommu-cells = <1>;
-		status = "disabled";
-	};
-#endif
-
-	apciec0_piodma: dma-controller@2a4068000 {
-		compatible = "apple,t6050-pciec-piodma", "apple,pciec-piodma";
-		reg = <0x2 0xa4068000 0x0 0x4000>,
-		      <0x2 0xa406c000 0x0 0x4000>,
-		      <0x2 0xa4070000 0x0 0x4000>,
-		      <0x2 0xa403c000 0x0 0x4000>;
-		interrupts = <AIC_IRQ 0 1407 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&apciec0_dart 254>;
-		status = "disabled";
-	};
-
-/* Boards describing ATC1's USB4 router describe this DART with its PCIe tunnel instead. */
-#if !defined(T6050_J714S) && !defined(T6050_J716C) && !defined(T6050_ATC1_USB4_ROUTER)
-	apciec1_dart: iommu@2ac000000 {
-		compatible = "apple,t6050-dart", "apple,t8110-dart";
-		reg = <0x2 0xac000000 0x0 0x20000>;
-		interrupts = <AIC_IRQ 0 1438 IRQ_TYPE_LEVEL_HIGH>;
-		#iommu-cells = <1>;
-		status = "disabled";
-	};
-#endif
-
-	apciec1_piodma: dma-controller@2ac068000 {
-		compatible = "apple,t6050-pciec-piodma", "apple,pciec-piodma";
-		reg = <0x2 0xac068000 0x0 0x4000>,
-		      <0x2 0xac06c000 0x0 0x4000>,
-		      <0x2 0xac070000 0x0 0x4000>,
-		      <0x2 0xac03c000 0x0 0x4000>;
-		interrupts = <AIC_IRQ 0 1439 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&apciec1_dart 254>;
-		status = "disabled";
-	};
-
-/* With ATC2's USB4 router, t6050-max.dtsi describes this DART with the router instead. */
-#ifndef T6050_ATC2_USB4_ROUTER
-	apciec2_dart: iommu@384000000 {
-		compatible = "apple,t6050-dart", "apple,t8110-dart";
-		reg = <0x3 0x84000000 0x0 0x20000>;
-		interrupts = <AIC_IRQ 0 1470 IRQ_TYPE_LEVEL_HIGH>;
-		#iommu-cells = <1>;
-		status = "disabled";
-	};
-#endif
-
-	apciec2_piodma: dma-controller@384068000 {
-		compatible = "apple,t6050-pciec-piodma", "apple,pciec-piodma";
-		reg = <0x3 0x84068000 0x0 0x4000>,
-		      <0x3 0x8406c000 0x0 0x4000>,
-		      <0x3 0x84070000 0x0 0x4000>,
-		      <0x3 0x8403c000 0x0 0x4000>;
-		interrupts = <AIC_IRQ 0 1471 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&apciec2_dart 254>;
-		status = "disabled";
-	};
-
 	atc0_dpxbar: mux@2a324c000 {
 		compatible = "apple,t6050-display-crossbar", "apple,t8142-display-crossbar";
 		reg = <0x2 0xa324c000 0x0 0x4000>;
@@ -3814,6 +3743,52 @@
  * firmware).
  */
 #include "t6050-ane.dtsi"
+
+/*
+ * Each of the first three PCIe-C hosts has a PIODMA engine on stream
+ * 254 of its own DART. Keep it behind the tunnel so it follows ACIO
+ * power and lifetime, including any handoff of the complete port.
+ */
+/ {
+	pcie-tunnel-0 {
+		apciec0_piodma: dma@2a4068000 {
+			compatible = "apple,t6050-pciec-piodma", "apple,pciec-piodma";
+			reg = <0x2 0xa4068000 0x0 0x4000>,
+			      <0x2 0xa406c000 0x0 0x4000>,
+			      <0x2 0xa4070000 0x0 0x4000>,
+			      <0x2 0xa403c000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 0 1407 IRQ_TYPE_LEVEL_HIGH>;
+			iommus = <&apciec0_dart 254>;
+		};
+	};
+
+	pcie-tunnel-1 {
+		apciec1_piodma: dma@2ac068000 {
+			compatible = "apple,t6050-pciec-piodma", "apple,pciec-piodma";
+			reg = <0x2 0xac068000 0x0 0x4000>,
+			      <0x2 0xac06c000 0x0 0x4000>,
+			      <0x2 0xac070000 0x0 0x4000>,
+			      <0x2 0xac03c000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 0 1439 IRQ_TYPE_LEVEL_HIGH>;
+			iommus = <&apciec1_dart 254>;
+		};
+	};
+
+	pcie-tunnel-2 {
+		apciec2_piodma: dma@384068000 {
+			compatible = "apple,t6050-pciec-piodma", "apple,pciec-piodma";
+			reg = <0x3 0x84068000 0x0 0x4000>,
+			      <0x3 0x8406c000 0x0 0x4000>,
+			      <0x3 0x84070000 0x0 0x4000>,
+			      <0x3 0x8403c000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 0 1471 IRQ_TYPE_LEVEL_HIGH>;
+			iommus = <&apciec2_dart 254>;
+		};
+	};
+};
 
 /*
  * The PMP runs a control loop on die 0's hot-spot sensors and publishes an effort for each
