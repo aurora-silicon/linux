@@ -30,13 +30,9 @@
 	apple,palm-debounce;
 };
 
-/*
- * The SEP and its DART. The window is T6030's (the same iop-sep,ascwrap-v6
- * SEP behind a dart,t8110); the J516c row checks it against the live ADT's
- * /arm-io/dart-sep vm-base and vm-size.
- */
 &sep_dart {
-	apple,dma-range = /bits/ 64 <0x10000004000 0xffff0000>;
+	/* Live J516c ADT /arm-io/dart-sep vm-base and vm-size. */
+	apple,dma-range = /bits/ 64 <0x10000004000 0x3ff00000>;
 	apple,dma-offset = /bits/ 64 <0x0>;
 	status = "okay";
 };
