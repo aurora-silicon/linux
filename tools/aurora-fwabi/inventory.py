@@ -132,6 +132,8 @@ def generated():
             syms.add((f'drivers/soc/apple/{header}', name))
     adt = module('sleep-adt-check')
     boards = json.loads((ROOT / adt.DATA).read_text())['boards']
+    if not adt.check_t6040_wake(ROOT, boards):
+        syms.add(('drivers/soc/apple/sleep-t6040.h', 't6040_wake_mask'))
     if not adt.check_t6020_table(ROOT, boards):
         syms.add((f'drivers/soc/apple/{adt.T6020_TABLES}', 't6020_ps_words'))
     return syms, paths
@@ -276,6 +278,9 @@ RULES = [
     ('Sleep: named PMGR power-state words', 'linux', r'drivers/soc/apple/sleep-t6040\.h$',
      r'^#define (PS_(?!ACTIVE\b|APCIE_(?:GP|PHY_SW)_CLKGATED\b)[A-Z0-9_]+)[ \t]+0x[0-9a-fA-F]+[ \t]*(?:/\*.*\*/)?$',
      'PLANNED', f'{OWNER}: bind the T6040 block and device name in sleep-adt-check.py NAMED', 'ipsw'),
+    ('Sleep: AP wake masks', 'linux', r'drivers/soc/apple/sleep-t6040\.h$',
+     r'^static const u32 (t6040_wake_mask)\[',
+     'COMPUTED', f'{OWNER}: check all mask words against the PMGR AP wake IDs in sleep-adt.json', 'ipsw'),
     ('Sleep: audio clock capacity', 'linux', r'drivers/soc/apple/sleep-t6020\.h$',
      r'^#define (T6020_NCO_CHANS)\b',
      'COMPUTED', f'{OWNER}: check the NCO channel count against the DT resource in sleep-dt-check.py', 'ipsw'),

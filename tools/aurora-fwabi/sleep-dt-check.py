@@ -63,8 +63,9 @@ def strip_comments(text):
     return re.sub(r'/\*.*?\*/|//[^\n]*', ' ', text, flags=re.S)
 
 
-def array(text, name):
-    m = re.search(rf'static const u32 {re.escape(name)}\[\]\s*=\s*\{{(.*?)\}};', strip_comments(text), re.S)
+def array(text, name, bound=''):
+    decl = rf'static const u32 {re.escape(name)}\[{re.escape(bound)}\]'
+    m = re.search(rf'{decl}\s*=\s*\{{(.*?)\}};', strip_comments(text), re.S)
     if not m:
         return None
     # Only plain integer literals, one per element: anything else (an expression, a macro) would make the

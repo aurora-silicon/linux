@@ -407,6 +407,14 @@ the SIO endpoints I2C0 and UART6. All three boards report `pmgr1,t6041`.
 The board list keeps that binding specific to the M4 Pro sleep profile.
 Wake order and the values written to those words remain outside this check.
 
+The same three records store the AP wake IDs from the PMGR
+`ap-wake-sources` property. The T6040 sleep profile unmasks every listed
+source. The checker computes `t6040_wake_mask` by clearing each source bit
+in the valid mask. The register layout supplies the width (eight 32-bit
+words and 14 bits in the last word, as in `t6041-sleep.c`). The restore
+tree supplies the enabled IDs. It cannot establish that a source wakes
+the running machine.
+
 Where the DT lists only part of the PMGR, the list comes from the board's
 restore-image ADT instead. `sleep-adt-check.py` (suite `fwabi-sleep-adt`)
 binds those lists to `sleep-adt.json`, which holds per-board lists read from

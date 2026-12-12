@@ -313,6 +313,47 @@ def board_name(adt):
     return root[0]['target-type'].split(b'\0')[0].decode().lower()
 
 
+# The T604x wake controller has eight full registers and 14 valid bits in
+# the last one (WAKE_MAX_ID and WAKE_LAST_MASK in t6041-sleep.c). The ADT
+# names enabled sources only, so its highest ID does not give the width.
+T604X_WAKE_BITS = 8 * 32 + 14
+T604X_WAKE_WORDS = (T604X_WAKE_BITS + 31) // 32
+
+
+def t6040_wake_mask(ids):
+    """Start with all implemented sources masked and clear each enabled bit."""
+    if not isinstance(ids, list) or not ids:
+        raise ValueError('missing AP wake IDs')
+    mask = (1 << T604X_WAKE_BITS) - 1
+    for i in ids:
+        if type(i) is not int or not 0 <= i < T604X_WAKE_BITS or not (mask & (1 << i)):
+            raise ValueError(f'invalid or repeated AP wake ID {i!r}')
+        mask &= ~(1 << i)
+    return [(mask >> (32 * w)) & 0xffffffff for w in range(T604X_WAKE_WORDS)]
+
+
+def check_t6040_wake(root, boards):
+    text = _dt.strip_comments((root / SOC / 'sleep-t6040.h').read_text())
+    counts = re.findall(r'^#define[ \t]+AOP_WAKE_WORDS[ \t]+(.+?)\s*$', text, re.M)
+    if counts != [str(T604X_WAKE_WORDS)]:
+        return ['sleep-t6040.h: unexpected wake mask width (AOP_WAKE_WORDS)']
+    try:
+        have = array(text, 't6040_wake_mask', 'AOP_WAKE_WORDS')
+    except ValueError as e:
+        return [str(e)]
+    errors = []
+    for board in T6040_BOARDS:
+        entry = boards.get(board, {})
+        try:
+            want = t6040_wake_mask(entry.get('wake_ids'))
+        except ValueError as e:
+            errors.append(f'{board}: {e}')
+            continue
+        if entry.get('pmgr') != 'pmgr1,t6041' or have != want:
+            errors.append(f't6040_wake_mask differs from {board} ADT')
+    return errors
+
+
 def from_adt(paths, build, root):
     """Write each board's lists from these DeviceTree payloads into DATA, tagged with build.
     Boards not in this run keep their entry, so a board new in a later build can be added.
@@ -340,7 +381,8 @@ def from_adt(paths, build, root):
         try:
             split = ps_words(adt)
             if split:
-                compat = adt_child(adt_parse(adt)[0], 'arm-io', 'pmgr')[0]['compatible'].split(b'\0')[0].decode()
+                pmgr = adt_child(adt_parse(adt)[0], 'arm-io', 'pmgr')[0]
+                compat = pmgr['compatible'].split(b'\0')[0].decode()
             else:
                 compat, lists = ps_lists(adt)
             requested = named.get((compat, board if split else None))
@@ -368,6 +410,16 @@ def from_adt(paths, build, root):
             entry['ps'] = {str(r): [hex(x) for x in v] for r, v in sorted(lists.items())}
         if names is not None:
             entry['names'] = names
+        if board in T6040_BOARDS:
+            try:
+                if not split or not requested:
+                    raise ValueError('missing grouped PMGR for wake sources')
+                ids = sorted(i for i, _ in struct.iter_unpack('<I32s', pmgr['ap-wake-sources']))
+                t6040_wake_mask(ids)
+                entry['wake_ids'] = ids
+            except (KeyError, ValueError, struct.error) as e:
+                stale.append(f'{p}: {board}: {e}')
+                continue
         if board in T6020_BOARDS + T6021_BOARDS:
             try:
                 entry['sleep_words'] = t6020_locations(adt)
@@ -491,6 +543,7 @@ def check(root):
     errors += named(root, boards)[0]
     errors += check_adt_profiles(root, boards)
     errors += check_t6020_table(root, boards)
+    errors += check_t6040_wake(root, boards)
     return errors, notes, failed
 
 
