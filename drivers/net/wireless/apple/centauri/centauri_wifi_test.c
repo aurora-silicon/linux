@@ -332,6 +332,73 @@ static void centauri_connect_roam_state_test(struct kunit *test)
 							  WLAN_STATUS_UNSPECIFIED_FAILURE));
 }
 
+#ifdef CONFIG_PM
+static void centauri_wowlan_wakeup_decode_test(struct kunit *test)
+{
+	struct cfg80211_wowlan_wakeup wakeup;
+	const char *reason = NULL;
+	u8 reply[12] = {};
+
+	/* Packet wake (type=1, value=1). */
+	put_unaligned_le32(1, reply);
+	put_unaligned_le32(1, reply + 4);
+	KUNIT_EXPECT_TRUE(test, wow_decode_wakeup_reason(reply, sizeof(reply),
+							 &wakeup, &reason));
+	KUNIT_EXPECT_FALSE(test, wakeup.disconnect);
+	KUNIT_EXPECT_EQ(test, wakeup.pattern_idx, -1);
+	KUNIT_EXPECT_STREQ(test, reason, "packet");
+
+	/* Unicast packet wake (type=1, value=0). */
+	put_unaligned_le32(0, reply + 4);
+	KUNIT_EXPECT_TRUE(test, wow_decode_wakeup_reason(reply, sizeof(reply),
+							 &wakeup, &reason));
+	KUNIT_EXPECT_STREQ(test, reason, "unicast-packet");
+
+	/* Firmware connection-loss event (type=2, value=3). */
+	put_unaligned_le32(2, reply);
+	put_unaligned_le32(3, reply + 4);
+	KUNIT_EXPECT_TRUE(test, wow_decode_wakeup_reason(reply, sizeof(reply),
+							 &wakeup, &reason));
+	KUNIT_EXPECT_TRUE(test, wakeup.disconnect);
+	KUNIT_EXPECT_STREQ(test, reason, "connection-loss");
+
+	/* Short reply reports no wakeup. */
+	KUNIT_EXPECT_FALSE(test, wow_decode_wakeup_reason(reply, 4,
+							  &wakeup, &reason));
+}
+
+static void centauri_wowlan_suspend_unwind_test(struct kunit *test)
+{
+	struct centauri_pm_fixture *f = centauri_pm_fixture_alloc(test);
+
+	/* A failed suspend restarts link polling. The fixture has no live rings. */
+	disable_delayed_work_sync(&f->wifi->link_work);
+	put_unaligned_le16(1, f->context + 2);
+	f->wifi->configured = true;
+	f->wifi->connected = true;
+	f->bar[2] = 2;
+	f->bar[3] = 2;
+
+	/* Associated sleep without WoWLAN armed is refused with -EBUSY. */
+	KUNIT_EXPECT_EQ(test, centauri_wifi_suspend_alpha(f->c), -EBUSY);
+	KUNIT_EXPECT_FALSE(test, f->wifi->wowlan_sleep);
+
+	/* Armed WoWLAN with a pending disconnect event is refused and cleared. */
+	f->wifi->wowlan_armed = true;
+	f->wifi->disconnect_event = true;
+	KUNIT_EXPECT_EQ(test, centauri_wifi_suspend_alpha(f->c), -EBUSY);
+	KUNIT_EXPECT_FALSE(test, f->wifi->wowlan_armed);
+
+	/* Armed WoWLAN unwinds cleanly when command ring is full (-ENOSPC). */
+	f->wifi->disconnect_event = false;
+	f->wifi->wowlan_armed = true;
+	KUNIT_EXPECT_EQ(test, centauri_wifi_suspend_alpha(f->c), -ENOSPC);
+	KUNIT_EXPECT_FALSE(test, f->wifi->wowlan_armed);
+	KUNIT_EXPECT_FALSE(test, f->wifi->wowlan_sleep);
+	KUNIT_EXPECT_FALSE(test, f->wifi->transport_paused);
+	KUNIT_EXPECT_TRUE(test, f->c->recover_deferred);
+}
+#endif
 struct centauri_mac_fake {
 	int stop_ret;
 	int cfg_rets[2];
@@ -539,6 +606,10 @@ static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE(centauri_resume_failure_recovery_test),
 	KUNIT_CASE(centauri_suspend_cancels_active_scan_test),
 	KUNIT_CASE(centauri_set_mac_state_test),
+#ifdef CONFIG_PM
+	KUNIT_CASE(centauri_wowlan_wakeup_decode_test),
+	KUNIT_CASE(centauri_wowlan_suspend_unwind_test),
+#endif
 	KUNIT_CASE(centauri_cqm_rssi_test),
 	{}
 };
