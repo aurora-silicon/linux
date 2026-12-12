@@ -123,6 +123,7 @@ enum gp100_clk_src_mode {
 	GP100_SRC_NAFLL = 0,
 	GP100_SRC_SPPLL0,
 	GP100_SRC_GPCPLL,
+	GP100_SRC_UNKNOWN,
 };
 
 struct gp100_clk_plan {
@@ -1106,6 +1107,8 @@ gp100_clk_park_sppll0_locked(struct gp100_clk *clk, u32 ddiv)
 		  (ddiv & GP100_TRIM_GPC_ALT_DIV_MASK);
 	nafll = nvkm_rd32(device, GP100_TRIM_GPC_NAFLL_SEL);
 
+	/* A write can take effect even if its readback fails. */
+	clk->cur_src = GP100_SRC_UNKNOWN;
 	nvkm_wr32(device, GP100_TRIM_GPC_ALT_DIV, div_val);
 	rb = nvkm_rd32(device, GP100_TRIM_GPC_ALT_DIV);
 	if ((rb & (GP100_TRIM_GPC_ALT_DIV_EN | GP100_TRIM_GPC_ALT_DIV_MASK)) !=
@@ -1149,7 +1152,7 @@ gp100_gpcpll_powerdown_locked(struct gp100_clk *clk)
 	struct nvkm_device *device = clk->base.subdev.device;
 	int ret;
 
-	if (!clk->gpcpll_valid)
+	if (!clk->gpcpll_valid || !clk->gpcpll_dirty)
 		return 0;
 
 	/* Restore GPC_NAFLL_MUX off GPCPLL before powering GPCPLL down. */
@@ -1208,11 +1211,11 @@ gp100_clk_restore_boot_locked(struct gp100_clk *clk)
 		return 0;
 
 	/*
-	 * If currently running on GPCPLL, park cleanly on SPPLL0 ALT before
+	 * If GPCPLL may still drive GPC, verify the SPPLL0 park before
 	 * flipping GPC_NAFLL_MUX (0x132810) back to boot NAFLL and powering
 	 * down GPCPLL.
 	 */
-	if (clk->cur_src == GP100_SRC_GPCPLL) {
+	if (clk->gpcpll_dirty && clk->cur_src != GP100_SRC_SPPLL0) {
 		u32 park_ddiv = 2, park_khz;
 		int ret;
 
@@ -1260,6 +1263,7 @@ gp100_clk_restore_boot_locked(struct gp100_clk *clk)
 			return ret;
 		}
 
+		clk->cur_src = GP100_SRC_UNKNOWN;
 		nvkm_wr32(device, GP100_TRIM_GPC_NAFLL_SEL,
 			  clk->boot_nafll_sel);
 		rb = nvkm_rd32(device, GP100_TRIM_GPC_NAFLL_SEL);
@@ -1274,6 +1278,7 @@ gp100_clk_restore_boot_locked(struct gp100_clk *clk)
 		nvkm_wr32(device, GP100_TRIM_GPC_ALT_SRC, clk->boot_alt_src);
 		(void)nvkm_rd32(device, GP100_TRIM_GPC_ALT_SRC);
 	} else {
+		clk->cur_src = GP100_SRC_UNKNOWN;
 		if ((clk->boot_alt_src & GP100_TRIM_GPC_ALT_SRC_MASK) !=
 		    GP100_TRIM_GPC_ALT_SRC_SPPLL0) {
 			nvkm_wr32(device, GP100_TRIM_GPC_ALT_SRC,
@@ -2018,6 +2023,7 @@ gp100_clk_apply_plan_locked(struct gp100_clk *clk,
 
 	if (mode == GP100_APPLY_GUARD && clk->cur_khz &&
 	    plan->khz >= clk->cur_khz &&
+	    clk->cur_src != GP100_SRC_UNKNOWN &&
 	    gp100_clk_slaves_synced(clk, clk->cur_khz) &&
 	    (!plan->need_volt || cur_uv <= 0 || plan->req_uv >= (u32)cur_uv))
 		return 0;
@@ -2085,8 +2091,7 @@ gp100_clk_apply_plan_locked(struct gp100_clk *clk,
 		if (ret)
 			return ret;
 
-		if (clk->cur_src == GP100_SRC_GPCPLL)
-			gp100_gpcpll_powerdown_locked(clk);
+		gp100_gpcpll_powerdown_locked(clk);
 
 		clk->cur_src = GP100_SRC_SPPLL0;
 		clk->cur_ddiv = plan->ddiv;
@@ -2148,7 +2153,8 @@ gp100_clk_enforce_guard(struct nvkm_clk *base)
 		gp100_clk_update_therm_cap_locked(clk, temp);
 	}
 
-	if (!clk->reclocked && !gp100_clk_is_pinned(base))
+	if (clk->cur_src != GP100_SRC_UNKNOWN &&
+	    !clk->reclocked && !gp100_clk_is_pinned(base))
 		goto out_unlock;
 
 	cur_khz = clk->cur_khz;
@@ -2184,8 +2190,12 @@ gp100_clk_enforce_guard(struct nvkm_clk *base)
 		}
 	}
 
-	if (need_stepdown) {
+	if (need_stepdown || clk->cur_src == GP100_SRC_UNKNOWN) {
 		u32 step_req = cur_khz ? cur_khz : clk->sppll0_khz;
+
+		/* The last verified rate need not match the active divider. */
+		if (clk->cur_src == GP100_SRC_UNKNOWN)
+			step_req = min(step_req, gp100_clk_lowest_opp_khz(clk->sppll0_khz));
 
 		if (clk->pwr_cap_khz)
 			step_req = min(step_req, clk->pwr_cap_khz);

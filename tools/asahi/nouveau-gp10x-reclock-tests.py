@@ -97,7 +97,7 @@ struct nvkm_device {
 	u32 loop1_writes;
 	u32 loop2_writes;
 	u32 clk_regs[CLK_COUNT];
-	bool reject_main, reject_boot_mux;
+	bool reject_main, reject_boot_mux, stale_main;
 	u32 gpc_cfg_writes;
 	u32 bad_read, bad_bits;
 };
@@ -330,6 +330,8 @@ static u32 clk_reg(u32 reg)
 static u32 nvkm_rd32(struct nvkm_device *d, u32 reg)
 {
 	reg = clk_reg(reg);
+	if (reg == GPC_SEL && d->stale_main)
+		return d->clk_regs[reg] | GP100_TRIM_GPC_NAFLL_SEL_EN;
 	if ((reg == CLK_CFG || reg == GPC_CFG) && (d->clk_regs[reg] & GP100_PLL_CFG_ENABLE))
 		return d->clk_regs[reg] | GP100_PLL_CFG_LOCK;
 	if (reg < ARRAY_SIZE(d->clk_regs))
@@ -839,6 +841,56 @@ static void test_slave_clocks_and_bounds(void)
 	assert(xr == 0 && sr == 0 && xm == 0 && sm == 0);
 }
 
+static void test_gpc_reselect(void)
+{
+	struct nvkm_device d = {};
+	struct gp100_clk clk = {
+		.base.subdev.device = &d, .boot_gpc_khz = 800000, .sppll0_khz = 1600000,
+		.boot_saved = true, .gpc_writable = true, .gpcpll_valid = true,
+		.boot_gpc_mux = GP100_GPC_NAFLL_MUX_NAFLL,
+		.boot_nafll_sel = GP100_TRIM_GPC_NAFLL_SEL_EN,
+	};
+	struct gp100_clk_plan plan = { .m = 1, .n = 100, .p = 1, .khz = 2700000 };
+
+	assert(!gp100_clk_apply_gpcpll_locked(&clk, &plan));
+
+	/* The select write succeeds but its readback still shows main. */
+	d.stale_main = true;
+	assert(gp100_clk_restore_boot_locked(&clk) == -EIO);
+	assert(!(d.clk_regs[GPC_SEL] & GP100_TRIM_GPC_NAFLL_SEL_EN));
+
+	/* The original coefficients alone cannot prove the PLL is selected. */
+	d.stale_main = false;
+	assert(!gp100_clk_apply_gpcpll_locked(&clk, &plan));
+	assert(d.clk_regs[GPC_SEL] & GP100_TRIM_GPC_NAFLL_SEL_EN);
+	assert(d.clk_regs[GPC_CFG] & GP100_PLL_CFG_ENABLE);
+
+	/* A failed park must still block PLL writes on the next restore. */
+	d.bad_read = GPC_DIV;
+	d.bad_bits = GP100_TRIM_GPC_ALT_DIV_EN;
+	d.gpc_cfg_writes = 0;
+	assert(gp100_clk_restore_boot_locked(&clk) == -EIO);
+	assert(gp100_clk_restore_boot_locked(&clk) == -EIO);
+	assert(!d.gpc_cfg_writes);
+	d.bad_bits = 0;
+	assert(!gp100_clk_restore_boot_locked(&clk));
+	assert(d.clk_regs[GPC_CFG] == clk.boot_gpcpll_cfg);
+
+	/* A partial divider restore also invalidates a known ALT rate. */
+	clk.boot_nafll_sel = 0;
+	clk.boot_alt_src = GP100_TRIM_GPC_ALT_SRC_SPPLL0;
+	clk.boot_alt_div = GP100_TRIM_GPC_ALT_DIV_EN | 2;
+	assert(!gp100_clk_park_sppll0_locked(&clk, 6));
+	clk.cur_src = GP100_SRC_SPPLL0;
+	clk.cur_ddiv = 6;
+	d.bad_bits = GP100_TRIM_GPC_ALT_DIV_EN;
+	assert(gp100_clk_restore_boot_locked(&clk) == -EIO);
+	assert(d.clk_regs[GPC_DIV] == clk.boot_alt_div);
+	assert(clk.cur_src != GP100_SRC_SPPLL0);
+	d.bad_bits = 0;
+	assert(!gp100_clk_restore_boot_locked(&clk));
+}
+
 static void test_gpc_restore(bool reject_main)
 {
 	struct nvkm_device d = { .reject_main = reject_main, .reject_boot_mux = reject_main };
@@ -939,6 +991,7 @@ static void test_slave_recovery(bool sys)
 
 int main(void)
 {
+	test_gpc_reselect();
 	test_gpc_restore(false);
 	test_gpc_restore(true);
 	test_slave_recovery(false);
