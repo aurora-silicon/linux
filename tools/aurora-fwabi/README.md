@@ -415,6 +415,17 @@ words and 14 bits in the last word, as in `t6041-sleep.c`). The restore
 tree supplies the enabled IDs. It cannot establish that a source wakes
 the running machine.
 
+The T6040 restore records also describe CPU slots and ATC power words.
+The CPU check verifies each register and enable bit before counting slots
+in cluster order. Both copies of the cluster starts and both slot arrays
+must match. Use restore trees for this check. The running machine can omit
+cores while leaving the remaining start bits at their physical positions.
+
+For each ATC port, the checker takes the SOC-bank offsets by device name
+in the driver's column order (CIO_USB, CIO_PCIE, CIO, PCIE, COMMON). It
+checks the common array separately. The order is driver policy. MiniPMGR
+words belong to a different bank and stay outside these arrays.
+
 Where the DT lists only part of the PMGR, the list comes from the board's
 restore-image ADT instead. `sleep-adt-check.py` (suite `fwabi-sleep-adt`)
 binds those lists to `sleep-adt.json`, which holds per-board lists read from

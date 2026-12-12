@@ -132,6 +132,9 @@ def generated():
             syms.add((f'drivers/soc/apple/{header}', name))
     adt = module('sleep-adt-check')
     boards = json.loads((ROOT / adt.DATA).read_text())['boards']
+    if not adt.check_t6040_topology(ROOT, boards):
+        for name in (*adt.CPU_TABLES, 't6040_atc_words', 't6040_atc_common'):
+            syms.add(('drivers/soc/apple/sleep-t6040.h', name))
     if not adt.check_t6040_wake(ROOT, boards):
         syms.add(('drivers/soc/apple/sleep-t6040.h', 't6040_wake_mask'))
     if not adt.check_t6020_table(ROOT, boards):
@@ -278,6 +281,9 @@ RULES = [
     ('Sleep: named PMGR power-state words', 'linux', r'drivers/soc/apple/sleep-t6040\.h$',
      r'^#define (PS_(?!ACTIVE\b|APCIE_(?:GP|PHY_SW)_CLKGATED\b)[A-Z0-9_]+)[ \t]+0x[0-9a-fA-F]+[ \t]*(?:/\*.*\*/)?$',
      'PLANNED', f'{OWNER}: bind the T6040 block and device name in sleep-adt-check.py NAMED', 'ipsw'),
+    ('Sleep: CPU slots and ATC power words', 'linux', r'drivers/soc/apple/sleep-t6040\.h$',
+     r'^\s*static const u(?:8|16) (t6040_(?:cluster_first_bit|cluster_slots|cpu_start_first_bit|atc_words|atc_common)|slots)\[',
+     'COMPUTED', f'{OWNER}: check the CPU start masks and SOC bank of the restore tree', 'ipsw'),
     ('Sleep: AP wake masks', 'linux', r'drivers/soc/apple/sleep-t6040\.h$',
      r'^static const u32 (t6040_wake_mask)\[',
      'COMPUTED', f'{OWNER}: check all mask words against the PMGR AP wake IDs in sleep-adt.json', 'ipsw'),

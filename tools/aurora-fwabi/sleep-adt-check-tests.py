@@ -58,9 +58,9 @@ def node(props, kids=()):
     return struct.pack('<II', len(props), len(kids)) + b''.join(prop(k, v) for k, v in props) + b''.join(kids)
 
 
-def adt(pmgr, target='J999'):
+def adt(pmgr, target='J999', extra=()):
     return node([('name', b'device-tree\0'), ('target-type', target.encode() + b'\0')],
-                [node([('name', b'arm-io\0')], [pmgr])])
+                [node([('name', b'arm-io\0')], [pmgr]), *extra])
 
 
 def synthetic():
@@ -95,8 +95,8 @@ def regenerate():
         shutil.copy(ROOT / rel, tmp / rel)
     before = (tmp / chk.DATA).read_text()
 
-    def payload(target, pmgr):
-        b = adt(pmgr, target)
+    def payload(target, pmgr, extra=()):
+        b = adt(pmgr, target, extra)
         f = tmp / f'{target}.bin'
         f.write_bytes(b)
         return str(f)
@@ -141,11 +141,34 @@ def regenerate():
         pmgr = grouped(b'pmgr1,t6041\0', words, bad)
         assert chk.from_adt([payload('J614S', pmgr)], 'TEST', tmp) == 1
         assert (tmp / chk.DATA).read_text() == before, 'invalid wake IDs replaced known data'
-    pmgr = grouped(b'pmgr1,t6041\0', words, source(269) + source(32) + source(31))
-    assert chk.from_adt([payload('J614S', pmgr), payload('J614C', pmgr)], 'TEST', tmp) == 0
+    def cpu(cluster, core, index, mask):
+        return node([('name', f'cpu{index}\0'.encode()), ('cluster-id', struct.pack('<I', cluster)),
+                     ('cluster-core-id', struct.pack('<I', core)), ('cpu-id', struct.pack('<I', index)),
+                     ('reg', struct.pack('<I', cluster << 8 | core)),
+                     ('function-enable_core', struct.pack('<III', 0, 0, mask))])
+
+    def pro(children, ports):
+        cpus = node([('name', b'cpus\0')], children)
+        wake = source(269) + source(32) + source(31)
+        pmgr = grouped(b'pmgr1,t6041\0', {**words, **ports}, wake)
+        return payload('J614S', pmgr, [cpus])
+
+    # Deliberately shuffled. Neither the child order nor equal cluster sizes are guaranteed.
+    cores = [cpu(1, 0, 2, 4), cpu(0, 1, 1, 2), cpu(0, 0, 0, 1)]
+    port = {'ATC0_COMMON': (0, 8), 'ATC0_CIO': (0, 16), 'ATC0_PCIE': (0, 24),
+            'ATC0_CIO_PCIE': (0, 32), 'ATC0_CIO_USB': (0, 40), 'ATC0_USB': (3, 8)}
+    for kids, ports in [(cores[1:2], port), (cores + [cpu(1, 1, 3, 4)], port),
+                        (cores, {k: v for k, v in port.items() if k != 'ATC0_CIO_USB'}),
+                        (cores, {}), (cores, {**port, 'ATC0_PCIE': (3, 24)}),
+                        (cores, {**port, 'ATC0_PCIE': (0, 8)})]:
+        assert chk.from_adt([pro(kids, ports)], 'TEST', tmp) == 1
+        assert (tmp / chk.DATA).read_text() == before, 'invalid topology replaced known data'
+    other = payload('J614C', grouped(b'pmgr1,t6041\0', words, source(31)))
+    assert chk.from_adt([pro(cores, port), other], 'TEST', tmp) == 0
     got = json.loads((tmp / chk.DATA).read_text())['boards']
     expected = {k: [[b, hex(o)]] for k, (b, o) in words.items()}
-    assert got['j614s'] == {'build': 'TEST', 'pmgr': 'pmgr1,t6041', 'names': expected, 'wake_ids': [31, 32, 269]}
+    assert got['j614s'] == {'build': 'TEST', 'pmgr': 'pmgr1,t6041', 'names': expected,
+                             'wake_ids': [31, 32, 269], 'cpu_slots': [2, 1], 'atc_words': [[40, 32, 16, 24, 8]]}
     mask = chk.t6040_wake_mask(got['j614s']['wake_ids'])
     # The test clears the last bit of word 0, the first of word 1 and the last valid bit.
     assert mask == [0x7fffffff, 0xfffffffe] + [0xffffffff] * 6 + [0x1fff]
@@ -218,6 +241,18 @@ def m3_gpu_word(t):
 
 def m3_gpu_prefix(t):
     return re.sub(r'\bT6030_PS_GPU_AFR\b(?!_)', 'T6030_PS_AFR', t)
+
+
+def t6040_slots(t):
+    d = json.loads(t)
+    d['boards']['j616s']['cpu_slots'][0] += 1
+    return json.dumps(d)
+
+
+def t6040_atc(t):
+    d = json.loads(t)
+    d['boards']['j614s']['atc_words'][3][0] += 8
+    return json.dumps(d)
 
 
 def t6040_wake_id(t):
@@ -396,6 +431,13 @@ MUTATIONS = {'t6020-omit': (TABLE, t6020_row('')),
              'words-board': (Path(chk.DATA), words_board), 't6050-core': (Path(chk.DATA), t6050_core),
              'm3-gpu-word': (Path(chk.SOC) / 'sleep-t6030.h', m3_gpu_word),
              'm3-gpu-prefix': (Path(chk.SOC) / 'sleep-t6030.h', m3_gpu_prefix),
+             't6040-slots': (Path(chk.DATA), t6040_slots), 't6040-atc': (Path(chk.DATA), t6040_atc),
+             't6040-first': (Path(chk.SOC) / 'sleep-t6040.h', lambda t: t.replace(
+                 't6040_cpu_start_first_bit[] = { 0, 4, 10 }', 't6040_cpu_start_first_bit[] = { 0, 4, 8 }')),
+             't6040-common': (Path(chk.SOC) / 'sleep-t6040.h', lambda t: t.replace(
+                 't6040_atc_common[4] = { 0x390', 't6040_atc_common[4] = { 0x398')),
+             't6040-row': (Path(chk.SOC) / 'sleep-t6040.h', lambda t: t.replace(
+                 't6040_atc_words[4][5]', 't6040_atc_words[4][6]')),
              't6040-wake-id': (Path(chk.DATA), t6040_wake_id),
              't6040-wake-mask': (Path(chk.SOC) / 'sleep-t6040.h', t6040_wake_mask),
              't6040-wake-width': (Path(chk.SOC) / 'sleep-t6040.h', t6040_wake_width),
