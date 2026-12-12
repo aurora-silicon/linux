@@ -805,6 +805,7 @@ static void apple_nvme_test_irq_polled_inflight_waits_late_cqe(struct kunit *tes
 	st.ops.now = apple_nvme_test_late_now;
 	st.ops.delay = apple_nvme_test_late_delay;
 	st.ops.before_relock = apple_nvme_test_late_before_relock;
+	st.ops.arm_timer = apple_nvme_test_late_arm_timer;
 	anv->late_cqe_ops = &st.ops;
 
 	KUNIT_EXPECT_EQ(test, apple_nvme_irq(0, anv), IRQ_HANDLED);
@@ -814,6 +815,9 @@ static void apple_nvme_test_irq_polled_inflight_waits_late_cqe(struct kunit *tes
 	KUNIT_EXPECT_EQ(test, st.ops.wait_iters, APPLE_NVME_LATE_CQE_US);
 	KUNIT_EXPECT_EQ(test, st.ops.lock_roundtrips, 1U);
 	KUNIT_EXPECT_FALSE(test, st.lock_seen_held);
+	KUNIT_EXPECT_EQ(test, st.timer_armed, 1U);
+	KUNIT_EXPECT_EQ(test, ktime_to_us(st.timer_delay),
+			(s64)APPLE_NVME_LATE_CQE_US);
 
 	/* Complete the remaining admin request cleanly before teardown. */
 	apple_nvme_test_post(&anv->adminq, admin_req);
