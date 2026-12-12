@@ -71,13 +71,13 @@ static u64 gen12_pte_encode(dma_addr_t addr,
 		pte |= GEN12_PPGTT_PTE_LM;
 
 	if (pat_index & BIT(0))
-		pte |= GEN12_PPGTT_PTE_PAT0;
+		pte |= GEN8_PPGTT_PTE_PAT0;
 
 	if (pat_index & BIT(1))
-		pte |= GEN12_PPGTT_PTE_PAT1;
+		pte |= GEN8_PPGTT_PTE_PAT1;
 
 	if (pat_index & BIT(2))
-		pte |= GEN12_PPGTT_PTE_PAT2;
+		pte |= GEN8_PPGTT_PTE_PAT2;
 
 	if (pat_index & BIT(3))
 		pte |= MTL_PPGTT_PTE_PAT3;
