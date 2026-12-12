@@ -24,6 +24,48 @@
 };
 
 &{/soc} {
+	atc0_dpin0: displayport@401e50000 {
+		compatible = "apple,t8152-dpin", "apple,dpin";
+		reg = <0x4 0x01e50000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1653 IRQ_TYPE_LEVEL_HIGH>;
+	};
+
+	atc0_dpin1: displayport@401e58000 {
+		compatible = "apple,t8152-dpin", "apple,dpin";
+		reg = <0x4 0x01e58000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1654 IRQ_TYPE_LEVEL_HIGH>;
+	};
+
+	atc1_dpin0: displayport@409e50000 {
+		compatible = "apple,t8152-dpin", "apple,dpin";
+		reg = <0x4 0x09e50000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1724 IRQ_TYPE_LEVEL_HIGH>;
+	};
+
+	atc1_dpin1: displayport@409e58000 {
+		compatible = "apple,t8152-dpin", "apple,dpin";
+		reg = <0x4 0x09e58000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1725 IRQ_TYPE_LEVEL_HIGH>;
+	};
+
+	atc3_dpin0: displayport@411e50000 {
+		compatible = "apple,t8152-dpin", "apple,dpin";
+		reg = <0x4 0x11e50000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1866 IRQ_TYPE_LEVEL_HIGH>;
+	};
+
+	atc3_dpin1: displayport@411e58000 {
+		compatible = "apple,t8152-dpin", "apple,dpin";
+		reg = <0x4 0x11e58000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1867 IRQ_TYPE_LEVEL_HIGH>;
+	};
+
 	/*
 	 * System level cache planes: ADT mcc,t8152 reg[1] (amcc-reg-idx 1,
 	 * one AMCC, amcc-plane-enable-mask 0xf), four planes 0x40000 apart,

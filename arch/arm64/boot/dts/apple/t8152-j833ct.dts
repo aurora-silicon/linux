@@ -7,6 +7,22 @@
 	model = "Apple iMac (J833ct)";
 	compatible = "apple,j833ct", "apple,t8152", "apple,arm-platform";
 	chassis-type = "all-in-one";
+
+	soc {
+		atc2_dpin0: displayport@381e50000 {
+			compatible = "apple,t8152-dpin", "apple,dpin";
+			reg = <0x3 0x81e50000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1795 IRQ_TYPE_LEVEL_HIGH>;
+		};
+
+		atc2_dpin1: displayport@381e58000 {
+			compatible = "apple,t8152-dpin", "apple,dpin";
+			reg = <0x3 0x81e58000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1796 IRQ_TYPE_LEVEL_HIGH>;
+		};
+	};
 };
 
 /*
