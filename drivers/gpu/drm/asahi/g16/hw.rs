@@ -524,13 +524,13 @@ pub(crate) mod t6030 {
         telemetry_protocol: crate::g17::telemetry::Protocol::PSTATE_8MS,
     };
 
-    const LAYOUT: FwLayout = FwLayout {
+    pub(crate) const LAYOUT: FwLayout = FwLayout {
         name: "26B123 G15S",
         segment_vas: &[UPPER, UPPER + 0x60000, UPPER + 0x18c000],
         text_size: 0x60000,
         data_size: 0x134000,
         abi: super::FwAbi::V26B123G15S,
-        initdata: Some(&initdata::G15S_26B123),
+        initdata: &initdata::G15S_26B123,
         scratch: Scratch {
             register: HOST_BLOCK,
             // The G15S scratch window leaves an unmapped guard page at VA +0x14000 while the
@@ -599,17 +599,18 @@ pub(crate) mod t6030 {
     ];
 }
 
-/// T6031 (G15C, M3 Max) on 26B123: admission only. The handoff, the loaded image, the hardware
-/// identity and the shape of the ADT's performance states are known, and [`LAYOUT`] refuses the
-/// start until the rest is. The 14.x firmware stays with the G15 backend, which needs no handoff
-/// marker.
+/// T6031 (G15C, M3 Max), the T6030's start on the 26B123 G15C image. What its four clusters change
+/// is in the InitData ([`initdata::G15C_26B123`]) and in the compute and fragment values of
+/// [`FwAbi::V26B123G15C`](super::FwAbi). The 14.x firmware stays with the G15 backend, which needs
+/// no handoff marker.
 ///
 /// The image is build b000 of `armfw_g15c.im4p` in Apple's 26B123 restore image, the build a J516c
 /// reports as loaded (LC_UUID 72FEEEBD-EBEE-3556-99FE-9CF5922235F2). Its segments have the G15S
 /// image's sizes and its boot-filled records the same shape. `tools/asahi/agx-firmware-digest.py`
 /// prints the digest from the same file.
 pub(crate) mod t6031 {
-    use super::{Config, FirmwareBuild, FwLayout, HwId, Scratch, FW_26B123, HOST_BLOCK, UPPER};
+    use super::super::fw::initdata;
+    use super::{Config, FirmwareBuild, FwLayout, HwId, UPPER};
 
     pub(crate) const CONFIG: Config = Config {
         chip_id: 0x6031,
@@ -649,11 +650,15 @@ pub(crate) mod t6031 {
         prepare_pmp: false,
         // `ps_gfx` in t6031-pmgr.dtsi.
         power_offset: 0x110,
-        // Not known on this GPU, and unused while `LAYOUT` refuses the start.
-        fault_banks: 0,
+        // The two the G15 backend reads at every receipt on a J516c.
+        fault_banks: 2,
+        // The firmware programs the block itself (it is in the register map, unlike G15S's).
         axi2af: false,
-        host_block_zero_order: &[],
+        // The host block holds the same twelve rings in front of the same device-control word
+        // as on T6030, whose start clears these words.
+        host_block_zero_order: super::t6030::CONFIG.host_block_zero_order,
         host_block_ready: false,
+        // The sleep sequence of this GPU is not measured.
         deep_sleep: false,
         sleep_stop: super::SleepStop::Commit,
         sleep_quiet_stop: false,
@@ -671,29 +676,17 @@ pub(crate) mod t6031 {
         telemetry_protocol: crate::g17::telemetry::Protocol::NONE,
     };
 
-    /// Only what identifies the handoff and the image: the rest of a start is not known.
+    /// 26B123 G15C: G15S's segments, start and host block with its own InitData.
     pub(crate) const LAYOUT: FwLayout = FwLayout {
         name: "26B123 G15C",
         segment_vas: &[UPPER, UPPER + 0x60000, UPPER + 0x18c000],
         text_size: 0x60000,
         data_size: 0x134000,
-        abi: super::FwAbi::V26B123G15S,
-        initdata: None,
-        scratch: Scratch {
-            register: HOST_BLOCK,
-            spans: &[],
-            pointer: 0,
-        },
-        powered: None,
-        idle_power_off: false,
-        // Not taken over from the T6030's 26B123 values: the first two differ between T6030 and
-        // T6031 on 14.x (`g15::board::record`, `g15::hw::t6031`), the third was never compared.
-        unmeasured: &[
-            "how HW data takes the four clusters' voltages and the CS and AFR states",
-            "the compute and render register values that scale with the cluster count",
-            "the host block, fault banks and sleep sequence of this GPU",
-        ],
-        ..FW_26B123
+        abi: super::FwAbi::V26B123G15C,
+        initdata: &initdata::G15C_26B123,
+        // `powered` is G15S's: this image records the power state at the same place of the
+        // handoff page. Deep sleep is off (`idle_power_off: false` inherited from `t6030::LAYOUT`).
+        ..super::t6030::LAYOUT
     };
 
     /// What iBoot writes into the 26B123 G15C b000 TEXT it loads: the two header fields, the
@@ -842,7 +835,7 @@ pub(crate) mod t8122 {
         name: "26B123 G15G",
         segment_vas: &[UPPER, UPPER + 0x64000, UPPER + 0x118000],
         data_size: 0xbc000,
-        initdata: Some(&initdata::G15G_26B123),
+        initdata: &initdata::G15G_26B123,
         // The G15 family's 26B123 protocol: the J615 firmware installs root[1] at root + 3
         // pages with 0x403 attributes, the G15S convention, not G16G's.
         abi: super::FwAbi::V26B123G15S,
@@ -934,6 +927,8 @@ pub(crate) enum FwAbi {
     V25G83,
     V26B123,
     V26B123G15S,
+    /// [`Self::V26B123G15S`] with the compute and fragment values of four clusters.
+    V26B123G15C,
 }
 
 impl FwAbi {
@@ -943,7 +938,7 @@ impl FwAbi {
     /// M3 (T8122, J615); the T6030 runs the same firmware interface. HAL200 firmware implies the
     /// launch and does not report it.
     pub(crate) const fn compute_ti_spill_launch(self) -> bool {
-        matches!(self, Self::V26B123G15S)
+        matches!(self, Self::V26B123G15S | Self::V26B123G15C)
     }
 
     /// Offset of the table installed in root[1] after startup, and the
@@ -951,7 +946,7 @@ impl FwAbi {
     pub(crate) const fn live_root_table(self) -> (u64, u64) {
         match self {
             Self::V25G83 | Self::V26B123 => (4 * PAGE, 0x00200000000004cb),
-            Self::V26B123G15S => (3 * PAGE, 0x403),
+            Self::V26B123G15S | Self::V26B123G15C => (3 * PAGE, 0x403),
         }
     }
 }
@@ -1053,9 +1048,8 @@ pub(crate) struct FwLayout {
     pub(crate) data_size: u64,
     /// The firmware ABI of the builds this layout holds.
     pub(crate) abi: FwAbi,
-    /// InitData wire layout, including the version word of this firmware image; `None` until
-    /// known, which refuses the firmware.
-    pub(crate) initdata: Option<&'static super::fw::initdata::Layout>,
+    /// InitData wire layout, including the version word of this firmware image.
+    pub(crate) initdata: &'static super::fw::initdata::Layout,
     pub(crate) scratch: Scratch,
     /// Every leaf the boot loader builds in the firmware's own page tables, in VA order, and
     /// the only leaves cold admission accepts (none: the firmware builds its own tree at
@@ -1089,9 +1083,6 @@ impl FwLayout {
     /// firmware can be started.
     pub(crate) fn unknown(&self) -> impl Iterator<Item = &'static str> {
         [
-            self.initdata
-                .is_none()
-                .then_some("the InitData version, HW data and register map the firmware takes"),
             self.leaves
                 .is_none()
                 .then_some("the leaves the boot loader builds in the firmware page tables"),
@@ -1105,7 +1096,6 @@ impl FwLayout {
         ]
         .into_iter()
         .flatten()
-        .chain(self.unmeasured.iter().copied())
     }
 }
 
@@ -1118,7 +1108,7 @@ pub(crate) const FW_25G83: FwLayout = FwLayout {
     text_size: 0x60000,
     data_size: 0x13c000,
     abi: FwAbi::V25G83,
-    initdata: Some(&super::fw::initdata::V25G83),
+    initdata: &super::fw::initdata::V25G83,
     scratch: T8132_SCRATCH,
     leaves: Some(&[
         Leaves {
@@ -1183,7 +1173,7 @@ pub(crate) const FW_26B123: FwLayout = FwLayout {
     text_size: 0x64000,
     data_size: 0xd8000,
     abi: FwAbi::V26B123,
-    initdata: Some(&super::fw::initdata::V26B123),
+    initdata: &super::fw::initdata::V26B123,
     scratch: T8132_SCRATCH,
     // The firmware builds its own tree at start; admit only an empty tree.
     leaves: Some(&[]),
@@ -1570,8 +1560,9 @@ pub(crate) mod sizes {
     const _: () = assert!(WARM_PB_SLOTS >= BASE_PB_SLOTS);
     const _: () = assert!(MAX_VM_PB_SLOTS >= BASE_PB_SLOTS && MAX_VM_PB_SLOTS <= 6);
     const _: () = assert!(PB_SLOTS <= 32);
-    const _: () =
-        assert!(super::client::compute_context(1) + 0x40000 <= super::client::render_base(4));
+    const _: () = assert!(
+        super::client::compute_context(1) + CONTEXT_STORE_MAX <= super::client::render_base(4)
+    );
     const _: () =
         assert!(super::client::render_descriptor(3) + 0x4000 <= super::client::FS_WORK_PAGE);
     const _: () =
@@ -1625,6 +1616,9 @@ pub(crate) mod sizes {
     /// hardware UMA slots, compute only behind its own VM's work, while cold `InitBM` renders
     /// and recovery paths drain. Bounded by channel ahead limit (`AHEAD_RECORDS = 128`).
     pub(crate) const FLIGHTS: usize = 64;
+    /// The largest context store of a compute unit (four clusters), which every unit's interval
+    /// has room for.
+    pub(crate) const CONTEXT_STORE_MAX: u64 = 0x80000;
     /// Retained compute units per VM at most. Non-SCS compute VMs share one UMA descriptor,
     /// pool, and hardware UMA slot (`1..=32`) across all units, so unit count is bounded by
     /// the 26B123 compute work ring (`(COMPUTE_UNITS - 1) * MAX_COMPUTE_RING_ENTRIES < 256`,
@@ -1651,9 +1645,9 @@ pub(crate) mod sizes {
             <= super::client::EXT_COMPUTE_REC_BASE
     );
     const _: () =
-        assert!(super::client::compute_context(2) + 0x40000 <= super::client::compute_preempt(3));
+        assert!(super::client::compute_context(2) + CONTEXT_STORE_MAX <= super::client::compute_preempt(3));
     const _: () = assert!(
-        super::client::compute_context(COMPUTE_UNITS as u64 - 1) + 0x40000
+        super::client::compute_context(COMPUTE_UNITS as u64 - 1) + CONTEXT_STORE_MAX
             <= super::client::scs_compute_records(0)
     );
     const _: () = assert!(SCS_COMPUTE_UNITS <= COMPUTE_UMA_SLOTS);
@@ -1690,7 +1684,7 @@ pub(crate) mod sizes {
     const _: () = assert!(
         super::client::scs_compute_records(SCS_COMPUTE_UNITS as u64 - 1)
             + super::client::COMPUTE_CONTEXT_OFF
-            + 0x40000
+            + CONTEXT_STORE_MAX
             <= super::client::scs_compute_records(SCS_COMPUTE_UNITS as u64)
             && super::client::scs_compute_records(SCS_COMPUTE_UNITS as u64)
                 <= super::client::PB_HEAP

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 
-//! Classic GPU support for T8132 G16G (25G83 and 26B123), T6030 G15S (26B123) and T8122 G15G
-//! (26B123). T6031 G15C (26B123) is admitted and not started yet (see [`hw::t6031`]).
+//! Classic GPU support for T8132 G16G (25G83 and 26B123), T6030 G15S, T6031 G15C and T8122 G15G
+//! (26B123).
 //!
 //! Classic firmware uses one ring per engine (TA, FS, compute) and expresses ordering through
 //! in-ring barrier records that wait on another queue's stamp, unlike the G17 kick-ring/QID
@@ -981,11 +981,13 @@ impl Firmware {
             let compute_cmds = resources::ComputeCmds::new()?;
             let render_uma_pool = resources::RenderUmaPool::new()?;
             let pb_record_pool = resources::PbRecordPool::new()?;
+            let compute_layout = booted.init.abi.compute();
             let private_factory = booted.objects.private_factory(
                 render_cmds,
                 compute_cmds,
                 render_uma_pool,
                 pb_record_pool,
+                compute_layout,
             );
             let graph = graph::Graphs::finish(dev, graph_session, &private_factory)?;
             let slot = KBox::<Firmware>::new_uninit(GFP_KERNEL)?;

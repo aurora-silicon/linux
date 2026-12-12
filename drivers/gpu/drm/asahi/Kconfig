@@ -27,7 +27,7 @@ config DRM_ASAHI
 	  be called aurora. It keeps "asahi" as a module alias.
 
 config DRM_ASAHI_G16
-	bool "Apple M4 (G16G) and M3 Pro (G15S 27.2) support"
+	bool "Apple M4 (G16G) and M3 Pro/Max (G15S, G15C 27.2) support"
 	depends on DRM_ASAHI && ARM64
 	depends on DRM_APPLE=y || (DRM_APPLE=m && DRM_ASAHI=m)
 	depends on DRM_APPLE_DCP_T8132
@@ -37,12 +37,11 @@ config DRM_ASAHI_G16
 	default y
 	help
 	  Shared backend for the M4 (T8132) GPU on firmware 25G83 or
-	  26B123 and the M3 Pro (T6030) GPU on 26B123. The boot loader
-	  leaves the firmware loaded and publishes its handoff. A native
-	  display, if handed over, starts before the GPU. T8132 also
-	  retains its PMP supplier. The firmware session is retained until
-	  reboot and stays running across suspend-to-idle. The M3 Max
-	  (T6031) GPU is checked on 26B123 and not started yet.
+	  26B123 and the M3 Pro (T6030) and M3 Max (T6031) GPUs on
+	  26B123. The boot loader leaves the firmware loaded and publishes
+	  its handoff. A native display, if handed over, starts before the
+	  GPU. T8132 also retains its PMP supplier. The firmware session is
+	  retained until reboot and stays running across suspend-to-idle.
 	  A rendering VM pins about 0.7 GiB. An aborted receipt disables
 	  that command class until reboot.
 

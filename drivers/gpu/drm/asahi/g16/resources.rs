@@ -1096,7 +1096,7 @@ impl ComputeArena {
         let cmds = factory.compute_cmds(hw_slot)?;
         let mut objects = factory.objects(vm);
         let unit = if shared_uma {
-            ComputeSlot::new_shared_in(&mut objects, local as u64, &cmds)?
+            ComputeSlot::new_shared_in(&mut objects, factory, local as u64, &cmds)?
         } else {
             ComputeSlot::new_in(
                 &mut objects,
