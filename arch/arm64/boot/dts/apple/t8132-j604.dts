@@ -14,6 +14,7 @@
 #include "t8132.dtsi"
 #include "t8132-laptop.dtsi"
 #include "t8132-atc23.dtsi"
+#include "t8132-hdmi-pcon.dtsi"
 #include "t8132-apcie-port2.dtsi"
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/spmi/spmi.h>
@@ -131,6 +132,23 @@
  */
 &framebuffer0 {
 	/delete-property/ power-domains;
+};
+
+&i2c0 {
+	status = "okay";
+};
+
+&i2c4 {
+	status = "okay";
+};
+
+/* The Air policy keeps the HDMI and card reader buses off. */
+&ps_i2c0 {
+	status = "okay";
+};
+
+&ps_i2c4 {
+	status = "okay";
 };
 
 &sound_jack {

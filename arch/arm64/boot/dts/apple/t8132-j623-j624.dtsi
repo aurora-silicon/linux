@@ -53,6 +53,10 @@
 	panel = <&fb_panel>;
 };
 
+&i2c3 {
+	status = "okay";
+};
+
 &aop_audio {
 	/* The microphones on LEAP, the jack on base-ns TX2 and RX2 (guessed). */
 	dmas = <&admac0 1>, <&admac1 4>, <&admac1 5>;

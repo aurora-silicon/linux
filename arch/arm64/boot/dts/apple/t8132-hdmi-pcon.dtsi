@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/* I2C control endpoint of the HDMI converter on J604 and J773g. */
+
+&i2c0 {
+	display-converter@8 {
+		compatible = "apple,t8132-display-pcon", "apple,display-pcon";
+		reg = <0x8>;
+	};
+};

@@ -980,7 +980,7 @@
 
 		serial0: serial@3ad200000 {
 			compatible = "apple,s5l-uart";
-			reg = <0x3 0xad200000 0x0 0x1000>;
+			reg = <0x3 0xad200000 0x0 0x4000>;
 			reg-io-width = <4>;
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 1046 IRQ_TYPE_LEVEL_HIGH>;
