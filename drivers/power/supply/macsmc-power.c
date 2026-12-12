@@ -76,7 +76,8 @@
 /* CHIE: bit 3 (0x08) cuts external power inflow on modern Apple Silicon SMC */
 #define CHIE_INFLOW_OFF			BIT(3)
 #define CHWA_FIXED_END_THRESHOLD	80
-#define CHWA_PROP_WRITE_THRESHOLD	95
+/* Round to the nearer of the fixed limit and 100%. Keep the limit on a tie. */
+#define CHWA_END_MIDPOINT		((CHWA_FIXED_END_THRESHOLD + 100) / 2)
 
 #define MACSMC_MAX_BATT_PROPS		50
 #define MACSMC_MAX_AC_PROPS		10
@@ -969,22 +970,13 @@ static int macsmc_battery_set_charge_property(struct macsmc_power *power,
 {
 	lockdep_assert_held(&power->charge_lock);
 
-	if ((psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD ||
-	     psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD) &&
-	    (val->intval < 0 || val->intval > 100))
-		return -EINVAL;
-
 	switch (psp) {
 	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
 		return macsmc_battery_set_charge_behaviour(power, val->intval);
-	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
-		/*
-			* Ignore, we allow writes so userspace isn't confused but this is
-			* not configurable independently, it always is end - 5 or 100 depending
-			* on the end_threshold setting.
-			*/
-		return 0;
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+		if (val->intval < 0 || val->intval > 100)
+			return -EINVAL;
+
 		if (power->has_chls) {
 			u16 kval;
 			int ret;
@@ -1013,7 +1005,7 @@ static int macsmc_battery_set_charge_property(struct macsmc_power *power,
 			return apple_smc_write_u16(power->smc, SMC_KEY(CHLS), kval);
 		} else if (power->has_chwa) {
 			return apple_smc_write_flag(power->smc, SMC_KEY(CHWA),
-							val->intval <= CHWA_PROP_WRITE_THRESHOLD);
+						    val->intval <= CHWA_END_MIDPOINT);
 		} else {
 			return -EINVAL;
 		}
@@ -1043,8 +1035,8 @@ static int macsmc_battery_property_is_writeable(struct power_supply *psy,
 	switch (psp) {
 	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
 		return true;
-	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+		/* The start threshold follows the end threshold on both keys. */
 		return power->has_chwa || power->has_chls;
 	default:
 		return false;
