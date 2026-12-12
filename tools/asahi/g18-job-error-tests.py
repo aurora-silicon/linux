@@ -180,6 +180,11 @@ fn compute() {
     let memory = |job: Option<ApplicationCompute>, process: bool, armed: bool| G18FirmwareMemory {
         compute: ComputeMemory { process }, application_compute: job.map(Box::new), scheduler: Scheduler { armed } };
     assert!(memory(Some(idle()), false, true).application_compute_unpublished(), "a retired idle owner is unpublished");
+    let mut cached = idle();
+    let alias_data = Rc::new(RefCell::new(vec![0u8; 64]));
+    cached.aliases.push(mmu::KernelMapping::new(&mmu::Vm { id: 1 }, 0x70_4200_0000, mmu::Prot::Rw, &alias_data), GFP_KERNEL).unwrap();
+    assert!(memory(Some(cached), false, true).application_compute_unpublished(),
+        "a retired idle owner retaining cached same-VM aliases stays unpublished");
     assert!(memory(None, false, false).application_compute_unpublished(), "before the owner exists nothing is armed");
     for (name, m) in [
         ("bound process", memory(Some(idle()), true, true)),
@@ -254,6 +259,8 @@ MUTATIONS = {
     'compute-ignores-process': sub('self.compute.unpublished_idle() && match', 'match'),
     'compute-unbuilt-always': sub('None => self.scheduler.binding(0).is_err(),', 'None => true,'),
     'compute-ignores-previous-pool': sub('&& job.previous_pool.is_none() ', ''),
+    'compute-rejects-cached-aliases': sub('Some(job) => job.retired && job.guard.is_none()',
+                                          'Some(job) => job.retired && job.guard.is_none() && job.aliases.is_empty()'),
 }
 
 
