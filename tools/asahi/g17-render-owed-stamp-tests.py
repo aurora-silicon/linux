@@ -288,6 +288,9 @@ mod module_parameters {
 
 mod g17 {
     pub(crate) fn now_ns() -> u64 { crate::now_ns() }
+    pub(crate) mod context {
+        pub(crate) type WorkStateLease = crate::WorkState;
+    }
     pub(crate) mod pairs {
         pub(crate) fn render_heavy_run(run: u8, _start: u64, _end: u64) -> u8 { run }
         pub(crate) fn sustained(_run: u8) -> bool { false }
@@ -351,6 +354,7 @@ impl VmStatus {
 pub struct WorkState { drained: Cell<bool> }
 impl WorkState {
     fn drained(&self) -> Result<bool> { Ok(self.drained.get()) }
+    fn pin_until_stop(&self) {}
 }
 
 /// The admission record of a render: which transitions it saw, each under the render lock.
@@ -371,7 +375,7 @@ pub struct Completion {
     status: Arc<VmStatus>,
     render: RenderSlot,
     slot: Cell<Option<u8>>,
-    work: WorkState,
+    work: Arc<WorkState>,
     class: Cell<Option<recovery::Class>>,
     interrupted: Cell<bool>,
     blamed: Cell<bool>,
@@ -388,7 +392,7 @@ impl Completion {
             status,
             render: RenderSlot(RefCell::new(Some(RenderLease::default()))),
             slot: Cell::new(Some(slot)),
-            work: WorkState { drained: Cell::new(drained) },
+            work: Arc::new(WorkState { drained: Cell::new(drained) }),
             class: Cell::new(None),
             interrupted: Cell::new(false),
             blamed: Cell::new(false),
@@ -402,7 +406,7 @@ impl Completion {
     }
     fn status(&self) -> &Arc<VmStatus> { &self.status }
     fn render_slot(&self) -> Option<u8> { self.slot.get() }
-    fn work_state(&self) -> Result<&WorkState> { Ok(&self.work) }
+    fn work_state(&self) -> Result<Arc<WorkState>> { Ok(self.work.clone()) }
     fn spared(&self) -> bool { self.class.get() == Some(recovery::Class::Spared) }
     fn guilty(&self) -> bool { self.class.get() == Some(recovery::Class::Guilty) }
     fn class(&self) -> Option<recovery::Class> { self.class.get() }
@@ -478,6 +482,7 @@ impl Context {
     fn vm(&self) -> &Vm { &self.vm }
     // No closed failed context awaits its kill in these cases (`Context::kill_pending`).
     fn kill_pending(&self) -> bool { false }
+    fn note_stampless_drain(&self) {}
     fn id(&self) -> u32 { self.id }
 }
 
@@ -946,6 +951,7 @@ mod tests {
             abandoned_since: None,
             stamp_wait_since: None,
             stamps_owed: false,
+            stamps_owed_work: None,
             render_cache_recorded: false,
         }).ok().unwrap();
         packet
@@ -1735,7 +1741,8 @@ MUTATIONS = {
          '                if at != 0 {\n                    return Ok(false);\n                }'),
     ],
     'retire-pops-behind-owed': [
-        ('        if stampless || at != 0 {', '        if stampless {'),
+        ('        if stampless || at != 0 {\n            // The pass record is no witness',
+         '        if stampless {\n            // The pass record is no witness'),
     ],
     'retire-observed-rejects-step': [
         ('            if at == 0 && observed.as_ref().is_some_and(|observed| observed.ticket != front.ticket)',
