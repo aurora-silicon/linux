@@ -8,12 +8,14 @@
  * The input holds tightly packed frames: Y rows, then CbCr rows. Each frame
  * is copied into a driver buffer once; encoding then loops over them, so
  * the reported rate excludes file I/O. With -o, frame K of the first loop is
- * written to outdir/frame-K.prores.
+ * published by replacing outdir/frame-K.prores with a private file.
+ * Use a fresh directory so skipped frames cannot be mistaken for new ones.
  */
 #include <errno.h>
 #include <fcntl.h>
 #include <getopt.h>
 #include <linux/videodev2.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -108,6 +110,48 @@ static int dqbuf(enum v4l2_buf_type type, size_t *used, uint32_t *flags)
 	return b.index;
 }
 
+static void save_frame(const char *dir, unsigned int index, const void *data, size_t size)
+{
+	char name[512], tmp[sizeof(name) + sizeof(".XXXXXX")];
+	int len, out, err = 0;
+	FILE *file;
+
+	len = snprintf(name, sizeof(name), "%s/frame-%04u.prores", dir, index);
+	if (len < 0)
+		die(dir);
+	if ((size_t)len >= sizeof(name)) {
+		errno = ENAMETOOLONG;
+		die(dir);
+	}
+
+	memcpy(tmp, name, len);
+	memcpy(tmp + len, ".XXXXXX", sizeof(".XXXXXX"));
+	out = mkstemp(tmp);
+	if (out < 0)
+		die(name);
+	file = fdopen(out, "wb");
+	if (!file) {
+		err = errno;
+		close(out);
+		goto fail;
+	}
+
+	errno = 0;
+	if (fwrite(data, 1, size, file) != size)
+		err = errno ? errno : EIO;
+	if (fclose(file) && !err)
+		err = errno;
+	if (!err) {
+		if (!rename(tmp, name))
+			return;
+		err = errno;
+	}
+fail:
+	unlink(tmp);
+	errno = err;
+	die(name);
+}
+
 int main(int argc, char **argv)
 {
 	const char *dev = "/dev/video0", *in = NULL, *outdir = NULL, *fmtname = "nv16";
@@ -145,6 +189,10 @@ int main(int argc, char **argv)
 	else if (!strcmp(fmtname, "nv24")) { fourcc = V4L2_PIX_FMT_NV24; bpp = 1; chroma_mul = 2; }
 	else if (!strcmp(fmtname, "p416")) { fourcc = V4L2_PIX_FMT_P416; bpp = 2; chroma_mul = 2; }
 	else return fprintf(stderr, "bad format\n"), 2;
+
+	/* Let buffered writes report EFBIG so we can remove the temporary file. */
+	if (outdir && signal(SIGXFSZ, SIG_IGN) == SIG_ERR)
+		die("signal");
 
 	frame_bytes = (size_t)w * h * bpp * (1 + chroma_mul);
 	infd = open(in, O_RDONLY);
@@ -213,15 +261,7 @@ int main(int argc, char **argv)
 		if (((cap_flags | out_flags) & V4L2_BUF_FLAG_ERROR) || !used) {
 			errors++;
 		} else if (outdir && done < frames) {
-			char name[512];
-			FILE *o;
-
-			snprintf(name, sizeof(name), "%s/frame-%04u.prores", outdir, done);
-			o = fopen(name, "wb");
-			if (!o || fwrite(dst[di].ptr, 1, used, o) != used)
-				die(name);
-			if (fclose(o))
-				die(name);
+			save_frame(outdir, done, dst[di].ptr, used);
 		}
 		coded_total += used;
 		done++;
