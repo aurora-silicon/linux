@@ -1342,3 +1342,57 @@ int main(void)
     return 0;
 }
 '''
+
+
+def hdmi_extensions(root):
+    """AFKv2 replies with a CTA HDMI Forum extension override and LPCM SAD."""
+    base = root / 'drivers/gpu/drm/apple'
+    codec = (base / 'afkv2-codec.h').read_text()
+    edid = (base / 'epic/dpavserv-edid.h').read_text()
+    unit = r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdint.h>
+#include <string.h>
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef uint64_t u64;
+"""
+    for name in ('u32 afkv2_get32', 'u64 afkv2_get64', 'void afkv2_put32', 'void afkv2_put64'):
+        unit += block(codec, 'static inline ' + name + '(') + '\n'
+    unit += '\n'.join(line for line in edid.splitlines() if not line.startswith('#include'))
+    return unit + r"""
+static void checksum(u8 *block)
+{
+    block[127] = 0;
+    for (int i = 0; i < 127; i++)
+        block[127] -= block[i];
+}
+
+int main(void)
+{
+    u8 reply[DPAV_EDID_HEADER_SIZE + EDID_LEADING_DATA_SIZE + 384] = {};
+    u8 *base = reply + DPAV_EDID_HEADER_SIZE + EDID_LEADING_DATA_SIZE;
+    size_t size = 0;
+
+    afkv2_put64(reply, EDID_BUF_SIZE);
+    assert(dpavserv_edid_size(reply, sizeof(reply), &size) == -ENODATA);
+    afkv2_put64(reply + 32, EDID_LEADING_DATA_SIZE + 384);
+    memset(base + 1, 255, 6);
+    base[126] = 1;
+    memcpy(base + 128, (u8[]){2, 3, 7, 0, 0xe2, 0x78, 2}, 7);
+    memcpy(base + 256, (u8[]){2, 3, 8, 0x40, 0x23, 9, 7, 1}, 8);
+    for (int i = 0; i < 3; i++)
+        checksum(base + 128 * i);
+    assert(!dpavserv_edid_size(reply, sizeof(reply), &size) && size == 384);
+    for (size_t i = 0; i < sizeof(reply); i++)
+        assert(dpavserv_edid_size(reply, i, &size) == -EIO);
+    base[261] ^= 1;
+    assert(dpavserv_edid_size(reply, sizeof(reply), &size) == -EIO);
+    base[261] ^= 1;
+    base[126] = 3;
+    checksum(base);
+    assert(dpavserv_edid_size(reply, sizeof(reply), &size) == -EIO);
+    return 0;
+}
+"""
