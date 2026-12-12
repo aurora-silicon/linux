@@ -31,7 +31,10 @@ typedef uint64_t resource_size_t;
 #define LMEM_BAR 2
 #define IORESOURCE_MEM_NONPOSTED (1UL << 7)
 #define TTM_PL_FLAG_CONTIGUOUS (1U << 0)
-#define MAX_PTE_PER_SDI 64U
+#define MAX_PREEMPTDISABLE_TRANSFER (8U << 20)
+#define XE_WARN_ON(cond) assert(!(cond))
+#define DIV_U64_ROUND_UP(n, d) DIV_ROUND_UP(n, d)
+#define ALIGN_DOWN(n, a) ((n) & ~((a) - 1))
 #define MI_STORE_DATA_IMM 0x20000000U
 #define MI_SDI_NUM_QW(n) ((n) * 2U)
 #define DIV_ROUND_UP(n, d) (((n) + (d) - 1) / (d))
@@ -231,6 +234,26 @@ static void test_16k_assumptions(void)
 	assert(test_query_min_alignment(&xe) == SZ_64K);
 }
 
+static void test_sram_cmd_size(void)
+{
+	/* 382 host pages need 1528 PTEs, split as 508 + 508 + 508 + 4. */
+	assert(pte_update_cmd_size(382 * PAGE_SIZE) == 2 * 1528 + 3 * 4);
+	for (u64 size = PAGE_SIZE; size <= MAX_PREEMPTDISABLE_TRANSFER; size += PAGE_SIZE) {
+		u32 remaining = size / XE_PAGE_SIZE;
+		u32 dwords = 0;
+
+		while (remaining) {
+			u32 chunk = min(remaining, MAX_PTE_PER_SDI);
+
+			chunk -= chunk % (PAGE_SIZE / XE_PAGE_SIZE);
+			assert(chunk);
+			dwords += 3 + 2 * chunk;
+			remaining -= chunk;
+		}
+		assert(pte_update_cmd_size(size) == dwords);
+	}
+}
+
 static void test_nonposted_bar(void)
 {
 	struct pci_dev pdev = { 0 };
@@ -262,6 +285,7 @@ static void test_nonposted_bar(void)
 int main(void)
 {
 	test_16k_assumptions();
+	test_sram_cmd_size();
 	test_nonposted_bar();
 	puts("xe-16k-nonposted: pass");
 	return 0;
