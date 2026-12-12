@@ -136,14 +136,12 @@ void iomfb_test_edr_prepare_v13_5(struct apple_dcp *dcp,
 #endif
 
 /*
- * Desktop 26.6 (A469) and 27.x (27.0 A479, 27.2 A529) take an 8-byte client
- * identity and return a 4-byte status for abort_swaps_dcp instead of the
- * 20/20-byte io_user_client layout used on 12.3 and 13.3. Leave 14.7 on the
- * 20/20-byte structs until its sizes are recorded in dcp-fw-facts.json and
- * verified on 14.7 hardware.
+ * The classic 14.7 template, desktop 26.6 and 27.x pass only the client
+ * address and get a status back. The method tag alone is ambiguous.
+ * 13.3 and 14.7 both use A467 but 13.3 still uses io_user_client.
  */
 #define DCP_FW_SHORT_ABORT_SWAPS(ver) \
-	(DCP_FW_DESKTOP_26(ver) || \
+	((ver) == DCP_FW_VERSION(14, 7, 0) || DCP_FW_DESKTOP_26(ver) || \
 	 (((ver) & ~DCP_FW_DESKTOP) >= DCP_FW_VERSION(27, 0, 0)))
 
 #if DCP_FW_SHORT_ABORT_SWAPS(DCP_FW_VER)

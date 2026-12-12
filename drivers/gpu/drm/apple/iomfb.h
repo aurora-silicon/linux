@@ -531,7 +531,7 @@ struct dcp_get_mode_info_resp_v26_6 {
 	u8 opaque[0x74];
 } __packed;
 
-/* Desktop 26.6 (A469), 27.0 (A479), and 27.2 (A529) take the bare client identity. */
+/* Classic 14.7, desktop 26.6 and 27.x take the bare client identity. */
 struct iomfb_abort_swaps_dcp_req_v26_6 {
 	u64 client;
 } __packed;
