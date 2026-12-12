@@ -69,6 +69,60 @@ struct iomfb_scanout_h17p {
 	struct drm_framebuffer *fb[SWAP_SURFACES];
 	/* On iomfb.dropped while the firmware may still read a dropped present. */
 	struct list_head link;
+	/*
+	 * On iomfb.dropped: per slot, the stopped peer engines that may still
+	 * read its framebuffer, as BIT() of their DCP index
+	 * (iomfb_peer_stopped_h17p()), and the slots kept only for them, which
+	 * the owner's own completions are done with.
+	 */
+	u8 peer_held[SWAP_SURFACES];
+	u32 peer_only;
+};
+
+/*
+ * The framebuffers a commit shows on a firmware 27 or H17P CRTC, counted in
+ * the budget of their slots from the commit's swap until its present starts
+ * (dcp_reserve_scanout()). Referenced.
+ */
+struct iomfb_reservation {
+	/* On iomfb.reserved, under iomfb.lock */
+	struct list_head link;
+	/* On apple_atomic_state.reservations until the commit's flush takes it */
+	struct list_head commit_link;
+	struct apple_dcp *dcp;
+	struct drm_framebuffer *fb[SWAP_SURFACES];
+};
+
+/*
+ * What a queued present reads of its atomic commit, copied in the commit tail
+ * before hw_done. The next commit on the CRTC takes over this commit's new
+ * plane and CRTC states when it swaps its own in, and frees them when it is
+ * done, which can be before the queued present starts.
+ */
+struct iomfb_atomic_input {
+	/* Slots of the commit's planes on the CRTC, before or after it */
+	u32 slots;
+	/* Of these, the slots whose new plane is on the CRTC and visible with a framebuffer */
+	u32 shown;
+	/* The visible framebuffer of each slot, referenced, and its surface */
+	struct drm_framebuffer *fb[SWAP_SURFACES];
+	struct dcp_surface surf[SWAP_SURFACES];
+	struct dcp_rect src_rect[SWAP_SURFACES];
+	struct dcp_rect dst_rect[SWAP_SURFACES];
+	u64 iova[SWAP_SURFACES];
+	/* The primary plane is in the commit, on the CRTC and visible with a framebuffer */
+	bool primary_shown;
+	/* Of the new CRTC state, and the mode the output scans out (dcp_crtc_phys_mode()) */
+	struct drm_display_mode mode;
+	struct drm_display_mode phys_mode;
+	bool enable;
+	bool active;
+	bool planes_changed;
+	bool color_mgmt_changed;
+	bool has_ctm;
+	struct drm_color_ctm ctm;
+	/* Referenced */
+	struct drm_crtc_commit *commit;
 };
 
 /* One operation, including all of its nested replies and present completion. */
@@ -1836,10 +1890,43 @@ struct apple_dcp {
 		struct iomfb_scanout_h17p *scanout;
 		struct iomfb_scanout_h17p *next_scanout;
 		/*
-		 * Presents the firmware dropped, until it completes a later one:
-		 * at most one per present retired in present_state_h17p.
+		 * Scanouts the firmware may still read: of presents it dropped, and
+		 * those a present completed without being displayed replaced. Kept
+		 * until displayed presents replace their slots; at most
+		 * IOMFB_DROPPED_MAX per slot for the owner, and for each peer
+		 * engine, with the other scanouts (iomfb_slot_fits_h17p()).
 		 */
 		struct list_head dropped;
+		/* Of commits swapped in whose presents have not started (dcp_reserve_scanout()) */
+		struct list_head reserved;
+		/*
+		 * Slots commits found full, to be sent again or cleared by a
+		 * brightness-only present (iomfb_clear_start()), and that
+		 * present while it is queued
+		 */
+		u32 clear_slots;
+		struct iomfb_transaction *clear;
+		/* The swap ID and the slots of the last present sent (iomfb_present_sent_h17p()) */
+		u32 sent_swap_id;
+		u32 sent_slots;
+		/*
+		 * The peer engine of a firmware 27 pair that present was sent to
+		 * as well, as BIT() of its DCP index; 0 for the owner alone
+		 */
+		u8 sent_peer;
+		/*
+		 * Every peer engine sent a paired present since the last pair
+		 * stop, as BIT() of its DCP index (all bits for an index that
+		 * does not fit). A peer can be forgotten without a stop (a
+		 * crash), and the stop holds for all of them.
+		 */
+		u8 sent_peers;
+		/*
+		 * The copy the H17G flush, which sends its present at once, makes of
+		 * its commit (iomfb_flush()). The commits on the CRTC flush one after
+		 * the other, and the flush is done with it when it returns.
+		 */
+		struct iomfb_atomic_input flush_input;
 	} iomfb;
 	/* Hardirq, resume and expiry share one generation under this lock. */
 	spinlock_t hdmi_presence_lock;
@@ -2053,13 +2140,22 @@ void iomfb_scanout_complete_h17p(struct apple_dcp *dcp, bool shown);
 void iomfb_present_backlight_h17p(struct apple_dcp *dcp);
 void iomfb_present_matrix_h17p(struct apple_dcp *dcp);
 bool iomfb_present_brightness_only_h17p(struct apple_dcp *dcp);
-bool iomfb_present_complete_h17p(struct apple_dcp *dcp, bool shown);
+void iomfb_present_sent_h17p(struct apple_dcp *dcp,
+			     const struct dcp_swap_submit_req_h17p *request,
+			     const struct apple_dcp *peer);
+void iomfb_peer_stopped_h17p(struct apple_dcp *dcp,
+			     const struct apple_dcp *peer,
+			     struct iomfb_scanout_h17p **spare);
+bool iomfb_present_complete_h17p(struct apple_dcp *dcp, u32 swap_id, bool shown);
 void iomfb_present_failed_h17p(struct apple_dcp *dcp);
 bool iomfb_retire_dropped_present_h17p(struct apple_dcp *dcp, u64 *attachment);
 bool iomfb_retire_stalled_present_h17p(struct apple_dcp *dcp);
 bool iomfb_uses_queue(struct apple_dcp *dcp);
 bool iomfb_present_lost(struct apple_dcp *dcp, bool poweroff);
 void iomfb_present_begun_h17p(struct apple_dcp *dcp, u64 attachment);
+int iomfb_atomic_input_get(struct iomfb_atomic_input *in, struct drm_crtc *crtc,
+			   struct drm_atomic_commit *commit);
+void iomfb_atomic_input_put(struct iomfb_atomic_input *in);
 bool iomfb_end_unplugged_session_h17p(struct apple_dcp *dcp);
 void iomfb_watch_unplugged_present_h17p(struct apple_dcp *dcp);
 bool iomfb_present_has_surface_h17p(const struct dcp_swap_submit_req_h17p *request);

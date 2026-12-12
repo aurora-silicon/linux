@@ -1321,7 +1321,7 @@ static void v27_ox_wire_present(struct v27_ox_wire *w)
 	struct apple_dcp *dcp = &w->dcp;
 
 	mutex_lock(&dcp->iomfb.lock);
-	iomfb_present_complete_h17p(dcp, true);
+	iomfb_present_complete_h17p(dcp, 0, true);
 	iomfb_enqueue_opaque_x(dcp);
 	mutex_unlock(&dcp->iomfb.lock);
 	schedule_work(&dcp->iomfb.work);

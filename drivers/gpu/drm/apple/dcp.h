@@ -20,6 +20,8 @@ struct apple_atomic_state {
 	struct drm_atomic_commit base;
 	/* Failed route transactions suppress both CRTC enables in this commit. */
 	u32 failed_routes;
+	/* Of its CRTCs whose flush has not taken them (dcp_reserve_scanout()) */
+	struct list_head reservations;
 };
 
 #define to_apple_atomic_state(s) container_of(s, struct apple_atomic_state, base)
@@ -131,6 +133,8 @@ void dcp_ext26_open_services(struct apple_dcp *dcp);
 int dcp_ext26_layout_stop(struct apple_dcp *dcp);
 int dcp_wait_ready(struct platform_device *pdev, u64 timeout);
 void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit);
+int dcp_reserve_scanout(struct drm_crtc *crtc, struct drm_atomic_commit *commit);
+void dcp_release_scanouts(struct drm_atomic_commit *commit);
 bool dcp_boot_surface_pending(struct platform_device *pdev);
 bool dcp_hdr_metadata_live(struct platform_device *pdev);
 bool dcp_edr_live(struct platform_device *pdev);

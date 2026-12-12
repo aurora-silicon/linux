@@ -12,6 +12,8 @@ def function(name):
     a = s.index(name + '(')
     if name == 'ext26_scanout_bytes':
         a = s.rindex('static u64 ext26_scanout_bytes(')
+    elif name == 'iomfb_scanout_prepare_h17p':
+        a = s.index('\n' + name + '(struct apple_dcp') + 1
     else:
         a = s.rfind('\n', 0, a) + 1
     b = s.index('\n}', s.index('{', a)) + 2
@@ -25,9 +27,11 @@ pre = r'''
 #include <stdint.h>
 #include <stddef.h>
 #include <stdlib.h>
+#include <string.h>
 #include <errno.h>
-typedef uint32_t u32; typedef uint64_t u64;
+typedef uint8_t u8; typedef uint32_t u32; typedef uint64_t u64;
 #define SWAP_SURFACES 4
+#define IOMFB_DROPPED_MAX 8
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x,v) ((x)=(v))
 #define guard(x) (void)
@@ -101,12 +105,35 @@ struct drm_crtc_state;
 static struct drm_crtc_state *drm_atomic_get_new_crtc_state(struct drm_atomic_commit *s,struct drm_crtc *c){return NULL;}
 static u32 dcp_pace_ns(struct apple_dcp *d,const struct drm_crtc_state *c){return 0;}
 static bool iomfb_pace_hold(struct apple_dcp *d,struct iomfb_transaction *t){return false;}
+#define BIT(n) (1u << (n))
+struct iomfb_atomic_input {unsigned slots,shown;struct drm_framebuffer *fb[SWAP_SURFACES];bool primary_shown;};
+static void iomfb_atomic_input_put(struct iomfb_atomic_input *in)
+{for(int i=0;i<SWAP_SURFACES;i++){if(in->fb[i])drm_framebuffer_put(in->fb[i]);in->fb[i]=NULL;}}
+static int iomfb_atomic_input_get(struct iomfb_atomic_input *in,struct drm_crtc *c,struct drm_atomic_commit *s)
+{
+ memset(in,0,sizeof(*in));
+ for(int i=0;i<s->count;i++){
+  unsigned slot=s->plane[i].iomfb_surf;
+  if(s->old[i].crtc!=c&&s->new[i].crtc!=c)continue;
+  in->slots|=BIT(slot);
+  if(!s->new[i].fb||!s->new[i].visible)continue;
+  if(s->new[i].crtc==c)in->shown|=BIT(slot);
+  in->fb[slot]=s->new[i].fb;drm_framebuffer_get(s->new[i].fb);
+ }
+ return 0;
+}
+static void iomfb_flush_input_h17p(struct apple_dcp *d,const struct iomfb_atomic_input *in){iomfb_flush_h17p(d,NULL,NULL);}
+#define iomfb_flush_input_v27 iomfb_flush_input_h17p
+struct iomfb_reservation {struct list_head link;struct apple_dcp *dcp;struct drm_framebuffer *fb[SWAP_SURFACES];};
+static u8 iomfb_peers_h17p(struct apple_dcp *d){return 0;}
+static bool iomfb_slot_fits_h17p(struct apple_dcp *d,unsigned slot,const struct drm_framebuffer *fb,u8 peers){return true;}
+static struct iomfb_reservation *iomfb_reservation_take(struct apple_dcp *d,struct drm_atomic_commit *s){return NULL;}
 '''
 names = ['ext26_scanout_bytes', 'iomfb_scanout_release_h17p',
          'iomfb_scanout_prepare_h17p', 'iomfb_scanout_put_h17p',
          'iomfb_ext26_retain_epoch', 'iomfb_discard_pending',
          'iomfb_queue_advance', 'iomfb_start_next_locked', 'iomfb_queue_work',
-         'iomfb_queue_admit', 'iomfb_queue']
+         'iomfb_admit_locked', 'iomfb_queue_admit', 'iomfb_queue']
 code = pre + h + '\n' + '\n'.join(function(n) for n in names)
 a = s.index('struct iomfb_atomic_transaction {')
 b = s.index('\n}', s.index('iomfb_atomic_release(')) + 2

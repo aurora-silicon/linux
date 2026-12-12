@@ -246,7 +246,7 @@ static bool dropped_test_complete(struct dropped_test *t, u32 swap_id)
 	guard(mutex)(&dcp->iomfb.lock);
 	if (!dcp_present_complete_h17p(&dcp->present_state_h17p, swap_id))
 		return false;
-	iomfb_present_complete_h17p(dcp, true);
+	iomfb_present_complete_h17p(dcp, swap_id, true);
 	dcp_swap_watchdog_complete(dcp);
 	return true;
 }
