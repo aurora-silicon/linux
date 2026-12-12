@@ -1548,7 +1548,6 @@ void *aurora_shim_backlog_alloc(void (*fn)(void *), void *ctx)
 		return NULL;
 	}
 	sched_set_fifo_low(b->worker->task);
-	wake_up_process(b->worker->task);
 	return b;
 }
 
