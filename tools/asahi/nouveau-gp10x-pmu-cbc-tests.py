@@ -48,6 +48,11 @@ def build_source(mutation: str | None) -> str:
         "static int\ngp102_pmu_rpc_q(",
         "static void\ngp102_pmu_dtor(",
     )
+    pmu_detach_fn = extract_block(
+        pmu_c_txt,
+        "static bool\ngp102_pmu_detach_rtos(",
+        "static void\ngp102_pmu_fini(",
+    )
     pmu_load_fn = extract_block(
         pmu_c_txt,
         "static int\ngp102_pmu_load(",
@@ -128,10 +133,30 @@ def build_source(mutation: str | None) -> str:
         assert old in iccsense_pmu_fns, "mutation target missing"
         iccsense_pmu_fns = iccsense_pmu_fns.replace(old, new, 1)
     elif mutation == "drop-580-msgq-seq":
-        old = "(u8)(mraw[5] & 0xffU) : rmsg.hdr.seq_id;"
-        new = "rmsg.hdr.seq_id : rmsg.hdr.seq_id;"
+        old = "rseq = mraw[5] & 0xff;"
+        new = "rseq = rmsg.hdr.seq_id;"
         assert old in pmu_rpc_fn, "mutation target missing"
         pmu_rpc_fn = pmu_rpc_fn.replace(old, new, 1)
+    elif mutation == "drop-msgq-size":
+        old = "rmsg.hdr.size != 0x18 || "
+        assert old in pmu_rpc_fn, "mutation target missing"
+        pmu_rpc_fn = pmu_rpc_fn.replace(old, "", 1)
+    elif mutation == "drop-msgq-head":
+        old = "mhead >= NV_PMU_FBQ_MSG_NUM_ELEMENTS ||"
+        assert old in pmu_rpc_fn, "mutation target missing"
+        pmu_rpc_fn = pmu_rpc_fn.replace(old, "", 1)
+    elif mutation == "drop-detach-notification":
+        old = "if (!detach || notified)"
+        assert old in pmu_rpc_fn, "mutation target missing"
+        pmu_rpc_fn = pmu_rpc_fn.replace(old, "if (!detach || notified || replied)", 1)
+    elif mutation == "drop-detach-status":
+        old = "drpc.hdr.flcn_status || "
+        assert old in pmu_detach_fn, "mutation target missing"
+        pmu_detach_fn = pmu_detach_fn.replace(old, "", 1)
+    elif mutation == "ignore-detach-failure":
+        old = "init_error && detached &&"
+        assert old in pmu_detach_fn, "mutation target missing"
+        pmu_detach_fn = pmu_detach_fn.replace(old, "init_error && (detached || init_error) &&", 1)
     elif mutation == "default-nvpmuls-true":
         old = 'nvkm_boolopt(device->cfgopt, "NvPmuLs", false)'
         new = 'nvkm_boolopt(device->cfgopt, "NvPmuLs", true)'
@@ -266,10 +291,17 @@ struct nvkm_memory {
 struct nvkm_bar { int flushes; };
 struct nvkm_device;
 struct nvkm_subdev { struct nvkm_device *device; };
-struct nvkm_falcon { struct nvkm_subdev *owner; };
+struct nvkm_falcon;
+struct nvkm_falcon_func { int (*reset_eng)(struct nvkm_falcon *); };
+struct nvkm_falcon {
+	struct nvkm_subdev *owner;
+	const struct nvkm_falcon_func *func;
+};
 struct nvkm_pmu {
 	struct nvkm_subdev subdev;
 	struct nvkm_falcon falcon;
+	bool initmsg_received;
+	struct { int work; } recv;
 };
 struct nvkm_pmu_fwif { const void *acr; };
 
@@ -287,6 +319,7 @@ struct gp102_pmu {
 	u8  msgq_phy_id;
 	u8  rpc_seq;
 	bool rtos_ready;
+	bool falcon_held;
 	bool ina_validated;
 };
 #define gp102_pmu_of(p) container_of((p), struct gp102_pmu, base)
@@ -350,6 +383,7 @@ struct nvkm_iccsense {
 struct nvkm_device {
 	u32 card_type;
 	u32 chipset;
+	void *devinit;
 	const char *cfgopt;
 	struct nvkm_bar *bar;
 	struct nvkm_fb *fb;
@@ -388,10 +422,20 @@ static u8  g_mock_rpc_reply_status;
 static u32 g_mock_rpc_reply_extra;
 static u16 g_mock_ina_regs[256];
 static struct gp102_pmu *g_active_pmu;
+static unsigned int g_reset_count, g_mask_count, g_put_count, g_preos_count;
+static enum detach_order {
+	REPLY_FIRST, NOTIFY_FIRST, REPLY_ONLY, NOTIFY_ONLY, WRONG_SEQUENCE,
+	SHORT_REPLY, UNRELATED_REPLY, BAD_NOTIFY_SEQ, BAD_NOTIFY_FLAGS,
+	MISSING_WRITEBACK, LOST_PLM, LOCKED_PLM, RESET_ERROR, LOST_AFTER_RESET,
+} g_detach_order;
+static enum rpc_loss {
+	LINK_OK, BAD_HEAD, BAD_TAIL, LOST_QUEUE, LOST_BEFORE_MSG, LOST_BEFORE_REPLY,
+} g_loss;
+static bool g_no_mapping;
 
 #define nvkm_warn(s, fmt, ...) ((void)(s))
 #define nvkm_info(s, fmt, ...) ((void)(s))
-#define nvkm_debug(s, fmt, ...) ((void)(s))
+static inline void nvkm_debug(const void *s, const char *fmt, ...) {}
 #define nvkm_error(s, fmt, ...) ((void)(s))
 
 static bool nvkm_boolopt(const char *opt, const char *name, bool def)
@@ -407,6 +451,10 @@ static bool nvkm_boolopt(const char *opt, const char *name, bool def)
 static u32 nvkm_rd32(struct nvkm_device *d, u32 addr)
 {
 	(void)d;
+	if (!addr && g_detach_order == LOST_AFTER_RESET && g_reset_count)
+		return ~0U;
+	if (!addr && g_no_mapping && (g_loss == LOST_BEFORE_MSG || g_loss == LOST_BEFORE_REPLY))
+		return ~0U;
 	if (addr == 0x17e278)
 		return g_reg_cbc_base;
 	if (addr == 0x17e280)
@@ -416,7 +464,7 @@ static u32 nvkm_rd32(struct nvkm_device *d, u32 addr)
 	return 0;
 }
 
-static void nvkm_kmap(struct nvkm_memory *m) { assert(m->kmap_depth == 0); m->kmap_depth++; }
+static void nvkm_kmap(struct nvkm_memory *m) { assert(!g_no_mapping && !m->kmap_depth); m->kmap_depth++; }
 static void nvkm_done(struct nvkm_memory *m) { assert(m->kmap_depth == 1); m->kmap_depth--; }
 static void nvkm_fo64(struct nvkm_memory *m, u32 off, u64 val, u32 cnt)
 {
@@ -530,6 +578,10 @@ static int nvkm_pmu_write_cbc_base(struct nvkm_pmu *p, u32 base)
 static u32 nvkm_falcon_rd32(struct nvkm_falcon *f, u32 addr)
 {
 	(void)f;
+	if (addr == 0x3c4 && g_detach_order == LOCKED_PLM)
+		return 0;
+	if (addr == 0x3c4)
+		return g_detach_order == LOST_PLM ? ~0U : BIT(4);
 	if (addr >= 0x4a0 && addr < 0x4b0)
 		return g_flcn_cmdq_head[(addr - 0x4a0) / 4];
 	if (addr == 0x4c8)
@@ -558,17 +610,62 @@ static void mock_push_msg(u8 unit_id, u8 ctrl_flags, u8 seq_id)
 
 static void gm200_flcn_tracepc(struct nvkm_falcon *f) { (void)f; }
 
+static void mock_push_580(u8 seq, bool notify)
+{
+	struct gp102_pmu *p = g_active_pmu;
+	u32 off = p->ss_msgq_off + g_flcn_msgq_head * NV_PMU_FBQ_MSG_ELEMENT_SIZE;
+	/* DETACH notification has sequence zero. RPC completion carries it at +0x14. */
+	u32 msg[8] = {
+		0x0000180fU, 0x00040f00U, 0x00140000U, 0x00000001U, 0x12345678U, seq,
+	};
+
+	if (notify) {
+		memset(msg, 0, sizeof(msg));
+		msg[0] = 0x0000140fU;
+		msg[1] = 0x00010f00U;
+		if (g_detach_order == BAD_NOTIFY_SEQ)
+			msg[0] |= BIT(24);
+		if (g_detach_order == BAD_NOTIFY_FLAGS)
+			msg[0] |= BIT(18);
+	} else if (g_detach_order == SHORT_REPLY) {
+		/* Leave a matching stale sequence beyond the end of this message. */
+		msg[0] = 0x0000140fU;
+	} else if (g_detach_order == UNRELATED_REPLY) {
+		msg[1] = 0x00020f00U;
+	}
+	memcpy(p->ss_mem->buf + off, msg, sizeof(msg));
+	g_flcn_msgq_head = (g_flcn_msgq_head + 1) % NV_PMU_FBQ_MSG_NUM_ELEMENTS;
+}
+
+static void nvkm_falcon_mask(struct nvkm_falcon *f, u32 addr, u32 mask, u32 val)
+{
+	assert(addr == 0x048 && mask == BIT(8) && val == BIT(8));
+}
+
 static void nvkm_falcon_wr32(struct nvkm_falcon *f, u32 addr, u32 val)
 {
 	(void)f;
+	if (addr == 0x014)
+		g_mask_count++;
 	if (addr >= 0x4a0 && addr < 0x4b0) {
 		u32 idx = (addr - 0x4a0) / 4;
 		u32 prev = g_flcn_cmdq_head[idx];
 		g_flcn_cmdq_head[idx] = val;
+		if (g_loss == BAD_HEAD || g_loss == BAD_TAIL || g_loss == LOST_QUEUE) {
+			g_no_mapping = true;
+			if (g_loss == BAD_HEAD)
+				g_flcn_msgq_head = NV_PMU_FBQ_MSG_NUM_ELEMENTS;
+			else if (g_loss == BAD_TAIL)
+				g_flcn_msgq_tail = NV_PMU_FBQ_MSG_NUM_ELEMENTS;
+			else
+				g_flcn_msgq_head = g_flcn_msgq_tail = ~0U;
+			return;
+		}
 		if (g_mock_rpc_mode == 3)
 			return; /* timeout */
 		struct gp102_pmu *p = g_active_pmu;
-		u32 elem_off = p->ss_cmdq_off[1] + prev * NV_PMU_FBQ_CMD_ELEMENT_SIZE;
+		assert(idx < NV_PMU_FBQ_CMD_COUNT && p->cmdq_phy_id[idx] == idx);
+		u32 elem_off = p->ss_cmdq_off[idx] + prev * NV_PMU_FBQ_CMD_ELEMENT_SIZE;
 		struct nv_pmu_rpc_cmd cmd;
 		memcpy(&cmd, p->ss_mem->buf + elem_off + sizeof(struct nv_pmu_fbq_cmd_hdr), sizeof(cmd));
 		/* Mutate RPC status + output inside CMDQ slot to simulate PMU DMA writeback */
@@ -578,17 +675,23 @@ static void nvkm_falcon_wr32(struct nvkm_falcon *f, u32 addr, u32 val)
 		rhdr.flcn_status = g_mock_rpc_reply_status;
 		rhdr.exec_time_pmu_ns = g_mock_rpc_reply_extra;
 		memcpy(p->ss_mem->buf + rpc_off, &rhdr, sizeof(rhdr));
+		if (cmd.hdr.unit_id == NV_PMU_UNIT_INIT_DGPU) {
+			u8 seq = cmd.hdr.seq_id;
+
+			assert(!idx && rhdr.unit_id == NV_PMU_UNIT_INIT_DGPU && rhdr.function == 1);
+			if (g_detach_order == NOTIFY_FIRST)
+				mock_push_580(0, true);
+			if (g_detach_order != NOTIFY_ONLY)
+				mock_push_580(seq + (g_detach_order == WRONG_SEQUENCE), false);
+			if (g_detach_order != NOTIFY_FIRST && g_detach_order != REPLY_ONLY)
+				mock_push_580(0, true);
+			return;
+		}
 		if (g_mock_rpc_mode == 1)
 			mock_push_msg(0x12, BIT(2), 0); /* async event first */
 		if (g_mock_rpc_mode == 4) {
-			/* 580 dGPU MSGQ completion: unit=0x0f, hdr.seq_id=0, cmd_seq at +0x14 */
-			u32 off = p->ss_msgq_off + g_flcn_msgq_head * NV_PMU_FBQ_MSG_ELEMENT_SIZE;
-			u32 m580[8] = {
-				0x0000180fU, 0x00040f00U, 0x00140000U, 0x00000001U,
-				0x12345678U, (u32)cmd.hdr.seq_id, 0, 0,
-			};
-			memcpy(p->ss_mem->buf + off, m580, sizeof(m580));
-			g_flcn_msgq_head = (g_flcn_msgq_head + 1) % NV_PMU_FBQ_MSG_NUM_ELEMENTS;
+			mock_push_580(cmd.hdr.seq_id, false);
+			g_no_mapping = g_loss == LOST_BEFORE_MSG;
 			return;
 		}
 		if (g_mock_rpc_mode == 5 && cmd.hdr.unit_id == NV_PMU_UNIT_I2C) {
@@ -609,8 +712,11 @@ static void nvkm_falcon_wr32(struct nvkm_falcon *f, u32 addr, u32 val)
 			mock_push_msg(cmd.hdr.unit_id, 0, cmd.hdr.seq_id);
 		return;
 	}
-	if (addr == 0x4cc)
+	if (addr == 0x4cc) {
 		g_flcn_msgq_tail = val;
+		g_no_mapping = g_loss == LOST_BEFORE_REPLY;
+	}
+	assert(addr != 0x0a4 || g_detach_order != LOST_PLM);
 }
 
 #define nvkm_msec(dev, ms, body) ({ \
@@ -622,7 +728,26 @@ static void nvkm_falcon_wr32(struct nvkm_falcon *f, u32 addr, u32 val)
 	__ret; \
 })
 
-""" + pmu_rpc_fn + "\n" + pmu_load_fn + "\n" + ltc_clear_fn + "\n" + ltc_gp100_fns + "\n" + vmm_cbc_fn + r"""
+static void flush_work(int *work)
+{
+	assert(work == &g_active_pmu->base.recv.work);
+	*work = 0;
+}
+
+static void nvkm_falcon_put(struct nvkm_falcon *f, struct nvkm_subdev *s)
+{
+	assert(f == &g_active_pmu->base.falcon && s == &g_active_pmu->base.subdev);
+	assert(g_active_pmu->falcon_held && !g_active_pmu->base.recv.work);
+	g_put_count++;
+}
+
+static void nvkm_devinit_preos(void *devinit)
+{
+	assert(!g_active_pmu->falcon_held && g_put_count == 1);
+	g_preos_count++;
+}
+
+""" + pmu_rpc_fn + "\n" + pmu_detach_fn + "\n" + pmu_load_fn + "\n" + ltc_clear_fn + "\n" + ltc_gp100_fns + "\n" + vmm_cbc_fn + r"""
 
 static inline void INIT_LIST_HEAD(struct list_head *h) { h->next = h; h->prev = h; }
 static inline bool list_empty(const struct list_head *h) { return h->next == h; }
@@ -839,6 +964,103 @@ static void test_pmu_fbq_rpc(void)
 	assert(rpc.hdr.exec_time_pmu_ns == 99000);
 	assert(g_flcn_msgq_tail == g_flcn_msgq_head);
 
+	/* A lost link must not cause another BAR mapping, even for diagnostics. */
+	for (g_loss = BAD_HEAD; g_loss <= LOST_BEFORE_REPLY; ++g_loss) {
+		int expected = g_loss == BAD_HEAD || g_loss == BAD_TAIL ? -EIO : -ENODEV;
+
+		g_flcn_msgq_head = g_flcn_msgq_tail = 0;
+		assert(gp102_pmu_rpc(&pmu.base, NV_PMU_UNIT_ACR, &rpc, sizeof(rpc)) == expected);
+		assert(g_no_mapping && !pmu.rpc_mutex.locked && !ss.kmap_depth);
+		g_no_mapping = false;
+	}
+	g_loss = LINK_OK;
+	g_flcn_msgq_head = g_flcn_msgq_tail = 0;
+	free(ss.buf);
+}
+
+static int mock_reset_eng(struct nvkm_falcon *falcon)
+{
+	assert(falcon == &g_active_pmu->base.falcon);
+	assert(g_flcn_msgq_tail == g_flcn_msgq_head);
+	assert(!g_active_pmu->rtos_ready && !g_active_pmu->rpc_mutex.locked);
+	g_reset_count++;
+	return g_detach_order == RESET_ERROR ? -ETIMEDOUT : 0;
+}
+
+static void test_pmu_detach(void)
+{
+	static const struct nvkm_falcon_func func = { .reset_eng = mock_reset_eng };
+	static const struct {
+		enum detach_order order;
+		u8 seq;
+		u8 status;
+		unsigned int resets;
+	} cases[] = {
+		{ REPLY_FIRST, 42, 0, 1 },
+		{ NOTIFY_FIRST, 255, 0, 1 },
+		{ NOTIFY_FIRST, 0, 0, 1 },
+		{ REPLY_ONLY, 42, 0, 0 },
+		{ NOTIFY_ONLY, 0, 0, 0 },
+		{ WRONG_SEQUENCE, 0, 0, 0 },
+		{ NOTIFY_FIRST, 42, 1, 0 },
+		{ SHORT_REPLY, 0, 0, 0 },
+		{ UNRELATED_REPLY, 0, 0, 0 },
+		{ BAD_NOTIFY_SEQ, 0, 0, 0 },
+		{ BAD_NOTIFY_FLAGS, 0, 0, 0 },
+		{ MISSING_WRITEBACK, 0, 0, 0 },
+		{ LOST_PLM, 42, 0, 0 },
+		{ LOCKED_PLM, 42, 0, 0 },
+		{ RESET_ERROR, 42, 0, 1 },
+		{ LOST_AFTER_RESET, 42, 0, 1 },
+	};
+	struct nvkm_bar bar = {};
+	struct nvkm_device dev = { .bar = &bar };
+	struct nvkm_memory ss = { .size = 0x20000, .buf = calloc(1, 0x20000) };
+	struct gp102_pmu pmu = {
+		.base.subdev.device = &dev,
+		.base.falcon.func = &func,
+		.ss_mem = &ss,
+		.ss_cmdq_off = { NV_PMU_SS_OFF_CMDQ(0), NV_PMU_SS_OFF_CMDQ(1) },
+		.ss_msgq_off = NV_PMU_SS_OFF_MSGQ,
+		.dmem_heap_size = 0x400,
+		.cmdq_phy_id = { 0, 1 },
+	};
+
+	g_active_pmu = &pmu;
+	g_mock_rpc_mode = 4;
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		pmu.rtos_ready = pmu.falcon_held = pmu.base.initmsg_received = true;
+		pmu.base.recv.work = 1;
+		pmu.rpc_seq = cases[i].seq;
+		g_reset_count = g_mask_count = g_put_count = g_preos_count = 0;
+		g_mock_rpc_reply_status = cases[i].status;
+		g_detach_order = cases[i].order;
+		g_mock_rpc_reply_extra = g_detach_order == MISSING_WRITEBACK ? 0 : 11328;
+		memset(g_flcn_cmdq_head, 0, sizeof(g_flcn_cmdq_head));
+		g_flcn_msgq_head = g_flcn_msgq_tail = NV_PMU_FBQ_MSG_NUM_ELEMENTS - 1;
+		gp102_pmu_shutdown(&pmu, -EIO);
+		assert(g_flcn_cmdq_head[0] == 1 && g_flcn_cmdq_head[1] == 0);
+		assert(g_flcn_msgq_head == g_flcn_msgq_tail);
+		assert(!pmu.rtos_ready && !pmu.rpc_mutex.locked && !ss.kmap_depth);
+		assert(!pmu.falcon_held && !pmu.base.initmsg_received && g_put_count == 1);
+		assert(g_mask_count == cases[i].resets && g_reset_count == cases[i].resets);
+		assert(g_preos_count == (cases[i].resets && g_detach_order != RESET_ERROR &&
+					 g_detach_order != LOST_AFTER_RESET));
+		/* Later fini cannot issue a second interrupt clear, reset or put. */
+		gp102_pmu_shutdown(&pmu, 0);
+		assert(g_mask_count == cases[i].resets && g_reset_count == cases[i].resets);
+		assert(g_put_count == 1);
+	}
+	g_detach_order = REPLY_FIRST;
+	/* A failed first fan SET already established BOOT0 loss. */
+	pmu.rtos_ready = pmu.falcon_held = pmu.base.initmsg_received = true;
+	g_reset_count = g_mask_count = g_put_count = g_preos_count = 0;
+	g_flcn_cmdq_head[0] = 0;
+	gp102_pmu_shutdown(&pmu, -ENODEV);
+	assert(!g_flcn_cmdq_head[0] && !g_mask_count && !g_reset_count && !g_preos_count);
+	assert(!pmu.rtos_ready && !pmu.falcon_held && !pmu.base.initmsg_received && g_put_count == 1);
+	g_mock_rpc_reply_status = 0;
+	g_mock_rpc_mode = 0;
 	free(ss.buf);
 }
 
@@ -979,6 +1201,7 @@ int main(void)
 {
 	test_pmu_load_gates();
 	test_pmu_fbq_rpc();
+	test_pmu_detach();
 	test_pmu_i2c_ina3221_power();
 	test_ltc_cbc_and_vmm();
 	test_pmu_iccsense_power();
@@ -1025,6 +1248,11 @@ def main() -> int:
         "drop-pmu-power-cap",
         "drop-pmu-power-plm-gate",
         "drop-580-msgq-seq",
+        "drop-msgq-size",
+        "drop-msgq-head",
+        "drop-detach-notification",
+        "drop-detach-status",
+        "ignore-detach-failure",
         "default-nvpmuls-true",
     ]
 

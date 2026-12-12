@@ -128,14 +128,20 @@ ASAHI_TESTS = {
     'nouveau-gp10x-fan-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-hysteresis-deadband',
                                    'drop-sensor-err-failsafe',
-                                   'drop-pmu-active-fallback'), out()),
+                                   'drop-pmu-active-fallback', 'ignore-missing-policy',
+                                   'reverse-probe'), out()),
     'nouveau-gp10x-boost-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('react-only-at-limit', 'target-as-limit',
                                    'ignore-sensor-limit', 'drop-recovery',
                                    'sustained-at-base', 'step-while-idle',
                                    'busy-by-achieved-clock',
                                    'step-from-cap',
-                                   'drop-rate-limit', 'critical-at-boost',
+                                   'drop-rate-limit', 'critical-at-boost', 'ignore-fan-failure',
+                                   'forget-thermal-fault', 'write-on-volt-error',
+                                   'skip-stepdown-on-volt-error', 'raise-on-volt-error',
+                                   'relax-on-dropout',
+                                   'zero-as-headroom', 'zero-loses-clamp',
+                                   'zero-disables-sensor', 'zero-strands-cap', 'idle-loses-clamp',
                                    'replan-every-poll', 'no-failure-retry',
                                    'drop-volt-key',
                                    'drop-floor'), out()),
@@ -145,7 +151,8 @@ ASAHI_TESTS = {
                                    'fini-without-enable', 'oob-engine',
                                    'elcg-gate-sec2', 'dedup-engine'), out()),
     'nouveau-gp10x-devfreq-load-tests.py': [(out(), PASS)]
-        + mutations('--mutation', ('no-nesting', 'drop-open-interval',
+        + mutations('--mutation', ('merge-peak', 'first-match', 'snap-outlier',
+                                   'no-nesting', 'drop-open-interval',
                                    'no-restart', 'no-reset',
                                    'underflow'), out()),
     'nouveau-gp10x-idle-mclk-tests.py': [(out(), PASS)]
@@ -160,6 +167,15 @@ ASAHI_TESTS = {
                                    'narrow-pbdma-sem-mask',
                                    'drop-sched-runlist-fetch-guard',
                                    'skip-bad0-engine-status'), out()),
+    'nouveau-gp104-fan-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-floor', 'drop-feedback-age', 'ignore-cooler-set',
+                                   'drop-link-check', 'ignore-duty-loss',
+                                   'ignore-manual-stall', 'ignore-hot-stall', 'delay-spin-check',
+                                   'ignore-feedback-regression'), out()),
+    'nouveau-gp104-probe-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('skip-display-drain', 'skip-early-drain'), out()),
+    'nouveau-gp102-acr-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('whole-wpr', 'short-bld', 'wrap-bld', 'late-sentinel'), out()),
     'nouveau-gp10x-pmu-cbc-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-sec2-v2-gate',
                                    'drop-acr-v1-gate',
@@ -170,6 +186,11 @@ ASAHI_TESTS = {
                                    'drop-pmu-power-cap',
                                    'drop-pmu-power-plm-gate',
                                    'drop-580-msgq-seq',
+                                   'drop-msgq-size',
+                                   'drop-msgq-head',
+                                   'drop-detach-notification',
+                                   'drop-detach-status',
+                                   'ignore-detach-failure',
                                    'default-nvpmuls-true'), out()),
     'nouveau-gp10x-nvdec-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-pmu-ls-gate',

@@ -301,8 +301,14 @@ nouveau_pwm_is_visible(const void *data, u32 attr, int channel)
 	struct nouveau_drm *drm = nouveau_drm((struct drm_device *)data);
 	struct nvkm_therm *therm = nvxx_therm(drm);
 
-	if (!therm || !therm->attr_get || !therm->fan_get ||
-	    therm->fan_get(therm) < 0)
+	if (!therm || !therm->attr_get || !therm->fan_get)
+		return 0;
+
+	if (therm->subdev.device->pmu && therm->subdev.device->pmu->fan &&
+	    (attr == hwmon_pwm_input || attr == hwmon_pwm_enable))
+		return 0644;
+
+	if (therm->fan_get(therm) < 0)
 		return 0;
 
 	if (nvkm_therm_fan_hw_controlled(therm)) {
@@ -486,18 +492,27 @@ nouveau_pwm_read(struct device *dev, u32 attr, int channel, long *val)
 	struct drm_device *drm_dev = dev_get_drvdata(dev);
 	struct nouveau_drm *drm = nouveau_drm(drm_dev);
 	struct nvkm_therm *therm = nvxx_therm(drm);
+	struct nvkm_pmu_fan *fan;
 
 	if (!therm || !therm->attr_get || !therm->fan_get)
 		return -EOPNOTSUPP;
 
+	fan = therm->subdev.device->pmu ? therm->subdev.device->pmu->fan : NULL;
+	if (fan && (drm_dev->switch_power_state != DRM_SWITCH_POWER_ON ||
+		    nvkm_pmu_fan_stale(fan)))
+		return -EIO;
+
 	switch (attr) {
 	case hwmon_pwm_enable:
-		*val = therm->attr_get(therm, NVKM_THERM_ATTR_FAN_MODE);
+		if (fan)
+			*val = READ_ONCE(fan->manual) ? 1 : 2;
+		else
+			*val = therm->attr_get(therm, NVKM_THERM_ATTR_FAN_MODE);
 		break;
 	case hwmon_pwm_input:
 		if (drm_dev->switch_power_state != DRM_SWITCH_POWER_ON)
 			return -EINVAL;
-		*val = therm->fan_get(therm);
+		*val = fan ? READ_ONCE(fan->duty) : therm->fan_get(therm);
 		break;
 	default:
 		return -EOPNOTSUPP;
@@ -578,6 +593,16 @@ nouveau_pwm_write(struct device *dev, u32 attr, int channel, long val)
 
 	if (!therm || !therm->attr_set)
 		return -EOPNOTSUPP;
+
+	if (therm->subdev.device->pmu && therm->subdev.device->pmu->fan) {
+		struct nvkm_pmu *pmu = therm->subdev.device->pmu;
+
+		if (drm_dev->switch_power_state != DRM_SWITCH_POWER_ON)
+			return -EIO;
+		if (attr != hwmon_pwm_input && attr != hwmon_pwm_enable)
+			return -EOPNOTSUPP;
+		return pmu->fan->control(pmu, attr == hwmon_pwm_enable, val);
+	}
 
 	switch (attr) {
 	case hwmon_pwm_input:

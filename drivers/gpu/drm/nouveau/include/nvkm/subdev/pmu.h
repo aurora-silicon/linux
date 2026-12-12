@@ -4,10 +4,31 @@
 #include <core/subdev.h>
 #include <core/falcon.h>
 
+struct nvkm_pmu_fan {
+	int (*control)(struct nvkm_pmu *pmu, bool mode, long value);
+	void (*stop)(struct nvkm_pmu_fan *fan);
+	unsigned long sampled;
+	u32 rpm;
+	u8 duty; /* measured percent */
+	u8 spin_temp; /* first whole degree requiring tach feedback */
+	bool spin_required;
+	bool running;
+	bool manual;
+	bool fault;
+};
+
+static inline bool
+nvkm_pmu_fan_stale(struct nvkm_pmu_fan *fan)
+{
+	return !READ_ONCE(fan->running) || READ_ONCE(fan->fault) ||
+	       time_after(jiffies, READ_ONCE(fan->sampled) + HZ);
+}
+
 struct nvkm_pmu {
 	const struct nvkm_pmu_func *func;
 	struct nvkm_subdev subdev;
 	struct nvkm_falcon falcon;
+	struct nvkm_pmu_fan *fan;
 
 	struct nvkm_falcon_qmgr *qmgr;
 	struct nvkm_falcon_cmdq *hpq;
