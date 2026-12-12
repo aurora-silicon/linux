@@ -4112,6 +4112,7 @@ static bool apple_cio_recovering(struct apple_cio *acio)
 static int apple_cio_start(struct apple_cio *acio)
 {
 	struct device_link *link;
+	ktime_t reset_start, attempt_start;
 	int i, ret, attempts;
 	u32 state, val;
 
@@ -4188,20 +4189,31 @@ static int apple_cio_start(struct apple_cio *acio)
 	 * to actually start before we can bring up the co-processor.
 	 */
 	attempts = apple_cio_recovering(acio) ? 1 : APPLE_CIO_START_RETRIES;
+	reset_start = ktime_get();
 	for (i = 0; i < attempts; i++) {
+		attempt_start = i ? ktime_get() : reset_start;
 		ret = reset_control_deassert(acio->reset);
 		if (!ret)
 			break;
 		if (i + 1 < attempts) {
 			dev_warn(acio->dev,
-				 "ACIO block failed to start (attempt %d/%d): %d, retrying\n",
-				 i + 1, attempts, ret);
+				 "ACIO block failed to start (attempt %d/%d): %d after %lld ms, retrying\n",
+				 i + 1, attempts, ret, ktime_ms_delta(ktime_get(), attempt_start));
 			msleep(APPLE_CIO_START_RETRY_DELAY_MS);
 		}
 	}
 	if (ret) {
-		dev_err(acio->dev, "ACIO block failed to start: %d\n", ret);
+		dev_err(acio->dev, "ACIO block failed to start: %d (attempt %d/%d, total %lld ms)\n",
+			ret, attempts, attempts, ktime_ms_delta(ktime_get(), reset_start));
 		goto remove_links;
+	}
+	if (i) {
+		ktime_t now = ktime_get();
+
+		dev_info(acio->dev,
+			 "ACIO reset succeeded on attempt %d/%d after %lld ms (last deassert %lld ms)\n",
+			 i + 1, attempts, ktime_ms_delta(now, reset_start),
+			 ktime_ms_delta(now, attempt_start));
 	}
 
 	/*
