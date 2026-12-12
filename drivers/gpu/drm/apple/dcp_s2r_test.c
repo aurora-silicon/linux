@@ -916,7 +916,34 @@ static void dcp_s2r_t8103_13_5_resume_missing_dcp_dart(struct kunit *test)
 	}
 }
 
+static void dcp_s2r_j314s_dp_veto(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct apple_dcp_typec_route route = {};
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_USB;
+	KUNIT_EXPECT_FALSE(test, dcp_j314s_dp_sleep_veto(dcp, true));
+
+	dcp->typec_cable_connected = true;
+	KUNIT_EXPECT_TRUE(test, dcp_j314s_dp_sleep_veto(dcp, true));
+	dcp->active_typec_route = &route;
+	KUNIT_EXPECT_TRUE(test, dcp_j314s_dp_sleep_veto(dcp, true));
+	KUNIT_EXPECT_FALSE(test, dcp_j314s_dp_sleep_veto(dcp, false));
+
+	route.tunnel = true;
+	KUNIT_EXPECT_FALSE(test, dcp_j314s_dp_sleep_veto(dcp, true));
+	route.tunnel = false;
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_HDMIA;
+	KUNIT_EXPECT_FALSE(test, dcp_j314s_dp_sleep_veto(dcp, true));
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_USB;
+	dcp->fw_compat = DCP_FIRMWARE_UNKNOWN;
+	KUNIT_EXPECT_FALSE(test, dcp_j314s_dp_sleep_veto(dcp, true));
+}
+
 static struct kunit_case dcp_s2r_cases[] = {
+	KUNIT_CASE(dcp_s2r_j314s_dp_veto),
 	KUNIT_CASE(dcp_s2r_south_pmgr_layout),
 	KUNIT_CASE(dcp_s2r_t8103_13_5_layout),
 	KUNIT_CASE(dcp_s2r_t8103_13_5_resume_order),
