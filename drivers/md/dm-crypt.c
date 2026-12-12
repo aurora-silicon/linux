@@ -2504,11 +2504,23 @@ static void kcryptd_queue_crypt(struct dm_crypt_io *io)
 		}
 	}
 
+	/* A poller can complete a different task's read. Bound its work. */
+	if (cc->fast_xts && bio_op(io->base_bio) == REQ_OP_READ &&
+	    bio_flagged(io->base_bio, BIO_CRYPT_INLINE_HINT) &&
+	    io->base_bio->bi_iter.bi_size == SZ_64K &&
+	    in_task() && preemptible() && !irqs_disabled() &&
+	    !rcu_preempt_depth() &&
+	    !(io->base_bio->bi_opf & REQ_SWAP) && !current_is_kswapd() &&
+	    !(current->flags & PF_MEMALLOC)) {
+		kcryptd_crypt_read_convert_atomic(io);
+		return;
+	}
+
 	if (cc->fast_xts && in_task() && !irqs_disabled() &&
 	    (io->base_bio->bi_iter.bi_size <= SZ_16K ||
 	     (bio_op(io->base_bio) == REQ_OP_WRITE &&
 	      io->base_bio->bi_iter.bi_size <= SZ_256K &&
-	      bio_flagged(io->base_bio, BIO_CRYPT_INLINE_WRITE))) &&
+	      bio_flagged(io->base_bio, BIO_CRYPT_INLINE_HINT))) &&
 	    !(io->base_bio->bi_opf & REQ_SWAP) && !current_is_kswapd() &&
 	    !(current->flags & PF_MEMALLOC)) {
 		if (bio_data_dir(io->base_bio) == READ) {

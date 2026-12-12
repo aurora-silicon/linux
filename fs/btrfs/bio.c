@@ -998,6 +998,7 @@ static int btrfs_submit_split_verified_read(struct btrfs_bio *bbio,
 	struct btrfs_fs_info *fs_info = inode->root->fs_info;
 	const bool lead_large = part_bytes == SZ_64K && tail_bytes == SZ_64K &&
 				length >= SZ_512K;
+	const bool hint = lead_large && length % SZ_64K == 0;
 	bool defer = bbio->sync_direct_read && bbio->deferred_csum_slot &&
 		     !*bbio->deferred_csum_slot &&
 		     !btrfs_is_data_reloc_root(inode->root);
@@ -1068,6 +1069,10 @@ static int btrfs_submit_split_verified_read(struct btrfs_bio *bbio,
 			}
 			memcpy(split->csum, all_csum + csum_off, slice_csum);
 		}
+		/* The parent has already advanced past this split. */
+		if (hint && piece == SZ_64K &&
+		    bbio->bio.bi_iter.bi_size == SZ_64K)
+			bio_set_flag(&split->bio, BIO_CRYPT_INLINE_HINT);
 		split->sync_direct_read = bbio->sync_direct_read;
 		split->saved_iter = split->bio.bi_iter;
 		split->bio.bi_opf |= REQ_NOMERGE;
@@ -1096,6 +1101,8 @@ static int btrfs_submit_split_verified_read(struct btrfs_bio *bbio,
 			bbio->csum = all_csum;
 		}
 	}
+	if (hint && bbio->bio.bi_iter.bi_size == SZ_64K)
+		bio_set_flag(&bbio->bio, BIO_CRYPT_INLINE_HINT);
 	bbio->saved_iter = bbio->bio.bi_iter;
 	bbio->bio.bi_opf |= REQ_NOMERGE;
 	btrfs_submit_bio(&bbio->bio, NULL, smap, mirror_num);
