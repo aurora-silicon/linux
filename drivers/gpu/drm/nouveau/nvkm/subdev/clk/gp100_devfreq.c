@@ -419,8 +419,6 @@ gp100_devfreq_get_dev_status(struct device *dev,
 
 	status->busy_time = ktime_to_ns(df->busy_time);
 	status->total_time = ktime_to_ns(df->total_time);
-
-	gp100_devfreq_reset(df);
 	return 0;
 }
 
