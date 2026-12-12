@@ -17,6 +17,7 @@ properties:
   compatible:
     items:
       - enum:
+          - apple,t6020-display-pcon
           - apple,t6041-display-pcon
           - apple,t8122-display-pcon
           - apple,t6030-display-pcon
