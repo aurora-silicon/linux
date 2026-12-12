@@ -128,7 +128,18 @@ int main(int argc,char **argv) {
 		break;
 	case 44:
 		resume_cycle(&dev);
-		recover(&b);
+		bcm4377_hci_timeout(&h);
+		assert(b.resume_work.queued);
+		deliver_work(&b);
+		assert(request.fn && !b.resume_work.queued);
+
+		/* A duplicate timeout while the HCI request waits must not rebind. */
+		bcm4377_hci_timeout(&h);
+		assert(!b.resume_work.queued && !rebind_count);
+		run_request(&h);
+		assert(reset_count == 1 && (h.flags & HCI_UP));
+
+		/* Even after a successful reset the powered epoch is spent. */
 		recover(&b);
 		assert(reset_count == 1 && !rebind_count && b.resume_guarded);
 		h.flags &= ~HCI_UP;
