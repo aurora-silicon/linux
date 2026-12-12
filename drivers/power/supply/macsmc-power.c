@@ -402,15 +402,16 @@ static unsigned int macsmc_battery_charge_behaviours(struct macsmc_power *power)
 {
 	unsigned int behaviours = 0;
 
-	if (power->has_ch0i || power->has_ch0c || power->has_chte ||
-	    power->has_chls || power->has_chie)
-		behaviours |= BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO);
 	if (power->has_ch0i || power->has_ch0j || power->has_chie)
 		behaviours |= BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE);
 	if (power->has_chte || power->has_ch0c || power->has_chls)
 		behaviours |= BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE);
 	if (power->has_chls)
 		behaviours |= BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO_DISCHARGE);
+
+	/* Every supported override can be released by selecting auto. */
+	if (behaviours)
+		behaviours |= BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO);
 
 	return behaviours;
 }
@@ -729,6 +730,12 @@ static int macsmc_battery_read_charge_counter(struct macsmc_power *power,
 	return 0;
 }
 
+/* Scale the SMC reading before narrowing to the power supply ABI. */
+static int macsmc_power_scale(s64 value, int scale)
+{
+	return clamp_t(s64, value * scale, INT_MIN, INT_MAX);
+}
+
 static int macsmc_battery_get_property(struct power_supply *psy,
 				       enum power_supply_property psp,
 				       union power_supply_propval *val)
@@ -804,7 +811,7 @@ static int macsmc_battery_get_property(struct power_supply *psy,
 		ret = apple_smc_read_s32(power->smc, SMC_KEY(B0AP), &vs32);
 		if (ret < 0)
 			break;
-		val->intval = vs32 * 1000;
+		val->intval = macsmc_power_scale(vs32, 1000);
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN:
 		ret = apple_smc_read_u16(power->smc, SMC_KEY(BITV), &vu16);
@@ -817,7 +824,7 @@ static int macsmc_battery_get_property(struct power_supply *psy,
 		ret = apple_smc_read_u16(power->smc, SMC_KEY(BVVN), &vu16);
 		if (ret < 0)
 			break;
-		val->intval = vu16 * 1000 * power->num_cells;
+		val->intval = macsmc_power_scale(vu16, 1000 * power->num_cells);
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_MIN:
 		/* Lifetime min */
@@ -873,19 +880,20 @@ static int macsmc_battery_get_property(struct power_supply *psy,
 		ret = apple_smc_read_u16(power->smc, SMC_KEY(B0DC), &vu16);
 		if (ret < 0)
 			break;
-		val->intval = vu16 * power->nominal_voltage_mv;
+		val->intval = macsmc_power_scale(vu16, power->nominal_voltage_mv);
 		break;
 	case POWER_SUPPLY_PROP_ENERGY_FULL:
 		ret = apple_smc_read_u16(power->smc, SMC_KEY(B0FC), &vu16);
 		if (ret < 0)
 			break;
-		val->intval = vu16 * power->nominal_voltage_mv;
+		val->intval = macsmc_power_scale(vu16, power->nominal_voltage_mv);
 		break;
 	case POWER_SUPPLY_PROP_ENERGY_NOW:
 		ret = apple_smc_read_u16(power->smc, SMC_KEY(B0RM), &vu16);
 		if (ret < 0)
 			break;
-		val->intval = macsmc_b0rm_to_mah(power, vu16) * power->nominal_voltage_mv;
+		vu16 = macsmc_b0rm_to_mah(power, vu16);
+		val->intval = macsmc_power_scale(vu16, power->nominal_voltage_mv);
 		break;
 	case POWER_SUPPLY_PROP_TEMP:
 		ret = apple_smc_read_u16(power->smc, SMC_KEY(B0AT), &vu16);
@@ -1101,7 +1109,7 @@ static int macsmc_ac_get_property(struct power_supply *psy,
 		ret = apple_smc_read_u32(power->smc, SMC_KEY(ACPW), &vu32);
 		if (ret < 0)
 			break;
-		val->intval = vu32 * 1000;
+		val->intval = macsmc_power_scale(vu32, 1000);
 		break;
 	case POWER_SUPPLY_PROP_POWER_NOW:
 		ret = macsmc_ac_read_power_now(power, &val->intval);
