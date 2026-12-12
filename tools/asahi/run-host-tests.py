@@ -789,7 +789,7 @@ ASAHI_TESTS = {
     'g17-m5-direct-gates-tests.py': [([], PASS)]
         + mutations('--mutation', ('blanket-render-seen', 'ignore-render-prefix',
                                    'outer-before-dependencies', 'outer-before-hazards',
-                                   'holds-under-render-lock', 'hazards-unlocked'), []),
+                                   'holds-under-render-lock', 'hazards-unlocked', 'allocate-holds'), []),
     'g17-m5-idle-housekeeping-tests.py': [([], PASS)]
         + mutations('--mutation', ('idle-forces-housekeeping', 'no-deferred-timer',
                                    'hardcode-in-flight-true', 'skip-cadence-expiry'), []),
