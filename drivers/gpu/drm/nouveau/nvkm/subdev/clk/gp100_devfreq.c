@@ -73,8 +73,12 @@ enum gp100_mclk_idle_action {
 static enum gp100_mclk_idle_action
 gp100_devfreq_idle_mclk_step(u32 *idle_ms, bool parked, bool pinned,
 			     bool disp_active, bool at_min_freq,
-			     u32 busy_norm, u32 dt_ms)
+			     u32 busy_norm, u32 *sample_ms)
 {
+	u32 dt_ms = *sample_ms;
+
+	/* A governor can request multiple targets without sampling again. */
+	*sample_ms = 0;
 	if (pinned || disp_active || !at_min_freq ||
 	    busy_norm >= GP100_MCLK_WAKE_NORM_MIN) {
 		*idle_ms = 0;
@@ -87,7 +91,7 @@ gp100_devfreq_idle_mclk_step(u32 *idle_ms, bool parked, bool pinned,
 		if (*idle_ms < GP100_MCLK_IDLE_PARK_MS)
 			*idle_ms = min_t(u32, *idle_ms + add,
 					 GP100_MCLK_IDLE_PARK_MS);
-		if (!parked && *idle_ms >= GP100_MCLK_IDLE_PARK_MS)
+		if (!parked && add && *idle_ms >= GP100_MCLK_IDLE_PARK_MS)
 			return GP100_MCLK_IDLE_PARK;
 	} else {
 		*idle_ms = 0;
@@ -362,7 +366,7 @@ gp100_devfreq_target(struct device *dev, unsigned long *freq, u32 flags)
 								disp_active,
 								*freq <= df->min_hz,
 								df->last_norm,
-								df->last_dt_ms);
+								&df->last_dt_ms);
 			if (mclk_act == GP100_MCLK_IDLE_UNPARK)
 				gp100_devfreq_apply_idle_mclk(df, mclk_act);
 		}

@@ -156,6 +156,8 @@ ASAHI_TESTS = {
     'nouveau-gp10x-idle-mclk-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-disp-active-guard',
                                    'drop-idle-hysteresis',
+                                   'reuse-idle-sample',
+                                   'park-without-sample',
                                    'drop-unpark-on-pin',
                                    'unpark-while-busy',
                                    'drop-fb-active-guard',
