@@ -60,6 +60,11 @@ static_assert(DATA_RX_BUFFER + DATA_RX_SLOTS * 4096 <= DATA_TX_BUFFER);
 static_assert(DATA_TX_BUFFER + DATA_TX_SLOTS * BUFFER_SIZE <=
 	      CEN_ALPHA_WINDOW_SIZE);
 
+static bool unicast_ps_hold;
+module_param(unicast_ps_hold, bool, 0644);
+MODULE_PARM_DESC(unicast_ps_hold,
+		 "Let a single unicast TX start or renew a power-save hold (default off)");
+
 static bool host_setup = true;
 module_param(host_setup, bool, 0644);
 MODULE_PARM_DESC(host_setup,
@@ -927,9 +932,9 @@ static void data_tx_run(struct centauri_t6050_wifi *wifi, bool defer,
 
 /*
  * A unicast transmission may need a prompt reply even when the traffic
- * never fills a window. Count it as a burst by itself. Keep the volume
- * threshold for RX and group TX so background discovery can stay asleep.
- * While awake, renew on unicast TX or PS_IDLE_FRAMES a second in aggregate.
+ * never fills a window. With unicast_ps_hold enabled, count it as a
+ * burst by itself. Turning the option off lets an existing hold expire
+ * normally. The volume thresholds still apply in either mode.
  */
 #define PS_WINDOW (HZ / 4)
 #define PS_BUSY_FRAMES 64
@@ -950,6 +955,11 @@ static bool ps_activity(struct centauri_wifi_ps_window *window, unsigned int gen
 		return false;
 	window->frames = 0;
 	return true;
+}
+
+static bool ps_prompt_tx(bool enabled, const u8 *dest)
+{
+	return enabled && !is_multicast_ether_addr(dest);
 }
 
 /* Caller holds that direction's lock. */
@@ -4810,7 +4820,8 @@ static netdev_tx_t net_transmit(struct sk_buff *skb, struct net_device *netdev)
 	 * batch: the stack says when more frames follow.
 	 */
 	skb_queue_tail(&wifi->data_tx_queue, skb);
-	ps_note(wifi, &wifi->ps_tx, 1, !is_multicast_ether_addr(skb->data));
+	ps_note(wifi, &wifi->ps_tx, 1,
+		ps_prompt_tx(READ_ONCE(unicast_ps_hold), skb->data));
 	data_tx_run(wifi, more, NULL);
 	if (skb_queue_len(&wifi->data_tx_queue) >= DATA_TX_QUEUE_LIMIT) {
 		netif_stop_queue(netdev);

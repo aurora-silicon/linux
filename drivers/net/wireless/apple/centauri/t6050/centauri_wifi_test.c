@@ -470,6 +470,21 @@ static void ps_suspend_abort_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atomic_read(&wifi->ps_burst_requested), 0);
 }
 
+static void ps_unicast_policy_test(struct kunit *test)
+{
+	const u8 unicast[ETH_ALEN] __aligned(2) = { 0x02, 1, 2, 3, 4, 5 };
+	const u8 group[ETH_ALEN] __aligned(2) = { 0x01, 1, 2, 3, 4, 5 };
+	struct centauri_wifi_ps_window window = {};
+
+	KUNIT_EXPECT_FALSE(test, ps_prompt_tx(true, group));
+	KUNIT_EXPECT_FALSE(test, ps_activity(&window, 1, 0, 1,
+					     ps_prompt_tx(false, unicast)));
+	KUNIT_EXPECT_TRUE(test, ps_activity(&window, 1, 0, PS_BUSY_FRAMES - 1,
+					    ps_prompt_tx(false, unicast)));
+	KUNIT_EXPECT_TRUE(test, ps_activity(&window, 1, 0, 1,
+					    ps_prompt_tx(true, unicast)));
+}
+
 static void ps_activity_test(struct kunit *test)
 {
 	struct centauri_wifi_ps_window window = {};
@@ -492,6 +507,7 @@ static void ps_activity_test(struct kunit *test)
 }
 
 static struct kunit_case centauri_t6050_wifi_test_cases[] = {
+	KUNIT_CASE(ps_unicast_policy_test),
 	KUNIT_CASE(ps_activity_test),
 	KUNIT_CASE(ps_suspend_abort_test),
 	KUNIT_CASE(ps_restore_activity_test),
