@@ -87,6 +87,8 @@ struct nvbios_nafll_plan {
 
 int nvbios_nafll_plan(struct nvkm_bios *bios, const struct nvbios_nafll_table *nafll,
 		      u8 master, u16 master_mhz, struct nvbios_nafll_plan *plan);
+int nvbios_nafll_plan_at_most(struct nvkm_bios *bios, const struct nvbios_nafll_table *nafll,
+			      u8 master, u16 ceiling_mhz, struct nvbios_nafll_plan *plan);
 int nvbios_vin_parse(struct nvkm_bios *bios, struct nvbios_vin_table *vin);
 int nvbios_nafll_parse(struct nvkm_bios *bios, struct nvbios_vin_table *vin,
 		       struct nvbios_nafll_table *nafll);

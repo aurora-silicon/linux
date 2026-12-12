@@ -11,13 +11,15 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 MUTATIONS = {
-    "narrow-companion": ("mhz = (u32)master_mhz * nvbios_rd08(bios, s + 1) / 100;",
-                         "mhz = (u16)((u32)master_mhz * nvbios_rd08(bios, s + 1) / 100);"),
+    "narrow-companion": ("limit * ratio[i] / 100", "(u16)(limit * ratio[i]) / 100"),
     "ignore-program-end": ("ph + t->prog_count * t->stride", "ph + t->stride"),
-    "ignore-companion-max": ("mhz > nvbios_rd16(bios, p + 1)",
-                             "(type != CLK_PROG_SLAVE && mhz > nvbios_rd16(bios, p + 1))"),
-    "round-ratio-up": ("(u32)master_mhz * nvbios_rd08(bios, s + 1) / 100",
-                       "((u32)master_mhz * nvbios_rd08(bios, s + 1) + 99) / 100"),
+    "ignore-companion-max": ("if (limit > bound)", "if (false && limit > bound)"),
+    "round-ratio-up": ("limit * ratio[i] / 100", "(limit * ratio[i] + 99) / 100"),
+    "drop-last-mhz": ("100U + 99", "100U + 0"),
+    "admit-next-mhz": ("100U + 99", "100U + 100"),
+    "forget-request": ("if (limit > master_mhz)", "if (false && limit > master_mhz)"),
+    "relax-exact": ("exact && limit != master_mhz", "exact && false"),
+    "last-domain-wins": ("if (limit > bound)", "if (bound)"),
     "incomplete-plan": ("if (next.domains != required)", "if (false)"),
     "mix-sources": ("0x7f) != (CLK_PROG_SOURCE_FLL | type)", "0x0f) != type"),
     "publish-on-error": ("memset(plan, 0, sizeof(*plan));", ""),
@@ -254,11 +256,27 @@ static void test_ratio_plan(void)
 	assert(nvbios_nafll_plan(&bios, &f, 2, 1238, &plan) == -ERANGE);
 	assert(!plan.domains && !plan.fr_mask && !plan.mhz[2]);
 
+	/* The bounded planner respects both the request and the master. */
+	assert(!nvbios_nafll_plan_at_most(&bios, &f, 2, 1000, &plan));
+	assert(plan.mhz[2] == 1000 && plan.mhz[1] == 730 && plan.mhz[4] == 550);
+	assert(!plan.fr_mask);
+	assert(!nvbios_nafll_plan_at_most(&bios, &f, 2, 65535, &plan));
+	assert(plan.mhz[2] == 1237);
+
 	/* Reject each invalid companion even when the master fits. */
 	wr16(rom, p + 1, 679);
 	assert(nvbios_nafll_plan(&bios, &f, 2, 1237, &plan) == -ERANGE);
+	assert(!nvbios_nafll_plan_at_most(&bios, &f, 2, 1237, &plan));
+	assert(plan.mhz[2] == 1236 && plan.mhz[4] == 679 && plan.mhz[1] == 902);
+	assert(plan.fr_mask == BIT(2));
 	wr16(rom, p + 1, 680);
+	wr16(rom, p + stride * 2 + 1, 901);
+	assert(!nvbios_nafll_plan_at_most(&bios, &f, 2, 1237, &plan));
+	assert(plan.mhz[2] == 1235 && plan.mhz[1] == 901 && plan.mhz[4] == 679);
+	wr16(rom, p + stride * 2 + 1, 903);
 	rom[p + stride * 2] = 2;
+	assert(nvbios_nafll_plan_at_most(&bios, &f, 2, 1237, &plan) == -EOPNOTSUPP);
+	assert(!plan.domains && !plan.fr_mask && !plan.mhz[2]);
 	assert(nvbios_nafll_plan(&bios, &f, 2, 1237, &plan) == -EOPNOTSUPP);
 	rom[p + stride * 2] = 0x22;
 	rom[d + 9 + 3] = 0;
@@ -287,7 +305,11 @@ static void test_ratio_plan(void)
 	wr16(rom, p + stride * 2 + 1, 65535);
 	rom[ratios + 1] = 200;
 	assert(nvbios_nafll_plan(&bios, &f, 2, 40000, &plan) == -ERANGE);
+	assert(!nvbios_nafll_plan_at_most(&bios, &f, 2, 40000, &plan));
+	assert(plan.mhz[2] == 32767 && plan.mhz[4] == 65534);
 	rom[ratios + 1] = 55;
+	assert(nvbios_nafll_plan_at_most(&bios, &f, 2, 1, &plan) == -ERANGE);
+	assert(!plan.domains && !plan.mhz[2]);
 	assert(!nvbios_nafll_plan(&bios, &f, 2, 65535, &plan));
 	assert(plan.mhz[4] == 36044 && plan.mhz[1] == 47840);
 	assert(nvbios_nafll_plan(&bios, &f, 2, 0, &plan) == -ERANGE);
