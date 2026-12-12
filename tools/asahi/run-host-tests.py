@@ -157,6 +157,17 @@ ASAHI_TESTS = {
                                    'narrow-pbdma-sem-mask',
                                    'drop-sched-runlist-fetch-guard',
                                    'skip-bad0-engine-status'), out()),
+    'nouveau-gp10x-pmu-cbc-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-sec2-v2-gate',
+                                   'drop-acr-v1-gate',
+                                   'drop-cbc-readback',
+                                   'drop-cbc-bounds',
+                                   'drop-once-clear',
+                                   'drop-rpc-heap-check',
+                                   'drop-pmu-power-cap',
+                                   'drop-pmu-power-plm-gate',
+                                   'drop-580-msgq-seq',
+                                   'default-nvpmuls-true'), out()),
     'nouveau-gp10x-iccsense-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-fxp8-8',
                                    'drop-signed-shunt',
