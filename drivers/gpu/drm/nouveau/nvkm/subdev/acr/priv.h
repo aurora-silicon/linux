@@ -110,6 +110,7 @@ struct nvkm_acr_lsf {
 	const struct nvkm_acr_lsf_func *func;
 	struct nvkm_falcon *falcon;
 	enum nvkm_acr_lsf_id id;
+	u32 img; /* Offset of the image in WPR. */
 	struct list_head head;
 };
 

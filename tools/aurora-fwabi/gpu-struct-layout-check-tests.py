@@ -10,7 +10,8 @@ field the G18G builder stores again, and a listed-unwritten field the builder
 starts to store must each fail; so must a dropped 26B123 register-table entry
 offset, a moved power-configuration offset, a dropped power-configuration field
 and a dropped completion-ring callee. The 26B123 G16X cases change the
-configuration ID, the common and override slots and the power limit source.
+configuration ID, the common and override slots, the power limit source,
+the limiter indices and the relative performance tables.
 
 Usage: tools/aurora-fwabi/gpu-struct-layout-check-tests.py [--mutation NAME]
 """
@@ -46,6 +47,10 @@ SOURCE_MUTATIONS = {
     'power-disabled': (V26, '(0x128, 1)', '(0x128, 0)'),
     'power-limit': (V26, '(0x12c, max_power_mw)', '(0x12c, 0)'),
     'power-offset': (V26, '(0x624, ', '(0x620, '),
+    'limiter-upper': (V26, '(0x630, 1000)', '(0x630, 999)'),
+    'limiter-lower': (V26, '(0x640, 900)', '(0x640, 901)'),
+    'relative-loop': (V26, 'for index in 0..11 {', 'for index in 0..10 {'),
+    'relative-width': (V26, '([u32; 11], [u32; 11])', '([u32; 11], [u32; 12])'),
     'hand-padding': (V25, '    pub(crate) unk_e88: [u8; 8],', '    pub(crate) unk_e88: [u8; 0xc],'),
     'hand-aux': (V25, '    pub(crate) max_state: [u32; 2],', '    pub(crate) max_state: [u64; 2],'),
     # A u8 scalar is checked like any other scalar (only u8 arrays are opaque spacers).
@@ -78,6 +83,7 @@ FACT_MUTATIONS = {
     'fact-variant': lambda f: f['g16x_startup']['variant_fields'].pop(),
     'fact-config': lambda f: f['g16x_startup']['config_ids'].update(g16c=19),
     'fact-zone': lambda f: f['g16x_startup']['power_fields']['zone'].pop(),
+    'fact-limiter': lambda f: f['g16x_startup']['power_fields']['limiter'].reverse(),
     'fact-field': lambda f: drop(f, '25G83', 'hw_data', 0xe90),
     'fact-power-field': lambda f: drop(f, '25G83', 'policy', 0x6318),
     'fact-callee': lambda f: build(f, '25G83')['hw_objects']['hw_data'].__setitem__('refs', []),
