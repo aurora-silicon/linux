@@ -372,6 +372,13 @@ static int admission(void)
 	put32(rng + PMP_FLOOR_RANGE_SIZE * 4 + 4, 0xfffffff0); REFUSED("ptd-range base out of range");
 	CHECK(!strcmp(pmp_floor_tables_check(dev, sizeof(dev), rng, sizeof(rng) - 1, &lay), "ptd-range table size"));
 	CHECK(!strcmp(pmp_floor_tables_check(dev, sizeof(dev), NULL, 0, &lay), "ptd-range table size"));
+	memcpy(dev + 9 * PMP_FLOOR_REC_SIZE + PMP_FLOOR_REC_NAME, "PACC1", 5);
+	CHECK(pmp_floor_cpu_ps_mask(dev, sizeof(dev), BIT_ULL(6) | BIT_ULL(7) | BIT_ULL(8) | BIT_ULL(9)) ==
+	      (BIT_ULL(6) | BIT_ULL(7) | BIT_ULL(9)));
+	CHECK(pmp_floor_cpu_ps_mask(dev, sizeof(dev), BIT_ULL(7) | BIT_ULL(9)) == (BIT_ULL(7) | BIT_ULL(9)));
+	CHECK(pmp_floor_cpu_ps_mask(dev, sizeof(dev), 0) == 0);
+	CHECK(pmp_floor_cpu_ps_mask(NULL, 0, BIT_ULL(7)) == 0);
+	CHECK(pmp_floor_cpu_ps_mask(dev, sizeof(dev) - 1, BIT_ULL(7)) == 0);
 	return 0;
 }
 
@@ -871,7 +878,7 @@ struct delayed_work { struct work_struct work; bool pending; };
 struct device { int unused; };
 struct device_node { int unused; };
 struct resource { u64 size; };
-struct apple_pmp_report_offsets { unsigned int status; bool devices_ordered, floor_ordered_slots; };
+struct apple_pmp_report_offsets { unsigned int status, actual, tgt_read; bool devices_ordered, floor_ordered_slots; };
 struct apple_pmp_report { void __iomem *base; const struct apple_pmp_report_offsets *offsets; };
 struct pmp_floor {
 	struct apple_pmp_report *rep;
@@ -887,9 +894,27 @@ struct pmp_floor {
 	bool all, admitted, enabled, stopped, suspended;
 	const char *why;
 	unsigned int start_polls;
-	u64 initial, word, resp[4];
+	u64 initial, word, resp[4], ps_mask, ps_claimed;
 };
 static int warns, infos, queued, primes;
+static u64 group;
+static unsigned int fail_id;
+static u64 get_unaligned_le64(const u8 *p)
+{
+	return pmp_floor_le32(p) | ((u64)pmp_floor_le32(p + 4) << 32);
+}
+static int apple_pmp_report_set_state(struct apple_pmp_report *r, unsigned int id,
+				      bool enable, bool no_ack)
+{
+	u64 *req = r->base + r->offsets->tgt_read;
+
+	assert(no_ack != enable);
+	if (enable)
+		*req |= BIT_ULL(id);
+	else
+		*req &= ~BIT_ULL(id);
+	return enable && id == fail_id ? -EIO : 0;
+}
 static u64 regs[0x30000 / 8];
 static unsigned char sdev[14 * PMP_FLOOR_REC_SIZE], srng[2 * PMP_FLOOR_RANGE_SIZE];
 static struct resource res = { 0x30000 };
@@ -908,6 +933,10 @@ static u64 resource_size(const struct resource *r) { return r->size; }
 static const void *of_get_property(const struct device_node *np, const char *name, int *len)
 {
 	assert(np == &fpmp);
+	if (!strcmp(name, "apple,tunable-soc-device-ps-group")) {
+		*len = sizeof(group);
+		return group ? &group : NULL;
+	}
 	if (!strcmp(name, "apple,tunable-soc-device")) { *len = sizeof(sdev); return sdev; }
 	assert(!strcmp(name, "apple,tunable-ptd-range"));
 	*len = sizeof(srng);
@@ -920,7 +949,8 @@ static void put32(unsigned char *p, unsigned int v) { for (int i = 0; i < 4; i++
 
 START_MAIN = r"""
 static const struct apple_pmp_report_offsets offs = {
-	.status = 0x10, .devices_ordered = true, .floor_ordered_slots = true,
+	.status = 0x10, .actual = 0x2080, .tgt_read = 0x2000,
+	.devices_ordered = true, .floor_ordered_slots = true,
 };
 /* T6030: ID-ordered records, but the legacy floor admission. */
 static const struct apple_pmp_report_offsets offs_t6030 = { .status = 0x10, .devices_ordered = true };
@@ -955,6 +985,7 @@ static void reset(void)
 	f.dev = &fdev;
 	f.pmp = &fpmp;
 	f.all = true;
+	group = fail_id = 0;
 	warns = infos = queued = primes = 0;
 }
 
@@ -983,6 +1014,27 @@ int main(void)
 	assert(f.layout.clients == 3 && f.others == 2 && primes == 1 && f.resp[0] == 0x1234);
 	assert((char *)f.update == (char *)regs + 0x11088);
 	assert((char *)f.other[0] == (char *)regs + 0x11080 && (char *)f.other[1] == (char *)regs + 0x11090);
+
+	/* Keep pending and acknowledged requests owned by other clients. */
+	reset();
+	group = 0x3c00;
+	regs[offs.status / 8] = PMP_REPORT_READY;
+	regs[0x80 / 8] = 0x1234;
+	regs[offs.actual / 8] = BIT_ULL(10);
+	regs[offs.tgt_read / 8] = BIT_ULL(11);
+	poll();
+	assert(f.admitted && f.ps_mask == 0x1c00 && f.ps_claimed == BIT_ULL(12));
+	pmp_floor_unclaim_ps(&f);
+	assert(!f.ps_claimed && regs[offs.tgt_read / 8] == BIT_ULL(11));
+
+	/* The last request takes effect but its ACK times out. Roll back all three. */
+	reset();
+	group = 0x3c00;
+	regs[offs.status / 8] = PMP_REPORT_READY;
+	regs[0x80 / 8] = 0x1234;
+	fail_id = 12;
+	poll();
+	assert(!f.admitted && warns == 1 && !f.ps_claimed && !regs[offs.tgt_read / 8]);
 
 	/* READY but DVFS-STATE[0] never valid: refused only once the polls run out. */
 	reset();
@@ -1039,6 +1091,8 @@ def start_checks():
     polls = re.search(r'#define PMP_FLOOR_START_POLLS\s+(\d+)', src).group(1)
     fns = ''.join(block(src, f) for f in ('static void pmp_floor_read_state(',
                                           'static int pmp_floor_admit(',
+                                          'static void pmp_floor_unclaim_ps(struct pmp_floor *f)\n{',
+                                          'static int pmp_floor_claim_ps(struct pmp_floor *f)\n{',
                                           'static void pmp_floor_start_work('))
     mutants = {
         'transient-terminal': ('\t\tif (!f->resp[0])\n\t\t\treturn -EAGAIN;',
