@@ -28,8 +28,7 @@
 
 	/*
 	 * ADT apcie2-piodma (J604, J773g, J623, J624): stream 17 of
-	 * dart-apcie2 (mapper-apcie2-piodma). Disabled for the same reason as
-	 * apcie0_piodma (#3345).
+	 * dart-apcie2 (mapper-apcie2-piodma).
 	 */
 	apcie2_piodma: dma@492030000 {
 		compatible = "apple,t8132-pcie-piodma", "apple,pcie-piodma";
