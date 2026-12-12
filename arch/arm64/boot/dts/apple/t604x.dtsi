@@ -102,6 +102,8 @@
 			reg = <0x0 0x0>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* To be filled by loader */
+			d-cache-size = <0x10000>;
+			i-cache-size = <0x20000>;
 			next-level-cache = <&l2_cache_e>;
 			operating-points-v2 = <&opp_e>;
 			capacity-dmips-mhz = <668>;
@@ -115,6 +117,8 @@
 			reg = <0x0 0x1>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* To be filled by loader */
+			d-cache-size = <0x10000>;
+			i-cache-size = <0x20000>;
 			next-level-cache = <&l2_cache_e>;
 			operating-points-v2 = <&opp_e>;
 			capacity-dmips-mhz = <668>;
@@ -128,6 +132,8 @@
 			reg = <0x0 0x2>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* To be filled by loader */
+			d-cache-size = <0x10000>;
+			i-cache-size = <0x20000>;
 			next-level-cache = <&l2_cache_e>;
 			operating-points-v2 = <&opp_e>;
 			capacity-dmips-mhz = <668>;
@@ -141,6 +147,8 @@
 			reg = <0x0 0x3>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* To be filled by loader */
+			d-cache-size = <0x10000>;
+			i-cache-size = <0x20000>;
 			next-level-cache = <&l2_cache_e>;
 			operating-points-v2 = <&opp_e>;
 			capacity-dmips-mhz = <668>;
@@ -153,6 +161,8 @@
 			compatible = "apple,brava-p";
 			device_type = "cpu";
 			reg = <0x0 0x10100>;
+			d-cache-size = <0x20000>;
+			i-cache-size = <0x30000>;
 			next-level-cache = <&l2_cache_p0>;
 			operating-points-v2 = <&opp_p0>;
 			capacity-dmips-mhz = <1024>;
@@ -166,6 +176,8 @@
 			reg = <0x0 0x10101>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* To be filled by loader */
+			d-cache-size = <0x20000>;
+			i-cache-size = <0x30000>;
 			next-level-cache = <&l2_cache_p0>;
 			operating-points-v2 = <&opp_p0>;
 			capacity-dmips-mhz = <1024>;
@@ -179,6 +191,8 @@
 			reg = <0x0 0x10102>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* To be filled by loader */
+			d-cache-size = <0x20000>;
+			i-cache-size = <0x30000>;
 			next-level-cache = <&l2_cache_p0>;
 			operating-points-v2 = <&opp_p0>;
 			capacity-dmips-mhz = <1024>;
@@ -192,6 +206,8 @@
 			reg = <0x0 0x10103>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* To be filled by loader */
+			d-cache-size = <0x20000>;
+			i-cache-size = <0x30000>;
 			next-level-cache = <&l2_cache_p0>;
 			operating-points-v2 = <&opp_p0>;
 			capacity-dmips-mhz = <1024>;
@@ -205,6 +221,8 @@
 			reg = <0x0 0x10104>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* To be filled by loader */
+			d-cache-size = <0x20000>;
+			i-cache-size = <0x30000>;
 			next-level-cache = <&l2_cache_p0>;
 			operating-points-v2 = <&opp_p0>;
 			capacity-dmips-mhz = <1024>;
@@ -218,6 +236,8 @@
 			reg = <0x0 0x10105>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>;
+			d-cache-size = <0x20000>;
+			i-cache-size = <0x30000>;
 			next-level-cache = <&l2_cache_p0>;
 			operating-points-v2 = <&opp_p0>;
 			capacity-dmips-mhz = <1024>;
@@ -231,6 +251,8 @@
 			reg = <0x0 0x10200>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* To be filled by loader */
+			d-cache-size = <0x20000>;
+			i-cache-size = <0x30000>;
 			next-level-cache = <&l2_cache_p1>;
 			operating-points-v2 = <&opp_p1>;
 			capacity-dmips-mhz = <1024>;
@@ -244,6 +266,8 @@
 			reg = <0x0 0x10201>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* To be filled by loader */
+			d-cache-size = <0x20000>;
+			i-cache-size = <0x30000>;
 			next-level-cache = <&l2_cache_p1>;
 			operating-points-v2 = <&opp_p1>;
 			capacity-dmips-mhz = <1024>;
@@ -257,6 +281,8 @@
 			reg = <0x0 0x10202>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* To be filled by loader */
+			d-cache-size = <0x20000>;
+			i-cache-size = <0x30000>;
 			next-level-cache = <&l2_cache_p1>;
 			operating-points-v2 = <&opp_p1>;
 			capacity-dmips-mhz = <1024>;
@@ -270,6 +296,8 @@
 			reg = <0x0 0x10203>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* To be filled by loader */
+			d-cache-size = <0x20000>;
+			i-cache-size = <0x30000>;
 			next-level-cache = <&l2_cache_p1>;
 			operating-points-v2 = <&opp_p1>;
 			capacity-dmips-mhz = <1024>;
@@ -283,6 +311,8 @@
 			reg = <0x0 0x10204>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* To be filled by loader */
+			d-cache-size = <0x20000>;
+			i-cache-size = <0x30000>;
 			next-level-cache = <&l2_cache_p1>;
 			operating-points-v2 = <&opp_p1>;
 			capacity-dmips-mhz = <1024>;
@@ -296,6 +326,8 @@
 			reg = <0x0 0x10205>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>;
+			d-cache-size = <0x20000>;
+			i-cache-size = <0x30000>;
 			next-level-cache = <&l2_cache_p1>;
 			operating-points-v2 = <&opp_p1>;
 			capacity-dmips-mhz = <1024>;
