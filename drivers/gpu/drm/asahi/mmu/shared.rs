@@ -29,7 +29,7 @@ struct Binding {
 struct BindingTree {
     tree: RBTree<u64, Binding>,
     len: usize,
-    /// Latched if a tracking node allocation fails, keeping cross-VM footprints
+    /// Latched if a tracking node allocation fails, keeping shared footprints
     /// conservative so an OOM can never drop a shared-object hazard.
     oom_overflow: bool,
 }
@@ -465,11 +465,13 @@ mod shared_bindings_tests {
         let mut b = Footprint::new(1, false);
         record_footprint(&mut b, &[range(0x800800, 0x1000)], Some(&mut tree));
         assert!(a.overlaps(&b) && b.overlaps(&a));
-        // A disjoint same-VM render on another shared binding stays concurrent.
-        bind(&mut tree, 0x900000, 0x1000, 0x8000, 0, 2);
+        // Reserving two VA spans leaves room for 22 objects. The 23rd
+        // previously fit before the second attachment was recorded.
+        // Its alias in the same VM must still order against the first VA.
+        bind(&mut tree, 0x900000, 0x1000, 0x100 * 23, 0, 2);
         let mut c = Footprint::new(1, false);
         record_footprint(&mut c, &[range(0x900000, 0x1000)], Some(&mut tree));
-        assert!(!a.overlaps(&c) && !c.overlaps(&a));
+        assert!(a.overlaps(&c) && c.overlaps(&a));
 
         // Another VM's render on the 40th object, past the recorded ones, overlaps.
         let mut foreign = BindingTree::new();

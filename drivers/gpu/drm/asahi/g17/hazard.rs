@@ -38,9 +38,8 @@ pub(crate) struct Footprint {
     spans: [Span; MAX_SPANS],
     count: usize,
     shared: bool,
-    /// True if shared-object tracking overflowed `MAX_SPANS` (or could not
-    /// record a binding on OOM), so cross-VM overlap checks must stay
-    /// conservative instead of silently dropping a dependency.
+    /// Shared-object spans may be missing due to capacity or allocation
+    /// failure. Even within one VM, aliases can have disjoint VA ranges.
     shared_overflow: bool,
     /// True if an attachment range did not fit, so same-VM overlap checks
     /// must stay conservative. `Vm::render_footprint` records every
@@ -103,9 +102,8 @@ impl Footprint {
         }
     }
 
-    /// Marks this footprint as conservatively overlapping any cross-VM render
-    /// that touches a shared object (used if shared-binding metadata could not
-    /// be recorded on allocation failure).
+    /// A binding allocation failed, so this render may touch a shared object
+    /// even if none of the recorded bindings intersect its attachments.
     pub(crate) fn mark_shared_overflow(&mut self) {
         self.shared = true;
         self.shared_overflow = true;
@@ -117,7 +115,8 @@ impl Footprint {
     }
 
     pub(crate) fn overlaps(&self, other: &Self) -> bool {
-        if self.vm != other.vm && !(self.shared && other.shared) {
+        let both_shared = self.shared && other.shared;
+        if self.vm != other.vm && !both_shared {
             return false;
         }
         // Tile-granular stores of two whole-attachment renders write only
@@ -126,7 +125,8 @@ impl Footprint {
         if self.whole && other.whole {
             return false;
         }
-        if self.vm != other.vm && (self.shared_overflow || other.shared_overflow) {
+        // Disjoint VAs can alias the same object even within one VM.
+        if both_shared && (self.shared_overflow || other.shared_overflow) {
             return true;
         }
         if self.vm == other.vm && (self.vm_overflow || other.vm_overflow) {
@@ -339,7 +339,7 @@ mod plan_tests {
         assert!(!a.overlaps(&unshared));
         assert!(!unshared.overlaps(&a));
 
-        // Same-VM disjoint attachments stay unordered by shared overflow.
+        // A disjoint private attachment in the same VM also stays unordered.
         let mut same_vm = Footprint::new(1, false);
         same_vm.push_vm(0x90000, 0x91000);
         assert!(!a.overlaps(&same_vm));
@@ -354,8 +354,10 @@ mod plan_tests {
         }
         // A zero-size range takes no entry.
         a.push_vm(0x5000, 0x5000);
-        for i in 0..MAX_SPANS {
-            a.push_object((i + 1) * 0x100, 0, 0x1000);
+        // Fill the remaining entries, then drop exactly one object span.
+        let omitted = MAX_SPANS - ATTACHMENTS as usize + 1;
+        for i in 1..=omitted {
+            a.push_object(i * 0x100, 0, 0x1000);
         }
         assert!(a.shared_overflow && !a.vm_overflow);
 
@@ -364,17 +366,37 @@ mod plan_tests {
         let mut b = Footprint::new(1, false);
         b.push_vm(last + 0xfff, last + 0x2000);
         assert!(a.overlaps(&b) && b.overlaps(&a));
-        // One byte past it, the same-VM pair stays concurrent, even on an
-        // object `a` could not record.
+        // At the next byte, a private attachment stays concurrent.
         let mut c = Footprint::new(1, false);
         c.push_vm(last + 0x1000, last + 0x2000);
-        c.push_object(MAX_SPANS * 0x100, 0, 0x1000);
         assert!(!a.overlaps(&c) && !c.overlaps(&a));
+        // A second mapping of the omitted object at that VA must order.
+        c.push_object(omitted * 0x100, 0, 0x1000);
+        assert!(a.overlaps(&c) && c.overlaps(&a));
         // Across VMs, the overflowed object still orders.
         let mut d = Footprint::new(2, false);
         d.push_vm(last, last + 0x1000);
-        d.push_object(MAX_SPANS * 0x100, 0, 0x1000);
+        d.push_object(omitted * 0x100, 0, 0x1000);
         assert!(a.overlaps(&d) && d.overlaps(&a));
+    }
+
+    #[test]
+    fn same_vm_aliases_need_complete_binding_metadata() {
+        let mut a = footprint(1, 0x1000);
+        a.push_object(0x100, 0, 0x1000);
+        let mut b = footprint(1, 0x8000);
+        b.push_object(0x100, 0x1000, 0x2000);
+        assert!(!a.overlaps(&b) && !b.overlaps(&a));
+        let mut alias = footprint(1, 0x9000);
+        alias.push_object(0x100, 0xfff, 0x1fff);
+        assert!(a.overlaps(&alias) && alias.overlaps(&a));
+
+        // Losing a binding on allocation failure can hide another alias.
+        let mut unknown = footprint(1, 0xa000);
+        unknown.mark_shared_overflow();
+        assert!(a.overlaps(&unknown) && unknown.overlaps(&a));
+        let private = footprint(1, 0xb000);
+        assert!(!unknown.overlaps(&private) && !private.overlaps(&unknown));
     }
 
     #[test]
