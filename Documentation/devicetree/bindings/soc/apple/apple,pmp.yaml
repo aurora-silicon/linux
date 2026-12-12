@@ -29,6 +29,7 @@ properties:
               - apple,t6034-pmp-v2
               - apple,t6041-pmp-v2
               - apple,t6050-pmp-v2
+              - apple,t8112-pmp-v2
               - apple,t8122-pmp-v2
               - apple,t8132-pmp-v2
               - apple,t8140-pmp-v2
@@ -36,6 +37,7 @@ properties:
       - items:
           - const: apple,t8142-pmp-v2
           - const: apple,t8140-pmp-v2
+      - const: apple,t8152-pmp-v2
       - items:
           - const: apple,t8103-pmp
           - const: apple,pmp
@@ -65,6 +67,14 @@ properties:
 
   iommus:
     maxItems: 1
+
+  apple,dma-range:
+    $ref: /schemas/types.yaml#/definitions/uint64-array
+    minItems: 2
+    maxItems: 2
+    description:
+      Host DMA allocation window as a base and nonzero size on a shared DART
+      stream where the firmware owns earlier translation slots.
 
   power-domains:
     minItems: 1
@@ -113,6 +123,7 @@ properties:
   apple,pio-ranges:
     $ref: /schemas/types.yaml#/definitions/uint64-array
     minItems: 2
+    maxItems: 36
     description: Host physical address and size pairs mapped into firmware PIO space.
 
   apple,sram-keep:

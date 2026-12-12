@@ -620,6 +620,8 @@ struct iomap_read_ops {
 #define IOMAP_DIO_COW		(1 << 1)	/* covers COW extent(s) */
 
 struct iomap_dio_ops {
+	size_t (*pipeline_write_size)(const struct iomap_iter *iter);
+	void (*after_submit)(const struct kiocb *iocb, void *private);
 	int (*end_io)(struct kiocb *iocb, ssize_t size, int error,
 		      unsigned flags);
 	void (*submit_io)(const struct iomap_iter *iter, struct bio *bio,
@@ -672,6 +674,7 @@ struct iomap_dio_ops {
  * completions to user context for reads when this is set.
  */
 #define IOMAP_DIO_BOUNCE		(1 << 4)
+#define IOMAP_DIO_PIPELINE_BOUNCE	(1 << 5)
 
 ssize_t iomap_dio_rw(struct kiocb *iocb, struct iov_iter *iter,
 		const struct iomap_ops *ops, const struct iomap_dio_ops *dops,

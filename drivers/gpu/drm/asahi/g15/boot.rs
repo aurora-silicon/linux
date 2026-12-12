@@ -2,8 +2,7 @@
 
 //! Admission and firmware start to READY.
 //!
-//! Admission (no firmware-visible writes): machine check (the T6030 board check
-//! `apple_pmp_t6030_board`, or the SoC's machine compatible), the PMP supplier on a SoC with
+//! Admission (no firmware-visible writes): SoC compatibility, the PMP supplier on a SoC with
 //! the PMP AGX vote (`apple_pmp_j514s_gpu_prepare`, may return EPROBE_DEFER), the GPU regions and
 //! segments ([`super::adt`]: the ADT export, or the GPU device tree node), exact firmware TEXT
 //! identity ([`super::identity`]), MMIO windows, runtime-PM hold of the GFX domain.
@@ -57,7 +56,13 @@ pub(crate) mod glue {
 
     extern "C" {
         fn asahi_g15_sha256(data: *const u8, len: usize, out: *mut u8);
-        fn asahi_g15_board() -> bool;
+        fn asahi_g15_sha256_update(sctx: *mut core::ffi::c_void, data: *const u8, len: usize);
+        fn asahi_g15_sha256_stream(
+            feed: extern "C" fn(sctx: *mut core::ffi::c_void, arg: *mut core::ffi::c_void),
+            arg: *mut core::ffi::c_void,
+            out: *mut u8,
+        );
+        fn asahi_g15_current_comm(buf: *mut core::ffi::c_char, len: usize);
         fn asahi_g15_machine(compatible: *const core::ffi::c_char) -> bool;
         fn asahi_g15_hold_power(dev: *mut core::ffi::c_void);
         fn asahi_g15_release_power(dev: *mut core::ffi::c_void);
@@ -85,10 +90,40 @@ pub(crate) mod glue {
         out
     }
 
-    /// A J514S/J516S T6030 board (`apple_pmp_t6030_board()`).
-    pub(crate) fn board() -> bool {
-        // SAFETY: Reads the machine compatible strings only.
-        unsafe { asahi_g15_board() }
+    /// Streaming SHA-256 (`sha256_init`/`sha256_update`/`sha256_final`) without heap allocation.
+    pub(crate) fn sha256_stream<F: FnMut(&mut dyn FnMut(&[u8]))>(mut feed: F) -> [u8; 32] {
+        extern "C" fn trampoline<F: FnMut(&mut dyn FnMut(&[u8]))>(
+            sctx: *mut core::ffi::c_void,
+            arg: *mut core::ffi::c_void,
+        ) {
+            // SAFETY: `arg` points to `feed` on `sha256_stream`'s stack for the duration of this
+            // synchronous callback, and `sctx` is valid until `trampoline` returns.
+            let feed = unsafe { &mut *(arg as *mut F) };
+            let mut update = |chunk: &[u8]| {
+                // SAFETY: `sctx` is active for this callback and `chunk` is valid for its length.
+                unsafe { asahi_g15_sha256_update(sctx, chunk.as_ptr(), chunk.len()) };
+            };
+            feed(&mut update);
+        }
+        let mut out = [0u8; 32];
+        // SAFETY: `trampoline` is invoked synchronously before `asahi_g15_sha256_stream` returns,
+        // `arg` points to `feed`, and `out` holds the 32-byte digest.
+        unsafe {
+            asahi_g15_sha256_stream(
+                trampoline::<F>,
+                (&mut feed as *mut F).cast(),
+                out.as_mut_ptr(),
+            );
+        }
+        out
+    }
+
+    /// Snapshot of `current->group_leader->comm` via `get_task_comm()`.
+    pub(crate) fn current_comm() -> [u8; 16] {
+        let mut buf = [0u8; 16];
+        // SAFETY: `buf` is valid for a 16-byte NUL-terminated write.
+        unsafe { asahi_g15_current_comm(buf.as_mut_ptr().cast(), buf.len()) };
+        buf
     }
 
     /// Exact enabled UAT reservation from the maintained boot-loader handoff.
@@ -448,7 +483,7 @@ impl Orphan {
     /// Drains the receive rings, if they exist.
     pub(crate) fn drain(&mut self) -> Result {
         if let Some(channels) = &mut self.channels {
-            channels.drain_rings(&self.session.dev, &mut self.events)?;
+            channels.drain_rings(&self.session.dev, &mut self.events, super::engine::now_ns())?;
         }
         Ok(())
     }
@@ -462,27 +497,12 @@ pub(crate) fn admit(
 ) -> Result<Admitted> {
     let dev = pdev.as_ref();
     let pmp = cfg.platform == hw::Platform::AdtWithPmp;
-    // J514C uses the same-die T6031 path on a normal boot. This does not qualify
-    // the inherited J516C reference words. Keep exact board AND SoC checks;
-    // T6034 boards use their own profile and never inherit T6031 admission.
-    // The remaining display, DT/ADT, full firmware identity, hardware identity
-    // and record-builder admission below is unchanged.
-    let j514c_board = cfg.chip_id == 0x6031
-        && cfg.platform == hw::Platform::DeviceTree
-        && glue::machine(kernel::c_str!("apple,j514c"))
-        && glue::machine(kernel::c_str!("apple,t6031"));
-    let j514m_board = cfg.chip_id == 0x6034
-        && cfg.platform == hw::Platform::DeviceTree
-        && glue::machine(kernel::c_str!("apple,j514m"))
-        && glue::machine(kernel::c_str!("apple,t6034"));
-    let j516m_board = cfg.chip_id == 0x6034
-        && cfg.platform == hw::Platform::DeviceTree
-        && glue::machine(kernel::c_str!("apple,j516m"))
-        && glue::machine(kernel::c_str!("apple,t6034"));
+    // Select the SoC here. Any restriction on a measured build belongs to firmware admission.
+    if !glue::machine(cfg.machine) {
+        dev_err!(dev, "G15: not a {} machine\n", cfg.name);
+        return Err(ENODEV);
+    }
     if pmp {
-        if !glue::board() {
-            return Err(ENODEV);
-        }
         // Retain the PMP supplier (and its AGX bridge) before any vote.
         // SAFETY: `dev` is the bound GPU device.
         let ret = unsafe { glue::asahi_g15_pmp_prepare(dev.as_raw().cast()) };
@@ -493,11 +513,6 @@ pub(crate) fn admit(
             }
             return Err(err);
         }
-    } else if (cfg.chip_id == 0x6034 && !j514m_board && !j516m_board)
-        || (!glue::machine(cfg.machine) && !j514c_board)
-    {
-        dev_err!(dev, "G15: not a {} machine\n", cfg.name);
-        return Err(ENODEV);
     } else {
         // No PMP vote here, but the first start follows the native display all the same.
         // SAFETY: `dev` is the bound GPU device.
@@ -510,26 +525,14 @@ pub(crate) fn admit(
             return Err(err);
         }
     }
-    if j514c_board || j514m_board || j516m_board {
-        if let hw::Board::DeviceTree(reference) = cfg.board {
-            dev_warn!(
-                dev,
-                "{} bring-up: unqualified J516C reference: max_power_mw={} relative_power={:?} fast_die_mask={:#018x} alarm_mask={:#018x}; OPP powers are boot-loader stand-ins\n",
-                cfg.name,
-                reference.max_power_mw,
-                reference.relative_power,
-                reference.fast_die_mask,
-                reference.alarm_mask
-            );
-        }
-    }
     let adt = adt::read(dev, cfg)
         .inspect_err(|e| dev_err!(dev, "GPU regions not admitted: {:?}\n", e))?;
-    // T6034 requires complete identities; the older profiles keep their
-    // existing explicitly requested bring-up prefix policy.
     identity::firmware(dev, &adt, cfg.firmware, cfg.chip_id != 0x6034)
         .inspect_err(|e| dev_err!(dev, "loaded GFX TEXT identity mismatch: {:?}\n", e))?;
     dev_info!(dev, "M3: firmware identity accepted\n");
+    if cfg.chip_id == 0x6034 {
+        dev_warn!(dev, "T6034 uses the J516C power reference pending qualification\n");
+    }
     if cfg.board == hw::Board::None {
         dev_err!(
             dev,
@@ -607,7 +610,7 @@ fn run(
         if magic == runtime::READY_MAGIC && ready == 1 {
             break;
         }
-        channels.drain_rings(&dev, events)?;
+        channels.drain_rings(&dev, events, super::engine::now_ns())?;
         session.check()?;
         if start.elapsed() > Delta::from_millis(2000) {
             let (magic, ready) = init.readiness()?;
@@ -629,7 +632,7 @@ fn run(
         ready
     );
     devctl_op(session, channels, events, init, devctl::IMPORT_GLOBALS)?;
-    channels.drain_rings(&dev, events)?;
+    channels.drain_rings(&dev, events, super::engine::now_ns())?;
     dev_info!(
         dev,
         "M3: firmware accepted owned initdata and device controls\n"
@@ -680,17 +683,8 @@ pub(crate) fn start(
         );
         return Err(eproto());
     }
-    if cfg.chip_id == 0x6034
-        && glue::machine(kernel::c_str!("apple,j516m"))
-        && !hw::j516m::identity_matches(id.version, id.counts, id.cores)
-    {
-        dev_err!(
-            d,
-            "J516M powered identity is not the 30-core G15C: version {:#x} counts {:#x} core-mask {:#x}\n",
-            id.version,
-            id.counts,
-            id.cores
-        );
+    if cfg.chip_id == 0x6034 && !hw::t6034::valid_core_count(id.cores) {
+        dev_err!(d, "unexpected T6034 GPU core count {}\n", id.cores.count_ones());
         return Err(eproto());
     }
     // Binning: any non-empty enabled set in each cluster, nothing above the core slots.

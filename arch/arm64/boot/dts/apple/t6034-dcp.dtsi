@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
- * J514M/T6034 internal display. Fresh ADT metadata identifies the same
+ * T6034 internal display on J514M and J516M. ADT metadata identifies the same
  * DCP/DART/PMP register layout and 14.7 firmware images as T6031, with a
  * 400 MHz disp0 clock. Keep a separate handoff and component compatible;
  * every consumer remains disabled until the T6034 gate validates it.

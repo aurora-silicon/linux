@@ -62,7 +62,7 @@ static DCACHE_LINE_SIZE: AtomicUsize = AtomicUsize::new(0);
 /// The system-wide minimum CPU line size, including heterogeneous CPUs. A local
 /// CTR_EL0 read can select too large a stride if the task migrates during the loop.
 #[inline(always)]
-fn dcache_line_size() -> usize {
+pub(crate) fn dcache_line_size() -> usize {
     let cached = DCACHE_LINE_SIZE.load(Ordering::Relaxed);
     if cached != 0 {
         return cached;
@@ -103,6 +103,33 @@ pub(crate) fn clean_poc(ptr: *const u8, len: usize) {
             )
         };
         addr += line;
+    }
+}
+
+/// Copies `len` bytes and cleans each destination cache line in one walk, so a non-snooping
+/// walker sees the new contents without a second pass over the range.
+pub(crate) unsafe fn copy_and_clean_poc(dst: *mut u8, src: *const u8, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let line = dcache_line_size();
+    let end = dst as usize + len;
+    let mut off = 0usize;
+    // Copy a line (or the leading/trailing fragment), then clean that line.
+    while (dst as usize + off) < end {
+        let addr = (dst as usize + off) & !(line - 1);
+        let next = core::cmp::min(addr + line, end);
+        let chunk = next - (dst as usize + off);
+        // SAFETY: `off + chunk` stays in `len`; src/dst do not overlap.
+        unsafe {
+            core::ptr::copy_nonoverlapping(src.add(off), dst.add(off), chunk);
+            core::arch::asm!(
+                "dc cvac, {addr}",
+                addr = in(reg) addr,
+                options(nostack, preserves_flags)
+            );
+        }
+        off += chunk;
     }
 }
 
@@ -185,6 +212,11 @@ impl ReservedTables {
             }
         }
         None
+    }
+
+    /// The regions, in the order they were added.
+    pub(crate) fn regions(&self) -> impl Iterator<Item = &kernel::io::mem::Mem> {
+        self.regions.iter()
     }
 
     /// Whether `phys` is a page of one of the regions.
@@ -426,6 +458,13 @@ impl Prot {
         self.ap != AP_GPU && self.memattr == MEMATTR_CACHED
     }
 
+    /// Whether this protection selects a cached GPU-only leaf, as a
+    /// `DRM_ASAHI_BIND_CACHED` user bind requests. Unmapping such a leaf needs
+    /// the same downgrade-before-unmap step as [`Self::is_cached_noncoherent`].
+    pub(crate) const fn is_gpu_cached(&self) -> bool {
+        self.ap == AP_GPU && self.memattr == MEMATTR_CACHED
+    }
+
     pub(crate) const fn as_uncached(&self) -> Self {
         self.memattr(MEMATTR_UNCACHED)
     }
@@ -439,6 +478,17 @@ impl Default for Prot {
     fn default() -> Self {
         PROT_FW_GPU_NA
     }
+}
+
+/// What a walk does about a table that its range needs and that does not exist.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Missing {
+    /// Skips the part of the range below it.
+    Skip,
+    /// Allocates it if the limits of the client it is charged to admit it.
+    Admit,
+    /// Allocates it and charges it to the client whatever the limits.
+    Commit,
 }
 
 pub(crate) struct UatPageTable {
@@ -460,6 +510,10 @@ pub(crate) struct UatPageTable {
     /// Clean new tables and changed entries to the point of coherency, for a UAT walker that does
     /// not snoop the CPU caches ([`Self::enable_clean_poc`]).
     clean_poc: bool,
+    /// Table pages the driver allocated below the root.
+    tables: usize,
+    /// The client these tables are charged to ([`Self::charge_to`]).
+    charge: Option<crate::memacct::Usage>,
 }
 
 impl UatPageTable {
@@ -478,6 +532,8 @@ impl UatPageTable {
             ias_mask: (1u64 << ias) - 1,
             oas_mask: (1u64 << oas) - 1,
             clean_poc: false,
+            tables: 0,
+            charge: None,
         })
     }
 
@@ -560,7 +616,23 @@ impl UatPageTable {
             ias_mask: (1u64 << ias) - 1,
             oas_mask: (1u64 << oas) - 1,
             clean_poc: false,
+            tables: 0,
+            charge: None,
         })
+    }
+
+    /// Charges this page table's memory to a client from now on: the root and the tables
+    /// allocated so far at once, whatever the client's limits, and each further table once it is
+    /// allocated and ready to install. A table past the client's or the device's limit is freed
+    /// again and the map that needed it fails with `ENOMEM`, except for a mapping that the driver
+    /// makes ([`Self::prepare_driver_map`]); a table is charged only after every
+    /// step that can fail, so one that is not installed leaves no charge. The tables are also
+    /// allocated as memory of the calling task's memory cgroup from then on. Everything stays
+    /// charged until the page table is dropped, which frees the tables.
+    pub(crate) fn charge_to(&mut self, mut usage: crate::memacct::Usage) {
+        let pages = self.tables + usize::from(self.ttb_owned);
+        usage.add((pages * UAT_PGSZ) as u64);
+        self.charge = Some(usage);
     }
 
     /// Retains every physical table after an uncertain M4 handoff. No other agent may reclaim
@@ -574,11 +646,17 @@ impl UatPageTable {
     }
 
     /// Walks the leaves of `iova_range` without changing them.
-    fn with_pages<F>(&mut self, iova_range: Range<u64>, alloc: bool, free: bool, cb: F) -> Result
+    fn with_pages<F>(
+        &mut self,
+        iova_range: Range<u64>,
+        missing: Missing,
+        free: bool,
+        cb: F,
+    ) -> Result
     where
         F: FnMut(u64, &[Pte]) -> Result,
     {
-        self.walk(iova_range, alloc, free, false, cb)
+        self.walk(iova_range, missing, free, false, cb)
     }
 
     /// Walks the leaves of `iova_range`, which `cb` may change (`mutate`).
@@ -588,7 +666,7 @@ impl UatPageTable {
     fn walk<F>(
         &mut self,
         iova_range: Range<u64>,
-        alloc: bool,
+        missing: Missing,
         free: bool,
         mutate: bool,
         cb: F,
@@ -596,8 +674,8 @@ impl UatPageTable {
     where
         F: FnMut(u64, &[Pte]) -> Result,
     {
-        let result = self.walk_inner(iova_range, alloc, free, mutate, cb);
-        if self.cleans_poc() && (alloc || free || mutate) {
+        let result = self.walk_inner(iova_range, missing, free, mutate, cb);
+        if self.cleans_poc() && (missing != Missing::Skip || free || mutate) {
             poc_barrier();
         }
         result
@@ -606,7 +684,7 @@ impl UatPageTable {
     fn walk_inner<F>(
         &mut self,
         iova_range: Range<u64>,
-        alloc: bool,
+        missing: Missing,
         free: bool,
         mutate: bool,
         mut cb: F,
@@ -615,6 +693,7 @@ impl UatPageTable {
         F: FnMut(u64, &[Pte]) -> Result,
     {
         let clean = self.cleans_poc();
+        let alloc = missing != Missing::Skip;
         mod_pr_debug!(
             "UATPageTable::with_pages: {:#x?} alloc={} free={}\n",
             iova_range,
@@ -684,6 +763,8 @@ impl UatPageTable {
                         as usize;
                     mod_pr_debug!("UATPageTable::with_pages: borrowed phys {:#x}\n", phys);
                     let driver_tables = &mut self.driver_tables;
+                    let table_count = &mut self.tables;
+                    let charge = &mut self.charge;
                     let oas_mask = self.oas_mask;
                     let firmware_tree = reserved.as_deref();
                     let entry = |p: *mut u8| -> Result<Option<PhysicalAddr>> {
@@ -694,7 +775,12 @@ impl UatPageTable {
                         let mut upte_val = upte.load(Ordering::Relaxed);
                         // Allocate if requested
                         if upte_val == 0 && alloc {
-                            let pt_page = Page::alloc_page(GFP_KERNEL | __GFP_ZERO)?;
+                            let gfp = if charge.is_some() {
+                                GFP_KERNEL_ACCOUNT
+                            } else {
+                                GFP_KERNEL
+                            };
+                            let pt_page = Page::alloc_page(gfp | __GFP_ZERO)?;
                             mod_pr_debug!(
                                 "UATPageTable::with_pages: alloc PT at {:#x}\n",
                                 pt_page.phys()
@@ -708,9 +794,23 @@ impl UatPageTable {
                                 })?;
                             }
                             if let Some(tables) = driver_tables.as_mut() {
-                                tables.push(pt_page.phys(), GFP_KERNEL)?;
+                                tables.reserve(1, GFP_KERNEL)?;
+                            }
+                            // Charge last: nothing below can fail, so a table that is
+                            // not installed is freed with no charge left behind.
+                            if let Some(charge) = charge.as_mut() {
+                                if missing == Missing::Commit {
+                                    charge.add(UAT_PGSZ as u64);
+                                } else {
+                                    charge.try_add(UAT_PGSZ as u64)?;
+                                }
+                            }
+                            if let Some(tables) = driver_tables.as_mut() {
+                                // Cannot fail: the room was reserved above.
+                                let _ = tables.push_within_capacity(pt_page.phys());
                             }
                             let pt_paddr = Page::into_phys(pt_page);
+                            *table_count += 1;
                             upte_val = pt_paddr | PTE_TYPE_LEAF_TABLE;
                             // Complete child-table initialization before a
                             // concurrent device walk can follow its parent.
@@ -896,6 +996,7 @@ impl UatPageTable {
         // SAFETY: Page tables allocated by the driver always come from Page::into_phys(). Without
         // `driver_tables`, every child table belongs to the driver.
         unsafe { Page::from_phys(phys) };
+        self.tables = self.tables.saturating_sub(1);
         Ok(())
     }
 
@@ -912,7 +1013,7 @@ impl UatPageTable {
         let expected = (range.end - range.start) >> UAT_PGBIT;
         let mut visited = 0u64;
         let mut permitted = true;
-        self.with_pages(range, false, false, |_, ptes| {
+        self.with_pages(range, Missing::Skip, false, |_, ptes| {
             visited = visited.checked_add(ptes.len() as u64).ok_or(EOVERFLOW)?;
             for pte in ptes {
                 let value = pte.load(Ordering::Acquire);
@@ -927,10 +1028,15 @@ impl UatPageTable {
         Ok(expected == visited && permitted)
     }
 
+    /// Physical page base from a resolved leaf, excluding attributes outside the output width.
+    pub(crate) fn leaf_phys(&self, entry: u64) -> PhysicalAddr {
+        entry & self.oas_mask & !(UAT_PGMSK as u64)
+    }
+
     /// Resolves an existing leaf without creating page tables.
     pub(crate) fn translate_iova(&mut self, iova: u64) -> Result<u64> {
         let entry = self.leaf_entry(iova & !(UAT_PGMSK as u64))?;
-        Ok((entry & self.oas_mask & !(UAT_PGMSK as u64)) | (iova & UAT_PGMSK as u64))
+        Ok(self.leaf_phys(entry) | (iova & UAT_PGMSK as u64))
     }
 
     /// The page frame of every page of the page-aligned `iova_range`, in one walk: what
@@ -947,7 +1053,7 @@ impl UatPageTable {
         let first = iova_range.start & self.ias_mask;
         let oas_mask = self.oas_mask;
         out.fill(u64::MAX);
-        self.with_pages(iova_range, false, false, |iova, ptes| {
+        self.with_pages(iova_range, Missing::Skip, false, |iova, ptes| {
             let index = ((iova - first) >> UAT_PGBIT) as usize;
             let slots = out.get_mut(index..index + ptes.len()).ok_or(EINVAL)?;
             for (slot, pte) in slots.iter_mut().zip(ptes) {
@@ -973,7 +1079,7 @@ impl UatPageTable {
         }
         let end = iova.checked_add(UAT_PGSZ as u64).ok_or(EINVAL)?;
         let mut value = 0;
-        self.with_pages(iova..end, false, false, |_, ptes| {
+        self.with_pages(iova..end, Missing::Skip, false, |_, ptes| {
             if let Some(pte) = ptes.first() {
                 value = pte.load(Ordering::Relaxed);
             }
@@ -987,23 +1093,114 @@ impl UatPageTable {
 
     pub(crate) fn alloc_pages(&mut self, iova_range: Range<u64>) -> Result {
         mod_pr_debug!("UATPageTable::alloc_pages: {:#x?}\n", iova_range);
-        self.with_pages(iova_range, true, false, |_, _| Ok(()))
+        self.with_pages(iova_range, Missing::Admit, false, |_, _| Ok(()))
     }
 
     /// Reserve all tables for a fixed mapping before publishing any leaves.
     /// GPUVM and the fixed-address allocator may share a page table, so check
     /// that neither owns a destination leaf before allowing failure rollback.
     pub(crate) fn prepare_map(&mut self, range: Range<u64>) -> Result {
+        self.prepare_tables(range, Missing::Admit)
+    }
+
+    /// [`Self::prepare_map`] for a mapping that the driver makes, such as its view of a queue's
+    /// rings in the client's address space. Its tables are charged to the client like all others,
+    /// but the limits do not refuse them: the driver also makes these mappings to publish a command
+    /// that SUBMIT has accepted. Then no ioctl is left to return a refusal, and userspace takes the
+    /// command's failed fence for a lost device.
+    pub(crate) fn prepare_driver_map(&mut self, range: Range<u64>) -> Result {
+        self.prepare_tables(range, Missing::Commit)
+    }
+
+    fn prepare_tables(&mut self, range: Range<u64>, missing: Missing) -> Result {
         if range.is_empty() || (range.start | range.end) & UAT_PGMSK as u64 != 0 {
             return Err(EINVAL);
         }
-        self.with_pages(range.clone(), false, false, |_, ptes| {
+        self.with_pages(range.clone(), Missing::Skip, false, |_, ptes| {
             if ptes.iter().any(|pte| pte.load(Ordering::Acquire) != 0) {
                 return Err(EBUSY);
             }
             Ok(())
         })?;
-        self.alloc_pages(range)
+        self.with_pages(range, missing, false, |_, _| Ok(()))
+    }
+
+    /// Walk IOVAs are masked by [`Self::ias_mask`]. Reassemble the canonical VA
+    /// so a comparison with a full drm_mm range is meaningful (0x2003124000 vs
+    /// 0xfffffc2003124000).
+    fn canonical_iova(ias_mask: u64, range: &Range<u64>, masked: u64) -> u64 {
+        (range.start & !ias_mask) | (masked & ias_mask)
+    }
+
+    /// Zero live leaves in `range` that do not fall inside any `tracked` VA interval.
+    /// After a hibernation restore, firmware-rebuilt reserved tables can leave
+    /// PTEs in VA ranges whose drm_mm nodes were already freed. Those leaves
+    /// make the next map fail with EBUSY.
+    pub(crate) fn clear_untracked_leaves(
+        &mut self,
+        range: Range<u64>,
+        tracked: &[Range<u64>],
+        clear: bool,
+    ) -> Result<(u32, Option<(u64, u64)>)> {
+        if range.is_empty() {
+            return Ok((0, None));
+        }
+        if (range.start | range.end) & UAT_PGMSK as u64 != 0 {
+            return Err(EINVAL);
+        }
+        let mut cleared = 0u32;
+        let mut first = None;
+        let ias_mask = self.ias_mask;
+        self.walk(range.clone(), Missing::Skip, false, clear, |iova, ptes| {
+            for (idx, pte) in ptes.iter().enumerate() {
+                let addr = Self::canonical_iova(ias_mask, &range, iova + (idx * UAT_PGSZ) as u64);
+                if addr < range.start || addr >= range.end {
+                    continue;
+                }
+                let val = pte.load(Ordering::Relaxed);
+                if val == 0 {
+                    continue;
+                }
+                let owned = tracked.iter().any(|r| addr >= r.start && addr < r.end);
+                if owned {
+                    continue;
+                }
+                if clear {
+                    pte.store(0, Ordering::Relaxed);
+                }
+                if first.is_none() {
+                    first = Some((addr, val));
+                }
+                cleared = cleared.saturating_add(1);
+            }
+            Ok(())
+        })?;
+        Ok((cleared, first))
+    }
+
+    /// First live leaf in `range`, as (canonical IOVA, PTE). Used to refuse
+    /// freeing a drm_mm node while its leaves are still set.
+    pub(crate) fn first_live_leaf(&mut self, range: Range<u64>) -> Result<Option<(u64, u64)>> {
+        if range.is_empty() {
+            return Ok(None);
+        }
+        if (range.start | range.end) & UAT_PGMSK as u64 != 0 {
+            return Err(EINVAL);
+        }
+        let mut found = None;
+        let ias_mask = self.ias_mask;
+        self.walk(range.clone(), Missing::Skip, false, false, |iova, ptes| {
+            if found.is_some() {
+                return Ok(());
+            }
+            if let Some(idx) = ptes.iter().position(|pte| pte.load(Ordering::Relaxed) != 0) {
+                let addr = Self::canonical_iova(ias_mask, &range, iova + (idx * UAT_PGSZ) as u64);
+                let val = ptes[idx].load(Ordering::Relaxed);
+                found = Some((addr, val));
+            }
+            Ok(())
+        })?;
+        Ok(found)
     }
 
     fn pte_bits(&self) -> u64 {
@@ -1046,7 +1243,7 @@ impl UatPageTable {
         let pte_bits = self.pte_bits();
         let prot = self.stored(prot);
 
-        self.walk(iova_range, true, false, true, |iova, ptes| {
+        self.walk(iova_range, Missing::Admit, false, true, |iova, ptes| {
             for (idx, pte) in ptes.iter().enumerate() {
                 let ptev = pte.load(Ordering::Relaxed);
                 if ptev != 0 {
@@ -1095,7 +1292,7 @@ impl UatPageTable {
         let prot_bits = self.stored(prot).as_pte() | self.pte_bits();
         let mut cursor = SegmentCursor::new(segments, offset, one_page)?;
 
-        self.walk(iova_range, true, false, true, |iova, ptes| {
+        self.walk(iova_range, Missing::Admit, false, true, |iova, ptes| {
             for (idx, pte) in ptes.iter().enumerate() {
                 let phys = cursor.next_page(iova + (idx * UAT_PGSZ) as u64)?;
                 let ptev = pte.load(Ordering::Relaxed);
@@ -1123,7 +1320,7 @@ impl UatPageTable {
     /// store: its failure path clears the whole range it asked for, which would otherwise
     /// also clear the other mapping's leaves.
     pub(crate) fn ensure_unmapped(&mut self, iova_range: Range<u64>) -> Result {
-        self.walk(iova_range, false, false, false, |iova, ptes| {
+        self.walk(iova_range, Missing::Skip, false, false, |iova, ptes| {
             match ptes.iter().position(|pte| pte.load(Ordering::Relaxed) != 0) {
                 Some(idx) => {
                     pr_err!(
@@ -1145,7 +1342,7 @@ impl UatPageTable {
             prot
         );
         let prot = self.stored(prot);
-        self.walk(iova_range, true, false, true, |iova, ptes| {
+        self.walk(iova_range, Missing::Admit, false, true, |iova, ptes| {
             for (idx, pte) in ptes.iter().enumerate() {
                 let ptev = pte.load(Ordering::Relaxed);
                 if ptev & PTE_TYPE_BITS != PTE_TYPE_LEAF_TABLE {
@@ -1164,7 +1361,7 @@ impl UatPageTable {
 
     pub(crate) fn unmap_pages(&mut self, iova_range: Range<u64>) -> Result {
         mod_pr_debug!("UATPageTable::unmap_pages: {:#x?}\n", iova_range);
-        self.walk(iova_range, false, false, true, |iova, ptes| {
+        self.walk(iova_range, Missing::Skip, false, true, |iova, ptes| {
             for (idx, pte) in ptes.iter().enumerate() {
                 if pte.load(Ordering::Relaxed) & PTE_TYPE_LEAF_TABLE == 0 {
                     pr_err!(
@@ -1181,7 +1378,7 @@ impl UatPageTable {
     /// Discards an aligned map operation that failed before acquiring a GPUVA owner.
     /// Missing tables and leaves are expected; existing table storage stays allocated.
     pub(crate) fn discard_partial_map(&mut self, iova_range: Range<u64>) -> Result {
-        self.walk(iova_range, false, false, true, |_, ptes| {
+        self.walk(iova_range, Missing::Skip, false, true, |_, ptes| {
             for pte in ptes {
                 pte.store(0, Ordering::Relaxed);
             }
@@ -1197,7 +1394,7 @@ impl Drop for UatPageTable {
         }
         mod_pr_debug!("UATPageTable::drop range: {:#x?}\n", &self.va_range);
         if self
-            .with_pages(self.va_range.clone(), false, true, |iova, ptes| {
+            .with_pages(self.va_range.clone(), Missing::Skip, true, |iova, ptes| {
                 for (idx, pte) in ptes.iter().enumerate() {
                     if pte.load(Ordering::Relaxed) != 0 {
                         pr_err!(
@@ -1306,6 +1503,91 @@ impl<I: Iterator<Item = (PhysicalAddr, usize)>> SegmentCursor<I> {
     }
 }
 
+/// Number of nonzero-offset seeks on a multi-segment scatterlist before lazily
+/// building a cumulative-end binary-search index. The first eligible seek
+/// stays on the linear cursor and performs no index allocation; repeated
+/// offset seeks then cost O(log S) instead of O(S).
+pub(crate) const SEGMENT_SEEK_INDEX_THRESHOLD: u8 = 1;
+
+/// Lazy cumulative-end index over a cached `(phys, len)` scatterlist slice.
+///
+/// Records exclusive logical byte ends for the longest valid, page-aligned,
+/// non-overflowing prefix of the scatterlist. Any offset past that prefix
+/// resumes linear scanning at the first unindexed segment so alignment,
+/// zero-length, and overflow validation stay identical to [`SegmentCursor`].
+pub(crate) enum SegmentSeekIndex {
+    Unbuilt(u8),
+    Ready(KVVec<usize>),
+    Failed,
+}
+
+impl SegmentSeekIndex {
+    pub(crate) const fn new() -> Self {
+        Self::Unbuilt(0)
+    }
+
+    /// Returns `(start_index, local_offset)` for seeking to `offset` in `segments`.
+    ///
+    /// Preserves the zero-offset and single-segment fast paths and avoids
+    /// allocating on the first nonzero seek. On allocation failure, falls back
+    /// permanently to the linear cursor (`(0, offset)`).
+    pub(crate) fn locate<P, L>(
+        &mut self,
+        segments: &[(P, L)],
+        offset: usize,
+        mut as_phys_len: impl FnMut(&(P, L)) -> Option<(PhysicalAddr, usize)>,
+    ) -> (usize, usize) {
+        if offset == 0 || (offset & UAT_PGMSK) != 0 || segments.len() <= 1 {
+            return (0, offset);
+        }
+        match self {
+            Self::Failed => return (0, offset),
+            Self::Unbuilt(seeks) => {
+                if *seeks < SEGMENT_SEEK_INDEX_THRESHOLD {
+                    *seeks += 1;
+                    return (0, offset);
+                }
+                match Self::build(segments, &mut as_phys_len) {
+                    Ok(ends) => *self = Self::Ready(ends),
+                    Err(_) => {
+                        *self = Self::Failed;
+                        return (0, offset);
+                    }
+                }
+            }
+            Self::Ready(_) => {}
+        }
+        let Self::Ready(ends) = self else {
+            return (0, offset);
+        };
+        let idx = ends.partition_point(|&end| end <= offset);
+        let prev_end = if idx == 0 { 0 } else { ends[idx - 1] };
+        (idx, offset - prev_end)
+    }
+
+    fn build<P, L>(
+        segments: &[(P, L)],
+        as_phys_len: &mut impl FnMut(&(P, L)) -> Option<(PhysicalAddr, usize)>,
+    ) -> Result<KVVec<usize>> {
+        let mut ends = KVVec::with_capacity(segments.len(), GFP_KERNEL_ACCOUNT)?;
+        let mut total = 0usize;
+        for seg in segments {
+            let Some((dma_addr, dma_len)) = as_phys_len(seg) else {
+                break;
+            };
+            if (dma_addr & (UAT_PGMSK as PhysicalAddr)) != 0 || (dma_len & UAT_PGMSK) != 0 {
+                break;
+            }
+            let Some(next) = total.checked_add(dma_len) else {
+                break;
+            };
+            total = next;
+            let _ = ends.push_within_capacity(total);
+        }
+        Ok(ends)
+    }
+}
+
 #[kernel::macros::kunit_tests(asahi_pgtable_segments)]
 mod tests {
     use super::*;
@@ -1345,5 +1627,168 @@ mod tests {
         assert!(SegmentCursor::new([(0x10_0004, PG)].into_iter(), 0, false).is_err());
         assert!(SegmentCursor::new([(0x10_0000, PG + 4)].into_iter(), 0, false).is_err());
         assert!(SegmentCursor::new([(0x10_0000, PG)].into_iter(), PG, false).is_err());
+    }
+
+    #[test]
+    fn seek_index_matches_linear_cursor_including_invalid_prefix() {
+        let segs = [
+            (0x10_0000 as PhysicalAddr, 2 * PG),
+            (0x20_0000, 0),
+            (0x30_0000, PG),
+            (0x40_0004, PG),
+            (0x50_0000, PG),
+        ];
+        let mut index = SegmentSeekIndex::new();
+
+        // The first eligible seek performs no index allocation.
+        assert_eq!(index.locate(&segs, PG, |&s| Some(s)), (0, PG));
+        assert!(matches!(index, SegmentSeekIndex::Unbuilt(1)));
+
+        // Second nonzero seek builds the index up to the invalid segment (len == 3).
+        let (idx, local) = index.locate(&segs, 2 * PG, |&s| Some(s));
+        assert!(matches!(index, SegmentSeekIndex::Ready(ref ends) if ends.len() == 3));
+        assert_eq!((idx, local), (2, 0));
+
+        // Compare linear vs indexed across valid, boundary, past-invalid, and unaligned offsets.
+        for off in [0, PG, 2 * PG, 3 * PG, 4 * PG, 5 * PG, 0x100] {
+            let (start, local) = index.locate(&segs, off, |&s| Some(s));
+            let linear =
+                SegmentCursor::new(segs.into_iter(), off, false).and_then(|mut c| c.next_page(0));
+            let indexed = SegmentCursor::new(segs[start..].iter().copied(), local, false)
+                .and_then(|mut c| c.next_page(0));
+            assert_eq!(indexed, linear);
+        }
+    }
+}
+
+#[kunit_tests(asahi_pgtable_charge)]
+mod pgtable_charge_tests {
+    use super::*;
+    use crate::memacct::{
+        Client,
+        Ledger,
+        Limits,
+        Usage, //
+    };
+
+    const PG: u64 = UAT_PGSZ as u64;
+    /// The span of one leaf table (32 MiB); a level-1 table spans 2048 of them.
+    const LEAF_SPAN: u64 = PG << UAT_LVBIT;
+    /// Only written into leaves, never accessed.
+    const PHYS: PhysicalAddr = 0x8_0000_0000;
+
+    static TABLES: Ledger = Ledger::new();
+
+    #[test]
+    fn tables_are_charged_to_the_client_until_dropped() -> Result {
+        TABLES.set_limits(Limits { device: 0, client: 0 });
+        let client = Client::new()?;
+        let mut pt = UatPageTable::new(42, 42)?;
+        let first = 64 * LEAF_SPAN..66 * LEAF_SPAN;
+        let second = 66 * LEAF_SPAN..67 * LEAF_SPAN;
+        // One page repeated over two leaf tables, below one level-1 table, before the charge.
+        pt.map_pages(first.clone(), PHYS, prot::PROT_GPU_SHARED_RW, true)?;
+        pt.charge_to(Usage::new(&TABLES, client.clone()));
+        // The root and the three tables are charged at once.
+        assert_eq!((client.committed(), client.resident()), (4 * PG, 4 * PG));
+        // A further leaf table is charged as it is allocated.
+        pt.map_pages(second.clone(), PHYS, prot::PROT_GPU_SHARED_RW, true)?;
+        assert_eq!((client.committed(), client.resident()), (5 * PG, 5 * PG));
+        // Unmapping keeps the tables, and their charge, until the page table is dropped.
+        pt.unmap_pages(first)?;
+        pt.unmap_pages(second)?;
+        assert_eq!(client.committed(), 5 * PG);
+        drop(pt);
+        assert_eq!((client.committed(), client.resident()), (0, 0));
+        assert_eq!(TABLES.user_committed.load(Ordering::Relaxed), 0);
+        assert_eq!(TABLES.user_resident.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+
+    static REFUSE: Ledger = Ledger::new();
+
+    #[test]
+    fn a_table_past_the_client_limit_is_refused() -> Result {
+        // Room for the root, one level-1 table and one leaf table.
+        REFUSE.set_limits(Limits { device: 0, client: 3 * PG });
+        let client = Client::new()?;
+        let mut pt = UatPageTable::new(42, 42)?;
+        pt.charge_to(Usage::new(&REFUSE, client.clone()));
+        let range = 64 * LEAF_SPAN..66 * LEAF_SPAN;
+        assert_eq!(
+            pt.map_pages(range.clone(), PHYS, prot::PROT_GPU_SHARED_RW, true),
+            Err(ENOMEM)
+        );
+        assert_eq!(client.committed(), 3 * PG);
+        assert_eq!(pt.tables, 2);
+        assert_eq!(REFUSE.refused.load(Ordering::Relaxed), 1);
+        // The first leaf table's span was written before the refusal: clear it as a failed map
+        // does.
+        pt.discard_partial_map(range)?;
+        drop(pt);
+        assert_eq!(client.committed(), 0);
+        assert_eq!(REFUSE.user_committed.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+
+    static DRIVER_MAP: Ledger = Ledger::new();
+
+    #[test]
+    fn the_tables_of_a_driver_map_are_charged_but_never_refused() -> Result {
+        // Room for the root alone, against the client's and the device's limit.
+        DRIVER_MAP.set_limits(Limits {
+            device: PG,
+            client: PG,
+        });
+        let client = Client::new()?;
+        let mut pt = UatPageTable::new(42, 42)?;
+        pt.charge_to(Usage::new(&DRIVER_MAP, client.clone()));
+        let range = 64 * LEAF_SPAN..66 * LEAF_SPAN;
+        assert_eq!(pt.prepare_map(range.clone()), Err(ENOMEM));
+        assert_eq!((client.committed(), pt.tables), (PG, 0));
+        assert_eq!(DRIVER_MAP.refused.load(Ordering::Relaxed), 1);
+        // One level-1 table and two leaf tables, past both limits.
+        pt.prepare_driver_map(range.clone())?;
+        assert_eq!((client.committed(), client.resident()), (4 * PG, 4 * PG));
+        assert_eq!(pt.tables, 3);
+        assert_eq!(DRIVER_MAP.refused.load(Ordering::Relaxed), 1);
+        // They count against the next bind.
+        assert_eq!(pt.prepare_map(66 * LEAF_SPAN..67 * LEAF_SPAN), Err(ENOMEM));
+        drop(pt);
+        assert_eq!(client.committed(), 0);
+        assert_eq!(DRIVER_MAP.user_committed.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+
+    static REFUSE_SHARED: Ledger = Ledger::new();
+
+    #[test]
+    fn a_refused_table_is_neither_charged_nor_recorded() -> Result {
+        // A borrowed root whose own tables are recorded one by one, as below a firmware root:
+        // the root is not the client's, so the limit leaves room for one level-1 and one leaf
+        // table.
+        REFUSE_SHARED.set_limits(Limits { device: 0, client: 2 * PG });
+        let client = Client::new()?;
+        let ttb = Page::into_phys(Page::alloc_page(GFP_KERNEL | __GFP_ZERO)?);
+        let mut pt = UatPageTable::new_with_ttb(ttb, 0..1u64 << 42, 42, 42, true, None)?;
+        pt.charge_to(Usage::new(&REFUSE_SHARED, client.clone()));
+        let range = 64 * LEAF_SPAN..66 * LEAF_SPAN;
+        assert_eq!(
+            pt.map_pages(range.clone(), PHYS, prot::PROT_GPU_SHARED_RW, true),
+            Err(ENOMEM)
+        );
+        // The charge matches the tables kept: the refused leaf table was freed, not recorded.
+        assert_eq!(client.committed(), 2 * PG);
+        assert_eq!(pt.tables, 2);
+        assert_eq!(pt.driver_tables.as_ref().map(|t| t.len()), Some(2));
+        assert_eq!(REFUSE_SHARED.refused.load(Ordering::Relaxed), 1);
+        pt.discard_partial_map(range)?;
+        drop(pt);
+        assert_eq!(client.committed(), 0);
+        assert_eq!(REFUSE_SHARED.user_committed.load(Ordering::Relaxed), 0);
+        // SAFETY: The root came from Page::into_phys() above and the page table that borrowed
+        // it is gone.
+        unsafe { Page::from_phys(ttb) };
+        Ok(())
     }
 }

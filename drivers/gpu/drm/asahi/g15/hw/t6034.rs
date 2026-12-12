@@ -1,17 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 
-//! J514M/T6034 (M3 Max, G15C) measured boot-chain profile.
+//! T6034 (M3 Max, G15C), the 30-core part on J514M and J516M.
 //!
-//! The powered identity read on this J514M found four ten-slot clusters with
-//! enabled masks [0x1fd, 0x1fd, 0x1fc, 0x1ed], or 30 enabled cores. Its ADT has
-//! four voltage tables and six memory channels. The four-cluster G15C object
-//! and command layouts below are inherited from T6031; they are not a native
-//! macOS capture of this machine. The J516C power/reference words remain
-//! unqualified for this board and are identified at admission.
-//!
-//! The loaded firmware identity below was measured after native display
-//! publication on J514M. Runtime and power/thermal qualification remain
-//! pending; this profile never permits the generic digest-prefix override.
+//! The four physical clusters share the T6031 command layout. Six memory
+//! channels need a shorter cache mapping and repacked subsequent VAs.
+//! Only full firmware identities measured on each board are admitted.
+//! The inherited J516C power reference remains unqualified on T6034.
 
 use super::super::Config;
 use super::{FirmwareBuild, HwId, IoMap, Layout};
@@ -74,19 +68,21 @@ pub(crate) const CONFIG: Config = Config {
         version: 0x07041100,
         counts: 0x0021040a,
     }],
+    // Both boards reported the same exact identity under the 14.x handoff.
     firmware: &[FirmwareBuild {
-        name: "J514M RTKit 2419.140.12 (runtime qualification pending)",
-        machine: Some(kernel::c_str!("apple,j514m")),
+        name: "T6034 RTKit 2419.140.12 (J514M and J516M)",
+        machine: None,
         text_size: 0x64000,
         data_size: 0x140000,
         marker: 0x5cf28,
+        boot_filled: &[],
         text_sha256: [
-                0x4c, 0xa2, 0x4b, 0x65, 0x8f, 0x8e, 0xbe, 0x7c, 0x27, 0x37, 0x5f, 0xdf, 0x38,
-                0xe4, 0x1e, 0x5d, 0xaf, 0x86, 0x32, 0x51, 0x50, 0x77, 0xb5, 0x37, 0xca, 0x19,
-                0xe6, 0xd0, 0xdc, 0x77, 0x04, 0xb7,
+            0x4c, 0xa2, 0x4b, 0x65, 0x8f, 0x8e, 0xbe, 0x7c, 0x27, 0x37, 0x5f, 0xdf, 0x38, 0xe4,
+            0x1e, 0x5d, 0xaf, 0x86, 0x32, 0x51, 0x50, 0x77, 0xb5, 0x37, 0xca, 0x19, 0xe6, 0xd0,
+            0xdc, 0x77, 0x04, 0xb7,
         ],
     }],
-    machine: kernel::c_str!("apple,j514m"),
+    machine: kernel::c_str!("apple,t6034"),
     platform: super::Platform::DeviceTree,
     layout: &LAYOUT,
     board: super::Board::DeviceTree(&super::super::board::record::J516C),
@@ -94,3 +90,8 @@ pub(crate) const CONFIG: Config = Config {
     // ten slots per cluster used by these G15C command words.
     compute: super::t6031::CONFIG.compute,
 };
+
+/// Fuse positions vary between Macs. Each admitted part has 30 enabled cores.
+pub(crate) fn valid_core_count(cores: u64) -> bool {
+    cores.count_ones() == 30
+}

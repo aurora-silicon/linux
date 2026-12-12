@@ -15,7 +15,7 @@
 //! # Plugging into the shared driver
 //!
 //! - [`Driver`] is a separate platform driver with a module alias. Its probe must wait for
-//!   the native display (T6030 and T6031) and the PMP supplier (T6030) before booting
+//!   the native display (T6030, T6031 and T6034) and the PMP supplier (T6030) before booting
 //!   firmware. It calls [`crate::driver::AsahiPlatformDriver::probe_g15`].
 //! - [`Gpu`] implements [`crate::gpu::Gpu`]: GET_PARAMS identity, VM creation (`new_vm`),
 //!   queues (`new_queue`, see [`queue`]) and timestamp buffers.
@@ -70,6 +70,7 @@ mod queue;
 mod recovery;
 pub(crate) mod regs;
 mod slots;
+pub(crate) mod stats;
 mod timestamp;
 pub(crate) mod uat;
 mod vm;
@@ -222,11 +223,6 @@ impl platform::Driver for Driver<'_> {
                 }) {
                     return Err(ENODEV);
                 }
-                let cfg = if cfg.chip_id == 0x6034 && boot::glue::machine(c_str!("apple,j516m")) {
-                    &hw::j516m::CONFIG
-                } else {
-                    cfg
-                };
                 dev_info!(pdev.as_ref(), "G15: probing ({})\n", cfg.name);
                 match crate::driver::AsahiPlatformDriver::probe_g15(pdev, cfg) {
                     Ok(driver) => Some(driver),
@@ -420,6 +416,7 @@ pub(crate) struct Gpu {
     pub(crate) shared: Arc<Shared>,
     /// The adopted UAT, for creating and binding user VMs without the device lock.
     pub(crate) uat: Arc<mmu::Uat>,
+    stats: Arc<crate::stats::StatsSnapshot>,
 }
 
 impl Gpu {
@@ -467,11 +464,24 @@ impl Gpu {
         let (id, max_frequency_khz) = (booted.id, booted.max_frequency_khz);
         // The backend: graphs, slots, pools, engine, recovery and VM registry.
         let firmware = Firmware::start_backend(dev, cfg, booted, &shared)?;
+        let table_a = board::table_a_mhz(&firmware.session.adt);
+        let freq_table =
+            crate::stats_m3::FreqTable::from_slice(&table_a, (board::DVFS_STATES - 1) as u32);
         *shared.state.lock() = Some(firmware);
         // The engine's statistics file (a debugfs failure does not fail the probe).
         if let Err(error) = shared.start_engine() {
             dev_warn!(dev.as_ref(), "G15: no aurora-g15 debugfs ({:?})\n", error);
         }
+        let stats = Arc::new(
+            crate::stats::StatsSnapshot {
+                qualified_reader: Some(crate::stats::QualifiedReader::G15(stats::Reader(
+                    shared.clone(),
+                    freq_table,
+                ))),
+                ..Default::default()
+            },
+            GFP_KERNEL,
+        )?;
         let gpu = Arc::new(
             Gpu {
                 cfg,
@@ -480,6 +490,7 @@ impl Gpu {
                 ids: Default::default(),
                 shared,
                 uat,
+                stats,
             },
             GFP_KERNEL,
         )?;
@@ -599,8 +610,16 @@ impl Firmware {
 }
 
 impl gpu::Gpu for Gpu {
+    fn supports_high_priority(&self) -> bool {
+        true
+    }
+
+    fn max_cmdbuf_size(&self) -> usize {
+        command::MAX_CMDBUF
+    }
+
     fn stats_snapshot(&self) -> Option<Arc<crate::stats::StatsSnapshot>> {
-        None
+        Some(self.stats.clone())
     }
 
     fn as_any(&self) -> &dyn Any {
