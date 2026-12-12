@@ -648,29 +648,21 @@ gp100_clk_update_power_cap_locked(struct gp100_clk *clk, enum gp100_power_poll p
 			u32 ref_khz = clk->cur_khz
 				      ? min(clk->pwr_cap_khz, clk->cur_khz)
 				      : clk->pwr_cap_khz;
+			bool critical = crit_uw && (u64)uw >= crit_uw;
 
-			if (crit_uw && (u64)uw >= crit_uw) {
-				if (base_cap && ref_khz > base_cap)
-					clk->pwr_cap_khz = min(clk->pwr_cap_khz,
-							       base_cap);
-				else if (ref_khz > floor_khz + GP100_PWR_STEP_KHZ)
-					clk->pwr_cap_khz = ref_khz - GP100_PWR_STEP_KHZ;
-				else
-					clk->pwr_cap_khz = floor_khz;
-				if (__ratelimit(&pwr_rs))
-					nvkm_warn(subdev,
-						  "power guard: %d mW >= crit %llu mW; capping GPC to %u MHz core\n",
-						  uw / 1000, div_u64(crit_uw, 1000),
-						  clk->pwr_cap_khz / 2000);
-			} else if ((u64)uw >= limit_uw) {
+			if (critical || (u64)uw >= limit_uw) {
 				if (ref_khz > floor_khz + GP100_PWR_STEP_KHZ)
 					clk->pwr_cap_khz = ref_khz - GP100_PWR_STEP_KHZ;
 				else
 					clk->pwr_cap_khz = floor_khz;
+				/* The base ceiling must never weaken the normal step. */
+				if (critical && base_cap && ref_khz > base_cap)
+					clk->pwr_cap_khz = min(clk->pwr_cap_khz, base_cap);
 				if (__ratelimit(&pwr_rs))
 					nvkm_warn(subdev,
-						  "power guard: %d mW >= limit %llu mW; capping GPC to %u MHz core\n",
-						  uw / 1000, div_u64(limit_uw, 1000),
+						  "power guard: %d mW >= %s %llu mW; capping GPC to %u MHz core\n",
+						  uw / 1000, critical ? "crit" : "limit",
+						  div_u64(critical ? crit_uw : limit_uw, 1000),
 						  clk->pwr_cap_khz / 2000);
 			} else if (clk->pwr_cap_khz < clk->hw_max_khz &&
 				   (u64)uw <= div_u64(limit_uw * 9ULL, 10ULL)) {

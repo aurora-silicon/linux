@@ -75,6 +75,9 @@ def mutate(code, name):
     elif name == "discard-probe":
         old = "gp100_clk_update_power_cap_locked(clk, GP100_POWER_INIT);"
         new = old + "\n\tclk->pwr_cap_khz = clk->hw_max_khz;"
+    elif name == "critical-skips-step":
+        old = "min(clk->pwr_cap_khz, base_cap)"
+        new = "base_cap"
     elif name == "repeat-probe":
         old = "gp100_clk_update_power_cap_locked(clk, GP100_POWER_INIT);"
         new = old + "\n\t" + old
@@ -323,6 +326,16 @@ static void test_initial_power(void)
 	icc.rails = false;
 	gp100_clk_init_power_cap(&c);
 	assert(icc.reads == 5 && !c.pwr_sensor_ok && c.pwr_cap_khz == HWMAX);
+
+	icc.rails = true;
+	/* Crossing the critical threshold must not reduce the downclock. */
+	c.cur_khz = BASE + GP100_PWR_STEP_KHZ / 2;
+	icc.reading = 300000000 - 1;
+	gp100_clk_init_power_cap(&c);
+	assert(c.pwr_cap_khz == BASE - GP100_PWR_STEP_KHZ / 2);
+	icc.reading++;
+	gp100_clk_init_power_cap(&c);
+	assert(c.pwr_cap_khz == BASE - GP100_PWR_STEP_KHZ / 2);
 }
 
 static void test_power_dropout(void)
@@ -674,6 +687,7 @@ def main():
                                                "drop-rate-limit",
                                                "critical-at-boost",
                                                "discard-probe", "repeat-probe",
+                                               "critical-skips-step",
                                                "zero-as-headroom", "zero-loses-clamp",
                                                "zero-disables-sensor", "zero-strands-cap",
                                                "relax-on-dropout", "idle-loses-clamp",
