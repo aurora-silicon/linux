@@ -4644,10 +4644,15 @@ mod tests {
 
         /* The hang is the head of its slot when the restart comes; firmware had not written its
          * words, so the restart keeps it, and then retires it without running it. */
+        /* Only a queue with a replay worker holds unexecuted entries
+         * for take_set. Drive that decision synchronously below. */
+        extern "C" fn noop(_: *mut core::ffi::c_void) {}
+        let worker = ok!(shim::Backlog::new(noop, core::ptr::null_mut()));
         let slot = ok!(kernel::sync::Arc::pin_init(
             fence::StampSlot::new_with_base(45, 0, core::ptr::null_mut()),
             GFP_KERNEL,
         ));
+        slot.set_replay_worker(worker.as_raw());
         let unrun: [u64; 2] = [0, 0];
         let (hang, s1) = ok!(slot.push_full(
             &mut ok!(slot.prepare(true)),
@@ -4685,6 +4690,7 @@ mod tests {
         /* A head reached without a restart starts its own account, as before. */
         let new = sksm_head_watch(at(40_000), None, POLL);
         assert!(new.origin == at(40_000) && !new.replayed && new.shared == 0);
+        slot.set_replay_worker(core::ptr::null_mut());
         slot.abort_all(ENODATA);
     }
 
