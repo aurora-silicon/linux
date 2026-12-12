@@ -905,7 +905,7 @@
 			compatible = "apple,t8140-pmgr", "apple,t8103-pmgr", "syscon", "simple-mfd";
 			#address-cells = <1>;
 			#size-cells = <1>;
-			reg = <0x3 0x8280000 0 0xc000>;
+			reg = <0x3 0x8280000 0 0x10000>;
 			/* child nodes are added in t8140-pmgr.dtsi */
 		};
 
@@ -1176,6 +1176,8 @@
 			reg-names = "asc", "sram";
 			mboxes = <&mtp_mbox>;
 			iommus = <&mtp_dart 0>;
+			power-domains = <&ps_mtp_sram>;
+			resets = <&ps_mtp_cpu>;
 			#helper-cells = <0>;
 			status = "disabled";
 		};
