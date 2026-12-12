@@ -7,6 +7,7 @@ They document an unresolved peer contract, not successful replay protection.
 """
 from pathlib import Path
 import json, hashlib, subprocess
+from common import classic_unit
 
 def check(root, output):
     import edid
@@ -32,9 +33,35 @@ def check(root, output):
     # afk_send_command_common(); afk_send_command_timeout_len() wraps it.
     if 'static int afk_send_command_common(' in afk:
         sender=extract(afk,'static int afk_send_command_common(')+'\n'+sender
+    tx_lock='tx_lock,' if 'static int afk_epic_publish_locked(' in afk else ''
+    # The command's queueing, which a tunnel connect's gate may hold (dcp_dptx_send_gated()).
+    if 'static int afk_command_enqueue(' in afk:
+        start=afk.index('struct afk_command_send {')
+        queueing=afk[start:afk.index('};',start)+2].replace('struct completion *completion;','int *completion;')
+        if tx_lock:
+            queueing+=(
+                '\nstatic int afk_send_epic(struct apple_dcp_afkep *,u32,u16,int,int,u8,const void *,size_t);\n'
+                'static int afk_epic_publish_locked(struct apple_dcp_afkep *e,u32 channel,u16 tag,int type,int category,u8 subtype,const void *p,size_t n,u64 token,u32 *wptr,u64 *published)\n'
+                '{ int r=afk_send_epic(e,channel,tag,type,category,subtype,p,n);(void)token;assert(e->tx_lock);*wptr=tag;*published=!r;return r; }\n'
+                'static int afk_epic_ring(struct apple_dcp_afkep *e,u32 wptr) { (void)wptr;assert(e->tx_lock);return 0; }\n'
+            )
+        sender=(queueing+'\n'+extract(afk,'static int afk_command_enqueue(')+'\n'
+                '/* No tunnel connect here: every command is queued at once. */\n'
+                'static int dcp_dptx_send_gated(struct apple_dcp_afkep *ep,int (*enqueue)(void *),void *arg)\n'
+                '{ (void)ep;return enqueue(arg); }\n'+sender)
+    if 'static int afk_tx_admit_locked(' in afk:
+        sender=(extract(afk,'static int afk_tx_failed_under_tx_lock(')+'\n'+
+                extract(afk,'static int afk_tx_admit_locked(')+'\n'+sender)
     unit=unit[:unit.index('int main(void)')]
+    unit=unit.replace('bool lock,stopping;',
+                      'bool lock,'+tx_lock+'stopping,tx_paused,rx_paused,rx_failed;unsigned int tx_active;')
+    unit=unit.replace('bool dcpext;',
+                      'bool dcpext,afk_tx_lock,afk_tx_closed,afk_rx_failed,crashed;')
     unit=unit.replace('static unsigned int dma_frees,opens;',r'''
     static unsigned int dma_frees,opens;
+    #define ESHUTDOWN 108
+    #define spin_lock(lock) do { assert(!*(lock)); *(lock)=true; } while(0)
+    #define spin_unlock(lock) do { assert(*(lock)); *(lock)=false; } while(0)
     #define SZ_1M (1U<<20)
     #define GFP_KERNEL 0
     #define DECLARE_COMPLETION_ONSTACK(c) int c=0
@@ -50,7 +77,7 @@ def check(root, output):
     static void *dma_pool[2];static bool dma_busy[2];static unsigned int dma_cursor;
     static bool reuse_dma,ack_current,inject_late;
     static u8 current_reply[128],saved_reply[128];static size_t current_size,saved_size;
-    static u16 current_channel;static u8 current_tag;
+    static u16 current_channel __attribute__((unused));static u8 current_tag __attribute__((unused));
     static void afk_v2_receive(struct apple_dcp_afkep *,u32,u32,const void *,size_t);
     static void *dma_alloc_coherent(void *dev,size_t n,dma_addr_t *address,int flags) {
         (void)dev;(void)flags;assert(n==32);void *p;
@@ -99,6 +126,10 @@ def check(root, output):
             current_channel=channel;current_tag=tag;return 0;
         }
     '''+marker)
+    unit=unit.replace('static void afk_v2_callback(',
+                      'static int afk_send_epic_published(struct apple_dcp_afkep *e,u32 channel,u16 tag,int type,int category,u8 subtype,const void *p,size_t n,u64 *published)\n'
+                      '{ int r=afk_send_epic(e,channel,tag,type,category,subtype,p,n); if(published) *published=!r; return r; }\n'
+                      'static void afk_v2_callback(')
 
     tests=r'''
     static void setup(void) {
@@ -255,6 +286,10 @@ def check(root, output):
     #ifndef EOVERFLOW
     #define EOVERFLOW 75
     #endif
+    #ifndef le16_to_cpu
+    #define le16_to_cpu(x) (x)
+    #endif
+    struct epic_service_call { u8 _pad0[2];u16 group;u32 command,data_len,magic;u8 _pad1[48]; };
     static bool apple_rtkit_is_running(void *r) { (void)r;assert(!"T6030 dcpext diagnostic on H17P");return false; }
     static bool apple_rtkit_is_crashed(void *r) { (void)r;assert(!"T6030 dcpext diagnostic on H17P");return false; }
     '''+sender
@@ -276,6 +311,7 @@ def check(root, output):
     includes=[root/'drivers/gpu/drm/apple',root/'tools/testing/selftests/drivers/gpu/apple-afkv2/host-include']
     results=[]
     def run(name,text,cases):
+        text=classic_unit(text)
         area=out/name;area.mkdir(exist_ok=True);(area/'host.c').write_text(text)
         cmd=['clang','-std=gnu11','-Wall','-Werror','-Wno-unused-function','-O1','-g','-fsanitize=address,undefined','-fno-omit-frame-pointer']+['-I'+str(p) for p in includes]+[str(area/'host.c'),'-o',str(area/'host')]
         (area/'command.json').write_text(json.dumps(cmd,indent=2)+'\n')
@@ -310,6 +346,9 @@ def check(root, output):
     static void destroy_workqueue(void *wq) { assert(wq && !destroyed);while(fifo_head) run_one_work();destroyed=true; }
     #define IS_ERR_OR_NULL(p) (!(p) || IS_ERR(p))
     #define debugfs_remove_recursive(p) ((void)(p))
+    #define cmpxchg(p,old,new) ({ __typeof__(*(p)) expected=(old); \
+        __atomic_compare_exchange_n((p),&expected,(new),false,__ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST); \
+        expected; })
     #define kzalloc(n,g) calloc(1,n)
     #define kvfree(p) free(p)
     #define ESHUTDOWN 108
@@ -328,9 +367,9 @@ def check(root, output):
     # The actual RX loop uses the real ring buffers instead of the diagnostic mock.
     queued=queued.replace('struct apple_dcp_afkep { struct { bool ready;u32 *rptr,*wptr; } txbfr,rxbfr;u8 *command_tags;',
                           'struct apple_dcp_afkep { u8 *command_tags;',1)
-    queued=queued.replace('struct apple_dcp_afkep { u8 *command_tags;bool lock,stopping;',
+    queued=queued.replace('struct apple_dcp_afkep { u8 *command_tags;bool lock,'+tx_lock+'stopping,tx_paused,rx_paused,rx_failed;unsigned int tx_active;',
                           'typedef u32 __le32;\n'+extract(afh,'struct afk_ringbuffer {')+';\n'
-                          'struct apple_dcp_afkep { u8 *command_tags;int started,stopped;struct afk_ringbuffer txbfr,rxbfr;void *debugfs_entry;bool lock,stopping;')
+                          'struct apple_dcp_afkep { u8 *command_tags;int started,stopped;struct afk_ringbuffer txbfr,rxbfr;void *debugfs_entry;bool lock,stopping,tx_paused,rx_paused,rx_failed;unsigned int tx_active;u32 rx_head,rx_count,rx_admitted;')
     queued=queued.replace('bool external_physically_absent,hpd_mutex,quiescing,typec_cable_connected;',
                           'bool retain_dma,external_physically_absent,hpd_mutex,quiescing,typec_cable_connected;')
     queued=queued.replace('static void run_retries(void) { assert(!ep.lock);if(ep.service_work.pending) { ep.service_work.pending=false;afk_service_worker(&ep.service_work); } }',
@@ -355,6 +394,15 @@ def check(root, output):
     }
     '''
     af=(root/'drivers/gpu/drm/apple/afk.c').read_text()
+    if 'mutex_lock(&afkep->tx_lock);' in af:
+        queued=queued.replace('bool lock,stopping','bool lock,tx_lock,stopping',1)
+    if 'atomic_inc(&ep->sleep_jobs);' in af:
+        # The receive jobs a firmware sleep waits for; nothing here waits.
+        anchor='struct apple_dcp_afkep { u8 *command_tags;int started,stopped;'
+        assert queued.count(anchor)==1
+        queued=queued.replace(anchor,'typedef int atomic_t;\n'
+                              '#define atomic_inc(p) ((void)++*(p))\n'
+                              '#define atomic_dec_return_release(p) (--*(p))\n'+anchor+'atomic_t sleep_jobs;',1)
     if 'static bool afk_compact_capable(' in af:
         # The desktop 26.x ring messages and compact state; the actual
         # capability check keeps this H17P endpoint on the classic path.
@@ -377,6 +425,7 @@ def check(root, output):
     for signature in ['static inline unsigned int afk_ring_drain_budget(', 'static inline unsigned int afk_ring_drain(']:
         queued+=extract(afh,signature)+'\n'
     for signature in ['static bool afk_recv_entry(', 'static void afk_recv_drain(',
+                      'static void afk_handle_rx_word(',
                       'static void afk_receive_message_worker(', 'int afk_receive_message(', 'void afk_quiesce(', 'static void afk_release_context(']:
         queued+=extract(af,signature)+'\n'
     queued+=r'''
@@ -406,8 +455,16 @@ def check(root, output):
             afk_service_put(old);assert(!fifo_head && !old->users);
             assert(afk_receive_message(&ep,RBEP_RECV)==-ESHUTDOWN);assert(!fifo_head);
             afk_quiesce(&ep);assert(!fifo_head);
-            struct apple_dcp_afkep *empty=calloc(1,sizeof(*empty));assert(empty);empty->dcp=&d;
+            struct apple_dcp_afkep *empty=calloc(1,sizeof(*empty));assert(empty);
+            struct apple_dcp_afkep *replacement=calloc(1,sizeof(*replacement));assert(replacement);
+            empty->dcp=replacement->dcp=&d;
+            empty->endpoint=replacement->endpoint=0x20;
+            d.v27_sleep_transport=true;
+            d.sleep_v27_ep[0]=replacement;
             afk_release_context(empty);
+            assert(d.sleep_v27_ep[0]==replacement && "retired endpoint cannot clear its replacement");
+            afk_release_context(replacement);
+            assert(!d.sleep_v27_ep[0] && "owned endpoint clears its own route");
             cleanup();
         }
         assert(!drain_warnings);

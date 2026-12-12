@@ -1,11 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /* Copyright The Asahi Linux Contributors */
 
-/* Include all per-version headers before defining DCP_FW ourself. */
+/*
+ * Include all per-version headers before defining DCP_FW ourself.
+ * dcp-internal.h pulls in the remaining ones; included first from inside
+ * the template, they would rely on #pragma push_macro to keep our DCP_FW,
+ * which sparse does not implement.
+ */
 #include "iomfb_v12_3.h"
 #include "iomfb_v13_3.h"
 #include "iomfb_v14_7_tpl.h"
 #include "iomfb_h17p.h"
+#include "dcp-internal.h"
 #include "version_utils.h"
 
 static const struct dcp_method_entry dcp_methods[dcpep_num_methods] = {
@@ -33,6 +39,8 @@ static const struct dcp_method_entry dcp_methods[dcpep_num_methods] = {
 	IOMFB_METHOD("A466", dcpep_flush_supports_power),
 	IOMFB_METHOD("A467", iomfbep_abort_swaps_dcp),
 	IOMFB_METHOD("A472", dcpep_set_power_state),
+	/* Unnamed here as on the later firmwares, see iomfb_s2r_500_v13_3(). */
+	IOMFB_METHOD("A500", dcpep_unnamed_500),
 };
 
 #define DCP_FW v13_3
@@ -110,8 +118,12 @@ void DCP_FW_NAME(iomfb_start)(struct apple_dcp *dcp)
 {
 	dcp->cb_handlers = cb_handlers;
 
-	dcp_start_signal(dcp, false, dcp_started, NULL);
+	iomfb_template_start(dcp);
 }
 
 #undef DCP_FW_VER
 #undef DCP_FW
+
+#if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
+#include "iomfb-legacy-methods-test.c"
+#endif

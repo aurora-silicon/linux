@@ -17,14 +17,21 @@ description: |
 
   The controller can be polled when interrupt resources are not supplied.
 
-  T8132 omits the register-selection interrupt, so selection is polled while
-  event, standby and wakeup notifications use interrupts.
+  Controllers that omit the register-selection interrupt poll register
+  selection and read the payload length of a selected register from register
+  0x1f, while event, standby and wakeup notifications use interrupts. Legacy
+  device trees also carry `apple,t8132-sn201202x` or `apple,t8152-sn201202x`
+  compatibles for those controllers.
 
 properties:
   compatible:
     oneOf:
       - const: apple,sn201202x
       - items:
+          - const: apple,t8132-sn201202x
+          - const: apple,sn201202x
+      - items:
+          - const: apple,t8152-sn201202x
           - const: apple,t8132-sn201202x
           - const: apple,sn201202x
 
@@ -41,23 +48,96 @@ properties:
 
   wakeup-source: true
 
+  apple,irq-status-update:
+    type: boolean
+    description:
+      Enable status-update interrupts in place of power-status-update
+      interrupts on controllers configured for that event mask.
+
   apple,sleep-ssps:
     type: boolean
     description:
       Tell the controller the system's power state (SSPS) around a
       firmware-driven suspend, S3 before it and S0 after.
 
+  apple,cable-change-ssps:
+    type: boolean
+    description:
+      At a cable change while running, send the controller the system power
+      state sequence macOS sends it (traced on the J714s). At a detach, write
+      register 0x50, then SSPS 0x02. At an attach, SSPS 0x00, then USBw 0x00
+      after the attach's debounce.
+
+  apple,sleep-ssps-rules:
+    type: boolean
+    description:
+      Talk to the controller under the sleep's rules. For its system power
+      state command, wake it on its bus first and read the command's end at
+      intervals rather than back to back. For every command, count one found
+      done on a read made past its limit as done. A controller that does not
+      take S3 refuses the sleep. The controllers that need these rules are
+      polled on their bus and miss or delay a command's end when read back to
+      back.
+
+  apple,reset-on-failed-probe:
+    type: boolean
+    description:
+      The previous boot can leave the controller in the middle of a command,
+      so its first probe can fail on the reads that follow. Probe it again a
+      few times after waits, with a cold reset before a late try, before
+      deferring the probe.
+
   apple,debug-lock-key:
     $ref: /schemas/types.yaml#/definitions/string
+    pattern: "^.{4}$"
     description:
-      The four-character key that unlocks the controller's debug mode, for
-      rearming the debug link after a sleep ended it.
+      The four-character key (the board number, reversed, such as "417J" on
+      the J714s) that the controller's LOCK command takes to unlock the
+      commands that need it. These are its debug mode, for rearming the
+      debug link after a sleep ended it, and a disconnect and reattach of
+      its partner (DISC). It marks a port that may carry a debug link, and
+      whose partner the OS may replug on its own after a sleep. A port
+      without it needs no key here for a replug the user asks for, the key
+      is then the board number of the machine's compatible, reversed.
+
+  apple,event-irq-in-sleep:
+    type: boolean
+    description:
+      The controller's event interrupt stays live while the controller
+      sleeps, so it can sleep while its port is idle and still report a
+      port event. A register access wakes it first.
 
   apple,usb-remote-wake:
     type: boolean
     description:
       This controller serves the USB controller's root port, and watches its
       USB2 lines for a remote wakeup during a firmware-driven system sleep.
+
+  apple,no-data-role-swap:
+    type: boolean
+    description:
+      The controller's data role swap commands (SWDF, SWUF) can stay busy
+      without end, as on the J613, so the port keeps the data role it
+      negotiated and refuses a swap.
+
+  apple,no-dp-sid-update:
+    type: boolean
+    description:
+      Take the HPD level of a DisplayPort partner from the controller's data
+      status alone, not from the DP status updates the partner sends (the
+      DP_SID_UPDATE event and its status). The external display pipe behind
+      the port is kept across a hot plug, as on the J700, and does not retrain
+      on an HPD change replayed from those updates.
+
+  apple,no-hpd-synthesis:
+    type: boolean
+    description:
+      Pass the display side only the HPD changes the controller reports for
+      the port's DisplayPort route. No IRQ_HPD is made up for an HPD pulse
+      the controller coalesced, and the display connector is not probed
+      again when a USB4 route starts on the shared fabric. The T8140 and
+      T8142 machines' ports, whose external display pipes are driven this
+      way, have it.
 
   connector:
     $ref: /schemas/connector/usb-connector.yaml#
@@ -71,10 +151,17 @@ properties:
 
   apple,reset-inherited-usb2-connection:
     type: boolean
-    description:
-      The boot USB port retains a USB2 repeater connection that cannot be
-      recovered by resetting the host PHY. Renegotiate a normal application
-      connection before starting the host controllers. Debug routes are preserved.
+    description: |
+      A connection that is up when the OS starts keeps state from the boot
+      chain that resetting the host PHY does not recover: a USB2 repeater
+      connection on the boot port (J716c), or a Type-C retimer set up before
+      the host PHY ran, which keeps SuperSpeed from training (J575c).
+      Renegotiate a normal application connection before starting the host
+      controllers. Debug routes are preserved. The renegotiation takes the
+      apple,debug-lock-key key, and a failure leaves the connection as it
+      was. Without that property the key is the board number of the
+      machine's compatible, reversed ("617J" for "apple,j716c"), and a
+      failure fails the probe.
 
 required:
   - compatible
@@ -82,23 +169,13 @@ required:
 
 allOf:
   - if:
+      required:
+        - interrupt-names
       properties:
-        compatible:
-          contains:
-            const: apple,t8132-sn201202x
-    then:
-      properties:
-        interrupts:
-          items:
-            - description: Primary irq used for tps6598x events
-            - description: Standby command completed
-            - description: Wakeup command completed
         interrupt-names:
-          items:
-            - const: irq
-            - const: sleep
-            - const: wake
-    else:
+          contains:
+            const: select
+    then:
       properties:
         interrupts:
           items:
@@ -110,6 +187,18 @@ allOf:
           items:
             - const: irq
             - const: select
+            - const: sleep
+            - const: wake
+    else:
+      properties:
+        interrupts:
+          items:
+            - description: Primary irq used for tps6598x events
+            - description: Standby command completed
+            - description: Wakeup command completed
+        interrupt-names:
+          items:
+            - const: irq
             - const: sleep
             - const: wake
 

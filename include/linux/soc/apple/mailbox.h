@@ -71,13 +71,23 @@ struct apple_mbox {
 	int irq_send_empty; /* < 0: no send-empty IRQ, TX polls */
 
 	spinlock_t rx_lock;
+	raw_spinlock_t rx_hw_lock;
 	spinlock_t tx_lock;
 
 	struct completion tx_empty;
 
 	/** Receive callback for incoming messages */
 	void (*rx)(struct apple_mbox *mbox, struct apple_mbox_msg msg, void *cookie);
+	/*
+	 * Optional hard-IRQ receive fast path invoked under rx_hw_lock.
+	 * Must not sleep, allocate, or acquire non-raw spinlocks.
+	 * Returns true if handled; false defers to rx() in thread/poll context.
+	 */
+	bool (*rx_fast)(struct apple_mbox *mbox, struct apple_mbox_msg msg, void *cookie);
 	void *cookie;
+	struct apple_mbox_msg rx_deferred;
+	bool rx_deferred_valid;
+	bool rx_flooded;
 
 	/*
 	 * Minimum utilization (uclamp_min) a consumer asked the threaded receive
@@ -86,6 +96,12 @@ struct apple_mbox {
 	 */
 	int rx_util_min;
 	int rx_util_min_applied;
+	/*
+	 * The receive handler runs in an IRQ thread (an RT thread) rather than
+	 * in hard IRQ context. Only then is there a thread whose minimum
+	 * utilization a consumer can set.
+	 */
+	bool rx_threaded;
 
 	/*
 	 * Protected by tx_lock: set while irq_send_empty is unmasked, so that
@@ -96,19 +112,33 @@ struct apple_mbox {
 };
 
 struct apple_mbox *apple_mbox_get(struct device *dev, int index);
+/* As apple_mbox_get(), for a mailbox named by a property other than mboxes */
+struct apple_mbox *apple_mbox_get_prop(struct device *dev, const char *prop, int index);
 struct apple_mbox *apple_mbox_get_byname(struct device *dev, const char *name);
 
 int apple_mbox_start(struct apple_mbox *mbox);
 void apple_mbox_stop(struct apple_mbox *mbox);
 /* For a caller with interrupts off, where apple_mbox_send()'s own deadline can't pass. */
 bool apple_mbox_send_ready(struct apple_mbox *mbox);
+/* T6050 ANS only: raw native idle-status scalar, not a DMA-lifetime fence. */
+int apple_mbox_ans_idle_status(struct apple_mbox *mbox, u32 *status);
 int apple_mbox_restore(struct apple_mbox *mbox);
 int apple_mbox_poll(struct apple_mbox *mbox);
 /* Narrow no-post-callback-MMIO receive; see provider's supported transport guard. */
 bool apple_mbox_poll_one_supported(struct apple_mbox *mbox);
 int apple_mbox_poll_one(struct apple_mbox *mbox);
+/* The saved-context lane: one trylock, at most one FIFO transfer, no wait.
+ * Caller holds the consumer's PM/device scope and has synchronized/masked RX.
+ * EAGAIN/EBUSY on send guarantees that no packet was posted. ASCWrap v8 is
+ * unsupported here; its powered-window lifecycle needs a separate contract.
+ */
+int apple_mbox_send_nowait(struct apple_mbox *mbox, struct apple_mbox_msg msg);
+int apple_mbox_recv_nowait(struct apple_mbox *mbox, struct apple_mbox_msg *msg);
 /* Bit 0 of the receive control word, for firmware that powers itself down. */
 void apple_mbox_set_recv_enabled(struct apple_mbox *mbox, bool enabled);
+/* The inbox enable in the send control word, for firmware whose power was cut. */
+int apple_mbox_set_send_enabled(struct apple_mbox *mbox, bool enabled);
+u32 apple_mbox_read_status(struct apple_mbox *mbox);
 /*
  * Leave received messages in the hardware FIFO, without an interrupt, until
  * apple_mbox_release_rx().  For consumers that must not wake the system.

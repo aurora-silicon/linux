@@ -67,6 +67,10 @@ pub trait Operations {
     /// before the endpoint map is acknowledged.
     const COPROC_PLACES_BUFFERS: bool = false;
 
+    /// Whether [`Operations::recv_message_early`] is safe in raw hard-IRQ context
+    /// (no allocations, no sleeping locks, no non-raw spinlocks).
+    const RECV_MESSAGE_EARLY_RAW: bool = false;
+
     /// Called when RTKit crashes.
     fn crashed(_data: <Self::Data as ForeignOwnable>::Borrowed<'_>, _crashlog: Option<&[u8]>) {}
 
@@ -217,14 +221,19 @@ unsafe extern "C" fn shmem_destroy_callback<T: Operations>(
 
 impl<T: Operations> RtKit<T> {
     const VTABLE: bindings::apple_rtkit_ops = bindings::apple_rtkit_ops {
-        flags: if T::COPROC_PLACES_BUFFERS {
+        flags: (if T::COPROC_PLACES_BUFFERS {
             bindings::APPLE_RTKIT_COPROC_PLACES_BUFFERS
         } else {
             0
-        },
+        }) | (if T::RECV_MESSAGE_EARLY_RAW {
+            bindings::APPLE_RTKIT_RECV_EARLY_RAW
+        } else {
+            0
+        }),
         syslog_is_debug: None,
         crashed: Some(crashed_callback::<T>),
         recv_message: Some(recv_message_callback::<T>),
+        recv_message_timed: None,
         recv_message_early: Some(recv_message_early_callback::<T>),
         shmem_setup: if T::HAS_SHMEM_ALLOC || T::HAS_SHMEM_MAP {
             Some(shmem_setup_callback::<T>)
@@ -367,6 +376,23 @@ impl<T: Operations> RtKit<T> {
         to_result(unsafe { bindings::apple_rtkit_wake(self.rtk) })
     }
 
+    /// Starts a coprocessor whose firmware may acknowledge IOP power on by itself once it has
+    /// reported in: takes that acknowledgment if it comes within `self_ack_ms`, and asks for IOP
+    /// power as [`Self::wake`] does otherwise.
+    pub fn boot_or_wake(self: Pin<&mut Self>, self_ack_ms: u32) -> Result {
+        // SAFETY: `rtk` is valid per the type invariant.
+        to_result(unsafe { bindings::apple_rtkit_boot_or_wake(self.rtk, self_ack_ms) })
+    }
+
+    /// Re-initialises a stopped session so a fresh HELLO/EPMAP boot can be
+    /// accepted again (hibernation restore of a coprocessor the boot loader
+    /// cold-restarted): detaches RX, frees inherited buffers, zeroes the
+    /// endpoint bitmap, reinitialises the completions and restarts the mailbox.
+    pub fn reinit(self: Pin<&mut Self>) -> Result {
+        // SAFETY: `rtk` is valid per the type invariant.
+        to_result(unsafe { bindings::apple_rtkit_reinit(self.rtk) })
+    }
+
     /// Waits for the RTKit coprocessor to finish booting.
     pub fn boot(self: Pin<&mut Self>) -> Result {
         // SAFETY: `rtk` is valid per the type invariant.
@@ -379,11 +405,10 @@ impl<T: Operations> RtKit<T> {
         to_result(unsafe { bindings::apple_rtkit_idle(self.rtk) })
     }
 
-    /// Turns the mailbox off for a coprocessor that has acknowledged idle, before its run bit and
-    /// power state go. Only [`Self::warm_restart`] follows this.
-    pub fn mailbox_off(self: Pin<&mut Self>) {
+    /// Requests IOP power gating on supporting firmware and waits for its acknowledgment.
+    pub fn pwrgate(self: Pin<&mut Self>) -> Result {
         // SAFETY: `rtk` is valid per the type invariant.
-        unsafe { bindings::apple_rtkit_mailbox_off(self.rtk) };
+        to_result(unsafe { bindings::apple_rtkit_pwrgate(self.rtk) })
     }
 
     /// Prepares for HELLO from firmware restarting warm, which keeps its buffers and rings. The
@@ -423,6 +448,31 @@ impl<T: Operations> RtKit<T> {
     pub fn set_oslog_echo(&self, echo: bool) {
         // SAFETY: `rtk` is valid per the type invariant.
         unsafe { bindings::apple_rtkit_set_oslog_echo(self.rtk, echo) };
+    }
+
+    /// Parks a running coprocessor for a system sleep: AP and IOP state idle, the mailbox off,
+    /// the CPU's run bit cleared.
+    ///
+    /// # Safety
+    ///
+    /// `cpu_control` must be the mapped CPU control word of this coprocessor's ASC.
+    pub unsafe fn sleep_stop(self: Pin<&mut Self>, cpu_control: *mut core::ffi::c_void) -> Result {
+        // SAFETY: `rtk` is valid per the type invariant, `cpu_control` per the caller.
+        to_result(unsafe { bindings::apple_rtkit_sleep_stop(self.rtk, cpu_control) })
+    }
+
+    /// Restarts a parked coprocessor whose firmware lost its memory in the sleep: the whole
+    /// boot handshake, the application endpoints started again, then the AP's state on.
+    ///
+    /// # Safety
+    ///
+    /// `cpu_control` must be the mapped CPU control word of this coprocessor's ASC.
+    pub unsafe fn sleep_return_with_init(
+        self: Pin<&mut Self>,
+        cpu_control: *mut core::ffi::c_void,
+    ) -> Result {
+        // SAFETY: `rtk` is valid per the type invariant, `cpu_control` per the caller.
+        to_result(unsafe { bindings::apple_rtkit_sleep_return_with_init(self.rtk, cpu_control) })
     }
 
     /// Checks if an endpoint is present

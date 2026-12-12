@@ -12,7 +12,7 @@ DRIVER = 'drivers/soc/apple/rtkit.c'
 
 
 def function(source, name):
-    match = re.search(r'^(?:static )?(?:void|int|long) ' + name + r'\(', source, re.M)
+    match = re.search(r'^(?:static )?(?:void|bool|int|long) ' + name + r'\(', source, re.M)
     assert match, name
     opening = source.index('{', match.end())
     depth, end = 1, opening + 1
@@ -53,8 +53,15 @@ struct apple_rtkit {
 	unsigned long started[APPLE_RTKIT_MAX_ENDPOINTS / 64];
 	bool retained_wake, retained_on_sent;
 	int boot_result;
-	unsigned int iop_power_state;
-	int epmap_completion, iop_pwr_ack_completion;
+	unsigned int iop_power_state, ap_power_state;
+	bool crashed, pwrgate_wake_pending;
+	unsigned long endpoints[APPLE_RTKIT_MAX_ENDPOINTS / 64];
+	int coreanalytics_completion;
+	int epmap_completion, iop_pwr_ack_completion, ap_pwr_ack_completion;
+	/* The ANS sleep transaction's state; none of these wakes arms it. */
+	bool ans_wake, ans_hello;
+	u8 ans_map_next;
+	int ans_error;
 };
 static bool test_bit(unsigned n, const unsigned long *b) { return b[n / 64] >> (n % 64) & 1; }
 static void set_bit(unsigned n, unsigned long *b) { b[n / 64] |= 1UL << (n % 64); }
@@ -69,6 +76,7 @@ static int apple_rtkit_management_send(struct apple_rtkit *rtk, u8 type, u64 dat
 /* A fatal signal is pending for every killable wait. */
 #define ERESTARTSYS 512
 #define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
 enum { PM_SUSPEND_ON, PM_SUSPEND_TO_IDLE, PM_SUSPEND_STANDBY, PM_SUSPEND_MEM };
 static int pm_suspend_target_state;
 struct completion { int unused; };
@@ -80,6 +88,32 @@ static unsigned long wait_for_completion_timeout(struct completion *c, unsigned 
 static long wait_for_completion_killable_timeout(struct completion *c, unsigned long t)
 {
 	(void)c; (void)t; waited_killable++; return -ERESTARTSYS;
+}
+'''
+
+POWER = r'''
+#define reinit_completion(c) (*(c) = 0)
+#define apple_rtkit_needs_coreanalytics(rtk) false
+#define APPLE_RTKIT_EP_COREANALYTICS 8
+#define apple_rtkit_wait_for_completion apple_rtkit_wait
+static unsigned iop_request, iop_reply;
+
+static int apple_rtkit_wait(struct apple_rtkit *rtk, int *completion)
+{
+	if (*completion)
+		return 0;
+	if (completion == &rtk->iop_pwr_ack_completion && sent_type == 6) {
+		iop_request = sent_data;
+		apple_rtkit_management_rx_iop_pwr_ack(rtk, iop_reply);
+	} else if (completion == &rtk->ap_pwr_ack_completion && sent_type == 0xb)
+		apple_rtkit_management_rx_ap_pwr_ack(rtk, sent_data);
+	return *completion ? 0 : -ETIMEDOUT;
+}
+
+static int apple_rtkit_wait_ms(struct apple_rtkit *rtk, int *completion, unsigned int ms)
+{
+	(void)ms;
+	return apple_rtkit_wait(rtk, completion);
 }
 '''
 
@@ -95,6 +129,36 @@ static struct apple_rtkit fresh(void)
 	set_bit(0x37, r.started);
 	sent = 0;
 	return r;
+}
+
+static void test_pwrgate(void)
+{
+	struct apple_rtkit r = { .epmap_completion = 1, .ap_power_state = 0x20,
+				 .iop_power_state = 0x20 };
+
+	sent = 0;
+	iop_reply = 0x01;
+	assert(apple_rtkit_pwrgate(&r) == -EINVAL);
+	iop_reply = 0x02;
+	assert(apple_rtkit_pwrgate(&r) == 0);
+	assert(sent == 2 && sent_type == 6 && sent_data == 0x202);
+	assert(r.iop_power_state == 0x02 && !apple_rtkit_is_running(&r));
+
+	iop_reply = 0x10;
+	assert(apple_rtkit_wake(&r) == -EINVAL);
+	assert(r.iop_power_state == 0x10 && !apple_rtkit_is_running(&r));
+	assert(apple_rtkit_boot(&r) == -EINVAL);
+	assert(r.iop_power_state == 0x10 && !apple_rtkit_is_running(&r));
+	assert(apple_rtkit_wake(&r) == -EINVAL);
+	assert(r.iop_power_state == 0x10 && !apple_rtkit_is_running(&r));
+	assert(apple_rtkit_boot(&r) == -EINVAL);
+	assert(r.iop_power_state == 0x10 && !apple_rtkit_is_running(&r));
+
+	sent = 0;
+	iop_reply = 0x20;
+	assert(apple_rtkit_wake(&r) == 0);
+	assert(iop_request == 0x220 && sent_type == 0xb && sent_data == 0x20);
+	assert(sent == 2 && apple_rtkit_is_running(&r));
 }
 
 int main(void)
@@ -157,6 +221,8 @@ int main(void)
 	apple_rtkit_management_rx_iop_pwr_ack(&r, APPLE_RTKIT_PWR_STATE_QUIESCED);
 	assert(sent == 0 && r.iop_pwr_ack_completion == 1);
 	assert(r.iop_power_state == APPLE_RTKIT_PWR_STATE_QUIESCED);
+	/* No ANS sleep transaction was armed, so none failed. */
+	assert(r.ans_error == 0);
 
 	/*
 	 * A retained wake waits through a signal, and so does a wait in a system
@@ -176,6 +242,8 @@ int main(void)
 	assert(apple_rtkit_wait_timeout(&r, &c, 7) == -ERESTARTSYS);
 	assert(waited_uninterruptible == 2 && waited_killable == 2);
 
+	test_pwrgate();
+	puts("PASS PWRGATE request, acknowledgment and wake");
 	puts("PASS retained endpoint map replies, IOP acknowledgments and waits");
 	return 0;
 }
@@ -189,8 +257,18 @@ def main():
     args = parser.parse_args()
     source = (ROOT / DRIVER).read_text()
     code = PREFIX + constants(source)
+    # The IOP acknowledgment fails an ANS sleep transaction through it.
+    code += function(source, 'apple_rtkit_ans_fail')
     code += function(source, 'apple_rtkit_management_rx_epmap_retained')
     code += function(source, 'apple_rtkit_management_rx_iop_pwr_ack')
+    code += function(source, 'apple_rtkit_management_rx_ap_pwr_ack') + POWER
+    for name in ('apple_rtkit_is_running', 'apple_rtkit_set_ap_power_state_ms',
+                 'apple_rtkit_set_ap_power_state',
+                 'apple_rtkit_send_iop_power_state',
+                 'apple_rtkit_set_iop_power_state', 'apple_rtkit_pwrgate',
+                 'apple_rtkit_boot_common', 'apple_rtkit_boot',
+                 'apple_rtkit_wake_common', 'apple_rtkit_wake'):
+        code += function(source, name)
     code += function(source, 'apple_rtkit_wait_timeout') + MAIN
 
     def run(out):

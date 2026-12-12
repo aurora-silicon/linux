@@ -70,12 +70,25 @@
 &mtp_hid {
 	multi-touch {
 		firmware-name = "apple/tpmtfw-j713.bin";
+		/* Touch states and path IDs verified against live 0x75 captures. */
+		apple,touch-states;
+		/*
+		 * Hand classes past 12 mm on two reports, any contact past 22 mm
+		 * at once (fingers reach 11.1 mm on Linux, typing palms start at 12.3 mm).
+		 */
+		apple,palm-tool-area = <1200 2200>;
 	};
 };
 
 &aop_audio {
 	apple,chassis-name = "J713";
 	apple,machine-kind = "MacBook Air";
+	/*
+	 * The low-power microphone ring: the stream of the ADT's
+	 * lp-mic-io-buffer-device (dart-aop mapper-admac-base-ns, shared
+	 * with admac1).
+	 */
+	iommus = <&aop_dart 8>;
 };
 
 /*
@@ -150,19 +163,121 @@
 	firmware-name = "apple/mesacal-j713.bin", "apple/msrk-j713.bin";
 };
 
-/*
- * The DCP powers its display domains down while blanked
- * (appledrm.power_gate_ms): the clock protection slices of its DARTs, as the
- * ADT has them, and the internal pipe's PMC interface.
- */
-&dcp_dart {
-	apple,clock-protection = <&ps_prot 42>;
-};
-
-&disp0_dart {
-	apple,clock-protection = <&ps_prot 8>;
-};
-
 &dcp {
-	apple,pmc-interface = <&pmc_disp0>;
+	panel: panel {
+		compatible = "apple,panel-j713", "apple,panel";
+		/* 2560x1664 at 224 ppi; 64 notch rows above the desktop. */
+		width-mm = <290>;
+		height-mm = <189>;
+		adj-height-mm = <181>;
+		apple,max-brightness = <500>;
+	};
 };
+
+/*
+ * The DCPEXTs' DARTs also name their GAPF words (ADT dart-dcpext0 and
+ * dart-dcpext1): the DCPEXT's own stop and start release and restore
+ * clock-protection slices 5 and 30 (t8132-j713-j715.dtsi) through them, as
+ * the internal DCP's do.
+ */
+&dcpext0_dart {
+	reg = <0x2 0x86340000 0x0 0x20000>,
+	      <0x3 0x8079c240 0x0 0x4>;
+	reg-names = "dart", "gapf";
+};
+
+&dcpext1_dart {
+	reg = <0x4 0x8a340000 0x0 0x20000>,
+	      <0x3 0x8079c880 0x0 0x4>;
+	reg-names = "dart", "gapf";
+};
+
+/*
+ * Both USB-C ports are wired for DisplayPort alt mode (the ADT's dcpext0/1
+ * dp-switch-ufp-port and the ATC crossbars): a partner entering it keeps four
+ * DP lanes (pin assignments C and E) or two beside USB3 (D) instead of falling
+ * back to USB2. The PHYs take the usb3-dp calibration from the boot loader.
+ */
+&atcphy0 {
+	apple,dp-alt-mode;
+};
+
+&atcphy1 {
+	apple,dp-alt-mode;
+};
+
+/*
+ * On macOS 27.2 iBoot leaves dcpext0 and dcpext1 running the internal DCP's
+ * 26B123 image; the boot loader fills these with their firmware memory, as
+ * the J773g's, and the display gate then enables their Type-C routes.
+ */
+/ {
+	reserved-memory {
+		dcpext0_text: dcpext0-text@0 {
+			compatible = "apple,asc-mem";
+			reg = <0x0 0x0 0x0 0x4000>;
+			no-map;
+			status = "disabled";
+		};
+
+		dcpext0_data: dcpext0-data@0 {
+			compatible = "apple,asc-mem";
+			reg = <0x0 0x0 0x0 0x4000>;
+			no-map;
+			status = "disabled";
+		};
+
+		dcpext0_heap: dcpext0-heap@0 {
+			compatible = "apple,asc-mem";
+			reg = <0x0 0x0 0x0 0x4000>;
+			no-map;
+			status = "disabled";
+		};
+
+		dcpext1_text: dcpext1-text@0 {
+			compatible = "apple,asc-mem";
+			reg = <0x0 0x0 0x0 0x4000>;
+			no-map;
+			status = "disabled";
+		};
+
+		dcpext1_data: dcpext1-data@0 {
+			compatible = "apple,asc-mem";
+			reg = <0x0 0x0 0x0 0x4000>;
+			no-map;
+			status = "disabled";
+		};
+
+		dcpext1_heap: dcpext1-heap@0 {
+			compatible = "apple,asc-mem";
+			reg = <0x0 0x0 0x0 0x4000>;
+			no-map;
+			status = "disabled";
+		};
+	};
+};
+
+&dcpext0 {
+	memory-region = <&dcpext0_text>, <&dcpext0_data>, <&dcpext0_heap>;
+	memory-region-names = "text", "data", "heap";
+};
+
+&dcpext1 {
+	memory-region = <&dcpext1_text>, <&dcpext1_data>, <&dcpext1_heap>;
+	memory-region-names = "text", "data", "heap";
+};
+
+/*
+ * SWDF/SWUF can stay busy without end in CMD1 on the J713's SN201202x
+ * controllers (reproduced against a dual-role PD partner), wedging
+ * subsequent SWSr/LOCK/SSPS commands with -EBUSY until controller reset.
+ */
+&hpm0 {
+	apple,no-data-role-swap;
+};
+
+&hpm1 {
+	apple,no-data-role-swap;
+};
+
+#include "macbook-air-13-camera-cutout.dtsi"

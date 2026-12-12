@@ -5,8 +5,8 @@
  * target-type: J575c
  *
  * The J616c's T6041 wiring with the desktop layout of the J773s and the
- * other Mac Studio trees. There is no J575c ADT yet: values marked "guess"
- * follow those boards.
+ * other Mac Studio trees, checked against the J575c ADT (macOS 27.0.1,
+ * 26A434). Comments name the ADT node a value comes from.
  *
  * Copyright The Asahi Linux Contributors
  */
@@ -31,30 +31,33 @@
 		bluetooth0 = "/pcie@1cb0000000/pci@0,0/bluetooth@0,1";
 		ethernet0 = &ethernet0;
 		gpu = &gpu;
+		pmp = &pmp;
 		aop = &aop;
 		dcp = &dcp;
 		disp0 = &display;
 		disp0-piodma = &disp0_piodma;
+		nvram = &nvram;
+		sep = &sep;
 	};
 
 	chosen {
 		stdout-path = "serial0:115200n8";
 	};
 
+	/*
+	 * The boot NOR runs from a PMU rail that is on whenever the SoC is
+	 * and that no OS switches. The ADT gives the flash no supply.
+	 */
+	nor_flash_vcc: regulator-nor-flash-vcc {
+		compatible = "regulator-fixed";
+		regulator-name = "nor-flash-vcc";
+		regulator-always-on;
+	};
+
 	reserved-memory {
 		#address-cells = <2>;
 		#size-cells = <2>;
 		ranges;
-	};
-
-	serial0: serial@429200000 {
-		compatible = "apple,s5l-uart";
-		reg = <0x4 0x29200000 0x0 0x1000>;
-		reg-io-width = <4>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 1559 IRQ_TYPE_LEVEL_HIGH>;
-		clocks = <&clkref>, <&clkref>;
-		clock-names = "uart", "clk_uart_baud0";
 	};
 
 	/*
@@ -77,22 +80,70 @@
 		apple,tx-never-wait;
 	};
 
-	/* guess: the J616c's limits */
+	/*
+	 * The M4 Max MacBook Pros' CPU zones (t6041-j614c-j616c.dtsi): the same
+	 * T6041, the same SMC sensor keys in the same order, the same ADT die
+	 * limits. The PMP fast die loop runs in front of them, as there.
+	 */
 	thermal-zones {
+		/*
+		 * The PMP's fast die-temperature loop (apple,fast-die-effort)
+		 * holds its hot-spot sensors at the ADT fast-die-ctrl-loop target
+		 * of 110 C, as on macOS, and these zones are the backstop behind
+		 * it. The ADT (temp-sensor) gives the J614c and J616c the M4
+		 * Pro's die limits: 110 C target, 125 C maximum (sochot).
+		 *
+		 * - The SMC sensors read a few degrees above the PMP's: with the
+		 *   PMP alone, an all-core load holds TCMz at 112 C. The zones
+		 *   switch on at 112 C and control at 116 C, so the PMP keeps the
+		 *   fast control. Switched on from 75 C, the power allocator
+		 *   trimmed far below its control point and took over: it held
+		 *   the E cluster at 1.02 GHz, which the PMP leaves at 2.59 GHz.
+		 * - A zone per SMC core-die sensor throttles only the cluster its
+		 *   sensor sits on: Tpx0-5 follow a load on P0, Tpx8-D one on P1,
+		 *   Tex0-3 the E cluster. The die zone on TCMz, their maximum,
+		 *   throttles all three. The 1 s samples jump by about 10 C, so
+		 *   the zones are integral-led.
+		 * - The SMC fans follow a power-weighted hot spot (dDT*), not
+		 *   TCMz, and ramp once the CPU runs near 110 C at high power, as
+		 *   on macOS.
+		 * - sustainable-power is what macOS sustained on a J614c under an
+		 *   all-core FMA load: 48-51 W, TCMz 105-110 C. The P clusters
+		 *   share one rail meter (PHPC), which reads 25 W with either
+		 *   cluster loaded alone, and the E cluster adds about 2 W: 24 W
+		 *   per P cluster and 2 W for E.
+		 * - Hot at 120 C only reports; critical is the sochot level, after
+		 *   three samples.
+		 */
 		cpu-die-thermal {
 			polling-delay-passive = <1000>;
 			polling-delay = <1000>;
-			thermal-sensors = <&smc_hwmon 0>;
+			integral-time-constant-ms = <20000>;
+			critical-samples = <3>;
+			sustainable-power = <48000>;
+			thermal-sensors = <&smc_hwmon 0>;	/* TCMz */
 
 			trips {
+				cpu_die_switch_on: cpu-die-switch-on {
+					temperature = <112000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
 				cpu_die_passive: cpu-die-passive {
-					temperature = <113000>;
+					temperature = <116000>;
 					hysteresis = <5000>;
 					type = "passive";
 				};
 
+				cpu-die-hot {
+					temperature = <120000>;
+					hysteresis = <2000>;
+					type = "hot";
+				};
+
 				cpu-die-critical {
-					temperature = <118000>;
+					temperature = <125000>;
 					hysteresis = <0>;
 					type = "critical";
 				};
@@ -129,21 +180,775 @@
 						<&cpu_p14 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
 						<&cpu_p15 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 				};
+
+				map-dcs {
+					trip = <&cpu_die_passive>;
+					cooling-device =
+						<&pmc THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu-e0-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <1000>;
+			integral-time-constant-ms = <20000>;
+			critical-samples = <3>;
+			sustainable-power = <2000>;
+			thermal-sensors = <&smc_hwmon 14>;	/* Tex0 */
+
+			trips {
+				cpu_e0_switch_on: trip-switch-on {
+					temperature = <112000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu_e0_passive: trip-passive {
+					temperature = <116000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+
+				trip-hot {
+					temperature = <120000>;
+					hysteresis = <2000>;
+					type = "hot";
+				};
+
+				trip-critical {
+					temperature = <125000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map-e {
+					trip = <&cpu_e0_passive>;
+					cooling-device =
+						<&cpu_e0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_e1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_e2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_e3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu-e1-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <1000>;
+			integral-time-constant-ms = <20000>;
+			critical-samples = <3>;
+			sustainable-power = <2000>;
+			thermal-sensors = <&smc_hwmon 15>;	/* Tex1 */
+
+			trips {
+				cpu_e1_switch_on: trip-switch-on {
+					temperature = <112000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu_e1_passive: trip-passive {
+					temperature = <116000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+
+				trip-hot {
+					temperature = <120000>;
+					hysteresis = <2000>;
+					type = "hot";
+				};
+
+				trip-critical {
+					temperature = <125000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map-e {
+					trip = <&cpu_e1_passive>;
+					cooling-device =
+						<&cpu_e0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_e1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_e2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_e3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu-e2-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <1000>;
+			integral-time-constant-ms = <20000>;
+			critical-samples = <3>;
+			sustainable-power = <2000>;
+			thermal-sensors = <&smc_hwmon 16>;	/* Tex2 */
+
+			trips {
+				cpu_e2_switch_on: trip-switch-on {
+					temperature = <112000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu_e2_passive: trip-passive {
+					temperature = <116000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+
+				trip-hot {
+					temperature = <120000>;
+					hysteresis = <2000>;
+					type = "hot";
+				};
+
+				trip-critical {
+					temperature = <125000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map-e {
+					trip = <&cpu_e2_passive>;
+					cooling-device =
+						<&cpu_e0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_e1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_e2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_e3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu-e3-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <1000>;
+			integral-time-constant-ms = <20000>;
+			critical-samples = <3>;
+			sustainable-power = <2000>;
+			thermal-sensors = <&smc_hwmon 17>;	/* Tex3 */
+
+			trips {
+				cpu_e3_switch_on: trip-switch-on {
+					temperature = <112000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu_e3_passive: trip-passive {
+					temperature = <116000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+
+				trip-hot {
+					temperature = <120000>;
+					hysteresis = <2000>;
+					type = "hot";
+				};
+
+				trip-critical {
+					temperature = <125000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map-e {
+					trip = <&cpu_e3_passive>;
+					cooling-device =
+						<&cpu_e0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_e1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_e2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_e3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu-p00-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <1000>;
+			integral-time-constant-ms = <20000>;
+			critical-samples = <3>;
+			sustainable-power = <24000>;
+			thermal-sensors = <&smc_hwmon 2>;	/* Tpx0 */
+
+			trips {
+				cpu_p00_switch_on: trip-switch-on {
+					temperature = <112000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu_p00_passive: trip-passive {
+					temperature = <116000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+
+				trip-hot {
+					temperature = <120000>;
+					hysteresis = <2000>;
+					type = "hot";
+				};
+
+				trip-critical {
+					temperature = <125000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map-p0 {
+					trip = <&cpu_p00_passive>;
+					cooling-device =
+						<&cpu_p00 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p01 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p02 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p03 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p04 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p05 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu-p01-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <1000>;
+			integral-time-constant-ms = <20000>;
+			critical-samples = <3>;
+			sustainable-power = <24000>;
+			thermal-sensors = <&smc_hwmon 3>;	/* Tpx1 */
+
+			trips {
+				cpu_p01_switch_on: trip-switch-on {
+					temperature = <112000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu_p01_passive: trip-passive {
+					temperature = <116000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+
+				trip-hot {
+					temperature = <120000>;
+					hysteresis = <2000>;
+					type = "hot";
+				};
+
+				trip-critical {
+					temperature = <125000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map-p0 {
+					trip = <&cpu_p01_passive>;
+					cooling-device =
+						<&cpu_p00 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p01 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p02 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p03 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p04 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p05 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu-p02-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <1000>;
+			integral-time-constant-ms = <20000>;
+			critical-samples = <3>;
+			sustainable-power = <24000>;
+			thermal-sensors = <&smc_hwmon 4>;	/* Tpx2 */
+
+			trips {
+				cpu_p02_switch_on: trip-switch-on {
+					temperature = <112000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu_p02_passive: trip-passive {
+					temperature = <116000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+
+				trip-hot {
+					temperature = <120000>;
+					hysteresis = <2000>;
+					type = "hot";
+				};
+
+				trip-critical {
+					temperature = <125000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map-p0 {
+					trip = <&cpu_p02_passive>;
+					cooling-device =
+						<&cpu_p00 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p01 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p02 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p03 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p04 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p05 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu-p03-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <1000>;
+			integral-time-constant-ms = <20000>;
+			critical-samples = <3>;
+			sustainable-power = <24000>;
+			thermal-sensors = <&smc_hwmon 5>;	/* Tpx3 */
+
+			trips {
+				cpu_p03_switch_on: trip-switch-on {
+					temperature = <112000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu_p03_passive: trip-passive {
+					temperature = <116000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+
+				trip-hot {
+					temperature = <120000>;
+					hysteresis = <2000>;
+					type = "hot";
+				};
+
+				trip-critical {
+					temperature = <125000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map-p0 {
+					trip = <&cpu_p03_passive>;
+					cooling-device =
+						<&cpu_p00 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p01 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p02 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p03 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p04 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p05 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu-p04-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <1000>;
+			integral-time-constant-ms = <20000>;
+			critical-samples = <3>;
+			sustainable-power = <24000>;
+			thermal-sensors = <&smc_hwmon 6>;	/* Tpx4 */
+
+			trips {
+				cpu_p04_switch_on: trip-switch-on {
+					temperature = <112000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu_p04_passive: trip-passive {
+					temperature = <116000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+
+				trip-hot {
+					temperature = <120000>;
+					hysteresis = <2000>;
+					type = "hot";
+				};
+
+				trip-critical {
+					temperature = <125000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map-p0 {
+					trip = <&cpu_p04_passive>;
+					cooling-device =
+						<&cpu_p00 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p01 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p02 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p03 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p04 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p05 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu-p05-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <1000>;
+			integral-time-constant-ms = <20000>;
+			critical-samples = <3>;
+			sustainable-power = <24000>;
+			thermal-sensors = <&smc_hwmon 7>;	/* Tpx5 */
+
+			trips {
+				cpu_p05_switch_on: trip-switch-on {
+					temperature = <112000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu_p05_passive: trip-passive {
+					temperature = <116000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+
+				trip-hot {
+					temperature = <120000>;
+					hysteresis = <2000>;
+					type = "hot";
+				};
+
+				trip-critical {
+					temperature = <125000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map-p0 {
+					trip = <&cpu_p05_passive>;
+					cooling-device =
+						<&cpu_p00 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p01 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p02 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p03 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p04 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p05 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu-p10-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <1000>;
+			integral-time-constant-ms = <20000>;
+			critical-samples = <3>;
+			sustainable-power = <24000>;
+			thermal-sensors = <&smc_hwmon 8>;	/* Tpx8 */
+
+			trips {
+				cpu_p10_switch_on: trip-switch-on {
+					temperature = <112000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu_p10_passive: trip-passive {
+					temperature = <116000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+
+				trip-hot {
+					temperature = <120000>;
+					hysteresis = <2000>;
+					type = "hot";
+				};
+
+				trip-critical {
+					temperature = <125000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map-p1 {
+					trip = <&cpu_p10_passive>;
+					cooling-device =
+						<&cpu_p10 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p11 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p12 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p13 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p14 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p15 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu-p11-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <1000>;
+			integral-time-constant-ms = <20000>;
+			critical-samples = <3>;
+			sustainable-power = <24000>;
+			thermal-sensors = <&smc_hwmon 9>;	/* Tpx9 */
+
+			trips {
+				cpu_p11_switch_on: trip-switch-on {
+					temperature = <112000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu_p11_passive: trip-passive {
+					temperature = <116000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+
+				trip-hot {
+					temperature = <120000>;
+					hysteresis = <2000>;
+					type = "hot";
+				};
+
+				trip-critical {
+					temperature = <125000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map-p1 {
+					trip = <&cpu_p11_passive>;
+					cooling-device =
+						<&cpu_p10 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p11 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p12 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p13 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p14 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p15 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu-p12-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <1000>;
+			integral-time-constant-ms = <20000>;
+			critical-samples = <3>;
+			sustainable-power = <24000>;
+			thermal-sensors = <&smc_hwmon 10>;	/* TpxA */
+
+			trips {
+				cpu_p12_switch_on: trip-switch-on {
+					temperature = <112000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu_p12_passive: trip-passive {
+					temperature = <116000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+
+				trip-hot {
+					temperature = <120000>;
+					hysteresis = <2000>;
+					type = "hot";
+				};
+
+				trip-critical {
+					temperature = <125000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map-p1 {
+					trip = <&cpu_p12_passive>;
+					cooling-device =
+						<&cpu_p10 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p11 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p12 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p13 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p14 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p15 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu-p13-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <1000>;
+			integral-time-constant-ms = <20000>;
+			critical-samples = <3>;
+			sustainable-power = <24000>;
+			thermal-sensors = <&smc_hwmon 11>;	/* TpxB */
+
+			trips {
+				cpu_p13_switch_on: trip-switch-on {
+					temperature = <112000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu_p13_passive: trip-passive {
+					temperature = <116000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+
+				trip-hot {
+					temperature = <120000>;
+					hysteresis = <2000>;
+					type = "hot";
+				};
+
+				trip-critical {
+					temperature = <125000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map-p1 {
+					trip = <&cpu_p13_passive>;
+					cooling-device =
+						<&cpu_p10 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p11 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p12 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p13 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p14 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p15 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu-p14-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <1000>;
+			integral-time-constant-ms = <20000>;
+			critical-samples = <3>;
+			sustainable-power = <24000>;
+			thermal-sensors = <&smc_hwmon 12>;	/* TpxC */
+
+			trips {
+				cpu_p14_switch_on: trip-switch-on {
+					temperature = <112000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu_p14_passive: trip-passive {
+					temperature = <116000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+
+				trip-hot {
+					temperature = <120000>;
+					hysteresis = <2000>;
+					type = "hot";
+				};
+
+				trip-critical {
+					temperature = <125000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map-p1 {
+					trip = <&cpu_p14_passive>;
+					cooling-device =
+						<&cpu_p10 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p11 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p12 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p13 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p14 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p15 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu-p15-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <1000>;
+			integral-time-constant-ms = <20000>;
+			critical-samples = <3>;
+			sustainable-power = <24000>;
+			thermal-sensors = <&smc_hwmon 13>;	/* TpxD */
+
+			trips {
+				cpu_p15_switch_on: trip-switch-on {
+					temperature = <112000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu_p15_passive: trip-passive {
+					temperature = <116000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+
+				trip-hot {
+					temperature = <120000>;
+					hysteresis = <2000>;
+					type = "hot";
+				};
+
+				trip-critical {
+					temperature = <125000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map-p1 {
+					trip = <&cpu_p15_passive>;
+					cooling-device =
+						<&cpu_p10 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p11 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p12 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p13 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p14 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p15 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
 			};
 		};
 	};
-};
-
-&cpufreq_e {
-	/delete-property/ apple,fast-die-effort;
-};
-
-&cpufreq_p0 {
-	/delete-property/ apple,fast-die-effort;
-};
-
-&cpufreq_p1 {
-	/delete-property/ apple,fast-die-effort;
 };
 
 &cpuidle {
@@ -155,6 +960,8 @@
 };
 
 &smc {
+	/* VDD_CIO mask: bit 8 + bit 0 keeps port 0 powered for atc0_common at commit. */
+	apple,sleep-pmvc = <0x101>;
 	status = "okay";
 };
 
@@ -170,7 +977,19 @@
 	status = "okay";
 };
 
-/* guess: the J616c's CPU keys, and two fans as on the J575d */
+&pmc {
+	/*
+	 * System power above DCS state 0 at each DCS state, measured on a
+	 * J575c with all 32 DCS channels enabled (ADT mcc: 8 AMCCs, 4 DCS
+	 * each, dcs-channel-enable-mask 0xffffffff) under 256 MiB GPU copies:
+	 * 233 GB/s at state 5, 85 GB/s at states 0 and 1. States 1 and 2 draw
+	 * no more than state 0, so the power allocator never asks for a limit
+	 * below DCS state 2 (cooling state 3).
+	 */
+	apple,dcs-power-microwatt = <0 0 0 5508000 8559000 10966000>;
+};
+
+/* The J616c's CPU keys and two fans, all read back on a J575c */
 &smc_hwmon {
 	temperature-TCMz {
 		apple,key-id = "TCMz";
@@ -261,15 +1080,28 @@
 		apple,key-id = "Tex3";
 		label = "CPU Tex3";
 	};
-
-	temperature-TW0P {
-		apple,key-id = "TW0P";
-		label = "WiFi/BT Module Temp";
-	};
 };
 
 #include "hwmon-common.dtsi"
 #include "hwmon-fan-dual.dtsi"
+
+&smc_hwmon {
+	/*
+	 * This SMC spells the fan mode keys F0md/F1md, as the T6050 one does
+	 * (it has no F0Md/F1Md and no Ftst unlock key). It accepts a manual
+	 * speed for both fans from userspace and returns them to firmware
+	 * control when the request is dropped.
+	 */
+	fan-F0Ac {
+		apple,fan-mode = "F0md";
+		apple,fan-manual-control;
+	};
+
+	fan-F1Ac {
+		apple,fan-mode = "F1md";
+		apple,fan-manual-control;
+	};
+};
 
 &pinctrl {
 	status = "okay";
@@ -278,7 +1110,7 @@
 		pinmux = <APPLE_PINMUX(0, 1)>;
 	};
 
-	/* guess: port N's CLKREQ is AP pin N, as on the J616c and J773s */
+	/* ADT pci-bridge0..3 function-clkreq: port N's CLKREQ is AP pin N */
 	sd_clkreq_pins: sd-clkreq-pins {
 		pinmux = <APPLE_PINMUX(1, 1)>;
 	};
@@ -329,22 +1161,88 @@
 };
 
 / {
-	/* The DART of port 1, the SD reader (J616c ADT dart-apcie1). */
+	/* ADT dart-apcie1: the DART of port 1, the SD reader */
 	apcie1_dart: iommu@411000000 {
 		compatible = "apple,t6041-dart", "apple,t8110-dart";
 		reg = <0x4 0x11000000 0x0 0x20000>;
 		#iommu-cells = <1>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1733 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_apcie_sys_gp>;
 	};
 
-	/* guess: the DART of port 3, after those of ports 0 to 2 */
+	/* ADT dart-apcie3: the DART of port 3 */
 	apcie3_dart: iommu@413000000 {
 		compatible = "apple,t6041-dart", "apple,t8110-dart";
 		reg = <0x4 0x13000000 0x0 0x20000>;
 		#iommu-cells = <1>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1751 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_apcie_sys_gp>;
+	};
+
+	/* ADT /arm-io/apcie0-piodma (DART stream 17, mapper-apcie0-piodma). */
+	apcie0_piodma: dma@410030000 {
+		compatible = "apple,t6041-pcie-piodma", "apple,pcie-piodma";
+		reg = <0x4 0x10030000 0x0 0x4000>,
+		      <0x4 0x10034000 0x0 0x4000>,
+		      <0x4 0x10038000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1725 IRQ_TYPE_LEVEL_HIGH>;
+		iommus = <&pcie_dart 17>;
+		status = "okay";
+	};
+
+	/* ADT /arm-io/apcie1-piodma (DART stream 17, mapper-apcie1-piodma). */
+	apcie1_piodma: dma@411030000 {
+		compatible = "apple,t6041-pcie-piodma", "apple,pcie-piodma";
+		reg = <0x4 0x11030000 0x0 0x4000>,
+		      <0x4 0x11034000 0x0 0x4000>,
+		      <0x4 0x11038000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1734 IRQ_TYPE_LEVEL_HIGH>;
+		iommus = <&apcie1_dart 17>;
+		status = "okay";
+	};
+
+	/* ADT /arm-io/apcie2-piodma (DART stream 17, mapper-apcie2-piodma). */
+	apcie2_piodma: dma@412030000 {
+		compatible = "apple,t6041-pcie-piodma", "apple,pcie-piodma";
+		reg = <0x4 0x12030000 0x0 0x4000>,
+		      <0x4 0x12034000 0x0 0x4000>,
+		      <0x4 0x12038000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1743 IRQ_TYPE_LEVEL_HIGH>;
+		iommus = <&apcie2_dart 17>;
+		status = "okay";
+	};
+
+	/* ADT /arm-io/apcie3-piodma (DART stream 17, mapper-apcie3-piodma). */
+	apcie3_piodma: dma@413030000 {
+		compatible = "apple,t6041-pcie-piodma", "apple,pcie-piodma";
+		reg = <0x4 0x13030000 0x0 0x4000>,
+		      <0x4 0x13034000 0x0 0x4000>,
+		      <0x4 0x13038000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1752 IRQ_TYPE_LEVEL_HIGH>;
+		iommus = <&apcie3_dart 17>;
+		status = "okay";
+	};
+
+	/* ADT /arm-io/atc3-dpin0. */
+	atc3_dpin0: dpin@399e50000 {
+		compatible = "apple,t6041-dpin", "apple,dpin";
+		reg = <0x3 0x99e50000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1930 IRQ_TYPE_LEVEL_HIGH>;
+	};
+
+	/* ADT /arm-io/atc3-dpin1. */
+	atc3_dpin1: dpin@399e58000 {
+		compatible = "apple,t6041-dpin", "apple,dpin";
+		reg = <0x3 0x99e58000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1931 IRQ_TYPE_LEVEL_HIGH>;
 	};
 
 	/*
@@ -364,10 +1262,17 @@
 		      <0x4 0x17020000 0x0 0x4000>,
 		      <0x4 0x17024000 0x0 0x4000>,
 		      <0x4 0x17028000 0x0 0x4000>,
-		      <0x4 0x1702c000 0x0 0x4000>;
+		      <0x4 0x1702c000 0x0 0x4000>,
+		      <0x4 0x16000000 0x0 0x1000000>,
+		      <0x4 0x15046200 0x0 0x4000>,
+		      <0x4 0x15044000 0x0 0x4000>,
+		      <0x4 0x17000000 0x0 0x40000>,
+		      <0x4 0x17040000 0x0 0x28000>;
 		reg-names = "config", "rc",
 			    "port0", "port1", "port2", "port3",
-			    "phy0", "phy1", "phy2", "phy3";
+			    "phy0", "phy1", "phy2", "phy3",
+			    "axi2af", "cio3pll", "clkgen",
+			    "phy-block", "phy-ip";
 		ranges = <0x43000000 0xb 0xc0000000 0xb 0xc0000000 0x0 0x20000000>,
 			 <0x02000000 0x0 0x80000000 0xb 0x80000000 0x0 0x40000000>;
 		pinctrl-names = "default";
@@ -403,13 +1308,14 @@
 			#size-cells = <2>;
 			pwren-gpios = <&smc_gpio 0x13 GPIO_ACTIVE_HIGH>;
 			reset-gpios = <&pinctrl 4 GPIO_ACTIVE_LOW>;
+			supports-clkreq;
 			device_type = "pci";
 
 			bluetooth@0,1 {
 				compatible = "pci14e4,5f72";
 				reg = <0x100 0 0 0 0>;
 				local-bd-address = [00 00 00 00 00 00];
-				/* guess: the J575d's Wi-Fi island */
+				/* ADT wlan module-instance "aruba" */
 				brcm,board-type = "apple,aruba";
 				status = "okay";
 			};
@@ -422,13 +1328,17 @@
 			};
 		};
 
-		/* guess: the J616c's GL9755 reader, its power and reset */
+		/*
+		 * ADT pci-bridge1/pcie-sdreader: GL9755, PERST AP pin 5,
+		 * sd_pwr_en SMC gP19
+		 */
 		port01: pci@1,0 {
 			device_type = "pci";
 			reg = <0x800 0 0 0 0>;
 			reset-gpios = <&pinctrl 5 GPIO_ACTIVE_LOW>;
 			bus-range = <2 2>;
 			pwren-gpios = <&smc_gpio 0x19 GPIO_ACTIVE_HIGH>;
+			supports-clkreq;
 			#address-cells = <3>;
 			#size-cells = <2>;
 			ranges;
@@ -448,11 +1358,12 @@
 			};
 		};
 
-		/* guess: the J773s's Ethernet port */
+		/* ADT pci-bridge2/lan-10gb: AQC113, PERST AP pin 6, no-refclk-gating, no power */
 		port02: pci@2,0 {
 			device_type = "pci";
 			reg = <0x1000 0 0 0 0>;
 			reset-gpios = <&pinctrl 6 GPIO_ACTIVE_LOW>;
+			apple,no-refclk-gating;
 			bus-range = <3 3>;
 			#address-cells = <3>;
 			#size-cells = <2>;
@@ -472,12 +1383,16 @@
 			};
 		};
 
-		/* guess: PERST is AP pin 7, by the other ports; no power switch */
+		/*
+		 * ADT pci-bridge3/pcie-xhci: ASM3142, PERST AP pin 7,
+		 * function-power_enable SMC gP16
+		 */
 		port03: pci@3,0 {
 			device_type = "pci";
 			reg = <0x1800 0 0 0 0>;
 			reset-gpios = <&pinctrl 7 GPIO_ACTIVE_LOW>;
 			bus-range = <4 4>;
+			pwren-gpios = <&smc_gpio 0x16 GPIO_ACTIVE_HIGH>;
 			#address-cells = <3>;
 			#size-cells = <2>;
 			ranges;
@@ -505,43 +1420,23 @@
 };
 
 /*
- * The first video encoder (ADT ave0, soc-id t6040), its DARTs and its power
- * domains, as on the J614c/J616c. iBoot preloads its firmware. The second
- * encoder (ave1, soc-id t6041) is not described.
+ * The Neural Engine and its three DARTs, as on the J614c/J616c. The J575c's
+ * ADT has ane0 with pre-loaded firmware (__TEXT;__DATA); the loader fills the
+ * reservations of t6041-j616c-ane.dtsi and the firmware IOVAs from it.
  */
-&ps_venc0_sys {
+&ane0_dart0 {
 	status = "okay";
 };
 
-&ps_venc0_dma {
+&ane0_dart1 {
 	status = "okay";
 };
 
-&ps_venc0_pipe4 {
+&ane0_dart2 {
 	status = "okay";
 };
 
-&ps_venc0_pipe5 {
-	status = "okay";
-};
-
-&ps_venc0_me0 {
-	status = "okay";
-};
-
-&ps_venc0_me1 {
-	status = "okay";
-};
-
-&ave0_dart0 {
-	status = "okay";
-};
-
-&ave0_dart1 {
-	status = "okay";
-};
-
-&ave {
+&ane {
 	status = "okay";
 };
 
@@ -567,6 +1462,32 @@
 };
 
 /*
+ * First ProRes encoder (apr0) and its DART, as on the J616c. The J575c's ADT
+ * has apr0 and dart-apr0 at the t6041.dtsi addresses and interrupts. apr0
+ * runs with SCODEC_STREAMING (and SCODEC) powered and uses the driver's
+ * built-in T6041 power-up rows.
+ */
+&ps_fab1_soc {
+	status = "okay";
+};
+
+&ps_scodec {
+	status = "okay";
+};
+
+&ps_scodec_streaming {
+	status = "okay";
+};
+
+&apr0_dart {
+	status = "okay";
+};
+
+&apr0 {
+	status = "okay";
+};
+
+/*
  * Three of the four back Thunderbolt ports, with the J773s's PD controllers
  * (nub-spmi-a0 0xc, 0xa and 0x8 for ATC0-2), as on the J616c.
  * t6041-j575c-atc3.dtsi adds the fourth (hpm3 at 0x6, ATC3), and
@@ -583,6 +1504,8 @@
 			     <17 IRQ_TYPE_EDGE_RISING>,
 			     <19 IRQ_TYPE_EDGE_RISING>;
 		interrupt-names = "irq", "select", "sleep", "wake";
+		apple,event-irq-in-sleep;
+		apple,sleep-ssps;
 
 		typec0: connector {
 			compatible = "usb-c-connector";
@@ -612,6 +1535,11 @@
 			     <43 IRQ_TYPE_EDGE_RISING>,
 			     <45 IRQ_TYPE_EDGE_RISING>;
 		interrupt-names = "irq", "select", "sleep", "wake";
+		apple,event-irq-in-sleep;
+		apple,sleep-ssps;
+		/* Retimer set up before Linux keeps SuperSpeed down until replugged. */
+		apple,reset-inherited-usb2-connection;
+		apple,debug-lock-key = "575J";
 
 		typec1: connector {
 			compatible = "usb-c-connector";
@@ -641,6 +1569,11 @@
 			     <69 IRQ_TYPE_EDGE_RISING>,
 			     <71 IRQ_TYPE_EDGE_RISING>;
 		interrupt-names = "irq", "select", "sleep", "wake";
+		apple,event-irq-in-sleep;
+		apple,sleep-ssps;
+		/* Retimer set up before Linux keeps SuperSpeed down until replugged. */
+		apple,reset-inherited-usb2-connection;
+		apple,debug-lock-key = "575J";
 
 		typec2: connector {
 			compatible = "usb-c-connector";
@@ -777,7 +1710,7 @@
 	};
 };
 
-/* guess: the J616c's operating points, binned per device */
+/* The boot loader fills opp-hz and opp-microvolt from the ADT perf-states */
 / {
 	reserved-memory {
 		#address-cells = <2>;
@@ -997,6 +1930,8 @@
 		operating-points-v2 = <&gpu_opp>;
 		apple,cs-opp = <&gpu_cs_opp>;
 		apple,afr-opp = <&gpu_afr_opp>;
+		/* Avoid a core power cycle between interactive submissions, then release. */
+		apple,idle-off-delay-ms = <16>;
 		apple,firmware-version = <26 5 2>;
 };
 
@@ -1102,7 +2037,7 @@
 	};
 };
 
-/* guess: the J616c's and J773s's CS42L84 wiring */
+/* ADT i2c2/audio-codec-output: CS42L84 at 0x4b, reset nub pin 58, IRQ 106 */
 &i2c2 {
 	status = "okay";
 
@@ -1176,6 +2111,105 @@
 	phandle = <&display>;
 };
 
+/*
+ * The internal DCP runs no panel here. The boot loader hands it over all the
+ * same, and the display driver keeps it as the sleep host, which stops every
+ * display processor before the display power chains go down (the J616c's).
+ */
+/ {
+	clk_disp0: clock-disp0 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <712000000>;
+		clock-output-names = "disp0";
+	};
+
+	dcp_power: display-power@5048a9c14 {
+		compatible = "apple,t6041-display-power";
+		reg = <0x5 0x048a9c14 0x0 0x8>,
+		      <0x5 0x022a1000 0x0 0x100>,
+		      <0x5 0x0282d000 0x0 0x1000>,
+		      <0x5 0x00578000 0x0 0x1000>,
+		      <0x4 0x03000100 0x0 0x10>;
+		reg-names = "pmc-dcp", "pwrgate", "pwrgate-aux", "gapf", "axi2af";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		chain@0 {
+			reg = <0>;
+			label = "ext3";
+			apple,dcp = <&dcpext3>;
+			apple,pwrgate-aux;
+			apple,gapf-offset = <0x740>;
+			apple,pwrgate-offsets = <0xfb4 0xfd8>;
+			power-domains = <&ps_dispext3_sys>, <&ps_dispext3_fe>, <&ps_dispext3_cpu>,
+					<&ps_dispext3_dbe>, <&ps_dpext3>, <&ps_dispext3_gp0>,
+					<&ps_dispext3_gp1>, <&ps_dispext3_gpl>, <&ps_dispext3_ppp>,
+					<&ps_dispext3_dsc>;
+		};
+
+		chain@1 {
+			reg = <1>;
+			label = "ext2";
+			apple,dcp = <&dcpext2>;
+			apple,pwrgate-aux;
+			apple,gapf-offset = <0xd80>;
+			apple,pwrgate-offsets = <0xb34 0xb58>;
+			power-domains = <&ps_dispext2_sys>, <&ps_dispext2_fe>, <&ps_dispext2_cpu>,
+					<&ps_dispext2_dbe>, <&ps_dpext2>, <&ps_dispext2_gp0>,
+					<&ps_dispext2_gp1>, <&ps_dispext2_gpl>, <&ps_dispext2_ppp>,
+					<&ps_dispext2_dsc>;
+		};
+
+		chain@2 {
+			reg = <2>;
+			label = "ext1";
+			apple,dcp = <&dcpext1>;
+			apple,pwrgate-aux;
+			apple,gapf-offset = <0xd00>;
+			apple,pwrgate-offsets = <0x6b4 0x6d8>;
+			power-domains = <&ps_dispext1_sys>, <&ps_dispext1_fe>, <&ps_dispext1_cpu>,
+					<&ps_dispext1_dbe>, <&ps_dpext1>, <&ps_dispext1_gp0>,
+					<&ps_dispext1_gp1>, <&ps_dispext1_gpl>, <&ps_dispext1_ppp>,
+					<&ps_dispext1_dsc>;
+		};
+
+		chain@3 {
+			reg = <3>;
+			label = "ext0";
+			apple,dcp = <&dcpext0>;
+			apple,pwrgate-aux;
+			apple,gapf-offset = <0x840>;
+			apple,pwrgate-offsets = <0x234 0x258>;
+			power-domains = <&ps_dispext0_sys>, <&ps_dispext0_fe>, <&ps_dispext0_cpu>,
+					<&ps_dispext0_dbe>, <&ps_dpext0>, <&ps_dispext0_gp0>,
+					<&ps_dispext0_gp1>, <&ps_dispext0_gpl>, <&ps_dispext0_ppp>,
+					<&ps_dispext0_dsc>;
+		};
+
+		chain@4 {
+			reg = <4>;
+			label = "main";
+			apple,main-chain;
+			apple,gapf-offset = <0x540>;
+			apple,pwrgate-offsets = <0x1c 0x60>;
+			apple,fabric-domain = <&ps_fab6_soc>;
+			power-domains = <&ps_disp_sys>, <&ps_disp_fe>, <&ps_disp_cpu>,
+					<&ps_disp_spi>, <&ps_disp_spmi>, <&ps_disp_dbe>,
+					<&ps_disp_dp>, <&ps_disp_gp0>, <&ps_disp_gp1>,
+					<&ps_disp_gpl>, <&ps_disp_cmb>, <&ps_disp_ppp>,
+					<&ps_disp_brc>, <&ps_disp_blc>;
+		};
+	};
+};
+
+&dcp {
+	apple,sleep-host-stop;
+	apple,display-power = <&dcp_power>;
+	clocks = <&clk_disp0>;
+	phandle = <&dcp>;
+};
+
 &disp0_piodma {
 	phandle = <&disp0_piodma>;
 };
@@ -1183,21 +2217,159 @@
 #include "t604x-extdisp.dtsi"
 
 /*
- * Only typec1 carries an external display chain here. ATC3 is the fourth
- * back Type-C port, not the J616c's HDMI PHY: drop that description, and
- * t6041-j575c-atc3.dtsi describes the port instead.
+ * ATC3 is the fourth back Type-C port, not the J616c's HDMI PHY: drop that
+ * description, and t6041-j575c-atc3.dtsi describes the port instead. Its
+ * display crossbar (atcphy3_xbar) is the port's and stays.
  */
-/delete-node/ &atcphy0_xbar;
-/delete-node/ &atcphy2_xbar;
-/delete-node/ &atcphy3_xbar;
 /delete-node/ &atcphy3;
 /delete-node/ &atcphy3_mbox;
 
 #include "t6041-j575c-atc3.dtsi"
 #include "t6041-j575c-usb3.dtsi"
 #include "t6041-j575c-usbc.dtsi"
+#include "t6041-j575c-usbc-dcpext2.dtsi"
+#include "t6041-j575c-usbc-dcpext3.dtsi"
+#include "t6041-j575c-hdmi.dtsi"
 
 /*
- * Not described: HDMI (dcpext0 through display-crossbar0 to the lpdptx PHY
- * and a DP-to-HDMI converter on i2c8) and the SEP (no Touch ID sensor).
+ * Deep sleep, as on the J614c and J616c: the four GP PCIe ports (ADT
+ * /arm-io/apcie pci-bridge0..3: Wi-Fi/BT, the SD reader, the 10 Gb
+ * Ethernet and the ASM3142 USB controller) and the four ATC PHYs behind
+ * the back Type-C ports. A desktop has no lid; the wake masks
+ * come from iBoot, which t6041-sleep saves and restores.
  */
+&t6041_sleep {
+	apple,apcie = <&pcie0>;
+	apple,atc-phys = <&atcphy0>, <&atcphy1>, <&atcphy2>, <&atcphy3>;
+};
+
+/*
+ * The SEP, as on the J614c and J616c: iBoot hands it over booted (ADT sep
+ * sepfw-booted, iop-sep,ascwrap-v6) at the t604x.dtsi addresses and
+ * interrupts, behind dart-sep with the same vm-base and vm-size. The sep
+ * alias lets the loader reserve the SEP firmware; apple_sep enables the SEP
+ * and its DART. The ADT has no Touch ID sensor (no spi2/mesa): spi2 and the
+ * sensor node stay disabled.
+ */
+&sep {
+	apple,no-biometric-sensor;
+};
+
+&sep_mbox {
+	status = "okay";
+};
+
+/*
+ * The PMP, as the M4 Max MacBook Pros run it. The pmp alias lets the loader
+ * copy this Mac's PMP values from the ADT and enable the PMP. The GPU sits on
+ * the PMP's GPU domain: a running PMP otherwise treats the GPU as off and
+ * holds it at its lowest state.
+ */
+&pmp_dart {
+	status = "okay";
+};
+
+&pmp_report {
+	status = "okay";
+};
+
+&pmp_mbox {
+	status = "okay";
+};
+
+&pmc {
+	apple,pmp = <&pmp>;
+	status = "okay";
+};
+
+&gpu {
+	power-domains = <&pmp_gfx>;
+};
+
+/*
+ * Boot NOR, as on the J614c/J616c. ADT /arm-io/qspi ("qspi,qspimc",
+ * 0x229118000, IRQ 1573) is the t604x.dtsi qspi node, and the partition is
+ * /arm-io/qspi/spinor/anvram (0x700000, 0x100000), flash-relative;
+ * asahi-bless and asahi-nvram find it by its label.
+ */
+&qspi {
+	status = "okay";
+
+	flash@0 {
+		compatible = "jedec,spi-nor";
+		reg = <0>;
+		spi-max-frequency = <10000000>;
+		spi-rx-bus-width = <1>;
+		spi-tx-bus-width = <1>;
+		vcc-supply = <&nor_flash_vcc>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			nvram: partition@700000 {
+				label = "nvram";
+				reg = <0x700000 0x100000>;
+			};
+		};
+	};
+};
+
+/* The QSPI controller cannot probe while its power state is disabled. */
+&ps_qspi {
+	status = "okay";
+};
+
+/*
+ * Both MSR scalers (scaler0, scaler1) and their DARTs, as on the J616c. The
+ * J575c's ADT has them at the addresses, interrupts and PMGR offsets of
+ * t6041-j614-j616-j575-scaler.dtsi.
+ */
+&ps_fab5_soc {
+	status = "okay";
+};
+
+&ps_msr0 {
+	status = "okay";
+};
+
+&ps_msr0_ase_core {
+	status = "okay";
+};
+
+&scaler0_dart {
+	status = "okay";
+};
+
+&scaler0 {
+	status = "okay";
+};
+
+&ps_msr1 {
+	status = "okay";
+};
+
+&ps_msr1_ase_core {
+	status = "okay";
+};
+
+&scaler1_dart {
+	status = "okay";
+};
+
+&scaler1 {
+	status = "okay";
+};
+
+/*
+ * USB4/Thunderbolt on back ports 1-3: typec0 (hpm0, ACIO0), typec1 (hpm1, ACIO1) and typec2
+ * (hpm2, ACIO2). The J575c ADT has acio0-3, acio-cpu0-3, dart-acio0-3 and apciec0-3; acio0-2 are
+ * the J616c's, and hpm0-2 sit where the J773s's do (0xc, 0xa, 0x8), which pairs them with
+ * ACIO0-2 there. The fourth port's router (ACIO3, hpm3 at 0x6) needs its own nodes and CIO reset
+ * slot (#2312). The routers' LSTX pins are in the AOP pin controller, which the HDMI display gate
+ * enables with its chain.
+ */
+#include "t604x-usb4-typec.dtsi"
+#include "t6040-usb4-routers.dtsi"
+#include "t6041-j575c-usb4-port3.dtsi"

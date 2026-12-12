@@ -116,13 +116,18 @@ int brcmf_configure_arp_nd_offload(struct brcmf_if *ifp, bool enable)
 	}
 
 	if (enable)
-		mode = BRCMF_ARP_OL_AGENT | BRCMF_ARP_OL_PEER_AUTO_REPLY;
+		mode = BRCMF_ARP_OL_AGENT | BRCMF_ARP_OL_SNOOP |
+		       BRCMF_ARP_OL_PEER_AUTO_REPLY;
 	else
 		mode = 0;
 
 	/* Try to set and enable ARP offload feature, this may fail, then it  */
 	/* is simply not supported and err 0 will be returned                 */
 	err = brcmf_fil_iovar_int_set(ifp, "arp_ol", mode);
+	if (err && (mode & BRCMF_ARP_OL_SNOOP)) {
+		mode &= ~BRCMF_ARP_OL_SNOOP;
+		err = brcmf_fil_iovar_int_set(ifp, "arp_ol", mode);
+	}
 	if (err) {
 		ret = err;
 		brcmf_dbg(TRACE, "failed to set ARP offload mode to 0x%x, err = %d\n",
@@ -933,6 +938,29 @@ int brcmf_net_mon_attach(struct brcmf_if *ifp)
 	return err;
 }
 
+/*
+ * Best-effort recomputation of whether any interface currently has carrier,
+ * published to the bus driver (used by BCM4378 to hold ASPM L1 off while
+ * unassociated). Reads iflist unlocked, so concurrent carrier transitions
+ * across distinct STA + AP/P2P interfaces can publish out of order.
+ */
+static void brcmf_bus_update_link_active(struct brcmf_pub *drvr)
+{
+	bool active = false;
+	int i;
+
+	for (i = 0; i < BRCMF_MAX_IFS; i++) {
+		struct brcmf_if *ifp = drvr->iflist[i];
+
+		if (ifp && ifp->ndev && netif_carrier_ok(ifp->ndev)) {
+			active = true;
+			break;
+		}
+	}
+
+	brcmf_bus_set_link_active(drvr->bus_if, active);
+}
+
 void brcmf_net_setcarrier(struct brcmf_if *ifp, bool on)
 {
 	struct net_device *ndev;
@@ -950,6 +978,7 @@ void brcmf_net_setcarrier(struct brcmf_if *ifp, bool on)
 		if (netif_carrier_ok(ndev))
 			netif_carrier_off(ndev);
 	}
+	brcmf_bus_update_link_active(ifp->drvr);
 }
 
 static int brcmf_net_p2p_open(struct net_device *ndev)
@@ -1122,6 +1151,7 @@ static void brcmf_del_if(struct brcmf_pub *drvr, s32 bsscfgidx,
 	drvr->iflist[bsscfgidx] = NULL;
 	if (drvr->if2bss[ifidx] == bsscfgidx)
 		drvr->if2bss[ifidx] = BRCMF_BSSIDX_INVALID;
+	brcmf_bus_update_link_active(drvr);
 }
 
 void brcmf_remove_interface(struct brcmf_if *ifp, bool locked)
@@ -1335,7 +1365,7 @@ static int brcmf_revinfo_read(struct seq_file *s, void *data)
  * The reset runs on a freezable workqueue so that it never overlaps a system
  * sleep transition: one armed while devices suspend runs after the resume.
  */
-static void brcmf_bus_schedule_reset(struct brcmf_bus *bus_if)
+void brcmf_bus_schedule_reset(struct brcmf_bus *bus_if)
 {
 	mutex_lock(&bus_if->bus_reset_lock);
 	if (bus_if->drvr && bus_if->drvr->bus_reset.func && !bus_if->removing)
@@ -1347,7 +1377,8 @@ void brcmf_bus_cancel_reset_work(struct brcmf_bus *bus_if)
 {
 	mutex_lock(&bus_if->bus_reset_lock);
 	bus_if->removing = true;
-	if (bus_if->drvr)
+	/* Set up only by brcmf_attach(), once the firmware has loaded. */
+	if (bus_if->drvr && bus_if->drvr->bus_reset.func)
 		cancel_work_sync(&bus_if->drvr->bus_reset);
 	mutex_unlock(&bus_if->bus_reset_lock);
 }

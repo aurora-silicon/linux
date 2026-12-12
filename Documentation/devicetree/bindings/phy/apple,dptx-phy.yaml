@@ -21,8 +21,13 @@ select:
     compatible:
       contains:
         enum:
+          - apple,t6020-dptx-phy
+          - apple,t6041-dptx-phy
+          - apple,t6032-dptx-phy
           - apple,t6050-dptx-phy
+          - apple,t8112-dptx-phy
           - apple,t8122-dptx-phy
+          - apple,t8132-dptx-phy
   required:
     - compatible
 
@@ -31,9 +36,22 @@ properties:
     oneOf:
       - items:
           - enum:
+              - apple,t6020-dptx-phy
+              - apple,t8112-dptx-phy
               - apple,t8122-dptx-phy
           - const: apple,dptx-phy
+      - description:
+          T6032, whose low-power DisplayPort PHY is the T8122 one
+        items:
+          - const: apple,t6032-dptx-phy
+          - const: apple,t8122-dptx-phy
+          - const: apple,dptx-phy
       - const: apple,t6050-dptx-phy
+      - items:
+          - enum:
+              - apple,t6041-dptx-phy
+              - apple,t8132-dptx-phy
+          - const: apple,t6050-dptx-phy
 
   reg:
     minItems: 2
@@ -59,7 +77,7 @@ properties:
       The display crossbar's upstream-facing endpoint that feeds this PHY.
 
 patternProperties:
-  '^apple,(pll-(dcocfg|dtcvreg|dtccal|dcdadj|dlfcfg)|pclkdrv-select)$':
+  '^apple,(pll-(dcocfg|dtcvreg|dtccal|dcdadj|dlfcfg|rodcoroleakcomp)|pclkdrv-select)$':
     $ref: /schemas/types.yaml#/definitions/uint32
     description:
       PLL and pixel clock driver settings the PHY is programmed with, as the
