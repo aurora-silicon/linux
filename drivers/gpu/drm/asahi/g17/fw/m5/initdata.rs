@@ -3074,6 +3074,15 @@ pub(crate) struct Board {
     /// Whether the GPU starts only on voltages the boot loader read from this machine: the
     /// board's own tables then check them and are never programmed.
     loader_required: bool,
+    /// Kernel-owned portion of the 4 GiB M5 compact window (`0x10_0000_0000..0x11_0000_0000`):
+    /// M5 boards own the entire aperture, while A18 Pro (G17P, HAL200) shares it with userspace's
+    /// native render context (`+0..+512 KiB`) and VDM alias heap (`+8..+32 MiB` and `+2..+4 GiB`),
+    /// reserving `+32 MiB..+2 GiB` (`0x10_0200_0000..0x10_8000_0000`) for kernel compact objects.
+    pub(crate) compact_window: (u64, u64),
+    /// Whether userspace on this board may omit or zero-fill M5 render-resource tables (G17P
+    /// HAL200 clients), requiring the kernel to fold the render pass's tilebuffer demand into the
+    /// default M5 render plan.
+    default_render_resources: bool,
 }
 
 /// M5 Pro: two clusters of ten cores.
@@ -3113,6 +3122,8 @@ pub(crate) const J714: Board = Board {
     region_c_source: RootProfile::J813G17G25G76,
     loader_rows: None,
     loader_required: false,
+    compact_window: (0x10_0000_0000, 0x11_0000_0000),
+    default_render_resources: false,
 };
 
 /// M5 Max: four clusters of ten cores.
@@ -3154,6 +3165,8 @@ pub(crate) const J716C: Board = Board {
     region_c_source: RootProfile::J813G17G25G76,
     loader_rows: None,
     loader_required: false,
+    compact_window: (0x10_0000_0000, 0x11_0000_0000),
+    default_render_resources: false,
 };
 
 /// J775D's performance controllers run from P3.
@@ -3202,6 +3215,8 @@ pub(crate) const J775D: Board = Board {
     region_c_source: RootProfile::J813G17G25G76,
     loader_rows: None,
     loader_required: false,
+    compact_window: (0x10_0000_0000, 0x11_0000_0000),
+    default_render_resources: false,
 };
 
 /// M5 (T8142, MacBook Air J813): one cluster of ten core slots, eight enabled. Values from the
@@ -3248,6 +3263,8 @@ pub(crate) const J813: Board = Board {
     region_c_source: RootProfile::J813G17G25G76,
     loader_rows: None,
     loader_required: false,
+    compact_window: (0x10_0000_0000, 0x11_0000_0000),
+    default_render_resources: false,
 };
 
 /// The J813 on its macOS 27.2 (26B123) firmware: the same board on the common 26B123 graph.
@@ -3413,6 +3430,11 @@ pub(crate) const J700_26B123: Board = Board {
     region_c_source: RootProfile::J700G17P,
     loader_rows: Some(&J700_LOADER_ROWS),
     loader_required: true,
+    // Mesa's G17P HAL200 VA map places its native render context at +0..+512 KiB and its VDM
+    // alias heap at +8..+32 MiB and +2..+4 GiB, reserving +32 MiB..+2 GiB for kernel compact
+    // render objects (AGX_G17P_VDM_ALIAS_RESERVED_START..END).
+    compact_window: (0x10_0200_0000, 0x10_8000_0000),
+    default_render_resources: true,
 };
 
 /// The rows of the J700's loader-filled GPU table (both perf-states tables in firmware order)
@@ -4240,6 +4262,22 @@ impl Board {
     /// J813's, read out of macOS 27.0's own kicks under aura) rather than the M5 Pro's.
     pub(crate) const fn j813_forms(&self) -> bool {
         self.j813_forms
+    }
+
+    /// Kernel-owned portion of the 4 GiB M5 compact window (`BlockGeometry::M5_COMPACT`).
+    pub(crate) const fn compact_window(&self) -> core::ops::Range<u64> {
+        self.compact_window.0..self.compact_window.1
+    }
+
+    /// Size of [`Board::compact_window`], in bytes.
+    pub(crate) const fn compact_window_bytes(&self) -> u64 {
+        self.compact_window.1 - self.compact_window.0
+    }
+
+    /// Whether renders on this board accept absent/zero-filled M5 render-resource tables and fold
+    /// the pass's tilebuffer demand into the default M5 render plan.
+    pub(crate) const fn default_render_resources(&self) -> bool {
+        self.default_render_resources
     }
 
     /// Whether a kick's waits on other queues' and the other engine's kicks stay in firmware
@@ -5490,24 +5528,40 @@ mod j700_26b123_tests {
     }
 
     #[test]
-    fn compact_window_preserves_g17p_render_context_prefix() {
+    fn compact_window_preserves_g17p_userspace_ranges_and_keeps_m5_full() {
         use crate::g17::buffer::{compact, BlockGeometry};
 
-        // Mesa binds the fixed 512 KiB G17P native render context at
-        // 0x10_0000_0000..0x10_0008_0000; kernel compact allocations and
-        // client VM reservations must start above that prefix while keeping
-        // BlockGeometry::M5_COMPACT.start as the 32-bit offset base.
+        // BlockGeometry::M5_COMPACT.start remains the 32-bit compact offset base on every board.
         assert_eq!(BlockGeometry::M5_COMPACT.start, 0x10_0000_0000);
-        assert_eq!(compact::USER_PREFIX_BYTES, 0x8_0000);
-        assert_eq!(compact::WINDOW.start, 0x10_0008_0000);
-        assert_eq!(compact::WINDOW.end, BlockGeometry::M5_COMPACT.end);
-        assert_eq!(
-            compact::WINDOW_BYTES,
-            (BlockGeometry::M5_COMPACT.end - BlockGeometry::M5_COMPACT.start)
-                - compact::USER_PREFIX_BYTES
-        );
+        assert_eq!(compact::WINDOW, 0x10_0000_0000..0x11_0000_0000);
+        assert_eq!(compact::WINDOW_BYTES, 1u64 << 32);
+
+        // M5 (HAL300) boards keep the entire 4 GiB compact aperture untouched.
+        for board in [&J714, &J716C, &J775D, &J813, &J813_26B123, &J704, &J704_26B123] {
+            assert_eq!(board.compact_window(), BlockGeometry::M5_COMPACT);
+            assert_eq!(board.compact_window_bytes(), 1u64 << 32);
+            assert!(!board.default_render_resources());
+        }
+
+        // J700 (G17P HAL200) uses +32 MiB..+2 GiB (AGX_G17P_VDM_ALIAS_RESERVED_START..END),
+        // strictly disjoint from Mesa's native render context (+0..+512 KiB) and both VDM alias
+        // heap ranges (+8..+32 MiB and +2..+4 GiB).
+        let j700 = J700_26B123.compact_window();
+        assert_eq!(j700, 0x10_0200_0000..0x10_8000_0000);
+        assert_eq!(J700_26B123.compact_window_bytes(), 0x7e00_0000);
+        assert!(J700_26B123.default_render_resources());
+        let mesa_ranges = [
+            0x10_0000_0000u64..0x10_0008_0000u64,
+            0x10_0080_0000u64..0x10_0200_0000u64,
+            0x10_8000_0000u64..0x11_0000_0000u64,
+        ];
+        for r in mesa_ranges {
+            assert!(j700.end <= r.start || j700.start >= r.end);
+        }
+        assert!(j700.start >= BlockGeometry::M5_COMPACT.start);
+        assert!(j700.end <= BlockGeometry::M5_COMPACT.end);
         for object in compact::PairObject::ALL {
-            assert_eq!(compact::WINDOW.start % object.align(), 0);
+            assert_eq!(j700.start % object.align(), 0);
         }
     }
 }
