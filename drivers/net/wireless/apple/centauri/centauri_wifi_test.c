@@ -371,6 +371,9 @@ static void centauri_wowlan_suspend_unwind_test(struct kunit *test)
 {
 	struct centauri_pm_fixture *f = centauri_pm_fixture_alloc(test);
 
+	/* A failed suspend restarts link polling. The fixture has no live rings. */
+	disable_delayed_work_sync(&f->wifi->link_work);
+	put_unaligned_le16(1, f->context + 2);
 	f->wifi->configured = true;
 	f->wifi->connected = true;
 	f->bar[2] = 2;
@@ -389,11 +392,11 @@ static void centauri_wowlan_suspend_unwind_test(struct kunit *test)
 	/* Armed WoWLAN unwinds cleanly when command ring is full (-ENOSPC). */
 	f->wifi->disconnect_event = false;
 	f->wifi->wowlan_armed = true;
-	put_unaligned_le16(1, f->context + 2);
 	KUNIT_EXPECT_EQ(test, centauri_wifi_suspend_alpha(f->c), -ENOSPC);
 	KUNIT_EXPECT_FALSE(test, f->wifi->wowlan_armed);
 	KUNIT_EXPECT_FALSE(test, f->wifi->wowlan_sleep);
 	KUNIT_EXPECT_FALSE(test, f->wifi->transport_paused);
+	KUNIT_EXPECT_TRUE(test, f->c->recover_deferred);
 }
 #endif
 struct centauri_mac_fake {
