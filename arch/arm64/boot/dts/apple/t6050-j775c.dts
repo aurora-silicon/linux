@@ -6316,3 +6316,5 @@
 	compatible = "apple,j775c-macaudio", "apple,macaudio";
 	model = "Mac Studio J775";
 };
+
+#include "t6050-cpu-thermal.dtsi"

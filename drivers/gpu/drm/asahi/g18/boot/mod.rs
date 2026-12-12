@@ -112,7 +112,7 @@ pub(crate) mod render_stage;
 
 #[path = "session.rs"]
 mod application;
-pub(crate) use application::start_drm;
+pub(crate) use application::{start_drm, JOB_WATCHDOG_MS};
 /// REQUIRES USER APPROVAL: PMGR2 PSD power-on request for sgx (service 3)
 /// only. Standalone; no other stage requests PSD power.
 pub(crate) const STAGE_PSD_POWER_ON: u32 = 90;
