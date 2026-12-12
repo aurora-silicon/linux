@@ -370,6 +370,15 @@ and the number of extra controllers on T6021. T6022 has two dies and no
 binding to this single-die profile. These checks cover register locations.
 The contents saved and restored during sleep depend on the running Mac.
 
+The M2 Pro and Max sleep profile also saves audio clock channels. The
+NCO node in `t602x-die0.dtsi` gives the register window. A channel fits
+when all its registers fit, even if the window ends before the next
+stride. The check compares the channel count with that capacity and
+checks the compatible string and register definitions against the DT
+and `drivers/clk/clk-apple-nco.c`. Only the capacity counts as a
+firmware input. The clock settings and resume sequence remain outside
+this check.
+
 The profiles also name single power-state words (`#define T8112_PS_GFX
 0x430`). `sleep-dt-check.py` binds each plain hex define of a `NAMED` prefix
 to the power-controller labelled `ps_<name>` under that prefix's PMGR
@@ -398,6 +407,25 @@ the SIO endpoints I2C0 and UART6. All three boards report `pmgr1,t6041`.
 The board list keeps that binding specific to the M4 Pro sleep profile.
 Wake order and the values written to those words remain outside this check.
 
+The same three records store the AP wake IDs from the PMGR
+`ap-wake-sources` property. The T6040 sleep profile unmasks every listed
+source. The checker computes `t6040_wake_mask` by clearing each source bit
+in the valid mask. The register layout supplies the width (eight 32-bit
+words and 14 bits in the last word, as in `t6041-sleep.c`). The restore
+tree supplies the enabled IDs. It cannot establish that a source wakes
+the running machine.
+
+The T6040 restore records also describe CPU slots and ATC power words.
+The CPU check verifies each register and enable bit before counting slots
+in cluster order. Both copies of the cluster starts and both slot arrays
+must match. Use restore trees for this check. The running machine can omit
+cores while leaving the remaining start bits at their physical positions.
+
+For each ATC port, the checker takes the SOC-bank offsets by device name
+in the driver's column order (CIO_USB, CIO_PCIE, CIO, PCIE, COMMON). It
+checks the common array separately. The order is driver policy. MiniPMGR
+words belong to a different bank and stay outside these arrays.
+
 Where the DT lists only part of the PMGR, the list comes from the board's
 restore-image ADT instead. `sleep-adt-check.py` (suite `fwabi-sleep-adt`)
 binds those lists to `sleep-adt.json`, which holds per-board lists read from
@@ -424,8 +452,12 @@ the copy aura keeps in the `/reserved-memory` phram node labelled `adt`. The
 tree iBoot hands over leaves out the blocks a board doesn't have (J773g on
 27.2: 123 of the restore image's 158 `ps` words, 18 of its 20 `ps-aon` words),
 which no SoC-wide list can follow. `ADT_PROFILES` names those profiles: their
-header must carry no such list, and every board of that PMGR in
-`sleep-adt.json` must have a nonempty one.
+headers must carry no such list. For each profile the checker takes the board
+names from the Apple DTB Makefile and requires a matching PMGR record in
+`sleep-adt.json` for each board. It also checks any additional restore records
+for that PMGR. Each required list must be nonempty and free of duplicate
+offsets, just as the driver requires when it reads the live tree. The live
+and restore lists can differ.
 
 Regenerate with `sleep-adt-check.py --from-adt --build BUILD DeviceTree.bin...`
 using the im4p payloads (`ipsw extract --dtree`, then `ipsw img4 im4p
@@ -433,6 +465,13 @@ extract`). Start from the pinned release, then add a later build for boards it
 does not carry. A bound list must equal every named board's list. Other boards
 of the same SoC that differ are printed as notes: a SoC-wide profile is not
 proven on them.
+
+For the shared M2 Pro and Max sleep table, the same command generates
+the `sleep_words` field on the eight T602x boards. It lists the locations
+in the main, east, always-on and GPU banks. The bank index and offset
+of every entry in `t6020_ps_words` must match, with no duplicates. The
+Ultra boards check those shared locations only. The extra south bank,
+the power-off flags and the order of operations are outside this check.
 
 ## A new SoC
 

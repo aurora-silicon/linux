@@ -3975,6 +3975,35 @@ static bool dcp_hotplug_retrain_allowed(struct apple_dcp *dcp)
 	return true;
 }
 
+static bool dcp_hotplug_mark_bad(struct apple_dcp *dcp, struct apple_connector *connector)
+{
+	struct drm_connector *conn = &connector->base;
+	struct drm_modeset_lock *lock = &conn->dev->mode_config.connection_mutex;
+	bool retrain;
+
+	if (connector != dcp->fixed_connector ||
+	    dcp->fixed_connector_type != DRM_MODE_CONNECTOR_HDMIA) {
+		drm_connector_set_link_status_property(conn, DRM_MODE_LINK_STATUS_BAD);
+		return true;
+	}
+
+	/*
+	 * The HDMI sink can announce its modes before the first modeset.
+	 * Until a CRTC is assigned there is no link to lose. A spurious BAD
+	 * here would be inherited by the first atomic commit. Check the
+	 * assignment and update link status under the same lock, since a
+	 * modeset may have completed while the hotplug worker waited.
+	 */
+	drm_modeset_lock(lock, NULL);
+	retrain = conn->state && conn->state->crtc &&
+		  !READ_ONCE(dcp->mode_state.valid) && !READ_ONCE(dcp->mode_state.changing);
+	if (retrain)
+		conn->state->link_status = DRM_LINK_STATUS_BAD;
+	drm_modeset_unlock(lock);
+
+	return retrain;
+}
+
 void dcp_hotplug(struct work_struct *work)
 {
 	struct apple_connector *connector;
@@ -4094,9 +4123,8 @@ void dcp_hotplug(struct work_struct *work)
 		 */
 		if (power_cycle)
 			dcp->tunnel_power_cycles++;
-		else
-			drm_connector_set_link_status_property(&connector->base,
-							       DRM_MODE_LINK_STATUS_BAD);
+		else if (!dcp_hotplug_mark_bad(dcp, connector))
+			goto notify;
 
 		/*
 		 * A short Type-C route interruption can leave the DRM CRTC active
@@ -4118,6 +4146,7 @@ void dcp_hotplug(struct work_struct *work)
 		}
 	}
 
+notify:
 	dcp_test_point(dcp, DCP_TEST_HOTPLUG_EVENT);
 	if (connected && connector == dcp->fixed_connector)
 		dcp_cec_poll_edid(dcp);

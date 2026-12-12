@@ -210,6 +210,7 @@ struct gp100_clk {
 	bool pwr_sustained_capped;
 	u32 boost_accum_ms;
 	ktime_t pwr_last_tick;
+	int therm_target_c;
 	int therm_throttle_c;
 	int therm_hyst_c;
 	u32 therm_cap_khz;
@@ -261,7 +262,7 @@ gp100_clk_is_pinned(struct nvkm_clk *base)
 }
 
 static int
-gp100_bios_therm_policy_limit_c(struct nvkm_bios *bios)
+gp100_bios_therm_policy_rated_c(struct nvkm_bios *bios)
 {
 	struct bit_entry bit_P;
 	u32 tbl, entry;
@@ -303,9 +304,26 @@ gp100_bios_therm_policy_limit_c(struct nvkm_bios *bios)
 }
 
 static int
-gp100_clk_therm_limit_c(struct nvkm_device *device)
+gp100_clk_therm_hyst_c(struct nvkm_device *device)
 {
+	/* nvkm_therm enforces a VBIOS-or-default hysteresis of >= 2 C. */
+	if (device->therm && device->therm->bios_sensor.thrs_down_clock.hysteresis)
+		return device->therm->bios_sensor.thrs_down_clock.hysteresis;
+	return 2;
+}
+
+/*
+ * The rated temperature in the VBIOS thermal policy is the one to regulate
+ * to under sustained load, not a limit: let the graduated cap work there, and
+ * keep the fail-safe step-down two hysteresis bands above it. Without a
+ * policy, regulate one band below the sensor's down-clock threshold.
+ */
+static void
+gp100_clk_therm_setup(struct gp100_clk *clk)
+{
+	struct nvkm_device *device = clk->base.subdev.device;
 	int limit = GP100_THERM_DEFAULT_THROTTLE_C;
+	int hyst = gp100_clk_therm_hyst_c(device);
 	int policy_c;
 
 	if (device->therm) {
@@ -316,20 +334,15 @@ gp100_clk_therm_limit_c(struct nvkm_device *device)
 			limit = device->therm->bios_sensor.thrs_critical.temp;
 	}
 
-	policy_c = gp100_bios_therm_policy_limit_c(device->bios);
-	if (policy_c > 0 && policy_c < limit)
-		limit = policy_c;
+	clk->therm_hyst_c = hyst;
+	clk->therm_throttle_c = limit;
+	clk->therm_target_c = limit - hyst;
 
-	return limit;
-}
-
-static int
-gp100_clk_therm_hyst_c(struct nvkm_device *device)
-{
-	/* nvkm_therm enforces a VBIOS-or-default hysteresis of >= 2 C. */
-	if (device->therm && device->therm->bios_sensor.thrs_down_clock.hysteresis)
-		return device->therm->bios_sensor.thrs_down_clock.hysteresis;
-	return 2;
+	policy_c = gp100_bios_therm_policy_rated_c(device->bios);
+	if (policy_c > 0 && policy_c < clk->therm_target_c) {
+		clk->therm_target_c = policy_c;
+		clk->therm_throttle_c = min(limit, policy_c + 2 * hyst);
+	}
 }
 
 static u32
@@ -632,7 +645,18 @@ gp100_clk_update_power_cap_locked(struct gp100_clk *clk, bool force_poll)
 	if (use_sensor) {
 		int uw = nvkm_iccsense_read_all(icc);
 
-		if (uw >= 0) {
+		/*
+		 * Nonpositive shunt or bus samples can contribute zero on
+		 * every rail. A zero total cannot establish power headroom.
+		 * Keep polling and retain any tighter measured cap.
+		 */
+		if (!uw) {
+			if (sustained)
+				clk->pwr_cap_khz = min(sustained, clk->pwr_cap_khz);
+			return;
+		}
+
+		if (uw > 0) {
 			u64 limit_uw = gp100_clk_power_mw_to_uw(icc->power_w_max);
 			u64 crit_uw = icc->power_w_crit
 				      ? gp100_clk_power_mw_to_uw(icc->power_w_crit)
@@ -674,7 +698,11 @@ gp100_clk_update_power_cap_locked(struct gp100_clk *clk, bool force_poll)
 		}
 
 		clk->pwr_sensor_ok = false;
-		if (sustained && clk->cur_khz > sustained) {
+		/* A zero sample may already have brought us down to the
+		 * rated clock. Account for that cap so idle can recharge it.
+		 */
+		if (sustained && sustained < clk->hw_max_khz &&
+		    (clk->cur_khz > sustained || clk->pwr_cap_khz == sustained)) {
 			clk->boost_accum_ms = GP100_PWR_SENSORLESS_BOOST_MS;
 			clk->pwr_sustained_capped = true;
 			/* A measured power clamp may still be taking effect. */
@@ -697,6 +725,10 @@ gp100_clk_update_power_cap_locked(struct gp100_clk *clk, bool force_poll)
 	 * (<= SPPLL0), bounded per tick.
 	 */
 	if (!sustained || clk->hw_max_khz <= sustained)
+		return;
+
+	/* Keep a tighter measured limit until the sensor is probed again. */
+	if (clk->pwr_cap_khz < sustained)
 		return;
 
 	if (clk->cur_khz > sustained) {
@@ -735,9 +767,9 @@ gp100_clk_update_power_cap_locked(struct gp100_clk *clk, bool force_poll)
 }
 
 /*
- * Graduated thermal control below the VBIOS rated thermal limit: one step
- * down per guard poll while the GPU is within one hysteresis band of the
- * limit, one step back up once it is two bands below, hold in between.
+ * Graduated thermal control around the target temperature: one step down
+ * per guard poll while the GPU is at or above it, one step back up once the
+ * GPU is a hysteresis band below, hold in between.
  * Temperature also lowers the VFE ceiling and the reliability voltage on its
  * own; this cap keeps sustained load from reaching the limit, where the
  * fail-safe step-down to SPPLL0 in gp100_clk_plan_gpc_locked() takes over.
@@ -747,7 +779,7 @@ gp100_clk_update_therm_cap_locked(struct gp100_clk *clk, int temp_c)
 {
 	static DEFINE_RATELIMIT_STATE(therm_cap_rs, 30 * HZ, 1);
 	struct nvkm_subdev *subdev = &clk->base.subdev;
-	int soft_c = clk->therm_throttle_c - clk->therm_hyst_c;
+	int soft_c = clk->therm_target_c;
 	ktime_t now = ktime_get();
 	u32 floor_khz, ref_khz;
 
@@ -792,8 +824,8 @@ gp100_clk_update_therm_cap_locked(struct gp100_clk *clk, int temp_c)
 				     : floor_khz;
 		if (__ratelimit(&therm_cap_rs))
 			nvkm_info(subdev,
-				  "thermal control: %d C (limit %d C); capping GPC to %u MHz core\n",
-				  temp_c, clk->therm_throttle_c,
+				  "thermal control: %d C (target %d C); capping GPC to %u MHz core\n",
+				  temp_c, clk->therm_target_c,
 				  clk->therm_cap_khz / 2000);
 	} else if (temp_c <= soft_c - clk->therm_hyst_c &&
 		   clk->therm_cap_khz < clk->hw_max_khz) {
@@ -2319,8 +2351,7 @@ gp100_clk_init(struct nvkm_clk *base)
 	clk->sys_writable = !!(nvkm_rd32(device, GP100_TRIM_SYS_PLM) &
 			       GP100_TRIM_PLM_W_L0);
 	clk->sppll0_khz = gp100_clk_read_sppll0(device);
-	clk->therm_throttle_c = gp100_clk_therm_limit_c(device);
-	clk->therm_hyst_c = gp100_clk_therm_hyst_c(device);
+	gp100_clk_therm_setup(clk);
 	clk->base_gpc_khz = gp100_clk_bios_base_khz(base);
 	gp100_clk_probe_power_sensor(clk);
 
