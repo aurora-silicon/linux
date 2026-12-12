@@ -13,6 +13,8 @@ on:
       - 'Documentation/devicetree/bindings/**'
       - 'include/dt-bindings/**'
       - 'scripts/dtc/**'
+      - 'drivers/gpu/drm/asahi/gpu-regslot-facts.json'
+      - 'tools/aurora-fwabi/gpu-regslot-check.py'
       - '.github/workflows/dt-checks.yml'
   push:
     branches: [main]
@@ -21,6 +23,8 @@ on:
       - 'Documentation/devicetree/bindings/**'
       - 'include/dt-bindings/**'
       - 'scripts/dtc/**'
+      - 'drivers/gpu/drm/asahi/gpu-regslot-facts.json'
+      - 'tools/aurora-fwabi/gpu-regslot-check.py'
       - '.github/workflows/dt-checks.yml'
   workflow_dispatch:
 
