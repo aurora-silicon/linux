@@ -160,7 +160,8 @@ ASAHI_TESTS = {
                                    'drop-sched-runlist-fetch-guard',
                                    'skip-bad0-engine-status'), out()),
     'nouveau-gp104-fan-tests.py': [(out(), PASS)]
-        + mutations('--mutation', ('drop-floor', 'drop-feedback-age', 'ignore-cooler-set'), out()),
+        + mutations('--mutation', ('drop-floor', 'drop-feedback-age', 'ignore-cooler-set',
+                                   'drop-link-check'), out()),
     'nouveau-gp102-acr-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('whole-wpr', 'short-bld', 'wrap-bld', 'late-sentinel'), out()),
     'nouveau-gp10x-pmu-cbc-tests.py': [(out(), PASS)]

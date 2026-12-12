@@ -13,6 +13,10 @@ NOUVEAU = Path(__file__).resolve().parents[2] / "drivers/gpu/drm/nouveau"
 PMU = NOUVEAU / "nvkm/subdev/pmu"
 
 MUTATIONS = {
+    "drop-link-check": (
+        "if (nvkm_rd32(pmu->subdev.device, 0x000000) == ~0U)\n\t\treturn -ENODEV;",
+        "",
+    ),
     "drop-floor": ("gp102_fan_fraction(percent)", "gp102_fan_fraction(0)"),
     "drop-feedback-age": ("time_after(jiffies, READ_ONCE(fan->sampled) + HZ)", "false"),
     "ignore-cooler-set": (
@@ -145,7 +149,7 @@ static struct nvkm_device device;
 static struct nvkm_memory mem;
 static struct {
 	unsigned int calls, loads, updates, policy_sets, fail_call;
-	bool enabled, timeout, bad_task, missing_time;
+	bool enabled, timeout, bad_task, missing_time, lost, lost_after_reply;
 	u32 timestamp, rpm, pwm;
 	u8 type;
 } mock;
@@ -183,7 +187,16 @@ static int nvkm_gpio_find(void *gpio, int idx, int tag, int line, struct dcb_gpi
 	return 0;
 }
 
-static void nvkm_kmap(struct nvkm_memory *m) { assert(!m->mapped); m->mapped = true; }
+static u32 nvkm_rd32(struct nvkm_device *dev, u32 addr)
+{
+	assert(dev == &device && addr == 0);
+	return mock.lost ? ~0U : 0x134000a1;
+}
+static void nvkm_kmap(struct nvkm_memory *m)
+{
+	assert(!mock.lost && !m->mapped);
+	m->mapped = true;
+}
 static void nvkm_done(struct nvkm_memory *m) { assert(m->mapped); m->mapped = false; }
 static void nvkm_wobj(struct nvkm_memory *m, u32 off, const u8 *src, u32 size)
 {
@@ -244,6 +257,7 @@ static int nvkm_pmu_rpc(struct nvkm_pmu *owner, u8 unit, void *buf, u16 size)
 			return -ETIMEDOUT;
 		hdr->flcn_status = 1;
 	}
+	mock.lost = mock.lost_after_reply;
 	hdr->task_id = mock.bad_task ? 0 : 0x0c;
 	hdr->exec_time_pmu_ns = mock.missing_time ? 0 : 1;
 	return 0;
@@ -376,7 +390,7 @@ static void test_lifecycle(void)
 	assert(mock.loads == 1 && mock.policy_sets == 1);
 
 	unsigned int before = mock.calls;
-	gp102_fan_stop(&fan);
+	pmu.fan->stop(pmu.fan);
 	gp102_fan_stop(&fan);
 	assert(!fan.work.pending && nvkm_pmu_fan_stale(pmu.fan));
 	assert(control(true, 1) == -EIO);
@@ -437,6 +451,15 @@ static void test_feedback(void)
 
 static void test_failures(void)
 {
+	for (int i = 0; i < 2; ++i) {
+		fixture();
+		assert(!start());
+		mock.lost = i == 0;
+		mock.lost_after_reply = i == 1;
+		poll_once();
+		assert(mock.calls == 4U + i && fan.base.fault && !fan.work.pending);
+		pmu.fan->stop(pmu.fan);
+	}
 	for (unsigned int step = 1; step <= 4; ++step) {
 		fixture();
 		mock.fail_call = step;

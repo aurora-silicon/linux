@@ -30,3 +30,27 @@ GSP Support
 
 .. kernel-doc:: drivers/gpu/drm/nouveau/include/nvkm/subdev/gsp.h
    :doc: GSP message handling policy
+
+GP104 fan control
+-----------------
+
+On a GTX 1080 with the measured 86.04.60.00.73 calibration, the
+``NvPmuLs=1`` option and matching local PMU, SEC2 and ACR firmware enable
+the PMU fan policy. The driver checks the PMU application version, fan
+tables, PWM clock and GPIO routing before uploading the policy. The
+default boot continues to use the board's PRE_OS controller. Set
+``NvPmuFan=0`` to skip this fan upload on an LS boot.
+
+The PMU runs the VBIOS temperature and RPM policy independently of host
+polling. When the PMU controller starts successfully, its hwmon interface
+has the following semantics.
+
+* ``pwm1_enable`` selects automatic mode (2) or manual minimum duty (1).
+  Switching to manual leaves cooling unchanged until a duty is written.
+  Automatic mode removes the manual minimum. Mode 0 is unsupported.
+* ``pwm1`` accepts a percentage from 0 to 100 in manual mode. The PMU can
+  demand higher duty at any time. Writing zero restores the VBIOS
+  minimum. Reads report measured duty in whole percent, which can differ
+  from the request due to temperature, PWM quantization and rounding.
+* ``fan1_input`` reports RPM. A stationary cooler may report zero. Failed
+  or stale feedback returns an error and prevents clock boosting.

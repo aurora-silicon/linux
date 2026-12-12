@@ -6,6 +6,7 @@
 
 struct nvkm_pmu_fan {
 	int (*control)(struct nvkm_pmu *pmu, bool mode, long value);
+	void (*stop)(struct nvkm_pmu_fan *fan);
 	unsigned long sampled;
 	u32 rpm;
 	bool running;

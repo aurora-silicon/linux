@@ -43,6 +43,8 @@
 #include <core/option.h>
 #include <core/pci.h>
 #include <core/tegra.h>
+#include <subdev/clk.h>
+#include <subdev/pmu.h>
 
 #include <nvif/driver.h>
 #include <nvif/fifo.h>
@@ -623,6 +625,21 @@ nouveau_drm_device_fini(struct nouveau_drm *drm)
 	nouveau_svm_fini(drm);
 	nouveau_hwmon_fini(dev);
 	nouveau_debugfs_fini(drm);
+
+	/*
+	 * The GP104 power and fan pollers both map the PMU super-surface.
+	 * Drain them before fence and TTM unmapping can tear down BARs.
+	 * Leave periodic cooling active until the normal NVKM DETACH.
+	 */
+	if (drm->nvkm->pmu && drm->nvkm->pmu->fan) {
+		struct nvkm_pmu_fan *fan = drm->nvkm->pmu->fan;
+
+		gp100_clk_quiesce(drm->nvkm->clk);
+		fan->stop(fan);
+		if (nvkm_rd32(drm->nvkm, 0x000000) != ~0U &&
+		    nvxx_fb(drm) && nvxx_fb(drm)->ram)
+			gp100_ram_idle_touch(nvxx_fb(drm)->ram);
+	}
 
 	if (dev->mode_config.num_crtc)
 		nouveau_display_fini(dev, false, false);

@@ -75,6 +75,9 @@ gp102_fan_rpc(struct gp102_fan *fan, u32 offset, u8 *group, u16 stride, bool que
 	};
 	int ret;
 
+	/* Even releasing a surface mapping can trigger a BAR flush. */
+	if (nvkm_rd32(pmu->subdev.device, 0x000000) == ~0U)
+		return -ENODEV;
 	if (group) {
 		nvkm_kmap(fan->mem);
 		nvkm_wobj(fan->mem, offset, group, 16 + stride);
@@ -92,6 +95,8 @@ gp102_fan_rpc(struct gp102_fan *fan, u32 offset, u8 *group, u16 stride, bool que
 		return -EIO;
 	}
 	if (query) {
+		if (nvkm_rd32(pmu->subdev.device, 0x000000) == ~0U)
+			return -ENODEV;
 		nvkm_kmap(fan->mem);
 		nvkm_robj(fan->mem, offset + 16, group + 16, stride);
 		nvkm_done(fan->mem);
@@ -219,6 +224,12 @@ gp102_fan_stop(struct gp102_fan *fan)
 	/* DETACH is the barrier. LOAD(false) leaves the periodic timer armed. */
 }
 
+static void
+gp102_fan_quiesce(struct nvkm_pmu_fan *base)
+{
+	gp102_fan_stop(container_of(base, struct gp102_fan, base));
+}
+
 int
 gp102_fan_start(struct gp102_fan *fan, struct nvkm_pmu *pmu,
 		struct nvkm_memory *mem, u32 app_version)
@@ -263,6 +274,7 @@ gp102_fan_start(struct gp102_fan *fan, struct nvkm_pmu *pmu,
 	if (!ret) {
 		INIT_DELAYED_WORK(&fan->work, gp102_fan_work);
 		fan->base.control = gp102_fan_control;
+		fan->base.stop = gp102_fan_quiesce;
 		WRITE_ONCE(fan->base.manual, false);
 		WRITE_ONCE(fan->base.fault, false);
 		WRITE_ONCE(fan->base.running, true);

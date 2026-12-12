@@ -735,7 +735,7 @@ gp102_pmu_rpc_q(struct nvkm_pmu *pmu, u8 q_idx, u8 unit_id, void *rpc,
 
 	mutex_lock(&gp102->rpc_mutex);
 
-	if (!gp102->rtos_ready) {
+	if (!gp102->rtos_ready || nvkm_rd32(device, 0x000000) == ~0U) {
 		ret = -ENODEV;
 		goto out;
 	}
@@ -1105,8 +1105,8 @@ gp102_pmu_dtor(struct nvkm_pmu *pmu)
 {
 	struct gp102_pmu *gp102 = gp102_pmu_of(pmu);
 
-	nvkm_vmm_put(gp102->vmm, &gp102->ss_vma);
 	gp102_fan_stop(&gp102->fan);
+	nvkm_vmm_put(gp102->vmm, &gp102->ss_vma);
 	mutex_destroy(&gp102->fan.lock);
 	nvkm_memory_unref(&gp102->ss_mem);
 	if (gp102->vmm && gp102->inst)
