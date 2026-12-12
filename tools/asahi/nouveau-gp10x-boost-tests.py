@@ -57,6 +57,9 @@ def mutate(code, name):
     elif name == "drop-volt-key":
         old = "\t    max_uv == clk->pin_up_max_uv &&"
         new = "\t    1 &&"
+    elif name == "ignore-fan-failure":
+        old = " || nvkm_therm_fan_degraded(therm)"
+        new = ""
     elif name == "drop-floor":
         old = "\t\t\t\t     : floor_khz;"
         new = "\t\t\t\t     : 0;"
@@ -92,6 +95,8 @@ static s64 fake_step_ms = 1000;
 static ktime_t ktime_get(void) { fake_now_ms += fake_step_ms; return fake_now_ms; }
 static s64 ktime_ms_delta(ktime_t a, ktime_t b) { return a - b; }
 
+struct nvkm_therm { bool degraded; };
+static bool nvkm_therm_fan_degraded(struct nvkm_therm *t) { return t->degraded; }
 struct nvkm_subdev { int dummy; };
 struct nvkm_clk { struct nvkm_subdev subdev; u32 base_khz; u32 boost_khz; };
 struct gp100_clk {
@@ -372,6 +377,14 @@ static void test_closed_loop(void)
 int main(void)
 {
 	test_sustained_cap();
+	struct nvkm_therm t = { 0 };
+
+	assert(!gp100_clk_therm_fault(&t, 50, 83));
+	assert(gp100_clk_therm_fault(NULL, 50, 83));
+	assert(gp100_clk_therm_fault(&t, -1, 83));
+	assert(gp100_clk_therm_fault(&t, 83, 83));
+	t.degraded = true;
+	assert(gp100_clk_therm_fault(&t, 50, 83));
 	test_therm_steps();
 	test_therm_rate_limit();
 	test_pin_replan();
@@ -396,6 +409,7 @@ def main():
                                                "replan-every-poll",
                                                "no-failure-retry",
                                                "drop-volt-key",
+                                               "ignore-fan-failure",
                                                "drop-floor"))
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
@@ -405,6 +419,7 @@ def main():
         extract_func(clk_c, "gp100_clk_lowest_opp_khz(u32 sppll0_khz)\n"),
         extract_func(clk_c, "gp100_clk_sustained_cap_khz("),
         extract_func(clk_c, "gp100_clk_base_cap_khz("),
+        extract_func(clk_c, "gp100_clk_therm_fault("),
         extract_func(clk_c, "gp100_clk_update_therm_cap_locked("),
         extract_func(clk_c, "gp100_clk_pin_replan_due("),
     ])

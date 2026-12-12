@@ -91,6 +91,8 @@ typedef int8_t   s8;
 typedef int16_t  s16;
 typedef int32_t  s32;
 
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
 #define BIT(nr) (1U << (nr))
 #define DIV_ROUND_UP(n, d) (((n) + (d) - 1) / (d))
 #define min(a, b) ((a) < (b) ? (a) : (b))

@@ -153,14 +153,14 @@ gp100_fan_probe_ownership(struct gp100_therm *gt)
 					gt->hw_fan_ctrl = false;
 					reason = "SW temperature-driven fan control active";
 				} else {
-					gt->fan_degraded = true;
+					WRITE_ONCE(gt->fan_degraded, true);
 					reason = "PMU halted and PWM locked; fan frozen";
 				}
 			}
 		}
 	}
 
-	if (gt->fan_degraded)
+	if (READ_ONCE(gt->fan_degraded))
 		nvkm_warn(subdev,
 			  "fan: %s dual-slope curve %uC/%u%% -> %uC/%u%% -> %uC/%u%% (hyst=%uC, %u Hz, duty %u..%u%%); %s\n",
 			  curve_src,
@@ -211,7 +211,7 @@ gp100_therm_fan_degraded(struct nvkm_therm *therm)
 	if (!gt->probe_done)
 		gp100_fan_probe_ownership(gt);
 
-	return gt->fan_degraded;
+	return READ_ONCE(gt->fan_degraded);
 }
 
 static int
@@ -258,7 +258,7 @@ gp100_fan_pwm_set(struct nvkm_therm *therm, int line, u32 divs, u32 duty)
 		gt->hw_fan_ctrl = true;
 		if (nvkm_rd32(device, GP100_PMU_FALCON_CPUCTL) &
 		    GP100_PMU_FALCON_CPUCTL_HALTED)
-			gt->fan_degraded = true;
+			WRITE_ONCE(gt->fan_degraded, true);
 		if (!gt->logged_fallback) {
 			gt->logged_fallback = true;
 			nvkm_warn(&therm->subdev,
