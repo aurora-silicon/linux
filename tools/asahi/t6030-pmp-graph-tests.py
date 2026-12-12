@@ -69,12 +69,24 @@ def main():
              'static bool apple_pmp_start_stopping(', 'static void apple_pmp_start_work(',
              'static void apple_pmp_start_drain(', 'static int apple_pmp_start_init(',
              'static int apple_pmp_start_wait(', 'int apple_pmp_report_wait_ready(',
-             'static int apple_pmp_report_set_state(', 'static void apple_pmp_report_dvfs_write(',
+             'static int apple_pmp_report_set_state(',
              'static int apple_pmp_report_entry_set_state(',
              'static int apple_pmp_report_entry_power_on(', 'static int apple_pmp_report_entry_power_off(',
              'static void apple_pmp_report_entry_free(', 'static int apple_pmp_report_entry_probe(',
              'static int apple_pmp_report_probe(', 'static struct device_node *apple_pmp_report_t6030_entry(',
              'static int apple_pmp_report_wait_t6030_14(', 'int apple_pmp_report_wait_supplier_ready(']
+    if 'static void apple_pmp_report_replay_dvfs(' in source:
+        names[:0] = ['static void apple_pmp_report_write_dvfs(',
+                     'static void apple_pmp_report_replay_dvfs(',
+                     'static void apple_pmp_report_entry_dvfs(',
+                     'static int apple_pmp_report_parse_dvfs(']
+    else:
+        names.insert(0, 'static void apple_pmp_report_dvfs_write(')
+    # Skip the forward declaration of the seed check.
+    seed = re.search(r'static bool apple_pmp_start_holding_nonseed\([^;]*?\n\{', source)[0]
+    names.extend(['static bool apple_pmp_report_of(', seed,
+                  'void apple_pmp_report_sleep(', 'void apple_pmp_report_wake('])
+    entry_type = re.search(r'struct apple_pmp_report_entry \{.*?\n\};', source, re.S)[0]
     if 'static bool apple_pmp_report_running(' in source:
         names.insert(0, 'static bool apple_pmp_report_running(')
     # Deferred-request acknowledgement (T8112), where the source has it.
@@ -118,7 +130,8 @@ def main():
     dram_attrs = ('#pragma GCC diagnostic push\n'
                   '#pragma GCC diagnostic ignored "-Wunused-parameter"\n' +
                   dram_attrs + '#pragma GCC diagnostic pop\n')
-    code = (('#define HAVE_SLEEP_RELEASE 1\n' if sleep else '') + offsets + '\n' + validation +
+    code = (('#define HAVE_SLEEP_RELEASE 1\n' if sleep else '') + entry_type + '\n' +
+            offsets + '\n' + validation +
             '\n' + dram_attrs + '\n' + functions)
     # The actual overlay must still describe a halted supplier and disabled DMA/mailbox.
     assert overlay.count('status = \"disabled\";') >= 3
@@ -168,6 +181,13 @@ def main():
             ('irq-safe-without-property', 'of_property_read_bool(node, "apple,irq-safe")', 'true'),
             ('skip-supplier-wait', 'apple_pmp_report_wait_ready(entry, msecs_to_jiffies(timeout_ms))', '((void)timeout_ms, 0)'),
         ]
+        if 'static void apple_pmp_report_replay_dvfs(' in source:
+            controls += [
+                ('release-invalid', 'ent->dvfs_on : PMP_DVFS_VALID', 'ent->dvfs_on : 0'),
+                ('replay-empty', 'if (rep->dvfs_shadow[i])', 'if (true)'),
+                ('skip-wake-replay', 'apple_pmp_report_replay_dvfs(rep);\n\t\t\twant',
+                 '(void)0;\n\t\t\twant'),
+            ]
         if sleep:
             controls += [
                 ('sleep-releases-unacked', '!(readq(rep->base + rep->offsets->actual) & BIT_ULL(ent->id))', 'false'),

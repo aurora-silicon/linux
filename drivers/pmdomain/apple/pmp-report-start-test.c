@@ -498,10 +498,8 @@ static struct pst *pst_new_dvfs(struct kunit *test,
 	ent->report_node = rep_node;
 	ent->id = PST_NONSEED_ID;
 	ent->no_ack = no_ack;
-	ent->dvfs = true;
 	ent->dvfs_entry = PST_DVFS_ENTRY;
 	ent->dvfs_on = PST_DVFS_ON;
-	ent->dvfs_off = PST_DVFS_OFF;
 	if (no_ack)
 		t->rep.no_ack |= BIT_ULL(PST_NONSEED_ID);
 
@@ -660,6 +658,30 @@ static void pmp_start_nonseed_no_ack_skips_poll_test(struct kunit *test)
 	pst_drain(t);
 }
 
+/* A release during sleep must replace the old level when the PMP wakes. */
+static void pmp_dvfs_sleep_release_test(struct kunit *test)
+{
+	struct apple_pmp_report_entry *ent;
+	struct pst *t = pst_new_dvfs(test, &ent, true);
+	unsigned long flags;
+
+	t->st.ready = true;
+	KUNIT_ASSERT_EQ(test, apple_pmp_report_entry_power_on(&ent->genpd), 0);
+	t->rep.defer = true;
+	KUNIT_ASSERT_EQ(test, apple_pmp_report_entry_power_off(&ent->genpd), 0);
+	KUNIT_EXPECT_EQ(test, t->regs[PST_DVFS_MMIO_IDX], PST_DVFS_ON);
+	KUNIT_EXPECT_EQ(test, t->rep.dvfs_shadow[PST_DVFS_SLOT], PST_DVFS_OFF);
+
+	/* An untouched slot must survive replay, even next to a release. */
+	t->regs[PST_DVFS_MMIO_IDX - 1] = PST_DVFS_ON;
+	spin_lock_irqsave(&t->rep.lock, flags);
+	apple_pmp_report_replay_dvfs(&t->rep);
+	spin_unlock_irqrestore(&t->rep.lock, flags);
+	KUNIT_EXPECT_EQ(test, t->regs[PST_DVFS_MMIO_IDX - 1], PST_DVFS_ON);
+	KUNIT_EXPECT_EQ(test, t->regs[PST_DVFS_MMIO_IDX], PST_DVFS_OFF);
+	pst_drain(t);
+}
+
 static struct kunit_case pmp_start_cases[] = {
 	KUNIT_CASE(pmp_start_t6030_deferred_external_test),
 	KUNIT_CASE(pmp_start_t6030_external_first_test),
@@ -682,6 +704,7 @@ static struct kunit_case pmp_start_cases[] = {
 	KUNIT_CASE(pmp_start_seed_withdraw_guard_test),
 	KUNIT_CASE(pmp_start_nonseed_failed_start_test),
 	KUNIT_CASE(pmp_start_nonseed_no_ack_skips_poll_test),
+	KUNIT_CASE(pmp_dvfs_sleep_release_test),
 	{}
 };
 
