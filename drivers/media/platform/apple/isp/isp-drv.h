@@ -391,6 +391,8 @@ struct isp_format {
 #define ISP_LSC_MAX_GRID_X		27
 #define ISP_LSC_MAX_GRID_Y		38
 #define ISP_LSC_MAX_DATA_SIZE		0x2010
+#define ISP_DISTORTION_DATA_SIZE	0x1118
+#define ISP_DISTORTION_DATA_VERSION_OFF	0x10
 
 struct isp_permodule_lsc {
 	bool valid;
@@ -433,6 +435,7 @@ struct apple_isp {
 	int num_channels;
 	struct isp_format fmts[ISP_MAX_CHANNELS];
 	struct isp_permodule_lsc lsc;
+	u8 *distortion_data;
 	unsigned int current_ch;
 
 	struct video_device vdev;

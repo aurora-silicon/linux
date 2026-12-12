@@ -661,6 +661,31 @@ static void isp_ch_desk_view(struct apple_isp *isp, u32 ch)
 		dev_warn_once(isp->dev, "desk view setup refused: %d\n", err);
 }
 
+static int isp_ch_cache_distortion_data(struct apple_isp *isp, u32 ch)
+{
+	u32 version;
+	int err;
+
+	if (isp->hw->fw_abi != ISP_FW_ABI_H17)
+		return 0;
+
+	devm_kfree(isp->dev, isp->distortion_data);
+	isp->distortion_data = NULL;
+
+	err = isp_cmd_ch_distortion_data_get(isp, ch, &isp->distortion_data);
+	if (err) {
+		dev_dbg(isp->dev, "ch %u: distortion calibration unavailable (%d)\n",
+			ch, err);
+		return READ_ONCE(isp->ipc_error);
+	}
+
+	version = get_unaligned_le32(isp->distortion_data +
+				     ISP_DISTORTION_DATA_VERSION_OFF);
+	dev_info(isp->dev, "ch %u: factory distortion data cached (ver 0x%x, %u bytes)\n",
+		 ch, version, ISP_DISTORTION_DATA_SIZE);
+	return 0;
+}
+
 static int isp_ch_cache_permodule_lsc(struct apple_isp *isp, u32 ch)
 {
 	struct isp_permodule_lsc *lsc = &isp->lsc;
@@ -758,6 +783,8 @@ static int isp_ch_cache_sensor_info(struct apple_isp *isp, u32 ch)
 		err = isp_add_call_sizes(isp);
 	if (!err)
 		err = isp_ch_cache_permodule_lsc(isp, ch);
+	if (!err)
+		err = isp_ch_cache_distortion_data(isp, ch);
 
 exit:
 	kfree(args);
