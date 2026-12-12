@@ -456,6 +456,10 @@ static struct platform_device *to_platform_device(struct device *d)
 }
 static void *platform_get_drvdata(struct platform_device *p);
 static int dcp_dptx_release_locked(struct apple_dcp *dcp, u32 port);
+static inline int dcp_fabric_pmp_assert(struct apple_dcp *d, const char *why) { (void)d; (void)why; return 0; }
+static inline void dcp_fabric_pmp_idle(struct apple_dcp *d) { (void)d; }
+static inline void dcp_fabric_pmp_stop(struct apple_dcp *d, const char *why) { (void)d; (void)why; }
+static inline void dcp_fabric_pmp_start(struct apple_dcp *d) { (void)d; }
 
 /* The DPTX calls, in order, and the firmware behind them. */
 static char rpcs[64][24];
