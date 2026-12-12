@@ -3998,6 +3998,22 @@ static int apple_t8122_msi_claim(struct apple_pcie *pcie, u32 base, u32 die)
 	return devm_add_action_or_reset(pcie->dev, apple_t8122_msi_release, (void *)slice);
 }
 
+/* A port and its MSIs must interrupt the same die of the same AIC. */
+static int apple_pciec_port_die(struct fwnode_handle *fwnode, struct device_node *aic)
+{
+	struct of_phandle_args port;
+	int die = -1;
+
+	if (of_irq_parse_one(to_of_node(fwnode), 0, &port))
+		return -1;
+
+	if (port.np == aic && port.args_count == 4 && !port.args[0] &&
+	    port.args[1] < BITS_PER_LONG / APPLE_PCIEC_SLICES_PER_DIE)
+		die = port.args[1];
+	of_node_put(port.np);
+	return die;
+}
+
 static int apple_msi_init(struct apple_pcie *pcie)
 {
 	struct fwnode_handle *fwnode = dev_fwnode(pcie->dev);
@@ -4034,19 +4050,23 @@ static int apple_msi_init(struct apple_pcie *pcie)
 	}
 
 	/*
-	 * T6050's PCIe hosts share one MSI window, vector n at AIC 1824 + n.
+	 * Each T6050 die has its own MSI window, vector n at AIC 1824 + n.
 	 * The internal host's bridges own vectors 0..127 and each PCIe-C
 	 * bridge a 32-vector slice of the rest.
 	 */
 	if (pcie->hw == &t6050_pciec_hw) {
+		int port_die = apple_pciec_port_die(fwnode, args.np);
+
 		ret = of_property_read_u32(to_of_node(fwnode), "apple,msi-vector-base",
 					   &pcie->msi_vector_base);
 		if (ret || pcie->msi_vector_base < 128 || pcie->msi_vector_base % 32 ||
 		    pcie->nvecs != 32 ||
-		    pcie->msi_vector_base + pcie->nvecs > FIELD_MAX(PORT_MSIMAP_TARGET) + 1 ||
-		    args.args_count != 4 || args.args[0] != 0 || args.args[1] != 0 ||
+		    pcie->msi_vector_base > FIELD_MAX(PORT_MSIMAP_TARGET) + 1 - pcie->nvecs ||
+		    apple_pciec_msi_irq_index(args.args_count, args.args[0], args.args[1],
+					      args.args[2], args.args[3],
+					      IRQ_TYPE_EDGE_RISING, port_die) != 2 ||
 		    args.args[2] != 1824 + pcie->msi_vector_base ||
-		    args.args[3] != IRQ_TYPE_EDGE_RISING || DOORBELL_ADDR != 0xfffff000)
+		    DOORBELL_ADDR != 0xfffff000)
 			goto invalid_slice;
 	}
 
@@ -4082,17 +4102,8 @@ static int apple_msi_init(struct apple_pcie *pcie)
 
 		if (of_address_to_resource(to_of_node(fwnode), 0, &ecam))
 			goto invalid_slice;
-		if (args.args_count == 4 && pcie->hw == &t8122_pciec_hw) {
-			struct of_phandle_args port;
-
-			/* The same vector numbers can be used on different dies. */
-			if (of_irq_parse_one(to_of_node(fwnode), 0, &port))
-				goto invalid_slice;
-			if (port.np == args.np && port.args_count == 4 && !port.args[0] &&
-			    port.args[1] < BITS_PER_LONG / APPLE_PCIEC_SLICES_PER_DIE)
-				port_die = port.args[1];
-			of_node_put(port.np);
-		}
+		if (args.args_count == 4 && pcie->hw == &t8122_pciec_hw)
+			port_die = apple_pciec_port_die(fwnode, args.np);
 		irq_idx = apple_pciec_msi_irq_index(args.args_count,
 						    args.args[0], args.args[1],
 						    args.args[2], args.args[3],
