@@ -394,7 +394,8 @@ ASAHI_TESTS = {
                                        (['--ref', '40e5e29cc915a421fb2676f895ff7dcc3f47a224'], KILL)],
     'asahi-driver-map-charge-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('admit-driver-map', 'map-node-admits', 'commit-prepared-bind',
-                                   'commit-bind', 'uncharged-driver-map'), out()),
+                                   'commit-bind', 'uncharged-driver-map',
+                                   'wrong-scope', 'wrong-budget', 'wrong-operation'), out()),
     'asahi-stats-raw-tests.py': [([], PASS)],
     'user-subpage-rmap-gfp-tests.py': [([], PASS)]
         + mutations('--mutation', ('force-nowait', 'prepare-nowait',
