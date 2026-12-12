@@ -3605,6 +3605,19 @@ static void tb_dp_resource_available(struct tb *tb, struct tb_port *port)
 	list_add_tail(&port->list, &tcm->dp_resources);
 	tb_exit_redrive(port);
 
+	/*
+	 * TB_HOST_DP_SHARED_RATE: the rate of the host DP tunnels follows from
+	 * how many pairing can set up, and a router with several displays
+	 * sends one plug event for each of its DP OUT adapters. Pair from the
+	 * domain queue, behind the plug events it holds already, so that the
+	 * pass counts all of them: pairing here would set the first tunnel up
+	 * as the only one and re-link it when the next event is handled.
+	 */
+	if (tb_port_is_dpout(port) && tb_dp_host_shares_rate(tb)) {
+		tb_queue_dp_tunnels(tb);
+		return;
+	}
+
 	/* Look for suitable DP IN <-> DP OUT pairs now */
 	tb_tunnel_dp(tb);
 }
