@@ -2821,6 +2821,7 @@ F:	drivers/dma/apple-piodma.c
 F:	drivers/gpio/gpio-macsmc.c
 F:	drivers/hwmon/apple-aon-ptd-hwmon*.c
 F:	drivers/hwmon/macsmc-hwmon*.c
+F:	drivers/hwmon/macsmc-hwmon-test.dtso
 F:	drivers/pmdomain/apple/
 F:	drivers/pmdomain/apple/.kunitconfig.apple-pmp
 F:	drivers/pmdomain/apple/.kunitconfig.pmgr-pwrstate

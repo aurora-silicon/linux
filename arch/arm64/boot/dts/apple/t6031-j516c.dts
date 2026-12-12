@@ -105,6 +105,32 @@
 	apple,dark-wake-reasons = "USB-C_plug", "wifibt";
 };
 
+/* J516C load and cooldown measurements documented with the die keys in t6031.dtsi. */
+&smc_hwmon {
+	die-group-cpu-e {
+		label = "CPU E cluster";
+		apple,sensor-keys = "Te05", "Te0L", "Te0P", "Te0S";
+	};
+
+	die-group-cpu-p0 {
+		label = "CPU P0 cluster";
+		apple,sensor-keys = "Tp0V", "Tp0b", "Tp1J", "Tp1R", "Tp0h", "Tp0n";
+	};
+
+	die-group-cpu-p1 {
+		label = "CPU P1 cluster";
+		apple,sensor-keys = "Tp2A", "Tp2I", "Tp2Q", "Tp2Y", "Tp34", "Tp3C";
+	};
+
+	die-group-gpu-fabric {
+		label = "GPU/fabric";
+		apple,sensor-keys = "Tf04", "Tf09",
+				    "Tf14", "Tf18", "Tf19", "Tf1A", "Tf1B",
+				    "Tf24", "Tf28", "Tf29", "Tf2A", "Tf2B",
+				    "Tf34", "Tf44";
+	};
+};
+
 &jack_codec {
 	cirrus,sleep-quiesce;
 };
