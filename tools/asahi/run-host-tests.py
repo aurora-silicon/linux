@@ -405,7 +405,7 @@ ASAHI_TESTS = {
     'atc-usb3-tests.py': [(out(), PASS), (out() + ['--mutations'], PASS)],
     'avd-av1-tail-tests.py': [(out(), PASS)]
         + [(out() + ['--case', c], PASS) for c in ('copy', 'seed', 'aligned')]
-        + mutations('--mutation', ('round-up', 'cpu-unaligned', 'seg-cpu-unaligned',
+        + mutations('--mutation', ('round-up', 'cdf-wrong-ref', 'seg-wrong-dma',
                                    'seg-any-size', 'ref-index-upper', 'frame-width-unchecked',
                                    'tile-info-unchecked', 'tile-end-unchecked'), out()),
     'avd-codec-tail-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
