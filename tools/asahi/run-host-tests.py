@@ -138,6 +138,7 @@ ASAHI_TESTS = {
                                    'step-from-cap',
                                    'drop-rate-limit', 'critical-at-boost', 'ignore-fan-failure',
                                    'relax-on-dropout',
+                                   'discard-probe', 'repeat-probe',
                                    'zero-as-headroom', 'zero-loses-clamp',
                                    'zero-disables-sensor', 'zero-strands-cap', 'idle-loses-clamp',
                                    'replan-every-poll', 'no-failure-retry',

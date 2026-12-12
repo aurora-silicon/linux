@@ -569,26 +569,11 @@ gp100_clk_base_cap_khz(const struct gp100_clk *clk)
 	return cap;
 }
 
-static void
-gp100_clk_probe_power_sensor(struct gp100_clk *clk)
-{
-	struct nvkm_device *device = clk->base.subdev.device;
-	struct nvkm_iccsense *icc = device->iccsense;
-
-	clk->pwr_limit_mw = 0;
-	clk->pwr_crit_mw = 0;
-	clk->pwr_sensor_ok = false;
-
-	if (!icc)
-		return;
-
-	clk->pwr_limit_mw = icc->power_w_max;
-	clk->pwr_crit_mw = icc->power_w_crit;
-
-	if (icc->data_valid && !list_empty(&icc->rails) && icc->power_w_max &&
-	    nvkm_iccsense_read_all(icc) >= 0)
-		clk->pwr_sensor_ok = true;
-}
+enum gp100_power_poll {
+	GP100_POWER_REQUEST,
+	GP100_POWER_GUARD,
+	GP100_POWER_INIT,
+};
 
 static u64
 gp100_clk_power_mw_to_uw(u32 val)
@@ -598,7 +583,7 @@ gp100_clk_power_mw_to_uw(u32 val)
 }
 
 static void
-gp100_clk_update_power_cap_locked(struct gp100_clk *clk, bool force_poll)
+gp100_clk_update_power_cap_locked(struct gp100_clk *clk, enum gp100_power_poll poll)
 {
 	static DEFINE_RATELIMIT_STATE(pwr_rs, 5 * HZ, 1);
 	static DEFINE_RATELIMIT_STATE(sens_rs, 30 * HZ, 1);
@@ -621,7 +606,7 @@ gp100_clk_update_power_cap_locked(struct gp100_clk *clk, bool force_poll)
 		     !list_empty(&icc->rails) && icc->power_w_max;
 
 	if (use_sensor) {
-		if (!force_poll && delta_ms < 500)
+		if (poll == GP100_POWER_REQUEST && delta_ms < 500)
 			return;
 		clk->pwr_last_tick = now;
 	} else {
@@ -697,6 +682,10 @@ gp100_clk_update_power_cap_locked(struct gp100_clk *clk, bool force_poll)
 		}
 
 		clk->pwr_sensor_ok = false;
+		/* An unreadable probe starts with the normal sensorless budget. */
+		if (poll == GP100_POWER_INIT)
+			return;
+
 		/* A zero sample may already have brought us down to the
 		 * rated clock. Account for that cap so idle can recharge it.
 		 */
@@ -763,6 +752,26 @@ gp100_clk_update_power_cap_locked(struct gp100_clk *clk, bool force_poll)
 			}
 		}
 	}
+}
+
+static void
+gp100_clk_init_power_cap(struct gp100_clk *clk)
+{
+	struct nvkm_iccsense *icc = clk->base.subdev.device->iccsense;
+
+	clk->pwr_cap_khz = clk->hw_max_khz;
+	clk->boost_accum_ms = 0;
+	clk->pwr_sustained_capped = false;
+	clk->pwr_last_tick = 0;
+	clk->pwr_limit_mw = icc ? icc->power_w_max : 0;
+	clk->pwr_crit_mw = icc ? icc->power_w_crit : 0;
+	clk->pwr_sensor_ok = icc && icc->data_valid && !list_empty(&icc->rails) &&
+			     icc->power_w_max;
+
+	/* Requests use the cached cap until the next poll. Apply the probe
+	 * sample before devfreq or a pinned request can raise the clock.
+	 */
+	gp100_clk_update_power_cap_locked(clk, GP100_POWER_INIT);
 }
 
 /*
@@ -1814,7 +1823,7 @@ gp100_clk_plan_gpc_locked(struct gp100_clk *clk, u32 req_khz,
 						    temp >= 0 ? temp : 50, plan);
 	}
 
-	gp100_clk_update_power_cap_locked(clk, false);
+	gp100_clk_update_power_cap_locked(clk, GP100_POWER_REQUEST);
 	if (clk->pwr_cap_khz)
 		ceiling_khz = min(ceiling_khz, clk->pwr_cap_khz);
 	if (clk->therm_cap_khz)
@@ -2146,7 +2155,7 @@ gp100_clk_enforce_guard(struct nvkm_clk *base)
 	if (gp100_clk_device_lost(base))
 		goto out_unlock;
 
-	gp100_clk_update_power_cap_locked(clk, true);
+	gp100_clk_update_power_cap_locked(clk, GP100_POWER_GUARD);
 
 	if (device->therm) {
 		temp = nvkm_therm_temp_get(device->therm);
@@ -2305,7 +2314,6 @@ gp100_clk_init(struct nvkm_clk *base)
 	clk->sppll0_khz = gp100_clk_read_sppll0(device);
 	gp100_clk_therm_setup(clk);
 	clk->base_gpc_khz = gp100_clk_bios_base_khz(base);
-	gp100_clk_probe_power_sensor(clk);
 
 	if (!clk->boot_saved) {
 		int xbar_khz, sys_khz;
@@ -2474,11 +2482,8 @@ gp100_clk_init(struct nvkm_clk *base)
 			base->allow_reclock = false;
 		} else if (clk->hw_max_khz >= GP100_GPC2CLK_MIN_KHZ) {
 			base->allow_reclock = true;
-			clk->pwr_cap_khz = clk->hw_max_khz;
+			gp100_clk_init_power_cap(clk);
 			clk->therm_cap_khz = clk->hw_max_khz;
-			clk->boost_accum_ms = 0;
-			clk->pwr_sustained_capped = false;
-			clk->pwr_last_tick = ktime_get();
 			gp100_clk_update_pstates(clk);
 		} else {
 			clk->hw_max_khz = 0;
