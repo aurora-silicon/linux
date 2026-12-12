@@ -410,6 +410,18 @@ gp102_pmu_parse_init_msg(struct gp102_pmu *gp102)
 	nvkm_done(gp102->ss_mem);
 }
 
+static bool
+gp102_pmu_device_lost(struct nvkm_device *device)
+{
+	if (nvkm_device_is_gone(device))
+		return true;
+	if (nvkm_rd32(device, 0x000000) != ~0U)
+		return false;
+
+	nvkm_device_mark_gone(device);
+	return true;
+}
+
 static void
 gp102_pmu_restore_preos(struct gp102_pmu *gp102)
 {
@@ -419,7 +431,7 @@ gp102_pmu_restore_preos(struct gp102_pmu *gp102)
 
 	gp102->rtos_ready = false;
 
-	if (gp102->falcon_held) {
+	if (gp102->falcon_held && !gp102_pmu_device_lost(device)) {
 		u32 sctl_pre = nvkm_falcon_rd32(falcon, 0x240);
 		u32 eng_pre = nvkm_falcon_rd32(falcon, 0x3c0);
 		u32 sctl_post, cpuctl_post, eng_post;
@@ -433,11 +445,14 @@ gp102_pmu_restore_preos(struct gp102_pmu *gp102)
 		nvkm_info(subdev,
 			  "PMU reset_eng diag: sctl %08x->%08x eng %08x->%08x cpuctl=%08x\n",
 			  sctl_pre, sctl_post, eng_pre, eng_post, cpuctl_post);
+	}
+
+	if (gp102->falcon_held) {
 		nvkm_falcon_put(falcon, subdev);
 		gp102->falcon_held = false;
 	}
 
-	if (nvkm_rd32(device, 0x000000) != 0xffffffffU)
+	if (!gp102_pmu_device_lost(device))
 		nvkm_devinit_preos(device->devinit);
 }
 
@@ -614,19 +629,26 @@ gp102_pmu_detach_rtos(struct gp102_pmu *gp102)
 		.hdr.function = 0x01,
 		.b_halt = 0,
 	};
-	u32 plm_pre = nvkm_falcon_rd32(falcon, 0x3c4);
-	u32 plm_post;
+	u32 plm;
 	int ret;
 
 	ret = gp102_pmu_rpc_q(pmu, 0, NV_PMU_UNIT_INIT_DGPU,
 			      &drpc, sizeof(drpc));
-	plm_post = nvkm_falcon_rd32(falcon, 0x3c4);
+	if (ret || drpc.hdr.flcn_status || !drpc.hdr.exec_time_pmu_ns) {
+		nvkm_error(subdev, "PMU DETACH incomplete: ret=%d status=%u ns=%u\n",
+			   ret, drpc.hdr.flcn_status, drpc.hdr.exec_time_pmu_ns);
+		return;
+	}
+	if (gp102_pmu_device_lost(subdev->device))
+		return;
+	plm = nvkm_falcon_rd32(falcon, 0x3c4);
+	if (plm == ~0U)
+		return;
 	nvkm_debug(subdev,
-		   "PMU DETACH HPQ ret=%d st=0x%02x ns=%u plm=0x%08x->0x%08x\n",
-		   ret, drpc.hdr.flcn_status, drpc.hdr.exec_time_pmu_ns,
-		   plm_pre, plm_post);
+		   "PMU DETACH HPQ ret=%d st=0x%02x ns=%u plm=0x%08x\n",
+		   ret, drpc.hdr.flcn_status, drpc.hdr.exec_time_pmu_ns, plm);
 
-	if ((plm_post & 0x00000010U) != 0U) {
+	if (plm & BIT(4)) {
 		nvkm_falcon_wr32(falcon, 0x0a4, 0x00000001);
 		nvkm_falcon_wr32(falcon, 0x058, 0x00000001);
 		nvkm_falcon_wr32(falcon, 0x004, 0x00000008);
@@ -651,7 +673,8 @@ gp102_pmu_fini(struct nvkm_pmu *pmu)
 	struct nvkm_subdev *subdev = &pmu->subdev;
 	struct nvkm_falcon *falcon = &pmu->falcon;
 
-	if (gp102->rtos_ready && gp102->falcon_held)
+	if (gp102->rtos_ready && gp102->falcon_held &&
+	    !nvkm_device_is_gone(subdev->device))
 		gp102_pmu_detach_rtos(gp102);
 
 	gp102->rtos_ready = false;
@@ -660,7 +683,8 @@ gp102_pmu_fini(struct nvkm_pmu *pmu)
 	flush_work(&pmu->recv.work);
 
 	if (gp102->falcon_held) {
-		nvkm_falcon_wr32(falcon, 0x014, 0xffffffff);
+		if (!gp102_pmu_device_lost(subdev->device))
+			nvkm_falcon_wr32(falcon, 0x014, 0xffffffff);
 		nvkm_falcon_put(falcon, subdev);
 		gp102->falcon_held = false;
 	}
@@ -713,7 +737,7 @@ gp102_pmu_rpc_q(struct nvkm_pmu *pmu, u8 q_idx, u8 unit_id, void *rpc,
 
 	mutex_lock(&gp102->rpc_mutex);
 
-	if (!gp102->rtos_ready) {
+	if (!gp102->rtos_ready || gp102_pmu_device_lost(device)) {
 		ret = -ENODEV;
 		goto out;
 	}
@@ -757,6 +781,10 @@ gp102_pmu_rpc_q(struct nvkm_pmu *pmu, u8 q_idx, u8 unit_id, void *rpc,
 	nvkm_wobj(gp102->ss_mem, elem_off + hdr_bytes, rpc, rpc_size);
 	nvkm_done(gp102->ss_mem);
 	nvkm_bar_flush(device->bar);
+	if (nvkm_device_is_gone(device)) {
+		ret = -ENODEV;
+		goto out;
+	}
 
 	next_head = (head + 1) % NV_PMU_FBQ_CMD_NUM_ELEMENTS;
 	nvkm_falcon_wr32(falcon, cmdq_reg, next_head);
@@ -773,6 +801,10 @@ gp102_pmu_rpc_q(struct nvkm_pmu *pmu, u8 q_idx, u8 unit_id, void *rpc,
 			    (nvkm_falcon_rd32(falcon, 0x100) & 0x00000010))
 				break;
 		);
+		if (gp102_pmu_device_lost(device)) {
+			ret = -ENODEV;
+			goto out;
+		}
 		if (elapsed < 0 || mhead == mtail) {
 			nvkm_warn(subdev,
 				  "PMU RPC unit=0x%02x seq=%u timeout (cmdq=%u tail=%u msgq=%u/%u cpuctl=0x%08x exci=0x%08x mbox0=0x%08x mbox1=0x%08x bar0err=0x%08x fecs=%08x/%08x/%08x gpccs=%08x/%08x)\n",

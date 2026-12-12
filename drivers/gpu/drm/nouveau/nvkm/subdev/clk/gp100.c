@@ -241,8 +241,11 @@ gp100_clk_device_lost(struct nvkm_clk *base)
 
 	if (atomic_read(&clk->lost))
 		return true;
-	if (nvkm_rd32(base->subdev.device, 0x000000) != 0xffffffff)
+	if (!nvkm_device_is_gone(base->subdev.device) &&
+	    nvkm_rd32(base->subdev.device, 0x000000) != 0xffffffff)
 		return false;
+
+	nvkm_device_mark_gone(base->subdev.device);
 
 	WRITE_ONCE(clk->guard_active, false);
 	if (!atomic_xchg(&clk->lost, 1))
@@ -2504,13 +2507,21 @@ gp100_clk_init(struct nvkm_clk *base)
 }
 
 static void
-gp100_clk_fini(struct nvkm_clk *base)
+gp100_clk_stop_polling(struct nvkm_clk *base)
 {
 	struct gp100_clk *clk = gp100_clk(base);
 
 	gp100_devfreq_fini(base, &clk->devfreq);
 	WRITE_ONCE(clk->guard_active, false);
 	cancel_delayed_work_sync(&clk->guard_work);
+}
+
+static void
+gp100_clk_fini(struct nvkm_clk *base)
+{
+	struct gp100_clk *clk = gp100_clk(base);
+
+	gp100_clk_stop_polling(base);
 	mutex_lock(&clk->lock);
 	clk->boost_accum_ms = 0;
 	clk->pwr_sustained_capped = false;
@@ -2708,6 +2719,14 @@ gp100_clk = {
 		{ nv_clk_src_max }
 	}
 };
+
+void
+gp100_clk_quiesce(struct nvkm_clk *base)
+{
+	if (!base || base->func != &gp100_clk)
+		return;
+	gp100_clk_stop_polling(base);
+}
 
 int
 gp100_clk_new(struct nvkm_device *device, enum nvkm_subdev_type type, int inst,

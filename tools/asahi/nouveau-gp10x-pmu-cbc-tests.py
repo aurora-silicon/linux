@@ -43,6 +43,11 @@ def build_source(mutation: str | None) -> str:
         "struct nv_flcn_mem_desc_v0 {",
         "struct nv_pmu_init_msg {",
     )
+    recovery = extract_block(
+        pmu_c_txt,
+        "static bool\ngp102_pmu_device_lost(",
+        "static int\ngp102_pmu_init(",
+    )
     pmu_rpc_fn = extract_block(
         pmu_c_txt,
         "static int\ngp102_pmu_rpc_q(",
@@ -154,7 +159,7 @@ typedef uint8_t  u8;
 typedef uint16_t u16;
 typedef int16_t s16;
 typedef uint32_t u32;
-typedef uint64_t u64;
+typedef unsigned long long u64;
 typedef int64_t  s64;
 
 #define __packed __attribute__((packed))
@@ -266,7 +271,9 @@ struct nvkm_memory {
 struct nvkm_bar { int flushes; };
 struct nvkm_device;
 struct nvkm_subdev { struct nvkm_device *device; };
-struct nvkm_falcon { struct nvkm_subdev *owner; };
+struct nvkm_falcon;
+struct nvkm_falcon_func { void (*reset_eng)(struct nvkm_falcon *); };
+struct nvkm_falcon { struct nvkm_subdev *owner; const struct nvkm_falcon_func *func; };
 struct nvkm_pmu {
 	struct nvkm_subdev subdev;
 	struct nvkm_falcon falcon;
@@ -274,6 +281,7 @@ struct nvkm_pmu {
 struct nvkm_pmu_fwif { const void *acr; };
 
 struct gp102_pmu {
+	bool falcon_held;
 	struct nvkm_pmu base;
 	struct nvkm_memory *ss_mem;
 	struct mutex rpc_mutex;
@@ -348,6 +356,7 @@ struct nvkm_iccsense {
 };
 
 struct nvkm_device {
+	int *devinit;
 	u32 card_type;
 	u32 chipset;
 	const char *cfgopt;
@@ -390,7 +399,7 @@ static u16 g_mock_ina_regs[256];
 static struct gp102_pmu *g_active_pmu;
 
 #define nvkm_warn(s, fmt, ...) ((void)(s))
-#define nvkm_info(s, fmt, ...) ((void)(s))
+#define nvkm_info(s, fmt, ...) do { (void)(s); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
 #define nvkm_debug(s, fmt, ...) ((void)(s))
 #define nvkm_error(s, fmt, ...) ((void)(s))
 
@@ -404,9 +413,30 @@ static bool nvkm_boolopt(const char *opt, const char *name, bool def)
 	return def;
 }
 
-static u32 nvkm_rd32(struct nvkm_device *d, u32 addr)
+static bool g_gone;
+static u32 g_boot0;
+static int g_puts, g_resets;
+static void nvkm_device_mark_gone(struct nvkm_device *d) { (void)d; g_gone = true; }
+static void nvkm_devinit_preos(int *calls) { assert(!g_gone); (*calls)++; }
+static void reset_eng(struct nvkm_falcon *f) { (void)f; assert(!g_gone); g_resets++; }
+static void nvkm_falcon_put(struct nvkm_falcon *f, struct nvkm_subdev *sd)
+{
+	assert(f->owner == sd);
+	f->owner = NULL;
+	g_puts++;
+}
+static bool nvkm_device_is_gone(struct nvkm_device *d)
 {
 	(void)d;
+	return g_gone;
+}
+
+static u32 nvkm_rd32(struct nvkm_device *d, u32 addr)
+{
+	assert(!g_gone);
+	(void)d;
+	if (!addr)
+		return g_boot0;
 	if (addr == 0x17e278)
 		return g_reg_cbc_base;
 	if (addr == 0x17e280)
@@ -447,7 +477,13 @@ static void nvkm_memory_unref(struct nvkm_memory **pm)
 		*pm = NULL;
 	}
 }
-static void nvkm_bar_flush(struct nvkm_bar *b) { if (b) b->flushes++; }
+static void nvkm_bar_flush(struct nvkm_bar *b)
+{
+	if (b)
+		b->flushes++;
+	if (g_mock_rpc_mode == 6)
+		g_gone = true;
+}
 
 static int nvkm_ram_get(struct nvkm_device *d, int type, u8 page, u8 align,
 			u64 size, bool contig, bool back, struct nvkm_memory **pm)
@@ -529,6 +565,7 @@ static int nvkm_pmu_write_cbc_base(struct nvkm_pmu *p, u32 base)
 
 static u32 nvkm_falcon_rd32(struct nvkm_falcon *f, u32 addr)
 {
+	assert(!g_gone);
 	(void)f;
 	if (addr >= 0x4a0 && addr < 0x4b0)
 		return g_flcn_cmdq_head[(addr - 0x4a0) / 4];
@@ -560,6 +597,7 @@ static void gm200_flcn_tracepc(struct nvkm_falcon *f) { (void)f; }
 
 static void nvkm_falcon_wr32(struct nvkm_falcon *f, u32 addr, u32 val)
 {
+	assert(!g_gone);
 	(void)f;
 	if (addr >= 0x4a0 && addr < 0x4b0) {
 		u32 idx = (addr - 0x4a0) / 4;
@@ -622,7 +660,7 @@ static void nvkm_falcon_wr32(struct nvkm_falcon *f, u32 addr, u32 val)
 	__ret; \
 })
 
-""" + pmu_rpc_fn + "\n" + pmu_load_fn + "\n" + ltc_clear_fn + "\n" + ltc_gp100_fns + "\n" + vmm_cbc_fn + r"""
+""" + recovery + "\n" + pmu_rpc_fn + "\n" + pmu_load_fn + "\n" + ltc_clear_fn + "\n" + ltc_gp100_fns + "\n" + vmm_cbc_fn + r"""
 
 static inline void INIT_LIST_HEAD(struct list_head *h) { h->next = h; h->prev = h; }
 static inline bool list_empty(const struct list_head *h) { return h->next == h; }
@@ -809,6 +847,10 @@ static void test_pmu_fbq_rpc(void)
 	g_mock_rpc_mode = 1;
 	g_mock_rpc_reply_status = 0;
 	g_mock_rpc_reply_extra = 42000;
+	g_gone = true;
+	assert(gp102_pmu_rpc(&pmu.base, NV_PMU_UNIT_ACR, &rpc, sizeof(rpc)) == -ENODEV);
+	assert(!pmu.rpc_mutex.locked && !bar.flushes);
+	g_gone = false;
 	assert(gp102_pmu_rpc(&pmu.base, NV_PMU_UNIT_ACR, &rpc, sizeof(rpc)) == 0);
 	assert(rpc.hdr.flcn_status == 0);
 	assert(rpc.hdr.exec_time_pmu_ns == 42000);
@@ -838,6 +880,28 @@ static void test_pmu_fbq_rpc(void)
 	assert(gp102_pmu_rpc(&pmu.base, NV_PMU_UNIT_ACR, &rpc, sizeof(rpc)) == 0);
 	assert(rpc.hdr.exec_time_pmu_ns == 99000);
 	assert(g_flcn_msgq_tail == g_flcn_msgq_head);
+
+	/* Loss detected by the BAR flush must prevent ringing the doorbell. */
+	u32 head = g_flcn_cmdq_head[1];
+	g_mock_rpc_mode = 6;
+	assert(gp102_pmu_rpc(&pmu.base, NV_PMU_UNIT_ACR, &rpc, sizeof(rpc)) == -ENODEV);
+	assert(!pmu.rpc_mutex.locked && g_gone && g_flcn_cmdq_head[1] == head);
+
+	/* Even if reset is unsafe, release software ownership exactly once. */
+	const struct nvkm_falcon_func ops = { .reset_eng = reset_eng };
+	int preos = 0;
+	dev.devinit = &preos;
+	pmu.base.falcon.func = &ops;
+	for (int i = 0; i < 3; i++) {
+		pmu.falcon_held = pmu.rtos_ready = true;
+		pmu.base.falcon.owner = &pmu.base.subdev;
+		g_gone = i == 0;
+		g_boot0 = i == 1 ? ~0U : 0;
+		gp102_pmu_restore_preos(&pmu);
+		assert(!pmu.falcon_held && !pmu.rtos_ready && g_puts == i + 1);
+		assert(g_gone == (i != 2));
+		assert(preos == (i == 2) && g_resets == preos);
+	}
 
 	free(ss.buf);
 }
