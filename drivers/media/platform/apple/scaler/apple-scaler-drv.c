@@ -66,6 +66,7 @@
 #define ASC_STRIDE_ALIGN	128
 #define ASC_JOB_TIMEOUT_MS	500
 #define ASC_IDLE_TIMEOUT_US	10000
+#define MSR23_WIN_SPAN		SZ_2G		/* block words hold offset >> 7 in 24 bits */
 
 /**
  * struct apple_scaler_variant - per-SoC engine description
@@ -548,6 +549,63 @@ static bool asc_fmt_ok(const struct apple_scaler *asc, const struct asc_format *
 	return !f->msr23_only;
 }
 
+static void asc_preserve_msr23_stride(struct v4l2_pix_format_mplane *pix,
+				      const struct v4l2_pix_format_mplane *in,
+				      const struct asc_format *f, u32 w, u32 h)
+{
+	u32 bpl, min_bpl, align, y_sz, c_bpl, c_sz, total_sz;
+
+	if (in->pixelformat != f->fourcc)
+		return;
+
+	if (pix->num_planes == 1) {
+		bpl = in->plane_fmt[0].bytesperline;
+		min_bpl = w * f->bpp[0];
+		align = f->bpp[0] * f->hsub;
+		if (bpl < min_bpl || !IS_ALIGNED(bpl, align) ||
+		    check_mul_overflow(bpl, h, &y_sz))
+			return;
+		if (f->planes == 1) {
+			if (y_sz > MSR23_WIN_SPAN)
+				return;
+			pix->plane_fmt[0].bytesperline = bpl;
+			pix->plane_fmt[0].sizeimage = y_sz;
+			return;
+		}
+		if (check_mul_overflow(bpl, (u32)f->bpp[1], &c_bpl))
+			return;
+		c_bpl /= f->hsub * f->bpp[0];
+		if (check_mul_overflow(c_bpl, h / f->vsub, &c_sz) ||
+		    check_add_overflow(y_sz, c_sz, &total_sz) ||
+		    total_sz > MSR23_WIN_SPAN)
+			return;
+		pix->plane_fmt[0].bytesperline = bpl;
+		pix->plane_fmt[0].sizeimage = total_sz;
+		return;
+	}
+
+	total_sz = 0;
+	for (unsigned int i = 0; i < pix->num_planes; i++) {
+		u32 hdiv = i ? f->hsub : 1;
+		u32 vdiv = i ? f->vsub : 1;
+		u32 p_sz, new_total;
+
+		bpl = in->plane_fmt[i].bytesperline;
+		min_bpl = (w / hdiv) * f->bpp[i];
+		align = i ? f->bpp[i] : f->bpp[0] * f->hsub;
+		if (bpl >= min_bpl && IS_ALIGNED(bpl, align) &&
+		    !check_mul_overflow(bpl, h / vdiv, &p_sz) &&
+		    !check_add_overflow(total_sz, p_sz, &new_total) &&
+		    new_total <= MSR23_WIN_SPAN) {
+			pix->plane_fmt[i].bytesperline = bpl;
+			pix->plane_fmt[i].sizeimage = p_sz;
+			total_sz = new_total;
+		} else {
+			total_sz += pix->plane_fmt[i].sizeimage;
+		}
+	}
+}
+
 static int asc_fill(const struct apple_scaler *asc, struct v4l2_pix_format_mplane *pix,
 		    const struct v4l2_pix_format_mplane *ref, u32 default_fourcc)
 {
@@ -606,11 +664,14 @@ static int asc_fill(const struct apple_scaler *asc, struct v4l2_pix_format_mplan
 		pix->plane_fmt[0].sizeimage = g.bytes;
 	} else {
 		/*
-		 * MSR23: 16-byte aligned strides (NV12 1440 wide: 1440 bytes);
-		 * the engine takes them.
+		 * MSR23: default to 16-byte aligned strides, but accept any
+		 * caller-supplied linear stride that covers the active width
+		 * (e.g. apple-avd width * bpp when width % 16 != 0).
 		 */
 		v4l2_fill_pixfmt_mp_aligned(pix, f->fourcc, w, h,
 					    asc->variant->fw_fronted ? 16 : ASC_STRIDE_ALIGN);
+		if (asc->variant->fw_fronted)
+			asc_preserve_msr23_stride(pix, &in, f, w, h);
 	}
 	pix->field = V4L2_FIELD_NONE;
 
@@ -1486,7 +1547,6 @@ static const struct msr23_wr msr26_t8152_powerup[] = {
  * (apple-scaler-msr23.c).
  */
 #define MSR23_WIN		BIT_ULL(40)
-#define MSR23_WIN_SPAN		SZ_2G		/* block words hold offset >> 7 in 24 bits */
 #define MSR23_RING_WORDS	0x400
 #define MSR23_STS_BASE		0x83a00		/* reg[5] */
 #define MSR23_STS_WORDS		0x200

@@ -2945,6 +2945,122 @@ static void asc_test_msr23_film_grain_scaling_lut(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, (w >> 24) & 0xff, 0U);
 }
 
+static void asc_test_msr23_unaligned_linear_stride(struct kunit *test)
+{
+	u32 *img = kunit_kzalloc(test, MSR23_IMG_LEN, GFP_KERNEL);
+	struct v4l2_pix_format_mplane pix;
+	struct msr23_job job = {};
+	struct msr23_built out;
+
+	KUNIT_ASSERT_NOT_NULL(test, img);
+
+	/* Default (bytesperline=0) aligns up to 16 bytes on MSR23 */
+	pix = (struct v4l2_pix_format_mplane){
+		.width = 854,
+		.height = 480,
+		.pixelformat = V4L2_PIX_FMT_NV12,
+	};
+	KUNIT_ASSERT_EQ(test, asc_fill_fmt_kunit(&pix, NULL, V4L2_PIX_FMT_NV12, true), 0);
+	KUNIT_EXPECT_EQ(test, pix.plane_fmt[0].bytesperline, 864U);
+
+	/* Caller-supplied unaligned NV12 width*1 stride is preserved */
+	pix = (struct v4l2_pix_format_mplane){
+		.width = 854,
+		.height = 480,
+		.pixelformat = V4L2_PIX_FMT_NV12,
+		.plane_fmt = { { .bytesperline = 854 } },
+	};
+	KUNIT_ASSERT_EQ(test, asc_fill_fmt_kunit(&pix, NULL, V4L2_PIX_FMT_NV12, true), 0);
+	KUNIT_EXPECT_EQ(test, pix.plane_fmt[0].bytesperline, 854U);
+	KUNIT_EXPECT_EQ(test, pix.plane_fmt[0].sizeimage, 854U * 480U * 3U / 2U);
+
+	/* Too-small, odd, or >2 GiB NV12 stride falls back to aligned default */
+	pix = (struct v4l2_pix_format_mplane){
+		.width = 854,
+		.height = 480,
+		.pixelformat = V4L2_PIX_FMT_NV12,
+		.plane_fmt = { { .bytesperline = 800 } },
+	};
+	KUNIT_ASSERT_EQ(test, asc_fill_fmt_kunit(&pix, NULL, V4L2_PIX_FMT_NV12, true), 0);
+	KUNIT_EXPECT_EQ(test, pix.plane_fmt[0].bytesperline, 864U);
+
+	pix = (struct v4l2_pix_format_mplane){
+		.width = 854,
+		.height = 480,
+		.pixelformat = V4L2_PIX_FMT_NV12,
+		.plane_fmt = { { .bytesperline = 855 } },
+	};
+	KUNIT_ASSERT_EQ(test, asc_fill_fmt_kunit(&pix, NULL, V4L2_PIX_FMT_NV12, true), 0);
+	KUNIT_EXPECT_EQ(test, pix.plane_fmt[0].bytesperline, 864U);
+
+	pix = (struct v4l2_pix_format_mplane){
+		.width = 854,
+		.height = 480,
+		.pixelformat = V4L2_PIX_FMT_NV12,
+		.plane_fmt = { { .bytesperline = 4U * 1024U * 1024U } },
+	};
+	KUNIT_ASSERT_EQ(test, asc_fill_fmt_kunit(&pix, NULL, V4L2_PIX_FMT_NV12, true), 0);
+	KUNIT_EXPECT_EQ(test, pix.plane_fmt[0].bytesperline, 864U);
+
+	/* Caller-supplied unaligned P010 width*2 stride is preserved; non-4B falls back */
+	pix = (struct v4l2_pix_format_mplane){
+		.width = 854,
+		.height = 480,
+		.pixelformat = V4L2_PIX_FMT_P010,
+		.plane_fmt = { { .bytesperline = 1708 } },
+	};
+	KUNIT_ASSERT_EQ(test, asc_fill_fmt_kunit(&pix, NULL, V4L2_PIX_FMT_NV12, true), 0);
+	KUNIT_EXPECT_EQ(test, pix.plane_fmt[0].bytesperline, 1708U);
+	KUNIT_EXPECT_EQ(test, pix.plane_fmt[0].sizeimage, 1708U * 480U * 3U / 2U);
+
+	pix = (struct v4l2_pix_format_mplane){
+		.width = 854,
+		.height = 480,
+		.pixelformat = V4L2_PIX_FMT_P010,
+		.plane_fmt = { { .bytesperline = 1710 } },
+	};
+	KUNIT_ASSERT_EQ(test, asc_fill_fmt_kunit(&pix, NULL, V4L2_PIX_FMT_NV12, true), 0);
+	KUNIT_EXPECT_EQ(test, pix.plane_fmt[0].bytesperline, 1712U);
+
+	/* ABGR32 requires 4-byte pixel alignment */
+	pix = (struct v4l2_pix_format_mplane){
+		.width = 854,
+		.height = 480,
+		.pixelformat = V4L2_PIX_FMT_ABGR32,
+		.plane_fmt = { { .bytesperline = 3418 } },
+	};
+	KUNIT_ASSERT_EQ(test, asc_fill_fmt_kunit(&pix, NULL, V4L2_PIX_FMT_NV12, true), 0);
+	KUNIT_EXPECT_EQ(test, pix.plane_fmt[0].bytesperline, 3424U);
+
+	/* Multi-planar NV12M unaligned strides are preserved */
+	pix = (struct v4l2_pix_format_mplane){
+		.width = 854,
+		.height = 480,
+		.pixelformat = V4L2_PIX_FMT_NV12M,
+		.plane_fmt = { { .bytesperline = 854 }, { .bytesperline = 854 } },
+	};
+	KUNIT_ASSERT_EQ(test, asc_fill_fmt_kunit(&pix, NULL, V4L2_PIX_FMT_NV12, true), 0);
+	KUNIT_EXPECT_EQ(test, pix.plane_fmt[0].bytesperline, 854U);
+	KUNIT_EXPECT_EQ(test, pix.plane_fmt[0].sizeimage, 854U * 480U);
+	KUNIT_EXPECT_EQ(test, pix.plane_fmt[1].bytesperline, 854U);
+	KUNIT_EXPECT_EQ(test, pix.plane_fmt[1].sizeimage, 854U * 240U);
+
+	/* msr23_build accepts unaligned 854-wide NV12 and P010 strides */
+	job.src = (struct msr23_pic){
+		.fourcc = V4L2_PIX_FMT_NV12,
+		.width = 854,
+		.height = 480,
+		.stride = { 854, 854 },
+	};
+	job.dst = (struct msr23_pic){
+		.fourcc = V4L2_PIX_FMT_P010,
+		.width = 854,
+		.height = 480,
+		.stride = { 1708, 1708 },
+	};
+	KUNIT_ASSERT_EQ(test, msr23_build(&job, img, &out), 0);
+}
+
 static struct kunit_case asc_test_cases[] = {
 	KUNIT_CASE_PARAM(asc_test_csc, asc_csc_gen_params),
 	KUNIT_CASE(asc_test_csc_rejects),
@@ -2975,6 +3091,7 @@ static struct kunit_case asc_test_cases[] = {
 	KUNIT_CASE(asc_test_msr23_film_grain),
 	KUNIT_CASE(asc_test_msr23_film_grain_per_frame),
 	KUNIT_CASE(asc_test_msr23_film_grain_scaling_lut),
+	KUNIT_CASE(asc_test_msr23_unaligned_linear_stride),
 	KUNIT_CASE(asc_test_job_msr10),
 	KUNIT_CASE(asc_test_watchdog_armed_before_start),
 	KUNIT_CASE(asc_test_irq_syncs_watchdog_before_finish),
