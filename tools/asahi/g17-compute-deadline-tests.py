@@ -121,7 +121,8 @@ struct Recovery;impl Recovery{fn pending(&self)->bool{MODE.load(Ordering::SeqCst
 struct Init;impl Init{fn compute_vm_cached(&self,_:&())->bool{true}}
 struct Context;impl Context{fn vm(&self)->&(){&()} fn outlived_firmware(&self)->bool{false}}
 struct Memory;impl Memory{fn recovery_state(_:&Init)->Result<u32>{Ok(0)}}
-struct Queues;
+struct QueueAdmission; impl QueueAdmission { fn queues(&self) -> usize { 1 } }
+struct Queues { admission: QueueAdmission }
 impl Queues{
  fn compute_bound(&self,_:u64,_:&Context,_:usize)->Result<bool>{Ok(MODE.load(Ordering::SeqCst)!=0&&refusal()!=UNBOUND)}
  fn compute(&self,_:u64)->Option<()>{if MODE.load(Ordering::SeqCst)==0{None}else{Some(())}}
@@ -183,7 +184,7 @@ impl Backend{
 ''' + ensure + '\n' + packet + r'''
 }
 fn backend()->Backend{
- Backend{owner:1,context:Context,compute_channels:1,sibling_backoff_until:AtomicU64::new(0),shared:Shared{compute_blocks:21,active_cores:1,progress:Available,preparations:Arc::new(Gate{wait:Wait,changed:Changed}),state:State(Mutex::new(Some(Box::new(Firmware{recovery:Recovery,init:Init,queues:Queues,port:()})))),crashed:AtomicBool::new(false)}}
+ Backend{owner:1,context:Context,compute_channels:1,sibling_backoff_until:AtomicU64::new(0),shared:Shared{compute_blocks:21,active_cores:1,progress:Available,preparations:Arc::new(Gate{wait:Wait,changed:Changed}),state:State(Mutex::new(Some(Box::new(Firmware{recovery:Recovery,init:Init,queues:Queues{admission:QueueAdmission},port:()})))),crashed:AtomicBool::new(false)}}
 }
 fn main(){
  let b=backend();
