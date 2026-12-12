@@ -577,7 +577,7 @@ ASAHI_TESTS = {
     'dcp-s2r-primary-ext-tests.py': [([], PASS)]
         + mutations('--mutation', ('keep-internal', 'drop-ext-route', 'ignore-ext-output',
                                      'ignore-hdmia', 'ignore-secure-port',
-                                     'early-pm-register'), []),
+                                     'early-pm-register', 'drop-sleep-tested', 'skip-layout-gate'), []),
     # fw27 external idle-off waits for the DP audio ADMAC and DART to suspend.
     'dcp-ext-idle-audio-dma-tests.py': [([], PASS)] + mutations(
         '--mutation', ['skip-dart', 'skip-admac', 'skip-bound', 'leak-ep'], []),
