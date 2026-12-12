@@ -796,6 +796,9 @@ static int apple_smc_start(struct apple_smc *smc)
 			smc->boot_stage);
 		return -EIO;
 	}
+
+	/* Restore reuses the device but starts a new session with its own key table. */
+	smc->bind_gen = atomic64_inc_return(&apple_smc_bind_gen);
 	return 0;
 }
 
@@ -870,7 +873,6 @@ static int apple_smc_probe(struct platform_device *pdev)
 
 	apple_smc_init_state(smc);
 	smc->dev = &pdev->dev;
-	smc->bind_gen = atomic64_inc_return(&apple_smc_bind_gen);
 	smc->saved_enabled = (apple_t6050_sleep_described() &&
 		of_device_is_compatible(dev->of_node, "apple,t6050-smc")) ||
 		apple_sleep_smc_policy_described();
@@ -2471,6 +2473,9 @@ static int apple_smc_restore(struct device *dev)
 {
 	struct apple_smc *smc = dev_get_drvdata(dev);
 	int ret;
+
+	/* Even a failed restart must invalidate metadata saved in the image. */
+	smc->bind_gen = 0;
 
 	/*
 	 * The RTKit bookkeeping restored from the image still marks the session running, in which
