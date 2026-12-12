@@ -6,8 +6,7 @@
  * Without the clock sources the DCP fabric gets -EOPNOTSUPP for every tunnel link rate, and a
  * display behind a USB4/Thunderbolt dock or enclosure on this port stays dark.
  * Addresses and interrupts are the T6050's (J714sAP and K114sAP ADT agree). Shared by the boards
- * whose ADT atc-phy1 and atc2-dpin0..3 match: J714s
- * (t6050-j714s-display.dtsi), K114s and K114c (t6050-k114-usb.dtsi).
+ * whose ADT atc-phy2 and atc2-dpin0..3 match.
  */
 
 &ps_atc2_common_dp_0 {

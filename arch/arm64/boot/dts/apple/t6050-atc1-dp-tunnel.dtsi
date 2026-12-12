@@ -5,12 +5,8 @@
  * clock gates, the PHY's dp0..dp3 power domains, and the router's DP IN interrupts (ADT
  * atc1-dpin0..3). Without the clock sources a display behind a USB4/Thunderbolt dock or enclosure
  * on this port stays dark. Addresses and interrupts are the T6050's (the J714sAP, K114sAP and
-<<<<<<< HEAD
- * J716sAP ADTs agree). Every board that describes the ATC1 router (acio1) includes it.
-=======
- * J716sAP ADTs agree). Boards whose ADT atc-phy1 and atc1-dpin0..3 match include it (J714s,
- * K114s/K114c, J716s); J716c and J775c describe acio1 without it.
->>>>>>> 7cff9204b7a1 (arm64: dts: apple: t6050-j716s: add the left-front port's DP tunnel clocks)
+ * J716sAP ADTs agree). Boards whose ADT atc-phy1 and atc1-dpin0..3 match include it,
+ * for example J714s, K114s, K114c and J716s. J716c and J775c describe acio1 without it.
  */
 
 &ps_atc1_common_dp_0 {
