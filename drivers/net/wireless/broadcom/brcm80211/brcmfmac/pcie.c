@@ -474,7 +474,7 @@ struct brcmf_pciedev_info {
 	struct brcmf_otp_params otp;
 	bool fwseed;
 	bool fw_dead;
-	bool d3_suspended;
+	bool d3_suspended; /* Block IRQ BAR access, including across D0 sleep. */
 	/* A firmware death asked for a reset that has not run yet. */
 	bool reset_wanted;
 	u32 recoveries;
@@ -1358,6 +1358,9 @@ static irqreturn_t brcmf_pcie_isr_thread(int irq, void *arg)
 {
 	struct brcmf_pciedev_info *devinfo = (struct brcmf_pciedev_info *)arg;
 	u32 status;
+
+	if (READ_ONCE(devinfo->d3_suspended))
+		return IRQ_NONE;
 
 	devinfo->in_irq = true;
 	/*
@@ -3610,6 +3613,9 @@ static void brcmf_pcie_unblock_reset(struct brcmf_bus *bus,
 	/* A replacement binding has no cleanup pending from this transaction. */
 	if (!devinfo->sleep_reset_blocked)
 		return;
+	/* Reset starts with a BAR write, unsafe after a failed resume. */
+	if (READ_ONCE(devinfo->d3_suspended))
+		return;
 	devinfo->sleep_reset_blocked = false;
 	brcmf_bus_allow_reset_work(bus);
 	/* The sleep dropped the reset of a firmware that died during it. */
@@ -3667,7 +3673,6 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev);
 static void brcmf_pcie_wowl_wake(struct brcmf_bus *bus,
 				 struct brcmf_pciedev_info *devinfo)
 {
-	devinfo->wowl_sleeping = false;
 	/*
 	 * Ring servicing stopped at the sleep. Turn it back on, with the mask
 	 * set explicitly rather than left to whichever interrupt comes next,
@@ -3731,6 +3736,7 @@ fail:
 	/* A failing suspend callback is not resumed; the wiphy resume clears
 	 * the firmware WoWLAN policy.
 	 */
+	devinfo->wowl_sleeping = false;
 	brcmf_pcie_wowl_wake(bus, devinfo);
 	return ret;
 }
@@ -3888,6 +3894,25 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
 	return ret;
 }
 
+/*
+ * suspend_device_irqs() has drained the handlers and taken over WoWLAN
+ * wake reporting. Fence both D0 paths now, before resume_device_irqs()
+ * can replay a pending interrupt ahead of the driver's resume callback.
+ */
+static int brcmf_pcie_pm_suspend_noirq(struct device *dev)
+{
+	struct brcmf_bus *bus = dev_get_drvdata(dev);
+	struct brcmf_pciedev_info *devinfo;
+
+	if (!bus)
+		return 0;
+
+	devinfo = bus->bus_priv.pcie->devinfo;
+	if (devinfo->wowl_sleeping || devinfo->s2idle_d0)
+		WRITE_ONCE(devinfo->d3_suspended, true);
+
+	return 0;
+}
 
 static int brcmf_pcie_pm_leave_D3(struct device *dev)
 {
@@ -3918,42 +3943,39 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 	}
 
 	/*
-	 * In both sleeps the function and its link stayed in D0. Keep the
-	 * handlers off the device while pci_restore_state() rewrites its config
-	 * space, ASPM/L1SS and MSI state.
+	 * An aborted suspend may have skipped suspend_noirq. Drain handlers
+	 * before checking presence and keep them out through our restore.
 	 */
-	if (devinfo->wowl_sleeping) {
-		disable_irq(devinfo->pdev->irq);
-		pci_restore_state(devinfo->pdev);
-		enable_irq(devinfo->pdev->irq);
-		brcmf_pcie_disable_irq_wake(devinfo);
-		brcmf_pcie_wowl_wake(bus, devinfo);
-		brcmf_pcie_l1_hold_sync(devinfo);
-		return 0;
-	}
+	if (devinfo->wowl_sleeping || devinfo->s2idle_d0) {
+		bool wowl = devinfo->wowl_sleeping;
 
-	if (devinfo->s2idle_d0) {
+		disable_irq(devinfo->pdev->irq);
+		WRITE_ONCE(devinfo->d3_suspended, true);
+		devinfo->wowl_sleeping = false;
 		devinfo->s2idle_d0 = false;
+		brcmf_pcie_disable_irq_wake(devinfo);
 		if (!pci_device_is_present(devinfo->pdev)) {
 			brcmf_err(bus, "PCIe device absent on s2idle resume, skipping BAR access\n");
 			devinfo->state = BRCMFMAC_PCIE_STATE_DOWN;
-			WRITE_ONCE(devinfo->d3_suspended, true);
+			enable_irq(devinfo->pdev->irq);
 			apple_radio_sleep_endpoint_resumed(dev, -ENODEV);
 			return -ENODEV;
 		}
-		disable_irq(devinfo->pdev->irq);
 		pci_restore_state(devinfo->pdev);
-		enable_irq(devinfo->pdev->irq);
-		intmask = brcmf_pcie_read_pcie32(devinfo,
-						 devinfo->reginfo->intmask);
-		if (intmask != 0 && intmask != 0xffffffff) {
-			brcmf_pcie_wowl_wake(bus, devinfo);
-			brcmf_pcie_l1_hold_sync(devinfo);
-			return 0;
+		if (!wowl) {
+			intmask = brcmf_pcie_read_pcie32(devinfo,
+							 devinfo->reginfo->intmask);
+			if (!intmask || intmask == 0xffffffff) {
+				/* Radio rail was cut during s2idle. */
+				enable_irq(devinfo->pdev->irq);
+				goto cleanup;
+			}
 		}
-		/* Radio rail was cut during s2idle: run cold reprobe. */
-		WRITE_ONCE(devinfo->d3_suspended, true);
-		goto cleanup;
+		WRITE_ONCE(devinfo->d3_suspended, false);
+		enable_irq(devinfo->pdev->irq);
+		brcmf_pcie_wowl_wake(bus, devinfo);
+		brcmf_pcie_l1_hold_sync(devinfo);
+		return 0;
 	}
 
 	if (!pci_device_is_present(devinfo->pdev)) {
@@ -4053,6 +4075,14 @@ static int brcmf_pcie_pm_prepare(struct device *dev)
 		return 0;
 
 	devinfo = bus->bus_priv.pcie->devinfo;
+	/*
+	 * A failed resume can leave the IRQ fence up on a binding whose
+	 * setup completed. Even if the link returns, only a fresh binding
+	 * can establish valid rings. Do not touch the BARs on another sleep.
+	 */
+	if (READ_ONCE(devinfo->d3_suspended))
+		return -ENODEV;
+
 	/*
 	 * A dark wake re-enters suspend immediately after brcmf_pcie_pm_leave_D3()
 	 * kicked off an asynchronous firmware load (~1.2 s). Wait for setup here
@@ -4162,6 +4192,7 @@ static const struct dev_pm_ops brcmf_pciedrvr_pm = {
 	.prepare = brcmf_pcie_pm_prepare,
 	.complete = brcmf_pcie_pm_complete,
 	.suspend = brcmf_pcie_pm_enter_D3,
+	.suspend_noirq = brcmf_pcie_pm_suspend_noirq,
 	.resume = brcmf_pcie_pm_leave_D3,
 	.freeze = brcmf_pcie_pm_enter_D3,
 	.thaw = brcmf_pcie_pm_leave_D3,
