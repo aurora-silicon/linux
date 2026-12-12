@@ -3389,7 +3389,20 @@ pub(crate) const J700_26B123: Board = Board {
     idle_standby_us: None,
     mcc_mask: Some(1),
     topology_words: None,
-    hw_words: &[],
+    // G17P hardware-data words that the inherited 25G76 M5 template and the
+    // non-inserted encode_m5_hw_data() overrides (0x2660, 0x2720, 0x2724)
+    // otherwise leave different from g17::fw::initdata::HwData (relocated via
+    // COMMON26_HW_DATA_BANDS) and J813/J704.
+    hw_words: &[
+        (0x0ff4, 0x10),
+        (0x1040, 4),
+        (0x1044, 0),
+        (0x10a4, 6),
+        (0x2660, 4),
+        (0x2684, 5),
+        (0x2720, 1),
+        (0x2724, 0),
+    ],
     policy_words: &[],
     region_c_words: &[],
     fan_curve_start_mc: 84_000,
@@ -5465,5 +5478,14 @@ mod j700_26b123_tests {
         let slot44 = HW_REGISTER_MAP_OFFSET + 44 * HW_REGISTER_MAP_ENTRY_SIZE;
         let phys44 = u64::from_le_bytes(out[slot44..slot44 + 8].try_into().unwrap());
         assert_eq!(phys44, J700_GPU_BASE + 0xe0_8000);
+        // G17P hardware-data overrides survive encode_m5_hw_data()'s non-inserted writes.
+        assert_eq!(word(0x0ff4), 0x10);
+        assert_eq!(word(0x1040), 4);
+        assert_eq!(word(0x1044), 0);
+        assert_eq!(word(0x10a4), 6);
+        assert_eq!(word(0x2660), 4);
+        assert_eq!(word(0x2684), 5);
+        assert_eq!(word(0x2720), 1);
+        assert_eq!(word(0x2724), 0);
     }
 }
