@@ -78,6 +78,23 @@ struct nvbios_vin_table {
 	struct nvbios_vin_entry entries[NVBIOS_VIN_MAX_ENTRIES];
 };
 
+struct nvbios_vin_v10_record {
+	u8 id;
+	u8 revision;
+	u32 slope_uv;
+	u32 intercept_uv;
+};
+
+/* Descriptor indices match the VIN references in the FLL table. */
+struct nvbios_vin_v10_map {
+	u32 valid;
+	struct nvbios_vin_v10_record entries[NVBIOS_VIN_MAX_ENTRIES];
+};
+
+int nvbios_vin_bind_v10(const struct nvbios_vin_table *vin,
+			const struct nvbios_vin_v10_record *records, unsigned int count,
+			struct nvbios_vin_v10_map *map);
+
 /* Indexed by clock domain, independent of the FLL descriptor order. */
 struct nvbios_nafll_plan {
 	u32 domains;

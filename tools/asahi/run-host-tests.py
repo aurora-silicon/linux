@@ -213,6 +213,10 @@ ASAHI_TESTS = {
                                    'keep-therm-null-intr'), out()),
     'nouveau-gp10x-nafll-vbios-tests.py': [(out(), PASS)]
         + mutations('--mutate', ('no-range-check',
+                                 'duplicate-vin', 'unknown-vin', 'vin-position',
+                                 'vin-revision', 'vin-zero-slope', 'vin-skip-missing',
+                                 'vin-repeat-record', 'vin-early-map', 'vin-last-map',
+                                 'vin-index-mask', 'vin-mixed-format',
                                  'drop-last-mhz', 'admit-next-mhz',
                                  'forget-request', 'relax-exact', 'last-domain-wins',
                                  'narrow-companion', 'ignore-program-end',
