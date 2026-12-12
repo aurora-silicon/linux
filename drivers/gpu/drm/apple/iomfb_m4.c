@@ -3983,7 +3983,7 @@ static int iomfb_m4_swap(struct iomfb_m4 *dcp, const struct dcp_m4_frame *frame)
 		prepared = dcp_backlight_prepare(dcp->owner, true, &present);
 	if (prepared && prepared != -EALREADY && prepared != -ENODATA)
 		return prepared;
-	fallback_sdr = (prepared == -EALREADY && present.nits) ? present.nits :
+	fallback_sdr = prepared == -EALREADY ? present.nits :
 		       (dcp_m4_panel ? dcp_m4_panel->brightness_default : 0);
 	dcp_m4_plan_edr(dcp, true, !!frame, !prepared, present.nits, fallback_sdr, &edr);
 	/* Only this swap's own D590 sets it again (dcp_m4_runtime_swap_done()). */
@@ -3994,7 +3994,8 @@ static int iomfb_m4_swap(struct iomfb_m4 *dcp, const struct dcp_m4_frame *frame)
 	if (!prepared)
 		dcp_backlight_complete(dcp->owner, present.sequence, !ret);
 	if (!ret && edr.active) {
-		dcp->owner->edr_restart = false;
+		if (edr.encode)
+			dcp->owner->edr_restart = false;
 		dcp->owner->edr_hm = edr.next_hm;
 		dcp->owner->edr_sdr = edr.next_sdr;
 		dcp->owner->edr_sent = edr.next_sent;

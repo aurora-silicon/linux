@@ -1165,10 +1165,18 @@ static int dcp_m4_runtime_swap_brightness(struct dcp_m4_runtime *r,
     u32 before=r->dcp->owner->backlight.state.actual;
     assert(r->dcp->lock==1);
     event('S');
-    assert(!edr); /* The existing SDR panel fixtures must stay on the SDR path. */
-    assert(!dcp_m4_swap_encode(bytes,sizeof(bytes),++publications,frame,brightness,nits));
+    if (!r->dcp->owner->output_edr && !r->dcp->owner->edr_hm)
+        assert(!edr);
+    bool encode = edr && edr->encode;
+    assert(!dcp_m4_swap_encode(bytes,sizeof(bytes),++publications,frame,
+                               !encode && brightness,encode ? 0 : nits));
+    if (encode)
+        dcp_m4_swap_set_edr(bytes, edr->bri_nits, edr->scale_f64,
+                            edr->set_headroom, edr->headroom_f64,
+                            edr->set_limit, edr->limit_f64);
     assert(!dcp_m4_swap_begin(&swap,publications));
-    carried_brightness=brightness; carried_nits=nits;
+    carried_brightness=bytes[DCP_M4_SWAP_BL_UPDATE];
+    carried_nits=encode ? edr->bri_nits : nits;
     if(order) assert(!dcp_m4_swap_record_reply(&swap,reply,sizeof(reply)));
     else d590_done(r,&swap);
     assert(!dcp_m4_swap_take_completion(&swap));
@@ -1715,6 +1723,30 @@ int main(void)
     (void)scheduled; (void)cancelled; (void)ungates; (void)ons_at_ungate;
     (void)power_offs; (void)power_ons; (void)matrix_calls; (void)adapt_queued;
     (void)deferred_kicks;
+    /* A completed zero is a real level. Ordinary flips must not relight it. */
+    owner.quiescing = false;
+    owner.output_edr = true;
+    owner.panel.peak_nits = 1600;
+    owner.panel.edr_ceiling = 16000;
+    owner.edr_hm = 4000;
+    owner.edr_ramping = true;
+    assert(!dcp_bl_init(&owner.backlight.state, 500, true, 120, false, 0));
+    assert(!dcp_bl_request(&owner.backlight.state, 0, false, false));
+    mutex_lock(&dcp.lock);
+    assert(!iomfb_m4_swap(&dcp, &dcp.active_frame));
+    assert(carried_brightness && !carried_nits && !owner.edr_ramping);
+    assert(!iomfb_m4_swap(&dcp, &dcp.active_frame));
+    assert(!carried_brightness && !owner.backlight.state.actual);
+
+    /* A dark flip after power loss leaves restart for the first lit swap. */
+    owner.edr_restart = true;
+    assert(!iomfb_m4_swap(&dcp, &dcp.active_frame));
+    assert(owner.edr_restart && !owner.edr_ramping);
+    assert(!dcp_bl_request(&owner.backlight.state, 120, false, false));
+    assert(!iomfb_m4_swap(&dcp, &dcp.active_frame));
+    assert(!owner.edr_restart && owner.edr_ramping);
+    assert(owner.edr_hm == DCP_EDR_STEP_UP + 1 && carried_nits == 125);
+    mutex_unlock(&dcp.lock);
     puts("PASS M4 brightness-only swaps defer while frames flow and fall back on a static display");
     return 0;
 }
