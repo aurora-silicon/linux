@@ -982,6 +982,253 @@ static void dcp_s2r_remove_unregisters_pm_notifiers(struct kunit *test)
 #endif
 }
 
+#ifdef CONFIG_HIBERNATION
+/*
+ * T8103 (13.5) internal and external DCPs support cold hibernation restart
+ * without a desktop_state allocation, and freeze must hold their PMGR power
+ * domains up (wakeup_path) so genpd_suspend_noirq() does not power-gate
+ * disp0_cpu0/dispext_cpu0 out from under the running firmware and locked
+ * T8020 display DARTs.
+ */
+static void dcp_hib_test_noop_work(struct work_struct *work)
+{
+}
+
+static void dcp_hib_t8103_13_5_can_restart_and_freeze(struct kunit *test)
+{
+	static const struct apple_dcp_hw_data *const hws[] = {
+		&apple_dcp_hw_t8103,
+		&apple_dcp_hw_t8103_dcpext,
+	};
+	u32 dummy_shmem;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(hws); i++) {
+		struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_setup(test, hws[i]);
+		struct apple_dcp *dcp = ctx->dcp;
+		struct device *dev = dcp->dev;
+
+		dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+		dcp->coproc_reg = (void __iomem *)ctx->coproc_regs;
+		dcp->rtk = (struct apple_rtkit *)0x1;
+		dcp->shmem = &dummy_shmem;
+		dcp->hib_rx_held = true;
+		dev_set_drvdata(dev, dcp);
+
+		KUNIT_EXPECT_TRUE(test, dcp_hib_is_13_5(dcp));
+		KUNIT_EXPECT_EQ(test, dcp_hib_is_ext(dcp), i == 1);
+		KUNIT_EXPECT_TRUE(test, dcp_hib_can_restart(dcp));
+
+		/* Without shmem, restart capability is false. */
+		dcp->shmem = NULL;
+		KUNIT_EXPECT_FALSE(test, dcp_hib_can_restart(dcp));
+		dcp->shmem = &dummy_shmem;
+
+		/*
+		 * Freeze marks wakeup_path when s2r_disp_dart_with_dcp && !crashed,
+		 * skips it when crashed or when !s2r_disp_dart_with_dcp, and
+		 * .poweroff never marks wakeup_path.
+		 */
+		dcp->hib_typec_disabled = true;
+		dev->power.wakeup_path = false;
+		KUNIT_EXPECT_EQ(test, dcp_platform_freeze(dev), 0);
+		KUNIT_EXPECT_TRUE(test, device_may_wakeup(dev) ||
+				  dev->power.wakeup_path);
+
+		dev->power.wakeup_path = false;
+		WRITE_ONCE(dcp->crashed, true);
+		KUNIT_EXPECT_EQ(test, dcp_platform_freeze(dev), 0);
+		KUNIT_EXPECT_FALSE(test, dev->power.wakeup_path);
+		WRITE_ONCE(dcp->crashed, false);
+
+		dev->power.wakeup_path = false;
+		dcp->hw.s2r_disp_dart_with_dcp = false;
+		KUNIT_EXPECT_EQ(test, dcp_platform_freeze(dev), 0);
+		KUNIT_EXPECT_FALSE(test, dev->power.wakeup_path);
+		dcp->hw.s2r_disp_dart_with_dcp = true;
+
+		dev->power.wakeup_path = false;
+		KUNIT_EXPECT_EQ(test, dcp_platform_poweroff(dev), 0);
+		KUNIT_EXPECT_TRUE(test, dcp->hib_poweroff_entered);
+		KUNIT_EXPECT_FALSE(test, dev->power.wakeup_path);
+		dcp->hib_poweroff_entered = false;
+
+		/*
+		 * Quiescing a 13.5 DCP (desktop == NULL) must clear the live
+		 * session state, pipe_off flags, and channel depths cleanly.
+		 */
+		INIT_DELAYED_WORK(&dcp->backlight.fade_work, dcp_hib_test_noop_work);
+		INIT_DELAYED_WORK(&dcp->brightness.fade_work, dcp_hib_test_noop_work);
+		INIT_DELAYED_WORK(&dcp->backlight.retry_work, dcp_hib_test_noop_work);
+		INIT_DELAYED_WORK(&dcp->swap_watchdog_wq, dcp_swap_watchdog);
+		WRITE_ONCE(dcp->active, true);
+		WRITE_ONCE(dcp->mode_state.valid, true);
+		WRITE_ONCE(dcp->pipe_off, true);
+		WRITE_ONCE(dcp->pipe_off_since_start, true);
+		dcp->ch_cmd.depth = 1;
+		dcp->ch_cb.depth = 1;
+		dcp_hib_quiesce(dcp);
+		KUNIT_EXPECT_EQ(test, READ_ONCE(dcp->hib_phase), DCP_HIB_QUIESCED);
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->active));
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->mode_state.valid));
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->pipe_off));
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->pipe_off_since_start));
+		KUNIT_EXPECT_EQ(test, dcp->ch_cmd.depth, 0);
+		KUNIT_EXPECT_EQ(test, dcp->ch_cb.depth, 0);
+	}
+}
+
+#define DCP_HIB_PIODMA_TEST_SLOTS	4
+
+struct dcp_hib_piodma_test_dom {
+	struct iommu_domain domain;
+	unsigned long iova[DCP_HIB_PIODMA_TEST_SLOTS];
+	size_t size[DCP_HIB_PIODMA_TEST_SLOTS];
+	bool used[DCP_HIB_PIODMA_TEST_SLOTS];
+	bool fail_unmap;
+	unsigned int unmap_calls;
+};
+
+static int dcp_hib_piodma_test_map_pages(struct iommu_domain *domain,
+					 unsigned long iova, phys_addr_t paddr,
+					 size_t pgsize, size_t pgcount,
+					 int prot, gfp_t gfp, size_t *mapped)
+{
+	struct dcp_hib_piodma_test_dom *dom =
+		container_of(domain, struct dcp_hib_piodma_test_dom, domain);
+	size_t len = pgsize * pgcount;
+	unsigned int i;
+	int free_slot = -1;
+
+	for (i = 0; i < DCP_HIB_PIODMA_TEST_SLOTS; i++) {
+		if (!dom->used[i]) {
+			if (free_slot < 0)
+				free_slot = i;
+			continue;
+		}
+		if (iova < dom->iova[i] + dom->size[i] &&
+		    dom->iova[i] < iova + len)
+			return -EEXIST;
+	}
+	if (free_slot < 0)
+		return -ENOMEM;
+
+	dom->used[free_slot] = true;
+	dom->iova[free_slot] = iova;
+	dom->size[free_slot] = len;
+	*mapped = len;
+	return 0;
+}
+
+static size_t dcp_hib_piodma_test_unmap_pages(struct iommu_domain *domain,
+					      unsigned long iova, size_t pgsize,
+					      size_t pgcount,
+					      struct iommu_iotlb_gather *gather)
+{
+	struct dcp_hib_piodma_test_dom *dom =
+		container_of(domain, struct dcp_hib_piodma_test_dom, domain);
+	size_t len = pgsize * pgcount;
+	unsigned int i;
+
+	dom->unmap_calls++;
+	if (dom->fail_unmap)
+		return 0;
+	for (i = 0; i < DCP_HIB_PIODMA_TEST_SLOTS; i++) {
+		if (dom->used[i] && dom->iova[i] == iova && dom->size[i] == len) {
+			dom->used[i] = false;
+			return len;
+		}
+	}
+	return 0;
+}
+
+static const struct iommu_domain_ops dcp_hib_piodma_test_ops = {
+	.map_pages = dcp_hib_piodma_test_map_pages,
+	.unmap_pages = dcp_hib_piodma_test_unmap_pages,
+};
+
+static void dcp_hib_release_memdescs_unmaps_piodma(struct kunit *test)
+{
+	const unsigned int order = get_order(SZ_16K);
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_setup(test, &apple_dcp_hw_t8103);
+	struct apple_dcp *dcp = ctx->dcp;
+	struct dcp_hib_piodma_test_dom *dom;
+	struct page *page;
+	struct sg_table sgt = {};
+	unsigned int cycle, id;
+
+	dom = kunit_kzalloc(test, sizeof(*dom), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dom);
+	page = alloc_pages(GFP_KERNEL | __GFP_ZERO, order);
+	KUNIT_ASSERT_NOT_NULL(test, page);
+	if (sg_alloc_table(&sgt, 1, GFP_KERNEL)) {
+		__free_pages(page, order);
+		KUNIT_FAIL_AND_ABORT(test, "sg_alloc_table failed");
+	}
+	sg_set_page(sgt.sgl, page, SZ_16K, 0);
+
+	dom->domain.type = IOMMU_DOMAIN_UNMANAGED;
+	dom->domain.pgsize_bitmap = SZ_16K;
+	dom->domain.ops = &dcp_hib_piodma_test_ops;
+	dcp->iommu_dom = &dom->domain;
+	set_bit(0, dcp->memdesc_map);
+
+	/*
+	 * Across repeated cold hibernation restarts, releasing old session
+	 * memdescs must unmap every piodma translation so the next session can
+	 * map the same IOVAs again without hitting -EEXIST.
+	 */
+	for (cycle = 0; cycle < 4; cycle++) {
+		for (id = 1; id <= DCP_HIB_PIODMA_TEST_SLOTS; id++) {
+			dma_addr_t dva = 0xfbd40000 + (id - 1) * SZ_16K;
+			ssize_t mapped;
+
+			mapped = iommu_map_sgtable(dcp->iommu_dom, dva, &sgt,
+						   IOMMU_READ | IOMMU_WRITE);
+			KUNIT_ASSERT_EQ(test, mapped, (ssize_t)SZ_16K);
+			set_bit(id, dcp->memdesc_map);
+			dcp->memdesc[id].dva = dva;
+			dcp->memdesc[id].size = SZ_16K;
+			dcp->memdesc[id].piodma_mapped = true;
+		}
+
+		dcp_hib_release_memdescs(dcp);
+
+		for (id = 1; id <= DCP_HIB_PIODMA_TEST_SLOTS; id++) {
+			KUNIT_EXPECT_FALSE(test, test_bit(id, dcp->memdesc_map));
+			KUNIT_EXPECT_FALSE(test, dcp->memdesc[id].piodma_mapped);
+			KUNIT_EXPECT_EQ(test, dcp->memdesc[id].dva, (dma_addr_t)0);
+			KUNIT_EXPECT_EQ(test, dcp->memdesc[id].size, (size_t)0);
+			KUNIT_EXPECT_FALSE(test, dom->used[id - 1]);
+		}
+	}
+	KUNIT_EXPECT_EQ(test, dom->unmap_calls, 4U * DCP_HIB_PIODMA_TEST_SLOTS);
+
+	/* A failed piodma unmap keeps the descriptor pinned rather than freeing it. */
+	KUNIT_ASSERT_EQ(test, iommu_map_sgtable(dcp->iommu_dom, 0xfbd40000, &sgt,
+						IOMMU_READ | IOMMU_WRITE),
+			(ssize_t)SZ_16K);
+	set_bit(1, dcp->memdesc_map);
+	dcp->memdesc[1].dva = 0xfbd40000;
+	dcp->memdesc[1].size = SZ_16K;
+	dcp->memdesc[1].piodma_mapped = true;
+
+	dom->fail_unmap = true;
+	dcp_hib_release_memdescs(dcp);
+	KUNIT_EXPECT_TRUE(test, test_bit(1, dcp->memdesc_map));
+	KUNIT_EXPECT_TRUE(test, dcp->memdesc[1].piodma_mapped);
+
+	dom->fail_unmap = false;
+	dcp_hib_release_memdescs(dcp);
+	KUNIT_EXPECT_FALSE(test, test_bit(1, dcp->memdesc_map));
+	KUNIT_EXPECT_FALSE(test, dcp->memdesc[1].piodma_mapped);
+	KUNIT_EXPECT_FALSE(test, dom->used[0]);
+
+	sg_free_table(&sgt);
+	__free_pages(page, order);
+}
+#endif
+
 static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_south_pmgr_layout),
 	KUNIT_CASE(dcp_s2r_t8103_13_5_layout),
@@ -1003,6 +1250,10 @@ static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_quiesce_late_power_off_call_pending),
 	KUNIT_CASE(dcp_s2r_quiesce_power_off_on_time),
 	KUNIT_CASE(dcp_s2r_remove_unregisters_pm_notifiers),
+#ifdef CONFIG_HIBERNATION
+	KUNIT_CASE(dcp_hib_t8103_13_5_can_restart_and_freeze),
+	KUNIT_CASE(dcp_hib_release_memdescs_unmaps_piodma),
+#endif
 	{}
 };
 

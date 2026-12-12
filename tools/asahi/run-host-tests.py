@@ -342,12 +342,17 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('ignore-sleep-handoff', 'wd1-suspend-stops', 'no-bark-in-start',
                                    'no-status-clear', 'reconfig-before-bark', 'register-after-arm',
                                    'hwrunning-after-arm', 'no-wd1-adopt',
-                                   'no-t6050-wake-restore'), out()),
+                                   'no-t6050-wake-restore', 'wd1-hib-no-arm',
+                                   'thaw-clobbers-backstop'), out()),
     # c80d78247f3d frees the image's swap pages while its signature may still be on the disk.
     'hibernate-signature-tests.py': [(out(), PASS),
                                      (out() + ['--old-ref', 'c80d78247f3de9d7444bf903207d472f26585af4'], KILL)]
         + mutations('--mutation', ('writer-free-always', 'writer-ignore-map-page',
                                    'free-unchecked', 'no-flush'), out()),
+    'hibernate-layout-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('hash-zero-rel', 'rel-nomap-not-kept',
+                                   'mbox-nomap-not-kept', 'no-t8103-exclude',
+                                   'reject-identity-dma-ranges'), out()),
     'apple-m4-pmu-tests.py': [([], PASS)]
         + mutations('--mutation', ('m1-layout', 'cycles-anywhere', 'expose-8-9', 'flags-in-event'), []),
     # 255761f1d55f leaves streams on a domain whose paging attach failed part way.

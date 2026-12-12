@@ -747,6 +747,128 @@ static void spihid_test_booted_short_packet(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, woken);
 }
 
+#ifdef CONFIG_PM_SLEEP
+struct spihid_pm_test_ops {
+	struct spihid_apple_ops ops;
+	struct spihid_apple *spihid;
+	unsigned int power_on_calls;
+	unsigned int enable_irq_calls;
+	unsigned int disable_irq_wake_calls;
+};
+
+static int spihid_pm_test_power_on(struct spihid_apple_ops *ops)
+{
+	struct spihid_pm_test_ops *t =
+		container_of(ops, struct spihid_pm_test_ops, ops);
+
+	t->power_on_calls++;
+	return 0;
+}
+
+static int spihid_pm_test_power_off(struct spihid_apple_ops *ops)
+{
+	return 0;
+}
+
+static int spihid_pm_test_enable_irq(struct spihid_apple_ops *ops)
+{
+	struct spihid_pm_test_ops *t =
+		container_of(ops, struct spihid_pm_test_ops, ops);
+
+	t->enable_irq_calls++;
+	t->spihid->status_booted = true;
+	wake_up_interruptible(&t->spihid->wait);
+	return 0;
+}
+
+static int spihid_pm_test_disable_irq(struct spihid_apple_ops *ops)
+{
+	return 0;
+}
+
+static int spihid_pm_test_enable_irq_wake(struct spihid_apple_ops *ops)
+{
+	return 0;
+}
+
+static int spihid_pm_test_disable_irq_wake(struct spihid_apple_ops *ops)
+{
+	struct spihid_pm_test_ops *t =
+		container_of(ops, struct spihid_pm_test_ops, ops);
+
+	t->disable_irq_wake_calls++;
+	return 0;
+}
+
+static bool spihid_pm_test_cold_true(void)
+{
+	return true;
+}
+
+static bool spihid_pm_test_cold_false(void)
+{
+	return false;
+}
+
+static void spihid_test_pm_restore_vs_resume(struct kunit *test)
+{
+	struct spihid_test *ctx = test->priv;
+	struct spihid_apple *spihid = ctx->spihid;
+	struct spihid_pm_test_ops pm_ops = {
+		.ops = {
+			.power_on = spihid_pm_test_power_on,
+			.power_off = spihid_pm_test_power_off,
+			.enable_irq = spihid_pm_test_enable_irq,
+			.disable_irq = spihid_pm_test_disable_irq,
+			.enable_irq_wake = spihid_pm_test_enable_irq_wake,
+			.disable_irq_wake = spihid_pm_test_disable_irq_wake,
+		},
+		.spihid = spihid,
+	};
+
+	spihid->ops = &pm_ops.ops;
+	spi_set_drvdata(spihid->spidev, spihid);
+
+	/* Cold hibernation .restore resets/boots controller even with irq_wake_enabled. */
+	kunit_activate_static_stub(test, spihid_apple_core_is_cold_restore,
+				   spihid_pm_test_cold_true);
+	spihid->irq_wake_enabled = true;
+	KUNIT_EXPECT_EQ(test, spihid_apple_core_pm.restore(&spihid->spidev->dev), 0);
+	KUNIT_EXPECT_FALSE(test, spihid->irq_wake_enabled);
+	KUNIT_EXPECT_EQ(test, pm_ops.disable_irq_wake_calls, 1U);
+	KUNIT_EXPECT_EQ(test, pm_ops.power_on_calls, 1U);
+	KUNIT_EXPECT_EQ(test, pm_ops.enable_irq_calls, 1U);
+
+	/*
+	 * Later s2idle/S2R .resume and .thaw must NOT reset the controller even
+	 * though pm_hibernate_restored_cold() stays > 0 for the rest of the boot.
+	 */
+	spihid->irq_wake_enabled = true;
+	KUNIT_EXPECT_EQ(test, spihid_apple_core_pm.resume(&spihid->spidev->dev), 0);
+	KUNIT_EXPECT_FALSE(test, spihid->irq_wake_enabled);
+	KUNIT_EXPECT_EQ(test, pm_ops.disable_irq_wake_calls, 2U);
+	KUNIT_EXPECT_EQ(test, pm_ops.power_on_calls, 1U);
+	KUNIT_EXPECT_EQ(test, pm_ops.enable_irq_calls, 2U);
+
+	spihid->irq_wake_enabled = true;
+	KUNIT_EXPECT_EQ(test, spihid_apple_core_pm.thaw(&spihid->spidev->dev), 0);
+	KUNIT_EXPECT_FALSE(test, spihid->irq_wake_enabled);
+	KUNIT_EXPECT_EQ(test, pm_ops.disable_irq_wake_calls, 3U);
+	KUNIT_EXPECT_EQ(test, pm_ops.power_on_calls, 1U);
+	KUNIT_EXPECT_EQ(test, pm_ops.enable_irq_calls, 3U);
+
+	/* Non-cold .restore (same-boot test_resume / <= 0) keeps IRQ wake fast path. */
+	kunit_activate_static_stub(test, spihid_apple_core_is_cold_restore,
+				   spihid_pm_test_cold_false);
+	spihid->irq_wake_enabled = true;
+	KUNIT_EXPECT_EQ(test, spihid_apple_core_pm.restore(&spihid->spidev->dev), 0);
+	KUNIT_EXPECT_FALSE(test, spihid->irq_wake_enabled);
+	KUNIT_EXPECT_EQ(test, pm_ops.disable_irq_wake_calls, 4U);
+	KUNIT_EXPECT_EQ(test, pm_ops.power_on_calls, 1U);
+	KUNIT_EXPECT_EQ(test, pm_ops.enable_irq_calls, 4U);
+}
+#endif
+
 static struct kunit_case spihid_test_cases[] = {
 	KUNIT_CASE(spihid_test_bad_status),
 	KUNIT_CASE(spihid_test_later_get_bad_status),
@@ -768,6 +890,9 @@ static struct kunit_case spihid_test_cases[] = {
 	KUNIT_CASE(spihid_test_short_continuation),
 	KUNIT_CASE(spihid_test_tiny_reassembled_rejected),
 	KUNIT_CASE(spihid_test_booted_short_packet),
+#ifdef CONFIG_PM_SLEEP
+	KUNIT_CASE(spihid_test_pm_restore_vs_resume),
+#endif
 	{}
 };
 

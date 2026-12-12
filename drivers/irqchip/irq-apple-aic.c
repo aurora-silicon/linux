@@ -77,6 +77,8 @@
 #define AIC_INFO_NR_IRQ		GENMASK(15, 0)
 
 #define AIC_CONFIG		0x0010
+#define AIC_GLOBAL_CFG_WORDS	12
+#define AIC_MAX_SLEEP_CPUS	32U
 
 #define AIC_WHOAMI		0x2000
 #define AIC_EVENT		0x2004
@@ -499,9 +501,9 @@ struct aic_irq_chip {
 	/* AIC1: each line's target CPUs, which a firmware sleep's power cycle may take */
 	u32 *sleep_targets;
 	/* AIC1: the global registers the boot loader set (0x10..0x3c), lost the same way */
-	u32 sleep_globals[12];
+	u32 sleep_globals[AIC_GLOBAL_CFG_WORDS];
 	/* AIC1: each CPU block's first word, the CPU number WHOAMI reports there */
-	u32 sleep_cpu_ids[32];
+	u32 sleep_cpu_ids[AIC_MAX_SLEEP_CPUS];
 
 	struct aic_info info;
 };
@@ -528,6 +530,38 @@ static void aic_ic_write(struct aic_irq_chip *ic, u32 reg, u32 val)
 	writel_relaxed(val, ic->base + reg);
 }
 
+static void aic_v1_save_globals(struct aic_irq_chip *ic, u32 *globals, u32 *cpu_ids)
+{
+	u32 i;
+
+	for (i = 0; i < AIC_GLOBAL_CFG_WORDS; i++)
+		globals[i] = aic_ic_read(ic, AIC_CONFIG + i * 4);
+	for (i = 0; i < min(num_possible_cpus(), AIC_MAX_SLEEP_CPUS); i++)
+		cpu_ids[i] = aic_ic_read(ic, AIC_CPU_BLOCK(i));
+}
+
+static void aic_v1_restore_globals(struct aic_irq_chip *ic,
+				   const u32 *globals, const u32 *cpu_ids)
+{
+	u32 i;
+
+	/* Delivery as a whole first: with the configuration gone, no line reaches a CPU. */
+	for (i = 0; i < AIC_GLOBAL_CFG_WORDS; i++) {
+		u32 reg = AIC_CONFIG + i * 4;
+
+		if (aic_ic_read(ic, reg) != globals[i])
+			aic_ic_write(ic, reg, globals[i]);
+	}
+
+	/* The CPU numbers, before any CPU comes back up and reads its own */
+	for (i = 0; i < min(num_possible_cpus(), AIC_MAX_SLEEP_CPUS); i++) {
+		u32 reg = AIC_CPU_BLOCK(i);
+
+		if (aic_ic_read(ic, reg) != cpu_ids[i])
+			aic_ic_write(ic, reg, cpu_ids[i]);
+	}
+}
+
 /*
  * A sleep that a firmware engine finishes waits for the CPUs to stop, and a raised
  * line ends WFI even with interrupts off. Every line is masked for that last step.
@@ -549,10 +583,8 @@ void aic_sleep_mask_all(void)
 		for (i = 0; targets && i < ic->nr_irq; i++)
 			*targets++ = aic_ic_read(ic, ic->info.target_cpu + off + i * 4);
 	}
-	for (i = 0; ic->sleep_targets && i < ARRAY_SIZE(ic->sleep_globals); i++)
-		ic->sleep_globals[i] = aic_ic_read(ic, AIC_CONFIG + i * 4);
-	for (i = 0; ic->sleep_targets && i < min(num_possible_cpus(), 32U); i++)
-		ic->sleep_cpu_ids[i] = aic_ic_read(ic, AIC_CPU_BLOCK(i));
+	if (ic->sleep_targets)
+		aic_v1_save_globals(ic, ic->sleep_globals, ic->sleep_cpu_ids);
 }
 
 void aic_sleep_restore(void)
@@ -563,17 +595,8 @@ void aic_sleep_restore(void)
 	u32 *targets = ic->sleep_targets;
 	int die;
 
-	/* Delivery as a whole first: with the configuration gone, no line reaches a CPU. */
-	for (i = 0; targets && i < ARRAY_SIZE(ic->sleep_globals); i++) {
-		if (aic_ic_read(ic, AIC_CONFIG + i * 4) != ic->sleep_globals[i])
-			aic_ic_write(ic, AIC_CONFIG + i * 4, ic->sleep_globals[i]);
-	}
-
-	/* The CPU numbers, before any CPU comes back up and reads its own */
-	for (i = 0; targets && i < min(num_possible_cpus(), 32U); i++) {
-		if (aic_ic_read(ic, AIC_CPU_BLOCK(i)) != ic->sleep_cpu_ids[i])
-			aic_ic_write(ic, AIC_CPU_BLOCK(i), ic->sleep_cpu_ids[i]);
-	}
+	if (targets)
+		aic_v1_restore_globals(ic, ic->sleep_globals, ic->sleep_cpu_ids);
 
 	for (die = 0; die < ic->nr_die; die++, off += ic->info.die_stride) {
 		/* Targets first: an unmasked line with none goes nowhere. */
@@ -1329,6 +1352,10 @@ static struct {
 	u32 timeout;
 	u32 cluster_prio;
 	u32 *irq_cfg;
+	u32 globals[AIC_GLOBAL_CFG_WORDS];
+	u32 cpu_ids[AIC_MAX_SLEEP_CPUS];
+	u32 *target_cpu;
+	bool fw_suspend;
 	bool saved;
 	bool hibernation;
 } aic_sleep;
@@ -1338,17 +1365,27 @@ static int aic_syscore_suspend(void *data)
 	struct aic_irq_chip *ic = aic_irqc;
 	u32 die, i, off = 0;
 
-	if (!pm_suspend_via_firmware() && !aic_sleep.hibernation)
+	if (!(aic_sleep.fw_suspend && pm_suspend_via_firmware()) &&
+	    !READ_ONCE(aic_sleep.hibernation))
 		return 0;
 
-	aic_sleep.config = aic_ic_read(ic, AIC2_CONFIG);
-	aic_sleep.timeout = aic_ic_read(ic, AIC2_TIMEOUT);
-	aic_sleep.cluster_prio = aic_ic_read(ic, AIC2_CLUSTER_PRIO);
+	if (ic->info.version == 1) {
+		aic_v1_save_globals(ic, aic_sleep.globals, aic_sleep.cpu_ids);
+	} else {
+		aic_sleep.config = aic_ic_read(ic, AIC2_CONFIG);
+		aic_sleep.timeout = aic_ic_read(ic, AIC2_TIMEOUT);
+		aic_sleep.cluster_prio = aic_ic_read(ic, AIC2_CLUSTER_PRIO);
+	}
 
 	for (die = 0; die < ic->nr_die; die++) {
-		for (i = 0; i < ic->nr_irq; i++)
-			aic_sleep.irq_cfg[die * ic->nr_irq + i] =
-				aic_ic_read(ic, ic->info.irq_cfg + off + i * 4);
+		for (i = 0; i < ic->nr_irq; i++) {
+			if (ic->info.version == 1)
+				aic_sleep.target_cpu[die * ic->nr_irq + i] =
+					aic_ic_read(ic, ic->info.target_cpu + off + i * 4);
+			else
+				aic_sleep.irq_cfg[die * ic->nr_irq + i] =
+					aic_ic_read(ic, ic->info.irq_cfg + off + i * 4);
+		}
 		for (i = 0; i < BITS_TO_U32(ic->nr_irq); i++)
 			aic_ic_write(ic, ic->info.mask_set + off + i * 4, U32_MAX);
 		off += ic->info.die_stride;
@@ -1392,10 +1429,15 @@ static void aic_syscore_resume(void *data)
 	 * the global controller registers and the boot CPU's FIQ mask state.
 	 * Otherwise the suspend was refused and the controller stayed powered.
 	 */
-	if (pm_resume_via_firmware() || pm_hibernate_restored_cold()) {
-		aic_ic_write(ic, AIC2_TIMEOUT, aic_sleep.timeout);
-		aic_ic_write(ic, AIC2_CLUSTER_PRIO, aic_sleep.cluster_prio);
-		aic_ic_write(ic, AIC2_CONFIG, aic_sleep.config);
+	if ((aic_sleep.fw_suspend && pm_resume_via_firmware()) ||
+	    pm_hibernate_restored_cold() > 0) {
+		if (ic->info.version == 1) {
+			aic_v1_restore_globals(ic, aic_sleep.globals, aic_sleep.cpu_ids);
+		} else {
+			aic_ic_write(ic, AIC2_TIMEOUT, aic_sleep.timeout);
+			aic_ic_write(ic, AIC2_CLUSTER_PRIO, aic_sleep.cluster_prio);
+			aic_ic_write(ic, AIC2_CONFIG, aic_sleep.config);
+		}
 		aic_resume_boot_cpu();
 	}
 
@@ -1405,9 +1447,16 @@ static void aic_syscore_resume(void *data)
 			aic_ic_write(ic, ic->info.sw_clr + off + i * 4, U32_MAX);
 		}
 		for (i = 0; i < ic->nr_irq; i++) {
-			u32 saved = aic_sleep.irq_cfg[die * ic->nr_irq + i];
-			u32 reg = ic->info.irq_cfg + off + i * 4;
+			u32 saved, reg;
 			unsigned int virq;
+
+			if (ic->info.version == 1) {
+				saved = aic_sleep.target_cpu[die * ic->nr_irq + i];
+				reg = ic->info.target_cpu + off + i * 4;
+			} else {
+				saved = aic_sleep.irq_cfg[die * ic->nr_irq + i];
+				reg = ic->info.irq_cfg + off + i * 4;
+			}
 
 			if (aic_ic_read(ic, reg) != saved)
 				aic_ic_write(ic, reg, saved);
@@ -1446,16 +1495,29 @@ static struct syscore aic_syscore = {
 
 static void __init aic_sleep_init(struct aic_irq_chip *irqc)
 {
-	if (!irqc->info.fw_suspend ||
-	    (irqc->info.fw_suspend_described && !irqc->info.fw_suspend_described()))
+	bool fw_suspend = irqc->info.fw_suspend &&
+			  (!irqc->info.fw_suspend_described ||
+			   irqc->info.fw_suspend_described());
+
+	if (!fw_suspend && !IS_ENABLED(CONFIG_HIBERNATION))
 		return;
 
-	aic_sleep.irq_cfg = kcalloc(irqc->nr_die * irqc->nr_irq, sizeof(u32), GFP_KERNEL);
-	if (WARN_ON(!aic_sleep.irq_cfg))
-		return;
+	if (irqc->info.version == 1) {
+		aic_sleep.target_cpu = kcalloc(irqc->nr_die * irqc->nr_irq,
+					       sizeof(u32), GFP_KERNEL);
+		if (WARN_ON(!aic_sleep.target_cpu))
+			return;
+	} else {
+		aic_sleep.irq_cfg = kcalloc(irqc->nr_die * irqc->nr_irq,
+					    sizeof(u32), GFP_KERNEL);
+		if (WARN_ON(!aic_sleep.irq_cfg))
+			return;
+	}
 
+	aic_sleep.fw_suspend = fw_suspend;
 	register_syscore(&aic_syscore);
-	register_pm_notifier(&aic_pm_nb);
+	if (IS_ENABLED(CONFIG_HIBERNATION))
+		register_pm_notifier(&aic_pm_nb);
 }
 #else
 static void __init aic_sleep_init(struct aic_irq_chip *irqc)
