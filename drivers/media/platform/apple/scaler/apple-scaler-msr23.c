@@ -707,7 +707,7 @@ int msr23_check(const struct msr23_job *job)
 		const struct v4l2_ctrl_av1_film_grain *fg = &job->film_grain;
 		unsigned int i;
 
-		/* the AV1 ranges; the scaling points strictly increase (7.18.3.5) */
+		/* the AV1 ranges; the scaling points strictly increase (7.18.3.4) */
 		if (fg->ar_coeff_lag > 3 || fg->grain_scaling_minus_8 > 3 ||
 		    fg->ar_coeff_shift_minus_6 > 3 || fg->grain_scale_shift > 3 ||
 		    fg->num_y_points > V4L2_AV1_MAX_NUM_Y_POINTS ||
@@ -758,7 +758,7 @@ static s16 av1_gaussian(u16 *seed, unsigned int shift)
 	return av1_round2(msr23_av1_gaussian_seq[av1_get_random_number(11, seed)], shift);
 }
 
-/* AV1 7.18.3.5 scaling_lookup_init(), at 8 bits */
+/* AV1 7.18.3.4 scaling_lookup_init(), at 8 bits */
 static void av1_build_scaling_lut(const u8 *vals, const u8 *scales, u8 npts, u8 lut[256])
 {
 	unsigned int i, x;
@@ -771,7 +771,11 @@ static void av1_build_scaling_lut(const u8 *vals, const u8 *scales, u8 npts, u8 
 	for (i = 0; i + 1 < npts; i++) {
 		s32 dx = (s32)vals[i + 1] - (s32)vals[i];
 		s32 dy = (s32)scales[i + 1] - (s32)scales[i];
-		s32 delta = dx ? dy * ((65536 + (dx >> 1)) / dx) : 0;
+		s32 delta;
+
+		if (dx <= 0)
+			continue;
+		delta = dy * ((65536 + (dx >> 1)) / dx);
 
 		for (x = 0; x < (unsigned int)dx; x++) {
 			s32 v = (s32)scales[i] +

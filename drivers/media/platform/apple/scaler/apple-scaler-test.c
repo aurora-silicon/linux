@@ -2873,9 +2873,11 @@ static void asc_test_msr23_film_grain_scaling_lut(struct kunit *test)
 	fg->flags = V4L2_AV1_FILM_GRAIN_FLAG_APPLY_GRAIN;
 
 	/*
-	 * Verify AV1 7.18.3.5 fixed-point reciprocal slope + bias before shift:
-	 *  - Y: (0, 2) -> (2, 1) at x = 1 must round to 2 (not 1)
+	 * Verify AV1 7.18.3.4 fixed-point reciprocal slope + bias before shift:
+	 *  - Y:  (0, 2) -> (2, 1) at x = 1 must round to 2 (not 1)
 	 *  - Cb: (0, 0) -> (12, 1) at x = 6 must round to 0 (not 1)
+	 *  - Cr: (0, 2) -> (3, 0) at x = 1 exercises negative-numerator >> 16
+	 *        (delta = -43690, (1 * delta + 32768) >> 16 = -1 -> 2 - 1 = 1)
 	 */
 	fg->num_y_points = 2;
 	fg->point_y_value[0] = 0;
@@ -2889,6 +2891,12 @@ static void asc_test_msr23_film_grain_scaling_lut(struct kunit *test)
 	fg->point_cb_value[1] = 12;
 	fg->point_cb_scaling[1] = 1;
 
+	fg->num_cr_points = 2;
+	fg->point_cr_value[0] = 0;
+	fg->point_cr_scaling[0] = 2;
+	fg->point_cr_value[1] = 3;
+	fg->point_cr_scaling[1] = 0;
+
 	KUNIT_ASSERT_EQ(test, msr23_build(&job, img, &out), 0);
 
 	/* Y LUT word 0 packs entries 0..3; entry 1 is byte 1 */
@@ -2900,6 +2908,13 @@ static void asc_test_msr23_film_grain_scaling_lut(struct kunit *test)
 	/* Cb LUT word 1 packs entries 4..7; entry 6 is byte 2 */
 	w = msr23_word(img, T_MSR23_B4 + 0x6100 + 4);
 	KUNIT_EXPECT_EQ(test, (w >> 16) & 0xff, 0U);
+
+	/* Cr LUT word 0 packs entries 0..3; entry 1 is byte 1 */
+	w = msr23_word(img, T_MSR23_B4 + 0x6200);
+	KUNIT_EXPECT_EQ(test, (w >> 0) & 0xff, 2U);
+	KUNIT_EXPECT_EQ(test, (w >> 8) & 0xff, 1U);
+	KUNIT_EXPECT_EQ(test, (w >> 16) & 0xff, 1U);
+	KUNIT_EXPECT_EQ(test, (w >> 24) & 0xff, 0U);
 }
 
 static struct kunit_case asc_test_cases[] = {
