@@ -477,6 +477,31 @@ impl M5ComputeTimestamps {
     }
 }
 
+/// A last VM pin can drain deferred unmaps and GEM puts. Compute completions
+/// can hand it to the cleanup queue as soon as firmware ownership ends. Render
+/// must drop the pin synchronously before rehabilitating a drained pair.
+enum CommandPin {
+    Compute(crate::cleanup::Deferred<mmu::VmJobGuard>),
+    Render(mmu::VmJobGuard),
+}
+
+impl CommandPin {
+    fn new(guard: mmu::VmJobGuard, compute: bool) -> Result<Self> {
+        if compute {
+            Ok(Self::Compute(crate::cleanup::Deferred::new(guard)?))
+        } else {
+            Ok(Self::Render(guard))
+        }
+    }
+
+    fn quarantine(&self) {
+        match self {
+            Self::Compute(guard) => guard.quarantine(),
+            Self::Render(guard) => guard.quarantine(),
+        }
+    }
+}
+
 #[pin_data]
 pub(crate) struct Completion {
     status: Arc<VmStatus>,
@@ -484,7 +509,8 @@ pub(crate) struct Completion {
     // Present only when this command's public result may wait for a
     // predecessor's host writes. DRM credits must follow the terminal result.
     terminal: Option<UserFence<CompletionFence>>,
-    compute: Option<PooledTimestamps>,
+    // Cache growth and unmapping a rejected page can both sleep in reclaim.
+    compute: Option<crate::cleanup::Deferred<PooledTimestamps>>,
     #[pin]
     m5_compute: Mutex<Option<M5ComputeTimestamps>>,
     /// A compute command. M5 compute binds its timestamps at publication, so
@@ -497,7 +523,7 @@ pub(crate) struct Completion {
     usage: Arc<crate::usage::Lane<Arc<crate::usage::Client>>>,
     sources: Option<Arc<super::sync_input::Sources>>,
     #[pin]
-    vm_job: Mutex<Option<mmu::VmJobGuard>>,
+    vm_job: Mutex<Option<CommandPin>>,
     #[pin]
     render: Mutex<Option<super::queue::admission::RenderLease>>,
     signalled: AtomicBool,
@@ -562,10 +588,12 @@ impl Completion {
             host_predecessors,
             has_outputs,
         )?;
+        let vm_job = CommandPin::new(vm_job, compute)?;
         // M5 compute binds its timestamp pair in its physical queue's page at publication.
         let is_compute = compute;
         let compute = if compute && !context.is_m5() {
-            Some(context.compute_timestamps().take(dev, context.vm())?)
+            let page = context.compute_timestamps().take(dev, context.vm())?;
+            Some(crate::cleanup::Deferred::new(page)?)
         } else {
             None
         };
@@ -1016,8 +1044,8 @@ impl Completion {
         }
     }
 
-    /// An exact whole-pair drain or processor stop allows rehabilitation. The
-    /// VM pin goes first; the still-held lease excludes reuse until both settle.
+    /// An exact whole-pair drain or processor stop allows rehabilitation. A
+    /// render's VM pin goes first, while its lease still excludes reuse.
     pub(crate) fn release_after_retirement(&self) {
         if let Some(sources) = &self.sources {
             sources.release();
@@ -1045,9 +1073,9 @@ impl Completion {
         drop(self.vm_job.lock().take());
     }
 
-    /// Exact retirement permits the physical lease and VM pin to be released
-    /// before waking userspace. A failure fence alone never establishes this.
-    /// Returns true if this call claimed signalling and released healthy pins.
+    /// Exact retirement permits the physical lease to be returned and compute
+    /// VM cleanup queued before waking userspace. A failure fence alone never
+    /// establishes this. Returns true if this call claimed signalling.
     #[track_caller]
     pub(crate) fn complete(&self, result: Result<[u64; 4]>) -> bool {
         // M5 compute feeds the refill detector only from its exact execution record

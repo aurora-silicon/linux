@@ -19,8 +19,10 @@ test sets. The slot comes back once the witness released the pair, and not
 before it; a drained command still gives its VM pin back before its slot
 returns; the last lease ends a quarantine whose pair drained while leases were
 left; a failure after the witness is not covered by it; a witness of a pair
-that was never quarantined changes nothing. --mutation removes one part of
-that and must fail.
+that was never quarantined changes nothing. Compute has no render lease.
+Pause its cleanup worker to check that retirement can signal while destruction
+of the last VM pin is blocked and that failure alone cannot queue that pin.
+--mutation removes one part of that and must fail.
 """
 from pathlib import Path
 import argparse
@@ -78,6 +80,12 @@ def fixture():
     ordered(item(completion, 'fn complete_with_compute('),
             'if self.signalled.swap(true, Ordering::AcqRel) {\n            return false;\n        }',
             'self.release_healthy();')
+    ordered(item(completion, 'impl Completion {'),
+            'let vm_job = CommandPin::new(vm_job, compute)?;',
+            'let page = context.compute_timestamps().take(dev, context.vm())?;',
+            'Some(crate::cleanup::Deferred::new(page)?)',
+            'vm_job <- new_mutex!(Some(vm_job),')
+    assert 'compute: Option<crate::cleanup::Deferred<PooledTimestamps>>' in completion
     # The drain release runs once the drain proof, event service and accounting passed.
     ordered(item(settle, 'fn drain_render_slot('), 'pair.firmware_drained(host)', 'self.service_runtime_events(deferred)',
             'pair.account_drained(host)', 'self.release_drained_render(slot, deferred)')
@@ -101,7 +109,7 @@ def fixture():
         'pub(crate) fn rehabilitate_after_processor_stop(', 'pub(crate) fn rehabilitate_after_firmware_drain('])
     command = '\n'.join(item(completion, name) for name in [
         'pub(crate) fn quarantine_render(', 'pub(crate) fn release_after_retirement(', 'fn release_healthy(',
-        'pub(crate) fn fail_unpublished(', 'pub(crate) fn fail_while_owned('])
+        'pub(crate) fn retains_vm(', 'pub(crate) fn fail_unpublished(', 'pub(crate) fn fail_while_owned('])
     pair = '\n'.join(item(render, name) for name in [
         'pub(crate) fn quarantine(\n', 'pub(crate) fn release_witnessed('])
     kunit = item(admission, 'fn a_drained_pair_ends_a_quarantine_no_lease_is_left_to_end(')
@@ -177,11 +185,38 @@ impl Drop for VmJobGuard {
     }
 }
 
+mod mmu { pub use crate::VmJobGuard; }
+mod cleanup {
+    use std::cell::RefCell;
+    thread_local! {
+        static WORK: RefCell<Vec<Box<dyn FnOnce()>>> = RefCell::new(Vec::new());
+    }
+    pub struct Deferred<T: 'static>(Option<T>);
+    impl<T> Deferred<T> {
+        pub fn new(value: T) -> crate::Result<Self> { Ok(Self(Some(value))) }
+    }
+    impl<T> std::ops::Deref for Deferred<T> {
+        type Target = T;
+        fn deref(&self) -> &T { self.0.as_ref().unwrap() }
+    }
+    impl<T> Drop for Deferred<T> {
+        fn drop(&mut self) {
+            let value = self.0.take().unwrap();
+            WORK.with(|work| work.borrow_mut().push(Box::new(move || drop(value))));
+        }
+    }
+    pub fn pending() -> usize { WORK.with(|work| work.borrow().len()) }
+    pub fn drain() {
+        for item in WORK.with(|work| work.take()) { item(); }
+    }
+}
+''' + item(completion, 'enum CommandPin {') + '\n' + item(completion, 'impl CommandPin {') + r'''
+
 pub struct Completion {
     status: Arc<Status>,
     output: Output,
     sources: Option<Arc<Sources>>,
-    vm_job: Mutex<Option<VmJobGuard>>,
+    vm_job: Mutex<Option<CommandPin>>,
     render: Mutex<Option<RenderLease>>,
     is_compute: bool,
     signalled: AtomicBool,
@@ -309,13 +344,19 @@ fn lease(pool: &Arc<Pool>, owner: u64) -> RenderLease {
 }
 struct Command { completion: Arc<Completion>, pin: Arc<Mutex<Option<bool>>>, vm: Arc<AtomicBool> }
 fn command(pool: &Arc<Pool>, lease: RenderLease) -> Command {
+    make_command(pool, Some(lease))
+}
+fn make_command(pool: &Arc<Pool>, lease: Option<RenderLease>) -> Command {
     let pin = Arc::new(Mutex::new(None));
     let vm = Arc::new(AtomicBool::new(false));
-    let guard = VmJobGuard { pool: pool.clone(), slot: lease.slot(), quarantined: pin.clone(), vm: vm.clone() };
+    let slot = lease.as_ref().map_or(0, RenderLease::slot);
+    let compute = lease.is_none();
+    let guard = VmJobGuard { pool: pool.clone(), slot, quarantined: pin.clone(), vm: vm.clone() };
+    let guard = CommandPin::new(guard, compute).unwrap();
     let completion = Arc::new(Completion {
         status: Arc::new(Status), output: Output, sources: Some(Arc::new(Sources)),
-        vm_job: Mutex::new(Some(guard)), render: Mutex::new(Some(lease)),
-        is_compute: false,
+        vm_job: Mutex::new(Some(guard)), render: Mutex::new(lease),
+        is_compute: compute,
         signalled: AtomicBool::new(false), accepted: AtomicBool::new(true), spared: AtomicBool::new(false),
         result: Mutex::new(None),
     });
@@ -474,7 +515,43 @@ fn unquarantined_witness() {
     assert!(!quarantined(&pool, slot));
 }
 
+fn compute_cleanup() {
+    let pool = pool();
+    for failed in [false, true] {
+        let command = make_command(&pool, None);
+        let completion = command.completion.clone();
+        if failed {
+            Deferred::Unpublished(completion, ECANCELED).finish();
+            assert_eq!(result(&command), Some(Err(ECANCELED)));
+        } else {
+            Deferred::RetiredCompute(completion, TICKS, None).finish();
+            assert_eq!(result(&command), Some(Ok(TICKS)));
+        }
+        assert!(!command.completion.retains_vm());
+        assert_eq!(*command.pin.lock(), None, "no VM teardown on the signalling thread");
+        assert_eq!(cleanup::pending(), 1);
+        cleanup::drain();
+        assert_eq!(*command.pin.lock(), Some(false));
+    }
+
+    let command = make_command(&pool, None);
+    Deferred::FailedOwned(command.completion.clone(), EIO).finish();
+    assert_eq!(result(&command), Some(Err(EIO)));
+    assert!(command.vm.load(SeqCst), "quarantine precedes the error signal");
+    assert!(command.completion.retains_vm(), "firmware still owns the failed command");
+    assert_eq!(cleanup::pending(), 0, "no cleanup without a release witness");
+    Deferred::Release(command.completion.clone()).finish();
+    Deferred::Release(command.completion.clone()).finish();
+    assert!(!command.completion.retains_vm());
+    assert_eq!(*command.pin.lock(), None);
+    assert_eq!(cleanup::pending(), 1, "a repeated witness cannot queue the pin again");
+    cleanup::drain();
+    assert_eq!(*command.pin.lock(), Some(false));
+    assert_eq!(result(&command), Some(Err(EIO)));
+}
+
 fn main() {
+    compute_cleanup();
     watchdog_expiry();
     drained_command();
     witness_before_the_retirement();
@@ -489,6 +566,10 @@ fn main() {
 
 # Each removes one part of the rule and must fail.
 MUTATIONS = {
+    'inline-compute-release': [('Ok(Self::Compute(crate::cleanup::Deferred::new(guard)?))',
+                                'Ok(Self::Render(guard))')],
+    'early-compute-release': [('            guard.quarantine();\n        }\n        if self.spared()',
+                               '            guard.quarantine();\n        }\n        if self.is_compute { self.release_healthy(); }\n        if self.spared()')],
     # The old behaviour: only a lease ends a quarantine.
     'no-drain-release': [('        if released {\n            self.queues.admission.pair_drained(slot);\n        }\n', '')],
     'without-witness': [('|| !self.firmware_drained(host)? {\n            return Ok(false);',

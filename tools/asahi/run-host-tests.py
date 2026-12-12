@@ -989,7 +989,8 @@ ASAHI_TESTS = {
     # no-drain-release is the old rule: only a lease ends a slot's quarantine.
     'g17-quarantine-drain-tests.py': [([], PASS)]
         + mutations('--mutation', ('no-drain-release', 'without-witness', 'ignore-leases', 'no-last-lease',
-                                   'witness-covers-later-failure', 'unquarantined-drain'), []),
+                                   'witness-covers-later-failure', 'unquarantined-drain',
+                                   'inline-compute-release', 'early-compute-release'), []),
     'g17-render-owed-stamp-tests.py': [([], PASS)]
         + mutations('--mutation', ('head-includes-owed', 'head-includes-executed', 'head-includes-parked',
                                    'head-suppresses-live', 'note-front-only', 'waiting-front-only',
