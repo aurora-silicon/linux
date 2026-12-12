@@ -3410,7 +3410,7 @@ pub(crate) const J700_26B123: Board = Board {
     register_windows: &J700_REGISTER_WINDOWS,
     register_slot_flags: Some(&J700_HW_REGISTER_SLOT_FLAGS),
     min_parameter_buffer: (super::target::min_parameter_buffer_pages(1) << 15) as u32,
-    render_pool: (0x10_0000, 1 << 31),
+    render_pool: (0x10_0000, 1 << 30),
     controller_defaults: None,
     idle_standby_us: None,
     mcc_mask: Some(1),
