@@ -984,9 +984,9 @@ impl WorkQueue::ver {
         let mut prio = *raw::PRIORITY.get(priority as usize).ok_or(EINVAL)?;
 
         let _ = cfg;
-        #[ver(G == G14X)]
+        #[ver(G == G13 || G == G14X)]
         let preempt_auto = true;
-        #[ver(G != G14X)]
+        #[ver(G != G13 && G != G14X)]
         let preempt_auto = false;
         let preempt = match module_parameters::compute_preempt.value() {
             -1 => preempt_auto || debug_enabled(DebugFlags::Debug0),
