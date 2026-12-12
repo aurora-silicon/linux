@@ -1339,7 +1339,8 @@ static int apple_pmgr_ps_probe_with_regmap(struct platform_device *pdev,
 	resource_size_t bridge;
 	int ret;
 	const char *name;
-	bool active, t8132, strict_state = false, raised_cold = false;
+	bool active, t8132, strict_state = false;
+	bool raised_cold = false, genpd_initialized = false;
 	struct device_node *tvm;
 
 	t8132 = of_device_is_compatible(node, "apple,t8132-pmgr-pwrstate");
@@ -1542,20 +1543,21 @@ static int apple_pmgr_ps_probe_with_regmap(struct platform_device *pdev,
 	ret = pm_genpd_init(&ps->genpd, NULL, !active);
 	if (ret < 0) {
 		dev_err(dev, "pm_genpd_init failed\n");
-		goto err_parents;
+		goto err_restore;
 	}
+	genpd_initialized = true;
 	WRITE_ONCE(apple_pmgr_genpd_runtime_suspend, ps->genpd.domain.ops.runtime_suspend);
 
 	if (!parents) {
 		ret = apple_pmgr_ps_hold_parents(ps, active, &parents);
 		if (ret < 0)
-			goto err_remove_domain;
+			goto err_restore;
 	}
 
 	ret = of_genpd_add_subdomains(node, &ps->genpd);
 	if (ret < 0) {
 		ret = dev_err_probe(dev, ret, "failed to add to parent power domains\n");
-		goto err_remove_domain;
+		goto err_restore;
 	}
 
 	/* The subdomain links hold the parents now. */
@@ -1565,7 +1567,7 @@ static int apple_pmgr_ps_probe_with_regmap(struct platform_device *pdev,
 	ret = of_genpd_add_provider_simple(node, &ps->genpd);
 	if (ret < 0) {
 		dev_err(dev, "of_genpd_add_provider_simple failed\n");
-		goto err_remove_domain;
+		goto err_restore;
 	}
 
 	/*
@@ -1589,19 +1591,14 @@ static int apple_pmgr_ps_probe_with_regmap(struct platform_device *pdev,
 	return 0;
 err_remove:
 	of_genpd_del_provider(node);
-err_remove_domain:
-	if (raised_cold) {
-		apple_pmgr_ps_set(&ps->genpd,
-				  FIELD_GET(APPLE_PMGR_PS_TARGET, ps->census_reg),
-				  false);
-		raised_cold = false;
-	}
-	pm_genpd_remove(&ps->genpd);
-err_parents:
+err_restore:
+	/* Restore before dropping the subdomain links or temporary parent votes. */
 	if (raised_cold)
 		apple_pmgr_ps_set(&ps->genpd,
 				  FIELD_GET(APPLE_PMGR_PS_TARGET, ps->census_reg),
 				  false);
+	if (genpd_initialized)
+		pm_genpd_remove(&ps->genpd);
 	apple_pmgr_ps_release_parents(parents);
 	return ret;
 }
