@@ -5710,6 +5710,7 @@ struct QueueInner {
     /// (`sibling_claim_at_kick`); given back once the backlog is empty.
     sibling_claim: Option<QuotaClaim>,
     last_was_compute: bool,
+    wait_burst: WaitBurst,
     /// Per compute channel, the QID and kick timestamp of its last kick (after a GPU recovery,
     /// of its newest kick the recovery left running, `keep_surviving_kicks`).
     last_comp_kick: [Option<(u32, u64)>; COMPUTE_CHANNELS_MAX],
@@ -5755,6 +5756,29 @@ struct QueueInner {
 
 // SAFETY: pointers refer to pinned GEM shmem vmaps owned by `Queue` for its lifetime.
 unsafe impl Send for QueueInner {}
+
+// Match the burst window of drm/asahi's wait_hint.rs. Count only this
+// queue's inline submissions under its existing lock, so independent
+// paced clients cannot combine into a burst.
+#[derive(Default)]
+struct WaitBurst {
+    last_ns: u64,
+    gaps: u8,
+}
+
+impl WaitBurst {
+    fn note(&mut self, now: u64) -> bool {
+        const MAX_GAP_NS: u64 = 4_000_000;
+        const BURST_GAPS: u8 = 8;
+        self.gaps = if self.last_ns != 0 && now.wrapping_sub(self.last_ns) <= MAX_GAP_NS {
+            self.gaps.saturating_add(1)
+        } else {
+            0
+        };
+        self.last_ns = now;
+        self.gaps >= BURST_GAPS
+    }
+}
 
 impl QueueInner {
     /// Whether any lane holds kept work.
@@ -7042,6 +7066,7 @@ impl Queue {
                     sksm_render_claim: None,
                     sibling_claim: None,
                     last_was_compute: true,
+                    wait_burst: WaitBurst::default(),
                     last_comp_kick: [None; COMPUTE_CHANNELS_MAX],
                     last_fs_kick: [None; RENDER_PAIRS_MAX],
                     render_live,
@@ -7841,7 +7866,7 @@ impl Queue {
         }
         self.kick_core(
             ddev,
-            Some(prod_bytes),
+            Some((prod_bytes, file)),
             &mut fw_waits,
             waits,
             inputs,
@@ -7940,7 +7965,7 @@ impl Queue {
         })
     }
 
-    /// Publish a kick's commands: the ring's up to `ring_prod`, for a KICK, or with `None` those
+    /// Publish a kick's commands: the ring up to the caller's producer, for a KICK, or with `None` those
     /// of a lane's oldest kept part once it waits for nothing (`publish_backlog`). A KICK's
     /// command that has to wait (for `waits`, another VM's Classic work holding the shared slot,
     /// the graph of its SKSM queue's first compute or render command the worker builds,
@@ -7951,7 +7976,7 @@ impl Queue {
     fn kick_core(
         &self,
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
-        ring_prod: Option<u32>,
+        submission: Option<(u32, &kernel::drm::File<AuroraFile>)>,
         fw_waits: &mut FwWaits,
         waits: KVec<Fence>,
         inputs: KVec<Fence>,
@@ -7959,6 +7984,7 @@ impl Queue {
         out: &mut OutFenceLease<'_>,
         resumed: bool,
     ) -> Result<Next> {
+        let ring_prod = submission.map(|(prod, _)| prod);
         /* Bound on the waits below on this queue's own work (installs, WorkNodes, admission). */
         let wait_ms = self.wait_timeout_ms();
 
@@ -11487,6 +11513,14 @@ impl Queue {
                 return Ok(Next::Done);
             }
         }
+        let burst = cfg!(CONFIG_UCLAMP_TASK)
+            && submission.is_some()
+            && !resumed
+            && kept.is_none()
+            && res.is_ok()
+            && kick_index == 1
+            && outputs.len != 0
+            && g.wait_burst.note(shim::timer_ns());
         drop(g);
         if let Some(kept) = kept {
             return self.kept_outputs(kept, resumed || last_fence.is_some(), outputs, out);
@@ -11561,6 +11595,13 @@ impl Queue {
             }
         };
         outputs.attach(final_fence)?;
+        // As in drm/asahi, request half capacity for blocking syncobj
+        // waits for eight milliseconds. Never renew for an aggregate.
+        if burst && n == 1 {
+            if let Some((_, file)) = submission {
+                file.set_syncobj_wait_hint(512, 8);
+            }
+        }
         Ok(Next::Done)
     }
 
