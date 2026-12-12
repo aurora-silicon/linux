@@ -104,7 +104,13 @@ static struct cft_ctx *cft_setup(struct kunit *test,
 		hrtimer_cancel(&prev->priv->verify_timer);
 		ctx->priv->cpu_dev = prev->priv->cpu_dev;
 	} else {
-		ctx->priv->cpu_dev = kunit_device_register(test, "apple-cpufreq-test");
+		static atomic_t device_id = ATOMIC_INIT(0);
+		char name[32];
+
+		/* The previous driver's kobject may still be awaiting release. */
+		snprintf(name, sizeof(name), "apple-cpufreq-test-%u",
+			 atomic_inc_return(&device_id));
+		ctx->priv->cpu_dev = kunit_device_register(test, name);
 	}
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ctx->priv->cpu_dev);
 	cft_priv_init(ctx->priv, ctx->regs, info, pstate);
