@@ -792,6 +792,32 @@ static void macsmc_wktp_quarantined_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->calls, 0U);
 }
 
+static void macsmc_atomic_after_fault_test(struct kunit *test)
+{
+	struct macsmc_test_context *ctx = test->priv;
+
+	ctx->result = 1;
+
+	/* Without a fault: notifications are turned off, then atomic mode. */
+	KUNIT_EXPECT_EQ(test, apple_smc_enter_atomic(&ctx->smc), 0);
+	KUNIT_EXPECT_TRUE(test, ctx->smc.atomic_mode);
+	KUNIT_ASSERT_EQ(test, ctx->seen_count, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->seen[0], (u32)0);
+
+	/* A protocol fault refuses commands, but power-off still gets atomic mode. */
+	ctx->smc.atomic_mode = false;
+	ctx->seen_count = 0;
+	ctx->smc.saved_enabled = true;
+	ctx->smc.saved_fault = -EPROTO;
+	KUNIT_EXPECT_EQ(test, apple_smc_enter_atomic(&ctx->smc), 0);
+	KUNIT_EXPECT_TRUE(test, ctx->smc.atomic_mode);
+	KUNIT_EXPECT_EQ(test, ctx->seen_count, 0U);
+	/* Ordinary commands stay refused. */
+	KUNIT_EXPECT_EQ(test, apple_smc_write_u32(&ctx->smc, SMC_KEY(MBSE), SMC_KEY(offw)),
+			-EPROTO);
+	KUNIT_EXPECT_EQ(test, ctx->seen_count, 0U);
+}
+
 static void macsmc_saved_late_notice_test(struct kunit *test)
 {
 	static const char t8132_compat[] = "apple,t8132-smc\0apple,t8103-smc";
@@ -995,6 +1021,7 @@ static struct kunit_case macsmc_parser_cases[] = {
 	KUNIT_CASE(macsmc_stale_rtc_record_test),
 	KUNIT_CASE(macsmc_dark_reentry_abort_test),
 	KUNIT_CASE(macsmc_wktp_quarantined_test),
+	KUNIT_CASE(macsmc_atomic_after_fault_test),
 	KUNIT_CASE(macsmc_saved_late_notice_test),
 	KUNIT_CASE(macsmc_telemetry_only_test),
 	{}
