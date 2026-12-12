@@ -1695,6 +1695,11 @@ impl Queue {
                     let observed = front.observed.map(|record| record.timestamps);
                     let producers = packet.check_firmware_producers();
                     let failed = producers.is_err();
+                    // Keep the active packet if recording its failure fails.
+                    // A deferred result would already let it signal off-lock.
+                    if failed {
+                        self.note_pending_failed(&packet)?;
+                    }
                     defer(match producers {
                         Ok(()) if self.graph.m5 => Deferred::RetiredCompute(
                             completion,
@@ -1704,9 +1709,6 @@ impl Queue {
                         Ok(()) => Deferred::Retired(completion, Ok([timestamps[0], timestamps[1], 0, 0])),
                         Err(error) => Deferred::Retired(completion, Err(error)),
                     })?;
-                    if failed {
-                        self.note_pending_failed(&packet);
-                    }
                     self.retire_pending = false;
                     if let Some([start, end]) = execution {
                         self.heavy_run = crate::g17::pairs::heavy_run(self.heavy_run, start, end);
@@ -1886,7 +1888,7 @@ impl Queue {
             if self.replay_retirement {
                 self.replays.push(packet).map_err(|_| EIO)?;
             } else if self.spared_deferred {
-                self.note_pending_failed(&packet);
+                self.note_pending_failed(&packet)?;
                 defer(Deferred::Retired(completion, Err(ENODATA)))?;
             } else {
                 defer(Deferred::Release(completion))?;
@@ -1943,7 +1945,7 @@ impl Queue {
     /// `Deferred::Retired` signal is still queued, so same-pass consumers defer
     /// until the error status is visible on its fence without retaining `Packet`
     /// or `Context`.
-    pub(crate) fn note_pending_failed(&mut self, packet: &Packet) {
+    pub(crate) fn note_pending_failed(&mut self, packet: &Packet) -> Result {
         let mut i = 0;
         while i < self.pending_failed.len() {
             if crate::g17::job::fence_status(&self.pending_failed[i].1) != 0 {
@@ -1952,10 +1954,16 @@ impl Queue {
                 i += 1;
             }
         }
-        let _ = self.pending_failed.push(
-            (packet.order.sequence, packet.completion.fence()),
-            GFP_KERNEL,
-        );
+        // A refused collector leaves the packet on its queue. Retrying
+        // that exact command needs no second note. Overlapping collectors
+        // can exceed the single ring of storage prepared by SUBMIT.
+        if !self.pending_failed.iter().any(|(sequence, _)| *sequence == packet.order.sequence) {
+            self.pending_failed.push(
+                (packet.order.sequence, packet.completion.fence()),
+                GFP_NOWAIT,
+            )?;
+        }
+        Ok(())
     }
 
     /// Drop the witnessed owner only after either publication retained it or

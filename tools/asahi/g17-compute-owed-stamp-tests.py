@@ -160,6 +160,7 @@ use retirement::{Cursors, Observation, Recordless, Ticket, IN_FLIGHT};
 
 pub struct Flags;
 pub const GFP_KERNEL: Flags = Flags;
+pub const GFP_NOWAIT: Flags = Flags;
 pub struct KVec<T>(Vec<T>);
 impl<T> KVec<T> {
     fn with_capacity(capacity: usize, _: Flags) -> Result<Self> { Ok(Self(Vec::with_capacity(capacity))) }
@@ -876,8 +877,8 @@ MUTATIONS = {
                       '        if false {\n            // Owed stamps come without a completion event')],
     # A failed command leaves the ring unnoted, stays noted after its fence signalled, or
     # outlives its owner.
-    'failed-unnoted': [('if failed {\n                        self.note_pending_failed(&packet);', 'if false {\n                        self.note_pending_failed(&packet);')],
-    'succeeded-noted': [('if failed {\n                        self.note_pending_failed(&packet);', 'if true {\n                        self.note_pending_failed(&packet);')],
+    'failed-unnoted': [('if failed {\n                        self.note_pending_failed(&packet)?;', 'if false {\n                        self.note_pending_failed(&packet)?;')],
+    'succeeded-noted': [('if failed {\n                        self.note_pending_failed(&packet)?;', 'if true {\n                        self.note_pending_failed(&packet)?;')],
     'signalled-kept': [('if crate::g17::job::fence_status(&self.pending_failed[i].1) != 0 {', 'if false {')],
     'owner-keeps-failures': [('        self.pending_failed.clear();\n        if stamp_released_at {', '        if stamp_released_at {')],
     # A recordless retirement's synthesized envelope counts as an execution.

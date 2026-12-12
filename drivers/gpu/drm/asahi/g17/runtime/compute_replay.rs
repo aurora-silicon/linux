@@ -212,7 +212,7 @@ impl Firmware {
                             if !packet.completion.guilty() {
                                 packet.completion.classify(recovery::Class::Spared);
                             }
-                            queue.note_pending_failed(&packet);
+                            queue.note_pending_failed(&packet)?;
                             deferred.push(Deferred::Retired(
                                 packet.completion.clone(),
                                 Err(ENODATA),
