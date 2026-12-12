@@ -47,12 +47,25 @@ def build_source(mutation: str | None) -> str:
     prime_c = PRIME_C.read_text()
     drm_c = DRM_C.read_text()
 
+    ttm_c = DRM_C.with_name("nouveau_ttm.c").read_text()
+    mem_c = DRM_C.with_name("nouveau_mem.c").read_text()
+    fn_release = extract_function(ttm_c, "nouveau_ttm_release")
+    fn_mem_fini = extract_function(mem_c, "nouveau_mem_fini")
     fini = extract_function(drm_c, "nouveau_drm_device_fini")
     if fini.index("nouveau_cli_fini(cli)") > fini.index("nouveau_ttm_fini(drm)"):
         raise RuntimeError("client UVMM outlives TTM")
 
-    if fini.index("gp100_clk_quiesce") > fini.index("nouveau_accel_fini"):
+    if fini.index("nouveau_drm_quiesce_pollers") > fini.index("nouveau_accel_fini"):
         raise RuntimeError("clock polling survives fence teardown")
+    stop = extract_function(drm_c, "nouveau_drm_quiesce_pollers")
+    if "gp100_clk_quiesce" not in stop:
+        raise RuntimeError("clock poller not drained")
+    init = extract_function(drm_c, "nouveau_drm_device_init")
+    probe = extract_function(drm_c, "nouveau_drm_probe")
+    for label in ("fail_dispinit", "fail_dispctor", "fail_bios", "fail_ttm", "fail_wq", "fail_drm"):
+        fn = probe if label == "fail_drm" else init
+        if not re.search(r"nouveau_drm_quiesce_pollers\(drm\);\s+goto " + label + ";", fn):
+            raise RuntimeError(f"running clock at {label}")
     subdev = DRM_C.parent / "nvkm/subdev"
     clk_c = (subdev / "clk/gp100.c").read_text()
     fn_lost = extract_function(clk_c, "gp100_clk_device_lost")
@@ -72,14 +85,32 @@ def build_source(mutation: str | None) -> str:
     fn_vm_access = extract_function(gem_c, "nouveau_ttm_vm_access")
     fn_gem_mmap = extract_function(gem_c, "nouveau_gem_object_mmap")
     fn_gem_del = extract_function(gem_c, "nouveau_gem_object_del")
+    fn_open = extract_function(gem_c, "nouveau_gem_object_open")
     fn_gem_close = extract_function(gem_c, "nouveau_gem_object_close")
+    fn_vmap = extract_function(gem_c, "nouveau_gem_object_vmap")
+    fn_unmap = extract_function(prime_c, "nouveau_prime_unmap")
+    pool_c = (DRM_C.parent.parent / "ttm/ttm_pool.c").read_text()
+    fn_pool = extract_function(pool_c, "ttm_pool_unmap_dma")
+    if fini.index("ttm_device_disable_swapout") > fini.index("nouveau_accel_fini"):
+        raise RuntimeError("global reclaim can race with channel teardown")
+    detach = extract_function(ttm_c, "nouveau_ttm_fini")
+    if "ttm_device_clear_dma_mappings" in detach:
+        raise RuntimeError("cannot recycle pinned pages during unplug")
+    for unmap in ("nouveau_prime_unmap_all", "nouveau_sgdma_unmap_all"):
+        if detach.index(unmap) > detach.index("drm->ttm.detached = true"):
+            raise RuntimeError("DMA must stop before NVKM destruction")
     fn_prime_pin = extract_function(prime_c, "nouveau_gem_prime_pin")
     fn_prime_unpin = extract_function(prime_c, "nouveau_gem_prime_unpin")
 
     if "nvkm_device_mark_gone(device);" not in intr_c or "WARN_ON(nvkm_rd32(device, 0x000000)" in intr_c:
         raise RuntimeError("intr.c missing clean gone handling")
-    if "unmap_mapping_range(drm->dev->anon_inode->i_mapping, 0, 0, 1);" not in drm_c:
-        raise RuntimeError("nouveau_drm.c missing unmap_mapping_range on remove")
+    remove = extract_function(drm_c, "nouveau_drm_device_remove")
+    if remove.index("drm_dev_unplug") > remove.index("nouveau_drm_device_fini"):
+        raise RuntimeError("unplug must drain hardware access before teardown")
+    if "drmm_add_action(dev, nouveau_ttm_release, drm)" not in ttm_c:
+        raise RuntimeError("TTM managers must survive until final DRM release")
+    if "ttm_device_fini" in extract_function(ttm_c, "nouveau_ttm_fini"):
+        raise RuntimeError("TTM device destroyed on PCI removal")
 
     if mutation == "drop-disconnected-cb":
         fn_gone = fn_gone.replace(
@@ -118,8 +149,16 @@ def build_source(mutation: str | None) -> str:
             "dev_index = 42;\n\tif (0) {",
         )
     elif mutation == "skip-ttm-drain":
-        fn_gem_del = fn_gem_del.replace("if (refcount_inc_not_zero(&life->users)) {",
-                                        "if (0 && refcount_inc_not_zero(&life->users)) {")
+        fn_release = fn_release.replace("drain_workqueue(drm->ttm.bdev.wq);",
+                                        "if (0) drain_workqueue(drm->ttm.bdev.wq);")
+    elif mutation == "double-dma-unmap":
+        fn_pool = fn_pool.replace("tt->dma_address = NULL;", "")
+    elif mutation == "keep-import-sg":
+        fn_unmap = fn_unmap.replace("bo->ttm->sg = NULL;", "(void)bo->ttm;")
+    elif mutation == "vmap-after-unplug":
+        fn_vmap = fn_vmap.replace("if (!drm_dev_enter(gem->dev, &idx))", "if ((idx = 42, 0))")
+    elif mutation == "touch-detached-mmu":
+        fn_mem_fini = fn_mem_fini.replace("!mem->drm->ttm.detached && ", "")
     elif mutation == "always-read-boot0":
         fn_intr = fn_intr.replace(
             "if (unlikely(all_ones) && nvkm_rd32(device, 0x000000) == 0xffffffff) {",
@@ -388,15 +427,18 @@ struct drm_gem_object {{
 	struct drm_device *dev;
 	struct dma_resv *resv;
 	bool imported;
+	void *import_attach;
 }};
 
 struct ttm_device {{
+	int *wq;
 	struct nouveau_drm *drm;
 }};
 
 struct ttm_buffer_object {{
 	struct drm_gem_object base;
 	struct ttm_device *bdev;
+	struct ttm_tt *ttm;
 	void *sg;
 }};
 
@@ -409,19 +451,26 @@ struct nvkm_fb {{
 }};
 
 struct nouveau_drm {{
+	struct nvkm_device *nvkm;
 	struct drm_device *dev;
 	struct nvkm_fb *fb;
 	bool freed;
+	int client_mutex;
+	struct {{ struct {{ int vmm; }} vmm; }} client;
+	struct {{
+		struct ttm_device bdev;
+		bool detached;
+		int io_reserve_mutex;
+	}} ttm;
 }};
 
-struct nouveau_ttm_lifetime {{ int users, idle; }};
-static bool refcount_inc_not_zero(int *n) {{ if (!*n) return false; ++*n; return true; }}
-static bool refcount_dec_and_test(int *n) {{ return --*n == 0; }}
-static void complete(int *done) {{ ++*done; }}
-static bool stop_ttm;
+struct nouveau_mem {{
+	struct nouveau_drm *drm;
+	int vma[2], mem;
+}};
+
 struct nouveau_bo {{
 	struct ttm_buffer_object bo;
-	struct nouveau_ttm_lifetime *ttm_lifetime;
 	u32 valid_domains;
 	bool no_share;
 	struct drm_gem_object *r_obj;
@@ -463,9 +512,7 @@ struct nouveau_vma {{
 #define nouveau_cli_uvmm(c) ((void)0, NULL)
 
 static int g_gem_get_calls;
-static int g_gem_release_calls;
-static int g_prime_destroy_calls;
-static int g_kfree_calls;
+static int g_runtime_get, g_runtime_err, g_ttm_stage, g_nvif_calls;
 static int g_ttm_bo_fini_calls;
 static int g_gem_unmap_calls;
 static int g_prime_pin_calls;
@@ -497,32 +544,49 @@ static void nvkm_ram_fb_active_put(struct nvkm_ram *ram)
 	g_fb_active_put_calls++;
 }}
 
-static bool drm_gem_is_imported(struct drm_gem_object *g) {{ return g->imported; }}
-static void drm_prime_gem_destroy(struct drm_gem_object *g, void *sg) {{ (void)g; (void)sg; g_prime_destroy_calls++; }}
 static void drm_gem_object_get(struct drm_gem_object *g) {{ (void)g; g_gem_get_calls++; }}
 static void drm_gem_object_put(struct drm_gem_object *g) {{ (void)g; }}
-static void drm_gem_object_release(struct drm_gem_object *g) {{ (void)g; g_gem_release_calls++; }}
-static void kfree(const void *p) {{ (void)p; g_kfree_calls++; }}
-static int pm_runtime_get_sync(struct device *d) {{ assert(d != NULL); return 0; }}
+static int pm_runtime_get_sync(struct device *d) {{ assert(d != NULL); g_runtime_get++; return g_runtime_err; }}
 static void pm_runtime_mark_last_busy(struct device *d) {{ assert(d != NULL); }}
 static void pm_runtime_put_autosuspend(struct device *d) {{ assert(d != NULL); }}
 static void ttm_bo_fini(struct ttm_buffer_object *bo)
 {{
-	struct nouveau_ttm_lifetime *life = nouveau_gem_object(&bo->base)->ttm_lifetime;
-
-	if (bo->base.dev->unplugged) {{
-		assert(life->users == 2);
-		if (stop_ttm)
-			assert(!refcount_dec_and_test(&life->users));
-	}}
+	assert(!g_ttm_stage);
+	if (bo->base.dev->unplugged)
+		++*bo->bdev->wq;
 	g_ttm_bo_fini_calls++;
 }}
+static void drain_workqueue(int *pending)
+{{
+	assert(*pending == 1);
+	*pending = 0;
+}}
+static void nouveau_ttm_fini_vram(struct nouveau_drm *drm)
+{{
+	assert(!*drm->ttm.bdev.wq && !g_ttm_stage);
+	g_ttm_stage++;
+}}
+static void nouveau_ttm_fini_gtt(struct nouveau_drm *drm)
+{{
+	assert(!*drm->ttm.bdev.wq && g_ttm_stage == 1);
+	g_ttm_stage++;
+}}
+static void ttm_device_fini(struct ttm_device *bdev)
+{{
+	assert(!*bdev->wq && g_ttm_stage == 2);
+	g_ttm_stage++;
+}}
+static void mutex_lock(int *lock) {{ assert(!*lock); *lock = 1; }}
+static void mutex_unlock(int *lock) {{ assert(*lock); *lock = 0; }}
+static void mutex_destroy(int *lock) {{ assert(!*lock); }}
+static void nvif_vmm_put(int *vmm, int *vma) {{ g_nvif_calls++; }}
+static void nvif_mem_dtor(int *mem) {{ g_nvif_calls++; }}
 static int ttm_bo_reserve(struct ttm_buffer_object *bo, bool a, bool b, void *c) {{ (void)a; (void)b; (void)c; assert(!bo->base.dev->unplugged); return 0; }}
 static void ttm_bo_unreserve(struct ttm_buffer_object *bo) {{ (void)bo; }}
 static struct nouveau_vma *nouveau_vma_find(struct nouveau_bo *nvbo, struct nouveau_vmm *vmm) {{ (void)nvbo; (void)vmm; return g_found_vma; }}
 static void nouveau_gem_object_unmap(struct nouveau_bo *nvbo, struct nouveau_vma *vma) {{ (void)nvbo; (void)vma; g_gem_unmap_calls++; }}
 static int nouveau_bo_pin_locked(struct nouveau_bo *nvbo, int dom, bool c) {{ (void)dom; (void)c; assert(!nvbo->bo.base.dev->unplugged); g_prime_pin_calls++; return 0; }}
-static void nouveau_bo_unpin_locked(struct nouveau_bo *nvbo) {{ assert(!nvbo->bo.base.dev->unplugged); g_prime_unpin_calls++; }}
+static void nouveau_bo_unpin_locked(struct nouveau_bo *nvbo) {{ assert(!g_ttm_stage); g_prime_unpin_calls++; }}
 
 struct vm_area_struct {{
 	void *vm_private_data;
@@ -750,6 +814,7 @@ static void gp100_devfreq_fini(struct nvkm_clk *base, bool *running)
 	*running = false;
 }}
 static void cancel_delayed_work_sync(bool *work) {{ *work = false; }}
+#define NV_ERROR nvkm_debug
 #define NVKM_VMM_LEVELS_MAX 8
 #define TRA(...) do {{}} while (0)
 struct nvkm_vmm;
@@ -792,7 +857,70 @@ static void test_flush(struct nvkm_vmm *vmm, int level)
 
 {fn_gem_mmap}
 
+#define TTM_TT_FLAG_EXTERNAL 1
+#define DMA_BIDIRECTIONAL 0
+typedef unsigned long pgoff_t;
+struct iosys_map {{ int mapped; }};
+struct page {{ unsigned int order; }};
+struct ttm_pool {{ bool coherent; }};
+struct ttm_tt {{
+	struct page **pages;
+	unsigned long *dma_address, num_pages;
+	int page_flags;
+	void *sg;
+}};
+
+static int drm_gem_ttm_vmap(struct drm_gem_object *gem, struct iosys_map *map)
+{{
+	assert(!gem->dev->unplugged);
+	map->mapped++;
+	return 0;
+}}
+static bool ttm_pool_uses_dma_alloc(struct ttm_pool *pool) {{ return pool->coherent; }}
+static bool ttm_backup_page_ptr_is_handle(struct page *p) {{ return false; }}
+static unsigned int ttm_pool_page_order(struct ttm_pool *pool, struct page *p)
+{{
+	return p->order;
+}}
+static int unmapped, imports;
+static void ttm_pool_unmap(struct ttm_pool *pool, unsigned long addr, unsigned long nr)
+{{
+	assert(!pool->coherent);
+	assert((!unmapped && addr == 10 && nr == 2) ||
+	       (unmapped == 1 && addr == 12 && nr == 1));
+	unmapped++;
+}}
+static void dma_resv_lock(struct dma_resv *resv, void *ctx)
+{{
+	assert(!resv->locked);
+	resv->locked++;
+}}
+static void dma_buf_unmap_attachment(void *attach, void *sg, int direction)
+{{
+	struct dma_resv *resv = attach;
+	assert(resv->locked && sg && direction == DMA_BIDIRECTIONAL);
+	imports++;
+}}
+
+{fn_vmap}
+
+{fn_pool}
+
+{fn_unmap}
+
 {fn_gem_del}
+
+{fn_release}
+
+{fn_mem_fini}
+
+static int nouveau_gem_object_open_live(struct drm_gem_object *gem, struct drm_file *fp)
+{{
+	assert(!gem->dev->unplugged && fp);
+	return 0;
+}}
+
+{fn_open}
 
 {fn_gem_close}
 
@@ -918,19 +1046,66 @@ int main(void)
 	assert(g_dummy_page_calls == 1);
 	assert(resv.locked == 0);
 
-	/* Post-unplug GEM close, GEM del, and PRIME pin/unpin must not touch freed drm/cli */
+	/* Client and hardware disappear first. Software can still free BOs. */
 	struct device pci_dev = {{ 0 }};
 	struct drm_device ddev2 = {{ .unplugged = true, .dev = &pci_dev }};
-	struct nouveau_drm freed_drm = {{ .dev = &ddev2, .freed = true }};
-	struct ttm_device freed_bdev = {{ .drm = &freed_drm }};
+	struct nvkm_device link = {{ .func = &mock_func }};
+	struct nouveau_drm owner = {{ .dev = &ddev2, .nvkm = &link }};
+	struct nouveau_mem memory = {{ .drm = &owner }};
+	int pending = 0;
+
+	owner.ttm.bdev.drm = &owner;
+	owner.ttm.bdev.wq = &pending;
+	nouveau_mem_fini(&memory);
+	assert(g_nvif_calls == 3 && !owner.client_mutex);
+	owner.ttm.detached = true;
+	nouveau_mem_fini(&memory);
+	assert(g_nvif_calls == 3 && !owner.client_mutex);
+
 	struct nouveau_cli freed_cli = {{ .vmm = {{ .vmm = {{ .object = {{ .oclass = NVIF_CLASS_VMM_NV50 }} }} }}, .freed = true }};
 	struct drm_file fpriv = {{ .cli = &freed_cli }};
 	struct nouveau_vma vma_entry = {{ .refs = 1 }};
-	struct nouveau_ttm_lifetime lifetime = {{ 0 }};
 	struct nouveau_bo nvbo = {{
-		.ttm_lifetime = &lifetime,
-		.bo = {{ .base = {{ .dev = &ddev2, .resv = &resv, .imported = true }}, .bdev = &freed_bdev }},
+		.bo = {{ .base = {{ .dev = &ddev2, .resv = &resv, .imported = true }}, .bdev = &owner.ttm.bdev }},
 	}};
+	/* Retain pages for a pinned export. Each high-order DMA mapping
+	 * ends once even when final unpopulation follows device removal.
+	 */
+	struct page pair = {{ .order = 1 }}, single = {{ 0 }};
+	struct page *pages[] = {{ &pair, &pair, &single }};
+	unsigned long dma[] = {{ 10, 11, 12 }};
+	struct ttm_pool pool = {{ .coherent = true }};
+	struct ttm_tt tt = {{ .pages = pages, .dma_address = dma, .num_pages = 3 }};
+	struct iosys_map map = {{ 0 }};
+
+	ttm_pool_unmap_dma(&pool, &tt);
+	assert(!unmapped && tt.dma_address == dma);
+	pool.coherent = false;
+	tt.page_flags = TTM_TT_FLAG_EXTERNAL;
+	ttm_pool_unmap_dma(&pool, &tt);
+	assert(!unmapped && tt.dma_address == dma);
+	tt.page_flags = 0;
+	ttm_pool_unmap_dma(&pool, &tt);
+	ttm_pool_unmap_dma(&pool, &tt);
+	assert(unmapped == 2 && !tt.dma_address);
+	assert(tt.pages == pages && pages[0] == &pair && pages[2] == &single);
+
+	/* Unmap an imported scatterlist, retaining its attachment for
+	 * the final put. Closing again must not unmap twice.
+	 */
+	struct dma_resv shared = {{ 0 }};
+	struct ttm_tt external = {{ .sg = pages }};
+	struct ttm_buffer_object imported = {{
+		.base = {{ .resv = &shared, .import_attach = &shared }},
+		.ttm = &external, .sg = pages,
+	}};
+	nouveau_prime_unmap(&imported);
+	nouveau_prime_unmap(&imported);
+	assert(imports == 1 && !imported.sg && !external.sg && !shared.locked);
+	assert(imported.base.import_attach == &shared);
+	assert(nouveau_gem_object_open(&nvbo.bo.base, &fpriv) == -ENODEV);
+	assert(nouveau_gem_object_vmap(&nvbo.bo.base, &map) == -ENODEV && !map.mapped);
+
 	g_found_vma = &vma_entry;
 
 	nouveau_gem_object_close(&nvbo.bo.base, &fpriv);
@@ -939,35 +1114,37 @@ int main(void)
 	assert(nouveau_gem_prime_pin(&nvbo.bo.base) == -ENODEV);
 	assert(g_prime_pin_calls == 0);
 	nouveau_gem_prime_unpin(&nvbo.bo.base);
-	assert(g_prime_unpin_calls == 0);
-
+	assert(g_prime_unpin_calls == 1);
 	nouveau_gem_object_del(&nvbo.bo.base);
-	assert(g_ttm_bo_fini_calls == 0);
-	assert(g_prime_destroy_calls == 1);
-	assert(g_gem_release_calls == 1);
-	assert(g_kfree_calls == 1);
+	assert(g_ttm_bo_fini_calls == 1 && pending == 1);
+	assert(!g_runtime_get);
 
-	/* An open client releases its UVMM after unplug but before TTM stops. */
-	lifetime.users = 1;
-	nouveau_gem_object_del(&nvbo.bo.base);
-	assert(g_ttm_bo_fini_calls == 1 && lifetime.users == 1 && !lifetime.idle);
-	stop_ttm = true;
-	nouveau_gem_object_del(&nvbo.bo.base);
-	assert(g_ttm_bo_fini_calls == 2 && !lifetime.users && lifetime.idle == 1);
-	assert(g_kfree_calls == 1);
-	g_ttm_bo_fini_calls = 0;
-
-	/* Live device paths still execute normally */
+	/* Live device paths still execute normally. */
 	ddev2.unplugged = false;
-	freed_drm.dev = &ddev2;
+	assert(!nouveau_gem_object_open(&nvbo.bo.base, &fpriv));
+	assert(!nouveau_gem_object_vmap(&nvbo.bo.base, &map) && map.mapped == 1);
 	nouveau_gem_object_close(&nvbo.bo.base, &fpriv);
 	assert(g_gem_unmap_calls == 1);
 	assert(nouveau_gem_prime_pin(&nvbo.bo.base) == 0);
 	assert(g_prime_pin_calls == 1);
 	nouveau_gem_prime_unpin(&nvbo.bo.base);
-	assert(g_prime_unpin_calls == 1);
+	assert(g_prime_unpin_calls == 2);
 	nouveau_gem_object_del(&nvbo.bo.base);
-	assert(g_ttm_bo_fini_calls == 1);
+	assert(g_ttm_bo_fini_calls == 2 && g_runtime_get == 2);
+
+	/* PCI loss can race runtime resume before drm_dev_unplug(). */
+	owner.ttm.detached = false;
+	link.pci_disc = true;
+	g_runtime_err = -ENODEV;
+	nouveau_gem_object_del(&nvbo.bo.base);
+	assert(g_ttm_bo_fini_calls == 3 && g_runtime_get == 3);
+	nouveau_mem_fini(&memory);
+	assert(g_nvif_calls == 3 && !owner.client_mutex);
+	g_runtime_err = 0;
+
+	/* The final DRM release must drain delayed work before both LRUs. */
+	nouveau_ttm_release(&ddev2, &owner);
+	assert(g_ttm_stage == 3 && !pending);
 
 	/* nvkm_intr hot path: normal IRQ must NOT read NV_PMC_BOOT_0 */
 	u32 intr_stat[1] = {{ 0 }};
@@ -1125,6 +1302,10 @@ def main() -> int:
             "drop-gem-close-unplug-guard",
             "drop-gem-del-unplug-guard",
             "skip-ttm-drain",
+            "double-dma-unmap",
+            "keep-import-sg",
+            "vmap-after-unplug",
+            "touch-detached-mmu",
             "always-read-boot0",
             "drop-intr-all-ones-check",
             "drop-vm-open-unplug-guard",

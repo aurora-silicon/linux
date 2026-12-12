@@ -37,6 +37,7 @@
 #include <drm/drm_fbdev_ttm.h>
 #include <drm/drm_gem_ttm_helper.h>
 #include <drm/drm_ioctl.h>
+#include <drm/drm_managed.h>
 #include <drm/drm_vblank.h>
 
 #include <core/gpuobj.h>
@@ -331,9 +332,8 @@ nouveau_accel_ce_fini(struct nouveau_drm *drm)
 	nouveau_channel_idle(drm->cechan);
 	/*
 	 * TTM copies run on drm->ttm.chan, which is the CE channel or the
-	 * kernel GR channel; both are deleted from here on. nouveau_ttm_fini()
-	 * still evicts the BOs left in VRAM afterwards, so fall back to CPU
-	 * copies rather than leave TTM a freed channel.
+	 * kernel GR channel. Clear both pointers before deleting the channels
+	 * since the TTM device can outlive hardware removal.
 	 */
 	drm->ttm.move = NULL;
 	drm->ttm.chan = NULL;
@@ -606,11 +606,20 @@ nouveau_drm_clients_abi16_fini(struct nouveau_drm *drm)
 	mutex_unlock(&drm->clients_lock);
 }
 
+/* The root NVIF device starts polling before display and PCI setup. */
+static void
+nouveau_drm_quiesce_pollers(struct nouveau_drm *drm)
+{
+	gp100_clk_quiesce(drm->nvkm->clk);
+}
+
 static void
 nouveau_drm_device_fini(struct nouveau_drm *drm)
 {
 	struct drm_device *dev = drm->dev;
 	struct nouveau_cli *cli, *temp_cli;
+
+	ttm_device_disable_swapout(&drm->ttm.bdev);
 
 	if (nouveau_pmops_runtime()) {
 		pm_runtime_get_sync(dev->dev);
@@ -624,8 +633,7 @@ nouveau_drm_device_fini(struct nouveau_drm *drm)
 	nouveau_hwmon_fini(dev);
 	nouveau_debugfs_fini(drm);
 
-	/* The power guard may use the PMU surface while fences unmap BARs. */
-	gp100_clk_quiesce(drm->nvkm->clk);
+	nouveau_drm_quiesce_pollers(drm);
 
 	if (dev->mode_config.num_crtc)
 		nouveau_display_fini(dev, false, false);
@@ -662,12 +670,16 @@ nouveau_drm_device_init(struct nouveau_drm *drm)
 
 	drm->sched_wq = alloc_workqueue("nouveau_sched_wq_shared", WQ_PERCPU,
 					WQ_MAX_ACTIVE);
-	if (!drm->sched_wq)
+	if (!drm->sched_wq) {
+		nouveau_drm_quiesce_pollers(drm);
 		return -ENOMEM;
+	}
 
 	ret = nouveau_cli_init(drm, "DRM", &drm->client);
-	if (ret)
+	if (ret) {
+		nouveau_drm_quiesce_pollers(drm);
 		goto fail_wq;
+	}
 
 	INIT_LIST_HEAD(&drm->clients);
 	mutex_init(&drm->clients_lock);
@@ -683,23 +695,34 @@ nouveau_drm_device_init(struct nouveau_drm *drm)
 	nouveau_vga_init(drm);
 
 	ret = nouveau_ttm_init(drm);
-	if (ret)
+	if (ret) {
+		nouveau_drm_quiesce_pollers(drm);
 		goto fail_ttm;
+	}
 
 	ret = nouveau_bios_init(dev);
-	if (ret)
+	if (ret) {
+		ttm_device_disable_swapout(&drm->ttm.bdev);
+		nouveau_drm_quiesce_pollers(drm);
 		goto fail_bios;
+	}
 
 	nouveau_accel_init(drm);
 
 	ret = nouveau_display_create(dev);
-	if (ret)
+	if (ret) {
+		ttm_device_disable_swapout(&drm->ttm.bdev);
+		nouveau_drm_quiesce_pollers(drm);
 		goto fail_dispctor;
+	}
 
 	if (dev->mode_config.num_crtc) {
 		ret = nouveau_display_init(dev, false, false);
-		if (ret)
+		if (ret) {
+			ttm_device_disable_swapout(&drm->ttm.bdev);
+			nouveau_drm_quiesce_pollers(drm);
 			goto fail_dispinit;
+		}
 	}
 
 	nouveau_debugfs_init(drm);
@@ -742,16 +765,12 @@ fail_wq:
 static void
 nouveau_drm_device_del(struct nouveau_drm *drm)
 {
-	if (drm->dev)
-		drm_dev_put(drm->dev);
-
 	nvif_mmu_dtor(&drm->mmu);
 	nvif_device_dtor(&drm->device);
 	nvif_client_dtor(&drm->_client);
 	nvif_parent_dtor(&drm->parent);
 
-	mutex_destroy(&drm->client_mutex);
-	kfree(drm);
+	drm_dev_put(drm->dev);
 }
 
 static struct nouveau_drm *
@@ -766,25 +785,33 @@ nouveau_drm_device_new(const struct drm_driver *drm_driver, struct device *paren
 		{}
 	};
 	struct nouveau_drm *drm;
+	struct drm_device *dev;
 	int ret;
 
-	drm = kzalloc_obj(*drm);
-	if (!drm)
+	dev = drm_dev_alloc(drm_driver, parent);
+	if (IS_ERR(dev))
+		return ERR_CAST(dev);
+
+	/* The embedded TTM device is needed until the last DRM file or
+	 * exported buffer drops its reference.
+	 */
+	drm = drmm_kzalloc(dev, sizeof(*drm), GFP_KERNEL);
+	if (!drm) {
+		drm_dev_put(dev);
 		return ERR_PTR(-ENOMEM);
-
-	drm->nvkm = device;
-
-	drm->dev = drm_dev_alloc(drm_driver, parent);
-	if (IS_ERR(drm->dev)) {
-		ret = PTR_ERR(drm->dev);
-		goto done;
+	}
+	ret = drmm_mutex_init(dev, &drm->client_mutex);
+	if (ret) {
+		drm_dev_put(dev);
+		return ERR_PTR(ret);
 	}
 
+	drm->nvkm = device;
+	drm->dev = dev;
 	drm->dev->dev_private = drm;
 	dev_set_drvdata(parent, drm);
 
 	nvif_parent_ctor(&nouveau_parent, &drm->parent);
-	mutex_init(&drm->client_mutex);
 	drm->_client.object.parent = &drm->parent;
 
 	ret = nvif_driver_init(NULL, nouveau_config, nouveau_debug, "drm",
@@ -818,6 +845,7 @@ nouveau_drm_device_new(const struct drm_driver *drm_driver, struct device *paren
 
 done:
 	if (ret) {
+		nouveau_drm_quiesce_pollers(drm);
 		nouveau_drm_device_del(drm);
 		drm = NULL;
 	}
@@ -917,8 +945,10 @@ static int nouveau_drm_probe(struct pci_dev *pdev,
 	}
 
 	ret = pci_enable_device(pdev);
-	if (ret)
+	if (ret) {
+		nouveau_drm_quiesce_pollers(drm);
 		goto fail_drm;
+	}
 
 	ret = nouveau_drm_device_init(drm);
 	if (ret)
@@ -949,7 +979,6 @@ nouveau_drm_device_remove(struct nouveau_drm *drm)
 	struct nvkm_device *device = drm->nvkm;
 
 	drm_dev_unplug(drm->dev);
-	unmap_mapping_range(drm->dev->anon_inode->i_mapping, 0, 0, 1);
 
 	nouveau_drm_device_fini(drm);
 	nouveau_drm_device_del(drm);
@@ -1423,6 +1452,7 @@ driver_stub = {
 	.num_ioctls = ARRAY_SIZE(nouveau_ioctls),
 	.fops = &nouveau_driver_fops,
 
+	.gem_prime_import = nouveau_gem_prime_import,
 	.gem_prime_import_sg_table = nouveau_gem_prime_import_sg_table,
 
 	.dumb_create = nouveau_display_dumb_create,
@@ -1591,4 +1621,5 @@ module_exit(nouveau_drm_exit);
 MODULE_DEVICE_TABLE(pci, nouveau_drm_pci_table);
 MODULE_AUTHOR(DRIVER_AUTHOR);
 MODULE_DESCRIPTION(DRIVER_DESC);
+MODULE_IMPORT_NS("DMA_BUF");
 MODULE_LICENSE("GPL and additional rights");

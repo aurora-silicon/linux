@@ -175,26 +175,8 @@ nouveau_gem_object_del(struct drm_gem_object *gem)
 	int ret;
 
 	if (!drm_dev_enter(gem->dev, &dev_index)) {
-		struct nouveau_ttm_lifetime *life = nvbo->ttm_lifetime;
-
-		/*
-		 * Unplug precedes client teardown. While TTM is still live,
-		 * release the BO normally without waking a removed PCI device.
-		 * ttm_bo_fini() may free nvbo, so keep life separately.
-		 */
-		if (refcount_inc_not_zero(&life->users)) {
-			ttm_bo_fini(&nvbo->bo);
-			if (refcount_dec_and_test(&life->users))
-				complete(&life->idle);
-			return;
-		}
-
-		if (drm_gem_is_imported(gem))
-			drm_prime_gem_destroy(gem, nvbo->bo.sg);
-		if (nvbo->no_share)
-			drm_gem_object_put(nvbo->r_obj);
-		drm_gem_object_release(gem);
-		kfree(nvbo);
+		/* TTM lives until final DRM release. Leave the PCI device asleep. */
+		ttm_bo_fini(&nvbo->bo);
 		return;
 	}
 
@@ -202,7 +184,14 @@ nouveau_gem_object_del(struct drm_gem_object *gem)
 	dev = drm->dev->dev;
 
 	ret = pm_runtime_get_sync(dev);
-	if (WARN_ON(ret < 0 && ret != -EACCES)) {
+	if (ret < 0 && ret != -EACCES) {
+		/* The link can vanish between drm_dev_enter() and resume.
+		 * The final GEM put will not be retried after unplug.
+		 */
+		if (nvkm_device_is_gone(drm->nvkm))
+			ttm_bo_fini(&nvbo->bo);
+		else
+			NV_ERROR(drm, "failed to resume for GEM release: %d\n", ret);
 		pm_runtime_put_autosuspend(dev);
 		drm_dev_exit(dev_index);
 		return;
@@ -215,8 +204,8 @@ nouveau_gem_object_del(struct drm_gem_object *gem)
 	drm_dev_exit(dev_index);
 }
 
-int
-nouveau_gem_object_open(struct drm_gem_object *gem, struct drm_file *file_priv)
+static int
+nouveau_gem_object_open_live(struct drm_gem_object *gem, struct drm_file *file_priv)
 {
 	struct nouveau_cli *cli = nouveau_cli(file_priv);
 	struct nouveau_bo *nvbo = nouveau_gem_object(gem);
@@ -253,6 +242,21 @@ nouveau_gem_object_open(struct drm_gem_object *gem, struct drm_file *file_priv)
 	pm_runtime_put_autosuspend(dev);
 out:
 	ttm_bo_unreserve(&nvbo->bo);
+	return ret;
+}
+
+int
+nouveau_gem_object_open(struct drm_gem_object *gem, struct drm_file *file_priv)
+{
+	int idx, ret;
+
+	/* PRIME handle creation follows the import callback. The client
+	 * and its VMM must still be present when we install the mapping.
+	 */
+	if (!drm_dev_enter(gem->dev, &idx))
+		return -ENODEV;
+	ret = nouveau_gem_object_open_live(gem, file_priv);
+	drm_dev_exit(idx);
 	return ret;
 }
 
@@ -335,9 +339,11 @@ nouveau_gem_object_close(struct drm_gem_object *gem, struct drm_file *file_priv)
 	if (vma) {
 		if (--vma->refs == 0) {
 			ret = pm_runtime_get_sync(dev);
-			if (!WARN_ON(ret < 0 && ret != -EACCES)) {
+			if (ret >= 0 || ret == -EACCES) {
 				nouveau_gem_object_unmap(nvbo, vma);
 				pm_runtime_mark_last_busy(dev);
+			} else if (!nvkm_device_is_gone(drm->nvkm)) {
+				NV_ERROR(drm, "failed to resume for GEM close: %d\n", ret);
 			}
 			pm_runtime_put_autosuspend(dev);
 		}
@@ -348,6 +354,18 @@ out_exit:
 	drm_dev_exit(dev_index);
 }
 
+static int
+nouveau_gem_object_vmap(struct drm_gem_object *gem, struct iosys_map *map)
+{
+	int idx, ret;
+
+	if (!drm_dev_enter(gem->dev, &idx))
+		return -ENODEV;
+	ret = drm_gem_ttm_vmap(gem, map);
+	drm_dev_exit(idx);
+	return ret;
+}
+
 const struct drm_gem_object_funcs nouveau_gem_object_funcs = {
 	.free = nouveau_gem_object_del,
 	.open = nouveau_gem_object_open,
@@ -356,7 +374,7 @@ const struct drm_gem_object_funcs nouveau_gem_object_funcs = {
 	.pin = nouveau_gem_prime_pin,
 	.unpin = nouveau_gem_prime_unpin,
 	.get_sg_table = nouveau_gem_prime_get_sg_table,
-	.vmap = drm_gem_ttm_vmap,
+	.vmap = nouveau_gem_object_vmap,
 	.vunmap = drm_gem_ttm_vunmap,
 	.mmap = nouveau_gem_object_mmap,
 	.vm_ops = &nouveau_ttm_vm_ops,

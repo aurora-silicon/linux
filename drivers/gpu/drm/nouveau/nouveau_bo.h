@@ -13,13 +13,13 @@ struct nouveau_vma;
 
 struct nouveau_bo {
 	struct ttm_buffer_object bo;
-	struct nouveau_ttm_lifetime *ttm_lifetime;
 	struct ttm_placement placement;
 	u32 valid_domains;
 	struct ttm_place placements[3];
 	bool force_coherent;
 	struct ttm_bo_kmap_obj kmap;
 	struct list_head head;
+	struct list_head import_entry;
 	struct list_head io_reserve_lru;
 
 	/* protected by ttm_bo_reserve() */
