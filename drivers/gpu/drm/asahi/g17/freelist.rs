@@ -11,7 +11,7 @@ use super::fw::freelist::*;
 use super::fw::initdata::{FreeListArgs, FreeListClass, FreeListControl, FREE_LIST_BLOCK_PAGES, FREE_LIST_BLOCK_SIZE};
 use super::object::{Allocator, CpuMap, KernelObject};
 use crate::mmu;
-use core::sync::atomic::{fence, AtomicBool, AtomicU16, AtomicU64, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use kernel::{
     new_mutex,
     prelude::*,
@@ -62,15 +62,24 @@ struct RenderIdState {
 pub(crate) struct RenderIds {
     used: [AtomicU64; 2],
     available: Arc<super::availability::Availability>,
+    waiters: Option<Arc<super::availability::Availability>>,
     #[pin]
     state: Mutex<RenderIdState>,
 }
 impl RenderIds {
-    #[inline(never)]
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn new() -> Result<Arc<Self>> {
+        Self::with_waiters(None)
+    }
+
+    #[inline(never)]
+    pub(crate) fn with_waiters(
+        waiters: Option<Arc<super::availability::Availability>>,
+    ) -> Result<Arc<Self>> {
         Arc::pin_init(try_pin_init!(Self {
             used: [AtomicU64::new(0), AtomicU64::new(1 << 63)],
             available: super::availability::Availability::new()?,
+            waiters,
             state <- new_mutex!(RenderIdState {
                 leases: render_ids::State::new(),
                 cells: [const { None }; render_ids::COUNT],
@@ -78,8 +87,10 @@ impl RenderIds {
         }), GFP_KERNEL)
     }
 
-    pub(crate) fn availability(&self) -> &Arc<super::availability::Availability> {
-        &self.available
+    /// Whether at least one fixed render pool identity is free, without claiming it.
+    pub(crate) fn has_room(&self) -> bool {
+        self.used[0].load(Ordering::Acquire) != u64::MAX
+            || self.used[1].load(Ordering::Acquire) != u64::MAX
     }
 
     fn pin(self: &Arc<Self>, cell: &Arc<RenderIdCell>, assigned: impl FnOnce()) -> Result<RenderIdPin> {
@@ -95,10 +106,14 @@ impl RenderIds {
                 Err(_) => {}
             }
         }
-        let claim = state.leases.claim(cell.owner, |_| false).map_err(|error| match error {
-            render_ids::Error::Busy | render_ids::Error::PendingRelease => ENOSPC,
-            render_ids::Error::Overflow => EOVERFLOW,
-            _ => EIO,
+        let claim = state.leases.claim(cell.owner, |_| false).map_err(|error| {
+            let err = match error {
+                render_ids::Error::Busy | render_ids::Error::PendingRelease => ENOSPC,
+                render_ids::Error::Overflow => EOVERFLOW,
+                _ => EIO,
+            };
+
+            err
         })?;
         let index = usize::from(claim.lease.slot - render_ids::FIRST);
         state.cells[index] = Some(cell.clone());
@@ -236,6 +251,30 @@ impl RenderId {
         }
         Err(super::capacity::refused(super::capacity::Site::RenderPoolIds))
     }
+
+    /// Gives back a fixed render pool identity that was never published,
+    /// waking other waiters without ending the creator's own wait against `observed`.
+    pub(super) fn cancel(self, observed: u64) -> u64 {
+        let this = core::mem::ManuallyDrop::new(self);
+        // SAFETY: `this` is never used or dropped again, so both fields move out once.
+        let (kind, allocator) = unsafe {
+            (core::ptr::read(&this.kind), core::ptr::read(&this.allocator))
+        };
+        match kind {
+            RenderIdKind::Fixed(slot) => {
+                let bit = slot as usize - 129;
+                allocator.used[bit / 64].fetch_and(!(1u64 << (bit % 64)), Ordering::Release);
+                allocator
+                    .waiters
+                    .as_ref()
+                    .map_or(observed, |waiters| waiters.notify_own(observed))
+            }
+            RenderIdKind::Rebindable(cell) => {
+                allocator.close(&cell);
+                observed
+            }
+        }
+    }
 }
 impl Drop for RenderId {
     fn drop(&mut self) {
@@ -243,6 +282,9 @@ impl Drop for RenderId {
             RenderIdKind::Fixed(slot) => {
                 let bit = *slot as usize - 129;
                 self.allocator.used[bit / 64].fetch_and(!(1u64 << (bit % 64)), Ordering::Release);
+                if let Some(waiters) = &self.allocator.waiters {
+                    waiters.notify();
+                }
             }
             RenderIdKind::Rebindable(cell) => self.allocator.close(cell),
         }
@@ -332,17 +374,38 @@ pub(crate) struct Pages {
     /// The charge of an M5 backing sized by a client's request, released with it. It is the
     /// backing's only count: the backing itself is not counted as kernel memory.
     charge: Option<crate::memacct::Charge>,
+    /// Last field: bumps `LOWER_FREED` only after `backing` has unmapped its lower-VA span.
+    _freed: LowerFreed,
 }
-impl Drop for Pages {
+
+/// Drops after [`Pages::backing`] so [`lower_pressure`] clears only once the
+/// lower-VA span is actually free for another caller to place into.
+struct LowerFreed;
+
+impl Drop for LowerFreed {
     fn drop(&mut self) {
         LOWER_FREED.fetch_add(1, Ordering::AcqRel);
     }
 }
+impl super::queue::compute::reserve::Capacity for Pages {
+    fn fits(&self, required: ComputeCapacity) -> bool {
+        self.fits_capacity(required)
+    }
+    fn covers(&self, other: &Self) -> bool {
+        match (self.layout, other.layout) {
+            (PageLayout::Neo { blocks, .. }, PageLayout::Neo { blocks: other, .. }) => blocks >= other,
+            (PageLayout::M5(geometry), PageLayout::M5(other)) =>
+                geometry.block_bytes() == other.block_bytes() && geometry.blocks >= other.blocks,
+            _ => false,
+        }
+    }
+}
+
 impl Pages {
     fn new(alloc: &Allocator<'_>, blocks: usize, runs: RunLayout) -> Result<Self> {
         let size = TABLE_SIZE + blocks * FREE_LIST_BLOCK_SIZE;
         let backing = place_lower(size, || {
-            alloc.lower(
+            alloc.lower_pool(
                 size,
                 mmu::UAT_PGSZ as u64,
                 mmu::PROT_GPU_SHARED_RW,
@@ -358,6 +421,7 @@ impl Pages {
             backing,
             layout: PageLayout::Neo { blocks, runs },
             charge: None,
+            _freed: LowerFreed,
         })
     }
     /// Fresh compute backing at the admitted capacity, built off-lock, in the
@@ -398,8 +462,9 @@ impl Pages {
         let (backing, charge) = match client {
             Some(client) => {
                 let commit = crate::memacct::LEDGER.admit(client, size as u64)?;
-                let backing = alloc.lower_user_charged(size, mmu::UAT_PGSZ as u64,
-                    mmu::PROT_GPU_SHARED_RW)?;
+                let backing = client.charging(|| alloc.lower_user_charged(
+                    size, mmu::UAT_PGSZ as u64, mmu::PROT_GPU_SHARED_RW,
+                ))?;
                 let charge = crate::memacct::Charge::user(commit, None);
                 charge.set_held(true);
                 (backing, Some(charge))
@@ -407,7 +472,12 @@ impl Pages {
             None => (alloc.lower(size, mmu::UAT_PGSZ as u64,
                 mmu::PROT_GPU_SHARED_RW, CpuMap::WriteCombined)?, None),
         };
-        let mut pages = Self { backing, layout: PageLayout::M5(geometry), charge };
+        let mut pages = Self {
+            backing,
+            layout: PageLayout::M5(geometry),
+            charge,
+            _freed: LowerFreed,
+        };
         pages.populate_m5()?;
         Ok(pages)
     }
@@ -415,14 +485,13 @@ impl Pages {
         use super::fw::m5::pool;
         let PageLayout::M5(geometry) = self.layout else { return Err(EINVAL); };
         let tables = geometry.directory_bytes.checked_add(geometry.freelist_bytes).ok_or(EOVERFLOW)?;
-        let base = self.backing.gpu_va();
-        let mut blocks = KVec::with_capacity(geometry.blocks, GFP_KERNEL)?;
-        for index in 0..geometry.blocks {
-            blocks.push(base + (tables + index * geometry.block_bytes()) as u64, GFP_KERNEL)?;
-        }
-        pool::encode_directory(geometry, &blocks,
+        // The blocks follow the tables. Nothing here allocates, and nothing fails that did not
+        // fail when these pages were first written: `reset` runs on the completion and
+        // publication workers.
+        let first = self.backing.gpu_va() + tables as u64;
+        pool::encode_directory(geometry, first,
             &mut self.backing.bytes_mut()[..geometry.directory_bytes]).map_err(|_| EINVAL)?;
-        pool::encode_freelist(geometry, &blocks,
+        pool::encode_freelist(geometry, first,
             &mut self.backing.bytes_mut()[geometry.directory_bytes..tables]).map_err(|_| EINVAL)?;
         Ok(())
     }
@@ -458,6 +527,19 @@ impl Pages {
             (PageLayout::M5(_), ComputeCapacity::M5(geometry)) => self.fits(geometry),
             _ => false,
         }
+    }
+    /// Writes the tables of fresh backing again, for reuse by the owner that gave this backing
+    /// back. The caller has seen the firmware consume the pool's release.
+    pub(crate) fn reset(&mut self) -> Result {
+        match self.layout {
+            PageLayout::Neo { blocks, runs } => {
+                let base = self.backing.gpu_va();
+                self.backing.initialize::<PoolTables>(0, |tables| tables.init(base, blocks, runs))?;
+            }
+            PageLayout::M5(_) => self.populate_m5()?,
+        }
+        fence(Ordering::SeqCst);
+        Ok(())
     }
     fn is_m5(&self) -> bool { matches!(self.layout, PageLayout::M5(_)) }
     pub(crate) fn page_list_va(&self) -> u64 { self.backing.gpu_va() }
@@ -500,6 +582,24 @@ impl Pages {
         )
     }
 }
+
+/// What one NEO free-list pool of `blocks` 1-MiB blocks takes of the shared
+/// lower window, with its guard page.
+pub(crate) const fn pool_span(blocks: usize) -> u64 {
+    TABLE_SIZE
+        .saturating_add(blocks.saturating_mul(FREE_LIST_BLOCK_SIZE))
+        .saturating_add(mmu::UAT_PGSZ) as u64
+}
+
+/// What one render pool of the smallest size takes of the shared lower
+/// window, with its guard.
+pub(crate) const RENDER_POOL_SPAN: u64 = pool_span(RENDER_BLOCKS);
+
+// The A18 Pro's shared pool window holds the smallest render pool for every execution context.
+const _: () = assert!(
+    crate::hw::t8140::dynamic::WIDE_LOWER.end - crate::hw::t8140::dynamic::WIDE_LOWER.start
+        >= crate::mmu::MAX_EXECUTION_CONTEXTS as u64 * RENDER_POOL_SPAN
+);
 
 /// Pool-object identities are independent of recycled firmware IDs and VAs.
 static RENDER_POOL_SERIAL: AtomicU64 = AtomicU64::new(0);
@@ -575,10 +675,29 @@ impl RenderStorage {
     }
 }
 
+/// One render command's hold on its context's armed render pool, from its SUBMIT
+/// (which re-arms a vacated pool) until the command is dropped. While any claim is
+/// held, [`RenderPool::vacate`] keeps the pool's backing, so publication only takes it.
+pub(crate) struct RenderClaim(Arc<AtomicU32>);
+
+impl RenderClaim {
+    pub(crate) fn new(claims: Arc<AtomicU32>) -> Self {
+        claims.fetch_add(1, Ordering::AcqRel);
+        Self(claims)
+    }
+}
+
+impl Drop for RenderClaim {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// A render pool retained by a logical context and every graph referencing it.
 /// Its backing can be given back while the pool's free-list release has been
-/// consumed and the client VM is evicted; a fresh backing is installed before
-/// the pool is staged again.
+/// consumed: when the client VM is evicted, or when its queue is idle and the
+/// shared window is short. A fresh backing is installed before the pool is
+/// staged again.
 pub(crate) struct RenderPool {
     storage: Arc<RenderStorage>,
     /// Counts installed backings, so a re-armed backing is a new free-list
@@ -588,6 +707,9 @@ pub(crate) struct RenderPool {
     client_residency: Option<Arc<mmu::ResidencyGate>>,
     /// The one VM (`mmu::Vm::id`) this pool's backing is aliased into.
     client_vm: u64,
+    /// Shared with the owning context: render commands between SUBMIT and drop
+    /// ([`RenderClaim`]). While non-zero, backing is not vacated.
+    claims: Arc<AtomicU32>,
     control: KernelObject,
     state: KernelObject,
     served: AtomicBool,
@@ -613,22 +735,35 @@ impl RenderPool {
         Ok(pin.map(|pin| PoolPin { _identity: pin, _pool: self.clone() }))
     }
 
-    pub(crate) fn new(
+    /// Uses the identity in `reserved` when there is one
+    /// ([`super::fw::Variant::render_id_at_create`]) and takes it only once the backing is
+    /// placed, so a refused placement keeps it. Without one, the identity is taken first, so a
+    /// refused identity places no backing.
+    pub(super) fn new(
         alloc: &Allocator<'_>,
         ids: &Arc<RenderIds>,
         render_global: &mmu::Vm,
         client: &mmu::Vm,
         blocks: usize,
+        reserved: Option<&Mutex<Option<RenderId>>>,
+        claims: Arc<AtomicU32>,
     ) -> Result<Self> {
-        let id = RenderId::new(ids)?;
+        let fresh = match reserved {
+            Some(reserved) if reserved.lock().is_some() => None,
+            _ => Some(RenderId::new(ids)?),
+        };
         let backing = RenderBacking::new(alloc, render_global, client, blocks)?;
-        Self::with_backing(alloc, id, client, backing)
+        let id = match fresh.or_else(|| reserved.and_then(|reserved| reserved.lock().take())) {
+            Some(id) => id,
+            None => RenderId::new(ids)?,
+        };
+        Self::with_backing(alloc, id, client, backing, claims)
     }
 
     /// Explicit initial geometry; allocation policy remains with the caller.
     /// M5 firmware uses the canonical and client mappings of these pages.
     pub(super) fn m5(alloc: &Allocator<'_>, id: RenderId, client: &mmu::Vm,
-        geometry: super::fw::m5::pool::PoolGeometry) -> Result<Self> {
+        geometry: super::fw::m5::pool::PoolGeometry, claims: Arc<AtomicU32>) -> Result<Self> {
         if !alloc.uat.is_m5() { return Err(EINVAL); }
         // Logical metadata is cheap; physical backing is installed only once
         // preparation owns both an identity pin and admission capacity.
@@ -640,13 +775,13 @@ impl RenderPool {
         let serial = RENDER_POOL_SERIAL.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
             |value| value.checked_add(1)).map_err(|_| EOVERFLOW)? + 1;
         Ok(Self { storage, epoch: AtomicU64::new(0), client_residency: client.residency_gate(),
-            client_vm: client.id(),
+            client_vm: client.id(), claims,
             control, state, served: AtomicBool::new(true), serial, id,
             layout: PageLayout::M5(geometry) })
     }
 
     fn with_backing(alloc: &Allocator<'_>, id: RenderId, client: &mmu::Vm,
-        backing: RenderBacking) -> Result<Self> {
+        backing: RenderBacking, claims: Arc<AtomicU32>) -> Result<Self> {
         let layout = backing.pages.layout;
         let address = backing.pages.page_list_va();
         let run_list_va = backing.pages.run_list_va();
@@ -692,6 +827,7 @@ impl RenderPool {
             epoch: AtomicU64::new(0),
             client_residency: client.residency_gate(),
             client_vm: client.id(),
+            claims,
             control,
             state,
             served: AtomicBool::new(false),
@@ -716,26 +852,42 @@ impl RenderPool {
     /// pool's free-list release consumed, so no firmware reference remains; the
     /// next staging requires a re-armed backing. The caller drops the result
     /// after releasing the device mutex.
+    /// A claimed pool keeps its backing ([`RenderClaim`]).
     pub(crate) fn vacate(&self) -> Option<RenderBacking> {
-        let backing = self.storage.backing.lock().take();
-        if backing.is_some() {
-            self.storage.page_list.store(0, Ordering::Release);
+        let mut backing = self.storage.backing.lock();
+        if !Self::can_vacate(&self.claims) {
+            return None;
         }
-        backing
+        let vacated = backing.take()?;
+        self.storage.page_list.store(0, Ordering::Release);
+        Some(vacated)
+    }
+    fn can_vacate(claims: &AtomicU32) -> bool {
+        claims.load(Ordering::Acquire) == 0
+    }
+    /// Orders a caller's [`RenderClaim`] increment against any concurrent [`Self::vacate`]:
+    /// either `vacate` already cleared the pool (so `vacant()` sees it), or `vacate` sees
+    /// the claim and keeps the backing.
+    pub(crate) fn sync_backing(&self) {
+        let _backing = self.storage.backing.lock();
     }
     /// Installs fresh backing into a vacant pool, unless another caller did.
     /// The next staging rewrites the control header and descriptor row for it
     /// (its run-list address changes the free-list owner identity).
     pub(crate) fn rearm(&self, fresh: RenderBacking) -> Result {
-        let mut backing = self.storage.backing.lock();
-        if backing.is_some() {
-            return Ok(());
+        let mut fresh = Some(fresh);
+        {
+            let mut backing = self.storage.backing.lock();
+            if backing.is_none() {
+                let fresh = fresh.take().ok_or(EINVAL)?;
+                let address = fresh.pages.page_list_va();
+                *backing = Some(fresh);
+                self.epoch.fetch_add(1, Ordering::AcqRel);
+                self.served.store(true, Ordering::Release);
+                self.storage.page_list.store(address, Ordering::Release);
+            }
         }
-        let address = fresh.pages.page_list_va();
-        *backing = Some(fresh);
-        self.epoch.fetch_add(1, Ordering::AcqRel);
-        self.served.store(true, Ordering::Release);
-        self.storage.page_list.store(address, Ordering::Release);
+        drop(fresh);
         Ok(())
     }
     /// Keep released physical storage for the incoming owner, without keeping
@@ -1023,6 +1175,23 @@ impl Submitted<'_> {
 /// that VM's work, so a view of it in another VM is refused
 /// ([`Self::map_client`]). Another VM gets the queue only after the backing
 /// was given back and fresh, zeroed backing installed ([`Self::rearm`]).
+/// The control and state objects of a compute pool, allocated before a QID is reserved for it.
+pub(crate) struct PoolObjects {
+    control: KernelObject,
+    state: KernelObject,
+}
+impl PoolObjects {
+    pub(crate) fn new(alloc: &Allocator<'_>) -> Result<Self> {
+        let object = || alloc.kernel(
+            CONTROL_SIZE,
+            mmu::UAT_PGSZ as u64,
+            mmu::PROT_GPU_FW_SHARED_RW,
+            CpuMap::WriteCombined,
+        );
+        Ok(Self { control: object()?, state: object()? })
+    }
+}
+
 pub(crate) struct ComputePool {
     pages: Option<Pages>,
     /// The VM (`mmu::Vm::id`) the backing serves, from its first client view
@@ -1039,33 +1208,22 @@ impl ComputePool {
         self.pages.as_ref().is_some_and(|pages| pages.fits_capacity(required))
     }
 
-    /// A pool at the admitted capacity, in the capacity's family format.
-    pub(crate) fn new(alloc: &Allocator<'_>, qid: u8, required: ComputeCapacity,
-        client: Option<&Arc<crate::memacct::Client>>) -> Result<Self> {
-        if qid > super::fw::kick::QID_MAX {
-            return Err(EINVAL);
-        }
-        let pages = Pages::for_compute(alloc, required, client)?;
-        let m5 = pages.is_m5();
-        Self::with_pages(alloc, qid, m5, pages)
-    }
-    fn with_pages(alloc: &Allocator<'_>, qid: u8, m5: bool, pages: Pages) -> Result<Self> {
-        let id = u16::from(qid) + 1;
-        let mut control = alloc.kernel(
-            CONTROL_SIZE,
-            mmu::UAT_PGSZ as u64,
-            mmu::PROT_GPU_FW_SHARED_RW,
-            CpuMap::WriteCombined,
-        )?;
-        let state = alloc.kernel(
-            CONTROL_SIZE,
-            mmu::UAT_PGSZ as u64,
-            mmu::PROT_GPU_FW_SHARED_RW,
-            CpuMap::WriteCombined,
-        )?;
-        Self::initialize_control(&mut control, &pages, id, state.gpu_va(), [0; 8])?;
+    /// Binds `objects` and `pages` to the pool slot of `qid`: stores only.
+    pub(crate) fn prepare(objects: &mut PoolObjects, qid: u8, pages: &Pages) -> Result {
+        if qid > super::fw::kick::QID_MAX { return Err(EINVAL); }
+        Self::initialize_control(&mut objects.control, pages, Self::slot(qid), objects.state.gpu_va(), [0; 8])?;
         fence(Ordering::SeqCst);
-        Ok(Self { pages: Some(pages), client_vm: 0, control, state, id, m5 })
+        Ok(())
+    }
+
+    pub(crate) fn bind(objects: PoolObjects, qid: u8, pages: Pages, client_vm: u64) -> Self {
+        let PoolObjects { control, state } = objects;
+        let m5 = pages.is_m5();
+        Self { pages: Some(pages), client_vm, control, state, id: Self::slot(qid), m5 }
+    }
+    /// The pool slot (buffer slot) of `qid`'s pool.
+    pub(crate) fn slot(qid: u8) -> u16 {
+        u16::from(qid) + 1
     }
     fn initialize_control(control: &mut KernelObject, pages: &Pages, id: u16,
         submitted: u64, completed: [u8; 8]) -> Result {
@@ -1091,9 +1249,6 @@ impl ComputePool {
     }
     pub(crate) fn descriptor(&self) -> Result<PoolDescriptor> {
         self.pages.as_ref().ok_or(EAGAIN)?.descriptor(self.id)
-    }
-    pub(crate) fn completed_submissions(&self) -> Result<u64> {
-        Ok(u64::from_le_bytes(self.completed_bytes()?))
     }
     fn completed_bytes(&self) -> Result<[u8; 8]> {
         let offset = if self.m5 { super::fw::m5::pool::completed_offset() } else { FreeListControl::COMPLETED };
@@ -1137,12 +1292,13 @@ impl ComputePool {
     /// rewrites the page-pool descriptor row before the queue is kicked again.
     /// As render repopulation does, the firmware-completed counter is carried
     /// over so it stays consistent with the host submitted counter in `state`.
-    pub(crate) fn rearm(&mut self, pages: Pages) -> Result {
+    /// Takes `pages` only once they are written in: on failure they stay with the caller.
+    pub(crate) fn rearm(&mut self, pages: &mut Option<Pages>) -> Result {
         if self.pages.is_some() {
             return Err(EBUSY);
         }
-        self.write_pages(&pages)?;
-        self.pages = Some(pages);
+        self.write_pages(pages.as_ref().ok_or(EINVAL)?)?;
+        self.pages = pages.take();
         Ok(())
     }
     /// Preserve both sets of pages on failure. The caller owns the consumed
@@ -1209,7 +1365,9 @@ pub(crate) struct Owner {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum LeasePhase {
-    Preparing,
+    /// Active and/or preparing. `references == commands + preparing` with
+    /// `commands >= 2 * preparing`. When `references == 0`, `published` is
+    /// true and a final `FreeListRelease` is pending.
     Ready,
     /// No reference since the given time. The registration stays live so that
     /// the owner's next render reuses it without a control-ring release; the
@@ -1232,6 +1390,8 @@ pub(crate) struct Lease {
     generation: u64,
     references: u32,
     commands: u32,
+    preparing: u32,
+    published: bool,
     phase: LeasePhase,
     previous_release: Option<u32>,
 }
@@ -1247,7 +1407,9 @@ impl Lease {
                 generation: 0,
                 references: 3,
                 commands: 2,
-                phase: LeasePhase::Preparing,
+                preparing: 1,
+                published: false,
+                phase: LeasePhase::Ready,
                 previous_release: None,
             });
         };
@@ -1270,6 +1432,7 @@ impl Lease {
         }
         let references = previous.references.checked_add(3).ok_or(EOVERFLOW)?;
         let commands = previous.commands.checked_add(2).ok_or(EOVERFLOW)?;
+        let preparing = previous.preparing.checked_add(1).ok_or(EOVERFLOW)?;
         Ok(Self {
             owner,
             generation: if overlapping {
@@ -1279,7 +1442,9 @@ impl Lease {
             },
             references,
             commands,
-            phase: LeasePhase::Preparing,
+            preparing,
+            published: overlapping && previous.published,
+            phase: LeasePhase::Ready,
             previous_release: previous.release_witness(),
         })
     }
@@ -1296,9 +1461,14 @@ impl Lease {
             LeasePhase::ReleaseSent(_) | LeasePhase::Released
         ) && self.references == 0
             && self.commands == 0
+            && self.preparing == 0
     }
     pub(crate) fn released(&self) -> bool {
-        self.phase == LeasePhase::Released && self.previous_release.is_none()
+        self.phase == LeasePhase::Released
+            && self.previous_release.is_none()
+            && self.references == 0
+            && self.commands == 0
+            && self.preparing == 0
     }
     pub(crate) fn release_witness(&self) -> Option<u32> {
         match self.phase {
@@ -1309,12 +1479,46 @@ impl Lease {
 
     /// Publication retires preparation independently of the command references.
     pub(crate) fn retire_prepare(&mut self) -> Result {
-        if self.phase != LeasePhase::Preparing || self.references < 3 {
+        let reserved_refs = self.preparing.checked_mul(3).ok_or(EINVAL)?;
+        let reserved_cmds = self.preparing.checked_mul(2).ok_or(EINVAL)?;
+        if self.phase != LeasePhase::Ready
+            || self.preparing == 0
+            || self.references < reserved_refs
+            || self.commands < reserved_cmds
+        {
             return Err(EINVAL);
         }
+        self.preparing -= 1;
         self.references -= 1;
-        self.phase = LeasePhase::Ready;
+        self.published = true;
         Ok(())
+    }
+    /// Rolls back one unpublished `acquire()` without disturbing sibling
+    /// completions or observed release witnesses that occurred meanwhile.
+    /// If the rolled-back preparation held the last reference on an already
+    /// published generation, its final release becomes pending.
+    pub(crate) fn cancel_prepare(
+        &mut self,
+    ) -> Result<Option<super::fw::channels::FreeListRelease>> {
+        let reserved_refs = self.preparing.checked_mul(3).ok_or(EINVAL)?;
+        let reserved_cmds = self.preparing.checked_mul(2).ok_or(EINVAL)?;
+        if self.phase != LeasePhase::Ready
+            || self.preparing == 0
+            || self.references < reserved_refs
+            || self.commands < reserved_cmds
+        {
+            return Err(EINVAL);
+        }
+        self.preparing -= 1;
+        self.references -= 3;
+        self.commands -= 2;
+        if self.references == 0 && !self.published {
+            self.phase = match self.previous_release.take() {
+                Some(cursor) => LeasePhase::ReleaseSent(cursor),
+                None => LeasePhase::Released,
+            };
+        }
+        Ok(self.pending_release())
     }
     /// Fixed prepopulated pools never submit an asynchronous growth request.
     /// An incoming growth completion therefore cannot name a live request.
@@ -1331,7 +1535,13 @@ impl Lease {
         &mut self,
         linger: bool,
     ) -> Result<Option<super::fw::channels::FreeListRelease>> {
-        if self.phase != LeasePhase::Ready || self.references < 2 || self.commands < 2 {
+        let reserved_refs = self.preparing.checked_mul(3).ok_or(EINVAL)?;
+        let reserved_cmds = self.preparing.checked_mul(2).ok_or(EINVAL)?;
+        if self.phase != LeasePhase::Ready
+            || !self.published
+            || self.references < reserved_refs.saturating_add(2)
+            || self.commands < reserved_cmds.saturating_add(2)
+        {
             return Err(EINVAL);
         }
         self.references -= 2;
@@ -1355,7 +1565,7 @@ impl Lease {
         }
     }
     pub(crate) fn pending_release(&self) -> Option<super::fw::channels::FreeListRelease> {
-        (self.phase == LeasePhase::Ready && self.references == 0).then(|| {
+        (self.phase == LeasePhase::Ready && self.references == 0 && self.published).then(|| {
             super::fw::channels::FreeListRelease::new(self.generation, self.owner.buffer_slot)
         })
     }
@@ -1366,10 +1576,6 @@ impl Lease {
         }
         self.phase = LeasePhase::ReleaseSent(cursor);
         Ok(())
-    }
-    /// Only sent releases and inherited release witnesses consume cursors.
-    pub(crate) fn needs_release_observation(&self) -> bool {
-        self.previous_release.is_some() || matches!(self.phase, LeasePhase::ReleaseSent(_))
     }
 
     /// Observes all older release records passed by one consumer snapshot.
@@ -1410,6 +1616,23 @@ impl RenderIds {
         self.used[0].load(Ordering::Acquire).count_ones()
             + (self.used[1].load(Ordering::Acquire) & !(1u64 << 63)).count_ones()
     }
+
+    /// The firmware is stopped and every pair that named a lease is gone.
+    /// Leftover cells re-claim on the next pin; stale pins fail with StaleLease.
+    pub(crate) fn reset_to_probe(&self) {
+        let mut state = self.state.lock();
+        let cells = core::mem::replace(
+            &mut state.cells,
+            [const { None }; render_ids::COUNT],
+        );
+        state.leases = render_ids::State::new();
+        self.used[0].store(0, Ordering::Release);
+        self.used[1].store(1u64 << 63, Ordering::Release);
+        drop(state);
+        drop(cells);
+        self.available.notify();
+    }
+
 }
 
 #[kunit_tests(asahi_g17_render_id_capacity)]
@@ -1429,5 +1652,156 @@ mod capacity_tests {
             drop(pools);
             assert_eq!(ids.used(), 0);
         }
+    }
+
+    #[test]
+    fn fixed_render_id_drop_wakes_queue_waiters_and_cancel_avoids_self_wake() {
+        let waiters = crate::g17::availability::Availability::new().unwrap();
+        let ids = RenderIds::with_waiters(Some(waiters.clone())).unwrap();
+        let mut pools = KVec::with_capacity(127, GFP_KERNEL).unwrap();
+        for _ in 0..127 {
+            assert!(ids.has_room());
+            pools.push(RenderId::new(&ids).unwrap(), GFP_KERNEL).unwrap();
+        }
+        assert!(!ids.has_room());
+        let observed = waiters.observe();
+        assert!(matches!(RenderId::new(&ids), Err(ENOSPC)));
+        assert_eq!(waiters.observe(), observed);
+
+        drop(pools.pop());
+        assert!(ids.has_room());
+        let after_drop = waiters.observe();
+        assert_ne!(after_drop, observed);
+
+        let peer = waiters.observe();
+        let id = RenderId::new(&ids).unwrap();
+        let next = id.cancel(after_drop);
+        assert_eq!(next, waiters.observe());
+        assert_ne!(waiters.observe(), peer);
+        drop(pools);
+    }
+
+    fn owner(slot: u32, serial: u64) -> Owner {
+        Owner {
+            serial,
+            epoch: 1,
+            buffer_slot: slot,
+            control_va: 0x1000,
+            ring_va: 0x2000,
+            cookie: 0x3000,
+        }
+    }
+
+    #[test]
+    fn sibling_render_completes_while_direct_prepare_is_lent() {
+        let owner = owner(129, 1);
+        let mut lease = Lease::acquire(None, owner).unwrap();
+        // An unactivated preparation cannot complete as a render.
+        assert!(matches!(lease.complete_render(false), Err(EINVAL)));
+        lease.retire_prepare().unwrap();
+
+        // Sibling pair lends the same pool off-lock.
+        lease = Lease::acquire(Some(&lease), owner).unwrap();
+        assert_eq!(lease.generation(), 0);
+        // Active sibling completes while the direct preparation is still lent.
+        assert!(lease.complete_render(false).unwrap().is_none());
+        // No other published render remains until the lent preparation activates.
+        assert!(matches!(lease.complete_render(false), Err(EINVAL)));
+
+        lease.retire_prepare().unwrap();
+        let release = lease.complete_render(false).unwrap();
+        assert!(release.is_some());
+        assert!(lease.pending_release().is_some());
+    }
+
+    #[test]
+    fn rollback_after_sibling_completion_exposes_pending_release() {
+        let owner = owner(129, 1);
+        let mut lease = Lease::acquire(None, owner).unwrap();
+        lease.retire_prepare().unwrap();
+
+        // Sibling prepares off-lock, active sibling retires, then preparation rolls back.
+        lease = Lease::acquire(Some(&lease), owner).unwrap();
+        assert!(lease.complete_render(false).unwrap().is_none());
+        let release = lease.cancel_prepare().unwrap();
+        assert!(release.is_some());
+        assert!(lease.pending_release().is_some());
+        lease.mark_release_sent(4).unwrap();
+        assert!(lease.reacquirable());
+    }
+
+    #[test]
+    fn rollback_of_unpublished_generation_preserves_release_witness() {
+        let owner = owner(129, 1);
+        let mut lease = Lease::acquire(None, owner).unwrap();
+        assert!(lease.cancel_prepare().unwrap().is_none());
+        assert!(lease.released());
+        assert!(lease.pending_release().is_none());
+
+        // Publish and send release at cursor 5, then reacquire and observe consumption
+        // before rolling back the unpublished successor.
+        lease = Lease::acquire(Some(&lease), owner).unwrap();
+        lease.retire_prepare().unwrap();
+        assert!(lease.complete_render(false).unwrap().is_some());
+        lease.mark_release_sent(5).unwrap();
+
+        let mut unconsumed = Lease::acquire(Some(&lease), owner).unwrap();
+        assert!(unconsumed.cancel_prepare().unwrap().is_none());
+        assert!(unconsumed.reacquirable());
+        assert!(!unconsumed.released());
+        assert_eq!(unconsumed.release_witness(), Some(5));
+
+        let mut consumed = Lease::acquire(Some(&lease), owner).unwrap();
+        consumed.observe_releases(6, 6).unwrap();
+        assert!(consumed.cancel_prepare().unwrap().is_none());
+        assert!(consumed.released());
+        assert_eq!(consumed.release_witness(), None);
+    }
+
+    #[test]
+    fn render_claim_blocks_vacate_until_dropped() {
+        let claims = Arc::new(AtomicU32::new(0), GFP_KERNEL).unwrap();
+        assert!(RenderPool::can_vacate(&claims));
+        let first = RenderClaim::new(claims.clone());
+        let second = RenderClaim::new(claims.clone());
+        assert!(!RenderPool::can_vacate(&claims));
+        drop(first);
+        assert!(!RenderPool::can_vacate(&claims));
+        drop(second);
+        assert!(RenderPool::can_vacate(&claims));
+    }
+
+    #[test]
+    fn lower_freed_guard_runs_after_backing_unmap() {
+        struct UnmapProbe {
+            unmapped: Arc<AtomicBool>,
+            freed_at_unmap: Arc<AtomicU64>,
+        }
+        impl Drop for UnmapProbe {
+            fn drop(&mut self) {
+                self.freed_at_unmap.store(LOWER_FREED.load(Ordering::Acquire), Ordering::Release);
+                self.unmapped.store(true, Ordering::Release);
+            }
+        }
+        struct Holder {
+            _backing: UnmapProbe,
+            _freed: LowerFreed,
+        }
+
+        let before = LOWER_FREED.load(Ordering::Acquire);
+        let unmapped = Arc::new(AtomicBool::new(false), GFP_KERNEL).unwrap();
+        let freed_at_unmap = Arc::new(AtomicU64::new(u64::MAX), GFP_KERNEL).unwrap();
+        let holder = Holder {
+            _backing: UnmapProbe {
+                unmapped: unmapped.clone(),
+                freed_at_unmap: freed_at_unmap.clone(),
+            },
+            _freed: LowerFreed,
+        };
+        drop(holder);
+        assert!(unmapped.load(Ordering::Acquire));
+        // Backing unmapped before LOWER_FREED was incremented; guard bumped it strictly after.
+        assert_eq!(freed_at_unmap.load(Ordering::Acquire), before);
+        assert_eq!(LOWER_FREED.load(Ordering::Acquire), before.wrapping_add(1));
     }
 }

@@ -5,18 +5,25 @@
  * Copyright (C) 2023 The Asahi Linux Contributors
  */
 
+#include <linux/crc32.h>
 #include <linux/io.h>
 #include <linux/iommu.h>
 #include <linux/module.h>
 #include <linux/of_address.h>
 #include <linux/of_device.h>
 #include <linux/of_reserved_mem.h>
+#include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
+#include <linux/sizes.h>
+#include <linux/sort.h>
 #include <linux/suspend.h>
+#include <linux/sysfs.h>
 #include <linux/workqueue.h>
+#include <kunit/static_stub.h>
 
+#include "isp-ane.h"
 #include "isp-cam.h"
 #include "isp-fw.h"
 #include "isp-iommu.h"
@@ -283,6 +290,8 @@ static int apple_isp_copy_fw_data(struct apple_isp *isp)
  * trees from before those were described run it resident instead
  * (hw->resident_fallback), as it ran before.
  */
+#define ISP_T6041_NON_AMCC_MMIO	7
+
 static void apple_isp_select_hw(struct apple_isp *isp)
 {
 	struct device *dev = isp->dev;
@@ -293,6 +302,36 @@ static void apple_isp_select_hw(struct apple_isp *isp)
 
 	struct device_node *dart __free(device_node) =
 		of_parse_phandle(dev->of_node, "iommus", 0);
+
+	/*
+	 * apple,t6041-isp is also the T6040 ISP: T6040 has four AMCCs, T6041
+	 * six on binned parts and eight on full-die parts. Trim the mapped DSID
+	 * windows and broadcast-clear count to the AMCC ranges described on
+	 * isp_dart0. Without them, keep the four that every part has, as
+	 * before T6041's own windows were described.
+	 */
+	if (of_device_is_compatible(dev->of_node, "apple,t6041-isp")) {
+		unsigned int amccs = 4;
+		int n = dart ? of_property_count_u64_elems(dart, "apple,dapf-ranges") : -EINVAL;
+
+		if (n > 0 && !(n % 2)) {
+			unsigned int found = 0;
+
+			for (int i = 0; i < n; i += 2) {
+				u64 start = 0;
+
+				if (!of_property_read_u64_index(dart, "apple,dapf-ranges",
+								i, &start) &&
+				    start >= 0x220004000ULL && start <= 0x22e004000ULL &&
+				    !((start - 0x220004000ULL) % 0x2000000ULL))
+					found++;
+			}
+			if (found >= 4 && found <= 8)
+				amccs = found;
+		}
+		hw->dsid_count = amccs;
+		hw->num_fw_mmio = ISP_T6041_NON_AMCC_MMIO + amccs;
+	}
 
 	/*
 	 * Resident firmware that starts again (hw->fw_restart) runs from its own
@@ -325,6 +364,209 @@ static void apple_isp_select_hw(struct apple_isp *isp)
 	hw->dapf = NULL;
 	hw->num_dapf = 0;
 	hw->fw_idle_ms = 0;
+}
+
+/* A T8132 address filter bank has 16 slices. */
+#define ISP_MAX_DT_DAPF 16
+
+static int isp_mmio_window_cmp(const void *a, const void *b)
+{
+	const struct isp_mmio_window *wa = a, *wb = b;
+
+	return wa->base < wb->base ? -1 : wa->base > wb->base;
+}
+
+/*
+ * The firmware reaches the address filter windows through its DART at their
+ * physical addresses: the 16 KiB pages that contain them, sorted, with
+ * overlapping and adjacent ones merged so that each is mapped once. Returns
+ * their count; @out has room for @num.
+ */
+static unsigned int isp_dapf_mmio_windows(const struct isp_dapf_window *dapf,
+					  unsigned int num,
+					  struct isp_mmio_window *out)
+{
+	unsigned int used = 0;
+
+	for (unsigned int i = 0; i < num; i++) {
+		u64 base = ALIGN_DOWN(dapf[i].start, SZ_16K);
+
+		out[i].base = base;
+		out[i].size = ALIGN(dapf[i].end + 1, SZ_16K) - base;
+	}
+	sort(out, num, sizeof(*out), isp_mmio_window_cmp, NULL);
+
+	for (unsigned int i = 0; i < num; i++) {
+		struct isp_mmio_window *last = used ? &out[used - 1] : NULL;
+
+		if (last && out[i].base <= last->base + last->size) {
+			last->size = max(last->size,
+					 out[i].base + out[i].size - last->base);
+			continue;
+		}
+		out[used++] = out[i];
+	}
+
+	return used;
+}
+
+/*
+ * Default DAPF control word for MMIO filter entries; broad non-MMIO ranges
+ * (such as the 0x0..0xa0000000 record on J516s) use a different control word.
+ */
+#define ISP_DART_DAPF_CTRL_MMIO		0x31
+
+/*
+ * Derive sorted, merged 16 KiB-aligned MMIO windows from a DART's
+ * apple,dapf-ranges (start/end pairs) and optional apple,dapf-ctrl words.
+ * Broad non-MMIO records are excluded. Returns the window count or -EINVAL.
+ */
+static int isp_dart_dapf_mmio_windows(const u64 *ranges, const u32 *ctrl,
+				      unsigned int num,
+				      struct isp_mmio_window *out)
+{
+	struct isp_dapf_window filtered[ISP_MAX_DT_DAPF];
+	unsigned int kept = 0;
+
+	if (!num || num > ISP_MAX_DT_DAPF)
+		return -EINVAL;
+
+	for (unsigned int i = 0; i < num; i++) {
+		u64 start = ranges[2 * i];
+		u64 end = ranges[2 * i + 1];
+
+		if (end < start || end > U64_MAX - SZ_16K)
+			return -EINVAL;
+		if (ctrl ? ctrl[i] != ISP_DART_DAPF_CTRL_MMIO : start == 0)
+			continue;
+		filtered[kept].start = start;
+		filtered[kept].end = end;
+		kept++;
+	}
+
+	if (!kept)
+		return 0;
+
+	return isp_dapf_mmio_windows(filtered, kept, out);
+}
+
+/*
+ * Derive fw_mmio from the board's first ISP DART node when described in DT,
+ * so board-specific MMIO windows are never hardcoded per SoC compatible.
+ */
+static int apple_isp_of_dart_mmio(struct apple_isp *isp)
+{
+	struct device *dev = isp->dev;
+	struct apple_isp_hw *hw = &isp->hw_local;
+	struct device_node *dart __free(device_node) =
+		of_parse_phandle(dev->of_node, "iommus", 0);
+	struct isp_mmio_window *mmio;
+	u64 *ranges;
+	u32 *ctrl = NULL;
+	unsigned int num;
+	int n, nc, ret;
+
+	if (!hw->fw_mmio_from_dart_dapf || !dart ||
+	    !of_property_present(dart, "apple,dapf-ranges"))
+		return 0;
+
+	n = of_property_count_u64_elems(dart, "apple,dapf-ranges");
+	if (n <= 0 || (n % 2) || n / 2 > ISP_MAX_DT_DAPF)
+		return dev_err_probe(dev, -EINVAL,
+				     "ISP DART apple,dapf-ranges needs 1 to %d start and end pairs\n",
+				     ISP_MAX_DT_DAPF);
+	num = n / 2;
+
+	ranges = devm_kcalloc(dev, n, sizeof(*ranges), GFP_KERNEL);
+	mmio = devm_kcalloc(dev, num, sizeof(*mmio), GFP_KERNEL);
+	if (!ranges || !mmio)
+		return -ENOMEM;
+
+	ret = of_property_read_u64_array(dart, "apple,dapf-ranges", ranges, n);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to read ISP DART apple,dapf-ranges\n");
+
+	if (of_property_present(dart, "apple,dapf-ctrl")) {
+		nc = of_property_count_u32_elems(dart, "apple,dapf-ctrl");
+		if (nc != num)
+			return dev_err_probe(dev, -EINVAL,
+					     "ISP DART apple,dapf-ctrl needs %u entries, got %d\n",
+					     num, nc);
+		ctrl = devm_kcalloc(dev, num, sizeof(*ctrl), GFP_KERNEL);
+		if (!ctrl)
+			return -ENOMEM;
+		ret = of_property_read_u32_array(dart, "apple,dapf-ctrl", ctrl, num);
+		if (ret)
+			return dev_err_probe(dev, ret, "failed to read ISP DART apple,dapf-ctrl\n");
+	}
+
+	ret = isp_dart_dapf_mmio_windows(ranges, ctrl, num, mmio);
+	devm_kfree(dev, ranges);
+	if (ctrl)
+		devm_kfree(dev, ctrl);
+	if (ret < 0)
+		return dev_err_probe(dev, ret, "invalid ISP DART apple,dapf-ranges entry\n");
+
+	hw->fw_mmio = ret ? mmio : NULL;
+	hw->num_fw_mmio = ret;
+	return 0;
+}
+
+/*
+ * With hw->dapf_from_dt, apple,dapf-ranges has the address filter windows of
+ * the ADT's ISP DART, inclusive start and end pairs in record order, which
+ * the boot loader copies. Without them the firmware cannot run again after
+ * its first power-down, so the camera is not used.
+ */
+static int apple_isp_of_dapf(struct apple_isp *isp)
+{
+	struct device *dev = isp->dev;
+	struct apple_isp_hw *hw = &isp->hw_local;
+	struct isp_dapf_window *dapf;
+	struct isp_mmio_window *mmio;
+	unsigned int num;
+	u64 *ranges;
+	int n;
+
+	if (!hw->dapf_from_dt)
+		return 0;
+
+	n = of_property_count_u64_elems(dev->of_node, "apple,dapf-ranges");
+	if (n == -EINVAL)
+		return dev_err_probe(dev, -ENODEV,
+				     "the boot loader gave no address filter (apple,dapf-ranges)\n");
+	if (n <= 0 || n % 2 || n / 2 > ISP_MAX_DT_DAPF)
+		return dev_err_probe(dev, -EINVAL,
+				     "apple,dapf-ranges needs 1 to %d start and end pairs\n",
+				     ISP_MAX_DT_DAPF);
+	num = n / 2;
+
+	ranges = devm_kcalloc(dev, n, sizeof(*ranges), GFP_KERNEL);
+	dapf = devm_kcalloc(dev, num, sizeof(*dapf), GFP_KERNEL);
+	mmio = devm_kcalloc(dev, num, sizeof(*mmio), GFP_KERNEL);
+	if (!ranges || !dapf || !mmio)
+		return -ENOMEM;
+
+	n = of_property_read_u64_array(dev->of_node, "apple,dapf-ranges", ranges, n);
+	if (n)
+		return dev_err_probe(dev, n, "failed to read apple,dapf-ranges\n");
+
+	for (unsigned int i = 0; i < num; i++) {
+		dapf[i].start = ranges[2 * i];
+		dapf[i].end = ranges[2 * i + 1];
+		if (dapf[i].end < dapf[i].start || dapf[i].end > U64_MAX - SZ_16K)
+			return dev_err_probe(dev, -EINVAL,
+					     "address filter window %u 0x%llx-0x%llx is invalid\n",
+					     i, dapf[i].start, dapf[i].end);
+	}
+	devm_kfree(dev, ranges);
+
+	hw->dapf = dapf;
+	hw->num_dapf = num;
+	hw->fw_mmio = mmio;
+	hw->num_fw_mmio = isp_dapf_mmio_windows(dapf, num, mmio);
+
+	return 0;
 }
 
 /*
@@ -410,7 +652,8 @@ static int apple_isp_init_iommu(struct apple_isp *isp)
 
 	isp->domain = iommu_get_domain_for_dev(isp->dev);
 	if (!isp->domain)
-		return -ENODEV;
+		return of_property_present(dev->of_node, "iommus") ?
+		       -EPROBE_DEFER : -ENODEV;
 	isp->shift = __ffs(isp->domain->pgsize_bitmap);
 	isp->fw_iova_mask = isp->hw->fw_iova_mask ?: U64_MAX;
 
@@ -550,11 +793,6 @@ static int apple_isp_init_presets(struct apple_isp *isp)
 	return 0;
 }
 
-/* Preview only; processing and image quality need separate qualification. */
-static bool preview_26 = true;
-module_param(preview_26, bool, 0400);
-MODULE_PARM_DESC(preview_26, "Enable J613 preview on ISP firmware 26.6.2 (default: true; false disables)");
-
 static const char * isp_fw2str(enum isp_firmware_version version)
 {
 	switch (version) {
@@ -608,6 +846,19 @@ static enum isp_firmware_version isp_read_fw_version(struct device *dev,
 		else if (ver[0] == 14 && ver[1] == 7 && ver[2] == 0)
 			return ISP_FIRMWARE_V_14_7;
 
+		/*
+		 * 27.2.0 keeps the 26.6.2 command layout (run on T8122). Any
+		 * other newer build stays unknown until it has been run: an
+		 * unknown version selects the 12.x layout, whose 32-bit set
+		 * file load such firmware refuses, so it fails closed.
+		 */
+		if (ver[0] == 27 && ver[1] == 2 && ver[2] == 0) {
+			if (!strcmp(name, "apple,firmware-compat"))
+				dev_info(dev, "%s %d.%d.%d uses the 26.6.2 layout\n",
+					 name, ver[0], ver[1], ver[2]);
+			return ISP_FIRMWARE_V_26_6_2;
+		}
+
 		dev_warn(dev, "unknown %s: %d.%d.%d\n", name, ver[0], ver[1], ver[2]);
 		break;
 	case 4:
@@ -649,18 +900,6 @@ isp_check_firmware_version(struct apple_isp *isp)
 	return compat;
 }
 
-static bool isp_preview26_admitted(struct device *dev,
-				   enum isp_firmware_version compat)
-{
-	if (compat != ISP_FIRMWARE_V_26_6_2 || !preview_26 ||
-	    !of_machine_is_compatible("apple,j613"))
-		return false;
-	if (!of_device_is_compatible(dev->of_node, "apple,t8122-isp"))
-		return false;
-	return isp_read_fw_version(dev, "apple,firmware-version") ==
-		ISP_FIRMWARE_V_26_6_2;
-}
-
 /* After a system sleep, see apple_isp_resume(). */
 static void apple_isp_resume_work(struct work_struct *work)
 {
@@ -672,19 +911,79 @@ static void apple_isp_resume_work(struct work_struct *work)
 	apple_isp_video_resume(isp);
 }
 
+/* Start a stream that a system sleep stopped again, from process context. */
+static void apple_isp_pm_restart(struct apple_isp *isp)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_isp_pm_restart, isp);
+	if (test_bit(ISP_STATE_SLEEPING, &isp->state))
+		queue_work(system_freezable_wq, &isp->resume_work);
+}
+
 /*
  * Idle firmware that starts again from its own memory is stopped before a
  * system sleep begins, as macOS's camera service powers an idle ISP off
  * before the kernel sleeps: the sleep then finds it off, as after a stream.
+ *
+ * With an ANE peer, a stream stops here too: the ANE powers off at its own
+ * PM_SUSPEND_PREPARE, which runs after this one (pm_nb.priority 1), and the
+ * ISP firmware must have let go of its endpoint by then. The stream starts
+ * again only after the ANE's PM_POST_SUSPEND (pm_post_nb.priority -1): until
+ * then the ANE refuses a new endpoint.
+ *
+ * A notifier that refuses the sleep gets the post event sent only to the
+ * notifiers before it (pm_notifier_call_chain_robust()). When that refusal
+ * came before pm_post_nb, this one restarts the stream. A slept ANE gets its
+ * post right after this one, in the same walk; the restart boots the ISP
+ * firmware before it asks for the endpoint, and an ANE still asleep then
+ * would only leave that stream without MLVNR (it refuses with -EAGAIN).
  */
 static int apple_isp_pm_notify(struct notifier_block *nb, unsigned long event,
 			       void *unused)
 {
 	struct apple_isp *isp = container_of(nb, struct apple_isp, pm_nb);
 
-	if (event == PM_SUSPEND_PREPARE || event == PM_HIBERNATION_PREPARE)
+	switch (event) {
+	case PM_SUSPEND_PREPARE:
+		if (READ_ONCE(isp->ane))
+			apple_isp_video_suspend(isp);
+		fallthrough;
+	case PM_HIBERNATION_PREPARE:
 		apple_isp_firmware_flush(isp);
+		break;
+	case PM_POST_SUSPEND:
+		if (!isp->pm_post_armed)
+			apple_isp_pm_restart(isp);
+		break;
+	}
 	return NOTIFY_DONE;
+}
+
+static int apple_isp_pm_post_notify(struct notifier_block *nb, unsigned long event,
+				    void *unused)
+{
+	struct apple_isp *isp = container_of(nb, struct apple_isp, pm_post_nb);
+
+	switch (event) {
+	case PM_SUSPEND_PREPARE:
+		isp->pm_post_armed = true;
+		break;
+	case PM_POST_SUSPEND:
+		isp->pm_post_armed = false;
+		apple_isp_pm_restart(isp);
+		break;
+	}
+	return NOTIFY_DONE;
+}
+
+/*
+ * The node of the DCP presenting the software camera indicator
+ * (apple,camera-indicator). A working provider requires a confirmed present
+ * before streaming. Look up the device at stream start so a DCP that binds
+ * after the ISP can still provide the indicator.
+ */
+static struct device_node *apple_isp_indicator_node(struct device *dev)
+{
+	return of_parse_phandle(dev->of_node, "apple,camera-indicator", 0);
 }
 
 static int apple_isp_probe(struct platform_device *pdev)
@@ -708,6 +1007,9 @@ static int apple_isp_probe(struct platform_device *pdev)
 
 	isp->dev = dev;
 	isp->hw = of_device_get_match_data(dev);
+	isp->capture_indicator_required =
+		of_property_present(dev->of_node, "apple,camera-indicator");
+	isp->dcp_np = apple_isp_indicator_node(dev);
 	platform_set_drvdata(pdev, isp);
 	dev_set_drvdata(dev, isp);
 
@@ -715,17 +1017,6 @@ static int apple_isp_probe(struct platform_device *pdev)
 	 * with unknown firmware.
 	 */
 	isp->fw_compat = isp_check_firmware_version(isp);
-	if (isp->hw->fw_abi != ISP_FW_ABI_H17 &&
-	    (isp->fw_compat == ISP_FIRMWARE_V_26_6_2 ||
-	     isp_read_fw_version(dev, "apple,firmware-version") ==
-						ISP_FIRMWARE_V_26_6_2)) {
-		if (!isp_preview26_admitted(dev, isp->fw_compat)) {
-			err = dev_err_probe(dev, -ENODEV,
-					    "26.6.2 preview requires J613/T8122; preview_26=0 disables it\n");
-			goto free_isp;
-		}
-		isp->preview_26 = true;
-	}
 
 	err = of_property_read_u32(dev->of_node, "apple,platform-id",
 				   &isp->platform_id);
@@ -743,6 +1034,25 @@ static int apple_isp_probe(struct platform_device *pdev)
 	/* the sensor connection layout, for firmware that takes it at boot */
 	of_property_read_u32(dev->of_node, "apple,cam-connections-scheme",
 			     &isp->cam_connections_scheme);
+	isp->center_stage = of_property_read_bool(dev->of_node,
+						  "apple,center-stage");
+
+	{
+		u32 mlvnr_cfg[2];
+
+		err = of_property_read_u32_array(dev->of_node,
+						 "apple,mlvnr-sensor-config",
+						 mlvnr_cfg, 2);
+		if (!err) {
+			isp->has_mlvnr_config = true;
+			isp->mlvnr_config_from = mlvnr_cfg[0];
+			isp->mlvnr_config_to = mlvnr_cfg[1];
+		} else if (err != -EINVAL) {
+			dev_warn(dev,
+				 "ignoring invalid 'apple,mlvnr-sensor-config': %d\n",
+				 err);
+		}
+	}
 
 	err = apple_isp_init_presets(isp);
 	if (err) {
@@ -751,6 +1061,14 @@ static int apple_isp_probe(struct platform_device *pdev)
 	}
 
 	apple_isp_select_hw(isp);
+
+	err = apple_isp_of_dapf(isp);
+	if (err)
+		goto free_isp;
+
+	err = apple_isp_of_dart_mmio(isp);
+	if (err)
+		goto free_isp;
 
 	err = apple_isp_attach_genpd(isp);
 	if (err) {
@@ -841,7 +1159,7 @@ static int apple_isp_probe(struct platform_device *pdev)
 
 	err = apple_isp_init_iommu(isp);
 	if (err) {
-		dev_err(dev, "failed to init iommu: %d\n", err);
+		dev_err_probe(dev, err, "failed to init iommu\n");
 		goto destroy_wq;
 	}
 
@@ -860,13 +1178,19 @@ static int apple_isp_probe(struct platform_device *pdev)
 		}
 	}
 
+	pm_runtime_get_noresume(dev);
+	err = pm_runtime_set_active(dev);
+	if (err) {
+		pm_runtime_put_noidle(dev);
+		goto free_surface;
+	}
 	pm_runtime_enable(dev);
 
 	if (!isp->hw->deferred_start) {
 		err = apple_isp_detect_camera(isp);
 		if (err) {
 			dev_err(dev, "failed to detect camera: %d\n", err);
-			goto free_surface;
+			goto disable_rpm;
 		}
 	}
 
@@ -876,17 +1200,32 @@ static int apple_isp_probe(struct platform_device *pdev)
 		goto halt_firmware;
 	}
 
-	if (isp->hw->fw_idle_ms && isp->hw->resident_fw) {
+	if ((isp->hw->fw_idle_ms && isp->hw->resident_fw) ||
+	    isp->hw->peer_doorbell) {
 		isp->pm_nb.notifier_call = apple_isp_pm_notify;
+		/* Around the ANE's notifier, see apple_isp_pm_notify(). */
+		isp->pm_nb.priority = 1;
 		register_pm_notifier(&isp->pm_nb);
+		isp->pm_post_nb.notifier_call = apple_isp_pm_post_notify;
+		isp->pm_post_nb.priority = -1;
+		register_pm_notifier(&isp->pm_post_nb);
 	}
+
+	pm_runtime_put_sync(dev);
 
 	return 0;
 
 halt_firmware:
 	apple_isp_firmware_halt(isp);
-free_surface:
+disable_rpm:
+	/* A forced stop, also in the camera detection, schedules a restart. */
+	cancel_delayed_work_sync(&isp->fw_recover_work);
 	pm_runtime_disable(dev);
+	pm_runtime_set_suspended(dev);
+	pm_runtime_put_noidle(dev);
+free_surface:
+	/* The camera detection may have taken the ANE peer. */
+	isp_ane_put(isp);
 	apple_isp_free_firmware_surface(isp);
 free_iommu:
 	apple_isp_free_iommu(isp);
@@ -895,6 +1234,8 @@ destroy_wq:
 detach_genpd:
 	apple_isp_detach_genpd(isp);
 free_isp:
+	put_device(isp->dcp);
+	of_node_put(isp->dcp_np);
 	kfree(isp->sensor_configs);
 	/* Nothing else can reach it before the video device is registered. */
 	kfree(isp);
@@ -905,19 +1246,26 @@ static void apple_isp_remove(struct platform_device *pdev)
 {
 	struct apple_isp *isp = platform_get_drvdata(pdev);
 
-	if (isp->pm_nb.notifier_call)
+	if (isp->pm_nb.notifier_call) {
 		unregister_pm_notifier(&isp->pm_nb);
+		unregister_pm_notifier(&isp->pm_post_nb);
+	}
 	cancel_work_sync(&isp->resume_work);
 	apple_isp_remove_video(isp);
 	/* Stop resident firmware before freeing what it may still use. */
 	apple_isp_firmware_flush(isp);
 	apple_isp_firmware_halt(isp);
+	/* A forced stop schedules a restart: none after the last halt. */
+	cancel_delayed_work_sync(&isp->fw_recover_work);
+	isp_ane_put(isp);
 	apple_isp_free_video(isp);
 	pm_runtime_disable(isp->dev);
 	apple_isp_free_firmware_surface(isp);
 	apple_isp_free_iommu(isp);
 	destroy_workqueue(isp->wq);
 	apple_isp_detach_genpd(isp);
+	put_device(isp->dcp);
+	of_node_put(isp->dcp_np);
 	/* Freed now, or when the last open file is closed. */
 	v4l2_device_put(&isp->v4l2_dev);
 }
@@ -1028,7 +1376,7 @@ static const struct apple_isp_hw apple_isp_hw_t6020 = {
 
 static const struct apple_isp_hw apple_isp_hw_t8122 = {
 	.gen = ISP_GEN_T8112,
-	.pmu_base = 0x2d07040000,
+	.pmu_base = 0x2d0704000,
 
 	.dsid_count = 1,
 	.dsid_clr_base0 = 0x2221c4000,
@@ -1044,9 +1392,14 @@ static const struct apple_isp_hw apple_isp_hw_t8122 = {
 	.bandwidth_size = 0x8,
 	.mbox_irq_enable = ISP_MBOX_IRQ_ENABLE_T6031,
 
+	/* ADT dart-ane dapf-instance-0 record 0 (0x2a5468000..0x2a5468003). */
+	.peer_doorbell = 0x2a5468000,
+	.peer_doorbell_value = 0x10,
+
 	.scl1 = true,
 	.lpdp = true,
 	.meta_size = ISP_META_SIZE_T6031,
+	.meta_exposure = true,
 };
 
 static const struct apple_isp_hw apple_isp_hw_t6030 = {
@@ -1067,9 +1420,16 @@ static const struct apple_isp_hw apple_isp_hw_t6030 = {
 	.bandwidth_size = 0x8,
 	.mbox_irq_enable = ISP_MBOX_IRQ_ENABLE_T6031,
 
+	/* ADT dart-ane dapf-instance-0 record 3 (0x2c9468000..0x2c9468003). */
+	.peer_doorbell = 0x2c9468000,
+	.peer_doorbell_value = 0x10,
+
+	.fw_mmio_from_dart_dapf = true,
+
 	.scl1 = true,
 	.lpdp = false,
 	.meta_size = ISP_META_SIZE_T6031,
+	.meta_exposure = true,
 };
 
 static const struct apple_isp_hw apple_isp_hw_t6031 = {
@@ -1127,6 +1487,10 @@ static const struct apple_isp_hw apple_isp_hw_t8140 = {
 	.bandwidth_size = 0x8,
 	.mbox_irq_enable = ISP_MBOX_IRQ_ENABLE_T6031,
 
+	/* ADT dart-ane dapf-instance-0: 0x321668000..0x321668003. */
+	.peer_doorbell = 0x321668000,
+	.peer_doorbell_value = 0x10,
+
 	.scl1 = false,
 	.lpdp = true,
 	.meta_size = ISP_META_SIZE_T8140,
@@ -1155,12 +1519,13 @@ static const struct apple_isp_hw apple_isp_hw_t8140 = {
 	.meta_exposure = true,
 };
 
-/* The same for T6040, from the J616s ADT's DART address filter. */
-static const struct isp_mmio_window apple_isp_fw_mmio_t6040[] = {
-	{ 0x220004000, 0x1d4000 },	/* DSID broadcast-clear windows */
-	{ 0x222004000, 0x1d4000 },
-	{ 0x224004000, 0x1d4000 },
-	{ 0x226004000, 0x1d4000 },
+/*
+ * T6041: the seven PMGR/PMP/fabric windows of J616c's dart-isp0 filter
+ * followed by up to eight AMCC DSID broadcast-clear windows (six on binned
+ * parts, eight on full-die parts; apple_isp_select_hw() trims to the active
+ * AMCCs listed on isp_dart0).
+ */
+static const struct isp_mmio_window apple_isp_fw_mmio_t6041[] = {
 	{ 0x485660000, 0x4000 },
 	{ 0x5003c0000, 0x28000 },	/* PMGR, with the PMP clock scratch */
 	{ 0x500e3c000, 0x4000 },
@@ -1168,35 +1533,37 @@ static const struct isp_mmio_window apple_isp_fw_mmio_t6040[] = {
 	{ 0x502880000, 0x8000 },
 	{ 0x504824000, 0x4000 },	/* PMP bandwidth scratch */
 	{ 0x51062c000, 0x20000 },
+	{ 0x220004000, 0x1d4000 },	/* DSID broadcast-clear windows */
+	{ 0x222004000, 0x1d4000 },
+	{ 0x224004000, 0x1d4000 },
+	{ 0x226004000, 0x1d4000 },
+	{ 0x228004000, 0x1d4000 },
+	{ 0x22a004000, 0x1d4000 },
+	{ 0x22c004000, 0x1d4000 },
+	{ 0x22e004000, 0x1d4000 },
 };
 
-/*
- * T6040 runs the same coprocessor and firmware interface as T8140, booted
- * as macOS boots it on the J616s (macOS 26.6.2 camera log, kext register
- * map) and as aurora's m1n1 proxy captures with it: no coprocessor reset,
- * four broadcast-clear windows in eight slots, the scaler 1 output path and
- * no capture metadata pool or watchdog.
- *
- * Its firmware starts again from its own memory, as T8140's does, so the
- * ISP is powered only while the camera is in use: the firmware starts at
- * probe to detect the camera and stops again, and each stream starts it.
- * It stays up for 5 s after a stream, as on T8140, and the coprocessor is
- * quiesced before its domains go off.
- */
-static const struct apple_isp_hw apple_isp_hw_t6040 = {
+static const u64 apple_isp_dsid_t6041[] = {
+	0x2201d4000,
+	0x2221d4000,
+	0x2241d4000,
+	0x2261d4000,
+	0x2281d4000,
+	0x22a1d4000,
+	0x22c1d4000,
+	0x22e1d4000,
+};
+
+static const struct apple_isp_hw apple_isp_hw_t6041 = {
 	.gen = ISP_GEN_T6040,
 	.fw_abi = ISP_FW_ABI_H17,
 	.pmu_base = 0x0,
 
-	.dsid_count = 4,
+	.dsid_count = ARRAY_SIZE(apple_isp_dsid_t6041),
 	.dsid_slots = 8,
-	.dsid_clr_base0 = 0x2201d4000,
-	.dsid_clr_base1 = 0x2221d4000,
-	.dsid_clr_base2 = 0x2241d4000,
-	.dsid_clr_base3 = 0x2261d4000,
+	.dsid_clr_bases = apple_isp_dsid_t6041,
 	.dsid_clr_range0 = 0x2fc,
 
-	/* the PMGR and PMP scratch words of the ISP's DAPF windows */
 	.clock_scratch = 0x5003d0fa8,
 	.clock_base = 0x0,
 	.clock_bit = 0x0,
@@ -1207,11 +1574,15 @@ static const struct apple_isp_hw apple_isp_hw_t6040 = {
 	.bandwidth_size = 0x8,
 	.mbox_irq_enable = ISP_MBOX_IRQ_ENABLE_T6031,
 
+	/* The J616s's macOS camera start; the ANE may write it (t604x.dtsi). */
+	.peer_doorbell = 0x581668000,
+	.peer_doorbell_value = 0x10,
+
 	.scl1 = true,
 	.lpdp = false,
 	.meta_size = ISP_META_SIZE_T8140,
-	.fw_mmio = apple_isp_fw_mmio_t6040,
-	.num_fw_mmio = ARRAY_SIZE(apple_isp_fw_mmio_t6040),
+	.fw_mmio = apple_isp_fw_mmio_t6041,
+	.num_fw_mmio = ARRAY_SIZE(apple_isp_fw_mmio_t6041),
 
 	.coproc_control = ISP_COPROC_CONTROL_T8140,
 	.coproc_status = ISP_COPROC_STATUS_T8140,
@@ -1224,36 +1595,6 @@ static const struct apple_isp_hw apple_isp_hw_t6040 = {
 	.meta_exposure = true,
 };
 
-/* T8132: the firmware's MMIO windows, from the J713 ADT's DART address filter */
-static const struct isp_mmio_window apple_isp_fw_mmio_t8132[] = {
-	{ 0x220004000, 0x1d4000 },	/* DSID broadcast-clear windows */
-	{ 0x222004000, 0x1d4000 },
-	{ 0x3803c0000, 0x28000 },	/* PMGR, with the PMP clock scratch */
-	{ 0x380704000, 0x4000 },	/* PMGR, ISP power states */
-	{ 0x380730000, 0x4000 },
-	{ 0x380e3c000, 0x4000 },
-	{ 0x382824000, 0x4000 },	/* PMP bandwidth scratch */
-	{ 0x39062c000, 0x20000 },
-	{ 0x501660000, 0x4000 },
-};
-
-/* The ADT's DART address filter windows, in its order and with its ends */
-static const struct isp_dapf_window apple_isp_dapf_t8132[] = {
-	{ 0x380704000, 0x380704063 },	/* PMGR, ISP power states */
-	{ 0x380730000, 0x380733fff },
-	{ 0x380e3c000, 0x380e3c003 },
-	{ 0x39062c000, 0x390648003 },
-	{ 0x501660000, 0x501660003 },
-	{ 0x220004000, 0x2200162fc },	/* DSID broadcast-clear windows */
-	{ 0x220044000, 0x2200562fc },
-	{ 0x2201c4000, 0x2201d62fc },
-	{ 0x222004000, 0x2220162fc },
-	{ 0x222044000, 0x2220562fc },
-	{ 0x2221c4000, 0x2221d62fc },
-	{ 0x3803c0000, 0x3803e4000 },	/* PMGR, with the PMP clock scratch */
-	{ 0x382824000, 0x382824004 },	/* PMP bandwidth scratch */
-};
-
 /*
  * T8132 runs T6040's coprocessor and firmware interface, booted the same
  * way. Its two AMCCs (ADT mcc amcc_aperture_count) give two broadcast-clear
@@ -1261,7 +1602,7 @@ static const struct isp_dapf_window apple_isp_dapf_t8132[] = {
  * sent: T8132's PMP scratch offsets are not established. Its firmware
  * starts again from its data segment as loaded once the coprocessor was
  * quiesced before the power-down, so the ISP is powered only while the
- * camera is in use.
+ * camera is in use. The boot loader gives its address filter windows.
  */
 static const struct apple_isp_hw apple_isp_hw_t8132 = {
 	.gen = ISP_GEN_T6040,
@@ -1275,13 +1616,15 @@ static const struct apple_isp_hw apple_isp_hw_t8132 = {
 
 	.mbox_irq_enable = ISP_MBOX_IRQ_ENABLE_T6031,
 
+	/* ADT dart-ane dapf-instance-0 record 0 (0x48d668000..0x48d668003). */
+	.peer_doorbell = 0x48d668000,
+	.peer_doorbell_value = 0x10,
+
 	.scl1 = true,
 	.lpdp = false,
 	.meta_size = ISP_META_SIZE_T8140,
-	.fw_mmio = apple_isp_fw_mmio_t8132,
-	.num_fw_mmio = ARRAY_SIZE(apple_isp_fw_mmio_t8132),
-	.dapf = apple_isp_dapf_t8132,
-	.num_dapf = ARRAY_SIZE(apple_isp_dapf_t8132),
+	.meta_exposure = true,
+	.dapf_from_dt = true,
 
 	.coproc_control = ISP_COPROC_CONTROL_T8140,
 	.coproc_status = ISP_COPROC_STATUS_T8140,
@@ -1290,6 +1633,8 @@ static const struct apple_isp_hw apple_isp_hw_t8132 = {
 	.shared_size = 0xdec00000,
 	.fw_restore = true,
 	.deferred_start = true,
+	.desk_view = true,
+	.fps60 = true,
 };
 
 /*
@@ -1329,6 +1674,10 @@ static const struct apple_isp_hw apple_isp_hw_t8142 = {
 	.bandwidth_size = 0x8,
 	.mbox_irq_enable = ISP_MBOX_IRQ_ENABLE_T6031,
 
+	/* ADT dart-ane dapf-instance-0: 0x4a1668000..0x4a1668003. */
+	.peer_doorbell = 0x4a1668000,
+	.peer_doorbell_value = 0x10,
+
 	/*
 	 * No BES scaler: the firmware asserts on CH_CROP_SET ("BesProc is
 	 * removed/not present. Must config AuxSclPr") and takes the SCL1 set.
@@ -1341,11 +1690,21 @@ static const struct apple_isp_hw apple_isp_hw_t8142 = {
 	.mbox2_offset = 0x410,
 	.mbox_irq_route = true,
 	.coproc_control = ISP_COPROC_CONTROL_T8140,
+	.coproc_status = ISP_COPROC_STATUS_T8140,
+	.coproc_quiesce = ISP_COPROC_QUIESCE_T8140,
 	.fw_mmio = apple_isp_fw_mmio_t8142,
 	.num_fw_mmio = ARRAY_SIZE(apple_isp_fw_mmio_t8142),
 	.boot_mode = 1,
 	.capture_meta_size = ISP_CAPTURE_META_SIZE_T8140,
 	.resident_fw = true,
+	/*
+	 * As on T6040: the firmware starts at probe to detect the camera and
+	 * stops again, each stream starts it from its own memory, and it stays
+	 * up for 5 s after a stream. The coprocessor is quiesced before its
+	 * domains go off.
+	 */
+	.fw_restart = true,
+	.fw_idle_ms = 5000,
 	/* The J813 IMX958 runs the xx24 setfile 2224_01, as T6040 does. */
 	.setfile_stride_fixup = true,
 };
@@ -1422,6 +1781,9 @@ static const struct apple_isp_hw apple_isp_hw_t6050 = {
 	.fw_restore = true,
 	.deferred_start = true,
 	.setfile_stride_fixup = true,
+	/* ADT dart-ane0 dapf-instance-0: 0x581668000..0x581668003. */
+	.peer_doorbell = 0x581668000,
+	.peer_doorbell_value = 0x10,
 };
 
 static const struct of_device_id apple_isp_of_match[] = {
@@ -1435,7 +1797,7 @@ static const struct of_device_id apple_isp_of_match[] = {
 	{ .compatible = "apple,t6031-isp", .data = &apple_isp_hw_t6031 },
 	{ .compatible = "apple,t8140-isp", .data = &apple_isp_hw_t8140 },
 	{ .compatible = "apple,t8142-isp", .data = &apple_isp_hw_t8142 },
-	{ .compatible = "apple,t6041-isp", .data = &apple_isp_hw_t6040 },
+	{ .compatible = "apple,t6041-isp", .data = &apple_isp_hw_t6041 },
 	{ .compatible = "apple,t8132-isp", .data = &apple_isp_hw_t8132 },
 	{},
 };
@@ -1452,29 +1814,55 @@ static __maybe_unused int apple_isp_runtime_resume(struct device *dev)
 	return 0;
 }
 
+#ifdef CONFIG_HIBERNATION
+/* The CRC32 of the firmware text segment, the "text" memory-region. */
+static int apple_isp_fw_text_crc(struct apple_isp *isp, u32 *crc)
+{
+	struct resource res;
+	void *mem;
+	int err;
+
+	err = of_reserved_mem_region_to_resource_byname(isp->dev->of_node, "text", &res);
+	if (err)
+		return err;
+	mem = memremap(res.start, resource_size(&res), MEMREMAP_WB);
+	if (!mem)
+		return -ENOMEM;
+	*crc = crc32_le(~0, mem, resource_size(&res));
+	memunmap(mem);
+	return 0;
+}
+#endif
+
 /*
- * Stop resident firmware. For a system sleep it starts again on resume where
- * it can; otherwise, or for hibernation, the camera is gone until the next
- * boot.
+ * Stop resident firmware. Firmware that starts again (hw->fw_restart) does so
+ * on resume, after a hibernation too if the boot that resumes the image has
+ * loaded the same text (apple_isp_restore()); its data segment and heap come
+ * from the copies kept at probe. Other resident firmware is gone until the
+ * next boot.
  */
 static void apple_isp_stop_resident(struct apple_isp *isp, bool sleep)
 {
-	bool restart = sleep && isp->hw->fw_restart;
+	bool restart = isp->hw->fw_restart;
 
 	if (!isp->hw->resident_fw)
 		return;
 
+#ifdef CONFIG_HIBERNATION
+	if (restart && !sleep)
+		isp->fw_text_crc_valid = !apple_isp_fw_text_crc(isp, &isp->fw_text_crc);
+#endif
 	mutex_lock(&isp->video_lock);
 	if (isp->fw_state == ISP_FW_RUNNING) {
 		if (restart)
-			dev_dbg(isp->dev, "stopping the firmware for system sleep\n");
+			dev_dbg(isp->dev, "stopping the firmware for %s\n",
+				sleep ? "system sleep" : "hibernation");
 		else
 			dev_warn(isp->dev, "stopping the firmware for %s, the camera is unavailable until the next boot\n",
 				 sleep ? "system sleep" : "hibernation");
 		isp->fw_sleep_stopped = restart;
 	}
 	apple_isp_firmware_halt(isp);
-	/* Hibernation resumes in another boot, where that memory isn't ours. */
 	if (!restart)
 		isp->fw_state = ISP_FW_DEAD;
 	mutex_unlock(&isp->video_lock);
@@ -1529,10 +1917,12 @@ static __maybe_unused int apple_isp_freeze(struct device *dev)
 	/*
 	 * Hibernation hands the system from one kernel to another, and
 	 * firmware left running would go on using the memory of the kernel
-	 * that started it. Stop it cleanly instead; if it ran, the camera is
-	 * then unavailable until the next system boot.
+	 * that started it. Stop it cleanly instead; see apple_isp_restore()
+	 * for whether it starts again.
 	 */
 	apple_isp_stop_resident(isp, false);
+	/* A forced stop schedules a restart: none in the image. */
+	cancel_delayed_work_sync(&isp->fw_recover_work);
 
 	return 0;
 }
@@ -1548,12 +1938,47 @@ static __maybe_unused int apple_isp_resume(struct device *dev)
 	 * the firmware starts at the next stream.
 	 */
 	if (isp->fw_sleep_stopped) {
-		queue_work(system_freezable_wq, &isp->resume_work);
+		/* With an ANE, after its own resume: apple_isp_pm_post_notify(). */
+		if (!READ_ONCE(isp->ane))
+			queue_work(system_freezable_wq, &isp->resume_work);
 		return 0;
 	}
+	/*
+	 * Starting a stream attaches the ANE endpoint, which waits for the
+	 * ANE to wake at PM_POST_SUSPEND: that comes after this resume, so
+	 * restart from apple_isp_pm_post_notify() instead.
+	 */
+	if (READ_ONCE(isp->ane) && test_bit(ISP_STATE_SLEEPING, &isp->state))
+		return 0;
 	apple_isp_video_resume(isp);
 
 	return 0;
+}
+
+/*
+ * The image was resumed by another boot. Firmware that starts again finds its
+ * text where this kernel has it, as long as that boot's loader put the same
+ * text there: otherwise it stays down until the next boot.
+ */
+static __maybe_unused int apple_isp_restore(struct device *dev)
+{
+	struct apple_isp *isp = dev_get_drvdata(dev);
+	bool kept = false;
+#ifdef CONFIG_HIBERNATION
+	u32 crc;
+
+	kept = isp->fw_text_crc_valid && !apple_isp_fw_text_crc(isp, &crc) &&
+	       crc == isp->fw_text_crc;
+#endif
+	if (isp->hw->fw_restart && !kept) {
+		mutex_lock(&isp->video_lock);
+		if (isp->fw_state != ISP_FW_DEAD)
+			dev_warn(dev, "firmware text not the same after the resume from disk, the camera is unavailable until the next boot\n");
+		isp->fw_sleep_stopped = false;
+		isp->fw_state = ISP_FW_DEAD;
+		mutex_unlock(&isp->video_lock);
+	}
+	return apple_isp_resume(dev);
 }
 
 static const struct dev_pm_ops apple_isp_pm_ops = {
@@ -1562,7 +1987,7 @@ static const struct dev_pm_ops apple_isp_pm_ops = {
 	.freeze		= pm_sleep_ptr(apple_isp_freeze),
 	.thaw		= pm_sleep_ptr(apple_isp_resume),
 	.poweroff	= pm_sleep_ptr(apple_isp_freeze),
-	.restore	= pm_sleep_ptr(apple_isp_resume),
+	.restore	= pm_sleep_ptr(apple_isp_restore),
 	RUNTIME_PM_OPS(apple_isp_runtime_suspend, apple_isp_runtime_resume, NULL)
 };
 
@@ -1582,13 +2007,49 @@ static void apple_isp_shutdown(struct platform_device *pdev)
 	mutex_lock(&isp->video_lock);
 	apple_isp_firmware_halt(isp);
 	mutex_unlock(&isp->video_lock);
+	/* A forced stop schedules a restart: none after the last halt. */
+	cancel_delayed_work_sync(&isp->fw_recover_work);
 }
+
+static ssize_t sensor_show(struct device *dev, struct device_attribute *attr,
+			   char *buf)
+{
+	struct apple_isp *isp = dev_get_drvdata(dev);
+	const char *sensor;
+
+	if (!isp)
+		return -ENODATA;
+
+	sensor = apple_isp_sensor_name(isp);
+	if (!sensor)
+		return -ENODATA;
+
+	return sysfs_emit(buf, "%s\n", sensor);
+}
+static DEVICE_ATTR_RO(sensor);
+
+static ssize_t capture_active_show(struct device *dev, struct device_attribute *attr,
+				   char *buf)
+{
+	struct apple_isp *isp = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d\n", test_bit(ISP_STATE_STREAMING, &isp->state));
+}
+static DEVICE_ATTR_RO(capture_active);
+
+static struct attribute *apple_isp_attrs[] = {
+	&dev_attr_capture_active.attr,
+	&dev_attr_sensor.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(apple_isp);
 
 static struct platform_driver apple_isp_driver = {
 	.driver	= {
 		.name		= "apple-isp",
 		.of_match_table	= apple_isp_of_match,
 		.pm		= pm_ptr(&apple_isp_pm_ops),
+		.dev_groups	= apple_isp_groups,
 	},
 	.probe	= apple_isp_probe,
 	.remove	= apple_isp_remove,

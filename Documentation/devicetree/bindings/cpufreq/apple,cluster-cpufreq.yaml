@@ -60,21 +60,25 @@ properties:
     description: |
       PMP report region and cluster effort lane. Increasing firmware effort
       imposes a maximum-frequency QoS constraint alongside thermal cooling.
-      If the PMP is unavailable, cpufreq retains its fallback ceiling.
+      If the PMP is unavailable, cpufreq retains its fallback ceiling. A
+      disabled report node means the board does not run the PMP; where the
+      limit is optional for the SoC, no limit applies then.
     items:
       - items:
           - description: PMP report region
-          - description: Cluster lane (0 for E, 1 for P on T8140; 0 for
-              E, 1 for P0, 2 for P1 on T6041)
+          - description: Cluster lane (0 for E, 1 for P on T6030, T8132,
+              T8140, T8142 and T8152; 0 for E, 1 for P0, 2 for P1 on T6041;
+              0 for M0, 1 for M1, 2 for P on T6050)
             enum: [0, 1, 2]
 
   apple,firmware-managed-thermal:
     type: boolean
     description:
-      The boot loader leaves the cluster's thermal limiting with the
-      firmware, which keeps the throttling, voltage and PLL control for the
-      whole time Linux runs. The T6050 driver registers DVFS only when this
-      is present.
+      The boot loader leaves the cluster's voltage and PLL control with the
+      firmware for the whole time Linux runs. The firmware does not lower
+      the requested performance state itself; where it publishes an effort,
+      apple,fast-die-effort lets the OS enforce it. The T6050 driver
+      registers DVFS only when this is present.
 
   '#performance-domain-cells':
     const: 0

@@ -255,18 +255,22 @@ def main():
     order = [creator.index(text) for text in (
         'super::channel::observe_control(consumer, producer);',
         'let room = firmware.uat.execution_context_room(witnessed);',
-        'let slot = admission.reserve_queue()?;',
-        'firmware.uat.new_execution_context(vm, witnessed)',
+        'let joined = super::exec_share::join(vm);',
+        'let attempt = if joined.is_none()',
+        '!matches!(room, crate::mmu::ContextRoom::Ready(_))',
+        'let slot = match admission.try_reserve_queue_reclaiming(',
+        'if let Some((execution, share)) = joined {',
+        '.new_execution_context(vm, witnessed)',
         'let Some(wait_ms) = context_wait_ms(room, closing, waited) else {',
         'return Err(super::capacity::refused(super::capacity::Site::ExecutionContexts));',
-        'shared.queues.block(observed, wait_ms, true)?;',
+        'shared.queues.block(*observed, wait_ms, true)?;',
     )]
     assert order == sorted(order), order
     # A compute queue that changes owner keeps the exited owner's pages, and with them the
     # hold on its context, until a publication made after the rebind has retired
     # (g17-capacity-fault-tests.py runs the witness paths).
     compute = (DRIVER / 'g17/queue/compute.rs').read_text()
-    rebind = item(compute, 'pub(crate) fn bind_owner(')
+    rebind = item(compute, 'fn bind_owner_channel(')
     assert 'self.supersede_retained();' in rebind and 'self.retained_owner = None;' not in rebind
     retire = item(compute, 'pub(crate) fn retire(')
     assert retire.count('drop(self.previous.take());\n                    Superseded::retire_witnessed(&mut self.superseded);') == 2

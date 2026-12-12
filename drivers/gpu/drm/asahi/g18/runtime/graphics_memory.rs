@@ -3,7 +3,7 @@
 use crate::g18::buffer::object::MappedObject;
 use crate::{driver::AsahiDrmDevice, g18::address_map as va, g18::fw::graphics_payload as payload, mmu};
 use core::sync::atomic::{fence, Ordering};
-use kernel::{firmware::Firmware, prelude::*};
+use kernel::prelude::*;
 
 pub(crate) struct G18GraphicsMemory {
     // Root lease retracts before aliases/backing can drop. The live session
@@ -22,24 +22,27 @@ pub(crate) struct G18GraphicsMemory {
 
 impl G18GraphicsMemory {
     pub(crate) fn load_payload(dev: &AsahiDrmDevice, uat: &mmu::Uat, profile: u32) -> Result<Self> {
-        let name = match profile {
-            1 => c"asahi/g18-26a428-color-a-v2.bin",
-            2 => c"asahi/g18-26a428-color-b-v2.bin",
-            3 => c"asahi/g18-26a428-gears-g1-v2.bin",
-            4 => c"asahi/g18-26a428-fragment-witness-v2.bin",
+        let (preferred, legacy) = match profile {
+            1 => (c"aurora/g18-26a428-color-a-v2.bin", c"asahi/g18-26a428-color-a-v2.bin"),
+            2 => (c"aurora/g18-26a428-color-b-v2.bin", c"asahi/g18-26a428-color-b-v2.bin"),
+            3 => (c"aurora/g18-26a428-gears-g1-v2.bin", c"asahi/g18-26a428-gears-g1-v2.bin"),
+            4 => (
+                c"aurora/g18-26a428-fragment-witness-v2.bin",
+                c"asahi/g18-26a428-fragment-witness-v2.bin",
+            ),
             _ => return Err(EINVAL),
         };
         if !uat.is_t8152_geometry() || mmu::UAT_PGSZ != payload::PAGE_BYTES { return Err(ENODEV); }
-        let firmware = match Firmware::request(name, dev.as_ref().as_ref()) {
-            Ok(firmware) => firmware,
-            // Stage 10 executes no capture bytes: every application command
-            // is rebuilt from Mesa's parameters. It needs only the colour-a
-            // page layout, which is mapped here with zeroed contents.
-            Err(e) if e == ENOENT && profile == 1
-                && crate::g18::params::g18_initdata_test.value() == 10 =>
-                return Self::layout_only(dev, uat),
-            Err(e) => return Err(e),
-        };
+        // Stage 10 executes no capture bytes: every application command is
+        // rebuilt from Mesa's parameters. It needs only the colour-a page
+        // layout, mapped here with zeroed contents, so skip requesting the
+        // capture file (which otherwise logs a spurious firmware-load error).
+        if profile == 1
+            && crate::g18::params::g18_initdata_test.value() == crate::g18::boot::STAGE_DRM
+        {
+            return Self::layout_only(dev, uat);
+        }
+        let firmware = super::request_firmware(preferred, legacy, dev)?;
         let input = payload::GraphicsPayload::parse(firmware.data()).map_err(|_| EINVAL)?;
         if input.capture() as u32 != profile { return Err(EINVAL); }
         let (context, aliases, pages) = Self::map_pages(dev, uat,
@@ -124,14 +127,25 @@ impl G18GraphicsMemory {
 
     pub(crate) fn audit(&self) -> Result<usize> {
         let mut checked = 0;
+        // Each page's first and last byte, and their compact aliases below
+        // 0x78000, translated under one lock.
+        let mut addresses = KVec::with_capacity(self.pages.len() * 4, GFP_KERNEL)?;
+        let mut aliases = KVec::with_capacity(self.pages.len() * 4, GFP_KERNEL)?;
         for page in self.pages.iter() {
             for offset in [0, va::PAGE - 1] {
-                let address = page.iova() + offset;
-                self.vm().translate_iova(address)?;
-                if page.iova() < 0x78000 && self.vm().translate_iova(address)?
-                    != self.vm().translate_iova(address + va::COMPACT_BIAS)? { return Err(EFAULT); }
+                addresses.push(page.iova() + offset, GFP_KERNEL)?;
+                aliases.push(false, GFP_KERNEL)?;
+                if page.iova() < 0x78000 {
+                    addresses.push(page.iova() + offset + va::COMPACT_BIAS, GFP_KERNEL)?;
+                    aliases.push(true, GFP_KERNEL)?;
+                }
                 checked += 1;
             }
+        }
+        let physical = self.vm().translate_each(&addresses)?;
+        for (index, &alias) in aliases.iter().enumerate() {
+            // An alias follows the address it must match.
+            if alias && physical[index] != physical[index - 1] { return Err(EFAULT); }
         }
         if let Some((source, target)) = self.vdm_alias {
             for offset in [0, va::PAGE - 1] {

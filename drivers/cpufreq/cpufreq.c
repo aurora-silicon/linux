@@ -574,6 +574,8 @@ static ssize_t show_local_boost(struct cpufreq_policy *policy, char *buf)
 
 static int policy_set_boost(struct cpufreq_policy *policy, bool enable)
 {
+	unsigned int max_freq;
+	unsigned int max_table_freq;
 	int ret;
 
 	if (policy->boost_enabled == enable)
@@ -587,7 +589,19 @@ static int policy_set_boost(struct cpufreq_policy *policy, bool enable)
 		return ret;
 	}
 
-	ret = freq_qos_update_request(&policy->boost_freq_req, policy->cpuinfo.max_freq);
+	max_table_freq = cpufreq_frequency_table_max(policy);
+
+	if (policy_has_boost_freq(policy)) {
+		max_freq = enable ? max_table_freq : policy->cpuinfo.max_base_freq;
+
+		if (!max_freq)
+			/* when the freq table contains only boost frequencies */
+			max_freq = max_table_freq;
+	} else {
+		max_freq = policy->cpuinfo.max_freq;
+	}
+
+	ret = freq_qos_update_request(&policy->boost_freq_req, max_freq);
 	if (ret < 0) {
 		policy->boost_enabled = !policy->boost_enabled;
 		cpufreq_driver->set_boost(policy, policy->boost_enabled);
@@ -2206,10 +2220,21 @@ unsigned int cpufreq_driver_fast_switch(struct cpufreq_policy *policy,
 	if (!freq)
 		return 0;
 
-	policy->cur = freq;
-	arch_set_freq_scale(policy->related_cpus, freq,
-			    arch_scale_freq_ref(policy->cpu));
-	cpufreq_stats_record_transition(policy, freq);
+	/*
+	 * Drivers that also update hardware from asynchronous limit or timer
+	 * paths publish policy->cur, record cpufreq stats, and update
+	 * frequency-invariance scale under their own lock so a concurrent
+	 * clamp cannot overwrite policy->cur, stats, or scheduler freq scale
+	 * with an older ->fast_switch() result.
+	 */
+	if (cpufreq_driver->flags & CPUFREQ_DRIVER_UPDATES_CUR) {
+		freq = READ_ONCE(policy->cur);
+	} else {
+		policy->cur = freq;
+		cpufreq_stats_record_transition(policy, freq);
+		arch_set_freq_scale(policy->related_cpus, freq,
+				    arch_scale_freq_ref(policy->cpu));
+	}
 
 	if (trace_cpu_frequency_enabled()) {
 		for_each_cpu(cpu, policy->cpus)

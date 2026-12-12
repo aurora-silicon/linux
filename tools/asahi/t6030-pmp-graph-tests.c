@@ -20,10 +20,12 @@ typedef uint8_t u8;
 #define BIT(n) (1U << (n))
 #define IS_ENABLED(x) (x)
 #define CONFIG_APPLE_T6030_GPU_PMP_LINK 1
+#define CONFIG_APPLE_T8122_GPU_PMP_LINK 0
 #define PMP_REPORT_READY 1
 #define GFP_KERNEL 0
 #define GENPD_FLAG_ACTIVE_WAKEUP 1
 #define GENPD_FLAG_IRQ_SAFE 2
+#define GENPD_FLAG_ALWAYS_ON 4
 #define MAX_PHANDLE_ARGS 4
 #define EPROBE_DEFER 517
 #define SZ_4K 4096
@@ -51,6 +53,7 @@ static void host_log(const char *format, ...)
 struct device_node {
 	const char *name, *compatible;
 	bool available, always_on, no_ack, deferred, irq_safe, uuid, soc_record, release_sleep;
+	bool has_board_id, has_dram_vendor_id;
 	u32 reg;
 	int refs;
 	struct device_node *parent, *child, *sibling, *pmp;
@@ -99,8 +102,11 @@ struct generic_pm_domain {
 };
 struct apple_pmp_report_offsets {
 	u32 tgt_read, tgt_write, actual, status, fast_die, fast_die_lanes;
+	bool fast_die_wide;
 	u32 update, dvfs_first, dvfs_count;
-	bool starts_pmp;
+	u64 sleep_keep;
+	bool starts_pmp, start_at_probe;
+	bool floor_through_sleep_entry;
 	const char *name, *fallback, *pwrstate;
 	bool devices_ordered;
 	/* Request deferral (unused by T6030): any status bit means running. */
@@ -158,13 +164,20 @@ struct apple_pmp_report {
 	struct apple_pmp_start *start;
 	/* Requests held until the PMP runs; T6030 does not defer them. */
 	u64 shadow, known;
+	/* Always-on entries: a sleep doesn't wait for their acknowledgment. */
+	u64 always_on;
+	/* Entries the PMP never acknowledges: a wake doesn't wait for them. */
+	u64 no_ack;
 	bool defer;
+	bool crashed;
 	/* Firmware-driven sleep: the request word at its start, the DVFS words kept. */
 	u64 sleep_request;
 	u64 *dvfs_shadow;
 	unsigned int polls;
 	struct delayed_work ready_work;
 	struct apple_pmp_ane ane;
+	struct device_node *native_pmp;
+	u64 native_claimed;
 };
 struct completion {
 	bool done;
@@ -188,7 +201,7 @@ struct apple_pmp_start {
 	const struct apple_pmp_start_ops *ops;
 	const struct apple_pmp_start_timing *timing;
 	struct work_struct work;
-	bool queued, enabled;
+	bool queued, enabled, ready;
 	struct completion started;
 	int result;
 	bool stopping;
@@ -204,6 +217,7 @@ struct apple_pmp_report_entry {
 	u32 dvfs_entry;
 	u64 dvfs_off;
 	u64 dvfs_on;
+	struct apple_pmp_report *native_owner;
 };
 #define PMP_DVFS_VALID BIT_ULL(61)
 #define genpd_to_apple_pmp_report_entry(p) \
@@ -216,19 +230,11 @@ struct of_phandle_args {
 	int args_count, args[MAX_PHANDLE_ARGS];
 };
 #define of_for_each_phandle(it, ret, node, ...) for ((ret) = 0; false;)
-static int of_phandle_iterator_args(struct of_phandle_iterator *it, int *a,
-				    int max)
+static int of_genpd_add_subdomains(struct device_node *np,
+				   struct generic_pm_domain *pd)
 {
-	(void)it;
-	(void)a;
-	(void)max;
-	return 0;
-}
-static int of_genpd_add_subdomain(struct of_phandle_args *p,
-				  struct of_phandle_args *c)
-{
-	(void)p;
-	(void)c;
+	(void)np;
+	(void)pd;
 	return 0;
 }
 static int pm_genpd_init(struct generic_pm_domain *pd, void *gov, bool off)
@@ -253,10 +259,6 @@ static int of_genpd_add_provider_simple(struct device_node *n,
 	(void)n;
 	(void)pd;
 	return 0;
-}
-static void of_genpd_del_provider(struct device_node *n)
-{
-	(void)n;
 }
 static int apple_pmp_start_mutex, apple_pmp_reports_lock;
 struct lock_guard {
@@ -399,6 +401,12 @@ static void cancel_work_sync(struct work_struct *w)
 		pending = NULL;
 	w->pending = false;
 }
+
+static inline bool apple_sleep_pmp_sram_ok(void)
+{
+	return true;
+}
+
 static u64 readq(const void *a)
 {
 	return *(const u64 *)a;
@@ -467,17 +475,6 @@ static bool of_machine_is_compatible(const char *s)
 {
 	return !strcmp(s, "apple,t6030");
 }
-/* As in <linux/soc/apple/t8132.h>. */
-static inline bool apple_t8132_air(void)
-{
-	return of_machine_is_compatible("apple,j713") ||
-	       of_machine_is_compatible("apple,j715");
-}
-/* The qualified-firmware term: these harnesses model no /chosen. */
-static inline bool apple_t8132_firmware_path(void)
-{
-	return apple_t8132_air();
-}
 static bool of_property_read_bool(const struct device_node *n, const char *p)
 {
 	if (!strcmp(p, "apple,always-on"))
@@ -505,6 +502,14 @@ static bool of_property_present(const struct device_node *n, const char *p)
 static int of_property_read_u32(const struct device_node *n, const char *p,
 				u32 *v)
 {
+	if (!strcmp(p, "apple,board-id") || !strcmp(p, "apple,dram-vendor-id")) {
+		bool present = !strcmp(p, "apple,board-id") ? n->has_board_id : n->has_dram_vendor_id;
+
+		if (!present)
+			return -EINVAL;
+		*v = 0;
+		return 0;
+	}
 	assert(!strcmp(p, "reg"));
 	*v = n->reg;
 	return 0;
@@ -748,12 +753,19 @@ static const struct apple_pmp_start_ops apple_pmp_start_hw_ops = { hw_check,
 								   hw_bound };
 static const struct apple_pmp_start_timing apple_pmp_start_timing = { 2, 0, 2,
 								      2 };
+/* Native26 table admission is exercised by its separate actual-body fixture. */
+static int apple_pmp_native_records(struct apple_pmp_report *rep)
+{
+	assert(!rep->native_pmp);
+	return 0;
+}
+
 /* The extracted probe compares rep->offsets with the T6001 table and tells the AGX vote that a report came back. This harness has neither: the table is empty and
  * never matches, and the call does nothing. */
 static const struct apple_pmp_report_offsets apple_pmp_offsets_t600x;
 static void apple_pmp_agx_activity_resume(void) {}
-/* Floor admission is covered independently by the J613 fixture. */
-static int j613_floor_probe(struct apple_pmp_report *rep)
+/* Floor admission is covered independently by the pmp-floor fixture. */
+static int pmp_floor_probe(struct apple_pmp_report *rep)
 {
 	(void)rep;
 	return 0;
@@ -908,8 +920,35 @@ static int g15_vote(void)
 		commands++;
 	return ret;
 }
+#if HOST_HAS_PMP_HANDOFF
+static void test_pmp_handoff(void)
+{
+	struct device_node pmp = {};
+	struct device_node report = {};
+	struct device dev = { .of_node = &report };
+	struct apple_pmp_report rep = { .dev = &dev };
+
+	assert(apple_pmp_report_pmp_handed_over(&rep));
+	report.pmp = &pmp;
+	assert(apple_pmp_report_pmp_handed_over(&rep));
+	pmp.available = true;
+	assert(!apple_pmp_report_pmp_handed_over(&rep));
+	pmp.has_board_id = true;
+	assert(!apple_pmp_report_pmp_handed_over(&rep));
+	pmp.has_board_id = false;
+	pmp.has_dram_vendor_id = true;
+	assert(!apple_pmp_report_pmp_handed_over(&rep));
+	pmp.has_board_id = true;
+	assert(apple_pmp_report_pmp_handed_over(&rep));
+	assert(pmp.refs == 0);
+}
+#endif
+
 int main(void)
 {
+#if HOST_HAS_PMP_HANDOFF
+	test_pmp_handoff();
+#endif
 	unsigned int cases = 0;
 	(void)apple_pmp_start_init;
 	(void)apple_pmp_report_wait_t6030_14;
@@ -938,6 +977,9 @@ int main(void)
 		       overlay_entries[i].always_on);
 		assert(!!(e->genpd.flags & GENPD_FLAG_IRQ_SAFE) ==
 		       overlay_entries[i].irq_safe);
+		/* A sleep doesn't wait for an always-on entry's acknowledgment. */
+		assert(!!(r->always_on & BIT_ULL(e->id)) ==
+		       overlay_entries[i].always_on);
 	}
 	assert(apple_pmp_report_wait_ready(&entries[0], 30000) == 0 &&
 	       enables == 1 && pmp_node.available);

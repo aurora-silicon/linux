@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 #include <kunit/test.h>
+#include <linux/mman.h>
 #include <linux/module.h>
+#include <linux/uaccess.h>
 
 #include "ane_h16_hwx.h"
 #include "ane_h16_tasks.h"
@@ -100,6 +102,65 @@ static void hwx_tensor_test(struct kunit *test)
 	put_unaligned_le64(U64_MAX, tensor + 0x70);
 	put_unaligned_le64(U64_MAX, tensor + 0x80);
 	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), -ENOEXEC);
+}
+
+/*
+ * fp16, int8 and uint8 surfaces, as Apple's H16 and H17 objects describe
+ * them: format code at +0x24, element bytes at +0x68 (a u64). An 8-bit
+ * surface's rows need width bytes, not 2 * width. Only the known pairs load.
+ */
+static void hwx_element_format_test(struct kunit *test)
+{
+	static const struct {
+		u32 format;
+		u64 element;
+		int ret;
+	} pairs[] = {
+		{ 5, 2, 0 }, { 2, 1, 0 }, { 3, 1, 0 },
+		{ 5, 1, -ENOEXEC }, { 2, 2, -ENOEXEC }, { 3, 2, -ENOEXEC },
+		{ 2, 0, -ENOEXEC }, { 0, 1, -ENOEXEC }, { 1, 1, -ENOEXEC },
+		{ 4, 1, -ENOEXEC }, { 4, 4, -ENOEXEC }, { 6, 2, -ENOEXEC },
+		/* fp32, int16 and uint16: seen in Apple's objects, not yet admitted */
+		{ 6, 4, -ENOEXEC }, { 4, 2, -ENOEXEC }, { 15, 2, -ENOEXEC },
+		{ 2, 1ULL << 32 | 1, -ENOEXEC }, { 5, 1ULL << 32 | 2, -ENOEXEC },
+	};
+	struct hwx_fixture *f = fixture_create(test, false, false);
+	struct ane_h16_hwx info;
+	unsigned int i, t;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	for (t = 0; t < 2; t++) {
+		u8 *tensor = f->bytes + f->tensor[t];
+
+		/* 64 wide: the 256-byte rows fit even 4-byte elements. */
+		put_unaligned_le32(64, tensor + 0x34);
+		for (i = 0; i < ARRAY_SIZE(pairs); i++) {
+			put_unaligned_le32(pairs[i].format, tensor + 0x24);
+			put_unaligned_le64(pairs[i].element, tensor + 0x68);
+			KUNIT_EXPECT_EQ_MSG(test,
+					    ane_h16_hwx_validate(f->bytes, f->size, &info),
+					    pairs[i].ret, "tensor %u format %u element %#llx",
+					    t, pairs[i].format, pairs[i].element);
+			if (!pairs[i].ret)
+				KUNIT_EXPECT_EQ(test, info.surfaces[t].span, 256ULL);
+		}
+		/* Leave this surface 8-bit: int8 in with uint8 out loads too. */
+		put_unaligned_le32(t ? 3 : 2, tensor + 0x24);
+		put_unaligned_le64(1, tensor + 0x68);
+	}
+	KUNIT_ASSERT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), 0);
+
+	/* A 256-byte row holds 256 int8 elements but only 128 fp16 ones. */
+	put_unaligned_le32(256, f->bytes + f->tensor[0] + 0x34);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), 0);
+	put_unaligned_le32(257, f->bytes + f->tensor[0] + 0x34);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), -ENOEXEC);
+	put_unaligned_le32(256, f->bytes + f->tensor[0] + 0x34);
+	put_unaligned_le32(5, f->bytes + f->tensor[0] + 0x24);
+	put_unaligned_le64(2, f->bytes + f->tensor[0] + 0x68);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), -ENOEXEC);
+	put_unaligned_le32(128, f->bytes + f->tensor[0] + 0x34);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), 0);
 }
 
 static u8 *fixture_ref(struct hwx_fixture *f, unsigned int index)
@@ -213,6 +274,31 @@ static void hwx_program_test(struct kunit *test)
 		KUNIT_EXPECT_EQ_MSG(test, ane_h16_hwx_validate(f->bytes, f->size, &info),
 				    -ENOEXEC, "program field %#x", fields[i]);
 		put_unaligned_le32(saved, program + fields[i]);
+	}
+}
+
+/* The fp32 trailer word: 10000.0f or 1000.0f, in every form; nothing else. */
+static void hwx_trailer_test(struct kunit *test)
+{
+	static const u32 refused[] = { 0, 0x3f800000, 0x42c80000, 0x461c4001, 0x447a0001 };
+	unsigned int variant, i;
+
+	for (variant = 0; variant < 4; variant++) {
+		struct hwx_fixture *f = fixture_create(test, variant & 1, variant & 2);
+		struct ane_h16_hwx info;
+		u8 *word;
+
+		KUNIT_ASSERT_NOT_NULL(test, f);
+		word = f->bytes + f->program + ((variant & 1) ? 0x8a0 : 0x880);
+		KUNIT_ASSERT_EQ(test, get_unaligned_le32(word), 0x461c4000U);
+		put_unaligned_le32(0x447a0000, word);
+		KUNIT_EXPECT_EQ_MSG(test, ane_h16_hwx_validate(f->bytes, f->size, &info), 0,
+				    "form %u, 1000.0f", variant);
+		for (i = 0; i < ARRAY_SIZE(refused); i++) {
+			put_unaligned_le32(refused[i], word);
+			KUNIT_EXPECT_EQ_MSG(test, ane_h16_hwx_validate(f->bytes, f->size, &info),
+					    -ENOEXEC, "form %u, word %#x", variant, refused[i]);
+		}
 	}
 }
 
@@ -596,13 +682,455 @@ static void hwx_import_bounds_test(struct kunit *test)
 	ane_h16_hwx_snapshot_destroy(&snapshot);
 }
 
+/*
+ * An import from user memory holds the original bytes, validated and hashed.
+ * A copy that faults part way keeps nothing.
+ */
+static void hwx_import_user_test(struct kunit *test)
+{
+	struct ane_h16_hwx_snapshot snapshot = {};
+	struct hwx_fixture *f = fixture_create(test, false, false);
+	unsigned long user, pages;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	pages = DIV_ROUND_UP(f->size, PAGE_SIZE);
+	user = kunit_vm_mmap(test, NULL, 0, (pages + 1) * PAGE_SIZE, PROT_READ | PROT_WRITE,
+			     MAP_ANONYMOUS | MAP_PRIVATE, 0);
+	KUNIT_ASSERT_TRUE(test, user && !IS_ERR_VALUE(user));
+	KUNIT_ASSERT_EQ(test, copy_to_user((void __user *)user, f->bytes, f->size), 0);
+	KUNIT_ASSERT_EQ(test, ane_h16_hwx_snapshot_from_user((const void __user *)user, f->size,
+							     &snapshot), 0);
+	KUNIT_EXPECT_EQ(test, snapshot.size, f->size);
+	KUNIT_EXPECT_MEMEQ(test, snapshot.bytes, f->bytes, f->size);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_snapshot_check(&snapshot), 0);
+	ane_h16_hwx_snapshot_destroy(&snapshot);
+
+	KUNIT_ASSERT_EQ(test, vm_munmap(user + pages * PAGE_SIZE, PAGE_SIZE), 0);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_snapshot_from_user((const void __user *)user,
+							     pages * PAGE_SIZE + 64, &snapshot),
+			-EFAULT);
+	KUNIT_EXPECT_PTR_EQ(test, snapshot.bytes, NULL);
+}
+
+/*
+ * Open a gap of @len bytes at @at in a fixture's link-edit data (symbols, strings, relocations
+ * after the load commands), moving every file offset that points at or past it.
+ */
+static void fixture_gap(struct hwx_fixture *f, u32 at, u32 len)
+{
+	u32 end = f->reloc + 8, off;
+
+	memmove(f->bytes + at + len, f->bytes + at, end - at);
+	memset(f->bytes + at, 0, len);
+	for (off = 8; off <= 16; off += 8) {
+		u32 v = get_unaligned_le32(f->bytes + f->symtab + off);
+
+		if (v >= at)
+			put_unaligned_le32(v + len, f->bytes + f->symtab + off);
+	}
+	if (get_unaligned_le32(f->bytes + f->text_command + 72 + 56) >= at)
+		put_unaligned_le32(f->reloc + len, f->bytes + f->text_command + 72 + 56);
+	if (f->symbols >= at)
+		f->symbols += len;
+	if (f->strings >= at)
+		f->strings += len;
+	f->reloc += len;
+}
+
+static u8 *fixture_add_stab(struct hwx_fixture *f)
+{
+	u32 strsize = get_unaligned_le32(f->bytes + f->symtab + 20);
+	u8 *sym;
+
+	fixture_gap(f, f->strings + strsize, 16);	/* its name */
+	memcpy(f->bytes + f->strings + strsize, "void:t1=1", 10);
+	fixture_gap(f, f->strings, 16);			/* the record */
+	sym = f->bytes + f->symbols + 2 * 16;
+	put_unaligned_le32(strsize, sym);
+	sym[4] = 0x80;
+	put_unaligned_le16(1, sym + 6);
+	put_unaligned_le32(3, f->bytes + f->symtab + 12);
+	put_unaligned_le32(strsize + 16, f->bytes + f->symtab + 20);
+	return sym;
+}
+
+/*
+ * Apple's zin_ane_compiler 10.205 H17 output (this Mac's macOS, camera-denoise's low-light
+ * network): __TEXT flags 0 beside __DATA, surfaces + kernel from BAR slot 5, an inline
+ * LC_NOTE "rt.version", stabs type records and empty kernel objects at the section end.
+ * H16 keeps refusing these forms.
+ */
+static void hwx_h17_zin_test(struct kunit *test)
+{
+	struct hwx_fixture *f = fixture_create(test, true, true);
+	struct ane_h16_hwx info;
+	u8 *c, *sym, *note;
+	u32 i;
+	u64 cell[3];
+
+#define H17_OK() KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), 0)
+#define REFUSED() KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), -ENOEXEC)
+#define AS_H16(check)							\
+	do {								\
+		put_unaligned_le32(ANE_HWX_SUBTYPE_H16, f->bytes + 8);	\
+		check;							\
+		put_unaligned_le32(ANE_HWX_SUBTYPE_H17, f->bytes + 8);	\
+	} while (0)
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	AS_H16(KUNIT_ASSERT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), 0));
+	H17_OK();
+
+	/* __TEXT carries relocations: flags 0 beside a scratch segment; nothing else. */
+	put_unaligned_le32(0, f->bytes + f->text_command + 68);
+	H17_OK();
+	AS_H16(REFUSED());
+	put_unaligned_le32(1, f->bytes + f->text_command + 68);
+	REFUSED();
+	put_unaligned_le32(4, f->bytes + f->text_command + 68);
+
+	/* The surfaces then the kernel from BAR slot 5 (+0x60), in order, nothing after. */
+	c = f->bytes + f->program;
+	for (i = 0; i < 3; i++)
+		cell[i] = get_unaligned_le64(c + 0x70 + i * 16);
+	put_unaligned_le64(0, c + 0x90);
+	for (i = 0; i < 3; i++)
+		put_unaligned_le64(cell[i], c + 0x60 + i * 16);
+	H17_OK();
+	AS_H16(REFUSED());
+	put_unaligned_le64(cell[2], c + 0x90);
+	REFUSED();
+	put_unaligned_le64(0, c + 0x90);
+	put_unaligned_le64(cell[1], c + 0x60);
+	put_unaligned_le64(cell[0], c + 0x70);
+	REFUSED();
+	put_unaligned_le64(0, c + 0x60);	/* back to the slot 6 form */
+	for (i = 0; i < 3; i++)
+		put_unaligned_le64(cell[i], c + 0x70 + i * 16);
+	AS_H16(KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), 0));
+
+	/* A stabs N_LSYM record: no section, value 0, a type number in n_desc. */
+	sym = fixture_add_stab(f);
+	H17_OK();
+	AS_H16(REFUSED());
+	put_unaligned_le64(0x1000, sym + 8);
+	REFUSED();
+	put_unaligned_le64(0, sym + 8);
+	sym[5] = 1;
+	REFUSED();
+
+	/* The same record as an empty kernel object at the end of __kern_0 (64 bytes). */
+	sym[4] = 0xf;
+	sym[5] = 6;
+	put_unaligned_le16(0, sym + 6);
+	put_unaligned_le64(cell[2] + 64, sym + 8);
+	H17_OK();
+	AS_H16(REFUSED());
+	put_unaligned_le64(cell[2] + 65, sym + 8);
+	REFUSED();
+	put_unaligned_le64(cell[2], sym + 8);	/* inside: every form takes it */
+	AS_H16(KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), 0));
+
+	/* LC_NOTE "rt.version", its 4 bytes inline at +40, zero padding. */
+	fixture_gap(f, f->cursor, 48);
+	note = f->bytes + f->cursor;
+	put_unaligned_le32(0x31, note);
+	put_unaligned_le32(48, note + 4);
+	strscpy(note + 8, "rt.version", 16);
+	put_unaligned_le64(40, note + 24);
+	put_unaligned_le64(4, note + 32);
+	put_unaligned_le32(0x10001, note + 40);
+	f->cursor += 48;
+	put_unaligned_le32(get_unaligned_le32(f->bytes + 16) + 1, f->bytes + 16);
+	put_unaligned_le32(f->cursor - 32, f->bytes + 20);
+	H17_OK();
+	AS_H16(REFUSED());
+	put_unaligned_le64(48, note + 24);
+	REFUSED();
+	put_unaligned_le64(40, note + 24);
+	note[44] = 1;
+	REFUSED();
+	note[44] = 0;
+	note[8] = 'R';
+	REFUSED();
+	note[8] = 'r';
+
+	/* Source-model notes are only qualified on H15. */
+	strscpy_pad(note + 8, "src model info", 16);
+	REFUSED();
+	put_unaligned_le32(ANE_HWX_SUBTYPE_H18, f->bytes + 8);
+	REFUSED();
+	put_unaligned_le32(ANE_HWX_SUBTYPE_H17, f->bytes + 8);
+	strscpy_pad(note + 8, "rt.version", 16);
+
+	/* Everything together, as the compiler writes it. */
+	put_unaligned_le32(0, f->bytes + f->text_command + 68);
+	put_unaligned_le64(0, c + 0x90);
+	for (i = 0; i < 3; i++)
+		put_unaligned_le64(cell[i], c + 0x60 + i * 16);
+	put_unaligned_le64(cell[2] + 64, sym + 8);
+	H17_OK();
+	KUNIT_EXPECT_EQ(test, info.surface_count, 2U);
+	KUNIT_EXPECT_EQ(test, info.subtype, ANE_HWX_SUBTYPE_H17);
+#undef H17_OK
+#undef REFUSED
+#undef AS_H16
+}
+
+/*
+ * Scratch-free (linear, no __DATA) H17 and H18 objects accept both __TEXT
+ * flags 0 and SG_NORELOC (4), while rejecting other values; H16 keeps
+ * requiring flags 0 when no scratch segment is present.
+ */
+static void hwx_h17_h18_scratch_free_text_flags_test(struct kunit *test)
+{
+	struct hwx_fixture *f = fixture_create(test, false, true);
+	struct ane_h16_hwx info;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+
+	/* flags = 0: accepted on H17, H18 and H16. */
+	put_unaligned_le32(0, f->bytes + f->text_command + 68);
+	put_unaligned_le32(ANE_HWX_SUBTYPE_H17, f->bytes + 8);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), 0);
+	KUNIT_EXPECT_EQ(test, info.subtype, ANE_HWX_SUBTYPE_H17);
+	KUNIT_EXPECT_EQ(test, info.scratch.size, 0ULL);
+
+	put_unaligned_le32(ANE_HWX_SUBTYPE_H18, f->bytes + 8);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), 0);
+	KUNIT_EXPECT_EQ(test, info.subtype, ANE_HWX_SUBTYPE_H18);
+
+	put_unaligned_le32(ANE_HWX_SUBTYPE_H16, f->bytes + 8);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), 0);
+
+	/* flags = 4 (SG_NORELOC): accepted on H17 and H18, refused on H16. */
+	put_unaligned_le32(4, f->bytes + f->text_command + 68);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), -ENOEXEC);
+
+	put_unaligned_le32(ANE_HWX_SUBTYPE_H17, f->bytes + 8);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), 0);
+	KUNIT_EXPECT_EQ(test, info.scratch.size, 0ULL);
+
+	put_unaligned_le32(ANE_HWX_SUBTYPE_H18, f->bytes + 8);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), 0);
+	KUNIT_EXPECT_EQ(test, info.subtype, ANE_HWX_SUBTYPE_H18);
+	KUNIT_EXPECT_EQ(test, info.scratch.size, 0ULL);
+
+	/* Any flag other than 0 or 4 stays refused on both H17 and H18. */
+	put_unaligned_le32(1, f->bytes + f->text_command + 68);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), -ENOEXEC);
+	put_unaligned_le32(6, f->bytes + f->text_command + 68);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), -ENOEXEC);
+
+	put_unaligned_le32(ANE_HWX_SUBTYPE_H17, f->bytes + 8);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), -ENOEXEC);
+	put_unaligned_le32(1, f->bytes + f->text_command + 68);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), -ENOEXEC);
+}
+
+/*
+ * H15 (M3, subtype 6): 0x890 linear / 0x8b0 mixed program descriptor (no fp32
+ * trailer record, trailer_bar 5), 8-word task header, prologue 0 or 1.
+ */
+static void hwx_h15_test(struct kunit *test)
+{
+	unsigned int form;
+
+	for (form = 0; form < 2; form++) {
+		struct hwx_fixture *f = fixture_create(test, form, false);
+		struct ane_h16_hwx info = {};
+		u32 prog_len = form ? 0x8b0 : 0x890;
+		u32 old_len = form ? 0x8c0 : 0x8a0;
+		u8 *c, *text, *section;
+
+		KUNIT_ASSERT_NOT_NULL(test, f);
+		/* Shrink the program descriptor command by 16 bytes (drop key=7 record). */
+		c = f->bytes + f->program;
+		put_unaligned_le32(ANE_HWX_SUBTYPE_H15, f->bytes + 8);
+		put_unaligned_le32(prog_len, c + 4);
+		put_unaligned_le32(form ? 0x226 : 0x21e, c + 0xc);
+		put_unaligned_le32(form ? 0x8a8 : 0x888, c + 0x848);
+		put_unaligned_le32(5, c + 0x868);
+		put_unaligned_le32(form ? 3 : 1, c + 0x870);
+		if (form) {
+			/* Mixed 0x8b0: keep key=2 and key=3, move key=9 to +0x898. */
+			put_unaligned_le32(9, c + 0x898);
+			put_unaligned_le32(8, c + 0x89c);
+			put_unaligned_le32(0, c + 0x8a0);
+			put_unaligned_le32(0, c + 0x8a4);
+			memcpy(c + 0x8a8, "main", 5);
+		} else {
+			/* Linear 0x890: single key=9 record at +0x878. */
+			put_unaligned_le32(9, c + 0x878);
+			put_unaligned_le32(8, c + 0x87c);
+			put_unaligned_le32(0, c + 0x880);
+			put_unaligned_le32(0, c + 0x884);
+			memcpy(c + 0x888, "main", 5);
+		}
+		/* Shift remaining load commands + symtab/strings back by 16 bytes. */
+		memmove(c + prog_len, c + old_len, f->reloc + 8 - (f->program + old_len));
+		f->cursor -= 16;
+		f->symtab -= 16;
+		f->symbols -= 16;
+		f->strings -= 16;
+		put_unaligned_le32(f->cursor - 32, f->bytes + 20);
+		put_unaligned_le32(f->symbols, f->bytes + f->symtab + 8);
+		put_unaligned_le32(f->strings, f->bytes + f->symtab + 16);
+
+		/* H15 task stream: 8-word header + 2-word record (40 B) + 16 B prologue. */
+		text = f->bytes + SZ_16K;
+		section = f->bytes + f->text_command + 72;
+		memset(text, 0, 64);
+		put_unaligned_le32(0, text);
+		put_unaligned_le32(10 << 16, text + 16);
+		put_unaligned_le32(0x4100 / 4, text + 48);
+		put_unaligned_le64(56, section + 40);
+		put_unaligned_le32(14, c + 0x824);
+
+		KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), 0);
+		KUNIT_EXPECT_EQ(test, info.subtype, ANE_HWX_SUBTYPE_H15);
+		KUNIT_EXPECT_EQ(test, info.tasks, 1U);
+		/* Legacy descriptors still start the surface table at BAR 6. */
+		memmove(c + 0x60, c + 0x70, 32);
+		memset(c + 0x80, 0, 16);
+		KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), -ENOEXEC);
+		memmove(c + 0x70, c + 0x60, 32);
+		memset(c + 0x60, 0, 16);
+		/* Prologue 1 is accepted too. */
+		put_unaligned_le32(1, text);
+		KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), 0);
+		/* H16 rejects an H15 layout. */
+		put_unaligned_le32(ANE_HWX_SUBTYPE_H16, f->bytes + 8);
+		KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), -ENOEXEC);
+		put_unaligned_le32(ANE_HWX_SUBTYPE_H15, f->bytes + 8);
+		/* A 9-word H16 task header fails H15 validation. */
+		put_unaligned_le32(11 << 16, text + 16);
+		put_unaligned_le32(0, text + 48);
+		put_unaligned_le32(0x4100 / 4, text + 52);
+		put_unaligned_le64(60, section + 40);
+		put_unaligned_le32(15, c + 0x824);
+		KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), -ENOEXEC);
+	}
+}
+
+static void hwx_h15_linear_hint_test(struct kunit *test)
+{
+	struct hwx_fixture *f = fixture_h15_perf(test, false);
+	struct ane_h16_hwx info;
+	u8 *c, *text, *section;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	c = f->bytes + f->program;
+	text = f->bytes + SZ_16K;
+	section = f->bytes + f->text_command + 72;
+	/*
+	 * A coalesced record with three values has room for only two
+	 * minimum-sized records. H15G can report a hint above that bound.
+	 */
+	put_unaligned_le32(12 << 16, text + 16);
+	put_unaligned_le32((2 << 15) | (0x4100 / 4), text + 48);
+	put_unaligned_le64(64, section + 40);
+	put_unaligned_le32(16, c + 0x824);
+	put_unaligned_le32(3, c + 0x860);
+	KUNIT_ASSERT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), 0);
+	put_unaligned_le32(4, c + 0x860);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), -ENOEXEC);
+	put_unaligned_le32(0, c + 0x860);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), -ENOEXEC);
+	put_unaligned_le32(3, c + 0x860);
+	put_unaligned_le32((2 << 15) | (0x41a0 / 4), text + 48);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), -ENOEXEC);
+
+	/* The 0x8c0 scratch form has no verified H15 layout. */
+	f = fixture_h15_perf(test, true);
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), -ENOEXEC);
+}
+
+static void hwx_h15_symbols_test(struct kunit *test)
+{
+	struct hwx_fixture *f = fixture_h15_perf(test, false);
+	struct ane_h16_hwx info;
+	u8 *sym;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	sym = fixture_add_stab(f);
+	KUNIT_ASSERT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), 0);
+	/* A normal symbol at the text end is distinct from a STABS type record. */
+	sym[4] = 0xf;
+	sym[5] = info.text.ordinal;
+	put_unaligned_le16(0, sym + 6);
+	put_unaligned_le64(info.text.vm + info.text.size, sym + 8);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), -ENOEXEC);
+}
+
+static void hwx_h15_notes_test(struct kunit *test)
+{
+	static const char src_info[] = "coremltools-version: 9.0";
+	struct hwx_fixture *f = fixture_h15_perf(test, false);
+	struct ane_h16_hwx info;
+	u8 *note, *version;
+	u32 note_len = 72;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	/* Append an inline "src model info" LC_NOTE after the existing commands. */
+	fixture_gap(f, f->cursor, note_len);
+	note = f->bytes + f->cursor;
+	put_unaligned_le32(0x31, note);
+	put_unaligned_le32(note_len, note + 4);
+	strscpy(note + 8, "src model info", 16);
+	put_unaligned_le64(40, note + 24);
+	put_unaligned_le64(sizeof(src_info) - 1, note + 32);
+	memcpy(note + 40, src_info, sizeof(src_info) - 1);
+	f->cursor += note_len;
+	put_unaligned_le32(get_unaligned_le32(f->bytes + 16) + 1, f->bytes + 16);
+	put_unaligned_le32(f->cursor - 32, f->bytes + 20);
+
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), 0);
+	KUNIT_EXPECT_EQ(test, info.subtype, ANE_HWX_SUBTYPE_H15);
+	KUNIT_EXPECT_EQ(test, info.tasks, 1U);
+
+	/* Both notes are inline. Permit one of each, in either order. */
+	fixture_gap(f, f->cursor, 48);
+	version = f->bytes + f->cursor;
+	put_unaligned_le32(0x31, version);
+	put_unaligned_le32(48, version + 4);
+	strscpy(version + 8, "rt.version", 16);
+	put_unaligned_le64(40, version + 24);
+	put_unaligned_le64(4, version + 32);
+	put_unaligned_le32(0x10001, version + 40);
+	f->cursor += 48;
+	put_unaligned_le32(get_unaligned_le32(f->bytes + 16) + 1, f->bytes + 16);
+	put_unaligned_le32(f->cursor - 32, f->bytes + 20);
+	KUNIT_ASSERT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), 0);
+	strscpy_pad(version + 8, "src model info", 16);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), -ENOEXEC);
+	strscpy_pad(version + 8, "rt.version", 16);
+	put_unaligned_le64(0, note + 32);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), -ENOEXEC);
+	put_unaligned_le64(note_len - 39, note + 32);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), -ENOEXEC);
+	put_unaligned_le64(sizeof(src_info) - 1, note + 32);
+
+	/* Nonzero padding past note_size is rejected. */
+	note[40 + sizeof(src_info)] = 1;
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), -ENOEXEC);
+	note[40 + sizeof(src_info)] = 0;
+
+	/* Unknown LC_NOTE owner is rejected. */
+	strscpy(note + 8, "unknown note!!", 16);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), -ENOEXEC);
+}
+
 static struct kunit_case hwx_cases[] = {
 	KUNIT_CASE(hwx_forms_test),
 	KUNIT_CASE(hwx_header_test),
 	KUNIT_CASE(hwx_command_test),
 	KUNIT_CASE(hwx_tensor_test),
+	KUNIT_CASE(hwx_element_format_test),
 	KUNIT_CASE(hwx_surface_order_test),
 	KUNIT_CASE(hwx_program_test),
+	KUNIT_CASE(hwx_trailer_test),
 	KUNIT_CASE(hwx_staged_counts_test),
 	KUNIT_CASE(hwx_final_task_end_test),
 	KUNIT_CASE(hwx_geometry_test),
@@ -613,6 +1141,13 @@ static struct kunit_case hwx_cases[] = {
 	KUNIT_CASE(hwx_load_original_test),
 	KUNIT_CASE(hwx_load_resources_test),
 	KUNIT_CASE(hwx_import_bounds_test),
+	KUNIT_CASE(hwx_import_user_test),
+	KUNIT_CASE(hwx_h17_zin_test),
+	KUNIT_CASE(hwx_h17_h18_scratch_free_text_flags_test),
+	KUNIT_CASE(hwx_h15_test),
+	KUNIT_CASE(hwx_h15_linear_hint_test),
+	KUNIT_CASE(hwx_h15_notes_test),
+	KUNIT_CASE(hwx_h15_symbols_test),
 	{}
 };
 
@@ -622,4 +1157,5 @@ static struct kunit_suite hwx_suite = {
 };
 
 kunit_test_suite(hwx_suite);
+MODULE_DESCRIPTION("KUnit tests for Apple ANE HWX loading");
 MODULE_LICENSE("Dual MIT/GPL");

@@ -15,11 +15,19 @@ use super::fw::{channels::*, initdata::status};
 use super::initdata::InitData;
 use super::Role;
 
+// The busy-time rebase bound counts the statistics ring's records; `telemetry.rs` repeats the
+// ring size so that it builds on its own for the host tests.
+const _: () = assert!(super::telemetry::STATISTICS_RING_RECORDS == STATISTICS_SLOTS);
+
 /// Device-control records published since the driver loaded. Counted across firmware
 /// restarts, so it only grows.
 static CONTROL_PUBLISHED: AtomicU64 = AtomicU64::new(0);
 /// The largest count of published records the firmware is known to have consumed.
 static CONTROL_CONSUMED: AtomicU64 = AtomicU64::new(0);
+/// The latest scheduler release, as the count of records published up to it.
+static RELEASE_PUBLISHED: AtomicU64 = AtomicU64::new(0);
+/// The latest scheduler release the firmware is known to have consumed, counted the same way.
+static RELEASE_CONSUMED: AtomicU64 = AtomicU64::new(0);
 
 /// Firmware progress fences for host identities and storage that the firmware may still
 /// name after their owner let go of them.
@@ -33,9 +41,30 @@ pub(crate) fn control_fence() -> u64 {
     CONTROL_PUBLISHED.load(Ordering::Acquire) + 1
 }
 
+/// A fence met once the firmware has consumed every record published so far. For storage
+/// whose owner's release was already consumed it needs no later record (see
+/// [`control_fence`]).
+pub(crate) fn control_published() -> u64 {
+    CONTROL_PUBLISHED.load(Ordering::Acquire)
+}
+
 /// The control-ring progress the firmware has shown so far (see [`control_fence`]).
 pub(crate) fn control_witnessed() -> u64 {
     CONTROL_CONSUMED.load(Ordering::Acquire)
+}
+
+/// The latest scheduler release the firmware is known to have consumed, as a record count
+/// like [`control_published`]. The release carries what the older firmware's DestroyContext
+/// does (a context page and its bytes 0, 1, 4 and 0x23, here 0x26), and that command also
+/// flushes the firmware data cache (`flush_fw_cache` in `gpu.rs`). Once this exceeds the
+/// fence of returned firmware-cached storage, a flush ran after the firmware last named it.
+pub(crate) fn release_witnessed() -> u64 {
+    RELEASE_CONSUMED.load(Ordering::Acquire)
+}
+
+/// The record just published is a scheduler release. Call under the device mutex.
+pub(crate) fn published_release() {
+    RELEASE_PUBLISHED.store(CONTROL_PUBLISHED.load(Ordering::Acquire), Ordering::Release);
 }
 
 /// Records how far the firmware consumed the control ring. Call under the device mutex,
@@ -48,6 +77,10 @@ pub(crate) fn observe_control(consumer: u32, producer: u32) {
     let pending = u64::from(producer.wrapping_sub(consumer) & (DEVICE_CONTROL_SLOTS - 1));
     let consumed = CONTROL_PUBLISHED.load(Ordering::Acquire).saturating_sub(pending);
     CONTROL_CONSUMED.fetch_max(consumed, Ordering::AcqRel);
+    let release = RELEASE_PUBLISHED.load(Ordering::Acquire);
+    if release <= consumed {
+        RELEASE_CONSUMED.fetch_max(release, Ordering::AcqRel);
+    }
 }
 
 /// Firmware rings whose contents do not affect host scheduling.
@@ -92,16 +125,18 @@ pub(crate) struct Rings {
 }
 
 impl Rings {
-    /// `m5`: the firmware runs the M5 protocol, whose statistics records are decoded too.
-    pub(crate) fn new(graph: super::fw::variant::InitGraph, m5: bool) -> Result<Self> {
+    /// `protocol`: the records the firmware sends beyond utilisation
+    /// ([`super::telemetry::Protocol`]).
+    /// `max_pstate`: highest valid performance state index for `0x1b` reports.
+    pub(crate) fn new(
+        graph: super::fw::variant::InitGraph,
+        protocol: super::telemetry::Protocol,
+        max_pstate: u32,
+    ) -> Result<Self> {
         Ok(Self {
             quarantined: [[false; 2]; 2],
             reports: super::reports::Reports::new()?,
-            telemetry: if m5 {
-                super::telemetry::Telemetry::m5()
-            } else {
-                super::telemetry::Telemetry::default()
-            },
+            telemetry: super::telemetry::Telemetry::new(protocol, max_pstate),
             max_age_ns: super::stats::max_age_ns(graph),
             suspended: false,
             discard_statistics: [false; 2],
@@ -171,7 +206,19 @@ impl Rings {
     }
 
     pub(super) fn read_statistics(&self, now_ns: u64) -> super::telemetry::Readout {
-        self.telemetry.read(now_ns, self.max_age_ns)
+        let mut view = self.telemetry.read(now_ns, self.max_age_ns);
+        // A quarantined statistics ring adds nothing more: the total is no longer current.
+        if view.busy_status == super::telemetry::VALID && self.statistics_quarantined() {
+            view.busy_status = super::telemetry::STALE;
+        }
+        view
+    }
+
+    /// Either role's statistics ring is quarantined, which stops both roles' exports.
+    fn statistics_quarantined(&self) -> bool {
+        self.quarantined
+            .iter()
+            .any(|rings| rings[ReportRing::Statistics as usize])
     }
 
     pub(super) fn write_reports(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result {
@@ -202,13 +249,13 @@ impl Rings {
             return;
         }
         let statistics = matches!(ring, ReportRing::Statistics);
-        let accept = !self.suspended
-            && self.statistics_powered
+        // Suspend, a real invalidation's discard and quarantine keep every record out.
+        let accept_busy = !self.suspended
             && !self.discard_statistics[role as usize]
-            && !self
-                .quarantined
-                .iter()
-                .any(|rings| rings[ReportRing::Statistics as usize]);
+            && !self.statistics_quarantined();
+        // A power boundary also keeps the records before it out of the averaging epoch;
+        // their own timestamps still place them for busy time (Telemetry::record_busy).
+        let accept = accept_busy && self.statistics_powered;
         if let Err(error) = Self::consume_report(
             init,
             role,
@@ -217,6 +264,7 @@ impl Rings {
             &mut self.telemetry,
             self.max_age_ns,
             accept,
+            accept_busy,
             &mut self.statistics_cutoff[role as usize],
         ) {
             self.stop_report(dev, role, ring, error);
@@ -247,6 +295,7 @@ impl Rings {
         telemetry: &mut super::telemetry::Telemetry,
         max_age_ns: u64,
         accept_statistics: bool,
+        accept_busy: bool,
         statistics_cutoff: &mut Option<u32>,
     ) -> Result {
         let (state, entries, capacity, allowed_types) = ring.geometry(init);
@@ -268,38 +317,62 @@ impl Rings {
         } else {
             0
         };
+        let trace_record = matches!(ring, ReportRing::Trace);
+        let read_full = !trace_record || super::trace::report_enabled();
+        let mut drained = false;
         while consumer != producer {
-            if matches!(ring, ReportRing::Statistics) && *statistics_cutoff == Some(consumer) {
+            if !trace_record && *statistics_cutoff == Some(consumer) {
                 *statistics_cutoff = None;
             }
             let offset = entries + consumer as usize * EVENT_RECORD_SIZE;
             // Decode only the complete copy, before returning the slot.
             // Statistics never affect scheduling or power control.
-            let words = init.status_read_words::<EVENT_WORDS>(role, offset)?;
-            super::trace::report(role as u8, ring as u8, &words);
-            let tag = words[0];
-            if tag >= u64::BITS || allowed_types & (1u64 << tag) == 0 {
-                return Err(EIO);
-            }
-            if matches!(ring, ReportRing::Statistics) {
-                let admitted = accept_statistics && statistics_cutoff.is_none();
-                reports.record(role, words, host_ns, allowed_types, admitted);
-                if admitted {
-                    telemetry.record(&words, host_ns, max_age_ns);
+            if read_full {
+                let words = init.status_read_words::<EVENT_WORDS>(role, offset)?;
+                super::trace::report(role as u8, ring as u8, &words);
+                let tag = words[0];
+                if tag >= u64::BITS || allowed_types & (1u64 << tag) == 0 {
+                    if drained {
+                        fence(Ordering::SeqCst);
+                        consumer_word.store(consumer, Ordering::Relaxed);
+                        fence(Ordering::SeqCst);
+                    }
+                    return Err(EIO);
+                }
+                if !trace_record {
+                    let admitted = accept_statistics && statistics_cutoff.is_none();
+                    reports.record(role, words, host_ns, allowed_types, admitted);
+                    if admitted {
+                        telemetry.record(&words, host_ns, max_age_ns);
+                    } else if accept_busy {
+                        telemetry.record_busy(&words);
+                    }
+                }
+            } else {
+                // Only the tag word is checked when the report tracepoint is disabled; avoid
+                // copying 17 unused words from write-combined firmware memory per record.
+                let tag = init.status_read_words::<1>(role, offset)?[0];
+                if tag >= u64::BITS || allowed_types & (1u64 << tag) == 0 {
+                    if drained {
+                        fence(Ordering::SeqCst);
+                        consumer_word.store(consumer, Ordering::Relaxed);
+                        fence(Ordering::SeqCst);
+                    }
+                    return Err(EIO);
                 }
             }
             consumer = (consumer + 1) & (capacity - 1);
+            drained = true;
+        }
+        // Return the whole drained batch to firmware with a single consumer update instead of
+        // issuing full barriers and write-combined stores on every record.
+        if drained {
             fence(Ordering::SeqCst);
             consumer_word.store(consumer, Ordering::Relaxed);
-            if matches!(ring, ReportRing::Trace) {
-                fence(Ordering::SeqCst);
-            }
-        }
-        if matches!(ring, ReportRing::Statistics) {
-            if *statistics_cutoff == Some(consumer) {
-                *statistics_cutoff = None;
-            }
             fence(Ordering::SeqCst);
+        }
+        if !trace_record && *statistics_cutoff == Some(consumer) {
+            *statistics_cutoff = None;
         }
         Ok(())
     }
@@ -357,6 +430,17 @@ impl Events {
             return Err(EIO);
         }
         Ok(consumer != producer)
+    }
+
+    /// The consumer and producer cursors of `role`'s event ring, for a timeout report.
+    pub(crate) fn cursors(init: &InitData, role: Role) -> Result<[u32; 2]> {
+        let state = status::EVENT_STATE as usize;
+        fence(Ordering::Acquire);
+        Ok([
+            init.status_word(role, state)?.load(Ordering::Relaxed),
+            init.status_word(role, state + RX_PRODUCER_OFFSET)?
+                .load(Ordering::Relaxed),
+        ])
     }
 
     pub(crate) fn new(role: Role, graph: super::fw::variant::InitGraph) -> Self {

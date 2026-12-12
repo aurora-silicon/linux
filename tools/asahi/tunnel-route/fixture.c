@@ -10,6 +10,7 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 #define READ_ONCE(x) (x)
 #define BIT(n) (1U << (n))
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define lockdep_assert_held(x) ((void)0)
 #define list_for_each_entry(r, head, link) \
 	for ((r) = *(head); (r); (r) = (r)->next)
@@ -48,19 +49,31 @@ struct apple_dcp_typec_route {
 struct apple_dcp_typec_port {
 	struct dcp_fabric_port core;
 	struct dcp_fabric_plan plan;
-	struct apple_dcp_typec_route *routes, *owner, *secondary_owner,
-		*preferred_route;
+	struct apple_dcp_typec_route *routes, *preferred_route;
+	/* The owner slots, laid out as in production (one per DP IN with fixed CRTCs). */
+	union {
+		struct {
+			struct apple_dcp_typec_route *owner, *secondary_owner;
+			struct apple_dcp_typec_route *dpin_owner[2];
+		};
+		struct apple_dcp_typec_route *slots[DCP_FABRIC_DPIN_MAX];
+	};
 	struct apple_connector *connector, *secondary_connector;
 	bool dp_wanted, dp_hpd, typec_yielded;
 };
-static bool t6030, t8132_ext;
-static bool of_machine_is_compatible(const char *compatible)
+static bool t6030, t8132_ext, t8132_m4, ext_failed;
+/* Production: the T6030 display crossbar block is in the device tree. */
+static bool dcp_fabric_t6030_xbar(void)
 {
-	assert(!strcmp(compatible, "apple,t6030"));
 	return t6030;
 }
-/* Production: of_device_is_compatible(dcp->dev->of_node, "apple,t8132-dcpext"). */
-static bool dcp_is_t8132_ext(const struct apple_dcp *dcp)
+/* Production: an M4-adopted apple,t8132-dcpext (dcp_t8132_ext_m4_node()). */
+static bool __attribute__((unused)) dcp_is_t8132_ext(const struct apple_dcp *dcp)
+{
+	return t8132_ext && t8132_m4;
+}
+/* Production: any apple,t8132-dcpext, on the M4 backend or firmware 27. */
+static bool __attribute__((unused)) dcp_t8132_ext_hw(const struct apple_dcp *dcp)
 {
 	return t8132_ext;
 }
@@ -81,13 +94,13 @@ static enum dcp_fabric_presence_state dcp_hdmi_presence(struct apple_dcp *d)
 {
 	return DCP_FABRIC_ABSENT;
 }
-static bool dcpext_scanout_terminal(struct apple_dcp *d)
-{
-	return false;
-}
 static bool dcp_tb_services_ready(struct apple_dcp *d)
 {
 	return true;
+}
+static bool iomfb_m4_ext_failed(struct apple_dcp *d)
+{
+	return ext_failed;
 }
 /* PRODUCTION_FUNCTIONS */
 int main(void)
@@ -151,11 +164,13 @@ int main(void)
 	}
 	/*
 	 * A T8132 dcpext is a tunnel clock source as crossbar source 2 or 4,
-	 * on either DP IN, never as 0, 1 or 3, whatever the machine.
+	 * on either DP IN, never as 0, 1 or 3, whatever the machine, and
+	 * whatever backend drives it: the M4 one or firmware 27 (27.2).
 	 */
 	t8132_ext = true;
-	for (unsigned int soc = 0; soc < 2; soc++) {
-		t6030 = soc;
+	for (unsigned int soc = 0; soc < 4; soc++) {
+		t6030 = soc & 1;
+		t8132_m4 = soc & 2;
 		for (unsigned int source = 0; source < 5; source++) {
 			struct apple_dcp_typec_route r = {
 				.dcp = &dcp,
@@ -175,6 +190,7 @@ int main(void)
 		}
 	}
 	t8132_ext = false;
+	t8132_m4 = false;
 	/*
 	 * T6050: a T8142-layout crossbar has an output per DP IN, named or by
 	 * the legacy order; a four-output one has no DP IN 3.
@@ -196,6 +212,22 @@ int main(void)
 			assert(!dcp_typec_tunnel_ctl(&r, DCP_FABRIC_DPIN_MAX));
 		}
 	}
+	/* A direct stream does not take a pipeline whose session failed. */
+	dcp_fabric_snapshot_port(&port, false);
+	assert(dcp.fabric.services_ready);
+	ext_failed = true;
+	dcp_fabric_snapshot_port(&port, false);
+	assert(!dcp.fabric.services_ready);
+	ext_failed = false;
+	/* The snapshot carries every owner slot, DP IN 2 and 3's own included. */
+	for (unsigned int slot = 0; slot < DCP_FABRIC_DPIN_MAX; slot++) {
+		memset(port.slots, 0, sizeof(port.slots));
+		port.slots[slot] = &source2;
+		dcp_fabric_snapshot_port(&port, true);
+		for (unsigned int i = 0; i < DCP_FABRIC_DPIN_MAX; i++)
+			assert(port.core.owner[i] == (i == slot ? &source2.core : NULL));
+	}
+	memset(port.slots, 0, sizeof(port.slots));
 	/* A display that yielded both pipes to an HDMI display wants none. */
 	for (unsigned int yielded = 0; yielded < 2; yielded++) {
 		port.dp_wanted = true;
@@ -203,6 +235,6 @@ int main(void)
 		dcp_fabric_snapshot_port(&port, true);
 		assert(port.core.wanted == !yielded);
 	}
-	puts("PASS: DCP snapshot, named/legacy controls, invalid DP IN, stale snapshot, T8132 dcpext sources, T6050 four DP INs, yielded port");
+	puts("PASS: DCP snapshot, named/legacy controls, invalid DP IN, stale snapshot, T8132 dcpext sources, T6050 four DP INs, owner slots, yielded port");
 	return 0;
 }

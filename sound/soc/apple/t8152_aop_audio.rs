@@ -13,38 +13,75 @@
 //!   sense data on RX1.
 //! * `hpai` (J813): the microphone array, three PDM microphones the firmware
 //!   delivers as float32 on leap-s ADMAC RX0. It has no codec, so it is the
-//!   capture PCM of a small card of its own.
+//!   capture PCM of a small card of its own. Its "Internal Mic" jack reads
+//!   unplugged while a lid is closed (`aop_lid`), so userspace stops offering
+//!   the microphones.
 //!
 //! Each service is an ASoC back-end DAI: startup attaches it and requests
 //! `pw0 ` (which also brings up the audio fabric), prepare requests `pwrd`
 //! (the firmware then runs the serializer and its clocks) and shutdown goes
 //! back to `pw0 `. On T8152 and T8142 the serializer (MCA) leaves are the
-//! AP's to power; on T6050 the firmware powers them itself. The
-//! front-end PCMs are plain dmaengine PCMs on the base-ns channels; macaudio
-//! links them to the codecs.
+//! AP's to power; on T6050 the firmware powers them itself. The front-end PCMs
+//! are plain dmaengine PCMs on the base-ns channels except for speaker V/I
+//! sense on multi-amp streams, which is served from a driver-owned cyclic ring
+//! (`SenseRing`) armed on the stopped serializer before every `pwrd` so sense
+//! capture starts and restarts stay frame-aligned. Macaudio links them to the
+//! codecs.
 //!
 //! Copyright (C) The Asahi Linux Contributors
 //! Copyright (C) 2026 The Aurora Silicon Contributors
 
-use core::{mem, ptr, slice};
+use core::{
+    ffi::c_void,
+    mem, ptr, slice,
+    sync::atomic::{
+        fence, AtomicBool, AtomicI32, AtomicI64, AtomicPtr, AtomicU64, AtomicUsize, Ordering,
+    },
+};
 
 use kernel::{
-    bindings, c_str,
-    device,
+    bindings, c_str, device,
     device::Core,
+    dma::{Device as DmaDevice, DmaMask},
     error::from_err_ptr,
-    module_platform_driver, of, platform,
+    module_platform_driver, new_mutex, of, platform,
     prelude::*,
     soc::apple::aop::{from_fourcc, EPICService, AOP},
     str::CString,
     sync::{
         aref::ARef,
         atomic::{Atomic, AtomicFlag, Relaxed},
-        Arc, ArcBorrow,
+        Arc, ArcBorrow, Mutex,
     },
     types::{ForeignOwnable, Opaque},
     workqueue::{self, impl_has_work, new_work, Work, WorkItem},
 };
+
+// The display indicator gate, the lid jack, the card names and the
+// low-power microphone of the snd-soc-aop cards, built into this module as
+// well.
+#[path = "aop_capture_gate.rs"]
+mod aop_capture_gate;
+#[path = "aop_lid.rs"]
+mod aop_lid;
+#[path = "aop_lpai.rs"]
+mod aop_lpai;
+#[path = "aop_mic.rs"]
+mod aop_mic;
+
+use aop_capture_gate::CaptureGate;
+use aop_lid::MicLid;
+use aop_mic as mic;
+
+unsafe extern "C" {
+    fn apple_t8152_hpai_indicator_set(dev: *mut core::ffi::c_void, on: bool) -> i32;
+    /// Before the card is registered, marks the array's capture PCM as shown
+    /// by the kernel's indicator when the gate above is wired (0 if not).
+    fn apple_t8152_hpai_pcm_owner(
+        dev: *mut core::ffi::c_void,
+        pcm: *mut core::ffi::c_void,
+    ) -> i32;
+}
 
 const EPIC_SUBTYPE_WRAPPED_CALL: u16 = 0x20;
 const CALLTYPE_AUDIO_ATTACH_DEVICE: u32 = 0xc3000002;
@@ -227,6 +264,595 @@ impl Service {
     }
 }
 
+/// Serialized power state of the speaker back-end (`spkr`).
+struct SpkrState {
+    open: bool,
+    running: bool,
+    /// True only after `pw0 ` has been verified and before any `pwrd`
+    /// transition attempt. `SenseRing` may only be armed while
+    /// `!running && pw0_verified`.
+    pw0_verified: bool,
+    resume_run: bool,
+}
+
+impl SpkrState {
+    const fn new() -> Self {
+        Self {
+            open: false,
+            running: false,
+            pw0_verified: false,
+            resume_run: false,
+        }
+    }
+
+    fn ensure_pw0(
+        &mut self,
+        spkr_running: &AtomicFlag,
+        set_pw0: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        if self.running || (self.open && !self.pw0_verified) {
+            self.pw0_verified = false;
+            set_pw0()?;
+            self.running = false;
+            self.pw0_verified = true;
+            spkr_running.store(false, Relaxed);
+        }
+        Ok(())
+    }
+
+    fn start_with_ring(
+        &mut self,
+        spkr_running: &AtomicFlag,
+        ring_stop: impl Fn(),
+        ring_start: impl FnOnce() -> Result<()>,
+        set_pwrd: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        if self.running || !self.pw0_verified {
+            return Err(EIO);
+        }
+        ring_stop();
+        ring_start()?;
+        self.pw0_verified = false;
+        if let Err(e) = set_pwrd() {
+            ring_stop();
+            return Err(e);
+        }
+        self.running = true;
+        spkr_running.store(true, Relaxed);
+        Ok(())
+    }
+
+    fn stop(
+        &mut self,
+        spkr_running: &AtomicFlag,
+        has_ring: bool,
+        set_pw0: impl FnOnce() -> Result<()>,
+        ring_stop: impl FnOnce(),
+    ) -> Result<()> {
+        self.ensure_pw0(spkr_running, set_pw0)?;
+        if has_ring {
+            ring_stop();
+        }
+        Ok(())
+    }
+
+    fn prepare_with_ring(
+        &mut self,
+        spkr_running: &AtomicFlag,
+        quiesce: impl FnOnce() -> Result<()>,
+        set_pw0: impl FnOnce() -> Result<()>,
+        ring_stop: impl Fn(),
+        ring_start: impl FnOnce() -> Result<()>,
+        set_pwrd: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        if self.running || !self.pw0_verified {
+            quiesce()?;
+            self.pw0_verified = false;
+            set_pw0()?;
+            self.running = false;
+            self.pw0_verified = true;
+            spkr_running.store(false, Relaxed);
+        }
+        self.start_with_ring(spkr_running, ring_stop, ring_start, set_pwrd)
+    }
+
+    fn suspend(
+        &mut self,
+        spkr_running: &AtomicFlag,
+        has_ring: bool,
+        set_pw0: impl FnOnce() -> Result<()>,
+        ring_stop: impl FnOnce(),
+    ) -> Result<()> {
+        let was_running = self.running;
+        let res = self.ensure_pw0(spkr_running, set_pw0);
+        if has_ring {
+            ring_stop();
+        }
+        self.resume_run = was_running;
+        res
+    }
+
+    fn resume_with_ring(
+        &mut self,
+        spkr_running: &AtomicFlag,
+        set_pw0: impl FnOnce() -> Result<()>,
+        ring_stop: impl Fn(),
+        ring_start: impl FnOnce() -> Result<()>,
+        set_pwrd: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        if !mem::take(&mut self.resume_run) || !self.open {
+            return Ok(());
+        }
+        self.ensure_pw0(spkr_running, set_pw0)?;
+        self.start_with_ring(spkr_running, ring_stop, ring_start, set_pwrd)
+    }
+}
+
+const SENSE_RATE: u64 = 48000;
+const NSEC_PER_SEC: u64 = 1_000_000_000;
+/// 2.5 ms periods (120 frames at 48 kHz), 32 of them: an 80 ms ring, delivered
+/// in whole-frame chunks small enough that a 512-frame front-end period
+/// completes well within its headroom. Both 8-channel (16 B/frame -> 1920 B)
+/// and 12-channel (24 B/frame -> 2880 B) periods stay aligned to whole frames
+/// and to the ADMAC's 48-byte RX FIFO threshold.
+const SENSE_RING_PERIOD_FRAMES: usize = 120;
+const SENSE_RING_PERIODS: usize = 32;
+const SENSE_RING_FRAMES: usize = SENSE_RING_PERIOD_FRAMES * SENSE_RING_PERIODS;
+const SENSE_RING_NS: u64 = SENSE_RING_FRAMES as u64 * NSEC_PER_SEC / SENSE_RATE;
+const SENSE_RING_PERIOD_NS: u64 = SENSE_RING_PERIOD_FRAMES as u64 * NSEC_PER_SEC / SENSE_RATE;
+/// SNDRV_PCM_STATE_RUNNING and _XRUN (cast macros the bindings do not carry).
+const PCM_STATE_RUNNING: bindings::snd_pcm_state_t = 3;
+const PCM_STATE_XRUN: bindings::snd_pcm_state_t = 4;
+
+/// The ring may have gone round once or more in `elapsed_ns` since the last
+/// callback: its position alone cannot tell a lap from no advance, or two laps
+/// from one. The DMA runs at the sense rate and its reported position lags it
+/// by less than a ring period, so a lap needs at least the ring's time less a
+/// period.
+fn sense_ring_may_lap(elapsed_ns: i64) -> bool {
+    elapsed_ns < 0 || elapsed_ns as u64 + SENSE_RING_PERIOD_NS >= SENSE_RING_NS
+}
+
+/// Frames the front-end has captured that its reader has not taken yet:
+/// `hw_ptr - appl_ptr` modulo `boundary`. `appl_ptr` is the reader's, so it
+/// can hold any value; `None` unless both pointers are positions below a
+/// non-zero `boundary`, and the caller stops the stream with an XRUN.
+fn sense_fe_unread(hw_ptr: usize, appl_ptr: usize, boundary: usize) -> Option<usize> {
+    if boundary == 0 || hw_ptr >= boundary || appl_ptr >= boundary {
+        return None;
+    }
+    if hw_ptr >= appl_ptr {
+        Some(hw_ptr - appl_ptr)
+    } else {
+        // Both below `boundary`: the difference fits, the sum is checked anyway.
+        hw_ptr.checked_add(boundary - appl_ptr)
+    }
+}
+
+/// Returns whether `incoming` frames fit strictly inside the capture front-end
+/// ring buffer of `buffer_frames` without overwriting unread frames
+/// (`unread_alsa`) or frames already copied since the last pointer sync
+/// (`pending`), and without advancing the modulo pointer back to the same
+/// position (an exact full-buffer advance is ambiguous to ALSA's pointer check).
+fn sense_ring_has_fe_space(
+    buffer_frames: usize,
+    unread_alsa: usize,
+    pending: usize,
+    incoming: usize,
+) -> bool {
+    unread_alsa
+        .checked_add(pending)
+        .and_then(|used| used.checked_add(incoming))
+        .is_some_and(|total| total < buffer_frames)
+}
+
+/// Whether a running front-end of `buffer_frames` takes `incoming` more frames:
+/// its pointers are valid positions and the frames fit. Otherwise the caller
+/// stops it with an XRUN.
+fn sense_fe_takes(
+    buffer_frames: usize,
+    hw_ptr: usize,
+    appl_ptr: usize,
+    boundary: usize,
+    pending: usize,
+    incoming: usize,
+) -> bool {
+    sense_fe_unread(hw_ptr, appl_ptr, boundary)
+        .is_some_and(|unread| sense_ring_has_fe_space(buffer_frames, unread, pending, incoming))
+}
+
+/// The driver-owned speaker sense capture (base-ns ADMAC RX): a cyclic ring
+/// armed on the stopped serializer before every `pwrd`, so ring offset 0 is
+/// slot 0 of a frame and every whole-frame offset is a frame start. The sense
+/// front-end copies whole frames out of this ring instead of starting or
+/// stopping the ADMAC channel while the serializer runs, which otherwise slips
+/// the V/I sense slots modulo the channel count.
+///
+/// The ring fields change only with the channel stopped and synchronized (no
+/// callback runs); `start` publishes them before the channel starts.
+struct SenseRing {
+    frame_bytes: usize,
+    chan: AtomicPtr<bindings::dma_chan>,
+    cpu: AtomicPtr<u8>,
+    handle: AtomicU64,
+    cookie: AtomicI32,
+    /// Ring offset (a whole frame) up to which the callback has consumed the data.
+    done: AtomicUsize,
+    /// When `done` was last moved (or the ring started), CLOCK_MONOTONIC ns.
+    done_at: AtomicI64,
+    /// True while a cyclic transfer is active; cleared before terminating the
+    /// channel so `sense_ring_done` never consumes a terminated channel's
+    /// zero-residue status.
+    active: AtomicBool,
+    /// The attached sense front-end, or null; cleared under that front-end's
+    /// stream lock, which the callback holds while it uses the front-end.
+    sub: AtomicPtr<bindings::snd_pcm_substream>,
+    /// Frames delivered to the front-end since its start; changed under its
+    /// stream lock.
+    fe_pos: AtomicUsize,
+    /// The front-end runs (its trigger sets this under the stream lock).
+    fe_running: AtomicBool,
+}
+
+impl SenseRing {
+    fn new(frame_bytes: usize) -> Self {
+        Self {
+            frame_bytes,
+            chan: AtomicPtr::new(ptr::null_mut()),
+            cpu: AtomicPtr::new(ptr::null_mut()),
+            handle: AtomicU64::new(0),
+            cookie: AtomicI32::new(0),
+            done: AtomicUsize::new(0),
+            done_at: AtomicI64::new(0),
+            active: AtomicBool::new(false),
+            sub: AtomicPtr::new(ptr::null_mut()),
+            fe_pos: AtomicUsize::new(0),
+            fe_running: AtomicBool::new(false),
+        }
+    }
+
+    fn period_bytes(&self) -> usize {
+        SENSE_RING_PERIOD_FRAMES * self.frame_bytes
+    }
+
+    fn ring_bytes(&self) -> usize {
+        SENSE_RING_FRAMES * self.frame_bytes
+    }
+
+    /// Requests the channel and the ring (once per speaker session) and starts
+    /// the cyclic transfer. The caller holds `spkr_state` with the fabric
+    /// powered and the serializer stopped (`pw0 `).
+    fn start(&self, dev: &device::Device) -> Result<()> {
+        let ring_bytes = self.ring_bytes();
+        let period_bytes = self.period_bytes();
+        let mut chan = self.chan.load(Ordering::Acquire);
+        if chan.is_null() {
+            // SAFETY: the device is live and the name is NUL-terminated.
+            chan = from_err_ptr(unsafe {
+                bindings::dma_request_chan(dev.as_raw(), c"sense".as_char_ptr())
+            })?;
+            let mut handle: bindings::dma_addr_t = 0;
+            // SAFETY: the channel's device is the ADMAC; it outlives the ring,
+            // which `release` frees before releasing the channel.
+            let cpu = unsafe {
+                bindings::dma_alloc_attrs(
+                    (*(*chan).device).dev,
+                    ring_bytes,
+                    &mut handle,
+                    bindings::GFP_KERNEL,
+                    0,
+                )
+            };
+            if cpu.is_null() {
+                // SAFETY: requested above, unused.
+                unsafe { bindings::dma_release_channel(chan) };
+                return Err(ENOMEM);
+            }
+            self.cpu.store(cpu.cast(), Ordering::Release);
+            self.handle.store(handle as u64, Ordering::Release);
+            self.chan.store(chan, Ordering::Release);
+        }
+        let handle = self.handle.load(Ordering::Acquire) as bindings::dma_addr_t;
+        let mut cfg = bindings::dma_slave_config::default();
+        cfg.direction = bindings::dma_transfer_direction_DMA_DEV_TO_MEM;
+        cfg.src_addr_width = bindings::dma_slave_buswidth_DMA_SLAVE_BUSWIDTH_2_BYTES;
+        cfg.src_port_window_size = 4;
+        // SAFETY: `chan` is our live, stopped channel; the descriptor is ours
+        // until submitted.
+        unsafe {
+            let dma = (*chan).device;
+            let ret = match (*dma).device_config {
+                Some(f) => f(chan, &mut cfg),
+                None => ENOSYS.to_errno(),
+            };
+            if ret < 0 {
+                return Err(Error::from_errno(ret));
+            }
+            let prep = (*dma).device_prep_dma_cyclic.ok_or(ENOSYS)?;
+            let desc = prep(
+                chan,
+                handle,
+                ring_bytes,
+                period_bytes,
+                bindings::dma_transfer_direction_DMA_DEV_TO_MEM,
+                bindings::dma_ctrl_flags_DMA_PREP_INTERRUPT as _,
+            );
+            if desc.is_null() {
+                return Err(EIO);
+            }
+            (*desc).callback = Some(sense_ring_done);
+            (*desc).callback_param = ptr::from_ref(self).cast_mut().cast();
+            self.done.store(0, Ordering::Release);
+            // SAFETY: no preconditions.
+            self.done_at.store(bindings::ktime_get(), Ordering::Release);
+            let cookie = ((*desc).tx_submit.ok_or(EIO)?)(desc);
+            if cookie < 0 {
+                return Err(Error::from_errno(cookie));
+            }
+            self.cookie.store(cookie, Ordering::Release);
+            if let Some(f) = (*dma).device_issue_pending {
+                self.active.store(true, Ordering::Release);
+                f(chan);
+            }
+        }
+        Ok(())
+    }
+
+    /// Stops the transfer and waits for its callback; a no-op without a channel.
+    fn stop(&self) {
+        self.active.store(false, Ordering::Release);
+        let chan = self.chan.load(Ordering::Acquire);
+        if chan.is_null() {
+            return;
+        }
+        // SAFETY: our live channel; terminate and synchronize are valid on an
+        // idle channel too.
+        unsafe {
+            let dma = (*chan).device;
+            if let Some(f) = (*dma).device_terminate_all {
+                f(chan);
+            }
+            if let Some(f) = (*dma).device_synchronize {
+                f(chan);
+            }
+        }
+    }
+
+    /// Stops, then frees the ring and releases the channel (with the fabric
+    /// still powered).
+    fn release(&self) {
+        self.stop();
+        let chan = self.chan.swap(ptr::null_mut(), Ordering::AcqRel);
+        if chan.is_null() {
+            return;
+        }
+        // SAFETY: the transfer is stopped and synchronized; the ring was
+        // allocated on this channel's device in `start`.
+        unsafe {
+            bindings::dma_free_attrs(
+                (*(*chan).device).dev,
+                self.ring_bytes(),
+                self.cpu.swap(ptr::null_mut(), Ordering::AcqRel).cast(),
+                self.handle.load(Ordering::Acquire) as bindings::dma_addr_t,
+                0,
+            );
+            bindings::dma_release_channel(chan);
+        }
+    }
+
+    fn attach(&self, substream: *mut bindings::snd_pcm_substream) {
+        self.fe_running.store(false, Ordering::Relaxed);
+        self.fe_pos.store(0, Ordering::Relaxed);
+        self.sub.store(substream, Ordering::Release);
+    }
+
+    /// Detaches the front-end under its stream lock: a callback that read the
+    /// pointer before takes the same lock, sees the front-end gone and leaves
+    /// it alone.
+    ///
+    /// # Safety
+    ///
+    /// `substream` must be the attached front-end, in its close.
+    unsafe fn detach(&self, substream: *mut bindings::snd_pcm_substream) {
+        // SAFETY: by the caller's contract.
+        unsafe {
+            let flags = bindings::_snd_pcm_stream_lock_irqsave(substream);
+            self.sub.store(ptr::null_mut(), Ordering::Release);
+            self.fe_running.store(false, Ordering::Relaxed);
+            bindings::snd_pcm_stream_unlock_irqrestore(substream, flags);
+        }
+    }
+
+    /// Copies `bytes` (whole frames) from ring offset `from` into a running
+    /// front-end's buffer.
+    ///
+    /// # Safety
+    ///
+    /// `sub` must be a substream this ring had attached. The substream itself
+    /// belongs to the PCM and outlives the ring's use of it: the ring stops
+    /// and synchronizes with this callback before the card can go away.
+    unsafe fn deliver(
+        &self,
+        sub: *mut bindings::snd_pcm_substream,
+        from: usize,
+        bytes: usize,
+        last_ns: i64,
+    ) {
+        let frame_bytes = self.frame_bytes;
+        let ring_bytes = self.ring_bytes();
+        // SAFETY: by the caller's contract; the stream lock orders this with
+        // the trigger, the pointer callback and `detach`.
+        let flags = unsafe { bindings::_snd_pcm_stream_lock_irqsave(sub) };
+        let rt = if self.sub.load(Ordering::Acquire) == sub {
+            // SAFETY: still attached under the lock; the runtime lives until
+            // after the front-end's close.
+            unsafe { (*sub).runtime }
+        } else {
+            ptr::null_mut()
+        };
+        // SAFETY: an attached front-end's runtime (see above).
+        if !rt.is_null()
+            && self.fe_running.load(Ordering::Relaxed)
+            && unsafe { (*rt).state } == PCM_STATE_RUNNING
+            && unsafe { (*rt).frame_bits } as usize == frame_bytes * 8
+        {
+            // SAFETY: no preconditions.
+            if sense_ring_may_lap(unsafe { bindings::ktime_get() } - last_ns) {
+                // SAFETY: a running front-end, under its stream lock.
+                unsafe { bindings::snd_pcm_stop(sub, PCM_STATE_XRUN) };
+            } else {
+                // SAFETY: as above; status and control are valid while running.
+                // The reader can map the control page and write `appl_ptr`
+                // at any time: read it once.
+                let (area, frames, period, hw_ptr, appl_ptr, boundary) = unsafe {
+                    (
+                        (*rt).dma_area,
+                        (*rt).buffer_size as usize,
+                        (*rt).period_size as usize,
+                        (*(*rt).status).hw_ptr as usize,
+                        ptr::addr_of!((*(*rt).control).appl_ptr).read_volatile() as usize,
+                        (*rt).boundary as usize,
+                    )
+                };
+                let ring = self.cpu.load(Ordering::Acquire);
+                let incoming = bytes / frame_bytes;
+                if !area.is_null() && !ring.is_null() && frames > 0 && incoming > 0 {
+                    let mut pos = self.fe_pos.load(Ordering::Relaxed);
+                    let pending = (pos % frames + frames - hw_ptr % frames) % frames;
+                    if !sense_fe_takes(frames, hw_ptr, appl_ptr, boundary, pending, incoming) {
+                        // SAFETY: a running front-end, under its stream lock.
+                        unsafe { bindings::snd_pcm_stop(sub, PCM_STATE_XRUN) };
+                    } else {
+                        let first = pos;
+                        let mut src = from;
+                        let mut left = incoming;
+                        while left > 0 {
+                            let off = pos % frames;
+                            let n = left.min(frames - off).min((ring_bytes - src) / frame_bytes);
+                            // SAFETY: `n` frames fit at `off` in the front-end
+                            // buffer and at `src` in the ring; post-copy lap
+                            // validation below rejects the batch if DMA could
+                            // have reached `from` before the copy finished.
+                            unsafe {
+                                ptr::copy_nonoverlapping(
+                                    ring.add(src),
+                                    area.add(off * frame_bytes),
+                                    n * frame_bytes,
+                                )
+                            };
+                            pos += n;
+                            left -= n;
+                            src = (src + n * frame_bytes) % ring_bytes;
+                        }
+                        fence(Ordering::Acquire);
+                        // SAFETY: no preconditions.
+                        if sense_ring_may_lap(unsafe { bindings::ktime_get() } - last_ns) {
+                            // SAFETY: a running front-end, under its stream lock.
+                            unsafe { bindings::snd_pcm_stop(sub, PCM_STATE_XRUN) };
+                        } else {
+                            self.fe_pos.store(pos, Ordering::Relaxed);
+                            if first / period.max(1) != pos / period.max(1) {
+                                // SAFETY: a running, attached front-end, under its stream lock.
+                                unsafe { bindings::snd_pcm_period_elapsed_under_stream_lock(sub) };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // SAFETY: locked above.
+        unsafe { bindings::snd_pcm_stream_unlock_irqrestore(sub, flags) };
+    }
+
+    /// The ring may have lapped since the last callback: stop a running
+    /// front-end with an XRUN rather than delivering frames shifted in time
+    /// against playback.
+    ///
+    /// # Safety
+    ///
+    /// As for [`SenseRing::deliver`].
+    unsafe fn lost(&self, sub: *mut bindings::snd_pcm_substream) {
+        // SAFETY: as in `deliver`.
+        let flags = unsafe { bindings::_snd_pcm_stream_lock_irqsave(sub) };
+        if self.sub.load(Ordering::Acquire) == sub && self.fe_running.load(Ordering::Relaxed) {
+            // SAFETY: an attached front-end, under its stream lock; its
+            // runtime lives until after its close.
+            let rt = unsafe { (*sub).runtime };
+            // SAFETY: as above.
+            if !rt.is_null() && unsafe { (*rt).state } == PCM_STATE_RUNNING {
+                // SAFETY: a running front-end, under its stream lock.
+                unsafe { bindings::snd_pcm_stop(sub, PCM_STATE_XRUN) };
+            }
+        }
+        // SAFETY: locked above.
+        unsafe { bindings::snd_pcm_stream_unlock_irqrestore(sub, flags) };
+    }
+}
+
+/// The ring's period callback (the ADMAC tasklet): hands the whole frames
+/// written since the last call to a running sense front-end, or drops them.
+///
+/// # Safety
+///
+/// `param` is the `SenseRing` that set up the transfer; `stop` synchronizes
+/// with this callback before the ring changes or goes away.
+unsafe extern "C" fn sense_ring_done(param: *mut c_void) {
+    // SAFETY: by the function's contract.
+    let ring = unsafe { &*param.cast::<SenseRing>() };
+    if !ring.active.load(Ordering::Acquire) {
+        return;
+    }
+    let chan = ring.chan.load(Ordering::Acquire);
+    if chan.is_null() {
+        return;
+    }
+    let mut state = bindings::dma_tx_state {
+        last: 0,
+        used: 0,
+        residue: 0,
+        in_flight_bytes: 0,
+    };
+    // SAFETY: our live channel and cookie.
+    let status = unsafe {
+        match (*(*chan).device).device_tx_status {
+            Some(f) => f(chan, ring.cookie.load(Ordering::Acquire), &mut state),
+            None => return,
+        }
+    };
+    if !ring.active.load(Ordering::Acquire) {
+        return;
+    }
+    // SAFETY: no preconditions.
+    let now_ns = unsafe { bindings::ktime_get() };
+    let ring_bytes = ring.ring_bytes();
+    let frame_bytes = ring.frame_bytes;
+    let residue = state.residue as usize;
+    if status == bindings::dma_status_DMA_ERROR || residue > ring_bytes {
+        return;
+    }
+    // The device wrote everything up to here before it reported the residue.
+    fence(Ordering::SeqCst);
+    let now = (ring_bytes - residue) % ring_bytes / frame_bytes * frame_bytes;
+    let from = ring.done.swap(now, Ordering::AcqRel);
+    let last_ns = ring.done_at.swap(now_ns, Ordering::AcqRel);
+    let sub = ring.sub.load(Ordering::Acquire);
+    if sense_ring_may_lap(now_ns - last_ns) {
+        if !sub.is_null() {
+            // SAFETY: a substream the ring had attached (`lost` re-checks under its lock).
+            unsafe { ring.lost(sub) };
+        }
+        return;
+    }
+    let bytes = (now + ring_bytes - from) % ring_bytes;
+    if bytes == 0 {
+        return;
+    }
+    if !sub.is_null() {
+        // SAFETY: a substream the ring had attached (`deliver` re-checks under its lock).
+        unsafe { ring.deliver(sub, from, bytes, last_ns) };
+    }
+}
+
 #[pin_data]
 struct T8152AopAudio {
     dev: ARef<device::Device>,
@@ -235,15 +861,19 @@ struct T8152AopAudio {
     cout: Service,
     cin: Service,
     spkr: Service,
+    #[pin]
+    spkr_state: Mutex<SpkrState>,
+    /// Driver-owned cyclic sense ring when the speaker stream returns V/I sense.
+    sense_ring: Option<SenseRing>,
     mca: KVec<PowerDomain>,
     cfg: &'static HwConfig,
-    /// The open sense capture front-end, if any.
-    sense: Atomic<*mut bindings::snd_pcm_substream>,
     hpai: Service,
     /// The microphone array's leaves (`LEAP_NAMES`); empty without one.
     leap: KVec<PowerDomain>,
     /// The microphone capture is triggered.
     hpai_want_run: AtomicFlag,
+    /// The microphone array's admission through the display indicator.
+    hpai_gate: CaptureGate,
     #[pin]
     hpai_start_work: Work<Self, HPAI_START_WORK>,
 }
@@ -325,7 +955,7 @@ impl T8152AopAudio {
     fn set_power(&self, svc: &Service, state: u32) -> Result<()> {
         let req = PowerRequest {
             dev_id: svc.dev_id,
-            sequence: svc.sequence.fetch_add(1, Relaxed) + 1,
+            sequence: svc.sequence.fetch_add(1, Relaxed).wrapping_add(1),
             timestamp: aop_timestamp(),
             state,
             ..Default::default()
@@ -404,18 +1034,127 @@ impl T8152AopAudio {
         Ok(())
     }
 
-    /// The sense capture's back-end. Its front-end requests the ADMAC
-    /// channel next, and the ADMAC only answers while the firmware holds
-    /// the audio fabric up, which it does while a service is in `pw0 ` or
-    /// `pwrd`. Opening the sense before any other stream since boot (as
-    /// speakersafetyd does) otherwise faults the bus (SError). Shutdown
-    /// leaves the service in `pw0 `, as the other streams do.
+    /// The sense capture's back-end. Opening the sense before any other stream
+    /// since boot attaches `spkr` and raises `pw0 ` so the audio fabric is up
+    /// without disturbing an already-running speaker stream.
     fn sense_startup(&self) -> Result<()> {
+        let mut st = self.spkr_state.lock();
         self.attach(&self.spkr)?;
-        if !self.spkr.running.load(Relaxed) {
+        if !st.running {
+            st.pw0_verified = false;
             self.set_power(&self.spkr, POWER_STATE_PW0)?;
+            st.pw0_verified = true;
         }
         Ok(())
+    }
+
+    fn spkr_startup(&self) -> Result<()> {
+        let mut st = self.spkr_state.lock();
+        self.attach(&self.spkr)?;
+        st.pw0_verified = false;
+        self.set_power(&self.spkr, POWER_STATE_PW0)?;
+        if let Err(e) = self.mca_up() {
+            let _ = self.set_power(&self.spkr, POWER_STATE_PW0);
+            return Err(e);
+        }
+        st.open = true;
+        st.running = false;
+        st.pw0_verified = true;
+        st.resume_run = false;
+        self.spkr.running.store(false, Relaxed);
+        Ok(())
+    }
+
+    /// Speaker prepare: when a sense ring is in use, every playback prepare
+    /// starts a fresh serializer with the ring armed first so offset 0 is slot
+    /// 0 of a frame. If the serializer was still running or its `pw0 ` state is
+    /// unconfirmed (re-prepare after an underrun, failed stop, or resume),
+    /// `quiesce` mutes the amps before stopping the clock.
+    fn spkr_prepare(&self, quiesce: impl FnOnce() -> Result<()>) -> Result<()> {
+        let mut st = self.spkr_state.lock();
+        let Some(ring) = &self.sense_ring else {
+            if !st.running {
+                st.pw0_verified = false;
+                self.set_power(&self.spkr, POWER_STATE_PWRD)?;
+                st.running = true;
+                self.spkr.running.store(true, Relaxed);
+            }
+            return Ok(());
+        };
+        st.prepare_with_ring(
+            &self.spkr.running,
+            quiesce,
+            || self.set_power(&self.spkr, POWER_STATE_PW0),
+            || ring.stop(),
+            || ring.start(&self.dev),
+            || self.set_power(&self.spkr, POWER_STATE_PWRD),
+        )
+    }
+
+    fn spkr_pw0(&self) -> Result<()> {
+        if let Err(e) = self.set_power(&self.spkr, POWER_STATE_PW0) {
+            dev_err!(self.dev, "spkr: pw0 failed: {:?}\n", e);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn spkr_stop_locked(&self, st: &mut SpkrState) -> Result<()> {
+        st.stop(
+            &self.spkr.running,
+            self.sense_ring.is_some(),
+            || self.spkr_pw0(),
+            || {
+                if let Some(ring) = &self.sense_ring {
+                    ring.stop();
+                }
+            },
+        )
+    }
+
+    fn spkr_hw_free(&self) -> Result<()> {
+        if self.sense_ring.is_none() {
+            return Ok(());
+        }
+        let mut st = self.spkr_state.lock();
+        self.spkr_stop_locked(&mut st)
+    }
+
+    fn spkr_shutdown(&self) {
+        {
+            let mut st = self.spkr_state.lock();
+            let _ = self.spkr_stop_locked(&mut st);
+            st.open = false;
+            st.resume_run = false;
+            // Release the ring and its ADMAC channel while the fabric is still
+            // powered (`pw0 `) and before the MCA leaves power down.
+            if let Some(ring) = &self.sense_ring {
+                ring.release();
+            }
+        }
+        self.mca_down();
+    }
+
+    fn spkr_suspend(&self) -> Result<()> {
+        let Some(ring) = &self.sense_ring else {
+            return Ok(());
+        };
+        let mut st = self.spkr_state.lock();
+        st.suspend(&self.spkr.running, true, || self.spkr_pw0(), || ring.stop())
+    }
+
+    fn spkr_resume(&self) -> Result<()> {
+        let Some(ring) = &self.sense_ring else {
+            return Ok(());
+        };
+        let mut st = self.spkr_state.lock();
+        st.resume_with_ring(
+            &self.spkr.running,
+            || self.spkr_pw0(),
+            || ring.stop(),
+            || ring.start(&self.dev),
+            || self.set_power(&self.spkr, POWER_STATE_PWRD),
+        )
     }
 
     /// `pwrd`: the firmware starts the serializer clocks and the stream.
@@ -423,47 +1162,9 @@ impl T8152AopAudio {
         if svc.running.load(Relaxed) {
             return Ok(());
         }
-        if ptr::eq(svc, &self.spkr) && self.cfg.realign_sense {
-            self.realign_sense();
-        }
         self.set_power(svc, POWER_STATE_PWRD)?;
         svc.running.store(true, Relaxed);
         Ok(())
-    }
-
-    /// Before the speaker's serializer starts, restart a running sense
-    /// capture at a frame boundary. The sense words are the serializer's RX,
-    /// which the firmware stops anywhere in a frame; a capture that stays
-    /// open across speaker streams (speakersafetyd keeps it) would carry
-    /// the partial frame forward and attribute one amplifier's voltage and
-    /// current to another. Nothing flows while the serializer is stopped,
-    /// so this loses no data; the partial frame reads as zeros.
-    fn realign_sense(&self) {
-        let ss = self.sense.load(Relaxed);
-        if ss.is_null() {
-            return;
-        }
-        // SAFETY: the sense front-end's open and close and this back-end's
-        // prepare all run under the card's DPCM mutex, so `ss` is live; its
-        // stream lock orders this against the front-end's trigger.
-        unsafe {
-            bindings::snd_pcm_stream_lock_irq(ss);
-            let rt = (*ss).runtime;
-            if !rt.is_null() && (*rt).state == SNDRV_PCM_STATE_RUNNING {
-                let chan = bindings::snd_dmaengine_pcm_get_chan(ss);
-                let ops = &*(*chan).device;
-                if let (Some(pause), Some(resume)) = (ops.device_pause, ops.device_resume) {
-                    pause(chan);
-                    let frame = ((*rt).frame_bits / 8) as usize;
-                    let pos = bindings::snd_dmaengine_pcm_pointer(ss) as usize;
-                    if frame != 0 && pos < (*rt).buffer_size as usize && !(*rt).dma_area.is_null() {
-                        ptr::write_bytes((*rt).dma_area.add(pos * frame), 0, frame);
-                    }
-                    resume(chan);
-                }
-            }
-            bindings::snd_pcm_stream_unlock_irq(ss);
-        }
     }
 
     /// The clocks run from prepare on: the codecs see a bit clock as soon
@@ -502,6 +1203,9 @@ impl T8152AopAudio {
         if !self.hpai_want_run.load(Relaxed) {
             return Ok(());
         }
+        if !self.hpai_gate.admitted() {
+            return Err(EPERM);
+        }
         self.run(&self.hpai)
     }
 
@@ -514,15 +1218,48 @@ impl T8152AopAudio {
     }
 
     /// Microphone close, after the channel is released: `pw0 ` then leaves.
+    /// The indicator goes only once the firmware confirmed the stop.
     fn hpai_shutdown(&self) {
         self.flush_hpai_start();
+        let mut stopped = true;
         if self.hpai.running.load(Relaxed) {
             if let Err(e) = self.set_power(&self.hpai, POWER_STATE_PW0) {
                 dev_err!(self.dev, "hpai: pw0 failed: {:?}\n", e);
+                stopped = false;
             }
             self.hpai.running.store(false, Relaxed);
         }
         Self::leaves_down(&self.leap);
+        self.hpai_gate.release(&self.dev, stopped);
+    }
+
+    /// `pw0 ` if running, returning whether the array is stopped.  A failed
+    /// stop leaves it marked running, so the indicator stays.
+    fn hpai_stop(&self) -> bool {
+        if !self.hpai.running.load(Relaxed) {
+            return true;
+        }
+        match self.set_power(&self.hpai, POWER_STATE_PW0) {
+            Ok(()) => {
+                self.hpai.running.store(false, Relaxed);
+                true
+            }
+            Err(e) => {
+                dev_err!(self.dev, "hpai: pw0 failed: {:?}\n", e);
+                false
+            }
+        }
+    }
+
+    /// A system sleep with the array open: its stream is suspended and
+    /// cannot resume, so stop the firmware's array and give up the
+    /// indicator. Userspace prepares again after the wake and is admitted
+    /// again, once the display has presented the indicator anew. A failed
+    /// stop keeps the indicator until a later stop is confirmed.
+    fn hpai_sleep_stop(&self) {
+        self.flush_hpai_start();
+        let stopped = self.hpai_stop();
+        self.hpai_gate.release(&self.dev, stopped);
     }
 }
 
@@ -550,8 +1287,6 @@ const FORMATS: u64 = bindings::BINDINGS_SNDRV_PCM_FMTBIT_S24_LE;
 /// SNDRV_PCM_FMTBIT_S16_LE (1 << SNDRV_PCM_FORMAT_S16_LE), which the
 /// bindings do not export.
 const FMTBIT_S16_LE: u64 = 1 << 2;
-/// SNDRV_PCM_STATE_RUNNING, likewise.
-const SNDRV_PCM_STATE_RUNNING: bindings::snd_pcm_state_t = 3;
 
 /// What differs between the machines: the shape of the firmware's `spkr`
 /// stream (ADT iop-audio-controller/audio-speaker).
@@ -561,9 +1296,9 @@ struct HwConfig {
     /// Words the amplifiers send back on the stream's RX side (V/I sense).
     sense_channels: u32,
     sense_formats: u64,
-    /// The sense capture is the speaker stream's RX: restart it at a frame
-    /// boundary whenever the speaker starts (see `realign_sense`).
-    realign_sense: bool,
+    /// The sense capture is the speaker stream's RX: serve it from a
+    /// driver-owned cyclic ring armed before every `pwrd` (see `SenseRing`).
+    sense_ring: bool,
     /// The AP powers the serializer (MCA) leaves.
     ap_mca: bool,
     /// The AP powers the microphone array's LEAP leaves. Without it the
@@ -577,7 +1312,7 @@ static HW_CFG_T8152: HwConfig = HwConfig {
     spkr_channels: 1,
     sense_channels: 2,
     sense_formats: FORMATS,
-    realign_sense: false,
+    sense_ring: false,
     ap_mca: true,
     ap_leap: true,
 };
@@ -589,19 +1324,19 @@ static HW_CFG_T8142: HwConfig = HwConfig {
     spkr_channels: 4,
     sense_channels: 8,
     sense_formats: FMTBIT_S16_LE,
-    realign_sense: true,
+    sense_ring: true,
     ap_mca: true,
     ap_leap: true,
 };
 
-/// J714s: six amplifiers in 32-bit slots 0-5, their voltage and current
-/// sense back as twelve 16-bit slots on the stream's RX, as on J813. The
-/// MCA and LEAP leaves have no AP power state: the firmware powers them.
+/// J714s / J716c: six amplifiers in 32-bit slots 0-5, their voltage and
+/// current sense back as twelve 16-bit slots on the stream's RX, as on J813.
+/// The MCA and LEAP leaves have no AP power state: the firmware powers them.
 static HW_CFG_T6050: HwConfig = HwConfig {
     spkr_channels: 6,
     sense_channels: 12,
     sense_formats: FMTBIT_S16_LE,
-    realign_sense: true,
+    sense_ring: true,
     ap_mca: false,
     ap_leap: false,
 };
@@ -615,7 +1350,7 @@ static HW_CFG_T8142_6AMP: HwConfig = HwConfig {
     spkr_channels: 6,
     sense_channels: 12,
     sense_formats: FMTBIT_S16_LE,
-    realign_sense: true,
+    sense_ring: true,
     ap_mca: true,
     ap_leap: true,
 };
@@ -749,6 +1484,71 @@ unsafe fn dmaengine_open(
     }
 }
 
+/// The sense ring behind a front-end substream, `None` for every other stream.
+///
+/// # Safety
+///
+/// `component` must be this driver's live registered component and `substream`
+/// a live substream of one of its links.
+unsafe fn sense_ring<'a>(
+    component: *mut bindings::snd_soc_component,
+    substream: *mut bindings::snd_pcm_substream,
+) -> Option<&'a SenseRing> {
+    // SAFETY: by the caller's contract.
+    let (data, rtd) = unsafe { (component_data(component), substream_rtd(substream)) };
+    // SAFETY: as above.
+    if unsafe { rtd_is_be(rtd) || is_playback(substream) } {
+        return None;
+    }
+    // SAFETY: as above.
+    if unsafe { fe_index(rtd) } != Some(2) {
+        return None;
+    }
+    data.sense_ring.as_ref()
+}
+
+/// Hardware description for the VMALLOC sense front-end: require at least one
+/// ring period per ALSA period so even the minimum two-period buffer holds
+/// incoming ring batches without XRUNning on the first callback.
+fn sense_pcm_hw(formats: u64, ring_period_bytes: usize) -> bindings::snd_pcm_hardware {
+    let mut hw = pcm_hw();
+    // SYNC_APPLPTR: the reader updates `appl_ptr` through ALSA, which checks
+    // it, rather than by writing a mapped control page.
+    hw.info |= bindings::SNDRV_PCM_INFO_BLOCK_TRANSFER
+        | bindings::SNDRV_PCM_INFO_BATCH
+        | bindings::SNDRV_PCM_INFO_SYNC_APPLPTR;
+    hw.formats = formats;
+    hw.period_bytes_min = hw.period_bytes_min.max(ring_period_bytes);
+    hw.periods_max = (hw.buffer_bytes_max / hw.period_bytes_min) as u32;
+    hw
+}
+
+/// The sense front-end's buffer: plain memory the ring callback copies whole
+/// frames into.
+fn sense_open(
+    substream: *mut bindings::snd_pcm_substream,
+    formats: u64,
+    ring_period_bytes: usize,
+) -> i32 {
+    // SAFETY: a live substream in its open.
+    unsafe {
+        if (*substream).dma_buffer.dev.type_ == bindings::SNDRV_DMA_TYPE_UNKNOWN as i32 {
+            let ret = bindings::snd_pcm_set_managed_buffer(
+                substream,
+                bindings::SNDRV_DMA_TYPE_VMALLOC as i32,
+                ptr::null_mut(),
+                0,
+                0,
+            );
+            if ret < 0 {
+                return ret;
+            }
+        }
+        (*(*substream).runtime).hw = sense_pcm_hw(formats, ring_period_bytes);
+    }
+    0
+}
+
 /// # Safety
 ///
 /// Called by ASoC on this driver's component with live arguments.
@@ -773,6 +1573,16 @@ unsafe extern "C" fn asoc_pcm_open(
     let Some(name) = FE_DMA_NAMES[fe][usize::from(!playback)] else {
         return ENODEV.to_errno();
     };
+    if fe == 2 && !playback {
+        if let Some(ring) = &data.sense_ring {
+            let ret = sense_open(substream, data.cfg.sense_formats, ring.period_bytes());
+            if ret < 0 {
+                return ret;
+            }
+            ring.attach(substream);
+            return 0;
+        }
+    }
     // SAFETY: the device is live and the name is NUL-terminated.
     let chan = match from_err_ptr(unsafe {
         bindings::dma_request_chan(data.dev.as_raw(), name.as_char_ptr())
@@ -789,8 +1599,14 @@ unsafe extern "C" fn asoc_pcm_open(
     if ret < 0 {
         // SAFETY: the open failed, so the channel is still ours.
         unsafe { bindings::dma_release_channel(chan) };
-    } else if fe == 2 && !playback {
-        data.sense.store(substream, Relaxed);
+    } else if fe == 1 && playback && data.sense_ring.is_some() {
+        // The playback slots line up only when prepare starts a fresh
+        // serializer: a paused DMA restarted mid-frame would shift them.
+        // SAFETY: `dmaengine_open` initialized the runtime above.
+        unsafe {
+            (*(*substream).runtime).hw.info &=
+                !(bindings::SNDRV_PCM_INFO_PAUSE | bindings::SNDRV_PCM_INFO_RESUME);
+        }
     }
     ret
 }
@@ -807,9 +1623,10 @@ unsafe extern "C" fn asoc_pcm_close(
         return 0;
     }
     // SAFETY: as above.
-    let data = unsafe { component_data(component) };
-    if data.sense.load(Relaxed) == substream {
-        data.sense.store(ptr::null_mut(), Relaxed);
+    if let Some(ring) = unsafe { sense_ring(component, substream) } {
+        // SAFETY: the attached sense front-end, in its close.
+        unsafe { ring.detach(substream) };
+        return 0;
     }
     // SAFETY: the dmaengine runtime was set up in `asoc_pcm_open`.
     unsafe { bindings::snd_dmaengine_pcm_close_release_chan(substream) }
@@ -824,7 +1641,8 @@ unsafe extern "C" fn asoc_pcm_hw_params(
     params: *mut bindings::snd_pcm_hw_params,
 ) -> i32 {
     // SAFETY: by the caller's contract.
-    if unsafe { rtd_is_be(substream_rtd(substream)) } {
+    if unsafe { rtd_is_be(substream_rtd(substream)) || sense_ring(component, substream).is_some() }
+    {
         return 0;
     }
     // SAFETY: the dmaengine runtime was set up in `asoc_pcm_open`.
@@ -849,15 +1667,6 @@ unsafe extern "C" fn asoc_pcm_hw_params(
     } else {
         cfg.src_port_window_size = window;
     }
-    // The sense capture: the frame size its channel restarts aligned to
-    // (apple-admac reads a u32 here; see `realign_sense`).
-    // SAFETY: by the caller's contract.
-    let data = unsafe { component_data(component) };
-    let mut frame_bytes = channels * cfg.src_addr_width as u32;
-    if ptr::eq(substream, data.sense.load(Relaxed)) && data.cfg.realign_sense {
-        cfg.peripheral_config = ptr::from_mut(&mut frame_bytes).cast();
-        cfg.peripheral_size = mem::size_of::<u32>();
-    }
     // SAFETY: `chan` is the live channel behind the substream.
     unsafe {
         match (*(*chan).device).device_config {
@@ -871,12 +1680,33 @@ unsafe extern "C" fn asoc_pcm_hw_params(
 ///
 /// Called by ASoC on this driver's component with live arguments.
 unsafe extern "C" fn asoc_pcm_trigger(
-    _component: *mut bindings::snd_soc_component,
+    component: *mut bindings::snd_soc_component,
     substream: *mut bindings::snd_pcm_substream,
     cmd: i32,
 ) -> i32 {
     // SAFETY: by the caller's contract.
     if unsafe { rtd_is_be(substream_rtd(substream)) } {
+        return 0;
+    }
+    // The sense attaches to the ring at its next whole frame; ALSA holds the
+    // stream lock, which the ring callback takes too.
+    // SAFETY: as above.
+    if let Some(ring) = unsafe { sense_ring(component, substream) } {
+        match cmd as u32 {
+            bindings::SNDRV_PCM_TRIGGER_START => {
+                ring.fe_pos.store(0, Ordering::Relaxed);
+                ring.fe_running.store(true, Ordering::Relaxed);
+            }
+            bindings::SNDRV_PCM_TRIGGER_RESUME | bindings::SNDRV_PCM_TRIGGER_PAUSE_RELEASE => {
+                ring.fe_running.store(true, Ordering::Relaxed);
+            }
+            bindings::SNDRV_PCM_TRIGGER_STOP
+            | bindings::SNDRV_PCM_TRIGGER_SUSPEND
+            | bindings::SNDRV_PCM_TRIGGER_PAUSE_PUSH => {
+                ring.fe_running.store(false, Ordering::Relaxed);
+            }
+            _ => return EINVAL.to_errno(),
+        }
         return 0;
     }
     // SAFETY: the dmaengine runtime was set up in `asoc_pcm_open`.
@@ -889,11 +1719,12 @@ unsafe extern "C" fn asoc_pcm_trigger(
 ///
 /// Called by ASoC on this driver's component with a live substream.
 unsafe extern "C" fn asoc_pcm_sync_stop(
-    _component: *mut bindings::snd_soc_component,
+    component: *mut bindings::snd_soc_component,
     substream: *mut bindings::snd_pcm_substream,
 ) -> i32 {
     // SAFETY: by the caller's contract.
-    if unsafe { rtd_is_be(substream_rtd(substream)) } {
+    if unsafe { rtd_is_be(substream_rtd(substream)) || sense_ring(component, substream).is_some() }
+    {
         return 0;
     }
     // SAFETY: the dmaengine runtime was set up in `asoc_pcm_open`.
@@ -904,12 +1735,19 @@ unsafe extern "C" fn asoc_pcm_sync_stop(
 ///
 /// Called by ASoC on this driver's component with live arguments.
 unsafe extern "C" fn asoc_pcm_pointer(
-    _component: *mut bindings::snd_soc_component,
+    component: *mut bindings::snd_soc_component,
     substream: *mut bindings::snd_pcm_substream,
 ) -> bindings::snd_pcm_uframes_t {
     // SAFETY: by the caller's contract.
     if unsafe { rtd_is_be(substream_rtd(substream)) } {
         return (-i64::from(bindings::ENOTSUPP)) as bindings::snd_pcm_uframes_t;
+    }
+    // SAFETY: as above; ALSA calls this under the stream lock with a live runtime.
+    if let Some(ring) = unsafe { sense_ring(component, substream) } {
+        // SAFETY: as above.
+        let frames = unsafe { (*(*substream).runtime).buffer_size } as usize;
+        return (ring.fe_pos.load(Ordering::Relaxed) % frames.max(1))
+            as bindings::snd_pcm_uframes_t;
     }
     // SAFETY: the dmaengine runtime was set up in `asoc_pcm_open`.
     unsafe { bindings::snd_dmaengine_pcm_pointer(substream) }
@@ -976,6 +1814,31 @@ unsafe fn be_service<'a>(
     Some((data, svc))
 }
 
+/// Mutes a back-end's codecs (the amps); `__soc_pcm_prepare` unmutes them right
+/// after `be_prepare`.
+///
+/// # Safety
+///
+/// `rtd` must be a live back-end runtime, in its prepare.
+unsafe fn mute_codecs(rtd: *mut bindings::snd_soc_pcm_runtime) -> Result<()> {
+    // SAFETY: by the caller's contract; the codec DAIs follow the CPU DAIs in `dais`.
+    unsafe {
+        let link = (*rtd).dai_link;
+        let cpus = (*link).num_cpus as usize;
+        for i in 0..(*link).num_codecs as usize {
+            let ret = bindings::snd_soc_dai_digital_mute(
+                *(*rtd).dais.add(cpus + i),
+                1,
+                bindings::SNDRV_PCM_STREAM_PLAYBACK as i32,
+            );
+            if ret < 0 {
+                return Err(Error::from_errno(ret));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// # Safety
 ///
 /// Called by ASoC with a live DAI of this component and a live substream.
@@ -995,7 +1858,12 @@ unsafe extern "C" fn be_startup(
         }
         return 0;
     };
-    match data.startup(svc) {
+    let res = if ptr::eq(svc, &data.spkr) {
+        data.spkr_startup()
+    } else {
+        data.startup(svc)
+    };
+    match res {
         Ok(()) => 0,
         Err(e) => e.to_errno(),
     }
@@ -1012,10 +1880,34 @@ unsafe extern "C" fn be_prepare(
     let Some((data, svc)) = (unsafe { be_service(dai, substream) }) else {
         return 0;
     };
-    match data.prepare(svc) {
+    let res = if ptr::eq(svc, &data.spkr) {
+        // SAFETY: the back-end runtime of this substream is live for the call.
+        data.spkr_prepare(|| unsafe { mute_codecs(substream_rtd(substream)) })
+    } else {
+        data.prepare(svc)
+    };
+    match res {
         Ok(()) => 0,
         Err(e) => e.to_errno(),
     }
+}
+
+/// # Safety
+///
+/// Called by ASoC with a live DAI of this component and a live substream.
+unsafe extern "C" fn be_hw_free(
+    substream: *mut bindings::snd_pcm_substream,
+    dai: *mut bindings::snd_soc_dai,
+) -> i32 {
+    // SAFETY: by the caller's contract.
+    if let Some((data, svc)) = unsafe { be_service(dai, substream) } {
+        if ptr::eq(svc, &data.spkr) {
+            if let Err(e) = data.spkr_hw_free() {
+                return e.to_errno();
+            }
+        }
+    }
+    0
 }
 
 /// # Safety
@@ -1027,7 +1919,33 @@ unsafe extern "C" fn be_shutdown(
 ) {
     // SAFETY: by the caller's contract.
     if let Some((data, svc)) = unsafe { be_service(dai, substream) } {
-        data.shutdown(svc);
+        if ptr::eq(svc, &data.spkr) {
+            data.spkr_shutdown();
+        } else {
+            data.shutdown(svc);
+        }
+    }
+}
+
+/// # Safety
+///
+/// Called by ASoC on this driver's registered component.
+unsafe extern "C" fn asoc_suspend(component: *mut bindings::snd_soc_component) -> i32 {
+    // SAFETY: by the caller's contract.
+    match unsafe { component_data(component) }.spkr_suspend() {
+        Ok(()) => 0,
+        Err(e) => e.to_errno(),
+    }
+}
+
+/// # Safety
+///
+/// Called by ASoC on this driver's registered component.
+unsafe extern "C" fn asoc_resume(component: *mut bindings::snd_soc_component) -> i32 {
+    // SAFETY: by the caller's contract.
+    match unsafe { component_data(component) }.spkr_resume() {
+        Ok(()) => 0,
+        Err(e) => e.to_errno(),
     }
 }
 
@@ -1049,6 +1967,7 @@ impl DaiOps {
             be: bindings::snd_soc_dai_ops {
                 startup: Some(be_startup),
                 prepare: Some(be_prepare),
+                hw_free: Some(be_hw_free),
                 shutdown: Some(be_shutdown),
                 ..fe
             },
@@ -1133,6 +2052,8 @@ impl AsocContext {
         let dais = KBox::new(Opaque::new(dai_drivers(&ops, data.cfg)), GFP_KERNEL)?;
         let component = bindings::snd_soc_component_driver {
             name: c"t8152-aop-audio".as_char_ptr(),
+            suspend: Some(asoc_suspend),
+            resume: Some(asoc_resume),
             open: Some(asoc_pcm_open),
             close: Some(asoc_pcm_close),
             hw_params: Some(asoc_pcm_hw_params),
@@ -1265,13 +2186,17 @@ unsafe extern "C" fn mic_pcm_hw_params(
     }
 }
 
-/// ALSA calls prepare unconditionally. Nothing to arm: the DMA start and
-/// the queued firmware run belong to trigger.
+/// Admission through the display indicator, which may sleep. The DMA start
+/// and the queued firmware run belong to trigger.
 ///
 /// # Safety
 ///
 /// Called by ALSA with a live substream of the microphone PCM.
-unsafe extern "C" fn mic_pcm_prepare(_substream: *mut bindings::snd_pcm_substream) -> i32 {
+unsafe extern "C" fn mic_pcm_prepare(substream: *mut bindings::snd_pcm_substream) -> i32 {
+    // SAFETY: by the caller's contract.
+    let data = unsafe { mic_data(substream) };
+    // A refusal leaves the stream set up; trigger START refuses it.
+    data.hpai_gate.admit_at_prepare(&data.dev, || data.hpai_stop());
     0
 }
 
@@ -1284,6 +2209,15 @@ unsafe extern "C" fn mic_pcm_prepare(_substream: *mut bindings::snd_pcm_substrea
 unsafe extern "C" fn mic_pcm_trigger(substream: *mut bindings::snd_pcm_substream, cmd: i32) -> i32 {
     // SAFETY: by the caller's contract.
     let data = unsafe { mic_data(substream) };
+    if matches!(
+        cmd as u32,
+        bindings::SNDRV_PCM_TRIGGER_START
+            | bindings::SNDRV_PCM_TRIGGER_RESUME
+            | bindings::SNDRV_PCM_TRIGGER_PAUSE_RELEASE
+    ) && !data.hpai_gate.admitted()
+    {
+        return EPERM.to_errno();
+    }
     // SAFETY: the dmaengine runtime was set up in `mic_pcm_open`.
     let ret = unsafe { bindings::snd_dmaengine_pcm_trigger(substream, cmd) };
     if ret < 0 {
@@ -1295,7 +2229,7 @@ unsafe extern "C" fn mic_pcm_trigger(substream: *mut bindings::snd_pcm_substream
         | bindings::SNDRV_PCM_TRIGGER_PAUSE_RELEASE => {
             data.hpai_want_run.store(true, Relaxed);
             // Err: already queued, and that run sees `hpai_want_run`.
-            let _ = workqueue::system().enqueue::<_, HPAI_START_WORK>(Arc::from(data));
+            let _ = workqueue::system_dfl().enqueue::<_, HPAI_START_WORK>(Arc::from(data));
         }
         _ => data.hpai_want_run.store(false, Relaxed),
     }
@@ -1336,13 +2270,23 @@ fn copy_str(target: &mut [u8], source: &CStr) {
     target[n] = 0;
 }
 
-/// The microphone array's card: one capture PCM, named like the other AOP
-/// microphone cards (AppleJxxxHPAI) so that the UCM and DSP configurations
-/// for those find it.
-struct MicCard(*mut bindings::snd_card);
+/// The built-in microphone card, with the same names as on every Mac
+/// (Documentation/sound/soc/apple-microphones.rst): the array is device 0,
+/// the low-power microphone, where the firmware gives it a ring, device 1.
+struct MicCard {
+    card: *mut bindings::snd_card,
+    /// The array's PCM, suspended for a system sleep.
+    pcm: *mut bindings::snd_pcm,
+    data: Arc<T8152AopAudio>,
+    lpai: Option<Arc<aop_lpai::LpaiCapture>>,
+    /// The low-power microphone's PCM, suspended for a system sleep.
+    lpai_pcm: *mut bindings::snd_pcm,
+    /// The microphones' jack: unplugged while a lid is closed.
+    lid: Arc<MicLid>,
+}
 
 impl MicCard {
-    fn new(data: &Arc<T8152AopAudio>) -> Result<Self> {
+    fn new(pdev: &platform::Device<Core<'_>>, data: &Arc<T8152AopAudio>) -> Result<Self> {
         let fwnode = data.dev.fwnode().ok_or(ENODEV)?;
         let chassis = fwnode
             .property_read::<CString>(c_str!("apple,chassis-name"))
@@ -1350,10 +2294,8 @@ impl MicCard {
         let kind = fwnode
             .property_read::<CString>(c_str!("apple,machine-kind"))
             .required_by(&data.dev)?;
-        let id = CString::try_from_fmt(fmt!("Apple{}HPAI", *chassis))?;
-        let shortname = CString::try_from_fmt(fmt!("{} {} HPAI", *kind, *chassis))?;
-        let longname =
-            CString::try_from_fmt(fmt!("{} {} High-Power Audio Interface", *kind, *chassis))?;
+        let names = mic::CardNames::new(&kind, &chassis)?;
+        let lid = MicLid::new()?;
         let mut card = ptr::null_mut();
         // SAFETY: the device and the module are live; `card` receives the card.
         let ret = unsafe {
@@ -1370,17 +2312,35 @@ impl MicCard {
             return Err(Error::from_errno(ret));
         }
         // From here on, dropping `this` frees the card.
-        let this = MicCard(card);
+        let mut this = MicCard {
+            card,
+            pcm: ptr::null_mut(),
+            data: data.clone(),
+            lpai: None,
+            lpai_pcm: ptr::null_mut(),
+            lid,
+        };
+        // Its listener is registered from here on: the drop detaches it.
+        this.lpai = lpai_capture(pdev, data);
         // SAFETY: the card is new and unregistered.
         unsafe {
-            copy_str(&mut (*card).driver, c"aop_audio");
-            copy_str(&mut (*card).id, &id);
-            copy_str(&mut (*card).shortname, &shortname);
-            copy_str(&mut (*card).longname, &longname);
+            copy_str(&mut (*card).driver, mic::CARD_DRIVER);
+            copy_str(&mut (*card).id, &names.id);
+            copy_str(&mut (*card).shortname, &names.name);
+            copy_str(&mut (*card).longname, &names.name);
         }
         let mut pcm = ptr::null_mut();
         // SAFETY: the card is live; `pcm` receives the PCM.
-        let ret = unsafe { bindings::snd_pcm_new(card, c"hpai".as_char_ptr(), 0, 0, 1, &mut pcm) };
+        let ret = unsafe {
+            bindings::snd_pcm_new(
+                card,
+                mic::HQAI_PCM_ID.as_char_ptr(),
+                mic::HQAI_DEVICE,
+                0,
+                1,
+                &mut pcm,
+            )
+        };
         if ret < 0 {
             return Err(Error::from_errno(ret));
         }
@@ -1390,8 +2350,21 @@ impl MicCard {
             bindings::snd_pcm_set_ops(pcm, bindings::SNDRV_PCM_STREAM_CAPTURE as i32, &MIC_PCM_OPS);
             (*pcm).private_data = data.clone().into_foreign().cast();
             (*pcm).private_free = Some(mic_pcm_free);
-            copy_str(&mut (*pcm).name, c"Microphone Array");
+            copy_str(&mut (*pcm).name, mic::HQAI_PCM_NAME);
         }
+        this.pcm = pcm;
+        // SAFETY: the card is not registered yet and `pcm` is live.
+        let ret = unsafe { apple_t8152_hpai_pcm_owner(data.dev.as_raw().cast(), pcm.cast()) };
+        if ret < 0 {
+            dev_warn!(data.dev, "hpai: indicator ownership not advertised: {}\n", ret);
+        }
+        // SAFETY: the card is live and not registered yet.
+        unsafe { mic::add_component(card, mic::HQAI_DEVICE, HPAI_CHANNELS, HPAI_RATE)? };
+        if let Some(lpai) = &this.lpai {
+            this.lpai_pcm = lpai.new_pcm(card, mic::LPMIC_DEVICE)?;
+        }
+        // On failure the drop below detaches the lid before freeing the card.
+        this.lid.attach(&data.dev, card)?;
         // SAFETY: the card is live and complete.
         let ret = unsafe { bindings::snd_card_register(card) };
         if ret < 0 {
@@ -1401,10 +2374,39 @@ impl MicCard {
     }
 }
 
+impl MicCard {
+    /// A system sleep: suspend the capture, then stop what the firmware
+    /// runs for it.
+    fn sleep_stop(&self) {
+        // SAFETY: the PCM lives as long as the card, and the driver core keeps
+        // unbind away from a system sleep.
+        let ret = unsafe { bindings::snd_pcm_suspend_all(self.pcm) };
+        if ret < 0 {
+            dev_err!(self.data.dev, "unable to suspend the microphone PCM: {}\n", ret);
+        }
+        self.data.hpai_sleep_stop();
+        if let Some(lpai) = &self.lpai {
+            // SAFETY: as for the array's PCM.
+            let ret = unsafe { bindings::snd_pcm_suspend_all(self.lpai_pcm) };
+            if ret < 0 {
+                dev_err!(self.data.dev, "unable to suspend the low-power PCM: {}\n", ret);
+            }
+            lpai.sleep_stop();
+        }
+    }
+}
+
 impl Drop for MicCard {
     fn drop(&mut self) {
+        // No producer report reaches the low-power PCM once the card goes.
+        if let Some(lpai) = &self.lpai {
+            lpai.detach();
+        }
+        // The last jack report finishes before the card, and the jack with
+        // it, goes away.
+        self.lid.detach();
         // SAFETY: created by `snd_card_new`; this waits for open files.
-        unsafe { bindings::snd_card_free(self.0) };
+        unsafe { bindings::snd_card_free(self.card) };
     }
 }
 
@@ -1412,8 +2414,8 @@ struct T8152AopAudioDriver {
     dev: ARef<device::Device>,
     asoc: KBox<AsocContext>,
     registered: AtomicFlag,
-    /// Held for its drop, which frees the card after unbind.
-    _mic: Option<MicCard>,
+    /// Stopped for a system sleep; its drop frees the card after unbind.
+    mic: Option<MicCard>,
 }
 
 // SAFETY: the ASoC context and the card are only touched by ALSA/ASoC
@@ -1449,11 +2451,63 @@ kernel::of_device_table!(
     ]
 );
 
+/// The low-power microphone, where the audio node has the DART stream its
+/// ring goes through (T6050: the secure side's I/O buffer stream, bound over
+/// the setup port); optional, the card keeps the array alone without it.
+fn lpai_capture(
+    pdev: &platform::Device<Core<'_>>,
+    data: &Arc<T8152AopAudio>,
+) -> Option<Arc<aop_lpai::LpaiCapture>> {
+    if !data.dev.fwnode().is_some_and(|n| n.property_present(c_str!("iommus"))) {
+        return None;
+    }
+    // SAFETY: no DMA is in flight on this device: its streams use the ADMACs'.
+    if let Err(e) = unsafe { pdev.dma_set_mask_and_coherent(DmaMask::new::<42>()) } {
+        dev_warn!(data.dev, "no low-power microphone PCM: DMA mask {:?}\n", e);
+        return None;
+    }
+    aop_lpai::LpaiCapture::new_setup_ring(pdev.as_ref(), &data.dev, &data.adata, data.service)
+        .unwrap_or_else(|e| {
+            dev_warn!(data.dev, "no low-power microphone PCM: {:?}\n", e);
+            None
+        })
+}
+
+/// A system sleep: a capture's samples must not outlive it, or reach
+/// userspace after the wake before the display shows the indicator again.
+///
+/// # Safety
+///
+/// Called by the PM core with a live device of this driver.
+unsafe extern "C" fn t8152_aop_audio_suspend(dev: *mut bindings::device) -> i32 {
+    // SAFETY: the PM core passes a live device, and keeps unbind away for this call.
+    let dev = unsafe { device::Device::<device::Normal>::from_raw(dev) };
+    let driver = dev.get_drvdata::<T8152AopAudioDriver>();
+    if driver.is_null() {
+        return 0;
+    }
+    // SAFETY: this driver stored it at probe, and it stays until unbind.
+    if let Some(mic) = unsafe { &(*driver).mic } {
+        mic.sleep_stop();
+    }
+    0
+}
+
+static T8152_AOP_AUDIO_PM_OPS: bindings::dev_pm_ops = bindings::dev_pm_ops {
+    suspend: Some(t8152_aop_audio_suspend),
+    // SAFETY: all-zero is a valid `dev_pm_ops`: no callbacks.
+    ..unsafe { core::mem::zeroed() }
+};
+
 impl platform::Driver for T8152AopAudioDriver {
     type IdInfo = &'static HwConfig;
     type Data<'bound> = Self;
 
     const OF_ID_TABLE: Option<of::IdTable<Self::IdInfo>> = Some(&OF_TABLE);
+
+    fn pm_ops() -> Option<&'static bindings::dev_pm_ops> {
+        Some(&T8152_AOP_AUDIO_PM_OPS)
+    }
 
     fn probe<'bound>(
         pdev: &'bound platform::Device<Core<'_>>,
@@ -1530,6 +2584,9 @@ impl platform::Driver for T8152AopAudioDriver {
                 .is_some_and(|node| node.property_match_string(c"dma-names", c"hpai").is_ok())
         };
 
+        let sense_ring = cfg
+            .sense_ring
+            .then(|| SenseRing::new(cfg.sense_channels as usize * 2));
         let data_dev = dev.clone();
         let data = Arc::pin_init(
             pin_init!(T8152AopAudio {
@@ -1539,12 +2596,14 @@ impl platform::Driver for T8152AopAudioDriver {
                 cout: Service::new(from_fourcc(b"cout"), "cout", true),
                 cin: Service::new(from_fourcc(b"cin "), "cin", true),
                 spkr: Service::new(from_fourcc(b"spkr"), "spkr", false),
+                spkr_state <- new_mutex!(SpkrState::new()),
+                sense_ring,
                 mca,
                 cfg,
-                sense: Atomic::new(ptr::null_mut()),
                 hpai: Service::new(from_fourcc(b"hpai"), "hpai", false),
                 leap,
                 hpai_want_run: AtomicFlag::new(false),
+                hpai_gate: CaptureGate::new("hpai", apple_t8152_hpai_indicator_set),
                 hpai_start_work <- new_work!("T8152AopAudio::hpai_start_work"),
             }),
             GFP_KERNEL,
@@ -1562,7 +2621,7 @@ impl platform::Driver for T8152AopAudioDriver {
             // This is standby only: no DMA, running state or codec unmute.
             // No userspace stream can race this before card registration.
             match data.set_power(&data.cout, POWER_STATE_PW0)
-                .and_then(|_| MicCard::new(&data))
+                .and_then(|_| MicCard::new(pdev, &data))
             {
                 Ok(card) => Some(card),
                 Err(e) => {
@@ -1591,12 +2650,15 @@ impl platform::Driver for T8152AopAudioDriver {
             dev,
             asoc,
             registered: AtomicFlag::new(true),
-            _mic: mic,
+            mic,
         })
     }
 
     fn unbind(_dev: &platform::Device<Core<'_>>, this: Pin<&Self>) {
         this.unregister();
+        if let Some(ring) = &this.asoc.data.sense_ring {
+            ring.release();
+        }
     }
 }
 
@@ -1605,4 +2667,499 @@ module_platform_driver! {
     name: "snd_soc_t8152_aop_audio",
     description: "Apple T8152 AOP audio: headphone jack, speakers and microphones",
     license: "Dual MIT/GPL",
+}
+
+#[kunit_tests(snd_soc_apple_t8152_aop_audio)]
+mod tests {
+    use super::*;
+
+    const fn frames_ns(frames: u64) -> i64 {
+        (frames * NSEC_PER_SEC / SENSE_RATE) as i64
+    }
+
+    #[test]
+    fn sense_ring_lap_detection() {
+        let ring_frames = SENSE_RING_FRAMES as u64;
+        let period_frames = SENSE_RING_PERIOD_FRAMES as u64;
+
+        assert!(!sense_ring_may_lap(0));
+        assert!(!sense_ring_may_lap(frames_ns(period_frames)));
+        assert!(!sense_ring_may_lap(frames_ns(ring_frames / 2)));
+        assert!(!sense_ring_may_lap(
+            frames_ns(ring_frames - period_frames) - 1
+        ));
+
+        assert!(sense_ring_may_lap(frames_ns(ring_frames - period_frames)));
+        assert!(sense_ring_may_lap(frames_ns(ring_frames)));
+        assert!(sense_ring_may_lap(frames_ns(
+            2 * ring_frames + period_frames
+        )));
+        assert!(sense_ring_may_lap(-1));
+    }
+
+    #[test]
+    fn sense_ring_geometry_covers_8ch_and_12ch() {
+        assert_eq!(SENSE_RING_NS, 80_000_000);
+        assert_eq!(SENSE_RING_PERIOD_NS, 2_500_000);
+
+        // T8142 4-amp (8ch S16_LE = 16 B/frame) and T8142 6-amp / T6050 (12ch S16_LE = 24 B/frame)
+        for ch in [HW_CFG_T8142.sense_channels, HW_CFG_T6050.sense_channels] {
+            let frame = ch as usize * 2;
+            let ring = SenseRing::new(frame);
+            assert_eq!(ring.period_bytes() % frame, 0);
+            assert_eq!(ring.ring_bytes() % ring.period_bytes(), 0);
+            // Whole multiples of the ADMAC RX FIFO threshold (0x18 * 2 = 48 B)
+            assert_eq!(ring.period_bytes() % 48, 0);
+        }
+    }
+
+    #[test]
+    fn sense_ring_fe_space_guards_overrun() {
+        // Every supported multi-amp geometry constrains ALSA negotiation so the
+        // smallest admitted buffer (2 periods of period_bytes_min) exceeds one
+        // 120-frame ring batch and cannot XRUN on an empty capture buffer.
+        for cfg in [&HW_CFG_T8142, &HW_CFG_T8142_6AMP, &HW_CFG_T6050] {
+            let frame = cfg.sense_channels as usize * 2;
+            let ring = SenseRing::new(frame);
+            let hw = sense_pcm_hw(cfg.sense_formats, ring.period_bytes());
+            assert_eq!(hw.period_bytes_min, ring.period_bytes());
+            assert!(hw.period_bytes_min <= hw.period_bytes_max);
+            assert_eq!(hw.periods_min, 2);
+            assert!(hw.periods_min <= hw.periods_max);
+            let min_period_frames = hw.period_bytes_min / frame;
+            let min_buffer_frames = hw.periods_min as usize * min_period_frames;
+            assert_eq!(min_period_frames, SENSE_RING_PERIOD_FRAMES);
+            assert_eq!(min_buffer_frames, 2 * SENSE_RING_PERIOD_FRAMES);
+            assert!(sense_ring_has_fe_space(
+                min_buffer_frames,
+                0,
+                0,
+                SENSE_RING_PERIOD_FRAMES
+            ));
+            assert!(!sense_ring_has_fe_space(
+                min_buffer_frames,
+                SENSE_RING_PERIOD_FRAMES,
+                0,
+                SENSE_RING_PERIOD_FRAMES
+            ));
+        }
+
+        // Exact full-buffer advance (e.g. 120 frames into a 120-frame buffer) wraps the
+        // modulo pointer back to the same offset, so it must trigger XRUN; strictly less fits.
+        assert!(!sense_ring_has_fe_space(120, 0, 0, 120));
+        assert!(sense_ring_has_fe_space(121, 0, 0, 120));
+        assert!(!sense_ring_has_fe_space(121, 1, 0, 120));
+        assert!(!sense_ring_has_fe_space(121, 0, 1, 120));
+        // Coalesced callbacks exceeding remaining space after unread + pending frames trigger XRUN
+        assert!(sense_ring_has_fe_space(1024, 512, 120, 240));
+        assert!(!sense_ring_has_fe_space(1024, 512, 240, 360));
+        // Overflow in unread + pending + incoming fails closed
+        assert!(!sense_ring_has_fe_space(1024, usize::MAX, 0, 1));
+    }
+
+    #[test]
+    fn sense_fe_unread_rejects_out_of_range_pointers() {
+        // A reader's pointer far past the boundary first: modular arithmetic
+        // on it underflows, which panics with Rust overflow checks.
+        assert_eq!(sense_fe_unread(100, usize::MAX, 4096), None);
+        assert_eq!(sense_fe_unread(100, 100 + 4096 + 1, 4096), None);
+        // ALSA's boundary is the buffer size times the largest power of two
+        // that keeps it below LONG_MAX / 2; any non-zero value must work.
+        for boundary in [1, 4096, 0x4000_0000, usize::MAX / 2, usize::MAX] {
+            // Valid positions, with and without the wrap.
+            assert_eq!(sense_fe_unread(0, 0, boundary), Some(0));
+            assert_eq!(
+                sense_fe_unread(boundary - 1, 0, boundary),
+                Some(boundary - 1)
+            );
+            assert_eq!(
+                sense_fe_unread(0, boundary - 1, boundary),
+                Some(1 % boundary)
+            );
+            // The reader's pointer at, past or far past the boundary.
+            for appl in [boundary, boundary.saturating_add(1), usize::MAX] {
+                assert_eq!(sense_fe_unread(0, appl, boundary), None);
+                assert_eq!(sense_fe_unread(boundary - 1, appl, boundary), None);
+            }
+            // A hardware pointer at or past the boundary.
+            assert_eq!(sense_fe_unread(boundary, 0, boundary), None);
+            assert_eq!(sense_fe_unread(usize::MAX, 0, boundary), None);
+        }
+        assert_eq!(sense_fe_unread(100, 40, 4096), Some(60));
+        assert_eq!(sense_fe_unread(10, 4076, 4096), Some(30));
+        // No boundary yet: nothing is a valid position.
+        assert_eq!(sense_fe_unread(0, 0, 0), None);
+        assert_eq!(sense_fe_unread(5, 3, 0), None);
+        assert_eq!(sense_fe_unread(3, 5, 0), None);
+        assert_eq!(sense_fe_unread(usize::MAX, usize::MAX, usize::MAX), None);
+    }
+
+    #[test]
+    fn sense_fe_takes_xruns_on_bad_pointers() {
+        let (frames, boundary) = (1024, 1024 << 20);
+        // Room for a batch, at both sides of the wrap.
+        assert!(sense_fe_takes(frames, 600, 512, boundary, 0, 120));
+        assert!(sense_fe_takes(frames, 40, boundary - 48, boundary, 0, 120));
+        // Valid but full: an XRUN, as before.
+        assert!(!sense_fe_takes(frames, 1000, 0, boundary, 0, 120));
+        // Invalid pointers: an XRUN, never arithmetic on them.
+        for (hw, appl, b) in [
+            (600, boundary, boundary),
+            (600, usize::MAX, boundary),
+            (600, 600 + boundary + 1, boundary),
+            (boundary, 0, boundary),
+            (usize::MAX, 0, boundary),
+            (600, 512, 0),
+            (0, 0, 0),
+            (usize::MAX, usize::MAX, usize::MAX),
+        ] {
+            assert!(!sense_fe_takes(frames, hw, appl, b, 0, 120));
+        }
+    }
+
+    #[test]
+    fn sense_pcm_syncs_the_reader_pointer() {
+        for cfg in [&HW_CFG_T8142, &HW_CFG_T8142_6AMP, &HW_CFG_T6050] {
+            let ring = SenseRing::new(cfg.sense_channels as usize * 2);
+            let hw = sense_pcm_hw(cfg.sense_formats, ring.period_bytes());
+            assert_ne!(hw.info & bindings::SNDRV_PCM_INFO_SYNC_APPLPTR, 0);
+        }
+        // The other front-ends keep their mapped control page.
+        assert_eq!(pcm_hw().info & bindings::SNDRV_PCM_INFO_SYNC_APPLPTR, 0);
+    }
+
+    #[test]
+    fn spkr_state_requires_verified_pw0_before_rearm() {
+        use core::cell::Cell;
+
+        let spkr_running = AtomicFlag::new(false);
+        let ring_starts = Cell::new(0u32);
+        let ring_stops = Cell::new(0u32);
+        let pw0_calls = Cell::new(0u32);
+        let quiesce_calls = Cell::new(0u32);
+
+        let mut st = SpkrState {
+            open: true,
+            running: false,
+            pw0_verified: true,
+            resume_run: false,
+        };
+
+        // Initial prepare arms ring and enters running (`pw0_verified` clears).
+        assert!(st
+            .prepare_with_ring(
+                &spkr_running,
+                || {
+                    quiesce_calls.set(quiesce_calls.get() + 1);
+                    Ok(())
+                },
+                || {
+                    pw0_calls.set(pw0_calls.get() + 1);
+                    Ok(())
+                },
+                || ring_stops.set(ring_stops.get() + 1),
+                || {
+                    ring_starts.set(ring_starts.get() + 1);
+                    Ok(())
+                },
+                || Ok(()),
+            )
+            .is_ok());
+        assert!(st.running);
+        assert!(!st.pw0_verified);
+        assert!(spkr_running.load(Relaxed));
+        assert_eq!(ring_starts.get(), 1);
+        assert_eq!(pw0_calls.get(), 0);
+
+        // If AOP rejects `pw0 ` on stop (`hw_free` / `suspend`), running stays
+        // true, `pw0_verified` stays false, and DMA is not stopped.
+        let stops_before = ring_stops.get();
+        assert_eq!(
+            st.stop(
+                &spkr_running,
+                true,
+                || Err(EIO),
+                || ring_stops.set(ring_stops.get() + 1),
+            ),
+            Err(EIO)
+        );
+        assert!(st.running);
+        assert!(!st.pw0_verified);
+        assert!(spkr_running.load(Relaxed));
+        assert_eq!(ring_stops.get(), stops_before);
+
+        // Next prepare fails closed if `pw0 ` still fails, without rearming RX.
+        assert_eq!(
+            st.prepare_with_ring(
+                &spkr_running,
+                || {
+                    quiesce_calls.set(quiesce_calls.get() + 1);
+                    Ok(())
+                },
+                || Err(EIO),
+                || ring_stops.set(ring_stops.get() + 1),
+                || {
+                    ring_starts.set(ring_starts.get() + 1);
+                    Ok(())
+                },
+                || Ok(()),
+            ),
+            Err(EIO)
+        );
+        assert_eq!(quiesce_calls.get(), 1);
+        assert_eq!(ring_starts.get(), 1);
+        assert!(st.running);
+
+        // Even if `resume_run` were set while `pw0 ` is unverified and `pw0 `
+        // still fails on resume, resume fails closed without arming RX.
+        st.resume_run = true;
+        assert_eq!(
+            st.resume_with_ring(
+                &spkr_running,
+                || Err(EIO),
+                || ring_stops.set(ring_stops.get() + 1),
+                || {
+                    ring_starts.set(ring_starts.get() + 1);
+                    Ok(())
+                },
+                || Ok(()),
+            ),
+            Err(EIO)
+        );
+        assert_eq!(ring_starts.get(), 1);
+
+        // Once `pw0 ` succeeds, prepare verifies it and rearms the ring cleanly.
+        assert!(st
+            .prepare_with_ring(
+                &spkr_running,
+                || {
+                    quiesce_calls.set(quiesce_calls.get() + 1);
+                    Ok(())
+                },
+                || {
+                    pw0_calls.set(pw0_calls.get() + 1);
+                    Ok(())
+                },
+                || ring_stops.set(ring_stops.get() + 1),
+                || {
+                    ring_starts.set(ring_starts.get() + 1);
+                    Ok(())
+                },
+                || Ok(()),
+            )
+            .is_ok());
+        assert_eq!(pw0_calls.get(), 1);
+        assert_eq!(ring_starts.get(), 2);
+        assert!(st.running);
+
+        // Suspend with failed `pw0 ` stops RX and records restart intent so
+        // resume must verify `pw0 ` before rearming.
+        let stops_before = ring_stops.get();
+        assert_eq!(
+            st.suspend(
+                &spkr_running,
+                true,
+                || Err(EIO),
+                || ring_stops.set(ring_stops.get() + 1),
+            ),
+            Err(EIO)
+        );
+        assert_eq!(ring_stops.get(), stops_before + 1);
+        assert!(st.resume_run);
+        assert!(st.running);
+        assert!(!st.pw0_verified);
+
+        // Suspend with verified `pw0 ` stops DMA, then resume restarts cleanly
+        // without an extra `pw0 ` call.
+        assert!(st
+            .suspend(
+                &spkr_running,
+                true,
+                || Ok(()),
+                || ring_stops.set(ring_stops.get() + 1),
+            )
+            .is_ok());
+        assert!(!st.running);
+        assert!(st.pw0_verified);
+        assert!(st.resume_run);
+        assert!(st
+            .resume_with_ring(
+                &spkr_running,
+                || {
+                    pw0_calls.set(pw0_calls.get() + 1);
+                    Ok(())
+                },
+                || ring_stops.set(ring_stops.get() + 1),
+                || {
+                    ring_starts.set(ring_starts.get() + 1);
+                    Ok(())
+                },
+                || Ok(()),
+            )
+            .is_ok());
+        assert_eq!(pw0_calls.get(), 1);
+        assert_eq!(ring_starts.get(), 3);
+        assert!(st.running);
+
+        // An unconfirmed `pwrd` transition clears `pw0_verified` so the next
+        // prepare re-verifies `pw0 ` before arming RX again.
+        assert!(st
+            .stop(
+                &spkr_running,
+                true,
+                || Ok(()),
+                || ring_stops.set(ring_stops.get() + 1),
+            )
+            .is_ok());
+        assert_eq!(
+            st.prepare_with_ring(
+                &spkr_running,
+                || Ok(()),
+                || Ok(()),
+                || ring_stops.set(ring_stops.get() + 1),
+                || {
+                    ring_starts.set(ring_starts.get() + 1);
+                    Ok(())
+                },
+                || Err(EIO),
+            ),
+            Err(EIO)
+        );
+        assert!(!st.running);
+        assert!(!st.pw0_verified);
+        assert_eq!(ring_starts.get(), 4);
+        assert!(st
+            .prepare_with_ring(
+                &spkr_running,
+                || {
+                    quiesce_calls.set(quiesce_calls.get() + 1);
+                    Ok(())
+                },
+                || {
+                    pw0_calls.set(pw0_calls.get() + 1);
+                    Ok(())
+                },
+                || ring_stops.set(ring_stops.get() + 1),
+                || {
+                    ring_starts.set(ring_starts.get() + 1);
+                    Ok(())
+                },
+                || Ok(()),
+            )
+            .is_ok());
+        assert_eq!(pw0_calls.get(), 2);
+        assert_eq!(ring_starts.get(), 5);
+    }
+
+    #[test]
+    fn spkr_state_suspend_pw0_failure_and_resume() {
+        use core::cell::Cell;
+
+        let spkr_running = AtomicFlag::new(true);
+        let ring_stops = Cell::new(0u32);
+        let ring_starts = Cell::new(0u32);
+        let pw0_calls = Cell::new(0u32);
+        let pwrd_calls = Cell::new(0u32);
+
+        let mut st = SpkrState {
+            open: true,
+            running: true,
+            pw0_verified: false,
+            resume_run: false,
+        };
+
+        // Failed `pw0 ` during suspend still stops/synchronizes RX and records
+        // restart intent so resume verifies `pw0 ` before rearming.
+        assert_eq!(
+            st.suspend(
+                &spkr_running,
+                true,
+                || {
+                    pw0_calls.set(pw0_calls.get() + 1);
+                    Err(EIO)
+                },
+                || ring_stops.set(ring_stops.get() + 1),
+            ),
+            Err(EIO)
+        );
+        assert_eq!(pw0_calls.get(), 1);
+        assert_eq!(ring_stops.get(), 1);
+        assert!(st.running);
+        assert!(!st.pw0_verified);
+        assert!(st.resume_run);
+        assert!(spkr_running.load(Relaxed));
+
+        // Resume fails closed without rearming RX if retry `pw0 ` still fails.
+        assert_eq!(
+            st.resume_with_ring(
+                &spkr_running,
+                || {
+                    pw0_calls.set(pw0_calls.get() + 1);
+                    Err(EIO)
+                },
+                || ring_stops.set(ring_stops.get() + 1),
+                || {
+                    ring_starts.set(ring_starts.get() + 1);
+                    Ok(())
+                },
+                || {
+                    pwrd_calls.set(pwrd_calls.get() + 1);
+                    Ok(())
+                },
+            ),
+            Err(EIO)
+        );
+        assert_eq!(pw0_calls.get(), 2);
+        assert_eq!(ring_starts.get(), 0);
+        assert_eq!(pwrd_calls.get(), 0);
+        assert!(st.running);
+        assert!(!st.pw0_verified);
+        assert!(!st.resume_run);
+        assert!(spkr_running.load(Relaxed));
+
+        // Another suspend with `pw0 ` failing still stops RX and records intent;
+        // when retry `pw0 ` succeeds on resume, RX is cleanly rearmed before `pwrd`.
+        assert_eq!(
+            st.suspend(
+                &spkr_running,
+                true,
+                || {
+                    pw0_calls.set(pw0_calls.get() + 1);
+                    Err(EIO)
+                },
+                || ring_stops.set(ring_stops.get() + 1),
+            ),
+            Err(EIO)
+        );
+        assert_eq!(pw0_calls.get(), 3);
+        assert_eq!(ring_stops.get(), 2);
+        assert!(st.resume_run);
+
+        assert!(st
+            .resume_with_ring(
+                &spkr_running,
+                || {
+                    pw0_calls.set(pw0_calls.get() + 1);
+                    Ok(())
+                },
+                || ring_stops.set(ring_stops.get() + 1),
+                || {
+                    ring_starts.set(ring_starts.get() + 1);
+                    Ok(())
+                },
+                || {
+                    pwrd_calls.set(pwrd_calls.get() + 1);
+                    Ok(())
+                },
+            )
+            .is_ok());
+        assert_eq!(pw0_calls.get(), 4);
+        assert_eq!(ring_stops.get(), 3);
+        assert_eq!(ring_starts.get(), 1);
+        assert_eq!(pwrd_calls.get(), 1);
+        assert!(st.running);
+        assert!(!st.pw0_verified);
+        assert!(!st.resume_run);
+        assert!(spkr_running.load(Relaxed));
+    }
 }
