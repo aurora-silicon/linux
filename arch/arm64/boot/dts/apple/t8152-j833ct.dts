@@ -3,6 +3,7 @@
 
 #include "t8152.dtsi"
 #include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/spmi/spmi.h>
 
 / {
 	model = "Apple iMac (J833ct)";
@@ -35,4 +36,80 @@
 
 &stockholm {
 	enable-gpios = <&smc_pcio 0 GPIO_ACTIVE_HIGH>;
+};
+
+&{/soc} {
+	/* All four USB-C ports share nub-spmi-a0 on the iMac. */
+	nub_spmi_a0: spmi@308908000 {
+		compatible = "apple,t8152-spmi", "apple,t8142-spmi";
+		reg = <0x3 0x08908000 0x0 0x4000>,
+		      <0x3 0x08904000 0x0 0x4000>,
+		      <0x3 0x08900000 0x0 0x4000>;
+		#address-cells = <2>;
+		#size-cells = <0>;
+		#interrupt-cells = <2>;
+		interrupt-controller;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 682 IRQ_TYPE_LEVEL_HIGH>;
+
+		hpm0: usb-pd@c {
+			compatible = "apple,t8152-sn201202x", "apple,t8132-sn201202x",
+				     "apple,sn201202x";
+			reg = <0xc SPMI_USID>;
+			interrupts = <11 IRQ_TYPE_EDGE_RISING>,
+				     <17 IRQ_TYPE_EDGE_RISING>,
+				     <19 IRQ_TYPE_EDGE_RISING>;
+			interrupt-names = "irq", "sleep", "wake";
+
+			typec0: connector {
+				compatible = "usb-c-connector";
+				label = "USB-C Back-right";
+			};
+		};
+
+		hpm1: usb-pd@a {
+			compatible = "apple,t8152-sn201202x", "apple,t8132-sn201202x",
+				     "apple,sn201202x";
+			reg = <0xa SPMI_USID>;
+			interrupts = <37 IRQ_TYPE_EDGE_RISING>,
+				     <43 IRQ_TYPE_EDGE_RISING>,
+				     <45 IRQ_TYPE_EDGE_RISING>;
+			interrupt-names = "irq", "sleep", "wake";
+
+			typec1: connector {
+				compatible = "usb-c-connector";
+				label = "USB-C Back-right-middle";
+			};
+		};
+
+		hpm2: usb-pd@8 {
+			compatible = "apple,t8152-sn201202x", "apple,t8132-sn201202x",
+				     "apple,sn201202x";
+			reg = <0x8 SPMI_USID>;
+			interrupts = <63 IRQ_TYPE_EDGE_RISING>,
+				     <69 IRQ_TYPE_EDGE_RISING>,
+				     <71 IRQ_TYPE_EDGE_RISING>;
+			interrupt-names = "irq", "sleep", "wake";
+
+			typec2: connector {
+				compatible = "usb-c-connector";
+				label = "USB-C Back-left-middle";
+			};
+		};
+
+		hpm3: usb-pd@6 {
+			compatible = "apple,t8152-sn201202x", "apple,t8132-sn201202x",
+				     "apple,sn201202x";
+			reg = <0x6 SPMI_USID>;
+			interrupts = <89 IRQ_TYPE_EDGE_RISING>,
+				     <95 IRQ_TYPE_EDGE_RISING>,
+				     <97 IRQ_TYPE_EDGE_RISING>;
+			interrupt-names = "irq", "sleep", "wake";
+
+			typec3: connector {
+				compatible = "usb-c-connector";
+				label = "USB-C Back-left";
+			};
+		};
+	};
 };
