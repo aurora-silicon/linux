@@ -73,7 +73,7 @@ def mutate(code, name):
         old = "clk->want_khz = req_khz;\n\tclk->pin_up_khz = 0;"
         new = "clk->want_khz = req_khz;"
     elif name == "skip-late-fan-check":
-        old = "(cooling_fault ||\n\t     gp100_clk_therm_fault(device->therm, plan->temp_c, clk->therm_throttle_c))"
+        old = "cooling_fault ||\n\t     gp100_clk_therm_fault(device->therm, plan->temp_c, clk->therm_throttle_c)"
         new = "cooling_fault"
     elif name == "drop-volt-key":
         old = "\t    max_uv == clk->pin_up_max_uv &&"
@@ -224,7 +224,7 @@ struct nvkm_iccsense {
 	int reading;
 };
 static int nvkm_iccsense_read_all(struct nvkm_iccsense *icc) { return icc->reading; }
-struct nvkm_bios { u32 ceiling, threshold_uv, fail_uv, low_ceiling; };
+struct nvkm_bios { u32 ceiling, threshold_uv, fail_uv, low_ceiling, warm_ceiling; };
 struct nvkm_subdev { struct nvkm_device *device; };
 struct nvkm_volt {
 	struct nvkm_subdev subdev;
@@ -330,10 +330,11 @@ static int nvbios_vfe_rel_max_uv(struct nvkm_bios *b, u8 idx, int temp, u32 *uv)
 #define max(a, b) ((a) > (b) ? (a) : (b))
 static int nvbios_vfe_gpc_max_khz(struct nvkm_bios *b, u32 uv, int temp, u32 *out)
 {
-	(void)temp;
+	u32 low = temp >= 54 && b->warm_ceiling ? b->warm_ceiling : b->low_ceiling;
+
 	if (uv == b->fail_uv)
 		return -EIO;
-	*out = uv >= (b->threshold_uv ?: 1000000U) ? b->ceiling : (b->low_ceiling ?: 1);
+	*out = uv >= (b->threshold_uv ?: 1000000U) ? b->ceiling : (low ?: 1);
 	return 0;
 }
 #define gp100_pll_calc_mnp(pll, khz, m, n, p) (*(m) = 1, *(n) = 1, *(p) = 1, (khz))
@@ -584,6 +585,41 @@ static void test_divider_voltage(void)
 	v.read_only = true;
 	assert(!gp100_clk_plan_gpc_locked(&c, SPPLL0, false, &plan));
 	assert(plan.khz == SPPLL0 && !plan.need_volt && plan.read_only_uv == (u32)v.uv);
+}
+
+static void test_temperature_change(void)
+{
+	for (int high = 0; high < 2; high++) {
+		struct gp100_clk c = mk();
+		struct nvkm_therm t = { .temp = 53 };
+		struct nvkm_volt v = { .uv = high ? 1000000 : 750000, .min_uv = 700000 };
+		struct nvkm_bios b = { .ceiling = HWMAX, .threshold_uv = 900000,
+				       .low_ceiling = 1080000, .warm_ceiling = 1079000 };
+		struct nvkm_device dev = { .therm = &t, .volt = &v, .bios = &b };
+		struct gp100_clk_plan plan;
+
+		c.base.subdev.device = &dev;
+		c.gpc_writable = c.boot_saved = c.reclocked = true;
+		c.cur_src = GP100_SRC_SPPLL0;
+		c.cur_ddiv = high ? 0 : 6;
+		c.cur_khz = high ? SPPLL0 : SPPLL0 / 4;
+		c.boot_uv = 750000;
+		c.boot_gpc_khz = 1215000;
+
+		/* At 53 C this divider still fits at boot voltage. */
+		assert(!gp100_clk_plan_gpc_locked(&c, 1080000, false, &plan));
+		assert(plan.khz == 1080000 && plan.req_uv == c.boot_uv);
+
+		/* At 54 C the same rate needs at least 900 mV. */
+		assert(!gp100_clk_apply_plan_locked(&c, &plan, GP100_APPLY_AUTO));
+		if (high) {
+			assert(c.cur_khz == 1080000 && v.writes == 1);
+			assert(v.uv >= 900000 && v.uv < 1000000);
+		} else {
+			assert(plan.safe_stepdown && c.cur_khz == SPPLL0 / 4);
+			assert(!v.writes);
+		}
+	}
 }
 
 static void test_empty_voltage_range(void)
@@ -1400,6 +1436,7 @@ int main(void)
 	test_guard_fault_recovery();
 	test_fan_fault_voltage_loss();
 	test_divider_voltage();
+	test_temperature_change();
 	test_empty_voltage_range();
 	test_same_pll_voltage_limit();
 	test_guard_live_curve();
@@ -1504,6 +1541,7 @@ def main():
         extract_func(clk_c, "gp100_clk_required_uv("),
         extract_func(clk_c, "gp100_clk_select_sppll0_khz("),
         extract_func(clk_c, "gp100_clk_plan_safe_stepdown("),
+        extract_func(clk_c, "gp100_clk_refresh_temp("),
         extract_func(clk_c, "gp100_clk_apply_plan_locked("),
         extract_func(clk_c, "gp100_clk_plan_gpc_locked("),
         extract_func(clk_c, "gp100_clk_enforce_guard("),

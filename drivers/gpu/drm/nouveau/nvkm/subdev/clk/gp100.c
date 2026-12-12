@@ -2064,6 +2064,51 @@ gp100_clk_apply_gpcpll_locked(struct gp100_clk *clk,
 	return 0;
 }
 
+/*
+ * A PWM ramp or clock switch can span a temperature update. Before a
+ * clock increase recheck the live rail. After switching clocks recompute
+ * the lower voltage if the original curve is stale.
+ */
+static bool
+gp100_clk_refresh_temp(struct gp100_clk *clk, struct gp100_clk_plan *plan,
+		       int cur_uv, bool lowering)
+{
+	struct nvkm_device *device = clk->base.subdev.device;
+	u32 ceiling, max_uv = 0;
+	int temp;
+
+	if (plan->safe_stepdown || plan->src == GP100_SRC_NAFLL)
+		return true;
+	if (!device->therm)
+		return false;
+
+	temp = nvkm_therm_temp_get(device->therm);
+	if (temp == plan->temp_c)
+		return true;
+	if (cur_uv <= 0 || !device->bios ||
+	    gp100_clk_therm_fault(device->therm, temp, clk->therm_throttle_c))
+		return false;
+
+	if (plan->need_volt)
+		max_uv = nvkm_volt_max_uv(device->volt, temp);
+	if (lowering) {
+		u32 min_uv = max(device->volt->min_uv, clk->boot_uv);
+		u32 req_uv;
+
+		if (gp100_clk_required_uv(device, plan->khz, temp, min_uv, max_uv, &req_uv) ||
+		    req_uv >= (u32)cur_uv)
+			return false;
+		plan->temp_c = temp;
+		plan->req_uv = req_uv;
+		return true;
+	}
+
+	if (plan->need_volt && (u32)cur_uv > max_uv)
+		return false;
+	return !nvbios_vfe_gpc_max_khz(device->bios, cur_uv, temp, &ceiling) &&
+	       ceiling >= plan->khz;
+}
+
 static int
 gp100_clk_apply_plan_locked(struct gp100_clk *clk,
 			    struct gp100_clk_plan *plan,
@@ -2216,7 +2261,8 @@ gp100_clk_apply_plan_locked(struct gp100_clk *clk,
 	/* Feedback may also expire during the voltage write and readback. */
 	if (plan->khz > clk->cur_khz &&
 	    (cooling_fault ||
-	     gp100_clk_therm_fault(device->therm, plan->temp_c, clk->therm_throttle_c))) {
+	     gp100_clk_therm_fault(device->therm, plan->temp_c, clk->therm_throttle_c) ||
+	     !gp100_clk_refresh_temp(clk, plan, cur_uv, false))) {
 		ret = gp100_clk_plan_safe_stepdown(clk, plan->khz, 0, false,
 						   plan->temp_c, plan);
 		if (ret)
@@ -2267,6 +2313,9 @@ lower_volt:
 	    plan->req_uv < (u32)cur_uv &&
 	    gp100_clk_slaves_synced(clk, clk->cur_khz)) {
 		u32 verified_khz = 0;
+
+		if (!gp100_clk_refresh_temp(clk, plan, cur_uv, true))
+			return 0;
 
 		if ((plan->req_uv <= clk->boot_uv &&
 		     clk->cur_khz <= clk->boot_gpc_khz) ||
