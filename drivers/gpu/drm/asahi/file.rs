@@ -2270,13 +2270,14 @@ impl File {
         };
         let cumulative_sync = gpu.as_any().is::<crate::g17::Gpu>() || {
             #[cfg(CONFIG_DRM_ASAHI_G16)]
-            {
-                gpu.as_any().is::<crate::g16::Gpu>()
-            }
+            let g16 = gpu.as_any().is::<crate::g16::Gpu>();
             #[cfg(not(CONFIG_DRM_ASAHI_G16))]
-            {
-                false
-            }
+            let g16 = false;
+            #[cfg(CONFIG_DRM_ASAHI_G18)]
+            let g18 = gpu.as_any().is::<crate::g18::drm::G18DrmGpu>();
+            #[cfg(not(CONFIG_DRM_ASAHI_G18))]
+            let g18 = false;
+            g16 || g18
         };
         let syncs = match SyncItem::parse_array(
             file,
