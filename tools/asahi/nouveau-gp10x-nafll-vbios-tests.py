@@ -11,6 +11,12 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 MUTATIONS = {
+    "unknown-fll": ("if (e->type != NVBIOS_NAFLL_TYPE_AVFS)", "if (false)"),
+    "single-sram-user": ("shared[e->vin_idx_sram] |=", "shared[e->vin_idx_sram] ="),
+    "sram-table-index": ("shared[e->vin_idx_sram] |= BIT(e->id)",
+                         "shared[e->vin_idx_sram] |= BIT(i)"),
+    "disabled-sram": ("vin->entries[e->vin_idx_sram].type ==", "NVBIOS_VIN_TYPE_V10 =="),
+    "stale-vin-users": ("flls_shared_mask = shared[i]", "flls_shared_mask |= shared[i]"),
     "bit-version": ("bit->version != 2", "false"),
     "bit-extent": ("nvbios_range_ok(bios, bit->offset, bit->length)",
                    "nvbios_range_ok(bios, bit->offset, field + 4)"),
@@ -435,6 +441,65 @@ static void test_vin_binding(void)
 	assert(!map.valid);
 }
 
+static void test_shared_sensors(void)
+{
+	u8 rom[1024];
+	struct nvkm_bios bios = { .data = rom, .size = sizeof(rom) };
+	struct nvbios_vin_table vin;
+	struct nvbios_nafll_table f;
+	struct nvbios_vin_v10_map map;
+	const struct nvbios_vin_v10_record records[] = {
+		{ .id = 10, .revision = 2, .slope_uv = 9900 },
+		{ .id = 3, .revision = 2, .slope_uv = 10100 },
+	};
+	u8 *first = rom + 0x106, *last = first + 30;
+
+	/* Two domains share both sensors, with holes in both tables. */
+	build_valid_rom(rom, sizeof(rom));
+	memcpy(rom + 0x20f, rom + 0x20c, 3);
+	rom[0x20c] = NVBIOS_VIN_TYPE_DISABLED;
+	first[6] = 2;
+	rom[0x103] = 3;
+	memcpy(last, first, 15);
+	last[1] = 1;
+	last[2] = 31;
+	assert(!nvbios_vin_parse(&bios, &vin));
+	assert(!nvbios_nafll_parse(&bios, &vin, &f));
+	assert(!nvbios_vin_bind_v10(&vin, records, 2, &map));
+	assert(f.lut_master_mask == (BIT(0) | BIT(2)));
+	assert(vin.entries[0].flls_shared_mask == (BIT(3) | BIT(31)));
+	assert(vin.entries[2].flls_shared_mask == (BIT(3) | BIT(31)));
+	assert(map.entries[f.entries[2].vin_idx_logic].id == 3);
+	assert(map.entries[f.entries[2].vin_idx_sram].id == 10);
+
+	/* An unsupported peer must not join an otherwise valid group. */
+	last[2] = 7;
+	for (int type = 2; type <= 255; type++) {
+		last[0] = type;
+		assert(nvbios_nafll_parse(&bios, &vin, &f) == -EOPNOTSUPP);
+		assert(!f.count && !f.lut_master_mask);
+		assert(nvbios_nafll_regime(&f, 0, 999000) == NVBIOS_NAFLL_REGIME_INVALID);
+		assert(vin.entries[2].flls_shared_mask == (BIT(3) | BIT(31)));
+	}
+
+	last[0] = NVBIOS_NAFLL_TYPE_AVFS;
+	last[6] = 1;
+	assert(nvbios_nafll_parse(&bios, &vin, &f) == -EINVAL);
+	last[6] = NVBIOS_VIN_ID_UNDEFINED;
+	assert(nvbios_nafll_parse(&bios, &vin, &f) == -EINVAL);
+	last[3] = NVBIOS_NAFLL_VSELECT_LOGIC;
+	assert(!nvbios_nafll_parse(&bios, &vin, &f));
+	assert(vin.entries[0].flls_shared_mask == (BIT(3) | BIT(7)));
+	assert(vin.entries[2].flls_shared_mask == BIT(3));
+
+	/* An old calibration set no longer covers the new device at slot 2. */
+	rom[0x211] = 12;
+	assert(!nvbios_vin_parse(&bios, &vin));
+	assert(!nvbios_nafll_parse(&bios, &vin, &f));
+	assert(nvbios_vin_bind_v10(&vin, records, 2, &map) == -EINVAL);
+	assert(!map.valid && !map.entries[2].slope_uv);
+}
+
 int main(void)
 {
 	u8 rom[1024];
@@ -446,6 +511,7 @@ int main(void)
 	test_clock_directory();
 	test_ratio_plan();
 	test_vin_binding();
+	test_shared_sensors();
 
 	/* 1. Happy path */
 	build_valid_rom(rom, sizeof(rom));

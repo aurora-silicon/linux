@@ -270,6 +270,8 @@ nvbios_nafll_parse(struct nvkm_bios *bios, struct nvbios_vin_table *vin,
 		e->type = nvbios_rd08(bios, eo + 0);
 		if (e->type == NVBIOS_NAFLL_TYPE_DISABLED)
 			continue;
+		if (e->type != NVBIOS_NAFLL_TYPE_AVFS)
+			return -EOPNOTSUPP;
 
 		e->clk_domain = nvbios_rd08(bios, eo + 1) & 0x1f;
 		e->id = nvbios_rd08(bios, eo + 2);
