@@ -17,7 +17,7 @@
   "26B8125": "27.2",
   "26C5035r": "27.3 beta 1"
  },
- "driver_ref": "14d22c57",
+ "driver_ref": "4397d12d",
  "gpu_abi": {
   "25G76": {
    "G16X": {
@@ -1256,6 +1256,16 @@
    ],
    "file": "drivers/media/platform/apple/ave/ave.h",
    "kind": "ave-crc",
+   "name": "AVE_FW_TEXT_CRC_T6020_6070",
+   "value": "0x346cd097",
+   "verdict": "MATCH"
+  },
+  {
+   "builds": [
+    "22G74"
+   ],
+   "file": "drivers/media/platform/apple/ave/ave.h",
+   "kind": "ave-crc",
    "name": "AVE_FW_TEXT_CRC_T6022_6070",
    "value": "0xc74f7bcc",
    "verdict": "MATCH"
@@ -2016,18 +2026,6 @@
   },
   {
    "builds": [
-    "23H124",
-    "23J220",
-    "23J30"
-   ],
-   "file": "drivers/soc/apple/display-gate.c",
-   "kind": "uuid",
-   "name": "gate_t6031_pmp_uuid",
-   "value": "07FF4C5B-CB2E-3DE6-95FF-3B107D19B7AB",
-   "verdict": "MATCH"
-  },
-  {
-   "builds": [
     "23J220",
     "23J30"
    ],
@@ -2039,13 +2037,25 @@
   },
   {
    "builds": [
+    "26B123",
+    "26B131"
+   ],
+   "file": "drivers/soc/apple/display-gate.c",
+   "kind": "uuid",
+   "name": "gate_t6030_pmp_uuid_27_2",
+   "value": "5D66805B-E4AD-335E-BDC3-26828C682AAC",
+   "verdict": "MATCH"
+  },
+  {
+   "builds": [
+    "23H124",
     "23J220",
     "23J30"
    ],
    "file": "drivers/soc/apple/display-gate.c",
    "kind": "uuid",
-   "name": "gate_t8122_pmp_uuid",
-   "value": "3B18C886-4C70-349B-B1C4-70F35DE2C5CD",
+   "name": "gate_t6031_pmp_uuid",
+   "value": "07FF4C5B-CB2E-3DE6-95FF-3B107D19B7AB",
    "verdict": "MATCH"
   },
   {
@@ -2061,13 +2071,13 @@
   },
   {
    "builds": [
-    "26B123",
-    "26B131"
+    "23J220",
+    "23J30"
    ],
    "file": "drivers/soc/apple/display-gate.c",
    "kind": "uuid",
-   "name": "gate_t6030_pmp_uuid_27_2",
-   "value": "5D66805B-E4AD-335E-BDC3-26828C682AAC",
+   "name": "gate_t8122_pmp_uuid",
+   "value": "3B18C886-4C70-349B-B1C4-70F35DE2C5CD",
    "verdict": "MATCH"
   },
   {
@@ -5655,7 +5665,7 @@
   ]
  },
  "note": "Values computed from Apple restore images and debug kits by the firmware-ABI ingest; traces/fwabi/20261208-ipsw-validation/README.md. Regenerate with the private sweep, do not hand-edit.",
- "run": "r20261210-neo272-merge2",
+ "run": "r20261212-pr5677",
  "tables": {
   "iomfb_h17p.c:dcp_methods": [
    "25F84",

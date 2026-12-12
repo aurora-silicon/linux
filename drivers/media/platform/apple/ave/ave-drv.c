@@ -160,6 +160,29 @@ const struct ave_variant ave_t8112 = {
 };
 
 /*
+ * The M2 Pro's H14S 22G74 build uses the H14C 6070.11.1 command
+ * layout. The embedded build UUID distinguishes their TEXT images.
+ */
+static const struct ave_variant ave_t6020 = {
+	.regs = &ave_coproc_6070,
+	.fw_text_size = 0xf0000,
+	.fw_data_size = 0x134000,
+	.boot_device_id = 20,
+	.device_type = 17,
+	.lfs_ref_scale = 1,
+	.text_crc = AVE_FW_TEXT_CRC_T6020_6070,
+	.boot_arg_value = 0x10000,
+	.timebase_multiplier = 1,
+	.text_link_cell = 0x423c,
+	.mbox_idle = 0x38,
+	.restore_data_first = true,
+
+	.map_power_control = true,
+	.boot_qualified = true,
+	.config_shared = true,
+};
+
+/*
  * The M2 Ultra (T6022, J475d, macOS 13.5): dual-die M2 with four encoders
  * sharing one 0xf0000 TEXT (CRC c74f7bcc with link cell 0x423c zeroed) and
  * per-encoder 0x134000 DATA. Registers and boot parameters are T8112's with
@@ -1126,6 +1149,7 @@ static const struct dev_pm_ops ave_pm_ops = {
 
 static const struct of_device_id ave_of_match[] = {
 	{ .compatible = "apple,t6000-ave", .data = &ave_t6000 },
+	{ .compatible = "apple,t6020-ave", .data = &ave_t6020 },
 	{ .compatible = "apple,t6022-ave", .data = &ave_t6022 },
 	{ .compatible = "apple,t6030-ave", .data = &ave_t6030 },
 	{ .compatible = "apple,t6031-ave", .data = &ave_m3 },

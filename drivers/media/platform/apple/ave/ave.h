@@ -258,6 +258,9 @@ enum ave_opcode {
  * build strings differ, so the CRC does.
  */
 #define AVE_FW_TEXT_CRC_T8152_26B7124 0x535c446a
+/* H14S 22G74, with the DATA link at TEXT 0x423c zeroed. */
+#define AVE_FW_TEXT_CRC_T6020_6070 0x346cd097
+
 /*
  * The M2 Ultra (T6022) build of AppleAVE2FW 6070.11.1, macOS 13.5, with the
  * DATA link cell at TEXT 0x423c zeroed.
@@ -352,6 +355,8 @@ struct ave_variant {
 	 */
 	const struct ave_variant *next_build;
 
+	/* Map the named power-control resource in full instead of a fixed span. */
+	bool map_power_control;
 	size_t extra0_size;
 	/* Register sequence and boot/hello configuration have been qualified. */
 	bool boot_qualified;

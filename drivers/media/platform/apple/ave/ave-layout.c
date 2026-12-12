@@ -1034,7 +1034,8 @@ const struct ave_fw_layout *ave_layout_for_crc(u32 crc)
 	    crc == AVE_FW_TEXT_CRC_T8132_25G83)
 		return &ave_layout_9003_78_0;
 	if (crc == 0x460c7a7c || crc == AVE_FW_TEXT_CRC_T6001_6070 ||
-	    crc == 0x25bfd039 || crc == AVE_FW_TEXT_CRC_T6022_6070)
+	    crc == 0x25bfd039 || crc == AVE_FW_TEXT_CRC_T6020_6070 ||
+	    crc == AVE_FW_TEXT_CRC_T6022_6070)
 		return &ave_layout_6070_11_1;
 	/*
 	 * The macOS 27.0 build for the M5 Pro and Max, and the M5's build of the
