@@ -261,7 +261,13 @@ struct dcp_split {
 };
 
 struct apple_dcp_typec_route;
+enum { DCP_HDMI_RECONNECT_NONE };
 struct apple_dcp {
+	int hdmi_reconnect_action;
+	bool hdmi_s2r_reported;
+	unsigned int hdmi_hpd_retries;
+	bool hdmi_release_retry;
+	bool hdmi_unplug_notify_owed;
 	void *dev;
 	int fw_compat;
 	bool clamshell;
@@ -1231,6 +1237,8 @@ def main():
         function(session, 'dcp_fabric_callback_valid'),
         function(session, 'dcp_fabric_clock_refused'),
         function(effects, 'dcp_fabric_run_attach'),
+        function(fabric, 'dcp_hdmi_forget_release'),
+        function(fabric, 'dcp_hdmi_forget_attachment'),
         function(fabric, 'dcp_typec_route_activate'),
         function(fabric, 'dcp_tunnel_prepare'),
         function(fabric, 'dcp_tunnel_set_rate'),

@@ -2048,14 +2048,21 @@ static int dcpaud_create_jack(struct dcp_audio *dcpaud)
  * Names the card after the output its processor drives, as the device tree
  * describes it, so that each display's card is told apart: "Apple HDMI"
  * (card id HDMI), "Apple USB-C DisplayPort" (USBC), "Apple DisplayPort".
- * ALSA makes a repeated id unique.
+ * A processor with an HDMI port that also lends its pipeline to Type-C
+ * routes plays to either, so its card is "Apple HDMI/DisplayPort" (still
+ * card id HDMI). ALSA makes a repeated id unique.
  */
 static void dcpaud_port_names(struct dcp_audio *dcpaud, struct device_node *dcp_node)
 {
 	dcpaud->port_name = "DisplayPort";
 	dcpaud->port_id = "DisplayPort";
 	if (of_property_match_string(dcp_node, "apple,connector-type", "HDMI-A") >= 0) {
-		dcpaud->port_name = "HDMI";
+		struct device_node *routes __free(device_node) =
+			of_get_child_by_name(dcp_node, "typec-routes");
+
+		dcpaud->port_name = routes && of_device_is_available(routes) &&
+				    of_get_available_child_count(routes) ?
+				    "HDMI/DisplayPort" : "HDMI";
 		dcpaud->port_id = "HDMI";
 	} else if (of_property_match_string(dcp_node, "apple,connector-type", "USB-C") >= 0) {
 		dcpaud->port_name = "USB-C DisplayPort";

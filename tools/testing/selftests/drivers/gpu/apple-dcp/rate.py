@@ -1497,6 +1497,8 @@ static bool dcp_typec_relink(struct apple_dcp *d) { (void)d;return false; }
 /* Type-C firmware hotplug counting is outside this HPD rate-proof fixture. */
 static void dcp_typec_fw_hotplug(struct apple_dcp *d,bool connected) { (void)d;(void)connected; }
 /* No built-in HDMI port: no power-up blink holds an unplug. */
+static bool dcp_hdmi_off_hotplug(struct apple_dcp *d,bool connected)
+{ (void)d;(void)connected;return false; }
 static bool dcp_hdmi_hold_unplug(struct apple_dcp *d) { (void)d;return false; }
 static bool dcp_hdmi_replugged(struct apple_dcp *d) { (void)d;return false; }
 static void av_service_unplug(struct apple_dcp *d) { (void)d; }

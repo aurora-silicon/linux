@@ -239,11 +239,24 @@ unsigned int apple_j613_25g83_clock_hz(void);
 /* A J613, or a J615 whose boot loader carries the experimental opt-in. */
 bool apple_t8122_25g83_board(void);
 
+enum dcp_hdmi_release_scope {
+	DCP_HDMI_RELEASE_ALL,
+	DCP_HDMI_RELEASE_STALE,
+	DCP_HDMI_RELEASE_CONNECTED,
+};
+
 void dcp_typec_hybrid_first_dt(void);
-void dcp_fabric_hdmi_unplugged(struct apple_dcp *dcp);
+void dcp_fabric_hdmi_unplugged_locked(struct apple_dcp *dcp);
+int dcp_hdmi_sleep_hpd(struct apple_dcp *dcp, s64 edges);
+bool dcp_hdmi_qualify_low(struct apple_dcp *dcp, enum dcp_hdmi_release_scope release,
+			  s64 *edges);
+int dcp_hdmi_release_low(struct apple_dcp *dcp, enum dcp_hdmi_release_scope scope, s64 edges);
 void dcp_hdmi_suspend(struct apple_dcp *dcp);
 void dcp_hdmi_unplugged_in_sleep(struct apple_dcp *dcp);
-void dcp_hdmi_disconnect(struct apple_dcp *dcp);
+int dcp_hdmi_disconnect(struct apple_dcp *dcp);
+void dcp_hdmi_s2r_note_reported(struct apple_dcp *dcp, bool merge);
+void dcp_hdmi_s2r_clear_reported(struct apple_dcp *dcp, bool inconclusive);
+void dcp_hdmi_mark_release_retry(struct apple_dcp *dcp);
 void dcp_fabric_hybrid_kick(struct apple_dcp *dcp, unsigned int delay_ms);
 void dcp_hdmi_yield_link(struct apple_dcp *dcp);
 void dcp_link_recovery_schedule(struct apple_dcp *dcp);
