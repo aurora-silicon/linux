@@ -943,7 +943,7 @@ static void ane_h14_dma_streams_test(struct kunit *test)
 	mul = H14_STREAM(test, h14_mul, bound);
 	KUNIT_ASSERT_NOT_NULL(test, mul);
 	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_check(mul, sizeof(h14_mul_text), 1, 0, 8,
-						       ane_h14_register_valid, NULL, NULL), 0);
+						       ane_h14_register_valid, NULL), 0);
 	KUNIT_EXPECT_EQ(test, H14_DMA(mul, h14_mul, bound), 0);
 	/* The H16 bound does not read an H14 image. */
 	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(mul, sizeof(h14_mul_text), 8,
@@ -956,7 +956,7 @@ static void ane_h14_dma_streams_test(struct kunit *test)
 	mn = H14_STREAM(test, h14_mobilenet, bound);
 	KUNIT_ASSERT_NOT_NULL(test, mn);
 	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_check(mn, sizeof(h14_mobilenet_text), 28, 0, 8,
-						       ane_h14_register_valid, NULL, NULL), 0);
+						       ane_h14_register_valid, NULL), 0);
 	KUNIT_EXPECT_EQ(test, H14_DMA(mn, h14_mobilenet, bound), 0);
 	/* One 64-byte line less of the output, or of the constants, is refused. */
 	bound[5] -= 64;

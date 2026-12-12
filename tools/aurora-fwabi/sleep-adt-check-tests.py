@@ -15,7 +15,13 @@ data (named-board); on T6030, the GPU block's AFR word moved (m3-gpu-word)
 and the AFR define moved out of the T6030_PS_GPU_ prefix into the reg-0 one
 (m3-gpu-prefix); a profile that reads its lists from the ADT given a table
 back (adt-table) or without its .ps_adt (adt-flag), and a board of such a
-profile whose ADT list is empty (adt-empty). The control also regenerates
+profile whose ADT list is empty (adt-empty). For the M5 and A18 Pro lists
+(ADT_WORDS): a word dropped (words-drop), repeated (words-repeat) or moved off
+the ADT's words (words-extra), a T6050 word dropped (t6050-drop), moved to
+another block (t6050-block) or a no_ps word dropped (t6050-no-ps), a listed
+word the ADT gives to a CPU core domain (t6050-core), an element
+of another macro (t6050-macro), an ADT word added (words-adt), a known extra
+word the ADT now has (words-known) and a board missing (words-board). The control also regenerates
 into a copy: a payload of an unbound SoC is skipped, and a payload of a board
 already in the data that no longer parses fails without writing; a payload
 of an unbound SoC or without a target-type is reported as SKIP.
@@ -107,6 +113,18 @@ def regenerate():
     assert (tmp / chk.DATA).read_text() == before, 'the data was written despite a stale board'
 
 
+def split():
+    """A pmgr1 with pmgr2-form devices: OS-managed, no_ps and core words apart."""
+    def dev(flags, word, name):
+        return struct.pack('<8I', flags, 0, 0, 0, word, 0, 1 << 16, 0) + name.encode().ljust(16, b'\0')
+    devices = b''.join([dev(0x160000, 0x0, 'MCPU0_0'), dev(0x10, 0x0, 'X-V'), dev(0, 0x100, 'A'), dev(8, 0x108, 'B'),
+                        dev(0x10, 0x110, 'C'), dev(0x10, 0x1000000, 'D'), dev(0, 0x100, 'A2')])
+    props = [('name', b'pmgr\0'), ('compatible', b'pmgr1,t9999\0'), ('devices', devices)]
+    got = chk.ps_words(adt(node(props + [('ps-groups', b'\0' * 12)])))
+    assert got == {'cores': {0: [0]}, 'ps': {0: [0x100, 0x108]}, 'no_ps': {0: [0x110], 1: [0]}}, got
+    assert chk.ps_words(adt(node(props + [('ps-groups', b''), ('ps-regs', b'')]))) is None
+
+
 def drop_word(t):
     return re.sub(r'(t6030_ps_all\[\] = \{\s*0x0, )0x8, ', r'\1', t, count=1)
 
@@ -175,7 +193,69 @@ def adt_empty(t):
     return json.dumps(d)
 
 
-MUTATIONS = {'m3-gpu-word': (Path(chk.SOC) / 'sleep-t6030.h', m3_gpu_word),
+def words_drop(t):
+    return re.sub(r'(t8142_ps_all\[\] = \{[^}]*?)0x110, ', r'\1', t, count=1)
+
+
+def words_repeat(t):
+    return re.sub(r'(t8140_ps_aon_all\[\] = \{\s*)0x0, ', r'\g<1>0x0, 0x0, ', t, count=1)
+
+
+def words_extra(t):
+    return re.sub(r'(t8140_ps_aon_all\[\] = \{\s*)0x0, ', r'\g<1>0x0, 0x50, ', t, count=1)
+
+
+def t6050_drop(t):
+    return re.sub(r'\tT6050_W\(T6050_PS1, 0x00110\),[^\n]*\n', '', t, count=1)
+
+
+def t6050_block(t):
+    return re.sub(r'T6050_W\(T6050_PS_GPX, 0x00100\)', 'T6050_W(T6050_PS_GPX, 0x00180)', t, count=1)
+
+
+def t6050_no_ps(t):
+    return t.replace('\t{ SLEEP_REGION_WORD(T6050_PS0, 0x3b8), "DISPEXT3_GPL" },\n', '', 1)
+
+
+def t6050_macro(t):
+    return t.replace('T6050_W(T6050_PS_MEDIA, 0x00418)', 'T6050_X(T6050_PS_MEDIA, 0x00418)', 1)
+
+
+def words_adt(t):
+    d = json.loads(t)
+    d['boards']['j813']['ps']['0'].append('0x7f8')
+    return json.dumps(d)
+
+
+def t6050_core(t):
+    d = json.loads(t)
+    b = d['boards']['j716s']
+    b['cores'].setdefault('1', []).append(b['ps']['1'].pop(0))
+    return json.dumps(d)
+
+
+def words_known(t):
+    d = json.loads(t)
+    d['boards']['j700']['ps']['0'].append('0xc008')
+    return json.dumps(d)
+
+
+def words_board(t):
+    d = json.loads(t)
+    del d['boards']['j716c']
+    return json.dumps(d)
+
+
+MUTATIONS = {'words-drop': (Path(chk.SOC) / 'sleep.c', words_drop),
+             'words-repeat': (Path(chk.SOC) / 'sleep.c', words_repeat),
+             'words-extra': (Path(chk.SOC) / 'sleep.c', words_extra),
+             't6050-drop': (Path(chk.SOC) / 'sleep-t6050-common-power.inc', t6050_drop),
+             't6050-block': (Path(chk.SOC) / 'sleep-t6050-common-power.inc', t6050_block),
+             't6050-no-ps': (Path(chk.SOC) / 'sleep-t6050.h', t6050_no_ps),
+             't6050-macro': (Path(chk.SOC) / 'sleep-t6050-tables.h', t6050_macro),
+             'words-adt': (Path(chk.DATA), words_adt), 'words-known': (Path(chk.DATA), words_known),
+             'words-board': (Path(chk.DATA), words_board), 't6050-core': (Path(chk.DATA), t6050_core),
+             'm3-gpu-word': (Path(chk.SOC) / 'sleep-t6030.h', m3_gpu_word),
              'm3-gpu-prefix': (Path(chk.SOC) / 'sleep-t6030.h', m3_gpu_prefix),
              'named-define': (Path(chk.SOC) / 'sleep-t6020.h', named_define),
              'named-adt-word': (Path(chk.DATA), named_adt_word), 'named-board': (Path(chk.DATA), named_board),
@@ -194,12 +274,14 @@ def main():
     ap.add_argument('--mutation', choices=sorted(MUTATIONS))
     a = ap.parse_args()
     synthetic()
+    split()
     regenerate()
     root = ROOT
     if a.mutation:
         root = Path(tempfile.mkdtemp(prefix='sleep-adt-check-'))
         for rel in ({Path(chk.SOC) / h for h, *_ in chk.BINDINGS + chk.NAMED} |
-                    {Path(chk.SOC) / h for h, *_ in chk.ADT_PROFILES} | {Path(chk.DATA)}):
+                    {Path(chk.SOC) / h for h, *_ in chk.ADT_PROFILES + chk.ADT_WORDS} |
+                    {Path(chk.SOC) / h for h in ('sleep-t6050.h', 'sleep-t6050-common-power.inc')} | {Path(chk.DATA)}):
             (root / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(ROOT / rel, root / rel)
         rel, fn = MUTATIONS[a.mutation]
@@ -210,12 +292,13 @@ def main():
     errors, _, _ = chk.check(root)
     print('\n'.join(errors))
     assert not errors, 'a power-state list differs from the ADT'
-    assert len(chk.BINDINGS) >= 4 and len(chk.ADT_PROFILES) >= 2
+    assert len(chk.BINDINGS) >= 4 and len(chk.ADT_WORDS) >= 6 and len(chk.ADT_PROFILES) >= 2
     _, bound = chk.named(root)
+    assert {'T8152_PS_PMP', 'T8152_PS_AON_ATC0_USB', 'T8152_PS_AON_ATC0_USB_AON'} <= {d for _, d in bound}
     assert len(bound) >= 107, f'named words bound: {len(bound)}'
     t6030 = {d for h, d in bound if h == 'sleep-t6030.h'}
     assert len(t6030) >= 33 and 'T6030_PS_GPU_AFR' in t6030, f'T6030 named words bound: {len(t6030)}'
-    print(f'PASS: {len(chk.BINDINGS)} power-state lists and {len(bound)} named power-state words equal the ADT '
+    print(f'PASS: {len(chk.BINDINGS) + len(chk.ADT_WORDS)} power-state lists and {len(bound)} named power-state words equal the ADT '
           f'of their boards, {len(chk.ADT_PROFILES)} profiles read theirs from the ADT')
     return 0
 

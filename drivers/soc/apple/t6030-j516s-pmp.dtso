@@ -103,9 +103,16 @@
 				 * engine's soc-device record in the J516S ADT iop-pmp-nub
 				 * (apple,tunable-soc-device in t6030-j516s-pmp.dtso; record i is
 				 * device i + 1). Only ANE0 has the ACK flag (bit 1 of the record's
-				 * flags); the others are not acknowledged. No DVFS level is set:
-				 * the T6030 SOC-DEV-DVFS slots and FAB-VMAX levels are not in
-				 * that table.
+				 * flags); the others are not acknowledged.
+				 *
+				 * AVE, AVD and the scaler also make their performance requests.
+				 * In the J516S 27.2 ADT /arm-io/pmgr devices table, each engine's
+				 * power device (VENC_SYS, AVD_SYS, MSR) has a SOC-DEV-DVFS ordinal
+				 * (entry 0x120 + ordinal), and its -VMAX devices name the request:
+				 * main level 2 for VENC-SOC-VMAX, AVD-SOC-VMAX and MSR0-SOC-VMAX,
+				 * and class 0x21 level 2 for VENC-FAB-VMAX. JPG-FAB-VMAX names
+				 * class 0x15, which the report has no lane for, and ISP_SYS and
+				 * ANE_SYS have no -VMAX device, so those make no DVFS request.
 				 */
 				pmp_report_ane: report@5 {
 					/* ANE0, device 6, flags 0x3: the PMP acknowledges it */
@@ -127,32 +134,36 @@
 				};
 
 				pmp_report_venc: report@a {
-					/* AVE, device 11, flags 0x1 */
+					/* AVE, device 11, flags 0x1; VENC_SYS DVFS ordinal 8 */
 					compatible = "apple,t6000-pmp-v2-report-entry";
 					reg = <0xa>;
 					label = "pmp-venc-sys";
 					#power-domain-cells = <0>;
 					apple,no-ack;
+					apple,dvfs = <0x128 2>;
+					apple,dvfs-request-levels = <0x21 2>;
 					phandle = <0x107>;
 				};
 
 				pmp_report_avd: report@b {
-					/* AVD, device 12, flags 0x1 */
+					/* AVD, device 12, flags 0x1; AVD_SYS DVFS ordinal 7 */
 					compatible = "apple,t6000-pmp-v2-report-entry";
 					reg = <0xb>;
 					label = "pmp-avd-sys";
 					#power-domain-cells = <0>;
 					apple,no-ack;
+					apple,dvfs = <0x127 2>;
 					phandle = <0x108>;
 				};
 
 				pmp_report_msr: report@c {
-					/* MSR (the scaler), device 13, flags 0x1 */
+					/* MSR (the scaler), device 13, flags 0x1; MSR DVFS ordinal 0xf */
 					compatible = "apple,t6000-pmp-v2-report-entry";
 					reg = <0xc>;
 					label = "pmp-msr";
 					#power-domain-cells = <0>;
 					apple,no-ack;
+					apple,dvfs = <0x12f 2>;
 					phandle = <0x109>;
 				};
 

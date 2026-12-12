@@ -1571,11 +1571,7 @@ impl Slots {
                     self.scrub.waiter.store(true, Ordering::SeqCst);
                 }
                 if !self.scrub.is_scrubbing(k) {
-                    self.render.owner[k] = None;
-                    self.render.arena[k] = None;
-                    self.render.scrub_full[k] = true;
-                    self.render.last_full[k] = true;
-                    self.scrub.clear_clean(k);
+                    self.drop_pass_lease(k);
                 } else {
                     remaining = true;
                 }
@@ -1584,6 +1580,43 @@ impl Slots {
             }
         }
         remaining
+    }
+    /// Forgets the last owner of idle, displaced render pass slot `k`.
+    fn drop_pass_lease(&mut self, k: usize) {
+        self.render.owner[k] = None;
+        self.render.arena[k] = None;
+        self.render.scrub_full[k] = true;
+        self.render.last_full[k] = true;
+        self.scrub.clear_clean(k);
+    }
+    /// Releases the leases of VM `vm_id`, which has no render left, on the render pass slots
+    /// `slots`, so that the arena backing them can go while the VM stays open. A lease may go in
+    /// the state [`Self::reclaim_closed`] needs. Returns `false`, and releases nothing, if one
+    /// may not yet.
+    pub(crate) fn release_idle_passes(
+        &mut self,
+        vm_id: u64,
+        slots: core::ops::Range<usize>,
+    ) -> bool {
+        let owns = |lease: &Option<Arc<super::vm::VmState>>| {
+            lease.as_ref().is_some_and(|vm| vm.id == vm_id)
+        };
+        for k in slots.clone() {
+            let idle = self.pass_busy & (1u64 << k) == 0
+                && self.render.lifetime.available(k)
+                && self.render.pending_owner[k].is_none()
+                && self.render.pending_arena[k].is_none()
+                && !self.scrub.is_scrubbing(k);
+            if owns(&self.render.pending_owner[k]) || (owns(&self.render.owner[k]) && !idle) {
+                return false;
+            }
+        }
+        for k in slots {
+            if owns(&self.render.owner[k]) {
+                self.drop_pass_lease(k);
+            }
+        }
+        true
     }
     /// Compute units published and not yet retired.
     pub(crate) fn compute_published(&self) -> u32 {
