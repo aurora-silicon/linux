@@ -656,6 +656,11 @@ ASAHI_TESTS = {
         mutations('--mutation', ('drop-feature', 'drop-file-admit', 'drop-prepare',
                                  'drop-commit', 'drop-fail', 'drop-scope-walk',
                                  'drop-empty-scope-recheck'), []),
+    'g18-ordered-fragment-barriers-tests.py': [([], PASS)] +
+        mutations('--mutation', ('drop-fragment-barriers', 'drop-ordered-fragment-barriers',
+                                 'drop-ordered-partial-renders', 'drop-command-flag',
+                                 'drop-application-flag', 'wrong-flag-bit',
+                                 'wrong-feature-bit'), []),
     'g16-t6030-mesh-workgroups-tests.py': [([], PASS)] +
         mutations('--mutation', ('zero-t6030', 'drop-forward'), []),
     'g16-t8122-mesh-workgroups-tests.py': [([], PASS)] +
