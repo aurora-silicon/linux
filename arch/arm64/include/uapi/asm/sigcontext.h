@@ -78,7 +78,7 @@ struct fpsimd_context {
 	struct _aarch64_ctx head;
 	__u32 fpsr;
 	__u32 fpcr;
-	__uint128_t vregs[32];
+	__u128 vregs[32];
 };
 
 /*
@@ -160,6 +160,33 @@ struct tpidr2_context {
 };
 
 /* FPMR context */
+/*
+ * Aurora: Apple AFPCR_EL0 (DAZ in bit 0, FTZ in bit 1) of a thread with the
+ * x86 floating-point mode on (PR_AURORA_SET_X86_FP). sigreturn restores it.
+ */
+#define APPLE_AFPCR_MAGIC	0x41465043
+
+struct apple_afpcr_context {
+	struct _aarch64_ctx head;
+	__u64 afpcr;
+};
+
+/*
+ * Aurora: Apple AMX register file (8 X, 8 Y and 64 Z rows of 64 bytes) of a
+ * thread that was between AMX SET and CLR when the signal arrived. The
+ * handler starts with AMX clear and may use it; sigreturn reloads regs and
+ * leaves the thread SET again if APPLE_AMX_SIG_SET is in flags.
+ */
+#define APPLE_AMX_MAGIC		0x414d5831
+#define APPLE_AMX_SIG_SET	(1 << 0)
+
+struct apple_amx_context {
+	struct _aarch64_ctx head;
+	__u32 flags;
+	__u32 __reserved;
+	__u8 regs[5120];
+};
+
 #define FPMR_MAGIC	0x46504d52
 
 struct fpmr_context {
@@ -266,8 +293,8 @@ struct gcs_context {
  *	-	----				-----------
  *	REGS					the entire SVE context
  *
- *	ZREGS	__uint128_t[SVE_NUM_ZREGS][vq]	all Z-registers
- *	ZREG	__uint128_t[vq]			individual Z-register Zn
+ *	ZREGS	__u128[SVE_NUM_ZREGS][vq]	all Z-registers
+ *	ZREG	__u128[vq]			individual Z-register Zn
  *
  *	PREGS	uint16_t[SVE_NUM_PREGS][vq]	all P-registers
  *	PREG	uint16_t[vq]			individual P-register Pn

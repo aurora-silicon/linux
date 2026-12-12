@@ -30,6 +30,8 @@
 #include <linux/elf.h>
 #include <linux/rseq.h>
 
+#include <asm/apple_cpufeature.h>
+#include <asm/apple_amx.h>
 #include <asm/compat.h>
 #include <asm/cpufeature.h>
 #include <asm/debug-monitors.h>
@@ -560,6 +562,42 @@ static int gpr_get(struct task_struct *target,
 	return membuf_write(&to, uregs, sizeof(*uregs));
 }
 
+static void update_syscall_orig_x0_after_ptrace(struct task_struct *target)
+{
+	struct pt_regs *regs = task_pt_regs(target);
+	struct kernel_siginfo *info = target->last_siginfo;
+
+	/*
+	 * Skip the update for NO_SYSCALL (set either by the user or the
+	 * tracer), as regs[0] holds the return value (see the comment in
+	 * el0_svc_common()) and can be unwound using syscall_rollback().
+	 */
+	if (regs->syscallno == NO_SYSCALL)
+		return;
+
+	/* We should only be called when target is in a ptrace stop */
+	if (WARN_ON_ONCE(!info))
+		return;
+
+	/*
+	 * For compat tasks, orig_r0 is provided directly through GPR index
+	 * 17.
+	 */
+	if (is_compat_thread(task_thread_info(target)))
+		return;
+
+	/*
+	 * Don't update orig_x0 for a syscall-exit-stop, as x0 now contains the
+	 * return value of the system call.
+	 */
+	if ((info->si_code & ~0x80) == SIGTRAP &&
+	    target->ptrace_message == PTRACE_EVENTMSG_SYSCALL_EXIT) {
+		return;
+	}
+
+	regs->orig_x0 = regs->regs[0];
+}
+
 static int gpr_set(struct task_struct *target, const struct user_regset *regset,
 		   unsigned int pos, unsigned int count,
 		   const void *kbuf, const void __user *ubuf)
@@ -575,6 +613,14 @@ static int gpr_set(struct task_struct *target, const struct user_regset *regset,
 		return -EINVAL;
 
 	task_pt_regs(target)->user_regs = newregs;
+
+	/*
+	 * Keep orig_x0 authoritative so that seccomp (via
+	 * syscall_get_arguments()), audit and the restart path all see the same
+	 * first argument the syscall is dispatched with, even if it has been
+	 * updated by a tracer.
+	 */
+	update_syscall_orig_x0_after_ptrace(target);
 	return 0;
 }
 
@@ -753,6 +799,12 @@ static int system_call_set(struct task_struct *target,
 		return ret;
 
 	task_pt_regs(target)->syscallno = syscallno;
+
+	/*
+	 * Re-sync orig_x0 in case the syscall number has been changed
+	 * from NO_SYSCALL.
+	 */
+	update_syscall_orig_x0_after_ptrace(target);
 	return ret;
 }
 
@@ -801,7 +853,7 @@ static void sve_init_header_from_task(struct user_sve_header *header,
 	if (active)
 		header->size = SVE_PT_SIZE(vq, header->flags);
 	else
-		header->size = sizeof(header);
+		header->size = sizeof(*header);
 	header->max_size = SVE_PT_SIZE(sve_vq_from_vl(header->max_vl),
 				      SVE_PT_REGS_SVE);
 }
@@ -837,7 +889,7 @@ static int sve_get_common(struct task_struct *target,
 	 * from the other mode to userspace.
 	 */
 	if (header.size == sizeof(header))
-		return 0;
+		return to.left;
 
 	switch ((header.flags & SVE_PT_REGS_MASK)) {
 	case SVE_PT_REGS_FPSIMD:
@@ -1514,6 +1566,92 @@ static int poe_set(struct task_struct *target, const struct
 }
 #endif
 
+#ifdef CONFIG_ARM64_APPLE_X86_FP
+static int apple_afpcr_active(struct task_struct *target,
+			      const struct user_regset *regset)
+{
+	return apple_afp_enabled(target) ? regset->n : 0;
+}
+
+static int apple_afpcr_get(struct task_struct *target,
+			   const struct user_regset *regset,
+			   struct membuf to)
+{
+	if (!alternative_has_cap_unlikely(ARM64_HAS_AFP_APPLE))
+		return -EINVAL;
+
+	return membuf_store(&to, apple_afp_read_afpcr(target));
+}
+
+static int apple_afpcr_set(struct task_struct *target,
+			   const struct user_regset *regset, unsigned int pos,
+			   unsigned int count, const void *kbuf,
+			   const void __user *ubuf)
+{
+	u64 afpcr;
+	int ret;
+
+	if (!alternative_has_cap_unlikely(ARM64_HAS_AFP_APPLE))
+		return -EINVAL;
+
+	afpcr = apple_afp_read_afpcr(target);
+	ret = user_regset_copyin(&pos, &count, &kbuf, &ubuf, &afpcr, 0, -1);
+	if (ret)
+		return ret;
+
+	apple_afp_write_afpcr(target, afpcr);
+	return 0;
+}
+#endif
+
+#ifdef CONFIG_ARM64_APPLE_AMX
+static int apple_amx_active(struct task_struct *target,
+			    const struct user_regset *regset)
+{
+	return apple_amx_regset_active(target) ? regset->n : 0;
+}
+
+static int apple_amx_regs_get(struct task_struct *target,
+			      const struct user_regset *regset,
+			      struct membuf to)
+{
+	struct user_apple_amx *u;
+	int ret;
+
+	u = kmalloc(sizeof(*u), GFP_KERNEL);
+	if (!u)
+		return -ENOMEM;
+
+	ret = apple_amx_regset_get(target, u);
+	if (!ret)
+		ret = membuf_write(&to, u, sizeof(*u));
+	kfree(u);
+	return ret;
+}
+
+static int apple_amx_regs_set(struct task_struct *target,
+			      const struct user_regset *regset,
+			      unsigned int pos, unsigned int count,
+			      const void *kbuf, const void __user *ubuf)
+{
+	struct user_apple_amx *u;
+	int ret;
+
+	u = kmalloc(sizeof(*u), GFP_KERNEL);
+	if (!u)
+		return -ENOMEM;
+
+	ret = apple_amx_regset_get(target, u);
+	if (!ret)
+		ret = user_regset_copyin(&pos, &count, &kbuf, &ubuf, u, 0,
+					 sizeof(*u));
+	if (!ret)
+		ret = apple_amx_regset_set(target, u);
+	kfree(u);
+	return ret;
+}
+#endif
+
 #ifdef CONFIG_ARM64_GCS
 static void task_gcs_to_user(struct user_gcs *user_gcs,
 			     const struct task_struct *target)
@@ -1608,6 +1746,12 @@ enum aarch64_regset {
 #endif
 #ifdef CONFIG_ARM64_GCS
 	REGSET_GCS,
+#endif
+#ifdef CONFIG_ARM64_APPLE_X86_FP
+	REGSET_APPLE_AFPCR,
+#endif
+#ifdef CONFIG_ARM64_APPLE_AMX
+	REGSET_APPLE_AMX,
 #endif
 };
 
@@ -1786,6 +1930,28 @@ static const struct user_regset aarch64_regsets[] = {
 		.align = sizeof(u64),
 		.regset_get = gcs_get,
 		.set = gcs_set,
+	},
+#endif
+#ifdef CONFIG_ARM64_APPLE_X86_FP
+	[REGSET_APPLE_AFPCR] = {
+		USER_REGSET_NOTE_TYPE(AURORA_APPLE_AFPCR),
+		.n = 1,
+		.size = sizeof(u64),
+		.align = sizeof(u64),
+		.active = apple_afpcr_active,
+		.regset_get = apple_afpcr_get,
+		.set = apple_afpcr_set,
+	},
+#endif
+#ifdef CONFIG_ARM64_APPLE_AMX
+	[REGSET_APPLE_AMX] = {
+		USER_REGSET_NOTE_TYPE(AURORA_APPLE_AMX),
+		.n = sizeof(struct user_apple_amx) / sizeof(u64),
+		.size = sizeof(u64),
+		.align = sizeof(u64),
+		.active = apple_amx_active,
+		.regset_get = apple_amx_regs_get,
+		.set = apple_amx_regs_set,
 	},
 #endif
 };
@@ -2379,7 +2545,7 @@ static int report_syscall_entry(struct pt_regs *regs)
 	int regno, ret;
 
 	saved_reg = ptrace_save_reg(regs, PTRACE_SYSCALL_ENTER, &regno);
-	ret = ptrace_report_syscall_entry(regs);
+	ret = !ptrace_report_syscall_permit_entry(regs);
 	if (ret)
 		forget_syscall(regs);
 	regs->regs[regno] = saved_reg;
@@ -2420,7 +2586,7 @@ int syscall_trace_enter(struct pt_regs *regs)
 	}
 
 	/* Do the secure computing after ptrace; failures should be fast. */
-	if (secure_computing() == -1)
+	if (!seccomp_permit_syscall())
 		return NO_SYSCALL;
 
 	if (test_thread_flag(TIF_SYSCALL_TRACEPOINT))
@@ -2497,7 +2663,14 @@ static int valid_compat_regs(struct user_pt_regs *regs)
 
 static int valid_native_regs(struct user_pt_regs *regs)
 {
-	regs->pstate &= ~SPSR_EL1_AARCH64_RES0_BITS;
+	u64 res0 = SPSR_EL1_AARCH64_RES0_BITS;
+
+	/* Apple's x86 parity and adjust flags live in bits 27:26 */
+	if (IS_ENABLED(CONFIG_ARM64_APPLE_X86_FLAGS) &&
+	    alternative_has_cap_unlikely(ARM64_HAS_APFLG_APPLE))
+		res0 &= ~(PSR_APPLE_PF_BIT | PSR_APPLE_AF_BIT);
+
+	regs->pstate &= ~res0;
 
 	if (user_mode(regs) && !(regs->pstate & PSR_MODE32_BIT) &&
 	    (regs->pstate & PSR_D_BIT) == 0 &&

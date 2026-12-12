@@ -7,6 +7,7 @@ use kernel::{
     dma::Coherent,
     prelude::*,
     sync::{
+        aref::ARef,
         atomic::{Atomic, Relaxed},
         Arc, //
     },
@@ -61,7 +62,7 @@ pub struct SourceRing {
 impl SourceRing {
     /// Wraps a coherent allocation as the source ring.
     pub fn new(buf: Coherent<[u8]>) -> Self {
-        let iova = buf.dma_handle();
+        let iova = buf.dma_address();
         Self { buf, iova }
     }
 
@@ -131,6 +132,53 @@ pub trait AOP: Send + Sync {
     /// port, with `EBUSY` when the bound ring is smaller than `size`, and with `EIO` after a
     /// binding whose outcome is unknown.
     fn source_ring(&self, dev: &Device<Bound>, size: usize) -> Result<Arc<SourceRing>>;
+    /// A host ring of `size` bytes allocated on and mapped through `dev`, the audio child, and
+    /// handed to the firmware by `bind(iova, size)` on first use; then shared for the rest of
+    /// the AOP's lifetime, like [`AOP::source_ring`], whose binding goes over the setup port.
+    /// `bind` runs with the ring binding held, so it must not ask for a ring itself. Fails as
+    /// [`AOP::source_ring`] does, without its setup-port requirement.
+    fn bound_ring(
+        &self,
+        dev: &Device<Bound>,
+        size: usize,
+        bind: &mut dyn FnMut(u64, u64) -> Result<()>,
+    ) -> Result<Arc<SourceRing>>;
+    /// Whether [`AOP::epic_command`] can be sent to this firmware.
+    fn has_epic_commands(&self) -> bool {
+        false
+    }
+    /// Sends an EPIC command: a request whose bytes describe a transfer the firmware makes
+    /// itself, such as the address and length of a buffer from [`AOP::shared_buffer`].
+    /// `inline_len` is the number of bytes of `msg_bytes` the header announces as the command's
+    /// arguments. The firmware answers with the command's subtype with bit 7 set; the reply's
+    /// return code and up to `ret_len` bytes after it are returned.
+    fn epic_command(
+        &self,
+        _svc: &EPICService,
+        _subtype: u16,
+        _msg_bytes: &[u8],
+        _inline_len: u32,
+        _ret_len: usize,
+    ) -> Result<(u32, KVec<u8>)> {
+        Err(EOPNOTSUPP)
+    }
+    /// A buffer holding `contents`, mapped through the AOP's own IOMMU stream so that the
+    /// firmware can read it at its DMA address. The caller keeps it for as long as the firmware
+    /// may use it, and drops it before its own device unbinds.
+    fn shared_buffer(&self, _contents: &[u8]) -> Result<Coherent<[u8]>> {
+        Err(EOPNOTSUPP)
+    }
+    /// The service the firmware announced as `name`, when it has a device.
+    fn service(&self, _name: &[u8]) -> Option<EPICService> {
+        None
+    }
+    /// Makes `svc` a wake source while `dev` may wake the system (its `power/wakeup`): through
+    /// suspend-to-idle the service's endpoint keeps running and the firmware is not told that the
+    /// AP is idle, so the service's reports reach their listener while the system sleeps.
+    /// `None` ends it. One service at a time; another service's request fails with `EBUSY`.
+    fn set_sleep_wake(&self, _svc: &EPICService, _dev: Option<ARef<Device>>) -> Result {
+        Err(EOPNOTSUPP)
+    }
     /// Internal method to detach the device.
     fn remove(&self);
 }

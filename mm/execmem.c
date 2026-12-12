@@ -20,6 +20,7 @@
 #include <asm/tlbflush.h>
 
 #include "internal.h"
+#include "vmalloc.h"
 
 static struct execmem_info *execmem_info __ro_after_init;
 static struct execmem_info default_execmem_info __ro_after_init;
@@ -34,6 +35,16 @@ static void *execmem_vmalloc(struct execmem_range *range, size_t size,
 	unsigned long start = range->start;
 	unsigned long end = range->end;
 	void *p;
+
+#ifdef CONFIG_EXECMEM_CONFINE
+	/*
+	 * Confined ranges draw their physical backing from a fixed window
+	 * rather than from arbitrary buddy pages, so that every executable
+	 * physical page stays inside a CTXR-enrolled region.
+	 */
+	if (range->flags & EXECMEM_CONFINE)
+		return execmem_confine_alloc(range, size, pgprot, vm_flags);
+#endif
 
 	if (kasan)
 		vm_flags |= VM_DEFER_KMEMLEAK;
@@ -501,6 +512,11 @@ void execmem_free(void *ptr)
 	 * supported by vmalloc.
 	 */
 	WARN_ON(in_interrupt());
+
+#ifdef CONFIG_EXECMEM_CONFINE
+	if (execmem_confine_free(ptr))
+		return;
+#endif
 
 	if (!execmem_cache_free(ptr))
 		vfree(ptr);

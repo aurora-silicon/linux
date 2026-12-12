@@ -33,6 +33,18 @@ config RESET_APPLE_CIO
 	  before the USB4/Thunderbolt host routers inside them can be brought
 	  up by the thunderbolt driver.
 
+config RESET_APPLE_CIO_KUNIT_TEST
+	bool "KUnit tests for the Apple CIO reset driver" if !KUNIT_ALL_TESTS
+	depends on RESET_APPLE_CIO=y && KUNIT=y && OF_DYNAMIC
+	default KUNIT_ALL_TESTS
+	help
+	  Run the deassert sequence of every CIO register layout against a
+	  modelled request/busy register, including busy waits, timeouts and
+	  write errors. Also probe a pmgr-child controller from a test device
+	  tree fragment and check that the reset core refuses reset ids past
+	  the number of ports. No hardware is accessed; only useful for kernel
+	  developers.
+
 config RESET_ASPEED
 	tristate "ASPEED Reset Driver"
 	depends on ARCH_ASPEED || COMPILE_TEST
@@ -93,6 +105,17 @@ config RESET_EIC7700
 	  specific to ESWIN SoCs and should only be enabled if using such hardware.
 	  The driver supports eic7700 series chips and provides functionality for
 	  asserting and deasserting resets on the chip.
+
+config RESET_EIC7700_HSP
+	tristate "EIC7700 HSP Reset controller"
+	depends on ARCH_ESWIN || COMPILE_TEST
+	select AUXILIARY_BUS
+	help
+	  This enables the HSP reset controller driver for ESWIN SoCs. This
+	  driver is specific to ESWIN SoCs and should only be enabled if using
+	  such hardware.
+	  The driver supports EIC7700 series chips and provides functionality
+	  for asserting and deasserting resets on the chip.
 
 config RESET_EYEQ
 	bool "Mobileye EyeQ reset controller"
@@ -310,6 +333,19 @@ config RESET_SKY1
 	select REGMAP_MMIO
 	help
 	  This enables the reset controller for Cix Sky1.
+
+config RESET_SKY1_AUDSS
+	tristate "Cix Sky1 Audio Subsystem reset controller"
+	depends on ARCH_CIX || COMPILE_TEST
+	select AUXILIARY_BUS
+	default CLK_SKY1_AUDSS
+	help
+	  Support for block-level software reset lines in the Cix Sky1
+	  Audio Subsystem (AUDSS) Clock and Reset Unit. Sixteen reset
+	  outputs for audio peripherals are controlled through the CRU
+	  register map. The driver binds as an auxiliary device from
+	  the AUDSS clock driver. Say M or Y here if you want to build
+	  this driver.
 
 config RESET_SOCFPGA
 	bool "SoCFPGA Reset Driver" if COMPILE_TEST && (!ARM || !ARCH_INTEL_SOCFPGA)

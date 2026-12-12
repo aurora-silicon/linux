@@ -32,11 +32,26 @@ properties:
   '#sound-dai-cells':
     const: 0
 
+  cirrus,ring-sense-detect:
+    description:
+      Take headset plug and unplug from the ring sense input, with tip sense
+      masked. Set this where the jack's ring sense switch reports the plug.
+      Without it, plug detection uses tip sense.
+    type: boolean
+
+  cirrus,sleep-quiesce:
+    type: boolean
+    description:
+      Quiesce the codec paths before asserting reset for firmware sleep.
+
 required:
   - compatible
   - reg
 
-additionalProperties: false
+allOf:
+  - $ref: dai-common.yaml#
+
+unevaluatedProperties: false
 
 examples:
   - |
@@ -52,5 +67,6 @@ examples:
           reset-gpios = <&pinctrl_nub 4 GPIO_ACTIVE_LOW>;
           interrupts-extended = <&pinctrl_ap 180 IRQ_TYPE_LEVEL_LOW>;
           #sound-dai-cells = <0>;
+          cirrus,ring-sense-detect;
       };
     };

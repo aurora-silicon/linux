@@ -360,6 +360,12 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(disp_fe);
+		/* This power-state dependency is inverted from other devices.
+		 * It might be and error in Apple's device tree. Their "dcp"
+		 * node uses the virtual "DISP-CPU-V" power-state as
+		 * "power-gate" which depends on both ps_disp_fe and
+		 * ps_disp_cpu.
+		 */
 		power-domains = <&DIE_NODE(ps_disp_cpu)>;
 		apple,min-state = <4>;
 	};
@@ -371,6 +377,7 @@
 		#reset-cells = <0>;
 		label = DIE_LABEL(disp_cpu);
 		power-domains = <&DIE_NODE(ps_disp_sys)>;
+		apple,min-state = <4>;
 	};
 
 	DIE_NODE(ps_spi0): power-controller@2a8 {
@@ -831,6 +838,7 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(ane_sys);
+		apple,no-auto-pm;
 		power-domains = <&DIE_NODE(ps_afnc5_lw0)>, <&DIE_NODE(ps_afnc6_lw0)>;
 	};
 
@@ -912,6 +920,7 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(ane_cpu);
+		apple,no-auto-pm;
 		power-domains = <&DIE_NODE(ps_ane_sys)>;
 	};
 
@@ -1050,6 +1059,7 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(aic);
+		apple,always-on; /* Core device */
 	};
 
 	DIE_NODE(ps_dwi): power-controller@108 {
@@ -1900,6 +1910,7 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(pmp);
+		apple,always-on;
 	};
 
 	DIE_NODE(ps_pms_sram): power-controller@560 {
@@ -1908,6 +1919,7 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(pms_sram);
+		apple,always-on;
 	};
 
 	DIE_NODE(ps_atc0_cio_pcie): power-controller@598 {

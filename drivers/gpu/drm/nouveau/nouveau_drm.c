@@ -153,22 +153,6 @@ nouveau_name(struct drm_device *dev)
 		return nouveau_platform_name(to_platform_device(dev->dev));
 }
 
-static inline bool
-nouveau_cli_work_ready(struct dma_fence *fence)
-{
-	unsigned long flags;
-	bool ret = true;
-
-	dma_fence_lock_irqsave(fence, flags);
-	if (!dma_fence_is_signaled_locked(fence))
-		ret = false;
-	dma_fence_unlock_irqrestore(fence, flags);
-
-	if (ret == true)
-		dma_fence_put(fence);
-	return ret;
-}
-
 static void
 nouveau_cli_work(struct work_struct *w)
 {
@@ -176,9 +160,25 @@ nouveau_cli_work(struct work_struct *w)
 	struct nouveau_cli_work *work, *wtmp;
 	mutex_lock(&cli->lock);
 	list_for_each_entry_safe(work, wtmp, &cli->worker, head) {
-		if (!work->fence || nouveau_cli_work_ready(work->fence)) {
+		struct dma_fence *fence = work->fence;
+
+		if (!fence || dma_fence_is_signaled(fence)) {
+			if (fence) {
+				unsigned long flags;
+
+				/*
+				 * Because fence can still be in the process of
+				 * processing the callback list, and the
+				 * callback references the work we are about to
+				 * free, we need to sync with the callback
+				 * processing before freeing the work.
+				 */
+				dma_fence_lock_irqsave(fence, flags);
+				dma_fence_unlock_irqrestore(fence, flags);
+			}
 			list_del(&work->head);
 			work->func(work);
+			dma_fence_put(fence);
 		}
 	}
 	mutex_unlock(&cli->lock);
@@ -329,6 +329,14 @@ static void
 nouveau_accel_ce_fini(struct nouveau_drm *drm)
 {
 	nouveau_channel_idle(drm->cechan);
+	/*
+	 * TTM copies run on drm->ttm.chan, which is the CE channel or the
+	 * kernel GR channel; both are deleted from here on. nouveau_ttm_fini()
+	 * still evicts the BOs left in VRAM afterwards, so fall back to CPU
+	 * copies rather than leave TTM a freed channel.
+	 */
+	drm->ttm.move = NULL;
+	drm->ttm.chan = NULL;
 	nvif_object_dtor(&drm->ttm.copy);
 	nouveau_channel_del(&drm->cechan);
 }
@@ -576,6 +584,28 @@ nouveau_parent = {
 	.errorf = nouveau_drm_errorf,
 };
 
+/*
+ * Channels of clients whose files are still open must go while the fence
+ * context exists: idling and deleting a channel emits a fence and calls the
+ * fence context's hooks, which nouveau_accel_fini() frees along with
+ * drm->fence. A hot-unplug with a GPU client still running gets here with
+ * such channels.
+ */
+static void
+nouveau_drm_clients_abi16_fini(struct nouveau_drm *drm)
+{
+	struct nouveau_cli *cli;
+
+	mutex_lock(&drm->clients_lock);
+	list_for_each_entry(cli, &drm->clients, head) {
+		mutex_lock(&cli->mutex);
+		if (cli->abi16)
+			nouveau_abi16_fini(cli->abi16);
+		mutex_unlock(&cli->mutex);
+	}
+	mutex_unlock(&drm->clients_lock);
+}
+
 static void
 nouveau_drm_device_fini(struct nouveau_drm *drm)
 {
@@ -585,6 +615,7 @@ nouveau_drm_device_fini(struct nouveau_drm *drm)
 	if (nouveau_pmops_runtime()) {
 		pm_runtime_get_sync(dev->dev);
 		pm_runtime_forbid(dev->dev);
+		pm_runtime_dont_use_autosuspend(dev->dev);
 	}
 
 	nouveau_led_fini(dev);
@@ -597,6 +628,7 @@ nouveau_drm_device_fini(struct nouveau_drm *drm)
 		nouveau_display_fini(dev, false, false);
 	nouveau_display_destroy(dev);
 
+	nouveau_drm_clients_abi16_fini(drm);
 	nouveau_accel_fini(drm);
 	nouveau_bios_takedown(dev);
 
@@ -612,10 +644,6 @@ nouveau_drm_device_fini(struct nouveau_drm *drm)
 	mutex_lock(&drm->clients_lock);
 	list_for_each_entry_safe(cli, temp_cli, &drm->clients, head) {
 		list_del(&cli->head);
-		mutex_lock(&cli->mutex);
-		if (cli->abi16)
-			nouveau_abi16_fini(cli->abi16);
-		mutex_unlock(&cli->mutex);
 		nouveau_cli_fini(cli);
 		kfree(cli);
 	}
@@ -632,7 +660,7 @@ nouveau_drm_device_init(struct nouveau_drm *drm)
 	struct drm_device *dev = drm->dev;
 	int ret;
 
-	drm->sched_wq = alloc_workqueue("nouveau_sched_wq_shared", 0,
+	drm->sched_wq = alloc_workqueue("nouveau_sched_wq_shared", WQ_PERCPU,
 					WQ_MAX_ACTIVE);
 	if (!drm->sched_wq)
 		return -ENOMEM;
@@ -959,6 +987,9 @@ nouveau_do_suspend(struct nouveau_drm *drm, bool runtime)
 
 	NV_DEBUG(drm, "evicting buffers...\n");
 
+	if (nvxx_fb(drm) && nvxx_fb(drm)->ram)
+		gp100_ram_idle_touch(nvxx_fb(drm)->ram);
+
 	man = ttm_manager_type(&drm->ttm.bdev, TTM_PL_VRAM);
 	ttm_resource_manager_evict_all(&drm->ttm.bdev, man);
 
@@ -1148,10 +1179,23 @@ nouveau_pmops_runtime_suspend(struct device *dev)
 {
 	struct pci_dev *pdev = to_pci_dev(dev);
 	struct nouveau_drm *drm = pci_get_drvdata(pdev);
+	struct nvif_device *nvif = &drm->client.device;
 	int ret;
 
 	if (!nouveau_pmops_runtime()) {
 		pm_runtime_forbid(dev);
+		return -EBUSY;
+	}
+
+	// Check if the GPU itself is ready for runtime suspend, otherwise mark as busy and check
+	// again in a bit.
+	ret = nvif_device_gcx_ready(nvif);
+	if (ret < 0) {
+		NV_ERROR(drm, "Failed to query GCX readiness (returned %d)\n", ret);
+		return -EBUSY;
+	} else if (!(ret & NV_DEVICE_GCOFF_READY)) {
+		NV_DEBUG(drm, "GPU isn't ready for suspend yet, delaying...\n");
+		pm_runtime_mark_last_busy(dev);
 		return -EBUSY;
 	}
 
@@ -1209,7 +1253,6 @@ nouveau_pmops_runtime_idle(struct device *dev)
 		return -EBUSY;
 	}
 
-	pm_runtime_mark_last_busy(dev);
 	pm_runtime_autosuspend(dev);
 	/* we don't want the main rpm_idle to call suspend - we want to autosuspend */
 	return 1;
@@ -1251,10 +1294,8 @@ nouveau_drm_open(struct drm_device *dev, struct drm_file *fpriv)
 	mutex_unlock(&drm->clients_lock);
 
 done:
-	if (ret && cli) {
-		nouveau_cli_fini(cli);
+	if (ret && cli)
 		kfree(cli);
-	}
 
 	pm_runtime_mark_last_busy(dev->dev);
 	pm_runtime_put_autosuspend(dev->dev);
@@ -1364,7 +1405,6 @@ static struct drm_driver
 driver_stub = {
 	.driver_features = DRIVER_GEM |
 			   DRIVER_SYNCOBJ | DRIVER_SYNCOBJ_TIMELINE |
-			   DRIVER_GEM_GPUVA |
 			   DRIVER_MODESET |
 			   DRIVER_RENDER,
 	.open = nouveau_drm_open,

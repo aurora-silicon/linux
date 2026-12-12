@@ -70,6 +70,13 @@ properties:
       IOVA window the AOP may use for this device's audio buffers, expressed
       as a base followed by its size.
 
+  apple,hpai-indicator:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      Internal display controller that confirms the kernel-owned indicator
+      before the microphone array begins capture. Without it the array
+      captures without a display indicator.
+
   "#sound-dai-cells":
     const: 1
     description:
@@ -82,10 +89,20 @@ properties:
       Chassis identifier used to name the sound card, matching the
       apple,aop-audio convention.
 
+  mic-supply:
+    description:
+      The microphone array's power rail, switched on around each capture.
+
   apple,machine-kind:
     $ref: /schemas/types.yaml#/definitions/string
     description:
       Human-readable machine name used in the sound card's description.
+
+  apple,lpai-indicator:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      Internal display controller that confirms the kernel-owned indicator
+      before the low-power microphone begins capture.
 
 required:
   - compatible

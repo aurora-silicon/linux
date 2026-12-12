@@ -25,7 +25,6 @@
 #include <linux/init.h>
 #include <linux/backing-dev.h>
 #include <linux/task_io_accounting_ops.h>
-#include <linux/blkdev.h>
 #include <linux/mpage.h>
 #include <linux/rmap.h>
 #include <linux/percpu.h>
@@ -58,6 +57,9 @@
  * Estimate write bandwidth or update dirty limit at 200ms intervals.
  */
 #define BANDWIDTH_INTERVAL	max(HZ/5, 1)
+#define WB_FAST_BW_INTERVAL	max(BANDWIDTH_INTERVAL / 4, 1)
+#define WB_FAST_BW_MIN_PAGES	MB_TO_PAGES(8UL)
+#define WB_IDLE_BW_MIN_PAGES	MB_TO_PAGES(4UL)
 
 #define RATELIMIT_CALC_SHIFT	10
 
@@ -583,16 +585,6 @@ static inline void __wb_writeout_add(struct bdi_writeback *wb, long nr)
 		wb_domain_writeout_add(cgdom, wb_memcg_completions(wb),
 				       wb->bdi->max_prop_frac, nr);
 }
-
-void wb_writeout_inc(struct bdi_writeback *wb)
-{
-	unsigned long flags;
-
-	local_irq_save(flags);
-	__wb_writeout_add(wb, 1);
-	local_irq_restore(flags);
-}
-EXPORT_SYMBOL_GPL(wb_writeout_inc);
 
 /*
  * On idle system, we can be called long after we scheduled because we use
@@ -1230,6 +1222,7 @@ static void wb_update_write_bandwidth(struct bdi_writeback *wb,
 	const unsigned long period = roundup_pow_of_two(3 * HZ);
 	unsigned long avg = wb->avg_write_bandwidth;
 	unsigned long old = wb->write_bandwidth;
+	unsigned long written_delta;
 	u64 bw;
 
 	/*
@@ -1242,13 +1235,40 @@ static void wb_update_write_bandwidth(struct bdi_writeback *wb,
 	 * @written may have decreased due to folio_redirty_for_writepage().
 	 * Avoid underflowing @bw calculation.
 	 */
-	bw = written - min(written, wb->written_stamp);
-	bw *= HZ;
+	written_delta = written - min(written, wb->written_stamp);
+	bw = (u64)written_delta * HZ;
 	if (unlikely(elapsed > period)) {
+		/*
+		 * Ignore tiny post-idle metadata/log flushes so a fast storage
+		 * device does not collapse its learned bandwidth to near-zero.
+		 */
+		if (written_delta < WB_IDLE_BW_MIN_PAGES)
+			return;
 		bw = div64_ul(bw, elapsed);
 		avg = bw;
 		goto out;
 	}
+
+	/*
+	 * Completed writeback throughput directly proves a lower bound on
+	 * sustainable device speed. On fast NVMe drives, ramp upward quickly
+	 * when a meaningful burst completes faster than a cold or stale
+	 * estimate, while keeping full low-pass smoothing on downward moves.
+	 */
+	if (written_delta >= WB_FAST_BW_MIN_PAGES) {
+		unsigned long inst_bw = min_t(u64, div64_ul(bw, elapsed),
+					      ULONG_MAX);
+
+		if (inst_bw > old) {
+			unsigned long bw_ul = inst_bw - ((inst_bw - old) >> 2);
+
+			bw = bw_ul;
+			if (avg < bw_ul)
+				avg = bw_ul - ((bw_ul - avg) >> 2);
+			goto out;
+		}
+	}
+
 	bw += (u64)wb->write_bandwidth * (period - elapsed);
 	bw >>= ilog2(period);
 
@@ -1445,6 +1465,14 @@ static void wb_update_dirty_ratelimit(struct dirty_throttle_control *dtc,
 	}
 
 	if (dirty < setpoint) {
+		if (dirty_ratelimit < balanced_dirty_ratelimit &&
+		    dirty_ratelimit < (balanced_dirty_ratelimit >> 1)) {
+			unsigned long gap =
+				balanced_dirty_ratelimit - dirty_ratelimit;
+
+			step = max(gap - (gap >> 2), 1UL);
+			goto apply_step;
+		}
 		x = min3(wb->balanced_dirty_ratelimit,
 			 balanced_dirty_ratelimit, task_ratelimit);
 		if (dirty_ratelimit < x)
@@ -1467,6 +1495,10 @@ static void wb_update_dirty_ratelimit(struct dirty_throttle_control *dtc,
 	else
 		step = 0;
 
+	if (dirty < setpoint && dirty_ratelimit < balanced_dirty_ratelimit)
+		step = max(step, (balanced_dirty_ratelimit - dirty_ratelimit) >> 1);
+
+apply_step:
 	if (dirty_ratelimit < balanced_dirty_ratelimit)
 		dirty_ratelimit += step;
 	else
@@ -1500,6 +1532,7 @@ static void __wb_update_bandwidth(struct dirty_throttle_control *gdtc,
 	dirtied = percpu_counter_read(&wb->stat[WB_DIRTIED]);
 	written = percpu_counter_read(&wb->stat[WB_WRITTEN]);
 
+	wb_update_write_bandwidth(wb, elapsed, written);
 	if (update_ratelimit) {
 		domain_update_dirty_limit(gdtc, now);
 		wb_update_dirty_ratelimit(gdtc, dirtied, elapsed);
@@ -1513,10 +1546,9 @@ static void __wb_update_bandwidth(struct dirty_throttle_control *gdtc,
 			wb_update_dirty_ratelimit(mdtc, dirtied, elapsed);
 		}
 	}
-	wb_update_write_bandwidth(wb, elapsed, written);
 
 	wb->dirtied_stamp = dirtied;
-	wb->written_stamp = written;
+	WRITE_ONCE(wb->written_stamp, written);
 	WRITE_ONCE(wb->bw_time_stamp, now);
 	spin_unlock(&wb->list_lock);
 }
@@ -1799,6 +1831,28 @@ static void balance_wb_limits(struct dirty_throttle_control *dtc,
  * If we're over `background_thresh' then the writeback threads are woken to
  * perform some writeout.
  */
+static bool wb_need_bandwidth_update(struct bdi_writeback *wb,
+				     unsigned long now)
+{
+	unsigned long stamp = READ_ONCE(wb->bw_time_stamp);
+	unsigned long written, delta;
+	u64 inst_bw;
+
+	if (time_after(now, stamp + BANDWIDTH_INTERVAL))
+		return true;
+
+	if (time_before(now, stamp + WB_FAST_BW_INTERVAL))
+		return false;
+
+	written = percpu_counter_read(&wb->stat[WB_WRITTEN]);
+	delta = written - min(written, READ_ONCE(wb->written_stamp));
+	if (delta < WB_FAST_BW_MIN_PAGES)
+		return false;
+
+	inst_bw = div64_ul((u64)delta * HZ, max(now - stamp, 1UL));
+	return inst_bw > READ_ONCE(wb->avg_write_bandwidth);
+}
+
 static int balance_dirty_pages(struct bdi_writeback *wb,
 			       unsigned long pages_dirtied, unsigned int flags)
 {
@@ -1902,8 +1956,7 @@ free_running:
 
 		wb->dirty_exceeded = gdtc->dirty_exceeded ||
 				     (mdtc && mdtc->dirty_exceeded);
-		if (time_is_before_jiffies(READ_ONCE(wb->bw_time_stamp) +
-					   BANDWIDTH_INTERVAL))
+		if (wb_need_bandwidth_update(wb, now))
 			__wb_update_bandwidth(gdtc, mdtc, true);
 
 		/* throttle according to the chosen dtc */
@@ -2626,6 +2679,8 @@ static void folio_account_dirtied(struct folio *folio,
 		wb = inode_to_wb(inode);
 
 		lruvec_stat_mod_folio(folio, NR_FILE_DIRTY, nr);
+		if (folio_test_dropbehind(folio))
+			wb_stat_mod(wb, WB_DONTCACHE_DIRTY, nr);
 		__zone_stat_mod_folio(folio, NR_ZONE_WRITE_PENDING, nr);
 		__node_stat_mod_folio(folio, NR_DIRTIED, nr);
 		wb_stat_mod(wb, WB_RECLAIMABLE, nr);
@@ -2647,6 +2702,8 @@ void folio_account_cleaned(struct folio *folio, struct bdi_writeback *wb)
 	long nr = folio_nr_pages(folio);
 
 	lruvec_stat_mod_folio(folio, NR_FILE_DIRTY, -nr);
+	if (folio_test_dropbehind(folio))
+		wb_stat_mod(wb, WB_DONTCACHE_DIRTY, -nr);
 	zone_stat_mod_folio(folio, NR_ZONE_WRITE_PENDING, -nr);
 	wb_stat_mod(wb, WB_RECLAIMABLE, -nr);
 	task_io_account_cancelled_write(nr * PAGE_SIZE);
@@ -2768,6 +2825,11 @@ EXPORT_SYMBOL(folio_redirty_for_writepage);
  * the page table lock for a page table which contains at least one page
  * in this folio.  Truncation will block on the page table lock as it
  * unmaps pages before removing the folio from its mapping.
+ *
+ * .. DANGER::
+ *    Do not use this on a folio obtained from a function like
+ *    get_user_pages_fast() without holding appropriate locks; you might want to
+ *    use set_page_dirty_lock() or folio_mark_dirty_lock() instead.
  *
  * Return: True if the folio was newly dirtied, false if it was already dirty.
  */
@@ -2916,6 +2978,8 @@ bool folio_clear_dirty_for_io(struct folio *folio)
 		if (folio_test_clear_dirty(folio)) {
 			long nr = folio_nr_pages(folio);
 			lruvec_stat_mod_folio(folio, NR_FILE_DIRTY, -nr);
+			if (folio_test_dropbehind(folio))
+				wb_stat_mod(wb, WB_DONTCACHE_DIRTY, -nr);
 			zone_stat_mod_folio(folio, NR_ZONE_WRITE_PENDING, -nr);
 			wb_stat_mod(wb, WB_RECLAIMABLE, -nr);
 			ret = true;

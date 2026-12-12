@@ -33,12 +33,132 @@ $defs:
       label:
         description: Human-readable name for the sensor
 
+      apple,no-data-below-millicelsius:
+        maxItems: 1
+        description:
+          The SMC publishes a placeholder below this temperature, in
+          millidegrees Celsius, while the sensor is powered down (the GPU
+          temperature sensors of the M4 Pro read -4 to 4 C while the GPU is
+          off). Such readings are reported as no data instead of as a
+          temperature, and a thermal zone on the sensor skips them.
+
     required:
       - apple,key-id
 
 properties:
   compatible:
     const: apple,smc-hwmon
+
+  apple,soc-die-keys:
+    $ref: /schemas/types.yaml#/definitions/string-array
+    minItems: 1
+    maxItems: 32
+    items:
+      pattern: "^[A-Za-z0-9]{4}$"
+    description:
+      SMC FourCC keys for SoC die temperature sensors. Each key must report a
+      readable four-byte floating-point temperature in degrees Celsius. The
+      hottest reading supplies the macsmc_soc_die thermal zone. These channels
+      follow the temperature-* children in the listed order and are labelled
+      "SoC die <key>". Keys absent from the running firmware or with an
+      unsupported format are skipped. These channels do not change the indices
+      used by thermal-sensors references to temperature-* children. With
+      apple,discover-temperatures, a listed key adds no channel; its
+      discovered channel (labelled with the key) supplies the zone. Likewise,
+      a listed key whose temperature-* child has
+      apple,no-data-below-millicelsius adds no channel; that child supplies
+      the zone, and its readings below the threshold are left out of it.
+
+  apple,soc-die-fan-trip-millicelsius:
+    maxItems: 1
+    description:
+      Active trip temperature, in millidegrees Celsius, on the macsmc_soc_die
+      thermal zone for kernel hotspot fan assistance. Intended to be populated
+      by the boot loader (Aura) from the machine's ADT or SMC rather than
+      hardcoded in static board .dts files. Requires a single key in
+      apple,soc-die-keys, apple,soc-die-fan-hysteresis-millicelsius, and
+      apple,soc-die-fan-hold-ms. Without these properties, hotspot fan
+      assistance stays off.
+
+  apple,soc-die-fan-hysteresis-millicelsius:
+    maxItems: 1
+    description:
+      Hysteresis, in millidegrees Celsius, below
+      apple,soc-die-fan-trip-millicelsius for the macsmc_soc_die active trip
+      (release temperature is trip minus hysteresis). Intended to be populated
+      by the boot loader (Aura) from the machine's ADT or SMC rather than
+      hardcoded in static board .dts files. Must be strictly positive and less
+      than the trip temperature.
+
+  apple,soc-die-fan-hold-ms:
+    minimum: 1
+    description:
+      Minimum hold time, in milliseconds, that kernel hotspot fan assistance
+      keeps fans boosted after the GPU goes idle or the SoC die temperature
+      falls below the release temperature before returning them to SMC
+      automatic control. Intended to be populated by the boot loader (Aura)
+      from the machine's ADT or SMC rather than hardcoded in static board .dts
+      files.
+
+  apple,soc-die-passive-millicelsius:
+    maxItems: 1
+    description:
+      Passive trip temperature, in millidegrees Celsius, on the macsmc_soc_die
+      thermal zone. In-kernel power consumers begin shedding performance at
+      this temperature. Taken from the machine's ADT. Requires
+      apple,soc-die-keys and apple,soc-die-hot-millicelsius.
+
+  apple,soc-die-hot-millicelsius:
+    maxItems: 1
+    description:
+      Hot trip temperature, in millidegrees Celsius, on the macsmc_soc_die
+      thermal zone. In-kernel power consumers hold their lowest performance
+      state at this temperature. Taken from the machine's ADT. Must be above
+      apple,soc-die-passive-millicelsius. The trip reports the event without
+      shutting the machine down.
+  apple,fan-guard-keys:
+    $ref: /schemas/types.yaml#/definitions/string-array
+    minItems: 1
+    maxItems: 16
+    items:
+      pattern: "^[A-Za-z0-9]{4}$"
+    description:
+      SMC FourCC keys of temperature channels (discovered with
+      apple,discover-temperatures, or described by temperature-* children)
+      that the driver watches while a fan is in manual mode from userspace.
+      When the hottest of them reaches apple,fan-guard-millicelsius (or
+      cannot be read), every fan the driver may set runs at its maximum, and
+      no manual target is accepted, until the hottest is
+      apple,fan-guard-hysteresis-millicelsius below the limit; then the fans
+      go back to the SMC. Keys absent from the running firmware are skipped;
+      if none is left, or the limit or the hysteresis is missing, manual fan
+      control is refused. Without the property there is no temperature guard
+      (a target still lapses after fan_lease_s). The guard channels get a
+      tempN_crit with the limit and a tempN_crit_hyst with the release
+      temperature.
+
+  apple,fan-guard-millicelsius:
+    minimum: 1
+    description:
+      Temperature in millidegrees Celsius at which apple,fan-guard-keys
+      put the fans at their maximum. The SMC reports no such limit and the
+      driver has none built in, so it must come from the device tree (the
+      module parameter fan_guard_c can only lower it).
+
+  apple,fan-guard-hysteresis-millicelsius:
+    minimum: 1
+    description:
+      How far, in millidegrees Celsius, the hottest guard temperature must
+      fall below apple,fan-guard-millicelsius before the fans held at their
+      maximum go back to the SMC. Must be below the limit. Needed with
+      apple,fan-guard-keys, as the driver has no built-in margin.
+
+  apple,thermal-pressure-key:
+    $ref: /schemas/types.yaml#/definitions/string
+    pattern: "^[A-Za-z0-9]{4}$"
+    description:
+      SMC FourCC key reporting the firmware thermal pressure level as a
+      readable signed 32-bit integer. This is exposed for monitoring only.
 
   apple,discover-temperatures:
     type: boolean
@@ -54,7 +174,18 @@ properties:
     const: 1
     description:
       The cell is the zero-based index of a temperature channel, counting
-      the temperature-* child nodes in order.
+      the temperature-* child nodes in order. With
+      apple,discover-temperatures, whose channel indices are not stable, the
+      only sensor is 1000, the hottest of the apple,soc-die-keys readings.
+      A thermal zone on it comes in addition to the macsmc_soc_die zone,
+      which is still registered for the users that look it up by name.
+
+  "#cooling-cells":
+    const: 3
+    deprecated: true
+    description:
+      Former fan cooling-device specifier. Fan policy is handled by the SMC
+      firmware; the driver no longer registers fan cooling devices.
 
 patternProperties:
   "^current-[A-Za-z0-9]{4}$":
@@ -86,6 +217,16 @@ patternProperties:
         pattern: "^[A-Za-z0-9]{4}$"
         description: Writeable key to enable/disable manual fan control
 
+      apple,fan-manual-control:
+        type: boolean
+        description:
+          The SMC firmware of this machine accepts a manual speed for this
+          fan from the host and returns it to firmware control when asked,
+          so the fan's target speed can be set from the OS. Requires
+          apple,fan-target and apple,fan-mode. Without it the fan is only
+          monitored, and driven by the thermal framework where the SMC
+          node is a cooling device.
+
   "^power-[A-Za-z0-9]{4}$":
     $ref: "#/$defs/sensor"
     unevaluatedProperties: false
@@ -97,6 +238,26 @@ patternProperties:
   "^voltage-[A-Za-z0-9]{4}$":
     $ref: "#/$defs/sensor"
     unevaluatedProperties: false
+
+dependentRequired:
+  apple,soc-die-fan-trip-millicelsius:
+    - apple,soc-die-keys
+    - apple,soc-die-fan-hysteresis-millicelsius
+    - apple,soc-die-fan-hold-ms
+  apple,soc-die-fan-hysteresis-millicelsius:
+    - apple,soc-die-keys
+    - apple,soc-die-fan-trip-millicelsius
+    - apple,soc-die-fan-hold-ms
+  apple,soc-die-fan-hold-ms:
+    - apple,soc-die-keys
+    - apple,soc-die-fan-trip-millicelsius
+    - apple,soc-die-fan-hysteresis-millicelsius
+  apple,soc-die-passive-millicelsius:
+    - apple,soc-die-keys
+    - apple,soc-die-hot-millicelsius
+  apple,soc-die-hot-millicelsius:
+    - apple,soc-die-keys
+    - apple,soc-die-passive-millicelsius
 
 allOf:
   - if:

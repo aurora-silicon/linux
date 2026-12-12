@@ -8,16 +8,19 @@
 //! information to userspace and accepting submissions.
 
 use crate::debug::*;
-use crate::driver::AsahiDevice;
 use crate::{
     alloc,
     buffer,
-    driver,
+    driver::{
+        self,
+        AsahiDrmDevice, //
+    },
     gem,
-    hw,
+    gpu,
+    memacct,
     mmu,
-    module_parameters,
     queue,
+    queue_share,
     util::{
         align,
         align_down,
@@ -28,12 +31,14 @@ use crate::{
     }, //
 };
 use core::mem::MaybeUninit;
-use core::ops::Deref;
+use core::ops::{Deref, DerefMut};
 use core::ops::Range;
 use core::ptr::addr_of_mut;
+use core::sync::atomic::{AtomicBool, Ordering};
 use kernel::bindings;
 use kernel::dma_fence::RawDmaFence;
 use kernel::drm::gem::BaseObject;
+use kernel::drm::Registered;
 use kernel::error::code::*;
 use kernel::new_mutex;
 use kernel::prelude::*;
@@ -42,6 +47,7 @@ use kernel::sync::{
     Mutex, //
 };
 use kernel::time::NSEC_PER_SEC;
+use kernel::types::ScopeGuard;
 use kernel::uaccess::{
     UserPtr,
     UserSlice, //
@@ -53,85 +59,136 @@ use kernel::{
     xarray, //
 };
 
+// The M5 runtime's UAPI numbers. The header's values are Mesa's; the M5 queue and
+// GET_PARAMS paths use these names.
+
+/// DRM_ASAHI_BIND_SPARSE_TILE: with SINGLE_PAGE, fill the range
+/// from kernel sparse tiles (read-only: global zero tile; writable: per-VM
+/// sink) instead of the GEM's first page. The GEM only anchors the GPUVA.
+pub(crate) const DRM_ASAHI_BIND_SPARSE_TILE: u32 = uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_SPARSE_TILE;
+/// DRM_ASAHI_FEATURE_SPARSE_TILES: BIND_SPARSE_TILE accepted.
+pub(crate) const DRM_ASAHI_FEATURE_SPARSE_TILES: u64 =
+    uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_SPARSE_TILES as u64;
+pub(crate) const DRM_ASAHI_FEATURE_COMPUTE_MATRIX: u64 =
+    uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_COMPUTE_MATRIX as u64;
+/// DRM_ASAHI_FEATURE_TASK_MESH_STORAGE: render programs accept
+/// DRM_ASAHI_RENDER_PROGRAM_TASK and such task (object-stage) kicks get the
+/// TA mesh rendering buffer, which backs the object stage's payload address.
+/// Reported only while m5_mesh_storage_chunks != 0.
+pub(crate) const DRM_ASAHI_FEATURE_TASK_MESH_STORAGE: u64 =
+    uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_TASK_MESH_STORAGE as u64;
+pub(crate) const DRM_ASAHI_FEATURE_RENDER_SHADER_WRITES: u64 =
+    uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_RENDER_SHADER_WRITES as u64;
+/// D32 2x/4x ZLS admission; no compressed stencil or resolve bits.
+pub(crate) const DRM_ASAHI_FEATURE_M5_DEPTH_MSAA_COMPRESSION: u64 =
+    uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_M5_DEPTH_MSAA_COMPRESSION as u64;
+/// DRM_ASAHI_FEATURE_M5_STENCIL_MSAA_COMPRESSION: single-layer
+/// 2x/4x ZLS admission in the compressed Z/S form, stencil included.
+pub(crate) const DRM_ASAHI_FEATURE_M5_STENCIL_MSAA_COMPRESSION: u64 =
+    uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_M5_STENCIL_MSAA_COMPRESSION as u64;
+#[allow(dead_code)]
+pub(crate) const DRM_ASAHI_RENDER_SHADER_WRITES: u32 =
+    uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_SHADER_WRITES;
+/// Renders may carry separate tiling prefixes of both subqueues
+/// (DRM_ASAHI_RENDER_STAGE_PREFIXES), as the complete struct drm_asahi_cmd_render_m5.
+pub(crate) const DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2: u64 =
+    uapi::DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2 as u64;
+/// Render commands accept tile buffers of up to 48 KiB.
+pub(crate) const DRM_ASAHI_FEATURE_TILE_BUFFER_48K: u64 =
+    uapi::DRM_ASAHI_FEATURE_TILE_BUFFER_48K as u64;
+/// The firmware takes the direct compute launch that carries thread-invariant spill in word 1.
+pub(crate) const DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH: u64 =
+    uapi::DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH as u64;
+/// Compute commands may declare a stream that ends with a memory-scoped flush
+/// (DRM_ASAHI_COMPUTE_VISIBLE_COMPLETION).
+pub(crate) const DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION: u64 =
+    uapi::DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION as u64;
+/// The compute command's writes are visible when it completes, so another queue's compute
+/// command may wait for it in firmware.
+pub(crate) const DRM_ASAHI_COMPUTE_VISIBLE_COMPLETION: u32 =
+    uapi::drm_asahi_compute_flags_DRM_ASAHI_COMPUTE_VISIBLE_COMPLETION as u32;
+/// Queues take a watchdog allowance for their compute commands
+/// (`drm_asahi_queue_create::compute_timeout_ms`).
+pub(crate) const DRM_ASAHI_FEATURE_COMPUTE_TIMEOUT: u64 =
+    uapi::DRM_ASAHI_FEATURE_COMPUTE_TIMEOUT as u64;
+/// The kernel spreads one compute queue's independent commands over several firmware compute
+/// queues itself.
+pub(crate) const DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL: u64 =
+    uapi::DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL as u64;
+/// The tiling half waits only on the render and compute prefixes of the command's stage-prefix
+/// fields, its fragment half on the whole ones.
+#[allow(dead_code)]
+pub(crate) const DRM_ASAHI_RENDER_STAGE_PREFIXES: u32 =
+    uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_STAGE_PREFIXES;
+/// Renders may declare that they write whole attachments only
+/// (DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS).
+pub(crate) const DRM_ASAHI_FEATURE_WHOLE_ATTACHMENT_RENDERS: u64 =
+    uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_WHOLE_ATTACHMENT_RENDERS as u64;
+/// The render area covers every attachment's full extent, so its tile stores
+/// write no pixel outside it: an overlap with another such render without an
+/// ordering dependency is the application's own race.
+#[allow(dead_code)]
+pub(crate) const DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS: u32 =
+    uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS;
+/// Render commands accept DRM_ASAHI_RENDER_MESH_OUTPUT.
+pub(crate) const DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT: u64 =
+    uapi::DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT as u64;
+/// The render contains mesh shading: its tiler heap may be sized for mesh output ahead of it.
+pub(crate) const DRM_ASAHI_RENDER_MESH_OUTPUT: u32 =
+    uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_MESH_OUTPUT;
+/// DRM_ASAHI_RENDER_PROGRAM_TASK, only with DRM_ASAHI_RENDER_PROGRAM_OBJECT: the object
+/// program is an API task stage.
+pub(crate) const DRM_ASAHI_RENDER_PROGRAM_TASK: u32 = uapi::DRM_ASAHI_RENDER_PROGRAM_TASK;
+/// Bit 16, as Mesa defines it.
+#[allow(dead_code)]
+pub(crate) const DRM_ASAHI_COMPUTE_USES_MATRIX: u32 =
+    uapi::drm_asahi_compute_flags_DRM_ASAHI_COMPUTE_USES_MATRIX as u32;
+/// The compute command reads and writes no timestamp or availability word whose
+/// host publication is still pending for an earlier command, so it need not wait
+/// for that publication (DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS). It may copy or reset
+/// queries whose words are already published. Accepted, and reported with
+/// DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS, by the G17 command sets.
+pub(crate) const DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS: u32 =
+    uapi::drm_asahi_compute_flags_DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS as u32;
+
 const DEBUG_CLASS: DebugFlags = DebugFlags::File;
 
 pub(crate) const MAX_COMMANDS_PER_SUBMISSION: u32 = 64;
-
-const LEGACY_VM_USER_RANGE: Range<u64> = mmu::IOVA_USER_BASE..mmu::IOVA_UNK_PAGE;
-
-
+/// Most input plus output syncs of one SUBMIT, on the GPUs that bound them
+/// ([`gpu::Gpu::max_syncs`]).
+pub(crate) const MAX_SYNCS_PER_SUBMISSION: usize = 4096;
 
 /// A client instance of an `mmu::Vm` address space.
 struct Vm {
-    /// Residency reclaim of a G17 VM; None elsewhere.
     shrinker: Option<KBox<mmu::VmShrinker>>,
     ualloc: Arc<Mutex<alloc::DefaultAllocator>>,
     ualloc_priv: Arc<Mutex<alloc::DefaultAllocator>>,
     vm: mmu::Vm,
-    kernel_range: Range<u64>,
     user_range: Range<u64>,
-    _dummy_mapping: mmu::KernelMapping,
+    kernel_range: Range<u64>,
+    gpu: Arc<dyn gpu::Gpu>,
 }
 
 impl Drop for Vm {
     fn drop(&mut self) {
-        if self.vm.status().is_some() {
-            // G17 VM.
-            self.shrinker = None;
-            self.vm.close_idle_reclaim();
-            if let Some(status) = self.vm.status() {
-                // Retained graphs may keep this status alive; the client's mirror
-                // object must not outlive the client's VM handle.
-                status.release_mirror();
-            }
-            // Tracked jobs can outlive their file's VM handle. Their last guard performs
-            // these unmaps once no accepted work can still dereference the mappings.
-            if let Err(error) = self
-                .vm
-                .unmap_user_ranges(self.user_range.clone(), self.kernel_range.clone())
-            {
-                pr_err!("Vm::Drop: deferred user unmap failed: {:?}\n", error);
-            }
-            self.vm.bo_deferred_cleanup();
-            return;
+        self.shrinker = None;
+        self.vm.close_idle_reclaim();
+        if let Some(status) = self.vm.status() {
+            // Retained graphs may keep this status alive; the client's mirror
+            // object must not outlive the client's VM handle.
+            status.release_mirror();
         }
-
-        if !self.vm.is_m3() {
-
-        // When the user Vm is dropped, unmap everything in the user range
-        let left_range = self.user_range.start..self.kernel_range.start;
-        let right_range = self.kernel_range.end..self.user_range.end;
-
-        if !left_range.is_empty()
-            && self
-                .vm
-                .unmap_range(left_range.start, left_range.range())
-                .is_err()
-        {
-            pr_err!("Vm::Drop: vm.unmap_range() failed\n");
-        }
-        if !right_range.is_empty()
-            && self
-                .vm
-                .unmap_range(right_range.start, right_range.range())
-                .is_err()
-        {
-            pr_err!("Vm::Drop: vm.unmap_range() failed\n");
-        }
-
-        self.vm.bo_deferred_cleanup();
-                return;
-        }
-
-        if self
+        // Accepted jobs retain mappings until firmware completion or GPU stop.
+        // On idle VMs this unmaps every user GPUVA at once without allocating or
+        // charging split nodes, so teardown succeeds even at the client's memory limit.
+        if let Err(error) = self
             .vm
             .unmap_user_ranges(self.user_range.clone(), self.kernel_range.clone())
-            .is_err()
         {
-            pr_err!("Vm::Drop: vm.unmap_user_ranges() failed\n");
+            pr_err!("Vm::Drop: deferred user unmap failed: {:?}\n", error);
         }
-
         self.vm.bo_deferred_cleanup();
+        self.gpu.vm_closed(&self.vm);
     }
 }
 
@@ -141,10 +198,23 @@ pub(crate) struct SyncItem {
     pub(crate) fence: Option<dma_fence::Fence>,
     pub(crate) chain_fence: Option<dma_fence::FenceChain>,
     pub(crate) timeline_value: u64,
+    pub(crate) cumulative: Option<crate::g17::sync_output::SignalBundle>,
+    pub(crate) timeline: bool,
 }
 
 impl SyncItem {
-    fn parse_one(file: &DrmFile, data: uapi::drm_asahi_sync, out: bool) -> Result<SyncItem> {
+    fn parse_one(
+        file: &DrmFile,
+        mut data: uapi::drm_asahi_sync,
+        out: bool,
+        bundled: bool,
+    ) -> Result<SyncItem> {
+        if data.sync_type == crate::g17::sync_output::SYNC_CUMULATIVE {
+            if !out || !bundled || data.timeline_value == 0 {
+                return Err(EINVAL);
+            }
+            data.sync_type = uapi::drm_asahi_sync_type_DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ;
+        }
         match data.sync_type {
             uapi::drm_asahi_sync_type_DRM_ASAHI_SYNC_SYNCOBJ => {
                 if data.timeline_value != 0 {
@@ -165,6 +235,8 @@ impl SyncItem {
                     syncobj,
                     chain_fence: None,
                     timeline_value: data.timeline_value,
+                    cumulative: None,
+                    timeline: false,
                 })
             }
             uapi::drm_asahi_sync_type_DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ => {
@@ -187,12 +259,10 @@ impl SyncItem {
                 Ok(SyncItem {
                     fence,
                     syncobj,
-                    chain_fence: if out {
-                        Some(dma_fence::FenceChain::new()?)
-                    } else {
-                        None
-                    },
+                    chain_fence: None,
                     timeline_value: data.timeline_value,
+                    cumulative: None,
+                    timeline: true,
                 })
             }
             _ => {
@@ -207,72 +277,475 @@ impl SyncItem {
         ptr: u64,
         in_count: u32,
         out_count: u32,
-    ) -> Result<KVec<SyncItem>> {
+        allow_cumulative: bool,
+    ) -> Result<KVVec<SyncItem>> {
         let count = in_count.checked_add(out_count).ok_or(EOVERFLOW)?;
 
         const STRIDE: usize = core::mem::size_of::<uapi::drm_asahi_sync>();
+        const CHUNK: usize = 8;
         let size = STRIDE.checked_mul(count as usize).ok_or(EOVERFLOW)?;
-        let mut vec = KVec::with_capacity(count as usize, GFP_KERNEL)?;
+        // Userspace sets the count. Charge the allocation to the caller and
+        // allow noncontiguous backing pages.
+        let mut vec = KVVec::with_capacity(count as usize, GFP_KERNEL_ACCOUNT)?;
+        let mut anchor = None;
 
-        // SAFETY: We only read this once, so there are no TOCTOU issues.
-        let mut reader = UserSlice::new(UserPtr::from_addr(ptr as _), size).reader();
+        // Read each record once in small stack chunks so validation and use see the
+        // same retained bytes without a per-entry copy_from_user.
+        let mut reader = UserSlice::new(UserPtr::from_addr(ptr as usize), size).reader();
+        let mut buf = MaybeUninit::<[uapi::drm_asahi_sync; CHUNK]>::uninit();
 
-        for i in 0..count {
-            let mut sync: MaybeUninit<uapi::drm_asahi_sync> = MaybeUninit::uninit();
+        let mut base = 0u32;
+        while base < count {
+            let chunk = ((count - base) as usize).min(CHUNK);
+            let raw = buf.as_mut_ptr().cast::<uapi::drm_asahi_sync>();
 
-            // SAFETY: The size of `sync` is STRIDE
+            // SAFETY: `buf` holds `CHUNK` contiguous `drm_asahi_sync` entries and
+            // `chunk <= CHUNK`, so `chunk * STRIDE` bytes are writable.
             reader.read_raw(unsafe {
-                core::slice::from_raw_parts_mut(sync.as_mut_ptr() as *mut MaybeUninit<u8>, STRIDE)
+                core::slice::from_raw_parts_mut(raw.cast::<MaybeUninit<u8>>(), chunk * STRIDE)
             })?;
 
-            // SAFETY: All bit patterns in the struct are valid
-            let sync = unsafe { sync.assume_init() };
+            for offset in 0..chunk {
+                let i = base + offset as u32;
+                // SAFETY: `read_raw` initialized `chunk` contiguous entries starting at `raw`,
+                // `offset < chunk`, and all bit patterns in the struct are valid.
+                let sync = unsafe { raw.add(offset).read() };
 
-            vec.push(SyncItem::parse_one(file, sync, i >= in_count)?, GFP_KERNEL)?;
+                if sync.sync_type == crate::g17::sync_output::SYNC_CUMULATIVE {
+                    if !allow_cumulative || i < in_count || anchor.is_some() {
+                        return Err(EINVAL);
+                    }
+                    anchor = Some(i as usize);
+                }
+                vec.push(
+                    Self::parse_one(file, sync, i >= in_count, allow_cumulative)?,
+                    GFP_KERNEL_ACCOUNT,
+                )?;
+            }
+            base += chunk as u32;
+        }
+        let anchor = Self::coalesce_outputs(&mut vec, in_count as usize, anchor)?;
+        if let Some(anchor) = anchor {
+            let bundle = crate::g17::sync_output::SignalBundle::new(
+                &vec[in_count as usize..],
+                anchor - in_count as usize,
+            )?;
+            vec[anchor].cumulative = Some(bundle);
+        } else {
+            for sync in &mut vec[in_count as usize..] {
+                if sync.timeline {
+                    sync.chain_fence = Some(dma_fence::FenceChain::new()?);
+                }
+            }
         }
 
         Ok(vec)
+    }
+
+    /// Merges the timeline outputs of `syncs` (outputs from `first` on) that name the same
+    /// syncobj ([`coalesce_timeline_outputs`]), before any chain node is allocated for them.
+    /// Returns the index of the cumulative `anchor` after the merge. The anchor never merges,
+    /// so another output naming its syncobj is still refused.
+    fn coalesce_outputs(
+        syncs: &mut KVVec<SyncItem>,
+        first: usize,
+        anchor: Option<usize>,
+    ) -> Result<Option<usize>> {
+        let outputs = |&(index, _): &(usize, &SyncItem)| index >= first && Some(index) != anchor;
+        let timeline = |(_, sync): &(usize, &SyncItem)| sync.timeline;
+        let named = syncs.iter().enumerate().filter(outputs);
+        if named.filter(timeline).count() < 2 {
+            return Ok(anchor);
+        }
+        let mut named = KVVec::with_capacity(syncs.len() - first, GFP_KERNEL_ACCOUNT)?;
+        for (index, sync) in syncs.iter().enumerate().filter(outputs) {
+            let point = sync.timeline.then_some(sync.timeline_value);
+            named.push(
+                (sync.syncobj.as_raw() as usize, index, point),
+                GFP_KERNEL_ACCOUNT,
+            )?;
+        }
+        let merged = coalesce_timeline_outputs(&mut named)?;
+        if merged.is_empty() {
+            return Ok(anchor);
+        }
+        for &(_, index, point) in named.iter() {
+            if let Some(point) = point {
+                syncs[index].timeline_value = point;
+            }
+        }
+        let anchor = anchor
+            .map(|anchor| anchor - merged.iter().take_while(|&&index| index < anchor).count());
+        let mut index = 0;
+        let mut next = merged.iter().peekable();
+        syncs.retain(|_| {
+            let gone = next.next_if_eq(&&index).is_some();
+            index += 1;
+            !gone
+        });
+        Ok(anchor)
+    }
+}
+
+/// Timeline outputs of one submission that name the same syncobj all receive the
+/// submission's fence. Installing each walks the syncobj's unsignalled fence chain, which
+/// every installation lengthens, so N of them would walk it N times. They merge into the
+/// last of them, at the highest of their points: a wait for any of those points still
+/// resolves to the submission's fence. A binary output of the same syncobj between two of
+/// them replaces the chain, points and all, so nothing merges across it.
+///
+/// `named` holds each output's syncobj, index and point, `None` for a binary output. Leaves
+/// each kept output's entry with its merged point and returns the merged-away outputs'
+/// indices, in order.
+fn coalesce_timeline_outputs(named: &mut [(usize, usize, Option<u64>)]) -> Result<KVec<usize>> {
+    named.sort_unstable_by_key(|&(syncobj, index, _)| (syncobj, index));
+    let mut merged = KVec::new();
+    for group in named.chunk_by_mut(|a, b| a.0 == b.0 && a.2.is_some() && b.2.is_some()) {
+        let Some(((_, _, point), earlier)) = group.split_last_mut() else {
+            continue;
+        };
+        for &(_, index, earlier_point) in earlier.iter() {
+            *point = (*point).max(earlier_point);
+            merged.push(index, GFP_KERNEL)?;
+        }
+    }
+    merged.sort_unstable();
+    Ok(merged)
+}
+
+#[kernel::macros::kunit_tests(asahi_submit_outputs)]
+mod output_tests {
+    use super::*;
+
+    fn merge_any(outputs: &[(usize, Option<u64>)]) -> (KVec<usize>, KVec<(usize, Option<u64>)>) {
+        let mut named = KVec::new();
+        for (index, &(syncobj, point)) in outputs.iter().enumerate() {
+            named.push((syncobj, index, point), GFP_KERNEL).unwrap();
+        }
+        let merged = coalesce_timeline_outputs(&mut named).unwrap();
+        let mut kept = KVec::new();
+        for &(_, index, point) in named.iter() {
+            if !merged.contains(&index) {
+                kept.push((index, point), GFP_KERNEL).unwrap();
+            }
+        }
+        kept.sort_unstable();
+        (merged, kept)
+    }
+
+    /// Timeline outputs only.
+    fn merge(outputs: &[(usize, u64)]) -> (KVec<usize>, KVec<(usize, u64)>) {
+        let mut timelines = KVec::new();
+        for &(syncobj, point) in outputs {
+            timelines.push((syncobj, Some(point)), GFP_KERNEL).unwrap();
+        }
+        let (merged, any) = merge_any(&timelines);
+        let mut kept = KVec::new();
+        for &(index, point) in any.iter() {
+            kept.push((index, point.unwrap()), GFP_KERNEL).unwrap();
+        }
+        (merged, kept)
+    }
+
+    #[test]
+    fn distinct_syncobjs_stay_as_they_are() {
+        let (merged, kept) = merge(&[(1, 5), (2, 5), (3, 0)]);
+        assert!(merged.is_empty());
+        assert_eq!(&kept[..], &[(0, 5), (1, 5), (2, 0)]);
+    }
+
+    #[test]
+    fn rising_points_keep_the_last_and_highest() {
+        // Two batches that each signal one timeline, merged into one submission.
+        let (merged, kept) = merge(&[(1, 5), (2, 9), (1, 6)]);
+        assert_eq!(&merged[..], &[0]);
+        assert_eq!(&kept[..], &[(1, 9), (2, 6)]);
+    }
+
+    #[test]
+    fn falling_points_keep_the_highest_at_the_last() {
+        let (merged, kept) = merge(&[(4, 9), (4, 3), (4, 7)]);
+        assert_eq!(&merged[..], &[0, 1]);
+        assert_eq!(&kept[..], &[(2, 9)]);
+    }
+
+    #[test]
+    fn a_binary_output_of_the_same_syncobj_ends_a_merge() {
+        // The binary output replaces the chain: the syncobj ends at 7, not at 9.
+        let outputs = [(4, Some(9)), (4, None), (4, Some(7))];
+        let (merged, kept) = merge_any(&outputs);
+        assert!(merged.is_empty());
+        assert_eq!(&kept[..], &[(0, Some(9)), (1, None), (2, Some(7))]);
+        // Either side still merges, around repeated binary outputs too, and another syncobj's
+        // binary output ends nothing.
+        let outputs = [
+            (4, Some(9)),
+            (4, Some(8)),
+            (4, None),
+            (4, None),
+            (4, Some(3)),
+            (5, None),
+            (4, Some(5)),
+        ];
+        let (merged, kept) = merge_any(&outputs);
+        assert_eq!(&merged[..], &[0, 4]);
+        assert_eq!(
+            &kept[..],
+            &[(1, Some(9)), (2, None), (3, None), (5, None), (6, Some(5))]
+        );
+    }
+
+    #[test]
+    fn repeats_of_one_point_leave_one_output() {
+        let mut outputs = KVec::new();
+        for _ in 0..MAX_SYNCS_PER_SUBMISSION {
+            outputs.push((7, 3), GFP_KERNEL).unwrap();
+        }
+        let (merged, kept) = merge(&outputs);
+        assert_eq!(merged.len(), MAX_SYNCS_PER_SUBMISSION - 1);
+        assert!(merged
+            .iter()
+            .enumerate()
+            .all(|(order, &index)| order == index));
+        assert_eq!(&kept[..], &[(MAX_SYNCS_PER_SUBMISSION - 1, 3)]);
     }
 }
 
 #[derive(Clone)]
 pub(crate) enum Object {
-    TimestampBuffer(Arc<mmu::KernelMapping>),
+    TimestampBuffer(Arc<crate::timestamp::Bound>),
+}
+
+/// Kernel memory one `GEM_BIND_OBJECT` bind keeps that no GEM object accounts for: its table entry
+/// and the bound buffer's records (an `Arc` count, the [`crate::timestamp::Bound`] and the
+/// buffer's heap records). The object's pages and its CPU mapping, which the shmem helper shares
+/// between every vmap of one object, belong to the object and are charged when it is created.
+/// Each bind is charged this much against the client's and the device's memory limits, as a user
+/// object of that size would be, so a file's binds are bounded by those limits.
+const BOUND_OBJECT_BYTES: u64 = (core::mem::size_of::<Object>()
+    + core::mem::size_of::<usize>()
+    + core::mem::size_of::<crate::timestamp::Bound>()
+    + crate::timestamp::Buffer::HEAP_BYTES) as u64;
+
+/// The firmware timestamp window is one fixed range per device that every file's firmware-aliased
+/// timestamp buffers share. A file may hold at most this fraction of it (4 MiB of a 64 MiB
+/// window), so one client cannot fill it for every other: Mesa binds one small buffer per GL
+/// context, one per timestamped query pool and one debug buffer.
+const TIMESTAMP_WINDOW_SHARE_PER_FILE: u64 = 16;
+
+/// A file's limit on window bytes for a window of `window_size` bytes (0: no window).
+fn window_limit(window_size: u64) -> u64 {
+    window_size / TIMESTAMP_WINDOW_SHARE_PER_FILE
+}
+
+/// Charges one bind to `client`, or fails with `ENOMEM` and charges nothing.
+fn admit_bind(
+    ledger: &'static memacct::Ledger,
+    client: &Arc<memacct::Client>,
+) -> Result<memacct::Commit> {
+    ledger.admit(client, BOUND_OBJECT_BYTES)
+}
+
+/// A queue in a file's table. Its count in the creating process's share of the device's
+/// queues is given back once the queue itself is gone.
+pub(crate) struct TableQueue {
+    queue: KBox<dyn queue::Queue>,
+    /// What the queue was created with, to build it again on the same VM
+    /// ([`queue::Queue::needs_rebuild`]).
+    created: QueueArgs,
+    /// Reusable staging buffer for `SUBMIT` command buffers, avoiding per-submit heap
+    /// allocations and keeping large command buffers off the kernel stack.
+    cmdbuf: KVVec<u8>,
+    _share: Option<queue_share::Share>,
+}
+
+/// The arguments of `QUEUE_CREATE` that a rebuilt queue is given again.
+struct QueueArgs {
+    vm: crate::mmu::Vm,
+    ualloc: Arc<Mutex<alloc::DefaultAllocator>>,
+    ualloc_priv: Arc<Mutex<alloc::DefaultAllocator>>,
+    priority: u32,
+    usc_exec_base: u64,
+    render_scs_layout: [u64; 2],
+    compute_timeout_ms: u32,
+    async_submit: bool,
+}
+
+impl QueueArgs {
+    fn build(
+        &self,
+        reg_data: &driver::AsahiRegData<'_>,
+        usage: Arc<crate::usage::Client>,
+    ) -> Result<KBox<dyn queue::Queue>> {
+        let mut queue = reg_data.gpu.new_queue(
+            self.vm.clone(),
+            self.ualloc.clone(),
+            self.ualloc_priv.clone(),
+            self.priority,
+            self.usc_exec_base,
+            usage,
+        )?;
+        queue.reserve_render_scs(self.render_scs_layout)?;
+        if self.compute_timeout_ms != 0 {
+            queue.set_compute_timeout(self.compute_timeout_ms)?;
+        }
+        if self.async_submit {
+            queue.set_async_submit()?;
+        }
+        Ok(queue)
+    }
+}
+
+impl TableQueue {
+    /// Builds the queue again on its VM where the firmware kept the VM but not the queue.
+    fn rebuild_if_needed(
+        &mut self,
+        reg_data: &driver::AsahiRegData<'_>,
+        usage: Arc<crate::usage::Client>,
+    ) -> Result {
+        if !self.queue.needs_rebuild() {
+            return Ok(());
+        }
+        let queue = self.created.build(reg_data, usage)?;
+        // The earlier queue goes here, with nothing in flight: the firmware that held it is gone.
+        drop(core::mem::replace(&mut self.queue, queue));
+        Ok(())
+    }
+
+    /// Maximum command-buffer capacity retained on a queue between submissions.
+    const REUSE_CMDBUF_CAP: usize = 4096;
+
+    /// Takes the cached command-buffer staging allocation so userspace copies run outside the
+    /// queue mutex (preventing `queue.lock()` -> `mmap_lock` lock-order inversion).
+    fn take_cmdbuf(&mut self) -> KVVec<u8> {
+        core::mem::take(&mut self.cmdbuf)
+    }
+
+    /// Returns a cleared command-buffer allocation to the per-queue cache when within the
+    /// reuse capacity cap; oversized buffers are dropped.
+    fn return_cmdbuf(&mut self, mut buf: KVVec<u8>) {
+        buf.clear();
+        if buf.capacity() > 0
+            && buf.capacity() <= Self::REUSE_CMDBUF_CAP
+            && buf.capacity() >= self.cmdbuf.capacity()
+        {
+            self.cmdbuf = buf;
+        }
+    }
+}
+
+fn copy_cmdbuf_from_user(buf: &mut KVVec<u8>, addr: u64, size: usize) -> Result {
+    buf.clear();
+    UserSlice::new(UserPtr::from_addr(addr as usize), size)
+        .reader()
+        .read_all(buf, GFP_KERNEL_ACCOUNT)
+}
+
+impl Deref for TableQueue {
+    type Target = dyn queue::Queue;
+
+    fn deref(&self) -> &Self::Target {
+        &*self.queue
+    }
+}
+
+impl DerefMut for TableQueue {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut *self.queue
+    }
 }
 
 /// State associated with a client.
 // #[pin_data]
 pub(crate) struct File {
     id: u64,
+    /// Available VM range for the user
+    user_range: Range<u64>,
+    // Fields drop in order: the queues go first, so that a closing client's submitted work
+    // can finish before its VMs unmap the user ranges.
+    // #[pin]
+    queues: xarray::XArray<Arc<Mutex<TableQueue>>>,
     // #[pin]
     vms: xarray::XArray<KBox<Vm>>,
     // #[pin]
-    queues: xarray::XArray<Arc<Mutex<KBox<dyn queue::Queue>>>>,
-    // #[pin]
     objects: xarray::XArray<KBox<Object>>,
-    m3_client: Option<crate::m3_client::ClientGate>,
+    /// GPU memory this client created and holds.
+    mem: Arc<memacct::Client>,
+    /// Completed engine time, retained by queues after handle destruction.
+    usage: Arc<crate::usage::Client>,
+    /// Largest size this file has asked GET_PARAMS for the global parameters with
+    /// ([`gpu::Gpu::admit_vm`]).
+    params_size: core::sync::atomic::AtomicU64,
+    /// The device's statistics, for the GPU frequency in fdinfo.
+    stats: Option<Arc<crate::stats::StatsSnapshot>>,
+    /// An exiting task's close of this file began ([`File::close_on_exit`]).
+    drained: AtomicBool,
+    /// This client's syncobj wait hint arming state ([`gpu::Gpu::client_wait_hint`]).
+    wait_hint: crate::wait_hint::WaitHint,
 }
 
 /// Convenience type alias for our DRM `File` type.
 pub(crate) type DrmFile = drm::File<File>;
 
-// The DRM adapter supplies the per-device user range and reserved dummy page.
-
 /// Minimum reserved AS for kernel mappings
 const VM_KERNEL_MIN_SIZE: u64 = 0x20000000;
 
+/// Most VMs one file may hold at a time. Mesa creates one per file. Each VM holds kernel memory
+/// that is not charged to the client (its GPUVM, allocators and per-VM objects).
+const MAX_VMS_PER_FILE: u32 = 64;
+
+/// Takes a slot for a new VM in a file's VM table, or fails with EBUSY past
+/// [`MAX_VMS_PER_FILE`], as the ID allocator reports a full range.
+fn reserve_vm_slot<'a>(
+    vms: &'a xarray::XArray<KBox<Vm>>,
+) -> Result<xarray::Reservation<'a, KBox<Vm>>> {
+    vms.lock().reserve_limit(1..=MAX_VMS_PER_FILE, GFP_KERNEL)
+}
+
 impl drm::file::DriverFile for File {
-    type Driver = driver::AsahiDriver;
+    type Driver = driver::AsahiDrmDriver;
 
     /// Create a new `File` instance for a fresh client.
-    fn open(device: &AsahiDevice) -> Result<Pin<KBox<Self>>> {
+    fn open(device: &drm::Device<Self::Driver, Registered>) -> Result<Pin<KBox<Self>>> {
         debug::update_debug_flags();
 
-        let gpu = device.gpu()?;
-        let id = gpu.ids().file.next();
+        device.registration_data_with(|reg_data| {
+            let gpu = &reg_data.gpu;
+            let id = gpu.ids().file.next();
+            let user_range = gpu.user_range();
+            let mem = memacct::Client::new()?;
+            let usage = Arc::new(crate::usage::Client::new(), GFP_KERNEL)?;
+            let stats = gpu.stats_snapshot();
 
-        mod_dev_dbg!(device, "[File {}]: DRM device opened\n", id);
-        Ok(KBox::pin_init(File::new(id, device.is_m3), GFP_KERNEL)?)
+            mod_dev_dbg!(device, "[File {}]: DRM device opened\n", id);
+            KBox::pin_init(File::new(id, user_range, mem, usage, stats), GFP_KERNEL)
+        })
+    }
+
+    /// The objects this client created, which `memacct` attributes to it, not every object it
+    /// has a handle to: an imported or shared buffer is counted once, by its creator.
+    fn memory_stats(&self) -> Option<drm::file::MemoryStats> {
+        Some(drm::file::MemoryStats {
+            private: self.mem.committed(),
+            resident: Some(self.mem.resident()),
+            ..Default::default()
+        })
+    }
+
+    fn engine_stats(&self, mut emit: impl FnMut(&CStr, u64)) {
+        let names = [
+            kernel::c_str!("vertex"),
+            kernel::c_str!("fragment"),
+            kernel::c_str!("compute"),
+        ];
+        for (name, ns) in names.into_iter().zip(self.usage.snapshot()) {
+            emit(name, ns);
+        }
+    }
+
+    /// One clock drives every engine.
+    fn engine_frequency(&self) -> Option<(Option<u64>, u64)> {
+        self.stats.as_ref()?.engine_frequency()
     }
 
     fn as_raw(&self) -> *mut bindings::drm_file {
@@ -284,25 +757,46 @@ impl drm::file::DriverFile for File {
 unsafe impl AnyBitPattern for uapi::drm_asahi_gem_bind_op {}
 
 impl File {
-    fn new(id: u64, is_m3: bool) -> impl PinInit<Self, Error> {
+    fn new(
+        id: u64,
+        user_range: Range<u64>,
+        mem: Arc<memacct::Client>,
+        usage: Arc<crate::usage::Client>,
+        stats: Option<Arc<crate::stats::StatsSnapshot>>,
+    ) -> impl PinInit<Self, Error> {
+        // SAFETY: The initializer supplies aligned, pinned storage for Self.
+        // XArray::new is infallible; each pinned array is initialized in place,
+        // then every remaining field is written before returning success.
         unsafe {
             pin_init::pin_init_from_closure(move |slot: *mut Self| {
                 let raw_vms = addr_of_mut!((*slot).vms);
-                xarray::XArray::<KBox<Vm>>::new(xarray::AllocKind::Alloc1)
-                    .__pinned_init(raw_vms)?;
+                pin_init::raw_try_init(
+                    raw_vms,
+                    xarray::XArray::<KBox<Vm>>::new(xarray::AllocKind::Alloc1),
+                )?;
 
                 let raw_queues = addr_of_mut!((*slot).queues);
-                xarray::XArray::<Arc<Mutex<KBox<dyn queue::Queue>>>>::new(
-                    xarray::AllocKind::Alloc1,
-                )
-                .__pinned_init(raw_queues)?;
+                pin_init::raw_try_init(
+                    raw_queues,
+                    xarray::XArray::<Arc<Mutex<TableQueue>>>::new(
+                        xarray::AllocKind::Alloc1,
+                    ),
+                )?;
 
                 let raw_objects = addr_of_mut!((*slot).objects);
-                xarray::XArray::<KBox<Object>>::new(xarray::AllocKind::Alloc1)
-                    .__pinned_init(raw_objects)?;
+                pin_init::raw_try_init(
+                    raw_objects,
+                    xarray::XArray::<KBox<Object>>::new(xarray::AllocKind::Alloc1),
+                )?;
 
-                addr_of_mut!((*slot).m3_client).write(if is_m3 { Some(crate::m3_client::ClientGate::new()) } else { None });
                 (*slot).id = id;
+                (*slot).user_range = user_range;
+                addr_of_mut!((*slot).mem).write(mem);
+                addr_of_mut!((*slot).usage).write(usage);
+                addr_of_mut!((*slot).params_size).write(core::sync::atomic::AtomicU64::new(0));
+                addr_of_mut!((*slot).stats).write(stats);
+                addr_of_mut!((*slot).drained).write(AtomicBool::new(false));
+                addr_of_mut!((*slot).wait_hint).write(crate::wait_hint::WaitHint::new());
                 Ok(())
             })
         }
@@ -315,7 +809,7 @@ impl File {
     }
 
     #[allow(clippy::type_complexity)]
-    fn queues(self: Pin<&Self>) -> Pin<&xarray::XArray<Arc<Mutex<KBox<dyn queue::Queue>>>>> {
+    fn queues(self: Pin<&Self>) -> Pin<&xarray::XArray<Arc<Mutex<TableQueue>>>> {
         // SAFETY: Structural pinned projection for queues.
         // We never move out of this field.
         unsafe { self.map_unchecked(|s| &s.queues) }
@@ -329,19 +823,20 @@ impl File {
 
     /// IOCTL: get_param: Get a driver parameter value.
     pub(crate) fn get_params(
-        device: &AsahiDevice,
-        data: &uapi::drm_asahi_get_params,
+        device: &AsahiDrmDevice,
+        reg_data: &driver::AsahiDrmRegistrationData<'_>,
+        data: &mut uapi::drm_asahi_get_params,
         file: &DrmFile,
     ) -> Result<u32> {
         mod_dev_dbg!(device, "[File {}]: IOCTL: get_params\n", file.inner().id);
 
-        let gpu = device.gpu()?;
+        let gpu = &reg_data.gpu;
 
         match data.param_group {
-            crate::agx_status::PARAM_GROUP_VM_STATUS => {
-                return Self::get_vm_status(device, data, file);
+            uapi::DRM_ASAHI_PARAM_GROUP_VM_STATUS if gpu.supports_vm_status() => {
+                return Self::get_vm_status(data, file);
             }
-            uapi::DRM_ASAHI_PARAM_GROUP_VM_STATUS_MIRROR if device.g17().is_some() => {
+            uapi::DRM_ASAHI_PARAM_GROUP_VM_STATUS_MIRROR if gpu.supports_vm_status() => {
                 return Self::register_vm_status_mirror(data, file);
             }
             uapi::DRM_ASAHI_PARAM_GROUP_QUEUE_LIMITS => {
@@ -353,7 +848,7 @@ impl File {
                 let limits = gpu.queue_limits().ok_or(EINVAL)?;
                 let words = [limits.max_queues, limits.max_in_flight_per_queue, 0, 0];
                 UserSlice::new(
-                    UserPtr::from_addr(data.pointer as _),
+                    UserPtr::from_addr(data.pointer as usize),
                     core::mem::size_of_val(&words),
                 )
                 .writer()
@@ -372,117 +867,75 @@ impl File {
             return Err(ENODEV);
         }
 
-        let facts = gpu.params()?;
         let mut params = uapi::drm_asahi_params_global {
-            features: gpu.extra_features(),
+            features: 0,
 
-            gpu_generation: facts.gpu_generation,
-            gpu_variant: facts.gpu_variant,
-            gpu_revision: facts.gpu_revision,
-            chip_id: facts.chip_id,
-
-            num_dies: facts.num_dies,
-            num_clusters_total: facts.num_clusters_total,
-            num_cores_per_cluster: facts.num_cores_per_cluster,
-            core_masks: facts.core_masks.map(|mask| mask.into()),
-
-            vm_start: gpu.user_range()?.start,
-            vm_end: gpu.user_range()?.end,
+            vm_start: file.inner().user_range.start,
+            vm_end: file.inner().user_range.end,
             vm_kernel_min_size: VM_KERNEL_MIN_SIZE,
 
-            max_commands_per_submission: facts.max_commands_per_submission,
+            max_commands_per_submission: MAX_COMMANDS_PER_SUBMISSION,
             max_attachments: crate::microseq::MAX_ATTACHMENTS as u32,
-            max_frequency_khz: facts.max_frequency_khz,
 
             command_timestamp_frequency_hz: 1_000_000_000, // User timestamps always in nanoseconds
 
-            usc_generation: facts.usc_generation,
-            gpu_hal_generation: facts.gpu_hal_generation,
+            ..pin_init::zeroed()
         };
 
-        if gpu.supports_vm_status() {
-            params.features |= crate::agx_status::FEATURE_VM_STATUS;
-        }
+        gpu.get_params(&mut params)?;
 
-        if gpu.queue_limits().is_some() {
-            params.features |= uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_INDEPENDENT_QUEUES as u64;
+        let memory_limits = memacct::LEDGER
+            .exported_limits(params.features & uapi::DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM as u64 != 0);
+        params.memory_limit = memory_limits.device;
+        params.client_memory_limit = memory_limits.client;
+        params.features |= gpu.feature_flags();
+        // Every backend admits the USC cache invalidate in the VDM root barrier.
+        params.features |= uapi::DRM_ASAHI_FEATURE_VDM_USC_INVALIDATE as u64;
+        if Self::supports_user_memory(reg_data) {
+            // GEM_USERPTR pins are bounded by the GPU memory ledger only, not by
+            // RLIMIT_MEMLOCK (UserPages::pin()).
+            params.features |= uapi::DRM_ASAHI_FEATURE_USERPTR as u64
+                | uapi::DRM_ASAHI_FEATURE_USERPTR_NO_MEMLOCK as u64;
         }
-
-        if gpu.supports_scheduled_queues() {
-            params.features |= uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_SCHEDULED_QUEUES as u64;
-        }
-        // The M3 runtime's optional features are per SoC (`m3_soc::Soc::features`).
-        let m3 = (facts.gpu_hal_generation == hw::GpuHalGeneration::Legacy as u32)
-            .then(|| crate::m3_soc::by_chip(facts.chip_id)).flatten();
-        if m3.is_some_and(|soc| soc.features.fragment_dependency)
-            && *module_parameters::m3_early_tiling.value()!=0
-        {
-            params.features |= uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_FRAGMENT_DEPENDENCY as u64;
-        }
-        if m3.is_some_and(|soc| soc.features.compute_wide_visibility) {
-            params.features |= uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_COMPUTE_WIDE_VISIBILITY as u64;
-        }
-        // The owned M3/M4 runtimes do not apply the legacy InitData fault_control
-        // parameter. Do not invite speculative invalid accesses until its
-        // firmware/MMU soft-fault configuration is implemented and qualified:
-        // not on any SoC with an M3 runtime table, nor on the M3 Max or M4.
-        if facts.gpu_hal_generation == hw::GpuHalGeneration::Legacy as u32 && m3.is_none()
-            && !matches!(facts.chip_id, 0x6031 | 0x6034 | 0x8132)
-            && *module_parameters::fault_control.value() == 0xb
-        {
-            params.features |= uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_SOFT_FAULTS as u64;
-        }
-        // The G17P runtime keeps its own soft-fault rule.
-        if device.g17().is_some() && *module_parameters::fault_control.value() == 0xb {
-            params.features |= uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_SOFT_FAULTS as u64;
+        if Self::supports_residency_control(reg_data) {
+            params.features |= uapi::DRM_ASAHI_FEATURE_GEM_RESIDENCY as u64;
         }
 
         let size = core::mem::size_of::<uapi::drm_asahi_params_global>().min(data.size.try_into()?);
 
-        // SAFETY: We only write to this userptr once, so there are no TOCTOU issues.
+        // Write the retained result to this user slice once.
         let mut params_writer =
-            UserSlice::new(UserPtr::from_addr(data.pointer as _), size).writer();
+            UserSlice::new(UserPtr::from_addr(data.pointer as usize), size).writer();
 
         // SAFETY: `size` is at most the sizeof of `params`
         params_writer.write_slice(unsafe {
-            core::slice::from_raw_parts(&params as *const _ as *const u8, size)
+            core::slice::from_raw_parts(core::ptr::from_ref(&params).cast::<u8>(), size)
         })?;
 
-        if let Some(gate) = &file.inner().m3_client { gate.note_params(data.size); }
+        file.inner()
+            .params_size
+            .fetch_max(data.size, core::sync::atomic::Ordering::Relaxed);
         Ok(0)
     }
 
-    /// Status queries never enter firmware recovery or wait for a GPU job.
-    /// File-local lookup enforces VM ownership. Status survives queue teardown.
-    fn get_vm_status(device: &AsahiDevice, data: &uapi::drm_asahi_get_params,
-                     file: &DrmFile) -> Result<u32> {
-        use crate::agx_status::{decode_request, encode_response, VM_STATUS_SIZE};
-        if !device.gpu()?.supports_vm_status() { return Err(EINVAL); }
-        if data.pad != 0 || data.size < VM_STATUS_SIZE as u64 { return Err(EINVAL); }
-        let user = UserPtr::from_addr(data.pointer as _);
-        let mut bytes = [0u8; VM_STATUS_SIZE];
-        UserSlice::new(user, VM_STATUS_SIZE).reader().read_slice(&mut bytes)?;
-        let vm_id = decode_request(&bytes).ok_or(EINVAL)?;
-        let (g17_status, status) = {
-            let vms = file.inner().vms();
-            let guard = vms.lock();
-            let vm = guard.get(vm_id as usize).ok_or(ENOENT)?;
-            match vm.vm.status() {
-                // G17 VMs keep their own sticky status object.
-                Some(status) => (Some(status.clone()), None),
-                None => (None, Some(vm.vm.agx_status()?.clone())),
-            }
-        };
-        let error = match (g17_status, status) {
-            (Some(status), _) => status.reported_error(),
-            (None, Some(status)) => {
-                status.record(device.gpu()?.submission_error());
-                status.get()
-            }
-            (None, None) => return Err(EINVAL),
-        };
-        let bytes = encode_response(vm_id, error);
-        UserSlice::new(user, VM_STATUS_SIZE).writer().write_slice(&bytes)?;
+    /// Query only file-owned VM state; this does not start recovery or wait for work.
+    fn get_vm_status(data: &uapi::drm_asahi_get_params, file: &DrmFile) -> Result<u32> {
+        let size = core::mem::size_of::<uapi::drm_asahi_vm_status>();
+        if data.pad != 0 || data.size < size as u64 {
+            return Err(EINVAL);
+        }
+        let user = UserPtr::from_addr(data.pointer as usize);
+        let [vm_id, flags, _, pad] = UserSlice::new(user, size).reader().read::<[u32; 4]>()?;
+        if flags != 0 || pad != 0 {
+            return Err(EINVAL);
+        }
+        let status = Self::vm_status(file, vm_id)?;
+        UserSlice::new(user, size).writer().write(&[
+            vm_id,
+            0,
+            status.reported_error() as u32,
+            0,
+        ])?;
         Ok(0)
     }
 
@@ -493,7 +946,7 @@ impl File {
             return Err(EINVAL);
         }
         let [vm_id, handle, offset, flags] =
-            UserSlice::new(UserPtr::from_addr(data.pointer as _), size)
+            UserSlice::new(UserPtr::from_addr(data.pointer as usize), size)
                 .reader()
                 .read::<[u32; 4]>()?;
         if flags != 0 || handle == 0 || offset % core::mem::align_of::<i32>() as u32 != 0 {
@@ -519,23 +972,35 @@ impl File {
 
     /// IOCTL: vm_create: Create a new `Vm`.
     pub(crate) fn vm_create(
-        device: &AsahiDevice,
+        device: &AsahiDrmDevice<drm::Registered>,
+        reg_data: &driver::AsahiDrmRegistrationData<'_>,
         data: &mut uapi::drm_asahi_vm_create,
         file: &DrmFile,
     ) -> Result<u32> {
-        if device.g17().is_some() {
+        if reg_data.gpu.as_any().is::<crate::g17::Gpu>() {
             // G17P reports HAL200; it accepts the acknowledgement but does not require it.
             if data.flags & !uapi::drm_asahi_vm_create_flags_DRM_ASAHI_VM_CREATE_HAL200 != 0 {
                 return Err(EINVAL);
             }
-        } else {
-            let hal = device.gpu()?.params()?.gpu_hal_generation;
-            let expected = if hal == 200 { uapi::drm_asahi_vm_create_flags_DRM_ASAHI_VM_CREATE_HAL200 } else { 0 };
-            if data.flags != expected { return Err(EINVAL); }
+        } else if data.flags != 0 {
+            // Every other runtime here reports DRM_ASAHI_GPU_HAL_LEGACY.
+            return Err(EINVAL);
         }
-        if let Some(gate) = &file.inner().m3_client { gate.admit_vm(device, data.flags)?; }
+        // Take the table slot first, so that a VM past the cap is refused before anything of it
+        // is built.
+        let vm_xa = file.inner().vms();
+        let resv = reserve_vm_slot(vm_xa.get_ref())?;
+        let id: u32 = resv.index().try_into()?;
+        reg_data.gpu.admit_vm(
+            device.as_ref().as_ref(),
+            file.inner()
+                .params_size
+                .load(core::sync::atomic::Ordering::Relaxed),
+            data.flags,
+        )?;
+
         let kernel_range = data.kernel_start..data.kernel_end;
-        let user_range = device.gpu()?.user_range()?;
+        let user_range = file.inner().user_range.clone();
 
         // Validate requested kernel range
         if !user_range.is_superset(kernel_range.clone())
@@ -555,13 +1020,27 @@ impl File {
         let kernel_gpu_range = kernel_range.start..(kernel_range.start + kernel_half_size);
         let kernel_gpufw_range = kernel_gpu_range.end..kernel_range.end;
 
-        let gpu = device.gpu()?;
+        let gpu = &reg_data.gpu;
         let file_id = file.inner().id;
-        let vm = gpu.new_vm(kernel_range.clone())?;
-
-        let vm_xa = file.inner().vms();
-        let resv = vm_xa.lock().reserve_limit(1..=u32::MAX, GFP_KERNEL)?;
-        let id: u32 = resv.index().try_into()?;
+        let vm = gpu
+            .new_vm_for_file(kernel_range.clone(), file_id, &file.inner().mem)?
+            .with_memory_client(file.inner().mem.clone())
+            .with_job_lifetime()?;
+        // G16 registers a retained backend owner before returning this VM. Any later
+        // allocation can fail before file::Vm exists to run its normal close path.
+        let failed_vm = ScopeGuard::new_with_data(
+            (vm.clone(), user_range.clone(), kernel_range.clone()),
+            |(vm, user_range, kernel_range)| {
+                if !vm.is_closed() {
+                    vm.close_idle_reclaim();
+                    if let Err(error) = vm.unmap_user_ranges(user_range, kernel_range) {
+                        pr_err!("VM create: closing unpublished VM failed: {:?}\n", error);
+                    }
+                    vm.bo_deferred_cleanup();
+                    gpu.vm_closed(&vm);
+                }
+            },
+        );
 
         mod_dev_dbg!(device, "[File {} VM {}]: VM Create\n", file_id, id);
         mod_dev_dbg!(
@@ -605,17 +1084,17 @@ impl File {
             file_id,
             id
         );
+        // Already zero: shmem zero-fills every new page.
         let mut dummy_obj = gem::new_kernel_object(device, 0x4000)?;
-        dummy_obj.vmap()?.memset(0);
         let dummy_mapping = dummy_obj.map_at(
             &vm,
-            device.gpu()?.unknown_page()?,
+            gpu.unknown_page(),
             mmu::PROT_GPU_SHARED_RW,
             true,
         )?;
+        vm.retain_mapping(dummy_mapping)?;
 
         mod_dev_dbg!(device, "[File {} VM {}]: VM created\n", file_id, id);
-        let profile_vm_id = vm.id();
         resv.fill(KBox::new(
             Vm {
                 shrinker: if vm.residency_reclaim_enabled() {
@@ -626,25 +1105,23 @@ impl File {
                 ualloc,
                 ualloc_priv,
                 vm,
-                kernel_range,
                 user_range,
-                _dummy_mapping: dummy_mapping,
+                kernel_range,
+                gpu: gpu.clone(),
             },
             GFP_KERNEL,
         )?)?;
 
+        drop(failed_vm.dismiss());
         data.vm_id = id;
-        if crate::debug::debug_enabled(crate::debug::DebugFlags::M3PassTiming) {
-            dev_info!(device, "M3_VM_PROFILE pid={} file={} handle={} vm={}\n",
-                kernel::current!().group_leader().pid(), file_id, id, profile_vm_id);
-        }
 
         Ok(0)
     }
 
     /// IOCTL: vm_destroy: Destroy a `Vm`.
     pub(crate) fn vm_destroy(
-        _device: &AsahiDevice,
+        _device: &AsahiDrmDevice<drm::Registered>,
+        _reg_data: &driver::AsahiDrmRegistrationData<'_>,
         data: &mut uapi::drm_asahi_vm_destroy,
         file: &DrmFile,
     ) -> Result<u32> {
@@ -652,13 +1129,15 @@ impl File {
         if vm.is_none() {
             Err(ENOENT)
         } else {
+            drop(vm);
             Ok(0)
         }
     }
 
     /// IOCTL: gem_create: Create a new GEM object.
     pub(crate) fn gem_create(
-        device: &AsahiDevice,
+        device: &AsahiDrmDevice,
+        reg_data: &driver::AsahiDrmRegistrationData<'_>,
         data: &mut uapi::drm_asahi_gem_create,
         file: &DrmFile,
     ) -> Result<u32> {
@@ -686,7 +1165,6 @@ impl File {
             let vms = file.inner().vms();
             let vms = vms.lock();
             let vm = &vms.get(data.vm_id.try_into()?).ok_or(ENOENT)?.vm;
-            // Only G17 VMs enable residency reclaim.
             reclaim_cpu = vm.residency_reclaim_enabled();
             resv_gem = vm.get_resv_obj();
             Some(resv_gem.deref())
@@ -694,7 +1172,51 @@ impl File {
             None
         };
 
-        let gem = gem::new_object(device, data.size.try_into()?, data.flags, resv_obj, reclaim_cpu)?;
+        let size = gem::checked_object_size(data.size.try_into()?)?;
+        let admitted = if reclaim_cpu {
+            memacct::LEDGER.admit_reclaimable(&file.inner().mem, size as u64)
+        } else {
+            memacct::LEDGER.admit(&file.inner().mem, size as u64)
+        };
+        let commit = admitted.inspect_err(|_| {
+            cls_pr_debug!(
+                Errors,
+                "gem_create: {:#x} bytes refused by the GPU memory limits\n",
+                size
+            );
+        })?;
+        // Large G17 user objects are populated in full by the first VM_BIND.
+        // Let them release clean page cache, but do not swap out the rest of
+        // the system for them folio by folio. Userspace can evict its BO
+        // cache and retry after ENOMEM.
+        let pages_bounded_reclaim =
+            gem::user_pages_bounded_reclaim(size, reg_data.gpu.as_any().is::<crate::g17::Gpu>());
+        let gem = gem::new_object(
+            device,
+            size,
+            data.flags,
+            resv_obj,
+            reclaim_cpu,
+            pages_bounded_reclaim,
+            commit,
+        )?;
+        if reg_data.gpu.prepare_new_objects() {
+            #[cfg(CONFIG_DRM_ASAHI_G15)]
+            if reg_data.gpu.as_any().is::<crate::g15::Gpu>() {
+                gem::prepare_new_object_g15(&gem)?;
+            } else {
+                let registered = device.registration_guard().ok_or(ENODEV)?;
+                let parent: &kernel::platform::Device<kernel::device::Bound> = registered.as_ref();
+                gem::prepare_new_object(&gem, parent.as_ref())?;
+            }
+            #[cfg(not(CONFIG_DRM_ASAHI_G15))]
+            let registered = device.registration_guard().ok_or(ENODEV)?;
+            #[cfg(not(CONFIG_DRM_ASAHI_G15))]
+            {
+                let parent: &kernel::platform::Device<kernel::device::Bound> = registered.as_ref();
+                gem::prepare_new_object(&gem, parent.as_ref())?;
+            }
+        }
 
         let handle = gem.create_handle(file)?;
         data.handle = handle;
@@ -710,9 +1232,143 @@ impl File {
         Ok(0)
     }
 
+    /// Whether this GPU takes objects over user memory (DRM_IOCTL_ASAHI_GEM_USERPTR).
+    ///
+    /// The bindings of G16, G17 and G18 user VMs are the ones that admit such an object's pages.
+    /// They are GPU-only page-table entries (`mmu::PROT_GPU_SHARED_*`), and the GPU's accesses
+    /// through those are coherent with the CPU caches, as they are for the cacheable CPU mappings
+    /// of ordinary objects (DRM_ASAHI_GEM_WRITEBACK): see `gem::new_user_memory_object()`.
+    fn supports_user_memory(reg_data: &driver::AsahiDrmRegistrationData<'_>) -> bool {
+        #[cfg(CONFIG_DRM_ASAHI_G16)]
+        if reg_data.gpu.as_any().is::<crate::g16::Gpu>() {
+            return true;
+        }
+        #[cfg(CONFIG_DRM_ASAHI_G18)]
+        if reg_data.gpu.as_any().is::<crate::g18::drm::G18DrmGpu>() {
+            return true;
+        }
+        reg_data.gpu.as_any().is::<crate::g17::Gpu>()
+    }
+
+    /// IOCTL: gem_userptr: Create a GEM object over the caller's own memory.
+    pub(crate) fn gem_userptr(
+        device: &AsahiDrmDevice,
+        reg_data: &driver::AsahiDrmRegistrationData<'_>,
+        data: &mut uapi::drm_asahi_gem_userptr,
+        file: &DrmFile,
+    ) -> Result<u32> {
+        mod_dev_dbg!(
+            device,
+            "[File {}]: IOCTL: gem_userptr addr={:#x} size={:#x}\n",
+            file.inner().id,
+            data.userptr,
+            data.size
+        );
+
+        if !Self::supports_user_memory(reg_data) {
+            return Err(EOPNOTSUPP);
+        }
+        let private = data.flags & uapi::drm_asahi_gem_flags_DRM_ASAHI_GEM_VM_PRIVATE != 0;
+        if data.flags
+            & !(uapi::drm_asahi_gem_flags_DRM_ASAHI_GEM_VM_PRIVATE
+                | uapi::drm_asahi_gem_flags_DRM_ASAHI_GEM_USERPTR_READ_ONLY)
+            != 0
+            || (!private && data.vm_id != 0)
+            || data.pad != 0
+            || data.size == 0
+            || (data.userptr | data.size) & (mmu::UAT_PGMSK | (kernel::page::PAGE_SIZE - 1)) as u64
+                != 0
+        {
+            cls_pr_debug!(Errors, "gem_userptr: Invalid arguments\n");
+            return Err(EINVAL);
+        }
+        let addr = usize::try_from(data.userptr)?;
+        let size = gem::checked_object_size(data.size.try_into()?)?;
+        let writable = data.flags & uapi::drm_asahi_gem_flags_DRM_ASAHI_GEM_USERPTR_READ_ONLY == 0;
+
+        let resv_gem;
+        let resv_obj = if private {
+            let vms = file.inner().vms();
+            let vms = vms.lock();
+            resv_gem = vms
+                .get(data.vm_id.try_into()?)
+                .ok_or(ENOENT)?
+                .vm
+                .get_resv_obj();
+            Some(resv_gem.deref())
+        } else {
+            None
+        };
+
+        let commit = memacct::LEDGER
+            .admit(&file.inner().mem, size as u64)
+            .inspect_err(|_| {
+                cls_pr_debug!(
+                    Errors,
+                    "gem_userptr: {:#x} bytes refused by the GPU memory limits\n",
+                    size
+                );
+            })?;
+        let pages = gem::UserPages::pin(addr, size, writable).inspect_err(|e| {
+            cls_pr_debug!(Errors, "gem_userptr: pinning failed: {:?}\n", e);
+        })?;
+        let registered = device.registration_guard().ok_or(ENODEV)?;
+        let parent: &kernel::platform::Device<kernel::device::Bound> = registered.as_ref();
+        let gem = gem::new_user_memory_object(
+            device,
+            parent.as_ref(),
+            pages,
+            data.flags,
+            resv_obj,
+            commit,
+        )?;
+        drop(registered);
+
+        data.handle = gem.create_handle(file)?;
+
+        mod_dev_dbg!(
+            device,
+            "[File {}]: IOCTL: gem_userptr size={:#x} handle={:#x?}\n",
+            file.inner().id,
+            size,
+            data.handle
+        );
+
+        Ok(0)
+    }
+
+    /// Whether this GPU takes residency requests (DRM_IOCTL_ASAHI_GEM_RESIDENCY): only G17 user
+    /// VMs release idle memory under pressure.
+    fn supports_residency_control(reg_data: &driver::AsahiDrmRegistrationData<'_>) -> bool {
+        reg_data.gpu.as_any().is::<crate::g17::Gpu>()
+    }
+
+    /// IOCTL: gem_residency: Keep an object's memory resident, or return it to the default
+    /// policy.
+    pub(crate) fn gem_residency(
+        _device: &AsahiDrmDevice,
+        reg_data: &driver::AsahiDrmRegistrationData<'_>,
+        data: &mut uapi::drm_asahi_gem_residency,
+        file: &DrmFile,
+    ) -> Result<u32> {
+        if !Self::supports_residency_control(reg_data) {
+            return Err(EOPNOTSUPP);
+        }
+        if data.flags & !uapi::drm_asahi_gem_residency_flags_DRM_ASAHI_GEM_RESIDENCY_KEEP != 0 {
+            return Err(EINVAL);
+        }
+        let gem = gem::Object::lookup_handle(file, data.handle)?;
+        gem::set_keep_resident(
+            &gem,
+            data.flags & uapi::drm_asahi_gem_residency_flags_DRM_ASAHI_GEM_RESIDENCY_KEEP != 0,
+        )?;
+        Ok(0)
+    }
+
     /// IOCTL: gem_mmap_offset: Assign an mmap offset to a GEM object.
     pub(crate) fn gem_mmap_offset(
-        device: &AsahiDevice,
+        device: &AsahiDrmDevice,
+        _reg_data: &driver::AsahiDrmRegistrationData<'_>,
         data: &mut uapi::drm_asahi_gem_mmap_offset,
         file: &DrmFile,
     ) -> Result<u32> {
@@ -729,20 +1385,21 @@ impl File {
         }
 
         let gem = gem::Object::lookup_handle(file, data.handle)?;
+        // The caller maps a user-memory object's memory itself.
+        if gem.is_user_memory() {
+            return Err(EINVAL);
+        }
         data.offset = gem.create_mmap_offset()?;
         Ok(0)
     }
 
     /// IOCTL: gem_madvise: Mark a VM-private object purgeable or needed.
     pub(crate) fn gem_madvise(
-        device: &AsahiDevice,
+        _device: &AsahiDrmDevice,
+        _reg_data: &driver::AsahiDrmRegistrationData<'_>,
         data: &mut uapi::drm_asahi_gem_madvise,
         file: &DrmFile,
     ) -> Result<u32> {
-        // Only the G17P runtime implements purgeable objects.
-        if device.g17().is_none() {
-            return Err(EINVAL);
-        }
         if data.pad != 0 || data.madv > uapi::drm_asahi_gem_madv_DRM_ASAHI_GEM_MADV_DONTNEED {
             return Err(EINVAL);
         }
@@ -756,8 +1413,9 @@ impl File {
 
     /// IOCTL: vm_bind: Map or unmap memory into a Vm.
     pub(crate) fn vm_bind(
-        device: &AsahiDevice,
-        data: &uapi::drm_asahi_vm_bind,
+        device: &AsahiDrmDevice<drm::Registered>,
+        reg_data: &driver::AsahiDrmRegistrationData<'_>,
+        data: &mut uapi::drm_asahi_vm_bind,
         file: &DrmFile,
     ) -> Result<u32> {
         mod_dev_dbg!(
@@ -772,44 +1430,51 @@ impl File {
             return Err(EINVAL);
         }
 
-        if device.g17().is_some() {
-            return Self::vm_bind_g17(data, file);
+        if let Some(limit) = reg_data.gpu.bind_batch_limit() {
+            if data.num_binds == 0
+                || data.num_binds > limit
+                || data.userptr == 0
+                || data.stride % 8 != 0
+                || data.stride as usize > kernel::page::PAGE_SIZE
+            {
+                cls_pr_debug!(Errors, "vm_bind: Batch outside the GPU's limits\n");
+                return Err(EINVAL);
+            }
+        }
+
+        if reg_data.gpu.as_any().is::<crate::g17::Gpu>() || reg_data.gpu.tracked_submission() {
+            return Self::vm_bind_g17(data, file, reg_data.gpu.sparse_tiles());
         }
 
         let vm_id = data.vm_id.try_into()?;
 
         let mut vec = KVec::new();
-        let size = (data.stride * data.num_binds) as usize;
-        let reader = UserSlice::new(UserPtr::from_addr(data.userptr as _), size).reader();
+        let size = usize::try_from(data.stride)?
+            .checked_mul(usize::try_from(data.num_binds)?)
+            .ok_or(EOVERFLOW)?;
+        let reader = UserSlice::new(UserPtr::from_addr(data.userptr as usize), size).reader();
         reader.read_all(&mut vec, GFP_KERNEL)?;
         let mut reader = Reader::new(&vec);
 
         for _i in 0..data.num_binds {
             let bind: uapi::drm_asahi_gem_bind_op = reader.read_up_to(data.stride as usize)?;
-            // Preserve the bind diagnostic without formatting every normal
-            // desktop allocation into the kernel journal.
-            cls_pr_debug!(Mmu,
-                "GPU bind: vm={} addr={:#x} range={:#x} offset={:#x} flags={:#x} handle={}\n",
-                data.vm_id,
-                bind.addr,
-                bind.range,
-                bind.offset,
-                bind.flags,
-                bind.handle,
-            );
-            Self::do_gem_bind_unbind(vm_id, &bind, file)?;
+            Self::do_gem_bind_unbind(device, vm_id, &bind, file)?;
         }
 
         Ok(0)
     }
 
     /// Validate all operations and retain their objects before changing a tracked VM.
-    fn vm_bind_g17(data: &uapi::drm_asahi_vm_bind, file: &DrmFile) -> Result<u32> {
+    fn vm_bind_g17(
+        data: &uapi::drm_asahi_vm_bind,
+        file: &DrmFile,
+        sparse_tiles: bool,
+    ) -> Result<u32> {
         let count = usize::try_from(data.num_binds)?;
         let stride = usize::try_from(data.stride)?;
         let size = stride.checked_mul(count).ok_or(EOVERFLOW)?;
-        let mut bytes = KVec::new();
-        UserSlice::new(UserPtr::from_addr(data.userptr as _), size)
+        let mut bytes = KVVec::new();
+        UserSlice::new(UserPtr::from_addr(data.userptr as usize), size)
             .reader()
             .read_all(&mut bytes, GFP_KERNEL)?;
         let (vm, user_range, kernel_range) = {
@@ -822,7 +1487,7 @@ impl File {
                 entry.kernel_range.clone(),
             )
         };
-        let mut batch = mmu::PreparedUserBindBatch::new(count)?;
+        let mut batch = mmu::PreparedUserBindBatch::new(&vm, count)?;
         let mut unmaps = 0;
         // A fresh reader per declared stride also skips extension bytes in longer records.
         for bytes in bytes.chunks_exact(stride) {
@@ -848,25 +1513,34 @@ impl File {
                 unmaps += 1;
                 continue;
             }
+            Self::check_map_flags(op.flags, sparse_tiles)?;
             vm.wait_for_user_map_admission()?;
-            if op.flags
-                & !(uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_READ
-                    | uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_WRITE
-                    | uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_SINGLE_PAGE)
-                != 0
-            {
-                return Err(EINVAL);
-            }
+            let sparse_tile = op.flags & DRM_ASAHI_BIND_SPARSE_TILE != 0;
+            let cached = op.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_CACHED != 0;
             let read = op.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_READ != 0;
             let write = op.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_WRITE != 0;
-            let prot = match (read, write) {
+            if cached && !vm.cached_user_binds() {
+                return Err(EOPNOTSUPP);
+            }
+            let mut prot = match (read, write) {
                 (true, true) => mmu::PROT_GPU_SHARED_RW,
                 (true, false) => mmu::PROT_GPU_SHARED_RO,
                 (false, true) => mmu::PROT_GPU_SHARED_WO,
                 (false, false) => return Err(EINVAL),
             };
+            if cached {
+                prot = prot.as_cached();
+            }
             let single_page = op.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_SINGLE_PAGE != 0;
             let object = gem::Object::lookup_handle(file, op.handle)?;
+            if cached && !gem::allows_cached_user_bind(&object) {
+                cls_pr_debug!(
+                    Errors,
+                    "vm_bind: CACHED rejected for external/userptr handle={:#x}\n",
+                    op.handle
+                );
+                return Err(EINVAL);
+            }
             let accessed = if single_page {
                 mmu::UAT_PGSZ as u64
             } else {
@@ -875,7 +1549,6 @@ impl File {
             if op.offset.checked_add(accessed).ok_or(EINVAL)? > u64::try_from(object.size())? {
                 return Err(EINVAL);
             }
-            vm.validate_context_binding(op.addr, op.range, single_page)?;
             batch.push_map(vm.prepare_bind_object(
                 &object,
                 op.addr,
@@ -883,27 +1556,65 @@ impl File {
                 op.offset,
                 prot,
                 single_page,
+                sparse_tile,
             )?)?;
         }
         vm.reserve_deferred_user_unmaps(unmaps)?;
         vm.commit_prepared_user_bind_batch(&mut batch)?;
-        vm.bo_deferred_cleanup();
         Ok(0)
     }
 
+    /// Checks the flag word of a tracked VM_BIND map before any object lookup. SPARSE_TILE is
+    /// accepted only from a GPU that offers it (`sparse_tiles`), and only with SINGLE_PAGE.
+    fn check_map_flags(flags: u32, sparse_tiles: bool) -> Result {
+        if flags
+            & !(uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_READ
+                | uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_WRITE
+                | uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_SINGLE_PAGE
+                | uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_CACHED
+                | DRM_ASAHI_BIND_SPARSE_TILE)
+            != 0
+        {
+            cls_pr_debug!(Errors, "vm_bind: invalid flags {:#x}\n", flags);
+            return Err(EINVAL);
+        }
+        let sparse_tile = flags & DRM_ASAHI_BIND_SPARSE_TILE != 0;
+        let single_page = flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_SINGLE_PAGE != 0;
+        if sparse_tile && (!sparse_tiles || !single_page) {
+            cls_pr_debug!(
+                Errors,
+                "vm_bind: SPARSE_TILE not offered (flags={:#x})\n",
+                flags
+            );
+            return Err(EINVAL);
+        }
+        // A repeated-page or sparse-tile bind is a fill, not a memory window:
+        // the flag would mark leaves whose backing never holds object data.
+        if flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_CACHED != 0 && single_page {
+            cls_pr_debug!(Errors, "vm_bind: CACHED invalid with flags {:#x}\n", flags);
+            return Err(EINVAL);
+        }
+        Ok(())
+    }
+
     pub(crate) fn do_gem_bind_unbind(
+        device: &AsahiDrmDevice<drm::Registered>,
         vm_id: usize,
         data: &uapi::drm_asahi_gem_bind_op,
         file: &DrmFile,
     ) -> Result<u32> {
+        if data.range == 0 {
+            return Err(EINVAL);
+        }
         if (data.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_UNBIND) != 0 {
-            Self::do_gem_unbind(vm_id, data, file)
+            Self::do_gem_unbind(device, vm_id, data, file)
         } else {
-            Self::do_gem_bind(vm_id, data, file)
+            Self::do_gem_bind(device, vm_id, data, file)
         }
     }
 
     pub(crate) fn do_gem_bind(
+        device: &AsahiDrmDevice<drm::Registered>,
         vm_id: usize,
         data: &uapi::drm_asahi_gem_bind_op,
         file: &DrmFile,
@@ -921,6 +1632,7 @@ impl File {
         if (data.flags
             & !(uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_READ
                 | uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_WRITE
+                | uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_CACHED
                 | uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_SINGLE_PAGE))
             != 0
         {
@@ -929,6 +1641,11 @@ impl File {
         }
 
         let single_page = data.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_SINGLE_PAGE != 0;
+        let cached = data.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_CACHED != 0;
+        if cached && single_page {
+            cls_pr_debug!(Errors, "gem_bind: CACHED with SINGLE_PAGE\n");
+            return Err(EINVAL);
+        }
 
         let bo = gem::Object::lookup_handle(file, data.handle)?;
 
@@ -946,9 +1663,7 @@ impl File {
             return Err(EINVAL);
         }
 
-        if file.inner().m3_client.is_none()
-            && !LEGACY_VM_USER_RANGE.is_superset(range.clone())
-        {
+        if !file.inner().user_range.is_superset(range.clone()) {
             cls_pr_debug!(
                 Errors,
                 "gem_bind: Invalid map range {:#x}..{:#x} (not contained in user range)\n",
@@ -958,7 +1673,7 @@ impl File {
             return Err(EINVAL); // Invalid map range
         }
 
-        let prot = if data.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_READ != 0 {
+        let mut prot = if data.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_READ != 0 {
             if data.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_WRITE != 0 {
                 mmu::PROT_GPU_SHARED_RW
             } else {
@@ -974,6 +1689,9 @@ impl File {
             );
             return Err(EINVAL); // Must specify one of DRM_ASAHI_BIND_{READ,WRITE}
         };
+        if cached {
+            prot = prot.as_cached();
+        }
 
         let vms_xa = file.inner().vms();
         let guard = vms_xa.lock();
@@ -982,21 +1700,24 @@ impl File {
         // Clone it immediately so we aren't holding the XArray lock
         let vm = guarded_vm.vm.clone();
         let kernel_range = guarded_vm.kernel_range.clone();
-        let user_range = guarded_vm.user_range.clone();
         let _ = guarded_vm;
         core::mem::drop(guard);
 
-        if file.inner().m3_client.is_some() && !user_range.is_superset(range.clone()) {
-            cls_pr_debug!(
-                Errors,
-                "gem_bind: Invalid map range {:#x}..{:#x} (not contained in user range)\n",
-                start,
-                end
-            );
-            return Err(EINVAL); // Invalid map range
+        if cached && !vm.cached_user_binds() {
+            cls_pr_debug!(Errors, "gem_bind: CACHED unsupported on this VM\n");
+            return Err(EOPNOTSUPP);
         }
 
-        if kernel_range.overlaps(range.clone()) {
+        if cached && !gem::allows_cached_user_bind(&bo) {
+            cls_pr_debug!(
+                Errors,
+                "gem_bind: CACHED rejected for external/userptr handle={:#x}\n",
+                data.handle
+            );
+            return Err(EINVAL);
+        }
+
+        if kernel_range.overlaps(range) {
             cls_pr_debug!(
                 Errors,
                 "gem_bind: Invalid map range {:#x}..{:#x} (intrudes in kernel range)\n",
@@ -1005,23 +1726,24 @@ impl File {
             );
             return Err(EINVAL);
         }
-        if vm.driver_range_overlaps(range.clone()) {
-            cls_pr_debug!(
-                Errors,
-                "gem_bind: map range {:#x}..{:#x} overlaps a device-owned VA\n",
-                start,
-                end
-            );
-            return Err(EINVAL);
-        }
 
-        vm.bind_object(&bo, data.addr, data.range, data.offset, prot, single_page)?;
+        vm.bind_object(
+            device,
+            &bo,
+            data.addr,
+            data.range,
+            data.offset,
+            prot,
+            single_page,
+        )?;
+
         vm.bo_deferred_cleanup();
 
         Ok(0)
     }
 
     pub(crate) fn do_gem_unbind(
+        device: &AsahiDrmDevice<drm::Registered>,
         vm_id: usize,
         data: &uapi::drm_asahi_gem_bind_op,
         file: &DrmFile,
@@ -1048,16 +1770,14 @@ impl File {
         let end = data.addr.checked_add(data.range).ok_or(EINVAL)?;
         let range = start..end;
 
-        if file.inner().m3_client.is_none()
-            && !LEGACY_VM_USER_RANGE.is_superset(range.clone())
-        {
+        if !file.inner().user_range.is_superset(range.clone()) {
             cls_pr_debug!(
                 Errors,
                 "gem_bind: Invalid unmap range {:#x}..{:#x} (not contained in user range)\n",
                 start,
                 end
             );
-            return Err(EINVAL); // Invalid unmap range
+            return Err(EINVAL); // Invalid map range
         }
 
         let vms_xa = file.inner().vms();
@@ -1067,19 +1787,8 @@ impl File {
         // Clone it immediately so we aren't holding the XArray lock
         let vm = guarded_vm.vm.clone();
         let kernel_range = guarded_vm.kernel_range.clone();
-        let user_range = guarded_vm.user_range.clone();
         let _ = guarded_vm;
         core::mem::drop(guard);
-
-        if file.inner().m3_client.is_some() && !user_range.is_superset(range.clone()) {
-            cls_pr_debug!(
-                Errors,
-                "gem_bind: Invalid unmap range {:#x}..{:#x} (not contained in user range)\n",
-                start,
-                end
-            );
-            return Err(EINVAL); // Invalid map range
-        }
 
         if kernel_range.overlaps(range.clone()) {
             cls_pr_debug!(
@@ -1090,25 +1799,86 @@ impl File {
             );
             return Err(EINVAL);
         }
-        if vm.driver_range_overlaps(range.clone()) {
-            cls_pr_debug!(
-                Errors,
-                "gem_unbind: range {:#x}..{:#x} overlaps a device-owned VA\n",
-                start,
-                end
-            );
-            return Err(EINVAL);
-        }
 
-        vm.unmap_range(range.start, range.range())?;
-
+        vm.unmap_range(Some(device.as_ref().as_ref()), range.start, range.range())?;
 
         vm.bo_deferred_cleanup();
 
         Ok(0)
     }
 
+    /// Runs once, at the first GEM handle close of an exiting task's file.
+    ///
+    /// Handles close through GEM_CLOSE, which an exiting task cannot issue, or when the file is
+    /// released, so an exiting task here is releasing the file.
+    ///
+    /// Such a file closes its GEM handles before the driver sees it go. The client is gone:
+    /// its G17 VMs are marked closed first, as `File::drop` does, so work that fails once an
+    /// object leaves is unobserved teardown. Closing a handle also unmaps the object at
+    /// once from VMs that do not track jobs (G13/G14), where work left running would fault,
+    /// so the queues are drained. A live client unmaps only what its work no longer uses.
+    fn close_on_exit(file: &DrmFile) {
+        // SAFETY: `current` is valid for the running task.
+        let exiting =
+            unsafe { (*kernel::task::Task::current_raw()).flags } & bindings::PF_EXITING != 0;
+        if !exiting || file.inner().drained.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        // M5 VMs keep their mark at file close.
+        Self::mark_clients_closed(file.inner(), |vm| {
+            (vm.gpu.as_any().is::<crate::g17::Gpu>() && !vm.vm.is_m5()) || {
+                #[cfg(CONFIG_DRM_ASAHI_G16)]
+                {
+                    vm.gpu.as_any().is::<crate::g16::Gpu>()
+                }
+                #[cfg(not(CONFIG_DRM_ASAHI_G16))]
+                {
+                    false
+                }
+            }
+        });
+        let mut index = 0;
+        loop {
+            // Clone since we can't hold the xarray spinlock while waiting.
+            let Some((idx, queue)) =
+                file.inner()
+                    .queues()
+                    .find(index, usize::MAX)
+                    .map(|(idx, guard)| {
+                        let queue: Arc<Mutex<TableQueue>> = guard.borrow().into();
+                        (idx, queue)
+                    })
+            else {
+                break;
+            };
+            queue.lock().drain();
+            if idx == usize::MAX {
+                break;
+            }
+            index = idx + 1;
+        }
+    }
+
+    /// Tells the status of each VM `which` selects that its client is gone: nobody sees the
+    /// failures of the client's remaining work any more.
+    fn mark_clients_closed(this: Pin<&Self>, which: impl Fn(&Vm) -> bool) {
+        let mut index = 0;
+        while let Some((idx, entry)) = this.vms().find(index, usize::MAX) {
+            let vm: &Vm = entry.borrow();
+            let status = if which(vm) { vm.vm.status().cloned() } else { None };
+            drop(entry);
+            if let Some(status) = status {
+                status.mark_client_closed();
+            }
+            if idx == usize::MAX {
+                break;
+            }
+            index = idx + 1;
+        }
+    }
+
     pub(crate) fn unbind_gem_object(file: &DrmFile, bo: &gem::Object) -> Result {
+        Self::close_on_exit(file);
         // TODO: use iter()
         let mut index = 0;
         loop {
@@ -1121,7 +1891,6 @@ impl File {
                     let vm = file_vm.borrow().vm.clone();
                     core::mem::drop(file_vm);
                     vm.drop_mappings(bo)?;
-
                     if idx == usize::MAX {
                         break;
                     }
@@ -1135,7 +1904,8 @@ impl File {
 
     /// IOCTL: gem_bind_object: Map or unmap a GEM object as a special object.
     pub(crate) fn gem_bind_object(
-        device: &AsahiDevice,
+        device: &AsahiDrmDevice<drm::Registered>,
+        reg_data: &driver::AsahiDrmRegistrationData<'_>,
         data: &mut uapi::drm_asahi_gem_bind_object,
         file: &DrmFile,
     ) -> Result<u32> {
@@ -1164,7 +1934,7 @@ impl File {
 
         match data.op {
             uapi::drm_asahi_bind_object_op_DRM_ASAHI_BIND_OBJECT_OP_BIND => {
-                Self::do_gem_bind_object(device, data, file)
+                Self::do_gem_bind_object(reg_data, data, file)
             }
             uapi::drm_asahi_bind_object_op_DRM_ASAHI_BIND_OBJECT_OP_UNBIND => {
                 Self::do_gem_unbind_object(device, data, file)
@@ -1177,7 +1947,8 @@ impl File {
     }
 
     pub(crate) fn do_gem_bind_object(
-        device: &AsahiDevice,
+        reg_data: &driver::AsahiDrmRegistrationData<'_>,
+        // device: &AsahiDrmDevice,
         data: &mut uapi::drm_asahi_gem_bind_object,
         file: &DrmFile,
     ) -> Result<u32> {
@@ -1204,26 +1975,48 @@ impl File {
             .try_into()?;
         let bo = gem::ObjectRef::new(gem::Object::lookup_handle(file, data.handle)?);
 
-        let mapping = Arc::new(
-            device.gpu()?.map_timestamp_buffer(bo, offset..end_offset)?,
-            GFP_KERNEL,
-        )?;
-        let obj = KBox::new(Object::TimestampBuffer(mapping), GFP_KERNEL)?;
-        let handle = file
-            .inner()
-            .objects()
+        // Charge the bind and take its table slot first, so that a bind past the client's memory
+        // limit is refused (ENOMEM, as an object creation would be) before the buffer gets a
+        // window alias or a CPU mapping. A later failure drops the charge and the slot.
+        let charge = admit_bind(&memacct::LEDGER, &file.inner().mem)?;
+        let objects = file.inner().objects();
+        let resv = objects
             .lock()
-            .insert_limit(1..=u32::MAX, obj, GFP_KERNEL);
-        // StoreError owns the rejected object. Convert it only after the
-        // temporary XArray guard is gone: dropping a mapping may sleep.
-        let handle = handle? as u64;
+            .reserve_limit(1..=u32::MAX, GFP_KERNEL_ACCOUNT)?;
+        let handle: u32 = resv.index().try_into()?;
+        // Take the bound range from the file's share of the firmware timestamp window before
+        // mapping. Past its share the buffer may not go in the window: the backend maps it
+        // without one if it can, or fails with ENOSPC as for a full window. A buffer mapped
+        // without the window gives the share back at once.
+        let limit = window_limit(reg_data.gpu.timestamp_window_size());
+        let window = if limit == 0 {
+            crate::timestamp::WindowPermit::Unrestricted
+        } else {
+            match memacct::Client::take_window(&file.inner().mem, data.range, limit) {
+                Some(share) => crate::timestamp::WindowPermit::Share(share),
+                None => crate::timestamp::WindowPermit::Denied,
+            }
+        };
+        let buffer = reg_data.gpu.map_timestamp_buffer(
+            bo,
+            offset..end_offset,
+            window,
+        )?;
+        let mapping = Arc::new(
+            crate::timestamp::Bound::new(buffer, charge),
+            GFP_KERNEL_ACCOUNT,
+        )?;
+        let obj = KBox::new(Object::TimestampBuffer(mapping), GFP_KERNEL_ACCOUNT)?;
+        // fill() takes and releases the XArray lock itself, so a rejected object, which
+        // StoreError owns, is dropped outside it: dropping a mapping may sleep.
+        resv.fill(obj)?;
 
-        data.object_handle = handle as u32;
+        data.object_handle = handle;
         Ok(0)
     }
 
     pub(crate) fn do_gem_unbind_object(
-        _device: &AsahiDevice,
+        _device: &AsahiDrmDevice,
         data: &mut uapi::drm_asahi_gem_bind_object,
         file: &DrmFile,
     ) -> Result<u32> {
@@ -1265,7 +2058,8 @@ impl File {
 
     /// IOCTL: queue_create: Create a new command submission queue of a given type.
     pub(crate) fn queue_create(
-        device: &AsahiDevice,
+        device: &AsahiDrmDevice<drm::Registered>,
+        reg_data: &driver::AsahiDrmRegistrationData<'_>,
         data: &mut uapi::drm_asahi_queue_create,
         file: &DrmFile,
     ) -> Result<u32> {
@@ -1280,17 +2074,55 @@ impl File {
             data.flags,
         );
 
-        if data.flags != 0 || data.priority > uapi::drm_asahi_priority_DRM_ASAHI_PRIORITY_REALTIME {
+        if data.pad != 0 {
+            cls_pr_debug!(Errors, "queue_create: Invalid arguments\n");
+            return Err(EINVAL);
+        }
+        if data.flags & !uapi::drm_asahi_queue_create_flags_DRM_ASAHI_QUEUE_CREATE_ASYNC_SUBMIT != 0
+            || data.priority > uapi::drm_asahi_priority_DRM_ASAHI_PRIORITY_REALTIME
+        {
             cls_pr_debug!(Errors, "queue_create: Invalid arguments\n");
             return Err(EINVAL);
         }
 
-        // TODO: Allow with CAP_SYS_NICE
-        if data.priority >= uapi::drm_asahi_priority_DRM_ASAHI_PRIORITY_HIGH {
+        // REALTIME stays reserved. HIGH needs CAP_SYS_NICE, DRM master on this device, or active
+        // KMS master on a display card (split KMS/render compositors open the render node); EACCES
+        // lets unprivileged userspace fall back to MEDIUM.
+        if data.priority == uapi::drm_asahi_priority_DRM_ASAHI_PRIORITY_REALTIME {
             cls_pr_debug!(Errors, "queue_create: Invalid priority\n");
             return Err(EINVAL);
         }
+        if data.priority == uapi::drm_asahi_priority_DRM_ASAHI_PRIORITY_HIGH
+            && !reg_data.gpu.supports_high_priority()
+        {
+            cls_pr_debug!(
+                Errors,
+                "queue_create: HIGH priority is not supported on this GPU\n"
+            );
+            return Err(EINVAL);
+        }
+        if data.priority == uapi::drm_asahi_priority_DRM_ASAHI_PRIORITY_HIGH
+            // SAFETY: capable() reads the current ioctl task's credentials.
+            && !unsafe { bindings::capable(bindings::CAP_SYS_NICE as i32) }
+            && !file.is_current_master()
+            && !drm::file::current_is_kms_master()
+        {
+            cls_pr_debug!(
+                Errors,
+                "queue_create: HIGH priority needs CAP_SYS_NICE, DRM master, or KMS master\n"
+            );
+            return Err(EACCES);
+        }
 
+        // The queue counts against the creating process's share of the device's independent
+        // queues, whichever of its files it is created on, so no process can take every
+        // execution context and leave the others, the compositor included, unable to create
+        // one (see [`queue_share`]); a refusal fails with EBUSY.
+        let share = reg_data
+            .gpu
+            .queue_limits()
+            .map(|limits| queue_share::Share::take_current(limits.max_queues))
+            .transpose()?;
         let queues_xa = file.inner().queues();
         let resv = queues_xa.lock().reserve_limit(1..=u32::MAX, GFP_KERNEL)?;
         let vms_xa = file.inner().vms();
@@ -1303,42 +2135,73 @@ impl File {
         let _ = file_vm;
         core::mem::drop(guard);
 
-        let mut queue = device.gpu()?.new_queue(
+        // TODO: Plumb deeper the enum
+        let priority = uapi::drm_asahi_priority_DRM_ASAHI_PRIORITY_REALTIME - data.priority;
+        let mut queue = reg_data.gpu.new_queue(
+            vm.clone(),
+            ualloc.clone(),
+            ualloc_priv.clone(),
+            priority,
+            data.usc_exec_base,
+            file.inner().usage.clone(),
+        )?;
+
+        queue.reserve_render_scs(data.render_scs_layout)?;
+        if data.compute_timeout_ms != 0 {
+            data.compute_timeout_ms = queue.set_compute_timeout(data.compute_timeout_ms)?;
+        }
+        let async_submit =
+            data.flags & uapi::drm_asahi_queue_create_flags_DRM_ASAHI_QUEUE_CREATE_ASYNC_SUBMIT != 0;
+        if async_submit {
+            queue.set_async_submit()?;
+        }
+        let created = QueueArgs {
             vm,
             ualloc,
             ualloc_priv,
-            // TODO: Plumb deeper the enum
-            uapi::drm_asahi_priority_DRM_ASAHI_PRIORITY_REALTIME - data.priority,
-            data.usc_exec_base,
-        )?;
-
-        // Only G17P queues accept a nonzero render ray query scratch layout.
-        queue.reserve_render_scs(data.render_scs_layout)?;
+            priority,
+            usc_exec_base: data.usc_exec_base,
+            render_scs_layout: data.render_scs_layout,
+            compute_timeout_ms: data.compute_timeout_ms,
+            async_submit,
+        };
 
         data.queue_id = resv.index().try_into()?;
-        resv.fill(Arc::pin_init(new_mutex!(queue), GFP_KERNEL)?)?;
+        resv.fill(Arc::pin_init(
+            new_mutex!(TableQueue {
+                queue,
+                created,
+                cmdbuf: KVVec::new(),
+                _share: share,
+            }),
+            GFP_KERNEL,
+        )?)?;
 
         Ok(0)
     }
 
     /// IOCTL: queue_destroy: Destroy a command submission queue.
     pub(crate) fn queue_destroy(
-        _device: &AsahiDevice,
+        _device: &AsahiDrmDevice,
+        _reg_data: &driver::AsahiDrmRegistrationData<'_>,
         data: &mut uapi::drm_asahi_queue_destroy,
         file: &DrmFile,
     ) -> Result<u32> {
         // grab the queue so the xarray spinlock is dropped first
         let queue = file.inner().queues().remove(data.queue_id as usize);
-        if queue.is_none() {
-            Err(ENOENT)
-        } else {
-            Ok(0)
+        let queue = queue.ok_or(ENOENT)?;
+        // Wake a submitter waiting for room in it: it fails with ENOENT. It waits without the
+        // queue's lock, and the admission is the current queue's, which a rebuild replaces.
+        if let Some(room) = queue.lock().queue.admission() {
+            room.close();
         }
+        Ok(0)
     }
 
     /// IOCTL: submit: Submit GPU work to a command submission queue.
     pub(crate) fn submit(
-        device: &AsahiDevice,
+        device: &AsahiDrmDevice,
+        reg_data: &driver::AsahiDrmRegistrationData<'_>,
         data: &mut uapi::drm_asahi_submit,
         file: &DrmFile,
     ) -> Result<u32> {
@@ -1349,11 +2212,22 @@ impl File {
             return Err(EINVAL);
         }
 
-        let gpu = device.gpu()?;
-        gpu.update_globals();
+        let gpu = &reg_data.gpu;
+        if data.cmdbuf_size as usize > gpu.max_cmdbuf_size() {
+            return Err(E2BIG);
+        }
+        // Before anything is allocated for the syncs: each one costs a parsed record, and
+        // a timeline output a chain node its syncobj keeps.
+        if data.in_sync_count as usize + data.out_sync_count as usize > gpu.max_syncs() {
+            cls_pr_debug!(Errors, "submit: Too many syncs\n");
+            return Err(EINVAL);
+        }
+        if let Some(manager) = gpu.manager() {
+            manager.update_globals();
+        }
 
         // Upgrade to Arc<T> to drop the XArray lock early
-        let queue: Arc<Mutex<KBox<dyn queue::Queue>>> = file
+        let queue: Arc<Mutex<TableQueue>> = file
             .inner()
             .queues()
             .lock()
@@ -1377,23 +2251,49 @@ impl File {
             data.queue_id,
             id
         );
-        let mut vec = KVec::new();
-        let copy_commands = |bytes: &mut KVec<u8>| {
-            UserSlice::new(
-                UserPtr::from_addr(data.cmdbuf as _),
-                data.cmdbuf_size as usize,
-            )
-            .reader()
-            .read_all(bytes, GFP_KERNEL)
-        };
-        let guarded = device.g17().is_some();
+        let cmdbuf_size = data.cmdbuf_size as usize;
+        let guarded = gpu.as_any().is::<crate::g17::Gpu>() || gpu.tracked_submission();
         // Once G17 output syncobjs are resolved, its queue must install a fence
-        // on every failure. Take the fallible userspace snapshot before that point.
-        if guarded {
-            copy_commands(&mut vec)?;
-        }
-        let syncs =
-            SyncItem::parse_array(file, data.syncs, data.in_sync_count, data.out_sync_count)?;
+        // on every failure but a refusal (ENOMEM, ENOSPC), which leaves them
+        // untouched (DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED). Take the fallible userspace snapshot before that point,
+        // staging into a buffer taken from the queue's reusable cache so user
+        // copies never execute under `queue.lock()`.
+        let mut cmdbuf = if guarded {
+            let mut buf = queue.lock().take_cmdbuf();
+            if let Err(e) = copy_cmdbuf_from_user(&mut buf, data.cmdbuf, cmdbuf_size) {
+                queue.lock().return_cmdbuf(buf);
+                return Err(e);
+            }
+            Some(buf)
+        } else {
+            None
+        };
+        let cumulative_sync = gpu.as_any().is::<crate::g17::Gpu>() || {
+            #[cfg(CONFIG_DRM_ASAHI_G16)]
+            let g16 = gpu.as_any().is::<crate::g16::Gpu>();
+            #[cfg(not(CONFIG_DRM_ASAHI_G16))]
+            let g16 = false;
+            #[cfg(CONFIG_DRM_ASAHI_G18)]
+            let g18 = gpu.as_any().is::<crate::g18::drm::G18DrmGpu>();
+            #[cfg(not(CONFIG_DRM_ASAHI_G18))]
+            let g18 = false;
+            g16 || g18
+        };
+        let syncs = match SyncItem::parse_array(
+            file,
+            data.syncs,
+            data.in_sync_count,
+            data.out_sync_count,
+            cumulative_sync,
+        ) {
+            Ok(syncs) => syncs,
+            Err(e) => {
+                if let Some(buf) = cmdbuf {
+                    queue.lock().return_cmdbuf(buf);
+                }
+                return Err(e);
+            }
+        };
 
         mod_dev_dbg!(
             device,
@@ -1403,20 +2303,61 @@ impl File {
             id
         );
 
-        // Copy the command buffer into the kernel. Because we need to iterate
-        // the command buffer twice, we do this in one big copy_from_user to
-        // avoid TOCTOU issues.
-        if !guarded {
-            copy_commands(&mut vec)?;
-        }
+        // Copy the command buffer into the kernel outside `queue.lock()`. Because we
+        // need to iterate the command buffer twice, we do this in one big copy_from_user
+        // to avoid TOCTOU issues.
+        let cmdbuf = match cmdbuf.take() {
+            Some(buf) => buf,
+            None => {
+                let mut buf = queue.lock().take_cmdbuf();
+                if let Err(e) = copy_cmdbuf_from_user(&mut buf, data.cmdbuf, cmdbuf_size) {
+                    queue.lock().return_cmdbuf(buf);
+                    return Err(e);
+                }
+                buf
+            }
+        };
 
         let objects = file.inner().objects();
-        let ret = queue
-            .lock()
-            .submit(id, syncs, data.in_sync_count as usize, &vec, objects);
+        // A full queue takes the submission once it has room. Sleep without its lock, which
+        // nothing that frees the room takes, and check again under it. Nothing is published yet,
+        // so a signal restarts the ioctl with the outputs untouched. The outputs are resolved,
+        // though: a wait that fails otherwise (EIO for a failed VM, ENOENT for a destroyed queue
+        // or a closed client) puts its error in them, as any later failure does. The room is the
+        // live queue's, so the rebuild comes first: it replaces the queue, and its budget with it.
+        let mut guard = loop {
+            let mut guard = queue.lock();
+            if let Err(e) = guard.rebuild_if_needed(reg_data, file.inner().usage.clone()) {
+                guard.return_cmdbuf(cmdbuf);
+                return Err(e);
+            }
+            let Some(room) = guard.queue.admission().filter(|room| room.must_wait()) else {
+                break guard;
+            };
+            drop(guard);
+            if let Err(error) = room.wait() {
+                let mut guard = queue.lock();
+                guard.queue.fail_admission(syncs, data.in_sync_count as usize, error);
+                guard.return_cmdbuf(cmdbuf);
+                return Err(error);
+            }
+        };
+        let ret = guard.queue.submit(
+            reg_data,
+            id,
+            syncs,
+            data.in_sync_count as usize,
+            cmdbuf.as_slice(),
+            objects,
+        );
+        guard.return_cmdbuf(cmdbuf);
+        drop(guard);
 
         if ret.is_ok() {
-            if let Some((util_min, duration_ms)) = gpu.syncobj_wait_hint() {
+            if let Some((util_min, duration_ms)) = gpu
+                .client_wait_hint(&file.inner().wait_hint)
+                .or_else(|| gpu.syncobj_wait_hint())
+            {
                 file.set_syncobj_wait_hint(util_min, duration_ms);
             }
         }
@@ -1440,7 +2381,8 @@ impl File {
 
     /// IOCTL: get_time: Get the current GPU timer value.
     pub(crate) fn get_time(
-        device: &AsahiDevice,
+        _device: &AsahiDrmDevice,
+        reg_data: &driver::AsahiDrmRegistrationData<'_>,
         data: &mut uapi::drm_asahi_get_time,
         _file: &DrmFile,
     ) -> Result<u32> {
@@ -1450,8 +2392,8 @@ impl File {
         }
 
         // TODO: Do this on device-init for perf.
-        let gpu = device.gpu()?;
-        let frequency_hz = gpu.base_clock_hz() as u64;
+        let gpu = &reg_data.gpu;
+        let frequency_hz = u64::from(gpu.base_clock_hz());
         let ts_gcd = gcd(frequency_hz, NSEC_PER_SEC as u64);
 
         let num = (NSEC_PER_SEC as u64) / ts_gcd;
@@ -1476,5 +2418,109 @@ impl File {
 impl Drop for File {
     fn drop(&mut self) {
         mod_pr_debug!("[File {}]: Closing...\n", self.id);
+        // The queues drop before the VMs (see the field order), and destroying a queue fails
+        // its queued work with ENOENT or ECANCELED. Nobody sees those any more: the client
+        // closed its file. Say so before any queue goes, as a VM handle closed first did.
+        // SAFETY: `drop` runs on the pinned file in place, and nothing here moves it.
+        let this = unsafe { Pin::new_unchecked(&*self) };
+        Self::mark_clients_closed(this, |_| true);
+    }
+}
+
+#[kernel::macros::kunit_tests(asahi_vm_table)]
+mod vm_table_tests {
+    use super::*;
+
+    #[test]
+    fn a_file_holds_at_most_max_vms_per_file() -> Result {
+        let vms = KBox::pin_init(
+            xarray::XArray::<KBox<Vm>>::new(xarray::AllocKind::Alloc1),
+            GFP_KERNEL,
+        )?;
+        let mut held = KVec::new();
+        for _ in 0..MAX_VMS_PER_FILE {
+            held.push(reserve_vm_slot(&vms)?, GFP_KERNEL)?;
+        }
+        assert_eq!(reserve_vm_slot(&vms).err(), Some(EBUSY));
+        // A destroyed VM frees its slot for the next.
+        held.pop();
+        held.push(reserve_vm_slot(&vms)?, GFP_KERNEL)?;
+        assert_eq!(reserve_vm_slot(&vms).err(), Some(EBUSY));
+        // Another file's VM table has its own budget while the first is full.
+        let other = KBox::pin_init(
+            xarray::XArray::<KBox<Vm>>::new(xarray::AllocKind::Alloc1),
+            GFP_KERNEL,
+        )?;
+        let _other_slot = reserve_vm_slot(&other)?;
+        // Closing the first file releases every slot for reuse.
+        held.clear();
+        let _reused = reserve_vm_slot(&vms)?;
+        Ok(())
+    }
+}
+
+#[kernel::macros::kunit_tests(asahi_bound_object_charge)]
+mod bound_object_charge_tests {
+    use super::*;
+    use crate::memacct::{Ledger, Limits};
+
+    static BINDS: Ledger = Ledger::new();
+
+    #[test]
+    fn a_bind_is_charged_its_records_and_refused_past_the_client_limit() -> Result {
+        // The charge covers the table entry, the bound record and the buffer's heap records.
+        assert!(
+            BOUND_OBJECT_BYTES as usize
+                >= core::mem::size_of::<Object>()
+                    + core::mem::size_of::<crate::timestamp::Bound>()
+                    + crate::timestamp::Buffer::HEAP_BYTES
+        );
+        BINDS.set_limits(Limits { device: 0, client: 4 * BOUND_OBJECT_BYTES });
+        let client = memacct::Client::new()?;
+        let mut held = KVec::new();
+        for _ in 0..4 {
+            held.push(admit_bind(&BINDS, &client)?, GFP_KERNEL)?;
+        }
+        assert_eq!(client.committed(), 4 * BOUND_OBJECT_BYTES);
+        // The fifth is refused with ENOMEM, as an object creation past the limit is, and
+        // charges nothing.
+        assert_eq!(admit_bind(&BINDS, &client).err(), Some(ENOMEM));
+        assert_eq!(client.committed(), 4 * BOUND_OBJECT_BYTES);
+        // An unbind gives its charge back, and the next bind fits again.
+        held.pop();
+        assert_eq!(client.committed(), 3 * BOUND_OBJECT_BYTES);
+        held.push(admit_bind(&BINDS, &client)?, GFP_KERNEL)?;
+        drop(held);
+        assert_eq!(client.committed(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_holds_at_most_its_share_of_the_timestamp_window() -> Result {
+        const MIB: u64 = 1 << 20;
+        let limit = window_limit(64 * MIB);
+        assert_eq!(limit, 4 * MIB);
+        assert_eq!(window_limit(0), 0);
+        let a = memacct::Client::new()?;
+        let b = memacct::Client::new()?;
+        // One file binds up to its share and no further, whatever the buffer sizes.
+        let first = memacct::Client::take_window(&a, 3 * MIB, limit);
+        assert!(first.is_some());
+        assert!(memacct::Client::take_window(&a, 2 * MIB, limit).is_none());
+        let second = memacct::Client::take_window(&a, MIB, limit);
+        assert!(second.is_some());
+        assert_eq!(a.timestamp_window(), 4 * MIB);
+        assert!(memacct::Client::take_window(&a, 16 * 1024, limit).is_none());
+        // Another file has its own share.
+        let other = memacct::Client::take_window(&b, 4 * MIB, limit);
+        assert!(other.is_some());
+        // An unbind gives the share back; a limit of 0 (no window) takes nothing.
+        drop(first);
+        assert_eq!(a.timestamp_window(), MIB);
+        assert!(memacct::Client::take_window(&a, MIB, 0).is_none());
+        drop((second, other));
+        assert_eq!(a.timestamp_window(), 0);
+        assert_eq!(b.timestamp_window(), 0);
+        Ok(())
     }
 }

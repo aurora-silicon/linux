@@ -64,6 +64,14 @@
 };
 
 &dcp {
+	/*
+	 * The DCP scans out swap slots 0, 1 and 3 together, never slot 2. Keep
+	 * slots 0 and 1 for DRM and give slot 3, above both, to the software
+	 * camera indicator.
+	 */
+	apple,iomfb-surfaces = <1 1 0 0>;
+	apple,camera-indicator-surface = <3>;
+
 	panel: panel {
 		compatible = "apple,panel";
 		apple,max-brightness = <500>;
@@ -75,7 +83,7 @@
 };
 
 &display {
-	iommus = <&disp0_dart 0>, <&dispext0_dart 0>, <&dispext1_dart 0>;
+	iommus = <&disp0_dart 0 0x100 0x0 0x10 0x0>, <&dispext0_dart 0 0x100 0x0 0x10 0x0>, <&dispext1_dart 0 0x100 0x0 0x10 0x0>;
 };
 
 &dispext0_dart {
@@ -366,6 +374,51 @@
 &usb4_2_acio {
 	apple,pcie-tunnel = <&usb4_2_pcie_tunnel>;
 };
+
+/*
+ * No m1n1 performs the PCIe-C preinit handoff on these machines. Let the
+ * PCIe driver cold-initialize the Thunderbolt PCIe tunnel ports itself, so
+ * PCIe devices behind Thunderbolt 3 docks (e.g. their xHCI) come up.
+ */
+&apciec0 {
+	apple,pciec-kernel-init;
+};
+
+&apciec1 {
+	apple,pciec-kernel-init;
+};
+
+&apciec2 {
+	apple,pciec-kernel-init;
+};
+
+/*
+ * PCIe-C DART tunables. iBoot adds "dart-tunables-instance-0" to the ADT at
+ * boot and m1n1 does not copy it for these DARTs. Values taken from the live
+ * J416c ADT (macOS ioreg), identical for all three ports; offsets are
+ * relative to the DART's reg.
+ */
+#define APCIEC_DART_TUNABLES				\
+	apple,tunable = <0x20c 0xff0000b7 0xe40000b7>,	\
+			<0x220 0x000f0f0f 0x000f0f0f>,	\
+			<0x224 0x00ffffff 0x00080808>,	\
+			<0x300 0x00001f31 0x00000001>,	\
+			<0x308 0x3ffffffc 0x10000000>,	\
+			<0x310 0x3ffffffc 0x3ffffffc>
+
+&apciec0_dart {
+	APCIEC_DART_TUNABLES;
+};
+
+&apciec1_dart {
+	APCIEC_DART_TUNABLES;
+};
+
+&apciec2_dart {
+	APCIEC_DART_TUNABLES;
+};
+
+#undef APCIEC_DART_TUNABLES
 
 /* Keep dptx_phy_ps on until DCP can sequence it during display bring-up. */
 &ps_dptx_phy_ps {

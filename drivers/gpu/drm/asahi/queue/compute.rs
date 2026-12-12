@@ -8,7 +8,16 @@
 //! work to the GPU, based on the userspace command buffer.
 
 use super::common;
-use crate::alloc::Allocator;
+use super::preempt_pool::{
+    self,
+    Outcome,
+    Recycler,
+    Scrub, //
+};
+use crate::alloc::{
+    self as gpu_alloc,
+    Allocator, //
+};
 use crate::debug::*;
 use crate::fw::types::*;
 use crate::gpu::GpuManager;
@@ -22,21 +31,164 @@ use crate::{
     inner_ptr,
     inner_weak_ptr, //
 };
-use core::sync::atomic::Ordering;
+use core::ops::Deref;
+use core::sync::atomic::{
+    AtomicBool,
+    Ordering, //
+};
 use kernel::dma_fence::RawDmaFence;
 use kernel::drm::sched::Job;
 use kernel::prelude::*;
-use kernel::sync::Arc;
+use kernel::sync::{
+    Arc,
+    Mutex,
+    UniqueArc, //
+};
 use kernel::uapi;
-use kernel::xarray;
+use kernel::{
+    new_mutex,
+    xarray, //
+};
 
 const DEBUG_CLASS: DebugFlags = DebugFlags::Compute;
+
+/// A compute preemption buffer, shared between the command that uses it and that command's
+/// completion callback.
+pub(crate) struct PreemptShared {
+    buf: GpuArray<u8>,
+    /// Set by the completion callback when the command completed without error.
+    completed: AtomicBool,
+}
+
+impl Scrub for Pin<UniqueArc<PreemptShared>> {
+    fn scrub(&mut self) {
+        let this = &mut **self;
+        this.buf.as_mut_slice().fill(0);
+        *this.completed.get_mut() = false;
+    }
+}
+
+/// The retired compute preemption buffers a queue keeps for reuse.
+#[pin_data]
+pub(crate) struct PreemptPool {
+    #[pin]
+    free: Mutex<Recycler<Pin<UniqueArc<PreemptShared>>, { preempt_pool::DEPTH }>>,
+}
+
+impl PreemptPool {
+    pub(crate) fn new() -> Result<Arc<Self>> {
+        Arc::pin_init(
+            pin_init!(Self {
+                free <- new_mutex!(Recycler::new(), "PreemptPool::free"),
+            }),
+            GFP_KERNEL,
+        )
+    }
+
+    /// Returns an all-zero buffer of `size` bytes from `ualloc`, reusing a retired one when
+    /// possible, and the handle the command's completion callback reports success through.
+    pub(crate) fn get(
+        self: &Arc<Self>,
+        ualloc: &Mutex<gpu_alloc::DefaultAllocator>,
+        size: usize,
+        tag: &[u8; 4],
+    ) -> Result<(PreemptBuf, PreemptDone)> {
+        let reused = self.free.lock().take();
+        let shared: Arc<PreemptShared> = match reused.filter(|b| b.buf.len() == size) {
+            Some(buf) => buf.into(),
+            None => Arc::new(
+                PreemptShared {
+                    buf: ualloc.lock().array_empty_tagged(size, tag)?,
+                    completed: AtomicBool::new(false),
+                },
+                GFP_KERNEL,
+            )?,
+        };
+        let done = PreemptDone(shared.clone());
+        Ok((
+            PreemptBuf {
+                shared: Some(shared),
+                pool: self.clone(),
+            },
+            done,
+        ))
+    }
+
+    /// Frees the kept buffers and stops reuse, for queue teardown. Buffers of commands still in
+    /// flight are freed when they retire.
+    pub(crate) fn close(&self) {
+        let kept = self.free.lock().close();
+        drop(kept);
+    }
+}
+
+/// The preemption buffer of a compute command, kept in its firmware object until the command
+/// is dropped.
+///
+/// That happens once the command retired: after its completion callback ran (and completed the
+/// command on the job fence), from the workqueue that frees retired commands, and not before a
+/// later command of the queue completed or the queue went idle (see `WorkQueue::signal()`). Only
+/// then does the buffer go back to the pool, zeroed in that worker, and only if the command
+/// completed without error.
+pub(crate) struct PreemptBuf {
+    /// Always `Some` until dropped.
+    shared: Option<Arc<PreemptShared>>,
+    pool: Arc<PreemptPool>,
+}
+
+impl Deref for PreemptBuf {
+    type Target = GpuArray<u8>;
+
+    fn deref(&self) -> &GpuArray<u8> {
+        &self.shared.as_ref().expect("PreemptBuf without buffer").buf
+    }
+}
+
+impl core::fmt::Debug for PreemptBuf {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        (**self).fmt(f)
+    }
+}
+
+impl Drop for PreemptBuf {
+    fn drop(&mut self) {
+        let Some(shared) = self.shared.take() else {
+            return;
+        };
+        // The completion callback holds the other reference until it has run. A command dropped
+        // before that never completed (it was aborted before reaching the firmware), so its
+        // buffer is freed when the callback is.
+        let Some(buf) = Arc::into_unique_or_drop(shared) else {
+            return;
+        };
+        let outcome = if buf.completed.load(Ordering::Acquire) {
+            Outcome::Completed
+        } else {
+            Outcome::Failed
+        };
+        preempt_pool::give_back(|| self.pool.free.lock(), buf, outcome);
+    }
+}
+
+/// Reports to a [`PreemptBuf`] that its command completed without error.
+pub(crate) struct PreemptDone(Arc<PreemptShared>);
+
+impl PreemptDone {
+    pub(crate) fn completed(self) {
+        self.0.completed.store(true, Ordering::Release);
+    }
+}
 
 #[versions(AGX)]
 impl super::QueueInner::ver {
     /// Submit work to a compute queue.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Submission inputs are retained separately by the existing queue interface."
+    )]
     pub(super) fn submit_compute(
         &self,
+        gpu: &gpu::GpuManager::ver,
         job: &mut Job<super::QueueJob::ver>,
         cmdbuf: &uapi::drm_asahi_cmd_compute,
         attachments: &microseq::Attachments,
@@ -44,20 +196,6 @@ impl super::QueueInner::ver {
         id: u64,
         flush_stamps: bool,
     ) -> Result {
-        let gpu = match (*self.dev)
-            .gpu()?
-            .legacy_manager()
-            .ok_or(EIO)?
-            .as_any()
-            .downcast_ref::<gpu::GpuManager::ver>()
-        {
-            Some(gpu) => gpu,
-            None => {
-                dev_crit!(self.dev.as_ref(), "GpuManager mismatched with Queue!\n");
-                return Err(EIO);
-            }
-        };
-
         let mut alloc = gpu.alloc();
         let kalloc = &mut *alloc;
 
@@ -67,15 +205,13 @@ impl super::QueueInner::ver {
             return Err(EINVAL);
         }
 
-        let mut user_timestamps: fw::job::UserTimestamps = Default::default();
-        user_timestamps.start = common::get_timestamp_object(objects, cmdbuf.ts.start)?;
-        user_timestamps.end = common::get_timestamp_object(objects, cmdbuf.ts.end)?;
+        let user_timestamps = common::get_timestamp_pair(objects, cmdbuf.ts.start, cmdbuf.ts.end)?;
 
         // This sequence number increases per new client/VM? assigned to some slot,
         // but it's unclear *which* slot...
         let slot_client_seq: u8 = (self.id & 0xff) as u8;
 
-        let vm_bind = job.vm_bind.clone();
+        let vm_bind = job.vm_bind.as_ref().clone();
 
         mod_dev_dbg!(
             self.dev,
@@ -96,10 +232,9 @@ impl super::QueueInner::ver {
         let preempt5_off = preempt4_off + 8;
         let preempt_size = preempt5_off + 8;
 
-        let preempt_buf = self
-            .ualloc
-            .lock()
-            .array_empty_tagged(preempt_size, b"CPMT")?;
+        let (preempt_buf, preempt_done) =
+            self.preempt_pool
+                .get(&self.ualloc, preempt_size, b"CPMT")?;
 
         mod_dev_dbg!(
             self.dev,
@@ -114,6 +249,10 @@ impl super::QueueInner::ver {
             kalloc.shared.new_default::<fw::job::JobTimestamps>()?,
             GFP_KERNEL,
         )?;
+
+        let usage_timestamps = timestamps.clone();
+        let usage = self.usage.clone();
+        let timestamp_hz = gpu.get_cfg().base_clock_hz;
 
         let uuid = 0;
         mod_dev_dbg!(self.dev, "[Submission {}] UUID = {:#x?}\n", id, uuid);
@@ -130,7 +269,7 @@ impl super::QueueInner::ver {
                 try_init!(fw::compute::RunCompute::ver {
                     preempt_buf: preempt_buf,
                     micro_seq: {
-                        let mut builder = microseq::Builder::new();
+                        let mut builder = microseq::Builder::with_capacity(512)?;
 
                         let stats = gpu.initdata.runtime_pointers.stats.comp.weak_pointer();
 
@@ -163,20 +302,18 @@ impl super::QueueInner::ver {
                             notifier_buf: inner_weak_ptr!(notifier.weak_pointer(), state.unk_buf),
                         })?;
 
-                        if user_timestamps.any() {
-                            builder.add(microseq::Timestamp::ver {
-                                header: microseq::op::Timestamp::new(true),
-                                command_time: inner_weak_ptr!(ptr, command_time),
-                                ts_pointers: inner_weak_ptr!(ptr, timestamp_pointers),
-                                update_ts: inner_weak_ptr!(ptr, timestamp_pointers.start_addr),
-                                work_queue: ev_comp.info_ptr,
-                                user_ts_pointers: inner_weak_ptr!(ptr, user_timestamp_pointers),
-                                #[ver(V >= V13_0B4)]
-                                unk_ts: inner_weak_ptr!(ptr, context_store_req),
-                                uuid,
-                                unk_30_padding: 0,
-                            })?;
-                        }
+                        builder.add(microseq::Timestamp::ver {
+                            header: microseq::op::Timestamp::new(true),
+                            command_time: inner_weak_ptr!(ptr, command_time),
+                            ts_pointers: inner_weak_ptr!(ptr, timestamp_pointers),
+                            update_ts: inner_weak_ptr!(ptr, timestamp_pointers.start_addr),
+                            work_queue: ev_comp.info_ptr,
+                            user_ts_pointers: inner_weak_ptr!(ptr, user_timestamp_pointers),
+                            #[ver(V >= V13_0B4)]
+                            unk_ts: inner_weak_ptr!(ptr, context_store_req),
+                            uuid,
+                            unk_30_padding: 0,
+                        })?;
 
                         #[ver(G < G14X)]
                         builder.add(microseq::WaitForIdle {
@@ -187,20 +324,18 @@ impl super::QueueInner::ver {
                             header: microseq::op::WaitForIdle2::HEADER,
                         })?;
 
-                        if user_timestamps.any() {
-                            builder.add(microseq::Timestamp::ver {
-                                header: microseq::op::Timestamp::new(false),
-                                command_time: inner_weak_ptr!(ptr, command_time),
-                                ts_pointers: inner_weak_ptr!(ptr, timestamp_pointers),
-                                update_ts: inner_weak_ptr!(ptr, timestamp_pointers.end_addr),
-                                work_queue: ev_comp.info_ptr,
-                                user_ts_pointers: inner_weak_ptr!(ptr, user_timestamp_pointers),
-                                #[ver(V >= V13_0B4)]
-                                unk_ts: inner_weak_ptr!(ptr, context_store_req),
-                                uuid,
-                                unk_30_padding: 0,
-                            })?;
-                        }
+                        builder.add(microseq::Timestamp::ver {
+                            header: microseq::op::Timestamp::new(false),
+                            command_time: inner_weak_ptr!(ptr, command_time),
+                            ts_pointers: inner_weak_ptr!(ptr, timestamp_pointers),
+                            update_ts: inner_weak_ptr!(ptr, timestamp_pointers.end_addr),
+                            work_queue: ev_comp.info_ptr,
+                            user_ts_pointers: inner_weak_ptr!(ptr, user_timestamp_pointers),
+                            #[ver(V >= V13_0B4)]
+                            unk_ts: inner_weak_ptr!(ptr, context_store_req),
+                            uuid,
+                            unk_30_padding: 0,
+                        })?;
 
                         let off = builder.offset_to(start_comp);
                         builder.add(microseq::FinalizeCompute::ver {
@@ -227,7 +362,7 @@ impl super::QueueInner::ver {
                             #[ver(G == G14 && V < V13_0B4)]
                             unk_5c_g14: U64(0),
                             restart_branch_offset: off,
-                            has_attachments: (attachments.count > 0) as u32,
+                            has_attachments: u32::from(attachments.count > 0),
                             #[ver(V >= V13_0B4)]
                             unk_64: Default::default(),
                             #[ver(V >= V13_0B4)]
@@ -329,8 +464,8 @@ impl super::QueueInner::ver {
                         unk_18: 0x0, // fixed
                         unk_mask: 0xffffffff,
                         sampler_array: U64(cmdbuf.sampler_heap),
-                        sampler_count: cmdbuf.sampler_count as u32,
-                        sampler_max: (cmdbuf.sampler_count as u32) + 1,
+                        sampler_count: cmdbuf.sampler_count,
+                        sampler_max: cmdbuf.sampler_count + 1,
                     }),
                     meta <- try_init!(fw::job::raw::JobMeta {
                         unk_0: 0,
@@ -341,7 +476,7 @@ impl super::QueueInner::ver {
                         stamp_value: ev_comp.value.next(),
                         stamp_slot: ev_comp.slot,
                         evctl_index: 0, // fixed
-                        flush_stamps: flush_stamps as u32,
+                        flush_stamps: u32::from(flush_stamps),
                         uuid,
                         event_seq: ev_comp.event_seq as u32,
                     }),
@@ -375,6 +510,16 @@ impl super::QueueInner::ver {
         comp_job.add_cb(comp, vm_bind.slot(), move |error| {
             if let Some(err) = error {
                 fence.set_error(err.into())
+            } else {
+                preempt_done.completed();
+                usage_timestamps.with(|raw, _| {
+                    usage.add(
+                        crate::usage::Engine::Compute,
+                        raw.start.load(Ordering::Relaxed),
+                        raw.end.load(Ordering::Relaxed),
+                        timestamp_hz,
+                    );
+                });
             }
 
             fence.command_complete();

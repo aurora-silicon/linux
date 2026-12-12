@@ -117,6 +117,11 @@ class FakeMac:
         journal = self.tmp / "bin/journalctl"
         journal.write_text("#!/bin/sh\nexit 0\n")
         journal.chmod(0o755)
+        # Fake state files need no host-wide flush. Durability tests replace this
+        # with their recording/failing sync implementation.
+        sync = self.tmp / "bin/sync"
+        sync.write_text("#!/bin/sh\nexit 0\n")
+        sync.chmod(0o755)
 
     @staticmethod
     def b2(p):
@@ -169,6 +174,7 @@ ESP='{self.esp}'
 STATE_DIR='{self.state}'
 CMDLINE='{self.cmdline}'
 LOCKS='{self.tmp}/run/boot-partition.lock {self.tmp}/run/limine-global.lock'
+COMPAT_LOCKS=''
 LIMINE_DEFAULTS='{self.tmp}/etc/limine'
 KREL='{KREL}'
 is_root() {{ {'true' if root else 'false'}; }}
@@ -224,8 +230,9 @@ class OneShotTest(unittest.TestCase):
         self.assertIn("    protocol: efi", lines)
         self.assertIn(f"    path: {self.mac.path}", lines)
         cmd = next(l for l in lines if l.startswith("    cmdline: "))[len("    cmdline: "):]
-        self.assertTrue(cmd.startswith(CMDLINE + " asahi.t8122_start=1 asahi.t8122_pstate_cap=1 "
-                                       "asahi.t8122_clkgen=e1c panic=10 air_gpu.oneshot="), cmd)
+        self.assertTrue(cmd.startswith(CMDLINE + " asahi.t8122_start=1 aurora.t8122_start=1 asahi.t8122_pstate_cap=1 "
+                                       "aurora.t8122_pstate_cap=1 asahi.t8122_clkgen=e1c aurora.t8122_clkgen=e1c "
+                                       "panic=10 air_gpu.oneshot="), cmd)
         # The normal entry, the default and everything else stay as they were.
         text = self.mac.conf.read_text()
         self.assertTrue(text.startswith(before.decode().rstrip("\n")), text)
@@ -342,13 +349,16 @@ class OneShotTest(unittest.TestCase):
         self.oneshot("start", check=True)
         cmd = re.search(r"^    cmdline: (.*)$", self.armed_block(), re.M).group(1)
         self.assertEqual([w for w in cmd.split() if w.startswith("asahi.")], ["asahi.t8122_start=1"])
+        self.assertEqual([w for w in cmd.split() if w.startswith("aurora.")], ["aurora.t8122_start=1"])
 
     def test_knobs_on_the_normal_cmdline_are_replaced(self):
-        self.mac.conf.write_text(limine_conf(self.mac.path, CMDLINE + " asahi.t8122_pstate_cap=5 asahi.m3_expose=0"))
+        self.mac.conf.write_text(limine_conf(self.mac.path, CMDLINE + " asahi.t8122_pstate_cap=5 asahi.m3_expose=0 aurora.t8122_pstate_cap=4"))
         self.oneshot("t8122_pstate_cap=1", "m3_expose=1", check=True)
         cmd = re.search(r"^    cmdline: (.*)$", self.armed_block(), re.M).group(1).split()
         self.assertEqual([w for w in cmd if w.startswith("asahi.")],
                          ["asahi.t8122_start=1", "asahi.t8122_pstate_cap=1", "asahi.m3_expose=1"])
+        self.assertEqual([w for w in cmd if w.startswith("aurora.")],
+                         ["aurora.t8122_start=1", "aurora.t8122_pstate_cap=1", "aurora.m3_expose=1"])
 
     def test_check_changes_nothing(self):
         before = self.mac.snapshot()
@@ -373,7 +383,7 @@ class OneShotTest(unittest.TestCase):
         # A kernel without the knobs (12.0 on an M3 Pro): the boot steps can still be tested.
         self.mac = FakeMac(self, board="j516s", uki_params=[b"asahi.m3_expose"])
         proc = self.oneshot("--allow-test-on-m3pro", "start", check=True)
-        self.assertIn("has no asahi.t8122_start parameter; the test boot ignores it", proc.stdout)
+        self.assertIn("has no t8122_start parameter; the test boot ignores it", proc.stdout)
 
     # Refusals: each one changes nothing
 
@@ -429,7 +439,7 @@ class OneShotTest(unittest.TestCase):
 
     def test_refuses_a_knob_the_kernel_lacks(self):
         self.mac = FakeMac(self, uki_params=[p for p in PARAMS if p != b"asahi.t8122_clkgen"])
-        self.assert_refused("has no asahi.t8122_clkgen parameter", "t8122_clkgen=none")
+        self.assert_refused("has no t8122_clkgen parameter", "t8122_clkgen=none")
 
     def test_refuses_unsafe_limine_settings(self):
         cases = [
@@ -437,8 +447,10 @@ class OneShotTest(unittest.TestCase):
                 limine_conf(self.mac.path, top="remember_last_entry: yes\n"))),
             ("2 //linux-aurora entries", lambda: self.mac.conf.write_text(
                 limine_conf(self.mac.path, extra=f"  //linux-aurora\n  protocol: efi\n  path: {self.mac.path}\n"))),
-            ("already sets asahi.t8122_start", lambda: self.mac.conf.write_text(
+            ("already sets t8122_start", lambda: self.mac.conf.write_text(
                 limine_conf(self.mac.path, CMDLINE + " asahi.t8122_start=1"))),
+            ("already sets t8122_start", lambda: self.mac.conf.write_text(
+                limine_conf(self.mac.path, CMDLINE + " aurora.t8122_start=1"))),
             ("measures BLAKE2b", lambda: self.mac.uki.write_bytes(self.mac.uki.read_bytes() + b"x")),
             ("Reboot into the installed kernel first", lambda: self.mac.conf.write_text(
                 limine_conf(self.mac.path, kver="7.1.12-2-12.0-sep-ARCH"))),
@@ -709,6 +721,17 @@ class CollectVerdictTest(unittest.TestCase):
                 self.assertIn(why, reason)
                 self.assertNotIn("kernel:", reason)
 
+    def test_the_aurora_driver_name(self):
+        # aurora.ko logs its probe and RTKit start as "aurora <addr>.gpu"; read them as asahi's.
+        cmd = ARMED.replace("asahi.t8122_start=1", "aurora.t8122_start=1")
+        for log, want in [
+            (PROBE + RTKIT, "FW-BOOT-FAILED"),
+            (PROBE + RTKIT + PUBLISH + ACCEPT, "FW-RUNNING"),
+        ]:
+            log = log.replace(" asahi 292400000.gpu: ", " aurora 292400000.gpu: ")
+            with self.subTest(want=want):
+                self.assertEqual(self.verdict(log, cmd=cmd)[0], want)
+
     def test_without_the_kernels_verdict_lines(self):
         # A test run on an M3 Pro, or a kernel before them: the structure of the log decides.
         crash = DEV + "RTKit: co-processor has crashed\n"
@@ -733,6 +756,8 @@ class CollectVerdictTest(unittest.TestCase):
     def test_not_armed(self):
         self.assertEqual(self.verdict(RUNNING, cmd=CMDLINE)[0], "NOT-ARMED")
         self.assertEqual(self.verdict(RUNNING, cmd=CMDLINE + " asahi.t8122_start=0")[0], "NOT-ARMED")
+        self.assertEqual(self.verdict(RUNNING, cmd=CMDLINE + " aurora.t8122_start=0")[0], "NOT-ARMED")
+        self.assertNotEqual(self.verdict(RUNNING, cmd=CMDLINE + " aurora.t8122_start=1")[0], "NOT-ARMED")
 
 
 JOURNALCTL = r"""#!/bin/bash
@@ -1620,13 +1645,13 @@ class GpuExperimentFlagTest(Base):
                     SRC.index('if preflight_needed "${1:-}"')]
         for args, want in [("--m3-gpu-experiment", "ok 0 1 -"),
                            ("--m3-handoff --m3-gpu-experiment", "ok 1 1 -"),
-                           ("--m3-gpu-experiment --read-only", "ok 0 1 --read-only"),
+                           ("--m3-gpu-experiment --read-only", "error: --read-only was removed: SEP writes are always on"),
                            ("--m3-gpu-experiment --uninstall", "error: M3 GPU options go with an install"),
                            ("--m3-report --m3-gpu-experiment", "error: M3 GPU options go with an install"),
                            ("--uninstall", "ok 0 0 --uninstall"),
                            ("--no-m3-mesa", "ok 0 0 - 0"),
                            ("--m3-gpu-experiment --no-m3-mesa", "ok 0 1 - 0"),
-                           ("--no-m3-mesa --read-only", "ok 0 0 --read-only 0"),
+                           ("--no-m3-mesa --read-only", "error: --read-only was removed: SEP writes are always on"),
                            ("--no-m3-mesa --uninstall", "error: --no-m3-mesa goes with an install"),
                            ("--m3-report --no-m3-mesa", "error: --no-m3-mesa goes with an install"),
                            ("", "ok 0 0 - 1")]:

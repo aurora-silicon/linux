@@ -156,6 +156,18 @@ config HID_APPLE_MTP_HAPTIC
 	  This driver can also be built as a module. If so, it will be called
 	  hid-apple-mtp-haptic.
 
+config HID_APPLE_MTP_KIWI
+	tristate "Apple MTP touch screen (kiwi) support"
+	depends on HID
+	help
+	  Support for the touch screen of the 14 inch M5 Max MacBook Pro
+	  (K114c). The driver turns the raw capacitance image of the touch
+	  interface into multi-touch contacts. The sensor grid and the panel
+	  size are fixed in the driver, and it ignores frames of any other size.
+
+	  This driver can also be built as a module. If so, it will be called
+	  hid-apple-mtp-kiwi.
+
 config HID_APPLEIR
 	tristate "Apple infrared receiver"
 	depends on (USB_HID)
@@ -443,6 +455,19 @@ config HOLTEK_FF
 	  Say Y here if you have a Holtek On Line Grip based game controller
 	  and want to have force feedback support for it.
 
+config HID_HYPERX
+	tristate "HyperX microphones"
+	depends on USB_HID
+	help
+	  Support for the mute button of HyperX microphones.
+
+	  The button is handled in the device firmware and only reports the
+	  resulting mute state through a vendor-defined collection, so without
+	  this driver userspace never learns that the microphone was muted.
+
+	  Supported devices:
+	  - HyperX QuadCast 2
+
 config HID_VIVALDI_COMMON
 	tristate
 	help
@@ -494,6 +519,19 @@ config HID_GT683R
 
 	Currently the following devices are know to be supported:
 	  - MSI GT683R
+
+config HID_MSI
+	tristate "MSI Claw Gamepad Support"
+	depends on USB_HID
+	select NEW_LEDS
+	select LEDS_CLASS
+	select LEDS_CLASS_MULTICOLOR
+	help
+	Support for the MSI Claw RGB and controller configuration
+
+	Say Y here to include configuration interface support for the MSI Claw Line
+	of Handheld Console Controllers. Say M here to compile this driver as a
+	module. The module will be called hid-msi.
 
 config HID_KEYTOUCH
 	tristate "Keytouch HID devices"
@@ -749,12 +787,23 @@ config LOGIWHEELS_FF
 
 config HID_MAGICMOUSE
 	tristate "Apple Magic Mouse/Trackpad multi-touch support"
+	depends on HID_APPLE_MTP_HAPTIC || !HID_APPLE_MTP_HAPTIC
 	help
 	Support for the Apple Magic Mouse/Trackpad multi-touch.
 
 	Say Y here if you want support for the multi-touch features of the
 	Apple Wireless "Magic" Mouse, the Apple Wireless "Magic" Trackpad and
 	force touch Trackpads in Macbooks starting from 2015.
+
+config HID_MAGICMOUSE_KUNIT_TEST
+	tristate "KUnit tests for Apple Force Touch haptics and MTP parsing in hid-magicmouse" if !KUNIT_ALL_TESTS
+	depends on KUNIT
+	default KUNIT_ALL_TESTS
+	help
+	  Unit tests for Apple Force Touch click filtering, click-level scaling,
+	  deep-click derivation, tone shaping, threshold scaling, and MTP report
+	  and palm-rule parsing in hid-magicmouse. The tests use synthetic
+	  frames and waveforms and do not touch hardware.
 
 config HID_MALTRON
 	tristate "Maltron L90 keyboard"
@@ -776,6 +825,15 @@ config HID_MEGAWORLD_FF
 	help
 	Say Y here if you have a Mega World based game controller and want
 	to have force feedback support for it.
+
+config HID_RAKK
+	tristate "Rakk support"
+	help
+	  Support for Rakk gaming peripherals.
+
+	  Fixes the HID report descriptor of the Rakk Dasig X mouse,
+	  which declares USAGE_MAXIMUM=3 (buttons 1-3) while actually
+	  sending 5 button bits. This causes side buttons to be ignored.
 
 config HID_REDRAGON
 	tristate "Redragon keyboards"
@@ -906,6 +964,19 @@ config HID_ORTEK
 	   - Ortek PKB-1700
 	   - Ortek WKB-2000
 	   - Skycable wireless presenter
+
+config HID_OXP
+	tristate "OneXPlayer handheld controller configuration support"
+	depends on USB_HID
+	depends on LEDS_CLASS
+	depends on LEDS_CLASS_MULTICOLOR
+	depends on DMI
+	help
+	  Say Y here if you would like to enable support for OneXPlayer handheld
+	  devices that come with RGB LED rings around the joysticks and macro buttons.
+
+	  To compile this driver as a module, choose M here: the module will
+	  be called hid-oxp.
 
 config HID_PANTHERLORD
 	tristate "Pantherlord/GreenAsia game controller"
@@ -1069,6 +1140,15 @@ config HID_ROCCAT
 	Say Y here if you have a Roccat mouse or keyboard and want
 	support for its special functionalities.
 
+config HID_ROCCAT_KONE_KUNIT_TEST
+	bool "KUnit tests for the Roccat Kone driver" if !KUNIT_ALL_TESTS
+	depends on HID_ROCCAT=y && KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  Enable the KUnit regression tests for the Roccat Kone driver,
+	  covering bounds checking of device-supplied profile indices.
+	  If unsure, say N.
+
 config HID_SAITEK
 	tristate "Saitek (Mad Catz) non-fully HID-compliant devices"
 	help
@@ -1164,7 +1244,8 @@ config HID_STEELSERIES
 	depends on USB_HID
 	help
 	Support for Steelseries SRW-S1 steering wheel, and the Steelseries
-	Arctis 1 Wireless for XBox headset.
+	Arctis 1 Wireless for XBox, Arctis 7 (2018), Arctis 9, and Arctis
+	Nova headsets.
 
 config HID_SUNPLUS
 	tristate "Sunplus wireless desktop"
@@ -1204,6 +1285,16 @@ config HID_HYPERV_MOUSE
 	depends on HYPERV_VMBUS
 	help
 	Select this option to enable the Hyper-V mouse driver.
+
+config HID_HYPERV_MOUSE_KUNIT_TEST
+	bool "KUnit tests for Hyper-V mouse driver" if !KUNIT_ALL_TESTS
+	depends on KUNIT && (HID_HYPERV_MOUSE = KUNIT || KUNIT = y)
+	default KUNIT_ALL_TESTS
+	help
+	  Builds unit tests for the Hyper-V synthetic HID driver.
+	  These tests exercise the initial device-info parser with
+	  malformed host-provided HID descriptors and are only useful
+	  for kernel developers running KUnit.
 
 config HID_SMARTJOYPLUS
 	tristate "SmartJoy PLUS PS2/USB adapter support"

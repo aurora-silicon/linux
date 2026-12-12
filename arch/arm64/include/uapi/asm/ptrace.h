@@ -93,7 +93,7 @@ struct user_pt_regs {
 };
 
 struct user_fpsimd_state {
-	__uint128_t	vregs[32];
+	__u128		vregs[32];
 	__u32		fpsr;
 	__u32		fpcr;
 	__u32		__reserved[2];
@@ -258,14 +258,14 @@ struct user_pac_mask {
 /* pointer authentication keys (NT_ARM_PACA_KEYS, NT_ARM_PACG_KEYS) */
 
 struct user_pac_address_keys {
-	__uint128_t	apiakey;
-	__uint128_t	apibkey;
-	__uint128_t	apdakey;
-	__uint128_t	apdbkey;
+	__u128	apiakey;
+	__u128	apibkey;
+	__u128	apdakey;
+	__u128	apdbkey;
 };
 
 struct user_pac_generic_keys {
-	__uint128_t	apgakey;
+	__u128	apgakey;
 };
 
 /* ZA state (NT_ARM_ZA) */
@@ -331,6 +331,18 @@ struct user_gcs {
 	__u64 features_locked;
 	__u64 gcspr_el0;
 };
+
+/*
+ * Aurora: NT_AURORA_APPLE_AMX regset. flags bit 0 says the thread is between
+ * AMX SET and CLR; regs then holds its 8 X, 8 Y and 64 Z rows of 64 bytes.
+ */
+struct user_apple_amx {
+	__u32 flags;
+	__u32 __reserved;
+	__u8 regs[5120];
+};
+
+#define USER_APPLE_AMX_SET	(1 << 0)
 
 #endif /* __ASSEMBLER__ */
 

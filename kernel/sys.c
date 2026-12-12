@@ -117,6 +117,30 @@
 #ifndef SET_FP_MODE
 # define SET_FP_MODE(a,b)	(-EINVAL)
 #endif
+#ifndef AURORA_GET_X86_FLAGS
+# define AURORA_GET_X86_FLAGS()		(-EINVAL)
+#endif
+#ifndef AURORA_SET_X86_FLAGS
+# define AURORA_SET_X86_FLAGS(a)	(-EINVAL)
+#endif
+#ifndef AURORA_GET_X86_FP
+# define AURORA_GET_X86_FP()		(-EINVAL)
+#endif
+#ifndef AURORA_SET_X86_FP
+# define AURORA_SET_X86_FP(a)		(-EINVAL)
+#endif
+#ifndef AURORA_GET_FP_PRESERVE
+# define AURORA_GET_FP_PRESERVE()	(-EINVAL)
+#endif
+#ifndef AURORA_SET_FP_PRESERVE
+# define AURORA_SET_FP_PRESERVE(a)	(-EINVAL)
+#endif
+#ifndef AURORA_GET_AMX
+# define AURORA_GET_AMX()		(-EINVAL)
+#endif
+#ifndef GET_TPIDRRO_CPU
+# define GET_TPIDRRO_CPU()		(-EINVAL)
+#endif
 #ifndef SVE_SET_VL
 # define SVE_SET_VL(a)		(-EINVAL)
 #endif
@@ -2190,7 +2214,7 @@ static int prctl_set_auxv(struct mm_struct *mm, unsigned long addr,
 	BUILD_BUG_ON(sizeof(user_auxv) != sizeof(mm->saved_auxv));
 
 	task_lock(current);
-	memcpy(mm->saved_auxv, user_auxv, len);
+	memcpy(mm->saved_auxv, user_auxv, sizeof(user_auxv));
 	task_unlock(current);
 
 	return 0;
@@ -2611,6 +2635,46 @@ SYSCALL_DEFINE5(prctl, int, option, unsigned long, arg2, unsigned long, arg3,
 			return -EINVAL;
 		error = arch_prctl_mem_model_set(me, arg2);
 		break;
+	case PR_AURORA_GET_X86_FLAGS:
+		if (arg2 || arg3 || arg4 || arg5)
+			return -EINVAL;
+		error = AURORA_GET_X86_FLAGS();
+		break;
+	case PR_AURORA_SET_X86_FLAGS:
+		if (arg3 || arg4 || arg5)
+			return -EINVAL;
+		error = AURORA_SET_X86_FLAGS(arg2);
+		break;
+	case PR_AURORA_GET_X86_FP:
+		if (arg2 || arg3 || arg4 || arg5)
+			return -EINVAL;
+		error = AURORA_GET_X86_FP();
+		break;
+	case PR_AURORA_SET_X86_FP:
+		if (arg3 || arg4 || arg5)
+			return -EINVAL;
+		error = AURORA_SET_X86_FP(arg2);
+		break;
+	case PR_AURORA_GET_FP_PRESERVE:
+		if (arg2 || arg3 || arg4 || arg5)
+			return -EINVAL;
+		error = AURORA_GET_FP_PRESERVE();
+		break;
+	case PR_AURORA_SET_FP_PRESERVE:
+		if (arg3 || arg4 || arg5)
+			return -EINVAL;
+		error = AURORA_SET_FP_PRESERVE(arg2);
+		break;
+	case PR_AURORA_GET_AMX:
+		if (arg2 || arg3 || arg4 || arg5)
+			return -EINVAL;
+		error = AURORA_GET_AMX();
+		break;
+	case PR_GET_TPIDRRO_CPU:
+		if (arg2 || arg3 || arg4 || arg5)
+			return -EINVAL;
+		error = GET_TPIDRRO_CPU();
+		break;
 	case PR_SET_PDEATHSIG:
 		if (!valid_signal(arg2)) {
 			error = -EINVAL;
@@ -2632,14 +2696,14 @@ SYSCALL_DEFINE5(prctl, int, option, unsigned long, arg2, unsigned long, arg3,
 		error = put_user(me->pdeath_signal, (int __user *)arg2);
 		break;
 	case PR_GET_DUMPABLE:
-		error = get_dumpable(me->mm);
+		error = task_exec_state_get_dumpable(me);
 		break;
 	case PR_SET_DUMPABLE:
-		if (arg2 != SUID_DUMP_DISABLE && arg2 != SUID_DUMP_USER) {
+		if (arg2 != TASK_DUMPABLE_OFF && arg2 != TASK_DUMPABLE_OWNER) {
 			error = -EINVAL;
 			break;
 		}
-		set_dumpable(me->mm, arg2);
+		task_exec_state_set_dumpable(arg2);
 		break;
 
 	case PR_SET_UNALIGN:

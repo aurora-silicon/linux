@@ -19,6 +19,17 @@ maintainers:
 
 allOf:
   - $ref: dma-controller.yaml#
+  - if:
+      not:
+        properties:
+          compatible:
+            contains:
+              enum:
+                - apple,t6050-display-admac
+                - apple,t8152-display-admac
+    then:
+      properties:
+        apple,admac-control: false
 
 properties:
   compatible:
@@ -40,6 +51,24 @@ properties:
           - const: apple,t8122-admac
       - const: apple,t8122-admac
       - const: apple,t8140-admac
+      - const: apple,t8132-admac
+      - items:
+          - const: apple,t6041-admac
+          - const: apple,t8132-admac
+      - const: apple,t8152-admac
+      - items:
+          - const: apple,t6050-admac
+          - const: apple,t8140-admac
+      - description:
+          A display engine's own ADMAC (ADT "self-actuated"), which
+          feeds the engine's DisplayPort/HDMI audio.
+        oneOf:
+          - enum:
+              - apple,t6050-display-admac
+              - apple,t8152-display-admac
+          - items:
+              - const: apple,t8142-display-admac
+              - const: apple,t6050-display-admac
 
   reg:
     maxItems: 1
@@ -47,7 +76,8 @@ properties:
   '#dma-cells':
     const: 1
     description:
-      Clients specify a single cell with channel number.
+      Clients specify a single cell with channel number. Logical IDs alternate
+      TX and RX, including T8132 controllers with separate register banks.
 
   dma-channels:
     maximum: 32
@@ -75,11 +105,19 @@ properties:
       instances share firmware-owned AOP DART roots and use windows assigned
       to their own streams. If absent, the DART allocation aperture applies.
 
+  nonposted-mmio: true
+
   power-domains:
     maxItems: 1
 
   resets:
     maxItems: 1
+
+  apple,admac-control:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      The display ADMAC's control block, its LLT escalation detector (see
+      apple,admac-control.yaml).
 
 required:
   - compatible

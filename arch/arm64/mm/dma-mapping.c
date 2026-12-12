@@ -7,6 +7,7 @@
 #include <linux/gfp.h>
 #include <linux/cache.h>
 #include <linux/dma-map-ops.h>
+#include <linux/property.h>
 #include <xen/xen.h>
 
 #include <asm/cacheflush.h>
@@ -42,13 +43,28 @@ void arch_setup_dma_ops(struct device *dev, bool coherent)
 {
 	int cls = cache_line_size_of_cpu();
 
+	/*
+	 * A device explicitly marked "dma-noncoherent" keeps non-coherent DMA:
+	 * its driver may depend on the non-cacheable attributes of that path.
+	 */
+	if (!coherent && !CLIDR_LOC(read_sysreg(clidr_el1)) &&
+	    !device_property_present(dev, "dma-noncoherent")) {
+		/*
+		 * This holds for every other device on the system, so say it once
+		 * and keep the per-device line for debugging.
+		 */
+		pr_info_once("CLIDR_EL1.LoC == 0, treating devices not marked dma-noncoherent as DMA coherent\n");
+		dev_dbg(dev, "CLIDR_EL1.LoC == 0, treating as coherent\n");
+		coherent = true;
+	}
+
 	WARN_TAINT(!coherent && cls > ARCH_DMA_MINALIGN,
 		   TAINT_CPU_OUT_OF_SPEC,
 		   "%s %s: ARCH_DMA_MINALIGN smaller than CTR_EL0.CWG (%d < %d)",
 		   dev_driver_string(dev), dev_name(dev),
 		   ARCH_DMA_MINALIGN, cls);
 
-	dev->dma_coherent = coherent;
+	dev_assign_dma_coherent(dev, coherent);
 
 	xen_setup_dma_ops(dev);
 }

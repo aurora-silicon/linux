@@ -10,14 +10,25 @@
 //!
 //! Reference: <https://docs.kernel.org/core-api/memory-allocation.html>
 
-use super::Flags;
-use core::alloc::Layout;
-use core::ptr;
-use core::ptr::NonNull;
+use super::{
+    AllocError,
+    Allocator,
+    Flags,
+    NumaNode, //
+};
 
-use crate::alloc::{AllocError, Allocator, NumaNode};
-use crate::bindings;
-use crate::page;
+use crate::{
+    bindings,
+    page, //
+};
+
+use core::{
+    alloc::Layout,
+    ptr::{
+        self,
+        NonNull, //
+    }, //
+};
 
 const ARCH_KMALLOC_MINALIGN: usize = bindings::ARCH_KMALLOC_MINALIGN;
 
@@ -103,6 +114,13 @@ impl ReallocFunc {
             None => ptr::null(),
         };
 
+        if size == 0 && ptr.is_null() {
+            return Ok(NonNull::slice_from_raw_parts(
+                crate::alloc::dangling_from_layout(layout),
+                0,
+            ));
+        }
+
         // SAFETY:
         // - `self.0` is one of `krealloc`, `vrealloc`, `kvrealloc` and thus only requires that
         //   `ptr` is NULL or valid.
@@ -165,8 +183,11 @@ impl Vmalloc {
     /// # Examples
     ///
     /// ```
-    /// # use core::ptr::{NonNull, from_mut};
-    /// # use kernel::{page, prelude::*};
+    /// # use core::ptr::{
+    /// #     from_mut,
+    /// #     NonNull, //
+    /// # };
+    /// # use kernel::page;
     /// use kernel::alloc::allocator::Vmalloc;
     ///
     /// let mut vbox = VBox::<[u8; page::PAGE_SIZE]>::new_uninit(GFP_KERNEL)?;
@@ -253,6 +274,7 @@ unsafe impl Allocator for KVmalloc {
     }
 }
 
+#[cfg(CONFIG_RUST_ALLOCATOR_KUNIT_TEST)]
 #[macros::kunit_tests(rust_allocator)]
 mod tests {
     use super::*;
@@ -304,6 +326,37 @@ mod tests {
 
         let ta = TestAlign::<LargeAlignBlob, KVmalloc>::new()?;
         assert!(ta.is_aligned_to(8192));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_zero_size() -> Result {
+        for align in [1, 8, 64, 4096] {
+            let layout = Layout::from_size_align(0, align).map_err(|_| EINVAL)?;
+            // SAFETY: Zero-size alloc and free are always valid for all kernel allocators.
+            unsafe {
+                let km = Kmalloc::realloc(None, layout, Layout::new::<()>(), GFP_KERNEL, NumaNode::NO_NODE)?;
+                assert_eq!(km.len(), 0);
+                assert_eq!(km.cast::<u8>().as_ptr() as usize & (align - 1), 0);
+                Kmalloc::free(km.cast(), layout);
+
+                let vm = Vmalloc::realloc(None, layout, Layout::new::<()>(), GFP_KERNEL, NumaNode::NO_NODE)?;
+                assert_eq!(vm.len(), 0);
+                assert_eq!(vm.cast::<u8>().as_ptr() as usize & (align - 1), 0);
+                Vmalloc::free(vm.cast(), layout);
+
+                let kvm = KVmalloc::realloc(None, layout, Layout::new::<()>(), GFP_KERNEL, NumaNode::NO_NODE)?;
+                assert_eq!(kvm.len(), 0);
+                assert_eq!(kvm.cast::<u8>().as_ptr() as usize & (align - 1), 0);
+                KVmalloc::free(kvm.cast(), layout);
+            }
+        }
+
+        let empty: KVec<u64> = KVec::new();
+        drop(empty);
+        let empty_cap: KVec<u64> = KVec::with_capacity(0, GFP_KERNEL)?;
+        drop(empty_cap);
 
         Ok(())
     }

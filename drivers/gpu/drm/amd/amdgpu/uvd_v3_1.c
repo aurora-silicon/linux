@@ -288,7 +288,7 @@ static int uvd_v3_1_fw_validate(struct amdgpu_device *adev)
 	int i;
 	uint32_t keysel = adev->uvd.keyselect;
 
-	if (RREG32(mmUVD_FW_START) & UVD_FW_STATUS__PASS_MASK) {
+	if (RREG32(mmUVD_FW_START)) {
 		dev_dbg(adev->dev, "UVD keyselect already set: 0x%x (on CPU: 0x%x)\n",
 			RREG32(mmUVD_FW_START), adev->uvd.keyselect);
 		return 0;
@@ -583,9 +583,10 @@ static int uvd_v3_1_sw_init(struct amdgpu_ip_block *ip_block)
 	/* Retrieval firmware validate key */
 	ptr = adev->uvd.inst[0].cpu_addr;
 	ptr += 192 + 16;
-	memcpy(&ucode_len, ptr, 4);
+	amdgpu_bo_memcpy_from(adev->uvd.inst[0].vcpu_bo, &ucode_len, ptr, 4);
 	ptr += ucode_len;
-	memcpy(&adev->uvd.keyselect, ptr, 4);
+	amdgpu_bo_memcpy_from(adev->uvd.inst[0].vcpu_bo, &adev->uvd.keyselect,
+			      ptr, 4);
 
 	return r;
 }

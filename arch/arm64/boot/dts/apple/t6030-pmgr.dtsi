@@ -50,6 +50,7 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "aic";
+		apple,always-on; /* Core device */
 	};
 
 	ps_dwi: power-controller@118 {
@@ -197,7 +198,11 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "sio_cpu";
-		power-domains = <&ps_sio>;
+		/*
+		 * The SIO firmware sets up the SPI, UART and audio DMA shims
+		 * however few of them its clients use.
+		 */
+		power-domains = <&ps_sio &ps_uart_p &ps_spi_p &ps_audio_p>;
 	};
 
 	ps_fpwm0: power-controller@1d8 {
@@ -778,6 +783,7 @@
 		#reset-cells = <0>;
 		label = "dispext0_cpu";
 		power-domains = <&ps_dispext0_fe>;
+		apple,min-state = <4>;
 	};
 
 	ps_trace_fab: power-controller@3e8 {
@@ -804,6 +810,7 @@
 		#reset-cells = <0>;
 		label = "dispext1_cpu";
 		power-domains = <&ps_dispext1_fe>;
+		apple,min-state = <4>;
 	};
 
 	ps_dptx_phy: power-controller@408 {
@@ -829,6 +836,7 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "ane_sys";
+		apple,no-auto-pm;
 	};
 
 	ps_scodec: power-controller@4a0 {
@@ -883,6 +891,7 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "pmp";
+		apple,always-on;
 	};
 
 	ps_pms_sram: power-controller@4d0 {
@@ -891,6 +900,7 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "pms_sram";
+		apple,always-on;
 	};
 
 	ps_lw31: power-controller@4d8 {
@@ -1261,6 +1271,44 @@
 		#reset-cells = <0>;
 		label = "venc_me1";
 		power-domains = <&ps_venc_me0>;
+	};
+
+	/* These states serve only the ANE. */
+	ps_ane_mpm: power-controller@c000 {
+		compatible = "apple,t6030-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0xc000 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "ane_mpm";
+		power-domains = <&ps_ane_sys>;
+	};
+
+	ps_ane_cpu: power-controller@c008 {
+		compatible = "apple,t6030-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0xc008 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "ane_cpu";
+		apple,no-auto-pm;
+		power-domains = <&ps_ane_sys>;
+	};
+
+	ps_ane_td: power-controller@c010 {
+		compatible = "apple,t6030-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0xc010 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "ane_td";
+		power-domains = <&ps_ane_sys>;
+	};
+
+	ps_ane_base: power-controller@c018 {
+		compatible = "apple,t6030-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0xc018 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "ane_base";
+		power-domains = <&ps_ane_td>;
 	};
 
 	ps_disp_cpu: power-controller@10000 {

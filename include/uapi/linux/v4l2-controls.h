@@ -234,6 +234,51 @@ enum v4l2_colorfx {
  */
 #define V4L2_CID_USER_MALI_C55_BASE		(V4L2_CID_USER_BASE + 0x1230)
 
+/*
+ * The base for the Apple AVD video decoder driver controls.
+ * We reserve 16 controls for this driver.
+ */
+#define V4L2_CID_USER_APPLE_AVD_BASE		(V4L2_CID_USER_BASE + 0x1240)
+
+/*
+ * Read only, AV1: a CAPTURE buffer may be queued as the destination of a
+ * new picture while earlier queued pictures still read it as a reference.
+ * The driver holds the new picture until it can no longer overwrite data
+ * those pictures read, so userspace need not wait for them to complete.
+ * This holds only while the buffer keeps the same memory: queueing it with
+ * a different DMA-BUF or plane length still requires waiting for them.
+ */
+#define V4L2_CID_APPLE_AVD_AV1_REF_REUSE	(V4L2_CID_USER_APPLE_AVD_BASE + 0)
+
+/*
+ * Read only, AV1, always 1: the decoder takes every state a picture inherits
+ * from its references (pixels, frame size, frame type and order hints, the
+ * motion field, the CDFs of the primary reference and the previous segment
+ * ids) from the CAPTURE buffers that reference_frame_ts names, through
+ * ref_frame_idx and primary_ref_frame. Each picture stores that state with
+ * its own CAPTURE buffer for any refresh_frame_flags, and the driver never
+ * reads refresh_frame_flags. Userspace that does not know a picture's
+ * refresh_frame_flags when it queues the picture (its API does not carry
+ * the value) may set it to 0; reference_frame_ts, ref_frame_idx,
+ * primary_ref_frame and order_hints must still be exact. Loop filter
+ * deltas, segmentation features and global motion stay resolved by the
+ * userspace parser. Without this control, refresh_frame_flags must be the
+ * coded value.
+ */
+#define V4L2_CID_APPLE_AVD_AV1_REFRESH_UNUSED	(V4L2_CID_USER_APPLE_AVD_BASE + 1)
+
+/*
+ * The base for the Apple ISP camera driver controls.
+ * We reserve 16 controls for this driver.
+ */
+#define V4L2_CID_USER_APPLE_ISP_BASE		(V4L2_CID_USER_BASE + 0x1250)
+
+/*
+ * Face detection: the ISP firmware finds faces in the stream and its auto
+ * exposure weighs them. On by default. Takes effect when a stream starts.
+ */
+#define V4L2_CID_APPLE_ISP_FACE_DETECTION	(V4L2_CID_USER_APPLE_ISP_BASE + 0)
+
 /* MPEG-class control IDs */
 /* The MPEG controls are applicable to all codec controls
  * and the 'MPEG' part of the define is historical */
@@ -463,6 +508,8 @@ enum v4l2_mpeg_video_intra_refresh_period_type {
 	V4L2_CID_MPEG_VIDEO_INTRA_REFRESH_PERIOD_TYPE_RANDOM	= 0,
 	V4L2_CID_MPEG_VIDEO_INTRA_REFRESH_PERIOD_TYPE_CYCLIC	= 1,
 };
+
+#define V4L2_CID_MPEG_VIDEO_BACKGROUND_DETECTION	(V4L2_CID_CODEC_BASE + 238)
 
 /* CIDs for the MPEG-2 Part 2 (H.262) codec */
 #define V4L2_CID_MPEG_VIDEO_MPEG2_LEVEL			(V4L2_CID_CODEC_BASE+270)
@@ -918,6 +965,16 @@ enum v4l2_mpeg_video_av1_level {
 };
 
 #define V4L2_CID_MPEG_VIDEO_AVERAGE_QP  (V4L2_CID_CODEC_BASE + 657)
+
+#define V4L2_CID_MPEG_VIDEO_PRORES_PROFILE (V4L2_CID_CODEC_BASE + 658)
+enum v4l2_mpeg_video_prores_profile {
+	V4L2_MPEG_VIDEO_PRORES_PROFILE_PROXY = 0,
+	V4L2_MPEG_VIDEO_PRORES_PROFILE_LT = 1,
+	V4L2_MPEG_VIDEO_PRORES_PROFILE_STANDARD = 2,
+	V4L2_MPEG_VIDEO_PRORES_PROFILE_HQ = 3,
+	V4L2_MPEG_VIDEO_PRORES_PROFILE_4444 = 4,
+	V4L2_MPEG_VIDEO_PRORES_PROFILE_4444_XQ = 5,
+};
 
 /*  MPEG-class control IDs specific to the CX2341x driver as defined by V4L2 */
 #define V4L2_CID_CODEC_CX2341X_BASE				(V4L2_CTRL_CLASS_CODEC | 0x1000)

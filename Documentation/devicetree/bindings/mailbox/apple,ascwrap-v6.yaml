@@ -4,30 +4,36 @@
 $id: http://devicetree.org/schemas/mailbox/apple,ascwrap-v6.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: Apple T8140 ASCWrap v6 mailbox
+title: Apple ASCWrap v6 mailbox
 
 maintainers:
   - Ryan Murray <ryan@aurorasilicon.org>
 
 description:
-  Mailbox interface of the T8140 GPU coprocessors. The wrapper resource
-  contains the coprocessor control registers and mailbox FIFOs. A separate
-  resource provides the coprocessor vector-base register. The firmware role
-  identifies which of the two GPU firmware instances uses the mailbox.
+  Mailbox interface of the GPU coprocessors of the T8140, T6040 and T6050. The
+  wrapper resource contains the coprocessor control registers and mailbox
+  FIFOs. A separate resource provides the coprocessor vector-base register.
+  The firmware role identifies which GPU firmware instance uses the mailbox;
+  the T6040 runs a single one. The T6050 J775D profile describes the physical
+  GPU aperture shared by J775D and J716c; the other T6050 profiles describe
+  alias windows.
 
 properties:
   compatible:
-    const: apple,t8140-ascwrap-v6
+    enum:
+      - apple,t6040-ascwrap-v6
+      - apple,t8140-ascwrap-v6
+      - apple,t8142-ascwrap-v6
+      - apple,t6050-j775d-ascwrap-v6
+      - apple,t8152-gfx-ascwrap-v8
 
   reg:
-    items:
-      - description: ASC wrapper registers
-      - description: Coprocessor vector-base register
+    minItems: 2
+    maxItems: 4
 
   reg-names:
-    items:
-      - const: wrapper
-      - const: iop-vbar
+    minItems: 2
+    maxItems: 4
 
   interrupts:
     items:
@@ -56,6 +62,47 @@ required:
   - interrupt-names
   - '#mbox-cells'
   - apple,firmware-role
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,t6040-ascwrap-v6
+    then:
+      properties:
+        apple,firmware-role:
+          const: GFX
+
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,t8152-gfx-ascwrap-v8
+    then:
+      properties:
+        reg:
+          items:
+            - description: ASC wrapper registers
+            - description: Coprocessor vector-base register
+            - description: Post-office mailbox window
+            - description: PSD service block
+        reg-names:
+          items:
+            - const: wrapper
+            - const: iop-vbar
+            - const: mailbox
+            - const: psd
+    else:
+      properties:
+        reg:
+          items:
+            - description: ASC wrapper registers
+            - description: Coprocessor vector-base register
+        reg-names:
+          items:
+            - const: wrapper
+            - const: iop-vbar
 
 additionalProperties: false
 

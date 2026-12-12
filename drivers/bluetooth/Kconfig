@@ -26,16 +26,14 @@ config BT_MTK
 config BT_MTK7932_PCIE
 	tristate "J700 MT7932 PCIe Bluetooth transport"
 	depends on BT && PCI && ARCH_APPLE && IOMMU_DMA
-	depends on PCIE_APPLE_PIODMA_DIAG
 	depends on MT7932_FULLMAC
 	select FW_LOADER
 	help
 	  Support the J700 Bluetooth PCIe function with locally installed firmware
 	  and calibration. The function is probed once the Wi-Fi function has
-	  initialized under the mt7932-fullmac driver; the enable=0 parameter
-	  leaves it unbound. Both functions appear before the root filesystem
-	  is mounted and read their firmware when probed, so say M, like the
-	  Wi-Fi driver.
+	  initialized under the mt7932-fullmac driver. Both functions appear
+	  before the root filesystem is mounted and read their firmware when
+	  probed, so say M, like the Wi-Fi driver.
 	  System suspend uses the firmware sleep handshake and preserves DMA
 	  storage. Hibernation and firmware reloading are unsupported. A
 	  controller that stops answering commands is reset over HCI and set
@@ -52,9 +50,10 @@ config BT_MTK7932_PCIE_KUNIT_TEST
 	help
 	  Build KUnit tests into the MT7932 Bluetooth transport. They check,
 	  without radio hardware, that HCI packets whose length does not
-	  match their header are rejected in both directions, and that a
+	  match their header are rejected in both directions, that a
 	  board file with a bad layout or checksum is never sent to the
-	  controller.
+	  controller, and which received events end a system sleep with
+	  Bluetooth wakeup enabled.
 
 	  If unsure, say N.
 
@@ -346,6 +345,19 @@ config BT_HCIBCM4377
 	  Say Y here to compile support for HCI BCM4377 family devices into the
 	  kernel or say M to compile it as module (hci_bcm4377).
 
+config BT_HCIBCM4377_KUNIT_TEST
+	bool "KUnit tests for the HCI BCM4377 PCIe driver" if !KUNIT_ALL_TESTS
+	depends on KUNIT=y && BT_HCIBCM4377
+	default KUNIT_ALL_TESTS
+	help
+	  Build KUnit tests into the BCM4377 family PCIe driver. They check,
+	  without radio hardware, that a transfer ring is filled at the
+	  host's own producer index whatever the shared ring state holds,
+	  and that an event longer than its completion entry's footer is
+	  dropped.
+
+	  If unsure, say N.
+
 config BT_HCIBPA10X
 	tristate "HCI BPA10x USB driver"
 	depends on BT_HCIUART
@@ -371,46 +383,6 @@ config BT_HCIBFUSB
 
 	  Say Y here to compile support for HCI BFUSB devices into the
 	  kernel or say M to compile it as module (bfusb).
-
-config BT_HCIDTL1
-	tristate "HCI DTL1 (PC Card) driver"
-	depends on PCMCIA && HAS_IOPORT
-	help
-	  Bluetooth HCI DTL1 (PC Card) driver.
-	  This driver provides support for Bluetooth PCMCIA devices with
-	  Nokia DTL1 interface:
-	     Nokia Bluetooth Card
-	     Socket Bluetooth CF Card
-
-	  Say Y here to compile support for HCI DTL1 devices into the
-	  kernel or say M to compile it as module (dtl1_cs).
-
-config BT_HCIBT3C
-	tristate "HCI BT3C (PC Card) driver"
-	depends on PCMCIA && HAS_IOPORT
-	select FW_LOADER
-	help
-	  Bluetooth HCI BT3C (PC Card) driver.
-	  This driver provides support for Bluetooth PCMCIA devices with
-	  3Com BT3C interface:
-	     3Com Bluetooth Card (3CRWB6096)
-	     HP Bluetooth Card
-
-	  Say Y here to compile support for HCI BT3C devices into the
-	  kernel or say M to compile it as module (bt3c_cs).
-
-config BT_HCIBLUECARD
-	tristate "HCI BlueCard (PC Card) driver"
-	depends on PCMCIA && HAS_IOPORT
-	help
-	  Bluetooth HCI BlueCard (PC Card) driver.
-	  This driver provides support for Bluetooth PCMCIA devices with
-	  Anycom BlueCard interface:
-	     Anycom Bluetooth PC Card
-	     Anycom Bluetooth CF Card
-
-	  Say Y here to compile support for HCI BlueCard devices into the
-	  kernel or say M to compile it as module (bluecard_cs).
 
 config BT_HCIVHCI
 	tristate "HCI VHCI (Virtual HCI device) driver"
@@ -547,4 +519,26 @@ config BT_INTEL_PCIE
 
 	  Say Y here to compiler support for Intel Bluetooth PCIe device into
 	  the kernel or say M to compile it as module (btintel_pcie)
+
+config BT_CENTAURI
+	tristate "Apple N1 Beta Bluetooth transport (experimental)"
+	depends on PCI && (ARCH_APPLE || COMPILE_TEST)
+	help
+	  Experimental Bluetooth transport for Apple N1 on J813.
+	  The Centauri Control driver must boot the shared firmware before this
+	  driver binds to Beta. Controller initialization, discovery, BR/EDR ACL,
+	  pairing and encrypted AVDTP discovery have been tested on hardware.
+	  ACL delivery and native startup/connection handling remain opt-in;
+	  audio playback and LE data are unqualified. SCO/ISO is not implemented.
+
+	  Say M to build the btcentauri module for bring-up testing.
+
+config BT_HCICENTAURI
+	tristate "Apple N1 Centauri T6050 Bluetooth"
+	depends on PCI && APPLE_CENTAURI_T6050
+	help
+	  Protocol-27 Beta HCI and ACL transport using the T6050 Control
+	  supplier and a device-tree factory address. This can coexist with
+	  the J813/J873 Bluetooth transport. SCO and ISO are not implemented.
+
 endmenu

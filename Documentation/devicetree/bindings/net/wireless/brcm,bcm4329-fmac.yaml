@@ -46,6 +46,7 @@ properties:
               - cypress,cyw4373-fmac
               - cypress,cyw43012-fmac
               - infineon,cyw43439-fmac
+              - pci14e4,4434  # BCM4388
           - const: brcm,bcm4329-fmac
       - enum:
           - brcm,bcm4329-fmac
@@ -70,6 +71,18 @@ properties:
   interrupt-names:
     description: Name for the OOB IRQ, this must be set to "host-wake".
     const: host-wake
+
+  wake-gpios:
+    maxItems: 1
+    description: GPIO the chip drives to wake the host when the PCIe link
+      is down (the PCIe WAKE# signal of the WLAN function). PCIe devices
+      only; SDIO devices use the host-wake interrupt instead.
+
+  wakeup-source:
+    description:
+      The device can wake the host in response to WLAN activity. PCIe devices
+      without an out-of-band host-wake interrupt use their in-band interrupt.
+    type: boolean
 
   brcm,drive-strength:
     $ref: /schemas/types.yaml#/definitions/uint32
@@ -115,6 +128,12 @@ properties:
       WiFi subsystem to share the same firmware/NVRAM files. On Apple platforms,
       this should be the Apple module-instance codename prefixed by "apple,",
       e.g. "apple,honshu".
+
+  apple,wowl-deep-hot-resume:
+    type: boolean
+    description: The radio keeps its firmware running and stays reachable
+      over PCIe across a firmware-managed sleep that relays its wake, so
+      WoWLAN may stay armed through that sleep.
 
   apple,antenna-sku:
     $ref: /schemas/types.yaml#/definitions/string

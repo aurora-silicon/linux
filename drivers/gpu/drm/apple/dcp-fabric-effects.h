@@ -4,6 +4,9 @@
 
 #include "dcp-fabric-core.h"
 
+/* HDMI HPD is taken as settled once it has held for this long. */
+#define DCP_HDMI_HPD_DEBOUNCE_MS	500
+
 /* Effect executors shared by the driver and KUnit's fake hardware. */
 static inline void dcp_fabric_run_capacity(bool available, void (*notify)(void *ctx),
 					   void *ctx)
@@ -109,7 +112,7 @@ static inline void dcp_fabric_run_hdmi(const struct dcp_fabric_hdmi_ops *ops,
 
 	if (ops->borrowed(ctx)) {
 		if (ops->keep_order(ctx) && ops->read_hpd(ctx)) {
-			ops->wait(ctx, 500);
+			ops->wait(ctx, DCP_HDMI_HPD_DEBOUNCE_MS);
 			if (ops->read_hpd(ctx))
 				ops->rebalance(ctx);
 		} else if (!ops->dual_stream(ctx) && ops->read_hpd(ctx)) {
@@ -120,7 +123,7 @@ static inline void dcp_fabric_run_hdmi(const struct dcp_fabric_hdmi_ops *ops,
 	connected = ops->read_hpd(ctx);
 	ops->observed(ctx, connected, false);
 	if (connected) {
-		ops->wait(ctx, 500);
+		ops->wait(ctx, DCP_HDMI_HPD_DEBOUNCE_MS);
 		connected = ops->read_hpd(ctx);
 		ops->observed(ctx, connected, true);
 	}
@@ -229,6 +232,12 @@ dcp_fabric_run_rebalance(const struct dcp_fabric_rebalance_ops *ops, void *ctx)
 		if (!port)
 			return;
 	}
+}
+
+static inline bool dcp_fabric_has_available_routes(bool has_container,
+						   unsigned int available_children)
+{
+	return has_container && available_children > 0;
 }
 
 static inline int dcp_fabric_run_probe(bool has_routes,

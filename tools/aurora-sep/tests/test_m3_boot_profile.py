@@ -34,18 +34,18 @@ class BootProfile(unittest.TestCase):
     def test_retains_bytes_modules_and_gpu_off_entry(self):
         self.run_helper('retain')
         saved=json.loads((self.state/'m3-known-entry.json').read_text())
-        self.assertIn('asahi.t8122_start=0 mesa_m3=off',saved['cmdline'])
+        self.assertIn('asahi.t8122_start=0 aurora.t8122_start=0 mesa_m3=off',saved['cmdline'])
         path=self.esp/saved['path'].split('#')[0].removeprefix('boot():/')
         self.assertEqual(path.read_bytes(),self.uki.read_bytes())
         self.assertFalse((self.state/'modules-6.12-test/dtbs').exists())
         self.assertIn('/Aurora previous (GPU off)', self.conf.read_text())
-        self.assertIn('asahi.t8122_start=0 mesa_m3=off', self.conf.read_text())
+        self.assertIn('asahi.t8122_start=0 aurora.t8122_start=0 mesa_m3=off', self.conf.read_text())
         self.assertNotIn('asahi.t8122_start=1', self.conf.read_text())
         self.run_helper('publish');self.run_helper('publish')
         text=self.conf.read_text()
         self.assertEqual(text.count('/Aurora previous (GPU off)'),1)
         self.assertIn('root=UUID=abc rw asahi.t8122_start=1',text)
-        self.assertIn('asahi.t8122_start=0 mesa_m3=off',text)
+        self.assertIn('asahi.t8122_start=0 aurora.t8122_start=0 mesa_m3=off',text)
     def test_hash_mutation_refuses_before_configuration_change(self):
         self.uki.write_bytes(b'mutated')
         self.run_helper('retain',False)
@@ -87,17 +87,42 @@ class BootProfile(unittest.TestCase):
         with self.lock1.open('r+') as lock:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
 
     def test_two_locks_share_one_deadline(self):
-        import threading, time
-        self.lock1.touch();self.lock2.touch()
-        with self.lock1.open('r+') as first,self.lock2.open('r+') as second:
-            fcntl.flock(first,fcntl.LOCK_EX|fcntl.LOCK_NB)
-            fcntl.flock(second,fcntl.LOCK_EX|fcntl.LOCK_NB)
-            release=threading.Timer(0.12,fcntl.flock,args=(first,fcntl.LOCK_UN));release.start()
-            started=time.monotonic()
-            try:self.run_helper('retain',False,timeout=0.22)
-            finally:release.join()
-        self.assertLess(time.monotonic()-started,0.32)
-        self.assertFalse(self.state.exists());self.assertEqual(self.conf.read_text(),self.original)
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location('m3_boot_profile', HELPER)
+        helper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(helper)
+        now = [0.0]
+        descriptors = []
+        first_acquired = []
+
+        def advance(seconds):
+            now[0] += seconds
+
+        def contend(fd, flags):
+            self.assertEqual(flags, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if fd not in descriptors:
+                descriptors.append(fd)
+            if fd == descriptors[0] and now[0] >= 0.12:
+                first_acquired.append(fd)
+                return
+            raise BlockingIOError
+
+        # Only clock and contention are synthetic; production opens, validates,
+        # acquires and closes both lock files. A deadline reset at the second
+        # lock would advance the clock beyond the original 0.22-second budget.
+        with mock.patch.object(helper.time, 'monotonic', side_effect=lambda: now[0]), \
+             mock.patch.object(helper.time, 'sleep', side_effect=advance), \
+             mock.patch.object(helper.fcntl, 'flock', side_effect=contend):
+            with self.assertRaises(TimeoutError):
+                with helper.locks([self.lock1, self.lock2], timeout=0.22):
+                    self.fail('the second lock must remain busy')
+        self.assertTrue(first_acquired)
+        self.assertEqual(len(descriptors), 2)
+        self.assertAlmostEqual(now[0], 0.22)
+        for fd in descriptors:
+            with self.assertRaises(OSError):
+                helper.os.fstat(fd)
 
     def test_installed_copy_matches_standalone_helper(self):
         installer=HELPER.with_name('install-aurora-sep.sh').read_text()
@@ -131,7 +156,7 @@ class BootProfile(unittest.TestCase):
             self.run_helper('publish',False,timeout=0.15)
         self.assertEqual(self.conf.read_bytes(),before)
         self.assertIn('/Aurora previous (GPU off)',self.conf.read_text())
-        self.assertIn('asahi.t8122_start=0 mesa_m3=off',self.conf.read_text())
+        self.assertIn('asahi.t8122_start=0 aurora.t8122_start=0 mesa_m3=off',self.conf.read_text())
         self.assertNotIn('asahi.t8122_start=1',self.conf.read_text())
 
     def test_missing_custom_entry_refuses_activation(self):
@@ -144,7 +169,7 @@ class BootProfile(unittest.TestCase):
         self.run_helper('retain');self.run_helper('publish')
         self.run_helper('disarm')
         self.assertNotIn('asahi.t8122_start=1',self.conf.read_text())
-        self.assertEqual(self.conf.read_text().count('asahi.t8122_start=0 mesa_m3=off'),2)
+        self.assertEqual(self.conf.read_text().count('asahi.t8122_start=0 aurora.t8122_start=0 mesa_m3=off'),2)
 
     def test_remove_drops_gpu_off_entry_and_retained_uki(self):
         self.run_helper('retain')
@@ -187,7 +212,7 @@ class BootProfile(unittest.TestCase):
     def test_remove_refuses_edited_fallback_before_publication(self):
         self.run_helper('retain')
         retained,_=self.retained_path()
-        self.conf.write_text(self.conf.read_text().replace('asahi.t8122_start=0 mesa_m3=off','asahi.t8122_start=1'))
+        self.conf.write_text(self.conf.read_text().replace('asahi.t8122_start=0 aurora.t8122_start=0 mesa_m3=off','asahi.t8122_start=1 aurora.t8122_start=1'))
         before=self.conf.read_bytes()
         self.run_helper('remove',False)
         self.assertEqual(self.conf.read_bytes(),before)

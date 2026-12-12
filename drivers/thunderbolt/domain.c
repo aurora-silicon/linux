@@ -11,9 +11,11 @@
 #include <linux/module.h>
 #include <linux/pm_runtime.h>
 #include <linux/slab.h>
+#include <linux/suspend.h>
 #include <linux/random.h>
 #include <crypto/sha2.h>
 #include <crypto/utils.h>
+#include <kunit/visibility.h>
 
 #include "tb.h"
 
@@ -77,12 +79,10 @@ static int tb_service_probe(struct device *dev)
 {
 	struct tb_service *svc = tb_to_service(dev);
 	struct tb_service_driver *driver;
-	const struct tb_service_id *id;
 
 	driver = container_of(dev->driver, struct tb_service_driver, driver);
-	id = __tb_service_match(dev, &driver->driver);
 
-	return driver->probe(svc, id);
+	return driver->probe(svc);
 }
 
 static void tb_service_remove(struct device *dev)
@@ -335,10 +335,14 @@ const struct device_type tb_domain_type = {
 	.release = tb_domain_release,
 };
 
-static bool tb_domain_event_cb(void *data, enum tb_cfg_pkg_type type,
-			       const void *buf, size_t size)
+VISIBLE_IF_KUNIT bool tb_domain_event_cb(void *data, enum tb_cfg_pkg_type type,
+					 const void *buf, size_t size)
 {
 	struct tb *tb = data;
+
+	/* During noirq only XDomain discovery requests can receive a reply. */
+	if (READ_ONCE(tb->noirq_ctl_retained) && type != TB_CFG_PKG_XDOMAIN_REQ)
+		return true;
 
 	if (!tb->cm_ops->handle_event) {
 		tb_warn(tb, "domain does not have event handler\n");
@@ -492,7 +496,7 @@ err_ctl_stop:
 
 	return ret;
 }
-EXPORT_SYMBOL_NS_GPL(tb_domain_add, "USB4");
+EXPORT_SYMBOL_FOR_MODULES(tb_domain_add, "thunderbolt_apple");
 
 /**
  * tb_domain_remove() - Removes and releases a domain
@@ -512,18 +516,52 @@ void tb_domain_remove(struct tb *tb)
 
 	flush_workqueue(tb->wq);
 
+	/*
+	 * Stopping the connection manager removed the XDomains from the
+	 * topology and marked them unplugged, but they are still on the bus
+	 * with their service drivers bound. Unregister them now: a service
+	 * driver keeps its protocol handler registered until it is unbound
+	 * and would otherwise keep answering XDomain requests through
+	 * tb->ctl after the domain is gone. The control channel is stopped,
+	 * so whatever the service drivers send while unbinding fails at once.
+	 */
+	tb_domain_unregister_unplugged_xdomains(tb);
+
 	if (tb->cm_ops->deinit)
 		tb->cm_ops->deinit(tb);
 
 	device_unregister(&tb->dev);
 }
-EXPORT_SYMBOL_NS_GPL(tb_domain_remove, "USB4");
+EXPORT_SYMBOL_FOR_MODULES(tb_domain_remove, "thunderbolt_apple");
+
+VISIBLE_IF_KUNIT bool tb_domain_retain_noirq_control(struct tb *tb)
+{
+	struct tb_port *port;
+	bool xdomain = false;
+
+	lockdep_assert_held(&tb->lock);
+
+	if (!pm_suspend_no_platform() ||
+	    !(tb->nhi->quirks & QUIRK_NO_SYSTEM_SLEEP) ||
+	    !tb->root_switch)
+		return false;
+
+	tb_switch_for_each_port(tb->root_switch, port) {
+		if (tb_port_has_remote(port))
+			return false;
+		if (port->xdomain)
+			xdomain = true;
+	}
+
+	return xdomain;
+}
 
 /**
  * tb_domain_suspend_noirq() - Suspend a domain
  * @tb: Domain to suspend
  *
- * Suspends all devices in the domain and stops the control channel.
+ * Suspends all devices in the domain. Stops the control channel unless
+ * an awake host router needs it for direct XDomain discovery.
  *
  * Return: %0 on success, negative errno otherwise.
  */
@@ -539,13 +577,19 @@ int tb_domain_suspend_noirq(struct tb *tb)
 	mutex_lock(&tb->lock);
 	if (tb->cm_ops->suspend_noirq)
 		ret = tb->cm_ops->suspend_noirq(tb);
-	if (!ret)
-		tb_ctl_stop(tb->ctl);
+	if (!ret) {
+		if (tb_domain_retain_noirq_control(tb)) {
+			WRITE_ONCE(tb->noirq_ctl_retained, true);
+			tb_dbg(tb, "XDomain control channel retained for s2idle\n");
+		} else {
+			tb_ctl_stop(tb->ctl);
+		}
+	}
 	mutex_unlock(&tb->lock);
 
 	return ret;
 }
-EXPORT_SYMBOL_NS_GPL(tb_domain_suspend_noirq, "USB4");
+EXPORT_SYMBOL_FOR_MODULES(tb_domain_suspend_noirq, "thunderbolt_apple");
 
 /**
  * tb_domain_resume_noirq() - Resume a domain
@@ -561,20 +605,31 @@ int tb_domain_resume_noirq(struct tb *tb)
 	int ret = 0;
 
 	mutex_lock(&tb->lock);
-	tb_ctl_start(tb->ctl);
+	/*
+	 * End the hold before resume_noirq(), where a stopped channel would be
+	 * started: hotplug events and XDomain responses then reach the
+	 * connection manager from the same point as without the hold. Requests
+	 * still wait for tb->lock, which is held until the resume is done.
+	 */
+	if (tb->noirq_ctl_retained) {
+		WRITE_ONCE(tb->noirq_ctl_retained, false);
+		tb_dbg(tb, "XDomain control channel remained active\n");
+	} else {
+		tb_ctl_start(tb->ctl);
+	}
 	if (tb->cm_ops->resume_noirq)
 		ret = tb->cm_ops->resume_noirq(tb);
 	mutex_unlock(&tb->lock);
 
 	return ret;
 }
-EXPORT_SYMBOL_NS_GPL(tb_domain_resume_noirq, "USB4");
+EXPORT_SYMBOL_FOR_MODULES(tb_domain_resume_noirq, "thunderbolt_apple");
 
 int tb_domain_suspend(struct tb *tb)
 {
 	return tb->cm_ops->suspend ? tb->cm_ops->suspend(tb) : 0;
 }
-EXPORT_SYMBOL_NS_GPL(tb_domain_suspend, "USB4");
+EXPORT_SYMBOL_FOR_MODULES(tb_domain_suspend, "thunderbolt_apple");
 
 int tb_domain_freeze_noirq(struct tb *tb)
 {
@@ -589,7 +644,7 @@ int tb_domain_freeze_noirq(struct tb *tb)
 
 	return ret;
 }
-EXPORT_SYMBOL_NS_GPL(tb_domain_freeze_noirq, "USB4");
+EXPORT_SYMBOL_FOR_MODULES(tb_domain_freeze_noirq, "thunderbolt_apple");
 
 int tb_domain_thaw_noirq(struct tb *tb)
 {
@@ -603,14 +658,14 @@ int tb_domain_thaw_noirq(struct tb *tb)
 
 	return ret;
 }
-EXPORT_SYMBOL_NS_GPL(tb_domain_thaw_noirq, "USB4");
+EXPORT_SYMBOL_FOR_MODULES(tb_domain_thaw_noirq, "thunderbolt_apple");
 
 void tb_domain_complete(struct tb *tb)
 {
 	if (tb->cm_ops->complete)
 		tb->cm_ops->complete(tb);
 }
-EXPORT_SYMBOL_NS_GPL(tb_domain_complete, "USB4");
+EXPORT_SYMBOL_FOR_MODULES(tb_domain_complete, "thunderbolt_apple");
 
 int tb_domain_runtime_suspend(struct tb *tb)
 {
@@ -798,6 +853,21 @@ int tb_domain_approve_xdomain_paths(struct tb *tb, struct tb_xdomain *xd,
 			transmit_ring, receive_path, receive_ring);
 }
 
+static void tb_domain_reset_interface(struct tb *tb)
+{
+	struct tb_nhi *nhi = tb->nhi;
+
+	if (!nhi->ops->reset_interface)
+		return;
+
+	guard(mutex)(&tb->lock);
+
+	/* The reset clears the ring state so stop the control channel */
+	tb_ctl_stop(tb->ctl);
+	nhi->ops->reset_interface(nhi);
+	tb_ctl_start(tb->ctl);
+}
+
 /**
  * tb_domain_disconnect_xdomain_paths() - Disable DMA paths for XDomain
  * @tb: Domain disabling the DMA paths
@@ -820,11 +890,20 @@ int tb_domain_disconnect_xdomain_paths(struct tb *tb, struct tb_xdomain *xd,
 				       int transmit_path, int transmit_ring,
 				       int receive_path, int receive_ring)
 {
+	int ret;
+
 	if (!tb->cm_ops->disconnect_xdomain_paths)
 		return -ENOTSUPP;
 
-	return tb->cm_ops->disconnect_xdomain_paths(tb, xd, transmit_path,
+	ret = tb->cm_ops->disconnect_xdomain_paths(tb, xd, transmit_path,
 			transmit_ring, receive_path, receive_ring);
+	if (ret)
+		return ret;
+
+	if (tb->nhi->quirks & QUIRK_RESET_DMA_ON_TEARDOWN)
+		tb_domain_reset_interface(tb);
+
+	return 0;
 }
 
 static int disconnect_xdomain(struct device *dev, void *data)
@@ -861,10 +940,41 @@ int tb_domain_disconnect_all_paths(struct tb *tb)
 	return bus_for_each_dev(&tb_bus_type, NULL, tb, disconnect_xdomain);
 }
 
+struct unregister_context {
+	const struct tb *tb;
+	int n;
+};
+
+static int unregister_unplugged_xdomain(struct device *dev, void *data)
+{
+	struct unregister_context *ctx = data;
+	struct tb_xdomain *xd;
+
+	xd = tb_to_xdomain(dev);
+	if (xd && xd->tb == ctx->tb && xd->is_unplugged) {
+		tb_xdomain_unregister(xd);
+		ctx->n++;
+	}
+	return 0;
+}
+
+int tb_domain_unregister_unplugged_xdomains(struct tb *tb)
+{
+	struct unregister_context ctx;
+
+	ctx.tb = tb_domain_get(tb);
+	ctx.n = 0;
+	bus_for_each_dev(&tb_bus_type, NULL, &ctx, unregister_unplugged_xdomain);
+	tb_domain_put(tb);
+
+	return ctx.n;
+}
+
 int tb_domain_init(void)
 {
 	int ret;
 
+	tb_configfs_init();
 	tb_debugfs_init();
 	tb_acpi_init();
 
@@ -874,6 +984,7 @@ int tb_domain_init(void)
 	ret = bus_register(&tb_bus_type);
 	if (ret)
 		goto err_xdomain;
+	tb_dp_pm_gate_init();
 
 	return 0;
 
@@ -888,10 +999,13 @@ err_acpi:
 
 void tb_domain_exit(void)
 {
+	tb_ctl_frames_exit();
+	tb_dp_pm_gate_exit();
 	bus_unregister(&tb_bus_type);
 	ida_destroy(&tb_domain_ida);
 	tb_nvm_exit();
 	tb_xdomain_exit();
 	tb_acpi_exit();
 	tb_debugfs_exit();
+	tb_configfs_exit();
 }

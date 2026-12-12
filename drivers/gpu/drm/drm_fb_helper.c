@@ -355,12 +355,43 @@ err:
 	spin_unlock_irqrestore(&helper->damage_lock, flags);
 }
 
+/**
+ * drm_fb_helper_in_system_sleep - check whether the fbdev's device is in a system sleep
+ * @helper: driver-allocated fbdev helper
+ *
+ * From the device's PM prepare until its own resume, its memory may be
+ * unreachable. Examples are a PCIe link or a USB4 tunnel that is down until
+ * the noirq or early resume of the bridges above the device. A CPU write to
+ * it then is lost at best, and an asynchronous SError on some SoCs.
+ *
+ * Returns:
+ * True while the PM core has the device prepared for a system sleep.
+ */
+bool drm_fb_helper_in_system_sleep(struct drm_fb_helper *helper)
+{
+	struct device *dev = helper->dev->dev;
+
+	/* A bit-field the PM core owns: READ_ONCE() can't take it. */
+	return dev && dev->power.is_prepared;
+}
+EXPORT_SYMBOL(drm_fb_helper_in_system_sleep);
+
 static void drm_fb_helper_damage_work(struct work_struct *work)
 {
 	struct drm_fb_helper *helper = container_of(work, struct drm_fb_helper, damage_work);
 
 	if (helper->info->state != FBINFO_STATE_RUNNING)
 		return;
+
+	/* The damage stays accumulated: the first damage after the resume blits it. */
+	if (drm_fb_helper_in_system_sleep(helper)) {
+		/* Once per sleep: on a debug console each message would queue this worker again. */
+		if (!helper->damage_held)
+			drm_dbg(helper->dev, "fbdev damage held in a system sleep\n");
+		helper->damage_held = true;
+		return;
+	}
+	helper->damage_held = false;
 
 	drm_fb_helper_fb_dirty(helper);
 }
@@ -708,14 +739,21 @@ void drm_fb_helper_set_suspend_unlocked(struct drm_fb_helper *fb_helper,
 			return;
 
 		/*
-		 * Cancel pending damage work. During GPU reset, VBlank
-		 * interrupts are disabled and drm_fb_helper_fb_dirty()
-		 * would wait for VBlank timeout otherwise.
+		 * Mark the fbdev suspended before cancelling the damage
+		 * work. Damage queued after the cancel would otherwise
+		 * start a blit that nothing waits for, still writing to
+		 * the device's memory as the device suspends. The worker
+		 * checks the state before it blits, and cancel_work_sync()
+		 * waits for a blit that is already running. Cancelling
+		 * also keeps drm_fb_helper_fb_dirty() from waiting for a
+		 * VBlank timeout during a GPU reset, when VBlank interrupts
+		 * are disabled.
 		 */
-		cancel_work_sync(&fb_helper->damage_work);
-
 		console_lock();
-
+		drm_fb_helper_set_suspend(fb_helper, suspend);
+		console_unlock();
+		cancel_work_sync(&fb_helper->damage_work);
+		return;
 	} else {
 		if (fb_helper->info->state == FBINFO_STATE_RUNNING)
 			return;
@@ -853,7 +891,7 @@ static int setcmap_atomic(struct fb_cmap *cmap, struct fb_info *info)
 	struct drm_property_blob *gamma_lut = NULL;
 	struct drm_modeset_acquire_ctx ctx;
 	struct drm_crtc_state *crtc_state;
-	struct drm_atomic_state *state;
+	struct drm_atomic_commit *state;
 	struct drm_mode_set *modeset;
 	struct drm_crtc *crtc;
 	u16 *r, *g, *b;
@@ -862,7 +900,7 @@ static int setcmap_atomic(struct fb_cmap *cmap, struct fb_info *info)
 
 	drm_modeset_acquire_init(&ctx, 0);
 
-	state = drm_atomic_state_alloc(dev);
+	state = drm_atomic_commit_alloc(dev);
 	if (!state) {
 		ret = -ENOMEM;
 		goto out_ctx;
@@ -921,7 +959,7 @@ out_state:
 		goto backoff;
 
 	drm_property_blob_put(gamma_lut);
-	drm_atomic_state_put(state);
+	drm_atomic_commit_put(state);
 out_ctx:
 	drm_modeset_drop_locks(&ctx);
 	drm_modeset_acquire_fini(&ctx);
@@ -929,7 +967,7 @@ out_ctx:
 	return ret;
 
 backoff:
-	drm_atomic_state_clear(state);
+	drm_atomic_commit_clear(state);
 	drm_modeset_backoff(&ctx);
 	goto retry;
 }
@@ -1724,10 +1762,10 @@ __drm_fb_helper_initial_config_and_unlock(struct drm_fb_helper *fb_helper)
 
 	ret = drm_fb_helper_single_fb_probe(fb_helper);
 	if (ret < 0) {
-		if (ret == -EAGAIN) {
-			fb_helper->deferred_setup = true;
+		/* modesets are probed but fb_helper->fb isn't; defer restore too */
+		fb_helper->deferred_setup = true;
+		if (ret == -EAGAIN)
 			ret = 0;
-		}
 		mutex_unlock(&fb_helper->lock);
 
 		goto err_drm_fb_helper_release_info;
@@ -1834,21 +1872,17 @@ EXPORT_SYMBOL(drm_fb_helper_initial_config);
  */
 int drm_fb_helper_hotplug_event(struct drm_fb_helper *fb_helper)
 {
-	int err = 0;
-
 	if (!drm_fbdev_emulation || !fb_helper)
 		return 0;
 
 	mutex_lock(&fb_helper->lock);
-	if (fb_helper->deferred_setup) {
-		err = __drm_fb_helper_initial_config_and_unlock(fb_helper);
-		return err;
-	}
+	if (fb_helper->deferred_setup)
+		return __drm_fb_helper_initial_config_and_unlock(fb_helper);
 
 	if (!fb_helper->fb || !drm_master_internal_acquire(fb_helper->dev)) {
 		fb_helper->delayed_hotplug = true;
 		mutex_unlock(&fb_helper->lock);
-		return err;
+		return 0;
 	}
 
 	drm_master_internal_release(fb_helper->dev);
@@ -1892,4 +1926,3 @@ bool drm_fb_helper_gem_is_fb(const struct drm_fb_helper *fb_helper,
 	return gem == obj;
 }
 EXPORT_SYMBOL_GPL(drm_fb_helper_gem_is_fb);
-

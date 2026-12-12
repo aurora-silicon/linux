@@ -84,4 +84,27 @@
 /* Use a 255 bytes config descriptor request mirroring windows behavior */
 #define USB_QUIRK_WINDOWS_CONFIG_REQ_SIZE	BIT(19)
 
+/*
+ * Hub does not pass a downstream remote wakeup upstream while it is suspended
+ * itself. Keep it awake in suspend-to-idle when a device below may wake the
+ * system and the host controller keeps running.
+ */
+#define USB_QUIRK_HUB_NO_SUSPENDED_WAKEUP	BIT(20)
+
+/*
+ * Hub does not signal a remote wakeup for a connect, disconnect or over-current
+ * change on its own ports while it is suspended. Keep it awake in
+ * suspend-to-idle when its wakeup is enabled and the host controller keeps
+ * running.
+ */
+#define USB_QUIRK_HUB_NO_SUSPENDED_PORT_WAKEUP	BIT(21)
+
+/*
+ * Device signals a remote wakeup by itself shortly after every suspend, with
+ * no input. Keep it awake in suspend-to-idle, with its interrupt transfers
+ * running, when its wakeup is enabled and the host controller keeps running,
+ * so that its own input wakes the system instead.
+ */
+#define USB_QUIRK_WAKES_ITSELF_WHEN_SUSPENDED	BIT(22)
+
 #endif /* __LINUX_USB_QUIRKS_H */

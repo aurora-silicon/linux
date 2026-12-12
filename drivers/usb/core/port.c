@@ -14,6 +14,7 @@
 #include <linux/pm_qos.h>
 #include <linux/component.h>
 #include <linux/usb/of.h>
+#include <linux/of.h>
 
 #include "hub.h"
 
@@ -151,10 +152,26 @@ static ssize_t disable_store(struct device *dev, struct device_attribute *attr,
 		goto out_hdev_lock;
 	}
 
+	/*
+	 * A driver holds the port off while it moves the lanes behind it, see
+	 * usb_hub_port_power_off(). Powering it on would run its link on lanes
+	 * in transition. Keeping it off takes the port over from the driver,
+	 * which then leaves it off.
+	 */
+	if (port_dev->held_off && !disabled) {
+		rc = -EBUSY;
+		goto out_hdev_lock;
+	}
+
 	if (disabled && port_dev->child)
 		usb_disconnect(&port_dev->child);
 
-	rc = usb_hub_set_port_power(hdev, hub, port1, !disabled);
+	/* Runtime resume must not repower the port after a successful disable. */
+	scoped_guard(mutex, &port_dev->power_lock) {
+		rc = usb_hub_set_port_power(hdev, hub, port1, !disabled);
+		if (!rc)
+			port_dev->disabled = disabled;
+	}
 	msleep(2 * hub_power_on_good_delay(hub));
 
 	if (disabled) {
@@ -163,8 +180,13 @@ static ssize_t disable_store(struct device *dev, struct device_attribute *attr,
 			usb_clear_port_feature(hdev, port1, USB_PORT_FEAT_C_ENABLE);
 	}
 
-	if (!rc)
+	if (!rc) {
+		if (port_dev->held_off) {
+			port_dev->held_off = false;
+			pm_runtime_put(&port_dev->dev);
+		}
 		rc = count;
+	}
 
  out_hdev_lock:
 	usb_unlock_device(hdev);
@@ -358,6 +380,9 @@ static void usb_port_device_release(struct device *dev)
 {
 	struct usb_port *port_dev = to_usb_port(dev);
 
+	of_node_put(port_dev->connector_node);
+	usb_put_dev(port_dev->reconnect_hs);
+	usb_put_dev(port_dev->reconnect_ss);
 	kfree(port_dev->req);
 	kfree(port_dev);
 }
@@ -377,7 +402,10 @@ static int usb_port_runtime_resume(struct device *dev)
 	if (!hub)
 		return -EINVAL;
 	if (hub->in_reset) {
-		set_bit(port1, hub->power_bits);
+		guard(mutex)(&port_dev->power_lock);
+
+		if (!port_dev->disabled)
+			set_bit(port1, hub->power_bits);
 		return 0;
 	}
 
@@ -392,7 +420,14 @@ static int usb_port_runtime_resume(struct device *dev)
 	if (retval < 0)
 		return retval;
 
-	retval = usb_hub_set_port_power(hdev, hub, port1, true);
+	/* hub_event() waits for port PM under the hub lock; do not take it here. */
+	scoped_guard(mutex, &port_dev->power_lock) {
+		if (port_dev->disabled) {
+			retval = 0;
+			goto out;
+		}
+		retval = usb_hub_set_port_power(hdev, hub, port1, true);
+	}
 	msleep(hub_power_on_good_delay(hub));
 	if (udev && !retval) {
 		/*
@@ -417,6 +452,7 @@ static int usb_port_runtime_resume(struct device *dev)
 		}
 	}
 
+out:
 	usb_autopm_put_interface(intf);
 
 	return retval;
@@ -649,6 +685,28 @@ static int match_location(struct usb_device *peer_hdev, void *p)
 	return 0;
 }
 
+/* usb_port_peer_mutex serializes this with port removal and other peering. */
+static int match_connector(struct usb_device *hdev, void *data)
+{
+	struct usb_port *port = data;
+	struct usb_device *parent = to_usb_device(port->dev.parent->parent);
+	struct usb_hub *hub = usb_hub_to_struct_hub(hdev);
+
+	if (!hub || bus_to_hcd(hdev->bus) != bus_to_hcd(parent->bus)->shared_hcd)
+		return 0;
+
+	for (int i = 0; i < hdev->maxchild; i++) {
+		struct usb_port *peer = hub->ports[i];
+
+		if (peer && peer->is_superspeed != port->is_superspeed &&
+		    peer->connector_node == port->connector_node) {
+			link_peers_report(port, peer);
+			return 1;
+		}
+	}
+	return 0;
+}
+
 /*
  * Find the peer port either via explicit platform firmware "location"
  * data, the peer hcd for root hubs, or the upstream peer relationship
@@ -667,6 +725,10 @@ static void find_and_link_peer(struct usb_hub *hub, int port1)
 	 * situation where we need to go back and undo a default peering
 	 * when the port is later peered by location data)
 	 */
+	if (port_dev->connector_node) {
+		usb_for_each_dev(port_dev, match_connector);
+		return;
+	}
 	if (port_dev->location) {
 		/* we link the peer in match_location() if found */
 		usb_for_each_dev(port_dev, match_location);
@@ -703,7 +765,7 @@ static void find_and_link_peer(struct usb_hub *hub, int port1)
 	 * does not have location data
 	 */
 	peer = peer_hub->ports[port1 - 1];
-	if (peer && peer->location == 0)
+	if (peer && !peer->connector_node && peer->location == 0)
 		link_peers_report(port_dev, peer);
 }
 
@@ -767,6 +829,7 @@ int usb_hub_create_port_device(struct usb_hub *hub, int port1)
 	}
 
 	port_dev->connect_type = usb_of_get_connect_type(hdev, port1);
+	port_dev->connector_node = usb_of_get_port_connector(hdev, port1);
 	hub->ports[port1 - 1] = port_dev;
 	port_dev->portnum = port1;
 	set_bit(port1, hub->power_bits);
@@ -783,6 +846,7 @@ int usb_hub_create_port_device(struct usb_hub *hub, int port1)
 	dev_set_name(&port_dev->dev, "%s-port%d", dev_name(&hub->hdev->dev),
 			port1);
 	mutex_init(&port_dev->status_lock);
+	mutex_init(&port_dev->power_lock);
 	retval = device_register(&port_dev->dev);
 	if (retval) {
 		put_device(&port_dev->dev);
@@ -860,6 +924,8 @@ void usb_hub_remove_port_device(struct usb_hub *hub, int port1)
 	peer = port_dev->peer;
 	if (peer)
 		unlink_peers(port_dev, peer);
+	if (port_dev->held_off)
+		pm_runtime_put_noidle(&port_dev->dev);
 	component_del(&port_dev->dev, &connector_ops);
 	sysfs_put(port_dev->state_kn);
 	device_unregister(&port_dev->dev);

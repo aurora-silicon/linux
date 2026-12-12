@@ -18,6 +18,15 @@
 		#endif
 	};
 
+	/*
+	 * The boot loader adds macOS's Low Power mode CPU ceiling from the
+	 * ADT (pmgr/clpc cpu-low-power-frequency-max).
+	 */
+	clpc: performance-controller {
+		compatible = "apple,t6020-clpc", "apple,clpc";
+		apple,smc = <&smc>;
+	};
+
 	cpus {
 		#address-cells = <2>;
 		#size-cells = <0>;
@@ -81,6 +90,7 @@
 			operating-points-v2 = <&blizzard_opp>;
 			capacity-dmips-mhz = <756>;
 			performance-domains = <&cpufreq_e>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_e01: cpu@1 {
@@ -95,6 +105,7 @@
 			operating-points-v2 = <&blizzard_opp>;
 			capacity-dmips-mhz = <756>;
 			performance-domains = <&cpufreq_e>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_e02: cpu@2 {
@@ -109,6 +120,7 @@
 			operating-points-v2 = <&blizzard_opp>;
 			capacity-dmips-mhz = <756>;
 			performance-domains = <&cpufreq_e>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_e03: cpu@3 {
@@ -123,6 +135,7 @@
 			operating-points-v2 = <&blizzard_opp>;
 			capacity-dmips-mhz = <756>;
 			performance-domains = <&cpufreq_e>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p00: cpu@10100 {
@@ -137,6 +150,7 @@
 			operating-points-v2 = <&avalanche_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p0>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p01: cpu@10101 {
@@ -151,6 +165,7 @@
 			operating-points-v2 = <&avalanche_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p0>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p02: cpu@10102 {
@@ -165,6 +180,7 @@
 			operating-points-v2 = <&avalanche_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p0>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p03: cpu@10103 {
@@ -179,6 +195,7 @@
 			operating-points-v2 = <&avalanche_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p0>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p10: cpu@10200 {
@@ -193,6 +210,7 @@
 			operating-points-v2 = <&avalanche_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p1>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p11: cpu@10201 {
@@ -207,6 +225,7 @@
 			operating-points-v2 = <&avalanche_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p1>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p12: cpu@10202 {
@@ -221,6 +240,7 @@
 			operating-points-v2 = <&avalanche_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p1>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p13: cpu@10203 {
@@ -235,6 +255,7 @@
 			operating-points-v2 = <&avalanche_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p1>;
+			#cooling-cells = <2>;
 		};
 
 		l2_cache_0: l2-cache-0 {
@@ -257,7 +278,7 @@
 			cache-unified;
 			cache-size = <0x1000000>;
 		};
-	 };
+	};
 
 	blizzard_opp: opp-table-0 {
 		compatible = "operating-points-v2";
@@ -268,31 +289,37 @@
 			opp-hz = /bits/ 64 <912000000>;
 			opp-level = <2>;
 			clock-latency-ns = <7700>;
+			opp-microwatt = <53000>;
 		};
 		opp03 {
 			opp-hz = /bits/ 64 <1284000000>;
 			opp-level = <3>;
 			clock-latency-ns = <25000>;
+			opp-microwatt = <92000>;
 		};
 		opp04 {
 			opp-hz = /bits/ 64 <1752000000>;
 			opp-level = <4>;
 			clock-latency-ns = <33000>;
+			opp-microwatt = <162000>;
 		};
 		opp05 {
 			opp-hz = /bits/ 64 <2004000000>;
 			opp-level = <5>;
 			clock-latency-ns = <38000>;
+			opp-microwatt = <214000>;
 		};
 		opp06 {
 			opp-hz = /bits/ 64 <2256000000>;
 			opp-level = <6>;
 			clock-latency-ns = <44000>;
+			opp-microwatt = <271000>;
 		};
 		opp07 {
 			opp-hz = /bits/ 64 <2424000000>;
 			opp-level = <7>;
 			clock-latency-ns = <48000>;
+			opp-microwatt = <331000>;
 		};
 	};
 
@@ -304,88 +331,105 @@
 			opp-hz = /bits/ 64 <702000000>;
 			opp-level = <1>;
 			clock-latency-ns = <7400>;
+			opp-microwatt = <123000>;
 		};
 		opp02 {
 			opp-hz = /bits/ 64 <948000000>;
 			opp-level = <2>;
 			clock-latency-ns = <18000>;
+			opp-microwatt = <184000>;
 		};
 		opp03 {
 			opp-hz = /bits/ 64 <1188000000>;
 			opp-level = <3>;
 			clock-latency-ns = <21000>;
+			opp-microwatt = <253000>;
 		};
 		opp04 {
 			opp-hz = /bits/ 64 <1452000000>;
 			opp-level = <4>;
 			clock-latency-ns = <24000>;
+			opp-microwatt = <358000>;
 		};
 		opp05 {
 			opp-hz = /bits/ 64 <1704000000>;
 			opp-level = <5>;
 			clock-latency-ns = <28000>;
+			opp-microwatt = <469000>;
 		};
 		opp06 {
 			opp-hz = /bits/ 64 <1968000000>;
 			opp-level = <6>;
 			clock-latency-ns = <31000>;
+			opp-microwatt = <620000>;
 		};
 		opp07 {
 			opp-hz = /bits/ 64 <2208000000>;
 			opp-level = <7>;
 			clock-latency-ns = <33000>;
+			opp-microwatt = <775000>;
 		};
 		opp08 {
 			opp-hz = /bits/ 64 <2400000000>;
 			opp-level = <8>;
 			clock-latency-ns = <45000>;
+			opp-microwatt = <927000>;
 		};
 		opp09 {
 			opp-hz = /bits/ 64 <2568000000>;
 			opp-level = <9>;
 			clock-latency-ns = <47000>;
+			opp-microwatt = <1083000>;
 		};
 		opp10 {
 			opp-hz = /bits/ 64 <2724000000>;
 			opp-level = <10>;
 			clock-latency-ns = <50000>;
+			opp-microwatt = <1275000>;
 		};
 		opp11 {
 			opp-hz = /bits/ 64 <2868000000>;
 			opp-level = <11>;
 			clock-latency-ns = <52000>;
+			opp-microwatt = <1467000>;
 		};
 		opp12 {
 			opp-hz = /bits/ 64 <3000000000>;
 			opp-level = <12>;
 			clock-latency-ns = <57000>;
+			opp-microwatt = <1701000>;
 		};
 		opp13 {
 			opp-hz = /bits/ 64 <3132000000>;
 			opp-level = <13>;
 			clock-latency-ns = <60000>;
+			opp-microwatt = <1933000>;
 		};
 		opp14 {
 			opp-hz = /bits/ 64 <3264000000>;
 			opp-level = <14>;
 			clock-latency-ns = <64000>;
+			opp-microwatt = <2216000>;
 		};
 		opp15 {
 			opp-hz = /bits/ 64 <3360000000>;
 			opp-level = <15>;
 			clock-latency-ns = <64000>;
+			opp-microwatt = <2299000>;
 			turbo-mode;
 		};
 		opp16 {
 			opp-hz = /bits/ 64 <3408000000>;
 			opp-level = <16>;
 			clock-latency-ns = <64000>;
+			opp-microwatt = <2340000>;
 			turbo-mode;
 		};
 		opp17 {
 			opp-hz = /bits/ 64 <3504000000>;
 			opp-level = <17>;
 			clock-latency-ns = <64000>;
+			opp-microwatt = <2424000>;
 			turbo-mode;
 		};
 	};
@@ -444,7 +488,7 @@
 		};
 	};
 
-	gpu_cs_opp: opp-table-gpu-cs {
+	gpu_cs_opp: opp-table-gpucs {
 		compatible = "operating-points-v2";
 
 		/*
@@ -481,7 +525,7 @@
 		};
 	};
 
-	gpu_afr_opp: opp-table-gpu-afr {
+	gpu_afr_opp: opp-table-gpuafr {
 		compatible = "operating-points-v2";
 
 		/*
@@ -557,7 +601,7 @@
 	clk_disp0: clock-disp0 {
 		compatible = "fixed-clock";
 		#clock-cells = <0>;
-		clock-frequency = <257142848>;
+		clock-frequency = <257142848>; /* TODO: check */
 		clock-output-names = "clk_disp0";
 	};
 
@@ -568,7 +612,7 @@
 		clock-output-names = "clk_dispext0";
 	};
 
-	clk_dispext0_die1: clock-dispext0-die1 {
+	clk_dispext0_die1: clock-dispext0_die1 {
 		compatible = "fixed-clock";
 		#clock-cells = <0>;
 		clock-frequency = <0>;
@@ -582,7 +626,7 @@
 		clock-output-names = "clk_dispext1";
 	};
 
-	clk_dispext1_die1: clock-dispext1-die1 {
+	clk_dispext1_die1: clock-dispext1_die1 {
 		compatible = "fixed-clock";
 		#clock-cells = <0>;
 		clock-frequency = <0>;
@@ -616,16 +660,16 @@
 			status = "disabled";
 		};
 
-		uat_handoff: uat-handoff {
-			reg = <0 0 0 0>;
+		uat_handoff: uat-handoff@10 {
+			reg = <0 0x10 0 0>;
 		};
 
-		uat_pagetables: uat-pagetables {
-			reg = <0 0 0 0>;
+		uat_pagetables: uat-pagetables@20 {
+			reg = <0 0x20 0 0>;
 		};
 
-		uat_ttbs: uat-ttbs {
-			reg = <0 0 0 0>;
+		uat_ttbs: uat-ttbs@30 {
+			reg = <0 0x30 0 0>;
 		};
 
 		/* IOVA-only: the ANE firmware entry alias, 16 MiB at 0x10000000000 */

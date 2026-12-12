@@ -60,8 +60,8 @@ static_assert!(HEADER_WIRE == 4 + HEADER_SIZE as usize);
 pub(crate) enum Version {
     V1,
     /// Negotiated from the `0x4d` capability word. Laid out as version 1, but
-    /// the payload hash covers the header through the trailer, where version 1
-    /// stops before it.
+    /// the payload hash covers the header through the
+    /// trailer, where version 1 stops before it.
     V2,
 }
 
@@ -98,6 +98,15 @@ impl Body {
         Body { bytes: KVec::new() }
     }
 
+    /// A body with room for `capacity` bytes, for one holding a secret: it
+    /// is never reallocated (and an old copy left unwiped) while it stays
+    /// within that.
+    pub(crate) fn with_capacity(capacity: usize) -> Result<Body> {
+        Ok(Body {
+            bytes: KVec::with_capacity(capacity, GFP_KERNEL)?,
+        })
+    }
+
     pub(crate) fn put_u32(&mut self, v: u32) -> Result<()> {
         self.bytes.extend_from_slice(&v.to_le_bytes(), GFP_KERNEL)?;
         Ok(())
@@ -124,7 +133,7 @@ impl Body {
         Ok(())
     }
 
-    fn as_slice(&self) -> &[u8] {
+    pub(crate) fn as_slice(&self) -> &[u8] {
         &self.bytes
     }
 }

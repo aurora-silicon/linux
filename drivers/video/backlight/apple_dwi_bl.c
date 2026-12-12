@@ -9,7 +9,6 @@
 #include <linux/bitfield.h>
 #include <linux/device.h>
 #include <linux/io.h>
-#include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
 
@@ -122,3 +121,7 @@ module_platform_driver(dwi_bl_driver);
 MODULE_DESCRIPTION("Apple DWI Backlight Driver");
 MODULE_AUTHOR("Nick Chan <towinchenmi@gmail.com>");
 MODULE_LICENSE("Dual MIT/GPL");
+
+#if IS_ENABLED(CONFIG_BACKLIGHT_APPLE_DWI_KUNIT_TEST)
+#include "apple_dwi_bl-test.c"
+#endif

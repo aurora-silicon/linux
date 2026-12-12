@@ -25,15 +25,49 @@ extern "C" {
     fn sep_sensor_irq_available() -> c_int;
     fn sep_sensor_irq_arm();
     fn sep_sensor_irq_wait(timeout_ms: c_uint) -> c_int;
-    fn sep_sensor_firmware_name() -> *const c_char;
+    fn sep_sensor_firmware_name(index: c_uint) -> *const c_char;
+    fn apple_touchid_busy_begin();
+    fn apple_touchid_busy_end();
+}
+
+/// Marks the sensor as reading for as long as it lives (see
+/// `drivers/soc/apple/touchid_busy.c`): on MacBooks the sensor is the power
+/// key, and the SMC input driver ignores a power key press while one of these
+/// is alive and for a moment after the last one drops, as macOS does.
+pub(crate) struct Reading(());
+
+impl Reading {
+    pub(crate) fn begin() -> Reading {
+        // SAFETY: no arguments; the counter it bumps lives in built-in code.
+        unsafe { apple_touchid_busy_begin() };
+        Reading(())
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        // SAFETY: pairs with the `apple_touchid_busy_begin()` in `begin()`.
+        unsafe { apple_touchid_busy_end() };
+    }
 }
 
 /// The calibration blob's name from the board description, or `None` when the
 /// sensor node has no `firmware-name` property (the caller then uses a default).
 pub(crate) fn firmware_name() -> Option<&'static CStr> {
+    firmware_name_at(0)
+}
+
+/// The signed root-key container's name from the board description: the
+/// second `firmware-name` entry, or `None` when the board gives only the
+/// calibration (the caller then uses a default).
+pub(crate) fn root_key_firmware_name() -> Option<&'static CStr> {
+    firmware_name_at(1)
+}
+
+fn firmware_name_at(index: c_uint) -> Option<&'static CStr> {
     // SAFETY: the shim returns NULL or a pointer to a NUL-terminated string
     // owned by the device property and valid for the device's lifetime.
-    let ptr = unsafe { sep_sensor_firmware_name() };
+    let ptr = unsafe { sep_sensor_firmware_name(index) };
     if ptr.is_null() {
         return None;
     }
@@ -80,7 +114,6 @@ impl CsTiming {
 pub(crate) enum PowerSource {
     None,
     NodeProperty,
-    ChipLine,
     /// Rails switched by the SMC on J700.
     SmcRails,
 }
@@ -89,7 +122,6 @@ impl PowerSource {
     fn from_wire(v: c_int) -> PowerSource {
         match v {
             1 => PowerSource::NodeProperty,
-            2 => PowerSource::ChipLine,
             3 => PowerSource::SmcRails,
             _ => PowerSource::None,
         }
@@ -99,7 +131,6 @@ impl PowerSource {
         match self {
             PowerSource::None => c"none — no power line was taken",
             PowerSource::NodeProperty => c"the sensor node's own gpios property",
-            PowerSource::ChipLine => c"/soc/pinctrl@39b028000 line 122, taken by device-tree node",
             PowerSource::SmcRails => c"the sensor node's SMC-switched rails (apple,smc-power-key)",
         }
     }
@@ -116,6 +147,10 @@ const CMD_LEN: usize = 7;
 const CMD_GET_STATUS: [u8; CMD_LEN] = [0x80, 0x10, 0x00, 0x07, 0x00, 0x00, 0x00];
 const CMD_IDLE: [u8; CMD_LEN] = [0x80, 0x30, 0x00, 0x07, 0x00, 0x00, 0x00];
 const CMD_START_CAPTURE: [u8; CMD_LEN] = [0x80, 0x40, 0x00, 0x07, 0x00, 0x00, 0x00];
+// Stops imaging but keeps the finger detector running: the sensor falls to
+// idle (state 0) when the finger is lifted. macOS sends it after the frames of
+// a touch are taken and arms the next capture when the sensor reports idle.
+const CMD_PAUSE_CAPTURE: [u8; CMD_LEN] = [0x80, 0x41, 0x00, 0x07, 0x00, 0x00, 0x00];
 // Precedes the patch blob.
 const CMD_SETUP_PATCH_ENABLE: [u8; CMD_LEN] = [0x80, 0x60, 0x00, 0x07, 0x00, 0x00, 0x00];
 const CMD_GET_SENSOR_SERIAL: [u8; CMD_LEN] = [0x80, 0x70, 0x00, 0x07, 0x00, 0x00, 0x00];
@@ -130,6 +165,12 @@ pub(crate) const STATUS_LEN: usize = 16;
 static_assert!(STATUS_AT + STATUS_LEN == STATUS_XFER_LEN);
 
 // Offsets index the 16-byte status, not the 23-byte transfer.
+// Status flags, status[11]. In the macOS trace of the J700 sensor it reads 0x0c
+// while armed or idle with no finger, 0x0e once a finger is on and 0x8e with a
+// frame ready: bit 1 is the finger detector, bit 7 a frame.
+const STATUS_FLAGS: usize = 11;
+const FLAG_FINGER: u8 = 0x02;
+static_assert!(STATUS_FLAGS < STATUS_LEN);
 const STATUS_STATE: usize = STATUS_AT + 7;
 const STATUS_COUNT: usize = STATUS_AT + 12;
 
@@ -140,6 +181,7 @@ static_assert!(STATUS_STATE >= STATUS_AT && STATUS_STATE < STATUS_AT + STATUS_LE
 static_assert!(STATUS_COUNT >= STATUS_AT && STATUS_COUNT + 4 <= STATUS_AT + STATUS_LEN);
 
 pub(crate) const STATE_DATA_READY: u8 = 7;
+// A finger is on the sensor and it is imaging; frames follow as state 7.
 pub(crate) const STATE_READING: u8 = 19;
 pub(crate) const STATE_IDLE: u8 = 0;
 pub(crate) const STATE_ARMED: u8 = 17;
@@ -271,6 +313,10 @@ pub(crate) fn idle() -> Result<()> {
 
 pub(crate) fn start_capture() -> Result<()> {
     command(&CMD_START_CAPTURE)
+}
+
+pub(crate) fn pause_capture() -> Result<()> {
+    command(&CMD_PAUSE_CAPTURE)
 }
 
 pub(crate) fn setup_patch_enable() -> Result<()> {
@@ -600,7 +646,7 @@ fn command_frame(cmd: &[u8; CMD_LEN], total: usize, at: usize, out: &mut [u8]) -
 /// A read the sensor did not take leaves the frame on offer at the same
 /// length: only then is it read again.
 fn read_frame(total: usize, at: usize, out: &mut [u8]) -> Result<()> {
-    if total < CRC_LEN || total > MAX_REPLY || at + out.len() > total - CRC_LEN {
+    if !(CRC_LEN..=MAX_REPLY).contains(&total) || at + out.len() > total - CRC_LEN {
         return Err(EINVAL);
     }
     poll_until_ready(total)?;
@@ -730,6 +776,11 @@ impl Status {
         self.raw[STATUS_PATCH_ACK]
     }
 
+    /// The sensor's finger detector sees a finger.
+    pub(crate) fn finger_present(&self) -> bool {
+        self.raw[STATUS_FLAGS] & FLAG_FINGER != 0
+    }
+
     pub(crate) fn is_silent(&self) -> bool {
         self.raw.iter().all(|b| *b == 0)
     }
@@ -743,19 +794,34 @@ pub(crate) fn status() -> Result<Status> {
     // SAFETY: both buffers are `STATUS_XFER_LEN` bytes and live across the call.
     check(unsafe { sep_sensor_xfer(tx.as_ptr().cast(), rx.as_mut_ptr().cast(), STATUS_XFER_LEN) })?;
 
-    let mut raw = [0u8; STATUS_LEN];
-    raw.copy_from_slice(&rx[STATUS_AT..STATUS_AT + STATUS_LEN]);
+    Ok(Status::parse(&rx))
+}
 
-    Ok(Status {
-        state: rx[STATUS_STATE],
-        offset12: u32::from_le_bytes([
-            rx[STATUS_COUNT],
-            rx[STATUS_COUNT + 1],
-            rx[STATUS_COUNT + 2],
-            rx[STATUS_COUNT + 3],
-        ]),
-        raw,
-    })
+impl Status {
+    /// Decodes the 23 bytes a GET_STATUS transfer reads back.
+    fn parse(rx: &[u8; STATUS_XFER_LEN]) -> Status {
+        let mut raw = [0u8; STATUS_LEN];
+        raw.copy_from_slice(&rx[STATUS_AT..STATUS_AT + STATUS_LEN]);
+
+        Status {
+            state: rx[STATUS_STATE],
+            offset12: u32::from_le_bytes([
+                rx[STATUS_COUNT],
+                rx[STATUS_COUNT + 1],
+                rx[STATUS_COUNT + 2],
+                rx[STATUS_COUNT + 3],
+            ]),
+            raw,
+        }
+    }
+
+    /// No finger is on the sensor: it is idle or armed for a finger, and its
+    /// finger detector is clear. After PAUSE_CAPTURE this is the lift. A
+    /// sensor that needs its patch counts too, so the capture reports it.
+    pub(crate) fn finger_off(&self) -> bool {
+        self.state == STATE_NEEDS_PATCH
+            || (matches!(self.state, STATE_IDLE | STATE_ARMED) && !self.finger_present())
+    }
 }
 
 pub(crate) struct Capture(KVec<u8>);
@@ -796,6 +862,11 @@ pub(crate) fn read_capture(length: u32) -> core::result::Result<Capture, Capture
     buf.resize(len, 0xff, GFP_KERNEL)
         .map_err(|_| CaptureError::NoMemory)?;
 
+    // Install the wiping owner before SPI can write image bytes. Both bus
+    // failures and rejected checksums must wipe the receive buffer too.
+    let mut capture = Capture(buf);
+    let buf = &mut capture.0;
+
     // SAFETY: `cmd` is `READ_CMD_LEN` bytes and `buf` is `len` bytes; both live
     // across the call, and the shim writes only into the receive buffer.
     let rc = unsafe {
@@ -821,5 +892,115 @@ pub(crate) fn read_capture(length: u32) -> core::result::Result<Capture, Capture
         });
     }
 
-    Ok(Capture(buf))
+    Ok(capture)
+}
+
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+#[::kernel::macros::kunit_tests(apple_sep_sensor_status)]
+mod status_tests {
+    use super::*;
+
+    // GET_STATUS replies the J700 sensor gave macOS 26.6.2, read from the
+    // AppleBiometricSensor unified log of our own traces
+    // (traces/touchid/20261107-macos-ident, an LA prompt with three misses
+    // and a match; and a Setup Assistant enrolment). Each is paired with what
+    // macOS's driver concluded: finger on, or finger off / no finger.
+    const fn rx(state: u8, sub: u8, flags: u8, tail: [u8; 4]) -> [u8; STATUS_XFER_LEN] {
+        [
+            0, 0, 0, 0, 0, 0, 0, 0x80, 0x20, 0, 0x10, 0, 0, 0, state, sub, 0xa1, 0, flags, tail[0],
+            tail[1], tail[2], tail[3],
+        ]
+    }
+    const IDENT: [u8; 4] = [0x56, 0x33, 0x02, 0x02];
+    const IDLE_LIFTED: [u8; STATUS_XFER_LEN] = rx(0x00, 0x00, 0x0c, IDENT);
+    const IDLE_AFTER_IDLE_CMD: [u8; STATUS_XFER_LEN] = rx(0x00, 0x00, 0x5c, IDENT);
+    const ARMED_EMPTY: [u8; STATUS_XFER_LEN] = rx(0x11, 0x06, 0x0c, [0, 0, 0, 0]);
+    const ARMED_FINGER: [u8; STATUS_XFER_LEN] = rx(0x11, 0x02, 0x0e, [0x80, 0, 0, 0x80]);
+    const FINGER_ON: [u8; STATUS_XFER_LEN] = rx(0x13, 0x00, 0x0e, [0, 0, 0, 0]);
+    const FRAME_READY: [u8; STATUS_XFER_LEN] = rx(0x07, 0x00, 0x8e, [0, 0x72, 0, 0]);
+    const IMAGING: [u8; STATUS_XFER_LEN] = rx(0x16, 0x03, 0x0e, [0x04, 0x06, 0x18, 0x1d]);
+
+    #[test]
+    fn decodes_the_statuses_macos_saw() {
+        for (bytes, off) in [
+            (IDLE_LIFTED, true),
+            (IDLE_AFTER_IDLE_CMD, true),
+            (ARMED_EMPTY, true),
+            (ARMED_FINGER, false),
+            (FINGER_ON, false),
+            (FRAME_READY, false),
+            (IMAGING, false),
+        ] {
+            let st = Status::parse(&bytes);
+            assert_eq!(st.finger_off(), off);
+            assert_eq!(st.finger_present(), !off);
+        }
+        assert_eq!(Status::parse(&FRAME_READY).available(), Some(0x7200));
+        assert_eq!(Status::parse(&ARMED_EMPTY).available(), None);
+        assert_eq!(Status::parse(&FINGER_ON).state, STATE_READING);
+    }
+
+    // Prompt 1 of the 17:32 trace, status by status: three touches, each
+    // paused after its frames, then lifted. A lift detector that arms on the
+    // first finger_off() after a touch must fire exactly where macOS logged
+    // FingerOFF and re-armed (07.042, 08.537, 09.910), never on a frame.
+    #[test]
+    fn replays_three_back_to_back_touches() {
+        let seq = [
+            (FINGER_ON, false),   // 06.356 touch 1 lands
+            (FRAME_READY, false), // 06.437 .. 06.702 frames (match + tail)
+            (FRAME_READY, false),
+            (IDLE_LIFTED, true),  // 07.042 lift -> START_CAPTURE
+            (ARMED_EMPTY, false), // 07.043 armed, waiting
+            (FINGER_ON, false),   // 07.728 touch 2
+            (FRAME_READY, false),
+            (IDLE_LIFTED, true),  // 08.537 lift
+            (ARMED_EMPTY, false),
+            (FINGER_ON, false),   // 09.077 touch 3
+            (FRAME_READY, false),
+            (IDLE_LIFTED, true),  // 09.910 lift
+        ];
+        let mut touched = false;
+        let mut lifts = 0;
+        for (bytes, macos_lift) in seq {
+            let st = Status::parse(&bytes);
+            let lift = touched && st.finger_off();
+            assert_eq!(lift, macos_lift);
+            if st.finger_present() {
+                touched = true;
+            }
+            if lift {
+                touched = false;
+                lifts += 1;
+            }
+        }
+        assert_eq!(lifts, 3);
+    }
+
+    // Touch ID's lift detector is not the J700's alone. It reads the state
+    // byte and the finger bit, nothing that names the part, so a status from
+    // any Mesa revision a profile names decodes to the same verdict: 0x3352
+    // (M1, M1 Pro/Max, M2, M2 Pro/Max, M3) as well as 0x3356 (J700, J616s,
+    // J616c, J713). The idle status carries the revision, and it reads back.
+    #[test]
+    fn lift_detection_is_the_same_for_every_sensor_revision() {
+        for id in KNOWN_IDENTIFIERS {
+            let [lo, hi] = id.to_le_bytes();
+            let ident = [lo, hi, 0x02, 0x02];
+            let idle = Status::parse(&rx(0x00, 0x00, 0x0c, ident));
+            assert_eq!(idle.identifier_to_register().map(|i| i.value()), Some(id));
+            for (bytes, off) in [
+                (rx(0x00, 0x00, 0x0c, ident), true),
+                (rx(0x00, 0x00, 0x5c, ident), true),
+                (rx(0x00, 0x00, 0x0e, ident), false),
+                (rx(0x11, 0x06, 0x0c, [0, 0, 0, 0]), true),
+                (rx(0x11, 0x02, 0x0e, [0x80, 0, 0, 0x80]), false),
+                (rx(0x13, 0x00, 0x0e, [0, 0, 0, 0]), false),
+                (rx(0x07, 0x00, 0x8e, [0, 0x72, 0, 0]), false),
+                (rx(STATE_NEEDS_PATCH, 0x00, 0x0c, [0, 0, 0, 0]), true),
+            ] {
+                assert_eq!(Status::parse(&bytes).finger_off(), off);
+            }
+        }
+    }
 }

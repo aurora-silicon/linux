@@ -5,21 +5,46 @@
 //! This module contains the definitions used to store per-GPU and per-SoC configuration data.
 
 use crate::fw::types::*;
-pub(crate) use crate::identity::{GpuGen, GpuHalGeneration, GpuVariant};
 use kernel::c_str;
+use kernel::device;
 use kernel::prelude::*;
 
 const MAX_POWERZONES: usize = 5;
 
-pub(crate) mod agx3;
 pub(crate) mod t600x;
 pub(crate) mod t602x;
-pub(crate) mod t6030;
-pub(crate) mod t6031;
+pub(crate) mod t6040;
+pub(crate) mod t6041;
+mod t6041_25g83;
+mod t604x;
 pub(crate) mod t8103;
 pub(crate) mod t8112;
-pub(crate) mod t8122;
 pub(crate) mod t8140;
+pub(crate) mod t6050;
+pub(crate) mod t8142;
+#[cfg(CONFIG_DRM_ASAHI_G18)]
+pub(crate) mod t8152;
+
+/// GPU generation enumeration. Note: Part of the UABI.
+#[derive(Debug, PartialEq, Copy, Clone)]
+#[repr(u32)]
+pub(crate) enum GpuGen {
+    G13 = 13,
+    G14 = 14,
+    G16 = 16,
+    G17 = 17,
+}
+
+/// GPU variant enumeration. Note: Part of the UABI.
+#[derive(Debug, PartialEq, Copy, Clone)]
+#[repr(u32)]
+pub(crate) enum GpuVariant {
+    P = 'P' as u32,
+    G = 'G' as u32,
+    S = 'S' as u32,
+    C = 'C' as u32,
+    D = 'D' as u32,
+}
 
 /// GPU revision enumeration. Note: Part of the UABI.
 #[derive(Debug, PartialEq, Copy, Clone)]
@@ -29,16 +54,12 @@ pub(crate) enum GpuRevision {
     A1 = 0x01,
     B0 = 0x10,
     B1 = 0x11,
-    /// The chip revision T6031 (M3 Max) reports (/arm-io chip-revision 0x12). Only the T6031
-    /// table names it; no identification path maps a register read to it yet.
-    #[allow(dead_code)]
-    B2 = 0x12,
     C0 = 0x20,
     C1 = 0x21,
 }
 
 /// GPU core type enumeration. Note: Part of the firmware ABI.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone)]
 #[repr(u32)]
 pub(crate) enum GpuCore {
     // Unknown = 0,
@@ -60,15 +81,6 @@ pub(crate) enum GpuCore {
     G14S = 16,
     G14C = 17,
     G14D = 18, // Split out, unlike G13D
-    // G15 firmware core type IDs (G15S = 0x17).
-    // G15M = 19,
-    // G15P_AGX2 = 20,
-    // G15P = 21,
-    G15G = 22,
-    G15S = 23,
-    /// Not confirmed on hardware yet; only the T6031 table uses it.
-    #[allow(dead_code)]
-    G15C = 24,
 }
 
 /// GPU revision ID. Note: Part of the firmware ABI.
@@ -108,6 +120,43 @@ pub(crate) struct PowerZone {
     pub(crate) target: u32,
     pub(crate) target_offset: u32,
     pub(crate) filter_tc: u32,
+}
+
+/// Base of a window in the firmware 27.2 register table.
+#[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
+#[derive(Debug, Copy, Clone)]
+pub(crate) enum RegisterBaseV27_2 {
+    /// A fixed physical address.
+    Physical(u64),
+    /// An offset into the GPU's SGX window (its `sgx` resource).
+    Sgx(u64),
+}
+
+/// One record of the firmware 27.2 register table: 60 slots, each naming one window.
+#[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
+#[derive(Debug, Copy, Clone)]
+pub(crate) struct RegisterV27_2 {
+    pub(crate) slot: usize,
+    pub(crate) base: RegisterBaseV27_2,
+    pub(crate) size: u32,
+    /// Offset of the window within the GPU's register space, as the record carries it.
+    pub(crate) relative: u64,
+    /// Where the window is mapped for the firmware: `None` leaves the record without a
+    /// mapping, `Some(0)` takes the next free MMIO VA, `Some(offset)` a fixed MMIO VA offset.
+    pub(crate) install: Option<u64>,
+}
+
+/// What starting the GPU with firmware 27.2 needs to know of the SoC.
+#[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
+#[derive(Debug)]
+pub(crate) struct HwConfigV27_2 {
+    /// The firmware register table: the windows outside SGX and the SGX layout differ per SoC.
+    pub(crate) registers: &'static [RegisterV27_2],
+    /// Slots of the register table whose mode is read-write, one bit per slot.
+    pub(crate) writable: u64,
+    /// The memory caches the GPU uses (one bit per MCC), where the firmware takes them from
+    /// the host.
+    pub(crate) active_mccs: Option<u64>,
 }
 
 /// An MMIO mapping used by the firmware.
@@ -199,23 +248,22 @@ pub(crate) struct HwClusteringConfig {
 pub(crate) struct HwConfig {
     /// Chip ID in hex format (e.g. 0x8103 for t8103).
     pub(crate) chip_id: u32,
+    /// A firmware-driven system sleep takes the GPU's power, and its firmware can be parked
+    /// before the sleep and restarted from scratch after it, see `Gpu::sleep_suspend()`.
+    pub(crate) sleep_restart: bool,
     /// GPU generation.
     pub(crate) gpu_gen: GpuGen,
     /// GPU variant type.
     pub(crate) gpu_variant: GpuVariant,
     /// GPU core type ID (as known by the firmware).
-    ///
-    /// This is a firmware-ABI value (renumbered per firmware build). It is
-    /// `None` where no firmware GpuCore id has been recovered (AGX3 parts):
-    /// consumers must fail closed rather than substitute a number.
-    pub(crate) gpu_core: Option<GpuCore>,
+    pub(crate) gpu_core: GpuCore,
 
     /// Base clock used used for timekeeping.
     pub(crate) base_clock_hz: u32,
+    /// Input address bits translated by each UAT page table root on this SoC.
+    pub(crate) uat_ias: u32,
     /// Output address space for the UAT on this SoC.
     pub(crate) uat_oas: u32,
-    /// Input-address bits translated by each UAT root.
-    pub(crate) uat_ias: u8,
     /// Number of dies on this SoC.
     pub(crate) num_dies: u32,
     /// Maximum number of clusters on this SoC.
@@ -294,6 +342,9 @@ pub(crate) struct HwConfig {
     pub(crate) sram_base: Option<usize>,
     /// SRAM size
     pub(crate) sram_size: Option<usize>,
+    /// What firmware 27.2 needs, on the SoCs the driver starts it on.
+    #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
+    pub(crate) v27_2: Option<HwConfigV27_2>,
 }
 
 /// Dynamic (fetched from hardware/DT) configuration.
@@ -321,16 +372,10 @@ pub(crate) struct GpuIdConfig {
     pub(crate) gpu_gen: GpuGen,
     /// GPU variant type (should match static config).
     pub(crate) gpu_variant: GpuVariant,
-    /// Unified shader core generation.
-    pub(crate) usc_generation: u32,
-    /// Apple GPU HAL generation (0 for the pre-numbered generations).
-    pub(crate) gpu_hal_generation: GpuHalGeneration,
     /// GPU silicon revision.
     pub(crate) gpu_rev: GpuRevision,
     /// GPU silicon revision ID (firmware enum).
     pub(crate) gpu_rev_id: GpuRevisionID,
-    /// Number of GPU dies read from the ID register.
-    pub(crate) num_dies: u32,
     /// Total number of GPU clusters.
     pub(crate) num_clusters: u32,
     /// Maximum number of GPU cores per cluster.
@@ -345,7 +390,6 @@ pub(crate) struct GpuIdConfig {
     pub(crate) core_masks: KVec<u32>,
     /// Packed mask of all active cores.
     pub(crate) core_masks_packed: KVec<u32>,
-
 }
 
 /// Configurable CS/AFR GPU power settings from the device tree.
@@ -447,6 +491,8 @@ pub(crate) struct PwrConfig {
     pub(crate) ppm_ki: F32,
     /// PPM (?) filter PID proportional gain.
     pub(crate) ppm_kp: F32,
+    /// Whether the board's DT/ADT explicitly supplied all four power-controller parameters.
+    pub(crate) pwr_controller_from_dt: bool,
     /// Power consumption filter time constant (periods?)
     pub(crate) pwr_filter_time_constant: u32,
     /// Power consumption filter PID integral gain.
@@ -466,20 +512,18 @@ pub(crate) struct PwrConfig {
     pub(crate) se_kp: F32,
     pub(crate) se_kp_1: F32,
     pub(crate) se_reset_criteria: u32,
-    /// Shader-engine controller target (G15 runtime layout).
-    pub(crate) se_target: u32,
 }
 
 impl PwrConfig {
     fn load_opp(
-        dev: &kernel::device::Device,
+        dev: &device::Device,
         name: &CStr,
         cfg: &HwConfig,
         is_main: bool,
     ) -> Result<KVec<PState>> {
         let mut perf_states = KVec::new();
 
-        let node = dev.of_node().ok_or(EIO)?;
+        let node = dev.as_ref().of_node().ok_or(EIO)?;
         let opps = node.parse_phandle(name, 0).ok_or(EIO)?;
 
         for opp in opps.children() {
@@ -507,8 +551,7 @@ impl PwrConfig {
                 return Err(EINVAL);
             }
 
-            // Round up: a voltage is never published below the device tree's.
-            volt_uv.iter_mut().for_each(|a| *a = if cfg.gpu_gen == GpuGen::G15 { a.div_ceil(1000) } else { *a / 1000 });
+            volt_uv.iter_mut().for_each(|a| *a /= 1000);
             let volt_mv = volt_uv;
 
             let pwr_mw = pwr_uw / 1000;
@@ -530,8 +573,8 @@ impl PwrConfig {
         }
     }
 
-    /// Load the GPU power configuration from the device tree node of `dev`.
-    pub(crate) fn load(dev: &kernel::device::Device, cfg: &HwConfig) -> Result<PwrConfig> {
+    /// Load the GPU power configuration from the device tree.
+    pub(crate) fn load(dev: &device::Device, cfg: &HwConfig) -> Result<PwrConfig> {
         let perf_states = Self::load_opp(dev, c_str!("operating-points-v2"), cfg, true)?;
         let node = dev.of_node().ok_or(EIO)?;
 
@@ -559,14 +602,13 @@ impl PwrConfig {
             return Err(EINVAL);
         }
 
-        let pz_count = pz_data.len() / 3;
         let mut power_zones = KVec::new();
-        for i in (0..pz_count).step_by(3) {
+        for zone in pz_data.chunks_exact(3) {
             power_zones.push(
                 PowerZone {
-                    target: pz_data[i],
-                    target_offset: pz_data[i + 1],
-                    filter_tc: pz_data[i + 2],
+                    target: zone[0],
+                    target_offset: zone[1],
+                    filter_tc: zone[2],
                 },
                 GFP_KERNEL,
             )?;
@@ -597,6 +639,34 @@ impl PwrConfig {
         };
 
         let power_sample_period: u32 = prop!("apple,power-sample-period");
+        let pwr_filter_tc_opt: Option<u32> = node
+            .get_opt_property(c_str!("apple,pwr-filter-time-constant"))
+            .map_err(|e| {
+                dev_err!(dev, "Error reading property apple,pwr-filter-time-constant: {:?}\n", e);
+                e
+            })?;
+        let pwr_ki_opt: Option<F32> = node
+            .get_opt_property(c_str!("apple,pwr-integral-gain"))
+            .map_err(|e| {
+                dev_err!(dev, "Error reading property apple,pwr-integral-gain: {:?}\n", e);
+                e
+            })?;
+        let pwr_clamp_opt: Option<u32> = node
+            .get_opt_property(c_str!("apple,pwr-integral-min-clamp"))
+            .map_err(|e| {
+                dev_err!(dev, "Error reading property apple,pwr-integral-min-clamp: {:?}\n", e);
+                e
+            })?;
+        let pwr_kp_opt: Option<F32> = node
+            .get_opt_property(c_str!("apple,pwr-proportional-gain"))
+            .map_err(|e| {
+                dev_err!(dev, "Error reading property apple,pwr-proportional-gain: {:?}\n", e);
+                e
+            })?;
+        let pwr_controller_from_dt = pwr_filter_tc_opt.is_some()
+            && pwr_ki_opt.is_some()
+            && pwr_clamp_opt.is_some()
+            && pwr_kp_opt.is_some();
 
         Ok(PwrConfig {
             core_leak_coef,
@@ -607,13 +677,7 @@ impl PwrConfig {
 
             perf_base_pstate: prop!("apple,perf-base-pstate", 1),
             perf_max_pstate: perf_states.len() as u32 - 1,
-            min_sram_microvolt: if cfg.gpu_gen == GpuGen::G15 {
-                // SRAM rail floor: 810 mV from the J516S runtime ADT perf-states-sram table.
-                // Tolerate a DT without the property on G15 only.
-                prop!("apple,min-sram-microvolt", t6030::MIN_SRAM_MICROVOLT)
-            } else {
-                prop!("apple,min-sram-microvolt")
-            },
+            min_sram_microvolt: prop!("apple,min-sram-microvolt"),
 
             avg_power_filter_tc_ms: prop!("apple,avg-power-filter-tc-ms"),
             avg_power_ki_only: prop!("apple,avg-power-ki-only"),
@@ -647,11 +711,12 @@ impl PwrConfig {
             ppm_filter_time_constant_ms: prop!("apple,ppm-filter-time-constant-ms"),
             ppm_ki: prop!("apple,ppm-ki"),
             ppm_kp: prop!("apple,ppm-kp"),
-            pwr_filter_time_constant: prop!("apple,pwr-filter-time-constant", 313),
-            pwr_integral_gain: prop!("apple,pwr-integral-gain", f32!(0.0202129)),
-            pwr_integral_min_clamp: prop!("apple,pwr-integral-min-clamp", 0),
+            pwr_controller_from_dt,
+            pwr_filter_time_constant: pwr_filter_tc_opt.unwrap_or(313),
+            pwr_integral_gain: pwr_ki_opt.unwrap_or(f32!(0.0202129)),
+            pwr_integral_min_clamp: pwr_clamp_opt.unwrap_or(0),
             pwr_min_duty_cycle: prop!("apple,pwr-min-duty-cycle"),
-            pwr_proportional_gain: prop!("apple,pwr-proportional-gain", f32!(5.2831855)),
+            pwr_proportional_gain: pwr_kp_opt.unwrap_or(f32!(5.2831855)),
             pwr_sample_period_aic_clks: prop!(
                 "apple,pwr-sample-period-aic-clks",
                 cfg.base_clock_hz / 1000 * power_sample_period
@@ -665,7 +730,6 @@ impl PwrConfig {
             se_kp: prop!("apple,se-kp", f32!(-5.0)),
             se_kp_1: prop!("apple,se-kp-1", f32!(-10.0)),
             se_reset_criteria: prop!("apple,se-reset-criteria", 50),
-            se_target: if cfg.gpu_gen == GpuGen::G15 { prop!("apple,se-target", 1400) } else { 1400 },
 
             perf_states,
             power_zones,

@@ -20,6 +20,7 @@ class TestRustIsAvailable(unittest.TestCase):
     class Expected(enum.Enum):
         SUCCESS = enum.auto()
         SUCCESS_WITH_WARNINGS = enum.auto()
+        SUCCESS_WITH_OPTIONAL_WARNINGS = enum.auto()
         SUCCESS_WITH_EXTRA_OUTPUT = enum.auto()
         FAILURE = enum.auto()
 
@@ -54,16 +55,26 @@ else:
 """)
 
     @classmethod
-    def generate_bindgen(cls, version_stdout, libclang_stderr):
+    def generate_bindgen(cls, version_stdout, libclang_stderr, libclang_22_patched=False,
+                         empty_alignment=True):
         if libclang_stderr is None:
             libclang_case = f"raise SystemExit({cls.bindgen_default_bindgen_libclang_failure_exit_code})"
         else:
             libclang_case = f"print({repr(libclang_stderr)}, file=sys.stderr)"
 
+        if libclang_22_patched:
+            libclang_22_case = "print('pub foo: ::std::os::raw::c_int,')"
+        else:
+            libclang_22_case = "pass"
+
         return cls.generate_executable(f"""#!/usr/bin/env python3
 import sys
 if "rust_is_available_bindgen_libclang.h" in " ".join(sys.argv):
     {libclang_case}
+elif "rust_is_available_bindgen_libclang_22.h" in " ".join(sys.argv):
+    {libclang_22_case}
+elif "rust_is_available_bindgen_alignment.h" in " ".join(sys.argv):
+    print({repr('#[repr(C, align(64))]' if empty_alignment else '#[repr(C)]')})
 else:
     print({repr(version_stdout)})
 """)
@@ -135,6 +146,10 @@ else:
             # be checked further by the test).
             self.assertEqual(result.returncode, 0)
             self.assertNotEqual(result.stderr, b"")
+        elif expected == self.Expected.SUCCESS_WITH_OPTIONAL_WARNINGS:
+            self.assertEqual(result.returncode, 0)
+            if result.stderr:
+                self.assertIn(b"Please see Documentation/rust/quick-start.rst for details", result.stderr)
         elif expected == self.Expected.SUCCESS_WITH_WARNINGS:
             # When expecting a success with warnings, the script should return 0
             # and it should output at least the instructions to `stderr`.
@@ -177,7 +192,13 @@ else:
 
     def test_rustc_nonexecutable(self):
         result = self.run_script(self.Expected.FAILURE, { "RUSTC": self.nonexecutable })
-        self.assertIn(f"Running '{self.nonexecutable}' to check the Rust compiler version failed with", result.stderr)
+        self.assertTrue(
+            # `dash`.
+            f"Running '{self.nonexecutable}' to check the Rust compiler version failed with" in result.stderr or
+            # `bash`.
+            f"Rust compiler '{self.nonexecutable}' could not be found." in result.stderr,
+            f"Unexpected `stderr`:\n{result.stderr}"
+        )
 
     def test_rustc_unexpected_binary(self):
         result = self.run_script(self.Expected.FAILURE, { "RUSTC": self.unexpected_binary })
@@ -205,7 +226,13 @@ else:
 
     def test_bindgen_nonexecutable(self):
         result = self.run_script(self.Expected.FAILURE, { "BINDGEN": self.nonexecutable })
-        self.assertIn(f"Running '{self.nonexecutable}' to check the Rust bindings generator version failed with", result.stderr)
+        self.assertTrue(
+            # `dash`.
+            f"Running '{self.nonexecutable}' to check the Rust bindings generator version failed with" in result.stderr or
+            # `bash`.
+            f"Rust bindings generator '{self.nonexecutable}' could not be found." in result.stderr,
+            f"Unexpected `stderr`:\n{result.stderr}"
+        )
 
     def test_bindgen_unexpected_binary(self):
         result = self.run_script(self.Expected.FAILURE, { "BINDGEN": self.unexpected_binary })
@@ -247,6 +274,27 @@ else:
         bindgen = self.generate_bindgen_libclang("scripts/rust_is_available_bindgen_libclang.h:2:9: warning: clang version 10.0.0 [-W#pragma-messages], err: false")
         result = self.run_script(self.Expected.FAILURE, { "BINDGEN": bindgen })
         self.assertIn(f"libclang (used by the Rust bindings generator '{bindgen}') is too old.", result.stderr)
+
+    def test_bindgen_bad_libclang_22(self):
+        for (bindgen_version, libclang_version, expected_not_patched) in (
+            ("0.71.1", "21.1.0", self.Expected.SUCCESS),
+            ("0.71.1", "22.0.0", self.Expected.SUCCESS_WITH_WARNINGS),
+            ("0.71.1", "22.1.0", self.Expected.SUCCESS_WITH_WARNINGS),
+
+            ("0.72.0", "22.0.0", self.Expected.SUCCESS_WITH_WARNINGS),
+
+            ("0.72.1", "22.0.0", self.Expected.SUCCESS),
+        ):
+            with self.subTest(bindgen_version=bindgen_version, libclang_version=libclang_version):
+                cc = self.generate_clang(f"clang version {libclang_version}")
+                libclang_stderr = f"scripts/rust_is_available_bindgen_libclang.h:2:9: warning: clang version {libclang_version} [-W#pragma-messages], err: false"
+                bindgen = self.generate_bindgen(f"bindgen {bindgen_version}", libclang_stderr)
+                result = self.run_script(expected_not_patched, { "BINDGEN": bindgen, "CC": cc })
+                if expected_not_patched == self.Expected.SUCCESS_WITH_WARNINGS:
+                    self.assertIn(f"Rust bindings generator '{bindgen}' < 0.72.1 together with libclang >= 22", result.stderr)
+
+                bindgen = self.generate_bindgen(f"bindgen {bindgen_version}", libclang_stderr, libclang_22_patched=True)
+                result = self.run_script(self.Expected.SUCCESS, { "BINDGEN": bindgen, "CC": cc })
 
     def test_clang_matches_bindgen_libclang_different_bindgen(self):
         bindgen = self.generate_bindgen_libclang("scripts/rust_is_available_bindgen_libclang.h:2:9: warning: clang version 999.0.0 [-W#pragma-messages], err: false")
@@ -298,6 +346,33 @@ InstalledDir: /usr/bin
                 bindgen = self.generate_bindgen_version(bindgen_stdout)
                 result = self.run_script(self.Expected.SUCCESS, { "BINDGEN": bindgen })
 
+    def test_bindgen_empty_alignment_unpatched(self):
+        # The same version can be patched by a distribution, so test behavior.
+        bindgen = self.generate_bindgen("bindgen 0.73.2",
+                                       self.bindgen_default_bindgen_libclang_stderr,
+                                       empty_alignment=False)
+        result = self.run_script(self.Expected.SUCCESS_WITH_WARNINGS, { "BINDGEN": bindgen })
+        self.assertIn("does not preserve empty struct alignment", result.stderr)
+        self.assertIn("python3 tools/aurora-bindgen/build.py", result.stderr)
+
+    def test_bindgen_empty_alignment_patched(self):
+        bindgen = self.generate_bindgen("bindgen 0.73.2",
+                                       self.bindgen_default_bindgen_libclang_stderr)
+        self.run_script(self.Expected.SUCCESS, { "BINDGEN": bindgen })
+
+    def test_bindgen_empty_alignment_probe_failure(self):
+        bindgen = self.generate_executable(f'''#!/usr/bin/env python3
+import os
+import sys
+if "rust_is_available_bindgen_alignment.h" in " ".join(sys.argv):
+    print("#[repr(C, align(64))]")
+    print("probe failed", file=sys.stderr)
+    raise SystemExit(1)
+os.execv({str(self.default_bindgen)!r}, [{str(self.default_bindgen)!r}] + sys.argv[1:])
+''')
+        result = self.run_script(self.Expected.SUCCESS_WITH_WARNINGS, { "BINDGEN": bindgen })
+        self.assertIn("Could not check empty struct alignment", result.stderr)
+
     def test_success_bindgen_libclang(self):
         for stderr in (
             f"scripts/rust_is_available_bindgen_libclang.h:2:9: warning: clang version {self.llvm_default_version} (https://github.com/llvm/llvm-project.git 4a2c05b05ed07f1f620e94f6524a8b4b2760a0b1) [-W#pragma-messages], err: false",
@@ -330,7 +405,7 @@ scripts/rust_is_available_bindgen_libclang.h:2:9: warning: clang version {self.l
     def test_success_real_programs(self):
         for cc in ["gcc", "clang"]:
             with self.subTest(cc=cc):
-                result = self.run_script(self.Expected.SUCCESS, {
+                result = self.run_script(self.Expected.SUCCESS_WITH_OPTIONAL_WARNINGS, {
                     "PATH": os.environ["PATH"],
                     "RUSTC": "rustc",
                     "BINDGEN": "bindgen",

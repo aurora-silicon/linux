@@ -10,6 +10,7 @@
  * Released under the GPLv2 only.
  */
 
+#include <kunit/visibility.h>
 #include <linux/kernel.h>
 #include <linux/errno.h>
 #include <linux/module.h>
@@ -48,6 +49,8 @@
 #define USB_PRODUCT_USB5534B			0x5534
 #define USB_VENDOR_CYPRESS			0x04b4
 #define USB_PRODUCT_CY7C65632			0x6570
+#define USB_VENDOR_VIA_LABS			0x2109
+#define USB_PRODUCT_VL122			0x2122
 #define USB_VENDOR_TEXAS_INSTRUMENTS		0x0451
 #define USB_PRODUCT_TUSB8041_USB3		0x8140
 #define USB_PRODUCT_TUSB8041_USB2		0x8142
@@ -55,9 +58,6 @@
 #define USB_PRODUCT_USB4913			0x4913
 #define USB_PRODUCT_USB4914			0x4914
 #define USB_PRODUCT_USB4915			0x4915
-#define HUB_QUIRK_CHECK_PORT_AUTOSUSPEND	BIT(0)
-#define HUB_QUIRK_DISABLE_AUTOSUSPEND		BIT(1)
-#define HUB_QUIRK_REDUCE_FRAME_INTR_BINTERVAL	BIT(2)
 
 #define USB_TP_TRANSMISSION_DELAY	40	/* ns */
 #define USB_TP_TRANSMISSION_DELAY_MAX	65535	/* ns */
@@ -73,8 +73,11 @@
 /*
  * Give SS hubs 200ms time after wake to train downstream links before
  * assuming no port activity and allowing hub to runtime suspend back.
+ * Root hubs have no upstream hub whose wake propagation needs to be
+ * accounted for, so they need less time, use 120ms for them.
  */
 #define USB_SS_PORT_U0_WAKE_TIME	200  /* ms */
+#define USB_SS_RH_PORT_U0_WAKE_TIME     120 /* ms */
 
 /* Protect struct usb_device->state and ->children members
  * Note: Both are also protected by ->dev.sem, except that ->state can
@@ -623,11 +626,11 @@ static int hub_ext_port_status(struct usb_hub *hub, int port1, int type,
 	mutex_lock(&hub->status_mutex);
 	ret = get_port_status(hub->hdev, port1, &hub->status->port, type, len);
 	if (ret < len) {
-		if (ret != -ENODEV)
-			dev_err(hub->intfdev,
-				"%s failed (err = %d)\n", __func__, ret);
 		if (ret >= 0)
 			ret = -EIO;
+		if (ret != -ENODEV)
+			dev_dbg(hub->intfdev,
+				"get_port_status failed: err = %d\n", ret);
 	} else {
 		*status = le16_to_cpu(hub->status->port.wPortStatus);
 		*change = le16_to_cpu(hub->status->port.wPortChange);
@@ -753,10 +756,12 @@ void usb_wakeup_notification(struct usb_device *hdev,
 {
 	struct usb_hub *hub;
 	struct usb_port *port_dev;
+	unsigned long flags;
 
 	if (!hdev)
 		return;
 
+	spin_lock_irqsave(&device_state_lock, flags);
 	hub = usb_hub_to_struct_hub(hdev);
 	if (hub) {
 		port_dev = hub->ports[portnum - 1];
@@ -766,6 +771,7 @@ void usb_wakeup_notification(struct usb_device *hdev,
 		set_bit(portnum, hub->wakeup_bits);
 		kick_hub_wq(hub);
 	}
+	spin_unlock_irqrestore(&device_state_lock, flags);
 }
 EXPORT_SYMBOL_GPL(usb_wakeup_notification);
 
@@ -991,10 +997,12 @@ static int hub_hub_status(struct usb_hub *hub,
 
 	mutex_lock(&hub->status_mutex);
 	ret = get_hub_status(hub->hdev, &hub->status->hub);
-	if (ret < 0) {
+	if (ret < (int)sizeof(hub->status->hub)) {
+		if (ret >= 0)
+			ret = -EIO;
 		if (ret != -ENODEV)
-			dev_err(hub->intfdev,
-				"%s failed (err = %d)\n", __func__, ret);
+			dev_dbg(hub->intfdev,
+				"get_hub_status failed: err = %d\n", ret);
 	} else {
 		*status = le16_to_cpu(hub->status->hub.wHubStatus);
 		*change = le16_to_cpu(hub->status->hub.wHubChange);
@@ -1073,8 +1081,68 @@ enum hub_activation_type {
 	HUB_POST_RESET, HUB_RESUME, HUB_RESET_RESUME,
 };
 
+static void hub_reconnect_ss_peer(struct usb_hub *hub)
+{
+	struct usb_device *ss = hub->hdev;
+	struct usb_device *old_hs = NULL, *old_ss = NULL;
+	struct usb_hub *parent, *hs_hub;
+	struct usb_port *upstream, *peer;
+
+	if (!ss->parent || !hub_is_superspeed(ss))
+		return;
+
+	mutex_lock(&usb_port_peer_mutex);
+	parent = usb_hub_to_struct_hub(ss->parent);
+	if (!parent || ss->portnum > ss->parent->maxchild)
+		goto unlock;
+	upstream = parent->ports[ss->portnum - 1];
+	peer = upstream->peer;
+	/* Only firmware-described, asymmetric paths need this handover. */
+	if (!upstream->connector_node || !peer)
+		goto unlock;
+	hs_hub = usb_hub_to_struct_hub(to_usb_device(peer->dev.parent->parent));
+	if (!hs_hub || hs_hub->disconnected || hs_hub->hdev->level == ss->parent->level)
+		goto unlock;
+
+	/* Disconnect publishes child = NULL under device_state_lock. */
+	scoped_guard(spinlock_irq, &device_state_lock) {
+		if (!usb_port_may_queue_ss_reconnect(peer, ss))
+			goto unlock;
+		/* A new SS attachment supersedes a request the USB2 worker has not read. */
+		old_hs = peer->reconnect_hs;
+		old_ss = peer->reconnect_ss;
+		peer->reconnect_hs = usb_get_dev(peer->child);
+		peer->reconnect_ss = usb_get_dev(ss);
+	}
+	kick_hub_wq(hs_hub);
+unlock:
+	mutex_unlock(&usb_port_peer_mutex);
+	usb_put_dev(old_hs);
+	usb_put_dev(old_ss);
+}
+
 static void hub_init_func2(struct work_struct *ws);
 static void hub_init_func3(struct work_struct *ws);
+
+/*
+ * Whether every port the hub powers still reports its power on. Setting PORT_POWER on such a
+ * port starts no power-on sequence, so there is no PwrOn2PwrGood time to wait for; a port
+ * that reports its power off, or whose status can't be read, still gets the full wait.
+ */
+static bool hub_ports_kept_power(struct usb_hub *hub)
+{
+	u16 portstatus, portchange;
+	int port1;
+
+	for (port1 = 1; port1 <= hub->hdev->maxchild; port1++) {
+		if (!test_bit(port1, hub->power_bits))
+			continue;
+		if (usb_hub_port_status(hub, port1, &portstatus, &portchange) ||
+		    !usb_port_is_power_on(hub, portstatus))
+			return false;
+	}
+	return true;
+}
 
 static void hub_activate(struct usb_hub *hub, enum hub_activation_type type)
 {
@@ -1162,7 +1230,7 @@ static void hub_activate(struct usb_hub *hub, enum hub_activation_type type)
 						"LS/FS devices and hubs may not work under this hub\n");
 				}
 			}
-			hub_power_on(hub, true);
+			hub_power_on(hub, !hub_ports_kept_power(hub));
 		} else {
 			hub_power_on(hub, true);
 		}
@@ -1329,6 +1397,10 @@ static void hub_activate(struct usb_hub *hub, enum hub_activation_type type)
  init3:
 	hub->quiescing = 0;
 
+	/* The SS hub's ports are powered and debounced before USB2 restarts. */
+	if (type == HUB_INIT2 || type == HUB_INIT3)
+		hub_reconnect_ss_peer(hub);
+
 	status = usb_submit_urb(hub->urb, GFP_NOIO);
 	if (status < 0)
 		dev_err(hub->intfdev, "activate --> %d\n", status);
@@ -1353,7 +1425,9 @@ static void hub_activate(struct usb_hub *hub, enum hub_activation_type type)
 
 		queue_delayed_work(system_power_efficient_wq,
 				   &hub->post_resume_work,
-				   msecs_to_jiffies(USB_SS_PORT_U0_WAKE_TIME));
+				   msecs_to_jiffies(hdev->parent ?
+				USB_SS_PORT_U0_WAKE_TIME :
+				USB_SS_RH_PORT_U0_WAKE_TIME));
 		return;
 	}
 
@@ -2120,6 +2194,175 @@ bool usb_device_is_owned(struct usb_device *udev)
 	return !!hub->ports[udev->portnum - 1]->port_owner;
 }
 
+/**
+ * usb_hub_port_power_off - disconnect a hub port and hold its power off
+ * @hdev: USB device belonging to the usb hub
+ * @port1: port number
+ *
+ * For a driver that has to move the data lanes behind a port while the hub
+ * keeps running, such as a Type-C PHY that switches the PIPE interface of a
+ * SuperSpeed root port to another backend. The device on the port is
+ * disconnected and the port is powered off, which takes its link down, as
+ * the port's "disable" attribute does. Connect changes still queued for the
+ * port are dropped. Only hubs that switch the power of each port on its own
+ * are supported.
+ *
+ * The port is then held off until usb_hub_port_power_on(): the hub driver
+ * leaves it off, and the port is kept runtime-active, so that neither its
+ * own runtime resume nor that of its USB2 peer switches it on in between.
+ * Writing 0 to its "disable" attribute fails with -EBUSY; writing 1 takes the
+ * port over, after which usb_hub_port_power_on() leaves it off.
+ *
+ * An administratively disabled port is powered off again, in case it was
+ * repowered before the handover. It stays under administrative ownership:
+ * runtime resume leaves it off, and the caller's hub lock prevents a write
+ * to "disable" from enabling it during the lane change. The return value
+ * distinguishes this from a port held for the caller. Other ports, including
+ * those switched off by runtime PM, are resumed and held off for the caller.
+ *
+ * Context: process context; the caller holds @hdev's device lock.
+ *
+ * Return: 0 if the port is held off for the caller, also if it was already,
+ * 1 if it is administratively disabled, -EOPNOTSUPP if the hub cannot switch the
+ * power of a single port, or another negative error code.
+ */
+int usb_hub_port_power_off(struct usb_device *hdev, int port1)
+{
+	struct usb_hub *hub = usb_hub_to_struct_hub(hdev);
+	struct usb_interface *intf;
+	struct usb_port *port_dev;
+	bool disabled;
+	int ret;
+
+	device_lock_assert(&hdev->dev);
+	if (!hub || hub->disconnected)
+		return -ENODEV;
+	if (port1 < 1 || port1 > hdev->maxchild)
+		return -EINVAL;
+	if ((le16_to_cpu(hub->descriptor->wHubCharacteristics) & HUB_CHAR_LPSM) !=
+	    HUB_CHAR_INDV_PORT_LPSM)
+		return -EOPNOTSUPP;
+
+	port_dev = hub->ports[port1 - 1];
+	if (port_dev->held_off)
+		return 0;
+	disabled = port_dev->disabled;
+
+	intf = to_usb_interface(hub->intfdev);
+	ret = usb_autopm_get_interface(intf);
+	if (ret < 0)
+		return ret;
+
+	/*
+	 * Administrative disable excludes the runtime-resume power writer under
+	 * power_lock. For other ports, wait for any port PM and keep it out
+	 * until power-on. Neither path takes the hub lock in the PM callback.
+	 */
+	if (!disabled) {
+		ret = pm_runtime_resume_and_get(&port_dev->dev);
+		if (ret < 0) {
+			/* After a runtime PM error, nothing resumes the port any more. */
+			if (!pm_runtime_active(&port_dev->dev))
+				goto out;
+			pm_runtime_get_noresume(&port_dev->dev);
+		}
+	}
+
+	if (port_dev->child)
+		usb_disconnect(&port_dev->child);
+
+	ret = usb_hub_set_port_power(hdev, hub, port1, false);
+	if (ret) {
+		/* The link may still be up: have hub_wq look for its device. */
+		set_bit(port1, hub->change_bits);
+		kick_hub_wq(hub);
+		goto put_port;
+	}
+
+	dev_dbg(&port_dev->dev, "lane handover: power off\n");
+	/* The runtime PM reference is dropped once the hold ends. */
+	port_dev->held_off = !disabled;
+	if (port_dev->is_superspeed && !disabled) {
+		guard(mutex)(&usb_port_peer_mutex);
+		port_dev->ss_handover_generation++;
+	}
+	/* Nothing hub_wq still has queued for the port applies to it off. */
+	clear_bit(port1, hub->change_bits);
+	clear_bit(port1, hub->warm_reset_bits);
+	msleep(2 * hub_power_on_good_delay(hub));
+	/* Losing the connection with the power is not an event. */
+	usb_clear_port_feature(hdev, port1, USB_PORT_FEAT_C_CONNECTION);
+	if (!port_dev->is_superspeed)
+		usb_clear_port_feature(hdev, port1, USB_PORT_FEAT_C_ENABLE);
+	ret = disabled;
+	goto out;
+
+put_port:
+	if (!disabled)
+		pm_runtime_put(&port_dev->dev);
+out:
+	usb_autopm_put_interface(intf);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(usb_hub_port_power_off);
+
+/**
+ * usb_hub_port_power_on - switch on a port held off by usb_hub_port_power_off()
+ * @hdev: USB device belonging to the usb hub
+ * @port1: port number
+ *
+ * hub_wq then checks the port for a connection. It warm resets a SuperSpeed
+ * port first: toggling the port power can leave the two ends of the link
+ * out of sync (see usb_port_runtime_resume()), and the warm reset starts
+ * both from a reset. The port is under its usual runtime PM policy again.
+ *
+ * A port that is not held off, because its "disable" attribute took it over
+ * for example, is left alone.
+ *
+ * Context: process context; the caller holds @hdev's device lock.
+ *
+ * Return: 0 if the port was switched on, 1 if it was not held off, or a
+ * negative error code, in which case the port stays held off.
+ */
+int usb_hub_port_power_on(struct usb_device *hdev, int port1)
+{
+	struct usb_hub *hub = usb_hub_to_struct_hub(hdev);
+	struct usb_interface *intf;
+	struct usb_port *port_dev;
+	int ret;
+
+	device_lock_assert(&hdev->dev);
+	if (!hub || hub->disconnected)
+		return -ENODEV;
+	if (port1 < 1 || port1 > hdev->maxchild)
+		return -EINVAL;
+
+	port_dev = hub->ports[port1 - 1];
+	if (!port_dev->held_off)
+		return 1;
+
+	intf = to_usb_interface(hub->intfdev);
+	ret = usb_autopm_get_interface(intf);
+	if (ret < 0)
+		return ret;
+
+	ret = usb_hub_set_port_power(hdev, hub, port1, true);
+	if (!ret) {
+		msleep(hub_power_on_good_delay(hub));
+		dev_dbg(&port_dev->dev, "lane handover: power on\n");
+		if (hub_is_superspeed(hdev))
+			set_bit(port1, hub->warm_reset_bits);
+		set_bit(port1, hub->change_bits);
+		kick_hub_wq(hub);
+		port_dev->held_off = false;
+		pm_runtime_put(&port_dev->dev);
+	}
+
+	usb_autopm_put_interface(intf);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(usb_hub_port_power_on);
+
 static void update_port_device_state(struct usb_device *udev)
 {
 	struct usb_hub *hub;
@@ -2401,7 +2644,7 @@ static void show_string(struct usb_device *udev, char *id, char *string)
 	dev_info(&udev->dev, "%s: %s\n", id, string);
 }
 
-static void announce_device(struct usb_device *udev)
+static void announce_device_ids(struct usb_device *udev)
 {
 	u16 bcdDevice = le16_to_cpu(udev->descriptor.bcdDevice);
 
@@ -2410,6 +2653,10 @@ static void announce_device(struct usb_device *udev)
 		le16_to_cpu(udev->descriptor.idVendor),
 		le16_to_cpu(udev->descriptor.idProduct),
 		bcdDevice >> 8, bcdDevice & 0xff);
+}
+
+static void announce_device_strings(struct usb_device *udev)
+{
 	dev_info(&udev->dev,
 		"New USB device strings: Mfr=%d, Product=%d, SerialNumber=%d\n",
 		udev->descriptor.iManufacturer,
@@ -2420,7 +2667,8 @@ static void announce_device(struct usb_device *udev)
 	show_string(udev, "SerialNumber", udev->serial);
 }
 #else
-static inline void announce_device(struct usb_device *udev) { }
+static inline void announce_device_ids(struct usb_device *udev) { }
+static inline void announce_device_strings(struct usb_device *udev) { }
 #endif
 
 
@@ -2651,6 +2899,9 @@ int usb_new_device(struct usb_device *udev)
 		device_init_wakeup(&udev->dev, 0);
 	}
 
+	/* Announce the device identity */
+	announce_device_ids(udev);
+
 	/* Tell the runtime-PM framework the device is active */
 	pm_runtime_set_active(&udev->dev);
 	pm_runtime_get_noresume(&udev->dev);
@@ -2672,8 +2923,8 @@ int usb_new_device(struct usb_device *udev)
 	udev->dev.devt = MKDEV(USB_DEVICE_MAJOR,
 			(((udev->bus->busnum-1) * 128) + (udev->devnum-1)));
 
-	/* Tell the world! */
-	announce_device(udev);
+	/* Announce the device's product, manufacturer and serial number */
+	announce_device_strings(udev);
 
 	if (udev->serial)
 		add_device_randomness(udev->serial, strlen(udev->serial));
@@ -3083,8 +3334,8 @@ static int hub_port_reset(struct usb_hub *hub, int port1,
 		status = set_port_feature(hub->hdev, port1, (warm ?
 					USB_PORT_FEAT_BH_PORT_RESET :
 					USB_PORT_FEAT_RESET));
-		if (status == -ENODEV) {
-			;	/* The hub is gone */
+		if (status == -ENODEV || status == -ESHUTDOWN) {
+			;	/* The hub or its host controller is gone */
 		} else if (status) {
 			dev_err(&port_dev->dev,
 					"cannot %sreset (err = %d)\n",
@@ -3103,6 +3354,7 @@ static int hub_port_reset(struct usb_hub *hub, int port1,
 		 * reset attempts to avoid warm reset loop.
 		 */
 		if (status == 0 || status == -ENOTCONN || status == -ENODEV ||
+		    status == -ESHUTDOWN ||
 		    (status == -EBUSY && i == PORT_RESET_TRIES - 1)) {
 			usb_clear_port_feature(hub->hdev, port1,
 					USB_PORT_FEAT_C_RESET);
@@ -3148,7 +3400,7 @@ static int hub_port_reset(struct usb_hub *hub, int port1,
 		delay = HUB_LONG_RESET_TIME;
 	}
 
-	dev_err(&port_dev->dev, "Cannot enable. Maybe the USB cable is bad?\n");
+	dev_err_ratelimited(&port_dev->dev, "Cannot enable. Maybe the USB cable is bad?\n");
 
 done:
 	if (status == 0) {
@@ -3259,6 +3511,93 @@ static void usb_unlock_port(struct usb_port *port_dev)
 	mutex_unlock(&port_dev->status_lock);
 	__release(&port_dev->status_lock);
 }
+
+/**
+ * usb_hub_port_retrain - restart an unconnected SuperSpeed root port
+ * @hdev: SuperSpeed root hub
+ * @port1: port number
+ *
+ * Called immediately after usb_hub_port_power_on(), under the same hub lock,
+ * once the caller has finished bringing up the lanes behind the port. Consume
+ * the queued warm reset here while keeping the port runtime-active. If that
+ * reset finds no receiver, restart detection once through Disabled/RxDetect.
+ * Each operation has a bounded wait; no further recovery work is scheduled.
+ * Connected links and ports with a child, an owner or a power hold are left
+ * alone. Only the caller's newly restored port is eligible.
+ *
+ * Return: 0 for a usable link, 1 for a port left alone, or a negative error.
+ * A failure does not reclaim the power hold released by power_on().
+ */
+int usb_hub_port_retrain(struct usb_device *hdev, int port1)
+{
+	struct usb_hub *hub = usb_hub_to_struct_hub(hdev);
+	struct usb_interface *intf;
+	struct usb_port *port_dev;
+	u16 status, change;
+	int ret;
+
+	device_lock_assert(&hdev->dev);
+	if (!hub || hub->disconnected || hub->quiescing)
+		return -ENODEV;
+	if (hdev->parent || !hub_is_superspeed(hdev))
+		return -EOPNOTSUPP;
+	if (port1 < 1 || port1 > hdev->maxchild)
+		return -EINVAL;
+	port_dev = hub->ports[port1 - 1];
+	if (port_dev->disabled || port_dev->held_off || port_dev->port_owner ||
+	    port_dev->child || port_dev->ignore_event || port_dev->early_stop ||
+	    !test_bit(port1, hub->warm_reset_bits))
+		return 1;
+
+	intf = to_usb_interface(hub->intfdev);
+	ret = usb_autopm_get_interface(intf);
+	if (ret < 0)
+		return ret;
+	ret = pm_runtime_resume_and_get(&port_dev->dev);
+	if (ret < 0)
+		goto put_intf;
+	usb_lock_port(port_dev);
+	ret = usb_hub_port_status(hub, port1, &status, &change);
+	if (ret)
+		goto unlock;
+	if (!usb_port_is_power_on(hub, status)) {
+		ret = 1;
+		goto unlock;
+	}
+	/* The caller still holds the hub lock from power_on(): this is its reset. */
+	clear_bit(port1, hub->warm_reset_bits);
+	if ((status & (USB_PORT_STAT_CONNECTION | USB_PORT_STAT_ENABLE)) ==
+	    (USB_PORT_STAT_CONNECTION | USB_PORT_STAT_ENABLE) &&
+	    (status & USB_PORT_STAT_LINK_STATE) <= USB_SS_PORT_LS_U3) {
+		ret = 0;
+		goto unlock;
+	}
+
+	dev_dbg(&port_dev->dev, "SS handover: warm reset after lane readiness\n");
+	ret = set_port_feature(hdev, port1, USB_PORT_FEAT_BH_PORT_RESET);
+	if (!ret)
+		ret = hub_port_wait_reset(hub, port1, NULL, HUB_BH_RESET_TIME, true);
+	if (ret != -ENOTCONN)
+		goto rescan;
+
+	dev_dbg(&port_dev->dev, "SS handover: restarting receiver detection\n");
+	ret = hub_set_port_link_state(hub, port1, USB_SS_PORT_LS_SS_DISABLED);
+	if (!ret)
+		ret = hub_set_port_link_state(hub, port1, USB_SS_PORT_LS_RX_DETECT);
+	if (!ret)
+		ret = hub_port_wait_reset(hub, port1, NULL, HUB_BH_RESET_TIME, true);
+rescan:
+	dev_dbg(&port_dev->dev, "SS handover: retrain result %d\n", ret);
+	set_bit(port1, hub->change_bits);
+	kick_hub_wq(hub);
+unlock:
+	usb_unlock_port(port_dev);
+	pm_runtime_put(&port_dev->dev);
+put_intf:
+	usb_autopm_put_interface(intf);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(usb_hub_port_retrain);
 
 #ifdef	CONFIG_PM
 
@@ -3391,14 +3730,61 @@ void usb_enable_ltm(struct usb_device *udev)
 EXPORT_SYMBOL_GPL(usb_enable_ltm);
 
 /*
+ * usb_set_function_suspend - send FUNCTION_SUSPEND to every function
+ * @udev: target USB-3 device
+ * @options: USB_INTRF_FUNC_SUSPEND_* bits, 0 to leave function suspend
+ *
+ * A USB-3 device enables remote wakeup per function: the host arms it with a
+ * FUNCTION_SUSPEND request to the first interface of each function (USB 3.2,
+ * sections 9.4.9 and 9.2.5.2). An interface association descriptor groups
+ * the interfaces of one function; an interface outside any association is a
+ * function of its own. A composite device such as a dock with a display, an
+ * audio and a network function signals remote wakeup only for the functions
+ * that were armed.
+ *
+ * Return: the status of the request to the device's first interface. The
+ * other functions only log a failure: older code armed just the first
+ * interface, and a device that refuses the request elsewhere must keep
+ * working as before.
+ */
+static int usb_set_function_suspend(struct usb_device *udev, u16 options)
+{
+	struct usb_host_config *config = udev->actconfig;
+	int i, ret, status = -ENODEV;
+
+	if (!config)
+		return status;
+
+	for (i = 0; i < config->desc.bNumInterfaces; i++) {
+		struct usb_interface *intf = config->interface[i];
+		struct usb_interface_assoc_descriptor *iad = intf->intf_assoc;
+		u8 ifnum = intf->altsetting[0].desc.bInterfaceNumber;
+
+		if (iad && iad->bFirstInterface != ifnum)
+			continue;
+
+		ret = usb_control_msg(udev, usb_sndctrlpipe(udev, 0),
+				USB_REQ_SET_FEATURE, USB_RECIP_INTERFACE,
+				USB_INTRF_FUNC_SUSPEND, options | ifnum,
+				NULL, 0, USB_CTRL_SET_TIMEOUT);
+		if (i == 0)
+			status = ret;
+		else if (ret < 0)
+			dev_dbg(&udev->dev,
+				"function suspend 0x%04x of interface %u failed: %d\n",
+				options, ifnum, ret);
+	}
+
+	return status;
+}
+
+/*
  * usb_enable_remote_wakeup - enable remote wakeup for a device
  * @udev: target device
  *
  * For USB-2 devices: Set the device's remote wakeup feature.
  *
- * For USB-3 devices: Assume there's only one function on the device and
- * enable remote wake for the first interface.  FIXME if the interface
- * association descriptor shows there's more than one function.
+ * For USB-3 devices: Enable remote wake for every function of the device.
  */
 static int usb_enable_remote_wakeup(struct usb_device *udev)
 {
@@ -3408,12 +3794,9 @@ static int usb_enable_remote_wakeup(struct usb_device *udev)
 				USB_DEVICE_REMOTE_WAKEUP, 0, NULL, 0,
 				USB_CTRL_SET_TIMEOUT);
 	else
-		return usb_control_msg(udev, usb_sndctrlpipe(udev, 0),
-				USB_REQ_SET_FEATURE, USB_RECIP_INTERFACE,
-				USB_INTRF_FUNC_SUSPEND,
+		return usb_set_function_suspend(udev,
 				USB_INTRF_FUNC_SUSPEND_RW |
-					USB_INTRF_FUNC_SUSPEND_LP,
-				NULL, 0, USB_CTRL_SET_TIMEOUT);
+				USB_INTRF_FUNC_SUSPEND_LP);
 }
 
 /*
@@ -3422,9 +3805,7 @@ static int usb_enable_remote_wakeup(struct usb_device *udev)
  *
  * For USB-2 devices: Clear the device's remote wakeup feature.
  *
- * For USB-3 devices: Assume there's only one function on the device and
- * disable remote wake for the first interface.  FIXME if the interface
- * association descriptor shows there's more than one function.
+ * For USB-3 devices: Disable remote wake for every function of the device.
  */
 static int usb_disable_remote_wakeup(struct usb_device *udev)
 {
@@ -3434,10 +3815,7 @@ static int usb_disable_remote_wakeup(struct usb_device *udev)
 				USB_DEVICE_REMOTE_WAKEUP, 0, NULL, 0,
 				USB_CTRL_SET_TIMEOUT);
 	else
-		return usb_control_msg(udev, usb_sndctrlpipe(udev, 0),
-				USB_REQ_SET_FEATURE, USB_RECIP_INTERFACE,
-				USB_INTRF_FUNC_SUSPEND,	0, NULL, 0,
-				USB_CTRL_SET_TIMEOUT);
+		return usb_set_function_suspend(udev, 0);
 }
 
 /* Count of wakeup-enabled devices at or below udev */
@@ -3449,6 +3827,44 @@ unsigned usb_wakeup_enabled_descendants(struct usb_device *udev)
 			(hub ? hub->wakeup_enabled_descendants : 0);
 }
 EXPORT_SYMBOL_GPL(usb_wakeup_enabled_descendants);
+
+/**
+ * usb_wakeup_reaches - Whether a remote wakeup from below reaches a hub
+ * @hdev: The hub, with the devices below it suspended for system sleep
+ *
+ * A device signals a remote wakeup only if the USB core enabled that when it
+ * suspended it: resume signalling, or for a hub, a connect, disconnect or
+ * over-current change on one of its ports. A hub passes on the remote wakeup
+ * of a device below it whatever its own wakeup setting (USB 2.0, section
+ * 7.1.7.7). While it is suspended, a hub with USB_QUIRK_HUB_NO_SUSPENDED_WAKEUP
+ * does not, and one with USB_QUIRK_HUB_NO_SUSPENDED_PORT_WAKEUP does not signal
+ * its own; a hub kept awake does both.
+ *
+ * Context: System sleep, once the devices below @hdev are suspended, so that
+ * neither they nor their wakeup settings change. Takes no locks.
+ *
+ * Return: true if a device below @hdev can wake it up.
+ */
+bool usb_wakeup_reaches(struct usb_device *hdev)
+{
+	struct usb_device *child;
+	int port1;
+
+	usb_hub_for_each_child(hdev, port1, child) {
+		/* A hub kept awake reports any change on its status endpoint */
+		u32 quirks = child->awake_in_sleep ? 0 : child->quirks;
+
+		if (child->do_remote_wakeup &&
+		    !(quirks & USB_QUIRK_HUB_NO_SUSPENDED_PORT_WAKEUP))
+			return true;
+		if (!(quirks & USB_QUIRK_HUB_NO_SUSPENDED_WAKEUP) &&
+		    usb_wakeup_reaches(child))
+			return true;
+	}
+
+	return false;
+}
+EXPORT_SYMBOL_GPL(usb_wakeup_reaches);
 
 /*
  * usb_port_suspend - suspend a usb device's upstream port
@@ -4659,7 +5075,7 @@ static int hub_port_disable(struct usb_hub *hub, int port1, int set_state)
 	}
 	if (port_dev->child && set_state)
 		usb_set_device_state(port_dev->child, USB_STATE_NOTATTACHED);
-	if (ret && ret != -ENODEV)
+	if (ret && ret != -ENODEV && ret != -ESHUTDOWN)
 		dev_err(&port_dev->dev, "cannot disable (err = %d)\n", ret);
 	return ret;
 }
@@ -5400,6 +5816,10 @@ static void hub_port_connect(struct usb_hub *hub, int port1, u16 portstatus,
 	static int unreliable_port = -1;
 	bool retry_locked;
 
+	/* Consume our own reconnect once; physical changes start a new attachment. */
+	scoped_guard(mutex, &usb_port_peer_mutex)
+		usb_port_ss_reconnect_event(port_dev, portstatus, portchange);
+
 	/* Disconnect any existing devices under this port */
 	if (udev) {
 		if (hcd->usb_phy && !hdev->parent)
@@ -5437,11 +5857,13 @@ static void hub_port_connect(struct usb_hub *hub, int port1, u16 portstatus,
 
 		/*
 		 * maybe switch power back on (e.g. root hub was reset)
-		 * but only if the port isn't owned by someone else.
+		 * but only if the port isn't owned by someone else, and
+		 * was not switched off on purpose, see hub_power_on().
 		 */
-		if (hub_is_port_power_switchable(hub)
-				&& !usb_port_is_power_on(hub, portstatus)
-				&& !port_dev->port_owner)
+		if (hub_is_port_power_switchable(hub) &&
+		    !usb_port_is_power_on(hub, portstatus) &&
+		    !port_dev->port_owner &&
+		    test_bit(port1, hub->power_bits))
 			set_port_feature(hdev, port1, USB_PORT_FEAT_POWER);
 
 		if (portstatus & USB_PORT_STAT_ENABLE)
@@ -5871,6 +6293,57 @@ static void port_event(struct usb_hub *hub, int port1)
 		hub_port_connect_change(hub, port1, portstatus, portchange);
 }
 
+/* Process on the USB2 parent's worker: never nest the two peer hub locks. */
+static void hub_port_reconnect_ss(struct usb_hub *hub, int port1)
+{
+	struct usb_port *port = hub->ports[port1 - 1];
+	struct usb_device *hs, *ss;
+	u32 handover = 0;
+	bool reconnect;
+	int ret;
+
+	scoped_guard(mutex, &usb_port_peer_mutex) {
+		hs = port->reconnect_hs;
+		ss = port->reconnect_ss;
+		port->reconnect_hs = NULL;
+		port->reconnect_ss = NULL;
+		if (!ss)
+			return;
+		reconnect = usb_port_needs_ss_reconnect(port, hs, ss);
+		if (reconnect)
+			handover = port->peer->ss_handover_generation;
+	}
+	if (!reconnect)
+		goto out;
+
+	dev_info(&port->dev, "reconnecting USB2 hub after late SuperSpeed connection\n");
+	ret = usb_hub_port_power_off(hub->hdev, port1);
+	if (ret)
+		goto report;
+	/* Power loss can reconnect the SS half too; it must not start a loop. */
+	scoped_guard(mutex, &usb_port_peer_mutex) {
+		port->ss_reconnected = true;
+		/* An older in-flight cycle cannot consume a newer lane handover. */
+		port->ss_reconnect_generation = handover;
+		port->ss_reconnect_pending = true;
+	}
+
+	/* A transient control-transfer error must not strand the powered-off hub. */
+	for (int retry = 0; retry < 5; retry++) {
+		ret = usb_hub_port_power_on(hub->hdev, port1);
+		if (ret >= 0)
+			break;
+		if (retry < 4)
+			msleep(100 << retry);
+	}
+report:
+	if (ret < 0)
+		dev_warn(&port->dev, "late SuperSpeed handover failed: %d\n", ret);
+ out:
+	usb_put_dev(hs);
+	usb_put_dev(ss);
+}
+
 static void hub_event(struct work_struct *work)
 {
 	struct usb_device *hdev;
@@ -5930,6 +6403,10 @@ static void hub_event(struct work_struct *work)
 		hub->nerrors = 0;
 		hub->error = 0;
 	}
+
+	/* Each request pins both observed devices and is consumed only once. */
+	for (i = 1; i <= hdev->maxchild; i++)
+		hub_port_reconnect_ss(hub, i);
 
 	/* deal with port status changes */
 	for (i = 1; i <= hdev->maxchild; i++) {
@@ -6026,6 +6503,11 @@ static const struct usb_device_id hub_id_table[] = {
       .idVendor = USB_VENDOR_TEXAS_INSTRUMENTS,
       .idProduct = USB_PRODUCT_TUSB8041_USB3,
       .driver_info = HUB_QUIRK_DISABLE_AUTOSUSPEND},
+    { .match_flags = USB_DEVICE_ID_MATCH_VENDOR
+			| USB_DEVICE_ID_MATCH_PRODUCT,
+      .idVendor = USB_VENDOR_VIA_LABS,
+      .idProduct = USB_PRODUCT_VL122,
+      .driver_info = HUB_QUIRK_DISABLE_AUTOSUSPEND},
 	{ .match_flags = USB_DEVICE_ID_MATCH_VENDOR
 			| USB_DEVICE_ID_MATCH_PRODUCT,
 	  .idVendor = USB_VENDOR_MICROCHIP,
@@ -6047,6 +6529,17 @@ static const struct usb_device_id hub_id_table[] = {
       .bInterfaceClass = USB_CLASS_HUB},
     { }						/* Terminating entry */
 };
+
+#if IS_ENABLED(CONFIG_KUNIT)
+/* The HUB_QUIRK_* flags that hub_id_table gives a hub interface */
+unsigned long usb_hub_id_quirks(struct usb_interface *intf)
+{
+	const struct usb_device_id *id = usb_match_id(intf, hub_id_table);
+
+	return id ? id->driver_info : 0;
+}
+EXPORT_SYMBOL_IF_KUNIT(usb_hub_id_quirks);
+#endif
 
 MODULE_DEVICE_TABLE(usb, hub_id_table);
 
@@ -6213,7 +6706,8 @@ static int usb_reset_and_verify_device(struct usb_device *udev)
 		 * Other endpoints will be handled by re-enumeration. */
 		usb_ep0_reinit(udev);
 		ret = hub_port_init(parent_hub, udev, port1, i, &descriptor);
-		if (ret >= 0 || ret == -ENOTCONN || ret == -ENODEV)
+		if (ret >= 0 || ret == -ENOTCONN || ret == -ENODEV ||
+		    ret == -ESHUTDOWN)
 			break;
 	}
 	mutex_unlock(hcd->address0_mutex);

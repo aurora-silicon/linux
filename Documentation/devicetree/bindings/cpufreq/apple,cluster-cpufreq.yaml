@@ -22,6 +22,7 @@ properties:
           - enum:
               - apple,t8103-cluster-cpufreq
               - apple,t8112-cluster-cpufreq
+              - apple,t8132-cluster-cpufreq
           - const: apple,cluster-cpufreq
       - items:
           - enum:
@@ -37,25 +38,47 @@ properties:
       - const: apple,s5l8960x-cluster-cpufreq
       - const: apple,t8140-cluster-cpufreq
       - const: apple,t8142-cluster-cpufreq
+      - const: apple,t6050-cluster-cpufreq
       - const: apple,t8152-cluster-cpufreq
       - items:
-          - const: apple,t6020-cluster-cpufreq
+          - enum:
+              - apple,t6020-cluster-cpufreq
+              - apple,t6030-cluster-cpufreq
+              - apple,t6031-cluster-cpufreq
+              - apple,t6041-cluster-cpufreq
+              - apple,t6050-cluster-cpufreq
+              - apple,t8122-cluster-cpufreq
           - const: apple,t8112-cluster-cpufreq
 
   reg:
     maxItems: 1
+
+  nonposted-mmio: true
 
   apple,fast-die-effort:
     $ref: /schemas/types.yaml#/definitions/phandle-array
     description: |
       PMP report region and cluster effort lane. Increasing firmware effort
       imposes a maximum-frequency QoS constraint alongside thermal cooling.
-      If the PMP is unavailable, cpufreq retains its fallback ceiling.
+      If the PMP is unavailable, cpufreq retains its fallback ceiling. A
+      disabled report node means the board does not run the PMP; where the
+      limit is optional for the SoC, no limit applies then.
     items:
       - items:
           - description: PMP report region
-          - description: Cluster lane (0 for E, 1 for P on T8140)
-            enum: [0, 1]
+          - description: Cluster lane (0 for E, 1 for P on T6030, T8132,
+              T8140, T8142 and T8152; 0 for E, 1 for P0, 2 for P1 on T6041;
+              0 for M0, 1 for M1, 2 for P on T6050)
+            enum: [0, 1, 2]
+
+  apple,firmware-managed-thermal:
+    type: boolean
+    description:
+      The boot loader leaves the cluster's voltage and PLL control with the
+      firmware for the whole time Linux runs. The firmware does not lower
+      the requested performance state itself; where it publishes an effort,
+      apple,fast-die-effort lets the OS enforce it. The T6050 driver
+      registers DVFS only when this is present.
 
   '#performance-domain-cells':
     const: 0
@@ -64,6 +87,16 @@ required:
   - compatible
   - reg
   - '#performance-domain-cells'
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,t6050-cluster-cpufreq
+    then:
+      required:
+        - apple,firmware-managed-thermal
 
 additionalProperties: false
 

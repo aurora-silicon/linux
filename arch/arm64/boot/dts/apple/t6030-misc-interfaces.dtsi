@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/* Disabled miscellaneous interfaces. */
+
+&soc {
+	serial2: serial@289208000 {
+		compatible = "apple,s5l-uart";
+		reg = <0x2 0x89208000 0 0x4000>;
+		reg-io-width = <4>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 868 IRQ_TYPE_LEVEL_HIGH>;
+		/* Reference parents follow UART0; selectable baud parents need review. */
+		clocks = <&clkref>, <&clkref>;
+		clock-names = "uart", "clk_uart_baud0";
+		power-domains = <&ps_uart2>;
+		status = "disabled";
+	};
+
+};

@@ -10,55 +10,28 @@
 /dts-v1/;
 
 #include "t8122.dtsi"
-#include "t8122-usbpd-spmi.dtsi"
-#include "t8122-jxxx.dtsi"
-#include <dt-bindings/leds/common.h>
+#include "t8122-j613-j615.dtsi"
+#include "t8122-j613-qspi.dtsi"
 
 / {
 	compatible = "apple,j613", "apple,t8122", "apple,arm-platform";
 	model = "Apple MacBook Air (13-inch, M3, 2024)";
+};
 
-	aliases {
-		sep = &sep;
-	};
-
-	led-controller {
-		compatible = "pwm-leds";
-		led-0 {
-			pwms = <&fpwm1 0 40000>;
-			label = "kbd_backlight";
-			function = LED_FUNCTION_KBD_BACKLIGHT;
-			color = <LED_COLOR_ID_WHITE>;
-			max-brightness = <255>;
-			default-state = "keep";
-		};
-	};
+/* CPU memory floor, class 0x25 at 4 and 0x21 at 2: CPU copy 21 -> 92 GB/s. */
+&pmp_report {
+	apple,cpu-memory-floor = <0x21 2 0x25 4>;
 };
 
 &dcp {
 	panel: panel {
 		compatible = "apple,panel-j613", "apple,panel";
-		/*
-		 * 2560x1664 at 224 ppi; 181 mm high without the 64 notch rows,
-		 * as on the J413.
-		 */
+		/* 2560x1664 at 224 ppi; 64 notch rows above the desktop. */
 		width-mm = <290>;
 		height-mm = <189>;
 		adj-height-mm = <181>;
-		/* The backlight's maximum: 525 nits. */
 		apple,max-brightness = <525>;
 	};
-};
-
-/*
- * The boot framebuffer is the same panel: with its physical size simpledrm
- * reports 224 dpi instead of assuming 96, so early users (Plymouth, fbcon)
- * pick the same HiDPI scale as the display driver does later. As on the
- * J413 and J313.
- */
-&framebuffer0 {
-	panel = <&panel>;
-	post-init-providers = <&panel>;
 };
 
 &wifi0 {
@@ -69,25 +42,8 @@
 	brcm,board-type = "apple,dnieper";
 };
 
-&aop_mbox {
-	status = "okay";
-};
-
-&aop_dart {
-	status = "okay";
-};
-
-&aop_admac {
-	status = "okay";
-};
-
-&aop {
-	status = "okay";
-};
-
 &aop_audio {
 	apple,chassis-name = "J613";
-	apple,machine-kind = "MacBook Air";
 };
 
 &i2c1 {
@@ -136,23 +92,17 @@
 		ti,imon-slot-no = <12>;
 		ti,vmon-slot-no = <14>;
 	};
-
-	jack_codec: codec@4b {
-		compatible = "cirrus,cs42l84";
-		reg = <0x4b>;
-		reset-gpios = <&pinctrl_nub 17 GPIO_ACTIVE_HIGH>;
-		#sound-dai-cells = <0>;
-		interrupts-extended = <&pinctrl_ap 173 IRQ_TYPE_LEVEL_LOW>;
-		sound-name-prefix = "Jack";
-	};
 };
 
 / {
 	sound {
 		compatible = "apple,j613-macaudio", "apple,j413-macaudio", "apple,macaudio";
 		model = "MacBook Air J613";
+		#address-cells = <1>;
+		#size-cells = <0>;
 
 		dai-link@0 {
+			reg = <0>;
 			link-name = "Speakers";
 			dai-tdm-idle-mode-0 = "zero";
 			dai-tdm-idle-mode-2 = "zero";
@@ -169,6 +119,7 @@
 		};
 
 		dai-link@1 {
+			reg = <1>;
 			link-name = "Headphone Jack";
 
 			cpu {
@@ -181,117 +132,65 @@
 	};
 };
 
-&fpwm1 {
-	status = "okay";
-};
-
-&mtp {
-	status = "okay";
-};
-
-&mtp_mbox {
-	status = "okay";
-};
-
-&mtp_dart {
-	status = "okay";
-};
-
-&mtp_dockchannel {
-	status = "okay";
-};
-
-&mtp_hid {
-	apple,afe-reset-gpios = <&smc_gpio 8 GPIO_ACTIVE_LOW>;
-	apple,stm-reset-gpios = <&smc_gpio 24 GPIO_ACTIVE_LOW>;
-
-	multi-touch {
-		firmware-name = "apple/tpmtfw-j613.bin";
-	};
-
-	keyboard: keyboard {
-		hid-country-code = <0>;
-		apple,keyboard-layout-id = <0>;
-	};
-
-	stm {
-	};
-
-	actuator {
-	};
-
-	tp_accel {
-	};
-};
-
-#include "isp-imx558-cfg0.dtsi"
-
-&isp {
-	apple,platform-id = <18>;
-	apple,temporal-filter = <1>;
-};
-
-/*
- * Mesa fingerprint sensor on spi2 (J613 ADT /arm-io/spi2/mesa): power on
- * NUB GPIO 29, active high. The data-ready line (AP GPIO 199) is left out,
- * so the driver polls until its trigger is confirmed. Native chip select only.
- */
-&spi2 {
-	status = "okay";
+&mtp_mt {
+	firmware-name = "apple/tpmtfw-j613.bin";
 };
 
 &mesa {
-	status = "okay";
-	enable-gpios = <&pinctrl_nub 29 GPIO_ACTIVE_HIGH>;
-	spi-cs-setup-delay-ns = <20>;
-	spi-cs-hold-delay-ns = <20>;
+	/* ADT spi2/mesa: data ready on AP GPIO 199 */
+	interrupt-parent = <&pinctrl_ap>;
+	interrupts = <199 IRQ_TYPE_EDGE_RISING>;
 	/* Per-device factory data from this Mac's own iBoot system container. */
 	firmware-name = "apple/mesacal-j613.bin";
 };
 
-#include "hwmon-laptop.dtsi"
-
-/*
- * External display on both USB-C ports: left-back (typec0, ATC0) and
- * left-front (typec1, ATC1). In the J613 ADT dcpext is display-crossbar
- * ufp1, port 0, which is crossbar state 2 (dispext1,0) in the T602x model,
- * on either ATC's crossbar. The DPTX target is the ADT's DFP index of the
- * ATC (atc0 = 0, atc1 = 1), as in the M1/M2 dcpext routes. dcpext has one
- * DPTX link, so one external display at a time: the display fabric gives
- * the pipeline to the first port that asks, and the other port keeps USB.
- *
- * dcpext, its routes, its DARTs, its mailbox and both crossbars stay
- * disabled here, like the internal DCP. The boot loader finds dcpext
- * through the "dcpext" alias, reserves its firmware and marks it
- * apple,t8122-dcpext-firmware-ready; the kernel's display gate then enables
- * all of them after the internal display was handed over, and keeps the
- * common power state of both ATCs on (apple,always-on), as for DP alt mode
- * on the M1/M2 laptops. The routes stay disabled until then, as on T6030:
- * an available route with no registered mode switch would make the Type-C
- * port wait for one forever. A kernel or boot loader without dcpext
- * support therefore sees nothing new.
- *
- * The display subsystem's iommus are left alone: the display gate accepts
- * exactly one entry there (disp0_dart stream 0) before it enables the
- * internal display, and adds <&dispext0_dart 0> itself when it enables
- * dcpext, as it does for the T6030 external processors.
- */
-/ {
-	aliases {
-		dcpext = &dcpext;
-	};
+/* The J613 MTP firmware cannot be restarted once quiesced: hand it over running. */
+&mtp {
+	apple,rtkit-keep-running;
 };
 
-&dcpext {
-	apple,connector-type = "USB-C";
-	phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>;
-	phy-names = "typec0", "typec1";
-	mux-controls = <&atcphy0_xbar 0>, <&atcphy1_xbar 0>;
-	mux-control-names = "typec0", "typec1";
-	apple,typec-mux-indices = <2 2>;
-	apple,typec-dptx-phys = <0 1>;
-	/* RTKit quirks of AsahiLinux/linux#607 (syslog/ioreport acks, kdebug). */
-	apple,sync-syslog-ack;
+/* SWDF/SWUF can stay busy without end on these controllers. */
+&hpm0 {
+	apple,no-data-role-swap;
+};
+
+&hpm1 {
+	apple,no-data-role-swap;
+};
+
+&hpm5 {
+	apple,no-data-role-swap;
+};
+
+/* Through full sleeps and wakes: deep sleep by default. */
+&sleep {
+	apple,sleep-tested;
+};
+
+/*
+ * With the lid closed the internal DCP's pipe can drive a second external
+ * display on the left-front port. In the J613 ADT the internal DCP is
+ * display-crossbar ufp0, port 0, which is crossbar state 0 (dispext0,0) on
+ * ATC1's crossbar, DPTX target 1 like dcpext's route@1. The pipe's first DPTX
+ * core drives the panel otherwise, so the display driver only offers this
+ * route while the lid is closed and the panel is off.
+ *
+ * The route stays disabled here, like dcpext's: the display gate enables it
+ * together with dcpext. The front connector has one endpoint per pipeline
+ * that can drive it, as on the M1 Pro/Max laptops.
+ *
+ * The phys below make the panel's DCP a consumer of atcphy1 on every
+ * firmware, also where the route stays disabled: the panel probes after the
+ * ATC PHY, and a kernel without PHY_APPLE_ATC makes it wait for the
+ * deferred-probe timeout.
+ */
+&dcp {
+	phys = <&atcphy1 PHY_TYPE_DP>;
+	phy-names = "typec0";
+	mux-controls = <&atcphy1_xbar 0>;
+	mux-control-names = "typec0";
+	apple,typec-mux-indices = <0>;
+	apple,typec-dptx-phys = <1>;
 
 	typec-routes {
 		#address-cells = <1>;
@@ -303,33 +202,9 @@
 			status = "disabled";
 
 			port {
-				dcpext_typec0: endpoint {
-					remote-endpoint = <&typec0_dcpext>;
+				dcp_typec1: endpoint {
+					remote-endpoint = <&typec1_dcp>;
 				};
-			};
-		};
-
-		route@1 {
-			reg = <1>;
-			mode-switch;
-			status = "disabled";
-
-			port {
-				dcpext_typec1: endpoint {
-					remote-endpoint = <&typec1_dcpext>;
-				};
-			};
-		};
-	};
-};
-
-&typec0 {
-	ports {
-		port@3 {
-			reg = <3>;
-
-			typec0_dcpext: endpoint {
-				remote-endpoint = <&dcpext_typec0>;
 			};
 		};
 	};
@@ -338,11 +213,22 @@
 &typec1 {
 	ports {
 		port@3 {
-			reg = <3>;
+			#address-cells = <1>;
+			#size-cells = <0>;
 
-			typec1_dcpext: endpoint {
+			/delete-node/ endpoint;
+
+			typec1_dcpext: endpoint@0 {
+				reg = <0>;
 				remote-endpoint = <&dcpext_typec1>;
+			};
+
+			typec1_dcp: endpoint@1 {
+				reg = <1>;
+				remote-endpoint = <&dcp_typec1>;
 			};
 		};
 	};
 };
+
+#include "macbook-air-13-camera-cutout.dtsi"

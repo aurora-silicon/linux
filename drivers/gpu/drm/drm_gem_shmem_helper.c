@@ -87,8 +87,21 @@ static int __drm_gem_shmem_init(struct drm_device *dev, struct drm_gem_shmem_obj
 		 * why this is required _and_ expected if you're
 		 * going to pin these pages.
 		 */
-		mapping_set_gfp_mask(obj->filp->f_mapping, GFP_HIGHUSER |
-				     __GFP_RETRY_MAYFAIL | __GFP_NOWARN);
+		gfp_t gfp = GFP_HIGHUSER | __GFP_RETRY_MAYFAIL | __GFP_NOWARN;
+
+		/* A bulk pin must not swap out the rest of the system to
+		 * make room for itself, once per folio, before it can fail.
+		 * It must still release clean page cache: free memory alone
+		 * stays near the watermarks once files have been read.
+		 * Without __GFP_IO and __GFP_FS, direct reclaim drops clean
+		 * page cache but neither swaps nor writes back, so it runs
+		 * out of progress quickly when the object cannot fit, and
+		 * __GFP_RETRY_MAYFAIL then fails it without the OOM killer.
+		 * Placement and kswapd are unchanged.
+		 */
+		if (shmem->pages_bounded_reclaim)
+			gfp &= ~(__GFP_IO | __GFP_FS);
+		mapping_set_gfp_mask(obj->filp->f_mapping, gfp);
 	}
 
 	return 0;
@@ -161,6 +174,30 @@ struct drm_gem_shmem_object *drm_gem_shmem_create(struct drm_device *dev, size_t
 EXPORT_SYMBOL_GPL(drm_gem_shmem_create);
 
 /**
+ * __drm_gem_shmem_release_sgt_locked - Unpin and DMA unmap pages, and release the
+ * cached scatter/gather table for an shmem GEM object.
+ * @shmem: shmem GEM object
+ *
+ * If the passed shmem object has an active scatter/gather table for driver
+ * usage, this function will unmap it and release the memory associated with it.
+ * It is the responsibility of the caller to ensure it holds the dma_resv_lock
+ * for this object.
+ *
+ * Drivers should not need to call this function themselves, it is mainly
+ * intended for usage in the Rust shmem bindings.
+ */
+void __drm_gem_shmem_free_sgt_locked(struct drm_gem_shmem_object *shmem)
+{
+	dma_resv_assert_held(shmem->base.resv);
+
+	dma_unmap_sgtable(shmem->base.dev->dev, shmem->sgt, DMA_BIDIRECTIONAL, 0);
+	sg_free_table(shmem->sgt);
+	kfree(shmem->sgt);
+	shmem->sgt = NULL;
+}
+EXPORT_SYMBOL_GPL(__drm_gem_shmem_free_sgt_locked);
+
+/**
  * drm_gem_shmem_release - Release resources associated with a shmem GEM object.
  * @shmem: shmem GEM object
  *
@@ -186,12 +223,8 @@ void drm_gem_shmem_release(struct drm_gem_shmem_object *shmem)
 
 		drm_WARN_ON(obj->dev, refcount_read(&shmem->vmap_use_count));
 
-		if (shmem->sgt) {
-			dma_unmap_sgtable(obj->dev->dev, shmem->sgt,
-					  DMA_BIDIRECTIONAL, 0);
-			sg_free_table(shmem->sgt);
-			kfree(shmem->sgt);
-		}
+		if (shmem->sgt)
+			__drm_gem_shmem_free_sgt_locked(shmem);
 		if (shmem->pages)
 			drm_gem_shmem_put_pages_locked(shmem);
 
@@ -218,6 +251,15 @@ void drm_gem_shmem_free(struct drm_gem_shmem_object *shmem)
 	kfree(shmem);
 }
 EXPORT_SYMBOL_GPL(drm_gem_shmem_free);
+
+/* Reports the pages that back the object now (see &drm_gem_shmem_object.pages_changed). */
+static void drm_gem_shmem_pages_changed(struct drm_gem_shmem_object *shmem)
+{
+	if (shmem->pages_changed)
+		shmem->pages_changed(shmem, shmem->pages ?
+				     shmem->base.size >> PAGE_SHIFT :
+				     shmem->cpu_pages_count);
+}
 
 static int drm_gem_shmem_get_pages_locked(struct drm_gem_shmem_object *shmem)
 {
@@ -250,6 +292,8 @@ static int drm_gem_shmem_get_pages_locked(struct drm_gem_shmem_object *shmem)
 
 	refcount_set(&shmem->pages_use_count, 1);
 
+	drm_gem_shmem_pages_changed(shmem);
+
 	return 0;
 }
 
@@ -277,6 +321,8 @@ void drm_gem_shmem_put_pages_locked(struct drm_gem_shmem_object *shmem)
 		shmem->pages = NULL;
 		shmem->pages_mark_accessed_on_put = false;
 		shmem->pages_mark_dirty_on_put = false;
+
+		drm_gem_shmem_pages_changed(shmem);
 	}
 }
 EXPORT_SYMBOL_GPL(drm_gem_shmem_put_pages_locked);
@@ -463,10 +509,23 @@ void drm_gem_shmem_vunmap_locked(struct drm_gem_shmem_object *shmem,
 }
 EXPORT_SYMBOL_GPL(drm_gem_shmem_vunmap_locked);
 
-static int
-drm_gem_shmem_create_with_handle(struct drm_file *file_priv,
-				 struct drm_device *dev, size_t size,
-				 uint32_t *handle)
+/**
+ * drm_gem_shmem_create_with_handle - Allocate an object with the given size and
+ *	returns a GEM handle
+ * @file_priv: DRM file structure to create the dumb buffer for
+ * @dev: DRM device
+ * @size: Size of the object to allocate
+ * @handle: Returns the GEM handle on success
+ *
+ * Allocates an shmem GEM buffer using drm_gem_shmem_create() and returns
+ * a GEM handle to it.
+ *
+ * Returns:
+ * Zero on success, or an error code otherwise.
+ */
+int drm_gem_shmem_create_with_handle(struct drm_file *file_priv,
+				     struct drm_device *dev, size_t size,
+				     uint32_t *handle)
 {
 	struct drm_gem_shmem_object *shmem;
 	int ret;
@@ -485,6 +544,7 @@ drm_gem_shmem_create_with_handle(struct drm_file *file_priv,
 
 	return ret;
 }
+EXPORT_SYMBOL_GPL(drm_gem_shmem_create_with_handle);
 
 /* Update madvise status, returns true if not purged, else
  * false or -errno.
@@ -538,6 +598,7 @@ static struct page *drm_gem_shmem_cpu_page_locked(struct drm_gem_shmem_object *s
 		return page;
 	shmem->cpu_pages[index] = page;
 	shmem->cpu_pages_count++;
+	drm_gem_shmem_pages_changed(shmem);
 	return page;
 }
 
@@ -575,6 +636,7 @@ static void drm_gem_shmem_put_cpu_pages_locked(struct drm_gem_shmem_object *shme
 	}
 	kvfree(shmem->cpu_pages);
 	shmem->cpu_pages = NULL;
+	drm_gem_shmem_pages_changed(shmem);
 }
 
 static struct page *drm_gem_shmem_present_page(struct drm_gem_shmem_object *shmem,
@@ -592,10 +654,10 @@ bool drm_gem_shmem_idle_pages_releasable_locked(struct drm_gem_shmem_object *shm
 	struct drm_gem_object *obj = &shmem->base;
 
 	dma_resv_assert_held(obj->resv);
-	return shmem->sgt && !drm_gem_is_imported(obj) && !obj->dma_buf &&
+	return !drm_gem_is_imported(obj) && !obj->dma_buf &&
 		shmem->madv >= 0 && !refcount_read(&shmem->pages_pin_count) &&
 		!refcount_read(&shmem->vmap_use_count) &&
-		refcount_read(&shmem->pages_use_count) == 1 &&
+		refcount_read(&shmem->pages_use_count) == !!shmem->sgt &&
 		dma_resv_test_signaled(obj->resv, DMA_RESV_USAGE_BOOKKEEP);
 }
 EXPORT_SYMBOL_GPL(drm_gem_shmem_idle_pages_releasable_locked);
@@ -715,14 +777,14 @@ int drm_gem_shmem_dumb_create(struct drm_file *file, struct drm_device *dev,
 }
 EXPORT_SYMBOL_GPL(drm_gem_shmem_dumb_create);
 
-/*
- * Page index inside the object. vm_pgoff keeps the DRM fake offset (the
- * object's vma_node start, plus the mmap offset of a dma-buf mapping), so a
- * VMA-relative index would be wrong after a VMA split or an offset mmap.
+/* GEM and PRIME add the object's fake offset; VMA splits retain it.
+ * Direct helper callers may instead supply an object-relative offset.
  */
 static pgoff_t drm_gem_shmem_object_offset(struct drm_gem_object *obj, pgoff_t pgoff)
 {
-	return pgoff - drm_vma_node_start(&obj->vma_node);
+	pgoff_t base = drm_vma_node_start(&obj->vma_node);
+
+	return pgoff >= base ? pgoff - base : pgoff;
 }
 
 static void drm_gem_shmem_record_mkwrite(struct vm_fault *vmf)
@@ -960,7 +1022,7 @@ int drm_gem_shmem_mmap(struct drm_gem_shmem_object *shmem, struct vm_area_struct
 		return ret;
 	}
 
-	if (is_cow_mapping(vma->vm_flags))
+	if (vma_is_cow_mapping(vma))
 		return -EINVAL;
 
 #ifdef CONFIG_MM_SUBPAGE
@@ -995,9 +1057,16 @@ int drm_gem_shmem_mmap(struct drm_gem_shmem_object *shmem, struct vm_area_struct
 		return ret;
 
 	vm_flags_set(vma, VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
-	vma->vm_page_prot = vm_get_page_prot(vma->vm_flags);
-	if (shmem->map_wc)
+	vma->vm_page_prot = vma_get_page_prot(vma);
+	if (shmem->map_wc) {
 		vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
+		/*
+		 * The pages are plain system memory, so any uncached memory
+		 * type is safe. This lets KVM map them write-combined into a
+		 * guest instead of a cacheable or device type.
+		 */
+		vm_flags_set(vma, VM_ALLOW_ANY_UNCACHED);
+	}
 
 	return 0;
 }
@@ -1054,6 +1123,10 @@ static struct sg_table *drm_gem_shmem_get_pages_sgt_locked(struct drm_gem_shmem_
 
 	if (shmem->sgt)
 		return shmem->sgt;
+
+	/* Purged contents cannot be restored by rebuilding an empty table. */
+	if (shmem->madv < 0)
+		return ERR_PTR(-EINVAL);
 
 	drm_WARN_ON(obj->dev, drm_gem_is_imported(obj));
 

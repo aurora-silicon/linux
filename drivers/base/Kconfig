@@ -182,6 +182,18 @@ config PM_RUNTIME_KUNIT_TEST
 	depends on PM
 	default KUNIT_ALL_TESTS
 
+config PM_WAKEUP_KUNIT_TEST
+	bool "KUnit Tests for PM wakeup IRQ consumption" if !KUNIT_ALL_TESTS
+	depends on KUNIT=y && UML
+	depends on PM_SLEEP && SUSPEND
+	default KUNIT_ALL_TESTS
+	help
+	  This builds KUnit tests for wakeup IRQ consumption during dark-wake
+	  resume, verifying that consuming a single wakeup IRQ preserves any
+	  second wakeup IRQ or non-IRQ wakeup event.
+
+	  If unsure, say N.
+
 config HMEM_REPORTING
 	bool
 	default n
@@ -222,15 +234,6 @@ config DMA_SHARED_BUFFER
 	  APIs extension; the file's descriptor can then be passed on to other
 	  driver.
 
-config DMA_FENCE_TRACE
-	bool "Enable verbose DMA_FENCE_TRACE messages"
-	depends on DMA_SHARED_BUFFER
-	help
-	  Enable the DMA_FENCE_TRACE printks. This will add extra
-	  spam to the console log, but will make it easier to diagnose
-	  lockup related problems for dma-buffers shared across multiple
-	  devices.
-
 config GENERIC_ARCH_TOPOLOGY
 	bool
 	help
@@ -238,13 +241,6 @@ config GENERIC_ARCH_TOPOLOGY
 	  CPU capacity information from DT, usage of such information for
 	  appropriate scaling, sysfs interface for reading capacity values at
 	  runtime.
-
-config GENERIC_ARCH_NUMA
-	bool
-	select NUMA_MEMBLKS
-	help
-	  Enable support for generic NUMA implementation. Currently, RISC-V
-	  and ARM64 use it.
 
 config FW_DEVLINK_SYNC_STATE_TIMEOUT
 	bool "sync_state() behavior defaults to timeout instead of strict"

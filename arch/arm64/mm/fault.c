@@ -9,14 +9,18 @@
 
 #include <linux/acpi.h>
 #include <linux/bitfield.h>
+#include <linux/bpf_defs.h>
+#include <linux/execmem.h>
 #include <linux/extable.h>
 #include <linux/kfence.h>
 #include <linux/signal.h>
 #include <linux/mm.h>
 #include <linux/hardirq.h>
 #include <linux/init.h>
+#include <linux/irqflags.h>
 #include <linux/kasan.h>
 #include <linux/kprobes.h>
+#include <linux/pagewalk.h>
 #include <linux/uaccess.h>
 #include <linux/page-flags.h>
 #include <linux/sched/signal.h>
@@ -30,6 +34,7 @@
 #include <asm/acpi.h>
 #include <asm/bug.h>
 #include <asm/cmpxchg.h>
+#include <asm/ctxr_execmem.h>
 #include <asm/cpufeature.h>
 #include <asm/efi.h>
 #include <asm/exception.h>
@@ -75,6 +80,8 @@ static void data_abort_decode(unsigned long esr)
 		pr_alert("  SF = %lu, AR = %lu\n",
 			 (esr & ESR_ELx_SF) >> ESR_ELx_SF_SHIFT,
 			 (esr & ESR_ELx_AR) >> ESR_ELx_AR_SHIFT);
+		pr_alert("  Xs = %llu\n",
+			 (iss2 & ESR_ELx_Xs_MASK) >> ESR_ELx_Xs_SHIFT);
 	} else {
 		pr_alert("  ISV = 0, ISS = 0x%08lx, ISS2 = 0x%08lx\n",
 			 esr & ESR_ELx_ISS_MASK, iss2);
@@ -86,11 +93,10 @@ static void data_abort_decode(unsigned long esr)
 		 (iss2 & ESR_ELx_TnD) >> ESR_ELx_TnD_SHIFT,
 		 (iss2 & ESR_ELx_TagAccess) >> ESR_ELx_TagAccess_SHIFT);
 
-	pr_alert("  GCS = %ld, Overlay = %lu, DirtyBit = %lu, Xs = %llu\n",
+	pr_alert("  GCS = %ld, Overlay = %lu, DirtyBit = %lu\n",
 		 (iss2 & ESR_ELx_GCS) >> ESR_ELx_GCS_SHIFT,
 		 (iss2 & ESR_ELx_Overlay) >> ESR_ELx_Overlay_SHIFT,
-		 (iss2 & ESR_ELx_DirtyBit) >> ESR_ELx_DirtyBit_SHIFT,
-		 (iss2 & ESR_ELx_Xs_MASK) >> ESR_ELx_Xs_SHIFT);
+		 (iss2 & ESR_ELx_DirtyBit) >> ESR_ELx_DirtyBit_SHIFT);
 }
 
 static void mem_abort_decode(unsigned long esr)
@@ -152,6 +158,9 @@ static void show_pte(unsigned long addr)
 	pr_alert("%s pgtable: %luk pages, %llu-bit VAs, pgdp=%016lx\n",
 		 mm == &init_mm ? "swapper" : "user", mm_page_size(mm) / SZ_1K,
 		 vabits_actual, mm_to_pgd_phys(mm));
+
+	guard(irqsave)();
+
 	pgdp = pgd_offset(mm, addr);
 	pgd = READ_ONCE(*pgdp);
 	pr_alert("[%016lx] pgd=%016llx", addr, pgd_val(pgd));
@@ -165,25 +174,29 @@ static void show_pte(unsigned long addr)
 		if (pgd_none(pgd) || pgd_bad(pgd))
 			break;
 
-		p4dp = p4d_offset_mm(mm, pgdp, addr);
+		p4dp = arm64_mm_alt_granule(mm) ? p4d_offset_mm(mm, pgdp, addr) :
+						  p4d_offset_lockless(pgdp, pgd, addr);
 		p4d = READ_ONCE(*p4dp);
 		pr_cont(", p4d=%016llx", p4d_val(p4d));
 		if (p4d_none_mm(mm, p4d) || p4d_bad_mm(mm, p4d))
 			break;
 
-		pudp = pud_offset_mm(mm, p4dp, addr);
+		pudp = arm64_mm_alt_granule(mm) ? pud_offset_mm(mm, p4dp, addr) :
+						  pud_offset_lockless(p4dp, p4d, addr);
 		pud = READ_ONCE(*pudp);
 		pr_cont(", pud=%016llx", pud_val(pud));
 		if (pud_none(pud) || pud_bad(pud))
 			break;
 
-		pmdp = pmd_offset_mm(mm, pudp, addr);
+		pmdp = arm64_mm_alt_granule(mm) ? pmd_offset_mm(mm, pudp, addr) :
+						  pmd_offset_lockless(pudp, pud, addr);
 		pmd = READ_ONCE(*pmdp);
 		pr_cont(", pmd=%016llx", pmd_val(pmd));
 		if (pmd_none(pmd) || pmd_bad(pmd))
 			break;
 
-		ptep = pte_offset_map_mm(mm, pmdp, addr);
+		ptep = arm64_mm_alt_granule(mm) ? pte_offset_map_mm(mm, pmdp, addr) :
+						  pte_offset_map(&pmd, addr);
 		if (!ptep)
 			break;
 
@@ -424,7 +437,9 @@ static void __do_kernel_fault(unsigned long addr, unsigned long esr,
 		if (esr & ESR_ELx_WNR)
 			msg = "write to read-only memory";
 		else if (is_el1_instruction_abort(esr))
-			msg = "execute from non-executable memory";
+			msg = ctxr_exec_fetch_outside_window(addr) ?
+				"execute from outside the CTXR window" :
+				"execute from non-executable memory";
 		else
 			msg = "read from unreadable memory";
 	} else if (addr < PAGE_SIZE) {
@@ -432,9 +447,12 @@ static void __do_kernel_fault(unsigned long addr, unsigned long esr,
 	} else if (is_pkvm_stage2_abort(esr)) {
 		msg = "access to hypervisor-protected memory";
 	} else {
-		if (esr_fsc_is_translation_fault(esr) &&
-		    kfence_handle_page_fault(addr, esr & ESR_ELx_WNR, regs))
-			return;
+		if (esr_fsc_is_translation_fault(esr)) {
+			if (kfence_handle_page_fault(addr, esr & ESR_ELx_WNR, regs))
+				return;
+			if (bpf_arena_handle_page_fault(addr, esr & ESR_ELx_WNR, regs->pc))
+				return;
+		}
 
 		msg = "paging request";
 	}
@@ -589,6 +607,56 @@ static bool is_invalid_gcs_access(struct vm_area_struct *vma, u64 esr)
 	return false;
 }
 
+/*
+ * A core enforcing the CTXR window refuses EL0 fetches from it with a permission
+ * fault that the page tables don't explain. Nothing can fix that up, so a retry
+ * would fault forever with the task still runnable. A struct-page mapping is
+ * read through its folio; a VM_PFNMAP mapping with no struct page (a driver's
+ * remap_pfn_range() of an image buffer) through follow_pfnmap(). In both the PFN
+ * is accepted only from a user-executable leaf, and only the PFN is compared. A
+ * special VM_MIXEDMAP PTE with no struct page is left to the hardware fault,
+ * which is the real guarantee; this kill is a diagnostic backstop.
+ */
+static bool el0_fetch_refused_by_window(struct mm_struct *mm, unsigned long addr,
+					unsigned long esr, unsigned int mm_flags)
+{
+	struct vm_area_struct *vma;
+	unsigned long pfn = 0;
+
+	if (!is_el0_instruction_abort(esr) || !esr_fsc_is_permission_fault(esr) ||
+	    !execmem_confine_active())
+		return false;
+
+	if (mmap_read_lock_killable(mm))
+		return false;
+
+	vma = vma_lookup(mm, addr);
+	if (vma && (vma->vm_flags & VM_EXEC) && !fault_from_pkey(vma, mm_flags)) {
+		struct follow_pfnmap_args pfnmap = { .vma = vma, .address = addr,
+						     .allow_subpage = true };
+		struct folio_walk fw;
+
+		if (folio_walk_start(&fw, vma, addr, FW_ZEROPAGE)) {
+			if (fw.level == FW_LEVEL_PTE && pte_user_exec(fw.pte))
+				pfn = pte_pfn(fw.pte);
+			folio_walk_end(&fw, vma);
+		} else if ((vma->vm_flags & VM_PFNMAP) &&
+			   !follow_pfnmap_start(&pfnmap)) {
+			if (pte_user_exec(pfn_pte(pfnmap.pfn, pfnmap.pgprot)))
+				pfn = pfnmap.pfn;
+			follow_pfnmap_end(&pfnmap);
+		}
+	}
+	mmap_read_unlock(mm);
+
+	if (!pfn || !execmem_confine_pfn_in_window(pfn))
+		return false;
+
+	pr_warn_ratelimited("%s[%d]: EL0 fetch at %#lx from pfn %#lx refused by the CTXR window, killing it\n",
+			    current->comm, task_pid_nr(current), addr, pfn);
+	return true;
+}
+
 static int __kprobes do_page_fault(unsigned long far, unsigned long esr,
 				   struct pt_regs *regs)
 {
@@ -665,6 +733,11 @@ static int __kprobes do_page_fault(unsigned long far, unsigned long esr,
 	}
 
 	perf_sw_event(PERF_COUNT_SW_PAGE_FAULTS, 1, regs, addr);
+
+	if (el0_fetch_refused_by_window(mm, addr, esr, mm_flags)) {
+		force_fatal_sig(SIGSEGV);
+		return 0;
+	}
 
 	if (!(mm_flags & FAULT_FLAG_USER))
 		goto lock_mmap;

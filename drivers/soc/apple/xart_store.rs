@@ -12,8 +12,9 @@ use crate::shim;
 use kernel::prelude::*;
 
 /// The raw-extent owner opens this whole partition (the iBoot system container,
-/// where the gigalocker lives) and serves the gigalocker window directly.
-pub(crate) const OWNER_PATH: &CStr = c"/dev/disk/by-partlabel/iBootSystemContainer";
+/// where the gigalocker lives) on the internal ANS NVMe disk and serves the
+/// gigalocker window directly.
+pub(crate) const OWNER_LABEL: &CStr = c"iBootSystemContainer";
 
 const BLOCK_SIZE: usize = 0x1000;
 const SLOT_SIZE: usize = 0x9000;
@@ -33,7 +34,7 @@ const CRC: usize = 0x16;
 const REVISION: usize = 0x1a;
 const PAYLOAD: usize = HEADER_SIZE;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Key {
     pub(crate) kind: u8,
     pub(crate) uuid: [u8; 16],
@@ -86,6 +87,12 @@ pub(crate) struct Store {
     malformed_records: usize,
     duplicate_records: usize,
     repaired_records: usize,
+    /// Set with `xart_guard`: refuses writes to records Linux did not create.
+    guard: Option<crate::xart_guard::Guard>,
+    /// Live keys whose reads were delivered to the enclave while this store is
+    /// read-only (initrd bring-up or read-only retry before `finish_attach()`).
+    /// Writable stores leave this empty and forward directly to `guard`.
+    delivered_reads: crate::xart_guard::DeliveredReads,
 }
 
 fn le32(bytes: &[u8], off: usize) -> u32 {
@@ -116,7 +123,7 @@ impl Store {
     /// an override of it. Writes additionally require a single-owner extent
     /// with no snapshots or pending revert, checked on the same block handle.
     pub(crate) fn open_owner(writes_enabled: bool, start_sector: u64) -> Result<Store> {
-        let file = shim::StoreFile::open_block(OWNER_PATH, writes_enabled)?;
+        let file = shim::StoreFile::open_internal_block(OWNER_LABEL, writes_enabled)?;
         let base = crate::xart_apfs::locate(&file, writes_enabled)?;
         if start_sector != 0 {
             if start_sector.checked_mul(512).ok_or(EINVAL)? != base {
@@ -180,6 +187,8 @@ impl Store {
             malformed_records: 0,
             duplicate_records: 0,
             repaired_records: 0,
+            guard: None,
+            delivered_reads: crate::xart_guard::DeliveredReads::new(),
         };
         store.scan()?;
         // Serving an empty or unrelated 6 MiB mapping is the failure mode that
@@ -306,7 +315,7 @@ impl Store {
         self.file.sync()
     }
 
-    pub(crate) fn read(&mut self, key: &Key) -> Result<Option<KVec<u8>>> {
+    fn read_record(&self, key: &Key) -> Result<Option<KVec<u8>>> {
         if !valid_key(key) {
             return Err(EINVAL);
         }
@@ -340,12 +349,49 @@ impl Store {
         Ok(Some(value))
     }
 
+    pub(crate) fn read(&self, key: &Key) -> Result<Option<KVec<u8>>> {
+        self.read_record(key)
+    }
+
+    pub(crate) fn note_read_delivered(&mut self, key: &Key) {
+        if !self.writes_enabled {
+            let live = self.find(key).is_some();
+            self.delivered_reads.record(key, live);
+        }
+        if let Some(guard) = self.guard.as_mut() {
+            guard.note_read(key);
+        }
+    }
+
+    /// Returns and clears the keys whose reads were delivered through this
+    /// read-only store, so `finish_attach()` can hand them to the reopened store.
+    pub(crate) fn take_delivered_reads(&mut self) -> crate::xart_guard::DeliveredReads {
+        self.delivered_reads.take()
+    }
+
+    /// Replays keys whose reads were delivered before this store was reopened.
+    /// Writable stores forward directly to `guard` (no-op when unguarded) and
+    /// never populate `delivered_reads`; read-only fallback stores retain live
+    /// keys for a later `finish_attach()` retry.
+    pub(crate) fn replay_delivered_reads(&mut self, prior: &crate::xart_guard::DeliveredReads) {
+        for key in prior.as_slice() {
+            self.note_read_delivered(key);
+        }
+    }
+
     pub(crate) fn write(&mut self, key: &Key, value: &[u8]) -> Result<()> {
         if !self.writes_enabled {
             return Err(EROFS);
         }
         if !valid_key(key) || value.is_empty() || value.len() > MAX_VALUE {
             return Err(EINVAL);
+        }
+
+        if let Some(guard) = self.guard.as_mut() {
+            guard.check(key, true)?;
+            if let Some(why) = guard.take_save_previous() {
+                self.save_previous(key, why)?;
+            }
         }
 
         let old = self.find(key);
@@ -385,6 +431,34 @@ impl Store {
         Ok(())
     }
 
+    /// Saves the current value of `key` before the guard lets the enclave
+    /// rewrite it, and logs the rewrite. Refuses it when that fails.
+    fn save_previous(&mut self, key: &Key, why: crate::xart_guard::Rewrite) -> Result<()> {
+        let saved = match self.read_record(key) {
+            Ok(Some(value)) => crate::xart_guard::save_previous(key, &value),
+            Ok(None) => Err(ENOENT),
+            Err(e) => Err(e),
+        };
+        match saved {
+            Ok(()) => {
+                pr_notice_ratelimited!(
+                    "xART guard: allowed one rewrite of kind-{} record {} {}; its previous value is in {}\n",
+                    key.kind,
+                    crate::xart_guard::Id(&key.uuid),
+                    why.describe(),
+                    crate::xart_guard::PREVIOUS_PATH
+                );
+                Ok(())
+            }
+            Err(e) => {
+                if let Some(guard) = self.guard.as_mut() {
+                    guard.refuse_unsaved(key, why, e);
+                }
+                Err(EPERM)
+            }
+        }
+    }
+
     pub(crate) fn delete(&mut self, key: &Key) -> Result<bool> {
         if !valid_key(key) {
             return Err(EINVAL);
@@ -395,16 +469,58 @@ impl Store {
         if !self.writes_enabled {
             return Err(EROFS);
         }
+        if let Some(guard) = self.guard.as_mut() {
+            guard.check(key, false)?;
+        }
         self.delete_slot(idx)?;
         self.slots[idx] = Slot::FREE;
         self.valid_records = self.slots.iter().filter(|slot| slot.used).count();
         Ok(true)
     }
 
-    /// Whether this store accepts writes: `xart_writes=1` and APFS proved the
-    /// extent writable.
+    /// Whether this store accepts writes: it was opened for writing (every
+    /// open but the key-store-only initrd phase's) and APFS proved the extent
+    /// writable.
     pub(crate) fn writes_enabled(&self) -> bool {
         self.writes_enabled
+    }
+
+    /// Every live record's key, for the guard's view of what predates it.
+    pub(crate) fn live_keys(&self) -> Result<KVec<Key>> {
+        let mut keys = KVec::new();
+        for slot in self.slots.iter().filter(|slot| slot.used) {
+            keys.push(slot.key, GFP_KERNEL)?;
+        }
+        Ok(keys)
+    }
+
+    /// From now on, refuses the enclave's writes to records Linux did not
+    /// create. See [`crate::xart_guard`].
+    pub(crate) fn set_guard(&mut self, level: u8) -> Result<()> {
+        let keys = self.live_keys()?;
+        let mut guard = crate::xart_guard::Guard::open(level, keys);
+        let prior = self.delivered_reads.take();
+        guard.note_reads(prior.as_slice());
+        self.guard = Some(guard);
+        Ok(())
+    }
+
+    /// Entries in the guard's list now, or `None` without a guarded list.
+    pub(crate) fn guard_listed_now(&self) -> Option<u64> {
+        self.guard.as_ref().and_then(|guard| guard.listed_now())
+    }
+
+    /// Entries in the guard's list at load, or `None` without a guarded list.
+    pub(crate) fn guard_listed_at_load(&self) -> Option<u64> {
+        self.guard.as_ref().and_then(|guard| guard.listed_at_load())
+    }
+
+    /// The guard's effective level and whether its list was loaded, or
+    /// `None` when no guard runs.
+    pub(crate) fn guard_state(&self) -> Option<(u8, bool)> {
+        self.guard
+            .as_ref()
+            .map(|guard| (guard.effective_level(), guard.list_loaded()))
     }
 
     /// Byte offset of the APFS-resolved gigalocker extent in the container.

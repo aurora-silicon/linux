@@ -130,6 +130,9 @@ enum fp_type {
 	FP_STATE_SVE,
 };
 
+struct arm64_sve_state;		/* Opaque type */
+struct arm64_sme_state;		/* Opaque type */
+
 struct cpu_context {
 	unsigned long x19;
 	unsigned long x20;
@@ -145,6 +148,8 @@ struct cpu_context {
 	unsigned long sp;
 	unsigned long pc;
 };
+
+struct apple_amx_state;
 
 struct thread_struct {
 	struct cpu_context	cpu_context;	/* cpu context */
@@ -164,8 +169,8 @@ struct thread_struct {
 
 	enum fp_type		fp_type;	/* registers FPSIMD or SVE? */
 	unsigned int		fpsimd_cpu;
-	void			*sve_state;	/* SVE registers, if any */
-	void			*sme_state;	/* ZA and ZT state, if any */
+	struct arm64_sve_state	*sve_state;	/* SVE registers, if any */
+	struct arm64_sme_state	*sme_state;	/* ZA and ZT state, if any */
 	unsigned int		vl[ARM64_VEC_MAX];	/* vector length */
 	unsigned int		vl_onexec[ARM64_VEC_MAX]; /* vl after next exec */
 	unsigned long		fault_address;	/* fault info */
@@ -201,6 +206,12 @@ struct thread_struct {
 #endif
 #ifdef CONFIG_ARM64_ACTLR_STATE
 	u64			actlr;
+#endif
+#ifdef CONFIG_ARM64_APPLE_X86_FP
+	u64			afpcr;		/* AFPCR_EL0 while EnAFP is set */
+#endif
+#ifdef CONFIG_ARM64_APPLE_AMX
+	struct apple_amx_state	*amx;		/* NULL until first AMX use */
 #endif
 };
 
@@ -264,7 +275,7 @@ static inline void task_set_sve_vl_onexec(struct task_struct *task,
 
 #define SCTLR_USER_MASK                                                        \
 	(SCTLR_ELx_ENIA | SCTLR_ELx_ENIB | SCTLR_ELx_ENDA | SCTLR_ELx_ENDB |   \
-	 SCTLR_EL1_TCF0_MASK)
+	 SCTLR_EL1_TCF0_MASK | SCTLR_EL1_TCSO0_MASK)
 
 static inline void arch_thread_struct_whitelist(unsigned long *offset,
 						unsigned long *size)
@@ -419,6 +430,45 @@ extern void __init minsigstksz_setup(void);
 #include <asm/fpsimd.h>
 
 /* Userspace interface for PR_S[MV]E_{SET,GET}_VL prctl()s: */
+#ifdef CONFIG_ARM64_APPLE_X86_FLAGS
+int apple_x86_flags_get(void);
+int apple_x86_flags_set(unsigned long val);
+#define AURORA_GET_X86_FLAGS()		apple_x86_flags_get()
+#define AURORA_SET_X86_FLAGS(arg)	apple_x86_flags_set(arg)
+#endif
+
+#ifdef CONFIG_ARM64_APPLE_X86_FP
+int apple_x86_fp_get(void);
+int apple_x86_fp_set(unsigned long val);
+bool apple_afp_enabled(struct task_struct *t);
+u64 apple_afp_read_afpcr(struct task_struct *t);
+void apple_afp_write_afpcr(struct task_struct *t, u64 afpcr);
+#define AURORA_GET_X86_FP()		apple_x86_fp_get()
+#define AURORA_SET_X86_FP(arg)		apple_x86_fp_set(arg)
+#else
+static inline bool apple_afp_enabled(struct task_struct *t)
+{
+	return false;
+}
+#endif
+
+#ifdef CONFIG_ARM64_APPLE_FP_PRESERVE
+int apple_fp_preserve_get(void);
+int apple_fp_preserve_set(unsigned long val);
+#define AURORA_GET_FP_PRESERVE()	apple_fp_preserve_get()
+#define AURORA_SET_FP_PRESERVE(arg)	apple_fp_preserve_set(arg)
+#endif
+
+#ifdef CONFIG_ARM64_APPLE_AMX
+int apple_amx_get(void);
+#define AURORA_GET_AMX()		apple_amx_get()
+#endif
+
+#ifdef CONFIG_ARM64_TPIDRRO_CPU
+int arch_prctl_get_tpidrro_cpu(void);
+#define GET_TPIDRRO_CPU()		arch_prctl_get_tpidrro_cpu()
+#endif
+
 #define SVE_SET_VL(arg)	sve_set_current_vl(arg)
 #define SVE_GET_VL()	sve_get_current_vl()
 #define SME_SET_VL(arg)	sme_set_current_vl(arg)

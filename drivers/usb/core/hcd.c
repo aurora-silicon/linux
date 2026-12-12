@@ -446,7 +446,8 @@ rh_string(int id, struct usb_hcd const *hcd, u8 *data, unsigned len)
 
 
 /* Root hub control transfers execute synchronously */
-static int rh_call_control (struct usb_hcd *hcd, struct urb *urb)
+static int rh_call_control(struct usb_hcd *hcd,
+		struct urb *urb, gfp_t mem_flags)
 {
 	struct usb_ctrlrequest *cmd;
 	u16		typeReq, wValue, wIndex, wLength;
@@ -481,8 +482,8 @@ static int rh_call_control (struct usb_hcd *hcd, struct urb *urb)
 	 * tbuf should be at least as big as the
 	 * USB hub descriptor.
 	 */
-	tbuf_size =  max_t(u16, sizeof(struct usb_hub_descriptor), wLength);
-	tbuf = kzalloc(tbuf_size, GFP_KERNEL);
+	tbuf_size = max_t(u16, sizeof(struct usb_hub_descriptor), wLength);
+	tbuf = kzalloc(tbuf_size, mem_flags);
 	if (!tbuf) {
 		status = -ENOMEM;
 		goto err_alloc;
@@ -807,12 +808,13 @@ static int rh_queue_status (struct usb_hcd *hcd, struct urb *urb)
 	return retval;
 }
 
-static int rh_urb_enqueue (struct usb_hcd *hcd, struct urb *urb)
+static int rh_urb_enqueue(struct usb_hcd *hcd,
+		struct urb *urb, gfp_t mem_flags)
 {
 	if (usb_endpoint_xfer_int(&urb->ep->desc))
 		return rh_queue_status (hcd, urb);
 	if (usb_endpoint_xfer_control(&urb->ep->desc))
-		return rh_call_control (hcd, urb);
+		return rh_call_control(hcd, urb, mem_flags);
 	return -EINVAL;
 }
 
@@ -1533,7 +1535,7 @@ int usb_hcd_submit_urb (struct urb *urb, gfp_t mem_flags)
 	 */
 
 	if (is_root_hub(urb->dev)) {
-		status = rh_urb_enqueue(hcd, urb);
+		status = rh_urb_enqueue(hcd, urb, mem_flags);
 	} else {
 		status = map_urb_for_dma(hcd, urb, mem_flags);
 		if (likely(status == 0)) {
@@ -2278,7 +2280,9 @@ int hcd_bus_suspend(struct usb_device *rhdev, pm_message_t msg)
 		usb_set_device_state(rhdev, USB_STATE_SUSPENDED);
 		hcd->state = HC_STATE_SUSPENDED;
 
-		if (!PMSG_IS_AUTO(msg))
+		/* A suspend after a raced autoresume finds them released already. */
+		if (!PMSG_IS_AUTO(msg) &&
+		    !test_and_set_bit(HCD_FLAG_PHY_SUSPENDED, &hcd->flags))
 			usb_phy_roothub_suspend(hcd->self.sysdev,
 						hcd->phy_roothub);
 
@@ -2319,11 +2323,12 @@ int hcd_bus_resume(struct usb_device *rhdev, pm_message_t msg)
 		return 0;
 	}
 
-	if (!PMSG_IS_AUTO(msg)) {
+	if (!PMSG_IS_AUTO(msg) && test_bit(HCD_FLAG_PHY_SUSPENDED, &hcd->flags)) {
 		status = usb_phy_roothub_resume(hcd->self.sysdev,
 						hcd->phy_roothub);
 		if (status)
 			return status;
+		clear_bit(HCD_FLAG_PHY_SUSPENDED, &hcd->flags);
 	}
 
 	if (!hcd->driver->bus_resume)
@@ -2366,7 +2371,11 @@ int hcd_bus_resume(struct usb_device *rhdev, pm_message_t msg)
 		}
 	} else {
 		hcd->state = old_state;
-		usb_phy_roothub_suspend(hcd->self.sysdev, hcd->phy_roothub);
+		/* Only release what this resume took: an autoresume took nothing. */
+		if (!PMSG_IS_AUTO(msg)) {
+			usb_phy_roothub_suspend(hcd->self.sysdev, hcd->phy_roothub);
+			set_bit(HCD_FLAG_PHY_SUSPENDED, &hcd->flags);
+		}
 		dev_dbg(&rhdev->dev, "bus %s fail, err %d\n",
 				"resume", status);
 		if (status != -ESHUTDOWN)
@@ -2805,10 +2814,10 @@ int usb_add_hcd(struct usb_hcd *hcd,
 	struct usb_hcd *shared_hcd;
 	int skip_phy_initialization;
 
-	if (usb_hcd_is_primary_hcd(hcd))
-		skip_phy_initialization = hcd->skip_phy_initialization;
-	else
-		skip_phy_initialization = hcd->primary_hcd->skip_phy_initialization;
+	/* A shared HCD skips its PHYs when it or its primary HCD asks for it. */
+	skip_phy_initialization = hcd->skip_phy_initialization;
+	if (!usb_hcd_is_primary_hcd(hcd))
+		skip_phy_initialization |= hcd->primary_hcd->skip_phy_initialization;
 
 	if (!skip_phy_initialization) {
 		if (usb_hcd_is_primary_hcd(hcd)) {
@@ -3082,8 +3091,16 @@ void usb_remove_hcd(struct usb_hcd *hcd)
 	usb_deregister_bus(&hcd->self);
 	hcd_buffer_destroy(hcd);
 
-	usb_phy_roothub_power_off(hcd->phy_roothub);
-	usb_phy_roothub_exit(hcd->phy_roothub);
+	/*
+	 * A root hub whose resume failed still has its PHYs released by the suspend,
+	 * powered off and, without wakeup, exited too. Don't release them twice.
+	 */
+	if (!test_bit(HCD_FLAG_PHY_SUSPENDED, &hcd->flags)) {
+		usb_phy_roothub_power_off(hcd->phy_roothub);
+		usb_phy_roothub_exit(hcd->phy_roothub);
+	} else if (device_may_wakeup(hcd->self.sysdev)) {
+		usb_phy_roothub_exit(hcd->phy_roothub);
+	}
 
 	usb_put_invalidate_rhdev(hcd);
 	hcd->flags = 0;

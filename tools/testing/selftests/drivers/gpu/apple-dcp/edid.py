@@ -2,7 +2,7 @@
 # Copyright 2026 Ryan Murray
 """Actual native EDID admission, service epochs, stale replies and RX progress."""
 from pathlib import Path
-from common import block, source_defines
+from common import block, source_defines, apple_function, internal_inline, firmware_lineage
 
 def rebind(root):
     base = root / 'drivers/gpu/drm/apple'
@@ -45,10 +45,16 @@ static void bitmap_release_region(unsigned long *p,unsigned int bit,int order) {
 #define cpu_to_le32(x) (x)
 #define dev_warn(...) ((void)0)
 #define dev_err(...) do { diagnostic_errors++; } while (0)
+#define dev_dbg(dev,fmt,...) do { if(!strcmp(fmt,"DCPAVSERV: legacy EDID service published\n")) legacy_publishes++; } while (0)
 #define dev_info(...) do { diagnostic_information++; } while (0)
+#define dev_info_ratelimited(...) do { diagnostic_information++; } while (0)
 
-static unsigned diagnostic_errors,diagnostic_information;
+static unsigned diagnostic_errors,diagnostic_information,legacy_publishes;
 #define DCP_FIRMWARE_H17P 17
+/* The T6030 14.7 backend never matches these H17P scenarios. */
+#define DCP_FIRMWARE_V_14_7 (DCP_FIRMWARE_H17P + 1)
+#define DCP_FIRMWARE_V_14_7_TEMPLATE (DCP_FIRMWARE_H17P + 2)
+#define DCP_FIRMWARE_V_27_0 (DCP_FIRMWARE_H17P + 3)
 #define EPIC_TYPE_NOTIFY 0
 #define EPIC_CAT_REPORT 0
 #define max(a,b) ((a)>(b)?(a):(b))
@@ -56,13 +62,19 @@ static unsigned diagnostic_errors,diagnostic_information;
 #define trace_dcpavserv_init(...) ((void)0)
 #define dma_rmb() ((void)0)
 #define DRM_CONNECTOR_REGISTERED 1
+#define SYSTEM_ENDPOINT 0x20
+#define DISP0_ENDPOINT 0x23
+#define DPAVSERV_ENDPOINT 0x28
 #define DPAVSERV_ENDPOINT_V2 0x2a
+#define AV_AUDIO_ENDPOINT_DESKTOP 0x2b
 #define DCP_IOMFB_METHODS_H17P_EXTERNAL 2
+#define DCP_IOMFB_METHODS_H17G 7
 #define EPIC_SUBTYPE_STD_SERVICE 0xc0
 #define EPIC_SUBTYPE_ANNOUNCE_H17P 0x11
 #define to_platform_device(x) (x)
 #define ERR_PTR(x) ((void *)(intptr_t)(x))
 #define IS_ERR(x) ((uintptr_t)(x)>(uintptr_t)-4096)
+#define IS_ERR_OR_NULL(p) (!(p) || IS_ERR(p))
 #define lockdep_assert_held(p) assert(*(p))
 static bool *hpd_lock,*av_lock;
 static void mutex_lock(bool *p) { if(p==hpd_lock) assert(!*av_lock);assert(!*p);*p=true; }
@@ -72,30 +84,51 @@ static void reinit_completion(int *p) { *p=0; }
 static void schedule_work(unsigned int *p) { (*p)++; }
 struct work_struct { bool pending; };
 static bool queue_work(void *wq,struct work_struct *w) { assert(wq);bool fresh=!w->pending;w->pending=true;return fresh; }
+/* Only the 14.7 external role queues the AV client close; these providers never do. */
+static bool __attribute__((unused)) cancel_work_sync(struct work_struct *w) { bool queued=w->pending;assert(!queued);return queued; }
 struct apple_dcp;struct apple_dcp_afkep;struct apple_epic_service;
 void afk_service_retry(struct apple_dcp_afkep *ep);
-struct apple_epic_service_ops { char name[32];bool reusable,optional;void (*init)(struct apple_epic_service *,const char *,const char *,s64);int (*prepare)(struct apple_epic_service *,const char *,const char *,s64);int (*revalidate)(struct apple_epic_service *,const char *,const char *,s64);void (*teardown)(struct apple_epic_service *); };
-struct epic_cmd_info { u16 tag;u8 type;size_t reply_length;void *rxbuf,*txbuf;dma_addr_t rxbuf_dma,txbuf_dma;size_t rxlen,txlen;u32 retcode;bool done,free_on_ack;int *completion; };
+/* open_later: a firmware 27 panel service that sends its own OPEN; none is here. */
+struct apple_epic_service_ops { char name[32];bool reusable,optional,open_later,singleton;bool (*held)(struct apple_epic_service *);void (*init)(struct apple_epic_service *,const char *,const char *,s64);int (*prepare)(struct apple_epic_service *,const char *,const char *,s64);int (*revalidate)(struct apple_epic_service *,const char *,const char *,s64);void (*init_props)(struct apple_epic_service *,s64,const void *,size_t);void (*teardown)(struct apple_epic_service *); };
+/* AFK_TICKET */
+struct epic_cmd_info { u16 tag;u8 type;size_t reply_length,reply_len;bool reply_len_valid;void *rxbuf,*txbuf;dma_addr_t rxbuf_dma,txbuf_dma;size_t rxlen,txlen;u64 tx_end;u32 retcode;bool done,free_on_ack,keep_on_abort;int *completion;bool *aborted;struct afk_ticket *ticket;u32 ticket_seq;bool service_call,require_full_reply;u16 service_group;u32 service_command; };
 struct apple_epic_service {
     struct apple_dcp_afkep *ep;const struct apple_epic_service_ops *ops;
-    bool lock,enabled,torndown;unsigned int users;u32 channel;u8 cmd_tag;
+    bool lock,enabled,torndown,defer_start,started;unsigned int users;u32 channel;u8 cmd_tag;
+    u8 last_slot;
     unsigned long cmd_map[1];struct epic_cmd_info cmds[MAX_PENDING_CMDS];
     struct { u64 generation,epoch; } admission;void *cookie;
     bool pending_open;const char *pending_name,*pending_class;s64 pending_unit;
 };
-struct apple_dcp_afkep { u8 *command_tags;bool lock,stopping;void *wq;struct work_struct service_work;struct apple_dcp *dcp;const struct apple_epic_service_ops *ops;bool wire_v2,inline_v2,match_epic_name;u32 endpoint;unsigned int num_channels;struct apple_epic_service services[AFK_MAX_CHANNEL]; };
+/* v27_closed_teardown: set only by a J714s firmware 27 sleep; j516s_panel_service only by a T6030 one. */
+#define wake_up_all(q) ((void)(q))
+struct apple_dcp_afkep { u8 *command_tags;bool lock,stopping;void *wq;struct work_struct service_work;int compact_orphan_wq;unsigned int *late_reply_work;struct apple_dcp *dcp;const struct apple_epic_service_ops *ops,*unmatched_ops;bool wire_v2,inline_v2,match_epic_name,v27_closed_teardown,j516s_panel_service;u32 endpoint;unsigned int num_channels;int service_wq;struct apple_epic_service services[AFK_MAX_CHANNEL]; };
 struct apple_connector { void *dcp;bool connected,edid_invalidation_pending;struct { int registration_state; } base;unsigned int hotplug_wq; };
 struct apple_dcp {
-    void *dev;int fw_compat;struct apple_dcp_afkep *dcpavservep;struct apple_connector *connector;
+    void *dev;int fw_compat;struct apple_dcp_afkep *dcpavservep,*dptxep;struct apple_connector *connector;
+    void *desktop;
     bool external_physically_absent,hpd_mutex,quiescing,typec_cable_connected;u64 typec_generation;unsigned int nr_modes;
-    struct { int iomfb_method_profile; } hw;
-    struct { bool lock,enabled;u64 epoch;int enable_completion;struct apple_epic_service *service; } dcpavserv;
+    struct { int iomfb_method_profile,firmware_compat; bool fw_14_7_endpoints,afk_announced_names,afk_name_fallback; unsigned int num_dptx_ports; unsigned char dptx_endpoint; } hw; bool ext_dead,external_native;
+    struct { bool lock,enabled;u64 epoch;int enable_completion;struct apple_epic_service *service,*opened;
+             u64 opened_epoch,close_gen,terminated_epoch,close_epoch;bool opening,late_notify;struct work_struct close_wq; } dcpavserv;
+    /* A J714s firmware 27 processor's: this one is not. */
+    bool v27_j714s, v27_sleep_transport; struct apple_dcp_afkep *sleep_v27_ep[0x20], *panelav[0x20];
+    enum { DCP_V27_TX_LIVE, DCP_V27_TX_REPLIES, DCP_V27_TX_PANEL_OPEN } sleep_v27_closed;
+    /* Not a dcpext and no external output: none of these scenarios is an external processor. */
+    bool dcpext; bool ext26_services_open,ext26_client_open,ext26_edid_tried; unsigned int nr_typec_routes; void *fixed_phy;
 };
-struct epic_cmd { u32 retcode;u64 rxbuf,txbuf;u32 rxlen,txlen; };
+/* The rebind cases exercise the retained EDID service, not ext26 routing. */
+static bool dcp_is_ext26(const struct apple_dcp *dcp) { (void)dcp; return false; }
+#define DPTX_ENDPOINT_V2 0x2c
+'''+internal_inline(root,'dcp_fw_is_14_7')+internal_inline(root,'dcp_is_v14_7_external')+internal_inline(root,'dcp_is_v27_external')+r'''struct epic_cmd { u32 retcode;u64 rxbuf,txbuf;u32 rxlen,txlen; };
 static unsigned int dma_frees,opens;
+
+static void dcp_hdr_service_bind(struct apple_epic_service *s) { (void)s; }
+static void dcp_hdr_service_unbind(struct apple_epic_service *s) { (void)s; }
 
 static int open_error,open_action;
 void dpavservep_detach(struct apple_dcp *dcp);
+static void afk_recv_handle_teardown(struct apple_dcp_afkep *ep, u32 channel);
 static void inject_owner(struct apple_dcp_afkep *ep,u32 pending_channel);
 static void dma_free_coherent(void *dev,size_t size,void *p,dma_addr_t address)
 { (void)dev;assert(size && (uintptr_t)p==address);free(p);dma_frees++; }
@@ -128,6 +161,8 @@ struct item { const char *key,*value; s64 integer; };
 struct dcp_parse_ctx { struct item *items;unsigned int count,index;bool key; };
 struct iterator { struct dcp_parse_ctx *handle;unsigned int idx,len; };
 #define kfree(p) free((void *)(p))
+#define GFP_KERNEL 0
+#define kstrdup(s,f) strdup(s)
 #define PTR_ERR(p) ((int)(intptr_t)(p))
 static struct item announcement_items[3];
 static int parse(u8 *p,size_t n,struct dcp_parse_ctx *ctx)
@@ -151,16 +186,24 @@ static int skip(struct dcp_parse_ctx *h) { assert(!h->key);h->index++;h->key=tru
            function('afk.h','static inline bool afk_service_matches('),function('afk.h','static inline bool afk_service_reclaimable('),
            function('afk.h','static inline bool\nafk_service_reinit('),function('afk.h','static inline void afk_service_discard('),
            function('afk.h','static inline void afk_service_publish('),
-           function('epic/dpavservep.c','static void dcpavserv_notify_edid('),function('epic/dpavservep.c','static bool dcpavserv_identity('),
-           function('epic/dpavservep.c','static bool dcpavserv_admission_current('),function('epic/dpavservep.c','static int dcpavserv_prepare('),
+           function('epic/dpavservep.c','static void dcpavserv_notify_edid('),function('epic/dpavservep.c','static bool dcpavserv_hdr_class('),function('epic/dpavservep.c','static bool dcpavserv_identity('),
+           '/* These scenarios model a Type-C output (dcp-fabric.c decides it in the driver). */\nstatic bool dcp_is_typec_output(struct apple_dcp *d) { (void)d; return true; }\n'+function('epic/dpavservep.c','static bool dcpavserv_admission_current('),function('epic/dpavservep.c','static int dcpavserv_prepare('),
            function('epic/dpavservep.c','static int dcpavserv_revalidate('),function('epic/dpavservep.c','static void dcpavserv_init('),function('epic/dpavservep.c','static void dcpavserv_invalidate_edid('),
            function('epic/dpavservep.c','static void dcpavserv_teardown('),function('epic/dpavservep.c','void dpavservep_detach('),
+           '/* These scenarios have no HDCP channel, as dcp-hdcp-drv.h is without CONFIG_DRM_APPLE_HDCP. */\n'
+           'static const struct apple_epic_service_ops *dcp_hdcp_match_service(struct apple_dcp_afkep *ep, const char *name, bool cut)\n'
+           '{ (void)ep; (void)name; (void)cut; return NULL; }\n',
            function('afk.c','static const struct apple_epic_service_ops *\nafk_match_service('),
            function('afk.c','static struct apple_epic_service *afk_epic_find_service('),
-           function('afk.c','static void afk_discard_pending_open('),function('afk.c','static void afk_retry_service_init('),function('afk.c','static void afk_service_worker('),function('afk.c','static void afk_recv_handle_init('),
+           function('afk.h','static inline bool afk_service_retired('),function('afk.h','static inline void afk_service_abort_waiters_locked('),function('afk.h','static inline void afk_service_abort_waiters('),function('afk.h','static inline bool afk_service_supersede('),function('afk.h','static inline bool afk_service_held('),function('afk.c','static bool afk_epic_channel_retired('),
+           function('afk.c','static void afk_discard_pending_open('),function('afk.c','static void afk_retry_service_init('),function('afk.c','static void afk_service_worker('),function('dcp-internal.h','static inline bool dcp_has_external_output('),function('afk.c','static void afk_recv_handle_init('),
            function('epic/dpavservep.c','static int dcpdpserv_prepare('),
            function('epic/dpavservep.c','static void dcpdpserv_teardown('),function('afk.c','static void afk_recv_handle_teardown('),
-           function('afk.c','static void afk_recv_handle_reply('),function('afk.c','static void afk_v2_receive(')]
+           function('afk.c','static void afk_ticket_set('),function('afk.c','static enum afk_ticket_state\nafk_late_ticket_state('),function('afk.c','static void afk_recv_handle_reply(')]
+    # A firmware 27 panel's AV service closes as the H17P one does.
+    if 'static bool afk_is_panelav(' in (base/'afk.c').read_text():
+        parts.append(function('afk.c','static bool afk_is_panelav('))
+    parts.append(function('afk.c','static void afk_v2_receive('))
     suffix=r'''
 static struct apple_dcp d;
 static struct apple_dcp_afkep ep;
@@ -258,7 +301,7 @@ static void repeated_announcements(void)
     for(unsigned int variant=0;variant<2;variant++) {
         const char *provider=variant?native_class:class;
         assert(!prepare(0,0,name,provider));assert(!prepare(65536,65536,name,provider));
-        assert(!prepare(13,-1,name,provider));assert(!prepare(13,0,name,provider));
+        assert(!prepare(13,-1,name,provider));if(!variant)assert(!prepare(13,0,name,provider));
         assert(!prepare(13,1,name,provider));assert(!prepare(13,13,NULL,provider));
         assert(!prepare(13,13,"dcpdp-service-epic",provider));
         announce(13,"wrong-compartment",provider,13);assert(opens==before && !d.dcpavserv.service);
@@ -270,6 +313,26 @@ static void repeated_announcements(void)
         const char *forged[]={"DCPDP13ServiceExtra","dcpdp13service","AppleDCPDP2HDMIExtra","unrelated-provider"};
         announce(13,name,forged[variant],13);assert(opens==before && !d.dcpavserv.service);
     }
+    /*
+     * AFKV2 on the classic DPAV endpoint: the M3/M4 Air external DCPs announce
+     * DCPDP13Service with EPICUnit 0 and a dynamic interface-id. Only that
+     * generic class (and the MCDP29xx converters) is admitted there.
+     */
+    ep.endpoint=0x28;
+    assert(!prepare(1,1,name,native_class));assert(!prepare(5,5,name,native_class));
+    assert(!prepare(0,0,name,native_class));assert(!prepare(65536,0,name,native_class));
+    assert(!prepare(5,0,"dcpdp-service-epic",native_class));assert(!prepare(5,0,name,"unrelated-provider"));
+    for(u32 channel=1;channel<=13;channel+=4) {
+        struct apple_epic_service *s=prepare(channel,0,name,native_class);
+        assert(s && "EPICUnit-0 DCPDP13Service must be admitted");afk_service_discard(s);
+        s=prepare(channel,0,name,"DCPDP2XService");
+        assert(s && "EPICUnit-0 DCPDP2XService must be admitted");afk_service_discard(s);
+        assert(!prepare(channel,1,name,"DCPDP2XService") && "nonzero unit DCPDP2XService stays refused");
+        assert(!prepare(channel,0,name,class) && "AppleDCPDP2HDMI stays refused on 0x28");
+    }
+    ep.endpoint=0x2c;assert(!prepare(5,0,name,native_class));ep.endpoint=0x2a;
+    struct apple_epic_service *usbc=prepare(5,0,name,native_class); /* M4 Pro USB-C: unit 0 */
+    assert(usbc);afk_service_discard(usbc);assert(!prepare(5,0,name,"AppleDCPDP2HDMI"));assert(!prepare(5,1,name,native_class));
     assert(!prepare(13,13,name,NULL));
     open_error=-EIO;announce(13,name,native_class,13);assert(opens==++before && !d.dcpavserv.service);open_error=0;
     for(unsigned int window=0;window<5;window++) {
@@ -339,9 +402,18 @@ static void repeated_announcements(void)
     dpavservep_detach(&d);afk_service_publish(legacy);dcpavserv_init(legacy,name,native_class,0);
     assert(!d.dcpavserv.service && legacy->torndown);
     legacy=prepare(13,0,name,native_class);assert(legacy);
-    d.typec_generation++;afk_service_publish(legacy);dcpavserv_init(legacy,name,native_class,0);
+    legacy_publishes=0;d.typec_generation++;afk_service_publish(legacy);dcpavserv_init(legacy,name,native_class,0);
+    assert(legacy_publishes==1);
     assert(d.dcpavserv.service==legacy && legacy->users==1);dpavservep_detach(&d);
     assert(dcpdpserv_prepare(legacy,"dcpdp-service-epic",native_class,0)==0);
+    /* After a legacy start without a sink the first announcement re-probes once; a later one (resume) does not. */
+    unsigned int probes=con.hotplug_wq;
+    legacy=prepare(13,0,name,native_class);assert(legacy);
+    d.dcpavserv.late_notify=true;d.typec_generation++;afk_service_publish(legacy);dcpavserv_init(legacy,name,native_class,0);
+    assert(d.dcpavserv.service==legacy && !d.dcpavserv.late_notify && con.hotplug_wq==probes+1);dpavservep_detach(&d);
+    legacy=prepare(13,0,name,native_class);assert(legacy);probes=con.hotplug_wq; /* detach may queue its own probe */
+    d.typec_generation++;afk_service_publish(legacy);dcpavserv_init(legacy,name,native_class,0);
+    assert(d.dcpavserv.service==legacy && con.hotplug_wq==probes);dpavservep_detach(&d);
     ep.wire_v2=true;ep.endpoint=0x2a;d.external_physically_absent=false;
     announce(U16_MAX,name,native_class,U16_MAX);assert(d.dcpavserv.service && d.dcpavserv.service->channel==U16_MAX);
     dpavservep_detach(&d);
@@ -447,6 +519,45 @@ static void optional_admission_controls(void)
     memset(ep.services,0,sizeof(ep.services));ep.num_channels=AFK_MAX_CHANNEL;ep.ops=announcement_ops;
     puts("PASS optional absence remains closed; required unsupported and genuine optional failures remain errors");
 }
+static struct apple_epic_service *singleton_owner;
+/* As av_audiosrv_init(): the owner pins the new instance and lets go of the old one. */
+static void singleton_init(struct apple_epic_service *s,const char *n,const char *c,s64 u)
+{
+    struct apple_epic_service *old=singleton_owner;
+    singleton_owner=afk_service_get(s);assert(singleton_owner==s);
+    if(old) afk_service_put(old);
+}
+static int singleton_prepare(struct apple_epic_service *s,const char *n,const char *c,s64 u) { return 0; }
+static void singleton_rejected_replacement(void)
+{
+    /* A classic AV singleton (no prepare): its replacement must not retire the
+     * instance it would replace before the replacement has a slot. */
+    const struct apple_epic_service_ops single[]={{.name="dcpav-service-epic",.reusable=true,.singleton=true,.prepare=singleton_prepare,.init=singleton_init},{.name=""}};
+    memset(ep.services,0,sizeof(ep.services));singleton_owner=NULL;
+    ep.ops=single;ep.match_epic_name=true;ep.num_channels=0;d.fw_compat=DCP_FIRMWARE_H17P;
+    announce(1,name,class,1);run_retries();
+    struct apple_epic_service *a=singleton_owner;
+    assert(a && a->channel==1 && a->enabled && !a->torndown && a->users==1);
+    /* Every other slot is retired with a reply still owed: none is reclaimable. */
+    for(unsigned i=0;i<AFK_MAX_CHANNEL;i++) {
+        struct apple_epic_service *o=&ep.services[i];
+        if(o==a) continue;
+        o->ops=&single[0];o->torndown=true;o->enabled=false;o->channel=100+i;o->cmd_map[0]|=1;
+    }
+    ep.num_channels=AFK_MAX_CHANNEL;diagnostic_errors=0;
+    announce(5,name,class,5);run_retries();
+    assert(diagnostic_errors>=1);
+    assert(singleton_owner==a && a->enabled && !a->torndown && a->users==1);
+    assert(afk_service_get(a)==a);afk_service_put(a);
+    /* A slot comes back: the replacement is admitted, and only then retires the previous instance. */
+    ep.services[a==&ep.services[0]?1:0].cmd_map[0]&=~1UL;
+    announce(5,name,class,5);run_retries();
+    assert(singleton_owner && singleton_owner!=a && singleton_owner->channel==5 && singleton_owner->enabled);
+    assert(a->torndown && !a->enabled && !a->users);
+    afk_service_put(singleton_owner);singleton_owner=NULL;
+    memset(ep.services,0,sizeof(ep.services));ep.num_channels=AFK_MAX_CHANNEL;ep.ops=announcement_ops;
+    puts("PASS a singleton replacement rejected for lack of a slot leaves the previous instance usable; an admitted one retires it");
+}
 int main(void)
 {
     d.hw.iomfb_method_profile=2;d.typec_cable_connected=true;d.typec_generation=1;d.nr_modes=1;d.connector=&con;d.dev=&d;
@@ -456,13 +567,21 @@ int main(void)
     optional_admission_controls();
     struct item h17p[]={{"compartment","dcpav-service-epic",0},{"name","AppleDCPDP2HDMI",0},{"interface-id",NULL,13}};
     struct dcp_parse_ctx parse_ctx={.items=h17p,.count=3};const char *parsed_name,*parsed_class;s64 parsed_unit=-1;
-    assert(!parse_epic_service_init(&parse_ctx,&parsed_name,&parsed_class,&parsed_unit,true));
+    assert(!parse_epic_service_init(&parse_ctx,&parsed_name,&parsed_class,&parsed_unit,true,false));
     assert(parsed_unit==13 && !strcmp(parsed_name,name) && !strcmp(parsed_class,class));
     struct apple_epic_service *proof=prepare(13,parsed_unit,parsed_name,parsed_class);assert(proof);afk_service_discard(proof);
     free((void *)parsed_name);free((void *)parsed_class);
     struct item legacy[]={{"EPICName","dcpav-service-epic",0},{"EPICProviderClass","legacy-class",0},{"EPICUnit",NULL,0}};
     parse_ctx=(struct dcp_parse_ctx){.items=legacy,.count=3};
-    assert(!parse_epic_service_init(&parse_ctx,&parsed_name,&parsed_class,&parsed_unit,false));assert(parsed_unit==0);
+    assert(!parse_epic_service_init(&parse_ctx,&parsed_name,&parsed_class,&parsed_unit,false,false));assert(parsed_unit==0);
+    free((void *)parsed_name);free((void *)parsed_class);
+    /* Firmware 27 carries both spellings; its EPICUnit is the unit in either order. */
+    struct item both[]={{"compartment","dcpav-service-epic",0},{"name","AppleDCPDP2HDMI",0},{"EPICUnit",NULL,5},{"interface-id",NULL,13}};
+    parse_ctx=(struct dcp_parse_ctx){.items=both,.count=4};
+    assert(!parse_epic_service_init(&parse_ctx,&parsed_name,&parsed_class,&parsed_unit,true,true));assert(parsed_unit==5);
+    free((void *)parsed_name);free((void *)parsed_class);
+    parse_ctx=(struct dcp_parse_ctx){.items=both,.count=4};
+    assert(!parse_epic_service_init(&parse_ctx,&parsed_name,&parsed_class,&parsed_unit,true,false));assert(parsed_unit==13);
     free((void *)parsed_name);free((void *)parsed_class);
     ep.wq=&ep;ep.command_tags=calloc(AFKV2_INTERFACES,1);assert(ep.command_tags);
     struct apple_epic_service *old=prepare(1,1,name,class);assert(old);publish(old,1);
@@ -515,12 +634,15 @@ int main(void)
     assert(d.dcpavserv.service==pending && pending->users==1);dpavservep_detach(&d);
     assert(!pending->users && !d.hpd_mutex && !d.dcpavserv.lock);
     memset(&ep.services,0,sizeof(ep.services));ep.wire_v2=true;ep.endpoint=0x2a;d.hw.iomfb_method_profile=2;
+    singleton_rejected_replacement();
     repeated_announcements();
     deferred_announcements();
     free(ep.command_tags);ep.command_tags=NULL;
     puts("PASS: actual dynamic 1/5/9/13 binding, forged identities, prepare/init epochs, physical retirement, reader pins, real old CLOSED/late ACK isolation and legacy unit 0");
 }
 '''
+    ticket = (base/'afk-ticket.h').read_text().replace('#include <linux/types.h>\n', '')
+    prefix = prefix.replace('/* AFK_TICKET */', ticket)
     return prefix + '\n'.join(parts) + suffix
 
 def admission(root):
@@ -541,8 +663,8 @@ def admission(root):
         return source[start:end]
 
     av = (base / 'epic/dpavservep.c').read_text()
-    af = (base / 'afk.c').read_text()
-    announce = af[af.index('static void afk_recv_handle_init('):af.index('static void afk_recv_handle_init(') + 6500]
+    # The whole function: a fixed-size window stops short whenever the function grows.
+    announce = function('afk.c', 'static void afk_recv_handle_init(')
     assert announce.index('ops->prepare(service,') < announce.index('EPIC_CAT_REPORT, AFKV2_OPEN')
     assert '.prepare = dcpavserv_prepare,' in av and '.prepare = dcpdpserv_prepare,' in av
     prefix = r'''
@@ -561,9 +683,13 @@ typedef int64_t s64;
 #define U16_MAX UINT16_MAX
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x,v) ((x)=(v))
+/* As the shared Apple configuration builds it. */
+#define CONFIG_APPLE_SOC_SLEEP 1
+#define IS_ENABLED(option) (option)
 #define ERR_PTR(x) ((void *)(intptr_t)(x))
 #define PTR_ERR(x) ((int)(intptr_t)(x))
 #define IS_ERR(x) ((uintptr_t)(x) > (uintptr_t)-4096)
+#define IS_ERR_OR_NULL(p) (!(p) || IS_ERR(p))
 #define spin_lock_irqsave(p,f) do { assert(!*(p)); *(p)=true; (f)=0; } while(0)
 #define spin_unlock_irqrestore(p,f) do { (void)(f); assert(*(p)); *(p)=false; } while(0)
 #define lockdep_assert_held(p) assert(*(p))
@@ -573,8 +699,10 @@ static bool *once(bool *p) { assert(*p); *p=false; return NULL; }
 #define scoped_guard(k,p) for(bool *_lock __attribute__((cleanup(release)))=acquire(p); _lock; _lock=once(_lock))
 static void mutex_lock(bool *p) { (void)acquire(p); }
 static void mutex_unlock(bool *p) { (void)once(p); }
+#define dev_dbg(...) ((void)0)
 #define dev_info(...) ((void)0)
 #define dev_err(...) ((void)0)
+#define dev_warn(...) ((void)0)
 #define trace_dcpavserv_init(...) ((void)0)
 #define DRM_CONNECTOR_REGISTERED 1
 #define to_platform_device(x) (x)
@@ -586,6 +714,10 @@ static void schedule_work(int *p) { (*p)++; }
 #define trace_dcp_recv_msg(...) ((void)0)
 #define DCP_IOMFB_METHODS_H17P_EXTERNAL 2
 #define DCP_FIRMWARE_H17P 2
+/* The 14.7 open-before-EDID handshake is for T6030 external processors only. */
+#define DCP_FIRMWARE_V_14_7 (DCP_FIRMWARE_H17P + 1)
+/* Nor is any processor here a desktop 26.6 one: it has no auxiliary graph. */
+#define DCP_FIRMWARE_V_26_6_DESKTOP (DCP_FIRMWARE_H17P + 3)
 #define AV_ENDPOINT 0x29
 #define SYSTEM_ENDPOINT 0x20
 #define DISP0_ENDPOINT 0x23
@@ -601,22 +733,36 @@ struct apple_dcp_afkep { struct apple_dcp *dcp; u8 endpoint; bool wire_v2; };
 struct apple_epic_service { struct apple_dcp_afkep *ep; unsigned int users; bool enabled,torndown; struct { u64 generation,epoch; } admission; void *cookie; unsigned int channel; };
 struct apple_dcp {
     struct apple_dcp_afkep *dcpavservep, *dptxep, *avep, *systemep, *ibootep, *dptx_controller_ep;
-    struct { bool lock, enabled; u64 epoch; int enable_completion; struct apple_epic_service *service; } dcpavserv;
+    struct { bool lock, enabled; u64 epoch; int enable_completion; struct apple_epic_service *service, *opened;
+             u64 opened_epoch, close_gen, terminated_epoch; bool opening, late_notify; } dcpavserv;
     struct apple_connector *connector; unsigned int nr_modes;
-    struct { int iomfb_method_profile; } hw;
+    struct { int iomfb_method_profile; bool fw_14_7_endpoints; unsigned dpavserv_endpoint; } hw; bool ext_dead,external_native;
     bool external_physically_absent,hpd_mutex, typec_cable_connected, quiescing;
     u64 typec_generation;
     int fw_compat;
     void *dev;
+    struct dcp_desktop_state { struct apple_dcp_afkep *graph[0x20]; } *desktop;
+    /* A J714s firmware 27 processor's: none is one here. */
+    bool v27_j714s, v27_sleep_transport, sleep_v27_unhandled;
+    struct apple_dcp_afkep *sleep_v27_ep[0x20], *panelav[0x20];
+    /* The T6030 firmware 27 service endpoints: none is started here. */
+    struct apple_dcp_afkep *v27_early_svc_ep[0x20];
 };
 struct drm_edid { int identity; };
+'''+internal_inline(root,'dcp_is_v14_7_external')+r'''/* No resume from disk in this control: the host session is never rebuilt. */
+static bool dcp_hib_tx_gated(const struct apple_dcp *d) { (void)d; return false; }
 static unsigned int reads, allocations, legacy_reads, receives;
 static unsigned int event;
 static struct apple_dcp_afkep *received_ep;
+static struct apple_epic_service *hdr_bound;
 static struct apple_epic_service *afk_service_get(struct apple_epic_service *s)
 { if(!s || !s->enabled || s->torndown) return NULL; s->users++; return s; }
 static void afk_service_put(struct apple_epic_service *s)
 { assert(s->users); s->users--; }
+static void dcp_hdr_service_bind(struct apple_epic_service *s)
+{ assert(!hdr_bound); hdr_bound=afk_service_get(s); }
+static void dcp_hdr_service_unbind(struct apple_epic_service *s)
+{ if(hdr_bound==s) { hdr_bound=NULL; afk_service_put(s); } }
 static void afk_service_retire(struct apple_epic_service *s) { s->enabled=false;s->torndown=true; }
 static void drm_edid_free(const struct drm_edid *e)
 { if(e) { assert(allocations); allocations--; free((void *)e); } }
@@ -624,7 +770,7 @@ static void dcpavserv_teardown(struct apple_epic_service *s);
 static const struct drm_edid *dcpavserv_read_edid_inline(struct apple_epic_service *s)
 {
     struct apple_dcp *d=s->ep->dcp;
-    assert(!d->hpd_mutex && !d->dcpavserv.lock && s->users==2);
+    assert(!d->hpd_mutex && !d->dcpavserv.lock && s->users==(hdr_bound==s ? 3U : 2U));
     reads++;
     if(event==1 || event==2) { d->typec_generation++; d->typec_cable_connected=(event==2); }
     if(event==3) { s->enabled=false; dcpavserv_teardown(s); }
@@ -632,17 +778,27 @@ static const struct drm_edid *dcpavserv_read_edid_inline(struct apple_epic_servi
 }
 static const struct drm_edid *dcpavserv_read_edid_legacy(struct apple_epic_service *s)
 { legacy_reads++; return dcpavserv_read_edid_inline(s); }
+static int __attribute__((unused)) afk_service_call(struct apple_epic_service *s,unsigned short group,unsigned command,const void *data,size_t data_len,size_t data_pad,void *output,size_t output_len,size_t output_pad)
+{ (void)s;(void)group;(void)command;(void)data;(void)data_len;(void)data_pad;(void)output;(void)output_len;(void)output_pad;assert(!"14.7 open-before-EDID on H17P");return -ENODEV; }
+/* Only the 14.7 external role opens the AV client and validates every EDID block. */
+static int __attribute__((unused)) dcpavserv_v14_open(struct apple_dcp *d,struct apple_epic_service *s,u64 epoch,u64 gen)
+{ (void)d;(void)s;(void)epoch;(void)gen;assert(!"14.7 AV client open on H17P");return -ENODEV; }
+static bool __attribute__((unused)) drm_edid_valid(const struct drm_edid *e) { (void)e;assert(!"14.7 EDID validation on H17P");return false; }
 static void iomfb_recv_msg(struct apple_dcp *d, u64 message) { (void)d; (void)message; }
-static void afk_receive_message(struct apple_dcp_afkep *ep, u64 message)
-{ (void)message; received_ep=ep; receives++; }
+static int afk_receive_message(struct apple_dcp_afkep *ep, u64 message)
+{ (void)message; received_ep=ep; receives++; return 0; }
 '''
     parts = [function('epic/dpavservep.c', 'static void dcpavserv_notify_edid('),
              function('epic/dpavservep.c', 'static void dcpavserv_invalidate_edid('),
              function('epic/dpavservep.c', 'static void dcpavserv_teardown('),
+             '/* No HDCP channel here, as dcp-hdcp-drv.h is without CONFIG_DRM_APPLE_HDCP. */\n'
+             'static struct apple_dcp_afkep *dcp_hdcp_route(struct apple_dcp *dcp, unsigned int endpoint)\n'
+             '{ (void)dcp; (void)endpoint; return NULL; }\n',
              function('dcp.c', 'static struct apple_dcp_afkep *dcp_afkep('),
              function('dcp.c', 'static void dcp_recv_msg('),
+             function('epic/dpavservep.c', 'static bool dcpavserv_hdr_class('),
              function('epic/dpavservep.c', 'static bool dcpavserv_identity('),
-             function('epic/dpavservep.c', 'static bool dcpavserv_admission_current('),
+             '/* These scenarios model a Type-C output (dcp-fabric.c decides it in the driver). */\nstatic bool dcp_is_typec_output(struct apple_dcp *d) { (void)d; return true; }\n' + function('epic/dpavservep.c', 'static bool dcpavserv_admission_current('),
              function('epic/dpavservep.c', 'static int dcpavserv_prepare('),
              function('epic/dpavservep.c', 'static int dcpdpserv_prepare('),
              function('epic/dpavservep.c', 'static void dcpavserv_init('),
@@ -697,16 +853,33 @@ int main(void)
     assert(connector.edid_invalidation_pending && connector.hotplug_wq && d.dcpavserv.epoch==2);
     /* Same slot and physical generation: CLOSE/re-OPEN gets a fresh ticket. */
     s.enabled=true; assert(!dcpavserv_prepare(&s,name,class,1)); dcpavserv_init(&s,name,class,1);
-    assert(d.dcpavserv.service==&s && s.users==1 && d.dcpavserv.epoch==3);
+    assert(d.dcpavserv.service==&s && hdr_bound==&s && s.users==2 && d.dcpavserv.epoch==3);
     mutex_lock(&d.dcpavserv.lock);
     assert(!dcpavserv_edid_service_current(&d,1) && dcpavserv_edid_service_current(&d,3));
     mutex_unlock(&d.dcpavserv.lock);
     event=0; e=dcpavserv_copy_edid(&d,3,&epoch); assert(!IS_ERR(e) && epoch==3);
     /* Simulate retirement in the final validation-to-publication gap. */
-    s.enabled=false; dcpavserv_teardown(&s); s.enabled=true; assert(!dcpavserv_prepare(&s,name,class,1)); dcpavserv_init(&s,name,class,1);
+    s.enabled=false; dcpavserv_teardown(&s); assert(!hdr_bound && !s.users); s.enabled=true; assert(!dcpavserv_prepare(&s,name,class,1)); dcpavserv_init(&s,name,class,1);
     mutex_lock(&d.dcpavserv.lock); assert(!dcpavserv_edid_service_current(&d,epoch)); mutex_unlock(&d.dcpavserv.lock);
-    drm_edid_free(e); assert(d.typec_generation==3 && d.dcpavserv.epoch==5 && s.users==1);
-    s.enabled=false; dcpavserv_teardown(&s);
+    drm_edid_free(e); assert(d.typec_generation==3 && d.dcpavserv.epoch==5 && hdr_bound==&s && s.users==2);
+    s.enabled=false; dcpavserv_teardown(&s); assert(!hdr_bound && !s.users);
+    /* Firmware 27 MCDP29xx / MCDP2900 AV services bind HDR metadata on EP 0x28 too. */
+    av.endpoint=0x28; d.hw.iomfb_method_profile=0; s.enabled=true;
+    const char *v27_classes[] = {"AppleDCPMCDP29XX", "AppleDCPMCDP2900"};
+    for (size_t i = 0; i < sizeof(v27_classes) / sizeof(v27_classes[0]); i++) {
+        assert(!dcpavserv_prepare(&s, name, v27_classes[i], 0));
+        dcpavserv_init(&s, name, v27_classes[i], 0);
+        assert(hdr_bound == &s && s.users == 2);
+        dcpavserv_teardown(&s);
+        assert(!hdr_bound && !s.users);
+    }
+    /* Firmware 27 T6050 PS190 AV service binds HDR metadata on EP 0x2a with unit 0. */
+    av.endpoint=0x2a; d.hw.iomfb_method_profile=0; s.enabled=true;
+    assert(!dcpavserv_prepare(&s, name, "AppleDCPPS190", 0));
+    dcpavserv_init(&s, name, "AppleDCPPS190", 0);
+    assert(hdr_bound == &s && s.users == 2);
+    dcpavserv_teardown(&s);
+    assert(!hdr_bound && !s.users);
     av.wire_v2=false; av.endpoint=0x28; d.hw.iomfb_method_profile=0;
     d.dcpavserv.enabled=false; assert(!dcpavserv_prepare(&s,name,NULL,0));
     assert(dcpavserv_prepare(&s,name,class,1)==-ENODEV);
@@ -716,8 +889,26 @@ int main(void)
     assert(!IS_ERR(e) && legacy_reads==1 && s.users==1); drm_edid_free(e);
     d.hw.iomfb_method_profile=0;av.wire_v2=false;d.external_physically_absent=true;
     mutex_lock(&d.hpd_mutex);assert(dcpavserv_edid_current(&d,0));mutex_unlock(&d.hpd_mutex);
+    dcpavserv_teardown(&s);
+
+    /* The legacy AV service owns HDR metadata on both DP and HDMI. */
+    const char *legacy_classes[] = {"DCPDPService", "DCPDP13Service", "AppleDCPDP2HDMI"};
+    for (size_t i = 0; i < sizeof(legacy_classes) / sizeof(legacy_classes[0]); i++) {
+        assert(!dcpavserv_prepare(&s, name, legacy_classes[i], 0));
+        dcpavserv_init(&s, name, legacy_classes[i], 0);
+        assert(hdr_bound == &s && s.users == 2);
+        dcpavserv_teardown(&s);
+        assert(!hdr_bound && !s.users);
+    }
+    /* The desktop command binds through its own service lifecycle. */
+    struct dcp_desktop_state desktop = {};
+    d.desktop = &desktop;
+    assert(!dcpavserv_prepare(&s, name, class, 0));
+    dcpavserv_init(&s, name, class, 0);
+    assert(d.dcpavserv.service == &s && !hdr_bound);
+    dcpavserv_teardown(&s);
     assert(!allocations && !d.hpd_mutex && !d.dcpavserv.lock);
-    puts("PASS: production old/new lookup and receive, exact service admission before OPEN, delayed disconnect/replug, service detach pins, legacy transport");
+    puts("PASS: production old/new lookup and receive, exact service admission before OPEN, delayed disconnect/replug, service detach pins, legacy and AFKv2 HDR binding");
 }
 '''
     return prefix + '\n'.join(parts) + suffix
@@ -746,7 +937,11 @@ def rx_progress(root):
     template=source('drivers/gpu/drm/apple/iomfb_template.c')
     assert 'alloc_ordered_workqueue("rtkit-%s"' in rtkit
     assert '.recv_message = dcp_recv_msg' in dcp
-    assert 'dcp_set_dimensions(dcp);' in template[template.index('"DisplayAttributes"'):]
+    attributes=template[template.index('"DisplayAttributes"'):]
+    # Catalogue ownership: DisplayAttributes records the dimensions for the
+    # transfer's attachment and defers the DRM update to dimensions_wq.
+    owned='dcp_attributes_replace(' in attributes[:attributes.index('}')]
+    assert ('dcp_attributes_replace(dcp, &ctx,' if owned else 'dcp_set_dimensions(dcp);') in attributes
     assert 'queue_work(ep->wq, &work->work)' in af
     prefix=r'''
 #undef NDEBUG
@@ -764,11 +959,22 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x,v) ((x)=(v))
+/* As the shared Apple configuration builds it. */
+#define CONFIG_APPLE_SOC_SLEEP 1
+#define IS_ENABLED(option) (option)
+/* The jobs a firmware sleep waits for; nothing here does. */
+typedef int atomic_t;
+#define atomic_inc(p) ((void)++*(p))
+#define atomic_dec_return_release(p) (--*(p))
+#define dev_err(...) ((void)0)
 #define GFP_KERNEL 0
 #define kzalloc(n,f) calloc(1,n)
 #define kfree(p) free(p)
+#define kvzalloc(n,f) calloc(1,n)
+#define kvfree(p) free(p)
 #define container_of(p,t,m) ((t *)((char *)(p)-offsetof(t,m)))
 #define INIT_WORK(p,f) ((p)->fn=(f))
+#define IS_ERR_OR_NULL(x) (!(x) || (uintptr_t)(x) > (uintptr_t)-4096)
 #define dev_warn(...) ((void)0)
 #define DCP_FW_VER 26
 #define DCP_FW_VERSION(a,b,c) (a)
@@ -778,6 +984,8 @@ typedef uint64_t u64;
 #define dev_dbg_ratelimited(...) ((void)0)
 #define trace_dcp_recv_msg(...) ((void)0)
 #define DCP_FIRMWARE_H17P 2
+/* The H17P external processor is not a desktop 26.6 one. */
+#define DCP_FIRMWARE_V_26_6_DESKTOP (DCP_FIRMWARE_H17P + 3)
 #define IOMFB_ENDPOINT 0x37
 #define AV_ENDPOINT 0x29
 #define SYSTEM_ENDPOINT 0x20
@@ -786,6 +994,7 @@ typedef uint64_t u64;
 #define APPLE_RTKIT_EP_MGMT 0
 #define APPLE_RTKIT_EP_CRASHLOG 1
 #define APPLE_RTKIT_EP_SYSLOG 2
+#define APPLE_RTKIT_EP_DEBUG 3
 #define APPLE_RTKIT_EP_IOREPORT 4
 #define APPLE_RTKIT_EP_OSLOG 8
 #define APPLE_RTKIT_APP_ENDPOINT_START 0x20
@@ -804,27 +1013,38 @@ struct drm_device { struct { struct mutex mutex; } mode_config; };
 struct drm_connector { struct drm_device *dev; struct { int width_mm,height_mm; } display_info; };
 struct apple_connector { struct drm_connector base; struct work_struct hotplug_wq; };
 struct apple_dcp;
-struct apple_dcp_afkep { struct apple_dcp *dcp; u8 endpoint; struct mutex lock; bool stopping; struct workqueue_struct *wq; };
+struct apple_dcp_afkep { struct apple_dcp *dcp; u8 endpoint; struct mutex lock; bool stopping; struct workqueue_struct *wq; atomic_t sleep_jobs; };
 struct test_mode_ticket { u64 generation; bool associated; };
 struct apple_dcp {
     bool quiescing; int fw_compat; void *dev;
-    struct { int iomfb_method_profile; } hw;
+    struct { int iomfb_method_profile; bool fw_14_7_endpoints; unsigned dpavserv_endpoint; } hw; bool ext_dead,external_native;
     struct { struct mutex lock; u64 epoch; bool enabled; void *service; } dcpavserv;
     struct test_mode_ticket dummy_ticket;
     struct { u64 connection_sequence; } rate_proof;
     struct { struct mutex lock; struct { u64 generation; bool connected; } epoch; } metadata;
     u64 typec_generation; bool typec_cable_connected;
     struct { size_t length; void *data; u64 av_service_epoch, automatic_connection_sequence; bool automatic_service_pending; struct test_mode_ticket mode_ticket; } chunks;
-    int width_mm,height_mm; struct { int width_mm,height_mm; } panel;
+    int width_mm,height_mm; struct { int width_mm,height_mm; unsigned adj_height_mm; } panel;
+    bool notch_free_offered; unsigned notch_rows,notch_panel_rows;
     unsigned int nr_modes; struct { struct { int width_mm,height_mm; } mode; } modes[1];
     struct apple_connector *connector;
     struct apple_dcp_afkep *dcpavservep,*dptxep,*avep,*systemep,*ibootep,*dptx_controller_ep;
     struct { struct mutex lock; bool stopped; void *owner; } iomfb;
+    struct dcp_desktop_state { struct apple_dcp_afkep *graph[0x20]; } *desktop;
+    /* A J714s firmware 27 processor's: this one is not. */
+    bool v27_j714s, v27_sleep_transport, sleep_v27_unhandled;
+    struct apple_dcp_afkep *sleep_v27_ep[0x20], *panelav[0x20];
+    /* The T6030 firmware 27 service endpoints: none is started here. */
+    struct apple_dcp_afkep *v27_early_svc_ep[0x20];
 };
+/* No resume from disk in this control: the host session is never rebuilt. */
+static bool dcp_hib_tx_gated(const struct apple_dcp *d) { (void)d; return false; }
 struct afk_receive_message_work { struct apple_dcp_afkep *ep; u64 message; struct work_struct work; };
-struct apple_rtkit_ops { void (*recv_message)(void *,u8,u64); };
-struct apple_rtkit { bool shutting_down; const struct apple_rtkit_ops *ops; void *cookie,*dev; };
-struct apple_rtkit_rx_work { struct apple_rtkit *rtk; u8 ep; u64 msg; struct work_struct work; };
+struct apple_rtkit_ops { void (*recv_message)(void *,u8,u64); void (*recv_message_timed)(void *,u8,u64,u64); };
+struct apple_rtkit { bool shutting_down, sync_syslog_ack, pmp_registry_v2; const struct apple_rtkit_ops *ops; void *cookie,*dev;
+    /* Messages a firmware sleep holds and the RX jobs it counts; none are held here. */
+    struct { bool tracked; int error; atomic_t jobs; } m5_saved; atomic_t v27_jobs; };
+struct apple_rtkit_rx_work { u64 received_ns; struct apple_rtkit *rtk; u8 ep; u64 msg; struct work_struct work; };
 #define current ((void *)1)
 static pthread_mutex_t reply_lock=PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t reply_ready=PTHREAD_COND_INITIALIZER;
@@ -854,21 +1074,34 @@ static void iomfb_recv_message(struct apple_dcp *d,u64 message)
     u32 length=64;
     assert(dcpep_cb_prop_start(d,&length));
 }
-#define rx_unused(name) static void name(struct apple_rtkit *r,u64 m) { (void)r;(void)m; }
+#define rx_unused(name) static void __attribute__((unused)) name(struct apple_rtkit *r,u64 m) { (void)r;(void)m; }
 rx_unused(apple_rtkit_management_rx)
 rx_unused(apple_rtkit_crashlog_rx)
 rx_unused(apple_rtkit_syslog_rx)
+rx_unused(apple_rtkit_kdebug_rx)
 rx_unused(apple_rtkit_ioreport_rx)
 rx_unused(apple_rtkit_oslog_rx)
 '''
-    parts=[function(dcp,'void dcp_set_dimensions('), function(template,'static u8 dcpep_cb_prop_start(')]
+    parts=[]
     if 'void dcp_update_connector_dimensions(' in dcp:
+        notch = (root / 'drivers/gpu/drm/apple/dcp-notch.h').read_text()
+        if 'dcp_notch_free_mm(' in notch:
+            parts.append(function(notch,'static inline int dcp_notch_free_mm('))
         parts.append(function(dcp,'void dcp_update_connector_dimensions('))
     else:
         parts.append('static void dcp_update_connector_dimensions(struct apple_dcp *d, struct drm_connector *c) { (void)d; (void)c; }')
+    parts += [function(dcp,'void dcp_set_dimensions('), function(template,'static u8 dcpep_cb_prop_start(')]
     parts += [function(iomfb,'void iomfb_recv_msg('),function(af,'int afk_receive_message('),
+              '/* No HDCP channel here, as dcp-hdcp-drv.h is without CONFIG_DRM_APPLE_HDCP. */\n'
+              'static struct apple_dcp_afkep *dcp_hdcp_route(struct apple_dcp *dcp, unsigned int endpoint)\n'
+              '{ (void)dcp; (void)endpoint; return NULL; }\n',
               function(dcp,'static struct apple_dcp_afkep *dcp_afkep('),
-              function(dcp,'static void dcp_recv_msg('),function(rtkit,'static void apple_rtkit_rx_work(')]
+              function(dcp,'static void dcp_recv_msg(')]
+    # The RX work's dispatch, shared with the messages a firmware sleep holds.
+    if 'static void apple_rtkit_rx_dispatch(' in rtkit:
+        parts += [function(rtkit,'static void apple_rtkit_rx_dispatch('),
+                  function(rtkit,'static void apple_rtkit_saved_job_done(')]
+    parts.append(function(rtkit,'static void apple_rtkit_rx_work('))
     suffix=r'''
 static struct drm_device drm={.mode_config.mutex.native=PTHREAD_MUTEX_INITIALIZER};
 static struct apple_connector connector={.base.dev=&drm};
@@ -931,4 +1164,181 @@ int main(void)
     puts("PASS: actual ordered RTKit RX -> synchronous IOMFB dimensions/property-start callbacks -> AFK enqueue makes reply progress while DRM mutex held; deferred dimensions update completes after release");
 }
 '''
-    return prefix + '\n'.join(parts) + suffix
+    if owned:
+        prefix=prefix.replace('struct apple_connector { struct drm_connector base; struct work_struct hotplug_wq; };',
+            'struct apple_connector { struct drm_connector base; struct work_struct hotplug_wq,bl_sync_wq; };',1)
+        prefix=prefix.replace('    int width_mm,height_mm; struct { int width_mm,height_mm; unsigned adj_height_mm; } panel;\n    bool notch_free_offered; unsigned notch_rows,notch_panel_rows;',
+            '    int width_mm,height_mm; struct { int width_mm,height_mm; unsigned adj_height_mm; } panel;\n    bool notch_free_offered; unsigned notch_rows,notch_panel_rows;\n'
+            '    struct mutex modes_lock; u64 modes_generation,dimensions_generation; struct work_struct dimensions_wq; bool ext_backlight; u32 ext_bl_min,ext_bl_max;',1)
+        prefix=prefix.replace('struct { size_t length; void *data;','struct { size_t length; void *data; u64 modes_generation;',1)
+        prefix=prefix.replace('static void schedule_work(struct work_struct *w) { queue_work(&dimensions_queue,w); }','''
+static struct workqueue_struct hotplug_queue={.ready=PTHREAD_COND_INITIALIZER,.lock=PTHREAD_MUTEX_INITIALIZER};
+static void (*hotplug_fn)(struct work_struct *);
+/* dimensions_wq and the connector's hotplug work run on separate workers. */
+static void schedule_work(struct work_struct *w) { queue_work(w->fn==hotplug_fn?&hotplug_queue:&dimensions_queue,w); }
+static struct mutex *guard_lock(struct mutex *m) { mutex_lock(m); return m; }
+static void guard_unlock(struct mutex **m) { if(*m) mutex_unlock(*m); }
+#define guard(kind) struct mutex * __attribute__((cleanup(guard_unlock))) _guard = guard_lock
+#define scoped_guard(kind, l) \
+    for (bool once = true; once; once = false) \
+        for (struct mutex *_scoped __attribute__((cleanup(guard_unlock))) = guard_lock(l); \
+             once; once = false)
+#define DCP_FIRMWARE_V_14_7 (DCP_FIRMWARE_H17P + 1)
+#define DCP_FIRMWARE_V_14_7_TEMPLATE (DCP_FIRMWARE_H17P + 2)
+static bool dcp_has_panel(struct apple_dcp *d) { (void)d; return false; }
+/* The parser is a leaf here: the attributes report the display's 60x34 cm. */
+struct dcp_parse_ctx { int unused; };
+static int parse_display_attributes(struct dcp_parse_ctx *h,int *w,int *ht,bool *backlight,u32 *bl_min,u32 *bl_max)
+{ (void)h; *w=600; *ht=340; *backlight=false; *bl_min=*bl_max=0; return 0; }
+static int dcp_attributes_replace(struct apple_dcp *d,struct dcp_parse_ctx *h,u64 generation);
+static u64 dcp_modes_transfer_begin(struct apple_dcp *d);''',1)
+        old_rx='''    assert(message==1 && held(&d->iomfb.lock)); dcp_set_dimensions(d);'''
+        assert old_rx in prefix
+        prefix=prefix.replace(old_rx,'''    struct dcp_parse_ctx attributes={0};
+    assert(message==1 && held(&d->iomfb.lock));
+    assert(!dcp_attributes_replace(d,&attributes,dcp_modes_transfer_begin(d)));''',1)
+        prefix=prefix.replace('static void dcp_set_dimensions(struct apple_dcp *d);','static void dcp_set_dimensions(struct apple_dcp *d,u64 generation);',1)
+        prefix=prefix.replace('static u64 dcp_modes_transfer_begin(struct apple_dcp *d);','static u64 dcp_modes_transfer_begin(struct apple_dcp *d);\n'+internal_inline(root,'dcp_fw_is_14_7'),1)
+        property_header=(root/'drivers/gpu/drm/apple/dcp-property.h').read_text()
+        parts=['#include <string.h>\n'+''.join(line+'\n' for line in property_header.splitlines() if not line.startswith('#include'))
+               .replace('static inline ','static inline __attribute__((unused)) ').replace('SZ_16M','(16*SZ_1M)')]+parts
+        parts+=[apple_function(root,name) for name in ('dcp_modes_transfer_begin','dcp_modes_dimensions_work','dcp_attributes_replace')]
+        old_main='''    d.dcpavservep=&av; connector.hotplug_wq.fn=dimension_work;'''
+        assert old_main in suffix
+        suffix=suffix.replace(old_main,'''    pthread_t hotplug;
+    d.dcpavservep=&av; connector.hotplug_wq.fn=dimension_work; hotplug_fn=dimension_work;
+    d.dimensions_wq.fn=dcp_modes_dimensions_work;
+    assert(!pthread_mutex_init(&d.modes_lock.native,NULL));
+    assert(!pthread_create(&hotplug,NULL,worker,&hotplug_queue));''',1)
+        old_join='''    assert(!pthread_join(rx,NULL) && !pthread_join(afk,NULL) && !pthread_join(dimensions,NULL));'''
+        assert old_join in suffix
+        suffix=suffix.replace(old_join,old_join+'\n    assert(!pthread_join(hotplug,NULL));',1)
+    return prefix + firmware_lineage(root) + '\n'.join(parts) + suffix
+
+
+def startup(root):
+    source = (root / 'drivers/gpu/drm/apple/epic/dpavservep.c').read_text()
+    return r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <errno.h>
+#define DCP_IOMFB_METHODS_H17P_EXTERNAL 2
+#define DPAVSERV_ENDPOINT 0x28
+#define DPAVSERV_ENDPOINT_V2 0x2a
+#define DCP_FIRMWARE_V_27_0 7
+#define IS_ERR(p) ((uintptr_t)(p) > (uintptr_t)-4096)
+#define IS_ERR_OR_NULL(p) (!(p) || IS_ERR(p))
+#define PTR_ERR(p) ((int)(intptr_t)(p))
+#define ERR_PTR(e) ((void *)(intptr_t)(e))
+#define dev_warn(...) do { warnings++; } while (0)
+#define dev_dbg(...) do { debug++; } while (0)
+#define READ_ONCE(x) (x)
+struct mutex { int held; };
+struct gpio_desc { int value; };
+struct apple_dcp;
+struct apple_dcp_afkep {
+    struct apple_dcp *dcp;
+    unsigned endpoint;
+    bool wire_v2,inline_v2,match_epic_name;
+};
+struct apple_dcp {
+    void *dev;
+    struct { int iomfb_method_profile; bool fw_14_7_endpoints; unsigned dpavserv_endpoint; } hw; bool ext_dead,external_native;
+    struct { struct mutex lock; unsigned enable_completion; bool enabled, late_notify; } dcpavserv;
+    struct apple_dcp_afkep *dcpavservep;
+    int fw_compat;
+    bool active_typec_route, typec_cable_connected;
+    struct gpio_desc *hdmi_hpd;
+};
+static const unsigned dpavservep_ops[] = {0};
+static struct apple_dcp_afkep endpoint;
+static int init_error,start_error;
+static unsigned warnings,waits,starts,shutdowns,detaches,debug;
+static bool announce;
+static void init_completion(unsigned *c) { *c=0; }
+static unsigned msecs_to_jiffies(unsigned ms) { return ms; }
+static unsigned wait_for_completion_timeout(unsigned *c,unsigned timeout)
+{ assert(timeout==1000);waits++;return *c; }
+static struct apple_dcp_afkep *afk_init(struct apple_dcp *d,unsigned ep,const void *ops)
+{
+    assert(ops==dpavservep_ops);
+    endpoint=(struct apple_dcp_afkep){.dcp=d,.endpoint=ep};
+    return init_error ? ERR_PTR(init_error) : &endpoint;
+}
+static int afk_start(struct apple_dcp_afkep *ep)
+{
+    starts++;
+    assert(ep==&endpoint&&ep->match_epic_name);
+    if(announce&&!start_error) {
+        ep->dcp->dcpavserv.enabled=true;
+        ep->dcp->dcpavserv.enable_completion=1;
+    }
+    return start_error;
+}
+static void afk_shutdown(struct apple_dcp_afkep *ep)
+{ assert(ep==&endpoint);shutdowns++; }
+static void dpavservep_detach(struct apple_dcp *d)
+{ detaches++;d->dcpavserv.enabled=false; }
+static void mutex_lock(struct mutex *m) { assert(!m->held);m->held=1; }
+static void mutex_unlock(struct mutex *m) { assert(m->held);m->held=0; }
+static int gpiod_get_value_cansleep(struct gpio_desc *g) { return g->value; }
+''' + block(source, 'static bool dpavserv_sink_at_startup(') + r'''
+''' + block(source, 'int dpavservep_init(') + r'''
+int main(void)
+{
+    /* Sink at startup: none, Type-C route, Type-C cable, HDMI HPD high, HDMI HPD low. */
+    for(unsigned sink=0;sink<5;sink++)
+    for(unsigned v2=0;v2<2;v2++) {
+        for(unsigned early=0;early<2;early++) {
+            struct gpio_desc hpd={.value=sink==3};
+            struct apple_dcp d={.hw={.iomfb_method_profile=v2?2:0},
+                                .active_typec_route=sink==1,.typec_cable_connected=sink==2,
+                                .hdmi_hpd=sink>=3?&hpd:NULL};
+            bool present=sink>=1&&sink<=3;
+            announce=early;waits=warnings=starts=shutdowns=detaches=debug=0;
+            assert(dpavservep_init(&d)==0);
+            /* Legacy firmware waits for the announcement only with a sink to read. */
+            assert(starts==1&&waits==(!v2&&present)&&!warnings&&!shutdowns&&!detaches);
+            assert(d.dcpavservep==&endpoint&&endpoint.wire_v2==v2&&!endpoint.inline_v2);
+            assert(endpoint.endpoint==(v2?DPAVSERV_ENDPOINT_V2:DPAVSERV_ENDPOINT));
+            /* A missing optional service must not be fabricated as enabled. */
+            assert(d.dcpavserv.enabled==early);
+            /* Without one, the first late announcement re-probes instead. */
+            assert(d.dcpavserv.late_notify==(!v2&&!present&&!early));
+            assert(!d.dcpavserv.lock.held);
+            assert(debug==(!v2&&(present?!early:1)));
+            const int errors[]={-ENOMEM,-ETIMEDOUT};
+            for(unsigned i=0;i<sizeof(errors)/sizeof(errors[0]);i++) {
+                d=(struct apple_dcp){.hw={.iomfb_method_profile=v2?2:0}};
+                start_error=errors[i];waits=warnings=starts=shutdowns=detaches=0;
+                assert(dpavservep_init(&d)==errors[i]);
+                assert(starts==1&&!waits&&shutdowns==1&&detaches==1);
+                assert(!d.dcpavservep&&!d.dcpavserv.enabled);
+                start_error=0;
+            }
+            init_error=-ENOMEM;starts=shutdowns=detaches=0;
+            assert(dpavservep_init(&d)==-ENOMEM);
+            assert(!starts&&!shutdowns&&!detaches);
+            init_error=0;
+        }
+    }
+    /* Firmware 27 speaks AFKV2 on the legacy endpoint and does not wait. */
+    struct apple_dcp v27={.fw_compat=DCP_FIRMWARE_V_27_0};
+    announce=false;waits=warnings=starts=shutdowns=detaches=debug=0;
+    assert(dpavservep_init(&v27)==0);
+    assert(starts==1&&!waits&&!warnings&&!shutdowns&&!detaches&&!debug);
+    assert(v27.dcpavservep==&endpoint&&endpoint.wire_v2&&!endpoint.inline_v2);
+    assert(endpoint.endpoint==DPAVSERV_ENDPOINT&&!v27.dcpavserv.enabled);
+    /* A processor whose match data names the endpoint (T6050 dcpext0: 0x2a) uses it. */
+    struct apple_dcp t6050={.fw_compat=DCP_FIRMWARE_V_27_0,.hw={.dpavserv_endpoint=DPAVSERV_ENDPOINT_V2}};
+    waits=warnings=starts=shutdowns=detaches=debug=0;
+    assert(dpavservep_init(&t6050)==0);
+    assert(starts==1&&!waits&&!warnings&&!shutdowns&&!detaches&&!debug);
+    assert(t6050.dcpavservep==&endpoint&&endpoint.wire_v2&&!endpoint.inline_v2);
+    assert(endpoint.endpoint==DPAVSERV_ENDPOINT_V2&&!t6050.dcpavserv.enabled);
+    puts("PASS optional legacy discovery with a sink, no wait and late re-probe without one, AFKV2 early/absent service, firmware 27, match-data endpoint, endpoint failures");
+    return 0;
+}
+'''

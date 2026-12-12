@@ -31,20 +31,36 @@ static void tb_dump_hop(const struct tb_path_hop *hop, const struct tb_regs_hop 
 		    regs->unknown1, regs->unknown2, regs->unknown3);
 }
 
+/*
+ * The adapter that @hop, read from @port, sends the path out of: the router
+ * reports it, so it is NULL if the router has no such adapter.
+ */
+static struct tb_port *tb_path_hop_out_port(struct tb_port *port,
+					    const struct tb_regs_hop *hop)
+{
+	struct tb_switch *sw = port->sw;
+
+	/* Adapter 0 is the control adapter: no tunnel path leaves through it */
+	if (!hop->out_port || hop->out_port > sw->config.max_port_number) {
+		tb_port_warn_ratelimited(port, "path goes out of invalid adapter %u\n",
+					 hop->out_port);
+		return NULL;
+	}
+
+	return &sw->ports[hop->out_port];
+}
+
 static struct tb_port *tb_path_find_dst_port(struct tb_port *src, int src_hopid,
 					     int dst_hopid)
 {
 	struct tb_port *port, *out_port = NULL;
 	struct tb_regs_hop hop;
-	struct tb_switch *sw;
 	int i, ret, hopid;
 
 	hopid = src_hopid;
 	port = src;
 
 	for (i = 0; port && i < TB_PATH_MAX_HOPS; i++) {
-		sw = port->sw;
-
 		ret = tb_port_read(port, &hop, TB_CFG_HOPS, 2 * hopid, 2);
 		if (ret) {
 			tb_port_warn(port, "failed to read path at %d\n", hopid);
@@ -54,7 +70,9 @@ static struct tb_port *tb_path_find_dst_port(struct tb_port *src, int src_hopid,
 		if (!hop.enable)
 			return NULL;
 
-		out_port = &sw->ports[hop.out_port];
+		out_port = tb_path_hop_out_port(port, &hop);
+		if (!out_port)
+			return NULL;
 		hopid = hop.next_hop;
 		port = out_port->remote;
 	}
@@ -106,7 +124,6 @@ struct tb_path *tb_path_discover(struct tb_port *src, int src_hopid,
 	struct tb_port *out_port;
 	struct tb_regs_hop hop;
 	struct tb_path *path;
-	struct tb_switch *sw;
 	struct tb_port *p;
 	size_t num_hops;
 	int ret, i, h;
@@ -129,8 +146,6 @@ struct tb_path *tb_path_discover(struct tb_port *src, int src_hopid,
 	num_hops = 0;
 
 	for (i = 0; p && i < TB_PATH_MAX_HOPS; i++) {
-		sw = p->sw;
-
 		ret = tb_port_read(p, &hop, TB_CFG_HOPS, 2 * h, 2);
 		if (ret) {
 			tb_port_warn(p, "failed to read path at %d\n", h);
@@ -141,7 +156,9 @@ struct tb_path *tb_path_discover(struct tb_port *src, int src_hopid,
 		if (!hop.enable)
 			break;
 
-		out_port = &sw->ports[hop.out_port];
+		out_port = tb_path_hop_out_port(p, &hop);
+		if (!out_port)
+			return NULL;
 		if (last)
 			*last = out_port;
 
@@ -170,7 +187,9 @@ struct tb_path *tb_path_discover(struct tb_port *src, int src_hopid,
 	for (i = 0; i < num_hops; i++) {
 		int next_hop;
 
-		sw = p->sw;
+		/* Ended early: a router reported an adapter without a link this time */
+		if (!p)
+			goto err;
 
 		ret = tb_port_read(p, &hop, TB_CFG_HOPS, 2 * h, 2);
 		if (ret) {
@@ -178,10 +197,18 @@ struct tb_path *tb_path_discover(struct tb_port *src, int src_hopid,
 			goto err;
 		}
 
+		/* The hop may have been disabled since the first pass */
+		if (!hop.enable)
+			goto err;
+
+		/* Read again: the router may report another adapter this time */
+		out_port = tb_path_hop_out_port(p, &hop);
+		if (!out_port)
+			goto err;
+
 		if (alloc_hopid && tb_port_alloc_in_hopid(p, h, h) < 0)
 			goto err;
 
-		out_port = &sw->ports[hop.out_port];
 		next_hop = hop.next_hop;
 
 		if (alloc_hopid &&
@@ -359,6 +386,7 @@ void tb_path_free(struct tb_path *path)
 		}
 	}
 
+	kfree(path->sleep_hops);
 	kfree(path);
 }
 
@@ -412,7 +440,8 @@ static int __tb_path_deactivate_hop(struct tb_port *port, int hop_index,
 				 * in the USB4 spec so we clear them
 				 * only for pre-USB4 adapters.
 				 */
-				if (!tb_switch_is_usb4(port->sw)) {
+				if (tb_port_is_null(port) ||
+				    !tb_switch_is_usb4(port->sw)) {
 					hop.ingress_fc = 0;
 					hop.ingress_shared_buffer = 0;
 				}
@@ -479,11 +508,13 @@ void tb_path_deactivate(struct tb_path *path)
 	path->activated = false;
 }
 
+#include "path-sleep.c"
+
 /**
  * tb_path_activate() - activate a path
  * @path: Path to activate
  *
- * Activate a path starting with the last hop and iterating backwards. The
+ * Activate a path starting with the first hop and ending on the last hop. The
  * caller must fill path->hops before calling tb_path_activate().
  *
  * Return: %0 on success, negative errno otherwise.
@@ -525,22 +556,25 @@ int tb_path_activate(struct tb_path *path)
 	}
 
 	/* Activate hops. */
-	for (i = path->path_length - 1; i >= 0; i--) {
+	for (i = 0; i < path->path_length; i++) {
 		struct tb_regs_hop hop = { 0 };
 
 		/* If it is left active deactivate it first */
 		__tb_path_deactivate_hop(path->hops[i].in_port,
 				path->hops[i].in_hop_index, path->clear_fc);
 
-		/* dword 0 */
+		/* Needed for USB4 routers, read path config space before write */
+		res = tb_port_read(path->hops[i].in_port, &hop, TB_CFG_HOPS,
+				   2 * path->hops[i].in_hop_index, 2);
+		if (res)
+			goto err;
+
 		hop.next_hop = path->hops[i].next_hop_index;
 		hop.out_port = path->hops[i].out_port->port;
-		hop.initial_credits = path->hops[i].initial_credits;
 		hop.pmps = path->hops[i].pm_support;
 		hop.unknown1 = 0;
 		hop.enable = 1;
 
-		/* dword 1 */
 		out_mask = (i == path->path_length - 1) ?
 				TB_PATH_DESTINATION : TB_PATH_INTERNAL;
 		in_mask = (i == 0) ? TB_PATH_SOURCE : TB_PATH_INTERNAL;
@@ -550,12 +584,21 @@ int tb_path_activate(struct tb_path *path)
 		hop.drop_packages = path->drop_packages;
 		hop.counter = path->hops[i].in_counter_index;
 		hop.counter_enable = path->hops[i].in_counter_index != -1;
-		hop.ingress_fc = path->ingress_fc_enable & in_mask;
 		hop.egress_fc = path->egress_fc_enable & out_mask;
-		hop.ingress_shared_buffer = path->ingress_shared_buffer
-					    & in_mask;
-		hop.egress_shared_buffer = path->egress_shared_buffer
-					    & out_mask;
+		hop.egress_shared_buffer = path->egress_shared_buffer & out_mask;
+		/*
+		 * Protocol adapters IFC and ISE bits, and Path Credits
+		 * Allocated are vendor defined in the USB4 spec so we
+		 * program them only for pre-USB4 and lane adapters.
+		 */
+		if (tb_port_is_null(path->hops[i].in_port) ||
+		    !tb_switch_is_usb4(path->hops[i].in_port->sw)) {
+			hop.initial_credits = path->hops[i].initial_credits;
+			hop.ingress_fc = path->ingress_fc_enable & in_mask;
+			hop.ingress_shared_buffer =
+				path->ingress_shared_buffer & in_mask;
+		}
+
 		hop.unknown3 = 0;
 
 		tb_port_dbg(path->hops[i].in_port, "Writing hop %d\n", i);
@@ -563,7 +606,7 @@ int tb_path_activate(struct tb_path *path)
 		res = tb_port_write(path->hops[i].in_port, &hop, TB_CFG_HOPS,
 				    2 * path->hops[i].in_hop_index, 2);
 		if (res) {
-			__tb_path_deactivate_hops(path, i);
+			__tb_path_deactivate_hops(path, 0);
 			__tb_path_deallocate_nfc(path, 0);
 			goto err;
 		}

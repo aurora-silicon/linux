@@ -17,6 +17,11 @@
 #include <linux/usb/typec.h>
 #include "usb.h"
 
+/* Quirks that hub_id_table assigns through driver_info */
+#define HUB_QUIRK_CHECK_PORT_AUTOSUSPEND	BIT(0)
+#define HUB_QUIRK_DISABLE_AUTOSUSPEND		BIT(1)
+#define HUB_QUIRK_REDUCE_FRAME_INTR_BINTERVAL	BIT(2)
+
 struct usb_hub {
 	struct device		*intfdev;	/* the "interface" device */
 	struct usb_device	*hdev;
@@ -84,6 +89,13 @@ struct usb_hub {
  * @dev: generic device interface
  * @port_owner: port's owner
  * @peer: related usb2 and usb3 ports (share the same connector)
+ * @connector_node: firmware identity of the physical connector
+ * @reconnect_hs: USB2 hub observed before its SuperSpeed connection
+ * @reconnect_ss: SuperSpeed hub requesting that USB2 connection restart
+ * @ss_reconnected: the current USB2 attachment already had its late-SS handover
+ * @ss_reconnect_pending: consume the connection event from our own power cycle
+ * @ss_handover_generation: explicit SS lane handovers, under usb_port_peer_mutex
+ * @ss_reconnect_generation: handover serviced by the last USB2 reconnect
  * @connector: USB Type-C connector
  * @req: default pm qos request for hubs without port power control
  * @connect_type: port's connect type
@@ -91,12 +103,16 @@ struct usb_hub {
  * @state_kn: kernfs_node of the sysfs attribute that accesses @state
  * @location: opaque representation of platform connector location
  * @status_lock: synchronize port_event() vs usb_port_{suspend|resume}
+ * @power_lock: serialize administrative disable with runtime resume
  * @portnum: port index num based one
  * @is_superspeed cache super-speed status
  * @usb3_lpm_u1_permit: whether USB3 U1 LPM is permitted.
  * @usb3_lpm_u2_permit: whether USB3 U2 LPM is permitted.
  * @early_stop: whether port initialization will be stopped earlier.
  * @ignore_event: whether events of the port are ignored.
+ * @disabled: switched off through the "disable" attribute
+ * @held_off: switched off by usb_hub_port_power_off(), which holds the port
+ *	runtime-active until usb_hub_port_power_on()
  */
 struct usb_port {
 	struct usb_device *child;
@@ -104,12 +120,16 @@ struct usb_port {
 	struct usb_dev_state *port_owner;
 	struct usb_port *peer;
 	struct typec_connector *connector;
+	struct device_node *connector_node;
+	struct usb_device *reconnect_hs;
+	struct usb_device *reconnect_ss;
 	struct dev_pm_qos_request *req;
 	enum usb_port_connect_type connect_type;
 	enum usb_device_state state;
 	struct kernfs_node *state_kn;
 	usb_port_location_t location;
 	struct mutex status_lock;
+	struct mutex power_lock; /* administrative disable vs runtime resume */
 	u32 over_current_count;
 	u8 portnum;
 	u32 quirks;
@@ -118,7 +138,57 @@ struct usb_port {
 	unsigned int is_superspeed:1;
 	unsigned int usb3_lpm_u1_permit:1;
 	unsigned int usb3_lpm_u2_permit:1;
+	bool disabled;
+	bool held_off;
+	bool ss_reconnected;
+	bool ss_reconnect_pending;
+	u32 ss_handover_generation;
+	u32 ss_reconnect_generation;
 };
+
+/* usb_port_peer_mutex protects the peer and both handover counters. */
+static inline bool usb_port_ss_reconnect_done(const struct usb_port *port)
+{
+	return port->ss_reconnected && port->peer &&
+	       port->ss_reconnect_generation == port->peer->ss_handover_generation;
+}
+
+static inline bool usb_port_may_queue_ss_reconnect(const struct usb_port *port,
+						   const struct usb_device *ss)
+{
+	return port->child && !usb_port_ss_reconnect_done(port) &&
+	       (port->reconnect_hs != port->child || port->reconnect_ss != ss);
+}
+
+/* Caller holds the hub lock and usb_port_peer_mutex. */
+static inline void usb_port_ss_reconnect_event(struct usb_port *port, u16 status, u16 change)
+{
+	if (port->held_off ||
+	    (port->ss_reconnect_pending && !(status & USB_PORT_STAT_CONNECTION) &&
+	     !(change & USB_PORT_STAT_C_CONNECTION)))
+		return;
+	if (!(status & USB_PORT_STAT_CONNECTION) ||
+	    (!port->ss_reconnect_pending && (change & USB_PORT_STAT_C_CONNECTION)))
+		port->ss_reconnected = false;
+	port->ss_reconnect_pending = false;
+}
+
+/* A late SS hub may restart only the same, still-live USB3-capable USB2 hub. */
+static inline bool usb_port_needs_ss_reconnect(const struct usb_port *port,
+					       const struct usb_device *hs,
+					       const struct usb_device *ss)
+{
+	return hs && ss && !usb_port_ss_reconnect_done(port) && !port->is_superspeed &&
+	       port->child == hs && port->peer &&
+	       port->peer->is_superspeed && port->connector_node &&
+	       port->peer->connector_node == port->connector_node &&
+	       READ_ONCE(port->peer->child) == ss && !port->disabled && !port->held_off &&
+	       !port->port_owner && READ_ONCE(hs->state) == USB_STATE_CONFIGURED &&
+	       READ_ONCE(ss->state) == USB_STATE_CONFIGURED && hs->speed == USB_SPEED_HIGH &&
+	       ss->speed >= USB_SPEED_SUPER &&
+	       hs->descriptor.bDeviceClass == USB_CLASS_HUB &&
+	       ss->descriptor.bDeviceClass == USB_CLASS_HUB;
+}
 
 #define to_usb_port(_dev) \
 	container_of(_dev, struct usb_port, dev)
@@ -183,3 +253,7 @@ static inline int hub_port_debounce_be_stable(struct usb_hub *hub,
 {
 	return hub_port_debounce(hub, port1, false);
 }
+
+#if IS_ENABLED(CONFIG_KUNIT)
+unsigned long usb_hub_id_quirks(struct usb_interface *intf);
+#endif

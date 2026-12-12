@@ -45,12 +45,10 @@ static int of_iommu_configure_dev_id(struct device_node *master_np,
 				     struct device *dev,
 				     const u32 *id)
 {
-	struct of_phandle_args iommu_spec = { .args_count = 1 };
+	struct of_phandle_args iommu_spec = {};
 	int err;
 
-	err = of_map_id(master_np, *id, "iommu-map",
-			 "iommu-map-mask", &iommu_spec.np,
-			 iommu_spec.args);
+	err = of_map_iommu_id(master_np, *id, &iommu_spec);
 	if (err)
 		return err;
 
@@ -233,7 +231,7 @@ void of_iommu_get_resv_regions(struct device *dev, struct list_head *list)
 		maps = of_get_property(it.node, "iommu-addresses", &size);
 		if (!maps)
 			continue;
-		if (size % sizeof(*maps)) {
+		if (size <= 0 || size % sizeof(*maps)) {
 			dev_warn(dev, "Invalid iommu-addresses size %d\n", size);
 			continue;
 		}
@@ -245,21 +243,45 @@ void of_iommu_get_resv_regions(struct device *dev, struct list_head *list)
 			phys_addr_t iova;
 			size_t length;
 			u32 phandle;
+			int cells;
+			const __be32 *next;
 
 			phandle = be32_to_cpup(maps++);
 			np = of_find_node_by_phandle(phandle);
 			if (!np) {
-				dev_warn(dev, "Invalid iommu-addresses phandle %#x\n", phandle);
+				/*
+				 * A boot loader writes phandle 0 for an owner that has
+				 * none. Such a tuple cannot name this device, and its
+				 * cell count is unknown, so stop as for any unknown
+				 * owner, without warning about the loader's form.
+				 */
+				if (phandle)
+					dev_warn(dev, "Invalid iommu-addresses phandle %#x\n",
+						 phandle);
+				else
+					dev_dbg(dev, "%pOF: iommu-addresses owner without a phandle\n",
+						it.node);
 				break;
 			}
 
-			/* Consume every tuple, including mappings owned by another device. */
-			maps = of_translate_dma_region_checked(np, maps, end - maps,
-							       &iova, &length);
-			if (!maps) {
-				dev_warn(dev, "Invalid iommu-addresses translation\n");
+			cells = of_dma_region_cells(np);
+			if (cells < 0 || cells > end - maps) {
+				dev_warn(dev, "Truncated or invalid iommu-addresses tuple in %pOF\n",
+					 it.node);
 				break;
 			}
+			next = maps + cells;
+			if (np != dev->of_node) {
+				/* Foreign tuples need their cell count, not DMA translation. */
+				maps = next;
+				continue;
+			}
+			if (!of_translate_dma_region_checked(np, maps, cells, &iova, &length)) {
+				dev_warn(dev, "Invalid iommu-addresses translation\n");
+				maps = next;
+				continue;
+			}
+			maps = next;
 
 			if (np == dev->of_node) {
 				int prot = IOMMU_READ | IOMMU_WRITE;

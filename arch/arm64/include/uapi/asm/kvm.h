@@ -106,6 +106,7 @@ struct kvm_regs {
 #define KVM_ARM_VCPU_PTRAUTH_GENERIC	6 /* VCPU uses generic authentication */
 #define KVM_ARM_VCPU_HAS_EL2		7 /* Support nested virtualization */
 #define KVM_ARM_VCPU_HAS_EL2_E2H0	8 /* Limit NV support to E2H RES0 */
+#define KVM_ARM_VCPU_PMU_V3_STRICT	9 /* No default PMU creation */
 
 struct kvm_vcpu_init {
 	__u32 target;
@@ -385,6 +386,15 @@ enum {
 
 /* Vendor hyper call function numbers 64-127 */
 #define KVM_REG_ARM_VENDOR_HYP_BMAP_2		KVM_REG_ARM_FW_FEAT_BMAP_REG(3)
+
+/* Aurora: KVM emulates Apple ASPSR_EL1 for the guest (function 94) */
+#define KVM_REG_ARM_VENDOR_HYP_BIT_AURORA_APPLE_ASPSR	30
+
+/* Aurora: KVM emulates Apple AFPCR_EL0 for the guest (function 95) */
+#define KVM_REG_ARM_VENDOR_HYP_BIT_AURORA_APPLE_AFPCR	31
+
+/* Aurora: KVM gives the guest Apple AMX (function 93) */
+#define KVM_REG_ARM_VENDOR_HYP_BIT_AURORA_APPLE_AMX	29
 
 enum {
 	KVM_REG_ARM_VENDOR_HYP_BIT_DISCOVER_IMPL_VER	= 0,

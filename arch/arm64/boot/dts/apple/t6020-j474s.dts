@@ -9,8 +9,6 @@
 
 /dts-v1/;
 
-#define ENABLE_DCPEXT_TYPEC
-
 #include "t6020.dtsi"
 
 /*
@@ -29,6 +27,7 @@
 &wifi0 {
 	compatible = "pci14e4,4434";
 	brcm,board-type = "apple,tasmania";
+	wakeup-source;
 };
 
 &bluetooth0 {
@@ -87,7 +86,7 @@
 	status = "disabled";
 };
 &display {
-	iommus = <&dispext0_dart 0>, <&dispext1_dart 0>;
+	iommus = <&dispext0_dart 0 0x100 0x0 0x10 0x0>, <&dispext1_dart 0 0x100 0x0 0x10 0x0>;
 };
 &dispext0_dart {
 	status = "okay";
@@ -128,3 +127,7 @@
 };
 
 #include "hwmon-mini.dtsi"
+
+#include "t6020-peripherals.dtsi"
+
+#include "t6020-j474s-peripherals.dtsi"

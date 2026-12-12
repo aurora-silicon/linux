@@ -14,6 +14,20 @@ config VIDEO_APPLE_AVD
 	help
 	  Support the Apple Silicon stateless video decoder.
 
-	  Build the decoder firmware from https://github.com/aurora-silicon/avd-fw
+	  T8152 uses host submission and does not need a firmware image.
+
+	  For earlier SoCs, build the decoder firmware from https://github.com/aurora-silicon/avd-fw
 	  and install it under /lib/firmware/apple/. J700/T8140 uses the
 	  avd-fw-v5-t0.bin image. Firmware is supplied separately from this driver.
+
+config VIDEO_APPLE_AVD_KUNIT_TEST
+	tristate "KUnit tests for the Apple video decoder" if !KUNIT_ALL_TESTS
+	depends on VIDEO_APPLE_AVD && KUNIT
+	default KUNIT_ALL_TESTS
+	help
+	  Build KUnit tests for the Apple video decoder. They exercise the
+	  H.264 slice bounds, frame-slot ownership, and runtime power management,
+	  including suspend gating and resubmission after firmware resume, and
+	  the picture format an OUTPUT format change takes from the controls.
+
+	  If unsure, say N.

@@ -33,7 +33,7 @@ impl QueueOwner {
         // SAFETY: The name is NUL terminated and contains no format specifiers.
         let raw = unsafe {
             bindings::alloc_workqueue_noprof(
-                c_str!("asahi-ts-cleanup").as_char_ptr(),
+                c_str!("aurora-ts-cleanup").as_char_ptr(),
                 bindings::wq_flags_WQ_UNBOUND | bindings::wq_flags_WQ_MEM_RECLAIM,
                 0,
             )
@@ -84,11 +84,14 @@ impl<T: Send + 'static> WorkItem for Item<T> {
 pub(crate) struct Deferred<T: Send + 'static>(Option<Pin<KBox<Item<T>>>>);
 
 impl<T: Send + 'static> Deferred<T> {
+    /// Heap bytes one deferred value takes: the value and its release work item.
+    pub(crate) const HEAP_BYTES: usize = core::mem::size_of::<Item<T>>();
+
     pub(crate) fn new(value: T) -> Result<Self> {
         let item = KBox::pin_init(
             pin_init!(Item {
                 value,
-                work <- new_work!("Asahi timestamp cleanup"),
+                work <- new_work!("Aurora timestamp cleanup"),
             }),
             GFP_KERNEL,
         )?;

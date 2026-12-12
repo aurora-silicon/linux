@@ -1,0 +1,564 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Mac Studio (M5 Ultra, 2026)
+ *
+ * target-type: J775D
+ *
+ * Copyright The Asahi Linux Contributors
+ */
+
+/dts-v1/;
+
+#include "t6050-ultra.dtsi"
+#include "t6050-studio-audio.dtsi"
+
+/ {
+	compatible = "apple,j775d", "apple,t6050", "apple,arm-platform";
+	model = "Apple Mac Studio (M5 Ultra, 2026)";
+	chassis-type = "desktop";
+
+	aliases {
+		serial0 = &dockchannel;
+		/* the boot loader fills in the MAC address through this alias */
+		ethernet0 = &ethernet0;
+		/* kboot fills the N1's factory addresses from /chosen through these */
+		wifi0 = &n1_alpha;
+		bluetooth0 = &n1_beta;
+		/* Aura's kboot_setup_atc() fills this PHY's tunables from /arm-io/atc-phy2. */
+		atcphy2 = &atc2_phy;
+		/* The same fills /arm-io/atc-phy1's (rear USB-C port 2, USB data). */
+		atcphy1 = &atc1_phy;
+		/* And rear port 4's and the front ports' (die 1), while their chains wait for the PHY. */
+		atcphy3 = &atc3_phy;
+		atcphy4 = &atc4_phy;
+		atcphy5 = &atc1_phy_die1;
+		/* Aura's ACIO tunable copy fills rear port 4's router (/arm-io/acio3) through these. */
+		usb4-3-acio = &acio3;
+		usb4-3-nhi = &acio3_nhi;
+		/* asahi-bless and the boot loader's dt_set_nvram find the partition by this alias */
+		nvram = &nvram;
+	};
+
+	/*
+	 * No stdout-path: the boot loader passes the console on the command
+	 * line when it wants one.
+	 */
+	chosen {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+	};
+};
+
+&sound {
+	compatible = "apple,j775d-macaudio", "apple,macaudio";
+	model = "Mac Studio J775D";
+};
+
+/*
+ * The AOP, with its RTKit mailbox, its DART and the audio DMA controller, booted over the RTKit
+ * mailbox alone. This board's AOP firmware does not service the setup port: started through both,
+ * it sends nothing there and leaves the AP's message unread. The setup mailbox stays described,
+ * disabled.
+ */
+&aop_mbox {
+	status = "okay";
+};
+
+&aop_dart {
+	status = "okay";
+};
+
+&admac_base_ns {
+	status = "okay";
+};
+
+&aop {
+	mboxes = <&aop_mbox>;
+	mbox-names = "mbox";
+	status = "okay";
+};
+
+/*
+ * Shared with the Mac mini: the onboard Ethernet (PCIe port 2, an RTL8127A here) and rear
+ * USB-C ports 1-3. Port 1 (HPM0, "back-right") is reserved for the debug link.
+ */
+#define T6050_DESKTOP_HPM1_LABEL "USB-C Back-right-middle"
+#define T6050_DESKTOP_HPM2_LABEL "USB-C Back-left-middle"
+#include "t6050-desktop.dtsi"
+
+/*
+ * PCIe ports 2 (the onboard 10 Gb Ethernet) and 3 (the rear USB-A xHCI). The boot loader
+ * powers and trains both links; it disables a port, and its DART, whose link did not come up.
+ * Port 2's node is in t6050-desktop.dtsi.
+ *
+ * Port 0 carries the N1 (Wi-Fi and Bluetooth), described disabled until the boot loader trains
+ * it (pci@0,0 below).
+ */
+&pcie0 {
+	reg = <0x1c 0xb0000000 0x0 0x10000000>,
+	      <0x4 0x14000000 0x0 0x4000>,
+	      <0x4 0x12028000 0x0 0x8000>,
+	      <0x4 0x17018000 0x0 0x4000>,
+	      <0x4 0x12024000 0x0 0x4000>,
+	      <0x4 0x13028000 0x0 0x8000>,
+	      <0x4 0x1701c000 0x0 0x4000>,
+	      <0x4 0x13024000 0x0 0x4000>,
+	      <0x4 0x10028000 0x0 0x8000>,
+	      <0x4 0x17010000 0x0 0x4000>,
+	      <0x4 0x10024000 0x0 0x4000>;
+	reg-names = "config", "rc", "port2", "phy2", "intr2axi2",
+		    "port3", "phy3", "intr2axi3",
+		    "port0", "phy0", "intr2axi0";
+	interrupts = <AIC_IRQ 0 1539 IRQ_TYPE_LEVEL_HIGH>,
+		     <AIC_IRQ 0 1547 IRQ_TYPE_LEVEL_HIGH>,
+		     <AIC_IRQ 0 1523 IRQ_TYPE_LEVEL_HIGH>;
+	interrupt-names = "port2", "port3", "port0";
+
+	/*
+	 * The boot loader numbers port 2's secondary bus 1 and port 3's 2;
+	 * port 0's is 3 until a boot loader that trains it renumbers all three
+	 * in the PCI core's order. The N1's three functions are on DART
+	 * streams 1-3.
+	 */
+	iommu-map = <0x100 &dart_apcie2 1 1>,
+		    <0x200 &dart_apcie3 1 1>,
+		    <0x300 &dart_apcie0 1 3>;
+	bus-range = <0 3>;
+
+	port03: pci@3,0 {
+		device_type = "pci";
+		reg = <0x1800 0 0 0 0>;
+		bus-range = <2 2>;
+		apple,link-trained-by-bootloader;
+
+		#address-cells = <3>;
+		#size-cells = <2>;
+		ranges;
+
+		interrupt-controller;
+		#interrupt-cells = <1>;
+		interrupt-map-mask = <0 0 0 7>;
+		interrupt-map = <0 0 0 1 &port03 0 0 0 0>,
+				<0 0 0 2 &port03 0 0 0 1>,
+				<0 0 0 3 &port03 0 0 0 2>,
+				<0 0 0 4 &port03 0 0 0 3>;
+	};
+
+	/*
+	 * The N1 Wi-Fi/Bluetooth (106b:1900, its ROM), trained by the bootloader after the SMC
+	 * releases its reset. Its driver boots the firmware and has this port reset after the ROM
+	 * stage; Control, Alpha (Wi-Fi) and Beta (Bluetooth) then answer at functions 0-2.
+	 * Disabled with its DART: a bootloader that trains the port enables both and renumbers the
+	 * buses here (bus-range, reg, iommu-map) to the PCI core's order, port 0 first.
+	 */
+	port00: pci@0,0 {
+		device_type = "pci";
+		reg = <0x0 0 0 0 0>;
+		bus-range = <3 3>;
+		apple,link-trained-by-bootloader;
+		/*
+		 * Its PERST# (pci-bridge0 function-perst): /arm-io/gpio0 pin 0x50, pad
+		 * register 0x140 of pinctrl_ap, which owns the pad (and exposes it: see
+		 * its gpio-reserved-ranges below). Driven only by the root-port reset after
+		 * the N1's ROM stage.
+		 */
+		reset-gpios = <&pinctrl_ap 80 GPIO_ACTIVE_LOW>;
+		status = "disabled";
+
+		#address-cells = <3>;
+		#size-cells = <2>;
+		ranges;
+
+		interrupt-controller;
+		#interrupt-cells = <1>;
+		interrupt-map-mask = <0 0 0 7>;
+		interrupt-map = <0 0 0 1 &port00 0 0 0 0>,
+				<0 0 0 2 &port00 0 0 0 1>,
+				<0 0 0 3 &port00 0 0 0 2>,
+				<0 0 0 4 &port00 0 0 0 3>;
+
+		/* The firmware: the chip's image with this board's ticket; platform ID is
+		 * (board 0x12 << 16) | chip 0x6050 */
+		n1_control: control@0,0 {
+			compatible = "pci106b,1900";
+			reg = <0x30000 0x0 0x0 0x0 0x0>;
+			firmware-name = "apple/centauri/j775d-ftab.bin";
+			apple,centauri-platform-id = <0x00126050>;
+			apple,centauri-protocol = <27>;
+		};
+
+		n1_alpha: wifi@0,1 {
+			compatible = "pci106b,1902";
+			reg = <0x30100 0x0 0x0 0x0 0x0>;
+			local-mac-address = [00 00 00 00 00 00];
+		};
+
+		n1_beta: bluetooth@0,2 {
+			compatible = "pci106b,1903";
+			reg = <0x30200 0x0 0x0 0x0 0x0>;
+			local-bd-address = [00 00 00 00 00 00];
+		};
+	};
+};
+
+/* The pins this board's nodes name, and no others */
+&pinctrl_ap {
+	/*
+	 * Every pin reads cleanly, but only
+	 * the pins a node in this file names are exposed: 80 (PCIe port 0's PERST#, ADT
+	 * pci-bridge0 function-perst), 106 (amp IRQ), 107 (amp shutdown), 134 (jack IRQ)
+	 * and 139 (jack codec reset), from the ADT's audio-speaker and audio-codec-output.
+	 * A reserved line cannot be requested (gpiolib answers -EINVAL), so a node that
+	 * names a new pin of pinctrl_ap opens it here too.
+	 */
+	gpio-reserved-ranges = <0 80>, <81 25>, <108 26>, <135 4>, <140 81>;
+};
+
+/*
+ * The console is on the USB debug link, which drains only while a host reads
+ * it; the machine also boots with nothing attached there.
+ */
+&dockchannel {
+	apple,tx-never-wait;
+	status = "okay";
+};
+
+&dart_apcie3 {
+	status = "okay";
+};
+
+#include "t6050-j775-hwmon.dtsi"
+
+/*
+ * The boot NOR's NVRAM: the loader fills the partition from ADT /arm-io/qspi/spinor/anvram reg
+ * (0x700000, 0xc0000 here), 12 banks of 64 KiB (/chosen nvram-bank-count, nvram-bank-size). The
+ * flash is spinor's CS0 (its reg's first cell; the second is 0x19, 25), clocked as on T8140's
+ * J700. Only this partition is exposed (no MTD_PARTITIONED_MASTER), so the rest of the boot NOR
+ * has no device node, and the controller's T8140 policy admits programs and erases only inside
+ * this partition.
+ */
+&qspi {
+	status = "okay";
+
+	flash@0 {
+		compatible = "jedec,spi-nor";
+		reg = <0>;
+		spi-max-frequency = <25000000>;
+		/* Single-wire, as on T8132's J713: no quad-enable status write at probe */
+		spi-rx-bus-width = <1>;
+		spi-tx-bus-width = <1>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			nvram: partition@700000 {
+				label = "nvram";
+				/* To be filled by the loader */
+				reg = <0x0 0x0>;
+				status = "disabled";
+			};
+		};
+	};
+};
+
+/*
+ * The HDMI converter's two power outputs (ADT dp2hdmi-gpio1): line 0 hdmi_pwr_en ('pcIO',
+ * 0x800000, 0xf0000), line 1 dp2hdmi_pwr_en ('pcIO', 0x0, 0x1a0000). Nothing drives them until
+ * the HDMI output does.
+ */
+&smc_pcio {
+	apple,output-commands = /bits/ 64 <0x000f000000800000 0x001a000000000000>;
+};
+
+/*
+ * The USB-C ports: rear ports 1-4 on ATC0-3 of die 0, front ports 5 and 6 on ATC0 and ATC1 of
+ * die 1. The HPMs of the rear ports are on nub-spmi-a0, those of the front ports on nub-spmi-a2.
+ * Rear ports 1-3 are in t6050-desktop.dtsi; rear port 4 and the front ports follow.
+ */
+&nub_spmi_a0 {
+	/* /arm-io/nub-spmi-a0/hpm3: SN201202x (ACE3), SPMI address 6, port-number 4 */
+	hpm3: usb-pd@6 {
+		compatible = "apple,sn201202x";
+		reg = <0x6 SPMI_USID>;
+
+		connector {
+			compatible = "usb-c-connector";
+			label = "USB-C Back-left";
+			power-role = "dual";
+			data-role = "host";
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+					hpm3_hs: endpoint {
+						remote-endpoint = <&usb_drd3_hs>;
+					};
+				};
+
+				port@1 {
+					reg = <1>;
+					hpm3_ss: endpoint {
+						remote-endpoint = <&atc3_phy_ep>;
+					};
+				};
+
+				/*
+				 * The USB4 router (usb4_3_acio), the PD driver's
+				 * thunderbolt-switch; port@2 is reserved for DisplayPort
+				 * (apple,dcp-typec-routes.yaml).
+				 */
+				port@3 {
+					reg = <3>;
+					hpm3_tbt: endpoint {
+						remote-endpoint = <&usb4_3_ep>;
+					};
+				};
+			};
+		};
+	};
+};
+
+&nub_spmi_a2 {
+	/* /arm-io/nub-spmi-a2/hpm4: SN201202x (ACE3), SPMI address 0xc, port-number 5 */
+	hpm4: usb-pd@c {
+		compatible = "apple,sn201202x";
+		reg = <0xc SPMI_USID>;
+
+		connector {
+			compatible = "usb-c-connector";
+			label = "USB-C Front-right";
+			power-role = "dual";
+			data-role = "host";
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+					hpm4_hs: endpoint {
+						remote-endpoint = <&usb_drd4_hs>;
+					};
+				};
+
+				port@1 {
+					reg = <1>;
+					hpm4_ss: endpoint {
+						remote-endpoint = <&atc4_phy_ep>;
+					};
+				};
+			};
+		};
+	};
+
+	/* /arm-io/nub-spmi-a2/hpm5: SN201202x (ACE3), SPMI address 0xa, port-number 6 */
+	hpm5: usb-pd@a {
+		compatible = "apple,sn201202x";
+		reg = <0xa SPMI_USID>;
+
+		connector {
+			compatible = "usb-c-connector";
+			label = "USB-C Front-left";
+			power-role = "dual";
+			data-role = "host";
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+					hpm5_hs: endpoint {
+						remote-endpoint = <&usb_drd5_hs>;
+					};
+				};
+
+				port@1 {
+					reg = <1>;
+					hpm5_ss: endpoint {
+						remote-endpoint = <&atc5_phy_ep>;
+					};
+				};
+			};
+		};
+	};
+};
+
+/* Rear USB-C port 4 (HPM3, "back-left"): ATC3, and its USB4/Thunderbolt router */
+&atc3_phy {
+	port {
+		atc3_phy_ep: endpoint {
+			remote-endpoint = <&hpm3_ss>;
+		};
+	};
+};
+
+&usb_drd3 {
+	port {
+		usb_drd3_hs: endpoint {
+			remote-endpoint = <&hpm3_hs>;
+		};
+	};
+};
+
+&acio3 {
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@1 {
+			reg = <1>;
+			usb4_3_ep: endpoint {
+				remote-endpoint = <&hpm3_tbt>;
+			};
+		};
+	};
+};
+
+/* Front USB-C port 5 (HPM4, "front-right"): die 1's ATC0 */
+&atc4_phy {
+	port {
+		atc4_phy_ep: endpoint {
+			remote-endpoint = <&hpm4_ss>;
+		};
+	};
+};
+
+&usb_drd4 {
+	port {
+		usb_drd4_hs: endpoint {
+			remote-endpoint = <&hpm4_hs>;
+		};
+	};
+};
+
+/* Front USB-C port 6 (HPM5, "front-left"): die 1's ATC1 */
+&atc1_phy_die1 {
+	port {
+		atc5_phy_ep: endpoint {
+			remote-endpoint = <&hpm5_ss>;
+		};
+	};
+};
+
+&usb_drd1_die1 {
+	port {
+		usb_drd5_hs: endpoint {
+			remote-endpoint = <&hpm5_hs>;
+		};
+	};
+};
+
+/*
+ * The HDMI port: dcpext4, die 1's dcpext0, through its fixed route (die 1's display crossbar,
+ * ufp endpoint 0, to lpdptx-phy1, dfp endpoint 4). Aura's T6050 handoff enables it with dcpext0
+ * when the engine passes the same checks. No output yet: the HDMI PHY, its converter's power and
+ * hotplug come with their drivers.
+ */
+&dcpext0_die1 {
+	apple,connector-type = "HDMI-A";
+	apple,dptx-die = <1>;
+	apple,dptx-phy = <4>;
+	/*
+	 * The fixed HDMI route: the PHY (its source select picks this engine: the crossbar has no
+	 * registers), the converter's hotplug output (AOP GPIO 14, active high) and its two power
+	 * enables (the SMC's pcIO pins 15 and 26).
+	 */
+	phys = <&lpdptx_phy1>;
+	phy-names = "dp-phy";
+	hdmi-hpd-gpios = <&pinctrl_aop 14 GPIO_ACTIVE_HIGH>;
+	hdmi-pwren-gpios = <&smc_pcio 0 GPIO_ACTIVE_HIGH>;
+	dp2hdmi-pwren-gpios = <&smc_pcio 1 GPIO_ACTIVE_HIGH>;
+};
+
+#define T6050_J775D
+/* ADT /arm-io/acio0 and acio1: rear ports 1 and 2's USB4/Thunderbolt routers (end of file) */
+#define T6050_ATC0_USB4_ROUTER
+#define T6050_ATC1_USB4_ROUTER
+/* The M5 Max die-0 blocks (nub-spmi1, nub-spmi4) */
+#include "t6050-soc-max.dtsi"
+#include "t6050-peripherals.dtsi"
+#include "t6050-media.dtsi"
+#include "t6050-sep.dtsi"
+
+/*
+ * The Mac Studio has no Touch ID sensor (ADT has no spi2/mesa node);
+ * run the SEP without biometrics for hwrng and trusted keys.
+ */
+&sep {
+	apple,no-biometric-sensor;
+};
+
+/*
+ * The other three die-0 external display engines (dcpext1..3). The shared
+ * properties live in t6050-peripherals.dtsi; each empty typec-routes container
+ * asks the boot loader to write the engine's USB-C display routes from the ADT.
+ */
+&dcpext1 {
+	apple,connector-type = "USB-C";
+
+	typec-routes {
+		#address-cells = <1>;
+		#size-cells = <0>;
+	};
+};
+
+&dcpext2 {
+	apple,connector-type = "USB-C";
+
+	typec-routes {
+		#address-cells = <1>;
+		#size-cells = <0>;
+	};
+};
+
+&dcpext3 {
+	apple,connector-type = "USB-C";
+
+	typec-routes {
+		#address-cells = <1>;
+		#size-cells = <0>;
+	};
+};
+
+#include "t6050-j775d-gpu.dtsi"
+
+/*
+ * Rear ports 1 and 2's USB4 routers with their PCIe and DP tunnels, and rear port 1 (ATC0, hpm0,
+ * the debug port) itself, as on the Mac mini (J873s). The J775d ADT's acio0-3, acio-cpu0-3,
+ * dart-acio0-3 and apciec0-3 have the J775c's interrupts, and the T6050 boards' router, NHI, DART
+ * and tunnel tunables and host DROM body are the same on every board checked. Rear port 1's PHY
+ * gets its tables from the boot loader on a normal boot (aura#574). The CIO RX_TOP values are not
+ * in hand for this board and are left unset. Rear port 3's router waits for aura's dcpext0
+ * display handoff, which enables that port's USB chain; rear port 4's (acio3, hpm3) for its own
+ * port check.
+ */
+#include "t6050-j714s-left-usb4.dtsi"
+#include "t6050-atc1-dp-tunnel.dtsi"
+#include "t6050-atc0-enable.dtsi"
+
+&atc0_phy {
+	/delete-property/ apple,tunable-lane0-rx-top-cio;
+	/delete-property/ apple,tunable-lane1-rx-top-cio;
+};
+
+&atc1_phy {
+	/delete-property/ apple,tunable-lane0-rx-top-cio;
+	/delete-property/ apple,tunable-lane1-rx-top-cio;
+};
+
+/* The LSTX pins of the two routers: 77 (acio0) and 79 (acio1) */
+&pinctrl_aop {
+	gpio-reserved-ranges = <0 77>, <78 1>, <80 5>;
+};
+
+/* Stockholm NFC: this ADT lists it at aop-spmi0 follower 9 (t6050-peripherals.dtsi). */
+&aop_spmi0 {
+	status = "okay";
+};

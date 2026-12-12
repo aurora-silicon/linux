@@ -9,7 +9,10 @@
  *          Mika Westerberg <mika.westerberg@linux.intel.com>
  */
 
+#include <linux/arch_topology.h>
 #include <linux/atomic.h>
+#include <linux/cpu.h>
+#include <linux/cpumask.h>
 #include <linux/ethtool.h>
 #include <linux/highmem.h>
 #include <linux/if_vlan.h>
@@ -17,11 +20,14 @@
 #include <linux/module.h>
 #include <linux/etherdevice.h>
 #include <linux/rtnetlink.h>
+#include <linux/sched.h>
+#include <linux/sched/topology.h>
 #include <linux/sizes.h>
 #include <linux/thunderbolt.h>
 #include <linux/uuid.h>
 #include <linux/workqueue.h>
 
+#include <net/gro.h>
 #include <net/ip6_checksum.h>
 #include <net/page_pool/helpers.h>
 
@@ -34,13 +40,14 @@
 
 #define TBNET_RING_SIZE		256
 #define TBNET_LOGIN_RETRIES	60
+#define TBNET_CONNECT_RETRIES	3
 #define TBNET_LOGOUT_RETRIES	10
 #define TBNET_THROTTLING	128000
 #define TBNET_E2E		BIT(0)
 #define TBNET_MATCH_FRAGS_ID	BIT(1)
 #define TBNET_64K_FRAMES	BIT(2)
 #define TBNET_MAX_MTU		SZ_64K
-#define TBNET_FRAME_SIZE	SZ_4K
+#define TBNET_FRAME_SIZE	TB_MAX_FRAME_SIZE
 #define TBNET_MAX_PAYLOAD_SIZE	\
 	(TBNET_FRAME_SIZE - sizeof(struct thunderbolt_ip_frame_header))
 /* Rx packets need to hold space for skb_shared_info */
@@ -151,6 +158,22 @@ struct tbnet_ring {
 };
 
 /**
+ * struct tbnet_login_rx - Remote login request waiting for an answer
+ * @pending: A request has been received and not answered yet
+ * @route: Route the request came from
+ * @sequence: Sequence number of the request
+ * @command_id: Command ID of the request
+ * @transmit_path: HopID the remote host transmits on
+ */
+struct tbnet_login_rx {
+	bool pending;
+	u64 route;
+	u8 sequence;
+	u32 command_id;
+	int transmit_path;
+};
+
+/**
  * struct tbnet - ThunderboltIP network driver private data
  * @svc: XDomain service the driver is bound to
  * @xd: XDomain the service belongs to
@@ -171,7 +194,12 @@ struct tbnet_ring {
  * @connection_lock: Lock serializing login state, connection setup,
  *		     teardown and NAPI enable state.
  * @login_retries: Number of login retries currently done
+ * @connect_retries: Number of new logins started after the DMA paths
+ *		     could not be enabled
  * @login_work: Worker to send ThunderboltIP login packets
+ * @login_rx_lock: Protects @login_rx
+ * @login_rx: Latest remote login request that has not been answered yet
+ * @login_rx_work: Worker that answers @login_rx
  * @rx_refill_work: Worker to reschedule Rx polling after a refill failure
  * @connected_work: Worker that finalizes the ThunderboltIP connection
  *		    setup and enables DMA paths for high speed data
@@ -204,7 +232,11 @@ struct tbnet {
 	int remote_transmit_path;
 	struct mutex connection_lock;
 	int login_retries;
+	int connect_retries;
 	struct delayed_work login_work;
+	spinlock_t login_rx_lock;
+	struct tbnet_login_rx login_rx;
+	struct work_struct login_rx_work;
 	struct delayed_work rx_refill_work;
 	struct work_struct connected_work;
 	struct work_struct disconnect_work;
@@ -325,6 +357,7 @@ static void start_login(struct tbnet *net)
 	mutex_lock(&net->connection_lock);
 	net->login_sent = false;
 	net->login_received = false;
+	net->connect_retries = 0;
 	mutex_unlock(&net->connection_lock);
 
 	queue_delayed_work(system_long_wq, &net->login_work,
@@ -333,15 +366,16 @@ static void start_login(struct tbnet *net)
 
 static void stop_login(struct tbnet *net)
 {
+	cancel_work_sync(&net->login_rx_work);
+	spin_lock(&net->login_rx_lock);
+	net->login_rx.pending = false;
+	spin_unlock(&net->login_rx_lock);
 	cancel_delayed_work_sync(&net->login_work);
 	cancel_work_sync(&net->connected_work);
+	/* A failed connection attempt may have started another login */
+	cancel_delayed_work_sync(&net->login_work);
 
 	netdev_dbg(net->dev, "login stopped\n");
-}
-
-static inline unsigned int tbnet_frame_size(const struct tbnet_frame *tf)
-{
-	return tf->frame.size ? : TBNET_FRAME_SIZE;
 }
 
 static void tbnet_free_buffers(struct tbnet_ring *ring)
@@ -394,7 +428,8 @@ static void tbnet_tear_down(struct tbnet *net, bool send_logout)
 
 	mutex_lock(&net->connection_lock);
 	netif_carrier_off(net->dev);
-	netif_stop_queue(net->dev);
+	/* Wait for an in-flight ndo_start_xmit before stopping its rings. */
+	netif_tx_disable(net->dev);
 
 	if (net->rings_started) {
 		int ret, retries = TBNET_LOGOUT_RETRIES;
@@ -428,8 +463,20 @@ static void tbnet_tear_down(struct tbnet *net, bool send_logout)
 		/* A poll may still own a completed frame or partial packet. */
 		tbnet_disable_napi(net);
 
+		/* Free any partially assembled packet; its fragments are
+		 * page pool pages that must go back before buffer teardown.
+		 */
+		dev_kfree_skb_any(net->skb);
+		net->skb = NULL;
+
 		tb_ring_stop(net->rx_ring.ring);
 		tb_ring_stop(net->tx_ring.ring);
+		/*
+		 * A TX completion callback running before tb_ring_stop() may
+		 * have raced with carrier_off and re-woken the queue; stop and
+		 * drain ndo_start_xmit() once no more callbacks can run.
+		 */
+		netif_tx_disable(net->dev);
 		net->rings_started = false;
 		tbnet_free_buffers(&net->rx_ring);
 		tbnet_free_buffers(&net->tx_ring);
@@ -483,29 +530,27 @@ static int tbnet_handle_packet(const void *buf, size_t size, void *data)
 		if (!netif_running(net->dev))
 			break;
 
-		ret = tbnet_login_response(net, route, sequence,
-					   pkg->hdr.command_id);
-		if (!ret) {
-			netdev_dbg(net->dev, "remote login response sent\n");
+		/*
+		 * This runs in the control channel Rx path. Answering the
+		 * request and updating the login state needs
+		 * @connection_lock, which tbnet_connected_work() holds
+		 * while it programs the DMA paths through this same
+		 * control channel. Waiting for the lock here stalls the
+		 * channel, so those config space accesses time out. The
+		 * remote host can send a second login request while we
+		 * are connecting (both ends log in at once), so hand the
+		 * request to a worker. A newer request replaces one that
+		 * has not been answered yet.
+		 */
+		spin_lock(&net->login_rx_lock);
+		net->login_rx.route = route;
+		net->login_rx.sequence = sequence;
+		net->login_rx.command_id = command_id;
+		net->login_rx.transmit_path = pkg->transmit_path;
+		net->login_rx.pending = true;
+		spin_unlock(&net->login_rx_lock);
 
-			mutex_lock(&net->connection_lock);
-			net->login_received = true;
-			net->remote_transmit_path = pkg->transmit_path;
-
-			/* If we reached the number of max retries or
-			 * previous logout, schedule another round of
-			 * login retries
-			 */
-			if (net->login_retries >= TBNET_LOGIN_RETRIES ||
-			    !net->login_sent) {
-				net->login_retries = 0;
-				queue_delayed_work(system_long_wq,
-						   &net->login_work, 0);
-			}
-			mutex_unlock(&net->connection_lock);
-
-			queue_work(system_long_wq, &net->connected_work);
-		}
+		queue_work(system_long_wq, &net->login_rx_work);
 		break;
 
 	case TBIP_LOGOUT:
@@ -591,7 +636,7 @@ static struct tbnet_frame *tbnet_get_tx_buffer(struct tbnet *net)
 	tf->frame.size = 0;
 
 	dma_sync_single_for_cpu(dma_dev, tf->frame.buffer_phy,
-				tbnet_frame_size(tf), DMA_TO_DEVICE);
+				tb_ring_frame_size(&tf->frame), DMA_TO_DEVICE);
 
 	return tf;
 }
@@ -605,7 +650,8 @@ static void tbnet_tx_callback(struct tb_ring *ring, struct ring_frame *frame,
 	/* Return buffer to the ring */
 	net->tx_ring.prod++;
 
-	if (tbnet_available_buffers(&net->tx_ring) >= TBNET_RING_SIZE / 2)
+	if (!canceled && netif_carrier_ok(net->dev) &&
+	    tbnet_available_buffers(&net->tx_ring) >= TBNET_RING_SIZE / 2)
 		netif_wake_queue(net->dev);
 }
 
@@ -649,6 +695,78 @@ static int tbnet_alloc_tx_buffers(struct tbnet *net)
 	return 0;
 }
 
+static void tbnet_connect_failed_locked(struct tbnet *net)
+{
+	/* Leave login_received set: only the peer can make it true again. */
+	lockdep_assert_held(&net->connection_lock);
+	net->login_sent = false;
+
+	/*
+	 * The remote end may already consider the connection up and then
+	 * never logs in again, so nothing would retry. Start a new login
+	 * after a delay, a few times.
+	 */
+	if (netif_running(net->dev) &&
+	    net->connect_retries < TBNET_CONNECT_RETRIES) {
+		net->connect_retries++;
+		netdev_dbg(net->dev, "connection failed, new login in %u ms (%d/%d)\n",
+			   TBNET_LOGIN_DELAY, net->connect_retries,
+			   TBNET_CONNECT_RETRIES);
+		queue_delayed_work(system_long_wq, &net->login_work,
+				   msecs_to_jiffies(TBNET_LOGIN_DELAY));
+	}
+}
+
+static bool tbnet_fill_max_cap_cpus(struct cpumask *mask)
+{
+	unsigned long min_cap = ULONG_MAX;
+	unsigned long max_cap = 0;
+	unsigned int cpu;
+
+	cpus_read_lock();
+	for_each_online_cpu(cpu) {
+		unsigned long cap = arch_scale_cpu_capacity(cpu);
+
+		if (cap < min_cap)
+			min_cap = cap;
+		if (cap > max_cap)
+			max_cap = cap;
+	}
+
+	if (min_cap >= max_cap) {
+		cpus_read_unlock();
+		return false;
+	}
+
+	if (mask) {
+		cpumask_clear(mask);
+		for_each_online_cpu(cpu) {
+			if (arch_scale_cpu_capacity(cpu) == max_cap)
+				cpumask_set_cpu(cpu, mask);
+		}
+	}
+	cpus_read_unlock();
+
+	return !mask || !cpumask_empty(mask);
+}
+
+static void tbnet_set_napi_affinity(struct tbnet *net)
+{
+	cpumask_var_t max_cpus;
+
+	if (!alloc_cpumask_var(&max_cpus, GFP_KERNEL))
+		return;
+
+	if (tbnet_fill_max_cap_cpus(max_cpus)) {
+		netdev_lock(net->dev);
+		if (net->napi.thread)
+			set_cpus_allowed_ptr(net->napi.thread, max_cpus);
+		netdev_unlock(net->dev);
+	}
+
+	free_cpumask_var(max_cpus);
+}
+
 static void tbnet_connected_work(struct work_struct *work)
 {
 	struct tbnet *net = container_of(work, typeof(*net), connected_work);
@@ -664,6 +782,9 @@ static void tbnet_connected_work(struct work_struct *work)
 	ret = tb_xdomain_alloc_in_hopid(net->xd, net->remote_transmit_path);
 	if (ret != net->remote_transmit_path) {
 		netdev_err(net->dev, "failed to allocate Rx HopID\n");
+		if (ret >= 0)
+			tb_xdomain_release_in_hopid(net->xd, ret);
+		tbnet_connect_failed_locked(net);
 		goto out_unlock;
 	}
 
@@ -703,11 +824,14 @@ static void tbnet_connected_work(struct work_struct *work)
 		goto err_stop_rings;
 	}
 
+	net->connect_retries = 0;
 	netif_carrier_on(net->dev);
 	netif_start_queue(net->dev);
 
 	netdev_dbg(net->dev, "network traffic started\n");
-	goto out_unlock;
+	mutex_unlock(&net->connection_lock);
+	tbnet_set_napi_affinity(net);
+	return;
 
 err_stop_rings:
 	tbnet_disable_napi(net);
@@ -717,8 +841,56 @@ err_stop_rings:
 	tbnet_free_buffers(&net->rx_ring);
 	tbnet_free_buffers(&net->tx_ring);
 	tb_xdomain_release_in_hopid(net->xd, net->remote_transmit_path);
+	tbnet_connect_failed_locked(net);
 out_unlock:
 	mutex_unlock(&net->connection_lock);
+}
+
+static void tbnet_login_rx_work(struct work_struct *work)
+{
+	struct tbnet *net = container_of(work, typeof(*net), login_rx_work);
+	struct tbnet_login_rx req;
+	int ret;
+
+	spin_lock(&net->login_rx_lock);
+	req = net->login_rx;
+	net->login_rx.pending = false;
+	spin_unlock(&net->login_rx_lock);
+
+	if (!req.pending || !netif_running(net->dev))
+		return;
+
+	/*
+	 * Answer under @connection_lock so that the response does not go
+	 * out on the control channel while tbnet_connected_work() is
+	 * programming the DMA paths.
+	 */
+	mutex_lock(&net->connection_lock);
+	ret = tbnet_login_response(net, req.route, req.sequence,
+				   req.command_id);
+	if (ret) {
+		mutex_unlock(&net->connection_lock);
+		netdev_warn(net->dev, "failed to send ThunderboltIP response\n");
+		return;
+	}
+
+	netdev_dbg(net->dev, "remote login response sent\n");
+
+	net->login_received = true;
+	/* The Rx HopID in use is released at teardown, keep it until then */
+	if (!net->rings_started)
+		net->remote_transmit_path = req.transmit_path;
+
+	/* If we reached the number of max retries or previous logout,
+	 * schedule another round of login retries
+	 */
+	if (net->login_retries >= TBNET_LOGIN_RETRIES || !net->login_sent) {
+		net->login_retries = 0;
+		queue_delayed_work(system_long_wq, &net->login_work, 0);
+	}
+	mutex_unlock(&net->connection_lock);
+
+	queue_work(system_long_wq, &net->connected_work);
 }
 
 static void tbnet_login_work(struct work_struct *work)
@@ -778,7 +950,7 @@ static bool tbnet_check_frame(struct tbnet *net, const struct tbnet_frame *tf,
 	}
 
 	/* Should be greater than just header i.e. contains data */
-	size = tbnet_frame_size(tf);
+	size = tb_ring_frame_size(&tf->frame);
 	if (size <= sizeof(*hdr)) {
 		net->stats.rx_length_errors++;
 		return false;
@@ -843,6 +1015,31 @@ static void tbnet_rx_refill_work(struct work_struct *work)
 	struct tbnet *net = container_of(work, struct tbnet, rx_refill_work.work);
 
 	napi_schedule(&net->napi);
+}
+
+static void tbnet_rx_deliver(struct tbnet *net, struct sk_buff *skb)
+{
+	/*
+	 * ThunderboltIP peers with TSO enabled already aggregate TCP into
+	 * ~64 KiB multi-frame superpackets on the wire. Passing those through
+	 * GRO cannot coalesce them further and forces software checksum
+	 * validation inside the NAPI poll loop instead of deferring it to
+	 * tcp_recvmsg() copy-and-csum. Bypass GRO for oversized or
+	 * non-coalesceable packets while preserving FIFO ordering with any
+	 * buffered GRO packets.
+	 */
+	if (skb->len > net->dev->mtu || skb->len > GRO_LEGACY_MAX_SIZE / 2) {
+		napi_gro_flush(&net->napi, false);
+		if (net->napi.gro.rx_count) {
+			netif_receive_skb_list(&net->napi.gro.rx_list);
+			INIT_LIST_HEAD(&net->napi.gro.rx_list);
+			net->napi.gro.rx_count = 0;
+		}
+		netif_receive_skb(skb);
+		return;
+	}
+
+	napi_gro_receive(&net->napi, skb);
 }
 
 static int tbnet_poll(struct napi_struct *napi, int budget)
@@ -935,24 +1132,24 @@ static int tbnet_poll(struct napi_struct *napi, int budget)
 		       le32_to_cpu(net->rx_hdr.frame_count) - 1;
 
 		rx_packets++;
-		net->stats.rx_bytes += frame_size;
 
 		if (last) {
+			/* Before eth_type_trans() pulls the Ethernet header. */
+			net->stats.rx_packets++;
+			net->stats.rx_bytes += skb->len;
 			skb->protocol = eth_type_trans(skb, net->dev);
 			trace_tbnet_rx_skb(skb);
-			napi_gro_receive(&net->napi, skb);
+			tbnet_rx_deliver(net, skb);
 			net->skb = NULL;
 		}
 	}
-
-	net->stats.rx_packets += rx_packets;
 
 	if (cleaned_count)
 		tbnet_alloc_rx_buffers(net, cleaned_count);
 
 	/* An empty Rx ring cannot interrupt when memory becomes available. */
 	if (tbnet_available_buffers(&net->rx_ring) < TBNET_RING_SIZE)
-		queue_delayed_work(system_wq, &net->rx_refill_work,
+		queue_delayed_work(system_dfl_wq, &net->rx_refill_work,
 				   msecs_to_jiffies(100));
 
 	if (rx_packets >= budget)
@@ -1107,7 +1304,8 @@ static bool tbnet_xmit_csum_and_map(struct tbnet *net, struct sk_buff *skb,
 						hdr->frame_index, hdr->frame_count);
 			dma_sync_single_for_device(dma_dev,
 				frames[i]->frame.buffer_phy,
-				tbnet_frame_size(frames[i]), DMA_TO_DEVICE);
+				tb_ring_frame_size(&frames[i]->frame),
+						   DMA_TO_DEVICE);
 		}
 
 		return true;
@@ -1181,7 +1379,7 @@ static bool tbnet_xmit_csum_and_map(struct tbnet *net, struct sk_buff *skb,
 	 */
 	for (i = 0; i < frame_count; i++) {
 		dma_sync_single_for_device(dma_dev, frames[i]->frame.buffer_phy,
-			tbnet_frame_size(frames[i]), DMA_TO_DEVICE);
+			tb_ring_frame_size(&frames[i]->frame), DMA_TO_DEVICE);
 	}
 
 	return true;
@@ -1431,7 +1629,7 @@ static void tbnet_generate_mac(struct net_device *dev)
 	dev->priv_flags |= IFF_LIVE_ADDR_CHANGE;
 }
 
-static int tbnet_probe(struct tb_service *svc, const struct tb_service_id *id)
+static int tbnet_probe(struct tb_service *svc)
 {
 	struct tb_xdomain *xd = tb_service_parent(svc);
 	struct net_device *dev;
@@ -1448,6 +1646,8 @@ static int tbnet_probe(struct tb_service *svc, const struct tb_service_id *id)
 	INIT_DELAYED_WORK(&net->login_work, tbnet_login_work);
 	INIT_DELAYED_WORK(&net->rx_refill_work, tbnet_rx_refill_work);
 	INIT_WORK(&net->connected_work, tbnet_connected_work);
+	INIT_WORK(&net->login_rx_work, tbnet_login_rx_work);
+	spin_lock_init(&net->login_rx_lock);
 	INIT_WORK(&net->disconnect_work, tbnet_disconnect_work);
 	mutex_init(&net->connection_lock);
 	spin_lock_init(&net->poll_lock);
@@ -1501,6 +1701,9 @@ static int tbnet_probe(struct tb_service *svc, const struct tb_service_id *id)
 		return ret;
 	}
 
+	if (tbnet_fill_max_cap_cpus(NULL))
+		dev_set_threaded(dev, NETDEV_NAPI_THREADED_ENABLED);
+
 	return 0;
 }
 
@@ -1508,14 +1711,30 @@ static void tbnet_remove(struct tb_service *svc)
 {
 	struct tbnet *net = tb_service_get_drvdata(svc);
 
-	unregister_netdev(net->dev);
+	/*
+	 * Take the protocol handler off the list before the interface goes
+	 * down, so that ThunderboltIP packets arriving during the teardown
+	 * no longer reach this device and queue new login, connect or
+	 * disconnect work for it.
+	 */
 	tb_unregister_protocol_handler(&net->handler);
+	unregister_netdev(net->dev);
+	/*
+	 * Drain any logout or login work that was queued while the interface
+	 * was down and therefore not cancelled by tbnet_stop().
+	 */
+	cancel_work_sync(&net->disconnect_work);
+	stop_login(net);
 	free_netdev(net->dev);
 }
 
 static void tbnet_shutdown(struct tb_service *svc)
 {
-	tbnet_tear_down(tb_service_get_drvdata(svc), true);
+	struct tbnet *net = tb_service_get_drvdata(svc);
+
+	tb_unregister_protocol_handler(&net->handler);
+	cancel_work_sync(&net->disconnect_work);
+	tbnet_tear_down(net, true);
 }
 
 static int tbnet_suspend(struct device *dev)
@@ -1523,13 +1742,19 @@ static int tbnet_suspend(struct device *dev)
 	struct tb_service *svc = tb_to_service(dev);
 	struct tbnet *net = tb_service_get_drvdata(svc);
 
+	/*
+	 * Unregister the protocol handler first so incoming ThunderboltIP
+	 * login or logout packets cannot queue new workers while teardown
+	 * runs (netif_device_detach() leaves netif_running() true).
+	 */
+	tb_unregister_protocol_handler(&net->handler);
+	cancel_work_sync(&net->disconnect_work);
 	stop_login(net);
 	if (netif_running(net->dev)) {
 		netif_device_detach(net->dev);
 		tbnet_tear_down(net, true);
 	}
 
-	tb_unregister_protocol_handler(&net->handler);
 	return 0;
 }
 
@@ -1553,7 +1778,7 @@ static DEFINE_SIMPLE_DEV_PM_OPS(tbnet_pm_ops, tbnet_suspend, tbnet_resume);
 
 static const struct tb_service_id tbnet_ids[] = {
 	{ TB_SERVICE("network", 1) },
-	{ },
+	{ }
 };
 MODULE_DEVICE_TABLE(tbsvc, tbnet_ids);
 

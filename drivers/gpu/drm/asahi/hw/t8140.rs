@@ -4,13 +4,24 @@
 
 use crate::g17::{
     Config,
+    CrashBuffers,
     FixedBuffer,
     Identity, //
 };
-use crate::hw::GpuVariant;
+use crate::hw::{GpuGen, GpuVariant};
 
-/// Static configuration of the T8140 GPU.
+/// Static configuration of the T8140 GPU. The exact loaded firmware selects the graph below.
 pub(crate) const CONFIG: Config = Config {
+    // Loaders before the J700 fw-text region kept running the 25G83 image unidentified.
+    firmware: crate::g17::fw::variant::Firmware::IdentifiedOrUnmeasured {
+        builds: &BUILDS,
+        unmeasured: &BUILD_25G83,
+    },
+    ..BASE
+};
+
+/// The J700 hardware before a firmware build has been selected.
+const BASE: Config = Config {
     chip_id: CHIP_ID,
     identity: Identity {
         family: 0xa,
@@ -23,10 +34,11 @@ pub(crate) const CONFIG: Config = Config {
     uat_ias: 42,
     uat_oas: 42,
     // The secondary coprocessor's kernel root follows the primary one's 256 KiB of page tables.
-    secondary_root_offset: 0x40000,
-    // The coprocessors request their crash log buffers at these addresses, in this order, and
-    // expect them to be mapped before they start.
-    crash_buffers: [
+    secondary_root_offset: Some(0x40000),
+    // Each coprocessor keeps its crash log in its own data segment and asks for it there by
+    // physical address. Without the boot loader's fw-data region the driver maps its own buffers
+    // at the low bits of those addresses, in this order, before the coprocessors start.
+    crash_buffers: CrashBuffers::FirmwareDataOrFixed([
         FixedBuffer {
             va: 0x01e1_c000,
             size: 0x8000,
@@ -35,13 +47,136 @@ pub(crate) const CONFIG: Config = Config {
             va: 0x01f5_0000,
             size: 0x8000,
         },
-    ],
+    ]),
     // Read by the firmware through the kernel lower root, whose top-level entries it only
     // samples when it starts.
-    pm_metrics: FixedBuffer {
+    profile: crate::g17::FirmwareProfile::PublishedRoots,
+    pm_metrics: Some(FixedBuffer {
         va: 0x10_0008_0000,
         size: 0x8000,
+    }),
+    recovery_slot_keys: Some(recovery::SLOT_KEYS),
+    gpu_generation: GpuGen::G17,
+    // Measured on a 5-core A18 Pro (J700, G17P B1, firmware 26A428): mesh draws of 1000,
+    // 2048, and 4096 workgroups whose workgroups count themselves in and out with atomics
+    // never had more than 64 running at once across 1 to 128 invocations and 0 to 4 KiB of
+    // shared memory (peaking at 16 with 16 KiB and 8 with 28 KiB).
+    max_mesh_workgroups: 64,
+    windows: &REGISTER_WINDOWS,
+    reserved_slots: &RESERVED_REGISTER_SLOTS,
+    perf: Some(&PERF),
+    opps: OPPS,
+    uat_quirks: crate::mmu::UatQuirks::DEFAULT,
+    region_c: Some(&crate::g17::fw::initdata::REGION_C_26A428),
+    chip: None,
+    m5: None,
+    adopt_root_entries: true,
+    fabric_bridge: true,
+    sleep_restart: true,
+    hib_keep_clients: false,
+    // Replaced by CONFIG. Keeping the old graph here makes every field of the 25G83
+    // configuration explicit and gives the 26B123 override a non-recursive base.
+    firmware: crate::g17::fw::variant::Firmware::Fixed(&crate::g17::fw::variant::V26A428),
+    // The layouts the A18 Pro has always run with.
+    core_layout: crate::g17::CoreLayout {
+        cores: None,
+        alternate_core_masks: None,
+        operand_state: crate::g17::fw::compute::OperandState::ONE_BY_SIX,
+        deflake: crate::g17::fw::render::Deflake::ONE_CLUSTER,
+        compute_blocks: crate::g17::fw::freelist::COMPUTE_BLOCKS,
     },
+};
+
+/// J700 on the common macOS 27.2 graph. Only the exactly identified 26B123 image selects it;
+/// the current 25G83 image continues to use [`BASE`] unchanged.
+const CONFIG_26B123: Config = Config {
+    profile: crate::g17::FirmwareProfile::M5PublishedRoots,
+    pm_metrics: None,
+    windows: &[],
+    reserved_slots: &[],
+    perf: None,
+    opps: 0,
+    region_c: None,
+    m5: Some(&crate::g17::fw::m5::initdata::J700_26B123),
+    firmware: crate::g17::fw::variant::Firmware::Identified(&[BUILD_26B123]),
+    ..BASE
+};
+
+/// Exact J700 builds, newest first. iBoot loads the primary and secondary b100 TEXT segments
+/// back to back. The digest excludes each role's load fields, boot arguments and entropy records,
+/// the same normalization used by the M5 build table, plus the count byte and body of the two
+/// tunable tables that follow the records (their 3-byte headers stay in the digest), which iBoot
+/// also fills on J700.
+const BUILDS: [crate::g17::fw::variant::Build; 2] = [
+    crate::g17::fw::variant::Build {
+        config: Some(&CONFIG_26B123),
+        ..BUILD_26B123
+    },
+    BUILD_25G83,
+];
+
+const BUILD_25G83: crate::g17::fw::variant::Build = crate::g17::fw::variant::Build {
+    os_version: [26, 6, 2],
+    name: "26.6.2 (25G83), G17P",
+    images: &[crate::fwid::FirmwareBuild {
+        name: "25G83 for T8140 G17P, primary then secondary",
+        text_size: 0x98000,
+        data_size: 0x260000,
+        entropy: &[[0x46251, 0x46334], [0x91bd9, 0x91cbc]],
+        boot_filled: &[
+            (0x224, 4),
+            (0x23c, 8),
+            (0x45b11, 0x740),
+            (0x46251, 0x231),
+            (0x46485, 0x34d),
+            (0x467d5, 0x34d),
+            (0x4c224, 4),
+            (0x4c23c, 8),
+            (0x91499, 0x740),
+            (0x91bd9, 0x231),
+            (0x91e0d, 0x34d),
+            (0x9215d, 0x34d),
+        ],
+        text_sha256: [
+            0xd9, 0x93, 0xb7, 0x63, 0x78, 0xfa, 0x7c, 0xab, 0x30, 0x80, 0xf8, 0xf0, 0x0b, 0xc5,
+            0x31, 0x6e, 0x86, 0xe9, 0xea, 0x14, 0x01, 0xc0, 0xb8, 0xe1, 0x79, 0x93, 0x35, 0x69,
+            0x49, 0x28, 0x42, 0x72,
+        ],
+    }],
+    variant: &crate::g17::fw::variant::V26A428,
+    config: None,
+};
+
+const BUILD_26B123: crate::g17::fw::variant::Build = crate::g17::fw::variant::Build {
+    os_version: [27, 2, 0],
+    name: "27.2 (26B123), G17P",
+    images: &[crate::fwid::FirmwareBuild {
+        name: "26B123 for T8140 G17P, primary then secondary",
+        text_size: 0x9c000,
+        data_size: 0x188000,
+        entropy: &[[0x4629c, 0x4637f], [0x95bcc, 0x95caf]],
+        boot_filled: &[
+            (0x224, 4),
+            (0x23c, 8),
+            (0x45b5c, 0x740),
+            (0x4629c, 0x231),
+            (0x464d0, 0x34d),
+            (0x46820, 0x34d),
+            (0x4c224, 4),
+            (0x4c23c, 8),
+            (0x9548c, 0x740),
+            (0x95bcc, 0x231),
+            (0x95e00, 0x34d),
+            (0x96150, 0x34d),
+        ],
+        text_sha256: [
+            0x8a, 0x8f, 0xfc, 0xcd, 0x32, 0xd6, 0x96, 0x20, 0x03, 0xf3, 0x14, 0x88, 0x87, 0x2a,
+            0x9c, 0x08, 0xc6, 0x31, 0xa2, 0xc5, 0x3a, 0xf8, 0x65, 0x4d, 0x26, 0x15, 0xf0, 0x74,
+            0xc6, 0xd0, 0x7e, 0xc7,
+        ],
+    }],
+    variant: &crate::g17::fw::variant::V26B123_G17P,
+    config: None,
 };
 
 use crate::g17::fw::initdata::{PerfConfig, RegisterWindow, PERF_STATES};
@@ -67,6 +202,8 @@ const fn window(
         size,
         unk_18,
         unk_20,
+        instances: 1,
+        phys_stride: 0,
     }
 }
 
@@ -169,6 +306,26 @@ pub(crate) mod dynamic {
     /// Canonical low mappings shared by hardware queues and their clients.
     /// Client-private allocations start after this arena.
     pub(crate) const LOWER: core::ops::Range<u64> = 0x70_0400_0000..0x70_8000_0000;
+
+    /// The A18 Pro's split of the same span ([`crate::mmu::UatQuirks::narrow_pool_window`]):
+    /// a shared window that holds the render pools of every execution context at once, and
+    /// a smaller client-private window after it.
+    pub(crate) const WIDE_LOWER: core::ops::Range<u64> = LOWER.start..0x70_d000_0000;
+    pub(crate) const WIDE_CLIENT_LOWER: core::ops::Range<u64> =
+        WIDE_LOWER.end..CLIENT_LOWER.end;
+
+    /// The firmware timestamp window (gart range 11, `HwData.unk_28`): user timestamp buffers
+    /// are aliased here so that the firmware writes their stamps itself.
+    pub(crate) const TIMESTAMP_WINDOW: core::ops::Range<u64> =
+        0xffff_fc21_8140_0000..0xffff_fc21_8540_0000;
+    // `HwData::init` (initdata.rs and v25g83.rs) writes this start as a literal.
+    const _: () = assert!(TIMESTAMP_WINDOW.start == 0xffff_fc21_8140_0000);
+
+    /// Dynamic kernel objects in the upper window: from `KERNEL_OFFSET` up to the firmware
+    /// MMIO aperture. The firmware gives the addresses from there on a fixed meaning.
+    pub(crate) const fn upper(kernel: core::ops::Range<u64>) -> core::ops::Range<u64> {
+        kernel.start + KERNEL_OFFSET..super::MMIO_APERTURE
+    }
 }
 
 /// Fixed addresses in the firmware's context-0 and context-1 address spaces.
@@ -273,7 +430,7 @@ pub(crate) mod resources {
     pub(crate) const FRAGMENT_STATUS: u64 = USER_BASE + 0x1a_8000;
     pub(crate) const RENDER_ALIASES: Range<u64> = 0x10_0200_0000..0x10_0220_0000;
     pub(crate) const TARGETS: Range<u64> = 0x10_5000_0000..0x10_6400_0000;
-    pub(crate) const TARGET_RECORD_MIN: usize = 0x4_0000;
+    pub(crate) const TARGET_RECORD_MIN: usize = TVB_PAGE as usize;
     pub(crate) const TARGET_RECORD_MAX: usize = 0x80_0000;
     pub(crate) const TPC_MIN: usize = 0x3_0000;
     pub(crate) const TPC_MAX: usize = 0x200_0000;
@@ -293,18 +450,25 @@ pub(crate) mod resources {
     ];
     pub(crate) const TVB_GROWTH: u64 = USER_BASE + 0x0400_0000;
     pub(crate) const TVB_PAIR_STRIDE: u64 = 0x2800_0000;
-    pub(crate) const RESERVED_RANGES: usize = 48;
+    pub(crate) const RESERVED_RANGES: usize = 50;
 
-    /// Compact allocations search these shared client arenas in this order.
-    pub(crate) fn compact_ranges() -> [Range<u64>; 4] {
+    /// The client arenas tiler-heap growth is placed in, so that it never takes the space of
+    /// render aliases and target records.
+    pub(crate) fn tvb_growth_ranges() -> [Range<u64>; 2] {
         let second = TVB_GROWTH + TVB_PAIR_STRIDE;
         [
-            RENDER_ALIASES,
             TVB_GROWTH
                 ..TVB_GROWTH + (TVB_MAX_BLOCKS - TVB_INITIAL_PAGES.len()) as u64 * TVB_BLOCK_STRIDE,
             second..second + TVB_MAX_BLOCKS as u64 * TVB_BLOCK_STRIDE,
-            TARGETS,
         ]
+    }
+
+    /// Compact allocations search these shared client arenas in this order. Each growth arena
+    /// holds one heap at `TVB_MAX_BLOCKS`, so they come last: a compact object there would cut
+    /// a heap short of its normal maximum.
+    pub(crate) fn compact_ranges() -> [Range<u64>; 4] {
+        let [first, second] = tvb_growth_ranges();
+        [RENDER_ALIASES, TARGETS, first, second]
     }
 
     /// All driver-owned windows reserved before the first userspace bind.
@@ -340,37 +504,17 @@ pub(crate) mod resources {
         }
         add(AUXILIARY);
         add(metrics_va..metrics_va.checked_add(METRICS_SIZE)?);
+        // The dynamic arenas the kernel places a client's queue aliases in (kick and
+        // descriptor rings, render generation state, client-private compute and render
+        // backing) stay reserved from creation too, as the fixed windows above are: an alias
+        // created later is then never mapped over a user bind, and the bind check's view of the
+        // reserved ranges cannot change between parsing a bind and committing it.
+        // Together these cover either split of the span (`WIDE_LOWER`, `WIDE_CLIENT_LOWER`).
+        add(super::dynamic::LOWER);
+        add(super::dynamic::CLIENT_LOWER);
         Some(ranges)
     }
 }
-
-/// Canonical userspace resource and its presentation in an execution context.
-#[derive(Clone, Copy)]
-pub(crate) struct ContextView {
-    pub(crate) source: u64,
-    pub(crate) low: u64,
-    pub(crate) size: usize,
-    pub(crate) write: bool,
-}
-
-const fn context_view(low: u64, size: usize, write: bool) -> ContextView {
-    ContextView {
-        source: 0x10_0000_0000 + low,
-        low,
-        size,
-        write,
-    }
-}
-
-pub(crate) const CONTEXT_VIEWS: [ContextView; 7] = [
-    context_view(0, 0x10000, false),
-    context_view(0x18000, 0x8000, false),
-    context_view(0x28000, 0x8000, false),
-    context_view(0x38000, 0x8000, false),
-    context_view(0x48000, 0x8000, false),
-    context_view(0x58000, 0x8000, true),
-    context_view(0x68000, 0xc000, true),
-];
 
 /// Scheduler accounting policy and its firmware clock domain.
 pub(crate) mod qos {
@@ -379,11 +523,14 @@ pub(crate) mod qos {
     pub(crate) const CLOCK_HZ: u64 = 24_000_000;
 }
 
-/// Firmware scheduling profiles of the DRM queue priorities. Medium-priority
-/// user queues use priority class 2 with policy 2.
+/// Firmware scheduling profiles of the DRM queue priorities. Native user
+/// queues use priority class 2 with policy 2.
 pub(crate) mod scheduling {
     use crate::g17::fw::queue::Policy;
 
+    /// `DRM_ASAHI_PRIORITY_HIGH`: class 1, as the G13 tables map HIGH; the
+    /// policy word of the user classes is kept (no macOS trace of class 1 yet).
+    pub(crate) const HIGH: Policy = Policy::new(1, 2, super::qos::CLASS, super::qos::SHARE);
     /// `DRM_ASAHI_PRIORITY_MEDIUM`.
     pub(crate) const MEDIUM: Policy = Policy::new(2, 2, super::qos::CLASS, super::qos::SHARE);
     /// `DRM_ASAHI_PRIORITY_LOW`.
@@ -393,9 +540,18 @@ pub(crate) mod scheduling {
 /// Physical workqueue capacity and logical-owner admission limits.
 pub(crate) mod queues {
     pub(crate) const RENDER_SLOTS: usize = 64;
-    pub(crate) const RENDER_PAIRS_PER_OWNER: usize = 2;
-    pub(crate) const RENDER_DEPTH: u8 = 16;
-    pub(crate) const COMPUTE_DEPTH: usize = 16;
+    // The QID budget reserves one physical pair per logical owner, which
+    // leaves room for every execution context in the shared 128-QID
+    // namespace. A second pair comes only from surplus, on G17C and G17D
+    // (g17::pairs). Commands queue at RENDER_DEPTH per pair by default, up
+    // to RENDER_DEPTH_MAX on single-pair queues whose parameter-buffer scene
+    // table can back that many in-flight renders.
+    pub(crate) const RENDER_PAIRS_MAX: usize = 2;
+    pub(crate) const RENDER_DEPTH: u8 = 32;
+    pub(crate) const RENDER_DEPTH_MAX: u8 = 64;
+    // The firmware stores an ioctl's compute completion stamps only once all of the ioctl's
+    // kicks finished, so finished commands hold their place until the ioctl's longest one ends.
+    pub(crate) const COMPUTE_DEPTH: usize = 64;
 }
 
 /// Read-only recovery evidence, sampled only for selected halted slots.

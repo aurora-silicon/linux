@@ -33,6 +33,7 @@
 #include <linux/pci.h>
 #include <linux/slab.h>
 #include <linux/acpi.h>
+#include <linux/vgaarb.h>
 /*
  * BIOS.
  */
@@ -131,7 +132,10 @@ static bool amdgpu_read_bios_from_vram(struct amdgpu_device *adev)
 			return false;
 		}
 	} else {
-		bios = ioremap_wc(vram_base, size);
+		if (pci_resource_flags(adev->pdev, 0) & IORESOURCE_MEM_NONPOSTED)
+			bios = ioremap_np(vram_base, size);
+		else
+			bios = ioremap_wc(vram_base, size);
 		if (!bios) {
 			amdgpu_bios_release(adev);
 			return false;
@@ -153,14 +157,40 @@ static bool amdgpu_read_bios_from_vram(struct amdgpu_device *adev)
 
 bool amdgpu_read_bios(struct amdgpu_device *adev)
 {
+	struct resource *res = &adev->pdev->resource[PCI_ROM_RESOURCE];
 	uint8_t __iomem *bios;
 	size_t size;
 
 	adev->bios = NULL;
-	/* XXX: some cards may return 0 for rom size? ddx has a workaround */
-	bios = pci_map_rom(adev->pdev, &size);
-	if (!bios)
-		return false;
+	if (res->flags & IORESOURCE_MEM_NONPOSTED) {
+		if (!res->parent && pci_assign_resource(adev->pdev, PCI_ROM_RESOURCE))
+			return false;
+		size = resource_size(res);
+		if (!size || pci_enable_rom(adev->pdev))
+			return false;
+		bios = ioremap_np(res->start, size);
+		if (!bios) {
+			if (!(res->flags & IORESOURCE_ROM_ENABLE))
+				pci_disable_rom(adev->pdev);
+			return false;
+		}
+		/*
+		 * The window is larger than the image. Check the ROM signature and copy only the
+		 * image, whose length the header gives in 512-byte units.
+		 */
+		if (readw(bios) != 0xaa55) {
+			iounmap(bios);
+			if (!(res->flags & IORESOURCE_ROM_ENABLE))
+				pci_disable_rom(adev->pdev);
+			return false;
+		}
+		if (readb(bios + 2) && (size_t)readb(bios + 2) * 512 < size)
+			size = (size_t)readb(bios + 2) * 512;
+	} else {
+		bios = pci_map_rom(adev->pdev, &size);
+		if (!bios)
+			return false;
+	}
 
 	adev->bios = kzalloc(size, GFP_KERNEL);
 	if (adev->bios == NULL) {
@@ -234,7 +264,11 @@ static bool amdgpu_read_platform_bios(struct amdgpu_device *adev)
 	if (!adev->bios)
 		return false;
 
-	bios = ioremap(rom, romlen);
+	if (pci_resource_flags(adev->pdev, PCI_ROM_RESOURCE) &
+	    IORESOURCE_MEM_NONPOSTED)
+		bios = ioremap_np(rom, romlen);
+	else
+		bios = ioremap(rom, romlen);
 	if (!bios)
 		goto free_bios;
 
@@ -295,8 +329,14 @@ static int amdgpu_atrm_call(acpi_handle atrm_handle, uint8_t *bios,
 	}
 
 	obj = (union acpi_object *)buffer.pointer;
-	memcpy(bios+offset, obj->buffer.pointer, obj->buffer.length);
-	len = obj->buffer.length;
+	if (!obj || obj->type != ACPI_TYPE_BUFFER) {
+		DRM_ERROR("ATRM returned an invalid object\n");
+		kfree(buffer.pointer);
+		return -EINVAL;
+	}
+
+	len = min_t(size_t, obj->buffer.length, len);
+	memcpy(bios+offset, obj->buffer.pointer, len);
 	kfree(buffer.pointer);
 	return len;
 }
@@ -507,7 +547,8 @@ static bool amdgpu_prefer_rom_resource(struct amdgpu_device *adev)
 {
 	struct resource *res = &adev->pdev->resource[PCI_ROM_RESOURCE];
 
-	return (res->flags & IORESOURCE_ROM_SHADOW);
+	return (res->flags & IORESOURCE_ROM_SHADOW) ||
+	       adev->pdev == vga_default_device();
 }
 
 static bool amdgpu_get_bios_dgpu(struct amdgpu_device *adev)

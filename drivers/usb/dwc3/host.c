@@ -7,11 +7,13 @@
  * Authors: Felipe Balbi <balbi@ti.com>,
  */
 
+#include <kunit/visibility.h>
 #include <linux/irq.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/usb.h>
 #include <linux/usb/hcd.h>
+#include <linux/bitfield.h>
 
 #include "../host/xhci-port.h"
 #include "../host/xhci-ext-caps.h"
@@ -46,9 +48,9 @@ static void dwc3_power_off_all_roothub_ports(struct dwc3 *dwc)
 			return;
 		}
 
-		op_regs_base = HC_LENGTH(readl(xhci_regs));
+		op_regs_base = FIELD_GET(HC_LENGTH, readl(xhci_regs));
 		reg = readl(xhci_regs + XHCI_HCSPARAMS1);
-		port_num = HCS_MAX_PORTS(reg);
+		port_num = FIELD_GET(HCS_MAX_PORTS, reg);
 
 		for (i = 1; i <= port_num; i++) {
 			offset = op_regs_base + XHCI_PORTSC_BASE + 0x10 * (i - 1);
@@ -77,8 +79,48 @@ static void dwc3_xhci_plat_start(struct usb_hcd *hcd)
 	dwc3_enable_susphy(dwc, true);
 }
 
+/*
+ * The SuperSpeed root hub is set up after xhci_reset() and dwc3_xhci_plat_start() on the
+ * primary HCD, and before xhci_run() starts the controller.
+ */
+static int dwc3_xhci_plat_init_quirk(struct usb_hcd *hcd)
+{
+	struct platform_device *pdev = to_platform_device(hcd->self.controller);
+	struct dwc3 *dwc = dev_get_drvdata(pdev->dev.parent);
+
+	if (usb_hcd_is_primary_hcd(hcd) || !dwc->glue_ops || !dwc->glue_ops->usb3_host_route)
+		return 0;
+
+	return dwc->glue_ops->usb3_host_route(dwc);
+}
+
+static int dwc3_xhci_plat_resume_quirk(struct usb_hcd *hcd)
+{
+	struct platform_device *pdev = to_platform_device(hcd->self.controller);
+	struct dwc3 *dwc = dev_get_drvdata(pdev->dev.parent);
+
+	if (!usb_hcd_is_primary_hcd(hcd) || !dwc->glue_ops || !dwc->glue_ops->pre_host_resume)
+		return 0;
+
+	return dwc->glue_ops->pre_host_resume(dwc);
+}
+
+static int dwc3_xhci_plat_post_resume_quirk(struct usb_hcd *hcd)
+{
+	struct platform_device *pdev = to_platform_device(hcd->self.controller);
+	struct dwc3 *dwc = dev_get_drvdata(pdev->dev.parent);
+
+	if (!usb_hcd_is_primary_hcd(hcd) || !dwc->glue_ops || !dwc->glue_ops->post_host_resume)
+		return 0;
+
+	return dwc->glue_ops->post_host_resume(dwc);
+}
+
 static const struct xhci_plat_priv dwc3_xhci_plat_quirk = {
 	.plat_start = dwc3_xhci_plat_start,
+	.init_quirk = dwc3_xhci_plat_init_quirk,
+	.resume_quirk = dwc3_xhci_plat_resume_quirk,
+	.post_resume_quirk = dwc3_xhci_plat_post_resume_quirk,
 };
 
 static void dwc3_host_fill_xhci_irq_res(struct dwc3 *dwc,
@@ -127,9 +169,56 @@ out:
 	return irq;
 }
 
+/**
+ * dwc3_host_xhci_properties - Fill in the properties of the xHCI device
+ * @dwc: Pointer to our controller context structure
+ * @props: Array of DWC3_XHCI_MAX_PROPERTIES + 1 entries
+ *
+ * Return: the number of properties, which are followed by an empty entry.
+ */
+VISIBLE_IF_KUNIT unsigned int dwc3_host_xhci_properties(const struct dwc3 *dwc,
+							struct property_entry *props)
+{
+	unsigned int prop_idx = 0;
+
+	memset(props, 0, sizeof(*props) * (DWC3_XHCI_MAX_PROPERTIES + 1));
+
+	props[prop_idx++] = PROPERTY_ENTRY_BOOL("xhci-sg-trb-cache-size-quirk");
+
+	props[prop_idx++] = PROPERTY_ENTRY_BOOL("write-64-hi-lo-quirk");
+
+	if (dwc->usb3_lpm_capable)
+		props[prop_idx++] = PROPERTY_ENTRY_BOOL("usb3-lpm-capable");
+
+	if (dwc->usb2_lpm_disable)
+		props[prop_idx++] = PROPERTY_ENTRY_BOOL("usb2-lpm-disable");
+
+	/**
+	 * WORKAROUND: dwc3 revisions <=3.00a have a limitation
+	 * where Port Disable command doesn't work.
+	 *
+	 * The suggested workaround is that we avoid Port Disable
+	 * completely.
+	 *
+	 * This following flag tells XHCI to do just that.
+	 */
+	if (DWC3_VER_IS_WITHIN(DWC3, ANY, 300A))
+		props[prop_idx++] = PROPERTY_ENTRY_BOOL("quirk-broken-port-ped");
+
+	props[prop_idx++] = PROPERTY_ENTRY_U16("num-hc-interrupters",
+					       dwc->num_hc_interrupters);
+
+	if (dwc->xhci_run_in_s2idle)
+		props[prop_idx++] = PROPERTY_ENTRY_BOOL("xhci-run-in-s2idle");
+
+	return prop_idx;
+}
+EXPORT_SYMBOL_IF_KUNIT(dwc3_host_xhci_properties);
+
 int dwc3_host_init(struct dwc3 *dwc)
 {
-	struct property_entry	props[6];
+	struct property_entry	props[DWC3_XHCI_MAX_PROPERTIES + 1];
+	struct xhci_plat_priv	priv = dwc3_xhci_plat_quirk;
 	struct platform_device	*xhci;
 	int			ret, irq;
 	int			prop_idx = 0;
@@ -161,32 +250,7 @@ int dwc3_host_init(struct dwc3 *dwc)
 		goto err;
 	}
 
-	memset(props, 0, sizeof(struct property_entry) * ARRAY_SIZE(props));
-
-	props[prop_idx++] = PROPERTY_ENTRY_BOOL("xhci-sg-trb-cache-size-quirk");
-
-	props[prop_idx++] = PROPERTY_ENTRY_BOOL("write-64-hi-lo-quirk");
-
-	if (dwc->usb3_lpm_capable)
-		props[prop_idx++] = PROPERTY_ENTRY_BOOL("usb3-lpm-capable");
-
-	if (dwc->usb2_lpm_disable)
-		props[prop_idx++] = PROPERTY_ENTRY_BOOL("usb2-lpm-disable");
-
-	/**
-	 * WORKAROUND: dwc3 revisions <=3.00a have a limitation
-	 * where Port Disable command doesn't work.
-	 *
-	 * The suggested workaround is that we avoid Port Disable
-	 * completely.
-	 *
-	 * This following flag tells XHCI to do just that.
-	 */
-	if (DWC3_VER_IS_WITHIN(DWC3, ANY, 300A))
-		props[prop_idx++] = PROPERTY_ENTRY_BOOL("quirk-broken-port-ped");
-
-	props[prop_idx++] = PROPERTY_ENTRY_U16("num-hc-interrupters",
-					       dwc->num_hc_interrupters);
+	prop_idx = dwc3_host_xhci_properties(dwc, props);
 
 	if (prop_idx) {
 		ret = device_create_managed_software_node(&xhci->dev, props, NULL);
@@ -196,8 +260,9 @@ int dwc3_host_init(struct dwc3 *dwc)
 		}
 	}
 
-	ret = platform_device_add_data(xhci, &dwc3_xhci_plat_quirk,
-				       sizeof(struct xhci_plat_priv));
+	/* A glue that sets up the USB3 PHY itself keeps it off the SuperSpeed root hub. */
+	priv.skip_usb3_phy_init = dwc->glue_ops && dwc->glue_ops->usb3_host_route;
+	ret = platform_device_add_data(xhci, &priv, sizeof(priv));
 	if (ret)
 		goto err;
 

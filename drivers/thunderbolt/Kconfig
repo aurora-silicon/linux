@@ -18,6 +18,10 @@ menuconfig USB4
 
 if USB4
 
+config USB4_CONFIGFS
+	def_tristate USB4
+	depends on CONFIGFS_FS && !(USB4=y && CONFIGFS_FS=m)
+
 config USB4_DEBUGFS_WRITE
 	bool "Enable write by debugfs to configuration spaces (DANGEROUS)"
 	help
@@ -60,6 +64,17 @@ config USB4_DMA_TEST
 	  To compile this driver a module, choose M here. The module will be
 	  called thunderbolt_dma_test.
 
+config USB4_STREAM
+	tristate "Stream data over Thunderbolt/USB4 cable"
+	depends on USB4_CONFIGFS
+	help
+	  This adds support for USB4STREAM protocol that allows two
+	  hosts to stream data directly over Thunderbolt/USB4 cable
+	  through /dev/tbstreamX devices.
+
+	  To compile this driver a module, choose M here. The module will be
+	  called thunderbolt_stream.
+
 config USB4_APPLE_SOC
 	tristate "Apple Silicon USB4/Thunderbolt Support"
 	depends on ARCH_APPLE || COMPILE_TEST
@@ -81,7 +96,8 @@ config USB4_APPLE_DPIN_KUNIT_TEST
 	help
 	  Test Apple DP-IN display handoff decisions against the legacy rules.
 	  Check retry, sleep, teardown and host policy trace equivalence with
-	  the pre-extraction driver, including unqualified SoC exclusions.
+	  the pre-extraction driver, and the DP IN policy a router description
+	  and its connector wiring select.
 	  The tests use no live Apple devices or hardware register access.
 
 endif # USB4

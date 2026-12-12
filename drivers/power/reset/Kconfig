@@ -128,6 +128,18 @@ config POWER_RESET_LINKSTATION
 
 	  Say Y here if you have a Buffalo LinkStation LS421D/E.
 
+config POWER_RESET_MCF_RCM
+	tristate "Freescale ColdFire RCM power-on reason driver"
+	depends on M5441x || COMPILE_TEST
+	depends on HAS_IOMEM
+	help
+	  This driver exposes the cause of the last reset on Freescale
+	  ColdFire 5441x SoCs through the standard power_on_reason sysfs
+	  ABI. It reads the Reset Status Register (RSR) of the Reset
+	  Controller Module once at probe time and reports a normalised
+	  string (regular power-up, reset button action, software reset
+	  or unknown reason).
+
 config POWER_RESET_MACSMC
 	tristate "Apple SMC reset/power-off driver"
 	depends on MFD_MACSMC
@@ -136,6 +148,19 @@ config POWER_RESET_MACSMC
 	  that implement this functionality via the SMC.
 
 	  Say Y here if you have an Apple Silicon Mac.
+
+config POWER_RESET_MACSMC_KUNIT_TEST
+	bool "KUnit tests for the Apple SMC reboot driver" if !KUNIT_ALL_TESTS
+	depends on POWER_RESET_MACSMC=y && KUNIT=y
+	depends on MFD_MACSMC_KUNIT_TEST && NVMEM
+	default KUNIT_ALL_TESTS
+	help
+	  Build tests for the Apple SMC reboot driver: the MBSE key and the
+	  boot_stage and shutdown_flag writes before a restart or power off,
+	  the clearing of the boot error and panic counters, and the
+	  ac_power_mode attribute's read-modify-write of the power-on policy
+	  byte. A static stub replaces SMC writes and a RAM-backed NVMEM
+	  device holds the PMU cells, so the tests need no Apple hardware.
 
 config POWER_RESET_MSM
 	bool "Qualcomm MSM power-off driver"

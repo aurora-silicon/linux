@@ -35,6 +35,12 @@ static const char * const typec_accessory_modes[] = {
 	[TYPEC_ACCESSORY_DEBUG]		= "debug",
 };
 
+static const char * const typec_contaminants[] = {
+	[TYPEC_CONTAMINANT_UNKNOWN]	= "unknown",
+	[TYPEC_CONTAMINANT_NONE]	= "none",
+	[TYPEC_CONTAMINANT_LIQUID]	= "liquid",
+};
+
 /* Product types defined in USB PD Specification R3.0 V2.0 */
 static const char * const product_type_ufp[8] = {
 	[IDH_PTYPE_NOT_UFP]		= "not_ufp",
@@ -299,19 +305,19 @@ static void typec_altmode_put_partner(struct altmode *altmode)
  */
 void typec_altmode_update_active(struct typec_altmode *adev, bool active)
 {
+	struct altmode *alt = to_altmode(adev);
 	char dir[6];
 
-	if (adev->active == active)
+	spin_lock(&alt->lock);
+	if (adev->active == active) {
+		spin_unlock(&alt->lock);
 		return;
-
-	if (!is_typec_port(adev->dev.parent) && adev->dev.driver) {
-		if (!active)
-			module_put(adev->dev.driver->owner);
-		else
-			WARN_ON(!try_module_get(adev->dev.driver->owner));
 	}
 
 	adev->active = active;
+	typec_altmode_update_mod_ref(alt);
+	spin_unlock(&alt->lock);
+
 	snprintf(dir, sizeof(dir), "mode%d", adev->mode);
 	sysfs_notify(&adev->dev.kobj, dir, "active");
 	sysfs_notify(&adev->dev.kobj, NULL, "active");
@@ -652,6 +658,7 @@ typec_register_altmode(struct device *parent,
 		return ERR_PTR(-ENOMEM);
 	}
 
+	spin_lock_init(&alt->lock);
 	alt->adev.svid = desc->svid;
 	alt->adev.mode = desc->mode;
 	alt->adev.vdo = desc->vdo;
@@ -1433,6 +1440,77 @@ int typec_cable_is_active(struct typec_cable *cable)
 }
 EXPORT_SYMBOL_GPL(typec_cable_is_active);
 
+enum typec_cable_altmode_support {
+	CABLE_SUPPORT_UNKNOWN,
+	CABLE_SUPPORTED,
+	CABLE_NOT_SUPPORTED,
+};
+
+static enum typec_cable_altmode_support
+typec_cable_check_altmode_support(struct typec_cable *cable,
+				  struct typec_altmode *alt)
+{
+	struct typec_altmode *plug;
+	u32 speed;
+
+	/*
+	 * Check if the cable has an e-marker, supports modal operation, and the
+	 * SOP' altmode nodes are created.
+	 */
+	plug = typec_altmode_get_plug(alt, TYPEC_PLUG_SOP_P);
+	if (plug) {
+		typec_altmode_put_plug(plug);
+		return CABLE_SUPPORTED;
+	}
+
+	/* The identity is not specified */
+	if (!cable->identity)
+		return CABLE_SUPPORT_UNKNOWN;
+
+	/* Non-e-marked cable */
+	if (!cable->identity->id_header)
+		return CABLE_NOT_SUPPORTED;
+
+	switch (PD_IDH_PTYPE(cable->identity->id_header)) {
+	case IDH_PTYPE_PCABLE:
+		speed = VDO_TYPEC_CABLE_SPEED(cable->identity->vdo[0]);
+		if (speed == CABLE_USB2_ONLY)
+			return CABLE_NOT_SUPPORTED;
+		return CABLE_SUPPORTED;
+	case IDH_PTYPE_ACABLE:
+		/*
+		 * Active cables must establish an SOP' communication
+		 * node. Since that check failed at the beginning of
+		 * this function, this active cable does not support
+		 * this specific altmode.
+		 */
+		return CABLE_NOT_SUPPORTED;
+	}
+
+	return CABLE_SUPPORT_UNKNOWN;
+}
+
+/**
+ * typec_cable_altmode_unsupported - Check if a cable restricts altmode
+ * @alt: The Alternate Mode to evaluate
+ *
+ * Returns true if the connected cable is incapable of handling the altmode.
+ */
+bool typec_cable_altmode_unsupported(struct typec_altmode *alt)
+{
+	enum typec_cable_altmode_support support = CABLE_SUPPORT_UNKNOWN;
+	struct typec_cable *cable;
+
+	cable = typec_cable_get(typec_altmode2port(alt));
+	if (cable) {
+		support = typec_cable_check_altmode_support(cable, alt);
+		typec_cable_put(cable);
+	}
+
+	return support == CABLE_NOT_SUPPORTED;
+}
+EXPORT_SYMBOL_GPL(typec_cable_altmode_unsupported);
+
 /**
  * typec_cable_set_identity - Report result from Discover Identity command
  * @cable: The cable updated identity values
@@ -2038,7 +2116,17 @@ static ssize_t orientation_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(orientation);
 
+static ssize_t contaminant_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct typec_port *port = to_typec_port(dev);
+
+	return sysfs_emit(buf, "%s\n", typec_contaminants[port->contaminant]);
+}
+static DEVICE_ATTR_RO(contaminant);
+
 static struct attribute *typec_attrs[] = {
+	&dev_attr_contaminant.attr,
 	&dev_attr_data_role.attr,
 	&dev_attr_power_operation_mode.attr,
 	&dev_attr_power_role.attr,
@@ -2083,6 +2171,9 @@ static umode_t typec_attr_is_visible(struct kobject *kobj,
 		if (port->cap->orientation_aware)
 			return 0444;
 		return 0;
+	} else if (attr == &dev_attr_contaminant.attr) {
+		if (!port->cap->contaminant_detection)
+			return 0;
 	} else if (attr == &dev_attr_usb_capability.attr) {
 		if (!port->cap->usb_capability)
 			return 0;
@@ -2311,6 +2402,26 @@ void typec_set_pwr_opmode(struct typec_port *port,
 	}
 }
 EXPORT_SYMBOL_GPL(typec_set_pwr_opmode);
+
+/**
+ * typec_set_contaminant - Report connector contaminant state
+ * @port: The USB Type-C port whose connector state changed
+ * @contaminant: The new connector contaminant state
+ *
+ * This routine is used by port drivers with connector contaminant detection.
+ */
+void typec_set_contaminant(struct typec_port *port,
+			   enum typec_contaminant contaminant)
+{
+	if (WARN_ON(contaminant > TYPEC_CONTAMINANT_LIQUID) ||
+	    port->contaminant == contaminant)
+		return;
+
+	port->contaminant = contaminant;
+	sysfs_notify(&port->dev.kobj, NULL, "contaminant");
+	kobject_uevent(&port->dev.kobj, KOBJ_CHANGE);
+}
+EXPORT_SYMBOL_GPL(typec_set_contaminant);
 
 /**
  * typec_find_pwr_opmode - Get the typec power operation mode capability

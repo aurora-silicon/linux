@@ -35,7 +35,7 @@
 #include <linux/workqueue.h>
 #include <linux/security.h>
 #include <linux/eventfd.h>
-#include <linux/blkdev.h>
+#include <linux/blk_plug.h>
 #include <linux/compat.h>
 #include <linux/migrate.h>
 #include <linux/ramfs.h>
@@ -142,6 +142,9 @@ struct kioctx {
 		 * We batch accesses to it with a percpu version.
 		 */
 		atomic_t	reqs_available;
+
+		/* Requests whose completion has yet to be posted. */
+		atomic_t	reqs_in_flight;
 	} ____cacheline_aligned_in_smp;
 
 	struct {
@@ -318,7 +321,6 @@ static int aio_init_fs_context(struct fs_context *fc)
 	pfc = init_pseudo(fc, AIO_RING_MAGIC);
 	if (!pfc)
 		return -ENOMEM;
-	fc->s_iflags |= SB_I_NOEXEC;
 	pfc->ops = &aio_super_operations;
 	return 0;
 }
@@ -605,7 +607,7 @@ static int aio_setup_ring(struct kioctx *ctx, unsigned int nr_events)
 
 	ctx->mmap_base = do_mmap(ctx->aio_ring_file, 0, ctx->mmap_size,
 				 PROT_READ | PROT_WRITE,
-				 MAP_SHARED, 0, 0, &unused, NULL);
+				 MAP_SHARED, EMPTY_VMA_FLAGS, 0, &unused, NULL);
 	mmap_write_unlock(mm);
 	if (IS_ERR((void *)ctx->mmap_base)) {
 		ctx->mmap_size = 0;
@@ -848,6 +850,7 @@ static struct kioctx *ioctx_alloc(unsigned nr_events)
 		goto err;
 
 	atomic_set(&ctx->reqs_available, ctx->nr_events - 1);
+	atomic_set(&ctx->reqs_in_flight, 0);
 	ctx->req_batch = (ctx->nr_events - 1) / (num_possible_cpus() * 4);
 	if (ctx->req_batch < 1)
 		ctx->req_batch = 1;
@@ -1119,6 +1122,7 @@ static inline struct aio_kiocb *aio_get_req(struct kioctx *ctx)
 	}
 
 	percpu_ref_get(&ctx->reqs);
+	atomic_inc(&ctx->reqs_in_flight);
 	req->ki_ctx = ctx;
 	INIT_LIST_HEAD(&req->ki_list);
 	refcount_set(&req->ki_refcnt, 2);
@@ -1207,6 +1211,7 @@ static void aio_complete(struct aio_kiocb *iocb)
 	/* after flagging the request as done, we
 	 * must never even look at it again
 	 */
+	atomic_dec(&ctx->reqs_in_flight);
 	smp_wmb();	/* make event visible before updating tail */
 
 	ctx->tail = tail;
@@ -1409,8 +1414,17 @@ static long read_events(struct kioctx *ctx, long min_nr, long nr,
 		if (aio_read_events(ctx, min_nr, nr, event, &ret) || ret2)
 			break;
 
-		if (nr_got == ret)
-			schedule();
+		if (nr_got == ret) {
+			/*
+			 * Mark the wait as iowait when this context has a
+			 * request in flight, even if another thread submitted
+			 * it. An idle event loop sleeps normally.
+			 */
+			if (atomic_read(&ctx->reqs_in_flight))
+				io_schedule();
+			else
+				schedule();
+		}
 	}
 
 	finish_wait(&ctx->wait, &w.w);
@@ -2115,6 +2129,7 @@ static int io_submit_one(struct kioctx *ctx, struct iocb __user *user_iocb,
 	 * means that we need to destroy req ourselves.
 	 */
 	if (unlikely(err)) {
+		atomic_dec(&ctx->reqs_in_flight);
 		iocb_destroy(req);
 		put_reqs_available(ctx, 1);
 	}

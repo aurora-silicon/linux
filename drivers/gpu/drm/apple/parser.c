@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /* Copyright 2021 Alyssa Rosenzweig */
 
+#include <kunit/visibility.h>
 #include <linux/kernel.h>
 #include <linux/err.h>
 #include <linux/limits.h>
@@ -13,6 +14,8 @@
 #endif
 
 #include "parser.h"
+#include "dcp-refresh.h"
+#include "dcp-peer-v27.h"
 #include "trace.h"
 
 #define DCP_PARSE_HEADER 0xd3
@@ -54,8 +57,8 @@ static const struct dcp_parse_tag *parse_tag(struct dcp_parse_ctx *ctx)
 {
 	const struct dcp_parse_tag *tag;
 
-	/* Align to 32-bits without wrapping the cursor. */
-	if ((u64)ctx->pos + 3 > U32_MAX)
+	/* Align to 32-bits */
+	if (ctx->pos > U32_MAX - 3)
 		return ERR_PTR(-EINVAL);
 	ctx->pos = round_up(ctx->pos, 4);
 
@@ -84,48 +87,45 @@ static const struct dcp_parse_tag *parse_tag_of_type(struct dcp_parse_ctx *ctx,
 	return tag;
 }
 
-static int skip_depth(struct dcp_parse_ctx *handle, unsigned int depth)
+/* Bound stack use when ignoring nested firmware dictionaries. */
+#define DCP_PARSE_MAX_DEPTH 32
+
+static int skip_value(struct dcp_parse_ctx *handle, unsigned int depth)
 {
 	const struct dcp_parse_tag *tag;
-	int ret = 0;
-	int i;
+	const void *data;
+	unsigned int count, i;
+	int ret;
 
-	if (depth > 64)
-		return -E2BIG;
+	if (depth >= DCP_PARSE_MAX_DEPTH)
+		return -EINVAL;
 
 	tag = parse_tag(handle);
-
 	if (IS_ERR(tag))
 		return PTR_ERR(tag);
 
 	switch (tag->type) {
 	case DCP_TYPE_DICTIONARY:
-		for (i = 0; i < tag->size; ++i) {
-			ret = skip_depth(handle, depth + 1); /* key */
-			if (ret)
-				return ret;
-			ret = skip_depth(handle, depth + 1); /* value */
-			if (ret)
-				return ret;
-		}
-
-		return ret;
-
 	case DCP_TYPE_ARRAY:
-		for (i = 0; i < tag->size; ++i) {
-			ret = skip_depth(handle, depth + 1);
+		count = tag->size;
+		if (tag->type == DCP_TYPE_DICTIONARY)
+			count *= 2;
+
+		for (i = 0; i < count; ++i) {
+			ret = skip_value(handle, depth + 1);
 			if (ret)
 				return ret;
 		}
-
-		return ret;
+		return 0;
 
 	case DCP_TYPE_INT64:
-		return PTR_ERR_OR_ZERO(parse_bytes(handle, sizeof(s64)));
+		data = parse_bytes(handle, sizeof(s64));
+		break;
 
 	case DCP_TYPE_STRING:
 	case DCP_TYPE_BLOB:
-		return PTR_ERR_OR_ZERO(parse_bytes(handle, tag->size));
+		data = parse_bytes(handle, tag->size);
+		break;
 
 	case DCP_TYPE_BOOL:
 		return 0;
@@ -133,11 +133,13 @@ static int skip_depth(struct dcp_parse_ctx *handle, unsigned int depth)
 	default:
 		return -EINVAL;
 	}
+
+	return IS_ERR(data) ? PTR_ERR(data) : 0;
 }
 
 static int skip(struct dcp_parse_ctx *handle)
 {
-	return skip_depth(handle, 0);
+	return skip_value(handle, 0);
 }
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_AUDIO)
@@ -154,23 +156,19 @@ static int skip_pair(struct dcp_parse_ctx *handle)
 
 static bool consume_string(struct dcp_parse_ctx *ctx, const char *specimen)
 {
+	struct dcp_parse_ctx probe = *ctx;
 	const struct dcp_parse_tag *tag;
 	const char *key;
-	ctx->pos = round_up(ctx->pos, 4);
 
-	if (ctx->pos + sizeof(*tag) + strlen(specimen) - 1 > ctx->len)
-		return false;
-	tag = ctx->blob + ctx->pos;
-	key = ctx->blob + ctx->pos + sizeof(*tag);
-	if (tag->padding)
+	tag = parse_tag_of_type(&probe, DCP_TYPE_STRING);
+	if (IS_ERR(tag) || tag->size != strlen(specimen))
 		return false;
 
-	if (tag->type != DCP_TYPE_STRING ||
-	    tag->size != strlen(specimen) ||
-	    strncmp(key, specimen, tag->size))
+	key = parse_bytes(&probe, tag->size);
+	if (IS_ERR(key) || memcmp(key, specimen, tag->size))
 		return false;
 
-	skip(ctx);
+	*ctx = probe;
 	return true;
 }
 #endif
@@ -201,7 +199,7 @@ static char *parse_string(struct dcp_parse_ctx *handle)
 static int parse_int_bound(struct dcp_parse_ctx *handle, s64 *value, s64 min, s64 max)
 {
 	const void *tag = parse_tag_of_type(handle, DCP_TYPE_INT64);
-	const s64 *in;
+	const void *in;
 
 	if (IS_ERR(tag))
 		return PTR_ERR(tag);
@@ -251,6 +249,23 @@ static int parse_bool_or_skip(struct dcp_parse_ctx *handle, bool *b)
 	return skip(handle);
 }
 
+/*
+ * For an optional value: one of another type or out of [@min, @max] reads as
+ * -1 instead of failing the whole dictionary, as an unknown key would not.
+ */
+static int parse_int_bound_or_skip(struct dcp_parse_ctx *handle, s64 *value,
+				   s64 min, s64 max)
+{
+	struct dcp_parse_ctx at = *handle;
+
+	if (!parse_int_bound(handle, value, min, max))
+		return 0;
+
+	*handle = at;
+	*value = -1;
+	return skip(handle);
+}
+
 #if IS_ENABLED(CONFIG_DRM_APPLE_AUDIO)
 static int parse_blob(struct dcp_parse_ctx *handle, size_t size, u8 const **blob)
 {
@@ -297,17 +312,12 @@ static int iterator_begin(struct dcp_parse_ctx *handle, struct iterator *it,
 	return 0;
 }
 
-#define dcp_parse_foreach_in_array(handle, it)                                 \
-	for (iterator_begin(handle, &it, false); it.idx < it.len; ++it.idx)
-#define dcp_parse_foreach_in_dict(handle, it)                                  \
-	for (iterator_begin(handle, &it, true); it.idx < it.len; ++it.idx)
-
 int parse(const void *blob, size_t size, struct dcp_parse_ctx *ctx)
 {
 	const u32 *header;
 
 	if (size > U32_MAX)
-		return -E2BIG;
+		return -EINVAL;
 
 	*ctx = (struct dcp_parse_ctx) {
 		.blob = blob,
@@ -341,54 +351,52 @@ bool dcp_property_complete(const void *blob, size_t received, size_t advertised)
 	return ctx.pos == received || round_up(ctx.pos, 4) == received;
 }
 
-/*
- * @polarity: external H17P only, also read SyncPolarity and PixelRepetition.
- * An automatic 1080p180 exception catalog also records duplicate keys.
- */
-static int parse_dimension(struct dcp_parse_ctx *handle, struct dimension *dim,
-			   bool require_rate, bool polarity)
+static int parse_dimension(struct dcp_parse_ctx *handle, struct dimension *dim, bool polarity)
 {
-	static const char * const dup_fields[] = {
-		"Active", "Total", "FrontPorch", "SyncWidth", "PreciseSyncRate",
-	};
+	static const char * const fields[] = { "Active", "Total", "FrontPorch", "SyncWidth", "PreciseSyncRate" };
 	unsigned int seen = 0;
 	struct iterator it;
-	unsigned int fields = 0;
 	int ret = 0;
 
-	dim->sync_polarity = -1;
-	dim->pixel_repetition = -1;
+	*dim = (struct dimension) {
+		.active = -1,
+		.total = -1,
+		.front_porch = -1,
+		.sync_width = -1,
+		.precise_sync_rate = -1,
+		.sync_polarity = -1,
+		.pixel_repetition = -1,
+	};
 
-	dcp_parse_foreach_in_dict(handle, it) {
+	ret = iterator_begin(handle, &it, true);
+	if (ret)
+		return ret;
+
+	for (; it.idx < it.len; ++it.idx) {
 		char *key = parse_string(it.handle);
 		unsigned int field;
 
 		if (!IS_ERR(key) && handle->automatic_1080p180_rgb8)
-			for (field = 0; field < ARRAY_SIZE(dup_fields); field++)
-				if (!strcmp(key, dup_fields[field])) {
+			for (field = 0; field < 5; field++)
+				if (!strcmp(key, fields[field])) {
 					handle->ambiguous_180hz |= !!(seen & (1U << field));
 					seen |= 1U << field;
 				}
 
-		if (IS_ERR(key)) {
+		if (IS_ERR(key))
 			ret = PTR_ERR(key);
-		} else if (!strcmp(key, "Active")) {
-			ret = parse_int_bound(it.handle, &dim->active, 1, U16_MAX);
-			fields |= BIT(0);
-		} else if (!strcmp(key, "Total")) {
-			ret = parse_int_bound(it.handle, &dim->total, 1, U16_MAX);
-			fields |= BIT(1);
-		} else if (!strcmp(key, "FrontPorch")) {
+		else if (!strcmp(key, "Active"))
+			ret = parse_int_bound(it.handle, &dim->active, 0, U16_MAX);
+		else if (!strcmp(key, "Total"))
+			ret = parse_int_bound(it.handle, &dim->total, 0, U16_MAX);
+		else if (!strcmp(key, "FrontPorch"))
 			ret = parse_int_bound(it.handle, &dim->front_porch, 0, U16_MAX);
-			fields |= BIT(2);
-		} else if (!strcmp(key, "SyncWidth")) {
+		else if (!strcmp(key, "SyncWidth"))
 			ret = parse_int_bound(it.handle, &dim->sync_width, 0, U16_MAX);
-			fields |= BIT(3);
-		} else if (!strcmp(key, "PreciseSyncRate")) {
-			ret = parse_int_bound(it.handle, &dim->precise_sync_rate,
-					      require_rate ? 1 : 0, U32_MAX);
-			fields |= BIT(4);
-		} else if (polarity && !strcmp(key, "SyncPolarity")) {
+		else if (!strcmp(key, "PreciseSyncRate"))
+			/* Horizontal may be 0; parse_mode() requires the vertical rate. */
+			ret = parse_int_bound(it.handle, &dim->precise_sync_rate, 0, U32_MAX);
+		else if (polarity && !strcmp(key, "SyncPolarity")) {
 			if (dim->sync_polarity >= 0)
 				ret = -EINVAL;
 			else
@@ -410,9 +418,9 @@ static int parse_dimension(struct dcp_parse_ctx *handle, struct dimension *dim,
 			return ret;
 	}
 
-	if ((fields & GENMASK(3, 0)) != GENMASK(3, 0) ||
-	    (require_rate && !(fields & BIT(4))) ||
-	    dim->active + dim->front_porch + dim->sync_width > dim->total)
+	if (dim->active <= 0 || dim->total < dim->active ||
+	    dim->front_porch < 0 || dim->sync_width < 0 ||
+	    dim->front_porch + dim->sync_width > dim->total - dim->active)
 		return -EINVAL;
 
 	return 0;
@@ -431,6 +439,9 @@ struct color_mode {
 static int fill_color_mode(struct dcp_color_mode *color,
 			   struct color_mode *cmode)
 {
+	if (cmode->id < 0 || cmode->id > U32_MAX)
+		return -EINVAL;
+
 	if (color->score >= cmode->score)
 		return 0;
 
@@ -474,6 +485,23 @@ static unsigned int external_sdr_rank(const struct color_mode *color)
 		return 1;
 	default:
 		return 0;
+	}
+}
+
+/*
+ * SDR RGB on a firmware 27 external: Default RGB first, then sRGB or BT.709,
+ * then any other colorimetry, so a wide-gamut element stays a fallback.
+ */
+static unsigned int sdr_default_rgb_rank(const struct color_mode *color)
+{
+	switch (color->colorimetry) {
+	case DCP_COLORIMETRY_RGB:
+		return 3;
+	case DCP_COLORIMETRY_SRGB:
+	case DCP_COLORIMETRY_BT709:
+		return 2;
+	default:
+		return 1;
 	}
 }
 
@@ -560,39 +588,220 @@ static int parse_timing_color_restrictions(struct dcp_parse_ctx *handle,
 	return 0;
 }
 
+static u8 color_wire_bpp(enum dcp_color_format fmt, u8 depth)
+{
+	if (fmt == DCP_COLOR_FORMAT_YCBCR420)
+		return (depth * 3) / 2;
+	if (fmt == DCP_COLOR_FORMAT_YCBCR422 ||
+	    fmt == DCP_COLOR_FORMAT_YCBCR422_DP ||
+	    fmt == DCP_COLOR_FORMAT_YCBCR422_HDMI)
+		return depth * 2;
+	return depth * 3;
+}
+
+/*
+ * An HDR output scans out through a PQ BT.2020 element.  Prefer RGB, which
+ * needs no conversion, then 10 bits per component, which is what an HDR
+ * framebuffer carries; a timing without link bandwidth for PQ RGB may still
+ * offer YCbCr 4:4:4, which the processor converts the RGB surfaces to.
+ */
+static unsigned int pq_mode_rank(const struct color_mode *cmode,
+				 bool downstream_420)
+{
+	enum dcp_color_format fmt = downstream_420 ?
+		DCP_COLOR_FORMAT_YCBCR420 : cmode->pixel_encoding;
+	unsigned int rank;
+
+	if (cmode->eotf != DCP_EOTF_ST_2084)
+		return 0;
+	if (fmt == DCP_COLOR_FORMAT_RGB &&
+	    cmode->colorimetry == DCP_COLORIMETRY_BT2020_RGB &&
+	    cmode->dynamic_range == DCP_COLOR_YCBCR_RANGE_FULL)
+		rank = 7;
+	else if (fmt == DCP_COLOR_FORMAT_YCBCR444 &&
+		 cmode->colorimetry == DCP_COLORIMETRY_BT2020_YCC)
+		rank = 5;
+	else if ((fmt == DCP_COLOR_FORMAT_YCBCR422 ||
+		  fmt == DCP_COLOR_FORMAT_YCBCR422_DP ||
+		  fmt == DCP_COLOR_FORMAT_YCBCR422_HDMI) &&
+		 cmode->colorimetry == DCP_COLORIMETRY_BT2020_YCC)
+		rank = 3;
+	else if (fmt == DCP_COLOR_FORMAT_YCBCR420 &&
+		 cmode->colorimetry == DCP_COLORIMETRY_BT2020_YCC)
+		rank = 1;
+	else
+		return 0;
+	return rank + (cmode->depth == 10);
+}
+
+static void record_color_entry(struct dcp_display_mode *out,
+			       s64 *scores,
+			       const struct color_mode *cmode,
+			       const struct timing_color_restrictions *limits,
+			       bool limits_known, bool downstream_420)
+{
+	struct dcp_color_entry entry = {};
+	unsigned int pos, end;
+
+	static_assert(DCP_EOTF_COUNT <= 8);
+	static_assert(DCP_COLOR_FORMAT_COUNT <= 16);
+	static_assert(DCP_COLOR_YCBCR_RANGE_COUNT <= 2);
+	static_assert(DCP_COLORIMETRY_COUNT <= 32);
+
+	if (cmode->colorimetry < 0 || cmode->colorimetry >= DCP_COLORIMETRY_COUNT ||
+	    cmode->depth < 8 || cmode->depth > 12 ||
+	    cmode->dynamic_range < 0 || cmode->dynamic_range >= DCP_COLOR_YCBCR_RANGE_COUNT ||
+	    cmode->eotf < 0 || cmode->eotf >= DCP_EOTF_COUNT ||
+	    cmode->pixel_encoding < 0 || cmode->pixel_encoding >= DCP_COLOR_FORMAT_COUNT)
+		return;
+
+	entry.id = cmode->id;
+	entry.eotf = cmode->eotf;
+	entry.format = cmode->pixel_encoding;
+	entry.range = cmode->dynamic_range;
+	entry.colorimetry = cmode->colorimetry;
+	entry.depth = cmode->depth;
+	if (downstream_420)
+		entry.flags |= DCP_COLOR_FLAG_DOWNSTREAM_420;
+	if (limits_known) {
+		if (timing_color_contains(&limits->unsafe, cmode->id))
+			entry.flags |= DCP_COLOR_FLAG_UNSAFE;
+		if (timing_color_contains(&limits->dsc_required, cmode->id))
+			entry.flags |= DCP_COLOR_FLAG_DSC;
+	}
+
+	pos = out->nr_colors;
+	while (pos > 0 && scores[pos - 1] < cmode->score)
+		pos--;
+	if (pos >= DCP_MAX_COLOR_ENTRIES)
+		return;
+	end = out->nr_colors < DCP_MAX_COLOR_ENTRIES ? out->nr_colors : DCP_MAX_COLOR_ENTRIES - 1;
+	if (end > pos) {
+		memmove(&out->colors[pos + 1], &out->colors[pos],
+			(end - pos) * sizeof(out->colors[0]));
+		memmove(&scores[pos + 1], &scores[pos],
+			(end - pos) * sizeof(scores[0]));
+	}
+	out->colors[pos] = entry;
+	scores[pos] = cmode->score;
+	if (out->nr_colors < DCP_MAX_COLOR_ENTRIES)
+		out->nr_colors++;
+}
+
+/*
+ * @dsc: the modeset delegates compression of DSC-required elements to DCP.
+ */
+static void collect_pq_mode(struct dcp_color_mode *pq, unsigned int *best_rank,
+			    struct color_mode *cmode,
+			    const struct timing_color_restrictions *limits,
+			    bool dsc, bool downstream_420)
+{
+	unsigned int rank = pq_mode_rank(cmode, downstream_420);
+	bool needs_dsc = timing_color_contains(&limits->dsc_required, cmode->id);
+
+	if (!rank || (needs_dsc && !dsc) ||
+	    timing_color_contains(&limits->unsafe, cmode->id))
+		return;
+
+	/* Break equal format and depth ranks in favour of no compression. */
+	rank = 2 * rank + !needs_dsc;
+	if (rank < *best_rank)
+		return;
+	if (rank > *best_rank)
+		pq->score = -1;
+	if (!fill_color_mode(pq, cmode) && downstream_420 && pq->id == cmode->id)
+		pq->format = DCP_COLOR_FORMAT_YCBCR420;
+	*best_rank = rank;
+}
+
+static int parse_downstream_pixel_encoding(struct dcp_parse_ctx *handle,
+					   s64 *encoding)
+{
+	struct iterator it;
+	int ret;
+
+	*encoding = -1;
+	ret = iterator_begin(handle, &it, true);
+	if (ret)
+		return ret;
+
+	for (; it.idx < it.len; ++it.idx) {
+		char *key = parse_string(it.handle);
+
+		if (IS_ERR(key))
+			return PTR_ERR(key);
+		if (!strcmp(key, "PixelEncoding"))
+			ret = parse_int(it.handle, encoding);
+		else
+			ret = skip(it.handle);
+		kfree(key);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
 static int parse_color_modes(struct dcp_parse_ctx *handle,
 			     struct dcp_display_mode *out, bool external_sdr,
 			     const struct timing_color_restrictions *limits,
+			     bool limits_known,
 			     struct dcp_color_mode *unsafe_rgb8)
 {
 	struct iterator outer_it;
-	unsigned int best_sdr_rank = 0, best_unsafe_rank = 0;
+	struct dcp_color_mode bootstrap = { .score = -1 };
+	s64 *color_scores;
+	unsigned int best_sdr_rank = 0, best_unsafe_rank = 0, best_pq_rank = 0;
+	unsigned int best_unsafe_pq_rank = 0, best_rgb_rank = 0;
 	int ret = 0;
+
 	out->sdr_444.score = -1;
 	out->sdr_rgb.score = -1;
 	out->sdr.score = -1;
 	out->best.score = -1;
+	out->pq.score = -1;
+	out->nr_colors = 0;
+	out->sdr_unsafe_max_bpp = 0;
+	out->sdr_usable = false;
+	out->sdr_unsafe = false;
+	out->has_bootstrap = false;
 
-	dcp_parse_foreach_in_array(handle, outer_it) {
-		static const char * const dup_fields[] = {
-			"Colorimetry", "Depth", "DynamicRange", "EOTF", "ID",
-			"PixelEncoding", "Score", "IsVirtual",
-		};
-		unsigned int seen = 0;
+	ret = iterator_begin(handle, &outer_it, false);
+	if (ret)
+		return ret;
+
+	color_scores = kcalloc(DCP_MAX_COLOR_ENTRIES, sizeof(*color_scores),
+			       GFP_KERNEL);
+	if (!color_scores)
+		return -ENOMEM;
+
+	for (; outer_it.idx < outer_it.len; ++outer_it.idx) {
 		struct iterator it;
-		bool is_virtual = true;
+		static const char * const fields[] = { "Colorimetry", "Depth", "DynamicRange", "EOTF", "ID", "PixelEncoding", "Score", "IsVirtual" };
+		unsigned int seen = 0;
+		bool is_virtual = true, downstream_420;
+		s64 downstream_encoding = -1;
 		struct color_mode cmode = {
-			.colorimetry = -1, .depth = -1, .dynamic_range = -1,
-			.eotf = -1, .id = -1, .pixel_encoding = -1, .score = -1,
+			.colorimetry = -1,
+			.depth = -1,
+			.dynamic_range = -1,
+			.eotf = -1,
+			.id = -1,
+			.pixel_encoding = -1,
+			.score = -1,
 		};
 
-		dcp_parse_foreach_in_dict(handle, it) {
+		ret = iterator_begin(handle, &it, true);
+		if (ret)
+			goto out_free;
+
+		for (; it.idx < it.len; ++it.idx) {
 			char *key = parse_string(it.handle);
 			unsigned int field;
 
 			if (!IS_ERR(key) && handle->automatic_1080p180_rgb8)
-				for (field = 0; field < ARRAY_SIZE(dup_fields); field++)
-					if (!strcmp(key, dup_fields[field])) {
+				for (field = 0; field < 8; field++)
+					if (!strcmp(key, fields[field])) {
 						handle->ambiguous_180hz |= !!(seen & (1U << field));
 						seen |= 1U << field;
 					}
@@ -603,6 +812,9 @@ static int parse_color_modes(struct dcp_parse_ctx *handle,
 				ret = parse_int(it.handle, &cmode.colorimetry);
 			else if (!strcmp(key, "Depth"))
 				ret = parse_int(it.handle, &cmode.depth);
+			else if (!strcmp(key, "DownstreamFormat"))
+				ret = parse_downstream_pixel_encoding(it.handle,
+								      &downstream_encoding);
 			else if (!strcmp(key, "DynamicRange"))
 				ret = parse_int(it.handle, &cmode.dynamic_range);
 			else if (!strcmp(key, "EOTF"))
@@ -616,33 +828,76 @@ static int parse_color_modes(struct dcp_parse_ctx *handle,
 			else if (!strcmp(key, "Score"))
 				ret = parse_int(it.handle, &cmode.score);
 			else
-				skip(it.handle);
+				ret = skip(it.handle);
 
 			if (!IS_ERR_OR_NULL(key))
 				kfree(key);
 
 			if (ret)
-				return ret;
+				goto out_free;
 		}
 
-		/* Skip virtual or partial entries */
+		/*
+		 * Skip virtual or partial entries.  Remember the best virtual
+		 * one: the desktop 26.x firmware bootstraps its generic pipe
+		 * through it.
+		 */
+		if (is_virtual && cmode.score >= 0 && cmode.id >= 0 &&
+		    !fill_color_mode(&bootstrap, &cmode) && bootstrap.score >= 0) {
+			out->has_bootstrap = true;
+			out->bootstrap_color_id = bootstrap.id;
+		}
 		if (is_virtual || cmode.score < 0 || cmode.id < 0 ||
 		    cmode.id > U32_MAX)
 			continue;
+
+		/*
+		 * DP-to-HDMI bridges downsample 4K60 YCbCr 4:4:4/4:2:2 to
+		 * YCbCr 4:2:0 on the downstream link.  Preserve cmode.pixel_encoding
+		 * as the upstream encoding and flag the downstream wire format.
+		 */
+		downstream_420 = downstream_encoding == DCP_COLOR_FORMAT_YCBCR420;
 
 		trace_iomfb_color_mode(handle->dcp, cmode.id, cmode.score,
 				       cmode.depth, cmode.colorimetry,
 				       cmode.eotf, cmode.dynamic_range,
 				       cmode.pixel_encoding);
+		record_color_entry(out, color_scores, &cmode, limits,
+				   limits_known, downstream_420);
 
-		/* External H17P: bounded SDR selection and timing color limits. */
+		if (limits_known)
+			collect_pq_mode(&out->pq, &best_pq_rank, &cmode, limits,
+					handle->pq_dsc, downstream_420);
+		if (cmode.eotf == DCP_EOTF_SDR_GAMMA &&
+		    (!limits_known ||
+		     (!timing_color_contains(&limits->unsafe, cmode.id) &&
+		      !timing_color_contains(&limits->dsc_required, cmode.id)))) {
+			out->sdr_usable = true;
+		} else if (!external_sdr && cmode.eotf == DCP_EOTF_SDR_GAMMA &&
+			   !timing_color_contains(&limits->dsc_required, cmode.id)) {
+			out->sdr_unsafe = true;
+			if (cmode.depth >= 8 && cmode.depth <= 12 &&
+			    cmode.pixel_encoding >= 0 &&
+			    cmode.pixel_encoding < DCP_COLOR_FORMAT_COUNT) {
+				enum dcp_color_format wire_fmt = downstream_420 ?
+					DCP_COLOR_FORMAT_YCBCR420 :
+					cmode.pixel_encoding;
+				u8 bpp = color_wire_bpp(wire_fmt, cmode.depth);
+
+				if (bpp > out->sdr_unsafe_max_bpp)
+					out->sdr_unsafe_max_bpp = bpp;
+			}
+		}
+
 		if (external_sdr) {
 			unsigned int rank;
 
-			if (timing_color_contains(&limits->dsc_required, cmode.id))
+			if (cmode.id <= U32_MAX &&
+			    timing_color_contains(&limits->dsc_required, cmode.id))
 				continue;
 			rank = external_sdr_rank(&cmode);
-			if (timing_color_contains(&limits->unsafe, cmode.id)) {
+			if (cmode.id <= U32_MAX &&
+			    timing_color_contains(&limits->unsafe, cmode.id)) {
 				/*
 				 * Collect only a timing-local bounded RGB8 candidate.
 				 * Admission still requires current EDID and link proof.
@@ -668,6 +923,17 @@ static int parse_color_modes(struct dcp_parse_ctx *handle,
 
 		if (cmode.eotf == DCP_EOTF_SDR_GAMMA) {
 			if (cmode.pixel_encoding == DCP_COLOR_FORMAT_RGB &&
+			    cmode.depth <= 10 && handle->sdr_default_rgb) {
+				struct dcp_color_mode color = { .score = -1 };
+				unsigned int rank = sdr_default_rgb_rank(&cmode);
+
+				if (!fill_color_mode(&color, &cmode) && color.score >= 0 &&
+				    (rank > best_rgb_rank ||
+				     (rank == best_rgb_rank && color.score > out->sdr_rgb.score))) {
+					out->sdr_rgb = color;
+					best_rgb_rank = rank;
+				}
+			} else if (cmode.pixel_encoding == DCP_COLOR_FORMAT_RGB &&
 				cmode.depth <= 10)
 				fill_color_mode(&out->sdr_rgb, &cmode);
 			else if (cmode.pixel_encoding == DCP_COLOR_FORMAT_YCBCR444 &&
@@ -678,7 +944,58 @@ static int parse_color_modes(struct dcp_parse_ctx *handle,
 		fill_color_mode(&out->best, &cmode);
 	}
 
-	return 0;
+	/*
+	 * Timings above HDMI 1.4's 340 MHz clock behind DP-to-HDMI 2.0 bridges
+	 * list every element in UnsafeColorElementIDs even though SDR already
+	 * drives them through those unsafe elements.  DCP firmware omits
+	 * over-budget non-DSC modes from ColorModes (e.g. 12-bit RGB on
+	 * 1080p180 and 10/12-bit RGB on 1440p144); as an additional link-budget
+	 * guard, bound the fallback to the wire bpp of the timing's non-DSC
+	 * unsafe SDR elements, and keep UnsafeColorElementIDs strict whenever
+	 * any safe SDR element exists.
+	 */
+	if (!external_sdr && limits_known && out->pq.score < 0 &&
+	    !out->sdr_usable && out->sdr_unsafe) {
+		unsigned int i;
+
+		for (i = 0; i < out->nr_colors; i++) {
+			const struct dcp_color_entry *e = &out->colors[i];
+			bool ds420 = !!(e->flags & DCP_COLOR_FLAG_DOWNSTREAM_420);
+			enum dcp_color_format wire_fmt = ds420 ?
+				DCP_COLOR_FORMAT_YCBCR420 : e->format;
+			struct color_mode c = {
+				.id = e->id,
+				.depth = e->depth,
+				.dynamic_range = e->range,
+				.eotf = e->eotf,
+				.pixel_encoding = e->format,
+				.colorimetry = e->colorimetry,
+				.score = color_scores[i],
+			};
+			unsigned int rank;
+
+			if (e->flags & DCP_COLOR_FLAG_DSC)
+				continue;
+			if (out->sdr_unsafe_max_bpp &&
+			    color_wire_bpp(wire_fmt, e->depth) > out->sdr_unsafe_max_bpp)
+				continue;
+			rank = pq_mode_rank(&c, ds420);
+			if (!rank)
+				continue;
+			rank = 2 * rank + 1;
+			if (rank < best_unsafe_pq_rank)
+				continue;
+			if (rank > best_unsafe_pq_rank)
+				out->pq.score = -1;
+			if (!fill_color_mode(&out->pq, &c) && ds420 && out->pq.id == e->id)
+				out->pq.format = DCP_COLOR_FORMAT_YCBCR420;
+			best_unsafe_pq_rank = rank;
+		}
+	}
+
+out_free:
+	kfree(color_scores);
+	return ret;
 }
 
 /*
@@ -695,61 +1012,101 @@ static u64 calculate_clock(struct dimension *horiz, struct dimension *vert)
 	return DIV_ROUND_CLOSEST_ULL(clock >> 16, 1000);
 }
 
-/*
- * @external_sdr: the external H17P (T8140 dispext0): bounded SDR color
- * selection, timing color restrictions, IsPreferred/IsInterlaced and sync
- * polarity, and no adaptive-sync range.
- */
+/* Is this timing the full size of the tiled display the sink reported? */
+static bool timing_is_tiled_size(const struct dcp_parse_ctx *handle)
+{
+	struct dcp_parse_ctx scan = *handle;
+	struct iterator it;
+	s64 width = -1, height = -1;
+
+	if (iterator_begin(&scan, &it, true))
+		return false;
+	for (; it.idx < it.len; it.idx++) {
+		struct dimension dim;
+		char *key = parse_string(&scan);
+		int ret;
+
+		if (IS_ERR(key))
+			return false;
+		if (!strcmp(key, "HorizontalAttributes")) {
+			ret = parse_dimension(&scan, &dim, false);
+			if (!ret)
+				width = dim.active;
+		} else if (!strcmp(key, "VerticalAttributes")) {
+			ret = parse_dimension(&scan, &dim, false);
+			if (!ret)
+				height = dim.active;
+		} else {
+			ret = skip(&scan);
+		}
+		kfree(key);
+		if (ret)
+			return false;
+	}
+	return width == handle->tiled_width && height == handle->tiled_height;
+}
+
 static int parse_mode(struct dcp_parse_ctx *handle,
 		      struct dcp_display_mode *out, s64 *score, int width_mm,
-		      int height_mm, unsigned notch_height, bool internal,
-		      bool external_sdr)
+		      int height_mm, unsigned notch_height, bool internal, bool external_sdr)
 {
-	static const char * const dup_fields[] = {
+	static const char * const fields[] = {
 		"ID", "Score", "MinimumVariableRefreshRate", "MaximumVariableRefreshRate",
 	};
 	unsigned int seen = 0;
 	int ret = 0;
 	struct iterator it;
-	struct dimension horiz = { .sync_polarity = -1, .pixel_repetition = -1 };
-	struct dimension vert = { .sync_polarity = -1, .pixel_repetition = -1 };
+	struct dimension horiz = { .active = -1 }, vert = { .active = -1 };
 	struct timing_color_restrictions limits = {};
 	struct dcp_color_mode unsafe_rgb8 = { .score = -1 };
 	bool have_horiz = false, have_vert = false, have_virtual = false;
-	bool duplicate_scope = false;
-	u64 clock;
+	bool duplicate_scope = false, vrr_ambiguous = false, vrr_fallback;
+	unsigned int vrr_seen = 0;
 	s64 min_vrr = 0, max_vrr = 0;
+	u64 clock;
 	s64 id = -1;
 	s64 best_color_mode = -1;
 	bool is_virtual = false;
 	bool preferred = false, interlaced = false;
 	bool have_preferred = false, have_interlaced = false;
+	bool is_preferred = false;
+	bool timing_keys = external_sdr || handle->metadata_timing;
+	bool limits_known;
 	struct drm_display_mode *mode = &out->mode;
 
-	*out = (struct dcp_display_mode) {};
+	memset(out, 0, sizeof(*out));
 	out->sdr_rgb.score = -1;
 	out->sdr_444.score = -1;
 	out->sdr.score = -1;
 	out->best.score = -1;
+	out->pq.score = -1;
 	*score = -1;
 	handle->ambiguous_180hz = false;
 
-	if (external_sdr) {
+	/* ColorModes can precede either list: collect restrictions first. */
+	{
 		struct dcp_parse_ctx scan = *handle;
 
-		/* ColorModes can precede either list: collect restrictions first. */
 		ret = parse_timing_color_restrictions(&scan, &limits);
-		if (ret)
+		if (external_sdr && ret)
 			return ret;
+		/* Elsewhere only the PQ element needs them: none without. */
+		limits_known = !ret;
+		ret = 0;
 	}
+	if (!internal && handle->tiled_width && timing_is_tiled_size(handle))
+		limits.dsc_required.count = 0;
+	ret = iterator_begin(handle, &it, true);
+	if (ret)
+		return ret;
 
-	dcp_parse_foreach_in_dict(handle, it) {
+	for (; it.idx < it.len; ++it.idx) {
 		char *key = parse_string(it.handle);
 		unsigned int field;
 
 		if (!IS_ERR(key) && handle->automatic_1080p180_rgb8)
-			for (field = 0; field < ARRAY_SIZE(dup_fields); field++)
-				if (!strcmp(key, dup_fields[field])) {
+			for (field = 0; field < ARRAY_SIZE(fields); field++)
+				if (!strcmp(key, fields[field])) {
 					handle->ambiguous_180hz |= !!(seen & (1U << field));
 					seen |= 1U << field;
 				}
@@ -757,45 +1114,55 @@ static int parse_mode(struct dcp_parse_ctx *handle,
 		if (IS_ERR(key))
 			ret = PTR_ERR(key);
 		else if (is_virtual)
-			skip(it.handle);
+			ret = skip(it.handle);
 		else if (!strcmp(key, "HorizontalAttributes")) {
 			duplicate_scope |= have_horiz;
 			have_horiz = true;
-			ret = parse_dimension(it.handle, &horiz, false, external_sdr);
+			ret = parse_dimension(it.handle, &horiz, timing_keys || internal);
 		} else if (!strcmp(key, "VerticalAttributes")) {
 			duplicate_scope |= have_vert;
 			have_vert = true;
-			ret = parse_dimension(it.handle, &vert, true, external_sdr);
-		} else if (!strcmp(key, "MinimumVariableRefreshRate"))
+			ret = parse_dimension(it.handle, &vert, timing_keys || internal);
+		} else if (!strcmp(key, "MinimumVariableRefreshRate")) {
+			vrr_ambiguous |= !!(vrr_seen & 1);
+			vrr_seen |= 1;
 			ret = parse_int_bound(it.handle, &min_vrr, 0, U32_MAX);
-		else if (!strcmp(key, "MaximumVariableRefreshRate"))
+		} else if (!strcmp(key, "MaximumVariableRefreshRate")) {
+			vrr_ambiguous |= !!(vrr_seen & 2);
+			vrr_seen |= 2;
 			ret = parse_int_bound(it.handle, &max_vrr, 0, U32_MAX);
-		else if (!strcmp(key, "ColorModes"))
+		} else if (!strcmp(key, "ColorModes"))
 			ret = parse_color_modes(it.handle, out, external_sdr, &limits,
-						handle->automatic_1080p180_rgb8 ?
-						&unsafe_rgb8 : NULL);
+					limits_known,
+					handle->automatic_1080p180_rgb8 ?
+					&unsafe_rgb8 : NULL);
 		else if (!strcmp(key, "ID"))
-			ret = parse_int(it.handle, &id);
+			ret = parse_int_bound(it.handle, &id, 0, U32_MAX);
 		else if (!strcmp(key, "IsVirtual")) {
 			duplicate_scope |= have_virtual;
 			have_virtual = true;
 			ret = parse_bool(it.handle, &is_virtual);
-		} else if (external_sdr && !strcmp(key, "IsPreferred")) {
+		} else if (timing_keys && !strcmp(key, "IsPreferred")) {
 			if (have_preferred)
 				ret = -EINVAL;
 			else
 				ret = parse_bool(it.handle, &preferred);
 			have_preferred = true;
-		} else if (external_sdr && !strcmp(key, "IsInterlaced")) {
+			/* Outside the external SDR path it also ranks the timing. */
+			if (!external_sdr)
+				is_preferred = preferred;
+		} else if (timing_keys && !strcmp(key, "IsInterlaced")) {
 			if (have_interlaced)
 				ret = -EINVAL;
 			else
 				ret = parse_bool(it.handle, &interlaced);
 			have_interlaced = true;
+		} else if (!strcmp(key, "IsPreferred")) {
+			ret = parse_bool(it.handle, &is_preferred);
 		} else if (!strcmp(key, "Score"))
-			ret = parse_int(it.handle, score);
+			ret = parse_int_bound(it.handle, score, 0, S64_MAX);
 		else
-			skip(it.handle);
+			ret = skip(it.handle);
 
 		if (!IS_ERR_OR_NULL(key))
 			kfree(key);
@@ -826,6 +1193,7 @@ static int parse_mode(struct dcp_parse_ctx *handle,
 		out->sdr_rgb = unsafe_rgb8;
 		out->automatic_rgb8_quirk = handle->automatic_1080p180_rgb8;
 	}
+
 	if (out->sdr_rgb.score >= 0)
 		best_color_mode = out->sdr_rgb.id;
 	else if (out->sdr_444.score >= 0)
@@ -834,21 +1202,20 @@ static int parse_mode(struct dcp_parse_ctx *handle,
 		best_color_mode = out->sdr.id;
 	else if (out->best.score >= 0)
 		best_color_mode = out->best.id;
+	if (limits_known && best_color_mode >= 0)
+		out->color_mode_dsc = timing_color_contains(&limits.dsc_required, best_color_mode);
+	if (limits_known && out->pq.score >= 0)
+		out->pq_dsc = timing_color_contains(&limits.dsc_required, out->pq.id);
 
 	trace_iomfb_parse_mode_success(id, &horiz, &vert, best_color_mode,
 				       is_virtual, *score);
 
-	/* Reject incomplete records before deriving DRM timings. */
-	if (*score < 0 || id < 0 || id > U32_MAX ||
-	    horiz.active <= 0 || vert.active <= 0 ||
-	    vert.precise_sync_rate <= 0 || vert.active <= notch_height)
-		return -EINVAL;
-
-	clock = calculate_clock(&horiz, &vert);
-	if (!clock || clock > INT_MAX)
-		return -EINVAL;
-
-	if (best_color_mode < 0)
+	/*
+	 * Reject modes without valid color mode.
+	 */
+	if (best_color_mode < 0 || id < 0 || *score < 0 ||
+	    horiz.active <= 0 || vert.active <= notch_height ||
+	    vert.precise_sync_rate <= 0)
 		return -EINVAL;
 
 	/*
@@ -860,26 +1227,22 @@ static int parse_mode(struct dcp_parse_ctx *handle,
 		return -EINVAL;
 
 	/*
-	 * An internal ProMotion panel carries no EDID or DisplayID, so DCP
-	 * reports no adaptive-sync range for it. Assume the ProMotion floor of
-	 * 24 Hz up to whatever rate the mode itself advertises.
+	 * External H17P stays fixed. Zero placeholders, from firmware that
+	 * uses them (zero_vrr_range_fallback), are also an absent range; a
+	 * partial or duplicate pair must not enable fallback.
 	 */
-	if (internal && vert.precise_sync_rate >> 16 == 120) {
-		out->min_vrr = 24 << 16;
-		out->max_vrr = vert.precise_sync_rate;
-		out->vrr = true;
-	}
+	vrr_fallback = !vrr_seen || (vrr_seen == 3 && handle->zero_vrr_range_fallback);
+	if (!external_sdr && !vrr_ambiguous)
+		out->vrr = dcp_refresh_range(vert.precise_sync_rate, min_vrr,
+					     max_vrr, internal && vrr_fallback,
+					     &out->min_vrr, &out->max_vrr);
+	out->needs_timestamps = dcp_refresh_needs_deadline(vert.precise_sync_rate,
+							   out->vrr, internal,
+							   handle->internal_present_deadline);
 
-	/*
-	 * Refresh rates are reported by DCP as 16.16 fixed-point Hz.
-	 * External H17P skips adaptive-sync programming: keep the fixed timing
-	 * available, but do not advertise its sink VRR range as driver support.
-	 */
-	if (!external_sdr && min_vrr && max_vrr > min_vrr) {
-		out->min_vrr = min_vrr;
-		out->max_vrr = max_vrr;
-		out->vrr = true;
-	}
+	clock = calculate_clock(&horiz, &vert);
+	if (!clock || clock > INT_MAX)
+		return -EINVAL;
 
 	vert.active -= notch_height;
 	vert.sync_width += notch_height;
@@ -904,10 +1267,16 @@ static int parse_mode(struct dcp_parse_ctx *handle,
 		.height_mm = height_mm,
 	};
 
-	if (external_sdr && horiz.sync_polarity >= 0 && vert.sync_polarity >= 0)
-		mode->flags = (horiz.sync_polarity ? DRM_MODE_FLAG_PHSYNC : DRM_MODE_FLAG_NHSYNC) |
-			      (vert.sync_polarity ? DRM_MODE_FLAG_PVSYNC : DRM_MODE_FLAG_NVSYNC);
-	out->metadata_timing_valid = external_sdr && !out->automatic_rgb8_quirk &&
+	/* The internal panel also publishes its polarity with its modes (J616s series). */
+	if ((timing_keys || internal) && horiz.sync_polarity >= 0 &&
+	    vert.sync_polarity >= 0)
+		out->metadata_sync_flags =
+			(horiz.sync_polarity ? DRM_MODE_FLAG_PHSYNC : DRM_MODE_FLAG_NHSYNC) |
+			(vert.sync_polarity ? DRM_MODE_FLAG_PVSYNC : DRM_MODE_FLAG_NVSYNC);
+	/* The external SDR path and the internal panel publish it with their modes. */
+	if (external_sdr || internal)
+		mode->flags = out->metadata_sync_flags;
+	out->metadata_timing_valid = timing_keys && !out->automatic_rgb8_quirk &&
 		have_preferred && preferred &&
 		have_interlaced && !interlaced && horiz.pixel_repetition == 0 &&
 		vert.pixel_repetition == 0 && horiz.sync_polarity >= 0 && vert.sync_polarity >= 0;
@@ -915,6 +1284,8 @@ static int parse_mode(struct dcp_parse_ctx *handle,
 
 	out->timing_mode_id = id;
 	out->color_mode_id = best_color_mode;
+	out->preferred = is_preferred;
+	out->firmware_preferred = external_sdr ? preferred : is_preferred;
 
 	trace_iomfb_timing_mode(handle->dcp, id, *score, horiz.active,
 				vert.active, vert.precise_sync_rate,
@@ -1021,6 +1392,118 @@ static bool dcp_180hz_ids_current(struct dcp_parse_ctx handle,
 	return matches == 1;
 }
 
+/*
+ * A timing mode that the firmware marks as preferred ranks above every mode
+ * that it does not mark; the firmware score orders the modes of each group.
+ */
+/*
+ * An external display defaults to its native resolution at the highest
+ * refresh rate it can take, as other systems pick it, rather than to the
+ * timing its EDID lists first.  Among the default candidates of that
+ * resolution, the higher refresh rate ranks first, then IsPreferred, then the
+ * firmware score.
+ */
+VISIBLE_IF_KUNIT bool dcp_mode_default_above(const struct dcp_display_mode *mode,
+					     s64 score,
+					     const struct dcp_display_mode *best,
+					     s64 best_score)
+{
+	/* clock / (htotal * vtotal), compared without dividing */
+	u64 refresh = (u64)mode->mode.clock * best->mode.htotal * best->mode.vtotal;
+	u64 best_refresh = (u64)best->mode.clock * mode->mode.htotal * mode->mode.vtotal;
+
+	if (refresh != best_refresh)
+		return refresh > best_refresh;
+	if (mode->firmware_preferred != best->firmware_preferred)
+		return mode->firmware_preferred;
+	return score > best_score;
+}
+
+/*
+ * A timing the default may be.  Firmware lists a color element as unsafe
+ * when the timing needs a faster link than it can vouch for: behind a USB-C
+ * to HDMI cable (a Parade PS176) a Dell S2725QS gets every 3840x2160 60 Hz
+ * element listed, the timings above the 340 MHz of its EDID's HDMI 1.4 block
+ * being unsafe though its HDMI 2.x block takes 600 MHz.  The firmware still
+ * marks that timing IsPreferred and scores it highest, and macOS drives it
+ * at 60 Hz (DPTimingModeId 50, an HBR2 x4 link) from the same list.  So a
+ * timing the firmware prefers stays a candidate when its SDR elements are
+ * unsafe; one only DSC can carry does not, and neither does an unsafe timing
+ * the firmware does not prefer.  dcp_external_default() still passes it over
+ * when the firmware also prefers a usable timing of the same resolution.
+ */
+VISIBLE_IF_KUNIT bool dcp_mode_default_candidate(const struct dcp_display_mode *m)
+{
+	if (m->automatic_rgb8_quirk)
+		return false;
+	return m->sdr_usable || (m->sdr_unsafe && m->firmware_preferred);
+}
+
+static bool dcp_mode_same_size(const struct dcp_display_mode *a,
+			       const struct dcp_display_mode *b)
+{
+	return a->mode.hdisplay == b->mode.hdisplay &&
+	       a->mode.vdisplay == b->mode.vdisplay;
+}
+
+/*
+ * The native resolution: the largest the firmware marks IsPreferred, or the
+ * largest of all when it marks none.
+ *
+ * Nothing falls back to another timing when the default fails to light up,
+ * so a timing with only unsafe SDR elements is the default only when the
+ * firmware prefers no usable timing of the native resolution.  With one, the
+ * unsafe timings are left out and the usable ones rank among themselves.
+ */
+static struct dcp_display_mode *dcp_external_default(struct dcp_display_mode *modes,
+						     unsigned int count)
+{
+	struct dcp_display_mode *native = NULL, *best = NULL;
+	bool usable_preferred = false;
+	unsigned int i;
+
+	for (i = 0; i < count; i++) {
+		const struct dcp_display_mode *m = &modes[i];
+		u64 area = (u64)m->mode.hdisplay * m->mode.vdisplay;
+
+		if (!dcp_mode_default_candidate(m))
+			continue;
+		if (!native ||
+		    (m->firmware_preferred && !native->firmware_preferred) ||
+		    (m->firmware_preferred == native->firmware_preferred &&
+		     area > (u64)native->mode.hdisplay * native->mode.vdisplay))
+			native = &modes[i];
+	}
+	if (!native)
+		return NULL;
+	for (i = 0; i < count; i++) {
+		const struct dcp_display_mode *m = &modes[i];
+
+		if (dcp_mode_default_candidate(m) && dcp_mode_same_size(m, native) &&
+		    m->sdr_usable && m->firmware_preferred)
+			usable_preferred = true;
+	}
+	for (i = 0; i < count; i++) {
+		struct dcp_display_mode *m = &modes[i];
+
+		if (!dcp_mode_default_candidate(m) || !dcp_mode_same_size(m, native) ||
+		    (usable_preferred && !m->sdr_usable))
+			continue;
+		if (!best || dcp_mode_default_above(m, m->score, best, best->score))
+			best = m;
+	}
+	return best;
+}
+
+VISIBLE_IF_KUNIT bool dcp_mode_ranks_above(bool preferred, s64 score,
+					   bool best_preferred, s64 best_score)
+{
+	if (preferred != best_preferred)
+		return preferred;
+
+	return score > best_score;
+}
+
 struct dcp_display_mode *enumerate_modes(struct dcp_parse_ctx *handle,
 					 unsigned int *count, int width_mm,
 					 int height_mm, unsigned notch_height,
@@ -1032,50 +1515,69 @@ struct dcp_display_mode *enumerate_modes(struct dcp_parse_ctx *handle,
 	struct dcp_display_mode *mode, *modes;
 	struct dcp_display_mode *best_mode = NULL;
 	s64 score, best_score = -1;
+	bool best_preferred = false;
 
 	ret = iterator_begin(handle, &it, false);
 
 	if (ret)
 		return ERR_PTR(ret);
 
-	if (it.len > 4096 || it.len > (handle->len - handle->pos) / sizeof(u32))
+	/*
+	 * Start with a worst case allocation. The count comes from firmware:
+	 * every entry needs at least a tag in what is left of the blob, and no
+	 * display has more timings than DCP_MAX_TIMING_MODES. The catalog is
+	 * retained once published, so reject anything larger before
+	 * allocating for it.
+	 */
+	if (it.len > (handle->len - handle->pos) / sizeof(struct dcp_parse_tag))
+		return ERR_PTR(-EINVAL);
+	if (it.len > DCP_MAX_TIMING_MODES)
 		return ERR_PTR(-E2BIG);
-
-	/* Start with a worst case allocation */
-	modes = kmalloc_array(it.len, sizeof(*modes), GFP_KERNEL);
+	modes = kcalloc(it.len, sizeof(*modes), GFP_KERNEL | __GFP_NOWARN);
 	*count = 0;
 
 	if (!modes)
 		return ERR_PTR(-ENOMEM);
 
 	for (; it.idx < it.len; ++it.idx) {
-		struct dcp_parse_ctx next = *handle;
-
-		ret = skip(&next);
-		if (ret) {
-			kfree(modes);
-			*count = 0;
-			return ERR_PTR(ret);
-		}
+		struct dcp_parse_ctx entry = *it.handle;
 
 		mode = &modes[*count];
 		ret = parse_mode(it.handle, mode, &score, width_mm, height_mm,
 				 notch_height, internal, external_sdr);
-		*handle = next;
 
 		/* Errors for a single mode are recoverable -- just skip it. */
-		if (ret)
+		if (ret) {
+			/* A failed parse can stop in the middle of the dictionary. */
+			*it.handle = entry;
+			ret = skip(it.handle);
+			if (ret) {
+				kfree(modes);
+				return ERR_PTR(ret);
+			}
 			continue;
+		}
 
 		/* Process a successful mode */
 		(*count)++;
+		mode->score = score;
 
-		if (!mode->automatic_rgb8_quirk && score > best_score) {
+		if (!mode->automatic_rgb8_quirk &&
+		    dcp_mode_ranks_above(mode->preferred, score, best_preferred,
+					 best_score)) {
 			best_score = score;
+			best_preferred = mode->preferred;
 			best_mode = mode;
 		}
 	}
 
+	/* A panel keeps the timing its firmware prefers. */
+	if (!internal) {
+		struct dcp_display_mode *def = dcp_external_default(modes, *count);
+
+		if (def)
+			best_mode = def;
+	}
 	if (best_mode != NULL)
 		best_mode->mode.type |= DRM_MODE_TYPE_PREFERRED;
 
@@ -1091,6 +1593,20 @@ struct dcp_display_mode *enumerate_modes(struct dcp_parse_ctx *handle,
 		*count = kept;
 	}
 	return modes;
+}
+
+/* Entries of the array at the cursor, which is not consumed. */
+int parse_array_count(const struct dcp_parse_ctx *handle, u32 *count)
+{
+	struct dcp_parse_ctx extent = *handle;
+	struct iterator it;
+	int ret;
+
+	ret = iterator_begin(&extent, &it, false);
+	if (ret)
+		return ret;
+	*count = it.len;
+	return 0;
 }
 
 int replace_modes(struct dcp_parse_ctx *handle,
@@ -1123,18 +1639,26 @@ int replace_modes(struct dcp_parse_ctx *handle,
 	return 0;
 }
 
+/*
+ * @bl_min and @bl_max: the backlight's luminance range in 16.16 cd/m²
+ * (BacklightLuminanceMin/Max), 0 when the display does not report it.
+ */
 int parse_display_attributes(struct dcp_parse_ctx *handle, int *width_mm,
-			     int *height_mm, bool *backlight_control)
+			     int *height_mm, bool *backlight_control,
+			     u32 *bl_min, u32 *bl_max)
 {
 	int ret = 0;
 	struct iterator it;
-	s64 width_cm = 0, height_cm = 0;
+	s64 width_cm = 0, height_cm = 0, lum_min = -1, lum_max = -1;
 
 	*backlight_control = false;
+	*bl_min = 0;
+	*bl_max = 0;
 
 	ret = iterator_begin(handle, &it, true);
 	if (ret)
 		return ret;
+
 	for (; it.idx < it.len; ++it.idx) {
 		char *key = parse_string(it.handle);
 
@@ -1146,6 +1670,10 @@ int parse_display_attributes(struct dcp_parse_ctx *handle, int *width_mm,
 			ret = parse_int_bound(it.handle, &height_cm, 0, INT_MAX / 10);
 		else if (!strcmp(key, "SupportsBacklightControl"))
 			ret = parse_bool_or_skip(it.handle, backlight_control);
+		else if (!strcmp(key, "BacklightLuminanceMin"))
+			ret = parse_int_bound_or_skip(it.handle, &lum_min, 0, U32_MAX);
+		else if (!strcmp(key, "BacklightLuminanceMax"))
+			ret = parse_int_bound_or_skip(it.handle, &lum_max, 0, U32_MAX);
 		else
 			ret = skip(it.handle);
 
@@ -1156,42 +1684,10 @@ int parse_display_attributes(struct dcp_parse_ctx *handle, int *width_mm,
 			return ret;
 	}
 
-	/* 1cm = 10mm */
-	*width_mm = 10 * width_cm;
-	*height_mm = 10 * height_cm;
-
-	return 0;
-}
-
-/* H17P (T8140, T8142): DisplayAttributes as aurora-wip reads them. */
-int parse_display_attributes_h17p(struct dcp_parse_ctx *handle, int *width_mm,
-				  int *height_mm)
-{
-	int ret = 0;
-	struct iterator it;
-	s64 width_cm = 0, height_cm = 0;
-
-	ret = iterator_begin(handle, &it, true);
-	if (ret)
-		return ret;
-
-	for (; it.idx < it.len; ++it.idx) {
-		char *key = parse_string(it.handle);
-
-		if (IS_ERR(key))
-			ret = PTR_ERR(key);
-		else if (!strcmp(key, "MaxHorizontalImageSize"))
-			ret = parse_int(it.handle, &width_cm);
-		else if (!strcmp(key, "MaxVerticalImageSize"))
-			ret = parse_int(it.handle, &height_cm);
-		else
-			ret = skip(it.handle);
-
-		if (!IS_ERR_OR_NULL(key))
-			kfree(key);
-
-		if (ret)
-			return ret;
+	/* A range is only usable whole: both ends, the top above the bottom. */
+	if (lum_min >= 0 && lum_max > lum_min) {
+		*bl_min = lum_min;
+		*bl_max = lum_max;
 	}
 
 	/* 1cm = 10mm */
@@ -1232,7 +1728,8 @@ static int parse_metadata_number(struct dcp_parse_ctx *handle, u32 *out, u32 min
 	return ret;
 }
 
-static int parse_metadata_point(struct dcp_parse_ctx *handle, u32 point[2], u32 *gamma)
+static int parse_metadata_point(struct dcp_parse_ctx *handle, u32 point[2], u32 *gamma,
+				bool optional_gamma)
 {
 	struct iterator it;
 	unsigned int seen = 0;
@@ -1267,7 +1764,12 @@ static int parse_metadata_point(struct dcp_parse_ctx *handle, u32 point[2], u32 
 		if (ret)
 			return ret;
 	}
-	if (seen != (gamma ? 7 : 3) || point[0] + point[1] > 65536)
+	/*
+	 * A white point is a chromaticity.  A primary is passed on as the
+	 * sink reports it: real EDIDs carry primaries with x + y above 1.
+	 */
+	if ((seen & 3) != 3 || (gamma && !optional_gamma && !(seen & 4)) ||
+	    (gamma && point[0] + point[1] > 65536))
 		return -EINVAL;
 	return 0;
 }
@@ -1296,7 +1798,7 @@ static int parse_metadata_chromaticity(struct dcp_parse_ctx *handle,
 			if (seen & 1U << color)
 				return -EINVAL;
 			seen |= 1U << color;
-			ret = parse_metadata_point(handle, out->chromaticity[color], NULL);
+			ret = parse_metadata_point(handle, out->chromaticity[color], NULL, false);
 		} else {
 			ret = skip(handle);
 		}
@@ -1306,7 +1808,53 @@ static int parse_metadata_chromaticity(struct dcp_parse_ctx *handle,
 	return seen == 7 ? 0 : -EINVAL;
 }
 
-static int parse_metadata_product(struct dcp_parse_ctx *handle, struct dcp_display_metadata *out)
+/* Internal panel labels can be longer than an EDID descriptor. */
+static int parse_panel_label(struct dcp_parse_ctx *handle, char out[14])
+{
+	const struct dcp_parse_tag *tag = parse_tag_of_type(handle, DCP_TYPE_STRING);
+	const u8 *value;
+	unsigned int length;
+
+	if (IS_ERR(tag))
+		return PTR_ERR(tag);
+	if (tag->size > 255)
+		return -EINVAL;
+	value = parse_bytes(handle, tag->size);
+	if (IS_ERR(value))
+		return PTR_ERR(value);
+	for (unsigned int i = 0; i < tag->size; i++)
+		if (value[i] < 0x20 || value[i] > 0x7e)
+			return -EINVAL;
+	length = tag->size;
+	if (length > 13)
+		length = 13;
+	memcpy(out, value, length);
+	out[length] = 0;
+	/* A blank descriptor is absent to libdisplay-info; use the fallback. */
+	for (unsigned int i = 0; i < length; i++)
+		if (out[i] != ' ')
+			return 0;
+	out[0] = 0;
+	return 0;
+}
+
+/*
+ * An optional value an EDID can do without: on any error the value is skipped,
+ * the caller's default stays, and the field is noted in @defaults.
+ */
+static int parse_metadata_optional(struct dcp_parse_ctx *handle,
+				   const struct dcp_parse_ctx *at, int ret,
+				   u32 *defaults, u32 field)
+{
+	if (!ret)
+		return 0;
+	*handle = *at;
+	*defaults |= field;
+	return skip(handle);
+}
+
+static int parse_metadata_product(struct dcp_parse_ctx *handle,
+				  struct dcp_display_metadata *out, bool panel)
 {
 	struct iterator it;
 	unsigned int seen = 0;
@@ -1316,11 +1864,13 @@ static int parse_metadata_product(struct dcp_parse_ctx *handle, struct dcp_displ
 	if (ret)
 		return ret;
 	for (; it.idx < it.len; it.idx++) {
+		struct dcp_parse_ctx at;
 		char key[64];
 
 		ret = parse_metadata_string(handle, key, sizeof(key));
 		if (ret)
 			return ret;
+		at = *handle;
 		if (!strcmp(key, "ManufacturerID")) {
 			if (seen & 1)
 				return -EINVAL;
@@ -1331,7 +1881,11 @@ static int parse_metadata_product(struct dcp_parse_ctx *handle, struct dcp_displ
 			if (seen & 2)
 				return -EINVAL;
 			seen |= 2;
-			ret = parse_metadata_string(handle, out->name, sizeof(out->name));
+			/* Longer than a descriptor holds: keep its first 13 characters. */
+			ret = parse_panel_label(handle, out->name);
+			if (!panel)
+				ret = parse_metadata_optional(handle, &at, ret, &out->defaults,
+							      DCP_METADATA_DEFAULT_NAME);
 		} else if (!strcmp(key, "ProductID")) {
 			if (seen & 4)
 				return -EINVAL;
@@ -1341,12 +1895,23 @@ static int parse_metadata_product(struct dcp_parse_ctx *handle, struct dcp_displ
 			if (seen & 8)
 				return -EINVAL;
 			seen |= 8;
-			ret = parse_metadata_number(handle, &out->week, 0, 53);
+			/* 255: the year is a model year (EDID 1.4). */
+			ret = panel ? skip(handle) :
+				parse_metadata_number(handle, &out->week, 0, 255);
+			if (!panel && !ret && out->week > 53 && out->week != 255)
+				ret = -EINVAL;
+			if (!panel)
+				ret = parse_metadata_optional(handle, &at, ret, &out->defaults,
+							      DCP_METADATA_DEFAULT_DATE);
 		} else if (!strcmp(key, "YearOfManufacture")) {
 			if (seen & 16)
 				return -EINVAL;
 			seen |= 16;
-			ret = parse_metadata_number(handle, &out->year, 1990, 2245);
+			ret = panel ? skip(handle) :
+				parse_metadata_number(handle, &out->year, 1990, 2245);
+			if (!panel)
+				ret = parse_metadata_optional(handle, &at, ret, &out->defaults,
+							      DCP_METADATA_DEFAULT_DATE);
 		} else if (!strcmp(key, "SerialNumber")) {
 			if (seen & 64)
 				return -EINVAL;
@@ -1356,8 +1921,12 @@ static int parse_metadata_product(struct dcp_parse_ctx *handle, struct dcp_displ
 			if (seen & 128)
 				return -EINVAL;
 			seen |= 128;
-			ret = parse_metadata_string(handle, out->serial_text,
-						    sizeof(out->serial_text));
+			ret = panel ? parse_panel_label(handle, out->serial_text) :
+				parse_metadata_string(handle, out->serial_text,
+						      sizeof(out->serial_text));
+			if (!panel)
+				ret = parse_metadata_optional(handle, &at, ret, &out->defaults,
+							      DCP_METADATA_DEFAULT_SERIAL);
 		} else if (!strcmp(key, "LegacyManufacturerID")) {
 			if (seen & 32)
 				return -EINVAL;
@@ -1369,8 +1938,26 @@ static int parse_metadata_product(struct dcp_parse_ctx *handle, struct dcp_displ
 		if (ret)
 			return ret;
 	}
-	if ((seen & 31) != 31 || strlen(out->manufacturer) != 3)
+	if (!(seen & 1) && (seen & 32)) {
+		for (unsigned int i = 0; i < 3; i++)
+			out->manufacturer[i] = '@' + ((legacy >> (10 - 5 * i)) & 31);
+		seen |= 1;
+	}
+	/*
+	 * The identity is the manufacturer and product code. A sink's name,
+	 * serial and date are optional, as in its own EDID.
+	 */
+	if ((seen & 5) != 5 || strlen(out->manufacturer) != 3)
 		return -EINVAL;
+	if (!panel) {
+		if (!(seen & 2) || !out->name[0])
+			out->defaults |= DCP_METADATA_DEFAULT_NAME;
+		if ((seen & 24) != 24 || (out->defaults & DCP_METADATA_DEFAULT_DATE)) {
+			out->week = 0;
+			out->year = 0;
+			out->defaults |= DCP_METADATA_DEFAULT_DATE;
+		}
+	}
 	for (unsigned int i = 0; i < 3; i++)
 		if (out->manufacturer[i] < 'A' || out->manufacturer[i] > 'Z')
 			return -EINVAL;
@@ -1381,6 +1968,71 @@ static int parse_metadata_product(struct dcp_parse_ctx *handle, struct dcp_displ
 	return 0;
 }
 
+/* The sink's luminance range, in 16.16 cd/m2; a malformed one reads as unknown. */
+static int parse_metadata_luminance(struct dcp_parse_ctx *handle,
+				    struct dcp_display_metadata *out)
+{
+	struct dcp_parse_ctx at = *handle;
+	u32 values[3] = {};
+	struct iterator it;
+	unsigned int seen = 0;
+	int ret = iterator_begin(handle, &it, true);
+
+	for (; !ret && it.idx < it.len; it.idx++) {
+		static const char * const keys[] = { "Max", "MaxFrameAverage", "Min" };
+		char key[64];
+		unsigned int i;
+
+		ret = parse_metadata_string(handle, key, sizeof(key));
+		if (ret)
+			break;
+		for (i = 0; i < ARRAY_SIZE(keys); i++)
+			if (!strcmp(key, keys[i]))
+				break;
+		if (i == ARRAY_SIZE(keys)) {
+			ret = skip(handle);
+		} else if (seen & (1U << i)) {
+			ret = -EINVAL;
+		} else {
+			seen |= 1U << i;
+			ret = parse_metadata_number(handle, &values[i], 0, U32_MAX);
+		}
+	}
+	/* A sink may leave out its frame-average or minimum luminance. */
+	if (!(seen & 2))
+		values[1] = values[0];
+	if (!ret && (seen & 1) && values[0] && values[1] <= values[0] &&
+	    values[2] < values[0]) {
+		out->max_luminance = values[0];
+		out->max_fall = values[1];
+		out->min_luminance = values[2];
+		return 0;
+	}
+	*handle = at;
+	return skip(handle);
+}
+
+/* A nonzero BT.2020 capability; its value is a firmware bit, not a CTA one. */
+static int parse_metadata_capability(struct dcp_parse_ctx *handle, bool *out)
+{
+	struct dcp_parse_ctx at = *handle;
+	s64 value;
+
+	if (!parse_int(handle, &value)) {
+		*out = value > 0;
+		return 0;
+	}
+	*handle = at;
+	*out = false;
+	return skip(handle);
+}
+
+/*
+ * A sink's DisplayAttributes. Only its identity (ProductAttributes) is
+ * required: a missing or out-of-range size or colour description is noted in
+ * defaults and left to the EDID's own defaults, as a sink's EDID may leave
+ * them undefined too.
+ */
 int parse_display_metadata(struct dcp_parse_ctx *handle, struct dcp_display_metadata *out)
 {
 	struct dcp_display_metadata parsed = {};
@@ -1391,61 +2043,209 @@ int parse_display_metadata(struct dcp_parse_ctx *handle, struct dcp_display_meta
 	if (ret)
 		return ret;
 	for (; it.idx < it.len; it.idx++) {
+		struct dcp_parse_ctx at;
 		char key[64];
 
 		ret = parse_metadata_string(handle, key, sizeof(key));
 		if (ret)
 			return ret;
+		at = *handle;
 		if (!strcmp(key, "MaxHorizontalImageSize")) {
 			if (seen & 1)
 				return -EINVAL;
 			seen |= 1;
 			ret = parse_metadata_number(handle, &parsed.width_cm, 1, 255);
+			ret = parse_metadata_optional(handle, &at, ret, &parsed.defaults,
+						      DCP_METADATA_DEFAULT_SIZE);
 		} else if (!strcmp(key, "MaxVerticalImageSize")) {
 			if (seen & 2)
 				return -EINVAL;
 			seen |= 2;
 			ret = parse_metadata_number(handle, &parsed.height_cm, 1, 255);
+			ret = parse_metadata_optional(handle, &at, ret, &parsed.defaults,
+						      DCP_METADATA_DEFAULT_SIZE);
 		} else if (!strcmp(key, "Chromaticity")) {
 			if (seen & 4)
 				return -EINVAL;
 			seen |= 4;
 			ret = parse_metadata_chromaticity(handle, &parsed);
+			ret = parse_metadata_optional(handle, &at, ret, &parsed.defaults,
+						      DCP_METADATA_DEFAULT_COLOR);
 		} else if (!strcmp(key, "DefaultWhitePoint")) {
 			if (seen & 8)
 				return -EINVAL;
 			seen |= 8;
-			ret = parse_metadata_point(handle, parsed.white, &parsed.gamma);
+			ret = parse_metadata_point(handle, parsed.white, &parsed.gamma, false);
+			ret = parse_metadata_optional(handle, &at, ret, &parsed.defaults,
+						      DCP_METADATA_DEFAULT_COLOR);
 		} else if (!strcmp(key, "ProductAttributes")) {
 			if (seen & 16)
 				return -EINVAL;
 			seen |= 16;
-			ret = parse_metadata_product(handle, &parsed);
+			ret = parse_metadata_product(handle, &parsed, false);
+		} else if (!strcmp(key, "SupportsPQEOTF")) {
+			ret = parse_bool_or_skip(handle, &parsed.pq);
+		} else if (!strcmp(key, "SupportsHDRStaticMetadataType1")) {
+			ret = parse_bool_or_skip(handle, &parsed.static_metadata_type1);
+		} else if (!strcmp(key, "SupportsBT2020RGB")) {
+			ret = parse_metadata_capability(handle, &parsed.bt2020_rgb);
+		} else if (!strcmp(key, "Luminance")) {
+			ret = parse_metadata_luminance(handle, &parsed);
 		} else {
 			ret = skip(handle);
 		}
 		if (ret)
 			return ret;
 	}
-	if (seen != 31)
+	if (!(seen & 16))
 		return -EINVAL;
+	/* An image size is both dimensions or none. */
+	if ((seen & 3) != 3 || !parsed.width_cm || !parsed.height_cm ||
+	    (parsed.defaults & DCP_METADATA_DEFAULT_SIZE)) {
+		parsed.width_cm = 0;
+		parsed.height_cm = 0;
+		parsed.defaults |= DCP_METADATA_DEFAULT_SIZE;
+	}
+	/* Primaries and white point are one description: both or neither. */
+	if ((seen & 12) != 12 || (parsed.defaults & DCP_METADATA_DEFAULT_COLOR)) {
+		memset(parsed.chromaticity, 0, sizeof(parsed.chromaticity));
+		memset(parsed.white, 0, sizeof(parsed.white));
+		parsed.gamma = 0;
+		parsed.defaults |= DCP_METADATA_DEFAULT_COLOR;
+	}
 	*out = parsed;
 	return 0;
 }
 
+/* Identity does not depend on optional colorimetry or EDID-compatible timing. */
+int parse_panel_product_metadata(struct dcp_parse_ctx *handle,
+				 struct dcp_display_metadata *out)
+{
+	struct dcp_display_metadata parsed = {};
+	int ret = parse_metadata_product(handle, &parsed, true);
+
+	if (!ret)
+		*out = parsed;
+	return ret;
+}
+
+int parse_panel_metadata(struct dcp_parse_ctx *handle, struct dcp_display_metadata *out)
+{
+	struct dcp_display_metadata parsed = {};
+	struct iterator it;
+	bool product = false, chromaticity = false, white = false;
+	unsigned int color_seen = 0;
+	int ret = iterator_begin(handle, &it, true);
+
+	if (ret)
+		return ret;
+	for (; it.idx < it.len; it.idx++) {
+		char key[64];
+
+		ret = parse_metadata_string(handle, key, sizeof(key));
+		if (ret)
+			return ret;
+		if (!strcmp(key, "ProductAttributes")) {
+			if (product)
+				return -EINVAL;
+			product = true;
+			ret = parse_metadata_product(handle, &parsed, true);
+		} else if (!strcmp(key, "Chromaticity")) {
+			struct dcp_parse_ctx color = *handle;
+
+			/* Optional colour data must not invalidate panel identity. */
+			chromaticity = !parse_metadata_chromaticity(&color, &parsed) &&
+				       !(color_seen & 1);
+			color_seen |= 1;
+			ret = skip(handle);
+		} else if (!strcmp(key, "DefaultWhitePoint")) {
+			struct dcp_parse_ctx color = *handle;
+
+			white = !parse_metadata_point(&color, parsed.white, &parsed.gamma, true) &&
+				!(color_seen & 2);
+			color_seen |= 2;
+			ret = skip(handle);
+		} else {
+			ret = skip(handle);
+		}
+		if (ret)
+			return ret;
+	}
+	if (!product)
+		return -ENODATA;
+	/* Never combine incomplete or duplicate descriptions with a nominal white. */
+	if (!chromaticity || !white) {
+		memset(parsed.chromaticity, 0, sizeof(parsed.chromaticity));
+		memset(parsed.white, 0, sizeof(parsed.white));
+		parsed.gamma = 0;
+	}
+	*out = parsed;
+	return 0;
+}
+
+int parse_dptx_caps(struct dcp_parse_ctx *handle, struct dcp_dptx_caps *caps)
+{
+	struct iterator it;
+	struct dcp_dptx_caps parsed = {};
+	int ret = 0;
+
+	ret = iterator_begin(handle, &it, true);
+	if (ret)
+		return ret;
+	for (; it.idx < it.len; ++it.idx) {
+		u32 *field = NULL;
+		char *key = parse_string(it.handle);
+		s64 value;
+
+		if (IS_ERR(key))
+			return PTR_ERR(key);
+		if (!strcmp(key, "MaxPixelWidth"))
+			field = &parsed.width;
+		else if (!strcmp(key, "MaxTotalPixelRate"))
+			field = &parsed.total_rate;
+		else if (!strcmp(key, "MaxActivePixelRate"))
+			field = &parsed.active_rate;
+		kfree(key);
+		if (!field) {
+			ret = skip(it.handle);
+			if (ret)
+				return ret;
+			if (it.handle->pos > it.handle->len)
+				return -EINVAL;
+			continue;
+		}
+		if (*field)
+			return -EINVAL;
+		ret = parse_int_bound(it.handle, &value, 1, U32_MAX);
+		if (ret)
+			return ret;
+		*field = value;
+	}
+	if (!parsed.width || !parsed.total_rate || !parsed.active_rate)
+		return -ENOENT;
+	*caps = parsed;
+	return 0;
+}
+
 int parse_epic_service_init(struct dcp_parse_ctx *handle, const char **name,
-			    const char **class, s64 *unit, bool h17p_keys)
+			    const char **class, s64 *unit, bool h17p_keys,
+			    bool epic_unit_first)
 {
 	int ret = 0;
 	struct iterator it;
 	bool parsed_unit = false;
+	bool explicit_unit = false;
 	bool parsed_name = false;
 	bool parsed_class = false;
 
 	*name = ERR_PTR(-ENOENT);
 	*class = ERR_PTR(-ENOENT);
 
-	dcp_parse_foreach_in_dict(handle, it) {
+	ret = iterator_begin(handle, &it, true);
+	if (ret)
+		return ret;
+
+	for (; it.idx < it.len; ++it.idx) {
 		char *key = parse_string(it.handle);
 
 		if (IS_ERR(key)) {
@@ -1461,7 +2261,9 @@ int parse_epic_service_init(struct dcp_parse_ctx *handle, const char **name,
 		 * service to ask and idles the panel, so no vblank and no swap
 		 * ever completes.  Only H17P callers accept them.  If a
 		 * dictionary carries both spellings, the later value wins and
-		 * the earlier string is freed.
+		 * the earlier string is freed, except that with
+		 * @epic_unit_first (firmware 27) EPICUnit is the unit in
+		 * either order.
 		 */
 		if (!strcmp(key, "EPICName") ||
 		    (h17p_keys && !strcmp(key, "compartment"))) {
@@ -1482,12 +2284,15 @@ int parse_epic_service_init(struct dcp_parse_ctx *handle, const char **name,
 			else
 				parsed_class = true;
 		} else if (!strcmp(key, "EPICUnit") ||
-			   (h17p_keys && !strcmp(key, "interface-id"))) {
+			   (h17p_keys && !explicit_unit && !strcmp(key, "interface-id"))) {
 			ret = parse_int(it.handle, unit);
-			if (!ret)
+			if (!ret) {
 				parsed_unit = true;
+				explicit_unit |= epic_unit_first &&
+						 !strcmp(key, "EPICUnit");
+			}
 		} else {
-			skip(it.handle);
+			ret = skip(it.handle);
 		}
 
 		kfree(key);
@@ -1495,7 +2300,7 @@ int parse_epic_service_init(struct dcp_parse_ctx *handle, const char **name,
 			break;
 	}
 
-	if (!parsed_unit || !parsed_name || !parsed_class)
+	if (!ret && (!parsed_unit || !parsed_name || !parsed_class))
 		ret = -ENOENT;
 
 	if (ret) {
@@ -1600,14 +2405,16 @@ static int parse_chmap(struct dcp_parse_ctx *handle, struct snd_pcm_chmap_elem *
 	struct iterator it;
 	int i, ret;
 
-	if (!chmap) {
-		skip(handle);
-		return 0;
-	}
+	if (!chmap)
+		return skip(handle);
 
 	chmap->channels = 0;
 
-	dcp_parse_foreach_in_array(handle, it) {
+	ret = iterator_begin(handle, &it, false);
+	if (ret)
+		return ret;
+
+	for (; it.idx < it.len; ++it.idx) {
 		for (i = 0; i < ARRAY_SIZE(chan_position_names); i++)
 			if (consume_string(it.handle, chan_position_names[i].label))
 				break;
@@ -1635,7 +2442,11 @@ static int parse_chan_layout_element(struct dcp_parse_ctx *handle,
 	int ret;
 	s64 nchans = 0;
 
-	dcp_parse_foreach_in_dict(handle, it) {
+	ret = iterator_begin(handle, &it, true);
+	if (ret)
+		return ret;
+
+	for (; it.idx < it.len; ++it.idx) {
 		if (consume_string(it.handle, "ActiveChannelCount"))
 			ret = parse_int(it.handle, &nchans);
 		else if (consume_string(it.handle, "ChannelLayout"))
@@ -1647,8 +2458,9 @@ static int parse_chan_layout_element(struct dcp_parse_ctx *handle,
 			return ret;
 	}
 
+	/* A count no u32 holds is no channel count: U32_MAX matches nothing */
 	if (nchans_out)
-		*nchans_out = nchans;
+		*nchans_out = nchans >= 0 && nchans <= U32_MAX ? nchans : U32_MAX;
 
 	return 0;
 }
@@ -1660,13 +2472,19 @@ static int parse_nchans_mask(struct dcp_parse_ctx *handle, unsigned int *mask)
 
 	*mask = 0;
 
-	dcp_parse_foreach_in_array(handle, it) {
-		int nchans;
+	ret = iterator_begin(handle, &it, false);
+	if (ret)
+		return ret;
+
+	for (; it.idx < it.len; ++it.idx) {
+		unsigned int nchans;
 
 		ret = parse_chan_layout_element(it.handle, &nchans, NULL);
 		if (ret)
 			return ret;
-		*mask |= 1 << nchans;
+		/* The firmware's count: one the mask has no bit for matches no sieve */
+		if (nchans < BITS_PER_TYPE(*mask))
+			*mask |= BIT(nchans);
 	}
 
 	return 0;
@@ -1680,7 +2498,11 @@ static int parse_avep_element(struct dcp_parse_ctx *handle,
 	struct iterator it;
 	int ret;
 
-	dcp_parse_foreach_in_dict(handle, it) {
+	ret = iterator_begin(handle, &it, true);
+	if (ret)
+		return ret;
+
+	for (; it.idx < it.len; ++it.idx) {
 		if (consume_string(handle, "StreamSampleRate"))
 			ret = parse_sample_rate_bit(it.handle, &mask.rates);
 		else if (consume_string(handle, "SampleSize"))
@@ -1718,12 +2540,20 @@ static int parse_mode_in_avep_element(struct dcp_parse_ctx *handle,
 	struct dcp_parse_ctx save_handle;
 	int ret;
 
-	dcp_parse_foreach_in_dict(handle, it) {
+	ret = iterator_begin(handle, &it, true);
+	if (ret)
+		return ret;
+
+	for (; it.idx < it.len; ++it.idx) {
 		if (consume_string(it.handle, "AudioChannelLayoutElements")) {
 			struct iterator inner_it;
-			int nchans;
+			unsigned int nchans;
 
-			dcp_parse_foreach_in_array(it.handle, inner_it) {
+			ret = iterator_begin(it.handle, &inner_it, false);
+			if (ret)
+				return ret;
+
+			for (; inner_it.idx < inner_it.len; ++inner_it.idx) {
 				save_handle = *it.handle;
 				ret = parse_chan_layout_element(inner_it.handle,
 								&nchans, NULL);
@@ -1745,14 +2575,19 @@ static int parse_mode_in_avep_element(struct dcp_parse_ctx *handle,
 					return ret;
 			}
 		} else if (consume_string(it.handle, "ElementData")) {
+			size_t size = DCP_SOUND_COOKIE_SIZE;
 			const u8 *blob;
 
-			ret = parse_blob(it.handle, sizeof(*cookie), &blob);
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
+			if (dcp_parse_v14_7_audio(handle))
+				size = DCP_SOUND_COOKIE_SIZE_V14_7;
+#endif
+			ret = parse_blob(it.handle, size, &blob);
 			if (ret)
 				return ret;
 
 			if (cookie)
-				memcpy(cookie, blob, sizeof(*cookie));
+				memcpy(cookie, blob, size);
 		} else {
 			ret = skip_pair(it.handle);
 			if (ret)
@@ -1776,7 +2611,11 @@ int parse_sound_constraints(struct dcp_parse_ctx *handle,
 		hits->nchans = 0;
 	}
 
-	dcp_parse_foreach_in_array(handle, it) {
+	ret = iterator_begin(handle, &it, false);
+	if (ret)
+		return ret;
+
+	for (; it.idx < it.len; ++it.idx) {
 		ret = parse_avep_element(it.handle, sieve, hits);
 
 		if (ret < 0)
@@ -1795,7 +2634,11 @@ int parse_sound_mode(struct dcp_parse_ctx *handle,
 	struct iterator it;
 	int ret;
 
-	dcp_parse_foreach_in_array(handle, it) {
+	ret = iterator_begin(handle, &it, false);
+	if (ret)
+		return ret;
+
+	for (; it.idx < it.len; ++it.idx) {
 		save_handle = *it.handle;
 		ret = parse_avep_element(it.handle, sieve, NULL);
 
@@ -1825,7 +2668,11 @@ int parse_system_log_mnits(struct dcp_parse_ctx *handle, struct dcp_system_ev_mn
 	s64 timestamp = -1;
 	bool type_match = false;
 
-	dcp_parse_foreach_in_dict(handle, it) {
+	ret = iterator_begin(handle, &it, true);
+	if (ret)
+		return ret;
+
+	for (; it.idx < it.len; ++it.idx) {
 		char *key = parse_string(it.handle);
 		if (IS_ERR(key)) {
 			ret = PTR_ERR(key);
@@ -1834,15 +2681,17 @@ int parse_system_log_mnits(struct dcp_parse_ctx *handle, struct dcp_system_ev_mn
 		} else if (!strcmp(key, "iDAC")) {
 			ret = parse_int(it.handle, &idac);
 		} else if (!strcmp(key, "logEvent")) {
-			const char * value = parse_string(it.handle);
-			if (!IS_ERR_OR_NULL(value)) {
+			const char *value = parse_string(it.handle);
+
+			ret = IS_ERR(value) ? PTR_ERR(value) : 0;
+			if (!ret) {
 				type_match = strcmp(value, "Display (Event Forward)") == 0;
 				kfree(value);
 			}
 		} else if (!strcmp(key, "timestamp")) {
 			ret = parse_int(it.handle, &timestamp);
 		} else {
-			skip(it.handle);
+			ret = skip(it.handle);
 		}
 
 		if (!IS_ERR_OR_NULL(key))
@@ -1856,10 +2705,409 @@ int parse_system_log_mnits(struct dcp_parse_ctx *handle, struct dcp_system_ev_mn
 
 	if (!type_match ||  mnits < 0 || idac < 0 || timestamp < 0)
 		return -EINVAL;
+	if (mnits > U32_MAX)
+		return -ERANGE;
 
 	entry->millinits = mnits;
 	entry->idac = idac;
 	entry->timestamp = timestamp;
 
+	return 0;
+}
+
+/* Inspect structure only. Never emit a firmware value or allocate from its size. */
+static int parse_identity_tree(struct dcp_parse_ctx *ctx, dcp_identity_key_fn emit,
+			       void *data, u32 depth, u32 *budget)
+{
+	const struct dcp_parse_tag *tag;
+	u32 count;
+
+	if (!*budget || depth > 4)
+		return -E2BIG;
+	--*budget;
+	tag = parse_tag(ctx);
+	if (IS_ERR(tag))
+		return PTR_ERR(tag);
+	if (tag->type != DCP_TYPE_DICTIONARY && tag->type != DCP_TYPE_ARRAY) {
+		/* Reuse the bounded scalar decoder from the original position. */
+		ctx->pos -= sizeof(*tag);
+		return skip(ctx);
+	}
+	count = tag->size;
+	if (count > *budget)
+		return -E2BIG;
+	for (u32 i = 0; i < count; i++) {
+		struct dcp_parse_ctx value;
+		const struct dcp_parse_tag *key_tag, *value_tag;
+		const char *key = "[]";
+		u32 length = 2;
+		int ret;
+
+		if (tag->type == DCP_TYPE_DICTIONARY) {
+			key_tag = parse_tag_of_type(ctx, DCP_TYPE_STRING);
+			if (IS_ERR(key_tag))
+				return PTR_ERR(key_tag);
+			length = key_tag->size;
+			key = parse_bytes(ctx, length);
+			if (IS_ERR(key))
+				return PTR_ERR(key);
+		}
+		value = *ctx;
+		value_tag = parse_tag(&value);
+		if (IS_ERR(value_tag))
+			return PTR_ERR(value_tag);
+		emit(data, key, length, value_tag->type, value_tag->size, depth);
+		ret = parse_identity_tree(ctx, emit, data, depth + 1, budget);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+/* Read one colour element dictionary. */
+static int parse_color_element(struct dcp_parse_ctx *handle, struct dcp_color_element *e)
+{
+	struct iterator it;
+	int ret = iterator_begin(handle, &it, true);
+
+	*e = (struct dcp_color_element) {
+		.id = -1, .depth = -1, .range = -1, .eotf = -1, .encoding = -1,
+		.colorimetry = -1, .score = -1, .is_virtual = true,
+	};
+	if (ret)
+		return ret;
+	for (; it.idx < it.len; ++it.idx) {
+		char *key = parse_string(it.handle);
+
+		if (IS_ERR(key))
+			return PTR_ERR(key);
+		if (!strcmp(key, "ID"))
+			ret = parse_int(it.handle, &e->id);
+		else if (!strcmp(key, "Depth"))
+			ret = parse_int(it.handle, &e->depth);
+		else if (!strcmp(key, "DynamicRange"))
+			ret = parse_int(it.handle, &e->range);
+		else if (!strcmp(key, "EOTF"))
+			ret = parse_int(it.handle, &e->eotf);
+		else if (!strcmp(key, "PixelEncoding"))
+			ret = parse_int(it.handle, &e->encoding);
+		else if (!strcmp(key, "Colorimetry"))
+			ret = parse_int(it.handle, &e->colorimetry);
+		else if (!strcmp(key, "Score"))
+			ret = parse_int(it.handle, &e->score);
+		else if (!strcmp(key, "IsVirtual"))
+			ret = parse_bool(it.handle, &e->is_virtual);
+		else
+			ret = skip(it.handle);
+		kfree(key);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+#define DCP_TIMING_RESTRICTED_MAX 64
+
+/* Append the integers of an array to @ids (at most DCP_TIMING_RESTRICTED_MAX). */
+static int parse_id_list(struct dcp_parse_ctx *handle, s64 *ids, unsigned int *count)
+{
+	struct iterator it;
+	int ret = iterator_begin(handle, &it, false);
+
+	if (ret)
+		return ret;
+	for (; it.idx < it.len; ++it.idx) {
+		s64 id;
+
+		ret = parse_int(it.handle, &id);
+		if (ret)
+			return ret;
+		if (*count < DCP_TIMING_RESTRICTED_MAX)
+			ids[(*count)++] = id;
+	}
+	return 0;
+}
+
+/*
+ * Each colour element (virtual ones too) of the timing @timing_id in a
+ * TimingElements catalog, flagged if the timing lists it as unsafe and if it
+ * lists it as needing DSC; whether the timing is interlaced. A malformed
+ * timing entry is skipped. -ENOENT if the catalog has no such timing.
+ */
+int dcp_parse_timing_colors(const void *blob, size_t len, u32 timing_id,
+			    dcp_color_element_fn emit, void *data, bool *interlaced)
+{
+	struct dcp_parse_ctx ctx;
+	struct iterator timings;
+	s64 *unsafe, *dsc;
+	int ret = parse(blob, len, &ctx);
+
+	if (!ret)
+		ret = iterator_begin(&ctx, &timings, false);
+	if (ret)
+		return ret;
+	unsafe = kcalloc(2 * DCP_TIMING_RESTRICTED_MAX, sizeof(*unsafe), GFP_KERNEL);
+	if (!unsafe)
+		return -ENOMEM;
+	dsc = unsafe + DCP_TIMING_RESTRICTED_MAX;
+	ret = -ENOENT;
+	for (; timings.idx < timings.len; ++timings.idx) {
+		struct dcp_parse_ctx entry_start = ctx, colors = {};
+		struct iterator entry, it;
+		bool match = false, have_colors = false, is_interlaced = false;
+		unsigned int nr_unsafe = 0, nr_dsc = 0;
+		int err;
+
+		/* ColorModes may come before the ID: find both, then walk the colours. */
+		err = iterator_begin(&ctx, &entry, true);
+		for (; !err && entry.idx < entry.len; ++entry.idx) {
+			char *key = parse_string(&ctx);
+			s64 id;
+
+			if (IS_ERR(key)) {
+				err = PTR_ERR(key);
+				break;
+			}
+			if (!strcmp(key, "ID")) {
+				err = parse_int(&ctx, &id);
+				match |= !err && id == timing_id;
+			} else if (!strcmp(key, "ColorModes")) {
+				colors = ctx;
+				have_colors = true;
+				err = skip(&ctx);
+			} else if (!strcmp(key, "UnsafeColorElementIDs")) {
+				err = parse_id_list(&ctx, unsafe, &nr_unsafe);
+			} else if (!strcmp(key, "DSCRequiredColorElementIDs")) {
+				err = parse_id_list(&ctx, dsc, &nr_dsc);
+			} else if (!strcmp(key, "IsInterlaced")) {
+				err = parse_bool(&ctx, &is_interlaced);
+			} else {
+				err = skip(&ctx);
+			}
+			kfree(key);
+		}
+		if (err) {
+			/* As enumerate_modes(): a malformed entry is skipped. */
+			ctx = entry_start;
+			ret = skip(&ctx);
+			if (ret)
+				goto out;
+			ret = -ENOENT;
+			continue;
+		}
+		if (!match)
+			continue;
+		if (interlaced)
+			*interlaced = is_interlaced;
+		ret = 0;
+		if (!have_colors)
+			goto out;
+		ret = iterator_begin(&colors, &it, false);
+		for (; !ret && it.idx < it.len; ++it.idx) {
+			struct dcp_color_element e;
+
+			ret = parse_color_element(it.handle, &e);
+			if (ret)
+				break;
+			for (unsigned int i = 0; i < nr_unsafe; i++)
+				e.unsafe |= unsafe[i] == e.id;
+			for (unsigned int i = 0; i < nr_dsc; i++)
+				e.dsc_required |= dsc[i] == e.id;
+			emit(data, &e);
+		}
+		goto out;
+	}
+out:
+	kfree(unsafe);
+	return ret;
+}
+
+/*
+ * The ID and active size of each timing entry of a TimingElements-
+ * shaped catalog (PreferredTimingElements, whose entries have no colour
+ * elements of their own), the first @max of them. A malformed entry is
+ * skipped. The number found, or a negative error.
+ */
+int dcp_parse_timing_ids(const void *blob, size_t len, struct dcp_timing_id *out,
+			 unsigned int max)
+{
+	struct dcp_parse_ctx ctx;
+	struct iterator timings;
+	unsigned int found = 0;
+	int ret = parse(blob, len, &ctx);
+
+	if (!ret)
+		ret = iterator_begin(&ctx, &timings, false);
+	if (ret)
+		return ret;
+	for (; timings.idx < timings.len; ++timings.idx) {
+		struct dcp_parse_ctx entry_start = ctx;
+		struct dimension horiz = { .active = -1 }, vert = { .active = -1 };
+		struct iterator entry;
+		s64 id = -1;
+		int err = iterator_begin(&ctx, &entry, true);
+
+		for (; !err && entry.idx < entry.len; ++entry.idx) {
+			char *key = parse_string(&ctx);
+
+			if (IS_ERR(key)) {
+				err = PTR_ERR(key);
+				break;
+			}
+			if (!strcmp(key, "ID"))
+				err = parse_int_bound(&ctx, &id, 0, U32_MAX);
+			else if (!strcmp(key, "HorizontalAttributes"))
+				err = parse_dimension(&ctx, &horiz, false);
+			else if (!strcmp(key, "VerticalAttributes"))
+				err = parse_dimension(&ctx, &vert, false);
+			else
+				err = skip(&ctx);
+			kfree(key);
+		}
+		if (err) {
+			/* As enumerate_modes(): a malformed entry is skipped. */
+			ctx = entry_start;
+			ret = skip(&ctx);
+			if (ret)
+				return ret;
+			continue;
+		}
+		if (id < 0 || found >= max)
+			continue;
+		out[found++] = (struct dcp_timing_id) {
+			.id = id,
+			.width = horiz.active > 0 ? horiz.active : 0,
+			.height = vert.active > 0 ? vert.active : 0,
+		};
+	}
+	return found;
+}
+
+int parse_identity_keys(const void *blob, size_t len, dcp_identity_key_fn emit, void *data)
+{
+	struct dcp_parse_ctx ctx, root;
+	const struct dcp_parse_tag *tag;
+	u32 budget = 64;
+	int ret = parse(blob, len, &ctx);
+
+	if (ret)
+		return ret;
+	root = ctx;
+	tag = parse_tag(&root);
+	if (IS_ERR(tag))
+		return PTR_ERR(tag);
+	emit(data, "<root>", 6, tag->type, tag->size, 0);
+	return parse_identity_tree(&ctx, emit, data, 0, &budget);
+}
+
+/* Look for named EDID blobs inside bounded property dictionaries. */
+static int parse_panel_edid_value(struct dcp_parse_ctx *ctx, u32 depth, u32 *budget,
+				  bool edid_key, const u8 **edid, size_t *size)
+{
+	const struct dcp_parse_tag *tag;
+	struct dcp_parse_ctx start = *ctx;
+
+	if (depth > 4 || !*budget)
+		return -E2BIG;
+	--*budget;
+	tag = parse_tag(ctx);
+	if (IS_ERR(tag))
+		return PTR_ERR(tag);
+	if (tag->type == DCP_TYPE_BLOB && edid_key) {
+		const u8 *data;
+
+		if (tag->size < 128 || tag->size > 4096 || tag->size % 128)
+			return -EINVAL;
+		data = parse_bytes(ctx, tag->size);
+		if (IS_ERR(data))
+			return PTR_ERR(data);
+		if (memcmp(data, "\x00\xff\xff\xff\xff\xff\xff\x00", 8) ||
+		    (1U + data[126]) * 128 != tag->size)
+			return -EINVAL;
+		*edid = data;
+		*size = tag->size;
+		return 0;
+	}
+	if (tag->type == DCP_TYPE_DICTIONARY) {
+		if (tag->size > *budget)
+			return -E2BIG;
+		for (u32 i = 0; i < tag->size; i++) {
+			const struct dcp_parse_tag *key_tag;
+			const char *key;
+			bool match;
+			int ret;
+
+			key_tag = parse_tag_of_type(ctx, DCP_TYPE_STRING);
+			if (IS_ERR(key_tag))
+				return PTR_ERR(key_tag);
+			key = parse_bytes(ctx, key_tag->size);
+			if (IS_ERR(key))
+				return PTR_ERR(key);
+			match = (key_tag->size == 4 && (!memcmp(key, "EDID", 4) ||
+				 !memcmp(key, "edid", 4))) ||
+				(key_tag->size == 13 && !memcmp(key, "IODisplayEDID", 13));
+			ret = parse_panel_edid_value(ctx, depth + 1, budget, match, edid, size);
+			if (ret != -ENOENT)
+				return ret;
+		}
+		return -ENOENT;
+	}
+	*ctx = start;
+	return skip(ctx) ?: -ENOENT;
+}
+
+/* A setter may deliver raw bytes, a blob, or a dictionary containing a blob. */
+int parse_panel_edid_data(const void *blob, size_t len, const u8 **edid, size_t *size)
+{
+	struct dcp_parse_ctx ctx;
+	const u8 *data = blob;
+	u32 bytes, budget = 64;
+	int ret;
+
+	if (len >= 128 && !memcmp(data, "\x00\xff\xff\xff\xff\xff\xff\x00", 8)) {
+		bytes = (1U + data[126]) * 128;
+		if (bytes > len || bytes > 4096)
+			return -EINVAL;
+		*edid = data;
+		*size = bytes;
+		return 0;
+	}
+	ret = parse(blob, len, &ctx);
+	return ret ?: parse_panel_edid_value(&ctx, 0, &budget, true, edid, size);
+}
+int parse_system_log_mnits_pairs(const void *blob, size_t size,
+				 struct dcp_system_ev_mnits *entry)
+{
+	struct dcp_parse_ctx ctx = { .blob = blob, .len = size, .pos = 0 };
+	s64 mnits = -1, idac = -1, timestamp = 0;
+	int ret = 0;
+
+	if (size > U32_MAX)
+		return -EINVAL;
+
+	while (round_up(ctx.pos, 4) + sizeof(u32) <= size) {
+		char *key = parse_string(&ctx);
+
+		if (IS_ERR(key))
+			break;
+		if (!strcmp(key, "mNits"))
+			ret = parse_int(&ctx, &mnits);
+		else if (!strcmp(key, "iDAC"))
+			ret = parse_int(&ctx, &idac);
+		else if (!strcmp(key, "timestamp"))
+			ret = parse_int(&ctx, &timestamp);
+		else
+			ret = skip(&ctx);
+		kfree(key);
+		if (ret)
+			break;
+	}
+
+	if (mnits < 0 || mnits > U32_MAX)
+		return -EINVAL;
+
+	entry->millinits = mnits;
+	entry->idac = idac < 0 ? 0 : idac;
+	entry->timestamp = timestamp;
 	return 0;
 }

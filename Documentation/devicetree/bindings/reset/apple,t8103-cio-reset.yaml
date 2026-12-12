@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-2.0 OR BSD-2-Clause
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
 %YAML 1.2
 ---
 $id: http://devicetree.org/schemas/reset/apple,t8103-cio-reset.yaml#
@@ -22,6 +22,14 @@ description: |
   On t8142, a standalone register page contains a shared request register
   with alternating request and busy bits for four ports.
 
+  On t6050 the same request register sits at offset 0x60 of a page in the
+  die's PMGR block.
+
+  On t6041, a PMGR child register contains one request bit per CIO port and
+  the corresponding busy bit at 16 plus the port index. The controller waits
+  up to 192 ms for that busy bit to clear both before and after its
+  read-modify-write request.
+
   In all cases the reset id is the CIO port index on the die.
 
 properties:
@@ -30,12 +38,20 @@ properties:
       - enum:
           - apple,t8103-cio-reset
           - apple,t8142-cio-reset
+          - apple,t8152-cio-reset
+          - apple,t6050-cio-reset
           - apple,t6000-cio-reset
+          - apple,t6041-cio-reset
       - items:
           - const: apple,t8112-cio-reset
           - const: apple,t8103-cio-reset
       - items:
-          - const: apple,t6020-cio-reset
+          - enum:
+              - apple,t6020-cio-reset
+              - apple,t6030-cio-reset
+              - apple,t6031-cio-reset
+              - apple,t8122-cio-reset
+              - apple,t8132-cio-reset
           - const: apple,t6000-cio-reset
 
   reg:
@@ -60,19 +76,6 @@ examples:
         reset-controller@23b784000 {
             compatible = "apple,t8103-cio-reset";
             reg = <0x2 0x3b784000 0x0 0x8000>;
-            #reset-cells = <1>;
-        };
-    };
-  - |
-    power-management@28e080000 {
-        compatible = "apple,t6000-pmgr", "apple,pmgr", "syscon", "simple-mfd";
-        reg = <0x8e080000 0x1c000>;
-        #address-cells = <1>;
-        #size-cells = <1>;
-
-        reset-controller@1a034 {
-            compatible = "apple,t6000-cio-reset";
-            reg = <0x1a034 0x4>;
             #reset-cells = <1>;
         };
     };

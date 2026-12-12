@@ -1,0 +1,446 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/soc/apple/apple,t8140-sleep.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple SoC system sleep controls
+
+maintainers:
+  - Diljit Singh <hey@djdev.me>
+
+description: |
+  The registers a kernel running directly at EL2 on an Apple SoC writes to enter
+  and return from suspend-to-RAM and to power its secondary CPUs off. They belong
+  to several hardware blocks, some of which other drivers also use, so this node
+  overlaps those drivers' register ranges and the driver does not claim them.
+  Each SoC has its own compatible, as its power domains differ.
+
+properties:
+  compatible:
+    enum:
+      - apple,t6000-sleep
+      - apple,t8103-sleep
+      - apple,t8112-sleep
+      - apple,t8122-sleep
+      - apple,t8132-sleep
+      - apple,t8140-sleep
+      - apple,t8142-sleep
+      - apple,t8152-sleep
+
+  reg:
+    minItems: 7
+    maxItems: 41
+
+  reg-names:
+    minItems: 7
+    maxItems: 41
+
+  apple,wake-enable:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description:
+      The wake source IDs left enabled across suspend-to-RAM. Every other
+      source is masked.
+
+  apple,spmi-pmu-sources:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    items:
+      - minimum: 0x600
+        maximum: 0x61c
+        multipleOf: 4
+      - minimum: 1
+    description: |
+      Offset of a Gen4 SPMI peripheral interrupt status word and the mask of
+      PMU sources owned by the sleep controller. Only these latched sources
+      are acknowledged at entry and wake. On T8142 they are enabled after
+      programming the RTC alarm, with their prior enable state restored on
+      return. Other peripheral interrupt sources are left unchanged.
+
+  apple,apcie:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      The PCIe host whose shared registers and tunables the storage controller's
+      link depends on. They are needed even with that host disabled.
+
+  apple,pinctrl:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      The pin controller whose pins a deep sleep resets. Its pins are saved
+      before a sleep and put back after it, before the storage controller
+      starts.
+
+  apple,pinctrl-skip-pins:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description:
+      Pins of that controller to leave alone across a sleep, neither saved nor
+      put back.
+
+  apple,debug-port:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      The USB-C port controller that carries the debug link, stopped for a sleep.
+
+  apple,radio-host:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      The PCIe host of the radio's link, which the boot loader trained. Its root
+      port loses its configuration in a deep sleep and is trained again after
+      the wake.
+
+  apple,radio-perst:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    items:
+      - items:
+          - description: Phandle of the radio GPIO controller.
+          - description: Pin number.
+          - description: GPIO flags.
+    description:
+      The GPIO that drives the radio's PERST#, held across that retraining.
+
+  apple,display-coprocessors:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    description:
+      The DCP and the external DCPs, which must be off before a commit, in that
+      order.
+
+  apple,nco:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      The NCO clock block feeding the audio clock muxes. Its channels are kept
+      running across the commit and restored on wake, so the muxes can switch
+      back to them.
+
+  apple,sleep-tested:
+    type: boolean
+    description:
+      This machine, with the firmware the devicetree describes, has been
+      through full sleeps and wakes on its SoC's sleep path. On a SoC whose
+      sleep data the driver still marks untested, deep sleep is then offered,
+      is the default and commits, with no opt-in. Without it, such a SoC's
+      deep sleep is offered only on request and stops before the commit
+      unless that is requested too.
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - apple,display-coprocessors
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,t6000-sleep
+    then:
+      required:
+        - apple,wake-enable
+      properties:
+        reg:
+          minItems: 22
+          maxItems: 22
+        reg-names:
+          items:
+            - const: ps
+            - const: ps-east
+            - const: ps-aon
+            - const: cpu-start
+            - const: cluster
+            - const: commit
+            - const: wdt
+            - const: wake
+            - const: sep-pg
+            - const: acc0
+            - const: acc1
+            - const: acc2
+            - const: clkgen
+            - const: pll0
+            - const: dcs
+            - const: apcie-q
+            - const: amcc0
+            - const: amcc1
+            - const: amcc2
+            - const: amcc3
+            - const: ptd
+            - const: spmi
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,t8103-sleep
+    then:
+      required:
+        - apple,wake-enable
+        - apple,pinctrl
+      properties:
+        reg:
+          minItems: 7
+          maxItems: 7
+        reg-names:
+          items:
+            - const: ps
+            - const: ps-aon
+            - const: clk-mux
+            - const: wake
+            - const: cpu-start
+            - const: wdt
+            - const: spmi
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,t8112-sleep
+    then:
+      required:
+        - apple,pinctrl
+      properties:
+        reg:
+          minItems: 17
+          maxItems: 17
+        reg-names:
+          items:
+            - const: ps
+            - const: pwrgate
+            - const: cpu-start
+            - const: cllt
+            - const: cluster
+            - const: commit
+            - const: wdt
+            - const: spmi
+            - const: wake
+            - const: ps-aon
+            - const: clk-mux
+            - const: mcc-ctl
+            - const: mcc-a
+            - const: mcc-b
+            - const: mcc-c
+            - const: mcc-d
+            - const: mcc-e
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,t8122-sleep
+    then:
+      required:
+        - apple,wake-enable
+      properties:
+        reg:
+          minItems: 21
+          maxItems: 25
+        reg-names:
+          oneOf:
+            - description: USB-C port controllers on SPMI
+              minItems: 21
+              items:
+                - const: ps
+                - const: pwrgate
+                - const: cpu-start
+                - const: cllt
+                - const: cluster
+                - const: commit
+                - const: wdt
+                - const: spmi
+                - const: spmi-hpm
+                - const: wake
+                - const: ps-aon
+                - const: mcc-a
+                - const: mcc-b
+                - const: mcc-c
+                - const: mcc-d
+                - const: apcie-axi
+                - const: apcie-rc
+                - const: apcie-clkgen
+                - const: apcie-phy
+                - const: apcie-phy-ip
+                - const: apcie-port0
+                - const: clk-mux
+            - description:
+                USB-C port controllers on I2C, which leave out their SPMI bus.
+                apcie-portN and apcie-phyN are those of a PCIe port past port
+                0, its registers and its PHY lane's. Deep sleep is refused on
+                a board that enables such a port without them.
+              minItems: 21
+              items:
+                - const: ps
+                - const: pwrgate
+                - const: cpu-start
+                - const: cllt
+                - const: cluster
+                - const: commit
+                - const: wdt
+                - const: spmi
+                - const: wake
+                - const: ps-aon
+                - const: mcc-a
+                - const: mcc-b
+                - const: mcc-c
+                - const: mcc-d
+                - const: apcie-axi
+                - const: apcie-rc
+                - const: apcie-clkgen
+                - const: apcie-phy
+                - const: apcie-phy-ip
+                - const: apcie-port0
+                - const: clk-mux
+                - const: apcie-port1
+                - const: apcie-phy1
+                - const: apcie-port2
+                - const: apcie-phy2
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,t8140-sleep
+    then:
+      required:
+        - apple,wake-enable
+      properties:
+        reg:
+          minItems: 28
+          maxItems: 28
+        reg-names:
+          items:
+            - const: ps
+            - const: pwrgate
+            - const: cpu-start
+            - const: cllt
+            - const: cluster
+            - const: commit
+            - const: wdt
+            - const: aon-misc
+            - const: wake
+            - const: amcc0
+            - const: amcc1
+            - const: amcc2
+            - const: amcc3
+            - const: pmc-dcp
+            - const: dvfm-e
+            - const: dvfm-p
+            - const: spmi
+            - const: pmc-voters
+            - const: dcs
+            - const: ps-aon
+            - const: spmi-a0
+            - const: clk-mux
+            - const: mcc0
+            - const: mcc1
+            - const: mcc2
+            - const: ptd
+            - const: clk-perf
+            - const: cluster-dcs
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,t8132-sleep
+    then:
+      properties:
+        reg:
+          minItems: 25
+          maxItems: 30
+        reg-names:
+          minItems: 25
+          items:
+            - const: ps
+            - const: pwrgate
+            - const: cpu-start
+            - const: cllt
+            - const: cluster
+            - const: commit
+            - const: wdt
+            - const: aon-misc
+            - const: wake
+            - const: amcc0
+            - const: amcc1
+            - const: pmc-dcp
+            - const: dvfm-e
+            - const: dvfm-p
+            - const: spmi
+            - const: pmc-voters
+            - const: dcs
+            - const: ps-aon
+            - const: spmi-a0
+            - const: clk-mux
+            - const: mcc0
+            - const: mcc1
+            - const: ptd
+            - const: clk-perf
+            - const: cluster-dcs
+            - const: ps-prot
+            - const: amcc2
+            - const: amcc3
+            - const: mcc2
+            - const: mcc3
+  - if:
+      properties:
+        compatible:
+          contains:
+            enum:
+              - apple,t8142-sleep
+              - apple,t8152-sleep
+    then:
+      required:
+        - apple,wake-enable
+      properties:
+        reg:
+          minItems: 36
+          maxItems: 41
+        reg-names:
+          minItems: 36
+          items:
+            - const: ps
+            - const: pwrgate
+            - const: cpu-start
+            - const: cllt
+            - const: cluster
+            - const: commit
+            - const: wdt
+            - const: aon-misc
+            - const: wake
+            - const: spmi
+            - const: ps-aon
+            - const: spmi-a0
+            - const: pmc-voters
+            - const: clk-perf
+            - const: dcs
+            - const: acc-e
+            - const: acc-p
+            - const: amcc0
+            - const: amcc1
+            - const: amcc2
+            - const: amcc3
+            - const: socni0
+            - const: socni1
+            - const: socni2
+            - const: socni3
+            - const: socni4
+            - const: socni5
+            - const: mcc0
+            - const: mcc1
+            - const: mcc2
+            - const: mcc3
+            - const: mcc4
+            - const: mcc5
+            - const: mcc6
+            - const: mcc7
+            - const: mem-clk
+            - const: clk-slots
+            - const: amcc-cfg0
+            - const: amcc-cfg1
+            - const: amcc-cfg2
+            - const: amcc-cfg3
+  - if:
+      not:
+        properties:
+          compatible:
+            contains:
+              enum:
+                - apple,t8142-sleep
+                - apple,t8152-sleep
+    then:
+      properties:
+        apple,radio-host: false
+        apple,radio-perst: false
+
+additionalProperties: false

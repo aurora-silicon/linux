@@ -22,10 +22,80 @@ the desktop Macs), sensors present on any given machine are described
 via Devicetree. The driver picks these up and registers them with
 hwmon when probed.
 
-Manual fan speed is supported via the fan_control module parameter. This
-is disabled by default and marked as unsafe, as it cannot be proven that
-the system will fail safe if overheating due to manual fan control being
-used.
+Manual fan speed is available on the fans whose Devicetree node has
+apple,fan-manual-control, which a machine's Devicetree sets once its SMC
+firmware is known to accept a manual speed and to take the fan back. On
+those fans fanX_target is writable; writing 0 hands the fan back to the
+firmware. On other fans fanX_target is read-only; there is no module
+parameter to override the Devicetree. The SMC does not check a manual speed
+against its own thermal policy, so a machine's Devicetree should set
+apple,fan-manual-control only where the firmware is known to take the fan
+back.
+
+The driver leaves fan policy to the SMC until userspace writes a nonzero
+``fanX_target``. Thermal zones do not take fans into manual mode. Suspend,
+shutdown and removal release only fans taken over by such a request; resume
+does not reapply it. A new target write is required after resume.
+
+A userspace target is a lease. It lapses ``fan_lease_s`` seconds (module
+parameter, 10 to 3600, default 120) after the last nonzero write, and the fan
+goes back to the SMC, so a fan tool that exits or crashes cannot leave a fan
+at a fixed speed. A tool that wants to keep a speed writes it again within the
+lease. The lease cannot be turned off.
+
+The SMC does no thermal management of a fan in manual mode. When the
+Devicetree gives ``apple,fan-guard-keys``, the driver watches those
+temperature channels every 2 s while userspace holds a fan. When the hottest
+of them reaches ``apple,fan-guard-millicelsius``, or cannot be read, every fan
+the driver may set runs at its maximum. Until the hottest is
+``apple,fan-guard-hysteresis-millicelsius`` below the limit, writes to
+``fanX_target`` (including 0) fail with -EAGAIN. Then the fans go back to the
+SMC. The driver has no built-in limit or margin: guard keys without both
+properties, or with none of the keys present, refuse manual control. The
+guard channels show the limit as ``tempX_crit`` and the release temperature
+as ``tempX_crit_hyst``. The module parameter ``fan_guard_c`` (degrees Celsius)
+can lower the limit, never raise it. Without ``apple,fan-guard-keys`` there is
+no temperature guard and only the lease applies.
+
+A kernel thermal policy (the M5 GPU governor) sets the fans through
+macsmc_hwmon_fans_request() (every fan whose node names its mode, target,
+minimum and maximum keys, with or without apple,fan-manual-control) or
+macsmc_hwmon_fans_request_manual() (only fans with apple,fan-manual-control),
+as a share of each fan's range. Both use the same manual mode, leave fans
+userspace holds alone, and return their fans to the SMC at suspend, shutdown
+and removal like userspace's.
+
+When a board's Devicetree also gives ``apple,soc-die-fan-trip-millicelsius``,
+``apple,soc-die-fan-hysteresis-millicelsius`` and ``apple,soc-die-fan-hold-ms``
+beside a single key in ``apple,soc-die-keys``, ``macsmc_soc_die`` is registered
+with that active trip and ``macsmc_hwmon_hotspot_assist_policy()`` exposes the
+thresholds and hold time to hotspot fan assistance. Without those properties
+from the Devicetree, hotspot fan assistance stays off.
+
+When the Devicetree gives ``apple,soc-die-passive-millicelsius`` and
+``apple,soc-die-hot-millicelsius``, ``macsmc_soc_die`` also carries a passive
+trip and a hot trip at those temperatures. They describe the machine's SoC die
+limits for in-kernel power consumers that read the zone's trips (the GPU
+thermal backstop sheds performance from the passive trip and holds its lowest
+state at the hot one). The hot trip only reports: the zone has no hot callback
+and no critical trip, so it never shuts the machine down. Without both
+properties the zone carries no passive or hot trip.
+
+SoC die temperatures are described by the ``apple,soc-die-keys`` string list
+on the hwmon device node. The driver appends these temperature channels after
+the ``temperature-*`` children, in list order, with labels ``SoC die <key>``.
+Only readable four-byte floating-point keys are used. When thermal support is
+enabled, their hottest reading supplies the ``macsmc_soc_die`` thermal zone.
+A failed or implausible reading fails the zone read rather than reporting a
+partial result. Keys absent from the firmware are skipped.
+With ``apple,discover-temperatures`` the listed keys add no channels: the
+discovered channel of each listed key, labelled with the key, joins the zone.
+
+The optional ``apple,thermal-pressure-key`` on the same node describes a
+readable signed 32-bit firmware thermal pressure level. Neither feature needs
+a module parameter. Kernels using these properties need an updated device
+tree; the former downstream per-board fallback and its ``soc_die_keys`` and
+``board_keys`` parameters have been removed.
 
 sysfs interface
 ---------------
@@ -69,3 +139,7 @@ tempX_input
 tempX_label
     Temperature sensor label
 
+thermal_pressure_level
+    Firmware thermal pressure level, exposed read-only when the device tree
+    supplies a valid key. The integer is firmware-defined and is not a
+    temperature or a percentage.

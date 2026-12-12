@@ -17,6 +17,10 @@
 		dcpext = &dcpext;
 		disp0 = &display;
 		disp0_piodma = &disp0_piodma;
+		disp0-piodma = &disp0_piodma;
+		serial0 = &serial0;
+		serial2 = &serial2;
+		sio = &sio;
 		usb4-0-acio = &usb4_0_acio;
 		usb4-0-nhi = &usb4_0_nhi;
 		usb4-0-pcie-adapter = &usb4_0_acio;
@@ -27,15 +31,13 @@
 		usb4_0_pcie = &apciec0;
 		usb4-1-acio = &usb4_1_acio;
 		usb4-1-nhi = &usb4_1_nhi;
-		usb4-1-pcie-adapter = &usb4_1_acio;
-		usb4-1-pcie = &apciec1;
+
 		usb4_1_rc = &usb4_1_acio;
 		usb4_1_nhi = &usb4_1_nhi;
+		usb4-1-pcie-adapter = &usb4_1_acio;
+		usb4-1-pcie = &apciec1;
 		usb4_1_pcie_adapter = &usb4_1_acio;
 		usb4_1_pcie = &apciec1;
-		serial0 = &serial0;
-		serial2 = &serial2;
-		sio = &sio;
 	};
 
 	chosen {
@@ -166,7 +168,8 @@
 };
 
 &display {
-	iommus = <&disp0_dart 0>, <&dispext0_dart 0>;
+	iommus = <&disp0_dart 0 0x0 0x0 0xf 0xffff0000>,
+		 <&dispext0_dart 0 0x0 0x0 0xf 0xffff0000>;
 };
 
 &dispext0_dart {
@@ -230,11 +233,9 @@
 	status = "okay";
 };
 
-&ps_atc0_common {
-	apple,always-on; /* Needs to stay on for DP-alt suspend/resume */
-};
 
-&ps_atc1_common {
+
+&ps_atc0_common {
 	apple,always-on; /* Needs to stay on for DP-alt suspend/resume */
 };
 
@@ -373,6 +374,16 @@
 
 &i2c2 {
 	status = "okay";
+
+	retimer@18 {
+		compatible = "apple,t8112-atcrt", "apple,atcrt";
+		reg = <0x18>;
+	};
+
+	retimer@19 {
+		compatible = "apple,t8112-atcrt", "apple,atcrt";
+		reg = <0x19>;
+	};
 };
 
 &i2c3 {
@@ -382,7 +393,5 @@
 &nco_clkref {
 	clock-frequency = <900000000>;
 };
-
-#include "hwmon-common.dtsi"
 
 #include "spi1-nvram.dtsi"

@@ -5,14 +5,18 @@
 #include "afk.h"
 #include "dptxep.h"
 
+/*
+ * T8140 external firmware names its one port by the DCP index; the others,
+ * firmware 27 among them, by port unit 0 or 1.
+ */
 static inline int dptx_service_port(const char *name, const char *class,
-				    s64 unit, bool wire_v2, u32 index,
+				    s64 unit, bool unit_is_index, u32 index,
 				    u32 num_ports)
 {
 	if (!name || !class || strcmp(name, "dcpdptx-port-epic") ||
 	    strcmp(class, "AppleDCPDPTXRemotePort"))
 		return -EINVAL;
-	if (wire_v2)
+	if (unit_is_index)
 		return num_ports == 1 && unit == index ? 0 : -EINVAL;
 	return unit >= 0 && unit < 2 ? unit : -EINVAL;
 }
@@ -38,7 +42,8 @@ static inline void dptx_service_publish(struct apple_epic_service *service)
 {
 	struct dptx_port *port = service->cookie;
 
-	port->service = service;
+	WRITE_ONCE(port->closed, false);
+	WRITE_ONCE(port->service, service);
 	port->connected = false;
 	/* Pair with dcp.c readers before they dereference the service cookie. */
 	smp_store_release(&port->enabled, true);
@@ -47,7 +52,9 @@ static inline void dptx_service_publish(struct apple_epic_service *service)
 static inline void dptx_service_unbind(struct apple_epic_service *service)
 {
 	struct dptx_port *port = service->cookie;
+	unsigned long flags;
 
+	spin_lock_irqsave(&service->lock, flags);
 	if (port && port->service == service) {
 		WRITE_ONCE(port->closed, true);
 		/* Make terminal state visible to readers of availability. */
@@ -55,6 +62,7 @@ static inline void dptx_service_unbind(struct apple_epic_service *service)
 		WRITE_ONCE(port->connected, false);
 		reinit_completion(&port->enable_completion);
 	}
+	spin_unlock_irqrestore(&service->lock, flags);
 	/*
 	 * Keep the published owner and cookie valid for retained callers. Once
 	 * this session closes, bind fails closed until reboot:

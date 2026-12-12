@@ -157,7 +157,8 @@ static struct btrfs_ordered_extent *alloc_ordered_extent(
 	       ((1U << BTRFS_ORDERED_NOCOW) | (1U << BTRFS_ORDERED_PREALLOC)));
 
 	/* Only one type flag can be set. */
-	ASSERT(has_single_bit_set(flags & BTRFS_ORDERED_EXCLUSIVE_FLAGS));
+	ASSERT(has_single_bit_set(flags & BTRFS_ORDERED_EXCLUSIVE_FLAGS),
+	       "flags=0x%lx", flags);
 
 	/* DIRECT cannot be set with COMPRESSED nor ENCODED. */
 	if (test_bit(BTRFS_ORDERED_DIRECT, &flags)) {
@@ -250,19 +251,23 @@ static void insert_ordered_extent(struct btrfs_ordered_extent *entry)
 	/* One ref for the tree. */
 	refcount_inc(&entry->refs);
 
-	spin_lock(&inode->ordered_tree_lock);
-	node = tree_insert(&inode->ordered_tree, entry->file_offset,
-			   &entry->rb_node);
-	if (unlikely(node)) {
-		struct btrfs_ordered_extent *exist =
-			rb_entry(node, struct btrfs_ordered_extent, rb_node);
+	{
+		unsigned long irq_flags;
 
-		btrfs_panic(fs_info, -EEXIST,
+		spin_lock_irqsave(&inode->ordered_tree_lock, irq_flags);
+		node = tree_insert(&inode->ordered_tree, entry->file_offset,
+				   &entry->rb_node);
+		if (unlikely(node)) {
+			struct btrfs_ordered_extent *exist =
+				rb_entry(node, struct btrfs_ordered_extent, rb_node);
+
+			btrfs_panic(fs_info, -EEXIST,
 "overlapping ordered extents, existing oe file_offset %llu num_bytes %llu flags 0x%lx, new oe file_offset %llu num_bytes %llu flags 0x%lx",
-			    exist->file_offset, exist->num_bytes, exist->flags,
-			    entry->file_offset, entry->num_bytes, entry->flags);
+				    exist->file_offset, exist->num_bytes, exist->flags,
+				    entry->file_offset, entry->num_bytes, entry->flags);
+		}
+		spin_unlock_irqrestore(&inode->ordered_tree_lock, irq_flags);
 	}
-	spin_unlock(&inode->ordered_tree_lock);
 
 	spin_lock(&root->ordered_extent_lock);
 	list_add_tail(&entry->root_extent_list,
@@ -302,7 +307,7 @@ struct btrfs_ordered_extent *btrfs_alloc_ordered_extent(
 {
 	struct btrfs_ordered_extent *entry;
 
-	ASSERT((flags & ~BTRFS_ORDERED_TYPE_FLAGS) == 0);
+	ASSERT((flags & ~BTRFS_ORDERED_TYPE_FLAGS) == 0, "flags=0x%lx", flags);
 
 	/*
 	 * For regular writes, we just use the members in @file_extent.
@@ -346,9 +351,11 @@ void btrfs_add_ordered_sum(struct btrfs_ordered_extent *entry,
 {
 	struct btrfs_inode *inode = entry->inode;
 
-	spin_lock(&inode->ordered_tree_lock);
+	unsigned long irq_flags;
+
+	spin_lock_irqsave(&inode->ordered_tree_lock, irq_flags);
 	list_add_tail(&sum->list, &entry->csum_list);
-	spin_unlock(&inode->ordered_tree_lock);
+	spin_unlock_irqrestore(&inode->ordered_tree_lock, irq_flags);
 }
 
 void btrfs_mark_ordered_extent_error(struct btrfs_ordered_extent *ordered)
@@ -362,11 +369,13 @@ void btrfs_mark_ordered_extent_truncated(struct btrfs_ordered_extent *ordered,
 {
 	struct btrfs_inode *inode = ordered->inode;
 
+	unsigned long irq_flags;
+
 	ASSERT(truncate_len <= ordered->num_bytes);
-	spin_lock(&inode->ordered_tree_lock);
+	spin_lock_irqsave(&inode->ordered_tree_lock, irq_flags);
 	set_bit(BTRFS_ORDERED_TRUNCATED, &ordered->flags);
 	ordered->truncated_len = min(ordered->truncated_len, truncate_len);
-	spin_unlock(&inode->ordered_tree_lock);
+	spin_unlock_irqrestore(&inode->ordered_tree_lock, irq_flags);
 }
 
 static void finish_ordered_fn(struct btrfs_work *work)
@@ -433,10 +442,12 @@ void btrfs_finish_ordered_extent(struct btrfs_ordered_extent *ordered,
 
 	trace_btrfs_finish_ordered_extent(inode, file_offset, len, uptodate);
 
-	spin_lock(&inode->ordered_tree_lock);
+	unsigned long irq_flags;
+
+	spin_lock_irqsave(&inode->ordered_tree_lock, irq_flags);
 	ret = can_finish_ordered_extent(ordered, file_offset, len,
 					uptodate);
-	spin_unlock(&inode->ordered_tree_lock);
+	spin_unlock_irqrestore(&inode->ordered_tree_lock, irq_flags);
 
 	/*
 	 * If this is a COW write it means we created new extent maps for the
@@ -473,6 +484,25 @@ void btrfs_finish_ordered_extent(struct btrfs_ordered_extent *ordered,
 		btrfs_queue_ordered_fn(ordered);
 }
 
+void btrfs_finish_ordered_extent_put(struct btrfs_ordered_extent *ordered,
+				     u64 file_offset, u64 len)
+{
+	struct btrfs_inode *inode = ordered->inode;
+	unsigned long irq_flags;
+	bool ret;
+
+	trace_btrfs_finish_ordered_extent(inode, file_offset, len, true);
+
+	spin_lock_irqsave(&inode->ordered_tree_lock, irq_flags);
+	ret = can_finish_ordered_extent(ordered, file_offset, len, true);
+	trace_btrfs_ordered_extent_put(inode, ordered);
+	WARN_ON_ONCE(refcount_dec_and_test(&ordered->refs));
+	spin_unlock_irqrestore(&inode->ordered_tree_lock, irq_flags);
+
+	if (ret)
+		btrfs_queue_ordered_fn(ordered);
+}
+
 /*
  * Mark all ordered extents io inside the specified range finished.
  *
@@ -496,7 +526,9 @@ void btrfs_mark_ordered_io_finished(struct btrfs_inode *inode,
 
 	trace_btrfs_writepage_end_io_hook(inode, file_offset, end - 1, uptodate);
 
-	spin_lock(&inode->ordered_tree_lock);
+	unsigned long irq_flags;
+
+	spin_lock_irqsave(&inode->ordered_tree_lock, irq_flags);
 	while (cur < end) {
 		u64 entry_end;
 		u64 this_end;
@@ -548,13 +580,13 @@ void btrfs_mark_ordered_io_finished(struct btrfs_inode *inode,
 		ASSERT(len < U32_MAX);
 
 		if (can_finish_ordered_extent(entry, cur, len, uptodate)) {
-			spin_unlock(&inode->ordered_tree_lock);
+			spin_unlock_irqrestore(&inode->ordered_tree_lock, irq_flags);
 			btrfs_queue_ordered_fn(entry);
-			spin_lock(&inode->ordered_tree_lock);
+			spin_lock_irqsave(&inode->ordered_tree_lock, irq_flags);
 		}
 		cur += len;
 	}
-	spin_unlock(&inode->ordered_tree_lock);
+	spin_unlock_irqrestore(&inode->ordered_tree_lock, irq_flags);
 }
 
 /*
@@ -582,7 +614,9 @@ bool btrfs_dec_test_ordered_pending(struct btrfs_inode *inode,
 	struct btrfs_ordered_extent *entry = NULL;
 	bool finished = false;
 
-	spin_lock(&inode->ordered_tree_lock);
+	unsigned long irq_flags;
+
+	spin_lock_irqsave(&inode->ordered_tree_lock, irq_flags);
 	if (cached && *cached) {
 		entry = *cached;
 		goto have_entry;
@@ -619,7 +653,7 @@ out:
 		refcount_inc(&entry->refs);
 		trace_btrfs_ordered_extent_dec_test_pending(inode, entry);
 	}
-	spin_unlock(&inode->ordered_tree_lock);
+	spin_unlock_irqrestore(&inode->ordered_tree_lock, irq_flags);
 	return finished;
 }
 
@@ -684,15 +718,19 @@ void btrfs_remove_ordered_extent(struct btrfs_ordered_extent *entry)
 	percpu_counter_add_batch(&fs_info->ordered_bytes, -entry->num_bytes,
 				 fs_info->delalloc_batch);
 
-	spin_lock(&btrfs_inode->ordered_tree_lock);
-	node = &entry->rb_node;
-	rb_erase(node, &btrfs_inode->ordered_tree);
-	RB_CLEAR_NODE(node);
-	if (btrfs_inode->ordered_tree_last == node)
-		btrfs_inode->ordered_tree_last = NULL;
-	set_bit(BTRFS_ORDERED_COMPLETE, &entry->flags);
-	pending = test_and_clear_bit(BTRFS_ORDERED_PENDING, &entry->flags);
-	spin_unlock(&btrfs_inode->ordered_tree_lock);
+	{
+		unsigned long irq_flags;
+
+		spin_lock_irqsave(&btrfs_inode->ordered_tree_lock, irq_flags);
+		node = &entry->rb_node;
+		rb_erase(node, &btrfs_inode->ordered_tree);
+		RB_CLEAR_NODE(node);
+		if (btrfs_inode->ordered_tree_last == node)
+			btrfs_inode->ordered_tree_last = NULL;
+		set_bit(BTRFS_ORDERED_COMPLETE, &entry->flags);
+		pending = test_and_clear_bit(BTRFS_ORDERED_PENDING, &entry->flags);
+		spin_unlock_irqrestore(&btrfs_inode->ordered_tree_lock, irq_flags);
+	}
 
 	/*
 	 * The current running transaction is waiting on us, we need to let it
@@ -978,7 +1016,9 @@ struct btrfs_ordered_extent *btrfs_lookup_ordered_extent(struct btrfs_inode *ino
 	struct rb_node *node;
 	struct btrfs_ordered_extent *entry = NULL;
 
-	spin_lock(&inode->ordered_tree_lock);
+	unsigned long irq_flags;
+
+	spin_lock_irqsave(&inode->ordered_tree_lock, irq_flags);
 	node = ordered_tree_search(inode, file_offset);
 	if (!node)
 		goto out;
@@ -991,7 +1031,7 @@ struct btrfs_ordered_extent *btrfs_lookup_ordered_extent(struct btrfs_inode *ino
 		trace_btrfs_ordered_extent_lookup(inode, entry);
 	}
 out:
-	spin_unlock(&inode->ordered_tree_lock);
+	spin_unlock_irqrestore(&inode->ordered_tree_lock, irq_flags);
 	return entry;
 }
 
@@ -1004,7 +1044,9 @@ struct btrfs_ordered_extent *btrfs_lookup_ordered_range(
 	struct rb_node *node;
 	struct btrfs_ordered_extent *entry = NULL;
 
-	spin_lock(&inode->ordered_tree_lock);
+	unsigned long irq_flags;
+
+	spin_lock_irqsave(&inode->ordered_tree_lock, irq_flags);
 	node = ordered_tree_search(inode, file_offset);
 	if (!node) {
 		node = ordered_tree_search(inode, file_offset + len);
@@ -1031,7 +1073,7 @@ out:
 		refcount_inc(&entry->refs);
 		trace_btrfs_ordered_extent_lookup_range(inode, entry);
 	}
-	spin_unlock(&inode->ordered_tree_lock);
+	spin_unlock_irqrestore(&inode->ordered_tree_lock, irq_flags);
 	return entry;
 }
 
@@ -1046,7 +1088,9 @@ void btrfs_get_ordered_extents_for_logging(struct btrfs_inode *inode,
 
 	btrfs_assert_inode_locked(inode);
 
-	spin_lock(&inode->ordered_tree_lock);
+	unsigned long irq_flags;
+
+	spin_lock_irqsave(&inode->ordered_tree_lock, irq_flags);
 	for (n = rb_first(&inode->ordered_tree); n; n = rb_next(n)) {
 		struct btrfs_ordered_extent *ordered;
 
@@ -1060,7 +1104,7 @@ void btrfs_get_ordered_extents_for_logging(struct btrfs_inode *inode,
 		refcount_inc(&ordered->refs);
 		trace_btrfs_ordered_extent_lookup_for_logging(inode, ordered);
 	}
-	spin_unlock(&inode->ordered_tree_lock);
+	spin_unlock_irqrestore(&inode->ordered_tree_lock, irq_flags);
 }
 
 /*
@@ -1073,7 +1117,9 @@ btrfs_lookup_first_ordered_extent(struct btrfs_inode *inode, u64 file_offset)
 	struct rb_node *node;
 	struct btrfs_ordered_extent *entry = NULL;
 
-	spin_lock(&inode->ordered_tree_lock);
+	unsigned long irq_flags;
+
+	spin_lock_irqsave(&inode->ordered_tree_lock, irq_flags);
 	node = ordered_tree_search(inode, file_offset);
 	if (!node)
 		goto out;
@@ -1082,7 +1128,7 @@ btrfs_lookup_first_ordered_extent(struct btrfs_inode *inode, u64 file_offset)
 	refcount_inc(&entry->refs);
 	trace_btrfs_ordered_extent_lookup_first(inode, entry);
 out:
-	spin_unlock(&inode->ordered_tree_lock);
+	spin_unlock_irqrestore(&inode->ordered_tree_lock, irq_flags);
 	return entry;
 }
 
@@ -1104,7 +1150,9 @@ struct btrfs_ordered_extent *btrfs_lookup_first_ordered_range(
 	struct rb_node *next;
 	struct btrfs_ordered_extent *entry = NULL;
 
-	spin_lock(&inode->ordered_tree_lock);
+	unsigned long irq_flags;
+
+	spin_lock_irqsave(&inode->ordered_tree_lock, irq_flags);
 	node = inode->ordered_tree.rb_node;
 	/*
 	 * Here we don't want to use tree_search() which will use tree->last
@@ -1159,7 +1207,7 @@ out:
 		trace_btrfs_ordered_extent_lookup_first_range(inode, entry);
 	}
 
-	spin_unlock(&inode->ordered_tree_lock);
+	spin_unlock_irqrestore(&inode->ordered_tree_lock, irq_flags);
 	return entry;
 }
 
@@ -1250,7 +1298,7 @@ struct btrfs_ordered_extent *btrfs_split_ordered_extent(
 
 	trace_btrfs_ordered_extent_split(inode, ordered);
 
-	ASSERT(!(flags & (1U << BTRFS_ORDERED_COMPRESSED)));
+	ASSERT(!(flags & (1U << BTRFS_ORDERED_COMPRESSED)), "flags=0x%lx", flags);
 
 	/*
 	 * The entire bio must be covered by the ordered extent, but we can't
@@ -1272,7 +1320,7 @@ struct btrfs_ordered_extent *btrfs_split_ordered_extent(
 	}
 	/* We cannot split partially completed ordered extents. */
 	if (ordered->bytes_left) {
-		ASSERT(!(flags & ~BTRFS_ORDERED_TYPE_FLAGS));
+		ASSERT(!(flags & ~BTRFS_ORDERED_TYPE_FLAGS), "flags=0x%lx", flags);
 		if (WARN_ON_ONCE(ordered->bytes_left != ordered->disk_num_bytes))
 			return ERR_PTR(-EINVAL);
 	}
@@ -1304,6 +1352,7 @@ struct btrfs_ordered_extent *btrfs_split_ordered_extent(
 	 * trimming and silence tools like KCSAN.
 	 */
 	spin_lock_irq(&root->ordered_extent_lock);
+	/* IRQs are disabled by ordered_extent_lock, blocking softirqs. */
 	spin_lock(&inode->ordered_tree_lock);
 
 	/*
@@ -1319,7 +1368,8 @@ struct btrfs_ordered_extent *btrfs_split_ordered_extent(
 	ordered->ram_bytes -= len;
 
 	if (test_bit(BTRFS_ORDERED_IO_DONE, &ordered->flags)) {
-		ASSERT(ordered->bytes_left == 0);
+		ASSERT(ordered->bytes_left == 0, "ordered->bytes_left=%llu",
+		       ordered->bytes_left);
 		new->bytes_left = 0;
 	} else {
 		ordered->bytes_left -= len;

@@ -11,13 +11,13 @@ ARM64 Architecture
     amu
     apple-j813
     apple-m6-cpu
-    apple-t8140-pmp-dvfs
     arm-acpi
     arm-cca
     asymmetric-32bit
     booting
     cpu-feature-registers
     cpu-hotplug
+    ctxr-execmem
     elf_hwcaps
     gcs
     hugetlbpage
@@ -35,6 +35,7 @@ ARM64 Architecture
     sve
     tagged-address-abi
     tagged-pointers
+    tpidrro-cpu
     user4k
 
     features

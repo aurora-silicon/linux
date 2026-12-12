@@ -11,6 +11,8 @@
 
 #include "t6030.dtsi"
 #include "t603x-j514-j516.dtsi"
+#include "spi1-nvram.dtsi"
+#include "t6030-j514s-j516s-audio.dtsi"
 #include "t603x-j514s-j516s-usb4.dtsi"
 #include "t603x-j514s-j516s-hdmi.dtsi"
 
@@ -18,13 +20,21 @@
 	compatible = "apple,j514s", "apple,t6030", "apple,arm-platform";
 	model = "Apple MacBook Pro (14-inch, M3 Pro, Nov 2023)";
 
+	aliases {
+		sep = &sep;
+	};
+
 	chosen {
+		aurora,t6030-dispext = "1";
+		/* LEGACY-ASAHI(2027-02-28): keep for pre-aura#708 Stage 2 builds */
 		asahi,t6030-dispext = "1";
 	};
 };
 
 &framebuffer0 {
 	power-domains = <&ps_disp_cpu>;
+	panel = <&panel>;
+	post-init-providers = <&panel>;
 };
 
 &mtp_mt {
@@ -39,43 +49,13 @@
 	brcm,board-type = "apple,texa";
 };
 
-&speaker_left_tweet {
-	shutdown-gpios = <&pinctrl_ap 171 GPIO_ACTIVE_HIGH>;
-	interrupts-extended = <&pinctrl_ap 29 IRQ_TYPE_LEVEL_LOW>;
-};
-
-&speaker_left_woof1 {
-	shutdown-gpios = <&pinctrl_ap 171 GPIO_ACTIVE_HIGH>;
-	interrupts-extended = <&pinctrl_ap 29 IRQ_TYPE_LEVEL_LOW>;
-};
-
-&speaker_left_woof2 {
-	shutdown-gpios = <&pinctrl_ap 171 GPIO_ACTIVE_HIGH>;
-	interrupts-extended = <&pinctrl_ap 29 IRQ_TYPE_LEVEL_LOW>;
-};
-
-&speaker_right_tweet {
-	shutdown-gpios = <&pinctrl_ap 171 GPIO_ACTIVE_HIGH>;
-	interrupts-extended = <&pinctrl_ap 29 IRQ_TYPE_LEVEL_LOW>;
-};
-
-&speaker_right_woof1 {
-	shutdown-gpios = <&pinctrl_ap 171 GPIO_ACTIVE_HIGH>;
-	interrupts-extended = <&pinctrl_ap 29 IRQ_TYPE_LEVEL_LOW>;
-};
-
-&speaker_right_woof2 {
-	shutdown-gpios = <&pinctrl_ap 171 GPIO_ACTIVE_HIGH>;
-	interrupts-extended = <&pinctrl_ap 29 IRQ_TYPE_LEVEL_LOW>;
-};
-
 &jack_codec {
 	reset-gpios = <&pinctrl_nub 21 GPIO_ACTIVE_HIGH>;
 	interrupts-extended = <&pinctrl_ap 196 IRQ_TYPE_LEVEL_LOW>;
 };
 
 &dcp {
-	panel {
+	panel: panel {
 		compatible = "apple,panel-j514", "apple,panel-mini-led", "apple,panel";
 		width-mm = <302>;
 		height-mm = <196>;
@@ -97,3 +77,47 @@
 &isp {
 	apple,platform-id = <16>;
 };
+
+&i2c4 {
+	sd_card_control: card-control@20 {
+		compatible = "apple,t6030-sd-card-control", "apple,sd-card-control";
+		reg = <0x20>;
+		status = "disabled";
+	};
+};
+
+&i2c8 {
+	status = "okay";
+
+	display_pcon: display-converter@8 {
+		compatible = "apple,t6030-display-pcon", "apple,display-pcon";
+		reg = <0x8>;
+	};
+};
+
+/* apple_sep enables the SEP and its DART when it loads. */
+&sep_mbox {
+	status = "okay";
+};
+
+/*
+ * Touch ID sensor (Mesa 0x3352, J514s ADT /arm-io/spi2/mesa): power on
+ * NUB GPIO 33 (active high), data-ready IRQ on AP GPIO 200 (rising edge),
+ * native chip select only.
+ */
+&spi2 {
+	status = "okay";
+};
+
+&mesa {
+	status = "okay";
+	enable-gpios = <&pinctrl_nub 33 GPIO_ACTIVE_HIGH>;
+	interrupt-parent = <&pinctrl_ap>;
+	interrupts = <200 IRQ_TYPE_EDGE_RISING>;
+	spi-cs-setup-delay-ns = <20>;
+	spi-cs-hold-delay-ns = <20>;
+	/* Per-device factory data from this Mac's own iBoot system container. */
+	firmware-name = "apple/mesacal-j514s.bin";
+};
+
+#include "macbook-pro-14-lcd-camera-cutout.dtsi"

@@ -14,10 +14,14 @@
  * @gsbuscfg0_reqinfo: Value to be programmed in the GSBUSCFG0.REQINFO field
  * @needs_full_reinit: indicate the controller may not remain power during system
  *			pm and need full initialization
+ * @xhci_run_in_s2idle: the controller stays powered in suspend-to-idle and has no
+ *			wake signal of its own, so xHCI has to keep running for
+ *			USB devices to wake the system
  */
 struct dwc3_properties {
 	u32 gsbuscfg0_reqinfo;
 	unsigned needs_full_reinit:1;
+	unsigned xhci_run_in_s2idle:1;
 };
 
 #define DWC3_DEFAULT_PROPERTIES ((struct dwc3_properties){		\
@@ -32,6 +36,8 @@ struct dwc3_properties {
  *		be ignored by the DWC3 core, as they are managed by the glue
  * @skip_core_init_mode: Skip the finial initialization of the target mode, as
  *		it must be managed by the glue
+ * @initial_role: Optional known role to program before low-level core init.
+ *		Requires skip_core_init_mode. USB_ROLE_NONE preserves the default.
  * @properties: dwc3 software manage properties
  */
 struct dwc3_probe_data {
@@ -39,6 +45,7 @@ struct dwc3_probe_data {
 	struct resource *res;
 	bool ignore_clocks_and_resets;
 	bool skip_core_init_mode;
+	enum usb_role initial_role;
 	struct dwc3_properties properties;
 };
 

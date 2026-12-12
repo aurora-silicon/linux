@@ -9,18 +9,22 @@
 
 /dts-v1/;
 
-#define ENABLE_DCPEXT_TYPEC
-
 #include "t6001.dtsi"
 #include "t600x-j375.dtsi"
 
 / {
 	compatible = "apple,j375c", "apple,t6001", "apple,arm-platform";
 	model = "Apple Mac Studio (M1 Max, 2022)";
+
+	aliases {
+		rtc0 = &smc_rtc;
+		rtc1 = &pmu_rtc;
+	};
 };
 
 &wifi0 {
 	brcm,board-type = "apple,okinawa";
+	wakeup-source;
 };
 
 &bluetooth0 {
@@ -62,3 +66,11 @@
 };
 
 #include "hwmon-fan-dual.dtsi"
+
+&smc_hwmon {
+	#thermal-sensor-cells = <1>;
+};
+
+#include "t6001-j375c-peripherals.dtsi"
+
+#include "t6001-j375c-control.dtsi"

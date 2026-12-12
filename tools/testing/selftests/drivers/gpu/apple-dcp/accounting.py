@@ -19,14 +19,14 @@ def srcu_index(ROOT):
     leaves=r'''
     static pthread_mutex_t schedule_mutex=PTHREAD_MUTEX_INITIALIZER;
     static pthread_cond_t schedule_cond=PTHREAD_COND_INITIALIZER;
-    static int srcu_bank,bank_readers[2],released_index=-1;
+    static int srcu_bank,bank_readers[2];
     static bool pause_unlock,pause_seen,resume_unlock;
     static _Thread_local int expected_index=-1;
     static int srcu_read_lock(int *s) {
      (void)s;pthread_mutex_lock(&schedule_mutex);int i=srcu_bank;bank_readers[i]++;expected_index=i;pthread_mutex_unlock(&schedule_mutex);return i;
     }
     static void srcu_read_unlock(int *s,int i) {
-     (void)s;pthread_mutex_lock(&schedule_mutex);released_index=i;
+     (void)s;pthread_mutex_lock(&schedule_mutex);
      fprintf(stderr,"SRCU unlock: acquired=%d released=%d bank0=%d bank1=%d\n",expected_index,i,bank_readers[0],bank_readers[1]);
      assert(i==expected_index&&bank_readers[i]>0);bank_readers[i]--;expected_index=-1;
      pthread_cond_broadcast(&schedule_cond);pthread_mutex_unlock(&schedule_mutex);
@@ -103,7 +103,7 @@ def resources(ROOT):
       puts("PASS successful DCP finalizer is not repeated after a later provider failure");return 0;
      }
      if(argv[1][0]=='h')hw_failures=1;
-     if(argv[1][0]=='f') {display.fixed_connector_type=2;display.hdmi_hpd=(void *)1;gpio_level=1;display.xbar=&fixed_xbar;fixed_restore_failures=1;}
+     if(argv[1][0]=='f') {display.fixed_connector_type=2;display.hdmi_hpd=(void *)1;gpio_level=1;display.xbar=display.fixed_xbar=&fixed_xbar;fixed_restore_failures=1;}
      assert(typec_mux_set(&mux,&safe)==-EIO&&xbar.lock==1&&port.owner==&route&&port.safe_pending&&!port.safe_finish_ready);
      bool selected_after_error=route.selected;
      int ret=typec_mux_set(&mux,&safe);

@@ -7,6 +7,7 @@
  *  Copyright (c) by Jaroslav Kysela <perex@perex.cz>
  */
 
+#include <linux/rwsem.h>
 #include <linux/wait.h>
 #include <linux/nospec.h>
 #include <sound/asound.h>
@@ -79,6 +80,8 @@ struct snd_kcontrol {
 	snd_kcontrol_info_t *info;
 	snd_kcontrol_get_t *get;
 	snd_kcontrol_put_t *put;
+	/* Under controls_rwsem, before put(): 0 allows, a negative error denies. */
+	int (*write_check)(struct snd_kcontrol *kcontrol, struct snd_ctl_file *file);
 	snd_kcontrol_lock_t *lock;
 	snd_kcontrol_unlock_t *unlock;
 	union {
@@ -173,6 +176,8 @@ snd_ctl_find_id_mixer(struct snd_card *card, const char *name)
 }
 
 int snd_ctl_create(struct snd_card *card);
+
+extern struct rw_semaphore snd_ioctl_rwsem;
 
 int snd_ctl_register_ioctl(snd_kctl_ioctl_func_t fcn);
 int snd_ctl_unregister_ioctl(snd_kctl_ioctl_func_t fcn);

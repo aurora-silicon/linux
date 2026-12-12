@@ -17,6 +17,13 @@
 --opaque-type snd_compr_params
 --opaque-type x86_msi_data
 --opaque-type x86_msi_addr_lo
+# s390-only: same packed/align issue as above (E0588).
+--opaque-type lowcore
+--opaque-type tod_clock
+--opaque-type tpi_info
+--opaque-type uv_cb.*
+--opaque-type uv_secret.*
+--opaque-type zpci_fib
 
 # Packed types cannot have larger alignment than the maximal natural aligment of menbers
 --opaque-type snd_dec_flac
@@ -24,6 +31,13 @@
 # If SMP is disabled, `arch_spinlock_t` is defined as a ZST which triggers a Rust
 # warning. We don't need to peek into it anyway.
 --opaque-type spinlock
+
+# With CONFIG_SCHEDSTATS=n, `struct sched_statistics` is an empty
+# `____cacheline_aligned` struct. bindgen (0.73.2 and earlier) drops the
+# explicit alignment of a zero-sized non-opaque struct, which moves
+# `task_struct::stats` and every later field, including `mm`. Opaque types take
+# their alignment from Clang's layout, and Rust does not access these fields.
+--opaque-type sched_statistics
 
 # enums that appear in indirect function calls should specify a cfi type
 --newtype-enum lru_status

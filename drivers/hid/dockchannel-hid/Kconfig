@@ -4,7 +4,8 @@ menu "DockChannel HID support"
 
 config HID_DOCKCHANNEL
 	tristate "HID over DockChannel transport layer for Apple Silicon SoCs"
-	depends on APPLE_DOCKCHANNEL && INPUT && OF && HID
+	depends on APPLE_DOCKCHANNEL && APPLE_RTKIT && APPLE_RTKIT_HELPER && INPUT && OF && HID
+	depends on MFD_MACSMC || !MFD_MACSMC
 	help
 	  Say Y here if you use an M2 or later Apple Silicon based laptop.
 	  The keyboard and touchpad are HID based devices connected via the
@@ -16,7 +17,7 @@ config HID_DOCKCHANNEL
 
 config HID_DOCKCHANNEL_KUNIT_TEST
 	tristate "KUnit tests for the DockChannel HID protocol helpers" if !KUNIT_ALL_TESTS
-	depends on KUNIT && APPLE_DOCKCHANNEL
+	depends on KUNIT && HID_DOCKCHANNEL
 	default KUNIT_ALL_TESTS
 	help
 	  Build the KUnit tests for the DockChannel HID protocol helpers,
@@ -25,5 +26,15 @@ config HID_DOCKCHANNEL_KUNIT_TEST
 	  general, refer to Documentation/dev-tools/kunit/.
 
 	  If unsure, say N.
+
+config HID_DOCKCHANNEL_PARSER_KUNIT_TEST
+	bool "KUnit tests for DockChannel HID message parsing" if !KUNIT_ALL_TESTS
+	depends on HID_DOCKCHANNEL && KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  Build tests that pass malformed MTP frames to the initialization,
+	  input-report and acknowledgment handlers. Cover short headers,
+	  oversized lengths, interface indices and acknowledgment identity.
+	  The tests run without a DockChannel or HID device.
 
 endmenu

@@ -10,14 +10,19 @@
 #include <linux/slab.h>
 #include <linux/errno.h>
 #include <linux/delay.h>
+#include <linux/export.h>
 #include <linux/of.h>
 #include <linux/pm_runtime.h>
 #include <linux/platform_data/x86/apple.h>
+#include <linux/suspend.h>
+#include <linux/workqueue.h>
+#include <kunit/visibility.h>
 
 #include "tb.h"
 #include "tb_regs.h"
 #include "tunnel.h"
 #include "nhi.h"
+#include "apple-router-sleep.h"
 
 #define TB_TIMEOUT		100	/* ms */
 #define TB_RELEASE_BW_TIMEOUT	10000	/* ms */
@@ -62,13 +67,65 @@ MODULE_PARM_DESC(asym_threshold,
  *		    after cfg has been paused.
  * @remove_work: Work used to remove any unplugged routers after
  *		 runtime resume
+ * @dp_tunnel_work: Re-pair DP resources after retired DPRX work releases its paths
+ * @dp_tunnel_pending: A pairing request not yet serviced, retained across sleep
+ * @resume_cleanup_pending: Retire routes a native CIO wake found unplugged at complete
+ * @dp_relink_work: Waits on the freezable queue until no system sleep
+ *		    transition is in progress, then queues @dp_relink_run
+ * @dp_relink_run: The host DP tunnel re-link work proper, on the domain
+ *		   queue: after any DPRX or teardown work queued before it
+ * @dp_relink_deferred: The pairing that needs a host DP tunnel's re-link
+ *			waits for system sleep to end (@dp_tunnel_pending is
+ *			set with it, for the resume and thaw replays)
+ * @dp_relink_tries: Runtime resume failures of @dp_relink_run in a row
+ * @dp_relink_due: When the host DP tunnel left alone may be re-linked at a
+ *		   higher rate
+ * @dp_relink_delay: The debounce before that (ms), longer while it flaps
+ * @dp_relinked_at: When the last such re-link was made
+ * @dp_host_hold_shared: The next host DP tunnels are set up at HBR2 at
+ *			 most: one re-linked at a higher rate did not come up.
+ *			 Kept until a pairing pass may set them up
+ * @dp_relink_held: Pairing that needs a host DP tunnel's re-link waits for the
+ *		    display of that tunnel to read its DPRX (TB_DP_RELINK_HOLD);
+ *		    woken by tb_dp_relink_unhold(). Whether the re-link is
+ *		    still wanted is decided from the tunnels and adapters
+ *		    (tb_dp_relink_wanted()), not from this.
+ * @dp_relink_up_held: As @dp_relink_held, for the re-link of the one left
+ *		       alone at a higher rate
+ * @dp_relink_pairing: Pairing sets up what a re-link made room for, or
+ *		       what it tore down and did not set up again: it is
+ *		       part of that re-link and runs admitted
+ *		       (tb_dp_relink_enter())
+ * @dp_relink_admitted: Nesting of tb_dp_relink_enter() holding the system
+ *			sleep admission for a re-link (domain lock held)
  * @groups: Bandwidth groups used in this domain.
  */
 struct tb_cm {
 	struct list_head tunnel_list;
 	struct list_head dp_resources;
 	bool hotplug_active;
+	bool stopping;
+	bool resume_cleanup_pending;
+	bool cio_prepared, cio_ctl_stopped, cio_changed, cio_host_slept;
+	unsigned long cio_bw_pending;
+	struct apple_router_sleep cio_router;
+	u64 cio_host_uid;
+	bool cio_dp_released;
 	struct delayed_work remove_work;
+	struct work_struct dp_tunnel_work;
+	bool dp_tunnel_pending;
+	struct delayed_work dp_relink_work;
+	struct work_struct dp_relink_run;
+	bool dp_relink_deferred;
+	unsigned int dp_relink_tries;
+	unsigned long dp_relink_due;
+	unsigned int dp_relink_delay;
+	unsigned long dp_relinked_at;
+	bool dp_host_hold_shared;
+	bool dp_relink_held;
+	bool dp_relink_up_held;
+	bool dp_relink_pairing;
+	unsigned int dp_relink_admitted;
 	struct tb_bandwidth_group groups[MAX_GROUPS];
 };
 
@@ -92,6 +149,18 @@ static void tb_dp_resource_unavailable(struct tb *tb, struct tb_port *port,
 				       const char *reason);
 static void tb_queue_dp_bandwidth_request(struct tb *tb, u64 route, u8 port,
 					  int retry, unsigned long delay);
+static void tb_dp_tunnel_active(struct tb_tunnel *tunnel, void *data);
+static void tb_dp_tunnel_awaits(struct tb_tunnel *tunnel, void *data);
+static void tb_queue_dp_tunnels(struct tb *tb);
+static void tb_dp_relink_unhold(struct tb *tb);
+static void tb_dp_relink_pair_again(struct tb *tb);
+static bool tb_dp_relink_wanted(struct tb_tunnel *tunnel);
+static bool tb_dp_relink_held_on(struct tb_tunnel *tunnel);
+static void tb_dp_relink_replay(struct tb *tb);
+static bool tb_dp_relink_enter(struct tb *tb);
+static void tb_dp_relink_exit(struct tb *tb);
+static struct tb_tunnel *tb_dp_host_relink(struct tb *tb, struct tb_tunnel *tunnel,
+					   u32 rate_limit, const char *why);
 
 static void tb_queue_hotplug(struct tb *tb, u64 route, u8 port, bool unplug)
 {
@@ -101,7 +170,7 @@ static void tb_queue_hotplug(struct tb *tb, u64 route, u8 port, bool unplug)
 	if (!ev)
 		return;
 
-	ev->tb = tb;
+	ev->tb = tb_domain_get(tb);
 	ev->route = route;
 	ev->port = port;
 	ev->unplug = unplug;
@@ -205,6 +274,10 @@ static int tb_enable_clx(struct tb_switch *sw)
 		return 0;
 
 	if (tb_switch_depth(sw) != 1)
+		return 0;
+
+	/* Bi-directional HiFi (non-USB4 routers, see tb_enable_tmu()) does not support CL states. */
+	if ((sw->tb->nhi->quirks & QUIRK_TMU_HIFI_BI) && !tb_switch_is_usb4(sw))
 		return 0;
 
 	/*
@@ -324,6 +397,25 @@ static int tb_enable_tmu(struct tb_switch *sw)
 	int ret;
 
 	/*
+	 * Not for USB4 routers: a host router whose firmware runs its TMU applies a mode only
+	 * on the enhanced uni-directional path below, and a dock's DP OUT has no clock without it.
+	 */
+	if ((sw->tb->nhi->quirks & QUIRK_TMU_HIFI_BI) && tb_route(sw) &&
+	    !tb_switch_is_usb4(sw)) {
+		ret = tb_switch_clx_disable(sw);
+		if (ret < 0)
+			return ret;
+		ret = tb_switch_tmu_configure(sw, TB_SWITCH_TMU_MODE_HIFI_BI);
+		if (ret)
+			return ret;
+		goto reenable;
+	}
+
+	/* The host router's firmware runs its TMU on these hosts. */
+	if (!tb_route(sw) && tb_switch_tmu_host_managed(sw))
+		return 0;
+
+	/*
 	 * If both routers at the end of the link are v2 we simply
 	 * enable the enhanced uni-directional mode. That covers all
 	 * the CL states. For v1 and before we need to use the normal
@@ -365,6 +457,7 @@ static int tb_enable_tmu(struct tb_switch *sw)
 	if (tb_switch_tmu_is_enabled(sw))
 		return 0;
 
+reenable:
 	ret = tb_switch_tmu_disable(sw);
 	if (ret)
 		return ret;
@@ -388,7 +481,10 @@ static void tb_switch_discover_tunnels(struct tb_switch *sw,
 
 		switch (port->config.type) {
 		case TB_TYPE_DP_HDMI_IN:
-			tunnel = tb_tunnel_discover_dp(tb, port, alloc_hopids);
+			tunnel = tb_tunnel_discover_dp(tb, port, alloc_hopids,
+						       tb_dp_tunnel_active, tb);
+			if (tunnel)
+				tunnel->await_callback = tb_dp_tunnel_awaits;
 			tb_increase_tmu_accuracy(tunnel);
 			break;
 
@@ -605,12 +701,9 @@ static int tb_consumed_usb3_pcie_bandwidth(struct tb *tb,
  *
  * Return: %0 on success, negative errno otherwise.
  */
-static int tb_consumed_dp_bandwidth(struct tb *tb,
-				    struct tb_port *src_port,
-				    struct tb_port *dst_port,
-				    struct tb_port *port,
-				    int *consumed_up,
-				    int *consumed_down)
+VISIBLE_IF_KUNIT int tb_consumed_dp_bandwidth(struct tb *tb, struct tb_port *src_port,
+					      struct tb_port *dst_port, struct tb_port *port,
+					      int *consumed_up, int *consumed_down)
 {
 	int group_reserved[MAX_GROUPS + 1] = {};
 	struct tb_cm *tcm = tb_priv(tb);
@@ -716,9 +809,10 @@ static int tb_maximum_bandwidth(struct tb *tb, struct tb_port *src_port,
 
 	/*
 	 * Can include asymmetric, only if it is actually supported by
-	 * the lane adapter.
+	 * the lane adapter and allowed on the host.
 	 */
-	if (!tb_asym_supported(src_port, dst_port, port))
+	if (!tb_asym_supported(src_port, dst_port, port) ||
+	    (tb->nhi->quirks & QUIRK_NO_ASYM))
 		include_asym = false;
 
 	if (tb_is_upstream_port(port)) {
@@ -1048,7 +1142,7 @@ static int tb_configure_asym(struct tb *tb, struct tb_port *src_port,
 	struct tb_port *up;
 	int ret = 0;
 
-	if (!asym_threshold)
+	if (!asym_threshold || (tb->nhi->quirks & QUIRK_NO_ASYM))
 		return 0;
 
 	downstream = tb_port_path_direction_downstream(src_port, dst_port);
@@ -1409,6 +1503,10 @@ static void tb_scan_port(struct tb_port *port)
 	 */
 	tb_switch_configuration_valid(sw);
 
+	/* TEST (J714s): then the link's PM roles, where macOS gives them. */
+	if (tb_switch_cio_pm_roles(sw))
+		tb_sw_warn(sw, "failed to set the PM roles of its link\n");
+
 	/* Scan upstream retimers */
 	tb_retimer_scan(upstream_port, true);
 
@@ -1503,7 +1601,8 @@ tb_recalc_estimated_bandwidth_for_group(struct tb_bandwidth_group *group)
 			      estimated_bw + group->reserved);
 
 		if (usb4_dp_port_set_estimated_bandwidth(in,
-				estimated_bw + group->reserved))
+				tb_dp_cap_bandwidth(tunnel,
+						    estimated_bw + group->reserved)))
 			tb_tunnel_warn(tunnel,
 				       "failed to update estimated bandwidth\n");
 	}
@@ -1572,8 +1671,14 @@ static void tb_bandwidth_group_release_work(struct work_struct *work)
 	struct tb_bandwidth_group *group =
 		container_of(work, typeof(*group), release_work.work);
 	struct tb *tb = group->tb;
+	struct tb_cm *tcm = tb_priv(tb);
 
 	mutex_lock(&tb->lock);
+	if (tcm->cio_prepared) {
+		tcm->cio_bw_pending |= BIT(group->index - 1);
+		mutex_unlock(&tb->lock);
+		return;
+	}
 	if (__release_group_bandwidth(group))
 		tb_recalc_estimated_bandwidth(tb);
 	__configure_group_sym(group);
@@ -1712,6 +1817,10 @@ static void tb_discover_tunnels(struct tb *tb)
 				parent->boot = true;
 				parent = tb_switch_parent(parent);
 			}
+		} else if (tb_tunnel_is_usb3(tunnel)) {
+			/* As for PCIe: the host follows a tunnel found enabled. */
+			if (tb_usb3_tunnel_activate_host(tunnel))
+				tb_tunnel_warn(tunnel, "failed to adopt USB3 host state\n");
 		} else if (tb_tunnel_is_dp(tunnel)) {
 			struct tb_port *in = tunnel->src_port;
 			struct tb_port *out = tunnel->dst_port;
@@ -1978,15 +2087,54 @@ static struct tb_port *tb_find_dp_out(struct tb *tb, struct tb_port *in)
 	return NULL;
 }
 
+/*
+ * @tunnel failed to establish and no re-link of it is wanted. This means
+ * DPRX negotiation most likely did not complete which happens either
+ * because there is no graphics driver loaded or not all DP cables where
+ * connected to the discrete router. One set up at a higher rate when it
+ * was left alone is set up at HBR2 again, once, between the same adapters
+ * (tb_dp_host_relink(): kept by tb_dp_tunnel_active(), released and
+ * entered by tb_dp_relink_kept()); if that fails too, the next host DP
+ * tunnels are set up at HBR2 at most. Any other is torn down and its DP IN
+ * dropped. Domain lock held.
+ */
+static void tb_dp_tunnel_inactive(struct tb *tb, struct tb_tunnel *tunnel)
+{
+	struct tb_cm *tcm = tb_priv(tb);
+
+	if (tb_dp_relink_activation(tunnel->host_relinked_up, false) ==
+	    TB_DP_RELINK_NOW) {
+		tb_tunnel_warn(tunnel, "not active at the higher rate, setting it up again at up to %u Mb/s per lane\n",
+			       TB_DP_HOST_RATE_SHARED);
+		if (!tb_dp_host_relink(tb, tunnel, TB_DP_HOST_RATE_SHARED,
+				       "not active at the higher rate"))
+			tcm->dp_host_hold_shared = true;
+		return;
+	}
+	tb_tunnel_warn(tunnel, "not active, tearing down\n");
+	tb_dp_resource_unavailable(tb, tunnel->src_port, "DPRX negotiation failed");
+}
+
 static void tb_dp_tunnel_active(struct tb_tunnel *tunnel, void *data)
 {
 	struct tb_port *in = tunnel->src_port;
 	struct tb_port *out = tunnel->dst_port;
 	struct tb *tb = data;
 
-	lockdep_assert_held(&tb->lock);
-	if (tunnel->dprx_canceled)
-		goto out;
+	mutex_lock(&tb->lock);
+
+	/*
+	 * If the DPRX read was canceled the tunnel is already being torn
+	 * down by whoever canceled it. Do not touch the adapters here
+	 * because the routers may be gone by now.
+	 */
+	if (tunnel->dprx_canceled) {
+		tb_tunnel_dbg(tunnel, "DPRX read canceled, not activating\n");
+		tb_dp_relink_unhold(tb);
+		mutex_unlock(&tb->lock);
+		return;
+	}
+
 	if (tb_tunnel_is_active(tunnel)) {
 		int consumed_up, consumed_down, ret;
 
@@ -2019,26 +2167,53 @@ static void tb_dp_tunnel_active(struct tb_tunnel *tunnel, void *data)
 			 */
 			tb_increase_tmu_accuracy(tunnel);
 		}
-	} else {
-		struct tb_port *in = tunnel->src_port;
-
+	} else if (tb_dp_relink_wanted(tunnel) || tunnel->host_relinked_up) {
 		/*
-		 * This tunnel failed to establish. This means DPRX
-		 * negotiation most likely did not complete which
-		 * happens either because there is no graphics driver
-		 * loaded or not all DP cables where connected to the
-		 * discrete router.
+		 * A re-link of it waited for this DPRX read (held, or
+		 * deferred for system sleep), or it was set up at a higher
+		 * rate and is to be set up at HBR2 again. It is kept,
+		 * listed, for pairing and the re-link work to make that
+		 * re-link, as for any other tunnel, once they have run on
+		 * the domain queue behind this DPRX work: then nothing but
+		 * the tunnel list holds its paths (tb_dp_relink_kept()),
+		 * and only once the re-link is entered (tb_dp_relink_enter()).
+		 * A wanted re-link comes first: a tunnel set up at a higher
+		 * rate that another display came for while its DPRX read
+		 * ran is re-linked to HBR2 on its own pair, before the
+		 * other display is paired.
 		 */
-		tb_tunnel_warn(tunnel, "not active, tearing down\n");
-		tb_dp_resource_unavailable(tb, in,
-					   "DPRX negotiation failed");
+		tb_tunnel_warn(tunnel, "not active, kept for its re-link\n");
+		tunnel->host_relink_kept = true;
+		tb_dp_relink_pair_again(tb);
+		tb_dp_relink_replay(tb);
+	} else {
+		tb_dp_tunnel_inactive(tb, tunnel);
 	}
-out:
-	tb_domain_put(tb);
+	/* A re-link held for this tunnel's display may go ahead now. */
+	tb_dp_relink_unhold(tb);
+	mutex_unlock(&tb->lock);
 }
 
-static void tb_tunnel_one_dp(struct tb *tb, struct tb_port *in,
-			     struct tb_port *out)
+/*
+ * The DPRX work of @tunnel found the host waiting for a display pipeline for
+ * it. A re-link held for its display is decided again once the host has no
+ * attempt to hand it to a display under way either: then no display reads
+ * its DPRX. While one is, the attempt's result (a display reading the DPRX,
+ * or the next refusal) is awaited, with the DPRX deadline renewed.
+ */
+static void tb_dp_tunnel_awaits(struct tb_tunnel *tunnel, void *data)
+{
+	if (tb_dp_relink_held_on(tunnel) && tb_dp_tunnel_retirable(tunnel))
+		tb_dp_relink_unhold(data);
+}
+
+/*
+ * Set up a DP tunnel from @in to @out. @rate_limit: the highest link rate
+ * (Mb/s per lane) under TB_HOST_DP_SHARED_RATE. The tunnel if it is up or
+ * being activated, NULL if not.
+ */
+static struct tb_tunnel *tb_tunnel_one_dp(struct tb *tb, struct tb_port *in,
+					  struct tb_port *out, u32 rate_limit)
 {
 	int available_up, available_down, ret, link_nr;
 	struct tb_cm *tcm = tb_priv(tb);
@@ -2095,12 +2270,13 @@ static void tb_tunnel_one_dp(struct tb *tb, struct tb_port *in,
 	       available_up, available_down);
 
 	tunnel = tb_tunnel_alloc_dp(tb, in, out, link_nr, available_up,
-				    available_down, tb_dp_tunnel_active,
-				    tb_domain_get(tb));
+				    available_down, tb_dp_tunnel_active, tb);
 	if (!tunnel) {
 		tb_port_dbg(out, "could not allocate DP tunnel\n");
 		goto err_reclaim_usb;
 	}
+	tunnel->host_rate_limit = rate_limit;
+	tunnel->await_callback = tb_dp_tunnel_awaits;
 
 	list_add_tail(&tunnel->list, &tcm->tunnel_list);
 
@@ -2117,13 +2293,12 @@ static void tb_tunnel_one_dp(struct tb *tb, struct tb_port *in,
 		list_del(&tunnel->list);
 		goto err_free;
 	}
-	return;
+	return tunnel;
 
 err_free:
 	tb_tunnel_put(tunnel);
 err_reclaim_usb:
 	tb_reclaim_usb3_bandwidth(tb, in, out);
-	tb_domain_put(tb);
 err_detach_group:
 	tb_detach_bandwidth_group(in);
 err_dealloc_dp:
@@ -2133,17 +2308,855 @@ err_rpm_put:
 	pm_runtime_put_autosuspend(&out->sw->dev);
 	pm_runtime_mark_last_busy(&in->sw->dev);
 	pm_runtime_put_autosuspend(&in->sw->dev);
+	return NULL;
+}
+
+/*
+ * The link rate (Mb/s per lane) another DP tunnel from @tunnel's host router
+ * was given under TB_HOST_DP_SHARED_RATE, 0 if there is none. Called with the
+ * domain lock held, from the tunnel's activation.
+ */
+u32 tb_dp_host_shared_rate(const struct tb_tunnel *tunnel)
+{
+	struct tb_cm *tcm = tb_priv(tunnel->tb);
+	struct tb_tunnel *t;
+
+	list_for_each_entry(t, &tcm->tunnel_list, list)
+		if (t != tunnel && tb_tunnel_is_dp(t) && t->host_rate &&
+		    t->src_port->sw == tunnel->src_port->sw)
+			return t->host_rate;
+	return 0;
+}
+
+/*
+ * TB_HOST_DP_SHARED_RATE: the highest link rate (Mb/s per lane) each of
+ * @tunnels DP tunnels from the host router's DP IN adapters may offer: HBR3
+ * for one, HBR2 for more (two 4K60 streams fit at HBR2 x4).
+ */
+u32 tb_dp_host_rate_for(unsigned int tunnels)
+{
+	return tunnels > 1 ? TB_DP_HOST_RATE_SHARED : TB_DP_HOST_RATE_ALONE;
+}
+
+/*
+ * TB_HOST_DP_SHARED_RATE: whether a host DP tunnel up at @rate (Mb/s per
+ * lane) is set up again at HBR2 when @tunnels are wanted on its host router
+ * in all. Above HBR2 next to another it is, so that both streams of the PHY
+ * run at one rate; while system sleep is in progress (@sleeping) only once
+ * it is over.
+ */
+enum tb_dp_relink tb_dp_relink_down(u32 rate, unsigned int tunnels, bool sleeping)
+{
+	if (tunnels < 2 || rate <= TB_DP_HOST_RATE_SHARED)
+		return TB_DP_RELINK_NONE;
+	return sleeping ? TB_DP_RELINK_WAIT : TB_DP_RELINK_NOW;
+}
+
+/*
+ * TB_HOST_DP_SHARED_RATE re-links tear a display's DP tunnel down and set it
+ * up again. None runs during a system sleep transition: from its PREPARE
+ * event, before any other PM notifier hears of it, until the transition is
+ * over, its POST callbacks and the rollback of a refused PREPARE included.
+ * Every PM notifier call is made with the system sleep lock held, so the
+ * gate is reopened by a work item that takes that lock after the POST event.
+ * Admission holds tb_dp_pm_gate for reading while it re-links; the notifier
+ * takes it for writing, so a re-link in progress is over before any other
+ * notifier hears of the transition.
+ */
+static DECLARE_RWSEM(tb_dp_pm_gate);
+static struct tb_dp_pm_state tb_dp_pm;
+
+/*
+ * PREPARE closes the gate, and drops a reopen asked for by an earlier POST
+ * that has not run yet (the snapshot device lets go of the system sleep lock
+ * between its PREPARE and POST). The notifier comes first and refuses
+ * nothing, so it gets the POST event of every PREPARE it got, also when the
+ * PREPARE is refused after it: POST asks for the reopen (true). Other
+ * events: nothing.
+ */
+bool tb_dp_pm_event(struct tb_dp_pm_state *s, unsigned long event)
+{
+	switch (event) {
+	case PM_SUSPEND_PREPARE:
+	case PM_HIBERNATION_PREPARE:
+	case PM_RESTORE_PREPARE:
+		s->sleeping = true;
+		s->reopen = false;
+		return false;
+	case PM_POST_SUSPEND:
+	case PM_POST_HIBERNATION:
+	case PM_POST_RESTORE:
+		s->reopen = true;
+		return true;
+	}
+	return false;
+}
+
+/* No transition in progress (system sleep lock held): reopen if one ended. */
+void tb_dp_pm_reopen(struct tb_dp_pm_state *s)
+{
+	if (s->reopen)
+		s->sleeping = false;
+	s->reopen = false;
+}
+
+static void tb_dp_pm_reopen_fn(struct work_struct *work)
+{
+	unsigned int flags = lock_system_sleep();
+
+	down_write(&tb_dp_pm_gate);
+	tb_dp_pm_reopen(&tb_dp_pm);
+	up_write(&tb_dp_pm_gate);
+	unlock_system_sleep(flags);
+}
+
+static DECLARE_WORK(tb_dp_pm_reopen_work, tb_dp_pm_reopen_fn);
+
+static int tb_dp_pm_notify(struct notifier_block *nb, unsigned long event, void *unused)
+{
+	bool reopen;
+
+	down_write(&tb_dp_pm_gate);
+	reopen = tb_dp_pm_event(&tb_dp_pm, event);
+	up_write(&tb_dp_pm_gate);
+	if (reopen)
+		queue_work(system_dfl_wq, &tb_dp_pm_reopen_work);
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block tb_dp_pm_nb = {
+	.notifier_call = tb_dp_pm_notify,
+	.priority = INT_MAX,
+};
+
+void tb_dp_pm_gate_init(void)
+{
+	register_pm_notifier(&tb_dp_pm_nb);
+}
+
+void tb_dp_pm_gate_exit(void)
+{
+	unregister_pm_notifier(&tb_dp_pm_nb);
+	flush_work(&tb_dp_pm_reopen_work);
+}
+
+/*
+ * Whether a host DP tunnel may be re-linked now; if so, tb_dp_relink_done()
+ * once it is. Never waits for a transition to start or end.
+ */
+static bool tb_dp_relink_admit(void)
+{
+	if (!down_read_trylock(&tb_dp_pm_gate))
+		return false;
+	if (!tb_dp_pm.sleeping)
+		return true;
+	up_read(&tb_dp_pm_gate);
+	return false;
+}
+
+static void tb_dp_relink_done(void)
+{
+	up_read(&tb_dp_pm_gate);
+}
+
+/* No system sleep transition in progress, as far as can be told now. */
+static bool tb_dp_pm_open(void)
+{
+	if (!tb_dp_relink_admit())
+		return false;
+	tb_dp_relink_done();
+	return true;
+}
+
+/*
+ * The delay (ms) before the re-link work is tried again after its @tries-th
+ * failure to runtime resume the domain in a row, 0 for not any more: the
+ * request then waits for the next resume, thaw or plug event.
+ */
+unsigned int tb_dp_relink_retry_delay(unsigned int tries)
+{
+	return tries < TB_DP_RELINK_RETRIES ? TB_DP_RELINK_DELAY_MS << tries : 0;
+}
+
+/*
+ * TB_HOST_DP_SHARED_RATE: as tb_dp_host_rate_for(), HBR2 at most while a
+ * tunnel re-linked at a higher rate that did not come up is set up again
+ * (@recovering).
+ */
+u32 tb_dp_host_rate_after(unsigned int tunnels, bool recovering)
+{
+	return recovering ? TB_DP_HOST_RATE_SHARED : tb_dp_host_rate_for(tunnels);
+}
+
+/*
+ * TB_HOST_DP_SHARED_RATE: whether, after a hot unplug took DP tunnels from
+ * the host router, the one left (@tunnels) up at @rate is marked to be set up
+ * again at the higher rate both its adapters take (@max_rate, HBR3 at most).
+ * Nothing is decided while system sleep is in progress (@sleeping).
+ */
+bool tb_dp_relink_up_wanted(unsigned int tunnels, u32 rate, u32 max_rate, bool sleeping)
+{
+	return !sleeping && tunnels == 1 && rate < min(max_rate, TB_DP_HOST_RATE_ALONE);
+}
+
+/*
+ * TB_HOST_DP_SHARED_RATE: whether the host DP tunnel @marked by
+ * tb_dp_relink_up_wanted() is set up again at the higher rate. Not if
+ * another one is up or could be paired (@pairable) by now, nor if it got
+ * that rate already; only after @due, the end of the debounce, and not
+ * while system sleep is in progress.
+ */
+enum tb_dp_relink tb_dp_relink_up(bool marked, unsigned int tunnels, u32 rate, u32 max_rate,
+				  bool pairable, bool sleeping, unsigned long now,
+				  unsigned long due)
+{
+	if (!marked || pairable || !tb_dp_relink_up_wanted(tunnels, rate, max_rate, false))
+		return TB_DP_RELINK_NONE;
+	if (sleeping || time_before(now, due))
+		return TB_DP_RELINK_WAIT;
+	return TB_DP_RELINK_NOW;
+}
+
+/*
+ * The debounce (ms) before the next re-link to a higher rate: doubled, up
+ * to TB_DP_RELINK_DELAY_MAX_MS, each time a second DP tunnel takes the rate
+ * back down soon after such a re-link (@flapping), the base one otherwise.
+ */
+unsigned int tb_dp_relink_backoff(unsigned int delay_ms, bool flapping)
+{
+	if (!flapping)
+		return TB_DP_RELINK_DELAY_MS;
+	return min(delay_ms * 2, TB_DP_RELINK_DELAY_MAX_MS);
+}
+
+/*
+ * A host DP tunnel's activation ended, @active or not: NOW if it is set up
+ * at HBR2 again because it was re-linked at a higher rate (@relinked_up)
+ * and did not come up. Only once: that tunnel is not re-linked up.
+ */
+enum tb_dp_relink tb_dp_relink_activation(bool relinked_up, bool active)
+{
+	return relinked_up && !active ? TB_DP_RELINK_NOW : TB_DP_RELINK_NONE;
+}
+
+/*
+ * A re-link @action decided for a host DP tunnel that a display may be
+ * reading its DPRX through (@dprx_pending, !tb_dp_tunnel_release_display()):
+ * HOLD instead of NOW. The display has been handed the tunnel's DP IN
+ * adapter, or is being handed it, and wakes it from its firmware's Activate
+ * call; a re-link replaces that adapter's tunnel under the call, which then
+ * finds the adapter taken back and the display's link never comes up. Held,
+ * the re-link is decided again once the tunnel's activation is over (DPRX
+ * done, timed out or given up) or the host waits for a display pipeline for
+ * it again (tb_dp_relink_unhold()), and the display sees a plain unplug and
+ * plug. Other actions are kept.
+ */
+enum tb_dp_relink tb_dp_relink_settle(enum tb_dp_relink action, bool dprx_pending)
+{
+	return action == TB_DP_RELINK_NOW && dprx_pending ? TB_DP_RELINK_HOLD : action;
+}
+
+/*
+ * tb_dp_relink_settle() for @tunnel. NOW for a tunnel whose host waits for a
+ * display pipeline has its display handoff retired already
+ * (tb_dp_tunnel_release_display()): the caller re-links it at once.
+ */
+static enum tb_dp_relink tb_dp_relink_settle_tunnel(struct tb_tunnel *tunnel,
+						    enum tb_dp_relink action)
+{
+	if (action != TB_DP_RELINK_NOW)
+		return action;
+	/* Kept at its DPRX timeout, not released: its DPRX work may hold it. */
+	if (tunnel->host_relink_kept && tb_dp_tunnel_dprx_pending(tunnel))
+		return TB_DP_RELINK_HOLD;
+	return tb_dp_relink_settle(action, !tb_dp_tunnel_release_display(tunnel));
+}
+
+/*
+ * TB_HOST_DP_SHARED_RATE: another host DP tunnel is wanted while @tunnel,
+ * marked by tb_dp_host_tunnel_gone(), waits for its re-link at a higher
+ * rate. The re-link is dropped and @tunnel stays capped at HBR2, the rate
+ * the new one takes next to it, so that it is counted at HBR2 when the
+ * bandwidth for the new one is worked out. True if a re-link was dropped.
+ */
+bool tb_dp_host_drop_relink_up(struct tb_tunnel *tunnel)
+{
+	if (!tunnel->host_relink)
+		return false;
+	tunnel->host_relink = false;
+	tunnel->host_rate_limit = TB_DP_HOST_RATE_SHARED;
+	tunnel->max_rate = min(tunnel->max_rate, TB_DP_HOST_RATE_SHARED);
+	return true;
+}
+
+static bool tb_dp_host_shares_rate(const struct tb *tb)
+{
+	return tb->nhi && (tb->nhi->host_dp_policy & TB_HOST_DP_SHARED_RATE);
+}
+
+/* A DP tunnel from a DP IN adapter of the (Apple) host router. */
+static bool tb_tunnel_is_host_dp(const struct tb_tunnel *tunnel)
+{
+	return tb_tunnel_is_dp(tunnel) && tb_port_is_apple_host_dpin(tunnel->src_port);
+}
+
+/* The DP tunnels from the host router's DP IN adapters; @last: the last one. */
+static unsigned int tb_dp_host_tunnels(struct tb *tb, struct tb_tunnel **last)
+{
+	struct tb_cm *tcm = tb_priv(tb);
+	struct tb_tunnel *tunnel;
+	unsigned int n = 0;
+
+	list_for_each_entry(tunnel, &tcm->tunnel_list, list) {
+		if (!tb_tunnel_is_host_dp(tunnel))
+			continue;
+		n++;
+		if (last)
+			*last = tunnel;
+	}
+	return n;
+}
+
+/*
+ * How many more DP tunnels from the host router's DP IN adapters pairing
+ * can set up now: its free DP IN adapters against the free DP OUT adapters
+ * of the other routers (see tb_find_dp_out()).
+ */
+static unsigned int tb_dp_host_free_pairs(struct tb *tb)
+{
+	struct tb_cm *tcm = tb_priv(tb);
+	unsigned int ins = 0, outs = 0;
+	struct tb_port *port;
+
+	list_for_each_entry(port, &tcm->dp_resources, list) {
+		if (tb_port_is_dpin(port)) {
+			if (tb_port_is_apple_host_dpin(port) && !tb_port_is_enabled(port))
+				ins++;
+		} else if (tb_port_is_dpout(port) && tb_route(port->sw) &&
+			   !tb_port_is_enabled(port)) {
+			outs++;
+		}
+	}
+	return min(ins, outs);
+}
+
+/*
+ * TB_HOST_DP_SHARED_RATE: a re-link of @tunnel, a host DP tunnel, is wanted
+ * and has not been made: to HBR2 for another host DP tunnel that can be
+ * paired now (tb_dp_relink_down()), or, the one left alone and marked by
+ * tb_dp_host_tunnel_gone(), to a higher rate with the debounce over
+ * (tb_dp_relink_up()). Held for its DPRX read, deferred for system sleep,
+ * or a pass still queued. Decided from the tunnels and adapters as they
+ * are, as pairing and the re-link work decide it. Domain lock held.
+ */
+static bool tb_dp_relink_wanted(struct tb_tunnel *tunnel)
+{
+	struct tb *tb = tunnel->tb;
+	struct tb_cm *tcm = tb_priv(tb);
+	unsigned int up, pairs;
+
+	if (!tb_dp_host_shares_rate(tb) || !tb_tunnel_is_host_dp(tunnel))
+		return false;
+	up = tb_dp_host_tunnels(tb, NULL);
+	pairs = tb_dp_host_free_pairs(tb);
+	return tb_dp_relink_down(tunnel->host_rate, up + pairs, false) != TB_DP_RELINK_NONE ||
+	       tb_dp_relink_up(tunnel->host_relink, up, tunnel->host_rate,
+			       tunnel->host_max_rate, pairs > 0, false, jiffies,
+			       tcm->dp_relink_due) == TB_DP_RELINK_NOW;
+}
+
+/*
+ * TB_HOST_DP_SHARED_RATE: the host DP tunnels kept by tb_dp_tunnel_active()
+ * when their DPRX read timed out while a re-link of them was wanted. Until
+ * the pairing or re-link work releases one (@release), from the domain
+ * queue and so behind its DPRX work, that work may still hold the tunnel
+ * and its paths, and its re-link is held (tb_dp_relink_settle_tunnel()).
+ * Released, its DPRX read is ended, and pairing and the re-link work make
+ * the re-link as for any tunnel whose DPRX read is over, under the same
+ * admission. One released whose re-link is not wanted any more is handled
+ * as any tunnel whose DPRX read timed out (tb_dp_tunnel_inactive()): set up
+ * at HBR2 again after a re-link up, torn down otherwise. That is a re-link
+ * too, entered here; during a system sleep transition the tunnel stays
+ * kept, listed with its adapters, until the re-link work does it. A
+ * teardown has its DP OUT paired again by a pass that is part of it
+ * (@dp_relink_pairing). Domain lock held.
+ */
+static void tb_dp_relink_kept(struct tb *tb, bool release)
+{
+	struct tb_cm *tcm = tb_priv(tb);
+	struct tb_tunnel *tunnel, *n;
+
+	list_for_each_entry_safe(tunnel, n, &tcm->tunnel_list, list) {
+		if (!tunnel->host_relink_kept)
+			continue;
+		if (release)
+			tb_dp_tunnel_cancel_dprx(tunnel);
+		else if (tb_dp_tunnel_dprx_pending(tunnel))
+			continue;
+		if (tb_dp_relink_wanted(tunnel))
+			continue;
+		if (!tb_dp_relink_enter(tb))
+			continue;
+		if (!tunnel->host_relinked_up)
+			tcm->dp_relink_pairing = true;
+		tb_dp_tunnel_inactive(tb, tunnel);
+		tb_dp_relink_exit(tb);
+	}
+}
+
+/* A re-link of @tunnel is held for its display (TB_DP_RELINK_HOLD). */
+static bool tb_dp_relink_held_on(struct tb_tunnel *tunnel)
+{
+	struct tb_cm *tcm = tb_priv(tunnel->tb);
+
+	if (!tb_tunnel_is_host_dp(tunnel))
+		return false;
+	return (tcm->dp_relink_held && tunnel->host_rate > TB_DP_HOST_RATE_SHARED) ||
+	       (tcm->dp_relink_up_held && tunnel->host_relink);
+}
+
+/* A new DP tunnel comes: none is re-linked to a higher rate any more. */
+static void tb_dp_host_clear_relink(struct tb *tb)
+{
+	struct tb_cm *tcm = tb_priv(tb);
+	struct tb_tunnel *tunnel;
+
+	list_for_each_entry(tunnel, &tcm->tunnel_list, list)
+		if (tb_tunnel_is_host_dp(tunnel))
+			tunnel->host_relink = false;
+}
+
+/*
+ * Another host DP tunnel is wanted: a tunnel waiting for its re-link at a
+ * higher rate is held at HBR2 instead (tb_dp_host_drop_relink_up()) and its
+ * estimated bandwidth worked out again, before any bandwidth is given to
+ * the new one. The debounce is stopped unless deferred pairing needs the
+ * re-link work. Domain lock held.
+ */
+static void tb_dp_host_cancel_relink_up(struct tb *tb)
+{
+	struct tb_cm *tcm = tb_priv(tb);
+	struct tb_tunnel *tunnel;
+	bool dropped = false;
+
+	list_for_each_entry(tunnel, &tcm->tunnel_list, list) {
+		if (!tb_tunnel_is_host_dp(tunnel) || !tb_dp_host_drop_relink_up(tunnel))
+			continue;
+		tb_tunnel_info(tunnel, "another DP tunnel is wanted: kept at up to %u Mb/s per lane\n",
+			       TB_DP_HOST_RATE_SHARED);
+		dropped = true;
+	}
+	if (!dropped)
+		return;
+	if (!tcm->dp_relink_deferred && cancel_delayed_work(&tcm->dp_relink_work))
+		tb_domain_put(tb);
+	tb_recalc_estimated_bandwidth(tb);
+}
+
+/*
+ * Run the re-link work (dp_relink_run) @delay_ms from now, and only once no
+ * system sleep transition is in progress. One domain reference for each
+ * queued execution of either work, as for dp_tunnel_work. Domain lock held.
+ */
+static void tb_dp_relink_arm(struct tb *tb, unsigned int delay_ms)
+{
+	struct tb_cm *tcm = tb_priv(tb);
+
+	lockdep_assert_held(&tb->lock);
+	if (tcm->stopping)
+		return;
+	tb_domain_get(tb);
+	if (mod_delayed_work(system_freezable_wq, &tcm->dp_relink_work,
+			     msecs_to_jiffies(delay_ms)))
+		tb_domain_put(tb);
+}
+
+/*
+ * TB_HOST_DP_SHARED_RATE: the one way into a re-link. Every DP tunnel the
+ * re-link machinery tears down and every one it sets up goes through here
+ * first, and is torn down or set up only between this returning true and
+ * tb_dp_relink_exit():
+ *  - the re-link to HBR2 for another tunnel (tb_dp_host_rate_limit());
+ *  - the re-link of the one left alone to a higher rate
+ *    (tb_dp_host_relink_up());
+ *  - a tunnel kept at its DPRX timeout whose re-link is not wanted any
+ *    more: the HBR2 fallback of a re-link up, or its teardown
+ *    (tb_dp_relink_kept());
+ *  - the pairing pass that sets up what one of those made room for, or
+ *    tore down and could not set up again (@dp_relink_pairing,
+ *    tb_dp_host_rate_limit() for tb_tunnel_dp()).
+ * True: no system sleep transition is in progress, and none starts until
+ * tb_dp_relink_exit() (tb_dp_relink_admit()). False: one is; nothing is
+ * torn down or set up, and the work stays recorded where it is (pairing
+ * deferred, @dp_relink_pairing, a kept tunnel, a re-link up mark). The
+ * re-link work, armed here, waits for the transition to end and does that
+ * work from the domain queue then (tb_dp_relink_run()); thaw, resume and
+ * complete arm it again (tb_dp_relink_replay()). Nests. Domain lock held.
+ */
+static bool tb_dp_relink_enter(struct tb *tb)
+{
+	struct tb_cm *tcm = tb_priv(tb);
+
+	lockdep_assert_held(&tb->lock);
+	if (!tcm->dp_relink_admitted && !tb_dp_relink_admit()) {
+		tb_dp_relink_arm(tb, 0);
+		return false;
+	}
+	tcm->dp_relink_admitted++;
+	return true;
+}
+
+static void tb_dp_relink_exit(struct tb *tb)
+{
+	struct tb_cm *tcm = tb_priv(tb);
+
+	lockdep_assert_held(&tb->lock);
+	if (!--tcm->dp_relink_admitted)
+		tb_dp_relink_done();
+}
+
+/*
+ * Tear @tunnel down and set it up again between the same adapters, at
+ * @rate_limit (Mb/s per lane) at most, because of @why. Its display sees an
+ * unplug and a plug. Only on the domain queue, so that the DPRX work of
+ * @tunnel is not running (the queue is ordered) and releases its paths when
+ * canceled; with the domain lock held and the re-link entered
+ * (tb_dp_relink_enter()). If it is not set up again, the pairing pass that
+ * tries again is part of the re-link (@dp_relink_pairing). The new tunnel,
+ * NULL if there is none.
+ */
+static struct tb_tunnel *tb_dp_host_relink(struct tb *tb, struct tb_tunnel *tunnel,
+					   u32 rate_limit, const char *why)
+{
+	struct tb_cm *tcm = tb_priv(tb);
+	struct tb_tunnel *relinked;
+	struct tb_port *in = tunnel->src_port;
+	struct tb_port *out = tunnel->dst_port;
+
+	if (WARN_ON(!tcm->dp_relink_admitted))
+		return NULL;
+	tb_tunnel_info(tunnel, "%s: re-linking at up to %u Mb/s per lane (was %u)\n",
+		       why, rate_limit, tunnel->host_rate);
+	tb_deactivate_and_free_tunnel(tunnel);
+	tb_recalc_estimated_bandwidth(tb);
+	relinked = tb_tunnel_one_dp(tb, in, out, rate_limit);
+	if (relinked)
+		return relinked;
+	/* Not at the higher rate: at the shared one, as before. */
+	if (rate_limit > TB_DP_HOST_RATE_SHARED) {
+		relinked = tb_tunnel_one_dp(tb, in, out, TB_DP_HOST_RATE_SHARED);
+		if (relinked) {
+			tb_port_warn(in, "DP tunnel set up again at up to %u Mb/s per lane\n",
+				     TB_DP_HOST_RATE_SHARED);
+			return relinked;
+		}
+		tcm->dp_host_hold_shared = true;
+	}
+	/* The adapters stay listed: pairing tries again, at the next event too. */
+	tb_port_warn(in, "DP tunnel not set up again, pairing again\n");
+	tcm->dp_relink_pairing = true;
+	tb_queue_dp_tunnels(tb);
+	return NULL;
+}
+
+/*
+ * TB_HOST_DP_SHARED_RATE: the link rate limit (Mb/s per lane) for the DP
+ * tunnels pairing sets up now from the host router's DP IN adapters: HBR3
+ * when one tunnel will be up, HBR2 when more will. A tunnel already up
+ * above HBR2 when more are wanted is set up again at HBR2 first, between
+ * the same adapters, so that the streams of the PHY share one rate. Not
+ * while system sleep is in progress: then 0, and the host router's DP IN
+ * adapters are paired once it is over (dp_relink_work), or at the next
+ * resume or thaw. 0 without the policy. A pass that pairs what a re-link
+ * made room for or could not set up again is part of that re-link
+ * (@dp_relink_pairing): it is entered here, and @relinking set for the
+ * caller to exit it (tb_dp_relink_exit()) after its last setup; or, during
+ * a transition, it is 0 too, and the HBR2 cap (@dp_host_hold_shared) is
+ * kept for the pass that pairs them then. Domain lock held.
+ */
+VISIBLE_IF_KUNIT u32 tb_dp_host_rate_limit(struct tb *tb, bool *relinking)
+{
+	struct tb_cm *tcm = tb_priv(tb);
+	struct tb_tunnel *tunnel, *above;
+	bool admitted, held, recovering = false;
+	enum tb_dp_relink action;
+	unsigned int up, want;
+	unsigned long calm;
+
+	*relinking = false;
+	if (!tb_dp_host_shares_rate(tb))
+		return 0;
+	/* Decided again now: held below only if still needed. */
+	held = tcm->dp_relink_held;
+	tcm->dp_relink_held = false;
+	tb_dp_relink_kept(tb, false);
+	up = tb_dp_host_tunnels(tb, NULL);
+	want = up + tb_dp_host_free_pairs(tb);
+	/*
+	 * Another one comes: the one alone is not re-linked to a higher rate,
+	 * and counts at HBR2 for the new one's bandwidth.
+	 */
+	if (want > up) {
+		tb_dp_host_cancel_relink_up(tb);
+		recovering = tcm->dp_host_hold_shared;
+	}
+
+	/* Each round sets one tunnel up again at HBR2 at most. */
+	for (;;) {
+		above = NULL;
+		list_for_each_entry(tunnel, &tcm->tunnel_list, list) {
+			if (tb_tunnel_is_host_dp(tunnel) &&
+			    tunnel->host_rate > TB_DP_HOST_RATE_SHARED) {
+				above = tunnel;
+				break;
+			}
+		}
+		if (!above)
+			break;
+
+		/*
+		 * Not while system sleep is in progress: then WAIT. Not
+		 * wanted any more: pairing deferred for it, if any, is over
+		 * once no transition is in progress.
+		 */
+		action = tb_dp_relink_down(above->host_rate, want, false);
+		admitted = action == TB_DP_RELINK_NOW && tb_dp_relink_enter(tb);
+		if (action == TB_DP_RELINK_NOW && !admitted)
+			action = TB_DP_RELINK_WAIT;
+		else if (action == TB_DP_RELINK_NONE && tb_dp_pm_open())
+			tcm->dp_relink_deferred = false;
+		action = tb_dp_relink_settle_tunnel(above, action);
+		if (action == TB_DP_RELINK_NOW) {
+			/* Soon after a re-link up: back off the next one. */
+			calm = tcm->dp_relinked_at + msecs_to_jiffies(TB_DP_RELINK_CALM_MS);
+			tcm->dp_relink_delay = tb_dp_relink_backoff(tcm->dp_relink_delay,
+								    time_before(jiffies, calm));
+			tb_dp_host_relink(tb, above, TB_DP_HOST_RATE_SHARED,
+					  "another DP tunnel is wanted");
+			/* Pairing what it made room for is part of it. */
+			tcm->dp_relink_pairing = true;
+		}
+		if (admitted) {
+			tb_dp_relink_exit(tb);
+			tcm->dp_relink_deferred = false;
+		}
+		if (action == TB_DP_RELINK_NONE)
+			break;
+		if (action == TB_DP_RELINK_HOLD) {
+			if (!held)
+				tb_tunnel_info(above, "another DP tunnel is wanted: re-linking once its display has read its DPRX\n");
+			/* Decided again from tb_dp_relink_unhold(). */
+			tcm->dp_relink_held = true;
+			return 0;
+		}
+		if (action == TB_DP_RELINK_WAIT) {
+			if (!tcm->dp_relink_deferred)
+				tb_tunnel_info(above, "another DP tunnel is wanted during system sleep, re-linking after it\n");
+			/* Replayed by dp_relink_work, and at resume or thaw. */
+			tcm->dp_relink_deferred = true;
+			tcm->dp_tunnel_pending = true;
+			tb_dp_relink_arm(tb, 0);
+			return 0;
+		}
+	}
+	/*
+	 * This pass pairs what a re-link made room for or could not set up
+	 * again: entered through its last setup, or not at all, the HBR2 cap
+	 * kept for the pass that pairs them once the re-link work runs.
+	 */
+	if (tcm->dp_relink_pairing) {
+		if (!tb_dp_relink_enter(tb))
+			return 0;
+		tcm->dp_relink_pairing = false;
+		*relinking = true;
+	}
+	if (recovering)
+		tcm->dp_host_hold_shared = false;
+	return tb_dp_host_rate_after(want, recovering);
+}
+
+/*
+ * TB_HOST_DP_SHARED_RATE: a hot unplug took DP tunnels from the host
+ * router's DP IN adapters (@before were up). The one left alone below the
+ * rate it could get is set up again at that rate once the debounce
+ * (dp_relink_delay) is over, unless another one comes by then, so that an
+ * unplug and replug or a retraining does not cause a re-link. Until it is
+ * set up again, it keeps its HBR2 cap and is counted at HBR2. Nothing is
+ * marked during a system sleep transition. Domain lock held.
+ */
+VISIBLE_IF_KUNIT void tb_dp_host_tunnel_gone(struct tb *tb, unsigned int before)
+{
+	struct tb_cm *tcm = tb_priv(tb);
+	struct tb_tunnel *tunnel = NULL;
+	unsigned int up;
+
+	if (!tb_dp_host_shares_rate(tb))
+		return;
+	up = tb_dp_host_tunnels(tb, &tunnel);
+	if (!tunnel || up >= before ||
+	    !tb_dp_relink_up_wanted(up, tunnel->host_rate, tunnel->host_max_rate,
+				    !tb_dp_pm_open()))
+		return;
+
+	tunnel->host_relink = true;
+	tcm->dp_relink_due = jiffies + msecs_to_jiffies(tcm->dp_relink_delay);
+	tb_tunnel_info(tunnel, "alone at %u Mb/s per lane: re-linking at up to %u in %u ms if no other DP tunnel comes\n",
+		       tunnel->host_rate, min(tunnel->host_max_rate, TB_DP_HOST_RATE_ALONE),
+		       tcm->dp_relink_delay);
+	tb_dp_relink_arm(tb, tcm->dp_relink_delay);
+}
+
+/* A host DP tunnel waits for its re-link to a higher rate. */
+static bool tb_dp_host_relink_marked(struct tb *tb)
+{
+	struct tb_cm *tcm = tb_priv(tb);
+	struct tb_tunnel *tunnel;
+
+	list_for_each_entry(tunnel, &tcm->tunnel_list, list)
+		if (tb_tunnel_is_host_dp(tunnel) && tunnel->host_relink)
+			return true;
+	return false;
+}
+
+/*
+ * The debounced part of tb_dp_host_tunnel_gone(), from dp_relink_run on the
+ * domain queue. Domain lock held.
+ */
+static void tb_dp_host_relink_up(struct tb *tb)
+{
+	struct tb_cm *tcm = tb_priv(tb);
+	struct tb_tunnel *tunnel = NULL, *relinked;
+	enum tb_dp_relink action;
+	unsigned int up;
+	bool admitted;
+	long left;
+
+	/* Decided again now: held below only if still needed. */
+	tcm->dp_relink_up_held = false;
+	if (!tb_dp_host_relink_marked(tb))
+		return;
+	up = tb_dp_host_tunnels(tb, &tunnel);
+
+	action = tb_dp_relink_up(tunnel->host_relink, up, tunnel->host_rate,
+				 tunnel->host_max_rate, tb_dp_host_free_pairs(tb) > 0,
+				 false, jiffies, tcm->dp_relink_due);
+	/* Not while system sleep is in progress: then WAIT. */
+	admitted = action == TB_DP_RELINK_NOW && tb_dp_relink_enter(tb);
+	if (action == TB_DP_RELINK_NOW && !admitted)
+		action = TB_DP_RELINK_WAIT;
+	action = tb_dp_relink_settle_tunnel(tunnel, action);
+	switch (action) {
+	case TB_DP_RELINK_NONE:
+		tb_dbg(tb, "DP tunnel re-link to a higher rate not needed any more\n");
+		tb_dp_host_clear_relink(tb);
+		break;
+	case TB_DP_RELINK_WAIT:
+		left = (long)(tcm->dp_relink_due - jiffies);
+		tb_dp_relink_arm(tb, left > 0 ? jiffies_to_msecs(left) : TB_DP_RELINK_POLL_MS);
+		break;
+	case TB_DP_RELINK_NOW:
+		tunnel->host_relink = false;
+		tcm->dp_relinked_at = jiffies;
+		relinked = tb_dp_host_relink(tb, tunnel, TB_DP_HOST_RATE_ALONE,
+					     "alone on the host router");
+		/* Set up at HBR2 again if it does not come up at this rate. */
+		if (relinked && relinked->host_rate_limit > TB_DP_HOST_RATE_SHARED)
+			relinked->host_relinked_up = true;
+		break;
+	case TB_DP_RELINK_HOLD:
+		/* Decided again from tb_dp_relink_unhold(), the debounce kept. */
+		tb_tunnel_dbg(tunnel, "re-link to a higher rate once its display has read its DPRX\n");
+		tcm->dp_relink_up_held = true;
+		break;
+	}
+	if (admitted)
+		tb_dp_relink_exit(tb);
+}
+
+/* A host DP tunnel is kept for its re-link (tb_dp_relink_kept()). */
+static bool tb_dp_host_relink_kept(struct tb *tb)
+{
+	struct tb_cm *tcm = tb_priv(tb);
+	struct tb_tunnel *tunnel;
+
+	list_for_each_entry(tunnel, &tcm->tunnel_list, list)
+		if (tunnel->host_relink_kept)
+			return true;
+	return false;
+}
+
+/*
+ * Replays a re-link that waited (any work tb_dp_relink_enter() left
+ * recorded), at resume and runtime resume. Domain lock held.
+ */
+static void tb_dp_relink_replay(struct tb *tb)
+{
+	struct tb_cm *tcm = tb_priv(tb);
+
+	if (tcm->dp_relink_deferred || tcm->dp_relink_pairing ||
+	    tb_dp_host_relink_marked(tb) || tb_dp_host_relink_kept(tb))
+		tb_dp_relink_arm(tb, 0);
+}
+
+/*
+ * Pairing runs again from the domain queue, behind the DPRX work that asks
+ * for it, so that a tunnel torn down there has released its paths. The
+ * request is recorded even while hotplug is stopped for system sleep
+ * (tb_freeze_noirq()), for thaw, resume and complete to replay; not once
+ * the domain is stopping. Domain lock held.
+ */
+static void tb_dp_relink_pair_again(struct tb *tb)
+{
+	struct tb_cm *tcm = tb_priv(tb);
+
+	lockdep_assert_held(&tb->lock);
+	if (!tcm->stopping)
+		tcm->dp_tunnel_pending = true;
+	tb_queue_dp_tunnels(tb);
+}
+
+/*
+ * A host DP tunnel's activation is over (its DPRX read done, timed out or
+ * given up), or the host waits for a display pipeline for it with no
+ * attempt to hand it to a display under way: no display reads its DPRX.
+ * The re-links held for one (TB_DP_RELINK_HOLD) are decided again, by
+ * pairing (tb_dp_relink_pair_again()) and by the re-link work. Domain lock
+ * held.
+ */
+static void tb_dp_relink_unhold(struct tb *tb)
+{
+	struct tb_cm *tcm = tb_priv(tb);
+
+	lockdep_assert_held(&tb->lock);
+	if (tcm->dp_relink_held) {
+		tcm->dp_relink_held = false;
+		tb_dp_relink_pair_again(tb);
+	}
+	if (tcm->dp_relink_up_held) {
+		tcm->dp_relink_up_held = false;
+		tb_dp_relink_replay(tb);
+	}
 }
 
 static void tb_tunnel_dp(struct tb *tb)
 {
 	struct tb_cm *tcm = tb_priv(tb);
 	struct tb_port *port, *in, *out;
+	bool host_waits, relinking;
+	u32 rate_limit;
 
 	if (!tb_acpi_may_tunnel_dp()) {
 		tb_dbg(tb, "DP tunneling disabled, not creating tunnel\n");
 		return;
 	}
+
+	/*
+	 * Under TB_HOST_DP_SHARED_RATE: may set a tunnel up again first. A
+	 * pass that is part of a re-link (@relinking) holds its admission
+	 * through its last setup.
+	 */
+	rate_limit = tb_dp_host_rate_limit(tb, &relinking);
+	host_waits = tb_dp_host_shares_rate(tb) && !rate_limit;
 
 	/*
 	 * Find pair of inactive DP IN and DP OUT adapters and then
@@ -2165,15 +3178,22 @@ static void tb_tunnel_dp(struct tb *tb)
 		in = port;
 		tb_port_dbg(in, "DP IN available\n");
 
+		if (host_waits && tb_port_is_apple_host_dpin(in)) {
+			tb_port_dbg(in, "waiting for a DP tunnel re-link\n");
+			continue;
+		}
+
 		out = tb_find_dp_out(tb, port);
 		if (out)
-			tb_tunnel_one_dp(tb, in, out);
+			tb_tunnel_one_dp(tb, in, out, rate_limit);
 		else
 			tb_port_dbg(in, "no suitable DP OUT adapter available, not tunneling\n");
 	}
 
 	if (!in)
 		tb_dbg(tb, "no suitable DP IN adapter available, not tunneling\n");
+	if (relinking)
+		tb_dp_relink_exit(tb);
 }
 
 static void tb_enter_redrive(struct tb_port *port)
@@ -2250,6 +3270,133 @@ static void tb_switch_exit_redrive(struct tb_switch *sw)
 	}
 }
 
+/*
+ * A failed DPRX callback can retire the list's tunnel reference while its
+ * worker still owns the paths. Pairing here, on the same ordered domain
+ * queue, waits until that worker returns and drops its reference, releasing
+ * the old fixed HopIDs. Keep only the domain, never an unplugged port.
+ */
+static void tb_dp_tunnel_work(struct work_struct *work)
+{
+	struct tb_cm *tcm = container_of(work, struct tb_cm, dp_tunnel_work);
+	struct tb *tb = tcm_to_tb(tcm);
+	int ret;
+
+	/* Domain removal drains this queue before unregistering the domain. */
+	if (!READ_ONCE(tcm->hotplug_active))
+		goto put_domain;
+
+	/* Runtime resume can acquire the domain lock, so do it first. */
+	ret = pm_runtime_resume_and_get(&tb->dev);
+	if (ret < 0)
+		goto put_domain;
+
+	mutex_lock(&tb->lock);
+	if (tcm->hotplug_active && tb->root_switch) {
+		tcm->dp_tunnel_pending = false;
+		tb_dp_relink_kept(tb, true);
+		tb_tunnel_dp(tb);
+	}
+	mutex_unlock(&tb->lock);
+
+	pm_runtime_mark_last_busy(&tb->dev);
+	pm_runtime_put_autosuspend(&tb->dev);
+put_domain:
+	tb_domain_put(tb);
+}
+
+/*
+ * The timer and gate of the re-link work, on the freezable queue: it does
+ * not run while tasks are frozen, and hands dp_relink_run to the domain
+ * queue only while no system sleep transition is in progress.
+ */
+static void tb_dp_relink_work(struct work_struct *work)
+{
+	struct tb_cm *tcm = container_of(to_delayed_work(work), struct tb_cm,
+					 dp_relink_work);
+	struct tb *tb = tcm_to_tb(tcm);
+
+	mutex_lock(&tb->lock);
+	if (!tcm->stopping) {
+		if (!tb_dp_pm_open()) {
+			tb_dp_relink_arm(tb, TB_DP_RELINK_POLL_MS);
+		} else {
+			tb_domain_get(tb);
+			if (!queue_work(tb->wq, &tcm->dp_relink_run))
+				tb_domain_put(tb);
+		}
+	}
+	mutex_unlock(&tb->lock);
+	tb_domain_put(tb);
+}
+
+/*
+ * Pairing that waited for system sleep to end, see tb_dp_host_rate_limit(),
+ * and the debounced re-link of tb_dp_host_tunnel_gone(). On the domain
+ * queue: behind DPRX and teardown work queued before it, so a tunnel torn
+ * down there has released its paths.
+ */
+static void tb_dp_relink_run(struct work_struct *work)
+{
+	struct tb_cm *tcm = container_of(work, struct tb_cm, dp_relink_run);
+	struct tb *tb = tcm_to_tb(tcm);
+	unsigned int delay;
+	int ret;
+
+	/* Runtime resume can acquire the domain lock, so do it first. */
+	ret = pm_runtime_resume_and_get(&tb->dev);
+
+	mutex_lock(&tb->lock);
+	if (tcm->stopping || !tb->root_switch)
+		goto unlock;
+	if (ret < 0) {
+		/* A few more tries; then the next resume, thaw or plug event. */
+		delay = tb_dp_relink_retry_delay(tcm->dp_relink_tries++);
+		if (delay)
+			tb_dp_relink_arm(tb, delay);
+		else
+			tb_dbg(tb, "DP re-link waits for the next event: runtime resume failed: %d\n",
+			       ret);
+		goto unlock;
+	}
+	tcm->dp_relink_tries = 0;
+	if (tcm->hotplug_active)
+		tb_dp_relink_kept(tb, true);
+	if (tcm->hotplug_active && (tcm->dp_relink_deferred || tcm->dp_relink_pairing)) {
+		tb_dbg(tb, "system sleep over, pairing DP resources\n");
+		tcm->dp_tunnel_pending = false;
+		/* Checks the gate again, and defers again if it is closed. */
+		tb_tunnel_dp(tb);
+	}
+	if (tcm->hotplug_active)
+		tb_dp_host_relink_up(tb);
+unlock:
+	mutex_unlock(&tb->lock);
+
+	if (ret >= 0) {
+		pm_runtime_mark_last_busy(&tb->dev);
+		pm_runtime_put_autosuspend(&tb->dev);
+	}
+	tb_domain_put(tb);
+}
+
+static void tb_queue_dp_tunnels(struct tb *tb)
+{
+	struct tb_cm *tcm = tb_priv(tb);
+
+	lockdep_assert_held(&tb->lock);
+	if (!tcm->hotplug_active)
+		return;
+
+	/* An inactive worker leaves this set for thaw or resume. */
+	tcm->dp_tunnel_pending = true;
+
+	/* One reference for each queued execution; coalescing adds none. */
+	tb_domain_get(tb);
+	if (!queue_work(tb->wq, &tcm->dp_tunnel_work))
+		tb_domain_put(tb);
+}
+
 static void tb_dp_resource_unavailable(struct tb *tb, struct tb_port *port,
 				       const char *reason)
 {
@@ -2278,7 +3425,7 @@ static void tb_dp_resource_unavailable(struct tb *tb, struct tb_port *port,
 	 * to create another tunnel.
 	 */
 	tb_recalc_estimated_bandwidth(tb);
-	tb_tunnel_dp(tb);
+	tb_queue_dp_tunnels(tb);
 }
 
 static void tb_dp_resource_available(struct tb *tb, struct tb_port *port)
@@ -2401,11 +3548,21 @@ static int tb_approve_xdomain_paths(struct tb *tb, struct tb_xdomain *xd,
 	struct tb_switch *sw;
 	int ret;
 
+	mutex_lock(&tb->lock);
+
+	/*
+	 * A service driver can still ask for paths after the XDomain was
+	 * unplugged or while the domain is being stopped, when the router
+	 * may already be gone and tb->root_switch is NULL.
+	 */
+	if (xd->is_unplugged || !tb->root_switch) {
+		mutex_unlock(&tb->lock);
+		return -ENODEV;
+	}
+
 	sw = tb_to_switch(xd->dev.parent);
 	dst_port = tb_port_at(xd->route, sw);
 	nhi_port = tb_switch_find_port(tb->root_switch, TB_TYPE_NHI);
-
-	mutex_lock(&tb->lock);
 
 	/*
 	 * When tunneling DMA paths the link should not enter CL states
@@ -2488,6 +3645,15 @@ static int tb_disconnect_xdomain_paths(struct tb *tb, struct tb_xdomain *xd,
 
 /* hotplug handling */
 
+/* The partner on a host router lane adapter went away */
+static void tb_host_link_lost(struct tb *tb, struct tb_port *port)
+{
+	if (tb_route(port->sw) || !tb_port_is_null(port))
+		return;
+	if (tb->nhi->ops && tb->nhi->ops->link_lost)
+		tb->nhi->ops->link_lost(tb->nhi);
+}
+
 /*
  * tb_handle_hotplug() - handle hotplug event
  *
@@ -2531,6 +3697,8 @@ static void tb_handle_hotplug(struct work_struct *work)
 	pm_runtime_get_sync(&sw->dev);
 
 	if (ev->unplug) {
+		unsigned int dp_up = tb_dp_host_tunnels(tb, NULL);
+
 		tb_retimer_remove_all(port);
 
 		if (tb_port_has_remote(port)) {
@@ -2549,6 +3717,8 @@ static void tb_handle_hotplug(struct work_struct *work)
 			/* Maybe we can create another DP tunnel */
 			tb_recalc_estimated_bandwidth(tb);
 			tb_tunnel_dp(tb);
+			tb_dp_host_tunnel_gone(tb, dp_up);
+			tb_host_link_lost(tb, port);
 		} else if (port->xdomain) {
 			struct tb_xdomain *xd = tb_xdomain_get(port->xdomain);
 
@@ -2566,14 +3736,20 @@ static void tb_handle_hotplug(struct work_struct *work)
 			__tb_disconnect_xdomain_paths(tb, xd, -1, -1, -1, -1);
 			tb_xdomain_put(xd);
 			tb_port_unconfigure_xdomain(port);
+			tb_host_link_lost(tb, port);
 		} else if (tb_port_is_dpout(port) || tb_port_is_dpin(port)) {
 			tb_dp_resource_unavailable(tb, port, "adapter unplug");
+			/* A display went: the DP tunnel left may take a higher rate. */
+			if (tb_port_is_dpout(port))
+				tb_dp_host_tunnel_gone(tb, dp_up);
 		} else if (!port->port) {
 			tb_sw_dbg(sw, "xHCI disconnect request\n");
 			tb_switch_xhci_disconnect(sw);
 		} else {
 			tb_port_dbg(port,
-				   "got unplug event for disconnected port, ignoring\n");
+				   "got unplug event for disconnected port\n");
+			/* Link training can fail before a peer is discovered. */
+			tb_host_link_lost(tb, port);
 		}
 	} else if (port->remote) {
 		tb_port_dbg(port, "got plug event for connected port, ignoring\n");
@@ -2599,8 +3775,13 @@ put_sw:
 out:
 	mutex_unlock(&tb->lock);
 
+	tb_domain_unregister_unplugged_xdomains(tb);
+
 	pm_runtime_mark_last_busy(&tb->dev);
 	pm_runtime_put_autosuspend(&tb->dev);
+
+	/* Undo the refcount increased in tb_queue_hotplug() */
+	tb_domain_put(tb);
 
 	kfree(ev);
 }
@@ -2826,6 +4007,12 @@ static void tb_handle_dp_bandwidth_request(struct work_struct *work)
 		goto unlock;
 	}
 
+	if (ev->port > sw->config.max_port_number) {
+		tb_warn(tb, "bandwidth request from non-existent adapter %llx:%u\n",
+			ev->route, ev->port);
+		goto put_sw;
+	}
+
 	in = &sw->ports[ev->port];
 	if (!tb_port_is_dpin(in)) {
 		tb_port_warn(in, "bandwidth request to non-DP IN adapter\n");
@@ -2919,6 +4106,9 @@ static void tb_handle_dp_bandwidth_request(struct work_struct *work)
 
 		/* Update other clients about the allocation change */
 		tb_recalc_estimated_bandwidth(tb);
+
+		tb_dbg(tb, "checking if more DP tunnels can be established now\n");
+		tb_tunnel_dp(tb);
 	}
 
 put_sw:
@@ -3007,31 +4197,104 @@ static void tb_handle_event(struct tb *tb, enum tb_cfg_pkg_type type,
 	tb_queue_hotplug(tb, route, pkg->port, pkg->unplug);
 }
 
+/* Called before the freezer. Close discovery and inspect in one transaction. */
+int tb_apple_sleep_quiesce(struct tb *tb)
+{
+	struct tb_cm *tcm = tb_priv(tb);
+	struct tb_port *port;
+	struct tb_tunnel *tunnel;
+
+	if (!tb->root_switch || !tb->cm_ops)
+		return -EBUSY;
+	scoped_guard(mutex, &tb->lock) {
+		tb_switch_for_each_port(tb->root_switch, port)
+			if (port->remote)
+				return -EBUSY;
+		list_for_each_entry(tunnel, &tcm->tunnel_list, list)
+			if (!tb_tunnel_is_dma(tunnel))
+				return -EBUSY;
+		tcm->hotplug_active = false;
+	}
+	/* No topology worker can now publish a router after the inspection. */
+	flush_workqueue(tb->wq);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(tb_apple_sleep_quiesce);
+
 static void tb_stop(struct tb *tb)
 {
 	struct tb_cm *tcm = tb_priv(tb);
+	struct tb_nhi *nhi = tb->nhi;
 	struct tb_tunnel *tunnel;
+	struct tb_port *port;
 	struct tb_tunnel *n;
 
+	/* Exclude hotplug, runtime PM and removal while the lock is dropped. */
+	tcm->stopping = true;
+	tcm->hotplug_active = false;
 	cancel_delayed_work(&tcm->remove_work);
+	if (cancel_delayed_work(&tcm->dp_relink_work))
+		tb_domain_put(tb);
+	if (cancel_work(&tcm->dp_relink_run))
+		tb_domain_put(tb);
+	list_for_each_entry(tunnel, &tcm->tunnel_list, list) {
+		if (tb_tunnel_is_dp(tunnel))
+			tb_dp_tunnel_cancel_dprx(tunnel);
+	}
+	/* 7.2 callbacks take tb->lock; drain before releasing any router ports. */
+	mutex_unlock(&tb->lock);
+	flush_workqueue(tb->wq);
+	mutex_lock(&tb->lock);
+
 	/* tunnels are only present after everything has been initialized */
 	list_for_each_entry_safe(tunnel, n, &tcm->tunnel_list, list) {
 		/*
-		 * DMA tunnels require the driver to be functional so we
-		 * tear them down. Other protocol tunnels can be left
-		 * intact.
+		 * Tell the host glue a DP tunnel is going away before its
+		 * adapters or domain stop, even while DPRX activation is still
+		 * in progress: tb_tunnel_dp() already announced it on
+		 * -EINPROGRESS.
 		 */
-		if (tb_tunnel_is_dma(tunnel))
+		if (tb_tunnel_is_dp(tunnel))
+			tb_dp_tunnel_notify(tunnel, false);
+		/*
+		 * DMA tunnels and DP tunnels which are not yet active require
+		 * the driver to be functional so we tear them down.
+		 * Other protocol tunnels can be left intact.
+		 */
+		if (tb_tunnel_is_dma(tunnel) ||
+		    (tb_tunnel_is_dp(tunnel) && !tb_tunnel_is_active(tunnel)))
 			tb_tunnel_deactivate(tunnel);
 		/* the host side of a DP tunnel goes away with us */
-		else if (tb_tunnel_is_dp(tunnel)) {
-			tb_dp_tunnel_notify(tunnel, false);
+		else if (tb_tunnel_is_dp(tunnel))
 			tb_dp_tunnel_deactivate_host(tunnel);
-		}
+		/* and that of a USB3 tunnel, while the host router still runs */
+		else if (tb_tunnel_is_usb3(tunnel))
+			tb_usb3_tunnel_deactivate_host(tunnel);
 		tb_tunnel_put(tunnel);
 	}
+	/*
+	 * Signal disconnect to connected devices before the router tree is
+	 * removed below. A Thunderbolt 3 device directly connected to a USB4
+	 * host otherwise never receives a disconnect indication, leaving
+	 * firmware to poll the dead link for up to ~60 s which on some
+	 * platforms turns the shutdown into a warm reset. Asserting
+	 * PORT_CS_19.DPR drives SBTX low (USB4 spec section 6.9) so the device
+	 * detects SBRX low and goes to Uninitialized Unplugged immediately.
+	 */
+	if (nhi->host_reset) {
+		tb_switch_for_each_port(tb->root_switch, port) {
+			if (!tb_port_is_null(port) || !tb_port_has_remote(port))
+				continue;
+			if (tb_switch_is_usb4(port->remote->sw))
+				continue;
+			if (tb_port_reset(port))
+				tb_port_dbg(port, "downstream port reset failed, continuing\n");
+		}
+	}
 	tb_switch_remove(tb->root_switch);
+	tb->root_switch = NULL;
 	tcm->hotplug_active = false; /* signal tb_handle_hotplug to quit */
+	tcm->dp_tunnel_pending = false;
 }
 
 static void tb_deinit(struct tb *tb)
@@ -3042,6 +4305,11 @@ static void tb_deinit(struct tb *tb)
 	/* Cancel all the release bandwidth workers */
 	for (i = 0; i < ARRAY_SIZE(tcm->groups); i++)
 		cancel_delayed_work_sync(&tcm->groups[i].release_work);
+	/* Stopped: nothing queues them again. */
+	if (cancel_delayed_work_sync(&tcm->dp_relink_work))
+		tb_domain_put(tb);
+	if (cancel_work_sync(&tcm->dp_relink_run))
+		tb_domain_put(tb);
 }
 
 static int tb_scan_finalize_switch(struct device *dev, void *data)
@@ -3073,7 +4341,8 @@ static int tb_start(struct tb *tb, bool reset)
 
 	tb->root_switch = tb_switch_alloc(tb, &tb->dev, 0);
 	if (IS_ERR(tb->root_switch))
-		return PTR_ERR(tb->root_switch);
+		return dev_err_probe(tb->nhi->dev, PTR_ERR(tb->root_switch),
+				     "failed to allocate host router\n");
 
 	/*
 	 * ICM firmware upgrade needs running firmware and in native
@@ -3101,27 +4370,33 @@ static int tb_start(struct tb *tb, bool reset)
 	 * on these machines.
 	 */
 	tb->root_switch->no_usb3_bw_alloc = tb->nhi->quirks & QUIRK_NO_USB3_BW_ALLOC;
+	if (tb->nhi->quirks & QUIRK_NO_HOST_CLX) {
+		tb->root_switch->quirks |= QUIRK_NO_CLX;
+		tb_sw_dbg(tb->root_switch, "disabling CL states\n");
+	}
 
 	ret = tb_switch_configure(tb->root_switch);
 	if (ret) {
 		tb_switch_put(tb->root_switch);
-		return ret;
+		return dev_err_probe(tb->nhi->dev, ret, "failed to configure host router\n");
 	}
 
 	/* Announce the switch to the world */
 	ret = tb_switch_add(tb->root_switch);
 	if (ret) {
 		tb_switch_put(tb->root_switch);
-		return ret;
+		return dev_err_probe(tb->nhi->dev, ret, "failed to add host router\n");
 	}
 
 	/*
 	 * To support highest CLx state, we set host router's TMU to
 	 * Normal mode.
 	 */
-	tb_switch_tmu_configure(tb->root_switch, TB_SWITCH_TMU_MODE_LOWRES);
-	/* Enable TMU if it is off */
-	tb_switch_tmu_enable(tb->root_switch);
+	if (!tb_switch_tmu_host_managed(tb->root_switch)) {
+		tb_switch_tmu_configure(tb->root_switch, TB_SWITCH_TMU_MODE_LOWRES);
+		/* Enable TMU if it is off */
+		tb_switch_tmu_enable(tb->root_switch);
+	}
 
 	/*
 	 * Boot firmware might have created tunnels of its own. Since we
@@ -3161,6 +4436,27 @@ static int tb_start(struct tb *tb, bool reset)
 	return 0;
 }
 
+/*
+ * Whether a DP tunnel from an Apple host router's DP IN adapter (an external
+ * display through a dock) is up. Takes the domain lock.
+ */
+bool tb_has_apple_host_dp_tunnel(struct tb *tb)
+{
+	struct tb_cm *tcm = tb_priv(tb);
+	struct tb_tunnel *tunnel;
+	bool found = false;
+
+	mutex_lock(&tb->lock);
+	list_for_each_entry(tunnel, &tcm->tunnel_list, list)
+		if (tb_tunnel_is_dp(tunnel) && tb_port_is_apple_host_dpin(tunnel->src_port)) {
+			found = true;
+			break;
+		}
+	mutex_unlock(&tb->lock);
+	return found;
+}
+EXPORT_SYMBOL_FOR_MODULES(tb_has_apple_host_dp_tunnel, "thunderbolt_apple");
+
 static int tb_suspend_noirq(struct tb *tb)
 {
 	struct tb_cm *tcm = tb_priv(tb);
@@ -3196,6 +4492,10 @@ static void tb_restore_children(struct tb_switch *sw)
 
 	tb_switch_configuration_valid(sw);
 
+	/* TEST (J714s): then the link's PM roles, where macOS gives them after a wake. */
+	if (tb_switch_cio_pm_roles(sw))
+		tb_sw_warn(sw, "failed to restore the PM roles of its link\n");
+
 	tb_switch_for_each_port(sw, port) {
 		if (!tb_port_has_remote(port) && !port->xdomain)
 			continue;
@@ -3210,6 +4510,31 @@ static void tb_restore_children(struct tb_switch *sw)
 			tb_port_configure_xdomain(port, port->xdomain);
 		}
 	}
+}
+
+static void tb_free_unplugged_xdomains(struct tb_switch *sw)
+{
+	struct tb_port *port;
+
+	tb_switch_for_each_port(sw, port) {
+		if (tb_is_upstream_port(port))
+			continue;
+		if (port->xdomain && port->xdomain->is_unplugged) {
+			tb_retimer_remove_all(port);
+			tb_xdomain_remove(port->xdomain);
+			tb_port_unconfigure_xdomain(port);
+			port->xdomain = NULL;
+		} else if (port->remote) {
+			tb_free_unplugged_xdomains(port->remote->sw);
+		}
+	}
+}
+
+static void tb_resume_cleanup(struct tb *tb)
+{
+	tb_free_invalid_tunnels(tb);
+	tb_free_unplugged_children(tb->root_switch);
+	tb_free_unplugged_xdomains(tb->root_switch);
 }
 
 static int tb_resume_noirq(struct tb *tb)
@@ -3229,8 +4554,7 @@ static int tb_resume_noirq(struct tb *tb)
 		tb_switch_reset(tb->root_switch);
 
 	tb_switch_resume(tb->root_switch, false);
-	tb_free_invalid_tunnels(tb);
-	tb_free_unplugged_children(tb->root_switch);
+	tb_resume_cleanup(tb);
 	tb_restore_children(tb->root_switch);
 
 	/*
@@ -3278,32 +4602,14 @@ out:
 	tb_switch_enter_redrive(tb->root_switch);
 	 /* Allow tb_handle_hotplug to progress events */
 	tcm->hotplug_active = true;
+	if (tcm->dp_tunnel_pending)
+		tb_queue_dp_tunnels(tb);
 	tb_dbg(tb, "resume finished\n");
 
 	return 0;
 }
 
-static int tb_free_unplugged_xdomains(struct tb_switch *sw)
-{
-	struct tb_port *port;
-	int ret = 0;
-
-	tb_switch_for_each_port(sw, port) {
-		if (tb_is_upstream_port(port))
-			continue;
-		if (port->xdomain && port->xdomain->is_unplugged) {
-			tb_retimer_remove_all(port);
-			tb_xdomain_remove(port->xdomain);
-			tb_port_unconfigure_xdomain(port);
-			port->xdomain = NULL;
-			ret++;
-		} else if (port->remote) {
-			ret += tb_free_unplugged_xdomains(port->remote->sw);
-		}
-	}
-
-	return ret;
-}
+#include "tb-cio-sleep.c"
 
 static int tb_freeze_noirq(struct tb *tb)
 {
@@ -3318,6 +4624,8 @@ static int tb_thaw_noirq(struct tb *tb)
 	struct tb_cm *tcm = tb_priv(tb);
 
 	tcm->hotplug_active = true;
+	if (tcm->dp_tunnel_pending)
+		tb_queue_dp_tunnels(tb);
 	return 0;
 }
 
@@ -3360,23 +4668,43 @@ static void tb_restore_dp_resources(struct tb_switch *sw)
 
 static void tb_complete(struct tb *tb)
 {
+	struct tb_cm *tcm = tb_priv(tb);
+	bool rescan = false;
+
+	scoped_guard(mutex, &tb->lock) {
+		if (tcm->resume_cleanup_pending) {
+			tb_resume_cleanup(tb);
+			tcm->resume_cleanup_pending = false;
+			tcm->hotplug_active = true;
+			rescan = true;
+		}
+	}
+
 	/*
-	 * Release any unplugged XDomains and if there is a case where
+	 * Unregister unplugged XDomains and if there is a case where
 	 * another domain is swapped in place of unplugged XDomain we
 	 * need to run another rescan.
 	 */
-	mutex_lock(&tb->lock);
-	if (tb_free_unplugged_xdomains(tb->root_switch))
-		tb_scan_switch(tb->root_switch);
+	if (tb_domain_unregister_unplugged_xdomains(tb) || rescan) {
+		scoped_guard(mutex, &tb->lock)
+			tb_scan_switch(tb->root_switch);
+	}
+
 	/*
 	 * Routers kept awake through system sleep send no plug events for
 	 * the DP resources released at suspend, so pair them up again here.
 	 */
+	guard(mutex)(&tb->lock);
 	if (tb->nhi->quirks & QUIRK_NO_SYSTEM_SLEEP) {
 		tb_restore_dp_resources(tb->root_switch);
+		tcm->dp_tunnel_pending = false;
 		tb_tunnel_dp(tb);
 	}
-	mutex_unlock(&tb->lock);
+
+	/* A noirq replay may have failed while runtime PM was disabled. */
+	if (tcm->dp_tunnel_pending)
+		tb_queue_dp_tunnels(tb);
+	tb_dp_relink_replay(tb);
 }
 
 static int tb_runtime_suspend(struct tb *tb)
@@ -3384,6 +4712,10 @@ static int tb_runtime_suspend(struct tb *tb)
 	struct tb_cm *tcm = tb_priv(tb);
 
 	mutex_lock(&tb->lock);
+	if (tcm->stopping) {
+		mutex_unlock(&tb->lock);
+		return -ESHUTDOWN;
+	}
 	/*
 	 * The below call only releases DP resources to allow exiting and
 	 * re-entering redrive mode.
@@ -3403,7 +4735,7 @@ static void tb_remove_work(struct work_struct *work)
 	struct tb *tb = tcm_to_tb(tcm);
 
 	mutex_lock(&tb->lock);
-	if (tb->root_switch) {
+	if (tb->root_switch && !tcm->stopping) {
 		tb_free_unplugged_children(tb->root_switch);
 		tb_free_unplugged_xdomains(tb->root_switch);
 	}
@@ -3416,6 +4748,10 @@ static int tb_runtime_resume(struct tb *tb)
 	struct tb_tunnel *tunnel, *n;
 
 	mutex_lock(&tb->lock);
+	if (tcm->stopping) {
+		mutex_unlock(&tb->lock);
+		return -ESHUTDOWN;
+	}
 	tb_switch_resume(tb->root_switch, true);
 	tb_free_invalid_tunnels(tb);
 	tb_restore_children(tb->root_switch);
@@ -3423,6 +4759,9 @@ static int tb_runtime_resume(struct tb *tb)
 		tb_tunnel_activate(tunnel);
 	tb_switch_enter_redrive(tb->root_switch);
 	tcm->hotplug_active = true;
+	if (tcm->dp_tunnel_pending)
+		tb_queue_dp_tunnels(tb);
+	tb_dp_relink_replay(tb);
 	mutex_unlock(&tb->lock);
 
 	/*
@@ -3521,12 +4860,30 @@ static bool tb_apple_add_links(struct tb_nhi *nhi)
 	return ret;
 }
 
+/* Hosts without ACPI tables may order their tunneled native ports themselves. */
+static bool tb_nhi_add_links(struct tb_nhi *nhi)
+{
+	return nhi->ops && nhi->ops->add_links && nhi->ops->add_links(nhi);
+}
+
+static void tb_cm_init(struct tb_cm *tcm)
+{
+	INIT_LIST_HEAD(&tcm->tunnel_list);
+	INIT_LIST_HEAD(&tcm->dp_resources);
+	INIT_DELAYED_WORK(&tcm->remove_work, tb_remove_work);
+	INIT_WORK(&tcm->dp_tunnel_work, tb_dp_tunnel_work);
+	INIT_DELAYED_WORK(&tcm->dp_relink_work, tb_dp_relink_work);
+	INIT_WORK(&tcm->dp_relink_run, tb_dp_relink_run);
+	tcm->dp_relink_delay = TB_DP_RELINK_DELAY_MS;
+	tcm->dp_relinked_at = jiffies - msecs_to_jiffies(TB_DP_RELINK_CALM_MS);
+	tb_init_bandwidth_groups(tcm);
+}
+
 struct tb *tb_probe(struct tb_nhi *nhi)
 {
-	struct tb_cm *tcm;
 	struct tb *tb;
 
-	tb = tb_domain_alloc(nhi, TB_TIMEOUT, sizeof(*tcm));
+	tb = tb_domain_alloc(nhi, TB_TIMEOUT, sizeof(struct tb_cm));
 	if (!tb)
 		return NULL;
 
@@ -3537,11 +4894,7 @@ struct tb *tb_probe(struct tb_nhi *nhi)
 
 	tb->cm_ops = &tb_cm_ops;
 
-	tcm = tb_priv(tb);
-	INIT_LIST_HEAD(&tcm->tunnel_list);
-	INIT_LIST_HEAD(&tcm->dp_resources);
-	INIT_DELAYED_WORK(&tcm->remove_work, tb_remove_work);
-	tb_init_bandwidth_groups(tcm);
+	tb_cm_init(tb_priv(tb));
 
 	tb_dbg(tb, "using software connection manager\n");
 
@@ -3550,9 +4903,123 @@ struct tb *tb_probe(struct tb_nhi *nhi)
 	 * before the PCIe/USB stack is resumed so complain here if we
 	 * found them missing.
 	 */
-	if (!tb_apple_add_links(nhi) && !tb_acpi_add_links(nhi))
+	if (!tb_nhi_add_links(nhi) && !tb_apple_add_links(nhi) &&
+	    !tb_acpi_add_links(nhi))
 		tb_warn(tb, "device links to tunneled native ports are missing!\n");
 
 	return tb;
 }
-EXPORT_SYMBOL_NS_GPL(tb_probe, "USB4");
+EXPORT_SYMBOL_FOR_MODULES(tb_probe, "thunderbolt_apple");
+
+#if IS_ENABLED(CONFIG_USB4_KUNIT_TEST)
+/*
+ * For the KUnit tests: the software connection manager of a domain the test
+ * sets up itself, with no hardware behind it. The domain is allocated with
+ * tb_test_cm_size() bytes of private data.
+ */
+size_t tb_test_cm_size(void)
+{
+	return sizeof(struct tb_cm);
+}
+
+void tb_test_cm_init(struct tb *tb)
+{
+	tb_cm_init(tb_priv(tb));
+}
+
+struct list_head *tb_test_cm_tunnels(struct tb *tb)
+{
+	struct tb_cm *tcm = tb_priv(tb);
+
+	return &tcm->tunnel_list;
+}
+
+struct list_head *tb_test_cm_dp_resources(struct tb *tb)
+{
+	struct tb_cm *tcm = tb_priv(tb);
+
+	return &tcm->dp_resources;
+}
+
+void tb_test_cm_set_relink_deferred(struct tb *tb, bool deferred)
+{
+	struct tb_cm *tcm = tb_priv(tb);
+
+	tcm->dp_relink_deferred = deferred;
+}
+
+/* Pairing waits for a display to read its DPRX (TB_DP_RELINK_HOLD). */
+bool tb_test_cm_relink_held(struct tb *tb)
+{
+	struct tb_cm *tcm = tb_priv(tb);
+
+	return tcm->dp_relink_held;
+}
+
+/* A pairing request is recorded for the next pass, thaw or resume. */
+bool tb_test_cm_dp_pending(struct tb *tb)
+{
+	struct tb_cm *tcm = tb_priv(tb);
+
+	return tcm->dp_tunnel_pending;
+}
+
+/*
+ * Hotplug handling running (@active), or the domain stopping (@stopping),
+ * with no pairing request recorded.
+ */
+void tb_test_cm_set_state(struct tb *tb, bool active, bool stopping)
+{
+	struct tb_cm *tcm = tb_priv(tb);
+
+	tcm->hotplug_active = active;
+	tcm->stopping = stopping;
+	tcm->dp_tunnel_pending = false;
+}
+
+/* The connection manager's DPRX callbacks for a DP tunnel the test set up. */
+void tb_test_cm_dp_callbacks(struct tb_tunnel *tunnel)
+{
+	tunnel->callback = tb_dp_tunnel_active;
+	tunnel->await_callback = tb_dp_tunnel_awaits;
+	tunnel->callback_data = tunnel->tb;
+}
+
+/* The re-link work's timer is armed. */
+bool tb_test_cm_relink_armed(struct tb *tb)
+{
+	struct tb_cm *tcm = tb_priv(tb);
+
+	return delayed_work_pending(&tcm->dp_relink_work);
+}
+
+/* Stop the re-link work as tb_deinit() does, dropping its domain references. */
+void tb_test_cm_stop(struct tb *tb)
+{
+	struct tb_cm *tcm = tb_priv(tb);
+
+	if (cancel_delayed_work_sync(&tcm->dp_relink_work))
+		tb_domain_put(tb);
+	if (cancel_work_sync(&tcm->dp_relink_run))
+		tb_domain_put(tb);
+}
+
+/* Handle a DP bandwidth notification from @port of the router at @route, with no retry. */
+void tb_test_cm_dp_bandwidth_request(struct tb *tb, u64 route, u8 port)
+{
+	struct tb_cm *tcm = tb_priv(tb);
+	struct tb_hotplug_event *ev;
+
+	ev = kmalloc_obj(*ev);
+	if (!ev)
+		return;
+
+	tcm->hotplug_active = true;
+	ev->tb = tb;
+	ev->route = route;
+	ev->port = port;
+	ev->retry = TB_BW_ALLOC_RETRIES;
+	INIT_DELAYED_WORK(&ev->work, tb_handle_dp_bandwidth_request);
+	tb_handle_dp_bandwidth_request(&ev->work.work);
+}
+#endif

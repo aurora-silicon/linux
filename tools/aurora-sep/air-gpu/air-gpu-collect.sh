@@ -12,7 +12,7 @@
 # the tgz has lines naming a serial number dropped and MAC addresses masked.
 #
 # The last line printed is the verdict, one of:
-#   NOT-ARMED            the analysed boot did not have asahi.t8122_start=1 (no one-shot boot)
+#   NOT-ARMED            the analysed boot did not have aurora.t8122_start=1 (or asahi.t8122_start=1) (no one-shot boot)
 #   ARMED-NO-LOG         the last arming's boot left no kernel log (most likely a hang in the GPU
 #                        start, before the journal was written); no older boot's result is shown
 #   ARMED-NOT-STARTED    armed, but the driver stopped before it started the firmware
@@ -82,15 +82,15 @@ RE_KERNEL_ARMED='M3 G15G start: armed'
 # 2. Without those lines (a kernel before them, or a test run on an M3 Pro), these extended regexes
 #    decide, in this order: armed? -> firmware started? -> InitData sent? -> accepted? -> job?
 # The boot was armed: on its command line.
-RE_ARMED='(^| )asahi\.t8122_start=1( |$)'
+RE_ARMED='(^| )(asahi|aurora)\.t8122_start=1( |$)'
 # The driver refused or stopped before it started the firmware (the last such line is the reason).
-RE_REFUSED='M3 G15G start: (refused|not armed)|GPU startup disabled|identity or ABI rejected|startup refused|no GPU backend|invalid for parameter .asahi\.|InitData self-check failed'
+RE_REFUSED='M3 G15G start: (refused|not armed)|GPU startup disabled|identity or ABI rejected|startup refused|no GPU backend|invalid for parameter .(asahi|aurora)\.|InitData self-check failed'
 # The probe ended in an error (the reason when nothing more specific was logged).
-RE_PROBE_FAILED='probe with driver asahi failed'
+RE_PROBE_FAILED='probe with driver (asahi|aurora) failed'
 # The driver probed the GPU at all (without a boot-loader handoff the GPU node is disabled).
-RE_PROBED='asahi [0-9a-f]+\.gpu: Probing'
+RE_PROBED='(asahi|aurora) [0-9a-f]+\.gpu: Probing'
 # The GPU coprocessor's firmware was started.
-RE_FW_STARTED='asahi [0-9a-f]+\.gpu: RTKit: Initializing|M3: publishing owned initdata'
+RE_FW_STARTED='(asahi|aurora) [0-9a-f]+\.gpu: RTKit: Initializing|M3: publishing owned initdata'
 # The firmware crashed, reported an error, or the GPU faulted: any of these overrides a
 # firmware-running or job-completed verdict, since the firmware did not run cleanly.
 RE_FW_CRASH='\.gpu: RTKit: co-processor has crashed|M3 G15[A-Z]*: firmware crashed|firmware crashed while waiting for init|GPU firmware crashed|M3 firmware error event|M3 bank [0-9]+ fault=0x[0-9a-f]*[1-9a-f]|M3 fault render|M3 fault mapping'
@@ -105,7 +105,7 @@ RE_JOB_NOT_DISPATCHED='GPU is powered down'
 RE_JOB_FAILED='M3 scheduler: execution failed|M3 completion events=|GPU is powered down|M3 fault render|M3 bank [0-9]+ fault=0x[0-9a-f]*[1-9a-f]|M3 fault mapping'
 #
 # The GPU lines kept in gpu-log.txt, and the firmware's own log lines in firmware-log.txt.
-RE_GPU_LINES='asahi|agx|G15|M3[ _:]|t8122|gpu|RTKit|devcoredump|macsmc'
+RE_GPU_LINES='asahi|aurora|agx|G15|M3[ _:]|t8122|gpu|RTKit|devcoredump|macsmc'
 RE_FW_LOG='\.gpu: RTKit: (syslog|crashlog|co-processor|Unknown)|firmware crashed|crashlog|M3 firmware|M3 G15G (verdict|start)'
 # SMC power keys that read zero at idle on an M3 Air (J613) sample (2026-10-06): the GPU rail
 # candidates. One of them should rise the first time the GPU draws power.
@@ -376,7 +376,7 @@ classify_core() {
   last_line() { { grep -aE "$1" "$log" || true; } | tail -1 | sed -E 's/^\[[^]]*\] *//; s/^[^ ]+ kernel: //'; }
   if ! [[ " $cmd " =~ $RE_ARMED ]]; then
     VERDICT=NOT-ARMED VERDICT_SRC=cmdline
-    REASON="asahi.t8122_start=1 is not on the analysed boot's command line"
+    REASON="neither aurora.t8122_start=1 nor asahi.t8122_start=1 is on the analysed boot's command line"
     return 0
   fi
   if grep -qaE "$RE_KERNEL_VERDICT" "$log"; then
@@ -759,25 +759,25 @@ main() {
   mv "$d" "$dir/$base"
   summary=$dir/$base/summary.txt
   tar -C "$dir" -czf "$dir/out.tgz" "$base"
-  # The user (runu) can't read the root-only mktemp dir, so hand the tgz over through its own
-  # world-readable temp file (the tgz is meant for a public issue); the collection dir stays 0700.
-  local pub
-  pub=$(mktemp --tmpdir "air-gpu-collect.XXXXXX.tgz")
-  cp -f "$dir/out.tgz" "$pub"
-  chmod 0644 "$pub"
-  # Durable before this returns (fsync the tgz and its directory): a hard reset right after must
-  # not lose it.
-  # shellcheck disable=SC2016 # $1..$3 are expanded by that sh
-  if runu sh -c 'cp -f -- "$1" "$2" && sync -- "$2" && sync -- "$3"' _ "$pub" "$out.tgz" "$home" 2>/dev/null; then
+  # The user (runu) can't read the root-only mktemp dir, so the tgz goes to them through a pipe:
+  # their own process creates the file, theirs and 0600 (with --include-dumps it holds GPU
+  # memory), and no copy is left anywhere else. Durable before this returns (fsync the tgz and
+  # its directory): a hard reset right after must not lose it.
+  # shellcheck disable=SC2016 # $1..$2 are expanded by that sh
+  if runu sh -c 'umask 077 && rm -f -- "$1" && cat >"$1" && sync -- "$1" && sync -- "$2"' \
+      _ "$out.tgz" "$home" <"$dir/out.tgz" 2>/dev/null; then
     say "wrote $out.tgz"
   else
-    # The user's home was not writable (a symlink, say): keep the temp copy, under a name
-    # mktemp chose, where root can reach it.
-    sync "$pub" 2>/dev/null || true
-    say "wrote $pub (could not write $user's home)"
-    pub=""
+    # The user's home was not writable (a symlink, say): keep it where only root can read it.
+    local keep
+    keep=$STATE_DIR/collect/$base.tgz
+    if (umask 077 && mkdir -p -- "$STATE_DIR/collect" && cp -- "$dir/out.tgz" "$keep" &&
+        sync -- "$keep"); then
+      say "wrote $keep, readable by root only (could not write $user's home)"
+    else
+      say "could not write $user's home or $STATE_DIR/collect; nothing was kept"
+    fi
   fi
-  [[ -z $pub ]] || rm -f "$pub"
   sed -n '2,6p' "$summary"
   head -1 "$summary"
 }

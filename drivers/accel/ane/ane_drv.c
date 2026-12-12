@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /* Copyright 2022 Eileen Yoon <eyn@gmx.com> */
 
+#include <kunit/visibility.h>
 #include <linux/atomic.h>
 #include <linux/device.h>
 #include <linux/iommu.h>
 #include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/of_device.h>
+#include <linux/overflow.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
@@ -27,35 +29,33 @@
  * map_mode) and read at BO-mmap/iommu-map time:
  *   bit 0 — mark DART descriptors IOMMU_CACHE (cacheable, inner-shareable)
  *   bit 1 — map the CPU vma cacheable instead of write-combine
- * 0 = today's WC CPU vmas + NC descriptors; 3 = both cacheable (device
- * accesses cohere with the CPU caches). Each axis is toggleable alone for
- * attribution.
+ * 0 = WC CPU vmas + NC descriptors; 3 = both cacheable (device
+ * accesses cohere with the CPU caches). Each axis is toggleable alone.
  *
- * Coherency evidence for mode 3, both SoCs:
- *  - T6001/t6001-test-host (apple,t6000-dart x3, APPLE_DART2 PTEs): (1) the ANE sits in
+ * Why mode 3 is coherent, on both SoCs:
+ *  - T6001 (apple,t6000-dart x3, APPLE_DART2 PTEs): (1) the ANE sits in
  *    the dma-coherent DART class every SoC DMA-API device uses on
  *    arm64/Asahi, where dma-iommu itself programs descriptors with
- *    IOMMU_CACHE; (2) eiln's pre-GEM driver (4566c89^) mapped BOs cacheable
+ *    IOMMU_CACHE; (2) eiln's pre-GEM driver mapped BOs cacheable
  *    on the CPU while DMAing them through this same iommu_map() path for
- *    months with no maintenance; (3) empirically, an alternating-pattern
- *    16-rep buffer-reuse battery over 6 programs in both directions is
- *    byte-identical WC+NC vs cached on every rep — stale cache lines would
- *    surface as the previous pattern's bytes.
- *  - T8103/m1-test-host (apple,t8103-dart x3, APPLE_DART1 PTEs): the DART1 PTE
+ *    months with no maintenance; (3) buffers reused with alternating
+ *    patterns in both directions read back byte-identical under WC+NC
+ *    and cached mappings — stale cache lines would surface as the
+ *    previous pattern's bytes.
+ *  - T8103 (apple,t8103-dart x3, APPLE_DART1 PTEs): the DART1 PTE
  *    format has no cacheability field (io-pgtable-dart.c dart_prot_to_pte),
  *    so bit 0 is a structural no-op there and the lever is the cached CPU
- *    vma alone. eiln's pre-GEM precedent ran exactly that on M1 for months.
- *    The same reuse battery is byte-identical (14/14) and the certified
- *    Parakeet E2E pins hold bit-for-bit with ane_exec 2561.2 -> 2402.0 ms.
+ *    vma alone. eiln's pre-GEM driver ran exactly that on M1 for months,
+ *    and the same buffer-reuse check reads back byte-identical.
  *
- * Default 3 (cached both sides). 0 is the documented rollback: runtime via
- * /sys/module/ane/parameters/map_mode, or by loading the retained prior
- * module (ane-96d5a88.ko on both hosts).
+ * Default 3 (cached both sides). 0 restores write-combine CPU vmas and
+ * non-cacheable descriptors at runtime via
+ * /sys/module/ane/parameters/map_mode.
  */
 static int map_mode = 3;
 module_param(map_mode, int, 0644);
 MODULE_PARM_DESC(map_mode,
-		 "BO mapping: bit0=IOMMU_CACHE DART descriptors, bit1=cacheable CPU vmas (default 3 = cached; 0 = writecombine + non-cacheable rollback)");
+		 "BO mapping: bit0=IOMMU_CACHE DART descriptors, bit1=cacheable CPU vmas (default 3 = cached; 0 = writecombine + non-cacheable fallback)");
 
 /*
  * Producer-side stats (ane_stats sysfs, ane_timeline debugfs), read
@@ -81,27 +81,37 @@ MODULE_PARM_DESC(autosuspend_ms,
 		 "Power the ANE off this many ms after its last use (default 1500; 0 = keep it powered while the driver is bound)");
 
 /*
- * 1 (default): BO_INIT maps a buffer object with one iommu_map_sg(), so
+ * 1 (default): a buffer object goes into the DART (at the first SUBMIT
+ * that names it, see ane_dart_confine()) with one iommu_map_sg(), so
  * apple-dart invalidates the TLB of each DART once for each BO. 0: one
  * iommu_map() and one TLB invalidate on each DART for each page (a
  * 458 MB buffer: 27,955 pages x 3 DARTs = 83,865 invalidates). Read
- * once for each BO_INIT; BOs mapped either way unmap the same way.
+ * at each map; BOs mapped either way unmap the same way.
  */
 static bool map_batch = true;
 module_param(map_batch, bool, 0644);
 MODULE_PARM_DESC(map_batch,
-		 "BO_INIT DART mapping: 1 = one TLB sync for each buffer object (default); 0 = one TLB sync for each page");
+		 "Buffer object DART mapping: 1 = one TLB sync for each buffer object (default); 0 = one TLB sync for each page");
 
 #define CMD_BUF_BDX 0
 #define KRN_BUF_BDX 1
 
+/*
+ * A BO owns its IOVA range (mm, iova) from BO_INIT to its free, but its
+ * pages are in the DART only while @mapped: from the first SUBMIT that
+ * names it until a SUBMIT that does not (see ane_dart_confine()).
+ */
 struct ane_bo {
 	struct drm_gem_object base;
 	struct list_head node;
+	struct list_head mapped_node;
 	struct drm_mm_node *mm;
 	u32 npages;
 	struct page **pages;
 	dma_addr_t iova;
+	u64 job_seq;
+	int prot;
+	bool mapped;
 };
 
 #define to_bo(gem) (container_of(gem, struct ane_bo, base))
@@ -114,6 +124,33 @@ static struct ane_bo *bo_lookup(struct drm_file *file, u32 handle)
 		return NULL;
 	return to_bo(gem);
 }
+
+/*
+ * The IOVA span of a buffer object. Computed in 64 bits: the reservation
+ * and the map must cover the same range for any page count.
+ */
+VISIBLE_IF_KUNIT u64 ane_bo_iova_size(u32 npages, unsigned int shift)
+{
+	return (u64)npages << shift;
+}
+EXPORT_SYMBOL_IF_KUNIT(ane_bo_iova_size);
+
+/*
+ * A buffer object must fit the device address range the allocator
+ * manages, or it can never be mapped. Refusing it before any page is
+ * allocated also keeps the page count within the u32 that the map
+ * paths use.
+ */
+VISIBLE_IF_KUNIT int ane_bo_check_size(u64 size, u64 iova_span)
+{
+	if (!size)
+		return -EINVAL;
+	if (size > iova_span || size > U64_MAX - (PAGE_SIZE - 1) ||
+	    round_up(size, PAGE_SIZE) > iova_span)
+		return -E2BIG;
+	return 0;
+}
+EXPORT_SYMBOL_IF_KUNIT(ane_bo_check_size);
 
 /* Unmap every valid PTE in [start, end) and return how many there were. */
 static unsigned long ane_iommu_clear_range(struct ane_device *ane, u64 start,
@@ -136,8 +173,8 @@ static unsigned long ane_iommu_clear_range(struct ane_device *ane, u64 start,
  * inserted. A VALID PTE in a just-reserved range is therefore a stray
  * from a torn-down session or a lost unmap. Both map paths clear it once
  * and retry instead of poisoning every later BO_INIT until reload
- * (m1-test-host 2026-09-25: dart_init_pte -EEXIST at 0x4000 for the rest
- * of the session).
+ * (dart_init_pte would return -EEXIST at that IOVA for the rest of the
+ * session).
  */
 static int ane_iommu_map_each(struct ane_device *ane, struct ane_bo *bo,
 			      int prot)
@@ -145,7 +182,7 @@ static int ane_iommu_map_each(struct ane_device *ane, struct ane_bo *bo,
 	int err = 0;
 
 	for (u32 i = 0; i < bo->npages; i++) {
-		dma_addr_t iova = bo->iova + (i << ane->shift);
+		dma_addr_t iova = bo->iova + ((u64)i << ane->shift);
 		bool healed = false;
 
 retry:
@@ -168,12 +205,12 @@ retry:
 
 				unmapped = iommu_unmap(ane->domain,
 						       bo->iova +
-						       (i << ane->shift),
+						       ((u64)i << ane->shift),
 						       1UL << ane->shift);
 				if (unmapped != 1UL << ane->shift)
 					dev_err(ane->dev,
 						"rollback unmap short at %#llx: %zu\n",
-						bo->iova + (i << ane->shift),
+						bo->iova + ((u64)i << ane->shift),
 						unmapped);
 			}
 			break;
@@ -191,7 +228,7 @@ retry:
 static int ane_iommu_map_batch(struct ane_device *ane, struct ane_bo *bo,
 			       int prot)
 {
-	size_t size = (size_t)bo->npages << ane->shift;
+	size_t size = ane_bo_iova_size(bo->npages, ane->shift);
 	struct sg_table sgt;
 	unsigned long strays;
 	ssize_t mapped;
@@ -240,54 +277,111 @@ static int ane_iommu_map_batch(struct ane_device *ane, struct ane_bo *bo,
  * setup, invalidation and fault IRQs are all provider-owned);
  * iommu_unmap() flushes through the provider before returning, so pages
  * may be reclaimed once it succeeds.
+ *
+ * BO_INIT only reserves the BO's IOVA range. The pages go into the DART
+ * when a SUBMIT names the BO (ane_dart_confine()), so the range stays the
+ * BO's for its whole life while its PTEs come and go.
  */
-static int ane_iommu_map_pages(struct ane_device *ane, struct ane_bo *bo)
+static int ane_iommu_reserve(struct ane_device *ane, struct ane_bo *bo)
 {
-	int prot = IOMMU_READ | IOMMU_WRITE;
 	int err;
 
 	lockdep_assert_held(&ane->engine_lock);
 	if (bo->mm)
 		return -EBUSY;
 
+	bo->prot = IOMMU_READ | IOMMU_WRITE;
 	if (map_mode & 1)
-		prot |= IOMMU_CACHE;
+		bo->prot |= IOMMU_CACHE;
 
 	bo->mm = kzalloc_obj(*bo->mm);
 	if (!bo->mm)
 		return -ENOMEM;
 
 	mutex_lock(&ane->iommu_lock);
-
 	/* reserve area from ANE address space */
 	err = drm_mm_insert_node_generic(&ane->mm, bo->mm,
-					 bo->npages << ane->shift,
-					 1UL << ane->shift, 0, 0);
+					 ane_bo_iova_size(bo->npages, ane->shift),
+					 1UL << ane->shift, ANE_MM_BO_UNMAPPED,
+					 0);
+	mutex_unlock(&ane->iommu_lock);
 	if (err < 0) {
 		dev_err(ane->dev, "out of ANE space: %d\n", err);
-		goto unlock;
+		kfree(bo->mm);
+		bo->mm = NULL;
+		return err;
 	}
 
 	bo->iova = bo->mm->start;
-
-	if (READ_ONCE(map_batch))
-		err = ane_iommu_map_batch(ane, bo, prot);
-	else
-		err = ane_iommu_map_each(ane, bo, prot);
-	if (err < 0) {
-		drm_mm_remove_node(bo->mm);
-		bo->iova = 0;
-	}
-
-unlock:
-	mutex_unlock(&ane->iommu_lock);
-	if (err < 0) {
-		kfree(bo->mm);
-		bo->mm = NULL;
-	}
-	return err;
+	return 0;
 }
 
+/*
+ * Put the pages of a BO with a reserved range into the DART. A fault
+ * drain may have put a scratch page into the range of a BO that is not in
+ * the DART (ane_dart_drain_fault()); the scratch pages are released when
+ * the faulting job completes or at the recovery after it, both before any
+ * later SUBMIT gets here, so such a page is never found here. Refuse it
+ * anyway: mapping over it would take the scratch PTE for a stray and
+ * clear it, and the scratch release would then unmap the BO's page.
+ */
+static int ane_bo_dart_map(struct ane_device *ane, struct ane_bo *bo)
+{
+	int err;
+
+	lockdep_assert_held(&ane->engine_lock);
+	if (bo->mapped)
+		return 0;
+	if (!bo->mm)
+		return -EINVAL;
+	if (WARN_ON_ONCE(ane_dart_scratch_in(ane, bo->mm)))
+		return -EBUSY;
+
+	mutex_lock(&ane->iommu_lock);
+	if (READ_ONCE(map_batch))
+		err = ane_iommu_map_batch(ane, bo, bo->prot);
+	else
+		err = ane_iommu_map_each(ane, bo, bo->prot);
+	if (!err)
+		bo->mm->color = ANE_MM_BO_MAPPED;
+	mutex_unlock(&ane->iommu_lock);
+	if (err < 0)
+		return err;
+
+	bo->mapped = true;
+	list_add_tail(&bo->mapped_node, &ane->mapped_list);
+	return 0;
+}
+
+/*
+ * Take the pages of a BO out of the DART and keep its range. A mapped BO
+ * has a PTE on every page, so one range unmap (one TLB flush per DART)
+ * takes them all; a short unmap is cleared page by page.
+ */
+static void ane_bo_dart_unmap(struct ane_device *ane, struct ane_bo *bo)
+{
+	size_t size = ane_bo_iova_size(bo->npages, ane->shift);
+	size_t unmapped;
+
+	lockdep_assert_held(&ane->engine_lock);
+	if (!bo->mapped)
+		return;
+
+	mutex_lock(&ane->iommu_lock);
+	unmapped = iommu_unmap(ane->domain, bo->iova, size);
+	if (unmapped != size) {
+		dev_err(ane->dev, "unmap short at %#llx+%#zx: %zu\n",
+			bo->iova, size, unmapped);
+		ane_iommu_clear_range(ane, bo->iova, bo->iova + size);
+	}
+	bo->mm->color = ANE_MM_BO_UNMAPPED;
+	mutex_unlock(&ane->iommu_lock);
+
+	list_del_init(&bo->mapped_node);
+	bo->mapped = false;
+}
+
+/* Unmap a BO and give its range back to the allocator. */
 static void ane_iommu_unmap_pages(struct ane_device *ane, struct ane_bo *bo)
 {
 	struct drm_mm_node *mm = bo->mm;
@@ -298,22 +392,52 @@ static void ane_iommu_unmap_pages(struct ane_device *ane, struct ane_bo *bo)
 		return;
 
 	list_del_init(&bo->node);
+	ane_bo_dart_unmap(ane, bo);
+	/* ane_gem_free_object() preserves a range that holds a drain page. */
+	WARN_ON_ONCE(ane_dart_scratch_in(ane, mm));
 	mutex_lock(&ane->iommu_lock);
-	for (u32 i = 0; i < bo->npages; i++) {
-		dma_addr_t iova = bo->iova + (i << ane->shift);
-		size_t unmapped = iommu_unmap(ane->domain, iova,
-					      1UL << ane->shift);
-
-		if (unmapped != 1UL << ane->shift)
-			dev_err(ane->dev, "unmap short at %#llx: %zu\n",
-				iova, unmapped);
-	}
 	drm_mm_remove_node(mm);
 	bo->mm = NULL;
 	bo->iova = 0;
 	mutex_unlock(&ane->iommu_lock);
 
 	kfree(mm);
+}
+
+/*
+ * All files share one DART domain, and the task descriptors of a job
+ * address memory as a tile base plus an offset the kernel cannot check.
+ * So the DART is the bound: before the engine starts, every BO that is
+ * not part of this job leaves the DART and every BO of the job is put
+ * in. A descriptor that leaves the job's buffers then lands in a hole
+ * and faults (see ane_dart_drain_fault()) instead of reaching another
+ * file's buffer. Jobs run one at a time under engine_lock, and a job's
+ * lookup references keep its BOs alive until it completed, so the set
+ * cannot change under a running job. A BO that the next job names again
+ * stays mapped, so repeated jobs on the same buffers cost no remapping.
+ */
+static int ane_dart_confine(struct ane_device *ane, struct ane_bo **job,
+			    int count)
+{
+	struct ane_bo *bo, *tmp;
+	u64 seq;
+	int err;
+
+	lockdep_assert_held(&ane->engine_lock);
+	seq = ++ane->job_seq;
+	for (int i = 0; i < count; i++)
+		job[i]->job_seq = seq;
+
+	list_for_each_entry_safe(bo, tmp, &ane->mapped_list, mapped_node)
+		if (bo->job_seq != seq)
+			ane_bo_dart_unmap(ane, bo);
+
+	for (int i = 0; i < count; i++) {
+		err = ane_bo_dart_map(ane, job[i]);
+		if (err)
+			return err;
+	}
+	return 0;
 }
 
 /*
@@ -330,12 +454,17 @@ struct ane_preserved {
 	struct drm_mm_node *mm;
 	struct page **pages;
 	u32 npages;
+	/* The BO's pages were in the DART, not only drain pages. */
+	bool mapped;
 };
 
 static void ane_preserve_bo(struct ane_device *ane, struct ane_bo *bo)
 {
 	struct ane_preserved *p;
 
+	mutex_lock(&ane->iommu_lock);
+	bo->mm->color = ANE_MM_PRESERVED;
+	mutex_unlock(&ane->iommu_lock);
 	p = kzalloc_obj(*p);
 	if (!p) {
 		/* Fail closed the old way: the node stays inserted and the
@@ -349,6 +478,7 @@ static void ane_preserve_bo(struct ane_device *ane, struct ane_bo *bo)
 	p->mm = bo->mm;
 	p->pages = bo->pages;
 	p->npages = bo->npages;
+	p->mapped = bo->mapped;
 	list_add_tail(&p->list, &ane->preserved_list);
 	bo->mm = NULL;
 	bo->pages = NULL;
@@ -367,16 +497,17 @@ void ane_reclaim_preserved(struct ane_device *ane)
 		u64 iova = p->mm->start;
 
 		mutex_lock(&ane->iommu_lock);
-		for (u32 i = 0; i < p->npages; i++) {
+		/* Its drain pages went with the scratch release above. */
+		for (u32 i = 0; p->mapped && i < p->npages; i++) {
 			size_t unmapped;
 
 			unmapped = iommu_unmap(ane->domain,
-					       iova + (i << ane->shift),
+					       iova + ((u64)i << ane->shift),
 					       1UL << ane->shift);
 			if (unmapped != 1UL << ane->shift)
 				dev_err(ane->dev,
 					"preserved unmap short at %#llx: %zu\n",
-					iova + (i << ane->shift), unmapped);
+					iova + ((u64)i << ane->shift), unmapped);
 		}
 		drm_mm_remove_node(p->mm);
 		mutex_unlock(&ane->iommu_lock);
@@ -432,18 +563,28 @@ static void ane_gem_free_object(struct drm_gem_object *gem)
 
 	mutex_lock(&ane->engine_lock);
 	if (bo->mm) {
-		if (atomic_read(&ane->wedged)) {
+		/*
+		 * A drain page in the range of a BO that is not in the DART
+		 * stays until the recovery that follows the wedge, and the
+		 * range must stay reserved until then.
+		 */
+		if ((atomic_read(&ane->wedged) && bo->mapped) ||
+		    ane_dart_scratch_in(ane, bo->mm)) {
 			/* Fail closed: keep the mapping and the pages so no
 			 * IOVA is torn down or page reused underneath active
 			 * DMA. The range's node stays reserved and tracked
 			 * until recovery quiesces the engine and reclaims
 			 * it, so no later BO_INIT can map over these PTEs
-			 * (a leaked-but-forgotten mapping is what turned
-			 * into dart_init_pte -EEXIST WARNs on m1-test-host).
+			 * (a leaked-but-forgotten mapping turns into
+			 * dart_init_pte -EEXIST WARNs). A BO that is not in
+			 * the DART was not part of the job that wedged and
+			 * the engine cannot reach it, so it is freed below.
 			 */
 			dev_err(ane->dev, "wedged: preserving bo mapping\n");
 			list_del_init(&bo->node);
+			list_del_init(&bo->mapped_node);
 			ane_preserve_bo(ane, bo);
+			bo->mapped = false;
 		} else {
 			ane_iommu_unmap_pages(ane, bo);
 		}
@@ -488,13 +629,17 @@ static int ane_bo_init(struct drm_device *drm, void *data,
 	struct ane_bo *bo;
 	int err;
 
-	if (args->pad || !args->size)
+	if (args->pad)
 		return -EINVAL;
+	err = ane_bo_check_size(args->size, ane->iova_span);
+	if (err)
+		return err;
 
 	bo = kzalloc_obj(*bo);
 	if (!bo)
 		return -ENOMEM;
 	INIT_LIST_HEAD(&bo->node);
+	INIT_LIST_HEAD(&bo->mapped_node);
 
 	gem = &bo->base;
 	gem->funcs = &ane_gem_object_funcs;
@@ -529,7 +674,7 @@ static int ane_bo_init(struct drm_device *drm, void *data,
 		goto unlock_put;
 	}
 
-	err = ane_iommu_map_pages(ane, bo);
+	err = ane_iommu_reserve(ane, bo);
 	if (err < 0)
 		goto unlock_put;
 	list_add_tail(&bo->node, &ane->bo_list);
@@ -583,15 +728,37 @@ static int ane_bo_free(struct drm_device *drm, void *data,
 	return 0;
 }
 
+/*
+ * SUBMIT runs a chain of td_count task descriptors of td_size bytes. They lie
+ * in the first tsk_size bytes of handles[0], ahead of the weights, and the
+ * engine starts from a copy of the first descriptor in the bootstrap buffer.
+ * Check that each buffer holds what the engine is told to read from it.
+ */
+VISIBLE_IF_KUNIT int ane_submit_check_sizes(const struct drm_ane_submit *args,
+					    size_t cmd_size, size_t btsp_size)
+{
+	u32 span;
+
+	if (check_mul_overflow(args->td_count, args->td_size, &span) ||
+	    span > args->tsk_size || args->tsk_size >= cmd_size ||
+	    args->td_size > btsp_size)
+		return -EINVAL;
+
+	return 0;
+}
+EXPORT_SYMBOL_IF_KUNIT(ane_submit_check_sizes);
+
 static int ane_submit(struct drm_device *drm, void *data, struct drm_file *file)
 {
 	struct ane_device *ane = drm->dev_private;
 	struct drm_ane_submit *args = data;
 	struct drm_gem_object *gem[DRM_ANE_TILE_COUNT] = { 0 };
 	struct drm_gem_object *btsp = NULL;
+	struct ane_bo *job[DRM_ANE_TILE_COUNT + 1];
 	struct ane_bo *bo;
 	struct ane_request req;
 	u64 stats_idx = 0;
+	int njob = 0;
 	int err;
 
 	memset(&req, 0, sizeof(req));
@@ -624,9 +791,7 @@ static int ane_submit(struct drm_device *drm, void *data, struct drm_file *file)
 			goto put;
 		}
 		gem[bdx] = &bo->base;
-		if (!bo->iova ||
-		    (bdx == CMD_BUF_BDX &&
-		     args->tsk_size >= (bo->npages << ane->shift))) {
+		if (!bo->iova) {
 			err = -EINVAL;
 			goto put;
 		}
@@ -647,17 +812,26 @@ static int ane_submit(struct drm_device *drm, void *data, struct drm_file *file)
 		goto put;
 	}
 	btsp = &bo->base;
-	if (!bo->iova || args->td_size > bo->base.size) {
+	if (!bo->iova) {
 		err = -EINVAL;
 		goto put;
 	}
+	err = ane_submit_check_sizes(args, gem[CMD_BUF_BDX]->size, btsp->size);
+	if (err)
+		goto put;
 	req.btsp_iova = lower_32_bits(bo->iova);
 
 	/*
 	 * Lookup references are held across the synchronous execute and
 	 * dropped only after ane_tm_execute() confirmed completion, so a
-	 * concurrent BO_FREE cannot unmap a buffer the engine reads.
+	 * concurrent BO_FREE cannot unmap a buffer the engine reads. The
+	 * same references are the job's DART set (ane_dart_confine()).
 	 */
+	for (int bdx = 0; bdx < DRM_ANE_TILE_COUNT; bdx++)
+		if (gem[bdx])
+			job[njob++] = to_bo(gem[bdx]);
+	job[njob++] = to_bo(btsp);
+
 	mutex_lock(&ane->engine_lock);
 	if (ane->removed) {
 		err = -ENODEV;
@@ -669,17 +843,30 @@ static int ane_submit(struct drm_device *drm, void *data, struct drm_file *file)
 		goto unlock;
 	}
 
-	err = ane_tm_enqueue(ane, &req);
-	if (err < 0)
+	err = ane_dart_confine(ane, job, njob);
+	if (err) {
+		dev_err_ratelimited(ane->dev, "job buffers not mapped: %d\n", err);
 		goto unlock;
+	}
+
+	err = ane_perf_begin(ane);
+	if (err) {
+		dev_err_ratelimited(ane->dev, "performance request failed: %d\n", err);
+		ane_perf_end(ane);
+		goto unlock;
+	}
+	err = ane_tm_enqueue(ane, &req);
+	if (err < 0) {
+		ane_perf_end(ane);
+		goto unlock;
+	}
 
 	if (ane->stats_slots)
 		stats_idx = ane_stats_begin(&ane->stats_ctrs, &ane->stats_ring,
 					    ktime_get_ns(), req.td_count);
 
-	ane_boost_begin(ane);
 	err = ane_tm_execute(ane, &req);
-	ane_boost_end(ane);
+	ane_perf_end(ane);
 
 	if (ane->stats_slots)
 		ane_stats_complete(&ane->stats_ctrs, &ane->stats_ring,
@@ -713,6 +900,20 @@ static ssize_t wedged_show(struct device *dev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_RO(wedged);
 
+/* Why the engine is wedged until reboot; empty while recovery may help. */
+static ssize_t wedge_reason_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	struct ane_device *ane = dev_get_drvdata(dev);
+	ssize_t ret;
+
+	mutex_lock(&ane->engine_lock);
+	ret = sysfs_emit(buf, "%s\n", ane->wedge_final ? ane->wedge_reason : "");
+	mutex_unlock(&ane->engine_lock);
+	return ret;
+}
+static DEVICE_ATTR_RO(wedge_reason);
+
 /* Operator retry for a wedge whose automatic recovery failed: one more
  * bounded power-cycle attempt. No-op when not wedged.
  */
@@ -725,18 +926,19 @@ static ssize_t reset_store(struct device *dev, struct device_attribute *attr,
 	/* Recovery power-cycles the partitions and then writes the engine:
 	 * hold a reference so that autosuspend cannot gate it in between.
 	 */
+	mutex_lock(&ane->pm_lock);
 	err = pm_runtime_resume_and_get(dev);
 	if (err < 0)
-		return err;
+		goto out_pm;
 
 	mutex_lock(&ane->engine_lock);
 	if (!ane->removed)
 		err = ane_tm_recover(ane);
 	mutex_unlock(&ane->engine_lock);
 	pm_runtime_put_autosuspend(dev);
-	if (err)
-		return err;
-	return count;
+out_pm:
+	mutex_unlock(&ane->pm_lock);
+	return err < 0 ? err : count;
 }
 static DEVICE_ATTR_WO(reset);
 
@@ -756,6 +958,7 @@ static DEVICE_ATTR_RO(ane_stats);
 
 static struct attribute *ane_dev_attrs[] = {
 	&dev_attr_wedged.attr,
+	&dev_attr_wedge_reason.attr,
 	&dev_attr_reset.attr,
 	&dev_attr_ane_stats.attr,
 	NULL,
@@ -790,12 +993,13 @@ static int ane_drm_open(struct drm_device *drm, struct drm_file *file)
 	/* Bring up power while the file context is created. A failed
 	 * resume propagates; nothing is released that was not acquired.
 	 */
+	mutex_lock(&ane->pm_lock);
 	err = pm_runtime_resume_and_get(ane->dev);
-	if (err < 0)
-		return err;
+	if (err >= 0)
+		pm_runtime_put_autosuspend(ane->dev);
 
-	pm_runtime_put_autosuspend(ane->dev);
-	return 0;
+	mutex_unlock(&ane->pm_lock);
+	return err < 0 ? err : 0;
 }
 
 /* Retry recovery on close, retaining quarantine if DMA cannot be quiesced. */
@@ -843,8 +1047,7 @@ static long ane_drm_ioctl(struct file *file, unsigned int cmd,
 	 * _IOC_TYPEMASK is the low 8 bits, which encode the *nr*, not the
 	 * *type*. The type byte lives at offset _IOC_TYPESHIFT (8). Use
 	 * _IOC_TYPE(cmd) to extract the right field; misuse here returns
-	 * -ENOTTY for every legitimate ane_ioctl, which is exactly the
-	 * regression committed and reverted in the lifecycle-reset series.
+	 * -ENOTTY for every legitimate ane_ioctl.
 	 */
 	if (_IOC_TYPE(cmd) != DRM_IOCTL_BASE ||
 	    (_IOC_NR(cmd) < DRM_COMMAND_BASE &&
@@ -852,14 +1055,17 @@ static long ane_drm_ioctl(struct file *file, unsigned int cmd,
 	    _IOC_NR(cmd) >= DRM_COMMAND_END)
 		return -ENOTTY;
 
+	mutex_lock(&ane->pm_lock);
 	err = pm_runtime_resume_and_get(ane->dev);
 	if (err < 0)
-		return err;
+		goto unlock_pm;
 
 	err = dispatch(file, cmd, arg);
 
 	pm_runtime_put_autosuspend(ane->dev);
 
+unlock_pm:
+	mutex_unlock(&ane->pm_lock);
 	return err;
 }
 
@@ -891,11 +1097,19 @@ static int ane_drm_release(struct inode *inode, struct file *file)
 {
 	struct drm_file *priv = file->private_data;
 	struct device *dev = get_device(priv->minor->dev->dev);
+	struct ane_device *ane = priv->minor->dev->dev_private;
 	int err;
 
+	/* drm_release may drop the last drm reference; keep ane alive until
+	 * pm_lock is unlocked.
+	 */
+	drm_dev_get(&ane->drm);
+	mutex_lock(&ane->pm_lock);
 	pm_runtime_get_sync(dev);
 	err = drm_release(inode, file);
 	pm_runtime_put_autosuspend(dev);
+	mutex_unlock(&ane->pm_lock);
+	drm_dev_put(&ane->drm);
 	put_device(dev);
 	return err;
 }
@@ -989,7 +1203,8 @@ static int ane_iommu_domain_init(struct ane_device *ane)
 		return -EINVAL;
 	ane->domain = domain;
 	ane->shift = PAGE_SHIFT;
-	drm_mm_init(&ane->mm, min_iova, limit - min_iova);
+	ane->iova_span = limit - min_iova;
+	drm_mm_init(&ane->mm, min_iova, ane->iova_span);
 
 	return 0;
 }
@@ -1079,11 +1294,11 @@ static int ane_attach_genpd(struct ane_device *ane)
  * device tree by design: DART topology from "iommus", power wiring from
  * "power-domains", the engine window from "reg", the IRQ by name. The SET
  * block is the one exception: the device tree carries no range for it, so
- * it is compiled in per SoC, and only from a source that has proven the
+ * it is compiled in per SoC, and only from a source that confirms the
  * address on hardware (m1n1 proxyclient ANE.ps_map, then a bound device).
  * A guessed SET base is not a bug but a brick: direct writes to the
- * block external-abort the SoC (T6001 named by netconsole 2026-09-16,
- * PS_SET0 down at 0x28e08c000; T8103 same mechanism at 0x23b70c000).
+ * block external-abort the SoC (T6001 at 0x28e08c000 with PS_SET0 down;
+ * T8103 same mechanism at 0x23b70c000).
  * The M2 family (T602x, T8112) runs the ANE firmware and binds to
  * ane_t6021 instead.
  */
@@ -1093,21 +1308,23 @@ struct ane_soc {
 	 * retention and recovery must drain it (see ane_tm_drain_retained).
 	 */
 	bool tm_retention;
+	unsigned int high_level;
 };
 
 static const struct ane_soc ane_soc_t8103 = {
-	/* M1 (m1-test-host). SET block mapped read-only for the recovery ACTUAL
-	 * log and the powered-on guard. Execution proven in the fleet.
+	/* M1. SET block mapped read-only for the recovery ACTUAL log and the
+	 * powered-on guard.
 	 */
 	.ps_base = 0x23b70c000ULL,
 };
 
 static const struct ane_soc ane_soc_t6000 = {
 	/* M1 Pro, M1 Max and M1 Ultra die 0 share this compatible and SET base
-	 * (proven on T6001/t6001-test-host); M1 Pro and M1 Ultra are untested.
+	 * (verified on T6001); M1 Pro and M1 Ultra are untested.
 	 */
 	.ps_base = 0x28e08c000ULL,
 	.tm_retention = true,
+	.high_level = 5,
 };
 
 static const struct of_device_id ane_of_match[] = {
@@ -1184,9 +1401,9 @@ static int ane_platform_probe(struct platform_device *pdev)
 		goto detach_genpd;
 	}
 
-	/* m1n1 keys the SET block by ADT node name (ANE.ps_map); the live
-	 * overlays carry no range for it, so the SoC descriptor picks the
-	 * base (see the tier table above). Mapped read-only, always:
+	/* m1n1 keys the SET block by ADT node name (ANE.ps_map); the device
+	 * tree carries no range for it, so the SoC descriptor picks the
+	 * base (see struct ane_soc above). Mapped read-only, always:
 	 * recovery logs its ACTUAL nibbles beside every engine write and
 	 * refuses engine MMIO unless the islands read powered on. Unmapped
 	 * is tolerated: recovery then just skips the check.
@@ -1197,9 +1414,11 @@ static int ane_platform_probe(struct platform_device *pdev)
 
 	mutex_init(&ane->iommu_lock);
 	mutex_init(&ane->engine_lock);
+	mutex_init(&ane->pm_lock);
 	INIT_LIST_HEAD(&ane->bo_list);
+	INIT_LIST_HEAD(&ane->mapped_list);
 	INIT_LIST_HEAD(&ane->preserved_list);
-	err = ane_boost_init(ane);
+	err = ane_perf_init(ane, soc->high_level);
 	if (err < 0)
 		goto detach_genpd;
 
@@ -1259,7 +1478,7 @@ disable_pm:
 	pm_runtime_dont_use_autosuspend(dev);
 	drm_mm_takedown(&ane->mm);
 detach_genpd:
-	ane_boost_exit(ane);
+	ane_perf_exit(ane);
 	ane_detach_genpd(ane);
 	return err;
 }
@@ -1268,10 +1487,12 @@ static void ane_platform_remove(struct platform_device *pdev)
 {
 	struct ane_device *ane = platform_get_drvdata(pdev);
 	struct ane_bo *bo, *tmp;
+	int err;
 
 	/* Powered and pinned for the teardown: the unmaps below flush the
 	 * DART TLBs, and no autosuspend may race the genpd detach.
 	 */
+	mutex_lock(&ane->pm_lock);
 	pm_runtime_get_sync(ane->dev);
 
 	mutex_lock(&ane->engine_lock);
@@ -1282,21 +1503,31 @@ static void ane_platform_remove(struct platform_device *pdev)
 		dev_err(ane->dev,
 			"forced removal of a wedged device is unsafe; reboot required\n");
 		mutex_unlock(&ane->engine_lock);
+		mutex_unlock(&ane->pm_lock);
 		return;
 	}
 
+	err = ane_perf_exit(ane);
+	if (err) {
+		dev_err(ane->dev,
+			"retaining power-domain attachments after failed performance release; reboot required\n");
+		mutex_unlock(&ane->engine_lock);
+		return;
+	}
+
+	/* Drain pages first: they may sit in the range of a listed BO. */
+	ane_reclaim_preserved(ane);
 	list_for_each_entry_safe(bo, tmp, &ane->bo_list, node)
 		ane_iommu_unmap_pages(ane, bo);
-	ane_reclaim_preserved(ane);
 	drm_mm_takedown(&ane->mm);
 
-	ane_boost_exit(ane);
 	ane_detach_genpd(ane);
 
 	pm_runtime_disable(ane->dev);
 	pm_runtime_dont_use_autosuspend(ane->dev);
 	pm_runtime_put_noidle(ane->dev);
 	mutex_unlock(&ane->engine_lock);
+	mutex_unlock(&ane->pm_lock);
 }
 
 static int __maybe_unused ane_runtime_suspend(struct device *dev)
@@ -1308,10 +1539,10 @@ static int __maybe_unused ane_runtime_suspend(struct device *dev)
 	 * when recovery is power-cycling a wedged engine to establish
 	 * exactly that quiescence.
 	 */
-	if (atomic_read(&ane->wedged) && !ane->recovering)
+	if (atomic_read(&ane->wedged) && !ane->recovering && !ane->sleep_wedged)
 		return -EBUSY;
 
-	return 0;
+	return ane_perf_suspend(ane);
 }
 
 static int __maybe_unused ane_runtime_resume(struct device *dev)
@@ -1326,10 +1557,9 @@ static int __maybe_unused ane_runtime_resume(struct device *dev)
 	if (first) {
 		/* Bisect order, each stage named before it runs: genpd
 		 * raise is already complete when this callback runs; the
-		 * SET window reads come first (pmgr class, always safe
-		 * per T6001/T8103 bisect evidence), then the engine. A
-		 * hard reset after the last off-box line names the
-		 * killing access exactly.
+		 * SET window reads come first (pmgr class, always safe on
+		 * T6001 and T8103), then the engine. A hard reset after
+		 * the last line logged names the killing access exactly.
 		 */
 		struct platform_device *pdev = to_platform_device(dev);
 		struct resource *eng;
@@ -1345,6 +1575,10 @@ static int __maybe_unused ane_runtime_resume(struct device *dev)
 			"ANE-resume: SET window probed; first engine access next (TM_TQ_EN tm+0x0c @ engine %pr + 0x2000c)\n",
 			eng);
 	}
+
+	/* Recovery verifies the power-on ACK before its first engine access. */
+	if (ane->recovering)
+		return 0;
 
 	ane_tm_enable(ane, first);
 
@@ -1367,10 +1601,55 @@ static int __maybe_unused ane_runtime_resume(struct device *dev)
 	return 0;
 }
 
+/*
+ * A wedged engine (a job hung and recovery failed or gave up) no longer
+ * refuses system sleep. Its partitions go off with the sleep, consumer
+ * before its DART suppliers, the same power-off a recovery cycle performs.
+ * On resume an engine whose recovery may still help gets one more
+ * attempt, as from the reset file; a final wedge stays until reboot.
+ */
+static int __maybe_unused ane_system_suspend(struct device *dev)
+{
+	struct ane_device *ane = dev_get_drvdata(dev);
+	int ret;
+
+	mutex_lock(&ane->engine_lock);
+	ane->sleep_wedged = atomic_read(&ane->wedged);
+	mutex_unlock(&ane->engine_lock);
+	if (ane->sleep_wedged)
+		dev_info(dev, "engine wedged; its partitions go off with the sleep\n");
+	ret = pm_runtime_force_suspend(dev);
+	if (ret)
+		ane->sleep_wedged = false;
+	return ret;
+}
+
+static int __maybe_unused ane_system_resume(struct device *dev)
+{
+	struct ane_device *ane = dev_get_drvdata(dev);
+	bool wedged = ane->sleep_wedged;
+	int ret;
+
+	ret = pm_runtime_force_resume(dev);
+	ane->sleep_wedged = false;
+	if (ret || !wedged)
+		return ret;
+	mutex_lock(&ane->pm_lock);
+	if (pm_runtime_resume_and_get(dev) >= 0) {
+		mutex_lock(&ane->engine_lock);
+		if (!ane->removed && !ane->wedge_final && ane_tm_recover(ane) < 0)
+			dev_err(dev, "recovery after system sleep failed; submissions stay disabled\n");
+		mutex_unlock(&ane->engine_lock);
+		pm_runtime_put_autosuspend(dev);
+	}
+	mutex_unlock(&ane->pm_lock);
+	return 0;
+}
+
 // clang-format off
 static const struct dev_pm_ops ane_pm_ops = {
 	SET_RUNTIME_PM_OPS(ane_runtime_suspend, ane_runtime_resume, NULL)
-	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
+	SET_SYSTEM_SLEEP_PM_OPS(ane_system_suspend, ane_system_resume)
 };
 
 // clang-format on

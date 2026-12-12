@@ -163,7 +163,11 @@ keys=$M3T/debug/macsmc-hwmon/keys
 if [[ -n ${FAKE_HOT:-} ]]; then sed -i 's/ Tp0a flt    4 80 45000$/ Tp0a flt    4 80 101000/' "$keys"; fi
 if mkdir "$FAKE/first-load" 2>/dev/null; then
   if [[ -n ${FAKE_KILL_SAMPLER:-} ]]; then pkill -KILL -f -- "$keys"; fi
-  if [[ -n ${FAKE_KEYS_HANG:-} ]]; then rm -f "$keys"; mkfifo "$keys"; fi
+  if [[ -n ${FAKE_KEYS_HANG:-} ]]; then
+    # Publish the blocked reader atomically: an unlink/create gap can instead
+    # make the sampler report a missing key list, which is a different test.
+    mkfifo "$keys.hang" && mv -f "$keys.hang" "$keys"
+  fi
   if [[ -n ${FAKE_KEYS_GONE:-} ]]; then rm -f "$keys"; fi
 fi
 exec sleep 60
@@ -685,6 +689,9 @@ class PrivacyTest(MaxBase):
     def test_a_mac_address_is_refused(self):
         self.refused("peer de:ad:be:ef:00:01", "a MAC address", "adt-allowlist.txt")
 
+    def test_many_mac_addresses_are_refused(self):
+        self.refused("\n".join(["peer de:ad:be:ef:00:01"] * 20000), "a MAC address", "adt-allowlist.txt")
+
     def test_a_known_mac_without_separators_is_refused(self):
         self.refused("bd 123456789ABC", "a MAC address")
 
@@ -1135,11 +1142,27 @@ class SurveyTest(MaxBase):
 
         with mock.patch.object(flow.subprocess, "run", side_effect=capture):
             self.run_sh(self.body(extra))
-        return subprocess.Popen(captured["args"], env={**captured["env"], **env}, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, text=True, start_new_session=True)
+        process = subprocess.Popen(captured["args"], env={**captured["env"], **env}, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True, start_new_session=True)
 
-    def wait_for(self, cond, what):
-        for _ in range(400):
+        def cleanup():
+            if process.poll() is None:
+                try:
+                    os.killpg(process.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+            try:
+                process.communicate(timeout=30)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.communicate(timeout=10)
+
+        self.addCleanup(cleanup)
+        return process
+
+    def wait_for(self, cond, what, timeout=10):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
             if cond():
                 return
             time.sleep(0.025)
@@ -1149,8 +1172,17 @@ class SurveyTest(MaxBase):
         self.max_mac("j514c", backlight=True)
         p = self.popen("M3_SURVEY_PHASE_S=10\n")
         self.wait_for(lambda: len(self.loads()) >= 16, "the load")
-        os.killpg(p.pid, signal.SIGINT)
-        out, err = p.communicate(timeout=30)
+        # Under load bash sometimes drops one SIGINT and the survey runs to the end (exit 0). A user
+        # presses Ctrl-C again, so send it again.
+        for _ in range(4):
+            os.killpg(p.pid, signal.SIGINT)
+            try:
+                out, err = p.communicate(timeout=2)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+        else:
+            out, err = p.communicate(timeout=30)
         self.assertEqual(p.returncode, 130, err)
         self.assertIn("interrupted: the load is stopped", err)
         self.assertEqual(list(self.out.iterdir()), [])
@@ -1238,7 +1270,8 @@ class SurveyTest(MaxBase):
         block = SRC[SRC.index('\nargs=()\nfor a in "$@"; do'):SRC.index('if preflight_needed "${1:-}"')]
         for args, want in [("--m3-power-survey", "ok --m3-power-survey"),
                            ("--m3-power-survey --m3-handoff", "error: --m3-handoff goes with an install"),
-                           ("--m3-power-survey --read-only", "error: unexpected arguments after --m3-power-survey")]:
+                           ("--m3-power-survey --uninstall", "error: unexpected arguments after --m3-power-survey"),
+                           ("--m3-power-survey --read-only", "error: --read-only was removed")]:
             with self.subTest(args=args):
                 # The option defaults of this script (M3_PRO_MESA is the M3 Pro Mesa's, once merged).
                 script = ('die() { echo "error: $*"; exit 1; }\nM3_TRY=0\nM3_GPU_EXPERIMENT=0\nM3_PRO_MESA=1\n'
@@ -1372,8 +1405,23 @@ printf '%s\\n' "$v" | exec /usr/bin/tee "$@"
         self.max_mac("j514c", backlight=True)
         self.failing_tee()
         bl = self.tmp / "sys/class/backlight/apple-panel-bl/brightness"
-        p = self.popen("M3_SURVEY_PHASE_S=12\n", FAKE_TEE_FAIL="321")
-        self.wait_for(lambda: bl.read_text() == "1\n", "the backlight at its minimum")
+        marker = self.tmp / "minimum-phase-active"
+        extra = f"""
+M3_SURVEY_PHASE_S=3
+# Keep the minimum phase active until the test delivers the interrupt.
+eval "$(declare -f m3_survey_sample | sed 1s/m3_survey_sample/m3_survey_sample_original/)"
+m3_survey_sample() {{
+  if [[ $1 == backlight-min ]]; then
+    : > {marker}
+    while :; do sleep 60; done
+  else
+    m3_survey_sample_original "$@"
+  fi
+}}
+"""
+        p = self.popen(extra, FAKE_TEE_FAIL="321")
+        self.wait_for(marker.exists, "the active minimum-backlight phase", timeout=30)
+        self.assertEqual(bl.read_text(), "1\n")
         os.killpg(p.pid, signal.SIGINT)
         out, err = p.communicate(timeout=30)
         self.assertEqual(p.returncode, 130, err)

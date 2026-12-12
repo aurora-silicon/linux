@@ -12,6 +12,7 @@
 #include <linux/linkage.h>
 
 #include <asm/alternative.h>
+#include <asm/apple_cpufeature.h>
 #include <asm/assembler.h>
 #include <asm/asm-offsets.h>
 #include <asm/asm_pointer_auth.h>
@@ -230,6 +231,22 @@ alternative_cb_end
 	ldr	x19, [tsk, #TSK_TI_FLAGS]
 	disable_step_tsk x19, x20
 
+#ifdef CONFIG_ARM64_TPIDRRO_CPU
+	.if	\regsize == 64
+	/*
+	 * Entry trampolines (KPTI or Spectre-BHB) clobber and zero
+	 * tpidrro_el0 on 64-bit EL0 entry. Restore the logical CPU index
+	 * for opted-in tasks while interrupts are masked so returning
+	 * without a context switch (or saving host state in KVM) still
+	 * observes it.
+	 */
+	tbz	x19, #TIF_TPIDRRO_CPU, 1f
+	ldr	w0, [tsk, #TSK_TI_CPU]
+	msr	tpidrro_el0, x0
+1:
+	.endif
+#endif
+
 	/* Check for asynchronous tag check faults in user space */
 	ldr	x0, [tsk, THREAD_SCTLR_USER]
 	check_mte_async_tcf x22, x23, x0
@@ -280,6 +297,28 @@ alternative_else_nop_endif
 	.endif /* \el == 0 */
 	mrs	x22, elr_el1
 	mrs	x23, spsr_el1
+#ifdef CONFIG_ARM64_APPLE_X86_FLAGS
+	.if	\el == 0
+	.if	\regsize == 64
+alternative_if ARM64_HAS_APFLG_APPLE
+	/*
+	 * The CPU saves Apple's x86 parity/adjust flags in ASPSR rather than
+	 * SPSR, and any later exception or another task overwrites ASPSR.
+	 * Keep them in the saved PSTATE, in the bits where EL0 reads them
+	 * from NZCV, so they follow the task like the rest of PSTATE. Only
+	 * threads that turned the flags on need this; under a hypervisor
+	 * each ASPSR access may trap.
+	 */
+	ldr	x0, [tsk, #TSK_TI_FLAGS]
+	tbz	x0, #TIF_APPLE_APFLG, 7f
+	mrs_s	x0, SYS_IMP_APL_ASPSR_EL1
+	ubfx	x0, x0, #ASPSR_APPLE_PF_SHIFT, #2
+	bfi	x23, x0, #PSR_APPLE_PF_SHIFT, #2
+7:
+alternative_else_nop_endif
+	.endif
+	.endif
+#endif
 	stp	lr, x21, [sp, #S_LR]
 
 	/*
@@ -333,10 +372,6 @@ alternative_else_nop_endif
 	.endm
 
 	.macro	kernel_exit, el
-	.if	\el != 0
-	disable_daif
-	.endif
-
 #ifdef CONFIG_ARM64_PSEUDO_NMI
 alternative_if_not ARM64_HAS_GIC_PRIO_MASKING
 	b	.Lskip_pmr_restore\@
@@ -405,6 +440,36 @@ alternative_else_nop_endif
 	mte_set_user_gcr tsk, x0, x1
 
 	apply_ssbd 0, x0, x1
+
+#ifdef CONFIG_ARM64_APPLE_X86_FLAGS
+alternative_if ARM64_HAS_APFLG_APPLE
+	/* Hand the saved x86 parity/adjust flags back to ERET through ASPSR */
+	ldr	x0, [tsk, #TSK_TI_FLAGS]
+	tbz	x0, #TIF_APPLE_APFLG, 4f
+	tst	x22, #PSR_MODE32_BIT		// AArch32 uses bits 27:26 as IT
+	b.ne	4f
+	ubfx	x0, x22, #PSR_APPLE_PF_SHIFT, #2
+	lsl	x0, x0, #ASPSR_APPLE_PF_SHIFT
+	msr_s	SYS_IMP_APL_ASPSR_EL1, x0
+	bic	x22, x22, #(PSR_APPLE_PF_BIT | PSR_APPLE_AF_BIT)
+4:
+alternative_else_nop_endif
+#endif
+
+#ifdef CONFIG_ARM64_TPIDRRO_CPU
+	/*
+	 * Ensure opted-in 64-bit EL0 tasks always return with the logical CPU
+	 * index in tpidrro_el0, including a sibling already in EL1 when
+	 * another thread enabled TIF_TPIDRRO_CPU.
+	 */
+	ldr	x0, [tsk, #TSK_TI_FLAGS]
+	tbz	x0, #TIF_TPIDRRO_CPU, 5f
+	tst	x22, #PSR_MODE32_BIT
+	b.ne	5f
+	ldr	w0, [tsk, #TSK_TI_CPU]
+	msr	tpidrro_el0, x0
+5:
+#endif
 	.endif
 
 	msr	elr_el1, x21			// set up the return data

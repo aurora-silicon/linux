@@ -22,11 +22,7 @@
 };
 
 &display {
-#ifdef ENABLE_DCPEXT_TYPEC
-	iommus = <&dispext0_dart_die1 0>, <&dispext1_dart 0>;
-#else
-	iommus = <&dispext0_dart_die1 0>;
-#endif
+	iommus = <&dispext0_dart_die1 0 0x100 0x0 0x10 0x0>;
 };
 
 &dispext0_dart_die1 {
@@ -107,6 +103,13 @@
 						remote-endpoint = <&atcphy4_typec_lanes>;
 					};
 				};
+
+				port@2 {
+					reg = <2>;
+					typec4_con_tbt: endpoint {
+						remote-endpoint = <&usb4_4_acio_tbt>;
+					};
+				};
 			};
 		};
 	};
@@ -137,6 +140,13 @@
 					reg = <1>;
 					typec5_connector_ss: endpoint {
 						remote-endpoint = <&atcphy5_typec_lanes>;
+					};
+				};
+
+				port@2 {
+					reg = <2>;
+					typec5_con_tbt: endpoint {
+						remote-endpoint = <&usb4_5_acio_tbt>;
 					};
 				};
 			};
@@ -228,5 +238,117 @@
 				remote-endpoint = <&dwc3_5_ss>;
 			};
 		};
+	};
+};
+
+/* USB4 on die 1 */
+&usb4_0_acio_die1 {
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		/* 1: USB4 port */
+		port@1 {
+			reg = <1>;
+			usb4_4_acio_tbt: endpoint {
+				remote-endpoint = <&typec4_con_tbt>;
+			};
+		};
+
+		/* 2: unused(?) USB4 port */
+		/* 3: PCIe */
+		/* 4: USB3 */
+		/* 5: DP0 */
+		/* 6: DP1 */
+	};
+};
+
+&usb4_1_acio_die1 {
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		/* 1: USB4 port */
+		port@1 {
+			reg = <1>;
+			usb4_5_acio_tbt: endpoint {
+				remote-endpoint = <&typec5_con_tbt>;
+			};
+		};
+
+		/* 2: unused(?) USB4 port */
+		/* 3: PCIe */
+		/* 4: USB3 */
+		/* 5: DP0 */
+		/* 6: DP1 */
+	};
+};
+
+/* Keep die-0 ATC common domains always-on across all T6022 boards. */
+&ps_atc0_common {
+	apple,always-on;
+};
+
+&ps_atc1_common {
+	apple,always-on;
+};
+
+&ps_atc2_common {
+	apple,always-on;
+};
+
+&ps_atc3_common {
+	apple,always-on;
+};
+
+/*
+ * Shared die-0 external display clocks and Type-C DP PHY / display crossbar
+ * wiring for dcpext2 (0x48dc00000, crossbar state 4) and dcpext3 (0x50dc00000,
+ * crossbar state 6) over die-0 atcphy0..3. Matches t6021-display2.dtsi and
+ * t6022-j475d.dts; both DCPs remain disabled on J180d.
+ */
+/ {
+	clk_dispext2: clock-dispext2 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <0>;
+		clock-output-names = "clk_dispext2";
+	};
+
+	clk_dispext3: clock-dispext3 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <0>;
+		clock-output-names = "clk_dispext3";
+	};
+};
+
+&die0 {
+	dcp@48dc00000 {
+		clocks = <&clk_dispext2>;
+		apple,connector-type = "USB-C";
+		apple,dptx-phy = <1>;
+		phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>,
+		       <&atcphy2 PHY_TYPE_DP>, <&atcphy3 PHY_TYPE_DP>;
+		phy-names = "typec0", "typec1", "typec2", "typec3";
+		mux-controls = <&atcphy0_xbar 0>, <&atcphy1_xbar 0>,
+			       <&atcphy2_xbar 0>, <&atcphy3_xbar 0>;
+		mux-control-names = "typec0", "typec1", "typec2", "typec3";
+		apple,typec-mux-indices = <4 4 4 4>;
+		apple,typec-dptx-phys = <0 1 2 3>;
+	};
+
+	dcp@50dc00000 {
+		clocks = <&clk_dispext3>;
+		apple,connector-type = "USB-C";
+		apple,dptx-phy = <1>;
+		phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>,
+		       <&atcphy2 PHY_TYPE_DP>, <&atcphy3 PHY_TYPE_DP>;
+		phy-names = "typec0", "typec1", "typec2", "typec3";
+		mux-controls = <&atcphy0_xbar 0>, <&atcphy1_xbar 0>,
+			       <&atcphy2_xbar 0>, <&atcphy3_xbar 0>;
+		mux-control-names = "typec0", "typec1", "typec2", "typec3";
+		apple,typec-mux-indices = <6 6 6 6>;
+		apple,typec-dptx-phys = <0 1 2 3>;
 	};
 };

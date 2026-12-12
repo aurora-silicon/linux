@@ -234,6 +234,11 @@ struct vif_saved_ie {
  * @saved_ie: saved IE info for a vif.
  * @list: linked list.
  * @mgmt_tx: completion for management frame transmit.
+ * @link_down: completion for the link down event a disconnect before a suspend waits for.
+ * @join_cancel_done: completion signaled when a cancelled join ends.
+ * @join_canceling: true while waiting for a cancelled join to end.
+ * @join_reset: the firmware was reset during that wait; the next connect
+ *	admits a replacement once no firmware event is still queued.
  * @mgmt_tx_status: status of last management frame sent to firmware.
  * @mgmt_tx_id:
  * @mgmt_rx_reg: registered rx mgmt frame types.
@@ -251,6 +256,10 @@ struct brcmf_cfg80211_vif {
 	struct vif_saved_ie saved_ie;
 	struct list_head list;
 	struct completion mgmt_tx;
+	struct completion link_down;
+	struct completion join_cancel_done;
+	bool join_canceling;
+	bool join_reset;
 	unsigned long mgmt_tx_status;
 	u32 mgmt_tx_id;
 	u16 mgmt_rx_reg;
@@ -312,11 +321,33 @@ struct brcmf_cfg80211_vif_event {
 	struct brcmf_cfg80211_vif *vif;
 };
 
+/* Wake filters of one associated sleep: the broadcast magic filter, the
+ * EtherType 0x0842 magic filter and one unicast filter per own IPv4 and
+ * IPv6 address.
+ */
+#define BRCMF_LPAS_MAX_IP4		2
+#define BRCMF_LPAS_MAX_FILTERS		(2 + BRCMF_LPAS_MAX_IP4 + NDOL_MAX_ENTRIES)
+#define BRCMF_LPAS_MAX_SLEEP_PARAMS	8
+
 /**
  * struct brcmf_cfg80211_wowl - wowl related information.
  *
  * @active: set on suspend, cleared on resume.
+ * @lpas: associated sleep uses LPAS rather than the standard WoWLAN iovars.
  * @pre_pmmode: firmware PM mode at entering suspend.
+ * @pre_arp_ol: ARP offload mode at entering suspend.
+ * @pre_arpoe: ARP offload enable at entering suspend.
+ * @pre_ndoe: neighbour-discovery offload enable at entering suspend.
+ * @pre_nolinkup: link-up event suppression at entering suspend.
+ * @pre_pkt_filter_mode: packet-filter master mode at entering suspend.
+ * @lpas_filter_ids: packet filters installed for this sleep.
+ * @n_lpas_filters: number of entries in @lpas_filter_ids.
+ * @pre_sleep_params: values of the sleep power iovars at entering suspend.
+ * @sleep_params_set: sleep power iovars changed for this sleep (bit each).
+ * @pre_icmp: ICMP echo offload enable at entering suspend.
+ * @icmp_changed: ICMP echo offload was turned on for this sleep.
+ * @lpas_event_mask: firmware event mask saved across associated sleep.
+ * @lpas_event_mask_len: size of @lpas_event_mask.
  * @nd: net dectect data.
  * @nd_info: helper struct to pass to cfg80211.
  * @nd_data_wait: wait queue to sync net detect data.
@@ -325,12 +356,59 @@ struct brcmf_cfg80211_vif_event {
  */
 struct brcmf_cfg80211_wowl {
 	bool active;
+	bool lpas;
 	u32 pre_pmmode;
+	u32 pre_arp_ol;
+	u32 pre_arpoe;
+	u32 pre_ndoe;
+	u32 pre_nolinkup;
+	u32 pre_pkt_filter_mode;
+	u32 lpas_filter_ids[BRCMF_LPAS_MAX_FILTERS];
+	u8 n_lpas_filters;
+	u32 pre_sleep_params[BRCMF_LPAS_MAX_SLEEP_PARAMS];
+	unsigned long sleep_params_set;
+	u32 pre_icmp;
+	bool icmp_changed;
+	u8 *lpas_event_mask;
+	size_t lpas_event_mask_len;
 	struct cfg80211_wowlan_nd_match *nd;
 	struct cfg80211_wowlan_nd_info *nd_info;
 	wait_queue_head_t nd_data_wait;
 	bool nd_data_completed;
 	bool nd_enabled;
+};
+
+/**
+ * struct brcmf_ps_nap - load-adaptive PM2 sleep return of the primary interface
+ *
+ * @work: deferrable sampler of the frame counters.
+ * @lock: serialises the fields below and the sampler's firmware writes with
+ *	power-save changes, interface up/down and resume.
+ * @frames: rx + tx packets at the last sample.
+ * @stamp: jiffies at the last sample.
+ * @applied_ret_ms: last pm2_sleep_ret value written to firmware (0 if unknown).
+ * @applied_bcn_ret_ms: last pm2_bcn_sleep_ret value written to firmware.
+ * @applied_dtim: last bcn_li_dtim value written to firmware.
+ * @idle_ticks: consecutive quiet samples at or below BRCMF_PS_NAP_IDLE_FPS.
+ * @dtim_unsupported: firmware rejected bcn_li_dtim/pm2_bcn_sleep_ret.
+ * @dtim_prd_valid: AP DTIM period was queried for the current association.
+ * @armed: power save is on with no user timeout, so the sampler runs. Kept
+ *	while the primary interface is down.
+ * @up: the primary interface is up.
+ */
+struct brcmf_ps_nap {
+	struct delayed_work work;
+	struct mutex lock;
+	unsigned long frames;
+	unsigned long stamp;
+	u32 applied_ret_ms;
+	u32 applied_bcn_ret_ms;
+	u8 applied_dtim;
+	u8 idle_ticks;
+	bool dtim_unsupported;
+	bool dtim_prd_valid;
+	bool armed;
+	bool up;
 };
 
 /**
@@ -368,6 +446,7 @@ struct brcmf_cfg80211_wowl {
  * @vif_event: vif event signalling.
  * @wowl: wowl related information.
  * @pno: information of pno module.
+ * @ps_nap: load-adaptive PM2 sleep return.
  */
 struct brcmf_cfg80211_info {
 	struct wiphy *wiphy;
@@ -388,6 +467,10 @@ struct brcmf_cfg80211_info {
 	bool dongle_up;
 	bool scan_tried;
 	bool force_band_setup;
+	/* Regulatory notifier and wiphy PM callbacks are serialized by RTNL. */
+	bool suspended;
+	bool country_pending;
+	char country_alpha2[2];
 	u8 *dcmd_buf;
 	u8 *extra_buf;
 	struct dentry *debugfsdir;
@@ -408,7 +491,9 @@ struct brcmf_cfg80211_info {
 	struct brcmu_d11inf d11inf;
 	struct brcmf_assoclist_le assoclist;
 	struct brcmf_cfg80211_wowl wowl;
+	bool radio_downed;
 	struct brcmf_pno_info *pno;
+	struct brcmf_ps_nap ps_nap;
 	u8 ac_priority[MAX_8021D_PRIO];
 };
 
@@ -531,6 +616,6 @@ void brcmf_cfg80211_free_vif(struct net_device *ndev);
 
 int brcmf_set_wsec(struct brcmf_if *ifp, const u8 *key, u16 key_len, u16 flags);
 int brcmf_cfg80211_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
-			   struct cfg80211_mgmt_tx_params *params, u64 *cookie);
+			   struct cfg80211_mgmt_tx_params *params, u64 cookie);
 
 #endif /* BRCMFMAC_CFG80211_H */

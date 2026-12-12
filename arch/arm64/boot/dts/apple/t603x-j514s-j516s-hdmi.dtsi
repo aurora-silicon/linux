@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
- * HDMI port of the t6030 (M3 Pro) MacBook Pros j514s and j516s.
- *
- * The first external display processor drives ATC3 as a four-lane
- * DisplayPort PHY through the ATC3 display crossbar into an on-board
- * DP-to-HDMI converter, as on the M1/M2 Pro and Max MacBook Pros. The
- * converter has its own power enable, the HDMI port another one, and the
- * port's hotplug signal comes in on an AOP GPIO.
- *
- * The processor stays a hybrid pipeline: while no HDMI display is attached
- * it can still be lent to a USB-C port.
+ * HDMI port of the T6030 (M3 Pro) J514S and J516S: dcpext drives ATC3 as a
+ * four-lane DP PHY into a DP-to-HDMI converter, as on the M1/M2 Pro and Max
+ * MacBook Pros, and can still lend itself to a USB-C port. Its audio is DPA1
+ * on SIO channel 0x66.
  */
+
+/ {
+	aliases {
+		/* The boot loader looks the SIO up by this alias. */
+		sio = &sio;
+	};
+};
 
 &atcphy3 {
 	status = "okay";
@@ -44,14 +45,27 @@
 	       <&atcphy1 PHY_TYPE_DP>, <&atcphy2 PHY_TYPE_DP>;
 	phy-names = "dp-phy", "typec0", "typec1", "typec2";
 	mux-controls = <&atcphy3_xbar 0>, <&atcphy0_xbar 0>,
-		       <&atcphy1_xbar 0>, <&atcphy2_xbar 0>;
-	mux-control-names = "dp-xbar", "typec0", "typec1", "typec2";
+		       <&atcphy1_xbar 0>, <&atcphy2_xbar 0>,
+		       <&atcphy0_xbar 1>, <&atcphy0_xbar 2>,
+		       <&atcphy1_xbar 1>, <&atcphy1_xbar 2>,
+		       <&atcphy2_xbar 1>, <&atcphy2_xbar 2>;
+	mux-control-names = "dp-xbar", "typec0", "typec1", "typec2",
+			    "typec0-dpin0", "typec0-dpin1",
+			    "typec1-dpin0", "typec1-dpin1",
+			    "typec2-dpin0", "typec2-dpin1";
 	mux-index = <0>;
 	apple,dptx-phy = <3>;
 
 	ports {
 		#address-cells = <1>;
 		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+			dcpext_audio: endpoint {
+				remote-endpoint = <&dpaudio1_dcpext>;
+			};
+		};
 
 		port@1 {
 			reg = <1>;
@@ -62,10 +76,29 @@
 	};
 };
 
-/*
- * ATC3 has no USB consumer that would hold its common block on, so across
- * system sleep it would power down and lose the HDMI PHY state.
- */
-&ps_atc3_common {
-	apple,always-on;
+/* DPA1 has no AP-side registers, so it is not a child of the SoC bus. */
+/ {
+	dpaudio1: audio-controller-1 {
+		compatible = "apple,t6030-dpaudio", "apple,dpaudio";
+		dmas = <&sio 0x66>;
+		dma-names = "tx";
+		power-domains = <&ps_dpa1>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+				dpaudio1_dcpext: endpoint {
+					remote-endpoint = <&dcpext_audio>;
+				};
+			};
+		};
+	};
+};
+
+/* The SIO's mailbox; the boot loader enables the SIO with its firmware. */
+&sio_mbox {
+	status = "okay";
 };

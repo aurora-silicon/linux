@@ -6,6 +6,7 @@
  * Copyright The Asahi Linux Contributors
  */
 
+&SOC_NODE {
 	DIE_NODE(cpufreq_e): cpufreq@210e20000 {
 		compatible = "apple,t6000-cluster-cpufreq", "apple,t8103-cluster-cpufreq", "apple,cluster-cpufreq";
 		reg = <0x2 0x10e20000 0 0x1000>;
@@ -24,13 +25,14 @@
 		#performance-domain-cells = <0>;
 	};
 
-	DIE_NODE(avd): avd@286000000 {
+	DIE_NODE(avd): avd@287080000 {
 		compatible = "apple,t6000-avd";
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ DIE_NO 1011 IRQ_TYPE_LEVEL_HIGH>,
 			<AIC_IRQ DIE_NO 1012 IRQ_TYPE_LEVEL_HIGH>;
-		#ifdef APPLE_USE_PMP
-		power-domains = <&DIE_NODE(pmp_report_avd_sys)>;
+		/* Only die 0 has a PMP report entry for AVD. */
+		#if defined(APPLE_USE_PMP) && DIE_NO == 0
+		power-domains = <&pmp_report_avd_sys>;
 		#else
 		power-domains = <&DIE_NODE(ps_avd_sys)>;
 		#endif
@@ -38,9 +40,11 @@
 		reg = <0x2 0x87080000 0x0 0x10000>,
 			<0x2 0x87090000 0x0 0x10000>,
 			<0x2 0x870a0000 0x0 0x4000>,
-			<0x2 0x87100000 0x0 0x10000>;
-		reg-names = "code", "sram", "mbox", "ctrl";
-		iommus = <&DIE_NODE(avd_dart) 0>;
+			<0x2 0x87100000 0x0 0x10000>,
+			<0x2 0x87070000 0x0 0x4000>;
+		reg-names = "code", "sram", "mbox", "ctrl", "piodma";
+		iommus = <&DIE_NODE(avd_dart) 0>, <&DIE_NODE(avd_dart) 1>;
+		dma-coherent;
 	};
 
 	DIE_NODE(avd_dart): iommu@287010000 {
@@ -55,22 +59,20 @@
 	DIE_NODE(dispext0_dart): iommu@289304000 {
 		compatible = "apple,t6000-dart";
 		reg = <0x2 0x89304000 0x0 0x4000>;
-		#iommu-cells = <1>;
+		#iommu-cells = <5>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ DIE_NO 873 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&DIE_NODE(ps_dispext0_cpu0)>;
-		apple,dma-range = <0x0 0x0 0x0 0xfc000000>;
 		status = "disabled";
 	};
 
 	DIE_NODE(dcpext0_dart): iommu@28930c000 {
 		compatible = "apple,t6000-dart";
 		reg = <0x2 0x8930c000 0x0 0x4000>;
-		#iommu-cells = <1>;
+		#iommu-cells = <5>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ DIE_NO 873 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&DIE_NODE(ps_dispext0_cpu0)>;
-		apple,dma-range = <0x1f0 0x0 0x0 0xfc000000>;
 		status = "disabled";
 	};
 
@@ -94,7 +96,8 @@
 		compatible = "apple,t6000-dcpext", "apple,dcpext";
 		mboxes = <&DIE_NODE(dcpext0_mbox)>;
 		mbox-names = "mbox";
-		iommus = <&DIE_NODE(dcpext0_dart) 0>;
+		iommus = <&DIE_NODE(dcpext0_dart) 0 0x0 0x0 0x0 0xfc000000>;
+		apple,hdcp-channels = <(DIE_NO * 0x100 + 7) (DIE_NO * 0x100 + 8)>;
 
 		reg-names = "coproc", "disp-0", "disp-1", "disp-2", "disp-3";
 		reg = <0x2 0x89c00000 0x0 0x4000>,
@@ -114,12 +117,9 @@
 		phandle = <&DIE_NODE(dcpext0)>;
 		apple,dcp-index = <1>;
 		status = "disabled";
-		// required bus properties for 'piodma' subdevice
-		#address-cells = <2>;
-		#size-cells = <2>;
 
 		piodma {
-			iommus = <&DIE_NODE(dispext0_dart) 4>;
+			iommus = <&DIE_NODE(dispext0_dart) 4 0x0 0x0 0x0 0xfc000000>;
 		};
 
 		ports {
@@ -137,22 +137,20 @@
 	DIE_NODE(dispext1_dart): iommu@28c304000 {
 		compatible = "apple,t6000-dart", "apple,t8110-dart";
 		reg = <0x2 0x8c304000 0x0 0x4000>;
-		#iommu-cells = <1>;
+		#iommu-cells = <5>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ DIE_NO 909 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&DIE_NODE(ps_dispext1_cpu0)>;
-		apple,dma-range = <0x0 0x0 0x0 0xfc000000>;
 		status = "disabled";
 	};
 
 	DIE_NODE(dcpext1_dart): iommu@28c30c000 {
 		compatible = "apple,t6000-dart", "apple,t8110-dart";
 		reg = <0x2 0x8c30c000 0x0 0x4000>;
-		#iommu-cells = <1>;
+		#iommu-cells = <5>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ DIE_NO 909 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&DIE_NODE(ps_dispext1_cpu0)>;
-		apple,dma-range = <0x1f0 0x0 0x0 0xfc000000>;
 		status = "disabled";
 	};
 
@@ -176,7 +174,8 @@
 		compatible = "apple,t6000-dcpext", "apple,dcpext";
 		mboxes = <&DIE_NODE(dcpext1_mbox)>;
 		mbox-names = "mbox";
-		iommus = <&DIE_NODE(dcpext1_dart) 0>;
+		iommus = <&DIE_NODE(dcpext1_dart) 0 0x0 0x0 0x0 0xfc000000>;
+		apple,hdcp-channels = <(DIE_NO * 0x100 + 9) (DIE_NO * 0x100 + 10)>;
 
 		reg-names = "coproc", "disp-0", "disp-1", "disp-2", "disp-3";
 		reg = <0x2 0x8cc00000 0x0 0x4000>,
@@ -196,12 +195,9 @@
 		phandle = <&DIE_NODE(dcpext1)>;
 		apple,dcp-index = <2>;
 		status = "disabled";
-		// required bus properties for 'piodma' subdevice
-		#address-cells = <2>;
-		#size-cells = <2>;
 
 		piodma {
-			iommus = <&DIE_NODE(dispext1_dart) 4>;
+			iommus = <&DIE_NODE(dispext1_dart) 4 0x0 0x0 0x0 0xfc000000>;
 		};
 
 		ports {
@@ -378,13 +374,12 @@
 		status = "disabled";
 	};
 
-	DIE_NODE(dpaudio1): audio-controller@39b504000 {
+	DIE_NODE(dpaudio1): audio-controller@39b540000 {
 		compatible = "apple,t6000-dpaudio", "apple,dpaudio";
 		reg = <0x3 0x9b540000 0x0 0x4000>;
 		dmas = <&DIE_NODE(sio) 0x66>;
 		dma-names = "tx";
 		power-domains = <&DIE_NODE(ps_dpa1)>;
-		reset-domains = <&DIE_NODE(ps_dpa1)>;
 		status = "disabled";
 
 		ports {
@@ -399,13 +394,12 @@
 		};
 	};
 
-	DIE_NODE(dpaudio2): audio-controller@39b508000 {
+	DIE_NODE(dpaudio2): audio-controller@39b580000 {
 		compatible = "apple,t6000-dpaudio", "apple,dpaudio";
 		reg = <0x3 0x9b580000 0x0 0x4000>;
 		dmas = <&DIE_NODE(sio) 0x68>;
 		dma-names = "tx";
 		power-domains = <&DIE_NODE(ps_dpa2)>;
-		reset-domains = <&DIE_NODE(ps_dpa2)>;
 		status = "disabled";
 
 		ports {
@@ -429,7 +423,6 @@
 		dmas = <&DIE_NODE(sio) 0x6a>;
 		dma-names = "tx";
 		power-domains = <&DIE_NODE(ps_dpa3)>;
-		reset-domains = <&DIE_NODE(ps_dpa3)>;
 		status = "disabled";
 
 		ports {
@@ -450,7 +443,6 @@
 		dmas = <&DIE_NODE(sio) 0x6c>;
 		dma-names = "tx";
 		power-domains = <&DIE_NODE(ps_dpa4)>;
-		reset-domains = <&DIE_NODE(ps_dpa4)>;
 		status = "disabled";
 
 		ports {
@@ -466,7 +458,6 @@
 	};
 	*/
 
-#ifdef APPLE_T600X_NON_ULTRA
 	DIE_NODE(usb4_0_mbox): mailbox@701100000 {
 		compatible = "apple,t6000-m3-mailbox",
 			"apple,m3-mailbox-v2";
@@ -511,6 +502,7 @@
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ DIE_NO 1309 IRQ_TYPE_LEVEL_HIGH>;
 			#iommu-cells = <1>;
+			power-domains = <&DIE_NODE(ps_atc0_cio)>;
 		};
 
 		DIE_NODE(usb4_0_nhi): nhi@f00000 {
@@ -559,7 +551,6 @@
 			apple,thunderbolt-drom = [00];
 		};
 	};
-#endif
 
 	DIE_NODE(dwc3_0): usb@702280000 {
 		compatible = "apple,t6000-dwc3", "apple,t8103-dwc3";
@@ -622,7 +613,6 @@
 		status = "disabled";
 	};
 
-#ifdef APPLE_T600X_NON_ULTRA
 	DIE_NODE(usb4_1_mbox): mailbox@b01100000 {
 		compatible = "apple,t6000-m3-mailbox",
 			"apple,m3-mailbox-v2";
@@ -667,6 +657,7 @@
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ DIE_NO 1357 IRQ_TYPE_LEVEL_HIGH>;
 			#iommu-cells = <1>;
+			power-domains = <&DIE_NODE(ps_atc1_cio)>;
 		};
 
 		DIE_NODE(usb4_1_nhi): nhi@f00000 {
@@ -715,7 +706,6 @@
 			apple,thunderbolt-drom = [00];
 		};
 	};
-#endif
 
 	DIE_NODE(dwc3_1): usb@b02280000 {
 		compatible = "apple,t6000-dwc3", "apple,t8103-dwc3";
@@ -778,7 +768,6 @@
 		status = "disabled";
 	};
 
-#ifdef APPLE_T600X_NON_ULTRA
 	DIE_NODE(usb4_2_mbox): mailbox@f01100000 {
 		compatible = "apple,t6000-m3-mailbox",
 			"apple,m3-mailbox-v2";
@@ -823,6 +812,7 @@
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ DIE_NO 1405 IRQ_TYPE_LEVEL_HIGH>;
 			#iommu-cells = <1>;
+			power-domains = <&DIE_NODE(ps_atc2_cio)>;
 		};
 
 		DIE_NODE(usb4_2_nhi): nhi@f00000 {
@@ -871,7 +861,6 @@
 			apple,thunderbolt-drom = [00];
 		};
 	};
-#endif
 
 	DIE_NODE(dwc3_2): usb@f02280000 {
 		compatible = "apple,t6000-dwc3", "apple,t8103-dwc3";
@@ -934,7 +923,6 @@
 		status = "disabled";
 	};
 
-#ifdef APPLE_T600X_NON_ULTRA
 	DIE_NODE(usb4_3_mbox): mailbox@1301100000 {
 		compatible = "apple,t6000-m3-mailbox",
 			"apple,m3-mailbox-v2";
@@ -960,7 +948,8 @@
 
 		power-domains = <&DIE_NODE(ps_atc3_cio)>,
 				<&DIE_NODE(ps_atc3_cio_pcie)>,
-				<&DIE_NODE(ps_atc3_cio_usb)>;
+				<&DIE_NODE(ps_atc3_cio_usb)>,
+				<&DIE_NODE(ps_atc3_pcie)>;
 
 		thunderbolt-switch;
 
@@ -978,6 +967,7 @@
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ DIE_NO 1453 IRQ_TYPE_LEVEL_HIGH>;
 			#iommu-cells = <1>;
+			power-domains = <&DIE_NODE(ps_atc3_cio)>;
 		};
 
 		DIE_NODE(usb4_3_nhi): nhi@f00000 {
@@ -1026,7 +1016,6 @@
 			apple,thunderbolt-drom = [00];
 		};
 	};
-#endif
 
 	DIE_NODE(dwc3_3): usb@1302280000 {
 		compatible = "apple,t6000-dwc3", "apple,t8103-dwc3";
@@ -1088,3 +1077,4 @@
 		power-domains = <&DIE_NODE(ps_atc3_usb)>;
 		status = "disabled";
 	};
+};

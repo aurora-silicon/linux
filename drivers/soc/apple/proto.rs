@@ -90,6 +90,32 @@ pub(crate) const CONTROL_REPLY_TYPE: u8 = 0x01;
 
 pub(crate) const TAG_ENTROPY: u8 = 0xE7;
 
+/// The tag of the sleep request, kept out of the pool.
+pub(crate) const TAG_SLEEP: u8 = 0x08;
+
+/// The sleep request's answer, in the bits [`SLEEP_REPLY_MASK`] keeps: the control endpoint,
+/// its tag and the reply type.
+pub(crate) const SLEEP_REPLY: u64 = (EP_CONTROL as u64)
+    | ((TAG_SLEEP as u64) << MSG_TAG_SHIFT)
+    | ((CONTROL_REPLY_TYPE as u64) << MSG_TYPE_SHIFT);
+pub(crate) const SLEEP_REPLY_MASK: u64 = (1 << MSG_PARAM_SHIFT) - 1;
+
+// The answer in the trace, 0x0000_0000_0001_0800.
+static_assert!(0x0000_0000_0001_0800 & SLEEP_REPLY_MASK == SLEEP_REPLY);
+
+/// How long the enclave gets to answer the sleep request.
+pub(crate) const SLEEP_TIMEOUT_MS: u32 = 5000;
+
+/// The first message macOS sends a gated enclave after a sleep. The contents
+/// vary from sleep to sleep, so it is taken to be a doorbell. This is one of them.
+pub(crate) const WAKE_KICK: Message = Message {
+    msg0: 0xffff_ffff_a482_9303,
+    msg1: 0,
+};
+
+/// The control messages a woken enclave sends without being asked, in order.
+pub(crate) const WAKE_TYPES: [u8; 2] = [0x0d, 0x10];
+
 pub(crate) const CONTROL_TIMEOUT_MS: u32 = 2000;
 
 pub(crate) const TAG_POOL_FIRST: u8 = 0x01;
@@ -97,6 +123,7 @@ pub(crate) const TAG_POOL_LAST: u8 = 0x7e;
 
 static_assert!(TAG_POOL_FIRST > 0);
 static_assert!(TAG_POOL_LAST < TAG_ENTROPY);
+static_assert!(TAG_SLEEP >= TAG_POOL_FIRST && TAG_SLEEP <= TAG_POOL_LAST);
 
 pub(crate) struct ControlOp {
     ty: u8,
@@ -158,6 +185,36 @@ pub(crate) fn op_get_entropy() -> ControlOp {
         timeout_ms: CONTROL_TIMEOUT_MS,
         reserved_tag: true,
         name: c"GET_ENTROPY",
+    }
+}
+
+/// Asks the enclave to save its state and gate its own power domain.
+pub(crate) fn op_sleep() -> ControlOp {
+    ControlOp {
+        ty: 0x0c,
+        param: 0x02,
+        data: 0,
+        expect_reply: true,
+        timeout_ms: SLEEP_TIMEOUT_MS,
+        reserved_tag: false,
+        name: c"SLEEP",
+    }
+}
+
+/// Asks the enclave to save its state for a resume from a saved image and
+/// gate its own power domain. The sleep-type (`param`) is the only difference
+/// from [`op_sleep`]: a plain sleep keeps the enclave resident; a hibernation
+/// tells it the host is about to write an image it will resume from a cold
+/// boot, after which the enclave is re-booted rather than woken.
+pub(crate) fn op_hibernate() -> ControlOp {
+    ControlOp {
+        ty: 0x0c,
+        param: 0x03,
+        data: 0,
+        expect_reply: true,
+        timeout_ms: SLEEP_TIMEOUT_MS,
+        reserved_tag: false,
+        name: c"HIBERNATE",
     }
 }
 
@@ -261,5 +318,102 @@ impl ControlReply {
             tag: f.tag,
             data_lo: f.data_lo,
         }
+    }
+}
+
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+#[::kernel::macros::kunit_tests(apple_sep_proto)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_message_round_trips() {
+        let op = op_ool_inbound_size(EP_SBIO, 0x1234_5678);
+        let msg = encode_control(&op, 0x42);
+        assert_eq!(msg.msg1, 0);
+        let f = decode(&msg);
+        assert_eq!(f.ep, EP_CONTROL);
+        assert_eq!(f.tag, 0x42);
+        assert_eq!(f.ty, OP_OOL_INBOUND_SIZE);
+        assert_eq!(f.param, EP_SBIO);
+        assert_eq!(f.data_lo, 0x1234_5678);
+    }
+
+    #[test]
+    fn sleep_request_matches_the_trace() {
+        let msg = encode_control(&op_sleep(), TAG_SLEEP);
+        assert_eq!(msg.msg0, 0x0000_0000_020c_0800);
+        assert_eq!(msg.msg1, 0);
+    }
+
+    #[test]
+    fn hibernate_request_differs_only_in_the_sleep_type() {
+        // Same endpoint, tag and opcode as a plain sleep; only the sleep-type
+        // (param) rises from 2 to 3.
+        let msg = encode_control(&op_hibernate(), TAG_SLEEP);
+        assert_eq!(msg.msg0, 0x0000_0000_030c_0800);
+        assert_eq!(msg.msg1, 0);
+    }
+
+    #[test]
+    fn its_answer_matches_the_trace() {
+        let reply = Message {
+            msg0: 0x0000_0000_0001_0800,
+            msg1: 0,
+        };
+        let f = decode(&reply);
+        assert_eq!(f.ep, EP_CONTROL);
+        assert_eq!(f.ty, CONTROL_REPLY_TYPE);
+        assert_eq!(f.tag, TAG_SLEEP);
+    }
+
+    #[test]
+    fn wake_messages_match_the_trace() {
+        for (raw, ty) in [(0x000d_0000u64, WAKE_TYPES[0]), (0x0010_0000u64, WAKE_TYPES[1])] {
+            let f = decode(&Message { msg0: raw, msg1: 0 });
+            assert_eq!(f.ep, EP_CONTROL);
+            assert_eq!(f.ty, ty);
+        }
+    }
+
+    #[test]
+    fn only_entropy_uses_the_reserved_tag() {
+        assert!(op_get_entropy().uses_reserved_tag());
+        assert!(!op_nop(0).uses_reserved_tag());
+        assert!(!op_security_mode().uses_reserved_tag());
+        assert!(TAG_ENTROPY > TAG_POOL_LAST);
+    }
+
+    #[test]
+    fn shmem_registration_encodes_iova_and_size() -> Result {
+        let msg = shmem_registration(0xBEE0_0000, 0x4_0000)?;
+        assert_eq!(msg.msg0, 0x000b_ee00_0040_00fe);
+        assert_eq!(msg.msg1, 0);
+        let f = decode(&msg);
+        assert_eq!(f.ep, EP_SHMEM);
+        assert_eq!(f.ty, 0x40);
+        Ok(())
+    }
+
+    #[test]
+    fn shmem_registration_takes_the_largest_encodable_window() -> Result {
+        let iova = u64::from(u32::MAX) << IOVA_SHIFT;
+        let msg = shmem_registration(iova, 0xff << IOVA_SHIFT)?;
+        let f = decode(&msg);
+        assert_eq!(f.ty, 0xff);
+        assert_eq!(f.data_lo, u32::MAX);
+        Ok(())
+    }
+
+    #[test]
+    fn shmem_registration_rejects_unencodable_windows() {
+        // Empty, or not a whole number of pages.
+        assert!(shmem_registration(0xBEE0_0000, 0).is_err());
+        assert!(shmem_registration(0xBEE0_0000, 0x4_0800).is_err());
+        assert!(shmem_registration(0xBEE0_0800, 0x4_0000).is_err());
+        // The size field is eight bits of pages.
+        assert!(shmem_registration(0xBEE0_0000, 0x100 << IOVA_SHIFT).is_err());
+        // The IOVA field is 32 bits of pages.
+        assert!(shmem_registration(1u64 << (32 + IOVA_SHIFT), 0x1000).is_err());
     }
 }

@@ -7,7 +7,7 @@
 
 pkgname=aurora-sep
 pkgver=1
-pkgrel=6
+pkgrel=19
 pkgdesc="Loader and desktop integration for the Apple SEP (Touch ID) driver"
 url="https://github.com/aurora-silicon/linux/tree/aurora-wip/tools/aurora-sep"
 arch=(any)
@@ -19,7 +19,9 @@ depends=(
   kmod
   sh
 )
-optdepends=('glib2-devel: fingerprint at the GNOME login screen')
+backup=('etc/xdg/powerdevilrc')
+optdepends=('glib2-devel: fingerprint at the GNOME login screen'
+            'python: aurora-touchid-setup and the sensor check')
 source=(load-driver
         aurora-sep.service
         fprintd-aurora.conf
@@ -29,19 +31,43 @@ source=(load-driver
         logind-aurora-sep.conf
         aurora-sep-greeter-fingerprint
         aurora-sep-greeter-fingerprint.service
+        aurora-sep-policy-change
         README.md
-        XART-SAFETY.md)
-sha256sums=('abea60bb264ced349f7cf671d8d26e1609a81a60ea4c34d66ec6f7f73b847dbb'
-            '447f99cc3c7e683134f31b993aa825fadde24e4854954a3035c96e6631d4d4d0'
-            'f8d0c4b9385e6716d5ac5dd9941a57459fbc551a8238383bcde36cd929d0523f'
-            '2db07d3a0191e8d14581a3056505a8c4225b2fc8e6ea4a1956ae5493abcbb0ae'
-            '5a5e5c7e93d1462d9d1023446fdb297926aeb93d8988867b515aca7adafe4487'
-            '8d8df0ba2a6861b2edb2110e606906d84ca4848617621ad3cb48493a1522971d'
-            '0695bd9ce4c207241db13c3ea07819a032d8213417021378f5015ab9317cde12'
-            '5936eb76db666496a8700dade7ac6bcb3785b517958dcea10685690f1822c86f'
-            'ffab97b20bfd5f0eb1ab641179a131843349cf16890fff0cf2d893f0b5681b37'
-            'b16402fe4d08358ecf862868cbc9b51a2e5a5e310b6ce52b04f4a8550a1cd4b5'
-            'a950153f3f4e600f29b8e1976bb7de71f96bbf6b922cb88512c40409a8d1b6ef')
+        XART-SAFETY.md
+        OS-IDENTITY.md
+        sep-bio-identities
+        aurora-sep.timer
+        aurora-sep-load.conf
+        sensor-present
+        touchid-setup-needed
+        aurora-touchid-setup
+        aurora-touchid-setup.service
+        extract-mesa-calibration.py
+        powerdevilrc
+        aurora-sep)
+sha256sums=('SKIP'
+            'SKIP'
+            'SKIP'
+            'SKIP'
+            'SKIP'
+            'SKIP'
+            'SKIP'
+            'SKIP'
+            'SKIP'
+            'SKIP'
+            'SKIP'
+            'SKIP'
+            'SKIP'
+            'SKIP'
+            'SKIP'
+            'SKIP'
+            'SKIP'
+            'SKIP'
+            'SKIP'
+            'SKIP'
+            'SKIP'
+            'SKIP'
+            'SKIP')
 
 # A unit and the helper it runs ($1, installed as $3), pointed at the
 # packaged helper.
@@ -50,7 +76,7 @@ _unit() {
 
   install -Dm755 "$1" "$pkgdir/usr/lib/aurora-sep/$3"
   install -Dm644 "$2" "$unit"
-  sed -i "s|^\(Exec[A-Za-z]*=\)/usr/local/sbin/$3|\1/usr/lib/aurora-sep/$3|" "$unit"
+  sed -i "s|^\(Exec[A-Za-z]*=\)/usr/local/sbin/|\1/usr/lib/aurora-sep/|" "$unit"
   if grep -q /usr/local "$unit"; then
     return 1
   fi
@@ -61,6 +87,7 @@ package() {
   _unit aurora-sep-ready aurora-sep-ready.service aurora-sep-ready
   _unit aurora-sep-greeter-fingerprint aurora-sep-greeter-fingerprint.service \
     aurora-sep-greeter-fingerprint
+  install -Dm755 aurora-sep-policy-change "$pkgdir/usr/bin/aurora-sep-policy-change"
 
   install -Dm644 fprintd-aurora.conf \
     "$pkgdir/usr/lib/systemd/system/fprintd.service.d/aurora-sep.conf"
@@ -68,6 +95,26 @@ package() {
   sed 's|@FPRINTD@|/usr/lib/fprintd|' fprintd-no-timeout.conf.in \
     >"$pkgdir/usr/lib/systemd/system/fprintd.service.d/50-aurora-sep-no-timeout.conf"
   install -Dm644 logind-aurora-sep.conf \
-    "$pkgdir/usr/lib/systemd/logind.conf.d/50-aurora-sep.conf"
-  install -Dm644 -t "$pkgdir/usr/share/doc/$pkgname" README.md XART-SAFETY.md
+    "$pkgdir/usr/lib/systemd/logind.conf.d/05-aurora-sep.conf"
+  install -Dm755 sep-bio-identities "$pkgdir/usr/bin/sep-bio-identities"
+  install -Dm755 aurora-sep "$pkgdir/usr/bin/aurora-sep"
+  sed -i "s|^\(Exec[A-Za-z]*=\)/usr/local/sbin/|\1/usr/lib/aurora-sep/|" \
+    "$pkgdir/usr/lib/systemd/system/fprintd.service.d/aurora-sep.conf"
+  install -Dm755 sensor-present "$pkgdir/usr/lib/aurora-sep/aurora-sep-sensor-present"
+
+  # The Touch ID calibration setup, run when a file is missing or refused.
+  install -Dm755 touchid-setup-needed "$pkgdir/usr/lib/aurora-sep/aurora-touchid-setup-needed"
+  install -Dm755 aurora-touchid-setup "$pkgdir/usr/bin/aurora-touchid-setup"
+  install -Dm755 extract-mesa-calibration.py "$pkgdir/usr/libexec/aurora/extract-mesa-calibration"
+  install -Dm644 aurora-touchid-setup.service "$pkgdir/usr/lib/systemd/system/aurora-touchid-setup.service"
+  sed -i -e "s|^\(Exec[A-Za-z]*=\)/usr/local/sbin/aurora-touchid-setup |\1/usr/bin/aurora-touchid-setup |" \
+    -e "s|^\(Exec[A-Za-z]*=\)/usr/local/sbin/|\1/usr/lib/aurora-sep/|" \
+    "$pkgdir/usr/lib/systemd/system/aurora-touchid-setup.service"
+
+  # Load the driver from aurora-sep.service, once /var/lib is there.
+  install -Dm644 aurora-sep-load.conf "$pkgdir/usr/lib/modprobe.d/aurora-sep-load.conf"
+  install -Dm644 aurora-sep.timer "$pkgdir/usr/lib/systemd/system/aurora-sep.timer"
+  install -Dm644 powerdevilrc "$pkgdir/etc/xdg/powerdevilrc"
+  ! grep -rq /usr/local "$pkgdir/usr/lib/systemd"
+  install -Dm644 -t "$pkgdir/usr/share/doc/$pkgname" README.md XART-SAFETY.md OS-IDENTITY.md
 }

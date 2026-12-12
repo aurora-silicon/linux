@@ -29,7 +29,9 @@ def main():
         return (root / path).read_text()
     def policy(text):
         start = text.index('        let mut prio = *raw::PRIORITY.get(priority as usize).ok_or(EINVAL)?;')
-        end = text.index('        let inner = WorkQueueInner::ver {', start)
+        # The policy ends with the compute priority override; queue allocation follows.
+        tail = '            prio.5 = 1;\n        }\n'
+        end = text.index(tail, start) + len(tail)
         return text[start:end]
     queue = read('drivers/gpu/drm/asahi/workqueue.rs', args.ref)
     macro = read('rust/macros/versions.rs', args.ref)
@@ -48,7 +50,7 @@ mod module_parameters {
     pub static compute_preempt: Parameter = Parameter;
     pub static mut PARAM: i32 = -1;
     pub struct Parameter;
-    impl Parameter { pub fn value(&self) -> &i32 { unsafe { &*std::ptr::addr_of!(PARAM) } } }
+    impl Parameter { pub fn value(&self) -> i32 { unsafe { *std::ptr::addr_of!(PARAM) } } }
 }
 #[derive(Clone, Copy, Debug, PartialEq)] struct U64(u64);
 #[derive(Clone, Copy, Debug, PartialEq)] enum PipeType { Vertex, Fragment, Compute }
@@ -75,7 +77,7 @@ fn check(select: fn(&Config, PipeType, u32)->Result<raw::Priority,i32>, g14x: bo
             unsafe { module_parameters::PARAM=param; }
             for debug in [false,true] {
                 DEBUG.store(debug,Ordering::Relaxed);
-                let preempt=if param == -1 { (g14x && chip==0x6021)||debug } else { param!=0 };
+                let preempt=if param == -1 { g14x || debug } else { param!=0 };
                 for pipe in [PipeType::Vertex,PipeType::Fragment,PipeType::Compute] {
                     for priority in [0,1,2,3,4,u32::MAX] {
                         let actual=select(&Config{chip_id:chip},pipe,priority);
@@ -104,12 +106,15 @@ fn main() {
     println!("{cases} policy and priority cases PASS");
 }
 '''
+    g15_available = bool(re.search(r'"G15"\s*,\s*"V14_8_3"', macro))
+    if not g15_available:
+        suffix = suffix.replace('    cases+=check(PolicyG15V14_8_3::select,false);\n', '')
     selected = policy(queue)
     sources = {'positive': selected}
     if args.old_ref:
         sources['original'] = policy(read('drivers/gpu/drm/asahi/workqueue.rs', args.old_ref))
     changes = {
-        'all-g14x-auto': ('cfg.chip_id == 0x6021', 'true'),
+        'm2-max-only-gate': ('let preempt_auto = true;', 'let preempt_auto = cfg.chip_id == 0x6021;'),
         'ignore-debug': ('preempt_auto || debug_enabled(DebugFlags::Debug0)', 'preempt_auto'),
         'debug-overrides-zero': ('value => value != 0,', 'value => value != 0 || debug_enabled(DebugFlags::Debug0),'),
         'fragment-priority': ('pipe_type == PipeType::Compute && !preempt', 'pipe_type != PipeType::Vertex && !preempt'),
@@ -127,7 +132,7 @@ fn main() {
         (args.out/f'{name}.log').write_text(run.stdout+run.stderr)
         assert (run.returncode==0)==(name=='positive'), (name,run.returncode)
         results[name]={'returncode':run.returncode,'policy_sha256':sha(body),'compiled_source_sha256':sha(source.read_text())}
-    receipt={'results':results,'policy_sha256':sha(selected),'priority_table_sha256':sha(table),'versions_sha256':sha(macro),'scope':'Actual priority policy, priority table and version macro; controlled parameter/debug inputs. No GPU allocation, firmware scheduling, cancellation or hardware execution.'}
+    receipt={'g15_backend_available':g15_available,'results':results,'policy_sha256':sha(selected),'priority_table_sha256':sha(table),'versions_sha256':sha(macro),'scope':'Actual priority policy, priority table and version macro; controlled parameter/debug inputs. No GPU allocation, firmware scheduling, cancellation or hardware execution.'}
     (args.out/'results.json').write_text(json.dumps(receipt,indent=2)+'\n')
     print(json.dumps(receipt,indent=2))
 

@@ -36,10 +36,6 @@ unsafe impl RawDeviceId for DeviceId {
 // SAFETY: `DRIVER_DATA_OFFSET` is the offset to the `data` field.
 unsafe impl RawDeviceIdIndex for DeviceId {
     const DRIVER_DATA_OFFSET: usize = core::mem::offset_of!(bindings::of_device_id, data);
-
-    fn index(&self) -> usize {
-        self.0.data as usize
-    }
 }
 
 impl DeviceId {
@@ -540,21 +536,6 @@ pub fn stdout() -> Option<Node> {
     }
 }
 
-#[allow(unused_variables)]
-/// Looks up a node in the device tree by phandle.
-pub fn find_node_by_phandle(handle: PHandle) -> Option<Node> {
-    #[cfg(not(CONFIG_OF))]
-    {
-        None
-    }
-    #[cfg(CONFIG_OF)]
-    // SAFETY: bindings::of_find_node_by_phandle always returns a valid pointer or NULL
-    unsafe {
-        #[allow(dead_code)]
-        Node::from_raw(bindings::of_find_node_by_phandle(handle))
-    }
-}
-
 impl Clone for Node {
     fn clone(&self) -> Node {
         // SAFETY: `raw_node` is valid and non-NULL per the type invariant,
@@ -576,13 +557,7 @@ impl Drop for Node {
 /// Create an OF `IdTable` with an "alias" for modpost.
 #[macro_export]
 macro_rules! of_device_table {
-    ($table_name:ident, $module_table_name:ident, $id_info_type: ty, $table_data: expr) => {
-        const $table_name: $crate::device_id::IdArray<
-            $crate::of::DeviceId,
-            $id_info_type,
-            { $table_data.len() },
-        > = $crate::device_id::IdArray::new($table_data);
-
-        $crate::module_device_table!("of", $module_table_name, $table_name);
+    ($($tt:tt)*) => {
+        $crate::module_device_table!("of", $crate::of::DeviceId, $($tt)*);
     };
 }

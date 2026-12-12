@@ -660,6 +660,7 @@ static void pci_init_host_bridge(struct pci_host_bridge *bridge)
 {
 	INIT_LIST_HEAD(&bridge->windows);
 	INIT_LIST_HEAD(&bridge->dma_ranges);
+	INIT_LIST_HEAD(&bridge->ports);
 
 	/*
 	 * We assume we can manage these PCIe features.  Some systems may
@@ -1073,9 +1074,6 @@ static int pci_register_host_bridge(struct pci_host_bridge *bridge)
 			dev_err(&bus->dev, "failed to add bus: %d\n", err);
 	}
 
-	/* Create legacy_io and legacy_mem files for this bus */
-	pci_create_legacy_files(bus);
-
 	if (parent)
 		dev_info(parent, "PCI host bridge to bus %s\n", name);
 	else
@@ -1281,9 +1279,6 @@ add_dev:
 			dev_err(&child->dev, "failed to add bus: %d\n", ret);
 	}
 
-	/* Create legacy_io and legacy_mem files for this bus */
-	pci_create_legacy_files(child);
-
 	return child;
 }
 
@@ -1407,6 +1402,8 @@ static int pci_scan_bridge_extend(struct pci_bus *bus, struct pci_dev *dev,
 	u8 primary, secondary, subordinate;
 	int broken = 0;
 	bool fixed_buses;
+	bool reassign = pcibios_assign_all_busses() &&
+			!pci_find_host_bridge(bus)->no_reassign_bus;
 	u8 fixed_sec, fixed_sub;
 	int next_busnr;
 
@@ -1454,7 +1451,7 @@ static int pci_scan_bridge_extend(struct pci_bus *bus, struct pci_dev *dev,
 	}
 
 	if ((secondary || subordinate) &&
-	    !pcibios_assign_all_busses() && !broken) {
+	    !reassign && !broken) {
 		unsigned int cmax, buses;
 
 		/*
@@ -1496,7 +1493,7 @@ static int pci_scan_bridge_extend(struct pci_bus *bus, struct pci_dev *dev,
 		 * do in the second pass.
 		 */
 		if (!pass) {
-			if (pcibios_assign_all_busses() || broken)
+			if (reassign || broken)
 
 				/*
 				 * Temporarily disable forwarding of the
@@ -2520,6 +2517,7 @@ struct pci_dev *pci_alloc_dev(struct pci_bus *bus)
 	};
 
 	spin_lock_init(&dev->pcie_cap_lock);
+	pcie_aspm_init_dev(dev);
 #ifdef CONFIG_PCI_MSI
 	raw_spin_lock_init(&dev->msi_lock);
 #endif
@@ -2753,6 +2751,8 @@ void pci_device_add(struct pci_dev *dev, struct pci_bus *bus)
 	pci_reassigndev_resource_alignment(dev);
 
 	pci_init_capabilities(dev);
+
+	platform_pci_configure_wake(dev);
 
 	/*
 	 * Add the device to our list of discovered devices
@@ -3519,6 +3519,13 @@ void pci_lock_rescan_remove(void)
 	mutex_lock(&pci_rescan_remove_lock);
 }
 EXPORT_SYMBOL_GPL(pci_lock_rescan_remove);
+
+/* Work cancelled by removal must not wait on the remover's own lock. */
+bool pci_trylock_rescan_remove(void)
+{
+	return mutex_trylock(&pci_rescan_remove_lock);
+}
+EXPORT_SYMBOL_GPL(pci_trylock_rescan_remove);
 
 void pci_unlock_rescan_remove(void)
 {

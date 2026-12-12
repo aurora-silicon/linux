@@ -20,8 +20,6 @@
 #include "scan_param.h"
 #include "join_param.h"
 
-#define BRCMF_FW_UNSUPPORTED	23
-
 /* MIN branch version supporting join iovar versioning */
 #define MIN_JOINEXT_V1_FW_MAJOR 17u
 /* Branch/es supporting join iovar versioning prior to
@@ -57,10 +55,11 @@ static const struct brcmf_feat_fwcap brcmf_fwcap_map[] = {
 	{ BRCMF_FEAT_MONITOR_FLAG, "rtap" },
 	{ BRCMF_FEAT_MONITOR_FMT_RADIOTAP, "rtap" },
 	{ BRCMF_FEAT_DOT11H, "802.11h" },
-	{ BRCMF_FEAT_SAE, "sae " },
+	{ BRCMF_FEAT_SAE, "sae" },
 	{ BRCMF_FEAT_FWAUTH, "idauth" },
 	{ BRCMF_FEAT_SAE_EXT, "sae_ext" },
-	{ BRCMF_FEAT_GCMP, "gcmp"}
+	{ BRCMF_FEAT_GCMP, "gcmp" },
+	{ BRCMF_FEAT_LPAS, "lpas" },
 };
 
 #ifdef DEBUG
@@ -244,11 +243,12 @@ static void brcmf_feat_iovar_data_set(struct brcmf_if *ifp,
 static void brcmf_feat_firmware_capabilities(struct brcmf_if *ifp)
 {
 	struct brcmf_pub *drvr = ifp->drvr;
-	char caps[MAX_CAPS_BUFFER_SIZE];
+	char caps[MAX_CAPS_BUFFER_SIZE + 1] = {};
+	char *cap, *next = caps;
 	enum brcmf_feat_id id;
 	int i, err;
 
-	err = brcmf_fil_iovar_data_get(ifp, "cap", caps, sizeof(caps));
+	err = brcmf_fil_iovar_data_get(ifp, "cap", caps, sizeof(caps) - 1);
 	if (err) {
 		bphy_err(drvr, "could not get firmware cap (%d)\n", err);
 		return;
@@ -256,12 +256,17 @@ static void brcmf_feat_firmware_capabilities(struct brcmf_if *ifp)
 
 	brcmf_dbg(INFO, "[ %s]\n", caps);
 
-	for (i = 0; i < ARRAY_SIZE(brcmf_fwcap_map); i++) {
-		if (strnstr(caps, brcmf_fwcap_map[i].fwcap_id, sizeof(caps))) {
+	while ((cap = strsep(&next, " \t\r\n")) != NULL) {
+		if (!*cap)
+			continue;
+
+		for (i = 0; i < ARRAY_SIZE(brcmf_fwcap_map); i++) {
+			if (strcmp(cap, brcmf_fwcap_map[i].fwcap_id))
+				continue;
 			id = brcmf_fwcap_map[i].feature;
 			brcmf_dbg(INFO, "enabling feature: %s\n",
 				  brcmf_feat_names[id]);
-			ifp->drvr->feat_flags |= BIT(id);
+			drvr->feat_flags |= BIT(id);
 		}
 	}
 }
@@ -323,18 +328,29 @@ int brcmf_feat_attach(struct brcmf_pub *drvr)
 					  "pfn_gscan_cfg",
 					  &gscan_cfg, sizeof(gscan_cfg));
 	brcmf_feat_iovar_int_get(ifp, BRCMF_FEAT_PNO, "pfn");
-	if (drvr->bus_if->wowl_supported)
-		brcmf_feat_iovar_int_get(ifp, BRCMF_FEAT_WOWL, "wowl");
-	if (brcmf_feat_is_enabled(ifp, BRCMF_FEAT_WOWL)) {
-		err = brcmf_fil_iovar_int_get(ifp, "wowl_cap", &wowl_cap);
+	if (drvr->bus_if->wowl_transport && drvr->bus_if->wowl_wake) {
+		u32 wowl;
+
+		/* A usable WoWLAN path needs both firmware iovars. Keep the
+		 * firmware error intact so every failure, not just UNSUPPORTED,
+		 * suppresses capability advertisement.
+		 */
+		ifp->fwil_fwerr = true;
+		err = brcmf_fil_iovar_int_get(ifp, "wowl", &wowl);
+		if (!err)
+			err = brcmf_fil_iovar_int_get(ifp, "wowl_cap", &wowl_cap);
+		ifp->fwil_fwerr = false;
 		if (!err) {
-			ifp->drvr->feat_flags |= BIT(BRCMF_FEAT_WOWL_ARP_ND);
+			drvr->feat_flags |= BIT(BRCMF_FEAT_WOWL) |
+					    BIT(BRCMF_FEAT_WOWL_ARP_ND);
 			if (wowl_cap & BRCMF_WOWL_PFN_FOUND)
-				ifp->drvr->feat_flags |=
-					BIT(BRCMF_FEAT_WOWL_ND);
+				drvr->feat_flags |= BIT(BRCMF_FEAT_WOWL_ND);
 			if (wowl_cap & BRCMF_WOWL_GTK_FAILURE)
-				ifp->drvr->feat_flags |=
-					BIT(BRCMF_FEAT_WOWL_GTK);
+				drvr->feat_flags |= BIT(BRCMF_FEAT_WOWL_GTK);
+			brcmf_dbg(INFO, "enabling feature: %s\n",
+				  brcmf_feat_names[BRCMF_FEAT_WOWL]);
+		} else {
+			brcmf_dbg(TRACE, "WOWL feature check failed: %d\n", err);
 		}
 	}
 	/* MBSS does not work for all chips */

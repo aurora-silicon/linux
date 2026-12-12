@@ -13,12 +13,17 @@ struct typec_switch_dev {
 };
 
 struct typec_mux_dev {
+	struct module *owner;
 	struct device dev;
 	typec_mux_set_fn_t set;
 	typec_mux_set_fn_t prepare;
 	typec_mux_set_fn_t finish;
 	typec_mux_notify_fn_t commit;
 	typec_mux_notify_fn_t abort;
+	bool removed;
+	bool safe_after_role;
+	bool transient_timeouts;
+	bool dp_joins_usb;
 };
 
 #define to_typec_switch_dev(_dev_) container_of(_dev_, struct typec_switch_dev, dev)
@@ -39,6 +44,8 @@ struct typec_thunderbolt_switch_dev {
 	struct module *owner;
 	typec_thunderbolt_switch_set_fn_t set;
 	struct atomic_notifier_head notifiers;
+	bool pd_ordered_stop;
+	bool (*sleep_stop)(struct typec_thunderbolt_switch_dev *sw);
 };
 
 #define to_typec_thunderbolt_switch_dev(_dev_) \

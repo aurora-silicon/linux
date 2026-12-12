@@ -20,6 +20,7 @@ impl<T> KBox<T>{fn new(v:T,_g:u32)->Result<Self>{Ok(Self(Box::new(v)))}}
 impl<T> Deref for KBox<T>{type Target=T;fn deref(&self)->&T{&self.0}}
 mod mmu {
  pub const UAT_PGSZ:usize=0x4000;
+ pub const PROT_FW_SHARED_RW:u32=1;
  pub const PROT_GPU_FW_SHARED_RW:u32=3;
  pub const PROT_GPU_SHARED_RW:u32=2;
  pub struct Vm;
@@ -35,7 +36,7 @@ impl KernelObject{
  fn map_range(&self,_v:&mmu::Vm,_r:Range<usize>,_a:Range<u64>,_align:u64,_p:u32,_g:u32)->Result<mmu::KernelMapping>{Err(-28)}
 }
 struct Allocator<'a>{_p:std::marker::PhantomData<&'a ()>}
-impl Allocator<'_>{fn kernel(&self,size:usize,align:u64,p:u32,_c:CpuMap)->Result<KernelObject>{assert_eq!(size,mmu::UAT_PGSZ);assert_eq!(align,0x4000);assert_eq!(p,3);Ok(KernelObject{va:0x40000000,size})}}
+impl Allocator<'_>{fn kernel(&self,size:usize,align:u64,p:u32,_c:CpuMap)->Result<KernelObject>{assert_eq!(size,mmu::UAT_PGSZ);assert_eq!(align,0x4000);assert_eq!(p,mmu::PROT_FW_SHARED_RW,"the fragment status page's kernel mapping is firmware-only");Ok(KernelObject{va:0x40000000,size})}}
 mod buffer{
  use super::*;
  pub fn compact_alias(o:&KernelObject,_v:&mmu::Vm,r:Range<usize>,align:u64,p:u32,guard:usize)->Result<mmu::KernelMapping>{assert!(r.end<=o.size);assert_eq!(align,0x4000);assert_eq!(guard,0x4000);assert!(p==2||p==3);Ok(mmu::KernelMapping{va:o.va+r.start as u64})}
@@ -77,17 +78,22 @@ def main():
     p.add_argument('--mutation', action='store_true')
     args = p.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
-    source = (subprocess.check_output(['git','show','990a45b609dd:'+PATH], cwd=ROOT,text=True)
+    source = (subprocess.check_output(['git','show','990a45b609dd:'+PATH.replace('/asahi/', '/asahi-neo/')], cwd=ROOT,text=True)
               if args.old else (ROOT/PATH).read_text())
-    structure = item(source, 'pub(super) struct Generation').replace('pub(super)', '')
-    constructor = item(source[source.index('impl Generation'):], '    fn new(')
-    addresses = item(source, '    pub(super) fn addresses').replace('pub(super)', '')
+    # The G17P generation is NeoGeneration since the M5 one joined it behind
+    # the Generation enum; the old revision still calls it Generation.
+    generation = 'Generation' if args.old else 'NeoGeneration'
+    structure = item(source, 'pub(super) struct ' + generation + ' ').replace('pub(super)', '')
+    implementation = source[source.index('impl ' + generation + ' {'):]
+    constructor = item(implementation, '    fn new(')
+    addresses = item(implementation, '    pub(super) fn addresses').replace('pub(super)', '')
     storage=(ROOT/'drivers/gpu/drm/asahi/g17/fw/render/storage.rs').read_text()
     constants=[]
     for name in ['STATE_SIZE','DEFLAKE','TA_STATUS','AUXILIARY','AUXILIARY_SIZE']:
         line=next(x for x in storage.splitlines() if 'const '+name+':' in x)
         constants.append(line.replace('pub(crate)','pub'))
-    code=PREFIX.replace('CONSTANTS','\n'.join(constants))+structure+'\nimpl Generation{'+constructor+addresses+'}\n'+MAIN
+    code=(PREFIX.replace('CONSTANTS','\n'.join(constants))+structure+'\nimpl '+generation+'{'+constructor+addresses+'}\n'
+          +('' if generation=='Generation' else 'type Generation='+generation+';\n')+MAIN)
     if args.mutation:
         code=code.replace('self.state.gpu_va() + storage::AUXILIARY as u64','self.state.gpu_va()')
     path=args.output/'controls.rs';path.write_text(code)

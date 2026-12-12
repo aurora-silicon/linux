@@ -21,16 +21,34 @@ typedef uint32_t u32;
 #define A(n) (n)
 #define D(n) (n)
 #define READ_ONCE(x) (x)
-#define mutex_lock(x) ((void)(x))
-#define mutex_unlock(x) ((void)(x))
+#define mutex_lock(x) do { assert(!*(x)); *(x) = 1; } while (0)
+#define mutex_unlock(x) do { assert(*(x)); *(x) = 0; } while (0)
+#define dev_info(...) ((void)0)
+#define dev_warn_once(...) ((void)0)
+#define cpu_to_le32(x) htole32(x)
+#define le32_to_cpu(x) le32toh(x)
+#include <endian.h>
+typedef uint32_t __le32;
+static void put_unaligned_le64(uint64_t value, void *p)
+{
+    value = htole64(value);
+    memcpy(p, &value, sizeof(value));
+}
 #define dev_warn(...) ((void)0)
 struct dcp_v14_board { bool panel_power; };
 struct apple_dcp_v14 {
     const struct dcp_v14_board *board;
     bool started, failed, panel_off, ctm_valid, opened, powered, external;
+    bool clamshell, typec, panel_blank;
+    u32 lid;
     int lock;
 };
-struct apple_dcp { struct apple_dcp_v14 *v14; bool external; void *dev; int mode_state; };
+struct apple_dcp {
+    struct apple_dcp_v14 *v14;
+    bool external, clamshell_crtc_on;
+    void *dev, *avep;
+    int mode_state;
+};
 static u32 get_unaligned_le32(const void *p)
 {
     const u8 *b = p;
@@ -40,12 +58,13 @@ static u32 get_unaligned_le32(const void *p)
 struct firmware {
     unsigned int calls, method[4], refuse_method;
     int transport;
-    bool on;
+    bool on, closed;
 };
 
 static struct firmware firmware;
 static bool black_ok = true;
-static unsigned int black_frames;
+static unsigned int black_frames, releases;
+static bool backlight_on;
 static int dcp_v14_call(struct apple_dcp_v14 *v14, unsigned int method,
                         const void *in, u32 in_size, void *out, u32 out_size,
                         u32 completion)
@@ -54,18 +73,19 @@ static int dcp_v14_call(struct apple_dcp_v14 *v14, unsigned int method,
     const u8 *bytes = in;
     unsigned int i;
 
-    (void)v14;
-    assert(completion == 0);
+    assert(v14->lock && completion == 0);
 
     assert(fw->calls < 4);
     fw->method[fw->calls++] = method;
     if (method == 475) {
         assert(in_size == 4 && out_size == 0 && !out);
-        assert(bytes[0] == 1);
+        assert(bytes[0] == (fw->closed ? 2 : 1));
     } else {
         assert(method == 472);
         assert(in_size == 12 && out_size == 8 && out);
         assert(bytes[0] == fw->on);
+        if (!fw->on)
+            assert(black_frames > releases || v14->lid == 2);
     }
     for (i = 1; i < in_size; i++)
         assert(bytes[i] == 0);
@@ -78,14 +98,33 @@ static int dcp_v14_call(struct apple_dcp_v14 *v14, unsigned int method,
     return 0;
 }
 
-static bool dcp_v14_present(struct apple_dcp_v14 *v14, void *fb,
-                            u32 width, u32 height, u32 y, void *ctm)
+struct drm_framebuffer { int ref; };
+static bool dcp_v14_bl_dpms_applies(struct apple_dcp_v14 *v14, struct apple_dcp *dcp)
 {
-    assert(!fb && !width && !height && !y && !ctm);
-    assert(!v14->panel_off);
+    return v14 == dcp->v14 && v14->started;
+}
+static void dcp_backlight_dpms(struct apple_dcp *dcp, bool on)
+{
+    assert(dcp->v14 && !dcp->v14->typec);
+    backlight_on = on;
+}
+static bool dcp_v14_present_locked(struct apple_dcp_v14 *v14, void *fb, u32 width,
+                                   u32 height, u32 y, void *ctm, struct drm_framebuffer **retired)
+{
+    assert(!fb && !width && !height && !y && !ctm && !*retired);
+    assert(v14->lock && !v14->panel_off && !v14->typec && v14->lid != 2);
     black_frames++;
     return black_ok;
 }
+static void dcp_release_all_retained_framebuffers(struct apple_dcp *dcp)
+{
+    assert(!dcp->v14->lock && black_ok);
+    releases++;
+}
+static void drm_framebuffer_put(struct drm_framebuffer *fb) { (void)fb; assert(0); }
+static void av_service_disconnect(void *service) { (void)service; assert(0); }
+static void dcp_clamshell_changed(struct apple_dcp *dcp) { assert(!dcp->v14->lock); }
+static void iomfb_v14_7_typec_power_off(struct apple_dcp *dcp) { assert(dcp->v14->typec); }
 /* The external branch is outside this regression; it must never run here. */
 static int dcp_v14_set_power(struct apple_dcp_v14 *v14, bool on)
 {
@@ -94,7 +133,7 @@ static int dcp_v14_set_power(struct apple_dcp_v14 *v14, bool on)
     assert(0);
     return 0;
 }
-static void dcp_mode_invalidate(void *state) { (void)state; assert(0); }
+static void dcp_mode_invalidate(void *state) { (void)state; }
 @@CALLBACK@@
 @@FUNCTIONS@@
 
@@ -124,11 +163,12 @@ static void sleep_wake(void)
     struct apple_dcp dcp = {.v14 = &v14};
 
     firmware = (struct firmware){0};
-    black_frames = 0;
+    black_frames = releases = 0;
     iomfb_v14_7_poweron(&dcp);
     assert(!firmware.calls && !v14.panel_off);
     iomfb_v14_7_poweroff(&dcp);
     assert(v14.panel_off && firmware.calls == 1 && black_frames == 1);
+    assert(dcp_v14_panel_dark(&v14) && !backlight_on && releases == 1);
     assert(firmware.method[0] == 472);
     iomfb_v14_7_poweroff(&dcp);
     assert(firmware.calls == 1 && black_frames == 1);
@@ -136,24 +176,36 @@ static void sleep_wake(void)
     v14.ctm_valid = true;
     iomfb_v14_7_poweron(&dcp);
     assert(!v14.panel_off && !v14.ctm_valid && firmware.calls == 3);
+    assert(backlight_on && !dcp_v14_panel_dark(&v14));
     assert(firmware.method[1] == 475 && firmware.method[2] == 472);
     iomfb_v14_7_poweron(&dcp);
     assert(firmware.calls == 3);
+    firmware = (struct firmware){0};
+    iomfb_v14_7_poweroff(&dcp);
+    firmware.on = true;
+    iomfb_v14_7_poweron(&dcp);
+    assert(firmware.calls == 3 && firmware.method[1] == 475 && firmware.method[2] == 472);
+    assert(black_frames == 2 && releases == 2 && !v14.panel_off);
 }
 
 static void refused_transition(bool on, int error)
 {
-    struct apple_dcp_v14 v14 = {.panel_off = on};
-    firmware = (struct firmware){.on = on, .refuse_method = 472, .transport = error};
+    const struct dcp_v14_board board = {.panel_power = true};
+    struct apple_dcp_v14 v14 = {.board = &board, .started = true, .panel_off = on};
+    struct apple_dcp dcp = {.v14 = &v14};
+    void (*transition)(struct apple_dcp *) = on ? iomfb_v14_7_poweron : iomfb_v14_7_poweroff;
 
-    assert(dcp_v14_panel_set_power(&v14, on) == (error ? error : -EIO));
+    firmware = (struct firmware){.on = on, .refuse_method = 472, .transport = error};
+    black_frames = releases = 0;
+    transition(&dcp);
     assert(v14.panel_off == on);
     assert(firmware.calls == (on ? 2 : 1));
     /* A refusal must leave the state retryable, particularly a failed wake. */
     firmware.calls = 0;
     firmware.refuse_method = 0;
-    assert(dcp_v14_panel_set_power(&v14, on) == 0);
+    transition(&dcp);
     assert(v14.panel_off == !on);
+    assert(firmware.calls == (on ? 2 : 1) && firmware.method[firmware.calls - 1] == 472);
 }
 
 static void incomplete_or_unsupported(void)
@@ -163,7 +215,7 @@ static void incomplete_or_unsupported(void)
     struct apple_dcp dcp = {.v14 = &v14};
 
     firmware = (struct firmware){0};
-    black_frames = 0;
+    black_frames = releases = 0;
     black_ok = false;
     iomfb_v14_7_poweroff(&dcp);
     assert(!v14.panel_off && !firmware.calls && black_frames == 1);
@@ -182,11 +234,38 @@ static void incomplete_or_unsupported(void)
 
 static void refused_panel_selection(void)
 {
-    struct apple_dcp_v14 v14 = {.panel_off = true};
+    struct apple_dcp_v14 v14 = {.started = true, .panel_off = true};
+    struct apple_dcp dcp = {.v14 = &v14};
     firmware = (struct firmware){.on = true, .refuse_method = 475, .transport = -EIO};
 
-    assert(dcp_v14_panel_set_power(&v14, true) == -EIO);
-    assert(v14.panel_off && firmware.calls == 1 && firmware.method[0] == 475);
+    iomfb_v14_7_poweron(&dcp);
+    assert(v14.panel_off && !v14.lid && firmware.calls == 1 && firmware.method[0] == 475);
+}
+
+static void clamshell(void)
+{
+    const struct dcp_v14_board board = {.panel_power = true};
+    struct apple_dcp_v14 v14 = {.board = &board, .started = true, .clamshell = true};
+    struct apple_dcp dcp = {.v14 = &v14, .clamshell_crtc_on = true};
+
+    firmware = (struct firmware){.closed = true};
+    black_frames = releases = 0;
+    iomfb_v14_7_set_lid(&dcp, true);
+    assert(v14.panel_off && v14.lid == 2 && firmware.calls == 2 && black_frames == 1);
+    iomfb_v14_7_poweroff(&dcp);
+    assert(v14.panel_blank && firmware.calls == 2 && black_frames == 1);
+    iomfb_v14_7_poweron(&dcp);
+    assert(v14.panel_off && firmware.calls == 2);
+    firmware.closed = false;
+    firmware.on = true;
+    iomfb_v14_7_set_lid(&dcp, false);
+    assert(!v14.panel_off && v14.lid == 1 && firmware.calls == 4);
+    assert(firmware.method[2] == 475 && firmware.method[3] == 472);
+    v14.typec = true;
+    v14.panel_off = true;
+    iomfb_v14_7_poweroff(&dcp);
+    iomfb_v14_7_poweron(&dcp);
+    assert(v14.panel_off && firmware.calls == 4 && black_frames == 1);
 }
 
 int main(void)
@@ -201,9 +280,10 @@ int main(void)
     refused_transition(true, -110);
     refused_panel_selection();
     incomplete_or_unsupported();
+    clamshell();
     power_callbacks();
     puts("PASS: sleep/wake ordering, idempotence, wire layouts, refusals, "
-         "transport failures and internal power callbacks");
+         "transport failures, clamshell routing and internal power callbacks");
 }
 '''
 
@@ -212,21 +292,24 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=pathlib.Path,
                         default=ROOT / "drivers/gpu/drm/apple/iomfb_v14_7.c")
+    parser.add_argument("--cc", default="clang")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="v14-panel-power-") as temporary:
         scratch = pathlib.Path(temporary)
         source = scratch / "test.c"
         driver = args.source.read_text()
-        functions = []
-        for name in ("dcp_v14_panel_set_power", "iomfb_v14_7_poweron", "iomfb_v14_7_poweroff"):
-            match = re.search(r"^\w[\w\s*]*?\b" + name + r"\(", driver, re.M)
+        functions = {}
+        for name in ("dcp_v14_description_tag", "dcp_v14_panel_dark", "dcp_v14_power_call",
+                     "dcp_v14_panel_off_locked", "dcp_v14_panel_on_locked", "dcp_v14_blank",
+                     "iomfb_v14_7_set_lid", "iomfb_v14_7_poweron", "iomfb_v14_7_poweroff"):
+            match = re.search(r"^\w[\w *]*?\b" + name + r"\([^;{]+\)\s*(?=\{)", driver, re.M)
             assert match, name
-            start = driver.index("{", match.end())
+            start = match.end()
             end, depth = start + 1, 1
             while depth:
                 depth += (driver[end] == "{") - (driver[end] == "}")
                 end += 1
-            functions.append(driver[match.start():end])
+            functions[name] = driver[match.start():end]
         # Exercise the real callback entry and dispatch, before unrelated handlers.
         # This catches accidentally placing panel handling in the external-only path.
         begin = driver.rindex("static int dcp_v14_callback(")
@@ -257,11 +340,12 @@ static int dcp_v14_external_callback(struct apple_dcp_v14 *v, u32 tag,
     return -ENOENT;
 }
 """
-        program = TEST.replace("@@FUNCTIONS@@", "\n".join(functions))
+        stub += functions.pop("dcp_v14_description_tag")
+        program = TEST.replace("@@FUNCTIONS@@", "\n".join(functions.values()))
         source.write_text(program.replace("@@CALLBACK@@", stub + callback))
         binary = scratch / "test"
         subprocess.run(
-            ["clang", "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+            [args.cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror",
              "-fsanitize=address,undefined", "-g", str(source), "-o", str(binary)],
             check=True,
         )

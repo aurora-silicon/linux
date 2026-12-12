@@ -7,7 +7,7 @@ use crate::g17::{
     buffer::BufferIds,
     channel::Rings,
     context::Context,
-    fw::channels::{ControlRecord, SchedulerStateRelease},
+    fw::channels::ControlRecord,
     initdata::InitData,
     queue::render::RetiredBinding,
     recovery::Memory as _,
@@ -33,6 +33,7 @@ impl Reclaim {
             Self::Context(context) => {
                 context.release_execution();
                 drop(context.take_render_pool());
+                context.release_render_id();
                 drop(context);
             }
         }
@@ -100,6 +101,8 @@ impl ReclaimBatch {
 
 struct Service<'a> {
     render: &'a mut super::render::RenderState,
+    admission: &'a crate::g17::queue::admission::Pool,
+    objects: &'a Arc<crate::g17::object::Pool>,
     compute: &'a [Option<ComputeEntry>],
     buffers: &'a mut BufferIds,
     init: &'a InitData,
@@ -109,14 +112,14 @@ struct Service<'a> {
 
 impl Host for Service<'_> {
     fn render_idle(&mut self, context: &Arc<Context>) -> Result<bool> {
-        self.render.teardown_idle(context)
+        self.render.release_idle(context)
     }
     fn compute_idle(&self, context: &Arc<Context>) -> bool {
         self.compute
             .iter()
             .flatten()
-            .filter_map(|entry| entry.queue.as_ref())
-            .all(|queue| queue.idle_for_context(context))
+            .filter_map(|entry| entry.queue.as_deref())
+            .all(|queue| queue.idle_for_context(context) && !queue.switching_from(context))
     }
     fn flists_released(&self, context: &Arc<Context>) -> bool {
         self.render.teardown_pools_released(context)
@@ -124,21 +127,30 @@ impl Host for Service<'_> {
     fn control_backpressured(&self) -> bool {
         self.render.control_backpressured()
     }
-    fn publish(&mut self, record: &SchedulerStateRelease) -> Result<u32> {
-        Rings::publish_control(
+    fn publish_release(&mut self, page_va: u64, id: [u8; 4]) -> Result<u32> {
+        let next = Rings::publish_control(
             self.init,
-            &ControlRecord::SchedulerStateRelease(SchedulerStateRelease::new(
-                record.page_va,
-                record.id,
-            )),
-        )
+            &ControlRecord::SchedulerStateRelease(self.init.scheduler_release(page_va, id)),
+        )?;
+        crate::g17::channel::published_release();
+        Ok(next)
     }
     fn notify(&mut self) -> Result {
         self.primary.notify(MSG_CONTROL_NOTIFY)
     }
     fn detach(&mut self, context: &Arc<Context>) -> Result {
-        self.render
+        let linked = context.retain_linked_work(self.objects);
+        let (_, _, slots) = self.render.exit_scope(context);
+        crate::g17::trace::teardown(5, u64::from(context.id()), slots, u64::from(linked));
+        let kept = self
+            .render
             .detach_context(context, self.buffers, self.reclaim)?;
+        // The firmware consumed this context's scheduler release after its kill (if any)
+        // was acknowledged and its pairs went idle: it no longer names these pairs, so
+        // their kill hold ends here rather than at the next processor stop. Pairs kept out
+        // of service keep theirs until then.
+        self.admission.release_killed_slots(slots & !kept);
+        self.admission.hold_kept_slots(kept);
         // detach_context preflights this slot together with every graph slot.
         // Retain it before Pending removes its reference under the device lock.
         self.reclaim.context(context)
@@ -168,11 +180,13 @@ impl Firmware {
     pub(in crate::g17) fn service_teardown(&mut self, reclaim: &mut ReclaimBatch) -> Result {
         self.queues.render.collect_reclaimable(reclaim)?;
         if self.queues.teardown.is_empty() {
+            self.queues.sync_render_holds();
             return Ok(());
         }
         self.queues.render.observe_teardown_releases(&self.init)?;
         let recovery = self.recovery.pending() || self.init.recovery_state()? != 0;
         let Registry {
+            admission,
             render,
             compute,
             buffers,
@@ -181,6 +195,8 @@ impl Firmware {
         } = &mut self.queues;
         let mut service = Service {
             render,
+            admission,
+            objects: &self.pool,
             compute,
             buffers,
             init: &self.init,
@@ -190,10 +206,21 @@ impl Firmware {
         teardown.publish_ready(&mut service, recovery, super::now_ns())?;
         let consumer = self.init.control_consumer()?.load(Ordering::Relaxed);
         let producer = self.init.control_producer()?.load(Ordering::Relaxed);
+        crate::g17::channel::observe_control(consumer, producer);
+        let mut consumed = false;
         while teardown
             .take_consumed(consumer, producer, &mut service)?
             .is_some()
-        {}
+        {
+            consumed = true;
+        }
+        if consumed {
+            // A channel whose last scheduler release is consumed can change owner.
+            self.primary.state.shared.channels.notify();
+        }
+        // The pairs of consumed releases are parked: their holds end, which wakes the
+        // publications waiting for render capacity.
+        self.queues.sync_render_holds();
         Ok(())
     }
 }

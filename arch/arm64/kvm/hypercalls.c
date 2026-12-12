@@ -16,7 +16,25 @@
 #define KVM_ARM_SMCCC_VENDOR_HYP_FEATURES			\
 	GENMASK(KVM_REG_ARM_VENDOR_HYP_BMAP_BIT_COUNT - 1, 0)
 #define KVM_ARM_SMCCC_VENDOR_HYP_FEATURES_2			\
-	GENMASK(KVM_REG_ARM_VENDOR_HYP_BMAP_2_BIT_COUNT - 1, 0)
+	(GENMASK(KVM_REG_ARM_VENDOR_HYP_BMAP_2_BIT_COUNT - 1, 0) |	\
+	 KVM_ARM_SMCCC_AURORA_APPLE_APFLG_FEATURES |		\
+	 KVM_ARM_SMCCC_AURORA_APPLE_AFP_FEATURES |		\
+	 KVM_ARM_SMCCC_AURORA_APPLE_AMX_FEATURES)
+
+/* Aurora feature bits: what KVM emulates for this host, never callable */
+#define KVM_ARM_SMCCC_AURORA_APPLE_APFLG_FEATURES			\
+	(IS_ENABLED(CONFIG_ARM64_APPLE_X86_FLAGS) ?		\
+	 BIT(KVM_REG_ARM_VENDOR_HYP_BIT_AURORA_APPLE_ASPSR) : 0)
+
+/* Aurora feature bit: KVM emulates AFPCR_EL0 on this host, never callable */
+#define KVM_ARM_SMCCC_AURORA_APPLE_AFP_FEATURES			\
+	(IS_ENABLED(CONFIG_ARM64_APPLE_X86_FP) ?		\
+	 BIT(KVM_REG_ARM_VENDOR_HYP_BIT_AURORA_APPLE_AFPCR) : 0)
+
+/* Aurora feature bit: KVM gives guests AMX on this host, never callable */
+#define KVM_ARM_SMCCC_AURORA_APPLE_AMX_FEATURES			\
+	(IS_ENABLED(CONFIG_ARM64_APPLE_AMX) ?			\
+	 BIT(KVM_REG_ARM_VENDOR_HYP_BIT_AURORA_APPLE_AMX) : 0)
 
 static void kvm_ptp_get_time(struct kvm_vcpu *vcpu, u64 *val)
 {
@@ -28,7 +46,7 @@ static void kvm_ptp_get_time(struct kvm_vcpu *vcpu, u64 *val)
 	 * system time and counter value must captured at the same
 	 * time to keep consistency and precision.
 	 */
-	ktime_get_snapshot(&systime_snapshot);
+	ktime_get_snapshot_id(CLOCK_REALTIME, &systime_snapshot);
 
 	/*
 	 * This is only valid if the current clocksource is the
@@ -61,8 +79,8 @@ static void kvm_ptp_get_time(struct kvm_vcpu *vcpu, u64 *val)
 	 * in the future (about 292 years from 1970, and at that stage
 	 * nobody will give a damn about it).
 	 */
-	val[0] = upper_32_bits(systime_snapshot.real);
-	val[1] = lower_32_bits(systime_snapshot.real);
+	val[0] = upper_32_bits(systime_snapshot.systime);
+	val[1] = lower_32_bits(systime_snapshot.systime);
 	val[2] = upper_32_bits(cycles);
 	val[3] = lower_32_bits(cycles);
 }
@@ -185,7 +203,8 @@ static int kvm_smccc_set_filter(struct kvm *kvm, struct kvm_smccc_filter __user 
 	start = filter.base;
 	end = start + filter.nr_functions - 1;
 
-	if (end < start || filter.action >= NR_SMCCC_FILTER_ACTIONS)
+	if (!filter.nr_functions || end < start ||
+	    filter.action >= NR_SMCCC_FILTER_ACTIONS)
 		return -EINVAL;
 
 	mutex_lock(&kvm->arch.config_lock);
@@ -403,6 +422,16 @@ void kvm_arm_init_hypercalls(struct kvm *kvm)
 	smccc_feat->std_bmap = KVM_ARM_SMCCC_STD_FEATURES;
 	smccc_feat->std_hyp_bmap = KVM_ARM_SMCCC_STD_HYP_FEATURES;
 	smccc_feat->vendor_hyp_bmap = KVM_ARM_SMCCC_VENDOR_HYP_FEATURES;
+	/* Aurora: advertise the Apple register emulation this host provides */
+	if (cpus_have_final_cap(ARM64_HAS_APFLG_APPLE))
+		smccc_feat->vendor_hyp_bmap_2 |=
+			KVM_ARM_SMCCC_AURORA_APPLE_APFLG_FEATURES;
+	if (cpus_have_final_cap(ARM64_HAS_AFP_APPLE))
+		smccc_feat->vendor_hyp_bmap_2 |=
+			KVM_ARM_SMCCC_AURORA_APPLE_AFP_FEATURES;
+	if (cpus_have_final_cap(ARM64_HAS_AMX_APPLE) && has_vhe())
+		smccc_feat->vendor_hyp_bmap_2 |=
+			KVM_ARM_SMCCC_AURORA_APPLE_AMX_FEATURES;
 
 	mt_init(&kvm->arch.smccc_filter);
 }

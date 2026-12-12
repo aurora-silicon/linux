@@ -59,27 +59,36 @@ static phys_addr_t stage2_range_addr_end(phys_addr_t addr, phys_addr_t end)
  * long will also starve other vCPUs. We have to also make sure that the page
  * tables are not freed while we released the lock.
  */
-static int stage2_apply_range(struct kvm_s2_mmu *mmu, phys_addr_t addr,
+static int stage2_apply_range(struct kvm_s2_mmu *mmu, phys_addr_t start,
 			      phys_addr_t end,
 			      int (*fn)(struct kvm_pgtable *, u64, u64),
 			      bool resched)
 {
 	struct kvm *kvm = kvm_s2_mmu_to_kvm(mmu);
+	bool lock_dropped = false;
+	phys_addr_t addr = start;
 	int ret;
 	u64 next;
 
 	do {
 		struct kvm_pgtable *pgt = mmu->pgt;
+		/*
+		 * We may be raced on PGT teardown when we release the
+		 * kvm->mmu_lock. That's fine as the PGT is legitimately no
+		 * longer present.
+		 */
 		if (!pgt)
-			return -EINVAL;
+			return lock_dropped ? 0 : -EINVAL;
 
 		next = stage2_range_addr_end(addr, end);
 		ret = fn(pgt, addr, next - addr);
 		if (ret)
 			break;
 
-		if (resched && next != end)
+		if (resched && next != end) {
 			cond_resched_rwlock_write(&kvm->mmu_lock);
+			lock_dropped = true;
+		}
 	} while (addr = next, addr != end);
 
 	return ret;
@@ -501,6 +510,10 @@ static int share_pfn_hyp(u64 pfn)
 	rb_link_node(&this->node, parent, node);
 	rb_insert_color(&this->node, &hyp_shared_pfns);
 	ret = kvm_call_hyp_nvhe(__pkvm_host_share_hyp, pfn);
+	if (ret) {
+		rb_erase(&this->node, &hyp_shared_pfns);
+		kfree(this);
+	}
 unlock:
 	mutex_unlock(&hyp_shared_pfns_lock);
 
@@ -520,13 +533,17 @@ static int unshare_pfn_hyp(u64 pfn)
 		goto unlock;
 	}
 
-	this->count--;
-	if (this->count)
+	if (this->count > 1) {
+		this->count--;
+		goto unlock;
+	}
+
+	ret = kvm_call_hyp_nvhe(__pkvm_host_unshare_hyp, pfn);
+	if (ret)
 		goto unlock;
 
 	rb_erase(&this->node, &hyp_shared_pfns);
 	kfree(this);
-	ret = kvm_call_hyp_nvhe(__pkvm_host_unshare_hyp, pfn);
 unlock:
 	mutex_unlock(&hyp_shared_pfns_lock);
 
@@ -536,8 +553,8 @@ unlock:
 int kvm_share_hyp(void *from, void *to)
 {
 	phys_addr_t start, end, cur;
+	int ret = 0;
 	u64 pfn;
-	int ret;
 
 	if (is_kernel_in_hyp_mode())
 		return 0;
@@ -559,10 +576,24 @@ int kvm_share_hyp(void *from, void *to)
 		pfn = __phys_to_pfn(cur);
 		ret = share_pfn_hyp(pfn);
 		if (ret)
-			return ret;
+			break;
 	}
 
-	return 0;
+	if (!ret)
+		return 0;
+
+	/*
+	 * Roll back the pages shared by this call. A failed unshare leaks
+	 * the page (it stays shared with the hypervisor and is no longer
+	 * reusable for pKVM) but breaks no isolation guarantee, so warn and
+	 * continue. Not expected in practice.
+	 */
+	for (end = cur, cur = start; cur < end; cur += PAGE_SIZE) {
+		pfn = __phys_to_pfn(cur);
+		WARN_ON(unshare_pfn_hyp(pfn));
+	}
+
+	return ret;
 }
 
 void kvm_unshare_hyp(void *from, void *to)
@@ -577,6 +608,11 @@ void kvm_unshare_hyp(void *from, void *to)
 	end = PAGE_ALIGN(__pa(to));
 	for (cur = start; cur < end; cur += PAGE_SIZE) {
 		pfn = __phys_to_pfn(cur);
+		/*
+		 * A failed unshare leaks the page: it stays shared with the
+		 * hypervisor and is no longer reusable for pKVM. No isolation
+		 * guarantee is broken, and this is not expected in practice.
+		 */
 		WARN_ON(unshare_pfn_hyp(pfn));
 	}
 }
@@ -1432,31 +1468,10 @@ transparent_hugepage_adjust(struct kvm *kvm, struct kvm_memory_slot *memslot,
 	return PAGE_SIZE;
 }
 
-static int get_vma_page_shift(struct vm_area_struct *vma, unsigned long hva)
+static int get_vma_page_shift(struct vm_area_struct *vma)
 {
-	unsigned long pa;
-
-	if (is_vm_hugetlb_page(vma) && !(vma->vm_flags & VM_PFNMAP))
+	if (is_vm_hugetlb_page(vma))
 		return huge_page_shift(hstate_vma(vma));
-
-	if (!(vma->vm_flags & VM_PFNMAP))
-		return PAGE_SHIFT;
-
-	VM_BUG_ON(is_vm_hugetlb_page(vma));
-
-	pa = (vma->vm_pgoff << PAGE_SHIFT) + (hva - vma->vm_start);
-
-#ifndef __PAGETABLE_PMD_FOLDED
-	if ((hva & (PUD_SIZE - 1)) == (pa & (PUD_SIZE - 1)) &&
-	    ALIGN_DOWN(hva, PUD_SIZE) >= vma->vm_start &&
-	    ALIGN(hva, PUD_SIZE) <= vma->vm_end)
-		return PUD_SHIFT;
-#endif
-
-	if ((hva & (PMD_SIZE - 1)) == (pa & (PMD_SIZE - 1)) &&
-	    ALIGN_DOWN(hva, PMD_SIZE) >= vma->vm_start &&
-	    ALIGN(hva, PMD_SIZE) <= vma->vm_end)
-		return PMD_SHIFT;
 
 	return PAGE_SHIFT;
 }
@@ -1519,6 +1534,55 @@ static bool kvm_vma_is_cacheable(struct vm_area_struct *vma)
 	}
 }
 
+/*
+ * Kernel memory that the VMA owner maps uncached for userspace and allows
+ * any uncached type for, such as a write-combined GPU buffer. With S2FWB,
+ * mapping it Normal in stage 2 would make it cacheable in the guest while
+ * the host keeps writing it uncached, so it is mapped Normal-NC instead.
+ * Without S2FWB the guest's own memory type applies, as before. pKVM only
+ * shares memory with the default memory type, so it keeps Normal.
+ */
+static bool kvm_vma_flags_need_s2_normal_nc(vm_flags_t vm_flags,
+					    bool is_vma_cacheable)
+{
+	return cpus_have_final_cap(ARM64_HAS_STAGE2_FWB) &&
+	       !is_protected_kvm_enabled() &&
+	       (vm_flags & (VM_PFNMAP | VM_MIXEDMAP)) &&
+	       (vm_flags & VM_ALLOW_ANY_UNCACHED) &&
+	       !is_vma_cacheable;
+}
+
+/*
+ * Whether the VNCR page must not be backed by @gfn of @memslot, because
+ * stage 2 can map that memory Normal-NC and the cacheable VNCR fixmap
+ * would alias it. With no VMA behind the address, a non-cacheable VMA can
+ * appear there before the PFN is resolved without bumping the MMU
+ * invalidation sequence, so such a page is refused as well.
+ */
+bool kvm_memslot_gfn_reject_vncr(struct kvm_memory_slot *memslot, gfn_t gfn)
+{
+	struct vm_area_struct *vma;
+	unsigned long hva;
+	bool ret;
+
+	if (!cpus_have_final_cap(ARM64_HAS_STAGE2_FWB) ||
+	    is_protected_kvm_enabled())
+		return false;
+
+	/* Read-only memslots still have a VMA to check. */
+	hva = gfn_to_hva_memslot_prot(memslot, gfn, NULL);
+	if (kvm_is_error_hva(hva))
+		return true;
+
+	mmap_read_lock(current->mm);
+	vma = vma_lookup(current->mm, hva);
+	ret = !vma || kvm_vma_flags_need_s2_normal_nc(vma->vm_flags,
+						      kvm_vma_is_cacheable(vma));
+	mmap_read_unlock(current->mm);
+
+	return ret;
+}
+
 static void *get_mmu_memcache(struct kvm_vcpu *vcpu)
 {
 	if (!is_protected_kvm_enabled())
@@ -1578,17 +1642,80 @@ struct kvm_s2_fault_desc {
 	unsigned long		hva;
 };
 
+/*
+ * Relaxing permissions keeps the output address and the memory type of the
+ * installed leaf. A shadow stage-2 leaf can still map the page that an
+ * older L1 stage-2 entry pointed to, possibly a device PFN or a Normal-NC
+ * page. Making it executable must not create an executable Normal-NC or
+ * Device mapping, and without CACHE DIC it also invalidates the I-cache
+ * through the KVA of that page, which a device PFN does not have. Such
+ * faults take the MMU lock for write so that the leaf cannot change under
+ * them, and only relax a Normal leaf that maps the resolved page.
+ */
+static bool kvm_s2_relax_needs_leaf_check(const struct kvm_s2_fault_desc *s2fd,
+					  enum kvm_pgtable_prot prot)
+{
+	return s2fd->nested && (prot & KVM_PGTABLE_PROT_X) &&
+	       kvm_vcpu_trap_is_permission_fault(s2fd->vcpu);
+}
+
+static void kvm_s2_fault_lock(struct kvm *kvm, bool exclusive)
+{
+	if (exclusive)
+		write_lock(&kvm->mmu_lock);
+	else
+		kvm_fault_lock(kvm);
+}
+
+static void kvm_s2_fault_unlock(struct kvm *kvm, bool exclusive)
+{
+	if (exclusive)
+		write_unlock(&kvm->mmu_lock);
+	else
+		kvm_fault_unlock(kvm);
+}
+
+static int kvm_s2_relax_perms(const struct kvm_s2_fault_desc *s2fd,
+			      bool leaf_check, u64 ipa, phys_addr_t phys,
+			      u64 size, enum kvm_pgtable_prot prot,
+			      enum kvm_pgtable_walk_flags flags)
+{
+	struct kvm_s2_mmu *mmu = s2fd->vcpu->arch.hw_mmu;
+	kvm_pte_t pte;
+	u64 granule;
+	s8 level;
+
+	if (leaf_check)
+		lockdep_assert_held_write(&s2fd->vcpu->kvm->mmu_lock);
+
+	if (leaf_check && !kvm_pgtable_get_leaf(mmu->pgt, ipa, &pte, &level) &&
+	    kvm_pte_valid(pte)) {
+		granule = kvm_granule_size(level);
+		if (granule != size ||
+		    !kvm_pgtable_stage2_pte_is_normal(mmu->pgt, pte) ||
+		    kvm_pte_to_phys(pte) + (ipa & (granule - 1) & PAGE_MASK) != phys) {
+			/* Stale leaf: drop it and let the vCPU fault again. */
+			kvm_stage2_unmap_range(mmu, ALIGN_DOWN(ipa, granule),
+					       granule, false);
+			return -EAGAIN;
+		}
+	}
+
+	return KVM_PGT_FN(kvm_pgtable_stage2_relax_perms)(mmu->pgt, ipa, prot,
+							  flags);
+}
+
 static int gmem_abort(const struct kvm_s2_fault_desc *s2fd)
 {
 	bool write_fault, exec_fault;
 	bool perm_fault = kvm_vcpu_trap_is_permission_fault(s2fd->vcpu);
 	enum kvm_pgtable_walk_flags flags = KVM_PGTABLE_WALK_SHARED;
 	enum kvm_pgtable_prot prot = KVM_PGTABLE_PROT_R;
-	struct kvm_pgtable *pgt = s2fd->vcpu->arch.hw_mmu->pgt;
 	unsigned long mmu_seq;
 	struct page *page;
 	struct kvm *kvm = s2fd->vcpu->kvm;
 	void *memcache = NULL;
+	bool leaf_check;
 	kvm_pfn_t pfn;
 	gfn_t gfn;
 	int ret;
@@ -1633,7 +1760,8 @@ static int gmem_abort(const struct kvm_s2_fault_desc *s2fd)
 	if (s2fd->nested)
 		prot = adjust_nested_exec_perms(kvm, s2fd->nested, prot);
 
-	kvm_fault_lock(kvm);
+	leaf_check = kvm_s2_relax_needs_leaf_check(s2fd, prot);
+	kvm_s2_fault_lock(kvm, leaf_check);
 	if (mmu_invalidate_retry(kvm, mmu_seq)) {
 		ret = -EAGAIN;
 		goto out_unlock;
@@ -1645,9 +1773,12 @@ static int gmem_abort(const struct kvm_s2_fault_desc *s2fd)
 		 * PTE, which will be preserved.
 		 */
 		prot &= ~KVM_NV_GUEST_MAP_SZ;
-		ret = KVM_PGT_FN(kvm_pgtable_stage2_relax_perms)(pgt, s2fd->fault_ipa,
-								 prot, flags);
+		ret = kvm_s2_relax_perms(s2fd, leaf_check, s2fd->fault_ipa,
+					 __pfn_to_phys(pfn), PAGE_SIZE, prot,
+					 flags);
 	} else {
+		struct kvm_pgtable *pgt = s2fd->vcpu->arch.hw_mmu->pgt;
+
 		ret = KVM_PGT_FN(kvm_pgtable_stage2_map)(pgt, s2fd->fault_ipa, PAGE_SIZE,
 							 __pfn_to_phys(pfn), prot,
 							 memcache, flags);
@@ -1655,7 +1786,7 @@ static int gmem_abort(const struct kvm_s2_fault_desc *s2fd)
 
 out_unlock:
 	kvm_release_faultin_page(kvm, page, !!ret, prot & KVM_PGTABLE_PROT_W);
-	kvm_fault_unlock(kvm);
+	kvm_s2_fault_unlock(kvm, leaf_check);
 
 	if ((prot & KVM_PGTABLE_PROT_W) && !ret)
 		mark_page_dirty_in_slot(kvm, s2fd->memslot, gfn);
@@ -1758,7 +1889,7 @@ static short kvm_s2_resolve_vma_size(const struct kvm_s2_fault_desc *s2fd,
 		vma_shift = PAGE_SHIFT;
 	} else {
 		s2vi->max_map_size = PUD_SIZE;
-		vma_shift = get_vma_page_shift(vma, s2fd->hva);
+		vma_shift = get_vma_page_shift(vma);
 	}
 
 	switch (vma_shift) {
@@ -1901,35 +2032,29 @@ static int kvm_s2_fault_pin_pfn(const struct kvm_s2_fault_desc *s2fd,
 		if (s2vi->is_vma_cacheable) {
 			/*
 			 * Whilst the VMA owner expects cacheable mapping to this
-			 * PFN, hardware also has to support the FWB and CACHE DIC
-			 * features.
+			 * PFN, hardware also has to support the FWB feature.
 			 *
 			 * ARM64 KVM relies on kernel VA mapping to the PFN to
 			 * perform cache maintenance as the CMO instructions work on
 			 * virtual addresses. VM_PFNMAP region are not necessarily
-			 * mapped to a KVA and hence the presence of hardware features
-			 * S2FWB and CACHE DIC are mandatory to avoid the need for
-			 * cache maintenance.
+			 * mapped to a KVA and hence S2FWB is mandatory to avoid
+			 * the need for D-cache maintenance. Without CACHE DIC,
+			 * the I-cache maintenance for an executable mapping
+			 * would still need a KVA, so such faults are refused in
+			 * kvm_s2_fault_compute_prot().
 			 */
 			if (!kvm_supports_cacheable_pfnmap()) {
 				kvm_release_faultin_page(s2fd->vcpu->kvm, s2vi->page, true, false);
 				return -EFAULT;
 			}
 		} else {
-			/*
-			 * If the page was identified as device early by looking at
-			 * the VMA flags, vma_pagesize is already representing the
-			 * largest quantity we can map.  If instead it was mapped
-			 * via __kvm_faultin_pfn(), vma_pagesize is set to PAGE_SIZE
-			 * and must not be upgraded.
-			 *
-			 * In both cases, we don't let transparent_hugepage_adjust()
-			 * change things at the last minute.
-			 */
 			s2vi->map_non_cacheable = true;
 		}
 
 		s2vi->device = true;
+	} else if (kvm_vma_flags_need_s2_normal_nc(s2vi->vm_flags,
+						   s2vi->is_vma_cacheable)) {
+		s2vi->map_non_cacheable = true;
 	}
 
 	return 1;
@@ -1942,6 +2067,14 @@ static int kvm_s2_fault_compute_prot(const struct kvm_s2_fault_desc *s2fd,
 	struct kvm *kvm = s2fd->vcpu->kvm;
 
 	if (kvm_vcpu_trap_is_exec_fault(s2fd->vcpu) && s2vi->map_non_cacheable)
+		return -ENOEXEC;
+
+	/*
+	 * Making a page executable needs I-cache invalidation by VA unless
+	 * the CPU has CACHE DIC, and a device PFN has no KVA to do it on.
+	 */
+	if (kvm_vcpu_trap_is_exec_fault(s2fd->vcpu) && s2vi->device &&
+	    !cpus_have_final_cap(ARM64_HAS_CACHE_DIC))
 		return -ENOEXEC;
 
 	/*
@@ -1993,6 +2126,7 @@ static int kvm_s2_fault_map(const struct kvm_s2_fault_desc *s2fd,
 {
 	enum kvm_pgtable_walk_flags flags = KVM_PGTABLE_WALK_SHARED;
 	bool writable = prot & KVM_PGTABLE_PROT_W;
+	bool leaf_check = kvm_s2_relax_needs_leaf_check(s2fd, prot);
 	struct kvm *kvm = s2fd->vcpu->kvm;
 	struct kvm_pgtable *pgt;
 	long perm_fault_granule;
@@ -2001,7 +2135,7 @@ static int kvm_s2_fault_map(const struct kvm_s2_fault_desc *s2fd,
 	gfn_t gfn;
 	int ret;
 
-	kvm_fault_lock(kvm);
+	kvm_s2_fault_lock(kvm, leaf_check);
 	pgt = s2fd->vcpu->arch.hw_mmu->pgt;
 	ret = -EAGAIN;
 	if (mmu_invalidate_retry(kvm, s2vi->mmu_seq))
@@ -2015,10 +2149,10 @@ static int kvm_s2_fault_map(const struct kvm_s2_fault_desc *s2fd,
 
 	/*
 	 * If we are not forced to use page mapping, check if we are
-	 * backed by a THP and thus use block mapping if possible.
+	 * backed by a huge stage-1 mapping and thus use block mapping if
+	 * possible.
 	 */
-	if (mapping_size == PAGE_SIZE &&
-	    !(s2vi->max_map_size == PAGE_SIZE || s2vi->map_non_cacheable)) {
+	if (mapping_size == PAGE_SIZE && s2vi->max_map_size != PAGE_SIZE) {
 		if (perm_fault_granule > PAGE_SIZE) {
 			mapping_size = perm_fault_granule;
 		} else {
@@ -2046,8 +2180,9 @@ static int kvm_s2_fault_map(const struct kvm_s2_fault_desc *s2fd,
 		 * PTE, which will be preserved.
 		 */
 		prot &= ~KVM_NV_GUEST_MAP_SZ;
-		ret = KVM_PGT_FN(kvm_pgtable_stage2_relax_perms)(pgt, gfn_to_gpa(gfn),
-								 prot, flags);
+		ret = kvm_s2_relax_perms(s2fd, leaf_check, gfn_to_gpa(gfn),
+					 __pfn_to_phys(pfn), mapping_size, prot,
+					 flags);
 	} else {
 		ret = KVM_PGT_FN(kvm_pgtable_stage2_map)(pgt, gfn_to_gpa(gfn), mapping_size,
 							 __pfn_to_phys(pfn), prot,
@@ -2056,7 +2191,7 @@ static int kvm_s2_fault_map(const struct kvm_s2_fault_desc *s2fd,
 
 out_unlock:
 	kvm_release_faultin_page(kvm, s2vi->page, !!ret, writable);
-	kvm_fault_unlock(kvm);
+	kvm_s2_fault_unlock(kvm, leaf_check);
 
 	/*
 	 * Mark the page dirty only if the fault is handled successfully,
@@ -2086,20 +2221,19 @@ static int user_mem_abort(const struct kvm_s2_fault_desc *s2fd)
 	 * Permission faults just need to update the existing leaf entry,
 	 * and so normally don't require allocations from the memcache. The
 	 * only exception to this is when dirty logging is enabled at runtime
-	 * and a write fault needs to collapse a block entry into a table.
+	 * and a fault needs to collapse a block entry into a table.
+	 * Under pKVM a permission fault can also collapse pages into a block,
+	 * which needs a fresh mapping object, and the hypervisor requires the
+	 * min-pages memcache even when the install allocates nothing.
 	 */
 	memcache = get_mmu_memcache(s2fd->vcpu);
-	if (!perm_fault || (memslot_is_logging(s2fd->memslot) &&
-			    kvm_is_write_fault(s2fd->vcpu))) {
+	if (!perm_fault || memslot_is_logging(s2fd->memslot) ||
+	    is_protected_kvm_enabled()) {
 		ret = topup_mmu_memcache(s2fd->vcpu, memcache);
 		if (ret)
 			return ret;
 	}
 
-	/*
-	 * Let's check if we will get back a huge page backed by hugetlbfs, or
-	 * get block mapping for device MMIO region.
-	 */
 	ret = kvm_s2_fault_pin_pfn(s2fd, &s2vi);
 	if (ret != 1)
 		return ret;
