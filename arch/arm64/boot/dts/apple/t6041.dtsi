@@ -289,7 +289,7 @@
 			opp-microwatt = <4129900>;
 			clock-latency-ns = <43000>;
 		};
-		opp12 {
+		t6041_p1_opp_3756: opp12 {
 			opp-hz = /bits/ 64 <3756000000>;
 			opp-level = <12>;
 			opp-microwatt = <4666300>;
@@ -397,6 +397,7 @@
  */
 &clpc {
 	compatible = "apple,t6041-max-clpc", "apple,t6041-clpc";
+	apple,ane-cpu-opp = <&t6041_p1_opp_3756>;
 	apple,gpu-busy-memory-states = <0 2 4 5>, <0 0 0 3>;
 	apple,gpu-busy-permille = <160 500 800>;
 };

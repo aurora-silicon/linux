@@ -3338,7 +3338,8 @@ static const struct apple_clpc_hw apple_clpc_hw_t6040 = {
  * G17 GPU demand uses the same host publication/idle input as T6040 and
  * holds DCS 5 / fabric 3 while GPU work is in flight (~230 GB/s vs ~43 GB/s
  * at state 0 on J616c), or the board DT busy-share ladder where present. ANE
- * demand preserves T6041's DCS 5 / fabric 2 floor, and the ADT's
+ * demand uses T6041's DCS 5 / fabric 3 floor (matching T6041's top qualified
+ * fabric state already used by top-quartile CPU and busy GPU work), and the ADT's
  * cpu-low-power-frequency-max = 2808 MHz supplies the Low Power platform
  * profile ceiling (low_power_mw stays 0 until J616c's package power target is
  * measured directly).
@@ -3356,7 +3357,7 @@ static const struct apple_clpc_hw apple_clpc_hw_t6041 = {
 	.sustain = 3,
 	.gpu_demand = false,
 	.gpu_input = true,
-	.ane = { [APPLE_CLPC_DCS] = 5, [APPLE_CLPC_SOC] = 2 },
+	.ane = { [APPLE_CLPC_DCS] = 5, [APPLE_CLPC_SOC] = 3 },
 	.idle_on_time = true,
 	.low_power_khz = 2808000,
 };
@@ -3668,7 +3669,7 @@ static void apple_clpc_t6041_policy_test(struct kunit *test)
 	apple_clpc_ane_set_active(&ane, true);
 	KUNIT_EXPECT_TRUE(test, apple_clpc_ane_input_demand(clpc, demand, &running));
 	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_DCS], 5u);
-	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_SOC], 2u);
+	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_SOC], 3u);
 
 	apple_clpc_gpu_set_active(gpu, true);
 	KUNIT_EXPECT_TRUE(test, apple_clpc_gpu_input_demand(&apple_clpc_hw_t6041,
