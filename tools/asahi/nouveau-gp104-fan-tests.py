@@ -23,6 +23,7 @@ MUTATIONS = {
     "drop-feedback-age": ("time_after(jiffies, READ_ONCE(fan->sampled) + HZ)", "false"),
     "ignore-duty-loss": ("if (duty >= fan->floor)", "if (true)"),
     "ignore-manual-stall": ("fan->floor > fan->stop_duty || ", ""),
+    "delay-spin-check": ("if (percent > fan->stop_duty)", "if (false)"),
     "ignore-hot-stall": ("temp >= 55 || ", ""),
     "ignore-feedback-regression": ("timestamp < fan->timestamp", "false"),
     "ignore-cooler-set": (
@@ -542,6 +543,7 @@ static void test_hwmon(void)
 	for (int i = 0; i <= 10; i++) {
 		/* Automatic stop floor, above it, then above the running pivot. */
 		assert(!control(false, i < 2 ? 25 + i : 85));
+		assert(gp100_clk_therm_fault(&therm, 48, 83) == (i != 0));
 		mock.pwm = i < 2 ? 23593 : 55706;
 		mock.timestamp++;
 		jiffies += HZ / 5;

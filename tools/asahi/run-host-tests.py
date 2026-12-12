@@ -134,6 +134,7 @@ ASAHI_TESTS = {
                                    'busy-by-achieved-clock',
                                    'step-from-cap',
                                    'drop-rate-limit', 'critical-at-boost', 'ignore-fan-failure',
+                                   'forget-thermal-fault',
                                    'relax-on-dropout',
                                    'replan-every-poll', 'no-failure-retry',
                                    'drop-volt-key',
@@ -163,7 +164,7 @@ ASAHI_TESTS = {
     'nouveau-gp104-fan-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-floor', 'drop-feedback-age', 'ignore-cooler-set',
                                    'drop-link-check', 'ignore-duty-loss',
-                                   'ignore-manual-stall', 'ignore-hot-stall',
+                                   'ignore-manual-stall', 'ignore-hot-stall', 'delay-spin-check',
                                    'ignore-feedback-regression'), out()),
     'nouveau-gp104-probe-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('skip-display-drain', 'skip-early-drain'), out()),

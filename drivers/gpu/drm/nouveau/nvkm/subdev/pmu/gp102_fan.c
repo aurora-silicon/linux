@@ -131,6 +131,11 @@ gp102_fan_floor(struct gp102_fan *fan, u8 percent)
 	ret = gp102_fan_rpc(fan, GP102_FAN_COOLER_SET, group, 80, false);
 	if (!ret) {
 		fan->floor = percent;
+		/* Do not admit boost while waiting for the first fresh sample.
+		 * Only feedback can clear this after the floor is lowered.
+		 */
+		if (percent > fan->stop_duty)
+			WRITE_ONCE(fan->base.spin_required, true);
 		if (!percent)
 			fan->below_floor = false;
 	}

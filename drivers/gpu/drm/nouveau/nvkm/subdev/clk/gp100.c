@@ -1720,7 +1720,7 @@ gp100_clk_therm_fault(struct nvkm_therm *therm, int temp, int limit)
 
 static int
 gp100_clk_plan_gpc_locked(struct gp100_clk *clk, u32 req_khz,
-			  struct gp100_clk_plan *plan)
+			  bool force_stepdown, struct gp100_clk_plan *plan)
 {
 	static DEFINE_RATELIMIT_STATE(therm_rs, 5 * HZ, 1);
 	static DEFINE_RATELIMIT_STATE(vfe_rs, 5 * HZ, 1);
@@ -1763,7 +1763,11 @@ gp100_clk_plan_gpc_locked(struct gp100_clk *clk, u32 req_khz,
 		has_ceiling = true;
 	}
 
-	if (gp100_clk_therm_fault(device->therm, temp, clk->therm_throttle_c)) {
+	/* The guard's earlier fault remains binding for this decision even
+	 * if a fresh sample used to calculate the VFE ceiling has recovered.
+	 */
+	if (force_stepdown ||
+	    gp100_clk_therm_fault(device->therm, temp, clk->therm_throttle_c)) {
 		if (__ratelimit(&therm_rs))
 			nvkm_warn(subdev,
 				  "thermal guard (%d C, limit %d C): stepping down GPC clock\n",
@@ -2104,7 +2108,7 @@ gp100_clk_enforce_guard(struct nvkm_clk *base)
 	struct gp100_clk_plan plan;
 	u32 cur_khz, ceiling_khz = 0, hw_cap_khz, max_uv = 0;
 	int temp = 50, cur_uv = -ENODEV;
-	bool need_stepdown = false;
+	bool therm_fault, need_stepdown;
 
 	mutex_lock(&clk->lock);
 
@@ -2126,8 +2130,8 @@ gp100_clk_enforce_guard(struct nvkm_clk *base)
 
 	cur_khz = clk->cur_khz;
 
-	if (gp100_clk_therm_fault(device->therm, temp, clk->therm_throttle_c))
-		need_stepdown = true;
+	therm_fault = gp100_clk_therm_fault(device->therm, temp, clk->therm_throttle_c);
+	need_stepdown = therm_fault;
 
 	if (!need_stepdown && clk->pwr_cap_khz && cur_khz > clk->pwr_cap_khz)
 		need_stepdown = true;
@@ -2168,7 +2172,7 @@ gp100_clk_enforce_guard(struct nvkm_clk *base)
 			step_req = ceiling_khz;
 
 		clk->pin_up_khz = 0;
-		if (!gp100_clk_plan_gpc_locked(clk, step_req, &plan))
+		if (!gp100_clk_plan_gpc_locked(clk, step_req, therm_fault, &plan))
 			gp100_clk_apply_plan_locked(clk, &plan,
 						    GP100_APPLY_GUARD);
 	} else if (gp100_clk_is_pinned(base) && clk->want_khz > cur_khz) {
@@ -2183,7 +2187,7 @@ gp100_clk_enforce_guard(struct nvkm_clk *base)
 		if (clk->therm_cap_khz)
 			up_khz = min(up_khz, clk->therm_cap_khz);
 		if (gp100_clk_pin_replan_due(clk, up_khz, temp, max_uv)) {
-			int ret = gp100_clk_plan_gpc_locked(clk, up_khz, &plan);
+			int ret = gp100_clk_plan_gpc_locked(clk, up_khz, false, &plan);
 
 			if (!ret && plan.khz > cur_khz)
 				ret = gp100_clk_apply_plan_locked(clk, &plan,
@@ -2534,7 +2538,7 @@ gp100_clk_calc(struct nvkm_clk *base, struct nvkm_cstate *cstate)
 	mutex_lock(&clk->lock);
 	clk->staged_valid = false;
 	if (req_khz) {
-		ret = gp100_clk_plan_gpc_locked(clk, req_khz, &plan);
+		ret = gp100_clk_plan_gpc_locked(clk, req_khz, false, &plan);
 		if (!ret) {
 			clk->staged_req_khz = req_khz;
 			clk->staged_valid = true;
@@ -2561,7 +2565,7 @@ gp100_clk_prog(struct nvkm_clk *base)
 	clk->staged_valid = false;
 	clk->want_khz = req_khz;
 
-	ret = gp100_clk_plan_gpc_locked(clk, req_khz, &plan);
+	ret = gp100_clk_plan_gpc_locked(clk, req_khz, false, &plan);
 	if (!ret)
 		ret = gp100_clk_apply_plan_locked(clk, &plan,
 						  GP100_APPLY_MANUAL);
@@ -2594,7 +2598,7 @@ gp100_clk_set_gpc_khz(struct nvkm_clk *base, u32 gpc2_khz, u32 *actual_khz)
 	}
 
 	clk->want_khz = gpc2_khz;
-	ret = gp100_clk_plan_gpc_locked(clk, gpc2_khz, &plan);
+	ret = gp100_clk_plan_gpc_locked(clk, gpc2_khz, false, &plan);
 	if (!ret)
 		ret = gp100_clk_apply_plan_locked(clk, &plan, GP100_APPLY_AUTO);
 
