@@ -61,8 +61,14 @@ def mutate(code, name):
         old = " || nvkm_therm_fan_degraded(therm, temp)"
         new = ""
     elif name == "forget-thermal-fault":
-        old = "clk, step_req, therm_fault, &plan"
-        new = "clk, step_req, false, &plan"
+        old = "need_stepdown = force_stepdown;"
+        new = old + "\n\tforce_stepdown = false;"
+    elif name == "forget-voltage-fault":
+        old = "force_stepdown = cur_uv <= 0;"
+        new = "force_stepdown = false;"
+    elif name == "ignore-planner-voltage":
+        old = "force_stepdown || cur_uv <= 0 ||"
+        new = "force_stepdown ||"
     elif name == "write-on-volt-error":
         old = "if (plan->need_volt && cur_uv <= 0) {"
         new = old + "\n\t\tnvkm_volt_set_uv(device->volt, plan->req_uv, 1);"
@@ -90,6 +96,7 @@ HARNESS_HEAD = r"""
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 typedef uint8_t u8;
@@ -112,7 +119,7 @@ static s64 fake_step_ms = 1000;
 static ktime_t ktime_get(void) { fake_now_ms += fake_step_ms; return fake_now_ms; }
 static s64 ktime_ms_delta(ktime_t a, ktime_t b) { return a - b; }
 
-struct nvkm_therm { bool degraded, zero_rpm; int temp, spin_temp; };
+struct nvkm_therm { bool degraded, zero_rpm; int temp, spin_temp, reads; };
 static bool nvkm_therm_fan_degraded(struct nvkm_therm *t, int temp)
 {
 	assert(temp >= 0);
@@ -135,7 +142,7 @@ struct nvkm_iccsense {
 };
 static int nvkm_iccsense_read_all(struct nvkm_iccsense *icc) { return icc->reading; }
 struct nvkm_bios { u32 ceiling; };
-struct nvkm_volt { int uv, writes; };
+struct nvkm_volt { int uv, writes, reads; u32 min_uv; bool recover; };
 struct nvkm_device {
 	struct nvkm_iccsense *iccsense;
 	struct nvkm_bios *bios;
@@ -174,12 +181,27 @@ GUARD_MOCKS = r"""
 #define mutex_unlock(lock) ((void)0)
 #define gp100_clk_device_lost(base) false
 #define gp100_clk_is_pinned(base) false
-#define nvkm_therm_temp_get(t) ((t)->temp)
-#define nvkm_volt_get(v) ((v)->uv)
+static int nvkm_therm_temp_get(struct nvkm_therm *t)
+{
+	/* Restore cooling between the guard and planner observations. */
+	if (t->reads++) {
+		t->degraded = false;
+		t->temp = 54;
+	}
+	return t->temp;
+}
+static int nvkm_volt_get(struct nvkm_volt *v)
+{
+	if (v->reads++ && v->recover)
+		v->uv = 1000000;
+	return v->uv;
+}
 #define nvkm_volt_can_set(v) true
 #define nvkm_volt_max_uv(v, temp) 1000000U
 #define max(a, b) ((a) > (b) ? (a) : (b))
 #define nvbios_vfe_gpc_max_khz(b, uv, t, out) (*(out) = (b)->ceiling, 0)
+#define nvbios_vfe_gpc_min_uv(b, khz, t, lo, hi, out) (*(out) = (hi), 0)
+#define gp100_pll_calc_mnp(pll, khz, m, n, p) (*(m) = 1, *(n) = 1, *(p) = 1, (khz))
 #define WRITE_ONCE(x,v) ((x) = (v))
 #define READ_ONCE(x) (x)
 #define gp100_clk_slaves_synced(c,k) true
@@ -196,23 +218,6 @@ static int nvkm_volt_set_uv(struct nvkm_volt *v, u32 uv, int direction)
 		return -EIO;
 	assert(direction == -1);
 	v->uv = uv;
-	return 0;
-}
-"""
-
-GUARD_PLANNER = r"""
-static int gp100_clk_plan_gpc_locked(struct gp100_clk *c, u32 req, bool force_stepdown,
-				     struct gp100_clk_plan *plan)
-{
-	struct nvkm_therm *t = c->base.subdev.device->therm;
-
-	/* Recover between the guard's observation and the planner's second read. */
-	t->temp = 54;
-	t->degraded = false;
-	assert(!gp100_clk_therm_fault(t, nvkm_therm_temp_get(t), c->therm_throttle_c));
-	if (force_stepdown)
-		return gp100_clk_plan_safe_stepdown(c, req, 0, false, t->temp, plan);
-	*plan = (struct gp100_clk_plan){ .khz = req, .src = GP100_SRC_GPCPLL, .n = 1 };
 	return 0;
 }
 """
@@ -298,6 +303,44 @@ static void test_fan_fault_voltage_loss(void)
 		assert(!v.writes);
 		assert(gp100_clk_apply_plan_locked(&c, &up, GP100_APPLY_AUTO) == -EIO);
 		assert(!v.writes && c.cur_khz == gp100_clk_lowest_opp_khz(SPPLL0));
+	}
+}
+
+static void test_guard_voltage_loss(void)
+{
+	/* With a healthy fan the firmware limit can stay valid when the
+	 * actual voltage reading is unavailable. Exercise both the guard
+	 * and the planner, including a cap that skips the guard read.
+	 */
+	const int readings[] = { -EIO, 0, 1000000 };
+
+	for (int i = 0; i < 3; i++) {
+		for (int scenario = 0; scenario < 3; scenario++) {
+			struct gp100_clk c = mk();
+			struct nvkm_therm t = { .temp = 54 };
+			struct nvkm_volt v = { .uv = readings[i], .recover = scenario == 1 };
+			struct nvkm_bios b = { .ceiling = HWMAX };
+			struct nvkm_device dev = { .therm = &t, .volt = &v, .bios = &b };
+
+			c.base.subdev.device = &dev;
+			c.gpc_writable = c.boot_saved = c.reclocked = c.gpcpll_valid = true;
+			c.gpcpll.vco1.max_freq = HWMAX;
+			c.cur_src = GP100_SRC_GPCPLL;
+			c.boot_uv = 750000;
+			c.boot_gpc_khz = 1215000;
+			if (scenario == 2)
+				c.pwr_cap_khz = BASE;
+
+			gp100_clk_enforce_guard(&c.base);
+			if (readings[i] > 0) {
+				assert(c.cur_khz == (scenario == 2 ? BASE : TOP_OPP));
+				assert(!v.writes);
+				continue;
+			}
+			assert(c.cur_src == GP100_SRC_SPPLL0);
+			assert(c.cur_khz == gp100_clk_lowest_opp_khz(SPPLL0));
+			assert(v.writes == (scenario == 1));
+		}
 	}
 }
 
@@ -577,6 +620,7 @@ int main(void)
 	assert(gp100_clk_therm_fault(&t, 50, 83));
 	test_guard_fault_recovery();
 	test_fan_fault_voltage_loss();
+	test_guard_voltage_loss();
 	test_power_dropout();
 	test_therm_steps();
 	test_therm_rate_limit();
@@ -605,6 +649,8 @@ def main():
                                                "drop-volt-key",
                                                "ignore-fan-failure",
                                                "forget-thermal-fault",
+                                               "forget-voltage-fault",
+                                               "ignore-planner-voltage",
                                                "write-on-volt-error",
                                                "skip-stepdown-on-volt-error",
                                                "raise-on-volt-error",
@@ -628,7 +674,7 @@ def main():
         extract_func(clk_c, "gp100_clk_select_sppll0_khz("),
         extract_func(clk_c, "gp100_clk_plan_safe_stepdown("),
         extract_func(clk_c, "gp100_clk_apply_plan_locked("),
-        GUARD_PLANNER,
+        extract_func(clk_c, "gp100_clk_plan_gpc_locked("),
         extract_func(clk_c, "gp100_clk_enforce_guard("),
     ])
     if args.mutation:

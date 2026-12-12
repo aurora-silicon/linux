@@ -1722,7 +1722,7 @@ static int
 gp100_clk_plan_gpc_locked(struct gp100_clk *clk, u32 req_khz,
 			  bool force_stepdown, struct gp100_clk_plan *plan)
 {
-	static DEFINE_RATELIMIT_STATE(therm_rs, 5 * HZ, 1);
+	static DEFINE_RATELIMIT_STATE(guard_rs, 5 * HZ, 1);
 	static DEFINE_RATELIMIT_STATE(vfe_rs, 5 * HZ, 1);
 	static DEFINE_RATELIMIT_STATE(ceil_rs, 5 * HZ, 1);
 	struct nvkm_subdev *subdev = &clk->base.subdev;
@@ -1763,15 +1763,15 @@ gp100_clk_plan_gpc_locked(struct gp100_clk *clk, u32 req_khz,
 		has_ceiling = true;
 	}
 
-	/* The guard's earlier fault remains binding for this decision even
-	 * if a fresh sample used to calculate the VFE ceiling has recovered.
+	/* A writable voltage limit says nothing about the live rail. Keep
+	 * earlier guard faults binding even if the new sample has recovered.
 	 */
-	if (force_stepdown ||
+	if (force_stepdown || cur_uv <= 0 ||
 	    gp100_clk_therm_fault(device->therm, temp, clk->therm_throttle_c)) {
-		if (__ratelimit(&therm_rs))
+		if (__ratelimit(&guard_rs))
 			nvkm_warn(subdev,
-				  "thermal guard (%d C, limit %d C): stepping down GPC clock\n",
-				  temp, clk->therm_throttle_c);
+				  "clock guard (%d C, limit %d C, Vcore %d uV): stepping down GPC clock\n",
+				  temp, clk->therm_throttle_c, cur_uv);
 		return gp100_clk_plan_safe_stepdown(clk, req_khz, ceiling_khz,
 						    has_ceiling,
 						    temp >= 0 ? temp : 50, plan);
@@ -2116,7 +2116,7 @@ gp100_clk_enforce_guard(struct nvkm_clk *base)
 	struct gp100_clk_plan plan;
 	u32 cur_khz, ceiling_khz = 0, hw_cap_khz, max_uv = 0;
 	int temp = 50, cur_uv = -ENODEV;
-	bool therm_fault, need_stepdown;
+	bool force_stepdown, need_stepdown;
 
 	mutex_lock(&clk->lock);
 
@@ -2138,8 +2138,8 @@ gp100_clk_enforce_guard(struct nvkm_clk *base)
 
 	cur_khz = clk->cur_khz;
 
-	therm_fault = gp100_clk_therm_fault(device->therm, temp, clk->therm_throttle_c);
-	need_stepdown = therm_fault;
+	force_stepdown = gp100_clk_therm_fault(device->therm, temp, clk->therm_throttle_c);
+	need_stepdown = force_stepdown;
 
 	if (!need_stepdown && clk->pwr_cap_khz && cur_khz > clk->pwr_cap_khz)
 		need_stepdown = true;
@@ -2161,6 +2161,7 @@ gp100_clk_enforce_guard(struct nvkm_clk *base)
 		    (device->volt && nvkm_volt_can_set(device->volt) && !max_uv) ||
 		    (max_uv && (u32)cur_uv > max_uv) ||
 		    nvbios_vfe_gpc_max_khz(bios, cur_uv, temp, &ceiling_khz)) {
+			force_stepdown = cur_uv <= 0;
 			need_stepdown = true;
 		} else {
 			ceiling_khz = min(ceiling_khz, hw_cap_khz);
@@ -2180,7 +2181,7 @@ gp100_clk_enforce_guard(struct nvkm_clk *base)
 			step_req = ceiling_khz;
 
 		clk->pin_up_khz = 0;
-		if (!gp100_clk_plan_gpc_locked(clk, step_req, therm_fault, &plan))
+		if (!gp100_clk_plan_gpc_locked(clk, step_req, force_stepdown, &plan))
 			gp100_clk_apply_plan_locked(clk, &plan,
 						    GP100_APPLY_GUARD);
 	} else if (gp100_clk_is_pinned(base) && clk->want_khz > cur_khz) {
