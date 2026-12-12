@@ -121,6 +121,7 @@ config DRM_APPLE_KUNIT_TEST
 	depends on KUNIT
 	depends on DRM_APPLE || !DRM_APPLE
 	select DRM_KUNIT_TEST_HELPERS if DRM_APPLE
+	select DRM_EXPORT_FOR_TESTS if DRM_APPLE=m
 	default KUNIT_ALL_TESTS
 	help
 	  Build tests for the Apple display driver's AFK ring parser and

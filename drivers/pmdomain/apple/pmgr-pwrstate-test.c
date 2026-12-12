@@ -23,7 +23,6 @@ struct pmgr_ps_test_reg {
 	unsigned int busy_writes;
 	unsigned int auto_writes;	/* writes that enabled automatic PM */
 	bool latched;		/* bit 11 latched: on stops at clock-gated, off still reaches 0 */
-	bool latch_sticky;	/* not even a PS reset clears it */
 	unsigned int reset_writes;	/* writes with the PS reset bit */
 	unsigned int flag_writes;	/* writes that would clear a WAS_*GATED flag */
 	bool auto_gated;	/* actual stays lowered while AUTO_ENABLE is set */
@@ -100,7 +99,7 @@ static int pmgr_ps_test_write(void *ctx, unsigned int reg, unsigned int val)
 		r->auto_gated = false;
 	if (val & APPLE_PMGR_PS_RESET) {
 		r->reset_writes++;
-		if (r->latched && !r->latch_sticky) {
+		if (r->latched) {
 			r->latched = false;
 			parent = 0;
 		}
@@ -374,28 +373,39 @@ static void pmgr_ps_power_on_sleep_stuck_test(struct kunit *test)
 }
 
 /*
- * A latched bit 11 (T8140 ANE_SYS after sleep: 0x2b4f) is cleared by a PS reset
- * while the domain is off, and the power-on then completes.
+ * A latched bit 11 on power-on (e.g. ANE_SYS stopping at 0x2b4f) must never
+ * pulse PS_RESET (which hangs the SoC in both sleep and runtime PM), including
+ * on the failed power-on rollback of a T8140 (macos_lower) domain. Outside
+ * system sleep, fail with -ETIMEDOUT and roll back to PWRGATE.
  */
-static void pmgr_ps_power_on_latch_cleared_test(struct kunit *test)
+static void pmgr_ps_power_on_latch_fails_test(struct kunit *test)
 {
 	struct pmgr_ps_test_reg *r;
 	struct apple_pmgr_ps *ps;
 
 	ps = pmgr_ps_test_domain(test, APPLE_PMGR_PS_PWRGATE, false, &r);
 	r->latched = true;
-	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_on(&ps->genpd), 0);
-	KUNIT_EXPECT_EQ(test, r->reset_writes, 1U);
-	KUNIT_EXPECT_FALSE(test, r->val & (APPLE_PMGR_BUSY | APPLE_PMGR_PS_RESET));
-	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_TARGET, r->val), APPLE_PMGR_PS_ACTIVE);
-	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_ACTUAL, r->val), APPLE_PMGR_PS_ACTIVE);
-	KUNIT_EXPECT_EQ(test, r->auto_writes, 1U);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_on(&ps->genpd), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, r->reset_writes, 0U);
+	KUNIT_EXPECT_FALSE(test, r->val & APPLE_PMGR_PS_RESET);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_TARGET, r->val), APPLE_PMGR_PS_PWRGATE);
+	KUNIT_EXPECT_EQ(test, r->auto_writes, 0U);
+
+	/* T8140 (macos_lower): failed power-on rollback must not pulse PS_RESET either. */
+	ps = pmgr_ps_test_domain(test, APPLE_PMGR_PS_PWRGATE, true, &r);
+	ps->macos_lower = true;
+	r->latched = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_on(&ps->genpd), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, r->reset_writes, 0U);
+	KUNIT_EXPECT_FALSE(test, r->val & APPLE_PMGR_PS_RESET);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_TARGET, r->val), APPLE_PMGR_PS_PWRGATE);
+	KUNIT_EXPECT_EQ(test, r->auto_writes, 0U);
 }
 
 /*
- * Not in the noirq phase of a system sleep (no PS reset there: it hangs the
- * T8140). The power-on fails, which genpd ignores in that phase, and the
- * domain stays requested on.
+ * In system sleep a latched bit 11 also skips PS_RESET and fails with
+ * -ETIMEDOUT, keeping TARGET active for genpd's noirq phase; outside sleep it
+ * fails with -ETIMEDOUT without PS_RESET and rolls back to PWRGATE.
  */
 static void pmgr_ps_power_on_latch_sleep_test(struct kunit *test)
 {
@@ -412,24 +422,10 @@ static void pmgr_ps_power_on_latch_sleep_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_ACTUAL, r->val), APPLE_PMGR_PS_CLKGATE);
 	KUNIT_EXPECT_EQ(test, r->auto_writes, 0U);
 
-	/* The same domain after the sleep: the recovery runs again. */
+	/* Outside system sleep: still no PS_RESET; rolls back to PWRGATE. */
 	ps->system_sleep = false;
-	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_on(&ps->genpd), 0);
-	KUNIT_EXPECT_EQ(test, r->reset_writes, 1U);
-	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_ACTUAL, r->val), APPLE_PMGR_PS_ACTIVE);
-}
-
-/* A latch the reset does not clear still fails, and the domain is requested off. */
-static void pmgr_ps_power_on_latch_sticky_test(struct kunit *test)
-{
-	struct pmgr_ps_test_reg *r;
-	struct apple_pmgr_ps *ps;
-
-	ps = pmgr_ps_test_domain(test, APPLE_PMGR_PS_PWRGATE, true, &r);
-	r->latched = true;
-	r->latch_sticky = true;
 	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_on(&ps->genpd), -ETIMEDOUT);
-	KUNIT_EXPECT_EQ(test, r->reset_writes, 1U);
+	KUNIT_EXPECT_EQ(test, r->reset_writes, 0U);
 	KUNIT_EXPECT_FALSE(test, r->val & APPLE_PMGR_PS_RESET);
 	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_TARGET, r->val), APPLE_PMGR_PS_PWRGATE);
 	KUNIT_EXPECT_EQ(test, r->auto_writes, 0U);
@@ -2054,9 +2050,8 @@ static struct kunit_case pmgr_ps_test_cases[] = {
 	KUNIT_CASE(pmgr_ps_power_on_parent_only_test),
 	KUNIT_CASE(pmgr_ps_power_on_parent_read_error_test),
 	KUNIT_CASE(pmgr_ps_power_on_sleep_stuck_test),
-	KUNIT_CASE(pmgr_ps_power_on_latch_cleared_test),
+	KUNIT_CASE(pmgr_ps_power_on_latch_fails_test),
 	KUNIT_CASE(pmgr_ps_power_on_latch_sleep_test),
-	KUNIT_CASE(pmgr_ps_power_on_latch_sticky_test),
 	KUNIT_CASE(pmgr_ps_power_on_no_reset_test),
 	KUNIT_CASE(pmgr_ps_power_off_busy_macos_lower_only_test),
 	KUNIT_CASE(pmgr_ps_consumer_native_test),

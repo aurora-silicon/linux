@@ -218,7 +218,7 @@ static enum rq_end_io_ret apple_nvme_test_end_io(struct request *req,
 	if (req->q == ctx->admin_q)
 		ctx->admin_ended |= BIT(req->tag);
 	else
-		ctx->ended |= BIT(req->tag);
+		set_bit(req->tag, &ctx->ended);
 	return RQ_END_IO_FREE;
 }
 
@@ -545,6 +545,8 @@ static void apple_nvme_test_poll_lockless_peek(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_nvme_poll(&hctx, &iob), 1);
 	apple_nvme_finish_completions(&iob, &(struct rq_list){});
 	KUNIT_EXPECT_TRUE(test, anv->polled_cqes);
+	/* A single queue shared by several CPUs defers end_io to a softirq. */
+	blk_mq_tagset_wait_completed_request(&anv->tagset);
 	KUNIT_EXPECT_EQ(test, ctx->ended, BIT(req->tag));
 	KUNIT_EXPECT_EQ(test, apple_nvme_cq_head(READ_ONCE(ioq->cq_state)), 1U);
 	KUNIT_EXPECT_EQ(test, apple_nvme_cq_phase(READ_ONCE(ioq->cq_state)), 1U);
@@ -565,6 +567,7 @@ static void apple_nvme_test_poll_lockless_peek(struct kunit *test)
 		KUNIT_ASSERT_TRUE(test, apple_nvme_cqe_pending(ioq));
 		KUNIT_ASSERT_EQ(test, apple_nvme_poll(&hctx, &iob), 1);
 		apple_nvme_finish_completions(&iob, &(struct rq_list){});
+		blk_mq_tagset_wait_completed_request(&anv->tagset);
 		KUNIT_ASSERT_EQ(test, ctx->ended, BIT(req->tag));
 		KUNIT_ASSERT_TRUE(test, anv->polled_cqes);
 	}
@@ -730,6 +733,7 @@ static void apple_nvme_test_irq_polled_inflight_waits_late_cqe(struct kunit *tes
 	apple_nvme_test_account_irq(anv, &anv->ioq, earlier_req);
 	apple_nvme_test_post(&anv->ioq, earlier_req);
 	KUNIT_ASSERT_TRUE(test, apple_nvme_handle_cq(&anv->ioq, false));
+	blk_mq_tagset_wait_completed_request(&anv->tagset);
 	KUNIT_ASSERT_EQ(test, ctx->ended, BIT(earlier_req->tag));
 	KUNIT_ASSERT_TRUE(test, READ_ONCE(anv->polled_cqes));
 	KUNIT_ASSERT_EQ(test, READ_ONCE(anv->irq_inflight), 0U);
@@ -752,6 +756,7 @@ static void apple_nvme_test_irq_polled_inflight_waits_late_cqe(struct kunit *tes
 	anv->late_cqe_ops = &st.ops;
 
 	KUNIT_EXPECT_EQ(test, apple_nvme_irq(0, anv), IRQ_HANDLED);
+	blk_mq_tagset_wait_completed_request(&anv->admin_tagset);
 	KUNIT_EXPECT_EQ(test, ctx->admin_ended, BIT(admin_req->tag));
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(anv->polled_cqes));
 	KUNIT_EXPECT_EQ(test, READ_ONCE(anv->irq_inflight), 0U);
@@ -786,6 +791,7 @@ static void apple_nvme_test_irq_polled_inflight_waits_late_cqe(struct kunit *tes
 	/* Complete the remaining admin request cleanly before teardown. */
 	apple_nvme_test_post(&anv->adminq, admin_req);
 	KUNIT_EXPECT_TRUE(test, apple_nvme_handle_cq(&anv->adminq, false));
+	blk_mq_tagset_wait_completed_request(&anv->admin_tagset);
 	KUNIT_EXPECT_EQ(test, ctx->admin_ended, BIT(admin_req->tag));
 	KUNIT_EXPECT_EQ(test, READ_ONCE(anv->irq_inflight), 0U);
 
@@ -821,6 +827,7 @@ static void apple_nvme_test_late_cqe_lockless_wait(struct kunit *test)
 	anv->late_cqe_ops = &st.ops;
 
 	KUNIT_EXPECT_EQ(test, apple_nvme_irq(0, anv), IRQ_HANDLED);
+	blk_mq_tagset_wait_completed_request(&anv->tagset);
 	KUNIT_EXPECT_EQ(test, ctx->ended, BIT(req->tag));
 	KUNIT_EXPECT_EQ(test, READ_ONCE(anv->irq_inflight), 0U);
 	KUNIT_EXPECT_EQ(test, st.ops.wait_iters, 7U);
@@ -914,6 +921,7 @@ static void apple_nvme_test_late_cqe_empty_and_relock_race(struct kunit *test)
 	anv->late_cqe_ops = &st.ops;
 
 	KUNIT_EXPECT_EQ(test, apple_nvme_irq(0, anv), IRQ_HANDLED);
+	blk_mq_tagset_wait_completed_request(&anv->tagset);
 	KUNIT_EXPECT_EQ(test, ctx->ended, BIT(req->tag));
 	KUNIT_EXPECT_EQ(test, READ_ONCE(anv->irq_inflight), 0U);
 	KUNIT_EXPECT_EQ(test, st.ops.wait_iters, APPLE_NVME_LATE_CQE_US);
@@ -947,6 +955,7 @@ static void apple_nvme_test_late_cqe_empty_and_relock_race(struct kunit *test)
 
 	KUNIT_EXPECT_EQ(test, apple_nvme_irq(0, anv), IRQ_HANDLED);
 	apple_nvme_finish_completions(&steal_iob, &(struct rq_list){});
+	blk_mq_tagset_wait_completed_request(&anv->tagset);
 	KUNIT_EXPECT_EQ(test, ctx->ended,
 			BIT(polled_req->tag) | BIT(irq_req->tag));
 	KUNIT_EXPECT_EQ(test, READ_ONCE(anv->irq_inflight), 0U);

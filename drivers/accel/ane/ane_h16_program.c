@@ -2971,6 +2971,8 @@ EXPORT_SYMBOL_GPL(ane_h16_session_sleep);
  */
 void ane_h16_session_restart(struct ane_h16_session *s)
 {
+	if (s->lock)
+		mutex_lock(s->lock);
 	s->epoch++;
 	s->program = NULL;
 	/* The new firmware knows no command of the old one. */
@@ -2987,6 +2989,8 @@ void ane_h16_session_restart(struct ane_h16_session *s)
 	memset(s->pending.slots, 0, sizeof(s->pending.slots));
 	s->pending.error = 0;
 	s->error = 0;
+	if (s->lock)
+		mutex_unlock(s->lock);
 }
 EXPORT_SYMBOL_GPL(ane_h16_session_restart);
 
@@ -3002,6 +3006,8 @@ void ane_h16_session_recovered(struct ane_h16_session *s)
 {
 	struct ane_h16_program *p, *n;
 
+	if (s->lock)
+		mutex_lock(s->lock);
 	WRITE_ONCE(s->quarantined, false);
 	s->pending.quarantined = false;
 	s->pending.error = 0;
@@ -3013,6 +3019,8 @@ void ane_h16_session_recovered(struct ane_h16_session *s)
 			    p->key.program, p->key.process);
 		ane_h16_session_put(s, p);
 	}
+	if (s->lock)
+		mutex_unlock(s->lock);
 }
 EXPORT_SYMBOL_GPL(ane_h16_session_recovered);
 
@@ -3095,22 +3103,27 @@ int ane_h16_session_replay(struct ane_h16_session *s, unsigned int *replayed,
 			   u64 *first_ns)
 {
 	struct ane_h16_program *p;
-	int ret;
+	int ret = 0;
 
 	*replayed = 0;
 	*first_ns = 0;
+	if (s->lock)
+		mutex_lock(s->lock);
 	list_for_each_entry(p, &s->programs, node) {
 		if (!list_empty(&p->deferred))
 			continue;
 		ret = h16_replay(s, p);
 		if (ret) {
 			s->ops->log(s->ctx, "PROGRAM REPLAY FAILED", p->key.program, (u64)-ret);
-			return h16_fail(s, ret);
+			ret = h16_fail(s, ret);
+			break;
 		}
 		if (!(*replayed)++)
 			*first_ns = h16_now(s);
 	}
-	return 0;
+	if (s->lock)
+		mutex_unlock(s->lock);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(ane_h16_session_replay);
 
