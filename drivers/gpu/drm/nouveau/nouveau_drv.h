@@ -238,6 +238,7 @@ struct nouveau_drm {
 	/* TTM interface support */
 	struct {
 		struct ttm_device bdev;
+		struct nouveau_ttm_lifetime *lifetime;
 		atomic_t validate_sequence;
 		int (*move)(struct nouveau_channel *,
 			    struct ttm_buffer_object *,

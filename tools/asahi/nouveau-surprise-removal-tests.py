@@ -47,6 +47,10 @@ def build_source(mutation: str | None) -> str:
     prime_c = PRIME_C.read_text()
     drm_c = DRM_C.read_text()
 
+    fini = extract_function(drm_c, "nouveau_drm_device_fini")
+    if fini.index("nouveau_cli_fini(cli)") > fini.index("nouveau_ttm_fini(drm)"):
+        raise RuntimeError("client UVMM outlives TTM")
+
     fn_mark = extract_function(dev_h, "nvkm_device_mark_gone")
     fn_gone = extract_function(dev_h, "nvkm_device_is_gone")
     fn_intr = extract_function(intr_c, "nvkm_intr")
@@ -101,6 +105,9 @@ def build_source(mutation: str | None) -> str:
             "if (!drm_dev_enter(gem->dev, &dev_index)) {",
             "dev_index = 42;\n\tif (0) {",
         )
+    elif mutation == "skip-ttm-drain":
+        fn_gem_del = fn_gem_del.replace("if (refcount_inc_not_zero(&life->users)) {",
+                                        "if (0 && refcount_inc_not_zero(&life->users)) {")
     elif mutation == "always-read-boot0":
         fn_intr = fn_intr.replace(
             "if (unlikely(all_ones) && nvkm_rd32(device, 0x000000) == 0xffffffff) {",
@@ -395,8 +402,14 @@ struct nouveau_drm {{
 	bool freed;
 }};
 
+struct nouveau_ttm_lifetime {{ int users, idle; }};
+static bool refcount_inc_not_zero(int *n) {{ if (!*n) return false; ++*n; return true; }}
+static bool refcount_dec_and_test(int *n) {{ return --*n == 0; }}
+static void complete(int *done) {{ ++*done; }}
+static bool stop_ttm;
 struct nouveau_bo {{
 	struct ttm_buffer_object bo;
+	struct nouveau_ttm_lifetime *ttm_lifetime;
 	u32 valid_domains;
 	bool no_share;
 	struct drm_gem_object *r_obj;
@@ -481,7 +494,17 @@ static void kfree(const void *p) {{ (void)p; g_kfree_calls++; }}
 static int pm_runtime_get_sync(struct device *d) {{ assert(d != NULL); return 0; }}
 static void pm_runtime_mark_last_busy(struct device *d) {{ assert(d != NULL); }}
 static void pm_runtime_put_autosuspend(struct device *d) {{ assert(d != NULL); }}
-static void ttm_bo_fini(struct ttm_buffer_object *bo) {{ assert(!bo->base.dev->unplugged); g_ttm_bo_fini_calls++; }}
+static void ttm_bo_fini(struct ttm_buffer_object *bo)
+{{
+	struct nouveau_ttm_lifetime *life = nouveau_gem_object(&bo->base)->ttm_lifetime;
+
+	if (bo->base.dev->unplugged) {{
+		assert(life->users == 2);
+		if (stop_ttm)
+			assert(!refcount_dec_and_test(&life->users));
+	}}
+	g_ttm_bo_fini_calls++;
+}}
 static int ttm_bo_reserve(struct ttm_buffer_object *bo, bool a, bool b, void *c) {{ (void)a; (void)b; (void)c; assert(!bo->base.dev->unplugged); return 0; }}
 static void ttm_bo_unreserve(struct ttm_buffer_object *bo) {{ (void)bo; }}
 static struct nouveau_vma *nouveau_vma_find(struct nouveau_bo *nvbo, struct nouveau_vmm *vmm) {{ (void)nvbo; (void)vmm; return g_found_vma; }}
@@ -816,7 +839,9 @@ int main(void)
 	struct nouveau_cli freed_cli = {{ .vmm = {{ .vmm = {{ .object = {{ .oclass = NVIF_CLASS_VMM_NV50 }} }} }}, .freed = true }};
 	struct drm_file fpriv = {{ .cli = &freed_cli }};
 	struct nouveau_vma vma_entry = {{ .refs = 1 }};
+	struct nouveau_ttm_lifetime lifetime = {{ 0 }};
 	struct nouveau_bo nvbo = {{
+		.ttm_lifetime = &lifetime,
 		.bo = {{ .base = {{ .dev = &ddev2, .resv = &resv, .imported = true }}, .bdev = &freed_bdev }},
 	}};
 	g_found_vma = &vma_entry;
@@ -834,6 +859,16 @@ int main(void)
 	assert(g_prime_destroy_calls == 1);
 	assert(g_gem_release_calls == 1);
 	assert(g_kfree_calls == 1);
+
+	/* An open client releases its UVMM after unplug but before TTM stops. */
+	lifetime.users = 1;
+	nouveau_gem_object_del(&nvbo.bo.base);
+	assert(g_ttm_bo_fini_calls == 1 && lifetime.users == 1 && !lifetime.idle);
+	stop_ttm = true;
+	nouveau_gem_object_del(&nvbo.bo.base);
+	assert(g_ttm_bo_fini_calls == 2 && !lifetime.users && lifetime.idle == 1);
+	assert(g_kfree_calls == 1);
+	g_ttm_bo_fini_calls = 0;
 
 	/* Live device paths still execute normally */
 	ddev2.unplugged = false;
@@ -1000,6 +1035,7 @@ def main() -> int:
             "drop-ttm-fault-unplug-guard",
             "drop-gem-close-unplug-guard",
             "drop-gem-del-unplug-guard",
+            "skip-ttm-drain",
             "always-read-boot0",
             "drop-intr-all-ones-check",
             "drop-vm-open-unplug-guard",

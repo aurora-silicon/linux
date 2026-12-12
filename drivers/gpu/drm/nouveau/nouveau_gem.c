@@ -175,6 +175,20 @@ nouveau_gem_object_del(struct drm_gem_object *gem)
 	int ret;
 
 	if (!drm_dev_enter(gem->dev, &dev_index)) {
+		struct nouveau_ttm_lifetime *life = nvbo->ttm_lifetime;
+
+		/*
+		 * Unplug precedes client teardown. While TTM is still live,
+		 * release the BO normally without waking a removed PCI device.
+		 * ttm_bo_fini() may free nvbo, so keep life separately.
+		 */
+		if (refcount_inc_not_zero(&life->users)) {
+			ttm_bo_fini(&nvbo->bo);
+			if (refcount_dec_and_test(&life->users))
+				complete(&life->idle);
+			return;
+		}
+
 		if (drm_gem_is_imported(gem))
 			drm_prime_gem_destroy(gem, nvbo->bo.sg);
 		if (nvbo->no_share)

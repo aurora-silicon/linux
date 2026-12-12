@@ -632,14 +632,9 @@ nouveau_drm_device_fini(struct nouveau_drm *drm)
 	nouveau_accel_fini(drm);
 	nouveau_bios_takedown(dev);
 
-	nouveau_ttm_fini(drm);
-	nouveau_vga_fini(drm);
-
 	/*
-	 * There may be existing clients from as-yet unclosed files. For now,
-	 * clean them up here rather than deferring until the file is closed,
-	 * but this likely not correct if we want to support hot-unplugging
-	 * properly.
+	 * An open client's UVMM can drop the last GEM reference on unmap.
+	 * Its BO still needs the TTM resource managers at that point.
 	 */
 	mutex_lock(&drm->clients_lock);
 	list_for_each_entry_safe(cli, temp_cli, &drm->clients, head) {
@@ -649,6 +644,8 @@ nouveau_drm_device_fini(struct nouveau_drm *drm)
 	}
 	mutex_unlock(&drm->clients_lock);
 
+	nouveau_ttm_fini(drm);
+	nouveau_vga_fini(drm);
 	nouveau_cli_fini(&drm->client);
 	destroy_workqueue(drm->sched_wq);
 	mutex_destroy(&drm->clients_lock);

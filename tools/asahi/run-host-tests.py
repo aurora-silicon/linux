@@ -185,7 +185,7 @@ ASAHI_TESTS = {
                                    'drop-sec2-gone-check',
                                    'drop-ttm-fault-unplug-guard',
                                    'drop-gem-close-unplug-guard',
-                                   'drop-gem-del-unplug-guard',
+                                   'drop-gem-del-unplug-guard', 'skip-ttm-drain',
                                    'always-read-boot0',
                                    'drop-intr-all-ones-check',
                                    'drop-vm-open-unplug-guard',

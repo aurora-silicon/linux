@@ -2,6 +2,15 @@
 #ifndef __NOUVEAU_TTM_H__
 #define __NOUVEAU_TTM_H__
 
+#include <linux/completion.h>
+#include <linux/refcount.h>
+
+/* Lives with the DRM device, including files held past driver removal. */
+struct nouveau_ttm_lifetime {
+	refcount_t users;
+	struct completion idle;
+};
+
 static inline struct nouveau_drm *
 nouveau_bdev(struct ttm_device *bd)
 {

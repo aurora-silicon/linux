@@ -13,6 +13,7 @@ struct nouveau_vma;
 
 struct nouveau_bo {
 	struct ttm_buffer_object bo;
+	struct nouveau_ttm_lifetime *ttm_lifetime;
 	struct ttm_placement placement;
 	u32 valid_domains;
 	struct ttm_place placements[3];

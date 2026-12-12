@@ -28,6 +28,7 @@
 
 #include <drm/ttm/ttm_range_manager.h>
 #include <drm/drm_cache.h>
+#include <drm/drm_managed.h>
 
 #include "nouveau_drv.h"
 #include "nouveau_gem.h"
@@ -307,6 +308,12 @@ nouveau_ttm_init(struct nouveau_drm *drm)
 		drm->agp.cma = pci->agp.cma;
 	}
 
+	drm->ttm.lifetime = drmm_kzalloc(dev, sizeof(*drm->ttm.lifetime), GFP_KERNEL);
+	if (!drm->ttm.lifetime)
+		return -ENOMEM;
+	init_completion(&drm->ttm.lifetime->idle);
+	refcount_set(&drm->ttm.lifetime->users, 1);
+
 	ret = ttm_device_init(&drm->ttm.bdev, &nouveau_bo_driver, drm->dev->dev,
 				  dev->anon_inode->i_mapping,
 				  dev->vma_offset_manager,
@@ -359,6 +366,10 @@ void
 nouveau_ttm_fini(struct nouveau_drm *drm)
 {
 	struct nvkm_device *device = nvxx_device(drm);
+
+	/* Drain post-unplug GEM releases before dismantling their managers. */
+	if (!refcount_dec_and_test(&drm->ttm.lifetime->users))
+		wait_for_completion(&drm->ttm.lifetime->idle);
 
 	nouveau_ttm_fini_vram(drm);
 	nouveau_ttm_fini_gtt(drm);
