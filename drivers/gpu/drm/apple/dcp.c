@@ -4487,21 +4487,31 @@ out_unlock:
 #define DCP_LINK_RECOVERY_DELAY_MS	2000
 
 /*
- * A retrain after a hotplug found no mode for the active CRTC: the sink's
- * EDID was incomplete (it had just woken from sleep and listed only its base
- * modes).  Nothing re-reads it until the next HPD event, which can be a
- * minute away, so a Type-C display stays at a fallback mode.  Connect the
- * link again, as a replug does, unless a mode set completed in between.
+ * Connect the link of a Type-C display again, as a replug does, unless a
+ * mode set completed in between. Returns whether it was queued.
  */
-void dcp_link_recovery_schedule(struct apple_dcp *dcp)
+bool dcp_link_recovery_queue(struct apple_dcp *dcp)
 {
-	if (dcp->fw_compat != DCP_FIRMWARE_V_26_6_DESKTOP || dcp->main_display ||
-	    !dcp_is_typec_output(dcp) || !READ_ONCE(dcp->typec_cable_connected) ||
+	if (dcp->main_display || !dcp_is_typec_output(dcp) ||
+	    !READ_ONCE(dcp->typec_cable_connected) ||
 	    dcp->link_recovery_tries >= DCP_LINK_RECOVERY_TRIES)
-		return;
+		return false;
 	dcp->link_recovery_snap = atomic_read(&dcp->modesets_done);
 	mod_delayed_work(system_freezable_wq, &dcp->link_recovery_wq,
 			 msecs_to_jiffies(DCP_LINK_RECOVERY_DELAY_MS));
+	return true;
+}
+
+/*
+ * A retrain after a hotplug found no mode for the active CRTC: the sink's
+ * EDID was incomplete (it had just woken from sleep and listed only its base
+ * modes).  Nothing re-reads it until the next HPD event, which can be a
+ * minute away, so a Type-C display stays at a fallback mode.
+ */
+void dcp_link_recovery_schedule(struct apple_dcp *dcp)
+{
+	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP)
+		dcp_link_recovery_queue(dcp);
 }
 
 static void dcp_link_recovery_work(struct work_struct *work)
@@ -4513,8 +4523,9 @@ static void dcp_link_recovery_work(struct work_struct *work)
 	if (!READ_ONCE(dcp->typec_cable_connected) ||
 	    atomic_read(&dcp->modesets_done) != dcp->link_recovery_snap)
 		return;
-	dev_info(dcp->dev, "link recovery %u: connecting again after a retrain that found no mode\n",
+	dev_info(dcp->dev, "link recovery %u: connecting the display again\n",
 		 ++dcp->link_recovery_tries);
+	WRITE_ONCE(dcp->link_recovery_unplug, true);
 	dcp_dptx_disconnect_oob(pdev, 0);
 	msleep(500);
 	dcp_dptx_connect_oob(pdev, 0);
@@ -4527,7 +4538,10 @@ static void dcp_hotplug_retrain_retry_work(struct work_struct *work)
 					     hotplug_retrain_retry_wq);
 	struct apple_connector *connector = READ_ONCE(dcp->connector);
 
-	if (connector && READ_ONCE(connector->connected))
+	/* Also a reconnect the window refused (typec_failed_relink, dcp_hotplug()). */
+	if (connector && (READ_ONCE(connector->connected) ||
+			  (READ_ONCE(dcp->typec_failed_relink) &&
+			   dcp->link_recovery_tries < DCP_LINK_RECOVERY_TRIES)))
 		schedule_work(&connector->hotplug_wq);
 }
 
@@ -5414,6 +5428,16 @@ int dcp_dptx_disconnect_oob(struct platform_device *pdev, u32 port)
 /* The display was unplugged, or lost its pipeline with no other to take it. */
 int dcp_dptx_unplug_oob(struct platform_device *pdev, u32 port)
 {
+	struct apple_dcp *dcp = platform_get_drvdata(pdev);
+
+	/*
+	 * The failed mode set was the display's that left, not the next one's.
+	 * Not in dcp_dptx_drop_oob(): the link recovery drops the link too, and
+	 * the retrain after its reconnect still needs the power cycle.
+	 */
+	WRITE_ONCE(dcp->typec_modeset_failed, false);
+	WRITE_ONCE(dcp->typec_failed_relink, false);
+	WRITE_ONCE(dcp->link_recovery_unplug, false);
 	return dcp_dptx_drop_oob(pdev, port, true);
 }
 

@@ -247,6 +247,7 @@ void dcp_hdmi_disconnect(struct apple_dcp *dcp);
 void dcp_fabric_hybrid_kick(struct apple_dcp *dcp, unsigned int delay_ms);
 void dcp_hdmi_yield_link(struct apple_dcp *dcp);
 void dcp_link_recovery_schedule(struct apple_dcp *dcp);
+bool dcp_link_recovery_queue(struct apple_dcp *dcp);
 void dcp_ext_plug_done(struct apple_dcp *dcp, bool plug);
 
 /* Desktop 26.6 dual-pipe peer (dcp-peer-v26_6.inc, included from dcp.c) */
