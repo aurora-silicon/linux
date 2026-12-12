@@ -357,7 +357,14 @@ static struct macsmc_mess macsmc_read_mess(struct apple_smc *smc)
 	return mess;
 }
 
-static int macsmc_reboot_probe(struct platform_device *pdev)
+struct macsmc_reboot_ops {
+	int (*register_handler)(struct device *dev, enum sys_off_mode mode, int priority,
+				int (*callback)(struct sys_off_data *data), void *cb_data);
+	int (*register_notifier)(struct device *dev, struct notifier_block *nb);
+};
+
+static int macsmc_reboot_probe_with_ops(struct platform_device *pdev,
+					const struct macsmc_reboot_ops *ops)
 {
 	struct apple_smc *smc = dev_get_drvdata(pdev->dev.parent);
 	struct macsmc_reboot *reboot;
@@ -419,19 +426,19 @@ static int macsmc_reboot_probe(struct platform_device *pdev)
 
 	reboot->reboot_notify.notifier_call = macsmc_reboot_notify;
 
-	ret = devm_register_sys_off_handler(&pdev->dev, SYS_OFF_MODE_POWER_OFF_PREPARE,
-					    SYS_OFF_PRIO_HIGH, macsmc_prepare_atomic, reboot);
+	ret = ops->register_handler(&pdev->dev, SYS_OFF_MODE_POWER_OFF_PREPARE,
+				    SYS_OFF_PRIO_HIGH, macsmc_prepare_atomic, reboot);
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret,
 				     "Failed to register power-off prepare handler\n");
-	ret = devm_register_sys_off_handler(&pdev->dev, SYS_OFF_MODE_POWER_OFF, SYS_OFF_PRIO_HIGH,
-					    macsmc_power_off, reboot);
+	ret = ops->register_handler(&pdev->dev, SYS_OFF_MODE_POWER_OFF, SYS_OFF_PRIO_HIGH,
+				    macsmc_power_off, reboot);
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret,
 				     "Failed to register power-off handler\n");
 
-	ret = devm_register_sys_off_handler(&pdev->dev, SYS_OFF_MODE_RESTART_PREPARE,
-					    SYS_OFF_PRIO_HIGH, macsmc_prepare_atomic, reboot);
+	ret = ops->register_handler(&pdev->dev, SYS_OFF_MODE_RESTART_PREPARE,
+				    SYS_OFF_PRIO_HIGH, macsmc_prepare_atomic, reboot);
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret,
 				     "Failed to register restart prepare handler\n");
@@ -447,12 +454,12 @@ static int macsmc_reboot_probe(struct platform_device *pdev)
 	 * still told a restart is coming (macsmc_reboot_notify()) and still
 	 * handles power-off.
 	 */
-	ret = devm_register_sys_off_handler(&pdev->dev, SYS_OFF_MODE_RESTART, SYS_OFF_PRIO_DEFAULT,
-					    macsmc_restart, reboot);
+	ret = ops->register_handler(&pdev->dev, SYS_OFF_MODE_RESTART, SYS_OFF_PRIO_DEFAULT,
+				    macsmc_restart, reboot);
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret, "Failed to register restart handler\n");
 
-	ret = devm_register_reboot_notifier(&pdev->dev, &reboot->reboot_notify);
+	ret = ops->register_notifier(&pdev->dev, &reboot->reboot_notify);
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret, "Failed to register reboot notifier\n");
 
@@ -464,6 +471,16 @@ static int macsmc_reboot_probe(struct platform_device *pdev)
 	dev_info(&pdev->dev, "Handling reboot and poweroff requests via SMC\n");
 
 	return 0;
+}
+
+static int macsmc_reboot_probe(struct platform_device *pdev)
+{
+	static const struct macsmc_reboot_ops ops = {
+		.register_handler = devm_register_sys_off_handler,
+		.register_notifier = devm_register_reboot_notifier,
+	};
+
+	return macsmc_reboot_probe_with_ops(pdev, &ops);
 }
 
 static const struct of_device_id macsmc_reboot_of_table[] = {
