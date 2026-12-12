@@ -286,7 +286,7 @@ impl SyncItem {
         let size = STRIDE.checked_mul(count as usize).ok_or(EOVERFLOW)?;
         // Userspace sets the count. Charge the allocation to the caller and
         // allow noncontiguous backing pages.
-        let mut vec = KVVec::with_capacity(count as usize, GFP_KERNEL_ACCOUNT)?;
+        let mut vec = KVVec::with_capacity(count as usize, GFP_KERNEL_ACCOUNT | __GFP_NOWARN)?;
         let mut anchor = None;
 
         // Read each record once in small stack chunks so validation and use see the
@@ -638,7 +638,7 @@ fn copy_cmdbuf_from_user(buf: &mut KVVec<u8>, addr: u64, size: usize) -> Result 
     buf.clear();
     UserSlice::new(UserPtr::from_addr(addr as usize), size)
         .reader()
-        .read_all(buf, GFP_KERNEL_ACCOUNT)
+        .read_all(buf, GFP_KERNEL_ACCOUNT | __GFP_NOWARN)
 }
 
 impl Deref for TableQueue {
@@ -1453,7 +1453,8 @@ impl File {
             .checked_mul(usize::try_from(data.num_binds)?)
             .ok_or(EOVERFLOW)?;
         let reader = UserSlice::new(UserPtr::from_addr(data.userptr as usize), size).reader();
-        reader.read_all(&mut vec, GFP_KERNEL)?;
+        // Without a GPU batch limit, userspace picks the size: fail, do not warn.
+        reader.read_all(&mut vec, GFP_KERNEL | __GFP_NOWARN)?;
         let mut reader = Reader::new(&vec);
 
         for _i in 0..data.num_binds {
@@ -1476,7 +1477,7 @@ impl File {
         let mut bytes = KVVec::new();
         UserSlice::new(UserPtr::from_addr(data.userptr as usize), size)
             .reader()
-            .read_all(&mut bytes, GFP_KERNEL)?;
+            .read_all(&mut bytes, GFP_KERNEL | __GFP_NOWARN)?;
         let (vm, user_range, kernel_range) = {
             let vms = file.inner().vms();
             let guard = vms.lock();
