@@ -63,6 +63,9 @@ def mutate(code, name):
     elif name == "forget-thermal-fault":
         old = "need_stepdown = force_stepdown;"
         new = old + "\n\tforce_stepdown = false;"
+    elif name == "ignore-writable-loss":
+        old = "clk->cur_khz > gp100_clk_lowest_opp_khz(clk->sppll0_khz)"
+        new = "false"
     elif name == "ignore-read-only-change":
         old = "plan->read_only_uv && cur_uv != plan->read_only_uv"
         new = "false"
@@ -354,6 +357,42 @@ static void test_guard_voltage_loss(void)
 			assert(c.cur_khz == gp100_clk_lowest_opp_khz(SPPLL0));
 			assert(v.writes == (scenario == 1));
 		}
+	}
+}
+
+static void test_writable_voltage_loss(enum gp100_clk_apply_mode mode)
+{
+	const int readings[] = { -EIO, 0 };
+
+	for (unsigned int i = 0; i < sizeof(readings) / sizeof(readings[0]); i++) {
+		struct gp100_clk c = mk();
+		struct nvkm_therm t = { .temp = 54 };
+		struct nvkm_volt v = { .uv = 1000000 };
+		struct nvkm_bios b = { .ceiling = HWMAX };
+		struct nvkm_device dev = { .therm = &t, .volt = &v, .bios = &b };
+		struct gp100_clk_plan plan;
+
+		c.base.subdev.device = &dev;
+		c.gpc_writable = c.boot_saved = c.reclocked = c.gpcpll_valid = true;
+		c.gpcpll.vco1.max_freq = HWMAX;
+		c.cur_src = GP100_SRC_GPCPLL;
+		c.boot_uv = 750000;
+		assert(!gp100_clk_plan_gpc_locked(&c, BASE, false, &plan));
+		assert(plan.need_volt && plan.khz == BASE);
+
+		/* A lower GPCPLL request still needs a known voltage. */
+		v.uv = readings[i];
+		assert(!gp100_clk_apply_plan_locked(&c, &plan, mode));
+		assert(c.cur_src == GP100_SRC_SPPLL0);
+		assert(c.cur_khz == gp100_clk_lowest_opp_khz(SPPLL0));
+		assert(plan.khz == c.cur_khz && !v.writes && v.reads == 2);
+
+		/* The planner must also catch a fault that clears before apply. */
+		c.cur_src = GP100_SRC_GPCPLL;
+		c.cur_khz = TOP_OPP;
+		assert(!gp100_clk_plan_gpc_locked(&c, BASE, false, &plan));
+		assert(plan.src == GP100_SRC_SPPLL0);
+		assert(plan.khz == gp100_clk_lowest_opp_khz(SPPLL0));
 	}
 }
 
@@ -683,6 +722,9 @@ int main(void)
 	test_guard_fault_recovery();
 	test_fan_fault_voltage_loss();
 	test_guard_voltage_loss();
+	test_writable_voltage_loss(GP100_APPLY_AUTO);
+	test_writable_voltage_loss(GP100_APPLY_GUARD);
+	test_writable_voltage_loss(GP100_APPLY_MANUAL);
 	test_read_only_voltage(GP100_APPLY_AUTO);
 	test_read_only_voltage(GP100_APPLY_MANUAL);
 	test_read_only_voltage(GP100_APPLY_GUARD);
@@ -715,6 +757,7 @@ def main():
                                                "ignore-fan-failure",
                                                "forget-thermal-fault",
                                                "forget-voltage-fault",
+                                               "ignore-writable-loss",
                                                "ignore-read-only-change",
                                                "ignore-read-only-limit",
                                                "ignore-planner-voltage",

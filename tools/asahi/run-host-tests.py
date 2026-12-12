@@ -138,6 +138,7 @@ ASAHI_TESTS = {
                                    'drop-rate-limit', 'critical-at-boost', 'ignore-fan-failure',
                                    'forget-thermal-fault', 'write-on-volt-error',
                                    'forget-voltage-fault', 'ignore-planner-voltage',
+                                   'ignore-writable-loss',
                                    'ignore-read-only-change', 'ignore-read-only-limit',
                                    'skip-stepdown-on-volt-error', 'raise-on-volt-error',
                                    'relax-on-dropout',
