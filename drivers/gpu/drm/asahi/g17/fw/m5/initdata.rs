@@ -4435,6 +4435,27 @@ pub(crate) fn set_m5_region_idle_standby(out: &mut [u8], microseconds: u32)
     Ok(())
 }
 
+/// Region C's predictive idle-off branch (`0x034`) and finite idle power-off delay in milliseconds
+/// (`0x9bc` on common26, `0x9c0` on M5 after the `+4` insertion at `0x7f4`). Disabling the
+/// predictive branch (`0x034 = 0`) and writing the finite delay extends idle residency at boot
+/// while keeping CLPC and DVFS active (`0x030 = 1`, `0x038 = 1`).
+pub(crate) fn set_m5_region_idle_off_delay(
+    out: &mut [u8],
+    common26: bool,
+    delay_ms: u32,
+) -> Result<(), InitdataError> {
+    let (min_len, delay_offset) = if common26 {
+        (REGION_C_SIZE, 0x9bc)
+    } else {
+        (M5_REGION_C_ALLOCATION, 0x9c0)
+    };
+    if out.len() < min_len { return Err(InitdataError::BufferSize); }
+    if delay_ms == 0 { return Err(InitdataError::InterfaceMismatch); }
+    put_u32(out, 0x034, 0);
+    put_u32(out, delay_offset, delay_ms);
+    Ok(())
+}
+
 /// Apply the calibrated maximum shared by the policy and host power input.
 /// Write a board's own region C words over the template's.
 pub(crate) fn set_m5_region_words(out: &mut [u8], words: &[(usize, u32)])

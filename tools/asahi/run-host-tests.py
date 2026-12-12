@@ -837,6 +837,13 @@ ASAHI_TESTS = {
                                    'skip-sleep-drain-release',
                                    'skip-wake-cache-clear',
                                    'skip-idle-release'), []),
+    'g17-m5-idle-off-delay-tests.py': [([], PASS)]
+        + mutations('--mutation', ('override-at-default',
+                                   'keep-predictive-enabled',
+                                   'clear-clpc-0x30',
+                                   'wrong-common26-offset',
+                                   'skip-initdata-call',
+                                   'enable-m5-host-hold'), []),
     'g17-host-only-render-kick-tests.py': [([], PASS)]
         + mutations('--mutation', ('skip-pre-stamp-check',
                                    'skip-post-stamp-check',
