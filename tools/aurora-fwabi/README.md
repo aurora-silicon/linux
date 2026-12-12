@@ -380,6 +380,13 @@ carry the ADT's name). The data is in `sleep-adt.json` under each board's
 words on the Max/Ultra boards only). In the inventory a bound word is
 GENERATED and no longer counted in its file's CANNOT row.
 
+T6040 uses the same `PS_` prefix for two PMGR blocks and for state values.
+`NAMED` checks 13 offsets against the 26B123 ADTs for J614s, J616s and
+J773s. `PS_FAB2_SOC` selects block 0. The other 12 select block 1, including
+the SIO endpoints I2C0 and UART6. All three boards report `pmgr1,t6041`.
+The board list keeps that binding specific to the M4 Pro sleep profile.
+Wake order and the values written to those words remain outside this check.
+
 Where the DT lists only part of the PMGR, the list comes from the board's
 restore-image ADT instead. `sleep-adt-check.py` (suite `fwabi-sleep-adt`)
 binds those lists to `sleep-adt.json`, which holds per-board lists read from

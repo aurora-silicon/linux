@@ -26,8 +26,10 @@ index of the triple's reg). On every named board the define must equal a
 word of that name in the binding's reg. ALIASES names the few defines whose
 name is not the ADT's.
 
-  pmgr1 without "ps-regs" (T8140, T8142, T6050): "devices" is in the pmgr2
-      form, "ps-groups" (12-byte entries) naming each block's reg. Each block's
+  pmgr1 without "ps-regs" (T6040, T8140, T8142, T6050): "devices" is in the pmgr2
+      form, "ps-groups" (12-byte entries) naming each block's reg. T6040
+      binds only named offsets, with explicit PS_ names per block. For the
+      other profiles each block's
       words are kept as "ps" (OS-managed), "no_ps" (flag 0x10) and "cores".
       ADT_WORDS lists them differently from the bindings above: every word a
       list carries must be in the ADT, and every OS-managed word of the ADT in
@@ -124,8 +126,19 @@ T6020_BOARDS = ('j414s', 'j416s', 'j474s')
 T6021_BOARDS = ('j414c', 'j416c', 'j475c', 'j475d', 'j180d')
 T602X_PMGR = ('pmgr1,t6020', 'pmgr1,t6021')
 T6030_BOARDS = ('j514s', 'j516s')
+T6040_BOARDS = ('j614s', 'j616s', 'j773s')
+# T6040 shares the PS_ prefix across two blocks, state values and masks.
+# Require each offset by name so a missing or changed define fails the check.
+T6040_SOC = ('PS_FAB2_SOC',)
+T6040_EAST = ('PS_SIO_FIRST', 'PS_SIO_LAST', 'PS_ANS', 'PS_APCIE_ST0', 'PS_APCIE_ST1',
+              'PS_APCIE_SYS_ST0', 'PS_APCIE_SYS_ST1', 'PS_APCIE_PHY_SW', 'PS_DISP_FE',
+              'PS_DISP_SYS', 'PS_APCIE_GP', 'PS_APCIE_SYS_GP')
+GROUPED = [
+    ('sleep-t6040.h', T6040_SOC, ('pmgr1,t6041',), 0, T6040_BOARDS),
+    ('sleep-t6040.h', T6040_EAST, ('pmgr1,t6041',), 1, T6040_BOARDS),
+]
 
-# (header under drivers/soc/apple, define prefix, ADT pmgr compatibles, ps-regs reg index, boards)
+# (header, define prefix or tuple of names, ADT pmgr compatibles, reg index or block, boards)
 T600X_BOARDS = ('j314s', 'j316s', 'j314c', 'j316c', 'j375c', 'j375d')
 T600X_PMGR = ('pmgr1,t6000', 'pmgr1,t6001')
 
@@ -146,12 +159,14 @@ NAMED = [
     # the block in place of the reg
     ('sleep-t8152.h', 'T8152_PS_', ('pmgr2,t8152',), 0, ('j804', 'j833ct', 'j873g')),
     ('sleep-t8152.h', 'T8152_PS_AON_', ('pmgr2,t8152',), 1, ('j804', 'j833ct', 'j873g')),
-]
+] + GROUPED
 
 # define -> ADT device name, where the define does not carry the ADT's name
 ALIASES = {
     'T6020_PSA_LAST': 'MTP_DMA',
     'T6020_PSE_APCIE_GPSHR': 'APCIE_GPSHR_SYS',
+    'PS_SIO_FIRST': 'I2C0',
+    'PS_SIO_LAST': 'UART6',
 }
 
 
@@ -240,13 +255,19 @@ def ps_names(adt, names):
     """ADT bytes -> {name: [[reg / block, word offset], ...]} for the PMGR devices of these names."""
     root, _ = adt_parse(adt)
     child = adt_child(root, 'arm-io', 'pmgr-child')
+    pmgr = adt_child(root, 'arm-io', 'pmgr')
     if child and child[0].get('compatible', b'').startswith(b'pmgr2,'):
+        devices = child[0]
+    elif pmgr and 'ps-regs' not in pmgr[0] and 'ps-groups' in pmgr[0]:
+        devices = pmgr[0]
+    else:
+        devices = None
+    if devices is not None:
         out = {}
-        for _, block, off, _, name in devices2(child[0]):
+        for _, block, off, _, name in devices2(devices):
             if name in names:
                 out.setdefault(name, []).append([block, off])
         return out
-    pmgr = adt_child(root, 'arm-io', 'pmgr')
     if not pmgr or 'ps-regs' not in pmgr[0] or 'devices' not in pmgr[0]:
         raise ValueError('no /arm-io/pmgr ps-regs and devices')
     regs, dev = pmgr[0]['ps-regs'], pmgr[0]['devices']
@@ -264,14 +285,21 @@ def ps_names(adt, names):
 
 
 def named_defines(root):
-    """(header, define, ADT name, value, binding) for every plain hex define of a NAMED prefix.
+    """(header, define, ADT name, value, binding) for each plain hex define selected by NAMED.
     A define belongs to the longest NAMED prefix of its header; sleep-dt-check.py VALUES
     (values written to a word, not word offsets) are skipped."""
     out = []
     for bind in NAMED:
         header, prefix = bind[0], bind[1]
         text = (root / SOC / header).read_text()
-        longer = [b[1] for b in NAMED if b[0] == header and len(b[1]) > len(prefix) and b[1].startswith(prefix)]
+        if isinstance(prefix, tuple):
+            values = _dt.defines(_dt.strip_comments(text), 'PS_')
+            for define in prefix:
+                if define in values:
+                    name = ALIASES.get(define, define.removeprefix('PS_'))
+                    out.append((header, define, name, values[define], bind))
+            continue
+        longer = [p for h, p, *_ in NAMED if h == header and isinstance(p, str) and p != prefix and p.startswith(prefix)]
         for m in re.finditer(rf'^#define ({re.escape(prefix)}([A-Z0-9_]+))[ \t]+(0x[0-9a-fA-F]+)[ \t]*$', text, re.M):
             if m[1] in _dt.VALUES or any(m[1].startswith(x) for x in longer):
                 continue
@@ -292,9 +320,12 @@ def from_adt(paths, build, root):
     words = {c for _, _, c, _, _ in ADT_WORDS}
     socs = {c for _, _, c, _, _ in BINDINGS} | {c for _, _, c, _ in ADT_PROFILES}
     named = {}
+    # A grouped PMGR uses a different devices layout. The Max shares the
+    # Pro compatible, so only import grouped names for the listed boards.
     for _, _, name, _, bind in named_defines(root):
         for c in bind[2]:
-            named.setdefault(c, set()).add(name)
+            for target in bind[4] if bind in GROUPED else (None,):
+                named.setdefault((c, target), set()).add(name)
     path = root / DATA
     boards = json.loads(path.read_text())['boards'] if path.exists() else {}
     n, stale = 0, []
@@ -311,12 +342,17 @@ def from_adt(paths, build, root):
                 compat = adt_child(adt_parse(adt)[0], 'arm-io', 'pmgr')[0]['compatible'].split(b'\0')[0].decode()
             else:
                 compat, lists = ps_lists(adt)
-            names = ({k: [[r, hex(o)] for r, o in v] for k, v in sorted(ps_names(adt, named[compat]).items())}
-                     if compat in named else None)
+            requested = named.get((compat, board if split else None))
+            names = None
+            if requested:
+                found = ps_names(adt, requested)
+                if split and requested - found.keys():
+                    raise ValueError(f'missing PMGR devices {sorted(requested - found.keys())}')
+                names = {k: [[r, hex(o)] for r, o in v] for k, v in sorted(found.items())}
         except (ValueError, KeyError, struct.error) as e:
             why = f'does not parse: {e}'
         else:
-            why = None if compat in (words if split else socs) or compat in named else f'{compat} has no binding'
+            why = None if compat in (words if split else socs) or names is not None else f'{compat} has no binding'
         if why:
             if board in boards:
                 stale.append(f'{p}: board {board} is in {DATA} but its ADT {why}')
@@ -324,12 +360,12 @@ def from_adt(paths, build, root):
                 print(f'SKIP {p}: {why}')
             continue
         entry = {'build': build, 'pmgr': compat}
-        if split:
+        if split and compat in words:
             entry |= {k: {str(r): [hex(x) for x in v] for r, v in sorted(split.get(k, {}).items())}
                       for k in ('ps', 'no_ps', 'cores')}
-        elif compat in socs:
+        elif not split and compat in socs:
             entry['ps'] = {str(r): [hex(x) for x in v] for r, v in sorted(lists.items())}
-        if compat in named:
+        if names is not None:
             entry['names'] = names
         boards[board] = entry
         n += 1
@@ -364,7 +400,7 @@ def check(root):
             errors.append(f'{header}: {name} lists a word twice')
         for board in want_boards:
             b = boards.get(board)
-            if not b or b['pmgr'] != compat or str(reg) not in b['ps']:
+            if not b or b['pmgr'] != compat or str(reg) not in b.get('ps', {}):
                 errors.append(f'{name}: board {board} has no {compat} list {reg} in {DATA}')
                 continue
             want = [int(x, 16) for x in b['ps'][str(reg)]]
@@ -460,7 +496,11 @@ def named(root, boards=None):
     errors, bound = [], set()
     defs = named_defines(root)
     for bind in NAMED:
-        if not any(d[4] is bind for d in defs):
+        found = {d[1] for d in defs if d[4] is bind}
+        if isinstance(bind[1], tuple):
+            for missing in sorted(set(bind[1]) - found):
+                errors.append(f'{bind[0]}: {missing} needs a plain hex define')
+        elif not found:
             errors.append(f'{bind[0]}: no {bind[1]}* defines')
     for header, define, name, value, (_, _, compats, reg, want_boards) in defs:
         bad = []

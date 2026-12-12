@@ -259,6 +259,9 @@ RULES = [
      r'^#define (?!T8122_PS_AUTO_IDLE\b|T6030_PS_GPU_AFR_(?:ON|AUTO)\b)(T\d+_(?:PS[A-Z]?|AON)_[A-Z0-9_]+)[ \t]+0x[0-9a-fA-F]+[ \t]*$',
      'PLANNED', f'{OWNER}: bind in sleep-dt-check.py NAMED (DT label ps_<name>), or in sleep-adt-check.py NAMED '
      '(restore-image ADT /arm-io/pmgr devices by name) where the DT has no node', 'ipsw'),
+    ('Sleep: named PMGR power-state words', 'linux', r'drivers/soc/apple/sleep-t6040\.h$',
+     r'^#define (PS_(?!ACTIVE\b|APCIE_(?:GP|PHY_SW)_CLKGATED\b)[A-Z0-9_]+)[ \t]+0x[0-9a-fA-F]+[ \t]*(?:/\*.*\*/)?$',
+     'PLANNED', f'{OWNER}: bind the T6040 block and device name in sleep-adt-check.py NAMED', 'ipsw'),
     ('Sleep / PMGR restore values', 'linux', r'drivers/soc/apple/sleep-t\d+\w*\.h$',
      r'^(?:static const(?! u32 t\d+\w*_ps\w*_all\[)|#define)()',
      'CANNOT', 'register values captured from a running macOS; not in the restore image', 'live'),
