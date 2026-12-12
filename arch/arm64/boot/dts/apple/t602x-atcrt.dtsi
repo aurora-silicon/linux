@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/* ATC retimer control interfaces common to the M2 Pro, Max and Ultra boards. */
+
+&i2c6 {
+	status = "okay";
+
+	retimer@18 {
+		compatible = "apple,t6020-atcrt", "apple,atcrt";
+		reg = <0x18>;
+	};
+
+	retimer@19 {
+		compatible = "apple,t6020-atcrt", "apple,atcrt";
+		reg = <0x19>;
+	};
+
+	retimer@1a {
+		compatible = "apple,t6020-atcrt", "apple,atcrt";
+		reg = <0x1a>;
+	};
+};

@@ -16,6 +16,8 @@
 
 #define NO_SPI_TRACKPAD
 #include "t600x-j314-j316.dtsi"
+#include "t602x-atcrt.dtsi"
+#include "t602x-pcon0.dtsi"
 
 / {
 	aliases {
