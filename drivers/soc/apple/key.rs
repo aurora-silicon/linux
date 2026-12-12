@@ -83,6 +83,9 @@ pub(crate) const FEATURE_PASSWORD: u32 = 4;
 /// enclave keeps no anti-replay record for it), so a FIDO PIN retry budget
 /// built on it would not be root-proof. aurora-fido offers no PIN without it.
 pub(crate) const FEATURE_PERSISTENT_ATTEMPTS: u32 = 8;
+/// `INFO.features`: the authorization-context requests (`SEP_KEY_CTX_*`)
+/// are accepted, as `key_device` gates them.
+pub(crate) const FEATURE_CONTEXTS: u32 = 0x20;
 /// The longest password `SIGN_PASSWORD` / `UNSEAL_PASSWORD` take, as the
 /// key-bag ioctls.
 pub(crate) const PASSWORD_MAX: usize = crate::userbag::SECRET_MAX;
@@ -139,7 +142,24 @@ pub(crate) fn create_policy(flags: u32) -> Result<Policy> {
 /// none until this long has passed; one capture itself waits up to a minute.
 const TOUCH_WAIT_MS: u64 = 60_000;
 
-const MAGIC: u32 = 0xB1;
+/// Whether the capture a verify is waiting on is still wanted.
+///
+/// While a touch-gated `/dev/sep-key` call owns the capture (`key_wait`), it
+/// is wanted until that call ends (`key_ended`: `CANCEL`, a signal, the
+/// driver going away) or `/dev/sep-bio` starts an enrolment or a verify of
+/// its own (`bio_live`). The call holds the sensor lock, so that capture's
+/// work item can only be queued behind it: the call gives the sensor up
+/// rather than keep a login prompt waiting for the rest of its minute.
+/// Otherwise the capture is `/dev/sep-bio`'s and lives as its session says.
+pub(crate) fn touch_capture_wanted(key_wait: bool, key_ended: bool, bio_live: bool) -> bool {
+    if key_wait {
+        !key_ended && !bio_live
+    } else {
+        bio_live
+    }
+}
+
+pub(crate) const MAGIC: u32 = 0xB1;
 
 /// Handle header: `"SEPK"`, version, flags, reserved u16, blob length (LE u32).
 const HANDLE_MAGIC: &[u8; 4] = b"SEPK";
@@ -706,11 +726,23 @@ pub(crate) struct Handle<'a> {
 
 /// Either handle version. Version 2 is only `HANDLE_USER_BAG`.
 pub(crate) fn decode_any_handle(handle: &[u8; HANDLE_MAX], len: u32) -> Result<Handle<'_>> {
+    let len = len as usize;
+    if len > HANDLE_MAX {
+        return Err(EINVAL);
+    }
+    decode_any_handle_bytes(&handle[..len])
+}
+
+/// As `decode_any_handle`, for a handle copied to exactly its length.
+pub(crate) fn decode_any_handle_bytes(handle: &[u8]) -> Result<Handle<'_>> {
+    if handle.len() < 5 {
+        return Err(EINVAL);
+    }
     if handle[4] != HANDLE_VERSION_USER {
-        let (blob, flags) = decode_handle(handle, len)?;
+        let (blob, flags) = decode_handle_bytes(handle)?;
         return Ok(Handle { blob, flags, uid: None });
     }
-    let len = len as usize;
+    let len = handle.len();
     if !(HANDLE_HEADER_USER + 1..=HANDLE_MAX).contains(&len)
         || &handle[..4] != HANDLE_MAGIC
         || (handle[5] != HANDLE_USER_BAG && handle[5] != HANDLE_USER_BAG | HANDLE_USER_PLAIN)
@@ -768,6 +800,12 @@ pub(crate) fn require_admin_or(uid: u32) -> Result<()> {
 /// authenticated; the enclave enforces the record's own list either way.
 pub(crate) fn decode_handle(handle: &[u8; HANDLE_MAX], len: u32) -> Result<(&[u8], u8)> {
     let len = len as usize;
+    if len > HANDLE_MAX { return Err(EINVAL); }
+    decode_handle_bytes(&handle[..len])
+}
+
+pub(crate) fn decode_handle_bytes(handle: &[u8]) -> Result<(&[u8], u8)> {
+    let len = handle.len();
     if !(HANDLE_HEADER + 1..=HANDLE_MAX).contains(&len) {
         return Err(EINVAL);
     }
@@ -911,6 +949,13 @@ pub(crate) enum TouchOp {
 /// operation with. Only an outright refusal by the enclave (`EKEYREJECTED`:
 /// it performed nothing) hands the grant back, once, for the one retry
 /// the verify makes after it completes the evaluation.
+///
+/// The retry is not one the enclave protocol asks for: the operation runs
+/// first where macOS runs it (after MATCH_CANCEL, before the evaluation is
+/// completed), and again after the completion only because which of the two
+/// the enclave accepts has not been measured. Either way at most one
+/// operation runs per match. Tracked in
+/// <https://github.com/aurora-silicon/linux/issues/2324>.
 pub(crate) struct KeyGrant {
     op: TouchOp,
     /// The user bag the record lives under (`HANDLE_USER_BAG`), if any.
@@ -957,37 +1002,74 @@ impl KeyGrant {
 
 /// Deletes an enclave credential context.
 pub(crate) trait ContextDelete {
-    fn delete_context(&self, handle: &[u8; crate::scrd::SCRD_ACM_HANDLE_LEN]);
+    fn delete_context(&self, handle: &[u8; crate::scrd::SCRD_ACM_HANDLE_LEN]) -> Result<()>;
 }
 
 impl ContextDelete for SepData {
-    fn delete_context(&self, handle: &[u8; crate::scrd::SCRD_ACM_HANDLE_LEN]) {
-        self.close_unlock_evaluation(handle);
+    fn delete_context(&self, handle: &[u8; crate::scrd::SCRD_ACM_HANDLE_LEN]) -> Result<()> {
+        let result = latch_failed_delete(&self.key_context_failed, self.delete_unlock_evaluation(handle));
+        if result.is_err() {
+            dev_warn_ratelimited!(self.dev, "sep-key: a key context was not deleted; private key operations disabled until reboot\n");
+        }
+        result
     }
 }
 
-/// A credential context the kernel opened for one operation: deleted when
-/// this is dropped, on every path out of the code that owns it (success,
-/// error, cancel, timeout, signal). Its handle never leaves the kernel.
+/// A key operation's context that could not be deleted may still authorize
+/// the key it was opened for, so /dev/sep-key stops until reboot. A Touch ID
+/// unlock evaluation that /dev/sep-bio fails to delete authorizes no key and
+/// is only logged (`close_unlock_evaluation`).
+fn latch_failed_delete(failed: &kernel::sync::atomic::Atomic<bool>, result: Result<()>) -> Result<()> {
+    if result.is_err() {
+        failed.store(true, Relaxed);
+    }
+    result
+}
+
+/// An owned credential, disposed on every exit unless ownership transfers
+/// to a retained context. Its handle never leaves the kernel.
 pub(crate) struct OwnedContext<'a, D: ContextDelete + ?Sized> {
     owner: &'a D,
     handle: [u8; crate::scrd::SCRD_ACM_HANDLE_LEN],
+    disposed: bool,
 }
 
 impl<'a, D: ContextDelete + ?Sized> OwnedContext<'a, D> {
     pub(crate) fn new(owner: &'a D, handle: [u8; crate::scrd::SCRD_ACM_HANDLE_LEN]) -> Self {
-        OwnedContext { owner, handle }
+        OwnedContext { owner, handle, disposed: false }
     }
 
     pub(crate) fn handle(&self) -> &[u8; crate::scrd::SCRD_ACM_HANDLE_LEN] {
         &self.handle
     }
+
+    pub(crate) fn into_handle(mut self) -> [u8; crate::scrd::SCRD_ACM_HANDLE_LEN] {
+        self.disposed = true;
+        let handle = self.handle;
+        crate::image::wipe(&mut self.handle);
+        handle
+    }
+
+    fn dispose(&mut self) -> Result<()> {
+        if self.disposed {
+            return Ok(());
+        }
+        self.disposed = true;
+        let result = self.owner.delete_context(&self.handle);
+        crate::image::wipe(&mut self.handle);
+        result
+    }
+
+    /// Dispose before publishing the result. Failure drops any owned output.
+    pub(crate) fn finish<T>(mut self, result: Result<T>) -> Result<T> {
+        self.dispose()?;
+        result
+    }
 }
 
 impl<D: ContextDelete + ?Sized> Drop for OwnedContext<'_, D> {
     fn drop(&mut self) {
-        self.owner.delete_context(&self.handle);
-        crate::image::wipe(&mut self.handle);
+        let _ = self.dispose();
     }
 }
 
@@ -1020,6 +1102,8 @@ pub(crate) struct KeyTouch {
     probe: Option<Probe>,
     again: Option<Result<crate::Secret>>,
     again_status: i32,
+    authorization: Option<kernel::sync::Arc<crate::key_request::Request>>,
+    retained: Option<crate::key_context::Credential>,
 }
 
 impl KeyTouch {
@@ -1050,6 +1134,8 @@ impl KeyTouch {
             probe: None,
             again: None,
             again_status: 0,
+            authorization: None,
+            retained: None,
         })
     }
 
@@ -1314,6 +1400,22 @@ mod tests {
     }
 
     #[test]
+    fn a_bio_capture_takes_the_sensor_from_a_key_touch_wait() {
+        // A touch-gated call waits alone: its capture is wanted.
+        assert!(touch_capture_wanted(true, false, false));
+        // /dev/sep-bio starts a verify or an enrolment behind it: the call
+        // gives the sensor up at once.
+        assert!(!touch_capture_wanted(true, false, true));
+        // CANCEL, a signal or shutdown ends the wait, also while a
+        // /dev/sep-bio capture is queued behind it.
+        assert!(!touch_capture_wanted(true, true, false));
+        assert!(!touch_capture_wanted(true, true, true));
+        // No touch-gated call: the capture is /dev/sep-bio's own.
+        assert!(touch_capture_wanted(false, false, true));
+        assert!(!touch_capture_wanted(false, false, false));
+    }
+
+    #[test]
     fn version_4_ioctls_have_their_sizes() {
         assert_eq!(IOC_CREATE_USER & 0xff, 0x28);
         assert_eq!(IOC_SIGN_PASSWORD >> 16 & 0x3fff, (2164 + 8 + PASSWORD_MAX) as u32);
@@ -1333,26 +1435,13 @@ mod tests {
 
 impl SepData {
     pub(crate) fn register_key(&self) -> Result<()> {
-        let ctx = core::ptr::from_ref(self).cast_mut().cast::<c_void>();
-        self.publish_chardev(&self.key_dev, || {
-            // SAFETY: as in `register_bio`: `remove()` drops the registration
-            // before the `Arc` that keeps `ctx` alive, and the shim's unregister
-            // waits for running ioctls and clears the stored context before
-            // any later callback. Ioctls run concurrently: a touch-gated SIGN or
-            // UNSEAL sleeps up to a minute, and CANCEL must reach it meanwhile.
-            // They serialise on `catacomb_writer`; CANCEL only sets a flag.
-            unsafe {
-                crate::shim::BioChardev::register_concurrent(
-                    DEVICE_NAME,
-                    DEVICE_MODE,
-                    ctx,
-                    key_open_trampoline,
-                    key_release_trampoline,
-                    key_ioctl_trampoline,
-                    key_ready_trampoline,
-                )
-            }
-        })?;
+        let mut device = self.key_dev.lock();
+        if self.shutting_down.load(Relaxed) { return Err(ENODEV); }
+        if device.is_none() {
+            // SAFETY: remove drops the registration before the driver Arc.
+            // Every successful open acquires its own reference.
+            *device = Some(unsafe { crate::key_device::Registration::new(self)? });
+        }
         Ok(())
     }
 
@@ -1360,12 +1449,67 @@ impl SepData {
     /// touch-gated signature that owns it, or /dev/sep-bio's live session.
     /// A touch-gated call runs its capture in the caller's own thread, so a
     /// signal to the caller (or its death) ends the capture at once.
+    /// A capture `/dev/sep-bio` starts meanwhile ends it too (see
+    /// [`touch_capture_wanted`]).
     pub(crate) fn capture_live(&self) -> bool {
-        (self.key_touch_active.load(Relaxed)
-            && !self.key_touch_cancel.load(Relaxed)
-            && !self.shutting_down.load(Relaxed)
-            && !kernel::current!().signal_pending())
-            || crate::bio::capture_is_live(&self.bio_session.lock(), self.capture_epoch.load(Relaxed))
+        if self.shutting_down.load(Relaxed) || self.suspending.load(Relaxed) { return false; }
+        let key_wait = self.key_touch_active.load(Relaxed);
+        let key_ended = key_wait
+            && (self.key_touch_cancel.load(Relaxed)
+                || kernel::current!().signal_pending()
+                || !self.key_authorization_request().map_or(true, |request| request.is_live()));
+        touch_capture_wanted(key_wait, key_ended, self.bio_wants_capture())
+    }
+
+    /// Whether `/dev/sep-bio` has an enrolment or a verify that has not
+    /// ended. During a touch-gated call, which holds the sensor lock, that
+    /// is one whose work item waits for the lock.
+    fn bio_capture_live(&self) -> bool {
+        crate::bio::capture_is_live(&self.bio_session.lock(), self.capture_epoch.load(Relaxed))
+    }
+
+    /// Whether `/dev/sep-bio` wants the sensor: a capture of its own that has
+    /// not ended, or an open or a capture start waiting for a touch-gated
+    /// call to give the sensor up (see `bio_lease`).
+    fn bio_wants_capture(&self) -> bool {
+        self.bio_wants_sensor.load(Relaxed) != 0 || self.bio_capture_live()
+    }
+
+    pub(crate) fn key_authorization_request(&self) -> Option<kernel::sync::Arc<crate::key_request::Request>> {
+        self.key_touch.lock().as_ref().and_then(|job| job.authorization.clone())
+    }
+
+    pub(crate) fn retain_key_authorization(&self, credential: OwnedContext<'_, Self>) -> Result<()> {
+        let request = self.key_authorization_request().ok_or(EIO)?;
+        let crate::key_request::Input::Authenticate(context) = &request.data.input else { return Err(EIO); };
+        let retained = crate::key_context::Credential::new(context.sep.clone(), credential.into_handle());
+        let mut guard = self.key_touch.lock();
+        let job = (&mut *guard).as_mut().ok_or(EIO)?;
+        job.retained = Some(retained);
+        Ok(())
+    }
+
+    pub(crate) fn key_authorize(&self, request: kernel::sync::Arc<crate::key_request::Request>)
+        -> Result<crate::key_context::Credential>
+    {
+        let bag = match &request.data.input {
+            crate::key_request::Input::Authenticate(context) => context.bag,
+            _ => None,
+        };
+        // A bag context authorizes that bag's user-presence keys.
+        let constraint = match bag {
+            Some(_) => presence_constraint()?,
+            None => self.key_bio_acl(true)?.constraint,
+        };
+        let mut job = KeyTouch::new(TouchOp::Sign, &[], &[0; DIGEST_LEN], &[], constraint)?;
+        job.grant = None;
+        job.authorization = Some(request.clone());
+        let result = self.key_touch_wait(job);
+        // An abandoned frame wait is not a sensor failure when its owner
+        // has cancelled or expired. Check this even if capture returned Err.
+        request.check_live()?;
+        let mut job = result?;
+        job.retained.take().ok_or(EIO)
     }
 
     fn key_bio_acl(&self, any: bool) -> Result<BioAcl> {
@@ -1567,7 +1711,8 @@ impl SepData {
 
     /// A touch-gated operation (see `key_sign_with_touch`). `CANCEL` ends
     /// the wait with `ECANCELED`, a signal to the caller (including its
-    /// death) with `EINTR`.
+    /// death) with `EINTR`, and an enrolment or a verify that `/dev/sep-bio`
+    /// starts meanwhile with `EBUSY`: the sensor goes to that prompt.
     fn key_touch_run(
         &self,
         blob: &[u8],
@@ -1585,24 +1730,51 @@ impl SepData {
         };
         let mut job = KeyTouch::new_in(op, blob, digest, sealed, constraint, bag)?;
         job.probe = probe;
+        let _capture = crate::capture::Lease::acquire(self)?;
+        self.key_touch_wait(job)
+    }
+
+    fn key_touch_wait(&self, job: KeyTouch) -> Result<KeyTouch> {
+        let op = job.op;
         // Serialises with /dev/sep-bio's enrol and verify work, as they do
         // with each other, and with every other touch-gated call: one job,
         // one grant, one context at a time.
         let _writer = self.catacomb_writer.lock();
+        // A key under a user's bag is matched in that user's domain, and
+        // only after its password unlocked the bag.
+        let bag = job.grant.as_ref().and_then(|g| g.bag()).or_else(|| {
+            job.authorization.as_ref().and_then(|request| match &request.data.input {
+                crate::key_request::Input::Authenticate(context) => context.bag,
+                _ => None,
+            })
+        });
+        let _subject = match bag {
+            Some(uid) => match self.userbag_touch_subject(uid)? {
+                Some(subject) => Some(crate::SubjectScope::new(self, subject)),
+                None => None,
+            },
+            None => None,
+        };
         *self.key_touch.lock() = Some(job);
         self.key_touch_cancel.store(false, Relaxed);
         self.key_touch_active.store(true, Relaxed);
         dev_dbg!(self.dev, "sep-key: waiting for a Touch ID match ({:?})\n", op);
         let deadline = crate::shim::boottime_ns().saturating_add(TOUCH_WAIT_MS * 1_000_000);
         let ended = loop {
-            if self.shutting_down.load(Relaxed) {
+            if self.shutting_down.load(Relaxed) || self.suspending.load(Relaxed) {
                 break Err(ENODEV);
+            }
+            if let Some(request) = self.key_authorization_request() {
+                if let Err(error) = request.check_live() { break Err(error); }
             }
             if self.key_touch_cancel.load(Relaxed) {
                 break Err(ECANCELED);
             }
             if kernel::current!().signal_pending() {
                 break Err(EINTR);
+            }
+            if self.bio_wants_capture() {
+                break Err(EBUSY);
             }
             if !self.capture_begin() {
                 break Err(EAGAIN);
@@ -1630,6 +1802,8 @@ impl SepData {
                     }
                 }
                 Some(TouchOutcome::Failed(s)) if s == crate::ENROL_STATUS_LOCKOUT => break Err(EACCES),
+                // A capture given up for /dev/sep-bio ends as a failed one.
+                Some(TouchOutcome::Failed(_)) | None if self.bio_wants_capture() => break Err(EBUSY),
                 Some(TouchOutcome::Failed(_)) | None => break Err(EIO),
             }
         };
@@ -1645,6 +1819,9 @@ impl SepData {
             errno_of(&job.result)
         );
         ended?;
+        if self.key_context_failed.load(Relaxed) {
+            return Err(EIO);
+        }
         Ok(job)
     }
 
@@ -1675,7 +1852,7 @@ impl SepData {
             (out.reply.status == 0).then_some(())
         })();
         if ok.is_none() {
-            self.close_unlock_evaluation(&handle);
+            let _ = self.delete_context(&handle);
             return Err(EIO);
         }
         Ok(handle)
@@ -1684,7 +1861,7 @@ impl SepData {
     /// A fresh tracked context for `uid`; with `secret`, a passcode
     /// credential from `bag`'s verify-secret is added. Returns the context
     /// and the verify status (0 when none was asked).
-    fn key_context_for(
+    pub(crate) fn key_context_for(
         &self,
         uid: i32,
         cred: Option<(crate::sks::SpecialHandle, &[u8])>,
@@ -1695,9 +1872,10 @@ impl SepData {
         }
         let (status, out) = self.scrd_command(&crate::scrd::scrd_context_create_tracked(uid)).ok_or(EIO)?;
         let ctx = crate::scrd::tracked_create_reference(&out).filter(|_| status == 0).ok_or(EIO)?;
-        let (status, _) = self.scrd_command(&crate::scrd::scrd_context_externalize(&ctx)).ok_or(EIO)?;
-        if status != 0 {
-            self.close_unlock_evaluation(&ctx);
+        // The context exists once created: an externalize that is refused or
+        // gets no reply still deletes it.
+        if !matches!(self.scrd_command(&crate::scrd::scrd_context_externalize(&ctx)), Some((0, _))) {
+            let _ = self.delete_context(&ctx);
             return Err(EIO);
         }
         let mut verify = 0;
@@ -1747,7 +1925,7 @@ impl SepData {
         req.result2 = v;
         self.last_key_status.store(0, Relaxed);
         let r = self.user_key_sign_in_bag(user, &record, &[0x5a; DIGEST_LEN], Some(&ctx));
-        self.close_unlock_evaluation(&ctx);
+        let _ = self.delete_context(&ctx);
         req.result = r.err().map(|e| e.to_errno()).unwrap_or(0);
         req.enclave_status = self.last_key_status.load(Relaxed) as i32;
         dev_info_ratelimited!(
@@ -1823,12 +2001,12 @@ impl SepData {
             r[2] = sign(None);
             let (fresh, v) = self.key_context_for(designated_id(user), Some((user.special_handle(), &pw[..len])))?;
             r[3] = if v == 0 { sign(Some(&fresh)) } else { v };
-            self.close_unlock_evaluation(&fresh);
+            let _ = self.delete_context(&fresh);
             self.userbag_unlock(user, &pw[..len])?;
             r[7] = self.userbag_lock_phase(user).map(|p| p as i32).unwrap_or(-1);
             let (fresh2, v2) = self.key_context_for(designated_id(user), Some((user.special_handle(), &pw[..len])))?;
             r[4] = if v2 == 0 { sign(Some(&fresh2)) } else { v2 };
-            self.close_unlock_evaluation(&fresh2);
+            let _ = self.delete_context(&fresh2);
             Ok(r)
         })();
         pw.fill(0);
@@ -1890,7 +2068,7 @@ impl SepData {
             }
         };
         (req.result, req.enclave_status) = sign(&ctx);
-        self.close_unlock_evaluation(&ctx);
+        let _ = self.delete_context(&ctx);
         let second = if req.mode == SELFTEST_USERBAG_KEY_SAME_BAG {
             self.key_context_for(designated_id(user), None)
         } else {
@@ -1899,7 +2077,7 @@ impl SepData {
         pw.fill(0);
         let (ctx2, v2) = second?;
         (req.result2, req.enclave_status2) = sign(&ctx2);
-        self.close_unlock_evaluation(&ctx2);
+        let _ = self.delete_context(&ctx2);
         dev_info_ratelimited!(
             self.dev,
             "sep-key: self-test {}: key under uid {}'s bag: first ({}) verify {} -> {} ({}); second ({}) verify {} -> {} ({})\n",
@@ -1947,7 +2125,7 @@ impl SepData {
         let r = self.user_key_sign(&blob, &digest, Some(&ctx));
         req.result = r.err().map(|e| e.to_errno()).unwrap_or(0);
         req.enclave_status = self.last_key_status.load(Relaxed) as i32;
-        self.close_unlock_evaluation(&ctx);
+        let _ = self.delete_context(&ctx);
         dev_info_ratelimited!(
             self.dev,
             "sep-key: self-test presence key with a credential from uid {}'s bag: verify status {}, signature {} (enclave status {})\n",
@@ -1970,11 +2148,11 @@ impl SepData {
         self.last_key_status.store(0, Relaxed);
         let ctx = self.passcode_context()?;
         (req.result, req.enclave_status) = record(self.user_key_sign(&blob, &digest, Some(&ctx)), self);
-        self.close_unlock_evaluation(&ctx);
+        let _ = self.delete_context(&ctx);
         self.last_key_status.store(0, Relaxed);
         let ctx = self.open_unlock_evaluation(user).ok_or(EIO)?;
         (req.result2, req.enclave_status2) = record(self.user_key_sign(&blob, &digest, Some(&ctx)), self);
-        self.close_unlock_evaluation(&ctx);
+        let _ = self.delete_context(&ctx);
         dev_info_ratelimited!(
             self.dev,
             "sep-key: self-test presence probe: bag-secret context {} (enclave status {}), unsatisfied context {} (enclave status {})\n",
@@ -2097,7 +2275,7 @@ impl SepData {
         digest: &[u8; DIGEST_LEN],
         sealed: &[u8],
         pw: &[u8],
-    ) -> Result<KVec<u8>> {
+    ) -> Result<crate::Secret> {
         let bag = bag_user(uid)?;
         // Not under `catacomb_writer`: a touch wait holds it for up to a
         // minute, and this path needs no capture.
@@ -2107,9 +2285,9 @@ impl SepData {
             dev_info_refusal!(self.dev, "sep-key: uid {}'s password refused by the enclave (status {})\n", uid, verify);
             Err(EACCES)
         } else {
-            self.key_op_in(Some(uid), op, blob, digest, sealed, Some(ctx.handle()))
+            self.key_op_in(Some(uid), op, blob, digest, sealed, Some(ctx.handle())).map(crate::Secret)
         };
-        drop(ctx);
+        let r = ctx.finish(r);
         dev_dbg!(
             self.dev,
             "sep-key: password-gated {:?} under uid {}'s bag: {}\n",
@@ -2170,7 +2348,7 @@ impl SepData {
             }
             SELFTEST_DELETED => {
                 let ctx = self.open_unlock_evaluation(user).ok_or(EIO)?;
-                self.close_unlock_evaluation(&ctx);
+                let _ = self.delete_context(&ctx);
                 record(self.user_key_sign(&owned, &digest, Some(&ctx)), self)
             }
             SELFTEST_TOUCH_THEN_DELETED => {
@@ -2241,13 +2419,23 @@ impl SepData {
         Ok(())
     }
 
-    fn key_ioctl(&self, cmd: u32, arg: usize) -> Result<()> {
+    pub(crate) fn key_ioctl(&self, cmd: u32, arg: usize) -> Result<()> {
         if self.shutting_down.load(Relaxed) {
             return Err(ENODEV);
         }
+        if cmd != IOC_INFO && cmd != IOC_CANCEL && self.key_context_failed.load(Relaxed) {
+            return Err(EIO);
+        }
         let user = UserPtr::from_addr(arg);
         match read_request(cmd, arg)? {
-            KeyRequest::Info => write_user(user, &info_for(self.profile.key_store == crate::profile::KeyStore::Variant5)),
+            // Password keys live in per-user bags (see `userbag`).
+            KeyRequest::Info => {
+                let mut info = info_for(self.profile.per_user_keybags());
+                if crate::key_device::contexts_supported(self) {
+                    info.features |= FEATURE_CONTEXTS;
+                }
+                write_user(user, &info)
+            }
             KeyRequest::Create(mut req, policy) => {
                 may_create_machine_key(crate::shim::capable_admin(), crate::shim::current_euid())?;
                 let (acl, flags) = match policy {
@@ -2286,7 +2474,7 @@ impl SepData {
             KeyRequest::Cancel => {
                 // Ends the touch-gated call that is waiting, whoever made it:
                 // like pulling a security key, it can only make a request fail.
-                if self.key_touch_active.load(Relaxed) {
+                if self.key_touch_active.load(Relaxed) && self.key_authorization_request().is_none() {
                     self.key_touch_cancel.store(true, Relaxed);
                     dev_dbg!(self.dev, "sep-key: waiting operation cancelled\n");
                 }
@@ -2348,7 +2536,7 @@ impl SepData {
                     require_admin_or(uid)?;
                     let pw = check_password(&req.password)?;
                     let digest = req.sign.digest;
-                    crate::Secret(self.key_op_with_password(uid, h.blob, TouchOp::Sign, &digest, &[], pw)?)
+                    self.key_op_with_password(uid, h.blob, TouchOp::Sign, &digest, &[], pw)?
                 };
                 put_signature(&sig, &mut req.sign)?;
                 // `req` wipes the password when it drops.
@@ -2360,7 +2548,7 @@ impl SepData {
                     let uid = check_password_handle(&h)?;
                     require_admin_or(uid)?;
                     let pw = check_password(&req.password)?;
-                    crate::Secret(self.key_op_with_password(uid, h.blob, TouchOp::Unseal, &[0; DIGEST_LEN], sealed, pw)?)
+                    self.key_op_with_password(uid, h.blob, TouchOp::Unseal, &[0; DIGEST_LEN], sealed, pw)?
                 };
                 put_secret(&secret, &mut req.seal)?;
                 // `secret` and `req` wipe the plaintext and password when they drop.
@@ -2368,41 +2556,6 @@ impl SepData {
             }
         }
     }
-}
-
-// /dev/sep-key has no session: any number of openers, no poll.
-
-/// # Safety
-/// `ctx` is the `SepData` pointer given to `register_key`, valid while the
-/// registration lives (see `register_key`).
-unsafe extern "C" fn key_open_trampoline(ctx: *mut c_void) -> c_int {
-    // SAFETY: per the contract above.
-    let this = unsafe { &*ctx.cast::<SepData>() };
-    if this.shutting_down.load(Relaxed) {
-        return ENODEV.to_errno();
-    }
-    0
-}
-
-/// # Safety
-/// As for `key_open_trampoline`.
-unsafe extern "C" fn key_release_trampoline(_ctx: *mut c_void) {}
-
-/// # Safety
-/// As for `key_open_trampoline`.
-unsafe extern "C" fn key_ioctl_trampoline(ctx: *mut c_void, cmd: c_uint, arg: c_ulong) -> c_long {
-    // SAFETY: per the contract above.
-    let this = unsafe { &*ctx.cast::<SepData>() };
-    match this.key_ioctl(cmd, arg) {
-        Ok(()) => 0,
-        Err(e) => e.to_errno() as c_long,
-    }
-}
-
-/// # Safety
-/// As for `key_open_trampoline`.
-unsafe extern "C" fn key_ready_trampoline(_ctx: *mut c_void) -> c_int {
-    0
 }
 
 /// KUnit hook for `sep_ioctl_test.c`: [`read_request`] on user memory the
@@ -2510,9 +2663,10 @@ mod one_op_tests {
     }
 
     impl ContextDelete for Deleter {
-        fn delete_context(&self, handle: &[u8; crate::scrd::SCRD_ACM_HANDLE_LEN]) {
+        fn delete_context(&self, handle: &[u8; crate::scrd::SCRD_ACM_HANDLE_LEN]) -> Result<()> {
             self.deleted.set(self.deleted.get() + 1);
             self.last.set(*handle);
+            Ok(())
         }
     }
 
@@ -2553,6 +2707,45 @@ mod one_op_tests {
         assert_eq!(d.deleted.get(), 1);
     }
 
+    struct RefusingDeleter(Cell<u32>);
+
+    impl ContextDelete for RefusingDeleter {
+        fn delete_context(&self, _handle: &[u8; crate::scrd::SCRD_ACM_HANDLE_LEN]) -> Result<()> {
+            self.0.set(self.0.get() + 1);
+            Err(EIO)
+        }
+    }
+
+    struct PendingOutput<'a>(&'a Cell<bool>);
+
+    impl Drop for PendingOutput<'_> {
+        fn drop(&mut self) {
+            self.0.set(true);
+        }
+    }
+
+    #[test]
+    fn cleanup_failure_discards_success_without_retrying_disposal() {
+        let d = RefusingDeleter(Cell::new(0));
+        let discarded = Cell::new(false);
+        let ctx = OwnedContext::new(&d, [0x51; crate::scrd::SCRD_ACM_HANDLE_LEN]);
+        let result = ctx.finish(Ok(PendingOutput(&discarded)));
+        assert!(matches!(result, Err(e) if e == EIO));
+        assert!(discarded.get());
+        assert_eq!(d.0.get(), 1);
+    }
+
+    #[test]
+    fn confirmed_disposal_preserves_the_operation_result() {
+        let d = deleter();
+        let ctx = OwnedContext::new(&d, [0x52; crate::scrd::SCRD_ACM_HANDLE_LEN]);
+        assert_eq!(ctx.finish(Ok(37)), Ok(37));
+        assert_eq!(d.deleted.get(), 1);
+        let ctx = OwnedContext::new(&d, [0x53; crate::scrd::SCRD_ACM_HANDLE_LEN]);
+        assert_eq!(ctx.finish::<()>(Err(ECANCELED)), Err(ECANCELED));
+        assert_eq!(d.deleted.get(), 2);
+    }
+
     // Production kernels do not build the reuse measurements.
     #[test]
     fn reuse_measurements_are_research_only() {
@@ -2562,6 +2755,40 @@ mod one_op_tests {
         for mode in [SELFTEST_NO_CONTEXT, SELFTEST_DELETED, SELFTEST_TOUCH_THEN_DELETED, SELFTEST_UNSEAL_UNSATISFIED] {
             assert!(selftest_mode_built(mode));
         }
+    }
+
+    // Only a key context's failed delete stops /dev/sep-key: an owned
+    // context whose delete is confirmed leaves it running, one whose delete
+    // fails (finished or dropped) stops it, and a later confirmed delete
+    // does not restart it. Kept below the host harness's slice, which has
+    // no kernel atomics.
+    #[test]
+    fn only_a_failed_key_context_delete_latches() {
+        struct Latching {
+            failed: kernel::sync::atomic::Atomic<bool>,
+            result: Cell<Result<()>>,
+        }
+
+        impl ContextDelete for Latching {
+            fn delete_context(&self, _: &[u8; crate::scrd::SCRD_ACM_HANDLE_LEN]) -> Result<()> {
+                latch_failed_delete(&self.failed, self.result.get())
+            }
+        }
+
+        let d = Latching { failed: kernel::sync::atomic::Atomic::new(false), result: Cell::new(Ok(())) };
+        let h = [0x54; crate::scrd::SCRD_ACM_HANDLE_LEN];
+        assert_eq!(OwnedContext::new(&d, h).finish(Ok(7)), Ok(7));
+        drop(OwnedContext::new(&d, h));
+        assert!(!d.failed.load(Relaxed));
+        d.result.set(Err(EIO));
+        assert_eq!(OwnedContext::new(&d, h).finish(Ok(7)), Err(EIO));
+        assert!(d.failed.load(Relaxed));
+        let d = Latching { failed: kernel::sync::atomic::Atomic::new(false), result: Cell::new(Err(EIO)) };
+        drop(OwnedContext::new(&d, h));
+        assert!(d.failed.load(Relaxed));
+        d.result.set(Ok(()));
+        assert_eq!(OwnedContext::new(&d, h).finish(Ok(7)), Ok(7));
+        assert!(d.failed.load(Relaxed));
     }
 }
 

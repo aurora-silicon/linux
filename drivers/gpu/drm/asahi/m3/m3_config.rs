@@ -54,8 +54,13 @@ pub(crate) struct Config {
     io_descriptors: Option<KVec<u8>>,
     _iomaps: KVec<mmu::KernelMapping>,
     pub(crate) completed_events: u64,
+    pending_recovery_event: Option<(u32, u32)>,
+    pending_recovery_stats: bool,
+    last_recovery_gen: Option<u64>,
     pstates: crate::m3::m3_adt_config::PstateWatch,
     thermal: crate::m3::m3_thermal::Governor,
+    freq_table: crate::stats_m3::FreqTable,
+    telemetry: crate::stats_m3::Telemetry,
     request_top: u32,
     request_value: u32,
     request_checked: bool,
@@ -68,14 +73,20 @@ impl Config {
     pub(crate) fn new(dev: &driver::AsahiDrmDevice, uat: &mmu::Uat, firmware: &crate::m3::m3_firmware::Firmware,
         contents: &crate::m3::m3_adt_config::Contents) -> Result<Self> {
         contents.check_for_upload()?;
+        let freq_table = crate::stats_m3::FreqTable::from_slice(
+            &contents.pstates.freqs,
+            contents.pstates.table_max,
+        );
         if let Some(inputs) = &contents.extended {
             if firmware.profile() != super::m3_profile::Profile::Extended { return Err(EINVAL); }
             let owners = ExtendedStorage::new(dev, uat, &inputs.power, &inputs.sram_uv, inputs.bases)?;
             let thermal = crate::m3::m3_thermal::Governor::new(dev.as_ref().as_ref(), &contents.pstates)?;
             return Ok(Self { objects: owners.objects, _iomaps: owners.iomaps,
                 profile: firmware.profile(), control_generation: 0, completed_events: 0,
+                pending_recovery_event: None, pending_recovery_stats: false, last_recovery_gen: None,
                 io_descriptors: Some(owners.descriptors),
                 pstates: crate::m3::m3_adt_config::PstateWatch::new(contents.pstates), thermal,
+                freq_table, telemetry: crate::stats_m3::Telemetry::new(false),
                 request_top: 8, request_value: 0, request_checked: false, request_check_at: None,
                 request_writes: 0, request_observed: 0 });
         }
@@ -112,7 +123,7 @@ impl Config {
         Self::initialize_records(&mut objects)?;
         // The root record carries the G15 14.8.3 InitData version, which is every T6030
         // image's. Only the T8122 start experiment gives the firmware another one
-        // (`asahi.t8122_initdata_version`).
+        // (`aurora.t8122_initdata_version`).
         if firmware.initdata_magic!=crate::m3::m3_firmware::G15_V14_8_3_INITDATA {
             objects[storage::ROOT].u64(0,firmware.initdata_magic)?;
         }
@@ -131,8 +142,8 @@ impl Config {
         // within the 64 MiB arena at HwDataB+28. Match map_timestamp().
         objects[HARDWARE_DATA].u64(0x28,agx_memory::TIMESTAMP_RANGE.start)?;
         // RTKit 2419 HwDataA follows the 0x4580-byte HwDataB. Request the
-        // boot performance state through firmware (asahi.m3_boot_pstate) and cap
-        // the states it may use (asahi.m3_max_pstate), retaining the voltage
+        // boot performance state through firmware (aurora.m3_boot_pstate) and cap
+        // the states it may use (aurora.m3_max_pstate), retaining the voltage
         // tables, power/thermal ceilings and minimum operating state.
         // The bring-up image initialized actual/target and every base to 1
         // (338 MHz), so short desktop jobs never left that startup state.
@@ -156,7 +167,9 @@ impl Config {
         let thermal = crate::m3::m3_thermal::Governor::new(dev.as_ref().as_ref(), &contents.pstates)?;
         Ok(Self { objects, profile: firmware.profile(), control_generation: 0, io_descriptors: None,
             _iomaps: iomaps, completed_events: 0,
+            pending_recovery_event: None, pending_recovery_stats: false, last_recovery_gen: None,
             pstates: crate::m3::m3_adt_config::PstateWatch::new(contents.pstates), thermal,
+            freq_table, telemetry: crate::stats_m3::Telemetry::new(true),
             request_top:contents.table.0,request_value:0,request_checked:false,
             request_check_at:None,request_writes:0,request_observed:0 })
     }
@@ -188,12 +201,6 @@ impl Config {
     }
 
     pub(crate) fn root(&self) -> u64 { self.objects[storage::ROOT].va() }
-    pub(crate) fn log_globals_debug(&mut self,dev:&driver::AsahiDrmDevice)->Result {
-        let value=self.objects[GLOBALS].read_u32(crate::m3::m3_globals_debug::OFFSET)?;
-        dev_info!(dev.as_ref(),"M3_GLOBALS_DEBUG off={} value={} request_level={}\n",
-            u8::from(crate::m3::m3_params::globals_debug_off()),value,crate::m3::m3_params::consistent_perf());
-        Ok(())
-    }
     pub(crate) fn performance_request(&mut self,chip:u32,busy:bool)->Result {
         // Native controller inputs supersede the legacy fixed-request interface.
         if self.profile == super::m3_profile::Profile::Extended { return Ok(()); }
@@ -305,12 +312,9 @@ impl Config {
         let state=kind*2;let ring=state+1;
         let w=self.objects[state].read_u32(0x20)?;
         if w>=256 || self.objects[state].read_u32(0)?!=w { return Err(EBUSY); }
-        let mut message=[0u8;0x18];
-        message[8..16].copy_from_slice(&queue.to_le_bytes());
-        message[16..20].copy_from_slice(&(kind as u32).to_le_bytes());
-        message[20..22].copy_from_slice(&head.to_le_bytes());
-        message[22]=event;message[23]=u8::from(new); // New queue; caller selected the event slot.
-        self.objects[ring].write(w as usize*0x18,&message)?;
+        let message = super::m3_channel_format::submission_entry(kind as u32, queue, head, event, new)
+            .map_err(|_| EINVAL)?;
+        self.objects[ring].write(w as usize * message.len(), &message)?;
         agx_memory::publish();
         self.objects[state].u32(0x20,(w+1)%256)?;
         agx_memory::publish();
@@ -379,8 +383,13 @@ impl Config {
     /// Nothing is acknowledged, cleared or resumed here.
     pub(crate) fn log_recovery_state(&mut self, dev: &driver::AsahiDrmDevice, events: u64) -> Result {
         if self.profile == super::m3_profile::Profile::Extended {
+            let control_start = 0x4ebc + super::m3_init_26::control_shift();
+            let control_size = self.objects[CONTROL_REGION].size();
             for (owner, start, length) in [(super::m3_init_26::RECOVERY_ACTIVITY, 0, 0x60),
-                (CONTROL_REGION, 0x4ebc, 0x100)] {
+                (CONTROL_REGION, control_start, 0x100)] {
+                if owner == CONTROL_REGION && start.saturating_add(length) > control_size {
+                    continue;
+                }
                 for offset in (start..start + length).step_by(32) {
                     let mut bytes = [0; 32];
                     self.objects[owner].read(offset, &mut bytes)?;
@@ -470,10 +479,10 @@ impl Config {
         if self.profile == super::m3_profile::Profile::Extended {
             return self.drain_extended(dev);
         }
-        // Event, trace, stats and six independent firmware log rings.
+        // Event, trace and six independent firmware log rings; stats is
+        // consumed exclusively through `drain_stats_only()` below.
         for (state, ring, size, count, channels) in [(storage::EVENT*2,storage::EVENT*2+1,0x38,256,1),
             (storage::TRACE*2,storage::TRACE*2+1,0x38,512,1),
-            (storage::STATS*2,storage::STATS*2+1,0x40,256,1),
             (storage::FIRMWARE_LOG*2,storage::FIRMWARE_LOG*2+1,init::fwlog::ENTRY_SIZE,init::fwlog::SLOTS,init::fwlog::CHANNELS)] {
             for channel in 0..channels {
                 let base = channel * 0x30;
@@ -510,10 +519,119 @@ impl Config {
                 }
                 // Publish actual consumption only, as RxChannel::get does.
                 // Empty polls need no write to firmware's shared state line.
-                if r != previous_read { self.objects[state].u32(base, r as u32)?; }
+                if r != previous_read {
+                    agx_memory::release_slots();
+                    self.objects[state].u32(base, r as u32)?;
+                    agx_memory::publish();
+                }
             }
         }
+        let now_ns = <kernel::time::Monotonic as kernel::time::ClockSource>::ktime_get() as u64;
+        self.drain_stats_only(now_ns)
+    }
+
+    pub(crate) fn freq_table(&self) -> crate::stats_m3::FreqTable {
+        self.freq_table
+    }
+
+    pub(crate) fn suspend_stats(&mut self, suspended: bool) {
+        self.telemetry.suspend(suspended);
+    }
+
+    /// PM boundary: consume what is queued under the old admission, then switch it.
+    /// Out-of-range ring indices permanently return `EIO` and never feed telemetry,
+    /// so no separate ring-advance fallback is needed on drain error.
+    pub(crate) fn stats_boundary(&mut self, suspended: bool, now_ns: u64) {
+        let _ = self.drain_stats_only(now_ns);
+        self.telemetry.suspend(suspended);
+    }
+
+    /// The single consumer of the legacy RTKit 2419 statistics ring: decodes
+    /// records transactionally without touching event, trace or firmware-log
+    /// rings and without waking the GPU.
+    fn drain_stats_only(&mut self, now_ns: u64) -> Result {
+        if self.profile != super::m3_profile::Profile::Legacy {
+            return Ok(());
+        }
+        const COUNT: usize = 256;
+        const SIZE: usize = crate::stats_m3::STATS_RECORD_BYTES;
+        let state = storage::STATS * 2;
+        let ring = state + 1;
+        let mut r = self.objects[state].read_u32(0)? as usize;
+        let w = self.objects[state].read_u32(0x20)? as usize;
+        if r >= COUNT || w >= COUNT {
+            self.telemetry.invalidate();
+            return Err(EIO);
+        }
+        if r == w {
+            return Ok(());
+        }
+        let mut telemetry = self.telemetry.clone();
+        while r != w {
+            let mut raw = [0u8; SIZE];
+            self.objects[ring].read(r * SIZE, &mut raw)?;
+            telemetry.record_bytes(&raw, now_ns, self.freq_table.max_state());
+            r = (r + 1) % COUNT;
+        }
+        self.telemetry = telemetry;
+        agx_memory::release_slots();
+        self.objects[state].u32(0, r as u32)?;
+        agx_memory::publish();
         Ok(())
+    }
+
+    /// Readout while the runtime is asleep or held stopped across an aborted
+    /// deep sleep: never touches MMIO or shared firmware rings.
+    pub(crate) fn read_asleep_stats(&self, now_ns: u64) -> crate::g17::telemetry::Readout {
+        self.telemetry.read_suspended(now_ns, &self.freq_table)
+    }
+
+    pub(crate) fn read_qualified_stats(
+        &mut self,
+        device: &crate::m3::m3_device::Device,
+        healthy: bool,
+        now_ns: u64,
+    ) -> crate::g17::telemetry::Readout {
+        if !healthy {
+            self.telemetry.invalidate();
+            return self.telemetry.read(now_ns, None, &self.freq_table);
+        }
+        if self.drain_stats_only(now_ns).is_err() {
+            self.telemetry.invalidate();
+            return self.telemetry.read(now_ns, None, &self.freq_table);
+        }
+        let sgx_pstate = device.pstate_register().ok().map(|r| r & 0xf);
+        let hw = if self.profile == super::m3_profile::Profile::Extended {
+            let perf = &mut self.objects[super::m3_init_26::PERFORMANCE_CONTROL];
+            match (perf.read_u32(0x2c), perf.read_u32(0x38)) {
+                (Ok(actual), Ok(current)) => Some(crate::stats_m3::HwPstateSnapshot {
+                    actual,
+                    current,
+                    freq_mhz_bits: 0,
+                    sgx_pstate,
+                }),
+                _ => sgx_pstate.map(|s| crate::stats_m3::HwPstateSnapshot {
+                    actual: s,
+                    current: s,
+                    freq_mhz_bits: 0,
+                    sgx_pstate: Some(s),
+                }),
+            }
+        } else {
+            crate::m3::m3_adt_config::read_hw_pstate(&mut self.objects[HARDWARE_DATA])
+                .ok()
+                .map(|(actual, current, freq_mhz_bits)| crate::stats_m3::HwPstateSnapshot {
+                    actual,
+                    current,
+                    freq_mhz_bits,
+                    sgx_pstate,
+                })
+        };
+        let out = self.telemetry.read(now_ns, hw, &self.freq_table);
+        if out.pstate_status == crate::stats_m3::VALID {
+            self.telemetry.note_valid_pstate();
+        }
+        out
     }
     fn drain_extended(&mut self, dev: &driver::AsahiDrmDevice) -> Result {
         use super::m3_channel_format as format;
@@ -544,24 +662,128 @@ impl Config {
                                 core::str::from_utf8(&text[..len]).unwrap_or("<non-UTF8>"));
                         }
                     } else if channel == storage::EVENT {
-                        if kind != 1 {
+                        if kind == 1 {
+                            let flags = u32::from_le_bytes(record[4..8].try_into().map_err(|_| EIO)?);
+                            self.completed_events = self.completed_events.saturating_add((flags & 7).count_ones().into());
+                        } else if kind == 0 || kind == 4 {
+                            let word3 = u32::from_le_bytes(record[12..16].try_into().map_err(|_| EIO)?);
+                            dev_err!(dev.as_ref(), "M3 firmware event {}: {:02x?}\n", kind, record);
+                            if self.recovery_offsets().is_none() {
+                                return Err(EIO);
+                            }
+                            self.pending_recovery_event.get_or_insert((kind, word3));
+                        } else {
                             dev_err!(dev.as_ref(), "M3 firmware event {}: {:02x?}\n", kind, record);
                             return Err(EIO);
                         }
-                        let flags = u32::from_le_bytes(record[4..8].try_into().map_err(|_| EIO)?);
-                        self.completed_events = self.completed_events.saturating_add((flags & 7).count_ones().into());
-                    } else if (channel == storage::TRACE && kind != 5)
-                        || (channel == storage::STATS && kind == 0x16) {
+                    } else if channel == storage::STATS && kind == 0x16 {
+                        dev_err!(dev.as_ref(), "M3 firmware channel {} record {}: {:02x?}\n", channel, kind, record);
+                        if self.recovery_offsets().is_none() {
+                            return Err(EIO);
+                        }
+                        self.pending_recovery_stats = true;
+                    } else if channel == storage::TRACE && kind != 5 {
                         dev_err!(dev.as_ref(), "M3 firmware channel {} record {}: {:02x?}\n", channel, kind, record);
                         return Err(EIO);
                     }
                     read = (read + 1) % capacity;
                 }
-                if read != before { self.objects[state].u32(at, read)?; }
+                if read != before {
+                    agx_memory::release_slots();
+                    self.objects[state].u32(at, read)?;
+                }
             }
         }
         agx_memory::publish();
         Ok(())
+    }
+
+    pub(crate) fn recovery_offsets(&self) -> Option<super::m3_recovery::RecoveryOffsets> {
+        if self.profile != super::m3_profile::Profile::Extended {
+            return None;
+        }
+        let offsets = super::m3_recovery::RecoveryOffsets::extended(
+            super::m3_init_26::control_shift(),
+            super::m3_init_26::control_region_bytes(),
+        );
+        offsets
+            .valid_for(self.objects[CONTROL_REGION].size())
+            .then_some(offsets)
+    }
+
+    pub(crate) fn recovery_phase(&mut self) -> Result<u32> {
+        let offsets = self.recovery_offsets().ok_or(EOPNOTSUPP)?;
+        self.objects[CONTROL_REGION].read_u32(offsets.phase)
+    }
+
+    pub(crate) fn reset_recovery_gen(&mut self) {
+        self.last_recovery_gen = None;
+    }
+
+    pub(crate) fn recovery_generation(&mut self) -> Result<u64> {
+        let offsets = self.recovery_offsets().ok_or(EOPNOTSUPP)?;
+        let lo = self.objects[CONTROL_REGION].read_u32(offsets.generation)?;
+        let hi = self.objects[CONTROL_REGION].read_u32(offsets.generation + 4)?;
+        Ok(u64::from(lo) | (u64::from(hi) << 32))
+    }
+
+    pub(crate) fn write_recovery_phase(&mut self, phase: u32) -> Result {
+        let offsets = self.recovery_offsets().ok_or(EOPNOTSUPP)?;
+        agx_memory::publish();
+        self.objects[CONTROL_REGION].u32(offsets.phase, phase)?;
+        agx_memory::publish();
+        Ok(())
+    }
+
+    pub(crate) fn read_recovery_snapshot(&mut self, index: usize) -> Result<(u32, u32)> {
+        let offsets = self.recovery_offsets().ok_or(EOPNOTSUPP)?;
+        if index >= offsets.snapshot_entries {
+            return Err(ERANGE);
+        }
+        let at = offsets.snapshot + index * 8;
+        let flags = self.objects[CONTROL_REGION].read_u32(at)?;
+        let target = self.objects[CONTROL_REGION].read_u32(at + 4)?;
+        Ok((flags, target))
+    }
+
+    pub(crate) fn note_recovered(&mut self, generation: u64) {
+        self.last_recovery_gen = Some(generation);
+        self.pending_recovery_event = None;
+        self.pending_recovery_stats = false;
+    }
+
+    /// Returns a recovery trigger error if the firmware reported a fault/timeout
+    /// or entered recovery phase != 0, ignoring trailing `EVENT 0`/`4` or
+    /// `STATS 0x16` notifications from the already-completed recovery generation.
+    pub(crate) fn take_recovery_trigger(&mut self) -> Result<Option<Error>> {
+        if self.recovery_offsets().is_none() {
+            if let Some((kind, _word3)) = self.pending_recovery_event.take() {
+                self.pending_recovery_stats = false;
+                return Ok(Some(if kind == 4 { ETIMEDOUT } else { EIO }));
+            }
+            if core::mem::take(&mut self.pending_recovery_stats) {
+                return Ok(Some(EIO));
+            }
+            return Ok(None);
+        }
+        let phase = self.recovery_phase()?;
+        if let Some((kind, _word3)) = self.pending_recovery_event.take() {
+            self.pending_recovery_stats = false;
+            let gen = self.recovery_generation()?;
+            if !super::m3_recovery::is_trailing_stats(phase, gen, self.last_recovery_gen) {
+                return Ok(Some(if kind == 4 { ETIMEDOUT } else { EIO }));
+            }
+        }
+        if core::mem::take(&mut self.pending_recovery_stats) {
+            let gen = self.recovery_generation()?;
+            if !super::m3_recovery::is_trailing_stats(phase, gen, self.last_recovery_gen) {
+                return Ok(Some(EIO));
+            }
+        }
+        if phase != 0 {
+            return Ok(Some(EIO));
+        }
+        Ok(None)
     }
 
 }

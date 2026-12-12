@@ -2,18 +2,19 @@
 # SPDX-License-Identifier: GPL-2.0-only OR MIT
 """Run the production G17 fence-error count bodies on host models.
 
-Submission::member_done and note_error, and Outputs::new, finish, install and
+Submission::member_done and note_error, fail_unsubmitted, Outputs::new, install and
 Drop (g17/fence.rs), and the VmStatus count, mirror registration and release
-bodies (g17/status.rs) are compiled unchanged. Fences, syncobjs, GEM objects
-and kernel mutexes are models: a model fence records the count and the mirrored
+bodies (g17/status.rs) are compiled unchanged. The locked signal is modelled
+here and exercised against the real C helper in g17-output-fence-tests.py.
+Fences, syncobjs, GEM objects and kernel locks are models: a model fence records the count and the mirrored
 word when it signals, a model output sync the error and the word when a fence
 is installed in it. Checks: an output fence that signals with an error is
 counted once, before it signals, keyed on the final error; the error fence of a
-SUBMIT that fails before publication (allocation failure, or ERESTARTSYS and
-other errors before publish) is counted before it is installed; success and a
-malformed sync split are never counted; registration starts at the current
-count and VM drop releases the object; concurrent counts never move the word
-backwards.
+SUBMIT that fails before publication (terminal admission and enqueue failures)
+is counted before it is installed. Refusals, retries, success and a malformed
+sync split are never counted; registration starts at the current
+count, both registration orders reject overlap, the count wraps at 2^64,
+and no GEM object is released under the mirror lock.
 With --mutations, each listed source change must die at its intended assertion.
 """
 import argparse
@@ -56,28 +57,45 @@ impl Error {
 }
 type Result<T = ()> = core::result::Result<T, Error>;
 const ENOENT: Error = Error(-2); const EIO: Error = Error(-5); const ENOMEM: Error = Error(-12);
+const EAGAIN: Error = Error(-11); const ENOSPC: Error = Error(-28);
 const EBUSY: Error = Error(-16); const EINVAL: Error = Error(-22); const ENODATA: Error = Error(-61);
 const ECANCELED: Error = Error(-125); const ERESTARTSYS: Error = Error(-512);
 struct Mutex<T>(StdMutex<T>);
-impl<T> Mutex<T> { fn lock(&self) -> MutexGuard<'_, T> { self.0.lock().unwrap() } }
+thread_local! { static LOCKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+struct Guard<'a, T>(MutexGuard<'a, T>);
+impl<T> Mutex<T> {
+    fn lock(&self) -> Guard<'_, T> {
+        let guard = self.0.lock().unwrap();
+        assert!(!LOCKED.replace(true));
+        Guard(guard)
+    }
+}
+impl<T> core::ops::Deref for Guard<'_, T> { type Target = T; fn deref(&self) -> &T { &self.0 } }
+impl<T> core::ops::DerefMut for Guard<'_, T> { fn deref_mut(&mut self) -> &mut T { &mut self.0 } }
+impl<T> Drop for Guard<'_, T> { fn drop(&mut self) { assert!(LOCKED.replace(false)); } }
 
 mod gem {
     use std::sync::{Arc, atomic::{AtomicU64, AtomicUsize, Ordering}};
     pub struct VMap { pub addr: *mut core::ffi::c_void }
     /// A GEM object reference: `words` backs `size` bytes; the test keeps its own view.
-    pub struct ObjectRef { pub words: Arc<Vec<AtomicU64>>, pub size: usize, map: Option<VMap>, pub drops: Arc<AtomicUsize> }
+    pub struct ObjectRef { pub gem: Arc<Vec<AtomicU64>>, pub size: usize, map: Option<VMap>, pub drops: Arc<AtomicUsize> }
     impl ObjectRef {
         pub fn new(words: &Arc<Vec<AtomicU64>>, size: usize, drops: &Arc<AtomicUsize>) -> Self {
             assert!(size <= words.len() * 8);
-            Self { words: words.clone(), size, map: None, drops: drops.clone() }
+            Self { gem: words.clone(), size, map: None, drops: drops.clone() }
         }
         pub fn size(&self) -> usize { self.size }
         pub fn vmap(&mut self) -> super::Result<&VMap> {
-            let addr = self.words.as_ptr() as *mut core::ffi::c_void;
+            let addr = self.gem.as_ptr() as *mut core::ffi::c_void;
             Ok(self.map.get_or_insert(VMap { addr }))
         }
     }
-    impl Drop for ObjectRef { fn drop(&mut self) { self.drops.fetch_add(1, Ordering::SeqCst); } }
+    impl Drop for ObjectRef {
+        fn drop(&mut self) {
+            assert!(!super::LOCKED.get(), "GEM release under mirror lock");
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
 }
 
 __STATUS_ITEMS__
@@ -92,11 +110,12 @@ impl VmStatus {
         }
     }
     fn count(&self) -> u64 { self.mirror.lock().fence_errors }
+    fn wake_budget_waiters(&self) {}
 __STATUS__
 }
 
 /// The model fence notes, when it signals, the VM's count and the mirrored word.
-struct ExportFence { scoped: bool, waited: AtomicBool }
+struct ExportFence { scoped: bool, waited: AtomicBool, compute_waited: AtomicBool }
 struct UserFence<T> {
     payload: T,
     status: Arc<VmStatus>,
@@ -108,7 +127,7 @@ struct UserFence<T> {
 impl<T> core::ops::Deref for UserFence<T> { type Target = T; fn deref(&self) -> &T { &self.payload } }
 impl UserFence<ExportFence> {
     fn new(status: &Arc<VmStatus>, view: Option<(Arc<Vec<AtomicU64>>, usize)>) -> Self {
-        Self { payload: ExportFence { scoped: false, waited: AtomicBool::new(false) }, status: status.clone(), view,
+        Self { payload: ExportFence { scoped: false, waited: AtomicBool::new(false), compute_waited: AtomicBool::new(false) }, status: status.clone(), view,
                error: AtomicI32::new(0), signalled: AtomicBool::new(false), seen: StdMutex::new(None) }
     }
     fn set_error(&self, error: Error) {
@@ -123,17 +142,29 @@ impl UserFence<ExportFence> {
     fn seen(&self) -> (u64, Option<u64>) { self.seen.lock().unwrap().expect("fence signalled") }
     fn errno(&self) -> i32 { assert!(self.signalled.load(Ordering::SeqCst)); self.error.load(Ordering::SeqCst) }
 }
-fn signal_exported(fence: &UserFence<ExportFence>) { fence.signal() }
+fn finish_exported(fence: &UserFence<ExportFence>, error: i32, _: bool, status: Option<&VmStatus>) {
+    if error != 0 {
+        if let Some(vm) = status { vm.count_fence_error(); }
+        fence.set_error(Error::from_errno(error));
+    }
+    fence.signal();
+}
+fn compute_unwaited(_: &AtomicBool) {}
 fn unwaited(_: &AtomicBool) {}
 mod trace { pub fn output(_: &super::UserFence<super::ExportFence>, _: i32) {} }
 
-struct Submission { remaining: AtomicU8, error: AtomicI32, status: Arc<VmStatus>, released: AtomicBool }
+struct Submission {
+    remaining: AtomicU8, error: AtomicI32, vm_status: Option<Arc<VmStatus>>,
+    released: AtomicBool, discarded: AtomicBool,
+}
 impl Submission {
     fn new(status: &Arc<VmStatus>, members: u8) -> Self {
         // The enqueue guard plus each member, as Aggregate::member counts them.
-        Self { remaining: AtomicU8::new(members + 1), error: AtomicI32::new(0), status: status.clone(),
+        Self { remaining: AtomicU8::new(members + 1), error: AtomicI32::new(0),
+               vm_status: Some(status.clone()), discarded: AtomicBool::new(false),
                released: AtomicBool::new(false) }
     }
+    fn clear_published(&self) {}
     fn release_state(&self) { self.released.store(true, Ordering::SeqCst); }
 __FENCE__
 }
@@ -142,6 +173,9 @@ __FENCE__
 type Log = Arc<StdMutex<Vec<(i32, u64)>>>;
 type View = (Arc<Vec<AtomicU64>>, usize);
 type KVec<T> = Vec<T>;
+type KVVec<T> = Vec<T>;
+struct ChunkWork;
+impl ChunkWork { fn finish_enqueue(&self, _: Result) { unreachable!() } }
 type UniqueFence<T> = UserFence<T>;
 #[derive(Clone)]
 struct Fence { errno: i32 }
@@ -158,19 +192,20 @@ impl SyncObj {
 }
 mod sync_output {
     pub struct SignalBundle { pub view: super::View, pub log: super::Log }
-    impl SignalBundle { pub fn fail(&mut self, fence: &super::Fence) { super::note(&self.view, &self.log, fence) } }
+    impl SignalBundle { pub fn commit(&mut self) { unreachable!() } pub fn fail(&mut self, fence: &super::Fence) { super::note(&self.view, &self.log, fence) } }
 }
 struct SyncItem { syncobj: SyncObj, chain_fence: Option<()>, timeline_value: u64, cumulative: Option<sync_output::SignalBundle> }
-struct FenceContexts { fail: bool, status: Arc<VmStatus>, view: Option<View> }
+struct FenceContexts { fail: Option<Error>, status: Arc<VmStatus>, view: Option<View> }
 fn export_fallback(contexts: &FenceContexts) -> Result<UniqueFence<ExportFence>> {
-    if contexts.fail { return Err(ENOMEM); }
+    if let Some(error) = contexts.fail { return Err(error); }
     Ok(UserFence::new(&contexts.status, contexts.view.clone()))
 }
-/// Published submissions end in member_done, exercised above.
-struct Aggregate;
+fn independent(contexts: &FenceContexts) -> Result<UserFence<ExportFence>> { export_fallback(contexts) }
+struct Aggregate(Submission, UserFence<ExportFence>);
 impl Aggregate {
-    fn fence(&self) -> Fence { unreachable!() }
-    fn finish_enqueue(&self, _: Result) { unreachable!() }
+    fn source(&self) -> &Submission { &self.0 }
+    fn fence(&self) -> Fence { Fence::from_fence(&self.1) }
+    fn finish_enqueue(&self, result: Result) { self.0.member_done(&self.1, result); }
 }
 __OUTPUTS__
 
@@ -203,6 +238,31 @@ fn run(status: &Arc<VmStatus>, view: &Option<(Arc<Vec<AtomicU64>>, usize)>, resu
 }
 
 fn main() {
+    // Both halves of a u64 overlap a status write, whichever word registers first.
+    for offset in [8, 12] {
+        let (words, drops) = object(3);
+        let owner = || gem::ObjectRef::new(&words, 24, &drops);
+        let vm = VmStatus::new();
+        vm.mirror.lock().fence_errors = u64::MAX;
+        vm.attach_fence_error_mirror(owner(), 8).unwrap();
+        assert_eq!(vm.attach_mirror(owner(), offset), Err(EINVAL), "status overlaps count");
+        assert_eq!(words[1].load(Ordering::Acquire), u64::MAX, "registration starts at the current count");
+        vm.attach_mirror(owner(), 4).unwrap();
+        vm.count_fence_error();
+        assert_eq!(words[1].load(Ordering::Acquire), 0, "count wraps modulo 2^64");
+        vm.count_fence_error();
+        assert_eq!(words[1].load(Ordering::Acquire), 1);
+        vm.release_mirror();
+        let vm = VmStatus::new();
+        vm.attach_mirror(owner(), offset).unwrap();
+        assert_eq!(vm.attach_fence_error_mirror(owner(), 8), Err(EINVAL), "count overlaps status");
+        let (other, refs) = object(3);
+        vm.attach_fence_error_mirror(gem::ObjectRef::new(&other, 24, &refs), 8).unwrap();
+        vm.release_mirror();
+        assert_eq!(refs.load(Ordering::SeqCst), 1, "VM drop releases the object");
+    }
+    println!("PASS mirror slots: both orders, both halves, adjacent and distinct objects, wrap");
+
     let status = Arc::new(VmStatus::new());
     // A failure before registration is counted and becomes the word's first value.
     let early = run(&status, &None, &[Err(ECANCELED)], None);
@@ -280,27 +340,50 @@ fn main() {
     let log: Log = Default::default();
     let taken = |log: &Log| std::mem::take(&mut *log.lock().unwrap());
     let alloc = Fence { errno: ENOMEM.to_errno() };
-    let failing = FenceContexts { fail: true, status: outs.clone(), view: Some(oview.clone()) };
-    let working = FenceContexts { fail: false, status: outs.clone(), view: Some(oview.clone()) };
-    assert_eq!(Outputs::new(&failing, syncs(&oview, &log, 2, false), 1, &alloc, &outs).err(), Some(ENOMEM));
-    assert_eq!(taken(&log), [(ENOMEM.to_errno(), 1); 2], "allocation failure counted before it is installed");
-    assert_eq!(Outputs::new(&failing, syncs(&oview, &log, 2, true), 1, &alloc, &outs).err(), Some(ENOMEM));
-    assert_eq!(taken(&log), [(ENOMEM.to_errno(), 2)], "allocation failure counted before it is installed");
-    // A malformed split installs nothing and counts nothing.
+    let contexts = |fail| FenceContexts { fail, status: outs.clone(), view: Some(oview.clone()) };
+    let working = contexts(None);
+    let failing = contexts(Some(EIO));
+    let refused = contexts(Some(ENOMEM));
+    assert_eq!(Outputs::new(&refused, syncs(&oview, &log, 2, false), 1, &alloc, &outs).err(), Some(ENOMEM));
+    assert_eq!((taken(&log).len(), outs.count()), (0, 0), "a refusal counts nothing");
     assert_eq!(Outputs::new(&working, syncs(&oview, &log, 0, false), 2, &alloc, &outs).err(), Some(EINVAL));
-    assert_eq!((taken(&log).len(), outs.count()), (0, 2), "a malformed split counts nothing");
-    // An interrupted SUBMIT (restarted later at the same points), and any other error before
-    // publication: the fallback fence carries the error and is counted first.
-    let outputs = Outputs::new(&working, syncs(&oview, &log, 2, false), 1, &alloc, &outs).unwrap();
-    assert_eq!(outs.count(), 2, "prepared outputs count nothing");
-    assert_eq!(outputs.finish(Err(ERESTARTSYS)), Err(ERESTARTSYS));
-    assert_eq!(taken(&log), [(ERESTARTSYS.to_errno(), 3); 2], "a failed SUBMIT's fence is counted before it is installed");
-    let outputs = Outputs::new(&working, syncs(&oview, &log, 1, true), 1, &alloc, &outs).unwrap();
-    assert_eq!(outputs.finish(Err(EBUSY)), Err(EBUSY));
-    assert_eq!(taken(&log), [(EBUSY.to_errno(), 4)], "a failed SUBMIT's fence is counted before it is installed");
-    assert_eq!(outs.count(), 4);
-    println!("PASS unpublished: allocation-failure and fallback fences counted before they are \
-              installed (plain and cumulative outputs), malformed split uncounted");
+    assert_eq!((taken(&log).len(), outs.count()), (0, 0), "a malformed split counts nothing");
+    for error in [ERESTARTSYS, EAGAIN, ENOMEM, ENOSPC] {
+        for cumulative in [false, true] {
+            fail_unsubmitted(&working, syncs(&oview, &log, 2, cumulative), 1, &alloc, error, &outs);
+            for prepared in [false, true] {
+                let mut outputs = Outputs::new(&working, syncs(&oview, &log, 2, cumulative), 1, &alloc, &outs).unwrap();
+                if prepared {
+                    let fence = outputs.fallback.take().unwrap();
+                    outputs.submission = Some(Aggregate(Submission::new(&outs, 0), fence));
+                }
+                outputs.set_result(Err(error));
+                drop(outputs);
+                assert_eq!((taken(&log).len(), outs.count()), (0, 0), "private failures count nothing");
+            }
+        }
+    }
+    for (cumulative, installs) in [(false, 2), (true, 1)] {
+        let before = outs.count();
+        assert_eq!(Outputs::new(&failing, syncs(&oview, &log, 2, cumulative), 1, &alloc, &outs).err(), Some(EIO));
+        assert_eq!(taken(&log), vec![(ENOMEM.to_errno(), before + 1); installs],
+                   "allocation failure counted before it is installed");
+        let mut outputs = Outputs::new(&working, syncs(&oview, &log, 2, cumulative), 1, &alloc, &outs).unwrap();
+        assert_eq!(outs.count(), before + 1, "prepared outputs count nothing");
+        outputs.set_result(Err(EBUSY));
+        drop(outputs);
+        assert_eq!(taken(&log), vec![(EBUSY.to_errno(), before + 2); installs],
+                   "a failed SUBMIT's fence is counted before it is installed");
+        fail_unsubmitted(&working, syncs(&oview, &log, 2, cumulative), 1, &alloc, EIO, &outs);
+        assert_eq!(taken(&log), vec![(EIO.to_errno(), before + 3); installs],
+                   "admission error counted before it is installed");
+        fail_unsubmitted(&refused, syncs(&oview, &log, 2, cumulative), 1, &alloc, EIO, &outs);
+        assert_eq!(taken(&log), vec![(ENOMEM.to_errno(), before + 4); installs],
+                   "admission fallback counted before it is installed");
+    }
+    assert_eq!(outs.count(), 8);
+    println!("PASS unpublished: admission and fallback errors counted before installation, \
+              retries, refusals and malformed splits uncounted");
 
     // VM drop: both objects go, later failures still count but write nothing.
     status.attach_mirror(gem::ObjectRef::new(&words, size, &drops), 16).unwrap();
@@ -314,7 +397,8 @@ fn main() {
     assert_eq!(status.attach_mirror(gem::ObjectRef::new(&words, size, &drops), 16), Err(ENOENT),
                "no status mirror after VM drop");
     assert_eq!(drops.load(Ordering::SeqCst), 7, "refused registrations keep no reference");
-    assert!(status.mirror.lock().status.is_none() && status.mirror.lock().fence_error_word.is_none(),
+    let mirrors = status.mirror.lock();
+    assert!(mirrors.status.is_none() && mirrors.fence_error_word.is_none(),
             "a released status holds no object, so its last put sleeps nowhere");
     println!("PASS release: VM drop releases both objects, later errors counted but not stored, \
               no registration of either mirror after it");
@@ -322,52 +406,69 @@ fn main() {
 '''
 
 # (old, new, message the mutant must die with)
-MEMBER_COUNT = ("                self.status.count_fence_error();\n"
-                "                fence.set_error(Error::from_errno(error));\n")
-MEMBER_SET = "                fence.set_error(Error::from_errno(error));\n"
-FALLBACK_COUNT = ("                self.status.count_fence_error();\n"
-                  "                fallback.set_error(error);\n")
-FALLBACK_SET = "                fallback.set_error(error);\n"
+MEMBER_COUNT = "        if let Some(vm) = status { vm.count_fence_error(); }\n"
+FALLBACK_COUNT = "                    self.status.count_fence_error();\n"
 MUTATIONS = {
     "count-after-signal": [
-        (MEMBER_COUNT, MEMBER_SET),
+        (MEMBER_COUNT, "        let _ = status;\n"),
         ("            unwaited(&fence.waited);",
-         "            if error != 0 { self.status.count_fence_error(); }\n            unwaited(&fence.waited);"),
+         "            if let Some(vm) = status { vm.count_fence_error(); }\n            unwaited(&fence.waited);"),
     ], "count-per-member-result": [
-        (MEMBER_COUNT, MEMBER_SET),
-        ("            self.note_error(error);\n", "            self.note_error(error);\n            self.status.count_fence_error();\n"),
+        (MEMBER_COUNT, "        let _ = status;\n"),
+        ("            self.note_error(error);\n", "            self.note_error(error);\n"
+         "            self.vm_status.as_ref().unwrap().count_fence_error();\n"),
     ], "count-success-too": [
-        (MEMBER_COUNT, MEMBER_SET),
+        (MEMBER_COUNT, "        let _ = status;\n"),
         ("            let error = self.error.load(Ordering::Acquire);\n",
-         "            let error = self.error.load(Ordering::Acquire);\n            self.status.count_fence_error();\n"),
+         "            let error = self.error.load(Ordering::Acquire);\n"
+         "            self.vm_status.as_ref().unwrap().count_fence_error();\n"),
+    ], "private-aggregate-counted": [
+        ("!self.discarded.load(Ordering::Relaxed)", "true"),
+    ], "admission-error-uncounted": [
+        ("    status.count_fence_error();\n    let fence = independent(contexts)",
+         "    let _ = status;\n    let fence = independent(contexts)"),
     ], "registration-starts-at-zero": [
         (".store(mirrors.fence_errors, Ordering::Release);\n        mirrors.fence_error_word",
          ".store(0, Ordering::Release);\n        mirrors.fence_error_word"),
+    ], "saturate-count": [
+        ("mirrors.fence_errors.wrapping_add(1)", "mirrors.fence_errors.saturating_add(1)"),
+    ], "status-overlap": [
+        ("if count.overlaps(&owner, offset)", "if count.overlaps(&owner, offset) && false"),
+    ], "count-overlap": [
+        ("if status.overlaps(&owner, offset)", "if status.overlaps(&owner, offset) && false"),
+    ], "drop-while-locked": [
+        ("if mirrors.fence_error_word.is_some() {", "if mirrors.fence_error_word.is_some() { drop(owner);"),
     ], "release-keeps-object": [
         ("mirrors.fence_error_word.take())", "None::<Mirror<u64>>)"),
     ], "registration-after-drop": [
         ("        // As in attach_mirror: a registration racing with VM destruction is refused.\n"
          "        if self.client_closed() {\n            return Err(ENOENT);\n        }\n", ""),
     ], "fallback-uncounted": [
-        (FALLBACK_COUNT, FALLBACK_SET),
+        (FALLBACK_COUNT, ""),
     ], "fallback-counted-after-install": [
-        (FALLBACK_COUNT, FALLBACK_SET),
+        (FALLBACK_COUNT, ""),
         ("            trace::output(\n                &fallback,",
-         "            if self.result.is_err() { self.status.count_fence_error(); }\n"
+         "            if self.result.is_err() && !untouched_refusal(false, &self.result) { self.status.count_fence_error(); }\n"
          "            trace::output(\n                &fallback,"),
     ], "status-mirror-after-drop": [
         ("        let mut mirrors = self.mirror.lock();\n        if self.client_closed() {\n"
          "            return Err(ENOENT);\n        }\n        if mirrors.status.is_some() {",
          "        let mut mirrors = self.mirror.lock();\n        if mirrors.status.is_some() {"),
     ], "allocation-failure-uncounted": [
-        ("                status.count_fence_error();\n", ""),
+        ("                status.count_fence_error();\n                if let Some(bundle)", "                if let Some(bundle)"),
     ],
 }
 EXPECTED = {
+    "admission-error-uncounted": "admission error counted before it is installed",
+    "private-aggregate-counted": "private failures count nothing",
     "count-after-signal": "failed fence counted before it signals",
     "count-per-member-result": "one count per failed fence",
     "count-success-too": "success leaves the count",
     "registration-starts-at-zero": "registration starts at the current count",
+    "saturate-count": "count wraps modulo 2^64",
+    "status-overlap": "status overlaps count",
+    "count-overlap": "count overlaps status",
+    "drop-while-locked": "GEM release under mirror lock",
     "release-keeps-object": "VM drop releases the object",
     "registration-after-drop": "no registration after VM drop",
     "fallback-uncounted": "a failed SUBMIT's fence is counted before it is installed",
@@ -381,16 +482,20 @@ def fixture():
     fence = (ROOT / "fence.rs").read_text()
     status = (ROOT / "status.rs").read_text()
     fence_methods = "\n".join(extract(fence, marker) for marker in [
-        "    fn note_error(&self, error: Error) -> bool {", "    fn member_done("])
+        "    fn note_error(&self, error: Error) -> bool {", "    fn member_done(&self, fence:"])
     fence_methods = fence_methods.replace("super::trace::", "trace::")
     outputs = "\n".join([
-        extract(fence, "fn install("), extract(fence, "pub(crate) struct Outputs {"),
+        extract(fence, "fn install(outputs:"), extract(fence, "pub(crate) fn untouched_refusal("),
+        extract(fence, "pub(crate) fn retried("), extract(fence, "pub(crate) fn untouched("),
+        extract(fence, "pub(crate) fn fail_unsubmitted("), extract(fence, "fn fail_resolved("),
+        extract(fence, "pub(crate) struct Outputs {"),
         "impl Outputs {", extract(fence, "    pub(crate) fn new(\n        contexts: &FenceContexts,"),
-        extract(fence, "    pub(crate) fn finish(mut self"), "}", extract(fence, "impl Drop for Outputs {")])
+        extract(fence, "    pub(crate) fn install(&mut self)"),
+        extract(fence, "    pub(crate) fn set_result("), "}", extract(fence, "impl Drop for Outputs {")])
     outputs = outputs.replace("super::trace::", "trace::").replace("super::sync_output::", "sync_output::")
     items = "\n".join([line(status, "const MIRROR_MAX_SIZE"), extract(status, "struct Mirror<T> {"),
                        line(status, "unsafe impl<T> Send for Mirror<T>"), extract(status, "struct Mirrors {"),
-                       extract(status, "fn map_word<T>(")])
+                       extract(status, "impl<T> Mirror<T> {"), extract(status, "fn map_word<T>(")])
     methods = "\n".join(extract(status, marker) for marker in [
         "    pub(crate) fn count_fence_error(", "    pub(crate) fn attach_fence_error_mirror(",
         "    pub(crate) fn release_mirror(", "    pub(crate) fn mark_client_closed(",

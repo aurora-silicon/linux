@@ -15,6 +15,7 @@
 
 use core::sync::atomic::{AtomicPtr, Ordering};
 
+use kernel::error::to_result;
 use kernel::prelude::*;
 use kernel::sync::Arc;
 use kernel::types::ForeignOwnable;
@@ -30,6 +31,7 @@ extern "C" {
     fn sep_pm_register(
         dev: *mut c_void,
         event: unsafe extern "C" fn(bool),
+        hib: unsafe extern "C" fn(c_int),
         sleep: unsafe extern "C" fn() -> c_int,
         wake: unsafe extern "C" fn(),
         told: unsafe extern "C" fn() -> bool,
@@ -38,6 +40,9 @@ extern "C" {
     fn sep_pm_keep_domains(dev: *mut c_void) -> c_int;
     fn sep_pm_clear_dev_disable(dev: *mut c_void) -> c_int;
     fn sep_pm_dart_restore(dev: *mut c_void);
+    fn sep_pm_dart_prepare(dev: *mut c_void) -> c_int;
+    fn sep_pm_wait_gated(dev: *mut c_void, timeout_ms: c_uint) -> c_int;
+    fn sep_pm_platform_commit() -> bool;
     fn sep_pm_commit_prepare(
         dev: *mut c_void,
         mbox: *mut c_void,
@@ -47,6 +52,7 @@ extern "C" {
         mask: u64,
     ) -> c_int;
     fn sep_pm_commit_finish(dev: *mut c_void) -> c_int;
+    fn sep_pm_rebind(dev: *mut c_void) -> c_int;
     pub(crate) static sep_pm_ops: kernel::bindings::dev_pm_ops;
 }
 
@@ -128,6 +134,31 @@ pub(crate) fn commit_finish(dev: &kernel::device::Device) -> Option<bool> {
 }
 
 /// Puts the enclave's DART back if it lost its state, before the doorbell.
+/// How long the enclave gets to gate its domain once it has answered (told at suspend).
+const GATE_TIMEOUT_MS: u32 = 5000;
+
+/// Whether a sleep core commit sends the staged SLEEP; if not, it is sent at device suspend.
+pub(crate) fn platform_commit() -> bool {
+    // SAFETY: only reads the sleep core's state.
+    unsafe { sep_pm_platform_commit() }
+}
+
+/// Whether the enclave gated itself within the bound.
+pub(crate) fn wait_gated(dev: &kernel::device::Device) -> bool {
+    // SAFETY: `dev` is the bound SEP device.
+    unsafe { sep_pm_wait_gated(dev.as_raw().cast(), GATE_TIMEOUT_MS) == 0 }
+}
+
+/// Saves the enclave's DART while it can be read, before the enclave is told.
+pub(crate) fn dart_prepare(dev: &kernel::device::Device) -> Result<()> {
+    // SAFETY: `dev` is the bound SEP device.
+    let rc = unsafe { sep_pm_dart_prepare(dev.as_raw().cast()) };
+    if rc != 0 {
+        return Err(Error::from_errno(rc));
+    }
+    Ok(())
+}
+
 pub(crate) fn dart_restore(dev: &kernel::device::Device) {
     // SAFETY: `dev` is the bound SEP device.
     unsafe { sep_pm_dart_restore(dev.as_raw().cast()) };
@@ -250,6 +281,35 @@ unsafe extern "C" fn pm_told() -> bool {
     with_sep(false, |sep| sep.sleep_gate() == SleepGate::Told)
 }
 
+/// # Safety
+/// Called by `pm_shim.c` from the PM notifier chain, in process context.
+/// `phase`: 0 entering hibernation, 1 leaving it, 2 leaving it on a resume
+/// from a saved image (the enclave was re-booted by the boot loader).
+unsafe extern "C" fn pm_hibernation(phase: c_int) {
+    let ptr = SEP.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: as in `pm_event`.
+    let sep = unsafe { <Arc<SepData> as ForeignOwnable>::borrow(ptr) };
+    match phase {
+        0 => sep.hibe_flow_enter(),
+        2 => {
+            sep.hibe_flow_leave();
+            SepData::resume_after_hibernation(sep.into());
+        }
+        _ => sep.hibe_flow_leave(),
+    }
+}
+
+/// Bind the driver to the enclave's device again, from a thread of its own:
+/// the unbind waits for this driver's work, and the caller may be the PM
+/// notifier.
+pub(crate) fn rebind(dev: &kernel::device::Device) -> Result<()> {
+    // SAFETY: `dev` is a live device; the shim takes its own reference.
+    to_result(unsafe { sep_pm_rebind(dev.as_raw().cast()) })
+}
+
 pub(crate) fn register(sep: Arc<SepData>) -> Result<()> {
     let dev: *mut c_void = sep.dev.as_raw().cast();
     let ptr = sep.into_foreign();
@@ -270,7 +330,7 @@ pub(crate) fn register(sep: Arc<SepData>) -> Result<()> {
 
     // SAFETY: the shim stores the callback and registers a notifier block
     // that lives for the module's lifetime.
-    let rc = unsafe { sep_pm_register(dev, pm_event, pm_sleep, pm_wake, pm_told) };
+    let rc = unsafe { sep_pm_register(dev, pm_event, pm_hibernation, pm_sleep, pm_wake, pm_told) };
     if rc != 0 {
         let raw = SEP.swap(core::ptr::null_mut(), Ordering::AcqRel);
         if !raw.is_null() {
