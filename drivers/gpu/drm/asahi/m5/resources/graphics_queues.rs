@@ -125,12 +125,12 @@ impl M5GraphicsQueues {
         Ok(HIGH + *QUEUE_IDS.get(stage).ok_or(EINVAL)? as u64 * 0xc0)
     }
 
-    fn prepare_entry(job: &M5GraphicsJob, stage: usize, generation: u32)
+    fn prepare_entry(job: &M5GraphicsJob, stage: usize, generation: u64)
         -> Result<sksm::PreparedM5SksmEntry> {
         if !(1..=MAX_GRAPHICS_GENERATION).contains(&generation) { return Err(EINVAL); }
         let id = *QUEUE_IDS.get(stage).ok_or(EINVAL)?;
         let [descriptor, descriptor_low] = job.descriptor_addresses(stage)?;
-        let stamp = generation as u64;
+        let stamp = generation;
         let barrier = [sksm::M5SksmDependency { queue_id: QUEUE_IDS[0], stamp, kind: 1 }];
         let mut rce = [sksm::M5SksmRce { address: 0, tag: 0 }; 4];
         if stage == 0 {
@@ -155,7 +155,7 @@ impl M5GraphicsQueues {
         }).map_err(|_| EINVAL)
     }
 
-    pub(super) fn publish_next_draw(&mut self, job: &M5GraphicsJob, generation: u32) -> Result {
+    pub(super) fn publish_next_draw(&mut self, job: &M5GraphicsJob, generation: u64) -> Result {
         if !(2..=MAX_GRAPHICS_GENERATION).contains(&generation) { return Err(EINVAL); }
         let previous_head = graphics_pointer_head(generation - 1);
         if self.counters()? != [[previous_head; 3]; 2] || !self.installed()?
@@ -176,7 +176,7 @@ impl M5GraphicsQueues {
             let dm = if stage == 0 { sksm::M5DataMaster::Tiling }
                      else { sksm::M5DataMaster::Fragment };
             let kick = sksm::encode_m5_sksm_add_kicks_for(dm, QUEUE_IDS[stage],
-                2, generation as u64, 1).map_err(|_| EINVAL)?;
+                2, generation, 1).map_err(|_| EINVAL)?;
             self.graph.with_bytes_mut(|out| {
                 out[CONFIG[stage] + 0x200..CONFIG[stage] + 0x200 + kick.len()]
                     .copy_from_slice(&kick);
@@ -184,9 +184,10 @@ impl M5GraphicsQueues {
                     HIGH + CONFIG[stage] as u64 + 0x100,
                     HIGH + CONFIG[stage] as u64 + 0x200];
                 for (index, address) in addresses.into_iter().enumerate() {
-                    let absolute = 1 + (generation as usize - 1) * 3 + index;
-                    let offset = ITEMS[stage] + (absolute % GRAPHICS_POINTER_COUNT as usize) * 8;
-                    if absolute < GRAPHICS_POINTER_COUNT as usize
+                    let slot = (previous_head as usize + index) % GRAPHICS_POINTER_COUNT as usize;
+                    let offset = ITEMS[stage] + slot * 8;
+                    if generation <= u64::from(GRAPHICS_POINTER_COUNT)
+                        && 1 + (generation - 1) * 3 + (index as u64) < u64::from(GRAPHICS_POINTER_COUNT)
                         && out[offset..offset + 8].iter().any(|byte| *byte != 0) {
                         return Err(EBUSY);
                     }

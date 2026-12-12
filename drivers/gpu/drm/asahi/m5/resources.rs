@@ -11,7 +11,9 @@
 
 use super::mapped::MappedObject;
 use crate::{driver::AsahiDrmDevice, m5::initdata as init, mmu};
-use crate::m5::completion::{graphics_pointer_head, MAX_GRAPHICS_GENERATION};
+use crate::m5::completion::{
+    graphics_pointer_head, graphics_stamp_value, MAX_GRAPHICS_GENERATION,
+};
 use core::sync::atomic::{fence, Ordering};
 use kernel::prelude::*;
 use kernel::sync::Arc;
@@ -388,10 +390,13 @@ impl M5FirmwareMemory {
 
     pub(crate) fn graphics_pair_complete(
         completion: crate::m5::completion::M5GraphicsCompletion,
-        generation: u32,
+        generation: u64,
     ) -> bool {
         (1..=MAX_GRAPHICS_GENERATION).contains(&generation)
-            && completion.pair_complete_at(graphics_queues::JOB_LIST, generation * 0x100)
+            && completion.pair_complete_at(
+                graphics_queues::JOB_LIST,
+                graphics_stamp_value(generation),
+            )
     }
 
     pub(crate) fn graphics_installation_status(&mut self) -> Result<([[u64; 5]; 2], [u64; 2], [u64; 2])> {
@@ -442,7 +447,7 @@ impl M5FirmwareMemory {
         &mut self, dev: &AsahiDrmDevice, vm: &mmu::Vm,
         parameters: crate::m5::render_desc::G17pRenderParameters,
         controls: crate::m5::render::M5RenderControls, clusters: u32,
-        usc_required: [u64; 2], generation: u32,
+        usc_required: [u64; 2], generation: u64,
     ) -> Result {
         if !(2..=MAX_GRAPHICS_GENERATION).contains(&generation) { return Err(EINVAL); }
         let previous = generation - 1;
@@ -497,7 +502,7 @@ impl M5FirmwareMemory {
     /// No private diagnostic context, queue 11, or replacement UMA is installed.
     pub(crate) fn initialize_application_compute(&mut self, dev: &AsahiDrmDevice,
         vm: &mmu::Vm, command: &crate::m5::command::TranslatedComputeCommand,
-        graphics_generation: u32) -> Result {
+        graphics_generation: u64) -> Result {
         if self.application_compute.is_some() || self.application_outer_head + 2 > 256 {
             return Err(ENOTSUPP);
         }
@@ -523,7 +528,7 @@ impl M5FirmwareMemory {
     /// installation record; true is dispatch generation `generation`, whose
     /// inner head is the producer that generation's three pointers reach.
     pub(crate) fn publish_application_compute(&mut self, dispatch: bool,
-        generation: u32) -> Result {
+        generation: u64) -> Result {
         let outer_index = self.application_outer_head as usize;
         if outer_index >= 256 || self.graphics_status()?.0 != [outer_index as u32; 3] {
             return Err(EBUSY);
@@ -566,7 +571,7 @@ impl M5FirmwareMemory {
     /// stream and the generation's stamps change.
     pub(crate) fn prepare_next_application_compute(&mut self, dev: &AsahiDrmDevice,
         vm: &mmu::Vm, command: &crate::m5::command::TranslatedComputeCommand,
-        generation: u32) -> Result {
+        generation: u64) -> Result {
         if !(2..=MAX_GRAPHICS_GENERATION).contains(&generation) { return Err(EINVAL); }
         self.hand_off_application(dev, vm)?;
         let (job, _) = self.graphics.as_ref().ok_or(EINVAL)?;
@@ -574,7 +579,7 @@ impl M5FirmwareMemory {
             .prepare_next_dispatch(job, command, generation)
     }
 
-    pub(crate) fn application_compute_complete(&mut self, generation: u32) -> Result<bool> {
+    pub(crate) fn application_compute_complete(&mut self, generation: u64) -> Result<bool> {
         let (outer, _, _) = self.graphics_status()?;
         Ok(outer == [self.application_outer_head; 3]
             && self.application_compute.as_mut().ok_or(EINVAL)?
