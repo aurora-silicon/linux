@@ -608,6 +608,17 @@
 	/delete-property/ apple,lpai-indicator;
 };
 
+/* The sleep overlays refer to the port controllers defined above. */
+#include "t6050-j714c-sleep.dtsi"
+#include "t6050-j714c-sleep-devices.dtsi"
+
+/* Keep the 14-inch panel dimensions after the Max device overlay. */
+&panel {
+	width-mm = <302>;
+	height-mm = <196>;
+	adj-height-mm = <189>;
+};
+
 #include "macbook-pro-14-lcd-camera-cutout.dtsi"
 
 /*
