@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include <linux/bitfield.h>
+#include <linux/bitmap.h>
 #include <linux/debugfs.h>
 #include <linux/etherdevice.h>
 #include <linux/ethtool.h>
@@ -47,8 +48,8 @@
  */
 #define DATA_TX_PACING_SHIFT 7
 /*
- * The MSI vectors data_ring_open() gives the data rings: TX ring 25 and its
- * completion ring 76 signal on one, the RX rings 12, 14 and 15 on the other.
+ * The MSI vectors data_ring_open() gives the data rings: TX rings 24 and 25 and
+ * their completion ring 76 signal on one, the RX rings 12, 14 and 15 on the other.
  */
 #define DATA_TX_VECTOR 3
 #define DATA_RX_VECTOR 8
@@ -164,7 +165,7 @@ struct centauri_t6050_wifi {
 	 * halves off.
 	 *
 	 * data_rx_lock: RX post ring 12, RX completion ring 15 and data_rx_*.
-	 * data_tx_lock: TX ring 25, TX completion ring 76, data_tx_queue and
+	 * data_tx_lock: TX rings 24 and 25, completion ring 76, data_tx_queue and
 	 * the other data_tx_* fields.
 	 */
 	spinlock_t data_rx_lock, data_tx_lock;
@@ -180,7 +181,7 @@ struct centauri_t6050_wifi {
 	 * Set before irq_ready and not changed after it.
 	 */
 	int data_irq[2];
-	/* Ring 25 or 76 moved and the TX doorbell is still owed. */
+	/* Ring 24, 25 or 76 moved and the TX doorbell is still owed. */
 	bool data_tx_doorbell;
 	u32 data_rx_received, data_rx_reposted, data_rx_bad;
 	struct sk_buff_head data_tx_queue;
@@ -215,7 +216,11 @@ struct centauri_t6050_wifi {
 	bool host_secured, host_keyed;
 	/* The firmware was told to leave EAPOL to the host. */
 	bool host_rule;
-	u32 eapol_posted, eapol_done;
+	/* Length pins a DMA slot until completion, even across associations. */
+	u16 eapol_length[EAPOL_TX_SLOTS], eapol_inflight;
+	/* Only this association's slots can delay or fail its first key. */
+	DECLARE_BITMAP(eapol_pending, EAPOL_TX_SLOTS);
+	bool eapol_failed, eapol_installing;
 	/* Sent once per firmware boot, before the first join (host_setup). */
 	bool host_awake_sent;
 	u8 tx_defaults_applied;
@@ -761,17 +766,75 @@ static bool data_tx_pending(struct centauri_t6050_wifi *wifi)
 	       index_read(wifi, 0, 192) != index_read(wifi, 2, 192);
 }
 
-static bool data_tx_completion_span(u16 cookie, u16 wire_count, u8 flags,
+static bool data_tx_completion_span(unsigned int slots, u16 cookie,
+				    u16 wire_count, u8 flags,
 				    unsigned int *first, u16 *count)
 {
 	bool counted = (flags & BIT(0)) || (flags & 0x0e) == 8;
 
-	if (!cookie || cookie > DATA_TX_SLOTS || counted != !!wire_count ||
-	    wire_count >= DATA_TX_SLOTS)
+	if (!cookie || cookie > slots || counted != !!wire_count ||
+	    wire_count >= slots)
 		return false;
 	*count = counted ? wire_count : 1;
-	*first = (cookie + DATA_TX_SLOTS - *count) % DATA_TX_SLOTS;
+	*first = (cookie + slots - *count) % slots;
 	return true;
+}
+
+/*
+ * A join changes which completions the key must wait for. Only a fresh
+ * transfer ring (including recovery, which registers a new netdev) also
+ * returns ownership of all buffers. Interface down/up reuses the open ring.
+ */
+static void eapol_reset(struct centauri_t6050_wifi *wifi, bool new_ring)
+{
+	lockdep_assert_held(&wifi->data_tx_lock);
+	if (new_ring) {
+		memset(wifi->eapol_length, 0, sizeof(wifi->eapol_length));
+		wifi->eapol_inflight = 0;
+	}
+	bitmap_zero(wifi->eapol_pending, EAPOL_TX_SLOTS);
+	wifi->eapol_failed = false;
+	wifi->eapol_installing = false;
+}
+
+static void eapol_complete(struct centauri_t6050_wifi *wifi, u16 cookie,
+			   u16 count, u8 flags, u8 status)
+{
+	struct net_device_stats *stats = &wifi->netdev->stats;
+	unsigned int first, i;
+
+	lockdep_assert_held(&wifi->data_tx_lock);
+	if (!data_tx_completion_span(EAPOL_TX_SLOTS, cookie, count, flags,
+				     &first, &count) ||
+	    count > wifi->eapol_inflight)
+		goto bad;
+
+	/* Validate the whole span before returning even one buffer. */
+	for (i = 0; i < count; i++)
+		if (!wifi->eapol_length[(first + i) % EAPOL_TX_SLOTS])
+			goto bad;
+
+	for (i = 0; i < count; i++) {
+		unsigned int slot = (first + i) % EAPOL_TX_SLOTS;
+
+		if (status == 0 || status == 0x83) {
+			stats->tx_packets++;
+			stats->tx_bytes += wifi->eapol_length[slot];
+		} else {
+			stats->tx_errors++;
+			if (test_bit(slot, wifi->eapol_pending))
+				wifi->eapol_failed = true;
+		}
+		__clear_bit(slot, wifi->eapol_pending);
+		wifi->eapol_length[slot] = 0;
+	}
+	wifi->eapol_inflight -= count;
+	return;
+bad:
+	/* Consume the bad entry so it cannot stall ring 25 on the shared CR. */
+	wifi->data_tx_bad++;
+	if (!bitmap_empty(wifi->eapol_pending, EAPOL_TX_SLOTS))
+		wifi->eapol_failed = true;
 }
 
 /*
@@ -848,8 +911,8 @@ static void data_tx_run(struct centauri_t6050_wifi *wifi, bool defer,
 		if (ring == 25) {
 			unsigned int first, i;
 
-			if (!data_tx_completion_span(cookie, count, entry[1],
-						     &first, &count)) {
+			if (!data_tx_completion_span(DATA_TX_SLOTS, cookie, count,
+						     entry[1], &first, &count)) {
 				wifi->data_tx_bad++;
 				stopped_early = true;
 				break;
@@ -880,9 +943,9 @@ static void data_tx_run(struct centauri_t6050_wifi *wifi, bool defer,
 				}
 				wifi->data_tx_busy[slot] = false;
 			}
+		} else if (ring == 24) {
+			eapol_complete(wifi, cookie, count, entry[1], status);
 		}
-		if (ring == 24)
-			wifi->eapol_done += count ?: 1;
 		tail = (tail + 1) % 2048;
 		completed = true;
 	}
@@ -955,7 +1018,7 @@ static void data_tx_run(struct centauri_t6050_wifi *wifi, bool defer,
 	if (!defer)
 		data_tx_ring(wifi);
 	/* Under data_tx_lock, so net_transmit() cannot stop it after this. */
-	if (data_tx_open(wifi) &&
+	if (!wifi->eapol_installing && data_tx_open(wifi) &&
 	    skb_queue_len(&wifi->data_tx_queue) < DATA_TX_QUEUE_LIMIT)
 		netif_wake_queue(wifi->netdev);
 }
@@ -3037,7 +3100,6 @@ static int eapol_to_firmware(struct centauri_t6050_wifi *wifi)
 	return command(wifi, 51, rules, sizeof(rules));
 }
 
-/* Restart the interface when this join leaves EAPOL to the other side. */
 /* Configure the stopped interface with EAPOL left to the given side. */
 static int host_rule_start(struct centauri_t6050_wifi *wifi, bool host)
 {
@@ -3051,6 +3113,7 @@ static int host_rule_start(struct centauri_t6050_wifi *wifi, bool host)
 	return ret;
 }
 
+/* Restart the interface when this join leaves EAPOL to the other side. */
 static int host_rule_switch(struct centauri_t6050_wifi *wifi)
 {
 	bool old = wifi->host_rule;
@@ -3179,8 +3242,12 @@ static void connect_worker(struct work_struct *work)
 	 * The station counters start before the data paths see the link, so
 	 * that no frame counted after the publish lands in the baseline.
 	 */
-	if (status == WLAN_STATUS_SUCCESS)
+	if (status == WLAN_STATUS_SUCCESS) {
+		spin_lock_bh(&wifi->data_tx_lock);
+		eapol_reset(wifi, false);
+		spin_unlock_bh(&wifi->data_tx_lock);
 		data_counters_read(wifi, &wifi->station_start);
+	}
 	ps_invalidate(wifi);
 	WRITE_ONCE(wifi->connected, status == WLAN_STATUS_SUCCESS);
 	/* Order connected visible before clearing connecting for wifi_deauth(). */
@@ -3369,6 +3436,7 @@ static bool data_tx_in_flight(struct centauri_t6050_wifi *wifi)
 	spin_lock_bh(&wifi->data_tx_lock);
 	for (i = 0; i < DATA_TX_SLOTS && !busy; i++)
 		busy = wifi->data_tx_busy[i];
+	busy |= wifi->eapol_inflight != 0;
 	spin_unlock_bh(&wifi->data_tx_lock);
 	return busy;
 }
@@ -4885,24 +4953,31 @@ out:
 }
 
 /*
- * Let the EAPOL frames already posted go out before the key is in: whether
- * they all did.
+ * Wait for this association's unencrypted frames. Once empty, keep the
+ * transmit path from posting another one until the key command returns.
  */
-static bool eapol_flush(struct centauri_t6050_wifi *wifi)
+static int eapol_flush(struct centauri_t6050_wifi *wifi)
 {
 	unsigned long deadline = jiffies + msecs_to_jiffies(100);
-	bool pending;
+	int ret = -ETIMEDOUT;
 
+	lockdep_assert_held(&wifi->lock);
 	do {
 		drain(wifi);
 		spin_lock_bh(&wifi->data_tx_lock);
 		data_tx_run(wifi, false, NULL);
-		pending = wifi->eapol_done != wifi->eapol_posted;
+		if (wifi->eapol_failed || !data_tx_open(wifi)) {
+			ret = -EIO;
+		} else if (bitmap_empty(wifi->eapol_pending, EAPOL_TX_SLOTS)) {
+			wifi->eapol_installing = true;
+			ret = 0;
+		}
 		spin_unlock_bh(&wifi->data_tx_lock);
-		if (pending)
-			usleep_range(500, 1000);
-	} while (pending && time_before(jiffies, deadline));
-	return !pending;
+		if (ret != -ETIMEDOUT)
+			break;
+		usleep_range(500, 1000);
+	} while (time_before(jiffies, deadline));
+	return ret;
 }
 
 /*
@@ -4931,12 +5006,13 @@ static int wifi_add_key(struct wiphy *wiphy, struct wireless_dev *wdev,
 		ret = -ENOTCONN;
 		goto out;
 	}
-	if (pairwise && !wifi->host_keyed && !eapol_flush(wifi)) {
-		/* The port stays closed; the client ends this attempt. */
-		dev_warn(&wifi->control->pdev->dev,
-			 "Wi-Fi key refused: EAPOL frames not sent\n");
-		ret = -ETIMEDOUT;
-		goto out;
+	if (pairwise && !wifi->host_keyed) {
+		ret = eapol_flush(wifi);
+		if (ret) {
+			dev_warn(&wifi->control->pdev->dev,
+				 "Wi-Fi key refused: EAPOL frames not sent (%d)\n", ret);
+			goto out;
+		}
 	}
 	memcpy(payload, wifi->bssid, ETH_ALEN);
 	payload[6] = pairwise ? 1 : 2;
@@ -4950,8 +5026,15 @@ static int wifi_add_key(struct wiphy *wiphy, struct wireless_dev *wdev,
 	if (command_payload_consumed(wifi, slot))
 		memzero_explicit(wifi->a.window + TX_BUFFER + slot * BUFFER_SIZE,
 				 BUFFER_SIZE);
-	if (!ret && pairwise)
-		WRITE_ONCE(wifi->host_keyed, true);
+	if (pairwise && !wifi->host_keyed) {
+		spin_lock_bh(&wifi->data_tx_lock);
+		if (!ret)
+			WRITE_ONCE(wifi->host_keyed, true);
+		wifi->eapol_installing = false;
+		if (data_tx_open(wifi))
+			netif_wake_queue(wifi->netdev);
+		spin_unlock_bh(&wifi->data_tx_lock);
+	}
 out:
 	mutex_unlock(&wifi->lock);
 	return ret;
@@ -5081,8 +5164,8 @@ static bool eapol_post(struct centauri_t6050_wifi *wifi, struct sk_buff *skb)
 	    !data_ready(wifi, 3))
 		return false;
 	post = index_read(wifi, 3, 24);
-	if (post >= EAPOL_TX_SLOTS ||
-	    wifi->eapol_posted - wifi->eapol_done >= EAPOL_TX_SLOTS - 1 ||
+	if (post >= EAPOL_TX_SLOTS || wifi->eapol_length[post] ||
+	    wifi->eapol_inflight >= EAPOL_TX_SLOTS - 1 ||
 	    (post + 1) % EAPOL_TX_SLOTS == index_read(wifi, 1, 24))
 		return false;
 	buffer = EAPOL_TX_BUFFER + post * BUFFER_SIZE;
@@ -5095,9 +5178,11 @@ static bool eapol_post(struct centauri_t6050_wifi *wifi, struct sk_buff *skb)
 	put_unaligned_le16(post + 1, descriptor + 12);
 	put_unaligned_le64((6ULL << 27) | (4ULL << 15), descriptor + 16);
 	put_unaligned_le64(2000000, descriptor + 24);
+	wifi->eapol_length[post] = skb->len;
+	wifi->eapol_inflight++;
+	__set_bit(post, wifi->eapol_pending);
 	dma_wmb();
 	index_write(wifi, 3, 24, (post + 1) % EAPOL_TX_SLOTS);
-	wifi->eapol_posted++;
 	wifi->data_tx_doorbell = true;
 	return true;
 }
@@ -5122,7 +5207,8 @@ static netdev_tx_t net_transmit(struct sk_buff *skb, struct net_device *netdev)
 		spin_unlock(&wifi->data_tx_lock);
 		goto drop;
 	}
-	if (skb_queue_len(&wifi->data_tx_queue) >= DATA_TX_QUEUE_LIMIT) {
+	if (wifi->eapol_installing ||
+	    skb_queue_len(&wifi->data_tx_queue) >= DATA_TX_QUEUE_LIMIT) {
 		netif_stop_queue(netdev);
 		/* The stack retries later: ring for what is already posted. */
 		data_tx_doorbell(wifi);
@@ -5133,6 +5219,8 @@ static netdev_tx_t net_transmit(struct sk_buff *skb, struct net_device *netdev)
 		if (skb->protocol == htons(ETH_P_PAE) && eapol_post(wifi, skb)) {
 			dev_consume_skb_any(skb);
 		} else {
+			if (skb->protocol == htons(ETH_P_PAE))
+				wifi->eapol_failed = true;
 			netdev->stats.tx_dropped++;
 			dev_kfree_skb_any(skb);
 		}
@@ -5387,6 +5475,8 @@ static int data_ring_open(struct centauri_t6050_wifi *wifi, unsigned int id)
 	 */
 	lock = bit == 2 || bit == 4 ? &wifi->data_rx_lock : &wifi->data_tx_lock;
 	spin_lock_bh(lock);
+	if (id == 24)
+		eapol_reset(wifi, true);
 	WRITE_ONCE(wifi->data_rings_open, wifi->data_rings_open | BIT(bit));
 	spin_unlock_bh(lock);
 out:
