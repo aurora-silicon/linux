@@ -179,6 +179,7 @@ struct gp100_clk {
 	u64 busy_ns;
 	struct nvbios_pll gpcpll;
 	bool gpcpll_valid;
+	bool gpcpll_dirty;
 	bool gpc_writable;
 	bool sys_writable;
 	bool boot_saved;
@@ -1163,6 +1164,7 @@ gp100_gpcpll_powerdown_locked(struct gp100_clk *clk)
 	nvkm_wr32(device, GP100_GPCPLL_CFG, clk->boot_gpcpll_cfg);
 	(void)nvkm_rd32(device, GP100_GPCPLL_CFG);
 	clk->cur_gpcpll_coeff = 0;
+	clk->gpcpll_dirty = false;
 	return 0;
 }
 
@@ -1231,8 +1233,15 @@ gp100_clk_restore_boot_locked(struct gp100_clk *clk)
 		WRITE_ONCE(clk->cur_khz,
 			   park_khz ? park_khz
 				    : (clk->sppll0_khz * 2) / (2 + park_ddiv));
+	}
 
-		ret = gp100_gpcpll_powerdown_locked(clk);
+	/*
+	 * A failed mux switch can leave GPC on SPPLL0 with GPCPLL still
+	 * programmed. Finish restoring it before returning to the main path.
+	 */
+	if (clk->gpcpll_dirty) {
+		int ret = gp100_gpcpll_powerdown_locked(clk);
+
 		if (ret) {
 			nvkm_error(subdev,
 				   "failed to switch GPC_NAFLL_MUX off GPCPLL (%d); keeping SPPLL0 park\n",
@@ -1934,6 +1943,8 @@ gp100_clk_apply_gpcpll_locked(struct gp100_clk *clk,
 		return ret;
 	}
 
+	/* Even a failed lock can change the PLL configuration. */
+	clk->gpcpll_dirty = true;
 	ret = gp100_pll_lock_offline(device, GP100_GPCPLL_CFG,
 				     GP100_GPCPLL_COEFF, coeff);
 	if (ret) {
