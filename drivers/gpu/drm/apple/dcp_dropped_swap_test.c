@@ -308,15 +308,18 @@ static void dropped_present_retired_test(struct kunit *test)
  */
 static struct dropped_test *unplug_test_init(struct kunit *test)
 {
+	const struct iomfb_v27_build *build = iomfb_v27_methods("27.2.0");
 	struct dropped_test *t = dropped_test_init(test, DCP_FIRMWARE_V_27_0,
 						   DCP_IOMFB_METHODS_DEFAULT);
 	struct apple_dcp *dcp = &t->dcp;
 	unsigned int i;
 
+	KUNIT_ASSERT_NOT_NULL(test, build);
 	dcp->test_push = dropped_test_push;
 	init_completion(&t->submitted);
 	/* The J313's firmware, whose power-off this replays. */
-	dcp->v27_methods = iomfb_v27_methods("27.2.0");
+	dcp->v27_build = build;
+	dcp->v27_methods = build->methods;
 	KUNIT_ASSERT_NOT_NULL(test, dcp->v27_methods);
 	/* The compositor's presents, as iomfb_queue_atomic() queues them. */
 	for (i = 0; i < ARRAY_SIZE(t->present); i++)

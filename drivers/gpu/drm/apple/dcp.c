@@ -8436,6 +8436,7 @@ enum dcp_v27_admission dcp_v27_admission(const char *compat,
 					 const char **missing,
 					 unsigned int *num_missing)
 {
+	const struct iomfb_v27_build *build;
 	unsigned int major;
 
 	*methods = NULL;
@@ -8443,9 +8444,10 @@ enum dcp_v27_admission dcp_v27_admission(const char *compat,
 	*num_missing = 0;
 	if (sscanf(compat, "%u.", &major) != 1 || major < 27)
 		return DCP_V27_NOT_V27;
-	*methods = iomfb_v27_methods(compat);
-	if (!*methods)
+	build = iomfb_v27_methods(compat);
+	if (!build)
 		return DCP_V27_NO_TABLE;
+	*methods = build->methods;
 	*missing = iomfb_v27_missing_method(*methods, num_missing);
 	if (*missing)
 		return DCP_V27_INCOMPLETE;
@@ -10763,6 +10765,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 		/* Checked by dcp_check_firmware_version(). */
 		dcp_read_fw_version(dev, "apple,firmware-compat", compat_str);
 		/* dcp->hw is filled in later; the variant is the match data's. */
+		dcp->v27_build = iomfb_v27_methods(compat_str);
 		dcp->v27_methods = iomfb_v27_variant_methods(compat_str,
 							     hw->v27_variant);
 		if (dcp->v27_j714s) {

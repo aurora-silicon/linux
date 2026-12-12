@@ -26,6 +26,7 @@ appledrm-$(CONFIG_DRM_APPLE_KUNIT_TEST) += iomfb_v27_test.o
 appledrm-$(CONFIG_DRM_APPLE_KUNIT_TEST) += iomfb_v13_edr_test.o
 appledrm-$(CONFIG_DRM_APPLE_KUNIT_TEST) += iomfb_external_hdr_hints_test.o
 appledrm-$(CONFIG_DRM_APPLE_KUNIT_TEST) += apple_drv_test.o
+appledrm-$(CONFIG_DRM_APPLE_KUNIT_TEST) += iomfb_v27_3_test.o
 appledrm-$(CONFIG_DRM_APPLE_KUNIT_TEST) += apple_resume_test.o
 appledrm-$(CONFIG_DRM_APPLE_KUNIT_TEST) += apple_unplug_crtc_test.o
 appledrm-$(CONFIG_DRM_APPLE_KUNIT_TEST) += apple_boot_display_test.o

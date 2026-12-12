@@ -251,8 +251,15 @@ struct dcp_method_entry {
 	{ tag[0], tag[1], tag[2], tag[3] }, {0}, \
 	{ native[0], native[1], native[2], native[3] } }
 
-/* The IOMFB method table of a firmware 27.x build, by its compat string; NULL if unknown. */
-const struct dcp_method_entry *iomfb_v27_methods(const char *compat);
+struct iomfb_v27_build {
+	const char *compat;
+	const struct dcp_method_entry *methods;
+	u16 swap_req_size;
+};
+
+/* Return the IOMFB data for an exact firmware build, or NULL. */
+const struct iomfb_v27_build *iomfb_v27_methods(const char *compat);
+
 /*
  * Firmware 27 method numbering of a display processor generation, from its
  * match data: the common one, or a generation that numbers some methods
@@ -272,6 +279,8 @@ int iomfb_v27_tag(const struct dcp_method_entry *methods, const char *tag, char 
 bool iomfb_v27_sleep_methods_complete(const struct dcp_method_entry *methods);
 /* The A352 property id that makes XRGB's X byte opaque on a 27.x build, 0 if unknown. */
 u32 iomfb_v27_opaque_x_property(const struct dcp_method_entry *methods);
+/* Whether the driver sends that id on the build of @methods. */
+bool iomfb_v27_opaque_x_sendable(const struct dcp_method_entry *methods);
 /* Whether that id is verified on hardware for the build: XRGB is offered on its strength. */
 bool iomfb_v27_opaque_x_verified(const struct dcp_method_entry *methods);
 const struct dcp_method_entry *iomfb_v27_methods_j714s(struct device *dev,

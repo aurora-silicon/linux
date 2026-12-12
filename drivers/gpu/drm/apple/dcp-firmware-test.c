@@ -42,11 +42,18 @@ static void dcp_firmware_13_5_compat(struct kunit *test)
 static void dcp_firmware_27_method_admission(struct kunit *test)
 {
 	struct device dev = { .init_name = "dcp-firmware-test" };
-	const struct dcp_method_entry *methods = iomfb_v27_methods("27.2.0");
-	const struct dcp_method_entry *earlier = iomfb_v27_methods("27.0.0");
+	const struct iomfb_v27_build *build = iomfb_v27_methods("27.2.0");
+	const struct iomfb_v27_build *earlier_build =
+		iomfb_v27_methods("27.0.0");
+	const struct dcp_method_entry *methods;
+	const struct dcp_method_entry *earlier;
 	struct dcp_method_entry *incomplete;
 	unsigned int missing;
 
+	KUNIT_ASSERT_NOT_NULL(test, build);
+	KUNIT_ASSERT_NOT_NULL(test, earlier_build);
+	methods = build->methods;
+	earlier = earlier_build->methods;
 	KUNIT_ASSERT_NOT_NULL(test, methods);
 	KUNIT_ASSERT_NOT_NULL(test, earlier);
 	KUNIT_EXPECT_PTR_NE(test, methods, earlier);
@@ -54,7 +61,7 @@ static void dcp_firmware_27_method_admission(struct kunit *test)
 				     earlier[dcpep_swap_submit].tag,
 				     sizeof(methods[dcpep_swap_submit].tag)), 0);
 	KUNIT_EXPECT_EQ(test, dcp_v27_method_table(&dev, "27.2.0"), DCP_FIRMWARE_V_27_0);
-	KUNIT_EXPECT_EQ(test, dcp_v27_method_table(&dev, "27.3.0"), DCP_FIRMWARE_UNKNOWN);
+	KUNIT_EXPECT_EQ(test, dcp_v27_method_table(&dev, "27.3.0"), DCP_FIRMWARE_V_27_0);
 	KUNIT_EXPECT_EQ(test, dcp_v27_method_table(&dev, "27.2.1"), DCP_FIRMWARE_UNKNOWN);
 
 	incomplete = kunit_kmalloc(test, sizeof(*methods) * dcpep_num_methods, GFP_KERNEL);
@@ -190,7 +197,7 @@ static void dcp_firmware_27_pin_precedence(struct kunit *test)
 
 	fx->props[0].value = compat_27_3;
 	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
-			DCP_FIRMWARE_UNKNOWN);
+			DCP_FIRMWARE_V_27_0);
 	fx->props[0].value = compat_27_2;
 
 	/* T6041 internal and external UUID pins remain enforced on 27.2. */
@@ -359,7 +366,7 @@ static void dcp_firmware_27_pin_precedence(struct kunit *test)
 			DCP_FIRMWARE_UNKNOWN);
 	fx->props[0].value = compat_27_3;
 	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
-			DCP_FIRMWARE_UNKNOWN);
+			DCP_FIRMWARE_V_27_0);
 	fx->props[0].value = compat_26_6;
 	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
 			DCP_FIRMWARE_H17P);
@@ -692,13 +699,16 @@ static void dcp_ext_idle_s2r_disp_dart_gate(struct kunit *test)
 		.init_name = "dcp-ext-idle-test",
 		.of_node = &node,
 	};
+	const struct iomfb_v27_build *build = iomfb_v27_methods("27.2.0");
 	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
 
 	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, build);
 	dcp->dev = &dev;
 	dcp->hw = apple_dcp_hw_t8103_dcpext;
 	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
-	dcp->v27_methods = iomfb_v27_methods("27.2.0");
+	dcp->v27_build = build;
+	dcp->v27_methods = build->methods;
 	KUNIT_ASSERT_NOT_NULL(test, dcp->v27_methods);
 	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_USB;
 	mutex_init(&dcp->hpd_mutex);
@@ -757,14 +767,17 @@ static void dcp_ext_idle_audio_dma_pin(struct kunit *test)
 		.init_name = "dcp-ext-idle-audio-test",
 		.of_node = &node,
 	};
+	const struct iomfb_v27_build *build = iomfb_v27_methods("27.2.0");
 	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
 
 	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, build);
 	dcp->dev = &dev;
 	dcp->hw = apple_dcp_hw_t8142_dcpext;
 	dcp->hw.s2r_untested = false;
 	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
-	dcp->v27_methods = iomfb_v27_methods("27.2.0");
+	dcp->v27_build = build;
+	dcp->v27_methods = build->methods;
 	KUNIT_ASSERT_NOT_NULL(test, dcp->v27_methods);
 	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_USB;
 	dcp->rtk = (void *)1;
@@ -1555,7 +1568,8 @@ static void dcp_firmware_xrgb_alpha_flags(struct kunit *test)
 		dcp->hw = *rows[i].hw;
 		dcp->hw.iomfb_method_profile = rows[i].profile;
 		dcp->fw_compat = rows[i].fw;
-		dcp->v27_methods = rows[i].table ? iomfb_v27_methods(rows[i].table) : NULL;
+		dcp->v27_build = rows[i].table ? iomfb_v27_methods(rows[i].table) : NULL;
+		dcp->v27_methods = dcp->v27_build ? dcp->v27_build->methods : NULL;
 		dcp->panel_identity = kunit_kzalloc(test, sizeof(*dcp->panel_identity),
 						    GFP_KERNEL);
 		KUNIT_ASSERT_NOT_NULL(test, dcp->panel_identity);

@@ -154,7 +154,7 @@ static void dcp_t6041_dpms_policy(struct kunit *test)
 	struct apple_dcp *host = kunit_kzalloc(test, sizeof(*host), GFP_KERNEL);
 	struct dcp_t6041_chain main_chain = { .is_main = true, .name = "disp0" };
 	struct device dev = {};
-	const struct dcp_method_entry *methods = iomfb_v27_methods("27.2.0");
+	const struct iomfb_v27_build *build = iomfb_v27_methods("27.2.0");
 	struct dcp_t6041_start_hw_stub_ctx stub_ctx = {};
 	bool saved_stop = dcp_sleep_host_stop;
 	struct apple_dcp *saved_host = dcp_t6041_host;
@@ -168,7 +168,7 @@ static void dcp_t6041_dpms_policy(struct kunit *test)
 #endif
 
 	KUNIT_ASSERT_NOT_NULL(test, host);
-	KUNIT_ASSERT_NOT_NULL(test, methods);
+	KUNIT_ASSERT_NOT_NULL(test, build);
 	mutex_init(&host->s2r_prewarm_lock);
 	INIT_WORK(&host->s2r_prewarm_work, dcp_t6041_wake_test_noop_work);
 	INIT_DELAYED_WORK(&host->s2r_prewarm_off_wq, dcp_t6041_wake_test_noop_work);
@@ -196,7 +196,8 @@ static void dcp_t6041_dpms_policy(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp_t6041_dpms_capable(host));
 	host->t6041_power.main_chain = &main_chain;
 	KUNIT_EXPECT_FALSE(test, dcp_t6041_dpms_capable(host));
-	host->v27_methods = methods;
+	host->v27_build = build;
+	host->v27_methods = build->methods;
 	KUNIT_EXPECT_TRUE(test, dcp_t6041_dpms_capable(host));
 	/* T6040 (M4 Pro) has the same display-power block: capable too. */
 	host->t6041_power.relink_ext = true;
@@ -747,7 +748,7 @@ static void dcp_t6041_start_internal_hw_resets_opaque_x(struct kunit *test)
 	struct dcp_panel_identity *panel =
 		kunit_kzalloc(test, sizeof(*panel), GFP_KERNEL);
 	struct device dev = {};
-	const struct dcp_method_entry *methods = iomfb_v27_methods("27.2.0");
+	const struct iomfb_v27_build *build = iomfb_v27_methods("27.2.0");
 	u32 rsys = 0xf0, rfe = 0xf0, rcpu = 0xf0, gapf = 0, pg_a = 0, pg_b = 0;
 	u32 pmc_reg = 0;
 	void __iomem *domains[3] = {
@@ -769,7 +770,8 @@ static void dcp_t6041_start_internal_hw_resets_opaque_x(struct kunit *test)
 
 	KUNIT_ASSERT_NOT_NULL(test, host);
 	KUNIT_ASSERT_NOT_NULL(test, panel);
-	KUNIT_ASSERT_NOT_NULL(test, methods);
+	KUNIT_ASSERT_NOT_NULL(test, build);
+	KUNIT_ASSERT_NOT_NULL(test, build->methods);
 
 	iomfb_queue_init(host);
 	host->dev = &dev;
@@ -780,7 +782,8 @@ static void dcp_t6041_start_internal_hw_resets_opaque_x(struct kunit *test)
 	host->t6041_power.pmc_dcp = (void __iomem *)&pmc_reg;
 	host->fw_compat = DCP_FIRMWARE_V_27_0;
 	host->hw.iomfb_method_profile = DCP_IOMFB_METHODS_DEFAULT;
-	host->v27_methods = methods;
+	host->v27_build = build;
+	host->v27_methods = build->methods;
 	host->xrgb_x_alpha = true;
 	host->panel_identity = panel;
 
