@@ -6651,6 +6651,22 @@ impl RenderLog {
         self.newest = self.newest.max(m.seq);
     }
 
+    /// Both kicks belong to this pair's fragment QID. A replay can put a
+    /// prefix kick after the overlapping render. Avoid scanning the log
+    /// when the overlap already requires the newest kick.
+    pub(crate) fn render_wait(
+        &self,
+        target: u64,
+        pair: usize,
+        last: Option<(u32, u64)>,
+        overlap: Option<(u32, u64)>,
+    ) -> Option<(u32, u64)> {
+        if overlap.is_some() && overlap == last {
+            return last;
+        }
+        overlap.max(fs_kick_through(last, self.through(target, pair)))
+    }
+
     /// What a compute command waiting for render `target` and every render before it waits for on
     /// render pair `pair`: the greatest kick there of the renders numbered up to `target` (a
     /// replay's comes after the renders before it), nothing when none ran there, or the pair's
@@ -8905,8 +8921,9 @@ impl Queue {
                             blocked = Some((ci, tmp_cons, None, KeepReason::Build));
                             continue 'cmds;
                         }
-                        /* Growing allocates and maps: no doorbell is held back meanwhile. */
-                        if matches!(grows, Ok(true)) {
+                        /* Growing maps memory, and sweeping replaced targets can take
+                         * the VM mutex. Neither may hold the kick gate. */
+                        if matches!(grows, Ok(true)) || sr.targets.has_retired() {
                             db.flush();
                         }
                         /* A target no objects can ever hold is refused here, from the KICK too. */
@@ -9004,6 +9021,8 @@ impl Queue {
                                 match sibling_bind(ring_prod.is_some(), g.sibling_claim.is_some()) {
                                     SiblingBind::ClaimAndKeep => {
                                         if g.sibling_claim.is_none() {
+                                            /* A new quota entry can sleep. */
+                                            db.flush();
                                             g.sibling_claim =
                                                 self.quota.claim(QuotaKind::Queue).ok();
                                         }
@@ -10916,15 +10935,12 @@ impl Queue {
                                 }
                             } else if other_busy {
                                 if let Some(target) = cross_pair_prior(cmd, true) {
-                                    other_fs_kick = self
+                                    let overlap = self
                                         .render_overlap(&g, f, Some(other_pair), target)
-                                        .map(|(_, kick, _)| kick)
-                                        .or_else(|| {
-                                            fs_kick_through(
-                                                other_fs_kick,
-                                                g.render_log.through(target, other_pair),
-                                            )
-                                        });
+                                        .map(|(_, kick, _)| kick);
+                                    other_fs_kick = g.render_log.render_wait(
+                                        target, other_pair, other_fs_kick, overlap,
+                                    );
                                 }
                             }
                         }

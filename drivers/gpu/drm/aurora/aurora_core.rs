@@ -2927,6 +2927,14 @@ mod tests {
         assert_eq!(log.through(2, 0), Through::At(mark(2, 0, 102)));
         assert_eq!(fs_kick_through(last, log.through(2, 0)), Some((44, 102)));
         assert_eq!(fs_kick_through(last, log.through(5, 0)), Some((44, 105)));
+        /* A replay can move r2 past an overlapping r4 on the same pair. */
+        let overlap = Some((44, 104));
+        assert_eq!(log.render_wait(2, 0, last, overlap), overlap);
+        assert_eq!(log.render_wait(2, 0, last, last), last);
+        let mut replay = ok!(RenderLog::new());
+        replay.note(mark(2, 0, 105));
+        replay.note(mark(4, 0, 104));
+        assert_eq!(replay.render_wait(2, 0, last, overlap), last);
         /* No render of pair 1: nothing to wait for there. */
         assert_eq!(log.through(5, 1), Through::Nothing);
         assert_eq!(fs_kick_through(None, log.through(5, 1)), None);
