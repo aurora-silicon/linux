@@ -79,10 +79,12 @@ nvbios_vin_parse(struct nvkm_bios *bios, struct nvbios_vin_table *vin)
 	u32 off, hdr_sz, ent_sz, ent_cnt, vin_cal;
 	u8 ver, flags0, cal_type, i;
 
-	if (!bios || !vin)
+	if (!vin)
 		return -EINVAL;
 
 	memset(vin, 0, sizeof(*vin));
+	if (!bios)
+		return -EINVAL;
 
 	off = nvbios_bit_c_ptr(bios, BIT_C_OFF_VIN_TABLE);
 	if (!off)
@@ -135,7 +137,6 @@ nvbios_vin_parse(struct nvkm_bios *bios, struct nvbios_vin_table *vin)
 		return -EINVAL;
 	}
 
-	vin->count = ent_cnt;
 	for (i = 0; i < ent_cnt; i++) {
 		u32 eo = off + hdr_sz + i * ent_sz;
 		struct nvbios_vin_entry *e = &vin->entries[i];
@@ -151,6 +152,7 @@ nvbios_vin_parse(struct nvkm_bios *bios, struct nvbios_vin_table *vin)
 			return -EINVAL;
 	}
 
+	vin->count = ent_cnt;
 	return 0;
 }
 
@@ -160,13 +162,15 @@ nvbios_nafll_parse(struct nvkm_bios *bios, struct nvbios_vin_table *vin,
 {
 	u32 off, hdr_sz, ent_sz, ent_cnt;
 	u32 shared[NVBIOS_VIN_MAX_ENTRIES] = {};
-	u32 ids = 0;
+	u32 ids = 0, masters = 0;
 	u8 ver, i, j;
 
-	if (!bios || !nafll || (vin && vin->count > NVBIOS_VIN_MAX_ENTRIES))
+	if (!nafll)
 		return -EINVAL;
 
 	memset(nafll, 0, sizeof(*nafll));
+	if (!bios || (vin && vin->count > NVBIOS_VIN_MAX_ENTRIES))
+		return -EINVAL;
 
 	off = nvbios_bit_c_ptr(bios, BIT_C_OFF_FLL_TABLE);
 	if (!off)
@@ -185,11 +189,6 @@ nvbios_nafll_parse(struct nvkm_bios *bios, struct nvbios_vin_table *vin,
 		return -EINVAL;
 	if (!nvbios_range_ok(bios, off, hdr_sz + ent_cnt * ent_sz))
 		return -EINVAL;
-
-	nafll->version = ver;
-	nafll->count = ent_cnt;
-	if (hdr_sz >= FLL_DESC_HDR_V10_FULL_SIZE)
-		nafll->max_min_freq_mhz = nvbios_rd16(bios, off + 4);
 
 	for (i = 0; i < ent_cnt; i++) {
 		u32 eo = off + hdr_sz + i * ent_sz;
@@ -252,19 +251,56 @@ nvbios_nafll_parse(struct nvkm_bios *bios, struct nvbios_vin_table *vin,
 		 * the VIN sharing mask, both LUT masks use table indices.
 		 */
 		for (j = 0; j < i; j++) {
-			if ((nafll->lut_master_mask & BIT(j)) &&
+			if ((masters & BIT(j)) &&
 			    nafll->entries[j].clk_domain == e->clk_domain)
 				break;
 		}
 		if (j == i)
-			nafll->lut_master_mask |= BIT(i);
+			masters |= BIT(i);
 		nafll->entries[j].lut_broadcast_mask |= BIT(i);
 	}
 
-	/* Publish VIN associations only after validating the whole table. */
+	/* Publish the domain and VIN masks only after validating all entries. */
+	nafll->version = ver;
+	nafll->count = ent_cnt;
+	nafll->lut_master_mask = masters;
+	if (hdr_sz >= FLL_DESC_HDR_V10_FULL_SIZE)
+		nafll->max_min_freq_mhz = nvbios_rd16(bios, off + 4);
 	if (vin) {
 		for (i = 0; i < vin->count; i++)
 			vin->entries[i].flls_shared_mask = shared[i];
 	}
 	return 0;
+}
+
+/*
+ * A regime applies to the whole broadcast group. The VBIOS cutoff is
+ * inclusive and uses the domain clock (e.g. GPC2CLK), in MHz. Compare
+ * in kHz so the first fractional MHz above it selects FR.
+ */
+enum nvbios_nafll_regime
+nvbios_nafll_regime(const struct nvbios_nafll_table *nafll, u8 domain, u32 target_khz)
+{
+	enum nvbios_nafll_regime regime = NVBIOS_NAFLL_REGIME_INVALID;
+	u8 i;
+
+	if (!nafll || !target_khz || nafll->count > NVBIOS_NAFLL_MAX_ENTRIES)
+		return NVBIOS_NAFLL_REGIME_INVALID;
+
+	for (i = 0; i < nafll->count; i++) {
+		const struct nvbios_nafll_entry *e = &nafll->entries[i];
+		enum nvbios_nafll_regime next;
+
+		if (e->type == NVBIOS_NAFLL_TYPE_DISABLED || e->clk_domain != domain)
+			continue;
+		if (e->type != NVBIOS_NAFLL_TYPE_AVFS)
+			return NVBIOS_NAFLL_REGIME_INVALID;
+
+		next = target_khz <= e->ffr_cutoff_freq_mhz * 1000U ?
+		       NVBIOS_NAFLL_REGIME_FFR : NVBIOS_NAFLL_REGIME_FR;
+		if (regime != NVBIOS_NAFLL_REGIME_INVALID && regime != next)
+			return NVBIOS_NAFLL_REGIME_INVALID;
+		regime = next;
+	}
+	return regime;
 }
