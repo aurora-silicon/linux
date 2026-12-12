@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Run CLPC's production apple_clpc_gpu_get() on the host.
+"""Run CLPC's production GPU and ANE lookups on the host.
 
 Mocks OF, driver-core binding, and device links while extracting
-apple_clpc_gpu_get() unchanged from drivers/soc/apple/clpc.c. Verifies:
+both client lookups unchanged from drivers/soc/apple/clpc.c. Verifies:
 - PMC-backed CLPC nodes keep -EPROBE_DEFER supplier ordering and managed links;
 - standalone "apple,clpc" nodes never turn an unavailable profile / failed bind
   into a GPU probe dependency;
@@ -85,8 +85,15 @@ struct device_link {
 struct apple_clpc_gpu {
     struct kref ref;
 };
+struct apple_clpc_ane {
+    struct kref ref;
+};
+struct of_device_id {
+    char compatible[128];
+};
 struct apple_clpc {
     struct apple_clpc_gpu *gpu;
+    struct apple_clpc_ane *ane;
 };
 
 static struct mutex apple_clpc_clients_lock;
@@ -99,7 +106,7 @@ static unsigned cpuhp_removed;
 static bool platform_profile_reachable = true;
 static struct platform_device *found_provider;
 static struct device_node *compat_fallback_node;
-static bool fail_link_add;
+static bool fail_link_add, unpublish_on_link;
 static unsigned links_added;
 static unsigned links_deleted;
 static unsigned last_link_flags;
@@ -116,6 +123,22 @@ static bool device_is_bound(struct device *d) { return d->bound; }
 static void put_device(struct device *d) { assert(d->refcnt > 0); d->refcnt--; dev_puts++; }
 static void of_node_put(struct device_node *np) { if (np) node_puts++; }
 
+#define __free(kind) __attribute__((cleanup(drop_##kind)))
+static void drop_device_node(struct device_node **node) { of_node_put(*node); }
+static void drop_platform_device_put(struct platform_device **pdev)
+{
+    assert(!apple_clpc_clients_lock.held);
+    if (*pdev)
+        put_device(&(*pdev)->dev);
+}
+
+static struct mutex *take_mutex(struct mutex *m) { mutex_lock(m); return m; }
+static void drop_mutex(struct mutex **m) { mutex_unlock(*m); }
+#define guard(kind) struct mutex *held __free(mutex) = take_mutex
+#define scoped_guard(kind, lock) \
+    for (struct mutex *m __free(mutex) = take_mutex(lock), *once = m; once; once = NULL)
+#define lockdep_assert_held(m) assert((m)->held)
+
 static bool of_device_is_compatible(const struct device_node *np, const char *compat)
 {
     if (!np)
@@ -125,6 +148,22 @@ static bool of_device_is_compatible(const struct device_node *np, const char *co
             return true;
     }
     return false;
+}
+
+static const struct of_device_id *of_match_node(const struct of_device_id *ids,
+                                                 const struct device_node *np)
+{
+    for (; ids->compatible[0]; ids++)
+        if (of_device_is_compatible(np, ids->compatible))
+            return ids;
+    return NULL;
+}
+
+static struct device_node *of_find_matching_node(struct device_node *from,
+                                                  const struct of_device_id *ids)
+{
+    assert(!from);
+    return of_match_node(ids, compat_fallback_node) ? compat_fallback_node : NULL;
 }
 
 static bool of_device_is_available(const struct device_node *np)
@@ -182,8 +221,11 @@ static struct platform_device *of_find_device_by_node(struct device_node *np)
 static struct device_link *device_link_add(struct device *consumer, struct device *supplier,
                                            unsigned flags)
 {
+    assert(!apple_clpc_clients_lock.held);
     if (fail_link_add)
         return NULL;
+    if (unpublish_on_link)
+        supplier->drvdata = NULL;
     links_added++;
     last_link_flags = flags;
     stub_link.consumer = consumer;
@@ -265,7 +307,7 @@ static void reset(void)
     stub_cpuhp_ret = 42;
     stub_pdrv_reg_ret = 0;
     cpuhp_removed = 0;
-    fail_link_add = false;
+    fail_link_add = unpublish_on_link = false;
     links_added = links_deleted = last_link_flags = node_puts = dev_puts = 0;
 }
 
@@ -434,7 +476,57 @@ int main(void)
     assert(apple_clpc_gpu_get(&gpu_dev, &out) == 0);
     assert(out == NULL && links_added == 0 && links_deleted == 0 && clpc_pdev.dev.refcnt == 0);
 
-    puts("CLPC gpu_get: standalone optionality, managed link ownership, and PMC ordering passed");
+    /* Both publishers can attach once, and own independent references. */
+    for (const struct of_device_id *id = apple_clpc_pmc_providers; id->compatible[0]; id++) {
+        struct apple_clpc_ane ane = { .ref.refcount = 1 }, *input;
+        reset();
+        clpc_np.compats[0] = id->compatible;
+        clpc_obj.ane = &ane;
+        clpc_pdev.dev.drvdata = &clpc_obj;
+        clpc_pdev.dev.bound = true;
+        assert(!apple_clpc_gpu_get(&gpu_dev, &out) && out == &gpu_handle);
+        assert(apple_clpc_gpu_get(&gpu_dev, &out) == -EPROBE_DEFER && !out);
+        assert(!apple_clpc_ane_get(&gpu_dev, &input) && input == &ane);
+        assert(!apple_clpc_ane_get(&gpu_dev, &input) && !input);
+        assert(ane.ref.refcount == 2 && gpu_handle.ref.refcount == 2);
+        assert(!clpc_pdev.dev.refcnt && node_puts == 4 && dev_puts == 4);
+        assert(!apple_clpc_clients_lock.held);
+    }
+
+    /* A malformed explicit link must suppress the old ANE fallback. */
+    reset();
+    struct apple_clpc_ane ane = { .ref.refcount = 1 }, *input;
+    clpc_np.compats[0] = "apple,t8132-clpc";
+    clpc_obj.ane = &ane;
+    clpc_pdev.dev.drvdata = &clpc_obj;
+    clpc_pdev.dev.bound = true;
+    compat_fallback_node = &clpc_np;
+    gpu_np.clpc_target = NULL;
+    assert(!apple_clpc_ane_get(&gpu_dev, &input) && !input);
+    gpu_np.has_clpc_prop = false;
+    assert(!apple_clpc_ane_get(&gpu_dev, &input) && input == &ane);
+    assert(!links_added && !clpc_pdev.dev.refcnt && node_puts == 1 && dev_puts == 1);
+
+    reset();
+    clpc_np.compats[0] = "apple,t8140-clpc";
+    fail_link_add = true;
+    assert(apple_clpc_gpu_get(&gpu_dev, &out) == -ENOMEM && !out);
+    assert(!clpc_pdev.dev.refcnt && node_puts == 1 && dev_puts == 1);
+
+    /* Losing the provider during link creation must prevent a late claim. */
+    reset();
+    clpc_np.compats[0] = "apple,clpc";
+    clpc_np.low_power_gpu_cap = true;
+    clpc_np.has_low_power_mhz = true;
+    clpc_np.low_power_mhz = 1960;
+    clpc_pdev.dev.drvdata = &clpc_obj;
+    clpc_pdev.dev.bound = true;
+    unpublish_on_link = true;
+    assert(!apple_clpc_gpu_get(&gpu_dev, &out) && !out);
+    assert(links_added == 1 && !links_deleted && gpu_handle.ref.refcount == 1);
+    assert(!clpc_pdev.dev.refcnt && node_puts == 1 && dev_puts == 1);
+
+    puts("CLPC GPU and ANE lookup, optional profiles, managed links and removal passed");
     return 0;
 }
 '''
@@ -446,7 +538,13 @@ def main():
     args = parser.parse_args()
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     source = (ROOT / DRIVER).read_text()
-    body = extract_gpu_get(source) + '\n\n' + extract_driver_init(source)
+    providers = re.search(r'static const struct of_device_id apple_clpc_pmc_providers.*?\n};',
+                          source, re.S)[0]
+    available = extract_fn(source, r'^static bool apple_clpc_gpu_available\([^;]*?\n\{',
+                           'apple_clpc_gpu_available')
+    ane = extract_fn(source, r'^int apple_clpc_ane_get\([^;]*?\n\{', 'apple_clpc_ane_get')
+    body = '\n\n'.join((providers, available, extract_gpu_get(source), ane,
+                        extract_driver_init(source)))
     with tempfile.TemporaryDirectory(prefix='clpc-gpu-get-') as tmp:
         out = args.out or Path(tmp)
         out.mkdir(parents=True, exist_ok=True)

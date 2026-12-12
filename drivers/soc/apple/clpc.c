@@ -537,12 +537,30 @@ void apple_clpc_gpu_put(struct apple_clpc_gpu *gpu)
 }
 EXPORT_SYMBOL_GPL(apple_clpc_gpu_put);
 
+/* PMC voters that accept GPU and ANE demand. Standalone profiles only cap the GPU. */
+static const struct of_device_id apple_clpc_pmc_providers[] = {
+	{ .compatible = "apple,t6050-clpc" },
+	{ .compatible = "apple,t6041-max-clpc" },
+	{ .compatible = "apple,t6041-clpc" },
+	{ .compatible = "apple,t8132-clpc" },
+	{ .compatible = "apple,t8140-clpc" },
+	{ .compatible = "apple,t8142-clpc" },
+	{ .compatible = "apple,t8152-clpc" },
+	{}
+};
+
+/* The provider owns one reference. Only one GPU may publish demand. */
+static bool apple_clpc_gpu_available(struct apple_clpc *clpc)
+{
+	lockdep_assert_held(&apple_clpc_clients_lock);
+	return clpc && clpc->gpu && refcount_read(&clpc->gpu->ref.refcount) == 1;
+}
+
 int apple_clpc_gpu_get(struct device *dev, struct apple_clpc_gpu **out)
 {
-	struct device_node *np;
-	struct platform_device *provider;
+	struct platform_device *provider __free(platform_device_put) = NULL;
+	struct device_node *np __free(device_node) = NULL;
 	struct apple_clpc *clpc;
-	struct device_link *link;
 	bool fallback = false;
 	bool standalone;
 	int ret = -EPROBE_DEFER;
@@ -563,22 +581,11 @@ int apple_clpc_gpu_get(struct device *dev, struct apple_clpc_gpu **out)
 	if (!np)
 		return of_find_property(dev->of_node, "apple,clpc", NULL) ? -EINVAL : 0;
 	standalone = of_device_is_compatible(np, "apple,clpc");
-	if (!of_device_is_compatible(np, "apple,t6041-max-clpc") &&
-	    !of_device_is_compatible(np, "apple,t6041-clpc") &&
-	    !of_device_is_compatible(np, "apple,t6050-clpc") &&
-	    !of_device_is_compatible(np, "apple,t8132-clpc") &&
-	    !of_device_is_compatible(np, "apple,t8140-clpc") &&
-	    !of_device_is_compatible(np, "apple,t8142-clpc") &&
-	    !of_device_is_compatible(np, "apple,t8152-clpc") &&
-	    !standalone) {
-		of_node_put(np);
+	if (!standalone && !of_match_node(apple_clpc_pmc_providers, np))
 		return -EINVAL;
-	}
 	/* A disabled provider never probes: run without its input, do not defer. */
-	if (!of_device_is_available(np)) {
-		of_node_put(np);
+	if (!of_device_is_available(np))
 		return 0;
-	}
 	/*
 	 * A standalone CLPC node ("apple,clpc") only provides an optional
 	 * low-power GPU cap when apple,low-power-gpu-cap and a low-power
@@ -592,61 +599,43 @@ int apple_clpc_gpu_get(struct device *dev, struct apple_clpc_gpu **out)
 		if (!IS_REACHABLE(CONFIG_ACPI_PLATFORM_PROFILE) ||
 		    !of_property_read_bool(np, "apple,low-power-gpu-cap") ||
 		    of_property_read_u32(np, "apple,low-power-frequency-max-mhz", &mhz) ||
-		    !mhz) {
-			of_node_put(np);
+		    !mhz)
 			return 0;
-		}
 	}
+
 	provider = of_find_device_by_node(np);
-	of_node_put(np);
 	if (!provider)
 		return standalone ? 0 : ret;
-	if (fallback && !device_is_bound(&provider->dev)) {
-		put_device(&provider->dev);
+	if (fallback && !device_is_bound(&provider->dev))
 		return 0;
-	}
 	if (standalone) {
-		bool available;
-
-		if (!device_is_bound(&provider->dev)) {
-			put_device(&provider->dev);
+		if (!device_is_bound(&provider->dev))
 			return READ_ONCE(apple_clpc_driver_probed) ? 0 : -EPROBE_DEFER;
-		}
-		/*
-		 * Verify a bound standalone provider carries a usable GPU
-		 * handle before creating a managed device link; the driver
-		 * core owns teardown of DL_FLAG_AUTOREMOVE_CONSUMER links.
-		 */
-		mutex_lock(&apple_clpc_clients_lock);
-		clpc = dev_get_drvdata(&provider->dev);
-		available = clpc && clpc->gpu &&
-			    refcount_read(&clpc->gpu->ref.refcount) == 1;
-		mutex_unlock(&apple_clpc_clients_lock);
-		if (!available) {
-			put_device(&provider->dev);
-			return 0;
+
+		/* Avoid creating a managed link for an unusable optional cap. */
+		scoped_guard(mutex, &apple_clpc_clients_lock) {
+			if (!apple_clpc_gpu_available(dev_get_drvdata(&provider->dev)))
+				return 0;
 		}
 		ret = 0;
 	}
-	link = device_link_add(dev, &provider->dev, DL_FLAG_AUTOREMOVE_CONSUMER);
-	if (!link) {
-		put_device(&provider->dev);
+
+	if (!device_link_add(dev, &provider->dev, DL_FLAG_AUTOREMOVE_CONSUMER))
 		return -ENOMEM;
-	}
-	mutex_lock(&apple_clpc_clients_lock);
+
+	/* Recheck under the publication lock after adding the link. */
+	guard(mutex)(&apple_clpc_clients_lock);
 	clpc = dev_get_drvdata(&provider->dev);
-	if (clpc) {
-		if (clpc->gpu && refcount_read(&clpc->gpu->ref.refcount) == 1) {
-			kref_get(&clpc->gpu->ref);
-			*out = clpc->gpu;
-			ret = 0;
-		} else if (!clpc->gpu) {
-			ret = 0;
-		}
-	}
-	mutex_unlock(&apple_clpc_clients_lock);
-	put_device(&provider->dev);
-	return ret;
+	if (!clpc)
+		return ret;
+	if (!clpc->gpu)
+		return 0;
+	if (!apple_clpc_gpu_available(clpc))
+		return ret;
+
+	kref_get(&clpc->gpu->ref);
+	*out = clpc->gpu;
+	return 0;
 }
 EXPORT_SYMBOL_GPL(apple_clpc_gpu_get);
 
@@ -734,22 +723,10 @@ void apple_clpc_ane_put(struct apple_clpc_ane *ane)
 }
 EXPORT_SYMBOL_GPL(apple_clpc_ane_put);
 
-/* SoCs whose CLPC takes ANE input; each SoC has exactly one CLPC. */
-static const struct of_device_id apple_clpc_ane_providers[] = {
-	{ .compatible = "apple,t6050-clpc" },
-	{ .compatible = "apple,t6041-max-clpc" },
-	{ .compatible = "apple,t6041-clpc" },
-	{ .compatible = "apple,t8132-clpc" },
-	{ .compatible = "apple,t8140-clpc" },
-	{ .compatible = "apple,t8142-clpc" },
-	{ .compatible = "apple,t8152-clpc" },
-	{}
-};
-
 int apple_clpc_ane_get(struct device *dev, struct apple_clpc_ane **out)
 {
-	struct device_node *np;
-	struct platform_device *provider;
+	struct platform_device *provider __free(platform_device_put) = NULL;
+	struct device_node *np __free(device_node) = NULL;
 	struct apple_clpc *clpc;
 
 	*out = NULL;
@@ -757,15 +734,11 @@ int apple_clpc_ane_get(struct device *dev, struct apple_clpc_ane **out)
 		return 0;
 	np = of_parse_phandle(dev->of_node, "apple,clpc", 0);
 	if (!np && !of_find_property(dev->of_node, "apple,clpc", NULL))
-		np = of_find_matching_node(NULL, apple_clpc_ane_providers);
-	if (!np)
+		np = of_find_matching_node(NULL, apple_clpc_pmc_providers);
+	if (!np || !of_match_node(apple_clpc_pmc_providers, np))
 		return 0;
-	if (!of_match_node(apple_clpc_ane_providers, np)) {
-		of_node_put(np);
-		return 0;
-	}
+
 	provider = of_find_device_by_node(np);
-	of_node_put(np);
 	if (!provider)
 		return 0;
 	/*
@@ -773,15 +746,13 @@ int apple_clpc_ane_get(struct device *dev, struct apple_clpc_ane **out)
 	 * No device link is needed: the independent reference protects late
 	 * publications and puts after the provider has withdrawn its work.
 	 */
-	mutex_lock(&apple_clpc_clients_lock);
+	guard(mutex)(&apple_clpc_clients_lock);
 	clpc = dev_get_drvdata(&provider->dev);
 	if (device_is_bound(&provider->dev) && clpc && clpc->ane &&
 	    refcount_read(&clpc->ane->ref.refcount) == 1) {
 		kref_get(&clpc->ane->ref);
 		*out = clpc->ane;
 	}
-	mutex_unlock(&apple_clpc_clients_lock);
-	put_device(&provider->dev);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(apple_clpc_ane_get);
