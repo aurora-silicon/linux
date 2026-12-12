@@ -2065,7 +2065,7 @@ impl Shared {
             // Context release returns its execution root off-lock. The next
             // device pass can now detach idle compute aliases and their QoS
             // leases, without depending on a new client's submission/event.
-            self.queues.notify();
+            self.queues.notify_one();
             self.queue_events();
         }
     }
@@ -3511,6 +3511,7 @@ impl gpu::Gpu for Gpu {
             fw::m5::queue::scheduling_policy(priority)?
         } else { scheduling_policy(priority)? };
         let admission_started = now_ns();
+        let mut kicked_events = false;
         let (backend, slot) = loop {
             let mut observed = self.shared.queues.observe();
             match runtime::Backend::new(&self.shared, &vm, owner, policy, &mut observed) {
@@ -3520,11 +3521,14 @@ impl gpu::Gpu for Gpu {
                     // IDs until teardown is consumed and reclaimed.
                     // Backend construction has rolled back all temporary leases.
                     let waited = now_ns().saturating_sub(admission_started);
-                    let limit = u64::from(job::TIMEOUT_MS) * 1_000_000;
+                    let limit = 60_000u64 * 1_000_000;
                     if waited >= limit {
                         return Err(EBUSY);
                     }
-                    self.shared.queue_events();
+                    if !kicked_events {
+                        self.shared.queue_events();
+                        kicked_events = true;
+                    }
                     // A returned queue slot, QoS ID, render-pool ID or context wakes this.
                     self.shared.queues.block(
                         observed,

@@ -1248,7 +1248,7 @@ impl Pool {
     /// after reclaiming a sibling) or a new quarantine never wakes the caller.
     fn notify_queue_waiters(&self) {
         if let Some(waiters) = &self.waiters {
-            waiters.notify();
+            waiters.notify_one();
         }
     }
     /// Logical queues currently counted, including one being created.
