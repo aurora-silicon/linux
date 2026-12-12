@@ -208,16 +208,17 @@
 	interrupts = <AIC_IRQ 0 640 IRQ_TYPE_LEVEL_HIGH>;
 	interrupt-controller;
 	#interrupt-cells = <2>;
+	status = "okay";
+
 	pmic@e {
 		compatible = "apple,maverick-pmic", "apple,spmi-nvmem";
 		reg = <0xe SPMI_USID>;
 		read-only;
-		status = "disabled";
 	};
+
 	spmi-device@d {
 		compatible = "apple,t6000-viper-spmi", "apple,viper-spmi";
 		reg = <0xd SPMI_USID>;
-		status = "disabled";
 	};
 };
 
