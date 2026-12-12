@@ -175,7 +175,8 @@ pub(crate) fn total_ram_bytes() -> u64 {
 /// written through sysfs.
 #[no_mangle]
 pub extern "C" fn asahi_set_mem_limit_pct(pct: u32) {
-    let limits = limits_for(total_ram_bytes(), pct, pct);
+    let client_pct = crate::module_parameters::client_mem_limit_pct.value();
+    let limits = limits_for(total_ram_bytes(), pct, if client_pct != 0 { client_pct } else { pct });
     LEDGER.set_limits(limits);
     LEDGER.set_unreclaimable_limits(limits);
     pr_info!(
