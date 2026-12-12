@@ -434,6 +434,13 @@ does not carry. A bound list must equal every named board's list. Other boards
 of the same SoC that differ are printed as notes: a SoC-wide profile is not
 proven on them.
 
+For the shared M2 Pro and Max sleep table, the same command generates
+the `sleep_words` field on the eight T602x boards. It lists the locations
+in the main, east, always-on and GPU banks. The bank index and offset
+of every entry in `t6020_ps_words` must match, with no duplicates. The
+Ultra boards check those shared locations only. The extra south bank,
+the power-off flags and the order of operations are outside this check.
+
 ## A new SoC
 
 The goal is that support for a new SoC or board starts from its restore image.

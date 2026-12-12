@@ -128,6 +128,10 @@ def generated():
     for check in ('sleep-dt-check', 'sleep-adt-check'):
         for header, name in module(check).named(ROOT)[1]:
             syms.add((f'drivers/soc/apple/{header}', name))
+    adt = module('sleep-adt-check')
+    boards = json.loads((ROOT / adt.DATA).read_text())['boards']
+    if not adt.check_t6020_table(ROOT, boards):
+        syms.add((f'drivers/soc/apple/{adt.T6020_TABLES}', 't6020_ps_words'))
     return syms, paths
 
 
@@ -248,6 +252,9 @@ RULES = [
     ('ISP firmware interface versions', 'linux', r'drivers/media/platform/apple/isp/isp-drv\.h$',
      r'\b(ISP_FIRMWARE_V_(?!UNKNOWN\b)\w+)\b\s*[,=]',
      'COMPUTED', f'{OWNER}: add the release to isp-fw-facts.json (its camera driver\'s set-file-load size)', 'ipsw'),
+    ('Sleep: shared M2 Pro and Max power-word locations', 'linux', r'drivers/soc/apple/sleep-t6020-tables\.h$',
+     r'^static const struct t6020_ps_word (t6020_ps_words)\[\]',
+     'COMPUTED', f'{OWNER}: check the four banks against sleep-adt.json, excluding order and power flags', 'ipsw'),
     ('GPU firmware 27.2 register tables', 'linux', r'drivers/gpu/drm/asahi/hw/t\w+\.rs$',
      r'const (REGISTERS_V27_2\w*): &\[RegisterV27_2\]',
      'COMPUTED', f'{OWNER}: SGX-relative, physical and host-placed SGX slots bound by '
