@@ -91,6 +91,8 @@ struct nvkm_device {
 	u32 reg_fbpa_dis;
 	u32 loop1_writes;
 	u32 loop2_writes;
+	u32 clk_regs[6];
+	u32 bad_read, bad_bits;
 };
 
 struct nvkm_subdev {
@@ -304,8 +306,15 @@ static u32 nvbios_M0209Sp(struct nvkm_bios *b, int idx, int sub, u8 *ver,
 	return (u32)(idx + 1);
 }
 
+/* Synthetic slave clock registers. XBAR also uses the shared VCO selector. */
+enum { CLK_SEL, CLK_DIV, CLK_SRC, CLK_MUX, CLK_CFG, CLK_COEFF };
+
 static u32 nvkm_rd32(struct nvkm_device *d, u32 reg)
 {
+	if (reg == GP100_TRIM_SYS_SEL_VCO)
+		reg = CLK_SEL;
+	if (reg < ARRAY_SIZE(d->clk_regs))
+		return d->clk_regs[reg] ^ (reg == d->bad_read ? d->bad_bits : 0);
 	if (reg == 0x022438) return d->reg_fbps;
 	if (reg == 0x022458) return d->reg_fbpas_per_fbp;
 	if (reg == 0x021d38) return d->reg_fbp_dis;
@@ -315,12 +324,32 @@ static u32 nvkm_rd32(struct nvkm_device *d, u32 reg)
 
 static void nvkm_wr32(struct nvkm_device *d, u32 reg, u32 val)
 {
-	(void)val;
+	if (reg == GP100_TRIM_SYS_SEL_VCO)
+		reg = CLK_SEL;
+	if (reg < ARRAY_SIZE(d->clk_regs))
+		d->clk_regs[reg] = val;
 	if (reg == 0x9a0918 || reg == 0x9a091c)
 		d->loop1_writes++;
 	else if (reg == 0x9a0900 || reg == 0x9a0904)
 		d->loop2_writes++;
 }
+"""
+
+CLOCK_STUBS = r"""
+struct gp100_clk {
+	struct { struct nvkm_subdev subdev; } base;
+	u32 boot_gpc_khz, sppll0_khz;
+	struct gp100_slave_clk sys, xbar;
+};
+
+#define min(a, b) min_t(u32, a, b)
+#define max_t(type, x, y) ({ type _x = (x); type _y = (y); _x > _y ? _x : _y; })
+#define nvkm_error(sd, ...) ((void)(sd))
+#define nvkm_warn(sd, ...) ((void)(sd))
+#define nvkm_debug(sd, ...) ((void)(sd))
+#define usleep_range(a, b) ((void)0)
+#define gp100_clk_select_sppll0_khz(src, target, min_div, div) (*(div) = 2)
+#define gp100_pll_lock_offline(d, cfg, reg, coeff) (nvkm_wr32(d, reg, coeff), 0)
 """
 
 HARNESS_TESTS = r"""
@@ -781,8 +810,64 @@ static void test_slave_clocks_and_bounds(void)
 	assert(xr == 0 && sr == 0 && xm == 0 && sm == 0);
 }
 
+static void test_slave_recovery(bool sys)
+{
+	struct nvkm_device d = {};
+	struct gp100_clk clk = { .base.subdev.device = &d, .boot_gpc_khz = 800000 };
+	struct gp100_slave_clk *s = sys ? &clk.sys : &clk.xbar;
+	u32 boot = clk.boot_gpc_khz, boost = 2000000;
+
+	*s = (struct gp100_slave_clk) {
+		.enabled = true, .is_sys = sys, .pll = make_refmpll(),
+		.ratio_pct = 50, .boot_khz = 400000, .max_khz = 1600000,
+		.alt_div = CLK_DIV, .alt_src = CLK_SRC, .nafll_mux = CLK_MUX,
+		.pll_cfg = CLK_CFG, .pll_coeff = CLK_COEFF,
+		.boot_mux = GP100_SLAVE_NAFLL_MUX_NAFLL,
+		.boot_alt_src = sys ? GP100_TRIM_SYS_ALT_SRC_MAIN | GP100_TRIM_SYS_ALT_SRC_PLL : 0,
+	};
+	d.clk_regs[CLK_SEL] = GP100_TRIM_SYS_SEL_VCO_XBAR;
+	d.clk_regs[CLK_SRC] = s->boot_alt_src;
+	d.clk_regs[CLK_MUX] = s->boot_mux;
+	assert(gp100_clk_slaves_synced(&clk, boot));
+
+	/* The first divider write can take effect even on a bad readback. */
+	d.bad_read = CLK_DIV;
+	d.bad_bits = GP100_TRIM_GPC_ALT_DIV_EN;
+	assert(!gp100_clk_sync_slaves_locked(&clk, boost));
+	assert(!gp100_clk_slaves_synced(&clk, boot));
+	d.bad_bits = 0;
+	assert(gp100_clk_sync_slaves_locked(&clk, boot));
+	assert(d.clk_regs[CLK_DIV] == s->boot_alt_div);
+
+	/* Both the PLL transition and its fallback fail the mux check. */
+	d.bad_read = CLK_MUX;
+	d.bad_bits = GP100_SLAVE_NAFLL_MUX_NAFLL;
+	assert(!gp100_clk_sync_slaves_locked(&clk, boost));
+	assert(!gp100_clk_slaves_synced(&clk, boot));
+	assert(!gp100_clk_sync_slaves_locked(&clk, boot));
+	d.bad_bits = 0;
+	assert(gp100_clk_sync_slaves_locked(&clk, boot));
+	assert(gp100_clk_slaves_synced(&clk, boot));
+	assert(d.clk_regs[CLK_DIV] == s->boot_alt_div);
+
+	/* A failed return to boot must invalidate the old PLL match too. */
+	assert(gp100_clk_sync_slaves_locked(&clk, boost));
+	assert(gp100_clk_slaves_synced(&clk, boost));
+	d.bad_bits = GP100_SLAVE_NAFLL_MUX_NAFLL;
+	assert(!gp100_clk_sync_slaves_locked(&clk, boot));
+	assert(!gp100_clk_slaves_synced(&clk, boost));
+	assert(!gp100_clk_sync_slaves_locked(&clk, boost));
+	d.bad_bits = 0;
+	assert(gp100_clk_sync_slaves_locked(&clk, boost));
+	assert(gp100_clk_slaves_synced(&clk, boost));
+	assert(sys ? d.clk_regs[CLK_SRC] & GP100_TRIM_SYS_ALT_SRC_MAIN :
+		     d.clk_regs[CLK_SEL] & GP100_TRIM_SYS_SEL_VCO_XBAR);
+}
+
 int main(void)
 {
+	test_slave_recovery(false);
+	test_slave_recovery(true);
 	test_fbpa_topologies();
 	test_gp102_gddr5x();
 	test_gp106_gddr5_fixed_fbvddq();
@@ -812,6 +897,14 @@ def main():
                                  "static bool")
 
     funcs = "\n".join([
+        extract_block(clk_c, "struct gp100_slave_clk {", "struct gp100_clk {"),
+        CLOCK_STUBS,
+        extract_func(clk_c, "gp100_pll_calc_mnp("),
+        *(extract_func(clk_c, f"gp100_{name}(") for name in (
+            "slave_clk_target_khz", "slave_clk_park_sppll0_locked", "slave_mux_switch",
+            "slave_clk_enable_main_locked", "slave_clk_powerdown_locked",
+            "slave_clk_restore_boot_locked", "slave_clk_apply_locked", "slave_clk_synced",
+            "clk_slaves_synced", "clk_sync_slaves_locked")),
         extract_func(ram_c, "gp100_ram_plan_refmpll("),
         extract_func(ram_c, "gp100_ram_plan_drampll_try("),
         extract_func(ram_c, "gp100_ram_plan_drampll("),
@@ -827,7 +920,9 @@ def main():
         funcs = mutate(funcs, args.mutation)
 
     src = args.out / "test_gp10x_reclock.c"
-    src.write_text(HARNESS_HEAD + "\n" + defs + "\n" + saved_struct + "\n" +
+    clock_defs = extract_block(clk_c, "#define GP100_PLL_CFG_ENABLE",
+                               "#define GP100_TRIM_GPC_CNTR_CFG")
+    src.write_text(clock_defs + HARNESS_HEAD + "\n" + defs + "\n" + saved_struct + "\n" +
                    funcs + "\n" + HARNESS_TESTS)
 
     for cc in ("clang", "gcc"):

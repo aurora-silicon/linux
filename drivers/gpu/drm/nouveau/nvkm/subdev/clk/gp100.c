@@ -146,7 +146,11 @@ struct gp100_slave_clk {
 	u32 alt_div;
 	bool is_sys;
 	bool enabled;
-	bool active;
+	enum {
+		GP100_SLAVE_BOOT,
+		GP100_SLAVE_PLL,
+		GP100_SLAVE_UNKNOWN,
+	} state;
 	struct nvbios_pll pll;
 	u8 ratio_pct;
 	u32 max_khz;
@@ -1348,6 +1352,12 @@ gp100_slave_clk_park_sppll0_locked(struct gp100_clk *clk,
 	struct nvkm_device *device = subdev->device;
 	u32 div_val, rb;
 
+	/*
+	 * A failed readback can leave the slave on a different source.
+	 * Neither the old PLL nor the boot clock can authorize a voltage
+	 * drop until a switch or rollback has completed.
+	 */
+	s->state = GP100_SLAVE_UNKNOWN;
 	div_val = (s->boot_alt_div & ~GP100_TRIM_GPC_ALT_DIV_MASK) |
 		  GP100_TRIM_GPC_ALT_DIV_EN |
 		  (ddiv & GP100_TRIM_GPC_ALT_DIV_MASK);
@@ -1478,7 +1488,7 @@ gp100_slave_clk_restore_boot_locked(struct gp100_clk *clk,
 	u32 park_ddiv = 2;
 	int ret;
 
-	if (!s->enabled || !s->active)
+	if (!s->enabled || s->state == GP100_SLAVE_BOOT)
 		return 0;
 
 	(void)gp100_clk_select_sppll0_khz(clk->sppll0_khz,
@@ -1501,7 +1511,7 @@ gp100_slave_clk_restore_boot_locked(struct gp100_clk *clk,
 		nvkm_wr32(device, s->alt_src, s->boot_alt_src);
 	(void)nvkm_rd32(device, s->alt_div);
 
-	s->active = false;
+	s->state = GP100_SLAVE_BOOT;
 	s->cur_coeff = 0;
 	s->cur_khz = s->boot_khz;
 	return 0;
@@ -1530,7 +1540,7 @@ gp100_slave_clk_apply_locked(struct gp100_clk *clk, struct gp100_slave_clk *s,
 
 	coeff = (s->boot_coeff & ~GP100_PLL_COEFF_MNP_MASK) |
 		((u32)p << 16) | ((u32)n << 8) | m;
-	if (s->active && s->cur_coeff == coeff)
+	if (s->state == GP100_SLAVE_PLL && s->cur_coeff == coeff)
 		return 0;
 
 	(void)gp100_clk_select_sppll0_khz(clk->sppll0_khz,
@@ -1565,7 +1575,7 @@ gp100_slave_clk_apply_locked(struct gp100_clk *clk, struct gp100_slave_clk *s,
 	if (ret)
 		goto err_restore;
 
-	s->active = true;
+	s->state = GP100_SLAVE_PLL;
 	s->cur_coeff = coeff;
 	s->cur_khz = actual_khz;
 	nvkm_debug(subdev, "%s reclock -> PLL M=%u N=%u P=%u (%u kHz)\n",
@@ -1578,7 +1588,7 @@ err_restore:
 		nvkm_wr32(device, s->alt_div, s->boot_alt_div);
 		if (!s->is_sys)
 			nvkm_wr32(device, s->alt_src, s->boot_alt_src);
-		s->active = false;
+		s->state = GP100_SLAVE_BOOT;
 		s->cur_coeff = 0;
 		s->cur_khz = s->boot_khz;
 	}
@@ -1597,15 +1607,15 @@ gp100_slave_clk_synced(const struct gp100_clk *clk,
 
 	target_khz = gp100_slave_clk_target_khz(clk, s, gpc_khz);
 	if (target_khz <= s->boot_khz)
-		return !s->active;
+		return s->state == GP100_SLAVE_BOOT;
 
 	actual_khz = gp100_pll_calc_mnp(&s->pll, target_khz, &m, &n, &p);
 	if (!actual_khz || actual_khz <= s->boot_khz)
-		return !s->active;
+		return s->state == GP100_SLAVE_BOOT;
 
 	coeff = (s->boot_coeff & ~GP100_PLL_COEFF_MNP_MASK) |
 		((u32)p << 16) | ((u32)n << 8) | m;
-	return s->active && s->cur_coeff == coeff;
+	return s->state == GP100_SLAVE_PLL && s->cur_coeff == coeff;
 }
 
 static bool
@@ -2342,11 +2352,11 @@ gp100_clk_init(struct nvkm_clk *base)
 	}
 
 	clk->xbar.enabled = false;
-	clk->xbar.active = false;
+	clk->xbar.state = GP100_SLAVE_BOOT;
 	clk->xbar.cur_coeff = 0;
 	clk->xbar.cur_khz = clk->xbar.boot_khz;
 	clk->sys.enabled = false;
-	clk->sys.active = false;
+	clk->sys.state = GP100_SLAVE_BOOT;
 	clk->sys.cur_coeff = 0;
 	clk->sys.cur_khz = clk->sys.boot_khz;
 	if (bios && clk->sys_writable && clk->sppll0_khz) {
