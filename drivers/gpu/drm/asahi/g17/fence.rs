@@ -370,6 +370,13 @@ impl Submission {
         initial_pending_pub: bool,
     ) -> Result<Arc<Self>> {
         let firmware_source = source_members != 0;
+        // Each distinct QID in the snapshot accounts for at least one
+        // member. Reserve before enqueue, and reuse the storage on replay.
+        let published_multi = if source_members > 1 {
+            KVec::with_capacity(usize::from(source_members), GFP_KERNEL_ACCOUNT)?
+        } else {
+            KVec::new()
+        };
         let initial_unretired = source_members;
         let initial_enqueued = source_members <= 1;
         let pending_pub = firmware_source && initial_pending_pub;
@@ -384,7 +391,7 @@ impl Submission {
                         ready: None,
                         ready_compute: None,
                         published: None,
-                        published_multi: KVec::new(),
+                        published_multi,
                         published_multi_epoch: 0,
                         published_multi_count: 0,
                         pending_pubs: KVec::new(),
@@ -643,7 +650,7 @@ impl Submission {
             if newer_ts || (!older_ts && source.published > existing.published) {
                 *existing = source;
             }
-        } else if state.published_multi.push(source, GFP_KERNEL).is_err() {
+        } else if state.published_multi.push_within_capacity(source).is_err() {
             self.published_epoch.store(0, Ordering::Release);
             return;
         }
@@ -667,28 +674,19 @@ impl Submission {
     pub(super) fn clear_published(&self) {
         if self.published_epoch.swap(0, Ordering::AcqRel) == 0 {
             if self.is_multi_member() && self.multi_published_any.swap(false, Ordering::AcqRel) {
-                let old_multi = {
-                    let mut state = self.state.lock();
-                    state.published_multi_count = 0;
-                    state.published_multi_epoch = 0;
-                    core::mem::take(&mut state.published_multi)
-                };
-                drop(old_multi);
+                let mut state = self.state.lock();
+                state.published_multi_count = 0;
+                state.published_multi_epoch = 0;
+                state.published_multi.clear();
             }
             return;
         }
         self.multi_published_any.store(false, Ordering::Release);
-        let (old, old_multi) = {
-            let mut state = self.state.lock();
-            state.published_multi_count = 0;
-            state.published_multi_epoch = 0;
-            (
-                state.published.take(),
-                core::mem::take(&mut state.published_multi),
-            )
-        };
-        drop(old);
-        drop(old_multi);
+        let mut state = self.state.lock();
+        state.published_multi_count = 0;
+        state.published_multi_epoch = 0;
+        state.published_multi.clear();
+        state.published = None;
     }
     pub(super) fn published_source(&self, epoch: u64) -> Option<PublishedSource> {
         if self.is_multi_member() || !self.has_published_epoch(epoch) {
@@ -714,15 +712,12 @@ impl Submission {
             let Some(source) = state.published.as_ref().filter(|s| s.epoch == epoch) else {
                 return false;
             };
-            return out.push(source.clone(), GFP_KERNEL).is_ok();
+            return out.push_within_capacity(source.clone()).is_ok();
         }
         if state.published_multi_epoch != epoch
             || state.published_multi_count < self.source_members
             || state.published_multi.is_empty()
         {
-            return false;
-        }
-        if out.reserve(state.published_multi.len(), GFP_KERNEL).is_err() {
             return false;
         }
         for source in state.published_multi.iter() {

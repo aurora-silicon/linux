@@ -261,9 +261,11 @@ pub const EBUSY: Error = Error(-16);
 pub const ECANCELED: Error = Error(-125);
 #[derive(Clone, Copy)] pub struct Flags;
 pub const GFP_KERNEL: Flags = Flags;
+pub const GFP_KERNEL_ACCOUNT: Flags = Flags;
 pub struct KVec<T>(Vec<T>);
 impl<T> KVec<T> {
     pub fn new() -> Self { Self(Vec::new()) }
+    pub fn with_capacity(n: usize, _: Flags) -> Result<Self> { Ok(Self(Vec::with_capacity(n))) }
     pub fn push(&mut self, value: T, _: Flags) -> Result { self.0.push(value); Ok(()) }
     pub fn clear(&mut self) { self.0.clear(); }
     pub fn iter(&self) -> core::slice::Iter<'_, T> { self.0.iter() }
@@ -381,8 +383,8 @@ pub mod g17 {
     pub mod fw { pub mod kick {
         #[derive(Clone, Copy)] pub struct KickTimestamp;
         impl KickTimestamp { pub fn is_later_than(self, _: Self) -> bool { false } }
-        #[derive(Clone, Copy)] pub struct KickDependency;
-        impl KickDependency { pub fn qid(&self) -> u8 { 0 } pub fn timestamp(&self) -> KickTimestamp { KickTimestamp } }
+        #[derive(Clone, Copy)] pub struct KickDependency(pub u8);
+        impl KickDependency { pub fn qid(&self) -> u8 { self.0 } pub fn timestamp(&self) -> KickTimestamp { KickTimestamp } }
     } }
     pub mod context {
         use crate::kernel::sync::Arc;
@@ -396,7 +398,7 @@ pub mod g17 {
     pub mod fence {
         use super::context::{Context, WorkStateLease};
         use crate::kernel::{bindings, dma_fence::{Fence, RawDmaFence, UserFence}, sync::{Arc, Mutex}};
-        use crate::{arc_new, arc_pin_init, Error, KVec, Result, EBUSY, ECANCELED, EIO, ENOMEM, GFP_KERNEL};
+        use crate::{arc_new, arc_pin_init, Error, KVec, Result, EBUSY, ECANCELED, EIO, ENOMEM, GFP_KERNEL, GFP_KERNEL_ACCOUNT};
         use crate::{race_before_lock, seen, warns, Seen};
         use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
@@ -544,7 +546,32 @@ fn early_signal_races_cancel() {
     println!("race rounds: early signal won {} cancel won {}", early, late);
 }
 
+fn replay_reuses_snapshot_storage() {
+    let status = Arc::new(super::status::VmStatus);
+    let sub = Submission::with_work_and_status(None, Some(status), 2, false, 1, false).unwrap();
+    let mut snapshot = KVec::with_capacity(2, GFP_KERNEL).unwrap();
+    let readers = Arc::new(AtomicU32::new(0));
+    let backing = sub.state.lock().published_multi.0.as_ptr();
+    // Clear an incomplete publication, a complete one and its replacement.
+    for (epoch, members) in [(1, 1), (2, 2), (3, 2)] {
+        for qid in 0..members {
+            sub.set_published(PublishedSource {
+                epoch, published: 1, dependency: super::fw::kick::KickDependency(qid),
+                stamp_va: 0, execution_share: 1, readers: readers.clone(), render: false,
+            });
+        }
+        assert_eq!(sub.published_sources(epoch, &mut snapshot), members == 2);
+        assert_eq!(snapshot.len(), if members == 2 { 2 } else { 0 });
+        snapshot.clear();
+        sub.clear_published();
+        assert!(!sub.published_sources(epoch, &mut snapshot));
+        assert_eq!(sub.state.lock().published_multi.0.as_ptr(), backing);
+        assert_eq!(Arc::strong_count(&readers), 1);
+    }
+}
+
 pub fn run() {
+    replay_reuses_snapshot_storage();
     decided_by_last_member();
     early_signal_then_cancel();
     early_signal_before_lock();

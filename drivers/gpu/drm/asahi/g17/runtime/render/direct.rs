@@ -505,7 +505,11 @@ impl Backend {
         let generation = port.generation();
         let dev = self.shared.drm().ok()?;
         let mut direct_sources = if let Some(sources) = packet.completion.sources() {
-            Some(self.resolve_direct_render_sources(port, generation, m5, sources)?)
+            let mut inputs = sources.borrow_storage().ok()?;
+            let resolved = self.resolve_direct_render_sources(
+                port, generation, m5, sources, &mut inputs.storage,
+            )?;
+            Some((inputs, resolved))
         } else {
             None
         };
@@ -537,7 +541,7 @@ impl Backend {
                 self.backlog.load(Ordering::Acquire) as usize,
             )?;
             // The lent pair is this publisher's alone, and the resolved sources and loan are
-            // local: gather their dependencies and allocate the holds before any port lock.
+            // local: gather their dependencies and filter holds before any port lock.
             // Every M5 compute publisher takes `m5_outer`, so it is held only from the outer
             // room observation through the publication below.
             let mut dependencies = pair.own_dependencies(self.owner, packet)?;
@@ -548,24 +552,13 @@ impl Backend {
                 .copy_from_slice(&loan.fragment_compute[..loan.fragment_compute_count]);
             dependencies.fragment_compute_count = loan.fragment_compute_count;
             dependencies.sibling_in_flight = loan.sibling_in_flight;
-            if let Some((deps, is_render, count, _, _, _)) = &direct_sources {
+            if let Some((inputs, (deps, is_render, count, _, _))) = &mut direct_sources {
                 dependencies.input_sources[..*count].copy_from_slice(&deps[..*count]);
                 dependencies.input_source_render[..*count].copy_from_slice(&is_render[..*count]);
                 dependencies.input_source_count = *count;
+                let own_frag_qid = pair.qids()[1];
+                inputs.storage.holds.retain(|(qid, _)| *qid != own_frag_qid);
             }
-            let own_frag_qid = pair.qids()[1];
-            let mut filtered_holds = match direct_sources.as_mut() {
-                Some((_, _, _, qid_holds, _, _)) => {
-                    let mut holds = KVec::with_capacity(qid_holds.len(), GFP_KERNEL)?;
-                    for (qid, hold) in qid_holds.drain_all() {
-                        if qid != own_frag_qid {
-                            holds.push(hold, GFP_KERNEL)?;
-                        }
-                    }
-                    Some(holds)
-                }
-                None => None,
-            };
             let render = port.render_lock();
             if !lease.is_current() {
                 return Err(EBUSY);
@@ -606,7 +599,7 @@ impl Backend {
             activation = host.activation;
             drop(host);
             if packet.is_published() {
-                if let (Some(sources), Some((_, _, _, _, render_mask, waited_mask))) =
+                if let (Some(sources), Some((inputs, (_, _, _, render_mask, waited_mask)))) =
                     (packet.completion.sources(), direct_sources.take())
                 {
                     for (idx, source) in sources.sources.iter().enumerate() {
@@ -617,9 +610,7 @@ impl Backend {
                             crate::g17::sync_input::note_render_source();
                         }
                     }
-                    if let Some(holds) = filtered_holds.take() {
-                        sources.set_holds(holds);
-                    }
+                    inputs.commit();
                     crate::g17::sync_input::note_published();
                 }
             }

@@ -2024,7 +2024,7 @@ impl RenderState {
             if let Some((matched, dep)) =
                 pair.source_dependency_counted(source, status, epoch, consumer)?
             {
-                out.push(dep, GFP_KERNEL)?;
+                out.push_within_capacity(dep).map_err(|_| EIO)?;
                 total += matched;
             }
         }

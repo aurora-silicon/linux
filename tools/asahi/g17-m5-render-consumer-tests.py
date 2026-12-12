@@ -161,24 +161,24 @@ def structural(mutation):
 
     pub_render = item(submit_rs, 'pub(super) fn publish_render(')
     ordered('runtime/render/submit.rs', pub_render,
-            'self.resolve_render_inputs(pair_qids, packet, &sources, &mut dependencies)?;',
+            'sources.borrow_storage()?', 'self.resolve_render_inputs(', 'pair_qids, packet, sources, &mut dependencies, &mut inputs.storage,',
             'pair.publish(',
             'if packet.is_published() {',
             'queue.note_input_consumer(source);',
             'source.submission.note_firmware_consumer();',
-            'sources.set_holds(holds);',
+            'inputs.commit();',
             'crate::g17::sync_input::note_published();')
 
     r_direct = item(direct_rs, 'pub(in crate::g17::runtime) fn render_direct(')
     ordered('runtime/render/direct.rs', r_direct,
-            'self.resolve_direct_render_sources(port, generation, m5, sources)?',
+            'sources.borrow_storage().ok()?', 'self.resolve_direct_render_sources(', 'port, generation, m5, sources, &mut inputs.storage,',
             'firmware.lend_render(',
             'dependencies.input_source_count = *count;',
-            'if qid != own_frag_qid {',
+            'inputs.storage.holds.retain(|(qid, _)| *qid != own_frag_qid);',
             'pair.publish(',
             'if packet.is_published() {',
             'source.submission.note_firmware_consumer();',
-            'sources.set_holds(holds);',
+            'inputs.commit();',
             'crate::g17::sync_input::note_published();')
 
     begin_replay = item(completion_rs, 'pub(crate) fn begin_replay(&self) -> bool {')
@@ -274,11 +274,9 @@ def build_rust_harness(mutation):
         .replace('super::sync_input::', '')
         .replace('super::fw::kick::', '')
         .replace('super::queue::render::', '')
-        .replace('holds.push((dep.qid(), hold), GFP_KERNEL).ok()?;', 'holds.push((dep.qid(), hold));')
-        .replace('KVec::new()', 'Vec::new()')
-        .replace('KVec::with_capacity(', 'Vec::with_capacity(')
-        .replace(', GFP_KERNEL).ok()?', ')')
-        .replace('KVec<', 'Vec<')
+        .replace('fn resolve_direct_render_sources(', 'fn resolve_into(')
+        .replace('holds.push_within_capacity((dep.qid(), hold)).ok()?;',
+                 'assert!(holds.len() < holds.capacity()); holds.push((dep.qid(), hold));')
     )
 
     return f'''
@@ -461,9 +459,24 @@ impl Port {{
 struct Context {{ share_id: u64 }}
 impl Context {{ fn execution_share_id(&self) -> u64 {{ self.share_id }} }}
 
+struct SourceStorage {{
+    holds: Vec<(u8, Hold)>,
+    snapshots: Vec<PublishedSource>,
+}}
 struct Backend {{ context: Context }}
 impl Backend {{
     {direct_host}
+
+    fn resolve_direct_render_sources(&self, port: &Port, generation: u64, m5: bool, sources: &Sources)
+        -> Option<([KickDependency; RENDER_INPUT_SOURCES_MAX], [bool; RENDER_INPUT_SOURCES_MAX],
+                   usize, Vec<(u8, Hold)>, u64, u64)> {{
+        let mut storage = SourceStorage {{
+            holds: Vec::with_capacity(RENDER_INPUT_SOURCES_MAX),
+            snapshots: Vec::with_capacity(RENDER_INPUT_SOURCES_MAX),
+        }};
+        let (d, r, n, rm, wm) = self.resolve_into(port, generation, m5, sources, &mut storage)?;
+        Some((d, r, n, storage.holds, rm, wm))
+    }}
 }}
 
 fn main() {{
