@@ -654,7 +654,8 @@ ASAHI_TESTS = {
                                  'drop-input-error-check', 'wrong-bit'), []),
     'g18-cumulative-signals-tests.py': [([], PASS)] +
         mutations('--mutation', ('drop-feature', 'drop-file-admit', 'drop-prepare',
-                                 'drop-commit', 'drop-fail', 'drop-scope-walk'), []),
+                                 'drop-commit', 'drop-fail', 'drop-scope-walk',
+                                 'drop-empty-scope-recheck'), []),
     'g16-t6030-mesh-workgroups-tests.py': [([], PASS)] +
         mutations('--mutation', ('zero-t6030', 'drop-forward'), []),
     'g16-t8122-mesh-workgroups-tests.py': [([], PASS)] +

@@ -76,17 +76,31 @@ static int fence_error_depth(struct dma_fence *head, unsigned int depth)
 			if (depth < ASAHI_G18_SCOPE_WALK_DEPTH) {
 				struct dma_fence *children[2];
 				unsigned int n = asahi_g17_scope_children(fence, children);
-				unsigned int i;
-				int err = 0;
 
-				for (i = 0; i < n; ++i) {
-					if (!err)
-						err = fence_error_depth(children[i], depth + 1);
-					dma_fence_put(children[i]);
-				}
-				if (err < 0) {
-					dma_fence_put(cursor.chain);
-					return err;
+				if (!n) {
+					/* Re-read status in case the scope signalled with an error
+					 * and cleared its children between the status check above
+					 * and asahi_g17_scope_children().
+					 */
+					status = dma_fence_get_status(fence);
+					if (status < 0) {
+						dma_fence_put(cursor.chain);
+						return status;
+					}
+				} else {
+					unsigned int i;
+					int err = 0;
+
+					for (i = 0; i < n; ++i) {
+						if (!err)
+							err = fence_error_depth(children[i],
+										depth + 1);
+						dma_fence_put(children[i]);
+					}
+					if (err < 0) {
+						dma_fence_put(cursor.chain);
+						return err;
+					}
 				}
 			} else {
 				dma_fence_wait(fence, false);

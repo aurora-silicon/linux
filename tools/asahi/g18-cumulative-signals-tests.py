@@ -33,6 +33,7 @@ def main() -> int:
             "drop-commit",
             "drop-fail",
             "drop-scope-walk",
+            "drop-empty-scope-recheck",
         ),
     )
     args = ap.parse_args()
@@ -85,6 +86,10 @@ def main() -> int:
         mutated = sync_in_src.replace("asahi_g17_is_scope(fence)", "false", 1)
         assert mutated != sync_in_src
         sync_in_src = mutated
+    elif args.mutation == "drop-empty-scope-recheck":
+        mutated = sync_in_src.replace("if (!n) {", "if (false) {", 1)
+        assert mutated != sync_in_src
+        sync_in_src = mutated
 
     get_params_fn = extract_block(drm_src, "fn get_params(&self,")
     pub_impl = extract_block(drm_src, "impl OutputPublication")
@@ -110,6 +115,11 @@ def main() -> int:
         and "asahi_g17_is_scope(fence)" in err_fn
         and "asahi_g17_scope_children(fence, children)" in err_fn
     )
+    has_empty_scope_recheck = (
+        "if (!n) {" in err_fn
+        and err_fn.index("if (!n) {") > err_fn.index("asahi_g17_scope_children(fence, children)")
+        and "status = dma_fence_get_status(fence);" in err_fn[err_fn.index("if (!n) {"):]
+    )
 
     rust_src = f"""
 #![allow(dead_code)]
@@ -132,6 +142,8 @@ fn main() {{
         "OutputPublication::install_failure() must fail SignalBundle on error");
     assert!({str(has_scope_walk).lower()},
         "g18/sync_input.c must unwrap cumulative scope children for waits and errors");
+    assert!({str(has_empty_scope_recheck).lower()},
+        "fence_error_depth() must re-read dma_fence_get_status() when scope children are empty");
 
     println!("ok: g18 cumulative signals tests passed");
 }}
