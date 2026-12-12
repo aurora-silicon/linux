@@ -558,6 +558,7 @@ bool dcp_backlight_desktop_prepare(struct apple_dcp *dcp, u32 id,
 void dcp_backlight_desktop_finish(struct apple_dcp *dcp, u32 id,
 				  bool reply, bool accepted);
 void dcp_backlight_s2r_restore(struct apple_dcp *dcp);
+void dcp_backlight_hib_prepare(struct apple_dcp *dcp, bool active);
 
 /*
  * kick only queues work; it must not submit a top-level RPC from the caller.

@@ -10,6 +10,9 @@ s = (r / 'drivers/gpu/drm/apple/iomfb.c').read_text()
 h = (r / 'drivers/gpu/drm/apple/dcpext26-lifecycle.h').read_text().replace('#include <linux/types.h>', '')
 def function(name):
     a = s.index(name + '(')
+    # Skip prototypes and calls: no ';' between a definition's name and its '{'.
+    while ';' in s[a:s.index('{', a)]:
+        a = s.index(name + '(', a + 1)
     if name == 'ext26_scanout_bytes':
         a = s.rindex('static u64 ext26_scanout_bytes(')
     else:

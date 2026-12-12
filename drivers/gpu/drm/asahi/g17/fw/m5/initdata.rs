@@ -3065,6 +3065,9 @@ pub(crate) struct Board {
     /// Whether the board's register programs and queues take the single-cluster common-G17
     /// forms ([`Board::j813_forms`]).
     j813_forms: bool,
+    /// Use the GFX power hold and early start control, then boot and publish InitData
+    /// secondary first. J700 shares the register forms but uses the primary-first sequence.
+    pub(crate) secondary_first: bool,
     /// The 25G-era region C whose tunables [`encode_common26_board_region_c`] moves to the
     /// common layout: the board's own firmware generation's.
     region_c_source: RootProfile,
@@ -3110,6 +3113,7 @@ pub(crate) const J714: Board = Board {
     // context, created on demand and sharing one completion ordinal (its own kicks under aura).
     compute_channels: 3,
     j813_forms: false,
+    secondary_first: false,
     region_c_source: RootProfile::J813G17G25G76,
     loader_rows: None,
     loader_required: false,
@@ -3151,6 +3155,7 @@ pub(crate) const J716C: Board = Board {
     host_only_render_kicks: true,
     compute_channels: 1,
     j813_forms: false,
+    secondary_first: false,
     region_c_source: RootProfile::J813G17G25G76,
     loader_rows: None,
     loader_required: false,
@@ -3199,6 +3204,7 @@ pub(crate) const J775D: Board = Board {
     host_only_render_kicks: false,
     compute_channels: 1,
     j813_forms: false,
+    secondary_first: false,
     region_c_source: RootProfile::J813G17G25G76,
     loader_rows: None,
     loader_required: false,
@@ -3245,6 +3251,7 @@ pub(crate) const J813: Board = Board {
     host_only_render_kicks: false,
     compute_channels: 1,
     j813_forms: true,
+    secondary_first: true,
     region_c_source: RootProfile::J813G17G25G76,
     loader_rows: None,
     loader_required: false,
@@ -3385,6 +3392,7 @@ pub(crate) const J700_26B123: Board = Board {
     host_only_render_kicks: false,
     compute_channels: 1,
     j813_forms: true,
+    secondary_first: false,
     region_c_source: RootProfile::J700G17P,
     loader_rows: Some(&J700_LOADER_ROWS),
     loader_required: true,
@@ -5227,6 +5235,14 @@ mod j700_26b123_tests {
         assert_eq!(J700_26B123.graph.state_grids, COMMON26B123_GRAPH.state_grids);
         assert!(J700_26B123.j813_forms());
         assert!(!J714.j813_forms() && J813.j813_forms() && J813_26B123.j813_forms());
+    }
+
+    #[test]
+    fn m5_boot_order_is_independent_of_register_forms() {
+        assert!(J700_26B123.j813_forms() && !J700_26B123.secondary_first);
+        assert!(J813.secondary_first && J813_26B123.secondary_first);
+        assert!(J704.secondary_first && J704_26B123.secondary_first);
+        assert!(!J714.secondary_first && !J716C.secondary_first && !J775D.secondary_first);
     }
 
     #[test]

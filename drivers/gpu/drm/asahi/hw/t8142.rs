@@ -88,7 +88,10 @@ const BASE: Config = Config {
     // TEST: the sleep's commit stops the firmware and a real wake restarts it warm, as on
     // T8140. Not yet run through a real sleep on the J813.
     sleep_restart: true,
-    hib_keep_clients: false,
+    // A cold hibernation restore keeps the clients' VMs and builds each queue again before its
+    // next submission, as on T6040. Losing them left the compositor on a VM with a sticky error:
+    // a new GL context reuses that VM, so the screen stayed black.
+    hib_keep_clients: true,
     ..PROBE
 };
 

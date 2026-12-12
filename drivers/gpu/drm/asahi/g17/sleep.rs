@@ -60,6 +60,22 @@ unsafe extern "C" {
     ) -> *mut core::ffi::c_void;
     fn asahi_g17_commit_finish(commit: *mut core::ffi::c_void, saved: *mut u32) -> bool;
     fn asahi_g17_commit_stops_firmware() -> bool;
+    fn asahi_j813_power_on_gfx() -> core::ffi::c_int;
+}
+
+/// Whether this kernel was restored by another boot, which reset the GPU's coprocessors: not a
+/// test_resume, where the kernel that wrote the image loads it again and the firmware never
+/// stopped. A missing record counts as another boot.
+fn hib_restored_cold() -> bool {
+    #[cfg(CONFIG_HIBERNATION)]
+    {
+        // SAFETY: Reads the hibernation core's record of the last restore.
+        unsafe { bindings::pm_hibernate_restored_cold() != 0 }
+    }
+    #[cfg(not(CONFIG_HIBERNATION))]
+    {
+        true
+    }
 }
 
 kernel::sync::global_lock! {
@@ -963,6 +979,153 @@ impl Firmware {
         );
         Ok(())
     }
+
+    /// [`Self::hib_cold_boot`] for the M5, whose firmware starts as `Gpu::boot_m5` starts it at
+    /// the probe: both roles boot and build their kernel root and kernel-window table again,
+    /// the host links its own tables back under them, the graph is encoded again into the same
+    /// objects, and each role gets its InitData and POWER_ON_DONE. Where `hib_keep_clients` is
+    /// set the clients' VMs carry over and each queue is built again on its VM; otherwise each
+    /// client sees a lost device and starts again.
+    fn hib_cold_boot_m5(
+        &mut self,
+        cfg: &'static super::Config,
+        tables: &mmu::ReservedCopy,
+    ) -> Result {
+        let shared = self.primary.state.shared.clone();
+        let dev = shared.dev.clone();
+        let at = |step: &'static str| {
+            let dev = dev.clone();
+            move |e: &Error| {
+                dev_err!(dev.as_ref(), "M5 GPU cold boot failed at {}: {:?}\n", step, e)
+            }
+        };
+        let drm = (*shared.drm.lock()).clone().ok_or(ENODEV)?;
+        let board = cfg.m5.ok_or(EINVAL)?;
+        let t0 = super::now_ns();
+
+        // Everything that can fail without the hardware first.
+        let rings = super::channel::Rings::new(
+            shared.variant.graph,
+            shared.variant.telemetry_protocol,
+            shared.max_pstate,
+        ).inspect_err(at("rings"))?;
+        let port = super::port::Port::new(
+            self.port.take_demand(),
+            shared.feed.clone(),
+        ).inspect_err(at("port"))?;
+        self.uat.restore_reserved(tables).inspect_err(at("tables"))?;
+        let tables_ns = super::now_ns().saturating_sub(t0);
+
+        self.recovery = super::recovery::State::with_forgive_limit(
+            super::pairs::render_depth_for_device(shared.variant.m5_commands),
+        );
+        self.hold = super::power::Hold::new();
+        self.registration_power_release_pending = false;
+        // Nothing the firmware held before the image is in flight any more, and no pre-image
+        // queue talks to the new firmware: their slots and QIDs go, their rings are released.
+        self.finish_stopped_queues();
+        self.queues.retire_for_cold_boot();
+        self.render_rings.release_for_cold_boot();
+        // No tiling kick waits for a fragment kick the new firmware never ran.
+        super::queue::render::clear_cross_pair_order();
+        let retire_ns = super::now_ns().saturating_sub(t0);
+
+        if cfg.hib_keep_clients {
+            self.uat.outlive_client_contexts();
+        } else {
+            self.uat.outlive_client_vms();
+        }
+        self.render_ids.reset_to_probe();
+        shared.renders.notify();
+
+        shared.forget_port();
+        // The earlier port and rings go once the firmware runs again.
+        let _earlier = (
+            core::mem::replace(&mut self.port, port),
+            core::mem::replace(&mut self.rings, rings),
+        );
+        // The firmware samples the context table when it starts: no outlived client's slot.
+        self.uat.reset_outlived_contexts();
+        let contexts_ns = super::now_ns().saturating_sub(t0);
+
+        // The firmware starts at its own effort and budget, as at the probe.
+        self.direct_idle = super::power::DirectIdle::new();
+        self.effort = super::power::Effort::new();
+        self.governor = super::thermal::Governor::new();
+        shared.set_full_effort_published(false);
+        for role in [Role::Secondary, Role::Primary] {
+            let coprocessor = self.coprocessor(role)?;
+            coprocessor.state.rearm_for_cold_boot();
+            coprocessor.rtkit.with(|rtkit| rtkit.reinit()).inspect_err(at("rtkit reinit"))?;
+        }
+        let rtkit_ns = super::now_ns().saturating_sub(t0);
+
+        self.raise().inspect_err(at("raise"))?;
+        self.bridge(true).inspect_err(at("bridge"))?;
+        self.auto_on().inspect_err(at("auto on"))?;
+        self.request(true);
+        if board.secondary_first {
+            // The boot that loaded the image left the GFX domain in automatic mode with
+            // nothing powered, as at a cold boot: power it on as the probe does.
+            // SAFETY: The helper only ioremaps and pokes the T8142 PMGR GPU power-state register.
+            kernel::error::to_result(unsafe { asahi_j813_power_on_gfx() })
+                .inspect_err(at("GFX power"))?;
+            self.bridge.regs.set_m5_start_control().inspect_err(at("start control"))?;
+        }
+        self.boot_m5_roles(board, &at)?;
+
+        // Both roles built their kernel root and kernel-window table again.
+        self.uat.invalidate_reserved_tables();
+        let root_entries = self.uat.adopt_firmware_root_entries().inspect_err(at("adopt"))?;
+        let relinked = self.uat.restore_kernel_links(tables).inspect_err(at("relink"))?;
+        // Leaves on VA the allocator holds free: a restore finds hundreds of them. Nothing owns
+        // them, so nothing would ever unmap them, and a new kernel object placed on one is
+        // refused (prepare_map's EBUSY for a fresh client). Clear them before the graph and the
+        // new queues are mapped, as the G17P cold boot does.
+        let (stray, first_stray) = self.uat.kernel_dynamic_holes(true).inspect_err(at("holes"))?;
+        if stray != 0 {
+            dev_warn!(
+                shared.dev.as_ref(),
+                "M5 GPU cold boot: cleared {} untracked kernel-window leaves, first {:?}\n",
+                stray,
+                first_stray
+            );
+        }
+        self.init.reencode_m5_for_cold_boot().inspect_err(at("graph"))?;
+        self.init.reseed_stamps().inspect_err(at("stamps"))?;
+
+        let mailbox: *const super::Mailbox = &*self.primary.rtkit;
+        self.port.attach(
+            self.init.port_views(mailbox)?,
+            self.bridge.regs.clone(),
+            shared.variant.registration,
+        ).inspect_err(at("attach"))?;
+        self.uat.confirm_firmware_root_entries(root_entries).inspect_err(at("confirm"))?;
+        self.uat.mirror_secondary_root().inspect_err(at("mirror"))?;
+        self.init_m5_roles(board, &at)?;
+        let boot_ns = super::now_ns().saturating_sub(t0);
+        self.primary.notify(super::MSG_POWER_ON_DONE)?;
+        self.secondary.as_ref().ok_or(EINVAL)?.notify(super::MSG_POWER_ON_DONE)?;
+        super::Gpu::wait_for_opening(&drm, &self.init, &self.primary, self.secondary.as_ref())
+            .inspect_err(at("opening"))?;
+        let opening_ns = super::now_ns().saturating_sub(t0);
+
+        shared
+            .port
+            .store(Arc::as_ptr(&self.port).cast_mut(), Ordering::Release);
+        dev_info!(
+            shared.dev.as_ref(),
+            "M5 GPU cold-boot steps: tables {} us, retire {} us, contexts {} us, rtkit {} us, firmware up {} us, opening {} us; {} kernel links re-attached\n",
+            tables_ns / 1000,
+            retire_ns.saturating_sub(tables_ns) / 1000,
+            contexts_ns.saturating_sub(retire_ns) / 1000,
+            rtkit_ns.saturating_sub(contexts_ns) / 1000,
+            boot_ns.saturating_sub(rtkit_ns) / 1000,
+            opening_ns.saturating_sub(boot_ns) / 1000,
+            relinked
+        );
+        Ok(())
+    }
 }
 
 impl Shared {
@@ -977,7 +1140,7 @@ impl Shared {
     /// image. The firmware stays running, idle: once a kernel started it, it doesn't start again
     /// before a reboot, and every hibernation goes on in this kernel after the image is taken.
     /// A refusal changes nothing; a device already lost has nothing to carry and doesn't refuse.
-    fn hib_freeze(self: &Arc<Self>, tables: mmu::ReservedCopy) -> Result {
+    fn hib_freeze(self: &Arc<Self>, mut tables: mmu::ReservedCopy) -> Result {
         if self.sleeping() {
             return Err(EBUSY);
         }
@@ -996,6 +1159,10 @@ impl Shared {
                 let firmware = (*state).as_deref_mut().ok_or(ENODEV)?;
                 if !firmware.sleep_quiet(super::now_ns())? {
                     return Err(EBUSY);
+                }
+                // M5: nothing maps into the kernel window any more, so its links are final.
+                if firmware.uat.is_m5() {
+                    firmware.uat.snapshot_kernel_links(&mut tables)?;
                 }
                 firmware.hib = Some(tables);
                 Ok(())
@@ -1041,12 +1208,33 @@ impl Shared {
         if !self.sleeping() {
             return;
         }
+        // M5 test_resume: this kernel loaded its own image and the firmware never stopped, so
+        // nothing boots it again: publication reopens as after a thaw.
+        if cfg.profile.is_m5() && !hib_restored_cold() {
+            let carried = match (*self.state.lock()).as_deref_mut() {
+                Some(firmware) => firmware.hib.take().is_some(),
+                None => false,
+            };
+            dev_info!(
+                self.dev.as_ref(),
+                "GPU image restored in place: the firmware kept running, publication reopens\n"
+            );
+            if carried {
+                self.sleep_cancel(false);
+            }
+            return;
+        }
         let started = super::now_ns();
         let result = match (*self.state.lock()).as_deref_mut() {
             Some(firmware) if !self.crashed.load(Ordering::Acquire) => match firmware.hib.take() {
                 Some(tables) => {
                     firmware.hib_forget_running();
-                    firmware.hib_cold_boot(cfg, &tables).inspect_err(|_| {
+                    let booted = if cfg.profile.is_m5() {
+                        firmware.hib_cold_boot_m5(cfg, &tables)
+                    } else {
+                        firmware.hib_cold_boot(cfg, &tables)
+                    };
+                    booted.inspect_err(|_| {
                         // Leave nothing running for a device that is lost. The domain stays as
                         // it is: the PMP runs, and reads the GPU's registers.
                         if let Some(secondary) = firmware.secondary.as_mut() {
@@ -1093,9 +1281,7 @@ impl super::Gpu {
     /// restarts after a sleep, where the stop isn't left to the sleep's last steps.
     fn hib_boots_again(&self) -> bool {
         // SAFETY: Reads the sleep driver's state: true where the commit stops the firmware.
-        self.cfg.sleep_restart
-            && !self.cfg.profile.is_m5()
-            && !unsafe { asahi_g17_commit_stops_firmware() }
+        self.cfg.sleep_restart && !unsafe { asahi_g17_commit_stops_firmware() }
     }
 }
 

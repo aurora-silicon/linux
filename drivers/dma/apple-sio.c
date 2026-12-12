@@ -3529,7 +3529,7 @@ static __maybe_unused int sio_hib_freeze(struct device *dev)
 			return -EBUSY;
 		}
 	}
-	if (!pm_hibernate_is_loading())
+	if (!pm_hibernate_is_loading() || pm_hibernate_is_loading_own_image())
 		return sio_system_suspend(dev);
 
 	ret = pm_runtime_resume_and_get(dev);
@@ -3558,6 +3558,10 @@ static __maybe_unused int sio_restore(struct device *dev)
 {
 	struct sio_data *sio = dev_get_drvdata(dev);
 	int ret;
+
+	/* test_resume: frozen as for an image of its own (sio_hib_freeze()); thawed the same way. */
+	if (pm_hibernate_restored_in_place())
+		return sio_system_resume(dev);
 
 	WRITE_ONCE(sio->rpm_stopped, false);
 	WRITE_ONCE(sio->rtk_unavailable, false);

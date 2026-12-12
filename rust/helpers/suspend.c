@@ -27,4 +27,14 @@ __rust_helper bool rust_helper_pm_hibernate_is_restored(void)
 {
 	return pm_hibernate_is_restored();
 }
+
+__rust_helper bool rust_helper_pm_hibernate_is_loading_own_image(void)
+{
+	return pm_hibernate_is_loading_own_image();
+}
+
+__rust_helper bool rust_helper_pm_hibernate_restored_in_place(void)
+{
+	return pm_hibernate_restored_in_place();
+}
 #endif

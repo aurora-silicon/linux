@@ -14,6 +14,7 @@
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
 #include <linux/pm_wakeup.h>
+#include <linux/soc/apple/aura-hibernate.h>
 #include <linux/soc/apple/rtkit.h>
 #include <linux/soc/apple/rtkit-helper.h>
 #include <linux/soc/apple/sleep.h>
@@ -142,7 +143,10 @@ static int apple_rtkit_helper_shmem_setup(void *cookie, struct apple_rtkit_shmem
 
 static void apple_rtkit_helper_shmem_destroy(void *cookie, struct apple_rtkit_shmem *bfr)
 {
-	// no-op
+	struct apple_rtkit_helper *helper = cookie;
+
+	if (!helper->adopted && !bfr->is_mapped && bfr->buffer)
+		dma_free_coherent(helper->dev, bfr->size, bfr->buffer, bfr->iova);
 }
 
 static const struct apple_rtkit_ops apple_rtkit_helper_ops = {
@@ -782,7 +786,16 @@ static int apple_rtkit_helper_restore_own(struct apple_rtkit_helper *helper)
 				 ret);
 		} else {
 			helper->halted_underneath = true;
-			dev_dbg(dev, "resume from disk: self-started RTKit session left for a reload\n");
+			if (pm_hibernate_restored_cold()) {
+				ret = aura_hibernate_reprobe_after_thaw(dev);
+				if (ret)
+					dev_warn(dev, "resume from disk: co-processor halted, restart not queued (%d)\n",
+						 ret);
+				else
+					dev_info(dev, "resume from disk: co-processor halted (cold boot), restarting once tasks thaw\n");
+			} else {
+				dev_dbg(dev, "resume from disk: self-started RTKit session left for a reload\n");
+			}
 		}
 		return 0;
 	}

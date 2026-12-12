@@ -3405,9 +3405,22 @@ static int apple_dart_check_fw_map(struct apple_dart_domain *domain, u64 dva,
 
 		if (!dart->fw_handoff && !dart->fw_mirror)
 			continue;
-		/* Its live roots are the loader's until the deferred restore. */
+		/*
+		 * Its live roots are the loader's until the deferred restore, and
+		 * nothing of ours is published into them meanwhile (the flush skips
+		 * it; the block is powered down, so nothing walks them either).
+		 * The restore re-reads the roots and republishes the whole page
+		 * table in adopt mode (apple_dart_publish_root()): a slot of ours
+		 * that the loader's root also fills keeps the loader's leaf only
+		 * when that leaf translates every page we mapped there the same
+		 * way, and is otherwise taken over by ours. So a mapping accepted
+		 * now is never left behind a firmware leaf. Refusing it instead
+		 * failed every mapping of a domain shared with an external display
+		 * that did not come up after a resume from disk (the compositor
+		 * could not import a buffer).
+		 */
 		if (apple_dart_restore_deferred(dart))
-			return -EBUSY;
+			continue;
 		spin_lock_irqsave(&dart->lock, flags);
 		for (off = 0; off < size; off += dart->pgsize) {
 			u64 addr = dva + off;
@@ -3756,12 +3769,19 @@ static int apple_dart_map_pages(struct iommu_domain *domain, unsigned long iova,
 	int gate;
 
 	gate = dart ? apple_dart_sleep_writer_get(dart) : 0;
-	if (gate < 0)
+	if (gate < 0) {
+		dev_warn_ratelimited(dart->dev, "map of %zu pages at %#lx refused by the sleep gate: %d\n",
+				     pgcount, iova, gate);
 		return gate;
+	}
 	result = apple_dart_map_pages_v27(domain, iova, paddr, pgsize, pgcount,
 						prot, gfp, mapped);
 	if (dart)
 		apple_dart_sleep_writer_put(dart, gate);
+	/* The DMA layer reports most map errors as -EINVAL: name the real one. */
+	if (result && result != -EAGAIN && dart)
+		dev_warn_ratelimited(dart->dev, "map of %zu pages at %#lx failed: %d\n",
+				     pgcount, iova, result);
 	return result;
 }
 
@@ -9226,6 +9246,18 @@ static int apple_dart_restore(struct device *dev)
 	int ret;
 
 	/*
+	 * test_resume (no boot): the roots are still the ones the image
+	 * describes and the consumers' firmware kept running through them.
+	 * Re-importing would clear and republish live page tables under a
+	 * display that scans out through them (hangs the restore). Do what
+	 * .thaw does.
+	 */
+	if (pm_hibernate_restored_in_place()) {
+		WRITE_ONCE(dart->restore_pending, false);
+		return apple_dart_system_resume(dev);
+	}
+
+	/*
 	 * No register of a block its consumer took down can be read before it
 	 * is up. Locked display and PMP DARTs also defer: the boot loader
 	 * still owns those roots until the consumer's power-up. A reimport
@@ -9276,6 +9308,11 @@ int apple_dart_display_restore(struct device *dev)
 	if (!dart->restore_pending)
 		return 0;
 	WRITE_ONCE(dart->restore_pending, false);
+	/*
+	 * The restoring boot's loader ran the display with its streams on and the
+	 * protection set: whatever the image recorded of an earlier flush is stale.
+	 */
+	dart->sleep_flushed = false;
 	{
 		ktime_t adopt_start = ktime_get();
 
@@ -9799,6 +9836,25 @@ int apple_dart_gapf_ready(struct device *dev)
 EXPORT_SYMBOL_GPL(apple_dart_gapf_ready);
 
 /*
+ * 1 when the protection bit reads set, 0 when clear, -ENODEV without a slice or
+ * PS write-disable word. @word gets the whole word, for a report.
+ */
+int apple_dart_gapf_state(struct device *dev, u32 *word)
+{
+	struct apple_dart *dart = dev ? dev_get_drvdata(dev) : NULL;
+	u32 val;
+
+	if (!dart || !dart->gapf)
+		return -ENODEV;
+	val = readl(dart->gapf);
+	if (word)
+		*word = val;
+
+	return !!(val & dart->gapf_protect);
+}
+EXPORT_SYMBOL_GPL(apple_dart_gapf_state);
+
+/*
  * T8020-type display DARTs, around their DCP's power-down. On the M1 both of them are
  * in the DCP's CPU domain and share one interrupt, so from the power-down to the
  * power-up neither is read (host_off), and maps go to memory only (display_dark).
@@ -10166,8 +10222,13 @@ int apple_dart_display_streams(struct device *dev, u32 streams, bool on, bool fl
 		return 0;
 	}
 
+	/*
+	 * Flushed already, but the protection may be back on without a stream-on in
+	 * between: the boot loader of a resume from disk sets it again under the
+	 * image's flushed state. The CPU word written next would be dropped.
+	 */
 	if (flush && dart->sleep_flushed)
-		return 0;
+		return apple_dart_gapf_ready(dev);
 
 	ret = apple_dart_display_dark_enter(dart);
 	if (ret)

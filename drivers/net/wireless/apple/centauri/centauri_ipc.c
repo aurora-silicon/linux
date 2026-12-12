@@ -671,10 +671,27 @@ bool centauri_beta_running(struct centauri *c)
  * register returns after the function's earlier posted writes, and the wait
  * covers its requests still in flight.
  */
+static bool centauri_func_present(struct pci_dev *pdev)
+{
+	u16 vendor;
+
+	/*
+	 * After a cold hibernation restore the N1 is already back in its
+	 * single-function ROM personality, so secondary functions (1 and 2)
+	 * return all-ones on config reads until the chip is re-booted.
+	 */
+	if (!PCI_FUNC(pdev->devfn))
+		return true;
+	return !pci_read_config_word(pdev, PCI_VENDOR_ID, &vendor) &&
+	       vendor == PCI_VENDOR_ID_APPLE;
+}
+
 bool centauri_stop_dma(struct pci_dev *pdev)
 {
 	u16 command;
 
+	if (!centauri_func_present(pdev))
+		return true;
 	pci_clear_master(pdev);
 	if (pci_read_config_word(pdev, PCI_COMMAND, &command) ||
 	    (command & PCI_COMMAND_MASTER))
@@ -701,7 +718,7 @@ bool centauri_stop_ipc(struct centauri *c)
 			free_vectors(c, i);
 	centauri_wifi_unregister(c);
 	for (i = 0; i < 3; i++) {
-		if (!ipc->function[i])
+		if (!ipc->function[i] || !centauri_func_present(ipc->function[i]))
 			continue;
 		cap = pci_find_capability(ipc->function[i], PCI_CAP_ID_MSI);
 		if (cap) {

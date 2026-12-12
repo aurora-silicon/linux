@@ -185,8 +185,19 @@ static u64 hibernate_boot_layout(void)
 			continue;
 		hwid = of_get_cpu_hwid(np, 0);
 		kept = hibernate_platform_pfn_nosave(PHYS_PFN(rel));
+		/*
+		 * Where the platform's boot loader moves its spin table with the
+		 * boot object (lay.have_base), only whether a CPU has a release
+		 * address counts, and that this boot keeps it out of the image.
+		 * The restored kernel never writes the image's release addresses
+		 * (cpu_prepare runs once, at boot; after a restore its CPUs come
+		 * from the boot kernel's pen or the platform's power-on), and
+		 * aura places the spin table and the mailbox independently, so
+		 * their distance can change between two boots, which would refuse
+		 * a valid image.
+		 */
 		if (lay.have_base)
-			rel -= lay.base;
+			rel = !!rel;
 		h = arm64_hibernate_layout_mix(h, &hwid, sizeof(hwid));
 		h = arm64_hibernate_layout_mix(h, &rel, sizeof(rel));
 		h = arm64_hibernate_layout_mix(h, &kept, sizeof(kept));

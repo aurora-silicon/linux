@@ -2463,8 +2463,44 @@ static int apple_smc_freeze(struct device *dev)
 		return 0;
 	}
 	apple_smc_handed_over = true;
+	/*
+	 * No command reaches the quiesced SMC: one would time out and keep the command lane
+	 * reserved (saved_pending), and every command after it, the restore's key count
+	 * included, would fail with -EBUSY (a sensor read did, and the battery and charge limit
+	 * stayed dead for the rest of the boot). A command now fails at once with -EIO. This
+	 * covers the loading kernel only; the restored kernel's guard is apple_smc_reset_lane().
+	 */
+	mutex_lock(&smc->mutex);
+	smc->boot_stage = APPLE_SMC_QUIESCED;
+	mutex_unlock(&smc->mutex);
 	dev_dbg(dev, "SMC quiesced for the restored kernel\n");
 	return 0;
+}
+
+/*
+ * A new SMC session: nothing of the old session's command lane carries over. A command lost
+ * in the old one (timed out, its reply never to come) keeps the lane reserved there, which is
+ * right within a session and wrong across a firmware restart.
+ */
+static void apple_smc_reset_lane(struct apple_smc *smc)
+{
+	guard(mutex)(&smc->mutex);
+	if (smc->saved_pending || smc->saved_blocked || smc->saved_recovery ||
+	    smc->saved_fault || smc->atomic_pending)
+		dev_info(smc->dev, "new session: dropping the old command lane (pending %d blocked %d recovery %d fault %d atomic %d)\n",
+			 smc->saved_pending, smc->saved_blocked, smc->saved_recovery,
+			 smc->saved_fault, smc->atomic_pending);
+	smp_store_release(&smc->saved_pending, false);
+	smc->saved_blocked = false;
+	smc->saved_recovery = false;
+	smc->saved_scope = false;
+	smc->saved_committed = false;
+	smc->saved_fault = 0;
+	smc->saved_restore_error = 0;
+	smc->atomic_pending = false;
+	smc->ap_notified = false;
+	/* Until the wake's INITIALIZE: a command in between would reserve the lane again. */
+	smc->boot_stage = APPLE_SMC_BOOTING;
 }
 
 static int apple_smc_restore(struct device *dev)
@@ -2476,6 +2512,7 @@ static int apple_smc_restore(struct device *dev)
 	 * The RTKit bookkeeping restored from the image still marks the session running, in which
 	 * state a wake is refused: back to the state probe starts from first.
 	 */
+	apple_smc_reset_lane(smc);
 	ret = apple_rtkit_reinit(smc->rtk);
 	if (ret)
 		return dev_err_probe(dev, ret, "Failed to reinit RTKit on restore");

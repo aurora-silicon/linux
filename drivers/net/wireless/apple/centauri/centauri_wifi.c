@@ -5208,10 +5208,18 @@ static int alpha_transport_state(struct centauri_wifi *wifi, bool asleep,
 	dma_rmb();
 	if (readl(wifi->a.bar + 8) != 2)
 		ret = -EIO;
-	dev_dbg(&wifi->control->pdev->dev,
-		"Alpha ACIPC host %s: ret=%d status=%u exec=%u ipc=%u\n",
-		asleep ? "sleep" : "wake", ret, status,
-		readl(wifi->a.bar + 8), readl(wifi->a.bar + 0xc));
+	if (ret)
+		/* KUnit's fixture has no PCI device behind the control function. */
+		dev_warn(wifi->control && wifi->control->pdev ?
+			 &wifi->control->pdev->dev : NULL,
+			 "Alpha ACIPC host %s failed: ret=%d status=%u exec=%u ipc=%u\n",
+			 asleep ? "sleep" : "wake", ret, status,
+			 readl(wifi->a.bar + 8), readl(wifi->a.bar + 0xc));
+	else
+		dev_dbg(&wifi->control->pdev->dev,
+			"Alpha ACIPC host %s: status=%u exec=%u ipc=%u\n",
+			asleep ? "sleep" : "wake", status,
+			readl(wifi->a.bar + 8), readl(wifi->a.bar + 0xc));
 	return ret;
 }
 
@@ -5357,7 +5365,7 @@ int centauri_wifi_resume(struct centauri *c)
 	return ret;
 }
 
-static int centauri_wifi_suspend_alpha(struct centauri *c)
+static int centauri_wifi_quiesce(struct centauri *c, bool allow_connected)
 {
 	struct centauri_wifi *wifi = c->wifi;
 	bool request_recovery = false;
@@ -5366,9 +5374,11 @@ static int centauri_wifi_suspend_alpha(struct centauri *c)
 	const char *recovery_why = NULL;
 	int ret, restore;
 
+	if (!wifi)
+		return 0;
 	mutex_lock(&wifi->lock);
-	if (wifi->transport_paused || wifi->pm_failed || wifi->connected ||
-	    wifi->connecting || wifi->disconnect_pending || READ_ONCE(wifi->stopping)) {
+	if (wifi->transport_paused || wifi->pm_failed || READ_ONCE(wifi->stopping) ||
+	    (!allow_connected && (wifi->connected || wifi->connecting || wifi->disconnect_pending))) {
 		mutex_unlock(&wifi->lock);
 		return -EBUSY;
 	}
@@ -5381,9 +5391,10 @@ static int centauri_wifi_suspend_alpha(struct centauri *c)
 		mutex_unlock(&wifi->lock);
 		cancel_scan(wifi);
 		mutex_lock(&wifi->lock);
-		if (wifi->transport_paused || wifi->pm_failed || wifi->connected ||
-		    wifi->connecting || wifi->scan_request || wifi->disconnect_pending ||
-		    READ_ONCE(wifi->stopping)) {
+		if (wifi->transport_paused || wifi->pm_failed || wifi->scan_request ||
+		    READ_ONCE(wifi->stopping) ||
+		    (!allow_connected && (wifi->connected || wifi->connecting ||
+					  wifi->disconnect_pending))) {
 			mutex_unlock(&wifi->lock);
 			return -EBUSY;
 		}
@@ -5435,6 +5446,11 @@ static int centauri_wifi_suspend_alpha(struct centauri *c)
 	return ret;
 }
 
+static int centauri_wifi_suspend_alpha(struct centauri *c)
+{
+	return centauri_wifi_quiesce(c, false);
+}
+
 int centauri_wifi_suspend(struct centauri *c)
 {
 	/*
@@ -5446,6 +5462,32 @@ int centauri_wifi_suspend(struct centauri *c)
 	if (!c->wifi || !pm_suspend_via_firmware())
 		return 0;
 	return centauri_wifi_suspend_alpha(c);
+}
+
+int centauri_wifi_freeze(struct centauri *c)
+{
+	return centauri_wifi_quiesce(c, true);
+}
+
+/*
+ * After a cold hibernation restore, the boot loader reset the N1 chip into its
+ * ROM personality. Keep the Wi-Fi transport paused without touching the stale
+ * DMA rings until centauri_recover() frees them and re-boots the chip.
+ */
+void centauri_wifi_hib_quiesce_cold(struct centauri *c)
+{
+	struct centauri_wifi *wifi = c->wifi;
+
+	if (!wifi)
+		return;
+	mutex_lock(&wifi->lock);
+	mutex_lock(&wifi->fwlog_lock);
+	WRITE_ONCE(wifi->transport_paused, true);
+	mutex_unlock(&wifi->fwlog_lock);
+	wifi->host_sleep_sent = false;
+	wifi->transport_sleep_sent = false;
+	mutex_unlock(&wifi->lock);
+	netif_tx_disable(wifi->netdev);
 }
 
 void centauri_wifi_unregister(struct centauri *c)

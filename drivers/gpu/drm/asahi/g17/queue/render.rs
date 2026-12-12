@@ -937,6 +937,14 @@ fn release_task_order() {
     LAST_TASK_FRAGMENT.store(0, core::sync::atomic::Ordering::Release);
 }
 
+/// After the firmware booted afresh (a cold boot on a restored hibernation image): the recorded
+/// fragment kicks belong to the firmware that ran before and never complete on the new one, so
+/// no tiling kick may wait for them.
+pub(crate) fn clear_cross_pair_order() {
+    LAST_FRAGMENT.store(0, core::sync::atomic::Ordering::Release);
+    LAST_TASK_FRAGMENT.store(0, core::sync::atomic::Ordering::Release);
+}
+
 /// Whether `packet` is a render with an API task stage.
 fn packet_uses_task(packet: &Packet) -> bool {
     matches!(&packet.command, Validated::Render { resources: Some(programs), .. } if programs.uses_task())

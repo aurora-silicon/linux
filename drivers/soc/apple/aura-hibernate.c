@@ -438,6 +438,9 @@ out:
 }
 EXPORT_SYMBOL_GPL(aura_hibernate_boot_fw_regions);
 
+/* Ordered: a supplier (MTP's rtkit-helper) probes again before its consumer (dockchannel-hid). */
+static struct workqueue_struct *aura_reprobe_wq;
+
 struct aura_hibernate_reprobe {
 	struct work_struct work;
 	struct device *dev;
@@ -473,7 +476,7 @@ int aura_hibernate_reprobe_after_thaw(struct device *dev)
 		return -ENOMEM;
 	INIT_WORK(&rp->work, aura_hibernate_reprobe_work);
 	rp->dev = get_device(dev);
-	queue_work(system_freezable_wq, &rp->work);
+	queue_work(aura_reprobe_wq ?: system_freezable_wq, &rp->work);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(aura_hibernate_reprobe_after_thaw);
@@ -489,6 +492,8 @@ static int __init aura_hibernate_init(void)
 
 	if (!of_machine_is_compatible("apple,arm-platform"))
 		return 0;
+
+	aura_reprobe_wq = alloc_ordered_workqueue("aura_hib_reprobe", WQ_FREEZABLE);
 
 	hibernation_set_platform_check(aura_hibernate_blocked,
 				       "coprocessor firmware state is not restored from an image");

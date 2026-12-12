@@ -100,6 +100,11 @@ struct apple_pmgr_ps {
 	u32 reset_time_us;
 	/* Off in genpd but on in hardware as the system slept: someone else raised it. */
 	bool sleep_raised_by_other;
+	/*
+	 * Off in genpd but on in hardware at a restore from disk: the boot that loaded
+	 * the image left it on, and no consumer in this kernel holds it.
+	 */
+	bool restore_stray;
 	/* That domain's target as the system slept. */
 	u32 sleep_target;
 	/*
@@ -411,6 +416,8 @@ static int apple_pmgr_ps_power_on(struct generic_pm_domain *genpd)
 	if (ps->inherited_on)
 		return apple_pmgr_ps_check_inherited(ps);
 
+	/* A consumer took it: no longer the loading boot's leftover. */
+	ps->restore_stray = false;
 	ret = apple_pmgr_ps_set(genpd, APPLE_PMGR_PS_ACTIVE,
 				!ps->no_auto_enable && !ps->no_auto_pm);
 	if (ret && !ps->system_sleep)
@@ -636,15 +643,10 @@ static int apple_pmgr_ps_resume_early(struct device *dev)
 	return 0;
 }
 
-/* T8140's always-on PMGR, the block the AOP shares */
-#define APPLE_PMGR_T8140_AON_BASE 0x308280000ULL
-
+/* In the always-on PMGR, the block the AOP shares (T8140 "mini", T8142 "nub"). */
 static bool apple_pmgr_ps_in_aon(struct device_node *node)
 {
-	struct resource res;
-
-	return node->parent && !of_address_to_resource(node->parent, 0, &res) &&
-	       res.start == APPLE_PMGR_T8140_AON_BASE;
+	return node->parent && of_property_read_bool(node->parent, "apple,aon-pmgr");
 }
 
 /*
@@ -672,12 +674,17 @@ static int apple_pmgr_ps_suspend_noirq(struct device *dev)
 		 * doesn't touch it after the wake. Not in the always-on PMGR, whose
 		 * words the AOP raises for itself.
 		 */
-		if (ps->macos_lower && ps->genpd.status == GENPD_STATE_OFF &&
+		if ((ps->macos_lower || ps->restore_stray) &&
+		    ps->genpd.status == GENPD_STATE_OFF &&
 		    FIELD_GET(APPLE_PMGR_PS_TARGET, reg) && FIELD_GET(APPLE_PMGR_PS_ACTUAL, reg) &&
 		    !apple_pmgr_ps_in_aon(dev->of_node)) {
+			if (ps->restore_stray)
+				dev_info(dev, "PS %s: left on by the boot that loaded the image (%#x): powered off for the sleep\n",
+					 ps->genpd.name, reg);
 			apple_pmgr_ps_set(&ps->genpd, APPLE_PMGR_PS_PWRGATE, false);
 			regmap_read(ps->regmap, ps->offset, &reg);
 		}
+		ps->restore_stray = false;
 		ps->sleep_target = FIELD_GET(APPLE_PMGR_PS_TARGET, reg);
 		ps->sleep_raised_by_other = ps->genpd.status == GENPD_STATE_OFF &&
 					    ps->sleep_target != APPLE_PMGR_PS_PWRGATE;
@@ -784,9 +791,38 @@ static int apple_pmgr_ps_resume_noirq(struct device *dev)
 static int apple_pmgr_ps_restore_noirq(struct device *dev)
 {
 	struct apple_pmgr_ps *ps = dev_get_drvdata(dev);
+	unsigned long flags;
+	u32 reg;
 
-	if (!ps->firmware_owned)
-		apple_pmgr_ps_resync(dev, false);
+	if (ps->firmware_owned)
+		return 0;
+	apple_pmgr_ps_resync(dev, false);
+
+	/*
+	 * One genpd has off and the loading boot left on (J815: isp_dprx) stays on
+	 * through this session, and a later system sleep commits with it up: macOS has
+	 * it off there, and the J815 sleep after a resume from disk ended at the
+	 * watchdog. Noted here, before any consumer runs; the next system sleep
+	 * finishes the power-off (apple_pmgr_ps_suspend_noirq()), unless a consumer
+	 * has taken the domain by then.
+	 */
+	ps->restore_stray = false;
+	/*
+	 * Leaves only: a parent left on (isp_sys) may carry its firmware's own children,
+	 * which no Linux node describes; the normal sleep goes ahead with it on.
+	 */
+	if (!pm_hibernate_restored_cold() || ps->inherited_on || ps->auto_managed ||
+	    ps->sleep_driver_owned || !list_empty(&ps->genpd.parent_links) ||
+	    apple_pmgr_ps_in_aon(dev->of_node))
+		return 0;
+	spin_lock_irqsave(&ps->genpd.slock, flags);
+	if (ps->genpd.status == GENPD_STATE_OFF && !regmap_read(ps->regmap, ps->offset, &reg) &&
+	    FIELD_GET(APPLE_PMGR_PS_TARGET, reg) && FIELD_GET(APPLE_PMGR_PS_ACTUAL, reg))
+		ps->restore_stray = true;
+	spin_unlock_irqrestore(&ps->genpd.slock, flags);
+	if (ps->restore_stray)
+		dev_info(dev, "PS %s: off for genpd but left on by the loading boot (%#x)\n",
+			 ps->genpd.name, reg);
 
 	return 0;
 }

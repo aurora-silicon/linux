@@ -3900,6 +3900,12 @@ unsafe extern "C" fn aop_freeze(dev: *mut bindings::device) -> c_int {
     if !unsafe { bindings::apple_rtkit_hib_restoring() } {
         return 0;
     }
+    // test_resume: this kernel is the restored one and its restore is in place; the
+    // firmware keeps its session as across a plain freeze.
+    // SAFETY: only reads flags.
+    if unsafe { bindings::pm_hibernate_is_loading_own_image() } {
+        return 0;
+    }
     // SAFETY: by this function's contract.
     unsafe { aop_from_dev(dev) }.quiesce_for_image();
     0
@@ -3923,6 +3929,11 @@ unsafe extern "C" fn aop_freeze(dev: *mut bindings::device) -> c_int {
 unsafe extern "C" fn aop_restore(dev: *mut bindings::device) -> c_int {
     // SAFETY: only reads a flag.
     if !unsafe { bindings::pm_hibernate_is_restored() } {
+        return 0;
+    }
+    // test_resume: no boot, the session went on (aop_freeze() left it); nothing to restart.
+    // SAFETY: only reads flags.
+    if unsafe { bindings::pm_hibernate_restored_in_place() } {
         return 0;
     }
     // SAFETY: by this function's contract.

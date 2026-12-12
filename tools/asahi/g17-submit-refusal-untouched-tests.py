@@ -34,6 +34,7 @@ ignore-queued / queued-enomem / wait-fails-retried inject each fault and must be
 import argparse
 import re
 import sys
+import textwrap
 from pathlib import Path
 
 ASAHI = Path(__file__).resolve().parents[2] / 'drivers/gpu/drm/asahi'
@@ -66,18 +67,14 @@ def sources(mutation):
         files['file.rs'] = files['file.rs'].replace(
             '                guard.queue.fail_admission(syncs, data.in_sync_count as usize, error);\n', '', 1)
     elif mutation == 'rebuild-after-admission':
-        rebuild = ('            if let Err(e) = guard.rebuild_if_needed(reg_data, file.inner().usage.clone()) {\n'
-                   '                guard.return_cmdbuf(cmdbuf);\n'
-                   '                return Err(e);\n'
-                   '            }\n')
         text = files['file.rs']
-        assert rebuild in text
-        text = text.replace(rebuild, '', 1)
+        # Move the whole match, including its error path, past the admission loop.
+        rebuild = item(text, '            match guard.rebuild_if_needed(') + '\n'
         tail = '        };\n        let ret = guard.queue.submit('
-        assert tail in text
-        files['file.rs'] = text.replace(tail, '        };\n' + rebuild.replace('            ', '        ', 1)
-                                        .replace('\n                ', '\n            ').replace('\n            }', '\n        }')
-                                        + '        let ret = guard.queue.submit(', 1)
+        assert text.count(rebuild) == text.count(tail) == 1
+        text = text.replace(rebuild, '', 1)
+        moved = textwrap.indent(textwrap.dedent(rebuild), '        ')
+        files['file.rs'] = text.replace(tail, '        };\n' + moved + '        let ret = guard.queue.submit(', 1)
     elif mutation == 'no-failure-fallback':
         files['g17/fence.rs'] = files['g17/fence.rs'].replace(
             'let fence = fence.as_ref().unwrap_or(allocation_failure);',

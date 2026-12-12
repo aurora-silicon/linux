@@ -525,6 +525,8 @@ struct apple_isp {
 
 	/* stopped for system sleep, to start again on resume */
 	bool fw_sleep_stopped;
+	/* after a cold resume from disk: boot and stop the firmware once, see apple_isp_restore() */
+	bool fw_restore_cycle;
 	/* restarts a stream that ran across that sleep, see apple_isp_resume() */
 	struct work_struct resume_work;
 
@@ -542,7 +544,8 @@ struct apple_isp {
 	size_t fw_heap_size;
 	/*
 	 * With hw->fw_restart, across a hibernation: the CRC32 of the firmware
-	 * text segment at the freeze. The boot that resumes the image must have
+	 * text segment as the boot loader loaded it (probe, before the first start;
+	 * at the freeze without hw->fw_restore). The boot that resumes the image must have
 	 * loaded the same text again for the firmware to start (apple_isp_restore()).
 	 */
 	u32 fw_text_crc;

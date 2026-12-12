@@ -171,6 +171,12 @@ struct aura_s2r_mailbox {
  * restores the saved value on wake.
  */
 #define AON_WDT_SLEEP		0x2c
+/*
+ * Its no-AWL bit (bit 3): a WD2 run-time route sets it (the watchdog's hibernation backstop wrote
+ * 0x18). No healthy sleep committed with it: the boot leaves 0x10 (commit 0x30); macOS reads 0 and
+ * writes 0x20.
+ */
+#define AON_WDT_NO_AWL		BIT(3)
 
 /* Wake sources: a mask, so 0 enables. Status words are sticky. Where and how many: the SoC. */
 #define WAKE_WORDS		9
@@ -589,6 +595,7 @@ struct apple_sleep_extra_off {
 };
 
 #define SLEEP_EXTRA_OFF_MAX	16
+#define SLEEP_DISP_FW_CHILDREN	8
 
 struct apple_sleep_ops {
 	/* What makes a core's last WFI end in a reset, after its timers are masked */
@@ -699,6 +706,12 @@ struct apple_sleep_soc {
 	 * parents, each restored at the wake only once its parent (0 = root) is on.
 	 */
 	u32 disp_adma[SLEEP_DISPLAYS_MAX];
+	/*
+	 * Each display's domains that only its firmware lowers (no Linux node, no_ps in the
+	 * ADT; 0 ends a list). One still on at the display lowering refuses the sleep:
+	 * sleep_disp_fw_children_check().
+	 */
+	u32 disp_fw_children[SLEEP_DISPLAYS_MAX][SLEEP_DISP_FW_CHILDREN];
 	const struct apple_sleep_extra_off *extra_off;
 	unsigned int nextra_off;
 	/* The clock-protection slice guarding each display's CPU word, 0 if none needs clearing. */
@@ -1265,8 +1278,11 @@ struct apple_sleep {
 	u32 ps_wr_dis_wake[SLEEP_PS_WR_DIS_MAX];
 	u32 ps_wr_dis_cleared;
 	bool ps_wr_dis_read;
+	/* The DCP's write-disable bit was left set and the display lowering cleared it. */
+	bool disp0_wr_dis_cleared;
 	u32 aon_wdt_saved;
 	bool aon_wdt_marked;
+	u32 aon_wdt_stray;
 	/* T8142: each complex's ACC word 0xe440f8 (optional), and what its steps returned */
 	void __iomem *acc_e;
 	void __iomem *acc_p;
@@ -4698,6 +4714,34 @@ static void sleep_dispext_restore(struct apple_sleep *s)
 	}
 }
 
+/*
+ * A display's firmware takes its own pipes down when its driver powers it down, for a
+ * sleep or for idle. One no driver powered down (a USB-C display coprocessor adopted by
+ * the boot that loaded a hibernation image, which the restored kernel can't take over)
+ * leaves them up, and lowering its CPU, front end and system words doesn't take them:
+ * J815's deep sleep then committed with 12 of them on, where every sleep that woke had
+ * none, and ended at the watchdog. Refuse before anything is lowered; the system stays up.
+ */
+static int sleep_disp_fw_children_check(struct apple_sleep *s)
+{
+	const struct apple_sleep_soc *soc = s->soc;
+	int i, k;
+
+	for (i = 0; i < soc->ndisp; i++) {
+		for (k = 0; k < SLEEP_DISP_FW_CHILDREN && soc->disp_fw_children[i][k]; k++) {
+			u32 off = soc->disp_fw_children[i][k], v = readl(s->ps + off);
+
+			if (!FIELD_GET(PS_ACTUAL, v))
+				continue;
+			dev_err(s->dev,
+				"refused: display %d's firmware-lowered domain %#x is on (%#x): no driver powered its firmware down\n",
+				i, off, v);
+			return -EBUSY;
+		}
+	}
+	return 0;
+}
+
 static int sleep_display_off(struct apple_sleep *s)
 {
 	const struct apple_sleep_soc *soc = s->soc;
@@ -4708,6 +4752,9 @@ static int sleep_display_off(struct apple_sleep *s)
 	s->disp_adma_lowered = 0;
 	s->extra_stuck = 0;
 	s->dispext_note = soc->dispext_optional && READ_ONCE(sleep_dispext) ? 1 : 0;
+	ret = sleep_disp_fw_children_check(s);
+	if (ret)
+		return ret;
 	for (j = 0; j < n; j++) {
 		void __iomem *asc;
 
@@ -4757,6 +4804,22 @@ static int sleep_display_off(struct apple_sleep *s)
 					writel(readl(wr) & ~bit, wr);
 					s->dispext_note |= 0x40;
 				}
+			}
+		}
+
+		/*
+		 * The internal DCP's write-disable bit is its DART driver's, released at the
+		 * firmware's stream stop. One still set (the loader of a resume from disk set
+		 * it again) drops the lowering below, and the sleep is refused or never
+		 * reaches its commit: cleared here, as macOS's SPTM clears it.
+		 */
+		if (i == 0 && soc->disp_wr_dis[0][0]) {
+			void __iomem *wr = s->ps + soc->disp_wr_dis[0][0];
+			u32 bit = BIT(soc->disp_wr_dis[0][1]);
+
+			if (readl(wr) & bit) {
+				writel(readl(wr) & ~bit, wr);
+				s->disp0_wr_dis_cleared = true;
 			}
 		}
 
@@ -6788,6 +6851,16 @@ static void sleep_ps_wr_dis_report(struct apple_sleep *s)
 	const struct apple_sleep_ps_wr_dis *e = s->soc->ps_wr_dis;
 	int i;
 
+	if (s->disp0_wr_dis_cleared) {
+		s->disp0_wr_dis_cleared = false;
+		dev_warn(s->dev, "the DCP's PS write-disable bit was still set at the display lowering: cleared\n");
+	}
+	if (s->aon_wdt_stray) {
+		dev_warn(s->dev, "WD2 route had the no-AWL bit (%#x) at the commit (a stopped watchdog left it): cleared\n",
+			 s->aon_wdt_stray);
+		s->aon_wdt_stray = 0;
+	}
+
 	if (!s->ps_wr_dis_read)
 		return;
 	s->ps_wr_dis_read = false;
@@ -6803,6 +6876,9 @@ static void apple_sleep_arm_wd2(struct apple_sleep *s)
 {
 	if (s->soc->aon_wdt_sleep) {
 		s->aon_wdt_saved = readl(s->aon_misc + AON_WDT_SLEEP);
+		/* Drop a stray no-AWL bit (the watchdog re-arms its own route if it runs). */
+		s->aon_wdt_stray = s->aon_wdt_saved & AON_WDT_NO_AWL;
+		s->aon_wdt_saved &= ~AON_WDT_NO_AWL;
 		writel(s->aon_wdt_saved | s->soc->aon_wdt_sleep, s->aon_misc + AON_WDT_SLEEP);
 		s->aon_wdt_marked = true;
 	}
@@ -7528,8 +7604,7 @@ static int apple_sleep_enter_prepare(struct apple_sleep *s)
 	if (s->soc->ops->check) {
 		ret = s->soc->ops->check(s);
 		if (ret) {
-			if (s->soc->regions)
-				dev_info(s->dev, "refused at .enter: %s: %d\n", step, ret);
+			dev_info(s->dev, "refused at .enter: %s: %d\n", step, ret);
 			return ret;
 		}
 	}
@@ -7578,7 +7653,8 @@ static int apple_sleep_enter_prepare(struct apple_sleep *s)
 		ret = -EBUSY;
 		dev_info(s->dev, "test: refused at the last check (refuse_late)\n");
 	}
-	if (ret && s->soc->regions)
+	/* Every SoC: a refusal that names no step can't be told from another. */
+	if (ret)
 		dev_info(s->dev, "refused at .enter: %s: %d\n", step, ret);
 	if (!ret && s->soc->ops->display_stop) {
 		apple_sleep_display_then_gpu(s);
@@ -8447,6 +8523,7 @@ static int apple_sleep_smc_scope_begin(void)
 	 * order: refusal is safe here, before CPUs/IRQs/parked cores go down.
 	 */
 	if (!device_trylock(s->smc.dev)) {
+		dev_info(s->dev, "SMC scope: the SMC device is locked (a bind or unbind in progress)\n");
 		ret = -EBUSY;
 		goto out;
 	}
@@ -8454,6 +8531,7 @@ static int apple_sleep_smc_scope_begin(void)
 	mutex_unlock(&apple_sleep_smc_lock);
 	ret = s->smc.saved_ops->begin(s->smc.data);
 	if (ret) {
+		dev_info(s->dev, "SMC scope: the SMC refused its sleep scope: %d\n", ret);
 		s->smc.held = false;
 		device_unlock(s->smc.dev);
 	}
@@ -8500,7 +8578,7 @@ static int apple_sleep_late_scope_begin(void)
 		step = "ANS reservation";
 		ret = sleep_ans_late_reserve();
 	}
-	if (ret && apple_sleep->soc->regions)
+	if (ret)
 		dev_info(apple_sleep->dev, "refused at .prepare_late: %s: %d\n", step, ret);
 	if (ret) {
 		apple_sleep_smc_scope_end();
@@ -12101,9 +12179,20 @@ static const struct apple_sleep_soc t8142_sleep_soc = {
 	.ndisp = 3,
 	.display_order = { 1, 2, 0 },
 	.dispext_optional = true,
-	.disp_wr_dis = { { 0 }, { 0x17fe8, 15 }, { 0x17fec, 31 } },
+	/* DCP (0x17fdc bit 6): its DART driver's, cleared here only if it was left set. */
+	.disp_wr_dis = { { 0x17fdc, 6 }, { 0x17fe8, 15 }, { 0x17fec, 31 } },
 	/* DISP_ADMA (pmgr base 1 +0x68), DISPEXT0_ADMA, DISPEXT1_ADMA */
 	.disp_adma = { 0x10068, 0x420, 0x3b0 },
+	/*
+	 * DISPEXT0's and DISPEXT1's DBE, DPEXT, GP0, GP1, GPL, PPP and DSC (J815 ADT pmgr
+	 * devices, no_ps; never written in macOS's trace, and off at every J815 Linux
+	 * commit that woke: digest +10 = 0).
+	 */
+	.disp_fw_children = {
+		{ 0 },
+		{ 0x528, 0x530, 0x538, 0x540, 0x548, 0x550, 0x570 },
+		{ 0x4a8, 0x4b0, 0x4b8, 0x4c0, 0x4c8, 0x4d0, 0x558 },
+	},
 	.extra_off = t8142_extra_off,
 	.nextra_off = ARRAY_SIZE(t8142_extra_off),
 	/* E, P (ADT soc-clusters) */

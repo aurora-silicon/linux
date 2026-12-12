@@ -96,7 +96,9 @@ struct magicmouse_sc { struct hid_haptic_device *haptics; bool haptic_button_dow
     int haptic_lock;
     struct magicmouse_haptic_motion haptic_motion;
     struct { bool read; u8 len, body[63]; } fw_click[2];
-    struct work_struct haptic_press_work, haptic_release_work, haptic_deep_work, haptic_deep_release_work, haptic_mode_work;
+    struct work_struct haptic_press_work, haptic_release_work, haptic_deep_work, haptic_deep_release_work, haptic_mode_work,
+        haptic_rebind_work;
+    struct delayed_work haptic_verify_work; unsigned haptic_verifies;
     struct effect_job *haptic_effects; struct hid_device *hdev;
     struct delayed_work work; bool work_held; };
 typedef int pm_message_t;
@@ -136,6 +138,8 @@ static unsigned long msecs_to_jiffies(unsigned m) { return m; }
 static bool cancel_delayed_work_sync(struct delayed_work *w) { bool p = w->pending; w->pending = false; return p; }
 static bool schedule_delayed_work(struct delayed_work *w, unsigned long d) { w->queued++; w->pending = true; return true; }
 struct hid_device { struct magicmouse_sc *data; int id, type, bus; };
+/* The mode read-back after a resume: counted, not run. */
+static void magicmouse_haptic_verify_later(struct magicmouse_sc *msc) { msc->haptic_verifies++; }
 static struct hid_device *input_get_drvdata(struct input_dev *d) { return d->data; }
 struct dchid_iface { struct hid_device *hid; };
 struct dockchannel_hid { struct dchid_iface *ifaces[MAX_INTERFACES]; bool suspended, host_asleep; };
@@ -218,6 +222,8 @@ int main(void) {
     /* Suspend stops the click workers; nothing is sent until resume. */
     assert(m.haptic_suspended && m.haptic_press_work.cancels == 1 && m.haptic_deep_release_work.cancels == 1);
     assert(!dockchannel_hid_resume(&d) && !t.suspended && !m.haptic_suspended);
+    /* The resume reads the actuator's mode back once things settle. */
+    assert(m.haptic_verifies == 1);
     /* A cached host mode is not trusted: device mode is asserted once the transport is up. */
     assert(hap.mode == HID_HAPTIC_MODE_DEVICE && switches == 1 && switched_to == HID_HAPTIC_MODE_DEVICE);
     assert(!m.haptic_button_down && !m.haptic_deep_down && !m.haptic_force.button_down &&

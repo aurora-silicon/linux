@@ -66,6 +66,14 @@ properties:
       Some of the power state registers in the block only take non-posted
       writes.
 
+  apple,aon-pmgr:
+    type: boolean
+    description:
+      The block is the always-on PMGR, whose power states a coprocessor's
+      firmware (the AOP) also raises for itself. A domain found on here while
+      the OS has it off is not left over from the boot loader, so it is not
+      powered off ahead of a system sleep.
+
 patternProperties:
   "power-controller@[0-9a-f]+$":
     description:

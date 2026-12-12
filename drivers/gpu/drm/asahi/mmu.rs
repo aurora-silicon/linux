@@ -388,6 +388,9 @@ const KERNEL_WINDOW_TABLE: usize = 1;
 pub(crate) struct ReservedCopy {
     ttbs: KVVec<u8>,
     tables: KVec<KVVec<u8>>,
+    /// M5: the links from the firmware-built kernel root and kernel-window table down to the
+    /// host's own tables ([`Uat::snapshot_kernel_links`]).
+    links: Option<pgtable::ReservedLinkSnapshot>,
 }
 
 /// Entries of one reserved table after a cold boot, compared with the copy.
@@ -4958,7 +4961,35 @@ impl Uat {
         Ok(ReservedCopy {
             ttbs: KVVec::from_elem(0u8, SLOTS_SIZE, GFP_KERNEL)?,
             tables,
+            links: None,
         })
+    }
+
+    /// M5: records in `copy` the links from the kernel root and the kernel-window table, which
+    /// the firmware builds while booting, down to the host's own tables, once nothing maps into
+    /// the kernel window any more. A cold boot builds those two tables without them
+    /// ([`Self::restore_kernel_links`]).
+    pub(crate) fn snapshot_kernel_links(&self, copy: &mut ReservedCopy) -> Result {
+        let inner = lock_vm(&self.kernel_vm.gpuvm, None, false)?;
+        let links = inner
+            .page_table
+            .snapshot_reserved_links(IOVA_KERN_TOP_LEVEL_INDEX as usize)?;
+        drop(inner);
+        copy.links = Some(links);
+        Ok(())
+    }
+
+    /// M5, after a cold boot built the kernel root and the kernel-window table again: puts the
+    /// links of [`Self::snapshot_kernel_links`] back. Returns how many were missing. A slot the
+    /// boot gave another table fails it with `EIO`, before anything is written.
+    pub(crate) fn restore_kernel_links(&self, copy: &ReservedCopy) -> Result<usize> {
+        let links = copy.links.as_ref().ok_or(ENODATA)?;
+        let inner = lock_vm(&self.kernel_vm.gpuvm, None, false)?;
+        let written = inner
+            .page_table
+            .restore_reserved_links(IOVA_KERN_TOP_LEVEL_INDEX as usize, links);
+        drop(inner);
+        written
     }
 
     /// Copies the context table and the reserved tables, with the firmware stopped and nothing

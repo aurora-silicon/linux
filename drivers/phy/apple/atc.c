@@ -10666,6 +10666,31 @@ static int atcphy_sleep_resume_noirq(struct device *dev)
 	return atcphy_resume_noirq(dev);
 }
 
+#ifdef CONFIG_HIBERNATION
+/*
+ * A resume from disk across a cold boot powered the PHY up and configured it
+ * for the resuming boot, whatever the image's tracked state says. Mark the
+ * power domain lost so restore (or the next PHY operation) tears down the
+ * inherited state and configures the tracked mode again; an in-place
+ * test_resume did not power-cycle the PHY and keeps its live state.
+ */
+static int atcphy_restore_noirq(struct device *dev)
+{
+	struct apple_atcphy *atcphy = dev_get_drvdata(dev);
+
+	if (pm_hibernate_restored_cold()) {
+		scoped_guard(mutex, &atcphy->lock) {
+			if (atcphy->hw->restore_after_pd_off && !atcphy->cio_sleep.prepared) {
+				WRITE_ONCE(atcphy->pd_was_off, true);
+				dev_dbg(dev, "resume from disk: PHY set up again from mode %d\n",
+					atcphy->mode);
+			}
+		}
+	}
+	return atcphy_resume_noirq(dev);
+}
+#endif
+
 static const struct dev_pm_ops atcphy_pm_ops = {
 	SYSTEM_SLEEP_PM_OPS(atcphy_suspend, atcphy_resume)
 	.suspend_noirq = pm_sleep_ptr(atcphy_sleep_suspend_noirq),
@@ -10673,7 +10698,11 @@ static const struct dev_pm_ops atcphy_pm_ops = {
 	.freeze_noirq = pm_sleep_ptr(atcphy_suspend_noirq),
 	.thaw_noirq = pm_sleep_ptr(atcphy_resume_noirq),
 	.poweroff_noirq = pm_sleep_ptr(atcphy_suspend_noirq),
+#ifdef CONFIG_HIBERNATION
+	.restore_noirq = atcphy_restore_noirq,
+#else
 	.restore_noirq = pm_sleep_ptr(atcphy_resume_noirq),
+#endif
 };
 
 static const struct atcphy_hw atcphy_hw_t8103 = {

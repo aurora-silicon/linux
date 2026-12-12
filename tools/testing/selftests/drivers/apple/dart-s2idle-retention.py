@@ -62,6 +62,7 @@ typedef unsigned int gfp_t;
 static int errors;
 #define dev_err(dev, ...) (errors++)
 #define dev_info(dev, ...) ((void)0)
+#define dev_warn_ratelimited(dev, ...) ((void)0)
 #define MAX_DARTS_PER_DEVICE 8
 static void __set_bit(unsigned int n, unsigned long *p) { p[n / 64] |= 1UL << (n % 64); }
 

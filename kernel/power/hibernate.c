@@ -170,6 +170,34 @@ bool pm_hibernate_is_loading(void)
 EXPORT_SYMBOL_GPL(pm_hibernate_is_loading);
 
 /**
+ * pm_hibernate_is_loading_own_image - Whether this kernel loads the image it wrote.
+ *
+ * True only inside a test_resume load: no boot comes between, the restored
+ * kernel is this one and its restore is in place (pm_hibernate_restored_cold()
+ * reads 0 there).  A driver whose freeze, while loading, hands its co-processor
+ * over to a cold restore (shuts it down, idles it) keeps it as a plain freeze
+ * leaves it here, so that the in-place restore finds what a thaw would.
+ */
+bool pm_hibernate_is_loading_own_image(void)
+{
+	return READ_ONCE(hibernate_loading) && READ_ONCE(hibernate_loading_own_image);
+}
+EXPORT_SYMBOL_GPL(pm_hibernate_is_loading_own_image);
+
+/**
+ * pm_hibernate_restored_in_place - Restored from an image this same kernel loaded.
+ *
+ * test_resume: the machine did not boot, so every device and co-processor kept
+ * the state the loading kernel's quiesce left; .restore should do what .thaw
+ * does, not a cold-boot recovery.
+ */
+bool pm_hibernate_restored_in_place(void)
+{
+	return READ_ONCE(hibernate_restored) && READ_ONCE(hibernate_restored_cold) == 0;
+}
+EXPORT_SYMBOL_GPL(pm_hibernate_restored_in_place);
+
+/**
  * hibernate_set_loading - Record that an image is being loaded or no longer is.
  * @loading: New value of the flag read by pm_hibernate_is_loading().
  *
@@ -207,6 +235,29 @@ bool pm_hibernate_resume_pending(void)
 	return READ_ONCE(hibernate_resume_pending);
 }
 EXPORT_SYMBOL_GPL(pm_hibernate_resume_pending);
+
+/*
+ * Set once this boot is past the point where the boot loader's running
+ * backstop is ended (software_resume_initcall() or a failed
+ * software_resume()). A watchdog that probes later must not adopt it,
+ * even though the resume itself may still be pending.
+ */
+static bool hibernate_boot_backstop_ended;
+
+/**
+ * pm_hibernate_backstop_pending - Whether a running boot-loader backstop is still wanted.
+ *
+ * True while a restore is pending and nothing has ended the backstop the
+ * boot loader left running for it yet. A watchdog driver adopts that timer
+ * (unfed) only while this is true; afterwards nothing would disarm it, so
+ * it must be fed or stopped like on any other boot.
+ */
+bool pm_hibernate_backstop_pending(void)
+{
+	return READ_ONCE(hibernate_resume_pending) &&
+	       !READ_ONCE(hibernate_boot_backstop_ended);
+}
+EXPORT_SYMBOL_GPL(pm_hibernate_backstop_pending);
 
 static void hibernate_set_resume_pending(void)
 {
@@ -304,6 +355,13 @@ static void hibernation_backstop_disarm(void)
 
 	if (backstop)
 		backstop->disarm();
+}
+
+/* No image was restored at boot: end the boot loader's backstop for good. */
+static void hibernation_boot_backstop_end(void)
+{
+	WRITE_ONCE(hibernate_boot_backstop_ended, true);
+	hibernation_backstop_disarm();
 }
 
 static bool hibernation_platform_blocked(void)
@@ -838,15 +896,15 @@ int hibernation_restore(int platform_mode)
 
 	pm_prepare_console();
 	console_suspend_all();
+	/*
+	 * Arm the backstop before the quiesce (the watchdog's .freeze leaves an
+	 * armed backstop alone), so a hang quiescing the loading kernel's
+	 * devices resets too. It runs on across the jump and the restored
+	 * kernel's device restore; hibernation exit disarms it.
+	 */
+	hibernation_backstop_arm("restore");
 	error = dpm_suspend_start(PMSG_QUIESCE);
 	if (!error) {
-		/*
-		 * Arm the backstop once the devices are quiesced (so no driver
-		 * callback stops it) and the image is in memory. It runs on
-		 * across the jump, so a hang in the restore then resets the
-		 * machine within its bound.
-		 */
-		hibernation_backstop_arm("restore");
 		error = resume_target_kernel(platform_mode);
 		/*
 		 * The above should either succeed and jump to the new kernel,
@@ -1440,6 +1498,12 @@ static int software_resume(void)
 	hibernate_release();
 	/* For success case, the suspend path will release the lock */
  Unlock:
+	/*
+	 * No image was restored, so this boot goes on. A backstop the boot
+	 * loader left running across the hand-off for a possible resume
+	 * (adopted by the watchdog driver) has nothing left to guard.
+	 */
+	hibernation_boot_backstop_end();
 	mutex_unlock(&system_transition_mutex);
 	pm_pr_dbg("Hibernation image not present or could not be loaded.\n");
 	hibernate_clear_resume_pending();
@@ -1470,6 +1534,7 @@ static int __init software_resume_initcall(void)
 	 * If the user said "noresume".. bail out early.
 	 */
 	if (noresume || !hibernation_available()) {
+		hibernation_boot_backstop_end();
 		hibernate_clear_resume_pending();
 		return 0;
 	}
@@ -1477,8 +1542,17 @@ static int __init software_resume_initcall(void)
 	if (!swsusp_resume_device) {
 		int error = find_resume_device();
 
-		if (error)
+		/*
+		 * Nothing to resume from yet. A later write to
+		 * /sys/power/resume may still restore an image, and
+		 * hibernation_restore() arms its own backstop then: end the
+		 * one the boot loader left for this boot, also for a watchdog
+		 * that probes later (pm_hibernate_backstop_pending()).
+		 */
+		if (error) {
+			hibernation_boot_backstop_end();
 			return error;
+		}
 	}
 
 	return software_resume();

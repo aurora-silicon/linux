@@ -20,6 +20,7 @@
 #include <linux/pm_wakeup.h>
 #include <linux/slab.h>
 #include <linux/sizes.h>
+#include <linux/soc/apple/aura-hibernate.h>
 #include <linux/soc/apple/dockchannel.h>
 #include <linux/soc/apple/rtkit.h>
 #include <linux/soc/apple/rtkit-helper.h>
@@ -180,6 +181,16 @@ struct dchid_iface {
 	/* Freezes the descriptor from queueing through successful registration. */
 	bool creating;
 	struct work_struct create_work;
+	/*
+	 * After a resume from disk through a boot: a new MTP firmware instance announced this
+	 * interface again while the HID device of the image's session still exists. The creation
+	 * work replaces that device; the new descriptor waits in pending_desc until then.
+	 * rebuild_lock orders the packet work's updates of these three against that swap.
+	 */
+	struct mutex rebuild_lock;
+	bool rebuild;
+	void *pending_desc;
+	size_t pending_desc_len;
 
 	int index;
 	const char *name;
@@ -308,6 +319,7 @@ static ssize_t apple_layout_id_show(struct device *dev,
 static DEVICE_ATTR_RO(apple_layout_id);
 
 static void dchid_create_interface_work(struct work_struct *ws);
+static int dchid_clamp_report_sizes(struct dchid_iface *iface, u8 *desc, size_t len);
 
 static struct dchid_iface *
 dchid_get_interface(struct dockchannel_hid *dchid, int index, const char *name)
@@ -409,6 +421,7 @@ dchid_get_interface(struct dockchannel_hid *dchid, int index, const char *name)
 	init_completion(&iface->out_complete);
 	init_completion(&iface->ready);
 	mutex_init(&iface->out_mutex);
+	mutex_init(&iface->rebuild_lock);
 	spin_lock_init(&iface->resp_lock);
 	INIT_WORK(&iface->create_work, dchid_create_interface_work);
 	iface->wq = alloc_ordered_workqueue("dchid-%s", WQ_MEM_RECLAIM, iface->name);
@@ -1325,6 +1338,51 @@ static struct hid_ll_driver dchid_ll = {
 	.raw_request = &dchid_raw_request,
 };
 
+/*
+ * The HID device of the image's session goes, and the interface starts over as at boot: its
+ * open runs the whole start (GPIOs, firmware upload, power-up) against the new firmware,
+ * which knows nothing of the old session. Runs on the freezable creation queue, so after
+ * every device's restore, with tasks running again.
+ */
+static int dchid_drop_stale_interface(struct dchid_iface *iface)
+{
+	struct dockchannel_hid *dchid = iface->dchid;
+	struct hid_device *old = iface->hid;
+	int ret = 0;
+
+	dev_info(dchid->dev, "%s: replacing the HID device of the session before the resume from disk\n",
+		 iface->name);
+	WRITE_ONCE(iface->open, false);
+	/* No report of the old session may still be on its way to the old device. */
+	flush_workqueue(iface->wq);
+	WRITE_ONCE(iface->hid, NULL);
+	/* Not under rebuild_lock: the old device's stop may wait on the packet work. */
+	hid_destroy_device(old);
+
+	guard(mutex)(&iface->rebuild_lock);
+	if (iface->pending_desc) {
+		if (iface->hid_desc)
+			devm_kfree(dchid->dev, iface->hid_desc);
+		iface->hid_desc = iface->pending_desc;
+		iface->hid_desc_len = iface->pending_desc_len;
+		iface->pending_desc = NULL;
+		iface->pending_desc_len = 0;
+		if (dchid_clamp_report_sizes(iface, iface->hid_desc, iface->hid_desc_len)) {
+			dev_err(dchid->dev, "%s: no memory for the report buffer\n", iface->name);
+			devm_kfree(dchid->dev, iface->hid_desc);
+			iface->hid_desc = NULL;
+			iface->hid_desc_len = 0;
+		}
+	}
+	if (!iface->hid_desc)
+		ret = -ENOMEM;
+	iface->starting = false;
+	iface->deferred = false;
+	reinit_completion(&iface->ready);
+	iface->rebuild = false;
+	return ret;
+}
+
 static void dchid_create_interface_work(struct work_struct *ws)
 {
 	struct dchid_iface *iface = container_of(ws, struct dchid_iface, create_work);
@@ -1336,9 +1394,24 @@ static void dchid_create_interface_work(struct work_struct *ws)
 		return;
 
 	if (iface->hid) {
-		dev_warn(dchid->dev, "Interface %s already created!\n",
-			 iface->name);
-		return;
+		if (!iface->rebuild) {
+			dev_warn(dchid->dev, "Interface %s already created!\n",
+				 iface->name);
+			return;
+		}
+		ret = dchid_drop_stale_interface(iface);
+		if (ret) {
+			/* No descriptor to register a device with: wait for the next announcement. */
+			dev_err(dchid->dev, "%s: no descriptor after the resume from disk: %d\n",
+				iface->name, ret);
+			goto failed;
+		}
+	}
+
+	/* The ring firmware always announces one (dchid_handle_init() waits for it). */
+	if (dchid->use_ring && !iface->hid_desc) {
+		dev_warn(dchid->dev, "%s: no HID descriptor\n", iface->name);
+		goto failed;
 	}
 
 	dev_dbg(dchid->dev, "New interface %s\n", iface->name);
@@ -1398,7 +1471,7 @@ static void dchid_create_interface_work(struct work_struct *ws)
 	device_set_node(&hid->dev, of_fwnode_handle(iface->of_node));
 	hid->driver_data = iface;
 
-	iface->hid = hid;
+	WRITE_ONCE(iface->hid, hid);
 
 	ret = hid_add_device(hid);
 	if (ret < 0) {
@@ -1492,6 +1565,20 @@ static void dchid_handle_descriptor(struct dchid_iface *iface, void *hid_desc, s
 {
 	void *desc;
 
+	/* Kept aside until the old session's HID device is gone (dchid_drop_stale_interface()). */
+	scoped_guard(mutex, &iface->rebuild_lock) {
+		if (iface->rebuild) {
+			desc = devm_kmemdup(iface->dchid->dev, hid_desc, desc_len, GFP_KERNEL);
+			if (!desc)
+				return;
+			if (iface->pending_desc)
+				devm_kfree(iface->dchid->dev, iface->pending_desc);
+			iface->pending_desc = desc;
+			iface->pending_desc_len = desc_len;
+			return;
+		}
+	}
+
 	/*
 	 * Once the interface is queued for creation the HID core may be
 	 * parsing its descriptor, which must then stay as it is. A failed
@@ -1582,6 +1669,7 @@ static void dchid_handle_init(struct dockchannel_hid *dchid, void *data, size_t 
 	struct dchid_iface *iface;
 	struct dchid_init_block_hdr *blk;
 	char name[sizeof(hdr->name) + 1];
+	bool rebuild, have_desc;
 
 	if (length < sizeof(*hdr))
 		return;
@@ -1592,6 +1680,25 @@ static void dchid_handle_init(struct dockchannel_hid *dchid, void *data, size_t 
 	iface = dchid_get_interface(dchid, hdr->iface, name);
 	if (!iface)
 		return;
+
+	/*
+	 * The firmware announces an interface once per instance. Announced again after a resume
+	 * from disk through a boot: the boot loader started a new MTP instance, which the image's
+	 * HID device has never been started on (without this: keyboard and trackpad dead,
+	 * "Tried to initialize already started interface"). Rebuild the interface; its GPIO
+	 * requests come again with this announcement. Non-zero, as the other cold paths test it:
+	 * -ENODATA (no valid load record) is a restore all the same; an in-place one reads 0.
+	 */
+	scoped_guard(mutex, &iface->rebuild_lock) {
+		if (READ_ONCE(iface->hid) && !iface->rebuild && pm_hibernate_restored_cold()) {
+			dev_info(dchid->dev, "%s announced again by the MTP firmware after the resume from disk: rebuilding it\n",
+				 iface->name);
+			iface->rebuild = true;
+			iface->gpio_count = 0;
+			iface->gpios_requested = 0;
+			iface->gpio_announced = false;
+		}
+	}
 
 	data += sizeof(*hdr);
 	length -= sizeof(*hdr);
@@ -1661,8 +1768,19 @@ static void dchid_handle_init(struct dockchannel_hid *dchid, void *data, size_t 
 			break;
 	}
 
-	if (hdr->more_packets || (dchid->use_ring && !iface->hid_desc))
+	scoped_guard(mutex, &iface->rebuild_lock) {
+		rebuild = iface->rebuild;
+		/* A rebuild registers the new descriptor, not the old session's one. */
+		have_desc = rebuild ? !!iface->pending_desc : !!iface->hid_desc;
+	}
+
+	if (hdr->more_packets || (dchid->use_ring && !have_desc))
 		return;
+
+	if (rebuild) {
+		queue_work(dchid->new_iface_wq, &iface->create_work);
+		return;
+	}
 
 	/* We need to enable STM first, since it'll give us the device IDs */
 	if (iface->dchid->id_ready || !strcmp(iface->name, "stm")) {
@@ -2743,11 +2861,25 @@ static int dockchannel_hid_resume(struct device *dev)
 	return ret;
 }
 
-/* After a restore from disk, also resynchronise the receive ring. */
+/*
+ * After a restore from disk, also resynchronise the receive ring. A cold boot left MTP halted
+ * under its helper: HID is probed again after the helper's own reprobe started MTP.
+ */
 static int dockchannel_hid_restore(struct device *dev)
 {
 	struct dockchannel_hid *dchid = dev_get_drvdata(dev);
+	int ret;
 
+	if (IS_ENABLED(CONFIG_HIBERNATION) && pm_hibernate_restored_cold() && dchid->helper_link &&
+	    apple_rtkit_helper_halted_underneath(dchid->helper_link->supplier)) {
+		ret = aura_hibernate_reprobe_after_thaw(dev);
+		if (ret)
+			dev_warn(dev, "hibernation restore: MTP halted, HID reprobe not queued (%d)\n",
+				 ret);
+		else
+			dev_info(dev, "hibernation restore: MTP halted (cold boot), re-probing HID after MTP\n");
+		return 0;
+	}
 	if (dchid->use_rx_ring)
 		WRITE_ONCE(dchid->ring_resync, true);
 	return dockchannel_hid_resume(dev);

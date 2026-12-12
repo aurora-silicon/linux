@@ -1094,6 +1094,45 @@ void iomfb_queue_stop(struct apple_dcp *dcp)
 	mutex_unlock(&dcp->iomfb.lock);
 }
 
+static void iomfb_scanout_release_h17p(struct iomfb_scanout_h17p *scanout);
+
+/*
+ * Drop queued-IOMFB transport and scanout references of a firmware session
+ * replaced by the boot loader on resume from disk.
+ */
+void iomfb_hib_quiesce(struct apple_dcp *dcp)
+{
+	struct iomfb_scanout_h17p *scanout, *next_scanout, *dropped, *tmp;
+	LIST_HEAD(to_release);
+
+	if (!iomfb_uses_queue(dcp))
+		return;
+
+	iomfb_queue_stop(dcp);
+	iomfb_reset_transport(dcp);
+
+	mutex_lock(&dcp->iomfb.lock);
+	scanout = dcp->iomfb.scanout;
+	dcp->iomfb.scanout = NULL;
+	next_scanout = dcp->iomfb.next_scanout;
+	dcp->iomfb.next_scanout = NULL;
+	list_splice_init(&dcp->iomfb.dropped, &to_release);
+	dcp->iomfb.presentation_paused = false;
+	WRITE_ONCE(dcp->iomfb.peer_paused, false);
+	dcp->iomfb.backlight_queued = false;
+	memset(&dcp->present_state_h17p, 0, sizeof(dcp->present_state_h17p));
+	atomic_set(&dcp->iomfb.opaque_x_state, IOMFB_OPAQUE_X_WAITING);
+	mutex_unlock(&dcp->iomfb.lock);
+
+	list_for_each_entry_safe(dropped, tmp, &to_release, link) {
+		list_del(&dropped->link);
+		iomfb_scanout_release_h17p(dropped);
+	}
+	if (next_scanout && next_scanout != scanout)
+		iomfb_scanout_release_h17p(next_scanout);
+	iomfb_scanout_release_h17p(scanout);
+}
+
 #define IOMFB_POLL_MIN_US	100
 #define IOMFB_POLL_MAX_US	2000
 
