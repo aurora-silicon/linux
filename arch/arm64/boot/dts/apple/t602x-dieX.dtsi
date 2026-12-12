@@ -1190,7 +1190,8 @@
 
 		power-domains = <&DIE_NODE(ps_atc3_cio)>,
 				<&DIE_NODE(ps_atc3_cio_pcie)>,
-				<&DIE_NODE(ps_atc3_cio_usb)>;
+				<&DIE_NODE(ps_atc3_cio_usb)>,
+				<&DIE_NODE(ps_atc3_pcie)>;
 
 		thunderbolt-switch;
 
@@ -1261,7 +1262,7 @@
 #ifdef APPLE_T602X_NON_ULTRA
 	DIE_NODE(usb4_3_pcie_tunnel): usb4-pcie-tunnel-3 {
 #else
-	DIE_NODE(usb4_3_pcie_tunnel): usb4-pcie-tunnel@1320000000 {
+	DIE_NODE(usb4_3_pcie_tunnel): usb4-pcie-tunnel-3@1320000000 {
 #endif
 		#address-cells = <2>;
 		#size-cells = <2>;

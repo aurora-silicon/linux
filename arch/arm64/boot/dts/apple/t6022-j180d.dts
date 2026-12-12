@@ -1264,27 +1264,7 @@
 
 #include "t6022-j180d-peripherals.dtsi"
 
-/*
- * The fourth router on each die (ADT acio3/apciec3 and acio7/apciec7): its PCIe tunnel. The
- * Ultra's ATC3 tunnel (t602x-dieX.dtsi) is staged with identity-mapped ranges and left disabled
- * for the J475d, whose ADT has no apciec3/apciec7; the J180d's has both.
- */
-&usb4_3_pcie_tunnel {
-	status = "okay";
-};
-
-&apciec3_dart {
-	status = "okay";
-};
-
-&apciec3 {
-	status = "okay";
-};
-
-&usb4_3_acio {
-	apple,pcie-tunnel = <&usb4_3_pcie_tunnel>;
-};
-
+/* The Mac Pro also has a fourth router on die 1 (acio7/apciec7). */
 &usb4_3_pcie_tunnel_die1 {
 	status = "okay";
 };
