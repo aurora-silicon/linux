@@ -86,6 +86,8 @@ ASAHI_TESTS = {
         '--mutation', ['drop-feature', 'always-on', 'drop-floor',
                        'drop-ceiling', 'drop-admit-gate', 'drop-busy-gate',
                        'drop-wait-timeout'], []),
+    'g18-wait-hint-tests.py': [([], PASS)] + mutations(
+        '--mutation', ['drop-client-wait-hint', 'return-none'], []),
     'g18-post-recovery-compute-tests.py': [([], PASS)] + mutations(
         '--mutation', ['drop-bound-context', 'drop-successful-retirement',
                        'drop-previous-pool-clear', 'clear-unverified-pool',
