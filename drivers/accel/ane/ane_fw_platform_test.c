@@ -188,7 +188,7 @@ static void ane_t6031_platform_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, p->power_words[4], 0x5c0U);
 	KUNIT_EXPECT_TRUE(test, p->sleep_cold);
 	KUNIT_ASSERT_EQ(test, p->h16_profile_count, 1U);
-	KUNIT_EXPECT_STREQ(test, p->h16_profiles[0].identity, "H15 T6031 27.2 26B123 J516c");
+	KUNIT_EXPECT_STREQ(test, p->h16_profiles[0].identity, "H15 T6031 27.2 26B123");
 	KUNIT_EXPECT_TRUE(test, p->require_cold_boot);
 	KUNIT_EXPECT_TRUE(test, ane_fw_preload_ranges_valid(p, phys,
 							    p->preload_size,

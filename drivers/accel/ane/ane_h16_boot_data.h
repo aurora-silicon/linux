@@ -892,7 +892,7 @@ static const struct ane_h16_preload_cell ane_h15_patchbay_26b123_t6031[] = {
 	{ "ZSOI", 0x6825, 4, false },
 };
 
-static const struct ane_h16_preload_rule ane_h15_preload_26b123_j516c = {
+static const struct ane_h16_preload_rule ane_h15_preload_26b123_t6031 = {
 	.cells = ane_h15_patchbay_26b123_t6031,
 	.cell_count = ARRAY_SIZE(ane_h15_patchbay_26b123_t6031),
 	.zero_start = 0x2a4000,
@@ -909,8 +909,8 @@ static const struct ane_h16_preload_rule ane_h15_preload_26b123_j516c = {
 
 static const struct ane_h16_profile ane_t6031_profiles_26b123[] __maybe_unused = {
 	{
-		.identity = "H15 T6031 27.2 26B123 J516c",
-		.preload = &ane_h15_preload_26b123_j516c,
+		.identity = "H15 T6031 27.2 26B123",
+		.preload = &ane_h15_preload_26b123_t6031,
 		.build = &ane_h15_build_t8122_26b123,
 	},
 };
