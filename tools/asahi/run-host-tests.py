@@ -82,6 +82,10 @@ ASAHI_TESTS = {
     'g18-compute-resources-feature-tests.py': [([], PASS)] + mutations(
         '--mutation', ['drop-g18', 'always-on', 'report-g17', 'colliding-bit',
                        'drop-parse-flag'], []),
+    'g18-compute-timeout-tests.py': [([], PASS)] + mutations(
+        '--mutation', ['drop-feature', 'always-on', 'drop-floor',
+                       'drop-ceiling', 'drop-admit-gate', 'drop-busy-gate',
+                       'drop-wait-timeout'], []),
     'g18-post-recovery-compute-tests.py': [([], PASS)] + mutations(
         '--mutation', ['drop-bound-context', 'drop-successful-retirement',
                        'drop-previous-pool-clear', 'clear-unverified-pool',
@@ -122,13 +126,14 @@ ASAHI_TESTS = {
     'nouveau-gp10x-fan-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-hysteresis-deadband',
                                    'drop-sensor-err-failsafe',
-                                   'drop-pmu-active-fallback'), out()),
+                                   'drop-pmu-active-fallback', 'reverse-probe'), out()),
     'nouveau-gp10x-boost-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('react-only-at-limit', 'drop-recovery',
                                    'sustained-at-base', 'step-while-idle',
                                    'busy-by-achieved-clock',
                                    'step-from-cap',
-                                   'drop-rate-limit', 'critical-at-boost',
+                                   'drop-rate-limit', 'critical-at-boost', 'ignore-fan-failure',
+                                   'relax-on-dropout',
                                    'replan-every-poll', 'no-failure-retry',
                                    'drop-volt-key',
                                    'drop-floor'), out()),
@@ -138,7 +143,8 @@ ASAHI_TESTS = {
                                    'fini-without-enable', 'oob-engine',
                                    'elcg-gate-sec2', 'dedup-engine'), out()),
     'nouveau-gp10x-devfreq-load-tests.py': [(out(), PASS)]
-        + mutations('--mutation', ('no-nesting', 'drop-open-interval',
+        + mutations('--mutation', ('merge-peak', 'first-match', 'snap-outlier',
+                                   'no-nesting', 'drop-open-interval',
                                    'no-restart', 'no-reset',
                                    'underflow'), out()),
     'nouveau-gp10x-idle-mclk-tests.py': [(out(), PASS)]
@@ -663,6 +669,14 @@ ASAHI_TESTS = {
     'g18-per-command-input-syncs-tests.py': [([], PASS)] +
         mutations('--mutation', ('drop-feature', 'drop-foreign-wait',
                                  'drop-input-error-check', 'wrong-bit'), []),
+    'g18-cumulative-signals-tests.py': [([], PASS)] +
+        mutations('--mutation', ('drop-feature', 'drop-file-admit', 'drop-prepare',
+                                 'drop-commit', 'drop-fail', 'drop-scope-walk',
+                                 'drop-empty-scope-recheck'), []),
+    'g18-exact-prior-barriers-tests.py': [([], PASS)] +
+        mutations('--mutation', ('drop-feature', 'drop-prior-check',
+                                 'advance-before-push', 'allow-same-batch-prior',
+                                 'wrong-bit'), []),
     'g18-ordered-fragment-barriers-tests.py': [([], PASS)] +
         mutations('--mutation', ('drop-fragment-barriers', 'drop-ordered-fragment-barriers',
                                  'drop-ordered-partial-renders', 'drop-command-flag',
