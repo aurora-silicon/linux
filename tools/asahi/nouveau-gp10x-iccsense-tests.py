@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0
 """Host tests for Pascal (GP10x) VBIOS ICCSENSE v2.0 UFXP8.8 shunt parsing,
-signed INA3221 shunt math, and Pascal PMGR I2C PLM lock detection
+signed INA3221 shunt math, PMGR I2C PLM lock detection and hwmon power reads
 (Clang + GCC, ASan + UBSan + negative mutations).
 """
 
@@ -14,6 +14,7 @@ import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 BIOS_ICCSENSE_C = ROOT / "drivers/gpu/drm/nouveau/nvkm/subdev/bios/iccsense.c"
+HWMON_C = ROOT / "drivers/gpu/drm/nouveau/nouveau_hwmon.c"
 ICCSENSE_BASE_C = ROOT / "drivers/gpu/drm/nouveau/nvkm/subdev/iccsense/base.c"
 
 
@@ -43,6 +44,12 @@ def build_source(mutation: str | None) -> str:
         "static void *\nnvkm_iccsense_dtor(",
     )
 
+    power_code = extract_block(
+        HWMON_C.read_text(),
+        "static int\nnouveau_power_read(",
+        "static int\nnouveau_temp_write(",
+    )
+
     if mutation == "drop-fxp8-8":
         old = "use_fxp8_8 = !!(nvbios_rd32(bios, entry + 0x1) & BIT(8));"
         new = "use_fxp8_8 = false;"
@@ -58,6 +65,10 @@ def build_source(mutation: str | None) -> str:
         new = "if (device->chipset < 0x130 ||"
         assert old in plm_code, "mutation target missing"
         plm_code = plm_code.replace(old, new, 1)
+    elif mutation == "swallow-power-error":
+        old = "if (power < 0)"
+        assert old in power_code, "mutation target missing"
+        power_code = power_code.replace(old, "if (0)", 1)
 
     return f"""
 #include <assert.h>
@@ -163,12 +174,64 @@ static u32 nvkm_rd32(struct nvkm_device *d, u32 reg) {{
 {poll_code}
 {plm_code}
 
+enum {{ hwmon_power_input, hwmon_power_max, hwmon_power_crit }};
+#define DRM_SWITCH_POWER_ON 1
+struct nvkm_iccsense {{ u32 power_w_max, power_w_crit; int sample, reads; }};
+struct nouveau_drm {{ struct nvkm_iccsense *icc; }};
+struct drm_device {{ int switch_power_state; struct nouveau_drm drm; }};
+struct device {{ struct drm_device *dev; }};
+#define dev_get_drvdata(d) ((d)->dev)
+#define nouveau_drm(d) (&(d)->drm)
+#define nvxx_iccsense(d) ((d)->icc)
+
+static int nvkm_iccsense_read_all(struct nvkm_iccsense *icc) {{
+	icc->reads++;
+	return icc->sample;
+}}
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+{power_code}
+#pragma GCC diagnostic pop
+
+static void test_power_read(void) {{
+	struct nvkm_iccsense icc = {{ .power_w_max = 150000, .power_w_crit = 180000 }};
+	struct drm_device drm = {{ .switch_power_state = DRM_SWITCH_POWER_ON, .drm.icc = &icc }};
+	struct device dev = {{ .dev = &drm }};
+	const int samples[] = {{ -EIO, -ETIMEDOUT, -ERANGE, 0, 45000000, INT_MAX }};
+	long val;
+
+	for (size_t i = 0; i < sizeof(samples) / sizeof(samples[0]); i++) {{
+		icc.sample = samples[i];
+		icc.reads = 0;
+		val = LONG_MIN;
+		int ret = nouveau_power_read(&dev, hwmon_power_input, 0, &val);
+		assert(icc.reads == 1);
+		if (icc.sample < 0) {{
+			assert(ret == icc.sample);
+			assert(val == LONG_MIN);
+		}} else {{
+			assert(ret == 0 && val == icc.sample);
+		}}
+	}}
+
+	icc.reads = 0;
+	drm.switch_power_state = 0;
+	assert(nouveau_power_read(&dev, hwmon_power_input, 0, &val) == -EINVAL);
+	assert(!nouveau_power_read(&dev, hwmon_power_max, 0, &val) && val == 150000000);
+	assert(!nouveau_power_read(&dev, hwmon_power_crit, 0, &val) && val == 180000000);
+	drm.drm.icc = NULL;
+	assert(nouveau_power_read(&dev, hwmon_power_input, 0, &val) == -EOPNOTSUPP);
+	assert(icc.reads == 0);
+}}
+
 static void put32(u8 *b, size_t o, u32 v) {{
 	b[o] = v & 0xff; b[o+1] = (v >> 8) & 0xff;
 	b[o+2] = (v >> 16) & 0xff; b[o+3] = (v >> 24) & 0xff;
 }}
 
 int main(void) {{
+	test_power_read();
 	/* 1. GTX 1080 VBIOS ICCSENSE v2.0 UFXP8.8 entry (5/5/2 mOhm, cfg 0x7407) */
 	u8 rom[256] = {{0}};
 	put32(rom, 0x28, 0x40); /* bit_P + 0x28 -> table at 0x40 */
@@ -279,7 +342,8 @@ def run_compiler(cc: str, src_path: pathlib.Path, bin_path: pathlib.Path) -> sub
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", help="optional output scratch directory")
-    ap.add_argument("--mutation", choices=["drop-fxp8-8", "drop-signed-shunt", "drop-pascal-plm-gate"])
+    ap.add_argument("--mutation", choices=["drop-fxp8-8", "drop-signed-shunt", "drop-pascal-plm-gate",
+                                          "swallow-power-error"])
     args = ap.parse_args()
 
     compilers = [c for c in ("clang", "gcc") if shutil.which(c)]
