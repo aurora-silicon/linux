@@ -203,6 +203,7 @@
 #define T6000_PS_AON_ATC0_USB		0x0d0
 #define T6000_PS_AON_ATC1_USB		0x0d8
 #define T6000_PS_AON_ATC2_USB		0x0e0
+#define T6000_PS_AON_ATC3_USB		0x0e8
 
 /* PS word fields the core doesn't name, as pmgr-pwrstate has them */
 #define T6000_PS_RESET			BIT(31)
@@ -1549,6 +1550,16 @@ static void t6000_commit_late_state(struct apple_sleep *s)
 	writel(T6000_PS_WORD(true, 0xf, 0, 0xf), t->ps_east + T6000_PS_EAST_AFNC2_LW1);
 	writel(T6000_PS_WORD(true, 0xf, 0, 0xf), t->ps_east + T6000_PS_EAST_SIO);
 	udelay(2000);
+
+	/*
+	 * The HDMI PHY's ATC3_USB, still on: the HDMI display coprocessor keeps its PHY on
+	 * the wakeup path through the noirq phase, and the domain is marked for that. The
+	 * coprocessor is down by now. Lowered before its parents below: kept on while they
+	 * lose power, it comes back with them unusable, and the PHY's first register access
+	 * at the resume stalls. Not restored here, ahead of ATC3_COMMON: genpd still has it
+	 * on, so the PMGR driver's resync raises it after its parents at the resume.
+	 */
+	writel(T6000_PS_WORD(false, 0, PS_FLAGS, 0), s->ps_aon + T6000_PS_AON_ATC3_USB);
 
 	for (i = 0; i < ARRAY_SIZE(t6000_aon_commit_off); i++)
 		writel(t6000_aon_commit_off[i].value,

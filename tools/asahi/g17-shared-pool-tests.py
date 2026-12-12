@@ -124,14 +124,14 @@ def callers():
     room = item(runtime, '    fn reclaim() -> Result<Self>')
     assert 'batch.vacated = KVVec::with_capacity(QIDS' in room, room
     assert 'batch.render = KVVec::with_capacity(crate::hw::t8140::queues::RENDER_SLOTS' in room, room
-    for text, signature in [(runtime, '    fn reclaim_capacity('), (submit, '    fn reclaim_render_capacity(')]:
+    for text, signature in [(runtime, '    fn reclaim_capacity('), (submit, '    pub(super) fn reclaim_render_capacity(')]:
         body = item(text, signature)
         assert 'reclaim_idle_render_pools(' in body, signature
         assert 'DeferredBatch::reclaim()?' in body and 'DeferredBatch::publication()' not in body, signature
         assert 'self.lower_window_short(' in body and 'if pools {' in body, signature
         assert 'self.shared.channels.notify()' in body, signature
         assert 'self.shared.queue_events()' in body, signature
-    render_reclaim = item(submit, '    fn reclaim_render_capacity(')
+    render_reclaim = item(submit, '    pub(super) fn reclaim_render_capacity(')
     assert 'Ok(freed)' in render_reclaim and 'published != 0\n' not in render_reclaim, render_reclaim
     assert 'self.render.len() < self.render.capacity()' in item(runtime, '    pub(super) fn render_backing_room('), 'room rule'
     assert 'self.vacated.len() < self.vacated.capacity()' in item(runtime, '    pub(super) fn vacated_room('), 'vacated room rule'
@@ -238,7 +238,9 @@ impl ComputeQueue {
     fn stamp(&self) -> Option<u32> { None }
 }
 struct ComputeEntry { queue: Option<Box<ComputeQueue>> }
-struct Registry { compute: Vec<Option<ComputeEntry>>, parked: Parked }
+struct Registry { compute: Vec<Option<ComputeEntry>>, reserves: (), parked: Parked }
+// What a vacated pool gives back goes to its owner's reserve; nothing is kept here.
+fn keep_backing<R, V>(_: R, _: V) {}
 struct DeferredBatch { vacated: Vec<compute::Vacated>, vacated_cap: usize }
 impl DeferredBatch {
     fn new(vacated_cap: usize) -> Self { Self { vacated: Vec::with_capacity(vacated_cap), vacated_cap } }
@@ -329,7 +331,7 @@ fn main() {
 
     // 3. DeferredBatch::reclaim() must provide vacated room for observe_pool_releases().
     let init = super_mod::initdata::InitData { consumer: 1.into(), producer: 1.into() };
-    let mut reg = Registry { compute: vec![Some(ComputeEntry { queue: Some(Box::new(ComputeQueue { vacated: true })) })], parked: Parked(Vec::new()) };
+    let mut reg = Registry { compute: vec![Some(ComputeEntry { queue: Some(Box::new(ComputeQueue { vacated: true })) })], reserves: (), parked: Parked(Vec::new()) };
     let mut batch = DeferredBatch::new(QIDS);
     let freed = reg.observe_pool_releases(&init, &mut batch).unwrap();
     assert_eq!(freed, 1, "reclaim batch must observe and collect vacated compute pools");
@@ -351,7 +353,7 @@ fn main() {
 
 def render_reclaim_fixture():
     submit = (ROOT / 'runtime/render/submit.rs').read_text()
-    reclaim_fn = item(submit, '    fn reclaim_render_capacity(')
+    reclaim_fn = item(submit, '    pub(super) fn reclaim_render_capacity(').replace('pub(super) ', '', 1)
     return r'''
 #![allow(dead_code, unused_imports, unused_variables, unused_mut)]
 use std::sync::{Mutex, atomic::{AtomicBool, AtomicUsize, Ordering}};
@@ -374,9 +376,12 @@ mod g17 {
 use g17::runtime::now_ns;
 fn fence(_: Ordering) {}
 static RECLAIM_ENOMEM: AtomicBool = AtomicBool::new(false);
+// A vacated pool given back to an unclaimed owner frees its backing.
+struct Vacated;
+impl Vacated { fn frees_backing(&self) -> bool { true } }
 struct DeferredBatch {
     render: Vec<u32>,
-    vacated: Vec<u32>,
+    vacated: Vec<Vacated>,
     bindings: Vec<u32>,
     finished: bool,
 }
@@ -398,7 +403,7 @@ struct Queues {
 }
 impl Queues {
     fn observe_pool_releases(&mut self, _init: &(), deferred: &mut DeferredBatch) -> Result<usize> {
-        if self.observe_frees { deferred.vacated.push(1); Ok(1) } else { Ok(0) }
+        if self.observe_frees { deferred.vacated.push(Vacated); Ok(1) } else { Ok(0) }
     }
     fn reclaim_idle_render_pools(&mut self, _init: &(), _deferred: &mut DeferredBatch) -> Result { Ok(()) }
     fn vacate_idle_pools(&mut self, _init: &(), _cap: usize, _now: u64, _expiry: u64) -> Result<(usize, usize)> {

@@ -9,12 +9,14 @@
  * coprocessor (acio-phy-cpuN, iop,mxwrap) and ATCn_PHYMXWRAP power states.
  * Two windows differ from the T6040: the coprocessor data memory is 48 KiB,
  * and one 16 MiB AXI window replaces the T6040's axi2af + axi2af-lioa pair.
- * There is no separate common configuration window. The USB controller,
- * its DARTs and the USB4 router stay T6031-type.
+ * There is no separate common configuration window. The USB controller and
+ * its DARTs stay T6031-type; the USB4 router is the T6040 type
+ * (t6032-usb4.dtsi).
  *
- * Without the axi2af-lioa and common-cfg regions the PHY driver keeps the
- * ports at USB2 (no USB3 PHY bring-up); USB2 and the orientation and mode
- * switches work as on the T6040.
+ * The PHY has no axi2af-lioa or common-cfg window. Those two only carry
+ * tunables on the T6040, so when reg-names leaves them out the PHY driver
+ * skips their tunables instead of holding the ports at USB2. The loader
+ * exports this machine's PHY tunables from the ADT by data.
  *
  * Power: ATCn_PHYMXWRAP depends on ATCn_USB_AON and ATCn_COMMON in the ADT.
  * As on the T6040, the PHY sits in ATCn_COMMON_DP, below PHYMXWRAP.

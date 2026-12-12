@@ -82,6 +82,8 @@ struct ane_h16_sim {
 	struct ane_fw_transport_ops transport;
 	u64 stop_control;
 	u32 stopped_checks;
+	u32 mcache_size;
+	u32 seen_dsid;
 };
 
 static const u32 sim_power_words[] = { 0x3c0, 0xc008, 0xc000, 0xc010, 0xc018 };
@@ -183,6 +185,15 @@ static void sim_reply(struct ane_h16_sim *s)
 		put_unaligned_le32(s->tick, command + 8);
 	if (tx->id == 0x22)
 		memset(command + 8, 0x5a, 92);
+	if (tx->id == ANE_H16_MCACHE_SIZE_GET)
+		put_unaligned_le32(s->mcache_size, command + 8);
+	if (tx->id == ANE_H16_MCACHE_DSID_SET) {
+		KUNIT_EXPECT_EQ(s->test, get_unaligned_le32(command + 0x08), 2U);
+		KUNIT_EXPECT_EQ(s->test, get_unaligned_le32(command + 0x10), 3U);
+		KUNIT_EXPECT_EQ(s->test, get_unaligned_le32(command + 0x14), 0U);
+		KUNIT_EXPECT_EQ(s->test, get_unaligned_le32(command + 0x18), 4U);
+		s->seen_dsid = get_unaligned_le32(command + 0x1c);
+	}
 	if (tx->id == s->refuse_id)
 		put_unaligned_le16(7, command + 6);
 	put_unaligned_le64(0, slot + 16);
@@ -286,10 +297,15 @@ static void sim_write32(void *ctx, enum ane_h16_window w, u32 off, u32 value)
 
 		if (value == BIT(1)) {
 			struct ane_fw_transaction *tx = &t->pending[ANE_FW_IO];
+			unsigned int max_cmds = s->soc.peer_spill_dsid ? 6U : 4U;
 
-			KUNIT_EXPECT_LT(s->test, s->command_count, 4U);
+			KUNIT_EXPECT_LT(s->test, s->command_count, max_cmds);
 			if (s->command_count < 4)
 				KUNIT_EXPECT_EQ(s->test, tx->id, f->startup[s->command_count].id);
+			else if (s->command_count == 4)
+				KUNIT_EXPECT_EQ(s->test, tx->id, (u16)ANE_H16_MCACHE_SIZE_GET);
+			else if (s->command_count == 5)
+				KUNIT_EXPECT_EQ(s->test, tx->id, (u16)ANE_H16_MCACHE_DSID_SET);
 			s->command_count++;
 			if (s->no_startup_reply)
 				return;
@@ -1483,7 +1499,8 @@ static void ane_h16_t8112_revision_test(struct kunit *test)
 /*
  * The J473 27.2 pin: its cells frame a preload of the J473 shape (tag at
  * value - 8, width at value - 4), the mutable ones normalize, and a preload
- * other than the measured one is refused.
+ * other than the measured one is refused. The rule computed from the 27.2
+ * image is tried first; the measured pin stays as the second profile.
  */
 static void ane_h16_t8112_preload_rule_test(struct kunit *test)
 {
@@ -1495,7 +1512,9 @@ static void ane_h16_t8112_preload_rule_test(struct kunit *test)
 
 	KUNIT_ASSERT_NOT_NULL(test, text);
 	KUNIT_ASSERT_NOT_NULL(test, data);
-	KUNIT_EXPECT_PTR_EQ(test, ane_t8112_profiles_26b123[0].preload, r);
+	KUNIT_EXPECT_PTR_EQ(test, ane_t8112_profiles_26b123[0].preload,
+			    &ane_h14_preload_26b123_t8112);
+	KUNIT_EXPECT_PTR_EQ(test, ane_t8112_profiles_26b123[1].preload, r);
 	for (i = 0; i < r->cell_count; i++) {
 		memcpy(data + r->cells[i].value - 8, r->cells[i].tag, 4);
 		put_unaligned_le32(r->cells[i].width, data + r->cells[i].value - 4);
@@ -1594,6 +1613,23 @@ static void ane_h16_t8132_locked_wd_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ane_h16_prepare(&s->boot), -EPERM);
 }
 
+/*
+ * Platforms with a peer spill DSID configure mcache once at firmware startup,
+ * before any user program can be loaded or replayed.
+ */
+static void ane_h16_startup_peer_mcache_test(struct kunit *test)
+{
+	struct ane_h16_sim *s = test->priv;
+
+	s->soc.peer_spill_dsid = 0xe;
+	s->mcache_size = 0x300000;
+	KUNIT_ASSERT_EQ(test, ane_h16_run(&s->boot, ANE_H16_STARTUP), 0);
+	KUNIT_EXPECT_EQ(test, s->command_count, 6U);
+	KUNIT_EXPECT_TRUE(test, s->boot.peer_mcache_ready);
+	KUNIT_EXPECT_EQ(test, s->boot.peer_mcache, 0x300000U);
+	KUNIT_EXPECT_EQ(test, s->seen_dsid, 0xeU);
+}
+
 static struct kunit_case ane_h16_boot_cases[] = {
 	KUNIT_CASE(ane_h16_alloc_reuse_test),
 	KUNIT_CASE(ane_h16_happy_test),
@@ -1652,6 +1688,7 @@ static struct kunit_case ane_h16_boot_cases[] = {
 	KUNIT_CASE(ane_h16_startup_no_budget_test),
 	KUNIT_CASE(ane_h16_resume_restart_test),
 	KUNIT_CASE(ane_h16_resume_restart_budget_test),
+	KUNIT_CASE(ane_h16_startup_peer_mcache_test),
 	{}
 };
 
