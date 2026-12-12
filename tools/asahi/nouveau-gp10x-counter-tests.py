@@ -25,7 +25,7 @@ typedef uint32_t u32;
 
 struct nvkm_device {
 	u32 cfg, sample;
-	int reads, writes, fail_at, probes;
+	int reads, writes, fail_at, probes, requests;
 	bool locked, lost, isolated, stuck;
 };
 struct nvkm_subdev { struct nvkm_device *device; };
@@ -89,11 +89,55 @@ static int measure(struct nvkm_device *d, u32 scale)
 	return ret;
 }
 
+enum { nv_clk_src_gpc };
+
+static int nvkm_clk_read(struct nvkm_clk *base, int src)
+{
+	assert(src == nv_clk_src_gpc);
+	return measure(base->subdev.device, 1);
+}
+
+static int gp100_clk_set_gpc_khz(struct nvkm_clk *base, u32 khz, u32 *actual)
+{
+	struct nvkm_device *d = base->subdev.device;
+
+	assert(!d->lost && khz < d->sample * GP100_CNTR_KHZ_PER_TICK);
+	d->requests++;
+	*actual = khz;
+	return 0;
+}
+
+/* INITIAL_KHZ */
+
+static void test_devfreq_start(void)
+{
+	struct nvkm_device d = { .sample = 123456 };
+	struct nvkm_clk clk = { .subdev.device = &d };
+
+	assert(gp100_devfreq_initial_khz(&clk, 1234560) == 1234560);
+	assert(gp100_devfreq_initial_khz(&clk, 1600000) == 1234560);
+	assert(!d.requests);
+	assert(gp100_devfreq_initial_khz(&clk, 1000000) == 1000000);
+	assert(d.requests == 1);
+
+	d = (struct nvkm_device){ .stuck = true };
+	assert(gp100_devfreq_initial_khz(&clk, 1600000) == 0);
+	assert(!d.requests);
+	d = (struct nvkm_device){ .sample = 123456, .fail_at = 5, .isolated = true };
+	assert(gp100_devfreq_initial_khz(&clk, 1600000) == 0);
+	assert(gp100_devfreq_initial_khz(&clk, 1600000) == 1234560);
+	assert(!d.requests);
+	d = (struct nvkm_device){ .fail_at = 5 };
+	assert(gp100_devfreq_initial_khz(&clk, 1600000) == -ENODEV);
+	assert(!d.requests);
+}
+
 int main(void)
 {
 	struct nvkm_device d = { .cfg = 7, .sample = 123456 };
 	int reads;
 
+	test_devfreq_start();
 	assert(measure(&d, 1) == 1234560);
 	assert(d.probes == 1 && d.writes == 4 && d.cfg == 7);
 	reads = d.reads;
@@ -142,8 +186,12 @@ def main():
                         if line.startswith("#define GP100_CNTR_"))
     start = text.rindex("\n", 0, text.index("\ngp100_clk_measure_cntr("))
     end = text.index("\n}", text.index("\ngp100_clk_measure_cntr(")) + 2
+    devfreq = CLK.with_name("gp100_devfreq.c").read_text()
+    pos = devfreq.index("\ngp100_devfreq_initial_khz(")
+    initial = devfreq[devfreq.rindex("\n", 0, pos):devfreq.index("\n}", pos) + 2]
     src = args.out / "counter.c"
-    src.write_text("\n".join([defines, HARNESS, text[start:end], TEST]))
+    src.write_text("\n".join([defines, HARNESS, text[start:end],
+                              TEST.replace("/* INITIAL_KHZ */", initial)]))
     exe = args.out / "counter"
     subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror",
                     str(src), "-o", str(exe)], check=True)

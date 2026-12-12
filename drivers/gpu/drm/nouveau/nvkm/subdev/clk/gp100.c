@@ -2524,7 +2524,12 @@ gp100_clk_init(struct nvkm_clk *base)
 		WRITE_ONCE(clk->guard_active, true);
 		schedule_delayed_work(&clk->guard_work,
 				      msecs_to_jiffies(GP100_GUARD_POLL_MS));
-		gp100_devfreq_init(base, &clk->devfreq);
+		if (gp100_devfreq_init(base, &clk->devfreq) == -ENODEV) {
+			WRITE_ONCE(clk->guard_active, false);
+			cancel_delayed_work_sync(&clk->guard_work);
+			base->allow_reclock = false;
+			return -ENODEV;
+		}
 		if (gp100_clk_is_pinned(base))
 			nvkm_clk_pwrsrc(device);
 	}
