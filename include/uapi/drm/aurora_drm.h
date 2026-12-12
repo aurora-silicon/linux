@@ -103,6 +103,10 @@ enum drm_aurora_cap_flags {
  * stores may write (struct drm_aurora_attachment entries). The kernel orders
  * renders of a queue that run on different render pairs by them. Without this
  * bit, the sub-block is refused with EOPNOTSUPP.
+ *
+ * DRM_AURORA_FEAT_COMPUTE_MULTI_CHANNEL: independent compute packets on
+ * one queue can run on different firmware channels. A compute dependency
+ * on earlier dispatches must be explicit, including for end timestamps.
  */
 enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_COMPUTE_RESOURCES		= 1ULL << 0,
@@ -114,6 +118,7 @@ enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_RENDER_RESOURCES_V2		= 1ULL << 6,
 	DRM_AURORA_FEAT_TASK_MESH_STORAGE		= 1ULL << 7,
 	DRM_AURORA_FEAT_RENDER_ATTACHMENTS		= 1ULL << 8,
+	DRM_AURORA_FEAT_COMPUTE_MULTI_CHANNEL		= 1ULL << 12,
 };
 
 enum drm_aurora_sched_tier {
