@@ -110,7 +110,7 @@ static bool trampoline_map_physical(struct apple_dcp *dcp,int tag,void *out,void
     # Assert the table still binds the shared production mapper.
     assert '[452] = trampoline_map_physical,' in handlers
     binding += '\n[452] = trampoline_map_physical,'
-    wire = block(desktop, 'struct dcp_unmap_buf_req_v26_6 {')+';\n'
+    wire = block(desktop, 'struct dcp_unmap_buf_req_v26_6 {') + ' __packed;\n'
     production = (wire + '\n' + physical + '\n' + release + '\n' + block(desktop, 'static bool trampoline_release_mem_desc_v26_6(') + '\n' + mapping + '\n' + unmap + '\n' + block(desktop, 'static bool trampoline_unmap_piodma_v26_6(') +
                   '\n' + block(iomfb, 'static bool dcp_external_zero_reply(') +
                   '\n' + block(iomfb, 'static void dcpep_handle_cb(').replace('struct device *dev =', 'struct device *dev __attribute__((unused)) =') +
@@ -437,7 +437,7 @@ def panel_identity(root, output=None):
     dictionary = block((root/'drivers/gpu/drm/apple/parser.c').read_text(), 'static int parse_panel_edid_value(')
     dictionary += block((root/'drivers/gpu/drm/apple/parser.c').read_text(), 'int parse_panel_edid_data(')
     # The dictionary record is shared with firmware 27's analytics event.
-    dictionary += block((root/'drivers/gpu/drm/apple/iomfb.h').read_text(), 'struct dcp_dict_passthrough_req {')+';\n'
+    dictionary += block((root/'drivers/gpu/drm/apple/iomfb.h').read_text(), 'struct dcp_dict_passthrough_req {') + ' __packed;\n'
     dictionary += block(backend, 'static bool trampoline_panel_dictionary_v26_6(')
     dictionary += block(backend, 'static bool iomfb_check_callback_exact_v26_6_desktop(')
     dictionary += '\n#define iomfb_check_callback_v26_6_desktop iomfb_check_callback_exact_v26_6_desktop\n'
@@ -628,8 +628,8 @@ def powerlog_framing(root):
     prefix = f['prefix'] + f['metadata'] + f['epoch'].replace('static inline ', 'static inline __attribute__((unused)) ') + f['header'] + f['edid_header'] + f['parser']
     prefix += block(header, 'struct dcp_system_ev_mnits {') + ';\n'
     prefix += '#define __le64 u64\n#define EPIC_SERVICE_CALL_MAGIC 0x69706378\n'
-    prefix += block(afkh, 'struct epic_compact_sub_hdr {') + ';\n'
-    prefix += block(afkh, 'struct epic_compact_desc {') + ';\n'
+    prefix += block(afkh, 'struct epic_compact_sub_hdr {') + ' __packed;\n'
+    prefix += block(afkh, 'struct epic_compact_desc {') + ' __packed;\n'
     prefix += block(afkh, 'struct epic_service_call {') + ' __attribute__((packed));\n'
     prefix += '#undef kfree\n#define kfree(p) free((void *)(p))\n#define pr_err(...) ((void)0)\n'
     prefix += block(parser, 'int parse_system_log_mnits(')
@@ -1111,7 +1111,7 @@ typedef int64_t s64;
     prefix += next(line for line in header.splitlines()
                    if line.startswith('#define IOMFB_GAMMA_ENTRIES')) + '\n'
     for name in ('req', 'resp'):
-        prefix += block(header, 'struct iomfb_gamma_table_' + name + ' {') + ';\n'
+        prefix += block(header, 'struct iomfb_gamma_table_' + name + ' {') + ' __packed;\n'
     prefix += r'''
 struct drm_color_lut { u16 red, green, blue, reserved; };
 struct dcp_desktop_state {
