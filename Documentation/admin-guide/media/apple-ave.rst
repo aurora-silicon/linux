@@ -71,6 +71,11 @@ those nodes. A probe with a valid handoff reports the verified CRCs without
 starting the coprocessor. An unknown layout refuses stream start before
 allocating session buffers or acquiring runtime power.
 
+T8103 (M1) with the macOS 13.5 (22G74) firmware (TEXT 0xcc000, DATA 0x128000,
+normalized TEXT CRC ``a82dae1d`` with the DATA link cell at TEXT 0x423c zeroed)
+speaks the 6070.11.1 command layout, maps ``reg[3]`` (``pmgr``, 0x24 bytes) as
+``extra0`` and validates TEXT and the DATA alias against the CPU DART filter.
+
 T8103 (M1) with the macOS 27.2 firmware (TEXT 0x114000, DATA 0x128000)
 encodes H.264 and HEVC. The bootloader fills the 64-bit cell at TEXT 0x423c
 with the firmware's alias of DATA, as it does for the 6070 builds; with the cell
