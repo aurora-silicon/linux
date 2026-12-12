@@ -169,8 +169,10 @@ pub(crate) fn layout_and_window(command: &Validated, clusters: u32, programs: Re
     let geometry = parameter_geometry(layout.tvb_blocks)?;
     let mesh_storage = compact::mesh_storage()?.map(|(_, bytes)| bytes);
     // The context state a pair allocates for each command slot (`Generation::allocate_state`).
-    let state = super::generation::Layout::m5(board.ok_or(EINVAL)?).bytes;
-    let (layout, reserved) = m5_layout(layout, pass, clusters, geometry, mesh_storage, state)?;
+    let board = board.ok_or(EINVAL)?;
+    let state = super::generation::Layout::m5(board).bytes;
+    let (layout, reserved) = m5_layout(
+        layout, pass, clusters, geometry, mesh_storage, state, board.compact_window_bytes())?;
     Ok((layout, Some(reserved)))
 }
 
@@ -189,15 +191,16 @@ fn m5_slices(layout: target::Layout, pass: &RenderPass, clusters: u32,
 /// The M5 layout of `pass` from its G17P layout, and the compact-window bytes a pair built for
 /// it reserves ([`pair_window_bytes`]) with `mesh_storage` bytes of task-stage mesh storage.
 fn m5_layout(layout: target::Layout, pass: &RenderPass, clusters: u32,
-    geometry: crate::g17::buffer::BlockGeometry, mesh_storage: Option<usize>, state: usize)
+    geometry: crate::g17::buffer::BlockGeometry, mesh_storage: Option<usize>, state: usize,
+    window_bytes: u64)
     -> Result<(target::Layout, usize)> {
     let layout = m5_slices(layout, pass, clusters, geometry)?;
     // A pair maps its objects in the client's compact window, whose 32-bit offsets make it
-    // 4 GiB. A layout whose pair does not fit there on its own can never be mapped: refuse it
-    // as memory that cannot be had, before any of it is allocated. SUBMIT derives the layout,
-    // so the refusal is the ioctl's.
+    // 4 GiB (or its board-reserved slice on G17P). A layout whose pair does not fit there on its
+    // own can never be mapped: refuse it as memory that cannot be had, before any of it is
+    // allocated. SUBMIT derives the layout, so the refusal is the ioctl's.
     let reserved = pair_window_bytes(&layout, clusters, geometry, state, mesh_storage)?;
-    if reserved as u64 > compact::WINDOW_BYTES {
+    if reserved as u64 > window_bytes {
         return Err(ENOMEM);
     }
     Ok((layout, reserved))
@@ -355,7 +358,7 @@ mod tests {
         let layout = target::Layout::new(&pass, 8, RegisterPrograms::G17P)?;
         let geometry = BlockGeometry::m5(RAM,
             (layout.tvb_blocks * BlockGeometry::M5_BLOCK_BYTES) as u64)?;
-        m5_layout(layout, &pass, 8, geometry, mesh, STATE).map(|(_, bytes)| bytes)
+        m5_layout(layout, &pass, 8, geometry, mesh, STATE, WINDOW as u64).map(|(_, bytes)| bytes)
     }
 
     /// The same with the default mesh storage.
