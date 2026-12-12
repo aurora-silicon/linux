@@ -5289,11 +5289,13 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 	req->swap.has_completion = 1;
 #endif
 
+	bool surfaces_cleared = dcp->surfaces_cleared;
+
 	/*
 	 * Clear all surfaces on startup. The boot framebuffer in surface 0
 	 * sticks around.
 	 */
-	if (!dcp->surfaces_cleared) {
+	if (!surfaces_cleared) {
 		req->swap.swap_enabled = IOMFB_SET_BACKGROUND | 0x7 |
 			(dcp->iomfb_surfaces[0] & GENMASK(DCP_MAX_PLANES - 1, 0));
 		if (dcp->camera_ind.has_surf)
@@ -5308,6 +5310,9 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 
 		/* skip planes not for this crtc */
 		if (old_state->crtc != crtc && new_state->crtc != crtc)
+			continue;
+
+		if (surfaces_cleared && !old_state->fb && !new_state->fb)
 			continue;
 
 		l = apl_plane->iomfb_surf;
