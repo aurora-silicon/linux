@@ -108,6 +108,8 @@ struct Cfg {
     pub max_mesh_workgroups: u32,
 }
 
+impl Cfg { __MESH_PREDICATE__ }
+
 struct Abi(bool);
 impl Abi {
     fn compute_ti_spill_launch(&self) -> bool {
@@ -188,6 +190,8 @@ def main() -> int:
     file_rs = (ASAHI / 'file.rs').read_text(encoding='utf-8')
     bind_rs = (ASAHI / 'mmu/bind.rs').read_text(encoding='utf-8')
 
+    hardware = (ASAHI / 'g16/hw.rs').read_text(encoding='utf-8')
+    mesh_predicate = extract_fn(hardware, 'pub(crate) const fn supports_mesh_output(')
     fill_fn = extract_fn(params_src, 'pub(crate) fn fill(')
     if args.mutation == 'drop-g16-sparse-tiles':
         needle = '| crate::file::DRM_ASAHI_FEATURE_SPARSE_TILES'
@@ -238,6 +242,7 @@ def main() -> int:
         HARNESS
         .replace('__SPARSE_SHIFT__', sparse_shift)
         .replace('__FILL_FN__', fill_host)
+        .replace('__MESH_PREDICATE__', mesh_predicate)
     )
 
     rustc = os.environ.get('RUSTC', 'rustc')

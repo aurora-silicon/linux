@@ -54,7 +54,7 @@ if errors:
 command = SOURCE.read_text()
 queue_src = (SOURCE.parent / 'queue.rs').read_text()
 poll_src = (SOURCE.parent / 'poll.rs').read_text()
-assert 'self.cfg.supports_few_primitives,' in queue_src and 'command::parse_stream(' in queue_src
+assert 'command::parse_stream(bytes, self.cfg)?' in queue_src and 'cfg: self.cfg,' in queue_src
 assert 'parsed.prepare(self.accepted, objects)?' in queue_src
 assert 'command::check_stream(' not in queue_src
 parse_idx = command.index('pub(crate) fn parse_stream(')
@@ -68,6 +68,8 @@ assert 'fn check_stream(' not in command
 assert 'fn cover(' not in command
 assert 'enum Resolved' not in command
 hardware = (SOURCE.parent / 'hw.rs').read_text()
+predicate = hardware[hardware.index('pub(crate) const fn supports_mesh_output('):]
+predicate = predicate[:predicate.index('}') + 1]
 capacities = '\n'.join(re.findall(r'pub\(crate\) const (?:TPC_SIZE|TILEMAP_SIZE|SCS_POOL_WINDOW): u64 = .*?;', hardware))
 names = ['drm_asahi_cmd_header', 'drm_asahi_attachment', 'drm_asahi_cmd_render',
          'drm_asahi_cmd_compute', 'drm_asahi_bg_eot', 'drm_asahi_zls_buffer',
@@ -124,6 +126,23 @@ impl<T> core::ops::DerefMut for KVec<T> { fn deref_mut(&mut self) -> &mut [T] { 
 mod uapi { include!("FULL_UAPI"); }
 mod file { pub const DRM_ASAHI_RENDER_MESH_OUTPUT: u32 = crate::uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_MESH_OUTPUT; pub const MAX_COMMANDS_PER_SUBMISSION: u32 = 64; pub const MAX_SYNCS_PER_SUBMISSION: usize = 4096; }
 mod hw {
+    #[derive(Clone, Copy)]
+    pub struct Config {
+        pub num_clusters: u32,
+        pub gpu_generation: u32,
+        pub max_tile_buffer: u32,
+        pub supports_few_primitives: bool,
+        pub max_mesh_workgroups: u32,
+    }
+    impl Config { MESH_PREDICATE }
+    pub const DEFAULT: Config = Config {
+        num_clusters: 1, gpu_generation: 16, max_tile_buffer: 32 * 1024,
+        supports_few_primitives: true, max_mesh_workgroups: 1,
+    };
+    pub fn config(num_clusters: u32, gpu_generation: u32, supports_few_primitives: bool) -> Config {
+        Config { num_clusters, gpu_generation, supports_few_primitives, ..DEFAULT }
+    }
+
     pub const USER_RANGE: core::ops::Range<u64> = 0x4000..((1u64 << 42) - 0x8000);
     pub mod sizes { pub const MAX_ATTACHMENTS: usize = 16; }
     pub mod client { pub const PB_HEAP_SIZE:u64=0x10000000; CAPACITIES }
@@ -141,7 +160,7 @@ PRODUCTION_CONSTANTS
 PARSE_TYPES
 PRODUCTION_PARSER
 fn check_stream(bytes: &[u8]) -> Result {
-    parse_stream(bytes, 1, 16, true).map(|_| ())
+    parse_stream(bytes, &hw::DEFAULT).map(|_| ())
 }
 mod g17 {
     use core::mem::{align_of, MaybeUninit};
@@ -716,8 +735,7 @@ mod render_admission_tests {
         pub(crate) usc_base: u64,
         pub(crate) active_cores: u32,
         pub(crate) render_scs: [u16; 2],
-        pub(crate) max_tile_buffer: u32,
-        supports_few_primitives: bool,
+        cfg: &'a hw::Config,
     }
     use super::MAX_COMMANDS;
     RENDER_ADMISSION
@@ -729,7 +747,7 @@ mod render_admission_tests {
         fragment: &[uapi::drm_asahi_attachment],
     ) -> Result {
         let mut batch = SpanBatch::new();
-        check_render(&mut batch, ctx, cmd, vertex, fragment)?;
+        check_render_for(&mut batch, ctx, cmd, vertex, fragment)?;
         batch.flush(ctx.vm)
     }
 
@@ -767,7 +785,7 @@ mod render_admission_tests {
     #[test]
     fn compressed_zls_1x_layered_and_2x_accepted() {
         let vm = base_vm();
-        let ctx = Context { vm: &vm, usc_base: 1 << 40, active_cores: 10, render_scs: [0, 0], max_tile_buffer: 32 * 1024, supports_few_primitives: true };
+        let ctx = Context { vm: &vm, usc_base: 1 << 40, active_cores: 10, render_scs: [0, 0], cfg: &hw::DEFAULT };
         // 1x compressed D32F depth + stencil.
         let mut cmd = base_cmd();
         cmd.zls_ctrl = Z_COMP | S_COMP;
@@ -800,8 +818,8 @@ mod render_admission_tests {
     #[test]
     fn tile_buffer_limit_follows_the_context() {
         let vm = base_vm();
-        let k32 = Context { vm: &vm, usc_base: 1 << 40, active_cores: 10, render_scs: [0, 0], max_tile_buffer: 32 * 1024, supports_few_primitives: true };
-        let k48 = Context { max_tile_buffer: 48 * 1024, ..k32 };
+        let k32 = Context { vm: &vm, usc_base: 1 << 40, active_cores: 10, render_scs: [0, 0], cfg: &hw::DEFAULT };
+        let k48 = Context { cfg: &hw::Config { max_tile_buffer: 48 * 1024, ..hw::DEFAULT }, ..k32 };
         // 8 B x 32x32 x 4 samples = 32 KiB: accepted by both.
         let mut k32_tile = base_cmd();
         k32_tile.samples = 4;
@@ -822,7 +840,7 @@ mod render_admission_tests {
     #[test]
     fn compressed_zls_invalid_ctrl_alignment_and_vm_spans_rejected() {
         let vm = base_vm();
-        let ctx = Context { vm: &vm, usc_base: 1 << 40, active_cores: 10, render_scs: [0, 0], max_tile_buffer: 32 * 1024, supports_few_primitives: true };
+        let ctx = Context { vm: &vm, usc_base: 1 << 40, active_cores: 10, render_scs: [0, 0], cfg: &hw::DEFAULT };
         let valid = || {
             let mut cmd = base_cmd();
             cmd.zls_ctrl = Z_COMP | S_COMP;
@@ -879,7 +897,7 @@ mod render_admission_tests {
     #[test]
     fn submit_wide_span_batch_dedups_and_flushes_once_across_passes() {
         let vm = base_vm();
-        let ctx = Context { vm: &vm, usc_base: 1 << 40, active_cores: 10, render_scs: [0, 0], max_tile_buffer: 32 * 1024, supports_few_primitives: true };
+        let ctx = Context { vm: &vm, usc_base: 1 << 40, active_cores: 10, render_scs: [0, 0], cfg: &hw::DEFAULT };
         let mut batch = SpanBatch::new();
         for pass in 0..4u64 {
             let mut cmd = base_cmd();
@@ -887,7 +905,7 @@ mod render_admission_tests {
             cmd.zls_ctrl = Z_COMP;
             cmd.depth.base = BASE_GVA + 0x20_0000 + pass * 0x4000;
             cmd.depth.comp_base = BASE_GVA + 0x24_0000 + pass * 0x4000;
-            assert_eq!(check_render(&mut batch, &ctx, &cmd, &[], &[]), Ok(()));
+            assert_eq!(check_render_for(&mut batch, &ctx, &cmd, &[], &[]), Ok(()));
         }
         assert_eq!(vm.batch_calls.get(), 0);
         assert_eq!(batch.flush(&vm), Ok(()));
@@ -895,7 +913,7 @@ mod render_admission_tests {
         let mut guard = vm.read_lock().unwrap();
         let mut proof = SpanProof::new();
         let epoch = guard.epoch();
-        assert_eq!(check_render(&mut batch, &ctx, &base_cmd(), &[], &[]), Ok(()));
+        assert_eq!(check_render_for(&mut batch, &ctx, &base_cmd(), &[], &[]), Ok(()));
         assert_eq!(batch.flush_locked_with_proof(&mut guard, epoch, &mut proof), Ok(()));
         assert_eq!(vm.batch_calls.get(), 1);
         drop(guard);
@@ -905,40 +923,59 @@ mod render_admission_tests {
         bad_unmapped.zls_ctrl = Z_COMP;
         bad_unmapped.depth.base = BASE_GVA + 0x20_0000;
         bad_unmapped.depth.comp_base = BASE_GVA + 0x60_0000;
-        assert_eq!(check_render(&mut batch, &ctx, &base_cmd(), &[], &[]), Ok(()));
-        assert_eq!(check_render(&mut batch, &ctx, &bad_unmapped, &[], &[]), Ok(()));
+        assert_eq!(check_render_for(&mut batch, &ctx, &base_cmd(), &[], &[]), Ok(()));
+        assert_eq!(check_render_for(&mut batch, &ctx, &bad_unmapped, &[], &[]), Ok(()));
         assert_eq!(batch.flush(&vm), Err(ENOENT));
 
         let mut bad_ro = bad_unmapped;
         bad_ro.depth.comp_base = BASE_GVA + 0x50_0000;
-        assert_eq!(check_render(&mut batch, &ctx, &base_cmd(), &[], &[]), Ok(()));
-        assert_eq!(check_render(&mut batch, &ctx, &bad_ro, &[], &[]), Ok(()));
+        assert_eq!(check_render_for(&mut batch, &ctx, &base_cmd(), &[], &[]), Ok(()));
+        assert_eq!(check_render_for(&mut batch, &ctx, &bad_ro, &[], &[]), Ok(()));
         assert_eq!(batch.flush(&vm), Err(EACCES));
+    }
+
+    #[test]
+    fn t6031_unadvertised_mesh_flag() {
+        let vm = base_vm();
+        let ctx = Context {
+            vm: &vm, usc_base: 1 << 40, active_cores: 40, render_scs: [0, 0],
+            cfg: &hw::Config { max_mesh_workgroups: 0, ..hw::config(4, 15, false) },
+        };
+        for (flags, expected) in [(0, Ok(())), (1 << 26, Err(EINVAL))] {
+            let mut r = super::render();
+            r.flags = flags;
+            let stream = super::entry(super::CMD_RENDER, &super::data(&r)[..256], [super::NONE; 2]);
+            let parsed = super::parse_stream(&stream, ctx.cfg).map(|_| ());
+            let mut cmd = base_cmd();
+            cmd.flags |= flags;
+            let checked = check_render_for(&mut SpanBatch::new(), &ctx, &cmd, &[], &[]);
+            assert_eq!((parsed, checked), (expected, expected));
+        }
     }
 
     #[test]
     fn few_primitives_flag_admitted_in_parse_and_render_check() {
         let vm = base_vm();
-        let ctx_on = Context { vm: &vm, usc_base: 1 << 40, active_cores: 10, render_scs: [0, 0], max_tile_buffer: 32 * 1024, supports_few_primitives: true };
-        let ctx_off = Context { supports_few_primitives: false, ..ctx_on };
+        let ctx_on = Context { vm: &vm, usc_base: 1 << 40, active_cores: 10, render_scs: [0, 0], cfg: &hw::DEFAULT };
+        let ctx_off = Context { cfg: &hw::config(1, 16, false), ..ctx_on };
 
         let mut r = super::render();
         r.flags = FEW_PRIMITIVES;
         let few_stream = super::entry(super::CMD_RENDER, &super::data(&r)[..256], [super::NONE; 2]);
         // Enabled chips (G16 T8132, G15 T6030) accept FEW_PRIMITIVES in parse_stream.
-        assert!(super::parse_stream(&few_stream, 1, 16, true).is_ok());
-        assert!(super::parse_stream(&few_stream, 2, 15, true).is_ok());
+        assert!(super::parse_stream(&few_stream, &hw::config(1, 16, true)).is_ok());
+        assert!(super::parse_stream(&few_stream, &hw::config(2, 15, true)).is_ok());
         // Disabled chips (unverified G15 T8122/T6031, or any disabled G16) fail closed.
-        assert_eq!(super::parse_stream(&few_stream, 1, 16, false).err(), Some(EINVAL));
-        assert_eq!(super::parse_stream(&few_stream, 1, 15, false).err(), Some(EINVAL));
+        assert_eq!(super::parse_stream(&few_stream, &hw::config(1, 16, false)).err(), Some(EINVAL));
+        assert_eq!(super::parse_stream(&few_stream, &hw::config(1, 15, false)).err(), Some(EINVAL));
 
         // NO_VERTEX_CLUSTERING stays admitted on G15 regardless of supports_few_primitives,
         // and rejected on G16.
         r.flags = NO_VERTEX_CLUSTERING;
         let nvc_stream = super::entry(super::CMD_RENDER, &super::data(&r)[..256], [super::NONE; 2]);
-        assert!(super::parse_stream(&nvc_stream, 1, 15, false).is_ok());
-        assert!(super::parse_stream(&nvc_stream, 2, 15, true).is_ok());
-        assert_eq!(super::parse_stream(&nvc_stream, 1, 16, true).err(), Some(EINVAL));
+        assert!(super::parse_stream(&nvc_stream, &hw::config(1, 15, false)).is_ok());
+        assert!(super::parse_stream(&nvc_stream, &hw::config(2, 15, true)).is_ok());
+        assert_eq!(super::parse_stream(&nvc_stream, &hw::config(1, 16, true)).err(), Some(EINVAL));
 
         r.flags = FEW_PRIMITIVES | DBIAS_IS_INT;
         assert!(super::check_stream(
@@ -952,14 +989,16 @@ mod render_admission_tests {
         assert_eq!(check_render_one(&ctx_off, &cmd, &[], &[]), Err(EINVAL));
 
         // Also check G15 render admission directly (both enabled and disabled).
+        let g15_on = Context { cfg: &hw::config(2, 15, true), ..ctx_on };
+        let g15_off = Context { cfg: &hw::config(1, 15, false), ..ctx_off };
         let mut batch = SpanBatch::new();
-        assert_eq!(check_render_for(&mut batch, &ctx_on, &cmd, &[], &[], 15), Ok(()));
+        assert_eq!(check_render_for(&mut batch, &g15_on, &cmd, &[], &[]), Ok(()));
         batch.clear();
-        assert_eq!(check_render_for(&mut batch, &ctx_off, &cmd, &[], &[], 15), Err(EINVAL));
+        assert_eq!(check_render_for(&mut batch, &g15_off, &cmd, &[], &[]), Err(EINVAL));
         let mut nvc_cmd = base_cmd();
         nvc_cmd.flags |= NO_VERTEX_CLUSTERING;
         batch.clear();
-        assert_eq!(check_render_for(&mut batch, &ctx_off, &nvc_cmd, &[], &[], 15), Ok(()));
+        assert_eq!(check_render_for(&mut batch, &g15_off, &nvc_cmd, &[], &[]), Ok(()));
 
         cmd.isp_dbias_base = BASE_GVA + 0x200;
         cmd.flags |= DBIAS_IS_INT;
@@ -976,14 +1015,14 @@ mod render_admission_tests {
 
         // First flush populates the proof for epoch 1.
         let mut batch = SpanBatch::new();
-        let ctx = Context { vm: &vm, usc_base: 1 << 40, active_cores: 10, render_scs: [0, 0], max_tile_buffer: 32 * 1024, supports_few_primitives: true };
-        check_render(&mut batch, &ctx, &cmd, &[], &[]).unwrap();
+        let ctx = Context { vm: &vm, usc_base: 1 << 40, active_cores: 10, render_scs: [0, 0], cfg: &hw::DEFAULT };
+        check_render_for(&mut batch, &ctx, &cmd, &[], &[]).unwrap();
         assert_eq!(batch.flush_with_proof(&vm, &mut proof), Ok(()));
         assert_eq!(vm.batch_calls.get(), 1);
 
         // Second flush at unchanged epoch hits the proof with zero VM walks.
         let mut batch = SpanBatch::new();
-        check_render(&mut batch, &ctx, &cmd, &[], &[]).unwrap();
+        check_render_for(&mut batch, &ctx, &cmd, &[], &[]).unwrap();
         assert_eq!(batch.flush_with_proof(&vm, &mut proof), Ok(()));
         assert_eq!(vm.batch_calls.get(), 1);
 
@@ -995,7 +1034,7 @@ mod render_admission_tests {
         };
         let ranges_before = vm.batch_ranges.get();
         let mut batch = SpanBatch::new();
-        check_render(&mut batch, &ctx, &cmd, &[att], &[]).unwrap();
+        check_render_for(&mut batch, &ctx, &cmd, &[att], &[]).unwrap();
         assert_eq!(batch.flush_with_proof(&vm, &mut proof), Ok(()));
         assert_eq!(vm.batch_calls.get(), 2);
         assert_eq!(vm.batch_ranges.get() - ranges_before, 1);
@@ -1003,7 +1042,7 @@ mod render_admission_tests {
         // Locked flush under a held VmReadGuard also skips already-proven spans.
         let covers_before = vm.cover_calls.get();
         let mut batch = SpanBatch::new();
-        check_render(&mut batch, &ctx, &cmd, &[att], &[]).unwrap();
+        check_render_for(&mut batch, &ctx, &cmd, &[att], &[]).unwrap();
         let mut guard = vm.read_lock().unwrap();
         let epoch = guard.epoch();
         assert_eq!(batch.flush_locked_with_proof(&mut guard, epoch, &mut proof), Ok(()));
@@ -1017,19 +1056,19 @@ mod render_admission_tests {
 
         // Repopulate, then simulate an unmap that bumps the epoch: cached proof is invalidated.
         let mut batch = SpanBatch::new();
-        check_render(&mut batch, &ctx, &cmd, &[att], &[]).unwrap();
+        check_render_for(&mut batch, &ctx, &cmd, &[att], &[]).unwrap();
         assert_eq!(batch.flush_with_proof(&vm, &mut proof), Ok(()));
         vm.maps.remove(1);
         vm.epoch.set(Some(2));
         let mut batch = SpanBatch::new();
-        let ctx = Context { vm: &vm, usc_base: 1 << 40, active_cores: 10, render_scs: [0, 0], max_tile_buffer: 32 * 1024, supports_few_primitives: true };
-        check_render(&mut batch, &ctx, &cmd, &[att], &[]).unwrap();
+        let ctx = Context { vm: &vm, usc_base: 1 << 40, active_cores: 10, render_scs: [0, 0], cfg: &hw::DEFAULT };
+        check_render_for(&mut batch, &ctx, &cmd, &[att], &[]).unwrap();
         assert_eq!(batch.flush_with_proof(&vm, &mut proof), Err(ENOENT));
 
         // Epoch None (concurrent mutation) never serves a stale cached proof.
         vm.epoch.set(None);
         let mut batch = SpanBatch::new();
-        check_render(&mut batch, &ctx, &cmd, &[], &[]).unwrap();
+        check_render_for(&mut batch, &ctx, &cmd, &[], &[]).unwrap();
         let calls_before = vm.batch_calls.get();
         assert_eq!(batch.flush_with_proof(&vm, &mut proof), Ok(()));
         assert_eq!(vm.batch_calls.get(), calls_before + 1);
@@ -1037,7 +1076,7 @@ mod render_admission_tests {
 }
 '''
 replacements = {'FULL_UAPI': str(BINDINGS), 'READER': reader,
-                'CAPACITIES': capacities, 'FW_GRAPH': str(SOURCE.parent/'fw/graph.rs'),
+                'MESH_PREDICATE': predicate, 'CAPACITIES': capacities, 'FW_GRAPH': str(SOURCE.parent/'fw/graph.rs'),
                 'FW_WORK': str(SOURCE.parent/'fw/work.rs'), 'FULL_ENCODER': str(SOURCE.parent/'encode.rs'),
                 'RT_SCS_MOD': str(SOURCE.parent.parent/'rt_scs.rs'),
                 'RT_MOD': str(SOURCE.parent/'rt.rs'),
