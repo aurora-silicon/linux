@@ -865,6 +865,7 @@ static void test_nvdec_init_and_fini(void)
 	lsf_nvdec.img = 0x14000;
 	g_reg_110_corrupt_readback = true;
 	assert(gp102_nvdec_init(&nvdec) == -EIO);
+	assert(g_err_count > 0);
 	assert(g_falcon_put_calls == 1);
 	assert(g_falcon_start_calls == 0);
 }

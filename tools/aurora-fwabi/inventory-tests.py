@@ -167,6 +167,13 @@ def main():
     windows = {r['symbol'] for r in rows if r['area'] == 'PMP SRAM keep windows'}
     assert {'HW_CFG_T6041', 'HW_CFG_T8132', 'HW_CFG_T8112'} <= windows
     assert all(('drivers/soc/apple/pmp.rs', name) in gen for name in ('HW_CFG_T6041', 'HW_CFG_T8132'))
+    assert ('drivers/soc/apple/sleep-t6040.h', 't6040_wake_mask') in gen
+    for name in ('t6040_cluster_first_bit', 't6040_cluster_slots', 't6040_cpu_start_first_bit',
+                 'slots', 't6040_atc_common', 't6040_atc_words'):
+        assert ('drivers/soc/apple/sleep-t6040.h', name) in gen
+    nco = [r for r in rows if r['symbol'].startswith('T6020_NCO_')]
+    assert ('drivers/soc/apple/sleep-t6020.h', 'T6020_NCO_CHANS') in gen
+    assert len(nco) == 10 and sum(r['input'] == 'none' for r in nco) == 9
     missing = syms - gen
     assert not missing, f'generator bindings the inventory does not see: {sorted(missing)}'
     areas = {r['area'] for r in rows}

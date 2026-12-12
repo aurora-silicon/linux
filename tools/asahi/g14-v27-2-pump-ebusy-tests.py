@@ -8,7 +8,8 @@ Extracts and compiles the production G14 27.2 runtime state-machine paths from:
     `State` helpers including `fail_publication`, `Runtime::{healthy,submit,
     withdraw,fail_all,acknowledge,free_slots,handle_ring_busy,pump,
     publish_compute,publish_render,retire_slot,retire_render,advance,service,
-    service_locked,sleep_prepare,sleep_complete,stop}`)
+    service_locked,log_silent_hang,sleep_prepare,sleep_complete,stop}`)
+  - drivers/gpu/drm/asahi/g14_v27_2_abi.rs (timeout policy and recovery ledger)
 
 Verifies all positive scenarios and kills each negative-control mutation with
 a Rust assertion panic (exit 101).
@@ -57,9 +58,8 @@ def extract_line(source, prefix):
 
 def build_harness(mutation=None):
     g14_src = (ASAHI / 'g14_v27_2.rs').read_text()
-    # The CLPC cap's ceiling steps, as production computes them.
-    clpc_ceiling_fn = extract_item((ASAHI / 'g14_v27_2_abi.rs').read_text(),
-                                   'pub(crate) const fn clpc_ceiling(').replace('pub(crate) ', 'pub ', 1)
+    abi = (ASAHI / 'g14_v27_2_abi.rs').read_text()
+    clpc_ceiling_fn = extract_item(abi, 'pub(crate) const fn clpc_ceiling(')
     v27_2_src = (ASAHI / 'gpu/v27_2.rs').read_text()
 
     # Structural assertions on production sources.
@@ -108,6 +108,7 @@ def build_harness(mutation=None):
         'retire_slot': extract_item(rt_impl, '    fn retire_slot(&self, state: &mut State, slot: usize) {'),
         'retire_render': extract_item(rt_impl, '    fn retire_render(&self, state: &mut State) -> Result {'),
         'retire_render_head': extract_item(rt_impl, '    fn retire_render_head('),
+        'log_silent_hang': extract_item(rt_impl, '    fn log_silent_hang('),
         'advance': extract_item(rt_impl, '    fn advance(&self, state: &mut State) -> Result {'),
         'service': extract_item(rt_impl, '    fn service(&self) {'),
         'service_locked': extract_item(rt_impl, '    fn service_locked(&self, state: &mut State) {'),
@@ -262,7 +263,13 @@ macro_rules! container_of {{
     }};
 }}
 
-macro_rules! dev_err {{ ($dev:expr, $($t:tt)*) => {{ {{ let _ = $dev; }} }}; }}
+static ERROR_LOG: StdMutex<Vec<&'static str>> = StdMutex::new(Vec::new());
+macro_rules! dev_err {{
+    ($dev:expr, $fmt:literal $($args:tt)*) => {{{{
+        let _ = $dev;
+        ERROR_LOG.lock().unwrap().push($fmt);
+    }}}};
+}}
 macro_rules! dev_warn {{ ($dev:expr, $($t:tt)*) => {{ {{ let _ = $dev; }} }}; }}
 macro_rules! dev_info {{ ($dev:expr, $($t:tt)*) => {{ {{ let _ = $dev; }} }}; }}
 macro_rules! dev_dbg {{ ($dev:expr, $($t:tt)*) => {{ {{ let _ = $dev; }} }}; }}
@@ -272,6 +279,7 @@ static NOW_US: AtomicI64 = AtomicI64::new(1_000_000);
 
 fn reset_clock() {{
     NOW_US.store(1_000_000, Ordering::SeqCst);
+    ERROR_LOG.lock().unwrap().clear();
 }}
 
 fn advance_ms(ms: i64) {{
@@ -1036,23 +1044,13 @@ impl DelayedWork {{
 
 mod g14_v27_2_abi {{
 {clpc_ceiling_fn}
-    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-    pub enum TimeoutAction {{
-        FailAll,
-        Recover,
-    }}
-    pub fn command_timeout_action(phase: u32) -> TimeoutAction {{
-        if phase == 1 {{ TimeoutAction::Recover }} else {{ TimeoutAction::FailAll }}
-    }}
+    {extract_item(abi, 'pub(crate) enum TimeoutAction', attributes=True)}
+    {extract_item(abi, 'pub(crate) const fn command_timeout_action(')}
     pub fn guard_releasable(live: bool, kept: bool) -> bool {{
         !live && !kept
     }}
-    #[derive(Default, Debug)]
-    pub struct RecoveryLedger;
-    impl RecoveryLedger {{
-        pub fn report_answered(&mut self) -> bool {{ false }}
-        pub fn last(&self) -> Option<u64> {{ None }}
-    }}
+    {extract_item(abi, 'pub(crate) struct RecoveryLedger', attributes=True)}
+    {extract_item(abi, 'impl RecoveryLedger')}
     #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
     pub struct AutoPmState;
     impl AutoPmState {{
@@ -1241,7 +1239,6 @@ impl Runtime {{
     fn fail_doomed(&self, _state: &mut State, _packet: &Arc<Packet>, _err: Error) {{}}
     fn keep<T>(&self, _list: &mut KVec<T>, _flight: T) {{}}
     fn recover(&self, _state: &mut State, _error: Error, _slot: i32) -> Result<bool> {{ Ok(false) }}
-    fn log_silent_hang(&self, _state: &State, _work: &str) {{}}
 
 {rt_body}
 }}
@@ -1500,6 +1497,7 @@ fn test_render_persistent_ebusy_timeout_leaves_vm_and_runtime_healthy() {{
     assert!(!pkt_r.guard_quarantined.load(Ordering::SeqCst));
     assert_eq!(vm.vm_status.count(), 0, "EBUSY timeout must not poison VmStatus");
     assert!(rt.healthy(), "EBUSY timeout must keep runtime healthy");
+    assert_eq!(device_loss_reports(), 0);
 
     let (compute_retired, compute_stamp) = {{
         let g = rt.state.lock();
@@ -1687,6 +1685,42 @@ fn test_multi_command_packet_retired_prefix_then_tail_fails() {{
     assert!(rt.healthy());
 }}
 
+fn device_loss_reports() -> usize {{
+    ERROR_LOG.lock().unwrap().iter()
+        .filter(|line| line.contains("Global GET_PARAMS") && line.contains("ENODEV"))
+        .count()
+}}
+
+fn test_silent_fragment_timeout_reports_device_loss_once() {{
+    reset_clock();
+    let rt = Runtime::new();
+    let pkt = Packet::render(mmu::Vm::new(1), render::QueueRender::new());
+    assert_eq!(rt.submit(pkt.clone()), Ok(()));
+    {{
+        let guard = rt.state.lock();
+        let state = guard.as_ref().unwrap();
+        // The barrier and fragment occupy two entries for this one render.
+        assert_eq!(state.rendering.len(), 1);
+        assert_eq!(state.root.render_targets[FRAGMENT].load(Ordering::SeqCst), 2);
+        // Only the tiler retires. The firmware stays in phase zero.
+        state.root.render_done_flags[TILER].store(true, Ordering::SeqCst);
+    }}
+    advance_ms(COMMAND_TIMEOUT_MS - 1);
+    rt.service();
+    assert!(rt.healthy());
+    assert_eq!(device_loss_reports(), 0);
+
+    advance_ms(2);
+    rt.service();
+    assert_eq!(pkt.outcome(), Some(Err(ETIMEDOUT)));
+    assert!(pkt.guard_quarantined.load(Ordering::SeqCst));
+    assert!(!rt.healthy());
+    assert_eq!(device_loss_reports(), 1);
+    assert_eq!(rt.submit(Packet::compute(mmu::Vm::new(2), 1)), Err(EIO));
+    rt.service();
+    assert_eq!(device_loss_reports(), 1);
+}}
+
 fn test_multi_command_packet_inflight_prefix_hang_still_poisons_vm() {{
     reset_clock();
     let rt = Runtime::new();
@@ -1705,6 +1739,7 @@ fn test_multi_command_packet_inflight_prefix_hang_still_poisons_vm() {{
     assert!(!pkt.guard_released.load(Ordering::SeqCst));
     assert!(pkt.guard_quarantined.load(Ordering::SeqCst));
     assert!(vm.vm_status.errors().contains(&ETIMEDOUT));
+    assert_eq!(device_loss_reports(), 1);
 }}
 
 fn test_withdraw_front_and_nonfront_during_ebusy_wait() {{
@@ -2039,6 +2074,7 @@ fn main() {{
     test_pre_publication_errors_do_not_poison_vm_status();
     test_multi_command_packet_inflight_prefix_defers_fail_packet();
     test_multi_command_packet_retired_prefix_then_tail_fails();
+    test_silent_fragment_timeout_reports_device_loss_once();
     test_multi_command_packet_inflight_prefix_hang_still_poisons_vm();
     test_withdraw_front_and_nonfront_during_ebusy_wait();
     test_sleep_prepare_and_sleep_complete_during_ebusy_wait();
@@ -2048,7 +2084,7 @@ fn main() {{
     test_urgent_packet_preempting_ring_wait_gets_own_deadline();
     test_render_publishes_early_only_for_same_queue_fragment_waits();
     test_deferred_fragment_is_published_only_after_a_successful_predecessor();
-    println!("g14-v27-2-pump-ebusy-tests: all 18 cases passed");
+    println!("g14-v27-2-pump-ebusy-tests: all 19 cases passed");
 }}
 '''
 
