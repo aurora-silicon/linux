@@ -38,6 +38,10 @@ typedef uint64_t u64;
 #define DIV_ROUND_UP(n, d) (((n) + (d) - 1) / (d))
 #define check_add_overflow(a, b, d) __builtin_add_overflow(a, b, d)
 #define check_mul_overflow(a, b, d) __builtin_mul_overflow(a, b, d)
+#define DRM_FORMAT_XRGB8888 0x34325258U
+#define DRM_FORMAT_ARGB8888 0x34325241U
+#define DRM_FORMAT_XRGB2101010 0x30335258U
+#define DRM_FORMAT_ARGB2101010 0x30335241U
 #define DRM_FORMAT_MOD_LINEAR 0ULL
 #define DRM_FORMAT_MOD_APPLE_INTERCHANGE ((0x0cULL << 56) | 3)
 static inline unsigned long roundup_pow_of_two(unsigned long n) {
@@ -369,8 +373,6 @@ def plane(root):
     present = header_body((root / APPLE / 'iomfb_m4_present.h').read_text())
     atomic = block(source, 'static int apple_plane_atomic_check_v26_6(')
     return production(root) + r'''
-#define DRM_FORMAT_XRGB8888 0x34325258U
-#define DRM_FORMAT_ARGB8888 0x34325241U
 #define DRM_PLANE_NO_SCALING (1U << 16)
 #define IS_ERR(p) ((uintptr_t)(p) >= (uintptr_t)-4095)
 #define PTR_ERR(p) ((intptr_t)(p))
@@ -931,6 +933,12 @@ def backend(root):
     backend = (root / APPLE / 'iomfb_m4.c').read_text()
     iomfb_h = (root / APPLE / 'iomfb.h').read_text()
     core = (root / 'drivers/gpu/drm/drm_color_mgmt.c').read_text()
+    edr = (root / APPLE / 'dcp-edr.h').read_text()
+    edr_helpers = '\n'.join(line for line in edr.splitlines()
+                            if line.startswith(('#define DCP_EDR_UNITY', '#define DCP_EDR_STEP_UP')))
+    for name in ('static inline u32 dcp_edr_target(', 'static inline u32 dcp_edr_next(',
+                 'static inline u64 dcp_binary64_ratio('):
+        edr_helpers += '\n' + block(edr, name)
     backlight = (root / APPLE / 'dcp_backlight.c').read_text()
     functions = '\n'.join(block(backlight, name) for name in (
         'bool dcp_backlight_active(', 'int dcp_backlight_dpms(',
@@ -963,8 +971,6 @@ static u64 mul_u32_u32(u32 x,u32 y) { return (u64)x*y; }
         block(iomfb_h, 'struct iomfb_set_matrix_resp {') + ' __attribute__((packed));\n' + r'''
 _Static_assert(sizeof(struct iomfb_set_matrix_req) == 80, "set_matrix request");
 _Static_assert(sizeof(struct iomfb_set_matrix_resp) == 4, "set_matrix response");
-#define DRM_FORMAT_XRGB8888 0x34325258U
-#define DRM_FORMAT_ARGB8888 0x34325241U
 #define DCP_FIRMWARE_H17P 1
 #define DCP_FIRMWARE_V_27_0 3
 #define DCP_IOMFB_METHODS_H17G 2
@@ -1016,6 +1022,9 @@ struct apple_dcp {
     struct { struct dcp_backlight_state state; int lock; } backlight;
     int fw_compat;
     struct { int iomfb_method_profile; } hw;
+    struct { u32 peak_nits, edr_ceiling; } panel;
+    u32 edr_hm, edr_sdr;
+    bool output_edr, edr_restart, edr_sent, edr_ramping;
     bool quiescing;
 };
 struct drm_format_info { u32 format; unsigned num_planes; };
@@ -1143,14 +1152,20 @@ static void d590_done(struct dcp_m4_runtime *r,struct dcp_m4_swap_state *swap)
     assert(!dcp_m4_swap_record_done(swap,publications));
     if(!forget_d590) r->swap_done_ts=d590_at(publications);
 }
+#define min_t(t,a,b) min((t)(a),(t)(b))
+#define clamp(v,lo,hi) clamp_val(v,lo,hi)
+#define GENMASK_ULL(h,l) ((UINT64_MAX << (l)) & (UINT64_MAX >> (63 - (h))))
+''' + edr_helpers + '\n' + block(backend, 'struct dcp_m4_edr_plan {') + ';\n' + \
+        block(backend, 'static void dcp_m4_plan_edr(') + r'''
 static int dcp_m4_runtime_swap_brightness(struct dcp_m4_runtime *r,
-    const struct dcp_m4_frame *frame,bool brightness,u32 nits)
+    const struct dcp_m4_frame *frame,bool brightness,u32 nits,const struct dcp_m4_edr_plan *edr)
 {
     u8 bytes[0x1bd8],reply[12]={0};
     struct dcp_m4_swap_state swap={0};
     u32 before=r->dcp->owner->backlight.state.actual;
     assert(r->dcp->lock==1);
     event('S');
+    assert(!edr); /* The existing SDR panel fixtures must stay on the SDR path. */
     assert(!dcp_m4_swap_encode(bytes,sizeof(bytes),++publications,frame,brightness,nits));
     assert(!dcp_m4_swap_begin(&swap,publications));
     carried_brightness=brightness; carried_nits=nits;
