@@ -543,7 +543,7 @@ ASAHI_TESTS = {
                                      'skip-split'), []),
     # The external DCP's hibernation restore checks the always-on power word first.
     'dcp-hib-ext27-power-tests.py': [([], PASS)]
-        + mutations('--mutation', ('always-on',), []),
+        + mutations('--mutation', ('always-on', 'stale-idle-power'), []),
     # Primary DCPs with external outputs route to dcp_s2r_ext_capable().
     'dcp-s2r-primary-ext-tests.py': [([], PASS)]
         + mutations('--mutation', ('keep-internal', 'drop-ext-route', 'ignore-ext-output',

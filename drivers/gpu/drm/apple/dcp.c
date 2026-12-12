@@ -13489,8 +13489,6 @@ static void dcp_s2r_start_stuck(struct apple_dcp *dcp)
 	WRITE_ONCE(dcp->crashed, true);
 }
 
-static int dcp_s2r_dart_gapf_ready(struct device *dev);
-
 static int dcp_s2r_poll_domain_off(struct apple_dcp *dcp, void __iomem *ps, u32 offset,
 				   bool ext_bits, bool member, u32 *val)
 {
@@ -17636,6 +17634,8 @@ static int dcp_hib_ext27_open_darts(struct apple_dcp *dcp)
 static void dcp_hib_ext27_idle_open(struct apple_dcp *dcp)
 {
 	scoped_guard(mutex, &dcp->ext_idle_lock) {
+		/* A suspend before the idle timer fires must see the new session's power. */
+		dcp->ext_idle_power = DCP_EXT_POWER_ON;
 		dcp->ext_idle_domains_off = false;
 		dcp->s2r_domains_up = false;
 		dcp->s2r_pmc_off = false;

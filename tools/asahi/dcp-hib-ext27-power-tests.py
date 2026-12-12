@@ -8,8 +8,11 @@ loader's hand-off, actual 4 or 0 while the CPU waits in WFI), and the ones a
 powered-down processor shows (target 0, manual clock gate, parent off). It must
 read only the power word. The restart work must run the gate before it reads any
 register of the processor (dcp_hib_log_coproc(), the RUN check) or its DARTs.
+After a successful restart, suspend must work even before the first idle timer
+fires, including when the image recorded the display domains as powered off.
 
 --mutation always-on makes the gate pass everything and must fail.
+--mutation stale-idle-power keeps the image's old power state and must fail.
 """
 import argparse
 import re
@@ -46,8 +49,26 @@ typedef uint32_t u32;
 #define GENMASK(h, l) (((~0u) << (l)) & (~0u >> (31 - (h))))
 #define FIELD_GET(m, v) (((v) & (m)) / ((m) & ~((m) << 1)))
 #define dev_info(dev, ...) ((void)0)
+#define WRITE_ONCE(x, v) ((x) = (v))
+#define scoped_guard(kind, lock) for (bool once = true; once; once = false)
+#define guard(kind) (void)
+#define lockdep_assert_held(lock) ((void)(lock))
 struct dcp_s2r_layout { unsigned int disp_cpu; };
-struct apple_dcp { void *dev; };
+enum power { DCP_EXT_POWER_ON, DCP_EXT_POWER_OFF, DCP_EXT_POWER_UNCERTAIN };
+struct apple_dcp {
+    void *dev;
+    enum power ext_idle_power;
+    enum { DCP_EXT_IDLE_ON, DCP_EXT_IDLE_OFF, DCP_EXT_IDLE_FAILED, DCP_EXT_IDLE_CLOSED } ext_idle_state;
+    enum { DCP_HIB_NONE, DCP_HIB_RESTARTING } hib_phase;
+    int ext_idle_lock, hpd_mutex, ext_idle_wq, ext_idle_err;
+    bool ext_idle_initialized, ext_idle_domains_off, ext_idle_paused, ext_idle_armed;
+    bool s2r_domains_up, s2r_pmc_off, s2r_pmc_restore, s2r_fw_down;
+};
+static void dcp_pmc_forget(struct apple_dcp *dcp) {}
+static void iomfb_pause_presentation(struct apple_dcp *dcp, bool pause) {}
+static void dcp_ext_idle_kick(struct apple_dcp *dcp) { dcp->ext_idle_armed = true; }
+static void cancel_delayed_work_sync(int *work) {}
+static int dcp_ext_idle_wake_locked(struct apple_dcp *dcp) { return -EINVAL; }
 static const struct dcp_s2r_layout layout = { .disp_cpu = 0x10 };
 static u32 word, reads, map_ret;
 static unsigned char block[0x20];
@@ -80,6 +101,25 @@ static int gate(u32 w)
     return dcp_hib_ext27_powered(&dcp);
 }
 
+static void restart_then_suspend(enum power saved)
+{
+    struct apple_dcp dcp = {
+        .ext_idle_initialized = true,
+        .ext_idle_state = DCP_EXT_IDLE_CLOSED,
+        .ext_idle_power = saved,
+        .ext_idle_domains_off = true,
+        .ext_idle_paused = true,
+        .s2r_fw_down = true,
+        .hib_phase = DCP_HIB_RESTARTING,
+    };
+
+    dcp_hib_ext27_idle_open(&dcp);
+    assert(dcp.ext_idle_state == DCP_EXT_IDLE_ON && dcp.ext_idle_armed);
+    assert(!dcp.ext_idle_paused && !dcp.s2r_fw_down && dcp.hib_phase == DCP_HIB_NONE);
+    assert(dcp_ext_idle_suspend(&dcp) == 0);
+    assert(!dcp.ext_idle_armed && !dcp.ext_idle_domains_off && dcp.ext_idle_power == DCP_EXT_POWER_ON);
+}
+
 int main(void)
 {
     struct apple_dcp dcp = { 0 };
@@ -95,6 +135,9 @@ int main(void)
     reads = 0;
     assert(dcp_hib_ext27_powered(&dcp) == -ENODEV && reads == 0);
     puts("PASS dcp_hib_ext27_powered");
+    restart_then_suspend(DCP_EXT_POWER_OFF);
+    restart_then_suspend(DCP_EXT_POWER_UNCERTAIN);
+    puts("PASS dcp_hib_ext27_idle_open followed by suspend");
     return 0;
 }
 '''
@@ -103,11 +146,17 @@ int main(void)
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--cc', default='cc')
-    ap.add_argument('--mutation', choices=['always-on'])
+    ap.add_argument('--mutation', choices=['always-on', 'stale-idle-power'])
     args = ap.parse_args()
 
     src = DCP.read_text()
     body = function(src, 'dcp_hib_ext27_powered')
+    reopen = function(src, 'dcp_hib_ext27_idle_open')
+    if args.mutation == 'stale-idle-power':
+        reset = 'dcp->ext_idle_power = DCP_EXT_POWER_ON;'
+        assert reopen.count(reset) == 1
+        reopen = reopen.replace(reset, '')
+    suspend = function(src, 'dcp_ext_idle_failed_dark_locked') + '\n' + function(src, 'dcp_ext_idle_suspend')
     if args.mutation == 'always-on':
         body = body.replace('\tif (ret)\n\t\treturn ret;\n\tif (', '\tif (ret)\n\t\treturn ret;\n\tif (1 || (', 1).replace('DCP_PS_ACTIVE)))\n\t\treturn 0;', 'DCP_PS_ACTIVE))))\n\t\treturn 0;', 1)
     # The power-word field names the function uses, as dcp.c defines them.
@@ -123,7 +172,7 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix='dcp-ext27-pwr-') as d:
         c, exe = Path(d) / 't.c', Path(d) / 't'
-        c.write_text(PRELUDE + fields + body + MAIN)
+        c.write_text('\n'.join((PRELUDE, fields, body, reopen, suspend, MAIN)))
         subprocess.run([args.cc, '-std=gnu11', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
                         '-Wno-unused-parameter', '-fsanitize=address,undefined',
                         '-fno-sanitize-recover=all', str(c), '-o', str(exe)], check=True)
