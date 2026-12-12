@@ -115,8 +115,8 @@ def mutate(code, name):
         old = "force_stepdown = true;"
         new = "force_stepdown = false;"
     elif name == "forget-voltage-fault":
-        old = "force_stepdown = cur_uv <= 0;"
-        new = "force_stepdown = false;"
+        old = "force_stepdown = cur_uv <= 0 || (max_uv && max_uv < min_uv);"
+        new = "force_stepdown = max_uv && max_uv < min_uv;"
     elif name == "ignore-planner-voltage":
         old = "force_stepdown || cur_uv <= 0 ||"
         new = "force_stepdown ||"
@@ -526,6 +526,48 @@ static void test_pwm_boundary(void)
 	assert(!nvkm_volt_floor_uv(&v.base, 399999));
 	v.base.func = NULL;
 	assert(!nvkm_volt_floor_uv(&v.base, 930000));
+}
+
+static void test_empty_voltage_range(void)
+{
+	struct gp100_clk c = mk();
+	struct nvkm_therm t = { .temp = 54 };
+	struct nvkm_volt v = { .uv = 1000000, .min_uv = 700000 };
+	struct nvkm_bios b = { .ceiling = HWMAX };
+	struct nvkm_device dev = { .therm = &t, .volt = &v, .bios = &b };
+	struct gp100_clk_plan plan;
+
+	c.base.subdev.device = &dev;
+	c.gpc_writable = c.boot_saved = c.reclocked = c.gpcpll_valid = true;
+	c.gpcpll.vco1.max_freq = HWMAX;
+	c.cur_src = GP100_SRC_GPCPLL;
+	c.cur_gpcpll_coeff = 0x010101;
+
+	/* A single valid point still permits a PLL plan. */
+	c.boot_uv = 1000000;
+	assert(!gp100_clk_plan_gpc_locked(&c, TOP_OPP, false, &plan));
+	assert(plan.khz == TOP_OPP && plan.req_uv == c.boot_uv);
+
+	/* No voltage satisfies both bounds. Keep the rail untouched. */
+	c.boot_uv++;
+	assert(!gp100_clk_plan_gpc_locked(&c, TOP_OPP, false, &plan));
+	assert(plan.safe_stepdown && !plan.need_volt);
+	assert(plan.khz == gp100_clk_lowest_opp_khz(SPPLL0));
+	gp100_clk_enforce_guard(&c.base);
+	assert(c.cur_khz == plan.khz && !v.writes && !c.pll_writes);
+
+	/* The controller minimum can also exceed the live limit. */
+	c.boot_uv = 750000;
+	v.min_uv = 1000001;
+	assert(!gp100_clk_plan_gpc_locked(&c, TOP_OPP, false, &plan));
+	assert(plan.safe_stepdown && !plan.need_volt);
+	assert(!gp100_clk_apply_plan_locked(&c, &plan, GP100_APPLY_AUTO));
+	assert(c.cur_khz == gp100_clk_lowest_opp_khz(SPPLL0) && !v.writes);
+
+	/* A read-only rail uses the measured value, independent of PWM limits. */
+	v.read_only = true;
+	assert(!gp100_clk_plan_gpc_locked(&c, TOP_OPP, false, &plan));
+	assert(plan.khz == TOP_OPP && !plan.need_volt && plan.read_only_uv == 1000000);
 }
 
 static void test_same_pll_voltage_limit(void)
@@ -1299,6 +1341,7 @@ int main(void)
 	assert(gp100_clk_therm_fault(&t, 50, 83));
 	test_guard_fault_recovery();
 	test_fan_fault_voltage_loss();
+	test_empty_voltage_range();
 	test_same_pll_voltage_limit();
 	test_guard_live_curve();
 	test_guard_voltage_loss();

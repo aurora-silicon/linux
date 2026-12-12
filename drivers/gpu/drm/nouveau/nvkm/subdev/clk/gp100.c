@@ -1819,6 +1819,19 @@ gp100_clk_plan_gpc_locked(struct gp100_clk *clk, u32 req_khz,
 		has_ceiling = true;
 	}
 
+	/*
+	 * A falling ceiling may leave no writable voltage at or above
+	 * the boot and controller floors. Park without programming a
+	 * value outside that range, even if the curve permits boost.
+	 */
+	if (volt_rw && max_uv && max_uv < min_uv) {
+		int ret = gp100_clk_plan_safe_stepdown(clk, req_khz, ceiling_khz,
+						       has_ceiling, temp, plan);
+
+		plan->need_volt = false;
+		return ret;
+	}
+
 	/* A writable voltage limit says nothing about the live rail. Keep
 	 * earlier guard faults binding even if the new sample has recovered.
 	 */
@@ -1871,14 +1884,12 @@ gp100_clk_plan_gpc_locked(struct gp100_clk *clk, u32 req_khz,
 			int ret;
 
 			if (volt_rw) {
-				u32 lo_uv = min(min_uv, max_uv);
-
 				ret = nvbios_vfe_gpc_min_uv(bios, pll_khz, temp,
-							    lo_uv, max_uv,
+							    min_uv, max_uv,
 							    &req_uv);
 				if (!ret)
 					req_uv = gp100_clk_refine_uv(device, pll_khz, temp,
-								     lo_uv, req_uv);
+								     min_uv, req_uv);
 			} else {
 				u32 cur_ceil = 0;
 
@@ -2282,19 +2293,24 @@ gp100_clk_enforce_guard(struct nvkm_clk *base)
 		need_stepdown = true;
 
 	if (!need_stepdown) {
+		bool volt_rw = device->volt && nvkm_volt_can_set(device->volt);
+		u32 min_uv = 0;
+
 		if (device->volt) {
 			cur_uv = nvkm_volt_get(device->volt);
-			max_uv = nvkm_volt_can_set(device->volt)
-				 ? nvkm_volt_max_uv(device->volt, temp)
-				 : (cur_uv > 0 ? (u32)cur_uv : 0);
+			if (volt_rw) {
+				min_uv = max(device->volt->min_uv, clk->boot_uv);
+				max_uv = nvkm_volt_max_uv(device->volt, temp);
+			} else if (cur_uv > 0) {
+				max_uv = cur_uv;
+			}
 		}
 		hw_cap_khz = clk->gpcpll_valid
 			     ? max(clk->sppll0_khz, clk->gpcpll.vco1.max_freq)
 			     : clk->sppll0_khz;
-		if (!bios || cur_uv <= 0 ||
-		    (device->volt && nvkm_volt_can_set(device->volt) && !max_uv) ||
+		force_stepdown = cur_uv <= 0 || (max_uv && max_uv < min_uv);
+		if (!bios || force_stepdown || (volt_rw && !max_uv) ||
 		    (max_uv && (u32)cur_uv > max_uv)) {
-			force_stepdown = cur_uv <= 0;
 			need_stepdown = true;
 		} else if (nvbios_vfe_gpc_max_khz(bios, cur_uv, temp, &ceiling_khz)) {
 			/*
