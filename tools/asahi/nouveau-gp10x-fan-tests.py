@@ -67,7 +67,7 @@ def build_source(mutation: str | None) -> str:
         assert old in policy_eval_code, "mutation target missing"
         policy_eval_code = policy_eval_code.replace(old, new, 1)
     elif mutation == "drop-pmu-active-fallback":
-        old = "else if (!(cpuctl & GP100_PMU_FALCON_CPUCTL_HALTED)) {"
+        old = "else if (!(cpuctl & GP100_PMU_FALCON_CPUCTL_HALTED) &&\n\t\t   !nvkm_pmu_ls_ready(device->pmu)) {"
         new = "else if (0 && !(cpuctl & GP100_PMU_FALCON_CPUCTL_HALTED)) {"
         assert old in gp100_code, "mutation target missing"
         gp100_code = gp100_code.replace(old, new, 1)
@@ -149,12 +149,20 @@ struct mock_mmio {
 	u32 first_duty;
 };
 
+struct nvkm_pmu;
 struct nvkm_device {
 	struct nvkm_bios *bios;
 	struct nvkm_gpio *gpio;
+	struct nvkm_pmu *pmu;
 	struct mock_mmio mmio;
 	u32 crystal;
 };
+static bool g_pmu_ls_ready;
+static bool nvkm_pmu_ls_ready(struct nvkm_pmu *pmu)
+{
+	(void)pmu;
+	return g_pmu_ls_ready;
+}
 
 enum nvbios_therm_fan_type {
 	NVBIOS_THERM_FAN_UNK = 0,
@@ -497,6 +505,14 @@ static void test_ownership_probe_and_safe_fallback(void)
 	assert(gp100_therm_fan_hw_controlled(&gt.base) == true);
 	assert(gp100_therm_fan_degraded(&gt.base) == true);
 
+	/* Case D: host-booted PMU LS RTOS active (not PRE_OS) -> SW fan control active */
+	g_pmu_ls_ready = true;
+	init_mock_therm(&gt, &dev, &gpio, &fan, 0x00000020, false);
+	assert(gp100_therm_fan_hw_controlled(&gt.base) == false);
+	assert(gp100_therm_fan_degraded(&gt.base) == false);
+	assert(gp100_fan_pwm_set(&gt.base, 16, 1000, 450) == 0);
+	assert(dev.mmio.reg_pwm_duty == 450);
+	g_pmu_ls_ready = false;
 	/* Neither polarity may reduce cooling, including at the endpoint. */
 	for (int inverted = 0; inverted < 2; inverted++) {
 		init_mock_therm(&gt, &dev, &gpio, &fan, 0x10, false);

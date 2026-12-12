@@ -13,12 +13,11 @@ class and chip it must follow:
 - every SGX-relative slot is in the hand table as Sgx(offset) with the
   computed size, and its relative address equals its offset;
 - every hand Sgx entry with a non-zero relative address is such a slot;
-- a hand Physical entry, or an Sgx entry with relative address 0, is a
-  computed slot of the chip, at its first window and with its size. A window
-  the table leaves uninstalled (None) only has to start there;
-- computed physical/host slots the table leaves out, and slots with more than
-  one window (the table carries the first), are listed, not failed. So is
-  slot 0 on chips whose software-interrupt window comes from the ADT.
+- every fixed physical or host-placed SGX slot is in the table with a zero
+  relative address. Installed slots must cover the computed window. The
+  uninstalled physical slots only describe the first base;
+- for G14X the default active-MCC mask must cover the banks in slot 3.
+  This does not establish which banks are active on a particular machine.
 
 Usage: tools/aurora-fwabi/gpu-regslot-check.py [--root DIR] [--facts FILE]
 """
@@ -41,6 +40,10 @@ BINDINGS = [
 
 # Classes whose slot 0 (AIC software interrupt) the host takes from the ADT.
 ADT_SLOT0 = {'G13G', 'G13X', 'G14G'}
+
+# The driver leaves these physical windows unmapped: MCache, streaming codec
+# and ANE doorbell. The ADT-sourced slot 0 is outside the computed slots.
+UNMAPPED_PHYSICAL = {3, 8, 12}
 
 INT = r'(?:0x[0-9a-fA-F_]+|\d[\d_]*)'
 REG = re.compile(
@@ -119,12 +122,36 @@ def load_facts(path):
     return out
 
 
+def check_mccs(text, chip, table_name, physical):
+    """Follow the G14X table's active_mccs initializer to its bank count."""
+    if 3 not in physical:
+        raise ValueError('no physical MCache slot 3')
+    bases, _ = physical[3]
+    if len(set(bases)) != len(bases):
+        raise ValueError('duplicate MCache window in slot 3')
+    text = strip_comments(text)
+    config = f'HWCONFIG_{chip.upper()}'
+    body = re.search(rf'\bconst {config}: [^;]*?\bv27_2:\s*Some\(HwConfigV27_2\s*\{{([^}}]*)\}}', text)
+    if not body or not re.search(rf'\bregisters:\s*{table_name}\s*,', body[1]):
+        raise ValueError(f'{config} does not select {table_name}')
+    active = re.search(r'\bactive_mccs:\s*Some\((\w+)\)\s*,', body[1])
+    if not active:
+        raise ValueError(f'{config} has no named active_mccs mask')
+    mask = re.search(rf'\bconst {active[1]}: u64\s*=\s*\(1\s*<<\s*(\w+)\)\s*-\s*1\s*;', text)
+    if not mask:
+        raise ValueError(f'{active[1]} must set one low bit per MCC')
+    count = re.search(rf'\bconst {mask[1]}: usize\s*=\s*({INT})\s*;', text)
+    if not count or num(count[1]) != len(bases):
+        raise ValueError(f'{mask[1]} must equal the {len(bases)} default MCache windows in slot 3')
+
+
 def check(root, facts_path):
     facts = load_facts(facts_path)
     errors, notes, bound = [], [], 0
     for fname, const, build, cls, chip in BINDINGS:
         where = f'{ASAHI}/{fname}:{const}'
-        rows = table((Path(root) / ASAHI / fname).read_text(), const)
+        text = (Path(root) / ASAHI / fname).read_text()
+        rows = table(text, const)
         if rows is None:
             errors.append(f'{where}: table not found')
             continue
@@ -138,10 +165,17 @@ def check(root, facts_path):
         fixed = {s: ('Physical', w) for s, w in chips[chip][0].items()}
         fixed.update({s: ('Sgx', w) for s, w in chips[chip][1].items()})
         tag = f'{build} {cls} {chip}'
+        if cls == 'G14X':
+            try:
+                check_mccs(text, chip, const, chips[chip][0])
+            except ValueError as e:
+                errors.append(f'{where}: {tag}: {e}')
         seen = {}
         for slot, base, off, size, rel, installed in rows:
             if slot in seen:
                 errors.append(f'{where}: slot {slot} twice')
+            if base == 'Physical' and rel != 0:
+                errors.append(f'{where}: physical slot {slot} relative {rel:#x}, expected 0')
             seen[slot] = (base, off, size, rel, installed)
         for slot, (off, size) in sorted(want.items()):
             got = seen.get(slot)
@@ -150,10 +184,12 @@ def check(root, facts_path):
             elif got[:4] != ('Sgx', off, size, off):
                 errors.append(f'{where}: slot {slot} is {got[0]}({got[1]:#x}) size {got[2]:#x} relative {got[3]:#x}; '
                               f'{build} {cls} has Sgx({off:#x}) size {size:#x} relative {off:#x}')
+            elif not got[4]:
+                errors.append(f'{where}: SGX slot {slot} is not installed')
         for slot, (kind, (bases, size)) in sorted(fixed.items()):
             got = seen.get(slot)
             if got is None:
-                notes.append(f'{where}: slot {slot} ({kind} {bases[0]:#x} + {size:#x}) not in the table; {tag} has it')
+                errors.append(f'{where}: slot {slot} ({kind} {bases[0]:#x} + {size:#x}) not in the table; {tag} has it')
                 continue
             base, off, gsize, rel, installed = got
             if base != kind or off != bases[0] or (base == 'Sgx' and rel != 0):
@@ -165,8 +201,11 @@ def check(root, facts_path):
                     errors.append(msg)
                 else:
                     notes.append(msg + ' (not installed)')
+            if not installed and not (kind == 'Physical' and slot in UNMAPPED_PHYSICAL):
+                errors.append(f'{where}: {kind} slot {slot} is not installed')
             if len(bases) > 1:
-                notes.append(f'{where}: slot {slot} has {len(bases)} windows on {chip}; the table carries the first')
+                report = errors if installed else notes
+                report.append(f'{where}: slot {slot} has {len(bases)} windows on {chip}; the table carries the first')
         for slot, (base, off, size, rel, installed) in sorted(seen.items()):
             if slot in want or slot in fixed:
                 continue
