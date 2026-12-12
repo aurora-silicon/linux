@@ -1287,6 +1287,22 @@ static bool command_payload_consumed(struct centauri_t6050_wifi *wifi, u16 slot)
 }
 
 /*
+ * True when @slot is outside the span the firmware has not read yet, so its
+ * payload may be scrubbed even after later commands. Caller holds wifi->lock.
+ */
+static bool command_slot_idle(struct centauri_t6050_wifi *wifi, u16 slot)
+{
+	u16 size = ring_size[1], read = index_read(wifi, 1, 1);
+
+	if (slot >= size || read >= size ||
+	    (slot + size - read) % size <
+	    (wifi->command_head + size - read) % size)
+		return false;
+	dma_rmb();
+	return true;
+}
+
+/*
  * Send one command and wait for its reply. With a reply buffer, the reply's
  * payload is copied there (up to *reply_size bytes) and *reply_size becomes
  * the payload's length. If supplied, submitted records descriptor publication
@@ -2889,11 +2905,49 @@ static void join_avoid_6ghz(struct centauri_t6050_wifi *wifi)
 	avoid_unlink(wifi, NULL);
 }
 
+/*
+ * A WPA3 AP with PMF keeps the association of a station that went away
+ * without a deauthentication (crash, silent reset, power loss) and does not
+ * answer the first SAE commit that comes from the same address again
+ * (JOIN_TIMEOUT_AUTH). That attempt makes the AP let the old association go:
+ * a second join a few seconds later passes. Reported as a failure instead,
+ * the client blocks the BSS and tries again only after its next periodic
+ * scan, about 80 s later. So such a join is retried once before it is
+ * reported.
+ */
+#define JOIN_RETRY_MS 5000
+
+/*
+ * Wait out the retry delay without wifi->lock. A disconnect, leave, removal
+ * or suspend sets connect_abort, stopping or tx_paused and then waits for
+ * this worker, so the wait ends early for them.
+ */
+static bool join_retry_wait(struct centauri_t6050_wifi *wifi)
+{
+	unsigned long deadline = jiffies + msecs_to_jiffies(JOIN_RETRY_MS);
+
+	lockdep_assert_held(&wifi->lock);
+	mutex_unlock(&wifi->lock);
+	while (time_before(jiffies, deadline) &&
+	       !READ_ONCE(wifi->connect_abort) && !READ_ONCE(wifi->stopping) &&
+	       !READ_ONCE(wifi->tx_paused))
+		msleep(50);
+	mutex_lock(&wifi->lock);
+	return !READ_ONCE(wifi->connect_abort) && !READ_ONCE(wifi->stopping) &&
+	       !READ_ONCE(wifi->tx_paused) && wifi->connecting &&
+	       wifi->configured && !wifi->command_failed &&
+	       !wifi->pm_prepared && !wifi->host_sleep_sent &&
+	       !(wifi->connect_channel->flags & IEEE80211_CHAN_DISABLED) &&
+	       readl(wifi->a.bar + 8) == 2;
+}
+
 static void connect_worker(struct work_struct *work)
 {
 	struct centauri_t6050_wifi *wifi =
 		container_of(work, struct centauri_t6050_wifi, connect_work);
 	unsigned long deadline;
+	bool retried = false;
+	int first_slot = -1;
 	u16 slot, status;
 	int ret, timeout = -1;
 
@@ -2903,13 +2957,13 @@ static void connect_worker(struct work_struct *work)
 		mutex_unlock(&wifi->lock);
 		return;
 	}
+retry:
 	host_setup_commands(wifi);
 	drain(wifi);
 	wifi->connect_event = false;
 	WRITE_ONCE(wifi->disconnect_event, false);
 	slot = wifi->command_head;
 	ret = command(wifi, 131072, wifi->connect_payload, wifi->connect_size);
-	memzero_explicit(wifi->connect_payload, sizeof(wifi->connect_payload));
 	deadline = jiffies + msecs_to_jiffies(15000);
 	while (!ret && !wifi->connect_event &&
 	       !READ_ONCE(wifi->connect_abort) && !READ_ONCE(wifi->stopping) &&
@@ -2942,6 +2996,22 @@ static void connect_worker(struct work_struct *work)
 		ret = -ECANCELED;
 	else if (!ret && !wifi->connect_event)
 		ret = -ETIMEDOUT;
+	if (!ret && wifi->connect_status == JOIN_TIMEOUT_AUTH && !retried) {
+		retried = true;
+		if (command_payload_consumed(wifi, slot))
+			memzero_explicit(wifi->a.window + TX_BUFFER +
+						 slot * BUFFER_SIZE,
+					 BUFFER_SIZE);
+		else
+			first_slot = slot;
+		dev_info(&wifi->control->pdev->dev,
+			 "Wi-Fi connect to %pM: no answer to authentication, retrying in %u ms\n",
+			 wifi->bssid, JOIN_RETRY_MS);
+		if (join_retry_wait(wifi))
+			goto retry;
+		ret = -ECANCELED;
+	}
+	memzero_explicit(wifi->connect_payload, sizeof(wifi->connect_payload));
 	if (ret == -ENOTCONN)
 		dev_warn(&wifi->control->pdev->dev,
 			 "Wi-Fi connect to %pM: disconnect event, firmware status %u\n",
@@ -2993,7 +3063,12 @@ static void connect_worker(struct work_struct *work)
 		wifi->station_signal_at = jiffies - HZ;
 	}
 
-	if (command_payload_consumed(wifi, slot))
+	/* Other commands may have followed the join during the retry wait. */
+	if (first_slot >= 0 && command_slot_idle(wifi, first_slot))
+		memzero_explicit(wifi->a.window + TX_BUFFER +
+					 first_slot * BUFFER_SIZE,
+				 BUFFER_SIZE);
+	if (command_slot_idle(wifi, slot))
 		memzero_explicit(wifi->a.window + TX_BUFFER +
 					 slot * BUFFER_SIZE,
 				 BUFFER_SIZE);
@@ -3135,9 +3210,10 @@ static void link_worker(struct work_struct *work)
 	mutex_unlock(&wifi->lock);
 }
 
-static int wait_disconnect(struct centauri_t6050_wifi *wifi)
+static int wait_disconnect(struct centauri_t6050_wifi *wifi,
+			   unsigned int timeout_ms)
 {
-	unsigned long deadline = jiffies + msecs_to_jiffies(5000);
+	unsigned long deadline = jiffies + msecs_to_jiffies(timeout_ms);
 
 	while (wifi->disconnect_pending) {
 		u32 stage;
@@ -3224,7 +3300,7 @@ static int roam_leave_locked(struct centauri_t6050_wifi *wifi,
 	if (replied)
 		status = wifi->reply_status;
 	if (!ret && wifi->disconnect_pending && (wifi->reply_command & BIT(30)))
-		ret = wait_disconnect(wifi);
+		ret = wait_disconnect(wifi, 5000);
 	else if (ret != -EIO && ret != -ETIMEDOUT)
 		wifi->disconnect_pending = false;
 
@@ -3237,11 +3313,10 @@ static int roam_leave_locked(struct centauri_t6050_wifi *wifi,
 	return ret == -EREMOTEIO && status == 326 ? 0 : ret;
 }
 
-static int wifi_disconnect(struct wiphy *wiphy, struct net_device *netdev,
-			   u16 reason)
+static int disconnect_bss(struct centauri_t6050_wifi *wifi,
+			  struct net_device *netdev, u16 reason,
+			  unsigned int wait_ms)
 {
-	struct centauri_t6050_wifi *wifi =
-		*(struct centauri_t6050_wifi **)wiphy_priv(wiphy);
 	struct centauri_wifi_disconnect_receipt receipt = { .seen = true };
 	u8 payload[16] = {};
 	bool connected;
@@ -3270,7 +3345,7 @@ static int wifi_disconnect(struct wiphy *wiphy, struct net_device *netdev,
 	}
 	if (!ret && wifi->disconnect_pending && (wifi->reply_command & BIT(30))) {
 		receipt.waited = true;
-		ret = wait_disconnect(wifi);
+		ret = wait_disconnect(wifi, wait_ms);
 	} else if (ret != -EIO && ret != -ETIMEDOUT) {
 		wifi->disconnect_pending = false;
 	}
@@ -3292,6 +3367,15 @@ static int wifi_disconnect(struct wiphy *wiphy, struct net_device *netdev,
 	mutex_unlock(&wifi->lock);
 	cancel_work_sync(&wifi->link_work);
 	return receipt.error;
+}
+
+static int wifi_disconnect(struct wiphy *wiphy, struct net_device *netdev,
+			   u16 reason)
+{
+	struct centauri_t6050_wifi *wifi =
+		*(struct centauri_t6050_wifi **)wiphy_priv(wiphy);
+
+	return disconnect_bss(wifi, netdev, reason, 5000);
 }
 
 static int deauth_request_check(bool same_netdev, bool connecting,
@@ -3353,6 +3437,85 @@ static int wifi_deauth(struct wiphy *wiphy, struct net_device *netdev,
 static int wifi_roam_disconnect(struct wiphy *wiphy, struct net_device *netdev)
 {
 	return wifi_disconnect(wiphy, netdev, WLAN_REASON_DEAUTH_LEAVING);
+}
+
+/*
+ * Leave the BSS before a removal or shutdown resets N1. The disconnect that
+ * cfg80211 runs from unregister_netdev() comes after stopping is set and
+ * only clears the host state, so without this the AP keeps a protected
+ * association for our address and ignores the next SAE authentication from
+ * it (firmware status 306) until that association times out.
+ *
+ * The caller holds the control boot_lock and has not set removing yet. The
+ * wiphy lock keeps cfg80211 scan and connect requests out, as for its own
+ * disconnect, until stopping is set; unregister follows, so nothing opens
+ * them again. A join or scan in progress is aborted first, so neither lock
+ * waits on its event poll. The command gives up after 1.5 s and the
+ * disconnect event wait after 1 s; a firmware that has stopped fails both
+ * at once.
+ */
+void centauri_t6050_wifi_leave(struct centauri_t6050 *c)
+{
+	struct centauri_t6050_wifi *wifi = c->wifi;
+	struct device *dev = &c->pdev->dev;
+	u8 bssid[ETH_ALEN];
+	int stage = -1, ret;
+	u16 status;
+	bool leave, present = false;
+
+	if (!wifi || !wifi->netdev ||
+	    wifi->netdev->reg_state != NETREG_REGISTERED) {
+		dev_info(dev, "Wi-Fi leave: interface not registered, no deauth\n");
+		return;
+	}
+	WRITE_ONCE(wifi->connect_abort, true);
+	WRITE_ONCE(wifi->scan_abort, true);
+	wiphy_lock(wifi->wiphy);
+	mutex_lock(&wifi->lock);
+	/*
+	 * No BAR read while the link may be down for a host sleep. Not gated
+	 * on connected: a join aborted above may already have associated in
+	 * the firmware. With no BSS the firmware answers 326.
+	 */
+	leave = wifi->configured && !wifi->command_failed &&
+		!wifi->pm_prepared && !wifi->host_sleep_sent &&
+		!READ_ONCE(wifi->stopping) &&
+		!READ_ONCE(wifi->transport_paused);
+	/*
+	 * After a link loss the host refuses config reads but not MMIO; check
+	 * through config space that Alpha answers before reading its BAR.
+	 */
+	if (leave) {
+		present = pci_device_is_present(wifi->a.pdev);
+		leave = present;
+	}
+	if (leave) {
+		stage = readl(wifi->a.bar + 8);
+		leave = stage == 2;
+	}
+	ether_addr_copy(bssid, wifi->bssid);
+	if (!leave)
+		dev_info(dev,
+			 "Wi-Fi leave without deauth: connected=%d configured=%d failed=%d pm=%d host_sleep=%d stopping=%d paused=%d present=%d stage=%d\n",
+			 wifi->connected, wifi->configured,
+			 wifi->command_failed, wifi->pm_prepared,
+			 wifi->host_sleep_sent, READ_ONCE(wifi->stopping),
+			 READ_ONCE(wifi->transport_paused), present, stage);
+	mutex_unlock(&wifi->lock);
+	if (leave) {
+		ret = disconnect_bss(wifi, wifi->netdev,
+				     WLAN_REASON_DEAUTH_LEAVING, 1000);
+		mutex_lock(&wifi->lock);
+		status = wifi->reply_status;
+		mutex_unlock(&wifi->lock);
+		dev_info(dev,
+			 "Wi-Fi leave: deauthenticated from %pM: %d, last firmware status %u\n",
+			 bssid, ret, status);
+	}
+	mutex_lock(&wifi->lock);
+	WRITE_ONCE(wifi->stopping, true);
+	mutex_unlock(&wifi->lock);
+	wiphy_unlock(wifi->wiphy);
 }
 
 /* Control PM callbacks hold the bound control instance alive. */
@@ -3923,6 +4086,13 @@ static void wifi_regulatory(struct wiphy *wiphy,
 		/* cfg80211 has just recomputed the channel flags. */
 		channels_apply(wifi);
 	}
+	/*
+	 * cfg80211 changed the channel flags before this call; a join retry
+	 * waiting on a channel that is now disabled ends here instead.
+	 */
+	if (wifi->connecting && wifi->connect_channel &&
+	    wifi->connect_channel->flags & IEEE80211_CHAN_DISABLED)
+		WRITE_ONCE(wifi->connect_abort, true);
 	mutex_unlock(&wifi->lock);
 }
 

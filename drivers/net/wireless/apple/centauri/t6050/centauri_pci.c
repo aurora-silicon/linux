@@ -655,12 +655,28 @@ static int centauri_t6050_probe(struct pci_dev *pdev, const struct pci_device_id
 	return 0;
 }
 
+/*
+ * Deauthenticate while commands still pass: quiesce sets removing first.
+ * Best effort: do not wait for boot_lock, which a boot worker can hold for a
+ * 20 s ROM poll; on contention removal goes on without the deauth.
+ */
+static void centauri_t6050_leave(struct centauri_t6050 *c)
+{
+	if (!mutex_trylock(&c->boot_lock)) {
+		dev_info(&c->pdev->dev, "Wi-Fi leave: boot work busy, no deauth\n");
+		return;
+	}
+	centauri_t6050_wifi_leave(c);
+	mutex_unlock(&c->boot_lock);
+}
+
 static void centauri_t6050_remove(struct pci_dev *pdev)
 {
 	struct centauri_t6050 *c = pci_get_drvdata(pdev);
 	struct centauri_t6050_rewake *rw = c->recovery;
 	int ret;
 
+	centauri_t6050_leave(c);
 	ret = centauri_t6050_quiesce(c);
 	/* Independent ownership before devm c is destroyed, including failed fences. */
 	centauri_t6050_detach_ipc(c->ipc);
@@ -914,6 +930,7 @@ static int centauri_t6050_rewake_teardown(struct centauri_t6050_rewake *rw)
 {
 	struct pci_dev *fn = pci_get_slot(rw->bridge->subordinate, PCI_DEVFN(rw->slot, 0));
 	struct centauri_t6050 *c;
+	bool wifi_dead = false;
 	int ret = 0;
 
 	if (!fn)
@@ -945,6 +962,7 @@ static int centauri_t6050_rewake_teardown(struct centauri_t6050_rewake *rw)
 			stalled = (c->boot_hw_failed && c->link_ready) ||
 				  centauri_t6050_wifi_stalled(c);
 		mutex_unlock(&c->boot_lock);
+		wifi_dead = stalled;
 		if (!stalled) {
 			ret = -ECANCELED;
 			goto out;
@@ -978,6 +996,13 @@ static int centauri_t6050_rewake_teardown(struct centauri_t6050_rewake *rw)
 		}
 	}
 	mutex_unlock(&cen_recovery_lock);
+	/*
+	 * Quiesce unregisters Wi-Fi; tell the AP first, as remove does, so it
+	 * does not keep the old association. Skip it only when Wi-Fi's own
+	 * firmware is stopped: the leave would just wait out its timeouts.
+	 */
+	if (c && !wifi_dead)
+		centauri_t6050_leave(c);
 	if (c)
 		ret = centauri_t6050_quiesce(c);
 	/* F0 may have unbound already; the independent owner holds its resources. */
@@ -1678,8 +1703,10 @@ static void centauri_t6050_shutdown(struct pci_dev *pdev)
 	mutex_lock(&cen_recovery_lock);
 	cen_exiting = true;
 	mutex_unlock(&cen_recovery_lock);
-	if (c)
+	if (c) {
+		centauri_t6050_leave(c);
 		centauri_t6050_quiesce(c);
+	}
 }
 
 static void centauri_t6050_stop_recovery(void)
