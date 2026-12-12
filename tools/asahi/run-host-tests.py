@@ -216,7 +216,8 @@ ASAHI_TESTS = {
                                  'wrong-cal-format', 'drop-gain-msb',
                                  'allow-reserved-vselect', 'wrong-vin-slope',
                                  'no-sram-vselect-guard',
-                                 'no-shared-mask',
+                                 'no-shared-mask', 'wrong-domain',
+                                 'wrong-lut-index', 'duplicate-id',
                                  'allow-zero-mdiv',
                                  'skip-disabled-vin-ref'), out()),
     'nouveau-falcon-oneinit-tests.py': [(out(), PASS)]
