@@ -54,7 +54,17 @@ def header_text(ref):
     return (ROOT / HEADER).read_text()
 
 
-def compile_and_run(out, text):
+def runner_prefix():
+    # Some hosts need setarch for reliable ASan startup. A sandbox can
+    # provide the command but deny the personality change. Probe once,
+    # before running any tests, so a failing test is never retried.
+    if shutil.which('setarch') and subprocess.run(
+            ['setarch', '-R', 'true'], capture_output=True).returncode == 0:
+        return ['setarch', '-R']
+    return []
+
+
+def compile_and_run(out, text, prefix):
     out.mkdir(parents=True, exist_ok=True)
     (out / 'pmp-agx-vote.h').write_text(text)
     compiler = shlex.split(os.environ.get('CC', 'clang'))
@@ -66,9 +76,12 @@ def compile_and_run(out, text):
     (out / 'build.log').write_text(built.stdout + built.stderr)
     if built.returncode:
         return {'build_rc': built.returncode, 'run_rc': None, 'note': 'compilation failure is not regression evidence'}
-    prefix = ['setarch', '-R'] if shutil.which('setarch') else []  # ASan startup can crash under ASLR on a loaded host
     ran = subprocess.run(prefix + [str(out / 'vote')], capture_output=True, text=True)
     (out / 'run.log').write_text(ran.stdout + ran.stderr)
+    # Only a failed CHECK in the C harness can kill a mutant. A launcher
+    # error or sanitizer crash must fail the suite instead.
+    if ran.returncode and not (ran.returncode == 1 and ran.stderr.startswith('FAIL line ')):
+        raise SystemExit(f"vote test failed to run (exit {ran.returncode}): {ran.stderr}")
     return {'build_rc': 0, 'run_rc': ran.returncode}
 
 
@@ -82,7 +95,8 @@ def main():
     args.output.mkdir(parents=True, exist_ok=False)
     text = header_text(args.ref)
 
-    base = compile_and_run(args.output, text)
+    prefix = runner_prefix()
+    base = compile_and_run(args.output, text, prefix)
     print(Path(args.output / 'run.log').read_text() if base['run_rc'] is not None else Path(args.output / 'build.log').read_text())
 
     mutations = []
@@ -98,7 +112,7 @@ def main():
             result = {}
             result['applied'] = count == 1
             if count == 1:
-                result.update(compile_and_run(args.output / name, text.replace(old, new)))
+                result.update(compile_and_run(args.output / name, text.replace(old, new), prefix))
             else:
                 # A guard that does not exist in this revision cannot be removed: the
                 # behaviour the guard carries is absent, so the mutant survives there.
