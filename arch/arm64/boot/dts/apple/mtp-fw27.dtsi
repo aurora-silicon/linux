@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * The 27.x MTP firmware cannot be restarted once quiesced: a boot stage that
+ * starts it hands it over running (apple,rtkit-handoff).
+ */
+&mtp {
+	apple,rtkit-keep-running;
+};
