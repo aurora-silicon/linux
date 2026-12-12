@@ -3,8 +3,18 @@ import json
 from pathlib import Path
 import time
 
-PATH = Path('/sys/kernel/debug/asahi-m3/progress')
+PATH = Path('/sys/kernel/debug/aurora-m3/progress')
+# LEGACY-ASAHI(2027-02-28): older kernels expose /sys/kernel/debug/asahi-m3.
+LEGACY_PATH = Path('/sys/kernel/debug/asahi-m3/progress')
 FIELDS = {'version', 'generation_ns', 'completed', 'last_completion_ns', 'healthy'}
+
+
+def default_path(primary=PATH, legacy=LEGACY_PATH):
+    if primary.exists():
+        return primary
+    if legacy.exists():
+        return legacy
+    return primary
 
 
 def parse(text):
@@ -27,8 +37,8 @@ def parse(text):
 
 
 class CompletionProgress:
-    def __init__(self, evidence, path=PATH):
-        self.path = path
+    def __init__(self, evidence, path=None):
+        self.path = default_path() if path is None else path
         self.evidence = evidence
         self.previous = self._read()
         self.baseline = self.previous['completed']

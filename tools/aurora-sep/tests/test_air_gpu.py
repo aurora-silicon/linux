@@ -795,8 +795,8 @@ class CollectRunTest(unittest.TestCase):
             (t / "bin" / f).chmod(0o755)
         (t / "debug/macsmc-hwmon").mkdir(parents=True)
         (t / "debug/macsmc-hwmon/keys").write_text(SMC)
-        (t / "debug/asahi-m3").mkdir()
-        (t / "debug/asahi-m3/progress").write_text("version=1 completed=3 healthy=1\n")
+        (t / "debug/aurora-m3").mkdir()
+        (t / "debug/aurora-m3/progress").write_text("version=1 completed=3 healthy=1\n")
         drv = t / "sys/bus/platform/drivers/asahi"
         drv.mkdir(parents=True)
         (t / "sys/class/drm/renderD128/device").mkdir(parents=True)
@@ -877,11 +877,20 @@ main {' '.join(args)}
         self.assertIn("kernel armed with: initdata_version=0x0c08e21e83800490", summary)
         self.assertIn("asahi.t8122_start=1", files["asahi-params.txt"])
         self.assertIn("m3_render_batch_override=0", files["asahi-params.txt"])
-        self.assertIn("completed=3", files["debugfs-asahi-m3.txt"])
+        self.assertIn("completed=3", files["debugfs-aurora-m3.txt"])
         self.assertIn("LoaderEntryOneShot: not set", files["oneshot.txt"])
         # No host name in the tgz (uname -srvm, not -a), and no raw coredump.
         import socket
         self.assertNotIn(socket.gethostname(), files["system.txt"])
+
+    def test_collect_falls_back_to_legacy_asahi_m3_debugfs(self):
+        shutil.rmtree(self.mac.tmp / "debug/aurora-m3")
+        (self.mac.tmp / "debug/asahi-m3").mkdir()
+        (self.mac.tmp / "debug/asahi-m3/progress").write_text("version=1 completed=9 healthy=1\n")
+        self.journal(0, ARMED, PROBE + KERNEL_ARMED)
+        self.arm_record("1007-120000")
+        _, files = self.collect()
+        self.assertIn("completed=9", files["debugfs-aurora-m3.txt"])
 
     def test_a1_judges_by_the_arming_id(self):
         # boot 0 carries a different arming; the last arming is in boot -1. The analysed boot is -1, not 0.
@@ -1081,7 +1090,7 @@ main {' '.join(args)}
         (self.fake / "jobs--1.txt").write_text(
             f"start: 5 s through /home/alice/p on myhost-4711, record {rec}\n"
             f"result: pass (exit 0, 5000 ms, 400 submissions) stage finished record {rec}\n")
-        (self.mac.tmp / "debug/asahi-m3/progress").write_text("version=1 host=myhost-4711\n")
+        (self.mac.tmp / "debug/aurora-m3/progress").write_text("version=1 host=myhost-4711\n")
         dcd = self.mac.tmp / "sys/class/devcoredump/devcd3/data"
         dcd.parent.mkdir(parents=True)
         dcd.write_bytes(b"\0dump myhost-4711 \0" * 4)
@@ -1111,7 +1120,7 @@ user_home() {{ echo '{self.home}'; }}
                         self.assertNotIn(n.decode(), m.name)
         # Every kind of file the test planted the name in is in the archive.
         for k in ("kernel-log-boot-1.txt", "dmesg-boot0.txt", "gpu-log.txt", "firmware-log.txt",
-                  "jobs/journal.txt", "jobs/job-1.txt", "jobs/evidence.tsv", "debugfs-asahi-m3.txt",
+                  "jobs/journal.txt", "jobs/job-1.txt", "jobs/evidence.tsv", "debugfs-aurora-m3.txt",
                   "devcd3.bin", "summary.txt", "system.txt"):
             self.assertIn(k, kinds)
 

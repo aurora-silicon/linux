@@ -686,7 +686,7 @@ M3_PERSISTENT_MAIN_ARMED=0
 M3_GPU_BIN=/usr/local/bin
 M3_GPU_SCRIPTS=(
   "air-gpu-oneshot.sh bc541a680a80734de6625cf3956c6048394db6ac478985602ce327c6576c0434"
-  "air-gpu-collect.sh 82d92f42c4d5a027ac5db757df67c2117ec5743835de20b1ca64e04aa8296194"
+  "air-gpu-collect.sh 5488c09801ad4a7631292b4e6dbb58c22b98d4ca98ad5c569485634930e7d7df"
   "air-gpu-job.sh 9a0eb9aab52fd099488054e4ed4846c579b19fc9f78144245242b6975a40da1d"
 )
 # The Mesa prefix air-gpu-job.sh runs with: mesa-m3's (12.4 on; it replaces the separate
@@ -9796,8 +9796,11 @@ m3max_kit_checks_gpu() { # DIR
     echo "${d##*/}"
     head -c $((8 * 1024 * 1024)) "$d/data" >"$1/${d##*/}.bin" 2>/dev/null || true
   done
-  echo "== asahi-m3 debugfs"
-  for d in "$M3MAX_KIT_DEBUGFS"/asahi-m3/*; do
+  echo "== aurora-m3 debugfs"
+  m3_debugfs=$M3MAX_KIT_DEBUGFS/aurora-m3
+  # LEGACY-ASAHI(2027-02-28): older kernels expose $M3MAX_KIT_DEBUGFS/asahi-m3.
+  [[ -d $m3_debugfs || ! -d $M3MAX_KIT_DEBUGFS/asahi-m3 ]] || m3_debugfs=$M3MAX_KIT_DEBUGFS/asahi-m3
+  for d in "$m3_debugfs"/*; do
     [[ -f $d ]] && { echo "-- ${d##*/}"; head -c 65536 "$d" 2>/dev/null; echo; }
   done
   echo "== the GPU start's status (asahi-t6031/status: early copy, then now)"
