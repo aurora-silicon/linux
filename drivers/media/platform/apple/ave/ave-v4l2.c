@@ -38,12 +38,16 @@
 #define AVE_DEFAULT_W		1920
 #define AVE_DEFAULT_H		1080
 /*
- * Buffer counts are limited so the queues of a few concurrent sessions fit
- * the encoder's 4 GiB DART window next to their session buffers: each queue
- * may use this much, counting every buffer at the power-of-two size the DMA
- * layer maps it with. That is 16 OUTPUT frames at 3840x2160.
+ * Buffer counts are limited so the queues of concurrent sessions
+ * (AVE_MAX_SESSIONS = 2) fit the encoder's 4 GiB DART window next to their
+ * session buffers: each queue may use this much, counting every buffer at the
+ * power-of-two size the DMA layer maps it with. 512 MiB gives up to
+ * AVE_MAX_QUEUE_BUFS (16) OUTPUT frames for both 8-bit NV12 (16 MiB slots,
+ * 256 MiB total) and 10-bit P010 (32 MiB slots, 512 MiB total) at 3840x2160
+ * and 4096x2304, keeping headroom above AVE_MAX_SLOTS + 1 (8) for
+ * VIDIOC_CREATE_BUFS.
  */
-#define AVE_OUTPUT_BUDGET	(256 * SZ_1M)
+#define AVE_OUTPUT_BUDGET	(512 * SZ_1M)
 #define AVE_CAPTURE_BUDGET	(128 * SZ_1M)
 #define AVE_MAX_QUEUE_BUFS	16
 #define AVE_RESTART_TRIES	10
