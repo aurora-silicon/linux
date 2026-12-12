@@ -33,6 +33,30 @@ use kernel::{prelude::*, sync::Arc};
 const QIDS: usize = 128;
 const FIRST_COMPUTE_QID: u8 = 4;
 const WORK_RING_WAIT_NS: u64 = super::job::TIMEOUT_MS as u64 * 1_000_000;
+/// How long a queue creator waits for an application context it may take.
+const RETAINED_CONTEXT_WAIT_NS: u64 = 4 * WORK_RING_WAIT_NS;
+/// A waiting context becomes ready without a notification (see [`context_wait_ms`]).
+const WAITING_CONTEXT_POLL_MS: u32 = 10;
+
+/// How long a queue creator that found no application context to take blocks before it
+/// looks again, `waited_ns` after it started; `None` refuses the queue.
+///
+/// Without a free context the creator waits for closing queues to notify it. Poll only
+/// when a fence can clear without a notification. A retained record may need a new
+/// owner to publish before it drops its hold, so waiting for it here can stall creation.
+fn context_wait_ms(room: crate::mmu::ContextRoom, closing: u32, waited_ns: u64) -> Option<u32> {
+    if waited_ns >= RETAINED_CONTEXT_WAIT_NS {
+        return None;
+    }
+    let left = (RETAINED_CONTEXT_WAIT_NS - waited_ns).div_ceil(1_000_000) as u32;
+    match room {
+        crate::mmu::ContextRoom::Waiting => Some(left.min(WAITING_CONTEXT_POLL_MS)),
+        crate::mmu::ContextRoom::Held => None,
+        _ if closing != 0 => Some(left),
+        _ => None,
+    }
+}
+
 /// Bound for a compute SUBMIT whose backing found the lower range short: idle pools are given
 /// back, and the firmware consumes their releases, well within it; then the SUBMIT fails with
 /// ENOSPC. What is still short after that is held by running work, which can run up to the job
@@ -1760,12 +1784,13 @@ impl Backend {
         observed: &mut u64,
     ) -> Result<(Arc<Self>, admission::QueueSlot)> {
         // A closed queue keeps its application context until its scheduler
-        // release is consumed and the context is returned. When only such
-        // contexts block this one, wait (bounded) for the teardown instead of
-        // failing a live client; the preparation lease is not held while
-        // sleeping, and nothing of the new queue is visible yet.
-        const RETAINED_CONTEXT_WAIT_NS: u64 = 4 * WORK_RING_WAIT_NS;
+        // release is consumed and the context is returned, and a returned
+        // context is not taken while a queue record still names it or the
+        // firmware has not passed its fence. Wait for teardown or fence
+        // progress without holding the preparation lease. Nothing of the
+        // new queue is visible yet.
         let started = now_ns();
+        let mut counted = false;
         let (lease, uat, pool, qos_lease, execution, slot, share, render_id) = loop {
             *observed = shared.queues.observe();
             let lease = shared.preparations.enter(true)?;
@@ -1826,11 +1851,19 @@ impl Backend {
             let admission = &firmware.queues.admission;
             // The new context may reuse a pooled scheduler page: clear released QoS rows first.
             firmware.queues.qos_ids.forget_released(|ids| firmware.port.qos_forget(ids));
+            // The firmware consumes control records without an event: sample how far it
+            // got, which is what the fences of returned contexts wait for.
+            fence(Ordering::Acquire);
+            let consumer = firmware.init.control_consumer()?.load(Ordering::Relaxed);
+            let producer = firmware.init.control_producer()?.load(Ordering::Relaxed);
+            super::channel::observe_control(consumer, producer);
+            let witnessed = super::channel::control_witnessed();
+            let room = firmware.uat.execution_context_room(witnessed);
             // Queues of one VM share its live execution context (super::exec_share)
             // so caches tagged by context ID stay coherent across queues of a client.
             let joined = super::exec_share::join(vm);
             let attempt = if joined.is_none()
-                && firmware.uat.execution_contexts_used() >= crate::mmu::MAX_EXECUTION_CONTEXTS
+                && !matches!(room, crate::mmu::ContextRoom::Ready(_))
             {
                 Err(ENOSPC)
             } else {
@@ -1872,7 +1905,7 @@ impl Backend {
                 } else {
                     match firmware
                         .uat
-                        .new_execution_context(vm, super::channel::control_witnessed())
+                        .new_execution_context(vm, witnessed)
                     {
                         Ok(execution) => match super::exec_share::offer(vm, &execution) {
                             Ok(share) => Ok((execution, slot, qos_lease, Some(share), render_id)),
@@ -1917,8 +1950,16 @@ impl Backend {
                     // This creator holds no slot or execution context any more.
                     let open = firmware.queues.admission.queues();
                     let closing = firmware.uat.execution_contexts_used().saturating_sub(open);
-                    if closing == 0 || now_ns().saturating_sub(started) >= RETAINED_CONTEXT_WAIT_NS {
-                        return Err(super::capacity::refused(super::capacity::Site::ExecutionContexts));
+                    let waited = now_ns().saturating_sub(started);
+                    let Some(wait_ms) = context_wait_ms(room, closing, waited) else {
+                        let error = super::capacity::refused(super::capacity::Site::ExecutionContexts);
+                        // The outer queue creation loop retries ENOSPC on a resource return.
+                        // No such return is promised when every free context has a hold.
+                        return Err(if room == crate::mmu::ContextRoom::Held { EBUSY } else { error });
+                    };
+                    if room == crate::mmu::ContextRoom::Waiting && !counted {
+                        counted = true;
+                        firmware.uat.note_execution_context_wait();
                     }
                     drop(state);
                     drop(reclaimed);
@@ -1927,11 +1968,12 @@ impl Backend {
                     if kernel::current!().signal_pending() {
                         return Err(ERESTARTSYS);
                     }
+                    // The pass detaches exited owners from idle queues and
+                    // publishes what the firmware has yet to consume.
                     shared.queue_events();
                     // A closing queue returns its context when its release
                     // is reclaimed; that reclaim wakes this creator.
-                    let left = RETAINED_CONTEXT_WAIT_NS.saturating_sub(now_ns().saturating_sub(started));
-                    shared.queues.block(*observed, left.div_ceil(1_000_000) as u32, true)?;
+                    shared.queues.block(*observed, wait_ms, true)?;
                 }
                 Err(error) => return Err(error),
             }
