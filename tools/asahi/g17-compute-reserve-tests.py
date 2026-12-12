@@ -9,7 +9,7 @@ allocated without one, and binding them to the QID only stores:
 
 - `ComputePool::bind`, `kick::Queue::compute`, `Graph::new` and
   `Queue::new_channel` allocate no device memory. SUBMIT also provisions the
-  host queue, both FIFOs, the failure list and the reader count in the kit;
+  host queue, both FIFOs, the failure list, wait addresses and the reader count in the kit;
 - `Kit::new` allocates the kit through an Allocator.
 
 A compute SUBMIT allocates them (`Backend::provision_compute`): the pool pages
@@ -33,7 +33,7 @@ owner's spares, and what a queue gives back returns to its owner:
   restore) keeps the SUBMIT-prepared shared aperture, scheduler and owner reserves, and
   install_compute_shared() installs the aperture afterwards.
 
---mutation allocating-bind / allocating-graph / publication-allocates / late-queue-storage /
+--mutation allocating-bind / allocating-graph / publication-allocates / late-queue-storage / late-wait-storage /
 claim-after-provision / provision-in-enqueue / m5-reset-allocates / reset-fail-silent / closed-provision-ok / cold-boot-drops-prepared / free-returned / bind-other-owner / kit-needs-qid /
 keep-idle / return-before-unmap / submit-no-reclaim / reclaim-unbounded inject a fault and
 must be caught.
@@ -90,6 +90,10 @@ def sources(mutation):
             '        ComputePool::prepare(&mut kit.pool, id.qid(), pages)?;',
             '        let boxed = KBox::<Self>::new_uninit(GFP_KERNEL)?;\n'
             '        ComputePool::prepare(&mut kit.pool, id.qid(), pages)?;', 1)
+    elif mutation == 'late-wait-storage':
+        files['queue/compute.rs'] = files['queue/compute.rs'].replace(
+            '            self.wait_vas.clear();',
+            '            self.wait_vas = KVec::with_capacity(native.len(), GFP_KERNEL)?;', 1)
     elif mutation == 'claim-after-provision':
         files['queue/mod.rs'] = files['queue/mod.rs'].replace(
             '                    entry.claim = Some(super::context::ComputeClaim::new(&self.context));\n'
@@ -192,6 +196,7 @@ def structure(files):
     backend = files['runtime/backend.rs']
     provision = item(runtime, '    fn try_provision_backing(')
     channel = item(files['queue/compute.rs'], 'pub(crate) fn new_channel(')
+    publish = code(item(files['queue/compute.rs'], 'fn publish_with_native_waits('))
     fresh = item(runtime, '    fn install_fresh(')
     checks = {
         'failed channel construction returns the kit, pages and ring to their owner':
@@ -202,6 +207,14 @@ def structure(files):
                     'active: Fifo::new()', 'replays: Fifo::new()', 'pending_failed: KVec::with_capacity(',
                     'source_readers: Arc::new(')
             and not re.search(r'GFP_KERNEL|Fifo::new\(|new_uninit\(', code(channel)),
+        'native waits reuse bounded queue storage even after a failed publication':
+            'wait_vas: KVec::with_capacity(if m5 { 0 } else { kick::COMPUTE_CHANNELS }' in
+            code(item(files['queue/compute.rs'], 'impl Kit {'))
+            and ordered(publish, 'if *sampler_count != 0 || !native.is_empty()',
+                        'if native.len() > crate::g17::kick::COMPUTE_CHANNELS',
+                        'self.wait_vas.clear()', 'self.wait_vas.push_within_capacity(address)',
+                        'for &wait in &self.wait_vas')
+            and 'GFP_KERNEL' not in publish,
         'compute admission and pool growth reuse the caller batch':
             all('DeferredBatch::publication(' not in code(item(runtime, signature))
                 for signature in ('    fn compute_packet(', '    fn ensure_compute(', '    fn build_compute(', '    fn grow_compute(')),
@@ -745,7 +758,7 @@ def check(files):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--mutation', choices=['allocating-bind', 'allocating-graph', 'publication-allocates', 'late-queue-storage',
+    parser.add_argument('--mutation', choices=['allocating-bind', 'allocating-graph', 'publication-allocates', 'late-queue-storage', 'late-wait-storage',
                                                'claim-after-provision', 'provision-in-enqueue', 'm5-reset-allocates', 'reset-fail-silent', 'closed-provision-ok', 'cold-boot-drops-prepared', 'free-returned', 'bind-other-owner',
                                                'kit-needs-qid', 'keep-idle', 'return-before-unmap',
                                                'submit-no-reclaim', 'reclaim-unbounded', 'kit-kept-bound',

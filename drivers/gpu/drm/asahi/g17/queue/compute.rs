@@ -777,6 +777,7 @@ pub(crate) struct Kit {
     active: Fifo<Active>,
     replays: Fifo<Arc<Packet>>,
     pending_failed: KVec<(u64, kernel::dma_fence::Fence)>,
+    wait_vas: KVec<u64>,
     source_readers: Arc<core::sync::atomic::AtomicU32>,
     pool: crate::g17::freelist::PoolObjects,
     kick: kick::ComputeRing,
@@ -795,6 +796,8 @@ impl Kit {
             active: Fifo::new()?,
             replays: Fifo::new()?,
             pending_failed: KVec::with_capacity(IN_FLIGHT, GFP_KERNEL)?,
+            // M5 orders sources in the kick and never publishes native waits.
+            wait_vas: KVec::with_capacity(if m5 { 0 } else { kick::COMPUTE_CHANNELS }, GFP_KERNEL)?,
             source_readers: Arc::new(core::sync::atomic::AtomicU32::new(0), GFP_KERNEL)?,
             pool: crate::g17::freelist::PoolObjects::new(alloc)?,
             kick: kick::ComputeRing::new(alloc)?,
@@ -882,6 +885,9 @@ pub(crate) struct Queue {
     /// device mutex; keeps consumers from bypassing them in the same event pass
     /// without pinning `Packet`/`Context`/VM memory.
     pending_failed: KVec<(u64, kernel::dma_fence::Fence)>,
+    /// Scratch addresses for one publication. Firmware reads the records,
+    /// never this vector, so the next publisher can reuse it immediately.
+    wait_vas: KVec<u64>,
     replay_retirement: bool,
     replay_error: Option<Error>,
     /// The newest kick published into the current descriptor ring, and its ioctl's work-state
@@ -996,7 +1002,7 @@ impl Queue {
         // its owner. Every remaining step is an infallible ownership transfer.
         install_row(pool_descriptor(pages, id.qid())?)?;
         let (kit, pages, ring) = backing.take().expect("borrowed fresh backing");
-        let Kit { boxed, active, replays, pending_failed, source_readers, pool, kick, graph } = kit;
+        let Kit { boxed, active, replays, pending_failed, wait_vas, source_readers, pool, kick, graph } = kit;
         let pool = ComputePool::bind(pool, id.qid(), pages, context.vm().id());
         let kick = kick::Queue::compute(kick, id);
         let graph = Graph::new(graph, ring, pointers, operand_state, board, program, m5, mcache);
@@ -1026,6 +1032,7 @@ impl Queue {
             active,
             replays,
             pending_failed,
+            wait_vas,
             replay_retirement: false,
             replay_error: None,
             newest_kick: None,
@@ -3664,7 +3671,8 @@ impl Queue {
                 None
             };
             let cursors = match snapshot { Some(cursors) => cursors, None => self.graph.cursors()? };
-            let mut wait_vas = KVec::with_capacity(native.len(), GFP_KERNEL)?;
+            // Discard even a partially filled list from an earlier failed attempt.
+            self.wait_vas.clear();
             for (index, wait) in native.iter().enumerate() {
                 let record = wait.bytes(
                     crate::g17::fw::stamp_value(kick_timestamp.get() as u32),
@@ -3676,7 +3684,7 @@ impl Queue {
                     NATIVE_WAIT_STRIDE,
                     record,
                 )?;
-                wait_vas.push(address, GFP_KERNEL)?;
+                self.wait_vas.push_within_capacity(address).map_err(|_| EINVAL)?;
             }
             let kick_ring_va = self.kick.low_va();
             let prepared_kick = self.kick.prepare_entry(&kick_args)?;
@@ -3747,7 +3755,7 @@ impl Queue {
                 let target = self.pool.reserve_submission()?;
                 producer = (|| -> Result<u32> {
                     let mut before_descriptor = cursors.producer;
-                    for &wait in &wait_vas {
+                    for &wait in &self.wait_vas {
                         before_descriptor = self.graph.append(before_descriptor, wait, || {
                             packet.mark_published();
                             visible = true;
