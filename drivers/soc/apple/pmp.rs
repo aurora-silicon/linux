@@ -204,6 +204,8 @@ struct PmpData {
     sram_backup: Option<(usize, usize)>,
     /// See [`PmpHwConfig::sram_backup_data`].
     sram_backup_data: bool,
+    /// See [`PmpHwConfig::sram_keep_needs_dt`].
+    sram_keep_needs_dt: bool,
     /// See [`PmpHwConfig::self_ack_start`].
     self_ack_start: bool,
     /// See [`PmpHwConfig::confirm_ioreg_len`].
@@ -253,6 +255,7 @@ impl PmpData {
                     display_error: AtomicI32::new(0),
                     sram_backup,
                     sram_backup_data,
+                    sram_keep_needs_dt: cfg.sram_keep_needs_dt,
                     self_ack_start: cfg.self_ack_start,
                     confirm_ioreg_len: cfg.confirm_ioreg_len,
                     pio_mapped: AtomicBool::new(false),
@@ -801,6 +804,10 @@ impl PmpData {
     /// Room for what SRAM needs kept, taken first so that running out refuses a sleep cleanly.
     fn sram_alloc(&self, io: &Mmio<'_, Region<PMP_MIN_MMIO_SIZE>>) -> Result<Option<SramCopy>> {
         let Some((offset, size)) = self.sram_range(io)? else {
+            if self.sram_keep_needs_dt {
+                dev_err!(self.dev, "no apple,sram-keep in the DT: sleep refused\n");
+                return Err(ENODATA);
+            }
             return Ok(None);
         };
         let mut words = KVVec::new();
@@ -1233,6 +1240,9 @@ struct PmpHwConfig {
     /// The range kept is the firmware's data segment: its offset comes from the firmware's
     /// header ([`SRAM_DATA_START`]), and `sram_backup` gives its size.
     sram_backup_data: bool,
+    /// A system sleep loses the firmware's SRAM, and only the DT (`apple,sram-keep`, which the
+    /// boot loader copies from the ADT) says what to keep: without it every sleep is refused.
+    sram_keep_needs_dt: bool,
     /// Wait briefly for the firmware to acknowledge IOP power on by itself before sending
     /// SET_IOP_PWR_STATE.
     self_ack_start: bool,
@@ -1264,6 +1274,7 @@ const HW_CFG_DEFAULT: PmpHwConfig = PmpHwConfig {
     coreanalytics: Ep7::No,
     sram_backup: None,
     sram_backup_data: false,
+    sram_keep_needs_dt: false,
     self_ack_start: false,
     confirm_ioreg_len: false,
     register_ack_index: true,
@@ -1277,6 +1288,7 @@ const HW_CFG_T8140: PmpHwConfig = PmpHwConfig {
     coreanalytics: Ep7::No,
     sram_backup: Some((0x3c000, 0x5c000)),
     sram_backup_data: false,
+    sram_keep_needs_dt: false,
     self_ack_start: false,
     confirm_ioreg_len: false,
     register_ack_index: true,
@@ -1295,6 +1307,7 @@ const HW_CFG_T6041: PmpHwConfig = PmpHwConfig {
     // across a real sleep.
     sram_backup: Some((0x61000, 0x7d000)),
     sram_backup_data: true,
+    sram_keep_needs_dt: false,
     self_ack_start: false,
     confirm_ioreg_len: false,
     register_ack_index: true,
@@ -1310,6 +1323,7 @@ const HW_CFG_T8142: PmpHwConfig = PmpHwConfig {
     coreanalytics: Ep7::Always,
     sram_backup: None,
     sram_backup_data: false,
+    sram_keep_needs_dt: false,
     self_ack_start: false,
     confirm_ioreg_len: false,
     register_ack_index: true,
@@ -1325,6 +1339,7 @@ const HW_CFG_T6050: PmpHwConfig = PmpHwConfig {
     coreanalytics: Ep7::No,
     sram_backup: None,
     sram_backup_data: false,
+    sram_keep_needs_dt: false,
     self_ack_start: false,
     confirm_ioreg_len: false,
     register_ack_index: true,
@@ -1342,6 +1357,7 @@ const HW_CFG_T8152: PmpHwConfig = PmpHwConfig {
     coreanalytics: Ep7::Always,
     sram_backup: None,
     sram_backup_data: false,
+    sram_keep_needs_dt: false,
     self_ack_start: false,
     confirm_ioreg_len: false,
     register_ack_index: true,
@@ -1359,13 +1375,12 @@ const HW_CFG_T8112: PmpHwConfig = PmpHwConfig {
     ..HW_CFG_DEFAULT
 };
 
-/// T6020 (M2 Pro): over a sleep only `__DATA` is kept, as on T8112 and T8132: the ADT's
-/// second segment on J414s (27.2), 0xa4000 bytes at offset 0x58000, its offset read from the
-/// SRAM header (word 0x234). When the boot loader supplies `apple,sram-keep`, both offset and
-/// size come from the DT instead. This firmware stops in suspend_late (pmp-export.c).
+/// T6020 (M2 Pro): over a sleep only `__DATA` is kept, as on T8112 and T8132. Its offset and
+/// size come only from the DT (`apple,sram-keep`, from the ADT's segment-ranges): under a boot
+/// loader that doesn't supply it, a sleep is refused. This firmware stops in suspend_late
+/// (pmp-export.c).
 const HW_CFG_T6020: PmpHwConfig = PmpHwConfig {
-    sram_backup: Some((0x58000, 0xa4000)),
-    sram_backup_data: true,
+    sram_keep_needs_dt: true,
     ..HW_CFG_DEFAULT
 };
 
@@ -1387,6 +1402,7 @@ const HW_CFG_T8132: PmpHwConfig = PmpHwConfig {
     coreanalytics: Ep7::RetainedBoard,
     sram_backup: Some((0x3c000, 0x68000)),
     sram_backup_data: true,
+    sram_keep_needs_dt: false,
     self_ack_start: true,
     confirm_ioreg_len: true,
     register_ack_index: true,
@@ -1408,6 +1424,7 @@ const HW_CFG_T6030: PmpHwConfig = PmpHwConfig {
     coreanalytics: Ep7::No,
     sram_backup: Some((0x3a000, 0x66000)),
     sram_backup_data: true,
+    sram_keep_needs_dt: false,
     self_ack_start: true,
     confirm_ioreg_len: true,
     register_ack_index: false,
@@ -1485,7 +1502,10 @@ impl platform::Driver for PmpDriver {
             return Err(ENODEV);
         }
         // The firmware's own header describes what a sleep keeps; refuse an image it doesn't.
-        data.sram_range(&pmp_mmio)?;
+        let sram = data.sram_range(&pmp_mmio)?;
+        if sram.is_none() && cfg.sram_keep_needs_dt {
+            dev_warn!(dev, "no apple,sram-keep in the DT: deep sleep refused\n");
+        }
         let node = dev.fwnode().ok_or(EIO)?;
         let dvid = node
             .property_read(c"apple,dram-vendor-id")
