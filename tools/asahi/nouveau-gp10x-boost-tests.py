@@ -224,7 +224,7 @@ struct nvkm_iccsense {
 	int reading;
 };
 static int nvkm_iccsense_read_all(struct nvkm_iccsense *icc) { return icc->reading; }
-struct nvkm_bios { u32 ceiling, threshold_uv, fail_uv; };
+struct nvkm_bios { u32 ceiling, threshold_uv, fail_uv, low_ceiling; };
 struct nvkm_subdev { struct nvkm_device *device; };
 struct nvkm_volt {
 	struct nvkm_subdev subdev;
@@ -333,7 +333,7 @@ static int nvbios_vfe_gpc_max_khz(struct nvkm_bios *b, u32 uv, int temp, u32 *ou
 	(void)temp;
 	if (uv == b->fail_uv)
 		return -EIO;
-	*out = uv >= (b->threshold_uv ?: 1000000U) ? b->ceiling : 1;
+	*out = uv >= (b->threshold_uv ?: 1000000U) ? b->ceiling : (b->low_ceiling ?: 1);
 	return 0;
 }
 #define gp100_pll_calc_mnp(pll, khz, m, n, p) (*(m) = 1, *(n) = 1, *(p) = 1, (khz))
@@ -526,6 +526,46 @@ static void test_pwm_boundary(void)
 	assert(!nvkm_volt_floor_uv(&v.base, 399999));
 	v.base.func = NULL;
 	assert(!nvkm_volt_floor_uv(&v.base, 930000));
+}
+
+static void test_divider_voltage(void)
+{
+	struct gp100_clk c = mk();
+	struct nvkm_therm t = { .temp = 54 };
+	struct nvkm_volt v = { .uv = 750000, .min_uv = 700000, .readback = 875000 };
+	struct nvkm_bios b = { .ceiling = HWMAX, .threshold_uv = 875000,
+			       .low_ceiling = 1215000 };
+	struct nvkm_device dev = { .therm = &t, .volt = &v, .bios = &b };
+	struct gp100_clk_plan plan;
+
+	c.base.subdev.device = &dev;
+	c.gpc_writable = c.boot_saved = c.reclocked = true;
+	c.cur_src = GP100_SRC_SPPLL0;
+	c.cur_khz = gp100_clk_lowest_opp_khz(SPPLL0);
+	c.cur_ddiv = 6;
+	c.boot_uv = v.uv;
+	c.boot_gpc_khz = b.low_ceiling;
+
+	/* The undivided SPPLL0 clock can be faster than boot. */
+	assert(!gp100_clk_plan_gpc_locked(&c, SPPLL0, false, &plan));
+	assert(plan.src == GP100_SRC_SPPLL0 && plan.khz == SPPLL0);
+	assert(plan.req_uv >= b.threshold_uv && plan.req_uv <= (u32)v.readback);
+	assert(!gp100_clk_apply_plan_locked(&c, &plan, GP100_APPLY_AUTO));
+	assert(c.cur_khz == SPPLL0 && v.writes == 1 && v.uv == v.readback);
+
+	/* A failed inverse lookup cannot authorize the same high divider. */
+	b.fail_uv = c.boot_uv;
+	assert(!gp100_clk_plan_gpc_locked(&c, SPPLL0, false, &plan));
+	assert(plan.safe_stepdown && plan.khz <= c.boot_gpc_khz);
+
+	/* No extra voltage is needed for the first step below boot. */
+	assert(!gp100_clk_plan_gpc_locked(&c, 1080000, false, &plan));
+	assert(plan.khz == 1080000 && plan.req_uv == c.boot_uv);
+
+	/* Read-only control still uses the measured rail. */
+	v.read_only = true;
+	assert(!gp100_clk_plan_gpc_locked(&c, SPPLL0, false, &plan));
+	assert(plan.khz == SPPLL0 && !plan.need_volt && plan.read_only_uv == (u32)v.uv);
 }
 
 static void test_empty_voltage_range(void)
@@ -1341,6 +1381,7 @@ int main(void)
 	assert(gp100_clk_therm_fault(&t, 50, 83));
 	test_guard_fault_recovery();
 	test_fan_fault_voltage_loss();
+	test_divider_voltage();
 	test_empty_voltage_range();
 	test_same_pll_voltage_limit();
 	test_guard_live_curve();
@@ -1442,6 +1483,7 @@ def main():
         extract_func(clk_c.parent.parent / "volt/base.c", "nvkm_volt_floor_uv("),
         extract_func(clk_c, "gp100_clk_refine_uv("),
         extract_func(clk_c.parent.parent / "bios/vfe.c", "nvbios_vfe_gpc_min_uv("),
+        extract_func(clk_c, "gp100_clk_required_uv("),
         extract_func(clk_c, "gp100_clk_select_sppll0_khz("),
         extract_func(clk_c, "gp100_clk_plan_safe_stepdown("),
         extract_func(clk_c, "gp100_clk_apply_plan_locked("),

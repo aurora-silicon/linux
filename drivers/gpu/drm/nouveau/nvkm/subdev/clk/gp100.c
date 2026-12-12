@@ -1765,6 +1765,18 @@ gp100_clk_refine_uv(struct nvkm_device *device, u32 khz, int temp, u32 lo_uv, u3
 	return req_uv;
 }
 
+static int
+gp100_clk_required_uv(struct nvkm_device *device, u32 khz, int temp,
+		      u32 min_uv, u32 max_uv, u32 *req_uv)
+{
+	int ret;
+
+	ret = nvbios_vfe_gpc_min_uv(device->bios, khz, temp, min_uv, max_uv, req_uv);
+	if (!ret)
+		*req_uv = gp100_clk_refine_uv(device, khz, temp, min_uv, *req_uv);
+	return ret;
+}
+
 /* A host PWM write can fail after clock initialization. Check both
  * fresh requests and the periodic guard for an already running clock.
  */
@@ -1884,12 +1896,8 @@ gp100_clk_plan_gpc_locked(struct gp100_clk *clk, u32 req_khz,
 			int ret;
 
 			if (volt_rw) {
-				ret = nvbios_vfe_gpc_min_uv(bios, pll_khz, temp,
-							    min_uv, max_uv,
-							    &req_uv);
-				if (!ret)
-					req_uv = gp100_clk_refine_uv(device, pll_khz, temp,
-								     min_uv, req_uv);
+				ret = gp100_clk_required_uv(device, pll_khz, temp,
+							    min_uv, max_uv, &req_uv);
 			} else {
 				u32 cur_ceil = 0;
 
@@ -1951,6 +1959,15 @@ gp100_clk_plan_gpc_locked(struct gp100_clk *clk, u32 req_khz,
 			}
 		}
 	}
+
+	/*
+	 * SPPLL0 can exceed the boot clock even without GPCPLL. The
+	 * ceiling at max_uv alone cannot establish boot voltage coverage.
+	 */
+	if (volt_rw && actual_khz > clk->boot_gpc_khz &&
+	    gp100_clk_required_uv(device, actual_khz, temp, min_uv, max_uv, &plan->req_uv))
+		return gp100_clk_plan_safe_stepdown(clk, req_khz, ceiling_khz,
+						    true, temp, plan);
 
 	plan->src = GP100_SRC_SPPLL0;
 	plan->ddiv = ddiv;
