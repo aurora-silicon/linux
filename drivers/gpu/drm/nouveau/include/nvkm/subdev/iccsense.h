@@ -19,6 +19,7 @@ struct nvkm_iccsense_pmu_sensor {
 
 struct nvkm_iccsense {
 	struct nvkm_subdev subdev;
+	bool host_rails_valid;
 	bool data_valid;
 	bool pmu_plm_locked;
 	struct nvkm_iccsense_rail *pmu_rail;

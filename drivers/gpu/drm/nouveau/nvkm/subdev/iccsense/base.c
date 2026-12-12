@@ -116,13 +116,14 @@ nvkm_iccsense_ina3221_read(struct nvkm_iccsense *iccsense,
 				       40 * 8);
 }
 
-static void
+static int
 nvkm_iccsense_sensor_config(struct nvkm_iccsense *iccsense,
-		            struct nvkm_iccsense_sensor *sensor)
+			    struct nvkm_iccsense_sensor *sensor)
 {
 	struct nvkm_subdev *subdev = &iccsense->subdev;
+
 	nvkm_trace(subdev, "write config of extdev %i: 0x%04x\n", sensor->id, sensor->config);
-	nv_wr16i2cr(sensor->i2c, sensor->addr, 0x00, sensor->config);
+	return nv_wr16i2cr(sensor->i2c, sensor->addr, 0x00, sensor->config);
 }
 
 static int
@@ -151,6 +152,8 @@ nvkm_iccsense_read_all(struct nvkm_iccsense *iccsense)
 
 	if (!iccsense)
 		return -EINVAL;
+	if (!iccsense->data_valid || list_empty(&iccsense->rails))
+		return -ENODATA;
 
 	list_for_each_entry(rail, &iccsense->rails, head) {
 		int res;
@@ -180,21 +183,32 @@ nvkm_iccsense_i2c_plm_locked(struct nvkm_device *device, u8 port, u32 *plm_out)
 	return plm != 0xffffffffU && !(plm & NV_PMGR_I2C_PLM_WRITE_L0);
 }
 
+static bool
+nvkm_iccsense_rail_active(const struct pwr_rail_t *rail)
+{
+	int r;
+
+	if (rail->mode != 1)
+		return false;
+
+	for (r = 0; r < rail->resistor_count && r < 3; r++) {
+		if (rail->resistors[r].enabled && rail->resistors[r].uohm)
+			return true;
+	}
+	return false;
+}
+
 /* The PMU reader can sample only one external monitor. */
 static bool
 nvkm_iccsense_pmu_covers(const struct nvbios_iccsense *table, u8 id)
 {
-	int i, r;
+	int i;
 
 	for (i = 0; i < table->nr_entry; i++) {
 		const struct pwr_rail_t *rail = &table->rail[i];
 
-		if (rail->mode != 1 || rail->extdev_id == id)
-			continue;
-		for (r = 0; r < rail->resistor_count && r < 3; r++) {
-			if (rail->resistors[r].enabled && rail->resistors[r].uohm)
-				return false;
-		}
+		if (rail->extdev_id != id && nvkm_iccsense_rail_active(rail))
+			return false;
 	}
 	return true;
 }
@@ -238,7 +252,6 @@ nvkm_iccsense_create_sensor(struct nvkm_iccsense *iccsense, u8 id)
 	if (extdev.type != NVBIOS_EXTDEV_INA209 &&
 	    extdev.type != NVBIOS_EXTDEV_INA219 &&
 	    extdev.type != NVBIOS_EXTDEV_INA3221) {
-		iccsense->data_valid = false;
 		nvkm_error(subdev, "Unknown sensor type %x, power reading "
 			   "disabled\n", extdev.type);
 		return NULL;
@@ -259,12 +272,6 @@ nvkm_iccsense_create_sensor(struct nvkm_iccsense *iccsense, u8 id)
 		    info.type == DCB_I2C_PMGR &&
 		    nvkm_iccsense_i2c_plm_locked(subdev->device, info.drive,
 						 &plm)) {
-			/*
-			 * Total board power requires summing every configured
-			 * rail; invalidate data_valid globally so power1_input
-			 * is hidden rather than reporting a partial sum.
-			 */
-			iccsense->data_valid = false;
 			iccsense->pmu_plm_locked = true;
 			if (!iccsense->pmu_sensor.valid) {
 				iccsense->pmu_sensor.valid = true;
@@ -283,7 +290,6 @@ nvkm_iccsense_create_sensor(struct nvkm_iccsense *iccsense, u8 id)
 	addr = extdev.addr >> 1;
 	if (!nvkm_iccsense_validate_device(&i2c_bus->i2c, addr,
 					   extdev.type)) {
-		iccsense->data_valid = false;
 		nvkm_warn(subdev, "found invalid sensor id: %i, power reading"
 			  "might be invalid\n", id);
 		return NULL;
@@ -339,17 +345,19 @@ nvkm_iccsense_oneinit(struct nvkm_subdev *subdev)
 	if (nvbios_iccsense_parse(bios, &stbl) || !stbl.nr_entry)
 		return 0;
 
-	iccsense->data_valid = true;
+	iccsense->host_rails_valid = true;
 	for (i = 0; i < stbl.nr_entry; ++i) {
 		struct pwr_rail_t *pwr_rail = &stbl.rail[i];
 		struct nvkm_iccsense_sensor *sensor;
 		int r;
 
-		if (pwr_rail->mode != 1 || !pwr_rail->resistor_count)
+		if (!nvkm_iccsense_rail_active(pwr_rail))
 			continue;
 
 		sensor = nvkm_iccsense_get_sensor(iccsense, pwr_rail->extdev_id);
 		if (!sensor) {
+			/* Missing any active rail invalidates the host total. */
+			iccsense->host_rails_valid = false;
 			if (iccsense->pmu_sensor.valid &&
 			    iccsense->pmu_sensor.extdev_id == pwr_rail->extdev_id) {
 				iccsense->pmu_sensor.config = pwr_rail->config;
@@ -367,8 +375,11 @@ nvkm_iccsense_oneinit(struct nvkm_subdev *subdev)
 
 		if (!sensor->config)
 			sensor->config = pwr_rail->config;
-		else if (sensor->config != pwr_rail->config)
-			nvkm_error(subdev, "config mismatch found for extdev %i\n", pwr_rail->extdev_id);
+		else if (sensor->config != pwr_rail->config) {
+			iccsense->host_rails_valid = false;
+			nvkm_error(subdev, "config mismatch found for extdev %i\n",
+				   pwr_rail->extdev_id);
+		}
 
 		for (r = 0; r < pwr_rail->resistor_count; ++r) {
 			struct nvkm_iccsense_rail *rail;
@@ -422,10 +433,15 @@ nvkm_iccsense_init(struct nvkm_subdev *subdev)
 	struct nvkm_iccsense *iccsense = nvkm_iccsense(subdev);
 	struct nvkm_device *device = subdev->device;
 	struct nvkm_iccsense_sensor *sensor;
+	bool valid = iccsense->host_rails_valid;
 	u32 mw = 0;
 
-	list_for_each_entry(sensor, &iccsense->sensors, head)
-		nvkm_iccsense_sensor_config(iccsense, sensor);
+	/* Resume can recover a failed write, but not a missing rail. */
+	list_for_each_entry(sensor, &iccsense->sensors, head) {
+		if (nvkm_iccsense_sensor_config(iccsense, sensor))
+			valid = false;
+	}
+	iccsense->data_valid = valid;
 
 	if (iccsense->pmu_plm_locked && !iccsense->pmu_rail &&
 	    list_empty(&iccsense->rails) &&

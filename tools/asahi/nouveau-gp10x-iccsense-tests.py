@@ -77,6 +77,7 @@ typedef int16_t s16;
 
 #define BIT(n) (1U << (n))
 #define DIV_ROUND_CLOSEST_ULL(x, d) (((x) + ((d) / 2ULL)) / (d))
+#define kfree free
 #define kmalloc_objs(type, n) calloc((n), sizeof(type))
 
 static inline u64 div_u64(u64 dividend, u32 divisor) {{ return dividend / divisor; }}
@@ -140,7 +141,9 @@ static int bit_entry(struct nvkm_bios *b, u8 id, struct bit_entry *bit) {{
 
 static enum nvbios_extdev_type g_extdev_type = NVBIOS_EXTDEV_INA3221;
 static int nvbios_extdev_parse(struct nvkm_bios *b, u8 id, struct nvbios_extdev_func *f) {{
-	(void)b; (void)id;
+	(void)b;
+	if (id == 0xff)
+		return -EINVAL;
 	f->type = g_extdev_type;
 	return 0;
 }}
@@ -284,6 +287,12 @@ int main(void) {{
 	assert(!nvkm_iccsense_i2c_plm_locked(&dev, 2, &plm_out));
 	dev.chipset = 0x162;
 	assert(!nvkm_iccsense_i2c_plm_locked(&dev, 2, &plm_out));
+
+	/* A missing external device must not publish a partial table. */
+	rom[0x49] = 0xff;
+	memset(&tbl, 0, sizeof(tbl));
+	assert(nvbios_iccsense_parse(&bios, &tbl) == -EINVAL);
+	assert(!tbl.rail && !tbl.nr_entry);
 
 	test_pmu_coverage();
 	return 0;

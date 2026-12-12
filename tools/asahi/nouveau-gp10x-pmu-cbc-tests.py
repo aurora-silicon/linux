@@ -76,7 +76,7 @@ def build_source(mutation: str | None) -> str:
         "#define NVKM_ICCSENSE_PMU_MAX_MW 1000000U\n"
         + extract_block(
             iccsense_txt,
-            "static int\nnvkm_iccsense_pmu_read(",
+            "static int\nnvkm_iccsense_sensor_config(",
             "static bool\nnvkm_iccsense_i2c_plm_locked(",
         )
         + "\n"
@@ -132,6 +132,11 @@ def build_source(mutation: str | None) -> str:
         new = ""
         assert old in pmu_rpc_fn, "mutation target missing"
         pmu_rpc_fn = pmu_rpc_fn.replace(old, new, 1)
+    elif mutation == "ignore-host-write":
+        old = "if (nvkm_iccsense_sensor_config(iccsense, sensor))"
+        assert old in iccsense_pmu_fns, "mutation target missing"
+        iccsense_pmu_fns = iccsense_pmu_fns.replace(
+            old, "if (nvkm_iccsense_sensor_config(iccsense, sensor) && false)", 1)
     elif mutation == "drop-pmu-power-cap":
         old = "if (mw > NVKM_ICCSENSE_PMU_MAX_MW)"
         new = "if (0 && mw > NVKM_ICCSENSE_PMU_MAX_MW)"
@@ -345,14 +350,17 @@ struct nvkm_iccsense_pmu_sensor {
 };
 
 struct nvkm_iccsense;
-struct nvkm_iccsense_sensor { struct list_head head; };
+struct nvkm_iccsense_sensor {
+	struct list_head head;
+	int i2c, addr, config;
+};
 struct nvkm_iccsense_rail {
 	struct list_head head;
 	int (*read)(struct nvkm_iccsense *, struct nvkm_iccsense_rail *);
 };
 struct nvkm_iccsense {
 	struct nvkm_subdev subdev;
-	bool data_valid;
+	bool host_rails_valid, data_valid;
 	bool pmu_plm_locked;
 	struct nvkm_iccsense_rail *pmu_rail;
 	struct nvkm_iccsense_pmu_sensor pmu_sensor;
@@ -664,7 +672,21 @@ static inline void list_del(struct list_head *e) {
 enum nvkm_suspend_state { NVKM_SUSPEND_STATE_NONE = 0 };
 
 #define nvkm_iccsense(p) container_of((p), struct nvkm_iccsense, subdev)
-static void nvkm_iccsense_sensor_config(struct nvkm_iccsense *i, struct nvkm_iccsense_sensor *s) { (void)i; (void)s; }
+#define nvkm_trace(sd, ...) ((void)(sd))
+static int failed, reads, writes;
+static int nv_wr16i2cr(int bus, int addr, int reg, int config)
+{
+	assert(bus == 1 && reg == 0 && config == 7);
+	writes++;
+	return addr == failed ? -EIO : 0;
+}
+
+static int host_sample(struct nvkm_iccsense *icc, struct nvkm_iccsense_rail *rail)
+{
+	assert(icc && rail);
+	reads++;
+	return 50000000;
+}
 
 static int g_mock_pmu_power_ret = -ENODEV;
 static u32 g_mock_pmu_power_mw = 0;
@@ -678,6 +700,44 @@ static int nvkm_pmu_power_mw(struct nvkm_pmu *pmu, u32 *mw) {
 }
 
 """ + iccsense_pmu_fns + r"""
+
+static void test_host_iccsense_resume(void)
+{
+	struct nvkm_device dev = {};
+	struct nvkm_iccsense_sensor a = { .i2c = 1, .addr = 1, .config = 7 };
+	struct nvkm_iccsense_sensor b = { .i2c = 1, .addr = 2, .config = 7 };
+	struct nvkm_iccsense_rail x = { .read = host_sample }, y = { .read = host_sample };
+	struct nvkm_iccsense icc = { .subdev.device = &dev, .host_rails_valid = true };
+
+	INIT_LIST_HEAD(&icc.sensors);
+	INIT_LIST_HEAD(&icc.rails);
+	list_add_tail(&a.head, &icc.sensors);
+	list_add_tail(&b.head, &icc.sensors);
+	list_add_tail(&x.head, &icc.rails);
+	list_add_tail(&y.head, &icc.rails);
+	assert(!nvkm_iccsense_init(&icc.subdev));
+	assert(icc.data_valid && writes == 2);
+	assert(nvkm_iccsense_read_all(&icc) == 100000000);
+	for (int i = 1; i <= 2; i++) {
+		assert(!nvkm_iccsense_fini(&icc.subdev, NVKM_SUSPEND_STATE_NONE));
+		failed = i;
+		reads = writes = 0;
+		assert(!nvkm_iccsense_init(&icc.subdev));
+		assert(!icc.data_valid && writes == 2);
+		assert(nvkm_iccsense_read_all(&icc) == -ENODATA && !reads);
+
+		assert(!nvkm_iccsense_fini(&icc.subdev, NVKM_SUSPEND_STATE_NONE));
+		failed = 0;
+		assert(!nvkm_iccsense_init(&icc.subdev));
+		assert(icc.data_valid && writes == 4);
+		assert(nvkm_iccsense_read_all(&icc) == 100000000 && reads == 2);
+	}
+
+	/* A successful write cannot supply a missing monitor. */
+	icc.host_rails_valid = false;
+	assert(!nvkm_iccsense_init(&icc.subdev));
+	assert(!icc.data_valid && nvkm_iccsense_read_all(&icc) == -ENODATA);
+}
 
 static void test_pmu_iccsense_power(void)
 {
@@ -1038,6 +1098,7 @@ int main(void)
 	test_pmu_fbq_rpc();
 	test_pmu_i2c_ina3221_power();
 	test_ltc_cbc_and_vmm();
+	test_host_iccsense_resume();
 	test_pmu_iccsense_power();
 	printf("PASS: nouveau GP10x PMU LS + FBQ RPC + LTC CBC + PMU power host tests\n");
 	return 0;
@@ -1082,6 +1143,7 @@ def main() -> int:
         "ignore-ina-mode",
         "reverse-ina-channels",
         "ignore-ina-reset",
+        "ignore-host-write",
         "drop-pmu-power-cap",
         "drop-pmu-power-plm-gate",
         "drop-580-msgq-seq",
