@@ -251,6 +251,12 @@
 		compatible = "apple,abbey-pmic", "apple,spmi-nvmem";
 		reg = <0x0 SPMI_USID>; /* To be filled by loader */
 
+		battery-monitor {
+			compatible = "apple,t8132-battery-monitor", "apple,battery-monitor";
+			interrupt-parent = <&aon_ptd>;
+			interrupts = <0x62746d30>, <0x62746d31>;
+		};
+
 		pmu_rtc: rtc {
 			compatible = "apple,t8132-pmu-rtc", "apple,t6041-pmu-rtc";
 			interrupt-parent = <&nub_spmi>;

@@ -25,6 +25,11 @@
 	label = "USB-C MagSafe-adjacent";
 };
 
+/* Both Airs have this controller. All three port controllers use A0. */
+&nub_spmi_a1 {
+	status = "okay";
+};
+
 /* The radio's firmware island: the J713's here, the J715 overrides it. */
 &wifi0 {
 	brcm,board-type = "apple,garden";
