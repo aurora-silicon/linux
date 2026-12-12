@@ -5847,13 +5847,14 @@ static void apple_pcie_neo_sleep_probe(struct platform_device *pdev, struct appl
 	INIT_WORK(&pcie->neo_recover_work, apple_pcie_neo_recover_work);
 	INIT_WORK(&pcie->neo_radio_work, apple_pcie_neo_radio_work);
 	init_completion(&pcie->neo_noirq_done);
-	apple_piodma_bootstrap_set_recover(pcie->piodma_supplier, apple_pcie_neo_recover, pcie);
 	pcie->neo_pm_nb.notifier_call = apple_pcie_neo_pm_notify;
 	ret = register_pm_notifier(&pcie->neo_pm_nb);
 	if (ret) {
+		pcie->neo_pm_nb.notifier_call = NULL;
 		pcie->neo_cold = NULL;
 		return;
 	}
+	apple_piodma_bootstrap_set_recover(pcie->piodma_supplier, apple_pcie_neo_recover, pcie);
 	/* The radio work outlives resume_noirq; nothing that doesn't depend on it waits. */
 	device_enable_async_suspend(dev);
 	dev_dbg(dev, "deep sleep: radios stay powered, link stopped and retrained\n");
@@ -8110,6 +8111,43 @@ out_np:
 }
 EXPORT_SYMBOL_GPL(apple_pcie_tunnel_prepare);
 
+/*
+ * Quiesce sleep-recovery notifiers, bootstrap callbacks, and deferred works
+ * before tearing down the PCI hierarchy or holding ports for shutdown.
+ *
+ * neo_radio_work must be disabled before neo_recover_work because
+ * neo_radio_work queues neo_recover_work on failure while neo_recover_work
+ * flushes neo_radio_work.
+ */
+static void apple_pcie_quiesce_sleep(struct apple_pcie *pcie, bool unregister_pm)
+{
+	int i;
+
+	if (pcie->neo_cold) {
+		apple_piodma_bootstrap_set_recover(pcie->piodma_supplier, NULL, NULL);
+		if (unregister_pm && pcie->neo_pm_nb.notifier_call) {
+			unregister_pm_notifier(&pcie->neo_pm_nb);
+			pcie->neo_pm_nb.notifier_call = NULL;
+		}
+		disable_work_sync(&pcie->neo_radio_work);
+		disable_work_sync(&pcie->neo_recover_work);
+		if (unregister_pm) {
+			for (i = 0; i < ARRAY_SIZE(pcie->neo_fn_state); i++) {
+				kfree(pcie->neo_fn_state[i]);
+				pcie->neo_fn_state[i] = NULL;
+			}
+			pcie->neo_cold = NULL;
+		}
+	}
+
+	if (unregister_pm && pcie->t6050_pm_nb.notifier_call) {
+		unregister_pm_notifier(&pcie->t6050_pm_nb);
+		pcie->t6050_pm_nb.notifier_call = NULL;
+	}
+	if (pcie->t6050_port)
+		disable_work_sync(&pcie->t6050_unpark_work);
+}
+
 static void apple_pcie_remove(struct platform_device *pdev)
 {
 	struct pci_host_bridge *bridge = platform_get_drvdata(pdev);
@@ -8122,6 +8160,7 @@ static void apple_pcie_remove(struct platform_device *pdev)
 	 * surprise-removal path.  In particular, this keeps NVMe teardown from
 	 * issuing MMIO to the dead tunneled aperture and wedging the SoC.
 	 */
+	apple_pcie_quiesce_sleep(pcie, true);
 	WRITE_ONCE(pcie->hib_l1ss_closing, true);
 	cancel_work_sync(&pcie->hib_l1ss_work);
 	if (!pcie->bus_stopped && pcie->hw->tunneled)
@@ -8169,9 +8208,8 @@ static void apple_pcie_shutdown(struct platform_device *pdev)
 	struct pci_dev *rp;
 	u32 value;
 
-	/* A parked port's return after a wake: over, or never started, before the ports are held */
-	if (pcie->t6050_port)
-		cancel_work_sync(&pcie->t6050_unpark_work);
+	/* Deferred sleep-recovery works must stop before ports are held for restart. */
+	apple_pcie_quiesce_sleep(pcie, false);
 	if (!pcie->hw->adopt_link)
 		return;
 	mutex_lock(&pcie->lock);
@@ -11415,3 +11453,7 @@ module_platform_driver(apple_pcie_driver);
 
 MODULE_DESCRIPTION("Apple PCIe host bridge driver");
 MODULE_LICENSE("GPL v2");
+
+#if IS_ENABLED(CONFIG_PCIE_APPLE_KUNIT_TEST)
+#include "pcie-apple-test.c"
+#endif
