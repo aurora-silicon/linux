@@ -26,6 +26,7 @@ struct dcp_fabric_session { unsigned id; };
 struct apple_dcp {
  int hpd_mutex; void *dev; bool crashed, external, typec_cable_connected;
  bool typec_follow_retiring, external_error, sessionless, tunnel, t8132;
+ bool typec_reconnect_recovery;
  u32 typec_reconnect_generation, typec_reconnect_tries;
  struct dcp_fabric_session typec_reconnect_session;
  struct delayed_work typec_reconnect_wq;
@@ -48,6 +49,7 @@ static void drop_lock(struct lock_guard *g) { assert(*g->lock); *g->lock = 0; }
 #define dcp_j714s_ext(d) false
 #define dcpext_scanout_terminal(d) false
 #define dcp_is_t8132_ext(d) ((d)->t8132)
+#define dcp_t8132_ext_hw(d) ((d)->t8132)
 #define dcp_uses_t6020_tunnel_flow(d) ((d)->tunnel)
 #define dev_warn(...) ((void)0)
 static unsigned calls, errors, kicks, tiles;
@@ -950,6 +952,7 @@ int main(void)
              ' struct { bool active; } split;\n struct apple_dcp_afkep *dptxep; bool t8132_release_late;')
         firmware += ('struct apple_dcp_afkep;\nstruct dcp_fabric_session;\n'
                      'static bool dcp_is_t8132_ext(const struct apple_dcp *d) { (void)d; return false; }\n'
+                     'static bool dcp_t8132_ext_hw(const struct apple_dcp *d) { (void)d; return false; }\n'
                      'static bool afk_compact_orphans_pending(struct apple_dcp_afkep *ep)\n'
                      '{ (void)ep; assert(!"T8132 dcpext teardown in an H17P scenario"); return false; }\n'
                      'static int dcp_t8132_wait_teardown_answers(struct apple_dcp *d, u32 port,\n'
@@ -968,6 +971,29 @@ int main(void)
                      'static bool dcp_tb_tunnel_withdrawn(struct apple_dcp *d, u32 port)\n'
                      '{ (void)d; (void)port; assert(!"tunnel watch in an H17P scenario"); return false; }\n' +
                      apple_function(root, 'dcp_dptx_wait_linkcfg'))
+    if 'dcp_connect_admitted_locked(' in raw:
+        # The session checks before each DPTX call; no tunnel binding here.
+        firmware += apple_function(root, 'dcp_connect_admitted_locked')
+    if 'dcp_dptx_gate_open(' in raw:
+        # No Thunderbolt tunnel here: the gate lets every call through.
+        swap(' struct { bool active; } split;',
+             ' struct { bool active; } split;\n void *dptx_gate_task;')
+        firmware += ('#define dcp_dptx_gate_open(...) ((void)0)\n'
+                     '#define dcp_dptx_gate_arm(...) ((void)0)\n'
+                     '#define dcp_dptx_gate_disarm(...) ((void)0)\n'
+                     '#define dcp_dptx_gate_close(...) ((void)0)\n'
+                     '#define dcp_connect_admitted(d, s, c, r) dcp_connect_session_valid(d, s, c, r)\n')
+    if 'dcp_dptx_release_locked(' in raw:
+        # A failed connect releases its display as a detach does: not a T8132 dcpext here.
+        swap(' struct { bool connected, closed, tile_hint;',
+             ' struct { bool connected, release_owed, closed, tile_hint;')
+        firmware += ('static bool dcp_t8132_port_held_locked(struct apple_dcp *d) { (void)d; return false; }\n'
+                     '/* dcp_dptx_release_locked() for this display: an H17P external, no tunnel. */\n'
+                     'static int dcp_dptx_release_locked(struct apple_dcp *d, u32 port)\n'
+                     '{ int r; if (!dptx_service_available(&d->dptxport[port]) ||\n'
+                     '  !(d->dptxport[port].connected || d->dptxport[port].release_owed)) return 0;\n'
+                     '  r = dptxport_release_display(d->dptxport[port].service); if (r) return r;\n'
+                     '  d->dptxport[port].connected = d->dptxport[port].release_owed = false; return 0; }\n')
     if 'dcp_assert_hpd_before_link_wait(' in raw:
         # The HPD assertion before the link wait, as the driver has it. This scenario is a
         # Type-C H17P link, so the fixed-HDMI branch is not taken.
@@ -994,7 +1020,7 @@ def poweroff_replug(root):
     claim = apple_function(root, 'dcp_typec_claim')
     assert claim and 'dcp->crtc_unplugs = dcp->typec_unplugs;' in claim
     iomfb = (root / 'drivers/gpu/drm/apple/iomfb.c').read_text()
-    modeset = block(iomfb, iomfb.index('int dcp_crtc_atomic_modeset('))
+    modeset = block(iomfb, iomfb.index('static int dcp_crtc_modeset('))
     assert 'dcp_typec_claim(dcp);' in modeset
 
     return r'''
@@ -1072,6 +1098,24 @@ static void av_service_disconnect(struct apple_dcp *d)
 static bool dcp_is_typec_output(struct apple_dcp *d) { return d->typec_output; }
 static bool dcp_is_usb4_output(struct apple_dcp *d) { return d->usb4_output; }
 static bool dcp_typec_fw_unplug_wait(struct apple_dcp *d) { (void)d; return false; }
+/*
+ * A present the firmware took and has not completed: its watchdog is kept
+ * for a display that went (iomfb_present_lost()); the power-off of a live
+ * output stops it.
+ */
+static bool present_in_flight;
+static int watchdog_keeps;
+static bool iomfb_present_lost(struct apple_dcp *d, bool poweroff)
+{
+	assert(poweroff);
+	if (!present_in_flight) {
+		d->swap_watchdog_wq.pending = false;
+		return false;
+	}
+	d->swap_watchdog_wq.pending = true;
+	watchdog_keeps++;
+	return true;
+}
 static void _dcp_poweroff(struct apple_dcp *d, bool pipe_unplugged) { (void)d; (void)pipe_unplugged; poweroffs++; }
 static void reinit_completion(struct completion *c) { c->done = 0; }
 static bool dptx_service_available(struct dptx_port *p) { return p->available; }
@@ -1083,6 +1127,9 @@ static void dcp_external_retry(struct apple_dcp *d, const char *why, int error, 
 { (void)d; (void)why; (void)error; (void)delay; retries++; }
 static bool gpiod_get_value_cansleep(void *gpio) { (void)gpio; return false; }
 static void disconnected_hpd_event(struct apple_connector *connector) { (void)connector; }
+/* The CRTC turned off, under hpd_mutex, for a display still attached. */
+static void dcp_typec_crtc_turned_off(struct apple_dcp *d)
+{ if (d->typec_cable_connected) d->typec_crtc_off = true; }
 /* The T8142 external-display hold is tested on hardware; here it only has to be reached. */
 static void dcp_ext_release(struct apple_dcp *d) { (void)d; }
 ''' + panel_predicate + '\n' + keep_dptx + '\n' + crtc_poweroff + '\n' + poweroff + r'''
@@ -1100,6 +1147,7 @@ static void init(u64 released, u64 claimed)
  dcp.typec_reconnect_wq.pending = true;
  connector.connected = true;
  poweroffs = dpms_offs = hpd_drops = disconnects = retries = av_disconnects = 0;
+ present_in_flight = false; watchdog_keeps = 0;
 }
 int main(void)
 {
@@ -1119,6 +1167,16 @@ int main(void)
  /* A successful replacement modeset refreshes the token before later DPMS. */
  init(5, 4); dcp.crtc_unplugs = dcp.typec_unplugs; dcp_poweroff(&pdev);
  assert(poweroffs == 1 && hpd_drops == 1 && disconnects == 1);
+ assert(!dcp.swap_watchdog_wq.pending && !watchdog_keeps);
+
+ /* The display went with a present in flight: power-off keeps its watchdog. */
+ init(4, 3); dcp.swap_watchdog_wq.pending = true; present_in_flight = true;
+ dcp_poweroff(&pdev);
+ assert(poweroffs == 1 && watchdog_keeps == 1 && dcp.swap_watchdog_wq.pending);
+ /* DPMS of the display still attached stops it, a present in flight or not. */
+ init(4, 4); dcp.swap_watchdog_wq.pending = true; present_in_flight = true;
+ dcp_poweroff(&pdev);
+ assert(!watchdog_keeps && !dcp.swap_watchdog_wq.pending);
 
  /* Firmware 27 direct Type-C DP keeps its DPTX session across DPMS off. */
  init(4, 4); dcp.fw_compat = DCP_FIRMWARE_V_27_0; dcp_poweroff(&pdev);
@@ -1499,6 +1557,8 @@ static int format_disp_name(char *out, size_t size, const char *format, int inde
 #define snprintf format_disp_name
 #define DCP_FIRMWARE_H17P 3
 #define DCP_IOMFB_METHODS_H17P_EXTERNAL 2
+#define DCP_V27_VARIANT_H17P 1
+#define DCP_V27_VARIANT_NONE 2
 #define DEFINE_RES_MEM(s,n) { .start=(s), .end=(s)+(n)-1 }
 #define resource_size(r) ((r)->end-(r)->start+1)
 struct resource { u64 start,end; };
@@ -1511,7 +1571,7 @@ static const unsigned dcp_s2r_t8140;
 struct apple_dcp_hw_data {
     const void *s2r_layout;
     unsigned num_dptx_ports; bool adopt_live_session;
-    int iomfb_method_profile,firmware_compat;
+    int iomfb_method_profile,firmware_compat,v27_variant;
     const struct resource *firmware_clock;
     u32 firmware_display_windows,firmware_scratch,firmware_request;
     bool s2r,s2r_ext,external_processor,supports_interchange,surface_element_geometry;
@@ -2193,7 +2253,8 @@ static int __attribute__((unused)) dcp_typec_follow_check(struct apple_dcp *d, s
 { (void)d; (void)c; (void)s; (void)m; assert(!"route-follow without Type-C routes"); return -EINVAL; }
 """ + apple_function(root, 'dcp_typec_follows_crtc')
     prefix = prefix.replace('VRR_LIVE_HELPERS', internal_inline(root, 'dcp_fw_vrr_live') +
-                            internal_inline(root, 'dcp_vrr_live'), 1)
+                            internal_inline(root, 'dcp_vrr_live') +
+                            internal_inline(root, 'dcp_vrr_reselects'), 1)
     suffix = r"""
 int main(void)
 {
@@ -2322,9 +2383,10 @@ FW27_VRR    dcp.crashed = true;
     dcp.iomfb_template_pq = false;
     dcp.fw_compat = DCP_FIRMWARE_UNKNOWN;
 """
-    # Firmware 27: its externals change adaptive sync with a full mode set, as
-    # macOS switches between a timing's fixed and variable modes; the panel
-    # does not. A paired timing the pair cannot take fails the check.
+    # Firmware 27: a VRR_ENABLED change is never a mode set. The panel does
+    # not re-modeset, and an external output sets its mode again with the
+    # frame (dcp_vrr_reselect()). A paired timing the pair cannot take fails
+    # the check.
     fw27 = r"""    dcp.fw_compat = DCP_FIRMWARE_V_27_0;
     dcp.iomfb_template_pq = true;
     dcp.hw.iomfb_method_profile = 0;
@@ -2347,7 +2409,7 @@ FW27_VRR    dcp.crashed = true;
         state.old_crtc.vrr_enabled = old_vrr == 1;
         unsigned int checks = peer_checks;
         int actual = dcp_crtc_atomic_check(&crtc, &state);
-        bool expected = !panel && enable && old_vrr != 2 && (old_vrr == 1) != vrr;
+        bool expected = false;
         if (actual != (refuse ? -EINVAL : 0) || peer_checks != checks + 1 ||
             state.crtc.mode_changed != expected) {
             fprintf(stderr, "fw27 panel=%u enable=%u old_vrr=%u vrr=%u refuse=%u: got %d mode_changed=%d expected %d\n",
@@ -2488,7 +2550,13 @@ enum dcp_context_id { DCP_CONTEXT_CB = 0, DCP_CONTEXT_ASYNC = 3 };
 struct device_node { bool external; };
 struct device { struct device_node *of_node; };
 struct dcp_packet_header { char tag[4]; u32 in_len, out_len; };
-struct dcp_channel { unsigned depth; void *output[8]; unsigned end[8]; };
+struct dcp_channel { unsigned depth; void *output[8]; unsigned end[8]; u8 *cb_shadow; void *cb_reply[8]; u32 cb_reply_len[8]; bool command[8]; };
+#define DCP_CB_AREA 0x8000
+#define DCP_CB_TAIL 0x2000
+#define DCP_CB_FRAME_SIZE (DCP_CB_AREA + DCP_CB_TAIL)
+/* Each call depth has a private record and its tail. */
+static struct dcp_channel *dcp_shadowed(struct dcp_channel *ch)
+{ static u8 buf[DCP_MAX_CALL_DEPTH * DCP_CB_FRAME_SIZE]; if (!ch->cb_shadow) ch->cb_shadow = buf; return ch; }
 struct apple_dcp {
     struct { int iomfb_method_profile; } hw;
     struct device *dev;
@@ -2503,7 +2571,7 @@ struct apple_dcp {
 static bool machine;
 static unsigned acks, case_tag;
 static struct dcp_channel *dcp_get_channel(struct apple_dcp *d, enum dcp_context_id c)
-{ (void)c; return &d->channel; }
+{ (void)c; return dcp_shadowed(&d->channel); }
 static int dcp_parse_tag(char *p) { (void)p; return case_tag; }
 /* Neither the board nor the node decides the D134 reply any more. */
 static __attribute__((unused)) bool of_machine_is_compatible(const char *n)
@@ -2519,8 +2587,14 @@ static bool iomfb_uses_queue(struct apple_dcp *d) { (void)d; return false; }
 static bool test_and_set_bit(int t, unsigned long *b) { (void)t; (void)b; return false; }
 static void complete(int *p) { *p = 1; }
 static u8 dcp_push_depth(unsigned *d) { return (*d)++; }
+/* As dcp_ack(): pop the callback frame and write its reply back once. */
 static void dcp_ack(struct apple_dcp *d, enum dcp_context_id c)
-{ (void)c; acks++; d->channel.depth--; }
+{
+    struct dcp_channel *ch = &d->channel; unsigned k;
+    (void)c; acks++; k = --ch->depth;
+    if (ch->cb_reply[k]) memcpy(ch->cb_reply[k], ch->output[k], ch->cb_reply_len[k]);
+    ch->cb_reply[k] = 0;
+}
 """
     suffix = r"""
 int main(void)

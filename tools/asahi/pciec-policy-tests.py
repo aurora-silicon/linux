@@ -1008,16 +1008,28 @@ int main(void)
     struct apple_pcie pcie;
     struct apple_pcie_pd pd;
     const struct hw_info *t6050 = match_compat("apple,t6050-pciec");
+    const struct hw_info *t8152 = match_compat("apple,t8152-pciec");
     const struct hw_info *t8132 = match_compat("apple,t8132-pciec");
     const struct hw_info *t6040 = match_compat("apple,t6040-pciec");
     const struct hw_info *t8103 = match_compat("apple,t8103-pciec");
     int nret;
 
-    /* T6050 PCIe-C opts into s2idle_hold_domain like T8132 and T6040. */
+    /* T6050 and T8152 PCIe-C opt into s2idle_hold_domain like T8132 and T6040. */
     assert(t6050 && t6050->tunneled && t6050->s2idle_hold_domain);
+    assert(t8152 && t8152->tunneled && t8152->s2idle_hold_domain);
     assert(t8132 && t8132->s2idle_hold_domain);
     assert(t6040 && t6040->s2idle_hold_domain);
     assert(t8103 && t8103->tunneled && !t8103->s2idle_hold_domain);
+
+    /* Non-retained T8152 kernel_init host holds domain across s2idle and releases. */
+    reset_host(&dev, &pcie, &pd, t8152, NULL);
+    assert(apple_pcie_can_keep_link(&pcie));
+    assert(apple_pcie_keep_link(&pcie));
+    assert(pcie.pd_held == 1 && dev.genpd_nb == &pd.nb);
+    nret = dev.genpd_nb->notifier_call(dev.genpd_nb, GENPD_NOTIFY_PRE_OFF, NULL);
+    assert(notifier_to_errno(nret) == -EBUSY && pd.vetoed == 1);
+    apple_pcie_release_domains(&pcie);
+    assert(pcie.pd_held == 0 && dev.genpd_nb == NULL && dev.remove_calls == 1);
 
     /* Non-retained T6050 cio_dart host (tunnel_cold_init) holds domain in s2idle and releases. */
     reset_host(&dev, &pcie, &pd, t6050, &cio_dart);
@@ -2674,7 +2686,7 @@ struct apple_dpin_ctx {
 struct apple_cio_hw { bool sleep_router_on_stop; bool lstx_after_boot; };
 struct apple_cio {
     const struct apple_cio_hw *hw;
-    int lock, pcie_tunnel_lock, dp_wq;
+    int lock, pcie_tunnel_lock, pcie_req_lock, dp_wq;
     struct device *dev;
     struct platform_device *nhi_pdev;
     unsigned int current_cable_info, target_cable_info;
@@ -3165,9 +3177,12 @@ static void apple_pcie_hib_l1ss_work_fn(struct work_struct *work);
                                  'apple_pcie_suspend',
                                  'apple_pcie_complete'))))
     s2idle_code = S2IDLE_FIXTURE.replace('/* PRODUCTION */', s2idle_prod)
-    t6050_old = '\t.mps_timers\t\t= true,\n\t.s2idle_hold_domain\t= true,\n'
+    t6050_old = ('\t.mps_timers\t\t= true,\n\t.s2idle_hold_domain\t= true,\n'
+                 '\t.egpu_max_mrrs\t\t= 128,\n')
+    t8152_old = '\t.mps_timers\t\t= true,\n\t.s2idle_hold_domain\t= true,\n};'
     s2idle_muts = {
-        'drop-t6050-hold': (t6050_old, '\t.mps_timers\t\t= true,\n'),
+        'drop-t6050-hold': (t6050_old, '\t.mps_timers\t\t= true,\n\t.egpu_max_mrrs\t\t= 128,\n'),
+        'drop-t8152-hold': (t8152_old, '\t.mps_timers\t\t= true,\n};'),
         'drop-prepare-guard': (
             'pm_suspend_target_state != PM_SUSPEND_ON &&\n'
             '\t    !apple_pcie_can_keep_link(pcie)',

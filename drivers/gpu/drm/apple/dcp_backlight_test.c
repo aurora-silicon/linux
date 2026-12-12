@@ -852,6 +852,45 @@ static void backlight_desktop_power_resets_retries_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp_bl_swap_finish(&state, &swap, 40, true, true));
 }
 
+/* A desktop 26.x power-on that ends a sleep presents the level, not the suspend's 0. */
+static void backlight_desktop_resume_lit_test(struct kunit *test)
+{
+	struct dcp_backlight_state state;
+	struct dcp_backlight_present present;
+
+	KUNIT_ASSERT_EQ(test, dcp_bl_init(&state, 600, true, 400, false, 0), 0);
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 400, false, false), 0);
+	/* The backlight core's suspend, then the CRTC's power-off. */
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 400, true, true), 0);
+	dcp_bl_desktop_power(&state, false);
+	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 0U);
+	/* The resume's power-on comes before the core's resume. */
+	dcp_bl_desktop_power(&state, true);
+	KUNIT_ASSERT_EQ(test, dcp_bl_prepare(&state, true, &present), 0);
+	KUNIT_EXPECT_EQ(test, present.nits, 400U);
+	KUNIT_EXPECT_TRUE(test, dcp_bl_complete(&state, present.sequence, true));
+	/* The core's resume then changes nothing; a blank of the user's own comes back. */
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 400, false, false), 0);
+	KUNIT_EXPECT_FALSE(test, state.dirty);
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 400, true, false), 0);
+	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 0U);
+	/* A power cycle outside a sleep keeps that blank. */
+	dcp_bl_desktop_power(&state, false);
+	dcp_bl_desktop_power(&state, true);
+	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 0U);
+
+	/* As after dcp_bl_wake_lit(): the core's resume keeps a loader level below the floor. */
+	KUNIT_ASSERT_EQ(test, dcp_bl_init(&state, 1000, true, 4, false, 0), 0);
+	KUNIT_ASSERT_EQ(test, dcp_bl_set_minimum(&state, 10), 0);
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 4, true, true), 0);
+	dcp_bl_desktop_power(&state, false);
+	dcp_bl_desktop_power(&state, true);
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 4, false, false), 0);
+	KUNIT_EXPECT_EQ(test, state.target, 4U);
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 4, false, false), 0);
+	KUNIT_EXPECT_EQ(test, state.target, 10U);
+}
+
 static void backlight_reports_keep_target_test(struct kunit *test)
 {
 	struct dcp_backlight_state state;
@@ -1124,6 +1163,7 @@ static struct kunit_case backlight_cases[] = {
 	KUNIT_CASE(backlight_seed_known_test),
 	KUNIT_CASE(backlight_desktop_swap_test),
 	KUNIT_CASE(backlight_desktop_power_resets_retries_test),
+	KUNIT_CASE(backlight_desktop_resume_lit_test),
 	KUNIT_CASE(backlight_fade_test),
 	KUNIT_CASE(backlight_fade_restart_test),
 	KUNIT_CASE(backlight_fade_blank_test),

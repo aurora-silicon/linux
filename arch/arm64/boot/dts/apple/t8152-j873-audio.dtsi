@@ -10,15 +10,9 @@
 #include <dt-bindings/gpio/gpio.h>
 
 /*
- * ADT dart-sbr (sbr_dart in t8152-peripherals.dtsi), shared with the PMP:
- * mapper-aop 0, mapper-admac-base-ns 42. iBoot leaves streams 0, 1 and 42
- * translating (root slot 16 owned by the firmware) without setting the
- * lock bit.
+ * ADT dart-sbr (sbr_dart in t8152-peripherals.dtsi) is enabled SoC-wide:
+ * mapper-aop 0, mapper-pmp 6, mapper-admac-base-ns 42.
  */
-&sbr_dart {
-	apple,retain-translation;
-	status = "okay";
-};
 
 / {
 	soc {

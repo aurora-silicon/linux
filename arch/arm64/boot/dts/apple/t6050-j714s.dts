@@ -751,6 +751,11 @@
 
 #include "t6050-aop.dtsi"
 
+&aop_audio {
+	/delete-property/ apple,hpai-indicator;
+	/delete-property/ apple,lpai-indicator;
+};
+
 &aop_accel {
 	label = "accel-base";
 };
@@ -770,3 +775,5 @@
 	apple,power-budget-record = <0x32504352 1 0x100 1>;
 	status = "okay";
 };
+
+#include "macbook-pro-14-lcd-camera-cutout.dtsi"

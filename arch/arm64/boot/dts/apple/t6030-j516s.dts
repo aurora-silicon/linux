@@ -267,3 +267,5 @@
 		apple,sleep-report = /bits/ 8 <0x21 0x00>;
 	};
 };
+
+#include "macbook-pro-16-lcd-camera-cutout.dtsi"

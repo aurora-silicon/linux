@@ -40,8 +40,10 @@ properties:
           - apple,t8152-jpeg-dart
           - apple,t8152-apr-dart
           - apple,t8152-ane-dart
+          - apple,t8152-scaler-dart
           - apple,t8152-disp-isoc-dart
           - apple,t8152-sep-dart
+          - apple,t8152-sio-dart
       - items:
           - const: apple,t8140-ane-dart
           - const: apple,t8140-dart
@@ -425,8 +427,10 @@ allOf:
               - apple,t8152-jpeg-dart
               - apple,t8152-apr-dart
               - apple,t8152-ane-dart
+              - apple,t8152-scaler-dart
               - apple,t8152-disp-isoc-dart
               - apple,t8152-sep-dart
+              - apple,t8152-sio-dart
     then:
       description:
         The T8152 Gen3 DARTs in front of the display coprocessors and their
@@ -449,6 +453,9 @@ allOf:
         The T8152 SEP instance uses the same aperture, starts unlocked with
         stream 0 inactive, and initializes stream 0 with four-level 42-bit
         tables for the Secure Enclave shared-memory aperture.
+        The T8152 SIO instance uses the same aperture, starts unlocked with
+        stream 1 inactive, and initializes stream 1 with four-level 42-bit
+        tables for the SIO AES engine.
       properties:
         reg:
           minItems: 2
@@ -479,6 +486,7 @@ allOf:
               - apple,t8152-jpeg-dart
               - apple,t8152-apr-dart
               - apple,t8152-ane-dart
+              - apple,t8152-scaler-dart
     then:
       required:
         - power-domains
@@ -489,7 +497,9 @@ allOf:
       properties:
         compatible:
           contains:
-            const: apple,t8152-sep-dart
+            enum:
+              - apple,t8152-sep-dart
+              - apple,t8152-sio-dart
     then:
       required:
         - apple,dma-range

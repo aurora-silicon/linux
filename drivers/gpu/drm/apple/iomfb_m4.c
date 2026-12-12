@@ -173,9 +173,15 @@ struct iomfb_m4_ext_mode {
  * sent with its swap's D590. At depth 2 a frame's flip event can be sent
  * before the firmware confirms that the frame replaced the previous one, so a
  * compositor may draw into a buffer that is still on screen.
+ *
+ * Depth 1 by default: a direct swap takes well under a millisecond once its
+ * DCP is qualified (dcp_m4_runtime_live()), so a frame a compositor commits
+ * for the next refresh makes it, and every flip event is the frame's own. At
+ * depth 2 nearly every flip event then comes with the previous frame's D590,
+ * a refresh before its own frame is shown.
  */
 #define DCP_M4_EXT_INFLIGHT	2
-static unsigned int t8132_ext_swap_depth = DCP_M4_EXT_INFLIGHT;
+static unsigned int t8132_ext_swap_depth = 1;
 
 static int t8132_ext_swap_depth_set(const char *val, const struct kernel_param *kp)
 {
@@ -189,7 +195,7 @@ static const struct kernel_param_ops t8132_ext_swap_depth_ops = {
 
 module_param_cb(t8132_ext_swap_depth, &t8132_ext_swap_depth_ops, &t8132_ext_swap_depth, 0644);
 MODULE_PARM_DESC(t8132_ext_swap_depth,
-		 "J713 external direct swaps in flight at most, 2 (default) or 1, from the next frame. At 2 a flip event can come before the firmware confirms the frame replaced the previous one, so a compositor may draw into a buffer still on screen; at 1 every flip event comes with its swap's completion");
+		 "J713 external direct swaps in flight at most, 1 (default) or 2, from the next frame. At 1 every flip event comes with its swap's completion; at 2 a flip event can come before the firmware confirms the frame replaced the previous one, so a compositor may draw into a buffer still on screen");
 
 struct iomfb_m4 {
 	struct apple_dcp *owner;
@@ -200,7 +206,9 @@ struct iomfb_m4 {
 	size_t coproc_size;
 	/* The realtime bandwidth mailbox from the DT (0: none), see dcp_m4_bw_mailbox() */
 	u64 bw_mailbox;
-	struct work_struct backlight_work;
+	struct delayed_work backlight_work;
+	/* When the last frame or CTM swap completed (dcp->lock); 0 before the first */
+	ktime_t last_flip;
 	void __iomem *coproc;
 	struct apple_rtkit *rtkit;
 	struct mutex lock;
@@ -1071,7 +1079,7 @@ struct dcp_m4_runtime {
 	u32 background_id;
 	bool power_started, power_done;
 	bool scanout_started, scanout_done;
-	bool qualified; /* KMS startup qualification passed; see dcp_m4_runtime_live() */
+	bool qualified; /* full checks passed; see dcp_m4_runtime_live() */
 	void *scanout_cpu;
 	struct dcp_m4_frame scanout_frame;
 	/*
@@ -1275,12 +1283,26 @@ static int dcp_m4_runtime_health(struct dcp_m4_runtime *r)
  * that, per-message, per-swap and per-frame checks are only the failure latch;
  * RTKit crashes and protocol errors still latch it asynchronously. The full
  * checks remain available on demand through scanout_probe/pmp_vote reads.
+ *
+ * An external DCP has no KMS activation: it is qualified by the first full
+ * check that passes once its startup is complete, while it runs (neither
+ * stopped nor gated), and again after each stop (iomfb_m4_ext_stop() takes the
+ * qualification away with its DARTs). Otherwise every word sent to it would
+ * walk its firmware DART, a few milliseconds each, three or four times a frame.
  */
 static int dcp_m4_runtime_live(struct dcp_m4_runtime *r)
 {
+	struct iomfb_m4 *dcp = r->dcp;
+	int ret;
+
 	if (READ_ONCE(r->qualified))
-		return READ_ONCE(r->dcp->error);
-	return dcp_m4_runtime_health(r);
+		return READ_ONCE(dcp->error);
+	ret = dcp_m4_runtime_health(r);
+	/* Pairs with the release store of r->done in startup. */
+	if (!ret && dcp->external && smp_load_acquire(&r->done) &&
+	    !READ_ONCE(dcp->gated) && !READ_ONCE(dcp->ext_stopped))
+		WRITE_ONCE(r->qualified, true);
+	return ret;
 }
 
 static int dcp_m4_runtime_send(struct dcp_m4_runtime *r, u64 word)
@@ -2928,14 +2950,14 @@ int iomfb_m4_init(struct apple_dcp *owner)
 	unsigned int i;
 	int ret;
 	/* An external DCP the boot loader handed over: same firmware, no panel. */
-	bool external = of_device_is_compatible(dev->of_node, "apple,t8132-dcpext");
+	bool external = owner->hw.external_processor;
 
 	if (external && !apple_t8132_dcpext_m4_ready(dev->of_node))
 		return dev_err_probe(dev, -ENODEV, "external DCP not handed over\n");
 	if (!external && !apple_t8132_dcp_m4_ready(dev->of_node))
 		return dev_err_probe(dev, -ENODEV, "internal DCP not handed over\n");
 	abi = iomfb_m4_firmware_abi(dev->of_node);
-	if (!abi || (!external && !of_device_is_compatible(dev->of_node, "apple,t8132-dcp")))
+	if (!abi)
 		return dev_err_probe(dev, -ENODEV, "unqualified firmware 26.6.2 handoff\n");
 	if (!external) {
 		panel = dcp_m4_panel_from_dt(dev->of_node);
@@ -2978,7 +3000,7 @@ int iomfb_m4_init(struct apple_dcp *owner)
 	mutex_init(&dcp->ext_modes_lock);
 	spin_lock_init(&dcp->state_lock);
 	init_completion(&dcp->reply);
-	INIT_WORK(&dcp->backlight_work, iomfb_m4_backlight_work);
+	INIT_DELAYED_WORK(&dcp->backlight_work, iomfb_m4_backlight_work);
 	INIT_WORK(&dcp->adapt_work, iomfb_m4_adapt_work);
 	for (i = 0; i < ARRAY_SIZE(dcp->adapt); i++)
 		dcp->adapt[i] = (i % 4 == 0) ? (1LL << 32) : 0;
@@ -3970,8 +3992,9 @@ int iomfb_m4_set_ctm(struct apple_dcp *owner, const struct drm_color_ctm *ctm,
 	if (ret) {
 		dcp_m4_failed(dcp, ret);
 	} else {
+		dcp->last_flip = ktime_get();
 		if (presented)
-			*presented = dcp->runtime->swap_done_ts ?: ktime_get();
+			*presented = dcp->runtime->swap_done_ts ?: dcp->last_flip;
 		iomfb_m4_idle_cache_kick(dcp);
 	}
 out:
@@ -4186,8 +4209,9 @@ int iomfb_m4_present_at(struct apple_dcp *owner, struct drm_framebuffer *fb,
 		dcp_m4_failed(dcp, ret);
 		goto out;
 	}
+	dcp->last_flip = ktime_get();
 	if (presented)
-		*presented = dcp->runtime->swap_done_ts ?: ktime_get();
+		*presented = dcp->runtime->swap_done_ts ?: dcp->last_flip;
 	retire = dcp->active_fb;
 	dcp->active_fb = fb;
 	dcp->active_frame = frame;
@@ -4229,6 +4253,7 @@ int iomfb_m4_blank(struct apple_dcp *owner)
 		retire = dcp->active_fb;
 		dcp->active_fb = NULL;
 		memset(&dcp->active_frame, 0, sizeof(dcp->active_frame));
+		cancel_delayed_work(&dcp->backlight_work);
 		dcp->blanks++;
 		/*
 		 * Nothing is scanned out until the next frame: power the display
@@ -6684,7 +6709,8 @@ static int iomfb_m4_ext_stop(struct iomfb_m4 *dcp, bool runtime)
 		return -EALREADY;
 	if (!r || r->ext_qn || dcp->transaction.calls || !READ_ONCE(dcp->ext_dart_down))
 		return -EBUSY;
-	ret = dcp_m4_runtime_live(r);
+	/* The full checks, qualified or not: its DARTs are about to go off. */
+	ret = dcp_m4_runtime_health(r);
 	if (ret)
 		return ret;
 	/* Bound at probe: a device link cannot be added from a PM callback. */
@@ -6724,7 +6750,7 @@ static int iomfb_m4_ext_stop(struct iomfb_m4 *dcp, bool runtime)
 		    !READ_ONCE(dcp->ext_dart_down))
 			ret = -EBUSY;
 		else
-			ret = dcp_m4_runtime_live(r);
+			ret = dcp_m4_runtime_health(r);
 	}
 	if (!ret) {
 		step = "AFK drain";
@@ -6778,6 +6804,8 @@ static int iomfb_m4_ext_stop(struct iomfb_m4 *dcp, bool runtime)
 	/* From here on nothing may use the DCP's or its DARTs' registers. */
 	WRITE_ONCE(dcp->gated, true);
 	dcp->ext_stopped = true;
+	/* Stopped or unwound, it runs again only after a full check. */
+	WRITE_ONCE(r->qualified, false);
 	step = "display DART";
 	ret = iomfb_m4_ext_dart_off(dcp->ext_darts[1]);
 	if (!ret) {
@@ -7264,6 +7292,8 @@ int iomfb_m4_suspend(struct apple_dcp *owner)
 			dcp->powered_off = true;
 	}
 	mutex_unlock(&dcp->lock);
+	if (!ret)
+		cancel_delayed_work_sync(&dcp->backlight_work);
 	return ret;
 }
 
@@ -7318,15 +7348,36 @@ int iomfb_m4_resume(struct apple_dcp *owner)
 	return ret;
 }
 
+/*
+ * Wait for a normal frame swap to carry a pending brightness update before
+ * sending a brightness-only swap (which holds dcp->lock across a refresh and
+ * stalls an active compositor). 25 ms covers a 60 Hz frame plus scheduling
+ * jitter while remaining imperceptible on a static screen, matching
+ * iomfb_v26_6.c's DCP_V26_BL_FLIP_WAIT.
+ */
+#define DCP_M4_BL_FLIP_WAIT_MS	25U
+
 static void iomfb_m4_backlight_work(struct work_struct *work)
 {
-	struct iomfb_m4 *dcp = container_of(work, struct iomfb_m4, backlight_work);
+	struct iomfb_m4 *dcp = container_of(to_delayed_work(work),
+					    struct iomfb_m4, backlight_work);
 	int ret;
 
 	mutex_lock(&dcp->lock);
 	if (READ_ONCE(dcp->owner->quiescing) || !dcp->runtime ||
+	    dcp->powered_off || dcp->display_off || dcp->gated ||
 	    !dcp_backlight_pending(dcp->owner) || !dcp->active_frame.dva)
 		goto out;
+	if (dcp->last_flip) {
+		s64 elapsed_ms = ktime_ms_delta(ktime_get(), dcp->last_flip);
+
+		if (elapsed_ms >= 0 && elapsed_ms < DCP_M4_BL_FLIP_WAIT_MS) {
+			mod_delayed_work(dcp->runtime->wq, &dcp->backlight_work,
+					 msecs_to_jiffies(DCP_M4_BL_FLIP_WAIT_MS -
+							  elapsed_ms));
+			goto out;
+		}
+	}
 	ret = dcp_m4_runtime_live(dcp->runtime);
 	if (!ret)
 		ret = iomfb_m4_swap(dcp, &dcp->active_frame);
@@ -7345,7 +7396,8 @@ static void iomfb_m4_backlight_kick(struct apple_dcp *owner)
 	struct iomfb_m4 *dcp = owner->v26_6;
 
 	if (dcp && dcp->runtime && !READ_ONCE(owner->quiescing))
-		queue_work(dcp->runtime->wq, &dcp->backlight_work);
+		queue_delayed_work(dcp->runtime->wq, &dcp->backlight_work,
+				   msecs_to_jiffies(DCP_M4_BL_FLIP_WAIT_MS));
 }
 
 void iomfb_m4_configure_backlight(struct apple_dcp *owner)
@@ -7372,7 +7424,7 @@ void iomfb_m4_quiesce(struct apple_dcp *owner)
 	dcp_m4_failed(dcp, -ENODEV);
 	disable_work_sync(&dcp->peer_stop_work);
 	disable_work_sync(&dcp->peer_idle_work);
-	cancel_work_sync(&dcp->backlight_work);
+	disable_delayed_work_sync(&dcp->backlight_work);
 	cancel_work_sync(&dcp->adapt_work);
 	if (dcp->runtime)
 		flush_workqueue(dcp->runtime->wq);

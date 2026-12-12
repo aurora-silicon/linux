@@ -111,6 +111,7 @@
 		smc_hwmon: hwmon {
 			compatible = "apple,smc-hwmon";
 			apple,discover-temperatures;
+			apple,thermal-pressure-key = "mTPL";
 			/* macsmc_soc_die: the SoC hotspot the SMC computes (TCMb, 47.8 C at idle) */
 			apple,soc-die-keys = "TCMb";
 		};
@@ -341,7 +342,6 @@
 		compatible = "apple,t6050-cio-reset";
 		reg = <0x2 0x80620000 0x0 0x4000>;
 		#reset-cells = <1>;
-		status = "disabled";
 	};
 
 	/* /arm-io/acio-phy-cpu2 reg[0]: the PHY firmware's mailbox (it runs, pre-loaded by iBoot) */
@@ -807,7 +807,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		apple,always-on;
-		status = "disabled";
 	};
 
 	/*

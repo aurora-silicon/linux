@@ -442,17 +442,6 @@
 			#pwm-cells = <2>;
 			status = "disabled";
 		};
-
-		/*
-		 * The CPU clusters' power-gate enables in /arm-io/pmgr-child
-		 * reg[34]: EACC at +0x0 and PACC0 at +0x60.
-		 */
-		cluster_pwrgate: power-gate@300724000 {
-			compatible = "apple,t8152-cluster-pwrgate",
-				     "apple,cluster-pwrgate";
-			reg = <0x3 0x00724000 0x0 0x4>,
-			      <0x3 0x00724060 0x0 0x4>;
-		};
 	};
 };
 
