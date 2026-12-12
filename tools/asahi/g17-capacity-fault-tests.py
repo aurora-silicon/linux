@@ -191,7 +191,7 @@ struct Reclaims(Vec<Reclaim>);
 impl Reclaims { fn take_one(&mut self) -> Option<Reclaim> { self.0.pop() } }
 struct Mutex<T>(std::sync::Mutex<T>);
 impl<T> Mutex<T> { fn lock(&self) -> std::sync::MutexGuard<'_, T> { self.0.lock().unwrap() } }
-struct Available(AtomicUsize); impl Available {fn notify(&self){self.0.fetch_add(1, Ordering::SeqCst);}}
+struct Available(AtomicUsize); impl Available {fn notify(&self){self.0.fetch_add(1, Ordering::SeqCst);} fn notify_one(&self){self.notify();}}
 struct Shared { reclaim: Mutex<Reclaims>, wakes: AtomicUsize, queues: Available }
 impl Shared {
     fn queue_events(&self) { self.wakes.fetch_add(1, Ordering::SeqCst); }

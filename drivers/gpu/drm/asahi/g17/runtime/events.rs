@@ -731,9 +731,6 @@ impl crate::g17::Shared {
             if self.channels.has_waiters() {
                 self.channels.notify();
             }
-            if self.queues.has_waiters() {
-                self.queues.notify();
-            }
             return Ok(());
         }
         if recover {
