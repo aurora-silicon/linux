@@ -370,6 +370,15 @@ and the number of extra controllers on T6021. T6022 has two dies and no
 binding to this single-die profile. These checks cover register locations.
 The contents saved and restored during sleep depend on the running Mac.
 
+The M2 Pro and Max sleep profile also saves audio clock channels. The
+NCO node in `t602x-die0.dtsi` gives the register window. A channel fits
+when all its registers fit, even if the window ends before the next
+stride. The check compares the channel count with that capacity and
+checks the compatible string and register definitions against the DT
+and `drivers/clk/clk-apple-nco.c`. Only the capacity counts as a
+firmware input. The clock settings and resume sequence remain outside
+this check.
+
 The profiles also name single power-state words (`#define T8112_PS_GFX
 0x430`). `sleep-dt-check.py` binds each plain hex define of a `NAMED` prefix
 to the power-controller labelled `ps_<name>` under that prefix's PMGR
