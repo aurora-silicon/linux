@@ -2713,6 +2713,57 @@ void dcp_send_message(struct apple_dcp *dcp, u8 endpoint, u64 message)
 	dcp_send_message_ret(dcp, endpoint, message);
 }
 
+/*
+ * Whether the mode set of @dcp sends an adaptive sync minimum, which is where
+ * "vrr min hz" applies (dcp_mode_vrr_minimum()): the template mode sets.
+ * The native 14.7, 26.6, H17P and M4 mode sets send none and ignore it.
+ */
+static bool dcp_sends_vrr_minimum(struct apple_dcp *dcp)
+{
+	switch (dcp->fw_compat) {
+	case DCP_FIRMWARE_V_12_3:
+	case DCP_FIRMWARE_V_13_5:
+	case DCP_FIRMWARE_V_14_7_TEMPLATE:
+	case DCP_FIRMWARE_V_26_6_DESKTOP:
+	case DCP_FIRMWARE_V_27_0:
+		return true;
+	default:
+		return false;
+	}
+}
+
+/*
+ * Whether a "vrr min hz" change from @old_hz to @new_hz needs the timing
+ * @phys on @crtc set again by a mode set: the output sends a minimum, runs
+ * adaptive sync (@vrr_enabled; on desktop 26.6 always, as a pair keeps it on
+ * whatever VRR_ENABLED says and whether a pair runs is not known until the
+ * commits before this one are done), the minimum sent changes, and the
+ * output does not set its mode again by itself (dcp_vrr_reselect()).
+ */
+bool dcp_crtc_vrr_floor_modeset(struct drm_crtc *crtc,
+				const struct drm_display_mode *phys,
+				bool vrr_enabled, u32 old_hz, u32 new_hz)
+{
+	struct apple_dcp *dcp = platform_get_drvdata(to_apple_crtc(crtc)->dcp);
+
+	if (old_hz == new_hz || !dcp || dcp_vrr_reselects(dcp) ||
+	    !dcp_sends_vrr_minimum(dcp))
+		return false;
+	if (!vrr_enabled && dcp->fw_compat != DCP_FIRMWARE_V_26_6_DESKTOP)
+		return false;
+
+	struct dcp_display_mode *mode __free(kfree) = kzalloc_obj(*mode);
+
+	/* No memory: set the mode, as for any doubt.  No timing: none to set. */
+	if (!mode)
+		return true;
+	if (!lookup_mode(dcp, phys, mode))
+		return false;
+	return mode->vrr &&
+	       dcp_vrr_floor_minimum(mode->min_vrr, mode->max_vrr, old_hz) !=
+	       dcp_vrr_floor_minimum(mode->min_vrr, mode->max_vrr, new_hz);
+}
+
 int dcp_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 {
 	struct platform_device *pdev = to_apple_crtc(crtc)->dcp;

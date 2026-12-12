@@ -2160,7 +2160,7 @@ void dcp_swap_watchdog(struct work_struct *work);
 void iomfb_scanout_put_h17p(struct apple_dcp *dcp, struct iomfb_scanout_h17p *scanout);
 bool dcp_hdmi_pq_from_sdr(struct apple_dcp *dcp, bool mode_lost);
 bool dcp_vrr_reselect_due(struct apple_dcp *dcp, const struct drm_crtc_state *old,
-			  const struct drm_crtc_state *new);
+			  const struct drm_crtc_state *new, bool floor_changed);
 void iomfb_opaque_x_complete(struct apple_dcp *dcp, void *out, void *cookie);
 int iomfb_opaque_x_state(struct apple_dcp *dcp);
 int iomfb_enqueue_opaque_x(struct apple_dcp *dcp);

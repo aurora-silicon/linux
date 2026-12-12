@@ -916,6 +916,11 @@ int main(void) {
     assert(!dcp_refresh_needs_deadline(60U<<16,false,false,true));
     assert(dcp_refresh_needs_deadline(120U<<16,false,true,false));
     assert(dcp_refresh_needs_deadline(48U<<16,true,false,false));
+    /* External VRR: keep the timing minimum or raise it below the maximum. */
+    assert(dcp_vrr_floor_minimum(40U<<16,144U<<16,0)==40U<<16);
+    assert(dcp_vrr_floor_minimum(40U<<16,144U<<16,24)==40U<<16);
+    assert(dcp_vrr_floor_minimum(40U<<16,144U<<16,72)==72U<<16);
+    assert(dcp_vrr_floor_minimum(40U<<16,144U<<16,144)==143U<<16);
     /* VRR_ENABLED on a live 24-120 Hz timing moves only the minimum rate:
      * 0x180000 follows the frames, 0x780000 holds 120 Hz; each once. */
     struct dcp_vrr_floor floor={0};

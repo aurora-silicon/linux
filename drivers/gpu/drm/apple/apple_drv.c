@@ -90,6 +90,8 @@ struct apple_drm_private {
 	struct drm_property *underscan_prop;
 	struct drm_property *underscan_hborder_prop;
 	struct drm_property *underscan_vborder_prop;
+	/* "vrr min hz", on external outputs (dcp_mode_vrr_minimum()). */
+	struct drm_property *vrr_min_prop;
 	/* Re-probe after a "notch" change: userspace and the console. */
 	struct work_struct notch_hotplug;
 	/* The console took the display back: it re-probes its notch-free modes. */
@@ -118,13 +120,14 @@ enum apple_underscan {
 	APPLE_UNDERSCAN_AUTO,	/* off: an overscanning sink is not detected */
 };
 
-/* A connector state with the "notch" and "underscan" properties. */
+/* A connector state with the "notch", "underscan" and "vrr min hz" properties. */
 struct apple_connector_state {
 	struct drm_connector_state base;
 	u8 notch;	/* enum dcp_notch_policy */
 	u8 underscan;	/* enum apple_underscan */
 	u8 underscan_hborder;
 	u8 underscan_vborder;
+	u16 vrr_min_hz;
 };
 
 static struct apple_connector_state *
@@ -1124,6 +1127,80 @@ static void apple_commit_connector_underscan(struct drm_atomic_commit *state)
 	}
 }
 
+/*
+ * Publish "vrr min hz" for the mode sets of this commit and of later ones
+ * without a commit (dcp_mode_vrr_minimum()).
+ */
+static void apple_commit_connector_vrr_min(struct drm_atomic_commit *state)
+{
+	struct drm_connector_state *new;
+	struct drm_connector *conn;
+	int i;
+
+	for_each_new_connector_in_state(state, conn, new, i) {
+		if (conn->funcs != &apple_connector_funcs)
+			continue;
+		WRITE_ONCE(to_apple_connector(conn)->vrr_min_hz,
+			   to_apple_connector_state(new)->vrr_min_hz);
+	}
+}
+
+/*
+ * Whether @commit changes "vrr min hz" on the connector it routes to @crtc,
+ * with the old and new value.
+ */
+bool apple_commit_vrr_min_changed(struct drm_crtc *crtc,
+				  struct drm_atomic_commit *commit,
+				  u32 *old_hz, u32 *new_hz)
+{
+	struct drm_connector_state *old, *new;
+	struct drm_connector *conn;
+	int i;
+
+	for_each_oldnew_connector_in_state(commit, conn, old, new, i) {
+		if (new->crtc != crtc || conn->funcs != &apple_connector_funcs)
+			continue;
+		*old_hz = to_apple_connector_state(old)->vrr_min_hz;
+		*new_hz = to_apple_connector_state(new)->vrr_min_hz;
+		return *old_hz != *new_hz;
+	}
+	return false;
+}
+
+/*
+ * A new "vrr min hz" takes effect with a mode set of the timing.  Pull the
+ * CRTC of such a connector into the commit.  An output that sets its mode
+ * again by itself does that with the commit's frame (dcp_vrr_reselect());
+ * any other asks for a mode set, before the core's mode set checks, when
+ * it runs adaptive sync and the minimum sent changes
+ * (dcp_crtc_vrr_floor_modeset()).  Otherwise the next VRR mode set takes it.
+ */
+static int apple_check_vrr_min(struct drm_atomic_commit *state)
+{
+	struct drm_connector_state *old, *new;
+	struct drm_crtc_state *crtc_state;
+	struct drm_connector *conn;
+	int i;
+
+	for_each_oldnew_connector_in_state(state, conn, old, new, i) {
+		if (conn->funcs != &apple_connector_funcs || !new->crtc ||
+		    t8132_ext_crtc(new->crtc) ||
+		    to_apple_connector_state(old)->vrr_min_hz ==
+		    to_apple_connector_state(new)->vrr_min_hz)
+			continue;
+		crtc_state = drm_atomic_get_crtc_state(state, new->crtc);
+		if (IS_ERR(crtc_state))
+			return PTR_ERR(crtc_state);
+		if (crtc_state->active &&
+		    dcp_crtc_vrr_floor_modeset(new->crtc, dcp_crtc_phys_mode(crtc_state),
+					       crtc_state->vrr_enabled,
+					       to_apple_connector_state(old)->vrr_min_hz,
+					       to_apple_connector_state(new)->vrr_min_hz))
+			crtc_state->mode_changed = true;
+	}
+	return 0;
+}
+
 static void apple_commit_scaling_mode(struct drm_atomic_commit *state)
 {
 	struct drm_connector_state *new;
@@ -1213,6 +1290,7 @@ static int apple_atomic_commit(struct drm_device *dev,
 	 */
 	apple_commit_scaling_mode(state);
 	apple_commit_connector_underscan(state);
+	apple_commit_connector_vrr_min(state);
 
 	drm_atomic_commit_get(state);
 	if (nonblock)
@@ -1293,6 +1371,10 @@ static int apple_atomic_check(struct drm_device *dev,
 	int i, ret;
 
 	ret = apple_drm_take_unplugged_crtcs(state);
+	if (ret)
+		return ret;
+
+	ret = apple_check_vrr_min(state);
 	if (ret)
 		return ret;
 
@@ -1731,6 +1813,8 @@ static int apple_connector_atomic_set_property(struct drm_connector *connector,
 	else if (property == apple->underscan_vborder_prop &&
 		 val <= DCP_UNDERSCAN_MAX_BORDER)
 		s->underscan_vborder = val;
+	else if (property == apple->vrr_min_prop && val <= DCP_VRR_MIN_HZ_MAX)
+		s->vrr_min_hz = val;
 	else
 		return -EINVAL;
 	return 0;
@@ -1751,6 +1835,8 @@ static int apple_connector_atomic_get_property(struct drm_connector *connector,
 		*val = s->underscan_hborder;
 	else if (property == apple->underscan_vborder_prop)
 		*val = s->underscan_vborder;
+	else if (property == apple->vrr_min_prop)
+		*val = s->vrr_min_hz;
 	else
 		return -EINVAL;
 	return 0;
@@ -2152,6 +2238,11 @@ static int apple_connector_mode_fastset(struct drm_connector *conn,
 	old_phys = dcp_crtc_phys_mode(old_cs);
 	if (!apple_same_phys_mode(dcp, old_phys, &new_phys))
 		return 0;
+	/* The same timing still needs setting again for a new floor (apple_check_vrr_min()). */
+	if (dcp_crtc_vrr_floor_modeset(new->crtc, old_phys, new_cs->vrr_enabled,
+				       to_apple_connector_state(old)->vrr_min_hz,
+				       to_apple_connector_state(new)->vrr_min_hz))
+		return 0;
 
 	new_cs->mode_changed = false;
 	drm_mode_copy(&new_cs->adjusted_mode, &new_phys);
@@ -2530,6 +2621,33 @@ static int apple_connector_attach_underscan(struct drm_connector *connector)
 	return 0;
 }
 
+/*
+ * "vrr min hz" (range, whole Hz) on an external output: the lowest refresh
+ * rate the display may run at in VRR.  0, the default, keeps the minimum of
+ * the timing, which the sink advertises; a higher value raises it, as for
+ * an OLED that flickers at the bottom of its range, and is kept at least
+ * 1 Hz under the timing's maximum (dcp_vrr_floor_minimum()).  A change on
+ * a CRTC in VRR takes effect with a mode set (apple_check_vrr_min()).
+ * The native 14.7, 26.6, H17P and M4 mode sets send no minimum and ignore
+ * it; a Type-C port can move between pipelines, so it is attached anyway.
+ */
+static int apple_connector_attach_vrr_min(struct drm_connector *connector)
+{
+	struct apple_drm_private *apple = to_apple_drm(connector->dev);
+
+	if (connector->connector_type != DRM_MODE_CONNECTOR_DisplayPort &&
+	    connector->connector_type != DRM_MODE_CONNECTOR_HDMIA)
+		return 0;
+	if (!apple->vrr_min_prop)
+		apple->vrr_min_prop =
+			drm_property_create_range(connector->dev, 0, "vrr min hz", 0,
+						  DCP_VRR_MIN_HZ_MAX);
+	if (!apple->vrr_min_prop)
+		return -ENOMEM;
+	drm_object_attach_property(&connector->base, apple->vrr_min_prop, 0);
+	return 0;
+}
+
 static int apple_connector_attach_scaling_mode(struct drm_connector *connector)
 {
 	static const u32 mask = BIT(DRM_MODE_SCALE_NONE) |
@@ -2586,6 +2704,8 @@ static int apple_connector_create(struct drm_device *drm,
 	if (ret)
 		goto err_free;
 	ret = drm_connector_attach_vrr_capable_property(&connector->base);
+	if (!ret)
+		ret = apple_connector_attach_vrr_min(&connector->base);
 	if (ret)
 		goto err_cleanup;
 	/* As apple_typec_port_rgb8_only(): no output contract on an RGB8 pipe. */
@@ -2996,6 +3116,8 @@ static int apple_probe_typec_ports(struct drm_device *drm,
 		}
 
 		ret = drm_connector_attach_vrr_capable_property(&connector->base);
+		if (!ret)
+			ret = apple_connector_attach_vrr_min(&connector->base);
 		if (ret)
 			return ret;
 		/*

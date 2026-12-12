@@ -4556,7 +4556,8 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 		ret = dcp_peer_drm_modeset_26_6(dcp, phys->hdisplay,
 						mode->timing_mode_id,
 						mode->color_mode_id,
-						mode->vrr ? mode->min_vrr : 0);
+						mode->vrr ?
+						dcp_mode_vrr_minimum(dcp, mode) : 0);
 		if (ret != -EOPNOTSUPP) {
 			dcp->desktop->mode_live = !ret;
 			/* The pair runs with the mode's adaptive-sync rate. */
@@ -4634,7 +4635,8 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	if (mode->vrr || dcp->vrr_enabled) {
 		struct dcp_set_parameter_dcp param = {
 			.param = IOMFBPARAM_ADAPTIVE_SYNC,
-			.value = { modeset->vrr ? mode->min_vrr : 0 },
+			.value = { modeset->vrr ?
+				   dcp_mode_vrr_minimum(dcp, mode) : 0 },
 			.count = 3,
 		};
 
@@ -5010,7 +5012,8 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
 	if ((ret = dcp_peer_modeset_v27(dcp, mode->timing_mode_id,
 				      mode->color_mode_id,
-				      crtc_state->vrr_enabled && mode->vrr ? mode->min_vrr : 0)) != -EOPNOTSUPP) {
+				      crtc_state->vrr_enabled && mode->vrr ?
+				      dcp_mode_vrr_minimum(dcp, mode) : 0)) != -EOPNOTSUPP) {
 		cookie->status = ret;
 		paired = true;
 		if (!ret)
@@ -5027,7 +5030,7 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	    dcp->hw.iomfb_method_profile !=
 	    DCP_IOMFB_METHODS_H17P_EXTERNAL)
 		dcp_modeset_adaptive_sync(dcp, cookie, mode,
-					  vrr ? mode->min_vrr : 0);
+					  vrr ? dcp_mode_vrr_minimum(dcp, mode) : 0);
 	else
 		dcp_set_digital_out_mode(dcp, false, &dcp->mode,
 					 complete_set_digital_out_mode, cookie);
