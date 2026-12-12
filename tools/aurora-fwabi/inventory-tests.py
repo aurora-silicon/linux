@@ -164,6 +164,9 @@ def main():
     rows = inv.scan({'linux': ROOT, 'aura': None})
     syms, _ = inv.generated()
     gen = {(r['path'], r['symbol']) for r in rows if r['status'] == 'GENERATED'}
+    windows = {r['symbol'] for r in rows if r['area'] == 'PMP SRAM keep windows'}
+    assert {'HW_CFG_T6041', 'HW_CFG_T8132', 'HW_CFG_T8112'} <= windows
+    assert all(('drivers/soc/apple/pmp.rs', name) in gen for name in ('HW_CFG_T6041', 'HW_CFG_T8132'))
     missing = syms - gen
     assert not missing, f'generator bindings the inventory does not see: {sorted(missing)}'
     areas = {r['area'] for r in rows}

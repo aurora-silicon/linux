@@ -26,6 +26,7 @@
 #include <core/option.h>
 #include <subdev/gpio.h>
 #include <subdev/gsp.h>
+#include <subdev/pmu.h>
 
 #define GP100_PMU_FALCON_CPUCTL		0x10a100
 #define GP100_PMU_FALCON_CPUCTL_HALTED	BIT(4)
@@ -104,10 +105,14 @@ gp100_fan_probe_ownership(struct gp100_therm *gt)
 	cpuctl = nvkm_rd32(device, GP100_PMU_FALCON_CPUCTL);
 	if (cpuctl == 0xffffffff) {
 		reason = "GPU MMIO unavailable, using firmware curve";
-	} else if (!(cpuctl & GP100_PMU_FALCON_CPUCTL_HALTED)) {
+	} else if (!(cpuctl & GP100_PMU_FALCON_CPUCTL_HALTED) &&
+		   !nvkm_pmu_ls_ready(device->pmu)) {
 		/*
-		 * PREOS/PMU firmware is actively running and owns the fan PWM
-		 * controller; fall back cleanly to the firmware/BIOS curve.
+		 * VBIOS PRE_OS firmware is actively running and owns the fan
+		 * PWM controller; fall back cleanly to the firmware curve.
+		 * When host-booted GP10x PMU LS RTOS is active, PRE_OS has
+		 * been replaced without a PMU fan policy, so the else branch
+		 * runs the safe PWM write-verify probe for the VBIOS curve.
 		 */
 		reason = "PMU/PREOS active, using firmware curve";
 	} else {
@@ -256,8 +261,9 @@ gp100_fan_pwm_set(struct nvkm_therm *therm, int line, u32 divs, u32 duty)
 	rb = nvkm_rd32(device, GP100_FAN_PWM_DUTY);
 	if (rb == 0xffffffff || (rb & GP100_FAN_PWM_MASK) != duty) {
 		gt->hw_fan_ctrl = true;
-		if (nvkm_rd32(device, GP100_PMU_FALCON_CPUCTL) &
-		    GP100_PMU_FALCON_CPUCTL_HALTED)
+		if ((nvkm_rd32(device, GP100_PMU_FALCON_CPUCTL) &
+		     GP100_PMU_FALCON_CPUCTL_HALTED) ||
+		    nvkm_pmu_ls_ready(device->pmu))
 			gt->fan_degraded = true;
 		if (!gt->logged_fallback) {
 			gt->logged_fallback = true;
