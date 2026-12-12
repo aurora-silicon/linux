@@ -2940,6 +2940,17 @@ mod tests {
         assert_eq!(log.through(4, 0), Through::At(mark(4, 0, 107)));
         assert_eq!(log.through(3, 0), Through::At(mark(3, 0, 103)));
 
+        /* Classic wire stamps wrap while both sides of the boundary are still live. */
+        let mut classic = ok!(RenderLog::new());
+        for seq in 1..=3 {
+            classic.note(mark(seq, 0, (1 << 24) - 2 + seq));
+        }
+        for (seq, target) in [(1, 0xffff_ff00), (2, 0), (3, 0x100)] {
+            let expected = mark(seq, 0, (1 << 24) - 2 + seq);
+            assert_eq!(classic.through(seq, 0), Through::At(expected));
+            assert_eq!(expected.classic_target(), target);
+        }
+
         /* Past the log's length the oldest numbers go, and no newer entry is replaced by an
          * older number's replay. A barrier whose renders may have gone waits for the newest. */
         let mut long = ok!(RenderLog::new());

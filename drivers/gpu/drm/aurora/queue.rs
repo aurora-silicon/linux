@@ -6273,7 +6273,7 @@ pub(crate) const RENDER_LOG: usize = 128;
 pub(crate) struct RenderMark {
     /// Its number in the queue's ring order (`DecodedCmd::rseq`), from 1.
     pub(crate) seq: u64,
-    /// SKSM: its FS kick timestamp. Classic: its FS target stamp.
+    /// SKSM: its FS kick timestamp. Classic: the full FS sequence before wire encoding.
     pub(crate) kick: u64,
     /// SKSM: its stamp in its pair's slot, which names its fence. Classic: its pair's id.
     pub(crate) stamp: u64,
@@ -6284,6 +6284,12 @@ pub(crate) struct RenderMark {
 }
 
 impl RenderMark {
+    /// The Classic wire stamp wraps every 2^24 submissions. Keep the full
+    /// slot sequence for ordering until the barrier target is selected.
+    pub(crate) const fn classic_target(self) -> u32 {
+        (self.kick as u32).wrapping_mul(0x100)
+    }
+
     const EMPTY: Self = Self {
         seq: 0,
         kick: 0,
@@ -8852,7 +8858,7 @@ impl Queue {
                                 Through::Nothing => None,
                                 Through::At(m) => self.vm.classic_render_barrier_through(
                                     m.stamp as u32,
-                                    m.kick as u32,
+                                    m.classic_target(),
                                     m.initbm,
                                 ),
                                 Through::Newest => self.vm.classic_render_barrier_info(),
@@ -10089,7 +10095,14 @@ impl Queue {
                         }
                         let rg = &pipe.rgraph;
                         let rw = &pipe.rwork;
-                        let target_stamp = (stamp_val as u32).wrapping_mul(0x100);
+                        let mark = RenderMark {
+                            seq: cmd.rseq,
+                            pair: 0,
+                            kick: stamp_val,
+                            stamp: u64::from(pipe.pair_id),
+                            initbm: acq.init_buffer,
+                        };
+                        let target_stamp = mark.classic_target();
                         let is_first_r = !pipe.registered;
                         let prev_submitted = pipe.submitted;
                         let prev_fs_target = pipe.last_target;
@@ -10097,16 +10110,7 @@ impl Queue {
                         pipe.submitted = pipe.submitted.wrapping_add(1);
                         pipe.last_target = target_stamp;
                         pipe.last_rgen = prepared_rgen;
-                        g.published_render(
-                            cmd,
-                            RenderMark {
-                                seq: cmd.rseq,
-                                pair: 0,
-                                kick: u64::from(target_stamp),
-                                stamp: u64::from(pipe.pair_id),
-                                initbm: acq.init_buffer,
-                            },
-                        );
+                        g.published_render(cmd, mark);
 
                         let rw_off = rslot * CL_R_WORK_SLOT_STRIDE;
                         let ta_work_off = rw_off;
