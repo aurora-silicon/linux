@@ -26,7 +26,7 @@ struct centauri {
 	void __iomem *bar;
 	resource_size_t size;
 	u32 stage_offset;
-	struct dentry *debug, *crash_file, *crash_saved_file;
+	struct dentry *debug, *boot_file, *crash_file, *crash_saved_file;
 	/* The crash region and the firmware log as a restart found them, kept for debugfs */
 	void *crash_saved, *log_saved;
 	u32 crash_saved_len, log_saved_len;
