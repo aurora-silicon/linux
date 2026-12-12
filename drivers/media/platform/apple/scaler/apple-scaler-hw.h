@@ -220,7 +220,10 @@ struct apple_scaler;
 struct apple_scaler_ctx;
 struct delayed_work;
 struct device;
+struct media_request;
+struct msr23_job;
 struct mutex;
+struct v4l2_ctrl_handler;
 struct v4l2_device;
 struct v4l2_m2m_ctx;
 struct v4l2_m2m_dev;
@@ -255,6 +258,11 @@ struct delayed_work *asc_kunit_watchdog(struct apple_scaler *asc);
 void asc_kunit_device_run(struct apple_scaler_ctx *ctx);
 irqreturn_t asc_kunit_irq(struct apple_scaler *asc);
 void asc_kunit_run_watchdog(struct apple_scaler *asc);
+struct v4l2_ctrl_handler *asc_kunit_init_msr23_ctx(struct apple_scaler_ctx *ctx);
+void asc_kunit_free_ctrls(struct apple_scaler_ctx *ctx);
+int asc_kunit_msr23_prepare_job(struct apple_scaler_ctx *ctx,
+				struct media_request *req,
+				struct msr23_job *job);
 #endif
 
 #endif /* APPLE_SCALER_HW_H */

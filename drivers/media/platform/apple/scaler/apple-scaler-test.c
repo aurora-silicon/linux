@@ -19,6 +19,9 @@
 #include <linux/string.h>
 #include <linux/workqueue.h>
 
+#include <media/media-device.h>
+#include <media/media-request.h>
+#include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
 #include <media/v4l2-mem2mem.h>
 #include <media/videobuf2-v4l2.h>
@@ -1852,6 +1855,102 @@ static void asc_test_msr23_interchange(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, msr23_check(&job), -EINVAL);
 }
 
+/* block 4, the film grain stage */
+#define T_MSR23_B4	0x1e80
+
+/*
+ * AV1 film grain on an NV12 job: the bypass bits every job had before, the
+ * parameter words, the luma scaling LUT, a luma-only grain leaving the
+ * chroma templates empty, and the AV1 ranges msr23_check() enforces.
+ */
+static void asc_test_msr23_film_grain(struct kunit *test)
+{
+	u32 *img = kunit_kzalloc(test, MSR23_IMG_LEN, GFP_KERNEL);
+	struct v4l2_ctrl_av1_film_grain *fg;
+	struct msr23_job job = {};
+	struct msr23_built out;
+	unsigned int i;
+	bool any = false;
+
+	KUNIT_ASSERT_NOT_NULL(test, img);
+	msr23_pic(&job.src, V4L2_PIX_FMT_NV12, 1920, 1080, 1, 1);
+	msr23_pic(&job.dst, V4L2_PIX_FMT_NV12, 1920, 1080, 1, 1);
+
+	/* no film grain: the stage is bypassed */
+	KUNIT_ASSERT_EQ(test, msr23_build(&job, img, &out), 0);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B0 + 0x64) & GENMASK(21, 17),
+			(u32)(BIT(19) | BIT(20) | BIT(21)));
+
+	/* luma grain, flat scaling 32 to 64 over the whole range */
+	job.film_grain_en = true;
+	fg = &job.film_grain;
+	fg->flags = V4L2_AV1_FILM_GRAIN_FLAG_APPLY_GRAIN | V4L2_AV1_FILM_GRAIN_FLAG_OVERLAP;
+	fg->grain_seed = 0x1234;
+	fg->num_y_points = 2;
+	fg->point_y_value[0] = 0;
+	fg->point_y_value[1] = 255;
+	fg->point_y_scaling[0] = 32;
+	fg->point_y_scaling[1] = 64;
+	fg->grain_scaling_minus_8 = 3;
+	fg->ar_coeff_lag = 0;
+	fg->ar_coeff_shift_minus_6 = 1;
+	fg->cb_offset = 256;
+	fg->cr_offset = 256;
+	memset(img, 0, MSR23_IMG_LEN);
+	KUNIT_ASSERT_EQ(test, msr23_build(&job, img, &out), 0);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B0 + 0x64) & GENMASK(21, 17), (u32)BIT(17));
+	/* grain_scaling_minus_8, on, cb_offset, cr_offset, luma */
+	KUNIT_EXPECT_EQ(test, msr23_word(img, T_MSR23_B4 + 0x6300),
+			3U | BIT(3) | 256U << 6 | 256U << 15 | BIT(25));
+	/* full range at 8 bits: 0 to 255 in the top byte of 16 */
+	KUNIT_EXPECT_EQ(test, msr23_word(img, T_MSR23_B4 + 0x6308), 0xff00U << 16);
+	/* 15 - BitDepth, grain_seed, overlap */
+	KUNIT_EXPECT_EQ(test, msr23_word(img, T_MSR23_B4 + 0x6314), 7U | 0x1234U << 4 | BIT(20));
+	/* GrainMin -128, GrainMax 127 */
+	KUNIT_EXPECT_EQ(test, msr23_word(img, T_MSR23_B4 + 0x6318), 0xff80U | 127U << 16);
+	/* LUT: 32 at 0, 64 from 255 */
+	KUNIT_EXPECT_EQ(test, msr23_word(img, T_MSR23_B4 + 0x6000), 0x20202020U);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, T_MSR23_B4 + 0x60fc) >> 24, 64U);
+	for (i = 0; i < 64 * 32; i++) {
+		any |= msr23_word(img, T_MSR23_B4 + 4 * i) != 0;
+		KUNIT_EXPECT_EQ(test, msr23_word(img, T_MSR23_B4 + 0x2000 + 4 * i), 0U);
+	}
+	KUNIT_EXPECT_TRUE(test, any);
+
+	/* restricted range clipping, 10-bit: 16 to 235 and 240, GrainMin -512 */
+	memset(img, 0, MSR23_IMG_LEN);
+	msr23_pic(&job.src, V4L2_PIX_FMT_P010, 1920, 1080, 2, 2);
+	msr23_pic(&job.dst, V4L2_PIX_FMT_P010, 1920, 1080, 2, 2);
+	fg->flags |= V4L2_AV1_FILM_GRAIN_FLAG_CLIP_TO_RESTRICTED_RANGE;
+	KUNIT_ASSERT_EQ(test, msr23_build(&job, img, &out), 0);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, T_MSR23_B4 + 0x6308), 0x1000U | 0xeb00U << 16);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, T_MSR23_B4 + 0x630c), 0xf000U | 0xf000U << 16);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, T_MSR23_B4 + 0x6310), 0x1000U | 0x1000U << 16);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, T_MSR23_B4 + 0x6314) & GENMASK(2, 0), 5U);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, T_MSR23_B4 + 0x6318), 0xfe00U | 511U << 16);
+
+	/* chroma scaled from luma: both chroma bits */
+	memset(img, 0, MSR23_IMG_LEN);
+	fg->flags |= V4L2_AV1_FILM_GRAIN_FLAG_CHROMA_SCALING_FROM_LUMA;
+	KUNIT_ASSERT_EQ(test, msr23_build(&job, img, &out), 0);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B0 + 0x64) & GENMASK(21, 17),
+			(u32)(BIT(17) | BIT(19) | BIT(20) | BIT(21)));
+
+	/* the scaling points must strictly increase */
+	fg->point_y_value[1] = 0;
+	KUNIT_EXPECT_EQ(test, msr23_check(&job), -EINVAL);
+	fg->point_y_value[1] = 255;
+	fg->num_y_points = V4L2_AV1_MAX_NUM_Y_POINTS + 1;
+	KUNIT_EXPECT_EQ(test, msr23_check(&job), -EINVAL);
+	fg->num_y_points = 2;
+	fg->ar_coeff_lag = 4;
+	KUNIT_EXPECT_EQ(test, msr23_check(&job), -EINVAL);
+
+	/* without APPLY_GRAIN the parameters are not looked at */
+	fg->flags = 0;
+	KUNIT_EXPECT_EQ(test, msr23_check(&job), 0);
+}
+
 static void t_expect_reg(struct kunit *test, const struct asc_reg *w, int n,
 			 u32 off, u32 val)
 {
@@ -2659,6 +2758,104 @@ static void asc_test_unbind_drains_job_and_defers_free(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, obs.frees, 1U);
 }
 
+static void asc_test_free_ctrls_action(void *ctx)
+{
+	asc_kunit_free_ctrls(ctx);
+}
+
+static const struct media_device_ops asc_test_mdev_ops = {};
+
+/*
+ * Three consecutive frames on one MSR23 context: the first supplies AV1 film
+ * grain with APPLY_GRAIN, the second uses a real queued media request that
+ * omits the grain control (exercising v4l2_ctrl_request_setup/complete), and
+ * the third re-supplies the identical grain payload. Frame 1 enables block 4,
+ * frame 2 bypasses the grain stage, and frame 3 enables block 4 again.
+ */
+static void asc_test_msr23_film_grain_per_frame(struct kunit *test)
+{
+	struct v4l2_ctrl_av1_film_grain fg = {
+		.flags = V4L2_AV1_FILM_GRAIN_FLAG_APPLY_GRAIN,
+		.grain_seed = 0x1234,
+		.num_y_points = 2,
+		.point_y_value = { 0, 255 },
+		.point_y_scaling = { 32, 64 },
+		.grain_scaling_minus_8 = 3,
+		.ar_coeff_lag = 0,
+		.ar_coeff_shift_minus_6 = 1,
+		.cb_offset = 256,
+		.cr_offset = 256,
+	};
+	u32 *img = kunit_kzalloc(test, MSR23_IMG_LEN, GFP_KERNEL);
+	struct media_device mdev = { .ops = &asc_test_mdev_ops };
+	struct v4l2_ctrl_handler *hdl;
+	struct apple_scaler_ctx *ctx;
+	struct media_request *req;
+	struct apple_scaler *asc;
+	struct v4l2_ctrl *ctrl;
+	struct msr23_job job;
+	struct msr23_built out;
+	struct device *dev;
+
+	KUNIT_ASSERT_NOT_NULL(test, img);
+	dev = kunit_device_register(test, "asc-fg-per-frame");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	mdev.dev = dev;
+	asc = asc_kunit_alloc_dev(dev, NULL, true, NULL, 0);
+	KUNIT_ASSERT_NOT_NULL(test, asc);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_free_dev_action, asc), 0);
+	ctx = asc_kunit_alloc_ctx(asc, NULL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	hdl = asc_kunit_init_msr23_ctx(ctx);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, hdl);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_free_ctrls_action, ctx), 0);
+
+	ctrl = v4l2_ctrl_find(hdl, V4L2_CID_STATELESS_AV1_FILM_GRAIN);
+	KUNIT_ASSERT_NOT_NULL(test, ctrl);
+
+	/* Frame 1: APPLY_GRAIN supplied -> grain stage enabled */
+	KUNIT_ASSERT_EQ(test, v4l2_ctrl_s_ctrl_compound(ctrl, V4L2_CTRL_TYPE_AV1_FILM_GRAIN, &fg),
+			0);
+	KUNIT_ASSERT_EQ(test, asc_kunit_msr23_prepare_job(ctx, NULL, &job), 0);
+	KUNIT_EXPECT_TRUE(test, job.film_grain_en);
+	KUNIT_EXPECT_EQ(test, (u32)job.film_grain.flags,
+			(u32)V4L2_AV1_FILM_GRAIN_FLAG_APPLY_GRAIN);
+	KUNIT_EXPECT_EQ(test, (u32)job.film_grain.grain_seed, 0x1234U);
+	KUNIT_ASSERT_EQ(test, msr23_build(&job, img, &out), 0);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B0 + 0x64) & GENMASK(21, 17), (u32)BIT(17));
+
+	/* Frame 2: real queued media request omitting grain control -> grain stage bypassed */
+	memset(img, 0, MSR23_IMG_LEN);
+	req = kzalloc_obj(*req);
+	KUNIT_ASSERT_NOT_NULL(test, req);
+	req->mdev = &mdev;
+	kref_init(&req->kref);
+	kref_get(&req->kref);
+	atomic_inc(&mdev.num_requests);
+	INIT_LIST_HEAD(&req->objects);
+	init_waitqueue_head(&req->poll_wait);
+	spin_lock_init(&req->lock);
+	req->state = MEDIA_REQUEST_STATE_QUEUED;
+	KUNIT_EXPECT_EQ(test, asc_kunit_msr23_prepare_job(ctx, req, &job), 0);
+	KUNIT_EXPECT_EQ(test, req->state, MEDIA_REQUEST_STATE_COMPLETE);
+	media_request_put(req);
+	KUNIT_EXPECT_EQ(test, atomic_read(&mdev.num_requests), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&mdev.num_request_objects), 0);
+	KUNIT_EXPECT_FALSE(test, job.film_grain_en);
+	KUNIT_ASSERT_EQ(test, msr23_build(&job, img, &out), 0);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B0 + 0x64) & GENMASK(21, 17),
+			(u32)(BIT(19) | BIT(20) | BIT(21)));
+
+	/* Frame 3: identical APPLY_GRAIN payload re-supplied -> grain stage enabled again */
+	memset(img, 0, MSR23_IMG_LEN);
+	KUNIT_ASSERT_EQ(test, v4l2_ctrl_s_ctrl_compound(ctrl, V4L2_CTRL_TYPE_AV1_FILM_GRAIN, &fg),
+			0);
+	KUNIT_ASSERT_EQ(test, asc_kunit_msr23_prepare_job(ctx, NULL, &job), 0);
+	KUNIT_EXPECT_TRUE(test, job.film_grain_en);
+	KUNIT_ASSERT_EQ(test, msr23_build(&job, img, &out), 0);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B0 + 0x64) & GENMASK(21, 17), (u32)BIT(17));
+}
+
 static struct kunit_case asc_test_cases[] = {
 	KUNIT_CASE_PARAM(asc_test_csc, asc_csc_gen_params),
 	KUNIT_CASE(asc_test_csc_rejects),
@@ -2686,6 +2883,8 @@ static struct kunit_case asc_test_cases[] = {
 	KUNIT_CASE(asc_test_fill_al8v_yuv_colorimetry),
 	KUNIT_CASE(asc_test_msr23_lossless),
 	KUNIT_CASE(asc_test_msr23_interchange),
+	KUNIT_CASE(asc_test_msr23_film_grain),
+	KUNIT_CASE(asc_test_msr23_film_grain_per_frame),
 	KUNIT_CASE(asc_test_job_msr10),
 	KUNIT_CASE(asc_test_watchdog_armed_before_start),
 	KUNIT_CASE(asc_test_irq_syncs_watchdog_before_finish),
