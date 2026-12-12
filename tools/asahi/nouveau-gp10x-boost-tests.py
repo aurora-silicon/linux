@@ -78,6 +78,9 @@ def mutate(code, name):
     elif name == "ignore-read-only-limit":
         old = "if (!valid || plan->khz > ceiling)"
         new = "if (!valid)"
+    elif name == "forget-live-curve-fault":
+        old = "force_stepdown = true;"
+        new = "force_stepdown = false;"
     elif name == "forget-voltage-fault":
         old = "force_stepdown = cur_uv <= 0;"
         new = "force_stepdown = false;"
@@ -358,6 +361,35 @@ static void test_fan_fault_voltage_loss(void)
 		assert(!v.writes);
 		assert(gp100_clk_apply_plan_locked(&c, &up, GP100_APPLY_AUTO) == -EIO);
 		assert(!v.writes && c.cur_khz == gp100_clk_lowest_opp_khz(SPPLL0));
+	}
+}
+
+static void test_guard_live_curve(void)
+{
+	/* The maximum voltage has a valid curve but the live sample does
+	 * not. Even a successful retry must not cancel this guard decision.
+	 */
+	for (int i = 0; i < 3; i++) {
+		struct gp100_clk c = mk();
+		struct nvkm_therm t = { .temp = 54 };
+		struct nvkm_volt v = { .uv = 925000, .recover = i == 1 };
+		struct nvkm_bios b = { .ceiling = HWMAX, .fail_uv = i == 2 ? 0 : 925000 };
+		struct nvkm_device dev = { .therm = &t, .volt = &v, .bios = &b };
+
+		c.base.subdev.device = &dev;
+		c.gpc_writable = c.boot_saved = c.reclocked = c.gpcpll_valid = true;
+		c.gpcpll.vco1.max_freq = HWMAX;
+		c.cur_src = GP100_SRC_GPCPLL;
+		c.boot_uv = 750000;
+		c.boot_gpc_khz = 1215000;
+		gp100_clk_enforce_guard(&c.base);
+		if (i == 2) {
+			assert(c.cur_khz == TOP_OPP && !v.writes);
+			continue;
+		}
+		assert(c.cur_src == GP100_SRC_SPPLL0);
+		assert(c.cur_khz == gp100_clk_lowest_opp_khz(SPPLL0));
+		assert(v.writes == 1 && v.uv == 750000);
 	}
 }
 
@@ -871,6 +903,7 @@ int main(void)
 	assert(gp100_clk_therm_fault(&t, 50, 83));
 	test_guard_fault_recovery();
 	test_fan_fault_voltage_loss();
+	test_guard_live_curve();
 	test_guard_voltage_loss();
 	test_writable_voltage_loss(GP100_APPLY_AUTO);
 	test_writable_voltage_loss(GP100_APPLY_GUARD);
@@ -911,6 +944,7 @@ def main():
                                                "drop-volt-key",
                                                "ignore-fan-failure",
                                                "forget-thermal-fault",
+                                               "forget-live-curve-fault",
                                                "forget-voltage-fault",
                                                "ignore-writable-loss",
                                                "ignore-read-only-change",
