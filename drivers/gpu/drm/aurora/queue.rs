@@ -3030,6 +3030,11 @@ impl SksmComputeGraph {
         }
         if self.mapped_vm_id == vm.id {
             self.mapped_vm_id = 0;
+            /* A cancelled command's wait budget ends with this owner. */
+            self.wn_since = None;
+            self.room_since = None;
+            self.grow_since = None;
+            self.consume_since = None;
         }
     }
 
@@ -4255,6 +4260,11 @@ impl SksmRenderGraph {
         }
         if self.mapped_vm_id == vm.id {
             self.mapped_vm_id = 0;
+            /* A cancelled command's wait budget ends with this owner. */
+            self.wn_since = None;
+            self.room_since = None;
+            self.grow_since = None;
+            self.consume_since = None;
         }
     }
 
