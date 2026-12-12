@@ -105,6 +105,15 @@ def mutate(code, name):
     elif name == "skip-stepdown-on-volt-error":
         old = "plan->src != GP100_SRC_SPPLL0 || plan->khz > clk->cur_khz"
         new = "true"
+    elif name == "strand-after-raise":
+        old = "clk->cur_khz <= verified_khz ||"
+        new = "true ||"
+    elif name == "ignore-raise-error":
+        old = "if (ret || verified_khz < plan->khz)"
+        new = "if (verified_khz < plan->khz)"
+    elif name == "rewrite-after-raise":
+        old = "plan->need_volt = false;"
+        new = "plan->need_volt = true;"
     elif name == "raise-on-volt-error":
         old = "plan->src != GP100_SRC_SPPLL0 || plan->khz > clk->cur_khz"
         new = "plan->src != GP100_SRC_SPPLL0"
@@ -196,7 +205,7 @@ struct nvkm_iccsense {
 static int nvkm_iccsense_read_all(struct nvkm_iccsense *icc) { return icc->reading; }
 struct nvkm_bios { u32 ceiling, threshold_uv, fail_uv; };
 struct nvkm_volt {
-	int uv, writes, reads;
+	int uv, writes, reads, raise_error, readback;
 	u32 min_uv;
 	bool recover, read_only;
 	const struct nvkm_volt_func *func;
@@ -230,6 +239,7 @@ static int gp100_bios_therm_policy_rated_c(struct nvkm_bios *bios)
 struct nvkm_clk { struct nvkm_subdev subdev; u32 base_khz; u32 boost_khz; };
 struct gp100_clk {
 	struct nvkm_clk base;
+	bool lost;
 	u32 sppll0_khz;
 	u32 hw_max_khz;
 	u32 base_gpc_khz;
@@ -257,7 +267,7 @@ GUARD_MOCKS = r"""
 #define gp100_clk(base) ((struct gp100_clk *)(base))
 #define mutex_lock(lock) ((void)0)
 #define mutex_unlock(lock) ((void)0)
-#define gp100_clk_device_lost(base) false
+#define gp100_clk_device_lost(base) (gp100_clk(base)->lost)
 #define gp100_clk_is_pinned(base) false
 static int nvkm_therm_temp_get(struct nvkm_therm *t)
 {
@@ -298,6 +308,10 @@ static int nvbios_vfe_gpc_max_khz(struct nvkm_bios *b, u32 uv, int temp, u32 *ou
 static int nvkm_volt_set_uv(struct nvkm_volt *v, u32 uv, int direction)
 {
 	v->writes++;
+	if (direction == 1) {
+		v->uv = v->readback;
+		return v->raise_error;
+	}
 	if (v->uv <= 0)
 		return -EIO;
 	assert(direction == -1);
@@ -537,6 +551,84 @@ static void test_writable_voltage_loss(enum gp100_clk_apply_mode mode)
 		assert(plan.src == GP100_SRC_SPPLL0);
 		assert(plan.khz == gp100_clk_lowest_opp_khz(SPPLL0));
 	}
+}
+
+static void test_raise_failure(enum gp100_clk_apply_mode mode)
+{
+	const struct {
+		int error, readback;
+		u32 ceiling;
+	} cases[] = {
+		{ -EIO, 800000, BASE - 1 },
+		{ 0, -EIO, HWMAX },
+		{ 0, 0, HWMAX },
+		{ 0, 850000, BASE - 1 },
+		{ 0, 850000, HWMAX }, /* VFE lookup fails */
+	};
+
+	for (unsigned int i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		struct gp100_clk c = mk();
+		struct nvkm_volt v = { .uv = 800000, .raise_error = cases[i].error,
+				       .readback = cases[i].readback };
+		struct nvkm_bios b = { .threshold_uv = 750000, .ceiling = cases[i].ceiling };
+		struct nvkm_device dev = { .volt = &v, .bios = &b };
+		struct gp100_clk_plan plan = {
+			.src = GP100_SRC_GPCPLL, .khz = BASE,
+			.need_volt = true, .req_uv = 1000000,
+		};
+
+		if (b.ceiling == HWMAX && v.readback > 0)
+			b.fail_uv = v.readback;
+		c.base.subdev.device = &dev;
+		c.gpc_writable = c.boot_saved = c.reclocked = true;
+		c.cur_src = GP100_SRC_GPCPLL;
+		c.boot_uv = 750000;
+		c.boot_gpc_khz = 1215000;
+		assert(!gp100_clk_apply_plan_locked(&c, &plan, mode));
+		assert(c.cur_src == GP100_SRC_SPPLL0);
+		assert(c.cur_khz == gp100_clk_lowest_opp_khz(SPPLL0));
+		assert(plan.khz == c.cur_khz && v.writes == 1);
+	}
+}
+
+static void test_raise_supported(void)
+{
+	struct gp100_clk c = mk();
+	struct nvkm_volt v = { .uv = 800000, .readback = 850000 };
+	struct nvkm_bios b = { .threshold_uv = 750000, .ceiling = BASE };
+	struct nvkm_device dev = { .volt = &v, .bios = &b };
+	struct gp100_clk_plan plan = {
+		.src = GP100_SRC_GPCPLL, .khz = TOP_OPP,
+		.need_volt = true, .req_uv = 1000000,
+	};
+
+	c.base.subdev.device = &dev;
+	c.gpc_writable = c.boot_saved = c.reclocked = true;
+	c.cur_src = GP100_SRC_GPCPLL;
+	c.cur_khz = BASE;
+	/* The readback covers the running point but cannot support a boost. */
+	assert(gp100_clk_apply_plan_locked(&c, &plan, GP100_APPLY_AUTO) == -EIO);
+	assert(c.cur_khz == BASE && v.writes == 1);
+	b.ceiling = TOP_OPP;
+	v.raise_error = -EIO;
+	assert(gp100_clk_apply_plan_locked(&c, &plan, GP100_APPLY_AUTO) == -EIO);
+	assert(c.cur_khz == BASE && v.writes == 2);
+	v.raise_error = 0;
+	v.readback = 1000000;
+	assert(!gp100_clk_apply_plan_locked(&c, &plan, GP100_APPLY_AUTO));
+	assert(c.cur_khz == TOP_OPP && v.writes == 3);
+
+	/* A lost device must not be read back or reprogrammed. */
+	c.lost = true;
+	v = (struct nvkm_volt){ .uv = 800000, .raise_error = -EIO };
+	assert(gp100_clk_apply_plan_locked(&c, &plan, GP100_APPLY_AUTO) == -EIO);
+	assert(c.cur_khz == TOP_OPP && v.writes == 1 && v.reads == 1);
+	c.lost = false;
+	c.cur_src = GP100_SRC_SPPLL0;
+	c.cur_khz = gp100_clk_lowest_opp_khz(SPPLL0);
+	v.uv = 800000;
+	assert(gp100_clk_apply_plan_locked(&c, &plan, GP100_APPLY_AUTO) == -EIO);
+	assert(c.cur_khz == gp100_clk_lowest_opp_khz(SPPLL0) && v.writes == 2);
 }
 
 static void test_read_only_voltage(enum gp100_clk_apply_mode mode)
@@ -981,6 +1073,10 @@ int main(void)
 	test_writable_voltage_loss(GP100_APPLY_AUTO);
 	test_writable_voltage_loss(GP100_APPLY_GUARD);
 	test_writable_voltage_loss(GP100_APPLY_MANUAL);
+	test_raise_failure(GP100_APPLY_AUTO);
+	test_raise_failure(GP100_APPLY_GUARD);
+	test_raise_failure(GP100_APPLY_MANUAL);
+	test_raise_supported();
 	test_read_only_voltage(GP100_APPLY_AUTO);
 	test_read_only_voltage(GP100_APPLY_MANUAL);
 	test_read_only_voltage(GP100_APPLY_GUARD);
@@ -1028,6 +1124,9 @@ def main():
                                                "write-on-volt-error",
                                                "skip-stepdown-on-volt-error",
                                                "raise-on-volt-error",
+                                               "strand-after-raise",
+                                               "ignore-raise-error",
+                                               "rewrite-after-raise",
                                                "drop-floor"))
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
