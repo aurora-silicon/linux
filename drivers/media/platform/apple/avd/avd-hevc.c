@@ -953,16 +953,21 @@ static int stream_slices(struct avd_ctx *ctx, struct avd_hevc_run *run)
 				new_offset = size + sl->data_byte_offset;
 			}
 
-			tile_id = tile_info->tile_ids
-					  [tile_info->ctb_addr_rs_to_ts
-						   [sl->slice_segment_addr]];
-			last_tile_id =
-				first_slice ?
-					-1 :
-					tile_info->tile_ids
-						[tile_info->ctb_addr_rs_to_ts
-							 [run->sl[s - 1]
-								  .slice_segment_addr]];
+			if (tiles_enabled) {
+				tile_id = tile_info->tile_ids
+						  [tile_info->ctb_addr_rs_to_ts
+							   [sl->slice_segment_addr]];
+				last_tile_id =
+					first_slice ?
+						-1 :
+						tile_info->tile_ids
+							[tile_info->ctb_addr_rs_to_ts
+								 [run->sl[s - 1]
+									  .slice_segment_addr]];
+			} else {
+				tile_id = 0;
+				last_tile_id = first_slice ? -1 : 0;
+			}
 
 			slice_flag = 0;
 			if (first_slice || tile_id != last_tile_id ||
@@ -1489,6 +1494,12 @@ static int avd_hevc_compute_tiles(struct avd_ctx *ctx, struct avd_hevc_run *run)
 	if (avd_hevc_check_tiles(sps, pps))
 		return -EINVAL;
 
+	if (!tiles_enabled) {
+		tile_info->col_width[0] = pic_in_ctbs_width;
+		tile_info->row_height[0] = pic_in_ctbs_height;
+		return 0;
+	}
+
 	if (ctx) {
 		struct avd_hevc_ctx *hevc_ctx = ctx->priv;
 
@@ -1510,8 +1521,6 @@ static int avd_hevc_compute_tiles(struct avd_ctx *ctx, struct avd_hevc_run *run)
 			hevc_ctx->scratch.tile_ids = tile_ids;
 			hevc_ctx->scratch.tile_ctbs_cap = pic_in_ctbs_size;
 		}
-		memset(hevc_ctx->scratch.ctb_addr_rs_to_ts, 0,
-		       sizeof(*tile_info->ctb_addr_rs_to_ts) * pic_in_ctbs_size);
 		memset(hevc_ctx->scratch.tile_ids, 0,
 		       sizeof(*tile_info->tile_ids) * pic_in_ctbs_size);
 		tile_info->ctb_addr_rs_to_ts = hevc_ctx->scratch.ctb_addr_rs_to_ts;
@@ -1531,46 +1540,39 @@ static int avd_hevc_compute_tiles(struct avd_ctx *ctx, struct avd_hevc_run *run)
 			return -ENOMEM;
 	}
 
-	if (tiles_enabled) {
-		if (pps->flags & V4L2_HEVC_PPS_FLAG_UNIFORM_SPACING) {
-			compute_tiles_uniform(run, log2_min_cb_size, width,
-					      height, pic_in_ctbs_width,
-					      pic_in_ctbs_height,
-					      tile_info->col_width,
-					      tile_info->row_height);
-		} else {
-			compute_tiles_non_uniform(run, log2_min_cb_size, width,
-						  height, pic_in_ctbs_width,
-						  pic_in_ctbs_height,
-						  tile_info->col_width,
-						  tile_info->row_height);
-		}
-
-		compute_bd(run, tile_info->col_bd, tile_info->row_bd,
-			   tile_info->col_width, tile_info->row_height);
-
-		/*
-		 * 6.5.1 CTB raster and tile scanning conversion process
-		 * (6-7) and (6-9)
-		 *
-		 * we really only need to know if tileidx != last tileidx
-		 * so doing all this is stupid
-		 */
-		compute_rs_to_ts(run, pic_in_ctbs_size, pic_in_ctbs_width,
-				 tile_info->col_bd, tile_info->row_bd,
-				 tile_info->col_width, tile_info->row_height,
-				 tile_info->ctb_addr_rs_to_ts);
-		compute_tile_ids(run, pic_in_ctbs_size, pic_in_ctbs_width,
-				 tile_info->col_bd,
-				 tile_info->row_bd,
-				 tile_info->ctb_addr_rs_to_ts,
-				 tile_info->tile_ids);
+	if (pps->flags & V4L2_HEVC_PPS_FLAG_UNIFORM_SPACING) {
+		compute_tiles_uniform(run, log2_min_cb_size, width,
+				      height, pic_in_ctbs_width,
+				      pic_in_ctbs_height,
+				      tile_info->col_width,
+				      tile_info->row_height);
 	} else {
-		tile_info->col_width[0] =
-			(width + max_cu_width - 1) / max_cu_width;
-		tile_info->row_height[0] =
-			(height + max_cu_width - 1) / max_cu_width;
+		compute_tiles_non_uniform(run, log2_min_cb_size, width,
+					  height, pic_in_ctbs_width,
+					  pic_in_ctbs_height,
+					  tile_info->col_width,
+					  tile_info->row_height);
 	}
+
+	compute_bd(run, tile_info->col_bd, tile_info->row_bd,
+		   tile_info->col_width, tile_info->row_height);
+
+	/*
+	 * 6.5.1 CTB raster and tile scanning conversion process
+	 * (6-7) and (6-9)
+	 *
+	 * we really only need to know if tileidx != last tileidx
+	 * so doing all this is stupid
+	 */
+	compute_rs_to_ts(run, pic_in_ctbs_size, pic_in_ctbs_width,
+			 tile_info->col_bd, tile_info->row_bd,
+			 tile_info->col_width, tile_info->row_height,
+			 tile_info->ctb_addr_rs_to_ts);
+	compute_tile_ids(run, pic_in_ctbs_size, pic_in_ctbs_width,
+			 tile_info->col_bd,
+			 tile_info->row_bd,
+			 tile_info->ctb_addr_rs_to_ts,
+			 tile_info->tile_ids);
 
 	return 0;
 }
@@ -1592,10 +1594,15 @@ int avd_hevc_kunit_compute_tiles(const struct v4l2_ctrl_hevc_sps *sps,
 	run->pps = pps;
 	ret = avd_hevc_compute_tiles(NULL, run);
 	if (!ret) {
+		size_t count;
+
 		avd_hevc_pic_in_ctbs(sps, &width, &height);
-		memcpy(tile_ids, run->tile_info.tile_ids,
-		       min_t(size_t, n, (size_t)width * height) *
-			       sizeof(*tile_ids));
+		count = min_t(size_t, n, (size_t)width * height);
+		if (run->tile_info.tile_ids)
+			memcpy(tile_ids, run->tile_info.tile_ids,
+			       count * sizeof(*tile_ids));
+		else
+			memset(tile_ids, 0, count * sizeof(*tile_ids));
 	}
 	kfree(run->tile_info.ctb_addr_rs_to_ts);
 	kfree(run->tile_info.tile_ids);
