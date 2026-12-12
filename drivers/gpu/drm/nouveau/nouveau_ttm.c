@@ -23,7 +23,10 @@
  * USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 
+#include <linux/cc_platform.h>
 #include <linux/cgroup_dmem.h>
+#include <linux/dma-mapping.h>
+#include <linux/iommu-dma.h>
 #include <linux/limits.h>
 
 #include <drm/ttm/ttm_range_manager.h>
@@ -286,6 +289,24 @@ nouveau_ttm_release(struct drm_device *dev, void *data)
 	mutex_destroy(&drm->ttm.io_reserve_mutex);
 }
 
+static unsigned int
+nouveau_ttm_pool_flags(struct device *dev, int dma_bits)
+{
+	unsigned int flags = dma_bits <= 32 ? TTM_ALLOCATION_POOL_USE_DMA32 : 0;
+
+	/*
+	 * DMA-IOMMU maps whole TTM pages without bouncing. Use streaming
+	 * mappings so removal can unmap them before the domain goes away.
+	 * Even idle coherent pages would need that domain at final release.
+	 * Keep the coherent allocator for guests that need decrypted pages.
+	 */
+	if (drm_need_swiotlb(dma_bits) &&
+	    (!use_dma_iommu(dev) || cc_platform_has(CC_ATTR_GUEST_MEM_ENCRYPT)))
+		flags |= TTM_ALLOCATION_POOL_USE_DMA_ALLOC;
+
+	return flags;
+}
+
 int
 nouveau_ttm_init(struct nouveau_drm *drm)
 {
@@ -333,13 +354,9 @@ nouveau_ttm_init(struct nouveau_drm *drm)
 	INIT_LIST_HEAD(&drm->ttm.imports);
 	INIT_LIST_HEAD(&drm->ttm.sgdma);
 
-	ret = ttm_device_init(&drm->ttm.bdev, &nouveau_bo_driver, drm->dev->dev,
-				  dev->anon_inode->i_mapping,
-				  dev->vma_offset_manager,
-				  (drm_need_swiotlb(drm->client.mmu.dmabits) ?
-				   TTM_ALLOCATION_POOL_USE_DMA_ALLOC : 0) |
-				  (drm->client.mmu.dmabits <= 32 ?
-				   TTM_ALLOCATION_POOL_USE_DMA32 : 0));
+	ret = ttm_device_init(&drm->ttm.bdev, &nouveau_bo_driver, dev->dev,
+			      dev->anon_inode->i_mapping, dev->vma_offset_manager,
+			      nouveau_ttm_pool_flags(dev->dev, mmu->dmabits));
 	if (ret) {
 		NV_ERROR(drm, "error initialising bo driver, %d\n", ret);
 		return ret;

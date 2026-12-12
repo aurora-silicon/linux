@@ -91,6 +91,13 @@ def build_source(mutation: str | None) -> str:
     fn_unmap = extract_function(prime_c, "nouveau_prime_unmap")
     pool_c = (DRM_C.parent.parent / "ttm/ttm_pool.c").read_text()
     fn_pool = extract_function(pool_c, "ttm_pool_unmap_dma")
+    fn_flags = extract_function(ttm_c, "nouveau_ttm_pool_flags")
+    fn_free_page = extract_function(pool_c, "ttm_pool_free_page")
+    fn_max_order = extract_function(pool_c, "ttm_pool_max_order")
+    if "nouveau_ttm_pool_flags(dev->dev, mmu->dmabits)" not in extract_function(ttm_c, "nouveau_ttm_init"):
+        raise RuntimeError("TTM initialization bypasses DMA backend selection")
+    if "ttm_pool_max_order(pool, alloc)" not in extract_function(pool_c, "__ttm_pool_alloc"):
+        raise RuntimeError("TTM allocation bypasses streaming size limit")
     if fini.index("ttm_device_disable_swapout") > fini.index("nouveau_accel_fini"):
         raise RuntimeError("global reclaim can race with channel teardown")
     detach = extract_function(ttm_c, "nouveau_ttm_fini")
@@ -153,6 +160,12 @@ def build_source(mutation: str | None) -> str:
                                         "if (0) drain_workqueue(drm->ttm.bdev.wq);")
     elif mutation == "double-dma-unmap":
         fn_pool = fn_pool.replace("tt->dma_address = NULL;", "")
+    elif mutation == "late-coherent-free":
+        fn_flags = fn_flags.replace("!use_dma_iommu(dev)", "true")
+    elif mutation == "encrypted-streaming":
+        fn_flags = fn_flags.replace("cc_platform_has(CC_ATTR_GUEST_MEM_ENCRYPT)", "false")
+    elif mutation == "oversized-streaming":
+        fn_max_order = fn_max_order.replace("__fls(pages)", "MAX_PAGE_ORDER")
     elif mutation == "keep-import-sg":
         fn_unmap = fn_unmap.replace("bo->ttm->sg = NULL;", "(void)bo->ttm;")
     elif mutation == "vmap-after-unplug":
@@ -416,7 +429,8 @@ struct drm_device {{
 }};
 
 struct device {{
-	int dummy;
+	bool translated;
+	size_t limit;
 }};
 
 struct dma_resv {{
@@ -861,8 +875,11 @@ static void test_flush(struct nvkm_vmm *vmm, int level)
 #define DMA_BIDIRECTIONAL 0
 typedef unsigned long pgoff_t;
 struct iosys_map {{ int mapped; }};
-struct page {{ unsigned int order; }};
-struct ttm_pool {{ bool coherent; }};
+struct page {{ unsigned int order; unsigned long private; }};
+struct ttm_pool {{ bool coherent; struct device *dev; }};
+struct ttm_pool_alloc_state {{ unsigned long *dma_addr; }};
+struct ttm_pool_dma {{ unsigned long addr, vaddr; }};
+enum ttm_caching {{ ttm_cached }};
 struct ttm_tt {{
 	struct page **pages;
 	unsigned long *dma_address, num_pages;
@@ -906,6 +923,84 @@ static void dma_buf_unmap_attachment(void *attach, void *sg, int direction)
 
 {fn_pool}
 
+#define TTM_ALLOCATION_POOL_USE_DMA_ALLOC (1U << 8)
+#define TTM_ALLOCATION_POOL_USE_DMA32 (1U << 9)
+#define DMA_ATTR_FORCE_CONTIGUOUS 1
+#define DMA_ATTR_NO_WARN 2
+#define PAGE_SHIFT 14
+#define PAGE_SIZE (1UL << PAGE_SHIFT)
+#define PAGE_MASK (~(PAGE_SIZE - 1))
+#define MAX_PAGE_ORDER 10
+#define min_t(t, a, b) ((t)(a) < (t)(b) ? (t)(a) : (t)(b))
+#define __fls(x) (sizeof(long) * 8 - 1 - __builtin_clzl(x))
+#define CC_ATTR_GUEST_MEM_ENCRYPT 1
+static bool bounce, guest;
+static int dma_frees, page_frees;
+#define use_dma_iommu(d) ((d)->translated)
+#define dma_max_mapping_size(d) ((d)->limit)
+#define drm_need_swiotlb(bits) (bounce || guest)
+#define cc_platform_has(attr) guest
+#define kfree(ptr) ((void)(ptr))
+static void __free_pages_gpu_account(struct page *p, unsigned int order, bool reclaim)
+{{
+	page_frees++;
+}}
+static void dma_free_attrs(struct device *d, size_t size, void *vaddr,
+			   unsigned long addr, unsigned long attrs)
+{{
+	/* Record the allocating backend in the fake DMA handle. */
+	assert(d->translated == addr);
+	dma_frees++;
+}}
+
+{fn_flags}
+
+{fn_free_page}
+
+{fn_max_order}
+
+static void test_pool_lifetime(bool translated, bool needs_bounce, int bits)
+{{
+	struct device d = {{ .translated = translated, .limit = SIZE_MAX }};
+	struct ttm_pool_dma dma = {{ .addr = translated }};
+	struct page cached = {{ .private = (unsigned long)&dma }}, live = cached;
+	struct page *pages[] = {{ &live, &live }};
+	unsigned long address[] = {{ 10, 11 }};
+	struct ttm_tt tt = {{ .pages = pages, .dma_address = address, .num_pages = 2 }};
+	struct ttm_pool_alloc_state alloc = {{ .dma_addr = address }};
+	struct ttm_pool pool = {{ .dev = &d }};
+	unsigned int flags;
+
+	bounce = needs_bounce;
+	flags = nouveau_ttm_pool_flags(&d, bits);
+	assert(!!(flags & TTM_ALLOCATION_POOL_USE_DMA32) == (bits <= 32));
+	pool.coherent = flags & TTM_ALLOCATION_POOL_USE_DMA_ALLOC;
+	assert(ttm_pool_max_order(&pool, &alloc) == MAX_PAGE_ORDER);
+	d.limit = 256 * 1024 - 1;
+	assert(ttm_pool_max_order(&pool, &alloc) == (pool.coherent ? MAX_PAGE_ORDER : 3));
+	d.limit++;
+	assert(ttm_pool_max_order(&pool, &alloc) == (pool.coherent ? MAX_PAGE_ORDER : 4));
+	d.limit = PAGE_SIZE - 1;
+	assert(ttm_pool_max_order(&pool, &alloc) == (pool.coherent ? MAX_PAGE_ORDER : -E2BIG));
+	alloc.dma_addr = NULL;
+	assert(ttm_pool_max_order(&pool, &alloc) == MAX_PAGE_ORDER);
+
+	/* Remove the device with an idle page and a pinned export. */
+	live.order = 1;
+	dma_frees = page_frees = unmapped = 0;
+	ttm_pool_unmap_dma(&pool, &tt);
+	assert(!dma_frees && !page_frees && tt.pages[0] == &live);
+	d.translated = false;
+	ttm_pool_free_page(&pool, ttm_cached, 0, &cached, true);
+	assert(dma_frees + page_frees == 1);
+	ttm_pool_free_page(&pool, ttm_cached, 1, &live, false);
+	if (!translated && needs_bounce)
+		assert(dma_frees == 2 && !page_frees && !unmapped && tt.dma_address);
+	else
+		assert(!dma_frees && page_frees == 2 && unmapped == 1 && !tt.dma_address);
+	unmapped = 0;
+}}
+
 {fn_unmap}
 
 {fn_gem_del}
@@ -930,6 +1025,14 @@ static int nouveau_gem_object_open_live(struct drm_gem_object *gem, struct drm_f
 
 int main(void)
 {{
+	struct device guest_dev = {{ .translated = true }};
+
+	for (int i = 0; i < 8; i++)
+		test_pool_lifetime(i & 1, i & 2, (i & 4) ? 32 : 40);
+	guest = true;
+	assert(nouveau_ttm_pool_flags(&guest_dev, 40) == TTM_ALLOCATION_POOL_USE_DMA_ALLOC);
+	guest = false;
+
 	struct nvkm_device dev = {{
 		.gone = false,
 		.func = &mock_func,
@@ -1303,6 +1406,9 @@ def main() -> int:
             "drop-gem-del-unplug-guard",
             "skip-ttm-drain",
             "double-dma-unmap",
+            "late-coherent-free",
+            "encrypted-streaming",
+            "oversized-streaming",
             "keep-import-sg",
             "vmap-after-unplug",
             "touch-detached-mmu",
