@@ -59,6 +59,16 @@ config ARM64_CPUINFO_KUNIT_TEST
 	  Test how /proc/cpuinfo reads the processor's name from the SMBIOS
 	  Processor Information.
 
+config ARM64_DEVMEM_KUNIT_TEST
+	bool "KUnit tests for strict /dev/mem mappings" if !KUNIT_ALL_TESTS
+	depends on KUNIT=y && ARCH_APPLE && STRICT_DEVMEM
+	select GET_FREE_REGION
+	default KUNIT_ALL_TESTS
+	help
+	  Check that the Apple /dev/mem mmap guard rejects holes while
+	  allowing pages containing sub-page MMIO resources. The tests use
+	  synthetic resources and never access any physical address.
+
 config ARM64_TPIDRRO_CPU_KUNIT_TEST
 	bool "KUnit tests for TPIDRRO_EL0 logical CPU index" if !KUNIT_ALL_TESTS
 	depends on KUNIT=y && ARM64_TPIDRRO_CPU
