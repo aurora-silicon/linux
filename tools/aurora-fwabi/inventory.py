@@ -249,7 +249,7 @@ RULES = [
     ('GPU firmware 27.2 register tables', 'linux', r'drivers/gpu/drm/asahi/hw/t\w+\.rs$',
      r'const (REGISTERS_V27_2\w*): &\[RegisterV27_2\]',
      'COMPUTED', f'{OWNER}: SGX-relative, physical and host-placed SGX slots bound by '
-     'gpu-regslot-check.py; slot 0 on G13G/G14G and the active MCC set come from the ADT at boot (live)', 'ipsw'),
+     'gpu-regslot-check.py; only the active MCC set comes from the ADT at boot (live)', 'ipsw'),
     ('Sleep: PMGR power-state lists', 'linux', r'drivers/soc/apple/sleep(?:-t\d+[\w-]*)?\.[ch]$',
      r'^static const u32 (t\d+\w*_ps\w*_all)\[\]',
      'PLANNED', f'{OWNER}: bind in sleep-adt-check.py (add the SoC\'s boards to sleep-adt.json) or sleep-dt-check.py',
