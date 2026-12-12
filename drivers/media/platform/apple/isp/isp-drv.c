@@ -926,7 +926,7 @@ static void apple_isp_resume_work(struct work_struct *work)
 			dev_warn(isp->dev, "resume from disk: start and stop to power the ISP down failed (%d)\n",
 				 err);
 		else
-			dev_info(isp->dev, "resume from disk: firmware started and stopped, ISP powered down\n");
+			dev_info(isp->dev, "resume from disk: ISP firmware started and stopped\n");
 	}
 	mutex_unlock(&isp->video_lock);
 }
@@ -1204,7 +1204,7 @@ static int apple_isp_probe(struct platform_device *pdev)
 		/*
 		 * The text as the boot loader loaded it, before the firmware first
 		 * runs: a boot that resumes an image loads it the same way, while
-		 * the text of firmware that ran can differ (J815, 2026-12-05).
+		 * the text of firmware that ran can differ.
 		 */
 		if (isp->hw->fw_restart) {
 			err = apple_isp_fw_text_crc(isp, &isp->fw_text_crc);
