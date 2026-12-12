@@ -159,6 +159,10 @@ ASAHI_TESTS = {
                                    'narrow-pbdma-sem-mask',
                                    'drop-sched-runlist-fetch-guard',
                                    'skip-bad0-engine-status'), out()),
+    'nouveau-gp104-fan-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-floor', 'drop-feedback-age', 'ignore-cooler-set'), out()),
+    'nouveau-gp102-acr-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('whole-wpr', 'short-bld', 'wrap-bld', 'late-sentinel'), out()),
     'nouveau-gp10x-pmu-cbc-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-sec2-v2-gate',
                                    'drop-acr-v1-gate',
@@ -169,6 +173,8 @@ ASAHI_TESTS = {
                                    'drop-pmu-power-cap',
                                    'drop-pmu-power-plm-gate',
                                    'drop-580-msgq-seq',
+                                   'drop-detach-notification',
+                                   'drop-detach-status',
                                    'default-nvpmuls-true'), out()),
     'nouveau-gp10x-iccsense-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-fxp8-8',

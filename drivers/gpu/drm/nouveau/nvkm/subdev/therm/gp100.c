@@ -280,8 +280,17 @@ static int
 gp100_therm_fan_sense(struct nvkm_therm *therm)
 {
 	struct nvkm_device *device = therm->subdev.device;
-	u32 ctrl = nvkm_rd32(device, 0x00e720);
-	u32 tach;
+	u32 ctrl, tach;
+
+	if (device->pmu && device->pmu->fan) {
+		struct nvkm_pmu_fan *fan = device->pmu->fan;
+
+		if (nvkm_pmu_fan_stale(fan))
+			return -EIO;
+		return READ_ONCE(fan->rpm);
+	}
+
+	ctrl = nvkm_rd32(device, 0x00e720);
 
 	if (ctrl == 0xffffffff)
 		return -ENODEV;
@@ -305,6 +314,9 @@ static void
 gp100_therm_init(struct nvkm_therm *therm)
 {
 	struct nvkm_device *device = therm->subdev.device;
+
+	if (device->pmu && device->pmu->fan)
+		return;
 
 	if (!therm->fan || therm->fan->tach.func == DCB_GPIO_UNUSED)
 		return;

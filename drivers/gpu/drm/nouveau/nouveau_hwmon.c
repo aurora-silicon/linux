@@ -305,6 +305,10 @@ nouveau_pwm_is_visible(const void *data, u32 attr, int channel)
 	    therm->fan_get(therm) < 0)
 		return 0;
 
+	if (therm->subdev.device->pmu && therm->subdev.device->pmu->fan &&
+	    (attr == hwmon_pwm_input || attr == hwmon_pwm_enable))
+		return 0644;
+
 	if (nvkm_therm_fan_hw_controlled(therm)) {
 		if (attr == hwmon_pwm_input)
 			return 0444;
@@ -492,7 +496,10 @@ nouveau_pwm_read(struct device *dev, u32 attr, int channel, long *val)
 
 	switch (attr) {
 	case hwmon_pwm_enable:
-		*val = therm->attr_get(therm, NVKM_THERM_ATTR_FAN_MODE);
+		if (therm->subdev.device->pmu && therm->subdev.device->pmu->fan)
+			*val = READ_ONCE(therm->subdev.device->pmu->fan->manual) ? 1 : 2;
+		else
+			*val = therm->attr_get(therm, NVKM_THERM_ATTR_FAN_MODE);
 		break;
 	case hwmon_pwm_input:
 		if (drm_dev->switch_power_state != DRM_SWITCH_POWER_ON)
@@ -578,6 +585,16 @@ nouveau_pwm_write(struct device *dev, u32 attr, int channel, long val)
 
 	if (!therm || !therm->attr_set)
 		return -EOPNOTSUPP;
+
+	if (therm->subdev.device->pmu && therm->subdev.device->pmu->fan) {
+		struct nvkm_pmu *pmu = therm->subdev.device->pmu;
+
+		if (drm_dev->switch_power_state != DRM_SWITCH_POWER_ON)
+			return -EIO;
+		if (attr != hwmon_pwm_input && attr != hwmon_pwm_enable)
+			return -EOPNOTSUPP;
+		return pmu->fan->control(pmu, attr == hwmon_pwm_enable, val);
+	}
 
 	switch (attr) {
 	case hwmon_pwm_input:

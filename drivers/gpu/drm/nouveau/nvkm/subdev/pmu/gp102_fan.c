@@ -1,0 +1,275 @@
+// SPDX-License-Identifier: MIT
+/* GP104 periodic PMU fan controller. */
+
+#include "gp102_fan_priv.h"
+#include "gp102_fan.h"
+
+#include <linux/delay.h>
+#include <core/memory.h>
+#include <core/option.h>
+#include <subdev/bar.h>
+#include <subdev/bios/bit.h>
+#include <subdev/gpio.h>
+#include <nvfw/pmu.h>
+
+#define GP102_FAN_COOLER_SET	0x10650
+#define GP102_FAN_POLICY_SET	0x11060
+#define GP102_FAN_COOLER_GET	0x12280
+#define GP102_FAN_PERIOD_MS	200
+
+static const u8 *
+gp102_fan_table(struct nvkm_bios *bios, u32 ptr, u8 header, u8 stride)
+{
+	u32 addr = nvbios_rd32(bios, ptr);
+	const u8 *t;
+
+	if (!addr || addr >= bios->size)
+		return NULL;
+	t = nvbios_pointer(bios, addr);
+	if (!t || bios->data + bios->size - t < header + stride ||
+	    t[0] != 0x10 || t[1] != header || t[2] != stride || t[3] != 1)
+		return NULL;
+	return t + header;
+}
+
+static int
+gp102_fan_config(struct nvkm_device *device, u8 *cooler, u8 *policy)
+{
+	struct nvkm_bios *bios = device->bios;
+	struct dcb_gpio_func pwm, tach;
+	struct bit_entry bit;
+	const u8 *c, *p;
+
+	if (!bios || !device->gpio || bios->version.major != 0x86 ||
+	    bios->version.chip != 4 || bios->version.minor != 0x60 ||
+	    bios->version.micro || bios->version.patch != 0x73 ||
+	    bit_entry(bios, 'P', &bit) || bit.version != 2 || bit.length < 0x60 ||
+	    nvkm_gpio_find(device->gpio, 0, DCB_GPIO_FAN, 0xff, &pwm) ||
+	    nvkm_gpio_find(device->gpio, 0, DCB_GPIO_FAN_SENSE, 0xff, &tach))
+		return -EOPNOTSUPP;
+
+	c = gp102_fan_table(bios, bit.offset + 0x58, 4, 26);
+	p = gp102_fan_table(bios, bit.offset + 0x5c, 5, 53);
+	return gp102_fan_encode(c, 26, p, 53, device->crystal * 1000, pwm.line,
+				tach.line, pwm.log[0] & 1, cooler, policy);
+}
+
+/*
+ * The slot workspace follows the 20-byte RPC. Objects live in the boot
+ * super-surface and must be visible before advancing the command queue.
+ */
+static int
+gp102_fan_rpc(struct gp102_fan *fan, u32 offset, u8 *group, u16 stride, bool query)
+{
+	struct nvkm_pmu *pmu = fan->pmu;
+	struct {
+		struct nv_pmu_rpc_hdr hdr;
+		u8 id, command, pad[2];
+		u8 scratch[112];
+	} rpc = {
+		.hdr.unit_id = NV_PMU_UNIT_FAN,
+		.hdr.function = group ? 0 : 1,
+		.hdr.task_id = 0x1b,
+		.id = group ? group[2] : 1,
+		.command = query,
+	};
+	int ret;
+
+	if (group) {
+		nvkm_kmap(fan->mem);
+		nvkm_wobj(fan->mem, offset, group, 16 + stride);
+		nvkm_done(fan->mem);
+		nvkm_bar_flush(pmu->subdev.device->bar);
+	}
+
+	ret = nvkm_pmu_rpc(pmu, NV_PMU_UNIT_FAN, &rpc, 20 + stride);
+	if (ret)
+		return ret;
+	if (rpc.hdr.flcn_status || rpc.hdr.task_id != 0x0c || !rpc.hdr.exec_time_pmu_ns) {
+		nvkm_error(&pmu->subdev, "fan RPC %x/%x task=%x status=%x time=%u\n",
+			   offset, query, rpc.hdr.task_id, rpc.hdr.flcn_status,
+			   rpc.hdr.exec_time_pmu_ns);
+		return -EIO;
+	}
+	if (query) {
+		nvkm_kmap(fan->mem);
+		nvkm_robj(fan->mem, offset + 16, group + 16, stride);
+		nvkm_done(fan->mem);
+	}
+	return 0;
+}
+
+/*
+ * Raise the lower clamp only. Even if host polling stops, the periodic
+ * controller can still demand more cooling. Never override its RPM target.
+ */
+static int
+gp102_fan_floor(struct gp102_fan *fan, u8 percent)
+{
+	u8 group[96] __aligned(4);
+	int ret;
+
+	if (percent == fan->floor)
+		return 0;
+	memcpy(group, fan->cooler, sizeof(group));
+	group[6] = 2; /* update the existing slot */
+	put_unaligned_le32(max(get_unaligned_le32(group + 16 + 0x14),
+			       gp102_fan_fraction(percent)), group + 16 + 0x14);
+	ret = gp102_fan_rpc(fan, GP102_FAN_COOLER_SET, group, 80, false);
+	if (!ret)
+		fan->floor = percent;
+	return ret;
+}
+
+static int
+gp102_fan_control(struct nvkm_pmu *pmu, bool mode, long value)
+{
+	struct gp102_fan *fan = container_of(pmu->fan, struct gp102_fan, base);
+	int ret = 0;
+
+	mutex_lock(&fan->lock);
+	if (nvkm_pmu_fan_stale(&fan->base)) {
+		ret = -EIO;
+		goto out;
+	}
+	if (mode) {
+		if (value != 1 && value != 2) {
+			ret = -EINVAL;
+			goto out;
+		}
+		if (value == 2)
+			ret = gp102_fan_floor(fan, 0);
+		if (!ret)
+			WRITE_ONCE(fan->base.manual, value == 1);
+	} else if (!fan->base.manual) {
+		ret = -EBUSY;
+		goto out;
+	} else if (value < 0 || value > 100) {
+		ret = -EINVAL;
+		goto out;
+	} else {
+		ret = gp102_fan_floor(fan, value);
+	}
+	if (ret)
+		WRITE_ONCE(fan->base.fault, true);
+out:
+	mutex_unlock(&fan->lock);
+	return ret;
+}
+
+static int
+gp102_fan_sample(struct gp102_fan *fan)
+{
+	u8 group[64] __aligned(4) = {};
+	const u8 *slot = group + 16;
+	u64 timestamp;
+	u32 rpm, pwm;
+	int ret;
+
+	gp102_fan_group(group, 0x16);
+	ret = gp102_fan_rpc(fan, GP102_FAN_COOLER_GET, group, 48, true);
+	if (ret)
+		return ret;
+
+	timestamp = get_unaligned_le64(slot + 4);
+	rpm = get_unaligned_le32(slot + 12);
+	pwm = get_unaligned_le32(slot + 16);
+	if (slot[0] != 2 || !timestamp || rpm > 10000 || pwm > BIT(16))
+		return -EIO;
+	if (timestamp != fan->timestamp) {
+		fan->timestamp = timestamp;
+		WRITE_ONCE(fan->base.rpm, rpm);
+		WRITE_ONCE(fan->base.sampled, jiffies);
+	}
+	return 0;
+}
+
+static void
+gp102_fan_work(struct work_struct *work)
+{
+	struct gp102_fan *fan = container_of(to_delayed_work(work), struct gp102_fan, work);
+	int ret;
+
+	mutex_lock(&fan->lock);
+	if (!fan->base.running || fan->base.fault)
+		goto out;
+
+	ret = gp102_fan_sample(fan);
+	if (ret || nvkm_pmu_fan_stale(&fan->base)) {
+		WRITE_ONCE(fan->base.fault, true);
+		nvkm_error(&fan->pmu->subdev, "fan feedback lost (%d), blocking boost\n", ret);
+		goto out;
+	}
+	schedule_delayed_work(&fan->work, msecs_to_jiffies(GP102_FAN_PERIOD_MS));
+out:
+	mutex_unlock(&fan->lock);
+}
+
+void
+gp102_fan_stop(struct gp102_fan *fan)
+{
+	mutex_lock(&fan->lock);
+	if (!fan->base.running) {
+		mutex_unlock(&fan->lock);
+		return;
+	}
+	WRITE_ONCE(fan->base.running, false);
+	mutex_unlock(&fan->lock);
+	cancel_delayed_work_sync(&fan->work);
+	/* DETACH is the barrier. LOAD(false) leaves the periodic timer armed. */
+}
+
+int
+gp102_fan_start(struct gp102_fan *fan, struct nvkm_pmu *pmu,
+		struct nvkm_memory *mem, u32 app_version)
+{
+	struct nvkm_device *device = pmu->subdev.device;
+	u8 policy[128] __aligned(4);
+	int ret;
+
+	if (device->chipset != 0x134 || app_version != 0x02525889 ||
+	    !nvkm_boolopt(device->cfgopt, "NvPmuFan", true))
+		return 0;
+
+	mutex_lock(&fan->lock);
+	if (fan->loaded) {
+		mutex_unlock(&fan->lock);
+		return -EBUSY;
+	}
+
+	ret = gp102_fan_config(device, fan->cooler, policy);
+	if (ret) {
+		nvkm_warn(&pmu->subdev, "unqualified fan configuration (%d)\n", ret);
+		mutex_unlock(&fan->lock);
+		return 0;
+	}
+
+	fan->mem = mem;
+	fan->pmu = pmu;
+	fan->timestamp = 0;
+	fan->floor = 0;
+	ret = gp102_fan_rpc(fan, GP102_FAN_COOLER_SET, fan->cooler, 80, false);
+	if (!ret)
+		ret = gp102_fan_rpc(fan, GP102_FAN_POLICY_SET, policy, 112, false);
+	/* Exactly one LOAD(true) per cold PMU. */
+	if (!ret) {
+		fan->loaded = true;
+		ret = gp102_fan_rpc(fan, 0, NULL, 0, false);
+	}
+	if (!ret) {
+		msleep(GP102_FAN_PERIOD_MS * 3);
+		ret = gp102_fan_sample(fan);
+	}
+	if (!ret) {
+		INIT_DELAYED_WORK(&fan->work, gp102_fan_work);
+		fan->base.control = gp102_fan_control;
+		WRITE_ONCE(fan->base.manual, false);
+		WRITE_ONCE(fan->base.fault, false);
+		WRITE_ONCE(fan->base.running, true);
+		pmu->fan = &fan->base;
+		nvkm_info(&pmu->subdev, "GP104 automatic fan, %u RPM\n", fan->base.rpm);
+		schedule_delayed_work(&fan->work, msecs_to_jiffies(GP102_FAN_PERIOD_MS));
+	}
+	mutex_unlock(&fan->lock);
+	return ret;
+}

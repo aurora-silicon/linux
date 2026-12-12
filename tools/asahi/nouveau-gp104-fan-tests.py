@@ -1,0 +1,502 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Exercise GP104 fan encoding, RPCs and lifecycle with synthetic VBIOS data."""
+
+import argparse
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+
+NOUVEAU = Path(__file__).resolve().parents[2] / "drivers/gpu/drm/nouveau"
+PMU = NOUVEAU / "nvkm/subdev/pmu"
+
+MUTATIONS = {
+    "drop-floor": ("gp102_fan_fraction(percent)", "gp102_fan_fraction(0)"),
+    "drop-feedback-age": ("time_after(jiffies, READ_ONCE(fan->sampled) + HZ)", "false"),
+    "ignore-cooler-set": (
+        "ret = gp102_fan_rpc(fan, GP102_FAN_COOLER_SET, fan->cooler, 80, false);",
+        "gp102_fan_rpc(fan, GP102_FAN_COOLER_SET, fan->cooler, 80, false); ret = 0;",
+    ),
+}
+
+
+def section(path, start, end):
+    text = path.read_text()
+    pos = text.index(start)
+    return text[pos:text.index(end, pos)]
+
+
+def source(mutation):
+    def include(name):
+        return re.sub(r"^#include .*", "", (PMU / name).read_text(), flags=re.M)
+
+    controller = include("gp102_fan.c")
+    encoder = include("gp102_fan.h")
+    # Simulate a qualified board without embedding a ROM, hashes or fan tuning.
+    cooler_crc, policy_crc = re.findall(r"crc32_le\(.*?\) \^ ~0U\) != (0x\w+)", encoder)
+    fixture = f"#define MOCK_COOLER_CRC {cooler_crc}\n#define MOCK_POLICY_CRC {policy_crc}\n"
+    result = "\n".join([
+        fixture, SHIMS,
+        section(NOUVEAU / "include/nvkm/subdev/pmu.h", "struct nvkm_pmu_fan {", "struct nvkm_pmu {"),
+        section(NOUVEAU / "include/nvfw/pmu.h", "struct nv_pmu_rpc_hdr {", "};") + "};",
+        include("gp102_fan_priv.h"), encoder, MOCKS, controller, TESTS,
+    ])
+    if mutation:
+        target, replacement = MUTATIONS[mutation]
+        if result.count(target) != 1:
+            raise ValueError(f"Cannot identify {mutation} target")
+        result = result.replace(target, replacement)
+    return result
+
+
+SHIMS = r"""
+#include <assert.h>
+#include <errno.h>
+#include <limits.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+#define __aligned(n) __attribute__((aligned(n)))
+#define BIT(i) (1U << (i))
+#define max(x,y) ((x) > (y) ? (x) : (y))
+#define DIV_ROUND_CLOSEST(x,d) (((x) + (d) / 2) / (d))
+#define container_of(p,t,m) ((t *)((char *)(p) - offsetof(t, m)))
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x,v) ((x) = (v))
+#define nvkm_info(...) ((void)0)
+#define nvkm_warn(...) ((void)0)
+#define nvkm_error(...) ((void)0)
+#define HZ 1000UL
+#define time_after(a,b) ((long)((b) - (a)) < 0)
+#define msecs_to_jiffies(t) (t)
+static unsigned long jiffies;
+static void msleep(unsigned int t) { jiffies += t; }
+
+static u16 get_unaligned_le16(const u8 *p) { return p[0] | p[1] << 8; }
+static u32 get_unaligned_le24(const u8 *p) { return get_unaligned_le16(p) | p[2] << 16; }
+static u32 get_unaligned_le32(const u8 *p) { return get_unaligned_le24(p) | (u32)p[3] << 24; }
+static u64 get_unaligned_le64(const u8 *p)
+{
+	return get_unaligned_le32(p) | (u64)get_unaligned_le32(p + 4) << 32;
+}
+static void put_unaligned_le16(u16 v, u8 *p) { p[0] = v; p[1] = v >> 8; }
+static void put_unaligned_le32(u32 v, u8 *p)
+{
+	put_unaligned_le16(v, p);
+	put_unaligned_le16(v >> 16, p + 2);
+}
+static bool crc_mismatch;
+static u32 crc32_le(u32 seed, const u8 *p, size_t size)
+{
+	assert(seed == ~0U && p && (size == 26 || size == 53));
+	return ~(size == 26 ? MOCK_COOLER_CRC : MOCK_POLICY_CRC) ^ (u32)crc_mismatch;
+}
+
+struct nvkm_pmu;
+struct nvkm_memory;
+struct mutex { bool held; };
+static void mutex_lock(struct mutex *m) { assert(!m->held); m->held = true; }
+static void mutex_unlock(struct mutex *m) { assert(m->held); m->held = false; }
+struct work_struct { void (*run)(struct work_struct *); };
+struct delayed_work { struct work_struct work; bool pending; };
+#define to_delayed_work(w) container_of(w, struct delayed_work, work)
+#define INIT_DELAYED_WORK(w, fn) ((w)->work.run = (fn))
+static void schedule_delayed_work(struct delayed_work *w, unsigned int delay)
+{
+	assert(w->work.run && !w->pending && delay);
+	w->pending = true;
+}
+"""
+
+MOCKS = r"""
+struct nvkm_bios {
+	struct { u8 major, chip, minor, micro, patch; } version;
+	u8 data[256];
+	u32 size;
+};
+struct bit_entry { u16 offset, length; u8 version; };
+struct dcb_gpio_func { u8 line, log[2]; };
+struct nvkm_memory { u8 bytes[0x13000]; bool mapped, dirty; };
+struct nvkm_device {
+	u16 chipset;
+	u32 crystal;
+	struct nvkm_bios *bios;
+	void *gpio;
+	const char *cfgopt;
+	struct nvkm_memory *bar;
+};
+struct nvkm_pmu {
+	struct { struct nvkm_device *device; } subdev;
+	struct nvkm_pmu_fan *fan;
+};
+static struct gp102_fan fan;
+static struct nvkm_pmu pmu;
+static struct nvkm_bios bios;
+static struct nvkm_device device;
+static struct nvkm_memory mem;
+static struct {
+	unsigned int calls, loads, updates, policy_sets, fail_call;
+	bool enabled, timeout, bad_task, missing_time;
+	u32 timestamp, rpm, pwm;
+	u8 type;
+} mock;
+
+static void cancel_delayed_work_sync(struct delayed_work *w)
+{
+	assert(!fan.lock.held && !fan.base.running);
+	w->pending = false;
+}
+static bool nvkm_boolopt(const char *opt, const char *key, bool def)
+{
+	assert(!strcmp(key, "NvPmuFan"));
+	return mock.enabled;
+}
+static int bit_entry(struct nvkm_bios *b, char id, struct bit_entry *entry)
+{
+	assert(id == 'P');
+	*entry = (struct bit_entry){ .version = 2, .length = 0x60 };
+	return 0;
+}
+static u32 nvbios_rd32(struct nvkm_bios *b, u32 off)
+{
+	assert(off + 4 <= b->size);
+	return get_unaligned_le32(b->data + off);
+}
+static u8 *nvbios_pointer(struct nvkm_bios *b, u32 off)
+{
+	assert(off < b->size);
+	return b->data + off;
+}
+enum { DCB_GPIO_FAN, DCB_GPIO_FAN_SENSE };
+static int nvkm_gpio_find(void *gpio, int idx, int tag, int line, struct dcb_gpio_func *out)
+{
+	*out = (struct dcb_gpio_func){ .line = tag == DCB_GPIO_FAN ? 16 : 13, .log = {1, 0} };
+	return 0;
+}
+
+static void nvkm_kmap(struct nvkm_memory *m) { assert(!m->mapped); m->mapped = true; }
+static void nvkm_done(struct nvkm_memory *m) { assert(m->mapped); m->mapped = false; }
+static void nvkm_wobj(struct nvkm_memory *m, u32 off, const u8 *src, u32 size)
+{
+	assert(m->mapped && off + size <= sizeof(m->bytes));
+	memcpy(m->bytes + off, src, size);
+	m->dirty = true;
+}
+static void nvkm_robj(struct nvkm_memory *m, u32 off, u8 *dst, u32 size)
+{
+	assert(m->mapped && off + size <= sizeof(m->bytes));
+	memcpy(dst, m->bytes + off, size);
+}
+static void nvkm_bar_flush(struct nvkm_memory *m) { assert(!m->mapped); m->dirty = false; }
+
+#define NV_PMU_UNIT_FAN 0x12
+static int nvkm_pmu_rpc(struct nvkm_pmu *, u8, void *, u16);
+"""
+
+TESTS = r"""
+static int nvkm_pmu_rpc(struct nvkm_pmu *owner, u8 unit, void *buf, u16 size)
+{
+	struct nv_pmu_rpc_hdr *hdr = buf;
+	u8 *arg = (u8 *)buf + sizeof(*hdr);
+	u8 *slot = mem.bytes + GP102_FAN_COOLER_GET + 16;
+
+	assert(owner == &pmu && unit == NV_PMU_UNIT_FAN && hdr->unit_id == unit);
+	assert(fan.lock.held && !mem.mapped && !mem.dirty && hdr->task_id == 0x1b);
+	assert(size >= 20 && size <= 132);
+	for (int i = 18; i < size; ++i)
+		assert(!((u8 *)buf)[i]);
+	mock.calls++;
+	if (hdr->function == 1) {
+		assert(size == 20 && arg[0] == 1 && !arg[1] && fan.loaded);
+		assert(mock.calls == 3 && mock.policy_sets == 1 && !mock.loads);
+		mock.loads++;
+	} else if (arg[1] == 1) {
+		assert(!hdr->function && size == 68 && arg[0] == 0x16 && mock.loads == 1);
+		assert(slot[-16] == 1 && slot[-14] == 0x16 && slot[-8] == 1);
+		memset(slot, 0, 48);
+		slot[0] = mock.type;
+		put_unaligned_le32(mock.timestamp, slot + 4);
+		put_unaligned_le32(mock.rpm, slot + 12);
+		put_unaligned_le32(mock.pwm, slot + 16);
+	} else if (arg[0] == 0x17) {
+		assert(!hdr->function && !arg[1] && size == 132 && mock.calls == 2);
+		assert(mem.bytes[GP102_FAN_POLICY_SET + 2] == 0x17);
+		mock.policy_sets++;
+	} else {
+		assert(!hdr->function && !arg[1] && size == 100 && arg[0] == 0x16);
+		assert(mem.bytes[GP102_FAN_COOLER_SET + 2] == 0x16);
+		if (mock.calls != 1) {
+			assert(mock.loads == 1 && mem.bytes[GP102_FAN_COOLER_SET + 6] == 2);
+			mock.updates++;
+		}
+	}
+	if (mock.calls == mock.fail_call) {
+		if (mock.timeout)
+			return -ETIMEDOUT;
+		hdr->flcn_status = 1;
+	}
+	hdr->task_id = mock.bad_task ? 0 : 0x0c;
+	hdr->exec_time_pmu_ns = mock.missing_time ? 0 : 1;
+	return 0;
+}
+
+static void fixture(void)
+{
+	u8 *c = bios.data + 0x84, *p = bios.data + 0xb5;
+
+	memset(&fan, 0, sizeof(fan));
+	memset(&mem, 0, sizeof(mem));
+	bios = (struct nvkm_bios){
+		.version = {0x86, 4, 0x60, 0, 0x73}, .size = sizeof(bios.data),
+	};
+	device = (struct nvkm_device){
+		.bios = &bios, .gpio = &bios, .bar = &mem, .chipset = 0x134, .crystal = 27000,
+	};
+	pmu = (struct nvkm_pmu){ .subdev.device = &device };
+	mock = (typeof(mock)){ .enabled = true, .timestamp = 1, .rpm = 840, .pwm = 16384, .type = 2 };
+	crc_mismatch = false;
+	jiffies = 1;
+
+	/* Synthetic P table. Use a nonzero board floor and exact quarter fractions. */
+	put_unaligned_le32(0x80, bios.data + 0x58);
+	put_unaligned_le32(0xb0, bios.data + 0x5c);
+	memcpy(c - 4, (u8[]){0x10, 4, 26, 1}, 4);
+	memcpy(p - 5, (u8[]){0x10, 5, 53, 1, 0}, 5);
+	c[0] = 2;
+	c[2] = 25;
+	c[3] = 100;
+	c[5] = 4;
+	c[0x17] = 75;
+	put_unaligned_le16(18000, c + 0x0b);
+	put_unaligned_le16(320, c + 0x0e);
+	put_unaligned_le16(3200, c + 0x10);
+	put_unaligned_le16(1024, c + 0x14);
+	p[0] = 1;
+	put_unaligned_le16(250, p + 3);
+	put_unaligned_le16(256, p + 0x0d);
+	put_unaligned_le16(64, p + 0x0f);
+	for (int i = 0; i < 3; ++i) {
+		p[0x11 + i] = 25U << i;
+		put_unaligned_le16((i + 1) * 32 * 32, p + 0x15 + 4 * i);
+		put_unaligned_le16((u16[]){320, 1600, 3200}[i], p + 0x17 + 4 * i);
+	}
+}
+
+static int start(void)
+{
+	int ret = gp102_fan_start(&fan, &pmu, &mem, 0x02525889);
+
+	assert(!fan.lock.held && !mem.mapped);
+	return ret;
+}
+
+static void test_encode(void)
+{
+	u8 cooler[96], policy[128];
+	const u8 *cs = cooler + 16, *ps = policy + 16;
+
+	fixture();
+	assert(!gp102_fan_config(&device, cooler, policy));
+	assert(cs[0] == 2 && cs[6] && cs[7] == 4 && cs[8] == 13);
+	assert(get_unaligned_le32(cs + 0x0c) == 320 && get_unaligned_le32(cs + 0x10) == 3200);
+	assert(get_unaligned_le32(cs + 0x14) == 16384 && get_unaligned_le32(cs + 0x1c) == 1500);
+	assert(get_unaligned_le32(cs + 0x24) == 49152 && get_unaligned_le32(cs + 0x28) == 1000000);
+	assert(!cs[0x35] && !cs[0x40] && policy[12] == 1 && !ps[13]);
+	assert(get_unaligned_le16(ps + 8) == 250);
+	assert(get_unaligned_le32(ps + 0x28) == 64 * 256);
+	assert(get_unaligned_le32(ps + 0x2c) == 32768 && get_unaligned_le32(ps + 0x30) == 1600);
+	assert(get_unaligned_le32(ps + 0x34) == 512 * 256);
+	assert(get_unaligned_le32(ps + 0x40) == 50 * 256);
+
+	crc_mismatch = true;
+	assert(!start() && !mock.calls);
+	crc_mismatch = false;
+	put_unaligned_le16(0, bios.data + 0xb5 + 0x0d);
+	assert(!start() && !mock.calls);
+	fixture();
+	put_unaligned_le16(32 * 32, bios.data + 0xb5 + 0x19);
+	assert(!start() && !mock.calls);
+	fixture();
+	bios.size = 0xb5 + 52;
+	assert(!start() && !mock.calls);
+	fixture();
+	mock.enabled = false;
+	assert(!start() && !mock.calls && !pmu.fan);
+}
+
+static int control(bool mode, long value)
+{
+	int ret = pmu.fan->control(&pmu, mode, value);
+
+	assert(!fan.lock.held && !mem.mapped);
+	return ret;
+}
+
+static void test_lifecycle(void)
+{
+	u8 original[96], expected[96], policy[128];
+
+	fixture();
+	assert(!start() && mock.calls == 4 && pmu.fan == &fan.base && fan.work.pending);
+	assert(!nvkm_pmu_fan_stale(pmu.fan) && !pmu.fan->manual && pmu.fan->rpm == 840);
+	memcpy(original, mem.bytes + GP102_FAN_COOLER_SET, sizeof(original));
+	memcpy(policy, mem.bytes + GP102_FAN_POLICY_SET, sizeof(policy));
+	assert(start() == -EBUSY && mock.calls == 4);
+	assert(control(false, 50) == -EBUSY);
+	assert(control(true, 0) == -EINVAL && control(true, 3) == -EINVAL);
+	assert(!control(true, 1) && pmu.fan->manual);
+	assert(control(false, LONG_MIN) == -EINVAL && control(false, LONG_MAX) == -EINVAL);
+	assert(control(false, -1) == -EINVAL && control(false, 101) == -EINVAL);
+	assert(mock.calls == 4 && !pmu.fan->fault);
+
+	/* All other bytes, including RPM settings and policy, must survive updates. */
+	memcpy(expected, original, sizeof(expected));
+	expected[6] = 2;
+	for (int d = 100; d >= 0; --d) {
+		assert(!control(false, d));
+		put_unaligned_le32((max(25, d) * 65536 + 50) / 100, expected + 16 + 0x14);
+		assert(!memcmp(expected, mem.bytes + GP102_FAN_COOLER_SET, sizeof(expected)));
+		assert(!memcmp(policy, mem.bytes + GP102_FAN_POLICY_SET, sizeof(policy)));
+		assert(!memcmp(fan.cooler, original, sizeof(original)));
+	}
+	assert(!control(false, 75));
+	unsigned int updates = mock.updates;
+	assert(!control(false, 75) && mock.updates == updates);
+	assert(!control(true, 2) && !pmu.fan->manual);
+	assert(!memcmp(expected, mem.bytes + GP102_FAN_COOLER_SET, sizeof(expected)));
+	assert(mock.loads == 1 && mock.policy_sets == 1);
+
+	unsigned int before = mock.calls;
+	gp102_fan_stop(&fan);
+	gp102_fan_stop(&fan);
+	assert(!fan.work.pending && nvkm_pmu_fan_stale(pmu.fan));
+	assert(control(true, 1) == -EIO);
+	fan.work.work.run(&fan.work.work);
+	assert(!fan.work.pending && start() == -EBUSY && mock.calls == before);
+	/* A fresh RTOS instance releases the one-shot LOAD latch. */
+	fan.loaded = false;
+	mock.calls = mock.loads = mock.policy_sets = 0;
+	assert(!start() && mock.loads == 1 && !pmu.fan->manual);
+	gp102_fan_stop(&fan);
+}
+
+static void poll_once(void)
+{
+	assert(fan.work.pending);
+	fan.work.pending = false;
+	fan.work.work.run(&fan.work.work);
+}
+
+static void test_feedback(void)
+{
+	fixture();
+	assert(!start());
+	jiffies += 100;
+	mock.timestamp++;
+	mock.rpm = 1777;
+	poll_once();
+	assert(pmu.fan->rpm == 1777 && pmu.fan->sampled == jiffies);
+	/* A duplicate PMU timestamp must not refresh the age or the RPM. */
+	mock.rpm = 1;
+	jiffies += HZ;
+	poll_once();
+	assert(!pmu.fan->fault && pmu.fan->rpm == 1777);
+	jiffies++;
+	assert(control(true, 1) == -EIO);
+	poll_once();
+	assert(pmu.fan->fault && !fan.work.pending);
+	gp102_fan_stop(&fan);
+
+	for (int i = 0; i < 7; ++i) {
+		fixture();
+		assert(!start());
+		mock.timestamp++;
+		switch (i) {
+		case 0: mock.timestamp = 0; break;
+		case 1: mock.rpm = UINT_MAX; break;
+		case 2: mock.pwm = BIT(16) + 1; break;
+		case 3: mock.type = 1; break;
+		case 4: mock.bad_task = true; break;
+		case 5: mock.missing_time = true; break;
+		case 6: mock.fail_call = mock.calls + 1; break;
+		}
+		poll_once();
+		assert(pmu.fan->fault && !fan.work.pending && control(true, 1) == -EIO);
+		gp102_fan_stop(&fan);
+	}
+}
+
+static void test_failures(void)
+{
+	for (unsigned int step = 1; step <= 4; ++step) {
+		fixture();
+		mock.fail_call = step;
+		mock.timeout = step == 3;
+		assert(start() == (mock.timeout ? -ETIMEDOUT : -EIO));
+		assert(mock.calls == step && !pmu.fan && !fan.work.pending);
+		if (step <= 2)
+			assert(!mock.loads);
+		else
+			assert(start() == -EBUSY && mock.loads == 1 && mock.calls == step);
+	}
+	fixture();
+	assert(!start() && !control(true, 1));
+	mock.fail_call = mock.calls + 1;
+	assert(control(false, 50) == -EIO);
+	assert(fan.base.fault && control(true, 2) == -EIO && !fan.floor);
+	gp102_fan_stop(&fan);
+}
+
+int main(void)
+{
+	test_encode();
+	test_lifecycle();
+	test_feedback();
+	test_failures();
+	puts("PASS GP104 fan encoder, lifecycle, feedback and fault handling");
+	return 0;
+}
+"""
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--mutation", choices=MUTATIONS)
+    args = parser.parse_args()
+    compilers = [cc for cc in ("gcc", "clang") if shutil.which(cc)]
+    if not compilers:
+        parser.error("gcc or clang is required")
+
+    def run(directory):
+        text = source(args.mutation)
+        src = directory / "gp104-fan.c"
+        src.write_text(text)
+        for cc in compilers:
+            exe = directory / f"gp104-fan-{cc}"
+            subprocess.run([cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+                            "-Wno-unused-parameter", "-O2", "-fsanitize=address,undefined",
+                            "-fno-omit-frame-pointer", str(src), "-o", str(exe)], check=True)
+            result = subprocess.run([str(exe.resolve())])
+            if result.returncode:
+                return result.returncode
+        return 0
+
+    if args.out:
+        args.out.mkdir(parents=True, exist_ok=True)
+        return run(args.out)
+    with tempfile.TemporaryDirectory(prefix="gp104-fan-") as tmp:
+        return run(Path(tmp))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
