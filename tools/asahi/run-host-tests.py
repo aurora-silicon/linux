@@ -165,6 +165,8 @@ ASAHI_TESTS = {
                                    'drop-link-check', 'ignore-duty-loss',
                                    'ignore-manual-stall', 'ignore-hot-stall',
                                    'ignore-feedback-regression'), out()),
+    'nouveau-gp104-probe-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('skip-display-drain', 'skip-early-drain'), out()),
     'nouveau-gp102-acr-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('whole-wpr', 'short-bld', 'wrap-bld', 'late-sentinel'), out()),
     'nouveau-gp10x-pmu-cbc-tests.py': [(out(), PASS)]

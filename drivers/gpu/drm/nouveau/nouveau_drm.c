@@ -608,6 +608,25 @@ nouveau_drm_clients_abi16_fini(struct nouveau_drm *drm)
 	mutex_unlock(&drm->clients_lock);
 }
 
+/*
+ * The root NVIF device starts the GP104 pollers before the DRM client,
+ * display or even PCI enablement is guaranteed. Drain both users of the
+ * PMU super-surface before unwinding those resources. The PMU keeps its
+ * periodic cooling policy until DETACH.
+ */
+static void
+nouveau_drm_quiesce_pollers(struct nouveau_drm *drm)
+{
+	struct nvkm_device *device = drm->nvkm;
+	struct nvkm_pmu_fan *fan = device->pmu ? device->pmu->fan : NULL;
+
+	if (!fan)
+		return;
+
+	gp100_clk_quiesce(device->clk);
+	fan->stop(fan);
+}
+
 static void
 nouveau_drm_device_fini(struct nouveau_drm *drm)
 {
@@ -626,20 +645,11 @@ nouveau_drm_device_fini(struct nouveau_drm *drm)
 	nouveau_hwmon_fini(dev);
 	nouveau_debugfs_fini(drm);
 
-	/*
-	 * The GP104 power and fan pollers both map the PMU super-surface.
-	 * Drain them before fence and TTM unmapping can tear down BARs.
-	 * Leave periodic cooling active until the normal NVKM DETACH.
-	 */
-	if (drm->nvkm->pmu && drm->nvkm->pmu->fan) {
-		struct nvkm_pmu_fan *fan = drm->nvkm->pmu->fan;
-
-		gp100_clk_quiesce(drm->nvkm->clk);
-		fan->stop(fan);
-		if (nvkm_rd32(drm->nvkm, 0x000000) != ~0U &&
-		    nvxx_fb(drm) && nvxx_fb(drm)->ram)
-			gp100_ram_idle_touch(nvxx_fb(drm)->ram);
-	}
+	nouveau_drm_quiesce_pollers(drm);
+	if (drm->nvkm->pmu && drm->nvkm->pmu->fan &&
+	    nvkm_rd32(drm->nvkm, 0x000000) != ~0U &&
+	    nvxx_fb(drm) && nvxx_fb(drm)->ram)
+		gp100_ram_idle_touch(nvxx_fb(drm)->ram);
 
 	if (dev->mode_config.num_crtc)
 		nouveau_display_fini(dev, false, false);
@@ -679,12 +689,16 @@ nouveau_drm_device_init(struct nouveau_drm *drm)
 
 	drm->sched_wq = alloc_workqueue("nouveau_sched_wq_shared", WQ_PERCPU,
 					WQ_MAX_ACTIVE);
-	if (!drm->sched_wq)
+	if (!drm->sched_wq) {
+		nouveau_drm_quiesce_pollers(drm);
 		return -ENOMEM;
+	}
 
 	ret = nouveau_cli_init(drm, "DRM", &drm->client);
-	if (ret)
+	if (ret) {
+		nouveau_drm_quiesce_pollers(drm);
 		goto fail_wq;
+	}
 
 	INIT_LIST_HEAD(&drm->clients);
 	mutex_init(&drm->clients_lock);
@@ -700,23 +714,31 @@ nouveau_drm_device_init(struct nouveau_drm *drm)
 	nouveau_vga_init(drm);
 
 	ret = nouveau_ttm_init(drm);
-	if (ret)
+	if (ret) {
+		nouveau_drm_quiesce_pollers(drm);
 		goto fail_ttm;
+	}
 
 	ret = nouveau_bios_init(dev);
-	if (ret)
+	if (ret) {
+		nouveau_drm_quiesce_pollers(drm);
 		goto fail_bios;
+	}
 
 	nouveau_accel_init(drm);
 
 	ret = nouveau_display_create(dev);
-	if (ret)
+	if (ret) {
+		nouveau_drm_quiesce_pollers(drm);
 		goto fail_dispctor;
+	}
 
 	if (dev->mode_config.num_crtc) {
 		ret = nouveau_display_init(dev, false, false);
-		if (ret)
+		if (ret) {
+			nouveau_drm_quiesce_pollers(drm);
 			goto fail_dispinit;
+		}
 	}
 
 	nouveau_debugfs_init(drm);
@@ -835,6 +857,7 @@ nouveau_drm_device_new(const struct drm_driver *drm_driver, struct device *paren
 
 done:
 	if (ret) {
+		nouveau_drm_quiesce_pollers(drm);
 		nouveau_drm_device_del(drm);
 		drm = NULL;
 	}
@@ -934,8 +957,10 @@ static int nouveau_drm_probe(struct pci_dev *pdev,
 	}
 
 	ret = pci_enable_device(pdev);
-	if (ret)
+	if (ret) {
+		nouveau_drm_quiesce_pollers(drm);
 		goto fail_drm;
+	}
 
 	ret = nouveau_drm_device_init(drm);
 	if (ret)
