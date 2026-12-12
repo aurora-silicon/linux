@@ -1420,41 +1420,8 @@ impl VmInner {
         self.tlbi_context_mask(iova, size, contexts);
     }
 
-    /// Invalidate a VA range in every TTBAT context that names this Vm's root in either half: a
-    /// kernel upper mapping reaches the firmware contexts and every execution context, a kernel
-    /// lower one the contexts that still name the kernel lower root.
-    fn tlbi_contexts_naming_root_in_either_half(&self, iova: u64, size: usize) {
-        if self.uat_inner.firmware == UatFirmware::Handoff {
-            return;
-        }
-
-        let contexts = self
-            .uat_inner
-            .lock()
-            .contexts_naming_root_in_either_half(self.ttb());
-        self.tlbi_context_mask(iova, size, contexts);
-    }
-
     fn tlbi_context_mask(&self, iova: u64, size: usize, contexts: u64) {
-        // Complete new leaves even if no context currently names this root:
-        // a later context can publish it without repeating the map operation.
-        // DMB orders accesses but does not complete stores before TLBI; the
-        // GPU uses outer-shareable invalidation and the barrier covers it.
-        mem::sync();
-        if contexts == 0 {
-            return;
-        }
-        let no_peer = self.uat_inner.firmware.is_no_peer();
-        for ctx in 0..UAT_NUM_CTX {
-            if contexts & (1 << ctx) != 0 {
-                if no_peer {
-                    mem::tlbi_range(ctx as u8, iova as usize, size);
-                } else {
-                    mem::tlbi_range_or_asid(ctx as u8, iova as usize, size);
-                }
-            }
-        }
-        mem::sync();
+        self.uat_inner.tlbi_context_mask(iova, size, contexts);
     }
 
     /// Map an `mm::Node` representing an mapping in VA space.
@@ -1868,6 +1835,9 @@ pub(crate) struct KernelMappingInner {
     bo: Option<MappingBo>,
     _gem: Option<gem::KernelMappingPin>,
     owner: ARef<gpuvm::GpuVm<VmInner>>,
+    /// Immutable page-table base, sampled under the VM reservation at
+    /// construction. The owner pins this root for the entire mapping.
+    root: u64,
     uat_inner: Arc<UatInner>,
     prot: Prot,
     offset: usize,
@@ -1999,10 +1969,15 @@ impl KernelMapping {
     /// half names the owner's root. Call once the mapping set is complete, before work naming it
     /// becomes visible.
     pub(crate) fn publish_to_contexts(&self) {
-        self.0
-            .owner
-            .lock_inner()
-            .tlbi_contexts_naming_root_in_either_half(self.iova(), self.size());
+        // Reinstallation can run on the fence signalling path. Only the
+        // root is fixed. Resample both halves of every context under the
+        // UAT lock, including contexts installed since mapping creation.
+        let uat = &self.0.uat_inner;
+        if uat.firmware == UatFirmware::Handoff {
+            return;
+        }
+        let contexts = uat.lock().contexts_naming_root_in_either_half(self.0.root);
+        uat.tlbi_context_mask(self.iova(), self.size(), contexts);
     }
 
     /// Resolves a byte in this retained mapping without creating page tables.
@@ -2636,6 +2611,28 @@ pub(crate) struct M4HandoffGuard<'a> {
 }
 
 impl UatInner {
+    fn tlbi_context_mask(&self, iova: u64, size: usize, contexts: u64) {
+        // Complete new leaves even if no context currently names this root:
+        // a later context can publish it without repeating the map operation.
+        // DMB orders accesses but does not complete stores before TLBI; the
+        // GPU uses outer-shareable invalidation and the barrier covers it.
+        mem::sync();
+        if contexts == 0 {
+            return;
+        }
+        let no_peer = self.firmware.is_no_peer();
+        for ctx in 0..UAT_NUM_CTX {
+            if contexts & (1 << ctx) != 0 {
+                if no_peer {
+                    mem::tlbi_range(ctx as u8, iova as usize, size);
+                } else {
+                    mem::tlbi_range_or_asid(ctx as u8, iova as usize, size);
+                }
+            }
+        }
+        mem::sync();
+    }
+
     /// Take the lock on the shared data and return the guard.
     fn lock(&self) -> Guard<'_, UatShared, MutexBackend> {
         self.shared.lock()
@@ -3423,6 +3420,7 @@ impl Vm {
         // their destructors may acquire the same reservation locks.
         let result = inner.mm.insert_node_in_range(
             KernelMappingInner {
+                root: inner.ttb(),
                 owner: self.gpuvm.clone(),
                 uat_inner,
                 prot,
@@ -3534,6 +3532,7 @@ impl Vm {
         // until reservation succeeds.
         let result = inner.mm.reserve_node(
             KernelMappingInner {
+                root: inner.ttb(),
                 owner: self.gpuvm.clone(),
                 uat_inner,
                 prot,
@@ -3625,6 +3624,7 @@ impl Vm {
             let uat_inner = inner.uat_inner.clone();
             let result = inner.mm.reserve_node(
                 KernelMappingInner {
+                    root: inner.ttb(),
                     owner: self.gpuvm.clone(),
                     uat_inner,
                     prot,
@@ -3801,6 +3801,7 @@ impl Vm {
         let uat_inner = inner.uat_inner.clone();
         let node = inner.mm.reserve_node(
             KernelMappingInner {
+                root: inner.ttb(),
                 owner: self.gpuvm.clone(),
                 uat_inner,
                 prot,

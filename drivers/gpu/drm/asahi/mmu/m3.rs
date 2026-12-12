@@ -59,6 +59,7 @@ impl Vm {
         let mut vm_exec = unsafe { self.gpuvm.exec_lock_vm(None, false)? };
         let inner = vm_exec.unique_gpuvm.data();
         let payload = KernelMappingInner {
+            root: inner.ttb(),
             owner: self.gpuvm.clone(),
             uat_inner: inner.uat_inner.clone(),
             prot,

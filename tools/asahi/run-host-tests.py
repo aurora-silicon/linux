@@ -972,6 +972,10 @@ ASAHI_TESTS = {
                                    'drop-pending-flush', 'drop-doorbell-loss'), []),
     'g17-growth-gate-tests.py': [([], PASS)],
     'g17-growth-tests.py': [([], PASS)],
+    'g17-kick-publication-tests.py': [([], PASS)]
+        + mutations('--mutation', ('lock-owner', 'skip-low', 'lower-only',
+                                   'stale-contexts', 'no-peer-asid',
+                                   'skip-empty-sync', 'skip-handoff'), []),
     'g17-object-fence-tests.py': [([], PASS)]
         + mutations('--mutation', ('overrun-full-family', 'unmap-uncached', 'reap-early', 'stop-keeps-deferred',
                                    'unseen-strict', 'retain-not-sticky', 'node-unmarked', 'no-release',
