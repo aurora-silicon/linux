@@ -501,10 +501,10 @@ VISIBLE_IF_KUNIT void dcp_edr_prepare_v27(struct apple_dcp *dcp,
 	s64 us;
 	u64 bri;
 
-	dcp->edr_restart = false;
 	WRITE_ONCE(dcp->edr_ramping, false);
 	if (!sdr)
 		return;
+	dcp->edr_restart = false;
 	if (wind_down) {
 		WRITE_ONCE(dcp->edr_wind_down, false);
 		WRITE_ONCE(dcp->v27_blm_edr, true);
@@ -5183,11 +5183,9 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	if ((mode->vrr || dcp->vrr_enabled) &&
 	    dcp->hw.iomfb_method_profile !=
 	    DCP_IOMFB_METHODS_H17P_EXTERNAL) {
-		iomfb_edr_wind_down_v27(dcp);
 		dcp_modeset_adaptive_sync(dcp, cookie, mode,
 					  vrr ? mode->min_vrr : 0);
 	} else {
-		iomfb_edr_wind_down_v27(dcp);
 		dcp_set_digital_out_mode(dcp, false, &dcp->mode,
 					 complete_set_digital_out_mode, cookie);
 	}

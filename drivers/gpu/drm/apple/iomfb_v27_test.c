@@ -2030,7 +2030,16 @@ static void v27_panel_edr_hold_until_backlight_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->edr_bl_off));
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->edr_ramping));
 
+	/* Blanked (0-nit) presents must preserve edr_restart and the D598 hold. */
+	dcp->edr_step = ktime_sub_ms(ktime_get(), 100);
+	dcp_edr_prepare_v27(dcp, &swap, true, 0);
+	KUNIT_EXPECT_TRUE(test, dcp->edr_restart);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->edr_bl_off));
+	KUNIT_EXPECT_EQ(test, swap.bl_flags[2], 0);
+	KUNIT_EXPECT_EQ(test, swap.bl_flags[4], 0);
+
 	/* Wake presents before D598 hold brightness at SDR white and EDR at 1.0. */
+	memset(&swap, 0, sizeof(swap));
 	dcp_edr_prepare_v27(dcp, &swap, true, 138);
 	KUNIT_EXPECT_EQ(test, swap.brightness_update, 1);
 	KUNIT_EXPECT_EQ(test, swap.brightness_nits, dcp_binary64_ratio(138, 1));
@@ -2042,8 +2051,15 @@ static void v27_panel_edr_hold_until_backlight_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp->edr_hm, (u32)DCP_EDR_UNITY);
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->edr_ramping));
 
-	/* Once D598 reports backlight on, the next present begins ramping from 1.0. */
+	/*
+	 * Once D598 reports backlight on, a 0-nit present still preserves
+	 * edr_restart until the first lit present restarts the ramp from 1.0.
+	 */
 	WRITE_ONCE(dcp->edr_bl_off, false);
+	memset(&swap, 0, sizeof(swap));
+	dcp_edr_prepare_v27(dcp, &swap, true, 0);
+	KUNIT_EXPECT_TRUE(test, dcp->edr_restart);
+
 	memset(&swap, 0, sizeof(swap));
 	dcp_edr_prepare_v27(dcp, &swap, false, 138);
 	KUNIT_EXPECT_FALSE(test, dcp->edr_restart);
