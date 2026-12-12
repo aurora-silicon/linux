@@ -209,32 +209,32 @@
 &smc_hwmon {
 	status = "okay";
 
-	fan-F0Ac {
+	fan-f0ac {
 		apple,fan-mode = "F0md";
 		apple,fan-manual-control;
 	};
 
-	fan-F1Ac {
+	fan-f1ac {
 		apple,fan-mode = "F1md";
 		apple,fan-manual-control;
 	};
 
-	power-PSTR {
+	power-pstr {
 		apple,key-id = "PSTR";
 		label = "Total System Power";
 	};
 
-	power-PHPC {
+	power-phpc {
 		apple,key-id = "PHPC";
 		label = "Heatpipe Power";
 	};
 
-	power-PDTR {
+	power-pdtr {
 		apple,key-id = "PDTR";
 		label = "AC Input Power";
 	};
 
-	voltage-SBAV {
+	voltage-sbav {
 		apple,key-id = "SBAV";
 		label = "Battery Voltage";
 	};

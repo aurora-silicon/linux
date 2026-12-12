@@ -834,22 +834,22 @@
 					label = "DC Input Power";
 				};
 
-				power-PSTR {
+				power-pstr {
 					apple,key-id = "PSTR";
 					label = "Total System Power";
 				};
 
-				power-PHPC {
+				power-phpc {
 					apple,key-id = "PHPC";
 					label = "Heatpipe Power";
 				};
 
-				power-PMVR {
+				power-pmvr {
 					apple,key-id = "PMVR";
 					label = "3.8 V Rail Power";
 				};
 
-				fan-F0Ac {
+				fan-f0ac {
 					apple,key-id = "F0Ac";
 					label = "Fan 1";
 					apple,fan-minimum = "F0Mn";
@@ -858,7 +858,7 @@
 					apple,fan-mode = "F0md";
 				};
 
-				fan-F1Ac {
+				fan-f1ac {
 					apple,key-id = "F1Ac";
 					label = "Fan 2";
 					apple,fan-minimum = "F1Mn";

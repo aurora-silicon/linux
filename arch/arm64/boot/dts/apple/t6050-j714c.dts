@@ -265,17 +265,17 @@
 #include "hwmon-laptop.dtsi"
 
 &smc_hwmon {
-	/delete-node/ temperature-TH0x;
-	/delete-node/ temperature-TB0T;
-	/delete-node/ temperature-TCHP;
-	/delete-node/ temperature-TW0P;
+	/delete-node/ temperature-th0x;
+	/delete-node/ temperature-tb0t;
+	/delete-node/ temperature-tchp;
+	/delete-node/ temperature-tw0p;
 
 	/* The T6050 SMC spells the fan mode keys F0md/F1md. The SMC drives the fans. */
-	fan-F0Ac {
+	fan-f0ac {
 		apple,fan-mode = "F0md";
 	};
 
-	fan-F1Ac {
+	fan-f1ac {
 		apple,fan-mode = "F1md";
 	};
 };
