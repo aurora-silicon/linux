@@ -246,6 +246,8 @@ typedef uint32_t u32;
 typedef uint8_t u8;
 typedef uint16_t u16;
 /* AFK_TICKET */
+#define IS_ENABLED(x) (x)
+#define CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST 0
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define smp_store_release(p, v) (*(p) = (v))

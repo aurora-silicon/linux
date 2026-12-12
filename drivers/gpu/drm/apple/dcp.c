@@ -769,6 +769,12 @@ module_param(t6050_ext_sleep, int, 0644);
 MODULE_PARM_DESC(t6050_ext_sleep,
 		 "T6050: release a USB-C display for a firmware sleep and plug it again after the wake (default 1; 0: refuse the sleep)");
 
+static bool dcp_v27_external(struct apple_dcp *dcp)
+{
+	/* dcp->external is a T6030 policy flag; this is the processor's role from its description. */
+	return dcp->hw.external_processor;
+}
+
 /*
  * What a T6050 external display processor gained outside the firmware 27 sleep itself (the
  * Type-C reconnect skipped for a crashed one, a crashed one refusing a deep sleep before
@@ -986,8 +992,6 @@ static int dcp_desktop_shmem_setup(struct apple_dcp *dcp,
 		&phy_addr);
 	return 0;
 }
-
-VISIBLE_IF_KUNIT void disconnected_hpd_event(struct apple_connector *con);
 
 bool dcp_is_external_h17p(struct apple_dcp *dcp)
 {
@@ -4067,29 +4071,44 @@ void dcp_hdmi_yield_link(struct apple_dcp *dcp)
 		dev_warn(dcp->dev, "HDMI link not released: %d\n", ret);
 }
 
-irqreturn_t dcp_desktop_dp2hdmi_hpd(struct apple_dcp *dcp)
+int dcp_desktop_dp2hdmi_hpd(struct apple_dcp *dcp)
 {
 	struct dptx_port *dptx = &dcp->dptxport[0];
-	bool connected;
+	int connected;
 	int ret;
 
-	msleep(DCP_HDMI_HPD_DEBOUNCE_MS);
+	/* This reading supersedes a connect an earlier one left owed. */
+	dcp->hdmi_desktop_connect = false;
 	connected = gpiod_get_value_cansleep(dcp->hdmi_hpd);
-	dev_dbg(dcp->dev, "DP2HDMI HPD irq, connected:%d after 500 ms\n", connected);
+	if (connected < 0)
+		return connected;
+	dev_dbg(dcp->dev, "DP2HDMI HPD connected:%d\n", connected);
+	/* The latest reading taken, for dcp_hdmi_desktop_connect(). */
+	dcp->hdmi_desktop_low = !connected;
 	if (!connected) {
 		/*
 		 * A yield outlasts HDMI blinks (a monitor reconfiguring its
 		 * inputs drops HPD on all of them): it ends with the Type-C
 		 * display, not with HPD here.
 		 */
-		if (!READ_ONCE(dcp->active_typec_route) && dcp->connector &&
-		    READ_ONCE(dcp->connector->connected)) {
+		if (READ_ONCE(dcp->active_typec_route))
+			return 1;
+		if (dcp->connector && READ_ONCE(dcp->connector->connected)) {
 			dev_info(dcp->dev, "HDMI display unplugged\n");
 			disconnected_hpd_event(dcp->connector);
-			dcp_dptx_disconnect(dcp, 0);
-			dcp_fabric_hdmi_unplugged(dcp);
+			if (dcp->hdmi_reconnect_action == DCP_HDMI_RECONNECT_UNPLUG)
+				dcp->hdmi_reconnect_action = DCP_HDMI_RECONNECT_NONE;
+			ret = dcp_dptx_disconnect(dcp, 0);
+			dcp_fabric_hdmi_unplugged_locked(dcp);
+		} else if (dcp->hdmi_reconnect_action && READ_ONCE(dptx->connected)) {
+			/* The firmware can start port 0 before reporting a sink. */
+			ret = dcp_dptx_disconnect(dcp, 0);
+		} else {
+			return 0;
 		}
-		return IRQ_HANDLED;
+		if (ret && dcp->hdmi_reconnect_action)
+			return ret;
+		return 0;
 	}
 	/*
 	 * The pipeline drives a Type-C display, or is about to: the HDMI
@@ -4098,7 +4117,7 @@ irqreturn_t dcp_desktop_dp2hdmi_hpd(struct apple_dcp *dcp)
 	if (READ_ONCE(dcp->active_typec_route) || READ_ONCE(dcp->hdmi_yielded)) {
 		dev_info(dcp->dev, "HDMI display waits: its pipeline drives a Type-C display\n");
 		dcp_fabric_hybrid_kick(dcp, 1000);
-		return IRQ_HANDLED;
+		return 1;
 	}
 
 	mutex_lock(&dcp->hpd_mutex);
@@ -4110,12 +4129,17 @@ irqreturn_t dcp_desktop_dp2hdmi_hpd(struct apple_dcp *dcp)
 		mutex_unlock(&dcp->hpd_mutex);
 		dev_dbg(dcp->dev, "HDMI cold plug: HPD pulse on the connected port: %d\n",
 			ret);
-		return IRQ_HANDLED;
+		return 1;
 	}
 	mutex_unlock(&dcp->hpd_mutex);
 
-	dcp_dptx_connect(dcp, 0);
-	return IRQ_HANDLED;
+	/*
+	 * The connect waits up to DPTX_CONNECT_TIMEOUT: run it after the fabric
+	 * lock is dropped (dcp_hdmi_desktop_connect()), as other DCPs hotplug
+	 * under that lock.
+	 */
+	dcp->hdmi_desktop_connect = true;
+	return 1;
 }
 
 int dcp_dptx_connect(struct apple_dcp *dcp, u32 port)
@@ -4123,6 +4147,10 @@ int dcp_dptx_connect(struct apple_dcp *dcp, u32 port)
 	struct dcp_fabric_session session = {};
 	int ret;
 
+#if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
+	if (dcp->test_dptx_connect)
+		return dcp->test_dptx_connect(dcp, port);
+#endif
 	ret = dcp_ext_idle_wake(dcp);
 	if (ret)
 		return ret;
@@ -4951,7 +4979,7 @@ out:
 	spin_unlock_irqrestore(&dcp->relink_lock, flags);
 }
 
-VISIBLE_IF_KUNIT void disconnected_hpd_event(struct apple_connector *con)
+void disconnected_hpd_event(struct apple_connector *con)
 {
 	struct platform_device *pdev;
 
@@ -5059,7 +5087,13 @@ static int dcp_dptx_release_locked(struct apple_dcp *dcp, u32 port)
 		 */
 		if (dcp_is_t8132_ext(dcp))
 			iomfb_m4_external_link_gone(dcp);
-		ret = dptxport_release_display_ticket(dcp->dptxport[port].service, ticket);
+#if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
+		if (dcp->test_dptx_release)
+			ret = dcp->test_dptx_release(dcp, port);
+		else
+#endif
+			ret = dptxport_release_display_ticket(dcp->dptxport[port].service,
+							      ticket);
 		/*
 		 * A T8132 dcpext's display is released even if the
 		 * firmware refuses or has not answered in time: the route of a
@@ -5872,8 +5906,9 @@ static void dcp_start_desktop_ext_link(struct apple_dcp *dcp)
 	if (!dptx_service_available(&dcp->dptxport[0]) ||
 	    !(dcp->fixed_phy || dcp->active_typec_route))
 		return;
+	/* An unreadable HPD level defers like a low one: the HPD interrupt connects later. */
 	if (!dcp->active_typec_route && dcp->hdmi_hpd &&
-	    !gpiod_get_value_cansleep(dcp->hdmi_hpd)) {
+	    gpiod_get_value_cansleep(dcp->hdmi_hpd) <= 0) {
 		dev_dbg(dcp->dev, "no HDMI sink at startup: no DPTX link yet\n");
 		return;
 	}
@@ -6772,6 +6807,12 @@ static void dcp_external_audio_init(struct apple_dcp *dcp)
  */
 static void _dcp_poweroff(struct apple_dcp *dcp, bool pipe_unplugged)
 {
+#if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
+	if (dcp->test_poweroff) {
+		dcp->test_poweroff(dcp, pipe_unplugged);
+		return;
+	}
+#endif
 	KUNIT_STATIC_STUB_REDIRECT(_dcp_poweroff, dcp, pipe_unplugged);
 	switch (dcp->fw_compat) {
 	case DCP_FIRMWARE_V_12_3:
@@ -6825,11 +6866,18 @@ static void _dcp_poweroff(struct apple_dcp *dcp, bool pipe_unplugged)
 	dcp_hdr_metadata_forget(dcp);
 }
 
+void dcp_hdmi_poweroff_unplugged(struct apple_dcp *dcp)
+{
+	if (dcp_hdmi_owns_output(dcp) && !READ_ONCE(dcp->dptxport[0].connected))
+		_dcp_poweroff(dcp, false);
+}
+
 static void dcp_resume_enable_irq(void *ctx)
 {
 	struct apple_dcp *dcp = ctx;
 
 	enable_irq(dcp->hdmi_hpd_irq);
+	WRITE_ONCE(dcp->s2r_hdmi_irq_disabled, false);
 }
 
 static void dcp_resume_sample(void *ctx)
@@ -6849,22 +6897,33 @@ static const struct dcp_fabric_resume_ops dcp_resume_ops = {
  */
 static void dcp_fixed_hdmi_reconnect(struct apple_dcp *dcp, bool poweroff_unplugged)
 {
-	bool connected;
+	int hpd;
 	int ret;
 
 	if (dcp_is_typec_output(dcp) || !dcp->hdmi_hpd ||
-	    READ_ONCE(dcp->active_typec_route))
+	    READ_ONCE(dcp->active_typec_route)) {
+		dcp_fabric_set_hdmi_reconnect(dcp, DCP_HDMI_RECONNECT_NONE);
 		return;
+	}
 
 	/* Check HPD before enabling the edge-triggered IRQ. */
-	connected = gpiod_get_value_cansleep(dcp->hdmi_hpd);
-	dev_info(dcp->dev, "%s: DP2HDMI HPD connected:%d\n", __func__, connected);
+	hpd = gpiod_get_value_cansleep(dcp->hdmi_hpd);
+	if (hpd < 0) {
+		enum dcp_hdmi_reconnect_action action = poweroff_unplugged ?
+			DCP_HDMI_RECONNECT_POWEROFF : DCP_HDMI_RECONNECT_UNPLUG;
 
-	if (connected && !READ_ONCE(dcp->hdmi_yielded)) {
+		dev_warn(dcp->dev, "HDMI HPD read failed: %d\n", hpd);
+		dcp_fabric_set_hdmi_reconnect(dcp, action);
+		return;
+	}
+	dcp_fabric_set_hdmi_reconnect(dcp, DCP_HDMI_RECONNECT_NONE);
+	dev_info(dcp->dev, "%s: DP2HDMI HPD connected:%d\n", __func__, hpd);
+
+	if (hpd && !READ_ONCE(dcp->hdmi_yielded)) {
 		ret = dcp_dptx_connect(dcp, 0);
 		if (ret)
 			dev_warn(dcp->dev, "HDMI DPTX connect failed: %d\n", ret);
-	} else if (!connected) {
+	} else if (!hpd) {
 		if (poweroff_unplugged)
 			_dcp_poweroff(dcp, false);
 		else if (dcp->connector)
@@ -6872,38 +6931,109 @@ static void dcp_fixed_hdmi_reconnect(struct apple_dcp *dcp, bool poweroff_unplug
 	}
 }
 
+/* A rise during the firmware release can reach the IRQ while the port still looks live. */
+static void dcp_hdmi_replay_plug(struct apple_dcp *dcp, bool wake)
+{
+	guard(mutex)(&dcp->hdmi_off_lock);
+	if (dcp->hdmi_hpd_irq && !READ_ONCE(dcp->s2r_hdmi_irq_disabled) &&
+	    !READ_ONCE(dcp->dptxport[0].connected) &&
+	    (wake || gpiod_get_value_cansleep(dcp->hdmi_hpd) != 0))
+		irq_wake_thread(dcp->hdmi_hpd_irq, dcp);
+}
+
+/* The first low owns the deadline. A high retires it even if its worker has started. */
+static void dcp_hdmi_off_set_unplug(struct apple_dcp *dcp, bool unplug)
+{
+	lockdep_assert_held(&dcp->hdmi_off_lock);
+	if (unplug == dcp->hdmi_off_unplug_armed)
+		return;
+
+	dcp->hdmi_off_unplug_armed = unplug;
+	if (unplug) {
+		dcp->hdmi_off_unplug_edges = atomic64_read(&dcp->hdmi_hpd_edges);
+		queue_delayed_work(system_freezable_wq, &dcp->hdmi_off_unplug_wq,
+				   msecs_to_jiffies(DCP_HDMI_OFF_UNPLUG_MS));
+	} else {
+		cancel_delayed_work(&dcp->hdmi_off_unplug_wq);
+	}
+}
+
+bool dcp_hdmi_off_hotplug(struct apple_dcp *dcp, bool connected)
+{
+	if (!READ_ONCE(dcp->hdmi_crtc_off))
+		return false;
+
+	guard(mutex)(&dcp->hdmi_off_lock);
+	if (!dcp->hdmi_crtc_off)
+		return false;
+	dcp_hdmi_off_set_unplug(dcp, !connected);
+	return !connected;
+}
+
 /*
  * An HDMI unplug held while the CRTC was off (dcpep_cb_hotplug()): HPD is still low, so the
  * display is gone. Report it as the firmware's unplug would have been.
  */
-static void dcp_hdmi_off_unplug_work(struct work_struct *work)
+static bool dcp_hdmi_off_report_unplug(struct apple_dcp *dcp)
 {
-	struct apple_dcp *dcp = container_of(to_delayed_work(work), struct apple_dcp,
-					     hdmi_off_unplug_wq);
 	struct apple_connector *hdmi;
+	s64 edges;
 	int hpd;
 
 	/* Against dcp_hdmi_off_hold_end(): a wake or a new attachment wins outright. */
 	guard(mutex)(&dcp->hdmi_off_lock);
-	if (!dcp->hdmi_crtc_off || READ_ONCE(dcp->active_typec_route) || !dcp->hdmi_hpd)
-		return;
+	/* A newer low can already have queued its own deadline behind this worker. */
+	if (!dcp->hdmi_off_unplug_armed || delayed_work_pending(&dcp->hdmi_off_unplug_wq))
+		return false;
+	if (!dcp->hdmi_crtc_off || READ_ONCE(dcp->active_typec_route) || !dcp->hdmi_hpd) {
+		dcp->hdmi_off_unplug_armed = false;
+		return false;
+	}
 	hpd = gpiod_get_value_cansleep(dcp->hdmi_hpd);
 	if (hpd < 0) {
 		/* HPD unknown is not HPD high: look again rather than lose the held unplug. */
 		dev_dbg(dcp->dev, "held HDMI unplug: HPD read failed (%d), checking again\n", hpd);
-		queue_delayed_work(system_dfl_wq, &dcp->hdmi_off_unplug_wq,
+		queue_delayed_work(system_freezable_wq, &dcp->hdmi_off_unplug_wq,
 				   msecs_to_jiffies(DCP_HDMI_OFF_RETRY_MS));
-		return;
+		return false;
 	}
+	if (!hpd) {
+		/* Sample the GPIO before checking whether this is still the original low. */
+		smp_rmb();
+		edges = atomic64_read(&dcp->hdmi_hpd_edges);
+		if (edges != dcp->hdmi_off_unplug_edges) {
+			dcp->hdmi_off_unplug_edges = edges;
+			queue_delayed_work(system_freezable_wq, &dcp->hdmi_off_unplug_wq,
+					   msecs_to_jiffies(DCP_HDMI_OFF_UNPLUG_MS));
+			return false;
+		}
+	}
+	dcp->hdmi_off_unplug_armed = false;
 	if (hpd)
-		return;
+		return false;
 	/* The hold belongs to the HDMI attachment, never to whatever dcp->connector is now. */
 	hdmi = dcp->fixed_connector;
 	WRITE_ONCE(dcp->hdmi_crtc_off, false);
 	if (!hdmi)
-		return;
+		return false;
 	dev_info(dcp->dev, "HDMI display unplugged while its CRTC was off\n");
 	disconnected_hpd_event(hdmi);
+	return true;
+}
+
+static void dcp_hdmi_off_unplug_work(struct work_struct *work)
+{
+	struct apple_dcp *dcp = container_of(to_delayed_work(work), struct apple_dcp,
+					     hdmi_off_unplug_wq);
+	s64 edges;
+
+	/* Drop hdmi_off_lock before taking the fabric lock to release the port. */
+	if (dcp_hdmi_off_report_unplug(dcp) && dcp->v27_sleep_transport) {
+		dcp_hdmi_mark_release_retry(dcp);
+		if (dcp_hdmi_qualify_low(dcp, DCP_HDMI_RELEASE_STALE, &edges) &&
+		    dcp_hdmi_release_low(dcp, DCP_HDMI_RELEASE_STALE, edges) > 0)
+			dcp_hdmi_replay_plug(dcp, false);
+	}
 }
 
 /*
@@ -6915,9 +7045,9 @@ void dcp_hdmi_off_hold_end(struct apple_dcp *dcp)
 {
 	if (!dcp->hdmi_off_ready)
 		return;
-	scoped_guard(mutex, &dcp->hdmi_off_lock)
-		WRITE_ONCE(dcp->hdmi_crtc_off, false);
-	cancel_delayed_work(&dcp->hdmi_off_unplug_wq);
+	guard(mutex)(&dcp->hdmi_off_lock);
+	WRITE_ONCE(dcp->hdmi_crtc_off, false);
+	dcp_hdmi_off_set_unplug(dcp, false);
 }
 
 /*
@@ -6929,7 +7059,7 @@ static void dcp_hdmi_off_hold_stop(struct apple_dcp *dcp)
 {
 	if (!dcp->hdmi_off_ready || dcp->hdmi_off_unplug_disabled)
 		return;
-	WRITE_ONCE(dcp->hdmi_crtc_off, false);
+	dcp_hdmi_off_hold_end(dcp);
 	disable_delayed_work_sync(&dcp->hdmi_off_unplug_wq);
 	dcp->hdmi_off_unplug_disabled = true;
 }
@@ -12845,17 +12975,17 @@ static int dcp_s2r_stop_crashed(struct apple_dcp *dcp)
 static void dcp_s2r_hdmi_irq_disable(struct apple_dcp *dcp)
 {
 	if (dcp->hdmi_hpd_irq && !dcp->s2r_hdmi_irq_disabled) {
+		/* Finish any software replay before draining the IRQ thread. */
+		scoped_guard(mutex, &dcp->hdmi_off_lock)
+			WRITE_ONCE(dcp->s2r_hdmi_irq_disabled, true);
 		disable_irq(dcp->hdmi_hpd_irq);
-		dcp->s2r_hdmi_irq_disabled = true;
 	}
 }
 
 static void dcp_s2r_hdmi_irq_enable(struct apple_dcp *dcp)
 {
-	if (dcp->hdmi_hpd_irq && dcp->s2r_hdmi_irq_disabled) {
-		dcp->s2r_hdmi_irq_disabled = false;
+	if (dcp->hdmi_hpd_irq && dcp->s2r_hdmi_irq_disabled)
 		dcp_fabric_run_resume(&dcp_resume_ops, dcp);
-	}
 }
 
 static bool dcp_pmc_interface_configured(struct device *dev)
@@ -14969,7 +15099,9 @@ static int dcp_s2r_pm_register(struct apple_dcp *dcp)
 {
 	int ret;
 
-	if (!dcp_s2r_ext_capable(dcp) && !dcp_j714s_ext(dcp) && !dcp->ext272)
+	/* The sleep controller that selects the v27 transport may probe after this DCP. */
+	if (!dcp_s2r_ext_capable(dcp) && !dcp_j714s_ext(dcp) && !dcp->ext272 &&
+	    !(dcp->v27_sleep_transport && dcp_v27_external(dcp)))
 		return 0;
 	dcp->s2r_pm_nb.notifier_call = dcp_s2r_pm_notify;
 	ret = register_pm_notifier(&dcp->s2r_pm_nb);
@@ -16391,10 +16523,10 @@ static int dcp_platform_suspend(struct device *dev)
 	return 0;
 }
 
-void dcp_hdmi_disconnect(struct apple_dcp *dcp)
+int dcp_hdmi_disconnect(struct apple_dcp *dcp)
 {
 	disconnected_hpd_event(dcp->connector);
-	dcp_dptx_disconnect(dcp, 0);
+	return dcp_dptx_disconnect(dcp, 0);
 }
 
 /*
@@ -16520,7 +16652,7 @@ static int dcp_platform_resume(struct device *dev)
 		return dcp_ext272_resume(dcp);
 
 	if (dcp_v27_sleep_selected(dcp) && dcp_v27_sleep_active(dcp))
-		return dcp_v27_sleep_resume(dcp);
+		return dcp_v27_sleep_resume(dcp, pm_dark_wake());
 	if (dcp_v27_early_held(dcp))
 		return dcp_v27_early_resume(dcp);
 

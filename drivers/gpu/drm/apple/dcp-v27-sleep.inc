@@ -66,7 +66,6 @@ static const bool v27_cycle_disp_rewrite = true;
  */
 
 static void dcp_v27_sessions(struct apple_dcp *dcp, bool open);
-static bool dcp_v27_external(struct apple_dcp *dcp);
 static int dcp_v27_ext_idle_cycle(struct apple_dcp *dcp);
 static int dcp_v27_rtkit_cycle(struct apple_dcp *dcp, unsigned int pause_ms);
 
@@ -510,10 +509,6 @@ static bool dcp_v27_sleep_active(struct apple_dcp *dcp)
 {
 	return dcp->sleep_v27 && dcp->sleep_v27->phase != V27_LIVE;
 }
-static bool dcp_v27_external(struct apple_dcp *dcp)
-{
-	return dcp->hw.external_processor;
-}
 static void dcp_v27_sleep_invalidate(struct apple_dcp *dcp)
 {
 	apple_sleep_display_quiesced(dcp->dev, false);
@@ -553,7 +548,7 @@ static int dcp_v27_step(struct dcp_v27_sleep *s, const char *what, int ret)
  * Returns 1 if a display was released, 0 if there was none, or the error that refuses the
  * sleep.
  */
-static int dcp_v27_ext_release(struct apple_dcp *dcp)
+static int dcp_v27_ext_release(struct apple_dcp *dcp, const s64 *edges)
 {
 	struct apple_connector *con = READ_ONCE(dcp->typec_connector);
 	struct drm_crtc_state *saved = NULL;
@@ -576,7 +571,7 @@ static int dcp_v27_ext_release(struct apple_dcp *dcp)
 	ret = dcp_fabric_sleep_release(dcp, ms);
 	/* No USB-C route: the fixed HDMI output's display goes the same way. */
 	if (!ret)
-		ret = dcp_fabric_hdmi_sleep_release(dcp, ms);
+		ret = dcp_fabric_hdmi_sleep_release(dcp, ms, edges);
 	WRITE_ONCE(dcp->v27_hpd_low_ms, 0);
 	if (ret)
 		dev_info(dcp->dev, "ext %u: unplug: display, audio and HPD off in %lld ms, DP PHY and crossbar off in %lld ms: %d\n",
@@ -588,6 +583,8 @@ static int dcp_v27_ext_release(struct apple_dcp *dcp)
 	}
 	if (!ret)
 		return 0;
+
+	dcp->sleep_v27->ext_torn = true;
 	WRITE_ONCE(dcp->sleep_v27_torn, true);
 	if (!con && READ_ONCE(dcp->sleep_v27_hdmi))
 		con = dcp->fixed_connector;
@@ -646,6 +643,8 @@ static int dcp_v27_ext_quiesce(struct apple_dcp *dcp)
 	ktime_t start = ktime_get(), deadline = ktime_add_ms(start, V27_EXT_QUIET_MS);
 	char what[32] = "";
 	int ret;
+
+	KUNIT_STATIC_STUB_REDIRECT(dcp_v27_ext_quiesce, dcp);
 
 	for (;;) {
 		if (!dcp_v27_ext_busy(dcp, what, sizeof(what))) {
@@ -896,6 +895,43 @@ static void dcp_v27_ext_watch_cancel(void *data)
 	cancel_delayed_work_sync(data);
 }
 
+static void dcp_v27_hdmi_sample(struct apple_dcp *dcp, bool *inconclusive)
+{
+	enum dcp_hdmi_release_scope scope = t6050_ext_sleep ?
+		DCP_HDMI_RELEASE_ALL : DCP_HDMI_RELEASE_CONNECTED;
+	struct apple_connector *hdmi = dcp->fixed_connector;
+	s64 edges;
+	int hpd;
+
+	if (inconclusive)
+		*inconclusive = false;
+	if (!dcp->hdmi_hpd)
+		return;
+
+	scoped_guard(mutex, &dcp->hdmi_off_lock) {
+		hpd = gpiod_get_value_cansleep(dcp->hdmi_hpd);
+		if (hpd > 0) {
+			dcp_hdmi_off_set_unplug(dcp, false);
+		} else if (!hpd && dcp->hdmi_crtc_off && hdmi && READ_ONCE(hdmi->connected) &&
+			   !READ_ONCE(dcp->active_typec_route)) {
+			dcp_hdmi_off_set_unplug(dcp, true);
+			return;
+		}
+	}
+	/* The sample after unmask can distinguish two converter pulses. */
+	if (!hpd) {
+		bool released = dcp_hdmi_qualify_low(dcp, scope, &edges) &&
+				dcp_hdmi_release_low(dcp, scope, edges) > 0;
+
+		if (inconclusive)
+			*inconclusive = !released;
+	} else if (hpd < 0 && inconclusive) {
+		*inconclusive = true;
+	}
+
+	dcp_hdmi_replay_plug(dcp, hpd != 0);
+}
+
 /*
  * The fixed HDMI output's display, released for the sleep (dcp_fabric_hdmi_sleep_release()):
  * its HPD is still high, so no edge brings it back. Set the output up again and connect it
@@ -922,22 +958,26 @@ static bool dcp_v27_hdmi_replug(struct apple_dcp *dcp, bool down)
 static void dcp_v27_ext_replug(struct apple_dcp *dcp, bool wake)
 {
 	struct dcp_v27_sleep *s = dcp->sleep_v27;
+	bool down = READ_ONCE(dcp->crashed) || (s && s->phase == V27_FAILED);
+	bool inconclusive = false;
 	bool hdmi;
 
 	if (!dcp_v27_external(dcp))
 		return;
-	/* A dark wake sleeps again at once: nothing is plugged for it, until a resume or the end. */
-	if (wake && pm_dark_wake()) {
-		if (s)
-			s->ext_dark_owed = true;
-		return;
-	}
-	if (s && wake)
+	if (s)
 		s->ext_dark_owed = false;
 	dcp_fabric_sleep_done(dcp);
-	hdmi = dcp_v27_hdmi_replug(dcp, s && s->phase == V27_FAILED);
+	hdmi = dcp_v27_hdmi_replug(dcp, down);
 	if (s)
 		s->ext_hdmi = hdmi;
+	if (dcp->s2r_hdmi_irq_disabled && !down) {
+		if (!hdmi)
+			dcp_v27_hdmi_sample(dcp, NULL);
+		dcp_s2r_hdmi_irq_enable(dcp);
+		/* Catch either edge between the masked sample and enable_irq(). */
+		dcp_v27_hdmi_sample(dcp, &inconclusive);
+	}
+	dcp_hdmi_s2r_clear_reported(dcp, inconclusive);
 	if (!s || !(wake ? s->ext_wake : s->ext_torn))
 		return;
 	if (wake)
@@ -1367,6 +1407,8 @@ static int dcp_v27_reopen_live(struct apple_dcp *dcp)
 	bool per_call;
 	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_v27_reopen_live, dcp);
+
 	ret = dcp_v27_disp_dart_release(s);
 	if (ret)
 		return ret;
@@ -1699,11 +1741,49 @@ static bool dcp_v27_peer_released(struct apple_dcp *dcp)
 	return !dcp->peer_reserved && !dcp->peer_owner;
 }
 
-static int dcp_v27_sleep_prepare(struct apple_dcp *dcp)
+static int dcp_v27_release_ports(struct apple_dcp *dcp, s64 edges)
+{
+	int hdmi_released = 0;
+	int hpd = 0;
+	int ret;
+
+	if (dcp->hdmi_hpd && !READ_ONCE(dcp->sleep_v27_hdmi)) {
+		hpd = dcp_hdmi_sleep_hpd(dcp, edges);
+		if (hpd < 0)
+			return dcp_v27_refuse(dcp, "HDMI HPD did not stay low");
+		if (hpd && (!t6050_ext_sleep || !dcp->fixed_phy || READ_ONCE(dcp->active_typec_route) ||
+			    !READ_ONCE(dcp->dptxport[0].connected)))
+			return dcp_v27_refuse(dcp, "a cable still connected");
+		/* Service a pulse latched during the drain before taking its link down. */
+		if (hpd && (READ_ONCE(dcp->hdmi_hpd_suppressed) ||
+			    atomic64_read(&dcp->hdmi_hpd_edges) != edges))
+			return dcp_v27_refuse(dcp, "HDMI edge during port release");
+	}
+	if (!t6050_ext_sleep)
+		return 0;
+
+	if (!hpd && dcp->hdmi_hpd) {
+		hdmi_released = dcp_hdmi_release_low(dcp, DCP_HDMI_RELEASE_STALE, edges);
+		if (hdmi_released < 0)
+			return hdmi_released;
+		/* Leave a reported unplug or a changed level to the unmasked handler. */
+		if (!READ_ONCE(dcp->active_typec_route) && READ_ONCE(dcp->dptxport[0].connected))
+			return dcp_v27_refuse(dcp, "a DPTX port still connected");
+	}
+
+	ret = dcp_v27_ext_release(dcp, dcp->hdmi_hpd_irq ? &edges : NULL);
+	if (ret < 0 || (!ret && !hdmi_released))
+		return ret;
+
+	return dcp_v27_step(dcp->sleep_v27, "quiesce", dcp_v27_ext_quiesce(dcp));
+}
+
+static int dcp_v27_prepare_firmware(struct apple_dcp *dcp);
+
+static int dcp_v27_sleep_prepare(struct apple_dcp *dcp, bool *service)
 {
 	struct dcp_v27_sleep *s;
 	unsigned int i;
-	bool soft_first;
 	int ret;
 
 	ret = dcp_ext_idle_suspend(dcp);
@@ -1781,16 +1861,48 @@ static int dcp_v27_sleep_prepare(struct apple_dcp *dcp)
 	} else {
 		cancel_delayed_work_sync(&s->ext_watch);
 	}
-	if (dcp_v27_external(dcp) && t6050_ext_sleep) {
-		ret = dcp_v27_ext_release(dcp);
-		if (ret < 0)
-			return ret;
-		if (ret) {
-			s->ext_torn = true;
-			ret = dcp_v27_step(s, "quiesce", dcp_v27_ext_quiesce(dcp));
-			if (ret)
-				return ret;
+	if (dcp_v27_external(dcp)) {
+		bool dark_reentry = READ_ONCE(dcp->s2r_hdmi_irq_disabled);
+		s64 edges = atomic64_read_acquire(&dcp->hdmi_hpd_edges);
+		bool hdmi_connected;
+
+		if (dcp->hdmi_hpd_irq) {
+			/* Firmware can report an unplug while the IRQ thread drains. */
+			dcp_hdmi_s2r_note_reported(dcp, false);
+			/* Count edges without starting link work while either port settles. */
+			WRITE_ONCE(dcp->hdmi_hpd_suppressed, false);
+			smp_store_release(&dcp->hdmi_hpd_count_only, true);
+			if (dark_reentry) {
+				/* Dark re-entry inherits the mask from the preceding suspend. */
+				enable_irq(dcp->hdmi_hpd_irq);
+				WRITE_ONCE(dcp->s2r_hdmi_irq_disabled, false);
+			} else {
+				synchronize_irq(dcp->hdmi_hpd_irq);
+			}
+			dcp_hdmi_s2r_note_reported(dcp, true);
 		}
+
+		/* A plug thread may have finished connecting port 0 during the drain. */
+		hdmi_connected = !READ_ONCE(dcp->active_typec_route) &&
+				 READ_ONCE(dcp->dptxport[0].connected);
+		ret = dcp_v27_release_ports(dcp, edges);
+		if (dcp->hdmi_hpd_irq) {
+			bool suppressed;
+
+			dcp_s2r_hdmi_irq_disable(dcp);
+			/* The pulse timer can wake the thread even after disable_irq(). */
+			dcp_hdmi_drain_pulse(dcp);
+			WRITE_ONCE(dcp->hdmi_hpd_count_only, false);
+			/* The snapshot may already include an edge that skipped classification. */
+			suppressed = READ_ONCE(dcp->hdmi_hpd_suppressed);
+			WRITE_ONCE(dcp->hdmi_hpd_suppressed, false);
+			if (suppressed || atomic64_read(&dcp->hdmi_hpd_edges) != edges) {
+				*service = hdmi_connected && READ_ONCE(dcp->dptxport[0].connected);
+				return ret ?: dcp_v27_refuse(dcp, "HDMI edge during port release");
+			}
+		}
+		if (ret)
+			return ret;
 	}
 	/* What is still connected after that, or with the release switched off, refuses. */
 	for (i = 0; i < dcp->hw.num_dptx_ports; i++)
@@ -1798,10 +1910,18 @@ static int dcp_v27_sleep_prepare(struct apple_dcp *dcp)
 			return dcp_v27_refuse(dcp, "a DPTX port still connected");
 	if (dcp_v27_external(dcp) && READ_ONCE(dcp->active_typec_route))
 		return dcp_v27_refuse(dcp, "a display route still active");
-	if (dcp_v27_external(dcp) && (READ_ONCE(dcp->typec_cable_connected) ||
-	    (dcp->hdmi_hpd && !READ_ONCE(dcp->sleep_v27_hdmi) &&
-	     gpiod_get_value_cansleep(dcp->hdmi_hpd) > 0)))
-		return dcp_v27_refuse(dcp, "a cable still connected");
+	if (dcp_v27_external(dcp)) {
+		if (READ_ONCE(dcp->typec_cable_connected))
+			return dcp_v27_refuse(dcp, "a cable still connected");
+		if (dcp->hdmi_hpd && !READ_ONCE(dcp->sleep_v27_hdmi)) {
+			int hpd = gpiod_get_value_cansleep(dcp->hdmi_hpd);
+
+			if (hpd < 0)
+				return dcp_v27_refuse(dcp, "HDMI HPD read failed");
+			if (hpd > 0)
+				return dcp_v27_refuse(dcp, "a cable still connected");
+		}
+	}
 	if (dcp_v27_external(dcp) && dcp->crtc) {
 		/* The saved copy is the duplicated state's new state; its old
 		 * state is stale once disable_all has committed.
@@ -1833,6 +1953,18 @@ static int dcp_v27_sleep_prepare(struct apple_dcp *dcp)
 	s->ext_pipe = READ_ONCE(dcp->pipe_enabled_h17p);
 	s->ext_torn |= READ_ONCE(dcp->sleep_v27_torn);
 	s->attempt++;
+	return dcp_v27_prepare_firmware(dcp);
+}
+
+static int dcp_v27_prepare_firmware(struct apple_dcp *dcp)
+{
+	struct dcp_v27_sleep *s = dcp->sleep_v27;
+	unsigned int i;
+	bool soft_first;
+	int ret;
+
+	KUNIT_STATIC_STUB_REDIRECT(dcp_v27_prepare_firmware, dcp);
+
 	ret = dcp_v27_sleep_register(dcp, s);
 	if (ret)
 		return ret;
@@ -1972,11 +2104,12 @@ uncertain:
 
 static int dcp_v27_sleep_suspend(struct apple_dcp *dcp)
 {
+	bool service = false;
 	int ret;
 
 	if (dcp->sleep_v27)
 		dcp->sleep_v27->steps_len = 0;
-	ret = dcp_v27_sleep_prepare(dcp);
+	ret = dcp_v27_sleep_prepare(dcp, &service);
 	/*
 	 * Every external processor's step on one line, "call result@ms", and the internal
 	 * one's when it refuses the sleep: a step's refusal there is otherwise silent.
@@ -1990,8 +2123,11 @@ static int dcp_v27_sleep_suspend(struct apple_dcp *dcp)
 			 dcp->sleep_v27 && dcp->sleep_v27->steps_len ?
 			 dcp->sleep_v27->steps : " refused before its calls", ret);
 	/* A device whose suspend fails gets no resume: its ports are let go here. */
-	if (ret)
+	if (ret) {
 		dcp_v27_ext_replug(dcp, false);
+		if (service)
+			dcp_hdmi_request_service(dcp);
+	}
 	return ret;
 }
 
@@ -2050,15 +2186,18 @@ static int dcp_v27_sleep_restart(struct apple_dcp *dcp)
 	return 0;
 }
 
-static int dcp_v27_sleep_resume(struct apple_dcp *dcp)
+static int dcp_v27_sleep_resume(struct apple_dcp *dcp, bool dark)
 {
 	bool failed_dark = dcp->sleep_v27 && dcp->sleep_v27->ext_failed_dark;
 	int ret = dcp_v27_sleep_restart(dcp);
 
 	if (failed_dark)
 		return ret;
-	/* Also when the restart failed: the port can go to another pipeline. */
-	dcp_v27_ext_replug(dcp, !ret);
+	/* A dark wake leaves both the fabric and fixed HPD held for re-entry. */
+	if (!ret && dark && dcp_v27_external(dcp))
+		dcp->sleep_v27->ext_dark_owed = true;
+	else
+		dcp_v27_ext_replug(dcp, !ret);
 	if (!ret && dcp_ext_idle_capable(dcp))
 		dcp_ext_idle_kick(dcp);
 	return ret;
@@ -2805,7 +2944,7 @@ static bool dcp_v27_sleep_selected(struct apple_dcp *dcp) { return false; }
 static bool dcp_v27_sleep_active(struct apple_dcp *dcp) { return false; }
 static void dcp_v27_sleep_invalidate(struct apple_dcp *dcp) { }
 static int dcp_v27_sleep_suspend(struct apple_dcp *dcp) { return -EOPNOTSUPP; }
-static int dcp_v27_sleep_resume(struct apple_dcp *dcp) { return -EOPNOTSUPP; }
+static int dcp_v27_sleep_resume(struct apple_dcp *dcp, bool dark) { return -EOPNOTSUPP; }
 static bool dcp_v27_ext_idle_capable(struct apple_dcp *dcp) { return false; }
 static int dcp_v27_ext_idle_prepare(struct apple_dcp *dcp) { return -EOPNOTSUPP; }
 static int dcp_v27_ext_idle_off(struct apple_dcp *dcp) { return -EOPNOTSUPP; }
