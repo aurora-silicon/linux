@@ -3627,6 +3627,41 @@ static bool crypt_can_fast_xts(struct crypt_config *cc)
 }
 
 /*
+ * Sub-block XTS repeats IV setup within each device block. On fast ANS2
+ * storage, slow encryption workers can delay the whole direct write.
+ * Reuse the capacity selection from the read pool, including intermediate
+ * tiers. Writes still allocate on the reclaim-capable unbound queue, which
+ * also handles small reads and fallback work.
+ */
+static void crypt_prefer_pcore_queue(struct crypt_config *cc)
+{
+	struct device *dev;
+	cpumask_var_t mask;
+	unsigned int i;
+	int ret;
+
+	if (!cc->nr_pcores || cc->nr_pcores >= num_possible_cpus() ||
+	    !cc->nonrot || cc->sector_size >= bdev_logical_block_size(cc->dev->bdev) ||
+	    test_bit(DM_CRYPT_NO_WRITE_WORKQUEUE, &cc->flags) ||
+	    test_bit(DM_CRYPT_HIGH_PRIORITY, &cc->flags))
+		return;
+
+	for (dev = disk_to_dev(cc->dev->bdev->bd_disk); dev; dev = dev->parent)
+		if (of_device_is_compatible(dev->of_node, "apple,nvme-ans2"))
+			break;
+	if (!dev || !zalloc_cpumask_var(&mask, GFP_KERNEL))
+		return;
+
+	for (i = 0; i < cc->nr_pcores; i++)
+		cpumask_set_cpu(cc->pcore_workers[i].cpu, mask);
+
+	ret = workqueue_set_default_cpumask(cc->crypt_queue, mask);
+	if (ret)
+		DMDEBUG("Keeping existing crypto queue placement (%d)", ret);
+	free_cpumask_var(mask);
+}
+
+/*
  * On heterogeneous CPUs (reported via arch_scale_cpu_capacity()), create one
  * dedicated kthread worker per performance core with a full-capacity
  * uclamp_min floor so bulk decryption stays off efficiency cores
@@ -3950,6 +3985,7 @@ static int crypt_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 	cc->fast_xts = crypt_can_fast_xts(cc);
 	cc->nonrot = !blk_queue_rot(bdev_get_queue(cc->dev->bdev));
 	crypt_init_pcore_workers(cc);
+	crypt_prefer_pcore_queue(cc);
 
 	spin_lock_init(&cc->write_thread_lock);
 	cc->write_tree = RB_ROOT;

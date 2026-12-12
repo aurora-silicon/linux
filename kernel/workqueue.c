@@ -5620,6 +5620,50 @@ int apply_workqueue_attrs(struct workqueue_struct *wq,
 }
 
 /**
+ * workqueue_set_default_cpumask - narrow the initial mask of an unbound queue
+ * @wq: newly allocated non-ordered unbound queue
+ * @mask: preferred subset of possible CPUs
+ *
+ * Preserve priority and affinity scope. Refuse a non-default mask (-EBUSY).
+ * The global unbound mask and CPU hotplug rules still apply. Call before
+ * submitting work. Subsequent sysfs writes can override this preference.
+ *
+ * Context: process context. May sleep.
+ * Return: 0 on success or a negative errno with the queue unchanged.
+ */
+int workqueue_set_default_cpumask(struct workqueue_struct *wq,
+				 const struct cpumask *mask)
+{
+	struct workqueue_attrs *attrs;
+	int ret = -EINVAL;
+
+	if (!(wq->flags & WQ_UNBOUND) || !cpumask_subset(mask, cpu_possible_mask))
+		return ret;
+
+	mutex_lock(&wq_pool_mutex);
+	if (wq->attrs->ordered || !cpumask_intersects(mask, wq_unbound_cpumask))
+		goto out;
+	if (!cpumask_equal(wq->attrs->cpumask, cpu_possible_mask)) {
+		ret = -EBUSY;
+		goto out;
+	}
+
+	attrs = alloc_workqueue_attrs();
+	if (!attrs) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	copy_workqueue_attrs(attrs, wq->attrs);
+	cpumask_copy(attrs->cpumask, mask);
+	ret = apply_workqueue_attrs_locked(wq, attrs);
+	free_workqueue_attrs(attrs);
+out:
+	mutex_unlock(&wq_pool_mutex);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(workqueue_set_default_cpumask);
+
+/**
  * unbound_wq_update_pwq - update a pwq slot for CPU hot[un]plug
  * @wq: the target workqueue
  * @cpu: the CPU to update the pwq slot for

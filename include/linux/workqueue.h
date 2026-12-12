@@ -616,6 +616,8 @@ struct workqueue_attrs *alloc_workqueue_attrs_noprof(void);
 #define alloc_workqueue_attrs(...)	alloc_hooks(alloc_workqueue_attrs_noprof(__VA_ARGS__))
 
 void free_workqueue_attrs(struct workqueue_attrs *attrs);
+int workqueue_set_default_cpumask(struct workqueue_struct *wq,
+				 const struct cpumask *mask);
 int apply_workqueue_attrs(struct workqueue_struct *wq,
 			  const struct workqueue_attrs *attrs);
 extern int workqueue_unbound_housekeeping_update(const struct cpumask *hk);
