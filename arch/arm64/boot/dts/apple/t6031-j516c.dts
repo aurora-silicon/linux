@@ -171,6 +171,30 @@
 	apple,cpu-memory-floor = <0x21 2 0x25 4>;
 };
 
+&dart_ave00 {
+	status = "okay";
+};
+
+&dart_ave01 {
+	status = "okay";
+};
+
+&ave0 {
+	status = "okay";
+};
+
+&dart_ave10 {
+	status = "okay";
+};
+
+&dart_ave11 {
+	status = "okay";
+};
+
+&ave1 {
+	status = "okay";
+};
+
 /*
  * External display on any of the three USB-C ports: dcpext0 is crossbar state 0
  * of each ATC and its DPTX target is the ATC index. The display gate enables it
