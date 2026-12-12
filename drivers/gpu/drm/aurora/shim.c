@@ -637,9 +637,8 @@ struct aurora_mem_chunk {
 
 struct aurora_fw_mem {
 	struct device *dev;
-	/* Every page of the object, in order, and its DMA address. */
+	/* Every page of the object in order, for vmap and CPU writes. */
 	struct page **pages;
-	dma_addr_t *dmas;
 	/* The chunks the pages came in, each freed as allocated. */
 	struct aurora_mem_chunk *chunks;
 	void *cpu;
@@ -667,11 +666,9 @@ void *aurora_shim_mem_new(struct device *dev, size_t nr_pages,
 	m->nr_pages = nr_pages;
 	m->flags = flags;
 	m->pages = kvcalloc(nr_pages, sizeof(*m->pages), GFP_KERNEL);
-	m->dmas = kvcalloc(nr_pages, sizeof(*m->dmas), GFP_KERNEL);
 	m->chunks = kvcalloc(nr_pages, sizeof(*m->chunks), GFP_KERNEL);
-	if (!m->pages || !m->dmas || !m->chunks) {
+	if (!m->pages || !m->chunks) {
 		kvfree(m->chunks);
-		kvfree(m->dmas);
 		kvfree(m->pages);
 		kfree(m);
 		return NULL;
@@ -767,10 +764,8 @@ int aurora_shim_mem_add_chunk(void *handle, unsigned int order)
 	m->chunks[m->nr_chunks++] = (struct aurora_mem_chunk){
 		.page = page, .dma = dma, .order = order,
 	};
-	for (i = 0; i < n; i++) {
+	for (i = 0; i < n; i++)
 		m->pages[m->filled + i] = page + i;
-		m->dmas[m->filled + i] = dma + i * PAGE_SIZE;
-	}
 	m->filled += n;
 	return 0;
 }
@@ -789,8 +784,17 @@ int aurora_shim_mem_finish(void *handle, u64 *pages_out, size_t max_pages,
 	if (!m || !pages_out || !cpu_out || m->filled != m->nr_pages ||
 	    m->nr_pages > max_pages)
 		return -EINVAL;
-	for (i = 0; i < m->nr_pages; i++)
-		pages_out[i] = (u64)m->dmas[i];
+
+	/* Each chunk is one DMA mapping. Expand it directly into the caller's
+	 * page list instead of keeping a second list for the object's lifetime.
+	 */
+	for (i = 0; i < m->nr_chunks; i++) {
+		const struct aurora_mem_chunk *c = &m->chunks[i];
+		size_t j, n = (size_t)1 << c->order;
+
+		for (j = 0; j < n; j++)
+			*pages_out++ = c->dma + j * PAGE_SIZE;
+	}
 	if (m->flags & AURORA_MEM_WC)
 		aurora_shim_dsb_sy();
 	*cpu_out = NULL;
@@ -862,7 +866,6 @@ void aurora_shim_fw_free(void *handle)
 		__free_pages(c->page, c->order);
 	}
 	kvfree(m->chunks);
-	kvfree(m->dmas);
 	kvfree(m->pages);
 	kfree(m);
 	atomic_long_dec(&aurora_mem_live);
