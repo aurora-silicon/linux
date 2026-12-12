@@ -471,28 +471,28 @@ static void macsmc_reboot_test_shutdown_cause(struct kunit *test)
 	kunit_activate_static_stub(test, apple_smc_get_key_info, macsmc_shutdown_test_info);
 	kunit_activate_static_stub(test, apple_smc_read, macsmc_shutdown_test_read);
 
-	KUNIT_EXPECT_EQ(test, macsmc_last_shutdown_cause(&ctx->smc), 0);
+	KUNIT_EXPECT_EQ(test, macsmc_read_mess(&ctx->smc).raw_value, 0);
 	ctx->info.flags = APPLE_SMC_READABLE;
 	ctx->info.size = 1;
 	ctx->info.type_code = _SMC_KEY("si8 ");
-	KUNIT_EXPECT_EQ(test, macsmc_last_shutdown_cause(&ctx->smc), 0);
+	KUNIT_EXPECT_EQ(test, macsmc_read_mess(&ctx->smc).raw_value, 0);
 	ctx->info.type_code = _SMC_KEY("ui8 ");
 	ctx->info.size = 2;
-	KUNIT_EXPECT_EQ(test, macsmc_last_shutdown_cause(&ctx->smc), 0);
+	KUNIT_EXPECT_EQ(test, macsmc_read_mess(&ctx->smc).raw_value, 0);
 	ctx->info.size = 1;
 	ctx->info.flags = APPLE_SMC_WRITABLE;
-	KUNIT_EXPECT_EQ(test, macsmc_last_shutdown_cause(&ctx->smc), 0);
+	KUNIT_EXPECT_EQ(test, macsmc_read_mess(&ctx->smc).raw_value, 0);
 	KUNIT_EXPECT_EQ(test, ctx->reads, 0);
 
 	ctx->info.flags = APPLE_SMC_READABLE;
 	ctx->read_ret = 1;
-	KUNIT_EXPECT_EQ(test, macsmc_last_shutdown_cause(&ctx->smc), 0);
+	KUNIT_EXPECT_EQ(test, macsmc_read_mess(&ctx->smc).raw_value, 0);
 	ctx->cause = 0xfe;
-	KUNIT_EXPECT_EQ(test, macsmc_last_shutdown_cause(&ctx->smc), 0xfe);
+	KUNIT_EXPECT_EQ(test, macsmc_read_mess(&ctx->smc).raw_value, 0xfe);
 	ctx->read_ret = -EIO;
-	KUNIT_EXPECT_EQ(test, macsmc_last_shutdown_cause(&ctx->smc), 0);
+	KUNIT_EXPECT_EQ(test, macsmc_read_mess(&ctx->smc).raw_value, 0);
 	ctx->read_ret = 0;
-	KUNIT_EXPECT_EQ(test, macsmc_last_shutdown_cause(&ctx->smc), 0);
+	KUNIT_EXPECT_EQ(test, macsmc_read_mess(&ctx->smc).raw_value, 0);
 	KUNIT_EXPECT_EQ(test, ctx->reads, 4);
 }
 
