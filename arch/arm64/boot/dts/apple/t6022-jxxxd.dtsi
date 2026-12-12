@@ -284,6 +284,32 @@
 	};
 };
 
+/* Both the Mac Studio and Mac Pro have four PCIe-C ports on die 0. */
+&usb4_3_pcie_tunnel {
+	status = "okay";
+};
+
+&apciec3_dart {
+	status = "okay";
+};
+
+&apciec3 {
+	status = "okay";
+};
+
+&usb4_3_acio {
+	apple,pcie-tunnel = <&usb4_3_pcie_tunnel>;
+};
+
+/* Both Ultra desktops also have the first two ports on die 1. */
+&apciec0_die1 {
+	apple,pciec-kernel-init;
+};
+
+&apciec1_die1 {
+	apple,pciec-kernel-init;
+};
+
 /* Keep die-0 ATC common domains always-on across all T6022 boards. */
 &ps_atc0_common {
 	apple,always-on;
