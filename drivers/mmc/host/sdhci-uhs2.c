@@ -1290,24 +1290,16 @@ static const struct sdhci_ops uhs2_test_ops = {
 	.request_done = uhs2_test_done,
 };
 
-static void uhs2_test_resume(struct kunit *test, unsigned int timing, int error,
-			     u8 expected_reset)
+static struct sdhci_host *uhs2_test_alloc_host(struct kunit *test)
 {
-	const u32 cd_mask = SDHCI_INT_CARD_INSERT | SDHCI_INT_CARD_REMOVE;
-	struct mmc_data data = { .error = error };
-	struct mmc_command cmd = {};
-	struct mmc_request mrq = { .cmd = &cmd, .data = &data };
-	struct uhs2_test_host *mock;
 	struct irq_domain *domain;
 	struct sdhci_host *host;
 	struct device *dev;
-	int ret;
 
 	dev = kunit_device_register(test, "sdhci-uhs2");
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
-	host = sdhci_alloc_host(dev, sizeof(*mock));
+	host = sdhci_alloc_host(dev, sizeof(struct uhs2_test_host));
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, host);
-	mock = sdhci_priv(host);
 	spin_lock_init(&host->lock);
 	host->ops = &uhs2_test_ops;
 	host->thread_irq_fn = sdhci_uhs2_thread_irq;
@@ -1317,6 +1309,20 @@ static void uhs2_test_resume(struct kunit *test, unsigned int timing, int error,
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, domain);
 	host->irq = irq_create_mapping(domain, 0);
 	KUNIT_ASSERT_GT(test, host->irq, 0);
+
+	return host;
+}
+
+static void uhs2_test_resume(struct kunit *test, unsigned int timing, int error,
+			     u8 expected_reset)
+{
+	const u32 cd_mask = SDHCI_INT_CARD_INSERT | SDHCI_INT_CARD_REMOVE;
+	struct mmc_data data = { .error = error };
+	struct mmc_command cmd = {};
+	struct mmc_request mrq = { .cmd = &cmd, .data = &data };
+	struct sdhci_host *host = uhs2_test_alloc_host(test);
+	struct uhs2_test_host *mock = sdhci_priv(host);
+	int ret;
 
 	/* First resume empty, then suspend and resume with media present. */
 	ret = sdhci_resume_host(host);
@@ -1348,6 +1354,36 @@ out:
 	irq_dispose_mapping(host->irq);
 }
 
+static void uhs2_resume_irq_failure(struct kunit *test)
+{
+	struct sdhci_host *host = uhs2_test_alloc_host(test);
+	int irq = host->irq;
+
+	KUNIT_EXPECT_EQ(test, sdhci_resume_host(host), 0);
+	KUNIT_EXPECT_TRUE(test, irq_has_action(irq));
+	KUNIT_EXPECT_EQ(test, sdhci_suspend_host(host), 0);
+
+	/* The bus can fail to find a route before calling sdhci_resume_host(). */
+	host->irq = IRQ_NOTCONNECTED;
+	KUNIT_EXPECT_FALSE(test, host->irq_requested);
+	KUNIT_EXPECT_EQ(test, sdhci_suspend_host(host), 0);
+
+	/* Even a valid route can fail at request_threaded_irq(). */
+	host->irq = irq;
+	irq_set_status_flags(irq, IRQ_NOREQUEST);
+	KUNIT_EXPECT_EQ(test, sdhci_resume_host(host), -EINVAL);
+	irq_clear_status_flags(irq, IRQ_NOREQUEST);
+	KUNIT_EXPECT_FALSE(test, host->irq_requested);
+	KUNIT_EXPECT_FALSE(test, irq_has_action(irq));
+	KUNIT_EXPECT_EQ(test, sdhci_suspend_host(host), 0);
+
+	KUNIT_EXPECT_EQ(test, sdhci_resume_host(host), 0);
+	KUNIT_EXPECT_TRUE(test, irq_has_action(irq));
+	KUNIT_EXPECT_EQ(test, sdhci_suspend_host(host), 0);
+	KUNIT_EXPECT_FALSE(test, irq_has_action(irq));
+	irq_dispose_mapping(irq);
+}
+
 static void uhs2_resume_data_error(struct kunit *test)
 {
 	/* Only the UHS-II thread resets both lines for a data-only error. */
@@ -1366,6 +1402,7 @@ static void uhs2_resume_legacy_card(struct kunit *test)
 }
 
 static struct kunit_case uhs2_resume_cases[] = {
+	KUNIT_CASE(uhs2_resume_irq_failure),
 	KUNIT_CASE(uhs2_resume_data_error),
 	KUNIT_CASE(uhs2_resume_success),
 	KUNIT_CASE(uhs2_resume_legacy_card),
