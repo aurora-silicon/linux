@@ -285,7 +285,9 @@ impl<B: Backend> Queue<B> {
         inputs: &CollectedInputs,
         shared_inputs: Option<&Arc<Inputs>>,
         batch_renders: u16,
-    ) -> Result {
+        doorbells: &mut job::InlineDoorbellGuard<'_, B>,
+        defer_doorbell: bool,
+    ) -> Result<bool> {
         let command = entry.command.as_ref().ok_or(EIO)?;
         let order = entry.order;
         let engine = Engine::of(command);
@@ -601,7 +603,8 @@ impl<B: Backend> Queue<B> {
             scheduler
                 .as_mut()
                 .ok_or(ENODEV)?
-                .enqueue(packet, dependencies, early, publication)?;
+                .enqueue(packet, dependencies, early, publication, doorbells, defer_doorbell)?;
+        let inline_published = fences.inline_published;
         fences.timestamp_waits = inherited_timestamp_waits;
         fences.producers = producer_check;
         self.sequence[index] = order.sequence;
@@ -613,7 +616,7 @@ impl<B: Backend> Queue<B> {
                 .map_err(|_| EIO)?;
         }
         self.frontiers[index].push_within_capacity(order.sequence, fences).map_err(|_| EIO)?;
-        Ok(())
+        Ok(inline_published)
     }
     /// Finish parsing, validation and VM pinning before entering publication, into the
     /// empty `scratch`. Keeping this frame separate bounds the scheduler/ioctl stack depth.
@@ -957,20 +960,46 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
             let collected_inputs = CollectedInputs::collect(outputs.inputs())?;
             let shared_inputs = Inputs::from_collected(&collected_inputs, Some(&self.budget))?;
             let mut work_states = work_states.into_iter();
-            for entry in pending.iter_mut() {
+            let backend = self.backend.clone();
+            let mut doorbells = job::InlineDoorbellGuard::new(&*backend);
+            let mut active_inline_engine: Option<Engine> = None;
+            let total = pending.len();
+            for i in 0..total {
+                let engine = pending[i].command.as_ref().map(Engine::of);
+                if active_inline_engine.is_some() && active_inline_engine != engine {
+                    doorbells.flush()?;
+                    active_inline_engine = None;
+                }
+                let next_same_engine = engine.is_some()
+                    && i + 1 < total
+                    && pending[i + 1].command.as_ref().map(Engine::of) == engine;
+                let defer_doorbell = job::InlineDoorbellGuard::<B>::should_defer(
+                    active_inline_engine,
+                    engine,
+                    next_same_engine,
+                );
                 let guard = guards.next().ok_or(EIO)?;
-                self.enqueue(
+                let inline_published = self.enqueue(
                     id,
-                    entry,
+                    &mut pending[i],
                     guard,
                     &aggregate,
                     work_states.next(),
                     &collected_inputs,
                     shared_inputs.as_ref(),
                     batch_renders,
+                    &mut doorbells,
+                    defer_doorbell,
                 )?;
                 enqueued += 1;
+                if !next_same_engine || !inline_published {
+                    doorbells.flush()?;
+                    active_inline_engine = None;
+                } else {
+                    active_inline_engine = engine;
+                }
             }
+            doorbells.flush()?;
             aggregate.mark_source_enqueued();
             Ok(())
         })();

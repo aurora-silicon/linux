@@ -177,6 +177,18 @@ impl Backend {
     }
 }
 
+impl job::InlineDoorbellBackend for Backend {
+    type InlineDoorbell = super::InlineDoorbell;
+
+    fn begin_inline_doorbells(&self) -> Self::InlineDoorbell {
+        super::InlineDoorbell::new()
+    }
+
+    fn flush_inline_doorbell(&self, doorbells: &mut Self::InlineDoorbell) -> Result {
+        self.flush_inline_doorbell_inner(doorbells)
+    }
+}
+
 impl job::Backend for Backend {
     fn creator_cluster_scheduling(&self) -> bool {
         self.shared.pin_scheduler_cluster()
@@ -973,10 +985,15 @@ impl job::Backend for Backend {
         result.unwrap_or(Decision::Own)
     }
 
-    fn try_early(&self, packet: &Arc<Packet>) -> bool {
+    fn try_early(
+        &self,
+        packet: &Arc<Packet>,
+        doorbells: &mut Self::InlineDoorbell,
+        defer_doorbell: bool,
+    ) -> bool {
         match packet.engine() {
-            Engine::Render => self.try_render_early(packet),
-            Engine::Compute => self.try_compute_early(packet),
+            Engine::Render => self.try_render_early(packet, doorbells, defer_doorbell),
+            Engine::Compute => self.try_compute_early(packet, doorbells, defer_doorbell),
         }
     }
 
