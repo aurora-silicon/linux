@@ -107,8 +107,6 @@ nvbios_vin_parse(struct nvkm_bios *bios, struct nvbios_vin_table *vin)
 
 	cal_type = (flags0 & VIN_FLAGS0_CAL_TYPE_MASK) >>
 		   VIN_FLAGS0_CAL_TYPE_SHIFT;
-	if (!cal_type)
-		cal_type = NVBIOS_VIN_CAL_TYPE_V10;
 
 	vin->version = ver;
 	vin->cal_rev = flags0 & VIN_FLAGS0_CAL_REV_MASK;
@@ -130,9 +128,8 @@ nvbios_vin_parse(struct nvkm_bios *bios, struct nvbios_vin_table *vin)
 		break;
 	}
 	case NVBIOS_VIN_CAL_TYPE_V20:
-		vin->offset = sign_extend32(vin_cal & VIN_CAL_V20_OFFSET_MASK, 6);
-		vin->gain = sign_extend32((vin_cal & VIN_CAL_V20_GAIN_MASK) >>
-					  VIN_CAL_V20_GAIN_SHIFT, 4);
+		vin->offset = vin_cal & VIN_CAL_V20_OFFSET_MASK;
+		vin->gain = (vin_cal & VIN_CAL_V20_GAIN_MASK) >> VIN_CAL_V20_GAIN_SHIFT;
 		break;
 	default:
 		return -EINVAL;
@@ -222,6 +219,8 @@ nvbios_nafll_parse(struct nvkm_bios *bios, struct nvbios_vin_table *vin,
 		if (e->id >= 32 || !e->mdiv || !e->ref_freq_mhz)
 			return -EINVAL;
 
+		if (e->vselect_mode > NVBIOS_NAFLL_VSELECT_SRAM)
+			return -EINVAL;
 		if (e->vin_idx_logic == NVBIOS_VIN_ID_UNDEFINED)
 			return -EINVAL;
 		if (e->vin_idx_sram == NVBIOS_VIN_ID_UNDEFINED &&

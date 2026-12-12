@@ -11,6 +11,11 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 MUTATIONS = {
+    "wrong-cal-format": ("switch (cal_type)", "switch (cal_type + 1)"),
+    "drop-gain-msb": ("vin_cal & VIN_CAL_V20_GAIN_MASK", "vin_cal & 0x780"),
+    "allow-reserved-vselect": ("e->vselect_mode > NVBIOS_NAFLL_VSELECT_SRAM",
+                               "e->vselect_mode > 3"),
+
     "no-range-check": (
         "\tif (!nvbios_range_ok(bios, off, hdr_sz + ent_cnt * ent_sz))\n"
         "\t\treturn -EINVAL;\n",
@@ -66,11 +71,6 @@ typedef int32_t s32;
 
 #define BIT(n) (1U << (n))
 
-static inline s32 sign_extend32(u32 value, int index)
-{
-	u8 shift = 31 - index;
-	return (s32)(value << shift) >> shift;
-}
 
 struct nvkm_bios {
 	u8 *data;
@@ -234,6 +234,22 @@ int main(void)
 	assert(vin.entries[0].flls_shared_mask == BIT(3));
 	assert(vin.entries[1].flls_shared_mask == BIT(3));
 	assert(nafll.entries[1].type == NVBIOS_NAFLL_TYPE_DISABLED);
+
+	/* Calibration selectors differ from the VIN device type IDs. */
+	assert(vin.cal_type == 0);
+	rom[0x200 + 4] = 0x1a;
+	rom[0x200 + 9] = rom[0x200 + 12] = NVBIOS_VIN_TYPE_V20;
+	wr32(rom, 0x200 + 5, (27U << 7) | 65U);
+	assert(nvbios_vin_parse(&bios, &vin) == 0);
+	assert(vin.cal_type == 1 && vin.gain == 27 && vin.offset == 65);
+	assert(vin.slope_uv == 0 && vin.intercept_uv == 0);
+	rom[0x200 + 4] = 0x2a;
+	assert(nvbios_vin_parse(&bios, &vin) == -EINVAL);
+
+	build_valid_rom(rom, sizeof(rom));
+	assert(nvbios_vin_parse(&bios, &vin) == 0);
+	wr16(rom, 0x100 + 6 + 3, 3);
+	assert(nvbios_nafll_parse(&bios, &vin, &nafll) == -EINVAL);
 
 	/* 2. Truncated VIN table rejected */
 	build_valid_rom(rom, sizeof(rom));

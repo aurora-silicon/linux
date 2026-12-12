@@ -213,7 +213,8 @@ ASAHI_TESTS = {
                                    'keep-therm-null-intr'), out()),
     'nouveau-gp10x-nafll-vbios-tests.py': [(out(), PASS)]
         + mutations('--mutate', ('no-range-check',
-                                 'wrong-vin-slope',
+                                 'wrong-cal-format', 'drop-gain-msb',
+                                 'allow-reserved-vselect', 'wrong-vin-slope',
                                  'no-sram-vselect-guard',
                                  'no-shared-mask',
                                  'allow-zero-mdiv',
