@@ -136,14 +136,10 @@
 };
 
 /*
- * On the M4 iMacs (J623, J624), ADT /arm-io/aop-spmi1/stockholm-spmi places
- * the Stockholm NFC controller on aop-spmi1 rather than aop-spmi0 (same USID 9,
- * interrupts 224-230, and VEN on SMC gp0e).
+ * On both M4 iMacs the radio PMU stays on AOP SPMI0. The Stockholm NFC
+ * controller is on AOP SPMI1 with USID 9, interrupts 224-230 and VEN on
+ * SMC gp0e.
  */
-&aop_spmi0 {
-	status = "disabled";
-};
-
 &stockholm {
 	status = "disabled";
 };
