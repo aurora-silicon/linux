@@ -128,8 +128,14 @@ struct hwx_parser {
 	u32 tensors[ANE_H16_SURFACES], refs[ANE_H16_SURFACES];
 	u32 tensor_count, ref_count, segment_count, file_count, section_count;
 	u32 symoff, nsyms, stroff, strsize;
+	/* Line of the check that refused the file, for the caller's log. */
+	u32 fail_at;
 	bool guard, symtab, metadata, note, src_model_note;
 };
+
+/* Note the refusing check; ane_h16_hwx_validate() copies it to @info. */
+#define hwx_fail(p) ((p)->fail_at = (u32)__LINE__, -ENOEXEC)
+#define hwx_invalid(p) do { (p)->fail_at = (u32)__LINE__; goto invalid; } while (0)
 
 static bool hwx_fits(u64 start, u64 length, u64 size)
 {
@@ -167,9 +173,12 @@ static int hwx_range_add(struct hwx_range *ranges, u32 *count, u32 max,
 
 static int hwx_file_add(struct hwx_parser *p, u64 start, u64 size)
 {
+	int ret;
+
 	if (start < p->command_end || !hwx_fits(start, size, p->size))
-		return -ENOEXEC;
-	return hwx_range_add(p->file, &p->file_count, ARRAY_SIZE(p->file), start, size);
+		return hwx_fail(p);
+	ret = hwx_range_add(p->file, &p->file_count, ARRAY_SIZE(p->file), start, size);
+	return ret ? hwx_fail(p) : 0;
 }
 
 static int hwx_segment(struct hwx_parser *p, const u8 *c, u32 length)
@@ -180,7 +189,7 @@ static int hwx_segment(struct hwx_parser *p, const u8 *c, u32 length)
 	bool text, kernel, scratch, surface, guard;
 
 	if (length < 72)
-		return -ENOEXEC;
+		return hwx_fail(p);
 	vm = get_unaligned_le64(c + 24);
 	size = get_unaligned_le64(c + 32);
 	file = get_unaligned_le64(c + 40);
@@ -190,30 +199,30 @@ static int hwx_segment(struct hwx_parser *p, const u8 *c, u32 length)
 	if (nsects > ANE_H16_SECTIONS || length != 72 + nsects * 80 ||
 	    prot != get_unaligned_le32(c + 56) ||
 	    hwx_range_add(p->vm, &p->segment_count, ARRAY_SIZE(p->vm), vm, size))
-		return -ENOEXEC;
+		return hwx_fail(p);
 	text = hwx_name(c + 8, "__TEXT");
 	kernel = hwx_name(c + 8, "__KERN_0");
 	scratch = hwx_name(c + 8, "__DATA");
 	surface = hwx_name(c + 8, "__FVMLIB");
 	guard = hwx_name(c + 8, "__PAGEZERO");
 	if (!text && !kernel && !scratch && !surface && !guard)
-		return -ENOEXEC;
+		return hwx_fail(p);
 	if (guard) {
 		if (p->guard || vm || size != SZ_16K || file || filesz || prot || nsects)
-			return -ENOEXEC;
+			return hwx_fail(p);
 		if (get_unaligned_le32(c + 68) != 4)
-			return -ENOEXEC;
+			return hwx_fail(p);
 		p->guard = true;
 		return 0;
 	}
 	if (surface || scratch) {
 		if (file || filesz || !IS_ALIGNED(vm, SZ_16K) ||
 		    !IS_ALIGNED(size, SZ_16K) || nsects != 1 || size > SZ_256M)
-			return -ENOEXEC;
+			return hwx_fail(p);
 	} else if (!filesz || filesz > size || size > SZ_256M ||
 		   !IS_ALIGNED(vm, SZ_16K) || !IS_ALIGNED(file, SZ_16K) ||
 		   hwx_file_add(p, file, filesz)) {
-		return -ENOEXEC;
+		return hwx_fail(p);
 	}
 	/*
 	 * __TEXT is SG_NORELOC (4) beside a scratch segment in the MobileNet program; Apple's
@@ -224,12 +233,12 @@ static int hwx_segment(struct hwx_parser *p, const u8 *c, u32 length)
 	flags = get_unaligned_le32(c + 68);
 	if (text && p->target->allow_zero_scratch_text_flags) {
 		if (flags != 4 && flags)
-			return -ENOEXEC;
+			return hwx_fail(p);
 	} else if (text && p->target->zero_scratch_text_flags) {
 		if (flags)
-			return -ENOEXEC;
+			return hwx_fail(p);
 	} else if (flags != (surface ? 6 : text ? (p->info.scratch.size ? 4 : 0) : 4)) {
-		return -ENOEXEC;
+		return hwx_fail(p);
 	}
 	if ((text && (prot != 5 || nsects != 2 || p->info.text.size)) ||
 	    (kernel && (p->target->no_kernel_segment || prot != 1 || nsects != 1 ||
@@ -237,7 +246,7 @@ static int hwx_segment(struct hwx_parser *p, const u8 *c, u32 length)
 	    (scratch && (prot != 3 || p->info.scratch.size)) ||
 	    (surface && (prot < 1 || prot > 2 ||
 			 p->info.surface_count == ANE_H16_SURFACES)))
-		return -ENOEXEC;
+		return hwx_fail(p);
 
 	for (i = 0; i < nsects; i++) {
 		const u8 *s = c + 72 + i * 80;
@@ -257,26 +266,26 @@ static int hwx_segment(struct hwx_parser *p, const u8 *c, u32 length)
 		    !IS_ALIGNED(section.vm, 1ULL << alignment) ||
 		    section.vm < vm || !hwx_fits(section.vm - vm, section.size, size) ||
 		    !hwx_zero(s, 68, 80) || section.reloff > p->size)
-			return -ENOEXEC;
+			return hwx_fail(p);
 		for (j = 0; j < p->section_count; j++) {
 			const struct ane_h16_hwx_section *a = &p->sections[j];
 
 			if (section.vm < a->vm + a->size && a->vm < section.vm + section.size)
-				return -ENOEXEC;
+				return hwx_fail(p);
 		}
 		if (surface || scratch) {
 			if (section.offset || section.reloff || section.nreloc || section.vm != vm)
-				return -ENOEXEC;
+				return hwx_fail(p);
 		} else if (section.offset < file ||
 			   !IS_ALIGNED(section.offset, 1ULL << alignment) ||
 			   !hwx_fits(section.offset - file, section.size, filesz) ||
 			   section.offset - file != section.vm - vm) {
-			return -ENOEXEC;
+			return hwx_fail(p);
 		}
 		if (section.nreloc) {
 			if (!task || section.nreloc > ANE_H16_TASK_MAX / 4 ||
 			    hwx_file_add(p, section.reloff, (u64)section.nreloc * 8))
-				return -ENOEXEC;
+				return hwx_fail(p);
 		}
 		if (text) {
 			if (task)
@@ -284,11 +293,11 @@ static int hwx_segment(struct hwx_parser *p, const u8 *c, u32 length)
 			else if (hwx_name(s, "__const"))
 				dest = &p->info.constants;
 			else
-				return -ENOEXEC;
+				return hwx_fail(p);
 		} else if (kernel && hwx_name(s, "__kern_0")) {
 			dest = &p->info.kernel;
 			if (!IS_ALIGNED(section.vm, 64) || section.size > SZ_256M)
-				return -ENOEXEC;
+				return hwx_fail(p);
 		} else if (scratch && hwx_name(s, "__bss")) {
 			dest = &p->info.scratch;
 		} else if (surface && hwx_name(s, prot == 1 ? "__const" : "__data")) {
@@ -298,19 +307,19 @@ static int hwx_segment(struct hwx_parser *p, const u8 *c, u32 length)
 			b->direction = prot;
 			dest = &b->section;
 		} else {
-			return -ENOEXEC;
+			return hwx_fail(p);
 		}
 		if (get_unaligned_le32(s + 64) != (task ?
 		    (section.nreloc ? 0x128 : 0x28) : surface ?
 		    (prot == 1 ? 0x21 : 0x23) : scratch ? 0x25 : 0x26))
-			return -ENOEXEC;
+			return hwx_fail(p);
 		if (dest->size)
-			return -ENOEXEC;
+			return hwx_fail(p);
 		*dest = section;
 		p->sections[p->section_count++] = section;
 	}
 	if (p->info.region_count == ANE_H16_REGIONS)
-		return -ENOEXEC;
+		return hwx_fail(p);
 	p->info.regions[p->info.region_count++] = (struct ane_h16_hwx_region) {
 		.vm = vm,
 		.size = size,
@@ -371,7 +380,7 @@ static u64 hwx_slot_table_base(const struct ane_h16_hwx *info, u32 slot)
  * a region: the coefficients, the scratch or a surface, never the text
  * (slot 0) or an empty slot.
  */
-static int hwx_slot_table_records(const struct hwx_parser *p)
+static int hwx_slot_table_records(struct hwx_parser *p)
 {
 	const u8 *text = p->bytes + p->info.text.offset;
 	const u8 *c = p->bytes + p->info.program_offset;
@@ -393,7 +402,7 @@ static int hwx_slot_table_records(const struct hwx_parser *p)
 			slot = (h >> 23) & 0x3f;
 			if (!(h & BIT(31)) && (h & BIT(29)) &&
 			    (!slot || !ane_h16_hwx_slot_base(&p->info, c, slot)))
-				return -ENOEXEC;
+				return hwx_fail(p);
 		}
 	}
 	return 0;
@@ -432,12 +441,12 @@ static int hwx_program_slot_table(struct hwx_parser *p)
 	    get_unaligned_le32(c + 0x83c) != U32_MAX ||
 	    get_unaligned_le32(c + 0x844) != 0xffff ||
 	    get_unaligned_le32(c + 0x848) != length - 8)
-		return -ENOEXEC;
+		return hwx_fail(p);
 	for (i = 0; i < info->surface_count; i++)
 		work_limit += info->surfaces[i].allocation;
 	if (get_unaligned_le32(c + 0x858) > work_limit ||
 	    get_unaligned_le32(c + length - 16) > work_limit)
-		return -ENOEXEC;
+		return hwx_fail(p);
 	records = get_unaligned_le32(c + 0x860);
 	info->tasks = get_unaligned_le32(c + 0x830);
 
@@ -457,11 +466,15 @@ static int hwx_program_slot_table(struct hwx_parser *p)
 		ret = ane_hx_task_stream_check(p->bytes + info->text.offset, info->text.size,
 					       info->tasks, 0, info->task_header_words,
 					       t->register_valid, &stats);
+		if (ret == -ENOEXEC)
+			p->fail_at = (u32)__LINE__;
 		/* This compiler hint need not equal the encoded record count. */
 		if (!ret && (!records || records > stats.record_limit))
-			ret = -ENOEXEC;
+			ret = hwx_fail(p);
 		if (!ret)
 			ret = hwx_slot_table_records(p);
+	} else {
+		ret = hwx_fail(p);
 	}
 	kfree(expected);
 	return ret;
@@ -508,7 +521,7 @@ static int hwx_program(struct hwx_parser *p)
 	int ret = -ENOEXEC;
 
 	if (length != t->linear && !mixed && !linear_with_perf)
-		return -ENOEXEC;
+		return hwx_fail(p);
 	if (get_unaligned_le32(c + 0xc) != length / 4 - 6 ||
 	    get_unaligned_le64(c + 0x10) != info->text.vm ||
 	    get_unaligned_le64(c + 0x810) != info->text.vm ||
@@ -519,7 +532,7 @@ static int hwx_program(struct hwx_parser *p)
 	    get_unaligned_le32(c + 0x83c) != U32_MAX ||
 	    get_unaligned_le32(c + 0x844) != 0xffff ||
 	    get_unaligned_le32(c + 0x848) != length - 8)
-		return -ENOEXEC;
+		return hwx_fail(p);
 	records = get_unaligned_le32(c + 0x860);
 	info->tasks = get_unaligned_le32(c + 0x830);
 	if (mixed) {
@@ -528,10 +541,10 @@ static int hwx_program(struct hwx_parser *p)
 		if (!info->scratch.size || !usable || usable > info->scratch.size ||
 		    get_unaligned_le64(c + 0x40) != info->scratch.vm ||
 		    get_unaligned_le32(c + 0x880) != usable)
-			return -ENOEXEC;
+			return hwx_fail(p);
 	} else if (info->scratch.size || get_unaligned_le64(c + 0x40) ||
 		   get_unaligned_le32(c + 0x858)) {
-		return -ENOEXEC;
+		return hwx_fail(p);
 	}
 	/*
 	 * BAR slot s takes its base from the qword at +0x10 * (s + 1). The surfaces then the
@@ -546,7 +559,7 @@ static int hwx_program(struct hwx_parser *p)
 
 		if (get_unaligned_le64(c + table + i * 16) != base ||
 		    get_unaligned_le64(c + table + 8 + i * 16))
-			return -ENOEXEC;
+			return hwx_fail(p);
 	}
 	/*
 	 * Work hints scale with tensor size, rather than selecting a format.
@@ -556,7 +569,7 @@ static int hwx_program(struct hwx_parser *p)
 	for (i = 0; i < info->surface_count; i++)
 		work_limit += info->surfaces[i].allocation;
 	if (get_unaligned_le32(c + length - 16) > work_limit)
-		return -ENOEXEC;
+		return hwx_fail(p);
 
 	/* Construct the exact fixed trailer and reserved-space expectation. */
 	expected = kzalloc(length, GFP_KERNEL);
@@ -596,6 +609,8 @@ static int hwx_program(struct hwx_parser *p)
 		ret = ane_hx_task_stream_check(p->bytes + info->text.offset, info->text.size,
 					       info->tasks, prologue, info->task_header_words,
 					       t->register_valid, &stats);
+		if (ret == -ENOEXEC)
+			p->fail_at = (u32)__LINE__;
 		/*
 		 * H15G 10.205 emits a hint of 214 for a 16-task chain with
 		 * room for 152 minimum-sized records and 260 register values.
@@ -604,7 +619,7 @@ static int hwx_program(struct hwx_parser *p)
 		if (!ret) {
 			record_limit = linear_with_perf ? stats.values : stats.record_limit;
 			if (!records || records > record_limit)
-				ret = -ENOEXEC;
+				ret = hwx_fail(p);
 		}
 		/*
 		 * On H16 the final task must end the section: zero padding or
@@ -612,7 +627,9 @@ static int hwx_program(struct hwx_parser *p)
 		 * EXECUTE on the device times out.
 		 */
 		if (!ret && t->require_tight_end && stats.final_end != info->text.size)
-			ret = -ENOEXEC;
+			ret = hwx_fail(p);
+	} else {
+		ret = hwx_fail(p);
 	}
 	kfree(expected);
 	return ret;
@@ -635,17 +652,17 @@ static int hwx_tensor_for(struct hwx_parser *p, u32 index, u32 *used)
 		size_t room;
 
 		if (shortoff >= length)
-			return -ENOEXEC;
+			return hwx_fail(p);
 		room = min_t(size_t, length - shortoff, 8);
 		if (strnlen(c + shortoff, room) == room ||
 		    strncmp(c + shortoff, ref + 0x18, 8))
 			continue;
 		if (match != ANE_H16_SURFACES || (*used & BIT(i)))
-			return -ENOEXEC;
+			return hwx_fail(p);
 		match = i;
 	}
 	if (match == ANE_H16_SURFACES)
-		return -ENOEXEC;
+		return hwx_fail(p);
 	*used |= BIT(match);
 	return match;
 }
@@ -699,10 +716,10 @@ static int hwx_tensor(struct hwx_parser *p, u32 index, u32 tensor)
 	    get_unaligned_le32(c + 0x38) != 1 || !hwx_zero(c, 0x3c, 0x50) ||
 	    get_unaligned_le32(c + 0x78) != 1 || !hwx_zero(c, 0x88, 0xd38) ||
 	    memcmp(c + 0xd38, "main", 5))
-		return -ENOEXEC;
+		return hwx_fail(p);
 	element = hwx_element_size(c);
 	if (!element)
-		return -ENOEXEC;
+		return hwx_fail(p);
 	n = get_unaligned_le32(c + 0x28);
 	channels = get_unaligned_le32(c + 0x2c);
 	height = get_unaligned_le32(c + 0x30);
@@ -717,29 +734,29 @@ static int hwx_tensor(struct hwx_parser *p, u32 index, u32 tensor)
 	    get_unaligned_le64(c + 0x70) != batch ||
 	    get_unaligned_le64(c + 0x80) != batch ||
 	    check_mul_overflow(n, batch, &b->span) || b->span > b->section.size)
-		return -ENOEXEC;
+		return hwx_fail(p);
 	symbol_length = strnlen(c + 0xd3d, min_t(u32, 256, length - 0xd3d));
 	if (!symbol_length || symbol_length == min_t(u32, 256, length - 0xd3d))
-		return -ENOEXEC;
+		return hwx_fail(p);
 	shortoff = get_unaligned_le32(c + 0x7c);
 	if (shortoff != 0xd3d + symbol_length + 1 || shortoff >= length)
-		return -ENOEXEC;
+		return hwx_fail(p);
 	short_length = strnlen(c + shortoff, length - shortoff);
 	if (!short_length || short_length == length - shortoff ||
 	    short_length >= sizeof(b->name) ||
 	    !hwx_zero(c, shortoff + short_length + 1, length))
-		return -ENOEXEC;
+		return hwx_fail(p);
 	memcpy(b->name, c + shortoff, short_length);
 	b->symbol_offset = p->tensors[tensor] + 0xd3d;
 	if (get_unaligned_le64(ref + 8) != 0x18 ||
 	    get_unaligned_le64(ref + 0x10) != b->section.vm ||
 	    memcmp(ref + 0x18, b->name, sizeof(b->name)))
-		return -ENOEXEC;
+		return hwx_fail(p);
 	for (i = 0; i < index; i++)
 		if (!strcmp(b->name, p->info.surfaces[i].name) ||
 		    !strcmp(p->bytes + b->symbol_offset,
 			    p->bytes + p->info.surfaces[i].symbol_offset))
-			return -ENOEXEC;
+			return hwx_fail(p);
 	return 0;
 }
 
@@ -751,7 +768,7 @@ static int hwx_symbols(struct hwx_parser *p)
 	    !p->strsize || p->strsize > SZ_256K ||
 	    hwx_file_add(p, p->symoff, (u64)p->nsyms * 16) ||
 	    hwx_file_add(p, p->stroff, p->strsize) || p->bytes[p->stroff])
-		return -ENOEXEC;
+		return hwx_fail(p);
 	for (i = 0; i < p->nsyms; i++) {
 		const u8 *s = p->bytes + p->symoff + i * 16;
 		u32 strx = get_unaligned_le32(s);
@@ -769,16 +786,16 @@ static int hwx_symbols(struct hwx_parser *p)
 		if (strx >= p->strsize ||
 		    (stab ? s[5] || value :
 			    !s[5] || s[5] > p->section_count || (s[4] & ~1) != 0xe))
-			return -ENOEXEC;
+			return hwx_fail(p);
 		name = p->bytes + p->stroff + strx;
 		if (!*name || strnlen(name, min_t(u32, 256, p->strsize - strx)) ==
 		    min_t(u32, 256, p->strsize - strx))
-			return -ENOEXEC;
+			return hwx_fail(p);
 		for (j = 0; j < i; j++) {
 			u32 previous = get_unaligned_le32(p->bytes + p->symoff + j * 16);
 
 			if (!strcmp(name, p->bytes + p->stroff + previous))
-				return -ENOEXEC;
+				return hwx_fail(p);
 		}
 		if (stab)
 			continue;
@@ -786,7 +803,7 @@ static int hwx_symbols(struct hwx_parser *p)
 		/* H17 places the empty per-core kernel objects (…_ne_N) at the section end. */
 		if (value < section->vm || value - section->vm > section->size ||
 		    (value - section->vm == section->size && !p->target->allow_section_end))
-			return -ENOEXEC;
+			return hwx_fail(p);
 		for (j = 0; j < p->info.surface_count; j++) {
 			const struct ane_h16_hwx_surface *b = &p->info.surfaces[j];
 
@@ -794,11 +811,11 @@ static int hwx_symbols(struct hwx_parser *p)
 				continue;
 			if ((found & BIT(j)) || s[5] != b->section.ordinal ||
 			    value != b->section.vm)
-				return -ENOEXEC;
+				return hwx_fail(p);
 			found |= BIT(j);
 		}
 	}
-	return found == BIT(p->info.surface_count) - 1 ? 0 : -ENOEXEC;
+	return found == BIT(p->info.surface_count) - 1 ? 0 : hwx_fail(p);
 }
 
 /* The stream has already passed the complete structural walk. Clear every
@@ -840,18 +857,20 @@ int ane_h16_hwx_validate(const void *bytes, size_t size, struct ane_h16_hwx *inf
 	unsigned long *seen = NULL;
 	int ret = -ENOEXEC;
 
-	if (!c || !info || size < 32 || size > ANE_H16_HWX_MAX ||
+	if (!info)
+		return -ENOEXEC;
+	if (!c || size < 32 || size > ANE_H16_HWX_MAX ||
 	    get_unaligned_le32(c) != 0xbeefface || get_unaligned_le32(c + 4) != 0x80 ||
 	    get_unaligned_le32(c + 12) != 2 ||
 	    get_unaligned_le32(c + 24) != 0x200000 || get_unaligned_le32(c + 28))
-		return -ENOEXEC;
+		return hwx_fail(info);
 	target = hwx_target(get_unaligned_le32(c + 8));
 	if (!target)
-		return -ENOEXEC;
+		return hwx_fail(info);
 	count = get_unaligned_le32(c + 16);
 	length = get_unaligned_le32(c + 20);
 	if (!count || count > HWX_COMMANDS_MAX || !hwx_fits(32, length, size))
-		return -ENOEXEC;
+		return hwx_fail(info);
 	p = kzalloc_obj(*p);
 	if (!p)
 		return -ENOMEM;
@@ -866,12 +885,12 @@ int ane_h16_hwx_validate(const void *bytes, size_t size, struct ane_h16_hwx *inf
 		u32 cmd, len;
 
 		if (!hwx_fits(pos, 8, p->command_end))
-			goto invalid;
+			hwx_invalid(p);
 		c = p->bytes + pos;
 		cmd = get_unaligned_le32(c);
 		len = get_unaligned_le32(c + 4);
 		if (len < 8 || (len & 7) || !hwx_fits(pos, len, p->command_end))
-			goto invalid;
+			hwx_invalid(p);
 		switch (cmd) {
 		case 0x19:
 			ret = hwx_segment(p, c, len);
@@ -880,7 +899,7 @@ int ane_h16_hwx_validate(const void *bytes, size_t size, struct ane_h16_hwx *inf
 			break;
 		case 2:
 			if (p->symtab || len != 24)
-				goto invalid;
+				hwx_invalid(p);
 			p->symtab = true;
 			p->symoff = get_unaligned_le32(c + 8);
 			p->nsyms = get_unaligned_le32(c + 12);
@@ -889,24 +908,24 @@ int ane_h16_hwx_validate(const void *bytes, size_t size, struct ane_h16_hwx *inf
 			break;
 		case 4:
 			if (len < 16)
-				goto invalid;
+				hwx_invalid(p);
 			if (get_unaligned_le32(c + 8) == 3) {
 				if (p->tensor_count == ANE_H16_SURFACES || len < 0xd48)
-					goto invalid;
+					hwx_invalid(p);
 				p->tensors[p->tensor_count++] = pos;
 			} else if (get_unaligned_le32(c + 8) == 4) {
 				if (p->info.program_offset ||
 				    (len != p->target->linear && len != p->target->mixed &&
 				     len != p->target->linear_with_perf))
-					goto invalid;
+					hwx_invalid(p);
 				p->info.program_offset = pos;
 			} else {
-				goto invalid;
+				hwx_invalid(p);
 			}
 			break;
 		case 0x40:
 			if (len != 32 || p->ref_count == ANE_H16_SURFACES)
-				goto invalid;
+				hwx_invalid(p);
 			p->refs[p->ref_count++] = pos;
 			break;
 		case 8: {
@@ -914,10 +933,10 @@ int ane_h16_hwx_validate(const void *bytes, size_t size, struct ane_h16_hwx *inf
 
 			/* Compiler annotation has no authority over mappings. */
 			if (p->metadata || len > SZ_4K || len == 8)
-				goto invalid;
+				hwx_invalid(p);
 			annotation = strnlen(c + 8, len - 8);
 			if (annotation == len - 8 || !hwx_zero(c, 8 + annotation, len))
-				goto invalid;
+				hwx_invalid(p);
 			p->metadata = true;
 			break;
 		}
@@ -930,12 +949,12 @@ int ane_h16_hwx_validate(const void *bytes, size_t size, struct ane_h16_hwx *inf
 			 */
 			if (!p->target->allow_stabs_note || len < 48 ||
 			    get_unaligned_le64(c + 24) != 40)
-				goto invalid;
+				hwx_invalid(p);
 			if (hwx_name(c + 8, "rt.version")) {
 				if (p->note || len != 48 ||
 				    get_unaligned_le64(c + 32) != 4 ||
 				    !hwx_zero(c, 44, len))
-					goto invalid;
+					hwx_invalid(p);
 				p->note = true;
 			} else if (hwx_name(c + 8, "src model info")) {
 				u64 note_size = get_unaligned_le64(c + 32);
@@ -944,14 +963,14 @@ int ane_h16_hwx_validate(const void *bytes, size_t size, struct ane_h16_hwx *inf
 				    len > SZ_4K ||
 				    !note_size || note_size > len - 40 ||
 				    !hwx_zero(c, 40 + note_size, len))
-					goto invalid;
+					hwx_invalid(p);
 				p->src_model_note = true;
 			} else {
-				goto invalid;
+				hwx_invalid(p);
 			}
 			break;
 		default:
-			goto invalid;
+			hwx_invalid(p);
 		}
 		pos += len;
 	}
@@ -959,7 +978,7 @@ int ane_h16_hwx_validate(const void *bytes, size_t size, struct ane_h16_hwx *inf
 	    !p->info.text.size || !p->info.constants.size ||
 	    p->info.surface_count < 2 || p->ref_count != p->info.surface_count ||
 	    p->tensor_count != p->info.surface_count)
-		goto invalid;
+		hwx_invalid(p);
 	for (i = 0, outputs = 0, used = 0; i < p->info.surface_count; i++) {
 		/* Surfaces stay in segment order: inputs and exactly one output. */
 		outputs += p->info.surfaces[i].direction == 2;
@@ -971,7 +990,7 @@ int ane_h16_hwx_validate(const void *bytes, size_t size, struct ane_h16_hwx *inf
 			goto out;
 	}
 	if (outputs != 1)
-		goto invalid;
+		hwx_invalid(p);
 	ret = hwx_program(p);
 	if (ret)
 		goto out;
@@ -991,14 +1010,18 @@ int ane_h16_hwx_validate(const void *bytes, size_t size, struct ane_h16_hwx *inf
 					   p->info.text.nreloc, p->info.kernel.ordinal,
 					   p->info.kernel.vm, p->info.kernel.size,
 					   seen, p->info.text.size / 4);
+	if (ret == -ENOEXEC)
+		p->fail_at = (u32)__LINE__;
 	if (!ret && p->info.text.nreloc && !hwx_relocations_in_payload(p, seen))
-		ret = -ENOEXEC;
+		ret = hwx_fail(p);
 	if (!ret)
 		*info = p->info;
 	goto out;
 invalid:
 	ret = -ENOEXEC;
 out:
+	if (ret == -ENOEXEC)
+		info->fail_at = p->fail_at;
 	bitmap_free(seen);
 	kfree(p);
 	return ret;
@@ -1012,6 +1035,7 @@ static int hwx_snapshot_finish(struct ane_h16_hwx_snapshot *copy,
 
 	ret = ane_h16_hwx_validate(copy->bytes, copy->size, &copy->info);
 	if (ret) {
+		snapshot->info.fail_at = copy->info.fail_at;
 		kvfree(copy->bytes);
 		return ret;
 	}

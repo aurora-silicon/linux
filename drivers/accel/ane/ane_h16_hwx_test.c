@@ -460,8 +460,11 @@ static void hwx_symbols_test(struct kunit *test)
 	f->bytes[f->symbols + 5] = 0;
 	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), -ENOEXEC);
 	f->bytes[f->symbols + 5] = 1;
+	/* A valid symbol with a different name leaves one surface uncovered. */
 	f->bytes[f->strings + 1] = 'X';
+	info.fail_at = 0;
 	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), -ENOEXEC);
+	KUNIT_EXPECT_NE(test, info.fail_at, 0U);
 }
 
 static void hwx_relocations_test(struct kunit *test)
@@ -492,7 +495,15 @@ static void hwx_snapshot_test(struct kunit *test)
 	struct ane_h16_hwx_snapshot snapshot = {};
 
 	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, NULL), -ENOEXEC);
+	f->bytes[0] ^= 1;
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_snapshot_create(f->bytes, f->size, &snapshot),
+			-ENOEXEC);
+	KUNIT_EXPECT_NULL(test, snapshot.bytes);
+	KUNIT_EXPECT_NE(test, snapshot.info.fail_at, 0U);
+	f->bytes[0] ^= 1;
 	KUNIT_ASSERT_EQ(test, ane_h16_hwx_snapshot_create(f->bytes, f->size, &snapshot), 0);
+	KUNIT_EXPECT_EQ(test, snapshot.info.fail_at, 0U);
 	f->bytes[f->tensor[0] + 0x24] = 0;
 	KUNIT_EXPECT_EQ(test, ane_h16_hwx_snapshot_check(&snapshot), 0);
 	/* Even padding and original command bytes are covered by the digest. */
@@ -670,6 +681,8 @@ static void hwx_import_bounds_test(struct kunit *test)
 	int ret;
 
 	KUNIT_ASSERT_NOT_NULL(test, f);
+	/* The valid-size case faults on a user address, including under UML. */
+	KUNIT_ASSERT_EQ(test, kunit_attach_mm(), 0);
 	ret = ane_h16_hwx_snapshot_from_user(invalid, U64_MAX, &snapshot);
 	KUNIT_EXPECT_EQ(test, ret, -EINVAL);
 	KUNIT_EXPECT_EQ(test, ane_h16_hwx_snapshot_from_user(invalid, 31, &snapshot), -EINVAL);
