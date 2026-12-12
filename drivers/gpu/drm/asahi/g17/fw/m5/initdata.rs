@@ -1555,7 +1555,14 @@ pub(crate) const COMMON26_STATUS_CONFIG_BANDS: &[LayoutBand] = &[
 /// InitData captured from macOS 27.2 on a J716s shows the link pointer at 0x788 (the word at
 /// 0x778, where 26A428 keeps it, is null) and the link word 1 at 0x784; the submission-history
 /// offsets follow from the same +0x10 tail shift and remain inferred.
+///
+/// Keep the complete layout for the host ABI check, including the inferred positions of
+/// body fields. Only the final band is a relocation rule for the policy-derived encoder.
 pub(crate) const M5_26B123_STATUS_CONFIG_BANDS: &[LayoutBand] = &[
+    band(0x000, 0x5dc, 0, Evidence::Inferred),
+    band(0x5dc, 0x608, 0x4, Evidence::Inferred),
+    band(0x608, 0x638, 0x8, Evidence::Inferred),
+    band(0x638, 0x664, 0xc, Evidence::Inferred),
     band(0x664, M5_STATUS_CONFIG_SIZE, 0x10, Evidence::Inferred),
 ];
 
@@ -2461,7 +2468,8 @@ pub(crate) const M5_26A428_STATUS_CONFIG: M5StatusConfigMap = M5StatusConfigMap 
 
 pub(crate) const M5_26B123_STATUS_CONFIG: M5StatusConfigMap = M5StatusConfigMap {
     size: M5_26B123_STATUS_CONFIG_SIZE,
-    bands: M5_26B123_STATUS_CONFIG_BANDS,
+    // Only the tail uses the old offsets. The policy supplies the body.
+    bands: M5_26B123_STATUS_CONFIG_BANDS.last_chunk::<1>().unwrap(),
     derived_words: Some(&M5_26B123_STATUS_CONFIG_WORDS),
     words_by_core: &[(M5_CORE_TYPE_G17D, M5_26B123_STATUS_CONFIG_WORDS_G17D)],
 };
@@ -5560,6 +5568,7 @@ mod status_config_tests {
 
     #[test]
     fn v26b123_primary_status_b_skips_legacy_words_and_trims_body_bands() {
+        assert_eq!(M5_26B123_STATUS_CONFIG.bands.len(), 1);
         assert_eq!(M5_26B123_STATUS_CONFIG.relocate(0x604), None);
         assert_eq!(M5_26B123_STATUS_CONFIG.relocate(M5_STATUS_CONFIG_HISTORY), Some(0x74c));
         assert_eq!(M5_26B123_STATUS_CONFIG.relocate(M5_STATUS_CONFIG_LINK_WORD), Some(0x784));
