@@ -3,8 +3,8 @@
 """Compile the production G17 application-context choice and the queue creator's wait.
 
 A returned context is handed to a new owner only once no queue record names it and the
-firmware passed its fence; until then the creator waits, bounded, and is then refused.
-The mutations restore the reuse of a waiting context and remove the bound.
+firmware has passed its fence. The creator polls for a pending fence and refuses at
+once if every free context still has a hold.
 """
 import argparse
 from pathlib import Path
@@ -14,7 +14,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 DRIVER = ROOT / 'drivers/gpu/drm/asahi'
-MUTATIONS = ('take-waiting', 'ignore-holds', 'wait-past-deadline')
+MUTATIONS = ('take-waiting', 'ignore-holds', 'poll-held', 'wait-past-deadline')
 
 
 def item(source, signature):
@@ -137,7 +137,7 @@ fn a_context_named_by_an_installed_record_is_not_handed_out() {
     for _ in 0..8 {
         contexts.control_record();
     }
-    assert_eq!(contexts.room(), ContextRoom::Waiting);
+    assert_eq!(contexts.room(), ContextRoom::Held);
     assert_eq!(contexts.create(), None);
     // The channel's next owner replaces the record; the firmware has not shown progress.
     contexts.drop_hold(exited);
@@ -150,13 +150,34 @@ fn a_context_named_by_an_installed_record_is_not_handed_out() {
 }
 
 #[test]
+fn shared_context_waits_for_every_record_and_the_last_fence() {
+    let mut contexts = Contexts::new();
+    let id = contexts.fill()[4];
+    // Two logical queues share the root but each has its own record hold.
+    contexts.hold(id);
+    assert_eq!(contexts.room(), ContextRoom::Full);
+    // The last sharer leaves. Both records still name the returned context.
+    contexts.release(id);
+    contexts.drop_hold(id);
+    contexts.control_record();
+    assert_eq!(contexts.room(), ContextRoom::Held);
+    assert_eq!(contexts.create(), None);
+    // Progress past the first fence cannot satisfy the second one.
+    contexts.drop_hold(id);
+    assert_eq!(contexts.room(), ContextRoom::Waiting);
+    assert_eq!(contexts.create(), None);
+    contexts.control_record();
+    assert_eq!(contexts.create(), Some(id));
+}
+
+#[test]
 fn a_fenced_context_waits_for_the_next_control_record() {
     let mut contexts = Contexts::new();
     let ids = contexts.fill();
     let closed = ids[3];
     contexts.control_record();
     contexts.release(closed);
-    assert_eq!(contexts.room(), ContextRoom::Waiting, "its own record still names it");
+    assert_eq!(contexts.room(), ContextRoom::Held, "its own record still names it");
     contexts.drop_hold(closed);
     assert_eq!(contexts.room(), ContextRoom::Waiting, "the firmware showed no progress since");
     contexts.control_record();
@@ -179,7 +200,7 @@ fn a_ready_context_is_taken_before_a_waiting_one_oldest_first() {
     assert_eq!(contexts.room(), ContextRoom::Waiting);
     contexts.control_record();
     assert_eq!(contexts.create(), Some(second));
-    assert_eq!(contexts.room(), ContextRoom::Waiting);
+    assert_eq!(contexts.room(), ContextRoom::Held);
     contexts.drop_hold(held);
     contexts.control_record();
     assert_eq!(contexts.create(), Some(held));
@@ -201,8 +222,9 @@ fn the_creator_waits_bounded_then_is_refused() {
     use runtime::{context_wait_ms, RETAINED_CONTEXT_WAIT_NS, WAITING_CONTEXT_POLL_MS};
     let bound_ms = (RETAINED_CONTEXT_WAIT_NS / 1_000_000) as u32;
     assert!(WAITING_CONTEXT_POLL_MS > 0 && WAITING_CONTEXT_POLL_MS < bound_ms);
-    // Waiting contexts become ready without a notification: poll, whatever is closing.
     for closing in [0, 3] {
+        // Only a fence can clear on control ring progress alone.
+        assert_eq!(context_wait_ms(ContextRoom::Held, closing, 0), None);
         assert_eq!(context_wait_ms(ContextRoom::Waiting, closing, 0), Some(WAITING_CONTEXT_POLL_MS));
         assert_eq!(
             context_wait_ms(ContextRoom::Waiting, closing, RETAINED_CONTEXT_WAIT_NS - 2_500_000),
@@ -262,7 +284,8 @@ def main():
         'if let Some((execution, share)) = joined {',
         '.new_execution_context(vm, witnessed)',
         'let Some(wait_ms) = context_wait_ms(room, closing, waited) else {',
-        'return Err(super::capacity::refused(super::capacity::Site::ExecutionContexts));',
+        'let error = super::capacity::refused(super::capacity::Site::ExecutionContexts);',
+        'return Err(if room == crate::mmu::ContextRoom::Held { EBUSY } else { error });',
         'shared.queues.block(*observed, wait_ms, true)?;',
     )]
     assert order == sorted(order), order
@@ -279,13 +302,15 @@ def main():
     assert 'pub(super) const TIMEOUT_MS: kernel::time::Msecs = super::timeout::POLL_MS;' in job
     poll_ms = re.search(r'pub\(crate\) const POLL_MS: u32 = (\d+);', timeout).group(1)
 
-    shared = item(mmu, 'fn effective_fences(&self)') + '\n' + item(mmu, 'fn context_room(&self, witnessed: u64)')
-    choice = item(mmu, 'fn context_room(free: u64')
+    shared = item(mmu, 'fn context_room(&self, witnessed: u64)')
+    choice = item(mmu, 'fn context_room(\n')
     wait = item(runtime, 'fn context_wait_ms(')
     if args.mutation == 'take-waiting':
         choice = swap(choice, 'Some((_, false)) => ContextRoom::Waiting,', 'Some((id, false)) => ContextRoom::Ready(id),')
     if args.mutation == 'ignore-holds':
-        shared = swap(shared, 'if holds != 0 {', 'if false && holds != 0 {')
+        choice = swap(choice, '&& holds[id] == 0', '')
+    if args.mutation == 'poll-held':
+        wait = swap(wait, 'ContextRoom::Held => None,', 'ContextRoom::Held => Some(WAITING_CONTEXT_POLL_MS),')
     if args.mutation == 'wait-past-deadline':
         wait = swap(wait, 'if waited_ns >= RETAINED_CONTEXT_WAIT_NS {', 'if false {')
         wait = swap(wait, '(RETAINED_CONTEXT_WAIT_NS - waited_ns)', 'RETAINED_CONTEXT_WAIT_NS.saturating_sub(waited_ns)')

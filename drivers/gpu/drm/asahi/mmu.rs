@@ -2415,7 +2415,7 @@ struct UatShared {
     /// Firmware-visible records still naming each context (see [`ContextHold`]).
     context_holds: [u32; UAT_NUM_CTX],
     context_clock: u64,
-    /// Queue creations that found every free context still held or waiting for its fence.
+    /// Queue creations that waited for a context fence.
     context_fence_waits: u64,
     /// Firmware-observed incarnations of application roots installed by the VM slot allocator.
     binding_generations: [u64; UAT_NUM_CTX],
@@ -2446,23 +2446,13 @@ impl UatShared {
         self.user_upper.as_ref().map(UatPageTable::ttb)
     }
 
-    /// Context fences with every held context waiting indefinitely.
-    fn effective_fences(&self) -> [u64; UAT_NUM_CTX] {
-        let mut fences = self.context_fences;
-        for (fence, holds) in fences.iter_mut().zip(self.context_holds) {
-            if holds != 0 {
-                *fence = u64::MAX;
-            }
-        }
-        fences
-    }
-
     /// What a new owner finds among the application contexts (see [`context_room`]).
     fn context_room(&self, witnessed: u64) -> ContextRoom {
         context_room(
             !self.execution_contexts & EXECUTION_CONTEXT_MASK,
             &self.context_returns,
-            &self.effective_fences(),
+            &self.context_fences,
+            &self.context_holds,
             witnessed,
         )
     }
@@ -5425,13 +5415,15 @@ impl Uat {
     }
 
     /// Free application contexts still held or waiting for firmware progress `witnessed`,
-    /// and the queue creations that found only such contexts.
+    /// and the queue creations that waited for a fence.
     pub(crate) fn execution_contexts_fenced(&self, witnessed: u64) -> (u32, u64) {
         let inner = self.inner.lock();
         let free = !inner.execution_contexts & EXECUTION_CONTEXT_MASK;
-        let fences = inner.effective_fences();
         let waiting = (0..UAT_NUM_CTX)
-            .filter(|&id| free & (1u64 << id) != 0 && fences[id] > witnessed)
+            .filter(|&id| {
+                free & (1u64 << id) != 0
+                    && (inner.context_holds[id] != 0 || inner.context_fences[id] > witnessed)
+            })
             .count() as u32;
         (waiting, inner.context_fence_waits)
     }
@@ -5444,7 +5436,7 @@ impl Uat {
         self.inner.lock().context_room(witnessed)
     }
 
-    /// Counts a queue creation that found every free context still held or fenced.
+    /// Counts a queue creation that waited for a fence.
     pub(crate) fn note_execution_context_wait(&self) {
         self.inner.lock().context_fence_waits += 1;
     }
@@ -5455,20 +5447,28 @@ impl Uat {
 pub(crate) enum ContextRoom {
     /// This context is free, no record names it and the firmware passed its fence.
     Ready(usize),
-    /// Contexts are free, but each is still named by a record or waits for its fence.
+    /// No context is ready, but at least one needs only firmware progress.
     Waiting,
+    /// Every free context is still named by a record.
+    Held,
     /// No context is free.
     Full,
 }
 
-/// Chooses the application context a new owner may take among the `free` ones: the one
-/// returned longest ago whose fence `witnessed` meets. `fences` are the effective ones, a
-/// held context waiting indefinitely. A context that still waits is never chosen.
-fn context_room(free: u64, returns: &[u64], fences: &[u64], witnessed: u64) -> ContextRoom {
-    let candidates = (0..UAT_NUM_CTX).filter(|&id| free & (1u64 << id) != 0);
+/// Choose the oldest returned context whose fence has passed. No amount of control
+/// ring progress alone can release a record's hold, so exclude those contexts first.
+fn context_room(
+    free: u64,
+    returns: &[u64],
+    fences: &[u64],
+    holds: &[u32],
+    witnessed: u64,
+) -> ContextRoom {
+    let candidates = (0..UAT_NUM_CTX).filter(|&id| free & (1u64 << id) != 0 && holds[id] == 0);
     match pick_returned(candidates, returns, fences, witnessed) {
         Some((id, true)) => ContextRoom::Ready(id),
         Some((_, false)) => ContextRoom::Waiting,
+        None if free != 0 => ContextRoom::Held,
         None => ContextRoom::Full,
     }
 }
@@ -5550,20 +5550,22 @@ mod execution_context_tests {
     fn a_waiting_context_is_never_handed_out() {
         let returns = [0; UAT_NUM_CTX];
         let mut fences = [0; UAT_NUM_CTX];
+        let mut holds = [0; UAT_NUM_CTX];
         let only = (1u64 << 7) | (1u64 << 9);
-        assert_eq!(context_room(0, &returns, &fences, 0), ContextRoom::Full);
+        assert_eq!(context_room(0, &returns, &fences, &holds, 0), ContextRoom::Full);
         // Context 7 is still named by a queue record, context 9 waits for its fence.
-        fences[7] = u64::MAX;
+        holds[7] = 1;
         fences[9] = 12;
-        assert_eq!(context_room(only, &returns, &fences, 11), ContextRoom::Waiting);
-        assert_eq!(context_room(1 << 7, &returns, &fences, u64::MAX - 1), ContextRoom::Waiting);
+        assert_eq!(context_room(only, &returns, &fences, &holds, 11), ContextRoom::Waiting);
+        assert_eq!(context_room(1 << 7, &returns, &fences, &holds, u64::MAX), ContextRoom::Held);
         // The firmware passed context 9's fence; the held one stays out however long it waits.
-        assert_eq!(context_room(only, &returns, &fences, 12), ContextRoom::Ready(9));
-        assert_eq!(context_room(1 << 7, &returns, &fences, 12), ContextRoom::Waiting);
+        assert_eq!(context_room(only, &returns, &fences, &holds, 12), ContextRoom::Ready(9));
+        assert_eq!(context_room(1 << 7, &returns, &fences, &holds, 12), ContextRoom::Held);
         // Its last record went with firmware progress 20 pending.
+        holds[7] = 0;
         fences[7] = 21;
-        assert_eq!(context_room(1 << 7, &returns, &fences, 20), ContextRoom::Waiting);
-        assert_eq!(context_room(1 << 7, &returns, &fences, 21), ContextRoom::Ready(7));
+        assert_eq!(context_room(1 << 7, &returns, &fences, &holds, 20), ContextRoom::Waiting);
+        assert_eq!(context_room(1 << 7, &returns, &fences, &holds, 21), ContextRoom::Ready(7));
     }
 }
 

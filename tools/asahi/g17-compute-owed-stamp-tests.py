@@ -52,6 +52,8 @@ def line(source, prefix):
 def fixture():
     retirement = (G17 / 'queue/compute/retirement.rs').read_text()
     compute = (G17 / 'queue/compute.rs').read_text()
+    superseded = item(compute, 'struct Superseded<').replace('crate::g17::context::FirmwarePages', '()')
+    superseded += '\n' + item(compute, 'impl<P> Superseded<P>')
     exit = (G17 / 'queue/compute/exit.rs').read_text()
     control = (G17 / 'runtime/compute_control.rs').read_text()
     timeout = (G17 / 'timeout.rs').read_text()
@@ -250,6 +252,7 @@ impl Graph {
     fn cursors(&self) -> Result<Cursors> { Ok(self.cursors.get()) }
 }
 pub struct Previous { publication: Option<(u64, u64)> }
+''' + superseded + r'''
 
 ''' + item(compute, 'struct Fifo<T> {') + '\n' + item(compute, 'impl<T> Fifo<T> {') + '\n' + item(compute, 'struct Active {') + r'''
 
@@ -267,6 +270,7 @@ pub struct Queue {
     retire_pending: bool,
     last_end: u64,
     previous: Option<Previous>,
+    superseded: Option<Superseded>,
     submitted: u32,
     retirement_ready: bool,
     released: bool,
@@ -366,7 +370,7 @@ mod owed {
             quarantined: false, quarantine_error: None, failure_status_pending: false,
             retirement_proved: false, retired_by_teardown: false, spared_quarantine: false,
             spared_deferred: false, awaiting_witness: false, retire_pending: false, last_end: 0,
-            previous: None, submitted: 0, retirement_ready: true, released: false, owner: Some(OWNER),
+            previous: None, superseded: None, submitted: 0, retirement_ready: true, released: false, owner: Some(OWNER),
             released_at: 0, heavy_run: 0, terminal: None, fault_stamp: None, timed_out_at: 0,
             exit: None, channel_index: 0, pending_failed: KVec(Vec::new()), newest_work: None,
         }
@@ -754,6 +758,7 @@ mod owed {
     fn after_a_rebind_its_first_publication_stays_the_one_that_retired_first() {
         let mut q = queue(false);
         q.previous = Some(Previous { publication: Some((0x10, EPOCH)) });
+        q.superseded = Some(Superseded { _pages: (), published: true });
         let p1 = publish(&mut q, 0x10, true);
         let p2 = publish(&mut q, 0x11, true);
         record(&mut q, &p1, [100, 200]);
@@ -765,10 +770,11 @@ mod owed {
         with_queue(&b, |q| {
             assert!(!q.quarantined, "a command behind the held first publication retires");
             assert!(q.previous.is_some(), "the previous binding stays until the stamp");
+            assert!(q.superseded.is_some(), "the previous owner's pages stay until the stamp");
             q.graph.stamp.set(stamp_of(0x11));
         });
         scan(&b);
-        with_queue(&b, |q| assert!(q.previous.is_none() && q.active.len == 0));
+        with_queue(&b, |q| assert!(q.previous.is_none() && q.superseded.is_none() && q.active.len == 0));
         // Another command retiring first still fails the queue.
         let mut q = queue(false);
         q.previous = Some(Previous { publication: Some((0x99, EPOCH)) });

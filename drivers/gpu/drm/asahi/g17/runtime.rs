@@ -41,11 +41,9 @@ const WAITING_CONTEXT_POLL_MS: u32 = 10;
 /// How long a queue creator that found no application context to take blocks before it
 /// looks again, `waited_ns` after it started; `None` refuses the queue.
 ///
-/// Without a free context the creator waits for the `closing` queues, whose contexts return
-/// with a notification. A free context that is still named by a queue record, or whose fence
-/// the firmware has not passed, is never taken (`mmu::ContextHold`): it becomes ready when
-/// the record is replaced and the firmware consumes its next control record, neither of
-/// which notifies, so the creator polls.
+/// Without a free context the creator waits for closing queues to notify it. Poll only
+/// when a fence can clear without a notification. A retained record may need a new
+/// owner to publish before it drops its hold, so waiting for it here can stall creation.
 fn context_wait_ms(room: crate::mmu::ContextRoom, closing: u32, waited_ns: u64) -> Option<u32> {
     if waited_ns >= RETAINED_CONTEXT_WAIT_NS {
         return None;
@@ -53,6 +51,7 @@ fn context_wait_ms(room: crate::mmu::ContextRoom, closing: u32, waited_ns: u64) 
     let left = (RETAINED_CONTEXT_WAIT_NS - waited_ns).div_ceil(1_000_000) as u32;
     match room {
         crate::mmu::ContextRoom::Waiting => Some(left.min(WAITING_CONTEXT_POLL_MS)),
+        crate::mmu::ContextRoom::Held => None,
         _ if closing != 0 => Some(left),
         _ => None,
     }
@@ -1787,9 +1786,8 @@ impl Backend {
         // A closed queue keeps its application context until its scheduler
         // release is consumed and the context is returned, and a returned
         // context is not taken while a queue record still names it or the
-        // firmware has not passed its fence. When only such contexts block
-        // this one, wait (bounded) instead of failing a live client; the
-        // preparation lease is not held while sleeping, and nothing of the
+        // firmware has not passed its fence. Wait for teardown or fence
+        // progress without holding the preparation lease. Nothing of the
         // new queue is visible yet.
         let started = now_ns();
         let mut counted = false;
@@ -1954,7 +1952,10 @@ impl Backend {
                     let closing = firmware.uat.execution_contexts_used().saturating_sub(open);
                     let waited = now_ns().saturating_sub(started);
                     let Some(wait_ms) = context_wait_ms(room, closing, waited) else {
-                        return Err(super::capacity::refused(super::capacity::Site::ExecutionContexts));
+                        let error = super::capacity::refused(super::capacity::Site::ExecutionContexts);
+                        // The outer queue creation loop retries ENOSPC on a resource return.
+                        // No such return is promised when every free context has a hold.
+                        return Err(if room == crate::mmu::ContextRoom::Held { EBUSY } else { error });
                     };
                     if room == crate::mmu::ContextRoom::Waiting && !counted {
                         counted = true;

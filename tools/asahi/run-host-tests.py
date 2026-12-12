@@ -712,9 +712,9 @@ ASAHI_TESTS = {
     'g17-chunk-work-guard-tests.py': [([], PASS)]
         + mutations('--mutation', ('no-guard', 'no-finish-enqueue'), []),
     'g17-compute-constructor-tests.py': [([], PASS)],
-    # The mutations hand out a context a queue record still names, and wait without a bound.
+    # Refuse held contexts immediately and bound the poll for a pending fence.
     'g17-context-reuse-tests.py': [(out(), PASS)]
-        + mutations('--mutation', ('take-waiting', 'ignore-holds', 'wait-past-deadline'), out()),
+        + mutations('--mutation', ('take-waiting', 'ignore-holds', 'poll-held', 'wait-past-deadline'), out()),
 
     'g17-compute-reserve-tests.py': [([], PASS)] + mutations(
         '--mutation', ['allocating-bind', 'allocating-graph', 'publication-allocates',
