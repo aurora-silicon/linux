@@ -283,6 +283,10 @@ struct avd_av1_stream {
 		struct v4l2_ctrl_av1_frame frame;
 		struct v4l2_ctrl_av1_film_grain grain;
 	} params;
+
+	/* Reusable per-context copy of the tile-group control array. */
+	struct v4l2_ctrl_av1_tile_group_entry *tile_group;
+	unsigned int tile_group_cap;
 };
 
 /*
@@ -1561,19 +1565,47 @@ EXPORT_SYMBOL_IF_KUNIT(avd_av1_check_tile_info);
  * frees the old one under the control lock, which the run does not otherwise
  * hold. Copy the entries under that lock; the run checks and uses the copy.
  */
-VISIBLE_IF_KUNIT struct v4l2_ctrl_av1_tile_group_entry *
-avd_av1_copy_tile_group(struct v4l2_ctrl *ctrl, unsigned int *entries)
+static int avd_av1_copy_tile_group_buf(struct v4l2_ctrl *ctrl,
+				       struct v4l2_ctrl_av1_tile_group_entry **buf,
+				       unsigned int *cap, unsigned int *entries)
 {
-	struct v4l2_ctrl_av1_tile_group_entry *copy;
+	unsigned int elems;
+	size_t bytes;
 
 	v4l2_ctrl_lock(ctrl);
-	*entries = ctrl->elems;
-	copy = kmemdup_array(ctrl->p_cur.p, ctrl->elems, ctrl->elem_size,
-			     GFP_KERNEL);
+	elems = ctrl->elems;
+	bytes = elems * ctrl->elem_size;
+	if (elems > *cap) {
+		struct v4l2_ctrl_av1_tile_group_entry *tmp;
+
+		tmp = krealloc_array(*buf, elems, ctrl->elem_size, GFP_KERNEL);
+		if (!tmp) {
+			v4l2_ctrl_unlock(ctrl);
+			return -ENOMEM;
+		}
+		*buf = tmp;
+		*cap = elems;
+	}
+	if (bytes)
+		memcpy(*buf, ctrl->p_cur.p, bytes);
+	*entries = elems;
 	v4l2_ctrl_unlock(ctrl);
+	return 0;
+}
+
+#if IS_ENABLED(CONFIG_KUNIT)
+struct v4l2_ctrl_av1_tile_group_entry *
+avd_av1_copy_tile_group(struct v4l2_ctrl *ctrl, unsigned int *entries)
+{
+	struct v4l2_ctrl_av1_tile_group_entry *copy = NULL;
+	unsigned int cap = 0;
+
+	if (avd_av1_copy_tile_group_buf(ctrl, &copy, &cap, entries))
+		return NULL;
 	return copy;
 }
 EXPORT_SYMBOL_IF_KUNIT(avd_av1_copy_tile_group);
+#endif
 
 /*
  * Only the AV1 Main profile at 4:2:0 (8 and 10 bits) decodes. A High
@@ -1766,9 +1798,12 @@ static int avd_av1_run_preamble(struct avd_ctx *ctx, struct avd_av1_run *run)
 			      V4L2_CID_STATELESS_AV1_TILE_GROUP_ENTRY);
 	if (WARN_ON(!ctrl))
 		return -EINVAL;
-	run->tile_group = avd_av1_copy_tile_group(ctrl, &run->tile_group_entries);
-	if (!run->tile_group)
-		return -ENOMEM;
+	ret = avd_av1_copy_tile_group_buf(ctrl, &av1_ctx->tile_group,
+					  &av1_ctx->tile_group_cap,
+					  &run->tile_group_entries);
+	if (ret)
+		return ret;
+	run->tile_group = av1_ctx->tile_group;
 	run->tile_rows = run->frame->tile_info.tile_rows;
 	run->tile_cols = run->frame->tile_info.tile_cols;
 	ret = avd_av1_check_tiles(ctx->dev->dev, run->tile_rows, run->tile_cols,
@@ -2033,7 +2068,6 @@ static int avd_av1_run(struct avd_ctx *ctx)
 
 	ret = avd_submit_job(ctx);
 out:
-	kfree(run.tile_group);
 	return ret;
 }
 
@@ -2132,6 +2166,7 @@ static void avd_av1_free(struct avd_ctx *ctx, struct avd_av1_stream *av1_ctx)
 		avd_buf_free(avd, &bank->codec.bufs.saved_seg);
 		avd_buf_free(avd, &bank->codec.bufs.prev_seg);
 	}
+	kfree(av1_ctx->tile_group);
 	kfree(av1_ctx);
 }
 
