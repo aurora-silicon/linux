@@ -15,7 +15,7 @@ def extract_func(path, signature):
     matches = [i for i, l in enumerate(lines) if l.startswith(signature)]
     assert len(matches) == 1, f"expected 1 match for {signature!r} in {path}, got {len(matches)}"
     s = matches[0]
-    if s > 0 and (lines[s - 1].startswith("static ") or lines[s - 1] == "void\n"):
+    if s > 0 and (lines[s - 1].startswith("static ") or lines[s - 1] in ("void\n", "int\n", "u32\n")):
         s -= 1
     e = next(i for i in range(s + 1, len(lines)) if lines[i] == "}\n")
     return "".join(lines[s:e + 1])
@@ -84,6 +84,18 @@ def mutate(code, name):
     elif name == "forget-thermal-fault":
         old = "need_stepdown = force_stepdown;"
         new = old + "\n\tforce_stepdown = false;"
+    elif name == "skip-pwm-check":
+        old = "return lower;"
+        new = "return req_uv;"
+    elif name == "unsafe-pwm-step":
+        old = "ceiling >= khz)"
+        new = "ceiling <= khz)"
+    elif name == "ignore-pwm-error":
+        old = "!nvbios_vfe_gpc_max_khz(device->bios, lower, temp, &ceiling) && ceiling >= khz"
+        new = "(nvbios_vfe_gpc_max_khz(device->bios, lower, temp, &ceiling) || ceiling >= khz)"
+    elif name == "wrong-pwm-divider":
+        old = "? volt->sor_period : volt->period"
+        new = "? volt->period : volt->sor_period"
     elif name == "ignore-writable-loss":
         old = "clk->cur_khz > gp100_clk_lowest_opp_khz(clk->sppll0_khz)"
         new = "false"
@@ -160,6 +172,7 @@ HARNESS_HEAD = r"""
 
 typedef uint8_t u8;
 typedef uint32_t u32;
+typedef int32_t s32;
 typedef int64_t s64;
 
 #define min(a, b) ((a) < (b) ? (a) : (b))
@@ -205,13 +218,24 @@ struct nvkm_iccsense {
 	int reading;
 };
 static int nvkm_iccsense_read_all(struct nvkm_iccsense *icc) { return icc->reading; }
-struct nvkm_bios { u32 ceiling, fail_uv; };
+struct nvkm_bios { u32 ceiling, threshold_uv, fail_uv; };
 struct nvkm_volt {
 	int uv, writes, reads, raise_error, readback, fail_read;
 	u32 min_uv;
 	bool recover, read_only;
+	const struct nvkm_volt_func *func;
 	struct nvkm_therm *trip_on_raise;
 };
+struct nvkm_volt_func { u32 (*floor_uv)(struct nvkm_volt *, u32); };
+struct gp100_volt {
+	struct nvkm_volt base;
+	struct { s32 base_uv, scale_uv; } psv;
+	u32 mode, period, sor_period;
+	bool writable;
+};
+#define gp100_volt(v) ((struct gp100_volt *)(v))
+#define GP100_VOLT_MODE_SOR_PWM 1
+#define div_s64(x, d) ((x) / (d))
 struct nvkm_device {
 	struct nvkm_iccsense *iccsense;
 	struct nvkm_bios *bios;
@@ -286,10 +310,9 @@ static int nvbios_vfe_gpc_max_khz(struct nvkm_bios *b, u32 uv, int temp, u32 *ou
 	(void)temp;
 	if (uv == b->fail_uv)
 		return -EIO;
-	*out = b->ceiling;
+	*out = uv >= (b->threshold_uv ?: 1000000U) ? b->ceiling : 1;
 	return 0;
 }
-#define nvbios_vfe_gpc_min_uv(b, khz, t, lo, hi, out) (*(out) = (hi), 0)
 #define gp100_pll_calc_mnp(pll, khz, m, n, p) (*(m) = 1, *(n) = 1, *(p) = 1, (khz))
 #define WRITE_ONCE(x,v) ((x) = (v))
 #define READ_ONCE(x) (x)
@@ -353,7 +376,7 @@ static void test_guard_fault_recovery(void)
 		{ .temp = 54, .zero_rpm = true, .spin_temp = 55 }, /* ordinary power cap only */
 	};
 	struct nvkm_bios bios = { .ceiling = HWMAX };
-	struct nvkm_volt v = { .uv = 1000000 };
+	struct nvkm_volt v = { .uv = 1000000, .min_uv = 700000 };
 	struct nvkm_device dev = { .bios = &bios, .volt = &v };
 
 	for (int i = 0; i < 4; i++) {
@@ -402,6 +425,48 @@ static void test_fan_fault_voltage_loss(void)
 	}
 }
 
+static void test_pwm_boundary(void)
+{
+	struct gp100_clk c = mk();
+	struct nvkm_therm t = { .temp = 54 };
+	const struct nvkm_volt_func func = { .floor_uv = gp100_volt_floor_uv };
+	struct gp100_volt v = {
+		.base = { .uv = 1000000, .min_uv = 700000, .func = &func },
+		.mode = GP100_VOLT_MODE_SOR_PWM, .sor_period = 30, .period = 61,
+		.psv = { .base_uv = 400000, .scale_uv = 600000 }, .writable = true,
+	};
+	struct nvkm_bios b = { .ceiling = HWMAX, .threshold_uv = 920000 };
+	struct nvkm_device dev = { .therm = &t, .volt = &v.base, .bios = &b };
+	struct gp100_clk_plan plan;
+
+	c.base.subdev.device = &dev;
+	c.gpc_writable = c.boot_saved = c.reclocked = c.gpcpll_valid = true;
+	c.gpcpll.vco1.max_freq = HWMAX;
+	c.cur_src = GP100_SRC_GPCPLL;
+	c.boot_uv = 700000;
+	assert(!gp100_clk_plan_gpc_locked(&c, TOP_OPP, false, &plan));
+	assert(plan.khz == TOP_OPP && plan.req_uv == 920000);
+
+	b.threshold_uv++;
+	assert(!gp100_clk_plan_gpc_locked(&c, TOP_OPP, false, &plan));
+	assert(plan.req_uv > 920000 && plan.req_uv <= 940000);
+	b.threshold_uv--;
+	b.fail_uv = 920000;
+	assert(!gp100_clk_plan_gpc_locked(&c, TOP_OPP, false, &plan));
+	assert(plan.req_uv > 920000 && plan.req_uv <= 940000);
+	b.fail_uv = 0;
+	c.boot_uv = 920001;
+	assert(!gp100_clk_plan_gpc_locked(&c, TOP_OPP, false, &plan));
+	assert(plan.req_uv == c.boot_uv);
+
+	/* Switch to the independent THERM divider, then lose the controller. */
+	v.mode = 0;
+	assert(nvkm_volt_floor_uv(&v.base, 930000) == 400000 + 53 * 600000 / 61);
+	assert(!nvkm_volt_floor_uv(&v.base, 399999));
+	v.base.func = NULL;
+	assert(!nvkm_volt_floor_uv(&v.base, 930000));
+}
+
 static void test_guard_live_curve(void)
 {
 	/* The maximum voltage has a valid curve but the live sample does
@@ -411,7 +476,10 @@ static void test_guard_live_curve(void)
 		struct gp100_clk c = mk();
 		struct nvkm_therm t = { .temp = 54 };
 		struct nvkm_volt v = { .uv = 925000, .recover = i == 1 };
-		struct nvkm_bios b = { .ceiling = HWMAX, .fail_uv = i == 2 ? 0 : 925000 };
+		struct nvkm_bios b = {
+			.ceiling = HWMAX, .threshold_uv = 925000,
+			.fail_uv = i == 2 ? 0 : 925000,
+		};
 		struct nvkm_device dev = { .therm = &t, .volt = &v, .bios = &b };
 
 		c.base.subdev.device = &dev;
@@ -522,7 +590,7 @@ static void test_raise_failure(enum gp100_clk_apply_mode mode)
 		struct gp100_clk c = mk();
 		struct nvkm_volt v = { .uv = 800000, .raise_error = cases[i].error,
 				       .readback = cases[i].readback };
-		struct nvkm_bios b = { .ceiling = cases[i].ceiling };
+		struct nvkm_bios b = { .threshold_uv = 750000, .ceiling = cases[i].ceiling };
 		struct nvkm_device dev = { .volt = &v, .bios = &b };
 		struct gp100_clk_plan plan = {
 			.src = GP100_SRC_GPCPLL, .khz = BASE,
@@ -582,7 +650,7 @@ static void test_raise_supported(void)
 {
 	struct gp100_clk c = mk();
 	struct nvkm_volt v = { .uv = 800000, .readback = 850000 };
-	struct nvkm_bios b = { .ceiling = BASE };
+	struct nvkm_bios b = { .threshold_uv = 750000, .ceiling = BASE };
 	struct nvkm_therm t = { .temp = 54 };
 	struct nvkm_device dev = { .therm = &t, .volt = &v, .bios = &b };
 	struct gp100_clk_plan plan = {
@@ -638,7 +706,7 @@ static void test_read_only_voltage(enum gp100_clk_apply_mode mode)
 		struct gp100_clk c = mk();
 		struct nvkm_therm t = { .temp = 54 };
 		struct nvkm_volt v = { .uv = 1000000, .read_only = true };
-		struct nvkm_bios b = { .ceiling = HWMAX };
+		struct nvkm_bios b = { .ceiling = HWMAX, .threshold_uv = 900000 };
 		struct nvkm_device dev = { .therm = &t, .volt = &v, .bios = &b };
 		struct gp100_clk_plan plan;
 
@@ -1134,6 +1202,7 @@ int main(void)
 	test_fan_fault_voltage_loss();
 	test_guard_live_curve();
 	test_guard_voltage_loss();
+	test_pwm_boundary();
 	test_writable_voltage_loss(GP100_APPLY_AUTO);
 	test_writable_voltage_loss(GP100_APPLY_GUARD);
 	test_writable_voltage_loss(GP100_APPLY_MANUAL);
@@ -1185,6 +1254,8 @@ def main():
                                                "drop-volt-key",
                                                "ignore-fan-failure",
                                                "forget-thermal-fault",
+                                               "skip-pwm-check", "unsafe-pwm-step",
+                                               "ignore-pwm-error", "wrong-pwm-divider",
                                                "forget-live-curve-fault",
                                                "forget-voltage-fault",
                                                "ignore-writable-loss",
@@ -1216,6 +1287,12 @@ def main():
         extract_func(clk_c, "gp100_clk_update_therm_cap_locked("),
         extract_func(clk_c, "gp100_clk_pin_replan_due("),
         plans, GUARD_MOCKS,
+        next(line for line in (ROOT / "drivers/gpu/drm/nouveau/include/nvkm/subdev/bios/vfe.h")
+             .read_text().splitlines() if line.startswith("#define NVBIOS_VFE_SEARCH_UV ")),
+        extract_func(clk_c.parent.parent / "volt/gp100.c", "gp100_volt_floor_uv("),
+        extract_func(clk_c.parent.parent / "volt/base.c", "nvkm_volt_floor_uv("),
+        extract_func(clk_c, "gp100_clk_refine_uv("),
+        extract_func(clk_c.parent.parent / "bios/vfe.c", "nvbios_vfe_gpc_min_uv("),
         extract_func(clk_c, "gp100_clk_select_sppll0_khz("),
         extract_func(clk_c, "gp100_clk_plan_safe_stepdown("),
         extract_func(clk_c, "gp100_clk_apply_plan_locked("),

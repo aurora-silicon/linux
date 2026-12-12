@@ -583,7 +583,7 @@ nvbios_vfe_gpc_min_uv(struct nvkm_bios *bios, u32 gpc2_khz, s32 temp_c,
 	 */
 	lo = min_uv;
 	hi = max_uv;
-	while (hi - lo > 6250U) {
+	while (hi - lo > NVBIOS_VFE_SEARCH_UV) {
 		u32 mid = lo + (hi - lo) / 2U;
 
 		ret = nvbios_vfe_gpc_max_khz(bios, mid, temp_c, &f_khz);

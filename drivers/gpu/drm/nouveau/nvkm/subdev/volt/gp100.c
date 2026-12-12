@@ -149,12 +149,29 @@ gp100_volt_can_set(struct nvkm_volt *base)
 }
 
 static u32
+gp100_volt_floor_uv(struct nvkm_volt *base, u32 limit_uv)
+{
+	struct gp100_volt *volt = gp100_volt(base);
+	u32 period, duty;
+	s64 delta = (s64)limit_uv - volt->psv.base_uv;
+	s64 uv;
+
+	period = volt->mode == GP100_VOLT_MODE_SOR_PWM ? volt->sor_period : volt->period;
+	if (!volt->writable || !period || volt->psv.scale_uv <= 0 || delta < 0)
+		return 0;
+
+	duty = min_t(u64, period, div_u64((u64)delta * period, (u32)volt->psv.scale_uv));
+	uv = volt->psv.base_uv + div_s64((s64)duty * volt->psv.scale_uv, period);
+	return uv > 0 ? (u32)uv : 0;
+}
+
+static u32
 gp100_volt_max_uv_get(struct nvkm_volt *base, int temp_c)
 {
 	struct gp100_volt *volt = gp100_volt(base);
 	struct nvkm_bios *bios = base->subdev.device->bios;
 	u32 max_uv = base->max_uv;
-	u32 rel_uv = 0, period, max_duty;
+	u32 rel_uv = 0;
 
 	if (!max_uv)
 		return 0;
@@ -168,28 +185,8 @@ gp100_volt_max_uv_get(struct nvkm_volt *base, int temp_c)
 		max_uv = min(max_uv, rel_uv);
 	}
 
-	/*
-	 * Quantize down to the highest voltage actually representable by the
-	 * active PWM divider so VFE callers never plan a clock requiring a
-	 * fractional step above max_duty.
-	 */
-	period = (volt->mode == GP100_VOLT_MODE_SOR_PWM)
-		 ? volt->sor_period : volt->period;
-	if (volt->writable && period && volt->psv.scale_uv > 0 &&
-	    (s64)max_uv >= volt->psv.base_uv) {
-		s64 delta = (s64)max_uv - volt->psv.base_uv;
-		s64 q_uv;
-
-		max_duty = min_t(u64, period,
-				 div_u64((u64)delta * period,
-					 (u32)volt->psv.scale_uv));
-		q_uv = volt->psv.base_uv +
-		       div_s64((s64)max_duty * volt->psv.scale_uv, period);
-		if (q_uv > 0 && (u32)q_uv < max_uv)
-			max_uv = (u32)q_uv;
-	}
-
-	return max_uv;
+	/* Do not plan a clock above the last representable PWM step. */
+	return gp100_volt_floor_uv(base, max_uv) ?: max_uv;
 }
 
 static u32
@@ -730,6 +727,7 @@ gp100_volt_func = {
 	.volt_get = gp100_volt_get,
 	.volt_set = gp100_volt_set,
 	.can_set = gp100_volt_can_set,
+	.floor_uv = gp100_volt_floor_uv,
 	.max_uv_get = gp100_volt_max_uv_get,
 	.set_id = gp100_volt_set_id,
 };

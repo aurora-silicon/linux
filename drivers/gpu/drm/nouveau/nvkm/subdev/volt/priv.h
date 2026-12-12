@@ -15,6 +15,7 @@ struct nvkm_volt_func {
 	int (*volt_get)(struct nvkm_volt *);
 	int (*volt_set)(struct nvkm_volt *, u32 uv);
 	bool (*can_set)(struct nvkm_volt *volt);
+	u32 (*floor_uv)(struct nvkm_volt *volt, u32 limit_uv);
 	u32 (*max_uv_get)(struct nvkm_volt *volt, int temp_c);
 	int (*vid_get)(struct nvkm_volt *);
 	int (*vid_set)(struct nvkm_volt *, u8 vid);

@@ -1744,6 +1744,26 @@ gp100_clk_plan_safe_stepdown(struct gp100_clk *clk, u32 req_khz,
 	return -EINVAL;
 }
 
+/*
+ * The upper endpoint of the inverse VFE search can sit just above a PWM
+ * step. Check that step against the curve before rounding up a full duty.
+ */
+static u32
+gp100_clk_refine_uv(struct nvkm_device *device, u32 khz, int temp, u32 lo_uv, u32 req_uv)
+{
+	u32 lower, ceiling;
+
+	if (req_uv <= lo_uv)
+		return req_uv;
+
+	lower = nvkm_volt_floor_uv(device->volt, req_uv - 1);
+	if (lower >= lo_uv && lower < req_uv && req_uv - lower < NVBIOS_VFE_SEARCH_UV &&
+	    !nvbios_vfe_gpc_max_khz(device->bios, lower, temp, &ceiling) && ceiling >= khz)
+		return lower;
+
+	return req_uv;
+}
+
 /* A host PWM write can fail after clock initialization. Check both
  * fresh requests and the periodic guard for an already running clock.
  */
@@ -1853,6 +1873,9 @@ gp100_clk_plan_gpc_locked(struct gp100_clk *clk, u32 req_khz,
 				ret = nvbios_vfe_gpc_min_uv(bios, pll_khz, temp,
 							    lo_uv, max_uv,
 							    &req_uv);
+				if (!ret)
+					req_uv = gp100_clk_refine_uv(device, pll_khz, temp,
+								     lo_uv, req_uv);
 			} else {
 				u32 cur_ceil = 0;
 
