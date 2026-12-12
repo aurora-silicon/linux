@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config DRM_AURORA
+	tristate "Aurora Silicon AGX GPU driver in Rust (G15S, G16G, G17P, G17S, G17C, G17D)"
+	depends on RUST
+	depends on DRM=y
+	depends on DRM_ASAHI=n
+	depends on (ARM64 && ARCH_APPLE) || COMPILE_TEST
+	depends on ARM64_16K_PAGES || COMPILE_TEST
+	depends on MMU
+	select DRM_GEM_SHMEM_HELPER
+	select RUST_DRM_GEM_SHMEM_HELPER
+	select APPLE_RTKIT if ARCH_APPLE
+	select APPLE_T6030_GPU_PMP_LINK if APPLE_DISPLAY_GATE
+	help
+	  Clean-slate Rust DRM driver for Apple Silicon AGX GPUs. Binds M3 Pro
+	  (G15S / t6030), M4 (G16G / t8132), A18 Pro (G17P / t8140), and the
+	  T6050's M5 Pro (G17S), M5 Max (G17C) and M5 Ultra (G17D, two dies),
+	  told apart by the GPU's ID registers.
+
+	  It binds the same Device Tree nodes as DRM_ASAHI, so the two are
+	  exclusive: a kernel builds one or the other, never both.
+
+	  Implements a single data-driven, lock-minimal architecture with
+	  versioned firmware ABI profiles, shared-memory submission rings,
+	  batched VM_BIND with coalesced TLB invalidation, and raw hard-IRQ
+	  fence retirement.
+
+	  If compiled as a module, it will be called drm_aurora.

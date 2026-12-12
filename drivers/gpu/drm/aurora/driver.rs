@@ -1,0 +1,434 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+//! Aurora DRM driver registration, platform probe/unbind, and Device Tree
+//! match table (G15S, G16G, G17P, and the T6050's G17S and G17C).
+
+use core::sync::atomic::AtomicU32;
+use kernel::bindings;
+use kernel::device::{Core, DeviceContext};
+use kernel::dma::{Device as DmaDevice, DmaMask};
+use kernel::drm::{self, ioctl};
+use kernel::macros::vtable;
+use kernel::of;
+use kernel::platform;
+use kernel::prelude::*;
+use kernel::sync::aref::ARef;
+use kernel::sync::Arc;
+
+use crate::chip::{self, ChipSpec, OppTable, Topology};
+use crate::file::AuroraFile;
+use crate::fw::Firmware;
+use crate::gem::AuroraGemData;
+use crate::resources::M5Policy;
+use crate::shim::{ClpcGuard, IoRegion, PmGuard};
+use crate::uat::Uat;
+
+pub(crate) struct AuroraDrmDriver;
+pub(crate) type AuroraDrmDevice<Ctx = drm::Normal> = drm::Device<AuroraDrmDriver, Ctx>;
+
+const INFO: drm::driver::DriverInfo = drm::driver::DriverInfo {
+    major: 3,
+    minor: 3,
+    patchlevel: 0,
+    name: c"aurora-agx",
+    desc: c"Aurora GPU driver for Apple Silicon AGX",
+};
+
+#[pin_data]
+pub(crate) struct AuroraRegData<'a> {
+    pub(crate) raw_dev: *mut bindings::device,
+    pub(crate) spec: &'static ChipSpec,
+    pub(crate) topo: Topology,
+    /// Compute private-memory planner; `Some` exactly where
+    /// `DRM_AURORA_FEAT_COMPUTE_RESOURCES` is reported.
+    pub(crate) compute_policy: Option<M5Policy>,
+    pub(crate) uat: Arc<Uat>,
+    pub(crate) fw: Arc<Firmware>,
+    /// GPU memory accounting and admission (stock `memacct::LEDGER`), shared with the firmware.
+    pub(crate) ledger: Arc<crate::gem::Ledger>,
+    pub(crate) next_vm_id: AtomicU32,
+    pub(crate) next_queue_id: AtomicU32,
+    /// The device's pools shared between processes.
+    pub(crate) quota: Arc<crate::file::FileQuota>,
+    _marker: core::marker::PhantomData<&'a ()>,
+}
+
+// SAFETY: `raw_dev` is bound for the lifetime of `AuroraRegData<'a>`; all other fields are Send+Sync.
+unsafe impl Send for AuroraRegData<'_> {}
+// SAFETY: all shared fields are immutable, atomic, or internally synchronized.
+unsafe impl Sync for AuroraRegData<'_> {}
+
+#[vtable]
+impl drm::driver::Driver for AuroraDrmDriver {
+    type Data = ();
+    type RegistrationData<'a> = AuroraRegData<'a>;
+    type File = AuroraFile;
+    type Object = drm::gem::shmem::Object<AuroraGemData>;
+    type ParentDevice<Ctx: DeviceContext> = platform::Device<Ctx>;
+
+    const INFO: drm::driver::DriverInfo = INFO;
+    const FEAT_RENDER: bool = true;
+    const FEAT_SYNCOBJ: bool = true;
+    const FEAT_SYNCOBJ_TIMELINE: bool = true;
+
+    kernel::declare_drm_ioctls! {
+        (AURORA_GET_INFO,        drm_aurora_device_info,
+            ioctl::RENDER_ALLOW, crate::file::AuroraFile::get_info),
+        (AURORA_GET_TIME,        drm_aurora_get_time,
+            ioctl::AUTH | ioctl::RENDER_ALLOW, crate::file::AuroraFile::get_time),
+        (AURORA_VM_CREATE,       drm_aurora_vm_create,
+            ioctl::AUTH | ioctl::RENDER_ALLOW, crate::file::AuroraFile::vm_create),
+        (AURORA_VM_DESTROY,      drm_aurora_vm_destroy,
+            ioctl::AUTH | ioctl::RENDER_ALLOW, crate::file::AuroraFile::vm_destroy),
+        (AURORA_VM_BIND,         drm_aurora_vm_bind,
+            ioctl::AUTH | ioctl::RENDER_ALLOW, crate::file::AuroraFile::vm_bind),
+        (AURORA_GEM_CREATE,      drm_aurora_gem_create,
+            ioctl::AUTH | ioctl::RENDER_ALLOW, crate::file::AuroraFile::gem_create),
+        (AURORA_GEM_USERPTR,     drm_aurora_gem_userptr,
+            ioctl::AUTH | ioctl::RENDER_ALLOW, crate::file::AuroraFile::gem_userptr),
+        (AURORA_GEM_MMAP_OFFSET, drm_aurora_gem_mmap_offset,
+            ioctl::AUTH | ioctl::RENDER_ALLOW, crate::file::AuroraFile::gem_mmap_offset),
+        (AURORA_QUEUE_CREATE,    drm_aurora_queue_create,
+            ioctl::AUTH | ioctl::RENDER_ALLOW, crate::file::AuroraFile::queue_create),
+        (AURORA_QUEUE_DESTROY,   drm_aurora_queue_destroy,
+            ioctl::AUTH | ioctl::RENDER_ALLOW, crate::file::AuroraFile::queue_destroy),
+        (AURORA_KICK,            drm_aurora_kick,
+            ioctl::AUTH | ioctl::RENDER_ALLOW, crate::file::AuroraFile::kick),
+    }
+}
+
+pub(crate) struct AuroraPlatformDriver;
+
+pub(crate) struct AuroraPlatformData<'bound> {
+    _drm_dev: ARef<AuroraDrmDevice>,
+    _reg: drm::Registration<'bound, AuroraDrmDriver>,
+    fw: Arc<Firmware>,
+    _uat: Arc<Uat>,
+    _sgx: IoRegion,
+    _asc: IoRegion,
+    _clpc: ClpcGuard,
+    _pm: PmGuard,
+}
+
+// SAFETY: driver lifetime resources are torn down strictly in `Drop` order on unbind.
+unsafe impl Send for AuroraPlatformData<'_> {}
+// SAFETY: platform device data is only dropped on unbind.
+unsafe impl Sync for AuroraPlatformData<'_> {}
+
+impl Drop for AuroraPlatformData<'_> {
+    fn drop(&mut self) {
+        self.fw.set_clpc_ctx(core::ptr::null_mut());
+        self.fw.shutdown();
+    }
+}
+
+kernel::of_device_table!(
+    OF_TABLE,
+    <AuroraPlatformDriver as platform::Driver>::IdInfo,
+    [
+        (of::DeviceId::new(c"apple,agx-t6030"), 0x6030u32),
+        (of::DeviceId::new(c"apple,agx-t8132"), 0x8132u32),
+        (of::DeviceId::new(c"apple,agx-t8140"), 0x8140u32),
+        /* Every T6050 GPU node lists one of these (an M5 Max's starts with
+         * "apple,agx-g17c"); the ID registers select the board (stock driver.rs:218-224). */
+        (of::DeviceId::new(c"apple,agx-t6050"), 0x6050u32),
+        (of::DeviceId::new(c"apple,agx-g17s"), 0x6050u32),
+    ]
+);
+
+impl platform::Driver for AuroraPlatformDriver {
+    type IdInfo = u32;
+    type Data<'bound> = AuroraPlatformData<'bound>;
+
+    const OF_ID_TABLE: Option<of::IdTable<Self::IdInfo>> = Some(&OF_TABLE);
+
+    /// No manual unbind: once probed, the GPU firmware runs until reboot (see `retain_module`).
+    fn suppress_bind_attrs() -> bool {
+        true
+    }
+
+    fn probe<'bound>(
+        pdev: &'bound platform::Device<Core<'_>>,
+        id_info: Option<&'bound Self::IdInfo>,
+    ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
+        let res: Result<Self::Data<'bound>> = (|| {
+            let chip_id = *id_info.ok_or(ENODEV)?;
+            let mut spec = chip::lookup_by_id(chip_id).ok_or(ENODEV)?;
+            let dev = pdev.as_ref();
+            let raw_dev = dev.as_raw();
+            // SAFETY: `pdev` embeds `struct device` at `bindings::platform_device::dev`.
+            let raw_pdev =
+                unsafe { kernel::container_of!(raw_dev, bindings::platform_device, dev) };
+
+            /* Acquire optional CLPC GPU demand handle before powering GPU (honors -EPROBE_DEFER) */
+            let clpc = ClpcGuard::get(raw_dev)?;
+
+            /* Stage 1: Power domains & runtime PM */
+            let family = if chip_id == 0x6050 {
+                "Apple T6050, board from the ID registers"
+            } else {
+                spec.name
+            };
+            dev_info!(
+                dev,
+                "Aurora GPU probe [1/5]: powering domains ({})\n",
+                family
+            );
+            let pm = PmGuard::attach(
+                raw_dev,
+                spec.is_classic(),
+                spec.has_flag(crate::chip::CHIP_F_PMP_GPU_PREP),
+            )?;
+
+            let mask = DmaMask::new::<42>();
+            // SAFETY: DMA mask setup during probe before any DMA allocations.
+            unsafe { pdev.dma_set_mask_and_coherent(mask) }?;
+
+            /* Stage 2: Map MMIO (honoring IORESOURCE_MEM_NONPOSTED + asc 0x4000 clamp) */
+            let sgx = IoRegion::ioremap(raw_pdev, 1, Some(c"sgx")).ok_or(ENODEV)?;
+            /* The ASC window is the "asc" region, else the first one. A node without an ASC
+             * window (the J714s's, the J775D's and the T8152's) has its SGX window first: the
+             * GPU then has no ASC window, and only the mailbox provider runs its CPUs, as on
+             * stock (regs.rs `CpuControl`, g18/boot/mod.rs:593-604). */
+            let asc = IoRegion::ioremap(raw_pdev, 0, Some(c"asc"))
+                .filter(|asc| asc.phys != sgx.phys)
+                .unwrap_or(IoRegion::NONE);
+
+            let sf_param = crate::module_parameters::soft_faults.value();
+            let soft_faults = sf_param == 1 || (sf_param == 2 && spec.gpu_gen >= 16);
+            let topo = Topology::discover(spec, sgx.base, sgx.size, soft_faults);
+            if chip_id == 0x6050 {
+                /* Every T6050 board binds the same node; the ID registers name the board (stock
+                 * hw/t6050.rs:439). Nothing has reached the firmware yet. */
+                spec = chip::select_t6050(topo.id_version_raw, topo.id_counts_raw).ok_or_else(
+                    || {
+                        dev_err!(
+                            dev,
+                            "Aurora GPU: no T6050 board for GPU family {:#x} variant {:#x} with {} dies (id={:#010x} counts={:#010x}); M5 Pro is variant 3 and M5 Max variant 4 on one die, M5 Ultra variant 6 on two\n",
+                            (topo.id_version_raw >> 24) & 0xff,
+                            (topo.id_version_raw >> 16) & 0xff,
+                            topo.num_dies,
+                            topo.id_version_raw,
+                            topo.id_counts_raw,
+                        );
+                        ENODEV
+                    },
+                )?;
+                chip::select_m5_board(spec);
+            }
+            if let Some(board) = spec.m5 {
+                dev_info!(
+                    dev,
+                    "Aurora GPU: {} (board {}, ID variant {}, {} die(s)): {} clusters x {} cores, {} of {} cores enabled, revision {:#x}\n",
+                    spec.name,
+                    board.board,
+                    (topo.id_version_raw >> 16) & 0xff,
+                    topo.num_dies,
+                    topo.num_clusters_total,
+                    topo.num_cores_per_cluster,
+                    topo.num_cores_total,
+                    board.gpu_cores,
+                    topo.gpu_revision,
+                );
+                if topo.num_clusters_total != board.clusters
+                    || topo.num_clusters_total * topo.num_cores_per_cluster != board.gpu_cores
+                {
+                    dev_warn!(
+                        dev,
+                        "Aurora GPU: ID registers give {} x {} core slots, board {} has {} x {}\n",
+                        topo.num_clusters_total,
+                        topo.num_cores_per_cluster,
+                        board.board,
+                        board.clusters,
+                        board.gpu_cores / board.clusters.max(1),
+                    );
+                }
+            }
+            let compute_policy = if spec.has_flag(crate::chip::CHIP_F_M5_COMPUTE_RESOURCES) {
+                let clusters = (topo.num_clusters_total as usize).min(topo.core_masks.len());
+                let board = spec.m5.unwrap_or(&chip::M5_J714);
+                match M5Policy::new(
+                    board,
+                    &topo.core_masks[..clusters],
+                    topo.num_cores_per_cluster,
+                ) {
+                    Ok(policy) => Some(policy),
+                    Err(e) => {
+                        dev_warn!(
+                            dev,
+                            "Aurora GPU: no compute resource policy for this topology ({:?})\n",
+                            e
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let mut min_sram_uv = [0u32; 1];
+            let sram_floor_mv = if crate::shim::of_read_u32_array(
+                raw_dev,
+                c"apple,min-sram-microvolt",
+                &mut min_sram_uv,
+            ) == 0
+                && min_sram_uv[0] >= 100_000
+            {
+                min_sram_uv[0] / 1000
+            } else {
+                720
+            };
+            let mut opp = OppTable::load(raw_dev, spec.is_classic(), sram_floor_mv);
+            if let Some(board) = spec.m5 {
+                opp.load_m5_rows(raw_dev, board);
+                match opp.m5_rows.map(|r| r.loader) {
+                    Some(Ok(changed)) => dev_info!(
+                        dev,
+                        "Aurora GPU: voltages from the boot loader's ADT tables: {} states differ from board {}'s\n",
+                        changed,
+                        board.board,
+                    ),
+                    Some(Err(chip::LoaderOppError::NotFilled)) => dev_info!(
+                        dev,
+                        "Aurora GPU: DT operating points not filled, board {}'s tables\n",
+                        board.board,
+                    ),
+                    Some(Err(why)) => dev_warn!(
+                        dev,
+                        "Aurora GPU: operating points not used ({:?}), board {}'s tables instead\n",
+                        why,
+                        board.board,
+                    ),
+                    None => {}
+                }
+            }
+
+            /* Stage 3: UAT initialization */
+            let uat = Uat::new(raw_dev, spec)?;
+            dev_info!(
+                dev,
+                "Aurora GPU probe [2/5]: {} id={:#010x} counts={:#010x} clusters={} cores={} opps={}(aux={},l={}) clpc={} dt_uat={}/{}/{}/{}\n",
+                spec.name,
+                topo.id_version_raw,
+                topo.id_counts_raw,
+                topo.num_clusters_total,
+                topo.num_cores_total,
+                opp.count,
+                opp.aux_count,
+                opp.lanes,
+                u32::from(clpc.is_present()),
+                uat.dt_uat[0],
+                uat.dt_uat[1],
+                uat.dt_uat[2],
+                uat.dt_uat[3],
+            );
+            dev_info!(dev, "Aurora GPU probe [3/5]: UAT initialized\n");
+
+            /* Stage 4: RTKit firmware boot. The firmware reads the ledger's pressure for the kills it
+             * holds (`fw::sksm_kill_now`). */
+            dev_info!(dev, "Aurora GPU probe [4/5]: starting RTKit firmware\n");
+            let ledger = Arc::new(
+                crate::gem::Ledger::new(topo.memory_limit, topo.client_memory_limit),
+                GFP_KERNEL,
+            )?;
+            let fw = Firmware::boot(
+                raw_dev,
+                raw_pdev,
+                spec,
+                &topo,
+                &opp,
+                uat.clone(),
+                ledger.clone(),
+                &asc,
+                &sgx,
+            )?;
+            /* Stopped GPU firmware does not start again on this boot (Classic re-probes time
+             * out on the GFX power domain, G17P fails RTKit endpoint discovery), and it calls
+             * back into this module: keep the module loaded until reboot. */
+            if let Err(e) = crate::shim::retain_module() {
+                fw.shutdown();
+                return Err(e);
+            }
+            fw.set_clpc_ctx(clpc.raw());
+            pm.post_fw_ready();
+            if !fw.is_healthy() {
+                fw.set_clpc_ctx(core::ptr::null_mut());
+                fw.shutdown();
+                return Err(EIO);
+            }
+
+            /* Stage 5: Register DRM device */
+            let (drm_aref, reg) = match (|| -> Result<(ARef<AuroraDrmDevice>, drm::Registration<'bound, AuroraDrmDriver>)> {
+                let drm_unreg = drm::UnregisteredDevice::<AuroraDrmDriver>::new(pdev, Ok(()))?;
+                let drm_aref: ARef<AuroraDrmDevice> = (&*drm_unreg).into();
+                let uat_reg = uat.clone();
+                let fw_reg = fw.clone();
+                let quota = crate::file::FileQuota::new(spec)?;
+                let reg_init = pin_init!(AuroraRegData {
+                    raw_dev,
+                    spec,
+                    topo,
+                    compute_policy,
+                    uat: uat_reg,
+                    fw: fw_reg,
+                    ledger,
+                    next_vm_id: AtomicU32::new(1),
+                    next_queue_id: AtomicU32::new(1),
+                    quota,
+                    _marker: core::marker::PhantomData,
+                });
+                // SAFETY: `reg` is stored in `AuroraPlatformData<'bound>` and dropped on unbind.
+                let reg = unsafe { drm::Registration::new(dev, drm_unreg, reg_init, 0) }?;
+                Ok((drm_aref, reg))
+            })() {
+                Ok(pair) => pair,
+                Err(e) => {
+                    fw.set_clpc_ctx(core::ptr::null_mut());
+                    fw.shutdown();
+                    return Err(e);
+                }
+            };
+
+            fw.set_wedge_target(drm_aref.clone());
+            let fw_ver = fw.fw_version();
+            let mut dt_ver = [0u32; 3];
+            let have_dt_ver =
+                crate::shim::of_read_u32_array(raw_dev, c"apple,firmware-version", &mut dt_ver)
+                    == 0;
+            let dt_ver_state = if have_dt_ver { "present" } else { "absent" };
+            dev_info!(
+                dev,
+                "Aurora GPU probe [5/5]: {} ready (tier={}, hal={}, asids={}..={}, firmware profile {}.{}.{}, DT apple,firmware-version {})\n",
+                spec.name,
+                spec.sched_tier,
+                spec.hal_gen,
+                spec.first_user_asid,
+                spec.last_user_asid,
+                fw_ver.0,
+                fw_ver.1,
+                fw_ver.2,
+                dt_ver_state,
+            );
+            if have_dt_ver {
+                dev_info!(
+                    dev,
+                    "Aurora GPU: DT apple,firmware-version = <{} {} {}>\n",
+                    dt_ver[0],
+                    dt_ver[1],
+                    dt_ver[2],
+                );
+            }
+
+            Ok(AuroraPlatformData {
+                _drm_dev: drm_aref,
+                _reg: reg,
+                fw,
+                _uat: uat,
+                _sgx: sgx,
+                _asc: asc,
+                _clpc: clpc,
+                _pm: pm,
+            })
+        })();
+        res
+    }
+}
