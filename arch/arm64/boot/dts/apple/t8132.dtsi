@@ -623,13 +623,18 @@
 			      <0x3 0x803d0bc8 0x0 0x10>,
 			      <0x3 0x80058000 0x0 0x10004>,
 			      <0x3 0x80780010 0x0 0x4>,
-			      <0x3 0x8079c000 0x0 0x4000>;
+			      <0x3 0x8079c000 0x0 0x4000>,
+			      <0x2 0x22024000 0x0 0x1000>,
+			      <0x2 0x22064000 0x0 0x1000>,
+			      <0x2 0x22400580 0x0 0x10>,
+			      <0x2 0x22800580 0x0 0x10>;
 			reg-names = "ps", "pwrgate", "cpu-start", "cllt", "cluster",
 				    "commit", "wdt", "aon-misc", "wake",
 				    "amcc0", "amcc1", "pmc-dcp",
 				    "dvfm-e", "dvfm-p", "spmi", "pmc-voters", "dcs",
 				    "ps-aon", "spmi-a0", "clk-mux", "mcc0", "mcc1",
-				    "ptd", "clk-perf", "cluster-dcs", "ps-prot";
+				    "ptd", "clk-perf", "cluster-dcs", "ps-prot",
+				    "amcc2", "amcc3", "mcc2", "mcc3";
 			/*
 			 * The same sources as T8140's, by name, from the J713 ADT's
 			 * /arm-io/pmgr ap-wake-sources: NUB.SPMI0.SW3, ATC0.USBWakeup,
@@ -1151,6 +1156,51 @@
 		#address-cells = <1>;
 		#size-cells = <0>;
 		status = "disabled";
+
+		/*
+		 * Media engine PMP power/performance reports (SOC-DEV-DVFS
+		 * entries 417..420). T8132 does not mirror these request bits
+		 * into the ack word, so set apple,no-ack.
+		 */
+		pmp_report_venc_sys: report@13 {
+			compatible = "apple,t6000-pmp-v2-report-entry";
+			reg = <0x13>;
+			label = "pmp-venc-sys";
+			#power-domain-cells = <0>;
+			power-domains = <&ps_venc_sys>, <&pmc_soc_max>;
+			apple,dvfs = <417 2>;
+			apple,no-ack;
+		};
+
+		pmp_report_avd_sys: report@14 {
+			compatible = "apple,t6000-pmp-v2-report-entry";
+			reg = <0x14>;
+			label = "pmp-avd-sys";
+			#power-domain-cells = <0>;
+			power-domains = <&ps_avd_sys>, <&pmp_report_msr>, <&pmc_soc_max>;
+			apple,dvfs = <418 2>;
+			apple,no-ack;
+		};
+
+		pmp_report_msr: report@15 {
+			compatible = "apple,t6000-pmp-v2-report-entry";
+			reg = <0x15>;
+			label = "pmp-msr";
+			#power-domain-cells = <0>;
+			power-domains = <&ps_msr>;
+			apple,dvfs = <419 2>;
+			apple,no-ack;
+		};
+
+		pmp_report_jpg: report@16 {
+			compatible = "apple,t6000-pmp-v2-report-entry";
+			reg = <0x16>;
+			label = "pmp-jpg";
+			#power-domain-cells = <0>;
+			power-domains = <&ps_jpg>;
+			apple,dvfs = <420 2>;
+			apple,no-ack;
+		};
 	};
 
 	pmp: pmp@380500000 {
@@ -1492,6 +1542,20 @@
 
 &ps_dispext1_fe {
 	power-domains = <&ps_dispext1_sys>, <&pmc_dispext1>;
+};
+
+/*
+ * The T8132 PMC DVMR control/status block and active-agent popcount word.
+ * Here and not in t8132-memory.dtsi: the legacy-loader adapter deletes both
+ * external display interfaces, so DVMR tracking applies only to full trees
+ * that track all three display pipes.
+ */
+&pmc {
+	reg = <0x3 0x82800000 0x0 0x10000>,
+	      <0x3 0x828aa000 0x0 0x3000>,
+	      <0x3 0x828a4000 0x0 0x24>,
+	      <0x3 0x828a9c14 0x0 0x4>;
+	reg-names = "voters", "rails", "dvmr-ctl", "dvmr-pop";
 };
 
 #include "t8132-peripherals.dtsi"

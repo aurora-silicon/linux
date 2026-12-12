@@ -78,10 +78,10 @@ use kernel::{
     error::{from_err_ptr, to_result},
     io::{mem::DevresIoMem, Io, IoSysMap, Mmio, MmioRaw, Region},
     macros::vtable,
-    new_mutex, platform,
+    new_condvar, new_mutex, platform,
     prelude::*,
     soc::apple::rtkit,
-    sync::{aref::ARef, Arc, Mutex},
+    sync::{aref::ARef, Arc, CondVar, Mutex},
     time::{delay::fsleep, Delta, Instant, Monotonic},
 };
 
@@ -111,7 +111,7 @@ pub(crate) mod render_stage;
 
 #[path = "session.rs"]
 mod application;
-pub(crate) use application::start_drm;
+pub(crate) use application::{start_drm, JOB_WATCHDOG_MS};
 /// REQUIRES USER APPROVAL: PMGR2 PSD power-on request for sgx (service 3)
 /// only. Standalone; no other stage requests PSD power.
 pub(crate) const STAGE_PSD_POWER_ON: u32 = 90;
@@ -194,6 +194,8 @@ const EP_GFX_MESSAGES: u8 = g17_rtkit::ENDPOINT_GFX_MESSAGES; // 0x20
 const EP_GFX_INTERRUPTS: u8 = g17_rtkit::ENDPOINT_GFX_INTERRUPTS; // 0x21
 /// Init-data ACK on EP 0x20 (b000 0x24c78), identical to M5.
 const INITDATA_ACK: u64 = 0x0009_0000_0000_0000;
+/// Firmware event/report notification on EP 0x20 (g17 `MSG_EVENTS`).
+const MSG_EVENTS: u64 = 0x0042_0000_0000_0000;
 /// EP 0x21 device-control doorbell for the idle-policy wake (M5 value,
 /// unchanged in the 26A428 EP 0x21 handler 0x254cc-0x25610).
 const IDLE_POLICY_WAKE: u64 = 0x0084_0000_0000_0011;
@@ -889,11 +891,20 @@ struct G18RoleState {
     crashed: AtomicBool,
     crash_dumped: AtomicBool,
     messages: AtomicU32,
+    /// Shared statistics collector for both roles' `STATS` rings.
+    stats: Arc<crate::g18::stats::G18Stats>,
 }
 
 impl G18RoleState {
     fn crashed(&self) -> bool {
         self.crashed.load(Ordering::Acquire)
+    }
+
+    /// Drain this role's `STATS` ring into the shared qualified telemetry
+    /// collector and advance the consumer cursor so firmware does not re-emit
+    /// `MSG_EVENTS` (`0x0042`) thousands of times per second.
+    fn drain_stats_ring(&self) {
+        self.stats.drain_role(self.role.index());
     }
 
     /// Scan the role's `__DATA` for a `CLHE` crashlog and dump it. Firmware
@@ -943,7 +954,7 @@ impl G18RoleState {
                 } else {
                     let length = (declared.min(CRASHLOG_MAX_BYTES) + 3) & !3;
                     let length = length.min(size - offset);
-                    match KVVec::from_elem(0u8, length, GFP_KERNEL) {
+                    match KVVec::from_elem(0u8, length, GFP_NOWAIT) {
                         Ok(mut bytes) => {
                             if map.copy(offset, &mut bytes).is_ok() {
                                 dev_err!(dev, "G18_CRASHLOG {} found at {}+{:#x} (PA {:#x})\n",
@@ -984,6 +995,8 @@ impl rtkit::Operations for G18RtkitOps {
     type Data = Arc<G18RoleState>;
     type Buffer = G18NoRtkitBuffer;
 
+    const RECV_MESSAGE_EARLY_RAW: bool = true;
+
     fn recv_message_early(
         data: <Self::Data as kernel::types::ForeignOwnable>::Borrowed<'_>,
         endpoint: u8,
@@ -991,6 +1004,10 @@ impl rtkit::Operations for G18RtkitOps {
     ) -> bool {
         if endpoint == EP_GFX_MESSAGES && message == INITDATA_ACK {
             data.acked.store(true, Ordering::Release);
+            true
+        } else if endpoint == EP_GFX_MESSAGES && message == MSG_EVENTS {
+            data.messages.fetch_add(1, Ordering::Relaxed);
+            data.drain_stats_ring();
             true
         } else {
             false
@@ -1021,6 +1038,7 @@ impl rtkit::Operations for G18RtkitOps {
         crashlog: Option<&[u8]>,
     ) {
         data.crashed.store(true, Ordering::Release);
+        data.stats.note_crash();
         dev_err!(
             data.dev.as_ref(),
             "G18 firmware crashed role={} host-crashlog={}\n",
@@ -1052,6 +1070,7 @@ struct G18RoleSlot {
 struct G18Session {
     roles: [G18RoleSlot; 2],
     states: [Arc<G18RoleState>; 2],
+    stats: Arc<crate::g18::stats::G18Stats>,
     /// The CLPC's GPU input: memory and fabric floor while jobs run.
     demand: crate::g18::demand::G18Demand,
     memory: Option<KBox<G18FirmwareMemory>>,
@@ -1094,6 +1113,9 @@ impl G18Session {
     fn drain(&mut self) -> Result<bool> {
         let Some(memory) = self.memory.as_mut() else { return Ok(false) };
         let recovery = memory.drain_reports(&self.dev)?;
+        if recovery {
+            self.stats.note_recovery();
+        }
         while let Some(request) = self.memory.as_mut().ok_or(EIO)?.take_tvb_grow() {
             self.answer_tvb_grow(request)?;
         }
@@ -1162,6 +1184,7 @@ impl G18Session {
             }
             log_cpu_state(self.dev.as_ref().as_ref(), role, "after-stop", &self.roles[role.index()].provider);
         }
+        self.stats.detach();
         failure.map_or(Ok(()), Err)
     }
 
@@ -1324,6 +1347,8 @@ impl G18Session {
         memory.log_summary(&self.dev);
         dev_info!(self.dev.as_ref(), "G18_INIT status links before publish {:x?}; counters {:?}\n",
             memory.status_links()?, memory.control_counters()?);
+        let stats_rings = memory.stats_rings()?;
+        self.stats.attach(stats_rings);
         Ok(())
     }
 
@@ -1415,6 +1440,37 @@ impl G18Session {
             fsleep(Delta::from_millis(1));
         }
         dev_err!(self.device(), "G18_POWER wake did not retire {:?}\n", counters);
+        Err(ETIMEDOUT)
+    }
+
+    /// Publish `IdlePowerOff(enable)` on GFX's control ring and wait for
+    /// retirement. Restoring `enable = true` after bring-up lets firmware
+    /// power-gate the GPU cores when idle instead of holding them awake.
+    fn set_idle_power_off(&mut self, enable: bool) -> Result {
+        let target = self.memory.as_mut().ok_or(EIO)?.publish_idle_policy(enable)?;
+        Pin::new(&mut self.roles[G18Role::Gfx.index()].rtkit)
+            .send_message(EP_GFX_INTERRUPTS, IDLE_POLICY_WAKE)?;
+        let mut counters = [[0; 3]; 2];
+        for _ in 0..CONTROL_POLLS {
+            self.check_faults("idle power-off policy")?;
+            counters = self.memory.as_mut().ok_or(EIO)?.control_counters()?;
+            if counters[0] == [target; 3] {
+                dev_info!(
+                    self.device(),
+                    "G18_POWER idle_power_off={} retired {:?}\n",
+                    u32::from(enable),
+                    counters
+                );
+                return Ok(());
+            }
+            fsleep(Delta::from_millis(1));
+        }
+        dev_err!(
+            self.device(),
+            "G18_POWER idle_power_off={} did not retire {:?}\n",
+            u32::from(enable),
+            counters
+        );
         Err(ETIMEDOUT)
     }
 
@@ -2076,6 +2132,7 @@ fn prepare_firmware_session(pdev: &platform::Device<Core<'_>>, probe: T8152Probe
 
     let drm = probe.drm.clone();
     let uat = Arc::new(mmu::Uat::new_t8152(&drm, None)?, GFP_KERNEL)?;
+    let stats = crate::g18::stats::G18Stats::new(profile)?;
     let mut states = KVec::new();
     let mut slots = KVec::new();
     let mut providers = providers.into_iter();
@@ -2089,6 +2146,7 @@ fn prepare_firmware_session(pdev: &platform::Device<Core<'_>>, probe: T8152Probe
             crashed: AtomicBool::new(false),
             crash_dumped: AtomicBool::new(false),
             messages: AtomicU32::new(0),
+            stats: stats.clone(),
         }, GFP_KERNEL)?;
         let rtkit = rtkit::RtKit::<G18RtkitOps>::new_g17p(drm.as_ref().as_ref(), None, role.index(), state.clone())
             .map_err(|error| no_probe_defer(dev, role.name(), "RTKit mailbox", error))?;
@@ -2107,6 +2165,7 @@ fn prepare_firmware_session(pdev: &platform::Device<Core<'_>>, probe: T8152Probe
     let session = KBox::new(G18Session {
         roles,
         states,
+        stats,
         demand,
         memory: None,
         queue_probe: None,
@@ -2129,17 +2188,37 @@ fn prepare_firmware_session(pdev: &platform::Device<Core<'_>>, probe: T8152Probe
     Ok(Retained(Some(session)))
 }
 
+/// Synchronizes `STAGE_RENDER` probe unwind with its workqueue worker so
+/// devres-managed MMIO mappings stay alive until the worker finishes.
+#[pin_data]
+struct StageRenderDone {
+    #[pin]
+    result: Mutex<Option<Result>>,
+    #[pin]
+    done: CondVar,
+}
+
 fn stage_firmware(pdev: &platform::Device<Core<'_>>, probe: T8152Probe) -> Result<Arc<dyn G18Runtime>> {
     let dev: &kernel::device::Device<Core<'_>> = pdev.as_ref();
     let stage = probe.stage;
     let mut retained = prepare_firmware_session(pdev, probe)?;
     if stage == STAGE_RENDER {
         // A shallow workqueue stack avoids nesting render builders beneath
-        // platform probe/module loading. The closure owns the retained session
-        // before any ASC start, including on spawn failure and every exit.
+        // platform probe/module loading. Keep probe alive until the worker
+        // finishes and drops the retained session so devres-owned register
+        // mappings (DevresIoMem) remain valid for the entire replay.
+        let completion: Arc<StageRenderDone> = Arc::pin_init(
+            try_pin_init!(StageRenderDone {
+                result <- new_mutex!(None, "StageRenderDone::result"),
+                done <- new_condvar!("StageRenderDone::done"),
+            }),
+            GFP_KERNEL,
+        )?;
+        let worker_done = completion.clone();
         kernel::workqueue::system_long().try_spawn(GFP_KERNEL, move || {
             let result = match retained.0.as_mut() {
-                Some(session) => session.run(), None => Err(EIO),
+                Some(session) => session.run(),
+                None => Err(EIO),
             };
             if let Some(session) = retained.0.as_mut() {
                 dev_info!(session.device(), "G18_RENDER_STAGE_DONE result={:?} owners=retained\n", result);
@@ -2150,19 +2229,42 @@ fn stage_firmware(pdev: &platform::Device<Core<'_>>, probe: T8152Probe) -> Resul
             }
             let _ = retained.stop("render worker end");
             if let Some(session) = retained.0.as_mut() {
-                for _ in 0..4 { if session.drain().is_err() { break; } }
-                if let Some(memory) = session.memory.as_ref() { memory.log_trace_journal(&session.dev); }
+                for _ in 0..4 {
+                    if session.drain().is_err() {
+                        break;
+                    }
+                }
+                if let Some(memory) = session.memory.as_ref() {
+                    memory.log_trace_journal(&session.dev);
+                }
             }
             drop(retained);
+            *worker_done.result.lock() = Some(result);
+            worker_done.done.notify_all();
         })?;
-        dev_info!(dev, "G18_RENDER_WORKER queued; ENODEV is diagnostic, watch G18_RENDER_H1_PASS/FAIL and G18_RENDER_STAGE_DONE\n");
-        return Err(ENODEV);
+        dev_info!(dev, "G18_RENDER_WORKER queued; waiting for completion before probe unwind\n");
+        let mut guard = completion.result.lock();
+        while guard.is_none() {
+            completion.done.wait(&mut guard);
+        }
+        let result = guard.take().unwrap_or(Err(EIO));
+        drop(guard);
+        return match result {
+            Ok(()) => {
+                dev_info!(
+                    dev,
+                    "G18 stage {} complete; exiting ENODEV with every owner retained\n",
+                    stage
+                );
+                Err(ENODEV)
+            }
+            Err(error) => Err(error),
+        };
     }
     let session = retained.0.as_mut().ok_or(EIO)?;
     let result = session.run();
     dev_info!(dev, "G18 stage {} transaction result={:?}\n", stage, result);
     if result.is_err() {
-        if stage == STAGE_RENDER { dev_err!(dev, "G18_RENDER_H1_FAIL result={:?} owners=retained no-retry\n", result); }
         session.dump_fault_evidence("failed stage");
     }
     let _ = retained.stop("stage end");

@@ -363,9 +363,9 @@ static inline int dcp_select_color_mode(const struct dcp_display_mode *mode,
 
 	if (dcp_color_request_is_default(req)) {
 		/*
-		 * The timing's own pick can be a DSC-required element (10-bit RGB
-		 * at 2560x1600@165 over HDMI) next to one that runs uncompressed
-		 * (8-bit RGB): without DSC, the scan below picks among the others.
+		 * The timing's own pick (or cached PQ pick) can be a
+		 * DSC-required element next to one that runs uncompressed:
+		 * without DSC, the scan below picks among the others.
 		 */
 		if (req->eotf == HDMI_EOTF_TRADITIONAL_GAMMA_SDR &&
 		    req->colorspace == DRM_MODE_COLORIMETRY_DEFAULT &&
@@ -373,9 +373,9 @@ static inline int dcp_select_color_mode(const struct dcp_display_mode *mode,
 			return dcp_default_sdr_color(mode, out);
 		if (req->eotf == HDMI_EOTF_SMPTE_ST2084 &&
 		    (req->colorspace == DRM_MODE_COLORIMETRY_DEFAULT ||
-		     req->colorspace == DRM_MODE_COLORIMETRY_BT2020_RGB)) {
-			if (!req->allow_hdr || mode->pq.score < 0 ||
-			    (req->no_dsc && mode->pq_dsc))
+		     req->colorspace == DRM_MODE_COLORIMETRY_BT2020_RGB) &&
+		    !(req->no_dsc && mode->pq_dsc)) {
+			if (!req->allow_hdr || mode->pq.score < 0)
 				return -EINVAL;
 			*out = mode->pq;
 			return 0;
@@ -408,6 +408,77 @@ static inline int dcp_select_color_mode(const struct dcp_display_mode *mode,
 		return -EINVAL;
 	dcp_color_mode_from_entry(out, best);
 	return 0;
+}
+
+/*
+ * Resolve the color element programmed during iomfb_modeset(). Falls back to
+ * the cached PQ or timing default when the request cannot be matched, while
+ * preserving req->no_dsc so a clockless engine never gets a DSC-required pick.
+ * Returns -EINVAL if req->no_dsc is set, the timing default needs DSC, and no
+ * uncompressed fallback candidate exists.
+ */
+static inline int
+dcp_resolve_modeset_color(struct dcp_display_mode *mode,
+			  const struct dcp_color_request *req,
+			  bool pq_requested,
+			  struct dcp_color_mode *selected,
+			  const struct dcp_color_mode **cmode_out)
+{
+	if (!dcp_select_color_mode(mode, req, selected)) {
+		mode->color_mode_id = selected->id;
+		*cmode_out = selected;
+		return 0;
+	}
+	if (pq_requested && mode->pq.score >= 0 &&
+	    !(req->no_dsc && mode->pq_dsc)) {
+		mode->color_mode_id = mode->pq.id;
+		*cmode_out = &mode->pq;
+		return 0;
+	}
+	if (req->no_dsc && mode->color_mode_dsc) {
+		struct dcp_color_request sdr = {
+			.eotf = HDMI_EOTF_TRADITIONAL_GAMMA_SDR,
+			.colorspace = DRM_MODE_COLORIMETRY_DEFAULT,
+			.color_format = DRM_CONNECTOR_COLOR_FORMAT_AUTO,
+			.broadcast_rgb = DRM_HDMI_BROADCAST_RGB_AUTO,
+			.allow_unsafe_sdr = req->allow_unsafe_sdr,
+			.default_rgb = req->default_rgb,
+			.no_dsc = true,
+		};
+
+		if (!dcp_select_color_mode(mode, &sdr, selected)) {
+			mode->color_mode_id = selected->id;
+			*cmode_out = selected;
+			return 0;
+		}
+		*cmode_out = NULL;
+		return -EINVAL;
+	}
+	if (mode->color_mode_id == mode->sdr_rgb.id)
+		*cmode_out = &mode->sdr_rgb;
+	else if (mode->color_mode_id == mode->sdr_444.id)
+		*cmode_out = &mode->sdr_444;
+	else if (mode->color_mode_id == mode->sdr.id)
+		*cmode_out = &mode->sdr;
+	else if (mode->color_mode_id == mode->best.id)
+		*cmode_out = &mode->best;
+	else
+		*cmode_out = NULL;
+	return 0;
+}
+
+/*
+ * Whether a T6050 external engine without firmware clocks (@unclocked) keeps
+ * off the color elements the firmware lists as DSC required
+ * (dcp_color_request.no_dsc).  On a Type-C output such a mode stays black
+ * (J716s, 2560x1600@240 over USB-C).  The fixed HDMI port, while it is not
+ * lent to a Type-C display, runs them: the K114s drives a Samsung S90F at
+ * 3840x2160@120 with DSC, and the firmware gives that timing no other element.
+ */
+static inline bool dcp_unclocked_refuses_dsc(bool unclocked, bool fixed_hdmi,
+					     bool typec_route)
+{
+	return unclocked && (typec_route || !fixed_hdmi);
 }
 
 #endif /* __APPLE_DCP_COLOR_H__ */

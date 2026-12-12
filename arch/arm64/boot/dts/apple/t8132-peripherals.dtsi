@@ -110,30 +110,35 @@
 	dart_disp0_companion1: iommu@30a314000 {
 		compatible = "apple,t8132-dart-smmu", "apple,dart-smmu";
 		reg = <0x3 0x0a314000 0x0 0x4000>;
+		power-domains = <&ps_disp_cpu>;
 		status = "disabled";
 	};
 
 	dart_dispext0_companion1: iommu@286314000 {
 		compatible = "apple,t8132-dart-smmu", "apple,dart-smmu";
 		reg = <0x2 0x86314000 0x0 0x4000>;
+		power-domains = <&ps_dispext0_cpu>;
 		status = "disabled";
 	};
 
 	dart_dispext1_companion1: iommu@48a314000 {
 		compatible = "apple,t8132-dart-smmu", "apple,dart-smmu";
 		reg = <0x4 0x8a314000 0x0 0x4000>;
+		power-domains = <&ps_dispext1_cpu>;
 		status = "disabled";
 	};
 
 	dart_isp_companion3: iommu@48e8f4000 {
 		compatible = "apple,t8132-dart-smmu", "apple,dart-smmu";
 		reg = <0x4 0x8e8f4000 0x0 0x4000>;
+		power-domains = <&ps_isp_sys>;
 		status = "disabled";
 	};
 
 	dart_isp_companion4: iommu@48e914000 {
 		compatible = "apple,t8132-dart-smmu", "apple,dart-smmu";
 		reg = <0x4 0x8e914000 0x0 0x4000>;
+		power-domains = <&ps_isp_sys>;
 		status = "disabled";
 	};
 
@@ -182,15 +187,22 @@
 		reg = <0x5 0x01810000 0x0 0x4000>;
 	};
 
-	apcie0_piodma: dma-controller@490030000 {
+	/*
+	 * Keep disabled while dart_apcie0 places its DMA window above 1 TiB:
+	 * the four-word request packet carries 36-bit addresses even though
+	 * ADT piodma-num-address-bits is 42 (#3345).
+	 */
+	apcie0_piodma: dma@490030000 {
 		compatible = "apple,t8132-pcie-piodma", "apple,pcie-piodma";
 		reg = <0x4 0x90030000 0x0 0x4000>,
 		      <0x4 0x90034000 0x0 0x4000>,
 		      <0x4 0x90038000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1233 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 		iommus = <&dart_apcie0 17>;
+		apple,pcie-host = <&pcie0>;
+		apple,address-bits = <42>;
+		status = "disabled";
 	};
 
 	atc0_dpin0: displayport@401e50000 {
@@ -235,6 +247,7 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1071 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_fpwm0>;
+		status = "disabled";
 	};
 
 	aes: crypto@3ad00c000 {
@@ -354,7 +367,7 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1040 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 1042 IRQ_TYPE_LEVEL_HIGH>;
-		power-domains = <&ps_msr>, <&ps_msr_ase_core>;
+		power-domains = <&pmp_report_msr>, <&ps_msr_ase_core>;
 		iommus = <&dart_scaler0 0>, <&dart_scaler0 1>;
 		clocks = <&peripheral_clocks 399>;
 		status = "okay";
@@ -365,7 +378,7 @@
 		reg = <0x3 0xa5000000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1019 IRQ_TYPE_LEVEL_HIGH>;
-		power-domains = <&ps_jpg>;
+		power-domains = <&ps_jpg>, <&pmp_report_jpg>;
 		iommus = <&dart_jpeg00 0>;
 		clocks = <&peripheral_clocks 322>, <&peripheral_clocks 323>;
 		status = "okay";
@@ -376,7 +389,7 @@
 		reg = <0x3 0xa5060000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1022 IRQ_TYPE_LEVEL_HIGH>;
-		power-domains = <&ps_jpg>;
+		power-domains = <&ps_jpg>, <&pmp_report_jpg>;
 		iommus = <&dart_jpeg10 0>;
 		clocks = <&peripheral_clocks 322>, <&peripheral_clocks 323>;
 		status = "okay";
@@ -395,9 +408,11 @@
 		             <AIC_IRQ 966 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 965 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_venc_dma>, <&ps_venc_pipe4>,
-				<&ps_venc_pipe5>, <&ps_venc_me0>, <&ps_venc_me1>;
-		power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1";
-		iommus = <&dart_ave0 0>, <&dart_ave1 0>;
+				<&ps_venc_pipe5>, <&ps_venc_me0>, <&ps_venc_me1>,
+				<&pmp_report_venc_sys>;
+		power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1", "perf";
+		iommus = <&dart_ave0 0>, <&dart_ave0 15>,
+			 <&dart_ave1 0>, <&dart_ave1 15>;
 		clocks = <&peripheral_clocks 430>;
 		status = "disabled";
 	};
@@ -424,4 +439,10 @@
 		#clock-cells = <1>;
 		status = "disabled";
 	};
+};
+
+/* Standard SPI chip-select timing for the Mesa Touch ID sensor (stays disabled on desktops). */
+&mesa {
+	spi-cs-setup-delay-ns = <20>;
+	spi-cs-hold-delay-ns = <20>;
 };

@@ -675,6 +675,11 @@ def policy(root):
         'static void dcp_announce_kick(', 'void dcp_firmware_metadata_announced(',
         'void dcp_firmware_metadata_hotplug('))
     state=r'''
+static void __attribute__((unused)) rate_dev_dbg(const void *dev, const char *fmt, ...)
+{ (void)dev; (void)fmt; }
+#ifndef dev_dbg
+#define dev_dbg rate_dev_dbg
+#endif
 #define U64_MAX UINT64_MAX
 #define READ_ONCE(v) (v)
 #define smp_load_acquire(p) (*(p))
@@ -852,7 +857,20 @@ int main(int argc,char **argv) {
     old=dcp_180hz_config_begin(&s,false);dcp_180hz_config_complete(&s,false,old,0x1e,false);assert(!current(&d,&m));
     d.dcpavserv.epoch=0;old=dcp_180hz_config_begin(&s,false);d.dcpavserv.epoch=1;
     dcp_180hz_config_complete(&s,false,old,0x1e,true);assert(d.rate_proof.rate.valid);qualify(&d,&s);assert(current(&d,&m));
-    puts("PASS: actual binary parser, Acer EDID, capacity, callback success, late-proof event, generation/AV lifetime and foreign-sink controls");
+    /* Paused announcement (announce.holding == false) must still queue a 180 Hz re-probe once proof completes, and stay silent without proof. */
+    d.announce.holding=false; d.metadata.epoch.connected=false; con.hotplug_wq.scheduled=0;
+    dcp_firmware_metadata_announced(&d);
+    assert(d.metadata.epoch.connected && con.hotplug_wq.scheduled==1);
+    dcp_180hz_invalidate(&d); d.metadata.epoch.connected=false; con.hotplug_wq.scheduled=0;
+    dcp_firmware_metadata_announced(&d);
+    assert(d.metadata.epoch.connected && con.hotplug_wq.scheduled==0);
+    /* Link config completing before dptxport[0].connected transitions true cannot queue early, then queues once connected and notified. */
+    d.dptxport[0].connected=false; con.hotplug_wq.scheduled=0;
+    qualify(&d,&s);
+    assert(con.hotplug_wq.scheduled==0);
+    d.dptxport[0].connected=true; dcp_180hz_notify(&d);
+    assert(con.hotplug_wq.scheduled==1);
+    puts("PASS: actual binary parser, Acer EDID, capacity, callback success, late-proof event, paused announce & late DPTX connect notify, generation/AV lifetime and foreign-sink controls");
 }
 '''.replace('PARSER_CHECKS', checks)
     unit=namespace['prefix']+namespace['metadata']+namespace['epoch']+namespace['header']+namespace['edid_header']+namespace['parser']+blobs+policy+proof+state+source+callback_types+callback_stubs+callback+connection+test
@@ -884,7 +902,9 @@ struct apple_connector {''')
     state = state.replace('u64 typec_generation; unsigned int nr_modes;', '''u64 typec_generation; unsigned int nr_modes;
     struct apple_epic *dcpavservep;
     void *desktop;
-    int fw_compat,width_mm,height_mm,fixed_connector_type; unsigned notch_height;
+    int fw_compat,width_mm,height_mm,fixed_connector_type; int connector_type; unsigned notch_height;
+    /* No panel pipe with a Type-C route here. */
+    bool clamshell; void *fixed_connector;
     bool modes_lock,modes_admitted,modes_provisional,placeholder_retried,external_native; int external_held;
     u64 modes_generation,dimensions_generation; struct work_struct dimensions_wq;
     struct { int width_mm,height_mm; unsigned adj_height_mm; } panel;
@@ -927,6 +947,7 @@ static int missing_u32_property(void)
 #define DPAVSERV_ENDPOINT_V2 0x2a
 #define DRM_CONNECTOR_eDP 14
 #define DRM_MODE_CONNECTOR_eDP 14
+#define DRM_MODE_CONNECTOR_USB 20
 #define DCP_FW_VER 26
 #define DCP_FW_VERSION(a,b,c) (a)
 #define SZ_1M (1024*1024)
@@ -936,7 +957,6 @@ static int missing_u32_property(void)
 #define dev_err(...) ((void)0)
 #define dev_warn(...) ((void)0)
 #define dev_info(...) ((void)0)
-#define dev_dbg(...) ((void)0)
 #define trace_dcpavserv_init(...) ((void)0)
 #include <stddef.h>
 static bool *hpd_lock,*av_lock;
@@ -1029,6 +1049,8 @@ static void disable_work_sync(struct work_struct *w) { (void)w; }
 #endif
 /* Nor the desktop 26.6 firmware. */
 #define DCP_FIRMWARE_V_26_6_DESKTOP (DCP_FIRMWARE_H17P + 3)
+/* Nor firmware 13.5, which the catalogue helpers name for the panel's VRR range. */
+#define DCP_FIRMWARE_V_13_5 (DCP_FIRMWARE_H17P + 4)
 /* Nor firmware 27, which the catalogue helpers name for its externals' parse flags. */
 #ifndef DCP_FIRMWARE_V_27_0
 #define DCP_FIRMWARE_V_27_0 (DCP_FIRMWARE_H17P + 5)
@@ -1040,7 +1062,7 @@ static void disable_work_sync(struct work_struct *w) { (void)w; }
 #define DIV_ROUND_UP(n,d) (((n)+(d)-1)/(d))
 static void dcp_update_connector_dimensions(struct apple_dcp *d,struct drm_connector *c)
 { (void)c;assert(d->fw_compat != DCP_FIRMWARE_V_26_6_DESKTOP); }
-'''+firmware_lineage(root)+internal_inline(root,'dcp_fw_is_14_7')+r'''/* Off T6030 machines the direct crossbar output is not clocked separately. */
+'''+firmware_lineage(root)+internal_inline(root,'dcp_fw_is_14_7')+internal_inline(root,'dcp_fw_vrr_live')+r'''/* Off T6030 machines the direct crossbar output is not clocked separately. */
 static int __attribute__((unused)) dcp_direct_crossbar_link(struct apple_dcp *d,bool up) { (void)d;(void)up;return 0; }
 '''
     transport = '\n'.join(block(av,marker) for marker in [
@@ -1076,7 +1098,7 @@ static int __attribute__((unused)) dcp_direct_crossbar_link(struct apple_dcp *d,
                     + mode_helpers)
     # The desktop 26.6 VRR filter is gone once that firmware takes adaptive sync.
     vrr_filter = block(iomfb,'static bool dcp_mode_vrr_supported(')+'\n' if 'static bool dcp_mode_vrr_supported(' in iomfb else ''
-    publication = block(iomfb,'static void dcp_clear_connector_edid(')+'\n'+block(iomfb,'static void dcp_consume_edid_invalidation(')+mode_helpers+vrr_filter+block(iomfb,'int dcp_get_modes(')+block(iomfb,'static const struct dcp_display_mode *\ndcp_find_mode(')+block(iomfb,'bool lookup_mode(')
+    publication = block(iomfb,'static void dcp_clear_connector_edid(')+'\n'+block(iomfb,'static void dcp_consume_edid_invalidation(')+mode_helpers+vrr_filter+block(iomfb,'int dcp_get_modes(')+'\n/* No paced rates here (dcp_paced_rates() is a T6050 panel\'s): a mode runs its own timing. */\nstatic const struct dcp_display_mode *dcp_paced_base(struct apple_dcp *d, const struct dcp_display_mode *m, unsigned int n, const struct dcp_display_mode *found){(void)d;(void)m;(void)n;return found;}\n'+block(iomfb,'static const struct dcp_display_mode *\ndcp_find_mode(')+block(iomfb,'bool lookup_mode(')
     if 'dcp_edid_sdr(' in publication:
         # Keep extracting the real publication path, including its SDR helper.
         # Model only kernel allocation/DRM ownership at the host boundary.
@@ -1417,6 +1439,8 @@ u32 lane_count, link_rate;''')
 #define trace_dptxport_call_set_link_rate(...) ((void)0)
 /* Not a T8132 dcpext: its DRM outputs never follow this link. */
 static bool dcp_is_t8132_ext(const struct apple_dcp *d) { (void)d; return false; }
+/* No T8132 dcpext release is outstanding on these links. */
+static bool dcp_t8132_link_report_late(struct apple_dcp *d, const char *what) { (void)d; (void)what; return false; }
 /* The J700 lane policy keys on the external H17P profile, not the AFK v2 codec. */
 static bool dcp_is_external_h17p(struct apple_dcp *d) { return d->hw.iomfb_method_profile==2; }
 struct device;
@@ -1459,7 +1483,7 @@ static int dcp_tunnel_set_rate(struct apple_dcp *d,void *phy,...) {
     struct work_struct external_stop_work,vblank_wq;
     bool external_physically_absent,main_display,typec_crtc_off,external_cable,external_error,external_power_attempted,external_stopped;
     bool external_hotplug_pending,external_hotplug_connected,typec_poweron_hpd;
-    bool t6040_relinking,t6040_plug_wait,hdmi_crtc_off;
+    bool ext_relinking,ext_plug_wait,hdmi_crtc_off,desktop_external,ext272_pipe_off;
     u64 external_stop_generation,external_rx_generation,external_crtc_generation;
     unsigned swap_watchdog_retrains;int typec_iomfb_hpd_ready,typec_display_ready;''')
     stubs = r'''
@@ -1475,11 +1499,12 @@ static void dcp_typec_fw_hotplug(struct apple_dcp *d,bool connected) { (void)d;(
 /* No built-in HDMI port: no power-up blink holds an unplug. */
 static bool dcp_hdmi_hold_unplug(struct apple_dcp *d) { (void)d;return false; }
 static bool dcp_hdmi_replugged(struct apple_dcp *d) { (void)d;return false; }
+static void av_service_unplug(struct apple_dcp *d) { (void)d; }
 /* The fixed-HDMI standby hold (hdmi_crtc_off) is never armed on this Type-C display. */
 #define queue_delayed_work(...) assert(!"HDMI standby hold in a Type-C scenario")
 #define cancel_delayed_work(...) assert(!"HDMI standby hold in a Type-C scenario")
 /* No T6040 sleep link work runs in this H17P scenario. */
-static void dcp_t6040_plug_done(struct apple_dcp *d,bool plug) { (void)d;(void)plug;assert(!"T6040 sleep link work in an H17P scenario"); }
+static void dcp_ext_plug_done(struct apple_dcp *d,bool plug) { (void)d;(void)plug;assert(!"T6040 sleep link work in an H17P scenario"); }
 '''
     dcp = (root / 'drivers/gpu/drm/apple/dcp.c').read_text()
     template = (root / 'drivers/gpu/drm/apple/iomfb_template.c').read_text()
@@ -1664,6 +1689,7 @@ struct apple_dcp {
 };
 static int system_freezable_wq;
 static unsigned submissions, cancellations, warnings;
+static void dev_dbg(void *dev, const char *fmt, ...) { (void)dev; (void)fmt; }
 static void dev_warn(void *dev, const char *fmt, ...) { (void)dev; (void)fmt; warnings++; }
 static bool dcp_180hz_fact_current(struct apple_dcp *d, const void *f)
 { (void)d; return ((const bool *)f)[0]; }

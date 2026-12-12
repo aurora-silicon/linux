@@ -27,6 +27,7 @@ FIXTURE = r'''
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+typedef uint16_t u16;
 typedef uint32_t u32;
 #define BIT(n) (1U << (n))
 #define GENMASK(h, l) ((~0U << (l)) & (~0U >> (31 - (h))))
@@ -395,9 +396,13 @@ static bool queue_work(struct workqueue_struct *wq, struct work_struct *work)
 struct apple_pcie_port {
     struct list_head entry;
     unsigned int idx;
+    unsigned int pme_irq;
+    bool pme_irq_disabled;
     bool link_failed;
     u8 regs[0x900];
 };
+static void disable_irq(unsigned int irq) { (void)irq; }
+static void enable_irq(unsigned int irq) { (void)irq; }
 struct pci_host_bridge;
 struct apple_pcie {
     struct device *dev;
@@ -408,6 +413,9 @@ struct apple_pcie {
     struct list_head hib_l1ss_pending;
     struct list_head hib_l1ss_rpm;
     struct mutex hib_l1ss_lock;
+    struct mutex l1ss_hold_lock;
+    unsigned int l1ss_hold_count;
+    bool hib_l1ss_held;
     struct work_struct hib_l1ss_work;
     atomic_t hib_l1ss_pending_cnt;
     bool hib_l1ss_closing;
@@ -856,6 +864,7 @@ static inline void dev_warn(struct device *dev, const char *fmt, ...)
     (void)fmt;
     warn_calls++;
 }
+#define WARN_ON_ONCE(cond) ({ bool __c = !!(cond); if (__c) warn_calls++; __c; })
 /* PRODUCTION */
 static const struct hw_info *match_compat(const char *compat)
 {
@@ -886,6 +895,9 @@ static void reset_host(struct device *dev, struct apple_pcie *pcie,
     list_init(&pcie->hib_l1ss_pending);
     list_init(&pcie->hib_l1ss_rpm);
     mutex_init(&pcie->hib_l1ss_lock);
+    mutex_init(&pcie->l1ss_hold_lock);
+    pcie->l1ss_hold_count = 0;
+    pcie->hib_l1ss_held = false;
     INIT_WORK(&pcie->hib_l1ss_work, apple_pcie_hib_l1ss_work_fn);
     atomic_set(&pcie->hib_l1ss_pending_cnt, 0);
     pcie->hib_l1ss_closing = false;
@@ -996,16 +1008,28 @@ int main(void)
     struct apple_pcie pcie;
     struct apple_pcie_pd pd;
     const struct hw_info *t6050 = match_compat("apple,t6050-pciec");
+    const struct hw_info *t8152 = match_compat("apple,t8152-pciec");
     const struct hw_info *t8132 = match_compat("apple,t8132-pciec");
     const struct hw_info *t6040 = match_compat("apple,t6040-pciec");
     const struct hw_info *t8103 = match_compat("apple,t8103-pciec");
     int nret;
 
-    /* T6050 PCIe-C opts into s2idle_hold_domain like T8132 and T6040. */
+    /* T6050 and T8152 PCIe-C opt into s2idle_hold_domain like T8132 and T6040. */
     assert(t6050 && t6050->tunneled && t6050->s2idle_hold_domain);
+    assert(t8152 && t8152->tunneled && t8152->s2idle_hold_domain);
     assert(t8132 && t8132->s2idle_hold_domain);
     assert(t6040 && t6040->s2idle_hold_domain);
     assert(t8103 && t8103->tunneled && !t8103->s2idle_hold_domain);
+
+    /* Non-retained T8152 kernel_init host holds domain across s2idle and releases. */
+    reset_host(&dev, &pcie, &pd, t8152, NULL);
+    assert(apple_pcie_can_keep_link(&pcie));
+    assert(apple_pcie_keep_link(&pcie));
+    assert(pcie.pd_held == 1 && dev.genpd_nb == &pd.nb);
+    nret = dev.genpd_nb->notifier_call(dev.genpd_nb, GENPD_NOTIFY_PRE_OFF, NULL);
+    assert(notifier_to_errno(nret) == -EBUSY && pd.vetoed == 1);
+    apple_pcie_release_domains(&pcie);
+    assert(pcie.pd_held == 0 && dev.genpd_nb == NULL && dev.remove_calls == 1);
 
     /* Non-retained T6050 cio_dart host (tunnel_cold_init) holds domain in s2idle and releases. */
     reset_host(&dev, &pcie, &pd, t6050, &cio_dart);
@@ -2413,7 +2437,8 @@ T8122_SLEEP_FIXTURE = r'''
 #include <stdio.h>
 #include <string.h>
 struct apple_dpin_policy { int unused; };
-static const struct apple_dpin_policy apple_dpin_m1, apple_dpin_m2;
+static const struct apple_dpin_policy apple_dpin_m1, apple_dpin_m2,
+    apple_dpin_m3 __attribute__((unused));
 struct apple_cio_hw {
     bool sleep_removes_domains;
     bool restart_on_wake;
@@ -2506,7 +2531,7 @@ int main(void)
     assert(t8122->restart_on_wake && t8103->restart_on_wake);
     assert(t8122->phy_shared_with_dwc3 && t8103->phy_shared_with_dwc3);
     assert(t8103->psd_power_cycle && t8103->stop_at_reboot && t8103->sleep_router_on_stop);
-    assert(t8122->dp == &apple_dpin_m1 && t8103->dp == &apple_dpin_m1);
+    assert(t8122->dp == &apple_dpin_SOC_DP && t8103->dp == &apple_dpin_m1);
     assert(!t8122->sleep_displays_first && !t8103->sleep_displays_first);
     assert(t6020->sleep_removes_domains && t6020->restart_on_wake);
     assert(t6020->phy_shared_with_dwc3 && t6020->stop_at_reboot && t6020->sleep_router_on_stop);
@@ -2573,6 +2598,8 @@ def test_shared_phy_cio_sleep(out, acio, soc):
                    if c in (compat, 'apple,t6020-usb4-acio', 'apple,t8103-usb4-acio')]
     assert len(match_lines) == 3, match_lines
     code = T8122_SLEEP_FIXTURE.replace('t8122', soc).replace('T8122', soc.upper())
+    # T8122 routers take the M3 DP IN policy (same ATC generation as T6030); T8112 keeps M1.
+    code = code.replace('SOC_DP', {'t8122': 'm3', 't8112': 'm1'}[soc])
     code = code.replace('/* PRODUCTION_HW */', '\n'.join(hw_defs))
     code = code.replace('/* MATCH_ENTRIES */', '\n'.join(match_lines))
     code = code.replace('/* PRODUCTION_FN */',
@@ -2659,7 +2686,7 @@ struct apple_dpin_ctx {
 struct apple_cio_hw { bool sleep_router_on_stop; bool lstx_after_boot; };
 struct apple_cio {
     const struct apple_cio_hw *hw;
-    int lock, pcie_tunnel_lock, dp_wq;
+    int lock, pcie_tunnel_lock, pcie_req_lock, dp_wq;
     struct device *dev;
     struct platform_device *nhi_pdev;
     unsigned int current_cable_info, target_cable_info;
@@ -2668,10 +2695,11 @@ struct apple_cio {
     bool pcie_tunnel_populated, pcie_quiesce_pending;
     bool resume_link_failed, link_lost_restart, link_lost_recheck;
     void *rtk;
+    void *t6040_phy;
     char *rc_base;
 };
 static int errs, sleep_ret, sleeps, reopens, destroyed, depopulated;
-static int poweroffs, freed, released;
+static int poweroffs, freed, released, phy_stops;
 static bool apple_cio_stop_pcie_tunnel(struct apple_cio *acio) { (void)acio; return true; }
 static int apple_cio_sleep_router_for_stop(struct apple_cio *acio) { (void)acio; sleeps++; return sleep_ret; }
 static void apple_cio_reopen_pcie_tunnel(struct apple_cio *acio, bool pcie) { (void)acio; assert(pcie); reopens++; }
@@ -2691,6 +2719,8 @@ static void apple_cio_lstx_hold(struct apple_cio *acio, bool high) { (void)acio;
 static void apple_cio_test_log_guards(struct apple_cio *acio) { (void)acio; }
 static void apple_cio_release_domains(struct apple_cio *acio) { (void)acio; released++; }
 static void apple_cio_power_down(struct apple_cio *acio) { apple_cio_release_domains(acio); }
+/* The PHY hears of the stop only once the domains are released. */
+static void apple_t6040_cio_router_stopped(void *phy) { (void)phy; assert(released); phy_stops++; }
 /* PRODUCTION */
 static struct device dev;
 static struct platform_device nhi;
@@ -2701,6 +2731,7 @@ static int stop(const struct apple_cio_hw *hw, int ret, enum apple_cio_awake awa
     *acio = (struct apple_cio){ .hw = hw, .dev = &dev, .nhi_pdev = &nhi,
                                 .current_cable_info = 0x51, .rtk = &rtk };
     errs = sleeps = reopens = destroyed = depopulated = poweroffs = freed = released = 0;
+    phy_stops = 0;
     sleep_ret = ret;
     return apple_cio_stop(acio, awake);
 }
@@ -2715,6 +2746,7 @@ int main(void)
         assert(stop(&sleeps_first, 0, awake, &acio) == 0);
         assert(sleeps == 1 && destroyed == 1 && depopulated == 1 && !reopens);
         assert(poweroffs == 1 && freed == 1 && released == 1 && !acio.current_cable_info);
+        assert(phy_stops == 1);
     }
     /* No sleep needed: unchanged. */
     assert(stop(&plain, -EIO, APPLE_CIO_AWAKE_KEEP, &acio) == 0);
@@ -2724,11 +2756,13 @@ int main(void)
     assert(stop(&sleeps_first, -EIO, APPLE_CIO_AWAKE_KEEP, &acio) == -EIO);
     assert(reopens == 1 && !destroyed && !depopulated && !poweroffs && !freed && !released);
     assert(acio.current_cable_info == 0x51 && acio.rtk == &rtk && errs);
+    assert(!phy_stops);
 
     /* Reboot: the children go, the co-processor and the domains stay. */
     assert(stop(&sleeps_first, -ENODEV, APPLE_CIO_AWAKE_HOLD, &acio) == -ENODEV);
     assert(!reopens && destroyed == 1 && depopulated == 1);
     assert(!poweroffs && !freed && !released && acio.rtk == &rtk && errs);
+    assert(!phy_stops);
 
     /* Removal: the device and its domains go. */
     assert(stop(&sleeps_first, -EIO, APPLE_CIO_AWAKE_FORCE, &acio) == 0);
@@ -2776,6 +2810,8 @@ def test_cio_stop(out, acio):
         'cio-stop-drop-link-lost-recheck': (
             'acio->link_lost_recheck = acio->link_lost_restart;',
             'acio->link_lost_recheck = false;'),
+        'cio-stop-phy-not-told': (
+            'apple_t6040_cio_router_stopped(acio->t6040_phy);', '(void)acio;'),
     }
     cases = {'cio-stop-production': code}
     for name, (old, new) in muts.items():
@@ -3135,13 +3171,18 @@ static void apple_pcie_hib_l1ss_work_fn(struct work_struct *work);
                                  'apple_pcie_hib_recheck_l1ss_cb',
                                  'apple_pcie_hib_recheck_l1ss',
                                  'apple_pcie_s2r_reinit',
+                                 'apple_pcie_l1ss_hold',
+                                 'apple_pcie_l1ss_release',
                                  'apple_pcie_prepare',
                                  'apple_pcie_suspend',
                                  'apple_pcie_complete'))))
     s2idle_code = S2IDLE_FIXTURE.replace('/* PRODUCTION */', s2idle_prod)
-    t6050_old = '\t.mps_timers\t\t= true,\n\t.s2idle_hold_domain\t= true,\n'
+    t6050_old = ('\t.mps_timers\t\t= true,\n\t.s2idle_hold_domain\t= true,\n'
+                 '\t.egpu_max_mrrs\t\t= 128,\n')
+    t8152_old = '\t.mps_timers\t\t= true,\n\t.s2idle_hold_domain\t= true,\n};'
     s2idle_muts = {
-        'drop-t6050-hold': (t6050_old, '\t.mps_timers\t\t= true,\n'),
+        'drop-t6050-hold': (t6050_old, '\t.mps_timers\t\t= true,\n\t.egpu_max_mrrs\t\t= 128,\n'),
+        'drop-t8152-hold': (t8152_old, '\t.mps_timers\t\t= true,\n};'),
         'drop-prepare-guard': (
             'pm_suspend_target_state != PM_SUSPEND_ON &&\n'
             '\t    !apple_pcie_can_keep_link(pcie)',
@@ -3505,31 +3546,30 @@ static void apple_pcie_hib_l1ss_work_fn(struct work_struct *work);
             '\tif (link->aspm_enabled == state)\n'
             '\t\treturn 0;'),
         'drop-hib-rpm-get': (
-            '\t\t\t\tpci_walk_bus(bridge->bus,\n'
-            '\t\t\t\t\t     apple_pcie_hib_rpm_pin_cb, &walk);',
-            '\t\t\t\t(void)rpm;'),
+            '\t\tpci_walk_bus(bridge->bus, apple_pcie_hib_rpm_pin_cb, &walk);',
+            '\t\t(void)rpm;'),
         'drop-hib-rpm-barrier': (
-            '\t\t\t\t\tif (!rpm->drained) {\n'
-            '\t\t\t\t\t\tpm_runtime_barrier(&rpm->pdev->dev);\n'
-            '\t\t\t\t\t\trpm->drained = true;\n'
-            '\t\t\t\t\t}',
-            '\t\t\t\t\trpm->drained = true;'),
-        'drop-hib-rpm-recheck-loop': (
-            '\t\t\t\tif (!walk.added)\n'
-            '\t\t\t\t\tbreak;',
-            '\t\t\t\tif (tries > 0 || !walk.added)\n'
-            '\t\t\t\t\tbreak;'),
-        'exhaust-returns-eagain': (
-            '\t\t\tif (walk.added) {\n'
-            '\t\t\t\tapple_pcie_hib_rpm_release(pcie);\n'
-            '\t\t\t\tapple_radio_complete(dev);\n'
-            '\t\t\t\treturn -EBUSY;\n'
+            '\t\t\tif (!rpm->drained) {\n'
+            '\t\t\t\tpm_runtime_barrier(&rpm->pdev->dev);\n'
+            '\t\t\t\trpm->drained = true;\n'
             '\t\t\t}',
-            '\t\t\tif (walk.added) {\n'
-            '\t\t\t\tapple_pcie_hib_rpm_release(pcie);\n'
-            '\t\t\t\tapple_radio_complete(dev);\n'
-            '\t\t\t\treturn -EAGAIN;\n'
-            '\t\t\t}'),
+            '\t\t\trpm->drained = true;'),
+        'drop-hib-rpm-recheck-loop': (
+            '\t\tif (!walk.added)\n'
+            '\t\t\tbreak;',
+            '\t\tif (tries > 0 || !walk.added)\n'
+            '\t\t\tbreak;'),
+        'exhaust-returns-eagain': (
+            '\tif (walk.added) {\n'
+            '\t\tapple_pcie_hib_rpm_release(pcie);\n'
+            '\t\tret = -EBUSY;\n'
+            '\t\tgoto out_unlock;\n'
+            '\t}',
+            '\tif (walk.added) {\n'
+            '\t\tapple_pcie_hib_rpm_release(pcie);\n'
+            '\t\tret = -EAGAIN;\n'
+            '\t\tgoto out_unlock;\n'
+            '\t}'),
         'drop-recheck-keep-snapshot-on-err': (
             '\tif (rhw.had_l1ss) {\n'
             '\t\tif (!saved) {',

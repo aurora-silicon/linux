@@ -4,6 +4,7 @@
 
 #include <linux/interrupt.h>
 #include <linux/mod_devicetable.h>
+#include <linux/mutex.h>
 #include <linux/workqueue.h>
 
 #define APPLE_SOC_EDAC_NAME	"apple_soc_edac"
@@ -74,6 +75,9 @@ struct apple_soc_edac_irq {
 	unsigned int retries;
 	unsigned int backoff_ms;
 	unsigned long armed_jiffies;
+	/* Protects irq_enabled and serializes enable_irq / disable_irq_nosync. */
+	struct mutex irq_lock;
+	bool irq_enabled;
 	struct delayed_work rearm;
 	/* The DT lists this source as latched by a wake from system sleep. */
 	bool wake_latched;
@@ -93,6 +97,8 @@ struct apple_soc_edac {
 #if IS_ENABLED(CONFIG_EDAC_APPLE_SOC_KUNIT_TEST)
 const char *apple_soc_edac_source(const struct apple_soc_edac_hw *hw,
 				 unsigned int index);
+bool apple_soc_edac_has_irq(const struct apple_soc_edac *edac,
+			    unsigned int count, int irq);
 u32 apple_soc_edac_read(void __iomem *reg);
 void apple_soc_edac_write(void __iomem *reg, u32 val);
 bool apple_soc_edac_t6041_status(struct apple_soc_edac_irq *irq_data,
@@ -104,6 +110,7 @@ bool apple_soc_edac_event_log_status(struct apple_soc_edac_irq *irq_data,
 void apple_soc_edac_rearm(struct work_struct *work);
 void apple_soc_edac_open_wake_windows(struct apple_soc_edac *edac);
 irqreturn_t apple_soc_edac_irq_thread(int irq, void *data);
+void apple_soc_edac_irq_teardown(struct apple_soc_edac_irq *irq_data);
 extern const struct of_device_id apple_soc_edac_of_match[];
 #endif
 

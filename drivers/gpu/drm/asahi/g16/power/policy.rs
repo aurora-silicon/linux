@@ -483,6 +483,21 @@ impl Governor {
         ramp_demand(self.demand, util, self.top).min(limit) > self.demand
     }
 
+    /// Live utilization percentage (0..=100) for thermal power accounting.
+    pub(crate) fn current_load_pct(&self, now: u64, busy: bool) -> u32 {
+        if !busy {
+            return self.average.min(100);
+        }
+        let window = now.wrapping_sub(self.window_ns);
+        let active = self.busy_since.map_or(0, |since| now.saturating_sub(since));
+        let live = if window > 0 {
+            utilization(self.busy_ns.saturating_add(active), window)
+        } else {
+            100
+        };
+        self.average.max(live).min(100)
+    }
+
     /// Closes the window once it is due and returns the state to publish
     /// under the ceiling `limit`; `busy` is whether flights are outstanding.
     pub(crate) fn govern(&mut self, now: u64, limit: u32, busy: bool) -> u32 {
@@ -1413,5 +1428,21 @@ mod tests {
             (0..=6).map(|l| clpc_cap_ceiling(8, l, 6)).collect::<Vec<_>>(),
             vec![8, 7, 6, 4, 3, 2, 1]
         );
+    }
+
+    #[test]
+    fn current_load_pct_tracks_cold_burst_and_idle_decay() {
+        let mut g = started();
+        assert_eq!(g.current_load_pct(T, false), 0);
+        // Cold burst reports high live load immediately before the first 20 ms window closes.
+        g.busy(T);
+        assert_eq!(g.current_load_pct(T + RAMP_WINDOW_NS, true), 100);
+        assert_eq!(g.govern(T + WINDOW_NS, TOP, true), TOP);
+        assert_eq!(g.current_load_pct(T + WINDOW_NS, true), 100);
+        // Idle falls back to the smoothed average and decays to zero.
+        g.idle(T + WINDOW_NS);
+        assert_eq!(g.current_load_pct(T + WINDOW_NS, false), 25);
+        assert_eq!(g.govern(T + 6 * WINDOW_NS, TOP, false), FLOOR);
+        assert_eq!(g.current_load_pct(T + 6 * WINDOW_NS, false), 0);
     }
 }

@@ -70,12 +70,25 @@
 &mtp_hid {
 	multi-touch {
 		firmware-name = "apple/tpmtfw-j713.bin";
+		/* Touch states and path IDs verified against live 0x75 captures. */
+		apple,touch-states;
+		/*
+		 * Hand classes past 12 mm on two reports, any contact past 22 mm
+		 * at once (fingers reach 11.1 mm on Linux, typing palms start at 12.3 mm).
+		 */
+		apple,palm-tool-area = <1200 2200>;
 	};
 };
 
 &aop_audio {
 	apple,chassis-name = "J713";
 	apple,machine-kind = "MacBook Air";
+	/*
+	 * The low-power microphone ring: the stream of the ADT's
+	 * lp-mic-io-buffer-device (dart-aop mapper-admac-base-ns, shared
+	 * with admac1).
+	 */
+	iommus = <&aop_dart 8>;
 };
 
 /*
@@ -200,42 +213,42 @@
  */
 / {
 	reserved-memory {
-		dcpext0_text: dcpext0-text {
+		dcpext0_text: dcpext0-text@0 {
 			compatible = "apple,asc-mem";
 			reg = <0x0 0x0 0x0 0x4000>;
 			no-map;
 			status = "disabled";
 		};
 
-		dcpext0_data: dcpext0-data {
+		dcpext0_data: dcpext0-data@0 {
 			compatible = "apple,asc-mem";
 			reg = <0x0 0x0 0x0 0x4000>;
 			no-map;
 			status = "disabled";
 		};
 
-		dcpext0_heap: dcpext0-heap {
+		dcpext0_heap: dcpext0-heap@0 {
 			compatible = "apple,asc-mem";
 			reg = <0x0 0x0 0x0 0x4000>;
 			no-map;
 			status = "disabled";
 		};
 
-		dcpext1_text: dcpext1-text {
+		dcpext1_text: dcpext1-text@0 {
 			compatible = "apple,asc-mem";
 			reg = <0x0 0x0 0x0 0x4000>;
 			no-map;
 			status = "disabled";
 		};
 
-		dcpext1_data: dcpext1-data {
+		dcpext1_data: dcpext1-data@0 {
 			compatible = "apple,asc-mem";
 			reg = <0x0 0x0 0x0 0x4000>;
 			no-map;
 			status = "disabled";
 		};
 
-		dcpext1_heap: dcpext1-heap {
+		dcpext1_heap: dcpext1-heap@0 {
 			compatible = "apple,asc-mem";
 			reg = <0x0 0x0 0x0 0x4000>;
 			no-map;
@@ -247,21 +260,24 @@
 &dcpext0 {
 	memory-region = <&dcpext0_text>, <&dcpext0_data>, <&dcpext0_heap>;
 	memory-region-names = "text", "data", "heap";
-	/*
-	 * Its deep-sleep stop writes the same words as the internal DCP's: its
-	 * DISPEXT0 power states and retention in the same blocks, and pmc-dcp,
-	 * which counts every powered DCP.
-	 */
-	apple,display-power = <&dcp_power>;
 };
 
 &dcpext1 {
 	memory-region = <&dcpext1_text>, <&dcpext1_data>, <&dcpext1_heap>;
 	memory-region-names = "text", "data", "heap";
-	/*
-	 * Its deep-sleep stop writes the same words as the internal DCP's: its
-	 * DISPEXT1 power states and retention in the same blocks, and pmc-dcp,
-	 * which counts every powered DCP.
-	 */
-	apple,display-power = <&dcp_power>;
 };
+
+/*
+ * SWDF/SWUF can stay busy without end in CMD1 on the J713's SN201202x
+ * controllers (reproduced against a dual-role PD partner), wedging
+ * subsequent SWSr/LOCK/SSPS commands with -EBUSY until controller reset.
+ */
+&hpm0 {
+	apple,no-data-role-swap;
+};
+
+&hpm1 {
+	apple,no-data-role-swap;
+};
+
+#include "macbook-air-13-camera-cutout.dtsi"
