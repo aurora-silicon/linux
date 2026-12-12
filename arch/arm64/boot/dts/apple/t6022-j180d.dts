@@ -11,6 +11,7 @@
 
 #include "t6022.dtsi"
 #include "t6022-jxxxd.dtsi"
+#include "t602x-desktop-pciec.dtsi"
 #include "t6022-pcie-ge.dtsi"
 
 / {
@@ -1264,16 +1265,22 @@
 
 #include "t6022-j180d-peripherals.dtsi"
 
-/* The Mac Pro also has a fourth router on die 1 (acio7/apciec7). */
+/* Only the Mac Pro has a full set of four USB4 ports on die 1. */
+&apciec2_die1 {
+	apple,pciec-kernel-init;
+};
+
 &usb4_3_pcie_tunnel_die1 {
 	status = "okay";
 };
 
 &apciec3_dart_die1 {
+#include "t602x-pciec-dart-tunables.dtsi"
 	status = "okay";
 };
 
 &apciec3_die1 {
+	apple,pciec-kernel-init;
 	status = "okay";
 };
 

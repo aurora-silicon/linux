@@ -263,23 +263,7 @@
 };
 #endif
 
-/*
- * Let the PCIe driver cold-initialize Thunderbolt PCIe tunnel ports 0-2 when
- * no firmware preinit handoff is present (matching t602x-j414-j416.dtsi);
- * apciec[0-2]_dart already carry t602x-pciec-dart-tunables.dtsi in
- * t602x-dieX.dtsi.
- */
-&apciec0 {
-	apple,pciec-kernel-init;
-};
-
-&apciec1 {
-	apple,pciec-kernel-init;
-};
-
-&apciec2 {
-	apple,pciec-kernel-init;
-};
+#include "t602x-desktop-pciec.dtsi"
 
 &hpm0 {
 	interrupts = <44 IRQ_TYPE_LEVEL_LOW>;
