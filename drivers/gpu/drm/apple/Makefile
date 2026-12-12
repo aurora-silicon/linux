@@ -15,6 +15,7 @@ appledrm-y += iomfb_v12_3.o
 appledrm-y += iomfb_v13_3.o
 appledrm-y += iomfb_v14_7_tpl.o
 appledrm-y += iomfb_v26_6_desktop.o
+appledrm-y += iomfb-properties.o
 appledrm-y += iomfb_v14_7.o iomfb_v14_7_link.o
 appledrm-$(CONFIG_DRM_APPLE_DCP_T8132) += iomfb_m4.o t8132_ext_drm.o
 appledrm-$(CONFIG_DRM_APPLE_DCP_T8152) += t8152_atc.o t8152_aux.o t8152_dptx.o
