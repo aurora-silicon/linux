@@ -491,6 +491,11 @@ struct brcmf_cfg80211_info {
 	 * escan_timeout to report it aborted; the firmware has no scan to abort.
 	 */
 	bool scan_busy_deferred;
+	/*
+	 * Gives up a join on the primary interface the firmware never answers.
+	 * Runs under the wiphy mutex, like the connect op that arms it.
+	 */
+	struct wiphy_delayed_work join_watchdog;
 	struct brcmf_cfg80211_vif *awdl_vif;
 	struct brcmf_if *awdl_failed_ifp;
 	struct wiphy_delayed_work awdl_timeout;

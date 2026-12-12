@@ -2993,6 +2993,9 @@ done:
 	if (err) {
 		clear_bit(BRCMF_VIF_STATUS_CONNECTING, &ifp->vif->sme_state);
 		brcmf_wedge_join_not_taken(cfg, ifp->vif);
+	} else if (brcmf_wedge_timed_vif(cfg, ifp->vif)) {
+		wiphy_delayed_work_queue(wiphy, &cfg->join_watchdog,
+					 msecs_to_jiffies(BRCMF_WEDGE_JOIN_ANSWER_MS));
 	}
 	brcmf_dbg(TRACE, "Exit\n");
 	return err;
@@ -8357,12 +8360,18 @@ brcmf_bss_connect_done(struct brcmf_cfg80211_info *cfg,
 	struct brcmf_cfg80211_connect_info *conn_info = cfg_to_conn(cfg);
 	struct cfg80211_connect_resp_params conn_params;
 	enum brcmf_wedge_kind wedge = BRCMF_WEDGE_NONE;
+	bool reported;
 	bool authorized;
 
 	brcmf_dbg(TRACE, "Enter\n");
 
-	if (test_and_clear_bit(BRCMF_VIF_STATUS_CONNECTING,
-			       &ifp->vif->sme_state)) {
+	/*
+	 * Taking CONNECTING is what claims the join: whoever wins reports it,
+	 * and a caller that changes its mind on the answer must check this.
+	 */
+	reported = test_and_clear_bit(BRCMF_VIF_STATUS_CONNECTING,
+				      &ifp->vif->sme_state);
+	if (reported) {
 		memset(&conn_params, 0, sizeof(conn_params));
 		if (completed) {
 			brcmf_get_assoc_ies(cfg, ifp);
@@ -8418,7 +8427,102 @@ brcmf_bss_connect_done(struct brcmf_cfg80211_info *cfg,
 	}
 	brcmf_wedge_recover(cfg, wedge);
 	brcmf_dbg(TRACE, "Exit\n");
-	return 0;
+	return reported ? 0 : -EALREADY;
+}
+
+/*
+ * The firmware took a join on the primary interface and has reported nothing
+ * for BRCMF_WEDGE_JOIN_ANSWER_MS. On BCM4387 this is a roam that replaces a
+ * live association and then sits for minutes, with iwd waiting on a connect
+ * result that never comes. Give the join up as a link loss would be handled
+ * (brcmf_notify_connect_status()): report it failed, drop whatever the
+ * firmware half made, and leave userspace to start over.
+ *
+ * This runs under the wiphy mutex. Userspace answers the failure with a new
+ * connect at once, and without the mutex that connect could set up its join
+ * between the report and the teardown below, which would then tear it down.
+ * A connect that arrives while the join is still pending cancels it itself
+ * (brcmf_cancel_pending_join()), so this leaves that join alone. The
+ * firmware's own answer arrives on the event thread, which does not hold
+ * this mutex, so the join is claimed with BRCMF_VIF_STATUS_CONNECTING when
+ * it is reported and a join the firmware answered first is left to it.
+ */
+static void brcmf_join_watchdog_worker(struct wiphy *wiphy,
+				       struct wiphy_work *work)
+{
+	struct brcmf_cfg80211_info *cfg =
+		container_of(work, struct brcmf_cfg80211_info,
+			     join_watchdog.work);
+	struct net_device *ndev = cfg_to_ndev(cfg);
+	struct brcmf_if *ifp = netdev_priv(ndev);
+	struct brcmf_cfg80211_vif *vif = ifp->vif;
+	struct brcmf_event_msg e = {};
+	unsigned long left;
+	bool unanswered;
+	bool connected;
+
+	/*
+	 * brcmf_cancel_pending_join() has taken this join over: it reports it
+	 * failed or resets the station, and keeps its events off the next
+	 * connect until it does.
+	 */
+	if (brcmf_join_canceling(vif))
+		return;
+
+	spin_lock_bh(&cfg->wedge_lock);
+	unanswered = brcmf_wedge_join_unanswered(&cfg->wedge, jiffies, &left);
+	spin_unlock_bh(&cfg->wedge_lock);
+	if (left) {
+		/* A newer join restarted the clock. */
+		wiphy_delayed_work_queue(wiphy, &cfg->join_watchdog, left);
+		return;
+	}
+	if (!unanswered ||
+	    !test_bit(BRCMF_VIF_STATUS_CONNECTING, &vif->sme_state))
+		return;
+
+	connected = test_bit(BRCMF_VIF_STATUS_CONNECTED, &vif->sme_state);
+	e.event_code = BRCMF_E_SET_SSID;
+	e.status = BRCMF_E_STATUS_TIMEOUT;
+	memcpy(e.addr, vif->profile.bssid, ETH_ALEN);
+	/*
+	 * Claim the join and report it failed in one step. The firmware's own
+	 * answer comes from the event thread, which does not hold this mutex,
+	 * so a link-up landing between the test above and here would be
+	 * reported as a success and then torn down below.
+	 */
+	if (brcmf_bss_connect_done(cfg, ndev, &e, false))
+		return;
+	wiphy_err(cfg->wiphy,
+		  "join to %pM%s got no answer from the firmware in %d ms, giving it up\n",
+		  vif->profile.bssid, connected ? " (a reassociation)" : "",
+		  BRCMF_WEDGE_JOIN_ANSWER_MS);
+	if (!brcmf_link_down(vif, WLAN_REASON_UNSPECIFIED, true) &&
+	    cfg->pub->bus_if->state == BRCMF_BUS_UP)
+		brcmf_fil_cmd_data_set(ifp, BRCMF_C_DISASSOC, NULL, 0);
+	brcmf_init_prof(&vif->profile);
+	if (connected)
+		brcmf_net_setcarrier(ifp, false);
+}
+
+/*
+ * What the firmware reports while a join replaces a live association: the
+ * events that should end such a join are not known for BCM4387, and one that
+ * goes unanswered (brcmf_join_watchdog_worker()) is otherwise silent.
+ */
+static void brcmf_log_reassoc_event(struct brcmf_cfg80211_info *cfg,
+				    struct brcmf_if *ifp,
+				    const struct brcmf_event_msg *e)
+{
+	struct brcmf_cfg80211_vif *vif = ifp->vif;
+
+	if (!test_bit(BRCMF_VIF_STATUS_CONNECTING, &vif->sme_state) ||
+	    !test_bit(BRCMF_VIF_STATUS_CONNECTED, &vif->sme_state))
+		return;
+	wiphy_info(cfg->wiphy,
+		   "reassociating to %pM: firmware event %s (%u), status %u, reason %u, flags %#x, from %pM\n",
+		   vif->profile.bssid, brcmf_fweh_event_name(e->event_code),
+		   e->event_code, e->status, e->reason, e->flags, e->addr);
 }
 
 static s32
@@ -8499,6 +8603,9 @@ brcmf_notify_connect_status(struct brcmf_if *ifp,
 		return 0;
 	}
 
+	if (!brcmf_is_apmode(ifp->vif))
+		brcmf_log_reassoc_event(cfg, ifp, e);
+
 	if (brcmf_is_apmode(ifp->vif)) {
 		err = brcmf_notify_connect_status_ap(cfg, ndev, e, data);
 	} else if (brcmf_is_linkup(ifp->vif, e)) {
@@ -8562,6 +8669,7 @@ brcmf_notify_roaming_status(struct brcmf_if *ifp,
 	if (brcmf_join_canceling(ifp->vif))
 		return 0;
 
+	brcmf_log_reassoc_event(cfg, ifp, e);
 	if (event == BRCMF_E_ROAM && status == BRCMF_E_STATUS_SUCCESS) {
 		if (test_bit(BRCMF_VIF_STATUS_CONNECTED,
 			     &ifp->vif->sme_state)) {
@@ -8795,6 +8903,7 @@ static s32 wl_init_priv(struct brcmf_cfg80211_info *cfg)
 		return err;
 	spin_lock_init(&cfg->wedge_lock);
 	brcmf_wedge_init(&cfg->wedge);
+	wiphy_delayed_work_init(&cfg->join_watchdog, brcmf_join_watchdog_worker);
 	brcmf_register_event_handlers(cfg);
 	mutex_init(&cfg->usr_sync);
 	brcmf_init_escan(cfg);
@@ -10799,6 +10908,9 @@ void brcmf_cfg80211_detach(struct brcmf_cfg80211_info *cfg)
 	if (!cfg)
 		return;
 
+	wiphy_lock(cfg->wiphy);
+	wiphy_delayed_work_cancel(cfg->wiphy, &cfg->join_watchdog);
+	wiphy_unlock(cfg->wiphy);
 	brcmf_pno_detach(cfg);
 	brcmf_btcoex_detach(cfg);
 	wiphy_unregister(cfg->wiphy);

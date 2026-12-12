@@ -168,6 +168,33 @@ static void brcmf_wedge_join_peer_busy(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, w.fail_count, 0U);
 }
 
+static void brcmf_wedge_join_answer_deadline(struct kunit *test)
+{
+	struct brcmf_join_wedge w;
+	unsigned long t = ULONG_MAX - MS(3000);	/* across a jiffies wrap */
+	unsigned long left;
+
+	brcmf_wedge_init(&w);
+	/* No join pending: nothing to wait for. */
+	KUNIT_EXPECT_FALSE(test, brcmf_wedge_join_unanswered(&w, t, &left));
+	KUNIT_EXPECT_EQ(test, left, 0UL);
+
+	brcmf_wedge_join_started(&w, t);
+	KUNIT_EXPECT_FALSE(test, brcmf_wedge_join_unanswered(&w, t + MS(4100), &left));
+	KUNIT_EXPECT_EQ(test, left, MS(BRCMF_WEDGE_JOIN_ANSWER_MS) - MS(4100));
+	KUNIT_EXPECT_TRUE(test, brcmf_wedge_join_unanswered(&w, t + MS(BRCMF_WEDGE_JOIN_ANSWER_MS),
+							    &left));
+	KUNIT_EXPECT_EQ(test, left, 0UL);
+
+	/* An answer, or a join the firmware refused, ends the wait. */
+	brcmf_wedge_join_done(&w, t + MS(4100), false, false);
+	KUNIT_EXPECT_FALSE(test, brcmf_wedge_join_unanswered(&w, t + MS(60000), &left));
+	brcmf_wedge_join_started(&w, t);
+	brcmf_wedge_join_aborted(&w);
+	KUNIT_EXPECT_FALSE(test, brcmf_wedge_join_unanswered(&w, t + MS(60000), &left));
+	KUNIT_EXPECT_EQ(test, left, 0UL);
+}
+
 static void brcmf_wedge_jiffies_wrap(struct kunit *test)
 {
 	struct brcmf_join_wedge w;
@@ -191,6 +218,7 @@ static struct kunit_case brcmf_join_wedge_cases[] = {
 	KUNIT_CASE(brcmf_wedge_join_slow_or_success_resets),
 	KUNIT_CASE(brcmf_wedge_join_unmatched_failure),
 	KUNIT_CASE(brcmf_wedge_join_peer_busy),
+	KUNIT_CASE(brcmf_wedge_join_answer_deadline),
 	KUNIT_CASE(brcmf_wedge_jiffies_wrap),
 	{}
 };
