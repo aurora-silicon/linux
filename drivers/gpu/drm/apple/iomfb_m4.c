@@ -3932,12 +3932,14 @@ static int iomfb_m4_send_matrix(struct iomfb_m4 *dcp)
 {
 	struct iomfb_set_matrix_req req = { .location = 9 };
 	struct iomfb_set_matrix_resp resp = {};
+	u64 matrix[9];
 	int ret;
 
 	lockdep_assert_held(&dcp->lock);
 	if (!dcp->ctm_pending && !dcp->adapt_pending)
 		return 0;
-	iomfb_m4_matrix(dcp, req.matrix);
+	iomfb_m4_matrix(dcp, matrix);
+	memcpy(req.matrix, matrix, sizeof(req.matrix));
 	ret = dcp_m4_runtime_call(dcp->runtime, 423, false, &req, sizeof(req),
 				  &resp, sizeof(resp));
 	if (ret)
