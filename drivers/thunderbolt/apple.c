@@ -4481,7 +4481,7 @@ static void apple_cio_link_lost_work(struct work_struct *work)
 	u64 activity = 0;
 	bool notify = false;
 
-	scoped_guard(mutex, &acio->lock) {
+	scoped_cond_guard(mutex_try, goto retry, &acio->lock) {
 		if (acio->removing || !acio->current_cable_info ||
 		    !acio->target_cable_info ||
 		    acio->sleep_phase != APPLE_CIO_SLEEP_OPEN ||
@@ -4531,6 +4531,16 @@ static void apple_cio_link_lost_work(struct work_struct *work)
 	/* CD321x may tear down the NHI: never notify under either driver lock. */
 	if (notify)
 		typec_thunderbolt_switch_notify(acio->tbt_switch);
+	return;
+
+retry:
+	/*
+	 * Port stop can hold lock while PCI removes a tunneled device.
+	 * Do not tie up a freezable worker or delay a newer link event.
+	 * The next check revalidates the cable and port generation.
+	 */
+	queue_delayed_work(system_freezable_wq, &acio->link_lost_work,
+			   msecs_to_jiffies(APPLE_CIO_LINK_LOST_MS));
 }
 
 static void apple_cio_resume_link_work(struct work_struct *work)
