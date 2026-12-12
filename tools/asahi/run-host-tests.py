@@ -140,6 +140,8 @@ ASAHI_TESTS = {
                                    'forget-thermal-fault', 'write-on-volt-error',
                                    'skip-stepdown-on-volt-error', 'raise-on-volt-error',
                                    'relax-on-dropout',
+                                   'zero-as-headroom', 'zero-loses-clamp',
+                                   'zero-disables-sensor', 'zero-strands-cap', 'idle-loses-clamp',
                                    'replan-every-poll', 'no-failure-retry',
                                    'drop-volt-key',
                                    'drop-floor'), out()),
