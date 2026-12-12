@@ -769,14 +769,15 @@ static void av1_build_scaling_lut(const u8 *vals, const u8 *scales, u8 npts, u8 
 	for (x = 0; x < vals[0]; x++)
 		lut[x] = scales[0];
 	for (i = 0; i + 1 < npts; i++) {
-		s32 dx = vals[i + 1] - vals[i];
+		s32 dx = (s32)vals[i + 1] - (s32)vals[i];
 		s32 dy = (s32)scales[i + 1] - (s32)scales[i];
+		s32 delta = dx ? dy * ((65536 + (dx >> 1)) / dx) : 0;
 
-		for (x = vals[i]; x < vals[i + 1]; x++) {
-			s32 v = scales[i] +
-				(dx ? DIV_ROUND_CLOSEST(dy * (s32)(x - vals[i]), dx) : 0);
+		for (x = 0; x < (unsigned int)dx; x++) {
+			s32 v = (s32)scales[i] +
+				(s32)(((s64)x * delta + 32768) >> 16);
 
-			lut[x] = clamp_t(s32, v, 0, 255);
+			lut[vals[i] + x] = clamp_t(s32, v, 0, 255);
 		}
 	}
 	for (x = vals[npts - 1]; x < 256; x++)

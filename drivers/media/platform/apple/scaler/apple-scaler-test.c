@@ -2856,6 +2856,52 @@ static void asc_test_msr23_film_grain_per_frame(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B0 + 0x64) & GENMASK(21, 17), (u32)BIT(17));
 }
 
+static void asc_test_msr23_film_grain_scaling_lut(struct kunit *test)
+{
+	struct msr23_job job = {};
+	struct msr23_out out = {};
+	struct v4l2_ctrl_av1_film_grain *fg = &job.film_grain;
+	u8 *img;
+	u32 w;
+
+	img = kunit_kzalloc(test, MSR23_IMG_LEN, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, img);
+
+	msr23_pic(&job.src, V4L2_PIX_FMT_NV12, 1920, 1080, 1, 1);
+	msr23_pic(&job.dst, V4L2_PIX_FMT_NV12, 1920, 1080, 1, 1);
+	job.film_grain_en = true;
+	fg->flags = V4L2_AV1_FILM_GRAIN_FLAG_APPLY_GRAIN;
+
+	/*
+	 * Verify AV1 7.18.3.5 fixed-point reciprocal slope + bias before shift:
+	 *  - Y: (0, 2) -> (2, 1) at x = 1 must round to 2 (not 1)
+	 *  - Cb: (0, 0) -> (12, 1) at x = 6 must round to 0 (not 1)
+	 */
+	fg->num_y_points = 2;
+	fg->point_y_value[0] = 0;
+	fg->point_y_scaling[0] = 2;
+	fg->point_y_value[1] = 2;
+	fg->point_y_scaling[1] = 1;
+
+	fg->num_cb_points = 2;
+	fg->point_cb_value[0] = 0;
+	fg->point_cb_scaling[0] = 0;
+	fg->point_cb_value[1] = 12;
+	fg->point_cb_scaling[1] = 1;
+
+	KUNIT_ASSERT_EQ(test, msr23_build(&job, img, &out), 0);
+
+	/* Y LUT word 0 packs entries 0..3; entry 1 is byte 1 */
+	w = msr23_word(img, T_MSR23_B4 + 0x6000);
+	KUNIT_EXPECT_EQ(test, (w >> 0) & 0xff, 2U);
+	KUNIT_EXPECT_EQ(test, (w >> 8) & 0xff, 2U);
+	KUNIT_EXPECT_EQ(test, (w >> 16) & 0xff, 1U);
+
+	/* Cb LUT word 1 packs entries 4..7; entry 6 is byte 2 */
+	w = msr23_word(img, T_MSR23_B4 + 0x6100 + 4);
+	KUNIT_EXPECT_EQ(test, (w >> 16) & 0xff, 0U);
+}
+
 static struct kunit_case asc_test_cases[] = {
 	KUNIT_CASE_PARAM(asc_test_csc, asc_csc_gen_params),
 	KUNIT_CASE(asc_test_csc_rejects),
@@ -2885,6 +2931,7 @@ static struct kunit_case asc_test_cases[] = {
 	KUNIT_CASE(asc_test_msr23_interchange),
 	KUNIT_CASE(asc_test_msr23_film_grain),
 	KUNIT_CASE(asc_test_msr23_film_grain_per_frame),
+	KUNIT_CASE(asc_test_msr23_film_grain_scaling_lut),
 	KUNIT_CASE(asc_test_job_msr10),
 	KUNIT_CASE(asc_test_watchdog_armed_before_start),
 	KUNIT_CASE(asc_test_irq_syncs_watchdog_before_finish),
