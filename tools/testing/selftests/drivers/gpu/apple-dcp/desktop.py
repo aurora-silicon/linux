@@ -13,12 +13,13 @@ def modeset_unmap(root):
     header = (base / 'iomfb_v26_6_desktop.h').read_text()
     # Reuse the transport boundary mocks, retaining the real callback dispatcher.
     prefix = lifecycle.dispatcher(root).split('static bool dcp_external_zero_reply(')[0]
-    prefix = prefix.replace('struct dcp_channel { unsigned depth; void *output[8]; unsigned end[8]; };', r'''
+    prefix = prefix.replace('struct dcp_channel { unsigned depth; void *output[8]; unsigned end[8]; u8 *cb_shadow; void *cb_reply[8]; u32 cb_reply_len[8]; bool command[8]; };', r'''
 struct apple_dcp;
 typedef void (*dcp_callback_t)(struct apple_dcp *, void *, void *);
 struct dcp_channel {
     unsigned depth; void *output[8], *cookies[8]; unsigned end[8];
     dcp_callback_t callbacks[8]; struct dcp_packet_header header[8];
+    u8 *cb_shadow; void *cb_reply[8]; u32 cb_reply_len[8]; bool command[8];
 };
 struct sg_table {void *sgl;};
 struct dcp_mem_descriptor {void *buf;u64 dva,reg;size_t size;bool piodma_mapped;struct sg_table map;};
@@ -31,8 +32,8 @@ struct dcp_mem_descriptor {void *buf;u64 dva,reg;size_t size;bool piodma_mapped;
 ''')
     prefix = prefix.replace('DCP_CONTEXT_CB = 0, DCP_CONTEXT_ASYNC = 3',
                             'DCP_CONTEXT_CB = 0, DCP_CONTEXT_CMD = 1, DCP_CONTEXT_ASYNC = 3')
-    prefix = prefix.replace('(void)c; return &d->channel;',
-                            'return c==DCP_CONTEXT_CMD?&d->command:&d->channel;')
+    prefix = prefix.replace('(void)c; return dcp_shadowed(&d->channel);',
+                            'return c==DCP_CONTEXT_CMD?&d->command:dcp_shadowed(&d->channel);')
     prefix = prefix.replace('((void)dev)', '((void)dcp->dev)')
     prefix += r'''
 #include <sys/types.h>
@@ -131,7 +132,7 @@ int main(void)
     struct dcp_wait_cookie wait={.status=~0U,.refcount=2};
     /* The firmware pauses an A413 modeset until its D202 is acknowledged. */
     __typeof__(*d.desktop) desktop={0};d.desktop=&desktop;
-    d.command.depth=1;d.command.header[0]=command.h;
+    d.command.depth=1;d.command.command[0]=true;d.command.header[0]=command.h;
     d.command.callbacks[0]=complete_set_digital_out_mode;
     d.command.cookies[0]=&wait;d.command.output[0]=&command.status;
     d.memdesc[1]=(struct dcp_mem_descriptor){.buf=&d,.dva=0x8000,.size=4096,.map={.sgl=&d}};
@@ -210,6 +211,11 @@ def brightness_takeover(root):
         'static bool dcp_backlight_controls_device('))
     # The 14.7 panel's nits policy and class operations (an M3 internal
     # panel) never run on the desktop panel.
+    if 'static const struct backlight_ops *dcp_backlight_select_ops(' in source:
+        functions = ('static const int dcp_backlight_ops_m4;\n' +
+                     block(source, 'static const struct backlight_ops *dcp_backlight_select_ops(')
+                     .replace('const struct backlight_ops *', 'const int *') +
+                     '\n' + functions)
     if 'static bool dcp_backlight_presents_nits(' in source:
         functions = ('static bool iomfb_v14_7_panel_nits(struct apple_dcp *d) '
                      '{(void)d;return false;}\n'
@@ -225,7 +231,7 @@ def brightness_takeover(root):
 #define DCP_FIRMWARE_H17P 1
 #define DCP_FIRMWARE_V_27_0 6
 #define DCP_IOMFB_METHODS_H17G 7
-static bool v27_keep_level = true;
+static const bool v27_keep_level = true;
 static bool pm_suspend_via_firmware(void) {return false;}
 #define MAX_BRIGHTNESS_PART2 510U
 #define BACKLIGHT_PLATFORM 1
@@ -246,7 +252,7 @@ struct backlight_device {struct backlight_properties props;void *data;bool ops_l
 struct apple_dcp {
     int fw_compat;bool quiescing,crashed;
     struct {int iomfb_method_profile;} hw;
-    struct {u32 maximum,nits,dac;bool update;struct backlight_device *bl_dev;
+    struct {u32 maximum,nits,dac;bool update,off;struct backlight_device *bl_dev;
         u32 level,fade_from,fade_to;bool fading;unsigned long fade_start;int fade_work;
         struct dcp_bl_presented presented;} brightness;
     struct {bool lock;struct dcp_backlight_state state;unsigned long fade_start;
@@ -381,7 +387,7 @@ struct dcp_modeset_cookie {struct dcp_wait_cookie wait;bool vrr;};
     /* A fresh channel has an A413 outstanding; inject a valid but unknown D. */
     d.crashed=false;desktop.modeset_active=true;desktop.modeset_callback_error=false;
     struct dcp_modeset_cookie mode={.wait={.status=~0U,.refcount=2},.vrr=true};
-    d.command.depth=1;d.command.header[0]=command.h;
+    d.command.depth=1;d.command.command[0]=true;d.command.header[0]=command.h;
     d.command.callbacks[0]=dcp_modeset_actual_done;
     d.command.cookies[0]=&mode;d.command.output[0]=&command.status;
     case_tag=499;h->in_len=4;h->out_len=4;
@@ -397,7 +403,7 @@ struct dcp_modeset_cookie {struct dcp_wait_cookie wait;bool vrr;};
     /* The next fixed modeset is independent and completes normally. */
     desktop.modeset_active=false;desktop.modeset_callback_error=false;
     mode=(struct dcp_modeset_cookie){.wait={.status=~0U,.refcount=2}};
-    d.command.depth=1;d.command.header[0]=command.h;
+    d.command.depth=1;d.command.command[0]=true;d.command.header[0]=command.h;
     d.command.callbacks[0]=dcp_modeset_actual_done;
     d.command.cookies[0]=&mode;d.command.output[0]=&command.status;
     dcpep_handle_ack(&d,DCP_CONTEXT_CMD);
@@ -424,6 +430,9 @@ def panel_identity(root, output=None):
     helpers = '\n'.join(block(source, name) for name in (
         'void dcp_panel_metadata_replace(', 'static bool dcp_panel_edid_has_identity(', 'void dcp_panel_edid_receive(', 'bool dcp_panel_metadata_current(',
         'const struct drm_edid *dcp_panel_edid_snapshot('))
+    # A desktop 26.6 panel is not paced (dcp_panel_paced_min() is firmware 27's).
+    helpers = ('static u32 dcp_panel_paced_min(struct apple_dcp *d, const struct dcp_display_mode *m,'
+               ' unsigned int n) { (void)d; (void)m; (void)n; return 0; }\n') + helpers
     backend = (root / 'drivers/gpu/drm/apple/iomfb_v26_6_desktop.c').read_text()
     dictionary = block((root/'drivers/gpu/drm/apple/parser.c').read_text(), 'static int parse_panel_edid_value(')
     dictionary += block((root/'drivers/gpu/drm/apple/parser.c').read_text(), 'int parse_panel_edid_data(')
@@ -447,14 +456,12 @@ def panel_identity(root, output=None):
 #endif
 ''' + block((root / 'drivers/gpu/drm/apple/dcp-internal.h').read_text(), 'struct dcp_panel_identity {') + r''';
 struct apple_dcp {
-    int fw_compat;bool has_panel;struct {bool no_fw27_panel_pq;} hw;struct {bool lock;} metadata;
+    int fw_compat;bool has_panel;struct {bool lock;} metadata;
     struct dcp_panel_identity *panel_identity;
     struct {u32 width_mm,height_mm,adj_height_mm,peak_nits;const struct dcp_color_space *color_target;} panel;void *connector;
 };
 static unsigned notifications __attribute__((unused));
 static bool dcp_has_panel(struct apple_dcp *d) {return d->has_panel;}
-/* 27 stands for DCP_FIRMWARE_V_27_0 here. */
-static bool dcp_fw_panel_decodes_pq(struct apple_dcp *d) {return !(d->fw_compat == 27 && d->hw.no_fw27_panel_pq);}
 static void dcp_queue_hotplug(void *con) {assert(con);notifications++;}
 ''' + helpers + dictionary + '\nstatic const u8 attributes[]={'+','.join(map(str,raw))+'};\n' + 'static const u8 product[]={'+','.join(map(str,product))+'};\n' + 'static const u8 minimal[]={'+','.join(map(str,minimal))+'};\n' + r'''
 int main(int argc, char **argv)
@@ -482,17 +489,6 @@ int main(int argc, char **argv)
     assert(!IS_ERR(hdr) && drm_edid_valid(hdr) && hdr->size==256);
     assert(!memcmp(hdr->cta,"\x02\x03\x0f\x00\xe3\x05\x80\x00\xe6\x06\x05\x01\xa0\xa0\x00",15));
     drm_edid_free(hdr);
-    /* Firmware 27 with no_fw27_panel_pq omits the HDR block; without the quirk it stays. */
-    d.fw_compat=27;
-    const struct drm_edid *fw27_ok=dcp_panel_edid_snapshot(&d,modes,3,&generation);
-    assert(!IS_ERR(fw27_ok) && drm_edid_valid(fw27_ok) && fw27_ok->size==256);
-    drm_edid_free(fw27_ok);
-    d.hw.no_fw27_panel_pq=true;
-    const struct drm_edid *nopq=dcp_panel_edid_snapshot(&d,modes,3,&generation);
-    assert(!IS_ERR(nopq) && drm_edid_valid(nopq) && nopq->size==128);
-    drm_edid_free(nopq);
-    d.hw.no_fw27_panel_pq=false;
-    d.fw_compat=5;
     d.panel.peak_nits=0;
     const struct drm_edid *fallback=dcp_panel_edid_snapshot(&d,modes,3,&generation);
     assert(!IS_ERR(fallback) && drm_edid_valid(fallback) && fallback->size==128);

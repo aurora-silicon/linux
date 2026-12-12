@@ -577,6 +577,176 @@ static void spihid_test_status_classification(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, spihid->get_report_recovered, 2);
 }
 
+static void spihid_test_device_info_strings(struct kunit *test)
+{
+	static const char vendor[] = "Apple Inc.";
+	static const char product[] = "Apple Internal Keyboard / Trackpad";
+	static const char serial[] = "FM7123456789ABC";
+	struct spihid_test *ctx = test->priv;
+	struct spihid_apple *spihid = ctx->spihid;
+	struct spihid_device_info *info;
+	u8 payload[128] = {};
+	u16 off = sizeof(*info);
+	size_t vlen = strlen(vendor);
+	size_t plen = strlen(product);
+	size_t slen = strlen(serial);
+
+	info = (struct spihid_device_info *)payload;
+	info->num_devices = cpu_to_le16(4);
+	info->vendor_id = cpu_to_le16(0x05ac);
+	info->product_id = cpu_to_le16(0x0281);
+	info->version_number = cpu_to_le16(0x0100);
+
+	info->vendor_str[0] = cpu_to_le16(off);
+	info->vendor_str[1] = cpu_to_le16(vlen);
+	memcpy(payload + off, vendor, vlen);
+	off += vlen;
+
+	info->product_str[0] = cpu_to_le16(off);
+	info->product_str[1] = cpu_to_le16(plen);
+	memcpy(payload + off, product, plen);
+	off += plen;
+
+	info->serial_str[0] = cpu_to_le16(off);
+	info->serial_str[1] = cpu_to_le16(slen);
+	memcpy(payload + off, serial, slen);
+	off += slen;
+
+	KUNIT_ASSERT_TRUE(test, spihid_process_device_info(spihid,
+							   SPIHID_DEVICE_ID_INFO,
+							   payload, off));
+	KUNIT_EXPECT_EQ(test, spihid->num_devices, 4U);
+	KUNIT_EXPECT_EQ(test, spihid->vendor_id, 0x05acU);
+	KUNIT_EXPECT_EQ(test, spihid->product_id, 0x0281U);
+	KUNIT_EXPECT_EQ(test, spihid->version_number, 0x0100U);
+	KUNIT_EXPECT_STREQ(test, (const char *)spihid->vendor, vendor);
+	KUNIT_EXPECT_STREQ(test, (const char *)spihid->product, product);
+	KUNIT_EXPECT_STREQ(test, (const char *)spihid->serial, serial);
+}
+
+static void spihid_test_send_pkt(struct spihid_apple *spihid, u8 flags,
+				 u8 device, u16 offset, u16 remain,
+				 const u8 *data, u16 len)
+{
+	struct spihid_transfer_packet *pkt = (void *)spihid->rx_buf;
+
+	memset(pkt, 0, sizeof(*pkt));
+	pkt->flags = flags;
+	pkt->device = device;
+	pkt->offset = cpu_to_le16(offset);
+	pkt->remain = cpu_to_le16(remain);
+	pkt->length = cpu_to_le16(len);
+	if (len && len <= sizeof(pkt->data))
+		memcpy(pkt->data, data, len);
+	pkt->crc16 = cpu_to_le16(crc16(0, (u8 *)pkt,
+				       offsetof(struct spihid_transfer_packet, crc16)));
+	spihid_process_read(spihid);
+}
+
+static void spihid_test_short_continuation(struct kunit *test)
+{
+	struct spihid_test *ctx = test->priv;
+	struct spihid_apple *spihid = ctx->spihid;
+	struct spihid_msg_hdr *hdr;
+	struct spihid_device_info *info;
+	u8 msg[sizeof(*hdr) + sizeof(*info) + sizeof(__le16)] = {};
+	size_t total = sizeof(msg);
+	size_t tail = 4;
+	size_t head = total - tail;
+
+	hdr = (struct spihid_msg_hdr *)msg;
+	hdr->unknown0 = 0x20;
+	hdr->unknown1 = 0x01;
+	hdr->unknown2 = SPIHID_DEVICE_ID_INFO;
+	hdr->length = cpu_to_le16(sizeof(*info));
+
+	info = (struct spihid_device_info *)(msg + sizeof(*hdr));
+	info->num_devices = cpu_to_le16(4);
+	info->vendor_id = cpu_to_le16(0x05ac);
+	info->product_id = cpu_to_le16(0x0281);
+	info->version_number = cpu_to_le16(0x0100);
+
+	put_unaligned_le16(crc16(0, msg, total - sizeof(__le16)),
+			   msg + total - sizeof(__le16));
+
+	spihid_test_send_pkt(spihid, SPIHID_WRITE_PACKET, SPIHID_DEVICE_ID_MNGT,
+			     0, tail, msg, head);
+	KUNIT_EXPECT_EQ(test, spihid->report.offset, head);
+	KUNIT_EXPECT_EQ(test, spihid->report.length, total);
+
+	spihid_test_send_pkt(spihid, SPIHID_WRITE_PACKET, SPIHID_DEVICE_ID_MNGT,
+			     head, 0, msg + head, tail);
+	KUNIT_EXPECT_EQ(test, spihid->vendor_id, 0x05acU);
+	KUNIT_EXPECT_EQ(test, spihid->product_id, 0x0281U);
+	KUNIT_EXPECT_EQ(test, spihid->report.offset, 0U);
+	KUNIT_EXPECT_EQ(test, spihid->report.length, 0U);
+}
+
+static void spihid_test_tiny_reassembled_rejected(struct kunit *test)
+{
+	struct spihid_test *ctx = test->priv;
+	struct spihid_apple *spihid = ctx->spihid;
+	u8 frag[4] = { 0x11, 0x22, 0x33, 0x44 };
+
+	/* Zero-length fragment is dropped without altering state. */
+	spihid_test_send_pkt(spihid, SPIHID_READ_PACKET, SPIHID_DEVICE_ID_TP,
+			     0, 4, frag, 0);
+	KUNIT_EXPECT_EQ(test, spihid->report.offset, 0U);
+	KUNIT_EXPECT_EQ(test, spihid->report.length, 0U);
+
+	/* Two tiny fragments summing to < 10 bytes are safely rejected. */
+	spihid_test_send_pkt(spihid, SPIHID_READ_PACKET, SPIHID_DEVICE_ID_TP,
+			     0, 4, frag, 4);
+	KUNIT_EXPECT_EQ(test, spihid->report.offset, 4U);
+	spihid_test_send_pkt(spihid, SPIHID_READ_PACKET, SPIHID_DEVICE_ID_TP,
+			     4, 0, frag, 4);
+	KUNIT_EXPECT_EQ(test, spihid->report.offset, 0U);
+	KUNIT_EXPECT_EQ(test, spihid->report.length, 0U);
+
+	/* A 1-byte message passed directly cannot underflow CRC length. */
+	spihid_process_message(spihid, frag, 1, SPIHID_DEVICE_ID_TP,
+			       SPIHID_READ_PACKET);
+
+	/* Inconsistent offset/remain resets reassembly state cleanly. */
+	spihid_test_send_pkt(spihid, SPIHID_READ_PACKET, SPIHID_DEVICE_ID_TP,
+			     0, 4, frag, 4);
+	spihid_test_send_pkt(spihid, SPIHID_READ_PACKET, SPIHID_DEVICE_ID_TP,
+			     4, 2, frag, 4);
+	KUNIT_EXPECT_EQ(test, spihid->report.offset, 0U);
+	KUNIT_EXPECT_EQ(test, spihid->report.length, 0U);
+}
+
+static int spihid_test_wake_cb(wait_queue_entry_t *wq_entry, unsigned int mode,
+			       int flags, void *key)
+{
+	bool *woken = wq_entry->private;
+
+	*woken = true;
+	return 0;
+}
+
+static void spihid_test_booted_short_packet(struct kunit *test)
+{
+	struct spihid_test *ctx = test->priv;
+	struct spihid_apple *spihid = ctx->spihid;
+	bool woken = false;
+	wait_queue_entry_t wq_entry = {
+		.private = &woken,
+		.func = spihid_test_wake_cb,
+	};
+
+	KUNIT_ASSERT_FALSE(test, spihid->status_booted);
+	add_wait_queue(&spihid->wait, &wq_entry);
+
+	spihid_test_send_pkt(spihid, SPIHID_READ_PACKET, SPIHID_DEVICE_ID_MNGT,
+			     0, 0, spi_hid_apple_booted,
+			     sizeof(spi_hid_apple_booted));
+
+	remove_wait_queue(&spihid->wait, &wq_entry);
+	KUNIT_EXPECT_TRUE(test, spihid->status_booted);
+	KUNIT_EXPECT_TRUE(test, woken);
+}
+
 static struct kunit_case spihid_test_cases[] = {
 	KUNIT_CASE(spihid_test_bad_status),
 	KUNIT_CASE(spihid_test_later_get_bad_status),
@@ -594,6 +764,10 @@ static struct kunit_case spihid_test_cases[] = {
 	KUNIT_CASE(spihid_test_probe_boot_timeout),
 	KUNIT_CASE(spihid_test_probe_info_timeout),
 	KUNIT_CASE(spihid_test_remove_irq_first),
+	KUNIT_CASE(spihid_test_device_info_strings),
+	KUNIT_CASE(spihid_test_short_continuation),
+	KUNIT_CASE(spihid_test_tiny_reassembled_rejected),
+	KUNIT_CASE(spihid_test_booted_short_packet),
 	{}
 };
 

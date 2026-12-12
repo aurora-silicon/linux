@@ -92,8 +92,11 @@ static struct apple_mcc_test *apple_mcc_test_alloc(struct kunit *test)
 	mcc->nr_planes = 3;
 	ctx->reject_plane = MCC_MAX_PLANES;
 	for (i = 0; i < mcc->nr_planes; i++) {
-		mcc->planes[i] = (__force void __iomem *)kunit_kzalloc(test, SZ_16K, GFP_KERNEL);
-		KUNIT_ASSERT_NOT_NULL(test, mcc->planes[i]);
+		void *plane;
+
+		plane = kunit_kzalloc(test, SZ_16K, GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, plane);
+		mcc->planes[i] = (__force void __iomem *)plane;
 		writel(1, mcc->planes[i] + MCC_ALLOC_DISABLE);
 		writel(1, mcc->planes[i] + MCC_CACHE_WAYS);
 		writel(FIELD_PREP(MCC_CACHE_WAYS_POWERED, 1), mcc->planes[i] + MCC_CACHE_POWER);
@@ -358,6 +361,45 @@ static void apple_mcc_test_t8132_s2idle_slc(struct kunit *test)
 #endif
 }
 
+/*
+ * T6030: two multicast apertures of three planes each, 0x40000 apart. The real retained enable
+ * reads every plane's control (+0x1c00) and status (+0x1c04): all on is confirmed without a write,
+ * and one plane off behind the second aperture makes the cache neither on nor off.
+ */
+static void apple_mcc_test_t6030_planes(struct kunit *test)
+{
+	struct apple_mcc_test *ctx;
+	struct apple_mcc *mcc;
+	unsigned int a, p;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	mcc = &ctx->mcc;
+	mcc->dev = kunit_device_register(test, "apple-mcc-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, mcc->dev);
+	KUNIT_EXPECT_TRUE(test, apple_mcc_t6030_hw.retained);
+	KUNIT_EXPECT_EQ(test, apple_mcc_t6030_hw.amcc_planes, 3U);
+	KUNIT_EXPECT_FALSE(test, apple_mcc_t6030_hw.s2idle_slc_off);
+	KUNIT_EXPECT_FALSE(test, apple_mcc_t6030_hw.dcs_pg);
+	mcc->retained = apple_mcc_t6030_hw.retained;
+	mcc->amcc_planes = apple_mcc_t6030_hw.amcc_planes;
+	mcc->nr_planes = 2;
+	for (a = 0; a < mcc->nr_planes; a++) {
+		void *aperture = kunit_kzalloc(test, 2 * 0x40000 + SZ_16K, GFP_KERNEL);
+
+		KUNIT_ASSERT_NOT_NULL(test, aperture);
+		mcc->planes[a] = (__force void __iomem *)aperture;
+		for (p = 0; p < mcc->amcc_planes; p++) {
+			writel(1, mcc->planes[a] + p * 0x40000 + 0x1c00);
+			writel(0x2100, mcc->planes[a] + p * 0x40000 + 0x1c04);
+		}
+	}
+	KUNIT_EXPECT_EQ(test, apple_mcc_enable_t8132(mcc), 0);
+	writel(0, mcc->planes[1] + 2 * 0x40000 + 0x1c00);
+	writel(0, mcc->planes[1] + 2 * 0x40000 + 0x1c04);
+	KUNIT_EXPECT_EQ(test, apple_mcc_enable_t8132(mcc), -EBUSY);
+}
+
 static struct kunit_case apple_mcc_test_cases[] = {
 	KUNIT_CASE(apple_mcc_test_partial_enable),
 	KUNIT_CASE(apple_mcc_test_quiesce),
@@ -365,6 +407,7 @@ static struct kunit_case apple_mcc_test_cases[] = {
 	KUNIT_CASE(apple_mcc_test_t8103_dcs_lp),
 	KUNIT_CASE(apple_mcc_test_t8132_dcs_pg),
 	KUNIT_CASE(apple_mcc_test_t8132_s2idle_slc),
+	KUNIT_CASE(apple_mcc_test_t6030_planes),
 	{}
 };
 

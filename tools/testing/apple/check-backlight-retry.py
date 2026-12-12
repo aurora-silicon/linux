@@ -96,15 +96,18 @@ static unsigned retired_indicators;
 static void *system_dfl_wq;
 static bool iomfb_channels_idle(struct apple_dcp *d) {(void)d;return idle;}
 static int iomfb_enqueue_opaque_x(struct apple_dcp *d) {(void)d;return 0;}
+static unsigned iomfb_v27_opaque_x_id(struct apple_dcp *d) {(void)d;return 0;}
 static void iomfb_discard_pending(struct apple_dcp *d) {(void)d;discarded++;}
 static bool list_empty(struct list_head *l) {return l->empty;}
 static void cancel_delayed_work(struct delayed_work *w) {(void)w;}
 static void schedule_work(struct work_struct *w) {assert(w->id==1);scheduled++;}
+static void *apple_iomfb_wq(void) {return system_dfl_wq;}
+static bool queue_work(void *q,struct work_struct *w) {(void)q;schedule_work(w);return true;}
 static void mod_delayed_work(void *q,struct delayed_work *w,unsigned ms) {
  (void)q;assert(w->work.id==2);delay=ms;
 }
 #define dev_warn_ratelimited(d,...) do { (void)(d);warned++; } while(0)
-static void iomfb_scanout_complete_h17p(struct apple_dcp *d) {(void)d;}
+static void iomfb_scanout_complete_h17p(struct apple_dcp *d, bool shown) { (void)shown;(void)d;}
 static void iomfb_retire_indicator_h17p(struct apple_dcp *d,
                                         struct iomfb_scanout_h17p *scanout)
 {
@@ -147,7 +150,7 @@ int main(void) {
  assert(retired_indicators == 0);
  /* The deferred worker retries on retained pixels, with NO new user request. */
  iomfb_backlight_retry(&d.iomfb.backlight_retry.work);assert(scheduled==1);
- reserve(&d,&t);assert(!iomfb_present_complete_h17p(&d));iomfb_queue_advance(&d);
+ reserve(&d,&t);assert(!iomfb_present_complete_h17p(&d, true));iomfb_queue_advance(&d);
  assert(d.backlight.state.actual==140&&!d.backlight.state.dirty&&!d.backlight.state.retries);
  assert(retired_indicators == 1);
  init(&d);

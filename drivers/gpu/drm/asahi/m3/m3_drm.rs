@@ -202,7 +202,7 @@ impl Backend {
             crate::stats_m3::UTIL_SOURCE_UNSUPPORTED
         };
         let scheduler = Arc::new(drm::sched::Scheduler::new(drm.as_ref().as_ref(), 4, 8, 0, 3000,
-            kernel::c_str!("asahi_m3_sched"))?, GFP_KERNEL)?;
+            kernel::c_str!("aurora_m3_sched"))?, GFP_KERNEL)?;
         let shared: Shared = Arc::pin_init(new_mutex!(Some(runtime)), GFP_KERNEL)?;
         let stats = Arc::new(
             crate::stats::StatsSnapshot {

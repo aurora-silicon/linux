@@ -87,7 +87,10 @@ static void macaudio_pmt_pm_cleanup(void *data)
 {
 	struct macaudio_snd_data *ma = data;
 
+	cancel_work_sync(&ma->lock_update_work);
 	cancel_delayed_work_sync(&ma->lock_timeout_work);
+	cancel_work_sync(&ma->sw_gain_stop_work);
+	cancel_work_sync(&ma->lock_fail_work);
 	macaudio_pm_volumes_drop(ma);
 	macaudio_spk_fini(ma);
 }
@@ -168,7 +171,10 @@ static void macaudio_pmt_pm_card(struct kunit *test, struct macaudio_pmt_pm *t)
 	ma->has_safety = true;
 	INIT_LIST_HEAD(&ma->card.rtd_list);
 	mutex_init(&ma->volume_lock_mutex);
+	INIT_WORK(&ma->lock_update_work, macaudio_vlimit_update_work);
 	INIT_DELAYED_WORK(&ma->lock_timeout_work, macaudio_vlimit_timeout_work);
+	INIT_WORK(&ma->sw_gain_stop_work, macaudio_sw_gain_stop_work);
+	INIT_WORK(&ma->lock_fail_work, macaudio_lock_fail_work);
 	/* The volume lock is the interface, as at every bind */
 	mutex_init(&ma->spk_mutex);
 	/* As after an administrator's write of "Speaker Volume Unlock" */
@@ -411,7 +417,7 @@ static void macaudio_pm_volumes_taken_again(struct kunit *test)
 /* The stream's stop, through lock_update_work, as the back-ends trigger it */
 static void macaudio_pmt_bes(struct macaudio_pmt_pm *t, bool active)
 {
-	t->ma->bes_active = active;
+	atomic64_set(&t->ma->bes_active, active);
 	macaudio_vlimit_update_work(&t->ma->lock_update_work);
 }
 

@@ -27,6 +27,7 @@
 
 #include "ave-sizes.h"
 #include "ave-recovery.h"
+#include "ave-dma.h"
 
 struct debugfs_blob_wrapper;
 struct dentry;
@@ -188,6 +189,12 @@ enum ave_opcode {
  * TEXT 0x4224 zero.
  */
 #define AVE_FW_TEXT_CRC_T6041_26B123 0x05baded1
+/*
+ * The M4 Pro build preloaded by the macOS 27.2 (26B123) stub: TEXT 0x154000,
+ * DATA 0x12c000. The J616s's loader records this CRC, with the word at
+ * TEXT 0x4224 zero.
+ */
+#define AVE_FW_TEXT_CRC_T6040_26B123 0x416564e5
 #define AVE_FW_TEXT_CRC_T6050_26A428 0x87279429
 /* Firmware 27.2 (26B123) / T6050: TEXT 0x158000, DATA 0x134000. */
 #define AVE_FW_TEXT_CRC_T6050_26B123 0xd33ed3b4
@@ -233,10 +240,36 @@ enum ave_opcode {
  */
 #define AVE_FW_TEXT_CRC_T8142_26B123 0x24eb4625
 /*
+ * The A18 Pro (T8140) build of macOS 27.2 (26B123; 27.2.1 26B131 ships it
+ * unchanged): TEXT 0x154000, DATA 0x130000. The per-boot word at 0x4224 and
+ * the link cell at 0x423c are zero in the image.
+ */
+#define AVE_FW_TEXT_CRC_T8140_26B123 0xa945c267
+/*
+ * The M6 (T8152) build of macOS 27.2 (26B123), as preloaded on the Mac mini
+ * (J873g): TEXT 0x14c000, DATA 0x12c000, with the loader's per-boot word at
+ * TEXT 0x4224 zeroed.
+ */
+#define AVE_FW_TEXT_CRC_T8152_26B123 0x90325b61
+/*
+ * The M6 (T8152) build of macOS 27.2 (26B7124) for the 14-inch MacBook Pro
+ * (J804) and J833ct; 27.2.1 (26B7131) ships it unchanged. Same AppleAVE2FW
+ * 9013.55.1 code, sizes and per-boot word as 26B123: only the image UUID and
+ * build strings differ, so the CRC does.
+ */
+#define AVE_FW_TEXT_CRC_T8152_26B7124 0x535c446a
+/*
  * The M2 Ultra (T6022) build of AppleAVE2FW 6070.11.1, macOS 13.5, with the
  * DATA link cell at TEXT 0x423c zeroed.
  */
 #define AVE_FW_TEXT_CRC_T6022_6070 0xc74f7bcc
+
+/*
+ * The M1 Max (T6001) build of encoder firmware 6070.11.1, as the macOS 13.5
+ * stub preloads it: TEXT 0xec000, DATA 0x134000. The TEXT CRC with the
+ * TEXT->DATA link cell at 0x423c zeroed.
+ */
+#define AVE_FW_TEXT_CRC_T6001_6070 0x65d16c38
 
 struct ave_ctx;
 
@@ -296,6 +329,12 @@ struct ave_variant {
 	 */
 	u32 text_link_cell;
 	/*
+	 * TEXT offset of a 32-bit word the loader may set per-boot alongside
+	 * text_link_cell; if zeroing text_link_cell alone does not yield a
+	 * known CRC, the image is retried with this word zeroed too.
+	 */
+	u32 text_boot_word;
+	/*
 	 * Mailbox offset of the SVE idle (clock gating) word that must read 0
 	 * before the firmware starts, or 0 when the variant has none.
 	 */
@@ -338,6 +377,7 @@ struct ave_dev {
 	void __iomem *coproc;
 	struct dev_pm_domain_list *pd_list;
 	struct iommu_domain *domain;
+	struct apple_ave_dma_faults *dma_faults;
 
 	struct ave_fw_segment text;
 	struct ave_fw_segment data;
@@ -364,6 +404,7 @@ struct ave_dev {
 	/* debugfs: the last Start and first Process built, per codec */
 	struct dentry *debugfs;
 	void *dump[2][AVE_IMAGE_COUNT];
+	u8 fw_log_level;
 
 	/* Serialises every firmware and ring access. */
 	struct mutex hw_lock;
@@ -492,6 +533,12 @@ struct ave_params {
 	u32 bit_depth; /* zero also means the existing 8-bit API */
 	u32 initial_qp; /* CQ only; bit-rate modes use 26 */
 	bool speed; /* prioritize encoding speed over quality */
+	bool vui_color; /* emit HEVC SPS VUI signal-type and colour description */
+	u8 vui_primaries; /* ITU-T H.273 colour_primaries */
+	u8 vui_transfer; /* ITU-T H.273 transfer_characteristics */
+	u8 vui_matrix; /* ITU-T H.273 matrix_coeffs */
+	u8 vui_full_range; /* video_full_range_flag (0 limited, 1 full) */
+	bool gen19; /* device_type >= 29 (M6 / T8152) */
 };
 
 struct ave_slot {
@@ -507,9 +554,11 @@ struct ave_slot {
 	u8 mctf_input; /* MCTF: the input surface this frame used */
 	bool mctf_direct; /* MCTF: the engine wrote the CAPTURE buffer itself */
 	u32 status;
+	u64 dma_faults; /* auxiliary DMA fault count before submit */
 	u32 bitrate; /* bit rate requested for this picture */
 	bool busy; /* Process sent, reply pending */
 	bool done; /* reply in, output not delivered yet */
+	bool dma_faulted; /* auxiliary DMA fault fired while frame ran */
 	bool bframe; /* the delivered picture is a B picture (its slice type) */
 };
 
@@ -528,6 +577,9 @@ struct ave_frame_result {
 #define AVE_6070_LOWRES_RESULTS 4
 #define AVE_6070_AVC_ENTROPY_TILES 2
 
+/* H.265 QpBdOffsetY/C for 10-bit (6 * (10 - 8)). */
+#define AVE_QP_BD_OFFSET_10 12
+
 /* Fixed 6070 host-interface allocations, independent of picture geometry. */
 #define AVE_6070_CLIENT_MEM_BYTES SZ_1M
 #define AVE_6070_CODED_HEADER_BYTES 0x23000
@@ -538,19 +590,24 @@ struct ave_frame_result {
 struct ave_session {
 	struct ave_session *failed_next;
 	struct ave_params p;
+	bool mctf_companion_faulted; /* MCTF: companion slot 0 hit a DMA fault */
 	u8 hevc_extra_bits; /* PPS num_extra_slice_header_bits, for the B flag */
 	struct ave_buf hdr;
 	struct ave_buf client_mem;
 	/* 6070: per-session firmware-generated VPS/SPS/PPS output. */
 	struct ave_buf param_sets;
+	u8 param_sets_cache[256];
+	size_t param_sets_cache_len;
 	struct ave_buf ref_a[AVE_MAX_REFS];
 	struct ave_buf ref_b[AVE_MAX_REFS];
 	struct ave_buf ref_c[AVE_MAX_REFS];
+	size_t ref_c_meta;
 	struct ave_buf ref_d[AVE_MAX_REFS];
 	struct ave_buf ref_e[AVE_MAX_REFS];
 	struct ave_buf ref_f[AVE_MAX_REFS];
 	struct ave_buf mb;
 	struct ave_buf mb_extra[2];
+	struct ave_buf lrs_neighbor_mv;
 	struct ave_buf row_a[AVE_NEIGHBOUR_SETS];
 	struct ave_buf row_b[AVE_NEIGHBOUR_SETS];
 	struct ave_buf fixed[AVE_NEIGHBOUR_SETS];
@@ -603,6 +660,7 @@ struct ave_ctx {
 	struct v4l2_ctrl_handler hdl;
 	struct v4l2_ctrl *hevc_profile_ctrl;
 	bool hevc_profile_auto; /* Main 10 was set by S_FMT, not the client */
+	bool colorimetry_set; /* OUTPUT colorspace was set explicitly by client */
 	struct v4l2_pix_format_mplane src_fmt;
 	struct v4l2_pix_format_mplane dst_fmt;
 	struct v4l2_fract timeperframe;
@@ -674,7 +732,7 @@ static inline struct ave_ctx *ave_file_to_ctx(struct file *file)
 }
 
 extern const struct ave_variant ave_t6000, ave_t6022, ave_t6030, ave_t6041,
-	ave_t6050, ave_t8103, ave_t8112, ave_t8122, ave_t8132, ave_m3;
+	ave_t6050, ave_t8103, ave_t8112, ave_t8122, ave_t8132, ave_t8140, ave_m3;
 
 /* ave-fw.c */
 u64 ave_fw_vcbar(const struct ave_variant *variant, u64 text_iova);
@@ -687,6 +745,8 @@ int ave_fw_text_id_crc(const void *text, size_t size, u32 cell_off,
 		       u64 data_iova, u32 *crc);
 int ave_fw_text_boot_crc(const void *text, size_t size, u32 word_off,
 			 u32 *crc);
+int ave_fw_text_id_boot_crc(const void *text, size_t size, u32 cell_off,
+			    u32 word_off, u32 *crc);
 bool ave_dapf_admits(const struct ave_dapf_entry *e, unsigned int n, u64 first,
 		     u64 last);
 bool ave_fw_needs_data_alias(const struct ave_dev *ave);
@@ -699,6 +759,7 @@ int ave_fw_ensure_running(struct ave_dev *ave);
 int ave_dart_audit(struct ave_dev *ave, const char *when);
 struct seq_file;
 void ave_dart_dump(struct ave_dev *ave, struct seq_file *m);
+void ave_fw_log_show(struct ave_dev *ave, struct seq_file *m);
 void ave_fw_halt(struct ave_dev *ave);
 int ave_fw_shutdown(struct ave_dev *ave);
 int ave_fw_runtime_suspend(struct ave_dev *ave);
@@ -768,6 +829,7 @@ void ave_vb2_put(void *buf_priv);
 
 /* ave-sess.c */
 u32 ave_cq_initial_qp(u32 quality);
+void ave_sess_fill_vui(const struct ave_ctx *ctx, struct ave_params *p);
 int ave_sess_decode_result(const struct ave_fw_layout *fw, enum ave_codec codec,
 			   const u8 *meta, size_t meta_bytes,
 			   struct ave_frame_result *result);

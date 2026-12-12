@@ -7,6 +7,10 @@
 #include <drm/drm_modeset_lock.h>
 #include <drm/drm_print.h>
 
+#if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+#include <kunit/test.h>
+#endif
+
 #include <linux/moduleparam.h>
 #include <linux/suspend.h>
 #include <linux/backlight.h>
@@ -23,9 +27,8 @@
 #include "dcp-edr.h"
 #include "iomfb_v14_7.h"
 
-static bool v27_keep_level = true;
-module_param(v27_keep_level, bool, 0644);
-MODULE_PARM_DESC(v27_keep_level, "Firmware 27: keep the panel's level through a sleep, as macOS");
+/* Firmware 27: keep the panel's level through a sleep, as macOS. */
+static const bool v27_keep_level = true;
 
 #define MIN_BRIGHTNESS_PART1	2U
 #define MAX_BRIGHTNESS_PART1	99U
@@ -360,6 +363,9 @@ static void dcp_backlight_kick(struct apple_dcp *dcp)
 {
 	void (*kick)(struct apple_dcp *dcp) = READ_ONCE(dcp->backlight.kick);
 
+	/* Resume from disk: the level stays pending until the new session. */
+	if (dcp_hib_gated(dcp))
+		return;
 	if (kick)
 		kick(dcp);
 }
@@ -467,8 +473,7 @@ void dcp_backlight_s2r_restore(struct apple_dcp *dcp)
 	 * state stayed in_flight for good and nothing was sent again (dark lid wake of 20:30,
 	 * "sent 0 ... dirty 1 in_flight 1"). The restarted firmware knows nothing of it.
 	 */
-	dcp->backlight.state.in_flight = false;
-	dcp->backlight.state.retries = 0;
+	dcp_bl_swap_reset(&dcp->backlight.state, &dcp->desktop->backlight);
 	dcp_bl_request(&dcp->backlight.state, bd->props.brightness, false, false);
 	dcp->backlight.state.dirty = true;
 	spin_unlock_irqrestore(&dcp->backlight.lock, flags);
@@ -705,7 +710,6 @@ unsigned int dcp_backlight_retry_delay(struct apple_dcp *dcp)
 	return delay;
 }
 
-/* Power changes jump; a target chosen while off is restored on enable. */
 void dcp_backlight_desktop_power(struct apple_dcp *dcp, bool on)
 {
 	unsigned long flags;
@@ -715,9 +719,7 @@ void dcp_backlight_desktop_power(struct apple_dcp *dcp, bool on)
 	if (!on)
 		dcp_backlight_stop(dcp);
 	spin_lock_irqsave(&dcp->backlight.lock, flags);
-	dcp->backlight.state.dpms_off = !on;
-	if (dcp->backlight.state.controlled)
-		dcp_bl_jump(&dcp->backlight.state);
+	dcp_bl_desktop_power(&dcp->backlight.state, on);
 	spin_unlock_irqrestore(&dcp->backlight.lock, flags);
 }
 
@@ -1045,6 +1047,7 @@ static int dcp_set_brightness(struct backlight_device *bd)
 		return 0;
 	}
 	dcp->brightness.fading = false;
+	dcp->brightness.off = !brightness;
 	dcp->brightness.level = brightness;
 	dcp->brightness.dac = calculate_dac(dcp, brightness);
 	dcp->brightness.update = true;
@@ -1091,6 +1094,27 @@ static const struct backlight_ops dcp_backlight_ops_v14 = {
 	.update_status = dcp_set_brightness,
 	.controls_device = dcp_backlight_controls_device_v14,
 };
+
+/*
+ * M4 blanking and power across system sleep are owned by DRM
+ * (dcp_poweroff()/dcp_poweron() via drm_mode_config_helper_{suspend,resume}).
+ * Omitting BL_CORE_SUSPENDRESUME avoids holding state->suspended across DRM
+ * resume, which runs before the asynchronously registered apple-panel-bl.
+ */
+static const struct backlight_ops dcp_backlight_ops_m4 = {
+	.get_brightness = dcp_get_brightness,
+	.update_status = dcp_set_brightness,
+	.controls_device = dcp_backlight_controls_device,
+};
+
+static const struct backlight_ops *dcp_backlight_select_ops(struct apple_dcp *dcp)
+{
+	if (iomfb_v14_7_panel_nits(dcp))
+		return &dcp_backlight_ops_v14;
+	if (iomfb_is_m4(dcp))
+		return &dcp_backlight_ops_m4;
+	return &dcp_backlight_ops;
+}
 
 int dcp_backlight_register(struct apple_dcp *dcp)
 {
@@ -1150,8 +1174,7 @@ int dcp_backlight_register(struct apple_dcp *dcp)
 	}
 
 	bl_dev = devm_backlight_device_register(dev, "apple-panel-bl", dev, dcp,
-						iomfb_v14_7_panel_nits(dcp) ?
-						&dcp_backlight_ops_v14 : &dcp_backlight_ops,
+						dcp_backlight_select_ops(dcp),
 						&props);
 	if (IS_ERR(bl_dev))
 		return PTR_ERR(bl_dev);
@@ -1417,3 +1440,46 @@ void apple_connector_backlight_early_unregister(struct apple_connector *connecto
 	/* nothing can queue it again once the device is gone */
 	cancel_work_sync(&connector->bl_commit_wq);
 }
+
+#if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+static void dcp_backlight_select_ops_test(struct kunit *test)
+{
+	struct apple_dcp *dcp;
+	const struct backlight_ops *ops;
+
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+
+	dcp->fw_compat = DCP_FIRMWARE_H17P;
+	ops = dcp_backlight_select_ops(dcp);
+	KUNIT_EXPECT_PTR_EQ(test, ops, &dcp_backlight_ops);
+	KUNIT_EXPECT_NE(test, ops->options & BL_CORE_SUSPENDRESUME, 0U);
+
+	KUNIT_EXPECT_EQ(test, dcp_backlight_ops_m4.options & BL_CORE_SUSPENDRESUME, 0U);
+	KUNIT_EXPECT_PTR_EQ(test, dcp_backlight_ops_m4.controls_device,
+			    &dcp_backlight_controls_device);
+	KUNIT_EXPECT_PTR_EQ(test, dcp_backlight_ops_m4.get_brightness,
+			    &dcp_get_brightness);
+	KUNIT_EXPECT_PTR_EQ(test, dcp_backlight_ops_m4.update_status,
+			    &dcp_set_brightness);
+
+	dcp->fw_compat = DCP_FIRMWARE_M4;
+	ops = dcp_backlight_select_ops(dcp);
+	if (IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8132))
+		KUNIT_EXPECT_PTR_EQ(test, ops, &dcp_backlight_ops_m4);
+	else
+		KUNIT_EXPECT_PTR_EQ(test, ops, &dcp_backlight_ops);
+}
+
+static struct kunit_case dcp_backlight_ops_cases[] = {
+	KUNIT_CASE(dcp_backlight_select_ops_test),
+	{}
+};
+
+static struct kunit_suite dcp_backlight_ops_suite = {
+	.name = "apple-dcp-backlight-ops",
+	.test_cases = dcp_backlight_ops_cases,
+};
+
+kunit_test_suite(dcp_backlight_ops_suite);
+#endif

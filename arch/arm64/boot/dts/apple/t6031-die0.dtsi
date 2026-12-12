@@ -167,7 +167,13 @@
 			label = "pmp-jpg";
 			#power-domain-cells = <0>;
 			power-domains = <&ps_jpg>;
-			status = "disabled";
+			/*
+			 * soc-device 27 (JPEG0/JPEG): ACK flag clear, DVFS slot 0x220,
+			 * JPG0/1-FAB-VMAX = class 0x21 level 2 in J516C 14.7 & 27.2 ADTs.
+			 */
+			apple,no-ack;
+			apple,dvfs = <0x220 0>;
+			apple,dvfs-request-levels = <0x21 2>;
 		};
 
 		pmp_report_scodec: report@1b {
@@ -359,13 +365,13 @@
 		reg-names = "smc", "sram";
 		mboxes = <&smc_mbox>;
 
-		smc_gpio: gpio@67500000 {
+		smc_gpio: gpio {
 			compatible = "apple,smc-gpio";
 			gpio-controller;
 			#gpio-cells = <2>;
 		};
 
-		smc_gpio_low: gpio@67700000 {
+		smc_gpio_low: gpio-low {
 			compatible = "apple,smc-low-gpio";
 			gpio-controller;
 			#gpio-cells = <2>;
@@ -373,6 +379,7 @@
 
 		smc_hwmon: hwmon {
 			compatible = "apple,smc-hwmon";
+			#thermal-sensor-cells = <1>;
 		};
 
 		smc_reboot: reboot {

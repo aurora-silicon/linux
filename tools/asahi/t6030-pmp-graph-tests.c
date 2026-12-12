@@ -102,9 +102,11 @@ struct generic_pm_domain {
 };
 struct apple_pmp_report_offsets {
 	u32 tgt_read, tgt_write, actual, status, fast_die, fast_die_lanes;
+	bool fast_die_wide;
 	u32 update, dvfs_first, dvfs_count;
 	u64 sleep_keep;
 	bool starts_pmp, start_at_probe;
+	bool floor_through_sleep_entry;
 	const char *name, *fallback, *pwrstate;
 	bool devices_ordered;
 	/* Request deferral (unused by T6030): any status bit means running. */
@@ -199,7 +201,7 @@ struct apple_pmp_start {
 	const struct apple_pmp_start_ops *ops;
 	const struct apple_pmp_start_timing *timing;
 	struct work_struct work;
-	bool queued, enabled;
+	bool queued, enabled, ready;
 	struct completion started;
 	int result;
 	bool stopping;
@@ -228,19 +230,11 @@ struct of_phandle_args {
 	int args_count, args[MAX_PHANDLE_ARGS];
 };
 #define of_for_each_phandle(it, ret, node, ...) for ((ret) = 0; false;)
-static int of_phandle_iterator_args(struct of_phandle_iterator *it, int *a,
-				    int max)
+static int of_genpd_add_subdomains(struct device_node *np,
+				   struct generic_pm_domain *pd)
 {
-	(void)it;
-	(void)a;
-	(void)max;
-	return 0;
-}
-static int of_genpd_add_subdomain(struct of_phandle_args *p,
-				  struct of_phandle_args *c)
-{
-	(void)p;
-	(void)c;
+	(void)np;
+	(void)pd;
 	return 0;
 }
 static int pm_genpd_init(struct generic_pm_domain *pd, void *gov, bool off)
@@ -265,10 +259,6 @@ static int of_genpd_add_provider_simple(struct device_node *n,
 	(void)n;
 	(void)pd;
 	return 0;
-}
-static void of_genpd_del_provider(struct device_node *n)
-{
-	(void)n;
 }
 static int apple_pmp_start_mutex, apple_pmp_reports_lock;
 struct lock_guard {
