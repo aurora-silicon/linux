@@ -4547,10 +4547,24 @@ static int dcp_tb_dispatch(void *data, const struct dcp_fabric_port *found)
 	struct dcp_tb_attach_context *request = data;
 	struct apple_dcp_typec_port *port =
 		container_of(found, struct apple_dcp_typec_port, core);
+	struct apple_dcp_typec_route *owner;
 	int ret = dcp_tb_dispatch_request(data, found);
 
 	if (ret || !request->active)
 		dcp_tb_finish_request(port, request);
+
+	/* A retired binding can still hold the slot after a failed release. */
+	owner = *dcp_tb_slot(port, request->dpin);
+	pr_debug("%pOF: dpin%u %s generation %llu returned %d, slot %s\n",
+		 port->connector_np, request->dpin, request->active ? "attach" : "detach",
+		 request->generation, ret, owner ? "occupied" : "free");
+	if (owner && owner->tunnel) {
+		struct apple_dcp *dcp = owner->dcp;
+
+		dev_dbg(dcp->dev, "%pOF: dpin%u owner generation %llu connector %u\n",
+			port->connector_np, owner->tunnel_dpin, owner->tunnel_generation,
+			dcp->typec_connector ? dcp->typec_connector->base.base.id : 0);
+	}
 	return ret;
 }
 
@@ -5635,6 +5649,10 @@ static void dcp_typec_port_bind_connector(struct apple_dcp_typec_port *port,
 		apple_connector_set_pipeline(connector, to_platform_device(dcp->dev));
 		dcp->typec_connector = connector;
 		dcp_bind_connector(dcp, connector);
+		if (owner->tunnel)
+			dev_dbg(dcp->dev, "%pOF: dpin%u generation %llu adopted connector %u\n",
+				port->connector_np, owner->tunnel_dpin, owner->tunnel_generation,
+				connector->base.base.id);
 		dcp->connector_type = DRM_MODE_CONNECTOR_USB;
 	}
 }
