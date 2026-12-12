@@ -46,16 +46,24 @@
 #define CISP_CMD_CH_LSC_POLYNOMIAL_COEFF_GET		     0x0142
 #define CISP_CMD_CH_SET_META_DATA_REQUIRED		     0x014f
 #define CISP_CMD_CH_BUFFER_POOL_RETURN			     0x015b
+#define CISP_CMD_CH_CAMERA_CONTROL			     0x0141
 #define CISP_CMD_CH_CAMERA_AGILE_FREQ_ARRAY_CURRENT_GET	     0x015e
+#define CISP_CMD_CH_CAR_ENABLE				     0x0164
 #define CISP_CMD_CH_MAX_FRAME_RATE_ALLOW		     0x0167
+#define CISP_CMD_CH_LOCAL_FEP_THUMBNAIL_RAW_BUFFER_ENABLE    0x0169
 #define CISP_CMD_CH_AE_START				     0x0200
 #define CISP_CMD_CH_AE_STOP				     0x0201
+#define CISP_CMD_CH_AE_BIAS_EXPOSURE_SET		     0x0204
 #define CISP_CMD_CH_AE_FRAME_RATE_MAX_GET		     0x0207
 #define CISP_CMD_CH_AE_FRAME_RATE_MAX_SET		     0x0208
 #define CISP_CMD_CH_AE_FRAME_RATE_MIN_GET		     0x0209
 #define CISP_CMD_CH_AE_FRAME_RATE_MIN_SET		     0x020a
+#define CISP_CMD_CH_AE_GAIN_CAP_SET			     0x020c
 #define CISP_CMD_CH_AE_STABILITY_SET			     0x021a
 #define CISP_CMD_CH_AE_STABILITY_TO_STABLE_SET		     0x0229
+#define CISP_CMD_CH_AE_INTEGRATION_TABLE_SET		     0x0240
+#define CISP_CMD_CH_AE_2WAYSPEED_SET			     0x0243
+#define CISP_CMD_CH_AE_CONTROL_BODY_DETECTION		     0x0249
 #define CISP_CMD_CH_SENSOR_NVM_GET			     0x0501
 #define CISP_CMD_CH_SENSOR_PERMODULE_LSC_INFO_GET	     0x0507
 #define CISP_CMD_CH_SENSOR_PERMODULE_LSC_GRID_GET	     0x0511
@@ -67,17 +75,31 @@
 #define CISP_CMD_CH_CROP_SCL1_GET			     0x080b
 #define CISP_CMD_CH_CROP_SCL1_SET			     0x080c
 #define CISP_CMD_CH_SCALER_CROP_SCL1_SET		     0x080d
+#define CISP_CMD_CH_CAMERA_CONTROL_ROI_SET		     0x0815
+#define CISP_CMD_CH_SECONDARY_SCALER_SOURCE_SET		     0x0816
+#define CISP_CMD_CH_FES_OUTPUT_SIZE_AUTO_ADJUST_ENABLE	     0x0903
 #define CISP_CMD_CH_SHARPNESS_SET			     0x0a09
+#define CISP_CMD_CH_HISTOGRAM_ENABLE			     0x0a0f
+#define CISP_CMD_CH_KNOB_MANUAL_CONTROL_ENABLE		     0x0a13
+#define CISP_CMD_CH_KNOB_MANUAL_CONTROL_DISABLE		     0x0a14
+#define CISP_CMD_CH_BE_LASETTING_SET			     0x0a15
 #define CISP_CMD_CH_ALS_ENABLE				     0x0a1c
 #define CISP_CMD_CH_ALS_DISABLE				     0x0a1d
 #define CISP_CMD_CH_CNR_START				     0x0a2f
 #define CISP_CMD_CH_MBNR_ENABLE				     0x0a3a
+#define CISP_CMD_CH_MBNR_CONFIG				     0x0a3b
+#define CISP_CMD_CH_RNF_STRENGTH_SET			     0x0a3d
+#define CISP_CMD_CH_LCE_KNOB_SET			     0x0a40
 #define CISP_CMD_CH_TILE_GDC_ENABLE			     0x0a42
 #define CISP_CMD_CH_MAX_GDC_STRENGTH_GET		     0x0a46
 #define CISP_CMD_CH_GDC_STRENGTH_SET			     0x0a47
+#define CISP_CMD_CH_HDRC_ENABLE				     0x0a48
+#define CISP_CMD_CH_CPP_MODE				     0x0a4b
+#define CISP_CMD_CH_LSC_STRENGTH_SET			     0x0a4c
 #define CISP_CMD_CH_DESKVIEW_MODE_SET			     0x0a50
 #define CISP_CMD_CH_OUTPUT_CONFIG_SET			     0x0b01
 #define CISP_CMD_CH_OUTPUT_CONFIG_SCL1_SET		     0x0b09
+#define CISP_CMD_CH_SCALER_CHROMA_SAMPLE_OFFSET_SET	     0x0b0a
 #define CISP_CMD_CH_PREVIEW_STREAM_SET			     0x0b0d
 #define CISP_CMD_CH_SEMANTIC_VIDEO_ENABLE		     0x0b17
 #define CISP_CMD_CH_SEMANTIC_AWB_ENABLE			     0x0b18
@@ -87,6 +109,12 @@
 #define CISP_CMD_CH_FACE_DETECTION_CONFIG_SET		     0x0d03
 #define CISP_CMD_CH_FACE_DETECTION_DISABLE		     0x0d04
 #define CISP_CMD_CH_FACE_DETECTION_ENABLE		     0x0d05
+#define CISP_CMD_CH_HR_ENABLE				     0x1005
+#define CISP_CMD_CH_VHDR_ENABLE				     0x1006
+#define CISP_CMD_CH_VHDR_DOVI_METADATA_ENABLE		     0x1007
+#define CISP_CMD_CH_SIFR_SKIP_INTERVAL_SET		     0x1008
+#define CISP_CMD_CH_LTM_MODE_SET			     0x2004
+#define CISP_CMD_CH_LTM_GAMMA_SET			     0x200a
 #define CISP_CMD_CH_FID_START				     0x3000
 #define CISP_CMD_CH_FID_STOP				     0x3001
 #define CISP_CMD_IPC_ENDPOINT_SET2			     0x300c
@@ -94,9 +122,12 @@
 #define CISP_CMD_SET_DSID_CLR_REG_BASE2			     0x3204
 #define CISP_CMD_SET_DSID_CLR_REG_BASE			     0x3205
 #define CISP_CMD_SET_DSID_CLR_MULTI_BC_REG_BASE		     0x3206
+#define CISP_CMD_CH_BODY_DETECTION_CONTROL		     0x5006
 #define CISP_CMD_APPLE_CH_AE_METERING_MODE_SET		     0x8206
 #define CISP_CMD_APPLE_CH_AE_FD_SCENE_METERING_CONFIG_SET    0x820e
 #define CISP_CMD_APPLE_CH_AE_FLICKER_FREQ_UPDATE_CURRENT_SET 0x8212
+#define CISP_CMD_APPLE_CH_AWB_RGB_COLORSPACE_SET	     0x831d
+#define CISP_CMD_APPLE_CH_AWB_TEMPORAL_STABILIZER_SET	     0x8327
 #define CISP_CMD_APPLE_CH_TEMPORAL_FILTER_START		     0xc100
 #define CISP_CMD_APPLE_CH_TEMPORAL_FILTER_STOP		     0xc101
 #define CISP_CMD_APPLE_CH_MOTION_HISTORY_START		     0xc102
@@ -537,6 +568,59 @@ struct cmd_ch_face_detection {
 } __packed;
 static_assert(sizeof(struct cmd_ch_face_detection) == 0x10);
 
+struct cmd_ch_face_detection_ctl {
+	u64 opcode;
+	u32 chan;
+} __packed;
+static_assert(sizeof(struct cmd_ch_face_detection_ctl) == 0xc);
+
+struct cmd_ch_face_detection_config_set {
+	u64 opcode;
+	u32 chan;
+	u32 max_faces;
+	u32 unk_10;
+	u32 unk_14;
+} __packed;
+static_assert(sizeof(struct cmd_ch_face_detection_config_set) == 0x18);
+
+struct cmd_ch_mbnr_config {
+	u64 opcode;
+	u32 chan;
+	u32 use_case;
+	u8 cfg[16];
+} __packed;
+static_assert(sizeof(struct cmd_ch_mbnr_config) == 0x20);
+
+struct cmd_ch_u32 {
+	u64 opcode;
+	u32 chan;
+	u32 val;
+} __packed;
+static_assert(sizeof(struct cmd_ch_u32) == 0x10);
+
+struct cmd_ch_u32x2 {
+	u64 opcode;
+	u32 chan;
+	u32 val0;
+	u32 val1;
+} __packed;
+static_assert(sizeof(struct cmd_ch_u32x2) == 0x14);
+
+struct cmd_ch_ae_integration_table_set {
+	u64 opcode;
+	u32 chan;
+	u32 count;
+	u32 entries[49];
+} __packed;
+static_assert(sizeof(struct cmd_ch_ae_integration_table_set) == 0xd4);
+
+struct cmd_ch_be_lasetting_set {
+	u64 opcode;
+	u32 chan;
+	u32 words[8];
+} __packed;
+static_assert(sizeof(struct cmd_ch_be_lasetting_set) == 0x2c);
+
 struct cmd_ch_mbnr_enable {
 	u64 opcode;
 	u32 chan;
@@ -599,10 +683,23 @@ int isp_cmd_ch_output_config_set(struct apple_isp *isp, u32 chan, u32 width,
 int isp_cmd_ch_preview_stream_set(struct apple_isp *isp, u32 chan, u32 stream);
 int isp_cmd_ch_als_disable(struct apple_isp *isp, u32 chan);
 int isp_cmd_ch_cnr_start(struct apple_isp *isp, u32 chan);
-int isp_cmd_ch_face_detection_enable(struct apple_isp *isp, u32 chan);
+int isp_cmd_ch_face_detection_config_set(struct apple_isp *isp, u32 chan,
+					 u32 max_faces, u32 unk10, u32 unk14);
+int isp_cmd_ch_face_detection_enable(struct apple_isp *isp, u32 chan, u32 arg);
 int isp_cmd_ch_face_detection_start(struct apple_isp *isp, u32 chan);
+int isp_cmd_ch_face_detection_stop(struct apple_isp *isp, u32 chan);
+int isp_cmd_ch_face_detection_disable(struct apple_isp *isp, u32 chan);
 int isp_cmd_ch_mbnr_enable(struct apple_isp *isp, u32 chan, u32 use_case,
 			   u32 mode, u32 enable_chroma);
+int isp_cmd_ch_mbnr_config(struct apple_isp *isp, u32 chan, u32 use_case,
+			   const u8 cfg[16]);
+int isp_cmd_ch_u32(struct apple_isp *isp, u32 opcode, u32 chan, u32 val);
+int isp_cmd_ch_u32x2(struct apple_isp *isp, u32 opcode, u32 chan, u32 val0,
+		     u32 val1);
+int isp_cmd_ch_ae_integration_table_set(struct apple_isp *isp, u32 chan,
+					u32 count);
+int isp_cmd_ch_be_lasetting_set(struct apple_isp *isp, u32 chan,
+				const u32 words[8]);
 int isp_cmd_ch_sif_pixel_format_set(struct apple_isp *isp, u32 chan);
 int isp_cmd_ch_lpdp_hs_receiver_tuning_set(struct apple_isp *isp, u32 chan, u32 unk1, u32 unk2);
 

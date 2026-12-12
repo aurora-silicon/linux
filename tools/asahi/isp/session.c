@@ -166,6 +166,11 @@ static int isp_cmd_ch_buffer_return(struct apple_isp *isp, int ch)
 	return 0;
 }
 
+static void isp_ch_stop_h17_teardown(struct apple_isp *isp)
+{
+	(void)isp;
+}
+
 static void apple_isp_wdt_stop(struct apple_isp *isp)
 {
 	watchdog_stops++;

@@ -185,8 +185,8 @@ static void isp_test_setfile_failure_stops_setup(struct kunit *test)
 	for (unsigned int i = 0; i < ARRAY_SIZE(errors); i++) {
 		trace = (struct isp_test_command_trace){ .setfile_error = errors[i] };
 		KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), errors[i]);
-		/* Only the flicker command preceded the rejected tuning. */
-		KUNIT_EXPECT_EQ(test, trace.count, 1);
+		/* H17 NV12 skips flicker_sensor_set before loading tuning. */
+		KUNIT_EXPECT_EQ(test, trace.count, 0);
 		KUNIT_EXPECT_EQ(test, trace.setfile_calls, 1);
 	}
 }
@@ -216,11 +216,11 @@ static void isp_test_optional_setfile_continues_setup(struct kunit *test)
 	test->priv = &trace;
 	for (unsigned int i = 0; i < ARRAY_SIZE(results); i++) {
 		trace = (struct isp_test_command_trace){
-			.setfile_error = results[i], .fail_at = 2,
+			.setfile_error = results[i], .fail_at = 1,
 		};
 		/* The mains frequency after tuning, rather than tuning, fails. */
 		KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), -ETIME);
-		KUNIT_EXPECT_EQ(test, trace.count, 2);
+		KUNIT_EXPECT_EQ(test, trace.count, 1);
 		KUNIT_EXPECT_EQ(test, trace.last_opcode, 0x8212);
 		KUNIT_EXPECT_EQ(test, trace.setfile_calls, 1);
 	}
@@ -228,9 +228,9 @@ static void isp_test_optional_setfile_continues_setup(struct kunit *test)
 
 struct isp_test_nv12_trace {
 	unsigned int count;
-	u32 opcode[64];
-	u32 size[64];
-	u32 word[64][3];
+	u32 opcode[128];
+	u32 size[128];
+	u32 word[128][3];
 };
 
 /* Accept every NV12 setup command and record its opcode and first fields. */
@@ -312,11 +312,13 @@ static void isp_test_temporal_filter_band0(struct kunit *test)
 	test->priv = trace;
 	KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), 0);
 	isp_test_expect_run(test, trace, run, ARRAY_SIZE(run));
-	/* The start record is (1, 0, 0) whatever the DT property says. */
+	/* The H17 start record is (1, 1, 0) matching macOS 26B131. */
 	i = isp_test_find(trace, 0xc100);
 	KUNIT_EXPECT_EQ(test, trace->word[i][0], 1);
-	KUNIT_EXPECT_EQ(test, trace->word[i][1], 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][1], 1);
 	KUNIT_EXPECT_EQ(test, trace->word[i][2], 0);
+	i = isp_test_find(trace, 0xc11c);
+	KUNIT_EXPECT_EQ(test, trace->word[i][0], 1);
 	i = isp_test_find(trace, 0xc11d);
 	KUNIT_EXPECT_EQ(test, trace->word[i][0], 0x7800);
 	KUNIT_EXPECT_EQ(test, trace->word[i][1], 0x6400);
@@ -1557,11 +1559,11 @@ static void isp_test_mlvnr_config_switch(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, isp_ch_configure_mlvnr(isp, 0, true), 0);
 	KUNIT_EXPECT_EQ(test, cap.mlvnr_calls, 1);
 	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.mode, 2);
-	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.enter_gain, 0);
-	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.exit_gain, 0);
+	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.enter_gain, ISP_H17_MLVNR_ENTER_GAIN);
+	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.exit_gain, ISP_H17_MLVNR_EXIT_GAIN);
 	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.enter_fps, 30);
-	KUNIT_EXPECT_EQ(test, cap.sharpness_calls, 1);
-	KUNIT_EXPECT_EQ(test, cap.last_sharpness.strength, ISP_MLVNR_SHARPNESS);
+	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.ramp_frames, ISP_H17_MLVNR_RAMP_FRAMES);
+	KUNIT_EXPECT_EQ(test, cap.sharpness_calls, 0);
 
 	/* Desk View passes its own frame rate to MLVNR rather than main's. */
 	isp->has_desk_view = true;
@@ -1572,14 +1574,12 @@ static void isp_test_mlvnr_config_switch(struct kunit *test)
 	isp->active_vbq = NULL;
 	isp->has_desk_view = false;
 
-	/* After an endpoint failure, keep binned config and restore sharpness. */
+	/* After an endpoint failure, keep binned config and skip MLVNR. */
 	isp->ane_failed = true;
 	KUNIT_EXPECT_FALSE(test, isp_resolve_mlvnr_preset(isp, &binned, &active));
 	KUNIT_EXPECT_EQ(test, active.index, 8);
 	KUNIT_EXPECT_EQ(test, isp_ch_configure_mlvnr(isp, 0, false), 0);
 	KUNIT_EXPECT_EQ(test, cap.mlvnr_calls, 2);
-	KUNIT_EXPECT_EQ(test, cap.sharpness_calls, 3);
-	KUNIT_EXPECT_EQ(test, cap.last_sharpness.strength, ISP_DEFAULT_SHARPNESS);
 	isp->ane_failed = false;
 
 	/* Without valid target config geometry, keep binned config and disable MLVNR. */
@@ -1589,8 +1589,6 @@ static void isp_test_mlvnr_config_switch(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, isp_ch_configure_mlvnr(isp, 0, false), 0);
 	KUNIT_EXPECT_EQ(test, cap.mlvnr_calls, 3);
 	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.mode, 0);
-	KUNIT_EXPECT_EQ(test, cap.sharpness_calls, 4);
-	KUNIT_EXPECT_EQ(test, cap.last_sharpness.strength, ISP_DEFAULT_SHARPNESS);
 }
 
 static int isp_test_fd_cmd_stub(struct apple_isp *isp, void *args, u32 insize,
@@ -1598,15 +1596,27 @@ static int isp_test_fd_cmd_stub(struct apple_isp *isp, void *args, u32 insize,
 {
 	struct kunit *test = kunit_get_current_test();
 	unsigned int *enables = test->priv;
-	struct cmd_ch_face_detection cmd;
+	u64 opcode;
 
-	KUNIT_ASSERT_EQ(test, insize, sizeof(cmd));
+	KUNIT_ASSERT_GE(test, insize, sizeof(opcode));
 	KUNIT_ASSERT_EQ(test, outsize, 0);
-	memcpy(&cmd, args, sizeof(cmd));
-	KUNIT_EXPECT_EQ(test, cmd.opcode,
-			(u64)CISP_CMD_CH_FACE_DETECTION_ENABLE << 32);
-	KUNIT_EXPECT_EQ(test, cmd.arg, 0);
-	(*enables)++;
+	memcpy(&opcode, args, sizeof(opcode));
+	if (opcode == ((u64)CISP_CMD_CH_FACE_DETECTION_ENABLE << 32)) {
+		struct cmd_ch_face_detection cmd;
+
+		KUNIT_ASSERT_EQ(test, insize, sizeof(cmd));
+		memcpy(&cmd, args, sizeof(cmd));
+		KUNIT_EXPECT_EQ(test, cmd.arg, 1);
+		(*enables)++;
+	} else if (opcode == ((u64)CISP_CMD_CH_FACE_DETECTION_CONFIG_SET << 32)) {
+		KUNIT_ASSERT_EQ(test, insize,
+				sizeof(struct cmd_ch_face_detection_config_set));
+	} else if (opcode == ((u64)CISP_CMD_CH_BODY_DETECTION_CONTROL << 32) ||
+		   opcode == ((u64)CISP_CMD_CH_AE_CONTROL_BODY_DETECTION << 32)) {
+		KUNIT_ASSERT_EQ(test, insize, sizeof(struct cmd_ch_u32));
+	} else {
+		KUNIT_FAIL(test, "unexpected FD opcode 0x%llx", opcode);
+	}
 	return 0;
 }
 
