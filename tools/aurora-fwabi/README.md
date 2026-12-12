@@ -170,8 +170,10 @@ that must fail.
   For G16X on 26B123, the check compares the G16S and G16C configuration IDs,
   the 23 power-state offsets and the six positions where the variants differ.
   It checks that the startup code passes both sets of overrides and places
-  the power limit in the enabled target group. Tuning values stay out of the
-  facts file.
+  the power limit in the enabled target group. The two limiter indices must
+  match the highest two states in the logical performance map. Both relative
+  tables and their write loop must cover that map. Tuning values stay out of
+  the facts file.
 
 - `gpu-g14-objects-check.py`: `drivers/gpu/drm/asahi/gpu-g14-objects.json`
   (per G14 family, the allocation size of every init-data object of the macOS
