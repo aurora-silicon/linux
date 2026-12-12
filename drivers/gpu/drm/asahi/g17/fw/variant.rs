@@ -161,6 +161,16 @@ pub(crate) enum Firmware {
     /// One of these exact loaded images. The loader's `apple,firmware-version` is only
     /// a candidate-ordering hint because multiple OS releases can share an iBoot string.
     Identified(&'static [Build]),
+    /// [`Self::Identified`] on a SoC whose boot loaders did not always describe the loaded
+    /// TEXT. A loader that gives no `fw-text` region and reports `unmeasured`'s macOS version
+    /// gets that build without a measurement, which is how the SoC ran before its firmware was
+    /// identified. Any other boot without the region is refused.
+    IdentifiedOrUnmeasured {
+        /// The exact images, as for [`Self::Identified`].
+        builds: &'static [Build],
+        /// The build an older loader's boot runs, only at its own macOS version.
+        unmeasured: &'static Build,
+    },
 }
 
 /// The A18 Pro firmware (26A428).
@@ -269,6 +279,13 @@ pub(crate) const V26A428_M5: Variant = Variant {
 /// The 27.2 M5 firmware (26B123): the 26A428 M5 protocol with the 26B123 InitData layouts.
 pub(crate) const V26B123_M5: Variant = Variant {
     m5_layouts: Some(M5Layouts::V26B123),
+    ..V26A428_M5
+};
+
+/// The A18 Pro's 27.2 firmware (26B123): the protocol the J813 runs on the common 26B123
+/// graph, with the A18 Pro's 48 KiB tile buffer (4x MSAA at 24 B/sample, 32x16 utiles).
+pub(crate) const V26B123_G17P: Variant = Variant {
+    max_tile_buffer: crate::g17::command::TILE_BUFFER_48K,
     ..V26A428_M5
 };
 

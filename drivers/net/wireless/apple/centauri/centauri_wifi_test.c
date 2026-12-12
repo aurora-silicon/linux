@@ -552,6 +552,46 @@ static void centauri_deauth_request_check_test(struct kunit *test)
 			-EOPNOTSUPP);
 }
 
+#define CQM_LOW NL80211_CQM_RSSI_THRESHOLD_EVENT_LOW
+#define CQM_HIGH NL80211_CQM_RSSI_THRESHOLD_EVENT_HIGH
+
+static void centauri_cqm_rssi_test(struct kunit *test)
+{
+	s32 last = 0;
+
+	/* No threshold, or no reading: no event. */
+	KUNIT_EXPECT_EQ(test, cqm_rssi_event(0, 4, &last, -80), -1);
+	KUNIT_EXPECT_EQ(test, cqm_rssi_event(-70, 4, &last, 0), -1);
+	KUNIT_EXPECT_EQ(test, last, 0);
+
+	/* The first reading reports its side of the threshold. */
+	KUNIT_EXPECT_EQ(test, cqm_rssi_event(-70, 4, &last, -50), CQM_HIGH);
+	KUNIT_EXPECT_EQ(test, last, -50);
+	/* Still above, within or past the hysteresis: nothing new below it. */
+	KUNIT_EXPECT_EQ(test, cqm_rssi_event(-70, 4, &last, -52), -1);
+	KUNIT_EXPECT_EQ(test, cqm_rssi_event(-70, 4, &last, -69), -1);
+	/* On the threshold: no event. */
+	KUNIT_EXPECT_EQ(test, cqm_rssi_event(-70, 4, &last, -70), -1);
+	/* Below it, far from the last event: LOW. */
+	KUNIT_EXPECT_EQ(test, cqm_rssi_event(-70, 4, &last, -72), CQM_LOW);
+	KUNIT_EXPECT_EQ(test, last, -72);
+	/* Further down by no more than the hysteresis: no repeat. */
+	KUNIT_EXPECT_EQ(test, cqm_rssi_event(-70, 4, &last, -76), -1);
+	/* Further down by more than it: LOW again, as mac80211 sends. */
+	KUNIT_EXPECT_EQ(test, cqm_rssi_event(-70, 4, &last, -77), CQM_LOW);
+	KUNIT_EXPECT_EQ(test, last, -77);
+	/* Back above, but within the hysteresis of the last event: none. */
+	KUNIT_EXPECT_EQ(test, cqm_rssi_event(-70, 10, &last, -69), -1);
+	/* Back above by more than it: HIGH. */
+	KUNIT_EXPECT_EQ(test, cqm_rssi_event(-70, 4, &last, -60), CQM_HIGH);
+	KUNIT_EXPECT_EQ(test, last, -60);
+
+	/* A huge hysteresis does not wrap. */
+	last = -80;
+	KUNIT_EXPECT_EQ(test, cqm_rssi_event(-70, U32_MAX, &last, -10), -1);
+	KUNIT_EXPECT_EQ(test, cqm_rssi_event(-70, U32_MAX, &last, -100), -1);
+}
+
 static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE(centauri_station_stats_len_test),
 	KUNIT_CASE(centauri_connect_state_guards_test),
@@ -567,6 +607,7 @@ static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE(centauri_wowlan_wakeup_decode_test),
 	KUNIT_CASE(centauri_wowlan_suspend_unwind_test),
 #endif
+	KUNIT_CASE(centauri_cqm_rssi_test),
 	{}
 };
 

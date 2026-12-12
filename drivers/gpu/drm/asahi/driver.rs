@@ -1125,11 +1125,25 @@ impl AsahiPlatformDriver {
                 driver: None,
             });
         };
+        let stats = gpu::Gpu::stats_snapshot(&*gpu);
         let data = try_pin_init!(AsahiDrmRegistrationData { gpu, resources });
         // SAFETY: `reg` is stored in `AsahiPlatformDriverData` and dropped when the driver is
         // unbound; it is never forgotten.
         let reg = match unsafe { drm::Registration::new(pdev.as_ref(), drm, data, 0) } {
             Ok(reg) => reg,
+            Err(error) => {
+                started.runtime.shutdown();
+                return Err(error);
+            }
+        };
+        let raw_dev = pdev.as_ref().as_raw();
+        let snapshot = stats.as_ref().map_or(core::ptr::null(), Arc::as_ptr);
+        let raw_stats = match crate::sysfs_exports::register_qualified(
+            raw_dev,
+            snapshot,
+            stats.is_some() && module_parameters::stats_export.value() != 0,
+        ) {
+            Ok(handle) => handle,
             Err(error) => {
                 started.runtime.shutdown();
                 return Err(error);
@@ -1154,9 +1168,9 @@ impl AsahiPlatformDriver {
                 g14_v27_2: None,
                 #[cfg(CONFIG_DRM_ASAHI_G16)]
                 g16: None,
-                raw_dev: core::ptr::null_mut(),
-                raw_stats: core::ptr::null_mut(),
-                stats: None,
+                raw_dev,
+                raw_stats,
+                stats,
             }),
         })
     }

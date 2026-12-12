@@ -186,6 +186,14 @@ struct centauri_wifi {
 	unsigned long station_signal_at, station_noise_at, station_counters_at;
 	unsigned long station_cca_at, station_tx_info_at, station_beacon_at;
 	unsigned long station_phy_dump_at, connected_at;
+	/*
+	 * Connection quality monitor: the RSSI threshold cfg80211 set, the
+	 * signal of the last event sent (0: none since the threshold was set
+	 * or the link came up) and when the signal is next checked.
+	 */
+	s32 cqm_rssi_thold, cqm_rssi_last;
+	u32 cqm_rssi_hyst;
+	unsigned long cqm_rssi_next;
 	struct net_device_stats station_start;
 	struct dentry *station_stats_file;
 	struct dentry *eapol_start_file;
@@ -3042,6 +3050,8 @@ static void connect_worker(struct work_struct *work)
 	if (wifi->connected) {
 		wifi->connected_at = jiffies;
 		wifi->station_start = wifi->netdev->stats;
+		wifi->cqm_rssi_last = 0;
+		wifi->cqm_rssi_next = jiffies;
 	}
 	if (wifi->connected && !roam_scan) {
 		int roam_ret = command(wifi, 0x20016, NULL, 0);
@@ -3093,11 +3103,64 @@ static void connect_worker(struct work_struct *work)
 	mutex_unlock(&wifi->lock);
 }
 
+/* How often a configured RSSI threshold is checked while connected. */
+#define CQM_RSSI_INTERVAL (2 * HZ)
+
+/*
+ * Decide whether @signal makes a connection quality monitor event, with the
+ * rule mac80211 applies to its beacon signal: LOW when the signal is below the
+ * threshold and more than the hysteresis below the last event's signal, HIGH
+ * when it is above the threshold and more than the hysteresis above it. The
+ * first reading after the threshold is set or the link comes up (@last == 0)
+ * reports its side at once. Returns the event, or -1 for none.
+ */
+static int cqm_rssi_event(s32 thold, u32 hyst, s32 *last, s32 signal)
+{
+	s64 moved;
+
+	if (!thold || !signal)
+		return -1;
+	moved = *last ? (s64)signal - *last : 0;
+	if (signal < thold && (!*last || -moved > hyst)) {
+		*last = signal;
+		return NL80211_CQM_RSSI_THRESHOLD_EVENT_LOW;
+	}
+	if (signal > thold && (!*last || moved > hyst)) {
+		*last = signal;
+		return NL80211_CQM_RSSI_THRESHOLD_EVENT_HIGH;
+	}
+	return -1;
+}
+
+/*
+ * Check the link's signal against the threshold, at most once per
+ * CQM_RSSI_INTERVAL. A reading that a station query took within the interval
+ * is used as it is; otherwise the link status is read again. Called with the
+ * lock held; returns the event for the caller to send once it is dropped.
+ */
+static int cqm_rssi_poll_locked(struct centauri_wifi *wifi, s32 *signal)
+{
+	if (!wifi->cqm_rssi_thold || !wifi->connected ||
+	    time_before(jiffies, wifi->cqm_rssi_next))
+		return -1;
+	wifi->cqm_rssi_next = jiffies + CQM_RSSI_INTERVAL;
+	if (!wifi->station_signal_valid ||
+	    time_after_eq(jiffies, wifi->station_signal_at + CQM_RSSI_INTERVAL))
+		query_link_status(wifi);
+	if (!wifi->station_signal_valid)
+		return -1;
+	*signal = wifi->station_signal;
+	return cqm_rssi_event(wifi->cqm_rssi_thold, wifi->cqm_rssi_hyst,
+			      &wifi->cqm_rssi_last, *signal);
+}
+
 static void link_worker(struct work_struct *work)
 {
 	struct centauri_wifi *wifi = container_of(to_delayed_work(work), struct centauri_wifi, link_work);
 	bool was_connected, disconnected, alpha_halted, local = false;
 	u16 reason = WLAN_REASON_UNSPECIFIED;
+	int cqm_event = -1;
+	s32 cqm_signal = 0;
 
 	mutex_lock(&wifi->lock);
 	if (wifi->transport_paused) {
@@ -3136,8 +3199,13 @@ static void link_worker(struct work_struct *work)
 		wifi->station_tx_info_at = jiffies - HZ;
 		wifi->station_beacon_at = jiffies - HZ;
 		wifi->station_phy_dump_at = jiffies - HZ;
+	} else if (was_connected && !alpha_halted) {
+		cqm_event = cqm_rssi_poll_locked(wifi, &cqm_signal);
 	}
 	mutex_unlock(&wifi->lock);
+	if (cqm_event >= 0)
+		cfg80211_cqm_rssi_notify(wifi->netdev, cqm_event, cqm_signal,
+					 GFP_KERNEL);
 	if (disconnected) {
 		if (was_connected) {
 			netif_stop_queue(wifi->netdev);
@@ -3686,6 +3754,24 @@ out:
 	return ret;
 }
 
+static int wifi_set_cqm_rssi_config(struct wiphy *wiphy,
+				    struct net_device *netdev,
+				    s32 rssi_thold, u32 rssi_hyst)
+{
+	struct centauri_wifi *wifi = *(struct centauri_wifi **)wiphy_priv(wiphy);
+
+	if (netdev != wifi->netdev)
+		return -EOPNOTSUPP;
+	mutex_lock(&wifi->lock);
+	wifi->cqm_rssi_thold = rssi_thold;
+	wifi->cqm_rssi_hyst = rssi_hyst;
+	/* Report the side of the new threshold at the next check. */
+	wifi->cqm_rssi_last = 0;
+	wifi->cqm_rssi_next = jiffies;
+	mutex_unlock(&wifi->lock);
+	return 0;
+}
+
 static int wifi_get_station(struct wiphy *wiphy, struct wireless_dev *wdev,
 			    const u8 *mac, struct station_info *sinfo)
 {
@@ -4032,6 +4118,7 @@ static const struct cfg80211_ops wifi_ops = {
 	.suspend = wifi_suspend,
 	.resume = wifi_resume,
 #endif
+	.set_cqm_rssi_config = wifi_set_cqm_rssi_config,
 };
 
 static int net_open(struct net_device *netdev)

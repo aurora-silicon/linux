@@ -541,14 +541,17 @@ def modes(root):
     checks = []
     blobs = []
 
-    def case(elements, expected, ranges=None, desktop=True):
+    def case(elements, expected, ranges=None, desktop=True, zero=None):
+        # zero: the firmware's zero-placeholder convention, on for desktop 26.6
+        # and 13.5; only desktop 26.6 sends deadlines at every internal timing.
+        zero = desktop if zero is None else zero
         raw = bytearray(struct.pack('<I', 0xd3))
         f['wire'](elements, raw)
         i = len(blobs)
         blobs.append('static const unsigned char b%u[]={%s};' %
                      (i, ','.join(map(str, raw))))
         check = (f'{{ struct dcp_parse_ctx c; unsigned n=99; '
-                 f'assert(!parse(b{i},sizeof(b{i}),&c)); c.zero_vrr_range_fallback={int(desktop)}; c.internal_present_deadline={int(desktop)}; '
+                 f'assert(!parse(b{i},sizeof(b{i}),&c)); c.zero_vrr_range_fallback={int(zero)}; c.internal_present_deadline={int(desktop)}; '
                  'struct dcp_display_mode *m=enumerate_modes(&c,&n,355,230,0,true,false); '
                  f'assert(!IS_ERR(m) && n=={len(expected)});')
         for j, hz in enumerate(expected):
@@ -588,6 +591,11 @@ def modes(root):
         case([m],[120],[(lo or 24<<16,hi or 120<<16) if valid else (0,0)])
     m=copy.deepcopy(supported[0]);m['MinimumVariableRefreshRate']=0;m['MaximumVariableRefreshRate']=0
     case([m],[120],[(0,0)],desktop=False)
+    # Firmware 13.5 uses the placeholders too: its ProMotion timing gets
+    # 24-120 Hz, a 60 Hz panel's timing stays fixed.
+    case([m],[120],[(24<<16,120<<16)],desktop=False,zero=True)
+    m60=copy.deepcopy(supported[1]);m60['MinimumVariableRefreshRate']=0;m60['MaximumVariableRefreshRate']=0
+    case([m60],[60],[(0,0)],desktop=False,zero=True)
     for key in ('MinimumVariableRefreshRate', 'MaximumVariableRefreshRate'):
         m=copy.deepcopy(supported[0]);m[key]=0
         case([m],[120],[(0,0)])
@@ -657,7 +665,7 @@ typedef uint32_t u32;
 #define min(a, b) ((a) < (b) ? (a) : (b))
 enum { DCP_FIRMWARE_V_14_7, DCP_FIRMWARE_V_26_6, DCP_FIRMWARE_V_27_0,
        DCP_FIRMWARE_H17P, DCP_FIRMWARE_V_13_5 };
-struct apple_dcp { int fw_compat; u32 notch_rows, notch_panel_rows; bool notch_owned; };
+struct apple_dcp { int fw_compat; u32 notch_rows, notch_panel_rows; bool notch_owned; bool m4; };
 struct drm_crtc { struct apple_dcp *dcp; bool ext; };
 struct drm_file { int unused; };
 struct work_struct { int scheduled; };
@@ -682,6 +690,7 @@ static struct apple_dcp *platform_get_drvdata(struct apple_dcp *d) { return d; }
 static bool dcp_notch_dynamic(const struct apple_dcp *dcp)
 { return dcp->fw_compat != DCP_FIRMWARE_V_14_7 && dcp->fw_compat != DCP_FIRMWARE_V_26_6; }
 static bool drm_dev_is_unplugged(struct drm_device *d) { return d->unplugged; }
+static bool iomfb_is_m4(const struct apple_dcp *dcp) { return dcp->m4; }
 static int kicks;
 static void schedule_work(struct work_struct *w) { w->scheduled++; kicks++; }
 static int probes;
@@ -754,6 +763,17 @@ int main(void)
     assert(first_probe(1864) == 1864 && !apple.notch_console_stale);
     apple_drm_master_drop(&apple.drm, &file);
     assert(kicks == 1 && probes == 5);
+
+    /* M4 (26.6.2) internal panels get an ARGB console surface; others keep XRGB. */
+    {
+        struct drm_fb_helper h = { &apple.drm };
+        struct drm_fb_helper_surface_size s = { 2880, 1800, 2880, 1800, 32, 24 };
+
+        assert(!apple_drm_fbdev_probe(&h, &s) && s.surface_depth == 24);
+        panel.fw_compat = DCP_FIRMWARE_V_26_6; panel.m4 = true;
+        s.surface_depth = 24;
+        assert(!apple_drm_fbdev_probe(&h, &s) && s.surface_bpp == 32 && s.surface_depth == 32);
+    }
     puts("PASS: notch console re-probe only after a stale first probe");
     return 0;
 }
@@ -896,6 +916,25 @@ int main(void) {
     assert(!dcp_refresh_needs_deadline(60U<<16,false,false,true));
     assert(dcp_refresh_needs_deadline(120U<<16,false,true,false));
     assert(dcp_refresh_needs_deadline(48U<<16,true,false,false));
+    /* VRR_ENABLED on a live 24-120 Hz timing moves only the minimum rate:
+     * 0x180000 follows the frames, 0x780000 holds 120 Hz; each once. */
+    struct dcp_vrr_floor floor={0};
+    u32 min=0;
+    assert(!dcp_vrr_floor_next(&floor,true,&min) && !dcp_vrr_floor_next(&floor,false,&min));
+    dcp_vrr_floor_arm(&floor,24U<<16,120U<<16,120U<<16);
+    assert(!dcp_vrr_floor_next(&floor,true,&min) && !min);
+    assert(dcp_vrr_floor_next(&floor,false,&min) && min==0x780000);
+    assert(!dcp_vrr_floor_next(&floor,false,&min));
+    assert(dcp_vrr_floor_next(&floor,true,&min) && min==0x180000);
+    assert(!dcp_vrr_floor_next(&floor,true,&min));
+    /* Fixed refresh never asks for more than the timing's maximum. */
+    dcp_vrr_floor_arm(&floor,48U<<16,(280U<<16)+66,281U<<16);
+    assert(dcp_vrr_floor_next(&floor,false,&min) && min==(280U<<16)+66);
+    dcp_vrr_floor_arm(&floor,24U<<16,0,120U<<16);
+    assert(dcp_vrr_floor_next(&floor,false,&min) && min==120U<<16);
+    /* A mode set that did not arm adaptive sync this way leaves it alone. */
+    floor.on=0;
+    assert(!dcp_vrr_floor_next(&floor,true,&min) && !dcp_vrr_floor_next(&floor,false,&min));
     /* Firmware 27 ProMotion panel: fixed 120 Hz timing reported as 24-120. */
     lo=hi=0;
     assert(dcp_refresh_swap_paced(120U<<16,false,true,&lo,&hi));
@@ -967,7 +1006,10 @@ def watchdog(root):
     internal=(root/'drivers/gpu/drm/apple/dcp-internal.h').read_text()
     helpers='\n'.join(block(internal, marker) for marker in (
         'static inline bool dcp_desktop_swap_watched(',
-        'static inline void dcp_takeover_adopt_proven('))
+        'static inline void dcp_takeover_adopt_proven(',
+        'static inline bool dcp_fw_vrr_live(',
+        'static inline bool dcp_vrr_live(',
+        'static inline bool dcp_vrr_live_armed('))
     definitions='\n'.join(line for line in source.splitlines()
                           if line.startswith('#define DCP_SWAP_WATCHDOG_'))
     return r'''
@@ -976,12 +1018,15 @@ def watchdog(root):
 #include <stdint.h>
 #include <stddef.h>
 typedef uint32_t u32;
+typedef uint64_t u64;
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x,v) ((x)=(v))
 #define xchg(p,v) __atomic_exchange_n((p),(v),__ATOMIC_SEQ_CST)
 #define VISIBLE_IF_KUNIT
+#define DCP_FIRMWARE_V_13_5 2
 #define DCP_FIRMWARE_V_26_6_DESKTOP 5
 #define dev_warn(...) ((void)0)
+#define dev_info(...) ((void)0)
 #define container_of(p,t,m) ((t *)((char *)(p)-offsetof(t,m)))
 #define to_delayed_work(p) container_of(p,struct delayed_work,work)
 #define msecs_to_jiffies(n) (n)
@@ -991,18 +1036,21 @@ static unsigned long jiffies;
 struct work_struct {unsigned unused;};
 struct delayed_work {struct work_struct work;};
 struct apple_dcp {
-    int fw_compat;bool vrr_enabled,typec,panel;
-    struct {u32 present_id;bool present_pending,vrr_failed,takeover_adopted,mode_live;} *desktop;
+    int fw_compat;bool vrr_enabled,vrr_failed,typec,panel,main_display;
+    struct {u32 present_id;bool present_pending,takeover_adopted,mode_live;} *desktop;
     struct {bool valid;} mode_state;
     struct delayed_work swap_watchdog_wq;
     unsigned long swap_watchdog_deadline;
     unsigned swap_watchdog_retrains;
     void *crtc,*connector,*dev;
+    int hpd_mutex;u64 typec_unplugs;
 };
 static unsigned scheduled,cancelled,vblanks,hotplugs,unarmed,rejected,ind_aborts;
 static bool allow_retire=true;
 static void dcp_indicator_swap_abort(struct apple_dcp *d) {(void)d;ind_aborts++;}
-static bool iomfb_retire_dropped_present_h17p(struct apple_dcp *d) {return allow_retire;}
+static bool iomfb_retire_dropped_present_h17p(struct apple_dcp *d,u64 *attachment) {*attachment=d->typec_unplugs;return allow_retire;}
+/* The watchdog's retrain runs under hpd_mutex; one thread here. */
+#define guard(kind) (void)
 static void dcp_unarm_retained_framebuffers(struct apple_dcp *d,u32 id)
 {assert(id==d->desktop->present_id);unarmed++;}
 static void dcp_backlight_desktop_finish(struct apple_dcp *d,u32 id,bool reply,bool accepted)
@@ -1030,7 +1078,7 @@ int main(void) {
     /* Expiry owns this dropped swap, retains its buffers and triggers reset. */
     state.present_id=43;state.present_pending=true;
     dcp_swap_watchdog(&d.swap_watchdog_wq.work);
-    assert(state.vrr_failed && !d.vrr_enabled && !state.present_pending);
+    assert(d.vrr_failed && !d.vrr_enabled && !state.present_pending);
     assert(!d.mode_state.valid && hotplugs==1 && vblanks==1 && unarmed==1 && rejected==1 && ind_aborts);
     assert(!dcp_desktop_present_complete(&d,43));
     /* A late completion cannot finish the new fixed-refresh present. */
@@ -1062,6 +1110,21 @@ int main(void) {
     d.fw_compat=1;d.typec=false;d.vrr_enabled=false;state.takeover_adopted=false;
     before=scheduled;dcp_swap_watchdog_arm(&d);assert(scheduled==before);
     d.panel=false;dcp_swap_watchdog_arm(&d);assert(scheduled==before+1);
+    /* The firmware 13.5 panel takes VRR_ENABLED live: its swaps are
+     * watched while adaptive sync is armed, and one that does not complete
+     * restores fixed refresh until the next boot. */
+    d.fw_compat=DCP_FIRMWARE_V_13_5;d.panel=true;d.main_display=true;d.typec=false;
+    d.vrr_enabled=false;d.vrr_failed=false;d.mode_state.valid=true;d.swap_watchdog_retrains=0;
+    before=scheduled;dcp_swap_watchdog_arm(&d);assert(scheduled==before);
+    d.vrr_enabled=true;dcp_swap_watchdog_arm(&d);assert(scheduled==before+1);
+    hp=hotplugs;dcp_swap_watchdog(&d.swap_watchdog_wq.work);
+    assert(d.vrr_failed && !d.vrr_enabled && !d.mode_state.valid && hotplugs==hp+1);
+    before=scheduled;dcp_swap_watchdog_arm(&d);assert(scheduled==before);
+    /* Firmware 12.3 and a pipe that is not the main display stay unwatched. */
+    d.vrr_failed=false;d.vrr_enabled=true;d.fw_compat=1;
+    dcp_swap_watchdog_arm(&d);assert(scheduled==before);
+    d.fw_compat=DCP_FIRMWARE_V_13_5;d.main_display=false;
+    dcp_swap_watchdog_arm(&d);assert(scheduled==before);
     return 0;
 }
 '''

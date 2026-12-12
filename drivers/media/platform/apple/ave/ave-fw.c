@@ -56,8 +56,11 @@ static const u32 ave_known_text_crc[] = {
 	AVE_FW_TEXT_CRC_T6000_26B123, /* encoder firmware macOS 27.2 26B123 / T6000/T6001 */
 	AVE_FW_TEXT_CRC_T8132_26B123, /* encoder firmware macOS 27.2 26B123 / T8132 */
 	AVE_FW_TEXT_CRC_T8142_26B123, /* encoder firmware 9013.55.1, macOS 27.2 26B123 / T8142 */
+	AVE_FW_TEXT_CRC_T8140_26B123, /* encoder firmware macOS 27.2 26B123 / T8140 */
 	AVE_FW_TEXT_CRC_T8152_26B123, /* encoder firmware macOS 27.2 26B123 / T8152 */
+	AVE_FW_TEXT_CRC_T8152_26B7124, /* encoder firmware macOS 27.2 26B7124 / T8152 J804 */
 	0x460c7a7c, /* encoder firmware 6070.11.1 / T6000 */
+	AVE_FW_TEXT_CRC_T6001_6070, /* encoder firmware 6070.11.1 / T6001 */
 	0x25bfd039, /* encoder firmware 6070.11.1 / T8112 */
 	AVE_FW_TEXT_CRC_T6022_6070, /* encoder firmware 6070.11.1 / T6022 */
 };
@@ -1031,11 +1034,22 @@ static int ave_fw_boot(struct ave_dev *ave)
 	 */
 	if (t->boot_config && !ave_fw_idle(ave)) {
 		dev_err(ave->dev,
-			"coprocessor is not in its reset state (vcbar %#llx ctrl %#x)\n",
+			"coprocessor is not in its reset state (vcbar %#llx ctrl %#x status %#x scratch0 %#x)\n",
 			readq(ave->coproc + ave->variant->regs->vcbar),
-			readl(ave->coproc + ave->variant->regs->ctrl));
+			readl(ave->coproc + ave->variant->regs->ctrl),
+			readl(ave->mbox + AVE_MBOX_STATUS),
+			readl(ave->mbox + AVE_MBOX_SCRATCH(0)));
 		return -EIO;
 	}
+
+	/*
+	 * No AVE DART stream may bypass or translate outside our domain. Check
+	 * before the first mailbox write so a refused start leaves the core in
+	 * the reset state the next attempt requires.
+	 */
+	ret = ave_dart_audit(ave, "before start");
+	if (ret)
+		return ret;
 
 	/* Clear the SVE idle word first: the codec clocks stay gated otherwise. */
 	if (ave->variant->mbox_idle) {
@@ -1118,10 +1132,6 @@ static int ave_fw_boot(struct ave_dev *ave)
 			return -ENODEV;
 		ave->module_pinned = true;
 	}
-	/* No AVE DART stream may bypass or translate outside our domain. */
-	ret = ave_dart_audit(ave, "before start");
-	if (ret)
-		return ret;
 	/* The coprocessor is in reset: drop every cached translation before it runs. */
 	domain = iommu_get_domain_for_dev(ave->dev);
 	if (domain)

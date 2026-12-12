@@ -313,6 +313,9 @@ impl recovery::Queues for Service<'_> {
     fn note_kill_sightings(&self, generation: u64) {
         self.firmware.queues.note_render_kill_sightings(generation);
     }
+    fn note_unlisted_renders(&self, listed: u128) {
+        self.firmware.queues.note_unlisted_renders(listed);
+    }
     fn report_blamed_render(&self, qid: u8) {
         self.firmware
             .queues
@@ -850,6 +853,9 @@ impl crate::g17::Shared {
                 firmware
                     .queues
                     .vacate_evicted_render_pools(&firmware.init, deferred)?;
+                firmware
+                    .queues
+                    .vacate_idle_render_pools(&firmware.init, now, deferred)?;
                 shrinking = firmware
                     .queues
                     .shrink_render_heaps(&firmware.init, now, deferred);
