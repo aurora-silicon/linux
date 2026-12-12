@@ -833,6 +833,8 @@ struct Firmware {
     port: Arc<port::Port>,
     /// Fast-path submission admissions and exits already accounted by the idle check.
     direct_idle: power::DirectIdle,
+    /// Quarantines already left out of the busy share by the idle check ([`qos::quarantines`]).
+    seen_quarantines: u64,
     rings: channel::Rings,
     recovery: recovery::State,
     effort: power::Effort,
@@ -1203,6 +1205,14 @@ impl Firmware {
         in_flight: bool,
         direct: port::DirectSnapshot,
     ) -> Result<Option<u64>> {
+        // Quarantined work is not in flight here, and leaves the busy share once, when its
+        // quarantine begins: no registry scan while nothing was quarantined since the last.
+        let quarantines = qos::quarantines();
+        if quarantines != self.seen_quarantines {
+            self.seen_quarantines = quarantines;
+            let (quarantined, lent) = self.queues.quarantined_qids();
+            self.port.qos_set_quarantined(quarantined, lent);
+        }
         let direct_publishing = direct.publishing || self.port.direct_publishing();
         let active = self.direct_idle.observe(
             &mut self.effort,
@@ -1250,6 +1260,14 @@ impl Firmware {
             }
             power::IdleAction::Recheck(delay) => Some(delay),
         };
+        // A submission since `direct` keeps the stale share: check again after a hold.
+        let quarantine_recheck = if !active && !self.effort.streaming() {
+            self.port
+                .clear_quarantined_busy(direct.submissions)
+                .then_some(power::IDLE_HOLD_NS)
+        } else {
+            None
+        };
         let busy_recheck = if in_flight {
             self.port.report_busy(now_ns);
             self.port.busy_recheck_delay(now_ns)
@@ -1258,7 +1276,7 @@ impl Firmware {
         };
         let hold = self.idle_hold(now_ns, active, direct.submissions);
         let direct_recheck = power::DirectIdle::recheck_delay(direct_publishing);
-        Ok([effort, hold, busy_recheck, direct_recheck]
+        Ok([effort, hold, busy_recheck, direct_recheck, quarantine_recheck]
             .into_iter()
             .flatten()
             .min())
@@ -1537,6 +1555,8 @@ struct Shared {
     /// When work was last published while the governor is requested (0: none since its last
     /// step). Publishers without the device mutex set it too.
     governor_activity_ns: AtomicU64,
+    /// Quarantines an event pass was already queued for ([`Self::queue_events_for_quarantine`]).
+    quarantines_queued: AtomicU64,
     /// The queue of all work that signals job fences: the event work, and every scheduler's
     /// timeout work. Memory reclaim may wait on those fences, so it is reclaim-safe, and it is
     /// high priority, as `system_highpri_wq`. The event work runs in the cluster of the CPU that
@@ -1933,6 +1953,18 @@ impl Shared {
     fn queue_events(self: &Arc<Self>) {
         self.housekeeping.store(true, Ordering::Release);
         self.queue_event_records();
+    }
+
+    /// Queues an event pass once for the quarantines noted since the last one queued
+    /// ([`qos::note_quarantine`]), so the idle check leaves their work out of the busy share
+    /// even when nothing else would run it. Callable from any context.
+    fn queue_events_for_quarantine(self: &Arc<Self>) {
+        let quarantines = qos::quarantines();
+        if self.quarantines_queued.load(Ordering::Relaxed) != quarantines
+            && self.quarantines_queued.swap(quarantines, Ordering::AcqRel) != quarantines
+        {
+            self.queue_event_records();
+        }
     }
 
     /// After a hibernation cold boot: the freeze path cancelled the poll, idle
@@ -2475,6 +2507,7 @@ impl Gpu {
                 governor <- new_delayed_work!("g17::Shared::governor"),
                 governor_armed: AtomicBool::new(false),
                 governor_activity_ns: AtomicU64::new(0),
+                quarantines_queued: AtomicU64::new(0),
                 events,
                 worker_deferred <- new_mutex!(
                     Some(worker_deferred),
@@ -2886,6 +2919,7 @@ impl Gpu {
                     shared.feed.clone(),
                 )?,
                 direct_idle: power::DirectIdle::new(),
+                seen_quarantines: 0,
                 rings: channel::Rings::new(
                     shared.variant.graph,
                     shared.variant.telemetry_protocol,
@@ -3096,6 +3130,7 @@ impl Gpu {
                     shared.feed.clone(),
                 )?,
                 direct_idle: power::DirectIdle::new(),
+                seen_quarantines: 0,
                 rings: channel::Rings::new(
                     shared.variant.graph,
                     shared.variant.telemetry_protocol,

@@ -864,6 +864,7 @@ impl super::super::Backend {
             entry.pending_owner = None;
             entry.pending_owner_closed = false;
             entry.pair = Some(pair);
+            super::note_returned_quarantine(entry.pair.as_deref());
             entry.clear_dependencies();
             entry.borrowed_replay = None;
             entry.borrowed_switch = None;

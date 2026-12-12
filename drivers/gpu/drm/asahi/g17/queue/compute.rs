@@ -1195,6 +1195,9 @@ impl Queue {
     pub(crate) fn in_flight(&self) -> bool {
         (self.active.len != 0 || self.configuration.is_some()) && !self.quarantined
     }
+    pub(crate) fn quarantined(&self) -> bool {
+        self.quarantined
+    }
     /// Per-queue consumer wait (see compute_replay).
     pub(crate) fn consumer_wait(&mut self, now: u64) -> u64 {
         now.saturating_sub(*self.consumer_wait_since.get_or_insert(now))

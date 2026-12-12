@@ -755,6 +755,7 @@ impl job::Backend for Backend {
         if result.is_err() {
             self.stop_after_error();
         }
+        self.shared.queue_events_for_quarantine();
     }
 
     fn release_owner(&self) {
@@ -796,7 +797,10 @@ impl job::Backend for Backend {
         }
         self.release_outer(packet.engine());
         self.release_backlog(&packet);
-        self.finish_publication(&packet, result, &mut deferred)
+        let fence = self.finish_publication(&packet, result, &mut deferred);
+        // A publication failure quarantines its queue (see `qos::note_quarantine`).
+        self.shared.queue_events_for_quarantine();
+        fence
     }
 
     fn timed_out(&self, packet: Arc<Packet>, again: bool) -> sched::Status {
@@ -818,6 +822,9 @@ impl job::Backend for Backend {
         if result.is_err() {
             self.stop_after_error();
         }
+        // The watchdog quarantined the queue: if its command was the last in flight, no
+        // completion runs an event pass to leave it out of the busy share.
+        self.shared.queue_events_for_quarantine();
         sched::Status::NoHang
     }
 
@@ -838,6 +845,7 @@ impl job::Backend for Backend {
         if result.is_err() {
             self.stop_after_error();
         }
+        self.shared.queue_events_for_quarantine();
         // drm_sched frees the job as soon as this returns while the job's
         // completion callback is still on its scheduler fence, so the fence
         // must be signalled by now even when the queue could not settle the
@@ -895,7 +903,10 @@ impl job::Backend for Backend {
     fn defer_timeout(&self, packet: &Arc<Packet>, renewals: u8, excused: u32)
         -> crate::g17::timeout::Decision {
         if packet.engine() == Engine::Compute {
-            return self.defer_compute_timeout(packet, renewals, excused);
+            let decision = self.defer_compute_timeout(packet, renewals, excused);
+            // As at the end of the render path below.
+            self.shared.queue_events_for_quarantine();
+            return decision;
         }
         use crate::g17::timeout::{self, Decision};
         // As for compute, a final retirement pass precedes the attribution, and all completion
@@ -970,14 +981,20 @@ impl job::Backend for Backend {
         if let Some(deferred) = deferred.as_mut() {
             deferred.finish();
         }
+        // Either engine's scan may quarantine the command and signal its fence, or decide
+        // Retire or Defer: then `timed_out()` does not run to queue this pass.
+        self.shared.queue_events_for_quarantine();
         result.unwrap_or(Decision::Own)
     }
 
     fn try_early(&self, packet: &Arc<Packet>) -> bool {
-        match packet.engine() {
+        let early = match packet.engine() {
             Engine::Render => self.try_render_early(packet),
             Engine::Compute => self.try_compute_early(packet),
-        }
+        };
+        // A direct publication failure, or a lent pair's deferred failure, quarantines.
+        self.shared.queue_events_for_quarantine();
+        early
     }
 
     fn try_publish_queued(&self, packet: &Arc<Packet>) -> Option<Result> {

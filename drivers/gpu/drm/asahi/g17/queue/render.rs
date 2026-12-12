@@ -706,6 +706,9 @@ impl Pair {
     pub(crate) fn published_in_flight(&self) -> bool {
         !self.quarantined && self.active.iter().any(|active| active.outer_published)
     }
+    pub(crate) fn quarantined(&self) -> bool {
+        self.quarantined
+    }
     /// Moves with every render this pair publishes.
     pub(crate) fn published_ordinal(&self) -> u64 {
         self.ordinal
