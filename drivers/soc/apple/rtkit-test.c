@@ -36,6 +36,7 @@ struct rtk_test_ctx {
 	unsigned int n_sent;
 
 	unsigned int n_setup;
+	unsigned int n_destroy;
 	u8 setup_ep;
 	struct apple_rtkit_shmem setup_req;
 	int setup_ret;
@@ -120,6 +121,9 @@ static int rtk_test_shmem_setup(void *cookie, u8 ep, struct apple_rtkit_shmem *b
 
 static void rtk_test_shmem_destroy(void *cookie, struct apple_rtkit_shmem *bfr)
 {
+	struct rtk_test_ctx *ctx = cookie;
+
+	ctx->n_destroy++;
 }
 
 /* The real acknowledgment work would send past the stubs; the tests run it themselves. */
@@ -552,6 +556,75 @@ static void rtk_test_send_checks(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->n_sent, 2);
 }
 
+static void rtk_test_endpoint_timeout(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	u8 ep = APPLE_RTKIT_APP_ENDPOINT_START;
+
+	rtk->mbox = &ctx->mbox;
+	mutex_init(&ctx->mbox.lifecycle_lock);
+	spin_lock_init(&ctx->mbox.rx_lock);
+	raw_spin_lock_init(&ctx->mbox.rx_hw_lock);
+	ctx->mbox.cookie = rtk;
+	set_bit(ep, rtk->endpoints);
+	rtk->iop_power_state = APPLE_RTKIT_PWR_STATE_ON;
+	rtk->ap_power_state = APPLE_RTKIT_PWR_STATE_ON;
+
+	ctx->send_ret = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test, apple_rtkit_start_ep(rtk, ep), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, ctx->n_sent, 2U);
+	KUNIT_EXPECT_FALSE(test, apple_rtkit_endpoint_started(rtk, ep));
+	ctx->send_ret = 0;
+	rtk->shutting_down = true;
+	KUNIT_EXPECT_EQ(test, apple_rtkit_start_ep(rtk, ep), -ESHUTDOWN);
+	KUNIT_EXPECT_EQ(test, ctx->n_sent, 2U);
+	rtk->shutting_down = false;
+	KUNIT_ASSERT_EQ(test, apple_rtkit_start_ep(rtk, ep), 0);
+	KUNIT_EXPECT_TRUE(test, apple_rtkit_endpoint_started(rtk, ep));
+
+	apple_rtkit_reset_session(rtk, false, false);
+	KUNIT_EXPECT_FALSE(test, apple_rtkit_endpoint_started(rtk, ep));
+	KUNIT_EXPECT_FALSE(test, apple_rtkit_has_endpoint(rtk, ep));
+	KUNIT_EXPECT_TRUE(test, apple_rtkit_endpoint_started(rtk, APPLE_RTKIT_EP_MGMT));
+}
+
+static void rtk_test_buffer_timeout(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	u64 req = rtk_test_buffer_request(APPLE_RTKIT_BUFFER_REQUEST, SZ_4K, 0);
+
+	set_bit(APPLE_RTKIT_EP_CRASHLOG, rtk->endpoints);
+	ctx->send_ret = -ETIMEDOUT;
+	apple_rtkit_crashlog_rx(rtk, req);
+	KUNIT_EXPECT_EQ(test, ctx->n_destroy, 1U);
+	KUNIT_EXPECT_EQ(test, rtk->crashlog_buffer.size, 0U);
+	ctx->send_ret = 0;
+	apple_rtkit_crashlog_rx(rtk, req);
+	KUNIT_EXPECT_FALSE(test, rtk->crashed);
+	KUNIT_EXPECT_EQ(test, ctx->n_sent, 2U);
+	KUNIT_EXPECT_EQ(test, rtk->crashlog_buffer.size, SZ_4K);
+}
+
+static void rtk_test_kdebug_address(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	u64 get = FIELD_PREP(APPLE_RTKIT_KDEBUG_TYPE, APPLE_RTKIT_KDEBUG_GET_BUFFER) | 16;
+
+	/* Only the second allocation exceeds the 48-bit address field. */
+	ctx->next_iova = BIT_ULL(48) - SZ_1M;
+	apple_rtkit_kdebug_rx(rtk, get);
+	KUNIT_EXPECT_EQ(test, ctx->n_sent, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->n_destroy, 1U);
+	KUNIT_EXPECT_EQ(test, rtk->kdebug_buffer1.size, 0U);
+	ctx->next_iova = RTK_TEST_IOVA_BASE;
+	apple_rtkit_kdebug_rx(rtk, get);
+	KUNIT_EXPECT_EQ(test, ctx->n_setup, 3U);
+	KUNIT_EXPECT_EQ(test, ctx->n_sent, 2U);
+}
+
 static void rtk_test_app_endpoint_dispatch(struct kunit *test)
 {
 	struct rtk_test_ctx *ctx = test->priv;
@@ -646,6 +719,58 @@ static void rtk_test_buffer_request_invalid(struct kunit *test)
 			-EINVAL);
 	KUNIT_EXPECT_EQ(test, rtk->ioreport_buffer.size, 0);
 	KUNIT_EXPECT_EQ(test, ctx->n_sent, 0);
+}
+
+static void rtk_test_buffer_reply_address(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	u64 req = rtk_test_buffer_request(APPLE_RTKIT_BUFFER_REQUEST, SZ_4K, 0);
+
+	/* A truncated address would direct firmware to a different buffer. */
+	ctx->next_iova = BIT_ULL(44);
+	apple_rtkit_ioreport_rx(rtk, req);
+	KUNIT_EXPECT_EQ(test, ctx->n_sent, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->n_destroy, 1U);
+	KUNIT_EXPECT_EQ(test, rtk->ioreport_buffer.size, 0U);
+
+	ctx->next_iova = BIT_ULL(44) - 1;
+	apple_rtkit_ioreport_rx(rtk, req);
+	KUNIT_ASSERT_EQ(test, ctx->n_sent, 1U);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_RTKIT_BUFFER_REQUEST_IOVA, ctx->sent[0].msg),
+			BIT_ULL(44) - 1);
+
+	/* A failed repeat must preserve the buffer already visible to firmware. */
+	ctx->send_ret = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test, apple_rtkit_common_rx_get_buffer(rtk, &rtk->ioreport_buffer,
+							       APPLE_RTKIT_EP_IOREPORT, req),
+			-ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, rtk->ioreport_buffer.iova, BIT_ULL(44) - 1);
+	KUNIT_EXPECT_EQ(test, ctx->n_destroy, 1U);
+}
+
+static void rtk_test_oslog_address(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	u64 req;
+
+	/* OSLog encodes a 36-bit page number, regardless of kernel page size. */
+	req = FIELD_PREP(APPLE_RTKIT_OSLOG_TYPE, APPLE_RTKIT_OSLOG_BUFFER_REQUEST) |
+	      FIELD_PREP(APPLE_RTKIT_OSLOG_SIZE, SZ_4K);
+	ctx->next_iova = RTK_TEST_IOVA_BASE + 1;
+	apple_rtkit_oslog_rx(rtk, req);
+	ctx->next_iova = BIT_ULL(48);
+	apple_rtkit_oslog_rx(rtk, req);
+	KUNIT_EXPECT_EQ(test, ctx->n_destroy, 2U);
+	KUNIT_EXPECT_EQ(test, rtk->oslog_buffer.size, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->n_sent, 0U);
+
+	ctx->next_iova = BIT_ULL(48) - SZ_4K;
+	apple_rtkit_oslog_rx(rtk, req);
+	KUNIT_ASSERT_EQ(test, ctx->n_sent, 1U);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_RTKIT_OSLOG_IOVA, ctx->sent[0].msg),
+			BIT_ULL(36) - 1);
 }
 
 static void rtk_test_placed_buffers(struct kunit *test)
@@ -866,6 +991,22 @@ static void rtk_test_coreanalytics_encoding(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_rtkit_coreanalytics_reply(SZ_256M, 0, &reply), -EINVAL);
 }
 
+static void rtk_test_coreanalytics_timeout(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	u64 req = FIELD_PREP(APPLE_RTKIT_CA_TYPE, APPLE_RTKIT_CA_BUFFER_REQUEST) |
+		  APPLE_RTKIT_CA_UNIT_4K | FIELD_PREP(APPLE_RTKIT_CA_COUNT, 1);
+
+	ctx->send_ret = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test, apple_rtkit_coreanalytics_get_buffer(rtk, req), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, ctx->n_destroy, 1U);
+	KUNIT_EXPECT_FALSE(test, completion_done(&rtk->coreanalytics_completion));
+	ctx->send_ret = 0;
+	KUNIT_EXPECT_EQ(test, apple_rtkit_coreanalytics_get_buffer(rtk, req), 0);
+	KUNIT_EXPECT_TRUE(test, completion_done(&rtk->coreanalytics_completion));
+}
+
 static void rtk_test_coreanalytics_rx(struct kunit *test)
 {
 	struct rtk_test_ctx *ctx = test->priv;
@@ -960,6 +1101,98 @@ static void rtk_test_crashlog_report_only(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->crashed_fourcc, APPLE_RTKIT_CRASHLOG_HEADER_FOURCC);
 }
 
+/* A CLHE header, a Ctim section with a timestamp and the closing CLHE. */
+static const u32 rtk_test_crashlog[] = {
+	APPLE_RTKIT_CRASHLOG_HEADER_FOURCC, 0, 72, 0, 0, 0, 0, 0,
+	0x4374696d, 0, 0, 24, 1234, 0,
+	APPLE_RTKIT_CRASHLOG_HEADER_FOURCC, 0, 0, 16,
+};
+
+static void rtk_test_crashlog_failed_echo(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	u64 msg = rtk_test_buffer_request(APPLE_RTKIT_CRASHLOG_CRASH, SZ_4K, 0x7000);
+
+	ctx->ops.flags |= APPLE_RTKIT_COPROC_PLACES_BUFFERS;
+	ctx->prefill = rtk_test_crashlog;
+	ctx->prefill_len = sizeof(rtk_test_crashlog);
+	ctx->send_ret = -ETIMEDOUT;
+	apple_rtkit_rx_dispatch(ctx->rtk, APPLE_RTKIT_EP_CRASHLOG, msg, false, 0);
+
+	KUNIT_EXPECT_EQ(test, ctx->n_sent, 1U);
+	rtk_test_expect_sent(test, 0, APPLE_RTKIT_EP_CRASHLOG, msg);
+	KUNIT_EXPECT_EQ(test, ctx->n_crashed, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->crashed_size, SZ_4K);
+	KUNIT_EXPECT_EQ(test, ctx->crashed_fourcc, APPLE_RTKIT_CRASHLOG_HEADER_FOURCC);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&ctx->rtk->crashlog_late_work));
+}
+
+static void rtk_test_crashlog_startup_timeout(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	u64 msg = rtk_test_buffer_request(APPLE_RTKIT_CRASHLOG_CRASH, SZ_4K, 0x7000);
+
+	/* A log left over from an earlier session is not a crash notification. */
+	set_bit(APPLE_RTKIT_EP_CRASHLOG, rtk->endpoints);
+	ctx->ops.flags |= APPLE_RTKIT_COPROC_PLACES_BUFFERS;
+	ctx->prefill = rtk_test_crashlog;
+	ctx->prefill_len = sizeof(rtk_test_crashlog);
+	ctx->send_ret = -ETIMEDOUT;
+	apple_rtkit_crashlog_rx(rtk, msg);
+	KUNIT_EXPECT_EQ(test, rtk->crashlog_buffer.size, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->n_destroy, 1U);
+
+	ctx->send_ret = 0;
+	apple_rtkit_crashlog_rx(rtk, msg);
+	KUNIT_EXPECT_EQ(test, ctx->n_sent, 2U);
+	KUNIT_EXPECT_EQ(test, rtk->crashlog_buffer.size, SZ_4K);
+	KUNIT_EXPECT_FALSE(test, rtk->crashed);
+	KUNIT_EXPECT_EQ(test, ctx->n_crashed, 0U);
+}
+
+static void rtk_test_crashlog_map_retry(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	u64 msg = rtk_test_buffer_request(APPLE_RTKIT_CRASHLOG_CRASH, SZ_4K, 0x7000);
+
+	ctx->setup_ret = -ENOMEM;
+	apple_rtkit_crashlog_rx(rtk, msg);
+	KUNIT_ASSERT_EQ(test, ctx->n_crashed, 1U);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&rtk->crashlog_late_work));
+
+	ctx->setup_ret = 0;
+	apple_rtkit_crashlog_rx(rtk, msg);
+	KUNIT_ASSERT_EQ(test, rtk->crashlog_buffer.size, SZ_4K);
+	KUNIT_EXPECT_EQ(test, ctx->n_crashed, 1U);
+	KUNIT_ASSERT_TRUE(test, delayed_work_pending(&rtk->crashlog_late_work));
+
+	/* Firmware writes the log without sending another notice. */
+	memcpy(rtk->crashlog_buffer.buffer, rtk_test_crashlog, sizeof(rtk_test_crashlog));
+	flush_delayed_work(&rtk->crashlog_late_work);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&rtk->crashlog_late_work));
+	KUNIT_EXPECT_EQ(test, ctx->n_crashed, 1U);
+}
+
+static void rtk_test_crashlog_poll_budget(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	u64 msg = rtk_test_buffer_request(APPLE_RTKIT_CRASHLOG_CRASH, SZ_4K, 0x7000);
+
+	apple_rtkit_crashlog_rx(rtk, msg);
+	rtk->crashlog_late_polls = APPLE_RTKIT_CRASHLOG_LATE_POLLS - 1;
+	apple_rtkit_crashlog_rx(rtk, msg);
+	flush_delayed_work(&rtk->crashlog_late_work);
+	KUNIT_EXPECT_EQ(test, rtk->crashlog_late_polls, APPLE_RTKIT_CRASHLOG_LATE_POLLS);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&rtk->crashlog_late_work));
+
+	apple_rtkit_crashlog_rx(rtk, msg);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&rtk->crashlog_late_work));
+	KUNIT_EXPECT_EQ(test, ctx->n_crashed, 1U);
+}
+
 static void rtk_test_crashlog_unreadable(struct kunit *test)
 {
 	struct rtk_test_ctx *ctx = test->priv;
@@ -971,9 +1204,26 @@ static void rtk_test_crashlog_unreadable(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, rtk->crashed);
 	KUNIT_EXPECT_EQ(test, ctx->n_crashed, 1);
 	KUNIT_EXPECT_EQ(test, ctx->crashed_size, 0);
+	/* A second notice must not restart recovery while the log is pending. */
+	apple_rtkit_crashlog_rx(rtk, rtk_test_buffer_request(1, SZ_4K, 0x7000));
+	KUNIT_EXPECT_EQ(test, ctx->n_crashed, 1U);
 	/* ...and the log is looked for again later. */
 	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&rtk->crashlog_late_work));
 	cancel_delayed_work_sync(&rtk->crashlog_late_work);
+}
+
+static void rtk_test_crashlog_duplicate(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	u64 msg = rtk_test_buffer_request(APPLE_RTKIT_CRASHLOG_CRASH, SZ_4K, 0x7000);
+
+	ctx->ops.flags |= APPLE_RTKIT_FIRMWARE_OWNED_CRASHLOG;
+	apple_rtkit_crashlog_rx(rtk, msg);
+	KUNIT_ASSERT_EQ(test, ctx->n_crashed, 1U);
+	apple_rtkit_crashlog_rx(rtk, msg);
+	KUNIT_EXPECT_EQ(test, ctx->n_crashed, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->n_sent, 1U);
 }
 
 static void rtk_test_crashlog_no_mapping(struct kunit *test)
@@ -1547,9 +1797,14 @@ static struct kunit_case apple_rtkit_test_cases[] = {
 	KUNIT_CASE(rtk_test_retained_quiesced),
 	KUNIT_CASE(rtk_test_idle_notify),
 	KUNIT_CASE(rtk_test_send_checks),
+	KUNIT_CASE(rtk_test_endpoint_timeout),
+	KUNIT_CASE(rtk_test_buffer_timeout),
+	KUNIT_CASE(rtk_test_kdebug_address),
 	KUNIT_CASE(rtk_test_app_endpoint_dispatch),
 	KUNIT_CASE(rtk_test_buffer_reply),
 	KUNIT_CASE(rtk_test_buffer_request_invalid),
+	KUNIT_CASE(rtk_test_buffer_reply_address),
+	KUNIT_CASE(rtk_test_oslog_address),
 	KUNIT_CASE(rtk_test_placed_buffers),
 	KUNIT_CASE(rtk_test_oslog_buffer_request),
 	KUNIT_CASE(rtk_test_syslog_log),
@@ -1557,10 +1812,16 @@ static struct kunit_case apple_rtkit_test_cases[] = {
 	KUNIT_CASE(rtk_test_syslog_no_geometry),
 	KUNIT_CASE(rtk_test_kdebug),
 	KUNIT_CASE(rtk_test_coreanalytics_encoding),
+	KUNIT_CASE(rtk_test_coreanalytics_timeout),
 	KUNIT_CASE(rtk_test_coreanalytics_rx),
 	KUNIT_CASE(rtk_test_crashlog_handshake_then_crash),
 	KUNIT_CASE(rtk_test_crashlog_report_only),
+	KUNIT_CASE(rtk_test_crashlog_failed_echo),
+	KUNIT_CASE(rtk_test_crashlog_startup_timeout),
+	KUNIT_CASE(rtk_test_crashlog_map_retry),
+	KUNIT_CASE(rtk_test_crashlog_poll_budget),
 	KUNIT_CASE(rtk_test_crashlog_unreadable),
+	KUNIT_CASE(rtk_test_crashlog_duplicate),
 	KUNIT_CASE(rtk_test_crashlog_no_mapping),
 	KUNIT_CASE(rtk_test_crashlog_header_valid),
 	KUNIT_CASE(rtk_test_ioreport_snapshot_ok),
