@@ -394,7 +394,8 @@ ASAHI_TESTS = {
                                        (['--ref', '40e5e29cc915a421fb2676f895ff7dcc3f47a224'], KILL)],
     'asahi-driver-map-charge-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('admit-driver-map', 'map-node-admits', 'commit-prepared-bind',
-                                   'commit-bind', 'uncharged-driver-map'), out()),
+                                   'commit-bind', 'uncharged-driver-map',
+                                   'wrong-scope', 'wrong-budget', 'wrong-operation'), out()),
     'asahi-stats-raw-tests.py': [([], PASS)],
     'user-subpage-rmap-gfp-tests.py': [([], PASS)]
         + mutations('--mutation', ('force-nowait', 'prepare-nowait',
@@ -519,6 +520,12 @@ ASAHI_TESTS = {
     'cio-s2idle-plan-tests.py': [(out('--output'), PASS),
                                  (out('--output') + ['--old-ref', '7f674cf7d5a872e892e60dfdab867b3dcd372372'],
                                   KILL)],
+    # f02aed54995d omits sleep_dp_undo_work in apple_cio_shutdown() and runs
+    # apple_cio_stop() under acio->lock without quiescing works in apple_cio_reboot_notify().
+    'cio-teardown-quiesce-tests.py': [(out(), PASS),
+                                      (out() + ['--old-ref', 'f02aed54995d'], KILL)]
+        + mutations('--mutation', ('shutdown-skips-dp-undo', 'undo-after-restart',
+                                   'reboot-skips-quiesce'), out()),
     'centauri-wifi-pm-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
     'centauri-wifi-avoid-tests.py': [([], PASS), (['--negative-control'], KILL)],
     'centauri-scan-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
@@ -1630,6 +1637,9 @@ SUITES = [
     ('fwabi-gpu-m5-layout-aux-perf-state', FWABI, ['python3', '-I', '-B', 'gpu-m5-layout-check-tests.py', '--mutation', 'aux-perf-state'], KILL),
     ('fwabi-gpu-m5-layout-core-slots', FWABI, ['python3', '-I', '-B', 'gpu-m5-layout-check-tests.py', '--mutation', 'core-slots'], KILL),
     ('fwabi-gpu-m5-layout-core-slots-shared', FWABI, ['python3', '-I', '-B', 'gpu-m5-layout-check-tests.py', '--mutation', 'core-slots-shared'], KILL),
+    ('fwabi-gpu-m5-layout-power-target-common-reason', FWABI, ['python3', '-I', '-B', 'gpu-m5-layout-check-tests.py', '--mutation', 'power-target-common-reason'], KILL),
+    ('fwabi-gpu-m5-layout-power-target-shared', FWABI, ['python3', '-I', '-B', 'gpu-m5-layout-check-tests.py', '--mutation', 'power-target-shared'], KILL),
+    ('fwabi-gpu-m5-layout-power-target-unaligned', FWABI, ['python3', '-I', '-B', 'gpu-m5-layout-check-tests.py', '--mutation', 'power-target-unaligned'], KILL),
     ('fwabi-gpu-m5-layout-policy-tail-size', FWABI, ['python3', '-I', '-B', 'gpu-m5-layout-check-tests.py', '--mutation', 'policy-tail-size'], KILL),
     ('fwabi-gpu-m5-layout-status-tail-size', FWABI, ['python3', '-I', '-B', 'gpu-m5-layout-check-tests.py', '--mutation', 'status-tail-size'], KILL),
     ('fwabi-gpu-m5-layout-enabled-cores', FWABI, ['python3', '-I', '-B', 'gpu-m5-layout-check-tests.py', '--mutation', 'enabled-cores'], KILL),

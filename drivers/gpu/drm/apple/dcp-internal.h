@@ -1247,6 +1247,8 @@ struct apple_dcp {
 	/* Firmware 27: when the headroom last moved, and short of its target. */
 	ktime_t edr_step;
 	bool edr_ramping;
+	/* Firmware 27: wind EDR down to 1.0 at SDR white on the next swap. */
+	bool edr_wind_down;
 	/* SDR white in nits of the present being built (H17P backlight) */
 	u32 edr_present_sdr;
 	struct dcp_set_digital_out_mode_req mode;
@@ -2133,6 +2135,9 @@ struct dcp_s2r_test_ops {
 #endif
 
 #if IS_ENABLED(CONFIG_KUNIT)
+struct dcp_swap_v27;
+void dcp_edr_prepare_v27(struct apple_dcp *dcp, struct dcp_swap_v27 *swap,
+			 bool carries, u32 sdr);
 void dcp_work_register_backlight(struct work_struct *work);
 void dcp_comp_unbind(struct device *dev, struct device *main, void *data);
 void dcp_platform_shutdown(struct platform_device *pdev);
@@ -2206,14 +2211,16 @@ static inline void dcp_takeover_adopt_proven(struct apple_dcp *dcp)
 
 /*
  * Firmware interfaces whose swaps carry EDR, i.e. that the driver's EDR path
- * implements (dcp_edr_prepare() / dcp_edr_prepare_v13_5() / dcp_m4_edr_plan()):
- * firmware 13.5, M4 (26.6.2), desktop 26.x, and firmware 27.  This is the
- * interface ABI, not the panel: whether a panel has EDR headroom comes from
- * its ADT (dcp_panel_edr()).
+ * implements (dcp_edr_prepare() / dcp_edr_prepare_v13_5() / dcp_v14_plan_edr() /
+ * dcp_m4_plan_edr()): firmware 13.5, internal 14.7 panels whose swaps carry
+ * nits, M4 (26.6.2), desktop 26.x, and firmware 27.  This is the interface
+ * ABI, not the panel: whether a panel has EDR headroom comes from its ADT
+ * (dcp_panel_edr()).
  */
 static inline bool dcp_fw_swap_has_edr(struct apple_dcp *dcp)
 {
 	return dcp->fw_compat == DCP_FIRMWARE_V_13_5 ||
+	       (dcp->fw_compat == DCP_FIRMWARE_V_14_7 && iomfb_v14_7_panel_nits(dcp)) ||
 	       dcp->fw_compat == DCP_FIRMWARE_M4 ||
 	       dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||
 	       dcp->fw_compat == DCP_FIRMWARE_V_27_0;

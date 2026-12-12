@@ -734,6 +734,43 @@ static void isp_test_call_size_table(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, isp->num_presets, ARRAY_SIZE(isp_call_sizes) + 1);
 }
 
+static void isp_test_uncropped_frame_bounds(struct kunit *test)
+{
+	static const struct {
+		struct coord input, reply;
+		unsigned int count;
+	} cases[] = {
+		/* A rejected frame leaves just the source and square crop. */
+		{ { 3040, 5760 }, { 3200, 5760 }, 2 },
+		{ { 3040, 5760 }, { 3040, 6000 }, 2 },
+		{ { 16386, 5760 }, { 16386, 5760 }, 2 },
+		{ { 3040, 32772 }, { 3040, 32772 }, 2 },
+		{ { 3040, 5760 }, { 3040, 5760 }, 3 },
+	};
+	struct apple_isp *isp = isp_test_capture_alloc(test);
+	struct isp_sensor_config cached = {};
+	struct cmd_ch_camera_config *cfg = (void *)cached.reply;
+	struct isp_preset source = {
+		.output_dim = { 640, 480 }, .crop_size = { 640, 480 },
+	};
+
+	isp->sensor_configs = &cached;
+	isp->num_sensor_configs = 1;
+	for (unsigned int i = 0; i < ARRAY_SIZE(cases); i++) {
+		source.input_dim = cases[i].input;
+		isp->presets = &source;
+		isp->num_presets = 1;
+		cfg->in_width = cases[i].reply.x;
+		cfg->in_height = cases[i].reply.y;
+		cfg->in_width2 = cfg->in_width;
+		cfg->in_height2 = cfg->in_height / 2;
+		KUNIT_ASSERT_EQ(test, isp_add_call_sizes(isp), 0);
+		KUNIT_ASSERT_EQ(test, isp->num_presets, cases[i].count);
+	}
+	KUNIT_EXPECT_EQ(test, isp->presets[2].output_dim.x, 3040);
+	KUNIT_EXPECT_EQ(test, isp->presets[2].output_dim.y, 2880);
+}
+
 static void isp_test_call_size_capabilities(struct kunit *test)
 {
 	struct apple_isp *isp = isp_test_capture_alloc(test);
@@ -1872,6 +1909,7 @@ static struct kunit_case isp_cam_test_cases[] = {
 	KUNIT_CASE(isp_test_call_crop_bounds),
 	KUNIT_CASE(isp_test_call_size_table),
 	KUNIT_CASE(isp_test_call_size_capabilities),
+	KUNIT_CASE(isp_test_uncropped_frame_bounds),
 	KUNIT_CASE(isp_test_setfile_failure_stops_setup),
 	KUNIT_CASE(isp_test_optional_setfile_continues_setup),
 	KUNIT_CASE(isp_test_command_ack_failures),

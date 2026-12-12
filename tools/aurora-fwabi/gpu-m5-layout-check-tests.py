@@ -61,6 +61,9 @@ DRIVER_MUTATIONS = {
     'policy-tail-size': band('0x12668, M5_POLICY_SIZE, 0x78', '0x12668, M5_STATUS_CONFIG_SIZE, 0x78'),
     'status-tail-size': band('0x664, M5_STATUS_CONFIG_SIZE, 0x10', '0x664, M5_POLICY_SIZE, 0x10'),
     'core-slots-shared': const('M5_HW_CORE_SLOTS', '0x268c'),
+    'power-target-common-reason': const('M5PRO_STATUS_CONFIG_POWER_TARGET_REASON', '0x144'),
+    'power-target-shared': const('M5PRO_STATUS_CONFIG_POWER_TARGET_ENABLE', '0x154'),
+    'power-target-unaligned': const('M5PRO_STATUS_CONFIG_POWER_TARGET_MW', '0x156'),
 }
 FACT_MUTATIONS = {
     'fact-added-word': lambda b: b['26B123']['policy'].remove(['0x492c', 4]),
@@ -89,7 +92,7 @@ def main():
     errors, compared = chk.check(text, facts)
     print('\n'.join(errors))
     assert not errors, 'the M5 Pro/Max InitData offsets differ from the macOS driver'
-    assert compared >= 717, f'only {compared} words compared'
+    assert compared >= 746, f'only {compared} words compared'
     print(f'PASS: {len(chk.BINDINGS)} constants bound, {compared} words compared')
     return 0
 

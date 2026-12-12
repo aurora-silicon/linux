@@ -2511,12 +2511,17 @@ static void apple_rtkit_detach_rx(struct apple_rtkit *rtk)
 		apple_rtkit_saved_job_done(rtk);
 }
 
-static void apple_rtkit_stop_rx(struct apple_rtkit *rtk)
+static void apple_rtkit_quiesce_rx(struct apple_rtkit *rtk)
 {
 	apple_rtkit_detach_rx(rtk);
 	/* A crashlog message still being handled may queue the late read. */
 	flush_workqueue(rtk->wq);
 	cancel_delayed_work_sync(&rtk->crashlog_late_work);
+}
+
+static void apple_rtkit_stop_rx(struct apple_rtkit *rtk)
+{
+	apple_rtkit_quiesce_rx(rtk);
 	destroy_workqueue(rtk->wq);
 }
 
@@ -2940,8 +2945,7 @@ static int apple_rtkit_prepare_restart(struct apple_rtkit *rtk, bool full_handsh
 	unsigned long flags;
 	int ret;
 
-	apple_rtkit_detach_rx(rtk);
-	flush_workqueue(rtk->wq);
+	apple_rtkit_quiesce_rx(rtk);
 
 	reinit_completion(&rtk->epmap_completion);
 	reinit_completion(&rtk->iop_pwr_ack_completion);
@@ -2965,12 +2969,10 @@ static int apple_rtkit_prepare_restart(struct apple_rtkit *rtk, bool full_handsh
 	spin_unlock_irqrestore(&rtk->mbox->rx_lock, flags);
 
 	ret = apple_mbox_start(rtk->mbox);
-	if (ret) {
-		apple_rtkit_detach_rx(rtk);
-		flush_workqueue(rtk->wq);
-	} else {
+	if (ret)
+		apple_rtkit_quiesce_rx(rtk);
+	else
 		apple_mbox_set_recv_enabled(rtk->mbox, true);
-	}
 	return ret;
 }
 
@@ -3010,9 +3012,7 @@ static void apple_rtkit_reset_session(struct apple_rtkit *rtk, bool keep_buffers
 	unsigned long flags;
 
 	/* make sure we don't handle any messages while reinitializing */
-	apple_rtkit_detach_rx(rtk);
-	flush_workqueue(rtk->wq);
-	cancel_delayed_work_sync(&rtk->crashlog_late_work);
+	apple_rtkit_quiesce_rx(rtk);
 
 	spin_lock_irqsave(&rtk->ioreport_state_lock, flags);
 	if (rtk->ioreport_state == APPLE_RTKIT_IOREPORT_WAITING) {
@@ -3086,10 +3086,8 @@ static int apple_rtkit_reinit_session(struct apple_rtkit *rtk, bool keep_buffers
 	ret = apple_mbox_start(rtk->mbox);
 	if (!ret)
 		ret = apple_mbox_restore(rtk->mbox);
-	if (ret) {
-		apple_rtkit_detach_rx(rtk);
-		flush_workqueue(rtk->wq);
-	}
+	if (ret)
+		apple_rtkit_quiesce_rx(rtk);
 	return ret;
 }
 
@@ -3140,8 +3138,7 @@ EXPORT_SYMBOL_GPL(apple_rtkit_reinit_retaining_context);
  */
 void apple_rtkit_detach_retaining_context(struct apple_rtkit *rtk)
 {
-	apple_rtkit_detach_rx(rtk);
-	flush_workqueue(rtk->wq);
+	apple_rtkit_quiesce_rx(rtk);
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_detach_retaining_context);
 
@@ -3503,8 +3500,7 @@ EXPORT_SYMBOL_GPL(apple_rtkit_warm_restart_stopped);
 void apple_rtkit_mailbox_off(struct apple_rtkit *rtk)
 {
 	apple_mbox_set_recv_enabled(rtk->mbox, false);
-	apple_rtkit_detach_rx(rtk);
-	flush_workqueue(rtk->wq);
+	apple_rtkit_quiesce_rx(rtk);
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_mailbox_off);
 
@@ -3588,8 +3584,7 @@ int apple_rtkit_cold_restart(struct apple_rtkit *rtk, int (*start)(void *), void
 	if (!ret)
 		ret = apple_mbox_start(rtk->mbox);
 	if (ret) {
-		apple_rtkit_detach_rx(rtk);
-		flush_workqueue(rtk->wq);
+		apple_rtkit_quiesce_rx(rtk);
 		return ret;
 	}
 	apple_mbox_set_recv_enabled(rtk->mbox, true);
