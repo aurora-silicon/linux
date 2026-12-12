@@ -57,8 +57,11 @@ pub(crate) const G18_MAIN_TILE_FLAGS: u64 = 0xc0_0000;
 const RENDER_PROCESS_EMPTY_TILES: u32 = 1 << 1;
 const RENDER_RSRC_SPEC_HI: u32 = 1 << 4;
 const RENDER_DBIAS_IS_INT: u32 = 1 << 18;
-const G18_RENDER_FLAGS: u32 =
-    RENDER_PROCESS_EMPTY_TILES | RENDER_RSRC_SPEC_HI | RENDER_DBIAS_IS_INT;
+const RENDER_FRAGMENT_BARRIERS: u32 = g17_uapi::RENDER_FRAGMENT_BARRIERS;
+const G18_RENDER_FLAGS: u32 = RENDER_PROCESS_EMPTY_TILES
+    | RENDER_RSRC_SPEC_HI
+    | RENDER_DBIAS_IS_INT
+    | RENDER_FRAGMENT_BARRIERS;
 // ZLS control: stencil load (14) / store (18), stencil compression (4, 8),
 // depth load (15) / store (19), depth format (25-26: 0 = Z32F, 2 = Z16).
 const ZLS_STENCIL_TRANSFER: u64 = (1 << 14) | (1 << 18);
