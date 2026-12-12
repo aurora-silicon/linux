@@ -3301,9 +3301,9 @@ static int apple_drm_init_dcp(struct device *dev)
 						  num_dcp, dcp_ext, &encoder[num_dcp],
 						  &crtc_mask[num_dcp]);
 			if (ret) {
+				put_device(&dcp[num_dcp]->dev);
 				if (of_device_is_compatible(np, "apple,t8140-dcpext") &&
 				    !dcp_h17p_external_v27(np)) {
-					put_device(&dcp[num_dcp]->dev);
 					of_node_put(np);
 					return ret;
 				}
