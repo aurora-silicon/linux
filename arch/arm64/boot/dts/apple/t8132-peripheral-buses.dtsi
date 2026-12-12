@@ -69,6 +69,11 @@
 			interrupt-names = "host-wake", "data-ready", "error";
 			enable-gpios = <&smc_gpio_low 0xe GPIO_ACTIVE_HIGH>;
 		};
+
+		radio-pmu@e {
+			compatible = "apple,t8132-wifibt-pmu", "apple,radio-pmu";
+			reg = <0xe SPMI_USID>;
+		};
 	};
 
 	/* ADT /arm-io/nub-spmi1: the auxiliary PMU (pmu-aux) at USID 0xe. */
