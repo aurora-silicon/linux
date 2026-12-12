@@ -1932,6 +1932,64 @@ void iomfb_v27_blm_kick(struct apple_dcp *dcp)
 		drm_framebuffer_put(old_pending);
 }
 
+void iomfb_v27_flush_idle_blm(struct apple_dcp *dcp,
+			      const struct drm_crtc *crtc,
+			      const struct drm_crtc_state *crtc_state,
+			      struct drm_framebuffer *primary_fb,
+			      const struct dcp_swap_submit_req_h17p *req)
+{
+	bool single_surface = !(crtc_state->plane_mask &
+				~drm_plane_mask(crtc->primary));
+	unsigned int l;
+
+	for (l = 1; single_surface && l < SWAP_SURFACES; l++)
+		if (!req->surf_null[l])
+			single_surface = false;
+
+	if (dcp_v27_idle_cache_supported(dcp)) {
+		if (!single_surface) {
+			iomfb_v27_idle_cache_on_present(dcp, &req->surf[0].base,
+							&req->swap.src_rect[0],
+							&req->swap.dst_rect[0],
+							false);
+		} else if (req->swap.swap_enabled & BIT(0)) {
+			const struct dcp_rect *src = &req->swap.src_rect[0];
+			const struct dcp_rect *dst = &req->swap.dst_rect[0];
+			bool valid = !req->surf_null[0] &&
+				     iomfb_v27_idle_cache_fb_eligible(primary_fb) &&
+				     iomfb_v27_idle_cache_geom_eligible(crtc_state,
+									src, dst);
+
+			iomfb_v27_idle_cache_on_present(dcp, &req->surf[0].base,
+							src, dst, valid);
+		} else {
+			iomfb_v27_idle_cache_kick(dcp);
+		}
+	}
+	if (dcp_v27_blm_settle_supported(dcp)) {
+		if (!single_surface) {
+			iomfb_v27_blm_on_present(dcp, NULL, 0,
+						 &req->surf[0].base,
+						 &req->swap.src_rect[0],
+						 &req->swap.dst_rect[0],
+						 0, false);
+		} else if (req->swap.swap_enabled & BIT(0)) {
+			bool valid = !req->surf_null[0] && primary_fb &&
+				     req->surf_iova[0];
+
+			iomfb_v27_blm_on_present(dcp, primary_fb,
+						 req->surf_iova[0],
+						 &req->surf[0].base,
+						 &req->swap.src_rect[0],
+						 &req->swap.dst_rect[0],
+						 drm_mode_vrefresh(&crtc_state->mode),
+						 valid);
+		} else {
+			iomfb_v27_blm_kick(dcp);
+		}
+	}
+}
+
 static void iomfb_v27_idle_invalidate_locked(struct apple_dcp *dcp,
 					     struct iomfb_v27_blm_refs *refs)
 {
