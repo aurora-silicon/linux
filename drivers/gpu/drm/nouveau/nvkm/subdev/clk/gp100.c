@@ -2018,8 +2018,16 @@ gp100_clk_apply_plan_locked(struct gp100_clk *clk,
 	 * Strict V/F invariant: raise voltage and verify VFE headroom BEFORE
 	 * raising clock frequency.
 	 */
-	if (plan->need_volt && plan->req_uv &&
-	    (cur_uv < 0 || plan->req_uv > (u32)cur_uv)) {
+	if (plan->need_volt && cur_uv <= 0) {
+		/*
+		 * nvkm_volt_set_uv() can write unconditionally on a failed
+		 * read. Never request boot voltage while still boosted.
+		 * A fan fault must still be able to park on a divided
+		 * SPPLL0 clock with Vcore untouched.
+		 */
+		if (plan->src != GP100_SRC_SPPLL0 || plan->khz > clk->cur_khz)
+			return cur_uv ?: -EIO;
+	} else if (plan->need_volt && plan->req_uv > (u32)cur_uv) {
 		u32 verified_khz = 0;
 		int new_uv;
 
