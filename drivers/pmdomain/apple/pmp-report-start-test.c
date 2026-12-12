@@ -981,13 +981,17 @@ static void pmp_fast_die_t6031_test(struct kunit *test)
 {
 	const struct apple_pmp_report_offsets *offs = NULL;
 	const struct of_device_id *id;
+	struct apple_pmp_report rep = {};
+	char buf[128] = {};
+	struct seq_file s = { .buf = buf, .size = sizeof(buf), .private = &rep };
+	u64 *regs;
 
 	for (id = apple_pmp_report_of_match; id->compatible[0]; id++)
 		if (!strcmp(id->compatible, "apple,t6031-pmp-v2-report"))
 			offs = id->data;
 	KUNIT_ASSERT_NOT_NULL(test, offs);
 
-	KUNIT_EXPECT_EQ(test, offs->status, 0x1 * 16);
+	KUNIT_ASSERT_EQ(test, offs->status, 0x1 * 16);
 	KUNIT_EXPECT_EQ(test, offs->tgt_read, 0x200 * 16);
 	KUNIT_EXPECT_EQ(test, offs->tgt_write, offs->update + 0x200 * 8);
 	KUNIT_EXPECT_EQ(test, offs->actual, 0x208 * 16);
@@ -997,6 +1001,27 @@ static void pmp_fast_die_t6031_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, offs->dvfs_first + offs->dvfs_count - 1, 0x23f);
 	KUNIT_EXPECT_TRUE(test, offs->starts_pmp);
 	KUNIT_EXPECT_TRUE(test, offs->devices_ordered);
+
+	/* J516C ptd-range: FAST-DIE-CE starts at entry 0x270. */
+	KUNIT_ASSERT_EQ(test, offs->fast_die, 0x270 * 16);
+	KUNIT_ASSERT_EQ(test, offs->fast_die_lanes, 3);
+	KUNIT_EXPECT_FALSE(test, offs->fast_die_wide);
+	regs = kunit_kzalloc(test, offs->fast_die + sizeof(*regs), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	regs[offs->status / sizeof(*regs)] = PMP_REPORT_READY;
+	regs[offs->fast_die / sizeof(*regs)] = PFD_OTHER | 0xa4ff8000;
+	rep.offsets = offs;
+	rep.base = (__force void __iomem *)regs;
+	KUNIT_ASSERT_EQ(test, apple_pmp_report_status_show(&s, NULL), 0);
+	KUNIT_EXPECT_STREQ(test, buf, "running: 1\nlane0: 0\nlane1: 128\nlane2: 255\n");
+
+	/* The firmware crashed after the initial READY sample. */
+	WRITE_ONCE(rep.crashed, true);
+	KUNIT_EXPECT_FALSE(test, apple_pmp_report_effort_valid(&rep));
+	s.count = 0;
+	memset(buf, 0, sizeof(buf));
+	KUNIT_ASSERT_EQ(test, apple_pmp_report_status_show(&s, NULL), 0);
+	KUNIT_EXPECT_STREQ(test, buf, "running: 0\n");
 }
 
 static struct kunit_case pmp_fast_die_cases[] = {

@@ -442,6 +442,12 @@ EXPORT_SYMBOL_GPL(apple_pmp_report_fast_die_effort);
 static void apple_pmp_start_show(struct seq_file *s, struct apple_pmp_start *st);
 static bool apple_pmp_start_holding_nonseed(const struct apple_pmp_start *st, u64 *seed);
 
+/* A crash can leave READY and the effort word latched in SRAM. */
+static bool apple_pmp_report_effort_valid(const struct apple_pmp_report *rep)
+{
+	return !READ_ONCE(rep->crashed) && apple_sleep_pmp_sram_ok();
+}
+
 /* Read only the documented status and fast-die entries, never the aperture. */
 static int apple_pmp_report_status_show(struct seq_file *s, void *unused)
 {
@@ -454,10 +460,14 @@ static int apple_pmp_report_status_show(struct seq_file *s, void *unused)
 	seq_printf(s, "running: %u\n", running);
 	if (rep->start)
 		apple_pmp_start_show(s, rep->start);
-	if (!running || !offs->fast_die)
+	/* The start mutex may have blocked us since the status read. */
+	if (!running || !offs->fast_die || !apple_pmp_report_effort_valid(rep))
 		return 0;
 
 	effort = apple_pmp_report_fast_die_word(rep);
+	if (!apple_pmp_report_effort_valid(rep))
+		return 0;
+
 	for (lane = 0; lane < offs->fast_die_lanes; lane++)
 		seq_printf(s, "lane%u: %u\n", lane,
 			   (effort >> (lane * BITS_PER_BYTE)) & 0xff);
