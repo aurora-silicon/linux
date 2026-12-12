@@ -375,6 +375,7 @@ struct effect_job {
 	struct magicmouse_sc *msc;
 	/* Protects effect parameters shared with the worker. */
 	spinlock_t lock;
+	bool use_fw;
 	struct hid_device *taptic_hdev;
 	enum magicmouse_click_level level;
 	u16 effect_type;
@@ -2100,7 +2101,7 @@ static int magicmouse_switch_mode(struct input_dev *trackpad_idev, int mode)
 static LIST_HEAD(magicmouse_haptic_devs);
 static DEFINE_MUTEX(magicmouse_haptic_list_lock);
 
-static void magicmouse_haptic_waveform_level(struct magicmouse_sc *msc,
+static bool magicmouse_haptic_waveform_level(struct magicmouse_sc *msc,
 					     struct hid_device *actuator,
 					     u16 usage,
 					     enum magicmouse_click_level level,
@@ -2108,7 +2109,7 @@ static void magicmouse_haptic_waveform_level(struct magicmouse_sc *msc,
 static int magicmouse_taptic_play(struct magicmouse_sc *msc,
 				  struct hid_device *actuator, u16 usage,
 				  u8 strength, u8 softness,
-				  enum magicmouse_click_level level);
+				  enum magicmouse_click_level level, bool use_fw);
 static void magicmouse_haptic_release_mode(struct magicmouse_sc *msc);
 static void magicmouse_haptic_release_mode_locked(struct magicmouse_sc *msc);
 static bool magicmouse_haptic_effects_loaded(struct magicmouse_sc *msc);
@@ -2190,6 +2191,7 @@ static void magicmouse_haptic_pulses(struct magicmouse_sc *msc, u16 usage,
 	enum magicmouse_click_level level = READ_ONCE(haptic_click_level);
 	struct hid_device *actuator;
 	u8 strength, softness, gap;
+	bool use_fw;
 	unsigned int i;
 	int ret;
 
@@ -2222,14 +2224,14 @@ static void magicmouse_haptic_pulses(struct magicmouse_sc *msc, u16 usage,
 		hid_info(msc->hdev, "host-driven click feedback active\n");
 	}
 
-	magicmouse_haptic_waveform_level(msc, actuator, usage, level,
-					 &strength, &softness);
+	use_fw = magicmouse_haptic_waveform_level(msc, actuator, usage, level,
+						  &strength, &softness);
 	gap = (deep && haptic_deep_gap_ms) ? haptic_deep_gap_ms
 					   : haptic_pulse_gap_ms;
 
 	for (i = 0; i < pulses; i++) {
 		ret = magicmouse_taptic_play(msc, actuator, usage, strength,
-					     softness, level);
+					     softness, level, use_fw);
 		if (ret) {
 			hid_warn(msc->hdev,
 				 "click waveform failed (%d); returning click feedback to the firmware\n",
@@ -2763,7 +2765,7 @@ static void magicmouse_battery_timer_tick(struct timer_list *t)
  * The firmware's own click waveform for a press or release on an MTP
  * actuator, or NULL. A host click plays the same waveform: macOS leaves the
  * actuator with these strengths at its default (Medium) click setting, and
- * the shape differs between machines. Read once, and again after resume.
+ * the shape differs between machines. Cache submitted reads until resume.
  */
 static const u8 *magicmouse_fw_click(struct magicmouse_sc *msc,
 				     struct hid_device *actuator, u16 usage,
@@ -2779,10 +2781,16 @@ static const u8 *magicmouse_fw_click(struct magicmouse_sc *msc,
 
 	i = usage == (HID_HP_WAVEFORMRELEASE & HID_USAGE);
 	if (!msc->fw_click[i].read) {
-		msc->fw_click[i].read = true;
 		ret = apple_taptic_get_waveform(actuator, usage,
 						msc->fw_click[i].body,
 						sizeof(msc->fw_click[i].body));
+		/*
+		 * apple_taptic_raw_get() can fail allocation and dchid_raw_request()
+		 * can reject a suspended transport before submitting the GET.
+		 * Let the next effect fetch the waveform in those cases. Keep
+		 * caching timeouts so a missing reply cannot stall every click.
+		 */
+		msc->fw_click[i].read = ret != -ENOMEM && ret != -EBUSY;
 		msc->fw_click[i].len = ret > 0 ? ret : 0;
 		if (ret > 0)
 			hid_dbg(msc->hdev,
@@ -2804,9 +2812,11 @@ static const u8 *magicmouse_fw_click(struct magicmouse_sc *msc,
  * from the firmware's press waveform while keeping its duration and shape.
  * The SPI actuator in a J313 uses its softer baseline, scaled the same way.
  * haptic_click_level (light / medium / firm) then scales the baseline
- * generically across every Force Touch trackpad.
+ * generically across every Force Touch trackpad. Return whether the
+ * resolved levels use the firmware body. Keep that choice for every pulse
+ * and for delayed FF playback, even if a later lookup fills the cache.
  */
-static void magicmouse_haptic_waveform_level(struct magicmouse_sc *msc,
+static bool magicmouse_haptic_waveform_level(struct magicmouse_sc *msc,
 					     struct hid_device *actuator,
 					     u16 usage,
 					     enum magicmouse_click_level level,
@@ -2829,6 +2839,7 @@ static void magicmouse_haptic_waveform_level(struct magicmouse_sc *msc,
 	magicmouse_haptic_resolve_waveform(spi, usage, fw_usage, fw_press,
 					   level, set_strength, set_softness,
 					   strength, softness);
+	return fw_usage || fw_press;
 }
 
 /*
@@ -2839,11 +2850,14 @@ static void magicmouse_haptic_waveform_level(struct magicmouse_sc *msc,
 static int magicmouse_taptic_play(struct magicmouse_sc *msc,
 				  struct hid_device *actuator, u16 usage,
 				  u8 strength, u8 softness,
-				  enum magicmouse_click_level level)
+				  enum magicmouse_click_level level, bool use_fw)
 {
 	u8 body[sizeof(msc->fw_click[0].body)];
 	const u8 *fw;
 	u8 len;
+
+	if (!use_fw)
+		return apple_taptic_send(actuator, usage, strength, softness);
 
 	fw = magicmouse_fw_click(msc, actuator, usage, &len);
 	if (!fw && usage == (APPLE_HP_WAVEFORMDEEPCLICK & HID_USAGE))
@@ -2870,6 +2884,7 @@ static int apple_upload_effects(struct input_dev *trackpad_idev,
 	enum magicmouse_click_level level = READ_ONCE(haptic_click_level);
 	unsigned long flags;
 	u8 strength, softness;
+	bool use_fw;
 	int ret;
 
 	switch (effect->u.haptic.hid_usage) {
@@ -2888,9 +2903,9 @@ static int apple_upload_effects(struct input_dev *trackpad_idev,
 	if (!actuator)
 		return -ENODEV;
 
-	magicmouse_haptic_waveform_level(msc, actuator,
-					 effect->u.haptic.hid_usage, level,
-					 &strength, &softness);
+	use_fw = magicmouse_haptic_waveform_level(msc, actuator,
+						  effect->u.haptic.hid_usage, level,
+						  &strength, &softness);
 	strength = min_t(u16, 100, effect->u.haptic.intensity) * strength / 100;
 
 	/* The actuator may have been rebound or reset since the last upload. */
@@ -2906,6 +2921,7 @@ static int apple_upload_effects(struct input_dev *trackpad_idev,
 	job->level = level;
 	job->strength = strength;
 	job->softness = softness;
+	job->use_fw = use_fw;
 	WRITE_ONCE(job->effect_type, effect->u.haptic.hid_usage & HID_USAGE);
 	spin_unlock_irqrestore(&job->lock, flags);
 	WRITE_ONCE(haptics->mode, HID_HAPTIC_MODE_HOST);
@@ -2922,6 +2938,7 @@ static void haptic_playback_worker(struct work_struct *ws)
 	unsigned long flags;
 	u16 type;
 	u8 strength, softness;
+	bool use_fw;
 	int ret;
 
 	spin_lock_irqsave(&job->lock, flags);
@@ -2930,6 +2947,7 @@ static void haptic_playback_worker(struct work_struct *ws)
 	type = READ_ONCE(job->effect_type);
 	strength = job->strength;
 	softness = job->softness;
+	use_fw = job->use_fw;
 	spin_unlock_irqrestore(&job->lock, flags);
 
 	if (!type)
@@ -2946,7 +2964,7 @@ static void haptic_playback_worker(struct work_struct *ws)
 		WRITE_ONCE(job->msc->haptics->mode, HID_HAPTIC_MODE_HOST);
 	}
 	if (magicmouse_taptic_play(job->msc, actuator, type, strength,
-				   softness, level))
+				   softness, level, use_fw))
 		hid_warn(actuator, "cannot play the haptic effect\n");
 }
 
@@ -3730,6 +3748,9 @@ struct magicmouse_lifecycle_state {
 
 	int raw_request_ret;
 	unsigned int raw_request_calls;
+	bool fake_waveform;
+	unsigned int waveform_reads;
+	size_t output_len;
 	unsigned int stop_calls;
 
 	bool open_in_stop;
@@ -3832,6 +3853,23 @@ static int magicmouse_test_ll_raw_request(struct hid_device *hdev,
 		return -ENODEV;
 
 	st->raw_request_calls++;
+	if (st->fake_waveform && reqtype == HID_REQ_GET_REPORT) {
+		st->waveform_reads++;
+		if (st->raw_request_ret)
+			return st->raw_request_ret;
+		if (len < 4)
+			return -EMSGSIZE;
+		/* Synthetic header only, distinguishable from a generic press. */
+		buf[0] = reportnum;
+		buf[1] = 1;
+		buf[2] = 9;
+		buf[3] = 17;
+		return 4;
+	}
+	if (st->fake_waveform && reqtype == HID_REQ_SET_REPORT) {
+		st->output_len = len;
+		return len;
+	}
 	return st->raw_request_ret;
 }
 
@@ -4133,7 +4171,69 @@ static void test_probe_spi_reset_report_null_no_deref(struct kunit *test)
 	st->devres_grp = NULL;
 }
 
+#if IS_BUILTIN(CONFIG_HID_APPLE_MTP_HAPTIC)
+static void test_waveform_cache_after_failed_read(struct kunit *test)
+{
+	const u16 press = HID_HP_WAVEFORMPRESS & HID_USAGE;
+	const u16 release = HID_HP_WAVEFORMRELEASE & HID_USAGE;
+	const enum magicmouse_click_level level = MAGICMOUSE_CLICK_MEDIUM;
+	struct magicmouse_lifecycle_state *st;
+	struct magicmouse_sc *msc;
+	u8 strength, softness, len;
+	u8 fallback_strength, fallback_softness;
+	bool use_fw;
+
+	st = magicmouse_lifecycle_setup(test, BUS_HOST, HOST_VENDOR_ID_APPLE,
+					0, HID_TYPE_OTHER);
+	msc = kunit_kzalloc(test, sizeof(*msc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, msc);
+	msc->hdev = st->hdev;
+	st->fake_waveform = true;
+	st->raw_request_ret = -ENOMEM;
+	use_fw = magicmouse_haptic_waveform_level(msc, st->hdev, press, level,
+						  &fallback_strength, &fallback_softness);
+	KUNIT_ASSERT_FALSE(test, use_fw);
+
+	/* Playing this effect must not initiate another GET. */
+	st->raw_request_ret = 0;
+	KUNIT_ASSERT_EQ(test, magicmouse_taptic_play(msc, st->hdev, press,
+						     fallback_strength, fallback_softness,
+						     level, use_fw), 0);
+	KUNIT_EXPECT_EQ(test, st->waveform_reads, 1U);
+	KUNIT_EXPECT_GT(test, st->output_len, 4U);
+
+	/* The next effect can resolve the real body, then reuse it. */
+	KUNIT_ASSERT_TRUE(test, magicmouse_haptic_waveform_level(msc, st->hdev, press,
+								 level, &strength, &softness));
+	KUNIT_ASSERT_NOT_NULL(test, magicmouse_fw_click(msc, st->hdev, press, &len));
+	KUNIT_EXPECT_EQ(test, len, 3);
+	KUNIT_EXPECT_EQ(test, st->waveform_reads, 2U);
+
+	/* A delayed fallback job still uses its original choice. */
+	KUNIT_ASSERT_EQ(test, magicmouse_taptic_play(msc, st->hdev, press,
+						     fallback_strength, fallback_softness,
+						     level, use_fw), 0);
+	KUNIT_EXPECT_GT(test, st->output_len, 4U);
+	KUNIT_ASSERT_EQ(test, magicmouse_taptic_play(msc, st->hdev, press,
+						     strength, softness, level, true), 0);
+	KUNIT_EXPECT_EQ(test, st->output_len, 4U);
+
+	/* A busy transport leaves release cold. A timeout is cached. */
+	st->raw_request_ret = -EBUSY;
+	KUNIT_EXPECT_NULL(test, magicmouse_fw_click(msc, st->hdev, release, &len));
+	st->raw_request_ret = -ETIMEDOUT;
+	KUNIT_EXPECT_NULL(test, magicmouse_fw_click(msc, st->hdev, release, &len));
+	KUNIT_EXPECT_NULL(test, magicmouse_fw_click(msc, st->hdev, release, &len));
+	KUNIT_EXPECT_EQ(test, st->waveform_reads, 4U);
+	KUNIT_EXPECT_NOT_NULL(test, magicmouse_fw_click(msc, st->hdev, press, &len));
+	KUNIT_EXPECT_EQ(test, st->waveform_reads, 4U);
+}
+#endif
+
 static struct kunit_case magicmouse_lifecycle_test_cases[] = {
+#if IS_BUILTIN(CONFIG_HID_APPLE_MTP_HAPTIC)
+	KUNIT_CASE(test_waveform_cache_after_failed_read),
+#endif
 	KUNIT_CASE(test_remove_blocks_concurrent_open_work_rearm),
 	KUNIT_CASE(test_probe_rollback_disables_armed_work),
 	KUNIT_CASE(test_probe_spi_reset_report_null_no_deref),
