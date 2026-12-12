@@ -165,6 +165,13 @@ static void v27_idle_test_exit(void *data)
 	iomfb_v27_idle_cache_release_obj(dcp);
 }
 
+static void v27_test_queue_init(struct apple_dcp *dcp)
+{
+	/* Queue completion checks for a pending backlight update. */
+	spin_lock_init(&dcp->backlight.lock);
+	iomfb_queue_init(dcp);
+}
+
 static struct v27_idle_test *v27_idle_test_init(struct kunit *test, bool fail_submit)
 {
 	struct v27_idle_test *t;
@@ -202,7 +209,7 @@ static struct v27_idle_test *v27_idle_test_init(struct kunit *test, bool fail_su
 	dcp->shmem = kunit_kzalloc(test, 0x10000, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, dcp->shmem);
 
-	iomfb_queue_init(dcp);
+	v27_test_queue_init(dcp);
 	INIT_WORK(&dcp->vblank_wq, v27_idle_test_noop);
 	INIT_DELAYED_WORK(&dcp->swap_watchdog_wq, v27_idle_test_noop);
 	INIT_DELAYED_WORK(&dcp->backlight.retry_work, v27_idle_test_noop);
@@ -804,7 +811,7 @@ static void v27_idle_dirtyfb_commits_on_replay_capable_fb_test(struct kunit *tes
 	dcp->hw.v27_idle_cache = true;
 	dcp->main_display = true;
 	dcp->panel.width_mm = 300;
-	iomfb_queue_init(dcp);
+	v27_test_queue_init(dcp);
 	INIT_WORK(&dcp->vblank_wq, v27_idle_test_noop);
 	INIT_DELAYED_WORK(&dcp->swap_watchdog_wq, v27_idle_test_noop);
 	INIT_DELAYED_WORK(&dcp->backlight.retry_work, v27_idle_test_noop);
@@ -1089,7 +1096,7 @@ static struct apple_dcp *v27_opaque_x_dcp(struct kunit *test, const char *compat
 	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
 
 	KUNIT_ASSERT_NOT_NULL(test, dcp);
-	iomfb_queue_init(dcp);
+	v27_test_queue_init(dcp);
 	dcp->panel_identity = kunit_kzalloc(test, sizeof(*dcp->panel_identity),
 					    GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, dcp->panel_identity);
@@ -1306,7 +1313,7 @@ static struct v27_ox_wire *v27_ox_wire_init(struct kunit *test,
 	KUNIT_ASSERT_NOT_NULL(test, dcp->panel_identity);
 	dcp->shmem = kunit_kzalloc(test, 0x10000, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, dcp->shmem);
-	iomfb_queue_init(dcp);
+	v27_test_queue_init(dcp);
 	INIT_WORK(&dcp->vblank_wq, v27_ox_wire_noop);
 	INIT_DELAYED_WORK(&dcp->swap_watchdog_wq, v27_ox_wire_noop);
 	INIT_DELAYED_WORK(&dcp->backlight.retry_work, v27_ox_wire_noop);
@@ -1868,7 +1875,7 @@ static struct v27_panel_curve_wire *v27_panel_curve_init(struct kunit *test)
 	dcp->panel.peak_nits = 1600;
 	dcp->shmem = kunit_kzalloc(test, 0x10000, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, dcp->shmem);
-	iomfb_queue_init(dcp);
+	v27_test_queue_init(dcp);
 	INIT_WORK(&w->ack_work, v27_panel_curve_ack_work);
 	dcp->test_send = v27_panel_curve_send;
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, v27_panel_curve_exit, w), 0);
