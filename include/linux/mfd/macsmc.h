@@ -85,6 +85,7 @@ struct apple_smc_wake_reason;
 /**
  * struct apple_smc
  * @dev: Underlying device struct for the physical backend device
+ * @bind_gen: Generation of the initialized SMC session, zero before startup
  * @key_count: Number of available SMC keys
  * @first_key: First valid SMC key
  * @last_key: Last valid SMC key
