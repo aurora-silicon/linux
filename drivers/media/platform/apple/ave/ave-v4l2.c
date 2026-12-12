@@ -158,6 +158,15 @@ static void ave_fill_coded(struct v4l2_pix_format_mplane *f)
 	memset(f->reserved, 0, sizeof(f->reserved));
 }
 
+static void ave_copy_colorimetry(struct v4l2_pix_format_mplane *dst,
+				 const struct v4l2_pix_format_mplane *src)
+{
+	dst->colorspace = src->colorspace;
+	dst->xfer_func = src->xfer_func;
+	dst->ycbcr_enc = src->ycbcr_enc;
+	dst->quantization = src->quantization;
+}
+
 static void ave_reset_fmts(struct ave_ctx *ctx)
 {
 	struct v4l2_pix_format_mplane *src = &ctx->src_fmt, *dst = &ctx->dst_fmt;
@@ -182,10 +191,7 @@ static void ave_reset_fmts(struct ave_ctx *ctx)
 	src->xfer_func = V4L2_XFER_FUNC_DEFAULT;
 	src->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
 	src->quantization = V4L2_QUANTIZATION_LIM_RANGE;
-	dst->colorspace = src->colorspace;
-	dst->xfer_func = src->xfer_func;
-	dst->ycbcr_enc = src->ycbcr_enc;
-	dst->quantization = src->quantization;
+	ave_copy_colorimetry(dst, src);
 	ctx->colorimetry_set = false;
 
 	ctx->timeperframe = (struct v4l2_fract){ 1, 30 };
@@ -255,7 +261,14 @@ static int ave_g_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 
 static int ave_try_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 {
-	ave_fill_coded(&f->fmt.pix_mp);
+	struct ave_ctx *ctx = ave_file_to_ctx(file);
+	struct v4l2_pix_format_mplane *dst = &f->fmt.pix_mp;
+
+	/* CAPTURE dimensions are read-only. The encoder uses the whole frame. */
+	dst->width = ctx->src_fmt.width;
+	dst->height = ctx->src_fmt.height;
+	ave_fill_coded(dst);
+	ave_copy_colorimetry(dst, &ctx->src_fmt);
 	return 0;
 }
 
@@ -265,12 +278,8 @@ static int ave_try_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 	struct v4l2_pix_format_mplane *pix = &f->fmt.pix_mp;
 
 	ave_fill_raw(ctx->ave, pix, ctx->dst_fmt.pixelformat);
-	if (pix->colorspace == V4L2_COLORSPACE_DEFAULT) {
-		pix->colorspace = ctx->src_fmt.colorspace;
-		pix->xfer_func = ctx->src_fmt.xfer_func;
-		pix->ycbcr_enc = ctx->src_fmt.ycbcr_enc;
-		pix->quantization = ctx->src_fmt.quantization;
-	}
+	if (pix->colorspace == V4L2_COLORSPACE_DEFAULT)
+		ave_copy_colorimetry(pix, &ctx->src_fmt);
 	return 0;
 }
 
@@ -301,30 +310,34 @@ static void ave_sync_hevc_profile(struct ave_ctx *ctx)
 	}
 }
 
+/* Both queues use one plane. Colorimetry does not affect its layout. */
+static bool ave_same_layout(const struct v4l2_pix_format_mplane *a,
+			    const struct v4l2_pix_format_mplane *b)
+{
+	return a->pixelformat == b->pixelformat &&
+	       a->width == b->width && a->height == b->height &&
+	       a->plane_fmt[0].bytesperline == b->plane_fmt[0].bytesperline &&
+	       a->plane_fmt[0].sizeimage == b->plane_fmt[0].sizeimage;
+}
+
 static int ave_s_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 {
 	struct ave_ctx *ctx = ave_file_to_ctx(file);
-	struct vb2_queue *vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, f->type);
-	struct vb2_queue *out_vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx,
-						   V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
-	struct v4l2_pix_format_mplane *pix = &f->fmt.pix_mp;
-	bool raw_ok;
+	struct v4l2_m2m_ctx *m2m = ctx->fh.m2m_ctx;
+	int ret;
 
-	if (vb2_is_busy(vq))
+	/* Allocating either queue commits the coded format. */
+	if (vb2_is_busy(v4l2_m2m_get_dst_vq(m2m)) ||
+	    vb2_is_busy(v4l2_m2m_get_src_vq(m2m)))
 		return -EBUSY;
-	/* The coded format comes first; the raw side follows its size. */
-	ave_fill_coded(pix);
-	/* A raw format the new codec cannot take (P010 for H.264) becomes NV12. */
-	raw_ok = ave_raw_fmt_ok(ctx->ave, pix->pixelformat, ctx->src_fmt.pixelformat);
-	if (!raw_ok && vb2_is_busy(out_vq))
-		return -EBUSY;
-	pix->colorspace = ctx->src_fmt.colorspace;
-	pix->xfer_func = ctx->src_fmt.xfer_func;
-	pix->ycbcr_enc = ctx->src_fmt.ycbcr_enc;
-	pix->quantization = ctx->src_fmt.quantization;
-	ctx->dst_fmt = *pix;
-	if (!raw_ok)
-		ave_fill_raw(ctx->ave, &ctx->src_fmt, pix->pixelformat);
+
+	ret = ave_try_fmt_cap(file, priv, f);
+	if (ret)
+		return ret;
+
+	/* Apply the new codec's size limits and fall back to NV12 if needed. */
+	ctx->dst_fmt = f->fmt.pix_mp;
+	ave_fill_raw(ctx->ave, &ctx->src_fmt, ctx->dst_fmt.pixelformat);
 	ave_sync_hevc_profile(ctx);
 	return 0;
 }
@@ -332,29 +345,37 @@ static int ave_s_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 static int ave_s_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 {
 	struct ave_ctx *ctx = ave_file_to_ctx(file);
-	struct vb2_queue *vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, f->type);
-	struct v4l2_pix_format_mplane *pix = &f->fmt.pix_mp;
-	bool explicit_color = pix->colorspace != V4L2_COLORSPACE_DEFAULT;
+	struct v4l2_m2m_ctx *m2m = ctx->fh.m2m_ctx;
+	struct v4l2_pix_format_mplane dst = ctx->dst_fmt;
+	struct v4l2_format fmt = *f;
+	struct v4l2_pix_format_mplane *src = &fmt.fmt.pix_mp;
 	int ret;
 
-	if (vb2_is_busy(vq))
+	if (vb2_is_busy(v4l2_m2m_get_src_vq(m2m)))
 		return -EBUSY;
-	ret = ave_try_fmt_out(file, priv, f);
+
+	ret = ave_try_fmt_out(file, priv, &fmt);
 	if (ret)
 		return ret;
-	ctx->src_fmt = *pix;
-	if (explicit_color)
-		ctx->colorimetry_set = true;
-	ave_sync_hevc_profile(ctx);
 
 	/* The coded size follows the raw size (crop is the whole frame). */
-	ctx->dst_fmt.width = pix->width;
-	ctx->dst_fmt.height = pix->height;
-	ctx->dst_fmt.colorspace = pix->colorspace;
-	ctx->dst_fmt.xfer_func = pix->xfer_func;
-	ctx->dst_fmt.ycbcr_enc = pix->ycbcr_enc;
-	ctx->dst_fmt.quantization = pix->quantization;
-	ave_fill_coded(&ctx->dst_fmt);
+	dst.width = src->width;
+	dst.height = src->height;
+	ave_fill_coded(&dst);
+	/* TRY_FMT can hide a P010 request incompatible with the allocated codec. */
+	if (vb2_is_busy(v4l2_m2m_get_dst_vq(m2m)) &&
+	    (!ave_same_layout(&dst, &ctx->dst_fmt) ||
+	     (f->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_P010 &&
+	      src->pixelformat != V4L2_PIX_FMT_P010)))
+		return -EBUSY;
+
+	ave_copy_colorimetry(&dst, src);
+	if (f->fmt.pix_mp.colorspace != V4L2_COLORSPACE_DEFAULT)
+		ctx->colorimetry_set = true;
+	ctx->src_fmt = *src;
+	ctx->dst_fmt = dst;
+	f->fmt.pix_mp = *src;
+	ave_sync_hevc_profile(ctx);
 	return 0;
 }
 
