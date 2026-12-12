@@ -63,6 +63,12 @@ def mutate(code, name):
     elif name == "forget-thermal-fault":
         old = "need_stepdown = force_stepdown;"
         new = old + "\n\tforce_stepdown = false;"
+    elif name == "ignore-read-only-change":
+        old = "plan->read_only_uv && cur_uv != plan->read_only_uv"
+        new = "false"
+    elif name == "ignore-read-only-limit":
+        old = "if (!valid || plan->khz > ceiling)"
+        new = "if (!valid)"
     elif name == "forget-voltage-fault":
         old = "force_stepdown = cur_uv <= 0;"
         new = "force_stepdown = false;"
@@ -141,8 +147,8 @@ struct nvkm_iccsense {
 	int reading;
 };
 static int nvkm_iccsense_read_all(struct nvkm_iccsense *icc) { return icc->reading; }
-struct nvkm_bios { u32 ceiling; };
-struct nvkm_volt { int uv, writes, reads; u32 min_uv; bool recover; };
+struct nvkm_bios { u32 ceiling, fail_uv; };
+struct nvkm_volt { int uv, writes, reads; u32 min_uv; bool recover, read_only; };
 struct nvkm_device {
 	struct nvkm_iccsense *iccsense;
 	struct nvkm_bios *bios;
@@ -196,10 +202,17 @@ static int nvkm_volt_get(struct nvkm_volt *v)
 		v->uv = 1000000;
 	return v->uv;
 }
-#define nvkm_volt_can_set(v) true
+#define nvkm_volt_can_set(v) (!(v)->read_only)
 #define nvkm_volt_max_uv(v, temp) 1000000U
 #define max(a, b) ((a) > (b) ? (a) : (b))
-#define nvbios_vfe_gpc_max_khz(b, uv, t, out) (*(out) = (b)->ceiling, 0)
+static int nvbios_vfe_gpc_max_khz(struct nvkm_bios *b, u32 uv, int temp, u32 *out)
+{
+	(void)temp;
+	if (uv == b->fail_uv)
+		return -EIO;
+	*out = b->ceiling;
+	return 0;
+}
 #define nvbios_vfe_gpc_min_uv(b, khz, t, lo, hi, out) (*(out) = (hi), 0)
 #define gp100_pll_calc_mnp(pll, khz, m, n, p) (*(m) = 1, *(n) = 1, *(p) = 1, (khz))
 #define WRITE_ONCE(x,v) ((x) = (v))
@@ -341,6 +354,55 @@ static void test_guard_voltage_loss(void)
 			assert(c.cur_khz == gp100_clk_lowest_opp_khz(SPPLL0));
 			assert(v.writes == (scenario == 1));
 		}
+	}
+}
+
+static void test_read_only_voltage(enum gp100_clk_apply_mode mode)
+{
+	const struct {
+		int uv;
+		u32 ceiling;
+		bool fail, park;
+	} cases[] = {
+		{ -EIO, HWMAX, false, true },
+		{ 0, HWMAX, false, true },
+		{ 900000, BASE, false, true },
+		{ 900000, TOP_OPP, true, true },
+		{ 900000, TOP_OPP, false, false },
+		{ 1000000, HWMAX, false, false },
+	};
+
+	for (unsigned int i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		struct gp100_clk c = mk();
+		struct nvkm_therm t = { .temp = 54 };
+		struct nvkm_volt v = { .uv = 1000000, .read_only = true };
+		struct nvkm_bios b = { .ceiling = HWMAX };
+		struct nvkm_device dev = { .therm = &t, .volt = &v, .bios = &b };
+		struct gp100_clk_plan plan;
+
+		c.base.subdev.device = &dev;
+		c.gpc_writable = c.boot_saved = c.reclocked = c.gpcpll_valid = true;
+		c.gpcpll.vco1.max_freq = HWMAX;
+		c.cur_src = GP100_SRC_SPPLL0;
+		c.cur_khz = SPPLL0;
+		c.boot_uv = 750000;
+		assert(!gp100_clk_plan_gpc_locked(&c, TOP_OPP, false, &plan));
+		assert(plan.khz == TOP_OPP && !plan.need_volt);
+
+		/* Also cover guard and manual requests at matching coefficients. */
+		if (mode != GP100_APPLY_AUTO) {
+			c.cur_src = plan.src;
+			c.cur_khz = plan.khz;
+			c.cur_gpcpll_coeff = (plan.p << 16) | (plan.n << 8) | plan.m;
+		}
+
+		/* The second observation is made just before programming. */
+		v.uv = cases[i].uv;
+		b.ceiling = cases[i].ceiling;
+		b.fail_uv = cases[i].fail ? v.uv : 0;
+		assert(!gp100_clk_apply_plan_locked(&c, &plan, mode));
+		assert(c.cur_khz == (cases[i].park ? gp100_clk_lowest_opp_khz(SPPLL0) : TOP_OPP));
+		assert(plan.khz == c.cur_khz && !v.writes && v.reads == 2);
 	}
 }
 
@@ -621,6 +683,9 @@ int main(void)
 	test_guard_fault_recovery();
 	test_fan_fault_voltage_loss();
 	test_guard_voltage_loss();
+	test_read_only_voltage(GP100_APPLY_AUTO);
+	test_read_only_voltage(GP100_APPLY_MANUAL);
+	test_read_only_voltage(GP100_APPLY_GUARD);
 	test_power_dropout();
 	test_therm_steps();
 	test_therm_rate_limit();
@@ -650,6 +715,8 @@ def main():
                                                "ignore-fan-failure",
                                                "forget-thermal-fault",
                                                "forget-voltage-fault",
+                                               "ignore-read-only-change",
+                                               "ignore-read-only-limit",
                                                "ignore-planner-voltage",
                                                "write-on-volt-error",
                                                "skip-stepdown-on-volt-error",

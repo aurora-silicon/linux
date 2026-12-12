@@ -133,6 +133,7 @@ struct gp100_clk_plan {
 	u8 p;
 	u32 khz;
 	u32 req_uv;
+	int read_only_uv;
 	int temp_c;
 	bool need_volt;
 };
@@ -1795,6 +1796,8 @@ gp100_clk_plan_gpc_locked(struct gp100_clk *clk, u32 req_khz,
 	target_khz = min(req_khz, ceiling_khz);
 	plan->temp_c = temp;
 	plan->need_volt = volt_rw;
+	if (!volt_rw)
+		plan->read_only_uv = cur_uv;
 	plan->req_uv = clk->boot_uv ? clk->boot_uv : min_uv;
 
 	/*
@@ -1975,7 +1978,7 @@ gp100_clk_apply_gpcpll_locked(struct gp100_clk *clk,
 
 static int
 gp100_clk_apply_plan_locked(struct gp100_clk *clk,
-			    const struct gp100_clk_plan *plan,
+			    struct gp100_clk_plan *plan,
 			    enum gp100_clk_apply_mode mode)
 {
 	struct nvkm_subdev *subdev = &clk->base.subdev;
@@ -1992,6 +1995,25 @@ gp100_clk_apply_plan_locked(struct gp100_clk *clk,
 
 	if (device->volt)
 		cur_uv = nvkm_volt_get(device->volt);
+
+	/*
+	 * A read-only controller cannot restore the voltage used to plan
+	 * this clock. Recheck a changed sample before either fast path and
+	 * replace the plan in place so devfreq accounts for a step-down.
+	 */
+	if (plan->read_only_uv && cur_uv != plan->read_only_uv) {
+		u32 ceiling = 0;
+		bool valid;
+
+		valid = cur_uv > 0 && bios &&
+			!nvbios_vfe_gpc_max_khz(bios, cur_uv, plan->temp_c, &ceiling);
+		if (!valid || plan->khz > ceiling) {
+			ret = gp100_clk_plan_safe_stepdown(clk, plan->khz, ceiling,
+							   valid, plan->temp_c, plan);
+			if (ret)
+				return ret;
+		}
+	}
 
 	if (mode == GP100_APPLY_GUARD && clk->cur_khz &&
 	    plan->khz >= clk->cur_khz &&
