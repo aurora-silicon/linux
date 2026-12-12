@@ -352,7 +352,6 @@ pub(crate) struct Context {
     hold: Arc<mmu::ContextHold>,
     status: Arc<VmStatus>,
     scheduler: Arc<SchedulerStorage>,
-    scheduler_generation: u32,
     published: AtomicBool,
     /// The kill of this context, through a compute queue or on its render pairs' behalf. Shared
     /// with the [`FirmwarePages`] a queue keeps after its owner exited.
@@ -464,7 +463,6 @@ impl Context {
             Ok(())
         })?;
         fence(Ordering::SeqCst);
-        let scheduler_generation = super::ids::OBJECTS.object()?;
         let scheduler = Arc::new(scheduler, GFP_KERNEL)?;
         // Both firmware and host write work nodes (reused every 63 submissions
         // and zeroed on pool reuse). M5 keeps the whole work-state object
@@ -539,7 +537,6 @@ impl Context {
             hold,
             status,
             scheduler,
-            scheduler_generation,
             published: AtomicBool::new(false),
             kill,
             kill_seen: AtomicU64::new(u64::MAX),
@@ -859,9 +856,6 @@ impl Context {
     /// `other` runs in this context's shared execution context.
     pub(crate) fn shares_execution(&self, other: &Context) -> bool {
         self.share.is_some() && core::ptr::eq(&*self.execution, &*other.execution)
-    }
-    pub(crate) fn scheduler_generation(&self) -> u32 {
-        self.scheduler_generation
     }
     /// The pages an installed queue record of this context still names: the
     /// scheduler page and the work storage holding the job-list head. A retained

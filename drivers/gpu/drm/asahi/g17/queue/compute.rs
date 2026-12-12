@@ -856,7 +856,9 @@ pub(crate) struct Queue {
     released_at: u64,
     /// Monotonic time the watchdog quarantined this queue, zero otherwise.
     timed_out_at: u64,
-    /// Free-list generation of the last published configuration.
+    /// Monotonic generation of this queue's compute free-list registration.
+    /// Starts at 1 and advances whenever a `FreeListRelease` is published so
+    /// the next publication re-registers the slot with a fresh generation.
     free_list_generation: u64,
     /// `None` after an exited owner was detached; a new owner binds afresh.
     binding: Option<Binding>,
@@ -1010,7 +1012,7 @@ impl Queue {
             needs_fresh_backing: false,
             released_at: 0,
             timed_out_at: 0,
-            free_list_generation: 0,
+            free_list_generation: 1,
             binding: Some(binding),
             previous: None,
             unpublished_binding: true,
@@ -2721,6 +2723,8 @@ impl Queue {
         let record =
             ControlRecord::FreeListRelease(self.pool.release_record(self.free_list_generation));
         let cursor = Rings::publish_control(init, &record)?;
+        self.free_list_generation = self.free_list_generation.wrapping_add(1).max(1);
+        self.config_cache = None;
         self.pool_phase = PoolPhase::ReleaseSent(cursor);
         self.release_sent_ns = Some(crate::g17::now_ns());
         fence(Ordering::SeqCst);
@@ -2869,6 +2873,8 @@ impl Queue {
             let record =
                 ControlRecord::FreeListRelease(self.pool.release_record(self.free_list_generation));
             let cursor = Rings::publish_control(init, &record)?;
+            self.free_list_generation = self.free_list_generation.wrapping_add(1).max(1);
+            self.config_cache = None;
             self.pool_phase = PoolPhase::ReleaseSent(cursor);
             self.release_sent_ns = Some(crate::g17::now_ns());
         } else {
@@ -3448,7 +3454,6 @@ impl Queue {
             qos: packet.context.qos_id(),
             context: packet.context.id(),
         };
-        self.free_list_generation = u64::from(packet.context.scheduler_generation());
         let policy = packet.context.policy();
         let activation = activation::Publication::new(
             self.outer_started, policy.priority(), self.graph.m5);
@@ -4082,7 +4087,7 @@ impl Queue {
             context_id,
             free_list: FreeListBinding {
                 va: self.pool.control_va(),
-                generation: u64::from(packet.context.scheduler_generation()),
+                generation: self.free_list_generation,
                 slot: u32::from(self.pool.id()),
             },
             scheduler_va: identity.scheduler,
