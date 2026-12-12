@@ -3207,7 +3207,7 @@ static void link_worker(struct work_struct *work)
 			netif_carrier_off(wifi->netdev);
 			cfg80211_disconnected(wifi->netdev, reason, NULL, 0, local, GFP_KERNEL);
 		}
-	} else if (was_connected) {
+	} else if (was_connected && !READ_ONCE(wifi->stopping)) {
 		schedule_delayed_work(&wifi->link_work, msecs_to_jiffies(20));
 	}
 	if (alpha_halted) {
@@ -3221,7 +3221,8 @@ static void link_worker(struct work_struct *work)
 /* MSI from Control or Alpha: service the data rings now instead of at the next poll. */
 void centauri_wifi_kick(struct centauri *c)
 {
-	struct centauri_wifi *wifi = READ_ONCE(c->wifi);
+	/* Pairs with smp_store_release(&c->wifi, ...) in register/unregister. */
+	struct centauri_wifi *wifi = smp_load_acquire(&c->wifi);
 
 	if (wifi && READ_ONCE(wifi->connected) && !READ_ONCE(wifi->stopping) &&
 	    !READ_ONCE(wifi->transport_paused))
@@ -5079,7 +5080,6 @@ int centauri_wifi_register(struct centauri *c)
 	wifi = kzalloc(sizeof(*wifi), GFP_KERNEL);
 	if (!wifi)
 		return -ENOMEM;
-	c->wifi = wifi;
 	wifi->control = c;
 	mutex_init(&wifi->lock);
 	mutex_init(&wifi->fwlog_lock);
@@ -5088,6 +5088,8 @@ int centauri_wifi_register(struct centauri *c)
 	INIT_WORK(&wifi->scan_work, scan_worker);
 	INIT_WORK(&wifi->connect_work, connect_worker);
 	INIT_DELAYED_WORK(&wifi->link_work, link_worker);
+	/* Pairs with smp_load_acquire(&c->wifi) in centauri_wifi_kick(). */
+	smp_store_release(&c->wifi, wifi);
 	ret = centauri_alpha_resources(c, &wifi->a);
 	if (ret)
 		goto failed;
@@ -5457,6 +5459,9 @@ void centauri_wifi_unregister(struct centauri *c)
 	WRITE_ONCE(wifi->stopping, true);
 	WRITE_ONCE(wifi->connect_abort, true);
 	WRITE_ONCE(wifi->scan_abort, true);
+	/* Pairs with smp_load_acquire(&c->wifi) in centauri_wifi_kick(). */
+	smp_store_release(&c->wifi, NULL);
+	centauri_sync_irqs(c);
 	if (wifi->netdev && wifi->netdev->reg_state == NETREG_REGISTERED)
 		netif_tx_disable(wifi->netdev);
 	debugfs_remove(wifi->data_probe_file);
@@ -5475,6 +5480,12 @@ void centauri_wifi_unregister(struct centauri *c)
 	debugfs_remove(wifi->fwlog_status_file);
 	debugfs_remove(wifi->fwlog_buffer_file);
 	debugfs_remove(wifi->fwlog_ack_file);
+	/*
+	 * Synchronize with any cfg80211/resume callback that passed the
+	 * stopping check under wifi->lock before stopping became visible.
+	 */
+	mutex_lock(&wifi->lock);
+	mutex_unlock(&wifi->lock);
 	cancel_scan(wifi);
 	cancel_work_sync(&wifi->connect_work);
 	cancel_delayed_work_sync(&wifi->link_work);
@@ -5487,13 +5498,19 @@ void centauri_wifi_unregister(struct centauri *c)
 	skb_queue_purge(&wifi->rx_gro_queue);
 	if (wifi->registered)
 		wiphy_unregister(wifi->wiphy);
+	/*
+	 * Netdev, wiphy, debugfs, and MSI producers are all gone; drain any
+	 * work item that may have been queued before unregister completed.
+	 */
+	cancel_work_sync(&wifi->scan_work);
+	cancel_work_sync(&wifi->connect_work);
+	cancel_delayed_work_sync(&wifi->link_work);
 	if (wifi->wiphy)
 		wiphy_free(wifi->wiphy);
 	if (wifi->netdev)
 		free_netdev(wifi->netdev);
 	memzero_explicit(wifi, sizeof(*wifi));
 	kfree(wifi);
-	c->wifi = NULL;
 }
 
 #if IS_ENABLED(CONFIG_APPLE_CENTAURI_KUNIT_TEST)

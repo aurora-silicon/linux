@@ -682,6 +682,24 @@ bool centauri_stop_dma(struct pci_dev *pdev)
 	return pci_wait_for_pending_transaction(pdev);
 }
 
+/* Wait for any running function_irq() handlers to finish after c->wifi is cleared. */
+void centauri_sync_irqs(struct centauri *c)
+{
+	struct centauri_ipc *ipc = c->ipc;
+	int i, v;
+
+	if (!ipc)
+		return;
+	for (i = 0; i < 3; i++) {
+		int count = READ_ONCE(ipc->vectors[i]);
+
+		if (!ipc->function[i])
+			continue;
+		for (v = 0; v < count; v++)
+			synchronize_irq(pci_irq_vector(ipc->function[i], v));
+	}
+}
+
 /*
  * Stop the IPC's interrupts and every function's DMA. Returns false if a
  * function's DMA could not be stopped; a later call (a retried restart, or
