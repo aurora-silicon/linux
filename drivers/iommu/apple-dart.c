@@ -525,6 +525,7 @@ struct apple_dart {
 	/* The display coprocessor whose firmware DART (SID23) this is. */
 	const struct dcp_adt_instance *dcp_instance;
 	bool preserve_display;
+	bool t8132_main_external;
 	/* A J713 external display DART, borrowed from its external DCP */
 	bool dispext;
 	/*
@@ -6764,6 +6765,8 @@ static int apple_dart_probe(struct platform_device *pdev)
 		case APPLE_DART_T8132_DCP_MODE_M4_BORROWED:
 			if (role == APPLE_DART_T8132_DCP_INT_FW ||
 			    role == APPLE_DART_T8132_DCP_INT_DISP) {
+				const char *connector;
+
 				if (!IS_ENABLED(CONFIG_APPLE_DART_J713_DCP)) {
 					of_node_put(dcp_owner);
 					return dev_err_probe(dev, -EOPNOTSUPP,
@@ -6771,7 +6774,12 @@ static int apple_dart_probe(struct platform_device *pdev)
 				}
 				j713_display = true;
 				dcp_fw_dart = role == APPLE_DART_T8132_DCP_INT_FW;
-				dcp_instance = &dcp_adt_internal;
+
+				/* The main DCP can drive the Mini's fixed HDMI output. */
+				dcp_instance = !of_property_read_string(dcp_owner,
+						"apple,connector-type", &connector) &&
+					!strcmp(connector, "HDMI-A") ?
+					&dcp_adt_main_external : &dcp_adt_internal;
 			} else {
 				if (role == APPLE_DART_T8132_DCP_EXT_DISP) {
 					struct platform_device *owner_dev =
@@ -6925,6 +6933,7 @@ static int apple_dart_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	dart->preserve_display = j713_display || j713_dcpext || j713_dispext;
+	dart->t8132_main_external = dcp_instance == &dcp_adt_main_external;
 	dart->dispext = j713_dispext;
 	dart->power_gated = j713_dispext;
 	if (j713_display && of_property_present(dev->of_node, "apple,clock-protection")) {
@@ -9697,7 +9706,17 @@ int apple_dart_dcp_dispext_state(struct device_node *consumer)
 	if (!device_is_bound(&pdev->dev) || pdev->dev.driver != &apple_dart_driver.driver)
 		goto out;
 	dart = platform_get_drvdata(pdev);
-	if (!dart || !dart->dispext || !dart->frontend[1])
+	if (!dart || !dart->frontend[1])
+		goto out;
+	if (!dart->dispext && dart->t8132_main_external) {
+		if (!dart->frontend[0] || !apple_dart_dcp_registers(dart->frontend[0]) ||
+		    !apple_dart_dcp_registers(dart->frontend[1]) || apple_dart_fault_pending(dart))
+			ret = -EIO;
+		else
+			ret = 0;
+		goto out;
+	}
+	if (!dart->dispext)
 		goto out;
 	ret = apple_dart_dispext_verify(dart, "after power-up");
 out:

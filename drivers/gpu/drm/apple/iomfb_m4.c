@@ -2950,11 +2950,12 @@ int iomfb_m4_init(struct apple_dcp *owner)
 	unsigned int i;
 	int ret;
 	/* An external DCP the boot loader handed over: same firmware, no panel. */
-	bool external = owner->hw.external_processor;
+	bool dcpext = of_device_is_compatible(dev->of_node, "apple,t8132-dcpext");
+	bool external = owner->hw.external_processor || dcp_t8132_main_external(dev->of_node);
 
-	if (external && !apple_t8132_dcpext_m4_ready(dev->of_node))
+	if (dcpext && !apple_t8132_dcpext_m4_ready(dev->of_node))
 		return dev_err_probe(dev, -ENODEV, "external DCP not handed over\n");
-	if (!external && !apple_t8132_dcp_m4_ready(dev->of_node))
+	if (!dcpext && !apple_t8132_dcp_m4_ready(dev->of_node))
 		return dev_err_probe(dev, -ENODEV, "internal DCP not handed over\n");
 	abi = iomfb_m4_firmware_abi(dev->of_node);
 	if (!abi)
@@ -2976,10 +2977,14 @@ int iomfb_m4_init(struct apple_dcp *owner)
 	if (ret)
 		return ret;
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "coproc");
-	if (!res || resource_size(res) != SZ_16K ||
-	    (external ? res->start != 0x286e00000ULL && res->start != 0x48ae00000ULL :
+	if (!res)
+		return dev_err_probe(dev, -ENODEV, "missing coproc resource\n");
+	if (resource_size(res) != SZ_16K ||
+	    (dcpext ? res->start != 0x286e00000ULL && res->start != 0x48ae00000ULL :
 			res->start != 0x30ae00000ULL))
-		return -ENODEV;
+		return dev_err_probe(dev, -ENODEV,
+				     "unqualified %s DCP coproc resource %pa-%pa\n",
+				     dcpext ? "external" : "main", &res->start, &res->end);
 	/* Resolve the fallible supplier before creating a mailbox owner. */
 	ret = external ? 0 : apple_pmp_j713_display_prepare(dev);
 	if (ret)

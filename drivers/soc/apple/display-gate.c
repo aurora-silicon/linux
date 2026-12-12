@@ -361,7 +361,7 @@ static const struct gate_soc gate_t6041_max __initconst = {
 	.run = gate_t6041_max_run,
 };
 
-static void __init gate_t8132_run(void);
+static void __init gate_t8132_handoff(void);
 
 /*
  * T8132 external display gate (both the legacy 26.6.2/Air path after
@@ -376,7 +376,7 @@ static const struct gate_soc gate_t8132 __initconst = {
 	.name = "T8132",
 	.dcp_compat = "apple,t8132-dcp",
 	.display_compat = "apple,t8132-display-subsystem",
-	.run = gate_t8132_run,
+	.run = gate_t8132_handoff,
 };
 
 static const struct gate_soc *const gate_socs[] __initconst = {
@@ -4395,6 +4395,228 @@ out:
 	return ret;
 }
 
+enum {
+	T8132_HDMI_PHY,
+	T8132_HDMI_FW_DART,
+	T8132_HDMI_DISP_DART,
+	T8132_HDMI_MBOX,
+	T8132_HDMI_PIODMA,
+	T8132_HDMI_DCP,
+	T8132_HDMI_NR,
+};
+
+/*
+ * Check that every memory-region of @np is an available apple,asc-mem node,
+ * as staged_firmware_memory() does for path-addressed stages.
+ */
+static bool __init staged_node_firmware_memory(struct device_node *np)
+{
+	struct device_node *chosen, *region;
+	int i, n;
+	u32 record[2];
+
+	n = of_count_phandle_with_args(np, "memory-region", NULL);
+	for (i = 0; i < n; i++) {
+		region = of_parse_phandle(np, "memory-region", i);
+		if (region && of_device_is_available(region) &&
+		    of_device_is_compatible(region, "apple,asc-mem")) {
+			of_node_put(region);
+			continue;
+		}
+		of_node_put(region);
+		n = -ENODEV;
+		break;
+	}
+	if (n > 0)
+		return true;
+	chosen = of_find_node_by_path("/chosen");
+	if (chosen && !of_property_read_u32_array(chosen, "m4,dcpext", record, 2))
+		staged_err("%pOF: no firmware memory (loader record <%u %u>), nothing enabled\n",
+			   np, record[0], record[1]);
+	else
+		staged_err("%pOF: no firmware memory, nothing enabled\n", np);
+	of_node_put(chosen);
+	return false;
+}
+
+static void __init gate_t8132_put_nodes(struct device_node *nodes[T8132_HDMI_NR])
+{
+	unsigned int i;
+
+	for (i = 0; i < T8132_HDMI_NR; i++) {
+		of_node_put(nodes[i]);
+		nodes[i] = NULL;
+	}
+}
+
+/*
+ * Derive a fixed-DP T8132 DCP's chain from its own DT phandles: the dp-phy
+ * PHY, firmware DART (iommus), display DART (piodma's iommus), mailbox
+ * (mboxes), piodma child, then the dcpext node itself.
+ */
+static int __init gate_t8132_resolve_fixed_dp(struct device_node *dcp,
+					      int phy_idx,
+					      struct device_node *nodes[T8132_HDMI_NR])
+{
+	struct of_phandle_args args;
+
+	memset(nodes, 0, T8132_HDMI_NR * sizeof(*nodes));
+
+	if (of_parse_phandle_with_args(dcp, "phys", "#phy-cells", phy_idx, &args))
+		goto fail;
+	nodes[T8132_HDMI_PHY] = args.np;
+
+	if (of_parse_phandle_with_args(dcp, "iommus", "#iommu-cells", 0, &args))
+		goto fail;
+	nodes[T8132_HDMI_FW_DART] = args.np;
+
+	if (of_parse_phandle_with_args(dcp, "mboxes", "#mbox-cells", 0, &args))
+		goto fail;
+	nodes[T8132_HDMI_MBOX] = args.np;
+
+	nodes[T8132_HDMI_PIODMA] = of_get_child_by_name(dcp, "piodma");
+	if (!nodes[T8132_HDMI_PIODMA])
+		goto fail;
+
+	if (of_parse_phandle_with_args(nodes[T8132_HDMI_PIODMA], "iommus",
+				       "#iommu-cells", 0, &args))
+		goto fail;
+	nodes[T8132_HDMI_DISP_DART] = args.np;
+
+	nodes[T8132_HDMI_DCP] = of_node_get(dcp);
+	return 0;
+
+fail:
+	gate_t8132_put_nodes(nodes);
+	return -EINVAL;
+}
+
+static bool __init gate_t8132_fb_domain(const struct device_node *np, const char *expected)
+{
+	const char *label;
+	u32 cells;
+
+	return of_device_is_available(np) && np->phandle &&
+	       of_device_is_compatible(np, "apple,t8132-pmgr-pwrstate") &&
+	       !of_property_read_string(np, "label", &label) && !strcmp(label, expected) &&
+	       !of_property_read_u32(np, "#power-domain-cells", &cells) && !cells;
+}
+
+/*
+ * Keep the 26.6.2 iBoot framebuffer attached to the main DCP front end,
+ * including when the display driver is disabled or the handoff is refused.
+ * The loader can rename the node, so find it the same way as OF population.
+ */
+static void __init gate_t8132_legacy_fb(void)
+{
+	struct device_node *frontend __free(device_node) = NULL;
+	struct device_node *fb __free(device_node) = NULL;
+	struct device_node *previous __free(device_node) = NULL;
+	struct device_node *phy __free(device_node) = NULL;
+	struct property *prop;
+	const __be32 *old;
+	__be32 *domains;
+	int len;
+
+	if (!apple_t8132_qualified_firmware())
+		return;
+
+	frontend = of_find_node_by_path("disp0-fe");
+	if (!gate_t8132_fb_domain(frontend, "disp_fe"))
+		return;
+
+	fb = of_get_compatible_child(of_chosen, "simple-framebuffer");
+	if (!of_device_is_available(fb))
+		return;
+
+	old = of_get_property(fb, "power-domains", &len);
+	if (!old || len != 2 * sizeof(*old) || be32_to_cpu(old[0]) == frontend->phandle)
+		return;
+
+	/* Each cell must resolve to the expected zero-cell provider. */
+	previous = of_parse_phandle(fb, "power-domains", 0);
+	phy = of_parse_phandle(fb, "power-domains", 1);
+	if ((!gate_t8132_fb_domain(previous, "dispext0_sys") &&
+	     !gate_t8132_fb_domain(previous, "dispext0_fe")) ||
+	    !gate_t8132_fb_domain(phy, "dptx_phy"))
+		return;
+
+	prop = kzalloc_obj(*prop);
+	if (!prop)
+		return;
+	prop->name = kstrdup("power-domains", GFP_KERNEL);
+	domains = kmemdup(old, len, GFP_KERNEL);
+	if (prop->name && domains) {
+		domains[0] = cpu_to_be32(frontend->phandle);
+		prop->value = domains;
+		prop->length = len;
+		of_property_set_flag(prop, OF_DYNAMIC);
+		if (!of_update_property(fb, prop))
+			return;
+	}
+	kfree(domains);
+	kfree(prop->name);
+	kfree(prop);
+}
+
+/* The M4 firmware uses the main DCP and the PHY's legacy operations. */
+static void __init gate_t8132_main_hdmi(void)
+{
+	struct device_node *dcp __free(device_node) = of_find_node_by_path("dcp");
+	struct device_node *display __free(device_node) = NULL;
+	struct device_node *phy_domain __free(device_node) = NULL;
+	struct device_node *nodes[T8132_HDMI_NR];
+	const char *connector;
+	struct of_changeset *cs;
+	int i, phy_idx, ret;
+
+	if (!apple_t8132_qualified_firmware() ||
+	    !apple_t8132_dcp_m4_ready(dcp) ||
+	    of_property_read_string(dcp, "apple,connector-type", &connector) ||
+	    strcmp(connector, "HDMI-A") ||
+	    (IS_ENABLED(CONFIG_VIDEO) && video_firmware_drivers_only()))
+		return;
+
+	phy_idx = of_property_match_string(dcp, "phy-names", "dp-phy");
+	if (phy_idx < 0 || gate_t8132_resolve_fixed_dp(dcp, phy_idx, nodes))
+		return;
+
+	staged_prefix = gate_t8132.prefix;
+	display = of_find_node_by_path("disp0");
+	phy_domain = of_parse_phandle(nodes[T8132_HDMI_PHY], "power-domains", 0);
+	if (!display || !of_device_is_compatible(display, gate_t8132.display_compat) ||
+	    !of_device_is_compatible(nodes[T8132_HDMI_PHY], "apple,t8132-dptx-phy") ||
+	    !of_device_is_available(phy_domain) ||
+	    !staged_node_firmware_memory(dcp) ||
+	    !staged_node_firmware_memory(display) ||
+	    !staged_node_firmware_memory(nodes[T8132_HDMI_PIODMA]))
+		goto put_nodes;
+
+	cs = gate_cs_alloc();
+	if (!cs)
+		goto put_nodes;
+	/* The legacy driver cannot restore the PHY state lost across power-off. */
+	ret = 0;
+	if (!of_property_present(phy_domain, "apple,always-on"))
+		ret = of_changeset_add_prop_bool(cs, phy_domain, "apple,always-on");
+	if (!ret)
+		ret = of_changeset_update_prop_string(cs, nodes[T8132_HDMI_PHY],
+						      "compatible", "apple,t8122-dptx-phy");
+	for (i = 0; !ret && i < T8132_HDMI_NR; i++)
+		ret = of_changeset_update_prop_string(cs, nodes[i], "status", "okay");
+	if (!ret)
+		ret = of_changeset_update_prop_string(cs, display, "status", "okay");
+	if (!ret)
+		ret = of_changeset_apply(cs);
+	if (ret) {
+		gate_cs_free(cs);
+		staged_err("%pOF: could not enable the inherited HDMI chain: %d\n", dcp, ret);
+	}
+
+put_nodes:
+	gate_t8132_put_nodes(nodes);
+}
+
 static void __init gate_t8132_run(void)
 {
 	struct device_node *display __free(device_node) =
@@ -4432,6 +4654,14 @@ static void __init gate_t8132_run(void)
 		pr_err("apple-t8132-display: could not apply display handoff: %d\n", ret);
 	if (ret || list_empty(&cs->entries))
 		gate_cs_free(cs);
+}
+
+/* Prepare the retained main HDMI pipe before the common T8132 gate. */
+static void __init gate_t8132_handoff(void)
+{
+	gate_t8132_legacy_fb();
+	gate_t8132_main_hdmi();
+	gate_t8132_run();
 }
 
 static void __init apple_display_gate_soc(void)
