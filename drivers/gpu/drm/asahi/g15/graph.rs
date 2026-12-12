@@ -406,6 +406,7 @@ impl Firmware {
                 return Err(Error::from_errno(-(kernel::bindings::EPROTO as i32)));
             }
         }
+        self.engine.prepare()?;
         self.graph.compute.init()?;
         self.slots.init()?;
         super::engine::wmb();

@@ -79,9 +79,11 @@ impl Timeline {
     /// Creates the fence of the next accepted job. Fences are created in submission order: the
     /// caller holds the queue (SUBMIT is serialized per queue).
     pub(crate) fn next(self: &Arc<Self>) -> Result<JobFence> {
-        let mut pending = self.pending.lock();
-        pending.reserve(1, GFP_KERNEL)?;
+        // Fence completion needs pending too. SUBMIT is serialized, so the
+        // fence sequence stays ordered when allocated before taking the lock.
         let fence: UserFence<JobFenceOps> = self.jobs.new_fence(0, JobFenceOps)?.into();
+        let mut pending = self.pending.lock();
+        pending.reserve(1, GFP_NOWAIT)?;
         pending
             .push_within_capacity(Pending {
                 fence: fence.clone(),
