@@ -93,6 +93,9 @@ def mutate(code, name):
     elif name == "ignore-pwm-error":
         old = "!nvbios_vfe_gpc_max_khz(device->bios, lower, temp, &ceiling) && ceiling >= khz"
         new = "(nvbios_vfe_gpc_max_khz(device->bios, lower, temp, &ceiling) || ceiling >= khz)"
+    elif name == "ignore-pwm-limit":
+        old = "plan->max_uv = max_uv;"
+        new = "plan->max_uv = 0;"
     elif name == "round-pwm-twice":
         old = "return gp100_volt_limit_uv(&volt->base, temp);"
         new = "return gp100_volt_max_uv_get(&volt->base, temp);"
@@ -266,6 +269,7 @@ struct nvkm_clk { struct nvkm_subdev subdev; u32 base_khz; u32 boost_khz; };
 struct gp100_clk {
 	struct nvkm_clk base;
 	bool lost, pinned;
+	int pll_writes;
 	u32 sppll0_khz;
 	u32 hw_max_khz;
 	u32 base_gpc_khz;
@@ -340,7 +344,7 @@ static int nvbios_vfe_gpc_max_khz(struct nvkm_bios *b, u32 uv, int temp, u32 *ou
 #define gp100_clk_restore_boot_locked(c) (-EINVAL)
 #define gp100_gpcpll_powerdown_locked(c) ((void)0)
 #define gp100_clk_park_sppll0_locked(c,d) (0)
-#define gp100_clk_apply_gpcpll_locked(c,p) ((c)->cur_khz = (p)->khz, 0)
+#define gp100_clk_apply_gpcpll_locked(c,p) ((c)->pll_writes++, (c)->cur_khz = (p)->khz, 0)
 
 static int nvkm_volt_set_uv(struct nvkm_volt *v, u32 uv, int direction)
 {
@@ -522,6 +526,44 @@ static void test_pwm_boundary(void)
 	assert(!nvkm_volt_floor_uv(&v.base, 399999));
 	v.base.func = NULL;
 	assert(!nvkm_volt_floor_uv(&v.base, 930000));
+}
+
+static void test_same_pll_voltage_limit(void)
+{
+	/* No change to the PLL. A small voltage surplus normally saves a
+	 * PWM write, but cannot override a lower temperature limit.
+	 */
+	const int readings[] = { 1000000, 1000001, 1010000, 1024999, 1025000 };
+
+	for (unsigned int i = 0; i < sizeof(readings) / sizeof(*readings); i++) {
+		struct gp100_clk c = mk();
+		struct nvkm_therm t = { .temp = 54 };
+		struct nvkm_volt v = { .uv = readings[i], .min_uv = 750000 };
+		struct nvkm_bios b = { .ceiling = HWMAX };
+		struct nvkm_device dev = { .therm = &t, .volt = &v, .bios = &b };
+		struct gp100_clk_plan plan;
+
+		c.base.subdev.device = &dev;
+		c.gpc_writable = c.boot_saved = c.reclocked = c.gpcpll_valid = true;
+		c.gpcpll.vco1.max_freq = HWMAX;
+		c.cur_src = GP100_SRC_GPCPLL;
+		c.cur_gpcpll_coeff = 0x010101;
+		c.boot_uv = 750000;
+		gp100_clk_enforce_guard(&c.base);
+		assert(c.cur_khz == TOP_OPP && v.uv == 1000000);
+		if (readings[i] < 1025000)
+			assert(!c.pll_writes);
+		assert(v.writes == (readings[i] > 1000000));
+		gp100_clk_enforce_guard(&c.base);
+		assert(v.writes == (readings[i] > 1000000));
+
+		/* Apply a fresh request with a surplus inside the limit. */
+		b.threshold_uv = 990000;
+		assert(!gp100_clk_plan_gpc_locked(&c, TOP_OPP, false, &plan));
+		assert(plan.req_uv < 1000000 && plan.req_uv >= 990000);
+		assert(!gp100_clk_apply_plan_locked(&c, &plan, GP100_APPLY_AUTO));
+		assert(v.uv == 1000000 && v.writes == (readings[i] > 1000000));
+	}
 }
 
 static void test_guard_live_curve(void)
@@ -1257,6 +1299,7 @@ int main(void)
 	assert(gp100_clk_therm_fault(&t, 50, 83));
 	test_guard_fault_recovery();
 	test_fan_fault_voltage_loss();
+	test_same_pll_voltage_limit();
 	test_guard_live_curve();
 	test_guard_voltage_loss();
 	test_pwm_limit();
@@ -1314,7 +1357,7 @@ def main():
                                                "forget-thermal-fault",
                                                "skip-pwm-check", "unsafe-pwm-step",
                                                "ignore-pwm-error", "wrong-pwm-divider",
-                                               "round-pwm-twice",
+                                               "ignore-pwm-limit", "round-pwm-twice",
                                                "forget-live-curve-fault",
                                                "forget-voltage-fault",
                                                "ignore-writable-loss",

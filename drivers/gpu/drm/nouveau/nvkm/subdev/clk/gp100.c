@@ -133,6 +133,7 @@ struct gp100_clk_plan {
 	u8 p;
 	u32 khz;
 	u32 req_uv;
+	u32 max_uv;
 	int read_only_uv;
 	int temp_c;
 	bool need_volt;
@@ -1850,7 +1851,9 @@ gp100_clk_plan_gpc_locked(struct gp100_clk *clk, u32 req_khz,
 	target_khz = min(req_khz, ceiling_khz);
 	plan->temp_c = temp;
 	plan->need_volt = volt_rw;
-	if (!volt_rw)
+	if (volt_rw)
+		plan->max_uv = max_uv;
+	else
 		plan->read_only_uv = cur_uv;
 	plan->req_uv = clk->boot_uv ? clk->boot_uv : min_uv;
 
@@ -2104,8 +2107,14 @@ gp100_clk_apply_plan_locked(struct gp100_clk *clk,
 	     (cur_uv > 0 &&
 	      ((plan->req_uv <= clk->boot_uv && (u32)cur_uv <= clk->boot_uv) ||
 	       (plan->req_uv > clk->boot_uv && (u32)cur_uv >= plan->req_uv &&
-		(u32)cur_uv - plan->req_uv < 25000U)))))
+		(u32)cur_uv - plan->req_uv < 25000U))))) {
+		/* The PWM tolerance cannot override a falling voltage limit.
+		 * Keep the matching clocks and check the lower voltage below.
+		 */
+		if (plan->max_uv && cur_uv > 0 && (u32)cur_uv > plan->max_uv)
+			goto lower_volt;
 		return 0;
+	}
 
 	/*
 	 * Fan feedback can change independently of the clock lock. Check
@@ -2210,6 +2219,7 @@ gp100_clk_apply_plan_locked(struct gp100_clk *clk,
 	/* Raise slave clocks (or retry stepdown) once GPC is at target. */
 	(void)gp100_clk_sync_slaves_locked(clk, clk->cur_khz);
 
+lower_volt:
 	/*
 	 * Strict V/F invariant: lower voltage ONLY AFTER GPC and slave clocks
 	 * are down and VFE confirms the new voltage covers the active point.
