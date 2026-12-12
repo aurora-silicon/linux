@@ -7726,9 +7726,10 @@ mod tests {
             render_join(&mine, [(0, 9, &near), (1, 5, &nearer)]),
             Some(0)
         );
-        /* Two whole-attachment renders never order on each other. */
+        /* Whole attachments still need ordering on intersecting byte ranges. */
         let whole = ok!(fp(0, true));
-        assert_eq!(render_join(&whole, [(0, 3, &ok!(fp(0x800, true)))]), None);
+        assert_eq!(render_join(&whole, [(0, 3, &ok!(fp(0xfff, true)))]), Some(0));
+        assert_eq!(render_join(&whole, [(0, 3, &ok!(fp(0x1000, true)))]), None);
         assert_eq!(render_join(&whole, [(0, 3, &near)]), Some(0));
         /* The joined pair takes the render below its depth, else the least loaded other. */
         let depth = queue::render_depth(true, 2);

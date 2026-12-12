@@ -580,13 +580,10 @@ pub(crate) fn render_pair(
         .map_or(0, |(i, _)| i)
 }
 
-/// The ranges a render's tile stores may write in its queue's VM (its `DRM_AURORA_SUB_ATTACHMENTS`)
-/// and whether it covers whole attachments: stock's footprint of a render (`Footprint`,
-/// g17/hazard.rs; `Vm::render_footprint`, mmu/shared.rs:108-142).
+/// The ranges a render's tile stores may write in its queue's VM.
 #[derive(Clone, Copy)]
 pub(crate) struct Footprint {
     ranges: ring::Attachments,
-    whole: bool,
 }
 
 impl Footprint {
@@ -594,18 +591,11 @@ impl Footprint {
     pub(crate) fn of(cmd: &ring::DecodedCmd) -> Option<Self> {
         (cmd.attachments.count != 0).then_some(Self {
             ranges: cmd.attachments,
-            whole: cmd.render.render_flags
-                & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_WHOLE_ATTACHMENTS
-                != 0,
         })
     }
 
-    /// Whether two renders may write the same bytes, as stock tells (`Footprint::overlaps`,
-    /// g17/hazard.rs:82-97): two whole-attachment renders never do.
+    /// Whole coverage does not rule out reuse of the same bytes by a later render.
     pub(crate) fn overlaps(&self, other: &Self) -> bool {
-        if self.whole && other.whole {
-            return false;
-        }
         let mine = &self.ranges.ranges[..self.ranges.count];
         let theirs = &other.ranges.ranges[..other.ranges.count];
         mine.iter()
@@ -9782,7 +9772,7 @@ impl Queue {
                         } else {
                             None
                         };
-                        /* Split passes need the latest overlapping fragment on each pair. */
+                        /* Wait for the latest overlapping fragment on each pair. */
                         let footprint = Footprint::of(cmd).filter(|_| g.render_live.is_some());
                         let mut hazards = [None; RENDER_PAIRS_MAX];
                         if let (Some(f), Some(live)) = (footprint.as_ref(), g.render_live.as_ref())
