@@ -744,11 +744,15 @@ static void apple_crtc_atomic_enable(struct drm_crtc *crtc,
 	     dcp_external_pipe_off(apple_crtc->dcp))) {
 		/* The HPD of the link dcp_poweron() reconnects precedes our mode set. */
 		WRITE_ONCE(dcp->typec_enable_pending, true);
-		dcp_poweron(apple_crtc->dcp);
+		ret = dcp_poweron(apple_crtc->dcp);
+		if (ret)
+			goto failed;
 		crtc_state->color_mgmt_changed = true;
 	} else if (crtc_state->active && drm_atomic_crtc_needs_modeset(crtc_state)) {
 		/* A cable generation can change while the CRTC stays active. */
-		dcp_external_recover(to_apple_crtc(crtc)->dcp);
+		ret = dcp_external_recover(to_apple_crtc(crtc)->dcp);
+		if (ret)
+			goto failed;
 	}
 	if (crtc_state->active) {
 		ret = dcp_crtc_atomic_modeset(crtc, commit);
@@ -2641,7 +2645,6 @@ static int apple_probe_per_dcp(struct device *dev,
 	struct apple_encoder *enc;
 	struct drm_plane *planes[DCP_MAX_PLANES];
 	unsigned long *iomfb_surfaces = dcp_get_iomfb_surfaces(dcp);
-	unsigned long top_surf = find_last_bit(iomfb_surfaces, DCP_MAX_PLANES);
 	int ret;
 	int connector_type;
 	u32 surf;
@@ -2687,8 +2690,8 @@ static int apple_probe_per_dcp(struct device *dev,
 	 * will crash if the topmost layer is Interchange *and* the surface
 	 * is cleared *while content is being scanned out on the middle one*.
 	 * They do not do this with linear framebuffers, nor do they do this
-	 * when the middle surface is not in use. We therefore hide Interchange
-	 * from the surface.
+	 * when the middle surface is not in use. Restrict Interchange to
+	 * zpos <= 1 so higher planes (zpos >= 2) stay on linear framebuffers.
 	 */
 	for_each_set_bit(surf, iomfb_surfaces, DCP_MAX_PLANES) {
 		if (dcp_fw_compat_is_14_7(dcp))
@@ -2700,8 +2703,7 @@ static int apple_probe_per_dcp(struct device *dev,
 						     "T8132 panel needs surface 0 only\n");
 			planes[zpos] = apple_plane_init_v26_6(drm, 1U << num, surf);
 		} else {
-			interchange = supports_interchange &&
-				      (zpos <= 1 || surf != top_surf);
+			interchange = supports_interchange && zpos <= 1;
 
 			/*
 			 * Primaries whose firmware blends XRGB's X byte as
@@ -3158,7 +3160,8 @@ static bool apple_dcp_usable(struct device_node *np)
 	       (!of_device_is_compatible(np, "apple,t6030-dcpext") ||
 		dcp_t6030_ext_native(np)) &&
 	       (!of_device_is_compatible(np, "apple,t8140-dcpext") ||
-		dcp_h17p_external_supported(np)) &&
+		dcp_h17p_external_supported(np) ||
+		dcp_h17p_external_v27(np)) &&
 	       /* t6041_dcpext=0 keeps the T6041 external processors out. */
 	       (!of_device_is_compatible(np, "apple,t6041-dcpext") ||
 		dcp_t6041_ext_enabled()) &&
@@ -3277,6 +3280,7 @@ static int apple_drm_init_dcp(struct device *dev)
 
 			/* component_bind_all() established the matched provider lifetime. */
 			if (of_device_is_compatible(np, "apple,t8140-dcpext") &&
+			    !dcp_h17p_external_v27(np) &&
 			    !dcp_h17p_external_ready(np)) {
 				of_node_put(np);
 				return -ENODEV;
@@ -3299,8 +3303,9 @@ static int apple_drm_init_dcp(struct device *dev)
 						  num_dcp, dcp_ext, &encoder[num_dcp],
 						  &crtc_mask[num_dcp]);
 			if (ret) {
-				if (of_device_is_compatible(np, "apple,t8140-dcpext")) {
-					put_device(&dcp[num_dcp]->dev);
+				put_device(&dcp[num_dcp]->dev);
+				if (of_device_is_compatible(np, "apple,t8140-dcpext") &&
+				    !dcp_h17p_external_v27(np)) {
 					of_node_put(np);
 					return ret;
 				}

@@ -238,7 +238,7 @@ int main(void){
     {
         reset("apple,t8152");has_psci=0;has_of_match=0;pdev_registered=0;pdrv_registered=0;
         check(!apple_cpuidle_init());
-        check(pdev_registered==1);
+        check(pdrv_registered==1&&pdev_registered==1);
         check(!apple_cpuidle_probe(&pdev));
         check(apple_idle_driver.state_count==2&&apple_idle_driver.states[1].enter==apple_enter_wfi_park);
         check(apple_idle_driver.states[1].enter_s2idle==apple_enter_wfi_rcu&&apple_idle_driver.states[1].flags==CPUIDLE_FLAG_RCU_IDLE);
@@ -249,7 +249,7 @@ int main(void){
         check(local_suspend==1&&local_resume==1&&deep==0&&pm==0&&tick_freeze_depth==0&&!frozen);
         reset("apple,t8152");has_psci=1;has_of_match=0;pdev_registered=0;pdrv_registered=0;
         check(!apple_cpuidle_init());
-        check(pdev_registered==0);
+        check(pdrv_registered==1&&pdev_registered==0);
         has_psci=0;
     }
     reset("apple,t8140");reg_fail=3;check(apple_cpuidle_probe(&pdev)==-5&&unregistered==1);

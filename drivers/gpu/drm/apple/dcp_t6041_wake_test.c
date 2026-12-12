@@ -418,10 +418,11 @@ static int dcp_t6041_desktop_start_stub(struct apple_dcp *host, bool cold)
 	return ctx->start_ret;
 }
 
-static void dcp_t6041_desktop_pipe_off_stub(struct apple_dcp *dcp,
+static bool dcp_t6041_desktop_pipe_off_stub(struct apple_dcp *dcp,
 					    bool pipe_unplugged)
 {
 	dcp_t6041_desktop_dpms_cur->pipe_off_calls++;
+	return true;
 }
 
 static void dcp_t6041_desktop_pipe_on_stub(struct apple_dcp *dcp)

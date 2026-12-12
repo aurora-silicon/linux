@@ -17,6 +17,10 @@
 #include "zoned.h"
 #include "file-item.h"
 #include "raid-stripe-tree.h"
+#ifdef CONFIG_BTRFS_FS_RUN_SANITY_TESTS
+#include "disk-io.h"
+#include "tests/btrfs-tests.h"
+#endif
 
 /*
  * Split large single-stripe verified reads into 112 KiB chunks with up to a
@@ -502,13 +506,21 @@ static bool btrfs_try_inline_read_endio(struct btrfs_bio *bbio)
 	}
 
 	if (csum_base) {
+		const u32 saved_size = bbio->saved_iter.bi_size;
+		u32 expected_sectors;
+		u32 checked_sectors = 0;
+
+		if (unlikely(!saved_size || !IS_ALIGNED(saved_size, sectorsize)))
+			return false;
+		expected_sectors = saved_size >> fs_info->sectorsize_bits;
+
 		if (!IS_ENABLED(CONFIG_HIGHMEM) &&
 		    fs_info->csum_type == BTRFS_CSUM_TYPE_CRC32 &&
 		    sectorsize <= PAGE_SIZE) {
 			const u8 *expected = csum_base;
 			struct bio_vec bvec;
 
-			bio_for_each_bvec(bvec, &bbio->bio, iter) {
+			__bio_for_each_bvec(bvec, &bbio->bio, iter, bbio->saved_iter) {
 				const u8 *addr = page_address(bvec.bv_page) +
 						 bvec.bv_offset;
 				u32 len = bvec.bv_len;
@@ -524,6 +536,7 @@ static bool btrfs_try_inline_read_endio(struct btrfs_bio *bbio)
 						return false;
 					expected += 4;
 					off += sectorsize;
+					checked_sectors++;
 				}
 			}
 		} else {
@@ -542,9 +555,12 @@ static bool btrfs_try_inline_read_endio(struct btrfs_bio *bbio)
 					if (unlikely(memcmp(csum, expected,
 							    fs_info->csum_size)))
 						return false;
+					checked_sectors++;
 				}
 			}
 		}
+		if (unlikely(checked_sectors != expected_sectors))
+			return false;
 		if (!bbio->csum_owner && bbio->csum && bbio->csum != bbio->csum_inline)
 			kvfree(bbio->csum);
 	}
@@ -1424,3 +1440,198 @@ void __cold btrfs_bioset_exit(void)
 	bioset_exit(&btrfs_clone_bioset);
 	bioset_exit(&btrfs_bioset);
 }
+
+#ifdef CONFIG_BTRFS_FS_RUN_SANITY_TESTS
+struct test_inline_read_ctx {
+	int called;
+	blk_status_t status;
+};
+
+static void test_inline_read_end_io(struct btrfs_bio *bbio)
+{
+	struct test_inline_read_ctx *ctx = bbio->private;
+
+	ctx->called++;
+	ctx->status = bbio->bio.bi_status;
+}
+
+static int test_inline_read_endio_sectorsize(u32 sectorsize)
+{
+	struct btrfs_fs_info *fs_info = NULL;
+	struct btrfs_root *root = NULL;
+	struct inode *inode = NULL;
+	struct page *pages[2] = { NULL, NULL };
+	struct btrfs_bio *bbio = NULL;
+	struct test_inline_read_ctx ctx;
+	u8 *buf0, *buf1;
+	u32 nr_sectors = (2 * PAGE_SIZE) >> ilog2(sectorsize);
+	u32 i;
+	int ret = -ENOMEM;
+
+	fs_info = btrfs_alloc_dummy_fs_info(PAGE_SIZE, sectorsize);
+	if (!fs_info) {
+		test_std_err(TEST_ALLOC_FS_INFO);
+		goto out;
+	}
+	root = btrfs_alloc_dummy_root(fs_info);
+	if (IS_ERR(root)) {
+		test_std_err(TEST_ALLOC_ROOT);
+		root = NULL;
+		goto out;
+	}
+	inode = btrfs_new_test_inode();
+	if (!inode) {
+		test_std_err(TEST_ALLOC_INODE);
+		goto out;
+	}
+	BTRFS_I(inode)->root = root;
+
+	pages[0] = alloc_page(GFP_KERNEL);
+	pages[1] = alloc_page(GFP_KERNEL);
+	if (!pages[0] || !pages[1])
+		goto out;
+
+	buf0 = page_address(pages[0]);
+	buf1 = page_address(pages[1]);
+	memset(buf0, 0x5a, PAGE_SIZE);
+	memset(buf1, 0xa5, PAGE_SIZE);
+
+	bbio = btrfs_bio_alloc(2, REQ_OP_READ, BTRFS_I(inode), 0,
+			       test_inline_read_end_io, &ctx);
+	if (bio_add_page(&bbio->bio, pages[0], PAGE_SIZE, 0) != PAGE_SIZE ||
+	    bio_add_page(&bbio->bio, pages[1], PAGE_SIZE, 0) != PAGE_SIZE) {
+		ret = -EINVAL;
+		goto out;
+	}
+
+	bbio->csum = bbio->csum_inline;
+	for (i = 0; i < nr_sectors; i++) {
+		u32 off = i * sectorsize;
+		const u8 *src = (off < PAGE_SIZE) ? buf0 + off :
+						    buf1 + (off - PAGE_SIZE);
+		u32 csum = ~crc32c(~(u32)0, src, sectorsize);
+
+		put_unaligned_le32(csum, bbio->csum + i * 4);
+	}
+
+	/*
+	 * Simulate blk_update_request() advancing bi_iter to bi_size == 0
+	 * before bio_endio() runs in task context.
+	 */
+	bbio->saved_iter = bbio->bio.bi_iter;
+	bio_advance(&bbio->bio, 2 * PAGE_SIZE);
+	if (bbio->bio.bi_iter.bi_size != 0) {
+		test_err("expected advanced bio bi_size == 0");
+		ret = -EINVAL;
+		goto out;
+	}
+
+	/* Case 1: corrupt last sector must fail closed even with advanced bio. */
+	buf1[PAGE_SIZE - 1] ^= 0xff;
+	ctx.called = 0;
+	ctx.status = BLK_STS_IOERR;
+	atomic_set(&bbio->pending_ios, 1);
+	WRITE_ONCE(bbio->status, BLK_STS_OK);
+	bbio->bio.bi_status = BLK_STS_OK;
+	if (btrfs_try_inline_read_endio(bbio) || ctx.called != 0) {
+		test_err("corrupt advanced bio accepted inline (sectorsize=%u)",
+			 sectorsize);
+		ret = -EINVAL;
+		goto out;
+	}
+
+	/* Case 2: valid data with advanced bio must verify and complete inline. */
+	buf1[PAGE_SIZE - 1] ^= 0xff;
+	ctx.called = 0;
+	ctx.status = BLK_STS_IOERR;
+	atomic_set(&bbio->pending_ios, 1);
+	WRITE_ONCE(bbio->status, BLK_STS_OK);
+	bbio->bio.bi_status = BLK_STS_OK;
+	if (!btrfs_try_inline_read_endio(bbio) || ctx.called != 1 ||
+	    ctx.status != BLK_STS_OK) {
+		test_err("valid advanced bio rejected inline (sectorsize=%u)",
+			 sectorsize);
+		ret = -EINVAL;
+		goto out;
+	}
+
+	/*
+	 * Case 3: split-style non-zero saved_iter offset (second page only)
+	 * with fully advanced bio.bi_iter must check only the saved_iter slice.
+	 */
+	bio_advance_iter(&bbio->bio, &bbio->saved_iter, PAGE_SIZE);
+	{
+		size_t half_csum = (PAGE_SIZE >> ilog2(sectorsize)) * 4;
+
+		memmove(bbio->csum_inline, bbio->csum_inline + half_csum,
+			half_csum);
+		bbio->csum = bbio->csum_inline;
+	}
+	buf0[0] ^= 0xff; /* Outside saved_iter; must not fail */
+	buf1[0] ^= 0xff; /* Inside saved_iter; must fail */
+	ctx.called = 0;
+	atomic_set(&bbio->pending_ios, 1);
+	WRITE_ONCE(bbio->status, BLK_STS_OK);
+	bbio->bio.bi_status = BLK_STS_OK;
+	if (btrfs_try_inline_read_endio(bbio) || ctx.called != 0) {
+		test_err("corrupt sliced saved_iter accepted inline (sectorsize=%u)",
+			 sectorsize);
+		ret = -EINVAL;
+		goto out;
+	}
+
+	buf1[0] ^= 0xff;
+	ctx.called = 0;
+	ctx.status = BLK_STS_IOERR;
+	atomic_set(&bbio->pending_ios, 1);
+	WRITE_ONCE(bbio->status, BLK_STS_OK);
+	bbio->bio.bi_status = BLK_STS_OK;
+	if (!btrfs_try_inline_read_endio(bbio) || ctx.called != 1 ||
+	    ctx.status != BLK_STS_OK) {
+		test_err("valid sliced saved_iter rejected inline (sectorsize=%u)",
+			 sectorsize);
+		ret = -EINVAL;
+		goto out;
+	}
+
+	/* Case 4: empty saved_iter with checksums must fail closed. */
+	bbio->saved_iter.bi_size = 0;
+	ctx.called = 0;
+	atomic_set(&bbio->pending_ios, 1);
+	WRITE_ONCE(bbio->status, BLK_STS_OK);
+	bbio->bio.bi_status = BLK_STS_OK;
+	if (btrfs_try_inline_read_endio(bbio) || ctx.called != 0) {
+		test_err("empty saved_iter accepted inline (sectorsize=%u)",
+			 sectorsize);
+		ret = -EINVAL;
+		goto out;
+	}
+
+	ret = 0;
+out:
+	if (bbio)
+		bio_put(&bbio->bio);
+	if (pages[1])
+		__free_page(pages[1]);
+	if (pages[0])
+		__free_page(pages[0]);
+	iput(inode);
+	btrfs_free_dummy_root(root);
+	btrfs_free_dummy_fs_info(fs_info);
+	return ret;
+}
+
+int btrfs_test_inline_read_endio(void)
+{
+	int ret;
+
+	test_msg("running inline read endio tests");
+	ret = test_inline_read_endio_sectorsize(PAGE_SIZE);
+	if (ret)
+		return ret;
+	if (PAGE_SIZE > SZ_4K &&
+	    ((2 * PAGE_SIZE) >> ilog2(SZ_4K)) * 4 <= BTRFS_BIO_INLINE_CSUM_SIZE)
+		ret = test_inline_read_endio_sectorsize(SZ_4K);
+	return ret;
+}
+#endif

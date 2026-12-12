@@ -1745,6 +1745,58 @@ static void __init gate_t6041_max_no_display(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, of_count_phandle_with_args(display, "iommus", "#iommu-cells"), 1);
 }
 
+/*
+ * The display subsystem's iommus with one chain's DART appended, the way the
+ * M4 Pro staged path does it: dropping disabled DARTs. Returns the entry count
+ * and checks the last one is @dart.
+ */
+static int __init gt_iommus_append_dropping(struct kunit *test, struct device_node *display,
+					    struct device_node *dart)
+{
+	struct of_phandle_args args;
+	struct of_changeset cs;
+	int n;
+
+	of_changeset_init(&cs);
+	KUNIT_ASSERT_EQ(test, __gate_iommus_append(&cs, display, dart, true), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(&cs), 0);
+	n = of_count_phandle_with_args(display, "iommus", "#iommu-cells");
+	if (n > 0 && !of_parse_phandle_with_args(display, "iommus", "#iommu-cells", n - 1,
+						 &args)) {
+		KUNIT_EXPECT_PTR_EQ(test, args.np, dart);
+		KUNIT_EXPECT_EQ(test, args.args[0], 0);
+		of_node_put(args.np);
+	}
+	of_changeset_revert(&cs);
+	of_changeset_destroy(&cs);
+	return n;
+}
+
+/*
+ * A board whose ADT has no internal display (J773s) leaves the internal display
+ * DART disabled: the staged path drops it from the display subsystem's iommus,
+ * or of_iommu would give up on the whole list. An available one is kept.
+ */
+static void __init gate_t6041_iommus_drop_disabled(struct kunit *test)
+{
+	struct device_node *display = gt_node(test, "/display-subsystem");
+	struct device_node *dart = gt_node(test, t6041_max_stages[1].dart);
+	struct gate_test *t = test->priv;
+	struct device_node *internal;
+
+	internal = of_parse_phandle(display, "iommus", 0);
+	KUNIT_ASSERT_NOT_NULL(test, internal);
+	of_node_put(internal);
+	KUNIT_EXPECT_EQ(test, gt_iommus_append_dropping(test, display, dart), 2);
+
+	KUNIT_ASSERT_EQ(test, of_changeset_update_prop_string(&t->cs, internal, "status",
+							      "disabled"), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+	KUNIT_EXPECT_EQ(test, gt_iommus_append_dropping(test, display, dart), 1);
+	/* Reverted, the display subsystem names the internal DART again. */
+	KUNIT_EXPECT_EQ(test, of_count_phandle_with_args(display, "iommus", "#iommu-cells"), 1);
+}
+
 static void __init gt_set_dcp_fw(struct kunit *test, const char *path,
 				 const char *uuid, const u32 compat[3])
 {
@@ -1888,6 +1940,7 @@ static struct kunit_case gate_t6041_max_cases[] __refdata = {
 	KUNIT_CASE(gate_t6041_max_enabled_by_loader),
 	KUNIT_CASE(gate_t6041_max_missing_node),
 	KUNIT_CASE(gate_t6041_max_no_display),
+	KUNIT_CASE(gate_t6041_iommus_drop_disabled),
 	KUNIT_CASE(gate_t6041_max_unapproved_firmware27),
 	KUNIT_CASE(gate_t6041_max_v27_2),
 	KUNIT_CASE(gate_t6041_hdmi_select_dcpext0),

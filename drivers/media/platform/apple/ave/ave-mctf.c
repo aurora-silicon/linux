@@ -347,6 +347,11 @@ static const struct ave_mctf_layout ave_mctf_layouts[] = {
 	 * J616s 27.2 stub its output is byte-identical to the 26.6.2 build's.
 	 */
 	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T6040_26B123, 12, true),
+	/*
+	 * MacBook Neo (T8140), macOS 27.2 (26B123): 26B123 layout, stream 12,
+	 * as on 26.6.2 (9003.78.0).
+	 */
+	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T8140_26B123, 12, true),
 	/* M5 Pro (T6050, K114s), macOS 27.2 (26B8125): 26B123 layout, stream 12 */
 	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T6050_26B8125, 12, true),
 	/* M5 Pro/Max (T6050), other 27.2+ builds: not yet tested on hardware */
