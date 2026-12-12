@@ -22,6 +22,7 @@ struct apple_atcphy {
 	void *dev;
 	int lock, dp_link_rate;
 	bool swap_lanes, tunnel_clock_on, tunnel_attempted, tunnel_saved, dp_only, pd_was_off, pd_state_forgotten;
+	bool tunnel_stop_pending;
 	u32 tunnel_saved_regs[12];
 	u8 tunnel_dpin_rate[2];
 	unsigned int tunnel_rate, tunnel_users;
