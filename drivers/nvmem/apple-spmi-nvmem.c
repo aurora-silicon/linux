@@ -19,6 +19,42 @@ static const struct regmap_config apple_spmi_regmap_config = {
 	.max_register	= 0xffff,
 };
 
+#define MAVERICK_ID_SIZE	10
+
+static int apple_spmi_maverick_id_read(void *priv, unsigned int offset,
+				       void *val, size_t bytes)
+{
+	/* Kernel callers can bypass the size of the sysfs file. */
+	if (!bytes || offset >= MAVERICK_ID_SIZE || bytes > MAVERICK_ID_SIZE - offset)
+		return -EINVAL;
+
+	return spmi_ext_register_read(priv, offset, val, bytes);
+}
+
+/*
+ * The auxiliary Maverick can report parity errors on a linear register
+ * dump. Expose only its identity block, in one extended SPMI read. Avoid
+ * creating a second, unrestricted view through regmap debugfs.
+ */
+static int apple_spmi_maverick_id_register(struct spmi_device *sdev)
+{
+	struct nvmem_config cfg = {
+		.dev = &sdev->dev,
+		.name = "spmi_nvmem",
+		.id = NVMEM_DEVID_AUTO,
+		.word_size = 1,
+		.stride = 1,
+		.size = MAVERICK_ID_SIZE,
+		.root_only = true,
+		.read_only = true,
+		.sysfs_read_only = true,
+		.reg_read = apple_spmi_maverick_id_read,
+		.priv = sdev,
+	};
+
+	return PTR_ERR_OR_ZERO(devm_nvmem_register(&sdev->dev, &cfg));
+}
+
 static int apple_spmi_nvmem_read(void *priv, unsigned int offset, void *val,
 				 size_t bytes)
 {
@@ -61,8 +97,14 @@ static struct nvmem_device *apple_spmi_nvmem_register(struct device *dev, struct
 
 static int apple_spmi_nvmem_probe(struct spmi_device *sdev)
 {
+	struct device_node *np = sdev->dev.of_node;
 	struct regmap *regmap;
 	struct nvmem_device *provider;
+
+	/* Primary PMICs have a cell layout and platform consumers. */
+	if (of_device_is_compatible(np, "apple,maverick-pmic") &&
+	    of_property_read_bool(np, "read-only") && !of_get_child_count(np))
+		return apple_spmi_maverick_id_register(sdev);
 
 	regmap = devm_regmap_init_spmi_ext(sdev, &apple_spmi_regmap_config);
 	if (IS_ERR(regmap))
