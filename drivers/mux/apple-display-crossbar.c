@@ -1766,6 +1766,93 @@ static int apple_dpxbar_suspend(struct device *dev)
 	return 0;
 }
 
+/*
+ * A T8142-layout output that kept its common_pd reference through the sleep:
+ * an s2idle, or a deep sleep the suspend did not release it for. genpd still
+ * powers common_pd off for the sleep once every device in it is suspended,
+ * unless the domain is kept on, and the block then comes back with its route
+ * select and link enables at their reset values. The mux core still holds the
+ * selection, so it never selects the output again, and a link still recorded
+ * up makes apple_dpxbar_link_configure() and apple_dpxbar_link_up() return at
+ * once: the DCP's next link has no path through the crossbar.
+ *
+ * Read each selected output back. If the route select or any enable its link
+ * up set is gone, take the link down with its recorded clock, so no gate of
+ * that clock is left behind, and rewrite the route select: the DCP's next
+ * link configuration and link-up then set it up again in full. A block that
+ * kept its state is left alone.
+ *
+ * This runs in the early resume phase: genpd has powered the domain back on
+ * in the noirq phase, and no consumer has resumed yet to configure a link.
+ */
+static int apple_dpxbar_t8142_check_routes(struct apple_dpxbar *xbar)
+{
+	int states[T8142_MUX_MAX];
+	unsigned long restored = 0, flags;
+	unsigned int i;
+	int ret = 0;
+
+	guard(mutex)(&xbar->rpm_lock);
+	spin_lock_irqsave(&xbar->lock, flags);
+	for (i = 0; i < T8142_MUX_MAX; i++) {
+		int state = xbar->selected_dispext[i];
+		u32 mask, route, src, dst, clock;
+		bool route_lost, link_lost = false;
+
+		/*
+		 * Without the reference the domain may be off: nothing to read.
+		 * An output the suspend released its reference for is restored
+		 * in full by apple_dpxbar_resume().
+		 */
+		if (xbar->faulted || state < 0 || !test_bit(i, &xbar->rpm_held) ||
+		    test_bit(i, &xbar->sleep_rpm_released))
+			continue;
+		mask = (0xfU << t8142_select_shift[i]) |
+		       (0xfU << t8142_select_shift2[i]);
+		route = ((u32)state << t8142_select_shift[i]) |
+			((u32)state << t8142_select_shift2[i]);
+		route_lost = (readl(xbar->regs + (i == 4 ? 0x40 : 0x44)) & mask) != route;
+		if (xbar->enabled[i]) {
+			/* The enables t8142_link_up() sets, the clock's own included. */
+			src = BIT(state);
+			dst = BIT(t8142_dest_shift[i]);
+			clock = xbar->pclk[i] - 1;
+			link_lost = !(readl(xbar->regs + 0x00) & src) ||
+				    !(readl(xbar->regs + 0x08) & src) ||
+				    !(readl(xbar->regs + 0x0c + 4 * clock) & src) ||
+				    !(readl(xbar->regs + 0x24 + 4 * clock) & dst) ||
+				    !(readl(xbar->regs + 0x4c) & dst) ||
+				    !(readl(xbar->regs + 0x3c) & src);
+		}
+		if (!route_lost && !link_lost)
+			continue;
+		ret = t8142_link_down(xbar, i);
+		if (ret)
+			break;
+		apple_dpxbar_t8142_program_route(xbar, i, state);
+		states[i] = state;
+		set_bit(i, &restored);
+	}
+	spin_unlock_irqrestore(&xbar->lock, flags);
+
+	if (ret)
+		dev_err(xbar->dev, "output %u: link down after power loss failed: %d\n",
+			i, ret);
+	for_each_set_bit(i, &restored, T8142_MUX_MAX)
+		dev_info(xbar->dev, "output %u: route %d restored after power loss, link waits for the DCP\n",
+			 i, states[i]);
+	return ret;
+}
+
+static int apple_dpxbar_resume_early(struct device *dev)
+{
+	struct apple_dpxbar *xbar = dev_get_drvdata(dev);
+
+	if (!xbar || xbar->hw->ops != &apple_dpxbar_t8142_ops || !xbar->common_pd)
+		return 0;
+	return apple_dpxbar_t8142_check_routes(xbar);
+}
+
 static int apple_dpxbar_resume(struct device *dev)
 {
 	struct apple_dpxbar *xbar = dev_get_drvdata(dev);
@@ -1868,6 +1955,7 @@ static int apple_dpxbar_runtime_resume(struct device *dev)
 
 static const struct dev_pm_ops apple_dpxbar_pm_ops = {
 	SYSTEM_SLEEP_PM_OPS(apple_dpxbar_suspend, apple_dpxbar_resume)
+	LATE_SYSTEM_SLEEP_PM_OPS(NULL, apple_dpxbar_resume_early)
 	RUNTIME_PM_OPS(NULL, apple_dpxbar_runtime_resume, NULL)
 };
 
