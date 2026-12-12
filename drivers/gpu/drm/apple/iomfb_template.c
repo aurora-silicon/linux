@@ -2567,6 +2567,10 @@ static void dcp_prepare_clear_swap(struct apple_dcp *dcp, void *request)
 #if DCP_FW_DESKTOP_26(DCP_FW_VER)
 		dcp_swap_set_brightness(&swap->swap, 0);
 #else
+#if DCP_FW_VER == DCP_FW_VERSION(13, 3, 0)
+		swap->swap.bl_flags[0] = 1;
+		swap->swap.bl_nits = 0;
+#else
 #if !DCP_FW_LAYOUT_14_7(DCP_FW_VER)
 		swap->swap.bl_unk = 1;
 #else
@@ -2574,6 +2578,7 @@ static void dcp_prepare_clear_swap(struct apple_dcp *dcp, void *request)
 #endif
 		swap->swap.bl_value = 0;
 		swap->swap.bl_power = 0;
+#endif
 #endif
 	}
 
@@ -4069,9 +4074,15 @@ static void do_swap(struct apple_dcp *dcp, void *data, void *cookie)
 			s32 bl = dcp_ext_backlight_value(dcp);
 
 			if (bl >= 0) {
+#if DCP_FW_VER == DCP_FW_VERSION(13, 3, 0)
+				req->swap.bl_flags[0] = 1;
+				put_unaligned_le64(((u64)0x40 << 56) | ((u64)(u32)bl << 24),
+						   &req->swap.bl_nits);
+#else
 				req->swap.bl_unk = 1;
 				req->swap.bl_value = bl;
 				req->swap.bl_power = 0x40;
+#endif
 			} else {
 				/* DisplayAttributes may still be on their way. */
 				smp_store_release(&dcp->brightness.update, true);
@@ -5388,6 +5399,17 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 							 true);
 			dcp_backlight_presented(dcp, nits);
 		}
+#elif DCP_FW_VER == DCP_FW_VERSION(13, 3, 0)
+		/*
+		 * calculate_dac() produces bits 55..24 of the IEEE-754 binary64
+		 * nit value with exponent byte 0x40 in bits 63..56.  Keep the
+		 * exact wire bytes when brightness.off is set.
+		 */
+		req->swap.bl_flags[0] = 1;
+		put_unaligned_le64(((u64)(dcp->brightness.off ? 0 : 0x40) << 56) |
+				   ((u64)dcp->brightness.dac << 24),
+				   &req->swap.bl_nits);
+		dcp_backlight_presented(dcp, dcp->brightness.level);
 #else
 #if DCP_FW_LAYOUT_14_7(DCP_FW_VER)
 		req->swap.bl_update = 1;
