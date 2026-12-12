@@ -83,15 +83,6 @@
 	apple,machine-kind = "MacBook Pro";
 };
 
-&nub_spmi1 {
-	pmic@e {
-		compatible = "apple,maverick-pmic", "apple,spmi-nvmem";
-		reg = <0xe SPMI_USID>;
-		read-only;
-		status = "disabled";
-	};
-};
-
 &sound {
 	compatible = "apple,j316-macaudio", "apple,macaudio";
 	model = "MacBook Pro J316";
