@@ -167,7 +167,8 @@ static void apple_pmgr_ps_unlatch_off(struct apple_pmgr_ps *ps, u32 *cur)
 }
 
 static int __apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate,
-			       bool auto_enable, bool clear_auto_pm)
+			       bool auto_enable, bool clear_auto_pm,
+			       bool allow_unlatch)
 {
 	int ret;
 	struct apple_pmgr_ps *ps = genpd_to_apple_pmgr_ps(genpd);
@@ -279,9 +280,14 @@ static int __apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate,
 	/*
 	 * Off only once BUSY clears too: macOS waits for (word & 0x8ff) == 0. The
 	 * actual state reads 0 a moment before the switch is done. BUSY still set
-	 * after this is a latch.
+	 * after this is a latch. Skip on failed power-on rollbacks (where BUSY is
+	 * already latched) and on non-T8140 system-sleep transitions (e.g. T8112
+	 * GFX reaches off with BUSY set before every sleep).
 	 */
-	if (!ret && pstate != APPLE_PMGR_PS_ACTIVE && (cur & APPLE_PMGR_BUSY))
+	if (!ret && allow_unlatch && pstate != APPLE_PMGR_PS_ACTIVE &&
+	    (cur & APPLE_PMGR_BUSY) && !FIELD_GET(APPLE_PMGR_PS_ACTUAL, cur) &&
+	    !ps->wait_parent && !ps->strict_state && !ps->externally_clocked &&
+	    (ps->macos_lower || !ps->system_sleep))
 		regmap_read_poll_timeout_atomic(ps->regmap, ps->offset, cur,
 						!(cur & APPLE_PMGR_BUSY), 1,
 						APPLE_PMGR_BUSY_SETTLE_US);
@@ -293,15 +299,16 @@ static int __apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate,
 	 * up, stalls on a latched one until its watchdog resets the SoC. Only a PS
 	 * reset clears it, and the domain is off, so pulse one there.
 	 *
-	 * T8140 only. Other SoCs do not need it: on T8112 the gfx domain reaches
-	 * off with BUSY set before every system sleep and is fine left that way,
-	 * while a PS reset of a domain whose block is still busy can reset the
-	 * whole SoC (a hung ANE does on T8112).
+	 * T8140 only, and never on a failed power-on rollback (allow_unlatch=false).
+	 * Other SoCs do not need it: on T8112 the gfx domain reaches off with BUSY
+	 * set before every system sleep and is fine left that way, while a PS reset
+	 * of a domain whose block is still busy can reset the whole SoC (a hung ANE
+	 * does on T8112).
 	 */
 
-	if (!ret && pstate != APPLE_PMGR_PS_ACTIVE && (cur & APPLE_PMGR_BUSY) &&
-	    !FIELD_GET(APPLE_PMGR_PS_ACTUAL, cur) && !ps->wait_parent &&
-	    !ps->strict_state && !ps->externally_clocked) {
+	if (!ret && allow_unlatch && pstate != APPLE_PMGR_PS_ACTIVE &&
+	    (cur & APPLE_PMGR_BUSY) && !FIELD_GET(APPLE_PMGR_PS_ACTUAL, cur) &&
+	    !ps->wait_parent && !ps->strict_state && !ps->externally_clocked) {
 		if (ps->macos_lower) {
 			/* macOS never needs this: say so when it does. */
 			dev_info_ratelimited(ps->dev,
@@ -338,7 +345,7 @@ report:
 
 static int apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate, bool auto_enable)
 {
-	return __apple_pmgr_ps_set(genpd, pstate, auto_enable, false);
+	return __apple_pmgr_ps_set(genpd, pstate, auto_enable, false, true);
 }
 
 static int apple_pmgr_ps_is_active(struct apple_pmgr_ps *ps)
@@ -407,7 +414,7 @@ static int apple_pmgr_ps_power_on(struct generic_pm_domain *genpd)
 	ret = apple_pmgr_ps_set(genpd, APPLE_PMGR_PS_ACTIVE,
 				!ps->no_auto_enable && !ps->no_auto_pm);
 	if (ret && !ps->system_sleep)
-		apple_pmgr_ps_set(genpd, APPLE_PMGR_PS_PWRGATE, false);
+		__apple_pmgr_ps_set(genpd, APPLE_PMGR_PS_PWRGATE, false, false, false);
 
 	return ret;
 }
@@ -502,7 +509,7 @@ static int apple_pmgr_ps_set_auto_pm_locked(struct apple_pmgr_ps *ps, bool enabl
 					 APPLE_PMGR_FLAGS | APPLE_PMGR_AUTO_ENABLE,
 					 APPLE_PMGR_AUTO_ENABLE);
 	else
-		ret = __apple_pmgr_ps_set(&ps->genpd, APPLE_PMGR_PS_ACTIVE, false, true);
+		ret = __apple_pmgr_ps_set(&ps->genpd, APPLE_PMGR_PS_ACTIVE, false, true, false);
 	if (ret)
 		return ret == -EOPNOTSUPP ? -EIO : ret;
 

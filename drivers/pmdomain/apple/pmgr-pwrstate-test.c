@@ -374,7 +374,8 @@ static void pmgr_ps_power_on_sleep_stuck_test(struct kunit *test)
 
 /*
  * A latched bit 11 on power-on (e.g. ANE_SYS stopping at 0x2b4f) must never
- * pulse PS_RESET (which hangs the SoC in both sleep and runtime PM). Outside
+ * pulse PS_RESET (which hangs the SoC in both sleep and runtime PM), including
+ * on the failed power-on rollback of a T8140 (macos_lower) domain. Outside
  * system sleep, fail with -ETIMEDOUT and roll back to PWRGATE.
  */
 static void pmgr_ps_power_on_latch_fails_test(struct kunit *test)
@@ -383,6 +384,16 @@ static void pmgr_ps_power_on_latch_fails_test(struct kunit *test)
 	struct apple_pmgr_ps *ps;
 
 	ps = pmgr_ps_test_domain(test, APPLE_PMGR_PS_PWRGATE, false, &r);
+	r->latched = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_on(&ps->genpd), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, r->reset_writes, 0U);
+	KUNIT_EXPECT_FALSE(test, r->val & APPLE_PMGR_PS_RESET);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_TARGET, r->val), APPLE_PMGR_PS_PWRGATE);
+	KUNIT_EXPECT_EQ(test, r->auto_writes, 0U);
+
+	/* T8140 (macos_lower): failed power-on rollback must not pulse PS_RESET either. */
+	ps = pmgr_ps_test_domain(test, APPLE_PMGR_PS_PWRGATE, true, &r);
+	ps->macos_lower = true;
 	r->latched = true;
 	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_on(&ps->genpd), -ETIMEDOUT);
 	KUNIT_EXPECT_EQ(test, r->reset_writes, 0U);
