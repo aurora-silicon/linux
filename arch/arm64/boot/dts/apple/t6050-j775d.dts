@@ -37,6 +37,7 @@
 		/* Aura's ACIO tunable copy fills rear port 4's router (/arm-io/acio3) through these. */
 		usb4-3-acio = &acio3;
 		usb4-3-nhi = &acio3_nhi;
+		usb4-3-pcie = &apciec3;
 		/* asahi-bless and the boot loader's dt_set_nvram find the partition by this alias */
 		nvram = &nvram;
 	};
@@ -394,6 +395,11 @@
 
 /* Rear USB-C port 4 (HPM3, "back-left"): ATC3, and its USB4/Thunderbolt router */
 &atc3_phy {
+	power-domains = <&ps_atc3_usb_aon>, <&ps_atc3_common>, <&ps_atc3_phymxwrap>,
+			<&ps_atc3_usb>, <&ps_atc3_common_dp_0>, <&ps_atc3_common_dp_1>,
+			<&ps_atc3_common_dp_2>, <&ps_atc3_common_dp_3>;
+	power-domain-names = "usb-aon", "common", "wrapper", "usb", "dp0", "dp1", "dp2", "dp3";
+
 	port {
 		atc3_phy_ep: endpoint {
 			remote-endpoint = <&hpm3_ss>;
@@ -409,7 +415,19 @@
 	};
 };
 
+&acio3_mbox {
+	status = "okay";
+};
+
 &acio3 {
+	power-domains = <&ps_atc3_cio>, <&ps_atc3_cio_pcie>, <&ps_atc3_cio_usb>,
+			<&ps_atc3_cio_auss>, <&ps_atc3_pcie>;
+	apple,pcie-tunnel = <&acio3_pcie_tunnel>;
+	interrupts = <AIC_IRQ 0 1699 IRQ_TYPE_LEVEL_HIGH>, <AIC_IRQ 0 1700 IRQ_TYPE_LEVEL_HIGH>,
+		     <AIC_IRQ 0 1705 IRQ_TYPE_LEVEL_HIGH>, <AIC_IRQ 0 1706 IRQ_TYPE_LEVEL_HIGH>;
+	interrupt-names = "dpin0", "dpin1", "dpin2", "dpin3";
+	status = "okay";
+
 	ports {
 		#address-cells = <1>;
 		#size-cells = <0>;
@@ -419,6 +437,81 @@
 			usb4_3_ep: endpoint {
 				remote-endpoint = <&hpm3_tbt>;
 			};
+		};
+	};
+};
+
+/*
+ * ATC3 shares the LIOA window with its PHY, which owns the mapping.
+ * The PCIe-C host uses vectors 224-255 of the die 0 MSI window.
+ */
+/ {
+	acio3_pcie_tunnel: pcie-tunnel-3 {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+		nonposted-mmio;
+
+		apciec3_dart: iommu@38c000000 {
+			compatible = "apple,t6050-dart", "apple,t8110-dart";
+			reg = <0x3 0x8c000000 0x0 0x20000>;
+			interrupts = <AIC_IRQ 0 1502 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_atc3_pcie>;
+			#iommu-cells = <1>;
+			apple,bypass-sids = <253 255>;
+			apple,full-error-reporting;
+			apple,ctc-flush;
+		};
+
+		apciec3: pcie@1c80000000 {
+			compatible = "apple,t6050-pciec";
+			device_type = "pci";
+			reg = <0x1c 0x80000000 0x0 0x10000000>,
+			      <0x3 0x8c034000 0x0 0x4000>, <0x3 0x8c020000 0x0 0x8000>,
+			      <0x3 0x8c038000 0x0 0x4000>, <0x3 0x8c060000 0x0 0x4000>,
+			      <0x3 0x8c02c000 0x0 0x4000>, <0x3 0x8c028000 0x0 0x4000>;
+			reg-names = "config", "rc", "port0", "fabric", "debug", "ltssm", "intr2axi";
+			interrupts = <AIC_IRQ 0 1501 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_atc3_pcie>;
+			apple,pciec-kernel-init;
+			msi-controller;
+			msi-parent = <&apciec3>;
+			msi-ranges = <&aic AIC_IRQ 0 2048 IRQ_TYPE_EDGE_RISING 32>;
+			apple,msi-vector-base = <224>;
+
+			iommu-map = <0x0 &apciec3_dart 0x0 0x40>;
+			iommu-map-mask = <0x3f>;
+			linux,pci-domain = <4>;
+			bus-range = <0x0 0x7f>;
+			#address-cells = <3>;
+			#size-cells = <2>;
+			ranges = <0x43000000 0x14 0x0 0x14 0x0 0x2 0x0>,
+				 <0x02000000 0x0 0x00100000 0x16 0x00100000 0x0 0x3ff00000>,
+				 <0x42000000 0x0 0x40000000 0x16 0x40000000 0x0 0x40000000>;
+
+			apciec3_port: pci@0,0 {
+				device_type = "pci";
+				reg = <0x0 0x0 0x0 0x0 0x0>;
+				external-facing;
+				#address-cells = <3>;
+				#size-cells = <2>;
+				ranges;
+				interrupt-controller;
+				#interrupt-cells = <1>;
+				interrupt-map-mask = <0 0 0 7>;
+				interrupt-map = <0 0 0 1 &apciec3_port 0 0 0 0>,
+						<0 0 0 2 &apciec3_port 0 0 0 1>,
+						<0 0 0 3 &apciec3_port 0 0 0 2>,
+						<0 0 0 4 &apciec3_port 0 0 0 3>;
+			};
+		};
+
+		apciec3_piodma: dma@38c068000 {
+			compatible = "apple,t6050-pciec-piodma", "apple,pciec-piodma";
+			reg = <0x3 0x8c068000 0x0 0x4000>, <0x3 0x8c06c000 0x0 0x4000>,
+			      <0x3 0x8c070000 0x0 0x4000>, <0x3 0x8c03c000 0x0 0x4000>;
+			interrupts = <AIC_IRQ 0 1503 IRQ_TYPE_LEVEL_HIGH>;
+			iommus = <&apciec3_dart 254>;
 		};
 	};
 };
@@ -555,9 +648,50 @@
 	/delete-property/ apple,tunable-lane1-rx-top-cio;
 };
 
-/* HDMI hotplug on AOP GPIO 14 and LSTX on 77, 79 and 81 for acio0..2. */
+&ps_atc3_cio {
+	status = "okay";
+};
+
+&ps_atc3_cio_pcie {
+	status = "okay";
+};
+
+&ps_atc3_cio_usb {
+	status = "okay";
+};
+
+&ps_atc3_cio_auss {
+	status = "okay";
+};
+
+&ps_atc3_pcie {
+	power-domains = <&ps_atc3_common>, <&ps_atc3_usb_aon>;
+	status = "okay";
+};
+
+&ps_atc3_common_dp_0 {
+	status = "okay";
+};
+
+&ps_atc3_common_dp_1 {
+	status = "okay";
+};
+
+&ps_atc3_common_dp_2 {
+	status = "okay";
+};
+
+&ps_atc3_common_dp_3 {
+	status = "okay";
+};
+
+&atc3_dpxbar {
+	status = "okay";
+};
+
+/* HDMI hotplug on AOP GPIO 14 and LSTX on 77, 79, 81 and 83 for acio0..3. */
 &pinctrl_aop {
-	gpio-reserved-ranges = <0 14>, <15 62>, <78 1>, <80 1>, <82 3>;
+	gpio-reserved-ranges = <0 14>, <15 62>, <78 1>, <80 1>, <82 1>, <84 1>;
 };
 
 /* Stockholm NFC: this ADT lists it at aop-spmi0 follower 9 (t6050-peripherals.dtsi). */
