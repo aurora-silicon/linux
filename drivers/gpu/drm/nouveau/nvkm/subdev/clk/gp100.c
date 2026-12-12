@@ -2099,21 +2099,34 @@ gp100_clk_apply_plan_locked(struct gp100_clk *clk,
 		int new_uv;
 
 		ret = nvkm_volt_set_uv(device->volt, plan->req_uv, 1);
-		if (ret) {
-			nvkm_warn(subdev, "failed to raise Vcore to %u uV (%d)\n",
-				  plan->req_uv, ret);
+		if (ret && gp100_clk_device_lost(&clk->base))
 			return ret;
-		}
 
 		new_uv = nvkm_volt_get(device->volt);
 		if (new_uv <= 0 || !bios ||
 		    nvbios_vfe_gpc_max_khz(bios, new_uv, plan->temp_c,
-					   &verified_khz) ||
-		    verified_khz < plan->khz) {
+					   &verified_khz))
+			verified_khz = 0;
+
+		if (ret || verified_khz < plan->khz) {
 			nvkm_warn(subdev,
-				  "post-raise Vcore %d uV insufficient for %u kHz (VFE max %u kHz)\n",
-				  new_uv, plan->khz, verified_khz);
-			return -EIO;
+				  "Vcore raise to %u uV returned %d, read %d uV (VFE max %u kHz)\n",
+				  plan->req_uv, ret, new_uv, verified_khz);
+			/*
+			 * Refusing a raise leaves the old clock running. Keep
+			 * it only if the readback still covers it or we are
+			 * already parked. Avoid a second voltage write.
+			 */
+			if (clk->cur_khz <= verified_khz ||
+			    clk->cur_khz <= gp100_clk_lowest_opp_khz(clk->sppll0_khz) ||
+			    gp100_clk_device_lost(&clk->base))
+				return ret ?: -EIO;
+
+			ret = gp100_clk_plan_safe_stepdown(clk, plan->khz, 0, false,
+							   plan->temp_c, plan);
+			if (ret)
+				return ret;
+			plan->need_volt = false;
 		}
 		cur_uv = new_uv;
 	}

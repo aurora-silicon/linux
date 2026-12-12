@@ -143,6 +143,8 @@ ASAHI_TESTS = {
                                    'ignore-writable-loss',
                                    'ignore-read-only-change', 'ignore-read-only-limit',
                                    'skip-stepdown-on-volt-error', 'raise-on-volt-error',
+                                   'strand-after-raise', 'ignore-raise-error',
+                                   'rewrite-after-raise',
                                    'relax-on-dropout',
                                    'zero-as-headroom', 'zero-loses-clamp',
                                    'zero-disables-sensor', 'zero-strands-cap', 'idle-loses-clamp',
