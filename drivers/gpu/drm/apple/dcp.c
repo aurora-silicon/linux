@@ -8046,20 +8046,24 @@ static void dcp_work_backlight_fallback(struct work_struct *work)
 /* Drop every framebuffer mirror before the fbdma domain goes away. */
 static void dcp_fb_unmirror_all(struct apple_dcp *dcp)
 {
+	struct iommu_domain *dom;
 	unsigned long index;
 	void *entry;
 
 	guard(mutex)(&dcp->fb_mirror_lock);
-	if (dcp->fb_dom) {
+	dom = dcp->fb_dom;
+	WRITE_ONCE(dcp->fb_dom, NULL);
+	if (dom) {
+		/* Wait for lockless RCU readers in dcp_fb_mirror() before unmapping. */
+		synchronize_rcu();
 		xa_for_each(&dcp->fb_mirrors, index, entry) {
 			/* An object stays in fb_mirrors only while it is alive. */
 			struct drm_gem_dma_object *obj = (void *)index;
 
-			iommu_unmap(dcp->fb_dom, obj->dma_addr, xa_to_value(entry));
+			iommu_unmap(dom, obj->dma_addr, xa_to_value(entry));
 		}
 	}
 	xa_destroy(&dcp->fb_mirrors);
-	WRITE_ONCE(dcp->fb_dom, NULL);
 }
 
 static void dcp_release_piodma_iommu_dev(struct apple_dcp *dcp)
@@ -8176,9 +8180,39 @@ int dcp_fb_mirror(struct apple_dcp *dcp, struct drm_framebuffer *fb)
 {
 	struct iommu_domain *src;
 	unsigned int i;
+	bool all_mirrored = true;
 
 	if (!READ_ONCE(dcp->fb_dom))
 		return 0;
+
+	/*
+	 * Fast path: check cached mirrors locklessly under RCU. Each entry in
+	 * fb_mirrors is a tagged size value published only after iommu_map()
+	 * completes, and @fb pins its GEM objects against dcp_fb_unmirror().
+	 * dcp_fb_unmirror_all() clears fb_dom and runs synchronize_rcu()
+	 * before unmapping or destroying the XArray.
+	 */
+	rcu_read_lock();
+	if (!READ_ONCE(dcp->fb_dom)) {
+		rcu_read_unlock();
+		return 0;
+	}
+	for (i = 0; i < fb->format->num_planes; i++) {
+		struct drm_gem_dma_object *obj = drm_fb_dma_get_gem_obj(fb, i);
+
+		if (!obj) {
+			rcu_read_unlock();
+			return -EINVAL;
+		}
+		if (!xa_load(&dcp->fb_mirrors, (unsigned long)obj)) {
+			all_mirrored = false;
+			break;
+		}
+	}
+	rcu_read_unlock();
+	if (all_mirrored)
+		return 0;
+
 	src = iommu_get_domain_for_dev(drm_dev_dma_dev(fb->dev));
 	guard(mutex)(&dcp->fb_mirror_lock);
 	if (!dcp->fb_dom || IS_ERR_OR_NULL(src))
