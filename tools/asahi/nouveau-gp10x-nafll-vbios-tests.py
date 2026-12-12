@@ -11,6 +11,11 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 MUTATIONS = {
+    "bit-version": ("bit->version != 2", "false"),
+    "bit-extent": ("nvbios_range_ok(bios, bit->offset, bit->length)",
+                   "nvbios_range_ok(bios, bit->offset, field + 4)"),
+    "bit-last-byte": ("bit->length < field + 4", "bit->length < field + 3"),
+    "bit-short-vin": ("bit->length < field + 4", "bit->length <= field + 4"),
     "duplicate-vin": ("vin->entries[j].id == e->id", "false"),
     "unknown-vin": ("if (e->id == NVBIOS_VIN_ID_UNDEFINED)", "if (false)"),
     "vin-position": ("next.entries[j] = *r;", "next.entries[i] = *r;"),
@@ -135,6 +140,7 @@ static inline u32 nvbios_rd32(struct nvkm_bios *b, u32 a)
 	       ((u32)b->data[a + 2] << 16) | ((u32)b->data[a + 3] << 24);
 }
 
+static u8 g_bit_c_ver = 2;
 static u16 g_bit_c_off;
 static u16 g_bit_c_len;
 static bool g_bit_c_present;
@@ -145,7 +151,7 @@ static int bit_entry(struct nvkm_bios *bios, u8 type, struct bit_entry *bit)
 	if (type != 'C' || !g_bit_c_present)
 		return -ENOENT;
 	bit->id = 'C';
-	bit->version = 2;
+	bit->version = g_bit_c_ver;
 	bit->length = g_bit_c_len;
 	bit->offset = g_bit_c_off;
 	return 0;
@@ -225,6 +231,42 @@ static void build_valid_rom(u8 *rom, u32 sz)
 
 	/* [1] disabled */
 	rom[fll + 6 + 15 + 0] = NVBIOS_NAFLL_TYPE_DISABLED;
+}
+
+static void test_clock_directory(void)
+{
+	u8 rom[1024];
+	struct nvkm_bios bios = { .data = rom, .size = sizeof(rom) };
+	struct nvbios_vin_table vin;
+	struct nvbios_nafll_table fll;
+
+	build_valid_rom(rom, sizeof(rom));
+	for (int v = 0; v <= 255; v++) {
+		if (v == 2)
+			continue;
+		g_bit_c_ver = v;
+		assert(nvbios_vin_parse(&bios, &vin) == -ENOENT && !vin.count);
+		assert(nvbios_nafll_parse(&bios, NULL, &fll) == -ENOENT && !fll.count);
+	}
+	g_bit_c_ver = 2;
+
+	/* Both pointers fit, but the declared directory extends past the image. */
+	g_bit_c_off = sizeof(rom) - 24;
+	memcpy(rom + g_bit_c_off, rom + 0x40, 24);
+	g_bit_c_len = 25;
+	assert(nvbios_vin_parse(&bios, &vin) == -EINVAL && !vin.count);
+	assert(nvbios_nafll_parse(&bios, NULL, &fll) == -EINVAL && !fll.count);
+
+	/* Each table needs its own complete pointer, independent of later ones. */
+	g_bit_c_len = 24;
+	assert(!nvbios_vin_parse(&bios, &vin));
+	assert(!nvbios_nafll_parse(&bios, &vin, &fll));
+	g_bit_c_len = 23;
+	assert(nvbios_vin_parse(&bios, &vin) == -EINVAL && !vin.count);
+	g_bit_c_len = 20;
+	assert(!nvbios_nafll_parse(&bios, NULL, &fll));
+	g_bit_c_len = 19;
+	assert(nvbios_nafll_parse(&bios, NULL, &fll) == -EINVAL && !fll.count);
 }
 
 static void test_ratio_plan(void)
@@ -401,6 +443,7 @@ int main(void)
 	struct nvbios_nafll_table nafll;
 	int ret;
 
+	test_clock_directory();
 	test_ratio_plan();
 	test_vin_binding();
 

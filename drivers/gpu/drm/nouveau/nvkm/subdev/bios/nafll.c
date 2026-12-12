@@ -61,25 +61,24 @@ nvbios_range_ok(struct nvkm_bios *bios, u32 off, u32 len)
 	return true;
 }
 
-static u32
-nvbios_bit_c_ptr(struct nvkm_bios *bios, u32 field_off)
+/* All four clock table pointers use the BIT C v2 layout. */
+static int
+nvbios_nafll_bit(struct nvkm_bios *bios, struct bit_entry *bit, u32 field)
 {
-	struct bit_entry bit_c;
-
-	if (!bios || bit_entry(bios, 'C', &bit_c))
-		return 0;
-	if (bit_c.length < field_off + 4)
-		return 0;
-	if (!nvbios_range_ok(bios, bit_c.offset + field_off, 4))
-		return 0;
-	return nvbios_rd32(bios, bit_c.offset + field_off);
+	if (!bios || bit_entry(bios, 'C', bit) || bit->version != 2)
+		return -ENOENT;
+	if (bit->length < field + 4 || !nvbios_range_ok(bios, bit->offset, bit->length))
+		return -EINVAL;
+	return 0;
 }
 
 int
 nvbios_vin_parse(struct nvkm_bios *bios, struct nvbios_vin_table *vin)
 {
+	struct bit_entry bit;
 	u32 off, hdr_sz, ent_sz, ent_cnt, vin_cal;
 	u8 ver, flags0, cal_type, i;
+	int ret;
 
 	if (!vin)
 		return -EINVAL;
@@ -88,7 +87,10 @@ nvbios_vin_parse(struct nvkm_bios *bios, struct nvbios_vin_table *vin)
 	if (!bios)
 		return -EINVAL;
 
-	off = nvbios_bit_c_ptr(bios, BIT_C_OFF_VIN_TABLE);
+	ret = nvbios_nafll_bit(bios, &bit, BIT_C_OFF_VIN_TABLE);
+	if (ret)
+		return ret;
+	off = nvbios_rd32(bios, bit.offset + BIT_C_OFF_VIN_TABLE);
 	if (!off)
 		return -ENOENT;
 	if (!nvbios_range_ok(bios, off, VIN_DESC_HDR_V10_MIN_SIZE))
@@ -225,10 +227,12 @@ int
 nvbios_nafll_parse(struct nvkm_bios *bios, struct nvbios_vin_table *vin,
 		   struct nvbios_nafll_table *nafll)
 {
+	struct bit_entry bit;
 	u32 off, hdr_sz, ent_sz, ent_cnt;
 	u32 shared[NVBIOS_VIN_MAX_ENTRIES] = {};
 	u32 ids = 0, masters = 0;
 	u8 ver, i, j;
+	int ret;
 
 	if (!nafll)
 		return -EINVAL;
@@ -237,7 +241,10 @@ nvbios_nafll_parse(struct nvkm_bios *bios, struct nvbios_vin_table *vin,
 	if (!bios || (vin && vin->count > NVBIOS_VIN_MAX_ENTRIES))
 		return -EINVAL;
 
-	off = nvbios_bit_c_ptr(bios, BIT_C_OFF_FLL_TABLE);
+	ret = nvbios_nafll_bit(bios, &bit, BIT_C_OFF_FLL_TABLE);
+	if (ret)
+		return ret;
+	off = nvbios_rd32(bios, bit.offset + BIT_C_OFF_FLL_TABLE);
 	if (!off)
 		return -ENOENT;
 	if (!nvbios_range_ok(bios, off, FLL_DESC_HDR_V10_MIN_SIZE))
@@ -389,13 +396,11 @@ nvbios_nafll_clocks(struct nvkm_bios *bios, struct nvbios_clock_tables *t)
 	struct bit_entry bit;
 	u32 dom, prog, dh, ph;
 	u8 vf_size, vf_count;
+	int ret;
 
-	if (!bios || bit_entry(bios, 'C', &bit) || bit.version != 2)
-		return -ENOENT;
-
-	if (bit.length < BIT_C_OFF_CLOCK_PROGRAMS + 4 ||
-	    !nvbios_range_ok(bios, bit.offset, bit.length))
-		return -EINVAL;
+	ret = nvbios_nafll_bit(bios, &bit, BIT_C_OFF_CLOCK_PROGRAMS);
+	if (ret)
+		return ret;
 	dom = nvbios_rd32(bios, bit.offset + BIT_C_OFF_CLOCK_DOMAINS);
 	prog = nvbios_rd32(bios, bit.offset + BIT_C_OFF_CLOCK_PROGRAMS);
 	if (!nvbios_range_ok(bios, dom, 7) || !nvbios_range_ok(bios, prog, 8))
