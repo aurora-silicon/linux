@@ -60,6 +60,12 @@ def mutate(code, name):
     elif name == "no-failure-retry":
         old = "\t    (!clk->pin_up_failed ||\n\t     ktime_ms_delta(now, clk->pin_up_tick) < GP100_GUARD_POLL_MS))"
         new = "\t    1)"
+    elif name == "skip-pin-stepdown":
+        old = "plan.safe_stepdown && plan.khz < cur_khz"
+        new = "false"
+    elif name == "cache-pin-stepdown":
+        old = "if (ret || plan.safe_stepdown)"
+        new = "if (ret)"
     elif name == "drop-volt-key":
         old = "\t    max_uv == clk->pin_up_max_uv &&"
         new = "\t    1 &&"
@@ -191,7 +197,11 @@ struct nvkm_iccsense {
 };
 static int nvkm_iccsense_read_all(struct nvkm_iccsense *icc) { return icc->reading; }
 struct nvkm_bios { u32 ceiling, fail_uv; };
-struct nvkm_volt { int uv, writes, reads, raise_error, readback; u32 min_uv; bool recover, read_only; };
+struct nvkm_volt {
+	int uv, writes, reads, raise_error, readback, fail_read;
+	u32 min_uv;
+	bool recover, read_only;
+};
 struct nvkm_device {
 	struct nvkm_iccsense *iccsense;
 	struct nvkm_bios *bios;
@@ -211,7 +221,7 @@ static int gp100_bios_therm_policy_rated_c(struct nvkm_bios *bios)
 struct nvkm_clk { struct nvkm_subdev subdev; u32 base_khz; u32 boost_khz; };
 struct gp100_clk {
 	struct nvkm_clk base;
-	bool lost;
+	bool lost, pinned;
 	u32 sppll0_khz;
 	u32 hw_max_khz;
 	u32 base_gpc_khz;
@@ -240,7 +250,7 @@ GUARD_MOCKS = r"""
 #define mutex_lock(lock) ((void)0)
 #define mutex_unlock(lock) ((void)0)
 #define gp100_clk_device_lost(base) (gp100_clk(base)->lost)
-#define gp100_clk_is_pinned(base) false
+#define gp100_clk_is_pinned(base) (gp100_clk(base)->pinned)
 static int nvkm_therm_temp_get(struct nvkm_therm *t)
 {
 	/* Restore cooling between the guard and planner observations. */
@@ -254,7 +264,7 @@ static int nvkm_volt_get(struct nvkm_volt *v)
 {
 	if (v->reads++ && v->recover)
 		v->uv = 1000000;
-	return v->uv;
+	return v->reads == v->fail_read ? -EIO : v->uv;
 }
 #define nvkm_volt_can_set(v) (!(v)->read_only)
 #define nvkm_volt_max_uv(v, temp) 1000000U
@@ -933,6 +943,42 @@ static int run_loop(double g_w_per_c, int secs, double *t_peak, u32 *khz_end)
 	return 0;
 }
 
+static void test_pin_stepdown(void)
+{
+	/* Read 1 is the guard, 2 is planning, 3 is applying the raise. */
+	for (int read = 2; read <= 3; read++) {
+		struct gp100_clk c = mk();
+		struct nvkm_therm t = { .temp = 54 };
+		struct nvkm_volt v = { .uv = 1000000, .fail_read = read };
+		struct nvkm_bios b = { .ceiling = HWMAX };
+		struct nvkm_device dev = { .volt = &v, .bios = &b, .therm = &t };
+		u32 floor = gp100_clk_lowest_opp_khz(SPPLL0);
+
+		c.base.subdev.device = &dev;
+		c.gpc_writable = c.boot_saved = c.reclocked = c.gpcpll_valid = true;
+		c.gpcpll.vco1.max_freq = HWMAX;
+		c.pinned = true;
+		c.cur_src = GP100_SRC_GPCPLL;
+		c.cur_khz = BASE;
+		c.boot_uv = 750000;
+		c.boot_gpc_khz = 1215000;
+		fake_step_ms = 0;
+		gp100_clk_enforce_guard(&c.base);
+		assert(c.cur_khz == floor && c.cur_src == GP100_SRC_SPPLL0);
+		assert(c.pin_up_failed && c.want_khz == TOP_OPP);
+
+		/* The request, temperature and voltage limit stay unchanged. */
+		v.uv = 1000000;
+		fake_now_ms += GP100_GUARD_POLL_MS - 1;
+		gp100_clk_enforce_guard(&c.base);
+		assert(c.cur_khz == floor);
+		fake_now_ms++;
+		gp100_clk_enforce_guard(&c.base);
+		assert(c.cur_khz == TOP_OPP && !c.pin_up_failed);
+	}
+	fake_step_ms = 1000;
+}
+
 static void test_pin_replan(void)
 {
 	struct gp100_clk c = mk();
@@ -1011,6 +1057,7 @@ int main(void)
 	test_zero_power();
 	test_therm_steps();
 	test_therm_rate_limit();
+	test_pin_stepdown();
 	test_pin_replan();
 	test_closed_loop();
 	puts("PASS: all nouveau GP10x boost/thermal host tests");
@@ -1037,6 +1084,8 @@ def main():
                                                "relax-on-dropout", "idle-loses-clamp",
                                                "replan-every-poll",
                                                "no-failure-retry",
+                                               "skip-pin-stepdown",
+                                               "cache-pin-stepdown",
                                                "drop-volt-key",
                                                "ignore-fan-failure",
                                                "forget-thermal-fault",
