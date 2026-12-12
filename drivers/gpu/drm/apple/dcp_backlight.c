@@ -662,13 +662,10 @@ bool dcp_backlight_resend(struct apple_dcp *dcp)
 }
 
 /*
- * For the first present after a firmware 27 power-on. That present comes before DRM's DPMS-on
- * and the backlight core's resume, which clear the DPMS-off, suspend and blank marks only later
- * (backlight_is_blank() counts the core's suspend too), so it would carry level 0. Clear the
- * three marks now: the present carries the panel's level, and the DPMS-on and resume that
- * follow change nothing. The level is marked for this present directly rather than through
- * dcp_backlight_resend(), whose once-a-second budget stays for the firmware's own
- * enable-backlight request after the power-on.
+ * The first firmware 27 present can precede DPMS-on and core resume.
+ * Keep an independent power or framebuffer blank in force. Mark the
+ * level directly so the firmware's later enable-backlight request still
+ * has its once-a-second resend budget.
  * Returns the level the present carries, or a negative error.
  */
 int dcp_backlight_wake_lit(struct apple_dcp *dcp)
@@ -995,29 +992,41 @@ static int dcp_set_brightness(struct backlight_device *bd)
 	unsigned long flags;
 
 	if (READ_ONCE(dcp->quiescing))
-		return -ENODEV;
-	/* A crashed processor discards every present, the level with it. */
-	if (READ_ONCE(dcp->crashed))
-		return -EIO;
+		ret = -ENODEV;
+	else if (READ_ONCE(dcp->crashed))
+		ret = -EIO;
 
 	if (dcp_backlight_active(dcp) || dcp_backlight_desktop(dcp)) {
 		struct dcp_backlight_state *state = &dcp->backlight.state;
+		bool suspended = bd->props.state & BL_CORE_SUSPENDED;
+		bool v27 = dcp->fw_compat == DCP_FIRMWARE_V_27_0;
+		bool blank = backlight_is_blank(bd);
+		bool keep = false;
 		bool fade;
 		u32 old;
 
-		bool suspended = bd->props.state & BL_CORE_SUSPENDED;
-
-		/* macOS keeps the panel's level through a firmware 27 sleep. */
-		if (suspended && READ_ONCE(v27_keep_level) &&
-		    dcp->fw_compat == DCP_FIRMWARE_V_27_0 && pm_suspend_via_firmware())
-			suspended = false;
-		/* Preserve the requested level even while the core forces zero. */
+		/* backlight_is_blank() includes suspend, which v27 handles separately. */
+		if (v27) {
+			blank = bd->props.power != BACKLIGHT_POWER_ON ||
+				(bd->props.state & BL_CORE_FBBLANK);
+			keep = suspended && READ_ONCE(v27_keep_level) && pm_suspend_via_firmware();
+		}
 		spin_lock_irqsave(&dcp->backlight.lock, flags);
 		old = state->target;
-		ret = dcp_bl_request(state, bd->props.brightness,
-				     backlight_is_blank(bd), suspended);
-		/* Keep sysfs in sync with the accepted target. */
+		/* A firmware sleep notification alone must not change the level. */
+		if (!ret && keep && old == bd->props.brightness && state->core_blank == blank) {
+			state->wake_resume_pending = true;
+			spin_unlock_irqrestore(&dcp->backlight.lock, flags);
+			return 0;
+		}
 		if (!ret)
+			ret = dcp_bl_request(state, bd->props.brightness, blank,
+					     suspended && !keep);
+		/* The request cleared the resume marker while suspend was masked. */
+		if (!ret && keep)
+			state->wake_resume_pending = true;
+		/* The core stores a write before calling us. Undo refused v27 writes too. */
+		if (!ret || v27)
 			bd->props.brightness = state->target;
 		/* A new level restarts the fade from the level presented last. */
 		fade = !ret && state->fading && state->target != old;
@@ -1031,6 +1040,9 @@ static int dcp_set_brightness(struct backlight_device *bd)
 			dcp_backlight_kick(dcp);
 		return ret;
 	}
+
+	if (ret)
+		return ret;
 
 	ret = drm_modeset_lock_single_interruptible(&dcp->crtc->base.mutex);
 	if (ret)
