@@ -190,7 +190,8 @@ ASAHI_TESTS = {
                                    'drop-reset-pmc-check',
                                    'drop-enabled-check'), out()),
     'nouveau-surprise-removal-tests.py': [(out(), PASS)]
-        + mutations('--mutation', ('drop-disconnected-cb',
+        + mutations('--mutation', ('drop-disconnected-cb', 'probe-lost-clock',
+                                   'flush-lost-vmm',
                                    'drop-timer-gone-check',
                                    'drop-timer-all-ones',
                                    'drop-sec2-gone-check',

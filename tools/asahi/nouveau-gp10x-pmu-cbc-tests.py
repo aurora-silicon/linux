@@ -404,8 +404,16 @@ static bool nvkm_boolopt(const char *opt, const char *name, bool def)
 	return def;
 }
 
+static bool g_gone;
+static bool nvkm_device_is_gone(struct nvkm_device *d)
+{
+	(void)d;
+	return g_gone;
+}
+
 static u32 nvkm_rd32(struct nvkm_device *d, u32 addr)
 {
+	assert(!g_gone);
 	(void)d;
 	if (addr == 0x17e278)
 		return g_reg_cbc_base;
@@ -447,7 +455,13 @@ static void nvkm_memory_unref(struct nvkm_memory **pm)
 		*pm = NULL;
 	}
 }
-static void nvkm_bar_flush(struct nvkm_bar *b) { if (b) b->flushes++; }
+static void nvkm_bar_flush(struct nvkm_bar *b)
+{
+	if (b)
+		b->flushes++;
+	if (g_mock_rpc_mode == 6)
+		g_gone = true;
+}
 
 static int nvkm_ram_get(struct nvkm_device *d, int type, u8 page, u8 align,
 			u64 size, bool contig, bool back, struct nvkm_memory **pm)
@@ -529,6 +543,7 @@ static int nvkm_pmu_write_cbc_base(struct nvkm_pmu *p, u32 base)
 
 static u32 nvkm_falcon_rd32(struct nvkm_falcon *f, u32 addr)
 {
+	assert(!g_gone);
 	(void)f;
 	if (addr >= 0x4a0 && addr < 0x4b0)
 		return g_flcn_cmdq_head[(addr - 0x4a0) / 4];
@@ -560,6 +575,7 @@ static void gm200_flcn_tracepc(struct nvkm_falcon *f) { (void)f; }
 
 static void nvkm_falcon_wr32(struct nvkm_falcon *f, u32 addr, u32 val)
 {
+	assert(!g_gone);
 	(void)f;
 	if (addr >= 0x4a0 && addr < 0x4b0) {
 		u32 idx = (addr - 0x4a0) / 4;
@@ -809,6 +825,10 @@ static void test_pmu_fbq_rpc(void)
 	g_mock_rpc_mode = 1;
 	g_mock_rpc_reply_status = 0;
 	g_mock_rpc_reply_extra = 42000;
+	g_gone = true;
+	assert(gp102_pmu_rpc(&pmu.base, NV_PMU_UNIT_ACR, &rpc, sizeof(rpc)) == -ENODEV);
+	assert(!pmu.rpc_mutex.locked && !bar.flushes);
+	g_gone = false;
 	assert(gp102_pmu_rpc(&pmu.base, NV_PMU_UNIT_ACR, &rpc, sizeof(rpc)) == 0);
 	assert(rpc.hdr.flcn_status == 0);
 	assert(rpc.hdr.exec_time_pmu_ns == 42000);
@@ -838,6 +858,13 @@ static void test_pmu_fbq_rpc(void)
 	assert(gp102_pmu_rpc(&pmu.base, NV_PMU_UNIT_ACR, &rpc, sizeof(rpc)) == 0);
 	assert(rpc.hdr.exec_time_pmu_ns == 99000);
 	assert(g_flcn_msgq_tail == g_flcn_msgq_head);
+
+	/* Loss detected by the BAR flush must prevent ringing the doorbell. */
+	u32 head = g_flcn_cmdq_head[1];
+	g_mock_rpc_mode = 6;
+	assert(gp102_pmu_rpc(&pmu.base, NV_PMU_UNIT_ACR, &rpc, sizeof(rpc)) == -ENODEV);
+	assert(!pmu.rpc_mutex.locked && g_gone && g_flcn_cmdq_head[1] == head);
+	g_gone = false;
 
 	free(ss.buf);
 }

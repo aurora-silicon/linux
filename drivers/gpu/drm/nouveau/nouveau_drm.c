@@ -624,6 +624,9 @@ nouveau_drm_device_fini(struct nouveau_drm *drm)
 	nouveau_hwmon_fini(dev);
 	nouveau_debugfs_fini(drm);
 
+	/* The power guard may use the PMU surface while fences unmap BARs. */
+	gp100_clk_quiesce(drm->nvkm->clk);
+
 	if (dev->mode_config.num_crtc)
 		nouveau_display_fini(dev, false, false);
 	nouveau_display_destroy(dev);
@@ -958,9 +961,8 @@ nouveau_drm_remove(struct pci_dev *pdev)
 {
 	struct nouveau_drm *drm = pci_get_drvdata(pdev);
 
-	if (drm && drm->nvkm &&
-	    (pci_dev_is_disconnected(pdev) ||
-	     nvkm_rd32(drm->nvkm, 0x000000) == 0xffffffff))
+	if (drm && !nvkm_device_is_gone(drm->nvkm) &&
+	    nvkm_rd32(drm->nvkm, 0x000000) == 0xffffffff)
 		nvkm_device_mark_gone(drm->nvkm);
 
 	/* revert our workaround */

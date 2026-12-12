@@ -51,6 +51,14 @@ def build_source(mutation: str | None) -> str:
     if fini.index("nouveau_cli_fini(cli)") > fini.index("nouveau_ttm_fini(drm)"):
         raise RuntimeError("client UVMM outlives TTM")
 
+    if fini.index("gp100_clk_quiesce") > fini.index("nouveau_accel_fini"):
+        raise RuntimeError("clock polling survives fence teardown")
+    subdev = DRM_C.parent / "nvkm/subdev"
+    clk_c = (subdev / "clk/gp100.c").read_text()
+    fn_lost = extract_function(clk_c, "gp100_clk_device_lost")
+    fn_stop = extract_function(clk_c, "gp100_clk_stop_polling")
+    fn_quiesce = extract_function(clk_c, "gp100_clk_quiesce")
+    fn_flush = extract_function((subdev / "mmu/vmm.c").read_text(), "nvkm_vmm_flush")
     fn_mark = extract_function(dev_h, "nvkm_device_mark_gone")
     fn_gone = extract_function(dev_h, "nvkm_device_is_gone")
     fn_intr = extract_function(intr_c, "nvkm_intr")
@@ -78,6 +86,10 @@ def build_source(mutation: str | None) -> str:
             "if (device->func && device->func->disconnected &&\n\t    device->func->disconnected(device)) {",
             "if (0) {",
         )
+    elif mutation == "probe-lost-clock":
+        fn_lost = fn_lost.replace("!nvkm_device_is_gone(base->subdev.device) &&", "")
+    elif mutation == "flush-lost-vmm":
+        fn_flush = fn_flush.replace("!nvkm_device_is_gone(it->vmm->mmu->subdev.device)", "true")
     elif mutation == "drop-timer-gone-check":
         fn_wait = fn_wait.replace("if (nvkm_device_is_gone(device))\n\t\treturn -ENODEV;", "")
     elif mutation == "drop-timer-all-ones":
@@ -717,6 +729,49 @@ static const struct nvkm_device_func mock_func = {{
 
 {fn_gone}
 
+#define nvkm_warn nvkm_debug
+#define gp100_clk(base) container_of(base, struct gp100_clk, core)
+static const int gp100_clk;
+struct nvkm_clk {{ struct nvkm_subdev subdev; const int *func; }};
+struct gp100_clk {{
+	struct nvkm_clk core;
+	atomic_t lost;
+	bool guard_active, guard_work, devfreq;
+}};
+static int atomic_xchg(atomic_t *a, int v)
+{{
+	int old = a->v;
+	a->v = v;
+	return old;
+}}
+static void gp100_devfreq_fini(struct nvkm_clk *base, bool *running)
+{{
+	(void)base;
+	*running = false;
+}}
+static void cancel_delayed_work_sync(bool *work) {{ *work = false; }}
+#define NVKM_VMM_LEVELS_MAX 8
+#define TRA(...) do {{}} while (0)
+struct nvkm_vmm;
+struct nvkm_vmm_func {{ void (*flush)(struct nvkm_vmm *, int); }};
+struct nvkm_mmu {{ struct nvkm_subdev subdev; }};
+struct nvkm_vmm {{ struct nvkm_mmu *mmu; const struct nvkm_vmm_func *func; }};
+struct nvkm_vmm_iter {{ struct nvkm_vmm *vmm; int flush; }};
+static int flushes;
+static void test_flush(struct nvkm_vmm *vmm, int level)
+{{
+	assert(!vmm->mmu->subdev.device->gone && level == 1);
+	flushes++;
+}}
+
+{fn_lost}
+
+{fn_stop}
+
+{fn_quiesce}
+
+{fn_flush}
+
 {fn_intr}
 
 {fn_wait}
@@ -754,6 +809,38 @@ int main(void)
 		.ptimer = 1000,
 		.pci_disc = false,
 	}};
+	/* Drain only this clock implementation and never probe a known loss. */
+	struct nvkm_device card = dev;
+	struct gp100_clk clk = {{
+		.core.subdev.device = &card,
+		.guard_active = true, .guard_work = true, .devfreq = true,
+	}};
+	struct nvkm_mmu mmu = {{ .subdev.device = &card }};
+	struct nvkm_vmm_func ops = {{ .flush = test_flush }};
+	struct nvkm_vmm vmm = {{ .mmu = &mmu, .func = &ops }};
+	struct nvkm_vmm_iter it = {{ .vmm = &vmm, .flush = 1 }};
+
+	gp100_clk_quiesce(NULL);
+	gp100_clk_quiesce(&clk.core);
+	assert(clk.guard_work && clk.guard_active && clk.devfreq);
+	clk.core.func = &gp100_clk;
+	assert(!gp100_clk_device_lost(&clk.core) && card.boot0_reads == 1);
+	nvkm_vmm_flush(&it);
+	assert(flushes == 1 && it.flush == NVKM_VMM_LEVELS_MAX);
+	card.gone = true;
+	assert(gp100_clk_device_lost(&clk.core) && card.boot0_reads == 1);
+	assert(!clk.guard_active && clk.lost.v);
+	it.flush = 1;
+	nvkm_vmm_flush(&it);
+	assert(flushes == 1 && it.flush == NVKM_VMM_LEVELS_MAX);
+	gp100_clk_quiesce(&clk.core);
+	gp100_clk_quiesce(&clk.core);
+	assert(!clk.guard_work && !clk.guard_active && !clk.devfreq);
+	card.gone = false;
+	card.boot0 = ~0U;
+	clk.lost.v = 0;
+	assert(gp100_clk_device_lost(&clk.core) && card.gone);
+
 	struct nvkm_timer tmr = {{ .subdev = {{ .device = &dev }} }};
 	struct nvkm_timer_wait w = {{ .tmr = &tmr, .limit = 5000 }};
 
@@ -1029,6 +1116,8 @@ def main() -> int:
         "--mutation",
         choices=[
             "drop-disconnected-cb",
+            "probe-lost-clock",
+            "flush-lost-vmm",
             "drop-timer-gone-check",
             "drop-timer-all-ones",
             "drop-sec2-gone-check",
