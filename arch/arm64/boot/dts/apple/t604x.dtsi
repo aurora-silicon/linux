@@ -1045,7 +1045,7 @@
 		compatible = "apple,t6041-aic3", "apple,t8122-aic3";
 		#interrupt-cells = <3>;
 		interrupt-controller;
-		reg = <0x5 0x02400000 0x0 0x184000>,
+		reg = <0x5 0x02400000 0x0 0x1cc000>,
 		      <0x5 0x02440000 0x0 0x4>;
 		reg-names = "core", "event";
 	};
