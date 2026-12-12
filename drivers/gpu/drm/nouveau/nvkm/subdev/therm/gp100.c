@@ -116,32 +116,25 @@ gp100_fan_probe_ownership(struct gp100_therm *gt)
 		u32 divs = div_reg & GP100_FAN_PWM_MASK;
 		u32 cur_duty = duty_reg & GP100_FAN_PWM_MASK;
 		struct dcb_gpio_func func;
-		bool inverted = false;
+		bool inverted;
 		u32 test_duty, rb;
 
-		if (div_reg == 0xffffffff || duty_reg == 0xffffffff || !divs) {
-			reason = "PWM controller unavailable, using firmware curve";
+		if (div_reg == 0xffffffff || duty_reg == 0xffffffff ||
+		    !divs || cur_duty > divs) {
+			WRITE_ONCE(gt->fan_degraded, true);
+			reason = "PWM controller unavailable";
+		} else if (!device->gpio ||
+			   nvkm_gpio_find(device->gpio, 0, DCB_GPIO_FAN, 0xff, &func)) {
+			WRITE_ONCE(gt->fan_degraded, true);
+			reason = "unknown fan PWM polarity";
 		} else {
-			if (!nvkm_gpio_find(device->gpio, 0, DCB_GPIO_FAN,
-					    0xff, &func))
-				inverted = !!(func.log[0] & 1);
-
-			/*
-			 * Safe non-decreasing write-verify probe: step slightly
-			 * toward higher fan speed, verify readback, and restore
-			 * immediately so the fan is never slowed or stalled.
-			 */
-			if (inverted)
-				test_duty = cur_duty >= 10 ? cur_duty - 10 :
-					    min(divs, cur_duty + 10);
-			else
-				test_duty = cur_duty + 10 <= divs ?
-					    cur_duty + 10 :
-					    (cur_duty >= 10 ? cur_duty - 10 : 0);
-
-			if (test_duty == cur_duty) {
-				reason = "PWM range too narrow to probe, using firmware curve";
+			/* Probe one count toward higher speed, never lower. */
+			inverted = !!(func.log[0] & 1);
+			if (cur_duty == (inverted ? 0 : divs)) {
+				WRITE_ONCE(gt->fan_degraded, true);
+				reason = "cannot probe PWM at full duty";
 			} else {
+				test_duty = inverted ? cur_duty - 1 : cur_duty + 1;
 				nvkm_wr32(device, GP100_FAN_PWM_DUTY,
 					  test_duty | GP100_FAN_PWM_TRIGGER);
 				rb = nvkm_rd32(device, GP100_FAN_PWM_DUTY);

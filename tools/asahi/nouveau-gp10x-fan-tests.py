@@ -71,6 +71,10 @@ def build_source(mutation: str | None) -> str:
         new = "else if (0 && !(cpuctl & GP100_PMU_FALCON_CPUCTL_HALTED)) {"
         assert old in gp100_code, "mutation target missing"
         gp100_code = gp100_code.replace(old, new, 1)
+    elif mutation == "reverse-probe":
+        old = "inverted ? cur_duty - 1 : cur_duty + 1"
+        assert old in gp100_code
+        gp100_code = gp100_code.replace(old, "inverted ? cur_duty + 1 : cur_duty - 1", 1)
     elif mutation is not None:
         raise ValueError(f"unknown mutation: {mutation}")
 
@@ -142,6 +146,7 @@ struct mock_mmio {
 	u32 reg_pwm_act_duty;
 	bool pwm_write_locked;
 	int pwm_writes;
+	u32 first_duty;
 };
 
 struct nvkm_device {
@@ -270,7 +275,8 @@ static void nvkm_wr32(struct nvkm_device *dev, u32 addr, u32 val)
 			dev->mmio.reg_pwm_act_div = val & 0x1fff;
 		}
 	} else if (addr == 0x10eb14) {
-		dev->mmio.pwm_writes++;
+		if (!dev->mmio.pwm_writes++)
+			dev->mmio.first_duty = val & 0x1fff;
 		if (!dev->mmio.pwm_write_locked) {
 			dev->mmio.reg_pwm_duty = val & 0x1fff;
 			dev->mmio.reg_pwm_act_duty = val & 0x1fff;
@@ -490,6 +496,33 @@ static void test_ownership_probe_and_safe_fallback(void)
 	assert(gp100_fan_pwm_set(&gt.base, 16, 1000, 300) == -EACCES);
 	assert(gp100_therm_fan_hw_controlled(&gt.base) == true);
 	assert(gp100_therm_fan_degraded(&gt.base) == true);
+
+	/* Neither polarity may reduce cooling, including at the endpoint. */
+	for (int inverted = 0; inverted < 2; inverted++) {
+		init_mock_therm(&gt, &dev, &gpio, &fan, 0x10, false);
+		gpio.fan_func.log[0] = inverted;
+		dev.mmio.reg_pwm_div = 1000;
+		dev.mmio.reg_pwm_duty = inverted ? 1 : 999;
+		assert(!gp100_therm_fan_degraded(&gt.base));
+		assert(dev.mmio.first_duty == (inverted ? 0 : 1000));
+		assert(dev.mmio.reg_pwm_duty == (inverted ? 1 : 999));
+
+		init_mock_therm(&gt, &dev, &gpio, &fan, 0x10, false);
+		gpio.fan_func.log[0] = inverted;
+		dev.mmio.reg_pwm_div = 1000;
+		dev.mmio.reg_pwm_duty = inverted ? 0 : 1000;
+		assert(gp100_therm_fan_degraded(&gt.base));
+		assert(!dev.mmio.pwm_writes);
+	}
+
+	init_mock_therm(&gt, &dev, &gpio, &fan, 0x10, false);
+	gpio.has_fan = false;
+	assert(gp100_therm_fan_degraded(&gt.base));
+	assert(!dev.mmio.pwm_writes);
+	init_mock_therm(&gt, &dev, &gpio, &fan, 0x10, false);
+	dev.mmio.reg_pwm_div = 0;
+	assert(gp100_therm_fan_degraded(&gt.base));
+	assert(!dev.mmio.pwm_writes);
 
 	/* Lost GPU (0xffffffff) returns -ENODEV on temp and PWM reads */
 	dev.mmio.reg_tsensor = 0xffffffff;

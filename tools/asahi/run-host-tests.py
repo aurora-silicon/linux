@@ -126,7 +126,7 @@ ASAHI_TESTS = {
     'nouveau-gp10x-fan-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-hysteresis-deadband',
                                    'drop-sensor-err-failsafe',
-                                   'drop-pmu-active-fallback'), out()),
+                                   'drop-pmu-active-fallback', 'reverse-probe'), out()),
     'nouveau-gp10x-boost-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('react-only-at-limit', 'drop-recovery',
                                    'sustained-at-base', 'step-while-idle',
