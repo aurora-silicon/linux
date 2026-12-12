@@ -1012,6 +1012,65 @@ static void atcphy_test_legacy_live_lock(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, atcphy->pipe_pending);
 }
 
+struct atcphy_test_live_lock {
+	unsigned int requests;
+	int ret;
+};
+
+static int atcphy_test_live_lock_stub(struct apple_atcphy *atcphy)
+{
+	struct atcphy_test_live_lock *lock = kunit_get_current_test()->priv;
+
+	lock->requests++;
+	return lock->ret;
+}
+
+/*
+ * Base M1 parks a live USB3 PIPE under its own held lock. A refused lock
+ * leaves the PIPE on USB3 with the link-detect overrides put back; an
+ * acknowledged one moves it to the dummy PHY and owes USB3 a retry.
+ */
+static void atcphy_test_t8103_live_lock(struct kunit *test)
+{
+	struct apple_atcphy *atcphy = atcphy_test_alloc_dev(test, false);
+	struct atcphy_test_live_lock lock = { .ret = -ETIMEDOUT };
+	const u32 overrides = BIT(7);
+	const u32 values = BIT(7) | PIPEHANDLER_OVERRIDE_VAL_RXDETECT0;
+	void __iomem *pipe;
+
+	mutex_init(&atcphy->lock);
+	atcphy_test_fake_regs(test, atcphy);
+	pipe = atcphy->regs.pipehandler;
+	atcphy->host_active = true;
+	atcphy->t8103_usb3_workaround = true;
+	writel(overrides, pipe + PIPEHANDLER_OVERRIDE);
+	writel(values, pipe + PIPEHANDLER_OVERRIDE_VALUES);
+	test->priv = &lock;
+	kunit_activate_static_stub(test, atcphy_pipehandler_lock_live, atcphy_test_live_lock_stub);
+
+	scoped_guard(mutex, &atcphy->lock)
+		KUNIT_EXPECT_EQ(test, atcphy_park_pipehandler(atcphy, false), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, lock.requests, 1U);
+	KUNIT_EXPECT_EQ(test, atcphy->pipe_state, ATCPHY_PIPEHANDLER_STATE_USB3);
+	KUNIT_EXPECT_FALSE(test, atcphy->t8103_dummy_pending);
+	KUNIT_EXPECT_EQ(test, readl(pipe + PIPEHANDLER_OVERRIDE), overrides);
+	KUNIT_EXPECT_EQ(test, readl(pipe + PIPEHANDLER_OVERRIDE_VALUES), values);
+
+	lock.ret = 0;
+	scoped_guard(mutex, &atcphy->lock)
+		KUNIT_EXPECT_EQ(test, atcphy_park_pipehandler(atcphy, false), 0);
+	KUNIT_EXPECT_EQ(test, lock.requests, 2U);
+	KUNIT_EXPECT_EQ(test, atcphy->pipe_state, ATCPHY_PIPEHANDLER_STATE_DUMMY);
+	KUNIT_EXPECT_EQ(test, readl(pipe + PIPEHANDLER_MUX_CTRL),
+			(u32)(FIELD_PREP(PIPEHANDLER_MUX_CTRL_DATA_T8103,
+					 PIPEHANDLER_MUX_CTRL_DATA_DUMMY) |
+			      FIELD_PREP(PIPEHANDLER_MUX_CTRL_CLK_T8103,
+					 PIPEHANDLER_MUX_CTRL_CLK_DUMMY)));
+	KUNIT_EXPECT_FALSE(test, atcphy->t8103_dummy_pending);
+	KUNIT_EXPECT_TRUE(test, atcphy->t8103_usb3_retry);
+	KUNIT_EXPECT_FALSE(test, atcphy->pipe_pending);
+}
+
 /* A SuperSpeed problem does not keep the host behind a fixed hub from starting */
 static void atcphy_test_host_start_without_usb3(struct kunit *test)
 {
@@ -2180,6 +2239,7 @@ static struct kunit_case atcphy_mux_test_cases[] = {
 	KUNIT_CASE(atcphy_test_legacy_stopped_power_off),
 	KUNIT_CASE(atcphy_test_legacy_stopped_reset),
 	KUNIT_CASE(atcphy_test_legacy_live_lock),
+	KUNIT_CASE(atcphy_test_t8103_live_lock),
 	KUNIT_CASE(atcphy_test_host_start_without_usb3),
 	KUNIT_CASE(atcphy_test_host_start_pipe_retry),
 	KUNIT_CASE(atcphy_test_sleep_ss_up_mode_changed),
