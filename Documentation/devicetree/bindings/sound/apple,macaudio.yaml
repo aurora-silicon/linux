@@ -46,13 +46,16 @@ properties:
               - apple,j623-macaudio-jack
               - apple,j624-macaudio-jack
               - apple,j700-macaudio
+              - apple,j704-macaudio
               - apple,j713-macaudio
               - apple,j713-macaudio-jack
               - apple,j714-macaudio
               - apple,j715-macaudio
               - apple,j715-macaudio-jack
+              - apple,j716-macaudio
               - apple,j773-macaudio
               - apple,j773-macaudio-jack
+              - apple,j773g-macaudio
               - apple,j813-macaudio
               - apple,j815-macaudio
               - apple,j873-macaudio
