@@ -3996,6 +3996,18 @@ impl platform::Driver for AopDriver {
         info: Option<&'bound Self::IdInfo>,
     ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
         let matched: &'static AopHwConfig = info.ok_or(ENODEV)?;
+
+        // OF lists all children. Its fwnode iterator lists only available
+        // ones. Do not start the coprocessor when the board has explicitly
+        // disabled every service. A tree without any service descriptions
+        // still gets normal firmware discovery.
+        let dev = pdev.as_ref();
+        if dev.of_node().is_some_and(|n| n.children().next().is_some())
+            && dev.fwnode().is_some_and(|n| n.children().next().is_none())
+        {
+            return Err(ENODEV);
+        }
+
         let cfg = matched.for_regions(AopData::has_fw_regions(pdev.as_ref()));
         if !core::ptr::eq(cfg, matched) {
             dev_info!(
