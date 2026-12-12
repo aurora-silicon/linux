@@ -2886,9 +2886,9 @@ static bool apple_typec_port_scaling_supported(struct platform_device **dcp,
 
 /*
  * Create a connector per physical Type-C port and attach it to every
- * pipeline that can drive it. The M2 Pro/Max laptops append a second
- * connector per port for a dock's second DP tunnel, preserving primary
- * connector names. T6050 instead exposes one connector per port/pipeline
+ * pipeline that can drive it. Append the second tunnel connector
+ * after the primary connectors, even when the two inputs take turns
+ * using one pipeline. T6050 instead exposes one connector per port/pipeline
  * pair: tunnel allocation chooses which connector is connected, without
  * changing any encoder's advertised CRTC mask after registration. Pairs
  * whose route carries DP tunnels only come last, so adding such a route
@@ -2900,7 +2900,8 @@ static int apple_probe_typec_ports(struct drm_device *drm,
 {
 	unsigned int n, nr_ports = dcp_typec_nr_ports();
 	bool fixed = dcp_typec_fixed_crtcs();
-	unsigned int slots = fixed ? num_dcp : (dcp_typec_dual_stream() ? 2 : 1);
+	bool dual = !fixed && dcp_typec_dual_stream();
+	unsigned int slots = fixed ? num_dcp : 2;
 	/*
 	 * Connectors are created in passes, by connector group; on T6050, in a
 	 * group, the tunnel-only port/pipeline pairs after the others.
@@ -2908,10 +2909,6 @@ static int apple_probe_typec_ports(struct drm_device *drm,
 	unsigned int passes = dcp_typec_nr_passes();
 	int i, ret;
 
-	/* Keep the existing physical-port connector numbers stable. On the
-	 * M2 Pro/Max laptops, append one more connector per port for a second
-	 * USB4 DP tunnel.
-	 */
 	for (n = 0; n < passes * nr_ports * slots; n++) {
 		unsigned int pass = n / (nr_ports * slots);
 		unsigned int idx = n % (nr_ports * slots);
@@ -2922,6 +2919,9 @@ static int apple_probe_typec_ports(struct drm_device *drm,
 		bool secondary = idx >= nr_ports;
 		char port[16];
 		u32 mask = 0;
+
+		if (secondary && !fixed && !dual && !dcp_typec_port_has_alternate(port_idx))
+			continue;
 
 		/* Only a failed T8122 dcpext could drive it: no connector. */
 		if (dcp_typec_port_unusable(port_idx)) {
