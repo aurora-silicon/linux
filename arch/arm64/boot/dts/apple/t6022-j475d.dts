@@ -273,6 +273,23 @@
 	label = "USB-C Front Left";
 };
 
+/* Reuse the other five ports' T8110 DART settings on the fourth rear port. */
+&apciec3_dart {
+#include "t602x-pciec-dart-tunables.dtsi"
+};
+
+&apciec3 {
+	apple,pciec-kernel-init;
+};
+
+&apciec0_die1 {
+	apple,pciec-kernel-init;
+};
+
+&apciec1_die1 {
+	apple,pciec-kernel-init;
+};
+
 #include "hwmon-fan-dual.dtsi"
 
 /* The J475d ADT lists only acio4/apciec4 and acio5/apciec5 on die 1. */
