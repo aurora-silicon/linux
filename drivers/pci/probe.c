@@ -2202,6 +2202,139 @@ int pci_setup_device(struct pci_dev *dev)
 	return 0;
 }
 
+/* Performance policy: set the MRRS to the device's MPS, or the largest below. */
+static void pcie_set_mrrs_to_mps(struct pci_dev *dev)
+{
+	int rc, mrrs;
+
+	/*
+	 * For max performance, the MRRS must be set to the largest supported
+	 * value.  However, it cannot be configured larger than the MPS the
+	 * device or the bus can support, which the caller has already set.
+	 */
+	mrrs = pcie_get_mps(dev);
+
+	/*
+	 * MRRS is a R/W register.  Invalid values can be written, but a
+	 * subsequent read will verify if the value is acceptable or not.
+	 * If the MRRS value provided is not acceptable (e.g., too large),
+	 * shrink the value until it is acceptable to the HW.  A write that
+	 * completes but leaves the field unchanged was not accepted either.
+	 */
+	while (mrrs != pcie_get_readrq(dev) && mrrs >= 128) {
+		rc = pcie_set_readrq(dev, mrrs);
+		if (!rc && pcie_get_readrq(dev) == mrrs)
+			break;
+
+		pci_warn(dev, "Failed attempting to set the MRRS\n");
+		mrrs /= 2;
+	}
+
+	if (mrrs < 128)
+		pci_err(dev, "MRRS was unable to be configured with a safe value.  If problems are experienced, try running with pci=pcie_bus_safe\n");
+}
+
+/*
+ * Peer-to-peer traffic is routed by the switches of a hierarchy: everything
+ * below the Downstream Ports of its topmost switch can exchange TLPs without
+ * passing through the Root Port, so a receiver there must accept the largest
+ * payload any of its peers sends.  Return the Upstream Port of that switch,
+ * or NULL when @dev is not below one.
+ */
+static struct pci_dev *pcie_peer_domain(struct pci_dev *dev)
+{
+	struct pci_dev *bridge, *usp = NULL;
+
+	for (bridge = pci_upstream_bridge(dev); bridge;
+	     bridge = pci_upstream_bridge(bridge)) {
+		if (!pci_is_pcie(bridge))
+			break;
+		if (pci_pcie_type(bridge) == PCI_EXP_TYPE_DOWNSTREAM &&
+		    pci_upstream_bridge(bridge))
+			usp = pci_upstream_bridge(bridge);
+	}
+
+	return usp;
+}
+
+struct pcie_peer_mps {
+	struct pci_bus *dsp_bus;	/* the domain's Downstream Ports */
+	int mps;			/* smallest MPS in the domain */
+	int lower;			/* when set, lower the domain to it */
+	bool apply;			/* lower, or only look for drivers */
+	bool bound;			/* a member above @lower has a driver */
+};
+
+static int pcie_peer_mps_walk(struct pci_dev *dev, void *data)
+{
+	struct pcie_peer_mps *p = data;
+	int mps;
+
+	if (dev->bus == p->dsp_bus || !pci_is_pcie(dev) || dev->is_virtfn)
+		return 0;
+
+	mps = pcie_get_mps(dev);
+	if (!p->lower) {
+		p->mps = min(p->mps, mps);
+		return 0;
+	}
+
+	if (mps <= p->lower)
+		return 0;
+	if (!p->apply) {
+		if (dev->dev.driver)
+			p->bound = true;
+		return 0;
+	}
+	if (!pcie_set_mps(dev, p->lower))
+		pcie_set_mrrs_to_mps(dev);
+	return 0;
+}
+
+/*
+ * Keep one MPS across a peer-to-peer domain under the performance policy.
+ * Devices are added top-down, so the domain's members other than @dev are
+ * already configured: @dev takes their common MPS when it supports it,
+ * otherwise they come down to its MPS, unless one of those has a driver.
+ */
+static int pcie_peer_domain_mps(struct pci_dev *dev, int mps)
+{
+	struct pci_dev *usp = pcie_peer_domain(dev);
+	struct pcie_peer_mps p;
+
+	if (!usp || !usp->subordinate)
+		return mps;
+
+	p = (struct pcie_peer_mps) { .dsp_bus = usp->subordinate, .mps = 4096 };
+	pci_walk_bus(usp->subordinate, pcie_peer_mps_walk, &p);
+	if (mps <= p.mps) {
+		if (mps < p.mps) {
+			/*
+			 * A bound driver may have traffic in flight: leave
+			 * the domain as it is rather than change its MPS or
+			 * the MPS of a port above it.  A port bound to
+			 * portdrv counts as bound, so a nested switch keeps
+			 * the domain as it is even with no endpoint driver.
+			 * The check and the lowering are two walks without
+			 * the device locks: a driver that binds between them
+			 * (a module loaded during a hot-plug scan) can still
+			 * see its MPS lowered.
+			 */
+			p.lower = mps;
+			pci_walk_bus(usp->subordinate, pcie_peer_mps_walk, &p);
+			p.apply = !p.bound;
+			if (p.apply)
+				pci_walk_bus(usp->subordinate, pcie_peer_mps_walk, &p);
+			else
+				pci_warn(dev, "Max Payload Size %d, but peers below %s with a driver (or port service) bound keep a larger one; peer-to-peer TLPs to this device may be malformed\n",
+					 mps, pci_name(usp));
+		}
+		return mps;
+	}
+
+	return p.mps;
+}
+
 static void pci_configure_mps(struct pci_dev *dev)
 {
 	struct pci_dev *bridge = pci_upstream_bridge(dev);
@@ -2228,6 +2361,30 @@ static void pci_configure_mps(struct pci_dev *dev)
 			pci_warn(dev, "can't set Max Payload Size to %d; if necessary, use \"pci=pcie_bus_safe\" and report a bug\n",
 				 mps);
 		}
+		return;
+	}
+
+	/*
+	 * A host bridge that asked for the "performance" policy gets it here,
+	 * as each device is added. Bridges are added before the devices below
+	 * them, so a Root Port runs its own maximum, every other device the
+	 * smaller of its maximum and its upstream port's MPS, except that
+	 * devices that can reach each other through a switch share one MPS
+	 * (pcie_peer_domain_mps()), and the MRRS is set to the MPS
+	 * (pcie_set_readrq() keeps it at most that).
+	 */
+	if (pci_host_mps_performance(dev->bus)) {
+		mps = 128 << dev->pcie_mpss;
+		if (bridge && pci_is_pcie(bridge) &&
+		    pci_pcie_type(dev) != PCI_EXP_TYPE_ROOT_PORT)
+			mps = min(mps, pcie_get_mps(bridge));
+		mps = pcie_peer_domain_mps(dev, mps);
+		rc = pcie_set_mps(dev, mps);
+		if (rc) {
+			pci_warn(dev, "can't set Max Payload Size to %d\n", mps);
+			return;
+		}
+		pcie_set_mrrs_to_mps(dev);
 		return;
 	}
 
@@ -2968,8 +3125,6 @@ static void pcie_write_mps(struct pci_dev *dev, int mps)
 
 static void pcie_write_mrrs(struct pci_dev *dev)
 {
-	int rc, mrrs;
-
 	/*
 	 * In the "safe" case, do not configure the MRRS.  There appear to be
 	 * issues with setting MRRS to 0 on a number of devices.
@@ -2977,31 +3132,7 @@ static void pcie_write_mrrs(struct pci_dev *dev)
 	if (pcie_bus_config != PCIE_BUS_PERFORMANCE)
 		return;
 
-	/*
-	 * For max performance, the MRRS must be set to the largest supported
-	 * value.  However, it cannot be configured larger than the MPS the
-	 * device or the bus can support.  This should already be properly
-	 * configured by a prior call to pcie_write_mps().
-	 */
-	mrrs = pcie_get_mps(dev);
-
-	/*
-	 * MRRS is a R/W register.  Invalid values can be written, but a
-	 * subsequent read will verify if the value is acceptable or not.
-	 * If the MRRS value provided is not acceptable (e.g., too large),
-	 * shrink the value until it is acceptable to the HW.
-	 */
-	while (mrrs != pcie_get_readrq(dev) && mrrs >= 128) {
-		rc = pcie_set_readrq(dev, mrrs);
-		if (!rc)
-			break;
-
-		pci_warn(dev, "Failed attempting to set the MRRS\n");
-		mrrs /= 2;
-	}
-
-	if (mrrs < 128)
-		pci_err(dev, "MRRS was unable to be configured with a safe value.  If problems are experienced, try running with pci=pcie_bus_safe\n");
+	pcie_set_mrrs_to_mps(dev);
 }
 
 static int pcie_bus_configure_set(struct pci_dev *dev, void *data)

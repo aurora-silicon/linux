@@ -7166,6 +7166,17 @@ static int apple_pcie_host_init(struct platform_device *pdev, struct pci_host_br
 
 	if (pcie->hw->adopt_link)
 		bridge->no_reassign_bus = true;
+	/*
+	 * A tunnel root port leaves reset with a 128-byte MPS and every device
+	 * behind it would copy that. Let each hop run the largest payload it
+	 * and its upstream port support. On rows with mps_timers the root
+	 * port's link timers follow its MPS (apple_pcie_config_write()).
+	 * Display endpoints on rows with egpu_max_mrrs then get their MRRS
+	 * lowered further by the add notifier (apple_pcie_tunnel_tune_egpu()),
+	 * which runs after pci_configure_mps() set it to the MPS.
+	 */
+	if (pcie->hw->tunneled)
+		bridge->mps_performance = true;
 
 	ret = pci_host_common_init(pdev, bridge, &apple_pcie_cfg_ecam_ops);
 	if (!ret) {

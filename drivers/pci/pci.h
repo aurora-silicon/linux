@@ -16,6 +16,8 @@ struct pcie_tlp_log;
 
 #define MAX_NR_LANES 16
 
+bool pci_host_mps_performance(struct pci_bus *bus);
+
 #define PCI_FIND_CAP_TTL	48
 
 #define PCI_VSEC_ID_INTEL_TBT	0x1234	/* Thunderbolt */
