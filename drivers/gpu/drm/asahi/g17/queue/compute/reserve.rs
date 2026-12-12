@@ -8,8 +8,8 @@
 //! publication takes from here and never allocates. A fresh queue also takes a [`Kit`] from here.
 //!
 //! The spares are behind their own lock ([`Reserve`]), so backing a queue gives back returns to
-//! them off the device mutex, once its client views are gone: the same pages and ring map at the
-//! same client addresses again.
+//! them off the device mutex. Each set keeps its original client views, so a queue of the same
+//! owner can take it back without mapping while its output fence is live.
 //!
 //! [`Kit`]: super::Kit
 
@@ -144,7 +144,7 @@ impl<P: Capacity, R, K> Spares<P, R, K> {
 }
 
 /// The spares of one owner.
-pub(crate) type OwnerSpares = Spares<crate::g17::freelist::Pages, super::DescriptorRing, super::Kit>;
+pub(crate) type OwnerSpares = Spares<crate::g17::freelist::ComputePages, super::DescriptorRing, super::Kit>;
 
 impl Reserve {
     /// The spares. Taken under the device mutex too; nothing takes the device mutex under it.
@@ -152,15 +152,15 @@ impl Reserve {
         self.spares.lock()
     }
 
-    /// Keeps pages and a ring a queue gave back, off the device mutex and after their client
-    /// views are gone ([`super::Vacated`]), and wakes a publication that waits for them. Writing
+    /// Keeps a queue's pages and ring, with their owner-specific views, off the device
+    /// mutex ([`super::Vacated`]) and wakes a publication that waits for them. Writing
     /// the pages' tables again allocates nothing and repeats only the checks these pages passed
     /// when first written, so it cannot fail. If it did, the pages are freed with a warning: a
     /// publication waiting for them would wait out its admission deadline, and the owner's next
     /// SUBMIT, finding it lacks pages, provisions.
     pub(crate) fn give_back(
         &self,
-        pages: Option<crate::g17::freelist::Pages>,
+        pages: Option<crate::g17::freelist::ComputePages>,
         ring: Option<super::DescriptorRing>,
     ) {
         // Unreset tables would hand the firmware the old free list.

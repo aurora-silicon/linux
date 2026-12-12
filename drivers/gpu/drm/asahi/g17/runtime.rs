@@ -296,10 +296,9 @@ impl Lacks {
     }
 }
 
-/// Keeps the pages and ring a queue gave back for their owner while it has compute commands
-/// ([`Context::compute_claimed`]): they return to its spares when `vacated` is dropped, off the
-/// device mutex and after their client views ([`compute::Vacated`]). An owner without commands
-/// is idle: its backing is freed, as before it had a reserve.
+/// While the owner has compute commands ([`Context::compute_claimed`]), dropping
+/// [`compute::Vacated`] off the device mutex returns the pages and ring to that owner's
+/// spares with their client views intact. Idle owners release their backing.
 fn keep_backing(reserves: &KVec<KBox<OwnerReserve>>, vacated: &mut compute::Vacated) {
     let Some(owner) = vacated.returns_to() else { return };
     let Some(reserve) = reserves.iter().find(|reserve| reserve.owner == owner) else { return };
@@ -690,7 +689,7 @@ impl Registry {
         &mut self,
         owner: u64,
         mut reserve: Option<KBox<OwnerReserve>>,
-        pages: Option<super::freelist::Pages>,
+        pages: Option<super::freelist::ComputePages>,
         ring: Option<compute::DescriptorRing>,
         kit: Option<compute::Kit>,
     ) -> (compute::Vacated, Option<KBox<OwnerReserve>>) {
@@ -717,7 +716,7 @@ impl Registry {
     /// Takes `owner`'s spare pages that serve `required` and a ring, for a queue it re-arms:
     /// both or neither.
     fn take_set(&mut self, owner: u64, required: super::freelist::ComputeCapacity)
-        -> Option<(super::freelist::Pages, compute::DescriptorRing)> {
+        -> Option<(super::freelist::ComputePages, compute::DescriptorRing)> {
         let mut spares = self.spares(owner)?;
         if !spares.fits(required) || !spares.has_ring() {
             return None;
@@ -736,7 +735,7 @@ impl Registry {
     }
 
     fn take_fresh(&mut self, owner: u64, required: super::freelist::ComputeCapacity)
-        -> Option<(compute::Kit, super::freelist::Pages, compute::DescriptorRing)> {
+        -> Option<(compute::Kit, super::freelist::ComputePages, compute::DescriptorRing)> {
         if !self.can_build_fresh(owner, required) {
             return None;
         }
@@ -745,7 +744,7 @@ impl Registry {
     }
 
     fn take_pages(&mut self, owner: u64, required: super::freelist::ComputeCapacity)
-        -> Option<super::freelist::Pages> {
+        -> Option<super::freelist::ComputePages> {
         self.spares(owner)?.take_pages(required)
     }
 
@@ -754,7 +753,7 @@ impl Registry {
     fn put_back(
         &mut self,
         owner: u64,
-        pages: Option<super::freelist::Pages>,
+        pages: Option<super::freelist::ComputePages>,
         ring: Option<compute::DescriptorRing>,
         kit: Option<compute::Kit>,
     ) -> compute::Vacated {
@@ -1221,7 +1220,8 @@ impl Registry {
         &mut self,
         qid: u8,
         owner: u64,
-        pages: &mut Option<crate::g17::freelist::Pages>,
+        context: &Context,
+        pages: &mut Option<crate::g17::freelist::ComputePages>,
         ring: &mut Option<compute::DescriptorRing>,
     ) -> Result<(super::freelist::PoolDescriptor, Option<compute::Vacated>)> {
         let withheld = self.withheld();
@@ -1234,7 +1234,7 @@ impl Registry {
                 .filter_map(|entry| entry.queue.as_deref_mut())
                 .find(|queue| queue.qid() == qid)
                 .ok_or(EAGAIN)?;
-            queue.rearm(owner, pages, ring, withheld, park_room)?
+            queue.rearm(owner, context.vm(), pages, ring, withheld, park_room)?
         };
         self.park(vacated.as_mut())?;
         Ok((descriptor, vacated))
@@ -2040,16 +2040,15 @@ impl Backend {
 
     /// The caller keeps its preparation lease through this two-phase rollback.
     /// An empty registry entry prevents reusing the QID/free-list identity while
-    /// its old aliases still occupy canonical or client addresses. Recovery joins
+    /// its graph aliases still occupy canonical or client addresses. Recovery joins
     /// this lease before removing the session, even if its epoch was invalidated.
-    /// The queue's backing goes back to its owner ([`keep_backing`]).
+    /// Pages and ring keep their own aliases when returned to the owner ([`keep_backing`]).
     fn finish_uninstalled_compute(
         &self, retired: Option<(ComputeReservation, KBox<compute::Queue>)>,
     ) -> Result {
         let Some((reservation, mut queue)) = retired else { return Ok(()); };
         let mut backing = queue.take_backing();
         drop(queue);
-        backing.drop_aliases();
         let mut state = self.shared.state.lock();
         let firmware = state.as_deref_mut().ok_or(ENODEV)?;
         firmware.queues.cancel_compute(reservation)?;
@@ -2148,7 +2147,6 @@ impl Backend {
         // This owner's own pages, which its SUBMIT provisioned or a queue gave back, taken once
         // growth needs them.
         let mut pages = None;
-        let mut alias = None;
         let mut growth = None;
         // Set when the owner holds no queue any more. Until growth begins, its queue is an idle
         // channel that another owner's admission may share away (`share_idle`); only
@@ -2189,8 +2187,8 @@ impl Backend {
                         return Err(EAGAIN);
                     }
                 }
-                if alias.is_none() {
-                    alias = Some(pages.as_mut().ok_or(EIO)?.map_client(self.context.vm())?);
+                if !pages.as_ref().ok_or(EIO)?.belongs_to(self.context.vm()) {
+                    return Err(EPERM);
                 }
                 let Some(mut queue) = firmware.queues.compute_primary(self.owner) else {
                     unbound = true;
@@ -2206,7 +2204,7 @@ impl Backend {
                         firmware.primary.notify(crate::g17::MSG_CONTROL_NOTIFY)?;
                     }
                 }
-                let mut old = queue.finish_growth(&firmware.init, &mut pages, &mut alias)?;
+                let mut old = queue.finish_growth(&firmware.init, &mut pages)?;
                 drop(queue);
                 // The smaller pages stay this owner's while it has compute commands.
                 firmware.queues.keep_returned(&mut old);
@@ -2244,9 +2242,7 @@ impl Backend {
                 }
             }
         }
-        // Tentative replacement mappings also belong to this builder. Discard them before a
-        // fresh QID can acquire a successor; unused pages stay this owner's.
-        drop(alias.take());
+        // Return unused backing with its client view before handing back any QID.
         if let Some(unused) = pages.take() {
             let mut state = self.shared.state.lock();
             let unused = state.as_deref_mut()
@@ -2263,8 +2259,9 @@ impl Backend {
 
     /// Re-arms the vacant queue `qid` reserved for this owner with its own spare backing, and
     /// binds it as compute channel `channel_index` (0: the primary; a sibling only while that
-    /// index is still the owner's next free one). Allocates nothing: the owner's SUBMIT
-    /// provisioned the backing, or a queue gave it back. Some(true): bound; Some(false): retry
+    /// index is still the owner's next free one). The pages and ring carry the client
+    /// views prepared by SUBMIT. A change of VM still maps the installed graph's shared state.
+    /// Some(true): bound; Some(false): retry
     /// (the preparation epoch changed, the queue is no longer re-armable or the sibling index
     /// was taken); None: the owner's backing is not back yet, or a sibling has none.
     fn rearm_vacant(
@@ -2300,7 +2297,9 @@ impl Backend {
             return Ok(None);
         };
         let (mut pages, mut ring) = (Some(pages), Some(ring));
-        let (descriptor, mut vacated) = match firmware.queues.rearm_compute(qid, self.owner, &mut pages, &mut ring) {
+        let (descriptor, mut vacated) = match firmware.queues.rearm_compute(
+            qid, self.owner, &self.context, &mut pages, &mut ring,
+        ) {
             Ok(rearmed) => rearmed,
             Err(error) => {
                 // The set goes back to its owner for the retry; what it does not keep is
@@ -2458,7 +2457,7 @@ impl Backend {
                 }
             };
             drop(unused);
-            // The old aliases must disappear before a waiting constructor can
+            // The old graph aliases must disappear before a waiting constructor can
             // reuse the QID and its queue-local free-list identity. Keep the
             // preparation lease until both mappings and reservation are gone.
             self.finish_uninstalled_compute(retired)?;
@@ -3957,18 +3956,19 @@ impl Backend {
             let spares = compute::reserve::Reserve::new(self.shared.channels.clone())?;
             Some(KBox::new(OwnerReserve::new(self.owner, self.context.clone(), spares), GFP_KERNEL)?)
         };
+        let vm = self.context.vm();
         let mut pages = lacks.pages
-            .then(|| super::freelist::Pages::for_compute(&charged, required, client)).transpose()?;
+            .then(|| super::freelist::Pages::for_compute(&charged, required, vm)).transpose()?;
         let mut ring = lacks.ring
-            .then(|| compute::DescriptorRing::new(&charged, &objects)).transpose()?;
+            .then(|| compute::DescriptorRing::new(&charged, &objects, vm)).transpose()?;
         // A kit outlives the owner in the queue it builds: device memory.
         let new_kit = || crate::memacct::device_memory(|| compute::Kit::new(
-            &device, &objects, self.shared.operand_state, self.context.is_m5()));
+            &device, &objects, self.shared.operand_state, &self.context));
         let mut kit = lacks.kit.then(&new_kit).transpose()?;
         if lacks.sibling && !lacks.pages && !lacks.ring {
             // Best effort, as the sibling: a refusal fails nothing.
-            pages = super::freelist::Pages::for_compute(&charged, required, client).ok();
-            ring = compute::DescriptorRing::new(&charged, &objects).ok();
+            pages = super::freelist::Pages::for_compute(&charged, required, vm).ok();
+            ring = compute::DescriptorRing::new(&charged, &objects, vm).ok();
             kit = kit.or_else(|| new_kit().ok());
         }
         let mut state = self.shared.state.lock();

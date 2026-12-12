@@ -720,7 +720,8 @@ ASAHI_TESTS = {
                        'free-returned', 'bind-other-owner', 'kit-needs-qid',
                        'keep-idle', 'return-before-unmap', 'submit-no-reclaim',
                        'reclaim-unbounded', 'kit-kept-bound', 'kit-dropped-for-sibling',
-                       'kit-freed-without-queue'], []),
+                       'kit-freed-without-queue', 'late-client-map', 'foreign-client-views',
+                       'release-before-unmap'], []),
     'g17-m5-compute-poll-tests.py': [([], PASS)]
         + mutations('--mutation', ('poll-on-observed', 'poll-on-consumed'), []),
     'g17-render-rescan-storm-tests.py': [([], PASS)]

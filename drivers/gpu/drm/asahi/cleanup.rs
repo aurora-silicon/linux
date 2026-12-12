@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 
-//! Reservation-taking timestamp destruction must not block fence producers.
+//! Reservation-taking destruction must not block fence producers.
 //!
 //! The module owns this queue outside its platform registration. Files and
 //! exported buffers retain the module; detached scheduler cleanup retains it
@@ -8,7 +8,7 @@
 //! Only after those producer boundaries close may the module destroy this queue.
 
 use core::{
-    ops::Deref,
+    ops::{Deref, DerefMut},
     ptr::{self, NonNull},
     sync::atomic::{AtomicPtr, Ordering},
 };
@@ -104,6 +104,14 @@ impl<T: Send + 'static> Deref for Deferred<T> {
 
     fn deref(&self) -> &T {
         &self.0.as_ref().unwrap().value
+    }
+}
+
+impl<T: Send + Unpin + 'static> DerefMut for Deferred<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        // Only the work item is pinned. The caller owns the payload exclusively
+        // until Drop transfers the box to the cleanup queue.
+        self.0.as_mut().unwrap().as_mut().project().value
     }
 }
 
