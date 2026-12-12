@@ -67,6 +67,8 @@ const _: () = {
     assert!(offset_of!(uapi::drm_asahi_cmd_compute, cdm_auxiliary_allocation) == 0x98);
     assert!(g17_uapi::RENDER_G18_RESOURCES
         == uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_G18_RESOURCES as u32);
+    assert!(g17_uapi::RENDER_FRAGMENT_BARRIERS
+        == uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FRAGMENT_BARRIERS as u32);
     assert!(g17_uapi::COMPUTE_G18_RESOURCES
         == uapi::drm_asahi_compute_flags_DRM_ASAHI_COMPUTE_G18_RESOURCES as u32);
 };
@@ -330,6 +332,14 @@ impl gpu::Gpu for G18DrmGpu {
         // first command, so PER_COMMAND_INPUT_SYNCS holds a fortiori.
         params.features |=
             u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS);
+        // Every hardware command runs sequentially to retirement on the
+        // serialized job queue before the next begins, so every render's
+        // fragment work (including partial renders) starts strictly after all
+        // earlier renders have completed.
+        params.features |=
+            u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS)
+            | uapi::DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS as u64
+            | uapi::DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS as u64;
         Ok(())
     }
     fn supports_vm_status(&self) -> bool { true }
