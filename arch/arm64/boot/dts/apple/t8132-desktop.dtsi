@@ -48,6 +48,11 @@
 	status = "okay";
 };
 
+/* Override the Air policy for the populated desktop bus. */
+&ps_i2c0 {
+	status = "okay";
+};
+
 &dart_apcie0 {
 	power-domains = <&ps_apcie_sys_gp>;
 };
