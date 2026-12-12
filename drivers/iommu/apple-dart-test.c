@@ -1319,6 +1319,38 @@ static u32 apple_dart_test_slice(struct apple_dart *dart)
 	return value;
 }
 
+/*
+ * A CIO DART removed by its host, which then powers its domain down: the clock
+ * protection a wake set is cleared, one that is off stays off.
+ */
+static void apple_dart_test_cio_release(struct kunit *test)
+{
+	struct apple_dart *dart = apple_dart_test_host_dart(test);
+	struct apple_dart_cio *s;
+
+	/* No slice of its own to release. */
+	apple_dart_cio_release(dart);
+	KUNIT_EXPECT_EQ(test, apple_dart_test_slice(dart), 0x12U);
+
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	s->dart = dart;
+	s->gapf = dart->ps_prot;
+	s->slice = APPLE_DART_TEST_PS_SLICE;
+	dart->cio = s;
+
+	/* Off, as before the first sleep: left alone. */
+	regmap_write(dart->ps_prot, APPLE_PS_PROT_SLICE(s->slice), 0x2);
+	apple_dart_cio_release(dart);
+	KUNIT_EXPECT_EQ(test, apple_dart_test_slice(dart), 0x2U);
+
+	/* On, as a wake leaves it. */
+	KUNIT_ASSERT_EQ(test, apple_dart_cio_gapf(s, true), 0);
+	KUNIT_EXPECT_EQ(test, apple_dart_test_slice(dart), 0x12U);
+	apple_dart_cio_release(dart);
+	KUNIT_EXPECT_EQ(test, apple_dart_test_slice(dart), 0x2U);
+}
+
 static void apple_dart_test_host_power_cycle(struct kunit *test)
 {
 	struct apple_dart *dart = apple_dart_test_host_dart(test);
@@ -3006,6 +3038,7 @@ static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_resume_retained_bypass_t8110),
 	KUNIT_CASE(apple_dart_test_t8020_display_streams_dark_order),
 #if IS_ENABLED(CONFIG_APPLE_DART_J713_DCP)
+	KUNIT_CASE(apple_dart_test_cio_release),
 	KUNIT_CASE(apple_dart_test_host_power_cycle),
 	KUNIT_CASE(apple_dart_test_host_power_lost),
 	KUNIT_CASE(apple_dart_test_host_power_refused),
