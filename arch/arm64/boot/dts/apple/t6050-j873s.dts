@@ -171,6 +171,33 @@
 #include "t6050-media.dtsi"
 
 /*
+ * The boot loader trains the N1 and Ethernet links. Their DARTs share
+ * APCIE_SYS_GP, whose power state and parents stay under firmware control.
+ */
+&ps_apcie_gp {
+	apple,firmware-owned;
+	status = "okay";
+};
+
+&ps_fab6_soc {
+	apple,firmware-owned;
+	status = "okay";
+};
+
+&ps_apcie_sys_gp {
+	apple,firmware-owned;
+	status = "okay";
+};
+
+&dart_apcie0 {
+	power-domains = <&ps_apcie_sys_gp>;
+};
+
+&dart_apcie2 {
+	power-domains = <&ps_apcie_sys_gp>;
+};
+
+/*
  * Rear ports 1 and 2's USB4 routers with their PCIe and DP tunnels, and rear port 1 (ATC0, hpm0,
  * the debug port) itself. The J873s ADT has acio0-2, acio-cpu0-2, dart-acio0-2 and apciec0-2
  * with the interrupts the T6050 laptops' have (J775c, J714s, K114s), and the laptops' router,
