@@ -395,6 +395,7 @@ config APPLE_SEP
 	depends on TRUSTED_KEYS
 	depends on CRYPTO
 	depends on MFD_MACSMC || !MFD_MACSMC
+	depends on HID_APPLE_TA || !HID_APPLE_TA
 	select CRYPTO_HMAC
 	select CRYPTO_SHA256
 	select CRYPTO_AES
@@ -436,6 +437,16 @@ config APPLE_SEP_KUNIT_TEST
 	  Linux host-state store, the xART guard's decisions and its list
 	  of Linux's records, and how the fingerprint sensor is put to sleep.
 	  The tests touch no hardware.
+
+	  If unsure, say N.
+
+config APPLE_SEP_TA_RESEARCH
+	bool "Apple SEP trusted-accessory debug interface"
+	depends on APPLE_SEP && HID_APPLE_TA && DEBUG_FS && DEBUG_KERNEL
+	help
+	  Allow the ta_research module parameter to expose the raw
+	  trusted-accessory debugfs file for lab measurements. Normal
+	  keyboard pairing and verification do not need this interface.
 
 	  If unsure, say N.
 
