@@ -370,34 +370,43 @@
 };
 
 &pmp_report {
-	pmp_report_dispext0_die1: report@33 {
+	pmp_report_ane_sys_die1: report@2b {
 		compatible = "apple,t6000-pmp-v2-report-entry";
-		reg = <0x33>;
+		reg = <0x2b>;
+		label = "pmp-ane-sys_die1";
+		#power-domain-cells = <0>;
+		power-domains = <&ps_ane_sys_die1>;
+		status = "disabled";
+	};
+
+	pmp_report_dispext0_die1: report@2e {
+		compatible = "apple,t6000-pmp-v2-report-entry";
+		reg = <0x2e>;
 		label = "pmp-dispext0_die1";
 		#power-domain-cells = <0>;
 		power-domains = <&ps_dispext0_cpu0_die1>;
 	};
 
-	pmp_report_dispext1_die1: report@34 {
+	pmp_report_dispext1_die1: report@2f {
 		compatible = "apple,t6000-pmp-v2-report-entry";
-		reg = <0x34>;
+		reg = <0x2f>;
 		label = "pmp-dispext1_die1";
 		#power-domain-cells = <0>;
 		power-domains = <&ps_dispext1_cpu0_die1>;
 	};
 
-	pmp_report_dispext2_die1: report@35 {
+	pmp_report_dispext2_die1: report@30 {
 		compatible = "apple,t6000-pmp-v2-report-entry";
-		reg = <0x35>;
+		reg = <0x30>;
 		label = "pmp-dispext2_die1";
 		#power-domain-cells = <0>;
 		power-domains = <&ps_dispext1_cpu0_die1>;
 		status = "disabled";
 	};
 
-	pmp_report_dispext3_die1: report@36 {
+	pmp_report_dispext3_die1: report@31 {
 		compatible = "apple,t6000-pmp-v2-report-entry";
-		reg = <0x36>;
+		reg = <0x31>;
 		label = "pmp-dispext3_die1";
 		#power-domain-cells = <0>;
 		power-domains = <&ps_dispext1_cpu0_die1>;
