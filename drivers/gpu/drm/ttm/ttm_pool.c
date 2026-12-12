@@ -968,6 +968,41 @@ int ttm_pool_restore_and_alloc(struct ttm_pool *pool, struct ttm_tt *tt,
 }
 
 /**
+ * ttm_pool_unmap_dma - end streaming mappings without releasing the pages
+ * @pool: pool used for the allocation
+ * @tt: populated native translation table from ttm_sg_tt_init()
+ *
+ * Called on device removal after DMA has stopped. The caller must exclude
+ * concurrent use and unpopulation. Pinned exports and existing CPU mappings
+ * still own their pages. DMA allocations have no separate streaming map.
+ * The table may only be freed after this, never mapped again.
+ */
+void ttm_pool_unmap_dma(struct ttm_pool *pool, struct ttm_tt *tt)
+{
+	pgoff_t i, nr;
+
+	if (!tt->dma_address || !tt->pages || ttm_pool_uses_dma_alloc(pool) ||
+	    (tt->page_flags & TTM_TT_FLAG_EXTERNAL))
+		return;
+
+	for (i = 0; i < tt->num_pages; i += nr) {
+		struct page *page = tt->pages[i];
+
+		nr = 1;
+		if (!page || ttm_backup_page_ptr_is_handle(page))
+			continue;
+		nr = 1UL << ttm_pool_page_order(pool, page);
+		ttm_pool_unmap(pool, tt->dma_address[i], nr);
+	}
+
+	/* The addresses share the page directory allocation. Leave the
+	 * pages for ttm_pool_free(), without issuing a second DMA unmap.
+	 */
+	tt->dma_address = NULL;
+}
+EXPORT_SYMBOL(ttm_pool_unmap_dma);
+
+/**
  * ttm_pool_free - Free the backing pages from a ttm_tt object
  *
  * @pool: Pool to give pages back to.
