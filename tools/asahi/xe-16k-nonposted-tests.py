@@ -40,6 +40,10 @@ def mutate(code, name):
         new = "addr = xe_res_dma(cur) & PAGE_MASK;"
         assert old in code
         return code.replace(old, new, 1)
+    if name == "sram-unaligned-count":
+        old = "DIV_U64_ROUND_UP(entries, MAX_SRAM_PTES_PER_SDI)"
+        assert old in code
+        return code.replace(old, "DIV_U64_ROUND_UP(entries, MAX_PTE_PER_SDI)", 1)
     if name == "query-min-align-4k":
         old = "xe->info.vram_flags & XE_VRAM_FLAGS_NEED64K ? SZ_64K : PAGE_SIZE;"
         new = "xe->info.vram_flags & XE_VRAM_FLAGS_NEED64K ? SZ_64K : SZ_4K;"
@@ -65,6 +69,7 @@ def main():
         "ring-ctl-page-size",
         "guc-page-shift",
         "emit-pte-page-size",
+        "sram-unaligned-count",
         "query-min-align-4k",
         "drop-xe-nonposted-io",
         "drop-xe-fault-migrate",
@@ -75,7 +80,11 @@ def main():
     xe = ROOT / "drivers/gpu/drm/xe"
     ring_ctl = extract_line(xe / "regs/xe_engine_regs.h", "#define   RING_CTL_SIZE(")
     guc_ads_fn = extract_func(xe / "xe_guc.c", "static u32 guc_ctl_ads_flags(")
-    emit_pte_fn = extract_func(xe / "xe_migrate.c", "static void emit_pte(")
+    migrate = xe / "xe_migrate.c"
+    emit_pte_fn = extract_func(migrate, "static void emit_pte(")
+    sdi_limit = extract_line(migrate, "#define MAX_PTE_PER_SDI ")
+    sram_limit = extract_line(migrate, "#define MAX_SRAM_PTES_PER_SDI ")
+    size_fn = extract_func(migrate, "static u32 pte_update_cmd_size(")
     io_res_fn = extract_func(xe / "xe_bo.c", "static int xe_ttm_io_mem_reserve(")
     mig_fn = extract_func(xe / "xe_bo.c", "static bool should_migrate_to_smem(")
     qline = extract_line(xe / "xe_query.c", "xe->info.vram_flags & XE_VRAM_FLAGS_NEED64K ? SZ_64K :")
@@ -87,6 +96,7 @@ def main():
     code = (
         ring_ctl + "\n" +
         guc_ads_fn + "\n\n" +
+        sdi_limit + "\n" + sram_limit + "\n" + size_fn + "\n" +
         emit_pte_fn + "\n\n" +
         io_res_fn + "\n\n" +
         mig_fn + "\n\n" +

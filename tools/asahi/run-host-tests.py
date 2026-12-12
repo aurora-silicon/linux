@@ -180,7 +180,8 @@ ASAHI_TESTS = {
                                    'drop-enabled-check'), out()),
     'xe-16k-nonposted-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('ring-ctl-page-size', 'guc-page-shift',
-                                   'emit-pte-page-size', 'query-min-align-4k',
+                                   'emit-pte-page-size', 'sram-unaligned-count',
+                                   'query-min-align-4k',
                                    'drop-xe-nonposted-io', 'drop-xe-fault-migrate'), out()),
     'dcpext26-crossbar-union-tests.py': [([], PASS), (['--drop-native26'], KILL), (['--drop-t8132'], KILL),
                                          (['--drop-on-link'], KILL)],
