@@ -19,9 +19,13 @@ use crate::{
 use core::ops::Range;
 use kernel::prelude::*;
 
-/// The client's M5 compact window.
-pub(crate) const WINDOW: Range<u64> = BlockGeometry::M5_COMPACT;
-/// Its size: 4 GiB.
+/// Low 512 KiB of the M5 compact window (`0x10_0000_0000..0x10_0008_0000`),
+/// left unreserved for userspace (G17P native render context).
+pub(crate) const USER_PREFIX_BYTES: u64 = 0x8_0000;
+/// The kernel-owned portion of the client's M5 compact window.
+pub(crate) const WINDOW: Range<u64> =
+    (BlockGeometry::M5_COMPACT.start + USER_PREFIX_BYTES)..BlockGeometry::M5_COMPACT.end;
+/// Its size: 4 GiB minus the userspace prefix.
 pub(crate) const WINDOW_BYTES: u64 = WINDOW.end - WINDOW.start;
 
 /// The task-stage mesh storage chunk: chunk bases are 64 KiB aligned, and the storage register

@@ -2865,7 +2865,7 @@ impl Gpu {
         // lower VM, and touches the render's metrics through their compact-window address
         // there (InitData::bind_m5_metrics): link that window's table too.
         if J813_FORMS.load(core::sync::atomic::Ordering::Relaxed) {
-            let compact = buffer::BlockGeometry::M5_COMPACT.start;
+            let compact = buffer::compact::WINDOW.start;
             uat.prepare_lower_tables(&[compact..compact + mmu::UAT_PGSZ as u64])
                 .inspect_err(at("lower links"))?;
         }
@@ -2891,7 +2891,7 @@ impl Gpu {
             KernelObject::new(
                 dev,
                 &render_global,
-                Placement::In(buffer::BlockGeometry::M5_COMPACT, mmu::UAT_PGSZ as u64),
+                Placement::In(buffer::compact::WINDOW, mmu::UAT_PGSZ as u64),
                 metrics_ids.storage_bytes()?,
                 mmu::PROT_GPU_FW_SHARED_RW,
                 CpuMap::WriteCombined,
@@ -3511,7 +3511,7 @@ impl gpu::Gpu for Gpu {
             // kernel range need not cover the compact window.
             let ranges = firmware.uat.m5_client_reserved_ranges();
             let mut reserved = KVec::with_capacity(ranges.len() + 1, GFP_KERNEL)?;
-            for range in Iterator::chain(ranges.into_iter(), [buffer::BlockGeometry::M5_COMPACT]) {
+            for range in Iterator::chain(ranges.into_iter(), [buffer::compact::WINDOW]) {
                 reserved.push(range, GFP_KERNEL)?;
             }
             vm.install_driver_mappings(KVec::new(), reserved)?;

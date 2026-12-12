@@ -5488,4 +5488,26 @@ mod j700_26b123_tests {
         assert_eq!(word(0x2720), 1);
         assert_eq!(word(0x2724), 0);
     }
+
+    #[test]
+    fn compact_window_preserves_g17p_render_context_prefix() {
+        use crate::g17::buffer::{compact, BlockGeometry};
+
+        // Mesa binds the fixed 512 KiB G17P native render context at
+        // 0x10_0000_0000..0x10_0008_0000; kernel compact allocations and
+        // client VM reservations must start above that prefix while keeping
+        // BlockGeometry::M5_COMPACT.start as the 32-bit offset base.
+        assert_eq!(BlockGeometry::M5_COMPACT.start, 0x10_0000_0000);
+        assert_eq!(compact::USER_PREFIX_BYTES, 0x8_0000);
+        assert_eq!(compact::WINDOW.start, 0x10_0008_0000);
+        assert_eq!(compact::WINDOW.end, BlockGeometry::M5_COMPACT.end);
+        assert_eq!(
+            compact::WINDOW_BYTES,
+            (BlockGeometry::M5_COMPACT.end - BlockGeometry::M5_COMPACT.start)
+                - compact::USER_PREFIX_BYTES
+        );
+        for object in compact::PairObject::ALL {
+            assert_eq!(compact::WINDOW.start % object.align(), 0);
+        }
+    }
 }
