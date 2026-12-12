@@ -4,7 +4,7 @@
  *
  * Included at the end of rtkit-helper.c. The tests call the helper's own
  * shared memory callbacks, its buffer inventory parser and its sleep
- * callbacks directly. The RTKit AP power notice is a static stub, the RTKit
+ * callbacks directly. AP power, CPU reset and shutdown use static stubs. The RTKit
  * state the helper reads is a zeroed struct apple_rtkit, and the ASC and SRAM
  * registers are kernel memory. No hardware is touched.
  */
@@ -342,6 +342,101 @@ static void rtkh_shmem_double_setup_destroy(struct kunit *test)
 	apple_rtkit_helper_shmem_destroy(&ctx->helper, &a);
 	memset(&b, 0, sizeof(b));
 	apple_rtkit_helper_shmem_destroy(&ctx->helper, &b);
+}
+
+static void rtkh_shmem_release_after_sleep(struct kunit *test)
+{
+	struct rtkh_test *ctx = test->priv;
+	struct apple_rtkit_shmem bfr;
+	void *buf;
+
+	KUNIT_ASSERT_EQ(test, rtkh_setup(ctx, &bfr, 0, SZ_16K), 0);
+	buf = bfr.buffer;
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+
+	/* Keep live log storage, even during driver teardown. */
+	apple_rtkit_helper_shmem_destroy(&ctx->helper, &bfr);
+	KUNIT_ASSERT_PTR_EQ(test, bfr.buffer, buf);
+
+	ctx->helper.free_buffers = true;
+	apple_rtkit_helper_shmem_destroy(&ctx->helper, &bfr);
+	KUNIT_EXPECT_NULL(test, bfr.buffer);
+	apple_rtkit_helper_shmem_destroy(&ctx->helper, &bfr);
+
+	KUNIT_ASSERT_EQ(test, rtkh_setup(ctx, &bfr, RTKH_TEST_SRAM_START, SZ_16K), 0);
+	apple_rtkit_helper_shmem_destroy(&ctx->helper, &bfr);
+	KUNIT_EXPECT_TRUE(test, bfr.is_mapped);
+	KUNIT_EXPECT_PTR_EQ(test, (__force void *)bfr.iomem, ctx->sram_mem);
+}
+
+static int rtkh_stub_reset(struct apple_rtkit_helper *helper)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct rtkh_test *ctx = test->priv;
+
+	KUNIT_EXPECT_FALSE(test, apple_rtkit_helper_cpu_running(helper));
+	return ctx->ret[ctx->ncalls++];
+}
+
+static void rtkh_restart_cpu(struct kunit *test)
+{
+	struct rtkh_test *ctx = test->priv;
+	struct apple_rtkit_helper *helper = &ctx->helper;
+
+	kunit_activate_static_stub(test, apple_rtkit_helper_reset_cpu, rtkh_stub_reset);
+	/* Without a reset in DT, keep the existing start path. */
+	KUNIT_ASSERT_EQ(test, apple_rtkit_helper_start_cpu(helper), 0);
+	KUNIT_EXPECT_TRUE(test, apple_rtkit_helper_cpu_running(helper));
+	helper->restartable = true;
+	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_start_cpu(helper), -EBUSY);
+	KUNIT_EXPECT_EQ(test, ctx->ncalls, 0);
+
+	rtkh_set_run(ctx, false);
+	ctx->ret[0] = -EPROBE_DEFER;
+	ctx->ret[1] = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_start_cpu(helper), -EPROBE_DEFER);
+	KUNIT_EXPECT_FALSE(test, apple_rtkit_helper_cpu_running(helper));
+	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_start_cpu(helper), -ETIMEDOUT);
+	KUNIT_EXPECT_FALSE(test, apple_rtkit_helper_cpu_running(helper));
+	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_start_cpu(helper), 0);
+	KUNIT_EXPECT_TRUE(test, apple_rtkit_helper_cpu_running(helper));
+	KUNIT_EXPECT_EQ(test, ctx->ncalls, 3);
+	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_freeze(ctx->dev), -EBUSY);
+}
+
+static int rtkh_stub_shutdown(struct apple_rtkit_helper *helper)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct rtkh_test *ctx = test->priv;
+
+	KUNIT_EXPECT_TRUE(test, apple_rtkit_helper_cpu_running(helper));
+	KUNIT_EXPECT_TRUE(test, helper->free_buffers);
+	return ctx->ret[ctx->ncalls++];
+}
+
+static void rtkh_stop_cpu(struct kunit *test)
+{
+	struct rtkh_test *ctx = test->priv;
+	struct apple_rtkit_helper *helper = &ctx->helper;
+	u32 *ctrl = &ctx->asc[APPLE_ASC_CPU_CONTROL / 4];
+
+	kunit_activate_static_stub(test, apple_rtkit_helper_shutdown, rtkh_stub_shutdown);
+	helper->restartable = true;
+	*ctrl = APPLE_ASC_CPU_CONTROL_RUN | BIT(8);
+	ctx->rtk.crashed = true;
+	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_stop_cpu(helper), -EBUSY);
+	KUNIT_EXPECT_EQ(test, ctx->ncalls, 0);
+	KUNIT_EXPECT_FALSE(test, helper->free_buffers);
+
+	ctx->rtk.crashed = false;
+	ctx->ret[0] = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_stop_cpu(helper), -ETIMEDOUT);
+	KUNIT_EXPECT_FALSE(test, helper->free_buffers);
+	KUNIT_EXPECT_TRUE(test, apple_rtkit_helper_cpu_running(helper));
+	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_stop_cpu(helper), 0);
+	KUNIT_EXPECT_EQ(test, ctx->ncalls, 2);
+	KUNIT_EXPECT_FALSE(test, helper->free_buffers);
+	KUNIT_EXPECT_EQ(test, *ctrl, BIT(8));
 }
 
 static void rtkh_ops(struct kunit *test)
@@ -950,6 +1045,9 @@ static struct kunit_case apple_rtkit_helper_test_cases[] = {
 	KUNIT_CASE(rtkh_shmem_adopted_strict),
 	KUNIT_CASE(rtkh_shmem_adopted_legacy),
 	KUNIT_CASE(rtkh_shmem_double_setup_destroy),
+	KUNIT_CASE(rtkh_shmem_release_after_sleep),
+	KUNIT_CASE(rtkh_restart_cpu),
+	KUNIT_CASE(rtkh_stop_cpu),
 	KUNIT_CASE(rtkh_inherit_no_inventory),
 	KUNIT_CASE(rtkh_inherit_empty),
 	KUNIT_CASE(rtkh_inherit_one_sram),
