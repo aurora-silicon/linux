@@ -40,20 +40,6 @@ struct apple_aes_test_irq_sim {
 	u32 irq_enable_after;
 };
 
-static void apple_aes_test_set_global(struct apple_sio_aes *aes)
-{
-	unsigned long flags;
-
-	spin_lock_irqsave(&apple_sio_aes_dev_lock, flags);
-	apple_sio_aes_dev = aes;
-	spin_unlock_irqrestore(&apple_sio_aes_dev_lock, flags);
-}
-
-static void apple_aes_test_restore_global(void *data)
-{
-	apple_aes_test_set_global(data);
-}
-
 static void apple_aes_test_engine_cleanup(void *data)
 {
 	struct apple_aes_test_engine_guard *guard = data;
@@ -277,15 +263,10 @@ static void apple_aes_do_one_uses_engine_priv_data(struct kunit *test)
 	struct scatterlist sg;
 	u8 *buf;
 
-	KUNIT_ASSERT_EQ(test,
-			kunit_add_action_or_reset(test,
-						  apple_aes_test_restore_global,
-						  apple_sio_aes_dev),
-			0);
-
 	target = apple_aes_test_alloc_dev(test, "apple-aes-target", false);
 	other = apple_aes_test_alloc_dev(test, "apple-aes-other", false);
 	apple_aes_test_setup_engine(test, target->dev, target, false);
+	apple_aes_test_setup_engine(test, other->dev, other, false);
 
 	buf = kunit_kzalloc(test, 4, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, buf);
@@ -295,28 +276,19 @@ static void apple_aes_do_one_uses_engine_priv_data(struct kunit *test)
 	req->dst = &sg;
 	req->cryptlen = AES_BLOCK_SIZE;
 
-	/*
-	 * Point the global pointer at a different device so a buggy
-	 * apple_sio_aes_do_one() that ignores engine->priv_data fails cleanly
-	 * without crashing the KUnit kernel.
-	 */
-	apple_aes_test_set_global(other);
+	/* Each engine must account only for requests submitted to it. */
 	KUNIT_ASSERT_EQ(test, apple_sio_aes_do_one(target->engine, &req->base), 0);
-	KUNIT_ASSERT_EQ(test, target->requests, 1ULL);
+	KUNIT_EXPECT_EQ(test, target->requests, 1ULL);
 	KUNIT_EXPECT_EQ(test, target->errors, 1ULL);
 	KUNIT_EXPECT_EQ(test, other->requests, 0ULL);
 	KUNIT_EXPECT_EQ(test, comp.err, -EINVAL);
 
-	/*
-	 * Now clear the global pointer (as remove() does while draining queued
-	 * requests) and verify apple_sio_aes_do_one() still completes cleanly.
-	 */
 	reinit_completion(&comp.done);
 	comp.err = -EINPROGRESS;
-	apple_aes_test_set_global(NULL);
-	KUNIT_ASSERT_EQ(test, apple_sio_aes_do_one(target->engine, &req->base), 0);
-	KUNIT_EXPECT_EQ(test, target->requests, 2ULL);
-	KUNIT_EXPECT_EQ(test, target->errors, 2ULL);
+	KUNIT_ASSERT_EQ(test, apple_sio_aes_do_one(other->engine, &req->base), 0);
+	KUNIT_EXPECT_EQ(test, other->requests, 1ULL);
+	KUNIT_EXPECT_EQ(test, other->errors, 1ULL);
+	KUNIT_EXPECT_EQ(test, target->requests, 1ULL);
 	KUNIT_EXPECT_EQ(test, comp.err, -EINVAL);
 }
 
@@ -331,12 +303,6 @@ static void apple_aes_queue_rejects_after_clear(struct kunit *test)
 	u8 iv[AES_BLOCK_SIZE] = { };
 	unsigned long left;
 
-	KUNIT_ASSERT_EQ(test,
-			kunit_add_action_or_reset(test,
-						  apple_aes_test_restore_global,
-						  apple_sio_aes_dev),
-			0);
-
 	aes = apple_aes_test_alloc_dev(test, "apple-aes-queue", false);
 	guard = apple_aes_test_setup_engine(test, aes->dev, aes, true);
 
@@ -350,28 +316,25 @@ static void apple_aes_queue_rejects_after_clear(struct kunit *test)
 	req->cryptlen = AES_BLOCK_SIZE + 1;
 
 	/* ECB/CBC reject unaligned lengths regardless of device presence. */
-	apple_aes_test_set_global(NULL);
-	KUNIT_EXPECT_EQ(test, apple_sio_aes_queue(req, AES_MODE_ECB, true),
+	KUNIT_EXPECT_EQ(test, apple_sio_aes_queue_on(NULL, req, AES_MODE_ECB, true),
 			-EINVAL);
-	KUNIT_EXPECT_EQ(test, apple_sio_aes_queue(req, AES_MODE_CBC, false),
+	KUNIT_EXPECT_EQ(test, apple_sio_aes_queue_on(NULL, req, AES_MODE_CBC, false),
 			-EINVAL);
 
-	/* CTR returns -ENODEV once apple_sio_aes_dev is cleared. */
-	KUNIT_EXPECT_EQ(test, apple_sio_aes_queue(req, AES_MODE_CTR, true),
+	/* A missing dispatch target rejects an otherwise valid CTR length. */
+	KUNIT_EXPECT_EQ(test, apple_sio_aes_queue_on(NULL, req, AES_MODE_CTR, true),
 			-ENODEV);
 
 	/* With the engine active, queueing dispatches through kworker. */
-	apple_aes_test_set_global(aes);
-	KUNIT_ASSERT_EQ(test, apple_sio_aes_queue(req, AES_MODE_CTR, true),
+	KUNIT_ASSERT_EQ(test, apple_sio_aes_queue_on(aes, req, AES_MODE_CTR, true),
 			-EINPROGRESS);
 	left = wait_for_completion_timeout(&comp.done, msecs_to_jiffies(1000));
 	KUNIT_ASSERT_GT(test, left, 0UL);
 	KUNIT_EXPECT_EQ(test, comp.err, -EINVAL);
 	KUNIT_EXPECT_EQ(test, aes->requests, 1ULL);
 
-	/* Clearing the global pointer immediately stops further submissions. */
-	apple_aes_test_set_global(NULL);
-	KUNIT_EXPECT_EQ(test, apple_sio_aes_queue(req, AES_MODE_CTR, true),
+	/* After detaching the device, reject work even while its engine lives. */
+	KUNIT_EXPECT_EQ(test, apple_sio_aes_queue_on(NULL, req, AES_MODE_CTR, true),
 			-ENODEV);
 
 	guard->exited = true;
@@ -388,12 +351,6 @@ static void apple_aes_ctr_bounce_wipe_unaligned_tail(struct kunit *test)
 	u8 *src, *dst;
 	u8 iv[AES_BLOCK_SIZE] = { };
 	const unsigned int ctr_len = 17;
-
-	KUNIT_ASSERT_EQ(test,
-			kunit_add_action_or_reset(test,
-						  apple_aes_test_restore_global,
-						  apple_sio_aes_dev),
-			0);
 
 	aes = apple_aes_test_alloc_dev(test, "apple-aes-ctr", true);
 	apple_aes_test_alloc_bounce(test, aes);
@@ -434,7 +391,6 @@ static void apple_aes_ctr_bounce_wipe_unaligned_tail(struct kunit *test)
 			0);
 	hrtimer_start(&sim->timer, ns_to_ktime(200000), HRTIMER_MODE_REL);
 
-	apple_aes_test_set_global(aes);
 	KUNIT_ASSERT_EQ(test, apple_sio_aes_do_one(aes->engine, &req->base), 0);
 	hrtimer_cancel(&sim->timer);
 

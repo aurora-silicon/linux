@@ -431,26 +431,30 @@ static void apple_sio_aes_exit_tfm(struct crypto_skcipher *tfm)
 	memzero_explicit(ctx, sizeof(*ctx));
 }
 
-static int apple_sio_aes_queue(struct skcipher_request *req, u32 mode, bool encrypt)
+/* The caller keeps the selected device alive through submission. */
+static int apple_sio_aes_queue_on(struct apple_sio_aes *aes,
+				  struct skcipher_request *req, u32 mode,
+				  bool encrypt)
 {
 	struct apple_sio_aes_reqctx *rctx = skcipher_request_ctx(req);
-	struct apple_sio_aes *aes;
-	unsigned long flags;
-	int ret;
 
 	if (mode != AES_MODE_CTR && !IS_ALIGNED(req->cryptlen, AES_BLOCK_SIZE))
 		return -EINVAL;
-
-	spin_lock_irqsave(&apple_sio_aes_dev_lock, flags);
-	aes = apple_sio_aes_dev;
-	if (!aes) {
-		spin_unlock_irqrestore(&apple_sio_aes_dev_lock, flags);
+	if (!aes)
 		return -ENODEV;
-	}
 
 	rctx->mode = mode;
 	rctx->encrypt = encrypt;
-	ret = crypto_transfer_skcipher_request_to_engine(aes->engine, req);
+	return crypto_transfer_skcipher_request_to_engine(aes->engine, req);
+}
+
+static int apple_sio_aes_queue(struct skcipher_request *req, u32 mode, bool encrypt)
+{
+	unsigned long flags;
+	int ret;
+
+	spin_lock_irqsave(&apple_sio_aes_dev_lock, flags);
+	ret = apple_sio_aes_queue_on(apple_sio_aes_dev, req, mode, encrypt);
 	spin_unlock_irqrestore(&apple_sio_aes_dev_lock, flags);
 	return ret;
 }
