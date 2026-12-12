@@ -232,6 +232,22 @@ static int brcmf_pcie_send_mb_data(struct brcmf_pciedev_info *d,int mb) {
 }
 static u32 brcmf_pcie_read_pcie32(struct brcmf_pciedev_info *d,int r) {(void)d;(void)r;assert(device_present);bar_reads++;return retain;}
 static void brcmf_pcie_write_pcie32(struct brcmf_pciedev_info *d,int r,u32 v) {(void)d;(void)r;(void)v;assert(device_present);}
+/* Model the completion status separately from the interrupt mask. A timed
+ * out read can return a value that would otherwise permit hot resume. */
+static bool cto_pending;
+static unsigned cto_recoveries;
+static void brcmf_pcie_dar_log(struct brcmf_pciedev_info *d, const char *reason) {
+ assert(d == &devinfo && device_present && reason);
+}
+static bool brcmf_pcie_cto_seen(struct brcmf_pciedev_info *d) {
+ assert(d == &devinfo && device_present && bar_reads);
+ return cto_pending;
+}
+static void brcmf_pcie_cto_recover(struct brcmf_pciedev_info *d) {
+ assert(d == &devinfo && cto_pending && !removes && !probes);
+ cto_pending = false;
+ cto_recoveries++;
+}
 static void brcmf_pcie_select_core(struct brcmf_pciedev_info *d,int c) {(void)d;(void)c;}
 static void brcmf_pcie_intr_disable(struct brcmf_pciedev_info *d) {d->intr=d->unmasked=false;}
 static void brcmf_pcie_intr_enable(struct brcmf_pciedev_info *d) {d->intr=d->unmasked=true;}
@@ -386,6 +402,7 @@ static void reset(void) {
  devinfo.state=BRCMFMAC_PCIE_STATE_UP;devinfo.intr=devinfo.ready=devinfo.timer=true;
  devinfo.setup_complete=true;
  devinfo.irq_allocated=devinfo.unmasked=devinfo.have_msi=true;irq_depth=0;kicks=0;pdev.device=0;
+ cto_pending=false;cto_recoveries=0;
  sync_irqs=bar_reads=resumed_calls=0;last_resumed_err=0;device_present=true;sleep_owned=false;
  static typeof(*devinfo.ci) chip={.ramsize=0x1000};devinfo.ci=&chip;
  devinfo.shared.tcm_base_address=0x800;tcm_shared=0;relayed=false;
@@ -715,6 +732,23 @@ for(int up=0;up<2;up++)for(int fail=0;fail<2;fail++) {
  assert(!brcmf_pcie_pm_leave_D3(&device));
  assert(!devinfo.d3_suspended && devinfo.intr && devinfo.unmasked && bar_reads==1);
  assert(brcmf_pcie_quick_check_isr(0,&devinfo)==IRQ_WAKE_THREAD && bar_reads==2);cases++;
+ /* A D3 completion timeout overrides even a valid-looking mask. Recover
+  * before reprobe and propagate its result without sending D0_INFORM. */
+ for (int fail = 0; fail <= 1; fail++) {
+  reset();
+  assert(!brcmf_pcie_pm_enter_D3(&device));
+  cto_pending=true;probe_error=fail?-EIO:0;
+  assert(brcmf_pcie_pm_leave_D3(&device)==probe_error);
+  assert(bar_reads==1 && !cto_pending && cto_recoveries==1);
+  assert(!d0_informs && removes==1 && probes==1);cases++;
+ }
+ /* All ones without a timeout means lost firmware, with no CTO reset. */
+ reset();
+ assert(!brcmf_pcie_pm_enter_D3(&device));
+ retain=0xffffffff;
+ assert(!brcmf_pcie_pm_leave_D3(&device));
+ assert(bar_reads==1 && !cto_recoveries && !d0_informs);
+ assert(removes==1 && probes==1);cases++;
  /* An absent PCIe endpoint on D3 resume returns -ENODEV without touching
   * BAR0, notifies radio sleep with -ENODEV, and keeps d3_suspended set so
   * spurious MSIs do not read BAR0. */
@@ -910,6 +944,7 @@ def main():
                                               'unassoc-l1-hold', 'unassoc-l1-release',
                                               'unassoc-l1-suspend-freeze', 'unassoc-l1-d3-sync',
                                               'd3-absent-bar0', 'd3-isr-guard', 'd3-euclean-clear',
+                                              'd3-skip-cto-recovery', 'd3-allones-hot',
                                               's2idle-d0-absent-bar0', 's2idle-d0-cold-reprobe',
                                               's2idle-d0-allones-reprobe', 'wowl-deep-relay',
                                               'wowl-deep-msi', 'wowl-deep-report', 'wowl-deep-arm'])
@@ -1002,6 +1037,11 @@ def main():
             '\t\tbrcmf_err(bus, "PCIe device absent on resume',
             'if (false) {\n'
             '\t\tbrcmf_err(bus, "PCIe device absent on resume')
+    elif args.mutation == 'd3-skip-cto-recovery':
+        body = body.replace('brcmf_pcie_cto_recover(devinfo);', '')
+    elif args.mutation == 'd3-allones-hot':
+        check = 'if (intmask != 0 && intmask != 0xffffffff)'
+        body = 'if (intmask != 0)'.join(body.rsplit(check, 1))
     elif args.mutation == 'd3-isr-guard':
         body = body.replace('if (READ_ONCE(devinfo->d3_suspended))', 'if (false)')
     elif args.mutation == 'd3-euclean-clear':
