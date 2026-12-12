@@ -89,6 +89,20 @@
 };
 
 &{/soc} {
+	atc3_dpin0: displayport@419e50000 {
+		compatible = "apple,t8142-dpin", "apple,dpin";
+		reg = <0x4 0x19e50000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1732 IRQ_TYPE_LEVEL_HIGH>;
+	};
+
+	atc3_dpin1: displayport@419e58000 {
+		compatible = "apple,t8142-dpin", "apple,dpin";
+		reg = <0x4 0x19e58000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1733 IRQ_TYPE_LEVEL_HIGH>;
+	};
+
 	/*
 	 * PMP, laid out as on T8140 (ADT /arm-io/pmp, dart-pmp): it runs the
 	 * DRAM controller (DCS) and fabric DVFS. Without it the memory stays at
