@@ -182,6 +182,13 @@ pub(crate) fn queues_drained(t: &Tail, o: &Observed) -> bool {
         && o.consumer[COMPUTE] == t.producer[COMPUTE]
 }
 
+/// Whether the recovery drain keeps waiting: the queues have not drained, or the firmware
+/// halted again and that halt can still be answered. A further halt that lands after the
+/// queues drained must be answered too; left standing it fails the whole recovery.
+pub(crate) const fn drain_pending(drained: bool, halted: bool, halts: u32) -> bool {
+    !drained || (halted && halts < FURTHER_HALTS)
+}
+
 /// What a firmware error means for the failed prefixes.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Failure {
@@ -479,6 +486,20 @@ mod tests {
         o.fs_read = 9;
         o.consumer[COMPUTE] = 4;
         assert!(!queues_drained(&t, &o));
+    }
+
+    #[test]
+    fn drain_waits_for_a_late_halt() {
+        // Not drained: wait, halted or not, whatever the halt count.
+        assert!(drain_pending(false, false, 0));
+        assert!(drain_pending(false, true, FURTHER_HALTS));
+        // Drained and running: done.
+        assert!(!drain_pending(true, false, 0));
+        // Drained, but the firmware halted again: the halt is still to be answered.
+        assert!(drain_pending(true, true, 0));
+        assert!(drain_pending(true, true, FURTHER_HALTS - 1));
+        // No further halts are answered: stop waiting, the caller fails.
+        assert!(!drain_pending(true, true, FURTHER_HALTS));
     }
 
     #[test]
