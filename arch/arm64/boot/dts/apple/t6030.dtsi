@@ -767,6 +767,7 @@
 				<&ps_isp_cpu>, <&ps_isp_fe>, <&ps_dprx>,
 				<&ps_isp_secure>, <&ps_isp_be>, <&ps_isp_clr>;
 			apple,dart-vm-size = <0x0 0xa0000000>;
+			apple,ane = <&ane>;
 
 			status = "disabled";
 		};
@@ -818,6 +819,11 @@
 				<0x3 0x0b100000 0x0 0x10000>;
 			reg-names = "code", "sram", "mbox", "ctrl";
 			iommus = <&avd_dart 0>;
+			/*
+			 * The decoder snoops the CPU caches, as on T8103 and T8122:
+			 * frames are mapped cached and need no cache maintenance.
+			 */
+			dma-coherent;
 		};
 
 		avd_dart: iommu@30b010000 {
@@ -1629,6 +1635,13 @@
 						bits = <3 1>;
 					};
 				};
+			};
+
+			/* ADT spmi-spitfireE1 */
+			pmic@9 {
+				compatible = "apple,spitfire-pmic", "apple,spmi-nvmem";
+				reg = <0x9 SPMI_USID>;
+				read-only;
 			};
 		};
 

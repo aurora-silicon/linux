@@ -515,8 +515,8 @@ int __init apple_j613_25g83_coldplug(void)
 	}
 	/* A J615 25G83 device tree alone is not consent: the owner's opt-in is. */
 	if (!apple_t8122_25g83_board()) {
-		pr_info("J615/25G83 display handoff not admitted: no /chosen/asahi,%s = \"1\"\n",
-			J615_25G83_OPT_IN);
+		pr_info("J615/25G83 display handoff not admitted: no /chosen/aurora,%s (or asahi,%s) = \"1\"\n",
+			J615_25G83_OPT_IN, J615_25G83_OPT_IN);
 		ret = -EPERM;
 		goto out;
 	}

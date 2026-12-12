@@ -343,6 +343,11 @@
 	status = "okay";
 };
 
+/* aura (mcc_init_m5) turns the system level cache on; the driver confirms it and flushes on shutdown. */
+&mcc {
+	status = "okay";
+};
+
 #include "t8142-j704-display.dtsi"
 #include "t8142-j813-gpu.dtsi"
 #include "t8142-j704-peripherals.dtsi"
@@ -406,6 +411,78 @@
 
 &pinctrl_nub {
 	gpio-reserved-ranges = <0 18>, <19 17>, <37 3>;
+};
+
+&{/soc} {
+	/*
+	 * The CPU clusters' power-gate enables (E at +0x0, P at +0x60) and
+	 * display power words, shared across T8142.
+	 */
+	cluster_pwrgate: power-gate@380724000 {
+		compatible = "apple,t8142-cluster-pwrgate", "apple,cluster-pwrgate";
+		reg = <0x3 0x80724000 0x0 0x4>,
+		      <0x3 0x80724060 0x0 0x4>;
+	};
+
+	dcp_power: display-power@380724000 {
+		compatible = "apple,t8142-display-power";
+		reg = <3 0x80724000 0 0x2000>,
+		      <3 0x80700000 0 0x14000>;
+		reg-names = "pwrgate", "ps";
+	};
+};
+
+&dcp {
+	apple,display-power = <&dcp_power>;
+};
+
+&dcp_dart {
+	reg = <2 0x86340000 0 0x20000>,
+	      <3 0x80717fdc 0 0x4>;
+	reg-names = "dart", "ps-wr-dis";
+	apple,ps-wr-dis-bit = <6>;
+};
+
+&dcpext0 {
+	apple,display-power = <&dcp_power>;
+};
+
+&dcpext1 {
+	apple,display-power = <&dcp_power>;
+};
+
+&dcpext0_dart {
+	reg = <5 0x06340000 0 0x20000>,
+	      <3 0x80717fe8 0 0x4>;
+	reg-names = "dart", "ps-wr-dis";
+	apple,ps-wr-dis-bit = <15>;
+};
+
+&dcpext1_dart {
+	reg = <3 0xaa340000 0 0x20000>,
+	      <3 0x80717fec 0 0x4>;
+	reg-names = "dart", "ps-wr-dis";
+	apple,ps-wr-dis-bit = <31>;
+};
+
+#include "t8142-j813-sep.dtsi"
+#include "t8142-j813-j815-sleep.dtsi"
+
+&sleep {
+	apple,display-coprocessors = <&dcp &dcpext0 &dcpext1>;
+};
+
+&hpm0 {
+	apple,sleep-ssps-rules;
+};
+
+&hpm1 {
+	apple,sleep-ssps-rules;
+};
+
+&hpm3 {
+	apple,sleep-ssps;
+	apple,sleep-ssps-rules;
 };
 
 / {
@@ -726,3 +803,5 @@
 		};
 	};
 };
+
+#include "macbook-pro-14-lcd-camera-cutout.dtsi"

@@ -20,6 +20,7 @@ config DRM_APPLE
 	# write-combined maps of firmware-placed carveouts (desktop 26.x)
 	select VMAP_PFN
 	depends on BACKLIGHT_CLASS_DEVICE
+	depends on INPUT
 	select MULTIPLEXER
 	select DRM_APPLE_FABRIC_CORE
 	select CEC_CORE if DRM_APPLE_CEC

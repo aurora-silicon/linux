@@ -164,8 +164,12 @@ impl Packet {
         }
         drop(guard_slot.take());
     }
-    /// Called before the first firmware-visible change of a batch that includes this packet.
+    /// Called before the first firmware-visible change of a batch that includes this packet: once
+    /// the batch's commands are encoded, or before encoding behind a batch that is still running.
     pub(crate) fn mark_published(&self) {self.published.store(true,Ordering::Relaxed);}
+    /// Undo `mark_published` for a packet whose first command was in a batch that failed before
+    /// any firmware-visible change.
+    pub(crate) fn clear_published(&self) {self.published.store(false,Ordering::Relaxed);}
     /// Whether the firmware may have seen any of this packet's commands.
     pub(crate) fn may_be_published(&self)->bool {self.published.load(Ordering::Relaxed)}
     pub(crate) fn retired(&self) {self.release_guard();self.finish(Ok(()));}
@@ -400,7 +404,7 @@ impl Queue {
         let priority=match priority {3=>sched::Priority::Low,2=>sched::Priority::Normal,
             1=>sched::Priority::High,0=>sched::Priority::Kernel,_=>return Err(EINVAL)};
         Ok(Self {entity:sched::Entity::new(&scheduler,priority)?,_scheduler:scheduler,
-            shared:Sink::M3(shared),vm,usc,fences:FenceContexts::new(1,c_str!("asahi_m3_queue"),kernel::static_lock_class!())?,
+            shared:Sink::M3(shared),vm,usc,fences:FenceContexts::new(1,c_str!("aurora_m3_queue"),kernel::static_lock_class!())?,
             early_tiling,fragment_barriers:false,wide_visibility,zls_compression_all_layouts:false,samplers_and_helpers:false,urgency,preempt_alloc:None,
             #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
             render_queue: None})
@@ -415,7 +419,7 @@ impl Queue {
         let priority=match priority {3=>sched::Priority::Low,2=>sched::Priority::Normal,
             1=>sched::Priority::High,0=>sched::Priority::Kernel,_=>return Err(EINVAL)};
         Ok(Self {entity:sched::Entity::new(&scheduler,priority)?,_scheduler:scheduler,
-            shared:Sink::G14V27_2(runtime),vm,usc,fences:FenceContexts::new(1,c_str!("asahi_g14_queue"),kernel::static_lock_class!())?,
+            shared:Sink::G14V27_2(runtime),vm,usc,fences:FenceContexts::new(1,c_str!("aurora_g14_queue"),kernel::static_lock_class!())?,
             early_tiling:false,fragment_barriers:true,wide_visibility:false,
             // The G14 render command carries the depth and stencil load, store and partial
             // compression words in every layout (g14_v27_2_render.rs).

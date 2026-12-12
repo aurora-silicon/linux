@@ -6,7 +6,7 @@
 use super::{Config, Reservation};
 use crate::g17::{
     buffer::MetricsLease,
-    freelist::{PoolPin, RenderPool},
+    freelist::{PoolPin, RenderClaim, RenderPool},
     preparation::Lease,
     job::Packet,
     object::{Allocator, KernelObject, Pool},
@@ -206,6 +206,74 @@ impl super::super::Backend {
         }
     }
 
+    /// Claims this context's NEO render pool for a render SUBMIT and re-arms it if pressure
+    /// or capacity reclaim vacated it: in the client's ioctl under its memory cgroup, so the
+    /// backing's pages are charged to the client and a refusal fails SUBMIT (ENOMEM at the
+    /// cgroup limit, ENOSPC if lower VA stays full after bounded idle-pool reclaim) before any
+    /// command is queued. The returned claim keeps the pool armed until every command is dropped.
+    /// A context without a pool yet still takes a claim so its first pool cannot be vacated once
+    /// built while later commands of the context wait behind external fences. M5 backing is
+    /// installed by the pair that pins the pool.
+    pub(in crate::g17::runtime) fn provision_render_pool(&self) -> Result<Option<RenderClaim>> {
+        const REARM_RECLAIM_NS: u64 = 1_000_000_000;
+        if self.context.is_m5() {
+            return Ok(None);
+        }
+        let (claim, pool) = self.context.claim_render_pool();
+        let Some(pool) = pool else {
+            return Ok(Some(claim));
+        };
+        if !pool.vacant() {
+            return Ok(Some(claim));
+        }
+        let deadline = super::super::now_ns().saturating_add(REARM_RECLAIM_NS);
+        loop {
+            if kernel::current!().signal_pending() {
+                return Err(ERESTARTSYS);
+            }
+            if !pool.vacant() {
+                return Ok(Some(claim));
+            }
+            let sample = self.shared.channels.observe();
+            // Recovery joins this lease before replacing the firmware whose VMs the backing maps into.
+            let lease = self.enter_preparation(true)?;
+            let resources = {
+                let state = self.shared.state.lock();
+                let firmware = (*state).as_deref().ok_or(ENODEV)?;
+                if !lease.is_current() {
+                    return Err(EAGAIN);
+                }
+                BuildResources::new(firmware)?
+            };
+            let dev = self.shared.drm()?;
+            let alloc = Allocator { dev: &dev, uat: &resources.uat, client: None };
+            let rearm = || pool.ensure_backing(&alloc, &resources.global, self.context.vm());
+            let result = match self.context.vm().memory_client() {
+                Some(client) => client.charging(rearm),
+                None => rearm(),
+            };
+            drop(lease);
+            match result {
+                Ok(()) => return Ok(Some(claim)),
+                Err(error) if error == ENOSPC => {
+                    let reclaimed = self.reclaim_render_capacity()?;
+                    let remaining = deadline.saturating_sub(super::super::now_ns());
+                    if remaining == 0 {
+                        return Err(ENOSPC);
+                    }
+                    if !reclaimed {
+                        self.shared.channels.block(
+                            sample,
+                            remaining.div_ceil(1_000_000).min(10) as u32,
+                            true,
+                        )?;
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     /// Arms an M5 pool's backing for the pair build. A pool without storage
     /// takes the physical storage of a released identity first, without
     /// evicting a metadata-only owner. The caller holds the pool's pin.
@@ -321,11 +389,6 @@ impl super::super::Backend {
                             }
                             let pool = pair.pool().clone();
                             drop(state);
-                            let alloc = Allocator {
-                                dev: &dev,
-                                uat: &resources.uat,
-                                client: None,
-                            };
                             if resources.uat.is_m5() {
                                 return self.prepare_pool_backing(
                                     &pool,
@@ -334,7 +397,13 @@ impl super::super::Backend {
                                     self.context.vm(),
                                 );
                             }
-                            return pool.ensure_backing(&alloc, &resources.global, self.context.vm());
+                            // The pool of a matching pair is this context's, which its SUBMIT
+                            // re-armed (provision_render_pool) and its RenderClaim has kept armed:
+                            // publication allocates no backing in the worker.
+                            kernel::pr_warn_once!(
+                                "G17: render pool vacant at publication: not re-armed at SUBMIT\n"
+                            );
+                            return Err(EIO);
                         }
                         if !pair.bindable(self.owner, &self.context)? {
                             return Err(EBUSY);
@@ -502,7 +571,10 @@ impl super::super::Backend {
             if let Some(error) = error {
                 return Err(error);
             }
-            if !self.context.is_current() || self.context.status().get() != 0 {
+            if !self.context.is_current()
+                || self.context.outlived_firmware()
+                || self.context.status().get() != 0
+            {
                 return Err(EFAULT);
             }
             if firmware.queues.render.reserved(reservation)?.closed {
@@ -579,6 +651,8 @@ impl super::super::Backend {
             Ok((prepared, storage)) => (Some(prepared), Some(storage), None),
             Err(error) => (None, None, Some(error)),
         };
+        // Set right before the new graph's first handoff to the firmware.
+        let mut handed = false;
         let result = {
             let mut state = self.shared.state.lock();
             let firmware = (*state).as_deref_mut().ok_or(ENODEV)?;
@@ -589,7 +663,10 @@ impl super::super::Backend {
                 if let Some(error) = error {
                     return Err(error);
                 }
-                if !self.context.is_current() || self.context.status().get() != 0 {
+                if !self.context.is_current()
+                || self.context.outlived_firmware()
+                || self.context.status().get() != 0
+            {
                     return Err(EFAULT);
                 }
                 let entry = firmware.queues.render.entry(slot)?;
@@ -602,6 +679,7 @@ impl super::super::Backend {
                 }
                 let storage = storage.take().ok_or(EIO)?;
                 firmware.queues.buffers.can_release(buffer.0)?;
+                handed = true;
                 prepared.as_mut().ok_or(EIO)?.finish_install(
                     &parked,
                     alloc,
@@ -623,7 +701,15 @@ impl super::super::Backend {
             })()
         };
         // Rejected candidate mappings disappear before the PB identity
-        // returns, while the original installed kick owner stays live.
+        // returns, while the original installed kick owner stays live. A graph
+        // refused before its handoff goes at once: a contended install retried
+        // until it wins would otherwise keep every discarded graph until the
+        // next control record.
+        if result.is_err() && !handed {
+            if let Some(prepared) = prepared.as_ref() {
+                prepared.withdraw_exposure();
+            }
+        }
         drop(prepared);
         drop(storage);
         // Views a returning pair gives up because its VM closed meanwhile; they drop after the
@@ -711,6 +797,8 @@ impl super::super::Backend {
             Ok(binding) => (Some(binding), None),
             Err(error) => (None, Some(error)),
         };
+        // Set right before the new graph's first handoff to the firmware.
+        let mut handed = false;
         let (result, grow_ready) = {
             let mut state = self.shared.state.lock();
             let firmware = (*state).as_deref_mut().ok_or(ENODEV)?;
@@ -721,7 +809,10 @@ impl super::super::Backend {
                 if let Some(error) = error {
                     return Err(error);
                 }
-                if !self.context.is_current() || self.context.status().get() != 0 {
+                if !self.context.is_current()
+                || self.context.outlived_firmware()
+                || self.context.status().get() != 0
+            {
                     return Err(EFAULT);
                 }
                 let entry = firmware.queues.render.entry(slot)?;
@@ -747,6 +838,7 @@ impl super::super::Backend {
                         super::super::now_ns(),
                     )?;
                 }
+                handed = true;
                 pair.bind_owner(
                     prepared.as_mut().ok_or(EIO)?,
                     alloc,
@@ -782,6 +874,12 @@ impl super::super::Backend {
             }
             (result, firmware.render_grow_ready())
         };
+        // A graph refused before its handoff goes at once (see `install_parked_pair`).
+        if result.is_err() && !handed {
+            if let Some(prepared) = prepared.as_ref() {
+                prepared.withdraw_exposure();
+            }
+        }
         drop(prepared);
         if result.is_err() {
             if let Some((id, _)) = buffer {
@@ -812,7 +910,10 @@ impl super::super::Backend {
         if firmware.queues.render.entry(slot)?.closed {
             return Err(ECANCELED);
         }
-        if !self.context.is_current() || self.context.status().get() != 0 {
+        if !self.context.is_current()
+                || self.context.outlived_firmware()
+                || self.context.status().get() != 0
+            {
             return Err(EFAULT);
         }
         // From this point every error leaves the complete graph retained for

@@ -5,6 +5,8 @@
 #include <linux/errno.h>
 #include <linux/kconfig.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
+#include <linux/platform_device.h>
 #include <linux/string.h>
 #include <linux/types.h>
 
@@ -104,29 +106,138 @@ static inline bool apple_t6041_dcpext_v27_2(const struct device_node *np)
 }
 
 /*
- * Software camera indicator (interim, not the secure indicator): a
- * kernel-owned overlay on the internal panel, requested best-effort by the
- * camera driver. set(true) returns 0 once the request is committed, without
- * waiting for the present; a square no present carries within 1 s is
- * withdrawn with a warning. The camera streams regardless of the answer.
+ * Capture drivers own these kinds from admission through their last sample.
+ * Admission succeeds only after the internal panel confirms the matching mix.
+ * On camera start, -EOPNOTSUPP means there is no supported indicator provider.
  */
-#if IS_ENABLED(CONFIG_DRM_APPLE)
-int apple_dcp_camera_indicator_set(struct device *dcp, bool on);
+enum apple_dcp_capture_kind {
+	APPLE_DCP_CAPTURE_CAMERA,
+	APPLE_DCP_CAPTURE_HQ_MIC,
+	APPLE_DCP_CAPTURE_LP_MIC,
+};
+
+/*
+ * apple_dcp_capture_start() admitted the capture while the internal panel is
+ * off and another display is lit. The capture is held like one admitted with
+ * a confirmed indicator (stop it the same way), but until the panel lights
+ * the kernel's indicator is on no lit screen: report the capture as not
+ * covered by the kernel, so the desktop shows its own.
+ */
+#define APPLE_DCP_CAPTURE_PANEL_OFF 2
+
+static inline bool apple_dcp_camera_indicator_described(const struct device_node *np)
+{
+	return of_node_name_eq(np, "dcp") &&
+		of_property_present(np, "apple,camera-indicator-surface");
+}
+
+#if IS_REACHABLE(CONFIG_DRM_APPLE)
+int apple_dcp_capture_indicator_set(struct device *dcp, enum apple_dcp_capture_kind kind,
+				   bool on);
+int apple_dcp_capture_start(struct device *dcp, enum apple_dcp_capture_kind kind);
+bool apple_dcp_capture_indicator_visible(struct device *dcp, enum apple_dcp_capture_kind kind);
+bool apple_dcp_camera_indicator_unsupported(const struct device_node *np);
 #else
-static inline int apple_dcp_camera_indicator_set(struct device *dcp, bool on)
+static inline int apple_dcp_capture_indicator_set(struct device *dcp,
+						  enum apple_dcp_capture_kind kind, bool on)
+{
+	if (!on)
+		return 0;
+	return kind == APPLE_DCP_CAPTURE_CAMERA ? -EOPNOTSUPP : -ENODEV;
+}
+
+static inline int apple_dcp_capture_start(struct device *dcp, enum apple_dcp_capture_kind kind)
 {
 	return -ENODEV;
 }
+
+static inline bool apple_dcp_capture_indicator_visible(struct device *dcp,
+						       enum apple_dcp_capture_kind kind)
+{
+	return false;
+}
+
+static inline bool apple_dcp_camera_indicator_unsupported(const struct device_node *np)
+{
+	return apple_dcp_camera_indicator_described(np);
+}
 #endif
+
+static inline int apple_dcp_camera_indicator_set(struct device *dcp, bool on)
+{
+	return apple_dcp_capture_indicator_set(dcp, APPLE_DCP_CAPTURE_CAMERA, on);
+}
+
+/*
+ * For a capture device whose DT property @prop names the display that confirms
+ * its indicator. Starting returns what apple_dcp_capture_start() returns (0 or
+ * APPLE_DCP_CAPTURE_PANEL_OFF: held until stopped), 1 when the device has no
+ * such property (admitted
+ * without an indicator, nothing held), or a negative error.
+ */
+static inline int apple_dcp_capture_gate_of(struct device *dev, const char *prop,
+					    enum apple_dcp_capture_kind kind, bool on)
+{
+	struct platform_device *dcp;
+	struct device_node *node;
+	int ret;
+
+	if (!of_property_present(dev->of_node, prop))
+		return 1;
+
+	node = of_parse_phandle(dev->of_node, prop, 0);
+	if (!node)
+		return on ? -ENODEV : 0;
+
+	dcp = of_find_device_by_node(node);
+	of_node_put(node);
+	if (!dcp)
+		return on ? -ENODEV : 0;
+
+	ret = on ? apple_dcp_capture_start(&dcp->dev, kind) :
+		   apple_dcp_capture_indicator_set(&dcp->dev, kind, false);
+	put_device(&dcp->dev);
+	return ret;
+}
+
+/*
+ * Whether the kernel shows the indicator for every sample of a capture device
+ * whose DT property @prop names its display: that display is available and
+ * declares an indicator surface. The device's gate then refuses capture while
+ * the display cannot confirm the indicator. A camera on a display profile
+ * without a completion hook is admitted without one: callers check
+ * apple_dcp_camera_indicator_unsupported() for that once the display is bound.
+ */
+static inline bool apple_dcp_capture_owned_of(const struct device_node *np,
+					      const char *prop)
+{
+	struct device_node *dcp;
+	bool owned;
+
+	if (!IS_REACHABLE(CONFIG_DRM_APPLE) || !np)
+		return false;
+	dcp = of_parse_phandle(np, prop, 0);
+	owned = dcp && of_device_is_available(dcp) &&
+		of_property_present(dcp, "apple,camera-indicator-surface");
+	of_node_put(dcp);
+	return owned;
+}
 
 /* T8122 internal DCP image shipped with macOS 27.2 (26B123). */
 #define APPLE_T8122_DCP_26B123_UUID "93FA4B31-BB97-3B2A-8673-49EA489EE9C1"
+/* T8122 internal DCP image shipped with macOS 27.2.1 (26B131). */
+#define APPLE_T8122_DCP_26B131_UUID "9D4EC6A2-9F08-38F9-A58B-D05FCBCE917D"
 
-/* The T8122 internal display processor, handed over on the 27.2 image. */
+/*
+ * The T8122 internal display processor, handed over on a 27.2 image
+ * (26B123 or 26B131; both speak the 27.2.0 protocol).
+ */
 static inline bool apple_t8122_dcp_v27_2(const struct device_node *np)
 {
 	return apple_dcp_image_v27_2(np, "apple,t8122-dcp",
-				     APPLE_T8122_DCP_26B123_UUID);
+				     APPLE_T8122_DCP_26B123_UUID) ||
+	       apple_dcp_image_v27_2(np, "apple,t8122-dcp",
+				     APPLE_T8122_DCP_26B131_UUID);
 }
 
 /*
@@ -170,12 +281,19 @@ static inline bool apple_t8122_dcpext_v27_2(const struct device_node *np)
 
 /* T6031 DCP image shipped with macOS 27.2 (26B123). */
 #define APPLE_T6031_DCP_26B123_UUID "0C885956-0484-36CA-97D6-0255FA2D4F9E"
+/* T6031 DCP image shipped with macOS 27.2.1 (26B131). */
+#define APPLE_T6031_DCP_26B131_UUID "B7F1787D-D78F-323D-BDB0-028A2051089A"
 
-/* The T6031 internal display processor, handed over on the 27.2 image. */
+/*
+ * The T6031 internal display processor, handed over on a 27.2 image
+ * (26B123 or 26B131; both speak the 27.2.0 protocol).
+ */
 static inline bool apple_t6031_dcp_v27_2(const struct device_node *np)
 {
 	return apple_dcp_image_v27_2(np, "apple,t6031-dcp",
-				     APPLE_T6031_DCP_26B123_UUID);
+				     APPLE_T6031_DCP_26B123_UUID) ||
+	       apple_dcp_image_v27_2(np, "apple,t6031-dcp",
+				     APPLE_T6031_DCP_26B131_UUID);
 }
 
 /*
@@ -213,6 +331,43 @@ static inline bool apple_t6031_dcpext_v27_2(const struct device_node *np)
 	internal = apple_t6031_dcpext_v27_2_for_internal(np, dcp);
 	of_node_put(dcp);
 	return internal;
+}
+
+/* T6030 DCP image shipped with macOS 27.2 (26B123). */
+#define APPLE_T6030_DCP_26B123_UUID "94D7C96F-63F6-3D8A-B208-B3D8E2D3621E"
+/* T6030 DCP image shipped with macOS 27.2.1 (26B131). */
+#define APPLE_T6030_DCP_26B131_UUID "0E0C22D6-ED59-3FE1-A200-92B12321831B"
+
+/* @uuid names a T6030 DCP image that speaks the 27.2.0 protocol. */
+static inline bool apple_t6030_dcp_uuid_v27_2(const char *uuid)
+{
+	return !strcmp(uuid, APPLE_T6030_DCP_26B123_UUID) ||
+	       !strcmp(uuid, APPLE_T6030_DCP_26B131_UUID);
+}
+
+/*
+ * A T6030 external display processor handed over on the 27.2 image with its
+ * display windows (disp-0..5) and clocks for native DRM output (not idle-only).
+ */
+static inline bool apple_t6030_dcpext_v27_2(const struct device_node *np)
+{
+	const char *uuid;
+	u32 ver[3], ready, idle;
+
+	if (!np || !of_device_is_compatible(np, "apple,t6030-dcpext") ||
+	    of_property_read_u32(np, "apple,t6030-dcpext-memory-ready", &ready) ||
+	    ready != 1 ||
+	    (!of_property_read_u32(np, "apple,t6030-dcpext-272-idle", &idle) &&
+	     idle == 1) ||
+	    of_property_count_u32_elems(np, "apple,firmware-compat") != 3 ||
+	    of_property_read_u32_array(np, "apple,firmware-compat", ver, 3) ||
+	    ver[0] != 27 || ver[1] != 2 || ver[2] != 0 ||
+	    of_property_read_string(np, "apple,firmware-uuid", &uuid) ||
+	    !apple_t6030_dcp_uuid_v27_2(uuid) ||
+	    of_property_match_string(np, "reg-names", "disp-0") < 0)
+		return false;
+
+	return true;
 }
 
 #endif

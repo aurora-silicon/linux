@@ -246,6 +246,7 @@ struct dptx_port {
 
 struct apple_dcp {
 	void *dev;
+	bool clamshell;
 	u32 afk_power_gen;
 	u32 index;
 	struct {

@@ -88,6 +88,9 @@ allOf:
           const: 1
         interrupt-controller: true
 
+        apple,battery-record: true
+        apple,power-budget-record: true
+
       required:
         - compatible
         - reg

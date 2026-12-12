@@ -66,6 +66,7 @@ typedef uint8_t u8;typedef uint16_t u16;typedef uint32_t u32;typedef uint64_t u6
 #define dev_dbg(...) ((void)0)
 #define dev_warn(...) ((void)0)
 #define dev_warn_ratelimited(...) ((void)0)
+#define dev_err_ratelimited(...) ((void)0)
 #define EXPORT_SYMBOL_IF_KUNIT(...)
 #define spin_lock_irqsave(l,f) ((f)=0)
 #define spin_unlock_irqrestore(l,f) ((void)(f))
@@ -97,7 +98,7 @@ struct apple_epic_service {struct apple_dcp_afkep *ep;const struct apple_epic_se
 struct dptx_port {struct apple_epic_service *service;s64 unit;bool enabled,connected,closed;int enable_completion;};
 struct apple_dcp {
  const void *push_out_prefill;
- bool native,ext26_services_open,v27_j714s,v27_sleep_transport,dcpext;
+ bool native,ext26_services_open,v27_j714s,v27_sleep_transport,dcpext,clamshell;
  int fw_compat,index,dptx_controller_ready;
  struct {
   unsigned num_dptx_ports;
@@ -277,7 +278,7 @@ static void dcp_push(struct apple_dcp *,bool,const struct dcp_method_entry *,u32
 static void boot_done(struct apple_dcp *,void *,void *);
 static unsigned commands,callback_acks;static int bad_status,corrupt;static bool byte_reply;static u8 memory[0x100000];
 '''
-for name in ['dcp_tx_offset','dcp_call_context','dcp_get_channel','dcp_packet_start','dcp_push_depth','dcp_pop_depth','dcpep_msg','dcpep_ack','dcp_push_context','dcp_push_try','dcp_push','dcp_ack','dcpep_handle_ack']:
+for name in ['dcp_tx_offset','dcp_call_context','dcp_get_channel','dcp_packet_start','dcp_push_depth','dcp_pop_depth','dcp_cb_reply_commit','dcpep_msg','dcpep_ack','dcp_push_context','dcp_push_try','dcp_push','dcp_ack','dcpep_handle_ack']:
     code=fn(iom,name)
     if name in ['dcp_push_try','dcp_push','dcp_ack']:code='static '+code
     transport+=code+'\n'

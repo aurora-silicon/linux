@@ -229,7 +229,7 @@ static const struct hwmon_channel_info * const nouveau_info[] = {
 	HWMON_CHANNEL_INFO(pwm,
 			   HWMON_PWM_INPUT | HWMON_PWM_ENABLE),
 	HWMON_CHANNEL_INFO(power,
-			   HWMON_P_INPUT | HWMON_P_CAP_MAX | HWMON_P_CRIT),
+			   HWMON_P_INPUT | HWMON_P_MAX | HWMON_P_CRIT),
 	NULL
 };
 
@@ -250,12 +250,14 @@ nouveau_power_is_visible(const void *data, u32 attr, int channel)
 	struct nouveau_drm *drm = nouveau_drm((struct drm_device *)data);
 	struct nvkm_iccsense *iccsense = nvxx_iccsense(drm);
 
-	if (!iccsense || !iccsense->data_valid || list_empty(&iccsense->rails))
+	if (!iccsense)
 		return 0;
 
 	switch (attr) {
 	case hwmon_power_input:
-		return 0444;
+		if (iccsense->data_valid && !list_empty(&iccsense->rails))
+			return 0444;
+		return 0;
 	case hwmon_power_max:
 		if (iccsense->power_w_max)
 			return 0444;
@@ -303,7 +305,7 @@ nouveau_pwm_is_visible(const void *data, u32 attr, int channel)
 	    therm->fan_get(therm) < 0)
 		return 0;
 
-	if (nvkm_pmu_fan_controlled(therm->subdev.device)) {
+	if (nvkm_therm_fan_hw_controlled(therm)) {
 		if (attr == hwmon_pwm_input)
 			return 0444;
 		return 0;
@@ -521,10 +523,10 @@ nouveau_power_read(struct device *dev, u32 attr, int channel, long *val)
 		*val = nvkm_iccsense_read_all(iccsense);
 		break;
 	case hwmon_power_max:
-		*val = iccsense->power_w_max;
+		*val = (long)iccsense->power_w_max * 1000L;
 		break;
 	case hwmon_power_crit:
-		*val = iccsense->power_w_crit;
+		*val = (long)iccsense->power_w_crit * 1000L;
 		break;
 	default:
 		return -EOPNOTSUPP;
@@ -700,7 +702,7 @@ nouveau_hwmon_init(struct drm_device *dev)
 		if (nvkm_therm_temp_get(therm) >= 0)
 			special_groups[i++] = &temp1_auto_point_sensor_group;
 		if (therm->fan_get && therm->fan_get(therm) >= 0 &&
-		    !nvkm_pmu_fan_controlled(therm->subdev.device))
+		    !nvkm_therm_fan_hw_controlled(therm))
 			special_groups[i++] = &pwm_fan_sensor_group;
 	}
 
