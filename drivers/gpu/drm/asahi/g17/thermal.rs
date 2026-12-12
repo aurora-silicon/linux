@@ -30,6 +30,8 @@ use kernel::{bindings, prelude::*};
 // fans.c: the SMC hwmon cell's fan requests and thermal zone reads, which have stubs where
 // their drivers are not built.
 extern "C" {
+    fn asahi_zone_described(name: *const c_char) -> bool;
+    fn asahi_soc_die_key(key: *const c_char) -> bool;
     fn asahi_zone_temp(name: *const c_char, temp: *mut c_int) -> c_int;
     fn asahi_zone_passive(name: *const c_char, temp: *mut c_int) -> c_int;
     fn asahi_fans_request(dev: *mut c_void, permille: c_uint, min_step_rpm: c_uint) -> c_int;
@@ -240,6 +242,37 @@ fn zone_temperature_mc(_provider: &SensorProvider, name: &CStr) -> Option<i32> {
     (unsafe { asahi_zone_temp(name.as_ptr(), &mut temp) } == 0)
         .then_some(temp)
         .filter(|temp| (0..=125_000).contains(temp))
+}
+
+/// A measured source for telemetry. Decide support at probe from the machine
+/// description, independently of GPU firmware and sensor provider probe order.
+pub(super) struct MeasuredHotspot {
+    direct: bool,
+    soc_die: bool,
+}
+
+impl MeasuredHotspot {
+    pub(super) fn described() -> Option<Self> {
+        // SAFETY: both names are NUL-terminated and have static lifetimes.
+        let direct = unsafe { asahi_zone_described(J714_HOTSPOT_ZONE.as_ptr()) };
+        // SAFETY: the key is NUL-terminated and has a static lifetime.
+        let soc_die = unsafe { asahi_soc_die_key(c"TCMb".as_ptr()) };
+        (direct || soc_die).then_some(Self { direct, soc_die })
+    }
+
+    /// A missing reading never selects the governor's GPU die estimate.
+    pub(super) fn read_mc(&self) -> Option<i32> {
+        let provider = SensorProvider::acquire()?;
+        if self.direct {
+            if let Some(mc) = zone_temperature_mc(&provider, J714_HOTSPOT_ZONE) {
+                return Some(mc);
+            }
+        }
+        if self.soc_die {
+            return zone_temperature_mc(&provider, SOC_DIE_ZONE);
+        }
+        None
+    }
 }
 
 /// SoC hotspot temperature in milli-C (the hottest GPU die sensor plus its offset when the hotspot

@@ -35,7 +35,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 
 HWMON_FIRST = "static bool macsmc_hwmon_fan_settable(const struct device_node *fan)"
-HWMON_LAST = "EXPORT_SYMBOL_GPL(macsmc_hwmon_hotspot_assist_available);"
+HWMON_LAST = "EXPORT_SYMBOL_GPL(macsmc_hwmon_single_die_key);"
 FANS_FIRST = "int asahi_fans_request_described(struct device *dev, unsigned int permille,"
 
 # Board trees: the exact fans the request may write there, or None when the tree
@@ -226,6 +226,11 @@ static int of_property_count_strings(const struct device_node *np, const char *n
 	return fdt_stringlist_count(blob, np->offset, name);
 }
 
+static int of_property_match_string(const struct device_node *np, const char *name, const char *key)
+{
+	return fdt_stringlist_search(blob, np->offset, name, key);
+}
+
 static int of_property_read_u32(const struct device_node *np, const char *name, u32 *out)
 {
 	int len;
@@ -287,9 +292,11 @@ int main(int argc, char **argv)
 	FILE *file = fopen(argv[1], "rb");
 	int hwmon;
 
-	if (argc != 2 || !file || fread(buffer, 1, sizeof(buffer), file) == 0)
+	if ((argc != 2 && argc != 3) || !file || fread(buffer, 1, sizeof(buffer), file) == 0)
 		return 2;
 	blob = buffer;
+	if (argc == 3)
+		return macsmc_hwmon_single_die_key(argv[2]) ? 0 : 1;
 	printf("%s\n", macsmc_hwmon_hotspot_assist_available() ? "governs" : "idle");
 	for (hwmon = fdt_node_offset_by_compatible(blob, -1, "apple,smc-hwmon"); hwmon >= 0;
 	     hwmon = fdt_node_offset_by_compatible(blob, hwmon, "apple,smc-hwmon")) {
@@ -939,6 +946,20 @@ def main():
             print(f"ok {label}: {'governs' if got_governs else 'idle'} {providers}")
 
     if args.mutation != "drop-budget-release-pending":
+        # Telemetry only needs the described source, regardless of any fan policy.
+        for name, props, status, expected in [
+            ("single", 'apple,soc-die-keys = "TCMb";', "", True),
+            ("aggregate", 'apple,soc-die-keys = "TCMb", "Tg0D";', "", False),
+            ("other", DIE_OTHER, "", False),
+            ("absent", "", "", False),
+            ("disabled", DIE_TCMB, 'status = "disabled";', False),
+        ]:
+            dtb = compile_synthetic(args.output, args.dtc, "sensor-" + name,
+                                    hwmon_node("smc", props, [], status))
+            ret = subprocess.run([str(binary), str(dtb), "TCMb"]).returncode
+            if ret != (0 if expected else 1):
+                print(f"FAIL line {sys._getframe().f_lineno}: hotspot capability {name}")
+                failures += 1
         for name, (zone, fans, written, pol) in SYNTHETIC.items():
             check(f"synthetic {name}",
                   compile_synthetic(args.output, args.dtc, name, hwmon_node("smc", zone, fans)),

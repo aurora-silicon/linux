@@ -123,7 +123,7 @@ static ssize_t agx_qualified_stats_show(struct asahi_stats_attribute *stats, cha
 	else
 		n += sysfs_emit_at(buf, n, "pstate %s\n",
 				   asahi_stats_quality(snap.pstate_status));
-	/* No host frequency request, measured power or temperature. */
+	/* No host frequency request. */
 	n += sysfs_emit_at(buf, n, "requested_frequency_hz unsupported\n");
 	/*
 	 * Firmwares with a pstate protocol (V26A428, T6041 25G83) report
@@ -302,12 +302,14 @@ static ssize_t gpu_mem_limit_pct_store(struct device *dev,
 #define ASAHI_HWMON_CACHE_NS	250000000LL
 
 static void asahi_hwmon_sample(struct asahi_stats_attribute *stats,
-			       struct asahi_qualified_stats *out)
+			       struct asahi_qualified_stats *out, bool power)
 {
 	ktime_t now = ktime_get();
 
 	mutex_lock(&stats->hwmon_lock);
-	if (!stats->hwmon_at || ktime_sub(now, stats->hwmon_at) >= ASAHI_HWMON_CACHE_NS) {
+	/* Revalidate power against crash and recovery state before returning it. */
+	if (!stats->hwmon_at || (power && stats->hwmon_snap.power_status == 1) ||
+	    ktime_sub(now, stats->hwmon_at) >= ASAHI_HWMON_CACHE_NS) {
 		stats->read(stats->snapshot, &stats->hwmon_snap);
 		stats->hwmon_at = now ? now : 1;
 	}
@@ -337,7 +339,7 @@ static int asahi_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
 	struct asahi_stats_attribute *stats = dev_get_drvdata(dev);
 	struct asahi_qualified_stats snap;
 
-	asahi_hwmon_sample(stats, &snap);
+	asahi_hwmon_sample(stats, &snap, type == hwmon_power);
 
 	switch (type) {
 	case hwmon_temp:
@@ -398,7 +400,7 @@ static ssize_t freq1_input_show(struct device *dev,
 	struct asahi_stats_attribute *stats = dev_get_drvdata(dev);
 	struct asahi_qualified_stats snap;
 
-	asahi_hwmon_sample(stats, &snap);
+	asahi_hwmon_sample(stats, &snap, false);
 	if (snap.pstate_status == 1 && (snap.achieved_frequency_hz || !snap.pstate))
 		return sysfs_emit(buf, "%llu\n",
 				  (unsigned long long)snap.achieved_frequency_hz);
@@ -409,7 +411,7 @@ static DEVICE_ATTR_RO(freq1_input);
 static ssize_t freq1_label_show(struct device *dev,
 				struct device_attribute *attr, char *buf)
 {
-	return sysfs_emit(buf, "sclk\n");
+	return sysfs_emit(buf, "GPU\n");
 }
 static DEVICE_ATTR_RO(freq1_label);
 
@@ -443,7 +445,7 @@ static void asahi_hwmon_register(struct device *dev,
 	if (!stats->hwmon_has_power && !stats->hwmon_has_temp && !stats->hwmon_has_freq)
 		return;
 
-	hwmon = hwmon_device_register_with_info(dev, "asahi_gpu", stats,
+	hwmon = hwmon_device_register_with_info(dev, "aurora_gpu", stats,
 						&asahi_hwmon_chip,
 						stats->hwmon_has_freq ? asahi_hwmon_groups : NULL);
 	if (IS_ERR(hwmon)) {

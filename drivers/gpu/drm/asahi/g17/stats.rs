@@ -50,16 +50,15 @@ impl StateFrequencies {
     }
 }
 
-/// The device's shared state, the frequency of each performance state the firmware
-/// reports, the cached hotspot reading and its time, and whether the firmware build's layout
-/// carries a readable GPU power word (`fw::m5::initdata::Graph::reports_gpu_power`).
-pub(crate) struct Reader(
-    pub(super) Arc<Shared>,
-    pub(super) Option<StateFrequencies>,
-    AtomicI32,
-    AtomicU64,
-    bool,
-);
+/// Session state and per-device sensor capabilities, fixed at probe.
+pub(crate) struct Reader {
+    pub(super) shared: Arc<Shared>,
+    frequencies: Option<StateFrequencies>,
+    power: bool,
+    hotspot: Option<super::thermal::MeasuredHotspot>,
+    hotspot_mc: AtomicI32,
+    hotspot_at: AtomicU64,
+}
 
 impl Reader {
     /// `power`: the firmware build's layout carries a readable GPU power word. Without it
@@ -69,30 +68,31 @@ impl Reader {
         frequencies: Option<StateFrequencies>,
         power: bool,
     ) -> Self {
-        Self(
+        Self {
             shared,
             frequencies,
-            AtomicI32::new(HOTSPOT_NONE),
-            AtomicU64::new(0),
             power,
-        )
+            hotspot: super::thermal::MeasuredHotspot::described(),
+            hotspot_mc: AtomicI32::new(HOTSPOT_NONE),
+            hotspot_at: AtomicU64::new(0),
+        }
     }
 
     /// Power is a static capability: only an M5 firmware whose layout carries the power word.
     fn power_supported(&self) -> bool {
-        self.0.variant.m5_commands && self.4
+        self.shared.variant.m5_commands && self.power
     }
 
-    fn cached_hotspot_mc(&self) -> Option<i32> {
+    fn cached_hotspot_mc(&self, sensor: &super::thermal::MeasuredHotspot) -> Option<i32> {
         let now = super::now_ns();
-        let at = self.3.load(Ordering::Relaxed);
+        let at = self.hotspot_at.load(Ordering::Acquire);
         let val = if at == 0 || now.saturating_sub(at) >= HOTSPOT_CACHE_NS {
-            let fresh = super::thermal::hotspot_temperature_mc().unwrap_or(HOTSPOT_NONE);
-            self.2.store(fresh, Ordering::Relaxed);
-            self.3.store(now.max(1), Ordering::Relaxed);
+            let fresh = sensor.read_mc().unwrap_or(HOTSPOT_NONE);
+            self.hotspot_mc.store(fresh, Ordering::Relaxed);
+            self.hotspot_at.store(now.max(1), Ordering::Release);
             fresh
         } else {
-            self.2.load(Ordering::Relaxed)
+            self.hotspot_mc.load(Ordering::Relaxed)
         };
         (val != HOTSPOT_NONE).then_some(val)
     }
@@ -101,7 +101,7 @@ impl Reader {
         let mut view = self.read_firmware();
         if view.pstate_status == super::telemetry::VALID {
             view.achieved_frequency_hz = self
-                .1
+                .frequencies
                 .as_ref()
                 .and_then(|states| states.hz(view.pstate))
                 .unwrap_or(0);
@@ -110,8 +110,8 @@ impl Reader {
             view.power_status = super::telemetry::UNSUPPORTED;
             view.power_mw = 0;
         }
-        if self.0.variant.m5_commands {
-            if let Some(mc) = self.cached_hotspot_mc() {
+        if let Some(sensor) = &self.hotspot {
+            if let Some(mc) = self.cached_hotspot_mc(sensor) {
                 view.temp_status = super::telemetry::VALID;
                 view.temp_mc = mc;
             } else {
@@ -128,7 +128,7 @@ impl Reader {
     /// The frequency of the state the GPU runs at, while the firmware reports one, and the
     /// highest frequency of its states, in Hz; `None` without the states' frequencies.
     pub(crate) fn frequency(&self) -> Option<(Option<u64>, u64)> {
-        let max = self.1.as_ref()?.max_hz()?;
+        let max = self.frequencies.as_ref()?.max_hz()?;
         let view = self.read();
         // State 0 is off: the gated GPU runs at no frequency.
         let current = (view.pstate_status == super::telemetry::VALID
@@ -138,13 +138,14 @@ impl Reader {
     }
 
     fn read_firmware(&self) -> Readout {
-        let protocol = self.0.variant.telemetry_protocol;
+        let protocol = self.shared.variant.telemetry_protocol;
         let power = self.power_supported();
-        let mut state = self.0.state.lock();
+        let mut state = self.shared.state.lock();
         let Some(firmware) = state.as_deref_mut() else {
             return qualify(protocol, Readout::default());
         };
-        if self.0.crashed.load(Ordering::Acquire) || firmware.recovery.pending() {
+        let unhealthy = self.shared.crashed.load(Ordering::Acquire) || firmware.recovery.pending();
+        if unhealthy {
             firmware.rings.invalidate_statistics();
         } else {
             // A statistics producer update need not coincide with an event
@@ -155,14 +156,14 @@ impl Reader {
             for &role in firmware.roles() {
                 firmware
                     .rings
-                    .drain_statistics(&self.0.dev, &firmware.init, role);
+                    .drain_statistics(&self.shared.dev, &firmware.init, role);
             }
             // Power may have changed while copying the records. Do not
             // export samples across an observed boundary.
             firmware.observe_statistics_power();
         }
         let mut view = qualify(protocol, firmware.rings.read_statistics(super::now_ns()));
-        if power {
+        if power && !unhealthy && !firmware.rings.statistics_suspended() {
             if let Ok(mw) = firmware.init.m5_gpu_power_mw() {
                 view.power_status = super::telemetry::VALID;
                 view.power_mw = mw;
@@ -172,7 +173,7 @@ impl Reader {
     }
 
     pub(crate) fn suspend(&self, suspended: bool) {
-        if let Some(firmware) = self.0.state.lock().as_deref_mut() {
+        if let Some(firmware) = self.shared.state.lock().as_deref_mut() {
             firmware.rings.suspend_statistics(suspended);
         }
     }

@@ -865,6 +865,30 @@ bool macsmc_hwmon_hotspot_assist_available(void)
 EXPORT_SYMBOL_GPL(macsmc_hwmon_hotspot_assist_available);
 
 /**
+ * macsmc_hwmon_single_die_key() - check the source of the SoC die thermal zone
+ * @key: expected SMC key
+ *
+ * Return: true if the machine describes @key as the only input to the die
+ * zone. Multiple keys give a maximum over several sensors, which cannot be
+ * attributed to any particular one. The provider may still be probing.
+ */
+bool macsmc_hwmon_single_die_key(const char *key)
+{
+	struct device_node *np;
+
+	for_each_compatible_node(np, NULL, "apple,smc-hwmon") {
+		if (macsmc_hwmon_node_path_available(np) &&
+		    of_property_count_strings(np, "apple,soc-die-keys") == 1 &&
+		    of_property_match_string(np, "apple,soc-die-keys", key) == 0) {
+			of_node_put(np);
+			return true;
+		}
+	}
+	return false;
+}
+EXPORT_SYMBOL_GPL(macsmc_hwmon_single_die_key);
+
+/**
  * macsmc_hwmon_hotspot_assist_policy() - read hotspot fan-assistance policy from @dev
  * @dev: the bound macsmc-hwmon device; the caller holds its device lock
  * @policy: optional destination for trigger/release temperatures and hold time

@@ -8,8 +8,24 @@
 #include <linux/device.h>
 #include <linux/err.h>
 #include <linux/mfd/macsmc.h>
+#include <linux/of.h>
 #include <linux/thermal.h>
 #include "fans.h"
+
+bool asahi_zone_described(const char *name)
+{
+	struct device_node *zones __free(device_node) = of_find_node_by_path("/thermal-zones");
+	struct device_node *zone __free(device_node) = of_get_child_by_name(zones, name);
+
+	return IS_ENABLED(CONFIG_THERMAL_OF) && IS_ENABLED(CONFIG_SENSORS_MACSMC_HWMON) &&
+	       zone && of_device_is_available(zones) && of_device_is_available(zone) &&
+	       of_property_present(zone, "thermal-sensors");
+}
+
+bool asahi_soc_die_key(const char *key)
+{
+	return IS_ENABLED(CONFIG_THERMAL) && macsmc_hwmon_single_die_key(key);
+}
 
 int asahi_zone_temp(const char *name, int *temp)
 {

@@ -3,6 +3,8 @@
 #define _ASAHI_G17_FANS_H
 #include <linux/types.h>
 struct device;
+bool asahi_zone_described(const char *name);
+bool asahi_soc_die_key(const char *key);
 int asahi_zone_temp(const char *name, int *temp);
 int asahi_zone_passive(const char *name, int *temp);
 int asahi_fans_request(struct device *dev, unsigned int permille, unsigned int min_step_rpm);
