@@ -804,7 +804,7 @@ ASAHI_TESTS = {
                                    'skip-pending-error-fallback',
                                    'single-slot-bailout',
                                    'skip-epoch-check',
-                                   'skip-generation-bump'), []),
+                                   'skip-generation-bump', 'reclaim-wait-fence', 'reclaim-wait-entry'), []),
     'g17-m5-gating-hold-tests.py': [([], PASS)]
         + mutations('--mutation', ('configure-uses-persistent-hold',
                                    'transient-sets-held-flag',

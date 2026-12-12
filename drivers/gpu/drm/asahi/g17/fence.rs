@@ -45,12 +45,20 @@ impl FenceOps for CompletionFence {
 }
 
 /// Give independently retired work a timeline that fence merging cannot subsume.
-pub(crate) fn independent(contexts: &FenceContexts) -> Result<UserFence<CompletionFence>> {
-    let fence = contexts.new_fence(0, CompletionFence)?;
+fn distinct_context(fence: UniqueFence<CompletionFence>) -> UserFence<CompletionFence> {
     // SAFETY: The fence is unique and unpublished: there are no waiters, callbacks or
     // shared references. The DMA-fence allocator supplies a globally unique context.
     unsafe { (*fence.raw()).context = bindings::dma_fence_context_alloc(1) };
-    Ok(fence.into())
+    fence.into()
+}
+
+pub(crate) fn independent(contexts: &FenceContexts) -> Result<UserFence<CompletionFence>> {
+    contexts.new_fence(0, CompletionFence).map(distinct_context)
+}
+
+/// A capacity wait can be needed to signal an already visible submission.
+pub(crate) fn independent_nowait(contexts: &FenceContexts) -> Result<UserFence<CompletionFence>> {
+    contexts.new_fence_nowait(0, CompletionFence).map(distinct_context)
 }
 
 /// An immutable failure fence allocated before the queue is exposed to ioctls.

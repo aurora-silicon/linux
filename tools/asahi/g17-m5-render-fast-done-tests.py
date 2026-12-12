@@ -7,7 +7,9 @@ Verifies:
    `drivers/gpu/drm/asahi/g17/availability.rs`: zero mutex locks when no
    waiter is registered, `generation` still advances on every `notify()`,
    `notify_own()` works, and multi-threaded `observe -> wait` vs `notify`
-   suffers zero lost wakeups.
+   suffers zero lost wakeups. Both waiter allocations must avoid direct
+   reclaim. Inject failure on each and check that a live registration still
+   signals and every successful registration has a distinct timeline.
 2. `DirectHost::notify_render()` (`runtime/render/direct.rs`) drops
    `self.m5_outer` (after submission history) and `self.render` in strict
    reverse acquisition order BEFORE calling `self.port.notify()`.
@@ -61,6 +63,9 @@ def ordered_ok(source, *parts):
 
 def build_harness(mutation=None):
     avail_src = (G17 / 'availability.rs').read_text()
+    fence_src = (G17 / 'fence.rs').read_text()
+    distinct = item(fence_src, 'fn distinct_context(')
+    independent_nowait = item(fence_src, 'pub(crate) fn independent_nowait(')
     direct_src = (G17 / 'runtime/render/direct.rs').read_text()
     observe_src = (G17 / 'runtime/render/observe.rs').read_text()
     events_src = (G17 / 'runtime/events.rs').read_text()
@@ -108,6 +113,10 @@ def build_harness(mutation=None):
             'true',
             1,
         )
+    elif mutation == 'reclaim-wait-fence':
+        independent_nowait = independent_nowait.replace('new_fence_nowait(', 'new_fence(', 1)
+    elif mutation == 'reclaim-wait-entry':
+        avail_wait = avail_wait.replace('GFP_NOWAIT', 'GFP_KERNEL', 1)
     elif mutation == 'skip-generation-bump':
         avail_advance = avail_advance.replace(
             'if !self.observed.load(Ordering::Relaxed) && !self.has_waiters.load(Ordering::Relaxed) {',
@@ -176,28 +185,70 @@ def build_harness(mutation=None):
     # Adapt Availability::observe(), wait(), and advance() for host compilation to test the real Dekker protocol.
     host_observe = avail_observe.replace('pub(crate) ', '')
     host_wait = avail_wait.replace('pub(crate) ', '')
-    host_wait = host_wait.replace('Result<Option<Fence>>', 'Result<Option<Arc<AtomicBool>>>')
-    host_wait = host_wait.replace('fence::independent(&self.fences)?', 'Ok::<_, i32>(Arc::new(AtomicBool::new(false)))?')
     host_wait = host_wait.replace('KBox::new(', 'HostBox::new(')
-    host_wait = host_wait.replace(',\n            GFP_KERNEL,\n        )?', ')?')
     host_wait = host_wait.replace('Fence::from_fence(&fence)', 'fence')
     host_wait = host_wait.replace('self.state.lock()', 'self.lock_state()')
 
     host_advance = avail_advance.replace('self.state.lock()', 'self.lock_state()')
-    host_advance = host_advance.replace('entry.fence.signal();', 'entry.fence.store(true, Ordering::Release);')
+    host_advance = host_advance.replace('entry.fence.signal();', 'entry.fence.ready.store(true, Ordering::Release);')
 
     return f'''
 use std::sync::{{Arc, Mutex, MutexGuard, atomic::{{AtomicBool, AtomicU64, AtomicUsize, Ordering}}}};
 
 type Result<T = ()> = std::result::Result<T, i32>;
 
+const GFP_NOWAIT: bool = false;
+const GFP_KERNEL: bool = true;
+const ENOMEM: i32 = -12;
+static FAIL_FENCE: AtomicBool = AtomicBool::new(false);
+static FAIL_ENTRY: AtomicBool = AtomicBool::new(false);
+
 struct HostBox;
 impl HostBox {{
-    fn new<T>(v: T) -> Result<Box<T>> {{ Ok(Box::new(v)) }}
+    fn new<T>(v: T, reclaim: bool) -> Result<Box<T>> {{
+        assert!(!reclaim, "capacity waiter entry may recurse into reclaim");
+        if FAIL_ENTRY.swap(false, Ordering::Relaxed) {{ return Err(ENOMEM); }}
+        Ok(Box::new(v))
+    }}
+}}
+
+struct CompletionFence;
+struct HostFence<T> {{ _inner: T, context: u64, ready: AtomicBool }}
+type UserFence<T> = Arc<HostFence<T>>;
+type Fence = UserFence<CompletionFence>;
+struct UniqueFence<T>(std::cell::UnsafeCell<HostFence<T>>);
+impl<T> UniqueFence<T> {{
+    fn raw(&self) -> *mut HostFence<T> {{ self.0.get() }}
+}}
+impl From<UniqueFence<CompletionFence>> for Fence {{
+    fn from(fence: UniqueFence<CompletionFence>) -> Self {{ Arc::new(fence.0.into_inner()) }}
+}}
+struct FenceContexts;
+impl FenceContexts {{
+    fn new_fence<T>(&self, _: u32, _: T) -> Result<UniqueFence<T>> {{
+        panic!("capacity waiter fence may recurse into reclaim");
+    }}
+    fn new_fence_nowait<T>(&self, index: u32, inner: T) -> Result<UniqueFence<T>> {{
+        assert_eq!(index, 0);
+        if FAIL_FENCE.swap(false, Ordering::Relaxed) {{ return Err(ENOMEM); }}
+        Ok(UniqueFence(std::cell::UnsafeCell::new(HostFence {{
+            _inner: inner, context: 0, ready: AtomicBool::new(false),
+        }})))
+    }}
+}}
+mod bindings {{
+    use super::*;
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    pub fn dma_fence_context_alloc(n: u64) -> u64 {{ NEXT.fetch_add(n, Ordering::Relaxed) }}
+}}
+mod fence {{
+    use super::*;
+    {distinct}
+    {independent_nowait}
 }}
 
 struct Entry {{
-    fence: Arc<AtomicBool>,
+    fence: Fence,
     next: Option<Box<Entry>>,
 }}
 
@@ -206,6 +257,7 @@ struct State {{
 }}
 
 struct Availability {{
+    fences: FenceContexts,
     generation: AtomicU64,
     observed: AtomicBool,
     has_waiters: AtomicBool,
@@ -216,6 +268,7 @@ struct Availability {{
 impl Availability {{
     fn new() -> Arc<Self> {{
         Arc::new(Self {{
+            fences: FenceContexts,
             generation: AtomicU64::new(0),
             observed: AtomicBool::new(false),
             has_waiters: AtomicBool::new(false),
@@ -237,6 +290,27 @@ impl Availability {{
     {host_wait}
 
     {host_advance}
+}}
+
+fn test_wait_allocations() {{
+    let a = Availability::new();
+    let observed = a.observe();
+    for fail in [&FAIL_FENCE, &FAIL_ENTRY] {{
+        fail.store(true, Ordering::Relaxed);
+        assert!(matches!(a.wait(observed), Err(ENOMEM)));
+        assert!(!a.has_waiters());
+        assert_eq!(a.lock_trips.load(Ordering::Relaxed), 0);
+    }}
+    let first = a.wait(observed).unwrap().unwrap();
+    FAIL_ENTRY.store(true, Ordering::Relaxed);
+    assert!(matches!(a.wait(observed), Err(ENOMEM)));
+    assert!(a.has_waiters());
+    let second = a.wait(observed).unwrap().unwrap();
+    assert_ne!(first.context, second.context, "capacity fences must not share a timeline");
+    assert!(!first.ready.load(Ordering::Acquire) && !second.ready.load(Ordering::Acquire));
+    a.notify();
+    assert!(first.ready.load(Ordering::Acquire) && second.ready.load(Ordering::Acquire));
+    assert!(!a.has_waiters());
 }}
 
 fn test_availability_zero_waiter_and_dekker_race() {{
@@ -277,7 +351,7 @@ fn test_availability_zero_waiter_and_dekker_race() {{
     for _ in 0..4000 {{
         let obs = a.observe();
         if let Some(fence) = a.wait(obs).unwrap() {{
-            while !fence.load(Ordering::Acquire) {{
+            while !fence.ready.load(Ordering::Acquire) {{
                 std::thread::yield_now();
             }}
         }}
@@ -341,6 +415,7 @@ fn main() {{
     assert!({str(fast_render_guards_ok).lower()}, "try_fast_observe_render must guard all non-steady states");
     assert!({str(turn_order_ok).lower()}, "runtime_event_turn must scope fast_epoch and fold observe_renders locks");
     assert!({str(changed_waiters_ok).lower()}, "Shared::note_changed must wake render waiters only");
+    test_wait_allocations();
     test_availability_zero_waiter_and_dekker_race();
     test_multi_slot_fast_render();
     println!("PASS g17-m5-render-fast-done-tests");
@@ -355,7 +430,9 @@ def main():
                                                'skip-pending-error-fallback',
                                                'single-slot-bailout',
                                                'skip-epoch-check',
-                                               'skip-generation-bump'])
+                                               'skip-generation-bump',
+                                               'reclaim-wait-fence',
+                                               'reclaim-wait-entry'])
     args = parser.parse_args()
     src = build_harness(args.mutation)
     rustc = os.environ.get('HOSTRUSTC', 'rustc')
