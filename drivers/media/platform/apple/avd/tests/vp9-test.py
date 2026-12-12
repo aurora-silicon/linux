@@ -86,18 +86,6 @@ static void v4l2_ctrl_unlock(struct v4l2_ctrl *ctrl)
  locked_ctrl = NULL;
 }
 
-static void *kmemdup(const void *source, size_t size, int flags)
-{
- void *copy;
-
- (void)flags;
- assert(locked_ctrl);
- copy = malloc(size);
- if (copy)
-  memcpy(copy, source, size);
- return copy;
-}
-
 static struct v4l2_ctrl *v4l2_ctrl_find(void *h,u32 id) {
  (void)h;frame_ctrl.p_cur.p=&params;update_ctrl.p_cur.p=&updates;
  return id==V4L2_CID_STATELESS_VP9_FRAME?&frame_ctrl:&update_ctrl;
