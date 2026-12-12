@@ -519,6 +519,12 @@ ASAHI_TESTS = {
     'cio-s2idle-plan-tests.py': [(out('--output'), PASS),
                                  (out('--output') + ['--old-ref', '7f674cf7d5a872e892e60dfdab867b3dcd372372'],
                                   KILL)],
+    # f02aed54995d omits sleep_dp_undo_work in apple_cio_shutdown() and runs
+    # apple_cio_stop() under acio->lock without quiescing works in apple_cio_reboot_notify().
+    'cio-teardown-quiesce-tests.py': [(out(), PASS),
+                                      (out() + ['--old-ref', 'f02aed54995d'], KILL)]
+        + mutations('--mutation', ('shutdown-skips-dp-undo', 'undo-after-restart',
+                                   'reboot-skips-quiesce'), out()),
     'centauri-wifi-pm-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
     'centauri-wifi-avoid-tests.py': [([], PASS), (['--negative-control'], KILL)],
     'centauri-scan-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
