@@ -360,8 +360,8 @@ impl From<HandshakeStop> for SessionStop {
     }
 }
 
-/// One keyboard exchange: a command and, if `reply_id` is not 0, its reply.
-fn ta_command(cmd: &[u8], reply_id: u8, cap: usize, timeout_ms: u32) -> core::result::Result<KVec<u8>, i32> {
+/// Send one physical frame and optionally wait for the logical reply.
+fn ta_send_frame(cmd: &[u8], reply_id: u8, cap: usize, timeout_ms: u32) -> core::result::Result<KVec<u8>, i32> {
     let mut reply = KVec::new();
     reply.resize(cap, 0, GFP_KERNEL).map_err(|_| -12)?;
     // SAFETY: both buffers are live for the call; the shim stops writing to
@@ -560,7 +560,7 @@ fn stac_ta_handshake<C: TaChannel>(ch: &mut C) -> core::result::Result<Attach, H
 /// host against a keyboard already waiting for the next frame. If `reply_id`
 /// is not 0 the reply is awaited after the last frame and returned; otherwise
 /// the report is fire-and-forget and an empty vector is returned.
-fn ta_set_logical(
+fn ta_command(
     report: &[u8],
     reply_id: u8,
     cap: usize,
@@ -571,7 +571,7 @@ fn ta_set_logical(
     }
     let body = &report[1..];
     if body.len() <= wire::XFE_DIRECT_MAX {
-        return ta_command(report, reply_id, cap, timeout_ms);
+        return ta_send_frame(report, reply_id, cap, timeout_ms);
     }
     let logical_id = report[0];
     let n = wire::xfe_frame_count(body.len());
@@ -580,11 +580,11 @@ fn ta_set_logical(
         if k + 1 == n {
             // The last frame completes the logical report: its reply, if any,
             // covers the whole object and follows this frame.
-            return ta_command(&frame, reply_id, cap, timeout_ms);
+            return ta_send_frame(&frame, reply_id, cap, timeout_ms);
         }
         // Earlier frames are streamed with no reply awaited; the keyboard
         // answers only after the last one.
-        ta_command(&frame, 0, 0, 0)?;
+        ta_send_frame(&frame, 0, 0, 0)?;
     }
     Ok(KVec::new())
 }
@@ -607,7 +607,7 @@ impl SepData {
     }
 
     /// One raw operation of `stac` for
-    /// the research interface (`ta_research=1`): `[u32 kind][u32 status][body]`.
+    /// the research interface (`CONFIG_APPLE_SEP_TA_RESEARCH` and `ta_research=1`): `[u32 kind][u32 status][body]`.
     pub(crate) fn stac_raw(&self, opcode: u16, req: &[u8], out: &mut [u8]) -> Result<usize> {
         if out.len() < 8 {
             return Err(EINVAL);
@@ -783,7 +783,7 @@ impl SepData {
         // form, not a direct SET 0x60 (which is the already-paired session's).
         let check_seq = self.stac_seq();
         let c = wire::command(wire::cmd::PAIRING_CHECK, check_seq, &host).map_err(|_| io(check_seq, -12))?;
-        let r = ta_set_logical(&c, wire::reply::PAIRING_CHECK, wire::PAIRING_CHECK_REPLY_LEN, REPLY_MS)
+        let r = ta_command(&c, wire::reply::PAIRING_CHECK, wire::PAIRING_CHECK_REPLY_LEN, REPLY_MS)
             .map_err(|e| io(check_seq, e))?;
         // A keyboard the other OS on this Mac paired answers "paired to this
         // host key" (01 01 00): the host key is shared, the enclave's pairing
@@ -815,11 +815,11 @@ impl SepData {
         let chain_seq = self.stac_seq();
         for i in 0..wire::fragment_count(chain.len()) {
             let f = wire::fragment(chain_seq, wire::kind::CHAIN, chain, i).map_err(|_| io(chain_seq, -22))?;
-            ta_set_logical(&f, 0, 0, 0).map_err(|e| io(chain_seq, e))?;
+            ta_command(&f, 0, 0, 0).map_err(|e| io(chain_seq, e))?;
         }
         let host_seq = self.stac_seq();
         let c = wire::command(wire::cmd::HOST_OBJECT, host_seq, &host).map_err(|_| io(host_seq, -12))?;
-        let r = ta_set_logical(&c, wire::reply::HOST_OBJECT, wire::REPLY_HEADER_LEN, REPLY_MS).map_err(|e| io(host_seq, e))?;
+        let r = ta_command(&c, wire::reply::HOST_OBJECT, wire::REPLY_HEADER_LEN, REPLY_MS).map_err(|e| io(host_seq, e))?;
         wire::check_reply(&r, wire::reply::HOST_OBJECT, host_seq).map_err(|e| kb(host_seq, e))?;
 
         // Step 6: the enclave's attestation; step 7: host object and the
@@ -828,14 +828,14 @@ impl SepData {
         let att_seq = self.stac_seq();
         for i in 0..wire::fragment_count(att.len()) {
             let f = wire::fragment(att_seq, wire::kind::ATTESTATION, att, i).map_err(|_| io(att_seq, -22))?;
-            ta_set_logical(&f, 0, 0, 0).map_err(|e| io(att_seq, e))?;
+            ta_command(&f, 0, 0, 0).map_err(|e| io(att_seq, e))?;
         }
         let finish_seq = self.stac_seq();
         let mut p7 = KVec::new();
         p7.extend_from_slice(&host, GFP_KERNEL).map_err(|_| io(finish_seq, -12))?;
         p7.extend_from_slice(&begin[b.host_ephemeral.clone()], GFP_KERNEL).map_err(|_| io(finish_seq, -12))?;
         let c = wire::command(wire::cmd::PAIRING_FINISH, finish_seq, &p7).map_err(|_| io(finish_seq, -12))?;
-        let r = ta_set_logical(&c, wire::reply::ACCESSORY_MATERIAL, wire::MATERIAL_REPLY_LEN, MATERIAL_MS)
+        let r = ta_command(&c, wire::reply::ACCESSORY_MATERIAL, wire::MATERIAL_REPLY_LEN, MATERIAL_MS)
             .map_err(|e| io(finish_seq, e))?;
         let m = wire::parse_material(&r).map_err(|e| kb(finish_seq, e))?;
         let finish = stac_ops::pairing_finish_request(&id, &identity, &r[m.attestation], &r[m.certificate])

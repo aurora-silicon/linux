@@ -20,7 +20,7 @@
  * replies spread over 0x21 carriers or 0xfe pieces are reassembled first.
  * Input reports arriving while no reply is awaited are counted and dropped.
  *
- * ta_research=1 (off by default) adds a root-only debugfs file that runs one
+ * CONFIG_APPLE_SEP_TA_RESEARCH and ta_research=1 add a root-only debugfs file that runs one
  * raw operation of the enclave's trusted-accessory service per write, for
  * pairing from user space and for research.
  *
@@ -68,8 +68,6 @@ static struct {
 };
 
 #define SEP_TA_REASM_MAX	16384
-#define SEP_TA_DIRECT_MAX	42
-#define SEP_TA_CHUNK_OUT	39
 
 /* The one reply awaited, plus the input reassembler. */
 static struct {
@@ -101,9 +99,11 @@ static struct {
 #define SEP_TA_SYNC_LEN		33
 #define SEP_TA_RESYNC_MS	15000
 
+#ifdef CONFIG_APPLE_SEP_TA_RESEARCH
 static bool ta_research;
 module_param(ta_research, bool, 0444);
 MODULE_PARM_DESC(ta_research, "Research interface for the trusted-accessory service (debugfs)");
+#endif
 
 /*
  * Off by default. When on, a keyboard the enclave reports unpaired is paired
@@ -306,45 +306,6 @@ static void sep_ta_report(void *ctx, struct apple_ta_device *ta, u8 id,
 		atomic_inc(&sep_ta.dropped);
 }
 
-static ssize_t sep_ta_send_logical(const u8 *cmd, size_t len)
-{
-	u8 frame[4 + SEP_TA_CHUNK_OUT];
-	u8 prev[SEP_TA_CHUNK_OUT] = { 0 };
-	size_t blen, n, k;
-	int ret;
-
-	if (len < 1)
-		return -EINVAL;
-	blen = len - 1;
-	if (blen <= SEP_TA_DIRECT_MAX) {
-		ret = apple_ta_send(sep_ta.ta, HID_FEATURE_REPORT, cmd, len);
-		return ret >= 0 && ret != len ? -EIO : ret;
-	}
-	n = DIV_ROUND_UP(blen, SEP_TA_CHUNK_OUT);
-	for (k = 0; k < n; k++) {
-		size_t off = k * SEP_TA_CHUNK_OUT;
-		size_t plen = min_t(size_t, SEP_TA_CHUNK_OUT, blen - off);
-		u16 word = (k == 0) ? (0x4000 | n) :
-			   (k == n - 1) ? (0x8000 | plen) : k;
-
-		frame[0] = 0xfe;
-		frame[1] = cmd[0];
-		put_unaligned_le16(word, frame + 2);
-		memcpy(frame + 4, cmd + 1 + off, plen);
-		if (plen < SEP_TA_CHUNK_OUT)
-			memcpy(frame + 4 + plen, prev + plen,
-			       SEP_TA_CHUNK_OUT - plen);
-		memcpy(prev, frame + 4, SEP_TA_CHUNK_OUT);
-		ret = apple_ta_send(sep_ta.ta, HID_FEATURE_REPORT, frame,
-				    sizeof(frame));
-		if (ret < 0)
-			return ret;
-		if (ret != sizeof(frame))
-			return -EIO;
-	}
-	return len;
-}
-
 /*
  * Sends one feature report (@cmd[0] is its ID) and, unless @reply_id is 0,
  * waits up to @timeout_ms for the input report with that ID. Returns the
@@ -372,7 +333,10 @@ ssize_t sep_stac_ta_command(const u8 *cmd, size_t len, u8 reply_id, u8 *reply,
 		spin_unlock_irqrestore(&sep_ta_rx.lock, flags);
 	}
 	sep_ta_resync();
-	ret = sep_ta_send_logical(cmd, len);
+	/* Rust fragments logical reports before entering the transport. */
+	ret = apple_ta_send(sep_ta.ta, HID_FEATURE_REPORT, cmd, len);
+	if (ret >= 0 && ret != len)
+		ret = -EIO;
 	if (ret >= 0 && reply_id &&
 	    !wait_for_completion_timeout(&sep_ta_rx.done,
 					 msecs_to_jiffies(timeout_ms)))
@@ -470,6 +434,7 @@ module_param_cb(ta_session, &sep_ta_session_ops, NULL, 0200);
 MODULE_PARM_DESC(ta_session,
 		 "Write 1 to run the per-connection session for the attached Magic Keyboard with Touch ID");
 
+#ifdef CONFIG_APPLE_SEP_TA_RESEARCH
 /*
  * Research interface (ta_research=1 only): one raw operation of the enclave's
  * trusted-accessory service per write of [u16 opcode][u16 reply_max][body];
@@ -550,6 +515,8 @@ static const struct file_operations sep_ta_raw_fops = {
 	.llseek = noop_llseek,
 };
 
+#endif
+
 static const struct apple_ta_client_ops sep_ta_ops = {
 	.attach = sep_ta_attach,
 	.detach = sep_ta_detach,
@@ -580,11 +547,13 @@ int sep_stac_ta_register(void *ctx, sep_stac_ta_event_fn attached,
 	ret = apple_ta_register_client(&sep_ta_ops, ctx);
 	if (ret)
 		sep_ta.registered = false;
+#ifdef CONFIG_APPLE_SEP_TA_RESEARCH
 	else if (ta_research) {
 		sep_ta.debugfs = debugfs_create_dir("apple-sep-stac", NULL);
 		debugfs_create_file("raw", 0600, sep_ta.debugfs, NULL,
 				    &sep_ta_raw_fops);
 	}
+#endif
 	return ret;
 }
 

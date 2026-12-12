@@ -341,6 +341,18 @@ config APPLE_AOP
 
 	  Say 'y' here if you have an Apple laptop.
 
+config APPLE_AOP_VOICETRIGGER
+	tristate "Apple AOP voice trigger"
+	depends on APPLE_AOP
+	depends on PM_SLEEP
+	help
+	  The wake-word detector that runs on the "Always-on" Processor. It
+	  listens with a detection model userspace gives it and reports each
+	  detection through /dev/aop-voicetrigger; no audio reaches the host.
+	  The AOP keeps listening through suspend-to-idle.
+
+	  Say 'm' here if you want a wake word on an Apple laptop.
+
 config APPLE_SEP_FV_INTERFACE
 	bool
 
@@ -425,6 +437,16 @@ config APPLE_SEP_KUNIT_TEST
 	  Linux host-state store, the xART guard's decisions and its list
 	  of Linux's records, and how the fingerprint sensor is put to sleep.
 	  The tests touch no hardware.
+
+	  If unsure, say N.
+
+config APPLE_SEP_TA_RESEARCH
+	bool "Apple SEP trusted-accessory debug interface"
+	depends on APPLE_SEP && HID_APPLE_TA && DEBUG_FS && DEBUG_KERNEL
+	help
+	  Allow the ta_research module parameter to expose the raw
+	  trusted-accessory debugfs file for lab measurements. Normal
+	  keyboard pairing and verification do not need this interface.
 
 	  If unsure, say N.
 

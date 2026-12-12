@@ -44,7 +44,13 @@ def build_source(mutation: str | None) -> str:
         "static int\nnvkm_therm_update_linear(",
     )
 
-    gp100_code = extract_block(
+    therm_h_txt = THERM_GP100_C.with_name("gp100.h").read_text()
+    gp100_structs = (
+        "#define gp100_therm(p) container_of((p), struct gp100_therm, base)\n"
+        + therm_h_txt[therm_h_txt.index("#define GP102_CLKGATE_SYS_REGS"):
+                      therm_h_txt.index("#endif")]
+    )
+    gp100_code = gp100_structs + extract_block(
         therm_gp100_txt,
         "#define GP100_PMU_FALCON_CPUCTL",
         "static int\ngp100_fan_pwm_clock(",

@@ -222,7 +222,6 @@ allOf:
                       contains:
                         enum:
                           - apple,t6030-jpeg
-                          - apple,t6031-jpeg
                           - apple,t8122-jpeg
                 then:
                   properties:

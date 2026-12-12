@@ -27,6 +27,7 @@
 #include <linux/sched.h>
 #include <linux/soc/apple/dp-tunnel.h>
 #include <linux/soc/apple/rtkit.h>
+#include <linux/string_choices.h>
 #include <linux/unaligned.h>
 #include <linux/vmalloc.h>
 
@@ -5834,6 +5835,213 @@ bool dcp_edr_live(struct platform_device *pdev)
 	return dcp_panel_edr_supported(platform_get_drvdata(pdev));
 }
 
+#define DCP_IOMFB_BLOCK_COLOR_CURVE	0x34U
+#define DCP_IOMFB_COLOR_CURVE_SIZE	0x290U
+#define DCP_IOMFB_COLOR_CURVE_VERSION	1U
+#define DCP_IOMFB_BLOCK_MAX_DATA	4096U
+
+/* The arguments the IOMFB block get and set calls both start with. */
+struct dcp_iomfb_block_args {
+	__le64 task;
+	__le32 block_type;
+	__le32 block_index;
+	__le64 params[8];
+	__le32 param_count;
+} __packed;
+
+struct dcp_iomfb_get_block_req {
+	struct dcp_iomfb_block_args args;
+	__le64 data_size;
+} __packed;
+
+struct dcp_iomfb_get_block_resp {
+	u8 data[DCP_IOMFB_BLOCK_MAX_DATA];
+	__le32 status;
+} __packed;
+
+struct dcp_iomfb_set_block_req {
+	struct dcp_iomfb_block_args args;
+	u8 data[DCP_IOMFB_BLOCK_MAX_DATA];
+	__le64 data_size;
+	u8 reserved[16];
+} __packed;
+
+static_assert(sizeof(struct dcp_iomfb_get_block_req) == 0x5c);
+static_assert(sizeof(struct dcp_iomfb_get_block_resp) == 0x1004);
+static_assert(sizeof(struct dcp_iomfb_set_block_req) == 0x106c);
+static_assert(offsetof(struct dcp_iomfb_set_block_req, data_size) == 0x1054);
+
+/*
+ * One block call on its own IOMFB transaction, with the references of
+ * dcp_v27_set_cm_mode(): the transaction's release owns one and the caller
+ * the other, so a reply that comes after the wait gave up lands in memory
+ * the transaction still owns.  @buf holds the request, then the reply.
+ */
+struct dcp_block_rpc {
+	struct iomfb_transaction transaction;
+	struct kref ref;
+	struct completion done;
+	const struct dcp_method_entry *method;
+	u32 in_len;
+	u32 out_len;
+	bool replied;
+	u8 buf[];
+};
+
+static void dcp_block_rpc_free(struct kref *ref)
+{
+	kfree(container_of(ref, struct dcp_block_rpc, ref));
+}
+
+static void dcp_block_rpc_release(struct iomfb_transaction *transaction)
+{
+	struct dcp_block_rpc *rpc =
+		container_of(transaction, struct dcp_block_rpc, transaction);
+
+	kref_put(&rpc->ref, dcp_block_rpc_free);
+}
+
+static void dcp_block_rpc_done(struct apple_dcp *dcp, void *out, void *cookie)
+{
+	struct dcp_block_rpc *rpc = cookie;
+
+	if (out) {
+		memcpy(rpc->buf + rpc->in_len, out, rpc->out_len);
+		WRITE_ONCE(rpc->replied, true);
+	}
+	complete(&rpc->done);
+}
+
+static void dcp_block_rpc_start(struct apple_dcp *dcp,
+				struct iomfb_transaction *transaction)
+{
+	struct dcp_block_rpc *rpc =
+		container_of(transaction, struct dcp_block_rpc, transaction);
+
+	/* A send that did not go out is unwound and gets no callback. */
+	if (dcp_push_context(dcp, dcp_call_context(dcp, false), rpc->method,
+			     rpc->in_len, rpc->out_len, rpc->buf,
+			     dcp_block_rpc_done, rpc, true))
+		complete(&rpc->done);
+}
+
+static int dcp_block_call(struct apple_dcp *dcp, enum dcpep_method method,
+			  const void *in, u32 in_len, void *out, u32 out_len)
+{
+	struct dcp_block_rpc *rpc;
+	int ret;
+
+	rpc = kzalloc_flex(*rpc, buf, in_len + out_len);
+	if (!rpc)
+		return -ENOMEM;
+	kref_init(&rpc->ref);
+	init_completion(&rpc->done);
+	rpc->transaction.start = dcp_block_rpc_start;
+	rpc->transaction.release = dcp_block_rpc_release;
+	rpc->method = &dcp->v27_methods[method];
+	rpc->in_len = in_len;
+	rpc->out_len = out_len;
+	memcpy(rpc->buf, in, in_len);
+	kref_get(&rpc->ref);
+	ret = iomfb_queue(dcp, &rpc->transaction);
+	if (ret)
+		dcp_block_rpc_release(&rpc->transaction);
+	else if (!wait_for_completion_timeout(&rpc->done, msecs_to_jiffies(500)))
+		ret = -ETIMEDOUT;
+	else if (!READ_ONCE(rpc->replied))
+		ret = -EIO;
+	else
+		memcpy(out, rpc->buf + in_len, out_len);
+	kref_put(&rpc->ref, dcp_block_rpc_free);
+	return ret;
+}
+
+/* Layer 0, slot 0 of the colour curve block, for the channels in @mask. */
+static void dcp_layer0_curve_args(struct dcp_iomfb_block_args *args, u64 mask)
+{
+	args->block_type = cpu_to_le32(DCP_IOMFB_BLOCK_COLOR_CURVE);
+	args->params[2] = cpu_to_le64(mask);
+	args->param_count = cpu_to_le32(4);
+}
+
+/* Write an empty curve, its version word alone, to the channels in @mask. */
+static int dcp_set_layer0_curve(struct apple_dcp *dcp, u64 mask)
+{
+	struct dcp_iomfb_set_block_req *req __free(kfree) = kzalloc_obj(*req);
+	__le32 status;
+	int ret;
+
+	if (!req)
+		return -ENOMEM;
+	dcp_layer0_curve_args(&req->args, mask);
+	put_unaligned_le32(DCP_IOMFB_COLOR_CURVE_VERSION, req->data);
+	req->data_size = cpu_to_le64(DCP_IOMFB_COLOR_CURVE_SIZE);
+	ret = dcp_block_call(dcp, dcpep_v27_set_block_a119, req, sizeof(*req),
+			     &status, sizeof(status));
+	if (ret)
+		return ret;
+	return status ? -EREMOTEIO : 0;
+}
+
+/*
+ * A built-in panel with EDR headroom can come up with a colour curve on
+ * layer 0, restored from persistent display settings.  While it is active
+ * the firmware runs PQ surfaces through that SDR curve scaled by 100
+ * instead of its own PQ EOTF, and HDR output above about 10 nits clips to
+ * white.  Read layer 0 slot 0 of the curve block; if it holds an active
+ * curve (version 1, non-zero type), write an empty curve to all three
+ * channels (mask 7) and then to the first alone (mask 1).  The firmware
+ * then treats the layer as having no curve and uses the surface's own
+ * EOTF; the panel's calibration is left alone.
+ *
+ * Done once per firmware session (dcp->panel_curve_checked), so a failing
+ * call is not repeated on every frame.  Only queue pipes serialise the
+ * calls against swaps, and only the 27.2 table names them.
+ */
+VISIBLE_IF_KUNIT int dcp_panel_clear_layer0_curve(struct apple_dcp *dcp)
+{
+	struct dcp_iomfb_get_block_resp *resp __free(kfree) = NULL;
+	struct dcp_iomfb_get_block_req *req __free(kfree) = NULL;
+	u32 curve_type;
+	int ret;
+
+	if (!dcp_panel_edr_supported(dcp) || !iomfb_uses_queue(dcp) ||
+	    !dcp->v27_methods ||
+	    !dcp->v27_methods[dcpep_v27_get_block_a120].tag[0] ||
+	    READ_ONCE(dcp->panel_curve_checked))
+		return 0;
+	WRITE_ONCE(dcp->panel_curve_checked, true);
+
+	req = kzalloc_obj(*req);
+	resp = kzalloc_obj(*resp);
+	if (!req || !resp)
+		return -ENOMEM;
+	dcp_layer0_curve_args(&req->args, 7);
+	req->data_size = cpu_to_le64(DCP_IOMFB_COLOR_CURVE_SIZE);
+	ret = dcp_block_call(dcp, dcpep_v27_get_block_a120, req, sizeof(*req),
+			     resp, sizeof(*resp));
+	if (!ret && resp->status)
+		ret = -EREMOTEIO;
+	if (ret)
+		goto fail;
+
+	curve_type = get_unaligned_le32(resp->data + 8);
+	if (get_unaligned_le32(resp->data) != DCP_IOMFB_COLOR_CURVE_VERSION ||
+	    !curve_type)
+		return 0;
+	ret = dcp_set_layer0_curve(dcp, 7) ?: dcp_set_layer0_curve(dcp, 1);
+	if (ret)
+		goto fail;
+	dev_info(dcp->dev,
+		 "cleared inherited layer-0 color curve (type %u) for panel EDR\n",
+		 curve_type);
+	return 0;
+
+fail:
+	dev_warn(dcp->dev, "layer-0 color curve not cleared: %d\n", ret);
+	return ret;
+}
+
 /* Follow a colour state change that dcp_edr_live() let through without a mode set. */
 static void dcp_edr_sync(struct apple_dcp *dcp, struct drm_crtc *crtc,
 			 struct drm_atomic_commit *commit)
@@ -5844,6 +6052,8 @@ static void dcp_edr_sync(struct apple_dcp *dcp, struct drm_crtc *crtc,
 		return;
 	edr = dcp_crtc_eotf(dcp, crtc, commit) == HDMI_EOTF_SMPTE_ST2084 &&
 	      dcp_crtc_bt2020(dcp, crtc, commit);
+	if (edr)
+		dcp_panel_clear_layer0_curve(dcp);
 	if (edr == dcp->output_edr)
 		return;
 	dev_dbg(dcp->dev, "EDR %s without a mode set\n", edr ? "on" : "off");
@@ -6557,8 +6767,9 @@ static void dcp_hdmi_sdr_before_pq(struct apple_dcp *dcp,
 	dcp->pq_requested = true;
 }
 
-int dcp_crtc_atomic_modeset(struct drm_crtc *crtc,
-			    struct drm_atomic_commit *commit)
+/* @again: set the mode of a CRTC whose commit needs no mode set. */
+static int dcp_crtc_modeset(struct drm_crtc *crtc,
+			    struct drm_atomic_commit *commit, bool again)
 {
 	struct apple_crtc *apple_crtc = to_apple_crtc(crtc);
 	struct apple_dcp *dcp = platform_get_drvdata(apple_crtc->dcp);
@@ -6620,7 +6831,7 @@ int dcp_crtc_atomic_modeset(struct drm_crtc *crtc,
 		return 0;
 
 	mode_lost = !READ_ONCE(dcp->mode_state.valid);
-	modeset = drm_atomic_crtc_needs_modeset(crtc_state) || mode_lost;
+	modeset = drm_atomic_crtc_needs_modeset(crtc_state) || mode_lost || again;
 
 	if (!modeset)
 		return 0;
@@ -6689,8 +6900,11 @@ int dcp_crtc_atomic_modeset(struct drm_crtc *crtc,
 			  dcp->fw_compat);
 		break;
 	}
-	if (!ret)
+	if (!ret) {
 		WRITE_ONCE(dcp->hdmi_link_settled, true);
+		if (dcp->output_edr)
+			dcp_panel_clear_layer0_curve(dcp);
+	}
 
 	action = dcp_mode_finish(&dcp->mode_state, !ret, dcp->connector ?
 				&dcp->connector->connected : NULL);
@@ -6703,6 +6917,12 @@ int dcp_crtc_atomic_modeset(struct drm_crtc *crtc,
 	dcp_handle_hotplug_actions(dcp, action);
 
 	return ret;
+}
+
+int dcp_crtc_atomic_modeset(struct drm_crtc *crtc,
+			    struct drm_atomic_commit *commit)
+{
+	return dcp_crtc_modeset(crtc, commit, false);
 }
 
 bool dcp_crtc_needs_route_start(struct apple_dcp *dcp)
@@ -6868,6 +7088,53 @@ static void dcp_desktop_ext_repower(struct apple_dcp *dcp, struct drm_crtc *crtc
 	dev_dbg(dcp->dev, "re-powering the external pipe of an active CRTC\n");
 	dcp_poweron(to_apple_crtc(crtc)->dcp);
 	dcp_crtc_atomic_modeset(crtc, commit);
+}
+
+/*
+ * Does the commit from @old to @new change adaptive sync alone, on an output
+ * that takes it only with a mode set (dcp_vrr_reselects())?  A commit that is
+ * a mode set anyway applies it there.
+ */
+VISIBLE_IF_KUNIT bool dcp_vrr_reselect_due(struct apple_dcp *dcp,
+					   const struct drm_crtc_state *old,
+					   const struct drm_crtc_state *new)
+{
+	return dcp_vrr_reselects(dcp) && old && new && new->active &&
+	       old->vrr_enabled != new->vrr_enabled &&
+	       !drm_atomic_crtc_needs_modeset(new) &&
+	       READ_ONCE(dcp->mode_state.valid) && dcp->connector &&
+	       READ_ONCE(dcp->connector->connected);
+}
+
+/*
+ * Compositors turn VRR_ENABLED on and off in page flips that do not allow a
+ * mode set, as when a game goes fullscreen.  Set the mode the display already
+ * runs once more, with the new adaptive sync, ahead of the flip's frame.  The
+ * link is down for about 300 ms.
+ */
+static void dcp_vrr_reselect(struct apple_dcp *dcp, struct drm_crtc *crtc,
+			     struct drm_atomic_commit *commit)
+{
+	struct drm_crtc_state *new = drm_atomic_get_new_crtc_state(commit, crtc);
+	int ret;
+
+	if (!dcp_vrr_reselect_due(dcp, drm_atomic_get_old_crtc_state(commit, crtc), new))
+		return;
+
+	/* A timing without adaptive sync has none to change. */
+	struct dcp_display_mode *mode __free(kfree) = kmalloc_obj(*mode);
+
+	if (!mode || !lookup_mode(dcp, dcp_crtc_phys_mode(new), mode) || !mode->vrr)
+		return;
+
+	ret = dcp_crtc_modeset(crtc, commit, true);
+	if (ret) {
+		dev_warn(dcp->dev, "adaptive sync %s: mode not set again: %d\n",
+			 str_on_off(new->vrr_enabled), ret);
+		/* The output has no mode now: the hotplug worker sets it again. */
+		dcp_mode_invalidate(&dcp->mode_state);
+		dcp_queue_hotplug(dcp->connector);
+	}
 }
 
 static void iomfb_scanout_release_h17p(struct iomfb_scanout_h17p *scanout)
@@ -7252,17 +7519,26 @@ iomfb_retire_present_locked_h17p(struct apple_dcp *dcp,
 	return IOMFB_RETIRE_DONE;
 }
 
-bool iomfb_retire_dropped_present_h17p(struct apple_dcp *dcp)
+/*
+ * Called by the swap watchdog: retire the present.  *@attachment receives the
+ * Type-C attachment the present was begun for (iomfb_present_begun_h17p()),
+ * or the current unplug count on firmware without the queue.
+ */
+bool iomfb_retire_dropped_present_h17p(struct apple_dcp *dcp, u64 *attachment)
 {
 	enum iomfb_retire_result res;
 	u32 swap_id = 0;
 
+	*attachment = READ_ONCE(dcp->typec_unplugs);
 	if (!iomfb_uses_queue(dcp))
 		return true;
 
-	scoped_guard(mutex, &dcp->iomfb.lock)
+	scoped_guard(mutex, &dcp->iomfb.lock) {
+		/* The display it was started for (iomfb_present_begun_h17p()). */
+		*attachment = dcp->present_state_h17p.attachment;
 		res = iomfb_retire_present_locked_h17p(dcp, true, false, false,
 						       &swap_id);
+	}
 	if (res == IOMFB_RETIRE_DONE)
 		dcp_peer_record_retired_v27(dcp, swap_id);
 	return res != IOMFB_RETIRE_NONE;
@@ -7293,6 +7569,55 @@ bool iomfb_retire_stalled_present_h17p(struct apple_dcp *dcp)
 		dcp_drm_crtc_vblank(dcp->crtc);
 	}
 	return res != IOMFB_RETIRE_NONE;
+}
+
+/*
+ * A present begins (the firmware's answer to its swap start): it is for the
+ * display attached when the host started it (@attachment, the detaches
+ * before it as typec_unplugs counted them, carried by its SwapStart). Its
+ * watchdog compares that with the count when it retires the present
+ * (dcp_swap_watchdog()): a present started before a detach, whenever the
+ * firmware answers its start or accepts it, belongs to the display that
+ * went, not to one attached since. Outputs without Type-C detaches keep
+ * their first count. In the IOMFB receive thread, as the present's state.
+ */
+void iomfb_present_begun_h17p(struct apple_dcp *dcp, u64 attachment)
+{
+	dcp->present_state_h17p.attachment = attachment;
+}
+
+/*
+ * The display a present was taken for went: its Type-C attachment ended
+ * (dcp_dptx_disconnect_oob()), or its CRTC is turned off after that
+ * (@poweroff, dcp_poweroff()). On firmware with the IOMFB queue a present
+ * the firmware accepted and has not completed may never complete now, and
+ * the queue waits behind it: its swap watchdog is kept to retire it
+ * (dcp_swap_watchdog_keep()). Under the queue's lock, as the firmware's
+ * acceptance (which arms the watchdog) and completion are, so a present
+ * accepted meanwhile is either seen here or armed after. A power-off with
+ * no such present stops the watchdog, as before. Whether a present is the
+ * lost display's is decided by the attachment it was begun for
+ * (iomfb_present_begun_h17p()), not by whether it was accepted by now: one
+ * accepted after this is retired without a retrain too. Returns whether
+ * one was in flight.
+ */
+bool iomfb_present_lost(struct apple_dcp *dcp, bool poweroff)
+{
+	struct dcp_present_state_h17p *state = &dcp->present_state_h17p;
+
+	if (!iomfb_uses_queue(dcp)) {
+		if (poweroff)
+			cancel_delayed_work(&dcp->swap_watchdog_wq);
+		return false;
+	}
+	guard(mutex)(&dcp->iomfb.lock);
+	if (state->pending && state->accepted) {
+		dcp_swap_watchdog_keep(dcp);
+		return true;
+	}
+	if (poweroff)
+		cancel_delayed_work(&dcp->swap_watchdog_wq);
+	return false;
 }
 
 /* Release a present's scanout unless it is displayed or was dropped. */
@@ -7789,6 +8114,9 @@ void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 	}
 
 	route_ready = dcp_crtc_route_ready(crtc, commit, true);
+	if (route_ready &&
+	    !(to_apple_atomic_state(commit)->failed_routes & drm_crtc_mask(crtc)))
+		dcp_vrr_reselect(dcp, crtc, commit);
 	if (READ_ONCE(dcp->mode_state.valid) && dcp->connector &&
 	    READ_ONCE(dcp->connector->connected) &&
 	    !(to_apple_atomic_state(commit)->failed_routes & drm_crtc_mask(crtc))) {
