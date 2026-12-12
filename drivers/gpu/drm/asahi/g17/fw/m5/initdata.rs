@@ -3292,17 +3292,29 @@ const J700_GPU_PERF_STATES: [M5PerfState; 14] = one_table([
     (1470, 975, 975), (1470, 975, 975), (1470, 975, 975),
 ]);
 
-/// Relative performance of the J700 table-A rows, in percent.
-const J700_GPU_RELATIVE_POWER: [u32; 14] =
-    [0, 15, 22, 29, 42, 56, 74, 86, 90, 92, 100, 0, 0, 0];
-
-/// Relative performance of the J700 table-B rows, in percent.
-const J700_GPU_RELATIVE_FREQUENCY: [u32; 16] =
-    [0, 0, 13, 24, 40, 52, 63, 73, 83, 88, 100, 0, 0, 0, 0, 0];
+/// Relative performance of the J700 table-A rows, in percent (IEEE single).
+const J700_GPU_RELATIVE_POWER: [u32; 14] = [
+    0,
+    15.0_f32.to_bits(),
+    22.0_f32.to_bits(),
+    29.0_f32.to_bits(),
+    42.0_f32.to_bits(),
+    56.0_f32.to_bits(),
+    74.0_f32.to_bits(),
+    86.0_f32.to_bits(),
+    90.0_f32.to_bits(),
+    92.0_f32.to_bits(),
+    100.0_f32.to_bits(),
+    0,
+    0,
+    0,
+];
 
 const J700_GPU_BASE: u64 = 0x4_8000_0000;
 
-/// J700's existing register windows expressed in the packed common-graph form.
+/// J700's register windows in the 60-slot common 26B123 register map.
+/// Slots below 26 keep their 25G83 indices; slots 26..=41 shift up by five,
+/// matching the J813 and T6041 26B123 register maps.
 const J700_REGISTER_WINDOWS: [M5RegisterWindowSpec; 18] = {
     const G: u64 = J700_GPU_BASE;
     [
@@ -3314,22 +3326,22 @@ const J700_REGISTER_WINDOWS: [M5RegisterWindowSpec; 18] = {
         jw(14, &[0x3_0028_0000], 0x8000, 0, 0),
         jw(17, &[G], 0x21400, 0, 2),
         jw(22, &[G + 0x100_0000], 0x8000, 0, 2),
-        jw(26, &[G + 0xd0_4000], 0x8000, 0xd0_4000, 2),
-        jw(27, &[G + 0xd0_d000], 0x1000, 0xd0_d000, 2),
-        jw(28, &[G + 0xd5_8000], 0x8000, 0xd5_8000, 2),
-        jw(29, &[G + 0xd1_0000], 0x4000, 0xd1_0000, 2),
-        jw(31, &[G + 0xd4_0000], 0x4000, 0xd4_0000, 2),
-        jw(32, &[G + 0xd6_0000], 0x4000, 0xd6_0000, 2),
-        jw(35, &[G + 0xe0_0000], 0x4000, 0xe0_0000, 2),
-        jw(39, &[G + 0xe0_8000], 0x8000, 0, 2),
-        jw(40, &[G + 0xe1_c000], 0x4000, 0xe1_c000, 2),
-        jw(41, &[G + 0xe1_f800], 0x4000, 0, 0),
+        jw(31, &[G + 0xd0_4000], 0x8000, 0xd0_4000, 2),
+        jw(32, &[G + 0xd0_d000], 0x1000, 0xd0_d000, 2),
+        jw(33, &[G + 0xd5_8000], 0x8000, 0xd5_8000, 2),
+        jw(34, &[G + 0xd1_0000], 0x4000, 0xd1_0000, 2),
+        jw(36, &[G + 0xd4_0000], 0x4000, 0xd4_0000, 2),
+        jw(37, &[G + 0xd6_0000], 0x4000, 0xd6_0000, 2),
+        jw(40, &[G + 0xe0_0000], 0x4000, 0xe0_0000, 2),
+        jw(44, &[G + 0xe0_8000], 0x8000, 0, 2),
+        jw(45, &[G + 0xe1_c000], 0x4000, 0xe1_c000, 2),
+        jw(46, &[G + 0xe1_f800], 0x4000, 0, 0),
     ]
 };
 
-/// Register-map slots reserved by the J700 graph but not backed by a window.
-const J700_RESERVED_REGISTER_SLOTS: [usize; 17] =
-    [2, 5, 6, 7, 8, 30, 33, 34, 37, 38, 42, 43, 46, 47, 48, 49, 52];
+/// Register-map slots reserved by the J700 26B123 graph but not backed by a window.
+const J700_RESERVED_REGISTER_SLOTS: [usize; 20] =
+    [2, 5, 6, 7, 8, 25, 26, 27, 35, 38, 39, 42, 43, 47, 48, 52, 53, 54, 55, 58];
 
 const fn j700_register_slot_flags() -> [u32; COMMON26_HW_REGISTER_MAP_SLOTS] {
     let mut flags = [0; COMMON26_HW_REGISTER_MAP_SLOTS];
@@ -3365,7 +3377,7 @@ pub(crate) const J700_26B123: Board = Board {
     perf_states: &J700_GPU_PERF_STATES,
     perf_tables: 1,
     aux_perf_states: None,
-    relative_frequency: J700_GPU_RELATIVE_FREQUENCY,
+    relative_frequency: relative_frequency(&J700_GPU_PERF_STATES, 1),
     relative_power: Some(&J700_GPU_RELATIVE_POWER),
     // The G17P build has no AON PTD (see ABI_ALLOCATION_SIZES_26B123_G17P).
     aon_records: &[],
@@ -3377,7 +3389,20 @@ pub(crate) const J700_26B123: Board = Board {
     idle_standby_us: None,
     mcc_mask: Some(1),
     topology_words: None,
-    hw_words: &[],
+    // G17P hardware-data words that the inherited 25G76 M5 template and the
+    // non-inserted encode_m5_hw_data() overrides (0x2660, 0x2720, 0x2724)
+    // otherwise leave different from g17::fw::initdata::HwData (relocated via
+    // COMMON26_HW_DATA_BANDS) and J813/J704.
+    hw_words: &[
+        (0x0ff4, 0x10),
+        (0x1040, 4),
+        (0x1044, 0),
+        (0x10a4, 6),
+        (0x2660, 4),
+        (0x2684, 5),
+        (0x2720, 1),
+        (0x2724, 0),
+    ],
     policy_words: &[],
     region_c_words: &[],
     fan_curve_start_mc: 84_000,
@@ -5382,5 +5407,107 @@ mod j700_26b123_tests {
         assert_eq!(word(0x38), 1);
         assert_eq!(word(0x88), 9550);
         assert_eq!(word(0x7c8), 2000);
+    }
+
+    #[test]
+    fn j700_26b123_register_map_uses_60_slot_indices() {
+        const G: u64 = J700_GPU_BASE;
+        let expected_shifted = [
+            (31, G + 0xd0_4000),
+            (32, G + 0xd0_d000),
+            (33, G + 0xd5_8000),
+            (34, G + 0xd1_0000),
+            (36, G + 0xd4_0000),
+            (37, G + 0xd6_0000),
+            (40, G + 0xe0_0000),
+            (44, G + 0xe0_8000),
+            (45, G + 0xe1_c000),
+            (46, G + 0xe1_f800),
+        ];
+        for (slot, phys) in expected_shifted {
+            let window = J700_REGISTER_WINDOWS
+                .iter()
+                .find(|w| w.slot == slot)
+                .expect("shifted 26B123 slot present");
+            assert_eq!(window.instances[0], phys);
+        }
+        for window in J700_REGISTER_WINDOWS {
+            assert!(window.slot < COMMON26_HW_REGISTER_MAP_SLOTS);
+            assert!(!J700_RESERVED_REGISTER_SLOTS.contains(&window.slot));
+            assert_eq!(J700_HW_REGISTER_SLOT_FLAGS[window.slot], window.flag);
+        }
+        for &slot in &J700_RESERVED_REGISTER_SLOTS {
+            assert!(slot < COMMON26_HW_REGISTER_MAP_SLOTS);
+            assert_eq!(J700_HW_REGISTER_SLOT_FLAGS[slot], 2);
+        }
+    }
+
+    #[test]
+    fn j700_26b123_hw_data_encodes_ieee754_relative_ladders() {
+        let mut out = KVec::with_capacity(M5_HW_DATA_SIZE, GFP_KERNEL).unwrap();
+        out.resize(M5_HW_DATA_SIZE, 0, GFP_KERNEL).unwrap();
+        let perf = M5PerfRows::of_board(&J700_26B123);
+        let windows = J700_26B123.register_windows();
+        let windows = &windows[..J700_26B123.register_window_count()];
+        let mut aliases = [G17PKsmCompletionAliases { low: 0, high: 0 };
+            M5_25G76_COMPLETION_QUEUE_COUNT];
+        for (i, pair) in aliases.iter_mut().enumerate() {
+            pair.low = 0x70_0184_8000 + i as u64 * 0x2_8000;
+            pair.high = 0xffff_fc20_c080_0000 + i as u64 * 0x2_8000;
+        }
+        encode_m5_hw_data(
+            &M5_LAYOUT_26A428,
+            &J700_26B123,
+            &perf,
+            aliases,
+            0xffff_fc20_001c_8000,
+            windows,
+            &mut out,
+        )
+        .unwrap();
+        let word = |offset: usize| u32::from_le_bytes(out[offset..offset + 4].try_into().unwrap());
+        // State 10 (top active state) encodes 100.0f32 (0x42c8_0000) in both ladders;
+        // inactive state 11 stays zero.
+        assert_eq!(word(COMMON26_HW_PERF_RELATIVE_A + 4), 15.0_f32.to_bits());
+        assert_eq!(word(COMMON26_HW_PERF_RELATIVE_A + 10 * 4), 100.0_f32.to_bits());
+        assert_eq!(word(COMMON26_HW_PERF_RELATIVE_A + 11 * 4), 0);
+        assert_eq!(word(COMMON26_HW_PERF_RELATIVE_B + 4), 0);
+        assert_eq!(word(COMMON26_HW_PERF_RELATIVE_B + 10 * 4), 100.0_f32.to_bits());
+        assert_eq!(word(COMMON26_HW_PERF_RELATIVE_B + 11 * 4), 0);
+        // Register map entry 44 (MTR) carries its physical base 0x4_80e0_8000.
+        let slot44 = HW_REGISTER_MAP_OFFSET + 44 * HW_REGISTER_MAP_ENTRY_SIZE;
+        let phys44 = u64::from_le_bytes(out[slot44..slot44 + 8].try_into().unwrap());
+        assert_eq!(phys44, J700_GPU_BASE + 0xe0_8000);
+        // G17P hardware-data overrides survive encode_m5_hw_data()'s non-inserted writes.
+        assert_eq!(word(0x0ff4), 0x10);
+        assert_eq!(word(0x1040), 4);
+        assert_eq!(word(0x1044), 0);
+        assert_eq!(word(0x10a4), 6);
+        assert_eq!(word(0x2660), 4);
+        assert_eq!(word(0x2684), 5);
+        assert_eq!(word(0x2720), 1);
+        assert_eq!(word(0x2724), 0);
+    }
+
+    #[test]
+    fn compact_window_preserves_g17p_render_context_prefix() {
+        use crate::g17::buffer::{compact, BlockGeometry};
+
+        // Mesa binds the fixed 512 KiB G17P native render context at
+        // 0x10_0000_0000..0x10_0008_0000; kernel compact allocations and
+        // client VM reservations must start above that prefix while keeping
+        // BlockGeometry::M5_COMPACT.start as the 32-bit offset base.
+        assert_eq!(BlockGeometry::M5_COMPACT.start, 0x10_0000_0000);
+        assert_eq!(compact::USER_PREFIX_BYTES, 0x8_0000);
+        assert_eq!(compact::WINDOW.start, 0x10_0008_0000);
+        assert_eq!(compact::WINDOW.end, BlockGeometry::M5_COMPACT.end);
+        assert_eq!(
+            compact::WINDOW_BYTES,
+            (BlockGeometry::M5_COMPACT.end - BlockGeometry::M5_COMPACT.start)
+                - compact::USER_PREFIX_BYTES
+        );
+        for object in compact::PairObject::ALL {
+            assert_eq!(compact::WINDOW.start % object.align(), 0);
+        }
     }
 }

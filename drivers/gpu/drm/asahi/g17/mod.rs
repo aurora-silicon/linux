@@ -181,10 +181,34 @@ pub(crate) enum FirmwareProfile {
     M5PublishedRoots,
 }
 
+/// Hardware preparation performed in [`Gpu::boot_m5`] right after mirroring the secondary UAT
+/// root and before publishing InitData.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum M5Preparation {
+    /// J813 (T8142): start control was set before coprocessor boot and gating cleared after;
+    /// publish the firmware log buffers in secondary-then-primary order.
+    J813LogBuffers,
+    /// A G17 SoC with a fabric bridge (T8140 / G17P): no M5 start-control register at SGX+0xe90000;
+    /// enable dynamic core power gating as on the 26.6.2 graph.
+    FabricBridgeGating,
+    /// M5 Pro/Max/Ultra (T6050): set the M5 start control and enable dynamic core power gating.
+    StartControlAndGating,
+}
+
 impl Config {
     /// The fixed parameter-buffer metrics buffer of a 26A428 or 25G83 graph.
     pub(crate) fn pm_metrics(&self) -> Result<&FixedBuffer> {
         self.pm_metrics.as_ref().ok_or(EINVAL)
+    }
+
+    const fn m5_preparation(&self) -> M5Preparation {
+        if self.chip_id == 0x8142 {
+            M5Preparation::J813LogBuffers
+        } else if self.fabric_bridge {
+            M5Preparation::FabricBridgeGating
+        } else {
+            M5Preparation::StartControlAndGating
+        }
     }
 
     /// The performance tables of a 26A428 or 25G83 graph.
@@ -2841,7 +2865,7 @@ impl Gpu {
         // lower VM, and touches the render's metrics through their compact-window address
         // there (InitData::bind_m5_metrics): link that window's table too.
         if J813_FORMS.load(core::sync::atomic::Ordering::Relaxed) {
-            let compact = buffer::BlockGeometry::M5_COMPACT.start;
+            let compact = buffer::compact::WINDOW.start;
             uat.prepare_lower_tables(&[compact..compact + mmu::UAT_PGSZ as u64])
                 .inspect_err(at("lower links"))?;
         }
@@ -2867,7 +2891,7 @@ impl Gpu {
             KernelObject::new(
                 dev,
                 &render_global,
-                Placement::In(buffer::BlockGeometry::M5_COMPACT, mmu::UAT_PGSZ as u64),
+                Placement::In(buffer::compact::WINDOW, mmu::UAT_PGSZ as u64),
                 metrics_ids.storage_bytes()?,
                 mmu::PROT_GPU_FW_SHARED_RW,
                 CpuMap::WriteCombined,
@@ -2876,11 +2900,15 @@ impl Gpu {
             GFP_KERNEL,
         )?;
         let session_metrics = metrics.clone();
+        let bridge = match cfg.fabric_bridge {
+            true => Bridge::enable(regs).inspect_err(at("fabric bridge"))?,
+            false => Bridge::unused(regs),
+        };
         let firmware = KBox::try_init(
             kernel::try_init!(Firmware {
                 secondary: Some(secondary),
                 primary,
-                bridge: Bridge::unused(regs),
+                bridge,
                 port: port::Port::new(
                     power::Demand::new(pdev.as_ref().as_raw())?,
                     shared.feed.clone(),
@@ -2977,23 +3005,33 @@ impl Gpu {
             .confirm_firmware_root_entries(root_entries)
             .inspect_err(at("root confirmation"))?;
         session.uat.mirror_secondary_root().inspect_err(at("secondary root"))?;
-        if cfg.chip_id == 0x8142 {
-            // The J813's log buffers, GFX1's first and then GFX's, in macOS 27.0's order and
-            // before any endpoint of theirs is started.
-            for role in [Role::Secondary, Role::Primary] {
-                let (va, size) = initdata::InitData::fw_log(role);
-                let coprocessor = match role {
-                    Role::Primary => &session.primary,
-                    Role::Secondary => session.secondary.as_ref().ok_or(EINVAL)?,
-                };
-                coprocessor.publish_log_buffer(va, size).inspect_err(at("log buffer"))?;
+        match cfg.m5_preparation() {
+            M5Preparation::J813LogBuffers => {
+                // The J813's log buffers, GFX1's first and then GFX's, in macOS 27.0's order and
+                // before any endpoint of theirs is started.
+                for role in [Role::Secondary, Role::Primary] {
+                    let (va, size) = initdata::InitData::fw_log(role);
+                    let coprocessor = match role {
+                        Role::Primary => &session.primary,
+                        Role::Secondary => session.secondary.as_ref().ok_or(EINVAL)?,
+                    };
+                    coprocessor.publish_log_buffer(va, size).inspect_err(at("log buffer"))?;
+                }
             }
-        } else {
-            session
-                .bridge
-                .regs
-                .prepare_m5_firmware()
-                .inspect_err(at("M5 preparation"))?;
+            M5Preparation::FabricBridgeGating => {
+                session
+                    .bridge
+                    .regs
+                    .enable_g17_gating()
+                    .inspect_err(at("G17 gating"))?;
+            }
+            M5Preparation::StartControlAndGating => {
+                session
+                    .bridge
+                    .regs
+                    .prepare_m5_firmware()
+                    .inspect_err(at("M5 preparation"))?;
+            }
         }
         let ack = shared.variant.init_ack;
         let primary_root = session.init.root_va(Role::Primary)?;
@@ -3473,7 +3511,7 @@ impl gpu::Gpu for Gpu {
             // kernel range need not cover the compact window.
             let ranges = firmware.uat.m5_client_reserved_ranges();
             let mut reserved = KVec::with_capacity(ranges.len() + 1, GFP_KERNEL)?;
-            for range in Iterator::chain(ranges.into_iter(), [buffer::BlockGeometry::M5_COMPACT]) {
+            for range in Iterator::chain(ranges.into_iter(), [buffer::compact::WINDOW]) {
                 reserved.push(range, GFP_KERNEL)?;
             }
             vm.install_driver_mappings(KVec::new(), reserved)?;
@@ -3627,5 +3665,45 @@ impl PinnedDrop for Shared {
 impl Drop for Gpu {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[kernel::macros::kunit_tests(asahi_g17_m5_prep)]
+mod m5_prep_tests {
+    use super::*;
+
+    #[test]
+    fn t8140_uses_fabric_bridge_gating_not_m5_start_control() {
+        assert!(hw::t8140::CONFIG.fabric_bridge);
+        assert_eq!(
+            hw::t8140::CONFIG.m5_preparation(),
+            M5Preparation::FabricBridgeGating
+        );
+    }
+
+    #[test]
+    fn t8142_and_t6050_keep_their_m5_preparation_paths() {
+        assert!(!hw::t8142::CONFIG.fabric_bridge);
+        assert_eq!(
+            hw::t8142::CONFIG.m5_preparation(),
+            M5Preparation::J813LogBuffers
+        );
+        assert_eq!(
+            hw::t8142::CONFIG_26B123.m5_preparation(),
+            M5Preparation::J813LogBuffers
+        );
+        assert!(!hw::t6050::CONFIG.fabric_bridge);
+        assert_eq!(
+            hw::t6050::CONFIG.m5_preparation(),
+            M5Preparation::StartControlAndGating
+        );
+        assert_eq!(
+            hw::t6050::CONFIG_MAX.m5_preparation(),
+            M5Preparation::StartControlAndGating
+        );
+        assert_eq!(
+            hw::t6050::CONFIG_ULTRA.m5_preparation(),
+            M5Preparation::StartControlAndGating
+        );
     }
 }
