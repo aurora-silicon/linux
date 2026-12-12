@@ -11,6 +11,19 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 MUTATIONS = {
+    "narrow-companion": ("mhz = (u32)master_mhz * nvbios_rd08(bios, s + 1) / 100;",
+                         "mhz = (u16)((u32)master_mhz * nvbios_rd08(bios, s + 1) / 100);"),
+    "ignore-program-end": ("ph + t->prog_count * t->stride", "ph + t->stride"),
+    "ignore-companion-max": ("mhz > nvbios_rd16(bios, p + 1)",
+                             "(type != CLK_PROG_SLAVE && mhz > nvbios_rd16(bios, p + 1))"),
+    "round-ratio-up": ("(u32)master_mhz * nvbios_rd08(bios, s + 1) / 100",
+                       "((u32)master_mhz * nvbios_rd08(bios, s + 1) + 99) / 100"),
+    "incomplete-plan": ("if (next.domains != required)", "if (false)"),
+    "mix-sources": ("0x7f) != (CLK_PROG_SOURCE_FLL | type)", "0x0f) != type"),
+    "publish-on-error": ("memset(plan, 0, sizeof(*plan));", ""),
+    "skip-owner": ("(nvbios_rd08(bios, d + 3) & 0x0f) == master", "true"),
+    "duplicate-ratio": ("(next.domains & BIT(domain))", "false"),
+    "use-master-regime": ("next.mhz[i] * 1000U", "master_mhz * 1000U"),
     "cutoff-exclusive": ("target_khz <= e->ffr_cutoff_freq_mhz", "target_khz < e->ffr_cutoff_freq_mhz"),
     "truncate-mhz": ("target_khz <= e->ffr_cutoff_freq_mhz * 1000U",
                      "target_khz / 1000U <= e->ffr_cutoff_freq_mhz"),
@@ -200,6 +213,101 @@ static void build_valid_rom(u8 *rom, u32 sz)
 	rom[fll + 6 + 15 + 0] = NVBIOS_NAFLL_TYPE_DISABLED;
 }
 
+static void test_ratio_plan(void)
+{
+	u8 rom[1024];
+	struct nvkm_bios bios = { .data = rom, .size = sizeof(rom) };
+	struct nvbios_nafll_table f = { .count = 3 };
+	struct nvbios_nafll_plan plan;
+	const u32 dom = 0x280, prog = 0x300;
+	const u32 d = dom + 7, p = prog + 8, stride = 13 + 3 * 3 + 2;
+	const u32 ratios = p + stride + 13;
+
+	/* Table order, program order and FLL order are independent. */
+	build_valid_rom(rom, sizeof(rom));
+	wr32(rom, g_bit_c_off + 8, dom);
+	wr32(rom, g_bit_c_off + 12, prog);
+	memcpy(rom + dom, (u8[]){ 0x10, 7, 9, 5, 2, 0, 0 }, 7);
+	memcpy(rom + d + 9, (u8[]){ 2, 2, 2, 2 }, 4);
+	memcpy(rom + d + 18, (u8[]){ 1, 1, 1 }, 3);
+	memcpy(rom + d + 36, (u8[]){ 2, 0, 0, 2 }, 4);
+	memcpy(rom + prog, (u8[]){ 0x10, 8, 13, 3, 3, 3, 2, 1 }, 8);
+	rom[p] = rom[p + stride * 2] = 0x22;
+	rom[p + stride] = 0x20;
+	wr16(rom, p + 1, 680);
+	wr16(rom, p + stride + 1, 1237);
+	wr16(rom, p + stride * 2 + 1, 903);
+	memcpy(rom + ratios, (u8[]){ 4, 55, 0, 0xff, 0, 0, 1, 73, 0 }, 9);
+	f.entries[0].clk_domain = 4;
+	f.entries[0].ffr_cutoff_freq_mhz = 679;
+	f.entries[1].clk_domain = 1;
+	f.entries[1].ffr_cutoff_freq_mhz = 903;
+	f.entries[2].clk_domain = 2;
+	f.entries[2].ffr_cutoff_freq_mhz = 1000;
+	for (u32 i = 0; i < f.count; i++)
+		f.entries[i].type = NVBIOS_NAFLL_TYPE_AVFS;
+
+	assert(!nvbios_nafll_plan(&bios, &f, 2, 1237, &plan));
+	assert(plan.domains == (BIT(1) | BIT(2) | BIT(4)));
+	assert(plan.fr_mask == (BIT(2) | BIT(4)));
+	assert(plan.mhz[2] == 1237 && plan.mhz[1] == 903 && plan.mhz[4] == 680);
+	assert(nvbios_nafll_plan(&bios, &f, 2, 1238, &plan) == -ERANGE);
+	assert(!plan.domains && !plan.fr_mask && !plan.mhz[2]);
+
+	/* Reject each invalid companion even when the master fits. */
+	wr16(rom, p + 1, 679);
+	assert(nvbios_nafll_plan(&bios, &f, 2, 1237, &plan) == -ERANGE);
+	wr16(rom, p + 1, 680);
+	rom[p + stride * 2] = 2;
+	assert(nvbios_nafll_plan(&bios, &f, 2, 1237, &plan) == -EOPNOTSUPP);
+	rom[p + stride * 2] = 0x22;
+	rom[d + 9 + 3] = 0;
+	assert(nvbios_nafll_plan(&bios, &f, 2, 1237, &plan) == -EINVAL);
+	rom[d + 9 + 3] = 2;
+	rom[ratios + 3] = 4;
+	assert(nvbios_nafll_plan(&bios, &f, 2, 1237, &plan) == -EINVAL);
+	rom[ratios + 3] = 0xff;
+	rom[ratios + 6] = 0xff;
+	assert(nvbios_nafll_plan(&bios, &f, 2, 1237, &plan) == -EINVAL);
+	rom[ratios + 6] = 1;
+	rom[ratios + 7] = 0;
+	assert(nvbios_nafll_plan(&bios, &f, 2, 1237, &plan) == -ERANGE);
+	rom[ratios + 7] = 73;
+	rom[d + 20] = 2;
+	assert(nvbios_nafll_plan(&bios, &f, 2, 1237, &plan) == -EOPNOTSUPP);
+	rom[d + 20] = 1;
+	f.entries[1].type = NVBIOS_NAFLL_TYPE_DISABLED;
+	assert(nvbios_nafll_plan(&bios, &f, 2, 1237, &plan) == -EINVAL);
+	f.entries[1].type = NVBIOS_NAFLL_TYPE_AVFS;
+	assert(!plan.domains && !plan.mhz[4]);
+
+	/* Check the full ratio product against the program before narrowing. */
+	wr16(rom, p + 1, 65535);
+	wr16(rom, p + stride + 1, 65535);
+	wr16(rom, p + stride * 2 + 1, 65535);
+	rom[ratios + 1] = 200;
+	assert(nvbios_nafll_plan(&bios, &f, 2, 40000, &plan) == -ERANGE);
+	rom[ratios + 1] = 55;
+	assert(!nvbios_nafll_plan(&bios, &f, 2, 65535, &plan));
+	assert(plan.mhz[4] == 36044 && plan.mhz[1] == 47840);
+	assert(nvbios_nafll_plan(&bios, &f, 2, 0, &plan) == -ERANGE);
+	assert(nvbios_nafll_plan(&bios, &f, 1, 1237, &plan) == -EINVAL);
+	assert(nvbios_nafll_plan(&bios, &f, 32, 1237, &plan) == -EINVAL);
+
+	/* No partial output with a truncated program or oversized domain. */
+	bios.size = p + 3 * stride;
+	assert(!nvbios_nafll_plan(&bios, &f, 2, 1237, &plan));
+	bios.size--;
+	assert(nvbios_nafll_plan(&bios, &f, 2, 1237, &plan) == -EINVAL);
+	bios.size = sizeof(rom);
+	rom[dom + 3] = 33;
+	assert(nvbios_nafll_plan(&bios, &f, 2, 1237, &plan) == -EINVAL);
+	rom[dom + 3] = 5;
+	wr32(rom, g_bit_c_off + 12, 0xfffffffcU);
+	assert(nvbios_nafll_plan(&bios, &f, 2, 1237, &plan) == -EINVAL);
+	assert(!plan.domains);
+}
+
 int main(void)
 {
 	u8 rom[1024];
@@ -207,6 +315,8 @@ int main(void)
 	struct nvbios_vin_table vin;
 	struct nvbios_nafll_table nafll;
 	int ret;
+
+	test_ratio_plan();
 
 	/* 1. Happy path */
 	build_valid_rom(rom, sizeof(rom));

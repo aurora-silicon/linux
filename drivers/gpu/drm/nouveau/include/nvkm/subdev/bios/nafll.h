@@ -78,6 +78,15 @@ struct nvbios_vin_table {
 	struct nvbios_vin_entry entries[NVBIOS_VIN_MAX_ENTRIES];
 };
 
+/* Indexed by clock domain, independent of the FLL descriptor order. */
+struct nvbios_nafll_plan {
+	u32 domains;
+	u32 fr_mask;
+	u16 mhz[32];
+};
+
+int nvbios_nafll_plan(struct nvkm_bios *bios, const struct nvbios_nafll_table *nafll,
+		      u8 master, u16 master_mhz, struct nvbios_nafll_plan *plan);
 int nvbios_vin_parse(struct nvkm_bios *bios, struct nvbios_vin_table *vin);
 int nvbios_nafll_parse(struct nvkm_bios *bios, struct nvbios_vin_table *vin,
 		       struct nvbios_nafll_table *nafll);
