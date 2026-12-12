@@ -170,13 +170,14 @@ static void macsmc_power_log_param_lifecycle_test(struct kunit *test)
 	atomic_set(&lctx->disable_during_dbg, 0);
 	WRITE_ONCE(log_power, false);
 	macsmc_dbg_work(&lctx->power1.dbg_log_work.work);
+	macsmc_power_event(&lctx->power1.nb, 0x72010000, NULL);
 	KUNIT_EXPECT_EQ(test, atomic_read(&lctx->dbg_reads), 0);
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&lctx->power1.dbg_log_work));
 
 	WRITE_ONCE(log_power, true);
 	atomic_set(&lctx->disable_during_dbg, 1);
 	macsmc_dbg_work(&lctx->power1.dbg_log_work.work);
-	KUNIT_EXPECT_GT(test, atomic_read(&lctx->dbg_reads), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&lctx->dbg_reads), 11);
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(log_power));
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&lctx->power1.dbg_log_work));
 
@@ -205,9 +206,79 @@ static void macsmc_power_log_param_lifecycle_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&lctx->power2.dbg_log_work));
 }
 
+struct macsmc_dbg_test {
+	struct apple_smc smc;
+	s32 batt;
+	bool fail;
+};
+
+static int macsmc_dbg_test_read(struct apple_smc *smc, smc_key key, void *buf, size_t size)
+{
+	struct macsmc_dbg_test *t = container_of(smc, struct macsmc_dbg_test, smc);
+	u32 rail = key == SMC_KEY(PHPC) ? 0xbf000000 : 0x3f800000; /* -0.5 or 1 W */
+
+	if (t->fail || key == SMC_KEY(PSTR)) {
+		memset(buf, 0xa5, size);
+		return -ETIMEDOUT;
+	}
+	if (key == SMC_KEY(BUIC) && size == sizeof(u8))
+		memset(buf, 50, size);
+	else if (key == SMC_KEY(B0TF) && size == sizeof(u16))
+		memset(buf, 0xff, size);
+	else if (key == SMC_KEY(B0TE) && size == sizeof(u16))
+		memset(buf, 0, size);
+	else if (key == SMC_KEY(B0AP) && size == sizeof(t->batt))
+		memcpy(buf, &t->batt, size);
+	else if (size == sizeof(rail))
+		memcpy(buf, &rail, size);
+	else
+		return -EINVAL;
+	return size;
+}
+
+static void macsmc_power_debug_test(struct kunit *test)
+{
+	static const struct {
+		s32 mw;
+		const char *text;
+	} cases[] = {
+		{ -1, "Batt -1mW" },
+		{ -500, "Batt -500mW" },
+		{ -1000, "Batt -1000mW" },
+		{ INT_MIN, "Batt -2147483648mW" },
+		{ 0, "Batt 0mW" },
+		{ 500, "Batt 500mW" },
+	};
+	struct macsmc_power_test_context *ctx = test->priv;
+	struct macsmc_dbg_test *t;
+	DECLARE_SEQ_BUF(log, 256);
+	unsigned int i;
+
+	t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	ctx->power.smc = &t->smc;
+	kunit_activate_static_stub(test, apple_smc_read, macsmc_dbg_test_read);
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		t->batt = cases[i].mw;
+		seq_buf_clear(&log);
+		macsmc_dbg_format(&ctx->power, &log);
+		KUNIT_EXPECT_NOT_NULL_MSG(test, strstr(seq_buf_str(&log), cases[i].text),
+					  "expected %s in %s", cases[i].text, seq_buf_str(&log));
+	}
+	KUNIT_EXPECT_STREQ(test, seq_buf_str(&log),
+			   "In 1000mW Sys NA 3V8 1000mW PHPC -500mW CLVR 1000mW MPMU 1000mW SPMU 1000mW Batt 500mW Charge 50% Tempty 0m Tfull NA");
+
+	t->fail = true;
+	seq_buf_clear(&log);
+	macsmc_dbg_format(&ctx->power, &log);
+	KUNIT_EXPECT_STREQ(test, seq_buf_str(&log),
+			   "In NA Sys NA 3V8 NA PHPC NA CLVR NA MPMU NA SPMU NA Batt NA Charge NA Tempty NA Tfull NA");
+}
+
 static struct kunit_case macsmc_power_test_cases[] = {
 	KUNIT_CASE(macsmc_power_short_chte_test),
 	KUNIT_CASE(macsmc_power_log_param_lifecycle_test),
+	KUNIT_CASE(macsmc_power_debug_test),
 	{}
 };
 

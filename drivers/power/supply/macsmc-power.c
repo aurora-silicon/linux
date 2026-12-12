@@ -24,6 +24,7 @@
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
 #include <linux/reboot.h>
+#include <linux/seq_buf.h>
 #include <linux/suspend.h>
 #include <linux/workqueue.h>
 
@@ -227,34 +228,57 @@ static int apple_smc_read_f32_scaled(struct apple_smc *smc, smc_key key,
 	return 0;
 }
 
+static void macsmc_dbg_value(struct seq_buf *log, const char *name, bool valid,
+			     int value, const char *unit)
+{
+	if (seq_buf_used(log))
+		seq_buf_putc(log, ' ');
+	if (valid)
+		seq_buf_printf(log, "%s %d%s", name, value, unit);
+	else
+		seq_buf_printf(log, "%s NA", name);
+}
+
+static void macsmc_dbg_format(struct macsmc_power *power, struct seq_buf *log)
+{
+	static const struct {
+		smc_key key;
+		const char *name;
+	} rails[] = {
+		{ SMC_KEY(PDTR), "In" },
+		{ SMC_KEY(PSTR), "Sys" },
+		{ SMC_KEY(PMVR), "3V8" },
+		{ SMC_KEY(PHPC), "PHPC" },
+		{ SMC_KEY(PSVR), "CLVR" },
+		{ SMC_KEY(PPMC), "MPMU" },
+		{ SMC_KEY(PPSC), "SPMU" },
+	};
+	int ret, mw = 0;
+	u16 minutes = 0;
+	u8 charge = 0;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(rails); i++) {
+		ret = apple_smc_read_f32_scaled(power->smc, rails[i].key, &mw, 1000);
+		macsmc_dbg_value(log, rails[i].name, !ret, mw, "mW");
+	}
+
+	ret = apple_smc_read_s32(power->smc, SMC_KEY(B0AP), &mw);
+	macsmc_dbg_value(log, "Batt", !ret, mw, "mW");
+	ret = apple_smc_read_u8(power->smc, SMC_KEY(BUIC), &charge);
+	macsmc_dbg_value(log, "Charge", !ret, charge, "%");
+	ret = apple_smc_read_u16(power->smc, SMC_KEY(B0TE), &minutes);
+	macsmc_dbg_value(log, "Tempty", !ret && minutes != U16_MAX, minutes, "m");
+	ret = apple_smc_read_u16(power->smc, SMC_KEY(B0TF), &minutes);
+	macsmc_dbg_value(log, "Tfull", !ret && minutes != U16_MAX, minutes, "m");
+}
+
 static void macsmc_do_dbg(struct macsmc_power *power)
 {
-	int p_in = 0, p_sys = 0, p_3v8 = 0, p_mpmu = 0, p_spmu = 0, p_clvr = 0, p_cpu = 0;
-	s32 p_bat = 0;
-	s16 t_full = 0, t_empty = 0;
-	u8 charge = 0;
+	DECLARE_SEQ_BUF(log, 256);
 
-	apple_smc_read_f32_scaled(power->smc, SMC_KEY(PDTR), &p_in, 1000);
-	apple_smc_read_f32_scaled(power->smc, SMC_KEY(PSTR), &p_sys, 1000);
-	apple_smc_read_f32_scaled(power->smc, SMC_KEY(PMVR), &p_3v8, 1000);
-	apple_smc_read_f32_scaled(power->smc, SMC_KEY(PHPC), &p_cpu, 1000);
-	apple_smc_read_f32_scaled(power->smc, SMC_KEY(PSVR), &p_clvr, 1000);
-	apple_smc_read_f32_scaled(power->smc, SMC_KEY(PPMC), &p_mpmu, 1000);
-	apple_smc_read_f32_scaled(power->smc, SMC_KEY(PPSC), &p_spmu, 1000);
-	apple_smc_read_s32(power->smc, SMC_KEY(B0AP), &p_bat);
-	apple_smc_read_s16(power->smc, SMC_KEY(B0TE), &t_empty);
-	apple_smc_read_s16(power->smc, SMC_KEY(B0TF), &t_full);
-	apple_smc_read_u8(power->smc, SMC_KEY(BUIC), &charge);
-
-#define FD3(x) ((x) / 1000), abs((x) % 1000)
-	dev_info(power->dev,
-		 "In %2d.%03dW Sys %2d.%03dW 3V8 %2d.%03dW MPMU %2d.%03dW SPMU %2d.%03dW "
-		 "CLVR %2d.%03dW CPU %2d.%03dW Batt %2d.%03dW %d%% T%s %dm\n",
-		 FD3(p_in), FD3(p_sys), FD3(p_3v8), FD3(p_mpmu), FD3(p_spmu), FD3(p_clvr),
-		 FD3(p_cpu), FD3(p_bat), charge,
-		 t_full >= 0 ? "full" : "empty",
-		 t_full >= 0 ? t_full : t_empty);
-#undef FD3
+	macsmc_dbg_format(power, &log);
+	dev_info(power->dev, "%s\n", seq_buf_str(&log));
 }
 
 /*
