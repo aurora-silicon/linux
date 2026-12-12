@@ -113,11 +113,15 @@ def regenerate():
     assert (tmp / chk.DATA).read_text() == before, 'an unbound SoC or a nameless board was written'
     assert chk.from_adt([broken], 'TEST', tmp) == 1, 'a known board that no longer parses was skipped'
     assert (tmp / chk.DATA).read_text() == before, 'the data was written despite a stale board'
-    def grouped(compat, devices):
+
+    def grouped(compat, devices, wake=None):
         entries = b''.join(struct.pack('<8I', 0, 0, 0, 0, block << 24 | off, 0, 1 << 16, 0)
                            + name.encode().ljust(16, b'\0') for name, (block, off) in devices.items())
-        return node([('name', b'pmgr\0'), ('compatible', compat), ('ps-groups', b'\0' * 12),
-                     ('devices', entries)])
+        props = [('name', b'pmgr\0'), ('compatible', compat), ('ps-groups', b'\0' * 12),
+                 ('devices', entries)]
+        if wake is not None:
+            props.append(('ap-wake-sources', wake))
+        return node(props)
 
     # A changed layout or missing name must leave the old file intact.
     partial = {'I2C0': (1, 0x10)}
@@ -127,11 +131,22 @@ def regenerate():
     # A Max board shares the PMGR compatible but has a different sleep driver.
     words = {name: (bind[3], value) for h, _, name, value, bind in chk.named_defines(tmp)
              if h == 'sleep-t6040.h'}
-    pmgr = grouped(b'pmgr1,t6041\0', words)
+
+    def source(i):
+        return struct.pack('<I32s', i, b'Source')
+
+    for bad in (None, b'', source(31)[:-1], source(31) * 2, source(270)):
+        pmgr = grouped(b'pmgr1,t6041\0', words, bad)
+        assert chk.from_adt([payload('J614S', pmgr)], 'TEST', tmp) == 1
+        assert (tmp / chk.DATA).read_text() == before, 'invalid wake IDs replaced known data'
+    pmgr = grouped(b'pmgr1,t6041\0', words, source(269) + source(32) + source(31))
     assert chk.from_adt([payload('J614S', pmgr), payload('J614C', pmgr)], 'TEST', tmp) == 0
     got = json.loads((tmp / chk.DATA).read_text())['boards']
     expected = {k: [[b, hex(o)]] for k, (b, o) in words.items()}
-    assert got['j614s'] == {'build': 'TEST', 'pmgr': 'pmgr1,t6041', 'names': expected}
+    assert got['j614s'] == {'build': 'TEST', 'pmgr': 'pmgr1,t6041', 'names': expected, 'wake_ids': [31, 32, 269]}
+    mask = chk.t6040_wake_mask(got['j614s']['wake_ids'])
+    # The test clears the last bit of word 0, the first of word 1 and the last valid bit.
+    assert mask == [0x7fffffff, 0xfffffffe] + [0xffffffff] * 6 + [0x1fff]
     assert 'j614c' not in got
 
 
@@ -201,6 +216,20 @@ def m3_gpu_word(t):
 
 def m3_gpu_prefix(t):
     return re.sub(r'\bT6030_PS_GPU_AFR\b(?!_)', 'T6030_PS_AFR', t)
+
+
+def t6040_wake_id(t):
+    d = json.loads(t)
+    d['boards']['j773s']['wake_ids'].pop()
+    return json.dumps(d)
+
+
+def t6040_wake_mask(t):
+    return re.sub(r'(t6040_wake_mask\[AOP_WAKE_WORDS\] = \{\s*)0x\w+', r'\g<1>0', t, count=1)
+
+
+def t6040_wake_width(t):
+    return re.sub(r'(#define AOP_WAKE_WORDS\s+)9\b', r'\g<1>10', t, count=1)
 
 
 def t6040_drop(t):
@@ -346,6 +375,9 @@ MUTATIONS = {'t6020-omit': (TABLE, t6020_row('')),
              'words-board': (Path(chk.DATA), words_board), 't6050-core': (Path(chk.DATA), t6050_core),
              'm3-gpu-word': (Path(chk.SOC) / 'sleep-t6030.h', m3_gpu_word),
              'm3-gpu-prefix': (Path(chk.SOC) / 'sleep-t6030.h', m3_gpu_prefix),
+             't6040-wake-id': (Path(chk.DATA), t6040_wake_id),
+             't6040-wake-mask': (Path(chk.SOC) / 'sleep-t6040.h', t6040_wake_mask),
+             't6040-wake-width': (Path(chk.SOC) / 'sleep-t6040.h', t6040_wake_width),
              't6040-drop': (Path(chk.SOC) / 'sleep-t6040.h', t6040_drop),
              't6040-sio': (Path(chk.SOC) / 'sleep-t6040.h', t6040_sio),
              't6040-block': (Path(chk.DATA), t6040_block),
