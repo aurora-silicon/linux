@@ -182,7 +182,7 @@ impl Backend {
         let state = runtime.rtkit_state();
         // Health holds no device references. The read-only files own an Arc and are removed
         // with the backend; teardown latches failure first.
-        let directory = kernel::debugfs::Dir::new(c"asahi-m3");
+        let directory = kernel::debugfs::Dir::new(c"aurora-m3");
         let progress = KBox::pin_init(directory.read_only_file(c"progress",
             ProgressView(health.clone())), GFP_KERNEL)?;
         let activity = KBox::pin_init(directory.read_only_file(c"activity",
