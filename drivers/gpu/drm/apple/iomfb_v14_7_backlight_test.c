@@ -707,6 +707,36 @@ static void v14_edr_plan_ramp_and_exit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, plan.wire.limit_bits, dcp_v14_nits_binary64(1600));
 }
 
+static void v14_edr_retarget_at_current_headroom(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct dcp_v14_edr_plan plan;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	dcp->panel.peak_nits = 1600;
+	dcp->panel.edr_ceiling = 16000;
+	dcp->output_edr = true;
+
+	/* A 500-nit first step followed by a drop to 94 nits holds the level. */
+	dcp_v14_plan_edr(dcp, true, true, true, 500, &plan);
+	dcp->edr_hm = plan.next_hm;
+	dcp->edr_sdr = plan.next_sdr;
+	dcp->edr_sent = plan.next_sent;
+	dcp_v14_plan_edr(dcp, true, true, true, 94, &plan);
+	KUNIT_ASSERT_TRUE(test, plan.ramping);
+	KUNIT_ASSERT_TRUE(test, plan.wire.set_limit);
+	KUNIT_ASSERT_EQ(test, plan.next_hm, 5574U);
+	dcp->edr_hm = plan.next_hm;
+	dcp->edr_sdr = plan.next_sdr;
+
+	/* 1600 / 287 is already 5.574x. Lift the limit on this last swap. */
+	dcp_v14_plan_edr(dcp, true, true, true, 287, &plan);
+	KUNIT_EXPECT_FALSE(test, plan.ramping);
+	KUNIT_EXPECT_EQ(test, plan.next_hm, dcp->edr_hm);
+	KUNIT_EXPECT_TRUE(test, plan.wire.set_limit);
+	KUNIT_EXPECT_EQ(test, plan.wire.limit_bits, dcp_v14_nits_binary64(1600));
+}
+
 static void v14_edr_dark_panel_and_restart(struct kunit *test)
 {
 	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
@@ -764,6 +794,7 @@ static struct kunit_case v14_backlight_cases[] = {
 	KUNIT_CASE(v14_bl_t6030_work),
 	KUNIT_CASE(v14_edr_wire_block),
 	KUNIT_CASE(v14_edr_plan_ramp_and_exit),
+	KUNIT_CASE(v14_edr_retarget_at_current_headroom),
 	KUNIT_CASE(v14_edr_dark_panel_and_restart),
 	{}
 };

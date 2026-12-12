@@ -3014,8 +3014,8 @@ static void dcp_v14_plan_edr(const struct apple_dcp *dcp, bool panel_edr,
 	if (next != target && next != cur) {
 		plan->wire.set_limit = true;
 		plan->wire.limit_bits = dcp_binary64_ratio((u64)bri * 13, 10);
-	} else if (next == target &&
-		   (next != cur || (!output_edr && next == DCP_EDR_UNITY))) {
+	} else if (next == target) {
+		/* A new SDR white can put the current headroom at target. */
 		plan->wire.set_limit = true;
 		plan->wire.limit_bits = dcp_v14_nits_binary64(peak);
 	}
