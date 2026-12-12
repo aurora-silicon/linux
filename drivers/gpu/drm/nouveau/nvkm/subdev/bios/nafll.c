@@ -370,7 +370,7 @@ nvbios_nafll_clocks(struct nvkm_bios *bios, struct nvbios_clock_tables *t)
  */
 static int
 nvbios_nafll_program(struct nvkm_bios *bios, const struct nvbios_clock_tables *t,
-		     u8 domain, u8 type, u32 mhz, u32 *program)
+		     u8 domain, u8 type, u32 *program)
 {
 	u32 d = t->dom + domain * t->dom_size;
 	u8 first = nvbios_rd08(bios, d + 1);
@@ -382,11 +382,8 @@ nvbios_nafll_program(struct nvkm_bios *bios, const struct nvbios_clock_tables *t
 	p = t->prog + first * t->stride;
 	if ((nvbios_rd08(bios, p) & 0x7f) != (CLK_PROG_SOURCE_FLL | type))
 		return -EOPNOTSUPP;
-	if (!mhz || mhz > nvbios_rd16(bios, p + 1))
-		return -ERANGE;
 
-	if (program)
-		*program = p;
+	*program = p;
 	return 0;
 }
 
@@ -394,13 +391,14 @@ nvbios_nafll_program(struct nvkm_bios *bios, const struct nvbios_clock_tables *t
  * Check the geometry of a ratio program in whole domain MHz. The caller
  * must independently validate the voltage curve, calibration and live caps.
  */
-int
-nvbios_nafll_plan(struct nvkm_bios *bios, const struct nvbios_nafll_table *nafll,
-		  u8 master, u16 master_mhz, struct nvbios_nafll_plan *plan)
+static int
+nvbios_nafll_build_plan(struct nvkm_bios *bios, const struct nvbios_nafll_table *nafll,
+			u8 master, u16 master_mhz, bool exact, struct nvbios_nafll_plan *plan)
 {
 	struct nvbios_nafll_plan next = {};
 	struct nvbios_clock_tables t;
-	u32 required, p, d;
+	u32 required, p, d, limit;
+	u8 ratio[32] = {};
 	int ret;
 	u8 i;
 
@@ -415,7 +413,7 @@ nvbios_nafll_plan(struct nvkm_bios *bios, const struct nvbios_nafll_table *nafll
 	d = t.dom + master * t.dom_size;
 	if ((nvbios_rd08(bios, d) & 0x1f) != CLK_DOMAIN_MASTER)
 		return -EINVAL;
-	ret = nvbios_nafll_program(bios, &t, master, CLK_PROG_MASTER_RATIO, master_mhz, &p);
+	ret = nvbios_nafll_program(bios, &t, master, CLK_PROG_MASTER_RATIO, &p);
 	if (ret)
 		return ret;
 
@@ -428,32 +426,50 @@ nvbios_nafll_plan(struct nvkm_bios *bios, const struct nvbios_nafll_table *nafll
 	}
 
 	next.domains = BIT(master);
-	next.mhz[master] = master_mhz;
+	limit = nvbios_rd16(bios, p + 1);
+	if (limit > master_mhz)
+		limit = master_mhz;
+	ratio[master] = 100;
 	for (i = 0; i < t.slave_count; i++) {
 		u32 s = p + t.prog_size + i * t.slave_size;
 		u8 domain = nvbios_rd08(bios, s);
-		u32 mhz;
+		u32 slave, bound;
 
 		if (domain == 0xff)
 			continue;
 		if (domain >= t.dom_count || !(required & BIT(domain)) ||
 		    (next.domains & BIT(domain)))
 			return -EINVAL;
-		mhz = (u32)master_mhz * nvbios_rd08(bios, s + 1) / 100;
-		ret = nvbios_nafll_program(bios, &t, domain, CLK_PROG_SLAVE, mhz, NULL);
+		ret = nvbios_nafll_program(bios, &t, domain, CLK_PROG_SLAVE, &slave);
 		if (ret)
 			return ret;
+		ratio[domain] = nvbios_rd08(bios, s + 1);
+		if (!ratio[domain])
+			return -ERANGE;
+
+		/*
+		 * For floor(master * ratio / 100) <= max, the product
+		 * must be strictly below (max + 1) * 100. Keep the last
+		 * whole MHz that fits, even for non-integral ratios.
+		 */
+		bound = (nvbios_rd16(bios, slave + 1) * 100U + 99) / ratio[domain];
+		if (limit > bound)
+			limit = bound;
 		next.domains |= BIT(domain);
-		next.mhz[domain] = mhz;
 	}
 	if (next.domains != required)
 		return -EINVAL;
+	if (!limit || (exact && limit != master_mhz))
+		return -ERANGE;
 
 	for (i = 0; i < t.dom_count; i++) {
 		enum nvbios_nafll_regime regime;
 
 		if (!(next.domains & BIT(i)))
 			continue;
+		next.mhz[i] = limit * ratio[i] / 100;
+		if (!next.mhz[i])
+			return -ERANGE;
 		regime = nvbios_nafll_regime(nafll, i, next.mhz[i] * 1000U);
 		if (regime == NVBIOS_NAFLL_REGIME_INVALID)
 			return -EINVAL;
@@ -462,4 +478,18 @@ nvbios_nafll_plan(struct nvkm_bios *bios, const struct nvbios_nafll_table *nafll
 	}
 	*plan = next;
 	return 0;
+}
+
+int
+nvbios_nafll_plan(struct nvkm_bios *bios, const struct nvbios_nafll_table *nafll,
+		  u8 master, u16 master_mhz, struct nvbios_nafll_plan *plan)
+{
+	return nvbios_nafll_build_plan(bios, nafll, master, master_mhz, true, plan);
+}
+
+int
+nvbios_nafll_plan_at_most(struct nvkm_bios *bios, const struct nvbios_nafll_table *nafll,
+			  u8 master, u16 ceiling_mhz, struct nvbios_nafll_plan *plan)
+{
+	return nvbios_nafll_build_plan(bios, nafll, master, ceiling_mhz, false, plan);
 }
