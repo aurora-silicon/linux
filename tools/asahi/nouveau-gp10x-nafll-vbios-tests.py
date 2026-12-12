@@ -31,11 +31,10 @@ MUTATIONS = {
         "\t\t\treturn -EINVAL;\n",
         "\t\t/* mutated: skip SRAM vselect guard */\n",
     ),
-    "no-shared-mask": (
-        "\t\t\tvin->entries[e->vin_idx_logic].flls_shared_mask |=\n"
-        "\t\t\t\tBIT(e->id);\n",
-        "\t\t\t/* mutated: do not update flls_shared_mask */\n",
-    ),
+    "no-shared-mask": ("shared[e->vin_idx_logic] |= BIT(e->id);", ""),
+    "wrong-domain": ("eo + 1) & 0x1f", "eo + 1) & 0x0f"),
+    "wrong-lut-index": ("lut_broadcast_mask |= BIT(i)", "lut_broadcast_mask |= BIT(e->id)"),
+    "duplicate-id": ("if (ids & BIT(e->id))", "if (ids && false)"),
     "allow-zero-mdiv": (
         "\t\tif (e->id >= 32 || !e->mdiv || !e->ref_freq_mhz)\n"
         "\t\t\treturn -EINVAL;\n",
@@ -234,6 +233,29 @@ int main(void)
 	assert(vin.entries[0].flls_shared_mask == BIT(3));
 	assert(vin.entries[1].flls_shared_mask == BIT(3));
 	assert(nafll.entries[1].type == NVBIOS_NAFLL_TYPE_DISABLED);
+
+	/* Two domains, one disabled slot and sparse hardware IDs. */
+	rom[0x103] = 4;
+	memcpy(rom + 0x106 + 30, rom + 0x106, 15);
+	memcpy(rom + 0x106 + 45, rom + 0x106, 15);
+	rom[0x106 + 30 + 2] = 5;
+	rom[0x106 + 45 + 2] = 7;
+	rom[0x106 + 45 + 1] = 0x10;
+	assert(nvbios_nafll_parse(&bios, &vin, &nafll) == 0);
+	assert(nafll.lut_master_mask == (BIT(0) | BIT(3)));
+	assert(nafll.entries[0].lut_broadcast_mask == (BIT(0) | BIT(2)));
+	assert(!nafll.entries[2].lut_broadcast_mask);
+	assert(nafll.entries[3].lut_broadcast_mask == BIT(3));
+	assert(vin.entries[0].flls_shared_mask == (BIT(3) | BIT(5) | BIT(7)));
+
+	/* Failed reparsing leaves the prior VIN masks intact. */
+	rom[0x106 + 2] = 9;
+	rom[0x106 + 45 + 2] = 5;
+	assert(nvbios_nafll_parse(&bios, &vin, &nafll) == -EINVAL);
+	assert(vin.entries[0].flls_shared_mask == (BIT(3) | BIT(5) | BIT(7)));
+	build_valid_rom(rom, sizeof(rom));
+	assert(nvbios_nafll_parse(&bios, &vin, &nafll) == 0);
+	assert(vin.entries[0].flls_shared_mask == BIT(3));
 
 	/* Calibration selectors differ from the VIN device type IDs. */
 	assert(vin.cal_type == 0);

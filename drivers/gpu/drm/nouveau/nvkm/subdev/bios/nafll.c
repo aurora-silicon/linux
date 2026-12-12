@@ -159,9 +159,11 @@ nvbios_nafll_parse(struct nvkm_bios *bios, struct nvbios_vin_table *vin,
 		   struct nvbios_nafll_table *nafll)
 {
 	u32 off, hdr_sz, ent_sz, ent_cnt;
-	u8 ver, i;
+	u32 shared[NVBIOS_VIN_MAX_ENTRIES] = {};
+	u32 ids = 0;
+	u8 ver, i, j;
 
-	if (!bios || !nafll)
+	if (!bios || !nafll || (vin && vin->count > NVBIOS_VIN_MAX_ENTRIES))
 		return -EINVAL;
 
 	memset(nafll, 0, sizeof(*nafll));
@@ -198,7 +200,7 @@ nvbios_nafll_parse(struct nvkm_bios *bios, struct nvbios_vin_table *vin,
 		if (e->type == NVBIOS_NAFLL_TYPE_DISABLED)
 			continue;
 
-		e->clk_domain = nvbios_rd08(bios, eo + 1) & 0x0f;
+		e->clk_domain = nvbios_rd08(bios, eo + 1) & 0x1f;
 		e->id = nvbios_rd08(bios, eo + 2);
 		lut_params = nvbios_rd16(bios, eo + 3);
 		e->vin_idx_logic = nvbios_rd08(bios, eo + 5);
@@ -219,6 +221,9 @@ nvbios_nafll_parse(struct nvkm_bios *bios, struct nvbios_vin_table *vin,
 		if (e->id >= 32 || !e->mdiv || !e->ref_freq_mhz)
 			return -EINVAL;
 
+		if (ids & BIT(e->id))
+			return -EINVAL;
+		ids |= BIT(e->id);
 		if (e->vselect_mode > NVBIOS_NAFLL_VSELECT_SRAM)
 			return -EINVAL;
 		if (e->vin_idx_logic == NVBIOS_VIN_ID_UNDEFINED)
@@ -232,19 +237,34 @@ nvbios_nafll_parse(struct nvkm_bios *bios, struct nvbios_vin_table *vin,
 			    vin->entries[e->vin_idx_logic].type ==
 			    NVBIOS_VIN_TYPE_DISABLED)
 				return -EINVAL;
-			vin->entries[e->vin_idx_logic].flls_shared_mask |=
-				BIT(e->id);
+			shared[e->vin_idx_logic] |= BIT(e->id);
 
 			if (e->vin_idx_sram != NVBIOS_VIN_ID_UNDEFINED) {
 				if (e->vin_idx_sram >= vin->count ||
 				    vin->entries[e->vin_idx_sram].type ==
 				    NVBIOS_VIN_TYPE_DISABLED)
 					return -EINVAL;
-				vin->entries[e->vin_idx_sram].flls_shared_mask |=
-					BIT(e->id);
+				shared[e->vin_idx_sram] |= BIT(e->id);
 			}
 		}
+
+		/* Program each domain through its first active FLL. Unlike
+		 * the VIN sharing mask, both LUT masks use table indices.
+		 */
+		for (j = 0; j < i; j++) {
+			if ((nafll->lut_master_mask & BIT(j)) &&
+			    nafll->entries[j].clk_domain == e->clk_domain)
+				break;
+		}
+		if (j == i)
+			nafll->lut_master_mask |= BIT(i);
+		nafll->entries[j].lut_broadcast_mask |= BIT(i);
 	}
 
+	/* Publish VIN associations only after validating the whole table. */
+	if (vin) {
+		for (i = 0; i < vin->count; i++)
+			vin->entries[i].flls_shared_mask = shared[i];
+	}
 	return 0;
 }

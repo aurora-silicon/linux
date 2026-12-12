@@ -39,12 +39,14 @@ struct nvbios_nafll_entry {
 	u8 freq_ctrl_idx;
 	u16 ref_freq_mhz;
 	u16 ffr_cutoff_freq_mhz;
+	u32 lut_broadcast_mask;	/* table indices, including the master */
 };
 
 struct nvbios_nafll_table {
 	u8 version;
 	u8 count;
 	u16 max_min_freq_mhz;
+	u32 lut_master_mask;
 	struct nvbios_nafll_entry entries[NVBIOS_NAFLL_MAX_ENTRIES];
 };
 
