@@ -36,6 +36,7 @@
 #include <linux/io-64-nonatomic-lo-hi.h>
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
+#include <linux/math.h>
 #include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -96,6 +97,28 @@ enum apple_clpc_rail {
 #define APPLE_CLPC_GPU_BACKOFF_MS	100
 /* Package power readings in the low-power profile: every 100 ms */
 #define APPLE_CLPC_POWER_MS	100
+/*
+ * All-core window and sustained CPU-rail regulation parameters:
+ * - 80% per-CPU busy across the 100 ms window distinguishes sustained
+ *   all-core load (e.g. 7-Zip mtall ~915% CPU, ~88-96% per P-core on J604)
+ *   from few-thread bursts while eliminating the ~6-9.5% 4464 MHz turbo
+ *   leak seen with 20 ms sampling.
+ * - 80% of online CPUs busy in a slow cluster across the 100 ms window
+ *   (e.g. >= 5 of 6 E-cores on J604) gates apple,slow-cluster-busy-max-mhz
+ *   so partial-E workloads (4P+2E, 3P+3E) stay uncapped.
+ * - 200 ms hold (two 100 ms windows) bridges brief I/O or lock dips between
+ *   all-core blocks without spiking to single-core turbo, then releases
+ *   promptly for subsequent single-thread work.
+ * - 92% step-up threshold provides an 8% deadband below target (comparable
+ *   to the low-power profile's 90% deadband, scaled to the 13.5 W CPU-rail
+ *   budget so a single ~120 MHz / ~1 W P-cluster OPP step does not oscillate).
+ */
+#define APPLE_CLPC_ALL_CORE_BUSY_PCT	80
+#define APPLE_CLPC_SLOW_SAT_PCT		80
+#define APPLE_CLPC_ALL_CORE_HOLD_MS	200
+#define APPLE_CLPC_SUSTAINED_UP_PCT	92
+#define APPLE_CLPC_MAX_SUSTAINED_KEYS	4
+#define APPLE_CLPC_MAX_SUSTAINED_MW	(INT_MAX / 100)
 /*
  * The GPU power cap of the low-power profile, in fractions of its power
  * target: each step moves the cap by 1/APPLE_CLPC_GPU_CAP_STEPS of the target,
@@ -206,6 +229,15 @@ struct apple_clpc_cluster {
 	unsigned int busy;
 	/* Busy share since the last package power reading the profile acted on */
 	unsigned int power_busy;
+	/* Integrated 100 ms window all-core count, release hold and sustained cap */
+	unsigned int win_online, win_nbusy;
+	unsigned long all_core_until;
+	bool all_core_held;
+	unsigned int power_khz;
+	/* Optional per-cluster DT ceilings/floor (kHz, 0 = unset), OPP-validated */
+	unsigned int all_core_khz;
+	unsigned int slow_busy_khz;
+	unsigned int sustained_min_khz;
 	unsigned int streak;
 	unsigned int level;
 	unsigned int request[APPLE_CLPC_RAILS];
@@ -383,6 +415,15 @@ struct apple_clpc {
 	/* Per-CPU baselines for power_busy, taken at each package power reading */
 	u64 *power_idle;
 	u64 *power_wall;
+	/* Optional board DT sustained CPU-rail power limits (0 = off) */
+	smc_key sustained_keys[APPLE_CLPC_MAX_SUSTAINED_KEYS];
+	unsigned int nr_sustained_keys;
+	bool sustained_keys_validated;
+	unsigned int sustained_mw;
+	int sustained_power_mw;
+	bool has_all_core;
+	u64 *win_idle;
+	u64 *win_wall;
 	void __iomem *cpg_regs[APPLE_CLPC_MAX_CLUSTERS];
 	unsigned int nr_cpg_regs;
 	bool cpg_keepalive_active;
@@ -831,6 +872,78 @@ static bool apple_clpc_ane_input_demand(struct apple_clpc *clpc, unsigned int *d
 	return active;
 }
 
+static bool apple_clpc_has_khz(struct cpufreq_policy *policy, unsigned int khz)
+{
+	struct cpufreq_frequency_table *pos;
+
+	if (!policy->freq_table)
+		return false;
+	cpufreq_for_each_valid_entry(pos, policy->freq_table)
+		if (pos->frequency == khz)
+			return true;
+	return false;
+}
+
+static unsigned int apple_clpc_validate_opp_khz(struct device *dev,
+						const struct device_node *np,
+						const char *prop,
+						struct cpufreq_policy *policy,
+						unsigned int khz)
+{
+	if (!khz)
+		return 0;
+	if (!apple_clpc_has_khz(policy, khz)) {
+		if (dev)
+			dev_warn(dev, "%pOFn: %s (%u MHz) is not an OPP\n",
+				 np, prop, khz / 1000);
+		return 0;
+	}
+	return khz;
+}
+
+static unsigned int apple_clpc_read_domain_mhz(struct device *dev,
+					       const struct device_node *dom,
+					       const char *prop,
+					       struct cpufreq_policy *policy)
+{
+	u32 mhz;
+
+	if (of_property_read_u32(dom, prop, &mhz))
+		return 0;
+	if (!mhz || mhz > UINT_MAX / 1000) {
+		dev_warn(dev, "%pOFn: ignoring out-of-range %s (%u MHz)\n",
+			 dom, prop, mhz);
+		return 0;
+	}
+	return apple_clpc_validate_opp_khz(dev, dom, prop, policy, mhz * 1000);
+}
+
+static void apple_clpc_cluster_dt_limits(struct apple_clpc *clpc,
+					 struct apple_clpc_cluster *cl,
+					 struct cpufreq_policy *policy)
+{
+	struct device_node *cpu_np, *dom;
+
+	cpu_np = of_cpu_device_node_get(policy->cpu);
+	if (!cpu_np)
+		return;
+	dom = of_parse_phandle(cpu_np, "performance-domains", 0);
+	of_node_put(cpu_np);
+	if (!dom)
+		return;
+
+	cl->all_core_khz = apple_clpc_read_domain_mhz(clpc->dev, dom,
+						      "apple,all-core-frequency-max-mhz",
+						      policy);
+	cl->slow_busy_khz = apple_clpc_read_domain_mhz(clpc->dev, dom,
+						       "apple,slow-cluster-busy-max-mhz",
+						       policy);
+	cl->sustained_min_khz = apple_clpc_read_domain_mhz(clpc->dev, dom,
+							   "apple,sustained-frequency-min-mhz",
+							   policy);
+	of_node_put(dom);
+}
+
 /* cpufreq policies can appear after probe; pick up new ones as they do. */
 static void apple_clpc_find_clusters(struct apple_clpc *clpc)
 {
@@ -861,6 +974,8 @@ static void apple_clpc_find_clusters(struct apple_clpc *clpc)
 			cl->capacity_dmips = dmips;
 			if (dmips > clpc->max_capacity_dmips)
 				clpc->max_capacity_dmips = dmips;
+			if (clpc->has_all_core)
+				apple_clpc_cluster_dt_limits(clpc, cl, policy);
 		}
 		if (i < clpc->nr_clusters) {
 			cl = &clpc->clusters[i];
@@ -868,6 +983,9 @@ static void apple_clpc_find_clusters(struct apple_clpc *clpc)
 			cpumask_set_cpu(cpu, clpc->covered);
 			if (clpc->idle && clpc->wall)
 				clpc->idle[cpu] = get_cpu_idle_time(cpu, &clpc->wall[cpu], 0);
+			if (clpc->win_idle && clpc->win_wall)
+				clpc->win_idle[cpu] = get_cpu_idle_time(cpu,
+									&clpc->win_wall[cpu], 0);
 		}
 		cpufreq_cpu_put(policy);
 	}
@@ -1168,6 +1286,23 @@ static bool apple_clpc_power_limited(const struct apple_clpc *clpc)
 	       READ_ONCE(clpc->low_power);
 }
 
+/*
+ * Whether a ceiling of the board's DT limits is held. It has to be sampled on
+ * time, as a held vote, so that it drops once the load that set it stops: a
+ * deferrable sample could leave it on until an idle CPU wakes.
+ */
+static bool apple_clpc_board_limited(const struct apple_clpc *clpc)
+{
+	unsigned int i;
+
+	if (!clpc->has_all_core || READ_ONCE(clpc->low_power))
+		return false;
+	for (i = 0; i < clpc->nr_clusters; i++)
+		if (clpc->clusters[i].max_khz)
+			return true;
+	return false;
+}
+
 static void apple_clpc_queue(struct apple_clpc *clpc, bool idle)
 {
 	if (READ_ONCE(clpc->stopped))
@@ -1465,8 +1600,8 @@ static struct apple_smc *apple_clpc_smc(struct apple_clpc *clpc)
 	return clpc->smc;
 }
 
-/* The power the SMC reports in @power_key (a float in W), in mW. */
-static int apple_clpc_read_power(struct apple_clpc *clpc)
+/* The power the SMC reports in @key (a float in W), in mW. */
+static int apple_clpc_read_smc_key_mw(struct apple_clpc *clpc, smc_key key)
 {
 	int exp, ret;
 	u64 mw;
@@ -1474,7 +1609,7 @@ static int apple_clpc_read_power(struct apple_clpc *clpc)
 
 	if (!IS_ENABLED(CONFIG_MFD_MACSMC) || !apple_clpc_smc(clpc))
 		return -ENODEV;
-	ret = apple_smc_read_u32(clpc->smc, clpc->power_key, &f);
+	ret = apple_smc_read_u32(clpc->smc, key, &f);
 	if (ret)
 		return ret;
 	exp = (f >> 23) & 0xff;
@@ -1485,6 +1620,93 @@ static int apple_clpc_read_power(struct apple_clpc *clpc)
 	mw = ((u64)(f & GENMASK(22, 0)) | BIT(23)) * 1000;
 	exp -= 150;
 	return exp >= 0 ? INT_MAX : mw >> -exp;
+}
+
+/* The power the SMC reports in @power_key (a float in W), in mW. */
+static int apple_clpc_read_power(struct apple_clpc *clpc)
+{
+	return apple_clpc_read_smc_key_mw(clpc, clpc->power_key);
+}
+
+static int apple_clpc_smc_key_info(struct apple_smc *smc, smc_key key,
+				   struct apple_smc_key_info *info)
+{
+#if IS_BUILTIN(CONFIG_KUNIT) && !defined(MODULE)
+	KUNIT_STATIC_STUB_REDIRECT(apple_clpc_smc_key_info, smc, key, info);
+#endif
+	if (!IS_ENABLED(CONFIG_MFD_MACSMC))
+		return -ENODEV;
+	return apple_smc_get_key_info(smc, key, info);
+}
+
+static bool apple_clpc_smc_key_is_flt(const struct apple_smc_key_info *info)
+{
+	return info->size == sizeof(u32) &&
+	       info->type_code == _SMC_KEY("flt ") &&
+	       (info->flags & APPLE_SMC_READABLE);
+}
+
+/*
+ * Verify every configured sustained-power SMC key exists, is readable, and has
+ * the 4-byte float ("flt ") type expected by apple_clpc_read_smc_key_mw().
+ * Called at probe when the SMC is already bound, and lazily on first SMC bind
+ * otherwise; any invalid key warns and disables sustained power regulation so
+ * garbage is never fed to the controller.
+ */
+static bool apple_clpc_validate_sustained_keys(struct apple_clpc *clpc)
+{
+	struct apple_smc *smc;
+	unsigned int i;
+
+	if (!clpc->nr_sustained_keys)
+		return false;
+	if (clpc->sustained_keys_validated)
+		return true;
+	smc = apple_clpc_smc(clpc);
+	if (!smc)
+		return false;
+
+	for (i = 0; i < clpc->nr_sustained_keys; i++) {
+		struct apple_smc_key_info info = {};
+		smc_key key = clpc->sustained_keys[i];
+		int ret;
+
+		ret = apple_clpc_smc_key_info(smc, key, &info);
+		if (ret || !apple_clpc_smc_key_is_flt(&info)) {
+			if (clpc->dev)
+				dev_warn(clpc->dev,
+					 "ignoring apple,sustained-power-key-ids[%u] \"%c%c%c%c\": %s\n",
+					 i, (char)(key >> 24),
+					 (char)(key >> 16), (char)(key >> 8),
+					 (char)key,
+					 ret ? "key lookup failed" :
+					       "not a readable flt key");
+			clpc->nr_sustained_keys = 0;
+			clpc->sustained_mw = 0;
+			return false;
+		}
+	}
+
+	clpc->sustained_keys_validated = true;
+	return true;
+}
+
+/* Sum of the CPU cluster SMC power keys in @sustained_keys, in mW. */
+static int apple_clpc_read_sustained_power(struct apple_clpc *clpc)
+{
+	u64 total = 0;
+	unsigned int i;
+	int mw;
+
+	if (!apple_clpc_validate_sustained_keys(clpc))
+		return -ENODEV;
+	for (i = 0; i < clpc->nr_sustained_keys; i++) {
+		mw = apple_clpc_read_smc_key_mw(clpc, clpc->sustained_keys[i]);
+		if (mw < 0)
+			return mw;
+		total += mw;
+	}
+	return total > INT_MAX ? INT_MAX : total;
 }
 
 static u64 apple_clpc_read_acc64(void __iomem *reg)
@@ -1728,27 +1950,228 @@ static int apple_clpc_pick_profile_step(struct apple_clpc *clpc,
 	return pick;
 }
 
+static bool apple_clpc_all_core_window_step(struct apple_clpc_cluster *cl,
+					    bool all_busy, unsigned long now,
+					    unsigned int hold_ms)
+{
+	if (all_busy) {
+		cl->all_core_until = now + msecs_to_jiffies(hold_ms);
+		cl->all_core_held = true;
+	} else if (cl->all_core_held && hold_ms &&
+		   time_before(now, cl->all_core_until)) {
+		cl->all_core_held = true;
+	} else {
+		cl->all_core_held = false;
+	}
+
+	return cl->all_core_held;
+}
+
+static void apple_clpc_sample_all_core_window(struct apple_clpc *clpc,
+					      struct apple_clpc_cluster *cl,
+					      unsigned long now, bool low)
+{
+	u64 max_gap_us = 2ULL * APPLE_CLPC_POWER_MS * USEC_PER_MSEC;
+	unsigned int cpu, online = 0;
+	bool valid_all = true;
+	bool all_busy;
+
+	cl->win_nbusy = 0;
+	cl->win_online = 0;
+	if (!clpc->win_wall || !clpc->win_idle) {
+		cl->all_core_held = false;
+		return;
+	}
+
+	for_each_cpu(cpu, cl->cpus) {
+		u64 wall, idle, dw, di;
+		bool valid;
+
+		if (!cpu_online(cpu)) {
+			clpc->win_wall[cpu] = 0;
+			clpc->win_idle[cpu] = 0;
+			continue;
+		}
+		idle = get_cpu_idle_time(cpu, &wall, 0);
+		valid = clpc->win_wall[cpu] && wall > clpc->win_wall[cpu];
+		dw = valid ? wall - clpc->win_wall[cpu] : 0;
+		di = valid && idle >= clpc->win_idle[cpu] ?
+		     idle - clpc->win_idle[cpu] : dw + 1;
+		clpc->win_wall[cpu] = wall;
+		clpc->win_idle[cpu] = idle;
+		online++;
+		if (valid && dw && di <= dw && dw <= max_gap_us) {
+			unsigned int b = div64_u64((dw - di) * 100, dw);
+
+			if (b >= APPLE_CLPC_ALL_CORE_BUSY_PCT)
+				cl->win_nbusy++;
+		} else {
+			valid_all = false;
+		}
+	}
+
+	cl->win_online = online;
+	if (low || online < 2) {
+		cl->all_core_held = false;
+		return;
+	}
+
+	all_busy = valid_all && cl->win_nbusy >= online;
+	apple_clpc_all_core_window_step(cl, all_busy, now,
+					APPLE_CLPC_ALL_CORE_HOLD_MS);
+}
+
+/* Configured all-core ceiling for a cluster whose online CPUs are all busy, else 0. */
+static unsigned int apple_clpc_all_core_khz(const struct apple_clpc_cluster *cl)
+{
+	if (cl->win_online < 2 || !cl->all_core_held)
+		return 0;
+	return cl->all_core_khz;
+}
+
+static unsigned int apple_clpc_sustained_top_khz(const struct apple_clpc_cluster *cl,
+						 unsigned int all_core_khz,
+						 unsigned int max_freq)
+{
+	if (cl->win_online < 2 || !cl->all_core_held)
+		return 0;
+	return all_core_khz ?: max_freq;
+}
+
+static int apple_clpc_sustained_step_dir(int mw, unsigned int target_mw)
+{
+	if ((unsigned int)mw > target_mw)
+		return -1;
+	if ((unsigned int)mw < mult_frac(target_mw,
+					 APPLE_CLPC_SUSTAINED_UP_PCT, 100))
+		return 1;
+	return 0;
+}
+
+static bool apple_clpc_sustained_poll_needed(const struct apple_clpc *clpc,
+					     const unsigned int *sustained_top)
+{
+	unsigned int i;
+
+	if (!clpc->sustained_mw || !clpc->nr_sustained_keys || !clpc->smc_np)
+		return false;
+	for (i = 0; i < clpc->nr_clusters; i++) {
+		if (sustained_top[i])
+			return true;
+	}
+	return false;
+}
+
+static unsigned int apple_clpc_sustained_step(struct cpufreq_policy *policy,
+					      unsigned int cur_khz,
+					      unsigned int top_khz,
+					      unsigned int floor_khz,
+					      int step)
+{
+	unsigned int base, next, min_khz;
+
+	if (!top_khz)
+		return 0;
+	if (!floor_khz)
+		floor_khz = policy->cpuinfo.max_freq / 2;
+	min_khz = apple_clpc_step_khz(policy, floor_khz ? floor_khz - 1 : 0, true);
+	if (min_khz < floor_khz)
+		min_khz = policy->cpuinfo.max_freq;
+	if (step < 0) {
+		base = cur_khz ? min(cur_khz, top_khz) : top_khz;
+		next = apple_clpc_step_khz(policy, base, false);
+		if (next < min_khz)
+			next = min_khz;
+		return min(next, top_khz);
+	}
+	if (step > 0) {
+		if (!cur_khz)
+			return 0;
+		next = apple_clpc_step_khz(policy, cur_khz, true);
+		return next >= top_khz ? 0 : next;
+	}
+	return cur_khz ? min(cur_khz, top_khz) : 0;
+}
+
+static bool apple_clpc_slow_cluster_saturated(const struct apple_clpc_cluster *cl)
+{
+	if (!cl->win_online)
+		return false;
+	return cl->all_core_held ||
+	       cl->win_nbusy * 100 >= cl->win_online * APPLE_CLPC_SLOW_SAT_PCT;
+}
+
 /*
- * The platform profile's ceilings. In the low-power profile every cluster
- * stays at or below apple_clpc_low_power_top_khz(). When @low_power_mw is set,
- * each new power reading above it takes one step: off the GPU's cap while the
- * GPU is active and above its lowest cap, otherwise one table step off one
- * busy cluster (power_busy >= APPLE_CLPC_BUSY_PCT, never stepping onto the
- * cluster's lowest table row); each reading below 90% of it puts one back,
- * on any capped cluster first, in the order of apple_clpc_steps_first(), then
- * on the GPU's cap. Elsewhere there is no ceiling and no cap.
+ * Cap any cluster with a configured slow-cluster ceiling outside the
+ * low-power profile only while it is near saturation across the 100 ms window
+ * and a faster cluster is also busy across that 100 ms window. Both
+ * slow-cluster-only workloads (faster clusters idle) and partial slow-cluster
+ * workloads (e.g. 4P+2E or 3P+3E) stay uncapped.
+ */
+static void apple_clpc_e_cap(struct apple_clpc *clpc,
+			     struct cpufreq_policy *const *policy)
+{
+	unsigned int i, j;
+
+	if (clpc->nr_clusters < 2)
+		return;
+	for (i = 0; i < clpc->nr_clusters; i++) {
+		struct apple_clpc_cluster *cl = &clpc->clusters[i];
+		bool faster_busy = false;
+
+		if (!policy[i] || !cl->slow_busy_khz)
+			continue;
+		if (!apple_clpc_slow_cluster_saturated(cl))
+			continue;
+		for (j = 0; j < clpc->nr_clusters; j++) {
+			struct apple_clpc_cluster *other = &clpc->clusters[j];
+
+			if (j == i || !policy[j])
+				continue;
+			if (policy[j]->cpuinfo.max_freq <= policy[i]->cpuinfo.max_freq)
+				continue;
+			if (other->win_nbusy || other->all_core_held) {
+				faster_busy = true;
+				break;
+			}
+		}
+		if (!faster_busy)
+			continue;
+		if (!cl->max_khz || cl->slow_busy_khz < cl->max_khz)
+			cl->max_khz = cl->slow_busy_khz;
+	}
+}
+
+/*
+ * The platform profile's ceilings and optional board DT all-core/sustained
+ * limits. In the low-power profile every cluster stays at or below
+ * apple_clpc_low_power_top_khz(). When @low_power_mw is set, each new power
+ * reading above it takes one step: off the GPU's cap while the GPU is active
+ * and above its lowest cap, otherwise one table step off one busy cluster
+ * (power_busy >= APPLE_CLPC_BUSY_PCT, never stepping onto the cluster's lowest
+ * table row); each reading below 90% of it puts one back, on any capped
+ * cluster first, in the order of apple_clpc_steps_first(), then on the GPU's
+ * cap. Outside the low-power profile, optional board DT ceilings apply while
+ * all online CPUs of a cluster are busy across the 100 ms window (with 200 ms
+ * release hysteresis), while a slow cluster is near saturation alongside a
+ * busy faster cluster across the 100 ms window (slow-cluster cap), and
+ * while all-core load holds a faster cluster (sustained CPU rail power).
  */
 static void apple_clpc_profile_limit(struct apple_clpc *clpc)
 {
 	bool low = READ_ONCE(clpc->low_power);
 	struct cpufreq_policy *policy[APPLE_CLPC_MAX_CLUSTERS] = {};
-	unsigned int i, cpu, pick_khz = 0;
-	int mw, step = 0, pick;
-	bool fresh = false;
+	unsigned int all_core[APPLE_CLPC_MAX_CLUSTERS] = {};
+	unsigned int sustained_top[APPLE_CLPC_MAX_CLUSTERS] = {};
+	unsigned int i, cpu, pick_khz = 0, slow = 0;
+	unsigned long now = jiffies;
+	bool fresh = false, have_slow = false, any_sustained = false;
+	int mw, step = 0, s_step = 0, pick;
 
-	if (!clpc->low_power_khz || time_before(jiffies, clpc->power_next))
+	if ((!clpc->low_power_khz && !clpc->has_all_core) ||
+	    time_before(now, clpc->power_next))
 		return;
-	clpc->power_next = jiffies + msecs_to_jiffies(APPLE_CLPC_POWER_MS);
+	clpc->power_next = now + msecs_to_jiffies(APPLE_CLPC_POWER_MS);
 	if (apple_clpc_power_limited(clpc) != clpc->energy_in_limit) {
 		clpc->energy_valid = false;
 		clpc->energy_mw = -1;
@@ -1774,6 +2197,8 @@ static void apple_clpc_profile_limit(struct apple_clpc *clpc)
 	for (i = 0; i < clpc->nr_clusters; i++) {
 		struct apple_clpc_cluster *cl = &clpc->clusters[i];
 
+		if (clpc->has_all_core)
+			apple_clpc_sample_all_core_window(clpc, cl, now, low);
 		if (fresh && clpc->power_wall) {
 			cl->power_busy = apple_clpc_busy_since(cl, clpc->power_wall,
 							       clpc->power_idle);
@@ -1801,17 +2226,87 @@ static void apple_clpc_profile_limit(struct apple_clpc *clpc)
 			cl->top_khz = apple_clpc_low_power_top_khz(policy[i],
 								   target_khz);
 		}
-		if (!low)
-			cl->max_khz = 0;
-		else if (!cl->max_khz || !clpc->low_power_mw ||
-			 cl->max_khz > cl->top_khz)
-			cl->max_khz = cl->top_khz;
+		if (!low) {
+			all_core[i] = apple_clpc_all_core_khz(cl);
+			cl->max_khz = all_core[i];
+		} else {
+			cl->power_khz = 0;
+			if (!cl->max_khz || !clpc->low_power_mw ||
+			    cl->max_khz > cl->top_khz)
+				cl->max_khz = cl->top_khz;
+		}
 	}
 	pick = apple_clpc_pick_profile_step(clpc, policy, step, &pick_khz);
 	if (pick >= 0)
 		clpc->clusters[pick].max_khz = pick_khz;
 	else if (step > 0)
 		apple_clpc_gpu_cap_up(clpc);
+	if (low)
+		clpc->sustained_power_mw = -1;
+	if (!low && clpc->has_all_core) {
+		if (clpc->nr_clusters >= 2 && policy[0]) {
+			have_slow = true;
+			for (i = 0; i < clpc->nr_clusters; i++) {
+				if (!policy[i]) {
+					have_slow = false;
+					break;
+				}
+				if (policy[i]->cpuinfo.max_freq <
+				    policy[slow]->cpuinfo.max_freq)
+					slow = i;
+			}
+		}
+		for (i = 0; i < clpc->nr_clusters; i++) {
+			struct apple_clpc_cluster *cl = &clpc->clusters[i];
+
+			if (!policy[i] || (have_slow && i == slow))
+				continue;
+			sustained_top[i] =
+				apple_clpc_sustained_top_khz(cl, all_core[i],
+							     policy[i]->cpuinfo.max_freq);
+		}
+		any_sustained = apple_clpc_sustained_poll_needed(clpc, sustained_top);
+		if (any_sustained) {
+			mw = apple_clpc_read_sustained_power(clpc);
+			clpc->power_reads++;
+			/*
+			 * Skip unchanged readings on purpose, matching the
+			 * low-power loop: SMC power keys refresh more slowly
+			 * than the 100 ms tick, so stepping on a repeated
+			 * value would step again before the reading reflects
+			 * the previous frequency change.
+			 */
+			if (mw >= 0 && mw != clpc->sustained_power_mw) {
+				clpc->power_updates++;
+				s_step = apple_clpc_sustained_step_dir(mw, clpc->sustained_mw);
+			}
+			clpc->sustained_power_mw = mw;
+			for (i = 0; i < clpc->nr_clusters; i++) {
+				struct apple_clpc_cluster *cl = &clpc->clusters[i];
+				unsigned int floor;
+
+				if (!policy[i] || (have_slow && i == slow)) {
+					cl->power_khz = 0;
+					continue;
+				}
+				floor = cl->sustained_min_khz ?:
+					max(clpc->low_power_khz,
+					    policy[i]->cpuinfo.max_freq / 2);
+				cl->power_khz = apple_clpc_sustained_step(policy[i],
+									  cl->power_khz,
+									  sustained_top[i],
+									  floor, s_step);
+				if (cl->power_khz &&
+				    (!cl->max_khz || cl->power_khz < cl->max_khz))
+					cl->max_khz = cl->power_khz;
+			}
+		} else {
+			for (i = 0; i < clpc->nr_clusters; i++)
+				clpc->clusters[i].power_khz = 0;
+			clpc->sustained_power_mw = -1;
+		}
+		apple_clpc_e_cap(clpc, policy);
+	}
 	for (i = 0; i < clpc->nr_clusters; i++) {
 		struct apple_clpc_cluster *cl = &clpc->clusters[i];
 
@@ -2026,15 +2521,17 @@ static void apple_clpc_sample(struct apple_clpc *clpc)
 
 	/*
 	 * Sample on time while graphics is powered (to see it power off), while
-	 * a dense GPU submission streak is building, and in low power when an
-	 * SMC package power target is active. A static ceiling is applied
-	 * synchronously on profile change and a High Power only profile has
-	 * nothing to poll at idle, so both stay deferrable. A busy CPU cluster
-	 * building its streak is sampled on time too.
+	 * a dense GPU submission streak is building, while a board ceiling is
+	 * held, and in low power when an SMC package power target is active. A
+	 * static ceiling is applied synchronously on profile change and a High
+	 * Power only profile has nothing to poll at idle, so both stay
+	 * deferrable. A busy CPU cluster building its streak is sampled on time
+	 * too.
 	 */
 	apple_clpc_queue(clpc, !floor && !ramping && !clpc->cpg_keepalive_active &&
 			 !clpc->gpu_on && !clpc->gpu_dense_streak &&
 			 !clpc->ane_qos_khz &&
+			 !apple_clpc_board_limited(clpc) &&
 			 !apple_clpc_power_limited(clpc));
 }
 
@@ -2153,15 +2650,17 @@ static int apple_clpc_status_show(struct seq_file *s, void *unused)
 		seq_printf(s, "cpg_keepalive: active=%u transitions=%llu\n",
 			   READ_ONCE(clpc->cpg_keepalive_active),
 			   READ_ONCE(clpc->cpg_keepalive_transitions));
-	if (clpc->low_power_khz) {
+	if (clpc->low_power_khz || clpc->has_all_core) {
 		int power_mw = clpc->power_mw;
 		int energy_mw = clpc->energy_mw;
 
-		if ((!clpc->low_power_mw && clpc->smc_np) ||
+		if ((clpc->low_power_khz && !clpc->low_power_mw &&
+		     clpc->smc_np && clpc->power_key) ||
 		    (!apple_clpc_power_limited(clpc) && clpc->nr_energy_regs)) {
 			mutex_lock(&clpc->sample_lock);
 			if (!READ_ONCE(clpc->stopped)) {
-				if (!clpc->low_power_mw && clpc->smc_np) {
+				if (clpc->low_power_khz && !clpc->low_power_mw &&
+				    clpc->smc_np && clpc->power_key) {
 					int mw = apple_clpc_read_power(clpc);
 
 					if (mw >= 0)
@@ -2187,12 +2686,23 @@ static int apple_clpc_status_show(struct seq_file *s, void *unused)
 			seq_printf(s, " cpu%u %u", clpc->clusters[i].policy_cpu,
 				   clpc->clusters[i].max_khz);
 		seq_puts(s, "\n");
-		if (clpc->smc_np)
+		if (clpc->smc_np && clpc->low_power_khz && clpc->power_key)
 			seq_printf(s, "power key %c%c%c%c target %u mW gpu cap %u mW\n",
 				   (char)(clpc->power_key >> 24), (char)(clpc->power_key >> 16),
 				   (char)(clpc->power_key >> 8), (char)clpc->power_key,
 				   clpc->low_power_mw,
 				   clpc->gpu ? READ_ONCE(clpc->gpu->cap_mw) : 0);
+		if (clpc->smc_np && clpc->sustained_mw && clpc->nr_sustained_keys) {
+			seq_puts(s, "sustained keys");
+			for (i = 0; i < clpc->nr_sustained_keys; i++) {
+				smc_key k = clpc->sustained_keys[i];
+
+				seq_printf(s, " %c%c%c%c", (char)(k >> 24), (char)(k >> 16),
+					   (char)(k >> 8), (char)k);
+			}
+			seq_printf(s, " target %u mW last %d mW\n",
+				   clpc->sustained_mw, clpc->sustained_power_mw);
+		}
 		if (clpc->nr_energy_regs)
 			seq_printf(s, "energy monitor: %d mW (%u windows, %u pJ/tick) gpu power %u mW\n",
 				   energy_mw, clpc->nr_energy_regs,
@@ -2413,6 +2923,8 @@ static int apple_clpc_policy_notify(struct notifier_block *nb, unsigned long eve
 			if (freq_qos_request_active(&clpc->clusters[i].max_qos))
 				freq_qos_remove_request(&clpc->clusters[i].max_qos);
 			clpc->clusters[i].max_khz = 0;
+			clpc->clusters[i].power_khz = 0;
+			clpc->clusters[i].all_core_held = false;
 		}
 	if (clpc->ane_cpu < 0 || !cpumask_test_cpu(clpc->ane_cpu, policy->related_cpus))
 		return NOTIFY_OK;
@@ -2583,11 +3095,20 @@ static int apple_clpc_profile_set(struct device *dev, enum platform_profile_opti
 	}
 	WRITE_ONCE(clpc->profile, profile);
 	if (low_profile != clpc->low_power) {
+		unsigned int cpu;
+
 		WRITE_ONCE(clpc->low_power, low_profile);
-		for (i = 0; i < clpc->nr_clusters; i++)
+		if (clpc->win_wall)
+			for_each_possible_cpu(cpu)
+				clpc->win_wall[cpu] = 0;
+		for (i = 0; i < clpc->nr_clusters; i++) {
 			clpc->clusters[i].max_khz = 0;
+			clpc->clusters[i].power_khz = 0;
+			clpc->clusters[i].all_core_held = false;
+		}
 		clpc->power_mw = -1;
 		clpc->smc_power_mw = -1;
+		clpc->sustained_power_mw = -1;
 	}
 	/* Apply profile ceilings right away so userspace sees the change immediately. */
 	clpc->power_next = jiffies;
@@ -2720,6 +3241,79 @@ static const struct apple_clpc_hw *apple_clpc_dt_hw(struct device *dev,
 	return hw;
 }
 
+static bool apple_clpc_has_cluster_limits(void)
+{
+	unsigned int cpu;
+
+	for_each_possible_cpu(cpu) {
+		struct device_node *cpu_np, *dom;
+		bool found;
+
+		cpu_np = of_cpu_device_node_get(cpu);
+		if (!cpu_np)
+			continue;
+		dom = of_parse_phandle(cpu_np, "performance-domains", 0);
+		of_node_put(cpu_np);
+		if (!dom)
+			continue;
+		found = of_property_present(dom, "apple,all-core-frequency-max-mhz") ||
+			of_property_present(dom, "apple,slow-cluster-busy-max-mhz") ||
+			of_property_present(dom, "apple,sustained-frequency-min-mhz");
+		of_node_put(dom);
+		if (found)
+			return true;
+	}
+	return false;
+}
+
+static void apple_clpc_all_core_dt_init(struct apple_clpc *clpc)
+{
+	struct device *dev = clpc->dev;
+	struct device_node *np = dev->of_node;
+	const char *key;
+	u32 mw;
+	int i, n;
+
+	clpc->sustained_power_mw = -1;
+	if (!of_property_read_u32(np, "apple,sustained-power-mw", &mw) && mw) {
+		if (mw > APPLE_CLPC_MAX_SUSTAINED_MW) {
+			dev_warn(dev,
+				 "ignoring out-of-range apple,sustained-power-mw (%u)\n",
+				 mw);
+		} else {
+			n = of_property_count_strings(np, "apple,sustained-power-key-ids");
+			if (n < 1 || n > APPLE_CLPC_MAX_SUSTAINED_KEYS) {
+				dev_warn(dev,
+					 "ignoring apple,sustained-power-mw without valid apple,sustained-power-key-ids (%d)\n",
+					 n);
+			} else {
+				bool valid = true;
+
+				for (i = 0; i < n; i++) {
+					if (of_property_read_string_index(np,
+									  "apple,sustained-power-key-ids",
+									  i, &key) ||
+					    strlen(key) != 4) {
+						dev_warn(dev,
+							 "ignoring invalid apple,sustained-power-key-ids[%d]\n",
+							 i);
+						valid = false;
+						break;
+					}
+					clpc->sustained_keys[i] = _SMC_KEY(key);
+				}
+				if (valid) {
+					clpc->nr_sustained_keys = n;
+					clpc->sustained_mw = mw;
+				}
+			}
+		}
+	}
+
+	clpc->has_all_core = apple_clpc_has_cluster_limits() ||
+			     (clpc->sustained_mw && clpc->nr_sustained_keys);
+}
+
 static void apple_clpc_put_smc_np(void *data)
 {
 	struct apple_clpc *clpc = data;
@@ -2834,8 +3428,7 @@ static int apple_clpc_probe(struct platform_device *pdev)
 	struct device_node *gpu = NULL;
 	struct apple_clpc *clpc;
 	unsigned int rail, i, ane_khz = 0;
-	bool high_power, has_profile;
-	const char *key;
+	bool high_power, want_profile, has_profile;
 	u32 mhz, mw;
 	int ret;
 
@@ -2872,6 +3465,10 @@ static int apple_clpc_probe(struct platform_device *pdev)
 		clpc->low_power_mw = mw;
 	else
 		clpc->low_power_mw = clpc->hw->low_power_mw;
+	clpc->power_mw = -1;
+	clpc->smc_power_mw = -1;
+	clpc->energy_mw = -1;
+	apple_clpc_all_core_dt_init(clpc);
 	/*
 	 * The board DT says whether the machine has High Power mode: then the
 	 * performance profile tells the SMC that it is on (the zETM record).
@@ -2886,12 +3483,14 @@ static int apple_clpc_probe(struct platform_device *pdev)
 	 */
 	if (!high_power && clpc->hw->high_power_machine)
 		high_power = of_machine_is_compatible(clpc->hw->high_power_machine);
-	if ((clpc->low_power_khz || high_power) &&
-	    IS_REACHABLE(CONFIG_ACPI_PLATFORM_PROFILE)) {
+	want_profile = (clpc->low_power_khz || high_power) &&
+		       IS_REACHABLE(CONFIG_ACPI_PLATFORM_PROFILE);
+	if (want_profile || clpc->nr_sustained_keys) {
 		/*
 		 * The SMC is optional: without it (no apple,smc phandle, or a
 		 * kernel without the SMC driver) the low-power profile has only
-		 * its ceiling and there is no High Power mode.
+		 * its ceiling, there is no High Power mode, and sustained
+		 * CPU-rail power stepping stays inactive.
 		 */
 		if (IS_ENABLED(CONFIG_MFD_MACSMC)) {
 			clpc->smc_np = of_parse_phandle(dev->of_node, "apple,smc", 0);
@@ -2901,6 +3500,15 @@ static int apple_clpc_probe(struct platform_device *pdev)
 					return ret;
 			}
 		}
+	}
+	if (clpc->nr_sustained_keys && clpc->smc_np) {
+		apple_clpc_validate_sustained_keys(clpc);
+		if (!clpc->nr_sustained_keys)
+			clpc->has_all_core = apple_clpc_has_cluster_limits();
+	}
+	if (want_profile) {
+		const char *key;
+
 		/*
 		 * The SMC key whose power reading the low-power profile holds
 		 * at its target: the board's, else PHPC.
@@ -2918,9 +3526,6 @@ static int apple_clpc_probe(struct platform_device *pdev)
 		clpc->low_power_capacity_ceiling =
 			of_property_read_bool(dev->of_node,
 					      "apple,low-power-capacity-ceiling");
-		clpc->power_mw = -1;
-		clpc->smc_power_mw = -1;
-		clpc->energy_mw = -1;
 		apple_clpc_init_energy_monitor(clpc, dev);
 		clpc->high_power = clpc->smc_np && high_power;
 		clpc->low_power_notice = clpc->smc_np && clpc->low_power_khz &&
@@ -3021,6 +3626,16 @@ static int apple_clpc_probe(struct platform_device *pdev)
 		if (!clpc->power_idle || !clpc->power_wall)
 			return -ENOMEM;
 	}
+	if (clpc->has_all_core) {
+		clpc->win_idle = devm_kcalloc(dev, nr_cpu_ids,
+					      sizeof(*clpc->win_idle),
+					      GFP_KERNEL);
+		clpc->win_wall = devm_kcalloc(dev, nr_cpu_ids,
+					      sizeof(*clpc->win_wall),
+					      GFP_KERNEL);
+		if (!clpc->win_idle || !clpc->win_wall)
+			return -ENOMEM;
+	}
 
 	for (i = 0; i < APPLE_CLPC_MAX_CLUSTERS; i++) {
 		if (!zalloc_cpumask_var(&clpc->clusters[i].cpus, GFP_KERNEL)) {
@@ -3106,11 +3721,11 @@ static int apple_clpc_probe(struct platform_device *pdev)
 
 	clpc->profile = PLATFORM_PROFILE_BALANCED;
 	clpc->power_next = jiffies;
+	if (clpc->low_power_khz || clpc->has_all_core)
+		apple_clpc_policy_nb_register(clpc);
 	if (has_profile) {
 		struct device *ppdev;
 
-		if (clpc->low_power_khz)
-			apple_clpc_policy_nb_register(clpc);
 		/*
 		 * "apple-clpc" budgets the low-power profile itself; "apple-smc"
 		 * only carries High Power mode, and userspace keeps the CPU budget.
@@ -3158,6 +3773,9 @@ static int apple_clpc_resume(struct device *dev)
 	if (clpc->power_wall)
 		for_each_possible_cpu(cpu)
 			clpc->power_wall[cpu] = 0;
+	if (clpc->win_wall)
+		for_each_possible_cpu(cpu)
+			clpc->win_wall[cpu] = 0;
 	/*
 	 * The low-power profile's steps answered readings from before the
 	 * sleep: start again from its ceiling and the GPU cap's start, and
@@ -3167,8 +3785,12 @@ static int apple_clpc_resume(struct device *dev)
 	clpc->smc_power_mw = -1;
 	clpc->energy_mw = -1;
 	clpc->energy_valid = false;
-	for (i = 0; i < clpc->nr_clusters; i++)
+	clpc->sustained_power_mw = -1;
+	for (i = 0; i < clpc->nr_clusters; i++) {
 		clpc->clusters[i].max_khz = 0;
+		clpc->clusters[i].power_khz = 0;
+		clpc->clusters[i].all_core_held = false;
+	}
 	if (clpc->gpu && READ_ONCE(clpc->gpu->cap_mw)) {
 		WRITE_ONCE(clpc->gpu->cap_mw, clpc->low_power_mw);
 		WRITE_ONCE(clpc->gpu->cap_level, 0);
@@ -3177,7 +3799,8 @@ static int apple_clpc_resume(struct device *dev)
 	clpc->cpg_keepalive_synced = false;
 	apple_clpc_cpg_keepalive_set(clpc, false, true);
 	WRITE_ONCE(clpc->stopped, false);
-	apple_clpc_queue(clpc, true);
+	/* A board ceiling held into the sleep drops at the first sample. */
+	apple_clpc_queue(clpc, !clpc->has_all_core);
 	mutex_unlock(&clpc->sample_lock);
 	return 0;
 }
@@ -4710,6 +5333,319 @@ static void apple_clpc_gpu_busy_clear_test(struct kunit *test)
 	kref_put(&gpu->ref, apple_clpc_gpu_free);
 }
 
+static void apple_clpc_all_core_window_test(struct kunit *test)
+{
+	struct apple_clpc_cluster cl = {};
+	unsigned long now = 1000;
+	unsigned long step = msecs_to_jiffies(APPLE_CLPC_POWER_MS);
+	unsigned long hold = msecs_to_jiffies(APPLE_CLPC_ALL_CORE_HOLD_MS);
+
+	KUNIT_EXPECT_FALSE(test, apple_clpc_all_core_window_step(&cl, false, now,
+								 APPLE_CLPC_ALL_CORE_HOLD_MS));
+	KUNIT_EXPECT_TRUE(test, apple_clpc_all_core_window_step(&cl, true, now,
+								APPLE_CLPC_ALL_CORE_HOLD_MS));
+	KUNIT_EXPECT_TRUE(test, apple_clpc_all_core_window_step(&cl, false, now + step,
+								APPLE_CLPC_ALL_CORE_HOLD_MS));
+	KUNIT_EXPECT_FALSE(test, apple_clpc_all_core_window_step(&cl, false, now + hold,
+								 APPLE_CLPC_ALL_CORE_HOLD_MS));
+	KUNIT_EXPECT_TRUE(test, apple_clpc_all_core_window_step(&cl, true, now + hold, 0));
+	KUNIT_EXPECT_FALSE(test, apple_clpc_all_core_window_step(&cl, false, now + hold + step, 0));
+}
+
+static void apple_clpc_sustained_power_test(struct kunit *test)
+{
+	struct cpufreq_frequency_table tbl[] = {
+		{ .frequency = 1260000 },
+		{ .frequency = 2088000 },
+		{ .frequency = 2616000 },
+		{ .frequency = 3096000 },
+		{ .frequency = 3468000 },
+		{ .frequency = 3624000 },
+		{ .frequency = 3756000 },
+		{ .frequency = 3876000 },
+		{ .frequency = 3936000 },
+		{ .frequency = 4464000 },
+		{ .frequency = CPUFREQ_TABLE_END },
+	};
+	struct cpufreq_policy *pol = kunit_kzalloc(test, sizeof(*pol), GFP_KERNEL);
+	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
+	struct device_node *dummy_smc = kunit_kzalloc(test, sizeof(*dummy_smc), GFP_KERNEL);
+	unsigned int tops[APPLE_CLPC_MAX_CLUSTERS] = {};
+	unsigned int khz;
+
+	KUNIT_ASSERT_NOT_NULL(test, pol);
+	KUNIT_ASSERT_NOT_NULL(test, clpc);
+	KUNIT_ASSERT_NOT_NULL(test, dummy_smc);
+	pol->freq_table = tbl;
+	pol->cpuinfo.min_freq = 1260000;
+	pol->cpuinfo.max_freq = 4464000;
+
+	/* Over budget steps down from all-core ceiling 3936 -> 3876 -> 3756 -> 3624. */
+	khz = apple_clpc_sustained_step(pol, 0, 3936000, 3096000, -1);
+	KUNIT_EXPECT_EQ(test, khz, 3876000u);
+	khz = apple_clpc_sustained_step(pol, khz, 3936000, 3096000, -1);
+	KUNIT_EXPECT_EQ(test, khz, 3756000u);
+	khz = apple_clpc_sustained_step(pol, khz, 3936000, 3096000, -1);
+	KUNIT_EXPECT_EQ(test, khz, 3624000u);
+
+	/* Neutral reading holds current ceiling. */
+	KUNIT_EXPECT_EQ(test, apple_clpc_sustained_step(pol, khz, 3936000, 3096000, 0), 3624000u);
+
+	/* Explicit per-cluster floor (3096 MHz) prevents dropping further. */
+	khz = apple_clpc_sustained_step(pol, 3096000, 3936000, 3096000, -1);
+	KUNIT_EXPECT_EQ(test, khz, 3096000u);
+
+	/* Without an explicit floor, fallback clamps at >= max_freq / 2 (2616 MHz). */
+	khz = apple_clpc_sustained_step(pol, 2616000, 3936000, 0, -1);
+	KUNIT_EXPECT_EQ(test, khz, 2616000u);
+
+	/* Under budget steps back up and releases to 0 once reaching top. */
+	khz = apple_clpc_sustained_step(pol, 3876000, 3936000, 3096000, 1);
+	KUNIT_EXPECT_EQ(test, khz, 0u);
+
+	/* Exiting all-core load releases immediately to 0. */
+	KUNIT_EXPECT_EQ(test, apple_clpc_sustained_step(pol, 3624000, 0, 3096000, 0), 0u);
+
+	/* Defensive zero floor_khz with zero max_freq must not underflow. */
+	pol->cpuinfo.min_freq = 0;
+	pol->cpuinfo.max_freq = 0;
+	KUNIT_EXPECT_EQ(test, apple_clpc_sustained_step(pol, 0, 3936000, 0, -1), 3876000u);
+
+	/* Sustained step direction hysteresis (92% up threshold) and large-target safety. */
+	KUNIT_EXPECT_EQ(test, apple_clpc_sustained_step_dir(12419, 13500), 1);
+	KUNIT_EXPECT_EQ(test, apple_clpc_sustained_step_dir(12420, 13500), 0);
+	KUNIT_EXPECT_EQ(test, apple_clpc_sustained_step_dir(13500, 13500), 0);
+	KUNIT_EXPECT_EQ(test, apple_clpc_sustained_step_dir(13501, 13500), -1);
+	KUNIT_EXPECT_EQ(test, apple_clpc_sustained_step_dir(APPLE_CLPC_MAX_SUSTAINED_MW,
+							    APPLE_CLPC_MAX_SUSTAINED_MW), 0);
+	KUNIT_EXPECT_EQ(test, apple_clpc_sustained_step_dir(INT_MAX, INT_MAX), 0);
+	KUNIT_EXPECT_EQ(test, apple_clpc_sustained_step_dir(0, INT_MAX), 1);
+
+	/* Hotplug win_online < 2 must never jump sustained_top up to max_freq, and
+	 * exiting all-core must not trigger a trailing SMC poll for stale power_khz.
+	 */
+	clpc->clusters[1].all_core_khz = 3936000;
+	clpc->clusters[1].all_core_held = true;
+	clpc->clusters[1].win_online = 4;
+	KUNIT_EXPECT_EQ(test, apple_clpc_sustained_top_khz(&clpc->clusters[1], 3936000, 4464000),
+			3936000u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_sustained_top_khz(&clpc->clusters[1], 0, 4464000),
+			4464000u);
+	clpc->clusters[1].win_online = 1;
+	KUNIT_EXPECT_EQ(test, apple_clpc_sustained_top_khz(&clpc->clusters[1], 0, 4464000), 0u);
+
+	clpc->nr_clusters = 2;
+	clpc->sustained_mw = 13500;
+	clpc->nr_sustained_keys = 2;
+	clpc->smc_np = dummy_smc;
+	clpc->clusters[1].power_khz = 3516000;
+	tops[1] = 3936000;
+	KUNIT_EXPECT_TRUE(test, apple_clpc_sustained_poll_needed(clpc, tops));
+	tops[1] = 0;
+	KUNIT_EXPECT_FALSE(test, apple_clpc_sustained_poll_needed(clpc, tops));
+}
+
+static void apple_clpc_all_core_and_e_cap_test(struct kunit *test)
+{
+	struct cpufreq_frequency_table e_tbl[] = {
+		{ .frequency = 1020000 },
+		{ .frequency = 2808000 },
+		{ .frequency = 2892000 },
+		{ .frequency = CPUFREQ_TABLE_END },
+	};
+	struct cpufreq_frequency_table p_tbl[] = {
+		{ .frequency = 1260000 },
+		{ .frequency = 3096000 },
+		{ .frequency = 3936000 },
+		{ .frequency = 4464000 },
+		{ .frequency = CPUFREQ_TABLE_END },
+	};
+	struct cpufreq_policy *e_pol = kunit_kzalloc(test, sizeof(*e_pol), GFP_KERNEL);
+	struct cpufreq_policy *p_pol = kunit_kzalloc(test, sizeof(*p_pol), GFP_KERNEL);
+	struct cpufreq_policy *policies[] = { e_pol, p_pol };
+	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, e_pol);
+	KUNIT_ASSERT_NOT_NULL(test, p_pol);
+	KUNIT_ASSERT_NOT_NULL(test, clpc);
+	e_pol->freq_table = e_tbl;
+	e_pol->cpuinfo.min_freq = 1020000;
+	e_pol->cpuinfo.max_freq = 2892000;
+	p_pol->freq_table = p_tbl;
+	p_pol->cpuinfo.min_freq = 1260000;
+	p_pol->cpuinfo.max_freq = 4464000;
+	clpc->nr_clusters = 2;
+
+	/* OPP validation accepts real OPPs and rejects non-OPP frequencies. */
+	KUNIT_EXPECT_EQ(test, apple_clpc_validate_opp_khz(NULL, NULL, "test", p_pol, 3936000),
+			3936000u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_validate_opp_khz(NULL, NULL, "test", p_pol, 3900000),
+			0u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_validate_opp_khz(NULL, NULL, "test", e_pol, 2808000),
+			2808000u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_validate_opp_khz(NULL, NULL, "test", p_pol, 2808000),
+			0u);
+
+	/* J604 binding: P has all-core 3936 MHz; E has slow-cluster busy cap 2808 MHz only. */
+	clpc->clusters[0].slow_busy_khz = 2808000;
+	clpc->clusters[1].all_core_khz = 3936000;
+	clpc->clusters[0].win_online = 6;
+	clpc->clusters[1].win_online = 4;
+
+	/* All-core ceiling applies to P only when all P-cores are held busy. */
+	KUNIT_EXPECT_EQ(test, apple_clpc_all_core_khz(&clpc->clusters[1]), 0u);
+	clpc->clusters[1].all_core_held = true;
+	KUNIT_EXPECT_EQ(test, apple_clpc_all_core_khz(&clpc->clusters[1]), 3936000u);
+
+	/* All 6 E-cores busy with P idle stays completely uncapped (E-only untouched). */
+	clpc->clusters[0].win_nbusy = 6;
+	clpc->clusters[0].all_core_held = true;
+	clpc->clusters[0].max_khz = apple_clpc_all_core_khz(&clpc->clusters[0]);
+	KUNIT_EXPECT_EQ(test, clpc->clusters[0].max_khz, 0u);
+	clpc->clusters[1].all_core_held = false;
+	clpc->clusters[1].win_nbusy = 0;
+	clpc->clusters[1].busy = 10;
+	apple_clpc_e_cap(clpc, policies);
+	KUNIT_EXPECT_EQ(test, clpc->clusters[0].max_khz, 0u);
+
+	/* Transient 4 ms P spike without 100 ms P occupancy must not cap E. */
+	clpc->clusters[1].busy = 95;
+	apple_clpc_e_cap(clpc, policies);
+	KUNIT_EXPECT_EQ(test, clpc->clusters[0].max_khz, 0u);
+	clpc->clusters[1].busy = 0;
+
+	/* Partial E load (2/6 or 4/6 E-cores) with one P thread busy stays uncapped. */
+	clpc->clusters[0].all_core_held = false;
+	clpc->clusters[0].win_nbusy = 2;
+	clpc->clusters[1].win_nbusy = 1;
+	apple_clpc_e_cap(clpc, policies);
+	KUNIT_EXPECT_EQ(test, clpc->clusters[0].max_khz, 0u);
+
+	clpc->clusters[0].win_nbusy = 4;
+	apple_clpc_e_cap(clpc, policies);
+	KUNIT_EXPECT_EQ(test, clpc->clusters[0].max_khz, 0u);
+
+	/* Mixed 4P+2E (all P held busy, partial E) stays uncapped. */
+	clpc->clusters[0].win_nbusy = 2;
+	clpc->clusters[1].win_nbusy = 4;
+	clpc->clusters[1].all_core_held = true;
+	apple_clpc_e_cap(clpc, policies);
+	KUNIT_EXPECT_EQ(test, clpc->clusters[0].max_khz, 0u);
+
+	/* Near-saturated E (5/6 E-cores >= 80%) with busy P caps E to 2808 MHz. */
+	clpc->clusters[0].win_nbusy = 5;
+	clpc->clusters[1].win_nbusy = 1;
+	clpc->clusters[1].all_core_held = false;
+	apple_clpc_e_cap(clpc, policies);
+	KUNIT_EXPECT_EQ(test, clpc->clusters[0].max_khz, 2808000u);
+
+	/* Saturated E held from all-core with busy P caps E to 2808 MHz. */
+	clpc->clusters[0].max_khz = 0;
+	clpc->clusters[0].win_nbusy = 0;
+	clpc->clusters[0].all_core_held = true;
+	apple_clpc_e_cap(clpc, policies);
+	KUNIT_EXPECT_EQ(test, clpc->clusters[0].max_khz, 2808000u);
+
+	/* Existing lower ceiling is preserved. */
+	clpc->clusters[0].max_khz = 2000000;
+	apple_clpc_e_cap(clpc, policies);
+	KUNIT_EXPECT_EQ(test, clpc->clusters[0].max_khz, 2000000u);
+
+	/* A held ceiling is sampled on time until it drops; low power has its own rule. */
+	KUNIT_EXPECT_FALSE(test, apple_clpc_board_limited(clpc));
+	clpc->has_all_core = true;
+	KUNIT_EXPECT_TRUE(test, apple_clpc_board_limited(clpc));
+	clpc->low_power = true;
+	KUNIT_EXPECT_FALSE(test, apple_clpc_board_limited(clpc));
+	clpc->low_power = false;
+	clpc->clusters[0].max_khz = 0;
+	KUNIT_EXPECT_FALSE(test, apple_clpc_board_limited(clpc));
+}
+
+static int apple_clpc_test_smc_key_info(struct apple_smc *smc, smc_key key,
+					struct apple_smc_key_info *info)
+{
+	if (key == _SMC_KEY("PP0b") || key == _SMC_KEY("PPbb")) {
+		info->type_code = _SMC_KEY("flt ");
+		info->size = sizeof(u32);
+		info->flags = APPLE_SMC_READABLE;
+		return 0;
+	}
+	if (key == _SMC_KEY("BADT")) {
+		info->type_code = _SMC_KEY("ui32");
+		info->size = sizeof(u32);
+		info->flags = APPLE_SMC_READABLE;
+		return 0;
+	}
+	return -ENOENT;
+}
+
+static void apple_clpc_sustained_key_validation_test(struct kunit *test)
+{
+	struct apple_smc_key_info good = {
+		.type_code = _SMC_KEY("flt "),
+		.size = sizeof(u32),
+		.flags = APPLE_SMC_READABLE,
+	};
+	struct apple_smc_key_info bad_type = {
+		.type_code = _SMC_KEY("ui32"),
+		.size = sizeof(u32),
+		.flags = APPLE_SMC_READABLE,
+	};
+	struct apple_smc_key_info bad_size = {
+		.type_code = _SMC_KEY("flt "),
+		.size = sizeof(u16),
+		.flags = APPLE_SMC_READABLE,
+	};
+	struct apple_smc_key_info unreadable = {
+		.type_code = _SMC_KEY("flt "),
+		.size = sizeof(u32),
+		.flags = 0,
+	};
+	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
+	struct apple_smc *dummy_smc = kunit_kzalloc(test, sizeof(*dummy_smc), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, clpc);
+	KUNIT_ASSERT_NOT_NULL(test, dummy_smc);
+
+	KUNIT_EXPECT_TRUE(test, apple_clpc_smc_key_is_flt(&good));
+	KUNIT_EXPECT_FALSE(test, apple_clpc_smc_key_is_flt(&bad_type));
+	KUNIT_EXPECT_FALSE(test, apple_clpc_smc_key_is_flt(&bad_size));
+	KUNIT_EXPECT_FALSE(test, apple_clpc_smc_key_is_flt(&unreadable));
+
+	kunit_activate_static_stub(test, apple_clpc_smc_key_info,
+				   apple_clpc_test_smc_key_info);
+
+	/* Valid readable flt keys pass and latch validation. */
+	clpc->smc = dummy_smc;
+	clpc->sustained_mw = 13500;
+	clpc->nr_sustained_keys = 2;
+	clpc->sustained_keys[0] = _SMC_KEY("PP0b");
+	clpc->sustained_keys[1] = _SMC_KEY("PPbb");
+	KUNIT_EXPECT_TRUE(test, apple_clpc_validate_sustained_keys(clpc));
+	KUNIT_EXPECT_TRUE(test, clpc->sustained_keys_validated);
+	KUNIT_EXPECT_EQ(test, clpc->nr_sustained_keys, 2u);
+	KUNIT_EXPECT_EQ(test, clpc->sustained_mw, 13500u);
+
+	/* Non-flt key disables sustained regulation. */
+	clpc->sustained_keys_validated = false;
+	clpc->sustained_keys[1] = _SMC_KEY("BADT");
+	KUNIT_EXPECT_FALSE(test, apple_clpc_validate_sustained_keys(clpc));
+	KUNIT_EXPECT_FALSE(test, clpc->sustained_keys_validated);
+	KUNIT_EXPECT_EQ(test, clpc->nr_sustained_keys, 0u);
+	KUNIT_EXPECT_EQ(test, clpc->sustained_mw, 0u);
+
+	/* Missing key disables sustained regulation. */
+	clpc->sustained_mw = 13500;
+	clpc->nr_sustained_keys = 2;
+	clpc->sustained_keys[0] = _SMC_KEY("PP0b");
+	clpc->sustained_keys[1] = _SMC_KEY("NOPE");
+	KUNIT_EXPECT_FALSE(test, apple_clpc_validate_sustained_keys(clpc));
+	KUNIT_EXPECT_FALSE(test, clpc->sustained_keys_validated);
+	KUNIT_EXPECT_EQ(test, clpc->nr_sustained_keys, 0u);
+	KUNIT_EXPECT_EQ(test, clpc->sustained_mw, 0u);
+}
+
 static void apple_clpc_t6050_gpu_fabric_test(struct kunit *test)
 {
 	static const u32 ladder[APPLE_CLPC_RAILS * APPLE_CLPC_LEVELS] = {
@@ -4876,9 +5812,12 @@ static void apple_clpc_profile_reset_test(struct kunit *test)
 {
 	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
 	struct device dev = {};
+	unsigned int cpu;
 
 	KUNIT_ASSERT_NOT_NULL(test, clpc);
 	KUNIT_ASSERT_TRUE(test, zalloc_cpumask_var(&clpc->covered, GFP_KERNEL));
+	clpc->win_wall = kunit_kcalloc(test, nr_cpu_ids, sizeof(*clpc->win_wall), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, clpc->win_wall);
 	cpumask_copy(clpc->covered, cpu_possible_mask);
 	mutex_init(&clpc->sample_lock);
 	clpc->profile = PLATFORM_PROFILE_BALANCED;
@@ -4886,38 +5825,67 @@ static void apple_clpc_profile_reset_test(struct kunit *test)
 	clpc->stopped = true;
 	dev_set_drvdata(&dev, clpc);
 
-	/* Entering low-power resets stale ceilings and cached power reading. */
+	/* Entering low-power resets stale ceilings, win_wall, and cached power readings. */
+	for_each_possible_cpu(cpu)
+		clpc->win_wall[cpu] = 123456;
 	clpc->clusters[0].max_khz = 3936000;
+	clpc->clusters[0].power_khz = 3516000;
+	clpc->clusters[0].all_core_held = true;
 	clpc->clusters[1].max_khz = 2808000;
 	clpc->power_mw = 15800;
+	clpc->sustained_power_mw = 14200;
 	KUNIT_EXPECT_EQ(test, apple_clpc_profile_set(&dev, PLATFORM_PROFILE_LOW_POWER), 0);
 	KUNIT_EXPECT_TRUE(test, clpc->low_power);
+	for_each_possible_cpu(cpu)
+		KUNIT_EXPECT_EQ(test, clpc->win_wall[cpu], 0ULL);
 	KUNIT_EXPECT_EQ(test, clpc->clusters[0].max_khz, 0u);
+	KUNIT_EXPECT_EQ(test, clpc->clusters[0].power_khz, 0u);
+	KUNIT_EXPECT_FALSE(test, clpc->clusters[0].all_core_held);
 	KUNIT_EXPECT_EQ(test, clpc->clusters[1].max_khz, 0u);
 	KUNIT_EXPECT_EQ(test, clpc->power_mw, -1);
+	KUNIT_EXPECT_EQ(test, clpc->sustained_power_mw, -1);
 
-	/* Redundant low-power set preserves active stepped ceiling and power reading. */
+	/* Redundant low-power set preserves active stepped ceiling, win_wall, and power reading. */
+	for_each_possible_cpu(cpu)
+		clpc->win_wall[cpu] = 234567;
 	clpc->clusters[0].max_khz = 1800000;
 	clpc->power_mw = 15500;
 	KUNIT_EXPECT_EQ(test, apple_clpc_profile_set(&dev, PLATFORM_PROFILE_LOW_POWER), 0);
 	KUNIT_EXPECT_TRUE(test, clpc->low_power);
+	for_each_possible_cpu(cpu)
+		KUNIT_EXPECT_EQ(test, clpc->win_wall[cpu], 234567ULL);
 	KUNIT_EXPECT_EQ(test, clpc->clusters[0].max_khz, 1800000u);
 	KUNIT_EXPECT_EQ(test, clpc->power_mw, 15500);
 
-	/* Leaving low-power clears ceilings and cached power reading. */
+	/* Leaving low-power clears ceilings, win_wall, and cached power readings. */
 	KUNIT_EXPECT_EQ(test, apple_clpc_profile_set(&dev, PLATFORM_PROFILE_BALANCED), 0);
 	KUNIT_EXPECT_FALSE(test, clpc->low_power);
+	for_each_possible_cpu(cpu)
+		KUNIT_EXPECT_EQ(test, clpc->win_wall[cpu], 0ULL);
 	KUNIT_EXPECT_EQ(test, clpc->clusters[0].max_khz, 0u);
+	KUNIT_EXPECT_EQ(test, clpc->clusters[0].power_khz, 0u);
+	KUNIT_EXPECT_FALSE(test, clpc->clusters[0].all_core_held);
 	KUNIT_EXPECT_EQ(test, clpc->clusters[1].max_khz, 0u);
 	KUNIT_EXPECT_EQ(test, clpc->power_mw, -1);
+	KUNIT_EXPECT_EQ(test, clpc->sustained_power_mw, -1);
 
 	/* Switching between non-low-power profiles leaves state untouched. */
+	for_each_possible_cpu(cpu)
+		clpc->win_wall[cpu] = 345678;
 	clpc->clusters[0].max_khz = 3936000;
+	clpc->clusters[0].power_khz = 3516000;
+	clpc->clusters[0].all_core_held = true;
 	clpc->power_mw = 14000;
+	clpc->sustained_power_mw = 13800;
 	KUNIT_EXPECT_EQ(test, apple_clpc_profile_set(&dev, PLATFORM_PROFILE_PERFORMANCE), 0);
 	KUNIT_EXPECT_FALSE(test, clpc->low_power);
+	for_each_possible_cpu(cpu)
+		KUNIT_EXPECT_EQ(test, clpc->win_wall[cpu], 345678ULL);
 	KUNIT_EXPECT_EQ(test, clpc->clusters[0].max_khz, 3936000u);
+	KUNIT_EXPECT_EQ(test, clpc->clusters[0].power_khz, 3516000u);
+	KUNIT_EXPECT_TRUE(test, clpc->clusters[0].all_core_held);
 	KUNIT_EXPECT_EQ(test, clpc->power_mw, 14000);
+	KUNIT_EXPECT_EQ(test, clpc->sustained_power_mw, 13800);
 
 	free_cpumask_var(clpc->covered);
 }
@@ -5092,6 +6060,10 @@ static struct kunit_case apple_clpc_policy_cases[] = {
 	KUNIT_CASE(apple_clpc_profile_step_busy_test),
 	KUNIT_CASE(apple_clpc_gpu_busy_clear_test),
 	KUNIT_CASE(apple_clpc_t6050_gpu_fabric_test),
+	KUNIT_CASE(apple_clpc_all_core_window_test),
+	KUNIT_CASE(apple_clpc_sustained_power_test),
+	KUNIT_CASE(apple_clpc_all_core_and_e_cap_test),
+	KUNIT_CASE(apple_clpc_sustained_key_validation_test),
 	KUNIT_CASE(apple_clpc_capacity_ceiling_test),
 	KUNIT_CASE(apple_clpc_energy_power_test),
 	KUNIT_CASE(apple_clpc_profile_reset_test),
