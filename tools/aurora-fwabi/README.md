@@ -62,17 +62,18 @@ that must fail.
   (per firmware build and GPU class, the register-table slots whose window
   is an offset into the GPU's SGX block, and per chip the windows at fixed
   physical addresses and the SGX windows the host places, from the restore
-  image's kernelcache) against the 27.2 register tables in `hw/t*.rs`. Every
+  image) against the 27.2 register tables selected by `hw/t*.rs`. Every
   computed slot must appear in the table. SGX-relative slots must use
   `Sgx(offset)` with the same relative address. Physical and host-placed
   SGX slots must have a zero relative address. Each installed slot must
-  match its single window's base and size. Only the MCache, streaming
-  codec and ANE doorbell physical slots may omit the mapping. For these
+  match its single window's base and size. The G13G and G14G software
+  interrupt page in slot 0 must match its base and size and stay unmapped.
+  G14X installs slot 0. The MCache, streaming codec and ANE doorbell
+  physical slots may omit the mapping. For these
   the checker verifies the first base and reports any extra windows.
   On G14X it also checks that the selected default MCC mask sets one low
   bit per distinct MCache window in slot 3. The check covers the driver
-  default only. It cannot verify a live `active-mcc-bit-vector`. G13G/G14G slot 0
-  comes from the ADT and is reported separately. The M1
+  default only. It cannot verify a live `active-mcc-bit-vector`. The M1
   Pro/Max/Ultra class (G13X) carries the same SGX-relative slots as the M1
   (G13G); its chips get facts with its 27.2 table.
 

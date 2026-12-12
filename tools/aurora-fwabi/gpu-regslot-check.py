@@ -15,7 +15,9 @@ class and chip it must follow:
 - every hand Sgx entry with a non-zero relative address is such a slot;
 - every fixed physical or host-placed SGX slot is in the table with a zero
   relative address. Installed slots must cover the computed window. The
-  uninstalled physical slots only describe the first base;
+  G13G/G14G software interrupt page must stay unmapped. Other uninstalled
+  physical slots only describe the first base;
+- each hardware configuration selects its checked table;
 - for G14X the default active-MCC mask must cover the banks in slot 3.
   This does not establish which banks are active on a particular machine.
 
@@ -38,11 +40,11 @@ BINDINGS = [
     ('hw/t602x.rs', 'REGISTERS_V27_2_T6020', '26B123', 'G14X', 't6020'),
 ]
 
-# Classes whose slot 0 (AIC software interrupt) the host takes from the ADT.
-ADT_SLOT0 = {'G13G', 'G13X', 'G14G'}
+# The base M1 and M2 describe slot 0 without mapping it. G14X installs it.
+UNMAPPED_AIC = {'G13G', 'G14G'}
 
 # The driver leaves these physical windows unmapped: MCache, streaming codec
-# and ANE doorbell. The ADT-sourced slot 0 is outside the computed slots.
+# and ANE doorbell.
 UNMAPPED_PHYSICAL = {3, 8, 12}
 
 INT = r'(?:0x[0-9a-fA-F_]+|\d[\d_]*)'
@@ -122,18 +124,23 @@ def load_facts(path):
     return out
 
 
-def check_mccs(text, chip, table_name, physical):
-    """Follow the G14X table's active_mccs initializer to its bank count."""
+def check_config(text, chip, cls, table_name, physical):
+    """Check the selected register table and the G14X default MCC mask."""
+    text = strip_comments(text)
+    config = f'HWCONFIG_{chip.upper()}' if cls == 'G14X' else 'HWCONFIG'
+    body = re.search(rf'\bconst {config}: [^;]*?\bv27_2:\s*Some\(HwConfigV27_2\s*\{{([^}}]*)\}}', text)
+    if not body or not re.search(rf'\bregisters:\s*{table_name}\s*,', body[1]):
+        raise ValueError(f'{config} does not select {table_name}')
+    if cls in UNMAPPED_AIC:
+        if 0 not in physical or len(physical[0][0]) != 1:
+            raise ValueError('expected one physical AIC window in slot 0')
+    if cls != 'G14X':
+        return
     if 3 not in physical:
         raise ValueError('no physical MCache slot 3')
     bases, _ = physical[3]
     if len(set(bases)) != len(bases):
         raise ValueError('duplicate MCache window in slot 3')
-    text = strip_comments(text)
-    config = f'HWCONFIG_{chip.upper()}'
-    body = re.search(rf'\bconst {config}: [^;]*?\bv27_2:\s*Some\(HwConfigV27_2\s*\{{([^}}]*)\}}', text)
-    if not body or not re.search(rf'\bregisters:\s*{table_name}\s*,', body[1]):
-        raise ValueError(f'{config} does not select {table_name}')
     active = re.search(r'\bactive_mccs:\s*Some\((\w+)\)\s*,', body[1])
     if not active:
         raise ValueError(f'{config} has no named active_mccs mask')
@@ -165,11 +172,10 @@ def check(root, facts_path):
         fixed = {s: ('Physical', w) for s, w in chips[chip][0].items()}
         fixed.update({s: ('Sgx', w) for s, w in chips[chip][1].items()})
         tag = f'{build} {cls} {chip}'
-        if cls == 'G14X':
-            try:
-                check_mccs(text, chip, const, chips[chip][0])
-            except ValueError as e:
-                errors.append(f'{where}: {tag}: {e}')
+        try:
+            check_config(text, chip, cls, const, chips[chip][0])
+        except ValueError as e:
+            errors.append(f'{where}: {tag}: {e}')
         seen = {}
         for slot, base, off, size, rel, installed in rows:
             if slot in seen:
@@ -191,6 +197,10 @@ def check(root, facts_path):
             if got is None:
                 errors.append(f'{where}: slot {slot} ({kind} {bases[0]:#x} + {size:#x}) not in the table; {tag} has it')
                 continue
+            if slot == 0 and cls in UNMAPPED_AIC:
+                if got != ('Physical', bases[0], size, 0, False):
+                    errors.append(f'{where}: slot 0 must be unmapped Physical({bases[0]:#x}) size {size:#x}')
+                continue
             base, off, gsize, rel, installed = got
             if base != kind or off != bases[0] or (base == 'Sgx' and rel != 0):
                 errors.append(f'{where}: slot {slot} is {base}({off:#x})' + (f' relative {rel:#x}' if base == 'Sgx' else '')
@@ -211,8 +221,6 @@ def check(root, facts_path):
                 continue
             if base == 'Sgx' and rel != 0:
                 errors.append(f'{where}: slot {slot} Sgx({off:#x}) relative {rel:#x} is not an SGX-relative slot of {build} {cls}')
-            elif slot == 0 and base == 'Physical' and cls in ADT_SLOT0:
-                notes.append(f'{where}: slot 0 Physical({off:#x}) comes from the ADT on {cls}')
             else:
                 errors.append(f'{where}: slot {slot} {base}({off:#x}) is not a slot of {tag}')
         bound += 1
