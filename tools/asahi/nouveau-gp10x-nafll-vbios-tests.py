@@ -11,6 +11,12 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 MUTATIONS = {
+    "cutoff-exclusive": ("target_khz <= e->ffr_cutoff_freq_mhz", "target_khz < e->ffr_cutoff_freq_mhz"),
+    "truncate-mhz": ("target_khz <= e->ffr_cutoff_freq_mhz * 1000U",
+                     "target_khz / 1000U <= e->ffr_cutoff_freq_mhz"),
+    "half-rate": ("target_khz <= e->ffr_cutoff_freq_mhz", "target_khz / 2 <= e->ffr_cutoff_freq_mhz"),
+    "mixed-regimes": ("&& regime != next", "&& false"),
+    "early-master": ("masters |= BIT(i);", "nafll->lut_master_mask = (masters |= BIT(i));"),
     "wrong-cal-format": ("switch (cal_type)", "switch (cal_type + 1)"),
     "drop-gain-msb": ("vin_cal & VIN_CAL_V20_GAIN_MASK", "vin_cal & 0x780"),
     "allow-reserved-vselect": ("e->vselect_mode > NVBIOS_NAFLL_VSELECT_SRAM",
@@ -248,10 +254,25 @@ int main(void)
 	assert(nafll.entries[3].lut_broadcast_mask == BIT(3));
 	assert(vin.entries[0].flls_shared_mask == (BIT(3) | BIT(5) | BIT(7)));
 
+	/* A 2x clock is already in domain units. Never halve it here. */
+	assert(nvbios_nafll_regime(&nafll, 0, 809999) == NVBIOS_NAFLL_REGIME_FFR);
+	assert(nvbios_nafll_regime(&nafll, 0, 810000) == NVBIOS_NAFLL_REGIME_FFR);
+	assert(nvbios_nafll_regime(&nafll, 0, 810001) == NVBIOS_NAFLL_REGIME_FR);
+	assert(nvbios_nafll_regime(&nafll, 0, 0) == NVBIOS_NAFLL_REGIME_INVALID);
+	assert(nvbios_nafll_regime(&nafll, 1, 810000) == NVBIOS_NAFLL_REGIME_INVALID);
+	nafll.entries[2].ffr_cutoff_freq_mhz = 900;
+	assert(nvbios_nafll_regime(&nafll, 0, 850000) == NVBIOS_NAFLL_REGIME_INVALID);
+	assert(nvbios_nafll_regime(&nafll, 0x10, 850000) == NVBIOS_NAFLL_REGIME_FR);
+	assert(nvbios_nafll_regime(&nafll, 0, 3600000) == NVBIOS_NAFLL_REGIME_FR);
+	nafll.entries[2].type = 0xff;
+	assert(nvbios_nafll_regime(&nafll, 0, 3600000) == NVBIOS_NAFLL_REGIME_INVALID);
+
 	/* Failed reparsing leaves the prior VIN masks intact. */
 	rom[0x106 + 2] = 9;
 	rom[0x106 + 45 + 2] = 5;
 	assert(nvbios_nafll_parse(&bios, &vin, &nafll) == -EINVAL);
+	assert(!nafll.count && !nafll.lut_master_mask);
+	assert(nvbios_nafll_regime(&nafll, 0, 810000) == NVBIOS_NAFLL_REGIME_INVALID);
 	assert(vin.entries[0].flls_shared_mask == (BIT(3) | BIT(5) | BIT(7)));
 	build_valid_rom(rom, sizeof(rom));
 	assert(nvbios_nafll_parse(&bios, &vin, &nafll) == 0);

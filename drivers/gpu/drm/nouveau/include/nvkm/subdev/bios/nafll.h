@@ -25,6 +25,12 @@ struct nvkm_bios;
 #define NVBIOS_NAFLL_VSELECT_MIN	0x01
 #define NVBIOS_NAFLL_VSELECT_SRAM	0x02
 
+enum nvbios_nafll_regime {
+	NVBIOS_NAFLL_REGIME_INVALID,
+	NVBIOS_NAFLL_REGIME_FFR,
+	NVBIOS_NAFLL_REGIME_FR,
+};
+
 struct nvbios_nafll_entry {
 	u8 type;
 	u8 clk_domain;
@@ -75,5 +81,7 @@ struct nvbios_vin_table {
 int nvbios_vin_parse(struct nvkm_bios *bios, struct nvbios_vin_table *vin);
 int nvbios_nafll_parse(struct nvkm_bios *bios, struct nvbios_vin_table *vin,
 		       struct nvbios_nafll_table *nafll);
+enum nvbios_nafll_regime
+nvbios_nafll_regime(const struct nvbios_nafll_table *nafll, u8 domain, u32 target_khz);
 
 #endif
