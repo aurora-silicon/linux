@@ -104,8 +104,7 @@ static int dqbuf(enum v4l2_buf_type type, size_t *used, uint32_t *flags)
 	xioctl(VIDIOC_DQBUF, &b, "DQBUF");
 	if (used)
 		*used = plane.bytesused;
-	if (flags)
-		*flags = b.flags;
+	*flags = b.flags;
 	return b.index;
 }
 
@@ -207,11 +206,11 @@ int main(int argc, char **argv)
 		qbuf(out_t, i, src[i].len);
 	while (done < total) {
 		size_t used;
-		uint32_t flags;
-		int di = dqbuf(cap_t, &used, &flags);
-		int si = dqbuf(out_t, NULL, NULL);
+		uint32_t cap_flags, out_flags;
+		int di = dqbuf(cap_t, &used, &cap_flags);
+		int si = dqbuf(out_t, NULL, &out_flags);
 
-		if ((flags & V4L2_BUF_FLAG_ERROR) || !used) {
+		if (((cap_flags | out_flags) & V4L2_BUF_FLAG_ERROR) || !used) {
 			errors++;
 		} else if (outdir && done < frames) {
 			char name[512];
@@ -221,7 +220,8 @@ int main(int argc, char **argv)
 			o = fopen(name, "wb");
 			if (!o || fwrite(dst[di].ptr, 1, used, o) != used)
 				die(name);
-			fclose(o);
+			if (fclose(o))
+				die(name);
 		}
 		coded_total += used;
 		done++;
