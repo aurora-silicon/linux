@@ -298,6 +298,7 @@ struct dwc3_apple {
 	 * router's sleep (see dwc3_apple_tunnel_keep()): the PHY's result once taken, the role the
 	 * port controller asked for meanwhile, and the restart that follows a parked PIPE.
 	 */
+	bool tunnel_hibernation;
 	bool sleep_tunnel;
 	bool sleep_tunnel_taken;
 	int sleep_tunnel_result;
@@ -368,27 +369,21 @@ static inline void dwc3_apple_mask(struct dwc3_apple *appledwc, u32 offset, u32 
 }
 
 /*
- * macOS's T8140 controller reset sets GCTL's hibernation enable and a power-down scale
- * of 0xd. Without the enable the core's power management accepts a
- * D0/D3 request but saves and restores nothing, so the PHY's hibernation for a sleep
- * needs it.
- * This stays on T8140: the power-down scale is the number of suspend clock periods
- * in one 16 kHz period, so it follows the SoC's suspend clock rate, and T8140 is the
- * only SoC whose value is known. Another SoC that keeps its core through a deep sleep
- * needs its own scale before it can set the enable.
+ * T8140 and T6050 use the same power-down scale. Only enable hibernation
+ * on T6050 when the attached PHY has the port's power-control window.
  */
-#define DWC3_APPLE_T8140_PWRDNSCALE 0xd
+#define DWC3_APPLE_HIB_PWRDNSCALE 0xd
 
 static void dwc3_apple_setup_hibernation(struct dwc3_apple *appledwc)
 {
 	struct dwc3 *dwc = &appledwc->dwc;
 	u32 reg;
 
-	if (!appledwc->hw->hibernation)
+	if (!appledwc->hw->hibernation && !appledwc->tunnel_hibernation)
 		return;
 	reg = dwc3_readl(dwc, DWC3_GCTL);
 	reg &= ~DWC3_GCTL_PWRDNSCALE_MASK;
-	reg |= DWC3_GCTL_PWRDNSCALE(DWC3_APPLE_T8140_PWRDNSCALE) | DWC3_GCTL_GBLHIBERNATIONEN;
+	reg |= DWC3_GCTL_PWRDNSCALE(DWC3_APPLE_HIB_PWRDNSCALE) | DWC3_GCTL_GBLHIBERNATIONEN;
 	dwc3_writel(dwc, DWC3_GCTL, reg);
 }
 
@@ -551,14 +546,49 @@ static void dwc3_apple_set_ptrcap(struct dwc3_apple *appledwc, u32 mode)
 #define DWC3_APPLE_CFG_STATUS_PIPE_PHY_READY BIT(30)
 #define DWC3_APPLE_PIPE_PHY_READY_US 100000
 
+static void dwc3_apple_usb3_pipe_reset(struct dwc3_apple *appledwc);
+
+/*
+ * A host core's globals written back after it lost its registers, with no core soft reset.
+ * After a sleep in place this is all macOS's wake of the dock port's host writes before xHCI's
+ * restore (CRS), once the controller is out of hibernation: the ADT's DRD_USB31_GBL_HOST
+ * tunables, Apple's CIO timers and its DRD configuration (after dwc3_core_init()'s soft reset
+ * the restore fails). The core keeps the PHYs it holds.
+ */
+static void dwc3_apple_core_restore(struct dwc3_apple *appledwc, bool route_usb3, bool phy_down)
+{
+	struct dwc3 *dwc = &appledwc->dwc;
+	int ret;
+
+	dwc3_apple_setup_cio(appledwc);
+	dwc3_apple_apply_tunables(appledwc);
+	dwc3_apple_setup_hibernation(appledwc);
+	dwc3_apple_set_ptrcap(appledwc, DWC3_GCTL_PRTCAP_HOST);
+	dwc->dis_u3_susphy_quirk = appledwc->dt_dis_u3_susphy;
+	if (!route_usb3) {
+		/*
+		 * Keep SUSPHY clear and stay on the dummy PIPE through xhci_reset() (HCRST);
+		 * dwc3_apple_post_host_resume() enables SUSPHY and routes USB3 once xHCI is up.
+		 */
+		dwc3_enable_susphy(dwc, false);
+		return;
+	}
+	dwc3_enable_susphy(dwc, true);
+	/* A PHY that came back in a USB3 mode routes the PIPE to it now, before xHCI starts. */
+	ret = phy_set_mode(appledwc->usb3_phy, PHY_MODE_USB_HOST);
+	if (ret)
+		dev_warn(appledwc->dev, "USB3 PHY setup failed after the sleep, USB2 only, err=%d\n",
+			 ret);
+	else if (phy_down && appledwc->usb3_phy)
+		dwc3_apple_usb3_pipe_reset(appledwc);
+}
+
 /*
  * The core is powered but its registers are at their reset values. Set it up again the way
  * dwc3_apple_core_start() and dwc3_apple_set_role() do, in place: the PHYs and the xHCI
  * device stay, so xHCI can restore its saved state, or start over. Runs in the resume,
  * while nothing else touches the core.
  */
-static void dwc3_apple_usb3_pipe_reset(struct dwc3_apple *appledwc);
-
 static int dwc3_apple_core_reinit_common(struct dwc3_apple *appledwc, bool phy_down,
 					 bool route_usb3)
 {
@@ -584,28 +614,7 @@ static int dwc3_apple_core_reinit_common(struct dwc3_apple *appledwc, bool phy_d
 			return ret;
 	}
 
-	dwc3_apple_setup_cio(appledwc);
-	dwc3_apple_apply_tunables(appledwc);
-	dwc3_apple_setup_hibernation(appledwc);
-	dwc3_apple_set_ptrcap(appledwc, DWC3_GCTL_PRTCAP_HOST);
-	dwc->dis_u3_susphy_quirk = appledwc->dt_dis_u3_susphy;
-	if (!route_usb3) {
-		/*
-		 * Keep SUSPHY clear and stay on the dummy PIPE through xhci_reset() (HCRST);
-		 * dwc3_apple_post_host_resume() enables SUSPHY and routes USB3 once xHCI is up.
-		 */
-		dwc3_enable_susphy(dwc, false);
-		return 0;
-	}
-	dwc3_enable_susphy(dwc, true);
-	/* A PHY that came back in a USB3 mode routes the PIPE to it now, before xHCI starts. */
-	ret = phy_set_mode(appledwc->usb3_phy, PHY_MODE_USB_HOST);
-	if (ret)
-		dev_warn(appledwc->dev, "USB3 PHY setup failed after the sleep, USB2 only, err=%d\n",
-			 ret);
-	else if (phy_down && appledwc->usb3_phy)
-		dwc3_apple_usb3_pipe_reset(appledwc);
-
+	dwc3_apple_core_restore(appledwc, route_usb3, phy_down);
 	return 0;
 }
 
@@ -712,6 +721,56 @@ static int dwc3_apple_tunnel_resume(struct dwc3_apple *appledwc)
 			 appledwc->sleep_tunnel_result, pm_resume_via_firmware() ? "yes" : "no");
 	}
 	ret = appledwc->sleep_tunnel_result;
+	/*
+	 * J714s: the PHY forgot the controller in the firmware sleep, but its bank may have kept
+	 * the state the sleep left, as macOS's does: then, the PIPE given its clock back and the
+	 * controller out of hibernation, a core that kept the GUID mark kept its registers and
+	 * xHCI resumes in place.
+	 */
+	if (appledwc->tunnel_hibernation && ret == APPLE_T6050_CIO_USB_LOST &&
+	    dwc3_apple_tunnel_phy(appledwc, APPLE_T6050_CIO_USB_RETAINED) == APPLE_T6050_CIO_USB_KEPT) {
+		u32 guid = dwc3_readl(&appledwc->dwc, DWC3_GUID);
+
+		dev_dbg(appledwc->dev, "USB host's core after the firmware sleep: GUID %#x (%s)\n",
+			guid, guid == DWC3_APPLE_SLEEP_GUID ? "kept its registers" : "lost them");
+		if (guid == DWC3_APPLE_SLEEP_GUID) {
+			dwc3_writel(&appledwc->dwc, DWC3_GUID, appledwc->sleep_guid);
+			appledwc->sleep_tunnel_result = APPLE_T6050_CIO_USB_KEPT;
+			return 0;
+		}
+		/*
+		 * The core lost its registers (GUID at its reset value) while the controller's
+		 * bank kept the PIPE as the sleep left it: its globals written back as macOS does,
+		 * xHCI restores its saved state rather than starting over and resetting every
+		 * device on the dock.
+		 */
+		ret = reset_control_deassert(appledwc->reset);
+		if (!ret)
+			dwc3_apple_core_restore(appledwc, true, false);
+		dev_info(appledwc->dev, "USB host kept through the router's sleep: globals written back, xHCI restores its state (%d)\n",
+			 ret);
+		if (!ret) {
+			appledwc->sleep_tunnel_result = DWC3_APPLE_TUNNEL_REINIT;
+			return 0;
+		}
+		appledwc->sleep_tunnel_result = APPLE_T6050_CIO_USB_LOST;
+		return ret;
+	} else if (appledwc->tunnel_hibernation &&
+		   (ret == APPLE_T6050_CIO_USB_KEPT || ret == APPLE_T6050_CIO_USB_PARKED)) {
+		u32 guid = dwc3_readl(&appledwc->dwc, DWC3_GUID);
+
+		if (guid == DWC3_APPLE_SLEEP_GUID) {
+			dwc3_writel(&appledwc->dwc, DWC3_GUID, appledwc->sleep_guid);
+		} else {
+			/*
+			 * A sleep refused after the controller's hibernation: the PHY brought
+			 * it back to D0 and its core lost its registers as at a wake. Its
+			 * globals are written back the same way, and xHCI restores its state.
+			 */
+			dwc3_apple_core_restore(appledwc, true, false);
+			dev_info(appledwc->dev, "USB host after the hibernation of a refused sleep: globals written back, xHCI restores its state\n");
+		}
+	}
 	if (ret == APPLE_T6050_CIO_USB_KEPT || ret == APPLE_T6050_CIO_USB_PARKED)
 		return 0;
 	/* Lost, or not known: nothing touches the core before it is out of reset. */
@@ -2110,9 +2169,10 @@ static int dwc3_apple_recover(struct dwc3_apple *appledwc)
  * mxt5, mxt6, mxt6b, seven sleeps), so the router's USB3 tunnel keeps its host. Linux stopped the
  * host here, 2.66 s before the dock's sleep bit (run sv6t9), and parked its PIPE. With its PIPE
  * on the router's USB3 tunnel the host now stays: xHCI and the devices behind it suspend as for
- * any sleep, their links in U3; the glue stays a syscore device, so the core keeps its power and
- * registers; the router's host parks the PIPE behind the router firmware's sleep, or with the
- * router awake again after a refusal, see apple_t6050_phy_cio_usb().
+ * any sleep, their links in U3; the glue stays a syscore device; the router's host parks the PIPE
+ * behind the router firmware's sleep, or with the router awake again after a refusal, see
+ * apple_t6050_phy_cio_usb(). On J714s the PHY takes the controller through hibernation there:
+ * its core comes back without its registers, its state kept for xHCI's restore.
  */
 static bool dwc3_apple_tunnel_keep(struct dwc3_apple *appledwc)
 {
@@ -2123,6 +2183,11 @@ static bool dwc3_apple_tunnel_keep(struct dwc3_apple *appledwc)
 	appledwc->sleep_tunnel = true;
 	appledwc->sleep_tunnel_taken = false;
 	appledwc->sleep_tunnel_result = APPLE_T6050_CIO_USB_KEPT;
+	if (appledwc->tunnel_hibernation) {
+		/* Mark the core so resume can detect register loss. */
+		appledwc->sleep_guid = dwc3_readl(&appledwc->dwc, DWC3_GUID);
+		dwc3_writel(&appledwc->dwc, DWC3_GUID, DWC3_APPLE_SLEEP_GUID);
+	}
 	appledwc->sleep_tunnel_role = USB_ROLE_HOST;
 	dev_info(appledwc->dev, "USB host kept for the USB4 router's sleep: xHCI suspends in place\n");
 	return true;
@@ -2914,6 +2979,11 @@ static int dwc3_apple_probe(struct platform_device *pdev)
 				     "Failed to get the USB3 PHY\n");
 	if (!appledwc->usb3_phy)
 		dev_dbg(dev, "no USB3 PHY in the device tree: USB2 only\n");
+	else if (of_device_is_compatible(dev->of_node, "apple,t6050-dwc3") &&
+		 appledwc->usb3_phy->dev.parent)
+		appledwc->tunnel_hibernation =
+			of_property_match_string(appledwc->usb3_phy->dev.parent->of_node,
+						 "reg-names", "pwrctl") >= 0;
 
 	ret = reset_control_assert(appledwc->reset);
 	if (ret) {
