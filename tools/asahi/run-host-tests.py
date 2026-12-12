@@ -64,7 +64,7 @@ ASAHI_TESTS = {
     'amdgpu-vcn-rlc-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-vcn-header-bounds', 'drop-rlc-csb-enomem'), out()),
     'nouveau-gp10x-reclock-tests.py': [(out(), PASS)]
-        + mutations('--mutation', ('drop-fbvddq-match-guard', 'drop-gddr5-type04-req', 'drop-fbpa-fuse-mask'), out()),
+        + mutations('--mutation', ('drop-fbvddq-match-guard', 'drop-gddr5-type04-req', 'drop-fbpa-fuse-mask', 'drop-qdr-mr8-bits', 'drop-nonqdr-stepdown-r200'), out()),
     'amdgpu-vm-16k-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-subpage-offset', 'drop-spanned-contiguity',
                                    'drop-rom-nonposted'), out()),
@@ -158,6 +158,8 @@ ASAHI_TESTS = {
                                    'drop-idle-hysteresis',
                                    'drop-unpark-on-pin',
                                    'unpark-while-busy',
+                                   'drop-force-boot-mclk-lock',
+                                   'drop-force-boot-ebusy-retry',
                                    'drop-fb-active-guard',
                                    'drop-pfifo-chsw-guard',
                                    'drop-runlist-pending-guard',
