@@ -352,6 +352,7 @@
 #include "t6031-dieX.dtsi"
 #include "t6031-pmgr.dtsi"
 #include "t6032-atcphy.dtsi"
+#include "t6032-dcpext.dtsi"
 #include "t6031-gpio-pins.dtsi"
 
 #undef DIE
@@ -366,6 +367,7 @@
 #include "t6031-nvme.dtsi"
 #include "t6031-pmgr.dtsi"
 #include "t6032-atcphy.dtsi"
+#include "t6032-dcpext.dtsi"
 
 #undef DIE
 #undef DIE_NO
