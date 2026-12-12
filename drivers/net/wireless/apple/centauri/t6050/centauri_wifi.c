@@ -262,7 +262,25 @@ static const u32 akm_suites[] = { WLAN_AKM_SUITE_PSK, WLAN_AKM_SUITE_SAE };
 static const u32 cipher_suites[] = {
 	WLAN_CIPHER_SUITE_CCMP,
 	WLAN_CIPHER_SUITE_AES_CMAC,
+	/*
+	 * Only as the group cipher of a WPA/WPA2 mixed-mode network (group
+	 * TKIP, pairwise CCMP): connect refuses TKIP as a pairwise cipher. The
+	 * firmware runs the 4-way handshake and installs every key itself;
+	 * there is no add_key here. The driver reports no Michael MIC
+	 * failures, so TKIP countermeasures, if any, are the firmware's.
+	 * A WPA2-Personal join with a TKIP group and MFPC set in the
+	 * station's element (a WPA2/WPA3 transition network that kept TKIP
+	 * for old clients) is accepted on purpose; SAE never takes TKIP.
+	 */
+	WLAN_CIPHER_SUITE_TKIP,
 };
+
+/* The group ciphers a join may use: CCMP, or TKIP with WPA2-Personal. */
+static bool group_cipher_ok(u32 cipher)
+{
+	return cipher == WLAN_CIPHER_SUITE_CCMP ||
+	       cipher == WLAN_CIPHER_SUITE_TKIP;
+}
 
 /* The firmware's band numbers: 0 is 2.4 GHz, 1 is 5 GHz, 2 is 6 GHz. */
 static int firmware_band(enum nl80211_band band)
@@ -2294,9 +2312,17 @@ static int select_rsn(const u8 *body, size_t size, u32 akm, u8 *selected)
 	tail = offset + 2 + 4 * get_unaligned_le16(body + offset);
 	if (tail + 2 > size)
 		return -EINVAL;
-	if (get_unaligned_be32(body + 2) != WLAN_CIPHER_SUITE_CCMP ||
+	if (!group_cipher_ok(get_unaligned_be32(body + 2)) ||
 	    get_unaligned_le16(body + 6) != 1 ||
 	    get_unaligned_be32(body + 8) != WLAN_CIPHER_SUITE_CCMP)
+		return -EOPNOTSUPP;
+	/*
+	 * The firmware associates with this element, so its group cipher is
+	 * the one joined with whatever the connect parameters said: SAE only
+	 * with a CCMP group.
+	 */
+	if (akm == WLAN_AKM_SUITE_SAE &&
+	    get_unaligned_be32(body + 2) != WLAN_CIPHER_SUITE_CCMP)
 		return -EOPNOTSUPP;
 	/* A PMKID names a PMKSA of the AKM the client chose, not of another. */
 	if (!rsn_lists_akm(body, size, akm) && tail + 4 <= size &&
@@ -2504,7 +2530,7 @@ static int wifi_connect(struct wiphy *wiphy, struct net_device *netdev,
 	     (params->crypto.sae_pwd_len > SAE_PASSWORD_MAX_LEN ||
 	      params->crypto.n_ciphers_pairwise != 1 ||
 	      params->crypto.ciphers_pairwise[0] != WLAN_CIPHER_SUITE_CCMP ||
-	      params->crypto.cipher_group != WLAN_CIPHER_SUITE_CCMP))) {
+	      !group_cipher_ok(params->crypto.cipher_group)))) {
 		if (dev)
 			dev_dbg(dev, "connect refused: privacy %d, %d pairwise ciphers, first %08x, group %08x, %d AKMs, auth type %d, %zu bytes of elements\n",
 				params->privacy, params->crypto.n_ciphers_pairwise,
@@ -2552,6 +2578,14 @@ static int wifi_connect(struct wiphy *wiphy, struct net_device *netdev,
 	}
 	rsn_size = ret;
 	sae = akm == WLAN_AKM_SUITE_SAE;
+	/* A TKIP group key goes only with WPA2-Personal, never with SAE. */
+	if (sae && params->crypto.cipher_group != WLAN_CIPHER_SUITE_CCMP) {
+		if (dev)
+			dev_dbg(dev, "connect refused: SAE with group cipher %08x\n",
+				params->crypto.cipher_group);
+		ret = -EOPNOTSUPP;
+		goto validate_done;
+	}
 	ret = 0;
 validate_done:
 	if (ret < 0) {
@@ -2676,6 +2710,7 @@ validate_done:
 	} else {
 		payload[0x46] = sae ? CONNECT_AUTH_SAE : CONNECT_AUTH_OPEN;
 		payload[0x47] = sae ? CONNECT_AKM_SAE : CONNECT_AKM_PSK;
+		/* 0x48: the pairwise cipher, CCMP (suite type 4). */
 		put_unaligned_le16(CONNECT_CIPHER_CCMP, payload + 0x48);
 	}
 	if (!open && !sae) {
