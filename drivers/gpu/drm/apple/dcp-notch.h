@@ -27,6 +27,29 @@
 #include <linux/types.h>
 #endif
 
+struct dcp_panel_cutout {
+	u32 panel_width, panel_height;
+	u32 x, y, width, height;
+	u32 top_radius, bottom_radius;
+};
+
+static inline bool dcp_panel_cutout_valid(const struct dcp_panel_cutout *cutout,
+					 u32 notch_rows)
+{
+	u32 width = cutout->width;
+	u32 height = cutout->height;
+
+	return notch_rows && notch_rows < cutout->panel_height &&
+	       width && height && cutout->x < cutout->panel_width &&
+	       width <= cutout->panel_width - cutout->x &&
+	       cutout->y < notch_rows && height <= notch_rows - cutout->y &&
+	       cutout->top_radius <= width / 2 &&
+	       cutout->bottom_radius <= width / 2 &&
+	       cutout->top_radius <= height &&
+	       cutout->bottom_radius <= height - cutout->top_radius &&
+	       (cutout->y || !cutout->top_radius);
+}
+
 /* Values of the "notch" connector property. */
 enum dcp_notch_policy {
 	DCP_NOTCH_HIDDEN = 0,

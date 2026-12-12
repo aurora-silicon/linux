@@ -71,7 +71,8 @@ def main():
         'ave-fw.c': ('ave_fw_vcbar', 'ave_fw_code_base', 'ave_fw_lost', 'ave_fw_mark_broken', 'ave_fw_halt', 'ave_fw_stop_hung', 'ave_fw_shutdown',
                      'ave_fw_runtime_suspend', 'ave_fw_prepare_restart', 'ave_fw_restore_data',
                      'ave_fw_range_valid', 'ave_fw_needs_data_alias', 'ave_dapf_admits', 'ave_fw_read_dapf',
-                     'ave_fw_filter_admits', 'ave_fw_filter_gap', 'ave_fw_check_filter'),
+                     'ave_fw_filter_admits', 'ave_fw_filter_gap', 'ave_fw_check_filter',
+                     'ave_dart_audit', 'ave_fw_idle', 'ave_fw_boot'),
         'ave-sess.c': ('ave_mctf_pool_crc', 'ave_mctf_pool_check', 'ave_mctf_pool_return', 'ave_sess_domain_unsafe', 'ave_sess_free_bufs', 'ave_sess_destroy', 'ave_sess_reap'),
         'ave-v4l2.c': ('ave_return_bufs', 'ave_buf_queue', 'ave_session_index',
                        'ave_session_count', 'ave_session_close', 'ave_session_attach',
@@ -83,10 +84,20 @@ def main():
         'ave-drv.c': ('ave_runtime_resume', 'ave_runtime_suspend', 'ave_suspend', 'ave_resume', 'ave_inject_wedge'),
     }
     code += '#define AVE_IRQ_RECHECK_MS 100\n#define AVE_WATCH_MS 25\n'
+    fw = (src / 'ave-fw.c').read_text()
+    for name in ('AVE_DART_PARAMS4', 'AVE_DART_PROTECT', 'AVE_DART_TCR', 'AVE_DART_TTBR'):
+        code += re.search(r'^#define ' + name + r'\b[^\n]+', fw, re.M)[0] + '\n'
+    has_data_alias_helper = not args.ref or 'ave_fw_needs_data_alias(' in (src / 'ave-fw.c').read_text()
     for filename, names in groups.items():
         text = (src / filename).read_text()
         for name in names:
+            # The historical control predates the DATA alias helper and
+            # checks the alias inline instead.
+            if name == 'ave_fw_needs_data_alias' and not has_data_alias_helper:
+                continue
             code += function(text, name)
+    if has_data_alias_helper:
+        code += '#define TEST_AVE_DATA_ALIAS_HELPER 1\n'
     code += (here / 'recovery-test.c').read_text()
     with tempfile.TemporaryDirectory(prefix='ave-recovery-') as tmp:
         path = Path(tmp)

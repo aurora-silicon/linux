@@ -82,7 +82,7 @@
 
 		port {
 			atc0_phy_typec: endpoint {
-				remote-endpoint = <&typec2_ss>;
+				remote-endpoint = <&atc0_typec_ss>;
 			};
 		};
 	};
@@ -125,14 +125,14 @@
 
 	port {
 		usb_drd0_hs: endpoint {
-			remote-endpoint = <&typec2_hs>;
+			remote-endpoint = <&atc0_typec_hs>;
 		};
 	};
 };
 
 /*
- * typec2: the third connector, after the right (typec0) and left-front (typec1) ports, so
- * those keep their names.
+ * The left-back connector. Its label names the port, not a connector index, since boards number
+ * their other connectors differently (J716s calls its right port typec2).
  */
 &nub_spmi_a0 {
 	hpm0: usb-pd@c {
@@ -140,7 +140,7 @@
 		compatible = "apple,sn201202x";
 		reg = <0xc SPMI_USID>;
 
-		typec2: connector {
+		atc0_typec: connector {
 			compatible = "usb-c-connector";
 			label = "USB-C Left-back";
 			power-role = "dual";
@@ -152,14 +152,14 @@
 
 				port@0 {
 					reg = <0>;
-					typec2_hs: endpoint {
+					atc0_typec_hs: endpoint {
 						remote-endpoint = <&usb_drd0_hs>;
 					};
 				};
 
 				port@1 {
 					reg = <1>;
-					typec2_ss: endpoint {
+					atc0_typec_ss: endpoint {
 						remote-endpoint = <&atc0_phy_typec>;
 					};
 				};
@@ -411,11 +411,11 @@
 	apple,tunable-lane1-rx-top-cio = <0x35c 0xe00 0x200>;
 };
 
-&typec2 {
+&atc0_typec {
 	ports {
 		port@3 {
 			reg = <3>;
-			typec2_usb4: endpoint {
+			atc0_typec_usb4: endpoint {
 				remote-endpoint = <&acio0_tbt>;
 			};
 		};
@@ -470,7 +470,7 @@
 		port@1 {
 			reg = <1>;
 			acio0_tbt: endpoint {
-				remote-endpoint = <&typec2_usb4>;
+				remote-endpoint = <&atc0_typec_usb4>;
 			};
 		};
 	};

@@ -12,10 +12,13 @@
 #include <linux/property.h>
 #include <linux/seq_file.h>
 #include <linux/sizes.h>
+#include <linux/slab.h>
+#include <linux/suspend.h>
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
 
 #include "centauri.h"
+#include "centauri_ftab.h"
 
 static struct dentry *centauri_debug;
 
@@ -117,7 +120,7 @@ static int centauri_rom_boot(struct centauri *c)
 	const struct firmware *fw;
 	const struct centauri_board *board = centauri_board();
 	struct device *dev = &c->pdev->dev;
-	const char *fw_name = NULL;
+	const char *fw_name = NULL, *reason = NULL;
 	u32 stage;
 	int ret;
 
@@ -131,9 +134,9 @@ static int centauri_rom_boot(struct centauri *c)
 	ret = centauri_request_firmware(dev, board, &fw, &fw_name);
 	if (ret)
 		return ret;
-	if (fw->size < 0x30 || fw->size > SZ_64M ||
-	    memcmp(fw->data + 0x20, "rkosftab", 8)) {
-		ret = -EINVAL;
+	ret = centauri_ftab_validate(fw->data, fw->size, stage == 0, &reason);
+	if (ret) {
+		dev_err(dev, "ROM boot: %s: %s\n", fw_name, reason);
 		goto release;
 	}
 	c->firmware_size = PAGE_ALIGN(fw->size);
@@ -186,6 +189,8 @@ static int centauri_rom_boot(struct centauri *c)
 	writel(1, c->bar + 0x9000);
 	ret = readl_poll_timeout(c->bar + 0x8040, c->image_response,
 				c->image_response != 0, 20000, 20000000);
+	if (!ret && c->image_response != 1)
+		ret = -EIO;
 	if (!ret)
 		ret = readl_poll_timeout(c->bar + 0x8000, stage, stage != 0, 20000, 20000000);
 	else
@@ -227,6 +232,7 @@ static int centauri_recover(struct centauri *c)
 	if (!c->link_ready || PCI_FUNC(c->pdev->devfn))
 		return -EBUSY;
 	dev_info(dev, "recovery: stage %#x, releasing the firmware's buffers\n", stage);
+	centauri_save_crash(c);
 	beta = pci_get_slot(c->pdev->bus, PCI_DEVFN(PCI_SLOT(c->pdev->devfn), 2));
 	if (beta)
 		device_release_driver(&beta->dev);
@@ -293,6 +299,117 @@ static int centauri_recover(struct centauri *c)
 /* Ordered and freezable: a restart never runs during a system sleep or beside another one. */
 static struct workqueue_struct *centauri_wq;
 
+static void centauri_defer_recovery_locked(struct centauri *c, unsigned long delay)
+{
+	if (!c->recover_deferred || delay < c->recover_deferred_delay)
+		c->recover_deferred_delay = delay;
+	c->recover_deferred = true;
+}
+
+static bool centauri_queue_recovery(struct centauri *c, unsigned long delay)
+{
+	bool queued = false;
+
+	spin_lock(&c->recover_lock);
+	if (c->pm_sleeping) {
+		centauri_defer_recovery_locked(c, delay);
+	} else if (centauri_wq) {
+		queued = queue_delayed_work(centauri_wq, &c->recover_work, delay);
+		if (queued)
+			c->recover_deadline = jiffies + delay;
+	}
+	spin_unlock(&c->recover_lock);
+	return queued;
+}
+
+static bool centauri_recover_begin(struct centauri *c, bool defer_on_sleep,
+				   unsigned long defer_delay)
+{
+	bool ok = false;
+
+	spin_lock(&c->recover_lock);
+	if (c->pm_sleeping) {
+		if (defer_on_sleep)
+			centauri_defer_recovery_locked(c, defer_delay);
+	} else {
+		c->recover_active++;
+		ok = true;
+	}
+	spin_unlock(&c->recover_lock);
+	return ok;
+}
+
+static void centauri_recover_end(struct centauri *c)
+{
+	spin_lock(&c->recover_lock);
+	c->recover_active--;
+	spin_unlock(&c->recover_lock);
+}
+
+/*
+ * Keep N1 recovery out of system sleep and hibernation transitions. A recovery
+ * removes and rescans PCI functions 1/2, registers wiphy/netdev, and attaches
+ * Beta (btcentauri). Running it across dpm_prepare() (which hibernation runs
+ * before freeze_kernel_threads()) adds devices under already-prepared parents
+ * ("PM: parent ... should not be sleeping") that stay off dpm_prepared_list
+ * with a single-use completion, deadlocking dpm_wait_for_subordinate() in
+ * dpm_suspend().
+ *
+ * Refuse sleep with -EBUSY rather than flushing recover_work here: the worker
+ * detaches and reattaches btcentauri, whose hci_unregister_dev() and
+ * hci_register_dev() take the PM notifier rwsem for writing while this
+ * callback holds it for reading.
+ */
+static int centauri_pm_notify(struct notifier_block *nb, unsigned long action,
+			      void *unused)
+{
+	struct centauri *c = container_of(nb, struct centauri, pm_nb);
+	unsigned long delay;
+	bool requeue;
+
+	switch (action) {
+	case PM_HIBERNATION_PREPARE:
+	case PM_SUSPEND_PREPARE:
+	case PM_RESTORE_PREPARE:
+		spin_lock(&c->recover_lock);
+		if (c->recover_active) {
+			spin_unlock(&c->recover_lock);
+			if (c->pdev)
+				dev_warn(&c->pdev->dev,
+					 "N1 restart in progress; refusing system sleep\n");
+			return notifier_from_errno(-EBUSY);
+		}
+		c->pm_sleeping = true;
+		spin_unlock(&c->recover_lock);
+		if (cancel_delayed_work(&c->recover_work)) {
+			unsigned long now = jiffies;
+			unsigned long remaining;
+
+			spin_lock(&c->recover_lock);
+			remaining = time_after(c->recover_deadline, now) ?
+				    c->recover_deadline - now : 0;
+			centauri_defer_recovery_locked(c, remaining);
+			spin_unlock(&c->recover_lock);
+		}
+		break;
+	case PM_POST_HIBERNATION:
+	case PM_POST_SUSPEND:
+	case PM_POST_RESTORE:
+		spin_lock(&c->recover_lock);
+		c->pm_sleeping = false;
+		requeue = c->recover_deferred && !READ_ONCE(c->removing);
+		delay = c->recover_deferred_delay;
+		c->recover_deferred = false;
+		c->recover_deferred_delay = 0;
+		if (requeue && centauri_wq &&
+		    queue_delayed_work(centauri_wq, &c->recover_work, delay))
+			c->recover_deadline = jiffies + delay;
+		spin_unlock(&c->recover_lock);
+		break;
+	}
+	return NOTIFY_DONE;
+}
+
 /*
  * The Wi-Fi code saw a sign of a stopped firmware: an Alpha execution stage other than 2,
  * a command ring the firmware no longer drains, or a command timeout. The worker looks
@@ -302,7 +419,7 @@ void centauri_recovery_request(struct centauri *c, const char *why)
 {
 	if (!c->warm_reset || READ_ONCE(c->removing) || READ_ONCE(c->recover_gave_up))
 		return;
-	if (queue_delayed_work(centauri_wq, &c->recover_work, 2 * HZ))
+	if (centauri_queue_recovery(c, 2 * HZ) && c->pdev)
 		dev_warn(&c->pdev->dev, "firmware fault (%s); checking again in 2 s\n", why);
 }
 
@@ -345,26 +462,29 @@ static int centauri_attach_beta(struct centauri *c)
 static void centauri_recover_worker(struct work_struct *work)
 {
 	struct centauri *c = container_of(to_delayed_work(work), struct centauri, recover_work);
-	struct device *dev = &c->pdev->dev;
+	struct device *dev;
 	unsigned long now = jiffies;
 	int ret;
 
+	if (!centauri_recover_begin(c, true, 0))
+		return;
+	dev = &c->pdev->dev;
 	mutex_lock(&c->boot_lock);
 	if (READ_ONCE(c->removing) || (!c->ipc && !c->restart_failed)) {
 		mutex_unlock(&c->boot_lock);
-		return;
+		goto out;
 	}
 	if (!xchg(&c->inject_stall, false) && !c->restart_failed && !centauri_wifi_stalled(c)) {
 		mutex_unlock(&c->boot_lock);
 		dev_info(dev, "firmware fault cleared; no restart\n");
-		return;
+		goto out;
 	}
 	/* Three restarts in 30 minutes: the chip is left down rather than reset in a loop. */
 	if (c->recover_at[0] && time_before(now, c->recover_at[0] + 30 * 60 * HZ)) {
 		WRITE_ONCE(c->recover_gave_up, true);
 		mutex_unlock(&c->boot_lock);
 		dev_err(dev, "firmware stopped again after 3 restarts in 30 min; leaving Wi-Fi down until the driver is reloaded\n");
-		return;
+		goto out;
 	}
 	memmove(c->recover_at, c->recover_at + 1, sizeof(c->recover_at) - sizeof(c->recover_at[0]));
 	c->recover_at[ARRAY_SIZE(c->recover_at) - 1] = now;
@@ -376,16 +496,18 @@ static void centauri_recover_worker(struct work_struct *work)
 	if (ret && !c->restart_failed) {
 		dev_err(dev, "restart failed: %d, and the link is down; Wi-Fi stays down until a reboot\n",
 			ret);
-		return;
+		goto out;
 	}
 	if (ret) {
 		/* Counts against the same limit: at most three attempts in 30 minutes. */
 		dev_err(dev, "restart failed: %d; trying again in 10 s\n", ret);
 		if (!READ_ONCE(c->removing))
-			queue_delayed_work(centauri_wq, &c->recover_work, 10 * HZ);
-		return;
+			centauri_queue_recovery(c, 10 * HZ);
+		goto out;
 	}
 	dev_info(dev, "restarted; Bluetooth function attach: %d\n", centauri_attach_beta(c));
+out:
+	centauri_recover_end(c);
 }
 
 static ssize_t centauri_boot_write(struct file *file, const char __user *buffer,
@@ -397,6 +519,14 @@ static ssize_t centauri_boot_write(struct file *file, const char __user *buffer,
 
 	if (ret || value < 1 || value > 6)
 		return ret ?: -EINVAL;
+	if (value == 5 || value == 6) {
+		/* Test the fault path: 5 as a stopped firmware, 6 as a fault that clears. */
+		WRITE_ONCE(c->inject_stall, value == 5);
+		centauri_recovery_request(c, value == 5 ? "debugfs: stopped" : "debugfs: spurious");
+		return count;
+	}
+	if (!centauri_recover_begin(c, false, 0))
+		return -EBUSY;
 	mutex_lock(&c->boot_lock);
 	if (value == 1) {
 		ret = centauri_rom_boot(c);
@@ -404,11 +534,6 @@ static ssize_t centauri_boot_write(struct file *file, const char __user *buffer,
 		ret = centauri_start_ipc(c);
 	} else if (value == 4) {
 		ret = centauri_recover(c);
-	} else if (value == 5 || value == 6) {
-		/* Test the fault path: 5 as a stopped firmware, 6 as a fault that clears. */
-		WRITE_ONCE(c->inject_stall, value == 5);
-		centauri_recovery_request(c, value == 5 ? "debugfs: stopped" : "debugfs: spurious");
-		ret = 0;
 	} else if (!c->firmware || !c->link_ready || readl(c->bar + 0x8000) != 4) {
 		ret = -EBUSY;
 	} else {
@@ -430,6 +555,7 @@ static ssize_t centauri_boot_write(struct file *file, const char __user *buffer,
 		else
 			dev_warn(&c->pdev->dev, "Bluetooth function not attached: %d\n", attached);
 	}
+	centauri_recover_end(c);
 	return ret ?: count;
 }
 
@@ -458,6 +584,7 @@ static int centauri_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	c->pdev = pdev;
 	c->link_ready = true;
 	mutex_init(&c->boot_lock);
+	spin_lock_init(&c->recover_lock);
 	INIT_DELAYED_WORK(&c->recover_work, centauri_recover_worker);
 	c->warm_reset = centauri_warm_reset_described(pdev);
 	c->stage_offset = id->driver_data;
@@ -486,6 +613,13 @@ static int centauri_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	/* Bus mastering remains disabled until the firmware transport owns buffers. */
 	pci_clear_master(pdev);
 	pci_set_drvdata(pdev, c);
+	if (!PCI_FUNC(pdev->devfn)) {
+		c->pm_nb.notifier_call = centauri_pm_notify;
+		ret = register_pm_notifier(&c->pm_nb);
+		if (ret)
+			return ret;
+		c->pm_nb_registered = true;
+	}
 	c->debug = debugfs_create_dir(pci_name(pdev), centauri_debug);
 	debugfs_create_file("status", 0400, c->debug, c, &centauri_status_fops);
 	debugfs_create_file("rom_boot", 0200, c->debug, c, &centauri_boot_fops);
@@ -498,10 +632,16 @@ static void centauri_remove(struct pci_dev *pdev)
 
 	/* Disabled, not only cancelled: a request racing this remove can no longer queue it */
 	WRITE_ONCE(c->removing, true);
+	if (c->pm_nb_registered) {
+		unregister_pm_notifier(&c->pm_nb);
+		c->pm_nb_registered = false;
+	}
 	disable_delayed_work_sync(&c->recover_work);
 	centauri_wifi_unregister(c);
 	debugfs_remove_recursive(c->debug);
 	centauri_free_boot(c);
+	kvfree(c->crash_saved);
+	kvfree(c->log_saved);
 }
 
 /*
@@ -518,6 +658,7 @@ static int centauri_suspend(struct device *dev)
 	struct centauri *c = pci_get_drvdata(pdev);
 	int ret;
 
+	cancel_delayed_work_sync(&c->recover_work);
 	ret = centauri_wifi_suspend(c);
 	if (ret)
 		return ret;
@@ -587,3 +728,7 @@ MODULE_FIRMWARE("apple/centauri/j815-ftab.bin");
 MODULE_FIRMWARE("apple/centauri/j873g-ftab.bin");
 MODULE_FIRMWARE("apple/centauri/j873-ftab.bin");
 MODULE_FIRMWARE("apple/centauri/j804-ftab.bin");
+
+#if IS_ENABLED(CONFIG_APPLE_CENTAURI_KUNIT_TEST)
+#include "centauri_pci_test.c"
+#endif

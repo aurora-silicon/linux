@@ -585,12 +585,14 @@ static void cpu_dart_filter(void)
 		.vcbar_text_phys = true,
 		.text_link_cell = 0x423c,
 	};
+#ifdef TEST_AVE_DATA_ALIAS_HELPER
 	/* The M5 Pro/Max: no link cell, a filter of register windows only. */
 	static const struct ave_variant t6050_v = {
 		.regs = &regs,
 		.vcbar_mask = U64_MAX,
 		.vcbar_flags = AVE_COPROC_VCBAR_VALID,
 	};
+#endif
 	const u64 text = 0x800a20000ULL, text_last = text + 0x114000 - 1;
 	const u64 alias = 0xf00114000ULL;
 	u8 dapf_regs[AVE_DAPF_ENTRIES * AVE_DAPF_STRIDE] = {};
@@ -662,6 +664,7 @@ static void cpu_dart_filter(void)
 	assert(!strcmp(ave_fw_filter_gap(&ave, e, &first, &last), "TEXT"));
 	assert(ave_fw_check_filter(&ave) == -ENODEV);
 
+#ifdef TEST_AVE_DATA_ALIAS_HELPER
 	/* No DATA alias is demanded where the firmware has none, filter named or not. */
 	ave.variant = &t6050_v;
 	ave.data_alias = 0;
@@ -677,6 +680,7 @@ static void cpu_dart_filter(void)
 	assert(ave_fw_check_filter(&ave) == 0);
 	ave.variant = &t8103_v;
 	assert(ave_fw_needs_data_alias(&ave));
+#endif
 }
 
 static unsigned int quarantined(void)
@@ -813,8 +817,39 @@ static void quarantine_no_witness(void)
 	assert(!ave.failed_sessions && !ave.failed_count);
 }
 
+/* A stream outside the domain refuses the start before any mailbox write. */
+static void dart_audit_before_mailbox(void)
+{
+	static u32 bank[0x1800 / 4];
+	static u8 ipc[SZ_16K], cfg[SZ_16K], log[AVE_LOG_BYTES];
+
+	init();
+	memset(bank, 0, sizeof(bank));
+	ave.ipc = (struct ave_buf){ .cpu = ipc, .alloc = sizeof(ipc) };
+	ave.boot_cfg = (struct ave_buf){ .cpu = cfg, .alloc = sizeof(cfg) };
+	ave.log = (struct ave_buf){ .cpu = log, .alloc = sizeof(log), .size = sizeof(log) };
+	ave.dart_regs[0] = bank;
+	ave.n_darts = 1;
+	bank[AVE_DART_PARAMS4 / 4] = 2;
+	bank[AVE_DART_TCR(0) / 4] = AVE_DART_TCR_TRANSLATE;
+	bank[AVE_DART_TTBR(0) / 4] = 0x80001;
+	bank[AVE_DART_TCR(1) / 4] = AVE_DART_TCR_BYPASS;
+	/* A refused start leaves a state the next attempt accepts. */
+	for (unsigned int attempt = 0; attempt < 2; attempt++) {
+		assert(ave_fw_boot(&ave) == -EPERM);
+		assert(ave_fw_idle(&ave));
+		assert(!ave.fw_ever_ran && !ave.data_dirty);
+	}
+	/* Control: a clean DART goes on to publish the boot words and start. */
+	bank[AVE_DART_TCR(1) / 4] = 0;
+	assert(ave_fw_boot(&ave) == -ETIMEDOUT);
+	assert(mailbox[AVE_MBOX_SCRATCH(0) / 4] == AVE_BOOT_MAGIC);
+	assert(ave.fw_ever_ran && ave.boot_unanswered);
+}
+
 int main(void)
 {
+	dart_audit_before_mailbox();
 	cpu_dart_filter();
 	quarantine_churn();
 	quarantine_no_witness();

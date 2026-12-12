@@ -99,3 +99,10 @@
 &aes {
 	status = "okay";
 };
+
+/* macOS offers High Power mode on 14- and 16-inch M4 Max MacBook Pros */
+&clpc {
+	apple,high-power-mode;
+};
+
+#include "macbook-pro-14-lcd-camera-cutout.dtsi"

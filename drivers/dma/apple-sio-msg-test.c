@@ -73,6 +73,14 @@ static void sio_test_ack_callback(struct sio_chan *chan, void *cookie, bool ok)
 	ack->calls++;
 }
 
+/* Undoes sio_test_alloc()'s runtime PM: the hold it took, then the enable. */
+static void sio_test_rpm_release(void *dev)
+{
+	pm_runtime_disable(dev);
+	pm_runtime_put_noidle(dev);
+	pm_runtime_set_suspended(dev);
+}
+
 static struct sio_data *sio_test_alloc(struct kunit *test, int nchannels)
 {
 	struct sio_data *sio;
@@ -86,6 +94,11 @@ static struct sio_data *sio_test_alloc(struct kunit *test, int nchannels)
 	sio->dev = dev;
 	sio->nchannels = nchannels;
 	sio_init_tags(sio);
+	/* As probe leaves a running SIO: runtime-active, and held while in use. */
+	pm_runtime_get_noresume(dev);
+	pm_runtime_set_active(dev);
+	pm_runtime_enable(dev);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, sio_test_rpm_release, dev), 0);
 	for (i = 0; i < nchannels; i++) {
 		struct sio_chan *chan = &sio->channels[i];
 
@@ -97,6 +110,7 @@ static struct sio_data *sio_test_alloc(struct kunit *test, int nchannels)
 		init_waitqueue_head(&chan->drained);
 		mutex_init(&chan->sync_lock);
 		init_waitqueue_head(&chan->sync_wait);
+		INIT_WORK(&chan->issue_wq, sio_issue_work);
 		INIT_WORK(&chan->terminate_wq, sio_terminate_work);
 	}
 	return sio;

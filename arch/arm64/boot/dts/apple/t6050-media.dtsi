@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
  * T6050 media engines: the video decoder (avd0), the first video encoder
- * (ave0), the first ProRes engine (apr0) and both JPEG engines, with their
- * DARTs and power states. Every T6050 board's ADT has all of them at the same
+ * (ave0), the first ProRes engine (apr0), both JPEG engines and both
+ * scalers, with their DARTs and power states. Every T6050 board's ADT has all of them at the same
  * addresses, so every board includes this file after t6050-peripherals.dtsi.
  * The nodes themselves are in t6050-peripherals.dtsi (t6050-ultra.dtsi for
  * the J775D's decoders); this file only enables them.
@@ -138,5 +138,49 @@
 };
 
 &jpeg1 {
+	status = "okay";
+};
+
+/*
+ * Both scalers (ADT scaler0/scaler1, MSR hardware-version 24) and their
+ * DARTs. Each is a firmware-fronted engine whose core image the boot loader
+ * pre-loads; the driver starts it. scaler0 sits in MSR0 under FAB0_SOC,
+ * scaler1 in MSR1 under FAB2_SOC. FAB2_SOC does not power down when asked
+ * (it stays in state 0xf), like FAB0_SOC above, so it is kept on.
+ */
+&ps_fab2_soc {
+	apple,always-on;
+	status = "okay";
+};
+
+&ps_msr0 {
+	status = "okay";
+};
+
+&ps_msr0_ase_core {
+	status = "okay";
+};
+
+&scaler0_dart {
+	status = "okay";
+};
+
+&scaler0 {
+	status = "okay";
+};
+
+&ps_msr1 {
+	status = "okay";
+};
+
+&ps_msr1_ase_core {
+	status = "okay";
+};
+
+&scaler1_dart {
+	status = "okay";
+};
+
+&scaler1 {
 	status = "okay";
 };

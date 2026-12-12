@@ -20,11 +20,16 @@ PROFILE = (ROOT / "drivers/soc/apple/profile.rs").read_text()
 SEP_DART = "/soc/iommu@29cac0000"
 SEP = "/soc/sep@29e400000"
 BUS = "/soc/spi@289108000"
+SPI4 = "/soc/spi@289110000"
+CLKREF = "/clock-ref"
 SENSOR = BUS + "/fingerprint@0"
 PINCTRL_NUB = "/soc/pinctrl@3641f0000"
+PINCTRL_AP = "/soc/pinctrl@347100000"
 MBOX = "/soc/mailbox@29e408000"
 # AIC_IRQ cells: <type irq flags>, IRQ_TYPE_LEVEL_HIGH = 4.
 LEVEL_HIGH = 4
+# GPIO interrupt cells: <pin flags>, IRQ_TYPE_EDGE_RISING = 1.
+EDGE_RISING = 1
 
 
 @unittest.skipUnless(all(shutil.which(tool) for tool in ("cpp", DTC, "fdtget")),
@@ -89,7 +94,10 @@ class T6030SepTest(unittest.TestCase):
         properties = self.props(dtb, SENSOR)
         self.assertIn("spi-cpha", properties)
         self.assertNotIn("spi-cpol", properties)
-        self.assertNotIn("interrupts", properties)
+        # Data-ready on AP GPIO 200, rising edge, as on J613/J615/J713.
+        ap = int(self.prop(dtb, PINCTRL_AP, "phandle")[0], 16)
+        self.assertEqual(self.cells(dtb, SENSOR, "interrupt-parent"), [ap])
+        self.assertEqual(self.cells(dtb, SENSOR, "interrupts"), [200, EDGE_RISING])
         self.assertNotIn("cs-gpios", self.props(dtb, BUS))
 
     def test_addresses_and_interrupts_match_the_adt(self):
@@ -108,14 +116,39 @@ class T6030SepTest(unittest.TestCase):
         self.assertEqual(self.cells(dtb, SEP, "iommus"), [dart, 0])
         self.assertEqual(self.cells(dtb, BUS, "reg"), [0x2, 0x89108000, 0, 0x4000])
         self.assertEqual(self.irqs(dtb, BUS), [876])
+        clkref = int(self.prop(dtb, CLKREF, "phandle")[0], 16)
+        self.assertEqual(self.prop(dtb, CLKREF, "clock-frequency", "u"), ["24000000"])
+        self.assertEqual(self.cells(dtb, BUS, "clocks"), [clkref])
+        self.assertEqual(self.cells(dtb, SPI4, "clocks"), [clkref])
         self.assertEqual(self.cells(dtb, SENSOR, "reg"), [0])
 
-    def test_j516s_leaves_sep_and_sensor_off(self):
+    def test_j516s_describes_sep_and_sensor(self):
         dtb = self.compile_board("j516s")
-        self.assertNotIn("sep", self.props(dtb, "/aliases"))
-        self.assertEqual(self.prop(dtb, MBOX, "status", "s"), ["disabled"])
-        self.assertEqual(self.prop(dtb, BUS, "status", "s"), ["disabled"])
-        self.assertEqual(self.prop(dtb, SENSOR, "status", "s"), ["disabled"])
+        self.assertEqual(self.prop(dtb, SEP_DART, "status", "s"), ["okay"])
+        self.assertEqual(self.prop(dtb, SEP, "status", "s"), ["okay"])
+        self.assertEqual(self.prop(dtb, MBOX, "status", "s"), ["okay"])
+        self.assertEqual(self.cells(dtb, SEP_DART, "apple,dma-range"),
+                         [0x100, 0x4000, 0, 0xffff0000])
+        self.assertEqual(self.cells(dtb, SEP_DART, "apple,dma-offset"), [0, 0])
+        self.assertEqual(self.prop(dtb, "/aliases", "sep", "s"), [SEP])
+
+        self.assertEqual(self.prop(dtb, BUS, "status", "s"), ["okay"])
+        self.assertEqual(self.prop(dtb, SENSOR, "status", "s"), ["okay"])
+        self.assertEqual(self.prop(dtb, SENSOR, "firmware-name", "s"),
+                         ["apple/mesacal-j516s.bin"])
+        nub = int(self.prop(dtb, PINCTRL_NUB, "phandle")[0], 16)
+        self.assertEqual(self.cells(dtb, SENSOR, "enable-gpios"), [nub, 33, 0])
+        self.assertEqual(self.prop(dtb, SENSOR, "spi-max-frequency", "u"), ["8000000"])
+        self.assertEqual(self.prop(dtb, SENSOR, "spi-cs-setup-delay-ns", "u"), ["20"])
+        self.assertEqual(self.prop(dtb, SENSOR, "spi-cs-hold-delay-ns", "u"), ["20"])
+        properties = self.props(dtb, SENSOR)
+        self.assertIn("spi-cpha", properties)
+        self.assertNotIn("spi-cpol", properties)
+        # Data-ready on AP GPIO 200, rising edge, matching J516s ADT /arm-io/spi2/mesa.
+        ap = int(self.prop(dtb, PINCTRL_AP, "phandle")[0], 16)
+        self.assertEqual(self.cells(dtb, SENSOR, "interrupt-parent"), [ap])
+        self.assertEqual(self.cells(dtb, SENSOR, "interrupts"), [200, EDGE_RISING])
+        self.assertNotIn("cs-gpios", self.props(dtb, BUS))
 
     def test_profile_selected_by_soc(self):
         # The SoC picks the profile; the board device tree decides whether

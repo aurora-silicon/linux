@@ -36,7 +36,7 @@ struct apple_dcp {
         bool has_surf;
         unsigned int surf;
         int lock;
-        struct { bool wanted; } state;
+        struct { struct { unsigned int mask; } request; } state;
     } camera_ind;
     struct { struct dcp_swap_submit_req_h17p h17p; } swap;
     struct { int lock; struct iomfb_scanout_h17p *scanout, *next_scanout; } iomfb;
@@ -84,13 +84,25 @@ int main(void)
     assert(dcp.swap.h17p.swap.swap_completed == dcp.swap.h17p.swap.swap_enabled);
     assert(old.fb[3] == &dot && dot.refs == 2);
     confirmed = &dot;
-    iomfb_scanout_complete_h17p(&dcp);
+    iomfb_scanout_complete_h17p(&dcp, true);
     assert(dcp.iomfb.scanout == &next && !dcp.iomfb.next_scanout);
     assert(!next.fb[3] && !dot.refs && !confirmed);
     assert(next.request.surf_null[3] && !(next.request.swap.swap_enabled & BIT(3)));
     assert(next.fb[0] == &desktop && desktop.refs == 1);
     assert(next.request.swap.swap_enabled == BIT(0));
 
+    /* An unshown completion still retires the old scanout. */
+    old = (struct iomfb_scanout_h17p) { .fb = { [3] = &dot } };
+    dot.refs = 1;
+    dcp.camera_ind.state.request.mask = BIT(0);
+    dcp.iomfb.next_scanout = &old;
+    dcp.swap.h17p.swap.swap_enabled = BIT(3);
+    dcp.swap.h17p.surf_null[3] = false;
+    iomfb_scanout_complete_h17p(&dcp, false);
+    assert(dcp.iomfb.scanout == &old && !dcp.iomfb.next_scanout);
+    assert(!desktop.refs && dot.refs == 1 && !confirmed);
+
+    dcp.iomfb.scanout = &next;
     /* A brightness or wake replay shares the retained scanout, with no next one. */
     dot.refs = 1;
     next.fb[3] = &dot;
@@ -98,16 +110,249 @@ int main(void)
     next.request.surf_iova[3] = 42;
     next.request.swap.swap_enabled |= BIT(3);
     dcp.swap.h17p = next.request;
-    dcp.camera_ind.state.wanted = true;
+    dcp.camera_ind.state.request.mask = BIT(0);
     iomfb_prepare_indicator_h17p(&dcp);
     assert(!dcp.swap.h17p.surf_null[3] && dcp.swap.h17p.surf_iova[3] == 42);
-    dcp.camera_ind.state.wanted = false;
+    dcp.camera_ind.state.request.mask = 0;
     iomfb_prepare_indicator_h17p(&dcp);
     assert(dcp.swap.h17p.surf_null[3] && !dcp.swap.h17p.surf_iova[3]);
     assert(next.fb[3] == &dot && dot.refs == 1);
     iomfb_retire_indicator_h17p(&dcp, &next);
     assert(!next.fb[3] && !dot.refs && !next.request.surf_iova[3]);
     assert(next.request.surf_null[3] && next.request.swap.swap_enabled == BIT(0));
+    return 0;
+}
+'''
+
+
+def indicator_non_h17(root, desktop26=True):
+    tpl = (root / 'drivers/gpu/drm/apple/iomfb_template.c').read_text()
+    ind_c = (root / 'drivers/gpu/drm/apple/dcp-indicator.c').read_text()
+    ind_h = (root / 'drivers/gpu/drm/apple/dcp-indicator.h').read_text()
+    ind_h = '\n'.join(line for line in ind_h.splitlines()
+                      if not line.startswith('#include'))
+    fw_ver = 'DCP_FW_VERSION_DESKTOP(26, 6, 0)' if desktop26 else 'DCP_FW_VERSION(13, 3, 0)'
+    return f'''
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef int64_t ktime_t;
+#define BIT(i) (1U << (i))
+#define SWAP_SURFACES 4
+#define IOMFB_SET_BACKGROUND BIT(31)
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
+#define DCP_FW_VERSION(x, y, z) (((x) << 16) | ((y) << 8) | (z))
+#define DCP_FW_DESKTOP (1 << 24)
+#define DCP_FW_VERSION_DESKTOP(x, y, z) (DCP_FW_VERSION(x, y, z) | DCP_FW_DESKTOP)
+#define DCP_FW_H17(ver) ((ver) >= DCP_FW_VERSION(26, 0, 0) && !((ver) & DCP_FW_DESKTOP))
+#define DCP_FW_DESKTOP_26(ver) (((ver) & DCP_FW_DESKTOP) && ((ver) & ~DCP_FW_DESKTOP) >= DCP_FW_VERSION(26, 0, 0))
+#define DCP_FW_LAYOUT_14_7(ver) ((ver) >= DCP_FW_VERSION(14, 7, 0) && !DCP_FW_H17(ver))
+#define DCP_FW_VER {fw_ver}
+#define DCP_IND_USERSPACE 1
+#define DCP_PRIVACY_CAMERA BIT(0)
+#define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
+struct drm_crtc {{ int unused; }};
+struct drm_framebuffer_funcs {{ int unused; }};
+struct drm_framebuffer {{ const struct drm_framebuffer_funcs *funcs; }};
+struct drm_plane_state {{
+    struct drm_framebuffer *fb;
+    struct drm_crtc *crtc;
+    int crtc_x, crtc_y;
+    unsigned int crtc_w, crtc_h;
+    u32 src_x, src_y, src_w, src_h;
+    u16 alpha, pixel_blend_mode;
+    unsigned int rotation;
+}};
+struct drm_crtc_state {{ bool active; }};
+''' + ind_h + r'''
+struct work_struct { int queued; };
+struct delayed_work { int queued; };
+struct drm_plane { int unused; };
+#define IND_FADE_INTERVAL 24
+#define system_percpu_wq NULL
+#define trace_dcp_capture_indicator(dcp, generation, mask, present) ((void)0)
+static void queue_delayed_work(void *queue, struct delayed_work *work, unsigned int delay)
+{
+    assert(!queue && delay == IND_FADE_INTERVAL);
+    work->queued++;
+}
+static const struct drm_framebuffer_funcs dcp_indicator_fb_funcs;
+struct dcp_indicator_frame {
+    struct drm_framebuffer fb;
+    struct dcp_ind_presentation presentation;
+};
+typedef int spinlock_t;
+#define spin_lock_irqsave(l, f) do { (void)(l); (f) = 0; } while (0)
+#define spin_unlock_irqrestore(l, f) do { (void)(l); (void)(f); } while (0)
+static void schedule_work(struct work_struct *w) { w->queued++; }
+static void wake_up_all(unsigned int *wakeups) { (*wakeups)++; }
+struct dcp_swap_rec {
+    u32 swap_enabled, swap_completed, bg_color;
+    u32 bl_unk, bl_value, bl_update;
+    u8 bl_power;
+};
+struct dcp_swap_submit_req_test {
+    struct dcp_swap_rec swap;
+    bool surf_null[SWAP_SURFACES];
+    bool surf2_null[6];
+    bool unknown_pointer_null;
+    bool unknown_output_null;
+};
+#define DCP_FW_SWAP(d) ((d)->swap_req)
+enum { DCP_IOMFB_METHODS_DEFAULT = 0, DCP_IOMFB_METHODS_H17G = 1 };
+struct apple_dcp {
+    struct dcp_camera_indicator {
+        struct dcp_indicator state;
+        struct dcp_ind_slot slot;
+        spinlock_t lock;
+        struct work_struct resume;
+        struct delayed_work fade;
+        unsigned int presented;
+        struct drm_plane *plane;
+        u32 surf;
+        bool has_surf;
+    } camera_ind;
+    struct { int iomfb_method_profile; } hw;
+    struct { ktime_t last_complete; } iomfb;
+    struct { struct drm_crtc base; } *crtc;
+    struct dcp_swap_submit_req_test swap_req;
+    struct {
+        bool pending, accepted;
+        u32 swap_id;
+    } present_state_h17p;
+    bool ext26_early_complete;
+    u32 ext26_early_id;
+    u64 ext26_early_ns;
+    u64 ext26_rx_ns;
+    u32 last_swap_id;
+    bool have_swap_complete;
+    bool crc_enabled;
+    bool ext26;
+    bool peer_consumed;
+    bool desktop_complete;
+    bool lost_swap;
+    int page_flips;
+    int released_fbs;
+};
+static bool dcp_is_ext26(struct apple_dcp *dcp) { return dcp->ext26; }
+static bool iomfb_ext26_control_complete(struct apple_dcp *dcp, u32 id, bool a) { (void)dcp; (void)id; (void)a; return false; }
+static bool dcp_peer_swap_complete_26_6(struct apple_dcp *dcp, u32 id) { (void)id; return dcp->peer_consumed; }
+static bool dcp_desktop_present_complete(struct apple_dcp *dcp, u32 id) { (void)id; return dcp->desktop_complete; }
+static void dcp_backlight_desktop_finish(struct apple_dcp *dcp, u32 id, bool a, bool b) { (void)dcp; (void)id; (void)a; (void)b; }
+static bool dcp_swap_lost(struct apple_dcp *dcp, u32 id) { (void)id; return dcp->lost_swap; }
+static void dcp_swap_watchdog_complete(struct apple_dcp *dcp) { (void)dcp; }
+static void dcp_release_retained_framebuffers(struct apple_dcp *dcp, u32 id) { (void)id; dcp->released_fbs++; }
+static void dcp_drm_crtc_page_flip(struct apple_dcp *dcp, ktime_t now) { (void)now; dcp->page_flips++; }
+static void drm_crtc_add_crc_entry(struct drm_crtc *c, bool h, u32 f, u32 *crc) { (void)c; (void)h; (void)f; (void)crc; }
+static bool dcp_has_panel(struct apple_dcp *dcp) { (void)dcp; return true; }
+static void dcp_swap_set_brightness(struct dcp_swap_rec *s, u32 nits) { s->bl_update = 1; s->bl_value = nits; }
+''' + '\n'.join(block(ind_c, name) for name in (
+    'static struct dcp_ind_presentation dcp_indicator_frame_presentation(',
+    'static void dcp_indicator_swap_done_locked(',
+    'bool dcp_indicator_swap_prepare(',
+    'void dcp_indicator_swap_complete(',
+    'void dcp_indicator_swap_abort(',
+    'void dcp_indicator_swap_reset(',
+)) + '\n' + '\n'.join(block(tpl, name) for name in (
+    'static void dcp_report_swap_complete(',
+    'static void dcp_prepare_clear_swap(',
+)) + r'''
+int main(void)
+{
+    struct drm_plane plane = {};
+    struct dcp_indicator_frame indicator = { .fb.funcs = &dcp_indicator_fb_funcs };
+    struct apple_dcp dcp = {
+        .camera_ind = {
+            .has_surf = true,
+            .surf = 3,
+            .plane = &plane,
+        },
+        .desktop_complete = true,
+    };
+
+    /* Indicator requested, primary-only present must not confirm it. */
+    assert(dcp_ind_begin(&dcp.camera_ind.state, DCP_PRIVACY_CAMERA) == 0);
+    assert(!dcp_indicator_swap_prepare(&dcp, false, NULL));
+    dcp_report_swap_complete(&dcp, 1, 0, true);
+    assert(dcp.camera_ind.state.state == DCP_IND_PENDING);
+    assert(!dcp.camera_ind.slot.presented.mask);
+    assert(dcp.camera_ind.presented == 0);
+    assert(dcp.page_flips == 1);
+
+    /* Present carrying indicator fb on slot 3 confirms DCP_IND_LIT. */
+    indicator.presentation = dcp.camera_ind.state.request;
+    assert(!dcp_indicator_swap_prepare(&dcp, true, &indicator.fb));
+    dcp_report_swap_complete(&dcp, 2, 0, true);
+    assert(dcp.camera_ind.state.state == DCP_IND_LIT);
+    assert(dcp_ind_same_presentation(dcp.camera_ind.slot.presented,
+                                     indicator.presentation));
+    assert(dcp.page_flips == 2);
+    assert(dcp.camera_ind.presented == 1);
+    assert(dcp.camera_ind.fade.queued == 1);
+
+    /* An untouched primary flip keeps the presented indicator stamp. */
+    assert(!dcp_indicator_swap_prepare(&dcp, false, NULL));
+    dcp_report_swap_complete(&dcp, 3, 0, true);
+    assert(dcp_ind_same_presentation(dcp.camera_ind.slot.presented,
+                                     indicator.presentation));
+
+    /* Clear swap includes indicator slot bit and clears pending. */
+    dcp_prepare_clear_swap(&dcp, &dcp.swap_req);
+    assert(dcp.swap_req.swap.swap_enabled & BIT(3));
+    assert(dcp.swap_req.swap.swap_completed & BIT(3));
+    assert(dcp.swap_req.surf_null[3]);
+    dcp_report_swap_complete(&dcp, 4, 0, true);
+    assert(!dcp.camera_ind.slot.presented.mask);
+
+    /* Rejected/watchdogged indicator swap does not falsely confirm next primary swap. */
+    dcp_ind_end(&dcp.camera_ind.state);
+    assert(dcp_ind_begin(&dcp.camera_ind.state, DCP_PRIVACY_CAMERA) == 0);
+    indicator.presentation = dcp.camera_ind.state.request;
+    assert(!dcp_indicator_swap_prepare(&dcp, true, &indicator.fb));
+    dcp_indicator_swap_abort(&dcp);
+    assert(!dcp_indicator_swap_prepare(&dcp, false, NULL));
+    dcp_report_swap_complete(&dcp, 5, 0, true);
+    assert(dcp.camera_ind.state.state == DCP_IND_PENDING);
+    assert(!dcp.camera_ind.slot.presented.mask);
+
+    /* Kept request after suspend/rebind schedules resume on first completed present. */
+    dcp_ind_suspend(&dcp.camera_ind.state);
+    assert(dcp_ind_wants_resume(&dcp.camera_ind.state));
+    assert(dcp.camera_ind.resume.queued == 0);
+    assert(!dcp_indicator_swap_prepare(&dcp, false, NULL));
+    dcp_report_swap_complete(&dcp, 6, 0, true);
+    assert(dcp.camera_ind.resume.queued == 1);
+
+    /* Stopped indicator still retained on slot forces null-layer update. */
+    dcp_ind_end(&dcp.camera_ind.state);
+    assert(dcp_ind_begin(&dcp.camera_ind.state, DCP_PRIVACY_CAMERA) == 0);
+    indicator.presentation = dcp.camera_ind.state.request;
+    assert(!dcp_indicator_swap_prepare(&dcp, true, &indicator.fb));
+    dcp_report_swap_complete(&dcp, 7, 0, true);
+    assert(dcp_ind_same_presentation(dcp.camera_ind.slot.presented,
+                                     indicator.presentation));
+    dcp_ind_end(&dcp.camera_ind.state);
+    assert(dcp_indicator_swap_prepare(&dcp, false, NULL));
+    dcp_report_swap_complete(&dcp, 8, 0, true);
+    assert(!dcp.camera_ind.slot.presented.mask);
+
+    /* Reset drops presented and pending. */
+    assert(dcp_ind_begin(&dcp.camera_ind.state, DCP_PRIVACY_CAMERA) == 0);
+    indicator.presentation = dcp.camera_ind.state.request;
+    assert(!dcp_indicator_swap_prepare(&dcp, true, &indicator.fb));
+    dcp_report_swap_complete(&dcp, 9, 0, true);
+    dcp_indicator_swap_reset(&dcp);
+    assert(!dcp.camera_ind.slot.presented.mask);
+    assert(!dcp.camera_ind.slot.pending.mask);
     return 0;
 }
 '''
@@ -296,14 +541,17 @@ def modes(root):
     checks = []
     blobs = []
 
-    def case(elements, expected, ranges=None, desktop=True):
+    def case(elements, expected, ranges=None, desktop=True, zero=None):
+        # zero: the firmware's zero-placeholder convention, on for desktop 26.6
+        # and 13.5; only desktop 26.6 sends deadlines at every internal timing.
+        zero = desktop if zero is None else zero
         raw = bytearray(struct.pack('<I', 0xd3))
         f['wire'](elements, raw)
         i = len(blobs)
         blobs.append('static const unsigned char b%u[]={%s};' %
                      (i, ','.join(map(str, raw))))
         check = (f'{{ struct dcp_parse_ctx c; unsigned n=99; '
-                 f'assert(!parse(b{i},sizeof(b{i}),&c)); c.zero_vrr_range_fallback={int(desktop)}; c.internal_present_deadline={int(desktop)}; '
+                 f'assert(!parse(b{i},sizeof(b{i}),&c)); c.zero_vrr_range_fallback={int(zero)}; c.internal_present_deadline={int(desktop)}; '
                  'struct dcp_display_mode *m=enumerate_modes(&c,&n,355,230,0,true,false); '
                  f'assert(!IS_ERR(m) && n=={len(expected)});')
         for j, hz in enumerate(expected):
@@ -343,6 +591,11 @@ def modes(root):
         case([m],[120],[(lo or 24<<16,hi or 120<<16) if valid else (0,0)])
     m=copy.deepcopy(supported[0]);m['MinimumVariableRefreshRate']=0;m['MaximumVariableRefreshRate']=0
     case([m],[120],[(0,0)],desktop=False)
+    # Firmware 13.5 uses the placeholders too: its ProMotion timing gets
+    # 24-120 Hz, a 60 Hz panel's timing stays fixed.
+    case([m],[120],[(24<<16,120<<16)],desktop=False,zero=True)
+    m60=copy.deepcopy(supported[1]);m60['MinimumVariableRefreshRate']=0;m60['MaximumVariableRefreshRate']=0
+    case([m60],[60],[(0,0)],desktop=False,zero=True)
     for key in ('MinimumVariableRefreshRate', 'MaximumVariableRefreshRate'):
         m=copy.deepcopy(supported[0]);m[key]=0
         case([m],[120],[(0,0)])
@@ -412,7 +665,7 @@ typedef uint32_t u32;
 #define min(a, b) ((a) < (b) ? (a) : (b))
 enum { DCP_FIRMWARE_V_14_7, DCP_FIRMWARE_V_26_6, DCP_FIRMWARE_V_27_0,
        DCP_FIRMWARE_H17P, DCP_FIRMWARE_V_13_5 };
-struct apple_dcp { int fw_compat; u32 notch_rows, notch_panel_rows; bool notch_owned; };
+struct apple_dcp { int fw_compat; u32 notch_rows, notch_panel_rows; bool notch_owned; bool m4; };
 struct drm_crtc { struct apple_dcp *dcp; bool ext; };
 struct drm_file { int unused; };
 struct work_struct { int scheduled; };
@@ -437,6 +690,7 @@ static struct apple_dcp *platform_get_drvdata(struct apple_dcp *d) { return d; }
 static bool dcp_notch_dynamic(const struct apple_dcp *dcp)
 { return dcp->fw_compat != DCP_FIRMWARE_V_14_7 && dcp->fw_compat != DCP_FIRMWARE_V_26_6; }
 static bool drm_dev_is_unplugged(struct drm_device *d) { return d->unplugged; }
+static bool iomfb_is_m4(const struct apple_dcp *dcp) { return dcp->m4; }
 static int kicks;
 static void schedule_work(struct work_struct *w) { w->scheduled++; kicks++; }
 static int probes;
@@ -509,6 +763,17 @@ int main(void)
     assert(first_probe(1864) == 1864 && !apple.notch_console_stale);
     apple_drm_master_drop(&apple.drm, &file);
     assert(kicks == 1 && probes == 5);
+
+    /* M4 (26.6.2) internal panels get an ARGB console surface; others keep XRGB. */
+    {
+        struct drm_fb_helper h = { &apple.drm };
+        struct drm_fb_helper_surface_size s = { 2880, 1800, 2880, 1800, 32, 24 };
+
+        assert(!apple_drm_fbdev_probe(&h, &s) && s.surface_depth == 24);
+        panel.fw_compat = DCP_FIRMWARE_V_26_6; panel.m4 = true;
+        s.surface_depth = 24;
+        assert(!apple_drm_fbdev_probe(&h, &s) && s.surface_bpp == 32 && s.surface_depth == 32);
+    }
     puts("PASS: notch console re-probe only after a stale first probe");
     return 0;
 }
@@ -651,6 +916,25 @@ int main(void) {
     assert(!dcp_refresh_needs_deadline(60U<<16,false,false,true));
     assert(dcp_refresh_needs_deadline(120U<<16,false,true,false));
     assert(dcp_refresh_needs_deadline(48U<<16,true,false,false));
+    /* VRR_ENABLED on a live 24-120 Hz timing moves only the minimum rate:
+     * 0x180000 follows the frames, 0x780000 holds 120 Hz; each once. */
+    struct dcp_vrr_floor floor={0};
+    u32 min=0;
+    assert(!dcp_vrr_floor_next(&floor,true,&min) && !dcp_vrr_floor_next(&floor,false,&min));
+    dcp_vrr_floor_arm(&floor,24U<<16,120U<<16,120U<<16);
+    assert(!dcp_vrr_floor_next(&floor,true,&min) && !min);
+    assert(dcp_vrr_floor_next(&floor,false,&min) && min==0x780000);
+    assert(!dcp_vrr_floor_next(&floor,false,&min));
+    assert(dcp_vrr_floor_next(&floor,true,&min) && min==0x180000);
+    assert(!dcp_vrr_floor_next(&floor,true,&min));
+    /* Fixed refresh never asks for more than the timing's maximum. */
+    dcp_vrr_floor_arm(&floor,48U<<16,(280U<<16)+66,281U<<16);
+    assert(dcp_vrr_floor_next(&floor,false,&min) && min==(280U<<16)+66);
+    dcp_vrr_floor_arm(&floor,24U<<16,0,120U<<16);
+    assert(dcp_vrr_floor_next(&floor,false,&min) && min==120U<<16);
+    /* A mode set that did not arm adaptive sync this way leaves it alone. */
+    floor.on=0;
+    assert(!dcp_vrr_floor_next(&floor,true,&min) && !dcp_vrr_floor_next(&floor,false,&min));
     /* Firmware 27 ProMotion panel: fixed 120 Hz timing reported as 24-120. */
     lo=hi=0;
     assert(dcp_refresh_swap_paced(120U<<16,false,true,&lo,&hi));
@@ -717,11 +1001,15 @@ def watchdog(root):
         'bool dcp_desktop_present_complete(',
         'VISIBLE_IF_KUNIT void dcp_swap_watchdog(',
         'void dcp_swap_watchdog_arm(',
+        'void dcp_swap_watchdog_cancel(',
         'void dcp_swap_watchdog_complete('))
     internal=(root/'drivers/gpu/drm/apple/dcp-internal.h').read_text()
     helpers='\n'.join(block(internal, marker) for marker in (
         'static inline bool dcp_desktop_swap_watched(',
-        'static inline void dcp_takeover_adopt_proven('))
+        'static inline void dcp_takeover_adopt_proven(',
+        'static inline bool dcp_fw_vrr_live(',
+        'static inline bool dcp_vrr_live(',
+        'static inline bool dcp_vrr_live_armed('))
     definitions='\n'.join(line for line in source.splitlines()
                           if line.startswith('#define DCP_SWAP_WATCHDOG_'))
     return r'''
@@ -730,12 +1018,15 @@ def watchdog(root):
 #include <stdint.h>
 #include <stddef.h>
 typedef uint32_t u32;
+typedef uint64_t u64;
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x,v) ((x)=(v))
 #define xchg(p,v) __atomic_exchange_n((p),(v),__ATOMIC_SEQ_CST)
 #define VISIBLE_IF_KUNIT
+#define DCP_FIRMWARE_V_13_5 2
 #define DCP_FIRMWARE_V_26_6_DESKTOP 5
 #define dev_warn(...) ((void)0)
+#define dev_info(...) ((void)0)
 #define container_of(p,t,m) ((t *)((char *)(p)-offsetof(t,m)))
 #define to_delayed_work(p) container_of(p,struct delayed_work,work)
 #define msecs_to_jiffies(n) (n)
@@ -745,17 +1036,21 @@ static unsigned long jiffies;
 struct work_struct {unsigned unused;};
 struct delayed_work {struct work_struct work;};
 struct apple_dcp {
-    int fw_compat;bool vrr_enabled,typec,panel;
-    struct {u32 present_id;bool present_pending,vrr_failed,takeover_adopted,mode_live;} *desktop;
+    int fw_compat;bool vrr_enabled,vrr_failed,typec,panel,main_display;
+    struct {u32 present_id;bool present_pending,takeover_adopted,mode_live;} *desktop;
     struct {bool valid;} mode_state;
     struct delayed_work swap_watchdog_wq;
     unsigned long swap_watchdog_deadline;
     unsigned swap_watchdog_retrains;
     void *crtc,*connector,*dev;
+    int hpd_mutex;u64 typec_unplugs;
 };
-static unsigned scheduled,cancelled,vblanks,hotplugs,unarmed,rejected;
+static unsigned scheduled,cancelled,vblanks,hotplugs,unarmed,rejected,ind_aborts;
 static bool allow_retire=true;
-static bool iomfb_retire_dropped_present_h17p(struct apple_dcp *d) {return allow_retire;}
+static void dcp_indicator_swap_abort(struct apple_dcp *d) {(void)d;ind_aborts++;}
+static bool iomfb_retire_dropped_present_h17p(struct apple_dcp *d,u64 *attachment) {*attachment=d->typec_unplugs;return allow_retire;}
+/* The watchdog's retrain runs under hpd_mutex; one thread here. */
+#define guard(kind) (void)
 static void dcp_unarm_retained_framebuffers(struct apple_dcp *d,u32 id)
 {assert(id==d->desktop->present_id);unarmed++;}
 static void dcp_backlight_desktop_finish(struct apple_dcp *d,u32 id,bool reply,bool accepted)
@@ -783,8 +1078,8 @@ int main(void) {
     /* Expiry owns this dropped swap, retains its buffers and triggers reset. */
     state.present_id=43;state.present_pending=true;
     dcp_swap_watchdog(&d.swap_watchdog_wq.work);
-    assert(state.vrr_failed && !d.vrr_enabled && !state.present_pending);
-    assert(!d.mode_state.valid && hotplugs==1 && vblanks==1 && unarmed==1 && rejected==1);
+    assert(d.vrr_failed && !d.vrr_enabled && !state.present_pending);
+    assert(!d.mode_state.valid && hotplugs==1 && vblanks==1 && unarmed==1 && rejected==1 && ind_aborts);
     assert(!dcp_desktop_present_complete(&d,43));
     /* A late completion cannot finish the new fixed-refresh present. */
     state.present_id=44;state.present_pending=true;
@@ -800,7 +1095,11 @@ int main(void) {
     allow_retire=true;d.fw_compat=5;d.typec=false;d.vrr_enabled=false;
     state.takeover_adopted=true;state.mode_live=true;
     before=scheduled;dcp_swap_watchdog_arm(&d);assert(scheduled==before+1);
-    dcp_swap_watchdog_complete(&d);assert(!state.takeover_adopted);
+    d.swap_watchdog_retrains=2;
+    dcp_swap_watchdog_cancel(&d);
+    assert(cancelled==2 && d.swap_watchdog_retrains==2 && state.takeover_adopted);
+    dcp_swap_watchdog_complete(&d);
+    assert(cancelled==3 && !d.swap_watchdog_retrains && !state.takeover_adopted);
     before=scheduled;dcp_swap_watchdog_arm(&d);assert(scheduled==before);
     state.takeover_adopted=true;state.present_id=45;state.present_pending=true;
     jiffies=d.swap_watchdog_deadline;unsigned hp=hotplugs;
@@ -811,6 +1110,21 @@ int main(void) {
     d.fw_compat=1;d.typec=false;d.vrr_enabled=false;state.takeover_adopted=false;
     before=scheduled;dcp_swap_watchdog_arm(&d);assert(scheduled==before);
     d.panel=false;dcp_swap_watchdog_arm(&d);assert(scheduled==before+1);
+    /* The firmware 13.5 panel takes VRR_ENABLED live: its swaps are
+     * watched while adaptive sync is armed, and one that does not complete
+     * restores fixed refresh until the next boot. */
+    d.fw_compat=DCP_FIRMWARE_V_13_5;d.panel=true;d.main_display=true;d.typec=false;
+    d.vrr_enabled=false;d.vrr_failed=false;d.mode_state.valid=true;d.swap_watchdog_retrains=0;
+    before=scheduled;dcp_swap_watchdog_arm(&d);assert(scheduled==before);
+    d.vrr_enabled=true;dcp_swap_watchdog_arm(&d);assert(scheduled==before+1);
+    hp=hotplugs;dcp_swap_watchdog(&d.swap_watchdog_wq.work);
+    assert(d.vrr_failed && !d.vrr_enabled && !d.mode_state.valid && hotplugs==hp+1);
+    before=scheduled;dcp_swap_watchdog_arm(&d);assert(scheduled==before);
+    /* Firmware 12.3 and a pipe that is not the main display stay unwatched. */
+    d.vrr_failed=false;d.vrr_enabled=true;d.fw_compat=1;
+    dcp_swap_watchdog_arm(&d);assert(scheduled==before);
+    d.fw_compat=DCP_FIRMWARE_V_13_5;d.main_display=false;
+    dcp_swap_watchdog_arm(&d);assert(scheduled==before);
     return 0;
 }
 '''
@@ -1350,6 +1664,135 @@ int main(void)
     req.color_format = DRM_CONNECTOR_COLOR_FORMAT_YCBCR420;
     assert(!dcp_select_color_mode(&k4, &req, &out) && out.id == 119 && out.format == DCP_COLOR_FORMAT_YCBCR420);
     assert(k4.colors[1].format == DCP_COLOR_FORMAT_YCBCR444);
+
+    /* SDR BT2020_RGB + AUTO matches safe SDR BT2020_YCC when no BT2020_RGB exists */
+    struct dcp_display_mode sdr_ycc = {
+        .color_mode_id = 123, .sdr_usable = true,
+        .sdr = { .score = 100, .id = 123, .eotf = DCP_EOTF_SDR_GAMMA,
+                 .format = DCP_COLOR_FORMAT_YCBCR444, .colorimetry = DCP_COLORIMETRY_SRGB,
+                 .range = DCP_COLOR_YCBCR_RANGE_LIMITED, .depth = 8 },
+    };
+    add_entry(&sdr_ycc, 123, DCP_EOTF_SDR_GAMMA, DCP_COLOR_FORMAT_YCBCR444, DCP_COLORIMETRY_SRGB, DCP_COLOR_YCBCR_RANGE_LIMITED, 8, DCP_COLOR_FLAG_DOWNSTREAM_420);
+    add_entry(&sdr_ycc, 137, DCP_EOTF_SDR_GAMMA, DCP_COLOR_FORMAT_YCBCR444, DCP_COLORIMETRY_BT2020_YCC, DCP_COLOR_YCBCR_RANGE_LIMITED, 10, DCP_COLOR_FLAG_DOWNSTREAM_420);
+    req = (struct dcp_color_request){ .colorspace = DRM_MODE_COLORIMETRY_BT2020_RGB, .max_bpc = 10 };
+    assert(!dcp_select_color_mode(&sdr_ycc, &req, &out) && out.id == 137 && out.format == DCP_COLOR_FORMAT_YCBCR420);
+    /* Explicit wire format (even matching YCBCR420) disables the BT2020_RGB -> BT2020_YCC alias */
+    req.color_format = DRM_CONNECTOR_COLOR_FORMAT_YCBCR420;
+    assert(dcp_select_color_mode(&sdr_ycc, &req, &out) == -EINVAL);
+    req.color_format = DRM_CONNECTOR_COLOR_FORMAT_RGB444;
+    assert(dcp_select_color_mode(&sdr_ycc, &req, &out) == -EINVAL);
+
+    /* 4K60 HDMI 2.0 timing (LG UHD shape): only 8-bit 4:2:0 sRGB/BT.601 is safe;
+     * BT.2020 entries are unsafe. Auto SDR BT2020_RGB (Hyprland cm=edid) falls back
+     * through the filtered catalogue while preserving safety, EOTF, max_bpc, and
+     * strict rejection of explicit overrides and HDR.
+     */
+    struct dcp_display_mode lg4k60 = {
+        .color_mode_id = 80, .sdr_usable = true, .sdr_unsafe = true,
+        /* Cached default points at an unsafe RGB mode (rate.py 4:2:0 parser shape):
+         * fallback MUST NOT bypass filtering via dcp_default_sdr_color(). */
+        .sdr_rgb = { .score = 300000, .id = 80, .eotf = DCP_EOTF_SDR_GAMMA,
+                     .format = DCP_COLOR_FORMAT_RGB, .colorimetry = DCP_COLORIMETRY_SRGB,
+                     .range = DCP_COLOR_YCBCR_RANGE_FULL, .depth = 8 },
+        .sdr_444 = { .score = -1 }, .sdr = { .score = -1 }, .best = { .score = -1 },
+        .pq = { .score = -1 },
+    };
+    add_entry(&lg4k60, 80, DCP_EOTF_SDR_GAMMA, DCP_COLOR_FORMAT_RGB, DCP_COLORIMETRY_SRGB, DCP_COLOR_YCBCR_RANGE_FULL, 8, DCP_COLOR_FLAG_UNSAFE);
+    add_entry(&lg4k60, 125, DCP_EOTF_SDR_GAMMA, DCP_COLOR_FORMAT_YCBCR444, DCP_COLORIMETRY_BT601, DCP_COLOR_YCBCR_RANGE_LIMITED, 8, DCP_COLOR_FLAG_DOWNSTREAM_420);
+    add_entry(&lg4k60, 123, DCP_EOTF_SDR_GAMMA, DCP_COLOR_FORMAT_YCBCR444, DCP_COLORIMETRY_SRGB, DCP_COLOR_YCBCR_RANGE_LIMITED, 8, DCP_COLOR_FLAG_DOWNSTREAM_420);
+    add_entry(&lg4k60, 137, DCP_EOTF_SDR_GAMMA, DCP_COLOR_FORMAT_YCBCR444, DCP_COLORIMETRY_BT2020_YCC, DCP_COLOR_YCBCR_RANGE_LIMITED, 10, DCP_COLOR_FLAG_UNSAFE | DCP_COLOR_FLAG_DOWNSTREAM_420);
+    add_entry(&lg4k60, 141, DCP_EOTF_ST_2084, DCP_COLOR_FORMAT_YCBCR444, DCP_COLORIMETRY_BT2020_YCC, DCP_COLOR_YCBCR_RANGE_LIMITED, 10, DCP_COLOR_FLAG_UNSAFE | DCP_COLOR_FLAG_DOWNSTREAM_420);
+    /* Auto SDR BT2020_RGB with uncapped, 12-bpc, or 8-bpc picks safe 4:2:0 SDR (125), never unsafe 80 */
+    req = (struct dcp_color_request){ .colorspace = DRM_MODE_COLORIMETRY_BT2020_RGB, .allow_hdr = true, .allow_unsafe_sdr = true };
+    assert(!dcp_select_color_mode(&lg4k60, &req, &out) && out.id == 125 && out.format == DCP_COLOR_FORMAT_YCBCR420);
+    req.max_bpc = 12;
+    assert(!dcp_select_color_mode(&lg4k60, &req, &out) && out.id == 125 && out.format == DCP_COLOR_FORMAT_YCBCR420);
+    req.max_bpc = 8;
+    assert(!dcp_select_color_mode(&lg4k60, &req, &out) && out.id == 125 && out.format == DCP_COLOR_FORMAT_YCBCR420);
+    /* Fallback also succeeds when all cached default slots are unpopulated */
+    lg4k60.sdr_rgb.score = -1;
+    req.max_bpc = 0;
+    assert(!dcp_select_color_mode(&lg4k60, &req, &out) && out.id == 125 && out.format == DCP_COLOR_FORMAT_YCBCR420);
+    /* max_bpc too low even for safe 8-bit SDR still rejects */
+    req.max_bpc = 6;
+    assert(dcp_select_color_mode(&lg4k60, &req, &out) == -EINVAL);
+    /* Explicit format, range, colorspace, or HDR still reject */
+    req = (struct dcp_color_request){ .colorspace = DRM_MODE_COLORIMETRY_BT2020_RGB,
+        .color_format = DRM_CONNECTOR_COLOR_FORMAT_RGB444, .allow_unsafe_sdr = true };
+    assert(dcp_select_color_mode(&lg4k60, &req, &out) == -EINVAL);
+    req = (struct dcp_color_request){ .colorspace = DRM_MODE_COLORIMETRY_BT2020_RGB,
+        .broadcast_rgb = DRM_HDMI_BROADCAST_RGB_LIMITED, .allow_unsafe_sdr = true };
+    assert(dcp_select_color_mode(&lg4k60, &req, &out) == -EINVAL);
+    req = (struct dcp_color_request){ .colorspace = DRM_MODE_COLORIMETRY_BT2020_YCC, .allow_unsafe_sdr = true };
+    assert(dcp_select_color_mode(&lg4k60, &req, &out) == -EINVAL);
+    req = (struct dcp_color_request){ .eotf = HDMI_EOTF_SMPTE_ST2084,
+        .colorspace = DRM_MODE_COLORIMETRY_BT2020_RGB, .allow_hdr = true, .allow_unsafe_sdr = true };
+    assert(dcp_select_color_mode(&lg4k60, &req, &out) == -EINVAL);
+
+    /* Uncapped unsafe-only timing: fallback respects allow_unsafe_sdr and never picks PQ for SDR */
+    struct dcp_display_mode unsafe_only = {
+        .color_mode_id = 80, .sdr_usable = false, .sdr_unsafe = true,
+        .sdr_rgb = { .score = 100, .id = 80, .eotf = DCP_EOTF_SDR_GAMMA,
+                     .format = DCP_COLOR_FORMAT_RGB, .colorimetry = DCP_COLORIMETRY_SRGB,
+                     .range = DCP_COLOR_YCBCR_RANGE_FULL, .depth = 8 },
+        .sdr_444 = { .score = -1 }, .sdr = { .score = -1 }, .best = { .score = -1 }, .pq = { .score = -1 },
+    };
+    add_entry(&unsafe_only, 80, DCP_EOTF_SDR_GAMMA, DCP_COLOR_FORMAT_RGB, DCP_COLORIMETRY_SRGB, DCP_COLOR_YCBCR_RANGE_FULL, 8, DCP_COLOR_FLAG_UNSAFE);
+    req = (struct dcp_color_request){ .colorspace = DRM_MODE_COLORIMETRY_BT2020_RGB, .allow_unsafe_sdr = false };
+    assert(dcp_select_color_mode(&unsafe_only, &req, &out) == -EINVAL);
+    req.allow_unsafe_sdr = true;
+    assert(!dcp_select_color_mode(&unsafe_only, &req, &out) && out.id == 80);
+
+    struct dcp_display_mode pq_only = {
+        .color_mode_id = 141, .sdr_usable = false, .sdr_unsafe = false,
+        .sdr_rgb = { .score = -1 }, .sdr_444 = { .score = -1 }, .sdr = { .score = -1 },
+        .best = { .score = 100, .id = 141, .eotf = DCP_EOTF_ST_2084,
+                  .format = DCP_COLOR_FORMAT_RGB, .colorimetry = DCP_COLORIMETRY_BT2020_RGB,
+                  .range = DCP_COLOR_YCBCR_RANGE_FULL, .depth = 10 },
+        .pq = { .score = 100, .id = 141, .eotf = DCP_EOTF_ST_2084,
+                .format = DCP_COLOR_FORMAT_RGB, .colorimetry = DCP_COLORIMETRY_BT2020_RGB,
+                .range = DCP_COLOR_YCBCR_RANGE_FULL, .depth = 10 },
+    };
+    add_entry(&pq_only, 141, DCP_EOTF_ST_2084, DCP_COLOR_FORMAT_RGB, DCP_COLORIMETRY_BT2020_RGB, DCP_COLOR_YCBCR_RANGE_FULL, 10, 0);
+    req = (struct dcp_color_request){ .colorspace = DRM_MODE_COLORIMETRY_BT2020_RGB, .allow_hdr = false };
+    assert(dcp_select_color_mode(&pq_only, &req, &out) == -EINVAL);
+    req.allow_hdr = true;
+    assert(dcp_select_color_mode(&pq_only, &req, &out) == -EINVAL);
+
+    /* Clockless T6050 external engine (no_dsc): default/12-bpc PQ falls through
+     * to uncompressed PQ when cached mode->pq needs DSC, and modeset fallback
+     * never picks a DSC-required PQ or SDR element. */
+    struct dcp_display_mode nodsc_pq = {
+        .color_mode_id = 88, .color_mode_dsc = true, .sdr_usable = true,
+        .sdr_rgb = { .score = 100, .id = 88, .eotf = DCP_EOTF_SDR_GAMMA,
+                     .format = DCP_COLOR_FORMAT_RGB, .colorimetry = DCP_COLORIMETRY_SRGB,
+                     .range = DCP_COLOR_YCBCR_RANGE_FULL, .depth = 10 },
+        .sdr_444 = { .score = -1 }, .sdr = { .score = -1 }, .best = { .score = -1 },
+        .pq = { .score = 100, .id = 113, .eotf = DCP_EOTF_ST_2084,
+                .format = DCP_COLOR_FORMAT_RGB, .colorimetry = DCP_COLORIMETRY_BT2020_RGB,
+                .range = DCP_COLOR_YCBCR_RANGE_FULL, .depth = 10 },
+        .pq_dsc = true,
+    };
+    add_entry(&nodsc_pq, 88, DCP_EOTF_SDR_GAMMA, DCP_COLOR_FORMAT_RGB, DCP_COLORIMETRY_SRGB, DCP_COLOR_YCBCR_RANGE_FULL, 10, DCP_COLOR_FLAG_DSC);
+    add_entry(&nodsc_pq, 83, DCP_EOTF_SDR_GAMMA, DCP_COLOR_FORMAT_RGB, DCP_COLORIMETRY_SRGB, DCP_COLOR_YCBCR_RANGE_FULL, 8, 0);
+    add_entry(&nodsc_pq, 113, DCP_EOTF_ST_2084, DCP_COLOR_FORMAT_RGB, DCP_COLORIMETRY_BT2020_RGB, DCP_COLOR_YCBCR_RANGE_FULL, 10, DCP_COLOR_FLAG_DSC);
+    add_entry(&nodsc_pq, 105, DCP_EOTF_ST_2084, DCP_COLOR_FORMAT_YCBCR422, DCP_COLORIMETRY_BT2020_YCC, DCP_COLOR_YCBCR_RANGE_LIMITED, 10, 0);
+    req = (struct dcp_color_request){ .eotf = HDMI_EOTF_SMPTE_ST2084,
+        .colorspace = DRM_MODE_COLORIMETRY_BT2020_RGB, .max_bpc = 12,
+        .allow_hdr = true, .allow_dsc = true, .no_dsc = true };
+    assert(!dcp_select_color_mode(&nodsc_pq, &req, &out) && out.id == 105);
+    req.max_bpc = 0;
+    assert(!dcp_select_color_mode(&nodsc_pq, &req, &out) && out.id == 105);
+    nodsc_pq.colors[3].flags |= DCP_COLOR_FLAG_DSC;
+    assert(dcp_select_color_mode(&nodsc_pq, &req, &out) == -EINVAL);
+    const struct dcp_color_mode *resolved = NULL;
+    assert(dcp_resolve_modeset_color(&nodsc_pq, &req, true, &out, &resolved) == 0);
+    assert(resolved && resolved->id == 83 && nodsc_pq.color_mode_id == 83);
+    nodsc_pq.color_mode_id = 88;
+    nodsc_pq.colors[1].flags |= DCP_COLOR_FLAG_DSC;
+    assert(dcp_select_color_mode(&nodsc_pq, &req, &out) == -EINVAL);
+    assert(dcp_resolve_modeset_color(&nodsc_pq, &req, true, &out, &resolved) == -EINVAL);
+    assert(resolved == NULL);
 
     puts("PASS: colour mode selection across RGB/YCbCr 444/422/420, 8/10/12 bpc, Full/Limited, wide gamut, PQ/HLG, and -EINVAL rejection");
     return 0;

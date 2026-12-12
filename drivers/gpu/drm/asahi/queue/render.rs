@@ -249,13 +249,8 @@ impl super::QueueInner::ver {
     ) -> Result<bool> {
         mod_dev_dbg!(self.dev, "[Submission {}] Render!\n", id);
 
-        let mut vtx_user_timestamps: fw::job::UserTimestamps = Default::default();
-        let mut frg_user_timestamps: fw::job::UserTimestamps = Default::default();
-
-        vtx_user_timestamps.start = common::get_timestamp_object(objects, cmdbuf.ts_vtx.start)?;
-        vtx_user_timestamps.end = common::get_timestamp_object(objects, cmdbuf.ts_vtx.end)?;
-        frg_user_timestamps.start = common::get_timestamp_object(objects, cmdbuf.ts_frag.start)?;
-        frg_user_timestamps.end = common::get_timestamp_object(objects, cmdbuf.ts_frag.end)?;
+        let (vtx_user_timestamps, frg_user_timestamps) =
+            common::get_render_timestamps(objects, &cmdbuf.ts_vtx, &cmdbuf.ts_frag)?;
 
         let nclusters = gpu.get_dyncfg().id.num_clusters;
 
@@ -293,13 +288,17 @@ impl super::QueueInner::ver {
         let buffer = &self.buffer;
         let notifier = self.notifier.clone();
 
-        let scene = buffer.new_scene(kalloc, &tile_info)?;
+        let (scratch_done, scene) = buffer.new_scene(kalloc, &tile_info, Some(&self.scene_pool))?;
         // `new_scene()` records `last_token` when binding a fresh slot, so a later failure in this
         // function would drop the scene and hide `rebind()` from the next render. Latch the init
         // requirement now; `Queue::submit()` clears it only once the job is pushed.
         if scene.rebind() {
             *tvb_init_pending = true;
         }
+        // Unpack completion handles ahead of `Arc::new(scene, ...)` so an early error drops the
+        // scene while its handles are still alive and does not close the pool.
+        let (vtx_scratch_done, frag_scratch_done) =
+            scratch_done.expect("pooled scene without completion handles");
         let scene = Arc::new(scene, GFP_KERNEL)?;
 
         let vm_bind = job.vm_bind.as_ref().clone();
@@ -457,6 +456,13 @@ impl super::QueueInner::ver {
         // Always allow preemption at the UAPI level
         let no_preemption = false;
 
+        // Bind `aux_fb_done` ahead of `aux_fb` and `frag` so an early error before
+        // `frag_job.add_cb()` drops `aux_fb` while its completion handle is still alive.
+        let (aux_fb_done, aux_fb) = {
+            let (buf, done) = self.aux_fb_pool.get(&self.ualloc, 0x8000, b"AXFB")?;
+            (done, buf)
+        };
+
         mod_dev_dbg!(self.dev, "[Submission {}] Create Frag\n", id);
         let frag = GpuObject::new_init_prealloc(
             kalloc.gpu_ro.alloc_object()?,
@@ -468,7 +474,7 @@ impl super::QueueInner::ver {
                 let private = &mut kalloc.private;
                 try_init!(fw::fragment::RunFragment::ver {
                     micro_seq: {
-                        let mut builder = microseq::Builder::new();
+                        let mut builder = microseq::Builder::with_capacity(512)?;
 
                         let stats = inner_weak_ptr!(
                             gpu.initdata.runtime_pointers.stats.frag.weak_pointer(),
@@ -595,7 +601,7 @@ impl super::QueueInner::ver {
                     notifier,
                     scene,
                     vm_bind,
-                    aux_fb: self.ualloc.lock().array_empty_tagged(0x8000, b"AXFB")?,
+                    aux_fb,
                     timestamps,
                     user_timestamps: frg_user_timestamps,
                 })
@@ -937,6 +943,8 @@ impl super::QueueInner::ver {
             if let Some(err) = error {
                 fence.set_error(err.into());
             } else {
+                aux_fb_done.completed();
+                frag_scratch_done.completed();
                 usage_timestamps.with(|raw, _| {
                     usage.add(
                         crate::usage::Engine::Fragment,
@@ -989,7 +997,7 @@ impl super::QueueInner::ver {
                 let private = &mut kalloc.private;
                 try_init!(fw::vertex::RunVertex::ver {
                     micro_seq: {
-                        let mut builder = microseq::Builder::new();
+                        let mut builder = microseq::Builder::with_capacity(512)?;
 
                         let stats = inner_weak_ptr!(
                             gpu.initdata.runtime_pointers.stats.vtx.weak_pointer(),
@@ -1383,6 +1391,7 @@ impl super::QueueInner::ver {
             if let Some(err) = error {
                 fence.set_error(err.into())
             } else {
+                vtx_scratch_done.completed();
                 usage_timestamps.with(|raw, _| {
                     usage.add(
                         crate::usage::Engine::Vertex,

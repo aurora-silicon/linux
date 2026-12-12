@@ -54,11 +54,7 @@ mod module_parameters {
 }
 #[derive(Clone, Copy, Debug, PartialEq)] struct U64(u64);
 #[derive(Clone, Copy, Debug, PartialEq)] enum PipeType { Vertex, Fragment, Compute }
-mod hw {
-    #[derive(Clone, Copy, PartialEq)]
-    pub enum GpuVariant { G, S, C, D, P }
-}
-struct Config { chip_id: u32, gpu_variant: hw::GpuVariant }
+struct Config { chip_id: u32 }
 const EINVAL: i32 = 22;
 mod raw {
     use super::U64;
@@ -74,21 +70,17 @@ mod raw {
         Ok(prio)
     }
 }
-fn check(select: fn(&Config, PipeType, u32)->Result<raw::Priority,i32>,
-         max_backend: bool) -> usize {
-    use hw::GpuVariant::*;
+fn check(select: fn(&Config, PipeType, u32)->Result<raw::Priority,i32>, auto_enabled: bool) -> usize {
     let mut cases=0;
-    for (chip, gpu_variant) in [(0x8103,G),(0x6000,S),(0x6001,C),(0x6002,D),
-                                (0x8112,G),(0x6020,S),(0x6021,C),(0x6022,D),
-                                (0x8122,G),(0x6030,S),(0x6031,C),(0x8140,P)] {
+    for chip in [0x8103,0x6000,0x6001,0x6002,0x8112,0x6020,0x6021,0x6022,0x8122,0x6030,0x6031,0x8140] {
         for param in [-1,0,1,2,-2] {
             unsafe { module_parameters::PARAM=param; }
             for debug in [false,true] {
                 DEBUG.store(debug,Ordering::Relaxed);
-                let preempt=if param == -1 { (max_backend && gpu_variant == C)||debug } else { param!=0 };
+                let preempt=if param == -1 { auto_enabled || debug } else { param!=0 };
                 for pipe in [PipeType::Vertex,PipeType::Fragment,PipeType::Compute] {
                     for priority in [0,1,2,3,4,u32::MAX] {
-                        let actual=select(&Config{chip_id:chip, gpu_variant},pipe,priority);
+                        let actual=select(&Config{chip_id:chip},pipe,priority);
                         if priority>=4 { assert_eq!(actual,Err(EINVAL)); }
                         else {
                             let mut expected=raw::PRIORITY[priority as usize];
@@ -122,14 +114,20 @@ fn main() {
     if args.old_ref:
         sources['original'] = policy(read('drivers/gpu/drm/asahi/workqueue.rs', args.old_ref))
     changes = {
-        'all-variants-auto': ('cfg.gpu_variant == crate::hw::GpuVariant::C', 'true'),
+        'max-only-gate': ('let preempt_auto = true;',
+                          'let preempt_auto = matches!(cfg.chip_id, 0x6001 | 0x6021);'),
+        'skip-g13': ('G == G13 || G == G14X', 'G == G14X'),
+        'skip-g14x': ('G == G13 || G == G14X', 'G == G13'),
         'ignore-debug': ('preempt_auto || debug_enabled(DebugFlags::Debug0)', 'preempt_auto'),
         'debug-overrides-zero': ('value => value != 0,', 'value => value != 0 || debug_enabled(DebugFlags::Debug0),'),
         'fragment-priority': ('pipe_type == PipeType::Compute && !preempt', 'pipe_type != PipeType::Vertex && !preempt'),
     }
     for name,(old,new) in changes.items():
         assert selected.count(old)==1, name
-        sources[name]=selected.replace(old,new)
+        mutant=selected.replace(old,new)
+        if name in ('skip-g13', 'skip-g14x'):
+            mutant=mutant.replace('G != G13 && G != G14X', new.replace('==', '!='))
+        sources[name]=mutant
     results={}
     for name,body in sources.items():
         source=args.out/f'{name}.rs'
