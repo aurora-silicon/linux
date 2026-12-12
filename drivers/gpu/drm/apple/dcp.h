@@ -14,6 +14,7 @@
 #include "parser.h"
 
 bool dcp_h17p_external_supported(struct device_node *np);
+bool dcp_h17p_external_v27(struct device_node *np);
 bool dcp_h17p_external_ready(struct device_node *np);
 
 struct apple_atomic_state {
