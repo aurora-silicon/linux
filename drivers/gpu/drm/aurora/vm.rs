@@ -299,13 +299,21 @@ pub(crate) const fn classic_ready_inline(pool: bool, mapped: bool, recovery_scru
 /// of the 32 MiB pool at `pool_gva`, then zeroes) or page list (`list`: one row per 2 MiB, 64
 /// bytes apart, then zeroes), as a freshly created pool has them (`Vm::seed_uma_tables`).
 pub(crate) const fn classic_uma_seed_qword(list: bool, q: usize, pool_gva: u64) -> u64 {
+    classic_uma_qword(list, q, pool_gva, UMA_SEEDS as u32)
+}
+
+/// `classic_uma_seed_qword` for a pool of `seeds` 4 KiB seeds in whole 2 MiB rows: its freelist
+/// holds every seed in its first `seeds` records, its page list every row (stock
+/// `init_uma_pool`, `init_uma_rows`, g16/slots.rs:208-238).
+pub(crate) const fn classic_uma_qword(list: bool, q: usize, pool_gva: u64, seeds: u32) -> u64 {
+    let rows = (seeds / crate::rt::classic::SEEDS_PER_ROW) as usize;
     if !list {
-        if q < UMA_SEEDS {
+        if q < seeds as usize {
             pool_gva + (q as u64) * 0x1000
         } else {
             0
         }
-    } else if q % 8 == 0 && q / 8 < 16 {
+    } else if q % 8 == 0 && q / 8 < rows {
         (1u64 << 61) | (pool_gva + ((q / 8) as u64) * 0x20_0000)
     } else {
         0
@@ -388,6 +396,187 @@ struct VmClassicComputeState {
     preempt: PinnedPages,
     context_store: PinnedPages,
     aux_fw: FwObj,
+}
+
+/// Classic: the SCS-capable compute units a VM gets with its first command with scratch (stock
+/// `SCS_COMPUTE_UNITS`, g16/hw.rs:1631-1634).
+pub(crate) const CLASSIC_SCS_UNITS: usize = 2;
+
+/// Classic SCS unit `k`'s UMA pool, then its freelist, in its 256 MiB window (stock
+/// `client::scs_compute_pool`, g16/hw.rs:1384-1398).
+pub(crate) const fn classic_scs_pool_gva(k: usize) -> u64 {
+    0x70_6000_0000 + (k as u64) * crate::rt::classic::POOL_WINDOW
+}
+
+/// Classic SCS unit `k`'s list, preemption, auxiliary and context records, in its own 64 MiB
+/// interval at the base unit's offsets from its state (stock `client::scs_compute_records`,
+/// g16/hw.rs:1336-1348).
+pub(crate) const fn classic_scs_records_gva(k: usize) -> u64 {
+    0x70_b800_0000 + (k as u64) * 0x400_0000
+}
+const C_LIST_OFF: u64 = C_LIST_GVA - C_STATE_GVA;
+const C_PREEMPT_OFF: u64 = C_PREEMPT_GVA - C_STATE_GVA;
+const C_AUX_OFF: u64 = C_AUX_GVA - C_STATE_GVA;
+const C_CTX_STORE_OFF: u64 = C_CTX_STORE_GVA - C_STATE_GVA;
+const _: () = assert!(
+    C_LIST_OFF == 0x2_0000
+        && C_PREEMPT_OFF == 0x3_0000
+        && C_AUX_OFF == 0x4_0000
+        && C_CTX_STORE_OFF == 0x8_0000
+);
+/* Both units' windows fit before 0x70_8000_0000 and their records before the PB heap. */
+const _: () = assert!(
+    classic_scs_pool_gva(CLASSIC_SCS_UNITS) <= 0x70_8000_0000
+        && classic_scs_records_gva(CLASSIC_SCS_UNITS - 1)
+            + C_CTX_STORE_OFF
+            + COMPUTE_CTX_STORE_BYTES as u64
+            <= PB_HEAP_GVA
+);
+
+/// Every client-VM range of SCS unit `k` with a pool of `seeds`, in the order
+/// `ensure_classic_scs` maps them: pool, freelist, list, preemption buffer, context store and
+/// auxiliary record.
+pub(crate) const fn classic_scs_ranges(k: usize, seeds: u32) -> [(u64, u64); 6] {
+    let pool = classic_scs_pool_gva(k);
+    let pool_bytes = seeds as u64 * crate::rt::classic::SEED_BYTES;
+    let r = classic_scs_records_gva(k);
+    [
+        (pool, pool_bytes),
+        (pool + pool_bytes, crate::rt::classic::freelist_bytes(seeds)),
+        (r + C_LIST_OFF, COMPUTE_LIST_BYTES as u64),
+        (r + C_PREEMPT_OFF, COMPUTE_PREEMPT_BYTES as u64),
+        (r + C_CTX_STORE_OFF, COMPUTE_CTX_STORE_BYTES as u64),
+        (r + C_AUX_OFF, COMPUTE_AUX_BYTES as u64),
+    ]
+}
+
+/// Encode a Classic compute UMA manager (`d`, its 0xa0 bytes) at `desc_va` for UMA slot
+/// `uma_slot`: its freelist at `state_gva` of `records`, `seeds` seeds, its page list at
+/// `list_gva` and their valid rows, its submission counter at `counter_va` (stock
+/// `compute_uma_manager_image`, g16/fw/buffer.rs:210-258). +0x00 names the manager itself, as
+/// drm/aurora's device-wide compute manager does (`create_classic_compute_pool`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_classic_compute_uma_manager(
+    d: &mut [u8],
+    desc_va: u64,
+    uma_slot: u32,
+    state_gva: u64,
+    list_gva: u64,
+    counter_va: u64,
+    seeds: u32,
+    records: u32,
+) {
+    d.fill(0);
+    put_u64(d, 0x00, desc_va);
+    put_u32(d, 0x08, uma_slot);
+    put_u32(d, 0x10, 2);
+    put_u64(d, 0x14, state_gva);
+    put_u32(d, 0x1c, records);
+    put_u32(d, 0x24, seeds);
+    put_u32(d, 0x2c, seeds);
+    put_u64(d, 0x30, list_gva);
+    put_u32(d, 0x40, 4);
+    put_u32(d, 0x48, crate::rt::classic::row_words(seeds));
+    put_u64(d, 0x4c, counter_va);
+    put_u32(d, 0x5c, 1); /* COMPUTE_EXCLUSION */
+    put_u32(d, 0x84, 1);
+    put_u32(d, 0x94, 2);
+}
+
+/// The firmware page of a Classic SCS unit's UMA manager: the manager at 0 and the submission
+/// counter the host writes at +0x100, write-combined (stock `ComputeSlot::new_in`'s
+/// `uma_page`, g16/slots.rs:306-313). Firmware's UMA manager table may still name it once its
+/// VM is gone, until a later compute on its slot retires: `Firmware::classic_scs_bind` keeps
+/// it until then, as stock's `uma_lease` does (g16/slots.rs:101-105).
+pub(crate) struct ClassicScsFw {
+    page: FwObj,
+}
+
+/// Where a Classic SCS unit's submission counter is in its manager page.
+const SCS_COUNTER_OFF: usize = 0x100;
+
+/// One Classic SCS-capable compute unit of a VM (stock `ComputeSlot::new_in` with
+/// `Placement::Scs`, g16/slots.rs:258-372): a UMA pool of the set's seeds with its freelist and
+/// page list, its own manager in UMA slot 1 + its index, and its own preemption, context and
+/// auxiliary records.
+struct ClassicScsUnit {
+    fw: Arc<ClassicScsFw>,
+    its_fw: FwObj,
+    aux_fw: FwObj,
+    pool: PinnedPages,
+    freelist: PinnedPages,
+    page_list: PinnedPages,
+    preempt: PinnedPages,
+    context_store: PinnedPages,
+    /// Commands published on the unit: the counter firmware reads.
+    submitted: u64,
+}
+
+/// A VM's Classic SCS-capable compute units, made on the backlog worker at its first command
+/// with scratch and kept until the VM goes, as stock keeps them (`ready.compute_scs`,
+/// g16/resources.rs:2626-2645, given back only at `close`, 2430-2465). They never grow: a later
+/// command that needs more seeds is refused (E2BIG).
+struct VmClassicScs {
+    /// The units' pages, counted against the device memory budget as user BOs are.
+    _charge: gem::MemReservation,
+    seeds: u32,
+    units: KVec<ClassicScsUnit>,
+    /// The unit the next command runs on.
+    next: usize,
+}
+
+/// Classic: the SCS-capable render allocator's UMA pool, then its freelist, in its 256 MiB window
+/// after the PB heap window (stock `client::scs_render_pool(0)`, g16/hw.rs:1384-1400).
+const CLASSIC_SCS_RENDER_POOL_GVA: u64 = 0x70_d000_0000;
+/// Its list and auxiliary records, past the render pair's own in the pair's interval, at their
+/// offsets from its state (stock `client::scs_render_records(0)`, g16/hw.rs:1376-1381, 1402-1404).
+const CLASSIC_SCS_RENDER_RECORDS_GVA: u64 = R_POOL_GVA + 0x210_0000;
+const R_LIST_OFF: u64 = R_LIST_GVA - R_STATE_GVA;
+const R_AUX_OFF: u64 = R_AUX_GVA - R_STATE_GVA;
+const _: () = assert!(
+    R_LIST_OFF == 0x2_0000
+        && R_AUX_OFF == 0x3_0000
+        && CLASSIC_SCS_RENDER_POOL_GVA == PB_HEAP_GVA + 0x1000_0000
+        && CLASSIC_SCS_RENDER_POOL_GVA + crate::rt::classic::POOL_WINDOW <= DEFAULT_KERNEL_HOLE_END
+        && CLASSIC_SCS_RENDER_RECORDS_GVA > R_PB_PAGES_GVA + 0x8000
+        && CLASSIC_SCS_RENDER_RECORDS_GVA + R_AUX_OFF + PAGE_SIZE as u64 <= R_PASS_BASE_GVA
+);
+
+/// Every client-VM range of a Classic SCS render allocator with a pool of `seeds`, in the order
+/// `ensure_classic_scs_render` maps them: pool, freelist, list and auxiliary record.
+pub(crate) const fn classic_scs_render_ranges(seeds: u32) -> [(u64, u64); 4] {
+    let pool_bytes = seeds as u64 * crate::rt::classic::SEED_BYTES;
+    let r = CLASSIC_SCS_RENDER_RECORDS_GVA;
+    [
+        (CLASSIC_SCS_RENDER_POOL_GVA, pool_bytes),
+        (
+            CLASSIC_SCS_RENDER_POOL_GVA + pool_bytes,
+            crate::rt::classic::freelist_bytes(seeds),
+        ),
+        (r + R_LIST_OFF, COMPUTE_LIST_BYTES as u64),
+        (r + R_AUX_OFF, PAGE_SIZE as u64),
+    ]
+}
+
+/// A VM's Classic SCS-capable render allocator (stock `ScsPools`, a render arena's `scs`,
+/// g16/resources.rs:1677-1690, 1743-1766; `Allocator::new_at` with `Placement::Scs`,
+/// g16/pools.rs:271-379): renders with scratch run on it in place of their pair's own UMA pool,
+/// with the pair's PB slot, heap and UMA slot. Made on the backlog worker at the VM's first such
+/// render, sized for its queue's reservation, and kept until the VM goes, as stock keeps it with
+/// the arena; it never grows (E2BIG).
+pub(crate) struct ClassicScsRender {
+    /// Its pages, counted against the device memory budget as user BOs are.
+    _charge: gem::MemReservation,
+    seeds: u32,
+    fw: Arc<ClassicScsFw>,
+    aux_fw: FwObj,
+    pool: PinnedPages,
+    freelist: PinnedPages,
+    page_list: PinnedPages,
+    /// Commands published on it: the counter firmware reads.
+    submitted: u64,
+    /// The pair (`parameter_id`) its manager names, once written (`prepare_classic_scs_render`).
+    param: Option<u32>,
 }
 
 /// A user mapping of `size` bytes at the VA `Mappings` keys it by.
@@ -939,6 +1128,19 @@ pub(crate) struct Vm {
     /// Set once `classic_compute_state` holds the VM's compute pool, mapped: a KICK checks it
     /// without the lock a first compute's allocation holds (`classic_compute_ready`).
     classic_compute_mapped: AtomicBool,
+    /// Classic: the VM's SCS-capable compute units (`ensure_classic_scs`).
+    #[pin]
+    classic_scs: Mutex<Option<KBox<VmClassicScs>>>,
+    /// The seeds of `classic_scs`'s pools once made and mapped, else 0: a KICK checks it without
+    /// the lock their allocation holds (`classic_scs_seeds`).
+    classic_scs_seeds: AtomicU32,
+    /// Classic: the VM's SCS-capable render allocator (`ensure_classic_scs_render`).
+    #[pin]
+    classic_scs_render: Mutex<Option<KBox<ClassicScsRender>>>,
+    /// Its seeds once made and mapped, else 0, and the pair its manager names, else `u32::MAX`
+    /// (`classic_scs_render_ready`).
+    classic_scs_render_seeds: AtomicU32,
+    classic_scs_render_param: AtomicU32,
     #[pin]
     pub(crate) classic_render_pipe: Mutex<Option<VmClassicRenderState>>,
     /// Set, under `classic_render_pipe`, while a backlog worker prepares the pair without that
@@ -1057,6 +1259,11 @@ impl Vm {
                 )),
                 classic_compute_state <- new_mutex!(None),
                 classic_compute_mapped: AtomicBool::new(false),
+                classic_scs <- new_mutex!(None),
+                classic_scs_seeds: AtomicU32::new(0),
+                classic_scs_render <- new_mutex!(None),
+                classic_scs_render_seeds: AtomicU32::new(0),
+                classic_scs_render_param: AtomicU32::new(u32::MAX),
                 classic_render_pipe <- new_mutex!(None),
                 classic_render_preparing: AtomicBool::new(false),
                 classic_render_prep <- new_mutex!(()),
@@ -2234,6 +2441,390 @@ impl Vm {
         })
     }
 
+    /// The seeds of the VM's Classic SCS-capable pools once made and mapped
+    /// (`ensure_classic_scs`), else 0: until then a KICK keeps a command with scratch, and the
+    /// rest of the KICK, for the backlog worker, which makes them.
+    pub(crate) fn classic_scs_seeds(&self) -> u32 {
+        self.classic_scs_seeds.load(Ordering::Acquire)
+    }
+
+    /// Make the VM's Classic SCS-capable compute units with pools of `seeds`, and map them, on
+    /// the backlog worker, unless the VM has them: stock makes them at the VM's first job with
+    /// scratch (`ComputeUnitSet::new_scs`, g16/resources.rs:1157-1190, 2626-2645), on its
+    /// first two healthy compute ledger indices (`pick_scs_compute_slots`, 1352-1388), whose
+    /// UMA slots are 1 and 2. A pool of 190 MiB on an 18-core M3 Pro is allocated, seeded and
+    /// mapped here, which a KICK never does.
+    pub(crate) fn ensure_classic_scs(
+        &self,
+        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
+        fw: &Arc<Firmware>,
+        seeds: u32,
+    ) -> Result {
+        use crate::rt::classic;
+        let mut guard = self.classic_scs.lock();
+        if guard.is_some() {
+            return Ok(());
+        }
+        /* Stock `Placement::check` (g16/slots.rs:184-200). */
+        if seeds <= classic::BASE_SEEDS
+            || seeds % classic::SEEDS_PER_ROW != 0
+            || seeds > classic::MAX_SCS_SEEDS
+        {
+            return Err(E2BIG);
+        }
+        let pool_bytes = usize::try_from(u64::from(seeds) * classic::SEED_BYTES)?;
+        let freelist_bytes = usize::try_from(classic::freelist_bytes(seeds))?;
+        let unit_bytes = pool_bytes
+            + freelist_bytes
+            + COMPUTE_LIST_BYTES
+            + COMPUTE_PREEMPT_BYTES
+            + COMPUTE_CTX_STORE_BYTES;
+        /* A kernel object: counted towards the device's limit, never refused (`gem::Ledger`). */
+        let charge = ddev.registration_data_with(|reg| {
+            gem::MemReservation::kernel(&reg.ledger, (unit_bytes * CLASSIC_SCS_UNITS) as u64)
+        });
+        let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
+        let dev = bound_dev.as_raw();
+        let mut units = KVec::with_capacity(CLASSIC_SCS_UNITS, GFP_KERNEL)?;
+        for k in 0..CLASSIC_SCS_UNITS {
+            let [(pool_gva, _), (state_gva, _), (list_gva, _), ..] = classic_scs_ranges(k, seeds);
+            let pool = PinnedPages::new(dev, pool_bytes)?;
+            let freelist = PinnedPages::new(dev, freelist_bytes)?;
+            let page_list = PinnedPages::new(dev, COMPUTE_LIST_BYTES)?;
+            let preempt = PinnedPages::new(dev, COMPUTE_PREEMPT_BYTES)?;
+            let context_store = PinnedPages::new(dev, COMPUTE_CTX_STORE_BYTES)?;
+            Self::seed_uma_pool(&freelist, &page_list, pool_gva, seeds)?;
+            /* Write-combined, as stock's unit records and UMA page (g16/slots.rs:306-313). */
+            let aux_fw = fw.alloc_fw_obj_wc_nosync(COMPUTE_AUX_BYTES, true)?;
+            let page = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
+            let its_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
+            fw.sync_and_tlbi_fw();
+            // SAFETY: `page.cpu` is a whole page of coherent DMA memory nothing else uses yet.
+            unsafe {
+                encode_classic_compute_uma_manager(
+                    core::slice::from_raw_parts_mut(page.cpu, 0xa0),
+                    page.gpu_va,
+                    1 + k as u32,
+                    state_gva,
+                    list_gva,
+                    page.gpu_va + SCS_COUNTER_OFF as u64,
+                    seeds,
+                    classic::freelist_records(seeds),
+                );
+            }
+            page.clean_range(0, 0x200);
+            aux_fw.clean_all();
+            its_fw.clean_all();
+            units.push(
+                ClassicScsUnit {
+                    fw: Arc::new(ClassicScsFw { page }, GFP_KERNEL)?,
+                    its_fw,
+                    aux_fw,
+                    pool,
+                    freelist,
+                    page_list,
+                    preempt,
+                    context_store,
+                    submitted: 0,
+                },
+                GFP_KERNEL,
+            )?;
+        }
+        /* Box the set before mapping it, so nothing can fail between the mapping and handing
+         * it to this VM. */
+        let set = KBox::new(
+            VmClassicScs {
+                _charge: charge,
+                seeds,
+                units,
+                next: 0,
+            },
+            GFP_KERNEL,
+        )?;
+        let map_res: Result<u32> = (|| {
+            let mut g = self.inner.lock();
+            for (k, u) in set.units.iter().enumerate() {
+                for (&range, pages) in classic_scs_ranges(k, seeds).iter().zip([
+                    u.pool.pages(),
+                    u.freelist.pages(),
+                    u.page_list.pages(),
+                    u.preempt.pages(),
+                    u.context_store.pages(),
+                    u.aux_fw.pages.as_slice(),
+                ]) {
+                    Self::map_within(&mut g.pt, range, range.0, pages)?;
+                }
+            }
+            Ok(g.binding.asid())
+        })();
+        match map_res {
+            Ok(asid) => self.tlbi_bound(asid),
+            Err(e) => {
+                /* Unmap (with TLBI) before `set` frees the pages. */
+                self.unmap_classic_scs(seeds);
+                return Err(e);
+            }
+        }
+        *guard = Some(set);
+        self.classic_scs_seeds.store(seeds, Ordering::Release);
+        Ok(())
+    }
+
+    /// Unmap every client range of the VM's Classic SCS units with pools of `seeds`.
+    fn unmap_classic_scs(&self, seeds: u32) {
+        let mut ranges = [(0u64, 0u64); 6 * CLASSIC_SCS_UNITS];
+        for (k, chunk) in ranges.chunks_mut(6).enumerate() {
+            chunk.copy_from_slice(&classic_scs_ranges(k, seeds));
+        }
+        self.unmap_internal_ranges(&ranges);
+    }
+
+    /// The SCS unit a Classic command with scratch, or of a KICK with one, runs on next, its
+    /// counter advanced by one right before publication, as `commit_classic_compute_pool` does
+    /// for the VM's base pool: its wire references, its pools' seeds and its manager page, which
+    /// firmware's UMA manager table then names (`Firmware::classic_scs_bind`). The VM's units
+    /// take the commands in turn, as stock's take its flights (g16/engine.rs:3887-3901).
+    pub(crate) fn commit_classic_scs(
+        &self,
+    ) -> Result<(ClassicComputePoolRefs, u32, usize, Arc<ClassicScsFw>)> {
+        let mut guard = self.classic_scs.lock();
+        let set = (*guard).as_mut().ok_or(ENODEV)?;
+        let seeds = set.seeds;
+        let k = set.next % CLASSIC_SCS_UNITS;
+        set.next = (k + 1) % CLASSIC_SCS_UNITS;
+        let u = set.units.get_mut(k).ok_or(ENODEV)?;
+        u.submitted = u.submitted.wrapping_add(1);
+        /* Write-combined: ordered with the work by the kick's barrier before it publishes, as
+         * the base pool's counter. */
+        // SAFETY: the counter lies inside the manager page, written only under this lock.
+        unsafe {
+            core::ptr::write_volatile(
+                u.fw.page.cpu.add(SCS_COUNTER_OFF).cast::<u64>(),
+                u.submitted.to_le(),
+            );
+        }
+        let [_, (state_gva, _), (list_gva, _), (preempt_gva, _), (ctx_gva, _), (aux_gva, _)] =
+            classic_scs_ranges(k, seeds);
+        Ok((
+            ClassicComputePoolRefs {
+                pool_state_gva: state_gva,
+                page_list_gva: list_gva,
+                preempt_gva,
+                aux_gva,
+                context_store_gva: ctx_gva,
+                aux_fw: u.aux_fw.gpu_va,
+                descriptor_fw: u.fw.page.gpu_va,
+                counter_fw: u.fw.page.gpu_va + SCS_COUNTER_OFF as u64,
+                its_fw: u.its_fw.gpu_va,
+                uma_slot: 1 + k as u32,
+            },
+            seeds,
+            k,
+            u.fw.clone(),
+        ))
+    }
+
+    /// Seed a UMA pool of `seeds` at `pool_gva`: its freelist's first `seeds` records and its
+    /// page list's rows, a few KiB at a time (`classic_uma_qword`), as `seed_uma_tables` does
+    /// for a base pool. Both objects are zeroed when allocated: what follows stays zero.
+    pub(crate) fn seed_uma_pool(
+        state: &PinnedPages,
+        list: &PinnedPages,
+        pool_gva: u64,
+        seeds: u32,
+    ) -> Result {
+        const CHUNK: usize = 0x1000;
+        let rows = (seeds / crate::rt::classic::SEEDS_PER_ROW) as usize;
+        let mut chunk: KVec<u8> = KVec::with_capacity(CHUNK, GFP_KERNEL)?;
+        chunk.resize(CHUNK, 0, GFP_KERNEL)?;
+        for (mem, bytes, is_list) in [
+            (state, seeds as usize * 8, false),
+            (list, rows * crate::rt::classic::ROW_STRIDE as usize, true),
+        ] {
+            if bytes > mem.size() {
+                return Err(EINVAL);
+            }
+            let mut at = 0usize;
+            while at < bytes {
+                let n = (bytes - at).min(CHUNK);
+                for i in 0..n / 8 {
+                    put_u64(
+                        &mut chunk,
+                        i * 8,
+                        classic_uma_qword(is_list, at / 8 + i, pool_gva, seeds),
+                    );
+                }
+                mem.write(at, &chunk[..n])?;
+                at += n;
+            }
+        }
+        Ok(())
+    }
+
+    /// The seeds of the VM's SCS-capable render allocator once made and mapped, else 0.
+    pub(crate) fn classic_scs_render_seeds(&self) -> u32 {
+        self.classic_scs_render_seeds.load(Ordering::Acquire)
+    }
+
+    /// Whether the VM's SCS-capable render allocator serves a render needing `needed` seeds on
+    /// the pair `param`: `Ok(true)` when made, large enough and written for that pair;
+    /// `Ok(false)` while the backlog worker is to make or write it (`ensure_classic_scs_render`,
+    /// `prepare_classic_scs_render`); E2BIG when made smaller, as stock refuses it once the
+    /// hardware may hold it (`RenderArena::ensure_scs`, g16/resources.rs:1743-1754).
+    pub(crate) fn classic_scs_render_ready(&self, needed: u32, param: u32) -> Result<bool> {
+        let seeds = self.classic_scs_render_seeds.load(Ordering::Acquire);
+        if seeds != 0 && seeds < needed {
+            return Err(E2BIG);
+        }
+        Ok(seeds != 0 && self.classic_scs_render_param.load(Ordering::Acquire) == param)
+    }
+
+    /// Make the VM's SCS-capable render allocator with a pool of `seeds`, seeded and mapped, on
+    /// the backlog worker, unless the VM has it (stock `RenderArena::ensure_scs`,
+    /// g16/resources.rs:1743-1766, at the VM's first render with scratch, 2689-2695).
+    pub(crate) fn ensure_classic_scs_render(
+        &self,
+        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
+        fw: &Arc<Firmware>,
+        seeds: u32,
+    ) -> Result {
+        use crate::rt::classic;
+        let mut guard = self.classic_scs_render.lock();
+        if guard.is_some() {
+            return Ok(());
+        }
+        if seeds <= classic::BASE_SEEDS
+            || seeds % classic::SEEDS_PER_ROW != 0
+            || seeds > classic::MAX_SCS_SEEDS
+        {
+            return Err(E2BIG);
+        }
+        let [(pool_gva, pool_bytes), (_, freelist_bytes), ..] = classic_scs_render_ranges(seeds);
+        let pool_bytes = usize::try_from(pool_bytes)?;
+        let freelist_bytes = usize::try_from(freelist_bytes)?;
+        let charge = ddev.registration_data_with(|reg| {
+            gem::MemReservation::kernel(
+                &reg.ledger,
+                (pool_bytes + freelist_bytes + COMPUTE_LIST_BYTES) as u64,
+            )
+        });
+        let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
+        let dev = bound_dev.as_raw();
+        let pool = PinnedPages::new(dev, pool_bytes)?;
+        let freelist = PinnedPages::new(dev, freelist_bytes)?;
+        let page_list = PinnedPages::new(dev, COMPUTE_LIST_BYTES)?;
+        Self::seed_uma_pool(&freelist, &page_list, pool_gva, seeds)?;
+        let aux_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, true)?;
+        let page = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
+        fw.sync_and_tlbi_fw();
+        aux_fw.clean_all();
+        let set = KBox::new(
+            ClassicScsRender {
+                _charge: charge,
+                seeds,
+                fw: Arc::new(ClassicScsFw { page }, GFP_KERNEL)?,
+                aux_fw,
+                pool,
+                freelist,
+                page_list,
+                submitted: 0,
+                param: None,
+            },
+            GFP_KERNEL,
+        )?;
+        let ranges = classic_scs_render_ranges(seeds);
+        let map_res: Result<u32> = (|| {
+            let mut g = self.inner.lock();
+            for (&range, pages) in ranges.iter().zip([
+                set.pool.pages(),
+                set.freelist.pages(),
+                set.page_list.pages(),
+                set.aux_fw.pages.as_slice(),
+            ]) {
+                Self::map_within(&mut g.pt, range, range.0, pages)?;
+            }
+            Ok(g.binding.asid())
+        })();
+        match map_res {
+            Ok(asid) => self.tlbi_bound(asid),
+            Err(e) => {
+                /* Unmap (with TLBI) before `set` frees the pages. */
+                self.unmap_internal_ranges(&ranges);
+                return Err(e);
+            }
+        }
+        *guard = Some(set);
+        self.classic_scs_render_seeds
+            .store(seeds, Ordering::Release);
+        Ok(())
+    }
+
+    /// Write the VM's SCS-capable render allocator's manager for the pair `param` (UMA slot
+    /// 33 + `param`, the pair's own), on the backlog worker: as stock's allocator is made for
+    /// its PB slot (`uma_manager_image`, g16/pools.rs:352-364). A VM keeps its pair while it
+    /// has queues; after a new lease the allocator, idle since its last pair drained, is written
+    /// again with its pool seeded afresh (stock `reseed_uma_pool`, g16/slots.rs:258-268).
+    pub(crate) fn prepare_classic_scs_render(&self, param: u32) -> Result {
+        use crate::rt::classic;
+        let mut guard = self.classic_scs_render.lock();
+        let set = (*guard).as_mut().ok_or(ENODEV)?;
+        if set.param == Some(param) {
+            return Ok(());
+        }
+        let [(pool_gva, _), (state_gva, _), (list_gva, _), _] =
+            classic_scs_render_ranges(set.seeds);
+        if set.param.is_some() {
+            Self::seed_uma_pool(&set.freelist, &set.page_list, pool_gva, set.seeds)?;
+            let last = (classic::freelist_records(set.seeds) as usize - 1) * 8;
+            set.freelist.zero(last & !(PAGE_SIZE - 1), PAGE_SIZE)?;
+        }
+        // SAFETY: `page` and `aux_fw` are whole pages of coherent DMA memory no command uses:
+        // the allocator is idle.
+        unsafe {
+            let d = core::slice::from_raw_parts_mut(set.fw.page.cpu, PAGE_SIZE);
+            d.fill(0);
+            encode_classic_compute_uma_manager(
+                d,
+                set.fw.page.gpu_va,
+                33 + param,
+                state_gva,
+                list_gva,
+                set.fw.page.gpu_va + SCS_COUNTER_OFF as u64,
+                set.seeds,
+                classic::freelist_records(set.seeds),
+            );
+            /* A render manager: no compute exclusion (stock `uma_manager_image`). */
+            put_u32(d, 0x5c, 0);
+            core::ptr::write_bytes(set.aux_fw.cpu, 0, PAGE_SIZE);
+        }
+        set.fw.page.clean_all();
+        set.aux_fw.clean_all();
+        set.submitted = 0;
+        set.param = Some(param);
+        self.classic_scs_render_param
+            .store(param, Ordering::Release);
+        Ok(())
+    }
+
+    /// The VM's SCS-capable render allocator, for a render's acquire under the pair's lock
+    /// (`classic_render_acquire`).
+    pub(crate) fn lock_classic_scs_render(&self) -> MutexGuard<'_, Option<KBox<ClassicScsRender>>> {
+        self.classic_scs_render.lock()
+    }
+
+    /// The commands published on the VM's SCS-capable render allocator (0 without one).
+    pub(crate) fn classic_scs_render_submitted(&self) -> u64 {
+        self.classic_scs_render
+            .lock()
+            .as_ref()
+            .map_or(0, |set| set.submitted)
+    }
+
+    /// The manager page of an SCS-capable render allocator, which firmware's table then names.
+    pub(crate) fn classic_scs_render_page(set: &ClassicScsRender) -> Arc<ClassicScsFw> {
+        set.fw.clone()
+    }
+
     /// Take this VM's render-pair claim (`QuotaKind::ClassicRenderPair`) in a KICK that keeps a
     /// render for the backlog worker, which leases the pair: the claim counts against the
     /// calling process, which the worker is not. Nothing when the VM holds its pair or such a
@@ -2669,19 +3260,23 @@ impl Vm {
 
     /// Whether the next render of `vm_id` on pair pool `rp`, prepared for reset generation
     /// `prepared_rgen`, initializes the pair's parameter buffer (`InitBM`), as
-    /// `classic_render_acquire` will decide. The caller holds the pair's lock
-    /// (`lock_classic_render`), so the decision holds until that render is published.
+    /// `classic_render_acquire` will decide: on the VM's SCS-capable allocator by its counter
+    /// (`scs_submitted`), and always when it is of the other kind than the pair's last render
+    /// (`mode_changed`). The caller holds the pair's lock (`lock_classic_render`), so the decision
+    /// holds until that render is published.
     pub(crate) fn classic_render_initbm(
         rp: &ClassicRenderPool,
         vm_id: u32,
         prepared_rgen: u64,
+        mode_changed: bool,
+        scs_submitted: Option<u64>,
     ) -> bool {
         classic_initbm(
-            rp.uma_submitted.load(Ordering::Relaxed),
+            scs_submitted.unwrap_or_else(|| rp.uma_submitted.load(Ordering::Relaxed)),
             rp.last_reset_gen.load(Ordering::Acquire) != prepared_rgen,
             rp.last_vm_id.load(Ordering::Acquire),
             vm_id,
-        )
+        ) || mode_changed
     }
 
     /// Advance this pair's device-lifetime Classic 27.2 Render UMA counter and select the next pass slot.
@@ -2691,19 +3286,37 @@ impl Vm {
     /// different VM takes over this render pipe pair (`vm_id` change). Cross-VM scrubbing and the
     /// allocator rewrite already happened in `ensure_classic_render_ready`, before the pair was
     /// mapped into this VM; that rewrite also sets `uma_submitted` back to 0.
+    ///
+    /// A render on the VM's SCS-capable allocator (`scs`) takes its manager, counter and
+    /// auxiliary record in place of the pair's own; a render of the other kind than the pair's
+    /// last (`mode_changed`, the pair drained) starts a new InitBM epoch too, as stock binds a
+    /// fresh epoch for it (`reusable_mode`, g16/pools.rs:1098-1108).
     #[inline]
     pub(crate) fn classic_render_acquire(
         rp: &ClassicRenderPool,
         vm_id: u32,
         rslot: usize,
         prepared_rgen: u64,
+        mode_changed: bool,
+        mut scs: Option<&mut ClassicScsRender>,
     ) -> (ClassicRenderAcquire, bool) {
         let reset_changed =
             rp.last_reset_gen.swap(prepared_rgen, Ordering::AcqRel) != prepared_rgen;
         let prev_vm = rp.last_vm_id.swap(vm_id, Ordering::AcqRel);
-        let prev = rp.uma_submitted.fetch_add(2, Ordering::Relaxed);
+        let (prev, counter) = match scs.as_deref_mut() {
+            Some(s) => {
+                let prev = s.submitted;
+                s.submitted = prev + 2;
+                // SAFETY: the counter lies inside the manager page.
+                (prev, unsafe { s.fw.page.cpu.add(SCS_COUNTER_OFF) })
+            }
+            None => (
+                rp.uma_submitted.fetch_add(2, Ordering::Relaxed),
+                rp.uma_submitted_fw.cpu,
+            ),
+        };
         let sub = prev + 2;
-        let init_buffer = classic_initbm(prev, reset_changed, prev_vm, vm_id);
+        let init_buffer = classic_initbm(prev, reset_changed, prev_vm, vm_id) || mode_changed;
         if init_buffer {
             /* Reset uncached PB block-ring & counter before InitBM (`pb_mgr_fw` and `uma_desc_fw`
              * are only rewritten, with everything they describe, by
@@ -2721,18 +3334,27 @@ impl Vm {
         }
         /* Write-combined, as these PB and UMA records: ordered by the kick's barrier before it
          * publishes (stock g16/pools.rs:445, 1900-1902). */
-        // SAFETY: `uma_submitted_fw.cpu` is a 16 KiB page, serialized by `classic_render_pipe`.
+        // SAFETY: `counter` is the 8-byte counter of a manager page, serialized by
+        // `classic_render_pipe`.
         unsafe {
-            core::ptr::write_volatile(rp.uma_submitted_fw.cpu.cast::<u64>(), sub.to_le());
+            core::ptr::write_volatile(counter.cast::<u64>(), sub.to_le());
         }
+        let (uma_mgr_fw, aux_fw, uma_gpu) = match scs {
+            Some(s) => (
+                s.fw.page.gpu_va,
+                s.aux_fw.gpu_va,
+                CLASSIC_SCS_RENDER_RECORDS_GVA + R_AUX_OFF,
+            ),
+            None => (rp.uma_desc_fw.gpu_va, rp.uma_aux_fw.gpu_va, R_AUX_GVA),
+        };
 
         let sidx = rslot % CLASSIC_RENDER_SLOTS;
         let sl = &rp.slots[sidx];
         (
             ClassicRenderAcquire {
-                uma_mgr_fw: rp.uma_desc_fw.gpu_va,
-                uma_aux_fw: [rp.uma_aux_fw.gpu_va + 0x100, rp.uma_aux_fw.gpu_va + 0x200],
-                uma_gpu: R_AUX_GVA,
+                uma_mgr_fw,
+                uma_aux_fw: [aux_fw + 0x100, aux_fw + 0x200],
+                uma_gpu,
                 pb_mgr_fw: rp.pb_mgr_fw.gpu_va,
                 pb_init_blocks: PB_HEAP_BLOCKS,
                 parameter_id: rp.parameter_id,
@@ -3088,6 +3710,12 @@ impl PinnedDrop for Vm {
         }
         if let Some(_comp) = self.classic_compute_state.lock().take() {
             self.unmap_internal_ranges(&CLASSIC_COMPUTE_CLIENT_RANGES);
+        }
+        if let Some(scs) = self.classic_scs.lock().take() {
+            self.unmap_classic_scs(scs.seeds);
+        }
+        if let Some(scs) = self.classic_scs_render.lock().take() {
+            self.unmap_internal_ranges(&classic_scs_render_ranges(scs.seeds));
         }
         crate::shim::vma_revoke(self.status_bo.as_raw(), self.owner_file);
         let asid = self.inner.lock().binding.asid();

@@ -2,7 +2,7 @@
 /*
  * Copyright (C) Aurora Silicon Contributors
  *
- * Aurora GPU UAPI 3 (DRM driver "aurora-agx" 3.1) — clean-slate Apple Silicon AGX DRM UAPI.
+ * Aurora GPU UAPI 3 (DRM driver "aurora-agx" 3.2) — clean-slate Apple Silicon AGX DRM UAPI.
  *
  * Design invariants (always-on, never feature-negotiated):
  * - Async shared-memory submission rings mapped per queue (zero payload copy_from_user).
@@ -104,6 +104,18 @@ enum drm_aurora_cap_flags {
  * renders of a queue that run on different render pairs by them. Without this
  * bit, the sub-block is refused with EOPNOTSUPP.
  *
+ * DRM_AURORA_FEAT_COMPUTE_RAY_QUERY: DRM_AURORA_PKT_COMPUTE packets accept one
+ * DRM_AURORA_SUB_RAY_QUERY sub-block holding one struct drm_aurora_ray_query:
+ * the dispatch's shader-context scratch and intersection tables (stock's
+ * drm_asahi_cmd_compute scs_layout and the fields after prior_cdm). Without
+ * this bit, the sub-block is refused with EOPNOTSUPP.
+ *
+ * DRM_AURORA_FEAT_RENDER_RAY_QUERY: DRM_AURORA_PKT_RENDER packets accept one
+ * DRM_AURORA_SUB_RAY_QUERY sub-block holding two struct drm_aurora_ray_query,
+ * the vertex and the fragment stage (stock's drm_asahi_cmd_render ray_query),
+ * and QUEUE_CREATE accepts render_scs_layout. Only reported with
+ * DRM_AURORA_FEAT_COMPUTE_RAY_QUERY (stock's DRM_ASAHI_FEATURE_RENDER_RAY_QUERY).
+ *
  * DRM_AURORA_FEAT_COMPUTE_MULTI_CHANNEL: independent compute packets on
  * one queue can run on different firmware channels. A compute dependency
  * on earlier dispatches must be explicit, including for end timestamps.
@@ -118,6 +130,8 @@ enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_RENDER_RESOURCES_V2		= 1ULL << 6,
 	DRM_AURORA_FEAT_TASK_MESH_STORAGE		= 1ULL << 7,
 	DRM_AURORA_FEAT_RENDER_ATTACHMENTS		= 1ULL << 8,
+	DRM_AURORA_FEAT_COMPUTE_RAY_QUERY		= 1ULL << 9,
+	DRM_AURORA_FEAT_RENDER_RAY_QUERY		= 1ULL << 10,
 	DRM_AURORA_FEAT_COMPUTE_MULTI_CHANNEL		= 1ULL << 12,
 };
 
@@ -347,8 +361,12 @@ struct drm_aurora_queue_create {
 	__u32 queue_id;			/* Output: queue ID */
 	__u64 ring_mmap_offset;		/* Output: RW mmap offset for submit ring */
 	__u64 progress_mmap_offset;	/* Output: RO mmap offset for progress page */
-	/* Vertex and fragment ray-query scratch layouts. Both must be zero
-	 * on this driver. DRM zero-extends the previous 48-byte request.
+	/*
+	 * With DRM_AURORA_FEAT_RENDER_RAY_QUERY: the largest shader-context scratch
+	 * layouts (struct drm_aurora_ray_query scs_layout) of the vertex and fragment
+	 * stages of the queue's renders, which size its render pool; 0 for a stage
+	 * without ray queries. A render whose stages need more is refused with
+	 * EINVAL. Zero otherwise; a shorter (older) struct reads both as zero.
 	 */
 	__u64 render_scs_layout[2];
 };
@@ -421,6 +439,7 @@ enum drm_aurora_sub_type {
 	DRM_AURORA_SUB_TIMESTAMPS	= 2, /* Direct GPU BO VA timestamp writes */
 	DRM_AURORA_SUB_RENDER_PROGRAMS_V2 = 3, /* M5 render program storage, version 2 */
 	DRM_AURORA_SUB_ATTACHMENTS	= 4, /* Ranges a render's tile stores may write */
+	DRM_AURORA_SUB_RAY_QUERY	= 5, /* Ray-query scratch and intersection tables */
 };
 
 struct drm_aurora_sub_hdr {
@@ -523,8 +542,9 @@ struct drm_aurora_pkt_render {
 /*
  * Compute flags each tier takes; any other is refused with EINVAL: USES_MATRIX and
  * VISIBLE_COMPLETION on HAL300, AS_BUILD on Classic and HAL200, NO_QUERY_ACCESS on every
- * tier. The driver puts no time
- * limit on a command, so an acceleration-structure build runs as long as it needs.
+ * tier. A command that builds acceleration structures (AS_BUILD) or traces rays
+ * (DRM_AURORA_SUB_RAY_QUERY) gets a longer execution allowance from the GPU
+ * watchdog, about ten seconds, and so do the commands submitted with it.
  */
 enum drm_aurora_compute_flags {
 	DRM_AURORA_COMPUTE_USES_MATRIX		= 1U << 0,
@@ -673,6 +693,41 @@ struct drm_aurora_attachment {
 	__u64 size;			/* Bytes, non-zero; pointer + size does not wrap */
 	__u32 pad;			/* MBZ */
 	__u32 flags;			/* MBZ */
+};
+
+/*
+ * DRM_AURORA_SUB_RAY_QUERY payload: struct drm_aurora_ray_query entries, the
+ * sub-block header's count long: 1 on a DRM_AURORA_PKT_COMPUTE packet of a
+ * device reporting DRM_AURORA_FEAT_COMPUTE_RAY_QUERY, 2 (vertex, then
+ * fragment) on a DRM_AURORA_PKT_RENDER packet of a device reporting
+ * DRM_AURORA_FEAT_RENDER_RAY_QUERY. At most one per packet; it describes that
+ * packet only. An all-zero entry runs no ray queries. Malformed values are
+ * refused with EINVAL; the sub-block on any other packet type or device is
+ * refused with EOPNOTSUPP.
+ */
+
+/**
+ * struct drm_aurora_ray_query - Ray-query state of a dispatch or render stage.
+ *
+ * Mirrors struct drm_asahi_render_ray_query_stage. A compute dispatch's is
+ * stock's drm_asahi_cmd_compute scs_layout followed by the 48 bytes after its
+ * prior_cdm (auxiliary is cdm_auxiliary_allocation, pad is reserved).
+ */
+struct drm_aurora_ray_query {
+	/* Packed shader-context scratch layout: stack depth (bits 0:15), levels
+	 * (16:23), cliques (24:31), user bytes (32:47), driver bytes (48:63). */
+	__u64 scs_layout;
+	/* HAL300 compute: per-USC pages of the scratch's auxiliary storage, 0 or
+	 * 8..32. Render stage: the intersection table's auxiliary word, 0 or 8..32.
+	 * Zero otherwise. */
+	__u32 auxiliary;
+	__u32 pad;			/* MBZ */
+	__u64 intersection_pool;	/* 16 KiB aligned GPU VA of the table pool, 0 = none */
+	__u64 intersection_pool_bytes;	/* Multiple of 16 KiB */
+	__u32 intersection_first;	/* First 128-byte entry */
+	__u32 intersection_count;	/* Entries, less than 2^18 */
+	__u64 intersection_default_program;
+	__u64 intersection_default_control;
 };
 
 /* =========================================================================
