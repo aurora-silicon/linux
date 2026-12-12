@@ -354,6 +354,97 @@ def check_t6040_wake(root, boards):
     return errors
 
 
+# The hardware supplies locations. The driver chooses this column order
+# to shut down children before their parents.
+ATC_COLUMNS = ('CIO_USB', 'CIO_PCIE', 'CIO', 'PCIE', 'COMMON')
+CPU_TABLES = ('t6040_cluster_first_bit', 't6040_cpu_start_first_bit', 't6040_cluster_slots', 'slots')
+
+
+def cpu_slots(tree):
+    """Full restore layout. A harvested live tree may leave holes in cpu-id."""
+    cpus = adt_child(tree, 'cpus')
+    if not cpus or not cpus[1]:
+        raise ValueError('no CPU slots')
+    records = []
+    for props, _ in cpus[1]:
+        cluster, core, cpu, reg = (struct.unpack('<I', props[k])[0] for k in
+                                   ('cluster-id', 'cluster-core-id', 'cpu-id', 'reg'))
+        mask = struct.unpack('<III', props['function-enable_core'])[2]
+        if cpu >= 32 or mask != 1 << cpu or reg != (cluster << 8 | core):
+            raise ValueError(f'inconsistent CPU start bit or register for CPU {cpu}')
+        records.append((cluster, core, cpu))
+    slots = []
+    for index, (cluster, core, cpu) in enumerate(sorted(records)):
+        if cluster == len(slots):
+            slots.append(0)
+        if cluster >= len(slots) or slots[cluster] != core or cpu != index:
+            raise ValueError(f'non-contiguous restore CPU slots at CPU {cpu}')
+        slots[cluster] += 1
+    return slots
+
+
+def atc_words(pmgr):
+    """Each port has five managed words in the SOC bank. Ignore MiniPMGR."""
+    ports = {}
+    seen = set()
+    for flags, block, offset, _, name in devices2(pmgr):
+        m = re.fullmatch(r'ATC(\d+)_(\w+)', name)
+        if not m or m[2] not in ATC_COLUMNS:
+            continue
+        row = ports.setdefault(int(m[1]), {})
+        if flags & 0x10 or block or offset > 0xffff or offset in seen or m[2] in row:
+            raise ValueError(f'invalid SOC word for {name}')
+        seen.add(offset)
+        row[m[2]] = offset
+    if not ports or set(ports) != set(range(len(ports))):
+        raise ValueError('missing SOC ATC ports')
+    if any(set(row) != set(ATC_COLUMNS) for row in ports.values()):
+        raise ValueError('incomplete SOC ATC port')
+    return [[ports[i][col] for col in ATC_COLUMNS] for i in range(len(ports))]
+
+
+def check_t6040_topology(root, boards):
+    text = _dt.strip_comments((root / SOC / 'sleep-t6040.h').read_text())
+    try:
+        # The validity check has its own function-local slots array.
+        valid = re.search(r'static bool t6040_sleep_cpu_valid\(u64 mpidr\)\s*\{', text)
+        if not valid:
+            return ['missing t6040_sleep_cpu_valid']
+        body = _dt.block(text, valid.end() - 1)
+        cpu = {k: array(body if k == 'slots' else text, k, ctype='u8') for k in CPU_TABLES}
+        table = re.findall(
+            r'static const u16 t6040_atc_words\[(\d+)\]\[(\d+)\]\s*=\s*\{(.*?)\};', text, re.S)
+        if len(table) != 1:
+            return ['expected one t6040_atc_words initializer']
+        rows, cols, body = table[0]
+        row = r'\s*\{([^{}]+)\}\s*,'
+        if re.sub(row, '', body).strip() or cols != str(len(ATC_COLUMNS)):
+            return ['invalid t6040_atc_words initializer or width']
+        words = [_dt.literal_values(s, 't6040_atc_words') for s in re.findall(row, body)]
+        if rows != str(len(words)) or any(len(r) != len(ATC_COLUMNS) for r in words):
+            return ['unexpected t6040_atc_words row count']
+        common = array(text, 't6040_atc_common', rows, ctype='u16')
+    except ValueError as e:
+        return [f'invalid T6040 CPU or ATC table: {e}']
+    errors = []
+    for board in T6040_BOARDS:
+        entry = boards.get(board, {})
+        slots, atc = entry.get('cpu_slots'), entry.get('atc_words')
+        if (entry.get('pmgr') != 'pmgr1,t6041' or not isinstance(slots, list) or not slots or
+                any(type(n) is not int or n <= 0 for n in slots) or not atc):
+            errors.append(f'{board}: invalid CPU or ATC topology')
+            continue
+        starts = [sum(slots[:n]) for n in range(len(slots))]
+        for name, have in cpu.items():
+            if have != (starts if name.endswith('_first_bit') else slots):
+                errors.append(f'{name} differs from {board} CPU slots')
+        if words != atc or any(type(x) is not int for row in atc for x in row):
+            errors.append(f't6040_atc_words differs from {board} ADT')
+        elif common != [r[ATC_COLUMNS.index('COMMON')] for r in atc]:
+            errors.append(f't6040_atc_common differs from {board} ADT')
+    return errors
+
+
 def from_adt(paths, build, root):
     """Write each board's lists from these DeviceTree payloads into DATA, tagged with build.
     Boards not in this run keep their entry, so a board new in a later build can be added.
@@ -381,7 +472,8 @@ def from_adt(paths, build, root):
         try:
             split = ps_words(adt)
             if split:
-                pmgr = adt_child(adt_parse(adt)[0], 'arm-io', 'pmgr')[0]
+                tree, _ = adt_parse(adt)
+                pmgr = adt_child(tree, 'arm-io', 'pmgr')[0]
                 compat = pmgr['compatible'].split(b'\0')[0].decode()
             else:
                 compat, lists = ps_lists(adt)
@@ -417,6 +509,8 @@ def from_adt(paths, build, root):
                 ids = sorted(i for i, _ in struct.iter_unpack('<I32s', pmgr['ap-wake-sources']))
                 t6040_wake_mask(ids)
                 entry['wake_ids'] = ids
+                entry['cpu_slots'] = cpu_slots(tree)
+                entry['atc_words'] = atc_words(pmgr)
             except (KeyError, ValueError, struct.error) as e:
                 stale.append(f'{p}: {board}: {e}')
                 continue
@@ -544,6 +638,7 @@ def check(root):
     errors += check_adt_profiles(root, boards)
     errors += check_t6020_table(root, boards)
     errors += check_t6040_wake(root, boards)
+    errors += check_t6040_topology(root, boards)
     return errors, notes, failed
 
 

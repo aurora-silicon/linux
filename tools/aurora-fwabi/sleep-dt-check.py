@@ -63,14 +63,18 @@ def strip_comments(text):
     return re.sub(r'/\*.*?\*/|//[^\n]*', ' ', text, flags=re.S)
 
 
-def array(text, name, bound=''):
-    decl = rf'static const u32 {re.escape(name)}\[{re.escape(bound)}\]'
+def array(text, name, bound='', ctype='u32'):
+    decl = rf'static const {re.escape(ctype)} {re.escape(name)}\[{re.escape(bound)}\]'
     m = re.search(rf'{decl}\s*=\s*\{{(.*?)\}};', strip_comments(text), re.S)
     if not m:
         return None
+    return literal_values(m[1], name)
+
+
+def literal_values(body, name):
     # Only plain integer literals, one per element: anything else (an expression, a macro) would make the
     # literals read here differ from the compiled array.
-    items = [x.strip() for x in m[1].split(',')]
+    items = [x.strip() for x in body.split(',')]
     if items and items[-1] == '':
         items.pop()
     for x in items:
