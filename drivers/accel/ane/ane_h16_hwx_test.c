@@ -688,6 +688,7 @@ static void hwx_import_bounds_test(struct kunit *test)
 	int ret;
 
 	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_EQ(test, kunit_attach_mm(), 0);
 	ret = ane_h16_hwx_snapshot_from_user(invalid, U64_MAX, snapshot);
 	KUNIT_EXPECT_EQ(test, ret, -EINVAL);
 	KUNIT_EXPECT_EQ(test, ane_h16_hwx_snapshot_from_user(invalid, 31, snapshot), -EINVAL);

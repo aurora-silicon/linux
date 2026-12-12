@@ -83,6 +83,7 @@ static void ane_h16_load_admission_test(struct kunit *test)
 	};
 
 	KUNIT_ASSERT_NOT_NULL(test, n);
+	KUNIT_ASSERT_EQ(test, kunit_attach_mm(), 0);
 	/* A program of this firmware boot: not lost, so the file is busy. */
 	n->f.program = &n->p;
 	KUNIT_EXPECT_EQ(test, ane_h16_load_call(n, &args), -EBUSY);
