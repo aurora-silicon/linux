@@ -16,9 +16,11 @@ struct avd_pm_test {
 	unsigned int unmap_step;
 	unsigned int boot_step;
 	unsigned int shutdown_step;
+	unsigned int quiesce_step;
 	unsigned int resubmit_step;
 	unsigned int perf_put_step;
 	unsigned int shutdowns;
+	unsigned int quiesces;
 	unsigned int submissions;
 	unsigned int perf_gets;
 	unsigned int perf_puts;
@@ -108,6 +110,14 @@ static void avd_pm_test_shutdown(struct avd_dev *avd)
 	fixture->shutdowns++;
 }
 
+static void avd_pm_test_quiesce(struct avd_dev *avd)
+{
+	struct avd_pm_test *fixture = avd_pm_fixture(avd);
+
+	fixture->quiesce_step = ++fixture->step;
+	fixture->quiesces++;
+}
+
 static int avd_pm_test_suspend(struct avd_dev *avd)
 {
 	struct avd_pm_test *fixture = avd_pm_fixture(avd);
@@ -157,6 +167,7 @@ static const struct avd_backend_ops avd_pm_test_backend = {
 	.name = "test",
 	.boot = avd_pm_test_boot,
 	.shutdown = avd_pm_test_shutdown,
+	.quiesce = avd_pm_test_quiesce,
 	.submit = avd_pm_test_submit,
 	.suspend = avd_pm_test_suspend,
 	.resume = avd_pm_backend_resume,
@@ -830,12 +841,30 @@ static void avd_pm_test_exit(struct kunit *test)
 		cancel_delayed_work_sync(&fixture->avd.queue_work);
 }
 
+static void avd_pm_disable_quiesces_backend_test(struct kunit *test)
+{
+	struct avd_pm_test *fixture = test->priv;
+	struct avd_dev *avd = &fixture->avd;
+
+	avd_pm_test_runtime_device(test, &avd_pm_ops);
+	avd->pm.irq = -1;
+	pm_runtime_forbid(avd->dev);
+	KUNIT_EXPECT_TRUE(test, avd->pm.dart_active);
+
+	avd_pm_disable(avd);
+	KUNIT_EXPECT_EQ(test, fixture->shutdowns, 1U);
+	KUNIT_EXPECT_EQ(test, fixture->quiesces, 1U);
+	KUNIT_EXPECT_LT(test, fixture->shutdown_step, fixture->quiesce_step);
+	pm_runtime_allow(avd->dev);
+}
+
 static struct kunit_case avd_pm_test_cases[] = {
 	KUNIT_CASE(avd_pm_suspend_gate_test),
 	KUNIT_CASE(avd_pm_disable_forbidden_test),
 	KUNIT_CASE(avd_pm_disable_suspended_test),
 	KUNIT_CASE(avd_pm_disable_suspend_failure_test),
 	KUNIT_CASE(avd_pm_disable_resume_failure_test),
+	KUNIT_CASE(avd_pm_disable_quiesces_backend_test),
 	KUNIT_CASE(avd_pm_resume_order_test),
 	KUNIT_CASE(avd_pm_resume_failure_test),
 	KUNIT_CASE(avd_pm_suspend_failure_test),

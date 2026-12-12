@@ -631,9 +631,9 @@ EXPORT_SYMBOL_GPL(ane_h16_fixed_sections_validate);
  * The scratch-backed 0x8c0 form has that tuple plus one intermediate-spill
  * tuple in the kind-3 payload at +0x890.  The two records use independent
  * mcache value types even though both name BAR 4 and their bit ranges overlap.
- * The 0x890 forms (H15 linear, H14) send no record. The H14 descriptor
- * carries a tuple of its own whose meaning to the firmware is not known, so
- * the firmware keeps its default DSID.
+ * The 0x890 forms (H15 linear, H14) and H15 0x8a0 (macOS 27.2 zin_ane_compiler
+ * 10.205, where +0x868 names BAR 5 which holds surface 0) send no prefetch
+ * record, so the firmware keeps its default DSID without clobbering BAR 5.
  */
 int ane_h16_custom_bars(const struct ane_h16_hwx_snapshot *snapshot,
 			const struct ane_h16_hwx *hwx, u32 dsid,
@@ -654,7 +654,8 @@ int ane_h16_custom_bars(const struct ane_h16_hwx_snapshot *snapshot,
 	c = (const u8 *)snapshot->bytes + hwx->program_offset;
 	*count = 0;
 	length = get_unaligned_le32(c + 4);
-	if (length == 0x890)
+	if (length == 0x890 ||
+	    (hwx->subtype == ANE_HWX_SUBTYPE_H15 && length == 0x8a0))
 		return 0;
 	if (length == 0x8b0) {
 		if (snapshot->size < 0x8b0 || hwx->program_offset > snapshot->size - 0x8b0)
@@ -2970,6 +2971,8 @@ EXPORT_SYMBOL_GPL(ane_h16_session_sleep);
  */
 void ane_h16_session_restart(struct ane_h16_session *s)
 {
+	if (s->lock)
+		mutex_lock(s->lock);
 	s->epoch++;
 	s->program = NULL;
 	/* The new firmware knows no command of the old one. */
@@ -2986,6 +2989,8 @@ void ane_h16_session_restart(struct ane_h16_session *s)
 	memset(s->pending.slots, 0, sizeof(s->pending.slots));
 	s->pending.error = 0;
 	s->error = 0;
+	if (s->lock)
+		mutex_unlock(s->lock);
 }
 EXPORT_SYMBOL_GPL(ane_h16_session_restart);
 
@@ -3001,6 +3006,8 @@ void ane_h16_session_recovered(struct ane_h16_session *s)
 {
 	struct ane_h16_program *p, *n;
 
+	if (s->lock)
+		mutex_lock(s->lock);
 	WRITE_ONCE(s->quarantined, false);
 	s->pending.quarantined = false;
 	s->pending.error = 0;
@@ -3012,6 +3019,8 @@ void ane_h16_session_recovered(struct ane_h16_session *s)
 			    p->key.program, p->key.process);
 		ane_h16_session_put(s, p);
 	}
+	if (s->lock)
+		mutex_unlock(s->lock);
 }
 EXPORT_SYMBOL_GPL(ane_h16_session_recovered);
 
@@ -3094,22 +3103,27 @@ int ane_h16_session_replay(struct ane_h16_session *s, unsigned int *replayed,
 			   u64 *first_ns)
 {
 	struct ane_h16_program *p;
-	int ret;
+	int ret = 0;
 
 	*replayed = 0;
 	*first_ns = 0;
+	if (s->lock)
+		mutex_lock(s->lock);
 	list_for_each_entry(p, &s->programs, node) {
 		if (!list_empty(&p->deferred))
 			continue;
 		ret = h16_replay(s, p);
 		if (ret) {
 			s->ops->log(s->ctx, "PROGRAM REPLAY FAILED", p->key.program, (u64)-ret);
-			return h16_fail(s, ret);
+			ret = h16_fail(s, ret);
+			break;
 		}
 		if (!(*replayed)++)
 			*first_ns = h16_now(s);
 	}
-	return 0;
+	if (s->lock)
+		mutex_unlock(s->lock);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(ane_h16_session_replay);
 

@@ -423,8 +423,15 @@ struct asahi_g16_cooling *asahi_g16_cooling_register(struct device *dev)
 	cooling->max_state = ASAHI_G16_POWER_COOLING_MAX;
 	atomic_set(&cooling->state, cooling->pmp ? cooling->max_state : 0);
 	atomic_set(&cooling->cur_pstate, 1);
-	if (!cooling->pmp_node)
+	if (!cooling->pmp_node) {
+		/*
+		 * Poll at the fast cadence (250 ms) until ZoneBackstop finishes
+		 * its startup confirmation and steps down to level 0, avoiding a
+		 * 17 s S1 clamp when the GPU is idle at boot.
+		 */
+		atomic_set(&cooling->zone_active, 1);
 		queue_delayed_work(system_freezable_wq, &cooling->zone_poll, 0);
+	}
 	return cooling;
 put_node:
 	of_node_put(cooling->pmp_node);
@@ -712,13 +719,9 @@ int asahi_g16_hold_power(struct device *dev)
 int asahi_g16_set_auto_pm(struct device *dev, bool enable)
 {
 #if IS_ENABLED(CONFIG_APPLE_PMGR_PWRSTATE)
-	int ret = apple_pmgr_ps_set_auto_pm(dev, enable);
-
-	if (ret == -EOPNOTSUPP)
-		return 0;
-	return ret;
+	return apple_pmgr_ps_set_auto_pm(dev, enable);
 #else
-	return 0;
+	return -EOPNOTSUPP;
 #endif
 }
 

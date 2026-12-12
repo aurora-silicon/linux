@@ -463,24 +463,13 @@
 
 /*
  * SMC sensors: the shared fan, power, voltage and current keys, plus every
- * readable float T* key through apple,discover-temperatures in
- * t6050-die0.dtsi, labelled with the key name. A key this SMC lacks only
- * drops its channel.
- *
- * Discovery refuses to run once any temperature channel exists, so the
- * shared temperature nodes go (their keys TH0x, TB0T, TCHP and TW0P are
- * discovered anyway), and so does apple,soc-die-keys, whose "SoC die TCMb"
- * channel would also count and fail the probe with -EINVAL. Only the
- * macsmc_soc_die thermal zone is lost; nothing here uses it. The
- * /delete-property/ can go with "hwmon: macsmc: Let discovered temperatures
- * join the SoC die zone".
+ * readable temperature key through discovery in t6050-die0.dtsi.
  */
 #include "hwmon-common.dtsi"
 #include "hwmon-fan-dual.dtsi"
 #include "hwmon-laptop.dtsi"
 
 &smc_hwmon {
-	/delete-property/ apple,soc-die-keys;
 	/* Fan guard keys: see the fan nodes below. */
 	apple,fan-guard-keys = "TCMb", "TVD0", "TVDA", "TVDG", "TVDM", "TVDP", "TVDc";
 	apple,fan-guard-millicelsius = <90000>;

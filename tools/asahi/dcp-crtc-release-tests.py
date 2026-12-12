@@ -232,6 +232,7 @@ static void dcp_notify_hotplug(struct apple_connector *c) { (void)c; hotplugs++;
 
 static bool dcp_is_typec_output(struct apple_dcp *d) { (void)d; return true; }
 static bool dcp_is_retained_external(struct apple_dcp *d) { (void)d; return false; }
+static inline void dcp_fabric_pmp_idle(struct apple_dcp *d) { (void)d; }
 static bool dcp_is_t8132_ext(struct apple_dcp *d) { (void)d; return false; }
 static bool dcp_sink_metadata(struct apple_dcp *d) { (void)d; return false; }
 static void dcp_desktop_metadata_new_sink(struct apple_dcp *d) { (void)d; }

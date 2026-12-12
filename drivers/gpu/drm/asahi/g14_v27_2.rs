@@ -1951,6 +1951,10 @@ impl Runtime {
         let (reports, answered) = state.ledger.counts();
         dev_err!(self.dev, "GPU: {} timed out with no recovery round open: last events {:?} ({} read), {} reports, {} rounds answered (last {:?}); failing all work\n",
                  work, &events[..seen], state.events_read, reports, answered, state.ledger.last());
+        dev_err!(
+            self.dev,
+            "GPU: device lost. Global GET_PARAMS will return ENODEV. Reboot to recover.\n"
+        );
     }
 
     /// For a recovery that stopped the render in flight: what the firmware left of it in host

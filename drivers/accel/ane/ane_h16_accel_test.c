@@ -2169,6 +2169,119 @@ static void ane_h16_mem_headroom_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, ane_mem_headroom_ok(r16, ram_16g, SZ_1M));
 }
 
+struct ane_h16_test_close_wake {
+	struct ane_h16_session *s;
+	atomic_t wakes;
+	unsigned int deferred_at_wake;
+	struct completion woke;
+};
+
+static int ane_h16_test_close_wake_fn(void *ctx, bool *held)
+{
+	struct ane_h16_test_close_wake *w = ctx;
+	struct ane_h16_program *p;
+	unsigned int n = 0;
+
+	if (held)
+		*held = false;
+	mutex_lock(w->s->lock);
+	list_for_each_entry(p, &w->s->deferred, deferred)
+		n++;
+	w->deferred_at_wake = n;
+	WRITE_ONCE(w->s->parked, false);
+	WRITE_ONCE(w->s->asleep, false);
+	mutex_unlock(w->s->lock);
+	atomic_inc(&w->wakes);
+	complete(&w->woke);
+	return 0;
+}
+
+/*
+ * A burst of FD closes while parked (e.g. a multi-program process exiting)
+ * must coalesce into a single delayed wake after every closing program is on
+ * s->deferred, rather than waking synchronously on FD #1 to replay the rest.
+ */
+static void ane_h16_postclose_parked_coalesce_test(struct kunit *test)
+{
+	static const struct ane_fw_platform soc = {
+		.chip_family = DRM_ANE_CHIP_H16,
+	};
+	static const struct ane_h16_session_ops ops = {
+		.wake = ane_h16_test_close_wake_fn,
+	};
+	struct ane_fw_transport *tr;
+	struct ane_h16_session *s;
+	struct ane_h16_accel *a;
+	struct platform_device *pdev;
+	struct inode *inode;
+	struct file *filps[4];
+	struct ane_h16_program *progs[4];
+	struct ane_h16_test_close_wake *w;
+	unsigned int i;
+
+	tr = kunit_kzalloc(test, sizeof(*tr), GFP_KERNEL);
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	inode = kunit_kzalloc(test, sizeof(*inode), GFP_KERNEL);
+	w = kunit_kzalloc(test, sizeof(*w), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tr);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	KUNIT_ASSERT_NOT_NULL(test, inode);
+	KUNIT_ASSERT_NOT_NULL(test, w);
+	tr->soc = &soc;
+	s->transport = tr;
+	s->ops = &ops;
+	s->ctx = w;
+	INIT_LIST_HEAD(&s->programs);
+	INIT_LIST_HEAD(&s->deferred);
+	INIT_LIST_HEAD(&s->held);
+	init_waitqueue_head(&s->wake);
+	w->s = s;
+	init_completion(&w->woke);
+
+	pdev = platform_device_register_simple("ane-h16-close-coalesce",
+					       PLATFORM_DEVID_AUTO, NULL, 0);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pdev);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, ane_h16_test_pdev_unregister, pdev), 0);
+	a = ane_h16_accel_register_dev(&pdev->dev, s);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, a);
+	inode->i_rdev = MKDEV(ACCEL_MAJOR, a->drm.accel->index);
+
+	for (i = 0; i < ARRAY_SIZE(filps); i++) {
+		struct ane_h16_accel_file *af;
+
+		filps[i] = kunit_kzalloc(test, sizeof(*filps[i]), GFP_KERNEL);
+		progs[i] = kunit_kzalloc(test, sizeof(*progs[i]), GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, filps[i]);
+		KUNIT_ASSERT_NOT_NULL(test, progs[i]);
+		filps[i]->f_op = &ane_h16_fops;
+		filps[i]->f_flags = O_RDWR;
+		filps[i]->f_mode = FMODE_READ | FMODE_WRITE;
+		KUNIT_ASSERT_EQ(test, ane_h16_fops.open(inode, filps[i]), 0);
+		progs[i]->session = s;
+		progs[i]->created = true;
+		INIT_LIST_HEAD(&progs[i]->node);
+		INIT_LIST_HEAD(&progs[i]->deferred);
+		list_add_tail(&progs[i]->node, &s->programs);
+		af = ((struct drm_file *)filps[i]->private_data)->driver_priv;
+		af->program = progs[i];
+	}
+
+	WRITE_ONCE(s->asleep, true);
+	WRITE_ONCE(s->parked, true);
+
+	for (i = 0; i < ARRAY_SIZE(filps); i++)
+		KUNIT_EXPECT_EQ(test, ane_h16_fops.release(inode, filps[i]), 0);
+
+	/* Synchronous wake must not have fired on FD #1. */
+	KUNIT_EXPECT_EQ(test, atomic_read(&w->wakes), 0);
+
+	KUNIT_EXPECT_GT(test, wait_for_completion_timeout(&w->woke, HZ * 2), 0UL);
+	flush_delayed_work(&a->close_wake_work);
+	KUNIT_EXPECT_EQ(test, atomic_read(&w->wakes), 1);
+	KUNIT_EXPECT_EQ(test, w->deferred_at_wake, (unsigned int)ARRAY_SIZE(filps));
+}
+
 static struct kunit_case ane_h16_accel_cases[] = {
 	KUNIT_CASE(ane_h16_load_admission_test),
 	KUNIT_CASE(ane_h16_load_size_test),
@@ -2192,6 +2305,7 @@ static struct kunit_case ane_h16_accel_cases[] = {
 	KUNIT_CASE(ane_h16_dmabuf_guard_test),
 	KUNIT_CASE(ane_h16_mmap_nonblocking_entry_test),
 	KUNIT_CASE(ane_h16_mem_headroom_test),
+	KUNIT_CASE(ane_h16_postclose_parked_coalesce_test),
 	{}
 };
 

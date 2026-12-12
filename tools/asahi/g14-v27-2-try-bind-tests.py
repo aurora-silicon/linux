@@ -96,6 +96,7 @@ def build_harness(mutation=None):
     mmu_vmbind_drop = extract_item(mmu_src, 'impl Drop for VmBind {')
     mmu_wire_gen = extract_item(mmu_src, 'const fn binding_wire_generation(')
     mmu_app_ttb1 = extract_item(mmu_src, 'const fn application_ttb1(')
+    mmu_tagged_root = extract_item(mmu_src, 'const fn tagged_root(')
 
     # Extract g14_v27_2 items.
     g14_consts = '\n'.join([
@@ -535,6 +536,7 @@ mod mmu {{
     const UAT_USER_CTX_START: usize = 1;
     const TTBR_VALID: u64 = 1;
     const TTBR_ASID_SHIFT: usize = 48;
+    type PhysicalAddr = u64;
 
     pub struct SlotItemUnit;
     impl SlotItem for SlotItemUnit {{
@@ -574,6 +576,9 @@ mod mmu {{
         pub fn ttbs(&self) -> &[SlotTTBS; 64] {{ &self.ttbs }}
         pub fn handoff(&self) -> Handoff {{ Handoff }}
         pub fn publish_slot(&self, _idx: usize) {{}}
+        pub fn application_upper(&self) -> Option<PhysicalAddr> {{
+            self.map_kernel_to_user.then_some(self.kernel_ttb1)
+        }}
     }}
 
     pub struct Tx<'a>(StdMutexGuard<'a, UatShared>);
@@ -647,6 +652,7 @@ mod mmu {{
 
 {mmu_wire_gen}
 {mmu_app_ttb1}
+{mmu_tagged_root}
 
     pub struct Uat {{
         pub inner: Arc<UatInner>,

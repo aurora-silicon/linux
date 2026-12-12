@@ -198,6 +198,16 @@
 				     "Tp01", "Tp05", "Tp09", "Tp0D", "Tp0V",
 				     "Tp0Y", "Tp0b", "Tp0e", "Tp1B", "Tp1F",
 				     "Tp1R";
+		/*
+		 * SoC die limits from the ADT's /arm-io/pmp/iop-pmp-nub, the same in
+		 * the J604, J623, J624, J713, J715 and J773g device trees: the PMP's
+		 * fast die control holds the average die temperature at
+		 * fast-die-ctrl-ts-avg-temp (100 C) and the hottest die sensor at the
+		 * fast-die-ctrl-loop target (110 C). Power consumers shed performance
+		 * from the first and hold their lowest state at the second.
+		 */
+		apple,soc-die-passive-millicelsius = <100000>;
+		apple,soc-die-hot-millicelsius = <110000>;
 		apple,thermal-pressure-key = "mTPL";
 	};
 

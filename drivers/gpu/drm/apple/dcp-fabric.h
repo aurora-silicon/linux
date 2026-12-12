@@ -3,6 +3,7 @@
 #define __APPLE_DCP_FABRIC_H__
 
 #include <linux/interrupt.h>
+#include <linux/kconfig.h>
 #include <linux/list.h>
 #include <linux/of.h>
 #include <linux/types.h>
@@ -172,7 +173,26 @@ void dcp_typec_routes_disable(struct apple_dcp *dcp);
 void dcp_typec_routes_disable_dev(struct device *dev);
 const char *dcp_typec_route_supplier_disabled(struct device *dev, const char *name);
 void dcp_typec_retrain_work(struct work_struct *work);
+#define DCP_PMP_IDLE_MS 2000
+
+enum dcp_pmp_req_state {
+	DCP_PMP_UNKNOWN = 0,
+	DCP_PMP_ASSERTED,
+	DCP_PMP_WITHDRAWN,
+};
+
 void dcp_fabric_init(struct apple_dcp *dcp);
+int dcp_fabric_pmp_probe(struct apple_dcp *dcp);
+int dcp_fabric_pmp_assert(struct apple_dcp *dcp, const char *why);
+int dcp_fabric_pmp_crtc_on(struct apple_dcp *dcp);
+void dcp_fabric_pmp_crtc_off(struct apple_dcp *dcp, bool stop_confirmed);
+void dcp_fabric_pmp_idle(struct apple_dcp *dcp);
+void dcp_fabric_pmp_stop(struct apple_dcp *dcp, const char *why);
+void dcp_fabric_pmp_resume(struct apple_dcp *dcp);
+void dcp_fabric_pmp_start(struct apple_dcp *dcp);
+#if IS_ENABLED(CONFIG_KUNIT)
+int dcp_pmp_entry_request(const struct device_node *entry, bool on);
+#endif
 void dcp_fabric_hdmi_resume(struct apple_dcp *dcp);
 void dcp_fabric_hdmi_reinit(struct apple_dcp *dcp, const char *why);
 void dcp_fabric_hdmi_retry(struct apple_dcp *dcp);
