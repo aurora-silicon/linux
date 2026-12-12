@@ -227,6 +227,17 @@
 						<0 0 0 4 &usb4_2_pcie_port 0 0 0 3>;
 			};
 		};
+
+		apciec2_piodma: dma@384068000 {
+			compatible = "apple,t8152-pciec-piodma", "apple,pciec-piodma";
+			reg = <0x3 0x84068000 0x0 0x4000>,
+			      <0x3 0x8406c000 0x0 0x4000>,
+			      <0x3 0x84070000 0x0 0x4000>,
+			      <0x3 0x8403c000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1753 IRQ_TYPE_LEVEL_HIGH>;
+			iommus = <&usb4_2_pcie_dart 254>;
+		};
 	};
 };
 
