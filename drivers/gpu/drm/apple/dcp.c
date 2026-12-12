@@ -1676,13 +1676,14 @@ static void dcp_panel_read_adt(struct apple_dcp *dcp)
 	 */
 	dcp->panel.edr_ceiling = dcp_edr_ceiling(panel.edr_potential_headroom);
 	/*
-	 * Firmware 13.5 and 27 report no peak (desktop 26.x:
+	 * Firmware 13.5, M4 (26.6.2) and 27 report no peak (desktop 26.x:
 	 * res_max_panel_brightness()).  The ADT's LmaxProduct gives it (1600
 	 * nits on XDR panels).  Only a peak above the SDR range gives headroom.
 	 */
 	if (dcp->panel.edr_ceiling &&
 	    (dcp->fw_compat == DCP_FIRMWARE_V_27_0 ||
-	     dcp->fw_compat == DCP_FIRMWARE_V_13_5)) {
+	     dcp->fw_compat == DCP_FIRMWARE_V_13_5 ||
+	     dcp->fw_compat == DCP_FIRMWARE_M4)) {
 		u32 peak = panel.lmax_product >> 16;
 
 		if (peak > dcp->brightness.maximum && peak <= 10000) {

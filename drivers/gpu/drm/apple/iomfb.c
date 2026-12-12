@@ -8543,11 +8543,13 @@ void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 									     crtc->primary);
 		struct drm_crtc_state *new = drm_atomic_get_new_crtc_state(commit, crtc);
 		struct drm_gem_dma_object *obj;
+		bool prev_edr = READ_ONCE(dcp->output_edr);
 		ktime_t presented = KTIME_MIN;
 		int ret;
 
 		if (!new || !new->active)
 			return;
+		dcp_edr_sync(dcp, crtc, commit);
 		ret = iomfb_m4_error(dcp);
 		/* The colour matrix goes with this commit's frame, else the one shown. */
 		if (!ret && new->color_mgmt_changed && iomfb_m4_has_ctm(dcp))
@@ -8564,6 +8566,10 @@ void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 				    -EINVAL;
 			if (!ret)
 				dcp_notch_scanned_out(dcp, dst_y);
+		} else if (!ret && READ_ONCE(dcp->output_edr) != prev_edr &&
+			   presented == KTIME_MIN) {
+			/* Re-present the standing frame so EDR toggles live without a flip. */
+			ret = iomfb_m4_sync_edr(dcp, &presented);
 		}
 		if (ret) {
 			dcp_drm_crtc_error(to_apple_crtc(crtc), new, -EIO);
