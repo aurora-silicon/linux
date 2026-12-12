@@ -618,7 +618,19 @@ nvbios_vfe_fuse_parse(struct nvkm_bios *bios, u8 var_idx,
 bool
 nvbios_vfe_fuse_valid(const struct nvbios_vfe_fuse *fuse, s32 val)
 {
-	u32 f = nvbios_f32_from_s64(val);
+	int bits;
+	u32 f;
+
+	/* Binary32 has 24 significant bits. Rounding even one low bit can
+	 * turn an out-of-range reading into a valid endpoint.
+	 */
+	if (val <= 0)
+		return false;
+	bits = fls64(val);
+	if (bits > 24 && (val & (BIT(bits - 24) - 1)))
+		return false;
+
+	f = nvbios_f32_from_s64(val);
 
 	return nvbios_f32_cmp(f, fuse->rmin) >= 0 &&
 	       nvbios_f32_cmp(f, fuse->rmax) <= 0;
@@ -627,8 +639,9 @@ nvbios_vfe_fuse_valid(const struct nvbios_vfe_fuse *fuse, s32 val)
 int
 nvbios_vfe_set_fuse_val(struct nvkm_bios *bios, u8 var_idx, s32 val)
 {
+	struct nvbios_vfe_fuse fuse;
 	struct bit_entry bit_P;
-	u32 vfe, v, rmin, rmax, f;
+	u32 vfe, v;
 	u8 ver, hsz, vsz, vcnt;
 
 	if (!bios || var_idx >= NVBIOS_VFE_MAX_VARS)
@@ -654,17 +667,15 @@ nvbios_vfe_set_fuse_val(struct nvkm_bios *bios, u8 var_idx, s32 val)
 	if (nvbios_rd08(bios, v + 0x00) != NVBIOS_VFE_VAR_FUSE)
 		return -EINVAL;
 
-	rmin = nvbios_rd32(bios, v + 0x01);
-	rmax = nvbios_rd32(bios, v + 0x05);
-	if (!nvbios_f32_is_finite(rmin) || !nvbios_f32_is_finite(rmax) ||
-	    nvbios_f32_cmp(rmin, rmax) > 0)
+	fuse.rmin = nvbios_rd32(bios, v + 0x01);
+	fuse.rmax = nvbios_rd32(bios, v + 0x05);
+	if (!nvbios_f32_is_finite(fuse.rmin) || !nvbios_f32_is_finite(fuse.rmax) ||
+	    nvbios_f32_cmp(fuse.rmin, fuse.rmax) > 0)
 		return -EINVAL;
-
-	f = nvbios_f32_from_s64(val);
-	if (nvbios_f32_cmp(f, rmin) < 0 || nvbios_f32_cmp(f, rmax) > 0)
+	if (!nvbios_vfe_fuse_valid(&fuse, val))
 		return -ERANGE;
 
-	bios->vfe_fuse_f32[var_idx] = f;
+	bios->vfe_fuse_f32[var_idx] = nvbios_f32_from_s64(val);
 	bios->vfe_fuse_mask |= BIT(var_idx);
 	return 0;
 }

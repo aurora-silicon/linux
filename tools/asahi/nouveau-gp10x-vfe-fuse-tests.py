@@ -11,12 +11,15 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 MUTATIONS = {
-    "accept-high": (
-        " < 0 || nvbios_f32_cmp(f, rmax) > 0)", " < 0)",
+    "round-integer": (
+        "bits > 24 &&", "false && bits > 24 &&",
+    ),
+    "cache-rounded": (
+        "if (!nvbios_vfe_fuse_valid(&fuse, val))",
+        "if (nvbios_f32_cmp(nvbios_f32_from_s64(val), fuse.rmax) > 0)",
     ),
     "accept-low": (
-        "if (nvbios_f32_cmp(f, rmin) < 0 || nvbios_f32_cmp(f, rmax) > 0)",
-        "if (nvbios_f32_cmp(f, rmax) > 0)",
+        "return nvbios_f32_cmp(f, fuse->rmin) >= 0 &&", "return",
     ),
     "partial-field": (
         "if (vf->addr)\n\t\t\treturn -EOPNOTSUPP;", "",
@@ -471,12 +474,42 @@ static void test_fuse_parse(void)
 	assert(nvbios_vfe_fuse_parse(&b, 0, &fuse) == -ENODATA);
 }
 
+static void test_exact_fuse_bounds(void)
+{
+	struct nvbios_vfe_fuse fuse;
+	struct nvkm_bios b;
+
+	build_fuse_bios(&b);
+	wr32(&b, 0x208 + 5, f32(33554432.0f));
+	wr32(&b, 0x208 + 0x15, 0);
+	wr16(&b, 0x307, 1 << 10 | 25 << 5);
+	assert(!nvbios_vfe_fuse_parse(&b, 0, &fuse));
+	assert(gp102_pmu_vfe_fuse_valid(&fuse, 1, 33554432, 33554432));
+	assert(!gp102_pmu_vfe_fuse_valid(&fuse, 1, 33554433, 33554433));
+	assert(nvbios_vfe_set_fuse_val(&b, 0, 33554433) == -ERANGE);
+	assert(!b.vfe_fuse_mask);
+	assert(!nvbios_vfe_set_fuse_val(&b, 0, 33554432));
+	assert(b.vfe_fuse_mask == 1 && b.vfe_fuse_f32[0] == f32(33554432.0f));
+	nvbios_vfe_clear_fuse_vals(&b);
+
+	/* The value just below the minimum can round up to it as well. */
+	wr32(&b, 0x208 + 1, f32(33554432.0f));
+	assert(!nvbios_vfe_fuse_parse(&b, 0, &fuse));
+	assert(!nvbios_vfe_fuse_valid(&fuse, 33554431));
+	assert(nvbios_vfe_set_fuse_val(&b, 0, 33554431) == -ERANGE);
+	assert(!b.vfe_fuse_mask);
+	fuse.rmax = f32(2147483648.0f);
+	assert(nvbios_vfe_fuse_valid(&fuse, 1 << 30));
+	assert(!nvbios_vfe_fuse_valid(&fuse, S32_MAX));
+}
+
 int main(void)
 {
 	struct nvkm_bios bios;
 	u32 f_base = 0, f_mid = 0, f_hi = 0, f_lo = 0, f_clr = 0;
 	u32 uv_base = 0, uv_mid = 0;
 
+	test_exact_fuse_bounds();
 	test_fuse_parse();
 	build_test_bios(&bios);
 

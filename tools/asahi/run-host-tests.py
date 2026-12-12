@@ -142,7 +142,8 @@ ASAHI_TESTS = {
                                    'fini-without-enable', 'oob-engine',
                                    'elcg-gate-sec2', 'dedup-engine'), out()),
     'nouveau-gp10x-vfe-fuse-tests.py': [(out(), PASS)]
-        + mutations('--mutation', ('accept-high', 'accept-low', 'partial-field',
+        + mutations('--mutation', ('round-integer', 'cache-rounded',
+                                   'accept-low', 'partial-field',
                                    'short-reg-table', 'raw-width',
                                    'map-after-set', 'read-after-status',
                                    'skip-type-check', 'ignore-override',
