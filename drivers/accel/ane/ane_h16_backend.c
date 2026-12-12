@@ -22,6 +22,7 @@
 #include <linux/soc/apple/pmgr-pwrstate.h>
 #include <linux/soc/apple/pmp-report.h>
 #include <linux/scatterlist.h>
+#include <linux/sched/signal.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -33,6 +34,7 @@
 #include "ane_fw_sleep.h"
 #include "ane_fw_platform.h"
 #include "ane_h16_accel.h"
+#include "ane_mem.h"
 #include "ane_h16_boot.h"
 #include "ane_h16_preload.h"
 #include "ane_t6021_lifetime.h"
@@ -1575,16 +1577,35 @@ static int ane_h16_alloc_prot(struct ane_h16_device *h, u64 dva, size_t size, in
 	    (dva != ANE_H16_PROGRAM_ANY && dva != ANE_H16_SHARED_ANY &&
 	     !IS_ALIGNED(dva, SZ_16K)))
 		return -EINVAL;
+	if (dva == ANE_H16_PROGRAM_ANY && !ane_mem_has_headroom(size))
+		return -ENOMEM;
 	m = kzalloc_obj(*m);
 	if (!m)
 		return -ENOMEM;
 	m->size = size;
 	ret = -ENOMEM;
-	m->pages = kvcalloc(size / PAGE_SIZE, sizeof(*m->pages), GFP_KERNEL);
+	m->pages = kvcalloc(size / PAGE_SIZE, sizeof(*m->pages),
+			    dva == ANE_H16_PROGRAM_ANY
+				? (GFP_KERNEL_ACCOUNT | __GFP_RETRY_MAYFAIL | __GFP_NOWARN)
+				: GFP_KERNEL);
 	if (!m->pages)
 		goto free;
 	for (i = 0; i < size / SZ_16K; i++) {
-		struct page *page = alloc_pages(GFP_KERNEL | __GFP_ZERO, order);
+		gfp_t page_gfp = dva == ANE_H16_PROGRAM_ANY
+			? (GFP_KERNEL_ACCOUNT | __GFP_ZERO | __GFP_RETRY_MAYFAIL | __GFP_NOWARN)
+			: (GFP_KERNEL | __GFP_ZERO);
+		struct page *page;
+
+		if (dva == ANE_H16_PROGRAM_ANY) {
+			if (fatal_signal_pending(current)) {
+				ret = -EINTR;
+				goto free;
+			}
+			if ((i & 255) == 0 &&
+			    !ane_mem_has_headroom((u64)(size / SZ_16K - i) * SZ_16K))
+				goto free;
+		}
+		page = alloc_pages(page_gfp, order);
 
 		if (!page)
 			goto free;
@@ -1596,7 +1617,10 @@ static int ane_h16_alloc_prot(struct ane_h16_device *h, u64 dva, size_t size, in
 	m->cpu = vmap(m->pages, size / PAGE_SIZE, VM_MAP, PAGE_KERNEL);
 	if (!m->cpu)
 		goto free;
-	ret = sg_alloc_table_from_pages(&sgt, m->pages, size / PAGE_SIZE, 0, size, GFP_KERNEL);
+	ret = sg_alloc_table_from_pages(&sgt, m->pages, size / PAGE_SIZE, 0, size,
+					dva == ANE_H16_PROGRAM_ANY
+						? (GFP_KERNEL_ACCOUNT | __GFP_RETRY_MAYFAIL | __GFP_NOWARN)
+						: GFP_KERNEL);
 	if (ret)
 		goto free;
 	mutex_lock(&h->window_lock);

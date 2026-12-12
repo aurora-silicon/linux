@@ -712,13 +712,9 @@ int asahi_g16_hold_power(struct device *dev)
 int asahi_g16_set_auto_pm(struct device *dev, bool enable)
 {
 #if IS_ENABLED(CONFIG_APPLE_PMGR_PWRSTATE)
-	int ret = apple_pmgr_ps_set_auto_pm(dev, enable);
-
-	if (ret == -EOPNOTSUPP)
-		return 0;
-	return ret;
+	return apple_pmgr_ps_set_auto_pm(dev, enable);
 #else
-	return 0;
+	return -EOPNOTSUPP;
 #endif
 }
 

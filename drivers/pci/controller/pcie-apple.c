@@ -593,6 +593,7 @@ static const struct hw_info t8152_pciec_hw = {
 	.no_port_reset		= true,
 	.msimap_by_vector	= true,
 	.mps_timers		= true,
+	.s2idle_hold_domain	= true,
 };
 
 static const struct of_device_id apple_pcie_of_match[];
@@ -8122,6 +8123,27 @@ static void apple_pcie_remove(struct platform_device *pdev)
 }
 
 /*
+ * The DART of the functions below a port (secondary bus @bus) is clocked by that port. Its
+ * IOMMU domain outlives the functions' shutdown: the flush queue's timer still invalidates
+ * the TLB for what they unmapped, and that access to a parked port's DART is an SError. Gate
+ * the DART's commands before the port is parked; nothing below it does DMA any more.
+ */
+static void apple_pcie_shutdown_gate_dart(struct apple_pcie *pcie, u32 bus)
+{
+	struct of_phandle_args iommu = {};
+	struct platform_device *dart;
+
+	if (of_map_iommu_id(pcie->dev->of_node, bus << 8, &iommu) || !iommu.np)
+		return;
+	dart = of_find_device_by_node(iommu.np);
+	of_node_put(iommu.np);
+	if (!dart)
+		return;
+	apple_dart_quiesce_commands(&dart->dev);
+	put_device(&dart->dev);
+}
+
+/*
  * A restart with an adopted port's link alive never reaches m1n1 on the J714c (hard
  * reset needed). Put each adopted port back the way the boot stage leaves it on a
  * cold start: bridge decoding off, link to L2, PERST# asserted, port and lane clocks
@@ -8155,6 +8177,8 @@ static void apple_pcie_shutdown(struct platform_device *pdev)
 		if (!rp)
 			continue;
 		pci_write_config_word(rp, PCI_COMMAND, 0);
+		if (rp->subordinate)
+			apple_pcie_shutdown_gate_dart(pcie, rp->subordinate->number);
 		if (!pci_read_config_dword(rp, PCI_PRIMARY_BUS, &value))
 			pci_write_config_dword(rp, PCI_PRIMARY_BUS, value & 0xff0000ff);
 		apple_pcie_t6050_port_park(port, true);

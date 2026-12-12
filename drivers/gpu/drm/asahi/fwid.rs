@@ -1022,8 +1022,9 @@ mod tests {
                     (m.entropy == at).then_some(digest)
                 })
             };
-            // The header fields and both boot-filled sections of each role.
-            assert_eq!(image.boot_filled.len(), 8);
+            // The header fields and both boot-filled sections of each role, and on T8140 the
+            // two tunable tables after each role's records.
+            assert!(matches!(image.boot_filled.len(), 8 | 12));
             let (t, d, e, h) = (
                 image.text_size,
                 image.data_size,
@@ -1038,6 +1039,52 @@ mod tests {
             assert!(admit(t + 0x4000, d, e, h).is_none());
             assert!(admit(t, d, &e[..1], h).is_none());
         }
+    }
+
+    #[test]
+    fn t8140_identifies_current_and_26b123_graphs() {
+        use crate::g17::fw::m5::initdata::RootProfile;
+        let crate::g17::fw::variant::Firmware::IdentifiedOrUnmeasured { builds, unmeasured } =
+            crate::hw::t8140::CONFIG.firmware
+        else {
+            panic!("T8140 must identify its loaded firmware");
+        };
+        // Only the 25G83 build may run unmeasured, with the configuration it always had.
+        assert_eq!(unmeasured.os_version, [26, 6, 2]);
+        assert!(unmeasured.config.is_none());
+        assert_eq!(
+            unmeasured.images[0].text_sha256,
+            builds[1].images[0].text_sha256
+        );
+        assert_eq!(builds.len(), 2);
+        assert_eq!(builds[0].os_version, [27, 2, 0]);
+        assert_eq!(builds[1].os_version, [26, 6, 2]);
+        t6050_admits_only(builds);
+
+        let [b123, g83] = [&builds[0].images[0], &builds[1].images[0]];
+        assert_eq!((b123.text_size, b123.data_size), (0x9c000, 0x188000));
+        assert_eq!((g83.text_size, g83.data_size), (0x98000, 0x260000));
+        assert_ne!(b123.text_sha256, g83.text_sha256);
+        for image in [b123, g83] {
+            for &[gkts, _] in image.entropy {
+                // The record block, then the count byte and body of the two tunable tables
+                // after it (0x350 apart); the tables' 3-byte headers stay in the digest.
+                assert!(image.boot_filled.contains(&(gkts, 0x231)));
+                assert!(image.boot_filled.contains(&(gkts + 0x231 + 3, 0x34d)));
+                assert!(image.boot_filled.contains(&(gkts + 0x231 + 0x350 + 3, 0x34d)));
+            }
+        }
+
+        assert!(builds[1].config.is_none());
+        let config = builds[0].config.expect("26B123 needs its own graph");
+        assert_eq!(
+            config
+                .m5
+                .expect("26B123 needs a common-graph board")
+                .graph
+                .profile,
+            RootProfile::J700G17P26B123
+        );
     }
 
     #[test]

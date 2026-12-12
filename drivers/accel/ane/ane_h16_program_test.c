@@ -1922,6 +1922,22 @@ static void program_custom_bar_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ane_h16_usage_class(99), 8);
 }
 
+static void program_h15_surface_bar_test(struct kunit *test)
+{
+	struct hwx_fixture *f = fixture_h15_perf(test, false);
+	struct ane_h16_custom_bar bars[ANE_H16_MAX_CUSTOM_BARS];
+	struct ane_h16_hwx_snapshot snapshot = {};
+	unsigned int count = 9;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_EQ(test, ane_h16_hwx_snapshot_create(f->bytes, f->size, &snapshot), 0);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_slot_base(&snapshot.info, f->bytes + f->program, 5),
+			snapshot.info.surfaces[0].section.vm);
+	KUNIT_EXPECT_EQ(test, ane_h16_custom_bars(&snapshot, &snapshot.info, 36, bars, &count), 0);
+	KUNIT_EXPECT_EQ(test, count, 0);
+	ane_h16_hwx_snapshot_destroy(&snapshot);
+}
+
 static void program_session_test(struct kunit *test)
 {
 	static const u16 expected[] = {
@@ -5457,6 +5473,7 @@ static struct kunit_case program_cases[] = {
 	KUNIT_CASE(program_replies_test),
 	KUNIT_CASE(program_deny_list_test),
 	KUNIT_CASE(program_custom_bar_test),
+	KUNIT_CASE(program_h15_surface_bar_test),
 	KUNIT_CASE(program_session_test),
 	KUNIT_CASE(program_gate_hold_test),
 	KUNIT_CASE(program_scratch_test),

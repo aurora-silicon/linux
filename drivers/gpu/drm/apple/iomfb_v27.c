@@ -267,6 +267,9 @@ static const struct dcp_method_entry dcp_methods_27_2[dcpep_num_methods] = {
 	 * firmware runs mode 1; A007(0) sets mode 0 (dcp_v27_set_cm_mode()).
 	 */
 	IOMFB_METHOD("A007", dcpep_v27_cm_mode_a007),
+	/* Block set/get: dcp_panel_clear_layer0_curve(). */
+	IOMFB_METHOD("A119", dcpep_v27_set_block_a119),
+	IOMFB_METHOD("A120", dcpep_v27_get_block_a120),
 };
 
 /*
@@ -339,6 +342,8 @@ static const struct dcp_method_entry dcp_methods_27_2_h17p[dcpep_num_methods] = 
 	IOMFB_METHOD("A373", dcpep_v27_peer_a373),
 	IOMFB_METHOD("A499", dcpep_v27_peer_a449),
 	IOMFB_METHOD("A007", dcpep_v27_cm_mode_a007),
+	IOMFB_METHOD("A119", dcpep_v27_set_block_a119),
+	IOMFB_METHOD("A120", dcpep_v27_get_block_a120),
 };
 
 /*
@@ -712,9 +717,10 @@ static bool trampoline_get_frequency_v27(struct apple_dcp *dcp, int tag,
 
 	if (index < dcp->num_firmware_clocks)
 		rate = clk_get_rate(dcp->firmware_clocks[index].clk);
-	else
+	else if (dcp->num_firmware_clocks)
 		dev_err(dcp->dev, "DCP requested undeclared provider clock index %u\n",
 			index);
+	/* Without a table (most external processors) 0 is the answer it expects. */
 	*(__le64 *)out = cpu_to_le64(rate);
 	return true;
 }
