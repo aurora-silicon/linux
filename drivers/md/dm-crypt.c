@@ -2351,14 +2351,11 @@ static void kcryptd_set_worker_uclamp(struct task_struct *task,
 #endif
 }
 
-static void kcryptd_pcore_kwork(struct kthread_work *kwork)
+static void kcryptd_pcore_read(struct kthread_work *kwork)
 {
 	struct dm_crypt_io *io = container_of(kwork, struct dm_crypt_io, kwork);
 
-	if (bio_data_dir(io->base_bio) == READ)
-		kcryptd_crypt_read_convert(io);
-	else
-		kcryptd_crypt_write_convert(io);
+	kcryptd_crypt_read_convert(io);
 }
 
 static bool kcryptd_crypt_write_convert_nowait(struct dm_crypt_io *io)
@@ -2401,24 +2398,25 @@ static void kcryptd_crypt_read_convert_atomic(struct dm_crypt_io *io)
 }
 
 /*
- * Dispatch bulk (> SZ_16K) crypto work across dedicated performance-core
- * kthread workers on heterogeneous systems. Avoid the submitting CPU so
- * encryption/decryption overlaps with the caller, prefer idle performance
- * cores so workers do not queue behind active tasks, and on reads prefer
- * remote cache clusters first to spread parallel decryption across clusters.
+ * Bulk fast-XTS reads decrypt in place. Prefer idle performance cores
+ * in a different cache cluster from the submitting CPU.
+ *
+ * Writes can block allocating an output buffer even when the submitter
+ * is outside reclaim. Keep queued writes on the WQ_MEM_RECLAIM crypt
+ * queue, including retries after a failed inline allocation.
  */
 static void kcryptd_queue_crypt_now(struct dm_crypt_io *io)
 {
 	struct crypt_config *cc = io->cc;
 
-	if (cc->fast_xts && io->base_bio->bi_iter.bi_size > SZ_16K &&
+	if (cc->fast_xts && bio_data_dir(io->base_bio) == READ &&
+	    io->base_bio->bi_iter.bi_size > SZ_16K &&
 	    !(io->base_bio->bi_opf & REQ_SWAP) && !current_is_kswapd() &&
 	    !(current->flags & PF_MEMALLOC) &&
 	    cc->pcore_workers && cc->nr_pcores) {
 		unsigned int nr = cc->nr_pcores;
 		unsigned int cur = raw_smp_processor_id();
 		int cur_cluster = topology_cluster_id(cur);
-		bool prefer_remote = (bio_data_dir(io->base_bio) == READ);
 		unsigned int start = atomic_fetch_inc_relaxed(&cc->pcore_rr);
 		int chosen = -1;
 		int fallback_top_idle = -1;
@@ -2441,8 +2439,7 @@ static void kcryptd_queue_crypt_now(struct dm_crypt_io *io)
 			if (arch_scale_cpu_capacity(cand) < cc->pcore_min_cap)
 				continue;
 
-			is_remote = !prefer_remote ||
-				    topology_cluster_id(cand) != cur_cluster;
+			is_remote = topology_cluster_id(cand) != cur_cluster;
 			is_idle = idle_cpu(cand);
 
 			if (w->is_top && is_remote && is_idle) {
@@ -2471,7 +2468,7 @@ static void kcryptd_queue_crypt_now(struct dm_crypt_io *io)
 		if (likely(chosen >= 0)) {
 			struct kcryptd_pcore_worker *w = &cc->pcore_workers[chosen];
 
-			kthread_init_work(&io->kwork, kcryptd_pcore_kwork);
+			kthread_init_work(&io->kwork, kcryptd_pcore_read);
 			kthread_queue_work(w->worker, &io->kwork);
 			return;
 		}
@@ -3538,7 +3535,7 @@ static bool crypt_can_fast_xts(struct crypt_config *cc)
 /*
  * On heterogeneous CPUs (reported via arch_scale_cpu_capacity()), create one
  * dedicated kthread worker per performance core with a full-capacity
- * uclamp_min floor so bulk encryption/decryption stays off efficiency cores
+ * uclamp_min floor so bulk decryption stays off efficiency cores
  * and ramps cluster DVFS immediately. Respect DM_CRYPT_HIGH_PRIORITY for
  * MIN_NICE and restore CPU affinity across CPU hotplug / suspend-resume.
  */
@@ -3548,7 +3545,8 @@ static void crypt_init_pcore_workers(struct crypt_config *cc)
 	unsigned long *caps;
 	unsigned int cpu, count = 0, idx = 0;
 
-	if (!cc->fast_xts || test_bit(DM_CRYPT_SAME_CPU, &cc->flags))
+	if (!cc->fast_xts || test_bit(DM_CRYPT_SAME_CPU, &cc->flags) ||
+	    test_bit(DM_CRYPT_NO_READ_WORKQUEUE, &cc->flags))
 		return;
 
 	caps = kcalloc(nr_cpu_ids, sizeof(*caps), GFP_KERNEL);
