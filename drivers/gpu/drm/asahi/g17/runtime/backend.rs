@@ -373,6 +373,12 @@ impl job::Backend for Backend {
         drop(lease);
         if sources.is_empty() { return None; }
         if !unchecked.is_empty() {
+            // ready_fences() returns at most one scheduled fence per engine.
+            // Reclaim under the device lock could wait for a producer's retirement.
+            let additional = unchecked.len().checked_mul(2)?;
+            if publication_waits.reserve(additional, GFP_KERNEL).is_err() {
+                return refuse(Refusal::Collect);
+            }
             // Hoist the device mutex outside the leaf loop when any source was not already
             // confirmed via the lock-free `PublishedSource` snapshot.
             let state = self.shared.state.lock();
@@ -418,7 +424,7 @@ impl job::Backend for Backend {
                         return refuse(Refusal::Unscheduled);
                     };
                     for ready in ready_pair.into_iter().flatten() {
-                        if publication_waits.push(ready, GFP_KERNEL).is_err() {
+                        if publication_waits.push_within_capacity(ready).is_err() {
                             return refuse(Refusal::Collect);
                         }
                     }
@@ -611,6 +617,12 @@ impl job::Backend for Backend {
         drop(lease);
         if sources.is_empty() { return None; }
         if !unchecked.is_empty() {
+            // ready_fences() returns at most one scheduled fence per engine.
+            // Reclaim under the device lock could wait for a producer's retirement.
+            let additional = unchecked.len().checked_mul(2)?;
+            if publication_waits.reserve(additional, GFP_KERNEL).is_err() {
+                return refuse(Refusal::Collect);
+            }
             let state = self.shared.state.lock();
             let Some(firmware) = state.as_deref() else { return refuse(Refusal::Recovery) };
             if self.shared.crashed.load(Ordering::Acquire)
@@ -648,7 +660,7 @@ impl job::Backend for Backend {
                         return refuse(Refusal::Unscheduled);
                     };
                     for ready in ready_pair.into_iter().flatten() {
-                        if publication_waits.push(ready, GFP_KERNEL).is_err() {
+                        if publication_waits.push_within_capacity(ready).is_err() {
                             return refuse(Refusal::Collect);
                         }
                     }
