@@ -88,6 +88,8 @@ extern "C" {
 struct Cooling {
     inner: NonNull<c_void>,
     is_pmp: bool,
+    /// An active load needs a final idle update even without a CLPC provider.
+    load_active: bool,
     _dev: ARef<device::Device>,
 }
 
@@ -110,6 +112,7 @@ impl Cooling {
         Ok(Self {
             inner,
             is_pmp,
+            load_active: false,
             _dev: dev.into(),
         })
     }
@@ -126,12 +129,14 @@ impl Cooling {
         })
     }
 
-    fn update_load(&self, pstate: u32, util_pct: u32, active: bool) {
+    fn update_load(&mut self, pstate: u32, util_pct: u32, active: bool) {
+        self.load_active = active;
         // SAFETY: `self.inner` is live and the helper only writes atomics.
         unsafe { asahi_g16_cooling_update_load(self.inner.as_ptr(), pstate, util_pct, active) };
     }
 
-    fn clear_load(&self) {
+    fn clear_load(&mut self) {
+        self.load_active = false;
         // SAFETY: `self.inner` is live and the helper only writes atomics.
         unsafe { asahi_g16_cooling_clear_load(self.inner.as_ptr()) };
     }
@@ -460,9 +465,10 @@ impl Power {
         unsafe { asahi_g16_cooling_startup_poll_ms(self.cooling.inner.as_ptr()) }
     }
 
-    /// Whether the CLPC floor is held across an idle gap awaiting expiry.
-    pub(crate) fn clpc_holding(&self) -> bool {
-        self.clpc_hold.holding()
+    /// The PMP floor gets its own drain edge immediately in `report_work`.
+    pub(crate) fn needs_drain_poll(&self) -> bool {
+        self.clpc_hold
+            .needs_drain_poll(!self.clpc.0.is_null(), self.cooling.load_active)
     }
 
     fn clpc_ceiling(&self) -> (u32, u32) {

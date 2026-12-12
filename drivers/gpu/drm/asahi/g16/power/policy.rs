@@ -199,6 +199,12 @@ impl ClpcHold {
     pub(crate) fn holding(&self) -> bool {
         self.reported == Some(true) && self.idle_since.is_some()
     }
+
+    /// With no CLPC consumer there is no vote to withdraw. Keep the short
+    /// poll if the cooling device still needs to see the engine go idle.
+    pub(crate) fn needs_drain_poll(&self, has_clpc: bool, load_active: bool) -> bool {
+        self.holding() && (has_clpc || load_active)
+    }
 }
 
 /// Maximum inter-flight idle gap bridged for active-burst GPU demand.
@@ -1015,6 +1021,27 @@ mod tests {
         g.idle(T + RAMP_WINDOW_NS + 1);
         assert_eq!(g.govern(T + RAMP_WINDOW_NS + 2, PSTATE_MAX, false), cap);
         assert_eq!(g.demand, cap);
+    }
+
+    #[test]
+    fn drain_poll_requires_a_vote_or_an_active_cooling_load() {
+        let mut hold = ClpcHold::new();
+        for has_clpc in [false, true] {
+            for load_active in [false, true] {
+                assert!(!hold.needs_drain_poll(has_clpc, load_active));
+                assert_eq!(hold.report(true, T), Some(true));
+                assert!(!hold.needs_drain_poll(has_clpc, load_active));
+                assert_eq!(hold.report(false, T + 1), None);
+                assert_eq!(
+                    hold.needs_drain_poll(has_clpc, load_active),
+                    has_clpc || load_active
+                );
+                // An idle power service before expiry clears the cooling load.
+                assert_eq!(hold.needs_drain_poll(has_clpc, false), has_clpc);
+                assert!(hold.expire(T + 1 + CLPC_IDLE_HOLD_NS));
+                assert!(!hold.needs_drain_poll(has_clpc, false));
+            }
+        }
     }
 
     #[test]
