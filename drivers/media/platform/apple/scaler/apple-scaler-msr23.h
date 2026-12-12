@@ -11,6 +11,7 @@
 #define _APPLE_SCALER_MSR23_H_
 
 #include <linux/types.h>
+#include <linux/v4l2-controls.h>
 #include <linux/videodev2.h>
 
 /* The image: every block of a job lives in it. */
@@ -62,6 +63,9 @@ struct msr23_block {
 #define MSR23_NBLOCKS		10
 extern const struct msr23_block msr23_blocks[MSR23_NBLOCKS];
 
+/* AV1 gaussian_sequence (AV1 specification, section 7.18.3.3) */
+extern const s16 msr23_av1_gaussian_seq[2048];
+
 /**
  * struct msr23_pic - one side of a job
  * @fourcc: V4L2 pixel format
@@ -88,6 +92,9 @@ struct msr23_pic {
  * @vflip: mirror the result top to bottom, after the rotation
  * @enc: Y'CbCr encoding of the Y'CbCr side (both sides: the same)
  * @full: that side is full range
+ * @film_grain_en: @film_grain was set (a stateless AV1 decode feeds it)
+ * @film_grain: AV1 film grain parameters of the source frame, synthesised
+ *	and added by block 4 when V4L2_AV1_FILM_GRAIN_FLAG_APPLY_GRAIN is set
  *
  * The rectangles are in pixels, with even origins and sizes.
  */
@@ -98,6 +105,8 @@ struct msr23_job {
 	bool hflip, vflip;
 	enum v4l2_ycbcr_encoding enc;
 	bool full;
+	bool film_grain_en;
+	struct v4l2_ctrl_av1_film_grain film_grain;
 };
 
 /**
@@ -115,6 +124,7 @@ struct msr23_built {
 };
 
 bool msr23_format_ok(u32 fourcc);
+int msr23_check_film_grain(const struct v4l2_ctrl_av1_film_grain *fg);
 int msr23_check(const struct msr23_job *job);
 int msr23_build(const struct msr23_job *job, u32 *img, struct msr23_built *out);
 

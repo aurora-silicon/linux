@@ -79,6 +79,8 @@ struct asc_csc {
  * @wide: samples are 16 bits in memory (more than 8 significant bits)
  * @lossless: Apple lossless compressed 4:2:0 in one buffer (asc_lossless_geom())
  * @msr23_only: offered only by the firmware-fronted MSR23 engine
+ * @interchange: Apple Interchange compressed 4:2:0 in one buffer, read side
+ *	only (asc_interchange_geom())
  */
 struct asc_format {
 	u32 fourcc;
@@ -95,6 +97,7 @@ struct asc_format {
 	bool wide;
 	bool lossless;
 	bool msr23_only;
+	bool interchange;
 };
 
 /**
@@ -115,6 +118,27 @@ struct asc_lossless_geom {
 };
 
 void asc_lossless_geom(u32 width, u32 height, struct asc_lossless_geom *g);
+
+/**
+ * struct asc_interchange_geom - byte layout of one Apple Interchange picture
+ * @y_pitch: bytes of one row of luma tiles
+ * @y_meta: luma metadata offset
+ * @c: CbCr bodies offset
+ * @c_pitch: bytes of one row of CbCr tiles
+ * @c_meta: CbCr metadata offset
+ * @bytes: whole picture
+ *
+ * The layout AVD writes (fill_ix_comp()): 32x32 luma tiles of 1024 bytes
+ * (1280 at 10 bits) and 16x16 CbCr pair tiles of 512 (640), each plane's
+ * metadata right after its bodies on a power-of-two grid of tile slots (32
+ * and 8 bytes), every region 128-byte aligned.
+ */
+struct asc_interchange_geom {
+	u32 y_pitch, y_meta, c, c_pitch, c_meta, bytes;
+};
+
+void asc_interchange_geom(u32 width, u32 height, bool tenbit,
+			  struct asc_interchange_geom *g);
 
 /* One register write: byte offset in the MSR aperture and value. */
 struct asc_reg {
@@ -196,7 +220,10 @@ struct apple_scaler;
 struct apple_scaler_ctx;
 struct delayed_work;
 struct device;
+struct media_request;
+struct msr23_job;
 struct mutex;
+struct v4l2_ctrl_handler;
 struct v4l2_device;
 struct v4l2_m2m_ctx;
 struct v4l2_m2m_dev;
@@ -231,6 +258,11 @@ struct delayed_work *asc_kunit_watchdog(struct apple_scaler *asc);
 void asc_kunit_device_run(struct apple_scaler_ctx *ctx);
 irqreturn_t asc_kunit_irq(struct apple_scaler *asc);
 void asc_kunit_run_watchdog(struct apple_scaler *asc);
+struct v4l2_ctrl_handler *asc_kunit_init_msr23_ctx(struct apple_scaler_ctx *ctx);
+void asc_kunit_free_ctrls(struct apple_scaler_ctx *ctx);
+int asc_kunit_msr23_prepare_job(struct apple_scaler_ctx *ctx,
+				struct media_request *req,
+				struct msr23_job *job);
 #endif
 
 #endif /* APPLE_SCALER_HW_H */
