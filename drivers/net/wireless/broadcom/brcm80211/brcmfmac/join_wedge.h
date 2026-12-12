@@ -21,6 +21,10 @@
  * supplicant restart; reloading the firmware does. This tracker only decides
  * when the firmware is wedged; the caller resets the chip.
  *
+ * Only joins on the primary interface are timed, so joins on other
+ * interfaces cannot lend each other their start times. A reload takes every
+ * interface down, so no join decides one while another interface is in use.
+ *
  * Callers serialise access. Times are jiffies, passed in so that the logic
  * can be tested without a clock.
  */
@@ -113,15 +117,23 @@ static inline void brcmf_wedge_join_aborted(struct brcmf_join_wedge *w)
  * The firmware reported the outcome of a join. A success clears every
  * streak. A failure that took BRCMF_WEDGE_JOIN_FAST_MS or longer went over
  * the air and says nothing about the firmware, so it ends the streak too.
+ * @peer_busy is true when another interface is connected, joining, leaving
+ * or running an AP: a reload would take it down for a failure it does not
+ * share, so the streak ends there as well.
  */
 static inline enum brcmf_wedge_kind
 brcmf_wedge_join_done(struct brcmf_join_wedge *w, unsigned long now,
-		      bool success)
+		      bool success, bool peer_busy)
 {
 	bool fast;
 
 	if (success) {
 		brcmf_wedge_init(w);
+		return BRCMF_WEDGE_NONE;
+	}
+	if (peer_busy) {
+		w->join_pending = false;
+		w->fail_count = 0;
 		return BRCMF_WEDGE_NONE;
 	}
 	fast = w->join_pending &&

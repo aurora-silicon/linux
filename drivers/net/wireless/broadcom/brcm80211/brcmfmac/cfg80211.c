@@ -1468,15 +1468,49 @@ static void brcmf_wedge_escan_result(struct brcmf_cfg80211_info *cfg, s32 err)
 	brcmf_wedge_recover(cfg, kind);
 }
 
-static void brcmf_wedge_join_started_now(struct brcmf_cfg80211_info *cfg)
+/* Joins are timed only on the primary interface (see join_wedge.h). */
+static bool brcmf_wedge_timed_vif(struct brcmf_cfg80211_info *cfg,
+				  struct brcmf_cfg80211_vif *vif)
 {
+	return vif == cfg->p2p.bss_idx[P2PAPI_BSSCFG_PRIMARY].vif;
+}
+
+/*
+ * An interface other than @self is connected, joining, leaving or an AP. A
+ * snapshot taken without a lock, as in brcmf_get_vif_state_any(): best effort.
+ */
+static bool brcmf_wedge_peer_busy(struct brcmf_cfg80211_info *cfg,
+				  struct brcmf_cfg80211_vif *self)
+{
+	struct brcmf_cfg80211_vif *vif;
+
+	list_for_each_entry(vif, &cfg->vif_list, list) {
+		if (vif == self)
+			continue;
+		if (test_bit(BRCMF_VIF_STATUS_CONNECTED, &vif->sme_state) ||
+		    test_bit(BRCMF_VIF_STATUS_CONNECTING, &vif->sme_state) ||
+		    test_bit(BRCMF_VIF_STATUS_DISCONNECTING, &vif->sme_state) ||
+		    test_bit(BRCMF_VIF_STATUS_AP_CREATED, &vif->sme_state))
+			return true;
+	}
+	return false;
+}
+
+static void brcmf_wedge_join_started_now(struct brcmf_cfg80211_info *cfg,
+					 struct brcmf_cfg80211_vif *vif)
+{
+	if (!brcmf_wedge_timed_vif(cfg, vif))
+		return;
 	spin_lock_bh(&cfg->wedge_lock);
 	brcmf_wedge_join_started(&cfg->wedge, jiffies);
 	spin_unlock_bh(&cfg->wedge_lock);
 }
 
-static void brcmf_wedge_join_not_taken(struct brcmf_cfg80211_info *cfg)
+static void brcmf_wedge_join_not_taken(struct brcmf_cfg80211_info *cfg,
+				       struct brcmf_cfg80211_vif *vif)
 {
+	if (!brcmf_wedge_timed_vif(cfg, vif))
+		return;
 	spin_lock_bh(&cfg->wedge_lock);
 	brcmf_wedge_join_aborted(&cfg->wedge);
 	spin_unlock_bh(&cfg->wedge_lock);
@@ -1489,21 +1523,27 @@ static void brcmf_wedge_join_not_taken(struct brcmf_cfg80211_info *cfg)
  */
 static enum brcmf_wedge_kind
 brcmf_wedge_join_result(struct brcmf_cfg80211_info *cfg,
+			struct brcmf_cfg80211_vif *vif,
 			const struct brcmf_event_msg *e, const u8 *bssid,
 			bool completed)
 {
+	enum brcmf_wedge_kind kind = BRCMF_WEDGE_NONE;
 	unsigned long now = jiffies;
-	enum brcmf_wedge_kind kind;
-	unsigned long start;
-	bool timed;
+	unsigned long start = 0;
+	bool timed = false;
+	bool peer_busy;
 
-	spin_lock_bh(&cfg->wedge_lock);
-	start = cfg->wedge.join_start;
-	timed = cfg->wedge.join_pending;
-	kind = brcmf_wedge_join_done(&cfg->wedge, now, completed);
-	if (kind != BRCMF_WEDGE_NONE)
-		brcmf_wedge_init(&cfg->wedge);
-	spin_unlock_bh(&cfg->wedge_lock);
+	if (brcmf_wedge_timed_vif(cfg, vif)) {
+		peer_busy = brcmf_wedge_peer_busy(cfg, vif);
+		spin_lock_bh(&cfg->wedge_lock);
+		start = cfg->wedge.join_start;
+		timed = cfg->wedge.join_pending;
+		kind = brcmf_wedge_join_done(&cfg->wedge, now, completed,
+					     peer_busy);
+		if (kind != BRCMF_WEDGE_NONE)
+			brcmf_wedge_init(&cfg->wedge);
+		spin_unlock_bh(&cfg->wedge_lock);
+	}
 
 	if (!completed)
 		wiphy_info(cfg->wiphy,
@@ -2913,7 +2953,7 @@ brcmf_cfg80211_connect(struct wiphy *wiphy, struct net_device *ndev,
 	join_params = drvr->join_param_handler.get_struct_for_connect(
 		cfg, &join_params_size, params);
 
-	brcmf_wedge_join_started_now(cfg);
+	brcmf_wedge_join_started_now(cfg, ifp->vif);
 	if (join_params) {
 		err = brcmf_fil_bsscfg_data_set(ifp, "join", join_params,
 						join_params_size);
@@ -2952,7 +2992,7 @@ brcmf_cfg80211_connect(struct wiphy *wiphy, struct net_device *ndev,
 done:
 	if (err) {
 		clear_bit(BRCMF_VIF_STATUS_CONNECTING, &ifp->vif->sme_state);
-		brcmf_wedge_join_not_taken(cfg);
+		brcmf_wedge_join_not_taken(cfg, ifp->vif);
 	}
 	brcmf_dbg(TRACE, "Exit\n");
 	return err;
@@ -8355,8 +8395,8 @@ brcmf_bss_connect_done(struct brcmf_cfg80211_info *cfg,
 				  &ifp->vif->sme_state);
 			conn_params.status = WLAN_STATUS_AUTH_TIMEOUT;
 		}
-		wedge = brcmf_wedge_join_result(cfg, e, profile->bssid,
-						completed);
+		wedge = brcmf_wedge_join_result(cfg, ifp->vif, e,
+						profile->bssid, completed);
 		/* A join without a BSSID that failed names no BSS. */
 		if (!is_zero_ether_addr(profile->bssid))
 			conn_params.links[0].bssid = profile->bssid;
