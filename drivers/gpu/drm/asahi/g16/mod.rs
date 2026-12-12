@@ -884,6 +884,9 @@ impl Gpu {
         if let Err(error) = shared.start_engine() {
             dev_warn!(dev.as_ref(), "G16: no aurora-g16 debugfs ({:?})\n", error);
         }
+        // Run an initial idle poll so housekeeping samples thermal telemetry and arms
+        // backstop confirmation/release without waiting for the first userspace submission.
+        shared.poll_now();
         let stats = Arc::new(
             crate::stats::StatsSnapshot {
                 qualified_reader: Some(crate::stats::QualifiedReader::G16(stats::Reader(

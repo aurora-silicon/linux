@@ -1441,6 +1441,13 @@ static void isp_test_unit_shading(struct kunit *test)
 		lsc.x_coords[2] = lsc.x_coords[1];
 		KUNIT_EXPECT_FALSE(test, isp_setfile_unit_shading(isp, data, len, &lsc, 0));
 		lsc.x_coords[2] = coords[2];
+		lsc.y_coords[2] = lsc.y_coords[1];
+		KUNIT_EXPECT_FALSE(test, isp_setfile_unit_shading(isp, data, len, &lsc, 0));
+		lsc.y_coords[2] = coords[2];
+		KUNIT_EXPECT_FALSE(test, isp_setfile_unit_shading(isp, data, 0, &lsc, 0));
+		lsc.valid = false;
+		KUNIT_EXPECT_FALSE(test, isp_setfile_unit_shading(isp, data, len, &lsc, 0));
+		lsc.valid = true;
 		/* a shading centre below the frame */
 		KUNIT_EXPECT_FALSE(test, isp_setfile_unit_shading(isp, data, len, &lsc, 600));
 		nvm[3 * ISP_TEST_US_N + 7] = cpu_to_le16(0xfc00);

@@ -43,6 +43,9 @@
 #include "ane_h16_accel.h"
 #include "ane_mem.h"
 
+/* Coalesce bursts of parked FD closes (e.g. process exit) into one wake. */
+#define ANE_H16_CLOSE_WAKE_MS 20
+
 struct ane_h16_accel {
 	struct drm_device drm;
 	struct ane_h16_session *session;
@@ -50,6 +53,8 @@ struct ane_h16_accel {
 	struct workqueue_struct *sync_wq;
 	/* Async wake queued when an O_NONBLOCK request hits a parked engine. */
 	struct work_struct wake_work;
+	/* Coalesced wake queued when postclose() defers on a parked engine. */
+	struct delayed_work close_wake_work;
 	bool wake_work_ready;
 	atomic_t wake_err;
 };
@@ -92,12 +97,35 @@ static void ane_h16_wake_work(struct work_struct *work)
 	drm_dev_exit(idx);
 }
 
+static void ane_h16_close_wake_work(struct work_struct *work)
+{
+	struct ane_h16_accel *a = container_of(to_delayed_work(work),
+					       struct ane_h16_accel,
+					       close_wake_work);
+	bool has_deferred = false;
+	int idx;
+
+	if (!drm_dev_enter(&a->drm, &idx))
+		return;
+	if (a->session && a->session->ops->wake &&
+	    READ_ONCE(a->session->parked) &&
+	    !READ_ONCE(a->session->wake_blocked)) {
+		mutex_lock(a->session->lock);
+		has_deferred = !list_empty(&a->session->deferred);
+		mutex_unlock(a->session->lock);
+		if (has_deferred)
+			a->session->ops->wake(a->session->ctx, NULL);
+	}
+	drm_dev_exit(idx);
+}
+
 static void ane_h16_wake_work_cancel(struct drm_device *drm, void *res)
 {
 	struct ane_h16_accel *a = res;
 
 	WRITE_ONCE(a->wake_work_ready, false);
 	disable_work_sync(&a->wake_work);
+	disable_delayed_work_sync(&a->close_wake_work);
 }
 
 /*
@@ -1775,15 +1803,17 @@ static void ane_h16_postclose(struct drm_device *drm, struct drm_file *file)
 		 * Deferred on a runtime-parked engine, the close would wait for the
 		 * next request's wake and keep all of the program's memory mapped
 		 * until then, which for an on-demand client is most of the time.
-		 * Wake the engine now, as a request would: the wake leaves the
-		 * deferred program out of its replay and then releases it as lost,
-		 * with no firmware traffic. A system sleep in progress keeps it
-		 * deferred to the end of that sleep, as before.
+		 * Schedule a short coalesced wake so a burst of closes (such as a
+		 * multi-program process exiting after park) defers every closing
+		 * program first and runs one wake with zero unnecessary replays.
+		 * A system sleep in progress keeps it deferred to the end of sleep.
 		 */
 		if (deferred && a->session->ops->wake &&
 		    READ_ONCE(a->session->parked) &&
-		    !READ_ONCE(a->session->wake_blocked))
-			a->session->ops->wake(a->session->ctx, NULL);
+		    !READ_ONCE(a->session->wake_blocked) &&
+		    READ_ONCE(a->wake_work_ready))
+			schedule_delayed_work(&a->close_wake_work,
+					      msecs_to_jiffies(ANE_H16_CLOSE_WAKE_MS));
 		drm_dev_exit(idx);
 	}
 	mutex_destroy(&f->lock);
@@ -1894,6 +1924,7 @@ static void ane_h16_accel_do_unplug(struct ane_h16_accel *a)
 {
 	WRITE_ONCE(a->wake_work_ready, false);
 	disable_work_sync(&a->wake_work);
+	disable_delayed_work_sync(&a->close_wake_work);
 	drm_dev_unplug(&a->drm);
 }
 
@@ -1943,6 +1974,7 @@ ane_h16_accel_register_dev(struct device *dev, struct ane_h16_session *session)
 	if (ret)
 		return ERR_PTR(ret);
 	INIT_WORK(&a->wake_work, ane_h16_wake_work);
+	INIT_DELAYED_WORK(&a->close_wake_work, ane_h16_close_wake_work);
 	ret = drmm_add_action_or_reset(&a->drm, ane_h16_wake_work_cancel, a);
 	if (ret)
 		return ERR_PTR(ret);

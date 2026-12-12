@@ -3971,7 +3971,8 @@ static bool apple_t6030_msi_slice_valid(u32 base, u32 count, u32 aic_irq,
 	       count == 32 && aic_irq == aic_base + base;
 }
 
-/* One bit per 32-vector slice of T8122's shared MSI window: no two bridges share one. */
+/* Each die has a separate window of 256 vectors in 32-vector slices. */
+#define APPLE_PCIEC_SLICES_PER_DIE (256 / 32)
 static DEFINE_MUTEX(apple_t8122_msi_lock);
 static unsigned long apple_t8122_msi_claimed;
 
@@ -3982,9 +3983,9 @@ static void apple_t8122_msi_release(void *data)
 	mutex_unlock(&apple_t8122_msi_lock);
 }
 
-static int apple_t8122_msi_claim(struct apple_pcie *pcie, u32 base)
+static int apple_t8122_msi_claim(struct apple_pcie *pcie, u32 base, u32 die)
 {
-	unsigned long slice = base / 32;
+	unsigned long slice = die * APPLE_PCIEC_SLICES_PER_DIE + base / 32;
 	bool taken;
 
 	mutex_lock(&apple_t8122_msi_lock);
@@ -4077,15 +4078,25 @@ static int apple_msi_init(struct apple_pcie *pcie)
 	} else if (pcie->hw == &t8122_pciec_hw || pcie->hw == &t6040_pciec_hw) {
 		struct resource ecam;
 		u32 expected_base, aic_base;
-		int irq_idx;
+		int irq_idx, port_die = -1;
 
 		if (of_address_to_resource(to_of_node(fwnode), 0, &ecam))
 			goto invalid_slice;
+		if (args.args_count == 4 && pcie->hw == &t8122_pciec_hw) {
+			struct of_phandle_args port;
+
+			/* The same vector numbers can be used on different dies. */
+			if (of_irq_parse_one(to_of_node(fwnode), 0, &port))
+				goto invalid_slice;
+			if (port.np == args.np && port.args_count == 4 && !port.args[0] &&
+			    port.args[1] < BITS_PER_LONG / APPLE_PCIEC_SLICES_PER_DIE)
+				port_die = port.args[1];
+			of_node_put(port.np);
+		}
 		irq_idx = apple_pciec_msi_irq_index(args.args_count,
 						    args.args[0], args.args[1],
 						    args.args[2], args.args[3],
-						    IRQ_TYPE_EDGE_RISING,
-						    pcie->hw == &t8122_pciec_hw);
+						    IRQ_TYPE_EDGE_RISING, port_die);
 		if (irq_idx < 0)
 			goto invalid_slice;
 		/* These ECAM apertures identify the ADT bridges of each SoC. */
@@ -4139,7 +4150,8 @@ static int apple_msi_init(struct apple_pcie *pcie)
 			if (ret < 0)
 				goto invalid_slice;
 			aic_base = ret;
-			ret = apple_t8122_msi_claim(pcie, expected_base);
+			ret = apple_t8122_msi_claim(pcie, expected_base,
+						    irq_idx == 2 ? port_die : 0);
 			if (ret) {
 				of_node_put(args.np);
 				return ret;	/* -EBUSY, logged by the claim */

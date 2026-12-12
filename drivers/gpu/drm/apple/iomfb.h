@@ -225,6 +225,12 @@ enum dcpep_method {
 	 * see dcp_v27_set_cm_mode(). No 27.0 ID, so it is never required.
 	 */
 	dcpep_v27_cm_mode_a007,
+	/*
+	 * Firmware 27.2 IOMFB block set/get, see
+	 * dcp_panel_clear_layer0_curve(). Never required.
+	 */
+	dcpep_v27_set_block_a119,
+	dcpep_v27_get_block_a120,
 	dcpep_num_methods
 };
 
