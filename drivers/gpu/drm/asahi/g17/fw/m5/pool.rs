@@ -20,15 +20,24 @@ pub(crate) fn select_render_pool(board: &Board) {
     RENDER_BLOCK_BYTES.store(block, Ordering::Relaxed);
     POOL_BYTES.store(pool, Ordering::Relaxed);
     J813_POOLS.store(board.j813_forms(), Ordering::Relaxed);
+    G17P_POOLS.store(board.g17p_regs(), Ordering::Relaxed);
 }
 
 /// macOS 27.0 on the J813 (common 26A428) keeps its pools in the G17P form: a 0x68-byte
 /// control (run cursor +0x48, state +0x4c, completed +0x54, class +0x60), a run list of
 /// 0x40-byte slots, and four-word page-pool rows on a 0x20 stride.
 static J813_POOLS: AtomicBool = AtomicBool::new(false);
+/// G17P silicon packs each 0x20-byte page-pool descriptor row with the directory size in
+/// word 0 `[63:41]`, shifted counters in word 1 (`<< 5`, `<< 33`, `<< 61`), and page count
+/// alone in word 2, leaving word 3 firmware-owned.
+static G17P_POOLS: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn j813_pools() -> bool {
     J813_POOLS.load(Ordering::Relaxed)
+}
+
+pub(crate) fn g17p_pools() -> bool {
+    G17P_POOLS.load(Ordering::Relaxed)
 }
 
 /// Offset of the firmware-completed counter in this board's pool control.
@@ -78,6 +87,18 @@ impl PoolState {
         u64::from_le_bytes(self.0[offset..offset + 8].try_into().unwrap())
     }
     pub(crate) fn descriptor(&self) -> [u64; 8] {
+        if g17p_pools() {
+            return [
+                (self.u32(0x1c) << 41) | (self.u64(0x14) >> 7),
+                (self.u32(0x28) << 61) | (self.u32(0x24) << 33) | (self.u32(0x20) << 5),
+                self.u32(0x2c),
+                0,
+                0,
+                0,
+                0,
+                0,
+            ];
+        }
         [self.u64(0x14) >> 7 | self.u32(0x28) << 61,
          self.u64(0x20), self.u32(0x2c) | self.u32(0x1c) << 32, 0,
          self.u64(0x30) >> 6 | self.u32(0x40) << 44,
@@ -85,6 +106,18 @@ impl PoolState {
          self.u32(0x48), self.u32(0x38) | self.u32(0x4c) << 32]
     }
     pub(crate) fn restore(&mut self, words: [u64; 8]) {
+        if g17p_pools() {
+            let values = [
+                (words[1] >> 61) & 1,
+                (words[1] >> 5) & 0x3f_ffff,
+                (words[1] >> 33) & 0x3f_ffff,
+                words[2] & 0x3f_ffff,
+            ];
+            for (offset, value) in SAVED_FIELDS.into_iter().zip(values) {
+                self.0[offset..offset + 4].copy_from_slice(&(value as u32).to_le_bytes());
+            }
+            return;
+        }
         let values = [words[0] >> 61 & 1, words[1] & 0x0fff_ffff,
             words[1] >> 32 & 0x0fff_ffff, words[2] & 0x0fff_ffff,
             words[5] & 0x0fff_ffff, words[6] & 0xffff,
@@ -98,6 +131,9 @@ impl PoolState {
     /// its mutable counters. Reserved bits are not host address bits.
     pub(crate) fn matches(&self, words: &[u64; 8]) -> bool {
         let own = self.descriptor();
+        if g17p_pools() {
+            return words[0] == own[0];
+        }
         words[0] & ((1 << 35) - 1) == own[0] & ((1 << 35) - 1)
             && words[2] >> 32 == own[2] >> 32
             && words[4] == own[4]
@@ -249,6 +285,18 @@ fn validate_layout(p: PoolLayout) -> Result<(), PoolError> {
 
 pub(crate) fn initial_uma_descriptor(p: PoolLayout) -> Result<[u64; 8], PoolError> {
     validate_layout(p)?;
+    if g17p_pools() {
+        return Ok([
+            (u64::from(p.geometry.directory_entries) << 41) | (p.directory >> 7),
+            u64::from(p.geometry.pages) << 33,
+            u64::from(p.geometry.pages),
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]);
+    }
     if p.geometry.g17s_render_blocks {
         let blocks = p.geometry.blocks as u64;
         return Ok([p.directory >> 7, u64::from(p.geometry.pages) << 32,
@@ -370,5 +418,42 @@ mod tables_tests {
         let last = PRIVATE_TOP - BLOCK_BYTES as u64;
         assert!(matches!(encode_directory(g, last, &mut directory), Err(PoolError::Address)));
         assert!(encode_directory(g, last - BLOCK_BYTES as u64, &mut directory).is_ok());
+    }
+
+    #[test]
+    fn g17p_pool_descriptor_round_trips_shifted_layout() {
+        let prev_j813 = J813_POOLS.swap(true, Ordering::Relaxed);
+        let prev_g17p = G17P_POOLS.swap(true, Ordering::Relaxed);
+        let g = PoolGeometry::new(8, 0x8_0000).unwrap();
+        let layout = PoolLayout {
+            geometry: g,
+            directory: 0x80_0281_0000,
+            freelist: 0x80_02c1_0000,
+            hardware_id: 2,
+        };
+        let initial = initial_uma_descriptor(layout).unwrap();
+        assert_eq!(initial[0], (0x8_0000u64 << 41) | (layout.directory >> 7));
+        assert_eq!(initial[1], u64::from(g.pages) << 33);
+        assert_eq!(initial[2], u64::from(g.pages));
+        assert_eq!(initial[3], 0);
+
+        let mut state = PoolState([0; STATE_BYTES]);
+        encode_g17s_render_state(layout, 0xffff_fc20_0001_0000, &mut state.0).unwrap();
+        assert_eq!(state.descriptor()[..4], initial[..4]);
+        let mut updated = state.descriptor();
+        updated[1] = (1u64 << 61) | (0x123u64 << 33) | (0x456u64 << 5);
+        updated[2] = 0x789;
+        assert!(state.matches(&updated));
+        state.restore(updated);
+        assert_eq!(state.u32(0x28), 1);
+        assert_eq!(state.u32(0x20), 0x456);
+        assert_eq!(state.u32(0x24), 0x123);
+        assert_eq!(state.u32(0x2c), 0x789);
+        let mut wrong = updated;
+        wrong[0] ^= 1 << 41;
+        assert!(!state.matches(&wrong));
+
+        J813_POOLS.store(prev_j813, Ordering::Relaxed);
+        G17P_POOLS.store(prev_g17p, Ordering::Relaxed);
     }
 }

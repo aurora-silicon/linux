@@ -252,7 +252,8 @@ pub(crate) fn controls(
         board,
         fragment_event_control: regs::fragment_event_control(true, 1),
         ta: stage(0x4054b), fragment: stage(0x104054b),
-        ta_tile_control: 0x10c08860, ta_dispatch_control: 0x700,
+        ta_tile_control: if board.g17p_regs() { 0x8860 } else { 0x10c08860 },
+        ta_dispatch_control: 0x700,
         fragment_raster_control: 0x200000ff0200, fragment_tile_flags: 0x200003717f,
         store_pipeline_2_bind: pass.eot_rsrc_spec << 32,
         store_pipeline_2: pass.usc_base + u64::from(pass.eot_offset & !7),
@@ -623,7 +624,7 @@ mod tests {
             ta_notify: false,
             ta: stage(2, 0),
             fragment: stage(3, 0x4000),
-            programs: RegisterPrograms::V25G83,
+            programs: RegisterPrograms::G17P,
             ta_mode_1: false,
             clusters: J700_26B123.clusters,
             deflake: Deflake::ONE_CLUSTER,
@@ -656,6 +657,7 @@ mod tests {
         // 64x64 -> mtile_x=4, mtile_y=4; G17P 9-bit fields: (12) | (8<<9) | (4<<18) = 0x10100c
         assert_eq!(find(ta, 0x1c069), Some(0x10100c));
         assert_eq!(find(ta, 0x1c071), Some(0x10100c));
+        assert_eq!(find(ta, 0x1c8f8), Some(0x8860));
         assert!(find(ta, 0x1ca50).is_none());
         assert!(find(ta, 0x1ca70).is_none());
         let frag = &workspace.fragment[..workspace.fragment_count];
