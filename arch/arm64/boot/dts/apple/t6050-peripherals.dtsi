@@ -384,6 +384,10 @@
 	power-domains = <&ps_fab5_soc>;
 };
 
+&ps_auss {
+	power-domains = <&ps_fab5_soc>;
+};
+
 &pmgr1 {
 	ps_ispsens0: power-controller@100 {
 		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";

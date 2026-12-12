@@ -1139,7 +1139,7 @@
 				label = "atc0-common";
 				#power-domain-cells = <0x00>;
 				#reset-cells = <0x00>;
-				power-domains = <&{/soc/power-management@280600000/power-controller@1e0}>;
+				power-domains = <&ps_fab3_soc>;
 				status = "okay";
 			};
 
@@ -1150,6 +1150,7 @@
 				label = "atc1_common";
 				#power-domain-cells = <0x00>;
 				#reset-cells = <0x00>;
+				power-domains = <&ps_fab3_soc>;
 				status = "okay";
 			};
 
@@ -1160,6 +1161,7 @@
 				label = "atc2_common";
 				#power-domain-cells = <0x00>;
 				#reset-cells = <0x00>;
+				power-domains = <&ps_fab5_soc>;
 				status = "okay";
 			};
 
@@ -1170,6 +1172,7 @@
 				label = "atc3_common";
 				#power-domain-cells = <0x00>;
 				#reset-cells = <0x00>;
+				power-domains = <&ps_fab5_soc>;
 				status = "okay";
 			};
 
@@ -1378,6 +1381,7 @@
 				label = "auss";
 				#power-domain-cells = <0x00>;
 				#reset-cells = <0x00>;
+				power-domains = <&ps_fab5_soc>;
 				apple,always-on;
 				status = "okay";
 			};
@@ -1425,7 +1429,7 @@
 				status = "okay";
 			};
 
-			power-controller@1e0 {
+			ps_fab3_soc: power-controller@1e0 {
 				compatible = "apple,t6050-pmgr-pwrstate" ,
 					"apple,t8103-pmgr-pwrstate" ;
 				reg = <0x1e0 0x04>;
@@ -1437,7 +1441,7 @@
 				status = "okay";
 			};
 
-			power-controller@1f0 {
+			ps_fab5_soc: power-controller@1f0 {
 				compatible = "apple,t6050-pmgr-pwrstate" ,
 					"apple,t8103-pmgr-pwrstate" ;
 				reg = <0x1f0 0x04>;
@@ -1445,7 +1449,8 @@
 				#reset-cells = <0x00>;
 				label = "fab5-soc";
 				power-domains = <&{/soc/power-management@280600000/power-controller@1d8}>;
-				status = "disabled";
+				apple,firmware-owned;
+				status = "okay";
 			};
 
 			power-controller@1f8 {
