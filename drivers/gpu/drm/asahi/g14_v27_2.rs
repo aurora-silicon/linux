@@ -1612,6 +1612,22 @@ impl Runtime {
             .ok_or(PublishError::RenderDrain)?;
         state.rendering.reserve(1, GFP_KERNEL).map_err(|_| ENOMEM)?;
         let context = bind.slot();
+        // Debug (linux#5537 R4): word 0x74 when this render's UAT context slot changes owner and
+        // when its queue creates a parameter-buffer binding, to find the snapshot the timeout uses.
+        {
+            static SLOT_VM: [core::sync::atomic::AtomicU64; 128] =
+                [const { core::sync::atomic::AtomicU64::new(0) }; 128];
+            let vm_id = packet.vm.id();
+            let ctx_new = SLOT_VM.get(context as usize)
+                .is_some_and(|owner| owner.swap(vm_id, Ordering::Relaxed) != vm_id);
+            let pb_new = matches!(scene.buffer_op, Some(render::BufferOp::Rebuild));
+            if ctx_new || pb_new {
+                let [q_tiler, q_fragment] = state.root.render_scheduler_words();
+                dev_info!(self.dev,
+                    "GPU: q74snap vm={} ctx={} ctx_new={} pb_slot={} pb_info={:#x} pb_new={} tiler={:?} fragment={:?}\n",
+                    vm_id, context, ctx_new, scene.slot(), scene.info_va(), pb_new, q_tiler, q_fragment);
+            }
+        }
         let (tiler, tiler_stamp) = state.root.render_queue(TILER);
         let (fragment, fragment_stamp) = state.root.render_queue(FRAGMENT);
         let stamps = [tiler_stamp.next(), predecessor.unwrap_or(fragment_stamp).next()];

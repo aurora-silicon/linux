@@ -100,6 +100,11 @@ impl Prep {
         self.scene.slot()
     }
 
+    /// Debug (linux#5537 R4): the parameter-buffer info record this render names.
+    pub(crate) fn info_va(&self) -> u64 {
+        self.info_va
+    }
+
     /// Clears the tiler's TPC storage after a firmware recovery stopped the tiler.
     /// Zeroes the scene's TPC after a firmware recovery stopped its tiler.
     ///
