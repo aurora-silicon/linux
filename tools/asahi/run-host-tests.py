@@ -140,6 +140,7 @@ ASAHI_TESTS = {
                                    'skip-pwm-check', 'unsafe-pwm-step',
                                    'ignore-pwm-error', 'wrong-pwm-divider',
                                    'forget-voltage-fault', 'ignore-planner-voltage',
+                                   'ignore-writable-loss',
                                    'ignore-read-only-change', 'ignore-read-only-limit',
                                    'skip-stepdown-on-volt-error', 'raise-on-volt-error',
                                    'relax-on-dropout',

@@ -2020,6 +2020,19 @@ gp100_clk_apply_plan_locked(struct gp100_clk *clk,
 		cur_uv = nvkm_volt_get(device->volt);
 
 	/*
+	 * Losing a writable rail after planning must not strand an active
+	 * boost when the requested PLL change is refused. Park before the
+	 * guard can accept the current clock. Never raise a parked clock.
+	 */
+	if (plan->need_volt && cur_uv <= 0 &&
+	    clk->cur_khz > gp100_clk_lowest_opp_khz(clk->sppll0_khz)) {
+		ret = gp100_clk_plan_safe_stepdown(clk, plan->khz, 0, false,
+						   plan->temp_c, plan);
+		if (ret)
+			return ret;
+	}
+
+	/*
 	 * A read-only controller cannot restore the voltage used to plan
 	 * this clock. Recheck a changed sample before either fast path and
 	 * replace the plan in place so devfreq accounts for a step-down.
