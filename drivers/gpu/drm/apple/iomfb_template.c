@@ -2641,7 +2641,8 @@ static void dcp_prepare_clear_swap(struct apple_dcp *dcp, void *request)
 	memset(swap, 0, sizeof(*swap));
 
 	swap->swap.swap_enabled =
-		swap->swap.swap_completed = IOMFB_SET_BACKGROUND | 0x7;
+		swap->swap.swap_completed = IOMFB_SET_BACKGROUND | 0x7 |
+			(dcp->iomfb_surfaces[0] & GENMASK(DCP_MAX_PLANES - 1, 0));
 	if (dcp->camera_ind.has_surf) {
 		swap->swap.swap_enabled |= BIT(dcp->camera_ind.surf);
 		swap->swap.swap_completed = swap->swap.swap_enabled;
@@ -5369,7 +5370,8 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 	 * sticks around.
 	 */
 	if (!dcp->surfaces_cleared) {
-		req->swap.swap_enabled = IOMFB_SET_BACKGROUND | 0x7;
+		req->swap.swap_enabled = IOMFB_SET_BACKGROUND | 0x7 |
+			(dcp->iomfb_surfaces[0] & GENMASK(DCP_MAX_PLANES - 1, 0));
 		if (dcp->camera_ind.has_surf) {
 			req->swap.swap_enabled |= BIT(dcp->camera_ind.surf);
 #if !DCP_FW_H17(DCP_FW_VER)
