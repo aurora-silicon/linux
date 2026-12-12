@@ -8268,6 +8268,49 @@ static void apple_sleep_ave_find(struct apple_sleep *s)
 	}
 }
 
+static bool apple_sleep_ave_boot_cycled;
+
+/*
+ * Firmware leaves the AVE complex on at boot (CLUSTER_UP_DONE set) while the
+ * encoder domains are off. On macOS 27.2 firmware, raising an encoder domain
+ * under that inherited boot state leaves the encoder DARTs readable but raises
+ * SError on any register write until the complex has been cycled once through
+ * off and back on.
+ */
+static bool apple_sleep_ave_boot_cycle_needed(const struct apple_sleep *s)
+{
+	unsigned int i;
+
+	if (!s->soc->has_ave || !s->cluster || !s->ps)
+		return false;
+	if (!(readl(s->cluster + CLUSTER_AVE) & CLUSTER_ON))
+		return false;
+	for (i = 0; i < s->soc->nave_domains; i++) {
+		if (readl(s->ps + s->soc->ave_domains[i]) & (PS_BUSY | PS_ACTUAL))
+			return false;
+	}
+	return true;
+}
+
+static int apple_sleep_ave_boot_cycle(struct apple_sleep *s)
+{
+	u32 val;
+	int ret;
+
+	if (!apple_sleep_ave_boot_cycle_needed(s))
+		return 0;
+
+	writel(CLUSTER_UP_DONE, s->cluster + CLUSTER_AVE);
+	ret = readl_poll_timeout_atomic(s->cluster + CLUSTER_AVE, val, !val, 1,
+					CLUSTER_TIMEOUT_US);
+	if (ret) {
+		dev_warn(s->dev, "AVE complex didn't go off at boot: %#x\n", val);
+		return ret;
+	}
+
+	return apple_sleep_ave_pd_on(&s->ave_pd);
+}
+
 /* The complex as the parent of the encoders' domains, or left to .prepare if none is enabled. */
 static int apple_sleep_ave_pd_init(struct apple_sleep *s)
 {
@@ -8278,6 +8321,14 @@ static int apple_sleep_ave_pd_init(struct apple_sleep *s)
 	apple_sleep_ave_find(s);
 	if (!s->ave_nchildren)
 		return 0;
+
+	/*
+	 * Cycle once before linking subdomains (which may defer until PMGR and
+	 * PMC register theirs), so an encoder DART probing before deferred
+	 * linking completes sees a cleanly powered complex.
+	 */
+	if (!apple_sleep_ave_boot_cycled && !apple_sleep_ave_boot_cycle(s))
+		apple_sleep_ave_boot_cycled = true;
 
 	s->ave_pd.name = "ave_complex";
 	s->ave_pd.power_on = apple_sleep_ave_pd_on;
