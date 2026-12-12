@@ -11,6 +11,18 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 MUTATIONS = {
+    "duplicate-vin": ("vin->entries[j].id == e->id", "false"),
+    "unknown-vin": ("if (e->id == NVBIOS_VIN_ID_UNDEFINED)", "if (false)"),
+    "vin-position": ("next.entries[j] = *r;", "next.entries[i] = *r;"),
+    "vin-revision": ("r->revision != vin->cal_rev", "false"),
+    "vin-zero-slope": ("!r->slope_uv", "false"),
+    "vin-skip-missing": ("if (active != count)", "if (false && active != count)"),
+    "vin-repeat-record": ("(next.valid & BIT(j))", "false"),
+    "vin-early-map": ("next.valid |= BIT(j);", "next.valid |= BIT(j); *map = next;"),
+    "vin-last-map": ("memset(map, 0, sizeof(*map));", ""),
+    "vin-index-mask": ("next.valid |= BIT(j);", "next.valid |= BIT(i);"),
+    "vin-mixed-format": ("if (e->type != NVBIOS_VIN_TYPE_V10)\n\t\t\treturn -EOPNOTSUPP;",
+                         "if (false) return -EOPNOTSUPP;"),
     "narrow-companion": ("limit * ratio[i] / 100", "(u16)(limit * ratio[i]) / 100"),
     "ignore-program-end": ("ph + t->prog_count * t->stride", "ph + t->stride"),
     "ignore-companion-max": ("if (limit > bound)", "if (false && limit > bound)"),
@@ -330,6 +342,57 @@ static void test_ratio_plan(void)
 	assert(!plan.domains);
 }
 
+static void test_vin_binding(void)
+{
+	u8 rom[1024];
+	struct nvkm_bios bios = { .data = rom, .size = sizeof(rom) };
+	struct nvbios_vin_table vin;
+	struct nvbios_vin_v10_map map;
+	struct nvbios_vin_v10_record records[] = {
+		{ .id = 10, .revision = 2, .slope_uv = 9900, .intercept_uv = 470125 },
+		{ .id = 3, .revision = 2, .slope_uv = 10100, .intercept_uv = 465250 },
+	};
+
+	/* A disabled slot may retain an ID. Ignore it without compacting. */
+	build_valid_rom(rom, sizeof(rom));
+	memcpy(rom + 0x200 + 15, rom + 0x200 + 12, 3);
+	rom[0x200 + 12] = NVBIOS_VIN_TYPE_DISABLED;
+	assert(!nvbios_vin_parse(&bios, &vin));
+	assert(!nvbios_vin_bind_v10(&vin, records, 2, &map));
+	assert(map.valid == (BIT(0) | BIT(2)));
+	assert(map.entries[0].id == 3 && map.entries[0].slope_uv == 10100);
+	assert(map.entries[2].id == 10 && map.entries[2].intercept_uv == 470125);
+	assert(!map.entries[1].slope_uv);
+	assert(vin.slope_uv == 10000 && vin.intercept_uv == 450000);
+
+	/* A bad final record must discard both old and partial bindings. */
+	records[1].revision++;
+	assert(nvbios_vin_bind_v10(&vin, records, 2, &map) == -EINVAL);
+	assert(!map.valid && !map.entries[2].slope_uv && !map.entries[0].id);
+	records[1].revision--;
+	records[1].id = 10;
+	assert(nvbios_vin_bind_v10(&vin, records, 2, &map) == -EINVAL);
+	records[1].id = 5;
+	assert(nvbios_vin_bind_v10(&vin, records, 2, &map) == -EINVAL);
+	records[1].id = 3;
+	records[1].slope_uv = 0;
+	assert(nvbios_vin_bind_v10(&vin, records, 2, &map) == -EINVAL);
+	records[1].slope_uv = 10100;
+	assert(nvbios_vin_bind_v10(&vin, records, 1, &map) == -EINVAL);
+	assert(nvbios_vin_bind_v10(&vin, records, 0, &map) == -EINVAL);
+	assert(nvbios_vin_bind_v10(&vin, records, 256, &map) == -EINVAL);
+	assert(nvbios_vin_bind_v10(&vin, NULL, 2, &map) == -EINVAL);
+	assert(nvbios_vin_bind_v10(&vin, records, 2, NULL) == -EINVAL);
+	vin.cal_type = NVBIOS_VIN_CAL_TYPE_V20;
+	assert(nvbios_vin_bind_v10(&vin, records, 2, &map) == -EOPNOTSUPP);
+	vin.cal_type = NVBIOS_VIN_CAL_TYPE_V10;
+	vin.entries[2].type = NVBIOS_VIN_TYPE_V20;
+	assert(nvbios_vin_bind_v10(&vin, records, 2, &map) == -EOPNOTSUPP);
+	vin.count = NVBIOS_VIN_MAX_ENTRIES + 1;
+	assert(nvbios_vin_bind_v10(&vin, records, 2, &map) == -EINVAL);
+	assert(!map.valid);
+}
+
 int main(void)
 {
 	u8 rom[1024];
@@ -339,6 +402,7 @@ int main(void)
 	int ret;
 
 	test_ratio_plan();
+	test_vin_binding();
 
 	/* 1. Happy path */
 	build_valid_rom(rom, sizeof(rom));
@@ -354,6 +418,14 @@ int main(void)
 	assert(vin.entries[0].id == 3);
 	assert(vin.entries[1].id == 10);
 	assert(vin.entries[2].type == NVBIOS_VIN_TYPE_DISABLED);
+
+	/* Active calibration sources must be identifiable without table order. */
+	rom[0x200 + 12 + 2] = 3;
+	assert(nvbios_vin_parse(&bios, &vin) == -EINVAL && !vin.count);
+	rom[0x200 + 12 + 2] = NVBIOS_VIN_ID_UNDEFINED;
+	assert(nvbios_vin_parse(&bios, &vin) == -EINVAL && !vin.count);
+	build_valid_rom(rom, sizeof(rom));
+	assert(!nvbios_vin_parse(&bios, &vin));
 
 	ret = nvbios_nafll_parse(&bios, &vin, &nafll);
 	assert(ret == 0);

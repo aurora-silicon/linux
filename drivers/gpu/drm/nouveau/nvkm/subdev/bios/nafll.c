@@ -142,19 +142,82 @@ nvbios_vin_parse(struct nvkm_bios *bios, struct nvbios_vin_table *vin)
 	for (i = 0; i < ent_cnt; i++) {
 		u32 eo = off + hdr_sz + i * ent_sz;
 		struct nvbios_vin_entry *e = &vin->entries[i];
+		u8 j;
 
 		e->type = nvbios_rd08(bios, eo + 0);
 		e->volt_domain = nvbios_rd08(bios, eo + 1);
 		e->id = nvbios_rd08(bios, eo + 2);
 		e->flls_shared_mask = 0;
 
-		if (e->type != NVBIOS_VIN_TYPE_DISABLED &&
-		    e->type != NVBIOS_VIN_TYPE_V10 &&
-		    e->type != NVBIOS_VIN_TYPE_V20)
+		if (e->type == NVBIOS_VIN_TYPE_DISABLED)
+			continue;
+		if (e->type != NVBIOS_VIN_TYPE_V10 && e->type != NVBIOS_VIN_TYPE_V20)
 			return -EINVAL;
+		if (e->id == NVBIOS_VIN_ID_UNDEFINED)
+			return -EINVAL;
+		for (j = 0; j < i; j++) {
+			if (vin->entries[j].type != NVBIOS_VIN_TYPE_DISABLED &&
+			    vin->entries[j].id == e->id)
+				return -EINVAL;
+		}
 	}
 
 	vin->count = ent_cnt;
+	return 0;
+}
+
+/*
+ * Pair decoded V10 calibration with the active VIN descriptors. The fuse
+ * reader supplies device IDs, while FLLs refer to descriptor indices.
+ * Require a complete set from the revision described by the VBIOS.
+ */
+int
+nvbios_vin_bind_v10(const struct nvbios_vin_table *vin,
+		    const struct nvbios_vin_v10_record *records, unsigned int count,
+		    struct nvbios_vin_v10_map *map)
+{
+	struct nvbios_vin_v10_map next = {};
+	unsigned int i, j, active = 0;
+
+	if (!map)
+		return -EINVAL;
+	memset(map, 0, sizeof(*map));
+	if (!vin || !records || !count || count > vin->count ||
+	    vin->count > NVBIOS_VIN_MAX_ENTRIES)
+		return -EINVAL;
+	if (vin->version != VIN_DESC_V10 || vin->cal_type != NVBIOS_VIN_CAL_TYPE_V10)
+		return -EOPNOTSUPP;
+
+	for (i = 0; i < vin->count; i++) {
+		const struct nvbios_vin_entry *e = &vin->entries[i];
+
+		if (e->type == NVBIOS_VIN_TYPE_DISABLED)
+			continue;
+		if (e->type != NVBIOS_VIN_TYPE_V10)
+			return -EOPNOTSUPP;
+		active++;
+	}
+	if (active != count)
+		return -EINVAL;
+
+	for (i = 0; i < count; i++) {
+		const struct nvbios_vin_v10_record *r = &records[i];
+
+		if (r->revision != vin->cal_rev || !r->slope_uv ||
+		    r->id == NVBIOS_VIN_ID_UNDEFINED)
+			return -EINVAL;
+		for (j = 0; j < vin->count; j++) {
+			if (vin->entries[j].type == NVBIOS_VIN_TYPE_V10 &&
+			    vin->entries[j].id == r->id)
+				break;
+		}
+		if (j == vin->count || (next.valid & BIT(j)))
+			return -EINVAL;
+		next.entries[j] = *r;
+		next.valid |= BIT(j);
+	}
+
+	*map = next;
 	return 0;
 }
 
