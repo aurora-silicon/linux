@@ -497,9 +497,10 @@ pub(crate) const T6030: PlatformProfile = PlatformProfile {
 /// the part as sensor-id `0x3352` at 8 MHz, powered by NUB GPIO 53
 /// (`t6031-peripheral-buses.dtsi`). The J514c ADT has the same nodes.
 ///
-/// Otherwise T6030's warm-registration profile and SEP DART window. The
-/// collection's ADT export leaves `dart-sep` `vm-base`/`vm-size` out; a J516c
-/// row reads them from the live tree before it relies on the window.
+/// T6030's warm-registration path, with a smaller SEP DART aperture.
+/// Both boards supply the range and offset in their device trees. The
+/// live `/arm-io/dart-sep` nodes agree on the base but give a smaller
+/// `vm-size` than on the M3 Pro.
 pub(crate) const T6031: PlatformProfile = PlatformProfile {
     name: "T6031/J514c, J516c",
     sensor: SensorProfile {
