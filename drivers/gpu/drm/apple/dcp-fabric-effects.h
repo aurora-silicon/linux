@@ -309,4 +309,74 @@ static inline bool dcp_fabric_run_t6030_link(const struct dcp_fabric_link_ops *o
 	return dcp_fabric_t6030_link(ops->tunnel(ctx), true, t6030);
 }
 
+/*
+ * HPD high on a direct route whose earlier HPD low the firmware did not
+ * acknowledge: the port kept its HPD and its route, while the host already
+ * let the display go (@pending). The sink is a new one. Finish that release
+ * first, or the sink is never connected; until the firmware acknowledges it,
+ * the port keeps its HPD and its route, and the next update tries again.
+ */
+static inline int dcp_fabric_finish_unplug(bool *port_hpd, bool pending,
+					   int (*unplug)(void *ctx), void *ctx)
+{
+	int ret;
+
+	if (!*port_hpd || !pending)
+		return 0;
+	ret = unplug(ctx);
+	if (!ret)
+		*port_hpd = false;
+	return ret;
+}
+
+/*
+ * Whether a release is pending after a drop that returned @ret: only a
+ * physical unplug (@unplugged) the firmware refused leaves one, any drop it
+ * acknowledges ends it. A logical drop it refused, such as the relink's,
+ * leaves it as it was: its display stays attached.
+ */
+static inline bool dcp_fabric_unplug_pending(bool pending, bool unplugged, int ret)
+{
+	return unplugged ? ret != 0 : pending && ret;
+}
+
+/* Only the drop itself, which starts a new generation, came since @before. */
+static inline bool dcp_fabric_drop_only(u64 before, u64 now)
+{
+	return now == before + 1;
+}
+
+struct dcp_fabric_sink_irq_ops {
+	u64 (*generation)(void *ctx);
+	int (*forward)(void *ctx);
+	int (*drop)(void *ctx);
+	/* Connect the attachment of @generation, unless it was revoked. */
+	int (*connect)(void *ctx, u64 generation);
+	void (*reattach)(void *ctx, u64 generation, int error);
+};
+
+/*
+ * A sink's IRQ_HPD the firmware did not take: connect the display anew. If
+ * the firmware keeps the link through the drop, or the connect fails, the
+ * display is still attached: reattach it, unless a detach or another
+ * attachment came since the IRQ, so that its recovery may release the link
+ * and connect it, and report the failure. The attachment is sampled before
+ * the IRQ is forwarded, so that one revoked meanwhile is not restored.
+ */
+static inline int dcp_fabric_run_sink_irq(const struct dcp_fabric_sink_irq_ops *ops,
+					  void *ctx)
+{
+	u64 generation = ops->generation(ctx);
+	int ret = ops->forward(ctx);
+
+	if (!ret)
+		return 0;
+	ret = ops->drop(ctx);
+	if (!ret)
+		ret = ops->connect(ctx, generation);
+	if (ret)
+		ops->reattach(ctx, generation, ret);
+	return ret;
+}
+
 #endif /* __APPLE_DCP_FABRIC_EFFECTS_H__ */

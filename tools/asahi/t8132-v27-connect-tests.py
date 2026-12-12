@@ -74,12 +74,13 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 DCP = (ROOT / 'drivers/gpu/drm/apple/dcp.c').read_text()
 FABRIC = (ROOT / 'drivers/gpu/drm/apple/dcp-fabric.c').read_text()
+EFFECTS = (ROOT / 'drivers/gpu/drm/apple/dcp-fabric-effects.h').read_text()
 SESSION = (ROOT / 'drivers/gpu/drm/apple/dcp-fabric-session.h').read_text()
 TICKET = re.sub(r'^#include.*\n', '', (ROOT / 'drivers/gpu/drm/apple/afk-ticket.h').read_text(), flags=re.M)
 AFK = (ROOT / 'drivers/gpu/drm/apple/afk.c').read_text()
-SOURCES = {'dcp': DCP, 'fabric': FABRIC, 'session': SESSION, 'afk': AFK}
+SOURCES = {'dcp': DCP, 'fabric': FABRIC, 'session': SESSION, 'effects': EFFECTS, 'afk': AFK}
 FUNCTIONS = [
-    ('session', 'dcp_fabric_session_valid'),
+    ('session', 'dcp_fabric_session_valid'), ('effects', 'dcp_fabric_unplug_pending'),
     ('fabric', 'dcp_t8132_ext_m4_node'), ('fabric', 'dcp_is_t8132_ext'),
     ('fabric', 'dcp_t8132_ext_hw'), ('fabric', 'dcp_t8132_late_release'),
     ('fabric', 'dcp_t8132_link_report_late'),
@@ -98,7 +99,7 @@ FUNCTIONS = [
     ('dcp', 'dcp_typec_attach_locked'), ('dcp', 'dcp_typec_attach_deferred'),
     ('dcp', 'dcp_t8132_tunnel_gone'), ('dcp', 'dcp_dptx_release_locked'),
     ('dcp', 'dcp_dptx_disconnect'), ('dcp', 'dcp_dptx_drop_oob'),
-    ('dcp', 'dcp_dptx_disconnect_oob'),
+    ('dcp', 'dcp_dptx_disconnect_oob'), ('dcp', 'dcp_dptx_unplug_oob'),
     ('dcp', 'dcp_typec_crtc_turned_off'), ('dcp', 'dcp_typec_resume_locked'),
     ('dcp', 'dcp_t8132_port_work'),
     ('dcp', 'dcp_typec_attach_repeated'), ('dcp', 'dcp_disable_typec_work'),
@@ -108,6 +109,8 @@ FUNCTIONS = [
 
 # name -> (source, old, new)
 MUTATIONS = {
+    'lose-pending-on-logical-drop': ('effects', 'return unplugged ? ret != 0 : pending && ret;',
+                                     'return unplugged && ret;'),
     'deferred-probe-not-cancelled': (
         'dcp', '\t\tdcp_typec_cancel_dropped_probe_locked(dcp);\n'
         '\t\tdcp_relink_attach(&dcp->relink, dcp->typec_generation);\n\t}\n\t/*\n'
@@ -421,7 +424,7 @@ struct apple_dcp {
 	u64 typec_generation, tb_generation, typec_unplugs;
 	u32 dptx_die, dptx_phy, dptx_dfp_port;
 	unsigned int typec_reconnect_tries, typec_reconnect_generation;
-	bool typec_reconnect_recovery;
+	bool typec_reconnect_recovery, typec_unplug_pending;
 	struct dcp_fabric_session typec_reconnect_session;
 	struct delayed_work typec_reconnect_wq, placeholder_edid_wq, typec_dropped_wq;
 	struct afk_ticket t8132_release;
@@ -969,6 +972,16 @@ static void release_cases(void)
 	assert(release(true, true, -EIO, &j713_26) == 0);
 	assert(release(true, true, -ETIMEDOUT, &j713_26) == 0 && dcp->t8132_release_late);
 	puts("ok release: only a timed-out release of a gone tunnel is taken as done");
+
+	/* Only a failed physical unplug leaves a release pending until a successful retry. */
+	setup(&j713_27);
+	dcp->dptxport[0].connected = true;
+	set_hpd_low_ret = -EIO;
+	assert(dcp_dptx_disconnect_oob(&pdev, 0) == -EIO && !dcp->typec_unplug_pending);
+	assert(dcp_dptx_unplug_oob(&pdev, 0) == -EIO && dcp->typec_unplug_pending);
+	assert(dcp_dptx_disconnect_oob(&pdev, 0) == -EIO && dcp->typec_unplug_pending);
+	set_hpd_low_ret = 0;
+	assert(dcp_dptx_unplug_oob(&pdev, 0) == 0 && !dcp->typec_unplug_pending);
 
 	/* An unanswered HPD low of a gone tunnel goes on to the release, whose answer holds. */
 	setup(&j713_27);

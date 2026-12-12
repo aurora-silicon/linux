@@ -2508,6 +2508,13 @@ static void dcp_typec_clamshell_serve_waiting(void)
 }
 
 
+static int dcp_typec_unplug(void *ctx)
+{
+	struct apple_dcp *dcp = ctx;
+
+	return dcp_dptx_unplug_oob(to_platform_device(dcp->dev), 0);
+}
+
 static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 				 struct typec_mux_state *state)
 {
@@ -2520,6 +2527,7 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 	u32 dp_conf = dp_data ? dp_data->conf : 0;
 	bool hpd = dp_data && (dp_data->status & DP_STATUS_HPD_STATE);
 	bool was_counted;
+	bool finished = false;
 	int ret = 0;
 
 	/* A failed T8122 dcpext drives nothing; USB on the port goes on. */
@@ -2750,12 +2758,29 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 		port->busy_noted = false;
 	}
 
+	/* An earlier HPD low left this release unacknowledged; see the !hpd case. */
+	if (hpd && !port->owner->tunnel) {
+		struct apple_dcp *dcp = port->owner->dcp;
+		bool held = port->hpd;
+
+		ret = dcp_fabric_finish_unplug(&port->hpd,
+					       READ_ONCE(dcp->typec_unplug_pending) &&
+					       !READ_ONCE(dcp->typec_cable_connected),
+					       dcp_typec_unplug, dcp);
+		if (ret)
+			return ret;
+		finished = held && !port->hpd;
+	}
+
 	if (hpd && !port->hpd) {
 		struct apple_dcp *dcp = port->owner->dcp;
 
 		WRITE_ONCE(dcp->typec_cable_connected, true);
 		if (dcp->typec_connector) {
-			dcp_dptx_connect_oob(to_platform_device(dcp->dev), 0);
+			ret = dcp_dptx_connect_oob(to_platform_device(dcp->dev), 0);
+			/* The sink of a finished release is connected on the next update. */
+			if (ret && finished)
+				return ret;
 		} else if (dcp_is_t8132_ext(dcp)) {
 			/*
 			 * A T8132 dcpext has no connector of its own: it connects
@@ -2776,16 +2801,12 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 		if (dcp->typec_connector && dcp->fw_compat == DCP_FIRMWARE_H17P)
 			dcp_retrain_oob(dcp->typec_connector);
 		else if (dcp->typec_connector && dcp->external_native)
-			dcp_dptx_sink_irq(dcp);
-		else if (dcp->typec_connector && !dcp_typec_sink_relink(dcp)) {
-			if (!READ_ONCE(dcp->typec_connector->connected)) {
-				ret = dcp_dptx_recover_irq(dcp);
-				if (ret)
-					return ret;
-			} else {
-				dcp_dptx_sink_irq(dcp);
-			}
-		}
+			ret = dcp_dptx_sink_irq(dcp);
+		else if (dcp->typec_connector && !dcp_typec_sink_relink(dcp))
+			ret = READ_ONCE(dcp->typec_connector->connected) ?
+			      dcp_dptx_sink_irq(dcp) : dcp_dptx_recover_irq(dcp);
+		if (ret)
+			return ret;
 	}
 	port->hpd = hpd;
 	port->applied_valid = true;
