@@ -140,6 +140,7 @@ ASAHI_TESTS = {
                                    'forget-thermal-fault', 'write-on-volt-error',
                                    'skip-pwm-check', 'unsafe-pwm-step',
                                    'ignore-pwm-error', 'wrong-pwm-divider',
+                                   'round-pwm-twice',
                                    'forget-live-curve-fault',
                                    'forget-voltage-fault', 'ignore-planner-voltage',
                                    'ignore-writable-loss',

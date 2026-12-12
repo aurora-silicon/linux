@@ -166,7 +166,7 @@ gp100_volt_floor_uv(struct nvkm_volt *base, u32 limit_uv)
 }
 
 static u32
-gp100_volt_max_uv_get(struct nvkm_volt *base, int temp_c)
+gp100_volt_limit_uv(struct nvkm_volt *base, int temp_c)
 {
 	struct gp100_volt *volt = gp100_volt(base);
 	struct nvkm_bios *bios = base->subdev.device->bios;
@@ -185,6 +185,14 @@ gp100_volt_max_uv_get(struct nvkm_volt *base, int temp_c)
 		max_uv = min(max_uv, rel_uv);
 	}
 
+	return max_uv;
+}
+
+static u32
+gp100_volt_max_uv_get(struct nvkm_volt *base, int temp_c)
+{
+	u32 max_uv = gp100_volt_limit_uv(base, temp_c);
+
 	/* Do not plan a clock above the last representable PWM step. */
 	return gp100_volt_floor_uv(base, max_uv) ?: max_uv;
 }
@@ -202,7 +210,11 @@ gp100_volt_live_max_uv(struct gp100_volt *volt)
 			temp = t;
 	}
 
-	return gp100_volt_max_uv_get(&volt->base, temp);
+	/*
+	 * The setter converts this limit to a duty count. Passing the
+	 * planner's truncated voltage here can lose a full PWM step.
+	 */
+	return gp100_volt_limit_uv(&volt->base, temp);
 }
 
 static int

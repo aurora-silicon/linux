@@ -93,6 +93,9 @@ def mutate(code, name):
     elif name == "ignore-pwm-error":
         old = "!nvbios_vfe_gpc_max_khz(device->bios, lower, temp, &ceiling) && ceiling >= khz"
         new = "(nvbios_vfe_gpc_max_khz(device->bios, lower, temp, &ceiling) || ceiling >= khz)"
+    elif name == "round-pwm-twice":
+        old = "return gp100_volt_limit_uv(&volt->base, temp);"
+        new = "return gp100_volt_max_uv_get(&volt->base, temp);"
     elif name == "wrong-pwm-divider":
         old = "? volt->sor_period : volt->period"
         new = "? volt->period : volt->sor_period"
@@ -219,7 +222,10 @@ struct nvkm_iccsense {
 };
 static int nvkm_iccsense_read_all(struct nvkm_iccsense *icc) { return icc->reading; }
 struct nvkm_bios { u32 ceiling, threshold_uv, fail_uv; };
+struct nvkm_subdev { struct nvkm_device *device; };
 struct nvkm_volt {
+	struct nvkm_subdev subdev;
+	u32 max_uv;
 	int uv, writes, reads, raise_error, readback, fail_read;
 	u32 min_uv;
 	bool recover, read_only;
@@ -227,14 +233,19 @@ struct nvkm_volt {
 	struct nvkm_therm *trip_on_raise;
 };
 struct nvkm_volt_func { u32 (*floor_uv)(struct nvkm_volt *, u32); };
+struct nvbios_volt_psv {
+	s32 base_uv, scale_uv;
+	u8 rel_vfe_idx;
+};
 struct gp100_volt {
 	struct nvkm_volt base;
-	struct { s32 base_uv, scale_uv; } psv;
+	struct nvbios_volt_psv psv;
 	u32 mode, period, sor_period;
 	bool writable;
 };
 #define gp100_volt(v) ((struct gp100_volt *)(v))
-#define GP100_VOLT_MODE_SOR_PWM 1
+#define GP100_VOLT_MODE_THERM_PWM 1
+#define GP100_VOLT_MODE_SOR_PWM 2
 #define div_s64(x, d) ((x) / (d))
 struct nvkm_device {
 	struct nvkm_iccsense *iccsense;
@@ -242,7 +253,6 @@ struct nvkm_device {
 	struct nvkm_therm *therm;
 	struct nvkm_volt *volt;
 };
-struct nvkm_subdev { struct nvkm_device *device; };
 #define GP100_THERM_DEFAULT_THROTTLE_C 95
 
 static int fake_policy_c;
@@ -302,6 +312,15 @@ static int nvkm_volt_get(struct nvkm_volt *v)
 		v->uv = 1000000;
 	return v->reads == v->fail_read ? -EIO : v->uv;
 }
+static u32 fake_rel_uv;
+static int nvbios_vfe_rel_max_uv(struct nvkm_bios *b, u8 idx, int temp, u32 *uv)
+{
+	assert(b && idx == 1 && temp == 54);
+	*uv = fake_rel_uv;
+	return *uv ? 0 : -EIO;
+}
+#define DIV_ROUND_UP_ULL(n, d) (((n) + (d) - 1) / (d))
+#define clamp(v, lo, hi) min(max(v, lo), hi)
 #define nvkm_volt_can_set(v) (!(v)->read_only)
 #define nvkm_volt_max_uv(v, temp) 1000000U
 #define max(a, b) ((a) > (b) ? (a) : (b))
@@ -425,6 +444,44 @@ static void test_fan_fault_voltage_loss(void)
 	}
 }
 
+static void test_pwm_limit(void)
+{
+	struct nvkm_bios b = {};
+	struct nvkm_therm t = { .temp = 54 };
+	struct nvkm_device dev = { .therm = &t, .bios = &b };
+	struct gp100_volt v = {
+		.base = { .subdev.device = &dev, .min_uv = 700000, .max_uv = 950000 },
+		.psv = { .base_uv = 400000, .scale_uv = 600000, .rel_vfe_idx = 1 },
+		.mode = GP100_VOLT_MODE_THERM_PWM, .period = 61, .sor_period = 30,
+		.writable = true,
+	};
+	u32 planned, duty;
+
+	fake_rel_uv = 930000;
+	/* 53 counts fit the limit, but the planner reports only whole uV. */
+	planned = gp100_volt_max_uv_get(&v.base, 54);
+	assert(planned == 400000 + 53 * 600000 / 61);
+	assert(!gp100_volt_calc_duty(&v.psv, v.period, v.base.min_uv,
+				     gp100_volt_live_max_uv(&v), planned, &duty));
+	assert(duty == 53);
+
+	/* A true ceiling at the truncated value must still reject count 53. */
+	fake_rel_uv = planned;
+	assert(!gp100_volt_calc_duty(&v.psv, v.period, v.base.min_uv,
+				     gp100_volt_live_max_uv(&v), planned, &duty));
+	assert(duty == 52);
+
+	v.mode = GP100_VOLT_MODE_SOR_PWM;
+	fake_rel_uv = 960000;
+	planned = gp100_volt_max_uv_get(&v.base, 54);
+	assert(planned == 940000);
+	assert(!gp100_volt_calc_duty(&v.psv, v.sor_period, v.base.min_uv,
+				     gp100_volt_live_max_uv(&v), planned, &duty));
+	assert(duty == 27);
+	fake_rel_uv = 0;
+	assert(!gp100_volt_live_max_uv(&v));
+}
+
 static void test_pwm_boundary(void)
 {
 	struct gp100_clk c = mk();
@@ -460,7 +517,7 @@ static void test_pwm_boundary(void)
 	assert(plan.req_uv == c.boot_uv);
 
 	/* Switch to the independent THERM divider, then lose the controller. */
-	v.mode = 0;
+	v.mode = GP100_VOLT_MODE_THERM_PWM;
 	assert(nvkm_volt_floor_uv(&v.base, 930000) == 400000 + 53 * 600000 / 61);
 	assert(!nvkm_volt_floor_uv(&v.base, 399999));
 	v.base.func = NULL;
@@ -1202,6 +1259,7 @@ int main(void)
 	test_fan_fault_voltage_loss();
 	test_guard_live_curve();
 	test_guard_voltage_loss();
+	test_pwm_limit();
 	test_pwm_boundary();
 	test_writable_voltage_loss(GP100_APPLY_AUTO);
 	test_writable_voltage_loss(GP100_APPLY_GUARD);
@@ -1256,6 +1314,7 @@ def main():
                                                "forget-thermal-fault",
                                                "skip-pwm-check", "unsafe-pwm-step",
                                                "ignore-pwm-error", "wrong-pwm-divider",
+                                               "round-pwm-twice",
                                                "forget-live-curve-fault",
                                                "forget-voltage-fault",
                                                "ignore-writable-loss",
@@ -1290,6 +1349,10 @@ def main():
         next(line for line in (ROOT / "drivers/gpu/drm/nouveau/include/nvkm/subdev/bios/vfe.h")
              .read_text().splitlines() if line.startswith("#define NVBIOS_VFE_SEARCH_UV ")),
         extract_func(clk_c.parent.parent / "volt/gp100.c", "gp100_volt_floor_uv("),
+        extract_func(clk_c.parent.parent / "volt/gp100.c", "gp100_volt_limit_uv("),
+        extract_func(clk_c.parent.parent / "volt/gp100.c", "gp100_volt_max_uv_get("),
+        extract_func(clk_c.parent.parent / "volt/gp100.c", "gp100_volt_live_max_uv("),
+        extract_func(clk_c.parent.parent / "volt/gp100.c", "gp100_volt_calc_duty("),
         extract_func(clk_c.parent.parent / "volt/base.c", "nvkm_volt_floor_uv("),
         extract_func(clk_c, "gp100_clk_refine_uv("),
         extract_func(clk_c.parent.parent / "bios/vfe.c", "nvbios_vfe_gpc_min_uv("),
