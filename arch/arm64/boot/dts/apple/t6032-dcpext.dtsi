@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * External display handoff, included once per die. The loader walks each
+ * disabled processor and its piodma child as (DART, stream) pairs before
+ * reserving the inherited mappings. Move the existing address windows
+ * from t6031-dieX.dtsi to the providers, as in t6031-dcp.dtsi.
+ *
+ * The front end holds its own CPU domain on. Keep the CPU as the reset
+ * provider and leave the processors, mailboxes and DARTs disabled.
+ */
+
+&DIE_NODE(dispext0_dart) {
+	#iommu-cells = <1>;
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+	power-domains = <&DIE_NODE(ps_dispext0_fe)>;
+};
+
+&DIE_NODE(dcpext0_dart) {
+	#iommu-cells = <1>;
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+	power-domains = <&DIE_NODE(ps_dispext0_fe)>;
+};
+
+&DIE_NODE(dcpext0_mbox) {
+	power-domains = <&DIE_NODE(ps_dispext0_fe)>;
+};
+
+&DIE_NODE(dcpext0) {
+	iommus = <&DIE_NODE(dcpext0_dart) 5>;
+	power-domains = <&DIE_NODE(ps_dispext0_fe)>;
+
+	piodma {
+		iommus = <&DIE_NODE(dispext0_dart) 4>;
+	};
+};
+
+&DIE_NODE(dispext1_dart) {
+	#iommu-cells = <1>;
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+	power-domains = <&DIE_NODE(ps_dispext1_fe)>;
+};
+
+&DIE_NODE(dcpext1_dart) {
+	#iommu-cells = <1>;
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+	power-domains = <&DIE_NODE(ps_dispext1_fe)>;
+};
+
+&DIE_NODE(dcpext1_mbox) {
+	power-domains = <&DIE_NODE(ps_dispext1_fe)>;
+};
+
+&DIE_NODE(dcpext1) {
+	iommus = <&DIE_NODE(dcpext1_dart) 5>;
+	power-domains = <&DIE_NODE(ps_dispext1_fe)>;
+
+	piodma {
+		iommus = <&DIE_NODE(dispext1_dart) 4>;
+	};
+};
+
+&DIE_NODE(dispext2_dart) {
+	#iommu-cells = <1>;
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+	power-domains = <&DIE_NODE(ps_dispext2_fe)>;
+};
+
+&DIE_NODE(dcpext2_dart) {
+	#iommu-cells = <1>;
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+	power-domains = <&DIE_NODE(ps_dispext2_fe)>;
+};
+
+&DIE_NODE(dcpext2_mbox) {
+	power-domains = <&DIE_NODE(ps_dispext2_fe)>;
+};
+
+&DIE_NODE(dcpext2) {
+	iommus = <&DIE_NODE(dcpext2_dart) 5>;
+	power-domains = <&DIE_NODE(ps_dispext2_fe)>;
+
+	piodma {
+		iommus = <&DIE_NODE(dispext2_dart) 4>;
+	};
+};
+
+&DIE_NODE(dispext3_dart) {
+	#iommu-cells = <1>;
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+	power-domains = <&DIE_NODE(ps_dispext3_fe)>;
+};
+
+&DIE_NODE(dcpext3_dart) {
+	#iommu-cells = <1>;
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+	power-domains = <&DIE_NODE(ps_dispext3_fe)>;
+};
+
+&DIE_NODE(dcpext3_mbox) {
+	power-domains = <&DIE_NODE(ps_dispext3_fe)>;
+};
+
+&DIE_NODE(dcpext3) {
+	iommus = <&DIE_NODE(dcpext3_dart) 5>;
+	power-domains = <&DIE_NODE(ps_dispext3_fe)>;
+
+	piodma {
+		iommus = <&DIE_NODE(dispext3_dart) 4>;
+	};
+};

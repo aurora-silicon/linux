@@ -284,28 +284,41 @@ static inline bool apple_t8122_dcpext_v27_2(const struct device_node *np)
 /* T6031 DCP image shipped with macOS 27.2.1 (26B131). */
 #define APPLE_T6031_DCP_26B131_UUID "B7F1787D-D78F-323D-BDB0-028A2051089A"
 
-/*
- * The T6031 internal display processor, handed over on a 27.2 image
- * (26B123 or 26B131; both speak the 27.2.0 protocol).
- */
+/* Both T6031 images speak the 27.2.0 protocol. */
+static inline bool apple_t6031_dcp_any_v27_2(const struct device_node *np,
+					     const char *compat_name)
+{
+	return apple_dcp_image_v27_2(np, compat_name, APPLE_T6031_DCP_26B123_UUID) ||
+	       apple_dcp_image_v27_2(np, compat_name, APPLE_T6031_DCP_26B131_UUID);
+}
+
 static inline bool apple_t6031_dcp_v27_2(const struct device_node *np)
 {
-	return apple_dcp_image_v27_2(np, "apple,t6031-dcp",
-				     APPLE_T6031_DCP_26B123_UUID) ||
-	       apple_dcp_image_v27_2(np, "apple,t6031-dcp",
-				     APPLE_T6031_DCP_26B131_UUID);
+	return apple_t6031_dcp_any_v27_2(np, "apple,t6031-dcp");
 }
 
 /*
- * A T6031 external display processor on the 27.2 image. It shares the internal
- * processor's image (__TEXT); it qualifies when its own firmware version and
- * compatibility are 27.2.0 and the internal DCP was handed over on 27.2.
+ * With an internal DCP the external processor shares its image. Even an
+ * incomplete internal handoff is authoritative. Without one, the loader
+ * identifies and reserves each external image separately. It can withdraw
+ * the reservation while leaving the UUID in place, so require the same
+ * readiness values as the display gate.
  */
 static inline bool
 apple_t6031_dcpext_v27_2_for_internal(const struct device_node *np,
 				      const struct device_node *internal_dcp)
 {
 	u32 fw[3], compat[3];
+
+	if (!internal_dcp) {
+		const char *prop = "apple,t6031-dcpext-firmware-ready";
+		u32 ready;
+
+		return np && of_property_count_u32_elems(np, prop) == 1 &&
+		       !of_property_read_u32(np, prop, &ready) &&
+		       (ready == 1 || ready == 2) &&
+		       apple_t6031_dcp_any_v27_2(np, "apple,t6031-dcpext");
+	}
 
 	if (!np || !of_device_is_compatible(np, "apple,t6031-dcpext") ||
 	    of_property_count_u32_elems(np, "apple,firmware-version") != 3 ||
@@ -322,15 +335,15 @@ apple_t6031_dcpext_v27_2_for_internal(const struct device_node *np,
 static inline bool apple_t6031_dcpext_v27_2(const struct device_node *np)
 {
 	struct device_node *dcp;
-	bool internal;
+	bool valid;
 
 	if (!np || !of_device_is_compatible(np, "apple,t6031-dcpext"))
 		return false;
 
 	dcp = of_find_compatible_node(NULL, NULL, "apple,t6031-dcp");
-	internal = apple_t6031_dcpext_v27_2_for_internal(np, dcp);
+	valid = apple_t6031_dcpext_v27_2_for_internal(np, dcp);
 	of_node_put(dcp);
-	return internal;
+	return valid;
 }
 
 /* T6030 DCP image shipped with macOS 27.2 (26B123). */

@@ -39,6 +39,50 @@ static void dcp_firmware_13_5_compat(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&dev), DCP_FIRMWARE_V_13_5);
 }
 
+static void dcp_firmware_t6031_dcpext_handoff(struct kunit *test)
+{
+	static const char external[] = "apple,t6031-dcpext\0apple,dcpext";
+	static const char primary[] = "apple,t6031-dcp\0apple,dcp";
+	__be32 version[] = { cpu_to_be32(27), cpu_to_be32(2), 0 };
+	__be32 ready[] = { cpu_to_be32(1), 0 };
+	struct property props[] = {
+		{ .name = "apple,t6031-dcpext-firmware-ready", .length = sizeof(ready[0]),
+		  .value = ready, .next = &props[1] },
+		{ .name = "apple,firmware-uuid", .length = sizeof(APPLE_T6031_DCP_26B123_UUID),
+		  .value = (void *)APPLE_T6031_DCP_26B123_UUID, .next = &props[2] },
+		{ .name = "compatible", .length = sizeof(external),
+		  .value = (void *)external, .next = &props[3] },
+		{ .name = "apple,firmware-version", .length = sizeof(version),
+		  .value = version, .next = &props[4] },
+		{ .name = "apple,firmware-compat", .length = sizeof(version), .value = version },
+	};
+	struct property panel[] = {
+		{ .name = "apple,firmware-uuid", .length = sizeof(APPLE_T6031_DCP_26B131_UUID),
+		  .value = (void *)APPLE_T6031_DCP_26B131_UUID, .next = &panel[1] },
+		{ .name = "compatible", .length = sizeof(primary),
+		  .value = (void *)primary, .next = &props[3] },
+	};
+	struct device_node ext = { .properties = props };
+	struct device_node dcp = { .properties = panel };
+
+	KUNIT_EXPECT_TRUE(test, apple_t6031_dcpext_v27_2_for_internal(&ext, NULL));
+	props[0].length = sizeof(ready);
+	KUNIT_EXPECT_FALSE(test, apple_t6031_dcpext_v27_2_for_internal(&ext, NULL));
+	ext.properties = &props[1];
+	KUNIT_EXPECT_FALSE(test, apple_t6031_dcpext_v27_2_for_internal(&ext, NULL));
+
+	/* A valid local image cannot replace a missing internal UUID. */
+	ext.properties = props;
+	props[0].length = sizeof(ready[0]);
+	dcp.properties = &panel[1];
+	KUNIT_EXPECT_FALSE(test, apple_t6031_dcpext_v27_2_for_internal(&ext, &dcp));
+
+	/* A shared image needs no local UUID or standalone reservation. */
+	dcp.properties = panel;
+	ext.properties = &props[2];
+	KUNIT_EXPECT_TRUE(test, apple_t6031_dcpext_v27_2_for_internal(&ext, &dcp));
+}
+
 static void dcp_firmware_27_method_admission(struct kunit *test)
 {
 	struct device dev = { .init_name = "dcp-firmware-test" };
@@ -1840,6 +1884,7 @@ static void dcp_firmware_clock_disp_bases(struct kunit *test)
 
 static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_firmware_13_5_compat),
+	KUNIT_CASE(dcp_firmware_t6031_dcpext_handoff),
 	KUNIT_CASE(dcp_firmware_xrgb_alpha_flags),
 	KUNIT_CASE(dcp_firmware_27_method_admission),
 	KUNIT_CASE(dcp_firmware_27_empty_clock_table),
