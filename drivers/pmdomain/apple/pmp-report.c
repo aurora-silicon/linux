@@ -2674,6 +2674,7 @@ static ssize_t status_show(struct device *dev, struct device_attribute *a, char 
 	gpu = pmp_floor_gpu_busy_ns(f, now, &edges, NULL, &fw_busy);
 	gpu += fw_busy;
 	mutex_lock(&f->lock);
+	now = ktime_get_ns();
 	if (f->admitted && !f->stopped)
 		pmp_floor_read_state(f);
 	held = f->held_ns + (f->gov.raised ? now - f->raised_at : 0);
