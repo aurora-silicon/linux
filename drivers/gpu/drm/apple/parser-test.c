@@ -456,11 +456,12 @@ static void color_no_dsc_picks_uncompressed_pq(struct kunit *test)
 
 /*
  * HDMI 1.4b/2.0 transports YCbCr 4:2:2 only in a fixed 12-bit container
- * (24 wire bpp, no 10-bit wire signalling), so DCP firmware exposes
- * YCBCR422_HDMI PQ only at depth 12.  Fall back to that container only when
+ * (24 wire bpp, no 10-bit wire signalling), so DCP firmware exposes HDMI
+ * YCbCr 4:2:2 PQ elements (YCBCR422 on PS190/MCDP29xx DP-to-HDMI bridges,
+ * or YCBCR422_HDMI) only at depth 12.  Fall back to those formats only when
  * the strict max_bpc scan finds no match for PQ with max_bpc >= 10, keeping
  * every compliant entry (including 10-bit 4:2:0 and 10-bit 4:2:2), SDR, HLG,
- * DP/generic 4:2:2, and max_bpc < 10 strictly capped by max_bpc.
+ * YCBCR422_DP, and max_bpc < 10 strictly capped by max_bpc.
  */
 static void color_ycbcr422_12bpc_admitted_at_max_bpc_10(struct kunit *test)
 {
@@ -481,9 +482,9 @@ static void color_ycbcr422_12bpc_admitted_at_max_bpc_10(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, compliant_wins);
 	KUNIT_ASSERT_NOT_NULL(test, sdr_mode);
 
-	mode->color_mode_id = 81;
+	mode->color_mode_id = 74;
 	mode->sdr_rgb = (struct dcp_color_mode){
-		.id = 81, .score = 1, .depth = 8, .eotf = DCP_EOTF_SDR_GAMMA,
+		.id = 74, .score = 1, .depth = 8, .eotf = DCP_EOTF_SDR_GAMMA,
 		.format = DCP_COLOR_FORMAT_RGB, .colorimetry = DCP_COLORIMETRY_SRGB,
 	};
 	mode->sdr_444.score = -1;
@@ -491,26 +492,26 @@ static void color_ycbcr422_12bpc_admitted_at_max_bpc_10(struct kunit *test)
 	mode->best.score = -1;
 	mode->pq = (struct dcp_color_mode){
 		.id = 85, .score = 10, .depth = 12, .eotf = DCP_EOTF_ST_2084,
-		.format = DCP_COLOR_FORMAT_YCBCR422_HDMI,
+		.format = DCP_COLOR_FORMAT_YCBCR422,
 		.colorimetry = DCP_COLORIMETRY_BT2020_YCC,
 		.range = DCP_COLOR_YCBCR_RANGE_LIMITED,
 	};
 	mode->nr_colors = 7;
 	mode->colors[0] = (struct dcp_color_entry){
-		.id = 81, .depth = 8, .eotf = DCP_EOTF_SDR_GAMMA,
+		.id = 74, .depth = 8, .eotf = DCP_EOTF_SDR_GAMMA,
 		.format = DCP_COLOR_FORMAT_RGB,
 		.colorimetry = DCP_COLORIMETRY_SRGB,
 		.range = DCP_COLOR_YCBCR_RANGE_FULL,
 	};
 	mode->colors[1] = (struct dcp_color_entry){
 		.id = 85, .depth = 12, .eotf = DCP_EOTF_ST_2084,
-		.format = DCP_COLOR_FORMAT_YCBCR422_HDMI,
+		.format = DCP_COLOR_FORMAT_YCBCR422,
 		.colorimetry = DCP_COLORIMETRY_BT2020_YCC,
 		.range = DCP_COLOR_YCBCR_RANGE_LIMITED,
 	};
 	mode->colors[2] = (struct dcp_color_entry){
 		.id = 86, .depth = 12, .eotf = DCP_EOTF_BT_2100,
-		.format = DCP_COLOR_FORMAT_YCBCR422_HDMI,
+		.format = DCP_COLOR_FORMAT_YCBCR422,
 		.colorimetry = DCP_COLORIMETRY_BT2020_YCC,
 		.range = DCP_COLOR_YCBCR_RANGE_LIMITED,
 	};
@@ -551,7 +552,7 @@ static void color_ycbcr422_12bpc_admitted_at_max_bpc_10(struct kunit *test)
 		.range = DCP_COLOR_YCBCR_RANGE_LIMITED,
 	};
 	sdr_mode->best.score = -1;
-	sdr_mode->nr_colors = 3;
+	sdr_mode->nr_colors = 4;
 	sdr_mode->colors[0] = (struct dcp_color_entry){
 		.id = 201, .depth = 8, .eotf = DCP_EOTF_SDR_GAMMA,
 		.format = DCP_COLOR_FORMAT_YCBCR444,
@@ -571,16 +572,30 @@ static void color_ycbcr422_12bpc_admitted_at_max_bpc_10(struct kunit *test)
 		.colorimetry = DCP_COLORIMETRY_BT709,
 		.range = DCP_COLOR_YCBCR_RANGE_LIMITED,
 	};
+	sdr_mode->colors[3] = (struct dcp_color_entry){
+		.id = 204, .depth = 12, .eotf = DCP_EOTF_SDR_GAMMA,
+		.format = DCP_COLOR_FORMAT_YCBCR422,
+		.colorimetry = DCP_COLORIMETRY_BT709,
+		.range = DCP_COLOR_YCBCR_RANGE_LIMITED,
+	};
 
 	/*
-	 * max_bpc=10 and 11 fall back to 12-bit YCBCR422_HDMI PQ when no
-	 * compliant entry exists, keeping 12-bit RGB, 12-bit DP, and 16-bit
-	 * HDMI capped.
+	 * max_bpc=10 and 11 fall back to 12-bit YCBCR422 / YCBCR422_HDMI PQ
+	 * when no compliant entry exists, keeping 12-bit RGB, 12-bit
+	 * YCBCR422_DP, and 16-bit 4:2:2 capped.
 	 */
+	KUNIT_ASSERT_EQ(test, dcp_select_color_mode(mode, &req, &out), 0);
+	KUNIT_EXPECT_EQ(test, out.id, 85);
+	KUNIT_EXPECT_EQ(test, out.format, DCP_COLOR_FORMAT_YCBCR422);
+	KUNIT_EXPECT_EQ(test, out.depth, 12);
+
+	/* YCBCR422_HDMI (format 7) is also admitted by the PQ fallback. */
+	mode->colors[1].format = DCP_COLOR_FORMAT_YCBCR422_HDMI;
 	KUNIT_ASSERT_EQ(test, dcp_select_color_mode(mode, &req, &out), 0);
 	KUNIT_EXPECT_EQ(test, out.id, 85);
 	KUNIT_EXPECT_EQ(test, out.format, DCP_COLOR_FORMAT_YCBCR422_HDMI);
 	KUNIT_EXPECT_EQ(test, out.depth, 12);
+	mode->colors[1].format = DCP_COLOR_FORMAT_YCBCR422;
 
 	req.max_bpc = 11;
 	KUNIT_ASSERT_EQ(test, dcp_select_color_mode(mode, &req, &out), 0);
@@ -605,20 +620,20 @@ static void color_ycbcr422_12bpc_admitted_at_max_bpc_10(struct kunit *test)
 	req.eotf = HDMI_EOTF_TRADITIONAL_GAMMA_HDR;
 	KUNIT_EXPECT_EQ(test, dcp_select_color_mode(mode, &req, &out), -EINVAL);
 
-	/* max_bpc < 10 strictly rejects 12-bit YCBCR422_HDMI even for PQ. */
+	/* max_bpc < 10 strictly rejects 12-bit YCBCR422 even for PQ. */
 	req.eotf = HDMI_EOTF_SMPTE_ST2084;
 	req.max_bpc = 8;
 	KUNIT_EXPECT_EQ(test, dcp_select_color_mode(mode, &req, &out), -EINVAL);
 	req.max_bpc = 6;
 	KUNIT_EXPECT_EQ(test, dcp_select_color_mode(mode, &req, &out), -EINVAL);
 
-	/* DSC-flagged 12-bit YCBCR422_HDMI is rejected, and 16-bit HDMI (119) is not admitted. */
+	/* DSC-flagged 12-bit YCBCR422 is rejected; 12-bit YCBCR422_DP (118) and 16-bit (119) stay rejected. */
 	mode->colors[1].flags = DCP_COLOR_FLAG_DSC;
 	req.max_bpc = 10;
 	KUNIT_EXPECT_EQ(test, dcp_select_color_mode(mode, &req, &out), -EINVAL);
 	mode->colors[1].flags = 0;
 
-	/* Safe 12-bit HDMI 4:2:2 fallback (pass 0) beats unsafe <= max_bpc PQ (pass 1). */
+	/* Safe 12-bit 4:2:2 fallback (pass 0) beats unsafe <= max_bpc PQ (pass 1). */
 	mode->sdr_usable = false;
 	mode->sdr_unsafe = true;
 	mode->colors[mode->nr_colors++] = (struct dcp_color_entry){
@@ -635,7 +650,7 @@ static void color_ycbcr422_12bpc_admitted_at_max_bpc_10(struct kunit *test)
 	mode->sdr_unsafe = false;
 	req.allow_unsafe_sdr = false;
 
-	/* Compliant 10-bit 4:2:0 PQ beats the 12-bit HDMI 4:2:2 fallback under AUTO. */
+	/* Compliant 10-bit 4:2:0 PQ beats the 12-bit 4:2:2 fallback under AUTO. */
 	compliant_wins->colors[compliant_wins->nr_colors++] = (struct dcp_color_entry){
 		.id = 88, .depth = 10, .eotf = DCP_EOTF_ST_2084,
 		.format = DCP_COLOR_FORMAT_YCBCR420,
@@ -646,10 +661,10 @@ static void color_ycbcr422_12bpc_admitted_at_max_bpc_10(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, out.id, 88);
 	KUNIT_EXPECT_EQ(test, out.depth, 10);
 
-	/* Explicit YCBCR422 picks a compliant 10-bit HDMI 4:2:2 entry over 12-bit. */
+	/* Explicit YCBCR422 picks a compliant 10-bit 4:2:2 entry over 12-bit. */
 	compliant_wins->colors[compliant_wins->nr_colors++] = (struct dcp_color_entry){
 		.id = 89, .depth = 10, .eotf = DCP_EOTF_ST_2084,
-		.format = DCP_COLOR_FORMAT_YCBCR422_HDMI,
+		.format = DCP_COLOR_FORMAT_YCBCR422,
 		.colorimetry = DCP_COLORIMETRY_BT2020_YCC,
 		.range = DCP_COLOR_YCBCR_RANGE_LIMITED,
 	};
@@ -659,10 +674,14 @@ static void color_ycbcr422_12bpc_admitted_at_max_bpc_10(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, out.id, 89);
 	KUNIT_EXPECT_EQ(test, out.depth, 10);
 
-	/* max_bpc=12 explicit YCBCR422 keeps the existing scan path (DP 118 outranks HDMI 85). */
+	/* max_bpc=12 explicit YCBCR422 keeps the existing scan path (YCBCR422 85 outranks DP 118; DP 118 outranks HDMI). */
 	req.max_bpc = 12;
 	KUNIT_ASSERT_EQ(test, dcp_select_color_mode(mode, &req, &out), 0);
+	KUNIT_EXPECT_EQ(test, out.id, 85);
+	mode->colors[1].format = DCP_COLOR_FORMAT_YCBCR422_HDMI;
+	KUNIT_ASSERT_EQ(test, dcp_select_color_mode(mode, &req, &out), 0);
 	KUNIT_EXPECT_EQ(test, out.id, 118);
+	mode->colors[1].format = DCP_COLOR_FORMAT_YCBCR422;
 
 	/* SDR preserves the strict component cap at max_bpc=8 and max_bpc=10. */
 	for (u8 bpc = 8; bpc <= 10; bpc += 2) {

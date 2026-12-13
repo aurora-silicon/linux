@@ -297,10 +297,12 @@ dcp_scan_color_modes(const struct dcp_display_mode *mode,
 	 * HDMI 1.4b/2.0 YCbCr 4:2:2 pixel encoding always uses the single
 	 * 24-bpp (12-bit component slot) TMDS container with no separate
 	 * 10-bit wire signalling (GCP CD=0), so DCP firmware advertises
-	 * YCBCR422_HDMI PQ elements only at depth 12.  Allow it as a fallback
-	 * for PQ requests with 10 <= max_bpc < 12 (< 12 is an optimization
-	 * because depth 12 already passes the strict check at max_bpc >= 12)
-	 * only when no strict <= max_bpc mode matches.
+	 * HDMI YCbCr 4:2:2 PQ elements (native YCBCR422 on DP-to-HDMI
+	 * converters like PS190/MCDP29xx, or YCBCR422_HDMI) only at depth 12.
+	 * Allow those formats as a fallback for PQ requests with
+	 * 10 <= max_bpc < 12 (< 12 is an optimization because depth 12 already
+	 * passes the strict check at max_bpc >= 12) only when no strict
+	 * <= max_bpc mode matches in that pass.
 	 */
 	bool allow_hdmi_422_pq = req->eotf == HDMI_EOTF_SMPTE_ST2084 &&
 				 max_bpc >= 10 && max_bpc < 12;
@@ -330,7 +332,8 @@ dcp_scan_color_modes(const struct dcp_display_mode *mode,
 			    dcp_color_wire_bpp(fmt, e->depth) > mode->sdr_unsafe_max_bpp)
 				continue;
 			if (over && !(allow_hdmi_422_pq &&
-				      fmt == DCP_COLOR_FORMAT_YCBCR422_HDMI &&
+				      (fmt == DCP_COLOR_FORMAT_YCBCR422 ||
+				       fmt == DCP_COLOR_FORMAT_YCBCR422_HDMI) &&
 				      e->depth == 12))
 				continue;
 			if (!dcp_color_eotf_matches(e->eotf, req))
