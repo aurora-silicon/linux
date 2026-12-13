@@ -16989,33 +16989,13 @@ static void dcp_hib_release_memdescs(struct apple_dcp *dcp)
 
 	/* Bit 0 is reserved at bind: descriptor IDs start at 1. */
 	for_each_set_bit_from(id, dcp->memdesc_map, DCP_MAX_MAPPINGS) {
-		struct dcp_mem_descriptor *memdesc = &dcp->memdesc[id];
-		size_t size = ALIGN(memdesc->size, SZ_16K);
-
-		if (memdesc->piodma_mapped) {
-			if (!dcp->iommu_dom ||
-			    iommu_unmap(dcp->iommu_dom, memdesc->dva, size) != size) {
-				/* Keep pages the display could still read. */
-				dev_warn(dcp->dev,
-					 "hibernation restore: buffer %u stays mapped for piodma\n",
-					 id);
-				continue;
-			}
-			memdesc->piodma_mapped = false;
+		if (!iomfb_release_mem_desc_slot(dcp, id, false)) {
+			/* Keep pages the display could still read. */
+			dev_warn(dcp->dev,
+				 "hibernation restore: buffer %u stays mapped for piodma\n",
+				 id);
+			continue;
 		}
-		clear_bit(id, dcp->memdesc_map);
-		if (memdesc->buf) {
-			sg_free_table(&memdesc->map);
-			dma_free_coherent(dcp->dev, size, memdesc->buf, memdesc->dva);
-			memdesc->buf = NULL;
-			memset(&memdesc->map, 0, sizeof(memdesc->map));
-		} else if (memdesc->size) {
-			dma_unmap_resource(dcp->dev, memdesc->dva, memdesc->size,
-					   DMA_BIDIRECTIONAL, 0);
-			memdesc->reg = 0;
-		}
-		memdesc->dva = 0;
-		memdesc->size = 0;
 		n++;
 	}
 	dev_dbg(dcp->dev, "hibernation restore: released %u firmware mappings\n", n);
