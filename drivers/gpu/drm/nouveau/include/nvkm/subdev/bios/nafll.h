@@ -143,6 +143,12 @@ struct nvbios_nafll_lut {
 	u8 ndiv[NVBIOS_NAFLL_LUT_COUNT_GP10X];
 };
 
+/* Indexed by clock domain, matching struct nvbios_nafll_plan. */
+struct nvbios_nafll_lut_set {
+	u32 domains;
+	struct nvbios_nafll_lut luts[32];
+};
+
 enum nvbios_nafll_regime
 nvbios_nafll_regime(const struct nvbios_nafll_table *nafll, u8 domain, u32 target_khz);
 int nvbios_nafll_lut_uv(u8 idx, u32 *uv);
@@ -151,5 +157,10 @@ int nvbios_nafll_ndiv_khz(const struct nvbios_nafll_entry *entry, u8 ndiv, u32 *
 int nvbios_nafll_build_lut(const struct nvbios_nafll_entry *entry,
 			   const u32 *max_khz, u8 count, u32 ceiling_khz,
 			   struct nvbios_nafll_lut *lut);
+int nvbios_nafll_build_linked_luts(struct nvkm_bios *bios,
+				   const struct nvbios_nafll_table *nafll,
+				   u8 master, const u32 *master_max_khz,
+				   u8 count, u16 ceiling_mhz,
+				   struct nvbios_nafll_lut_set *set);
 
 #endif

@@ -824,3 +824,108 @@ nvbios_nafll_build_lut(const struct nvbios_nafll_entry *entry,
 	*lut = next;
 	return 0;
 }
+
+/*
+ * Build monotonic GP10x NAFLL lookup tables for a master domain and every
+ * linked companion domain in a single downward pass. Each voltage index is
+ * planned through nvbios_nafll_plan_at_most() so companion domains track the
+ * master VBIOS ratio at every voltage step and no entry exceeds its ceiling.
+ */
+int
+nvbios_nafll_build_linked_luts(struct nvkm_bios *bios,
+			       const struct nvbios_nafll_table *nafll,
+			       u8 master, const u32 *master_max_khz,
+			       u8 count, u16 ceiling_mhz,
+			       struct nvbios_nafll_lut_set *set)
+{
+	const struct nvbios_nafll_entry *fll[32] = {};
+	struct nvbios_nafll_plan ceil_plan, pt_plan;
+	u8 upper[32];
+	u8 i, d;
+	int ret;
+
+	if (!set)
+		return -EINVAL;
+	memset(set, 0, sizeof(*set));
+	if (!bios || !nafll || master >= 32 || !master_max_khz ||
+	    !count || count > NVBIOS_NAFLL_LUT_COUNT_GP10X || !ceiling_mhz)
+		return -EINVAL;
+
+	ret = nvbios_nafll_plan_at_most(bios, nafll, master, ceiling_mhz,
+					&ceil_plan);
+	if (ret)
+		return ret;
+
+	for (i = 0; i < nafll->count && i < NVBIOS_NAFLL_MAX_ENTRIES; i++) {
+		const struct nvbios_nafll_entry *e = &nafll->entries[i];
+
+		if (!(nafll->lut_master_mask & BIT(i)) ||
+		    e->type != NVBIOS_NAFLL_TYPE_AVFS || e->clk_domain >= 32)
+			continue;
+		if (ceil_plan.domains & BIT(e->clk_domain)) {
+			if (fll[e->clk_domain])
+				return -EINVAL;
+			fll[e->clk_domain] = e;
+		}
+	}
+
+	for (d = 0; d < 32; d++) {
+		if (!(ceil_plan.domains & BIT(d)))
+			continue;
+		if (!fll[d])
+			return -EINVAL;
+		upper[d] = NVBIOS_NAFLL_NDIV_MAX;
+	}
+
+	for (i = count; i-- > 0; ) {
+		u32 req_mhz = master_max_khz[i] / 1000U;
+
+		if (!req_mhz) {
+			ret = -ERANGE;
+			goto fail;
+		}
+		if (req_mhz > ceil_plan.mhz[master])
+			req_mhz = ceil_plan.mhz[master];
+
+		ret = nvbios_nafll_plan_at_most(bios, nafll, master,
+						(u16)req_mhz, &pt_plan);
+		if (ret)
+			goto fail;
+		if (pt_plan.domains != ceil_plan.domains) {
+			ret = -EINVAL;
+			goto fail;
+		}
+
+		for (d = 0; d < 32; d++) {
+			u32 eff_khz, cap_khz;
+			u8 ndiv;
+
+			if (!(ceil_plan.domains & BIT(d)))
+				continue;
+
+			eff_khz = (u32)pt_plan.mhz[d] * 1000U;
+			cap_khz = (u32)ceil_plan.mhz[d] * 1000U;
+			if (eff_khz > cap_khz)
+				eff_khz = cap_khz;
+
+			ret = nvbios_nafll_ndiv(fll[d], eff_khz, &ndiv);
+			if (ret)
+				goto fail;
+			if (ndiv > upper[d])
+				ndiv = upper[d];
+			set->luts[d].ndiv[i] = ndiv;
+			upper[d] = ndiv;
+		}
+	}
+
+	for (d = 0; d < 32; d++) {
+		if (ceil_plan.domains & BIT(d))
+			set->luts[d].count = count;
+	}
+	set->domains = ceil_plan.domains;
+	return 0;
+
+fail:
+	memset(set, 0, sizeof(*set));
+	return ret;
+}

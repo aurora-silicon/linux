@@ -169,7 +169,10 @@ ASAHI_TESTS = {
                                  'ndiv-non-avfs', 'ndiv-khz-zero',
                                  'lut-skip-ceiling', 'lut-skip-mono',
                                  'lut-clamp-up', 'lut-count-oob',
-                                 'lut-early-pub'), out()),
+                                 'lut-early-pub',
+                                 'linked-round-up', 'linked-skip-ceil',
+                                 'linked-skip-mono', 'linked-non-master',
+                                 'linked-dup-master', 'linked-partial-pub'), out()),
     'nouveau-gp10x-vfe-range-tests.py': [(out(), PASS)]
         + mutations('--mutate', ('drop-volt-max-clamp',
                                  'drop-volt-min-clamp',

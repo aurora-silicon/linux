@@ -123,6 +123,18 @@ MUTATIONS = {
                      "if (ndiv < upper && i + 1 < count)\n\t\t\tndiv = upper;"),
     "lut-count-oob": ("count > NVBIOS_NAFLL_LUT_COUNT_GP10X", "false"),
     "lut-early-pub": ("next.ndiv[i] = ndiv;", "next.ndiv[i] = ndiv; lut->ndiv[i] = ndiv;"),
+    "linked-round-up": ("u32 req_mhz = master_max_khz[i] / 1000U;",
+                        "u32 req_mhz = (master_max_khz[i] + 999U) / 1000U;"),
+    "linked-skip-ceil": ("\t\tif (req_mhz > ceil_plan.mhz[master])\n\t\t\treq_mhz = ceil_plan.mhz[master];",
+                         "\t\t/* mutated: skip master ceiling clamp */"),
+    "linked-skip-mono": ("\t\t\tif (ndiv > upper[d])\n\t\t\t\tndiv = upper[d];",
+                         "\t\t\t/* mutated: skip linked monotonic clamp */"),
+    "linked-non-master": ("if (!(nafll->lut_master_mask & BIT(i)) ||",
+                          "if (false ||"),
+    "linked-dup-master": ("\t\t\tif (fll[e->clk_domain])\n\t\t\t\treturn -EINVAL;",
+                          "\t\t\t/* mutated: allow duplicate master */"),
+    "linked-partial-pub": ("fail:\n\tmemset(set, 0, sizeof(*set));",
+                           "fail:\n\t/* mutated: leave partial lut_set on failure */"),
 }
 
 
@@ -468,6 +480,66 @@ static void test_ratio_plan(void)
 	rom[dom + 3] = 33;
 	assert(nvbios_nafll_plan(&bios, &f, 2, 1237, &plan) == -EINVAL);
 	rom[dom + 3] = 5;
+
+	/* Linked multi-domain monotonic LUT builder */
+	{
+		struct nvbios_nafll_lut_set set;
+		u32 curve[6] = { 450000U, 506249U, 800000U, 700000U, 1100000U, 66000000U };
+		u32 f2, f1, f4;
+
+		wr16(rom, p + 1, 680);
+		wr16(rom, p + stride + 1, 1237);
+		wr16(rom, p + stride * 2 + 1, 903);
+		f.count = 3;
+		f.lut_master_mask = BIT(0) | BIT(1) | BIT(2);
+		for (u32 i = 0; i < 3; i++) {
+			f.entries[i].mdiv = 16;
+			f.entries[i].ref_freq_mhz = 405;
+		}
+
+		assert(nvbios_nafll_build_linked_luts(&bios, &f, 2, curve, 6, 1000, &set) == 0);
+		assert(set.domains == (BIT(1) | BIT(2) | BIT(4)));
+		assert(set.luts[2].count == 6 && set.luts[1].count == 6 && set.luts[4].count == 6);
+		/* idx 1 floors 506249 kHz -> 506 MHz -> ndiv 19 (rounding up 507 -> 20) */
+		assert(set.luts[2].ndiv[1] == 19);
+		/* idx 3 dip (700 MHz -> ndiv 27) clamps idx 2 (800 MHz) down across all domains */
+		assert(set.luts[2].ndiv[2] == set.luts[2].ndiv[3] && set.luts[2].ndiv[3] == 27);
+		assert(set.luts[1].ndiv[2] == set.luts[1].ndiv[3]);
+		assert(set.luts[4].ndiv[2] == set.luts[4].ndiv[3]);
+		/* Ceiling 1000 MHz caps idx 4 (1100 MHz) & idx 5 (1400 MHz) */
+		assert(set.luts[2].ndiv[4] == 39 && set.luts[2].ndiv[5] == 39);
+		assert(set.luts[1].ndiv[5] == 28 && set.luts[4].ndiv[5] == 21);
+		for (u8 k = 0; k < 6; k++) {
+			assert(nvbios_nafll_ndiv_khz(&f.entries[2], set.luts[2].ndiv[k], &f2) == 0);
+			assert(nvbios_nafll_ndiv_khz(&f.entries[1], set.luts[1].ndiv[k], &f1) == 0);
+			assert(nvbios_nafll_ndiv_khz(&f.entries[0], set.luts[4].ndiv[k], &f4) == 0);
+			assert(f2 <= 1000000U && f1 <= 730000U && f4 <= 550000U);
+			if (k) {
+				assert(set.luts[2].ndiv[k] >= set.luts[2].ndiv[k - 1]);
+				assert(set.luts[1].ndiv[k] >= set.luts[1].ndiv[k - 1]);
+				assert(set.luts[4].ndiv[k] >= set.luts[4].ndiv[k - 1]);
+			}
+		}
+
+		/* Missing companion master FLL rejected */
+		f.lut_master_mask = BIT(1) | BIT(2);
+		assert(nvbios_nafll_build_linked_luts(&bios, &f, 2, curve, 6, 1000, &set) == -EINVAL);
+		assert(!set.domains && !set.luts[2].count);
+
+		/* Duplicate master FLL for same domain rejected */
+		f.entries[3] = f.entries[2];
+		f.count = 4;
+		f.lut_master_mask = BIT(0) | BIT(1) | BIT(2) | BIT(3);
+		assert(nvbios_nafll_build_linked_luts(&bios, &f, 2, curve, 6, 1000, &set) == -EINVAL);
+		assert(!set.domains);
+		f.count = 3;
+		f.lut_master_mask = BIT(0) | BIT(1) | BIT(2);
+
+		/* Failure at idx 0 after populating idx 1..5 clears entire set atomically */
+		curve[0] = 0;
+		assert(nvbios_nafll_build_linked_luts(&bios, &f, 2, curve, 6, 1000, &set) == -ERANGE);
+		assert(!set.domains && !set.luts[2].count && !set.luts[2].ndiv[5]);
+	}
 	wr32(rom, g_bit_c_off + 12, 0xfffffffcU);
 	assert(nvbios_nafll_plan(&bios, &f, 2, 1237, &plan) == -EINVAL);
 	assert(!plan.domains);
