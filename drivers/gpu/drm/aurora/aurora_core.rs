@@ -14331,4 +14331,20 @@ mod tests {
         assert!(!vm::should_evict_abandoned_vm(true, false, true, 0));
         assert!(!vm::should_evict_abandoned_vm(true, true, false, 0));
     }
+
+    #[test]
+    fn test_freelist_reconfig_after_release() {
+        let mut fl_gen = 1u64;
+        let mut needs_reconfig = false;
+        queue::advance_freelist_after_release(&mut fl_gen, &mut needs_reconfig);
+        assert_eq!(fl_gen, 2);
+        assert!(needs_reconfig);
+
+        /* Wrap past u64::MAX must land on 1 (never 0). */
+        let mut wrap_gen = u64::MAX;
+        let mut wrap_reconfig = false;
+        queue::advance_freelist_after_release(&mut wrap_gen, &mut wrap_reconfig);
+        assert_eq!(wrap_gen, 1);
+        assert!(wrap_reconfig);
+    }
 }
