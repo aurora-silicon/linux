@@ -14497,4 +14497,26 @@ mod tests {
         /* M5 keeps immediate recycle on kill_acked. */
         assert!(settled(true, true, true, no, no, false, false));
     }
+
+    #[test]
+    fn test_vm_bind_break_before_make_clear_count() {
+        let mut pt = ok!(uat::PgTable::new(core::ptr::null_mut()));
+        let va = 0x2000_0000u64;
+        let page = chip::PAGE_SIZE as u64;
+        let prot = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ
+            | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE;
+
+        ok!(pt.prepare(va, 2 * page));
+        /* Fresh unmapped L3 table reports 0 cleared leaves (fast path skips TLBI). */
+        assert_eq!(pt.clear_range(va, 2 * page), 0);
+
+        /* Map 2 pages, then clear before overwrite: reports exact 2 live leaves cleared. */
+        pt.write_user(va, 2 * page, prot, |i| 0x8_0000_0000 + (i as u64) * page);
+        assert_eq!(pt.clear_range(va, 2 * page), 2);
+        /* Subsequent clear on already-cleared range reports 0. */
+        assert_eq!(pt.clear_range(va, 2 * page), 0);
+        /* Reinstall replacement pages cleanly after break. */
+        pt.write_user(va, 2 * page, prot, |i| 0x9_0000_0000 + (i as u64) * page);
+        assert_eq!(pt.clear_range(va, 2 * page), 2);
+    }
 }
