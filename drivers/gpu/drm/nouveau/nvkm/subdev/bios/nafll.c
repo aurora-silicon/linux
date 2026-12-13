@@ -783,3 +783,44 @@ nvbios_nafll_ndiv_khz(const struct nvbios_nafll_entry *entry, u8 ndiv, u32 *khz)
 	*khz = (u32)out;
 	return 0;
 }
+
+/*
+ * Build a monotonic non-decreasing GP10x NAFLL NDIV lookup table bounded by
+ * both per-voltage VFE limits and the linked-domain ceiling. Walking downward
+ * clamps any non-monotonic lower-voltage point down rather than up so a
+ * voltage droop never raises frequency and no entry exceeds its limit.
+ */
+int
+nvbios_nafll_build_lut(const struct nvbios_nafll_entry *entry,
+		       const u32 *max_khz, u8 count, u32 ceiling_khz,
+		       struct nvbios_nafll_lut *lut)
+{
+	struct nvbios_nafll_lut next = {};
+	u8 upper = NVBIOS_NAFLL_NDIV_MAX;
+	u8 i;
+
+	if (!lut)
+		return -EINVAL;
+	memset(lut, 0, sizeof(*lut));
+	if (!entry || !max_khz || !count || count > NVBIOS_NAFLL_LUT_COUNT_GP10X ||
+	    !ceiling_khz)
+		return -EINVAL;
+
+	for (i = count; i-- > 0; ) {
+		u32 eff_khz = max_khz[i] < ceiling_khz ? max_khz[i] : ceiling_khz;
+		u8 ndiv;
+		int ret;
+
+		ret = nvbios_nafll_ndiv(entry, eff_khz, &ndiv);
+		if (ret)
+			return ret;
+		if (ndiv > upper)
+			ndiv = upper;
+		next.ndiv[i] = ndiv;
+		upper = ndiv;
+	}
+
+	next.count = count;
+	*lut = next;
+	return 0;
+}

@@ -138,10 +138,18 @@ int nvbios_nafll_plan_at_most(struct nvkm_bios *bios, const struct nvbios_nafll_
 int nvbios_vin_parse(struct nvkm_bios *bios, struct nvbios_vin_table *vin);
 int nvbios_nafll_parse(struct nvkm_bios *bios, struct nvbios_vin_table *vin,
 		       struct nvbios_nafll_table *nafll);
+struct nvbios_nafll_lut {
+	u8 count;
+	u8 ndiv[NVBIOS_NAFLL_LUT_COUNT_GP10X];
+};
+
 enum nvbios_nafll_regime
 nvbios_nafll_regime(const struct nvbios_nafll_table *nafll, u8 domain, u32 target_khz);
 int nvbios_nafll_lut_uv(u8 idx, u32 *uv);
 int nvbios_nafll_ndiv(const struct nvbios_nafll_entry *entry, u32 target_khz, u8 *ndiv);
 int nvbios_nafll_ndiv_khz(const struct nvbios_nafll_entry *entry, u8 ndiv, u32 *khz);
+int nvbios_nafll_build_lut(const struct nvbios_nafll_entry *entry,
+			   const u32 *max_khz, u8 count, u32 ceiling_khz,
+			   struct nvbios_nafll_lut *lut);
 
 #endif

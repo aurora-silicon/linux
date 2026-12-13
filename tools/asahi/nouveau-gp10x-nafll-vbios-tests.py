@@ -115,6 +115,14 @@ MUTATIONS = {
                       "!entry->mdiv || !entry->ref_freq_mhz || !target_khz"),
     "ndiv-khz-zero": ("!entry->mdiv || !entry->ref_freq_mhz || !ndiv",
                       "!entry->mdiv || !entry->ref_freq_mhz"),
+    "lut-skip-ceiling": ("max_khz[i] < ceiling_khz ? max_khz[i] : ceiling_khz",
+                         "max_khz[i]"),
+    "lut-skip-mono": ("if (ndiv > upper)\n\t\t\tndiv = upper;",
+                      "if (false)\n\t\t\tndiv = upper;"),
+    "lut-clamp-up": ("if (ndiv > upper)\n\t\t\tndiv = upper;",
+                     "if (ndiv < upper && i + 1 < count)\n\t\t\tndiv = upper;"),
+    "lut-count-oob": ("count > NVBIOS_NAFLL_LUT_COUNT_GP10X", "false"),
+    "lut-early-pub": ("next.ndiv[i] = ndiv;", "next.ndiv[i] = ndiv; lut->ndiv[i] = ndiv;"),
 }
 
 
@@ -833,6 +841,52 @@ int main(void)
 		e.type = NVBIOS_NAFLL_TYPE_DISABLED;
 		assert(nvbios_nafll_ndiv(&e, 3645000U, &ndiv) == -EINVAL);
 		assert(nvbios_nafll_ndiv_khz(&e, 144, &khz) == -EINVAL);
+	}
+
+	/* 9. Monotonic GP10x NAFLL LUT builder with ceiling and downward clamp */
+	{
+		struct nvbios_nafll_entry e = {
+			.type = NVBIOS_NAFLL_TYPE_AVFS,
+			.mdiv = 16,
+			.ref_freq_mhz = 405,
+		};
+		struct nvbios_nafll_lut lut;
+		u32 curve[NVBIOS_NAFLL_LUT_COUNT_GP10X];
+		u32 k, prev = 0;
+		u8 i;
+
+		for (i = 0; i < NVBIOS_NAFLL_LUT_COUNT_GP10X; i++)
+			curve[i] = 1000000U + (u32)i * 40000U;
+		/* Non-monotonic dip at index 20: lower indices must clamp down, never up */
+		curve[20] = 1500000U;
+
+		assert(nvbios_nafll_build_lut(&e, curve, NVBIOS_NAFLL_LUT_COUNT_GP10X,
+					      3797000U, &lut) == 0);
+		assert(lut.count == NVBIOS_NAFLL_LUT_COUNT_GP10X);
+		for (i = 0; i < lut.count; i++) {
+			u32 eff = curve[i] < 3797000U ? curve[i] : 3797000U;
+
+			assert(nvbios_nafll_ndiv_khz(&e, lut.ndiv[i], &k) == 0);
+			assert(k <= eff);
+			assert(lut.ndiv[i] >= prev);
+			prev = lut.ndiv[i];
+		}
+		/* Index 20 (1500 MHz -> NDIV 59) clamps index 19 (1760 MHz) down to 59 */
+		assert(lut.ndiv[20] == 59 && lut.ndiv[19] == 59 && lut.ndiv[21] > 59);
+		/* Top entries capped at 3797 MHz -> NDIV 150 (3796.875 MHz) */
+		assert(lut.ndiv[99] == 150);
+
+		/* Error cases leave output cleared and reject OOB/zero/overflow entries */
+		assert(nvbios_nafll_build_lut(&e, curve, 100, 3797000U, NULL) == -EINVAL);
+		assert(nvbios_nafll_build_lut(&e, curve, 0, 3797000U, &lut) == -EINVAL &&
+		       !lut.count);
+		assert(nvbios_nafll_build_lut(&e, curve, 101, 3797000U, &lut) == -EINVAL &&
+		       !lut.count);
+		assert(nvbios_nafll_build_lut(&e, curve, 100, 0, &lut) == -EINVAL &&
+		       !lut.count);
+		curve[0] = 0;
+		assert(nvbios_nafll_build_lut(&e, curve, 100, 3797000U, &lut) == -EINVAL &&
+		       !lut.count && !lut.ndiv[99]);
 	}
 
 	printf("gp10x-nafll-vbios-tests: all passed\n");
