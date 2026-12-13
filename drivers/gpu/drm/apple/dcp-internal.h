@@ -727,16 +727,25 @@ struct dcp_indicator_frame {
 	struct dcp_rect src;
 	/* In native scanout coordinates; the swap adds the notch rows. */
 	struct dcp_rect dst;
+	bool used_dot;
 };
 
 /* Kernel-owned capture indicator surface; see dcp-indicator.c. */
 struct dcp_camera_indicator {
-	/* Guards want, cur, pending and presented; taken in swap paths. */
+	/* Guards want, cur, pending, presented and visible; taken in swap paths. */
 	spinlock_t lock;
 	/* Serializes drawing a new image. */
 	struct mutex build;
+	/* Serializes sysfs/uevent notifications against connector unregister. */
+	struct mutex notify_lock;
 	/* A swap of the CRTC so that the panel shows what is wanted now. */
 	struct work_struct kick;
+	/* Notifies userspace when visible state, rect or style changes. */
+	struct work_struct notify;
+	/* Connector kdev while registered; NULL before late_register / after early_unregister. */
+	struct device *kdev;
+	/* What is currently presented on the panel for sysfs/uevent reporting. */
+	struct dcp_ind_visible visible;
 	/* What every swap must carry, as the capture privacy core asked. */
 	struct dcp_ind_presentation want;
 	unsigned int style;
@@ -2463,6 +2472,9 @@ void dcp_indicator_swap_complete(struct apple_dcp *dcp, u32 swap_id, bool displa
 void dcp_indicator_swap_abort(struct apple_dcp *dcp);
 void dcp_indicator_swap_reset(struct apple_dcp *dcp);
 void dcp_indicator_swap_done(struct apple_dcp *dcp, struct drm_framebuffer *slot_fb);
+void dcp_indicator_connector_register(struct apple_dcp *dcp, struct device *kdev);
+void dcp_indicator_connector_unregister(struct apple_dcp *dcp);
+ssize_t dcp_indicator_sysfs_show(struct apple_dcp *dcp, char *buf);
 
 /*
  * A swap the firmware completed with shown set, recorded for the commit after a T6041 wake:
