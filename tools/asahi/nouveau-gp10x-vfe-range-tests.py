@@ -32,7 +32,7 @@ MUTATIONS = {
     ),
     "drop-derived-clamp": (
         "\t\tvar_valid[i] = nvbios_vfe_clamp_var(rmin, rmax, &vars[i]);",
-        "\t\tvar_valid[i] = nvbios_f32_is_finite(vars[i]);",
+        "\t\t(void)rmin; (void)rmax;\n\t\tvar_valid[i] = nvbios_f32_is_finite(vars[i]);",
     ),
     "drop-fuse-rmax-check": (
         "\t\t\tif (!(rmin & BIT(31)) && ((rmin >> 23) & 0xff) < 0xfe) {\n"
