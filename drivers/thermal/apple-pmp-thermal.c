@@ -72,6 +72,7 @@ static struct {
 	u64 validated_smc_gen;
 	int power_error;
 	u64 gpu_epoch;
+	bool gpu_published;
 	bool power_polling;
 	unsigned int guard_level;
 	bool enabled;
@@ -97,6 +98,7 @@ static struct {
 	bool critical_dumped;
 	bool ready;
 	bool sleep_paused;
+	u64 sleep_paused_ns;
 } pmp_thermal = {
 	.lock = __MUTEX_INITIALIZER(pmp_thermal.lock),
 	.lifecycle_lock = __MUTEX_INITIALIZER(pmp_thermal.lifecycle_lock),
@@ -254,6 +256,7 @@ static void apple_pmp_power_work(struct work_struct *work)
 		memcpy(pmp_thermal.rail_mw, mw, sizeof(mw));
 	if (pmp_thermal.gpu_epoch != epoch) {
 		pmp_thermal.gpu_epoch = epoch;
+		pmp_thermal.gpu_published = false;
 		p->level[2] = 8;
 	}
 	if (epoch)
@@ -270,8 +273,11 @@ static void apple_pmp_power_work(struct work_struct *work)
 		 */
 		if (p->unbudgeted)
 			apple_pmp_power_dark(p, now, mw);
+		pmp_thermal.gpu_published = false;
 		apple_pmp_gpu_publish(pmp_thermal.sensors, epoch, 8, 0);
 	} else {
+		bool pub;
+
 		/*
 		 * With a fresh valid die sample the guard is live, so a zero CPU
 		 * rail image is a missing rail sample: apple_pmp_power_missing()
@@ -284,8 +290,12 @@ static void apple_pmp_power_work(struct work_struct *work)
 		} else {
 			apple_pmp_power_sample(p, now, mw, pmp_thermal.cached_mc, ret);
 		}
-		apple_pmp_gpu_publish(pmp_thermal.sensors, epoch, p->level[2],
-				      active & BIT(2) ? p->last_ns : 0);
+		pub = (active & BIT(2)) && p->last_ns &&
+		      (!held || pmp_thermal.gpu_published);
+		pmp_thermal.gpu_published = pub;
+		apple_pmp_gpu_publish(pmp_thermal.sensors, epoch,
+				      pub ? p->level[2] : 8,
+				      pub ? p->last_ns : 0);
 	}
 	pr_debug("apple-pmp-thermal: power ns=%llu mc=%ld p_mw=%u e_mw=%u gpu_mw=%u total_mw=%d sustainable_mw=%d allowed_mw=%d credit_mj=%lld p_level=%u e_level=%u gpu_level=%u error=%d\n",
 		now, pmp_thermal.cached_mc, mw[0], mw[1], mw[2], p->total_mw,
@@ -705,6 +715,7 @@ static int apple_pmp_change_mode(struct thermal_zone_device *zone,
 	else
 		WRITE_ONCE(pmp_thermal.fault_disabled, false);
 	pmp_thermal.failed_reader = NULL;
+	pmp_thermal.gpu_published = false;
 	apple_pmp_gpu_publish(pmp_thermal.sensors, 0, 8, 0);
 	apple_pmp_gated_hold_reset(&pmp_thermal.hold);
 	apple_pmp_cooling_init(&pmp_thermal.cooling);
@@ -843,6 +854,8 @@ static void apple_pmp_thermal_cleanup(void)
 	apple_pmp_zone_notify_reset(&pmp_thermal.zone_notify);
 	WRITE_ONCE(pmp_thermal.fault_disabled, false);
 	pmp_thermal.failed_reader = NULL;
+	pmp_thermal.gpu_published = false;
+	pmp_thermal.sleep_paused_ns = 0;
 	pmp_thermal.enabled = false;
 	pmp_thermal.ready = false;
 }
@@ -1132,6 +1145,8 @@ static int apple_pmp_thermal_probe(struct platform_device *pdev)
 	if (!of_device_is_compatible(sensors->dev->of_node, "apple,t8132-pmp-v2"))
 		return -ENODEV;
 	pmp_thermal.sensors = sensors;
+	pmp_thermal.gpu_published = false;
+	pmp_thermal.sleep_paused_ns = 0;
 	pmp_thermal.cached_error = -EAGAIN;
 	pmp_thermal.power_error = -EAGAIN;
 	apple_pmp_gated_hold_reset(&pmp_thermal.hold);
@@ -1164,6 +1179,8 @@ static int apple_pmp_thermal_prepare(struct device *dev)
 		apple_pmp_poll_stop();
 	if (pmp_thermal.power_polling)
 		cancel_delayed_work_sync(&pmp_thermal.power_work);
+	scoped_guard(mutex, &pmp_thermal.lock)
+		pmp_thermal.sleep_paused_ns = ktime_get_ns();
 	pmp_thermal.sleep_paused = true;
 	return 0;
 }
@@ -1179,14 +1196,29 @@ static void apple_pmp_thermal_complete(struct device *dev)
 	scoped_guard(mutex, &pmp_thermal.lock) {
 		u64 now = ktime_get_ns();
 
-		/* The sleep is no telemetry gap, nor cool time to refill the bucket. */
-		if (p->last_ns)
-			p->last_ns = now;
+		/*
+		 * Paused time is neither a telemetry gap nor cool time to
+		 * refill the bucket, while pre-suspend sample age and
+		 * invalidated GPU publications are preserved across sleep
+		 * and aborted suspends.
+		 */
+		apple_pmp_power_resume(p, pmp_thermal.sleep_paused_ns, now);
+		pmp_thermal.sleep_paused_ns = 0;
 		apple_pmp_gated_hold_resume(&pmp_thermal.hold, now);
 		apple_pmp_idle_tracker_reset(&pmp_thermal.idle);
-		if (p->active & BIT(2))
-			apple_pmp_gpu_publish(pmp_thermal.sensors, pmp_thermal.gpu_epoch,
-					      p->level[2], p->last_ns);
+		if ((p->active & BIT(2)) && pmp_thermal.gpu_published) {
+			if (p->last_ns && now >= p->last_ns &&
+			    now - p->last_ns <= APPLE_PMP_POWER_STALE_NS) {
+				apple_pmp_gpu_publish(pmp_thermal.sensors,
+						      pmp_thermal.gpu_epoch,
+						      p->level[2], p->last_ns);
+			} else {
+				pmp_thermal.gpu_published = false;
+				apple_pmp_gpu_publish(pmp_thermal.sensors,
+						      pmp_thermal.gpu_epoch,
+						      8, 0);
+			}
+		}
 	}
 	if (pmp_thermal.power_polling)
 		queue_delayed_work(system_dfl_wq, &pmp_thermal.power_work,

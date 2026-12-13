@@ -26,6 +26,7 @@ assert 'hrtimer_cancel' not in prep_fn, 'prepare() must stop polling via apple_p
 HEADERS = '\n'.join(re.sub(r'^#include .*\n', '', (ROOT / path).read_text(), flags=re.M) for path in (
     'include/linux/soc/apple/pmp-cooling.h',
     'include/linux/soc/apple/pmp-emergency-policy.h',
+    'include/linux/soc/apple/pmp-power-policy.h',
     'drivers/thermal/apple-pmp-confirm.h',
     'drivers/thermal/apple-pmp-hold.h',
 ))
@@ -103,6 +104,7 @@ static unsigned long poll_work_delay;
 static bool power_work_pending;
 static unsigned int poll_work_queued;
 static unsigned int gpu_publishes;
+static u64 last_gpu_ns;
 static u64 mock_now_ns = 1000000000ULL;
 
 static u64 ktime_get_ns(void) { return mock_now_ns; }
@@ -129,12 +131,6 @@ static u64 hrtimer_forward_now(struct hrtimer *t, ktime_t interval)
 	return 1;
 }
 
-struct apple_pmp_power_policy {
-	u64 last_ns;
-	unsigned int active;
-	unsigned int level[3];
-};
-
 static struct {
 	const void *sensors;
 	struct apple_pmp_cluster clusters[2];
@@ -156,6 +152,7 @@ static struct {
 	struct apple_pmp_power_policy power;
 	struct delayed_work power_work;
 	u64 gpu_epoch;
+	bool gpu_published;
 	bool power_polling;
 	struct hrtimer poll_timer;
 	struct delayed_work poll_work;
@@ -164,6 +161,7 @@ static struct {
 	bool fast_timer_armed;
 	bool fast_poll;
 	bool sleep_paused;
+	u64 sleep_paused_ns;
 } pmp_thermal = {
 	.poll_wq = &mock_poll_wq,
 };
@@ -235,7 +233,8 @@ static void apple_pmp_critical_dump(const struct apple_pmp_snapshot *snapshot,
 
 static void apple_pmp_gpu_publish(const void *s, u64 epoch, unsigned int level, u64 ns)
 {
-	(void)s; (void)epoch; (void)level; (void)ns;
+	(void)s; (void)epoch; (void)level;
+	last_gpu_ns = ns;
 	gpu_publishes++;
 }
 
@@ -276,14 +275,16 @@ static inline void guard_spin_exit(spinlock_t **s)
 static void reset_live(bool fast)
 {
 	memset(&pmp_thermal, 0, sizeof(pmp_thermal));
+	mock_now_ns = 1000000000ULL;
 	pmp_thermal.poll_wq = &mock_poll_wq;
 	pmp_thermal.polling = true;
 	pmp_thermal.power_polling = true;
 	pmp_thermal.poll_armed = true;
 	pmp_thermal.fast_poll = fast;
-	pmp_thermal.power.last_ns = 500000000ULL;
+	pmp_thermal.power.last_ns = 700000000ULL;
 	pmp_thermal.power.active = BIT(0) | BIT(1) | BIT(2);
 	pmp_thermal.power.level[2] = 3;
+	pmp_thermal.gpu_published = true;
 	timer_active = fast;
 	pmp_thermal.fast_timer_armed = fast;
 	poll_work_pending = !fast;
@@ -291,6 +292,7 @@ static void reset_live(bool fast)
 	power_work_pending = true;
 	poll_work_queued = 0;
 	gpu_publishes = 0;
+	last_gpu_ns = 0;
 }
 
 /* One sample at the cadence the last one chose. */
@@ -416,10 +418,35 @@ int main(void)
 	assert(!pmp_thermal.sleep_paused);
 	assert(pmp_thermal.poll_armed && pmp_thermal.fast_timer_armed);
 	assert(timer_active && power_work_pending);
-	assert(pmp_thermal.power.last_ns == mock_now_ns);
-	assert(gpu_publishes == 1);
+	assert(mock_now_ns - pmp_thermal.power.last_ns == 300000000ULL);
+	assert(gpu_publishes == 1 && last_gpu_ns == pmp_thermal.power.last_ns);
 	assert(apple_pmp_poll_timer(&pmp_thermal.poll_timer) == HRTIMER_RESTART);
 	assert(poll_work_queued == 1 && timer_active && pmp_thermal.fast_timer_armed);
+
+	/* 1b. Invalidated GPU budget (e.g. dark sample) is never revived on resume. */
+	reset_live(true);
+	pmp_thermal.gpu_published = false;
+	assert(apple_pmp_thermal_prepare(&dev) == 0);
+	mock_now_ns = 20000000000ULL;
+	apple_pmp_thermal_complete(&dev);
+	assert(gpu_publishes == 0);
+
+	/* 1c. Already-stale pre-suspend sample (including fractional-ms >3 s) is invalidated on resume. */
+	reset_live(true);
+	mock_now_ns = 4001100000ULL;
+	pmp_thermal.power.last_ns = 1000800000ULL; /* 3000.3 ms old (> 3 s stale) */
+	assert(apple_pmp_thermal_prepare(&dev) == 0);
+	mock_now_ns = 4051400000ULL; /* 50.3 ms aborted suspend; ms diff would truncate to 3000 */
+	apple_pmp_thermal_complete(&dev);
+	assert(mock_now_ns - pmp_thermal.power.last_ns == 3000300000ULL);
+	assert(!pmp_thermal.gpu_published);
+	assert(gpu_publishes == 1 && last_gpu_ns == 0);
+	mock_now_ns += 100000000ULL;
+	assert(apple_pmp_thermal_prepare(&dev) == 0);
+	mock_now_ns += 50000000ULL;
+	apple_pmp_thermal_complete(&dev);
+	assert(mock_now_ns - pmp_thermal.power.last_ns == 3100300000ULL);
+	assert(!pmp_thermal.gpu_published && gpu_publishes == 1);
 
 	/* 2. Cool s2idle: prepare stops poll_work + power_work, complete re-arms and hands off. */
 	reset_live(false);

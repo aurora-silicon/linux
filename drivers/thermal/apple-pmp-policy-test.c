@@ -1005,6 +1005,73 @@ static void apple_pmp_test_unbudgeted_missing(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, budgeted.level[0] + budgeted.level[1] + budgeted.level[2], 24U);
 }
 
+static void apple_pmp_test_power_resume(struct kunit *test)
+{
+	const unsigned int load[3] = { 1200, 800, 1000 };
+	struct apple_pmp_power_policy state;
+	struct apple_pmp_gpu_lease lease = {};
+	u64 epoch, now = 0, pause_ns, wake_ns;
+	unsigned int i;
+
+	apple_pmp_power_init(&state);
+	apple_pmp_power_set_active(&state, 7);
+	epoch = apple_pmp_gpu_lease_attach(&lease);
+	for (i = 0; i < 3; i++)
+		apple_pmp_power_sample(&state, now += 500000000ULL, load, 65000, 0);
+	KUNIT_EXPECT_FALSE(test, state.fault);
+
+	/* Healthy 300 ms pre-suspend sample age survives a 19 s paused window. */
+	pause_ns = now + 300000000ULL;
+	wake_ns = pause_ns + 19000000000ULL;
+	apple_pmp_power_resume(&state, pause_ns, wake_ns);
+	KUNIT_EXPECT_EQ(test, wake_ns - state.last_ns, 300000000ULL);
+	apple_pmp_gpu_lease_publish(&lease, epoch, state.level[2], state.last_ns);
+	KUNIT_EXPECT_EQ(test, apple_pmp_gpu_lease_level(&lease, epoch, wake_ns),
+			state.level[2]);
+
+	/* Already-stale sample (>3 s old) stays stale across sleep and aborted suspends. */
+	pause_ns = state.last_ns + APPLE_PMP_POWER_STALE_NS + 500000000ULL;
+	wake_ns = pause_ns + 5000000000ULL;
+	apple_pmp_power_resume(&state, pause_ns, wake_ns);
+	KUNIT_EXPECT_EQ(test, wake_ns - state.last_ns,
+			APPLE_PMP_POWER_STALE_NS + 500000000ULL);
+	apple_pmp_gpu_lease_publish(&lease, epoch, 0, state.last_ns);
+	KUNIT_EXPECT_EQ(test, apple_pmp_gpu_lease_level(&lease, epoch, wake_ns), 8U);
+
+	/* Repeated aborted suspends advance age by awake intervals and never revive. */
+	pause_ns = wake_ns + 100000000ULL;
+	wake_ns = pause_ns + 50000000ULL;
+	apple_pmp_power_resume(&state, pause_ns, wake_ns);
+	KUNIT_EXPECT_EQ(test, wake_ns - state.last_ns,
+			APPLE_PMP_POWER_STALE_NS + 600000000ULL);
+	apple_pmp_gpu_lease_publish(&lease, epoch, 0, state.last_ns);
+	KUNIT_EXPECT_EQ(test, apple_pmp_gpu_lease_level(&lease, epoch, wake_ns), 8U);
+
+	/* Fractional-ms boundary: 3000.3 ms age must stay expired across 50.3 ms pause. */
+	state.last_ns = 1000800000ULL;
+	pause_ns = 4001100000ULL;
+	wake_ns = 4051400000ULL;
+	KUNIT_EXPECT_GT(test, pause_ns - state.last_ns, APPLE_PMP_POWER_STALE_NS);
+	apple_pmp_power_resume(&state, pause_ns, wake_ns);
+	KUNIT_EXPECT_GT(test, wake_ns - state.last_ns, APPLE_PMP_POWER_STALE_NS);
+	/* Even if ms truncation alone would show 3000 ms, ns check rejects republication. */
+	KUNIT_EXPECT_EQ(test, wake_ns / 1000000ULL - state.last_ns / 1000000ULL, 3000ULL);
+	KUNIT_EXPECT_EQ(test, wake_ns - state.last_ns, 3000300000ULL);
+
+	/* Zero-rail timestamp shifts alongside last_ns on unbudgeted boards. */
+	apple_pmp_power_init_unbudgeted(&state);
+	apple_pmp_power_set_active(&state, 7);
+	now = 0;
+	for (i = 0; i < 3; i++)
+		apple_pmp_power_sample(&state, now += 500000000ULL, load, 65000, 0);
+	KUNIT_EXPECT_TRUE(test, apple_pmp_power_missing(&state, now += 500000000ULL));
+	pause_ns = now + 200000000ULL;
+	wake_ns = pause_ns + 10000000000ULL;
+	apple_pmp_power_resume(&state, pause_ns, wake_ns);
+	KUNIT_EXPECT_EQ(test, wake_ns - state.zero_ns, 200000000ULL);
+	KUNIT_EXPECT_EQ(test, wake_ns - state.last_ns, 700000000ULL);
+}
+
 static struct kunit_case apple_pmp_policy_cases[] = {
 	KUNIT_CASE(apple_pmp_test_fault_recovery),
 	KUNIT_CASE(apple_pmp_test_poll_cadence),
@@ -1026,6 +1093,7 @@ static struct kunit_case apple_pmp_policy_cases[] = {
 	KUNIT_CASE(apple_pmp_test_unbudgeted),
 	KUNIT_CASE(apple_pmp_test_unbudgeted_dark),
 	KUNIT_CASE(apple_pmp_test_unbudgeted_missing),
+	KUNIT_CASE(apple_pmp_test_power_resume),
 	{},
 };
 
