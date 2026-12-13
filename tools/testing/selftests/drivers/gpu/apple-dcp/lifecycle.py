@@ -1569,6 +1569,8 @@ static int format_disp_name(char *out, size_t size, const char *format, int inde
 #define DCP_IOMFB_METHODS_H17P_EXTERNAL 2
 #define DCP_V27_VARIANT_H17P 1
 #define DCP_V27_VARIANT_NONE 2
+#define DPTX_ENDPOINT_V2 0x2c
+#define DPAVSERV_ENDPOINT_V2 0x2a
 #define DEFINE_RES_MEM(s,n) { .start=(s), .end=(s)+(n)-1 }
 #define resource_size(r) ((r)->end-(r)->start+1)
 struct resource { u64 start,end; };
@@ -1582,6 +1584,8 @@ static const unsigned dcp_s2r_t8140_ext;
 struct apple_dcp_hw_data {
     const void *s2r_layout;
     unsigned num_dptx_ports; bool adopt_live_session;
+    u8 dptx_endpoint, dpavserv_endpoint;
+    bool dptx_controller;
     int iomfb_method_profile,firmware_compat,v27_variant;
     const struct resource *firmware_clock;
     u32 firmware_display_windows,firmware_scratch,firmware_request;
@@ -1648,6 +1652,9 @@ int main(void)
     assert(apple_dcp_hw_t8140_external.firmware_scratch==0x28000 && apple_dcp_hw_t8140_external.firmware_request==0x70000);
     assert(apple_dcp_hw_t8140_dcpext_v27.external_processor && apple_dcp_hw_t8140_dcpext_v27.num_dptx_ports==1 && apple_dcp_hw_t8140_dcpext_v27.adopt_live_session);
     assert(apple_dcp_hw_t8140_dcpext_v27.firmware_display_windows==4);
+    assert(apple_dcp_hw_t8140_dcpext_v27.dptx_endpoint == DPTX_ENDPOINT_V2);
+    assert(apple_dcp_hw_t8140_dcpext_v27.dpavserv_endpoint == DPAVSERV_ENDPOINT_V2);
+    assert(apple_dcp_hw_t8140_dcpext_v27.dptx_controller);
     assert(apple_dcp_hw_t8140_dcpext_v27.firmware_scratch==0x28000 && apple_dcp_hw_t8140_dcpext_v27.firmware_request==0x70000);
     for(unsigned named=0;named<2;named++) {
         reset(true,named);assert(dcp_get_disp_regs(&d)==0);

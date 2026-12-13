@@ -18150,10 +18150,12 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8140_external = {
 
 /*
  * T8140 external display processor on firmware 27.2: runs the H17P firmware-27
- * method table (dcp_methods_27_2_h17p) on the live bootloader session, discovers
- * its DPTX endpoints from RTKit (dcp_v27_dptx_layout()), stops/restarts cleanly
- * across deep sleep (dcp_s2r_t8140_ext), and degrades failsafe if external init
- * fails so the internal display stays unaffected.
+ * method table (dcp_methods_27_2_h17p) on the live bootloader session, opens
+ * AppleDCPDPTXController on 0x24, DCPDP13Service (DPAV) on 0x2a, and
+ * AppleDCPDPTXRemotePort on 0x2c (matching the H17P endpoint layout where 0x2a
+ * overlaps the legacy DPTX endpoint), stops/restarts cleanly across deep sleep
+ * (dcp_s2r_t8140_ext), and degrades failsafe if external init fails so the
+ * internal display stays unaffected.
  */
 static const struct apple_dcp_hw_data apple_dcp_hw_t8140_dcpext_v27 = {
 	.external_processor = true,
@@ -18167,6 +18169,9 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8140_dcpext_v27 = {
 	.firmware_scratch = 0x28000,
 	.firmware_request = 0x70000,
 	.sink_metadata_edid = true,
+	.dptx_endpoint = DPTX_ENDPOINT_V2,
+	.dpavserv_endpoint = DPAVSERV_ENDPOINT_V2,
+	.dptx_controller = true,
 	.fw27_no_clock_ids = true,
 	.s2r_ext = true,
 	.s2r_no_secure_port = true,
