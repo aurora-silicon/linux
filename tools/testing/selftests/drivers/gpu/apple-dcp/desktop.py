@@ -101,7 +101,8 @@ static void iomfb_channels_idle_wake(struct apple_dcp *d){(void)d;}
     handlers = block(desktop, 'static const iomfb_cb_handler cb_handlers[')
     binding = '\n'.join(line for line in handlers.splitlines() if '[202]' in line or '[454]' in line)
     mapping = block(template, 'static bool dcpep_map_piodma(').replace('dev_err(', 'dev_warn_dma(')
-    release = block(template, 'static u8 dcpep_cb_release_mem_desc(').replace('dev_warn(', 'dev_warn_release(').replace('dev_err(', 'dev_err_release(')
+    release_slot = block(iomfb, 'bool iomfb_release_mem_desc_slot(').replace('dev_warn(', 'dev_warn_release(').replace('dev_err(', 'dev_err_release(')
+    release = release_slot + '\n' + block(template, 'static u8 dcpep_cb_release_mem_desc(').replace('dev_warn(', 'dev_warn_release(').replace('dev_err(', 'dev_err_release(')
     physical = block(template, 'static bool is_disp_register(') + '\n' + block(template, 'static struct dcp_map_physical_resp\ndcpep_cb_map_physical(').replace('dev_err(', 'dev_err_release(').replace('dev_warn(', 'dev_warn_release(')
     physical += r"""
 static bool trampoline_map_physical(struct apple_dcp *dcp,int tag,void *out,void *in)

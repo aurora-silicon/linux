@@ -135,3 +135,4 @@ bool iomfb_ext26_control_complete(struct apple_dcp *dcp, u32 id, bool aborted);
 int dcp_push_nested(struct apple_dcp *dcp, enum dcp_context_id origin,
 		    const struct dcp_method_entry *call, u32 in_len, u32 out_len,
 		    void *data, dcp_callback_t cb, void *cookie);
+bool iomfb_release_mem_desc_slot(struct apple_dcp *dcp, u32 id, bool warn_piodma);

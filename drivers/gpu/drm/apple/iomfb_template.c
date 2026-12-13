@@ -1703,8 +1703,6 @@ dcpep_cb_allocate_buffer(struct apple_dcp *dcp,
 
 static u8 dcpep_cb_release_mem_desc(struct apple_dcp *dcp, u32 *mem_desc_id)
 {
-	struct dcp_mem_descriptor *memdesc;
-	size_t size, unmapped;
 	u32 id = *mem_desc_id;
 
 	if (id >= DCP_MAX_MAPPINGS) {
@@ -1719,51 +1717,7 @@ static u8 dcpep_cb_release_mem_desc(struct apple_dcp *dcp, u32 *mem_desc_id)
 		return 0;
 	}
 
-	memdesc = &dcp->memdesc[id];
-	size = ALIGN(memdesc->size, SZ_16K);
-
-	/*
-	 * Tear down any translation still standing before the pages go back to
-	 * the allocator.  The firmware is expected to unmap piodma first, but
-	 * if it releases a descriptor without doing so we would hand the pages
-	 * back while the DART still resolves them -- the display engine would
-	 * then read whoever owns them next.  The H17P and desktop 26.x
-	 * map_piodma handlers set piodma_mapped, so older firmware is
-	 * unaffected.
-	 */
-	if (memdesc->piodma_mapped) {
-		dev_warn(dcp->dev,
-			 "releasing buffer %u while still mapped for piodma; unmapping first\n",
-			 id);
-		if (!dcp->iommu_dom)
-			return 0;
-		unmapped = iommu_unmap(dcp->iommu_dom, memdesc->dva, size);
-		if (unmapped != size) {
-			dev_err(dcp->dev,
-				"failed to unmap buffer %u before release: %zu of %zu\n",
-				id, unmapped, size);
-			return 0;
-		}
-		memdesc->piodma_mapped = false;
-	}
-	clear_bit(id, dcp->memdesc_map);
-
-	if (memdesc->buf) {
-		sg_free_table(&memdesc->map);
-		dma_free_coherent(dcp->dev, size, memdesc->buf, memdesc->dva);
-		memdesc->buf = NULL;
-		memset(&memdesc->map, 0, sizeof(memdesc->map));
-	} else if (memdesc->size) {
-		/* A register range mapped by map_physical */
-		dma_unmap_resource(dcp->dev, memdesc->dva, memdesc->size,
-				   DMA_BIDIRECTIONAL, 0);
-		memdesc->reg = 0;
-	}
-	memdesc->dva = 0;
-
-	memdesc->size = 0;
-
-	return 1;
+	return iomfb_release_mem_desc_slot(dcp, id, true);
 }
 
 /* Validate that the specified region is a display register */

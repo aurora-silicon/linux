@@ -9011,3 +9011,50 @@ bool iomfb_ext26_backing_fresh(struct apple_dcp *dcp, struct drm_framebuffer *fb
 				return false;
 	return true;
 }
+
+/*
+ * Release one allocated firmware memory descriptor slot. Tear down any
+ * standing PIODMA DART translation first so freed pages cannot be read by the
+ * display engine; if unmapping fails, retain both the pages and allocation bit.
+ */
+bool iomfb_release_mem_desc_slot(struct apple_dcp *dcp, u32 id, bool warn_piodma)
+{
+	struct dcp_mem_descriptor *memdesc = &dcp->memdesc[id];
+	size_t size = ALIGN(memdesc->size, SZ_16K);
+
+	if (memdesc->piodma_mapped) {
+		size_t unmapped;
+
+		if (warn_piodma)
+			dev_warn(dcp->dev,
+				 "releasing buffer %u while still mapped for piodma; unmapping first\n",
+				 id);
+		if (!dcp->iommu_dom)
+			return false;
+		unmapped = iommu_unmap(dcp->iommu_dom, memdesc->dva, size);
+		if (unmapped != size) {
+			if (warn_piodma)
+				dev_err(dcp->dev,
+					"failed to unmap buffer %u before release: %zu of %zu\n",
+					id, unmapped, size);
+			return false;
+		}
+		memdesc->piodma_mapped = false;
+	}
+	clear_bit(id, dcp->memdesc_map);
+
+	if (memdesc->buf) {
+		sg_free_table(&memdesc->map);
+		dma_free_coherent(dcp->dev, size, memdesc->buf, memdesc->dva);
+		memdesc->buf = NULL;
+		memset(&memdesc->map, 0, sizeof(memdesc->map));
+	} else if (memdesc->size) {
+		/* A register range mapped by map_physical */
+		dma_unmap_resource(dcp->dev, memdesc->dva, memdesc->size,
+				   DMA_BIDIRECTIONAL, 0);
+		memdesc->reg = 0;
+	}
+	memdesc->dva = 0;
+	memdesc->size = 0;
+	return true;
+}
