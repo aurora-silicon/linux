@@ -60,14 +60,20 @@ struct v27_idle_test {
 	u64 pending_ack;
 	bool has_pending_ack;
 	bool fail_submit;
+	u32 reject_submit_ret;
 	bool saw_negotiate;
 	bool saw_swap_start;
 	bool saw_swap_submit;
+	bool submit_a407;
 	bool submit_ch_armed;
 	u32 submit_swap_id;
 	u32 submit_intent;
 	u32 submit_surf_id;
 	dma_addr_t submit_iova;
+	u8 submit_surf_null[SWAP_SURFACES];
+	u8 submit_surf2_null[DCP_V27_SURF2_COUNT];
+	u8 submit_unknown_ptr_null;
+	u8 submit_unknown_out_null;
 	unsigned int sentinel_calls;
 	void *sentinel_cookie;
 };
@@ -104,7 +110,7 @@ static int v27_idle_test_send(struct apple_dcp *dcp, u8 endpoint, u64 message)
 	if (!memcmp(hdr->tag, "253A", 4)) {
 		t->saw_negotiate = true;
 		put_unaligned_le32(0, out);
-	} else if (!memcmp(hdr->tag, "604A", 4)) {
+	} else if (!memcmp(hdr->tag, "604A", 4) || !memcmp(hdr->tag, "654A", 4)) {
 		struct dcp_swap_start_resp_h17p resp = {
 			.swap_id = V27_IDLE_TEST_SWAP_ID,
 			.ret = 0,
@@ -112,19 +118,41 @@ static int v27_idle_test_send(struct apple_dcp *dcp, u8 endpoint, u64 message)
 
 		t->saw_swap_start = true;
 		memcpy(out, &resp, sizeof(resp));
-	} else if (!memcmp(hdr->tag, "804A", 4)) {
-		const struct dcp_swap_submit_req_v27 *req = in;
+	} else if (!memcmp(hdr->tag, "804A", 4) || !memcmp(hdr->tag, "854A", 4) ||
+		   !memcmp(hdr->tag, "704A", 4)) {
+		struct dcp_swap_submit_resp_v27 resp = {
+			.ret = t->reject_submit_ret,
+		};
 
 		t->saw_swap_submit = true;
-		t->submit_swap_id = req->swap.swap_id;
-		t->submit_intent = req->swap.swap_intent;
-		t->submit_surf_id = req->swap.surf_ids[0];
-		t->submit_iova = req->surf_iova[0];
+		t->submit_a407 = hdr->in_len == sizeof(struct dcp_swap_submit_req_v27_a407);
+		if (t->submit_a407) {
+			const struct dcp_swap_submit_req_v27_a407 *req = in;
+
+			t->submit_swap_id = req->swap.swap_id;
+			t->submit_intent = req->swap.swap_intent;
+			t->submit_surf_id = req->swap.surf_ids[0];
+			t->submit_iova = req->surf_iova[0];
+			memcpy(t->submit_surf_null, req->surf_null, sizeof(req->surf_null));
+			memcpy(t->submit_surf2_null, req->surf2_null, sizeof(req->surf2_null));
+			t->submit_unknown_ptr_null = req->unknown_pointer_null;
+			t->submit_unknown_out_null = req->unknown_output_null;
+		} else {
+			const struct dcp_swap_submit_req_v27 *req = in;
+
+			t->submit_swap_id = req->swap.swap_id;
+			t->submit_intent = req->swap.swap_intent;
+			t->submit_surf_id = req->swap.surf_ids[0];
+			t->submit_iova = req->surf_iova[0];
+			memcpy(t->submit_surf_null, req->surf_null, sizeof(req->surf_null));
+			t->submit_unknown_ptr_null = req->unknown_pointer_null;
+			t->submit_unknown_out_null = req->unknown_output_null;
+		}
 		t->submit_ch_armed = dcp->ch_cmd.depth == 1 &&
 				     dcp->ch_cmd.callbacks[0];
 		if (t->fail_submit)
 			return -EAGAIN;
-		memset(out, 0, sizeof(struct dcp_swap_submit_resp_v27));
+		memcpy(out, &resp, sizeof(resp));
 	} else {
 		return 0;
 	}
@@ -515,6 +543,153 @@ static void v27_replay_reset_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_swap_pending);
 	KUNIT_EXPECT_EQ(test, dcp->v27_idle_swap_id, 0U);
 	KUNIT_EXPECT_FALSE(test, iomfb_v27_idle_cache_swap_complete(dcp, V27_IDLE_TEST_SWAP_ID));
+	KUNIT_EXPECT_EQ(test, t->replay_freed, 1U);
+}
+
+static void v27_blm_arm_frame(struct v27_idle_test *t, dma_addr_t iova)
+{
+	struct dcp_surface surf = {
+		.width = 64,
+		.height = 64,
+		.format = DCP_FORMAT_BGRA,
+		.pix_size = 4,
+		.pel_w = 1,
+		.pel_h = 1,
+		.stride = 256,
+		.buf_size = 64 * 256,
+		.plane_cnt = 1,
+		.has_planes = 1,
+		.planes[0] = {
+			.width = 64,
+			.height = 64,
+			.stride = 256,
+			.size = 64 * 256,
+			.address_fmt = DCP_ADDR_FMT_LINEAR,
+		},
+	};
+	struct dcp_rect rect = { .w = 64, .h = 64 };
+
+	iomfb_v27_blm_on_present(&t->dcp, &t->replay_fb, iova, &surf,
+				 &rect, &rect, 120, true);
+	iomfb_v27_blm_on_displayed(&t->dcp);
+}
+
+static void v27_blm_flush_roundtrip(struct v27_idle_test *t)
+{
+	v27_idle_test_trigger_worker(&t->dcp);
+	flush_work(&t->dcp.iomfb.work);
+	flush_work(&t->ack_work);
+	flush_work(&t->dcp.iomfb.work);
+	flush_work(&t->ack_work);
+}
+
+static void v27_blm_submit_failure_unwind_test(struct kunit *test)
+{
+	struct v27_idle_test *t = v27_idle_test_init(test, true);
+	struct apple_dcp *dcp = &t->dcp;
+	const char *missing;
+	unsigned int num_missing;
+
+	KUNIT_ASSERT_EQ(test, dcp_v27_admission("27.2.0", &dcp->v27_methods,
+						&missing, &num_missing), DCP_V27_ADMITTED);
+	dcp->panel.has_mini_led = true;
+	kref_init(&t->replay_fb.base.refcount);
+	t->replay_fb.base.free_cb = v27_replay_fb_free;
+
+	v27_blm_arm_frame(t, 0x8000);
+	KUNIT_EXPECT_EQ(test, drm_framebuffer_read_refcount(&t->replay_fb), 2U);
+
+	v27_blm_flush_roundtrip(t);
+	KUNIT_EXPECT_TRUE(test, t->saw_swap_start);
+	KUNIT_EXPECT_TRUE(test, t->saw_swap_submit);
+	KUNIT_EXPECT_FALSE(test, t->submit_a407);
+	KUNIT_EXPECT_EQ(test, t->submit_iova, (dma_addr_t)0x8000);
+	KUNIT_EXPECT_NULL(test, dcp->v27_blm_inflight_fb);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_blm_swap_pending);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_swap_pending);
+	KUNIT_EXPECT_EQ(test, dcp->v27_idle_swap_id, 0U);
+	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, 0U);
+	KUNIT_EXPECT_EQ(test, drm_framebuffer_read_refcount(&t->replay_fb), 2U);
+
+	iomfb_v27_idle_cache_invalidate(dcp);
+	KUNIT_EXPECT_EQ(test, drm_framebuffer_read_refcount(&t->replay_fb), 1U);
+	drm_framebuffer_put(&t->replay_fb);
+	KUNIT_EXPECT_EQ(test, t->replay_freed, 1U);
+}
+
+static void v27_blm_reject_reply_unwind_test(struct kunit *test)
+{
+	struct v27_idle_test *t = v27_idle_test_init(test, false);
+	struct apple_dcp *dcp = &t->dcp;
+	const char *missing;
+	unsigned int num_missing;
+
+	KUNIT_ASSERT_EQ(test, dcp_v27_admission("27.2.0", &dcp->v27_methods,
+						&missing, &num_missing), DCP_V27_ADMITTED);
+	dcp->panel.has_mini_led = true;
+	t->reject_submit_ret = 5;
+	kref_init(&t->replay_fb.base.refcount);
+	t->replay_fb.base.free_cb = v27_replay_fb_free;
+
+	v27_blm_arm_frame(t, 0x9000);
+	v27_blm_flush_roundtrip(t);
+
+	KUNIT_EXPECT_TRUE(test, t->saw_swap_submit);
+	KUNIT_EXPECT_NULL(test, dcp->v27_blm_inflight_fb);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_blm_swap_pending);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_swap_pending);
+	KUNIT_EXPECT_EQ(test, dcp->v27_idle_swap_id, 0U);
+	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, 0U);
+	KUNIT_EXPECT_EQ(test, dcp->v27_blm_swaps, 0ULL);
+	KUNIT_EXPECT_EQ(test, drm_framebuffer_read_refcount(&t->replay_fb), 2U);
+
+	iomfb_v27_idle_cache_invalidate(dcp);
+	drm_framebuffer_put(&t->replay_fb);
+	KUNIT_EXPECT_EQ(test, t->replay_freed, 1U);
+}
+
+static void v27_blm_a407_replay_test(struct kunit *test)
+{
+	struct v27_idle_test *t = v27_idle_test_init(test, false);
+	struct apple_dcp *dcp = &t->dcp;
+	const struct dcp_method_entry *j714s;
+	int i;
+
+	j714s = iomfb_v27_methods_j714s(dcp->dev, iomfb_v27_methods("27.0.0"));
+	KUNIT_ASSERT_NOT_NULL(test, j714s);
+	dcp->v27_methods = j714s;
+	dcp->v27_a407 = true;
+	dcp->panel.has_mini_led = true;
+	kref_init(&t->replay_fb.base.refcount);
+	t->replay_fb.base.free_cb = v27_replay_fb_free;
+
+	v27_blm_arm_frame(t, 0xa000);
+	v27_blm_flush_roundtrip(t);
+
+	KUNIT_EXPECT_TRUE(test, t->saw_swap_start);
+	KUNIT_EXPECT_TRUE(test, t->saw_swap_submit);
+	KUNIT_EXPECT_TRUE(test, t->submit_a407);
+	KUNIT_EXPECT_EQ(test, t->submit_swap_id, V27_IDLE_TEST_SWAP_ID);
+	KUNIT_EXPECT_EQ(test, t->submit_iova, (dma_addr_t)0xa000);
+	KUNIT_EXPECT_EQ(test, t->submit_surf_null[0], 0);
+	for (i = 1; i < SWAP_SURFACES; i++)
+		KUNIT_EXPECT_EQ(test, t->submit_surf_null[i], 1);
+	for (i = 0; i < DCP_V27_SURF2_COUNT; i++)
+		KUNIT_EXPECT_EQ(test, t->submit_surf2_null[i], 1);
+	KUNIT_EXPECT_EQ(test, t->submit_unknown_ptr_null, 1);
+	KUNIT_EXPECT_EQ(test, t->submit_unknown_out_null, 1);
+	KUNIT_EXPECT_EQ(test, dcp->v27_blm_swaps, 1ULL);
+	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem,
+			(unsigned int)(DCP_V27_PCC_STABILITY_THRESHOLD - 1));
+	KUNIT_EXPECT_PTR_EQ(test, dcp->v27_blm_inflight_fb, &t->replay_fb);
+	KUNIT_EXPECT_EQ(test, drm_framebuffer_read_refcount(&t->replay_fb), 3U);
+
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_idle_cache_swap_complete(dcp, V27_IDLE_TEST_SWAP_ID));
+	KUNIT_EXPECT_NULL(test, dcp->v27_blm_inflight_fb);
+	KUNIT_EXPECT_EQ(test, drm_framebuffer_read_refcount(&t->replay_fb), 2U);
+
+	iomfb_v27_idle_cache_cancel(dcp);
+	drm_framebuffer_put(&t->replay_fb);
 	KUNIT_EXPECT_EQ(test, t->replay_freed, 1U);
 }
 
@@ -2250,6 +2425,9 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_idle_unwind_preserves_outer_callback_and_pin_test),
 	KUNIT_CASE(v27_replay_late_completion_test),
 	KUNIT_CASE(v27_replay_reset_test),
+	KUNIT_CASE(v27_blm_submit_failure_unwind_test),
+	KUNIT_CASE(v27_blm_reject_reply_unwind_test),
+	KUNIT_CASE(v27_blm_a407_replay_test),
 	KUNIT_CASE(v27_idle_profile_default_off_test),
 	KUNIT_CASE(v27_idle_skips_unshadowed_fbdev_test),
 	KUNIT_CASE(v27_idle_skips_scaled_geometry_test),
