@@ -12025,6 +12025,41 @@ mod tests {
         assert_eq!(state.flush(|_| Err(EIO)), Ok(()));
     }
 
+    #[test]
+    fn test_backlog_partial_publish() {
+        use queue::{requeue_next, Next};
+
+        let slot = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(6, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        ));
+        let (gate, _) = ok!(slot.push(true));
+        assert!(matches!(requeue_next(Some(&gate), true), Next::Done));
+        assert!(matches!(requeue_next(Some(&gate), false), Next::Wait(_)));
+        assert!(matches!(requeue_next(None, true), Next::Retry));
+        assert!(matches!(requeue_next(None, false), Next::Retry));
+
+        for published in [false, true] {
+            let mb = FakeMailbox::new();
+            let mut db = queue::DoorbellBatch::new(&mb);
+            let g = FakeQueueLock::lock(&mb);
+            if published {
+                db.publish(doorbell(false, 1), true);
+            }
+            let mut armed = false;
+            queue::finish_backlog_pass(g, &mut db, published, || {
+                assert!(!mb.locked.get());
+                assert_eq!(mb.rang_len.get(), 1);
+                assert_eq!(mb.holds.get(), 0);
+                armed = true;
+            });
+            assert_eq!(armed, published);
+            assert!(!db.is_pending());
+            assert!(!mb.locked.get());
+        }
+        slot.abort_all(ECANCELED);
+    }
+
     /// A kick's last command, onto an idle target, holds its doorbell for the queue's lock: it
     /// rings once, after the unlock, its kick gate held at the unlock and while it rang, and
     /// given back after.

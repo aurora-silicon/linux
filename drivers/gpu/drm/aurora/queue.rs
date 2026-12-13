@@ -7296,8 +7296,8 @@ const KEPT_COMPUTE_NS: u64 = 300_000_000;
 const REPLAY_STALL_NS: u64 = 10_000_000_000;
 
 /// What a pass over the backlog left (`Queue::kick_core`).
-enum Next {
-    /// The kick, or the backlog's oldest kick, published.
+pub(crate) enum Next {
+    /// The kick published, or the worker must select a lane again before sleeping.
     Done,
     /// The backlog is empty.
     Idle,
@@ -7312,6 +7312,30 @@ enum Next {
     /// or a queue to close for its open client waits for the firmware's recovery to end
     /// (`Queue::close_for_open_client`): look again `ABANDON_GRACE_NS` later.
     Later,
+}
+
+/// A gate blocks only its lane. Reselect to run a ready peer or arm
+/// both waits, retaining the original gate on the requeued part.
+pub(crate) fn requeue_next(blocker: Option<&Fence>, other_pending: bool) -> Next {
+    match blocker {
+        Some(_) if other_pending => Next::Done,
+        Some(f) => Next::Wait(f.clone()),
+        None => Next::Retry,
+    }
+}
+
+/// A committed prefix may be the only work in flight. Ring it and arm
+/// its watchdog before the worker can sleep on the rest of the kick.
+pub(crate) fn finish_backlog_pass<G, P: DoorbellPort>(
+    g: G,
+    db: &mut DoorbellBatch<P>,
+    published: bool,
+    arm: impl FnOnce(),
+) {
+    unlock_then_ring(g, db);
+    if published {
+        arm();
+    }
 }
 
 /// Which close took a queue's firmware state (`QueueInner::take_held`). Only the first does, as
@@ -12497,10 +12521,8 @@ impl Queue {
                     if blocker.is_some() {
                         self.trace_keep(h.cmds.get(h.next), (reason, h.next), blocker.as_ref());
                     }
-                    requeued = Some(match blocker.as_ref() {
-                        Some(f) => Next::Wait(f.clone()),
-                        None => Next::Retry,
-                    });
+                    let other = g.backlog.get(h.lane ^ 1).is_some_and(|b| !b.is_empty());
+                    requeued = Some(requeue_next(blocker.as_ref(), other));
                     h.gate = blocker;
                     Self::requeue(&mut g, h);
                 }
@@ -12529,27 +12551,25 @@ impl Queue {
         if let Err(e) = res.as_ref() {
             if ![EAGAIN, EINTR, ERESTARTSYS, ETIMEDOUT].contains(e) {
                 g.mesh_ticket = [None, None];
+            } else if let Some(h) = head.take() {
+                Self::requeue(&mut g, h);
+                requeued = Some(Next::Retry);
             }
         }
         let last_was_compute = g.last_was_compute;
         if deferring {
+            let finish = |g, db: &mut _| {
+                finish_backlog_pass(g, db, last_fence.is_some(), || {
+                    self.fw.arm_progress_watchdog();
+                });
+            };
             if let Some(next) = requeued {
+                finish(g, &mut db);
                 return Ok(next);
             }
             if let Some(h) = head.take() {
-                /* The backlog's oldest kick: its outputs resolve once it has published, or
-                 * failed; a wait on the queue's own work that ran out has it tried again. */
-                if let Err(e) = res {
-                    if [EAGAIN, EINTR, ERESTARTSYS, ETIMEDOUT].contains(&e) {
-                        Self::requeue(&mut g, h);
-                        return Ok(Next::Retry);
-                    }
-                }
                 g.part_ended(&h);
-                unlock_then_ring(g, &mut db);
-                if last_fence.is_some() {
-                    self.fw.arm_progress_watchdog();
-                }
+                finish(g, &mut db);
                 self.finish_deferred(h, res.err());
                 return Ok(Next::Done);
             }
