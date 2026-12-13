@@ -50,6 +50,7 @@ pub(crate) mod glue {
         ) -> core::ffi::c_int;
         fn asahi_g16_timebase_hz() -> u32;
         fn asahi_g16_hold_power(dev: *mut core::ffi::c_void) -> core::ffi::c_int;
+        fn asahi_g16_set_auto_pm(dev: *mut core::ffi::c_void, enable: bool) -> core::ffi::c_int;
         fn asahi_g16_ram_disjoint(start: u64, size: u64) -> bool;
         fn asahi_g16_ioremap_wc(start: u64, size: usize) -> *mut core::ffi::c_void;
         fn asahi_g16_dma_unsupported(dev: *mut core::ffi::c_void) -> bool;
@@ -93,6 +94,12 @@ pub(crate) mod glue {
     pub(crate) fn hold_power(dev: &device::Device) -> Result {
         // SAFETY: `dev` is a valid device; runtime-PM accounting on it has no other requirement.
         kernel::error::to_result(unsafe { asahi_g16_hold_power(dev.as_raw().cast()) })
+    }
+
+    /// Enables or disables PMGR automatic power management on the GFX domain.
+    pub(crate) fn set_auto_pm(dev: &device::Device, enable: bool) -> Result {
+        // SAFETY: `dev` is a valid bound GPU platform device.
+        kernel::error::to_result(unsafe { asahi_g16_set_auto_pm(dev.as_raw().cast(), enable) })
     }
 
     static RETAINED: AtomicBool = AtomicBool::new(false);
@@ -487,6 +494,34 @@ pub(crate) struct Session {
     handoff: Option<regs::Mapping>,
     /// True once cold boot has completed and runtime device-control writes need the power guard.
     booted: bool,
+    /// True once PMGR automatic power management has been enabled on the GFX domain.
+    auto_pm_enabled: bool,
+}
+
+/// Holds PMGR automatic power management off across a powered-only GPU register access on
+/// firmwares that gate the GPU while idle without a PPL handoff powered byte.
+struct AutoPmHold<'a>(&'a device::Device);
+
+impl<'a> AutoPmHold<'a> {
+    fn acquire(dev: &'a device::Device) -> Result<Option<Self>> {
+        match glue::set_auto_pm(dev, false) {
+            Ok(()) => Ok(Some(Self(dev))),
+            Err(e) if e == EBUSY => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl Drop for AutoPmHold<'_> {
+    fn drop(&mut self) {
+        if let Err(e) = glue::set_auto_pm(self.0, true) {
+            dev_warn!(
+                self.0,
+                "G16: apple_pmgr_ps_set_auto_pm(true) restore failed: {:?}\n",
+                e
+            );
+        }
+    }
 }
 
 impl Session {
@@ -501,8 +536,10 @@ impl Session {
         if self.regs.asc_control()? & regs::ASC_RUN == 0 {
             return Err(EIO);
         }
-        // Only read SGX pstate while the GPU is powered under the PPL handoff lock.
-        if let Some(pstate) = self.while_powered(regs::Regs::pstate)? {
+        // Only read SGX pstate while the GPU is powered under the PPL handoff lock when the
+        // layout has one; without a handoff powered byte, the Fender pstate word stays readable
+        // while the domain is idle-gated.
+        if let Some(pstate) = self.pstate()? {
             if pstate > self.regs.top() {
                 return Err(EIO);
             }
@@ -520,18 +557,48 @@ impl Session {
         Ok(())
     }
 
-    /// Runs `read` with the GPU held powered, or returns `None` while it is powered down. A
-    /// firmware that powers the GPU down while idle changes GPU power only while it holds the
-    /// PPL handoff lock, and records the result on the handoff page before releasing it. The
-    /// AP side of the lock is held here across that record and `read`, so the GPU cannot go
-    /// down between them. Reading a GPU register while it is down takes an SError.
-    fn while_powered<T>(&self, read: impl FnOnce(&regs::Regs) -> Result<T>) -> Result<Option<T>> {
-        let (Some(page), Some(offset)) = (&self.handoff, self.adt.layout.powered) else {
-            return read(&self.regs).map(Some);
-        };
-        let _held = self.uat.lock_m4_handoff()?;
-        if page.io().try_read8(offset)? == 0 {
+    /// Current GPU performance state, or `None` while the GPU is idle-power-gated.
+    /// When the layout provides a PPL handoff powered byte, the read goes through
+    /// [`Self::while_powered`]. Without one, the Fender pstate word stays readable while gated,
+    /// avoiding PMGR auto-PM toggles on the polling hot path.
+    fn pstate(&self) -> Result<Option<u32>> {
+        if self.handoff.is_some() && self.adt.layout.powered.is_some() {
+            return self.while_powered(regs::Regs::pstate);
+        }
+        let state = self.regs.pstate()?;
+        if self.adt.layout.idle_power_off && state == 0 {
             return Ok(None);
+        }
+        Ok(Some(state))
+    }
+
+    /// Runs `read` with the GPU held powered, or returns `None` while it is powered down. A
+    /// firmware with a PPL handoff powered byte changes GPU power only while it holds the PPL
+    /// handoff lock, so holding the AP side across that byte and `read` closes the race. On a
+    /// firmware that idle-gates through PMGR automatic power management without a handoff byte,
+    /// disabling auto-PM pins the domain active across the re-check and `read`, and restores it
+    /// on drop. Reading a powered-only GPU register while the domain is down takes an SError.
+    fn while_powered<T>(&self, read: impl FnOnce(&regs::Regs) -> Result<T>) -> Result<Option<T>> {
+        if let (Some(page), Some(offset)) = (&self.handoff, self.adt.layout.powered) {
+            let _held = self.uat.lock_m4_handoff()?;
+            if page.io().try_read8(offset)? == 0 {
+                return Ok(None);
+            }
+            return read(&self.regs).map(Some);
+        }
+        if self.adt.layout.idle_power_off {
+            if self.regs.pstate()? == 0 {
+                return Ok(None);
+            }
+            if self.auto_pm_enabled {
+                let Some(_hold) = AutoPmHold::acquire(&self.dev)? else {
+                    return Ok(None);
+                };
+                if self.regs.pstate()? == 0 {
+                    return Ok(None);
+                }
+                return read(&self.regs).map(Some);
+            }
         }
         read(&self.regs).map(Some)
     }
@@ -541,7 +608,7 @@ impl Session {
     /// between commands. A retained genpd vote keeps the target active; automatic mode, where
     /// PMGR has it enabled, lets the firmware change the actual state behind that vote.
     pub(crate) fn idle_power_off(&self) -> bool {
-        self.adt.layout.powered.is_some()
+        self.adt.layout.idle_power_off
     }
 
     /// The engine receipts of a running firmware, or `None` while the GPU is powered down.
@@ -552,7 +619,7 @@ impl Session {
     /// Whether the GPU cores are currently powered (not idle-power-gated).
     /// Never reads SGX MMIO while the firmware's handoff byte reports power-down.
     pub(crate) fn gpu_powered(&self) -> Result<bool> {
-        match self.while_powered(regs::Regs::pstate)? {
+        match self.pstate()? {
             Some(state) => Ok(state != 0),
             None => Ok(false),
         }
@@ -1128,6 +1195,7 @@ pub(crate) fn start(
         uat,
         handoff,
         booted: false,
+        auto_pm_enabled: false,
     };
     let mut events = Events::new();
     let mut built = None;
@@ -1185,6 +1253,15 @@ pub(crate) fn start(
             log_buffer,
         )?;
         session.booted = true;
+        if session.idle_power_off() {
+            match glue::set_auto_pm(&d, true) {
+                Ok(()) => session.auto_pm_enabled = true,
+                Err(e) if e == EOPNOTSUPP => {}
+                Err(e) => {
+                    dev_warn!(d, "G16: apple_pmgr_ps_set_auto_pm(true) failed: {:?}\n", e);
+                }
+            }
+        }
         Ok(())
     })();
     if let Err(e) = result {

@@ -66,6 +66,7 @@ struct apple_pmp_report_offsets {
 	bool defer_requests;
 	const char *name, *fallback, *pwrstate;
 	bool start_at_probe;
+	bool floor_through_sleep_entry;
 	u64 sleep_keep;
 };
 

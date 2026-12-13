@@ -327,7 +327,6 @@
 &isp {
 	apple,platform-id = <15>;
 	apple,temporal-filter = <1>;
-	apple,camera-indicator = <&dcp>;
 };
 
 &pmp_report_isp_sys {

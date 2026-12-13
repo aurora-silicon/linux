@@ -62,7 +62,8 @@ def fragments(kind, facts):
         b = next(x for x in facts['builds'] if 'chips' in x)
         other = copy.deepcopy(b['chips'])
         g = next(iter(other))
-        other[g]['main_secondary_kind'] += 1
+        # Every GPU entry has a version word (struct-model GPUs have nothing else).
+        other[g]['version_word'] = hex(int(other[g]['version_word'], 16) ^ 1)
         return (f({'builds': [copy.deepcopy(b)]}), f({'builds': [dict(b, build='99Z999')]}),
                 f({'builds': [{'build': '99Z998', 'chips': other}]}),
                 f({'builds': [dict(b, chips=other)]}))
@@ -117,7 +118,8 @@ def edge_cases():
     gpu = load('gpu')
     b = next(x for x in gpu['builds'] if 'chips' in x)
     other = copy.deepcopy(b['chips'])
-    other[next(iter(other))]['main_secondary_kind'] += 1
+    g = next(iter(other))
+    other[g]['version_word'] = hex(int(other[g]['version_word'], 16) ^ 1)
     refused(copy.deepcopy(gpu), {'kind': 'gpu', 'builds': [
         {'build': b['build'].lower(), 'chips': other}]}, 'gpu lower-case released build')
     alias = next(x for x in gpu['builds'] if 'same_as' in x)

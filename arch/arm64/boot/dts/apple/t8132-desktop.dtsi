@@ -69,3 +69,12 @@
 &wifi0 {
 	wakeup-source;
 };
+
+/*
+ * T8132 desktops (Mac mini J773g, iMac J623/J624) have no built-in SPI
+ * Touch ID sensor; run the SEP without biometrics for hwrng, trusted keys,
+ * and HDCP.
+ */
+&sep {
+	apple,no-biometric-sensor;
+};

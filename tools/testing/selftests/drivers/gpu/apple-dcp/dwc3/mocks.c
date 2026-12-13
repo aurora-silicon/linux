@@ -85,12 +85,21 @@ enum usb_device_speed {
 	USB_SPEED_UNKNOWN, USB_SPEED_LOW, USB_SPEED_FULL, USB_SPEED_HIGH,
 	USB_SPEED_WIRELESS, USB_SPEED_SUPER, USB_SPEED_SUPER_PLUS,
 };
+#define DWC31_IP 0x3331
+#define DWC31_REVISION_190A 0x3139302aU
+#define DWC31_VERSIONTYPE_SO09 0x736f3039U
+#define DWC3_IP_IS(_ip) ((dwc)->ip == _ip##_IP)
+#define DWC3_VER_IS(_ip, _ver) (DWC3_IP_IS(_ip) && (dwc)->revision == _ip##_REVISION_##_ver)
+#define DWC3_VER_TYPE_IS_WITHIN(_ip, _ver, _from, _to) \
+	(DWC3_VER_IS(_ip, _ver) && (dwc)->version_type >= _ip##_VERSIONTYPE_##_from && \
+	 (!(_ip##_VERSIONTYPE_##_to) || (dwc)->version_type <= _ip##_VERSIONTYPE_##_to))
 struct dwc3 {
 	struct phy *usb2_generic_phy[3], *usb3_generic_phy[3];
 	int num_usb2_ports, num_usb3_ports, usb2_phy, usb3_phy;
 	struct reset_controller_dev *reset;
 	int dev, usb_psy, vbus_draw_work, dr_mode, current_dr_role;
-	bool dis_u3_susphy_quirk, gadget_suspended, usb2_gadget_lpm_disable;
+	unsigned int ip, revision, version_type;
+	bool dis_u3_susphy_quirk, gadget_suspended, usb2_gadget_lpm_disable, int_ep_as_bulk_quirk;
 	enum usb_device_speed maximum_speed;
 	struct { void *notifier_call; } psy_nb;
 };

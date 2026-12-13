@@ -804,6 +804,22 @@ static void check_t6050_gpu_ane(void) {
  gpu.active=ane.active=false; jiffies=7300; apple_clpc_sample(&c); assert(published==0);
 }
 
+static void check_t8152_sustain(void) {
+ struct apple_clpc c={.hw=&apple_clpc_hw_t8152,.has_pmc=true,.agent=1,.mask=3};
+ struct apple_clpc_cluster cl={0};
+ assert(c.hw->sustain == 3);
+ assert(c.hw->idle_on_time);
+ /* Lower-half bursts need 3 consecutive busy samples to lift DCS/SOC. */
+ apple_clpc_cluster_step(&c, &cl, 80, 25); assert(cl.request[APPLE_CLPC_DCS] == 0);
+ apple_clpc_cluster_step(&c, &cl, 80, 25); assert(cl.request[APPLE_CLPC_DCS] == 0);
+ apple_clpc_cluster_step(&c, &cl, 80, 25);
+ assert(cl.request[APPLE_CLPC_DCS] == 4 && cl.request[APPLE_CLPC_SOC] == 2);
+ /* Upper-half burst outside low-power lifts on the first busy sample. */
+ cl.streak = 0;
+ apple_clpc_cluster_step(&c, &cl, 80, 75);
+ assert(cl.request[APPLE_CLPC_DCS] == 7 && cl.request[APPLE_CLPC_SOC] == 4);
+}
+
 // T8152 ANE work holds DCS 7 and fabric 4 while it runs, sees a sub-sample
 // request once, and releases after HOLD_MS.
 static void check_t8152_ane(void) {
@@ -1376,6 +1392,7 @@ int main(void) {
  check_t8140_ane();
  check_t6050_ane();
  check_t6050_gpu_ane();
+ check_t8152_sustain();
  check_t8152_ane();
  check_low_power();
  check_t6050_cold_wake();
@@ -1439,6 +1456,10 @@ int main(void) {
             ('lift-never', code.replace('if (q >= APPLE_CLPC_LEVELS / 2 && !READ_ONCE(clpc->low_power))',
                                         'if (false)')),
             ('t8140-no-sustain', code.replace('\t.sustain = 3,\n\t.gpu_demand = true,', '\t.gpu_demand = true,')),
+            ('t8152-no-sustain', code.replace('\t.sustain = 3,\n\t.gpu_input = true,\n\t.idle_on_time = true,\n\t/*',
+                                              '\t.gpu_input = true,\n\t.idle_on_time = true,\n\t/*')),
+            ('t8152-no-idle-on-time', code.replace('\t.sustain = 3,\n\t.gpu_input = true,\n\t.idle_on_time = true,\n\t/*',
+                                                   '\t.sustain = 3,\n\t.gpu_input = true,\n\t/*')),
             ('t8140-no-idle-gpu-wake', code.replace('} else if (clpc->idle_timers) {', '} else if (false && clpc->idle_timers) {')),
             ('t8140-immediate-gpu-wake', code.replace('clpc->gpu->wake_delay = max_t(unsigned long,\n\t\t\t\t\t      msecs_to_jiffies(APPLE_CLPC_SAMPLE_MS), 1);',
                                                       'clpc->gpu->wake_delay = 0;')),
