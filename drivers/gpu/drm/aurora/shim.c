@@ -3803,6 +3803,12 @@ int aurora_shim_g16_tvm_enable(struct device *dev)
 	return 0;
 }
 
+int aurora_shim_g16_hold_for_snapshot(struct device *dev)
+{
+	/* Unlike normal probe, a snapshot requires confirmation that GFX is active. */
+	return apple_pmgr_ps_set_auto_pm(dev, false);
+}
+
 int aurora_shim_g16_power_lower(struct device *dev)
 {
 	struct regmap *regmap;

@@ -4386,7 +4386,21 @@ impl Firmware {
 
     fn boot_classic(&self, topo: &Topology, opp: &OppTable, asc: &IoRegion) -> Result {
         let is_g15s = self.spec.is_multicluster_host_block();
+        // Probe holds the domain. Keep auto-PM off until the idle policy is ready.
+        // A missing power vote disables Stage A without failing ordinary GPU probe.
+        let capture = self.stage_a_supported()
+            && !self.sgx_base.is_null()
+            && crate::sleep::FabricSnapshot::supported(self.spec, self.sgx_size)
+            && shim::g16_hold_for_snapshot(self.raw_dev).is_ok();
         self.classic_enable_axi2af();
+        if capture {
+            // Include the live bridge enables along with the boot loader's tunables.
+            self.stage_a.lock().fabric =
+                crate::sleep::FabricSnapshot::capture(self.spec, self.sgx_size, |off| {
+                    // SAFETY: capture checks the complete window in the live SGX mapping.
+                    unsafe { bindings::readl(self.sgx_base.add(off).cast()) }
+                });
+        }
 
         let rtk = self.init_rtkit_instance(0, false, true)?;
         let owned = self.alloc_and_init_classic(topo, opp)?;
@@ -11165,7 +11179,8 @@ impl Firmware {
     pub(crate) fn stage_a_arm(&self) -> Result<u64> {
         let mut g = self.stage_a.lock();
         let q = self.stage_a_quiescence();
-        g.arm(self.stage_a_supported(), q, shim::sleep_resume_count())
+        let supported = self.stage_a_supported() && g.fabric.is_valid();
+        g.arm(supported, q, shim::sleep_resume_count())
     }
 
     /// Cancel an armed Stage A restart before `.prepare` begins.
@@ -11334,6 +11349,17 @@ impl Firmware {
         let saved_ps = self.stage_a_saved_ps.load(Ordering::Acquire);
         shim::g16_tvm_enable(self.raw_dev)?;
         shim::g16_power_raise(self.raw_dev, saved_ps)?;
+        // Only a confirmed physical wake reaches here. GFX is active with auto-PM off.
+        if !self.sgx_base.is_null() {
+            self.stage_a.lock().fabric.restore(
+                self.spec,
+                self.sgx_size,
+                // SAFETY: restore checks the full fabric window in the bound SGX mapping.
+                |off| unsafe { bindings::readl(self.sgx_base.add(off).cast()) },
+                // SAFETY: the same checked word offsets are used for the ordered writes.
+                |off, val| unsafe { bindings::writel(val, self.sgx_base.add(off).cast()) },
+            );
+        }
         shim::g16_power_auto_on(self.raw_dev, saved_ps)?;
 
         if self.asc_base.is_null() || self.asc_size < (regs::ASC_CPU_CONTROL + 4) as u64 {

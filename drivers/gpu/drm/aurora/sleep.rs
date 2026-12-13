@@ -9,6 +9,70 @@
 
 use kernel::prelude::*;
 
+use crate::chip::ChipSpec;
+
+const FABRIC_BASE: usize = 0x0100_0000;
+const FABRIC_SIZE: usize = 0x1000;
+
+// GFXCAXI2AF tunables lost when ps_gfx powers off. Restore global control last.
+const FABRIC_OFFSETS: [usize; 29] = [
+    // Credit and QoS tables.
+    0x200, 0x204, 0x208, 0x20c, 0x210, 0x240, 0x244, 0x248, 0x24c, 0x250, 0x254,
+    0x280, 0x284, 0x288, 0x28c, 0x290, 0x2c0, 0x2c4, 0x2c8, 0x2cc, 0x2d0, 0x2d4,
+    // Timeouts and bridge enables.
+    0x034, 0x038, 0x104, 0x108,
+    // Auto-gating, PM and global control.
+    0x600, 0xc00, 0x000,
+];
+
+/// A boot-time snapshot shared by all subsequent deep sleeps. Accessors take SGX byte offsets.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FabricSnapshot(Option<[u32; FABRIC_OFFSETS.len()]>);
+
+impl FabricSnapshot {
+    pub(crate) const EMPTY: Self = Self(None);
+
+    pub(crate) fn is_valid(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub(crate) fn supported(spec: &ChipSpec, size: u64) -> bool {
+        spec.is_classic() && size >= (FABRIC_BASE + FABRIC_SIZE) as u64
+    }
+
+    pub(crate) fn capture(spec: &ChipSpec, size: u64, mut read: impl FnMut(usize) -> u32) -> Self {
+        if !Self::supported(spec, size) {
+            return Self::EMPTY;
+        }
+        Self(Some(FABRIC_OFFSETS.map(|off| read(FABRIC_BASE + off))))
+    }
+
+    pub(crate) fn restore(
+        &self,
+        spec: &ChipSpec,
+        size: u64,
+        mut read: impl FnMut(usize) -> u32,
+        mut write: impl FnMut(usize, u32),
+    ) {
+        let Some(words) = &self.0 else { return };
+        if !Self::supported(spec, size) {
+            return;
+        }
+        let mut changed = false;
+        for (off, &saved) in FABRIC_OFFSETS.into_iter().zip(words) {
+            let reg = FABRIC_BASE + off;
+            if read(reg) != saved {
+                write(reg, saved);
+                changed = true;
+            }
+        }
+        if changed {
+            // Drain posted writes before automatic power management can gate the fabric.
+            read(FABRIC_BASE);
+        }
+    }
+}
+
 /// Point-in-time quiescence snapshot required before arming or committing a Stage A restart.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct StageAQuiescence {
@@ -107,6 +171,7 @@ pub(crate) enum CompleteAction {
 /// Pure state-machine controller synchronized under a lock on [`crate::fw::Firmware`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct StageAController {
+    pub(crate) fabric: FabricSnapshot,
     state: StageAState,
     next_generation: u64,
     restart_count: u64,
@@ -117,6 +182,7 @@ pub(crate) struct StageAController {
 impl StageAController {
     pub(crate) const fn new() -> Self {
         Self {
+            fabric: FabricSnapshot::EMPTY,
             state: StageAState::Running,
             next_generation: 1,
             restart_count: 0,

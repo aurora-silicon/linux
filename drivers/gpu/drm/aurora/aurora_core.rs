@@ -14476,6 +14476,113 @@ mod tests {
     }
 
     #[test]
+    fn test_stage_a_fabric_restore() {
+        use core::cell::Cell;
+        use sleep::FabricSnapshot;
+
+        const BASE: usize = 0x0100_0000;
+        const SIZE: u64 = 0x0100_1000;
+        let spec = ok!(chip::lookup_by_id(0x8132));
+        let boot = |off: usize| 0x8000_0000 | off as u32;
+        let mut captured = 0;
+        let snapshot = FabricSnapshot::capture(spec, SIZE, |off| {
+            captured += 1;
+            boot(off)
+        });
+        assert_eq!(captured, 29);
+
+        // Mix retained and reset words. Track the final read relative to the last write.
+        let lost = [BASE + 0x24c, BASE + 0x104, BASE + 0x600, BASE + 0xc00, BASE];
+        let mut writes = [(0, 0); 5];
+        let mut count = 0;
+        let mut reads = 0;
+        let last_read = Cell::new(None);
+        snapshot.restore(
+            spec,
+            SIZE,
+            |off| {
+                reads += 1;
+                last_read.set(Some(off));
+                if lost.contains(&off) { 0 } else { boot(off) }
+            },
+            |off, val| {
+                last_read.set(None);
+                if let Some(slot) = writes.get_mut(count) {
+                    *slot = (off, val);
+                }
+                count += 1;
+            },
+        );
+        assert_eq!(count, lost.len());
+        assert_eq!(writes, lost.map(|off| (off, boot(off))));
+        assert_eq!(reads, 30);
+        assert_eq!(last_read.get(), Some(BASE));
+
+        // A later wake loses auto-gating alone. Still flush through unchanged global control.
+        let mut reads = 0;
+        let mut writes = 0;
+        let mut restored = None;
+        snapshot.restore(
+            spec,
+            SIZE,
+            |off| {
+                reads += 1;
+                last_read.set(Some(off));
+                if off == BASE + 0x600 { 0 } else { boot(off) }
+            },
+            |off, val| {
+                writes += 1;
+                restored = Some((off, val));
+            },
+        );
+        assert_eq!(writes, 1);
+        assert_eq!(restored, Some((BASE + 0x600, boot(BASE + 0x600))));
+        assert_eq!(reads, 30);
+        assert_eq!(last_read.get(), Some(BASE));
+
+        // No reset means no writes and no extra read-back.
+        let mut reads = 0;
+        let mut writes = 0;
+        snapshot.restore(
+            spec,
+            SIZE,
+            |off| {
+                reads += 1;
+                boot(off)
+            },
+            |_, _| writes += 1,
+        );
+        assert_eq!(reads, 29);
+        assert_eq!(writes, 0);
+    }
+
+    #[test]
+    fn test_stage_a_fabric_restore_guards() {
+        use sleep::FabricSnapshot;
+
+        let classic = ok!(chip::lookup_by_id(0x8132));
+        let g15s = ok!(chip::lookup_by_id(0x6030));
+        let g17p = ok!(chip::lookup_by_id(0x8140));
+        let size = 0x0100_1000;
+        let valid = FabricSnapshot::capture(classic, size, |_| 1);
+        let mut reads = 0;
+        let mut writes = 0;
+        let mut read = |_| {
+            reads += 1;
+            0
+        };
+        let mut write = |_, _| writes += 1;
+        FabricSnapshot::EMPTY.restore(classic, size, &mut read, &mut write);
+        for (spec, len) in [(classic, size - 1), (g15s, 0x0100_0000), (g17p, size)] {
+            let invalid = FabricSnapshot::capture(spec, len, &mut read);
+            invalid.restore(classic, size, &mut read, &mut write);
+            valid.restore(spec, len, &mut read, &mut write);
+        }
+        assert_eq!(reads, 0);
+        assert_eq!(writes, 0);
+    }
+
+    #[test]
     fn test_stage_a_s2r_state_machine_and_aborts() {
         use sleep::{CompleteAction, PrepareAction, StageAController, StageAQuiescence, StageAState};
 

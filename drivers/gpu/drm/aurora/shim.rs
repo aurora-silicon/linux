@@ -72,6 +72,7 @@ extern "C" {
     fn aurora_shim_pm_dark_wake() -> bool;
     fn aurora_shim_sleep_resume_count() -> u64;
     fn aurora_shim_g16_tvm_enable(dev: *mut bindings::device) -> i32;
+    fn aurora_shim_g16_hold_for_snapshot(dev: *mut bindings::device) -> i32;
     fn aurora_shim_g16_power_lower(dev: *mut bindings::device) -> i32;
     fn aurora_shim_g16_power_raise(dev: *mut bindings::device, saved: u32) -> i32;
     fn aurora_shim_g16_power_auto_on(dev: *mut bindings::device, saved: u32) -> i32;
@@ -2058,6 +2059,11 @@ pub(crate) fn sleep_resume_count() -> u64 {
 pub(crate) fn g16_tvm_enable(dev: *mut bindings::device) -> Result {
     // SAFETY: `dev` is the bound GPU device.
     to_result(unsafe { aurora_shim_g16_tvm_enable(dev) })
+}
+
+pub(crate) fn g16_hold_for_snapshot(dev: *mut bindings::device) -> Result {
+    // SAFETY: the bound GPU device has an active PM vote during probe.
+    to_result(unsafe { aurora_shim_g16_hold_for_snapshot(dev) })
 }
 
 pub(crate) fn g16_power_lower(dev: *mut bindings::device) -> Result {

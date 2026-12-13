@@ -19,6 +19,7 @@ bool aurora_shim_pm_resume_via_firmware(void);
 bool aurora_shim_pm_dark_wake(void);
 u64 aurora_shim_sleep_resume_count(void);
 int aurora_shim_g16_tvm_enable(struct device *dev);
+int aurora_shim_g16_hold_for_snapshot(struct device *dev);
 int aurora_shim_g16_power_lower(struct device *dev);
 int aurora_shim_g16_power_raise(struct device *dev, u32 saved);
 int aurora_shim_g16_power_auto_on(struct device *dev, u32 saved);
