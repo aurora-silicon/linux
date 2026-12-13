@@ -83,6 +83,7 @@ static void ane_h16_load_admission_test(struct kunit *test)
 	};
 
 	KUNIT_ASSERT_NOT_NULL(test, n);
+	KUNIT_ASSERT_EQ(test, kunit_attach_mm(), 0);
 	/* A program of this firmware boot: not lost, so the file is busy. */
 	n->f.program = &n->p;
 	KUNIT_EXPECT_EQ(test, ane_h16_load_call(n, &args), -EBUSY);
@@ -110,7 +111,8 @@ static void ane_h16_load_admission_test(struct kunit *test)
 	n->s.asleep = false;
 	n->filp.f_flags = 0;
 
-	args.flags = 1;
+	/* Bit 0 is DRM_ANE_H16_LOAD_SURFACES; bit 1 is not defined. */
+	args.flags = BIT(1);
 	KUNIT_EXPECT_EQ(test, ane_h16_load_call(n, &args), -EINVAL);
 	KUNIT_EXPECT_FALSE(test, n->f.loading);
 }
@@ -166,7 +168,7 @@ static void ane_h16_accel_fops_test(struct kunit *test)
 	/* No GEM offset manager: surfaces map through the driver's own mmap. */
 	KUNIT_EXPECT_TRUE(test, ane_h16_fops.mmap == ane_h16_mmap);
 	KUNIT_EXPECT_FALSE(test, ane_h16_drm_driver.driver_features & DRIVER_GEM);
-	KUNIT_EXPECT_EQ(test, ane_h16_drm_driver.minor, 2);
+	KUNIT_EXPECT_EQ(test, ane_h16_drm_driver.minor, 3);
 }
 
 static void ane_h16_accel_open_test(struct kunit *test)
@@ -642,7 +644,7 @@ static void ane_h16_dmabuf_uapi_test(struct kunit *test)
 	args.flags = ~0u;
 	KUNIT_EXPECT_EQ(test, ane_h16_export_dmabuf_ioctl(&n->a.drm, &args, &n->file), -EINVAL);
 	args.flags = 0;
-	args.index = ANE_H16_SURFACES;
+	args.index = ANE_H16_SURFACES_MAX;
 	KUNIT_EXPECT_EQ(test, ane_h16_export_dmabuf_ioctl(&n->a.drm, &args, &n->file), -EINVAL);
 
 	/* No loaded program. */
@@ -798,10 +800,10 @@ static void ane_h16_exec_sync_uapi_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ane_h16_exec_sync_ioctl(&n->a.drm, &args, &n->file), -EINVAL);
 	args.flags = DRM_ANE_H16_EXEC_IN_PLACE;
 
-	/* Invalid count (0 or > ANE_H16_SURFACES). */
+	/* Invalid count (0 or > ANE_H16_SURFACES_MAX). */
 	args.count = 0;
 	KUNIT_EXPECT_EQ(test, ane_h16_exec_sync_ioctl(&n->a.drm, &args, &n->file), -EINVAL);
-	args.count = ANE_H16_SURFACES + 1;
+	args.count = ANE_H16_SURFACES_MAX + 1;
 	KUNIT_EXPECT_EQ(test, ane_h16_exec_sync_ioctl(&n->a.drm, &args, &n->file), -EINVAL);
 	args.count = 1;
 
