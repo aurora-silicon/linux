@@ -875,6 +875,66 @@ static void apple_pmc_test_t8132_partial_mask(struct kunit *test)
 }
 
 /*
+ * T8132: the first partial-mask AP write preserves untouched bits from the
+ * initial hardware word (e.g. 0x35 with mask 0x01 / val 0 -> 0x34), while
+ * subsequent partial updates merge against the uncapped retained request and
+ * floors held before the first partial write are not baked into ap_request.
+ */
+static void apple_pmc_test_t8132_first_partial_write(struct kunit *test)
+{
+	struct apple_pmc *pmc = apple_pmc_test_alloc(test);
+	const struct apple_pmc_hw *hw = &apple_pmc_hw_t8132;
+	struct device dev = { .driver = &apple_pmc_driver.driver };
+	unsigned int agent = hw->ap_agent;
+	void __iomem *reg = pmc->voters + agent * hw->agent_stride;
+
+	INIT_LIST_HEAD(&pmc->domains);
+	pmc->hw = hw;
+	dev_set_drvdata(&dev, pmc);
+
+	/* Start at 0x35 with no floors and no cooling: clearing bit 0 gives 0x34. */
+	writel(0x35, reg);
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_update(&dev, agent, 0x01, 0x00), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmc_test_ap_floor(pmc) & 0xff, 0x34U);
+
+	/* Subsequent partial update under cooling merges with uncapped 0x04 -> 0x05. */
+	pmc->dcs_state = 2;
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_update(&dev, agent, 0x01, 0x01), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmc_test_ap_floor(pmc) & 0xff, 0x33U);
+	pmc->dcs_state = 0;
+	KUNIT_ASSERT_EQ(test, apple_pmc_dcs_vote(pmc), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmc_test_ap_floor(pmc) & 0xff, 0x35U);
+
+	/* First partial write on SoC preserves initial 0x30 bits (clearing 0x10 -> 0x20). */
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_update(&dev, agent, 0x10, 0x00), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmc_test_ap_floor(pmc) & 0xff, 0x25U);
+}
+
+/*
+ * T8132: a held floor applied before any AP floor update must not leak into
+ * the initial boot word used to seed a subsequent partial-mask AP write.
+ */
+static void apple_pmc_test_t8132_floor_before_partial_write(struct kunit *test)
+{
+	struct apple_pmc *pmc = apple_pmc_test_alloc(test);
+	const struct apple_pmc_hw *hw = &apple_pmc_hw_t8132;
+	struct device dev = { .driver = &apple_pmc_driver.driver };
+	struct apple_pmc_domain *soc;
+	unsigned int agent = hw->ap_agent;
+
+	INIT_LIST_HEAD(&pmc->domains);
+	pmc->hw = hw;
+	dev_set_drvdata(&dev, pmc);
+	soc = apple_pmc_test_floor(test, pmc, 1, 3);
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_set(soc, true), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmc_test_ap_floor(pmc) & 0xff, 0x30U);
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_update(&dev, agent, 0x40, 0x40), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmc_test_ap_floor(pmc) & 0xff, 0x40U);
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_set(soc, false), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmc_test_ap_floor(pmc) & 0xff, 0x40U);
+}
+
+/*
  * Leaving a DCS limit when the AP's vote is still pending rolls back the
  * rail enable so dcs_state and hardware stay in sync until a retry clears it.
  */
@@ -1471,6 +1531,8 @@ static struct kunit_case apple_pmc_test_cases[] = {
 	KUNIT_CASE(apple_pmc_test_t8132_floor_and_clpc),
 	KUNIT_CASE(apple_pmc_test_t8132_clpc_dcs_limit),
 	KUNIT_CASE(apple_pmc_test_t8132_partial_mask),
+	KUNIT_CASE(apple_pmc_test_t8132_first_partial_write),
+	KUNIT_CASE(apple_pmc_test_t8132_floor_before_partial_write),
 	KUNIT_CASE(apple_pmc_test_interface),
 	KUNIT_CASE(apple_pmc_test_interface_stuck),
 	KUNIT_CASE(apple_pmc_test_interface_consumer),

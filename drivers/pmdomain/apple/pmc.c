@@ -166,13 +166,18 @@ struct apple_pmc {
 	unsigned int dcs_floor;
 	/*
 	 * The AP agent's floor word as last asked for through
-	 * apple_pmc_floor_update(), and the highest floor held on each rail
-	 * other than DCS; protected by @lock. On T8132 the AP agent is also the
-	 * CLPC's, which rewrites the whole word on every sample: the word
-	 * carries the higher of the two on each rail, so neither undoes the
-	 * other.
+	 * apple_pmc_floor_update() (valid on rails marked in @ap_request_mask),
+	 * the initial AP floor word captured before PMC first writes the AP
+	 * agent (@ap_boot_floor / @ap_boot_valid), and the highest floor held
+	 * on each rail other than DCS; protected by @lock. On T8132 the AP
+	 * agent is also the CLPC's, which rewrites the whole word on every
+	 * sample: the word carries the higher of the two on each rail, so
+	 * neither undoes the other.
 	 */
 	u32 ap_request;
+	u32 ap_request_mask;
+	u32 ap_boot_floor;
+	bool ap_boot_valid;
 	unsigned int floor_level[APPLE_PMC_MAX_RAILS];
 	/* Power cost of each DCS state in mW, if a model is described. */
 	u32 dcs_power[APPLE_PMC_MAX_STATES];
@@ -422,12 +427,30 @@ static int __apple_pmc_floor_update(struct apple_pmc *pmc, unsigned int agent,
 	return ret;
 }
 
+/*
+ * Capture the initial AP agent floor word once, before PMC writes it, so a
+ * first partial-mask AP update preserves untouched initial bits without
+ * baking in any temporary floor or cooling-limit state.
+ */
+static void apple_pmc_ap_seed_boot(struct apple_pmc *pmc)
+{
+	if (!pmc->ap_boot_valid) {
+		pmc->ap_boot_floor = readl(pmc->voters +
+					   pmc->hw->ap_agent *
+					   pmc->hw->agent_stride);
+		pmc->ap_boot_valid = true;
+	}
+}
+
 /* Caller holds pmc->lock. What apple_pmc_floor_update() asked of @rail. */
 static unsigned int apple_pmc_ap_request(struct apple_pmc *pmc,
 					 unsigned int rail)
 {
-	return (pmc->ap_request & APPLE_PMC_RAIL_MASK(rail)) >>
-	       APPLE_PMC_RAIL_SHIFT(rail);
+	u32 m = APPLE_PMC_RAIL_MASK(rail);
+
+	if (!(pmc->ap_request_mask & m))
+		return 0;
+	return (pmc->ap_request & m) >> APPLE_PMC_RAIL_SHIFT(rail);
 }
 
 /*
@@ -528,12 +551,31 @@ int apple_pmc_floor_update(struct device *dev, unsigned int agent, u32 mask,
 	raw_spin_lock_irqsave(&pmc->lock, flags);
 	if (agent == pmc->hw->ap_agent) {
 		u32 prev = pmc->ap_request;
+		u32 prev_mask = pmc->ap_request_mask;
+		u32 prev_boot = pmc->ap_boot_floor;
+		bool prev_boot_valid = pmc->ap_boot_valid;
+		u32 base, touched = 0;
+		unsigned int rail;
 
-		pmc->ap_request = (prev & ~mask) | (value & mask);
+		apple_pmc_ap_seed_boot(pmc);
+		for (rail = 0; rail < pmc->hw->rails; rail++) {
+			u32 m = APPLE_PMC_RAIL_MASK(rail);
+
+			if (mask & m)
+				touched |= m;
+		}
+		base = (prev & prev_mask) | (pmc->ap_boot_floor & ~prev_mask);
+		pmc->ap_request = (prev & ~touched) |
+				  (((base & ~mask) | (value & mask)) & touched);
+		pmc->ap_request_mask = prev_mask | touched;
 		value = apple_pmc_ap_adjust(pmc, &mask, value);
 		ret = __apple_pmc_floor_update(pmc, agent, mask, value);
-		if (ret)
+		if (ret) {
 			pmc->ap_request = prev;
+			pmc->ap_request_mask = prev_mask;
+			pmc->ap_boot_floor = prev_boot;
+			pmc->ap_boot_valid = prev_boot_valid;
+		}
 	} else {
 		ret = __apple_pmc_floor_update(pmc, agent, mask, value);
 	}
@@ -566,6 +608,7 @@ static int apple_pmc_dcs_vote(struct apple_pmc *pmc)
 	const struct apple_pmc_hw *hw = pmc->hw;
 	unsigned int state;
 
+	apple_pmc_ap_seed_boot(pmc);
 	if (pmc->dcs_state)
 		state = apple_pmc_dcs_limited_state(pmc);
 	else
@@ -810,6 +853,7 @@ static int apple_pmc_floor_apply(struct apple_pmc *pmc, unsigned int rail)
 	}
 
 	/* What the AP agent's other user asked for on this rail stays if higher. */
+	apple_pmc_ap_seed_boot(pmc);
 	pmc->floor_level[rail] = level;
 	level = max(level, apple_pmc_ap_request(pmc, rail));
 	return __apple_pmc_floor_update(pmc, pmc->hw->ap_agent,
@@ -2147,6 +2191,7 @@ static int apple_pmc_probe(struct platform_device *pdev)
 			pmc->dvmr_pop = NULL;
 		}
 	}
+	apple_pmc_ap_seed_boot(pmc);
 	pmc->ap_dcs_vote = apple_pmc_ap_dcs_read(pmc);
 
 	count = of_property_count_u32_elems(np, "apple,static-voters");
