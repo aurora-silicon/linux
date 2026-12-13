@@ -2637,6 +2637,17 @@ impl CompScan {
     }
 }
 
+/// TTB1 attributes for the SKSM bundle and completion rings, respectively. HAL200
+/// uses stock G17's private firmware views (g17/initdata.rs, build_bundle). Keep
+/// HAL300 uncached, including GPU access to its upper completion mapping.
+pub(crate) const fn sksm_ring_ptes(spec: &ChipSpec) -> (u64, u64) {
+    if spec.is_m5_family() {
+        (PTE_FW_SHARED_RW, PTE_GPU_FW_SHARED_RW)
+    } else {
+        (PTE_FW_CACHED_RW, PTE_FW_CACHED_RW)
+    }
+}
+
 struct OwnedInitData {
     _root: FwObj,
     _region_a: FwObj,
@@ -3985,9 +3996,11 @@ impl Firmware {
         let region_a = self.pool.alloc_raw_wc(0x4000, PTE_FW_SHARED_RW, true)?;
         let fwctl = self.pool.alloc_raw_wc(0x4000, PTE_FW_SHARED_RW, true)?;
         let log_buf = self.pool.alloc(0x10000, PTE_FW_SHARED_RW)?;
-        /* Write-combined, as stock maps its bundle (g17/initdata.rs:1399): each kick's outer work
-         * slot needs no clean. */
-        let bundle = self.pool.alloc_raw_wc(0x34000, PTE_FW_SHARED_RW, true)?;
+        /* init_store owns these mappings from before the first InitData message until
+         * after shutdown stops both ASCs. They need no pool retention on drop. The host
+         * writes the bundle through WC and publish_work_prod orders each slot. */
+        let (bundle_pte, completion_pte) = sksm_ring_ptes(self.spec);
+        let bundle = self.pool.alloc_raw_wc(0x34000, bundle_pte, true)?;
         let priv_cluster = self.pool.alloc_raw_wc(0x180000, PTE_FW_SHARED_RW, true)?;
         let policy = self.pool.alloc(0x4000, PTE_FW_SHARED_RW)?;
         let qos = self.pool.alloc_raw_wc(0x4000, PTE_FW_SHARED_RW, true)?;
@@ -4007,22 +4020,25 @@ impl Firmware {
         let page_pool_desc = self
             .pool
             .alloc_raw_wc(PAGE_SIZE, PTE_GPU_FW_SHARED_RW, true)?;
-        let comp_ring0 = self.pool.alloc(
-            if self.spec.is_m5_family() {
-                0xa0000
-            } else {
-                0x24000
-            },
-            PTE_GPU_FW_SHARED_RW,
-        )?;
-        let comp_ring1 = self.pool.alloc(
-            if self.spec.is_m5_family() {
-                PAGE_SIZE
-            } else {
-                0x24000
-            },
-            PTE_GPU_FW_SHARED_RW,
-        )?;
+        let (comp_ring0, comp_ring1) = if self.spec.is_m5_family() {
+            (
+                self.pool.alloc(0xa0000, completion_pte)?,
+                self.pool.alloc(PAGE_SIZE, completion_pte)?,
+            )
+        } else {
+            /* HAL200 descriptors name the GPU's uncached TTB0 alias first and the
+             * firmware-only TTB1 view second. Require both aliases before publishing
+             * InitData and let FwObj unmap each one on error or shutdown. */
+            let alloc_ring = |low_va| -> Result<FwObj> {
+                let mut ring = self.pool.alloc(0x24000, completion_pte)?;
+                self.uat
+                    .map_lower_fw_pages(low_va, &ring.pages, PTE_GPU_SHARED_RW)?;
+                ring.lower_va = low_va;
+                Ok(ring)
+            };
+            let [low0, low1] = initdata::LOW_COMPLETION_RINGS;
+            (alloc_ring(low0)?, alloc_ring(low1)?)
+        };
         let kick_shared = if self.spec.is_m5_family() {
             Some(self.pool.alloc(PAGE_SIZE, PTE_GPU_FW_SHARED_RW)?)
         } else {

@@ -665,6 +665,21 @@ mod tests {
     }
 
     #[test]
+    fn test_sksm_ring_ptes() {
+        let g17p = ok!(chip::lookup_by_id(0x8140));
+        assert_eq!(
+            fw::sksm_ring_ptes(g17p),
+            (uat::PTE_FW_CACHED_RW, uat::PTE_FW_CACHED_RW)
+        );
+        for spec in chip::CHIPS.iter().filter(|s| s.chip_id == 0x6050) {
+            assert_eq!(
+                fw::sksm_ring_ptes(spec),
+                (uat::PTE_FW_SHARED_RW, uat::PTE_GPU_FW_SHARED_RW)
+            );
+        }
+    }
+
+    #[test]
     fn test_uat_pte_encoding_and_slc() {
         let rw = uat::encode_user_pte(
             0x4000_0000,
