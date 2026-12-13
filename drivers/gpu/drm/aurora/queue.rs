@@ -12539,7 +12539,10 @@ impl Queue {
             if let Some((util_min, duration_ms)) = self.fw.syncobj_wait_hint() {
                 file.set_syncobj_wait_hint(util_min, duration_ms);
             } else if burst && n == 1 {
-                file.set_syncobj_wait_hint(512, 8);
+                file.set_syncobj_wait_hint(
+                    crate::fw::syncobj_wait_util_min(self.spec.is_m5_family()),
+                    8,
+                );
             }
         }
         Ok(Next::Done)

@@ -14331,4 +14331,12 @@ mod tests {
         assert!(!vm::should_evict_abandoned_vm(true, false, true, 0));
         assert!(!vm::should_evict_abandoned_vm(true, true, false, 0));
     }
+
+    #[test]
+    fn test_m5_wait_util_min_exceeds_m_core_capacity() {
+        assert_eq!(fw::syncobj_wait_util_min(true), 896);
+        assert!(fw::syncobj_wait_util_min(true) > 794);
+        assert!(fw::syncobj_wait_util_min(true) < 1024);
+        assert_eq!(fw::syncobj_wait_util_min(false), 512);
+    }
 }

@@ -3476,6 +3476,17 @@ unsafe impl Send for Firmware {}
 // SAFETY: Concurrent access is strictly synchronized.
 unsafe impl Sync for Firmware {}
 
+/// Temporary uclamp minimum capacity for blocking syncobj waits (`drm/asahi` `a8614abecefd`):
+/// M5 uses 896 (above M-core capacity 794 and below P-core capacity 1024) so EAS wakes unpinned
+/// GPU fence waiters on P-cores rather than M-cores; G17P and Classic use 512.
+pub(crate) const fn syncobj_wait_util_min(is_m5: bool) -> u32 {
+    if is_m5 {
+        896
+    } else {
+        512
+    }
+}
+
 impl Firmware {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn boot(
@@ -5345,7 +5356,7 @@ impl Firmware {
         if (self.feed.wanted(now) && self.feed_applied.load(Ordering::Relaxed))
             || self.feed.bound(now)
         {
-            Some((512, 20))
+            Some((syncobj_wait_util_min(self.spec.is_m5_family()), 20))
         } else {
             None
         }
