@@ -246,6 +246,12 @@ struct apple_dcp {
     struct { void *of_node; } *dev;
 };
 /* H17 presents: never reached on the H17G profile under test. */
+static void dcp_indicator_publish(struct apple_dcp *dcp,
+                                  const struct dcp_indicator_frame *frame)
+{
+    (void)dcp;
+    (void)frame;
+}
 #define dev_warn_ratelimited(d, ...) ((void)(d))
 #define dev_err(d, ...) ((void)(d))
 #define dev_info(d, ...) ((void)(d))
