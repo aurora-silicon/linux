@@ -141,16 +141,19 @@ struct SramCopy {
     words: KVVec<u32>,
 }
 
+struct IoregEntry {
+    /// Firmware's own index (word 0x48 of REGISTER_IOREG buffer), used by UPDATE_IOREG.
+    firmware_id: u32,
+    len: u32,
+}
+
 struct PmpState {
     iova_table: Option<Coherent<[IovaTableEntry]>>,
     allocs: KVec<PmpAllocation>,
     /// The number and total size of `allocs`.
     alloc_budget: AllocBudget,
     value_buf: Option<u64>,
-    ioreg_entries: KVec<u32>,
-    /// The firmware's own index of each entry in `ioreg_entries` (word 0x48 of its
-    /// REGISTER_IOREG buffer), by which UPDATE_IOREG names the entry.
-    ioreg_ids: KVec<u32>,
+    ioreg_entries: KVec<IoregEntry>,
     /// Held from a system sleep's start until its end.
     sram: Option<SramCopy>,
 }
@@ -163,7 +166,6 @@ impl PmpState {
             alloc_budget: AllocBudget::new(),
             value_buf: None,
             ioreg_entries: KVec::with_capacity(340, GFP_KERNEL)?,
-            ioreg_ids: KVec::with_capacity(340, GFP_KERNEL)?,
             sram: None,
         })
     }
@@ -451,6 +453,14 @@ impl PmpData {
         }
         Self::patch_bootargs_with_buf(&view, offset, &mut arg_bytes, patches)
     }
+    fn unmap_pio_entries(domain: *mut bindings::iommu_domain, entries: &[IovaTableEntry]) {
+        for entry in entries {
+            // SAFETY: each entry was mapped into `domain` with valid `usize` bounds.
+            unsafe {
+                bindings::iommu_unmap(domain, entry._pio_base as usize, entry._size as usize);
+            }
+        }
+    }
     fn get_iova_table(&self) -> Result<u64> {
         let mut state = self.state.lock();
         if state.iova_table.is_some() {
@@ -507,16 +517,7 @@ impl PmpData {
             let map_size = usize::try_from(size).ok();
             let (Some(next_base), Some(iova), Some(map_size)) = (next_base, iova, map_size) else {
                 if !already_mapped {
-                    for entry in &table[..i] {
-                        // SAFETY: each prior entry was mapped into `domain` with valid `usize` bounds.
-                        unsafe {
-                            bindings::iommu_unmap(
-                                domain,
-                                entry._pio_base as usize,
-                                entry._size as usize,
-                            );
-                        }
-                    }
+                    Self::unmap_pio_entries(domain, &table[..i]);
                 }
                 dev_err!(
                     self.dev,
@@ -540,16 +541,7 @@ impl PmpData {
                     )
                 };
                 if err != 0 {
-                    for entry in &table[..i] {
-                        // SAFETY: each prior entry was mapped into `domain` with valid `usize` bounds.
-                        unsafe {
-                            bindings::iommu_unmap(
-                                domain,
-                                entry._pio_base as usize,
-                                entry._size as usize,
-                            );
-                        }
-                    }
+                    Self::unmap_pio_entries(domain, &table[..i]);
                     return Err(Error::from_errno(err));
                 }
             }
@@ -724,10 +716,13 @@ impl PmpData {
                 dev_dbg!(self.dev, "unknown property {:?}", name_str);
             }
         }
-        state.ioreg_entries.reserve(1, GFP_KERNEL)?;
-        state.ioreg_ids.reserve(1, GFP_KERNEL)?;
-        state.ioreg_entries.push(size, GFP_KERNEL)?;
-        state.ioreg_ids.push(id, GFP_KERNEL)?;
+        state.ioreg_entries.push(
+            IoregEntry {
+                firmware_id: id,
+                len: size,
+            },
+            GFP_KERNEL,
+        )?;
         let index = if self.cfg.register_ack_index {
             state.ioreg_entries.len() as u64
         } else {
@@ -739,12 +734,12 @@ impl PmpData {
     }
     fn set_ioreg(&self, index: u64) -> Result<u64> {
         let len = u64::from(
-            *self
-                .state
+            self.state
                 .lock()
                 .ioreg_entries
                 .get(index as usize)
-                .ok_or(EIO)?,
+                .ok_or(EIO)?
+                .len,
         );
         let msg = (OPC_SET_IOREG | OPC_ACK_MASK) << OPC_SHIFT | len;
         Ok(msg)
@@ -914,10 +909,10 @@ impl PmpData {
     fn confirm_ioreg_value(&self, id: u64) -> u64 {
         let state = self.state.lock();
         let found = state
-            .ioreg_ids
+            .ioreg_entries
             .iter()
-            .position(|&e| u64::from(e) == id)
-            .and_then(|i| state.ioreg_entries.get(i).copied());
+            .find(|e| u64::from(e.firmware_id) == id)
+            .map(|e| e.len);
         drop(state);
         match found {
             Some(len) => u64::from(len),
