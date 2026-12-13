@@ -509,8 +509,10 @@ void aurora_g16_fabric_capture(struct device *dev)
 	io = devm_ioremap(dev, res.start + SGX_AGX_FABRIC, SGX_AGX_FABRIC_SIZE);
 	if (!io)
 		goto out_unlock;
-	if (devm_add_action_or_reset(dev, aurora_g16_fabric_release, dev))
+	if (devm_add_action(dev, aurora_g16_fabric_release, dev)) {
+		devm_iounmap(dev, io);
 		goto out_unlock;
+	}
 
 	aurora_g16_fabric.dev = dev;
 	aurora_g16_fabric.io = io;
