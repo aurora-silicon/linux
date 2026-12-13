@@ -133,14 +133,18 @@ ASAHI_TESTS = {
     'nouveau-gp10x-fan-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-hysteresis-deadband',
                                    'drop-sensor-err-failsafe',
-                                   'drop-pmu-active-fallback'), out()),
+                                   'drop-pmu-active-fallback', 'ignore-missing-policy',
+                                   'reverse-probe'), out()),
     'nouveau-gp10x-boost-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('react-only-at-limit', 'target-as-limit',
                                    'ignore-sensor-limit', 'drop-recovery',
                                    'sustained-at-base', 'step-while-idle',
                                    'busy-by-achieved-clock',
                                    'step-from-cap',
-                                   'drop-rate-limit', 'critical-at-boost',
+                                   'drop-rate-limit', 'critical-at-boost', 'ignore-fan-failure',
+                                   'relax-on-dropout',
+                                   'zero-as-headroom', 'zero-loses-clamp',
+                                   'zero-disables-sensor', 'zero-strands-cap', 'idle-loses-clamp',
                                    'replan-every-poll', 'no-failure-retry',
                                    'drop-volt-key',
                                    'drop-floor'), out()),
@@ -150,7 +154,8 @@ ASAHI_TESTS = {
                                    'fini-without-enable', 'oob-engine',
                                    'elcg-gate-sec2', 'dedup-engine'), out()),
     'nouveau-gp10x-devfreq-load-tests.py': [(out(), PASS)]
-        + mutations('--mutation', ('no-nesting', 'drop-open-interval',
+        + mutations('--mutation', ('merge-peak', 'first-match', 'snap-outlier',
+                                   'no-nesting', 'drop-open-interval',
                                    'no-restart', 'no-reset',
                                    'underflow'), out()),
     'nouveau-gp10x-idle-mclk-tests.py': [(out(), PASS)]
@@ -1427,6 +1432,7 @@ SUITES = [
     ('fwabi-gpu-regslot-hand-extra', FWABI, ['python3', '-I', '-B', 'gpu-regslot-check-tests.py', '--mutation', 'hand-extra'], KILL),
     ('fwabi-gpu-regslot-hand-expression', FWABI, ['python3', '-I', '-B', 'gpu-regslot-check-tests.py', '--mutation', 'hand-expression'], KILL),
     ('fwabi-gpu-regslot-fact-offset', FWABI, ['python3', '-I', '-B', 'gpu-regslot-check-tests.py', '--mutation', 'fact-offset'], KILL),
+    ('fwabi-gpu-regslot-phys-temperature', FWABI, ['python3', '-I', '-B', 'gpu-regslot-check-tests.py', '--mutation', 'phys-temperature'], KILL),
     ('fwabi-gpu-regslot-phys-base', FWABI, ['python3', '-I', '-B', 'gpu-regslot-check-tests.py', '--mutation', 'phys-base'], KILL),
     ('fwabi-gpu-regslot-phys-size', FWABI, ['python3', '-I', '-B', 'gpu-regslot-check-tests.py', '--mutation', 'phys-size'], KILL),
     ('fwabi-gpu-regslot-phys-extra', FWABI, ['python3', '-I', '-B', 'gpu-regslot-check-tests.py', '--mutation', 'phys-extra'], KILL),
