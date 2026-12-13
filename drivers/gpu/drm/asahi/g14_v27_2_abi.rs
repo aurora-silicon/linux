@@ -1597,8 +1597,8 @@ pub(crate) const LAYOUT_G14G: Layout = Layout {
 ///   count +0x268c; the G13G/G14G words +0x268c, +0x26d0..+0x2700, +0x2724, +0x2754 and
 ///   +0x277c/+0x2780 at +0x2694, +0x26d8..+0x2708,
 ///   +0x272c, +0x275c and +0x2784/+0x2788; the firmware reads the G14G +0x2690/+0x2698/+0x2720/
-///   +0x277e words at +0x2698/+0x26a0/+0x2728/+0x2786, and the stall-check flag at +0x2786
-///   stays zero as on G14G). +0xfa0 (sgx_sram_ptr) is the firmware VA of a separate mapping of the
+///   +0x277e words at +0x2698/+0x26a0/+0x2728/+0x2786, and the shader-core progress-monitor
+///   enable at +0x2786 is set to 1 as on G14G (+0x277e) and G16 26B123). +0xfa0 (sgx_sram_ptr) is the firmware VA of a separate mapping of the
 ///   Fender scratch SRAM, SGX +0xd60000 (0x20000 bytes), the SRAM the 13.5 T602x data names.
 ///   Left zero, the firmware's first SRAM access after InitData faults at VA 0x800.
 /// - Runtime directory: the controller pointer is at +0x475 and the 0xff marker at +0x3d4
@@ -1933,7 +1933,7 @@ mod tests {
 
     #[test]
     fn g14g_layout_is_the_identity() {
-        for offset in [0, 0x267c, 0x2684, 0x2754, 0x2787] {
+        for offset in [0, 0x267c, 0x2684, 0x2754, 0x277e, 0x2787] {
             assert_eq!(LAYOUT_G14G.hardware_at(offset), Some(offset));
         }
         for offset in [0x2278, 0x2880, 0x2f28, 0x3b98, 0x62ac, 0x6ac8] {
@@ -1950,6 +1950,7 @@ mod tests {
         assert_eq!(l.hardware_at(0x2684), Some(0x268c));
         assert_eq!(l.hardware_at(0x2724), Some(0x272c));
         assert_eq!(l.hardware_at(0x2754), Some(0x275c));
+        assert_eq!(l.hardware_at(0x277e), Some(0x2786));
         assert_eq!(l.hardware_at(0x2787).map(|o| o + 1), Some(l.hardware_bytes));
         // Controller anchors.
         assert_eq!(l.controller_at(0x2278), Some(0x2278));

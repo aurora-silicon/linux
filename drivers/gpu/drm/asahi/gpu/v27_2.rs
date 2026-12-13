@@ -1686,8 +1686,10 @@ impl RootV27_2 {
             // G14G offsets, mapped to the family's block.
             let at = |offset: usize| layout.hardware_at(offset).ok_or(EINVAL);
             // Inline words the stock host producer fixes for a gpu,t8112 node without model-slow.
+            // +0x277e (G14X +0x2786) enables shader-core progress monitoring so long compute
+            // dispatches are not falsely flagged as stalled, matching G16 26B123 MAIN +0x277e.
             for (offset, value) in [(0xfc8usize, 0u32), (0xfd8, 1), (0xfec, 24000), (0xff0, 1),
-                                    (0xffc, 1), (0x2724, 1), (0x2754, 1),
+                                    (0xffc, 1), (0x2724, 1), (0x2754, 1), (0x277e, 1),
                                     (0xfc4, 1), (0xfdc, 1), (0xfe0, 0), (0x1028, 0),
                                     (0x109c, 0), (0x1064, 0), (0x2728, 0)] {
                 put32(hw, at(offset)?, value);
