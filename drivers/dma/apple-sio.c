@@ -640,9 +640,10 @@ static int sio_t6041_check_node(struct device_node *np, u32 *addr, u32 *size)
 	nwindows = sio_t6030_windows(np, windows, ARRAY_SIZE(windows));
 	if (nwindows < 0)
 		return nwindows;
-	/* T6050's ADT has no ASC-wrapper tunables. */
+	/* T6050's and T8152's ADTs have no ASC-wrapper tunables. */
 	return sio_t6041_collect(params, nparams, windows, nwindows, addr, size,
-				 of_device_is_compatible(np, "apple,t6050-sio"));
+				 of_device_is_compatible(np, "apple,t6050-sio") ||
+				 of_device_is_compatible(np, "apple,t8152-sio"));
 }
 
 static int sio_t6041_check_boot_tables(struct device *dev)
@@ -651,9 +652,10 @@ static int sio_t6041_check_boot_tables(struct device *dev)
 	u32 size[ARRAY_SIZE(sio_t6041_params)] = {};
 
 	if (sio_t6041_check_node(dev->of_node, addr, size)) {
-		/* T8140 and T8142 still run their firmware, and say so once they do. */
+		/* T8140, T8142 and T8152 still run their firmware, and say so once they do. */
 		if (!of_device_is_compatible(dev->of_node, "apple,t8140-sio") &&
-		    !of_device_is_compatible(dev->of_node, "apple,t8142-sio"))
+		    !of_device_is_compatible(dev->of_node, "apple,t8142-sio") &&
+		    !of_device_is_compatible(dev->of_node, "apple,t8152-sio"))
 			dev_err(dev, "boot tables are not T6041 SIO tables; leaving the SIO stopped\n");
 		return -ENODEV;
 	}
@@ -813,6 +815,12 @@ static bool sio_t6050_board(void)
 static const struct of_device_id sio_of_match[] = {
 	{ .compatible = "apple,t6050-sio", .data = &sio_hw_t6050 },
 	{ .compatible = "apple,t6041-sio", .data = &sio_hw_t6041 },
+	/*
+	 * T6031 (M3 Max): the J516C boot loader passes the T6041 tables (the same
+	 * six, at the same sizes, in the 1 TiB window), and the firmware times out
+	 * on 0x23 when they come in the generic order without the 0x2a scalar.
+	 */
+	{ .compatible = "apple,t6031-sio", .data = &sio_hw_t6041 },
 	{ .compatible = "apple,t8140-sio", .data = &sio_hw_t8140 },
 	/*
 	 * T8142 (M5): the J813/J815 ADT describes the SIO tables as T8140's
@@ -820,6 +828,12 @@ static const struct of_device_id sio_of_match[] = {
 	 * DMA shim records).
 	 */
 	{ .compatible = "apple,t8142-sio", .data = &sio_hw_t8140 },
+	/*
+	 * T8152 (M6): the J873g ADT describes the SIO tables as T8140's
+	 * (firmware remapped at 1 TiB, 36-byte DMA shim records) without
+	 * ASC-wrapper tunables.
+	 */
+	{ .compatible = "apple,t8152-sio", .data = &sio_hw_t8140 },
 	/*
 	 * T8132 (M4): the J773g ADT describes the SIO tables as T8140's and
 	 * its DisplayPort audio channels alike ([2, 0, 0x800, 0x800, 0x800, 0]).

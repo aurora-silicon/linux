@@ -977,14 +977,12 @@ static int apple_isp_pm_post_notify(struct notifier_block *nb, unsigned long eve
 
 /*
  * The node of the DCP presenting the software camera indicator
- * (apple,camera-indicator). A board that provides this property requires a
- * confirmed present before streaming. The DCP device is looked up when a
- * stream starts, since it may probe after the ISP.
+ * (apple,camera-indicator). A working provider requires a confirmed present
+ * before streaming. Look up the device at stream start so a DCP that binds
+ * after the ISP can still provide the indicator.
  */
 static struct device_node *apple_isp_indicator_node(struct device *dev)
 {
-	if (!IS_ENABLED(CONFIG_DRM_APPLE))
-		return NULL;
 	return of_parse_phandle(dev->of_node, "apple,camera-indicator", 0);
 }
 
@@ -1636,6 +1634,7 @@ static const struct apple_isp_hw apple_isp_hw_t8132 = {
 	.fw_restore = true,
 	.deferred_start = true,
 	.desk_view = true,
+	.fps60 = true,
 };
 
 /*
@@ -2038,12 +2037,50 @@ static ssize_t capture_active_show(struct device *dev, struct device_attribute *
 }
 static DEVICE_ATTR_RO(capture_active);
 
+static ssize_t distortion_data_read(struct file *filp, struct kobject *kobj,
+				    const struct bin_attribute *attr, char *buf,
+				    loff_t off, size_t count)
+{
+	struct device *dev = kobj_to_dev(kobj);
+	struct apple_isp *isp = dev_get_drvdata(dev);
+	ssize_t ret;
+
+	if (!isp)
+		return -ENODATA;
+
+	mutex_lock(&isp->video_lock);
+	if (!isp->distortion_data)
+		ret = -ENODATA;
+	else
+		ret = memory_read_from_buffer(buf, count, &off,
+					      isp->distortion_data,
+					      ISP_DISTORTION_DATA_SIZE);
+	mutex_unlock(&isp->video_lock);
+
+	return ret;
+}
+static BIN_ATTR_RO(distortion_data, ISP_DISTORTION_DATA_SIZE);
+
 static struct attribute *apple_isp_attrs[] = {
 	&dev_attr_capture_active.attr,
 	&dev_attr_sensor.attr,
 	NULL,
 };
-ATTRIBUTE_GROUPS(apple_isp);
+
+static const struct bin_attribute *const apple_isp_bin_attrs[] = {
+	&bin_attr_distortion_data,
+	NULL,
+};
+
+static const struct attribute_group apple_isp_group = {
+	.attrs = apple_isp_attrs,
+	.bin_attrs = apple_isp_bin_attrs,
+};
+
+static const struct attribute_group *apple_isp_groups[] = {
+	&apple_isp_group,
+	NULL,
+};
 
 static struct platform_driver apple_isp_driver = {
 	.driver	= {

@@ -125,11 +125,16 @@ allOf:
                     enum:
                       - apple,t6031-sio
                       - apple,t8122-sio
+                      - apple,t8152-sio
             then:
               properties:
                 reg:
                   minItems: 2
                   maxItems: 2
+                reg-names:
+                  items:
+                    - const: asc
+                    - const: auxiliary
             else:
               properties:
                 reg:
@@ -150,6 +155,7 @@ properties:
               - apple,t8132-sio
               - apple,t8140-sio
               - apple,t8142-sio
+              - apple,t8152-sio
               - apple,t6050-sio
           - const: apple,sio
       - description: T6041 firmware requires a generation-specific backend.

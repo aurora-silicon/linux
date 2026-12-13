@@ -145,6 +145,8 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 typedef int64_t ktime_t;
 #define BIT(i) (1U << (i))
+#define GENMASK(h, l) ((~0U << (l)) & (~0U >> (31 - (h))))
+#define DCP_MAX_PLANES 4
 #define SWAP_SURFACES 4
 #define IOMFB_SET_BACKGROUND BIT(31)
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
@@ -210,6 +212,7 @@ struct dcp_swap_submit_req_test {
 #define DCP_FW_SWAP(d) ((d)->swap_req)
 enum { DCP_IOMFB_METHODS_DEFAULT = 0, DCP_IOMFB_METHODS_H17G = 1 };
 struct apple_dcp {
+    unsigned long iomfb_surfaces[1];
     struct dcp_camera_indicator {
         struct dcp_indicator state;
         struct dcp_ind_slot slot;
@@ -268,6 +271,18 @@ static void dcp_swap_set_brightness(struct dcp_swap_rec *s, u32 nits) { s->bl_up
 )) + r'''
 int main(void)
 {
+    struct apple_dcp overlay = { .iomfb_surfaces = { BIT(0) | BIT(1) } };
+    dcp_prepare_clear_swap(&overlay, &overlay.swap_req);
+    assert(overlay.swap_req.swap.swap_enabled == (IOMFB_SET_BACKGROUND | 0x7));
+    assert(overlay.swap_req.swap.swap_completed == overlay.swap_req.swap.swap_enabled);
+
+    /* Clear slot 3 without an indicator, ignoring bits beyond the last plane. */
+    overlay.iomfb_surfaces[0] |= BIT(3) | BIT(4);
+    dcp_prepare_clear_swap(&overlay, &overlay.swap_req);
+    assert(overlay.swap_req.swap.swap_enabled == (IOMFB_SET_BACKGROUND | 0xf));
+    assert(overlay.swap_req.swap.swap_completed == overlay.swap_req.swap.swap_enabled);
+    assert(overlay.swap_req.surf_null[3]);
+
     struct drm_plane plane = {};
     struct dcp_indicator_frame indicator = { .fb.funcs = &dcp_indicator_fb_funcs };
     struct apple_dcp dcp = {
@@ -665,7 +680,7 @@ typedef uint32_t u32;
 #define min(a, b) ((a) < (b) ? (a) : (b))
 enum { DCP_FIRMWARE_V_14_7, DCP_FIRMWARE_V_26_6, DCP_FIRMWARE_V_27_0,
        DCP_FIRMWARE_H17P, DCP_FIRMWARE_V_13_5 };
-struct apple_dcp { int fw_compat; u32 notch_rows, notch_panel_rows; bool notch_owned; };
+struct apple_dcp { int fw_compat; u32 notch_rows, notch_panel_rows; bool notch_owned; bool m4; };
 struct drm_crtc { struct apple_dcp *dcp; bool ext; };
 struct drm_file { int unused; };
 struct work_struct { int scheduled; };
@@ -690,6 +705,7 @@ static struct apple_dcp *platform_get_drvdata(struct apple_dcp *d) { return d; }
 static bool dcp_notch_dynamic(const struct apple_dcp *dcp)
 { return dcp->fw_compat != DCP_FIRMWARE_V_14_7 && dcp->fw_compat != DCP_FIRMWARE_V_26_6; }
 static bool drm_dev_is_unplugged(struct drm_device *d) { return d->unplugged; }
+static bool iomfb_is_m4(const struct apple_dcp *dcp) { return dcp->m4; }
 static int kicks;
 static void schedule_work(struct work_struct *w) { w->scheduled++; kicks++; }
 static int probes;
@@ -762,6 +778,17 @@ int main(void)
     assert(first_probe(1864) == 1864 && !apple.notch_console_stale);
     apple_drm_master_drop(&apple.drm, &file);
     assert(kicks == 1 && probes == 5);
+
+    /* M4 (26.6.2) internal panels get an ARGB console surface; others keep XRGB. */
+    {
+        struct drm_fb_helper h = { &apple.drm };
+        struct drm_fb_helper_surface_size s = { 2880, 1800, 2880, 1800, 32, 24 };
+
+        assert(!apple_drm_fbdev_probe(&h, &s) && s.surface_depth == 24);
+        panel.fw_compat = DCP_FIRMWARE_V_26_6; panel.m4 = true;
+        s.surface_depth = 24;
+        assert(!apple_drm_fbdev_probe(&h, &s) && s.surface_bpp == 32 && s.surface_depth == 32);
+    }
     puts("PASS: notch console re-probe only after a stale first probe");
     return 0;
 }
@@ -1006,6 +1033,7 @@ def watchdog(root):
 #include <stdint.h>
 #include <stddef.h>
 typedef uint32_t u32;
+typedef uint64_t u64;
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x,v) ((x)=(v))
 #define xchg(p,v) __atomic_exchange_n((p),(v),__ATOMIC_SEQ_CST)
@@ -1013,6 +1041,7 @@ typedef uint32_t u32;
 #define DCP_FIRMWARE_V_13_5 2
 #define DCP_FIRMWARE_V_26_6_DESKTOP 5
 #define dev_warn(...) ((void)0)
+#define dev_info(...) ((void)0)
 #define container_of(p,t,m) ((t *)((char *)(p)-offsetof(t,m)))
 #define to_delayed_work(p) container_of(p,struct delayed_work,work)
 #define msecs_to_jiffies(n) (n)
@@ -1029,11 +1058,14 @@ struct apple_dcp {
     unsigned long swap_watchdog_deadline;
     unsigned swap_watchdog_retrains;
     void *crtc,*connector,*dev;
+    int hpd_mutex;u64 typec_unplugs;
 };
 static unsigned scheduled,cancelled,vblanks,hotplugs,unarmed,rejected,ind_aborts;
 static bool allow_retire=true;
 static void dcp_indicator_swap_abort(struct apple_dcp *d) {(void)d;ind_aborts++;}
-static bool iomfb_retire_dropped_present_h17p(struct apple_dcp *d) {return allow_retire;}
+static bool iomfb_retire_dropped_present_h17p(struct apple_dcp *d,u64 *attachment) {*attachment=d->typec_unplugs;return allow_retire;}
+/* The watchdog's retrain runs under hpd_mutex; one thread here. */
+#define guard(kind) (void)
 static void dcp_unarm_retained_framebuffers(struct apple_dcp *d,u32 id)
 {assert(id==d->desktop->present_id);unarmed++;}
 static void dcp_backlight_desktop_finish(struct apple_dcp *d,u32 id,bool reply,bool accepted)
@@ -1187,7 +1219,7 @@ def hdr_metadata(root):
         return raw + b'\0' * (-len(raw) % 4)
 
     body = struct.pack('<12H', 35400, 14600, 8500, 39850, 6550, 2300,
-                       15635, 16450, 1000, 50, 1000, 400)
+                       15635, 16450, 4000, 50, 1000, 400)
     obj = struct.pack('<I', 0xd3) + tag(1, 1, 2)
     obj += tag(0, 8, 5) + pad(b'Type\0')
     obj += tag(0, 9, 13) + pad(b'CEA-861:Type1')
@@ -1393,7 +1425,7 @@ int main(void)
         .eotf = 2, .metadata_type = 0,
         .display_primaries = { { 35400, 14600 }, { 8500, 39850 }, { 6550, 2300 } },
         .white_point = { 15635, 16450 },
-        .max_display_mastering_luminance = 1000, .min_display_mastering_luminance = 50,
+        .max_display_mastering_luminance = 4000, .min_display_mastering_luminance = 50,
         .max_cll = 1000, .max_fall = 400 } };
     u8 data[DCP_HDR_DATA_SIZE], msg[DCP_HDR_MSG_SIZE], reply[DCP_HDR_MSG_SIZE] = {0};
 

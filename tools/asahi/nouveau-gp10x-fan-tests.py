@@ -44,7 +44,13 @@ def build_source(mutation: str | None) -> str:
         "static int\nnvkm_therm_update_linear(",
     )
 
-    gp100_code = extract_block(
+    therm_h_txt = THERM_GP100_C.with_name("gp100.h").read_text()
+    gp100_structs = (
+        "#define gp100_therm(p) container_of((p), struct gp100_therm, base)\n"
+        + therm_h_txt[therm_h_txt.index("#define GP102_CLKGATE_SYS_REGS"):
+                      therm_h_txt.index("#endif")]
+    )
+    gp100_code = gp100_structs + extract_block(
         therm_gp100_txt,
         "#define GP100_PMU_FALCON_CPUCTL",
         "static int\ngp100_fan_pwm_clock(",
@@ -61,7 +67,7 @@ def build_source(mutation: str | None) -> str:
         assert old in policy_eval_code, "mutation target missing"
         policy_eval_code = policy_eval_code.replace(old, new, 1)
     elif mutation == "drop-pmu-active-fallback":
-        old = "else if (!(cpuctl & GP100_PMU_FALCON_CPUCTL_HALTED)) {"
+        old = "else if (!(cpuctl & GP100_PMU_FALCON_CPUCTL_HALTED) &&\n\t\t   !nvkm_pmu_ls_ready(device->pmu)) {"
         new = "else if (0 && !(cpuctl & GP100_PMU_FALCON_CPUCTL_HALTED)) {"
         assert old in gp100_code, "mutation target missing"
         gp100_code = gp100_code.replace(old, new, 1)
@@ -136,12 +142,20 @@ struct mock_mmio {
 	int pwm_writes;
 };
 
+struct nvkm_pmu;
 struct nvkm_device {
 	struct nvkm_bios *bios;
 	struct nvkm_gpio *gpio;
+	struct nvkm_pmu *pmu;
 	struct mock_mmio mmio;
 	u32 crystal;
 };
+static bool g_pmu_ls_ready;
+static bool nvkm_pmu_ls_ready(struct nvkm_pmu *pmu)
+{
+	(void)pmu;
+	return g_pmu_ls_ready;
+}
 
 enum nvbios_therm_fan_type {
 	NVBIOS_THERM_FAN_UNK = 0,
@@ -482,6 +496,15 @@ static void test_ownership_probe_and_safe_fallback(void)
 	assert(gp100_fan_pwm_set(&gt.base, 16, 1000, 300) == -EACCES);
 	assert(gp100_therm_fan_hw_controlled(&gt.base) == true);
 	assert(gp100_therm_fan_degraded(&gt.base) == true);
+
+	/* Case D: host-booted PMU LS RTOS active (not PRE_OS) -> SW fan control active */
+	g_pmu_ls_ready = true;
+	init_mock_therm(&gt, &dev, &gpio, &fan, 0x00000020, false);
+	assert(gp100_therm_fan_hw_controlled(&gt.base) == false);
+	assert(gp100_therm_fan_degraded(&gt.base) == false);
+	assert(gp100_fan_pwm_set(&gt.base, 16, 1000, 450) == 0);
+	assert(dev.mmio.reg_pwm_duty == 450);
+	g_pmu_ls_ready = false;
 
 	/* Lost GPU (0xffffffff) returns -ENODEV on temp and PWM reads */
 	dev.mmio.reg_tsensor = 0xffffffff;

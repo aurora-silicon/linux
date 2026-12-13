@@ -4,7 +4,8 @@
 
 The sweep (tools/aurora-fwabi/ipsw-sweep.json) records, for every macOS
 firmware generation the drivers support, the values the firmware-ABI ingest
-computed from Apple's restore images and debug kits:
+computed from Apple's restore images (and, for builds swept before the
+kernelcache scan was proven, their debug kits; see README.md, Inventory):
 
   identity   every firmware identity constant the drivers ship (DCP/PMP UUIDs,
              AVE TEXT CRCs, GPU normalized TEXT digests, ANE code pins), its
@@ -27,6 +28,7 @@ Usage: tools/aurora-fwabi/ipsw-sweep-check.py [--tree DIR] [--sweep FILE] [--str
   --strict  warnings fail too
 """
 import argparse
+import importlib.util
 import json
 import re
 import sys
@@ -188,8 +190,8 @@ def files(tree):
 
 def name_at(t, pos):
     line = t[t.rfind('\n', 0, pos) + 1:t.find('\n', pos)]
-    m = re.search(r'#define\s+(\w+)', line) or re.search(r'(?:const|static|let)\s+(?:mut\s+)?(\w+)', line) \
-        or re.search(r'(\w+)\s*[:=]', line)
+    m = re.search(r'#define\s+(\w+)', line) or re.search(r'\bchar\s+(\w+)\s*\[', line) \
+        or re.search(r'(?:const|static|let)\s+(?:mut\s+)?(\w+)', line) or re.search(r'(\w+)\s*[:=]', line)
     if m:
         return m[1]
     prev = t[max(0, pos - 400):pos]
@@ -257,6 +259,22 @@ def gpu_abi(tree):
     return arrs, words
 
 
+def gpu_tables(tree, sweep):
+    """Bind known allocation names to their own swept build and GPU."""
+    spec = importlib.util.spec_from_file_location('gpu_fw_gen', Path(__file__).with_name('gpu-fw-gen.py'))
+    gen = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gen)
+    facts = Path(tree) / 'drivers/gpu/drm/asahi/gpu-fw-facts.json'
+    # A partial tree may contain only the source under test.
+    index = json.loads((facts if facts.exists() else gen.ASAHI / facts.name).read_text())['allocation_index']
+    tables = {}
+    for _, name, form, build, gpu, _ in gen.BINDINGS:
+        if form == 'array' and name.startswith('ABI_ALLOCATION_SIZES'):
+            chips = sweep['gpu_abi'][build]
+            tables[name] = gen.driver_sizes(index, build, chips, gpu)
+    return tables
+
+
 def check(tree, sweep):
     fails, warns = [], []
     # identity: compare per (kind, file, name) group
@@ -292,7 +310,12 @@ def check(tree, sweep):
                 fails.append(f'{t}: tag(s) {" ".join(miss)} are not methods of {b}')
     # GPU allocation tables and version words
     arrs, words = gpu_abi(tree)
-    comp_sizes = {(b, c): r['sizes'] for b, chips in sweep['gpu_abi'].items() for c, r in chips.items() if r.get('sizes')}
+    try:
+        tables = gpu_tables(tree, sweep)
+    except (KeyError, ValueError) as err:
+        fails.append(f'cannot resolve swept GPU tables: {err}')
+        tables = {}
+    comp_sizes = [r['sizes'] for chips in sweep['gpu_abi'].values() for r in chips.values() if r.get('sizes')]
     comp_words = {w for chips in sweep['gpu_abi'].values() for r in chips.values() for w in r.get('version_words', [])}
     for name, v in sorted(list(arrs.items()) + list(words.items())):
         if v is None:   # a declaration the check cannot read is never skipped silently
@@ -300,8 +323,10 @@ def check(tree, sweep):
     arrs = {k: v for k, v in arrs.items() if v is not None}
     words = {k: v for k, v in words.items() if v is not None}
     for name, v in sorted(arrs.items()):
-        hit = [f'{b}/{c}' for (b, c), s in comp_sizes.items() if s == v]
-        if not hit:
+        if name in tables:
+            if v != tables[name]:
+                fails.append(f'{name}: differs from its swept allocation table')
+        elif v not in comp_sizes:
             (fails if name in sweep['gpu_matched'] else warns).append(
                 f'{name}: equals no allocation table computed for any swept build')
     for name, v in sorted(words.items()):
