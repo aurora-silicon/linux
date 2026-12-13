@@ -13,6 +13,7 @@
 #include <linux/of_device.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/of_platform.h>
+#include <linux/overflow.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
@@ -159,30 +160,62 @@ static int apple_isp_map_fw_mmio(struct apple_isp *isp)
 	return 0;
 }
 
-/* The IOVA range of memory-region @idx, from its last iommu-addresses entry. */
+/* A shared region can have several mappings. Keep the last one for this ISP. */
+static int isp_of_iova(struct device_node *isp, struct device_node *region,
+		       phys_addr_t *base, size_t *size)
+{
+	const __be32 *maps, *end, *first;
+	int len, ret = -ENODEV;
+
+	maps = of_get_property(region, "iommu-addresses", &len);
+	if (!maps)
+		return -ENODEV;
+	if (len <= 0 || len % sizeof(*maps))
+		return -EINVAL;
+
+	first = maps;
+	end = maps + len / sizeof(*maps);
+	while (maps < end) {
+		u32 phandle = be32_to_cpup(maps++);
+
+		/* Older loaders use zero for a device without a phandle. */
+		if (!phandle && (isp->phandle || maps != first + 1))
+			return -EINVAL;
+		if (phandle != isp->phandle) {
+			struct device_node *owner __free(device_node) =
+				of_find_node_by_phandle(phandle);
+			int cells;
+
+			if (!owner)
+				return -EINVAL;
+			cells = of_dma_region_cells(owner);
+			if (cells <= 0 || cells > end - maps)
+				return -EINVAL;
+			maps += cells;
+			continue;
+		}
+
+		maps = of_translate_dma_region_checked(isp, maps, end - maps, base, size);
+		if (!maps || !*size || *base > U64_MAX - *size)
+			return -EINVAL;
+		if (!phandle && maps != end)
+			return -EINVAL;
+		ret = 0;
+	}
+
+	return ret;
+}
+
 static int isp_of_region_iova_idx(struct device *dev, int idx,
 				  phys_addr_t *base, size_t *size)
 {
-	const __be32 *maps, *end;
-	int len;
-
 	struct device_node *np __free(device_node) =
 		of_parse_phandle(dev->of_node, "memory-region", idx);
+
 	if (!np)
 		return -ENODEV;
 
-	maps = of_get_property(np, "iommu-addresses", &len);
-	if (!maps || !len)
-		return -ENODEV;
-
-	end = maps + len / sizeof(__be32);
-
-	while (maps < end) {
-		maps++;
-		maps = of_translate_dma_region(dev->of_node, maps, base, size);
-	}
-
-	return 0;
+	return isp_of_iova(dev->of_node, np, base, size);
 }
 
 /* The IOVA range of a named memory-region. */
@@ -642,6 +675,33 @@ int apple_isp_program_dapf(struct apple_isp *isp)
 	return 0;
 }
 
+/*
+ * The upper address bits select the DART window. The firmware identifies
+ * returned buffers by their low 32 bits, so keep the heap and all surfaces
+ * in that same window. Only whole pages above the heap are available.
+ */
+static int isp_iova_window(struct apple_isp *isp, u64 vm_size)
+{
+	const struct iommu_domain_geometry *geometry = &isp->domain->geometry;
+	u64 start = ALIGN_DOWN(isp->fw.heap_base, SZ_4G);
+	u64 page = 1ULL << isp->shift;
+	u64 end;
+
+	if (!vm_size || vm_size > SZ_4G || check_add_overflow(start, vm_size, &end))
+		return -EINVAL;
+	if (geometry->force_aperture &&
+	    (isp_fw_iova(isp, isp->fw.heap_base) < geometry->aperture_start ||
+	     isp_fw_iova(isp, end - 1) > geometry->aperture_end))
+		return -EINVAL;
+
+	end = ALIGN_DOWN(end, page);
+	if (isp->fw.heap_top >= end || end - isp->fw.heap_top < page)
+		return -EINVAL;
+
+	isp->iova_size = end - isp->fw.heap_top;
+	return 0;
+}
+
 static int apple_isp_init_iommu(struct apple_isp *isp)
 {
 	struct device *dev = isp->dev;
@@ -654,13 +714,15 @@ static int apple_isp_init_iommu(struct apple_isp *isp)
 	if (!isp->domain)
 		return of_property_present(dev->of_node, "iommus") ?
 		       -EPROBE_DEFER : -ENODEV;
+	if (!isp->domain->pgsize_bitmap)
+		return -EINVAL;
 	isp->shift = __ffs(isp->domain->pgsize_bitmap);
 	isp->fw_iova_mask = isp->hw->fw_iova_mask ?: U64_MAX;
 
 	err = isp_of_region_iova(dev, "heap", &heap_base, &heap_size);
 	if (err) {
 		dev_err(dev, "No valid iommu-addresses found for heap\n");
-		return -ENODEV;
+		return err;
 	}
 
 	isp->fw.heap_base = heap_base;
@@ -686,9 +748,11 @@ static int apple_isp_init_iommu(struct apple_isp *isp)
 		}
 	} else if (err != -ENOENT) {
 		dev_err(dev, "No valid iommu-addresses found for data\n");
-		return -ENODEV;
+		return err;
 	}
 
+	if (of_property_count_u64_elems(dev->of_node, "apple,dart-vm-size") != 1)
+		return dev_err_probe(dev, -EINVAL, "expected one apple,dart-vm-size value\n");
 	err = of_property_read_u64(dev->of_node, "apple,dart-vm-size",
 				   &vm_size);
 	if (err) {
@@ -696,8 +760,10 @@ static int apple_isp_init_iommu(struct apple_isp *isp)
 		return err;
 	}
 
-	// FIXME: refactor this, maybe use regular iova stuff?
-	isp->iova_size = vm_size - (heap_base & 0xffffffff);
+	err = isp_iova_window(isp, vm_size);
+	if (err)
+		return dev_err_probe(dev, err, "invalid ISP heap or DART window\n");
+
 	mt_init_flags(&isp->iovas, MT_FLAGS_ALLOC_RANGE);
 
 	err = apple_isp_map_fw_mmio(isp);
