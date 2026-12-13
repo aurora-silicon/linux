@@ -442,6 +442,7 @@
  * pcie-sdreader card-detect-polarity and write-protect-polarity = 1).
  */
 &ps_apcie_gp {
+	apple,always-on;
 	status = "okay";
 };
 

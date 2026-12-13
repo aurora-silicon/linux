@@ -486,10 +486,10 @@
 	 */
 	apple,fan-guard-hysteresis-millicelsius = <10000>;
 
-	/delete-node/ temperature-TH0x;
-	/delete-node/ temperature-TB0T;
-	/delete-node/ temperature-TCHP;
-	/delete-node/ temperature-TW0P;
+	/delete-node/ temperature-th0x;
+	/delete-node/ temperature-tb0t;
+	/delete-node/ temperature-tchp;
+	/delete-node/ temperature-tw0p;
 
 	/*
 	 * The T6050 SMC spells the fan mode keys F0md/F1md, as on the J775D. The
@@ -501,12 +501,12 @@
 	 * apple,fan-guard-millicelsius: the CPU cluster maximum (TCMb) and the
 	 * TVD* die sensors. Keys this SMC lacks are skipped.
 	 */
-	fan-F0Ac {
+	fan-f0ac {
 		apple,fan-mode = "F0md";
 		apple,fan-manual-control;
 	};
 
-	fan-F1Ac {
+	fan-f1ac {
 		apple,fan-mode = "F1md";
 		apple,fan-manual-control;
 	};
