@@ -198,39 +198,54 @@ gp100_ram_poll_mask(struct nvkm_device *device, u32 reg, u32 mask, u32 val,
 		    unsigned int timeout_us)
 {
 	unsigned int i;
+	u32 v;
 
 	for (i = 0; i < timeout_us; i += 5) {
-		u32 v = nvkm_rd32(device, reg);
-
-		if (v == 0xffffffffU)
+		v = nvkm_rd32(device, reg);
+		if (v == U32_MAX)
 			return false;
 		if ((v & mask) == val)
 			return true;
 		udelay(5);
 	}
-	return (nvkm_rd32(device, reg) & mask) == val;
+	v = nvkm_rd32(device, reg);
+	return v != U32_MAX && (v & mask) == val;
 }
 
 static u32
 gp100_ram_measure_mclk_mhz(struct nvkm_device *device)
 {
 	u32 save = nvkm_rd32(device, GP100_TRIM_FBPA_CNTR_CFG);
-	u32 cnt;
+	u32 cnt, mhz = 0;
 	int i;
+
+	if (save == U32_MAX)
+		return 0;
 
 	nvkm_wr32(device, GP100_TRIM_FBPA_CNTR_CFG, BIT(24));
 	for (i = 0; i < 20; i++) {
 		usleep_range(5, 10);
-		if (!nvkm_rd32(device, GP100_TRIM_FBPA_CNTR_CNT))
+		cnt = nvkm_rd32(device, GP100_TRIM_FBPA_CNTR_CNT);
+		if (!cnt || cnt == U32_MAX)
 			break;
 	}
+	/* Only start a measurement after observing the counter at zero. */
+	if (cnt)
+		goto restore;
+
 	nvkm_wr32(device, GP100_TRIM_FBPA_CNTR_CFG,
 		  BIT(20) | BIT(16) | 2700 | 0x30000000);
 	usleep_range(200, 300);
-	cnt = nvkm_rd32(device, GP100_TRIM_FBPA_CNTR_CNT) & 0x000fffff;
+	cnt = nvkm_rd32(device, GP100_TRIM_FBPA_CNTR_CNT);
+	if (cnt != U32_MAX)
+		mhz = ((cnt & 0x000fffff) * 40) / 1000;
+
+restore:
+	if (cnt == U32_MAX && nvkm_rd32(device, 0x000000) == U32_MAX)
+		return 0;
 	nvkm_wr32(device, GP100_TRIM_FBPA_CNTR_CFG, BIT(24));
 	nvkm_wr32(device, GP100_TRIM_FBPA_CNTR_CFG, save);
-	return (cnt * 40) / 1000;
+	return mhz;
 }
 
 static void
