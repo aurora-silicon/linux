@@ -2491,6 +2491,7 @@ int dcp_v26_sleep_resume(struct apple_dcp *dcp)
 	}
 
 	dcp_v26_link_reset(&v26->link);
+	iomfb_property_discard_chunk(&v26->props);
 	ret = apple_rtkit_warm_restart(v26->rtk);
 	if (ret) {
 		dev_err(dcp->dev, "26.6 S2R: apple_rtkit_warm_restart failed: %d\n", ret);

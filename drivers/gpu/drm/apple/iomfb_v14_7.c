@@ -941,7 +941,7 @@ static void dcp_v14_external_published(struct apple_dcp_v14 *v14, const char *ke
 	if (raw && raw->size && connector) {
 		struct dcp_chunks chunks = {
 			.length = raw->size,
-			.data = kmemdup(raw->data, raw->size, GFP_KERNEL),
+			.data = kvmemdup(raw->data, raw->size, GFP_KERNEL),
 		};
 
 		if (chunks.data)
@@ -1049,18 +1049,25 @@ static int dcp_v14_write_property(struct apple_dcp_v14 *v14, u32 tag, const u8 *
 		return ret;
 
 	if (v14->external || v14->typec) {
-		if (tag == D(127) && !ret && v14->dcp)
-			v14->chunk_generation = dcp_modes_transfer_begin(v14->dcp);
+		struct apple_dcp *dcp = READ_ONCE(v14->dcp);
+
+		if (tag == D(127) && !ret && dcp)
+			v14->chunk_generation = dcp_modes_transfer_begin(dcp);
 		if (ret) {
+			bool had_chunk = READ_ONCE(v14->props.chunk);
+
 			/* Refuse the description without failing the link. */
 			dev_warn_ratelimited(v14->dev, "display property refused: %d\n", ret);
 			iomfb_property_discard_chunk(&v14->props);
+			if (had_chunk)
+				wake_up_all(&v14->described_wait);
 		} else if (tag == D(129)) {
 			dcp_v14_external_published(v14, prop->key, prop,
 						   v14->chunk_generation, false);
-		} else if (prop && v14->dcp) {
+			wake_up_all(&v14->described_wait);
+		} else if (prop && dcp) {
 			dcp_v14_external_published(v14, prop->key, prop,
-						   dcp_modes_transfer_begin(v14->dcp),
+						   dcp_modes_transfer_begin(dcp),
 						   false);
 		}
 	} else if (ret) {
