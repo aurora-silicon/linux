@@ -60,6 +60,7 @@ struct dcp_cec {
 	bool enabled;
 	bool rx_enabled;
 	bool stopping;
+	bool sleeping;
 	bool terminate_pending;
 	bool pa_invalidate_pending;
 	bool hpd_event_pending;
@@ -219,7 +220,7 @@ static int dcp_cec_ensure_open(struct dcp_cec *cec,
 	guard(mutex)(&cec->open_lock);
 
 	scoped_guard(spinlock_irqsave, &cec->lock) {
-		if (cec->stopping || cec->srv != srv || cec->gen != gen)
+		if (cec->stopping || cec->sleeping || cec->srv != srv || cec->gen != gen)
 			return -ESTALE;
 		if (cec->opened_gen == gen)
 			return 0;
@@ -242,7 +243,7 @@ static int dcp_cec_ensure_open(struct dcp_cec *cec,
 
 	scoped_guard(spinlock_irqsave, &cec->lock) {
 		if (cec->srv == srv && cec->gen == gen &&
-		    !cec->stopping && cec->close_gen == cgen) {
+		    !cec->stopping && !cec->sleeping && cec->close_gen == cgen) {
 			cec->opened_gen = gen;
 		} else {
 			/* An instance replaced meanwhile took its open with it. */
@@ -335,7 +336,7 @@ static void dcp_cec_tx_work(struct work_struct *work)
 {
 	struct dcp_cec *cec = container_of(work, struct dcp_cec, tx_work);
 
-	while (!READ_ONCE(cec->stopping)) {
+	while (!READ_ONCE(cec->stopping) && !READ_ONCE(cec->sleeping)) {
 		struct cec_adapter *adap = READ_ONCE(cec->adap);
 		struct apple_epic_service *srv = NULL;
 		struct cec_msg msg;
@@ -347,7 +348,7 @@ static void dcp_cec_tx_work(struct work_struct *work)
 		u8 status;
 
 		scoped_guard(spinlock_irqsave, &cec->lock) {
-			if (cec->stopping || !cec->tx_pending || !cec->enabled) {
+			if (cec->stopping || cec->sleeping || !cec->tx_pending || !cec->enabled) {
 				cec->tx_pending = false;
 				return;
 			}
@@ -467,7 +468,7 @@ static void dcp_cec_lifecycle_work(struct work_struct *work)
 {
 	struct dcp_cec *cec = container_of(work, struct dcp_cec, lifecycle_work);
 
-	while (!READ_ONCE(cec->stopping)) {
+	while (!READ_ONCE(cec->stopping) && !READ_ONCE(cec->sleeping)) {
 		struct cec_adapter *adap = READ_ONCE(cec->adap);
 		struct apple_epic_service *term_srv = NULL;
 		struct apple_epic_service *srv = NULL;
@@ -483,7 +484,7 @@ static void dcp_cec_lifecycle_work(struct work_struct *work)
 		u64 gen = 0;
 
 		scoped_guard(spinlock_irqsave, &cec->lock) {
-			if (cec->stopping)
+			if (cec->stopping || cec->sleeping)
 				return;
 
 			if (cec->terminate_pending) {
@@ -610,7 +611,7 @@ static int dcp_cec_adap_enable(struct cec_adapter *adap, bool enable)
 	}
 
 	scoped_guard(spinlock_irqsave, &cec->lock) {
-		if (cec->stopping || cec->adap != adap)
+		if (cec->stopping || cec->sleeping || cec->adap != adap)
 			return enable ? -ENODEV : 0;
 		cec->la_mask = 0;
 		WRITE_ONCE(cec->enabled, enable);
@@ -684,7 +685,7 @@ static int dcp_cec_adap_log_addr(struct cec_adapter *adap, u8 logical_addr)
 		return -EINVAL;
 
 	scoped_guard(spinlock_irqsave, &cec->lock) {
-		if (cec->stopping || cec->adap != adap)
+		if (cec->stopping || cec->sleeping || cec->adap != adap)
 			return logical_addr == CEC_LOG_ADDR_INVALID ?
 			       0 : -ENODEV;
 		if (logical_addr == CEC_LOG_ADDR_INVALID) {
@@ -735,7 +736,7 @@ static int dcp_cec_adap_transmit(struct cec_adapter *adap, u8 attempts,
 
 	/* Called under adap->lock: never block or call cec_transmit_* here. */
 	scoped_guard(spinlock_irqsave, &cec->lock) {
-		if (cec->stopping || cec->adap != adap)
+		if (cec->stopping || cec->sleeping || cec->adap != adap)
 			return -ENODEV;
 		cec->tx_active_seq = ++cec->tx_seq;
 		cec->tx_started = jiffies;
@@ -1014,7 +1015,7 @@ void dcp_cec_poll_edid(struct apple_dcp *dcp)
 
 	cec = dcp->cec;
 	scoped_guard(spinlock_irqsave, &cec->lock) {
-		if (!cec->stopping && cec->srv) {
+		if (!cec->stopping && !cec->sleeping && cec->srv) {
 			cec->poll_pa_pending = true;
 			queue_work(system_dfl_wq, &cec->lifecycle_work);
 		}
@@ -1030,6 +1031,43 @@ bool dcp_cec_busy(struct apple_dcp *dcp)
 
 	cec = dcp->cec;
 	return work_busy(&cec->lifecycle_work) || work_busy(&cec->tx_work);
+}
+
+void dcp_cec_pm_sleep(struct apple_dcp *dcp, bool sleep)
+{
+	struct dcp_cec *cec;
+
+	if (!dcp || !dcp->cec)
+		return;
+
+	cec = dcp->cec;
+	if (sleep) {
+		scoped_guard(spinlock_irqsave, &cec->lock) {
+			if (cec->sleeping)
+				return;
+			cec->sleeping = true;
+			cec->tx_seq++;
+			cec->tx_pending = false;
+			cec->hpd_event_pending = false;
+			cec->pa_event_pending = false;
+			cec->poll_pa_pending = false;
+		}
+		cancel_work_sync(&cec->tx_work);
+		cancel_work_sync(&cec->lifecycle_work);
+		return;
+	}
+
+	scoped_guard(spinlock_irqsave, &cec->lock) {
+		if (!cec->sleeping)
+			return;
+		cec->sleeping = false;
+		if (!cec->stopping && cec->adap &&
+		    (cec->srv || cec->pa_invalidate_pending)) {
+			if (cec->srv)
+				cec->poll_pa_pending = true;
+			queue_work(system_dfl_wq, &cec->lifecycle_work);
+		}
+	}
 }
 
 void dcp_cec_service_init(struct apple_epic_service *service, const char *name,
@@ -1079,7 +1117,7 @@ void dcp_cec_service_init(struct apple_epic_service *service, const char *name,
 			cec->tx_seq++;
 			cec->tx_pending = false;
 		}
-		if (!cec->stopping && cec->adap)
+		if (!cec->stopping && !cec->sleeping && cec->adap)
 			queue_work(system_dfl_wq, &cec->lifecycle_work);
 	}
 
@@ -1115,7 +1153,7 @@ int dcp_cec_service_report(struct apple_epic_service *service,
 		scoped_guard(spinlock_irqsave, &cec->lock) {
 			if (cec->srv != service)
 				break;
-			if (!cec->stopping) {
+			if (!cec->stopping && !cec->sleeping) {
 				cec->terminate_pending = true;
 				cec->terminate_gen = cec->gen;
 				cec->terminate_chan = retire_chan;
@@ -1173,7 +1211,7 @@ int dcp_cec_service_report(struct apple_epic_service *service,
 
 	case DCP_CEC_RPT_HPD:
 		scoped_guard(spinlock_irqsave, &cec->lock) {
-			if (!cec->stopping && cec->srv == service) {
+			if (!cec->stopping && !cec->sleeping && cec->srv == service) {
 				cec->hpd_event_pending = true;
 				cec->hpd_event_val = rpt.hpd;
 				if (!rpt.hpd) {
@@ -1190,7 +1228,7 @@ int dcp_cec_service_report(struct apple_epic_service *service,
 
 	case DCP_CEC_RPT_EDID_ATTRS:
 		scoped_guard(spinlock_irqsave, &cec->lock) {
-			if (!cec->stopping && cec->srv == service) {
+			if (!cec->stopping && !cec->sleeping && cec->srv == service) {
 				cec->pa_invalidate_pending = false;
 				cec->pa_event_pending = true;
 				cec->pa_event_val = rpt.phys_addr;
@@ -1236,7 +1274,8 @@ void dcp_cec_service_teardown(struct apple_epic_service *service)
 			owned = true;
 			if (!cec->stopping) {
 				cec->pa_invalidate_pending = true;
-				queue_work(system_dfl_wq, &cec->lifecycle_work);
+				if (!cec->sleeping)
+					queue_work(system_dfl_wq, &cec->lifecycle_work);
 			}
 		}
 	}

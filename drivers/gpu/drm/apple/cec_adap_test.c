@@ -1062,6 +1062,58 @@ static void cec_adap_classic_ep29_fw_gate_test(struct kunit *test)
 	dcp_cec_test_teardown(ctx);
 }
 
+/*
+ * Pausing CEC across system sleep must suppress EDID polls triggered by
+ * suspend-time HPD notifications (which otherwise race AFK teardown on
+ * firmware 27.2 external HDMI), then re-open any replacement service once
+ * resume completes.
+ */
+static void cec_adap_pm_sleep_pauses_and_resumes_test(struct kunit *test)
+{
+	struct dcp_cec_test_ctx *ctx = dcp_cec_test_setup(test);
+	struct dcp_cec *cec = ctx->dcp->cec;
+	struct cec_adapter *adap = cec->adap;
+
+	ctx->dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	ctx->dcp->avep = ctx->ep;
+	ctx->ep->endpoint = AV_ENDPOINT;
+	ctx->ep->compact = false;
+	ctx->srv[0].ops = &dcp_cec_classic_ops[2];
+	ctx->srv[1].ops = &dcp_cec_classic_ops[2];
+	ctx->srv[1].channel = 7;
+
+	ctx->edid_pa = 0x1000;
+	dcp_cec_service_init(&ctx->srv[0], "dcpav-cec-interface-epic",
+			     "DCPDPCECInterface", 0);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, ctx->open_calls, 1U);
+	KUNIT_EXPECT_EQ(test, adap->phys_addr, (u16)0x1000);
+
+	/* Pause for sleep: suspend-time EDID poll and HPD must send no RPCs. */
+	dcp_cec_pm_sleep(ctx->dcp, true);
+	dcp_cec_poll_edid(ctx->dcp);
+	dcp_cec_emit_report(&ctx->srv[0], DCP_CEC_RPT_HPD,
+			    (const u8[]){ 1 }, 1);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, ctx->open_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->get_edid_calls, 1U);
+
+	/* Service announced during resume waits until pm_sleep(false). */
+	ctx->edid_pa = 0x2000;
+	dcp_cec_service_init(&ctx->srv[1], "dcpav-cec-interface-epic",
+			     "DCPDPCECInterface", 0);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, ctx->open_calls, 1U);
+
+	/* Resume complete opens the replacement service and refreshes PA. */
+	dcp_cec_pm_sleep(ctx->dcp, false);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, ctx->open_calls, 2U);
+	KUNIT_EXPECT_EQ(test, adap->phys_addr, (u16)0x2000);
+
+	dcp_cec_test_teardown(ctx);
+}
+
 static struct kunit_case dcp_cec_adap_cases[] = {
 	KUNIT_CASE(cec_adap_pa_and_terminate_test),
 	KUNIT_CASE(cec_adap_la_mask_and_singleton_replace_test),
@@ -1078,6 +1130,7 @@ static struct kunit_case dcp_cec_adap_cases[] = {
 	KUNIT_CASE(cec_adap_stop_and_drain_retires_pending_terminate_test),
 	KUNIT_CASE(cec_adap_classic_ep29_lifecycle_test),
 	KUNIT_CASE(cec_adap_classic_ep29_fw_gate_test),
+	KUNIT_CASE(cec_adap_pm_sleep_pauses_and_resumes_test),
 	{}
 };
 
