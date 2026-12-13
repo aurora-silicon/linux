@@ -276,6 +276,8 @@ struct apple_clpc_gpu {
 	 * GPU drivers that cap by discrete P-state ceiling (READ_ONCE).
 	 */
 	unsigned int cap_level;
+	/* Whether the low-power platform profile is active (READ_ONCE). */
+	bool low_power;
 };
 
 /* One ANE publisher, with storage surviving provider removal. */
@@ -576,6 +578,21 @@ unsigned int apple_clpc_gpu_power_cap_level(struct apple_clpc_gpu *gpu,
 	return gpu ? READ_ONCE(gpu->cap_level) : 0;
 }
 EXPORT_SYMBOL_GPL(apple_clpc_gpu_power_cap_level);
+
+/**
+ * apple_clpc_gpu_low_power() - Whether the low-power platform profile is active
+ * @gpu: the GPU input, from apple_clpc_gpu_get()
+ *
+ * Exposes PLATFORM_PROFILE_LOW_POWER independently of whether the board
+ * configures an SMC milliwatt power cap (apple,low-power-mw).
+ *
+ * Return: true while PLATFORM_PROFILE_LOW_POWER is active, false otherwise.
+ */
+bool apple_clpc_gpu_low_power(struct apple_clpc_gpu *gpu)
+{
+	return gpu ? READ_ONCE(gpu->low_power) : false;
+}
+EXPORT_SYMBOL_GPL(apple_clpc_gpu_low_power);
 
 void apple_clpc_gpu_put(struct apple_clpc_gpu *gpu)
 {
@@ -3132,6 +3149,7 @@ static void apple_clpc_stop(void *data)
 	if (clpc->gpu) {
 		WRITE_ONCE(clpc->gpu->cap_mw, 0);
 		WRITE_ONCE(clpc->gpu->cap_level, 0);
+		WRITE_ONCE(clpc->gpu->low_power, false);
 	}
 	/* The SMC keeps this mode after the driver's profile state is gone. */
 	mutex_lock(&clpc->sample_lock);
@@ -3360,6 +3378,8 @@ static int apple_clpc_profile_set(struct device *dev, enum platform_profile_opti
 		unsigned int cpu;
 
 		WRITE_ONCE(clpc->low_power, low_profile);
+		if (clpc->gpu)
+			WRITE_ONCE(clpc->gpu->low_power, low_profile);
 		if (clpc->win_wall)
 			for_each_possible_cpu(cpu)
 				clpc->win_wall[cpu] = 0;
