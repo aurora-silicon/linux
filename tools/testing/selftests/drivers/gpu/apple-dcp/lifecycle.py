@@ -1585,7 +1585,7 @@ struct apple_dcp_hw_data {
     const void *s2r_layout;
     unsigned num_dptx_ports; bool adopt_live_session;
     u8 dptx_endpoint, dpavserv_endpoint;
-    bool dptx_controller, dptx_unit_is_index;
+    bool dptx_controller;
     int iomfb_method_profile,firmware_compat,v27_variant;
     const struct resource *firmware_clock;
     u32 firmware_display_windows,firmware_scratch,firmware_request;
@@ -1655,7 +1655,6 @@ int main(void)
     assert(apple_dcp_hw_t8140_dcpext_v27.dptx_endpoint == DPTX_ENDPOINT_V2);
     assert(apple_dcp_hw_t8140_dcpext_v27.dpavserv_endpoint == DPAVSERV_ENDPOINT_V2);
     assert(apple_dcp_hw_t8140_dcpext_v27.dptx_controller);
-    assert(apple_dcp_hw_t8140_dcpext_v27.dptx_unit_is_index);
     assert(apple_dcp_hw_t8140_dcpext_v27.firmware_scratch==0x28000 && apple_dcp_hw_t8140_dcpext_v27.firmware_request==0x70000);
     for(unsigned named=0;named<2;named++) {
         reset(true,named);assert(dcp_get_disp_regs(&d)==0);

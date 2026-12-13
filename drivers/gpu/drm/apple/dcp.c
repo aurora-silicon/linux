@@ -18145,7 +18145,6 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8140_external = {
 	/* Native PMGR BWR agent 2 and boost agent 3 for DISPEXT0. */
 	.firmware_scratch = 0x28000,
 	.firmware_request = 0x70000,
-	.dptx_unit_is_index = true,
 	.s2r_ext = true,
 };
 
@@ -18173,7 +18172,6 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8140_dcpext_v27 = {
 	.dptx_endpoint = DPTX_ENDPOINT_V2,
 	.dpavserv_endpoint = DPAVSERV_ENDPOINT_V2,
 	.dptx_controller = true,
-	.dptx_unit_is_index = true,
 	.fw27_no_clock_ids = true,
 	.s2r_ext = true,
 	.s2r_no_secure_port = true,
