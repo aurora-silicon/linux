@@ -320,9 +320,11 @@
 
 #include "t6050-isp.dtsi"
 
+/* This camera has a hardware in-use light. */
 &isp0 {
-	/delete-property/ apple,camera-indicator;
+	apple,camera-privacy-led;
 };
+
 #include "t6050-j716c-gpu-panel.dtsi"
 
 #include "t6050-j716c-display.dtsi"
@@ -606,11 +608,6 @@
 };
 
 #include "t6050-aop.dtsi"
-
-&aop_audio {
-	/delete-property/ apple,hpai-indicator;
-	/delete-property/ apple,lpai-indicator;
-};
 
 /* macOS offers High Power mode on this machine */
 &clpc {

@@ -802,11 +802,6 @@
 
 #include "t6050-aop.dtsi"
 
-&aop_audio {
-	/delete-property/ apple,hpai-indicator;
-	/delete-property/ apple,lpai-indicator;
-};
-
 /*
  * Left-front port (ATC1): the USB4/Thunderbolt router and its PCIe tunnel. The J716sAP ADT's
  * /arm-io/acio1, acio-cpu1, dart-acio1, apciec1 and dart-apciec1 have the J714s's addresses,
@@ -840,8 +835,9 @@
 /* The camera. The loader sets the platform ID from the ADT isp0 sensor-type (0x76). */
 #include "t6050-isp.dtsi"
 
+/* This camera has a hardware in-use light. */
 &isp0 {
-	/delete-property/ apple,camera-indicator;
+	apple,camera-privacy-led;
 };
 
 /*

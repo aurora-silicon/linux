@@ -28,11 +28,16 @@ What:		/sys/class/drm/cardN-eDP-M/capture_privacy_indicator
 Date:		December 2026
 Contact:	dri-devel@lists.freedesktop.org
 Description:
-		Present and reads "kernel" when the kernel itself draws the
-		camera and microphone capture indicator on this built-in panel,
-		above the planes userspace commits, for every built-in capture
-		device. A desktop that draws its own
-		capture indicator should not draw it on such a connector. An
-		absent file only means the kernel does not cover every built-in
-		capture device there: it may still draw the indicator for some
-		of them, such as the camera alone.
+		Present when every built-in capture device next to this panel
+		(camera, microphone array and, where the machine has one, the
+		low-power microphone) is gated on it. Reads "kernel" while the
+		capture privacy core enforces (capture_privacy.mode 1 or 2):
+		the kernel draws the indicator in a swap slot of its own, above
+		everything userspace commits, and no device captures without
+		it while the panel is lit. Reads "none" in mode 0. A desktop
+		that draws its own capture indicator may leave it out on this
+		connector while it reads "kernel", and keeps it on every other
+		display and while this panel is dark. An absent file only means
+		the kernel does not gate every built-in capture device here; the
+		per-device capture_privacy_indicator files (see
+		sysfs-capture-privacy-indicator) say which ones it does.
