@@ -14574,5 +14574,49 @@ mod tests {
         );
         assert_eq!(spec.classic_power_policy, &[(0x2f34, 1), (0x6ac8, 1)]);
         assert_eq!(spec.classic_state_bound, Some(0x62b4));
+
+        /* Doorbells follow TxLayout::RingHeader (T6030 only); qinfo header follows G15 wire ABI
+         * (0x88 + trailing u64 4 on T8122 and T6030; 0x80 + 0 on T8132). */
+        let t6030 = ok!(chip::lookup_by_id(0x6030));
+        let t8132 = ok!(chip::lookup_by_id(0x8132));
+        assert_eq!(
+            fw::classic_boot_doorbells(spec),
+            (regs::RTKIT_DB_DEVCTL_INIT, regs::RTKIT_DB_G16G_RECV),
+        );
+        assert_eq!(
+            fw::classic_boot_doorbells(t8132),
+            (regs::RTKIT_DB_DEVCTL_INIT, regs::RTKIT_DB_G16G_RECV),
+        );
+        assert_eq!(
+            fw::classic_boot_doorbells(t6030),
+            (regs::RTKIT_DB_DEVCTL_27_2, regs::RTKIT_DB_G15S_RECV),
+        );
+
+        let mut qinfo = ok!(KVec::with_capacity(0x24c0, GFP_KERNEL));
+        ok!(qinfo.resize(0x24c0, 0, GFP_KERNEL));
+        let qinfo_va = 0x1000_0000u64;
+        for (s, exp_hdr, exp_tail) in [
+            (spec, 0x88u64, 4u64),
+            (t6030, 0x88u64, 4u64),
+            (t8132, 0x80u64, 0u64),
+        ] {
+            cmd::encode_classic_qinfo(
+                &mut qinfo,
+                s.is_classic_g15(),
+                0x100,
+                0x800,
+                0x200,
+                qinfo_va,
+                0x10,
+            );
+            assert_eq!(
+                u64::from_le_bytes(ok!(qinfo[0x18..0x20].try_into())),
+                qinfo_va + exp_hdr,
+            );
+            assert_eq!(
+                u64::from_le_bytes(ok!(qinfo[0x80..0x88].try_into())),
+                exp_tail,
+            );
+        }
     }
 }
