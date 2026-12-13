@@ -229,6 +229,20 @@ impl FwWaits {
         channel: usize,
         deps: &mut [(u32, u64, u64)],
     ) -> usize {
+        self.take_for_qid(compute, channel, None, deps)
+    }
+
+    /// Like `take`, omitting a redundant same-physical-queue compute wait (`own_qid`: same VM,
+    /// current generation, and non-errored already verified by `adopt`/`settled`) because the
+    /// implicit `parent_ts` on `own_qid` already orders the queue in firmware (stock
+    /// `g17/runtime.rs:3771`).
+    pub(crate) fn take_for_qid(
+        &mut self,
+        compute: bool,
+        channel: usize,
+        own_qid: Option<u32>,
+        deps: &mut [(u32, u64, u64)],
+    ) -> usize {
         if !self.adopted {
             return 0;
         }
@@ -239,7 +253,13 @@ impl FwWaits {
         }
         *taken |= bit;
         let mut n = 0;
-        for (dep, s) in deps.iter_mut().zip(self.srcs.iter().flatten()) {
+        for s in self.srcs.iter().flatten() {
+            if compute && own_qid.is_some_and(|q| !s.render && s.qid == q) {
+                continue;
+            }
+            let Some(dep) = deps.get_mut(n) else {
+                break;
+            };
             let class = if !compute && s.render {
                 DEP_TILING_BARRIER
             } else {
@@ -256,20 +276,56 @@ impl FwWaits {
         self.adopted && self.srcs.iter().any(Option::is_some)
     }
 
-    /// Number of live firmware waits currently held.
-    pub(crate) fn live_count(&self) -> usize {
+    /// Number of live foreign firmware waits held, excluding an already-settled same-physical-QID
+    /// compute wait (`own_qid`) when supplied.
+    pub(crate) fn live_foreign_count(&self, own_qid: Option<u32>) -> usize {
         if !self.adopted {
             return 0;
         }
-        self.srcs.iter().filter(|s| s.is_some()).count()
+        self.srcs
+            .iter()
+            .flatten()
+            .filter(|s| own_qid.is_none_or(|q| s.render || s.qid != q))
+            .count()
     }
 
-    /// First live producer fence carried by these firmware waits, for G17P error propagation.
-    pub(crate) fn first_fence(&self) -> Option<Fence> {
+    /// Number of live firmware waits currently held.
+    #[cfg(CONFIG_KUNIT)]
+    pub(crate) fn live_count(&self) -> usize {
+        self.live_foreign_count(None)
+    }
+
+    /// First live foreign producer fence carried by these firmware waits, for G17P error propagation.
+    pub(crate) fn first_foreign_fence(&self, own_qid: Option<u32>) -> Option<Fence> {
         if !self.adopted {
             return None;
         }
-        self.fences.iter().flatten().next().cloned()
+        self.srcs
+            .iter()
+            .zip(self.fences.iter())
+            .find_map(|(src, f)| {
+                let s = (*src)?;
+                if own_qid.is_none_or(|q| s.render || s.qid != q) {
+                    f.clone()
+                } else {
+                    None
+                }
+            })
+    }
+
+    /// Same-physical-QID compute producer fence carried by these firmware waits, if any, so G17P
+    /// retirement and replay still propagate an independent error on that earlier kick.
+    pub(crate) fn own_fence(&self, own_qid: u32) -> Option<Fence> {
+        if !self.adopted {
+            return None;
+        }
+        self.srcs
+            .iter()
+            .zip(self.fences.iter())
+            .find_map(|(src, f)| {
+                let s = (*src)?;
+                (!s.render && s.qid == own_qid).then(|| f.clone()).flatten()
+            })
     }
 
     /// Whether no kick of the call took the waits it holds.
@@ -340,6 +396,7 @@ pub(crate) fn publication_waits(f: &Fence, vm: u32, out: &mut KVec<Fence>) -> Re
 /// command, `carries`), the inputs staying until the kick has published; an input firmware
 /// cannot take, or whose kick a recovery since (`rgen`) may have killed, or a kick with no
 /// command left to carry it, becomes a host wait among `waits`.
+#[cfg(CONFIG_KUNIT)]
 pub(crate) fn settle_inputs(
     inputs: &mut KVec<Fence>,
     waits: &mut KVec<Fence>,
@@ -354,21 +411,25 @@ pub(crate) fn settle_inputs(
         waits,
         failed,
         if carries { FW_WAITS } else { 0 },
+        None,
         fw_waits,
         vm,
         rgen,
     )
 }
 
-/// Like `settle_inputs`, bounding the number of live firmware waits a command may carry
+/// Like `settle_inputs`, bounding the number of live foreign firmware waits a command may carry
 /// (`max_waits`: `FW_WAITS` on M5, `1` on G17P compute without a local render producer, `0`
-/// otherwise). An aggregate input that unwraps to more than `max_waits` live producers after
+/// otherwise; `own_qid` excludes an already-settled same-physical-queue compute wait on G17P).
+/// An aggregate input that unwraps to more than `max_waits` live foreign producers after
 /// `publication_waits` falls back directly to host `waits` without requeuing.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn settle_inputs_max(
     inputs: &mut KVec<Fence>,
     waits: &mut KVec<Fence>,
     failed: &mut bool,
     max_waits: usize,
+    own_qid: Option<u32>,
     fw_waits: &mut FwWaits,
     vm: u32,
     rgen: u64,
@@ -393,7 +454,10 @@ pub(crate) fn settle_inputs_max(
         for f in inputs.iter() {
             taken &= fw_waits.adopt(f, vm);
         }
-        if taken && fw_waits.settled(true, 0, rgen) && fw_waits.live_count() <= max_waits {
+        if taken
+            && fw_waits.settled(true, 0, rgen)
+            && fw_waits.live_foreign_count(own_qid) <= max_waits
+        {
             return Ok(());
         }
         let mut back = KVec::new();
@@ -6117,10 +6181,10 @@ struct Retained {
     /// command takes its place once it retired (`RETAINED`).
     stamp: u64,
     cmd: DecodedCmd,
-    /// The other engine's newest command it waits for in firmware, if any: a replay of it
-    /// waits for that one, and is cancelled once it failed (stock `check_replay_dependencies`
+    /// Firmware-waited producer fences retained for replay: local render or foreign compute
+    /// producer plus optional same-QID compute producer (stock `check_replay_dependencies`
     /// and `check_firmware_producers`, g17/job.rs:243-250, 289-296).
-    producer: Option<Fence>,
+    producers: [Option<Fence>; 2],
 }
 
 /// Commands a G17P queue keeps (`Retained`), per engine: as many as its slot has in flight at
@@ -6302,7 +6366,13 @@ impl QueueInner {
 
     /// Keep `cmd`, published on `engine` (`RETAINED_COMPUTE` or `RETAINED_RENDER`) with
     /// `stamp`, until it retires (`Retained`).
-    fn retain(&mut self, engine: usize, stamp: u64, cmd: &DecodedCmd, producer: Option<Fence>) {
+    fn retain(
+        &mut self,
+        engine: usize,
+        stamp: u64,
+        cmd: &DecodedCmd,
+        producers: [Option<Fence>; 2],
+    ) {
         let Some(n) = RETAINED.get(engine) else {
             return;
         };
@@ -6314,7 +6384,7 @@ impl QueueInner {
             *r = Some(Retained {
                 stamp,
                 cmd: cmd.clone(),
-                producer,
+                producers,
             });
         }
     }
@@ -6644,7 +6714,7 @@ struct Deferred {
 /// and the command it waits for in firmware, from its first publication (`Retained`).
 struct Replayed {
     parked: Parked,
-    producer: Option<Fence>,
+    producers: [Option<Fence>; 2],
 }
 
 /// The members of a G17P engine's restart set for its log line (`Queue::settle_engine`), each
@@ -8523,6 +8593,9 @@ impl Queue {
                 let mut waiting: [Option<Fence>; LANES] = [const { None }; LANES];
                 let mut chosen = None;
                 let rend0_busy = self.render_stamp_slot.in_flight() > 0;
+                let g17p_own_qid = (!self.spec.is_m5_family() && !self.spec.is_classic())
+                    .then(|| g.sksm_compute.as_ref().map(|sc| sc.qid))
+                    .flatten();
                 for (lane, (backlog, wait)) in
                     g.backlog.iter_mut().zip(waiting.iter_mut()).enumerate()
                 {
@@ -8540,26 +8613,31 @@ impl Queue {
                         continue;
                     }
                     /* Its inputs firmware waits for, once their kicks are published. On G17P
-                     * only a single-producer compute command without a local render producer
-                     * carries cross-queue firmware waits; aggregate inputs unwrapping to >1 live
-                     * producer fall back straight to host waits inside settle_inputs_max. */
+                     * only a single-foreign-producer compute command without a local render
+                     * producer carries cross-queue firmware waits; aggregate inputs unwrapping to
+                     * >1 live foreign producer fall back straight to host waits inside
+                     * settle_inputs_max. */
+                    let is_first_compute = first.next < first.cmds.len()
+                        && first.cmds[first.next].pkt_type
+                            == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
                     let max_waits = if first.next >= first.cmds.len() {
                         0
                     } else if self.spec.firmware_render_cross_waits() {
                         FW_WAITS
-                    } else if first.cmds[first.next].pkt_type
-                        == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16
+                    } else if is_first_compute
                         && !(ring::render_target(&first.cmds[first.next]).is_some() && rend0_busy)
                     {
                         1
                     } else {
                         0
                     };
+                    let own_qid = if is_first_compute { g17p_own_qid } else { None };
                     if settle_inputs_max(
                         &mut first.inputs,
                         &mut first.waits,
                         &mut first.failed,
                         max_waits,
+                        own_qid,
                         fw_waits,
                         self.vm.id,
                         self.fw.reset_generation(),
@@ -8861,17 +8939,15 @@ impl Queue {
                  * to end: the head goes back to the backlog kept behind it (`Deferred::gate`).
                  * Once that one failed, it is cancelled with the rest (stock
                  * `check_replay_dependencies`, `fail_replay` with PRODUCER_FAILED). */
-                if let Some(p) = head
-                    .as_ref()
-                    .and_then(|h| h.replay.get(h.next))
-                    .and_then(|r| r.producer.as_ref())
-                {
-                    if !shim::fence_is_signaled(p.raw()) {
-                        blocked = Some((ci, tmp_cons, Some(p.clone()), KeepReason::Replay));
-                        continue 'cmds;
-                    }
-                    if shim::fence_error(p.raw()) < 0 {
-                        return Err(ECANCELED);
+                if let Some(r) = head.as_ref().and_then(|h| h.replay.get(h.next)) {
+                    for p in r.producers.iter().flatten() {
+                        if !shim::fence_is_signaled(p.raw()) {
+                            blocked = Some((ci, tmp_cons, Some(p.clone()), KeepReason::Replay));
+                            continue 'cmds;
+                        }
+                        if shim::fence_error(p.raw()) < 0 {
+                            return Err(ECANCELED);
+                        }
                     }
                 }
                 /* Prepared again from the start if a GPU recovery runs before the kick gate. */
@@ -9181,7 +9257,11 @@ impl Queue {
                      * bound where stock adds one. Everything below uses its graph and slot. */
                     let mut comp_ch = 0usize;
                     if is_compute && !self.spec.is_classic() && self.spec.compute_channels() > 1 {
+                        let visible = cmd.compute.compute_flags
+                            & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_VISIBLE_COMPLETION
+                            != 0;
                         let fans_out = cmd.compute.prior_compute == 0
+                            && (!self.spec.compute_visible_completion() || visible)
                             && !fw_waits.primary_pending(prep_rgen)
                             && self.stamp_slot.sustained();
                         let bound = 1 + g.sksm_siblings.len();
@@ -9380,12 +9460,18 @@ impl Queue {
                     };
                     if self.spec.firmware_cross_waits() {
                         let settled = can_fw_wait && fw_waits.settled(is_compute, channel, prep_rgen);
+                        let g17p_own_qid = (!self.spec.is_m5_family() && is_compute)
+                            .then(|| g.sksm_compute.as_ref().map(|sc| sc.qid))
+                            .flatten();
                         let local_render_prod = !self.spec.is_m5_family()
                             && is_compute
                             && ring::render_target(cmd).is_some()
                             && self.render_busy(&g, 0);
                         let representable = self.spec.is_m5_family()
-                            || g17p_fw_wait_representable(fw_waits.live_count(), local_render_prod);
+                            || g17p_fw_wait_representable(
+                                fw_waits.live_foreign_count(g17p_own_qid),
+                                local_render_prod,
+                            );
                         if (!can_fw_wait && fw_waits.has_pending())
                             || (can_fw_wait && (!settled || !representable))
                         {
@@ -10405,8 +10491,13 @@ impl Queue {
                             comp_deps[comp_deps_len..comp_deps_len + chan_deps_len]
                                 .copy_from_slice(&chan_deps[..chan_deps_len]);
                             comp_deps_len += chan_deps_len;
-                            comp_deps_len +=
-                                fw_waits.take(true, comp_ch, &mut comp_deps[comp_deps_len..]);
+                            let own_qid = (!is_m5).then_some(comp_qid);
+                            comp_deps_len += fw_waits.take_for_qid(
+                                true,
+                                comp_ch,
+                                own_qid,
+                                &mut comp_deps[comp_deps_len..],
+                            );
                             let ke_off = ((kick_ts & 0xff) as usize) * 0x200;
                             // SAFETY: `ke_off + 0x200 <= 0x20000`.
                             unsafe {
@@ -10622,21 +10713,25 @@ impl Queue {
                             }
                             g.last_comp_kick[comp_ch] = Some((comp_qid, kick_ts));
                             if !is_m5 {
-                                /* The render or foreign compute it waits for in firmware fails
-                                 * this command at retirement or replay if it fails. Retain the
-                                 * actual producer so settle_engine preserves foreign waits across
-                                 * G17P restart replay too. */
-                                let retained_producer = if let Some(p) = producer {
+                                /* Retain the actual foreign/render producer AND any omitted
+                                 * same-QID compute producer so retirement and G17P restart replay
+                                 * propagate errors from either fence without dropping them. */
+                                let mut retained_producers: [Option<Fence>; 2] = [None, None];
+                                if let Some(p) = producer {
                                     self.render_stamp_slot.note_firmware_consumer(&p);
                                     comp_slot.set_producer(stamp_val, &p);
-                                    Some(p)
-                                } else if let Some(pf) = fw_waits.first_fence() {
+                                    retained_producers[0] = Some(p);
+                                } else if let Some(pf) = fw_waits.first_foreign_fence(Some(comp_qid))
+                                {
                                     comp_slot.set_producer(stamp_val, &pf);
-                                    Some(pf)
-                                } else {
-                                    None
-                                };
-                                g.retain(RETAINED_COMPUTE, stamp_val, cmd, retained_producer);
+                                    retained_producers[0] = Some(pf);
+                                }
+                                if let Some(own) = fw_waits.own_fence(comp_qid) {
+                                    comp_slot.note_firmware_consumer(&own);
+                                    comp_slot.set_producer(stamp_val, &own);
+                                    retained_producers[1] = Some(own);
+                                }
+                                g.retain(RETAINED_COMPUTE, stamp_val, cmd, retained_producers);
                             }
                             g.comp_seq += 1;
                             g.comp_order[comp_ch] = g.comp_seq;
@@ -11674,7 +11769,13 @@ impl Queue {
                         }
                         let comp_dep_class = m5_dependency_class(is_m5);
                         let mut ta_waited_comp = false;
-                        if cmd.render.ta_prior_compute != 0 {
+                        /* On 2-pair M5 queues with the other pair busy, promote a fragment-only
+                         * compute wait onto TA so ordered partial rendering cannot race a compute
+                         * dependency on the sibling pair (stock g17/queue/render.rs:985,1071). */
+                        let ordered_indirect = is_m5 && other_busy;
+                        if cmd.render.ta_prior_compute != 0
+                            || (ordered_indirect && cmd.render.frag_prior_compute != 0)
+                        {
                             for &(cqid, cts) in prior_comp_kicks.iter().flatten() {
                                 ta_deps[ta_deps_len] = (cqid, cts, comp_dep_class);
                                 ta_deps_len += 1;
@@ -12034,7 +12135,7 @@ impl Queue {
                                 self.stamp_slot.note_firmware_consumer(p);
                                 rend_slot.set_producer(stamp_val, p);
                             }
-                            g.retain(RETAINED_RENDER, stamp_val, cmd, producer);
+                            g.retain(RETAINED_RENDER, stamp_val, cmd, [producer, None]);
                         }
                         g.render_live_seq = g.render_live_seq.wrapping_add(1);
                         let seq = g.render_live_seq;
@@ -12952,7 +13053,7 @@ impl Queue {
                 p.fence.signal();
                 continue;
             };
-            let producer = r.producer.clone();
+            let producers = r.producers.clone();
             if cmds.push_within_capacity(r.cmd.clone()).is_err() {
                 p.fence.set_error(ENODATA);
                 p.fence.signal();
@@ -12960,7 +13061,7 @@ impl Queue {
             }
             if let Err(back) = replay.push_within_capacity(Replayed {
                 parked: p,
-                producer,
+                producers,
             }) {
                 cmds.pop();
                 back.0.parked.fence.set_error(ENODATA);

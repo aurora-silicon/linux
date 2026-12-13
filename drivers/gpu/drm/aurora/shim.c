@@ -719,10 +719,10 @@ unsigned int aurora_shim_mem_chunk_gfp_bits(unsigned int order, bool account)
 	gfp_t gfp = aurora_shim_mem_chunk_gfp(order, account);
 
 	return !!(gfp & __GFP_DIRECT_RECLAIM) |
-	       !!(gfp & __GFP_KSWAPD_RECLAIM) << 1 |
-	       !!(gfp & __GFP_ZERO) << 2 |
-	       !!(gfp & __GFP_ACCOUNT) << 3 |
-	       !!(gfp & __GFP_NORETRY) << 4;
+	       (!!(gfp & __GFP_KSWAPD_RECLAIM) << 1) |
+	       (!!(gfp & __GFP_ZERO) << 2) |
+	       (!!(gfp & __GFP_ACCOUNT) << 3) |
+	       (!!(gfp & __GFP_NORETRY) << 4);
 }
 
 /*
@@ -1959,16 +1959,46 @@ static unsigned int aurora_out_expand(struct dma_fence *fence,
 /* The most leaves aurora_shim_fence_leaves() returns. */
 #define AURORA_FENCE_LEAVES_MAX 8
 
+/* Bounds for iterative nested container unwrapping in aurora_shim_fence_leaves(). */
+#define AURORA_FENCE_STACK_MAX	32
+#define AURORA_FENCE_SEEN_MAX	64
+#define AURORA_FENCE_VISITS_MAX	128
+
+static inline bool aurora_fence_is_container(struct dma_fence *f)
+{
+	return dma_fence_is_chain(f) || dma_fence_is_array(f) ||
+	       rcu_access_pointer(f->ops) == &aurora_out_ops;
+}
+
+static bool aurora_fence_seen_chain(struct dma_fence **seen, unsigned int *n_seen,
+				    struct dma_fence *chain, bool *overflow)
+{
+	unsigned int i;
+
+	for (i = 0; i < *n_seen; i++) {
+		if (seen[i] == chain)
+			return true;
+	}
+	if (*n_seen >= AURORA_FENCE_SEEN_MAX) {
+		*overflow = true;
+		return false;
+	}
+	seen[(*n_seen)++] = dma_fence_get(chain);
+	return false;
+}
+
 /*
  * The fences under @head that have not signalled: @head itself, or the members
  * of the timeline points, arrays and output fences it is made of, each with a
  * reference the caller puts. An output fence stands for its children, as a
- * stock queue scope does (asahi_g17_scope_children). Leaves that share a fence
- * context (the points of one queue's timeline) come back once, as the latest
- * of them, which signals after the others: a timeline point waits on every
- * point before it, so a deep chain would otherwise give a leaf per point in
- * flight (stock collect_leaf(), g17/sync_input.c:36-76). Context 0 names no
- * timeline and is kept as it is.
+ * stock queue scope does (asahi_g17_scope_children), and any container child
+ * (such as a queue anchor dma_fence_chain inside an OutputAnchor::scope
+ * aurora_out) is unwrapped iteratively within bounded stack/visit limits.
+ * Leaves that share a fence context (the points of one queue's timeline) come
+ * back once, as the latest of them, which signals after the others: a timeline
+ * point waits on every point before it, so a deep chain would otherwise give a
+ * leaf per point in flight (stock collect_leaf(), g17/sync_input.c:36-76).
+ * Context 0 names no timeline and is kept as it is.
  *
  * Output fences one backlog keeps, not resolved yet, come back once too, as
  * the one it kept last: each has a context of its own, so a timeline another
@@ -1977,20 +2007,21 @@ static unsigned int aurora_out_expand(struct dma_fence *fence,
  * output fence, so it refuses any collection with one), and one who waits for
  * their publication (publication_waits) waits for the last one's, published
  * after the others as a backlog publishes in order, then collects again: one
- * still kept then is found again. Returns how many went to @out, or -ENOSPC,
+ * still kept then is found again. Returns how many went to @out, -ECANCELED
+ * if any visited container or leaf carries a negative error, or -ENOSPC,
  * keeping none, when there are more than @capacity (at most
- * AURORA_FENCE_LEAVES_MAX).
+ * AURORA_FENCE_LEAVES_MAX) or traversal bounds are exceeded.
  */
 int aurora_shim_fence_leaves(struct dma_fence *head, struct dma_fence **out,
 			     int capacity)
 {
-	struct dma_fence_unwrap iter;
-	struct dma_fence *f, *sub[AURORA_OUT_CHILDREN];
+	struct dma_fence *stack[AURORA_FENCE_STACK_MAX];
+	struct dma_fence *seen[AURORA_FENCE_SEEN_MAX];
+	struct dma_fence *sub[AURORA_OUT_CHILDREN];
 	/* The backlog and place of each kept output fence in @out, 0 for others. */
 	u64 backlog[AURORA_FENCE_LEAVES_MAX], seq[AURORA_FENCE_LEAVES_MAX];
-	u64 b, s;
-	unsigned int i, m;
-	int n = 0, j;
+	unsigned int sp = 0, n_seen = 0, visits = 0;
+	int n = 0, ret = 0;
 
 	if (WARN_ON_ONCE(capacity > AURORA_FENCE_LEAVES_MAX))
 		capacity = AURORA_FENCE_LEAVES_MAX;
@@ -1998,69 +2029,146 @@ int aurora_shim_fence_leaves(struct dma_fence *head, struct dma_fence **out,
 	 * live children: force host fallback so the caller observes the error. */
 	if (READ_ONCE(head->error) < 0)
 		return -ECANCELED;
-	dma_fence_unwrap_for_each(f, &iter, head) {
-		if (READ_ONCE(f->error) < 0) {
-			dma_fence_put(iter.chain);
-			while (n)
-				dma_fence_put(out[--n]);
-			return -ECANCELED;
+
+	stack[sp++] = dma_fence_get(head);
+	while (sp) {
+		struct dma_fence *cur = stack[--sp];
+		struct dma_fence *last_chain = NULL;
+		struct dma_fence_unwrap iter;
+		struct dma_fence *f;
+
+		if (READ_ONCE(cur->error) < 0) {
+			dma_fence_put(cur);
+			ret = -ECANCELED;
+			goto err_cleanup;
 		}
-		if (dma_fence_is_signaled(f))
-			continue;
-		/* @b is non-zero only for @f itself, a kept fence not resolved. */
-		m = aurora_out_expand(f, sub, &b, &s);
-		if (!m) {
-			sub[0] = dma_fence_get(f);
-			m = 1;
-		}
-		for (i = 0; i < m; i++) {
-			if (READ_ONCE(sub[i]->error) < 0) {
-				while (i < m)
-					dma_fence_put(sub[i++]);
-				dma_fence_put(iter.chain);
-				while (n)
-					dma_fence_put(out[--n]);
-				return -ECANCELED;
-			}
-			if (dma_fence_is_signaled(sub[i])) {
-				dma_fence_put(sub[i]);
-				continue;
-			}
-			for (j = 0; j < n; j++) {
-				if (out[j] == sub[i])
-					break;
-				if (b && backlog[j] == b) {
-					if (s > seq[j]) {
-						swap(out[j], sub[i]);
-						seq[j] = s;
+		dma_fence_unwrap_for_each(f, &iter, cur) {
+			u64 b, s;
+			unsigned int i, m;
+
+			if (iter.chain && iter.chain != last_chain) {
+				if (READ_ONCE(iter.chain->error) < 0) {
+					dma_fence_put(iter.chain);
+					dma_fence_put(cur);
+					ret = -ECANCELED;
+					goto err_cleanup;
+				}
+				if (dma_fence_is_chain(iter.chain)) {
+					bool overflow = false;
+
+					if (aurora_fence_seen_chain(seen, &n_seen,
+								    iter.chain,
+								    &overflow)) {
+						dma_fence_put(iter.chain);
+						break;
 					}
-					break;
+					if (overflow) {
+						dma_fence_put(iter.chain);
+						dma_fence_put(cur);
+						ret = -ENOSPC;
+						goto err_cleanup;
+					}
 				}
-				if (sub[i]->context &&
-				    out[j]->context == sub[i]->context) {
-					if (dma_fence_is_later(sub[i], out[j]))
-						swap(out[j], sub[i]);
-					break;
-				}
+				last_chain = iter.chain;
 			}
-			if (j < n) {
-				dma_fence_put(sub[i]);
-				continue;
-			}
-			if (n == capacity) {
-				while (i < m)
-					dma_fence_put(sub[i++]);
+			if (++visits > AURORA_FENCE_VISITS_MAX) {
 				dma_fence_put(iter.chain);
-				while (n)
-					dma_fence_put(out[--n]);
-				return -ENOSPC;
+				dma_fence_put(cur);
+				ret = -ENOSPC;
+				goto err_cleanup;
 			}
-			backlog[n] = b;
-			seq[n] = s;
-			out[n++] = sub[i];
+			if (READ_ONCE(f->error) < 0) {
+				dma_fence_put(iter.chain);
+				dma_fence_put(cur);
+				ret = -ECANCELED;
+				goto err_cleanup;
+			}
+			if (dma_fence_is_signaled(f))
+				continue;
+			/* @b is non-zero only for @f itself, a kept fence not resolved. */
+			m = aurora_out_expand(f, sub, &b, &s);
+			if (!m) {
+				sub[0] = dma_fence_get(f);
+				m = 1;
+			}
+			for (i = 0; i < m; i++) {
+				int j;
+
+				if (READ_ONCE(sub[i]->error) < 0) {
+					while (i < m)
+						dma_fence_put(sub[i++]);
+					dma_fence_put(iter.chain);
+					dma_fence_put(cur);
+					ret = -ECANCELED;
+					goto err_cleanup;
+				}
+				if (dma_fence_is_signaled(sub[i])) {
+					dma_fence_put(sub[i]);
+					continue;
+				}
+				/* Unwrap nested containers (e.g. OutputAnchor::scope
+				 * holding a previous dma_fence_chain) iteratively. */
+				if (!b && aurora_fence_is_container(sub[i])) {
+					if (sp >= AURORA_FENCE_STACK_MAX) {
+						while (i < m)
+							dma_fence_put(sub[i++]);
+						dma_fence_put(iter.chain);
+						dma_fence_put(cur);
+						ret = -ENOSPC;
+						goto err_cleanup;
+					}
+					stack[sp++] = sub[i];
+					continue;
+				}
+				for (j = 0; j < n; j++) {
+					if (out[j] == sub[i])
+						break;
+					if (b && backlog[j] == b) {
+						if (s > seq[j]) {
+							swap(out[j], sub[i]);
+							seq[j] = s;
+						}
+						break;
+					}
+					if (sub[i]->context &&
+					    out[j]->context == sub[i]->context) {
+						if (dma_fence_is_later(sub[i], out[j]))
+							swap(out[j], sub[i]);
+						break;
+					}
+				}
+				if (j < n) {
+					dma_fence_put(sub[i]);
+					continue;
+				}
+				if (n == capacity) {
+					while (i < m)
+						dma_fence_put(sub[i++]);
+					dma_fence_put(iter.chain);
+					dma_fence_put(cur);
+					ret = -ENOSPC;
+					goto err_cleanup;
+				}
+				backlog[n] = b;
+				seq[n] = s;
+				out[n++] = sub[i];
+			}
 		}
+		dma_fence_put(cur);
 	}
+
+	while (n_seen)
+		dma_fence_put(seen[--n_seen]);
 	return n;
+
+err_cleanup:
+	while (sp)
+		dma_fence_put(stack[--sp]);
+	while (n_seen)
+		dma_fence_put(seen[--n_seen]);
+	while (n)
+		dma_fence_put(out[--n]);
+	return ret;
 }
 
 void aurora_shim_tlbi_vmalle1os(void)

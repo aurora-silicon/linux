@@ -800,7 +800,7 @@ impl ChipSpec {
         if self.is_classic() {
             return false;
         }
-        self.m5.map_or(true, |board| board.firmware_cross_waits)
+        self.m5.is_none_or(|board| board.firmware_cross_waits)
     }
 
     /// Firmware compute queues one command queue may spread its compute over: the board's on M5

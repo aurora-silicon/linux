@@ -13729,6 +13729,7 @@ mod tests {
             &mut agg_waits,
             &mut agg_failed,
             1,
+            None,
             &mut fw_capped,
             7,
             0,
@@ -13742,7 +13743,183 @@ mod tests {
         let mut fw_armed_err = queue::FwWaits::new();
         assert!(!fw_armed_err.adopt(&agg_armed_err, 7));
         assert!(!fw_armed_err.has_pending());
-        /* 4) Producer failing between adopt() and settled() must NOT be dropped, and an
+        /* 4) Nested OutputAnchor::scope: OutFence wrapping previous dma_fence_chain + current
+         *    stamp unwraps cleanly to one latest leaf, and propagates an earlier chain error. */
+        {
+            use kernel::dma_fence::FenceChain;
+            let anchor = ok!(kernel::drm::syncobj::SyncObj::new_kunit());
+            let user_tl = ok!(kernel::drm::syncobj::SyncObj::new_kunit());
+            let sa = ok!(kernel::sync::Arc::pin_init(
+                fence::StampSlot::new_with_base(12, 0, core::ptr::null_mut()),
+                GFP_KERNEL,
+            ));
+            let mut latest_f = None;
+            for pt in 1..=6u64 {
+                let (cf, _) = ok!(sa.push(true));
+                fence::export_source(
+                    &cf,
+                    fence::FwSource {
+                        qid: 12,
+                        ts: 0x200 + pt,
+                        render: false,
+                        vm: 7,
+                        gen: 0,
+                    },
+                );
+                let prev = anchor.fence_get();
+                anchor.add_point(ok!(FenceChain::new()), &cf, pt);
+                let exported = match prev {
+                    Some(p) => ok!(shim::OutFence::new()).arm(&[p.raw(), cf.raw()], None),
+                    None => cf.clone(),
+                };
+                user_tl.add_point(ok!(FenceChain::new()), &exported, pt);
+                latest_f = Some(cf);
+            }
+            let head = ok!(user_tl.fence_get());
+            let pt6 = ok!(ok!(head.chain_find_seqno(6)));
+            let mut lbuf = [const { None }; 8];
+            assert_eq!(shim::fence_leaves(&pt6, &mut lbuf), Some(1));
+            assert_eq!(
+                lbuf[0].as_ref().map(|f| f.raw()),
+                latest_f.as_ref().map(|f| f.raw())
+            );
+            let mut fw_scope = queue::FwWaits::new();
+            assert!(fw_scope.adopt(&pt6, 7));
+            assert_eq!(fw_scope.live_foreign_count(None), 1);
+            /* Errored earlier point inside previous chain forces host fallback (-ECANCELED). */
+            let s_err = ok!(kernel::sync::Arc::pin_init(
+                fence::StampSlot::new_with_base(13, 0, core::ptr::null_mut()),
+                GFP_KERNEL,
+            ));
+            let (fe, _) = ok!(s_err.push(true));
+            let tl_err = ok!(kernel::drm::syncobj::SyncObj::new_kunit());
+            tl_err.add_point(ok!(FenceChain::new()), &fe, 1);
+            let prev_err = ok!(tl_err.fence_get());
+            let scope_err = ok!(shim::OutFence::new()).arm(&[prev_err.raw(), f1.raw()], None);
+            s_err.abort_all(ENODATA);
+            let mut fw_scope_err = queue::FwWaits::new();
+            assert!(!fw_scope_err.adopt(&scope_err, 7));
+            assert!(!fw_scope_err.has_pending());
+            sa.abort_all(EIO);
+        }
+        /* 5) G17P same-QID omission: own + 1 foreign fits (omits own dep, retains both fences),
+         *    own + 2 foreign defers, own old-gen / post-adopt error fails settled(), and a 2nd
+         *    failed producer on StampSlot cancels retirement with ECANCELED. */
+        {
+            let s_own = ok!(kernel::sync::Arc::pin_init(
+                fence::StampSlot::new_with_base(20, 0, core::ptr::null_mut()),
+                GFP_KERNEL,
+            ));
+            let s_old = ok!(kernel::sync::Arc::pin_init(
+                fence::StampSlot::new_with_base(20, 0, core::ptr::null_mut()),
+                GFP_KERNEL,
+            ));
+            let (f_own, _) = ok!(s_own.push(true));
+            fence::export_source(
+                &f_own,
+                fence::FwSource {
+                    qid: 20,
+                    ts: 5,
+                    render: false,
+                    vm: 7,
+                    gen: 3,
+                },
+            );
+            let (f_f1, _) = ok!(s1.push(true));
+            fence::export_source(
+                &f_f1,
+                fence::FwSource {
+                    qid: 10,
+                    ts: 6,
+                    render: false,
+                    vm: 7,
+                    gen: 3,
+                },
+            );
+            let (f_f2, _) = ok!(s2.push(true));
+            fence::export_source(
+                &f_f2,
+                fence::FwSource {
+                    qid: 11,
+                    ts: 7,
+                    render: false,
+                    vm: 7,
+                    gen: 3,
+                },
+            );
+            let mut fw_own1 = queue::FwWaits::new();
+            assert!(fw_own1.adopt(&f_own, 7));
+            assert!(fw_own1.adopt(&f_f1, 7));
+            assert!(fw_own1.settled(true, 0, 3));
+            assert_eq!(fw_own1.live_foreign_count(Some(20)), 1);
+            assert!(queue::g17p_fw_wait_representable(
+                fw_own1.live_foreign_count(Some(20)),
+                false
+            ));
+            assert_eq!(
+                fw_own1.own_fence(20).map(|f| f.raw()),
+                Some(f_own.raw())
+            );
+            assert_eq!(
+                fw_own1.first_foreign_fence(Some(20)).map(|f| f.raw()),
+                Some(f_f1.raw())
+            );
+            let mut deps = [(0u32, 0u64, 0u64); 4];
+            assert_eq!(fw_own1.take_for_qid(true, 0, Some(20), &mut deps), 1);
+            assert_eq!(deps[0].0, 10);
+            /* Own + 2 foreign defers via settle_inputs_max with max_waits=1, own_qid=Some(20). */
+            let agg_o2 =
+                ok!(shim::OutFence::new()).arm(&[f_own.raw(), f_f1.raw(), f_f2.raw()], None);
+            let mut in_o2 = KVec::new();
+            assert!(in_o2.push(agg_o2, GFP_KERNEL).is_ok());
+            let mut w_o2 = KVec::new();
+            let mut fail_o2 = false;
+            let mut fw_o2 = queue::FwWaits::new();
+            ok!(queue::settle_inputs_max(
+                &mut in_o2,
+                &mut w_o2,
+                &mut fail_o2,
+                1,
+                Some(20),
+                &mut fw_o2,
+                7,
+                3,
+            ));
+            assert!(in_o2.is_empty());
+            assert_eq!(w_o2.len(), 1);
+            assert!(!fw_o2.has_pending());
+            /* Same-QID old generation fails settled(). */
+            let (f_old, _) = ok!(s_old.push(true));
+            fence::export_source(
+                &f_old,
+                fence::FwSource {
+                    qid: 20,
+                    ts: 1,
+                    render: false,
+                    vm: 7,
+                    gen: 2,
+                },
+            );
+            let mut fw_old = queue::FwWaits::new();
+            assert!(fw_old.adopt(&f_old, 7));
+            assert!(!fw_old.settled(true, 0, 3));
+            /* 2-slot StampSlot producer error propagation + same-QID post-adopt error. */
+            let s_cons = ok!(kernel::sync::Arc::pin_init(
+                fence::StampSlot::new_with_base(20, 0, core::ptr::null_mut()),
+                GFP_KERNEL,
+            ));
+            let (f_cons, st_cons) = ok!(s_cons.push(true));
+            s_cons.set_producer(st_cons, &f_f1);
+            s_cons.set_producer(st_cons, &f_own);
+            let mut fw_own_err = queue::FwWaits::new();
+            assert!(fw_own_err.adopt(&f_own, 7));
+            s_own.abort_all(ENODATA);
+            assert!(!fw_own_err.settled(true, 0, 3));
+            assert_eq!(s_cons.retire_hardirq(st_cons, 1), 1);
+            assert_eq!(shim::fence_error(f_cons.raw()), -ECANCELED.to_errno());
+            s_old.abort_all(EIO);
+        }
+        /* 6) Producer failing between adopt() and settled() must NOT be dropped, and an
          *    OutFence whose child failed before adopt() while a sibling stays live must
          *    refuse adoption so host cancellation preserves the error. */
         let mut fw_err = queue::FwWaits::new();

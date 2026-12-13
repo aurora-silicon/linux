@@ -500,10 +500,10 @@ struct StampEntry {
     /// wait ended when firmware retired it (stock `has_firmware_consumer`,
     /// g17/completion.rs:808-815).
     firmware_consumer: bool,
-    /// G17P: the other engine's command it waits for in firmware (`set_producer`): if that one
-    /// fails, this one fails at its retirement too, though firmware ran it (stock
-    /// `check_firmware_producers`, g17/job.rs:292-302).
-    producer: Option<Fence>,
+    /// G17P: firmware-waited producer fences (`set_producer`): local render or foreign compute
+    /// producer plus an optional same-QID producer fence. If any fails, this command fails at
+    /// retirement too, though firmware ran it (stock `check_firmware_producers`, g17/job.rs:292-302).
+    producers: [Option<Fence>; 2],
     /// Classic: a render that runs InitBM, counted in flight until it leaves the ring
     /// (`note_initbm`).
     initbm: bool,
@@ -547,7 +547,7 @@ impl StampEntry {
             watch: None,
             watch_carried: false,
             firmware_consumer: false,
-            producer: None,
+            producers: [None, None],
             initbm: false,
             long: false,
             traversal: false,
@@ -1304,7 +1304,7 @@ impl StampSlot {
                 watch: prep.watch,
                 watch_carried: prep.watch.is_some(),
                 firmware_consumer: false,
-                producer: None,
+                producers: [None, None],
                 initbm: false,
                 long: false,
                 traversal: false,
@@ -2161,15 +2161,25 @@ impl StampSlot {
         }
     }
 
-    /// G17P: pending command `stamp` waits in firmware for the other engine's command with fence
-    /// `producer` (`StampEntry::producer`), which its retirement checks.
+    /// G17P: pending command `stamp` waits in firmware for `producer` (`StampEntry::producers`),
+    /// which its retirement checks. Up to two distinct producer fences (e.g. foreign/render +
+    /// same-QID compute) are retained per entry.
     pub(crate) fn set_producer(&self, stamp: u64, producer: &Fence) {
         let mut g = self.inner.lock();
         let mut i = g.tail;
         while i != g.head {
             let idx = i & STAMP_RING_MASK;
             if g.ring[idx].stamp_value == stamp {
-                g.ring[idx].producer = Some(producer.clone());
+                let slot = &mut g.ring[idx].producers;
+                if slot.iter().flatten().any(|p| p.raw() == producer.raw()) {
+                    return;
+                }
+                for dst in slot.iter_mut() {
+                    if dst.is_none() {
+                        *dst = Some(producer.clone());
+                        return;
+                    }
+                }
                 return;
             }
             i = i.wrapping_add(1);
@@ -2292,9 +2302,10 @@ impl StampSlot {
                  * `PRODUCER_FAILED`, g17/job.rs:292-302, g17/dependency.rs:25). */
                 if failed.is_none()
                     && g.ring[idx]
-                        .producer
-                        .as_ref()
-                        .is_some_and(|p| shim::fence_error(p.raw()) < 0)
+                        .producers
+                        .iter()
+                        .flatten()
+                        .any(|p| shim::fence_error(p.raw()) < 0)
                 {
                     failed = Some(ECANCELED);
                     ticks = None;
