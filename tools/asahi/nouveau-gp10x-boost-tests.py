@@ -171,10 +171,28 @@ static u32 pwm_div, pwm_ctl;
 static bool reject_div, reject_duty, pending;
 #define BIT(i) (1U << (i))
 #define usleep_range(a, b) ((void)0)
+#define udelay(us) ((void)0)
 
 static void nvkm_wr32(struct nvkm_device *dev, u32 reg, u32 value)
 {
-	(void)dev;
+	switch (reg) {
+	case GP100_GPCPLL_CFG:
+		dev->pll_cfg = value;
+		return;
+	case GP100_GPCPLL_COEFF:
+		dev->pll_coeff = value;
+		return;
+	case GP100_GPC_NAFLL_MUX:
+		dev->mux = value;
+		if (dev->stall_on_mux && !(value & GP100_GPC_NAFLL_MUX_NAFLL))
+			dev->therm->zero_rpm = true;
+		return;
+	case GP100_TRIM_GPC_NAFLL_SEL:
+		dev->sel = value;
+		if (value & GP100_TRIM_GPC_NAFLL_SEL_EN)
+			dev->selections++;
+		return;
+	}
 	if (reg == GP100_PDISP_SOR_PWM_DIV(0)) {
 		if (!reject_div)
 			pwm_div = value;
@@ -187,7 +205,21 @@ static void nvkm_wr32(struct nvkm_device *dev, u32 reg, u32 value)
 
 static u32 nvkm_rd32(struct nvkm_device *dev, u32 reg)
 {
-	(void)dev;
+	switch (reg) {
+	case GP100_GPCPLL_CFG:
+		if (dev->pll_cfg & GP100_PLL_CFG_ENABLE) {
+			if (dev->therm && dev->therm->stall_on_lock)
+				dev->therm->zero_rpm = true;
+			return dev->pll_cfg | GP100_PLL_CFG_LOCK;
+		}
+		return dev->pll_cfg;
+	case GP100_GPCPLL_COEFF:
+		return dev->pll_coeff;
+	case GP100_GPC_NAFLL_MUX:
+		return dev->mux;
+	case GP100_TRIM_GPC_NAFLL_SEL:
+		return dev->sel;
+	}
 	if (reg == GP100_PDISP_SOR_PWM_DIV(0))
 		return pwm_div;
 	assert(reg == GP100_PDISP_SOR_PWM_CTL(0));
@@ -230,7 +262,7 @@ static s64 ktime_ms_delta(ktime_t a, ktime_t b) { return a - b; }
 
 struct thrs { int temp; int hysteresis; };
 struct nvkm_therm {
-	bool degraded, zero_rpm, stall_on_sync;
+	bool degraded, zero_rpm, stall_on_sync, stall_on_lock;
 	int temp, spin_temp, reads, hot_read;
 	struct { struct thrs thrs_down_clock, thrs_critical; } bios_sensor;
 };
@@ -288,6 +320,8 @@ struct gp100_volt {
 #define GP100_VOLT_MODE_SOR_PWM 2
 #define div_s64(x, d) ((x) / (d))
 struct nvkm_device {
+	u32 pll_cfg, pll_coeff, mux, sel, selections;
+	bool stall_on_mux;
 	struct nvkm_iccsense *iccsense;
 	struct nvkm_bios *bios;
 	struct nvkm_therm *therm;
@@ -306,7 +340,7 @@ struct nvkm_clk { struct nvkm_subdev subdev; u32 base_khz; u32 boost_khz; };
 struct gp100_clk {
 	struct nvkm_clk base;
 	bool lost, pinned;
-	int pll_writes;
+	u32 boot_gpc_mux, boot_nafll_sel, boot_gpcpll_cfg, boot_gpcpll_coeff;
 	u32 sppll0_khz;
 	u32 hw_max_khz;
 	u32 base_gpc_khz;
@@ -410,9 +444,8 @@ static int gp100_clk_restore_boot_locked(struct gp100_clk *c)
 	c->reclocked = false;
 	return 0;
 }
-#define gp100_gpcpll_powerdown_locked(c) ((void)0)
 #define gp100_clk_park_sppll0_locked(c,d) (0)
-#define gp100_clk_apply_gpcpll_locked(c,p) ((c)->pll_writes++, (c)->cur_khz = (p)->khz, 0)
+#define nvkm_error nvkm_info
 
 static int nvkm_volt_set_uv(struct nvkm_volt *v, u32 uv, int direction)
 {
@@ -1067,7 +1100,7 @@ static void test_late_boot_drop(void)
 
 		gp100_clk_enforce_guard(&c.base);
 		assert(v.writes == writes);
-		assert(c.cur_khz == rate && !c.pll_writes);
+		assert(c.cur_khz == rate && !dev.selections);
 		if (finish)
 			assert(v.uv == c.boot_uv);
 
@@ -1108,7 +1141,7 @@ static void test_empty_voltage_range(void)
 	assert(plan.safe_stepdown && !plan.need_volt);
 	assert(plan.khz == gp100_clk_lowest_opp_khz(SPPLL0));
 	gp100_clk_enforce_guard(&c.base);
-	assert(c.cur_khz == plan.khz && !v.writes && !c.pll_writes);
+	assert(c.cur_khz == plan.khz && !v.writes && !dev.selections);
 
 	/* The controller minimum can also exceed the live limit. */
 	c.boot_uv = 750000;
@@ -1148,7 +1181,7 @@ static void test_same_pll_voltage_limit(void)
 		gp100_clk_enforce_guard(&c.base);
 		assert(c.cur_khz == TOP_OPP && v.uv == 1000000);
 		if (readings[i] < 1025000)
-			assert(!c.pll_writes);
+			assert(!dev.selections);
 		assert(v.writes == (readings[i] > 1000000));
 		gp100_clk_enforce_guard(&c.base);
 		assert(v.writes == (readings[i] > 1000000));
@@ -1398,7 +1431,8 @@ static void test_fan_during_raise(void)
 static void test_pll_stepdown(void)
 {
 	/* Reprogramming a slower PLL still switches up from the parked clock. */
-	enum { BEFORE_RAISE, DURING_RAISE, READ_ONLY, WARM, STALL_SYNC, WARM_SYNC, HEALTHY };
+	enum { BEFORE_RAISE, DURING_RAISE, READ_ONLY, WARM, STALL_SYNC, WARM_SYNC,
+	       STALL_LOCK, STALL_MUX, WARM_LOCK, HEALTHY };
 
 	for (int i = BEFORE_RAISE; i <= HEALTHY; i++) {
 		struct gp100_clk c = mk();
@@ -1418,14 +1452,17 @@ static void test_pll_stepdown(void)
 		c.boot_gpc_khz = 1215000;
 		if (i == BEFORE_RAISE || i == DURING_RAISE)
 			v.uv = 950000;
-		if (i == WARM || i == WARM_SYNC) {
+		if (i == WARM || i == WARM_SYNC || i == WARM_LOCK) {
 			/* Warming after planning invalidates even the lower target. */
 			v.uv = 950000;
 			b.low_ceiling = HWMAX;
 			b.hot_ceiling = BASE - 1;
-			t.hot_read = i == WARM ? 2 : 3;
+			t.hot_read = i == WARM ? 2 : i == WARM_SYNC ? 3 : 4;
 		}
 		t.stall_on_sync = i == STALL_SYNC;
+		t.stall_on_lock = i == STALL_LOCK;
+		dev.stall_on_mux = i == STALL_MUX;
+		c.boot_gpc_mux = GP100_GPC_NAFLL_MUX_NAFLL;
 		assert(!gp100_clk_plan_gpc_locked(&c, BASE, GP100_PLAN_LIMIT, &plan));
 		assert(plan.src == GP100_SRC_GPCPLL && plan.khz < c.cur_khz);
 		if (i == BEFORE_RAISE || i == READ_ONLY)
@@ -1434,9 +1471,10 @@ static void test_pll_stepdown(void)
 			v.trip_on_raise = &t;
 		assert(!gp100_clk_apply_plan_locked(&c, &plan, GP100_APPLY_AUTO));
 		if (i == HEALTHY) {
-			assert(c.pll_writes == 1 && c.cur_khz == BASE);
+			assert(dev.selections == 1 && c.cur_khz == BASE);
 		} else {
-			assert(!c.pll_writes && plan.safe_stepdown);
+			assert(!dev.selections && plan.safe_stepdown);
+			assert(!(dev.pll_cfg & GP100_PLL_CFG_ENABLE));
 			assert(c.cur_khz == gp100_clk_lowest_opp_khz(SPPLL0));
 		}
 		/* A writable rail drops to boot after parking. */
@@ -1453,7 +1491,7 @@ static void test_raise_supported(void)
 	struct nvkm_therm t = { .temp = 54 };
 	struct nvkm_device dev = { .therm = &t, .volt = &v, .bios = &b };
 	struct gp100_clk_plan plan = {
-		.src = GP100_SRC_GPCPLL, .khz = TOP_OPP,
+		.src = GP100_SRC_GPCPLL, .khz = TOP_OPP, .m = 1, .n = 127, .p = 1,
 		.need_volt = true, .req_uv = 1000000,
 	};
 
@@ -2176,7 +2214,9 @@ def main():
         extract_func(clk_c, "gp100_clk_update_power_cap_locked("),
         extract_func(clk_c, "gp100_clk_update_therm_cap_locked("),
         extract_func(clk_c, "gp100_clk_pin_replan_due("),
-        plans, GUARD_MOCKS, *sor_defs, SOR_MOCKS,
+        plans, GUARD_MOCKS, *sor_defs,
+        source[source.index("#define GP100_PLL_CFG_ENABLE"):source.index("#define GP100_TRIM_GPC_BCAST_PLM")],
+        SOR_MOCKS,
         extract_func(volt_c, "gp100_volt_read_sor_uv("),
         extract_func(volt_c, "gp100_sor_pwm_write("),
         next(line for line in (ROOT / "drivers/gpu/drm/nouveau/include/nvkm/subdev/bios/vfe.h")
@@ -2196,6 +2236,10 @@ def main():
         extract_func(clk_c, "gp100_clk_plan_safe_stepdown("),
         extract_func(clk_c, "gp100_clk_refresh_temp("),
         extract_func(clk_c, "gp100_clk_plan_gpc_locked("),
+        extract_func(clk_c, "gp100_gpc_mux_switch("),
+        extract_func(clk_c, "gp100_pll_lock_offline("),
+        extract_func(clk_c, "gp100_gpcpll_powerdown_locked("),
+        extract_func(clk_c, "gp100_clk_apply_gpcpll_locked("),
         extract_func(clk_c, "gp100_clk_apply_plan_locked("),
         extract_func(clk_c, "gp100_clk_enforce_guard("),
         extract_func(clk_c, "gp100_clk_prog("),

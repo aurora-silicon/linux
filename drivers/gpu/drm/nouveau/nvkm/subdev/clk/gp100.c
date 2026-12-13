@@ -1993,9 +1993,12 @@ gp100_clk_plan_gpc_locked(struct gp100_clk *clk, u32 req_khz,
 	return 0;
 }
 
+static bool gp100_clk_refresh_temp(struct gp100_clk *, struct gp100_clk_plan *,
+				   int cur_uv, u32 *drop_max_uv);
+
 static int
 gp100_clk_apply_gpcpll_locked(struct gp100_clk *clk,
-			      const struct gp100_clk_plan *plan)
+			      struct gp100_clk_plan *plan, int cur_uv)
 {
 	struct nvkm_subdev *subdev = &clk->base.subdev;
 	struct nvkm_device *device = subdev->device;
@@ -2056,6 +2059,21 @@ gp100_clk_apply_gpcpll_locked(struct gp100_clk *clk,
 		return ret;
 	}
 
+	/*
+	 * GPC is still on SPPLL0. Feedback can expire while the PLL locks
+	 * or the main mux settles. Leave the caller on the verified divider
+	 * and undo the unused PLL programming before the final step-down.
+	 */
+	if (!gp100_clk_refresh_temp(clk, plan, cur_uv, NULL)) {
+		if (gp100_clk_device_lost(&clk->base))
+			return -ENODEV;
+		gp100_gpcpll_powerdown_locked(clk);
+		clk->cur_src = GP100_SRC_SPPLL0;
+		clk->cur_ddiv = park_ddiv;
+		WRITE_ONCE(clk->cur_khz, (clk->sppll0_khz * 2) / (2 + park_ddiv));
+		return -EAGAIN;
+	}
+
 	nvkm_wr32(device, GP100_TRIM_GPC_NAFLL_SEL,
 		  clk->boot_nafll_sel | GP100_TRIM_GPC_NAFLL_SEL_EN);
 	rb = nvkm_rd32(device, GP100_TRIM_GPC_NAFLL_SEL);
@@ -2103,8 +2121,7 @@ gp100_clk_refresh_temp(struct gp100_clk *clk, struct gp100_clk_plan *plan,
 	temp = nvkm_therm_temp_get(device->therm);
 	/* Fan feedback can expire at a steady temperature during the switch. */
 	if (temp == plan->temp_c)
-		return !drop_max_uv ||
-		       !gp100_clk_therm_fault(device->therm, temp, clk->therm_throttle_c);
+		return !gp100_clk_therm_fault(device->therm, temp, clk->therm_throttle_c);
 	if (cur_uv <= 0 || !device->bios ||
 	    gp100_clk_therm_fault(device->therm, temp, clk->therm_throttle_c))
 		return false;
@@ -2331,7 +2348,9 @@ switch_clock:
 		     !gp100_clk_refresh_temp(clk, plan, cur_uv, NULL)))
 			goto park;
 
-		ret = gp100_clk_apply_gpcpll_locked(clk, plan);
+		ret = gp100_clk_apply_gpcpll_locked(clk, plan, cur_uv);
+		if (ret == -EAGAIN)
+			goto park;
 		if (ret)
 			return ret;
 	} else {
