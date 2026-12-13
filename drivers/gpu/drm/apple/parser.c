@@ -763,6 +763,7 @@ static int parse_color_modes(struct dcp_parse_ctx *handle,
 	out->nr_colors = 0;
 	out->sdr_unsafe_max_bpp = 0;
 	out->sdr_usable = false;
+	out->sdr_dsc_safe = false;
 	out->sdr_unsafe = false;
 	out->has_bootstrap = false;
 
@@ -873,6 +874,10 @@ static int parse_color_modes(struct dcp_parse_ctx *handle,
 		     (!timing_color_contains(&limits->unsafe, cmode.id) &&
 		      !timing_color_contains(&limits->dsc_required, cmode.id)))) {
 			out->sdr_usable = true;
+		} else if (!external_sdr && cmode.eotf == DCP_EOTF_SDR_GAMMA &&
+			   !timing_color_contains(&limits->unsafe, cmode.id) &&
+			   timing_color_contains(&limits->dsc_required, cmode.id)) {
+			out->sdr_dsc_safe = true;
 		} else if (!external_sdr && cmode.eotf == DCP_EOTF_SDR_GAMMA &&
 			   !timing_color_contains(&limits->dsc_required, cmode.id)) {
 			out->sdr_unsafe = true;
@@ -1432,12 +1437,27 @@ VISIBLE_IF_KUNIT bool dcp_mode_default_above(const struct dcp_display_mode *mode
  * the firmware does not prefer.  dcp_external_default() still passes it over
  * when the firmware also prefers a usable timing of the same resolution.
  */
-VISIBLE_IF_KUNIT bool dcp_mode_default_candidate(const struct dcp_display_mode *m)
+static bool dcp_mode_default_safe(const struct dcp_display_mode *m,
+				  bool dsc_default)
+{
+	return m->sdr_usable || (dsc_default && m->sdr_dsc_safe);
+}
+
+static bool dcp_mode_default_candidate_for(const struct dcp_display_mode *m,
+					   bool dsc_default)
 {
 	if (m->automatic_rgb8_quirk)
 		return false;
-	return m->sdr_usable || (m->sdr_unsafe && m->firmware_preferred);
+	return dcp_mode_default_safe(m, dsc_default) ||
+	       (m->sdr_unsafe && m->firmware_preferred);
 }
+
+#if IS_ENABLED(CONFIG_KUNIT)
+bool dcp_mode_default_candidate(const struct dcp_display_mode *m)
+{
+	return dcp_mode_default_candidate_for(m, false);
+}
+#endif
 
 static bool dcp_mode_same_size(const struct dcp_display_mode *a,
 			       const struct dcp_display_mode *b)
@@ -1454,9 +1474,13 @@ static bool dcp_mode_same_size(const struct dcp_display_mode *a,
  * so a timing with only unsafe SDR elements is the default only when the
  * firmware prefers no usable timing of the native resolution.  With one, the
  * unsafe timings are left out and the usable ones rank among themselves.
+ * When @dsc_default is set (clocked DSC-capable external pipes), safe
+ * DSC-required SDR timings count as usable so native high-refresh timings
+ * such as 3840x2160@120 Hz rank ahead of 60 Hz.
  */
 static struct dcp_display_mode *dcp_external_default(struct dcp_display_mode *modes,
-						     unsigned int count)
+						     unsigned int count,
+						     bool dsc_default)
 {
 	struct dcp_display_mode *native = NULL, *best = NULL;
 	bool usable_preferred = false;
@@ -1466,7 +1490,7 @@ static struct dcp_display_mode *dcp_external_default(struct dcp_display_mode *mo
 		const struct dcp_display_mode *m = &modes[i];
 		u64 area = (u64)m->mode.hdisplay * m->mode.vdisplay;
 
-		if (!dcp_mode_default_candidate(m))
+		if (!dcp_mode_default_candidate_for(m, dsc_default))
 			continue;
 		if (!native ||
 		    (m->firmware_preferred && !native->firmware_preferred) ||
@@ -1479,15 +1503,17 @@ static struct dcp_display_mode *dcp_external_default(struct dcp_display_mode *mo
 	for (i = 0; i < count; i++) {
 		const struct dcp_display_mode *m = &modes[i];
 
-		if (dcp_mode_default_candidate(m) && dcp_mode_same_size(m, native) &&
-		    m->sdr_usable && m->firmware_preferred)
+		if (dcp_mode_default_candidate_for(m, dsc_default) &&
+		    dcp_mode_same_size(m, native) &&
+		    dcp_mode_default_safe(m, dsc_default) && m->firmware_preferred)
 			usable_preferred = true;
 	}
 	for (i = 0; i < count; i++) {
 		struct dcp_display_mode *m = &modes[i];
 
-		if (!dcp_mode_default_candidate(m) || !dcp_mode_same_size(m, native) ||
-		    (usable_preferred && !m->sdr_usable))
+		if (!dcp_mode_default_candidate_for(m, dsc_default) ||
+		    !dcp_mode_same_size(m, native) ||
+		    (usable_preferred && !dcp_mode_default_safe(m, dsc_default)))
 			continue;
 		if (!best || dcp_mode_default_above(m, m->score, best, best->score))
 			best = m;
@@ -1573,7 +1599,8 @@ struct dcp_display_mode *enumerate_modes(struct dcp_parse_ctx *handle,
 
 	/* A panel keeps the timing its firmware prefers. */
 	if (!internal) {
-		struct dcp_display_mode *def = dcp_external_default(modes, *count);
+		struct dcp_display_mode *def = dcp_external_default(modes, *count,
+								    handle->dsc_default);
 
 		if (def)
 			best_mode = def;

@@ -938,6 +938,8 @@ static void ave_mctf_26b123_chips(struct kunit *test)
 		ave_mctf_layout_for_crc(AVE_FW_TEXT_CRC_T6041_26B123);
 	const struct ave_mctf_layout *m4pro =
 		ave_mctf_layout_for_crc(AVE_FW_TEXT_CRC_T6040_26B123);
+	const struct ave_mctf_layout *t8140 =
+		ave_mctf_layout_for_crc(AVE_FW_TEXT_CRC_T8140_26B123);
 	u8 *m4 = kunit_kzalloc(test, T26_START_BYTES, GFP_KERNEL);
 	u8 *cmd = kunit_kzalloc(test, T26_START_BYTES, GFP_KERNEL);
 	struct ave_mctf_frame f = {
@@ -952,6 +954,7 @@ static void ave_mctf_26b123_chips(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, m3p);
 	KUNIT_ASSERT_NOT_NULL(test, m4max);
 	KUNIT_ASSERT_NOT_NULL(test, m4pro);
+	KUNIT_ASSERT_NOT_NULL(test, t8140);
 	t_mctf_init_26b123(test, &t);
 
 	KUNIT_EXPECT_EQ(test, m3->stream, 0U);
@@ -963,6 +966,10 @@ static void ave_mctf_26b123_chips(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, m4pro->qualified);
 	KUNIT_EXPECT_PTR_EQ(test, ave_mctf_qualified(AVE_FW_TEXT_CRC_T6040_26B123),
 			    m4pro);
+	KUNIT_EXPECT_EQ(test, t8140->stream, 12U);
+	KUNIT_EXPECT_TRUE(test, t8140->qualified);
+	KUNIT_EXPECT_PTR_EQ(test, ave_mctf_qualified(AVE_FW_TEXT_CRC_T8140_26B123),
+			    t8140);
 	KUNIT_EXPECT_EQ(test, ave_mctf_build_start(m4max, cmd, T26_START_BYTES,
 						   t.sess->mctf_iova, 16), -EOPNOTSUPP);
 
@@ -972,6 +979,9 @@ static void ave_mctf_26b123_chips(struct kunit *test)
 						   t.sess->mctf_iova, 16), 0);
 	KUNIT_EXPECT_MEMEQ(test, cmd, m4, T26_START_BYTES);
 	KUNIT_ASSERT_EQ(test, ave_mctf_build_start(m3p, cmd, T26_START_BYTES,
+						   t.sess->mctf_iova, 16), 0);
+	KUNIT_EXPECT_MEMEQ(test, cmd, m4, T26_START_BYTES);
+	KUNIT_ASSERT_EQ(test, ave_mctf_build_start(t8140, cmd, T26_START_BYTES,
 						   t.sess->mctf_iova, 16), 0);
 	KUNIT_EXPECT_MEMEQ(test, cmd, m4, T26_START_BYTES);
 

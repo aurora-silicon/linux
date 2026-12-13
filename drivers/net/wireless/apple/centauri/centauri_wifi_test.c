@@ -528,6 +528,57 @@ static void centauri_cqm_rssi_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, cqm_rssi_event(-70, U32_MAX, &last, -100), -1);
 }
 
+static atomic_t centauri_test_kick_runs;
+
+static void centauri_test_link_worker(struct work_struct *work)
+{
+	atomic_inc(&centauri_test_kick_runs);
+}
+
+static void centauri_wifi_unregister_quiesces_kick_test(struct kunit *test)
+{
+	struct centauri *c = kunit_kzalloc(test, sizeof(*c), GFP_KERNEL);
+	struct centauri_wifi *wifi = kzalloc(sizeof(*wifi), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, c);
+	KUNIT_ASSERT_NOT_NULL(test, wifi);
+	atomic_set(&centauri_test_kick_runs, 0);
+
+	wifi->control = c;
+	mutex_init(&wifi->lock);
+	mutex_init(&wifi->fwlog_lock);
+	skb_queue_head_init(&wifi->data_tx_queue);
+	skb_queue_head_init(&wifi->rx_gro_queue);
+	INIT_WORK(&wifi->scan_work, scan_worker);
+	INIT_WORK(&wifi->connect_work, connect_worker);
+	INIT_DELAYED_WORK(&wifi->link_work, centauri_test_link_worker);
+	wifi->connected = true;
+	/* Pairs with smp_load_acquire(&c->wifi) in centauri_wifi_kick(). */
+	smp_store_release(&c->wifi, wifi);
+
+	/* Connected and active: kick schedules link_work. */
+	centauri_wifi_kick(c);
+	flush_delayed_work(&wifi->link_work);
+	KUNIT_EXPECT_EQ(test, atomic_read(&centauri_test_kick_runs), 1);
+
+	/* Stopping prevents kick from arming link_work. */
+	WRITE_ONCE(wifi->stopping, true);
+	centauri_wifi_kick(c);
+	flush_delayed_work(&wifi->link_work);
+	KUNIT_EXPECT_EQ(test, atomic_read(&centauri_test_kick_runs), 1);
+
+	/* Unregister clears c->wifi, drains pending work, and frees wifi. */
+	WRITE_ONCE(wifi->stopping, false);
+	mod_delayed_work(system_percpu_wq, &wifi->link_work, 10 * HZ);
+	centauri_wifi_unregister(c);
+	KUNIT_EXPECT_NULL(test, READ_ONCE(c->wifi));
+
+	/* Post-unregister kicks and double-unregister are safe no-ops. */
+	centauri_wifi_kick(c);
+	centauri_wifi_unregister(c);
+	KUNIT_EXPECT_EQ(test, atomic_read(&centauri_test_kick_runs), 1);
+}
+
 static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE(centauri_station_stats_len_test),
 	KUNIT_CASE(centauri_connect_state_guards_test),
@@ -540,6 +591,7 @@ static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE(centauri_suspend_cancels_active_scan_test),
 	KUNIT_CASE(centauri_set_mac_state_test),
 	KUNIT_CASE(centauri_cqm_rssi_test),
+	KUNIT_CASE(centauri_wifi_unregister_quiesces_kick_test),
 	{}
 };
 
