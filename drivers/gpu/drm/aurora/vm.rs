@@ -375,19 +375,12 @@ pub(crate) struct ClassicComputePoolRefs {
     pub(crate) uma_slot: u32,
 }
 
-/// Device-lifetime TTB1-only Classic 27.2 compute UMA manager state.
-/// All client-visible TTB0 backing BOs live per-VM in `VmClassicComputeState`
-/// so two VMs never share physical compute pool pages.
-pub(crate) struct ClassicComputePool {
-    descriptor_fw: FwObj,
-    counter_fw: FwObj,
-    its_fw: FwObj,
-    uma_slot: u32,
-    submitted: AtomicU64,
-}
-
-/// Per-VM private Classic 27.2 compute TTB0 backing pages.
+/// The compute manager's cursors refer to the freelist in this VM. A new VM
+/// maps fresh pages at the same addresses and must start with fresh cursors.
 struct VmClassicComputeState {
+    manager: Arc<ClassicScsFw>,
+    its_fw: FwObj,
+    submitted: u64,
     /// The pool's pages, counted against the device memory budget as user BOs are.
     _charge: gem::MemReservation,
     pool: PinnedPages,
@@ -450,11 +443,11 @@ pub(crate) const fn classic_scs_ranges(k: usize, seeds: u32) -> [(u64, u64); 6] 
     ]
 }
 
-/// Encode a Classic compute UMA manager (`d`, its 0xa0 bytes) at `desc_va` for UMA slot
+/// Encode a Classic compute UMA manager (`d`, at least 0xa0 bytes) at `desc_va` for UMA slot
 /// `uma_slot`: its freelist at `state_gva` of `records`, `seeds` seeds, its page list at
 /// `list_gva` and their valid rows, its submission counter at `counter_va` (stock
 /// `compute_uma_manager_image`, g16/fw/buffer.rs:210-258). +0x00 names the manager itself, as
-/// drm/aurora's device-wide compute manager does (`create_classic_compute_pool`).
+/// the slot can outlive any work descriptor.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_classic_compute_uma_manager(
     d: &mut [u8],
@@ -483,17 +476,33 @@ pub(crate) fn encode_classic_compute_uma_manager(
     put_u32(d, 0x94, 2);
 }
 
-/// The firmware page of a Classic SCS unit's UMA manager: the manager at 0 and the submission
+/// The firmware page of a Classic UMA manager: the manager at 0 and the submission
 /// counter the host writes at +0x100, write-combined (stock `ComputeSlot::new_in`'s
 /// `uma_page`, g16/slots.rs:306-313). Firmware's UMA manager table may still name it once its
-/// VM is gone, until a later compute on its slot retires: `Firmware::classic_scs_bind` keeps
+/// VM is gone, until a later command on its slot retires: `ScsBinding` keeps
 /// it until then, as stock's `uma_lease` does (g16/slots.rs:101-105).
 pub(crate) struct ClassicScsFw {
     page: FwObj,
 }
 
-/// Where a Classic SCS unit's submission counter is in its manager page.
-const SCS_COUNTER_OFF: usize = 0x100;
+/// Offset of the submission counter in a Classic manager page.
+const UMA_COUNTER_OFF: usize = 0x100;
+
+/// The base pool always occupies slot 1. Its VM-local freelist and page list
+/// have fixed virtual addresses, but each manager needs its own counter.
+/// Clear the counter together with the manager, including its saved cursors.
+pub(crate) fn init_classic_base_manager(bytes: &mut [u8], va: u64) {
+    encode_classic_compute_uma_manager(
+        bytes,
+        va,
+        1,
+        C_STATE_GVA,
+        C_LIST_GVA,
+        va + UMA_COUNTER_OFF as u64,
+        UMA_SEEDS as u32,
+        crate::rt::classic::freelist_records(UMA_SEEDS as u32),
+    );
+}
 
 /// One Classic SCS-capable compute unit of a VM (stock `ComputeSlot::new_in` with
 /// `Placement::Scs`, g16/slots.rs:258-372): a UMA pool of the set's seeds with its freelist and
@@ -2271,53 +2280,7 @@ impl Vm {
         pb_pages_fw.clean_all();
     }
 
-    fn create_classic_compute_pool(fw: &Arc<Firmware>) -> Result<KBox<ClassicComputePool>> {
-        /* Write-combined, as stock g16 maps the compute UMA page and counter
-         * (g16/slots.rs:309-313, g16/resources.rs:294-296). */
-        let descriptor_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
-        let counter_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
-        let its_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
-        fw.sync_and_tlbi_fw();
-
-        let uma_slot: u32 = 1;
-        /* Initialize device-lifetime TTB1-only compute UMA manager descriptor once */
-        // SAFETY: `descriptor_fw.cpu` is a 16 KiB coherent DMA page.
-        unsafe {
-            let d = core::slice::from_raw_parts_mut(descriptor_fw.cpu, 0xa0);
-            d.fill(0);
-            put_u64(d, 0x00, descriptor_fw.gpu_va);
-            put_u32(d, 0x08, uma_slot);
-            put_u32(d, 0x10, 2);
-            put_u64(d, 0x14, C_STATE_GVA);
-            put_u32(d, 0x1c, 16384);
-            put_u32(d, 0x24, 8192);
-            put_u32(d, 0x2c, 8192);
-            put_u64(d, 0x30, C_LIST_GVA);
-            put_u32(d, 0x40, 4);
-            put_u32(d, 0x48, 128);
-            put_u64(d, 0x4c, counter_fw.gpu_va);
-            put_u32(d, 0x5c, 1); /* COMPUTE_EXCLUSION */
-            put_u32(d, 0x84, 1);
-            put_u32(d, 0x94, 2);
-        }
-        descriptor_fw.clean_range(0, 0x100);
-        counter_fw.clean_all();
-        its_fw.clean_all();
-
-        Ok(KBox::new(
-            ClassicComputePool {
-                descriptor_fw,
-                counter_fw,
-                its_fw,
-                uma_slot,
-                submitted: AtomicU64::new(0),
-            },
-            GFP_KERNEL,
-        )?)
-    }
-
-    /// Lazily create the device-lifetime TTB1 UMA manager (once per device) and private
-    /// per-VM Classic 27.2 compute TTB0 backing pages inside `[0x70_0400_0000..0x70_060c_0000)`.
+    /// Lazily create the Classic compute UMA manager and its private TTB0 backing pages.
     /// Every VM owns its own physical compute pool pages — zero cross-VM sharing. On the backlog
     /// worker: about 32 MiB allocated, zeroed and mapped, which a KICK never does
     /// (`classic_compute_ready`). Beyond stock's G16, which makes its pool, of the same size, in
@@ -2328,12 +2291,6 @@ impl Vm {
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         fw: &Arc<Firmware>,
     ) -> Result {
-        {
-            let mut guard = fw.classic_comp_pool.lock();
-            if guard.is_none() {
-                *guard = Some(Self::create_classic_compute_pool(fw)?);
-            }
-        }
         let mut st_guard = self.classic_compute_state.lock();
         if st_guard.is_some() {
             return Ok(());
@@ -2355,13 +2312,27 @@ impl Vm {
 
         /* Write-combined, as stock g16's per-VM objects (g16/object.rs:695-885). */
         let aux_fw = fw.alloc_fw_obj_wc_nosync(COMPUTE_AUX_BYTES, true)?;
+        let page = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
+        let its_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
         fw.sync_and_tlbi_fw();
+        // SAFETY: this new coherent page is private until the first submission.
+        unsafe {
+            init_classic_base_manager(
+                core::slice::from_raw_parts_mut(page.cpu, UMA_COUNTER_OFF + 8),
+                page.gpu_va,
+            );
+        }
+        page.clean_range(0, 0x200);
+        its_fw.clean_all();
         aux_fw.clean_all();
 
         /* Box the backing objects before mapping them, so nothing can fail between the
          * mapping and handing ownership to this VM. */
         let state = KBox::new(
             VmClassicComputeState {
+                manager: Arc::new(ClassicScsFw { page }, GFP_KERNEL)?,
+                its_fw,
+                submitted: 0,
                 _charge: charge,
                 pool,
                 pool_state,
@@ -2408,37 +2379,37 @@ impl Vm {
         self.classic_compute_mapped.load(Ordering::Acquire)
     }
 
-    /// Monotonically advance the Classic 27.2 compute UMA submission counter by 1 right
-    /// before publication, returning its retained wire references (using this VM's private `aux_fw`).
+    /// Publish this VM's next submission count and lease the matching manager page.
     pub(crate) fn commit_classic_compute_pool(
         &self,
-        fw: &Arc<Firmware>,
-    ) -> Result<ClassicComputePoolRefs> {
-        let aux_fw_va = {
-            let st_guard = self.classic_compute_state.lock();
-            st_guard.as_ref().ok_or(ENODEV)?.aux_fw.gpu_va
-        };
-        let guard = fw.classic_comp_pool.lock();
-        let p = guard.as_ref().ok_or(ENODEV)?;
-        let sub = p.submitted.fetch_add(1, Ordering::Relaxed) + 1;
-        /* Write-combined: ordered with the work by the kick's barrier before it publishes, as
-         * stock's counter (g16/engine.rs:3642-3658). */
-        // SAFETY: `counter_fw.cpu` is a 16 KiB page, serialized by `fw.classic_comp_pool`.
+    ) -> Result<(ClassicComputePoolRefs, Arc<ClassicScsFw>)> {
+        let mut guard = self.classic_compute_state.lock();
+        let p = (*guard).as_mut().ok_or(ENODEV)?;
+        p.submitted = p.submitted.wrapping_add(1);
+        let page = &p.manager.page;
+        // SAFETY: the counter is inside the page, serialized by this lock. The
+        // kick orders this write with the work before publishing either.
         unsafe {
-            core::ptr::write_volatile(p.counter_fw.cpu.cast::<u64>(), sub.to_le());
+            core::ptr::write_volatile(
+                page.cpu.add(UMA_COUNTER_OFF).cast::<u64>(),
+                p.submitted.to_le(),
+            );
         }
-        Ok(ClassicComputePoolRefs {
-            pool_state_gva: C_STATE_GVA,
-            page_list_gva: C_LIST_GVA,
-            preempt_gva: C_PREEMPT_GVA,
-            aux_gva: C_AUX_GVA,
-            context_store_gva: C_CTX_STORE_GVA,
-            aux_fw: aux_fw_va,
-            descriptor_fw: p.descriptor_fw.gpu_va,
-            counter_fw: p.counter_fw.gpu_va,
-            its_fw: p.its_fw.gpu_va,
-            uma_slot: p.uma_slot,
-        })
+        Ok((
+            ClassicComputePoolRefs {
+                pool_state_gva: C_STATE_GVA,
+                page_list_gva: C_LIST_GVA,
+                preempt_gva: C_PREEMPT_GVA,
+                aux_gva: C_AUX_GVA,
+                context_store_gva: C_CTX_STORE_GVA,
+                aux_fw: p.aux_fw.gpu_va,
+                descriptor_fw: page.gpu_va,
+                counter_fw: page.gpu_va + UMA_COUNTER_OFF as u64,
+                its_fw: p.its_fw.gpu_va,
+                uma_slot: 1,
+            },
+            p.manager.clone(),
+        ))
     }
 
     /// The seeds of the VM's Classic SCS-capable pools once made and mapped
@@ -2507,7 +2478,7 @@ impl Vm {
                     1 + k as u32,
                     state_gva,
                     list_gva,
-                    page.gpu_va + SCS_COUNTER_OFF as u64,
+                    page.gpu_va + UMA_COUNTER_OFF as u64,
                     seeds,
                     classic::freelist_records(seeds),
                 );
@@ -2599,7 +2570,7 @@ impl Vm {
         // SAFETY: the counter lies inside the manager page, written only under this lock.
         unsafe {
             core::ptr::write_volatile(
-                u.fw.page.cpu.add(SCS_COUNTER_OFF).cast::<u64>(),
+                u.fw.page.cpu.add(UMA_COUNTER_OFF).cast::<u64>(),
                 u.submitted.to_le(),
             );
         }
@@ -2614,7 +2585,7 @@ impl Vm {
                 context_store_gva: ctx_gva,
                 aux_fw: u.aux_fw.gpu_va,
                 descriptor_fw: u.fw.page.gpu_va,
-                counter_fw: u.fw.page.gpu_va + SCS_COUNTER_OFF as u64,
+                counter_fw: u.fw.page.gpu_va + UMA_COUNTER_OFF as u64,
                 its_fw: u.its_fw.gpu_va,
                 uma_slot: 1 + k as u32,
             },
@@ -2789,7 +2760,7 @@ impl Vm {
                 33 + param,
                 state_gva,
                 list_gva,
-                set.fw.page.gpu_va + SCS_COUNTER_OFF as u64,
+                set.fw.page.gpu_va + UMA_COUNTER_OFF as u64,
                 set.seeds,
                 classic::freelist_records(set.seeds),
             );
@@ -3331,7 +3302,7 @@ impl Vm {
                 let prev = s.submitted;
                 s.submitted = prev + 2;
                 // SAFETY: the counter lies inside the manager page.
-                (prev, unsafe { s.fw.page.cpu.add(SCS_COUNTER_OFF) })
+                (prev, unsafe { s.fw.page.cpu.add(UMA_COUNTER_OFF) })
             }
             None => (
                 rp.uma_submitted.fetch_add(2, Ordering::Relaxed),
