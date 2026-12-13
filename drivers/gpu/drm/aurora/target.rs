@@ -430,6 +430,28 @@ impl GrownObj {
         )
     }
 
+    /// M5: reserve the guarded extension in this VM's window alongside
+    /// mesh storage and grown targets. Only this VM maps the blocks.
+    pub(crate) fn new_m5_blocks(
+        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
+        fw: &Arc<Firmware>,
+        vm: &Vm,
+        blocks: usize,
+        blk: usize,
+        stride: u64,
+    ) -> Result<Self> {
+        let bytes = blocks.checked_mul(blk).ok_or(ENOMEM)? as u64;
+        Self::alloc(
+            ddev,
+            fw,
+            vm,
+            VaFrom::Window,
+            bytes,
+            false,
+            Place::Blocks { blk, stride },
+        )
+    }
+
     /// M5: the TA mesh rendering buffer of a render graph's task-stage renders, `bytes` mapped
     /// read-write in `vm`'s own window on a `MESH_STORAGE_CHUNK` boundary, the unit its register
     /// counts (stock `mesh_storage_register`, g17/queue/render/memory.rs:752-768, which maps it

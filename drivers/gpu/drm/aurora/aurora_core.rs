@@ -4102,6 +4102,51 @@ mod tests {
     }
 
     #[test]
+    fn test_m5_idle_growth() {
+        assert!(cmd::m5_idle_inventory([48, 48, 0, 0]));
+        assert!(cmd::m5_idle_inventory([17, 17, 200, 0]));
+        for invalid in [
+            [48, 47, 0, 0],
+            [48, 48, 0, 1],
+            [48, 48, 1, 0],
+            [48, 48, 231, 0],
+            [231, 231, 183, 0],
+        ] {
+            assert!(!cmd::m5_idle_inventory(invalid));
+        }
+        let mut pb: KVVec<u8> = ok!(KVVec::with_capacity(0xc000, GFP_KERNEL));
+        ok!(pb.resize(0xc000, 0, GFP_KERNEL));
+        let (h, list) = pb.split_at_mut(0x8000);
+        let rd = |b: &[u8], o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+        for (extra, read, n, total) in [(Some(0x11_0000_0000), 200, 77usize, 46), (None, 0, 48, 48)]
+        {
+            let (cursor, pages) = cmd::m5_idle_heap(h, 0x10_03c0_0000, extra, read, |i, page| {
+                abi::put_u32(list, i * 4, page)
+            });
+            assert_eq!((cursor, pages), (total, n as u32 * 16));
+            assert_eq!(
+                [rd(h, 0x34), rd(h, 0x3c), rd(h, 0x40), rd(h, 0x54)],
+                [pages, total, read as u32, pages - 1]
+            );
+            for i in 0..231 {
+                let first = if i < 48 {
+                    0x780 + i * 17
+                } else if i < n {
+                    0x20000 + (i - 48) * 17
+                } else {
+                    0
+                };
+                assert_eq!(rd(h, 0x4000 + (read + i) % 231 * 8), first as u32);
+                if i < n {
+                    for p in 0..16 {
+                        assert_eq!(rd(list, (i * 16 + p) * 4), (first + p) as u32);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn test_pb_page_list_reseed() {
         for is_m5 in [false, true] {
             let total: usize = if is_m5 { 0xc000 } else { 0x48000 };

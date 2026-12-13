@@ -2238,7 +2238,7 @@ pub(crate) const M5_PB_CAPACITY: usize = 231;
 /// a third of the capacity as stock sets it (`Layout::m5`). Above the heap's blocks, as on stock.
 pub(crate) const M5_PB_NORMAL_BLOCKS: usize = M5_PB_CAPACITY / 3;
 /// 32 KiB pages of one M5 tiler heap block.
-const M5_PB_BLOCK_PAGES: usize = 16;
+pub(crate) const M5_PB_BLOCK_PAGES: usize = 16;
 const _: () = {
     let (pages_off, page_bytes, pages_per_blk) = sksm_pb_page_list_geometry(true);
     assert!(pages_per_blk == M5_PB_BLOCK_PAGES && M5_PB_BLOCK_PAGES * 0x8000 == 0x80000);
@@ -2270,6 +2270,56 @@ const G17P_PB_BLOCK_PAGES: usize = 4;
 #[inline]
 fn get_u32(buf: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+/// A drained M5 graph with every primary block accounted for. Never
+/// append to a partially consumed inventory or one being reset.
+pub(crate) fn m5_idle_inventory([total, committed, read, reset]: [u32; 4]) -> bool {
+    let slots = M5_PB_CAPACITY as u32;
+    reset == 0
+        && total == committed
+        && total < slots
+        && read < slots
+        && (total + slots - read) % slots == M5_TVB_BLOCKS as u32
+}
+
+/// Rebuild only the idle heap fields. All addresses come from pinned
+/// backing. Emit the page list separately as the client can access it.
+/// The caller publishes total then committed after cleaning both lists.
+pub(crate) fn m5_idle_heap(
+    header: &mut [u8],
+    primary: u64,
+    extra: Option<u64>,
+    read: usize,
+    mut page: impl FnMut(usize, u32),
+) -> (u32, u32) {
+    // Each block is followed by one unmapped guard page.
+    const STRIDE: u64 = (M5_PB_BLOCK_PAGES as u64 + 1) * 0x8000;
+    let n = if extra.is_some() {
+        M5_PB_NORMAL_BLOCKS
+    } else {
+        M5_TVB_BLOCKS
+    };
+    let pages = (n * M5_PB_BLOCK_PAGES) as u32;
+    let total = ((read + n) % M5_PB_CAPACITY) as u32;
+    header[0x4000..0x4000 + M5_PB_CAPACITY * 8].fill(0);
+    for i in 0..n {
+        let va = if i < M5_TVB_BLOCKS {
+            primary + i as u64 * STRIDE
+        } else {
+            extra.unwrap_or_default() + (i - M5_TVB_BLOCKS) as u64 * STRIDE
+        };
+        let first = (compact_va(va) / 0x8000) as u32;
+        put_u32(header, 0x4000 + (read + i) % M5_PB_CAPACITY * 8, first);
+        for p in 0..M5_PB_BLOCK_PAGES {
+            page(i * M5_PB_BLOCK_PAGES + p, first + p as u32);
+        }
+    }
+    put_u32(header, 0x34, pages);
+    put_u32(header, 0x3c, total);
+    put_u32(header, 0x40, read as u32);
+    put_u32(header, 0x54, pages - 1);
+    (total, pages)
 }
 
 /// What `encode_sksm_pb_growth` wrote: the inventory cursor the caller publishes in the PB
