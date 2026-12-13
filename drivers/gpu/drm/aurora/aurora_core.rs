@@ -13755,6 +13755,40 @@ mod tests {
         assert!(!fw_agg_err.adopt(&agg_live, 7));
         assert!(!fw_agg_err.has_pending());
         s1.abort_all(EIO);
+
+        /* G17P compute MCache range encoding & KickEntry binding (stock g17/fw/kick.rs). */
+        let mut cdesc = ok!(alloc_buf(0x1000, 0));
+        let mcnt = ok!(cmd::write_sksm_compute_mcache_g17p(
+            cdesc.as_mut_slice(),
+            6,
+            &[(0x10_0000_0000, 0x10_0400_0000)],
+        ));
+        assert_eq!(mcnt, 1);
+        let w_start = u64::from_le_bytes(ok!(
+            cdesc[cmd::G17P_MCACHE_OFFSET..cmd::G17P_MCACHE_OFFSET + 8].try_into()
+        ));
+        let w_end = u64::from_le_bytes(ok!(
+            cdesc[cmd::G17P_MCACHE_OFFSET + 8..cmd::G17P_MCACHE_OFFSET + 16].try_into()
+        ));
+        assert_eq!(
+            w_start,
+            (0x10_0000_0000u64 / 0x80) | (6u64 << 41) | (0x118u64 << 47)
+        );
+        assert_eq!(
+            w_end,
+            (0x10_0400_0000u64 / 0x80) | (1u64 << 41) | (1u64 << 43)
+        );
+        let mut ke = [0u8; 0x200];
+        let mva = 0x71_0008_0000u64 + cmd::G17P_MCACHE_OFFSET as u64;
+        cmd::set_sksm_kick_entry_mcache(&mut ke, mva, mcnt);
+        assert_eq!(
+            u64::from_le_bytes(ok!(ke[0..8].try_into())) & (1u64 << 58),
+            1u64 << 58
+        );
+        assert_eq!(
+            u64::from_le_bytes(ok!(ke[8..16].try_into())),
+            (mva >> 5) << 6
+        );
         let value = |v: &[(u32, u64)], r: u32| v.iter().find(|&&(x, _)| x == r).map(|&(_, x)| x);
         for (r, want) in [
             (0x1a099, 0x10_0040_0080),

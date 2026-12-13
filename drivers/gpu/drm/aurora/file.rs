@@ -347,9 +347,14 @@ impl AuroraFile {
                     );
         }
         /* Split passes can depend on attachments even on a single M5 render pair. */
-        if crate::ring::RenderLimits::of(reg.spec).attachments {
+        let render_limits = crate::ring::RenderLimits::of(reg.spec);
+        if render_limits.attachments {
             args.feat_compat |=
                 u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_RENDER_ATTACHMENTS);
+        }
+        if render_limits.compute_attachments {
+            args.feat_compat |=
+                u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_ATTACHMENTS);
         }
         /* Where kicks wait in firmware for other queues' compute, which then needs the flush. */
         if reg.spec.compute_visible_completion() {

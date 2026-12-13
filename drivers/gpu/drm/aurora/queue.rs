@@ -10370,17 +10370,27 @@ impl Queue {
                             };
 
                             // SAFETY: `desc_off + 0x1000 <= descriptors.size`.
-                            unsafe {
+                            let mcache_count = unsafe {
                                 let dst = core::slice::from_raw_parts_mut(
                                     sc.descriptors.cpu.add(desc_off),
                                     0x1000,
                                 );
                                 if is_m5 {
                                     cmd::encode_sksm_compute_m5(dst, &cargs);
+                                    None
                                 } else {
                                     cmd::encode_sksm_compute_g17p(dst, &cargs);
+                                    if cmd.attachments.count != 0 {
+                                        cmd::write_sksm_compute_mcache_g17p(
+                                            dst,
+                                            self.vm.asid(),
+                                            &cmd.attachments.ranges[..cmd.attachments.count],
+                                        )
+                                    } else {
+                                        None
+                                    }
                                 }
-                            }
+                            };
                             /* Ordered by the publish below, as stock edits its descriptor in
                              * place (g17/queue/compute.rs:3497-3499). */
 
@@ -10422,6 +10432,13 @@ impl Queue {
                                     matrix_ops,
                                     cmd.compute_ray.scratch(),
                                 );
+                                if let Some(count) = mcache_count {
+                                    cmd::set_sksm_kick_entry_mcache(
+                                        ke,
+                                        desc_low_va + cmd::G17P_MCACHE_OFFSET as u64,
+                                        count,
+                                    );
+                                }
                             }
 
                             /* Write QueueConfig (only when needed) & Announce/Notification records */

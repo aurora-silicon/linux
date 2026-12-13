@@ -101,6 +101,9 @@ pub(crate) struct RenderLimits {
     /// Render packets take `DRM_AURORA_SUB_ATTACHMENTS` (`DRM_AURORA_FEAT_RENDER_ATTACHMENTS`):
     /// M5 orders overlapping passes and Classic forwards the ranges to firmware.
     pub(crate) attachments: bool,
+    /// G17P HAL200 compute packets take `DRM_AURORA_SUB_ATTACHMENTS` for the hardware MCache
+    /// write table (`DRM_AURORA_FEAT_COMPUTE_ATTACHMENTS`, up to 16 ranges).
+    pub(crate) compute_attachments: bool,
     pub(crate) render_prior: bool,
     /// The command set compute packets' `DRM_AURORA_SUB_RAY_QUERY` is checked for
     /// (`DRM_AURORA_FEAT_COMPUTE_RAY_QUERY`); [`rt::Tier::None`] refuses it.
@@ -133,6 +136,7 @@ impl RenderLimits {
             render_flags,
             compute_flags,
             attachments: spec.is_m5_family() || spec.is_classic(),
+            compute_attachments: !spec.is_classic() && !spec.is_m5_family(),
             render_prior: spec.render_pairs() > 1,
             ray: rt_tier(spec),
             render_ray: render_ray(spec),
@@ -204,6 +208,7 @@ impl RenderLimits {
         render_flags: RENDER_FLAGS | M5_RENDER_FLAGS,
         compute_flags: M5_COMPUTE_FLAGS,
         attachments: true,
+        compute_attachments: false,
         render_prior: true,
         ray: rt::Tier::None,
         render_ray: false,
@@ -581,15 +586,32 @@ pub(crate) fn decode_packet(
                 out.has_resources = true;
             }
             uapi::drm_aurora_sub_type_DRM_AURORA_SUB_ATTACHMENTS => {
-                if u32::from(hdr.type_) != uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER
-                    || !limits.attachments
-                {
+                let is_compute =
+                    u32::from(hdr.type_) == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE;
+                let allowed = if is_compute {
+                    limits.compute_attachments
+                } else {
+                    limits.attachments
+                };
+                if !allowed {
                     return Err(EOPNOTSUPP);
                 }
                 if out.attachments.count != 0 {
                     return Err(EINVAL);
                 }
+                if is_compute && usize::from(sub.count) > crate::cmd::G17P_MCACHE_MAX_RANGES {
+                    return Err(EINVAL);
+                }
                 out.attachments = decode_attachments(pkt, pay_off, pay_len, sub.count)?;
+                if is_compute {
+                    for &(start, end) in &out.attachments.ranges[..out.attachments.count] {
+                        let sl = start / 0x80;
+                        let el = end.div_ceil(0x80);
+                        if el >= (1u64 << 41) || el - sl > u64::from(u32::MAX) {
+                            return Err(EINVAL);
+                        }
+                    }
+                }
             }
             uapi::drm_aurora_sub_type_DRM_AURORA_SUB_RAY_QUERY => {
                 let compute =

@@ -405,6 +405,59 @@ pub(crate) fn encode_sksm_compute_g17p(d: &mut [u8], a: &SksmComputeArgs) {
     d[0xfd3] = a.context_generation;
 }
 
+/// Inline MCache range table offset inside a G17P HAL200 ComputeDescriptor
+/// (`RegisterArray` at `+0x040`, `mcache` field at `+0x600`, stock g17/fw/kick.rs:272,467).
+pub(crate) const G17P_MCACHE_OFFSET: usize = 0x040 + 0x600;
+/// Maximum inline MCache write ranges per G17P compute kick (stock `MCACHE_INLINE_RANGES`).
+pub(crate) const G17P_MCACHE_MAX_RANGES: usize = 16;
+
+/// Encode G17P compute MCache write ranges into `desc[G17P_MCACHE_OFFSET..]` (16 bytes each),
+/// matching stock `McacheRange::new` (`McacheClass::Attachment = 1`, g17/fw/kick.rs:234-251).
+pub(crate) fn write_sksm_compute_mcache_g17p(
+    desc: &mut [u8],
+    context_id: u32,
+    ranges: &[(u64, u64)],
+) -> Option<u8> {
+    if ranges.is_empty() || ranges.len() > G17P_MCACHE_MAX_RANGES || context_id > 63 {
+        return None;
+    }
+    let mut written = 0usize;
+    for &(va, end) in ranges {
+        if end <= va {
+            return None;
+        }
+        let start_line = va / 0x80;
+        let end_line = end.div_ceil(0x80);
+        if end_line >= (1u64 << 41) || end_line - start_line > u64::from(u32::MAX) {
+            return None;
+        }
+        let start_word = start_line | (u64::from(context_id) << 41) | (0x118u64 << 47);
+        let end_word = end_line | (1u64 << 41) | (1u64 << 43);
+        let off = G17P_MCACHE_OFFSET + written * 0x10;
+        put_u64(desc, off, start_word);
+        put_u64(desc, off + 8, end_word);
+        written += 1;
+    }
+    u8::try_from(written).ok()
+}
+
+/// Bind a G17P inline MCache table (`mcache_va`, `count` in `1..=16`) into an encoded
+/// `KickEntry` (header bit 58 + offset `+0x008`, stock g17/fw/kick.rs:358-361,473,507-513).
+pub(crate) fn set_sksm_kick_entry_mcache(dst: &mut [u8], mcache_va: u64, count: u8) {
+    if count == 0 || usize::from(count) > G17P_MCACHE_MAX_RANGES || (mcache_va & 0x1f) != 0 {
+        return;
+    }
+    let header = u64::from_le_bytes([
+        dst[0], dst[1], dst[2], dst[3], dst[4], dst[5], dst[6], dst[7],
+    ]);
+    put_u64(dst, 0x000, header | (1u64 << 58));
+    put_u64(
+        dst,
+        0x008,
+        ((mcache_va >> 5) << 6) | (u64::from(count - 1) << 54),
+    );
+}
+
 /// Encode wire-exact M5 HAL300 ComputeDescriptor (0x1000-byte prefix).
 ///
 /// A dispatch with ray-query scratch writes `0x017e1 = 1` first and `0x017d9 = 1` before

@@ -134,6 +134,10 @@ enum drm_aurora_cap_flags {
  * earlier render on this queue, as a compute packet does. Tiling still
  * waits for the previous fragment on its own pair. Only the other pair
  * may skip newer work, and overlapping attachment writes remain ordered.
+ *
+ * DRM_AURORA_FEAT_COMPUTE_ATTACHMENTS: HAL200: DRM_AURORA_PKT_COMPUTE packets
+ * accept one DRM_AURORA_SUB_ATTACHMENTS sub-block (up to 16 write ranges)
+ * forwarded into the hardware MCache write table.
  */
 enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_COMPUTE_RESOURCES		= 1ULL << 0,
@@ -151,6 +155,7 @@ enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_COMPUTE_RENDER_PRIOR		= 1ULL << 13,
 	DRM_AURORA_FEAT_COMPUTE_TI_SPILL_LAUNCH		= 1ULL << 14,
 	DRM_AURORA_FEAT_EXACT_RENDER_PRIOR		= 1ULL << 15,
+	DRM_AURORA_FEAT_COMPUTE_ATTACHMENTS		= 1ULL << 16,
 };
 
 enum drm_aurora_sched_tier {
