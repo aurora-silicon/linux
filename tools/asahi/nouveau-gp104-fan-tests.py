@@ -30,7 +30,12 @@ MUTATIONS = {
     "ignore-duty-loss": ("if (duty >= fan->floor)", "if (true)"),
     "ignore-manual-stall": ("fan->floor > fan->stop_duty || ", ""),
     "delay-spin-check": ("if (percent > fan->stop_duty)", "if (false)"),
-    "ignore-hot-stall": ("temp >= READ_ONCE(fan->spin_temp) || ", ""),
+    "ignore-spin-stall": ("READ_ONCE(fan->spin_stalled) ||", ""),
+    "ignore-pivot-stall": ("temp >= READ_ONCE(fan->pivot_temp)", "false"),
+    "clear-stall-on-cool": (
+        "} else if (temp >= 0) {\n\t\tfan->spin_waiting = false;",
+        "} else if (temp >= 0) {\n\t\tfan->spin_waiting = false;\n\t\tWRITE_ONCE(fan->base.spin_stalled, false);",
+    ),
     "ignore-feedback-regression": ("timestamp < fan->timestamp", "false"),
     "ignore-cooler-set": (
         "ret = gp102_fan_rpc(fan, GP102_FAN_COOLER_SET, fan->cooler, 80, false);",
@@ -156,8 +161,10 @@ struct nvkm_bios {
 struct bit_entry { u16 offset, length; u8 version; };
 struct dcb_gpio_func { u8 line, log[2]; };
 struct nvkm_memory { u8 bytes[0x13000]; bool mapped, dirty; };
+struct nvkm_therm;
 struct nvkm_device {
 	struct nvkm_pmu *pmu;
+	struct nvkm_therm *therm;
 	u16 chipset;
 	u32 crystal;
 	struct nvkm_bios *bios;
@@ -178,8 +185,15 @@ static struct {
 	unsigned int calls, loads, updates, policy_sets, fail_call, reply_ms;
 	bool enabled, timeout, bad_task, missing_time, lost, lost_after_reply;
 	u32 timestamp, rpm, pwm;
+	int temp;
 	u8 type;
 } mock;
+
+static int nvkm_therm_temp_get(struct nvkm_therm *therm)
+{
+	assert(therm == device.therm);
+	return mock.temp;
+}
 
 static void cancel_delayed_work_sync(struct delayed_work *w)
 {
@@ -244,7 +258,6 @@ static int nvkm_pmu_rpc(struct nvkm_pmu *, u8, void *, u16);
 
 HWMON_MOCKS = r"""
 enum { DRM_SWITCH_POWER_ON = 1, NVKM_THERM_ATTR_FAN_MODE, hwmon_pwm_input, hwmon_pwm_enable };
-struct nvkm_therm;
 struct nvkm_therm_func { bool (*fan_degraded)(struct nvkm_therm *); };
 struct nvkm_therm {
 	struct { struct nvkm_device *device; } subdev;
@@ -344,7 +357,9 @@ static void fixture(void)
 	};
 	pmu = (struct nvkm_pmu){ .subdev.device = &device };
 	device.pmu = &pmu;
-	mock = (typeof(mock)){ .enabled = true, .timestamp = 1, .rpm = 840, .pwm = 16384, .type = 2 };
+	mock = (typeof(mock)){
+		.enabled = true, .timestamp = 1, .rpm = 840, .pwm = 16384, .temp = 45, .type = 2,
+	};
 	crc_mismatch = false;
 	jiffies = 1;
 
@@ -389,7 +404,7 @@ static void test_encode(void)
 	fixture();
 	assert(!gp102_fan_config(&device, &fan, policy));
 	assert(fan.stop_duty == 25 && fan.pivot_duty == 50);
-	assert(fan.base.spin_temp == 37); /* 32 + 240 / 50, rounded up */
+	assert(fan.base.spin_temp == 37 && fan.base.pivot_temp == 64); /* 32 + 240 / 50, rounded up */
 	assert(cs[0] == 2 && cs[6] && cs[7] == 4 && cs[8] == 13);
 	assert(get_unaligned_le32(cs + 0x0c) == 320 && get_unaligned_le32(cs + 0x10) == 3200);
 	assert(get_unaligned_le32(cs + 0x14) == 16384 && get_unaligned_le32(cs + 0x1c) == 1500);
@@ -624,12 +639,13 @@ static void test_hwmon(void)
 	long val = -1;
 
 	fixture();
+	device.therm = &therm;
 	assert(!nouveau_pwm_read(&hw, hwmon_pwm_input, 0, &val) && val == 77);
 	/* Shift the synthetic RPM curve by 12 C. Keep its 50 RPM/C slope. */
 	for (int i = 0; i < 3; i++)
 		put_unaligned_le16((44 + 32 * i) * 32, bios.data + 0xb5 + 0x15 + i * 4);
 	assert(!start());
-	assert(pmu.fan->spin_temp == 49);
+	assert(pmu.fan->spin_temp == 49 && pmu.fan->pivot_temp == 76);
 	assert(!nouveau_pwm_read(&hw, hwmon_pwm_enable, 0, &val) && val == 2);
 	assert(!nouveau_pwm_read(&hw, hwmon_pwm_input, 0, &val) && val == 25);
 	assert(gp100_therm_fan_sense(&therm) == 840);
@@ -653,10 +669,49 @@ static void test_hwmon(void)
 	mock.pwm = 23593; /* 36% in automatic, below the running pivot */
 	mock.timestamp++;
 	mock.rpm = 0;
+	mock.temp = 48;
 	poll_once();
 	assert(gp100_therm_fan_sense(&therm) == 0 && !gp100_clk_therm_fault(&therm, 48, 83));
-	assert(gp100_clk_therm_fault(&therm, 49, 83));
+	/* Below pivot_temp, zero RPM gets a bounded spin-up window. */
+	assert(!gp100_clk_therm_fault(&therm, 49, 83));
+	assert(gp100_clk_therm_fault(&therm, 76, 83)); /* pivot_temp fails immediately */
 	assert(gp100_clk_therm_fault(&therm, -ENODEV, 83));
+	/* Cold-start warm-up crosses spin_temp: grace absorbs spin-up < 4 s, then latches stall. */
+	mock.temp = 55;
+	mock.timestamp++;
+	poll_once();
+	assert(fan.spin_waiting && !pmu.fan->spin_stalled && !gp100_clk_therm_fault(&therm, 55, 83));
+	/* Sensor error during spin-up must not reset the timer. */
+	mock.temp = -ENODEV;
+	mock.timestamp++;
+	jiffies += 2 * HZ;
+	poll_once();
+	assert(fan.spin_waiting && !pmu.fan->spin_stalled);
+	/* Reaching 4 s continuous zero RPM at >= spin_temp latches stall. */
+	mock.temp = 55;
+	mock.timestamp++;
+	jiffies += 2 * HZ;
+	poll_once();
+	assert(pmu.fan->spin_stalled && gp100_clk_therm_fault(&therm, 55, 83));
+	/* Cooling below spin_temp keeps stall latched (prevents sawtooth) until rpm > 0. */
+	mock.temp = 48;
+	mock.timestamp++;
+	jiffies += HZ / 5;
+	poll_once();
+	assert(pmu.fan->spin_stalled && gp100_clk_therm_fault(&therm, 48, 83));
+	/* Observed rotation clears the latched stall cleanly. */
+	mock.rpm = 600;
+	mock.timestamp++;
+	jiffies += HZ / 5;
+	poll_once();
+	assert(!pmu.fan->spin_stalled && !fan.spin_waiting && !gp100_clk_therm_fault(&therm, 48, 83));
+	/* Return to cool zero-RPM idle for commanded-floor checks below. */
+	mock.rpm = 0;
+	mock.temp = 48;
+	mock.timestamp++;
+	jiffies += HZ / 5;
+	poll_once();
+	assert(!gp100_clk_therm_fault(&therm, 48, 83));
 	assert(!control(true, 1));
 	for (int i = 0; i <= 10; i++) {
 		/* Automatic stop floor, above it, then above the running pivot. */
@@ -667,7 +722,7 @@ static void test_hwmon(void)
 		jiffies += HZ / 5;
 		poll_once();
 		assert(!pmu.fan->fault && !pmu.fan->rpm);
-		assert(gp100_clk_therm_fault(&therm, 60, 83));
+		assert(gp100_clk_therm_fault(&therm, 76, 83));
 		assert(gp100_clk_therm_fault(&therm, 48, 83) == (i != 0));
 	}
 	assert(!control(true, 2));
@@ -684,8 +739,29 @@ static void test_hwmon(void)
 	assert(gp100_therm_fan_sense(&therm) == -EIO && gp100_clk_therm_fault(&therm, 48, 83));
 	gp102_fan_stop(&fan);
 
+	/* Jiffies wraparound across ULONG_MAX during the 4 s spin-up grace window. */
+	fixture();
+	device.therm = &therm;
+	jiffies = ULONG_MAX - 2 * HZ;
+	assert(!start());
+	mock.rpm = 0;
+	mock.temp = 55;
+	mock.timestamp++;
+	poll_once();
+	assert(fan.spin_waiting && !pmu.fan->spin_stalled);
+	jiffies += 3 * HZ; /* wraps past 0, still < 4 s */
+	mock.timestamp++;
+	poll_once();
+	assert(fan.spin_waiting && !pmu.fan->spin_stalled);
+	jiffies += HZ; /* exactly 4 s across wrap */
+	mock.timestamp++;
+	poll_once();
+	assert(pmu.fan->spin_stalled && gp100_clk_therm_fault(&therm, 55, 83));
+	gp102_fan_stop(&fan);
+
 	/* The controller acknowledges each write but duty stays at 25%. */
 	fixture();
+	device.therm = &therm;
 	jiffies = ULONG_MAX - 900;
 	assert(!start() && !control(true, 1) && !control(false, 85));
 	for (int i = 0; i <= 5; i++) {

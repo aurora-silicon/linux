@@ -57,7 +57,9 @@ nvkm_therm_fan_degraded(struct nvkm_therm *therm, int temp)
 		if (nvkm_pmu_fan_stale(fan) || temp < 0)
 			return true;
 		return !READ_ONCE(fan->rpm) &&
-		       (temp >= READ_ONCE(fan->spin_temp) || READ_ONCE(fan->spin_required));
+		       (READ_ONCE(fan->spin_required) ||
+			READ_ONCE(fan->spin_stalled) ||
+			temp >= READ_ONCE(fan->pivot_temp));
 	}
 	return therm->func->fan_degraded(therm);
 }

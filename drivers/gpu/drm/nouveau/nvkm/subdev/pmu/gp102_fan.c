@@ -10,12 +10,14 @@
 #include <subdev/bar.h>
 #include <subdev/bios/bit.h>
 #include <subdev/gpio.h>
+#include <subdev/therm.h>
 #include <nvfw/pmu.h>
 
 #define GP102_FAN_COOLER_SET	0x10650
 #define GP102_FAN_POLICY_SET	0x11060
 #define GP102_FAN_COOLER_GET	0x12280
 #define GP102_FAN_PERIOD_MS	200
+#define GP102_FAN_SPIN_GRACE_MS	4000
 
 static const u8 *
 gp102_fan_table(struct nvkm_bios *bios, u32 ptr, u8 header, u8 stride)
@@ -74,6 +76,7 @@ gp102_fan_config(struct nvkm_device *device, struct gp102_fan *fan, u8 *policy)
 		return -EOPNOTSUPP;
 	rise = DIV_ROUND_UP((pivot - stop) * spin_rpm, rpm);
 	WRITE_ONCE(fan->base.spin_temp, DIV_ROUND_UP(stop + rise, 32));
+	WRITE_ONCE(fan->base.pivot_temp, DIV_ROUND_UP(pivot, 32));
 	fan->stop_duty = p[0x11];
 	fan->pivot_duty = p[0x12];
 	return 0;
@@ -201,10 +204,11 @@ gp102_fan_sample(struct gp102_fan *fan)
 	u8 group[64] __aligned(4) = {};
 	const u8 *slot = group + 16;
 	unsigned long requested;
+	struct nvkm_therm *therm = fan->pmu->subdev.device->therm;
 	u64 timestamp;
 	u32 rpm, pwm;
 	u8 duty;
-	int ret;
+	int temp, ret;
 
 	gp102_fan_group(group, 0x16);
 	/*
@@ -255,10 +259,26 @@ gp102_fan_sample(struct gp102_fan *fan)
 
 	/*
 	 * This RPM policy can idle at zero even with PWM above its first
-	 * point. A manual floor above that point or measured duty at the
-	 * running pivot requires tach feedback. Inhibit boost during
-	 * spin-up without latching a fault or stopping the controller.
+	 * point, and cold-start loads cross spin_temp before the PMU PI loop
+	 * ramps past rotor breakaway duty. Allow a bounded spin-up window
+	 * below pivot_temp before latching a zero-RPM stall, while keeping
+	 * immediate boost inhibition for commanded floors and pivot duty.
 	 */
+	temp = therm ? nvkm_therm_temp_get(therm) : -ENODEV;
+	if (rpm) {
+		fan->spin_waiting = false;
+		WRITE_ONCE(fan->base.spin_stalled, false);
+	} else if (temp >= fan->base.spin_temp) {
+		if (!fan->spin_waiting) {
+			fan->spin_since = requested;
+			fan->spin_waiting = true;
+		} else if (time_after_eq(jiffies, fan->spin_since +
+					 msecs_to_jiffies(GP102_FAN_SPIN_GRACE_MS))) {
+			WRITE_ONCE(fan->base.spin_stalled, true);
+		}
+	} else if (temp >= 0) {
+		fan->spin_waiting = false;
+	}
 	WRITE_ONCE(fan->base.spin_required,
 		   fan->floor > fan->stop_duty || duty >= fan->pivot_duty);
 	WRITE_ONCE(fan->base.duty, duty);
@@ -338,6 +358,8 @@ gp102_fan_start(struct gp102_fan *fan, struct nvkm_pmu *pmu,
 	fan->timestamp = 0;
 	fan->floor = 0;
 	fan->below_floor = false;
+	fan->spin_waiting = false;
+	WRITE_ONCE(fan->base.spin_stalled, false);
 	ret = gp102_fan_rpc(fan, GP102_FAN_COOLER_SET, fan->cooler, 80, false);
 	if (!ret)
 		ret = gp102_fan_rpc(fan, GP102_FAN_POLICY_SET, policy, 112, false);

@@ -11,7 +11,9 @@ struct nvkm_pmu_fan {
 	u32 rpm;
 	u8 duty; /* measured percent */
 	u8 spin_temp; /* first whole degree requiring tach feedback */
+	u8 pivot_temp; /* VBIOS policy pivot degree; zero RPM never tolerated here */
 	bool spin_required;
+	bool spin_stalled;
 	bool running;
 	bool manual;
 	bool fault;

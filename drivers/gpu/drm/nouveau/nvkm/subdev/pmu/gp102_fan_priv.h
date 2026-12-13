@@ -16,6 +16,8 @@ struct gp102_fan {
 	u8 floor;
 	bool below_floor;
 	unsigned long below_since;
+	bool spin_waiting;
+	unsigned long spin_since;
 	u64 timestamp;
 };
 
