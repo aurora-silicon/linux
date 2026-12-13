@@ -333,7 +333,7 @@ static void isp_test_temporal_filter_band0(struct kunit *test)
 
 static void isp_test_h17_denoise_knobs(struct kunit *test)
 {
-	static const u32 run[][2] = {
+	static const u32 knobs_open[][2] = {
 		{ CISP_CMD_CH_RNF_STRENGTH_SET, 0x14 },
 		{ CISP_CMD_CH_KNOB_MANUAL_CONTROL_ENABLE, 0x10 },
 		{ CISP_CMD_CH_SHARPNESS_SET, 0x14 },
@@ -341,7 +341,6 @@ static void isp_test_h17_denoise_knobs(struct kunit *test)
 		{ CISP_CMD_CH_MBNR_ENABLE, 0x18 },
 		{ CISP_CMD_CH_MBNR_CONFIG, 0x20 },
 		{ CISP_CMD_CH_YCCHISTOGRAM_ENABLE, 0x10 },
-		{ CISP_CMD_CH_KNOB_MANUAL_CONTROL_DISABLE, 0x10 },
 	};
 	struct apple_isp *isp = isp_test_nv12_alloc(test, ISP_IMX958_2224_01);
 	struct isp_test_nv12_trace *trace;
@@ -351,7 +350,10 @@ static void isp_test_h17_denoise_knobs(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, trace);
 	test->priv = trace;
 	KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), 0);
-	isp_test_expect_run(test, trace, run, ARRAY_SIZE(run));
+	isp_test_expect_run(test, trace, knobs_open, ARRAY_SIZE(knobs_open));
+	KUNIT_EXPECT_GE(test, isp_test_find(trace,
+					    CISP_CMD_CH_KNOB_MANUAL_CONTROL_DISABLE),
+			0);
 	i = isp_test_find(trace, CISP_CMD_CH_RNF_STRENGTH_SET);
 	KUNIT_ASSERT_GE(test, i, 0);
 	KUNIT_EXPECT_EQ(test, trace->word[i][0], 0);
@@ -373,6 +375,61 @@ static void isp_test_h17_denoise_knobs(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, trace->word[i][0], 0);
 	KUNIT_EXPECT_EQ(test, trace->word[i][1], 0x80808080U);
 	KUNIT_EXPECT_EQ(test, trace->word[i][2], 0x80808080U);
+}
+
+static void isp_test_h17_tone_semantic_hr(struct kunit *test)
+{
+	static const u32 tone_run[][2] = {
+		{ CISP_CMD_CH_LTM_GAMMA_SET, 0x10 },
+		{ CISP_CMD_CH_LTM_MODE_SET, 0x10 },
+		{ CISP_CMD_CH_HDRC_ENABLE, 0x10 },
+		{ CISP_CMD_APPLE_CH_AWB_RGB_COLORSPACE_SET, 0x10 },
+		{ CISP_CMD_CH_CAR_ENABLE, 0x10 },
+	};
+	static const u32 sem_hr_run[][2] = {
+		{ CISP_CMD_CH_SEMANTIC_VIDEO_ENABLE, 0x10 },
+		{ CISP_CMD_CH_SEMANTIC_AWB_ENABLE, 0x10 },
+		{ CISP_CMD_CH_CPP_MODE, 0x10 },
+		{ CISP_CMD_CH_LSC_STRENGTH_SET, 0x10 },
+		{ CISP_CMD_CH_SIFR_SKIP_INTERVAL_SET, 0x10 },
+		{ CISP_CMD_CH_HR_ENABLE, 0x14 },
+		{ CISP_CMD_CH_VHDR_DOVI_METADATA_ENABLE, 0x10 },
+		{ CISP_CMD_CH_VHDR_ENABLE, 0x10 },
+	};
+	struct apple_isp *isp = isp_test_nv12_alloc(test, ISP_IMX958_2224_01);
+	struct isp_test_nv12_trace *trace;
+	int i;
+
+	trace = kunit_kzalloc(test, sizeof(*trace), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, trace);
+	test->priv = trace;
+
+	/* With ANE up on 30 fps NV12: tone, semantic video/AWB, HR, AWB stab. */
+	isp->ane_set = true;
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), 0);
+	isp_test_expect_run(test, trace, tone_run, ARRAY_SIZE(tone_run));
+	isp_test_expect_run(test, trace, sem_hr_run, ARRAY_SIZE(sem_hr_run));
+	i = isp_test_find(trace, CISP_CMD_APPLE_CH_AWB_RGB_COLORSPACE_SET);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][0], ISP_AWB_COLORSPACE_REC709);
+	i = isp_test_find(trace, CISP_CMD_CH_LSC_STRENGTH_SET);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][0], ISP_LSC_STRENGTH_AUTO);
+	i = isp_test_find(trace, CISP_CMD_CH_HR_ENABLE);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][0], 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][1], 1);
+	i = isp_test_find(trace, CISP_CMD_APPLE_CH_AWB_TEMPORAL_STABILIZER_SET);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][0], 1);
+
+	/* Without ANE endpoint, semantic commands are skipped while HR stays on. */
+	memset(trace, 0, sizeof(*trace));
+	isp->ane_set = false;
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), 0);
+	KUNIT_EXPECT_LT(test, isp_test_find(trace, CISP_CMD_CH_SEMANTIC_VIDEO_ENABLE), 0);
+	KUNIT_EXPECT_LT(test, isp_test_find(trace, CISP_CMD_CH_SEMANTIC_AWB_ENABLE), 0);
+	KUNIT_EXPECT_GE(test, isp_test_find(trace, CISP_CMD_CH_HR_ENABLE), 0);
 }
 
 static void isp_test_temporal_filter_off(struct kunit *test)
@@ -1975,6 +2032,7 @@ static struct kunit_case isp_cam_test_cases[] = {
 	KUNIT_CASE(isp_test_preview_command_failures),
 	KUNIT_CASE(isp_test_temporal_filter_band0),
 	KUNIT_CASE(isp_test_h17_denoise_knobs),
+	KUNIT_CASE(isp_test_h17_tone_semantic_hr),
 	KUNIT_CASE(isp_test_temporal_filter_off),
 	KUNIT_CASE(isp_test_mlvnr_config_switch),
 	KUNIT_CASE(isp_test_face_detection_gate),
