@@ -796,9 +796,21 @@ static int azx_acquire_irq(struct azx *chip, int do_disconnect)
 
 	if (!chip->msi || pci_alloc_irq_vectors(chip->pci, 1, 1, PCI_IRQ_MSI) < 0) {
 		ret = pci_alloc_irq_vectors(chip->pci, 1, 1, PCI_IRQ_INTX);
-		if (ret < 0)
-			return ret;
-		chip->msi = 0;
+		if (ret < 0) {
+			/*
+			 * Hosts without legacy INTx (such as Apple Silicon PCIe)
+			 * must fall back to MSI when a quirk disabled it unless
+			 * the user explicitly passed enable_msi=0.
+			 */
+			if (chip->msi || enable_msi == 0 ||
+			    pci_alloc_irq_vectors(chip->pci, 1, 1, PCI_IRQ_MSI) < 0)
+				return ret;
+			dev_info(chip->card->dev,
+				 "INTx unavailable, falling back to MSI\n");
+			chip->msi = 1;
+		} else {
+			chip->msi = 0;
+		}
 	}
 
 	if (request_irq(chip->pci->irq, azx_interrupt,
