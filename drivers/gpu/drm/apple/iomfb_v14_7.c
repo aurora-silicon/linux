@@ -3906,8 +3906,10 @@ void iomfb_v14_7_set_lid(struct apple_dcp *dcp, bool closed)
 	if (v14->failed)
 		goto out;
 	/* The black frame and the lid state under one lock: no swap between. */
-	if (closed && v14->lid != 2 && !v14->panel_off && !v14->panel_blank && !v14->typec)
+	if (closed && v14->lid != 2 && !v14->panel_off && !v14->panel_blank && !v14->typec) {
+		dcp_v14_bl_dpms(v14, dcp, false);
 		dcp_v14_present_locked(v14, NULL, 0, 0, 0, NULL, &retired);
+	}
 	if (v14->lid != le32_to_cpu(state)) {
 		ret = dcp_v14_call(v14, A(475), &state, sizeof(state), NULL, 0, 0);
 		dev_info(dcp->dev, "lid %s: display firmware told (A475(%u)): %d\n",

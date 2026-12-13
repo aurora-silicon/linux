@@ -132,6 +132,7 @@ static bool dcp_v14_present_locked(struct apple_dcp_v14 *v14, void *fb, u32 widt
 {
     assert(!fb && !width && !height && !y && !ctm && !*retired);
     assert(v14->lock && !v14->panel_off && !v14->typec && v14->lid != 2);
+    assert(!backlight_on);
     black_frames++;
     return black_ok;
 }
@@ -286,7 +287,7 @@ static void clamshell(void)
     struct apple_dcp dcp = {.v14 = &v14, .clamshell_crtc_on = true};
 
     firmware = (struct firmware){.closed = true};
-    backlight_on = false;
+    backlight_on = true;
     v14.dcp = &dcp;
     dcp.edr_ramping = true;
     black_frames = releases = 0;
