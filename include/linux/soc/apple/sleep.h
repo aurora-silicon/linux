@@ -200,6 +200,7 @@ void apple_sleep_coproc_unregister(struct device *dev);
  * sleep takes the deep path. False if no sleep driver can do that.
  */
 bool apple_sleep_request_deep_once(void);
+u64 apple_sleep_resume_count(void);
 
 /*
  * Until @dev's driver unbinds: a deep sleep would be refused for @dev, as @vetoes says when
@@ -491,6 +492,11 @@ static inline int apple_sleep_coproc_register_first(struct device *dev,
 static inline bool apple_sleep_request_deep_once(void)
 {
 	return false;
+}
+
+static inline u64 apple_sleep_resume_count(void)
+{
+	return 0;
 }
 
 static inline int devm_apple_sleep_deep_veto(struct device *dev,

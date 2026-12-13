@@ -2184,6 +2184,14 @@ int apple_sleep_coproc_register_first(struct device *dev, int (*last_stop)(void 
 }
 EXPORT_SYMBOL_GPL(apple_sleep_coproc_register_first);
 
+u64 apple_sleep_resume_count(void)
+{
+	struct apple_sleep *s = apple_sleep;
+
+	return s ? READ_ONCE(s->mbox->resumes) : 0;
+}
+EXPORT_SYMBOL_GPL(apple_sleep_resume_count);
+
 int apple_sleep_coproc_set_last_check(struct device *dev, int (*last_check)(void *data))
 {
 	struct apple_sleep_coproc *c;

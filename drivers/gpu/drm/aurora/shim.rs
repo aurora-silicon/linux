@@ -61,6 +61,35 @@ extern "C" {
     ) -> *mut PmCtx;
     fn aurora_shim_pm_post_fw_ready(ctx: *mut PmCtx);
     fn aurora_shim_set_auto_pm(dev: *mut bindings::device, enable: bool) -> c_int;
+    fn aurora_shim_sleep_pd_init(dev: *mut bindings::device) -> i32;
+    fn aurora_shim_sleep_pd_suspend_noirq_hold(
+        dev: *mut bindings::device,
+        hold_firmware: bool,
+    ) -> i32;
+    fn aurora_shim_sleep_pd_resume_noirq_release(dev: *mut bindings::device) -> i32;
+    fn aurora_shim_pm_suspend_via_firmware() -> bool;
+    fn aurora_shim_pm_resume_via_firmware() -> bool;
+    fn aurora_shim_pm_dark_wake() -> bool;
+    fn aurora_shim_sleep_resume_count() -> u64;
+    fn aurora_shim_g16_tvm_enable(dev: *mut bindings::device) -> i32;
+    fn aurora_shim_g16_power_lower(dev: *mut bindings::device) -> i32;
+    fn aurora_shim_g16_power_raise(dev: *mut bindings::device, saved: u32) -> i32;
+    fn aurora_shim_g16_power_auto_on(dev: *mut bindings::device, saved: u32) -> i32;
+    fn aurora_shim_rtkit_sleep_return(rtk: *mut bindings::apple_rtkit, cpu: *mut u8) -> i32;
+    fn aurora_shim_stage_a_supported() -> bool;
+    fn aurora_shim_clpc_quiesce(ctx: *mut ClpcCtx);
+    fn aurora_shim_stage_a_sysfs_unregister(dev: *mut bindings::device);
+    fn aurora_shim_g16_commit_prepare(
+        dev: *mut bindings::device,
+        rtk: *mut bindings::apple_rtkit,
+    ) -> *mut c_void;
+    fn aurora_shim_g16_commit_finish(ptr: *mut c_void, saved: *mut u32, ok_out: *mut bool) -> bool;
+    fn aurora_shim_stage_a_sysfs_register(
+        dev: *mut bindings::device,
+        ctx: *mut c_void,
+        show: StageAShowFn,
+        store: StageAStoreFn,
+    ) -> i32;
     fn aurora_shim_pm_detach(ctx: *mut PmCtx);
     fn aurora_shim_of_mem_region(
         dev: *mut bindings::device,
@@ -1986,4 +2015,108 @@ pub(crate) fn trace_complete(
     });
     // SAFETY: `raw` is either null or a live `dma_fence` reference held by the caller.
     unsafe { aurora_trace_complete(qid, stamp, hw_stamp, gpu_start, gpu_end, raw) };
+}
+
+pub(crate) type StageAShowFn = unsafe extern "C" fn(*mut c_void, *mut u8, usize) -> isize;
+pub(crate) type StageAStoreFn = unsafe extern "C" fn(*mut c_void, *const u8, usize) -> i32;
+
+pub(crate) fn sleep_pd_init(dev: *mut bindings::device) -> Result {
+    // SAFETY: `dev` is valid during platform probe.
+    to_result(unsafe { aurora_shim_sleep_pd_init(dev) })
+}
+
+pub(crate) fn sleep_pd_suspend_noirq_hold(dev: *mut bindings::device, hold_firmware: bool) -> i32 {
+    // SAFETY: called from PM core `suspend_noirq` on a bound GPU device.
+    unsafe { aurora_shim_sleep_pd_suspend_noirq_hold(dev, hold_firmware) }
+}
+
+pub(crate) fn sleep_pd_resume_noirq_release(dev: *mut bindings::device) -> i32 {
+    // SAFETY: called from PM core `resume_noirq` on a bound GPU device.
+    unsafe { aurora_shim_sleep_pd_resume_noirq_release(dev) }
+}
+
+pub(crate) fn pm_suspend_via_firmware() -> bool {
+    // SAFETY: reads PM core global suspend mode flag.
+    unsafe { aurora_shim_pm_suspend_via_firmware() }
+}
+
+pub(crate) fn pm_resume_via_firmware() -> bool {
+    // SAFETY: reads PM core global resume mode flag.
+    unsafe { aurora_shim_pm_resume_via_firmware() }
+}
+
+pub(crate) fn pm_dark_wake() -> bool {
+    // SAFETY: reads PM core global dark-wake flag.
+    unsafe { aurora_shim_pm_dark_wake() }
+}
+
+pub(crate) fn sleep_resume_count() -> u64 {
+    // SAFETY: reads atomic/READ_ONCE resume counter from apple_sleep.
+    unsafe { aurora_shim_sleep_resume_count() }
+}
+
+pub(crate) fn g16_tvm_enable(dev: *mut bindings::device) -> Result {
+    // SAFETY: `dev` is the bound GPU device.
+    to_result(unsafe { aurora_shim_g16_tvm_enable(dev) })
+}
+
+pub(crate) fn g16_power_lower(dev: *mut bindings::device) -> Result {
+    // SAFETY: `dev` is the bound GPU device.
+    to_result(unsafe { aurora_shim_g16_power_lower(dev) })
+}
+
+pub(crate) fn g16_power_raise(dev: *mut bindings::device, saved: u32) -> Result {
+    // SAFETY: `dev` is the bound GPU device.
+    to_result(unsafe { aurora_shim_g16_power_raise(dev, saved) })
+}
+
+pub(crate) fn g16_power_auto_on(dev: *mut bindings::device, saved: u32) -> Result {
+    // SAFETY: `dev` is the bound GPU device.
+    to_result(unsafe { aurora_shim_g16_power_auto_on(dev, saved) })
+}
+
+pub(crate) fn rtkit_sleep_return(rtk: *mut bindings::apple_rtkit, cpu: *mut u8) -> Result {
+    // SAFETY: the primary RTKit handle and ASC control register remain live across sleep.
+    to_result(unsafe { aurora_shim_rtkit_sleep_return(rtk, cpu) })
+}
+
+pub(crate) fn stage_a_supported() -> bool {
+    // SAFETY: checks the platform compatible and kernel configuration.
+    unsafe { aurora_shim_stage_a_supported() }
+}
+
+pub(crate) fn clpc_quiesce(ctx: *mut ClpcCtx) {
+    // SAFETY: the platform owns the optional context and Stage A has excluded new kicks.
+    unsafe { aurora_shim_clpc_quiesce(ctx) }
+}
+
+pub(crate) fn stage_a_sysfs_unregister(dev: *mut bindings::device) {
+    // SAFETY: the platform device is still live and retains its driver resources.
+    unsafe { aurora_shim_stage_a_sysfs_unregister(dev) }
+}
+
+pub(crate) fn g16_commit_prepare(
+    dev: *mut bindings::device,
+    rtk: *mut bindings::apple_rtkit,
+) -> Result<*mut c_void> {
+    // SAFETY: `dev` and `rtk` are live for the duration of the bound GPU driver.
+    let ptr = unsafe { aurora_shim_g16_commit_prepare(dev, rtk) };
+    kernel::error::from_err_ptr(ptr)
+}
+
+pub(crate) fn g16_commit_finish(ptr: *mut c_void, saved: &mut u32) -> (bool, bool) {
+    let mut ok = false;
+    // SAFETY: `ptr` came from `g16_commit_prepare` and is finished at most once.
+    let stopped = unsafe { aurora_shim_g16_commit_finish(ptr, saved, &mut ok) };
+    (stopped, ok)
+}
+
+pub(crate) fn stage_a_sysfs_register(
+    dev: *mut bindings::device,
+    ctx: *mut c_void,
+    show: StageAShowFn,
+    store: StageAStoreFn,
+) -> Result {
+    // SAFETY: `dev` is valid during probe and `ctx` outlives the devm sysfs attribute.
+    to_result(unsafe { aurora_shim_stage_a_sysfs_register(dev, ctx, show, store) })
 }

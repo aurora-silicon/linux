@@ -21,6 +21,7 @@ mod resources;
 mod ring;
 mod rt;
 mod shim;
+mod sleep;
 mod target;
 mod template;
 mod uat;
@@ -14472,5 +14473,163 @@ mod tests {
         assert!(!vm::should_evict_abandoned_vm(true, true, true, 0));
         assert!(!vm::should_evict_abandoned_vm(true, false, true, 0));
         assert!(!vm::should_evict_abandoned_vm(true, true, false, 0));
+    }
+
+    #[test]
+    fn test_stage_a_s2r_state_machine_and_aborts() {
+        use sleep::{CompleteAction, PrepareAction, StageAController, StageAQuiescence, StageAState};
+
+        let quiet = StageAQuiescence {
+            healthy: true,
+            ..StageAQuiescence::default()
+        };
+
+        /* 1. Unsupported chip refuses arming. */
+        let mut ctl = StageAController::new();
+        assert!(ctl.allows_open());
+        assert_eq!(ctl.arm(false, quiet, 0), Err(EOPNOTSUPP));
+        assert_eq!(ctl.state(), StageAState::Running);
+
+        /* 2. Every non-quiescent condition refuses arming and keeps admission open. */
+        for busy in [
+            StageAQuiescence { open_files: 1, ..quiet },
+            StageAQuiescence { live_vms: 1, ..quiet },
+            StageAQuiescence { active_kicks: 1, ..quiet },
+            StageAQuiescence { quarantined_classic_comp: 1, ..quiet },
+            StageAQuiescence { quarantined_classic_render: 1, ..quiet },
+            StageAQuiescence { quarantined_sksm_comp: 1, ..quiet },
+            StageAQuiescence { quarantined_sksm_render: 1, ..quiet },
+            StageAQuiescence { held_kills: 1, ..quiet },
+            StageAQuiescence { address_space_leaked: true, ..quiet },
+            StageAQuiescence { recovery_active: true, ..quiet },
+            StageAQuiescence { healthy: false, ..quiet },
+            StageAQuiescence { stopped: true, ..quiet },
+        ] {
+            assert_eq!(ctl.arm(true, busy, 0), Err(EBUSY));
+            assert_eq!(ctl.state(), StageAState::Running);
+            assert!(ctl.allows_open());
+        }
+
+        /* 3. Unarmed firmware sleep is refused; unarmed s2idle skips while holding genpd. */
+        assert_eq!(ctl.begin_prepare(true, quiet, 0), Err(EBUSY));
+        assert_eq!(
+            ctl.begin_prepare(false, quiet, 0),
+            Ok(PrepareAction::SkipNonFirmware)
+        );
+        assert!(ctl.holds_genpd_noirq(false));
+
+        /* 4. Arm closes admission; cancel cleanly reopens admission. */
+        let gen1 = ok!(ctl.arm(true, quiet, 5));
+        assert!(!ctl.allows_open());
+        assert!(matches!(
+            ctl.state(),
+            StageAState::Armed { generation, pre_resume_count: 5 } if generation == gen1
+        ));
+        assert_eq!(ctl.begin_prepare(false, quiet, 5), Err(EBUSY)); /* s2idle refused when armed */
+        assert_eq!(ctl.cancel(), Ok(()));
+        assert_eq!(ctl.state(), StageAState::Running);
+        assert!(ctl.allows_open());
+
+        /* 5. Aborted suspend BEFORE commit stop restores Running cleanly. */
+        let gen2 = ok!(ctl.arm(true, quiet, 5));
+        assert_eq!(
+            ctl.begin_prepare(true, quiet, 5),
+            Ok(PrepareAction::ArmCommitStop { generation: gen2 })
+        );
+        assert!(ctl.holds_genpd_noirq(true));
+        assert_eq!(ctl.cancel(), Err(EBUSY)); /* cannot cancel once Quiesced */
+        assert_eq!(
+            ctl.on_complete(false, false, false, 5, false),
+            CompleteAction::AbortedBeforeStop
+        );
+        assert_eq!(ctl.state(), StageAState::Running);
+        assert_eq!(ctl.restart_count(), 0);
+        assert!(ctl.allows_open());
+
+        /* 6. Failed commit-prepare rollback returns cleanly to Armed so operator can cancel. */
+        let _ = ok!(ctl.arm(true, quiet, 5));
+        assert!(ctl.begin_prepare(true, quiet, 5).is_ok());
+        ctl.abort_prepare_before_commit();
+        assert!(matches!(ctl.state(), StageAState::Armed { .. }));
+        assert_eq!(ctl.cancel(), Ok(()));
+
+        /* 7. Genuine physical S2R (commit ok + pm_resume_via_firmware + resume counter advance)
+         *    warms firmware and advances restart_count & epoch. */
+        let gen3 = ok!(ctl.arm(true, quiet, 5));
+        assert_eq!(
+            ctl.begin_prepare(true, quiet, 5),
+            Ok(PrepareAction::ArmCommitStop { generation: gen3 })
+        );
+        assert_eq!(
+            ctl.on_complete(true, true, true, 6, false),
+            CompleteAction::WarmRestart { generation: gen3 }
+        );
+        assert!(!ctl.allows_open());
+        ctl.finish_restart(true);
+        assert_eq!(ctl.state(), StageAState::Running);
+        assert_eq!(ctl.restart_count(), 1);
+        assert_eq!(ctl.epoch(), 1);
+        assert!(ctl.allows_open());
+
+        /* 8. Dark wake stays parked until real non-dark wake advances resume counter. */
+        let gen4 = ok!(ctl.arm(true, quiet, 6));
+        assert!(ctl.begin_prepare(true, quiet, 6).is_ok());
+        assert_eq!(
+            ctl.on_complete(true, true, true, 7, true),
+            CompleteAction::DeferDarkWake
+        );
+        assert!(matches!(ctl.state(), StageAState::Stopped { .. }));
+        assert_eq!(ctl.begin_prepare(true, quiet, 7), Ok(PrepareAction::KeepParked));
+        let mut aborted = ctl;
+        assert_eq!(
+            aborted.on_complete(false, false, true, 7, false),
+            CompleteAction::PinFailed { reason: "no_physical_wake" }
+        );
+        assert_eq!(
+            ctl.on_complete(false, false, true, 8, false),
+            CompleteAction::WarmRestart { generation: gen4 }
+        );
+        ctl.finish_restart(true);
+        assert_eq!(ctl.restart_count(), 2);
+
+        /* 9. A stopped ASC without a resume counter advance stays pinned. */
+        let mut ctl_ab = StageAController::new();
+        let _ = ok!(ctl_ab.arm(true, quiet, 10));
+        assert!(ctl_ab.begin_prepare(true, quiet, 10).is_ok());
+        assert_eq!(
+            ctl_ab.on_complete(true, true, true, 10, false),
+            CompleteAction::PinFailed { reason: "no_physical_wake" }
+        );
+        assert!(!ctl_ab.allows_open());
+        assert_eq!(ctl_ab.cancel(), Err(EBUSY));
+        assert_eq!(ctl_ab.arm(true, quiet, 11), Err(EBUSY));
+
+        /* 10. A failed stop must stay pinned even if the first wake was dark. */
+        for dark_wake in [false, true] {
+            let mut ctl_ce = StageAController::new();
+            let _ = ok!(ctl_ce.arm(true, quiet, 10));
+            assert!(ctl_ce.begin_prepare(true, quiet, 10).is_ok());
+            assert_eq!(
+                ctl_ce.on_complete(true, false, true, 11, dark_wake),
+                CompleteAction::PinFailed { reason: "commit_stop_failed" }
+            );
+            assert!(!ctl_ce.allows_open());
+            assert_eq!(ctl_ce.begin_prepare(true, quiet, 11), Err(EBUSY));
+        }
+
+        /* 11. Warm restart handshake failure -> FailedPinned! */
+        let mut ctl_wf = StageAController::new();
+        let _ = ok!(ctl_wf.arm(true, quiet, 10));
+        assert!(ctl_wf.begin_prepare(true, quiet, 10).is_ok());
+        assert!(matches!(
+            ctl_wf.on_complete(true, true, true, 11, false),
+            CompleteAction::WarmRestart { .. }
+        ));
+        ctl_wf.finish_restart(false);
+        assert!(matches!(
+            ctl_wf.state(),
+            StageAState::FailedPinned { reason: "warm_restart_failed" }
+        ));
+        assert!(!ctl_wf.allows_open());
     }
 }

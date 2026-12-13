@@ -3573,6 +3573,24 @@ pub(crate) struct Firmware {
     /// Taken before `slots`.
     #[pin]
     comp_scan: SpinLockIrq<CompScan>,
+    /// Open DRM client files (`AuroraFile` instances); checked by Stage A quiescence.
+    open_files: AtomicU32,
+    /// Stage A controlled same-driver warm restart state machine across deep sleep.
+    #[pin]
+    stage_a: Mutex<crate::sleep::StageAController>,
+    /// Commit-time sleep stop handle allocated in `.prepare` and finished in `.complete`.
+    stage_a_commit: AtomicU64,
+    /// GFX PMGR power state word captured at commit-time stop for post-wake restore.
+    stage_a_saved_ps: AtomicU32,
+}
+
+/// RAII open-client counter guard held by [`crate::file::AuroraFile`].
+pub(crate) struct ClientOpenGuard(Arc<Firmware>);
+
+impl Drop for ClientOpenGuard {
+    fn drop(&mut self) {
+        self.0.open_files.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 // SAFETY: All interior pointers are synchronized by atomics, leaf SpinLockIrq, or Mutex.
@@ -3827,6 +3845,10 @@ impl Firmware {
                 event_lock <- new_spinlock_irq!(()),
                 comp_records_cpu: AtomicU64::new(0),
                 comp_scan <- new_spinlock_irq!(CompScan::empty()),
+                open_files: AtomicU32::new(0),
+                stage_a <- new_mutex!(crate::sleep::StageAController::new()),
+                stage_a_commit: AtomicU64::new(0),
+                stage_a_saved_ps: AtomicU32::new(0),
             }),
             GFP_KERNEL,
         )?;
@@ -11078,11 +11100,271 @@ impl Firmware {
         shim::dsb_sy();
     }
 
+    /// Acquire an open-client admission guard for `AuroraFile::open`. Refuses with `EBUSY`
+    /// whenever a Stage A deep-sleep controlled restart is armed, in flight, or failed-pinned.
+    pub(crate) fn try_open_client(self: &Arc<Self>) -> Result<ClientOpenGuard> {
+        let g = self.stage_a.lock();
+        if !g.allows_open() {
+            return Err(EBUSY);
+        }
+        self.open_files.fetch_add(1, Ordering::AcqRel);
+        drop(g);
+        Ok(ClientOpenGuard(self.clone()))
+    }
+
+    /// Stage A controlled S2R warm restart is initially scoped to J773g (T8132 / G16G).
+    #[inline]
+    pub(crate) fn stage_a_supported(&self) -> bool {
+        self.spec.chip_id == 0x8132 && self.spec.is_classic() && shim::stage_a_supported()
+    }
+
+    /// Snapshot every active-client, VM, kick, quarantine, leak, and recovery counter.
+    pub(crate) fn stage_a_quiescence(&self) -> crate::sleep::StageAQuiescence {
+        let q_classic_comp = self
+            .quarantined_classic_comp
+            .lock()
+            .iter()
+            .filter(|e| e.is_some())
+            .count() as u32;
+        let q_classic_render = self
+            .quarantined_classic_render
+            .lock()
+            .iter()
+            .filter(|e| e.is_some())
+            .count() as u32;
+        let q_sksm_comp = self
+            .quarantined_sksm_comp
+            .lock()
+            .iter()
+            .filter(|e| e.is_some())
+            .count() as u32;
+        let q_sksm_render = self
+            .quarantined_sksm_render
+            .lock()
+            .iter()
+            .filter(|e| e.is_some())
+            .count() as u32;
+        let held_kills = self.held_kills.lock().len() as u32;
+        crate::sleep::StageAQuiescence {
+            open_files: self.open_files.load(Ordering::Acquire),
+            live_vms: self.uat.live_vms(),
+            active_kicks: self.kick_in_flight.load(Ordering::Acquire),
+            quarantined_classic_comp: q_classic_comp,
+            quarantined_classic_render: q_classic_render,
+            quarantined_sksm_comp: q_sksm_comp,
+            quarantined_sksm_render: q_sksm_render,
+            held_kills,
+            address_space_leaked: self.uat.address_space_leaked(),
+            recovery_active: self.is_classic_recovering(),
+            healthy: self.is_healthy(),
+            stopped: self.stopped(),
+        }
+    }
+
+    /// Arm a one-shot Stage A restart across the next genuine deep sleep.
+    pub(crate) fn stage_a_arm(&self) -> Result<u64> {
+        let mut g = self.stage_a.lock();
+        let q = self.stage_a_quiescence();
+        g.arm(self.stage_a_supported(), q, shim::sleep_resume_count())
+    }
+
+    /// Cancel an armed Stage A restart before `.prepare` begins.
+    pub(crate) fn stage_a_cancel(&self) -> Result {
+        self.stage_a.lock().cancel()
+    }
+
+    /// Snapshot Stage A status for sysfs readout.
+    pub(crate) fn stage_a_status(
+        &self,
+    ) -> (
+        &'static str,
+        u64,
+        u64,
+        u64,
+        crate::sleep::StageAQuiescence,
+        &'static str,
+    ) {
+        let g = self.stage_a.lock();
+        let q = self.stage_a_quiescence();
+        (
+            g.state_name(),
+            g.restart_count(),
+            g.epoch(),
+            shim::sleep_resume_count(),
+            q,
+            g.last_outcome(),
+        )
+    }
+
+    /// Whether the GPU genpd must stay held across `suspend_noirq`.
+    pub(crate) fn stage_a_holds_genpd_noirq(&self) -> bool {
+        let via_fw = shim::pm_suspend_via_firmware();
+        self.stage_a.lock().holds_genpd_noirq(via_fw)
+    }
+
+    /// PM `.prepare`: refuse unarmed firmware sleep and `s2idle` when armed; when armed and
+    /// quiescent on a genuine firmware sleep, pause workers and register the commit-time stop.
+    pub(crate) fn stage_a_prepare(&self) -> Result {
+        let via_fw = shim::pm_suspend_via_firmware();
+        let action = {
+            let mut g = self.stage_a.lock();
+            let q = self.stage_a_quiescence();
+            g.begin_prepare(via_fw, q, shim::sleep_resume_count())?
+        };
+        match action {
+            crate::sleep::PrepareAction::SkipNonFirmware => Ok(()),
+            crate::sleep::PrepareAction::KeepParked => {
+                shim::g16_power_lower(self.raw_dev)
+            }
+            crate::sleep::PrepareAction::ArmCommitStop { .. } => {
+                /* Pause periodic workers so nothing touches registers or rings during suspend. */
+                shim::delayed_work_cancel(
+                    self.progress_watchdog.load(Ordering::Acquire) as usize
+                        as *mut shim::DelayedWorkCtx,
+                );
+                shim::delayed_work_cancel(self.classic_power_work());
+                shim::delayed_work_cancel(self.classic_scrub_work());
+                // Only SKSM installs a RegionC effort pointer. Classic keeps the same CLPC
+                // context across abort and restart, with no pending work or PMGR busy vote.
+                shim::clpc_quiesce(self.clpc_ctx.load(Ordering::Acquire) as usize as *mut _);
+
+                let rtk = self.rtk_pri.load(Ordering::Acquire) as usize
+                    as *mut bindings::apple_rtkit;
+                match shim::g16_commit_prepare(self.raw_dev, rtk) {
+                    Ok(commit) => {
+                        self.stage_a_commit
+                            .store(commit as usize as u64, Ordering::Release);
+                        Ok(())
+                    }
+                    Err(e) => {
+                        self.classic_power_service(false);
+                        self.stage_a.lock().abort_prepare_before_commit();
+                        Err(e)
+                    }
+                }
+            }
+        }
+    }
+
+    /// PM `.complete`: finish the commit-time stop handle, verify affirmative physical wake
+    /// evidence (`pm_resume_via_firmware()` + resume counter advance), and warm-restart firmware.
+    pub(crate) fn stage_a_complete(&self) {
+        let commit = self.stage_a_commit.swap(0, Ordering::AcqRel) as usize as *mut c_void;
+        let mut saved_ps = self.stage_a_saved_ps.load(Ordering::Acquire);
+        let (commit_ran, commit_ok) = if commit.is_null() {
+            (false, false)
+        } else {
+            let res = shim::g16_commit_finish(commit, &mut saved_ps);
+            if res == (true, true) {
+                // The atomic stop cannot sleep. Drain retained mappings here only after
+                // RTKit idle, ASC RUN clear and GFX power-off have all been confirmed.
+                self.pool.release_cached();
+                self.stage_a_saved_ps.store(saved_ps, Ordering::Release);
+            }
+            res
+        };
+        let resumed_via_fw = shim::pm_resume_via_firmware();
+        let post_resume_count = shim::sleep_resume_count();
+        let dark_wake = shim::pm_dark_wake();
+
+        let action = self.stage_a.lock().on_complete(
+            commit_ran,
+            commit_ok,
+            resumed_via_fw,
+            post_resume_count,
+            dark_wake,
+        );
+        match action {
+            crate::sleep::CompleteAction::Noop
+            | crate::sleep::CompleteAction::DeferDarkWake => {}
+            crate::sleep::CompleteAction::AbortedBeforeStop => self.classic_power_service(false),
+            crate::sleep::CompleteAction::PinFailed { reason } => {
+                if !self.raw_dev.is_null() {
+                    // SAFETY: `raw_dev` is live for `Firmware` lifetime.
+                    let dev: &kernel::device::Device =
+                        unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+                    dev_err!(
+                        dev,
+                        "Stage A S2R restart pinned closed ({}): keeping module pinned\n",
+                        reason,
+                    );
+                }
+            }
+            crate::sleep::CompleteAction::WarmRestart { generation } => {
+                let res = self.stage_a_warm_restart_classic();
+                let ok = res.is_ok();
+                self.stage_a.lock().finish_restart(ok);
+                if !self.raw_dev.is_null() {
+                    // SAFETY: `raw_dev` is live for `Firmware` lifetime.
+                    let dev: &kernel::device::Device =
+                        unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+                    match res {
+                        Ok(()) => dev_info!(
+                            dev,
+                            "Stage A S2R warm restart gen={} complete (resumes={})\n",
+                            generation,
+                            post_resume_count,
+                        ),
+                        Err(e) => dev_err!(
+                            dev,
+                            "Stage A S2R warm restart gen={} failed ({:?}): pinned closed\n",
+                            generation,
+                            e,
+                        ),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Execute the Classic G16G warm firmware restart sequence after a verified physical S2R wake.
+    fn stage_a_warm_restart_classic(&self) -> Result {
+        if !self.stage_a_supported() || !self.is_healthy() || self.stopped() {
+            return Err(ENODEV);
+        }
+        let rtk = self.rtk_pri.load(Ordering::Acquire) as usize as *mut bindings::apple_rtkit;
+        if rtk.is_null() {
+            return Err(ENODEV);
+        }
+
+        /* Invalidate cached Classic UMA manager bindings so next work rebinds cleanly. */
+        *self.classic_base_bound.lock() = ScsBinding::NONE;
+        *self.classic_scs_bound.lock() = [const { ScsBinding::NONE }; crate::vm::CLASSIC_SCS_UNITS];
+
+        let saved_ps = self.stage_a_saved_ps.load(Ordering::Acquire);
+        shim::g16_tvm_enable(self.raw_dev)?;
+        shim::g16_power_raise(self.raw_dev, saved_ps)?;
+        shim::g16_power_auto_on(self.raw_dev, saved_ps)?;
+
+        if self.asc_base.is_null() || self.asc_size < (regs::ASC_CPU_CONTROL + 4) as u64 {
+            return Err(ENODEV);
+        }
+        // SAFETY: the bound device keeps this checked ASC mapping live.
+        let cpu = unsafe { self.asc_base.add(regs::ASC_CPU_CONTROL) };
+        // RTKit preserves the rings, restores mailbox enables, asserts RUN and waits for HELLO.
+        self.pool.reset_cached_released();
+        shim::rtkit_sleep_return(rtk, cpu)?;
+        if self.crashed.load(Ordering::Acquire) != 0 || !self.is_healthy() {
+            return Err(EIO);
+        }
+        self.classic_power_service(false);
+        Ok(())
+    }
+
     pub(crate) fn shutdown(&self) {
         if self.shutdown_done.swap(true, Ordering::AcqRel) {
             return;
         }
+        // Driver data drops before devres. Drain sysfs callbacks while Firmware is live.
+        if self.stage_a_supported() {
+            shim::stage_a_sysfs_unregister(self.raw_dev);
+        }
         let was_healthy = self.healthy.swap(false, Ordering::AcqRel);
+        let pending_commit = self.stage_a_commit.swap(0, Ordering::AcqRel) as usize as *mut c_void;
+        if !pending_commit.is_null() {
+            let mut saved = 0u32;
+            let _ = shim::g16_commit_finish(pending_commit, &mut saved);
+        }
         /* The IRQ stops queueing these now; they are freed once RTKit receive is stopped, so
          * an event handler that already loaded a pointer never queues freed work. */
         let work =
