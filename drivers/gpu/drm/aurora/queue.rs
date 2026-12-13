@@ -4,7 +4,7 @@
 //! pre-commit refusal, shared-memory ring ingestion, syncobj wait/signal
 //! management, and direct Classic 27.2 / SKSM hardware dispatch.
 
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use kernel::alloc::kvec::{InsertError, PushError};
 use kernel::bindings;
 use kernel::device::{Bound, Device};
@@ -2504,7 +2504,7 @@ pub(crate) struct SksmComputeGraph {
     m5_ticks: Option<FwObj>,
     /// The context the queue record names: its scheduler page and work storage (`set_context`),
     /// and the one firmware may still have the queue bound to.
-    ctx: ContextBinding<Arc<SksmContext>>,
+    pub(crate) ctx: ContextBinding<Arc<SksmContext>>,
     preempt: FwObj,
     preempt_gva: u64,
     usage: FwObj,
@@ -2669,6 +2669,74 @@ impl<T> core::ops::Deref for ContextBinding<T> {
     }
 }
 
+impl ContextBinding<Arc<SksmContext>> {
+    // Until firmware consumes a rebind it can still name the previous context.
+    pub(crate) fn note_retained(&self) {
+        self.current.mark.note_retained();
+        if let Some(ctx) = &self.bound {
+            ctx.mark.note_retained();
+        }
+    }
+
+    pub(crate) fn poison(&self) {
+        self.current.poison();
+        if let Some(ctx) = &self.bound {
+            ctx.poison();
+        }
+    }
+
+    fn release_freelist(&self, generation: u64, slot: u32) -> bool {
+        let released = self.current.fw.sksm_release_freelist(generation, slot);
+        if !released {
+            self.poison();
+        }
+        released
+    }
+}
+
+/// A scheduler release only covers records that end with their owner. A pooled
+/// record can name this page longer, so it always needs a new fence at last drop.
+pub(crate) struct CtxReturnMark(AtomicU64);
+
+impl CtxReturnMark {
+    const UNSEEN: u64 = 0;
+    const STRICT: u64 = u64::MAX - 1;
+    const RETAINED: u64 = u64::MAX;
+
+    pub(crate) fn new() -> Self {
+        Self(AtomicU64::new(Self::UNSEEN))
+    }
+
+    pub(crate) fn expose(&self) {
+        let _ = self.0.compare_exchange(
+            Self::UNSEEN,
+            Self::STRICT,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    pub(crate) fn note_retained(&self) {
+        self.0.store(Self::RETAINED, Ordering::Release);
+    }
+
+    pub(crate) fn note_released(&self, witnessed: u64) {
+        let _ = self.0.compare_exchange(
+            Self::STRICT,
+            witnessed.clamp(1, Self::STRICT - 1),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    pub(crate) fn fence(&self, strict: impl FnOnce() -> u64) -> u64 {
+        match self.0.load(Ordering::Acquire) {
+            Self::STRICT | Self::RETAINED => strict(),
+            witnessed => witnessed,
+        }
+    }
+}
+
 /// The firmware context of an SKSM queue: one scheduler page and work storage that every graph
 /// of the queue names, as stock's `Context` holds them for all its queues (g17/context.rs:
 /// 329-550). A graph holds the context its queue records name: checked out, pooled after its
@@ -2683,6 +2751,8 @@ impl<T> core::ops::Deref for ContextBinding<T> {
 pub(crate) struct SksmContext {
     fw: Arc<Firmware>,
     page: FwObj,
+    mark: CtxReturnMark,
+    poisoned: AtomicBool,
     _charge: gem::MemReservation,
     /// The QIDs whose queue records named the page (`KilledSchedPages`).
     qids: [core::sync::atomic::AtomicU64; 2],
@@ -2705,10 +2775,11 @@ impl SksmContext {
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         fw: &Arc<Firmware>,
     ) -> Result<Arc<Self>> {
-        let page = fw.alloc_sksm_context_page_nosync()?;
+        let mut page = fw.alloc_sksm_context_page_nosync()?;
         /* Never the page of a killed context firmware still has for one of its QIDs: their
          * commands would retire unexecuted (`KilledSchedPages`, which keeps that page allocated). */
         if fw.is_killed_sched_page(page.gpu_va) {
+            page.set_ctx_return(0, true);
             return Err(EBUSY);
         }
         /* A kernel object: counted, never refused (`gem::Ledger`). */
@@ -2716,7 +2787,7 @@ impl SksmContext {
             gem::MemReservation::kernel(&reg.ledger, page.size as u64)
         });
         let qos_id = fw.sksm_qos_acquire_id().ok_or(EBUSY)?;
-        // SAFETY: `page` is 48 KiB WriteCombined DMA memory.
+        // SAFETY: `page` is 48 KiB of zeroed WriteCombined DMA memory.
         unsafe { seed_sksm_ctx_state_wc(page.cpu, page.gpu_va) };
         /* Firmware reaches the page through a graph checked out without a build, which does not
          * sync the tables: sync them here, once. */
@@ -2725,6 +2796,8 @@ impl SksmContext {
             Self {
                 fw: fw.clone(),
                 page,
+                mark: CtxReturnMark::new(),
+                poisoned: AtomicBool::new(false),
                 _charge: charge,
                 qos_id,
                 qids: [
@@ -2771,6 +2844,7 @@ impl SksmContext {
 
     /// Queue `qid`'s record names the page.
     fn note_qid(&self, qid: u32) {
+        self.mark.expose();
         if qid < 128 {
             self.qids[(qid / 64) as usize].fetch_or(1u64 << (qid % 64), Ordering::Relaxed);
         }
@@ -2788,6 +2862,7 @@ impl SksmContext {
     /// (`Firmware::kill_or_hold`; `failed`: the context's compute failed). A kill firmware may
     /// not have taken yet still counts, so the page is kept.
     fn kill(self: &Arc<Self>, cookie: u64, post: bool, failed: bool) -> u64 {
+        self.poison();
         let held = self.kill_cookie.load(Ordering::Acquire);
         if held != 0 || !post {
             return held;
@@ -2813,14 +2888,24 @@ impl SksmContext {
     }
 
     fn note_published(&self) {
+        self.mark.expose();
         self.published.store(true, Ordering::Relaxed);
     }
 
     /// The watchdog killed the context with `cookie` (`ProgressWatch::kill_sched_va`).
     fn note_kill(&self, cookie: u64) {
+        self.poison();
         let _ = self
             .kill_cookie
             .compare_exchange(0, cookie, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    pub(crate) fn poison(&self) {
+        self.poisoned.store(true, Ordering::Release);
+    }
+
+    fn poisoned(&self) -> bool {
+        self.poisoned.load(Ordering::Acquire)
     }
 
     fn killed(&self) -> bool {
@@ -2832,10 +2917,17 @@ impl Drop for SksmContext {
     /// A killed context's page stays allocated, under the QIDs that named it, until each is bound
     /// elsewhere (`KilledSchedPages`).
     fn drop(&mut self) {
-        let page = core::mem::replace(&mut self.page, FwObj::empty());
         let seen = self.qid_mask() != 0;
-        if self.killed() {
-            self.fw.park_killed_sched_page(self.qid_mask(), page);
+        let killed = self.killed();
+        if killed || self.poisoned() {
+            self.page.set_ctx_return(0, true);
+            if killed {
+                let page = core::mem::replace(&mut self.page, FwObj::empty());
+                self.fw.park_killed_sched_page(self.qid_mask(), page);
+            }
+        } else {
+            let fence = self.mark.fence(|| self.fw.control_fence());
+            self.page.set_ctx_return(fence, false);
         }
         self.fw.sksm_qos_release_id(self.qos_id, seen);
     }
@@ -3383,17 +3475,16 @@ unsafe fn publish_sksm_work_node_wc(
     shim::dsb_sy();
 }
 
-/// Seed a fresh `SksmContext` object: zero it, then the `Scheduler` header (`+0x0000`) and the
+/// Seed a zeroed `SksmContext` object with the `Scheduler` header (`+0x0000`) and the
 /// `WorkHead` (`+0x8100`), as stock seeds a context's (`Scheduler::init`, g17/fw/context.rs;
 /// g17/context.rs:440-455).
 ///
 /// # Safety
-/// `ctx_cpu` must point to 48 KiB of valid WriteCombined memory.
+/// `ctx_cpu` must point to 48 KiB zeroed by `fw_alloc_wc` or `take_cached_ctx`.
 unsafe fn seed_sksm_ctx_state_wc(ctx_cpu: *mut u8, ctx_gpu_va: u64) {
     let work_head_va = ctx_gpu_va + 0x8100;
     // SAFETY: Caller guarantees `ctx_cpu` covers `0xc000` bytes.
     unsafe {
-        shim::zero_region(ctx_cpu, 0xc000, false);
         core::ptr::write_volatile(ctx_cpu.cast::<u64>(), 0x0000_0100_0000_ffffu64.to_le());
         core::ptr::write_volatile(
             ctx_cpu.add(0x0020).cast::<u64>(),
@@ -4051,7 +4142,7 @@ impl SksmComputeGraph {
         let gva = obj.gva;
         let pool = SksmPoolLayout::m5_with_blocks(board, false, gva, geometry.blocks);
         let installed = pool.seed_tables(obj.mem()).and_then(|()| {
-            if self.submitted > 0 && !self.fw.sksm_release_freelist(self.fl_gen, self.fl_slot) {
+            if self.submitted > 0 && !self.ctx.release_freelist(self.fl_gen, self.fl_slot) {
                 return Err(EIO);
             }
             Ok(())
@@ -4103,7 +4194,7 @@ impl SksmComputeGraph {
         let obj = GrownObj::new_g17p_pool(ddev, &self.fw, vm, bytes)?;
         let pool = SksmPoolLayout::g17p_with_blocks(false, obj.gva, blocks);
         let installed = pool.seed_tables(obj.mem()).and_then(|()| {
-            if self.submitted > 0 && !self.fw.sksm_release_freelist(self.fl_gen, self.fl_slot) {
+            if self.submitted > 0 && !self.ctx.release_freelist(self.fl_gen, self.fl_slot) {
                 return Err(EIO);
             }
             Ok(())
@@ -4173,7 +4264,7 @@ impl SksmComputeGraph {
             }
             QuarantineExit::Keep => fw.quarantine_sksm_comp_graph(g),
             QuarantineExit::Recycle => {
-                if g.submitted > 0 && !fw.sksm_release_freelist(g.fl_gen, g.fl_slot) {
+                if g.submitted > 0 && !g.ctx.release_freelist(g.fl_gen, g.fl_slot) {
                     g.held_until_stop = true;
                     fw.quarantine_sksm_comp_graph(g);
                     return;
@@ -4368,7 +4459,7 @@ pub(crate) struct SksmRenderGraph {
     records: FwObj,
     /// The context the TA and FS records name: its scheduler page and work storage
     /// (`set_context`), and the one firmware may still have the pair bound to.
-    ctx: ContextBinding<Arc<SksmContext>>,
+    pub(crate) ctx: ContextBinding<Arc<SksmContext>>,
     pb_graph: FwObj,
     pb_page_list_client: u64,
     pb_page_bytes: u64,
@@ -4735,7 +4826,7 @@ impl SksmRenderGraph {
         let obj = GrownObj::new_g17p_pool(ddev, &self.fw, vm, bytes)?;
         let pool = SksmPoolLayout::g17p_with_blocks(true, obj.gva, blocks);
         let installed = pool.seed_tables(obj.mem()).and_then(|()| {
-            if self.plan_pool_used && !self.fw.sksm_release_freelist(self.fl_gen, self.fl_slot) {
+            if self.plan_pool_used && !self.ctx.release_freelist(self.fl_gen, self.fl_slot) {
                 return Err(EIO);
             }
             Ok(())
@@ -4803,8 +4894,7 @@ impl SksmRenderGraph {
             Err(EINVAL)
         } else {
             pool.seed_tables(obj.mem()).and_then(|()| {
-                if self.plan_pool_used && !self.fw.sksm_release_freelist(self.fl_gen, self.fl_slot)
-                {
+                if self.plan_pool_used && !self.ctx.release_freelist(self.fl_gen, self.fl_slot) {
                     return Err(EIO);
                 }
                 Ok(())
@@ -5959,7 +6049,7 @@ impl SksmRenderGraph {
             }
             QuarantineExit::Keep => fw.quarantine_sksm_render_graph(slot_id, g),
             QuarantineExit::Recycle => {
-                if g.submitted > 0 && !fw.sksm_release_freelist(g.fl_gen, g.fl_slot) {
+                if g.submitted > 0 && !g.ctx.release_freelist(g.fl_gen, g.fl_slot) {
                     g.held_until_stop = true;
                     fw.quarantine_sksm_render_graph(slot_id, g);
                     return;
@@ -13789,10 +13879,12 @@ impl Queue {
         if !done || acks_pending(&self.fw) {
             return;
         }
-        if !self
+        if self
             .fw
             .sksm_release_scheduler_state(ctx.cpu(), ctx.scheduler_va())
         {
+            ctx.mark.note_released(self.fw.sksm_control_witnessed());
+        } else {
             ctx.kill((u64::from(self.qid) + 1) | (1u64 << 62), true, false);
         }
     }
@@ -13845,7 +13937,7 @@ impl Queue {
                 /* Firmware's scheduling state of the queue's context goes once all its graphs
                  * are released (`release_context`). */
                 sc.ctx.note_published();
-                let fl_ok = self.fw.sksm_release_freelist(sc.fl_gen, sc.fl_slot);
+                let fl_ok = sc.ctx.release_freelist(sc.fl_gen, sc.fl_slot);
                 if fl_ok {
                     self.fw.finish_slot(qid);
                     sc.reset_for_pool();
@@ -13970,7 +14062,7 @@ impl Queue {
             if sr.submitted > 0 {
                 /* As for compute: the context's scheduling state goes with the queue. */
                 sr.ctx.note_published();
-                let fl_ok = self.fw.sksm_release_freelist(sr.fl_gen, sr.fl_slot);
+                let fl_ok = sr.ctx.release_freelist(sr.fl_gen, sr.fl_slot);
                 if fl_ok {
                     self.fw.finish_slot(sr.fs_qid);
                     sr.reset_for_pool(&self.fw);

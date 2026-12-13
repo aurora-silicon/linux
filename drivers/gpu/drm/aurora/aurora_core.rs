@@ -113,6 +113,103 @@ mod tests {
         assert_eq!(fw::devctl_try_advance(1, 2, 257), Err(EBUSY));
     }
 
+    #[test]
+    fn test_ctx_return_mark() {
+        let mark = queue::CtxReturnMark::new();
+        mark.note_released(7);
+        assert_eq!(mark.fence(|| 10), 0);
+        mark.expose();
+        assert_eq!(mark.fence(|| 10), 10);
+        mark.note_released(8);
+        assert_eq!(mark.fence(|| 11), 8);
+        mark.note_retained();
+        mark.expose();
+        mark.note_released(9);
+        assert_eq!(mark.fence(|| 12), 12);
+
+        for (witness, expected) in [(0, 1), (u64::MAX, u64::MAX - 2)] {
+            let mark = queue::CtxReturnMark::new();
+            mark.expose();
+            mark.note_released(witness);
+            assert_eq!(mark.fence(|| 99), expected);
+        }
+    }
+
+    #[test]
+    fn test_cached_ctx_churn() {
+        let mut pool = fw::FwPoolInner::default();
+        for _ in 0..128 {
+            let entry = match pool.take_ctx(0) {
+                Some(entry) => entry,
+                None => {
+                    let cached = pool.reserve_cached(true, 0xc000);
+                    pool.stats.allocated(true, cached);
+                    assert!(cached);
+                    fw::RetainedFwObj::kunit_entry(true, 0, false)
+                }
+            };
+            assert_eq!(pool.stats.ctx_retained, 0);
+            pool.retain(entry);
+            assert_eq!(pool.stats.ctx_retained, 1);
+            assert_eq!(pool.cached.ctx_count, 1);
+            assert_eq!(pool.cached.total_objs, 1);
+        }
+        assert_eq!(pool.stats.ctx_fresh, 1);
+        assert_eq!(pool.stats.ctx_reused, 127);
+        assert_eq!(pool.stats.ctx_uncached, 0);
+    }
+
+    #[test]
+    fn test_cached_ctx_fence_order() {
+        let mut pool = fw::FwPoolInner::default();
+        for fence in [12, 10, 9] {
+            assert!(pool.reserve_cached(true, 0xc000));
+            pool.retain(fw::RetainedFwObj::kunit_entry(true, fence, false));
+        }
+        assert!(pool.take_ctx(8).is_none());
+        assert_eq!(pool.stats.ctx_fence_pending, 1);
+        // The oldest ready entry wins, even if a newer entry has a lower fence.
+        assert_eq!(ok!(pool.take_ctx(10)).kunit_fence(), 10);
+        assert_eq!(pool.stats.ctx_fence_pending, 1);
+        assert_eq!(ok!(pool.take_ctx(12)).kunit_fence(), 12);
+        assert_eq!(ok!(pool.take_ctx(12)).kunit_fence(), 9);
+        assert_eq!(pool.cached.total_objs, 3);
+        assert_eq!(pool.stats.ctx_retained, 0);
+    }
+
+    #[test]
+    fn test_cached_ctx_poison() {
+        let mut pool = fw::FwPoolInner::default();
+        assert!(pool.reserve_cached(true, 0xc000));
+        let killed = fw::RetainedFwObj::kunit_entry(true, 0, true);
+        assert_eq!(killed.kunit_fence(), u64::MAX);
+        pool.retain(killed);
+        assert!(pool.take_ctx(u64::MAX).is_none());
+        assert_eq!(pool.stats.ctx_poisoned, 1);
+        assert_eq!(pool.stats.ctx_retained, 1);
+        assert_eq!(pool.stats.ctx_fence_pending, 0);
+    }
+
+    #[test]
+    fn test_cached_ctx_excludes_descriptors() {
+        let mut pool = fw::FwPoolInner::default();
+        // A descriptor of exactly the context size still cannot be reused.
+        let cached = pool.reserve_cached(false, 0xc000);
+        assert!(cached);
+        pool.stats.allocated(false, cached);
+        pool.retain(fw::RetainedFwObj::kunit_entry(false, 0, false));
+        let cached = pool.reserve_cached(false, fw::FW_CACHED_DESC_MAX_BYTES);
+        assert!(!cached);
+        pool.stats.allocated(false, cached);
+        assert!(pool.take_ctx(u64::MAX).is_none());
+        assert_eq!(pool.stats.desc_fresh, 1);
+        assert_eq!(pool.stats.desc_uncached, 1);
+        assert_eq!(pool.stats.desc_retained, 1);
+        assert_eq!(pool.stats.ctx_reused, 0);
+        assert_eq!(pool.stats.ctx_uncached, 0);
+        assert_eq!(pool.cached.ctx_count, 0);
+    }
+
     /// PRIME exports what stock exports (asahi/gem.rs:395, 676-684): a GEM_CREATE object only
     /// when it is not private to its VM. Kernel and user-memory objects are never exportable.
     #[test]

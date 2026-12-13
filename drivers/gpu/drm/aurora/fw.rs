@@ -1438,6 +1438,9 @@ pub(crate) struct FwObj {
     /// firmware is running, retain the mapping and backing pages in `FwPool` until
     /// `Firmware::shutdown()` stops the ASC so dirty ASC D-cache writebacks never hit freed pages.
     fw_cached: bool,
+    fw_cached_is_ctx: bool,
+    reuse_fence: u64,
+    poisoned: bool,
 }
 
 // SAFETY: Firmware objects are device-lifetime coherent DMA allocations synchronized by owners.
@@ -1458,7 +1461,29 @@ impl FwObj {
             pool: None,
             wc: false,
             fw_cached: false,
+            fw_cached_is_ctx: false,
+            reuse_fence: 0,
+            poisoned: false,
         }
+    }
+
+    fn take_retained(&mut self) -> RetainedFwObj {
+        RetainedFwObj {
+            handle: core::mem::replace(&mut self.handle, core::ptr::null_mut()),
+            cpu: core::mem::replace(&mut self.cpu, core::ptr::null_mut()),
+            pages: core::mem::take(&mut self.pages),
+            is_ctx: self.fw_cached_is_ctx,
+            reuse_fence: self.reuse_fence,
+            poisoned: self.poisoned,
+            order: 0,
+            gpu_va: self.gpu_va,
+            size: self.size,
+        }
+    }
+
+    pub(crate) fn set_ctx_return(&mut self, fence: u64, poisoned: bool) {
+        self.reuse_fence = if poisoned { u64::MAX } else { fence };
+        self.poisoned = poisoned;
     }
 
     pub(crate) fn as_fw_buf(&self) -> FwBuf {
@@ -1526,6 +1551,9 @@ impl FwObj {
             pool: None,
             wc,
             fw_cached: false,
+            fw_cached_is_ctx: false,
+            reuse_fence: 0,
+            poisoned: false,
         }
     }
 
@@ -1602,13 +1630,60 @@ impl FwCachedBudget {
     }
 }
 
-struct RetainedFwObj {
+const SKSM_CTX_SIZE: usize = 0xc000;
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FwCachedStats {
+    pub(crate) ctx_fresh: u64,
+    pub(crate) ctx_reused: u64,
+    pub(crate) ctx_uncached: u64,
+    pub(crate) ctx_fence_pending: u64,
+    pub(crate) ctx_poisoned: u64,
+    pub(crate) desc_fresh: u64,
+    pub(crate) desc_uncached: u64,
+    pub(crate) ctx_retained: usize,
+    pub(crate) desc_retained: usize,
+}
+
+impl FwCachedStats {
+    pub(crate) fn allocated(&mut self, is_ctx: bool, cached: bool) {
+        match (is_ctx, cached) {
+            (true, true) => self.ctx_fresh += 1,
+            (true, false) => self.ctx_uncached += 1,
+            (false, true) => self.desc_fresh += 1,
+            (false, false) => self.desc_uncached += 1,
+        }
+    }
+}
+
+pub(crate) struct RetainedFwObj {
+    cpu: *mut u8,
+    pages: KVec<u64>,
+    is_ctx: bool,
+    reuse_fence: u64,
+    poisoned: bool,
+    order: u64,
     handle: *mut shim::FwMemHandle,
     gpu_va: u64,
     size: usize,
 }
 
-// SAFETY: Released only in `FwPool::release_cached()` (or late drop after release) once firmware stops.
+#[cfg(CONFIG_KUNIT = "y")]
+impl RetainedFwObj {
+    /// An entry for exercising selection without a DMA allocation.
+    pub(crate) fn kunit_entry(is_ctx: bool, fence: u64, poisoned: bool) -> Self {
+        let mut obj = FwObj::kunit_view(core::ptr::null_mut(), SKSM_CTX_SIZE, true);
+        obj.fw_cached_is_ctx = is_ctx;
+        obj.set_ctx_return(fence, poisoned);
+        obj.take_retained()
+    }
+
+    pub(crate) fn kunit_fence(&self) -> u64 {
+        self.reuse_fence
+    }
+}
+
+// SAFETY: Ownership moves exclusively between the pool and a single live FwObj.
 unsafe impl Send for RetainedFwObj {}
 // SAFETY: Protected by `FwPool::inner`.
 unsafe impl Sync for RetainedFwObj {}
@@ -1621,14 +1696,7 @@ impl Drop for FwObj {
                     .unmap_lower_fw_range(self.lower_va, self.size as u64);
             }
             if self.fw_cached && !self.handle.is_null() {
-                let handle = self.handle;
-                self.handle = core::ptr::null_mut();
-                self.cpu = core::ptr::null_mut();
-                pool.retain_cached(RetainedFwObj {
-                    handle,
-                    gpu_va: self.gpu_va,
-                    size: self.size,
-                });
+                pool.retain_cached(self.take_retained());
                 return;
             }
             pool.recycle(self.gpu_va, self.size);
@@ -1641,11 +1709,87 @@ impl Drop for FwObj {
     }
 }
 
-struct FwPoolInner {
+#[derive(Default)]
+pub(crate) struct FwPoolInner {
     cursor_va: u64,
     free_list: KVec<(u64, usize)>,
-    cached: FwCachedBudget,
+    pub(crate) cached: FwCachedBudget,
     cached_retained: KVec<RetainedFwObj>,
+    returns: u64,
+    pub(crate) stats: FwCachedStats,
+}
+
+impl FwPoolInner {
+    pub(crate) fn reserve_cached(&mut self, is_ctx: bool, size: usize) -> bool {
+        if !self.cached.can_reserve(is_ctx, size) {
+            return false;
+        }
+        let need = self.cached.total_objs + 1;
+        if self.cached_retained.capacity() < need {
+            let extra = need - self.cached_retained.len();
+            if self.cached_retained.reserve(extra, GFP_KERNEL).is_err() {
+                return false;
+            }
+        }
+        self.cached.commit_reserve(is_ctx, size);
+        true
+    }
+
+    pub(crate) fn retain(&mut self, mut obj: RetainedFwObj) {
+        self.returns += 1;
+        obj.order = self.returns;
+        if obj.is_ctx {
+            self.stats.ctx_retained += 1;
+            self.stats.ctx_poisoned += u64::from(obj.poisoned);
+        } else {
+            self.stats.desc_retained += 1;
+        }
+        // Each live or retained object owns a reservation, including across reuse.
+        let _ = self.cached_retained.push_within_capacity(obj);
+    }
+
+    pub(crate) fn take_ctx(&mut self, witnessed: u64) -> Option<RetainedFwObj> {
+        if self.cached.is_released() {
+            return None;
+        }
+        let mut pending = false;
+        let mut oldest = None;
+        for (pos, e) in self.cached_retained.iter().enumerate() {
+            if !e.is_ctx || e.poisoned || e.size != SKSM_CTX_SIZE {
+                continue;
+            }
+            if e.reuse_fence > witnessed {
+                pending = true;
+            } else if oldest.is_none_or(|(_, order)| e.order < order) {
+                oldest = Some((pos, e.order));
+            }
+        }
+        let Some((pos, _)) = oldest else {
+            self.stats.ctx_fence_pending += u64::from(pending);
+            return None;
+        };
+        let entry = self.cached_retained.remove(pos).ok()?;
+        self.stats.ctx_retained -= 1;
+        self.stats.ctx_reused += 1;
+        Some(entry)
+    }
+}
+
+struct CachedPoolView(Arc<FwPool>);
+
+impl kernel::debugfs::Writer for CachedPoolView {
+    fn write(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result {
+        let s = self.0.inner.lock().stats;
+        writeln!(f, "ctx_fresh={}", s.ctx_fresh)?;
+        writeln!(f, "ctx_reused={}", s.ctx_reused)?;
+        writeln!(f, "ctx_uncached={}", s.ctx_uncached)?;
+        writeln!(f, "ctx_fence_pending={}", s.ctx_fence_pending)?;
+        writeln!(f, "ctx_poisoned={}", s.ctx_poisoned)?;
+        writeln!(f, "ctx_retained={}", s.ctx_retained)?;
+        writeln!(f, "desc_fresh={}", s.desc_fresh)?;
+        writeln!(f, "desc_uncached={}", s.desc_uncached)?;
+        writeln!(f, "desc_retained={}", s.desc_retained)
+    }
 }
 
 #[pin_data(PinnedDrop)]
@@ -1684,9 +1828,7 @@ impl FwPool {
                 uat,
                 inner <- new_mutex!(FwPoolInner {
                     cursor_va: start,
-                    free_list: KVec::new(),
-                    cached: FwCachedBudget::default(),
-                    cached_retained: KVec::new(),
+                    ..Default::default()
                 }),
             }),
             GFP_KERNEL,
@@ -1709,15 +1851,35 @@ impl FwPool {
         }
     }
 
+    fn take_cached_ctx(self: &Arc<Self>, witnessed: u64) -> Option<FwObj> {
+        let e = self.inner.lock().take_ctx(witnessed)?;
+        // SAFETY: The context is now exclusively ours. Its WC mapping stayed live and
+        // firmware has passed its return fence. Clear all three pages outside the lock.
+        unsafe { core::ptr::write_bytes(e.cpu, 0, e.size) };
+        shim::dsb_sy();
+        Some(FwObj {
+            handle: e.handle,
+            cpu: e.cpu,
+            pages: e.pages,
+            gpu_va: e.gpu_va,
+            lower_va: 0,
+            size: e.size,
+            pool: Some(self.clone()),
+            wc: true,
+            fw_cached: true,
+            fw_cached_is_ctx: true,
+            reuse_fence: 0,
+            poisoned: false,
+        })
+    }
+
     fn retain_cached(&self, obj: RetainedFwObj) {
         let late_drop = {
             let mut g = self.inner.lock();
             if g.cached.is_released() {
                 Some(obj)
             } else {
-                /* Capacity was pre-reserved in `try_reserve_cached()` before mapping, so
-                 * `push_within_capacity` cannot fail or lose the handle. */
-                let _ = g.cached_retained.push_within_capacity(obj);
+                g.retain(obj);
                 None
             }
         };
@@ -1739,6 +1901,8 @@ impl FwPool {
         let retained = {
             let mut g = self.inner.lock();
             g.cached.mark_released();
+            g.stats.ctx_retained = 0;
+            g.stats.desc_retained = 0;
             core::mem::take(&mut g.cached_retained)
         };
         if retained.is_empty() {
@@ -1768,19 +1932,7 @@ impl FwPool {
     /// mapping a firmware-cached object, so drop-time retention can never OOM or lose a handle.
     pub(crate) fn try_reserve_cached(&self, is_ctx: bool, req_size: usize) -> bool {
         let size = (req_size + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-        let mut g = self.inner.lock();
-        if !g.cached.can_reserve(is_ctx, size) {
-            return false;
-        }
-        let need = g.cached.total_objs + 1;
-        if g.cached_retained.capacity() < need {
-            let extra = need - g.cached_retained.len();
-            if g.cached_retained.reserve(extra, GFP_KERNEL).is_err() {
-                return false;
-            }
-        }
-        g.cached.commit_reserve(is_ctx, size);
-        true
+        self.inner.lock().reserve_cached(is_ctx, size)
     }
 
     /// Roll back a reserved firmware-cached slot if allocation/mapping failed before returning an
@@ -1861,6 +2013,9 @@ impl FwPool {
             pool: Some(self.clone()),
             wc: true,
             fw_cached,
+            fw_cached_is_ctx: false,
+            reuse_fence: 0,
+            poisoned: false,
         })
     }
 
@@ -1915,6 +2070,9 @@ impl FwPool {
             pool: Some(self.clone()),
             wc,
             fw_cached: false,
+            fw_cached_is_ctx: false,
+            reuse_fence: 0,
+            poisoned: false,
         })
     }
 
@@ -3067,6 +3225,8 @@ pub(crate) struct Firmware {
     uat: Arc<Uat>,
     /// The device's GPU memory ledger (`gem::Ledger::pressed`).
     ledger: Arc<crate::gem::Ledger>,
+    #[pin]
+    _cached_pool: kernel::debugfs::File<CachedPoolView>,
     pool: Arc<FwPool>,
     sgx_phys: u64,
     sgx_base: *mut u8,
@@ -3331,6 +3491,8 @@ impl Firmware {
     ) -> Result<Arc<Self>> {
         let profile = abi::select_profile(spec, raw_dev);
         let pool = FwPool::new(raw_dev, spec, uat.clone())?;
+        let directory = kernel::debugfs::Dir::new(c"drm-aurora");
+        let view = CachedPoolView(pool.clone());
         let progress = shim::Progress::new()?;
         let mbox_pri = if !spec.is_classic() {
             shim::mbox_get(raw_dev, 0)
@@ -3352,6 +3514,7 @@ impl Firmware {
                 profile,
                 uat,
                 ledger,
+                _cached_pool <- directory.read_only_file(c"cached_pool", view),
                 pool,
                 sgx_phys: sgx.phys,
                 sgx_base: sgx.base,
@@ -5808,7 +5971,7 @@ impl Firmware {
     /// The DevCtl records firmware has consumed, counted as `devctl_posted` counts them: how far
     /// it got through the ring, which it consumes in order (stock `control_witnessed`,
     /// g17/channel.rs:25-55).
-    fn sksm_control_witnessed(&self) -> u64 {
+    pub(crate) fn sksm_control_witnessed(&self) -> u64 {
         let ctrl_st = {
             let store = self.init_store.lock();
             match store.as_ref() {
@@ -7254,23 +7417,29 @@ impl Firmware {
     /// matching stock `g17/context.rs:445-460` (`8fd602ebb8b96`). Falls back to uncached once
     /// the bounded cached-context budget (`FW_CACHED_CTX_MAX`) is full.
     pub(crate) fn alloc_sksm_context_page_nosync(&self) -> Result<FwObj> {
-        let want_cached = !self.spec.is_m5_family()
-            && !self.spec.is_classic()
-            && self.pool.try_reserve_cached(true, 0xc000);
-        if !want_cached {
-            return self.alloc_fw_obj_wc_nosync(0xc000, false);
+        if self.spec.is_m5_family() || self.spec.is_classic() {
+            return self.alloc_fw_obj_wc_nosync(SKSM_CTX_SIZE, false);
         }
-        let res = self.pool.alloc_raw_wc_with(0xc000, true, false, |pg| {
-            if pg == 1 {
-                PTE_FW_CACHED_RW
-            } else {
-                PTE_FW_SHARED_RW
-            }
-        });
-        if res.is_err() {
-            self.pool.unreserve_cached(true, 0xc000);
+        if let Some(page) = self.pool.take_cached_ctx(self.sksm_control_witnessed()) {
+            return Ok(page);
         }
-        res
+        if !self.pool.try_reserve_cached(true, SKSM_CTX_SIZE) {
+            self.pool.inner.lock().stats.allocated(true, false);
+            return self.alloc_fw_obj_wc_nosync(SKSM_CTX_SIZE, false);
+        }
+        let mut page = self
+            .pool
+            .alloc_raw_wc_with(SKSM_CTX_SIZE, true, false, |pg| {
+                if pg == 1 {
+                    PTE_FW_CACHED_RW
+                } else {
+                    PTE_FW_SHARED_RW
+                }
+            })
+            .inspect_err(|_| self.pool.unreserve_cached(true, SKSM_CTX_SIZE))?;
+        page.fw_cached_is_ctx = true;
+        self.pool.inner.lock().stats.allocated(true, true);
+        Ok(page)
     }
 
     /// A WriteCombined firmware object mapped in TTB1 (firmware-cached when `fw_cached` is true
@@ -7283,7 +7452,11 @@ impl Firmware {
         lower_gva: u64,
         fw_cached: bool,
     ) -> Result<FwObj> {
-        if !fw_cached || !self.pool.try_reserve_cached(false, size) {
+        if !fw_cached {
+            return self.alloc_fw_obj_with_lower_wc_nosync(size, lower_gva);
+        }
+        if !self.pool.try_reserve_cached(false, size) {
+            self.pool.inner.lock().stats.allocated(false, false);
             return self.alloc_fw_obj_with_lower_wc_nosync(size, lower_gva);
         }
         let mut obj = match self
@@ -7308,6 +7481,7 @@ impl Firmware {
             return Err(e);
         }
         obj.lower_va = lower_gva;
+        self.pool.inner.lock().stats.allocated(false, true);
         Ok(obj)
     }
 
@@ -9146,6 +9320,7 @@ impl Firmware {
             if i < SKSM_COMP_GRAPH_SLOTS {
                 /* A pool a VM may have written is scrubbed by the scrub worker. */
                 let dirty = g.scrub_pending();
+                g.ctx.note_retained();
                 self.sksm_comp_graphs.lock().put(i, g, Instant::now());
                 if dirty {
                     self.arm_sksm_scrub();
@@ -9219,6 +9394,7 @@ impl Firmware {
         cookie: u64,
         failed: bool,
     ) {
+        ctx.poison();
         let now = crate::fence::now_ns();
         if self.kill_decision(ctx.qid_mask(), failed, 0, now) == KillNow::Hold {
             let kill = HeldKill {
@@ -9484,6 +9660,7 @@ impl Firmware {
             let dirty = g.as_ref().is_some_and(|graph| graph.scrub_pending());
             let mut pool = self.sksm_render_graphs.lock();
             if let Some(graph) = g {
+                graph.ctx.note_retained();
                 pool.graphs.put(id, graph, Instant::now());
             }
             pool.in_use &= !(1u32 << id);
@@ -9668,6 +9845,7 @@ impl Firmware {
         slot_id: u32,
         g: KBox<crate::queue::SksmRenderGraph>,
     ) {
+        g.ctx.poison();
         let mut q = self.quarantined_sksm_render.lock();
         match q.get_mut(slot_id as usize) {
             Some(slot @ None) => {
@@ -9689,6 +9867,7 @@ impl Firmware {
     /// Quarantine an undrained SKSM Compute graph until it can be reclaimed, so its QID
     /// and DMA objects are never reused while firmware may still reference them.
     pub(crate) fn quarantine_sksm_comp_graph(&self, g: KBox<crate::queue::SksmComputeGraph>) {
+        g.ctx.poison();
         let idx = g.qid.wrapping_sub(32) as usize;
         let mut q = self.quarantined_sksm_comp.lock();
         match q.get_mut(idx) {
