@@ -13933,6 +13933,40 @@ mod tests {
         assert!(!fw_agg_err.has_pending());
         s1.abort_all(EIO);
 
+        /* Bounded firmware-cached budget: >64 contexts and failed descriptor setups fall back
+         * cleanly to uncached, rollback frees pre-mapping slots, and late drops after
+         * release_cached() see released=true so they free immediately. */
+        {
+            let mut b = fw::FwCachedBudget::default();
+            for _ in 0..fw::FW_CACHED_CTX_MAX {
+                assert!(b.can_reserve(true, 0xc000));
+                b.commit_reserve(true, 0xc000);
+            }
+            assert!(!b.can_reserve(true, 0xc000));
+            /* Descriptor budget stays independent up to FW_CACHED_DESC_MAX_BYTES / MAX_OBJS. */
+            let chunk = 512 * 1024;
+            let mut desc_n = 0usize;
+            while b.can_reserve(false, chunk) {
+                b.commit_reserve(false, chunk);
+                desc_n += 1;
+            }
+            assert!(desc_n > 0);
+            assert!(b.desc_bytes <= fw::FW_CACHED_DESC_MAX_BYTES);
+            assert!(b.total_objs <= fw::FW_CACHED_MAX_OBJS);
+            assert!(!b.can_reserve(false, chunk));
+            /* Rollback on pre-mapping failure returns the slot. */
+            b.rollback_reserve(false, chunk);
+            assert!(b.can_reserve(false, chunk));
+            /* Late drop after release_cached() observes released=true and rejects new reserves. */
+            b.mark_released();
+            assert!(b.is_released());
+            assert!(!b.can_reserve(true, 0xc000));
+            assert!(!b.can_reserve(false, chunk));
+            b.reset();
+            assert!(!b.is_released());
+            assert!(b.can_reserve(true, 0xc000));
+        }
+
         /* G17P compute MCache range encoding & KickEntry binding (stock g17/fw/kick.rs). */
         let mut cdesc = ok!(alloc_buf(0x1000, 0));
         let mcnt = ok!(cmd::write_sksm_compute_mcache_g17p(
