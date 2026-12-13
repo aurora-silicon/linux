@@ -233,6 +233,40 @@ static void centauri_wowlan_abort_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, wifi->transport_paused);
 	KUNIT_EXPECT_TRUE(test, f->c->recover_deferred);
 }
+
+static void centauri_wowlan_wakeup_decode_test(struct kunit *test)
+{
+	struct cfg80211_wowlan_wakeup wakeup;
+	const char *reason = NULL;
+	u8 reply[12] = {};
+
+	/* Packet wake (type=1, value=1). */
+	put_unaligned_le32(1, reply);
+	put_unaligned_le32(1, reply + 4);
+	KUNIT_EXPECT_TRUE(test, wow_decode_wakeup_reason(reply, sizeof(reply),
+							 &wakeup, &reason));
+	KUNIT_EXPECT_FALSE(test, wakeup.disconnect);
+	KUNIT_EXPECT_EQ(test, wakeup.pattern_idx, -1);
+	KUNIT_EXPECT_STREQ(test, reason, "packet");
+
+	/* Unicast packet wake (type=1, value=0). */
+	put_unaligned_le32(0, reply + 4);
+	KUNIT_EXPECT_TRUE(test, wow_decode_wakeup_reason(reply, sizeof(reply),
+							 &wakeup, &reason));
+	KUNIT_EXPECT_STREQ(test, reason, "unicast-packet");
+
+	/* Firmware connection-loss event (type=2, value=3). */
+	put_unaligned_le32(2, reply);
+	put_unaligned_le32(3, reply + 4);
+	KUNIT_EXPECT_TRUE(test, wow_decode_wakeup_reason(reply, sizeof(reply),
+							 &wakeup, &reason));
+	KUNIT_EXPECT_TRUE(test, wakeup.disconnect);
+	KUNIT_EXPECT_STREQ(test, reason, "connection-loss");
+
+	/* Short reply reports no wakeup. */
+	KUNIT_EXPECT_FALSE(test, wow_decode_wakeup_reason(reply, 4,
+							  &wakeup, &reason));
+}
 #endif
 
 static void centauri_suspend_transport_posted_timeout_test(struct kunit *test)
@@ -651,6 +685,7 @@ static struct kunit_case centauri_wifi_cases[] = {
 #ifdef CONFIG_PM
 	KUNIT_CASE(centauri_wowlan_preflight_test),
 	KUNIT_CASE(centauri_wowlan_abort_test),
+	KUNIT_CASE(centauri_wowlan_wakeup_decode_test),
 #endif
 	KUNIT_CASE(centauri_suspend_transport_posted_timeout_test),
 	KUNIT_CASE(centauri_resume_failure_recovery_test),
