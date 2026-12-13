@@ -1686,6 +1686,8 @@ struct OutputAnchor {
     index: usize,
     /// Previous anchor point and a non-chain fence shared by the other outputs.
     scope: Option<(Fence, shim::OutFence)>,
+    /// Preallocated completion tracker node for `drm_aurora_queue_progress.completed_timeline`.
+    tl_node: Option<shim::TimelineNode>,
 }
 
 #[derive(Default)]
@@ -6287,14 +6289,43 @@ impl Drop for SksmRenderGraph {
     }
 }
 
+/// Peak PB page threshold (75% of the initial `cmd::M5_TVB_BLOCKS` heap) that latches sticky
+/// promotion to 77 blocks for both render pairs on the queue.
+pub(crate) const M5_TVB_PROMOTE_THRESHOLD_PAGES: u32 =
+    ((cmd::M5_TVB_BLOCKS * cmd::M5_PB_BLOCK_PAGES) * 3 / 4) as u32;
+/// First large render pixel count (>= 1920x1080) that proactively latches M5 TVB promotion
+/// so both render pairs promote cleanly at their next drained window before partial renders hit.
+pub(crate) const M5_TVB_LARGE_RENDER_PIXELS: u64 = 1920 * 1080;
+
+/// Whether a render or its pair's peak PB page counter should latch the queue's sticky
+/// `want_tvb_promote` flag on M5.
+pub(crate) const fn m5_tvb_should_latch(peak_pages: u32, width_px: u32, height_px: u32) -> bool {
+    peak_pages >= M5_TVB_PROMOTE_THRESHOLD_PAGES
+        || (width_px as u64) * (height_px as u64) >= M5_TVB_LARGE_RENDER_PIXELS
+}
+
+/// Whether an M5 render pair should promote its TVB from `cmd::M5_TVB_BLOCKS` to 77 blocks right
+/// now: requires the queue's sticky `want` flag, no promotion yet, an idle/drained pair, and no
+/// active backoff.
+pub(crate) const fn m5_tvb_should_promote(
+    want: bool,
+    promoted: bool,
+    in_flight: usize,
+    drained: bool,
+    deferred: bool,
+) -> bool {
+    want && !promoted && in_flight == 0 && drained && !deferred
+}
+
 impl KickOutputs {
-    fn attach(&mut self, fence: Fence) -> Result {
+    fn attach(&mut self, fence: Fence, timeline: Option<&shim::ProgressTimeline>) -> Result {
         attach_out_syncs(
             &mut self.stack,
             self.len,
             core::mem::take(&mut self.heap),
             self.anchor.take(),
             fence,
+            timeline,
         )
     }
 }
@@ -6307,9 +6338,13 @@ fn attach_out_syncs(
     mut heap_out: KVec<OutSync>,
     anchor: Option<OutputAnchor>,
     final_fence: Fence,
+    timeline: Option<&shim::ProgressTimeline>,
 ) -> Result {
     let anchor_idx = anchor.as_ref().map(|a| a.index);
-    let scope = anchor.and_then(|a| a.scope);
+    let (scope, tl_node) = match anchor {
+        Some(a) => (a.scope, a.tl_node),
+        None => (None, None),
+    };
     if let Some(aidx) = anchor_idx {
         let slot_ref = if aidx < stack_out_len {
             stack_out[aidx].as_mut().ok_or(EINVAL)?
@@ -6319,6 +6354,9 @@ fn attach_out_syncs(
         let (ref obj, _, point, ref mut chain_opt) = *slot_ref;
         if let Some(chain) = chain_opt.take() {
             obj.add_point(chain, &final_fence, point);
+        }
+        if let (Some(tl), Some(node)) = (timeline, tl_node) {
+            tl.arm(node, &final_fence, point);
         }
     }
 
@@ -6504,6 +6542,10 @@ struct QueueInner {
     lane_done: [u64; LANES],
     /// Publishes them (`backlog_work`); set once the queue exists, taken when it goes.
     worker: Option<shim::Backlog>,
+    /// Sticky queue-wide latch for M5 TVB promotion (`cmd::M5_TVB_BLOCKS` -> 77 blocks) once peak
+    /// PB pages reaches 75% of the initial heap or a large render is seen, so both render pairs
+    /// promote at their next drained window without waiting for a `% 8 == 0` coincidence.
+    want_tvb_promote: bool,
     ring_vmap_ptr: *mut u8,
     progress_vmap_ptr: *mut uapi::drm_aurora_queue_progress,
 }
@@ -6709,6 +6751,9 @@ pub(crate) struct Queue {
     quota: Arc<FileQuota>,
     _ring_vmap: kernel::drm::gem::shmem::VMapOwned<gem::AuroraGemData, 0>,
     _progress_vmap: kernel::drm::gem::shmem::VMapOwned<gem::AuroraGemData, PAGE_SIZE>,
+    /// Cumulative `completed_timeline` publisher into `_progress_vmap`; detached in `PinnedDrop`
+    /// before `_progress_vmap` is unmapped.
+    progress_timeline: shim::ProgressTimeline,
     pub(crate) stamp_slot: Arc<StampSlot>,
     pub(crate) render_stamp_slot: Arc<StampSlot>,
     /// Ended with EIO: the failure a failed kick's out-syncs carry (`failed_fence`), allocated
@@ -7904,6 +7949,11 @@ impl Queue {
         } else {
             None
         };
+        // SAFETY: `prog_ptr` is pinned by `progress_vmap` for the lifetime of `Queue`, and
+        // `progress_timeline.detach()` runs in `PinnedDrop::drop` before `progress_vmap` drops.
+        let progress_timeline =
+            unsafe { shim::ProgressTimeline::new(&raw mut (*prog_ptr).completed_timeline) }
+                .ok_or(ENOMEM)?;
         let render_log = RenderLog::new()?;
         let comp_log = ComputeLog::new()?;
         let qid = fw.alloc_qid()?;
@@ -8001,6 +8051,7 @@ impl Queue {
                 quota,
                 _ring_vmap: ring_vmap,
                 _progress_vmap: progress_vmap,
+                progress_timeline,
                 stamp_slot,
                 render_stamp_slot,
                 failed,
@@ -8053,6 +8104,7 @@ impl Queue {
                     lane_seq: [1; LANES],
                     lane_done: [0; LANES],
                     worker: None,
+                    want_tvb_promote: false,
                     ring_vmap_ptr: ring_ptr,
                     progress_vmap_ptr: prog_ptr,
                 }),
@@ -8953,11 +9005,21 @@ impl Queue {
             }
         }
 
+        let tl_node = if anchor_idx.is_some() {
+            Some(shim::TimelineNode::new().ok_or(ENOMEM)?)
+        } else {
+            None
+        };
+
         Ok(KickOutputs {
             stack: stack_out,
             len: stack_out_len,
             heap: heap_out,
-            anchor: anchor_idx.map(|index| OutputAnchor { index, scope }),
+            anchor: anchor_idx.map(|index| OutputAnchor {
+                index,
+                scope,
+                tl_node,
+            }),
             published: false,
         })
     }
@@ -10129,6 +10191,38 @@ impl Queue {
                                 }
                             }
                         } else {
+                            /* Proactively latch M5 TVB promotion (`cmd::M5_TVB_BLOCKS` -> 77
+                             * blocks) once peak PB pages hits >= 75% of the initial heap or on the
+                             * first large render, so both render pairs promote cleanly at their
+                             * very next drained window via worker handoff (preserving is_drained()
+                             * and m5_idle_inventory). */
+                            let mut want_tvb = g.want_tvb_promote;
+                            if !want_tvb {
+                                let sr_peak = {
+                                    let sr: &mut SksmRenderGraph = g.render_graph(rend_pair)?;
+                                    if sr.is_m5 && sr.m5_tvb.is_none() {
+                                        /* Amortize the shared counter read across eight
+                                         * submissions; the pixel-count check reads no counter. */
+                                        Some(if sr.submitted != 0 && sr.submitted % 8 == 0 {
+                                            sr.m5_pb_word(SksmRenderGraph::M5_PB_PEAK_PAGES)
+                                        } else {
+                                            0
+                                        })
+                                    } else {
+                                        None
+                                    }
+                                };
+                                if let Some(peak) = sr_peak {
+                                    if m5_tvb_should_latch(
+                                        peak,
+                                        cmd.render.width_px,
+                                        cmd.render.height_px,
+                                    ) {
+                                        g.want_tvb_promote = true;
+                                        want_tvb = true;
+                                    }
+                                }
+                            }
                             let sr: &mut SksmRenderGraph = g.render_graph(rend_pair)?;
                             if sr.last_reset_gen != prep_rgen {
                                 sr.last_reset_gen = prep_rgen;
@@ -10136,19 +10230,16 @@ impl Queue {
                                 sr.aux_fb_dirty = [true; SKSM_RENDER_SLOTS_MAX];
                             }
                             if sr.is_m5 {
-                                /* Amortize the shared counter read across eight submissions.
-                                 * A missed sample only postpones this optional extension. */
-                                if sr.m5_tvb.is_none()
-                                    && sr.submitted != 0
-                                    && sr.submitted % 8 == 0
-                                    && sr.m5_pb_word(SksmRenderGraph::M5_PB_PEAK_PAGES)
-                                        >= (cmd::M5_TVB_BLOCKS * cmd::M5_PB_BLOCK_PAGES) as u32
-                                    && rend_slot.in_flight() == 0
-                                    && sr.is_drained()
-                                    && !sr.tvb_deferred.is_some_and(|t| {
-                                        Instant::<Monotonic>::now() - t < TVB_GROWTH_RETRY
-                                    })
-                                {
+                                let deferred = sr.tvb_deferred.is_some_and(|t| {
+                                    Instant::<Monotonic>::now() - t < TVB_GROWTH_RETRY
+                                });
+                                if m5_tvb_should_promote(
+                                    want_tvb,
+                                    sr.m5_tvb.is_some(),
+                                    rend_slot.in_flight(),
+                                    sr.is_drained(),
+                                    deferred,
+                                ) {
                                     if prepare_on_worker(false, ring_prod.is_some()) {
                                         /* Let plan_blocked advance the ring and hand this render
                                          * to the worker. An early EAGAIN would retry the same
@@ -12933,7 +13024,7 @@ impl Queue {
                 of.arm(&leaves[..n], None)
             }
         };
-        outputs.attach(final_fence)?;
+        outputs.attach(final_fence, Some(&self.progress_timeline))?;
         // Provide the feed's 20 ms P-core capacity hint during active refill-bound or
         // GPU-bound streams (stock g17/feed.rs), falling back to the 8 ms burst hint.
         if let Some((_, file)) = submission {
@@ -13265,7 +13356,7 @@ impl Queue {
                 if published {
                     self.fw.arm_progress_watchdog();
                 }
-                outputs.attach(fence)?;
+                outputs.attach(fence, Some(&self.progress_timeline))?;
                 Ok(Next::Done)
             }
             Err(e) => self
@@ -13680,7 +13771,7 @@ impl Queue {
             return Err(e);
         }
         let failed = self.failed_fence(published, out);
-        outputs.attach(failed)?;
+        outputs.attach(failed, Some(&self.progress_timeline))?;
         Err(if refusal { EIO } else { e })
     }
 
@@ -14792,6 +14883,7 @@ impl PinnedDrop for Queue {
         let released = held.map(|held| self.release_held(held));
         /* A slot still registered (its pipe or graph quarantined) keeps its pending fences;
          * only the progress page, freed with this queue, is detached from it. */
+        self.progress_timeline.detach();
         self.stamp_slot.drain_retired_timestamps();
         self.render_stamp_slot.drain_retired_timestamps();
         crate::shim::vma_revoke(self.progress_bo.as_raw(), self.owner_file);
@@ -14856,7 +14948,7 @@ mod kick_output_tests {
             .take()
             .ok_or(EINVAL)?
             .arm(&[published.raw()], Some(EIO));
-        saved.outputs.attach(failed.clone())?;
+        saved.outputs.attach(failed.clone(), None)?;
         let point = timeline
             .fence_get()
             .ok_or(EINVAL)?

@@ -134,6 +134,12 @@ struct dma_fence *aurora_shim_out_arm(void *prealloc,
 void aurora_shim_out_keep(struct dma_fence *fence, u32 vm, u64 backlog,
 			  u64 seq);
 struct dma_fence *aurora_shim_out_published(struct dma_fence *fence, u32 vm);
+void *aurora_shim_timeline_alloc(u64 *completed_ptr);
+void aurora_shim_timeline_detach(void *timeline);
+void *aurora_shim_timeline_node_alloc(void);
+void aurora_shim_timeline_node_free(void *node);
+void aurora_shim_timeline_arm(void *timeline, void *node,
+			      struct dma_fence *fence, u64 point);
 void *aurora_shim_backlog_alloc(void (*fn)(void *), void *ctx);
 void aurora_shim_backlog_kick(void *backlog);
 int aurora_shim_backlog_selftest(int *cpus, int *policy, int *prio, int *online);
@@ -1495,6 +1501,140 @@ struct dma_fence *aurora_shim_out_arm(void *prealloc,
 
 	aurora_shim_out_resolve(fence, in, count, 0);
 	return fence;
+}
+
+/*
+ * Per-queue cumulative completed_timeline tracker writing to the queue's RO
+ * progress page with release semantics inside fence completion (after
+ * write_hardirq and VM status updates). Entries complete in strict submission
+ * order even when independent engines retire out of order.
+ */
+struct aurora_timeline {
+	spinlock_t lock;
+	struct kref ref;
+	u64 *completed_ptr;
+	u64 completed;
+	struct list_head pending;
+};
+
+struct aurora_timeline_node {
+	struct list_head link;
+	struct dma_fence_cb cb;
+	struct aurora_timeline *tl;
+	u64 point;
+	bool done;
+};
+
+static void aurora_timeline_release(struct kref *ref)
+{
+	struct aurora_timeline *tl =
+		container_of(ref, struct aurora_timeline, ref);
+
+	kfree(tl);
+}
+
+void *aurora_shim_timeline_alloc(u64 *completed_ptr)
+{
+	struct aurora_timeline *tl = kzalloc(sizeof(*tl), GFP_KERNEL);
+
+	if (!tl)
+		return NULL;
+	spin_lock_init(&tl->lock);
+	kref_init(&tl->ref);
+	tl->completed_ptr = completed_ptr;
+	INIT_LIST_HEAD(&tl->pending);
+	return tl;
+}
+
+void aurora_shim_timeline_detach(void *p)
+{
+	struct aurora_timeline *tl = p;
+	unsigned long flags;
+
+	if (!tl)
+		return;
+	spin_lock_irqsave(&tl->lock, flags);
+	tl->completed_ptr = NULL;
+	spin_unlock_irqrestore(&tl->lock, flags);
+	kref_put(&tl->ref, aurora_timeline_release);
+}
+
+void *aurora_shim_timeline_node_alloc(void)
+{
+	return kzalloc(sizeof(struct aurora_timeline_node), GFP_KERNEL);
+}
+
+void aurora_shim_timeline_node_free(void *node)
+{
+	kfree(node);
+}
+
+static void aurora_timeline_mark_done(struct aurora_timeline_node *node)
+{
+	struct aurora_timeline *tl = node->tl;
+	struct aurora_timeline_node *cur, *tmp;
+	unsigned long flags;
+	LIST_HEAD(freed);
+
+	spin_lock_irqsave(&tl->lock, flags);
+	node->done = true;
+	list_for_each_entry_safe(cur, tmp, &tl->pending, link) {
+		if (!cur->done)
+			break;
+		if (cur->point > tl->completed)
+			tl->completed = cur->point;
+		list_move_tail(&cur->link, &freed);
+	}
+	if (tl->completed_ptr)
+		smp_store_release(tl->completed_ptr, tl->completed);
+	spin_unlock_irqrestore(&tl->lock, flags);
+
+	list_for_each_entry_safe(cur, tmp, &freed, link) {
+		list_del(&cur->link);
+		kfree(cur);
+		kref_put(&tl->ref, aurora_timeline_release);
+	}
+}
+
+static void aurora_timeline_cb(struct dma_fence *fence, struct dma_fence_cb *cb)
+{
+	struct aurora_timeline_node *node =
+		container_of(cb, struct aurora_timeline_node, cb);
+
+	aurora_timeline_mark_done(node);
+}
+
+void aurora_shim_timeline_arm(void *p, void *prealloc,
+			      struct dma_fence *fence, u64 point)
+{
+	struct aurora_timeline *tl = p;
+	struct aurora_timeline_node *node = prealloc;
+	unsigned long flags;
+
+	if (!tl || !node || !fence || !point) {
+		kfree(node);
+		return;
+	}
+	node->tl = tl;
+	node->point = point;
+	node->done = false;
+
+	spin_lock_irqsave(&tl->lock, flags);
+	if (point <= tl->completed ||
+	    (!list_empty(&tl->pending) &&
+	     point <= list_last_entry(&tl->pending,
+				      struct aurora_timeline_node,
+				      link)->point)) {
+		spin_unlock_irqrestore(&tl->lock, flags);
+		kfree(node);
+		return;
+	}
+	kref_get(&tl->ref);
+	list_add_tail(&node->link, &tl->pending);
+	spin_unlock_irqrestore(&tl->lock, flags);
+
+	if (dma_fence_add_callback(fence, &node->cb, aurora_timeline_cb))
+		aurora_timeline_mark_done(node);
 }
 
 /*

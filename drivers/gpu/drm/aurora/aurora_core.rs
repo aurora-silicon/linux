@@ -3144,6 +3144,83 @@ mod tests {
         assert_eq!(rend_hole.through(5, 1), Through::At(rmk(5, 1, 105)));
     }
 
+    /// Proactive M5 TVB promotion latches sticky `want_tvb_promote` at >= 75% of
+    /// `cmd::M5_TVB_BLOCKS` or on the first large render, and promotes each render pair at its
+    /// next drained window without waiting for a `% 8 == 0` coincidence.
+    #[test]
+    fn test_m5_tvb_proactive_promotion() {
+        use crate::queue::{
+            m5_tvb_should_latch, m5_tvb_should_promote, M5_TVB_PROMOTE_THRESHOLD_PAGES,
+        };
+        assert_eq!(
+            M5_TVB_PROMOTE_THRESHOLD_PAGES,
+            (cmd::M5_TVB_BLOCKS * cmd::M5_PB_BLOCK_PAGES * 3 / 4) as u32
+        );
+        /* Small render below 75% peak pages does not latch. */
+        assert!(!m5_tvb_should_latch(
+            M5_TVB_PROMOTE_THRESHOLD_PAGES - 1,
+            1280,
+            720
+        ));
+        /* Peak pages >= 75% latches even on a small render. */
+        assert!(m5_tvb_should_latch(M5_TVB_PROMOTE_THRESHOLD_PAGES, 64, 64));
+        /* Large render (>= 1920x1080) latches proactively even at peak_pages == 0. */
+        assert!(m5_tvb_should_latch(0, 1920, 1080));
+        assert!(m5_tvb_should_latch(0, 2560, 1440));
+        /* Once latched, any drained, non-deferred, unpromoted pair promotes immediately. */
+        assert!(m5_tvb_should_promote(true, false, 0, true, false));
+        assert!(!m5_tvb_should_promote(false, false, 0, true, false));
+        assert!(!m5_tvb_should_promote(true, true, 0, true, false));
+        assert!(!m5_tvb_should_promote(true, false, 1, true, false));
+        assert!(!m5_tvb_should_promote(true, false, 0, false, false));
+        assert!(!m5_tvb_should_promote(true, false, 0, true, true));
+    }
+
+    /// `ProgressTimeline` publishes `drm_aurora_queue_progress.completed_timeline` in strict
+    /// cumulative order even when fences retire out of order, and stops writing after `detach`.
+    #[test]
+    fn test_progress_timeline_ordering() {
+        let mut page = uapi::drm_aurora_queue_progress {
+            ring_cons: 0,
+            pad: 0,
+            completed_timeline: 0,
+        };
+        let slot_a = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(21, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        ));
+        let slot_b = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(22, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        ));
+        let (f5, s5) = ok!(slot_a.push(false));
+        let (f6, s6) = ok!(slot_b.push(true));
+        let (f7, s7) = ok!(slot_b.push(true));
+        let (f8, s8) = ok!(slot_a.push(false));
+
+        // SAFETY: `page` outlives `tl` and `tl.detach()` runs before `page` drops.
+        let tl = ok!(unsafe { shim::ProgressTimeline::new(&raw mut page.completed_timeline) });
+        tl.arm(ok!(shim::TimelineNode::new()), &f5, 5);
+        tl.arm(ok!(shim::TimelineNode::new()), &f6, 6);
+        tl.arm(ok!(shim::TimelineNode::new()), &f7, 7);
+        tl.arm(ok!(shim::TimelineNode::new()), &f8, 8);
+        assert_eq!(page.completed_timeline, 0);
+
+        /* f6 and f7 complete out of order before f5: completed_timeline must stay 0! */
+        assert_eq!(slot_b.retire_hardirq(s7, 1), 2);
+        let _ = s6;
+        assert_eq!(page.completed_timeline, 0);
+
+        /* f5 completes: completed_timeline jumps across 5, 6, 7 to 7! */
+        assert_eq!(slot_a.retire_hardirq(s5, 1), 1);
+        assert_eq!(page.completed_timeline, 7);
+
+        /* After detach, retiring f8 must not touch `page.completed_timeline` or UAF. */
+        tl.detach();
+        assert_eq!(slot_a.retire_hardirq(s8, 1), 1);
+        assert_eq!(page.completed_timeline, 7);
+    }
+
     /// Classic renders of different VMs run side by side unless either has mesh shading, and
     /// none runs beside another VM's compute (stock g16/engine.rs:203-213 and 1597-1604). A
     /// render kept out is kept behind one fence of the work that keeps it out, found without

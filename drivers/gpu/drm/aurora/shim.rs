@@ -169,6 +169,16 @@ extern "C" {
         fence: *mut bindings::dma_fence,
         vm: u32,
     ) -> *mut bindings::dma_fence;
+    fn aurora_shim_timeline_alloc(completed_ptr: *mut u64) -> *mut c_void;
+    fn aurora_shim_timeline_detach(timeline: *mut c_void);
+    fn aurora_shim_timeline_node_alloc() -> *mut c_void;
+    fn aurora_shim_timeline_node_free(node: *mut c_void);
+    fn aurora_shim_timeline_arm(
+        timeline: *mut c_void,
+        node: *mut c_void,
+        fence: *mut bindings::dma_fence,
+        point: u64,
+    );
     fn aurora_shim_backlog_alloc(
         fn_cb: unsafe extern "C" fn(*mut c_void),
         ctx: *mut c_void,
@@ -1112,6 +1122,82 @@ impl OutFence {
         // SAFETY: `p` is an unarmed output fence from `aurora_shim_out_alloc`, which the fence
         // now owns.
         unsafe { kernel::dma_fence::Fence::from_raw(aurora_shim_out_init(p, 0)) }
+    }
+}
+
+/// Preallocated tracking node for [`ProgressTimeline::arm`], allocated before commit so attaching
+/// outputs never fails or allocates.
+pub(crate) struct TimelineNode(core::ptr::NonNull<c_void>);
+
+// SAFETY: an unarmed node is plain kmalloc memory owned by this handle.
+unsafe impl Send for TimelineNode {}
+
+impl TimelineNode {
+    pub(crate) fn new() -> Option<Self> {
+        // SAFETY: no preconditions; returns an owned allocation or null.
+        core::ptr::NonNull::new(unsafe { aurora_shim_timeline_node_alloc() }).map(Self)
+    }
+}
+
+impl Drop for TimelineNode {
+    fn drop(&mut self) {
+        // SAFETY: unarmed node owned by this handle.
+        unsafe { aurora_shim_timeline_node_free(self.0.as_ptr()) };
+    }
+}
+
+/// Per-queue cumulative `completed_timeline` publisher writing to the queue's RO progress page
+/// with release semantics when each cumulative submission's fence completes.
+pub(crate) struct ProgressTimeline(core::sync::atomic::AtomicPtr<c_void>);
+
+// SAFETY: synchronized internally by its spinlock and kref.
+unsafe impl Send for ProgressTimeline {}
+// SAFETY: synchronized internally by its spinlock and kref.
+unsafe impl Sync for ProgressTimeline {}
+
+impl ProgressTimeline {
+    /// # Safety
+    /// `completed_ptr` must remain valid until [`Self::detach`] or [`Drop`] completes.
+    pub(crate) unsafe fn new(completed_ptr: *mut u64) -> Option<Self> {
+        // SAFETY: caller guarantees `completed_ptr` stays valid until `detach()`.
+        let p = unsafe { aurora_shim_timeline_alloc(completed_ptr) };
+        (!p.is_null()).then(|| Self(core::sync::atomic::AtomicPtr::new(p)))
+    }
+
+    /// Arm a completion callback for `fence` at cumulative `point`.
+    /// Callers hold `&Queue`, so `arm` cannot race with `detach()` in `Queue`'s `PinnedDrop::drop`.
+    pub(crate) fn arm(&self, node: TimelineNode, fence: &kernel::dma_fence::Fence, point: u64) {
+        let tl = self.0.load(core::sync::atomic::Ordering::Acquire);
+        if tl.is_null() {
+            return;
+        }
+        let raw_node = node.0.as_ptr();
+        core::mem::forget(node);
+        // SAFETY: `tl` is live until `detach()`, `raw_node` transfers ownership to C, `fence` is live.
+        unsafe {
+            aurora_shim_timeline_arm(
+                tl,
+                raw_node,
+                kernel::dma_fence::RawDmaFence::raw(fence),
+                point,
+            )
+        };
+    }
+
+    pub(crate) fn detach(&self) {
+        let tl = self
+            .0
+            .swap(core::ptr::null_mut(), core::sync::atomic::Ordering::AcqRel);
+        if !tl.is_null() {
+            // SAFETY: owns the queue's reference to `tl`.
+            unsafe { aurora_shim_timeline_detach(tl) };
+        }
+    }
+}
+
+impl Drop for ProgressTimeline {
+    fn drop(&mut self) {
+        self.detach();
     }
 }
 
