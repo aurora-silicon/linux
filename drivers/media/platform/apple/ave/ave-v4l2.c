@@ -1049,14 +1049,24 @@ void ave_v4l2_suspend(struct ave_dev *ave)
 	}
 }
 
-static void ave_session_end(struct ave_ctx *ctx)
+static void ave_session_quiesce(struct ave_ctx *ctx, bool drain)
 {
 	struct ave_dev *ave = ctx->ave;
 
-	cancel_delayed_work_sync(&ctx->poll_work);
+	/*
+	 * Remove ctx from ave->sessions[] before cancelling poll_work so
+	 * neither ave_irq_work() nor ave_fw_mark_broken() can re-arm it
+	 * after cancellation.
+	 */
 	mutex_lock(&ave->hw_lock);
-	ave_session_close(ctx, true);
+	ave_session_close(ctx, drain);
 	mutex_unlock(&ave->hw_lock);
+	cancel_delayed_work_sync(&ctx->poll_work);
+}
+
+static void ave_session_end(struct ave_ctx *ctx)
+{
+	ave_session_quiesce(ctx, true);
 	ave_session_free(ctx);
 }
 
@@ -1356,11 +1366,11 @@ void ave_job_fail(struct ave_ctx *ctx, int err)
 	ave_return_bufs(ctx, v4l2_m2m_get_src_vq(m2m), VB2_BUF_STATE_ERROR);
 	ave_return_bufs(ctx, v4l2_m2m_get_dst_vq(m2m), VB2_BUF_STATE_ERROR);
 	spin_unlock_irqrestore(&ctx->queue_lock, flags);
-	cancel_delayed_work(&ctx->poll_work);
 	dev_err(ave->dev, "encoding failed: %d\n", err);
 	mutex_lock(&ave->hw_lock);
 	ave_session_close(ctx, false);
 	mutex_unlock(&ave->hw_lock);
+	cancel_delayed_work(&ctx->poll_work);
 	ave_session_free(ctx);
 	ave_reset_drain(ctx);
 }
@@ -1579,6 +1589,22 @@ static const struct v4l2_file_operations ave_fops = {
 	.mmap = v4l2_m2m_fop_mmap,
 };
 
+static void ave_v4l2_quiesce_and_release(struct ave_dev *ave, bool has_irq)
+{
+	if (has_irq)
+		free_irq(ave->irq, ave);
+	cancel_work_sync(&ave->irq_work);
+	if (ave->wq) {
+		destroy_workqueue(ave->wq);
+		ave->wq = NULL;
+	}
+	ave_mctf_release_m2m(ave);
+	if (ave->m2m_dev) {
+		v4l2_m2m_release(ave->m2m_dev);
+		ave->m2m_dev = NULL;
+	}
+}
+
 int ave_v4l2_register(struct ave_dev *ave)
 {
 	struct video_device *vdev = &ave->vdev;
@@ -1590,20 +1616,22 @@ int ave_v4l2_register(struct ave_dev *ave)
 	if (!ave->wq)
 		return -ENOMEM;
 	INIT_WORK(&ave->irq_work, ave_irq_work);
-	ret = ave_ipc_irq_init(ave, to_platform_device(ave->dev));
-	if (ret) {
-		dev_err_probe(ave->dev, ret, "cannot get the mailbox interrupt\n");
-		goto err_wq;
-	}
 
 	ret = v4l2_device_register(ave->dev, &ave->v4l2_dev);
 	if (ret)
-		goto err_irq;
+		goto err_wq;
 
 	ave->m2m_dev = v4l2_m2m_init(&ave_m2m_ops);
 	if (IS_ERR(ave->m2m_dev)) {
 		ret = PTR_ERR(ave->m2m_dev);
+		ave->m2m_dev = NULL;
 		goto err_v4l2;
+	}
+
+	ret = ave_ipc_irq_init(ave, to_platform_device(ave->dev));
+	if (ret) {
+		dev_err_probe(ave->dev, ret, "cannot get the mailbox interrupt\n");
+		goto err_m2m;
 	}
 
 	strscpy(vdev->name, AVE_NAME, sizeof(vdev->name));
@@ -1618,7 +1646,7 @@ int ave_v4l2_register(struct ave_dev *ave)
 
 	ret = video_register_device(vdev, VFL_TYPE_VIDEO, APPLE_M2M_VIDEO_NR);
 	if (ret)
-		goto err_m2m;
+		goto err_irq;
 	ret = ave_mctf_register(ave);
 	if (ret)
 		goto err_vdev;
@@ -1626,25 +1654,146 @@ int ave_v4l2_register(struct ave_dev *ave)
 
 err_vdev:
 	video_unregister_device(vdev);
+err_irq:
+	ave_v4l2_quiesce_and_release(ave, true);
+	v4l2_device_unregister(&ave->v4l2_dev);
+	return ret;
 err_m2m:
-	v4l2_m2m_release(ave->m2m_dev);
+	ave_v4l2_quiesce_and_release(ave, false);
 err_v4l2:
 	v4l2_device_unregister(&ave->v4l2_dev);
-err_irq:
-	free_irq(ave->irq, ave);
-	cancel_work_sync(&ave->irq_work);
 err_wq:
-	destroy_workqueue(ave->wq);
+	if (ave->wq) {
+		destroy_workqueue(ave->wq);
+		ave->wq = NULL;
+	}
 	return ret;
 }
 
 void ave_v4l2_unregister(struct ave_dev *ave)
 {
-	ave_mctf_unregister(ave);
+	ave_mctf_unregister_vdev(ave);
 	video_unregister_device(&ave->vdev);
-	v4l2_m2m_release(ave->m2m_dev);
+	ave_v4l2_quiesce_and_release(ave, true);
 	v4l2_device_unregister(&ave->v4l2_dev);
-	free_irq(ave->irq, ave);
-	cancel_work_sync(&ave->irq_work);
-	destroy_workqueue(ave->wq);
 }
+
+#if IS_ENABLED(CONFIG_VIDEO_APPLE_AVE_CMD_KUNIT_TEST)
+#include <kunit/test.h>
+#include <linux/completion.h>
+#include <linux/delay.h>
+
+struct ave_teardown_test_work {
+	struct work_struct work;
+	struct ave_dev *ave;
+	struct completion started;
+	bool m2m_alive;
+	bool mctf_alive;
+};
+
+static void ave_teardown_test_work_fn(struct work_struct *work)
+{
+	struct ave_teardown_test_work *tw =
+		container_of(work, struct ave_teardown_test_work, work);
+
+	complete(&tw->started);
+	usleep_range(5000, 6000);
+	tw->m2m_alive = READ_ONCE(tw->ave->m2m_dev) != NULL;
+	tw->mctf_alive = READ_ONCE(tw->ave->mctf_m2m) != NULL;
+}
+
+static void ave_session_end_quiesces_poll_work_test(struct kunit *test)
+{
+	struct ave_dev *ave;
+	struct ave_ctx *ctx;
+	struct ave_session *sess;
+
+	ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	sess = kunit_kzalloc(test, sizeof(*sess), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ave);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, sess);
+
+	mutex_init(&ave->hw_lock);
+	ave->fw_state = AVE_FW_OFF;
+	ave->wq = alloc_ordered_workqueue("ave-kunit-sess", 0);
+	KUNIT_ASSERT_NOT_NULL(test, ave->wq);
+
+	ctx->ave = ave;
+	ctx->sess = sess;
+	atomic_set(&ctx->ready, 1);
+	INIT_DELAYED_WORK(&ctx->poll_work, ave_poll_work);
+	INIT_WORK(&ave->irq_work, ave_irq_work);
+	ave->sessions[0] = ctx;
+
+	/* Arm poll_work and simulate a broken-firmware re-arm prior to close. */
+	queue_delayed_work(ave->wq, &ctx->poll_work, msecs_to_jiffies(5000));
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&ctx->poll_work));
+
+	/*
+	 * Close and detach under hw_lock first, then cancel poll_work via
+	 * ave_session_quiesce(). Once detached from ave->sessions[],
+	 * ave_irq_work() must not re-arm it.
+	 */
+	ave_session_quiesce(ctx, false);
+	KUNIT_EXPECT_PTR_EQ(test, ave->sessions[0], NULL);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&ctx->poll_work));
+
+	/* A late irq_work after close must not re-queue ctx->poll_work. */
+	ave_irq_work(&ave->irq_work);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&ctx->poll_work));
+
+	destroy_workqueue(ave->wq);
+	ave->wq = NULL;
+}
+
+static void ave_v4l2_teardown_drains_wq_before_m2m_release_test(struct kunit *test)
+{
+	struct ave_dev *ave;
+	struct ave_teardown_test_work tw;
+
+	ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ave);
+
+	INIT_WORK(&ave->irq_work, ave_irq_work);
+	ave->wq = alloc_ordered_workqueue("ave-kunit-teardown", 0);
+	KUNIT_ASSERT_NOT_NULL(test, ave->wq);
+
+	ave->m2m_dev = v4l2_m2m_init(&ave_m2m_ops);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(ave->m2m_dev));
+	ave->mctf_m2m = v4l2_m2m_init(&ave_m2m_ops);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(ave->mctf_m2m));
+	ave->mctf_registered = true;
+
+	tw.ave = ave;
+	tw.m2m_alive = false;
+	tw.mctf_alive = false;
+	init_completion(&tw.started);
+	INIT_WORK(&tw.work, ave_teardown_test_work_fn);
+	queue_work(ave->wq, &tw.work);
+	KUNIT_ASSERT_TRUE(test, wait_for_completion_timeout(&tw.started, HZ) > 0);
+
+	ave_v4l2_quiesce_and_release(ave, false);
+
+	KUNIT_EXPECT_TRUE(test, tw.m2m_alive);
+	KUNIT_EXPECT_TRUE(test, tw.mctf_alive);
+	KUNIT_EXPECT_PTR_EQ(test, ave->wq, NULL);
+	KUNIT_EXPECT_PTR_EQ(test, ave->m2m_dev, NULL);
+	KUNIT_EXPECT_PTR_EQ(test, ave->mctf_m2m, NULL);
+	KUNIT_EXPECT_FALSE(test, ave->mctf_registered);
+}
+
+static struct kunit_case ave_v4l2_teardown_test_cases[] = {
+	KUNIT_CASE(ave_session_end_quiesces_poll_work_test),
+	KUNIT_CASE(ave_v4l2_teardown_drains_wq_before_m2m_release_test),
+	{}
+};
+
+static struct kunit_suite ave_v4l2_teardown_test_suite = {
+	.name = "apple-ave-v4l2-teardown",
+	.test_cases = ave_v4l2_teardown_test_cases,
+};
+
+kunit_test_suite(ave_v4l2_teardown_test_suite);
+#endif

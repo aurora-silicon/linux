@@ -3,16 +3,16 @@
 /plugin/;
 
 /*
- * A T8140 external DCP node with an enabled Type-C display route and
- * firmware 27.2 properties. No drivers bind here; the test exercises
- * dcp_platform_probe_pipe() directly.
+ * A T8140 external DCP node with an enabled Type-C display route and an
+ * unsupported firmware 27.3 release (no H17P 27.3 method table). No drivers
+ * bind here; the test exercises dcp_platform_probe_pipe() directly.
  */
 &{/} {
 	dcp-h17p-ext-route-test {
 		dcpext {
 			compatible = "apple,t8140-dcpext", "apple,dcp";
-			apple,firmware-version = <27 2 0>;
-			apple,firmware-compat = <27 2 0>;
+			apple,firmware-version = <27 3 0>;
+			apple,firmware-compat = <27 3 0>;
 
 			typec-routes {
 				#address-cells = <1>;

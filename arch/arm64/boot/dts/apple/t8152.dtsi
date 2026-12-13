@@ -1,12 +1,27 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
- * Additional T8152 resources shared by J804 and J833ct.
- * Board files opt into the loader handoff and select peripherals.
+ * Shared by J804 and J833ct. The loader publishes usable RAM, the boot
+ * framebuffer and the release addresses of the CPUs it started.
  */
 
 #include "t8152-core.dtsi"
 
 / {
+	/* Retain the RAM handoff and secondary CPU park contract. */
+	aurora,minimal-boot;
+
+	chosen {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		framebuffer0: framebuffer@0 {
+			compatible = "apple,simple-framebuffer", "simple-framebuffer";
+			reg = <0 0 0 0>; /* Filled by the loader. */
+			status = "disabled";
+		};
+	};
+
 	reserved-memory {
 		#address-cells = <2>;
 		#size-cells = <2>;
@@ -15,7 +30,7 @@
 		smc_firmware: smc-firmware@30de00000 {
 			reg = <3 0x0de00000 0 0x120000>;
 			no-map;
-			status = "disabled";
+			status = "okay";
 		};
 	};
 
@@ -76,14 +91,14 @@
 			compatible = "apple,t8152-cluster-cpufreq";
 			reg = <2 0x10e20000 0 0x1000>;
 			#performance-domain-cells = <0>;
-			status = "disabled";
+			status = "okay";
 		};
 
 		m6_pm_cpufreq: performance-controller@211e20000 {
 			compatible = "apple,t8152-cluster-cpufreq";
 			reg = <2 0x11e20000 0 0x1000>;
 			#performance-domain-cells = <0>;
-			status = "disabled";
+			status = "okay";
 		};
 
 		wdt: watchdog@3082b0000 {
@@ -91,7 +106,7 @@
 			reg = <3 0x082b0000 0 0x4000>;
 			clocks = <&clkref>;
 			interrupts = <AIC_IRQ 447 IRQ_TYPE_LEVEL_HIGH>;
-			status = "disabled";
+			status = "okay";
 		};
 
 		smc_mbox: mailbox@30c710080 {
@@ -101,7 +116,7 @@
 				     <AIC_IRQ 759 IRQ_TYPE_LEVEL_HIGH>;
 			interrupt-names = "send-empty", "recv-not-empty";
 			#mbox-cells = <0>;
-			status = "disabled";
+			status = "okay";
 		};
 
 		smc: smc@30c600000 {
@@ -110,7 +125,7 @@
 			      <3 0x0de00000 0 0x120000>;
 			reg-names = "smc", "sram";
 			mboxes = <&smc_mbox>;
-			status = "disabled";
+			status = "okay";
 		};
 
 		mtp_mbox: mailbox@314710080 {
@@ -218,59 +233,59 @@
 
 /* Boards with a validated loader handoff enable these nodes together. */
 &aic {
-	status = "disabled";
+	status = "okay";
 };
 
 &cpu0 {
-	status = "disabled";
+	status = "okay";
 };
 
 &cpu1 {
-	status = "disabled";
+	status = "okay";
 };
 
 &cpu2 {
-	status = "disabled";
+	status = "okay";
 };
 
 &cpu3 {
-	status = "disabled";
+	status = "okay";
 };
 
 &cpu4 {
-	status = "disabled";
+	status = "okay";
 };
 
 &cpu5 {
-	status = "disabled";
+	status = "okay";
 };
 
 &cpu6 {
-	status = "disabled";
+	status = "okay";
 };
 
 &cpu7 {
-	status = "disabled";
+	status = "okay";
 };
 
 &cpu8 {
-	status = "disabled";
+	status = "okay";
 };
 
 &cpu9 {
-	status = "disabled";
+	status = "okay";
 };
 
 &cpu10 {
-	status = "disabled";
+	status = "okay";
 };
 
 &cpu11 {
-	status = "disabled";
+	status = "okay";
 };
 
 &{/timer} {
-	status = "disabled";
+	status = "okay";
 };
 
 #include "t8152-peripherals.dtsi"

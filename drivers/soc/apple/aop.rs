@@ -49,6 +49,7 @@ use kernel::{
         from_fourcc,
         EPICService,
         FakehidListener,
+        MotionCalibration,
         ReportListener,
         SourceRing,
         AOP, //
@@ -1436,6 +1437,7 @@ struct AopData {
     /// once the queue drains. Never held across a drain.
     #[pin]
     registration_gate: Mutex<aop_services::Claims>,
+    motion: Arc<Mutex<MotionCalibration>>,
     /// Set once by the first teardown; later teardowns return at once.
     removing: Atomic<bool>,
     /// Set when the transport starts closing; no call is started after it.
@@ -1659,6 +1661,8 @@ impl AopData {
             None
         };
         let claims = aop_services::Claims::new()?;
+        let motion =
+            MotionCalibration::for_controller(dev.resource_by_index(1).ok_or(EINVAL)?.start())?;
         Arc::pin_init(
             pin_init!(
                 AopData {
@@ -1666,6 +1670,7 @@ impl AopData {
                     epic_v4: cfg.epic_v4,
                     registration_queue,
                     registration_gate <- new_mutex!(claims),
+                    motion,
                     removing: Atomic::new(false),
                     transport_closing: Atomic::new(false),
                     cpu_started: Atomic::new(false),
@@ -2731,6 +2736,16 @@ impl AopData {
 }
 
 impl AOP for AopData {
+    fn calibrate_motion(&self, svc: &EPICService, write: &mut dyn FnMut() -> Result) -> Result {
+        if self.transport_closing.load(Acquire) {
+            return Err(ENODEV);
+        }
+        if self.sleeping.load(Acquire) {
+            return Err(EAGAIN);
+        }
+        self.motion.lock().calibrate(self, svc, write)
+    }
+
     fn epic_call(&self, svc: &EPICService, subtype: u16, msg_bytes: &[u8]) -> Result<u32> {
         if self.transport_closing.load(Acquire) {
             return Err(ENODEV);
@@ -3996,6 +4011,18 @@ impl platform::Driver for AopDriver {
         info: Option<&'bound Self::IdInfo>,
     ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
         let matched: &'static AopHwConfig = info.ok_or(ENODEV)?;
+
+        // OF lists all children. Its fwnode iterator lists only available
+        // ones. Do not start the coprocessor when the board has explicitly
+        // disabled every service. A tree without any service descriptions
+        // still gets normal firmware discovery.
+        let dev = pdev.as_ref();
+        if dev.of_node().is_some_and(|n| n.children().next().is_some())
+            && dev.fwnode().is_some_and(|n| n.children().next().is_none())
+        {
+            return Err(ENODEV);
+        }
+
         let cfg = matched.for_regions(AopData::has_fw_regions(pdev.as_ref()));
         if !core::ptr::eq(cfg, matched) {
             dev_info!(
@@ -4075,6 +4102,8 @@ impl platform::Driver for AopDriver {
         if setup_port {
             AopData::setup_open(&data, pdev.as_ref())?;
         }
+        let halted = asc_mmio.read(ASC_CPU_CONTROL).cpu_run() == 0;
+        data.motion.lock().starting(halted);
         asc_mmio.update(ASC_CPU_CONTROL, |r| r.with_const_cpu_run::<1>());
         data.cpu_started.store(true, Release);
         // The firmware runs from here on: a later unbind sees it running and
@@ -4103,6 +4132,7 @@ impl platform::Driver for AopDriver {
                 // nothing), then back to the halted state the bootloader
                 // left.
                 data.remove();
+                data.motion.lock().paused();
                 asc_mmio.update(ASC_CPU_CONTROL, |r| r.with_const_cpu_run::<0>());
                 dev_err!(
                     pdev.as_ref(),
