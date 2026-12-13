@@ -3505,6 +3505,8 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 		ret = -ESTALE;
 		goto out_release;
 	}
+	if (!port)
+		WRITE_ONCE(dcp->hdmi_hpd_drop_notified, false);
 	ret = dcp_assert_hpd_before_link_wait(dcp, port, late_hpd, dp2hdmi_13_5,
 					      &sampled_low);
 	if (ret) {
@@ -3566,9 +3568,11 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 		ret = 0;
 	} else if (!ret && dp2hdmi) {
 		/*
-		 * On 13.5 DP2HDMI the converter holds HPD itself (and an
-		 * adopted 13.5 session raises it below); newer adopted fixed
-		 * HDMI already asserted HPD before the link wait.
+		 * On 13.5 DP2HDMI the converter holds HPD itself;
+		 * dptxport_set_hpd() below raises the firmware's HPD only on
+		 * an adopted 13.5 session (whose release at start dropped it)
+		 * or after dcp_hdmi_hpd_notify(false) lowered it. Newer
+		 * adopted fixed HDMI already asserted HPD before the link wait.
 		 */
 		dev_dbg(dcp->dev,
 			"dcp_dptx_connect: no link configuration on port %u, HPD is the converter's\n",
@@ -3597,6 +3601,8 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 		dcp_dptx_gate_arm(dcp, port ? NULL : session);
 		ret = dptxport_set_hpd(dcp->dptxport[port].service, true);
 		dcp_dptx_gate_close(dcp);
+		if (!ret && !port)
+			WRITE_ONCE(dcp->hdmi_fw_hpd_low, false);
 		if (ret && late_hpd)
 			dev_err(dcp->dev,
 				"dcp_dptx_connect: failed to assert HPD after the link wait: %d\n",
@@ -3604,6 +3610,14 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 		/* T6030 external: out_withdraw drops the request as out_disconnect did. */
 		if (ret && (dcp->external || late_hpd))
 			goto out_withdraw;
+	} else if (!port && READ_ONCE(dcp->hdmi_fw_hpd_low) &&
+		   dcp_fabric_hdmi_hpd_notified(dcp)) {
+		/* Told when this display drops HPD, the firmware is told that it is there, too. */
+		err = dptxport_set_hpd(dcp->dptxport[port].service, true);
+		if (err)
+			dev_warn(dcp->dev, "HDMI: HPD high not passed to the firmware: %d\n", err);
+		else
+			WRITE_ONCE(dcp->hdmi_fw_hpd_low, false);
 	}
 	/*
 	 * Still admitted: a binding revoked during the wait leaves the display
@@ -5319,6 +5333,8 @@ static int dcp_dptx_release_locked(struct apple_dcp *dcp, u32 port)
 		if (ret)
 			return ret;
 		dcp->dptxport[port].connected = false;
+		if (!port)
+			WRITE_ONCE(dcp->hdmi_hpd_drop_notified, false);
 		dcp->dptxport[port].release_owed = false;
 		/* An answer may have come already. */
 		dcp_t8132_settle_locked(dcp);
@@ -17150,6 +17166,7 @@ static void dcp_restarted_hdmi_reconnect(struct apple_dcp *dcp)
 	scoped_guard(mutex, &dcp->hpd_mutex) {
 		dcp->dptxport[0].connected = false;
 		dcp->dptxport[1].connected = false;
+		WRITE_ONCE(dcp->hdmi_fw_hpd_low, false);
 	}
 	dcp_fixed_hdmi_reconnect(dcp, false);
 }

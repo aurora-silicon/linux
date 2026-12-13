@@ -33,6 +33,11 @@ def check(root, output):
     # afk_send_command_common(); afk_send_command_timeout_len() wraps it.
     if 'static int afk_send_command_common(' in afk:
         sender=extract(afk,'static int afk_send_command_common(')+'\n'+sender
+    if 'AFK_TIMEOUT_QUIET' in sender:
+        # A caller's quiet flag (afk.h) rides in the timeout; the sender takes it off.
+        quiet=[l for l in (root/'drivers/gpu/drm/apple/afk.h').read_text().splitlines() if l.startswith('#define AFK_TIMEOUT_QUIET')]
+        assert len(quiet)==1,'AFK_TIMEOUT_QUIET'
+        sender='#ifndef BIT\n#define BIT(n) (1UL << (n))\n#endif\n'+quiet[0]+'\n'+sender
     tx_lock='tx_lock,' if 'static int afk_epic_publish_locked(' in afk else ''
     # The command's queueing, which a tunnel connect's gate may hold (dcp_dptx_send_gated()).
     if 'static int afk_command_enqueue(' in afk:

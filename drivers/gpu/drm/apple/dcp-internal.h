@@ -1944,6 +1944,10 @@ struct apple_dcp {
 	struct mutex hdmi_converter_lock;
 	struct delayed_work hdmi_converter_off_wq;
 	bool hdmi_converter_on;
+	/* This HPD drop of the linked HDMI display went to dcp_hdmi_hpd_notify(). */
+	bool hdmi_hpd_drop_notified;
+	/* AP lowered firmware HPD via dcp_hdmi_hpd_notify(); raise it on connect. */
+	bool hdmi_fw_hpd_low;
 	/* T6030 HDMI converter service requests, see dcp-hdmi.c */
 	struct dcp_hdmi *hdmi;
 

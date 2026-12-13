@@ -34,7 +34,7 @@ prefix = r'''
 #define le32_to_cpu(x) (x)
 #define EPIC_SERVICE_CALL_MAGIC 0x69706378
 #define EPIC_SUBTYPE_STD_SERVICE 0xc0
-#define dev_warn(...) do {} while(0)
+#define dev_warn(...) do { warnings++; } while(0)
 #define dev_dbg(...) do {} while(0)
 struct epic_service_call {
  u8 pad0[2]; u16 group; u32 command, data_len, magic; u8 pad1[48];
@@ -43,7 +43,8 @@ struct dcp { void *dev; };
 struct ops { const char *name; };
 struct ep { struct dcp *dcp; int endpoint; bool inline_v2; };
 struct apple_epic_service { struct ep *ep; struct ops *ops; u32 channel; };
-static int error_status, malformed, short_header, too_long, wire_error;
+static int error_status, malformed, short_header, too_long, wire_error, warnings;
+static unsigned int sent_timeout;
 struct afk_ticket;
 static int afk_send_command_ticket(struct apple_epic_service *s, u8 type,
  const void *payload, size_t payload_len, void *output, size_t output_len,
@@ -56,7 +57,9 @@ static int afk_send_command_ticket(struct apple_epic_service *s, u8 type,
  assert(service_call);
  assert(payload_len==(s->ep->inline_v2?68:output_len));
  assert(call->data_len==(s->ep->inline_v2?4:4100));
- assert(type==0xc0 && timeout_ms==1000 && output_len>=68);
+ /* A quiet caller's flag reaches the sender, which takes it off the wait. */
+ assert(type==0xc0 && (timeout_ms & ~AFK_TIMEOUT_QUIET)==1000 && output_len>=68);
+ sent_timeout=timeout_ms;
  if(wire_error) return -ETIMEDOUT;
  call->group=1;call->command=7;call->magic=EPIC_SERVICE_CALL_MAGIC;
  call->data_len=too_long?5:4;
@@ -83,9 +86,19 @@ int main(void)
  assert(afk_service_call_timeout_len(&service,1,7,input,4,4096,output,128,0,1000,&received));
  short_header=0;too_long=1;
  assert(afk_service_call_timeout_len(&service,1,7,input,4,4096,output,128,0,1000,&received));
- too_long=0;wire_error=1;
+ too_long=0;wire_error=1;warnings=0;
  assert(afk_service_call_timeout_len(&service,1,7,input,4,4096,output,128,0,1000,&received)==-ETIMEDOUT);
- wire_error=0; ep.inline_v2=false;
+ assert(warnings==1 && sent_timeout==1000);
+ /* A caller that copes with no answer times out without a word in the log. */
+ warnings=0;
+ assert(afk_service_call_timeout_len(&service,1,7,input,4,4096,output,128,0,
+        1000|AFK_TIMEOUT_QUIET,&received)==-ETIMEDOUT);
+ assert(warnings==0 && sent_timeout==(1000|AFK_TIMEOUT_QUIET) && received==0);
+ /* Only a timeout is quiet: an answer with an error status still warns. */
+ wire_error=0;error_status=5;
+ assert(afk_service_call_timeout_len(&service,1,7,input,4,4096,output,128,0,
+        1000|AFK_TIMEOUT_QUIET,&received)==-EINVAL && warnings==1);
+ error_status=0; ep.inline_v2=false;
  received=999;
  assert(!afk_service_call_timeout_len(&service,1,7,input,4,4096,output,128,0,1000,&received));
  assert(received==4 && output[0]==0xde && output[3]==0xef && output[4]==0);
@@ -97,4 +110,10 @@ int main(void)
 wrapper = re.search(r"^int afk_service_call_timeout_len\([^;]*?\)\n\{.*?^\}\n", source, re.M | re.S)
 if not wrapper:
     raise RuntimeError("production service-call wrapper not found")
+# The quiet-timeout flag as afk.h defines it.
+header = (pathlib.Path(sys.argv[1]).parent / "afk.h").read_text()
+quiet = re.search(r"^#define AFK_TIMEOUT_QUIET\b.*$", header, re.M)
+if not quiet:
+    raise RuntimeError("AFK_TIMEOUT_QUIET not found in afk.h")
+prefix = "#ifndef BIT\n#define BIT(n) (1UL << (n))\n#endif\n" + quiet.group(0) + "\n" + prefix
 pathlib.Path(sys.argv[2]).write_text(prefix + source[start:end] + "\n" + wrapper.group(0) + suffix)

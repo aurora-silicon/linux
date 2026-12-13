@@ -251,4 +251,9 @@ unit = (prefix + "\n".join(call_ids) + "\n" + command.group(0) + "\n" + function
         function(afk, "afk_service_call_timeout_len") + "\n" +
         function(afk, "afk_service_call_timeout") + "\n" +
         function(dptx, "dptxport_set_hpd_timeout") + suffix)
+quiet = re.search(r"^#define AFK_TIMEOUT_QUIET\b.*$",
+                  pathlib.Path(sys.argv[1]).with_name("afk.h").read_text(), re.M)
+if quiet:
+    # The quiet-timeout flag as afk.h defines it.
+    unit = "#ifndef BIT\n#define BIT(n) (1UL << (n))\n#endif\n" + quiet.group(0) + "\n" + unit
 pathlib.Path(sys.argv[3]).write_text(unit)

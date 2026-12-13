@@ -87,6 +87,7 @@ FUNCTIONS = [
     ('fabric', 'dcp_t8132_ext_m4_node'), ('fabric', 'dcp_is_t8132_ext'),
     ('fabric', 'dcp_t8132_ext_hw'), ('fabric', 'dcp_t8132_late_release'),
     ('fabric', 'dcp_t8132_link_report_late'),
+    ('fabric', 'dcp_fabric_hdmi_hpd_notified'),
     ('dcp', 'dcp_session_locked'), ('dcp', 'dcp_session_valid_locked'),
     ('dcp', 'dcp_connect_session_valid_locked'), ('dcp', 'dcp_connect_session_valid'),
     ('dcp', 'dcp_typec_sessionless'), ('dcp', 'dcp_queue_typec_reconnect_locked'),
@@ -239,6 +240,21 @@ MUTATIONS = {
                                   '\tdcp_typec_blink_drop(dcp);\n',
                                   '\tdcp_typec_blink_drop(dcp);\n'
                                   '\tdisable_delayed_work_sync(&dcp->typec_blink_wq);\n'),
+    # The HDMI HPD-high goes to any output with the flag set, a tunnel's too.
+    'hdmi-hpd-high-any-output': ('dcp',
+                                 '\t} else if (!port && READ_ONCE(dcp->hdmi_fw_hpd_low) &&\n'
+                                 '\t\t   dcp_fabric_hdmi_hpd_notified(dcp)) {\n',
+                                 '\t} else if (!port && READ_ONCE(dcp->hdmi_fw_hpd_low)) {\n'),
+    # A connect keeps the drop latch of the display before it: its drop is never told.
+    'connect-keeps-drop-latch': ('dcp',
+                                 '\tif (!port)\n\t\tWRITE_ONCE(dcp->hdmi_hpd_drop_notified, false);\n'
+                                 '\tret = dcp_assert_hpd_before_link_wait(',
+                                 '\tret = dcp_assert_hpd_before_link_wait('),
+    # A release keeps the drop latch.
+    'release-keeps-drop-latch': ('dcp',
+                                 '\t\tif (!port)\n\t\t\tWRITE_ONCE(dcp->hdmi_hpd_drop_notified, false);\n'
+                                 '\t\tdcp->dptxport[port].release_owed = false;\n',
+                                 '\t\tdcp->dptxport[port].release_owed = false;\n'),
 }
 
 
@@ -445,6 +461,9 @@ struct apple_dcp {
 	     external_link_ready, external_error, placeholder_retried, main_display, rtkit_adopted,
 	     ext_idle_paused;
 	bool desktop_external, ext272_pipe_off;
+	/* A fixed HDMI output's HPD drop told to the firmware (dcp_hdmi_hpd_notify()) */
+	bool hdmi_hpd_drop_notified, hdmi_fw_hpd_low;
+	void *dp2hdmi_pwren;
 	struct dcp_ext272 *ext272;
 	struct apple_dcp_typec_route *active_typec_route;
 	int fixed_connector_type;
@@ -715,6 +734,7 @@ static bool dcp_is_typec_output(struct apple_dcp *d) { (void)d; return true; }
 static bool dcp_is_usb4_output(struct apple_dcp *d) { return d->dptx_tunnel; }
 static bool dcp_ext_dptx_607(struct apple_dcp *d) { (void)d; return false; }
 static bool dcp_dp2hdmi_link_optional(struct apple_dcp *d) { (void)d; return false; }
+static bool hdmi_hpd_notify = true;
 static bool dcp_uses_t6020_tunnel_flow(struct apple_dcp *d) { (void)d; return false; }
 /* A Type-C output: dcp_assert_hpd_before_link_wait() never reads a fixed HDMI HPD here. */
 static int gpiod_get_value_cansleep(void *gpio) { (void)gpio; assert(!"fixed HDMI HPD on a Type-C output"); return 0; }
@@ -1763,6 +1783,29 @@ static void blink_cases(void)
 	puts("ok blink: the hold's work stops and starts with the Type-C work; a cancelled hold is dropped");
 }
 
+/*
+ * The HPD-drop notify is a fixed DP-to-HDMI output's (dcp_fabric_hdmi_hpd_notified()):
+ * a tunnel's connect raises HPD once, as before, even with the HDMI flag left set,
+ * and port 0's connect and release clear the drop latch, so a new drop is told again.
+ */
+static void hdmi_hpd_cases(void)
+{
+	setup(&j713_27);
+	dcp->hdmi_hpd = dcp->dp2hdmi_pwren = dcp;
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	assert(!dcp_fabric_hdmi_hpd_notified(dcp));
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->hdmi_fw_hpd_low = dcp->hdmi_hpd_drop_notified = true;
+	dcp_typec_attach_deferred(dcp);
+	run_work();
+	assert(nrpcs == 4 && rpc_seen("hpd1") && hpd_high && dcp->dptxport[0].connected && !warns);
+	assert(!dcp->hdmi_hpd_drop_notified);
+	dcp->hdmi_hpd_drop_notified = true;
+	assert(dcp_dptx_disconnect(dcp, 0) == 0 && !dcp->dptxport[0].connected);
+	assert(!dcp->hdmi_hpd_drop_notified);
+	puts("ok hdmi hpd: a tunnel connects as before; its connect and release clear the drop latch");
+}
+
 int main(void)
 {
 	connect_cases();
@@ -1774,6 +1817,7 @@ int main(void)
 	lifetime_cases();
 	compact_cases();
 	blink_cases();
+	hdmi_hpd_cases();
 	puts("PASS firmware-27.2 T8132 dcpext deferred connect, revocation, DPMS, release and its fence");
 	return 0;
 }
