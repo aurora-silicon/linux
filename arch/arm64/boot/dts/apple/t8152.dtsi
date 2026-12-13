@@ -333,6 +333,8 @@
 			compatible = "apple,t8152-cluster-cpufreq";
 			reg = <2 0x10e20000 0 0x1000>;
 			#performance-domain-cells = <0>;
+			/* ADT fast-die-ctrl-ce-map lane 0: EACC. */
+			apple,fast-die-effort = <&pmp_report 0>;
 			status = "disabled";
 		};
 
@@ -340,6 +342,8 @@
 			compatible = "apple,t8152-cluster-cpufreq";
 			reg = <2 0x11e20000 0 0x1000>;
 			#performance-domain-cells = <0>;
+			/* ADT fast-die-ctrl-ce-map lane 1: PACC_ANE. */
+			apple,fast-die-effort = <&pmp_report 1>;
 			status = "disabled";
 		};
 
