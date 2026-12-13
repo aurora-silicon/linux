@@ -1610,3 +1610,4 @@ MODULE_FIRMWARE("mediatek/mt7932/policy/world-XZ.bin");
  */
 MODULE_FIRMWARE("mediatek/mt7932/policy/[A-Z][A-Z].bin");
 MODULE_FIRMWARE("mediatek/mt7932/policy-v2/[A-Z][A-Z].bin");
+MODULE_FIRMWARE("mediatek/mt7932/policy-v4/[A-Z][A-Z].bin");

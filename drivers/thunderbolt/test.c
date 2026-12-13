@@ -4824,7 +4824,7 @@ static void tb_test_dp_shared_rate_narrow_hbr3(struct kunit *test)
 	cm->regs[0][6][DP_REMOTE_CAP] = TB_TEST_CM_HBR3_X2;
 	KUNIT_EXPECT_EQ(test, tb_test_cm_rate_limit(test, cm->tb), 8100U);
 
-	/* Active 4-lane HBR3 tunnel at 4 active lanes falls back to HBR2 re-link */
+	/* Active 4-lane HBR3 tunnel at 4 active lanes holds re-pair until DPRX settles */
 	tb_test_cm_dp_tunnel_put(a);
 	cm->regs[0][5][ADP_DP_CS_0] = 0;
 	cm->regs[1][13][ADP_DP_CS_0] = 0;
