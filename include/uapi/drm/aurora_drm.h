@@ -143,6 +143,12 @@ enum drm_aurora_cap_flags {
  * DRM_AURORA_KICK_NO_QUERY_ACCESS in flags when no command of the submission
  * reads or writes query buffers, allowing cross-queue firmware waits even
  * when the producer queue has pending host-written timestamps.
+ *
+ * DRM_AURORA_FEAT_EXACT_COMPUTE_PRIOR: struct drm_aurora_pkt_render's
+ * ta_prior_compute and frag_prior_compute accept a 32-bit count back over
+ * earlier compute commands of this queue (1 for the immediately preceding
+ * compute, 2 for the penultimate compute, 0 for none). A count past the
+ * start of the queue waits for none. Without this bit, only 0 and 1 are taken.
  */
 enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_COMPUTE_RESOURCES		= 1ULL << 0,
@@ -162,6 +168,7 @@ enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_EXACT_RENDER_PRIOR		= 1ULL << 15,
 	DRM_AURORA_FEAT_COMPUTE_ATTACHMENTS		= 1ULL << 16,
 	DRM_AURORA_FEAT_KICK_NO_QUERY_ACCESS		= 1ULL << 17,
+	DRM_AURORA_FEAT_EXACT_COMPUTE_PRIOR		= 1ULL << 18,
 };
 
 enum drm_aurora_sched_tier {
@@ -524,7 +531,10 @@ struct drm_aurora_pkt_render {
 	 * starts; 0: do not. With DRM_AURORA_FEAT_EXACT_RENDER_PRIOR,
 	 * ta_prior_render and frag_prior_render also accept a 32-bit count
 	 * back from this packet (2 names the penultimate render). A count
-	 * past the start of the queue keeps the full wait. Other values
+	 * past the start of the queue keeps the full wait. With
+	 * DRM_AURORA_FEAT_EXACT_COMPUTE_PRIOR, ta_prior_compute and
+	 * frag_prior_compute accept a 32-bit count back over earlier compute
+	 * commands (a count past the start waits for none). Other values
 	 * are refused with EINVAL.
 	 */
 	__u64 ta_prior_render;

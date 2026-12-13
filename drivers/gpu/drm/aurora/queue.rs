@@ -828,10 +828,11 @@ fn renders_independent(cmds: &[DecodedCmd], i: usize, j: usize) -> bool {
             return false;
         }
     }
-    if b.render.ta_prior_compute != 0 || b.render.frag_prior_compute != 0 {
-        let compute_dep = cmds[i + 1..j]
-            .iter()
-            .any(|c| ring::render_target(c).is_some_and(|t| t >= a.rseq));
+    let (ta_c, frag_c) = ring::render_compute_targets(b);
+    if let Some(comp_t) = ta_c.max(frag_c) {
+        let compute_dep = cmds[i + 1..j].iter().any(|c| {
+            c.cseq <= comp_t && ring::render_target(c).is_some_and(|t| t >= a.rseq)
+        });
         if compute_dep {
             return false;
         }
@@ -6443,6 +6444,14 @@ struct QueueInner {
     /// Where the queue's newest published renders landed, by number, for the compute commands
     /// that wait for one of them (`ring::render_target`).
     render_log: RenderLog,
+    /// The compute commands taken from the ring, published or kept: the number of the newest
+    /// (`DecodedCmd::cseq`).
+    ring_computes: u64,
+    /// The number of the newest compute published; every compute before it is published too.
+    computes_published: u64,
+    /// Where the queue's newest published compute commands landed, by number, for renders that
+    /// wait on exact compute prefixes (`DRM_AURORA_FEAT_EXACT_COMPUTE_PRIOR`).
+    comp_log: ComputeLog,
     /// The compute QID counts against the owning file's share of queues.
     qid_claim: Option<QuotaClaim>,
     /// The render graph counts against the owning file's share of SKSM render graphs.
@@ -6544,11 +6553,13 @@ impl QueueInner {
         }
     }
 
-    /// `cmd`, taken from the ring, is committed, published or kept: a render's number is taken
-    /// (`ring::number`).
+    /// `cmd`, taken from the ring, is committed, published or kept: its render or compute
+    /// sequence number is taken (`ring::number`).
     fn took(&mut self, cmd: &DecodedCmd) {
         if cmd.pkt_type == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16 {
             self.ring_renders = cmd.rseq;
+        } else if cmd.pkt_type == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16 {
+            self.ring_computes = cmd.cseq;
         }
     }
 
@@ -6556,6 +6567,12 @@ impl QueueInner {
     fn published_render(&mut self, cmd: &DecodedCmd, mark: RenderMark) {
         self.render_log.note(mark);
         self.renders_published = self.renders_published.max(cmd.rseq);
+    }
+
+    /// Compute `cmd` is published, landing at `mark` (`ComputeLog`).
+    fn published_compute(&mut self, cmd: &DecodedCmd, mark: ComputeMark) {
+        self.comp_log.note(mark);
+        self.computes_published = self.computes_published.max(cmd.cseq);
     }
 
     /// The ring consumed through `to`.
@@ -7122,12 +7139,15 @@ impl RenderLog {
     /// What a compute command waiting for render `target` and every render before it waits for on
     /// render pair `pair`: the greatest kick there of the renders numbered up to `target` (a
     /// replay's comes after the renders before it), nothing when none ran there, or the pair's
-    /// newest once the log has let renders go.
+    /// newest once the log has let renders go. Stale slots whose `seq + RENDER_LOG <= newest`
+    /// (left behind by a skipped/cancelled sequence hole) are ignored so eviction falls back to
+    /// `Through::Newest`.
     pub(crate) fn through(&self, target: u64, pair: usize) -> Through {
+        let floor = self.newest.saturating_sub(RENDER_LOG as u64);
         let at = self
             .marks
             .iter()
-            .filter(|m| m.seq != 0 && m.seq <= target && usize::from(m.pair) == pair)
+            .filter(|m| m.seq > floor && m.seq <= target && usize::from(m.pair) == pair)
             .max_by_key(|m| m.kick);
         match at {
             Some(m) => Through::At(*m),
@@ -7146,6 +7166,167 @@ pub(crate) fn fs_kick_through(last: Option<(u32, u64)>, through: Through) -> Opt
         Through::At(m) => last.map(|(qid, ts)| (qid, ts.min(m.kick))),
         Through::Newest => last,
     }
+}
+
+/// The newest published compute commands of a queue a `ComputeLog` holds.
+pub(crate) const COMPUTE_LOG: usize = 128;
+
+/// Where a published compute command landed (`ComputeLog`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ComputeMark {
+    /// Its number in the queue's ring order (`DecodedCmd::cseq`), from 1.
+    pub(crate) seq: u64,
+    /// SKSM: its compute kick timestamp.
+    pub(crate) kick: u64,
+    /// SKSM: its stamp in its channel's slot, which names its fence.
+    pub(crate) stamp: u64,
+    /// The compute channel it ran on.
+    pub(crate) ch: u8,
+}
+
+impl ComputeMark {
+    const EMPTY: Self = Self {
+        seq: 0,
+        kick: 0,
+        stamp: 0,
+        ch: 0,
+    };
+}
+
+/// What a render stage waiting for a compute command and every compute before it waits for on one
+/// compute channel (`ComputeLog::through`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CompThrough {
+    /// No such compute ran on the channel.
+    Nothing,
+    /// The newest landing of those computes on the channel.
+    At(ComputeMark),
+    /// Some may be older than the log holds: the channel's newest compute stands in.
+    Newest,
+}
+
+/// The newest `COMPUTE_LOG` published compute commands of a queue by number, each where it landed,
+/// so that a render's TA and fragment stages wait in firmware only through the exact compute
+/// prefixes named by `ta_prior_compute` and `frag_prior_compute`. Allocated once with the queue.
+pub(crate) struct ComputeLog {
+    /// By number modulo `COMPUTE_LOG`; number 0 is an empty entry.
+    marks: KVec<ComputeMark>,
+    /// The newest number noted.
+    newest: u64,
+}
+
+impl ComputeLog {
+    pub(crate) fn new() -> Result<Self> {
+        let mut marks = KVec::with_capacity(COMPUTE_LOG, GFP_KERNEL)?;
+        for _ in 0..COMPUTE_LOG {
+            marks
+                .push_within_capacity(ComputeMark::EMPTY)
+                .map_err(|_| ENOMEM)?;
+        }
+        Ok(Self { marks, newest: 0 })
+    }
+
+    /// The compute numbered `m.seq` landed at `m`; a replay lands again. An entry never goes back
+    /// to an older number.
+    pub(crate) fn note(&mut self, m: ComputeMark) {
+        if m.seq == 0 {
+            return;
+        }
+        let i = (m.seq % COMPUTE_LOG as u64) as usize;
+        if let Some(e) = self.marks.get_mut(i).filter(|e| e.seq <= m.seq) {
+            *e = m;
+        }
+        self.newest = self.newest.max(m.seq);
+    }
+
+    /// What a render waiting through compute `target` waits for on compute channel `ch`: the
+    /// greatest kick there of computes numbered up to `target`, nothing when none ran there, or
+    /// the channel's newest once older computes have been evicted. Stale slots whose
+    /// `seq + COMPUTE_LOG <= newest` (left behind by a skipped/cancelled sequence hole) are
+    /// ignored so eviction falls back to `CompThrough::Newest`.
+    pub(crate) fn through(&self, target: u64, ch: usize) -> CompThrough {
+        let floor = self.newest.saturating_sub(COMPUTE_LOG as u64);
+        let at = self
+            .marks
+            .iter()
+            .filter(|m| m.seq > floor && m.seq <= target && usize::from(m.ch) == ch)
+            .max_by_key(|m| m.kick);
+        match at {
+            Some(m) => CompThrough::At(*m),
+            None if self.newest > COMPUTE_LOG as u64 => CompThrough::Newest,
+            None => CompThrough::Nothing,
+        }
+    }
+}
+
+/// The compute kick a render stage waits for on a compute channel whose newest is `last`, for
+/// `through` (`ComputeLog::through`): never a later kick than `last`, which a GPU recovery leaves
+/// as the newest kick still running.
+pub(crate) fn comp_kick_through(
+    last: Option<(u32, u64)>,
+    through: CompThrough,
+) -> Option<(u32, u64)> {
+    match through {
+        CompThrough::Nothing => None,
+        CompThrough::At(m) => last.map(|(qid, ts)| (qid, ts.min(m.kick))),
+        CompThrough::Newest => last,
+    }
+}
+
+/// Resolve a render's exact per-stage compute dependencies into `ta_out` and `fs_out`.
+///
+/// When `promote_frag_to_ta` is true (unconditionally on M5), `frag_target` is always promoted
+/// onto `ta_out` (`ta_target.max(frag_target)`) so a partial render triggered during tiling
+/// cannot start a fragment pass before its fragment-stage compute dependency completes (R1/R8),
+/// while still narrowing each channel's wait to the exact compute prefix instead of the newest
+/// compute kick on that channel. On G17P (`promote_frag_to_ta == false`), `ta_out` takes
+/// `comp_log.through(ta_target, ch)` and (when `frag_target > ta_target`) `fs_out` takes only
+/// the channels where `comp_log.through(frag_target, ch)` advances past what `ta_out` already
+/// waits for.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_render_compute_deps(
+    comp_log: &ComputeLog,
+    prior_comp_kicks: &[Option<(u32, u64)>; COMPUTE_CHANNELS_MAX],
+    ta_target: Option<u64>,
+    frag_target: Option<u64>,
+    promote_frag_to_ta: bool,
+    dep_class: u64,
+    ta_out: &mut [(u32, u64, u64)],
+    fs_out: &mut [(u32, u64, u64)],
+) -> (usize, usize) {
+    let eff_ta = if promote_frag_to_ta {
+        ta_target.max(frag_target)
+    } else {
+        ta_target
+    };
+    let mut ta_n = 0usize;
+    let mut fs_n = 0usize;
+    for (ch, &last) in prior_comp_kicks.iter().enumerate() {
+        let Some((qid, latest_ts)) = last else {
+            continue;
+        };
+        let ta_kick =
+            eff_ta.and_then(|t| comp_kick_through(Some((qid, latest_ts)), comp_log.through(t, ch)));
+        if let Some((cqid, cts)) = ta_kick {
+            if let Some(slot) = ta_out.get_mut(ta_n) {
+                *slot = (cqid, cts, dep_class);
+                ta_n += 1;
+            }
+        }
+        if !promote_frag_to_ta && frag_target > ta_target {
+            if let Some((cqid, cts)) = frag_target
+                .and_then(|t| comp_kick_through(Some((qid, latest_ts)), comp_log.through(t, ch)))
+            {
+                if ta_kick.is_none_or(|(_, tk)| cts > tk) {
+                    if let Some(slot) = fs_out.get_mut(fs_n) {
+                        *slot = (cqid, cts, dep_class);
+                        fs_n += 1;
+                    }
+                }
+            }
+        }
+    }
+    (ta_n, fs_n)
 }
 
 /// The newest kick `last` (a QID and its kick timestamp) of a compute channel or render pair that a
@@ -7724,6 +7905,7 @@ impl Queue {
             None
         };
         let render_log = RenderLog::new()?;
+        let comp_log = ComputeLog::new()?;
         let qid = fw.alloc_qid()?;
         let (event_id, mut classic_comp, user_stamp_cpu, stamp_base) = if spec.is_classic() {
             let pipe = match fw.checkout_classic_comp_pipe(qid) {
@@ -7842,6 +8024,9 @@ impl Queue {
                     ring_renders: 0,
                     renders_published: 0,
                     render_log,
+                    ring_computes: 0,
+                    computes_published: 0,
+                    comp_log,
                     qid_claim: Some(qid_claim),
                     sksm_render_claim: None,
                     sibling_claim: None,
@@ -9071,8 +9256,10 @@ impl Queue {
                 }
                 drained = h.next + cmds.len() == h.cmds.len();
             }
-            /* Numbered from the renders taken so far: those of the batch that commit take them. */
+            /* Numbered from the renders and computes taken so far: those of the batch that
+             * commit take them. */
             let mut renders = g.ring_renders;
+            let mut computes = g.ring_computes;
             while let Some((mut cmd, is_nop)) = ring::read_next(
                 ring_slice,
                 ring_mask,
@@ -9084,7 +9271,7 @@ impl Queue {
             )? {
                 self.plan_fits(&cmd)?;
                 if !is_nop {
-                    ring::number(&mut cmd, &mut renders);
+                    ring::number(&mut cmd, &mut renders, &mut computes);
                     cmds.push(cmd, GFP_KERNEL)?;
                     if cmds.len() == KICK_BATCH {
                         drained = false;
@@ -10498,6 +10685,7 @@ impl Queue {
                                 Some(k) => self.fw.classic_scs_bind(k, &manager, &fence),
                                 None => self.fw.classic_base_bind(&manager, &fence),
                             };
+                            g.computes_published = g.computes_published.max(cmd.cseq);
                             g.last_was_compute = true;
                             fence
                         } else {
@@ -10969,6 +11157,15 @@ impl Queue {
                                 );
                             }
                             g.last_comp_kick[comp_ch] = Some((comp_qid, kick_ts));
+                            g.published_compute(
+                                cmd,
+                                ComputeMark {
+                                    seq: cmd.cseq,
+                                    kick: kick_ts,
+                                    stamp: stamp_val,
+                                    ch: comp_ch as u8,
+                                },
+                            );
                             if !is_m5 {
                                 /* Retain the actual foreign/render producer AND any omitted
                                  * same-QID compute producer so retirement and G17P restart replay
@@ -11246,9 +11443,10 @@ impl Queue {
                         /* Push TA ring entries:
                          * [Compute->TA hold barrier before InitBM if active], [InitBM],
                          * [optional FS->TA barrier], [optional Compute->TA barrier], ta_work */
+                        let (ta_comp_t, frag_comp_t) = ring::render_compute_targets(cmd);
                         let mut ta_head = pipe.ta_head;
                         let mut ta_waited_compute = false;
-                        if acq.init_buffer && (cmd.render.ta_prior_compute != 0 || is_g15_abi) {
+                        if acq.init_buffer && (ta_comp_t.is_some() || is_g15_abi) {
                             if let Some((comp_user_stamp_va, comp_target, comp_ev)) = comp_bar {
                                 let ta_comp_bar_off = ta_bar_off + 0x40;
                                 // SAFETY: `ta_comp_bar_off + 0x40 <= CL_R_WORK_TOTAL_BYTES`.
@@ -11320,7 +11518,7 @@ impl Queue {
                                 );
                             }
                         }
-                        if !ta_waited_compute && cmd.render.ta_prior_compute != 0 {
+                        if !ta_waited_compute && ta_comp_t.is_some() {
                             if let Some((comp_user_stamp_va, comp_target, comp_ev)) = comp_bar {
                                 let ta_comp_bar_off = ta_bar_off + 0x40;
                                 // SAFETY: `ta_comp_bar_off + 0x40 <= CL_R_WORK_TOTAL_BYTES`.
@@ -11381,7 +11579,7 @@ impl Queue {
                         /* Push FS ring entries: [optional Compute->FS barrier FIRST], own-TA barrier
                          * (scene + 0x340), fs_work (matches g16::engine::submit_render). */
                         let mut fs_head = pipe.fs_head;
-                        if cmd.render.frag_prior_compute != 0 && !ta_waited_compute {
+                        if frag_comp_t.is_some() && !ta_waited_compute {
                             if let Some((comp_user_stamp_va, comp_target, comp_ev)) = comp_bar {
                                 // SAFETY: `fs_bar_off + 0x40 <= CL_R_WORK_TOTAL_BYTES`.
                                 unsafe {
@@ -11522,14 +11720,17 @@ impl Queue {
                                 prior_comp_kicks[ch + 1] = g.last_comp_kick[ch + 1];
                             }
                         }
-                        /* G17P: the compute command it waits for in firmware, its channel's
-                         * newest. */
-                        let producer = (!self.spec.is_m5_family()
-                            && (cmd.render.ta_prior_compute != 0
-                                || cmd.render.frag_prior_compute != 0))
-                            .then_some(prior_comp_kicks.first().copied().flatten())
+                        /* G17P: the compute command it waits for in firmware on channel 0. */
+                        let (ta_comp_target, frag_comp_target) = ring::render_compute_targets(cmd);
+                        let producer = (!self.spec.is_m5_family())
+                            .then(|| ta_comp_target.max(frag_comp_target))
                             .flatten()
-                            .and_then(|_| self.stamp_slot.latest_pending());
+                            .filter(|_| prior_comp_kicks[0].is_some())
+                            .and_then(|t| match g.comp_log.through(t, 0) {
+                                CompThrough::Nothing => None,
+                                CompThrough::At(m) => self.stamp_slot.pending_fence(m.stamp),
+                                CompThrough::Newest => self.stamp_slot.latest_pending(),
+                            });
                         /* The newest FS kick of the queue's other render pair, while it has
                          * renders in flight. */
                         let other_pair = 1 - rend_pair;
@@ -11570,6 +11771,24 @@ impl Queue {
                                 }
                             }
                         }
+                        let is_m5_pre = self.spec.is_m5_family();
+                        let comp_dep_class = m5_dependency_class(is_m5_pre);
+                        /* On M5, a partial render runs a fragment pass during tiling before
+                         * `fs_deps` is consulted, so always promote `frag_comp_target` onto the
+                         * tiling kick (`ta_target.max(frag_target)`) while still narrowing to the
+                         * exact compute prefix (R1/R8). G17P keeps split TA/FS compute waits. */
+                        let mut ta_comp_deps = [(0u32, 0u64, 0u64); COMPUTE_CHANNELS_MAX];
+                        let mut fs_comp_deps = [(0u32, 0u64, 0u64); COMPUTE_CHANNELS_MAX];
+                        let (ta_comp_n, fs_comp_n) = resolve_render_compute_deps(
+                            &g.comp_log,
+                            &prior_comp_kicks,
+                            ta_comp_target,
+                            frag_comp_target,
+                            is_m5_pre,
+                            comp_dep_class,
+                            &mut ta_comp_deps,
+                            &mut fs_comp_deps,
+                        );
                         let sr: &mut SksmRenderGraph = g.render_graph(rend_pair)?;
                         let wn_turn = match (wn.take(), wn_share.take()) {
                             (Some(claim), _) => WnTurn::Own(claim),
@@ -12031,35 +12250,21 @@ impl Queue {
                             ta_deps[ta_deps_len] = (hqid, hts, 2u64);
                             ta_deps_len += 1;
                         }
-                        let comp_dep_class = m5_dependency_class(is_m5);
-                        let mut ta_waited_comp = false;
-                        /* On 2-pair M5 queues with the other pair busy, promote a fragment-only
-                         * compute wait onto TA so ordered partial rendering cannot race a compute
-                         * dependency on the sibling pair (stock g17/queue/render.rs:985,1071). */
-                        let ordered_indirect = is_m5 && other_busy;
-                        if cmd.render.ta_prior_compute != 0
-                            || (ordered_indirect && cmd.render.frag_prior_compute != 0)
-                        {
-                            for &(cqid, cts) in prior_comp_kicks.iter().flatten() {
-                                ta_deps[ta_deps_len] = (cqid, cts, comp_dep_class);
-                                ta_deps_len += 1;
-                                ta_waited_comp = true;
-                            }
+                        for dep in ta_comp_deps.iter().take(ta_comp_n) {
+                            ta_deps[ta_deps_len] = *dep;
+                            ta_deps_len += 1;
                         }
+                        let mut fs_deps = [(0u32, 0u64, 0u64); 1 + COMPUTE_CHANNELS_MAX];
+                        fs_deps[0] = (sr.ta_qid, kick_ts, 1u64);
+                        for (i, dep) in fs_comp_deps.iter().take(fs_comp_n).enumerate() {
+                            fs_deps[1 + i] = *dep;
+                        }
+                        let fs_deps_len = 1 + fs_comp_n;
                         /* Other queues' kicks this KICK waits for in firmware (`FwWaits`); FS
                          * follows TA. */
                         let fw_taken =
                             fw_waits.take(false, rend_pair, &mut ta_deps[ta_deps_len..]);
                         ta_deps_len += fw_taken;
-                        let mut fs_deps = [(0u32, 0u64, 0u64); 1 + COMPUTE_CHANNELS_MAX];
-                        fs_deps[0] = (sr.ta_qid, kick_ts, 1u64);
-                        let mut fs_deps_len = 1usize;
-                        if cmd.render.frag_prior_compute != 0 && !ta_waited_comp {
-                            for &(cqid, cts) in prior_comp_kicks.iter().flatten() {
-                                fs_deps[fs_deps_len] = (cqid, cts, comp_dep_class);
-                                fs_deps_len += 1;
-                            }
-                        }
 
                         if !is_m5 {
                             /* Exact G17P HAL200 sequence:
@@ -12795,7 +13000,8 @@ impl Queue {
         if self.lane(cmd) == LANE_COMPUTE {
             return ring::render_target(cmd).is_some_and(|t| t > g.renders_published);
         }
-        ring::barrier_bits(cmd) & 2 != 0
+        let (ta_c, frag_c) = ring::render_compute_targets(cmd);
+        ta_c.max(frag_c).is_some_and(|t| t > g.computes_published)
     }
 
     /// Plan the ring's commands in `span` (from, to) as kept (`KeepPlan`), each lane in its
@@ -12817,6 +13023,7 @@ impl Queue {
         let (mut cons, prod) = span;
         let (reason, index) = why;
         let mut renders = g.ring_renders;
+        let mut computes = g.ring_computes;
         while let Some((mut cmd, is_nop)) = ring::read_next(
             ring_slice,
             ring_mask,
@@ -12830,7 +13037,7 @@ impl Queue {
             if is_nop {
                 continue;
             }
-            ring::number(&mut cmd, &mut renders);
+            ring::number(&mut cmd, &mut renders, &mut computes);
             let lane = self.lane(&cmd);
             let o = LANES - 1 - lane;
             let after = if self.crosses(g, &cmd) && plan.held.get(o).copied().unwrap_or(false) {
@@ -12848,6 +13055,7 @@ impl Queue {
         }
         plan.ensure_part((reason, *index))?;
         g.ring_renders = renders;
+        g.ring_computes = computes;
         g.advance_cons(prod);
         Ok(())
     }
