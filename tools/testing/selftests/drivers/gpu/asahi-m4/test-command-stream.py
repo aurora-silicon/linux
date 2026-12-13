@@ -107,6 +107,7 @@ render_admission = (
     command[command.index('/// Checks that `[start, end)`'):command.index('/// Parses the attachment list')]
     + command[command.index('/// Whether a GVA can be named by a 32-bit compact pointer.'):command.index('/// Per-command compute admission.')]
 )
+capacities += '\n' + re.search(r'pub\(crate\) const WIDE_RENDER_WINDOW: u64 = .*?;', hardware)[0]
 g17 = (ROOT / 'drivers/gpu/drm/asahi/g17/command.rs').read_text()
 # The stage-prefix offset and the render payload reader precede the parser.
 g17_parser = g17[g17.index('/// Where a render command\'s stage-prefix fields start'):g17.index('#[derive(Clone, Copy, PartialEq, Eq)]')]
@@ -751,6 +752,7 @@ mod render_admission_tests {
         }
     }
     pub(crate) struct Context<'a> {
+        pub(crate) wide_render_scs: bool,
         pub(crate) vm: &'a mmu::Vm,
         pub(crate) usc_base: u64,
         pub(crate) active_cores: u32,
@@ -1142,6 +1144,8 @@ replacements = {'FULL_UAPI': str(BINDINGS), 'READER': reader,
                 'INLINE_CONTAINERS': inline_containers.replace('crate::timestamp::', 'timestamp::'),
                 'RENDER_ADMISSION': render_admission.replace('super::vm::', 'vm::').replace('super::params::', 'params::'),
                 'G17_CONSTANTS': g17_constants, 'G17_PARSER': g17_parser}
+# These non-ray fixtures use the standard client map.
+harness = re.sub(r'Context \{\s+vm:', 'Context { wide_render_scs: false, vm:', harness)
 for key in sorted(replacements,key=len,reverse=True):
     harness = harness.replace(key,replacements[key])
 with tempfile.TemporaryDirectory(prefix='m4-rust-command-') as directory:
