@@ -976,7 +976,7 @@ impl<'a> DoorbellPort for &'a Firmware {
 
     fn hold(&self) -> Option<KickGateGuard<'a>> {
         /* `None` while a recovery waits for the gate to drain: the doorbell rings now. */
-        let fw: &'a Firmware = *self;
+        let fw: &'a Firmware = self;
         fw.kick_gate(true).ok().flatten()
     }
 
@@ -7771,6 +7771,7 @@ impl Queue {
     /// `await_fw` for an item slot a command reuses (`slot_consumed`, `rec_consumed`), bounded
     /// as the poll that waited for it in the KICK (`SLOT_REUSE_LIMIT_NS`); a timeout is logged
     /// (`what`) and ETIMEDOUT.
+    #[allow(clippy::too_many_arguments)]
     fn await_consumed(
         &self,
         consumed: impl Fn() -> bool,

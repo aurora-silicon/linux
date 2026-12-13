@@ -2392,7 +2392,7 @@ const _: () = {
     assert!(pages_off + page_bytes == 0xc000);
     /* Stock's per-scene scratch stride for this capacity (`parameter_scratch_stride`) is the
      * graph's 64 bytes. */
-    assert!((((M5_PB_CAPACITY * M5_PB_BLOCK_PAGES + 0x17ff) / 0x1800) * 8 + 8 + 63) & !63 == 64);
+    assert!(((M5_PB_CAPACITY * M5_PB_BLOCK_PAGES).div_ceil(0x1800) * 8 + 8 + 63) & !63 == 64);
     /* Leave an empty inventory slot even after growing to the normal maximum. */
     assert!(M5_TVB_BLOCKS < M5_PB_NORMAL_BLOCKS && M5_PB_NORMAL_BLOCKS < M5_PB_CAPACITY - 1);
     assert!(M5_PB_CAPACITY * M5_PB_BLOCK_PAGES <= 0x003f_ffff);
