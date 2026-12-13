@@ -44,7 +44,10 @@ impl Backend {
         // SUBMIT derived the layout and kept its window bytes on the command.
         crate::g17::pairs::for_window(self.pairs,
             packet.command.pair_window().map(|bytes| bytes as u64),
-            crate::g17::buffer::compact::WINDOW_BYTES)
+            self.shared.m5_board.map_or(
+                crate::g17::buffer::compact::WINDOW_BYTES,
+                |board| board.compact_window_bytes(),
+            ))
     }
 
     pub(in crate::g17) fn render_packet(

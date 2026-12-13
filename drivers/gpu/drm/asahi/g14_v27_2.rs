@@ -656,13 +656,15 @@ pub(crate) struct Started<'a> {
 }
 
 /// The 27.2 record layout of the GPU family. G13G and G14G share one; G14X (the
-/// multi-cluster G14S) has its own.
+/// multi-cluster G14S and G14C) has its own.
 pub(crate) fn family_layout(cfg: &hw::HwConfig) -> Result<&'static g14_v27_2_abi::Layout> {
     match (cfg.gpu_gen, cfg.gpu_variant) {
         (hw::GpuGen::G13, _) | (hw::GpuGen::G14, hw::GpuVariant::G) => {
             Ok(&g14_v27_2_abi::LAYOUT_G14G)
         }
-        (hw::GpuGen::G14, hw::GpuVariant::S) => Ok(&g14_v27_2_abi::LAYOUT_G14X),
+        (hw::GpuGen::G14, hw::GpuVariant::S | hw::GpuVariant::C) => {
+            Ok(&g14_v27_2_abi::LAYOUT_G14X)
+        }
         _ => Err(ENODEV),
     }
 }
@@ -1951,6 +1953,10 @@ impl Runtime {
         let (reports, answered) = state.ledger.counts();
         dev_err!(self.dev, "GPU: {} timed out with no recovery round open: last events {:?} ({} read), {} reports, {} rounds answered (last {:?}); failing all work\n",
                  work, &events[..seen], state.events_read, reports, answered, state.ledger.last());
+        dev_err!(
+            self.dev,
+            "GPU: device lost. Global GET_PARAMS will return ENODEV. Reboot to recover.\n"
+        );
     }
 
     /// For a recovery that stopped the render in flight: what the firmware left of it in host
