@@ -147,7 +147,7 @@ static void dcp_pmp_assert_error_propagation_test(struct kunit *test)
 	ctx->stub.hpd_level = 1;
 	scoped_guard(mutex, &dcp_typec_fabric_lock) {
 		dcp_hdmi_connect_fixed(dcp);
-		dcp_hdmi_update_locked(dcp);
+		dcp_hdmi_update_locked(dcp, false);
 	}
 	KUNIT_EXPECT_FALSE(test, dcp->fixed_route_selected);
 
@@ -174,7 +174,7 @@ static void dcp_pmp_hdmi_read_error_preserves_vote_test(struct kunit *test)
 
 	/* HPD update with a negative read must not schedule idle withdrawal. */
 	scoped_guard(mutex, &dcp_typec_fabric_lock)
-		dcp_hdmi_update_locked(dcp);
+		dcp_hdmi_update_locked(dcp, false);
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->pmp_req_wq));
 	KUNIT_EXPECT_EQ(test, dcp->pmp_req_state, DCP_PMP_ASSERTED);
 

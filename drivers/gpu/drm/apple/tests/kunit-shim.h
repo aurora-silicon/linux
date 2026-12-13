@@ -11,6 +11,8 @@
 #include <stdint.h>
 #include <stdio.h>
 
+typedef int64_t s64;
+
 /* The fields of the DRM structs that dcp_ind_plane_check() reads. */
 struct drm_crtc;
 struct drm_framebuffer_funcs { int unused; };
