@@ -3235,7 +3235,7 @@ impl Firmware {
         let fwctl = wc(0x4000, PTE_FW_SHARED_RW)?;
         let log_buf = wc(initdata::CLASSIC_LOG_BUF_SIZE, PTE_FW_SHARED_RW)?;
         let bundle = wc(0x8000, PTE_FW_CACHED_RW)?;
-        let priv_cluster = wc(0x90000, PTE_FW_SHARED_RW)?;
+        let priv_cluster = wc(initdata::CLASSIC_PRIV_CLUSTER_SIZE, PTE_FW_SHARED_RW)?;
         let hwdata_b = wc(0x8000, PTE_FW_SHARED_RW)?;
         let policy = wc(0x4000, PTE_FW_SHARED_RW)?;
         let lower_uma = wc(0x8000, PTE_GPU_FW_SHARED_RW)?;
@@ -3618,7 +3618,7 @@ impl Firmware {
         );
         self.sec_event_ring_ptr
             .store(owned.data.sec_event_ring as usize as u64, Ordering::Release);
-        // SAFETY: `priv_cluster` is 0x90000 bytes; stats ring state sits at +0x00c0.
+        // SAFETY: `priv_cluster` is `CLASSIC_PRIV_CLUSTER_SIZE` (0x100000) bytes; stats ring state sits at +0x00c0.
         self.stats_state_ptr.store(
             unsafe { owned.data.priv_cluster.cpu.add(0x00c0) } as usize as u64,
             Ordering::Release,
@@ -5679,8 +5679,8 @@ impl Firmware {
                     return Err(ENODEV);
                 }
                 let mut tx = self.classic_tx.lock();
-                // SAFETY: `0x400 + ch * 0x40` lies inside `priv_cluster` (0x90000 bytes,
-                // write-combined).
+                // SAFETY: `0x400 + ch * 0x40` lies inside `priv_cluster`
+                // (`CLASSIC_PRIV_CLUSTER_SIZE`, write-combined).
                 let cons = unsafe {
                     let rp = priv_cpu.add(0x400 + ch * 0x40);
                     u32::from_le(core::ptr::read_volatile(rp.cast::<u32>())) & 0xff
@@ -5741,7 +5741,7 @@ impl Firmware {
         let prod = tx.prod[ch] & 0xff;
         let rec_off = rg_off + ring_hdr + (prod as usize) * 0x18;
 
-        // SAFETY: offsets are inside `priv_cluster` (0x90000 bytes).
+        // SAFETY: offsets are inside `priv_cluster` (`CLASSIC_PRIV_CLUSTER_SIZE` bytes).
         unsafe {
             let p = priv_cpu.add(rec_off);
             let slice = core::slice::from_raw_parts_mut(p, 0x18);

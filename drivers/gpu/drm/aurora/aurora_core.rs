@@ -13544,4 +13544,134 @@ mod tests {
             assert_eq!(hdr >> 61 & 1, u64::from(scs));
         }
     }
+
+    #[test]
+    fn test_classic_priv_cluster_layout() {
+        let spec = ok!(chip::lookup_by_id(0x8132));
+        let prof = abi::select_profile(spec, core::ptr::null_mut());
+        let opp = chip::OppTable::load(core::ptr::null_mut(), false, 720);
+
+        let rd64 = |buf: &[u8], off: usize| -> u64 {
+            u64::from_le_bytes(ok!((*ok!(buf.get(off..off + 8))).try_into()))
+        };
+        let mk_buf = |v: &mut KVVec<u8>, va: u64| -> initdata::FwBuf {
+            initdata::FwBuf {
+                cpu: v.as_mut_ptr(),
+                pages_ptr: core::ptr::null(),
+                nr_pages: 0,
+                gpu_va: va,
+                size: v.len(),
+            }
+        };
+
+        let mut root: KVVec<u8> = ok!(KVVec::with_capacity(prof.initdata_root_size, GFP_KERNEL));
+        ok!(root.resize(prof.initdata_root_size, 0, GFP_KERNEL));
+        let mut bundle: KVVec<u8> = ok!(KVVec::with_capacity(0x8000, GFP_KERNEL));
+        ok!(bundle.resize(0x8000, 0, GFP_KERNEL));
+        let mut priv_c: KVVec<u8> = ok!(KVVec::with_capacity(
+            initdata::CLASSIC_PRIV_CLUSTER_SIZE,
+            GFP_KERNEL
+        ));
+        ok!(priv_c.resize(initdata::CLASSIC_PRIV_CLUSTER_SIZE, 0, GFP_KERNEL));
+        let mut hwdata_b: KVVec<u8> = ok!(KVVec::with_capacity(0x8000, GFP_KERNEL));
+        ok!(hwdata_b.resize(0x8000, 0, GFP_KERNEL));
+        let mut policy: KVVec<u8> = ok!(KVVec::with_capacity(0x4000, GFP_KERNEL));
+        ok!(policy.resize(0x4000, 0, GFP_KERNEL));
+
+        let bva = 0xffff_fc20_0012_c000u64;
+        let pva = 0xffff_fc20_0013_8000u64;
+        let mut data = initdata::InitData {
+            profile: prof,
+            root: mk_buf(&mut root, 0xffff_fc20_0010_0000),
+            region_a: initdata::FwBuf {
+                gpu_va: 0xffff_fc20_0010_8000,
+                ..initdata::FwBuf::empty()
+            },
+            fwctl: initdata::FwBuf {
+                gpu_va: 0xffff_fc20_0011_0000,
+                ..initdata::FwBuf::empty()
+            },
+            log_buf: initdata::FwBuf {
+                gpu_va: 0xffff_fc20_0011_8000,
+                size: initdata::CLASSIC_LOG_BUF_SIZE,
+                ..initdata::FwBuf::empty()
+            },
+            bundle: mk_buf(&mut bundle, bva),
+            priv_cluster: mk_buf(&mut priv_c, pva),
+            hwdata_b: mk_buf(&mut hwdata_b, 0xffff_fc20_0023_c000),
+            policy: mk_buf(&mut policy, 0xffff_fc20_0024_8000),
+            qos: initdata::FwBuf::empty(),
+            zero_page: initdata::FwBuf::empty(),
+            pb_desc: initdata::FwBuf::empty(),
+            page_pool_desc: initdata::FwBuf::empty(),
+            comp_ring0: initdata::FwBuf::empty(),
+            comp_ring1: initdata::FwBuf::empty(),
+            lower_uma: initdata::FwBuf {
+                gpu_va: 0xffff_fc20_0025_0000,
+                ..initdata::FwBuf::empty()
+            },
+            lower_param: initdata::FwBuf {
+                gpu_va: 0xffff_fc20_0025_c000,
+                ..initdata::FwBuf::empty()
+            },
+            pri_ctrl_state: core::ptr::null_mut(),
+            sec_ctrl_state: core::ptr::null_mut(),
+            pri_devctl_ring: core::ptr::null_mut(),
+            sec_devctl_ring: core::ptr::null_mut(),
+            event_state: core::ptr::null_mut(),
+            event_ring: core::ptr::null_mut(),
+            sec_event_state: core::ptr::null_mut(),
+            sec_event_ring: core::ptr::null_mut(),
+            work_states: [core::ptr::null_mut(); 12],
+            work_rings: [core::ptr::null_mut(); 12],
+            ready_ctrl_word: core::ptr::null_mut(),
+            pri_devctl_prod: 0,
+        };
+        initdata::populate_classic_bundle(spec, 0, None, &opp, 10, &mut data);
+
+        /* Every Classic 27.2 (`26B123`) sub-object inside `priv_cluster` with its exact ABI size. */
+        let rt = 0x3000usize;
+        let off = |va: u64| -> usize {
+            assert!(va >= pva);
+            (va - pva) as usize
+        };
+        let regions: [(usize, usize); 21] = [
+            (off(rd64(&bundle, rt + 0x1a0)), 0x30),
+            (off(rd64(&bundle, rt + 0x1c0)), 0x30),
+            (
+                off(rd64(&root, core::mem::offset_of!(abi::FwRoot, status_a_va))),
+                0x20,
+            ),
+            (off(rd64(&bundle, rt + 0x1e0)), 0x30),
+            (off(rd64(&bundle, rt + 0x1f0)), 0x30),
+            (off(rd64(&hwdata_b, 0x3b98)), 0x4),
+            (off(rd64(&bundle, rt + 0x1d0)), 0x1b0),
+            (off(rd64(&bundle, rt + 0x20)), 12 * 0x40),
+            (off(rd64(&bundle, rt + 0x1b8)), 0x4000),
+            (off(rd64(&bundle, rt + 0x1c8)), 0x4800),
+            (off(rd64(&bundle, rt + 0x1e8)), 0x4800),
+            (
+                off(rd64(&root, core::mem::offset_of!(abi::FwRoot, status_b_va))),
+                0xedd0,
+            ),
+            (off(rd64(&bundle, rt + 0x2c8)), 0x4000),
+            (off(rd64(&bundle, rt + 0x254)), 0xc18),
+            (off(rd64(&bundle, rt + 0x25c)), 0x1248),
+            (off(rd64(&bundle, rt + 0x264)), 0xe10),
+            (off(rd64(&bundle, rt + 0x26c)), 0x60),
+            (off(rd64(&bundle, rt + 0x38)), 12 * 0x2000),
+            (off(rd64(&bundle, rt + 0x1d8)), 0x28800),
+            (off(rd64(&bundle, rt + 0x200)), 0x79800),
+            (off(rd64(&bundle, rt + 0x1f8)), 0x9000),
+        ];
+
+        for (i, &(start_a, len_a)) in regions.iter().enumerate() {
+            let end_a = start_a + len_a;
+            assert!(end_a <= initdata::CLASSIC_PRIV_CLUSTER_SIZE);
+            for &(start_b, len_b) in &regions[i + 1..] {
+                let end_b = start_b + len_b;
+                assert!(end_a <= start_b || end_b <= start_a);
+            }
+        }
+    }
 }
