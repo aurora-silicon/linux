@@ -2053,7 +2053,8 @@ static void v27_panel_edr_hold_until_backlight_test(struct kunit *test)
 
 	/*
 	 * Once D598 reports backlight on, a 0-nit present still preserves
-	 * edr_restart until the first lit present restarts the ramp from 1.0.
+	 * edr_restart until the first lit present emits one unity (1.0) frame
+	 * and schedules edr_tick; the following present then ramps from 1.0.
 	 */
 	WRITE_ONCE(dcp->edr_bl_off, false);
 	memset(&swap, 0, sizeof(swap));
@@ -2063,9 +2064,62 @@ static void v27_panel_edr_hold_until_backlight_test(struct kunit *test)
 	memset(&swap, 0, sizeof(swap));
 	dcp_edr_prepare_v27(dcp, &swap, false, 138);
 	KUNIT_EXPECT_FALSE(test, dcp->edr_restart);
+	KUNIT_EXPECT_EQ(test, swap.brightness_nits, dcp_binary64_ratio(138, 1));
+	KUNIT_EXPECT_EQ(test, swap.edr_scale, dcp_binary64_ratio(1, 1));
+	KUNIT_EXPECT_EQ(test, swap.edr_headroom, dcp_binary64_ratio(1, 1));
+	KUNIT_EXPECT_EQ(test, dcp->edr_hm, (u32)DCP_EDR_UNITY);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->edr_ramping));
+
+	dcp->edr_step = ktime_sub_ms(ktime_get(), 100);
+	memset(&swap, 0, sizeof(swap));
+	dcp_edr_prepare_v27(dcp, &swap, false, 138);
 	KUNIT_EXPECT_GT(test, dcp->edr_hm, (u32)DCP_EDR_UNITY);
 	KUNIT_EXPECT_TRUE(test, dcp->edr_sent);
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->edr_ramping));
+	cancel_delayed_work_sync(&dcp->iomfb.edr_tick);
+}
+
+static void v27_panel_edr_s2idle_zero_before_d598_test(struct kunit *test)
+{
+	struct apple_dcp *dcp = v27_edr_test_dcp(test);
+	struct dcp_swap_v27 swap = {};
+
+	dcp->output_edr = true;
+	dcp->edr_hm = 11594;
+	dcp->edr_sdr = 138;
+	dcp->edr_sent = true;
+
+	iomfb_edr_poweroff_v27(dcp);
+
+	/*
+	 * s2idle wake: blanked (0-nit) presents arrive around D598 while the
+	 * backlight core is still suspended. The first lit present afterwards
+	 * must still emit unity (138 nits, 1/1) rather than jumping to 147.
+	 */
+	dcp->edr_step = ktime_sub_ms(ktime_get(), 100);
+	dcp_edr_prepare_v27(dcp, &swap, true, 0);
+	WRITE_ONCE(dcp->edr_bl_off, false);
+	memset(&swap, 0, sizeof(swap));
+	dcp_edr_prepare_v27(dcp, &swap, true, 0);
+	KUNIT_EXPECT_TRUE(test, dcp->edr_restart);
+
+	memset(&swap, 0, sizeof(swap));
+	dcp_edr_prepare_v27(dcp, &swap, true, 138);
+	KUNIT_EXPECT_FALSE(test, dcp->edr_restart);
+	KUNIT_EXPECT_EQ(test, swap.brightness_update, 1);
+	KUNIT_EXPECT_EQ(test, swap.brightness_nits, dcp_binary64_ratio(138, 1));
+	KUNIT_EXPECT_EQ(test, swap.bl_flags[2], 1);
+	KUNIT_EXPECT_EQ(test, swap.edr_scale, dcp_binary64_ratio(1, 1));
+	KUNIT_EXPECT_EQ(test, swap.bl_flags[4], 1);
+	KUNIT_EXPECT_EQ(test, swap.edr_headroom, dcp_binary64_ratio(1, 1));
+	KUNIT_EXPECT_EQ(test, dcp->edr_hm, (u32)DCP_EDR_UNITY);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->edr_ramping));
+
+	dcp->edr_step = ktime_sub_ms(ktime_get(), 100);
+	memset(&swap, 0, sizeof(swap));
+	dcp_edr_prepare_v27(dcp, &swap, false, 138);
+	KUNIT_EXPECT_GT(test, dcp->edr_hm, (u32)DCP_EDR_UNITY);
+	KUNIT_EXPECT_TRUE(test, dcp->edr_sent);
 	cancel_delayed_work_sync(&dcp->iomfb.edr_tick);
 }
 
@@ -2122,6 +2176,7 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_panel_curve_clear_error_once_test),
 	KUNIT_CASE(v27_panel_edr_wind_down_test),
 	KUNIT_CASE(v27_panel_edr_hold_until_backlight_test),
+	KUNIT_CASE(v27_panel_edr_s2idle_zero_before_d598_test),
 	KUNIT_CASE(v27_panel_edr_poweroff_sdr_no_boost_test),
 	{}
 };

@@ -527,9 +527,11 @@ VISIBLE_IF_KUNIT void dcp_edr_prepare_v27(struct apple_dcp *dcp,
 	 * is enabled leaves the panel with the 1 / H EDR scale and no boost
 	 * until the next power cycle. Hold EDR at 1.0 (SDR white) until the
 	 * firmware reports the backlight on (enable_backlight_message_ap_gated),
+	 * and also send one unity present on the first lit frame when D598
+	 * arrived while the panel was still blanked (0 nits, e.g. s2idle wake),
 	 * then ramp from 1.0.
 	 */
-	if (restart && READ_ONCE(dcp->edr_bl_off)) {
+	if (restart && (READ_ONCE(dcp->edr_bl_off) || dcp->output_edr)) {
 		WRITE_ONCE(dcp->v27_blm_edr, true);
 		swap->brightness_update = 1;
 		swap->brightness_nits = dcp_binary64_ratio(sdr, 1);
@@ -538,18 +540,23 @@ VISIBLE_IF_KUNIT void dcp_edr_prepare_v27(struct apple_dcp *dcp,
 		swap->bl_flags[4] = 1;
 		swap->edr_headroom = dcp_binary64_ratio(1, 1);
 		dcp->edr_sdr = sdr;
-		dcp->edr_restart = true;
 		dcp->edr_hm = dcp->output_edr ? DCP_EDR_UNITY : 0;
 		dcp->edr_sent = false;
+		dcp->edr_step = now;
+		if (READ_ONCE(dcp->edr_bl_off)) {
+			dcp->edr_restart = true;
+		} else if (dcp->output_edr &&
+			   dcp_edr_target(READ_ONCE(dcp->panel.peak_nits), sdr,
+					  dcp->panel.edr_ceiling) > DCP_EDR_UNITY) {
+			WRITE_ONCE(dcp->edr_ramping, true);
+			mod_delayed_work(system_dfl_wq, &dcp->iomfb.edr_tick,
+					 usecs_to_jiffies(DCP_EDR_HOLDOFF_US));
+		}
 		return;
 	}
 	cap = dcp_edr_target(READ_ONCE(dcp->panel.peak_nits), sdr, dcp->panel.edr_ceiling);
 	if (dcp->output_edr)
 		target = cap;
-	if (restart && dcp->output_edr) {
-		cur = DCP_EDR_UNITY;
-		prev_sdr = sdr;
-	}
 	dcp->edr_sdr = sdr;
 	if (cur == target && !carries && !restart && dcp->edr_sent == dcp->output_edr)
 		return;
