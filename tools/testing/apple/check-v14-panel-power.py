@@ -43,7 +43,7 @@ struct apple_dcp_v14 {
     bool started, failed, panel_off, ctm_valid, opened, powered, external;
     bool clamshell, typec, panel_blank;
     u32 lid;
-    int lock;
+    int lock, link;
 };
 struct apple_dcp {
     struct apple_dcp_v14 *v14;
@@ -68,14 +68,30 @@ static struct firmware firmware;
 static bool black_ok = true;
 static unsigned int black_frames, releases;
 static bool backlight_on;
-static int dcp_v14_call(struct apple_dcp_v14 *v14, unsigned int method,
-                        const void *in, u32 in_size, void *out, u32 out_size,
-                        u32 completion)
+#define KUNIT_STATIC_STUB_REDIRECT(...) ((void)0)
+#define dev_dbg(...) ((void)0)
+#define dev_err(...) ((void)0)
+typedef bool (*dcp_v14_admit_fn)(void *);
+typedef int (*callback_fn)(void *, u32, const void *, u32, void *, u32);
+
+static void dcp_v14_external_stopped(struct apple_dcp_v14 *v14)
 {
+    assert(v14->failed && !v14->external);
+}
+
+/* Stub the link beneath the session's production error handling. */
+static int dcp_v14_link_call_guarded(int *link, u32 method, const void *in,
+                                     u32 in_size, void *out, u32 out_size, u32 completion,
+                                     callback_fn callback, void *cookie,
+                                     dcp_v14_admit_fn admit, void *admit_cookie, bool *vetoed)
+{
+    struct apple_dcp_v14 *v14 = cookie;
     struct firmware *fw = &firmware;
     const u8 *bytes = in;
     unsigned int i;
 
+    assert(link == &v14->link && callback && !admit && !admit_cookie);
+    *vetoed = false;
     assert(v14->lock && completion == 0);
 
     assert(fw->calls < 4);
@@ -207,7 +223,17 @@ static void refused_transition(bool on, int error)
     assert(!backlight_on);
     assert(v14.panel_off == on);
     assert(firmware.calls == (on ? 2 : 1));
-    /* A refusal must leave the state retryable, particularly a failed wake. */
+    /* A link failure stops this session. A refused command can be retried. */
+    assert(v14.failed == !!error);
+    if (error) {
+        unsigned int calls = firmware.calls;
+
+        firmware.refuse_method = 0;
+        transition(&dcp);
+        assert(v14.failed && v14.panel_off == on);
+        assert(firmware.calls == calls && !backlight_on);
+        return;
+    }
     firmware.calls = 0;
     firmware.refuse_method = 0;
     transition(&dcp);
@@ -249,7 +275,10 @@ static void refused_panel_selection(void)
     firmware = (struct firmware){.on = true, .refuse_method = 475, .transport = -EIO};
 
     iomfb_v14_7_poweron(&dcp);
-    assert(v14.panel_off && !v14.lid && firmware.calls == 1 && firmware.method[0] == 475);
+    assert(v14.failed && v14.panel_off && !v14.lid && firmware.calls == 1);
+    assert(firmware.method[0] == 475);
+    iomfb_v14_7_poweron(&dcp);
+    assert(v14.panel_off && firmware.calls == 1);
 }
 
 static void clamshell(void)
@@ -313,7 +342,8 @@ def main():
         source = scratch / "test.c"
         driver = args.source.read_text()
         functions = {}
-        for name in ("dcp_v14_panel_dark", "dcp_v14_power_call",
+        for name in ("dcp_v14_call_guarded", "dcp_v14_call",
+                     "dcp_v14_panel_dark", "dcp_v14_power_call",
                      "dcp_v14_panel_off_locked", "dcp_v14_panel_on_locked", "dcp_v14_blank",
                      "iomfb_v14_7_set_lid", "iomfb_v14_7_poweron", "iomfb_v14_7_poweroff"):
             match = re.search(r"^\w[\w *]*?\b" + name + r"\([^;{]+\)\s*(?=\{)", driver, re.M)
