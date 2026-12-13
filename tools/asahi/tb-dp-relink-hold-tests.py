@@ -113,6 +113,9 @@ FUNCTIONS = [
 # name -> (source, old, new): each puts one piece back as it was, or takes a fix out.
 MUTATIONS = {
     # The hold itself, and the wakeup that brings the held pair up.
+    'wide-hbr3-read-error-skips': ('tb',
+                                   '\t\t\t\tif (!ok)\n\t\t\t\t\tshared_hbr3 = false;\n\t\t\t\telse if (!wide)\n\t\t\t\t\tcontinue;',
+                                   '\t\t\t\tif (!wide)\n\t\t\t\t\tcontinue;'),
     'wide-hbr3-downgrades-hbr2': ('tb',
                                   '\tif (shared_hbr3) {\n\t\t\t\ttb_tunnel_info(above, "another DP tunnel is wanted: re-pairing at up to %u Mb/s per lane\\n",',
                                   '\tif (false && shared_hbr3) {\n\t\t\t\ttb_tunnel_info(above, "another DP tunnel is wanted: re-pairing at up to %u Mb/s per lane\\n",'),
@@ -442,7 +445,7 @@ struct tb_switch;
 #define DP_COMMON_CAP_LANES_SHIFT 12
 #define DP_COMMON_CAP_2_LANES 0x1
 #define DP_COMMON_CAP_DPRX_DONE BIT(31)
-struct tb_port { struct tb_switch *sw; u8 port; int kind; bool enabled; int hopids; int cap_adap; u32 dp_local_cap; u32 dp_common_cap; struct list_head list; };
+struct tb_port { struct tb_switch *sw; u8 port; int kind; bool enabled; int hopids; int cap_adap; u32 dp_local_cap; u32 dp_common_cap; int dp_common_reads_left; struct list_head list; };
 struct tb_switch { struct tb *tb; u64 route; unsigned int generation; struct { int max_port_number; } config; struct tb_port ports[16]; struct device dev; };
 static int tb_port_read(struct tb_port *p, void *b, int s, u32 o, u32 l)
 {
@@ -450,10 +453,17 @@ static int tb_port_read(struct tb_port *p, void *b, int s, u32 o, u32 l)
 
     if (!p->cap_adap)
         return -ENODEV;
-    if (o == (u32)(p->cap_adap + DP_LOCAL_CAP))
+    if (o == (u32)(p->cap_adap + DP_LOCAL_CAP)) {
         val = p->dp_local_cap;
-    else if (o == (u32)(p->cap_adap + DP_COMMON_CAP))
+    } else if (o == (u32)(p->cap_adap + DP_COMMON_CAP)) {
+        if (p->dp_common_reads_left > 0) {
+            if (--p->dp_common_reads_left == 0)
+                p->dp_common_reads_left = -1;
+        } else if (p->dp_common_reads_left < 0) {
+            return -EIO;
+        }
         val = p->dp_common_cap;
+    }
     if (!val)
         return -ENODEV;
     *(u32 *)b = val;
@@ -1039,6 +1049,47 @@ static void case_shared_hbr3_wide_repair(void)
     CHECK(t0->dst_port == OUT1 && t1->dst_port == OUT0);
     CHECK(logged("re-pairing at up to 8100 Mb/s per lane") == 1);
     CHECK(logged("re-linking at up to 5400 Mb/s per lane") == 0);
+}
+
+/*
+ * If DP_COMMON_CAP succeeds on the first scan (reporting HBR3 x4) and fails on
+ * the second scan in tb_dp_host_rate_limit(), never treat the unreadable active
+ * tunnel as narrow or return 8100 with it still active: fall back to HBR2.
+ */
+static void case_shared_hbr3_wide_read_error(void)
+{
+    u32 hbr3_x4 = (DP_COMMON_CAP_RATE_HBR3 << DP_COMMON_CAP_RATE_SHIFT) |
+                  (3U << DP_COMMON_CAP_LANES_SHIFT);
+    u32 hbr3_x2 = (DP_COMMON_CAP_RATE_HBR3 << DP_COMMON_CAP_RATE_SHIFT) |
+                  (DP_COMMON_CAP_2_LANES << DP_COMMON_CAP_LANES_SHIFT);
+    struct tb_tunnel *a, *t0, *t1;
+
+    dock.generation = 2;
+    IN0->cap_adap = IN1->cap_adap = 1;
+    OUT0->cap_adap = OUT1->cap_adap = 1;
+    OUT0->dp_local_cap = hbr3_x4;
+    OUT1->dp_local_cap = hbr3_x2;
+
+    locked_plug(OUT0);
+    advance(10);
+    a = tunnel_on(IN0);
+    CHECK(a && a->dst_port == OUT0 && a->host_rate_limit == 8100);
+    IN0->dp_common_cap = hbr3_x4 | DP_COMMON_CAP_DPRX_DONE;
+    display_takes(DP0);
+    dprx_done(a);
+    advance(100);
+
+    /* Allow only the first scan's DP_COMMON_CAP read; fail the second scan. */
+    IN0->dp_common_reads_left = 1;
+    locked_plug(OUT1);
+    advance(100);
+    t0 = tunnel_on(IN0);
+    t1 = tunnel_on(IN1);
+    CHECK(t0 && t1);
+    CHECK(t0 != a);
+    CHECK(t0->host_rate_limit == 5400 && t1->host_rate_limit == 5400);
+    CHECK(logged("re-linking at up to 5400 Mb/s per lane (was 8100)") == 1);
+    CHECK(logged("re-pairing at up to 8100 Mb/s per lane") == 0);
 }
 
 static void case_cold_plug(void)
@@ -2055,6 +2106,8 @@ int main(int argc, char **argv)
         case_relink_up_timeout(true);
     else if (!strcmp(c, "shared-hbr3-wide-repair"))
         case_shared_hbr3_wide_repair();
+    else if (!strcmp(c, "shared-hbr3-wide-read-error"))
+        case_shared_hbr3_wide_read_error();
     else if (!strcmp(c, "cold-plug-replug"))
         case_cold_plug();
     else if (!strcmp(c, "pipeline-wait"))
@@ -2102,7 +2155,7 @@ int main(int argc, char **argv)
 }
 '''
 
-CASES = ['shared-hbr3-wide-repair', 'cold-plug-replug', 'pipeline-wait', 'retry-in-flight-handed', 'retry-in-flight-refused',
+CASES = ['shared-hbr3-wide-repair', 'shared-hbr3-wide-read-error', 'cold-plug-replug', 'pipeline-wait', 'retry-in-flight-handed', 'retry-in-flight-refused',
          'retire-before-retry', 'timeout-second-stays', 'timeout-second-gone', 'frozen-then-thaw',
          'stopping', 'relink-up-dprx-done', 'relink-up-pipeline-wait',
          'retry-stalled-m1', 'retry-stalled-m3', 'retry-stalled-m4', 'retry-stalled-m5',

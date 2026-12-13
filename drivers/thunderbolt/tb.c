@@ -3048,9 +3048,16 @@ VISIBLE_IF_KUNIT u32 tb_dp_host_rate_limit(struct tb *tb, bool *relinking)
 			if (!tb_tunnel_is_host_dp(tunnel) ||
 			    tunnel->host_rate <= TB_DP_HOST_RATE_SHARED)
 				continue;
-			if (shared_hbr3 &&
-			    !tb_dp_host_tunnel_wide_hbr3(tunnel, &ok, NULL))
-				continue;
+			if (shared_hbr3) {
+				bool wide = tb_dp_host_tunnel_wide_hbr3(tunnel,
+									&ok,
+									NULL);
+
+				if (!ok)
+					shared_hbr3 = false;
+				else if (!wide)
+					continue;
+			}
 			above = tunnel;
 			break;
 		}
