@@ -631,6 +631,12 @@ static inline bool dcp_camera_indicator_unsupported(const struct apple_dcp_hw_da
 	return hw->iomfb_method_profile == DCP_IOMFB_METHODS_H17G;
 }
 
+static inline bool dcp_hw_is_h17p_external(const struct apple_dcp_hw_data *hw)
+{
+	return hw->iomfb_method_profile == DCP_IOMFB_METHODS_H17P_EXTERNAL ||
+	       (hw->external_processor && hw->v27_variant == DCP_V27_VARIANT_H17P);
+}
+
 enum dcp_test_point {
 	DCP_TEST_ANNOUNCE_TIMER_DONE,		/* past hpd_mutex in the timeout work */
 	DCP_TEST_UNBIND_ANNOUNCE_STOPPED,	/* unbind drained the timeout work */

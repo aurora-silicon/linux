@@ -5549,18 +5549,13 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		}
 
 #if DCP_FW_H17(DCP_FW_VER)
-		/* H17P external SDR RGB needs the unspecified (sRGB) source
-		 * tag. P3-D65 tagging washes out the same pixel values on this
-		 * profile.
-		 * Keep YUV, other source spaces and other profiles unchanged.
-		 */
-		if (dcp->hw.iomfb_method_profile ==
-			    DCP_IOMFB_METHODS_H17P_EXTERNAL &&
-		    !new_state->fb->format->is_yuv &&
-		    req->surf[l].base.colorspace == DCP_COLORSPACE_P3_D65 &&
-		    (dcp->active_color.score < 0 ||
-		     dcp->active_color.colorimetry != DCP_COLORIMETRY_DCI_P3_RGB_D65))
-			req->surf[l].base.colorspace = DCP_COLORSPACE_UNSPECIFIED;
+		req->surf[l].base.colorspace = dcp_h17p_ext_sdr_colorspace(
+			dcp_hw_is_h17p_external(&dcp->hw),
+			new_state->fb->format->is_yuv,
+			req->surf[l].base.colorspace,
+			dcp->active_color.score >= 0 &&
+				dcp->active_color.colorimetry ==
+					DCP_COLORIMETRY_DCI_P3_RGB_D65);
 #endif
 	}
 
