@@ -101,7 +101,8 @@ static void iomfb_channels_idle_wake(struct apple_dcp *d){(void)d;}
     handlers = block(desktop, 'static const iomfb_cb_handler cb_handlers[')
     binding = '\n'.join(line for line in handlers.splitlines() if '[202]' in line or '[454]' in line)
     mapping = block(template, 'static bool dcpep_map_piodma(').replace('dev_err(', 'dev_warn_dma(')
-    release = block(template, 'static u8 dcpep_cb_release_mem_desc(').replace('dev_warn(', 'dev_warn_release(').replace('dev_err(', 'dev_err_release(')
+    release_slot = block(iomfb, 'bool iomfb_release_mem_desc_slot(').replace('dev_warn(', 'dev_warn_release(').replace('dev_err(', 'dev_err_release(')
+    release = release_slot + '\n' + block(template, 'static u8 dcpep_cb_release_mem_desc(').replace('dev_warn(', 'dev_warn_release(').replace('dev_err(', 'dev_err_release(')
     physical = block(template, 'static bool is_disp_register(') + '\n' + block(template, 'static struct dcp_map_physical_resp\ndcpep_cb_map_physical(').replace('dev_err(', 'dev_err_release(').replace('dev_warn(', 'dev_warn_release(')
     physical += r"""
 static bool trampoline_map_physical(struct apple_dcp *dcp,int tag,void *out,void *in)
@@ -213,9 +214,9 @@ def brightness_fixture(root):
         'static bool dcp_backlight_controls_device('))
     # The 14.7 panel's nits policy and class operations (an M3 internal
     # panel) never run on the desktop panel.
-    if 'static const struct backlight_ops *dcp_backlight_select_ops(' in source:
-        functions = ('static const int dcp_backlight_ops_m4;\n' +
-                     block(source, 'static const struct backlight_ops *dcp_backlight_select_ops(')
+    has_select = 'static const struct backlight_ops *dcp_backlight_select_ops(' in source
+    if has_select:
+        functions = (block(source, 'static const struct backlight_ops *dcp_backlight_select_ops(')
                      .replace('const struct backlight_ops *', 'const int *') +
                      '\n' + functions)
     if 'static bool dcp_backlight_presents_nits(' in source:
@@ -282,6 +283,7 @@ static void mutex_lock(bool *p)
 static void mutex_unlock(bool *p) {assert(*p);*p=false;}
 static struct backlight_device registered;
 static const int dcp_backlight_ops;
+static const int dcp_backlight_ops_m4;
 static void *bl_get_data(struct backlight_device *bd) {return bd->data;}
 static bool iomfb_is_m4(struct apple_dcp *d) {(void)d;return false;}
 static void dcp_backlight_notify(struct apple_dcp *d) {(void)d;}
@@ -293,7 +295,10 @@ static void queue_delayed_work(void *q,int *work,unsigned delay)
 static struct backlight_device *devm_backlight_device_register(struct device *dev,
     const char *name,struct device *parent,void *data,const int *ops,
     const struct backlight_properties *props)
-{(void)dev;(void)name;(void)parent;assert(ops==&dcp_backlight_ops);
+{(void)dev;(void)name;(void)parent;
+ {struct apple_dcp *d=data;
+  const int *expected = (''' + ('d->fw_compat==DCP_FIRMWARE_V_27_0?&dcp_backlight_ops_m4:&dcp_backlight_ops' if has_select else '&dcp_backlight_ops') + r''');
+  assert(ops==expected);}
  registered=(struct backlight_device){.props=*props,.data=data,.ops=true};
  if(inject_hint) {inject_hint=false;struct apple_dcp *d=data;assert(dcp_bl_seed(&d->backlight.state,180));}
  return &registered;}

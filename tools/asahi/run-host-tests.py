@@ -284,6 +284,7 @@ ASAHI_TESTS = {
                                   (out() + ['--mutation', 'unbudgeted'], KILL)],
     'hardware-defaults-tests.py': [([], PASS)],
     'j613-mtp-s2idle-tests.py': [([], PASS)],
+    'legacy-progress-tests.py': [([], PASS)],
     'legacy-probe-compat-tests.py': [([], PASS)]
         + mutations('--mutation', ('start-cpu-before-select', 'accept-g14x-27-2'), []),
     'legacy-wq-prepub-abort-tests.py': [([], PASS)]
@@ -427,11 +428,11 @@ ASAHI_TESTS = {
     'avd-pp-count-tests.py': [([], PASS),
                               (['--ref', '255761f1d55f8dcf3e2c24d17095439237ad6f72'], KILL)],
     'bcm4377-completion-tests.py': [([], PASS)],
-    # The old revision is the one before the J493 hardware-table ID match.
-    'bcm4377-id-tests.py': [(out() + ['--old-ref', '87ddae1397f6f70817cb57df76477a86bdf96424'], PASS)],
+    # The old revision is the board-gated one (J493 only), before the chip flag.
+    'bcm4377-id-tests.py': [(out() + ['--old-ref', '8935b9f50620e'], PASS)],
     # These mutations are caught inside the test, which then exits 0.
     'bcm4377-resume-tests.py': [(out(), PASS)]
-        + mutations('--mutation', ('epoch', 'close', 'producer-fence', 'active-fence', 'board',
+        + mutations('--mutation', ('epoch', 'close', 'producer-fence', 'active-fence', 'chip',
                                    'rom-reset', 'rom-recheck', 'rom-rebind', 'rom-irq-guard',
                                    'flush-frozen-firmware', 'fail-sleep-on-recovery-error',
                                    'unlocked-recovery-reset', 'resume-mmio-guard',
@@ -1237,6 +1238,9 @@ ASAHI_TESTS = {
                     out('--output') + ['--dtc', '{dtc}']),
     't6050-dp-tunnel-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)],
     't6050-combo-join-tests.py': [([], PASS)],
+    't6050-combo-usb2-role-tests.py': [([], PASS)]
+        + mutations('--mutation', ('drop-usb2-mode-restart', 'drop-reset-restart',
+                                   'drop-device-rollback', 'restart-dp2'), []),
     't6050-pmu-rtc-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
         + mutations('--mutation', ('smc-alarm-overlap', 'drop-pmu-irq', 'drop-rtc-aliases'),
                     out('--output') + ['--dtc', '{dtc}']),
@@ -1437,6 +1441,8 @@ SUITES = [
     ('fwabi-gpu-regslot-fact-offset', FWABI, ['python3', '-I', '-B', 'gpu-regslot-check-tests.py', '--mutation', 'fact-offset'], KILL),
     ('fwabi-gpu-regslot-phys-temperature', FWABI, ['python3', '-I', '-B', 'gpu-regslot-check-tests.py', '--mutation', 'phys-temperature'], KILL),
     ('fwabi-gpu-regslot-phys-base', FWABI, ['python3', '-I', '-B', 'gpu-regslot-check-tests.py', '--mutation', 'phys-base'], KILL),
+    ('fwabi-gpu-regslot-phys-g13x-temperature', FWABI, ['python3', '-I', '-B', 'gpu-regslot-check-tests.py', '--mutation', 'phys-g13x-temperature'], KILL),
+    ('fwabi-gpu-regslot-g13x-mcc-count', FWABI, ['python3', '-I', '-B', 'gpu-regslot-check-tests.py', '--mutation', 'g13x-mcc-count'], KILL),
     ('fwabi-gpu-regslot-phys-size', FWABI, ['python3', '-I', '-B', 'gpu-regslot-check-tests.py', '--mutation', 'phys-size'], KILL),
     ('fwabi-gpu-regslot-phys-extra', FWABI, ['python3', '-I', '-B', 'gpu-regslot-check-tests.py', '--mutation', 'phys-extra'], KILL),
     ('fwabi-gpu-regslot-host-move', FWABI, ['python3', '-I', '-B', 'gpu-regslot-check-tests.py', '--mutation', 'host-move'], KILL),

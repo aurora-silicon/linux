@@ -67,7 +67,11 @@ with tempfile.TemporaryDirectory(prefix='dcp14-panels-') as directory:
     static bool dcp_boot_show_notch(const struct device_node *chosen){return boot_show_notch;}
     ''' + panel_height_helper
     for name,src in cases:
-     end=src.index('struct dcp_v14_property {')
+     if 'struct dcp_v14_property {' in src:
+      end=src.index('struct dcp_v14_property {')
+     else:
+      boards_start=src.index('static const struct dcp_v14_board *const dcp_v14_boards[] = {')
+      end=src.index('};\n', boards_start) + 3
      if 'struct dcp_v14_board {' in src:
       records=src[src.index('struct dcp_v14_board {'):end]
      else:
