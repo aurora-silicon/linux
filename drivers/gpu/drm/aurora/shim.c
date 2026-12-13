@@ -717,12 +717,19 @@ static gfp_t aurora_shim_mem_chunk_gfp(unsigned int order, bool account)
 unsigned int aurora_shim_mem_chunk_gfp_bits(unsigned int order, bool account)
 {
 	gfp_t gfp = aurora_shim_mem_chunk_gfp(order, account);
+	unsigned int bits = 0;
 
-	return !!(gfp & __GFP_DIRECT_RECLAIM) |
-	       (!!(gfp & __GFP_KSWAPD_RECLAIM) << 1) |
-	       (!!(gfp & __GFP_ZERO) << 2) |
-	       (!!(gfp & __GFP_ACCOUNT) << 3) |
-	       (!!(gfp & __GFP_NORETRY) << 4);
+	if (gfp & __GFP_DIRECT_RECLAIM)
+		bits |= BIT(0);
+	if (gfp & __GFP_KSWAPD_RECLAIM)
+		bits |= BIT(1);
+	if (gfp & __GFP_ZERO)
+		bits |= BIT(2);
+	if (gfp & __GFP_ACCOUNT)
+		bits |= BIT(3);
+	if (gfp & __GFP_NORETRY)
+		bits |= BIT(4);
+	return bits;
 }
 
 /*
@@ -2102,14 +2109,12 @@ int aurora_shim_fence_leaves(struct dma_fence *head, struct dma_fence **out,
 					ret = -ECANCELED;
 					goto err_cleanup;
 				}
-				if (dma_fence_is_signaled(sub[i])) {
-					dma_fence_put(sub[i]);
-					continue;
-				}
 				/* Unwrap nested containers (e.g. OutputAnchor::scope
-				 * holding a previous dma_fence_chain) iteratively, but
-				 * never re-push @f itself when aurora_out_expand returns
-				 * an unresolved deferred aurora_out as its own leaf. */
+				 * holding a previous dma_fence_chain) BEFORE skipping
+				 * signaled fences: a signaled dma_fence_chain carries
+				 * chain->error == 0 even when a contained leaf failed
+				 * with a negative error. Never re-push @f itself when
+				 * aurora_out_expand returns an unresolved self-leaf. */
 				if (sub[i] != f && aurora_fence_is_container(sub[i])) {
 					if (sp >= AURORA_FENCE_STACK_MAX) {
 						while (i < m)
@@ -2120,6 +2125,10 @@ int aurora_shim_fence_leaves(struct dma_fence *head, struct dma_fence **out,
 						goto err_cleanup;
 					}
 					stack[sp++] = sub[i];
+					continue;
+				}
+				if (dma_fence_is_signaled(sub[i])) {
+					dma_fence_put(sub[i]);
 					continue;
 				}
 				for (j = 0; j < n; j++) {

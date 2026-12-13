@@ -14042,7 +14042,7 @@ mod tests {
             s_own.abort_all(ENODATA);
             assert!(!fw_own_err.settled(true, 0, 3));
             assert_eq!(s_cons.retire_hardirq(st_cons, 1), 1);
-            assert_eq!(shim::fence_error(f_cons.raw()), -ECANCELED.to_errno());
+            assert_eq!(shim::fence_error(f_cons.raw()), ECANCELED.to_errno());
             s_old.abort_all(EIO);
         }
         /* 6) Producer failing between adopt() and settled() must NOT be dropped, and an
