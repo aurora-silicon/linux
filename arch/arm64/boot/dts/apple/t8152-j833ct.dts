@@ -9,6 +9,22 @@
 	model = "Apple iMac (J833ct)";
 	compatible = "apple,j833ct", "apple,t8152", "apple,arm-platform";
 	chassis-type = "all-in-one";
+
+	soc {
+		atc2_dpin0: displayport@381e50000 {
+			compatible = "apple,t8152-dpin", "apple,dpin";
+			reg = <0x3 0x81e50000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1795 IRQ_TYPE_LEVEL_HIGH>;
+		};
+
+		atc2_dpin1: displayport@381e58000 {
+			compatible = "apple,t8152-dpin", "apple,dpin";
+			reg = <0x3 0x81e58000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1796 IRQ_TYPE_LEVEL_HIGH>;
+		};
+	};
 };
 
 &pinctrl_ap {
@@ -39,6 +55,15 @@
 };
 
 &{/soc} {
+	pinctrl_aop: pinctrl@310824000 {
+		compatible = "apple,t8152-pinctrl", "apple,t8103-pinctrl";
+		reg = <0x3 0x10824000 0x0 0x4000>;
+		gpio-controller;
+		#gpio-cells = <2>;
+		gpio-ranges = <&pinctrl_aop 0 0 77>;
+		apple,npins = <77>;
+	};
+
 	/* All four USB-C ports share nub-spmi-a0 on the iMac. */
 	nub_spmi_a0: spmi@308908000 {
 		compatible = "apple,t8152-spmi", "apple,t8142-spmi";
@@ -64,6 +89,24 @@
 			typec0: connector {
 				compatible = "usb-c-connector";
 				label = "USB-C Back-right";
+
+				ports {
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					/* USB: role switch left to the loader. */
+					port@0 {
+						reg = <0>;
+					};
+
+					port@1 {
+						reg = <1>;
+
+						typec0_ss: endpoint {
+							remote-endpoint = <&atc0_phy_typec>;
+						};
+					};
+				};
 			};
 		};
 
@@ -79,6 +122,24 @@
 			typec1: connector {
 				compatible = "usb-c-connector";
 				label = "USB-C Back-right-middle";
+
+				ports {
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					/* USB: role switch left to the loader. */
+					port@0 {
+						reg = <0>;
+					};
+
+					port@1 {
+						reg = <1>;
+
+						typec1_ss: endpoint {
+							remote-endpoint = <&atc1_phy_typec>;
+						};
+					};
+				};
 			};
 		};
 
@@ -94,6 +155,24 @@
 			typec2: connector {
 				compatible = "usb-c-connector";
 				label = "USB-C Back-left-middle";
+
+				ports {
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					/* USB: role switch left to the loader. */
+					port@0 {
+						reg = <0>;
+					};
+
+					port@1 {
+						reg = <1>;
+
+						typec2_ss: endpoint {
+							remote-endpoint = <&atc2_phy_typec>;
+						};
+					};
+				};
 			};
 		};
 
@@ -109,7 +188,29 @@
 			typec3: connector {
 				compatible = "usb-c-connector";
 				label = "USB-C Back-left";
+
+				ports {
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					/* USB: role switch left to the loader. */
+					port@0 {
+						reg = <0>;
+					};
+
+					port@1 {
+						reg = <1>;
+
+						typec3_ss: endpoint {
+							remote-endpoint = <&atc3_phy_typec>;
+						};
+					};
+				};
 			};
 		};
 	};
 };
+
+#include "t8152-j873-usb.dtsi"
+#include "t8152-j873-usb4.dtsi"
+#include "t8152-j833ct-usb4-port2.dtsi"

@@ -133,6 +133,23 @@
 	/delete-property/ power-domains;
 };
 
+&i2c0 {
+	status = "okay";
+};
+
+&i2c4 {
+	status = "okay";
+};
+
+/* The Air policy keeps the HDMI and card reader buses off. */
+&ps_i2c0 {
+	status = "okay";
+};
+
+&ps_i2c4 {
+	status = "okay";
+};
+
 &sound_jack {
 	compatible = "apple,j604-macaudio-jack", "apple,macaudio";
 	model = "MacBook Pro J604 Jack";
@@ -140,6 +157,8 @@
 
 &aop_audio {
 	apple,chassis-name = "J604";
+	apple,hpai-indicator = <&dcp>;
+	apple,lpai-indicator = <&dcp>;
 	apple,machine-kind = "MacBook Pro";
 };
 
@@ -440,6 +459,7 @@
  * pcie-sdreader card-detect-polarity and write-protect-polarity = 1).
  */
 &ps_apcie_gp {
+	apple,always-on;
 	status = "okay";
 };
 

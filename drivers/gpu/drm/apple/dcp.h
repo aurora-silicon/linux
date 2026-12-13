@@ -271,6 +271,11 @@ void dcp_peer_bound_26_6(struct apple_dcp *dcp);
 
 bool dcp_notch_mode_known(struct apple_dcp *dcp, const struct drm_display_mode *mode);
 
+struct seq_file;
+struct dcp_m4_ioreport_sample;
+void iomfb_ioreport_show(struct seq_file *m,
+			 const struct dcp_m4_ioreport_sample *sample);
+
 #if IS_ENABLED(CONFIG_KUNIT)
 struct drm_device;
 struct drm_mode_create_dumb;
