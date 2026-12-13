@@ -1176,7 +1176,7 @@ fail:
  * going off (0 nits) and the CRTC coming back (the requested nits) each make
  * the target pending, and the next swap carries it. A request waits a frame
  * for a flip to carry it, then makes a swap of its own (see
- * dcp_v26_brightness_commit()).
+ * dcp_v26_commit_crtc()).
  */
 
 /* Called with the lock held. */
@@ -1471,14 +1471,14 @@ void iomfb_v26_6_flush(struct apple_dcp *dcp, struct drm_crtc *crtc,
 }
 
 /*
- * Makes a swap for a pending brightness: a commit of the CRTC alone, which
- * shows the plane as it is. Nothing is done while the CRTC is off (enabling
- * it sends the brightness) or before its first modeset (the first frame
- * sends it), nor when a flip carried it in the meantime.
+ * Commits an active CRTC alone, leaving plane state untouched. When
+ * @brightness is non-NULL, uses interruptible locking and skips the commit if
+ * a flip already carried the pending brightness; otherwise forces an
+ * uninterruptible recommit (used on resume).
  */
-static int dcp_v26_brightness_commit(struct apple_dcp_v26 *v26)
+static int dcp_v26_commit_crtc(struct apple_dcp *dcp,
+			       struct apple_dcp_v26 *brightness)
 {
-	struct apple_dcp *dcp = READ_ONCE(v26->dcp);
 	struct drm_modeset_acquire_ctx ctx;
 	struct drm_crtc_state *crtc_state;
 	struct drm_atomic_commit *state;
@@ -1491,13 +1491,15 @@ static int dcp_v26_brightness_commit(struct apple_dcp_v26 *v26)
 	state = drm_atomic_commit_alloc(crtc->dev);
 	if (!state)
 		return -ENOMEM;
-	drm_modeset_acquire_init(&ctx, DRM_MODESET_ACQUIRE_INTERRUPTIBLE);
+	drm_modeset_acquire_init(&ctx,
+				 brightness ? DRM_MODESET_ACQUIRE_INTERRUPTIBLE : 0);
 	state->acquire_ctx = &ctx;
 retry:
 	ret = drm_modeset_lock(&crtc->mutex, &ctx);
 	if (ret)
 		goto out;
-	if (!crtc->state || !crtc->state->active || !READ_ONCE(v26->bl_pending))
+	if (!crtc->state || !crtc->state->active ||
+	    (brightness && !READ_ONCE(brightness->bl_pending)))
 		goto out;
 	crtc_state = drm_atomic_get_crtc_state(state, crtc);
 	if (IS_ERR(crtc_state)) {
@@ -1540,7 +1542,7 @@ static int dcp_v26_backlight_update(struct backlight_device *bd)
 
 	if (wait_event_timeout(v26->bl_wait, !READ_ONCE(v26->bl_pending), DCP_V26_BL_FLIP_WAIT))
 		return 0;
-	return dcp_v26_brightness_commit(v26);
+	return dcp_v26_commit_crtc(READ_ONCE(v26->dcp), v26);
 }
 
 static const struct backlight_ops dcp_v26_backlight_ops = {
@@ -2020,47 +2022,6 @@ static int dcp_v26_wake_calls(struct apple_dcp *dcp)
 	return ret;
 }
 
-static int dcp_v26_recommit(struct apple_dcp *dcp)
-{
-	struct drm_modeset_acquire_ctx ctx;
-	struct drm_crtc_state *crtc_state;
-	struct drm_atomic_commit *state;
-	struct drm_crtc *crtc;
-	int ret;
-
-	if (!dcp->crtc)
-		return 0;
-	crtc = &dcp->crtc->base;
-	state = drm_atomic_commit_alloc(crtc->dev);
-	if (!state)
-		return -ENOMEM;
-	drm_modeset_acquire_init(&ctx, 0);
-	state->acquire_ctx = &ctx;
-retry:
-	ret = drm_modeset_lock(&crtc->mutex, &ctx);
-	if (ret)
-		goto out;
-	if (!crtc->state || !crtc->state->active)
-		goto out;
-	crtc_state = drm_atomic_get_crtc_state(state, crtc);
-	if (IS_ERR(crtc_state)) {
-		ret = PTR_ERR(crtc_state);
-		goto out;
-	}
-	ret = drm_atomic_commit(state);
-out:
-	if (ret == -EDEADLK) {
-		drm_atomic_commit_clear(state);
-		ret = drm_modeset_backoff(&ctx);
-		if (!ret)
-			goto retry;
-	}
-	drm_atomic_commit_put(state);
-	drm_modeset_drop_locks(&ctx);
-	drm_modeset_acquire_fini(&ctx);
-	return ret;
-}
-
 int dcp_v26_sleep_suspend(struct apple_dcp *dcp)
 {
 	struct apple_dcp_v26 *v26 = dcp->v26;
@@ -2247,7 +2208,7 @@ int dcp_v26_sleep_resume(struct apple_dcp *dcp)
 	if (dcp->crtc && dcp->crtc->base.state)
 		crtc_active = READ_ONCE(dcp->crtc->base.state->active);
 	if (crtc_active) {
-		ret = dcp_v26_recommit(dcp);
+		ret = dcp_v26_commit_crtc(dcp, NULL);
 		if (ret)
 			dev_warn(dcp->dev, "26.6 S2R: active CRTC recommit failed: %d\n", ret);
 	}
