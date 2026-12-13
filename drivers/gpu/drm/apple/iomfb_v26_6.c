@@ -1022,57 +1022,26 @@ DEFINE_SHOW_ATTRIBUTE(dcp_v26_present);
  */
 static int dcp_v26_mode(struct apple_dcp *dcp, struct apple_dcp_v26 *v26)
 {
-	struct dcp_display_mode *modes, *best = NULL, *preferred, *selected;
-	struct dcp_parse_ctx ctx;
+	struct dcp_display_mode best, *preferred, *selected;
 	unsigned int count, i;
-	struct iomfb_raw_property *raw;
 	int ret;
 
-	raw = iomfb_property_find(&v26->props, 0, "PreferredTimingElements");
-	if (!raw)
-		return -ENODATA;
-	ret = parse(raw->data, raw->size, &ctx);
+	ret = iomfb_client_select_timing(dcp, &v26->props, v26->panel_width,
+					 v26->panel_height, v26->board->promotion,
+					 false, false, &best);
 	if (ret)
 		return ret;
-	ctx.dcp = dcp;
-	modes = enumerate_modes(&ctx, &count, dcp->panel.width_mm, dcp->panel.height_mm,
-				dcp->notch_height, true, false);
-	if (IS_ERR(modes))
-		return PTR_ERR(modes);
-	for (i = 0; i < count; i++) {
-		struct drm_display_mode *m = &modes[i].mode;
-		int hz = drm_mode_vrefresh(m);
-
-		dev_dbg(dcp->dev, "timing %u/%u: " DRM_MODE_FMT "%s\n", i + 1, count,
-			DRM_MODE_ARG(m), m->type & DRM_MODE_TYPE_PREFERRED ? " best" : "");
-		if (m->hdisplay != v26->panel_width ||
-		    m->vdisplay != v26->panel_height - dcp->notch_height ||
-		    (hz != 60 && (hz != 120 || !v26->board->promotion)))
-			continue;
-		if (!best || (m->type & DRM_MODE_TYPE_PREFERRED))
-			best = &modes[i];
-	}
-	if (!best) {
-		dev_err(dcp->dev, "no %ux%u timing at 60%s Hz among %u\n", v26->panel_width,
-			v26->panel_height - dcp->notch_height,
-			v26->board->promotion ? " or 120" : "", count);
-		kfree(modes);
-		return -EINVAL;
-	}
 	/*
 	 * The parser marks a ProMotion mode by its size and a sync rate of
 	 * exactly 120 Hz; any 120 Hz mode of this built-in panel is one.
 	 */
-	v26->vrr = best->vrr || drm_mode_vrefresh(&best->mode) == 120;
-	best->vrr = v26->vrr;
+	v26->vrr = best.vrr || drm_mode_vrefresh(&best.mode) == 120;
+	best.vrr = v26->vrr;
 	count = v26->vrr ? 2 : 1;
-	selected = kcalloc(count, sizeof(*best), GFP_KERNEL);
-	if (!selected) {
-		kfree(modes);
+	selected = kcalloc(count, sizeof(best), GFP_KERNEL);
+	if (!selected)
 		return -ENOMEM;
-	}
-	selected[0] = *best;
-	kfree(modes);
+	selected[0] = best;
 	preferred = &selected[0];
 	if (v26->vrr) {
 		struct dcp_display_mode *locked = &selected[1];

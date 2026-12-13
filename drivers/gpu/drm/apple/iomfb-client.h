@@ -8,7 +8,9 @@
 
 struct apple_dcp;
 struct apple_rtkit_shmem;
+struct dcp_display_mode;
 struct device;
+struct iomfb_properties;
 struct iommu_domain;
 struct platform_device;
 
@@ -41,5 +43,12 @@ int iomfb_client_map_piodma(struct device *dev, struct iomfb_client_pool *pool,
 			    const char *handoff_prop, u64 id, dma_addr_t *iova);
 int iomfb_client_retire_buffer(struct iomfb_client_pool *pool,
 			       const u8 *in, u8 *out);
+
+int iomfb_client_select_timing(struct apple_dcp *dcp,
+			       struct iomfb_properties *props,
+			       u32 panel_width, u32 panel_height,
+			       bool promotion, bool zero_vrr_fallback,
+			       bool log_bringup,
+			       struct dcp_display_mode *out);
 
 #endif

@@ -22,17 +22,21 @@
 #include <linux/platform_device.h>
 #include <linux/scatterlist.h>
 #include <linux/sizes.h>
+#include <linux/slab.h>
 #include <linux/soc/apple/rtkit.h>
 #include <linux/spinlock.h>
 #include <linux/unaligned.h>
 
 #include <drm/drm_device.h>
 #include <drm/drm_file.h>
+#include <drm/drm_modes.h>
 #include <drm/drm_vblank.h>
 
 #include "dcp.h"
 #include "dcp-internal.h"
 #include "iomfb-client.h"
+#include "iomfb-properties.h"
+#include "parser.h"
 
 #define IOMFB_CLIENT_ALLOC_FLAGS	0x703
 #define IOMFB_CLIENT_MAX_BUFFER		SZ_16M
@@ -281,5 +285,65 @@ int iomfb_client_retire_buffer(struct iomfb_client_pool *pool,
 		return -EINVAL;
 	pool->buffers[id - 1].retired = true;
 	out[0] = 1;
+	return 0;
+}
+
+/*
+ * Selects the boot panel's native timing (less hidden notch rows) from the
+ * firmware-published PreferredTimingElements raw property.
+ */
+int iomfb_client_select_timing(struct apple_dcp *dcp,
+			       struct iomfb_properties *props,
+			       u32 panel_width, u32 panel_height,
+			       bool promotion, bool zero_vrr_fallback,
+			       bool log_bringup,
+			       struct dcp_display_mode *out)
+{
+	struct dcp_display_mode *modes, *best = NULL;
+	struct iomfb_raw_property *raw;
+	struct dcp_parse_ctx ctx;
+	unsigned int count, i;
+	int ret;
+
+	raw = iomfb_property_find(props, 0, "PreferredTimingElements");
+	if (!raw)
+		return -ENODATA;
+	ret = parse(raw->data, raw->size, &ctx);
+	if (ret)
+		return ret;
+	ctx.dcp = dcp;
+	ctx.zero_vrr_range_fallback = zero_vrr_fallback;
+	modes = enumerate_modes(&ctx, &count, dcp->panel.width_mm, dcp->panel.height_mm,
+				dcp->notch_height, true, false);
+	if (IS_ERR(modes))
+		return PTR_ERR(modes);
+	for (i = 0; i < count; i++) {
+		struct drm_display_mode *m = &modes[i].mode;
+		int hz = drm_mode_vrefresh(m);
+
+		if (log_bringup)
+			dev_info(dcp->dev, "timing %u/%u: " DRM_MODE_FMT "%s\n", i + 1, count,
+				 DRM_MODE_ARG(m),
+				 m->type & DRM_MODE_TYPE_PREFERRED ? " best" : "");
+		else
+			dev_dbg(dcp->dev, "timing %u/%u: " DRM_MODE_FMT "%s\n", i + 1, count,
+				DRM_MODE_ARG(m),
+				m->type & DRM_MODE_TYPE_PREFERRED ? " best" : "");
+		if (m->hdisplay != panel_width ||
+		    m->vdisplay != panel_height - dcp->notch_height ||
+		    (hz != 60 && (hz != 120 || !promotion)))
+			continue;
+		if (!best || (m->type & DRM_MODE_TYPE_PREFERRED))
+			best = &modes[i];
+	}
+	if (!best) {
+		dev_err(dcp->dev, "no %ux%u timing at 60%s Hz among %u\n", panel_width,
+			panel_height - dcp->notch_height,
+			promotion ? " or 120" : "", count);
+		kfree(modes);
+		return -EINVAL;
+	}
+	*out = *best;
+	kfree(modes);
 	return 0;
 }

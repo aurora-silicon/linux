@@ -2222,51 +2222,18 @@ DEFINE_SHOW_ATTRIBUTE(dcp_v14_status);
 /* One mode: the native timing of the boot panel, less the hidden notch rows. */
 static int dcp_v14_mode(struct apple_dcp *dcp, struct apple_dcp_v14 *v14)
 {
-	struct dcp_display_mode *modes, *best = NULL, *selected;
-	struct dcp_parse_ctx ctx;
-	unsigned int count, i;
+	struct dcp_display_mode best, *selected;
+	bool stamps = dcp_v14_board_stamps_swaps(v14->board, false);
 	bool split;
-	struct iomfb_raw_property *raw;
 	int ret;
 
-	raw = iomfb_property_find(&v14->props, 0, "PreferredTimingElements");
-	if (!raw)
-		return -ENODATA;
-	ret = parse(raw->data, raw->size, &ctx);
+	ret = iomfb_client_select_timing(dcp, &v14->props, v14->panel_width,
+					 v14->panel_height, v14->board->promotion,
+					 v14->board->promotion && stamps,
+					 v14->board->log_bringup, &best);
 	if (ret)
 		return ret;
-	ctx.dcp = dcp;
-	ctx.zero_vrr_range_fallback = v14->board->promotion &&
-		dcp_v14_board_stamps_swaps(v14->board, false);
-	modes = enumerate_modes(&ctx, &count, dcp->panel.width_mm, dcp->panel.height_mm,
-				dcp->notch_height, true, false);
-	if (IS_ERR(modes))
-		return PTR_ERR(modes);
-	for (i = 0; i < count; i++) {
-		struct drm_display_mode *m = &modes[i].mode;
-		int hz = drm_mode_vrefresh(m);
-
-		if (v14->board->log_bringup)
-			dev_info(dcp->dev, "timing %u/%u: " DRM_MODE_FMT "%s\n", i + 1, count,
-				 DRM_MODE_ARG(m), m->type & DRM_MODE_TYPE_PREFERRED ? " best" : "");
-		else
-			dev_dbg(dcp->dev, "timing %u/%u: " DRM_MODE_FMT "%s\n", i + 1, count,
-				DRM_MODE_ARG(m), m->type & DRM_MODE_TYPE_PREFERRED ? " best" : "");
-		if (m->hdisplay != v14->panel_width ||
-		    m->vdisplay != v14->panel_height - dcp->notch_height ||
-		    (hz != 60 && (hz != 120 || !v14->board->promotion)))
-			continue;
-		if (!best || (m->type & DRM_MODE_TYPE_PREFERRED))
-			best = &modes[i];
-	}
-	if (!best) {
-		dev_err(dcp->dev, "no %ux%u timing at 60%s Hz among %u\n", v14->panel_width,
-			v14->panel_height - dcp->notch_height,
-			v14->board->promotion ? " or 120" : "", count);
-		kfree(modes);
-		return -EINVAL;
-	}
-	best->mode.type |= DRM_MODE_TYPE_PREFERRED;
+	best.mode.type |= DRM_MODE_TYPE_PREFERRED;
 	/*
 	 * On a board whose swaps carry timing words, the panel's 120 Hz
 	 * ProMotion timing is offered twice, as the 26.6 path does: as the
@@ -2274,16 +2241,12 @@ static int dcp_v14_mode(struct apple_dcp *dcp, struct apple_dcp_v14 *v14)
 	 * none, which the firmware then shows at 60 Hz. The firmware keeps
 	 * its boot timing either way.
 	 */
-	split = v14->board->promotion && best->vrr &&
-		drm_mode_vrefresh(&best->mode) == 120 &&
-		dcp_v14_board_stamps_swaps(v14->board, false);
+	split = v14->board->promotion && best.vrr &&
+		drm_mode_vrefresh(&best.mode) == 120 && stamps;
 	selected = kcalloc(split ? 2 : 1, sizeof(*selected), GFP_KERNEL);
-	if (!selected) {
-		kfree(modes);
+	if (!selected)
 		return -ENOMEM;
-	}
-	selected[0] = *best;
-	kfree(modes);
+	selected[0] = best;
 	if (split) {
 		selected[1] = selected[0];
 		selected[1].vrr = false;
