@@ -2890,6 +2890,7 @@ F:	include/linux/mfd/macsmc.h
 F:	include/linux/phy/apple-atc.h
 F:	include/linux/phy/apple-t6040-cio.h
 F:	include/linux/soc/apple/*
+F:	include/trace/events/macsmc_reboot.h
 F:	include/uapi/drm/asahi_drm.h
 F:	include/uapi/linux/apple-sep.h
 F:	net/bluetooth/brcm.c
