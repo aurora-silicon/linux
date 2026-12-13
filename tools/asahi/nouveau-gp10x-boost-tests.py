@@ -230,7 +230,7 @@ static s64 ktime_ms_delta(ktime_t a, ktime_t b) { return a - b; }
 
 struct thrs { int temp; int hysteresis; };
 struct nvkm_therm {
-	bool degraded, zero_rpm;
+	bool degraded, zero_rpm, stall_on_sync;
 	int temp, spin_temp, reads, hot_read;
 	struct { struct thrs thrs_down_clock, thrs_critical; } bios_sensor;
 };
@@ -395,7 +395,14 @@ static int nvbios_vfe_gpc_max_khz(struct nvkm_bios *b, u32 uv, int temp, u32 *ou
 #define WRITE_ONCE(x,v) ((x) = (v))
 #define READ_ONCE(x) (x)
 #define gp100_clk_slaves_synced(c,k) true
-#define gp100_clk_sync_slaves_locked(c,k) true
+static bool gp100_clk_sync_slaves_locked(struct gp100_clk *c, u32 khz)
+{
+	struct nvkm_therm *t = c->base.subdev.device->therm;
+
+	if (khz < c->cur_khz && t && t->stall_on_sync)
+		t->zero_rpm = true;
+	return true;
+}
 static int gp100_clk_restore_boot_locked(struct gp100_clk *c)
 {
 	c->cur_src = GP100_SRC_NAFLL;
@@ -1391,7 +1398,7 @@ static void test_fan_during_raise(void)
 static void test_pll_stepdown(void)
 {
 	/* Reprogramming a slower PLL still switches up from the parked clock. */
-	enum { BEFORE_RAISE, DURING_RAISE, READ_ONLY, WARM, HEALTHY };
+	enum { BEFORE_RAISE, DURING_RAISE, READ_ONLY, WARM, STALL_SYNC, WARM_SYNC, HEALTHY };
 
 	for (int i = BEFORE_RAISE; i <= HEALTHY; i++) {
 		struct gp100_clk c = mk();
@@ -1411,13 +1418,14 @@ static void test_pll_stepdown(void)
 		c.boot_gpc_khz = 1215000;
 		if (i == BEFORE_RAISE || i == DURING_RAISE)
 			v.uv = 950000;
-		if (i == WARM) {
+		if (i == WARM || i == WARM_SYNC) {
 			/* Warming after planning invalidates even the lower target. */
 			v.uv = 950000;
 			b.low_ceiling = HWMAX;
 			b.hot_ceiling = BASE - 1;
-			t.hot_read = 2;
+			t.hot_read = i == WARM ? 2 : 3;
 		}
+		t.stall_on_sync = i == STALL_SYNC;
 		assert(!gp100_clk_plan_gpc_locked(&c, BASE, GP100_PLAN_LIMIT, &plan));
 		assert(plan.src == GP100_SRC_GPCPLL && plan.khz < c.cur_khz);
 		if (i == BEFORE_RAISE || i == READ_ONLY)

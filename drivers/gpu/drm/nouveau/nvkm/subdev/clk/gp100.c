@@ -2325,6 +2325,12 @@ switch_clock:
 		nvkm_debug(subdev, "GPC reclock -> boot NAFLL (%u kHz)\n",
 			   plan->khz);
 	} else if (plan->src == GP100_SRC_GPCPLL) {
+		/* XBAR and SYS may have waited for PLL lock since the last check. */
+		if (plan->khz < clk->cur_khz &&
+		    (gp100_clk_therm_fault(device->therm, plan->temp_c, clk->therm_throttle_c) ||
+		     !gp100_clk_refresh_temp(clk, plan, cur_uv, NULL)))
+			goto park;
+
 		ret = gp100_clk_apply_gpcpll_locked(clk, plan);
 		if (ret)
 			return ret;
