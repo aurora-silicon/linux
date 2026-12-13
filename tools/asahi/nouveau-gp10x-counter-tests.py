@@ -30,7 +30,17 @@ struct nvkm_device {
 };
 struct nvkm_subdev { struct nvkm_device *device; };
 struct nvkm_clk { struct nvkm_subdev subdev; };
-struct gp100_clk { struct nvkm_clk base; struct nvkm_device *lock; };
+struct gp100_slave_clk {
+	u32 boot_khz, boot_cfg, boot_coeff, boot_mux;
+	u32 boot_alt_src, boot_alt_div, boot_sel_vco;
+	bool is_sys;
+};
+struct gp100_clk {
+	struct nvkm_clk base;
+	struct nvkm_device *lock;
+	u32 boot_gpc_khz, boot_gpcpll_cfg, boot_gpcpll_coeff;
+	u32 boot_gpc_mux, boot_nafll_sel, boot_alt_src, boot_alt_div;
+};
 
 static void mutex_lock(struct nvkm_device **lock)
 {
@@ -132,11 +142,48 @@ static void test_devfreq_start(void)
 	assert(!d.requests);
 }
 
+static void test_boot_state(void)
+{
+	struct gp100_clk clk = {};
+	struct gp100_slave_clk s = {};
+	u32 *gpc[] = {
+		&clk.boot_gpcpll_cfg, &clk.boot_gpcpll_coeff, &clk.boot_gpc_mux,
+		&clk.boot_nafll_sel, &clk.boot_alt_src, &clk.boot_alt_div,
+	};
+	u32 *slave[] = {
+		&s.boot_cfg, &s.boot_coeff, &s.boot_mux, &s.boot_alt_src, &s.boot_alt_div,
+	};
+
+	assert(!gp100_clk_boot_valid(&clk));
+	assert(!gp100_slave_boot_valid(&s));
+	clk.boot_gpc_khz = 810000;
+	s.boot_khz = 405000;
+	assert(gp100_clk_boot_valid(&clk));
+	assert(gp100_slave_boot_valid(&s));
+
+	for (unsigned i = 0; i < sizeof(gpc) / sizeof(*gpc); i++) {
+		*gpc[i] = U32_MAX;
+		assert(!gp100_clk_boot_valid(&clk));
+		*gpc[i] = 0;
+	}
+	for (unsigned i = 0; i < sizeof(slave) / sizeof(*slave); i++) {
+		*slave[i] = U32_MAX;
+		assert(!gp100_slave_boot_valid(&s));
+		*slave[i] = 0;
+	}
+	/* Only XBAR uses the shared VCO select bit. */
+	s.boot_sel_vco = U32_MAX;
+	assert(!gp100_slave_boot_valid(&s));
+	s.is_sys = true;
+	assert(gp100_slave_boot_valid(&s));
+}
+
 int main(void)
 {
 	struct nvkm_device d = { .cfg = 7, .sample = 123456 };
 	int reads;
 
+	test_boot_state();
 	test_devfreq_start();
 	assert(measure(&d, 1) == 1234560);
 	assert(d.probes == 1 && d.writes == 4 && d.cfg == 7);
@@ -186,11 +233,13 @@ def main():
                         if line.startswith("#define GP100_CNTR_"))
     start = text.rindex("\n", 0, text.index("\ngp100_clk_measure_cntr("))
     end = text.index("\n}", text.index("\ngp100_clk_measure_cntr(")) + 2
+    boot = text[text.index("static bool\ngp100_clk_boot_valid("):
+                text.index("static int\ngp100_clk_init(")]
     devfreq = CLK.with_name("gp100_devfreq.c").read_text()
     pos = devfreq.index("\ngp100_devfreq_initial_khz(")
     initial = devfreq[devfreq.rindex("\n", 0, pos):devfreq.index("\n}", pos) + 2]
     src = args.out / "counter.c"
-    src.write_text("\n".join([defines, HARNESS, text[start:end],
+    src.write_text("\n".join([defines, HARNESS, text[start:end], boot,
                               TEST.replace("/* INITIAL_KHZ */", initial)]))
     exe = args.out / "counter"
     subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror",
