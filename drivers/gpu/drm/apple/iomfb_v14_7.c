@@ -35,9 +35,11 @@
 
 #include "afk.h"
 #include "dcp.h"
+#include "dcp-edr.h"
 #include "dcp-internal.h"
 #include "dcp-lifecycle.h"
 #include "iomfb_internal.h"
+#include "iomfb_plane.h"
 #include "iomfb_v14_7.h"
 #include "iomfb_v14_7_backlight.h"
 #include "iomfb_v14_7_board.h"
@@ -524,8 +526,13 @@ static void dcp_v14_configure_backlight(struct apple_dcp *dcp)
 
 void iomfb_v14_7_backlight_suspend(struct apple_dcp *dcp)
 {
-	if (iomfb_v14_7_panel_nits(dcp))
+	if (iomfb_v14_7_panel_nits(dcp)) {
 		dcp_v14_bl_shut(dcp->v14, false);
+		mutex_lock(&dcp->v14->lock);
+		dcp->edr_restart = true;
+		WRITE_ONCE(dcp->edr_ramping, false);
+		mutex_unlock(&dcp->v14->lock);
+	}
 }
 
 /* Pending levels ride the next normal CRTC restore present after admission opens. */
@@ -2916,20 +2923,128 @@ static bool dcp_v14_swap_admit(void *cookie)
 	return connector && READ_ONCE(connector->connected);
 }
 
-static bool dcp_v14_swap_nits(struct apple_dcp_v14 *v14, u8 *swap,
-			      struct dcp_backlight_present *present)
+struct dcp_v14_edr_plan {
+	bool active;
+	bool encode;
+	bool ramping;
+	bool clear_restart;
+	u32 next_hm;
+	u32 next_sdr;
+	bool next_sent;
+	struct dcp_v14_edr_wire wire;
+};
+
+static void dcp_v14_plan_edr(const struct apple_dcp *dcp, bool panel_edr,
+			     bool has_surface, bool carries, u32 sdr,
+			     struct dcp_v14_edr_plan *plan)
+{
+	bool output_edr, restart;
+	u32 peak, cur, target = DCP_EDR_UNITY, prev_sdr, next, bri;
+
+	memset(plan, 0, sizeof(*plan));
+	if (!panel_edr)
+		return;
+	output_edr = READ_ONCE(dcp->output_edr);
+	if (!output_edr && !dcp->edr_hm)
+		return;
+
+	peak = READ_ONCE(dcp->panel.peak_nits);
+	plan->active = true;
+	plan->next_hm = dcp->edr_hm;
+	plan->next_sdr = dcp->edr_sdr;
+	plan->next_sent = dcp->edr_sent;
+
+	/* Blank swap: wind down active EDR without consuming a pending restart. */
+	if (!has_surface) {
+		if (dcp->edr_hm) {
+			plan->encode = true;
+			plan->wire.set_scale = true;
+			plan->wire.scale_bits = dcp_binary64_ratio(1, 1);
+			plan->wire.set_headroom = true;
+			plan->wire.headroom_bits = dcp_binary64_ratio(1, 1);
+			plan->wire.set_limit = true;
+			plan->wire.limit_bits = dcp_v14_nits_binary64(peak);
+			plan->next_hm = 0;
+			plan->next_sent = false;
+		}
+		return;
+	}
+
+	/* Keep a dark panel at zero nits and preserve any pending restart. */
+	if (!sdr) {
+		plan->next_sdr = 0;
+		return;
+	}
+
+	cur = dcp->edr_hm ?: DCP_EDR_UNITY;
+	prev_sdr = dcp->edr_sdr;
+	restart = dcp->edr_restart;
+	if (output_edr)
+		target = dcp_edr_target(peak, sdr, dcp->panel.edr_ceiling);
+	if (restart && output_edr) {
+		cur = DCP_EDR_UNITY;
+		prev_sdr = sdr;
+	}
+	plan->next_sdr = sdr;
+	if (cur == target && !carries && !restart && dcp->edr_sent == output_edr)
+		return;
+
+	next = dcp_edr_next(cur, target, prev_sdr, sdr);
+	bri = min_t(u64, (u64)sdr * next / DCP_EDR_UNITY, peak);
+	plan->encode = true;
+	plan->clear_restart = true;
+	plan->wire.set_nits = true;
+	plan->wire.nits_bits = dcp_v14_nits_binary64(bri);
+	plan->wire.set_scale = true;
+	plan->wire.scale_bits = dcp_binary64_ratio(DCP_EDR_UNITY, next);
+	if (output_edr) {
+		plan->wire.set_headroom = true;
+		plan->wire.headroom_bits = dcp_binary64_ratio(next, DCP_EDR_UNITY);
+		plan->next_sent = true;
+	} else if (dcp->edr_sent) {
+		plan->wire.set_headroom = true;
+		plan->wire.headroom_bits = dcp_binary64_ratio(1, 1);
+		plan->next_sent = false;
+	}
+	/*
+	 * Firmware 14.7 treats a zero brightness limit as 0 nits rather than
+	 * clearing it: track 1.3 * bri while ramping, and lift the limit to
+	 * peak once the ramp settles or exits EDR so SDR levels stay uncapped.
+	 */
+	if (next != target && next != cur) {
+		plan->wire.set_limit = true;
+		plan->wire.limit_bits = dcp_binary64_ratio((u64)bri * 13, 10);
+	} else if (next == target) {
+		/* A new SDR white can put the current headroom at target. */
+		plan->wire.set_limit = true;
+		plan->wire.limit_bits = dcp_v14_nits_binary64(peak);
+	}
+	plan->next_hm = (!output_edr && next == DCP_EDR_UNITY) ? 0 : next;
+	plan->ramping = next != target;
+}
+
+static bool dcp_v14_swap_nits_prepare(struct apple_dcp_v14 *v14, u8 *swap,
+				      struct dcp_backlight_present *present, u32 *sdr_nits)
 {
 	struct apple_dcp *dcp = READ_ONCE(v14->dcp);
+	int prepared;
 
 	lockdep_assert_held(&v14->lock);
+	*sdr_nits = DCP_V14_NITS_DEFAULT;
 	/* The policy exists only on the T6030 panel: nothing else is asked. */
 	if (!dcp || !dcp_v14_board_nits(v14) || !dcp_backlight_active(dcp))
 		return false;
 	if (!dcp_v14_swap_takes_nits(true, v14->external, dcp_is_typec_output(dcp), true))
 		return false;
-	/* -EALREADY: no change; -ENODATA/-EBUSY: nothing to present now. */
-	if (dcp_backlight_prepare(dcp, true, present))
+	/* -EALREADY: no change (present->nits keeps 0 on a dark panel). */
+	prepared = dcp_backlight_prepare(dcp, true, present);
+	if (prepared == -EALREADY) {
+		*sdr_nits = present->nits;
 		return false;
+	}
+	if (prepared)
+		return false;
+	*sdr_nits = present->nits;
 	/* The policy's maximum is at most the wire bound; never above it. */
 	if (WARN_ON_ONCE(dcp_v14_encode_nits(swap, true, present->nits))) {
 		dcp_backlight_complete(dcp, present->sequence, false);
@@ -2937,6 +3052,14 @@ static bool dcp_v14_swap_nits(struct apple_dcp_v14 *v14, u8 *swap,
 		return false;
 	}
 	return true;
+}
+
+static bool __maybe_unused dcp_v14_swap_nits(struct apple_dcp_v14 *v14, u8 *swap,
+					     struct dcp_backlight_present *present)
+{
+	u32 sdr_nits;
+
+	return dcp_v14_swap_nits_prepare(v14, swap, present, &sdr_nits);
 }
 
 static void dcp_v14_swap_nits_done(struct apple_dcp_v14 *v14,
@@ -2961,17 +3084,20 @@ static void dcp_v14_swap_nits_done(struct apple_dcp_v14 *v14,
  * Swap start, then the swap; returns once the firmware completed that swap.
  * @ctm_state, if set, carries the colour matrix to send first.
  */
-static int dcp_v14_swap_locked(struct apple_dcp_v14 *v14, const u8 *surface, u64 iova,
-			       u32 width, u32 height, u32 dst_y,
-			       const struct drm_crtc_state *ctm_state)
+static int dcp_v14_swap_locked_flags(struct apple_dcp_v14 *v14, const u8 *surface, u64 iova,
+				     u32 width, u32 height, u32 dst_y,
+				     const struct drm_crtc_state *ctm_state, bool from_bl_work)
 {
 	struct dcp_v14_swap_admission admission = { .v14 = v14 };
 	__le32 start[4] = {}, started[2] = {}, result[3];
 	struct dcp_backlight_present present;
-	bool nits;
+	struct dcp_v14_edr_plan edr;
+	struct apple_dcp *dcp = READ_ONCE(v14->dcp);
+	bool nits, panel_edr;
 	bool typec = READ_ONCE(v14->typec);
 	u32 max_width = typec ? v14->typec_width : v14->panel_width;
 	u32 max_height = typec ? v14->typec_height : v14->panel_height;
+	u32 sdr_nits;
 	u8 *swap;
 	u32 id;
 	int ret;
@@ -3012,7 +3138,12 @@ static int dcp_v14_swap_locked(struct apple_dcp_v14 *v14, const u8 *surface, u64
 		if (dcp_v14_board_stamps_swaps(v14->board, v14->external || v14->typec) &&
 		    v14->timed)
 			dcp_v14_swap_timestamps(swap);
-		nits = dcp_v14_swap_nits(v14, swap, &present);
+		nits = dcp_v14_swap_nits_prepare(v14, swap, &present, &sdr_nits);
+		panel_edr = dcp && dcp_v14_board_nits(v14) && !v14->external && !typec &&
+			    READ_ONCE(dcp->panel.peak_nits) > 0;
+		dcp_v14_plan_edr(dcp, panel_edr, !!surface, nits, sdr_nits, &edr);
+		if (edr.encode)
+			dcp_v14_encode_edr(swap, &edr.wire);
 		ret = dcp_v14_call_guarded(v14, A(407), swap, DCP_V14_SWAP_SIZE, result, sizeof(result),
 				   id, dcp_v14_swap_admit, &admission);
 		/* The swap status sits at byte 5 of the reply. */
@@ -3020,6 +3151,20 @@ static int dcp_v14_swap_locked(struct apple_dcp_v14 *v14, const u8 *surface, u64
 			ret = -EIO;
 		if (nits)
 			dcp_v14_swap_nits_done(v14, &present, !ret);
+		if (!ret && edr.active) {
+			if (edr.clear_restart)
+				dcp->edr_restart = false;
+			dcp->edr_hm = edr.next_hm;
+			dcp->edr_sdr = edr.next_sdr;
+			dcp->edr_sent = edr.next_sent;
+			WRITE_ONCE(dcp->edr_ramping, edr.ramping);
+			if (edr.ramping)
+				dcp_v14_bl_queue(v14,
+						 dcp_backlight_pending(dcp) ? 0 :
+						 usecs_to_jiffies(from_bl_work ?
+								  DCP_EDR_TICK_US :
+								  DCP_EDR_HOLDOFF_US));
+		}
 	}
 	/*
 	 * An external display can go away under a swap: the firmware then
@@ -3034,6 +3179,14 @@ static int dcp_v14_swap_locked(struct apple_dcp_v14 *v14, const u8 *surface, u64
 
 	kfree(swap);
 	return ret;
+}
+
+static int dcp_v14_swap_locked(struct apple_dcp_v14 *v14, const u8 *surface, u64 iova,
+			       u32 width, u32 height, u32 dst_y,
+			       const struct drm_crtc_state *ctm_state)
+{
+	return dcp_v14_swap_locked_flags(v14, surface, iova, width, height, dst_y,
+					 ctm_state, false);
 }
 
 /* Publish a successful swap while the RPC lock still pins both surfaces. */
@@ -3098,10 +3251,16 @@ static bool dcp_v14_present_locked(struct apple_dcp_v14 *v14, struct drm_framebu
 	if (READ_ONCE(v14->failed))
 		return false;
 	if (fb) {
+		struct apple_dcp *dcp = READ_ONCE(v14->dcp);
+
 		drm_framebuffer_get(fb);
 		dcp_v14_encode_surface(surface, dcp_v14_format(fb->format->format),
 				       fb->pitches[0], fb->width, fb->height,
 				       dcp_v14_format_opaque(fb->format->format));
+		if (!v14->external && !READ_ONCE(v14->typec) &&
+		    dcp && READ_ONCE(dcp->output_edr))
+			dcp_v14_surface_set_color(surface, DCP_XFER_FUNC_PQ,
+						  DCP_COLORSPACE_BT2020);
 		iova = drm_fb_dma_get_gem_obj(fb, 0)->dma_addr;
 	}
 	start = ktime_get_ns();
@@ -3175,15 +3334,17 @@ static void dcp_v14_backlight_work(struct work_struct *work)
 		.failed = READ_ONCE(v14->failed),
 		.crashed = READ_ONCE(dcp->crashed),
 		.quiescing = READ_ONCE(dcp->quiescing),
-		.pending = dcp_v14_board_nits(v14) && dcp_backlight_active(dcp) &&
-			   dcp_backlight_pending(dcp),
+		.pending = dcp_v14_board_nits(v14) &&
+			   ((dcp_backlight_active(dcp) && dcp_backlight_pending(dcp)) ||
+			    READ_ONCE(dcp->edr_ramping)),
 		.frame = !!fb,
 		.mode_valid = READ_ONCE(dcp->mode_state.valid),
 	};
 	if (dcp_v14_bl_plan(&facts) != DCP_V14_BL_REPRESENT)
 		return;
-	ret = dcp_v14_swap_locked(v14, v14->shown_surface, v14->shown_iova,
-				  v14->shown_width, v14->shown_height, v14->shown_dst_y, NULL);
+	ret = dcp_v14_swap_locked_flags(v14, v14->shown_surface, v14->shown_iova,
+					v14->shown_width, v14->shown_height, v14->shown_dst_y,
+					NULL, true);
 	if (!ret)
 		v14->brightness_presents++;
 	else if (ret != -EAGAIN)
@@ -3203,6 +3364,8 @@ static void dcp_v14_blank(struct apple_dcp_v14 *v14, struct apple_dcp *dcp)
 	bool shown;
 
 	mutex_lock(&v14->lock);
+	dcp->edr_restart = true;
+	WRITE_ONCE(dcp->edr_ramping, false);
 	if (dcp_v14_bl_dpms_applies(v14, dcp))
 		dcp_backlight_dpms(dcp, false);
 	shown = dcp_v14_present_locked(v14, NULL, 0, 0, 0, NULL, &retired);
@@ -3691,10 +3854,15 @@ void iomfb_v14_7_flush(struct apple_dcp *dcp, struct drm_crtc *crtc,
  */
 static void dcp_v14_panel_off_locked(struct apple_dcp_v14 *v14)
 {
+	struct apple_dcp *dcp = READ_ONCE(v14->dcp);
 	int ret;
 
 	if (v14->lid != 2 || v14->typec || v14->panel_off || v14->failed)
 		return;
+	if (dcp) {
+		dcp->edr_restart = true;
+		WRITE_ONCE(dcp->edr_ramping, false);
+	}
 	ret = dcp_v14_power_call(v14, false);
 	if (!ret)
 		v14->panel_off = true;

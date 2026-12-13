@@ -880,7 +880,8 @@ int ave_mctf_cmd_process(struct ave_ctx *ctx, unsigned int slot,
 			 struct vb2_v4l2_buffer *src,
 			 struct vb2_v4l2_buffer *dst, bool same_input);
 int ave_mctf_register(struct ave_dev *ave);
-void ave_mctf_unregister(struct ave_dev *ave);
+void ave_mctf_unregister_vdev(struct ave_dev *ave);
+void ave_mctf_release_m2m(struct ave_dev *ave);
 extern const struct v4l2_ioctl_ops ave_mctf_ioctl_ops;
 bool ave_mctf_input_fits(size_t plane_size, u32 data_offset, size_t bytes);
 size_t ave_mctf_input_bytes(const struct v4l2_pix_format_mplane *f);

@@ -10678,6 +10678,7 @@ static const struct dev_pm_ops atcphy_pm_ops = {
 
 static const struct atcphy_hw atcphy_hw_t8103 = {
 	.gen = ATCPHY_GENERATION_T8103,
+	.no_ss_device = true,
 	.aciophy_lane_mode = ACIOPHY_LANE_MODE_T8103,
 	.aciophy_crossbar = ACIOPHY_CROSSBAR_T8103,
 	.configure_post_tunable = atcphy_configure_post_tunable_t8103,

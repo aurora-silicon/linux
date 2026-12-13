@@ -505,6 +505,8 @@ void avd_pm_disable(struct avd_dev *avd)
 	/* No queue_mutex is held here: let a woken handler thread finish. */
 	if (avd->pm.irq >= 0)
 		synchronize_irq(avd->pm.irq);
+	if (avd->backend->quiesce)
+		avd->backend->quiesce(avd);
 	/* Only release deferred DMA allocations while DART can invalidate them. */
 	scoped_guard(mutex, &avd->pm.lock) {
 		if (avd->pm.dart_active) {
