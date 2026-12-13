@@ -1684,11 +1684,19 @@ pub(crate) fn g14x_kick_masks(id_unk18: u32) -> [u32; 3] {
 }
 
 /// The 13.5 per-cluster coefficient of fast-die sensor `sid`: the 27.2 tables are indexed by
-/// sensor id, 16 per cluster, the cluster's first sensor id 7 (T6020 sensors 8, 10, 11, 26
-/// and 27 take the 13.5 T602x unk_coef_a rows {0, 8.2, 0, 6.9, 6.9} and {0, 0, 0, 6.9, 6.9}).
-pub(crate) fn sensor_coefficient<T: Copy>(rows: &[&[T]], sid: usize) -> Option<T> {
-    let row = rows.get(sid / 16)?;
-    row.get((sid % 16).checked_sub(7)?).copied()
+/// sensor id, `per_cluster` per cluster (8 on G13, 16 on G14), with each cluster's first
+/// sensor id at 7 (T600x sensor 7/15/... takes row 0/1/... index 0; T6020 sensors 8, 10, 11,
+/// 26 and 27 take the 13.5 T602x unk_coef_a rows {0, 8.2, 0, 6.9, 6.9} and {0, 0, 0, 6.9, 6.9}).
+pub(crate) fn sensor_coefficient<T: Copy>(
+    rows: &[&[T]],
+    sid: usize,
+    per_cluster: usize,
+) -> Option<T> {
+    if per_cluster <= 7 {
+        return None;
+    }
+    let row = rows.get(sid / per_cluster)?;
+    row.get((sid % per_cluster).checked_sub(7)?).copied()
 }
 
 /// One word of the 27.2 power controller's operating-point decision (directory +0x485 on G14G,
@@ -2093,18 +2101,26 @@ mod tests {
         let a0: &[u32] = &[0, 82, 0, 69, 69];
         let a1: &[u32] = &[0, 0, 0, 69, 69];
         let rows = [a0, a1];
-        // T6020 fast-die sensors 0x0c000d00.
-        assert_eq!(sensor_coefficient(&rows, 8), Some(82));
-        assert_eq!(sensor_coefficient(&rows, 10), Some(69));
-        assert_eq!(sensor_coefficient(&rows, 11), Some(69));
-        assert_eq!(sensor_coefficient(&rows, 26), Some(69));
-        assert_eq!(sensor_coefficient(&rows, 27), Some(69));
-        assert_eq!(sensor_coefficient(&rows, 6), None);
-        assert_eq!(sensor_coefficient(&rows, 40), None);
+        // T6020 fast-die sensors 0x0c000d00 (16 sensors per cluster).
+        assert_eq!(sensor_coefficient(&rows, 8, 16), Some(82));
+        assert_eq!(sensor_coefficient(&rows, 10, 16), Some(69));
+        assert_eq!(sensor_coefficient(&rows, 11, 16), Some(69));
+        assert_eq!(sensor_coefficient(&rows, 26, 16), Some(69));
+        assert_eq!(sensor_coefficient(&rows, 27, 16), Some(69));
+        assert_eq!(sensor_coefficient(&rows, 6, 16), None);
+        assert_eq!(sensor_coefficient(&rows, 40, 16), None);
         // T8112: one cluster, the old sensor id - 7 index.
         let t8112: &[u32] = &[0, 0, 0, 0, 53, 0, 53, 53];
-        assert_eq!(sensor_coefficient(&[t8112], 11), Some(53));
-        assert_eq!(sensor_coefficient(&[t8112], 14), Some(53));
+        assert_eq!(sensor_coefficient(&[t8112], 11, 16), Some(53));
+        assert_eq!(sensor_coefficient(&[t8112], 14, 16), Some(53));
+        // T6000/T6001: 8 sensors per cluster, one sensor at index 7 per cluster.
+        let g13x_a0: &[u32] = &[9838];
+        let g13x_a1: &[u32] = &[9819];
+        assert_eq!(sensor_coefficient(&[g13x_a0, g13x_a1], 7, 8), Some(9838));
+        assert_eq!(sensor_coefficient(&[g13x_a0, g13x_a1], 15, 8), Some(9819));
+        assert_eq!(sensor_coefficient(&[g13x_a0, g13x_a1], 6, 8), None);
+        assert_eq!(sensor_coefficient(&[g13x_a0, g13x_a1], 23, 8), None);
+        assert_eq!(sensor_coefficient(&[g13x_a0], 7, 7), None);
     }
 
     #[test]
