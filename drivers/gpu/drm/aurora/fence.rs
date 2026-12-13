@@ -118,16 +118,73 @@ pub(crate) enum FwTimes {
 }
 
 impl FwTimes {
-    /// Whether every stage of `t` (`words`) has a start and ends after it. Compute has only the
-    /// first stage.
-    fn valid(self, t: &[u64; 4]) -> bool {
+    /// Whether each stage of `t` (`words`), the first (tiling or compute) and the fragment, has
+    /// a start and ends after it. Compute has only the first stage. A G17P render's stages are
+    /// one pass, so they stand or fall together.
+    fn stages(self, t: &[u64; 4]) -> [bool; 2] {
         let stage_ok = |s: u64, e: u64| s != 0 && e >= s;
         match self {
-            Self::None => false,
+            Self::None => [false, false],
             Self::M5Compute(_) | Self::G17pCompute(_) | Self::ClassicCompute(_) => {
-                stage_ok(t[0], t[1])
+                [stage_ok(t[0], t[1]), false]
             }
-            _ => stage_ok(t[0], t[1]) && stage_ok(t[2], t[3]),
+            Self::G17pRender(_) => {
+                let ok = stage_ok(t[0], t[1]) && stage_ok(t[2], t[3]);
+                [ok, ok]
+            }
+            Self::M5Render(_) | Self::ClassicRender(_) => {
+                [stage_ok(t[0], t[1]), stage_ok(t[2], t[3])]
+            }
+        }
+    }
+
+    /// Whether every stage of `t` (`words`) has a start and ends after it (`stages`).
+    fn valid(self, t: &[u64; 4]) -> bool {
+        match (self, self.stages(t)) {
+            (Self::M5Compute(_) | Self::G17pCompute(_) | Self::ClassicCompute(_), [first, _]) => {
+                first
+            }
+            (_, [first, fragment]) => first && fragment,
+        }
+    }
+
+    /// The ns each user timestamp cell (`TimestampWrite::which`) of a command that completed
+    /// gets, from its ticks `t` (`words`) and its retirement time `retired_ns`. A stage with its
+    /// own start and end (`stages`) keeps them, as stock publishes each stage's ticks; firmware
+    /// need not write a render's tiling end. A stage without them gets the retirement time,
+    /// held in order with the other stage: a tiling stage at or before the fragment start, a
+    /// fragment stage at or after the tiling end. A tiling stage without its end still keeps a
+    /// written start at or before the fragment start, as Borealis reads a render's begin from
+    /// it; its end is then the retirement time held between that start and the fragment start.
+    /// Each stage's start is then at or before its end, and the tiling start at or before the
+    /// fragment start and end, so a span from the tiling start to the fragment end is never
+    /// negative.
+    pub(crate) fn user_ns(self, t: Option<&[u64; 4]>, retired_ns: u64) -> [u64; 4] {
+        let Some(t) = t else {
+            return [retired_ns; 4];
+        };
+        /* Only a stage `stages` accepted is converted, and a tiling start at or before an
+         * accepted fragment start: the conversion is monotonic, so it is no later than that
+         * stage's. */
+        let ns = |tick| shim::counter_to_ns(tick, COMMAND_TIMESTAMP_HZ);
+        match self.stages(t) {
+            [true, true] => [ns(t[0]), ns(t[1]), ns(t[2]), ns(t[3])],
+            [true, false] => {
+                let (start, end) = (ns(t[0]), ns(t[1]));
+                let fragment = retired_ns.max(end);
+                [start, end, fragment, fragment]
+            }
+            [false, true] => {
+                let (start, end) = (ns(t[2]), ns(t[3]));
+                let ts = if t[0] != 0 && t[0] <= t[2] {
+                    ns(t[0])
+                } else {
+                    retired_ns.min(start)
+                };
+                let te = retired_ns.min(start).max(ts);
+                [ts, te, start, end]
+            }
+            [false, false] => [retired_ns; 4],
         }
     }
 
@@ -2196,10 +2253,11 @@ impl StampSlot {
                     break;
                 }
                 let mut failed = g.ring[idx].failed.take();
-                /* A completed command's firmware ticks go to its user timestamp cells and its
-                 * file's busy time; without them the cells get the retirement time. A G17P
-                 * command firmware retired without running it never reports success: it ends
-                 * with ENODATA, as stock's retirement poll reports it (`classify_unexecuted`). */
+                /* A completed command's firmware ticks go, stage by stage, to its user timestamp
+                 * cells and its file's busy time; a stage without them gets the retirement time
+                 * in its cells (`FwTimes::user_ns`). A G17P command firmware retired without
+                 * running it never reports success: it ends with ENODATA, as stock's retirement
+                 * poll reports it (`classify_unexecuted`). */
                 let fw_times = g.ring[idx].fw_times;
                 let words = if failed.is_none() {
                     fw_times.words()
@@ -2277,10 +2335,9 @@ impl StampSlot {
                     if failed.is_none() {
                         /* In ns, as GET_TIME (stock `ticks_to_ns`, g17/completion.rs:95-100). */
                         let ts_val = shim::counter_to_ns(gpu_ts, shim::timer_freq());
+                        let ns = fw_times.user_ns(words.as_ref(), ts_val);
                         for tw in ts_list.iter() {
-                            tw.write_hardirq(ticks.map_or(ts_val, |t| {
-                                shim::counter_to_ns(t[tw.which], COMMAND_TIMESTAMP_HZ)
-                            }));
+                            tw.write_hardirq(ns[tw.which]);
                         }
                     }
                     if g.retired_ts_len < STAMP_RING_SIZE {
