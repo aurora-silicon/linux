@@ -163,6 +163,26 @@ fn ring_owed(stamp: Option<u32>, newest: Option<u64>, stores_due: Option<bool>, 
     stamp_owed(stamp, newest, stores_due) || (newest.is_some() && withheld)
 }
 
+/// Whether a killed compute queue's pool and ring may be recycled and released (`FreeListRelease`).
+///
+/// On M5 `settle_exit` already waits for the full-queue retirement witness before reaching
+/// `Phase::Released`. On Neo (`!m5`), `ContextKill` acknowledgment arrives before the firmware
+/// finishes dropping every internal reference to unretired kicks on that pool: releasing the
+/// pool immediately while kicks remained owed crashed the firmware (`NULL + 8` on the released
+/// pool slot). Recycle only once every kick's stamp and pool counter actually settled, or once
+/// a GPU restart has completed after the kill (`recovery_closed && restarted()`, matching
+/// `render::Pair::guilty_killed`). `restarted` is evaluated only with `recovery_closed` so the
+/// kill's first sighting is recorded at a settled generation.
+fn killed_pool_settled(
+    m5: bool,
+    owed: bool,
+    counters_settled: bool,
+    recovery_closed: bool,
+    restarted: impl FnOnce() -> bool,
+) -> bool {
+    m5 || (!owed && counters_settled) || (recovery_closed && restarted())
+}
+
 /// A vacated descriptor ring the firmware may still store through. It stays mapped and keeps
 /// its content (the pool zero-fills an object only when it reuses it) until `releasable`. No
 /// VM has a view of it: the owner's client alias went at the vacancy, and the queue rearms a
@@ -1187,12 +1207,15 @@ impl Queue {
             .filter(|previous| previous.publication.is_none())
             .map(|previous| &previous.context)
     }
-    /// Quarantined commands still retain the scheduler until their retirement witness.
+    /// Quarantined commands and unsettled kills still retain the scheduler until their witness.
     pub(crate) fn idle_for_context(&self, context: &Arc<Context>) -> bool {
         !self
             .context()
             .is_some_and(|bound| Arc::ptr_eq(bound, context))
-            || (self.active.len == 0 && self.replays.len == 0 && self.configuration.is_none())
+            || (self.active.len == 0
+                && self.replays.len == 0
+                && self.configuration.is_none()
+                && self.exit.is_none())
     }
     pub(crate) fn in_flight(&self) -> bool {
         (self.active.len != 0 || self.configuration.is_some()) && !self.quarantined
@@ -2142,6 +2165,25 @@ mod admission_tests {
     }
 
     #[test]
+    fn killed_compute_pool_waits_for_drain_or_post_kill_restart() {
+        // M5 already proved full-queue retirement in settle_exit.
+        assert!(killed_pool_settled(true, true, false, false, || false));
+        // Neo: clean drain (no owed stamps, completed == submitted) recycles without a restart.
+        assert!(killed_pool_settled(false, false, true, false, || false));
+        // Neo: owed stamp or unsettled counters hold the pool until a post-kill restart completes.
+        assert!(!killed_pool_settled(false, true, true, true, || false));
+        assert!(!killed_pool_settled(false, false, false, true, || false));
+        assert!(killed_pool_settled(false, true, false, true, || true));
+        // Never evaluate `restarted` while a restart is still in progress.
+        let mut probed = false;
+        assert!(!killed_pool_settled(false, true, false, false, || {
+            probed = true;
+            true
+        }));
+        assert!(!probed);
+    }
+
+    #[test]
     fn item_refusal_is_retryable_and_preserves_the_empty_slot() {
         let n = ITEM_RING_ENTRIES;
         assert_eq!(
@@ -2615,6 +2657,15 @@ impl Queue {
         !self.growing && (self.pool_release_pending()
             || (self.recycled_pending() && self.pool_phase == PoolPhase::Populated))
     }
+    /// Records this queue's killed context as sighted at `generation` during a restart so that
+    /// this restart counts for [`Self::recycle_killed`] once it resumes.
+    pub(crate) fn note_kill_sighting(&self, generation: u64) {
+        if self.exit.is_some() {
+            if let Some(context) = self.context() {
+                context.restarted_since_kill(context.kill_acknowledged(), generation);
+            }
+        }
+    }
     /// The firmware acknowledged the kill of this queue's closed owner (`ContextKilled`)
     /// and every killed command was settled. The QID stays killed in the firmware
     /// until a queue configuration with its QoS update set binds it to a scheduler
@@ -2622,17 +2673,40 @@ impl Queue {
     /// publication carries such a configuration, but its command is retired
     /// unexecuted on the still-killed queue, with a zero-duration record.
     ///
+    /// On Neo, if kicks remained owed or the compute pool's completed counter has not
+    /// caught up to its submitted counter, the pool stays held until either those
+    /// drain or a GPU restart completes after the kill (`killed_pool_settled`), so
+    /// `FreeListRelease` cannot clear a slot the firmware still references.
+    ///
     /// On M5 the queue is installed again instead: the next owner's first
     /// publication sends the configuration alone and waits until the firmware
     /// consumed it (`install_m5`), so the kill is cleared before any command. The
     /// USC pool and descriptor ring are vacated and re-armed fresh as before.
-    pub(crate) fn recycle_killed(&mut self) -> Result<bool> {
+    pub(crate) fn recycle_killed(
+        &mut self,
+        generation: u64,
+        recovery_closed: bool,
+    ) -> Result<bool> {
         if self.configuration.is_some() || !self.installed
             || !self.exit.as_ref().is_some_and(|exit| exit.released())
             || self.active.len != 0
             || self.replays.len != 0
             || self.previous.is_some()
         {
+            return Ok(false);
+        }
+        let owed = stamp_owed(self.graph.stamp().ok(), self.newest_kick, self.stores_due());
+        if !killed_pool_settled(
+            self.graph.m5,
+            owed,
+            self.pool.counters_settled(),
+            recovery_closed,
+            || {
+                self.context().is_some_and(|context| {
+                    context.restarted_since_kill(context.kill_acknowledged(), generation)
+                })
+            },
+        ) {
             return Ok(false);
         }
         self.recycle_settled()?;
