@@ -567,7 +567,7 @@
 		#address-cells = <2>;
 		#size-cells = <0>;
 		power-domains = <&ps_nub_spmi3>;
-		status = "disabled";
+		status = "okay";
 
 		/* ADT spmi-portierC3-b */
 		pmic@b {
@@ -590,7 +590,7 @@
 		#address-cells = <2>;
 		#size-cells = <0>;
 		power-domains = <&ps_nub_spmi4>;
-		status = "disabled";
+		status = "okay";
 
 		/* ADT spmi-portierC0-b */
 		pmic@b {
