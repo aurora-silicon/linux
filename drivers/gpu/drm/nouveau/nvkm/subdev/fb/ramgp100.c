@@ -27,6 +27,7 @@
 #include <linux/jiffies.h>
 #include <linux/math64.h>
 #include <linux/mutex.h>
+#include <linux/slab.h>
 
 #include <engine/fifo.h>
 #include <subdev/bios.h>
@@ -1347,6 +1348,8 @@ gp100_ram_boot_mclk(struct nvkm_ram *ram)
 	struct gp100_refmpll_plan rplan = {};
 	struct gp100_drampll_plan dplan = {};
 	struct gp100_ram_vbios_cfg cfg, boot_cfg;
+	struct gp100_ram_idle *gr = ram->gp100_idle;
+	struct gp100_ram_idle *new_idle __free(kfree) = NULL;
 	struct gp100_ram_saved s = {};
 	u32 fbpa_mask;
 	u32 mclk_before, mclk_after, target_mhz, target_out_mhz;
@@ -1412,6 +1415,12 @@ gp100_ram_boot_mclk(struct nvkm_ram *ram)
 	fbpa_mask = gp100_ram_active_fbpa_mask(device);
 	if (!fbpa_mask)
 		return 0;
+	if (!gr) {
+		/* Reserve the state needed to park MCLK before raising it. */
+		new_idle = kzalloc_obj(*new_idle);
+		if (!new_idle)
+			return 0;
+	}
 
 	if (cfg.use_drampll) {
 		ret = gp100_ram_train_load(ram);
@@ -1543,33 +1552,28 @@ gp100_ram_boot_mclk(struct nvkm_ram *ram)
 
 	mclk_after = gp100_ram_measure_mclk_mhz(device);
 	if (pll_ok && train_ok) {
-		struct gp100_ram_idle *gr = ram->gp100_idle;
-
 		if (!gr) {
-			gr = kzalloc_obj(*gr);
-			if (gr) {
-				mutex_init(&gr->mclk_lock);
-				ram->gp100_idle = gr;
-			}
+			gr = no_free_ptr(new_idle);
+			mutex_init(&gr->mclk_lock);
+			ram->gp100_idle = gr;
 		}
-		if (gr) {
-			mutex_lock(&gr->mclk_lock);
-			gr->saved = s;
-			gr->boot_cfg = boot_cfg;
-			gr->high_cfg = cfg;
-			gr->rplan = rplan;
-			gr->dplan = dplan;
-			gr->fbpa_mask = fbpa_mask;
-			gr->boot_mhz = mclk_before;
-			gr->high_mhz = mclk_after;
-			gr->high_200 = final_200;
-			gr->use_drampll = cfg.use_drampll;
-			gr->last_active_jiffies = jiffies;
-			gr->parked = false;
-			gr->transitioning = false;
-			gr->idle_park_ready = true;
-			mutex_unlock(&gr->mclk_lock);
-		}
+
+		mutex_lock(&gr->mclk_lock);
+		gr->saved = s;
+		gr->boot_cfg = boot_cfg;
+		gr->high_cfg = cfg;
+		gr->rplan = rplan;
+		gr->dplan = dplan;
+		gr->fbpa_mask = fbpa_mask;
+		gr->boot_mhz = mclk_before;
+		gr->high_mhz = mclk_after;
+		gr->high_200 = final_200;
+		gr->use_drampll = cfg.use_drampll;
+		gr->last_active_jiffies = jiffies;
+		gr->parked = false;
+		gr->transitioning = false;
+		gr->idle_park_ready = true;
+		mutex_unlock(&gr->mclk_lock);
 	}
 	if (cfg.use_drampll)
 		nvkm_info(subdev,
