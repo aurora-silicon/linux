@@ -12607,6 +12607,29 @@ static const struct dcp_s2r_layout dcp_s2r_t8122_ext = {
 	.pmc_dcp = false,
 };
 
+/*
+ * T6000's internal and external display power words from the PMGR nodes
+ * (pmgr_east DISP0_CPU0/FE, pmgr DISPEXT0/1_CPU0/FE, pmgr_south DISPEXT2/3_CPU0/FE),
+ * with no DISP_SYS or retention words and the same DART stream layout as T8103.
+ */
+static const struct dcp_s2r_layout dcp_s2r_t6000 = {
+	.disp_cpu = 0x350,
+	.disp_fe = 0x328,
+	.dcp_streams = BIT(0),
+	.disp_streams = BIT(0) | BIT(4),
+};
+
+static const struct dcp_s2r_layout dcp_s2r_t6000_ext[] = {
+	{ .disp_cpu = 0x280, .disp_fe = 0x258,
+	  .dcp_streams = BIT(0), .disp_streams = BIT(0) | BIT(4) },
+	{ .disp_cpu = 0x2a8, .disp_fe = 0x260,
+	  .dcp_streams = BIT(0), .disp_streams = BIT(0) | BIT(4) },
+	{ .disp_cpu = 0x1e8, .disp_fe = 0x1d0,
+	  .dcp_streams = BIT(0), .disp_streams = BIT(0) | BIT(4) },
+	{ .disp_cpu = 0x228, .disp_fe = 0x210,
+	  .dcp_streams = BIT(0), .disp_streams = BIT(0) | BIT(4) },
+};
+
 /* TEST: J813 external processors, ADT DISPEXT0/1 power words. */
 static const struct dcp_s2r_layout dcp_s2r_t8142_ext[] = {
 	{ .disp_cpu = 0x428, .disp_fe = 0x418, .disp_sys = 0x308,
@@ -12614,11 +12637,6 @@ static const struct dcp_s2r_layout dcp_s2r_t8142_ext[] = {
 	{ .disp_cpu = 0x3b8, .disp_fe = 0x3a8, .disp_sys = 0x2b8,
 	  .dcp_streams = BIT(23) | BIT(24), .disp_streams = BIT(0) | BIT(16) },
 };
-
-static bool dcp_s2r_is_t8142_ext(struct apple_dcp *dcp)
-{
-	return dcp->hw.s2r_indexed_layouts > 0;
-}
 
 static void dcp_s2r_t6020_ext_init(struct apple_dcp *dcp)
 {
@@ -12650,9 +12668,9 @@ static bool dcp_s2r_ext_by_layout(struct apple_dcp *dcp)
 
 static const struct dcp_s2r_layout *dcp_s2r_layout(struct apple_dcp *dcp)
 {
-	if (dcp_s2r_is_t8142_ext(dcp) && dcp->index >= 1 &&
-	    dcp->index <= dcp->hw.s2r_indexed_layouts)
-		return &dcp_s2r_t8142_ext[dcp->index - 1];
+	if (dcp->hw.s2r_layout && dcp->hw.s2r_indexed_layouts &&
+	    dcp->index >= 1 && dcp->index <= dcp->hw.s2r_indexed_layouts)
+		return &dcp->hw.s2r_layout[dcp->index - 1];
 	if (dcp->hw.s2r_layout)
 		return dcp->hw.s2r_layout;
 	return dcp->s2r_dt_layout_ok ? &dcp->s2r_dt_layout : &dcp_s2r_t8140;
@@ -12800,12 +12818,13 @@ void dcp_s2r_dart_power(struct apple_dcp *dcp, u32 on)
 	guard(mutex)(&dcp->s2r_dart_lock);
 
 	/*
-	 * With no display at start (no HPD: the J575c's internal DCP drives no
-	 * panel) the firmware takes its pipe down itself, before the start is
-	 * done, and Linux never powers it on. A sleep then has no power-off to
-	 * ask for: a second set_power_state(0) gets no D572.
+	 * With no display at start (no HPD: a desktop internal DCP with no
+	 * panel, or a laptop whose internal panel is disconnected) the firmware
+	 * takes its pipe down itself, before the start is done, and Linux never
+	 * powers it on. A sleep then has no power-off to ask for: a second
+	 * set_power_state(0) gets no D572.
 	 */
-	if (!dcp_desktop_external(dcp) && !dcp_has_panel(dcp) && !on &&
+	if (!dcp_desktop_external(dcp) && !on &&
 	    !READ_ONCE(dcp->s2r_active) && !dcp->active) {
 		dev_dbg(dcp->dev, "display pipe off since start-up\n");
 		WRITE_ONCE(dcp->pipe_off, true);
@@ -12939,8 +12958,12 @@ static bool dcp_s2r_rtkit_crashed(struct apple_dcp *dcp)
 static int dcp_s2r_quiesce(struct apple_dcp *dcp, u32 *status)
 {
 	ktime_t start = ktime_get();
-	/* Off since a refused idle: no second set_power_state(0), whose D572 may never come. */
-	bool display_off = dcp->s2r_refused_off;
+	bool pipe_off_start = READ_ONCE(dcp->pipe_off_since_start);
+	/*
+	 * Off since start-up or a refused idle: no second set_power_state(0),
+	 * whose D572 may never come.
+	 */
+	bool display_off = dcp->s2r_refused_off || pipe_off_start;
 	bool idle_sent = false;
 	unsigned int d572_ms = dcp_s2r_d572_timeout_ms(dcp);
 	bool late = false;
@@ -12953,7 +12976,20 @@ static int dcp_s2r_quiesce(struct apple_dcp *dcp, u32 *status)
 	WRITE_ONCE(dcp->s2r_active, true);
 
 	if (display_off) {
-		dev_info(dcp->dev, "display still off from a refused idle\n");
+		dev_info(dcp->dev, "display still off %s\n",
+			 pipe_off_start ? "since start-up" : "from a refused idle");
+		if (pipe_off_start && !dcp->hw.s2r_disp_dart_with_dcp &&
+		    dcp->s2r_disp_dart) {
+			ret = dcp_s2r_dart_streams(dcp, dcp->s2r_disp_dart,
+						   dcp_s2r_layout(dcp)->disp_streams,
+						   false, false);
+			if (ret) {
+				dev_err(dcp->dev,
+					"display DART stream off failed (pipe off since start): %d\n",
+					ret);
+				goto err;
+			}
+		}
 		goto display_is_off;
 	}
 
@@ -14047,10 +14083,16 @@ static int dcp_s2r_domains_off(struct apple_dcp *dcp)
 	if (dcp->s2r_start_stuck)
 		return -EIO;
 
+	ret = dcp_fabric_pmp_withdraw(dcp, "display power off");
+	if (ret)
+		return ret;
+
 	ret = dcp_s2r_map_power(dcp, &ps, &pwrgate, &pmc);
 	if (!ret)
 		ret = dcp_s2r_domains_off_regs(dcp, ps, pwrgate, pmc);
 	dcp_s2r_unmap_power(dcp, ps, pwrgate, pmc);
+	if (ret)
+		dcp_fabric_pmp_assert(dcp, "display power off rollback");
 
 	return ret;
 }
@@ -14216,6 +14258,8 @@ static int dcp_s2r_domains_on(struct apple_dcp *dcp)
 	}
 out:
 	dcp_s2r_unmap_power(dcp, ps, pwrgate, pmc);
+	if (!ret)
+		dcp_fabric_pmp_assert(dcp, "display power on");
 
 	return ret;
 }
@@ -14642,6 +14686,8 @@ static int dcp_s2r_display_on(struct apple_dcp *dcp)
 		dcp_s2r_unwind_failed_start(dcp);
 		return ret;
 	}
+	if (READ_ONCE(dcp->pipe_off_since_start))
+		return 0;
 
 	WRITE_ONCE(dcp->s2r_dart_err, 0);
 	reinit_completion(&dcp->s2r_dart_done);
@@ -18527,10 +18573,18 @@ static const struct apple_dcp_hw_data apple_dcp_hw_dcp = {
 	.num_dptx_ports = 0,
 };
 
-/* T6000's DCP: as the generic one, with the firmware 13.5 stop around a suspend-to-RAM */
+/*
+ * T6000's DCP: firmware 13.5 stop around a suspend-to-RAM, and firmware 27.2
+ * stop/restart with its PMGR display power words.
+ */
 static const struct apple_dcp_hw_data apple_dcp_hw_t6000 = {
 	.num_dptx_ports = 0,
 	.sleep_13_5 = true,
+	.s2r = true,
+	.s2r_no_secure_port = true,
+	.s2r_layout = &dcp_s2r_t6000,
+	.map_reg_dart = true,
+	.s2r_disp_dart_with_dcp = true,
 };
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t6030 = {
@@ -18598,10 +18652,19 @@ static const struct apple_dcp_hw_data apple_dcp_hw_dcpext = {
 	.num_dptx_ports = 2,
 };
 
-/* T6000's external DCP: as the generic one, with its HDMI converter off through a suspend-to-RAM */
+/*
+ * T6000's external DCP: HDMI converter off through a suspend-to-RAM, and
+ * firmware 27.2 stop/restart across S2R using per-index PMGR power words.
+ */
 static const struct apple_dcp_hw_data apple_dcp_hw_t6000_dcpext = {
 	.num_dptx_ports = 2,
 	.sleep_dp2hdmi_off = true,
+	.s2r_ext = true,
+	.s2r_no_secure_port = true,
+	.s2r_layout = &dcp_s2r_t6000_ext[0],
+	.s2r_indexed_layouts = ARRAY_SIZE(dcp_s2r_t6000_ext),
+	.map_reg_dart = true,
+	.s2r_disp_dart_with_dcp = true,
 };
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8132)
