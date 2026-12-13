@@ -14331,4 +14331,9 @@ mod tests {
         assert!(!vm::should_evict_abandoned_vm(true, false, true, 0));
         assert!(!vm::should_evict_abandoned_vm(true, true, false, 0));
     }
+
+    #[test]
+    fn test_sg_seek_index_equivalence() {
+        assert_eq!(shim::sg_seek_index_selftest(), 0);
+    }
 }
