@@ -3330,9 +3330,11 @@ static bool dcp_crtc_lost_route(struct drm_crtc *crtc, struct apple_connector *c
 	       to_apple_crtc(crtc)->dcp != pdev;
 }
 
-static int dcp_set_crtc_active(struct drm_crtc *crtc,
+static int dcp_set_crtc_active(struct apple_connector *connector,
+			       struct drm_crtc *crtc,
 			       struct drm_modeset_acquire_ctx *ctx, bool active)
 {
+	struct drm_connector_state *conn_state;
 	struct drm_crtc_state *crtc_state;
 	struct drm_atomic_commit *state;
 	int ret;
@@ -3344,16 +3346,28 @@ static int dcp_set_crtc_active(struct drm_crtc *crtc,
 	crtc_state = drm_atomic_get_crtc_state(state, crtc);
 	if (IS_ERR(crtc_state)) {
 		ret = PTR_ERR(crtc_state);
-	} else {
-		crtc_state->active = active;
-		ret = drm_atomic_commit(state);
+		goto out;
 	}
+	if (active && connector) {
+		conn_state = drm_atomic_get_connector_state(state, &connector->base);
+		if (IS_ERR(conn_state)) {
+			ret = PTR_ERR(conn_state);
+			goto out;
+		}
+		conn_state->link_status = DRM_LINK_STATUS_GOOD;
+	}
+	crtc_state->active = active;
+	ret = drm_atomic_commit(state);
+out:
 	drm_atomic_commit_put(state);
 	return ret;
 }
 
 static bool dcp_mode_settable(struct apple_dcp *dcp,
 			      const struct drm_display_mode *mode);
+static int dcp_external_commit_relink(struct apple_connector *connector,
+				      struct drm_crtc *crtc,
+				      struct drm_modeset_acquire_ctx *ctx);
 
 static int dcp_release_crtc(struct drm_crtc *crtc, struct drm_modeset_acquire_ctx *ctx)
 {
@@ -3400,6 +3414,8 @@ static int dcp_retrain_active_crtc(struct apple_connector *connector,
 	} else if (dcp_is_ext26(dcp) && crtc && crtc->state &&
 		   (READ_ONCE(dcp->mode_state.valid) ||
 		    !dcp_has_mode(dcp, &crtc->state->mode))) {
+		if (READ_ONCE(dcp->mode_state.valid))
+			connector->base.state->link_status = DRM_LINK_STATUS_GOOD;
 		ret = 0;
 	} else if (dcp_ext_relinks(dcp) && crtc && crtc->state && crtc->state->active &&
 		   !dcp_mode_settable(dcp, dcp_crtc_phys_mode(crtc->state)) &&
@@ -3413,13 +3429,21 @@ static int dcp_retrain_active_crtc(struct apple_connector *connector,
 	} else if (crtc && crtc->state && crtc->state->active &&
 		   dcp_crtc_can_retrain(crtc, connector) && power_cycle) {
 		/* A commit that held the locks first may have set the mode. */
-		ret = READ_ONCE(dcp->mode_state.valid) ? 0 :
-		      dcp_set_crtc_active(crtc, &ctx, false);
-		if (!ret && !crtc->state->active)
-			ret = dcp_set_crtc_active(crtc, &ctx, true);
+		if (READ_ONCE(dcp->mode_state.valid)) {
+			connector->base.state->link_status = DRM_LINK_STATUS_GOOD;
+			ret = 0;
+		} else {
+			ret = dcp_set_crtc_active(NULL, crtc, &ctx, false);
+			if (!ret && !crtc->state->active)
+				ret = dcp_set_crtc_active(connector, crtc, &ctx, true);
+			if (!ret && !READ_ONCE(dcp->mode_state.valid))
+				connector->base.state->link_status = DRM_LINK_STATUS_BAD;
+		}
 	} else if (crtc && crtc->state && crtc->state->active &&
 		   dcp_crtc_can_retrain(crtc, connector)) {
-		ret = drm_atomic_helper_reset_crtc(crtc, &ctx);
+		ret = dcp_external_commit_relink(connector, crtc, &ctx);
+		if (!ret && !READ_ONCE(dcp->mode_state.valid))
+			connector->base.state->link_status = DRM_LINK_STATUS_BAD;
 	} else {
 		ret = 0;
 	}
