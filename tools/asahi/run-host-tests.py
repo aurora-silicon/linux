@@ -1069,7 +1069,7 @@ ASAHI_TESTS = {
                                    'try-acquire-skips-quarantine',
                                    'dep-status-uses-fence-clone',
                                    'status-ignores-terminal',
-                                   'programs-always-heap'), []),
+                                   'programs-always-heap', 'programs-drop-stage-scs'), []),
     'g17-render-return-observe-tests.py': [([], PASS)]
         + mutations('--mutation', ('rescan-owed', 'observe-all-slots', 'observe-ignores-gate',
                                    'rescan-in-loop-bail', 'rescan-is-fallback', 'missed-dropped',
