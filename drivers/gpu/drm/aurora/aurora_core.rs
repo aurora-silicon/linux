@@ -6513,26 +6513,55 @@ mod tests {
 
         /* A client stops at its half: one page more is refused, and nothing is taken. */
         let a1 = ok!(gem::MemReservation::user(&ledger, 50 * page, &a));
+        assert_eq!(ledger.refused_count(), 0);
+        let client_ref = gem::MemReservation::user_checked(&ledger, page, &a).err();
+        assert_eq!(
+            client_ref,
+            Some(gem::Refusal {
+                bytes: page,
+                used: 50 * page,
+                limit: 50 * page,
+                kernel: None,
+            })
+        );
+        assert!(!client_ref.unwrap().is_device());
+        assert!(!client_ref.unwrap().overflow());
         assert_eq!(
             gem::MemReservation::user(&ledger, page, &a).err(),
             Some(ENOMEM)
         );
+        assert_eq!(ledger.refused_count(), 1);
         assert_eq!(
             (a.unreclaimable(), ledger.totals()),
             (50 * page, (50 * page, 0))
         );
         assert_eq!(a.bytes(), (50 * page, 0));
-        /* The device stops at 67% across clients. */
+        /* The device stops at 67% across clients, even with zero kernel memory, and rolls back
+         * the client charge before reporting the device refusal. */
         let b1 = ok!(gem::MemReservation::user(&ledger, 17 * page, &b));
+        let dev_ref = gem::MemReservation::user_checked(&ledger, page, &b).err();
+        assert_eq!(
+            dev_ref,
+            Some(gem::Refusal {
+                bytes: page,
+                used: 67 * page,
+                limit: 67 * page,
+                kernel: Some(0),
+            })
+        );
+        assert!(dev_ref.unwrap().is_device());
+        assert_eq!(b.unreclaimable(), 17 * page);
         assert_eq!(
             gem::MemReservation::user(&ledger, page, &b).err(),
             Some(ENOMEM)
         );
+        assert_eq!(ledger.refused_count(), 2);
         assert_eq!(b.unreclaimable(), 17 * page);
         drop(b1);
 
         /* Kernel objects are never refused, even past the device's limit, and user objects still
-         * get their whole share beside them. */
+         * get their whole share beside them; device refusal still reports the observed kernel
+         * contribution. */
         let k = gem::MemReservation::kernel(&ledger, 80 * page);
         assert_eq!(ledger.totals(), (50 * page, 80 * page));
         assert_eq!(ledger.device_used(), 130 * page);
@@ -6540,10 +6569,26 @@ mod tests {
         assert_eq!(ledger.totals(), (67 * page, 80 * page));
         assert_eq!(b.unreclaimable(), 17 * page);
         let k2 = gem::MemReservation::kernel(&ledger, page);
+        let dev_k_ref = gem::MemReservation::user_checked(&ledger, page, &b).err();
+        assert_eq!(
+            dev_k_ref,
+            Some(gem::Refusal {
+                bytes: page,
+                used: 67 * page,
+                limit: 67 * page,
+                kernel: Some(81 * page),
+            })
+        );
         assert_eq!(
             gem::MemReservation::user(&ledger, page, &b).err(),
             Some(ENOMEM)
         );
+        assert_eq!(ledger.refused_count(), 3);
+        /* Overflow on u64::MAX is reported with overflow() == true and nothing charged. */
+        let ovf = gem::MemReservation::user_checked(&ledger, u64::MAX, &a).err();
+        assert!(ovf.is_some());
+        assert!(ovf.unwrap().overflow());
+        assert_eq!(a.unreclaimable(), 50 * page);
 
         /* Every release gives its bytes back: the creating file can go first (an exported BO
          * its importer frees later), and an import counts nothing. */
