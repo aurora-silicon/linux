@@ -171,6 +171,7 @@ struct apple_dcp {
 	bool placeholder_retried, ext_backlight, dptx_tunnel, sleep_v27_torn, active;
 	bool desktop_external, ext272_pipe_off;
 	bool typec_reconnect_recovery;
+	bool typec_modeset_failed, typec_failed_relink, link_recovery_unplug;
 	u64 typec_generation, external_retries, tb_generation;
 	u32 typec_unplugs, typec_reconnect_tries, link_recovery_tries;
 	int modesets_done, link_recovery_snap, typec_iomfb_hpd_ready, mode_state;
@@ -411,8 +412,15 @@ int main(void)
 	check("a relink keeps it", kept());
 	reset(); dcp_link_recovery_work(&dcp.link_recovery_wq.work);
 	check("a link recovery keeps it", kept());
+	check("a link recovery marks the connect it makes as no replug", dcp.link_recovery_unplug);
 	reset(); SINK_IRQ(&dcp);
 	check("a sink IRQ the firmware did not take keeps it", kept());
+
+	reset(); dcp.typec_modeset_failed = dcp.typec_failed_relink = dcp.link_recovery_unplug = true;
+	unplug();
+	check("a display that leaves forgets the failed mode set of the one before",
+	      released() && !dcp.typec_modeset_failed && !dcp.typec_failed_relink &&
+	      !dcp.link_recovery_unplug);
 
 	reset(); during_wait = unplug; dcp_typec_relink_work(&dcp.typec_relink_wq.work);
 	check("an unplug while the relink waits gives it back",
@@ -448,4 +456,4 @@ with tempfile.TemporaryDirectory() as t:
     result = subprocess.run([str(p.with_suffix(''))])
     if result.returncode:
         sys.exit(1)
-print('PASS Type-C CRTC release: unplug, DRM master, replug before the worker, relink, link recovery, sink IRQ, unplug during a relink, tunnel, tunnel sleep')
+print('PASS Type-C CRTC release: unplug, DRM master, replug before the worker, relink, link recovery, sink IRQ, unplug during a relink, tunnel, tunnel sleep, failed mode set forgotten on unplug')
