@@ -87,7 +87,14 @@ enum {
 	GPC_DIV, GPC_SRC, GPC_SEL, GPC_MUX, GPC_CFG, GPC_COEFF, CLK_COUNT
 };
 
+struct nvkm_iccsense {
+	bool data_valid, rails;
+	u32 power_w_max, power_w_crit;
+	int sample;
+};
+
 struct nvkm_device {
+	struct nvkm_iccsense *iccsense;
 	struct nvkm_bios *bios;
 	u32 chipset;
 	u32 reg_fbps;
@@ -366,7 +373,10 @@ static void nvkm_wr32(struct nvkm_device *d, u32 reg, u32 val)
 
 CLOCK_STUBS = r"""
 struct gp100_clk {
-	struct { struct nvkm_subdev subdev; } base;
+	struct { struct nvkm_subdev subdev; u32 boost_khz; } base;
+	u32 base_gpc_khz, hw_max_khz, pwr_cap_khz, boost_accum_ms;
+	bool pwr_sustained_capped, pwr_sensor_ok;
+	int64_t pwr_last_tick;
 	u32 boot_gpc_khz, sppll0_khz;
 	bool boot_saved, gpc_writable, gpcpll_valid, gpcpll_dirty, reclocked;
 	u32 boot_gpcpll_cfg, boot_gpcpll_coeff, boot_gpc_mux;
@@ -378,6 +388,17 @@ struct gp100_clk {
 
 #define min(a, b) min_t(u32, a, b)
 #define max_t(type, x, y) ({ type _x = (x); type _y = (y); _x > _y ? _x : _y; })
+typedef int64_t ktime_t;
+typedef int64_t s64;
+static ktime_t now_ms;
+#define ktime_get() now_ms
+#define ktime_add_ms(t, ms) ((t) + (ms))
+#define ktime_ms_delta(t, last) ((t) - (last))
+#define list_empty(rails) (!*(rails))
+#define nvkm_iccsense_read_all(icc) ((icc)->sample)
+#define DEFINE_RATELIMIT_STATE(name, ...) int name
+#define __ratelimit(rs) (*(rs))
+#define nvkm_info(sd, ...) ((void)(sd))
 #define nvkm_error(sd, ...) ((void)(sd))
 #define nvkm_warn(sd, ...) ((void)(sd))
 #define nvkm_debug(sd, ...) ((void)(sd))
@@ -897,6 +918,55 @@ static void test_clock_read_errors(void)
 	}
 }
 
+static void test_unverified_boost(void)
+{
+	struct nvkm_iccsense icc = { .data_valid = true, .rails = true,
+				     .power_w_max = 180000, .sample = -EIO };
+	struct nvkm_device d = { .iccsense = &icc, .fail_reg = GPC_SEL, .fail_at = 3 };
+	struct gp100_clk clk = {
+		.base.subdev.device = &d, .boot_gpc_khz = 800000, .sppll0_khz = 1600000,
+		.boot_saved = true, .gpc_writable = true, .gpcpll_valid = true,
+		.boot_gpc_mux = GP100_GPC_NAFLL_MUX_NAFLL,
+		.boot_nafll_sel = GP100_TRIM_GPC_NAFLL_SEL_EN,
+		.cur_khz = 800000, .hw_max_khz = 2700000, .base_gpc_khz = 2200000,
+		.base.boost_khz = 2400000, .pwr_last_tick = 1,
+		.boost_accum_ms = GP100_PWR_SENSORLESS_BOOST_MS - 1000,
+	};
+	struct gp100_clk_plan plan = { .m = 1, .n = 100, .p = 1, .khz = 2700000 };
+	struct gp100_clk lost;
+
+	/* Hardware selected the PLL, but the last verified rate was idle. */
+	d.clk_regs[GPC_SEL] = clk.boot_nafll_sel;
+	assert(gp100_clk_apply_gpcpll_locked(&clk, &plan) == -EIO);
+	assert(d.clk_regs[GPC_SEL] & GP100_TRIM_GPC_NAFLL_SEL_EN);
+	assert(clk.cur_src == GP100_SRC_UNKNOWN && clk.cur_khz <= clk.sppll0_khz);
+	now_ms = 1001;
+	lost = clk;
+	lost.pwr_sensor_ok = true;
+	gp100_clk_update_power_cap_locked(&lost, true);
+	assert(!lost.pwr_sensor_ok && lost.pwr_cap_khz == lost.base.boost_khz);
+
+	/* Sensor failure must not relax a tighter measured power cap. */
+	lost = clk;
+	lost.pwr_sensor_ok = true;
+	lost.pwr_cap_khz = lost.base_gpc_khz;
+	gp100_clk_update_power_cap_locked(&lost, true);
+	assert(!lost.pwr_sensor_ok && lost.pwr_cap_khz == lost.base_gpc_khz);
+
+	gp100_clk_update_power_cap_locked(&clk, true);
+	assert(clk.pwr_sustained_capped && clk.pwr_cap_khz == clk.base.boost_khz);
+	now_ms += 1000;
+	gp100_clk_update_power_cap_locked(&lost, true);
+	assert(lost.pwr_cap_khz == lost.base_gpc_khz);
+
+	gp100_clk_update_power_cap_locked(&clk, true);
+	assert(clk.boost_accum_ms == GP100_PWR_SENSORLESS_BOOST_MS);
+	assert(!gp100_clk_restore_boot_locked(&clk));
+	now_ms += 1000;
+	gp100_clk_update_power_cap_locked(&clk, true);
+	assert(clk.boost_accum_ms == GP100_PWR_SENSORLESS_BOOST_MS - 1000);
+}
+
 static void test_gpc_reselect(void)
 {
 	struct nvkm_device d = {};
@@ -1067,6 +1137,7 @@ static void test_slave_recovery(bool sys)
 int main(void)
 {
 	test_clock_read_errors();
+	test_unverified_boost();
 	test_gpc_reselect();
 	test_gpc_restore(false);
 	test_gpc_restore(true);
@@ -1103,6 +1174,14 @@ def main():
     funcs = "\n".join([
         extract_block(clk_c, "enum gp100_clk_src_mode {", "struct gp100_clk {"),
         CLOCK_STUBS,
+        extract_block(clk_c, "#define GP100_PWR_STEP_KHZ", "#define GP100_THERM_STEP_KHZ"),
+        next(line for line in clk_c.with_suffix(".h").read_text().splitlines()
+             if line.startswith("#define GP100_GPC2CLK_MIN_KHZ")),
+        extract_func(clk_c, "gp100_clk_lowest_opp_khz(u32 sppll0_khz)\n"),
+        extract_func(clk_c, "gp100_clk_sustained_cap_khz("),
+        extract_func(clk_c, "gp100_clk_base_cap_khz("),
+        extract_func(clk_c, "gp100_clk_power_mw_to_uw("),
+        extract_func(clk_c, "gp100_clk_update_power_cap_locked("),
         extract_func(clk_c, "gp100_pll_calc_mnp("),
         *(extract_func(clk_c, f"gp100_{name}(") for name in (
             "gpc_mux_switch", "pll_lock_offline", "clk_park_sppll0_locked",

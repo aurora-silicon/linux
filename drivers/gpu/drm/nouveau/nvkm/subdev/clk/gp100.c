@@ -614,7 +614,7 @@ gp100_clk_update_power_cap_locked(struct gp100_clk *clk, bool force_poll)
 	ktime_t now = ktime_get();
 	s64 delta_ms;
 	u32 sustained, base_cap, floor_khz;
-	bool use_sensor;
+	bool use_sensor, boosting;
 
 	if (!clk->hw_max_khz)
 		return;
@@ -642,6 +642,8 @@ gp100_clk_update_power_cap_locked(struct gp100_clk *clk, bool force_poll)
 	}
 
 	sustained = gp100_clk_sustained_cap_khz(clk);
+	/* A failed select read can leave GPCPLL active with a cached idle rate. */
+	boosting = clk->cur_src == GP100_SRC_UNKNOWN || clk->cur_khz > sustained;
 	base_cap = gp100_clk_base_cap_khz(clk);
 	floor_khz = gp100_clk_lowest_opp_khz(clk->sppll0_khz);
 	if (!floor_khz)
@@ -692,7 +694,7 @@ gp100_clk_update_power_cap_locked(struct gp100_clk *clk, bool force_poll)
 		}
 
 		clk->pwr_sensor_ok = false;
-		if (sustained && clk->cur_khz > sustained) {
+		if (sustained && boosting && clk->pwr_cap_khz >= sustained) {
 			clk->boost_accum_ms = GP100_PWR_SENSORLESS_BOOST_MS;
 			clk->pwr_sustained_capped = true;
 			clk->pwr_cap_khz = sustained;
@@ -713,10 +715,11 @@ gp100_clk_update_power_cap_locked(struct gp100_clk *clk, bool force_poll)
 	 * undercount sustained boost; recharge only at idle/low clocks
 	 * (<= SPPLL0), bounded per tick.
 	 */
-	if (!sustained || clk->hw_max_khz <= sustained)
+	if (!sustained || clk->hw_max_khz <= sustained ||
+	    clk->pwr_cap_khz < sustained)
 		return;
 
-	if (clk->cur_khz > sustained) {
+	if (boosting) {
 		u32 remain = GP100_PWR_SENSORLESS_BOOST_MS -
 			     min(clk->boost_accum_ms,
 				 GP100_PWR_SENSORLESS_BOOST_MS);
