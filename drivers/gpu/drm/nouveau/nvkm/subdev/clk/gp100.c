@@ -2149,7 +2149,7 @@ gp100_clk_apply_plan_locked(struct gp100_clk *clk,
 	struct nvkm_bios *bios = device->bios;
 	struct gp100_clk_plan lower;
 	int cur_uv = -ENODEV;
-	bool raise_uv, cooling_fault, replanned = false;
+	bool raise_uv, check_cooling, cooling_fault, replanned = false;
 	int ret;
 
 	if (!clk->gpc_writable || !clk->boot_saved)
@@ -2224,11 +2224,12 @@ apply:
 	}
 
 	/*
-	 * Fan feedback can change independently of the clock lock. Check
-	 * before raising Vcore and remember a fault through the clock check.
+	 * A slower GPCPLL still switches up from the parked SPPLL0 rate.
+	 * Check cooling before raising Vcore and again before the switch.
 	 */
+	check_cooling = plan->src == GP100_SRC_GPCPLL || plan->khz > clk->cur_khz;
 	raise_uv = plan->need_volt && cur_uv > 0 && plan->req_uv > (u32)cur_uv;
-	cooling_fault = raise_uv && plan->khz > clk->cur_khz &&
+	cooling_fault = raise_uv && check_cooling &&
 			gp100_clk_therm_fault(device->therm, plan->temp_c, clk->therm_throttle_c);
 
 	/*
@@ -2302,7 +2303,7 @@ apply:
 	}
 
 	/* Feedback may also expire during the voltage write and readback. */
-	if (plan->khz > clk->cur_khz &&
+	if (check_cooling && !plan->safe_stepdown &&
 	    (cooling_fault ||
 	     gp100_clk_therm_fault(device->therm, plan->temp_c, clk->therm_throttle_c) ||
 	     !gp100_clk_refresh_temp(clk, plan, cur_uv, NULL))) {

@@ -1279,7 +1279,8 @@ static void test_raise_failure(enum gp100_clk_apply_mode mode)
 		struct nvkm_volt v = { .uv = 800000, .raise_error = cases[i].error,
 				       .readback = cases[i].readback };
 		struct nvkm_bios b = { .threshold_uv = 750000, .ceiling = cases[i].ceiling };
-		struct nvkm_device dev = { .volt = &v, .bios = &b };
+		struct nvkm_therm t = { .temp = 54 };
+		struct nvkm_device dev = { .therm = &t, .volt = &v, .bios = &b };
 		struct gp100_clk_plan plan = {
 			.src = GP100_SRC_GPCPLL, .khz = BASE,
 			.need_volt = true, .req_uv = 1000000,
@@ -1296,6 +1297,7 @@ static void test_raise_failure(enum gp100_clk_apply_mode mode)
 		assert(c.cur_src == GP100_SRC_SPPLL0);
 		assert(c.cur_khz == gp100_clk_lowest_opp_khz(SPPLL0));
 		assert(plan.khz == c.cur_khz && v.writes == 1);
+		assert(v.uv == cases[i].readback);
 	}
 }
 
@@ -1383,6 +1385,55 @@ static void test_fan_during_raise(void)
 		assert(plan.safe_stepdown && c.cur_khz == gp100_clk_lowest_opp_khz(SPPLL0));
 		assert(plan.khz == c.cur_khz);
 		assert(v.writes == (i == 2 ? 0 : i + 1));
+	}
+}
+
+static void test_pll_stepdown(void)
+{
+	/* Reprogramming a slower PLL still switches up from the parked clock. */
+	enum { BEFORE_RAISE, DURING_RAISE, READ_ONLY, WARM, HEALTHY };
+
+	for (int i = BEFORE_RAISE; i <= HEALTHY; i++) {
+		struct gp100_clk c = mk();
+		struct nvkm_therm t = { .temp = 54 };
+		struct nvkm_volt v = { .uv = 1000000, .readback = 1000000,
+				       .read_only = i >= READ_ONLY };
+		struct nvkm_bios b = { .ceiling = HWMAX };
+		struct nvkm_device dev = { .therm = &t, .volt = &v, .bios = &b };
+		struct gp100_clk_plan plan;
+
+		c.base.subdev.device = &dev;
+		c.gpc_writable = c.boot_saved = c.reclocked = c.gpcpll_valid = true;
+		c.gpcpll.vco1.max_freq = HWMAX;
+		c.cur_src = GP100_SRC_GPCPLL;
+		c.cur_gpcpll_coeff = 0x18001;
+		c.boot_uv = 750000;
+		c.boot_gpc_khz = 1215000;
+		if (i == BEFORE_RAISE || i == DURING_RAISE)
+			v.uv = 950000;
+		if (i == WARM) {
+			/* Warming after planning invalidates even the lower target. */
+			v.uv = 950000;
+			b.low_ceiling = HWMAX;
+			b.hot_ceiling = BASE - 1;
+			t.hot_read = 2;
+		}
+		assert(!gp100_clk_plan_gpc_locked(&c, BASE, GP100_PLAN_LIMIT, &plan));
+		assert(plan.src == GP100_SRC_GPCPLL && plan.khz < c.cur_khz);
+		if (i == BEFORE_RAISE || i == READ_ONLY)
+			v.stall_on_read = &t;
+		if (i == DURING_RAISE)
+			v.trip_on_raise = &t;
+		assert(!gp100_clk_apply_plan_locked(&c, &plan, GP100_APPLY_AUTO));
+		if (i == HEALTHY) {
+			assert(c.pll_writes == 1 && c.cur_khz == BASE);
+		} else {
+			assert(!c.pll_writes && plan.safe_stepdown);
+			assert(c.cur_khz == gp100_clk_lowest_opp_khz(SPPLL0));
+		}
+		/* A writable rail drops to boot after parking. */
+		assert(v.writes == (v.read_only ? 0 : i == DURING_RAISE ? 2 : 1));
+		assert(plan.khz == c.cur_khz);
 	}
 }
 
@@ -2033,6 +2084,7 @@ int main(void)
 	test_failed_raise_temperature(GP100_APPLY_MANUAL);
 	test_raise_supported();
 	test_fan_during_raise();
+	test_pll_stepdown();
 	test_repeat_boot_voltage(GP100_APPLY_AUTO);
 	test_repeat_boot_voltage(GP100_APPLY_MANUAL);
 	test_repeat_boot_voltage(GP100_APPLY_GUARD);
