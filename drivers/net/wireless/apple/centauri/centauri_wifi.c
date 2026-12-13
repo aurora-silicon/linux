@@ -4067,10 +4067,20 @@ static bool wowlan_can_arm(struct centauri_wifi *wifi)
 		readl(wifi->a.bar + 8) == 2 && readl(wifi->a.bar + 0xc) == 2;
 }
 
+static bool wowlan_sleep_supported(struct centauri_wifi *wifi)
+{
+#ifdef CONFIG_PM_SLEEP
+	if (pm_suspend_target_state == PM_SUSPEND_TO_IDLE)
+		return centauri_alpha_has_msi(wifi->control);
+#endif
+	return pm_suspend_via_firmware();
+}
+
 /*
- * Returning 1 has cfg80211 leave the network first, as without WoWLAN. Only a
- * deep sleep tells the firmware the host sleeps (centauri_wifi_suspend()); across
- * s2idle nothing would service the link, so it is left as before.
+ * Returning 1 has cfg80211 leave the network first, as without WoWLAN. Deep
+ * sleep sends Alpha's host-power and ACIPC sleep handshakes; s2idle sends
+ * host-power sleep (state 1) while keeping ACIPC and Alpha's MSIs live so
+ * firmware wake events can wake the host.
  */
 static int wifi_suspend(struct wiphy *wiphy, struct cfg80211_wowlan *wowlan)
 {
@@ -4080,7 +4090,7 @@ static int wifi_suspend(struct wiphy *wiphy, struct cfg80211_wowlan *wowlan)
 	mutex_lock(&wifi->lock);
 	wifi->wow_wakeup_valid = false;
 	supported_trigger = wowlan && (wowlan->any || wowlan->disconnect);
-	armed = supported_trigger && pm_suspend_via_firmware() &&
+	armed = supported_trigger && wowlan_sleep_supported(wifi) &&
 		wowlan_can_arm(wifi);
 	wifi->wowlan_armed = armed;
 	mutex_unlock(&wifi->lock);
@@ -5258,11 +5268,13 @@ int centauri_wifi_register(struct centauri *c)
 	wiphy_ext_feature_set(wifi->wiphy, NL80211_EXT_FEATURE_4WAY_HANDSHAKE_STA_PSK);
 #ifdef CONFIG_PM
 	/*
-	 * "any" is a host wake trigger, so it is offered only where the board
-	 * describes a working wake path from the N1.
+	 * "any" and "disconnect" are host wake triggers, so they are offered
+	 * only where the board describes a working wake path from the N1.
 	 */
-	if (device_property_read_bool(&c->pdev->dev, "wakeup-source"))
+	if (device_property_read_bool(&c->pdev->dev, "wakeup-source")) {
 		wifi->wiphy->wowlan = &centauri_wowlan_support;
+		device_wakeup_enable(&c->pdev->dev);
+	}
 #endif
 	wiphy_ext_feature_set(wifi->wiphy, NL80211_EXT_FEATURE_SAE_OFFLOAD);
 	centauri_wifi_set_address(wifi);
@@ -5606,7 +5618,13 @@ static int centauri_wifi_suspend_alpha(struct centauri *c)
 	ret = alpha_host_power(wifi, true, &host_posted);
 	if (!ret || (host_posted && ret != -EREMOTEIO))
 		wifi->host_sleep_sent = true;
-	if (!ret) {
+	/*
+	 * Only enter ACIPC transport sleep for firmware deep sleep: across
+	 * s2idle the PCIe link stays up in D0, and putting ACIPC to sleep
+	 * prevents Alpha from raising wake MSIs and stalls ACIPC wake if a
+	 * firmware wake event arrives while sleeping.
+	 */
+	if (!ret && pm_suspend_via_firmware()) {
 		ret = alpha_transport_state(wifi, true, &transport_posted);
 		if (!ret || transport_posted)
 			wifi->transport_sleep_sent = true;
@@ -5634,15 +5652,40 @@ static int centauri_wifi_suspend_alpha(struct centauri *c)
 	return ret;
 }
 
+bool centauri_wifi_wowlan_sleeping(struct centauri *c)
+{
+	struct centauri_wifi *wifi = c->wifi;
+	bool sleeping;
+
+	if (!wifi)
+		return false;
+	mutex_lock(&wifi->lock);
+	sleeping = wifi->wowlan_sleep;
+	mutex_unlock(&wifi->lock);
+	return sleeping;
+}
+
 int centauri_wifi_suspend(struct centauri *c)
 {
+	struct centauri_wifi *wifi = c->wifi;
+	bool s2idle_wowlan = false;
+
+	if (!wifi)
+		return 0;
+#ifdef CONFIG_PM_SLEEP
+	if (pm_suspend_target_state == PM_SUSPEND_TO_IDLE) {
+		mutex_lock(&wifi->lock);
+		s2idle_wowlan = wifi->wowlan_armed;
+		mutex_unlock(&wifi->lock);
+	}
+#endif
 	/*
-	 * Alpha's host-power and ACIPC sleep handshake, only for a deep sleep: across s2idle the
-	 * firmware keeps running as before. Without it the firmware never hears the host is going
-	 * to sleep and aborts the deep sleep about a minute in; it runs through full deep sleeps
-	 * and wakes on J813 and J815 (MacBook Air 13" and 15" M5).
+	 * Alpha's host-power and ACIPC sleep handshake runs on every deep
+	 * sleep; across s2idle, host-power sleep (state 1) runs only when
+	 * cfg80211 armed WoWLAN so the association is kept and firmware wake
+	 * events can raise an Alpha wake MSI.
 	 */
-	if (!c->wifi || !pm_suspend_via_firmware())
+	if (!pm_suspend_via_firmware() && !s2idle_wowlan)
 		return 0;
 	return centauri_wifi_suspend_alpha(c);
 }

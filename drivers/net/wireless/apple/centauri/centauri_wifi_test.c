@@ -267,6 +267,17 @@ static void centauri_wowlan_wakeup_decode_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, wow_decode_wakeup_reason(reply, 4,
 							  &wakeup, &reason));
 }
+
+static void centauri_wowlan_s2idle_msi_gate_test(struct kunit *test)
+{
+	struct centauri_pm_fixture *f = centauri_pm_fixture_alloc(test);
+
+	/* Without IPC / MSI vectors, s2idle WoWLAN must not claim wake capability. */
+	KUNIT_EXPECT_FALSE(test, centauri_alpha_has_msi(f->c));
+	KUNIT_EXPECT_EQ(test, centauri_alpha_set_irq_wake(f->c, true), -ENODEV);
+	KUNIT_EXPECT_FALSE(test, f->c->wowlan_irq_wake);
+	KUNIT_EXPECT_FALSE(test, centauri_wifi_wowlan_sleeping(f->c));
+}
 #endif
 
 static void centauri_suspend_transport_posted_timeout_test(struct kunit *test)
@@ -686,6 +697,7 @@ static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE(centauri_wowlan_preflight_test),
 	KUNIT_CASE(centauri_wowlan_abort_test),
 	KUNIT_CASE(centauri_wowlan_wakeup_decode_test),
+	KUNIT_CASE(centauri_wowlan_s2idle_msi_gate_test),
 #endif
 	KUNIT_CASE(centauri_suspend_transport_posted_timeout_test),
 	KUNIT_CASE(centauri_resume_failure_recovery_test),

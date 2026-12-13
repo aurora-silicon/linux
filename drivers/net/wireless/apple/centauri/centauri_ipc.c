@@ -446,7 +446,14 @@ static int memswap_handoff(struct centauri *c, unsigned int function, const char
 
 static irqreturn_t function_irq(int irq, void *data)
 {
-	centauri_wifi_kick(data);
+	struct centauri *c = data;
+
+	if (READ_ONCE(c->wowlan_irq_wake)) {
+		dev_dbg_ratelimited(&c->pdev->dev,
+				    "WoWLAN: Alpha MSI irq=%d woke host\n", irq);
+		pm_wakeup_hard_event(&c->pdev->dev);
+	}
+	centauri_wifi_kick(c);
 	return IRQ_HANDLED;
 }
 
@@ -761,6 +768,45 @@ void centauri_free_ipc(struct centauri *c)
 	}
 	kfree(ipc);
 	c->ipc = NULL;
+}
+
+bool centauri_alpha_has_msi(struct centauri *c)
+{
+	return c->ipc && c->ipc->function[1] && c->ipc->vectors[1] > 0;
+}
+
+int centauri_alpha_set_irq_wake(struct centauri *c, bool enable)
+{
+	struct centauri_ipc *ipc = c->ipc;
+	struct pci_dev *fn1;
+	unsigned int i, armed = 0;
+	int ret;
+
+	if (!ipc || !ipc->function[1] || !ipc->vectors[1])
+		return -ENODEV;
+	fn1 = ipc->function[1];
+	if (enable) {
+		/*
+		 * Drain any trailing command-reply MSI from host-sleep setup
+		 * before arming wake, so it cannot immediately abort s2idle.
+		 */
+		centauri_sync_irqs(c);
+		for (i = 0; i < ipc->vectors[1]; i++) {
+			ret = enable_irq_wake(pci_irq_vector(fn1, i));
+			if (ret) {
+				while (armed--)
+					disable_irq_wake(pci_irq_vector(fn1, armed));
+				return ret;
+			}
+			armed++;
+		}
+		WRITE_ONCE(c->wowlan_irq_wake, true);
+	} else if (READ_ONCE(c->wowlan_irq_wake)) {
+		WRITE_ONCE(c->wowlan_irq_wake, false);
+		for (i = 0; i < ipc->vectors[1]; i++)
+			disable_irq_wake(pci_irq_vector(fn1, i));
+	}
+	return 0;
 }
 
 int centauri_alpha_resources(struct centauri *c, struct cen_alpha_resources *resources)
