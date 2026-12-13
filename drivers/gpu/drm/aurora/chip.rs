@@ -66,6 +66,10 @@ pub(crate) const CHIP_F_IDLE_POWER_OFF: u32 = 1 << 9;
 /// The Classic firmware maintains a powered byte at `CLASSIC_HANDOFF_POWERED` on the PPL handoff
 /// page under the handoff lock (e.g. T8132 G16G 26B123).
 pub(crate) const CHIP_F_HANDOFF_POWERED: u32 = 1 << 10;
+/// Classic TX and device-control rings use `TxLayout::RingHeader` (completion pointer at +8,
+/// 8-byte producer header before TX ring records; stock `G15S_26B123`), rather than
+/// `TxLayout::StateBlock` (completion pointer at +0x10, no TX ring header; `V26B123` / `G15G_26B123`).
+pub(crate) const CHIP_F_CLASSIC_RING_HEADER: u32 = 1 << 11;
 
 /// Where the Classic 27.2 firmware that powers the GPU off while idle records on the PPL handoff
 /// page whether it is powered, under the handoff lock (stock g16/hw.rs:1155-1159).
@@ -762,6 +766,10 @@ impl ChipSpec {
         matches!(self.classic_abi, ClassicWireAbi::G15)
     }
 
+    pub(crate) const fn has_classic_ring_header(&self) -> bool {
+        self.has_flag(CHIP_F_CLASSIC_RING_HEADER)
+    }
+
     #[inline]
     pub(crate) const fn is_classic_g16(&self) -> bool {
         matches!(self.classic_abi, ClassicWireAbi::G16)
@@ -1218,7 +1226,7 @@ pub(crate) static CHIPS: [ChipSpec; 6] = [
         ClassicWireAbi::G15,
         HostBlockMode::MultiCluster3,
         49152,
-        0,
+        CHIP_F_CLASSIC_RING_HEADER,
         1,
         0x02_9000_0000,
         &MMIO_PROFILE_G15X,
