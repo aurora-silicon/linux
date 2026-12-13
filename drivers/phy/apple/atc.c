@@ -338,7 +338,6 @@ enum atcphy_lane_mode {
 #define DPTX_PCLK2_ENABLE BIT(14)
 #define DPRX_PCLK_ENABLE BIT(15)
 
-#define ACIOPHY_DP_PCLK_STAT 0x7044
 #define ACIOPHY_AUSPLL_LOCK BIT(3)
 
 #define LN0_AUSPMA_RX_TOP 0x9000
@@ -928,7 +927,6 @@ struct atcphy_cio_sleep {
  * @dp_link_rate: DisplayPort link rate
  * @pipe_state: Backend the PIPE mux ("pipehandler") is routed to
  * @tunnel_dual_stream: This PHY connector has qualified dual-stream tunnel wiring
- * @tunnel_routes_present: Qualified dual-stream routes exist on this SoC
  * @tunnel_clock_on: True while the DisplayPort-over-Thunderbolt pixel clock runs
  * @tunnel_attempted: A T602X tunnel clock setup has been attempted
  * @tunnel_saved: T602X PHY registers have been saved for tunnel teardown
@@ -1115,7 +1113,6 @@ struct apple_atcphy {
 	bool pd_hold_released;
 
 	bool tunnel_dual_stream;
-	bool tunnel_routes_present;
 	bool tunnel_clock_on;
 	/* The clock block was reset by a CIO sleep and no clock start has run since. */
 	bool tunnel_ack_stale;
@@ -6240,7 +6237,7 @@ static const struct phy_ops apple_atc_dp_phy_ops = {
 static bool apple_atc_tunnel_is_t8103_style(const struct apple_atcphy *atcphy)
 {
 	return atcphy->hw->gen == ATCPHY_GENERATION_T8103 &&
-	       !of_device_is_compatible(atcphy->np, "apple,t6020-atcphy");
+	       !apple_atc_t602x_phy(atcphy->np);
 }
 
 int apple_atc_dp_tunnel_rate_source(struct phy *phy, unsigned int source,
@@ -6371,11 +6368,9 @@ int apple_atc_dp_tunnel_rate(struct phy *phy, unsigned int dpin, u8 rate)
 	if (apple_atc_tunnel_t8122_clock(atcphy))
 		return apple_atc_dp_tunnel_rate_source(phy, 0, dpin, rate);
 	if (!apple_atc_tunnel_is_t8103_style(atcphy)) {
-		bool valid_core = apple_atc_t602x_core_valid(atcphy->np, atcphy->res.core->start,
-							     resource_size(atcphy->res.core));
-
 		ret = apple_atc_t602x_gate(atcphy->tunnel_dual_stream,
-					   atcphy->tunnel_routes_present, valid_core);
+					   atcphy->res.core->start,
+					   resource_size(atcphy->res.core));
 		if (ret)
 			return ret;
 	}
@@ -9270,24 +9265,13 @@ power_off:
 static void apple_atc_tunnel_wiring(struct apple_atcphy *atcphy)
 {
 	struct device_node *connector __free(device_node) = NULL;
-	struct device_node *candidate;
 
-	if (!apple_atc_t602x_qualified(of_root))
+	/* Only the connector wired to this PHY can supply its DP IN routes. */
+	if (atcphy->hw->gen != ATCPHY_GENERATION_T8103 || !apple_atc_t602x_phy(atcphy->np))
 		return;
+
 	connector = of_graph_get_remote_node(atcphy->np, 0, -1);
 	atcphy->tunnel_dual_stream = apple_dp_tunnel_dual_stream(connector);
-	if (atcphy->tunnel_dual_stream) {
-		atcphy->tunnel_routes_present = true;
-		return;
-	}
-	/* Preserve EINVAL for invalid cores when qualified routes exist elsewhere. */
-	for_each_compatible_node(candidate, NULL, "usb-c-connector") {
-		if (!apple_dp_tunnel_dual_stream(candidate))
-			continue;
-		atcphy->tunnel_routes_present = true;
-		of_node_put(candidate);
-		break;
-	}
 }
 
 /*
