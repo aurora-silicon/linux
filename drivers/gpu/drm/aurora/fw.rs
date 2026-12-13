@@ -62,29 +62,13 @@ pub(crate) const fn classic_power_guard_mode(chip_flags: u32) -> ClassicPowerGua
     }
 }
 
-/// RAII guard pinning PMGR auto-PM off across process-context powered SGX reads (linux#5724).
-#[allow(dead_code)]
-pub(crate) struct AutoPmHold {
-    dev: *mut bindings::device,
-}
-
-#[allow(dead_code)]
-impl AutoPmHold {
-    pub(crate) fn acquire(dev: *mut bindings::device) -> Result<Option<Self>> {
-        if dev.is_null() {
-            return Ok(None);
-        }
-        match shim::set_auto_pm(dev, false) {
-            Ok(()) => Ok(Some(Self { dev })),
-            Err(e) if e == EOPNOTSUPP => Ok(None),
-            Err(e) => Err(e),
-        }
-    }
-}
-
-impl Drop for AutoPmHold {
-    fn drop(&mut self) {
-        let _ = shim::set_auto_pm(self.dev, true);
+/// Classic boot doorbells `(init_db, recv_db)` selected by TX ring layout (`TxLayout::RingHeader`
+/// vs `TxLayout::StateBlock`, matching stock `g16/boot.rs:871`).
+pub(crate) const fn classic_boot_doorbells(spec: &ChipSpec) -> (u64, u64) {
+    if spec.has_classic_ring_header() {
+        (regs::RTKIT_DB_DEVCTL_27_2, regs::RTKIT_DB_G15S_RECV)
+    } else {
+        (regs::RTKIT_DB_DEVCTL_INIT, regs::RTKIT_DB_G16G_RECV)
     }
 }
 
@@ -4304,7 +4288,6 @@ impl Firmware {
     }
 
     fn boot_classic(&self, topo: &Topology, opp: &OppTable, asc: &IoRegion) -> Result {
-        let is_g15s = self.spec.is_multicluster_host_block();
         self.classic_enable_axi2af();
 
         let rtk = self.init_rtkit_instance(0, false, true)?;
@@ -4390,16 +4373,7 @@ impl Firmware {
         })?;
 
         /* 1. Opening NOP (prod=1) & wait READY == 1 + cons/comp >= 1 */
-        let init_db = if is_g15s {
-            regs::RTKIT_DB_DEVCTL_27_2
-        } else {
-            regs::RTKIT_DB_DEVCTL_INIT
-        };
-        let recv_db = if is_g15s {
-            regs::RTKIT_DB_G15S_RECV
-        } else {
-            regs::RTKIT_DB_G16G_RECV
-        };
+        let (init_db, recv_db) = classic_boot_doorbells(self.spec);
         self.classic_set_generation(1);
         self.send_classic_devctl_doorbell(rtk, init_db)?;
         self.wait_classic_devctl(ctrl_state, ready_word, 1, true)?;
@@ -4438,7 +4412,7 @@ impl Firmware {
         }
 
         /* 5. Register shared Classic 27.2 scheduling context via TA zero-stamp barrier */
-        self.register_classic_context(is_g15s)?;
+        self.register_classic_context(self.spec.is_classic_g15())?;
 
         /* 6. The init data published S1 (100) in the three p-state selectors; from the first
          * publication on, the utilization governor requests S2 up to the board's top state from
@@ -4515,7 +4489,7 @@ impl Firmware {
         shim::dsb_sy();
     }
 
-    fn register_classic_context(&self, is_g15s: bool) -> Result {
+    fn register_classic_context(&self, is_g15: bool) -> Result {
         /* Write-combined, as stock's boot-session graph objects (g16/graph.rs:163-176). */
         let reg = self.pool.alloc_raw_wc(0x10000, PTE_FW_SHARED_RW, true)?;
         let base_va = reg.gpu_va;
@@ -4541,7 +4515,7 @@ impl Firmware {
             put_u64(buf, 0x0800, barrier_va); /* ring[0] */
             crate::cmd::encode_classic_qinfo(
                 &mut buf[0x2000..0x2000 + 0x24c0],
-                is_g15s,
+                is_g15,
                 qstate_va,
                 ring_va,
                 job_list_va,

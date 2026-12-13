@@ -61,7 +61,7 @@ pub(crate) const CHIP_F_M5_COMPUTE_RESOURCES: u32 = 1 << 8;
 /// automatic PM is enabled once READY. Decoupled from `CHIP_F_HANDOFF_POWERED` so parts without
 /// a PPL handoff powered byte (such as T8122 G15G 26B123, linux#5185/#5724) still allow firmware
 /// idle power-off while guarding powered-only SGX register reads via the always-on Fender pstate
-/// word and `AutoPmHold`.
+/// word.
 pub(crate) const CHIP_F_IDLE_POWER_OFF: u32 = 1 << 9;
 /// The Classic firmware maintains a powered byte at `CLASSIC_HANDOFF_POWERED` on the PPL handoff
 /// page under the handoff lock (e.g. T8132 G16G 26B123).
