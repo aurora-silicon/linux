@@ -928,6 +928,7 @@ struct atcphy_cio_sleep {
  * @pipe_state: Backend the PIPE mux ("pipehandler") is routed to
  * @tunnel_dual_stream: This PHY connector has qualified dual-stream tunnel wiring
  * @tunnel_clock_on: True while the DisplayPort-over-Thunderbolt pixel clock runs
+ * @tunnel_stop_pending: The last DP IN requested a stop that did not complete
  * @tunnel_attempted: A T602X tunnel clock setup has been attempted
  * @tunnel_saved: T602X PHY registers have been saved for tunnel teardown
  * @tunnel_saved_regs: Original values of the T602X tunnel clock registers
@@ -1114,6 +1115,7 @@ struct apple_atcphy {
 
 	bool tunnel_dual_stream;
 	bool tunnel_clock_on;
+	bool tunnel_stop_pending;
 	/* The clock block was reset by a CIO sleep and no clock start has run since. */
 	bool tunnel_ack_stale;
 	bool tunnel_attempted, tunnel_saved;
@@ -3628,6 +3630,7 @@ static int atc_t8122_tunnel_stop(struct apple_atcphy *atcphy)
 			readl(atcphy->regs.core + AUSPLL_APB_CMD_OVERRIDE),
 			readl(atcphy->regs.core + T8122_DP_PCLK_STATUS));
 	atcphy->tunnel_clock_on = false;
+	atcphy->tunnel_stop_pending = false;
 	atcphy->tunnel_rate = 0;
 	atcphy->tunnel_users = 0;
 	atcphy->tunnel_dpin_rate[0] = 0;
@@ -3664,30 +3667,33 @@ static void atc_t8122_tunnel_pclk(struct apple_atcphy *atcphy,
 	core_set32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0, enable);
 }
 
-static int atc_t8122_tunnel_start(struct apple_atcphy *atcphy,
-				unsigned int pclk, u8 rate)
+static int atc_t8122_tunnel_selector(u8 rate)
 {
-	u32 selector, value, saved_tx, apb;
-	bool stale_ack;
-	int ret, cleanup;
-
-	lockdep_assert_held(&atcphy->lock);
 	switch (rate) {
 	case 0x06:
-		selector = 4;
-		break;
+		return 4;
 	case 0x0a:
-		selector = 3;
-		break;
+		return 3;
 	case 0x14:
-		selector = 1;
-		break;
+		return 1;
 	case 0x1e:
-		selector = 0;
-		break;
+		return 0;
 	default:
 		return -EINVAL;
 	}
+}
+
+static int atc_t8122_tunnel_start(struct apple_atcphy *atcphy,
+				unsigned int pclk, u8 rate)
+{
+	u32 value, saved_tx, apb;
+	bool stale_ack;
+	int ret, cleanup, selector;
+
+	lockdep_assert_held(&atcphy->lock);
+	selector = atc_t8122_tunnel_selector(rate);
+	if (selector < 0)
+		return selector;
 	if (atcphy->tunnel_clock_on) {
 		/* A failed shutdown retains ownership, but is not a running clock. */
 		if (!atcphy->tunnel_rate)
@@ -5112,6 +5118,7 @@ static void atcphy_forget_common_state(struct apple_atcphy *atcphy)
 	atcphy->dp_t8122.rate = 0;
 	atcphy->dp_link_rate = -1;
 	atcphy->tunnel_clock_on = false;
+	atcphy->tunnel_stop_pending = false;
 	atcphy->tunnel_attempted = false;
 	atcphy->tunnel_saved = false;
 	memset(atcphy->tunnel_saved_regs, 0, sizeof(atcphy->tunnel_saved_regs));
@@ -6294,8 +6301,13 @@ int apple_atc_dp_tunnel_rate_source(struct phy *phy, unsigned int source,
 	if (!rate) {
 		if (!(atcphy->tunnel_users & BIT(dpin)))
 			return 0;
-		if (!(atcphy->tunnel_users & ~BIT(dpin)))
-			return atc_t8122_tunnel_stop(atcphy);
+		if (!(atcphy->tunnel_users & ~BIT(dpin))) {
+			ret = atc_t8122_tunnel_stop(atcphy);
+			atcphy->tunnel_stop_pending = ret != 0;
+			dev_dbg(atcphy->dev, "DP tunnel source %u dpin%u last stop: %d\n",
+				source, dpin, ret);
+			return ret;
+		}
 		/*
 		 * Release only this stream; the other stream keeps its PLL and the
 		 * gates it needs: a DP IN 1 stream keeps PCLK1 too.
@@ -6314,8 +6326,27 @@ int apple_atc_dp_tunnel_rate_source(struct phy *phy, unsigned int source,
 	if (atcphy->mode != APPLE_ATCPHY_MODE_USB4 &&
 	    atcphy->mode != APPLE_ATCPHY_MODE_TBT)
 		return -EBUSY;
-	if (atcphy->tunnel_clock_on && !atcphy->tunnel_rate)
-		return -EBUSY;
+	if (atcphy->tunnel_clock_on && !atcphy->tunnel_rate) {
+		unsigned int owner = atcphy->tunnel_users == BIT(0) ? 0 : 1;
+
+		/*
+		 * A dock can move the same display source to the other DP IN.
+		 * The old tunnel is gone and cannot repeat its failed stop.
+		 * Only its sole owner may finish that explicit stop. A failed
+		 * start or a sleep transition does not give up the clock.
+		 */
+		if (!atcphy->tunnel_stop_pending || atcphy->tunnel_users != BIT(owner) ||
+		    atcphy->tunnel_source[owner] != source)
+			return -EBUSY;
+		if (atc_t8122_tunnel_selector(rate) < 0)
+			return -EINVAL;
+		ret = atc_t8122_tunnel_stop(atcphy);
+		dev_dbg(atcphy->dev,
+			"DP tunnel source %u dpin%u stop retry for dpin%u rate 0x%x: %d\n",
+			source, owner, dpin, rate, ret);
+		if (ret)
+			return ret;
+	}
 	/* Keep this owner if a failed start cannot shut the PLL down. */
 	if ((atcphy->tunnel_users & BIT(1 - dpin)) &&
 	    atcphy->tunnel_source[1 - dpin] == source)

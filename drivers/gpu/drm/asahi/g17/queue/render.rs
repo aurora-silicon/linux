@@ -236,6 +236,9 @@ struct Active {
     outer_published: bool,
     generation: u64,
     packet: Arc<Packet>,
+    /// Retains the group's work-state lease until completion stamps cover it
+    /// (including across stampless `stamps_owed` retirement, matching compute).
+    _work: Arc<crate::g17::context::WorkStateLease>,
     ticket: Ticket,
     kicks: [KickTimestamp; 2],
     context_update: bool,
@@ -1637,6 +1640,7 @@ impl Pair {
                 outer_published: false,
                 generation: lease.free_list_generation,
                 packet: packet.clone(),
+                _work: work.clone(),
                 ticket: Ticket {
                     ordinal,
                     windows,
@@ -3419,7 +3423,7 @@ impl Pair {
     /// reachable. The pair itself, its ring and the context's work list stay held until the
     /// context's scheduler release is consumed (detach, `release_killed_slots`).
     fn guilty_killed(&self, generation: u64, state: u32) -> bool {
-        guilty_kill_done(self.guilty_unretired(generation), state, || {
+        guilty_kill_done(self.guilty_unretired(), state, || {
             self.memory.context.restarted_since_kill(self.context_killed(), generation)
         })
     }
@@ -3441,14 +3445,14 @@ impl Pair {
     /// A kill of the pair's context releases it with work that never retired: its commands all
     /// ran unstamped (`executed_unstamped`), or a recovery found its VM guilty
     /// (`guilty_unretired`). Its memory stays until the kill is done (`firmware_drained`).
-    pub(crate) fn releasable_by_kill(&self, context: &Arc<Context>, generation: u64) -> bool {
-        self.executed_for_kill(context) || self.guilty_for_kill(context, generation)
+    pub(crate) fn releasable_by_kill(&self, context: &Arc<Context>) -> bool {
+        self.executed_for_kill(context) || self.guilty_for_kill(context)
     }
 
     /// The pair's context may be killed although its queued groups did not run: a recovery
     /// found its VM guilty (`guilty_unretired`).
-    pub(crate) fn guilty_for_kill(&self, context: &Arc<Context>, generation: u64) -> bool {
-        Arc::ptr_eq(context, &self.memory.context) && self.guilty_unretired(generation)
+    pub(crate) fn guilty_for_kill(&self, context: &Arc<Context>) -> bool {
+        Arc::ptr_eq(context, &self.memory.context) && self.guilty_unretired()
     }
 
     /// The pair's VM failed as its own and the pair is quarantined. Its status records the
@@ -3465,17 +3469,22 @@ impl Pair {
     /// take published groups back, and only a kill of the context unlinks them. Left alone,
     /// the restarts reach the storm limit and every client loses the device (11-19 19:12 UTC).
     ///
-    /// Only once the host accepted a restart (`generation`) since the context's first close:
-    /// the VM stays guilty, and a failed VM's pairs are all quarantined, but its groups queued
-    /// behind the one that hung may run and retire on their stamps. A kill then would unlink
-    /// those with nothing left to hang and so no restart to release them. A guilty group still
-    /// running hangs the GPU again within about 83 ms, which costs at most that one restart.
+    /// It counts as soon as its owner closed, also when the kernel closed the queue on its
+    /// client's behalf (`Firmware::close_failed_owners`). The restart that failed the VM
+    /// cancels only the commands it lists: the firmware resumes the rest of the VM's queued
+    /// work and runs it until something stops it (12-12 15:39 UTC: a dead process's compute
+    /// for 71 s, starving other clients). Waiting for a later restart left that to any
+    /// restart, and published the kill microseconds after that restart resumed, with the
+    /// context's work still running and linked (the firmware crashed at PC 0x18d5c right after
+    /// acknowledging it). Groups the kill unlinks before they ran are released only after a
+    /// restart that follows the kill (`guilty_killed`), as those of every killed guilty pair:
+    /// the pair, its memory and its context stay held until then, or until the firmware stops.
     /// Not on M5, which takes published work back through its recovery target.
     ///
     /// A VM that failed as its own without a recovery (the host watchdog failed its command,
     /// and no restart blamed it) counts as soon as its owner closed: no restart comes to free its
     /// work, and the kill is the only thing that takes it off the GPU. See [`kill_unretired`].
-    fn guilty_unretired(&self, generation: u64) -> bool {
+    fn guilty_unretired(&self) -> bool {
         let status = self.memory.context.status();
         kill_unretired(
             !self.memory.graph.is_m5()
@@ -3485,7 +3494,6 @@ impl Pair {
                 && self.active.len() != 0
                 && self.active.iter().all(|active| active.outer_published),
             status.recovery_guilty(),
-            || self.memory.context.restarted_since_close(generation),
             status.get() != 0,
         )
     }
@@ -4758,13 +4766,12 @@ pub(crate) fn rebound_collateral(mark: Option<u64>, same_owner: bool) -> Option<
 }
 
 /// See `Pair::guilty_unretired`: a closed owner's quarantined pair holding only published work
-/// (`held`) counts for a kill when a recovery found its VM guilty (`recovery_guilty`) and a
-/// restart followed the close (`restarted_since_close`), or when its VM failed as its own
-/// (`failed`) with no recovery blaming it: the M4 Pro on 2026-11-29, where the host watchdog failed
-/// a hung compute command, its owner closed, and nothing ever killed it.
-fn kill_unretired(held: bool, recovery_guilty: bool, restarted_since_close: impl FnOnce() -> bool,
-    failed: bool) -> bool {
-    held && if recovery_guilty { restarted_since_close() } else { failed }
+/// (`held`) counts for a kill when a recovery found its VM guilty (`recovery_guilty`), or when
+/// its VM failed as its own (`failed`) with no recovery blaming it: the M4 Pro on 2026-11-29,
+/// where the host watchdog failed a hung compute command, its owner closed, and nothing ever
+/// killed it. Neither waits for a restart after the close.
+fn kill_unretired(held: bool, recovery_guilty: bool, failed: bool) -> bool {
+    held && (recovery_guilty || failed)
 }
 
 /// See `Pair::guilty_killed`: a guilty pair (`guilty`) goes only with no restart in progress
@@ -4780,16 +4787,18 @@ mod guilty_kill_tests {
     use super::{guilty_kill_done, kill_unretired};
 
     #[test]
-    fn a_vm_failed_as_its_own_is_killable_without_a_restart() {
-        // As before: a guilty VM counts only once a restart followed the close.
-        assert!(kill_unretired(true, true, || true, true));
-        assert!(!kill_unretired(true, true, || false, true));
-        // A VM the watchdog failed as its own, with no recovery: no restart is needed.
-        assert!(kill_unretired(true, false, || panic!("no restart asked"), true));
-        // A VM that did not fail, or a pair that is not a closed owner's held work: never.
-        assert!(!kill_unretired(true, false, || panic!("no restart asked"), false));
-        assert!(!kill_unretired(false, false, || panic!("no restart asked"), true));
-        assert!(!kill_unretired(false, true, || true, true));
+    fn a_failed_vm_is_killable_at_its_close_without_a_restart() {
+        // A recovery found the VM guilty: its closed owner's held work counts at once, with no
+        // restart after the close (12-12 15:39 UTC: waiting for one let a dead process's compute
+        // run for 71 s and put the kill right after a resumption).
+        assert!(kill_unretired(true, true, true));
+        // A VM the watchdog failed as its own, with no recovery: counts as well.
+        assert!(kill_unretired(true, false, true));
+        // A VM that did not fail: never.
+        assert!(!kill_unretired(true, false, false));
+        // A pair that is not a closed owner's held work: never, guilty or not.
+        assert!(!kill_unretired(false, false, true));
+        assert!(!kill_unretired(false, true, true));
     }
 
     #[test]

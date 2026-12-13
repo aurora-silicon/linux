@@ -1238,6 +1238,17 @@
    "file": "drivers/media/platform/apple/ave/ave.h",
    "kind": "ave-crc",
    "name": "AVE_FW_TEXT_CRC_T6000_26B123",
+   "value": "0x3a8e1457",
+   "verdict": "MATCH"
+  },
+  {
+   "builds": [
+    "26B123",
+    "26B131"
+   ],
+   "file": "drivers/media/platform/apple/ave/ave.h",
+   "kind": "ave-crc",
+   "name": "AVE_FW_TEXT_CRC_T6001_26B123",
    "value": "0x24812842",
    "verdict": "MATCH"
   },
@@ -1249,6 +1260,16 @@
    "kind": "ave-crc",
    "name": "AVE_FW_TEXT_CRC_T6001_6070",
    "value": "0x65d16c38",
+   "verdict": "MATCH"
+  },
+  {
+   "builds": [
+    "22G74"
+   ],
+   "file": "drivers/media/platform/apple/ave/ave.h",
+   "kind": "ave-crc",
+   "name": "AVE_FW_TEXT_CRC_T6020_6070",
+   "value": "0x346cd097",
    "verdict": "MATCH"
   },
   {

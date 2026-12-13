@@ -7013,7 +7013,8 @@ static int apple_dart_probe(struct platform_device *pdev)
 	ret = apple_dart_dapf_parse(pdev, dart);
 	if (ret)
 		return ret;
-	if (!dart->dapf_count && dart->hw->type == DART_T8020 &&
+	if (!dart->dapf_count &&
+	    (dart->hw->type == DART_T8020 || dart->hw->type == DART_T6000) &&
 	    platform_get_resource_byname(pdev, IORESOURCE_MEM, "dapf")) {
 		/* Read back once the DART is powered, below. */
 		dart->dapf = devm_platform_ioremap_resource_byname(pdev, "dapf");
@@ -10007,6 +10008,7 @@ static int apple_dart_t8020_display_streams(struct apple_dart *dart, u32 streams
  */
 int apple_dart_display_keep(struct device *dev, u32 streams, bool save)
 {
+	static DEFINE_MUTEX(keep_lock);
 	/* Two DARTs (DCP and display) for each of the T6041's five display processors. */
 	static struct { struct apple_dart *dart; u32 tcr[32]; u32 ttbr[32][4]; } keep[10];
 	struct apple_dart *dart = dev_get_drvdata(dev);
@@ -10015,6 +10017,8 @@ int apple_dart_display_keep(struct device *dev, u32 streams, bool save)
 
 	if (!dart)
 		return -ENODEV;
+	/* Runtime idle workers and panel DPMS may allocate slots concurrently. */
+	guard(mutex)(&keep_lock);
 	for (k = 0; k < ARRAY_SIZE(keep) && keep[k].dart && keep[k].dart != dart; k++)
 		;
 	if (k == ARRAY_SIZE(keep))
