@@ -1218,6 +1218,41 @@ static void magicmouse_haptic_push_contact(struct magicmouse_haptic_contact *con
 	(*n_contacts)++;
 }
 
+static void magicmouse_tp26_update_palms(struct magicmouse_sc *msc,
+					 const struct tp26_contact *contacts, u32 count)
+{
+	DECLARE_BITMAP(palms, U8_MAX + 1) = {};
+	DECLARE_BITMAP(candidates, U8_MAX + 1) = {};
+	unsigned int i;
+
+	if (atomic_xchg(&msc->mtp_palm_reset, 0)) {
+		bitmap_zero(msc->mtp_palm_ids, U8_MAX + 1);
+		bitmap_zero(msc->mtp_palm_classed, U8_MAX + 1);
+	}
+
+	for (i = 0; i < count; i++) {
+		const struct tp26_contact *c = &contacts[i];
+		enum mtp_palm_signal signal;
+
+		if (!magicmouse_tp26_touching(c))
+			continue;
+		signal = c->class == MAGICMOUSE_TP26_CLASS_PALM ?
+			 MTP_PALM_CANDIDATE : MTP_PALM_CLEAR;
+		magicmouse_mtp_record_path(msc->mtp_palm_ids, msc->mtp_palm_classed,
+					   palms, candidates, c->id, signal);
+	}
+	bitmap_copy(msc->mtp_palm_ids, palms, U8_MAX + 1);
+	bitmap_copy(msc->mtp_palm_classed, candidates, U8_MAX + 1);
+}
+
+static bool magicmouse_mtp_skip_force(struct magicmouse_sc *msc, u8 id)
+{
+	bool down = test_bit(BTN_MOUSE, msc->input->key);
+
+	return magicmouse_mtp_excludes_click(msc->mtp_palm_ids, msc->mtp_palm_classed,
+					     id, down && msc->mtp_palm.mode != MTP_PALM_TOOL_AREA);
+}
+
 static void magicmouse_tp26_report_contact(struct magicmouse_sc *msc,
 					   const struct tp26_contact *c,
 					   struct magicmouse_haptic_contact *contacts,
@@ -1244,7 +1279,7 @@ static void magicmouse_tp26_report_contact(struct magicmouse_sc *msc,
 	orientation = (magicmouse_tp26_float(c->orientation, 1000) - 1571) * 180 / 3142;
 	force = clamp(magicmouse_tp26_float(c->force, 1), 0,
 		      MAGICMOUSE_TP26_MAX_FORCE);
-	palm = c->class == MAGICMOUSE_TP26_CLASS_PALM;
+	palm = test_bit(c->id, msc->mtp_palm_ids);
 
 	input_mt_slot(input, slot);
 	input_mt_report_slot_state(input, palm ? MT_TOOL_PALM : MT_TOOL_FINGER,
@@ -1260,7 +1295,8 @@ static void magicmouse_tp26_report_contact(struct magicmouse_sc *msc,
 			       MAGICMOUSE_TP26_MAX_ORIENTATION));
 	input_report_abs(input, ABS_MT_PRESSURE, force);
 
-	if (!magicmouse_haptic_contact_is_palm(palm, major, minor)) {
+	if (!magicmouse_haptic_contact_is_palm(magicmouse_mtp_skip_force(msc, c->id),
+					       major, minor)) {
 		magicmouse_force_sample_add(force_sample, force);
 		magicmouse_haptic_push_contact(contacts, n_contacts, slot,
 					       x, y, force);
@@ -1329,6 +1365,7 @@ static int magicmouse_raw_event_tp26(struct hid_device *hdev, u8 *data, int size
 	if (!contacts)
 		return -1;
 
+	magicmouse_tp26_update_palms(msc, (const struct tp26_contact *)contacts, ncontacts);
 	for (i = 0; i < ncontacts; i++) {
 		const struct tp26_contact *c = (const void *)(contacts + i * sizeof(*c));
 
@@ -1468,9 +1505,7 @@ static int magicmouse_raw_event_mtp(struct hid_device *hdev,
 			 * contacts excluded by the DT palm rules or wider than
 			 * libinput's palm touch-size threshold.
 			 */
-			palm = tool == MT_TOOL_PALM ||
-			       magicmouse_mtp_excludes_click(&cfg,
-							     msc->mtp_palm_ids, f);
+			palm = magicmouse_mtp_skip_force(msc, magicmouse_mtp_contact_id(f));
 			if (!magicmouse_haptic_contact_is_palm(palm, touch_major,
 							       touch_minor)) {
 				u16 p = magicmouse_mtp_clamp_pressure(le16_to_int(f->pressure));
@@ -4281,6 +4316,67 @@ static void test_tp26_input_streams(struct kunit *test)
 	}
 }
 
+static void test_tp26_palm_force(struct kunit *test)
+{
+	struct magicmouse_sc *msc = kunit_kzalloc(test, sizeof(*msc), GFP_KERNEL);
+	struct tp26_contact c[] = {
+		{ .id = 255, .state = MAGICMOUSE_TP26_STATE_TOUCHING,
+		  .class = MAGICMOUSE_TP26_CLASS_PALM },
+		{ .id = 0, .state = MAGICMOUSE_TP26_STATE_TOUCHING },
+	};
+	struct magicmouse_haptic_contact contacts[MAX_CONTACTS];
+	struct magicmouse_force_sample force = {};
+	struct magicmouse_lifecycle_state *st;
+	unsigned int n = 0;
+
+	KUNIT_ASSERT_NOT_NULL(test, msc);
+	st = magicmouse_lifecycle_setup(test, BUS_HOST, HOST_VENDOR_ID_APPLE,
+					MTP_TP26_PRODUCT_ID, HID_TYPE_SPI_MOUSE);
+	msc->mtp_tp26 = true;
+	hid_set_drvdata(st->hdev, msc);
+	st->input = input_allocate_device();
+	KUNIT_ASSERT_NOT_NULL(test, st->input);
+	msc->input = st->input;
+	KUNIT_ASSERT_EQ(test, magicmouse_setup_input_mtp(st->input, st->hdev), 0);
+
+	/* A single class flicker cannot start a click or end a drag. */
+	c[0].force = cpu_to_le32(0x43480000); /* 200 */
+	magicmouse_tp26_update_palms(msc, c, 2);
+	KUNIT_EXPECT_FALSE(test, test_bit(255, msc->mtp_palm_ids));
+	magicmouse_tp26_report_contact(msc, c, contacts, &n, &force);
+	KUNIT_EXPECT_EQ(test, force.active_fingers, 0);
+	__set_bit(BTN_MOUSE, st->input->key);
+	KUNIT_EXPECT_FALSE(test, magicmouse_mtp_skip_force(msc, 255));
+	__clear_bit(BTN_MOUSE, st->input->key);
+	c[0].class = 0;
+	magicmouse_tp26_update_palms(msc, c, 2);
+	KUNIT_EXPECT_FALSE(test, magicmouse_mtp_skip_force(msc, 255));
+
+	/* Once confirmed, ignore the same palm even after a class change.
+	 * The neighbouring finger still contributes its own force.
+	 */
+	c[0].class = MAGICMOUSE_TP26_CLASS_PALM;
+	magicmouse_tp26_update_palms(msc, c, 2);
+	magicmouse_tp26_update_palms(msc, c, 2);
+	c[0].class = 0;
+	c[1].force = cpu_to_le32(0x43800000); /* 256 */
+	magicmouse_tp26_update_palms(msc, c, 2);
+	KUNIT_EXPECT_TRUE(test, test_bit(255, msc->mtp_palm_ids));
+	magicmouse_tp26_report_contact(msc, c, contacts, &n, &force);
+	magicmouse_tp26_report_contact(msc, c + 1, contacts, &n, &force);
+	KUNIT_EXPECT_EQ(test, force.active_fingers, 1);
+	KUNIT_EXPECT_EQ(test, force.max_pressure, 256U);
+	magicmouse_tp26_update_palms(msc, NULL, 0);
+	magicmouse_tp26_update_palms(msc, c, 2);
+	KUNIT_EXPECT_FALSE(test, magicmouse_mtp_skip_force(msc, 255));
+
+	c[0].class = MAGICMOUSE_TP26_CLASS_PALM;
+	magicmouse_tp26_update_palms(msc, c, 2);
+	atomic_set(&msc->mtp_palm_reset, 1);
+	magicmouse_tp26_update_palms(msc, c, 2);
+	KUNIT_EXPECT_FALSE(test, test_bit(255, msc->mtp_palm_ids));
+}
+
 static struct kunit_case magicmouse_lifecycle_test_cases[] = {
 #if IS_BUILTIN(CONFIG_HID_APPLE_MTP_HAPTIC)
 	KUNIT_CASE(test_waveform_cache_after_failed_read),
@@ -4289,6 +4385,7 @@ static struct kunit_case magicmouse_lifecycle_test_cases[] = {
 	KUNIT_CASE(test_probe_rollback_disables_armed_work),
 	KUNIT_CASE(test_probe_spi_reset_report_null_no_deref),
 	KUNIT_CASE(test_tp26_input_streams),
+	KUNIT_CASE(test_tp26_palm_force),
 	{}
 };
 

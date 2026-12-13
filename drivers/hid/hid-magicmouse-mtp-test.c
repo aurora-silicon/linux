@@ -164,18 +164,18 @@ static void test_palm_tool_area_and_path_reuse(struct kunit *test)
 	magicmouse_mtp_update_palms(&cfg, palm_ids, palm_classed, (const u8 *)&f, 1);
 	magicmouse_mtp_update_palms(&cfg, palm_ids, palm_classed, (const u8 *)&f, 1);
 	KUNIT_EXPECT_FALSE(test, test_bit(4, palm_ids));
-	KUNIT_EXPECT_FALSE(test, magicmouse_mtp_excludes_click(&cfg, palm_ids, &f));
+	KUNIT_EXPECT_FALSE(test, magicmouse_mtp_excludes_click(palm_ids, palm_classed, 4, false));
 
 	/* Resting palm (class 7, major 1800): excludes click on frame 1; marks palm on frame 2. */
 	f = make_finger(5, MAGICMOUSE_MTP_STATE_MAKE_TOUCH, 7, 1200, 1800, 150);
 	magicmouse_mtp_update_palms(&cfg, palm_ids, palm_classed, (const u8 *)&f, 1);
 	KUNIT_EXPECT_FALSE(test, test_bit(5, palm_ids));
-	KUNIT_EXPECT_TRUE(test, magicmouse_mtp_excludes_click(&cfg, palm_ids, &f));
+	KUNIT_EXPECT_TRUE(test, magicmouse_mtp_excludes_click(palm_ids, palm_classed, 5, false));
 
 	f = make_finger(5, MAGICMOUSE_MTP_STATE_TOUCHING, 7, 1200, 1800, 150);
 	magicmouse_mtp_update_palms(&cfg, palm_ids, palm_classed, (const u8 *)&f, 1);
 	KUNIT_EXPECT_TRUE(test, test_bit(5, palm_ids));
-	KUNIT_EXPECT_TRUE(test, magicmouse_mtp_excludes_click(&cfg, palm_ids, &f));
+	KUNIT_EXPECT_TRUE(test, magicmouse_mtp_excludes_click(palm_ids, palm_classed, 5, false));
 
 	/* State 7 (OUT_OF_RANGE) clears palm mark so next-frame path ID reuse starts clean. */
 	f = make_finger(5, MAGICMOUSE_MTP_STATE_OUT_OF_RANGE, 0, 0, 0, 0);
@@ -185,7 +185,7 @@ static void test_palm_tool_area_and_path_reuse(struct kunit *test)
 	f = make_finger(5, MAGICMOUSE_MTP_STATE_MAKE_TOUCH, 2, 700, 800, 130);
 	magicmouse_mtp_update_palms(&cfg, palm_ids, palm_classed, (const u8 *)&f, 1);
 	KUNIT_EXPECT_FALSE(test, test_bit(5, palm_ids));
-	KUNIT_EXPECT_FALSE(test, magicmouse_mtp_excludes_click(&cfg, palm_ids, &f));
+	KUNIT_EXPECT_FALSE(test, magicmouse_mtp_excludes_click(palm_ids, palm_classed, 5, false));
 
 	/* Large unclassed contact (>2200) is not marked in hover (state 1), marked on surface. */
 	f = make_finger(6, MAGICMOUSE_MTP_STATE_START, 1, 2400, 2400, 0);
@@ -195,7 +195,7 @@ static void test_palm_tool_area_and_path_reuse(struct kunit *test)
 	f = make_finger(6, MAGICMOUSE_MTP_STATE_TOUCHING, 2, 2400, 2400, 140);
 	magicmouse_mtp_update_palms(&cfg, palm_ids, palm_classed, (const u8 *)&f, 1);
 	KUNIT_EXPECT_TRUE(test, test_bit(6, palm_ids));
-	KUNIT_EXPECT_TRUE(test, magicmouse_mtp_excludes_click(&cfg, palm_ids, &f));
+	KUNIT_EXPECT_TRUE(test, magicmouse_mtp_excludes_click(palm_ids, palm_classed, 6, false));
 
 	/* State 0 (idle slot) also clears stale palm state. */
 	f = make_finger(6, MAGICMOUSE_MTP_STATE_NONE, 0, 0, 0, 0);
@@ -237,25 +237,25 @@ static void test_palm_classes_and_debounce_modes(struct kunit *test)
 	f = make_finger(1, 4, 7, 200, 2000, 80);
 	magicmouse_mtp_update_palms(&j616s, palm_ids, palm_classed, (const u8 *)&f, 1);
 	KUNIT_EXPECT_FALSE(test, test_bit(1, palm_ids));
-	KUNIT_EXPECT_FALSE(test, magicmouse_mtp_excludes_click(&j616s, palm_ids, &f));
+	KUNIT_EXPECT_FALSE(test, magicmouse_mtp_excludes_click(palm_ids, palm_classed, 1, false));
 
 	/* J616s palm at tool_major=2600 with class 7 IS flagged and excluded from click. */
 	f = make_finger(2, 4, 7, 2000, 2600, 150);
 	magicmouse_mtp_update_palms(&j616s, palm_ids, palm_classed, (const u8 *)&f, 1);
 	KUNIT_EXPECT_TRUE(test, test_bit(2, palm_ids));
-	KUNIT_EXPECT_TRUE(test, magicmouse_mtp_excludes_click(&j616s, palm_ids, &f));
+	KUNIT_EXPECT_TRUE(test, magicmouse_mtp_excludes_click(palm_ids, palm_classed, 2, false));
 
-	/* J813 debounce: 1st report does not flag/block click; 2nd consecutive flags both. */
+	/* J813: exclude force immediately, confirm motion on the second report. */
 	bitmap_zero(palm_ids, U8_MAX + 1);
 	bitmap_zero(palm_classed, U8_MAX + 1);
 	f = make_finger(3, MAGICMOUSE_MTP_STATE_TOUCHING, 7, 1000, 1500, 130);
 	magicmouse_mtp_update_palms(&j813, palm_ids, palm_classed, (const u8 *)&f, 1);
 	KUNIT_EXPECT_FALSE(test, test_bit(3, palm_ids));
-	KUNIT_EXPECT_FALSE(test, magicmouse_mtp_excludes_click(&j813, palm_ids, &f));
+	KUNIT_EXPECT_TRUE(test, magicmouse_mtp_excludes_click(palm_ids, palm_classed, 3, false));
 
 	magicmouse_mtp_update_palms(&j813, palm_ids, palm_classed, (const u8 *)&f, 1);
 	KUNIT_EXPECT_TRUE(test, test_bit(3, palm_ids));
-	KUNIT_EXPECT_TRUE(test, magicmouse_mtp_excludes_click(&j813, palm_ids, &f));
+	KUNIT_EXPECT_TRUE(test, magicmouse_mtp_excludes_click(palm_ids, palm_classed, 3, false));
 }
 
 static void test_palm_approach_and_mixed_touch(struct kunit *test)
@@ -281,8 +281,8 @@ static void test_palm_approach_and_mixed_touch(struct kunit *test)
 	f[0] = make_finger(3, MAGICMOUSE_MTP_STATE_MAKE_TOUCH, 2, 150, 980, 130);
 	f[1] = make_finger(9, MAGICMOUSE_MTP_STATE_TOUCHING, 1, 700, 2100, 40);
 	magicmouse_mtp_update_palms(&cfg, palms, classed, (const u8 *)f, 2);
-	KUNIT_EXPECT_TRUE(test, magicmouse_mtp_excludes_click(&cfg, palms, &f[0]));
-	KUNIT_EXPECT_FALSE(test, magicmouse_mtp_excludes_click(&cfg, palms, &f[1]));
+	KUNIT_EXPECT_TRUE(test, magicmouse_mtp_excludes_click(palms, classed, 3, false));
+	KUNIT_EXPECT_FALSE(test, magicmouse_mtp_excludes_click(palms, classed, 9, false));
 
 	magicmouse_mtp_update_palms(&cfg, palms, classed, (const u8 *)f, 0);
 	f[0] = make_finger(3, MAGICMOUSE_MTP_STATE_MAKE_TOUCH, 7, 180, 1200, 10);
@@ -303,16 +303,17 @@ static void test_unconfigured_pad(struct kunit *test)
 
 	bitmap_zero(palms, U8_MAX + 1);
 	bitmap_zero(classed, U8_MAX + 1);
-	f[0] = make_finger(0, MAGICMOUSE_MTP_STATE_MAKE_TOUCH, 7, 750, 1400, 0);
+	f[0] = make_finger(0, MAGICMOUSE_MTP_STATE_MAKE_TOUCH, 7, 750, 1400, 200);
 	/* A narrow finger can have a large tool and repeated hand class. */
 	f[1] = make_finger(1, MAGICMOUSE_MTP_STATE_TOUCHING, 7, 115, 2475, 20);
 	KUNIT_ASSERT_TRUE(test, magicmouse_mtp_select_paths(&paths, f, 2));
 	KUNIT_EXPECT_EQ(test, paths, MTP_PATH_ID);
 	magicmouse_mtp_update_palms(&cfg, palms, classed, (const u8 *)f, 2);
 	KUNIT_EXPECT_FALSE(test, test_bit(0, palms));
-	KUNIT_EXPECT_FALSE(test, magicmouse_mtp_excludes_click(&cfg, palms, f));
+	KUNIT_EXPECT_TRUE(test, magicmouse_mtp_excludes_click(palms, classed, 0, false));
+	KUNIT_EXPECT_FALSE(test, magicmouse_mtp_excludes_click(palms, classed, 1, false));
 	magicmouse_mtp_update_palms(&cfg, palms, classed, (const u8 *)f, 2);
-	KUNIT_EXPECT_TRUE(test, magicmouse_mtp_excludes_click(&cfg, palms, f));
+	KUNIT_EXPECT_TRUE(test, magicmouse_mtp_excludes_click(palms, classed, 0, false));
 	KUNIT_EXPECT_FALSE(test, test_bit(1, palms));
 
 	/* Reject a duplicate mid-sequence without swapping slots or losing a palm. */

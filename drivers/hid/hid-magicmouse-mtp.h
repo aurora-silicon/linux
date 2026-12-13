@@ -362,20 +362,31 @@ magicmouse_mtp_palm_signal(const struct mtp_palm_config *cfg,
 	return cfg->mode == MTP_PALM_CLASSES ? MTP_PALM_CONFIRMED : MTP_PALM_CANDIDATE;
 }
 
-static inline bool
-magicmouse_mtp_excludes_click(const struct mtp_palm_config *cfg,
-			      const unsigned long *palm_ids,
-			      const struct tp_finger *f)
+/* Compare only with the previous frame. Two records with the same ID
+ * in one frame must never confirm each other. Missing paths expire when
+ * the caller commits the new bitmaps.
+ */
+static inline void
+magicmouse_mtp_record_path(const unsigned long *old_palms, const unsigned long *old_candidates,
+			   unsigned long *palms, unsigned long *candidates,
+			   u8 id, enum mtp_palm_signal signal)
 {
-	if (!magicmouse_mtp_palms_enabled(cfg) || !palm_ids || !f)
-		return false;
+	if (signal == MTP_PALM_CANDIDATE)
+		__set_bit(id, candidates);
+	if (test_bit(id, old_palms) || signal == MTP_PALM_CONFIRMED ||
+	    (signal == MTP_PALM_CANDIDATE && test_bit(id, old_candidates)))
+		__set_bit(id, palms);
+}
 
-	/* Explicit width rules exclude the first report from force.
-	 * Other rules require confirmation for both force and motion.
-	 */
-	return test_bit(magicmouse_mtp_contact_id(f), palm_ids) ||
-	       ((cfg->mode == MTP_PALM_TOOL_AREA || cfg->mode == MTP_PALM_CLASSES) &&
-		magicmouse_mtp_palm_signal(cfg, f) != MTP_PALM_CLEAR);
+/* Withhold force immediately: a press cannot be retracted next frame.
+ * A single uncertain classification should not drop an existing drag.
+ * Preserve the stricter force exclusion of explicit tool-area rules.
+ */
+static inline bool
+magicmouse_mtp_excludes_click(const unsigned long *palms, const unsigned long *candidates,
+			      u8 id, bool button_down)
+{
+	return test_bit(id, palms) || (!button_down && test_bit(id, candidates));
 }
 
 static inline void
@@ -414,11 +425,7 @@ magicmouse_mtp_update_palms(const struct mtp_palm_config *cfg,
 			continue;
 
 		signal = magicmouse_mtp_palm_signal(cfg, f);
-		if (signal == MTP_PALM_CANDIDATE)
-			__set_bit(id, classed);
-		if (test_bit(id, palm_ids) || signal == MTP_PALM_CONFIRMED ||
-		    (signal == MTP_PALM_CANDIDATE && test_bit(id, palm_classed)))
-			__set_bit(id, palms);
+		magicmouse_mtp_record_path(palm_ids, palm_classed, palms, classed, id, signal);
 	}
 
 	bitmap_copy(palm_ids, palms, U8_MAX + 1);
