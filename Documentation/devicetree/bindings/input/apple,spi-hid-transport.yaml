@@ -34,31 +34,10 @@ properties:
     description: Interrupt line asserted by the SPI HID controller.
 
   multi-touch:
-    type: object
-    description: Contact metadata provided by the internal SPI trackpad.
-    additionalProperties: false
-    properties:
-      apple,touch-states:
-        type: boolean
-        description: Records carry stable path IDs and distinguish contact from hover.
-
-      apple,palm-classes:
-        type: boolean
-        description: The controller distinguishes hand classes from fingers and thumbs.
-
-      apple,palm-class-tool-major:
-        $ref: /schemas/types.yaml#/definitions/uint32
-        minimum: 1
-        maximum: 32767
-        description: |
-          Raw tool major axis above which a hand-class contact is a palm.
-          Expressed in controller units before scaling for the input subsystem.
-
+    $ref: apple,mtp-trackpad.yaml#
+    unevaluatedProperties: false
     required:
       - apple,touch-states
-    dependentRequired:
-      apple,palm-classes: [ "apple,palm-class-tool-major" ]
-      apple,palm-class-tool-major: [ "apple,palm-classes" ]
 
 required:
   - compatible
@@ -85,5 +64,11 @@ examples:
             spi-cs-inactive-delay-ns = <250000>;
             spien-gpios = <&pinctrl_ap 195 0>;
             interrupts-extended = <&pinctrl_nub 13 IRQ_TYPE_LEVEL_LOW>;
+
+            multi-touch {
+                apple,touch-states;
+                apple,palm-classes;
+                apple,palm-class-tool-major = <1200>;
+            };
         };
     };
