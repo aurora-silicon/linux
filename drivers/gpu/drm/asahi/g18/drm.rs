@@ -378,6 +378,13 @@ impl gpu::Gpu for G18DrmGpu {
     /// VM_BIND validates every op before committing any, and SUBMIT copies
     /// the command buffer before it resolves the syncs (module 1134 did both).
     fn tracked_submission(&self) -> bool { true }
+    /// Give the blocking syncobj waits of a client that submits back to back
+    /// an expiring capacity hint (see `crate::wait_hint`), matching the legacy
+    /// backend so synchronous submitters keep their CPU clock up between
+    /// submissions without moving clusters. Paced clients never arm the hint.
+    fn client_wait_hint(&self, client: &crate::wait_hint::WaitHint) -> Option<(u32, u32)> {
+        client.after_submit()
+    }
     /// `DRM_IOCTL_ASAHI_GET_TIME` scales CNTPCT_EL0 by this rate; report the
     /// counter's own frequency, as G17P does. J873 runs it at 24 MHz.
     fn base_clock_hz(&self) -> u32 { counter_frequency() as u32 }

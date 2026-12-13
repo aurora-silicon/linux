@@ -62,6 +62,7 @@ static const u32 ave_known_text_crc[] = {
 	0x460c7a7c, /* encoder firmware 6070.11.1 / T6000 */
 	AVE_FW_TEXT_CRC_T6001_6070, /* encoder firmware 6070.11.1 / T6001 */
 	0x25bfd039, /* encoder firmware 6070.11.1 / T8112 */
+	AVE_FW_TEXT_CRC_T6021_6070, /* encoder firmware 6070.11.1 / T6021 */
 	AVE_FW_TEXT_CRC_T6022_6070, /* encoder firmware 6070.11.1 / T6022 */
 };
 
@@ -618,23 +619,31 @@ static int ave_fw_map_extra0(struct ave_dev *ave)
 	struct platform_device *pdev = to_platform_device(ave->dev);
 	struct resource *res;
 
-	if (!ave->variant->extra0_size || ave->extra0_mapped)
+	if (ave->extra0_mapped)
 		return 0;
-	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "extra0");
-	if (!res)
-		res = platform_get_resource(pdev, IORESOURCE_MEM, 3);
+	if (ave->variant->map_power_control) {
+		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "power-control");
+	} else {
+		if (!ave->variant->extra0_size)
+			return 0;
+		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "extra0");
+		if (!res)
+			res = platform_get_resource(pdev, IORESOURCE_MEM, 3);
+	}
 	/*
 	 * The window need not be 16 KiB aligned: check that the resource
 	 * covers the required register span and pass only that span to
 	 * dma_map_resource(), which aligns the IOVA mapping once after
 	 * accounting for res->start's page offset.
 	 */
-	if (!res || resource_size(res) < ave->variant->extra0_size)
+	if (!res || res->end < res->start || !resource_size(res) ||
+	    resource_size(res) < ave->variant->extra0_size)
 		return dev_err_probe(
 			ave->dev, -EINVAL,
 			"missing or invalid extra0 register resource\n");
 	/* The platform resource supplies the translated physical address. */
-	ave->extra0_map_size = ave->variant->extra0_size;
+	ave->extra0_map_size = ave->variant->map_power_control ? resource_size(res) :
+			       ave->variant->extra0_size;
 	ave->extra0_dma = dma_map_resource(ave->dev, res->start,
 					   ave->extra0_map_size,
 					   DMA_BIDIRECTIONAL, 0);
@@ -790,12 +799,16 @@ static int ave_fw_prepare_restart(struct ave_dev *ave)
 		if (readl(ave->coproc + ave->variant->regs->ctrl))
 			return -EBUSY;
 		/*
-		 * The firmware confirmed its Halt through scratch0, the core
-		 * read back stopped, and runtime PM cycled the VENC power
-		 * before the state left HALTED: the sessions it saw can give
-		 * their memory back now. Without this every 6070 session's
-		 * buffers stayed quarantined until the module was removed.
+		 * Halt clears CTRL in software. Runtime resume can take us out
+		 * of HALTED while the DARTs still hold the shared VENC domain
+		 * on. If our boot argument survived, retry the power cycle
+		 * before reaping sessions or touching the mailbox. The first
+		 * boot has no driver-written argument to check.
 		 */
+		if (ave->fw_ever_ran &&
+		    ave_witness_armed(readl(ave->coproc + ave->variant->regs->boot_arg)))
+			return -EAGAIN;
+
 		ave_sess_reap(ave);
 		status = readl(ave->mbox + AVE_MBOX_STATUS);
 		if (status)
