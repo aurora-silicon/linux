@@ -19,8 +19,8 @@ use crate::abi::{
 use crate::admission::{Admission, Job, Ticket};
 use crate::chip::{
     ChipSpec, HostBlockMode, OppTable, Topology, UatMode, CHIP_F_AXI2AF, CHIP_F_DUAL_ASC,
-    CHIP_F_FABRIC_BRIDGE, CHIP_F_IDLE_POWER_OFF, CHIP_F_M5_FW_PREP, CHIP_F_SKSM_AWAIT_ACK,
-    CLASSIC_HANDOFF_POWERED, MAX_QIDS, PAGE_SIZE,
+    CHIP_F_FABRIC_BRIDGE, CHIP_F_HANDOFF_POWERED, CHIP_F_IDLE_POWER_OFF, CHIP_F_M5_FW_PREP,
+    CHIP_F_SKSM_AWAIT_ACK, CLASSIC_HANDOFF_POWERED, MAX_QIDS, PAGE_SIZE,
 };
 use crate::fence::StampSlot;
 use crate::file::QuotaClaim;
@@ -39,6 +39,54 @@ use crate::uat::{
 const FW_ADDR_LOW44_MASK: u64 = 0x0000_0fff_ffff_ffff;
 const CLASSIC_DOORBELL_PREFIX: u64 = 0x0083_0000_0000_0000;
 const CLASSIC_DEVCTL_DB: u64 = 0x0084_0000_0000_0011;
+
+/// How a Classic GPU guards powered-only SGX MMIO reads against idle power-off (linux#5185/#5724).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ClassicPowerGuard {
+    /// Firmware keeps GFX powered while active (no idle power-off).
+    AlwaysOn,
+    /// Firmware records GFX power state at `CLASSIC_HANDOFF_POWERED` under the PPL handoff lock.
+    HandoffByte,
+    /// Firmware idle-gates GFX via PMGR auto-PM without a PPL handoff byte; gate reads on the
+    /// always-on Fender pstate word (`SGX + 0xe0_1000 & 0xf`).
+    FenderPstate,
+}
+
+pub(crate) const fn classic_power_guard_mode(chip_flags: u32) -> ClassicPowerGuard {
+    if (chip_flags & CHIP_F_HANDOFF_POWERED) != 0 {
+        ClassicPowerGuard::HandoffByte
+    } else if (chip_flags & CHIP_F_IDLE_POWER_OFF) != 0 {
+        ClassicPowerGuard::FenderPstate
+    } else {
+        ClassicPowerGuard::AlwaysOn
+    }
+}
+
+/// RAII guard pinning PMGR auto-PM off across process-context powered SGX reads (linux#5724).
+#[allow(dead_code)]
+pub(crate) struct AutoPmHold {
+    dev: *mut bindings::device,
+}
+
+#[allow(dead_code)]
+impl AutoPmHold {
+    pub(crate) fn acquire(dev: *mut bindings::device) -> Result<Option<Self>> {
+        if dev.is_null() {
+            return Ok(None);
+        }
+        match shim::set_auto_pm(dev, false) {
+            Ok(()) => Ok(Some(Self { dev })),
+            Err(e) if e == EOPNOTSUPP => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl Drop for AutoPmHold {
+    fn drop(&mut self) {
+        let _ = shim::set_auto_pm(self.dev, true);
+    }
+}
 
 /* Classic 27.2 device-lifetime persistent compute pipe offsets (`0x5000` B scratch) */
 pub(crate) const CL_PIPE_SCRATCH_BYTES: usize = 0x5000;
@@ -3341,6 +3389,8 @@ pub(crate) struct Firmware {
     sgx_210c: AtomicU32,
     sksm_compute_active: AtomicBool,
     m5_gating_held: AtomicBool,
+    /// PMGR automatic PM is active for this Classic GPU (`shim::set_auto_pm(true)` succeeded).
+    auto_pm_enabled: AtomicBool,
 
     shmem_ready: AtomicI32,
     crashed: AtomicI32,
@@ -3638,6 +3688,7 @@ impl Firmware {
                 ),
                 sksm_compute_active: AtomicBool::new(false),
                 m5_gating_held: AtomicBool::new(false),
+                auto_pm_enabled: AtomicBool::new(false),
                 shmem_ready: AtomicI32::new(0),
                 crashed: AtomicI32::new(0),
                 init_acked: AtomicBool::new(false),
@@ -4474,13 +4525,17 @@ impl Firmware {
         }
 
         /* With the idle policy allowing it, PMGR automatic PM lets the firmware change the GFX
-         * domain's actual state behind the retained vote (stock g16/boot.rs:1198-1202). */
+         * domain's actual state behind the retained vote (stock g16/boot.rs:1254-1262, linux#5724). */
         if allow_idle {
-            if let Err(e) = shim::set_auto_pm(self.raw_dev, true) {
-                // SAFETY: `raw_dev` is live during probe.
-                let dev: &kernel::device::Device =
-                    unsafe { kernel::device::Device::from_raw(self.raw_dev) };
-                dev_warn!(dev, "PMGR automatic PM not enabled: {:?}\n", e);
+            match shim::set_auto_pm(self.raw_dev, true) {
+                Ok(()) => self.auto_pm_enabled.store(true, Ordering::Release),
+                Err(e) if e == EOPNOTSUPP => {}
+                Err(e) => {
+                    // SAFETY: `raw_dev` is live during probe.
+                    let dev: &kernel::device::Device =
+                        unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+                    dev_warn!(dev, "PMGR automatic PM not enabled: {:?}\n", e);
+                }
             }
         }
         if !self.raw_dev.is_null() {
@@ -5264,12 +5319,26 @@ impl Firmware {
                         let (finfo, faddr, fault_conflict) =
                             if self.sgx_base.is_null() || self.sgx_size <= 0xd8d0 {
                                 (0, 0, false)
-                            } else if self.spec.has_flag(CHIP_F_IDLE_POWER_OFF) {
-                                self.uat
-                                    .while_gpu_powered(CLASSIC_HANDOFF_POWERED, read_faults)
-                                    .unwrap_or((0, 0, false))
                             } else {
-                                read_faults()
+                                match classic_power_guard_mode(self.spec.flags) {
+                                    ClassicPowerGuard::HandoffByte => self
+                                        .uat
+                                        .while_gpu_powered(CLASSIC_HANDOFF_POWERED, read_faults)
+                                        .unwrap_or((0, 0, false)),
+                                    ClassicPowerGuard::FenderPstate => {
+                                        let powered = self.sgx_size > 0xe0_1004
+                                            && (u32::from_le(core::ptr::read_volatile(
+                                                self.sgx_base.add(0xe0_1000).cast::<u32>(),
+                                            )) & 0xf)
+                                                != 0;
+                                        if powered {
+                                            read_faults()
+                                        } else {
+                                            (0, 0, false)
+                                        }
+                                    }
+                                    ClassicPowerGuard::AlwaysOn => read_faults(),
+                                }
                             };
                         if !self.raw_dev.is_null() && self.allow_fw_event_log() {
                             let dev: &kernel::device::Device =
@@ -11105,7 +11174,7 @@ impl Firmware {
         /* Phase A: Quiesce primary (GFX) FIRST, then secondary (GFX1).
          * On dual-ASC SKSM chips (G17P/M5), GFX depends on GFX1 during IOP idle. */
         let idle_allowed = self.spec.has_flag(CHIP_F_IDLE_POWER_OFF);
-        if idle_allowed && was_healthy {
+        if self.auto_pm_enabled.swap(false, Ordering::AcqRel) && was_healthy {
             /* The boot turned PMGR automatic PM on: the GPU domain goes back to the host's vote
              * before the firmware stops. */
             let _ = shim::set_auto_pm(self.raw_dev, false);

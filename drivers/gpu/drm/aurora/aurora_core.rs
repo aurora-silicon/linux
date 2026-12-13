@@ -14519,4 +14519,26 @@ mod tests {
         pt.write_user(va, 2 * page, prot, |i| 0x9_0000_0000 + (i as u64) * page);
         assert_eq!(pt.clear_range(va, 2 * page), 2);
     }
+
+    #[test]
+    fn test_classic_idle_power_guard_mode() {
+        use fw::{classic_power_guard_mode, ClassicPowerGuard};
+        assert_eq!(classic_power_guard_mode(0), ClassicPowerGuard::AlwaysOn);
+        assert_eq!(
+            classic_power_guard_mode(chip::CHIP_F_IDLE_POWER_OFF),
+            ClassicPowerGuard::FenderPstate,
+        );
+        assert_eq!(
+            classic_power_guard_mode(chip::CHIP_F_IDLE_POWER_OFF | chip::CHIP_F_HANDOFF_POWERED),
+            ClassicPowerGuard::HandoffByte,
+        );
+        assert_eq!(
+            classic_power_guard_mode(ok!(chip::lookup_by_id(0x6030)).flags),
+            ClassicPowerGuard::AlwaysOn,
+        );
+        assert_eq!(
+            classic_power_guard_mode(ok!(chip::lookup_by_id(0x8132)).flags),
+            ClassicPowerGuard::HandoffByte,
+        );
+    }
 }
