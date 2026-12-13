@@ -1143,7 +1143,10 @@ static void test_voltage_limit_change(void)
 
 static void test_deferred_boot_drop(void)
 {
-	enum { DIVIDER, BOOT, STUCK, READ_ONLY, SUPERSEDED, REFUSED, FAN_LOST, CASES };
+	enum {
+		DIVIDER, BOOT, STUCK, READ_ONLY, SUPERSEDED, REFUSED,
+		FAN_LOST, SPIN, CURVE, CASES
+	};
 
 	for (int i = 0; i < CASES; i++) {
 		struct gp100_clk c = mk();
@@ -1151,7 +1154,8 @@ static void test_deferred_boot_drop(void)
 		struct nvkm_volt v = { .uv = 1000000, .min_uv = 700000 };
 		struct nvkm_bios b = { .ceiling = HWMAX, .threshold_uv = 750000 };
 		struct nvkm_device dev = { .therm = &t, .volt = &v, .bios = &b };
-		bool unpin = i == BOOT || i == FAN_LOST;
+		bool warming = i == SPIN || i == CURVE;
+		bool unpin = i == BOOT || i == FAN_LOST || warming;
 		u32 rate = unpin ? 1215000 : 1080000;
 		bool finish = i == BOOT || i == DIVIDER;
 		int writes = finish || i == REFUSED;
@@ -1167,12 +1171,22 @@ static void test_deferred_boot_drop(void)
 		assert(c.cur_khz == rate && !v.writes && c.boot_sync_pending);
 
 		c.pinned = !unpin;
-		c.block_sync = i == STUCK || i == FAN_LOST;
-		if (i == FAN_LOST) {
-			/* Feedback expires during a failed slave handback. */
-			t.stall_on_sync = true;
+		c.block_sync = i == STUCK || i == FAN_LOST || warming;
+		if (warming || i == FAN_LOST) {
+			/* Cooling or the live curve changes during a failed switch. */
+			t.stall_on_sync = i == FAN_LOST;
+			t.zero_rpm = i == SPIN;
+			t.spin_temp = i == SPIN ? 55 : 54;
+			t.reads = 0;
+			t.hot_read = warming ? 2 : 0;
+			if (i == CURVE) {
+				b.threshold_uv = v.uv + 1;
+				b.warm_ceiling = rate;
+				b.hot_ceiling = rate - 1;
+			}
 			gp100_clk_enforce_guard(&c.base);
-			assert(t.zero_rpm && !v.writes && v.uv == 1000000);
+			assert(t.zero_rpm == (i != CURVE));
+			assert(!v.writes && v.uv == 1000000);
 			assert(c.cur_khz == gp100_clk_lowest_opp_khz(SPPLL0));
 			continue;
 		}

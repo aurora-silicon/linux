@@ -2572,8 +2572,13 @@ gp100_clk_enforce_guard(struct nvkm_clk *base)
 			if (sync_boot)
 				sync_boot = gp100_clk_sync_slaves_locked(clk, cur_khz);
 
-			/* Even a failed switch can outlast the fan sample. */
-			if (gp100_clk_therm_fault(device->therm, temp, clk->therm_throttle_c)) {
+			/* Even a failed switch can outlast cooling or VFE headroom. */
+			plan = (struct gp100_clk_plan) {
+				.khz = cur_khz,
+				.temp_c = temp,
+				.need_volt = volt_rw,
+			};
+			if (!gp100_clk_refresh_temp(clk, &plan, cur_uv, NULL)) {
 				force_stepdown = true;
 				need_stepdown = true;
 			}
