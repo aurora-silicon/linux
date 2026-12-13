@@ -3237,8 +3237,7 @@ static unsigned long dcp_dptx_wait_linkcfg(struct apple_dcp *dcp, u32 port,
  * training while AP HPD is withheld. Assert AP HPD from the converter's real
  * HPD GPIO before waiting for link configuration, except on paths where HPD
  * has another owner (such as 13.5 DP2HDMI, where the converter holds HPD on
- * its own and linkcfg timeout is non-fatal, or an adopted session whose
- * post-wait path drives HPD).
+ * its own and linkcfg timeout is non-fatal).
  */
 static int dcp_assert_hpd_before_link_wait(struct apple_dcp *dcp, u32 port,
 					   bool late_hpd, bool skip_fixed_hdmi,
@@ -3280,15 +3279,24 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 	bool late_hpd = dcp_ext_dptx_607(dcp);
 	bool t8132 = dcp_is_t8132_ext(dcp);
 	/*
-	 * A DP2HDMI output asserts its own HPD, in dcp_enable_dp2hdmi_hpd().
-	 * The 13.5 firmware line is then never asked to detect the sink and
-	 * never sends the link configuration the wait below looks for, and a
-	 * session a boot stage handed over has a link it already trained.
+	 * On the 13.5 firmware line, a DP2HDMI output's converter holds HPD on
+	 * its own and the firmware is never asked to detect the sink, so it
+	 * never sends the link configuration the wait below looks for (and an
+	 * adopted session may have a link the boot stage already trained).
 	 * Treat the timeout as non-fatal there, as the compact and late-HPD
 	 * cases do, instead of withdrawing the display.
+	 *
+	 * On newer firmware lines, assert AP HPD before the link wait even on
+	 * an adopted fixed HDMI session (whose release at start dropped HPD):
+	 * raising HPD only after link configuration has already completed makes
+	 * the firmware tear down the newly enumerated sink ~500 ms later and
+	 * stall ~10 s before re-probing it.
 	 */
-	bool dp2hdmi = dcp->hdmi_hpd && !dcp_is_typec_output(dcp) &&
-		       (dcp->fw_compat == DCP_FIRMWARE_V_13_5 || dcp->rtkit_adopted);
+	bool dp2hdmi_13_5 = dcp->hdmi_hpd && !dcp_is_typec_output(dcp) &&
+			    dcp->fw_compat == DCP_FIRMWARE_V_13_5;
+	bool dp2hdmi = dp2hdmi_13_5 ||
+		       (dcp->hdmi_hpd && !dcp_is_typec_output(dcp) &&
+			dcp->rtkit_adopted);
 	bool compact, withdrawn, sampled_low = false;
 	unsigned long timeout;
 	u64 generation;
@@ -3469,7 +3477,7 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 		ret = -ESTALE;
 		goto out_release;
 	}
-	ret = dcp_assert_hpd_before_link_wait(dcp, port, late_hpd, dp2hdmi,
+	ret = dcp_assert_hpd_before_link_wait(dcp, port, late_hpd, dp2hdmi_13_5,
 					      &sampled_low);
 	if (ret) {
 		if (ret == -ENOLINK)
@@ -3522,9 +3530,9 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 		ret = 0;
 	} else if (!ret && dp2hdmi) {
 		/*
-		 * The converter holds HPD itself; dptxport_set_hpd() below raises
-		 * the firmware's HPD only on an adopted session, whose release at
-		 * start dropped it.
+		 * On 13.5 DP2HDMI the converter holds HPD itself (and an
+		 * adopted 13.5 session raises it below); newer adopted fixed
+		 * HDMI already asserted HPD before the link wait.
 		 */
 		dev_dbg(dcp->dev,
 			"dcp_dptx_connect: no link configuration on port %u, HPD is the converter's\n",
@@ -3548,7 +3556,7 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 	usleep_range(5, 10);
 
 	if (dcp->connector_type == DRM_MODE_CONNECTOR_DisplayPort || late_hpd ||
-	    (dp2hdmi && dcp->rtkit_adopted)) {
+	    (dp2hdmi_13_5 && dcp->rtkit_adopted)) {
 		dcp_dptx_gate_open(dcp);
 		dcp_dptx_gate_arm(dcp, port ? NULL : session);
 		ret = dptxport_set_hpd(dcp->dptxport[port].service, true);
@@ -6265,13 +6273,18 @@ static void dcp_release_adopted_dptx(struct apple_dcp *dcp)
 }
 
 /*
- * Whether that release waits until IOMFB has started. A Type-C output (a USB-C
- * connector in the device tree, or a Type-C route already bound) needs it after
- * iomfb_start_rtkit(): released before, the firmware never sees the disconnect
- * over IOMFB, and on the next Type-C connect it trains the link and reads the
- * sink but never sends the connect hotplug. A fixed HDMI or DisplayPort output
- * releases it before iomfb_start_rtkit(): released after, some boots never
- * display a swap, so the boot scanout is never retired.
+ * Whether that release runs right after iomfb_start_rtkit(). A Type-C output
+ * (a USB-C connector in the device tree, or a Type-C route already bound)
+ * releases right after iomfb_start_rtkit(): released before, the firmware
+ * never sees the disconnect over IOMFB, and on the next Type-C connect it
+ * trains the link and reads the sink but never sends the connect hotplug.
+ *
+ * A fixed HDMI or DisplayPort output defers the release until IOMFB has
+ * finished booting (dcp->active, in dcp_enable_dp2hdmi_hpd() right before
+ * dcp_fixed_hdmi_reconnect()): releasing before iomfb_start_rtkit() hides the
+ * disconnect from IOMFB so the next connect gets no hotplug, while releasing
+ * mid-boot right after iomfb_start_rtkit() races IOMFB startup and can leave
+ * the boot scanout unretired.
  */
 static bool dcp_adopted_release_after_iomfb(struct apple_dcp *dcp)
 {
@@ -6676,6 +6689,7 @@ int dcp_start(struct platform_device *pdev)
 		return dcp_ext26_start_services(dcp);
 	dcp_v27_dptx_layout(dcp);
 	/* Read once: a route binding while IOMFB starts must not skip both releases. */
+	WRITE_ONCE(dcp->adopted_dptx_release_pending, false);
 	release_after_iomfb = dcp_adopted_release_after_iomfb(dcp);
 
 	/* Make the H17P allocator available before external service discovery. */
@@ -6726,7 +6740,7 @@ int dcp_start(struct platform_device *pdev)
 				 ret);
 		} else if (dcp->rtkit_adopted && !release_after_iomfb &&
 			   dptx_service_available(&dcp->dptxport[0])) {
-			dcp_release_adopted_dptx(dcp);
+			WRITE_ONCE(dcp->adopted_dptx_release_pending, true);
 #ifdef DCP_DPTX_DISCONNECT_ON_INIT
 		/*
 		 * This disconnect / connect cycle on init is only necessary
@@ -7025,6 +7039,10 @@ static void dcp_hdmi_off_hold_stop(struct apple_dcp *dcp)
 
 static int dcp_enable_dp2hdmi_hpd(struct apple_dcp *dcp)
 {
+	if (xchg(&dcp->adopted_dptx_release_pending, false) &&
+	    dptx_service_available(&dcp->dptxport[0]))
+		dcp_release_adopted_dptx(dcp);
+
 	if (dcp_is_typec_output(dcp)) {
 		if (READ_ONCE(dcp->typec_cable_connected))
 			dcp_dptx_connect(dcp, 0);

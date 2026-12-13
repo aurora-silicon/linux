@@ -775,6 +775,8 @@ struct apple_dcp {
 	bool retain_dma;
 	/* RTKit session handed over running by a boot stage (apple,rtkit-handoff) */
 	bool rtkit_adopted;
+	/* Fixed-port adopted DPTX release deferred until IOMFB is active */
+	bool adopted_dptx_release_pending;
 	/*
 	 * Allocates AFK rings where the DMA API cannot, on an adopted
 	 * J713 external DCP whose DART only takes the retained allocator.
