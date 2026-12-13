@@ -237,6 +237,7 @@ struct macsmc_charge_test {
 
 	/* The keys' values */
 	u16 chls;
+	u8 chwa;
 	u8 ch0i;
 	u8 ch0c;
 	u32 chte;
@@ -270,7 +271,7 @@ struct macsmc_charge_test {
 
 static bool charge_test_key_is_charge_setting(smc_key key)
 {
-	return key == SMC_KEY(CHLS) || key == SMC_KEY(CH0I) ||
+	return key == SMC_KEY(CHLS) || key == SMC_KEY(CHWA) || key == SMC_KEY(CH0I) ||
 	       key == SMC_KEY(CH0C) || key == SMC_KEY(CHTE) ||
 	       key == SMC_KEY(CH0J) || key == SMC_KEY(CHIE) ||
 	       key == SMC_KEY(CH0R) || key == SMC_KEY(BUIC);
@@ -307,6 +308,8 @@ static int charge_test_read(struct apple_smc *smc, smc_key key, void *buf, size_
 		value = t->chls;
 		hook = t->on_chls_read;
 		t->on_chls_read = NULL;
+	} else if (key == SMC_KEY(CHWA) && size == sizeof(u8)) {
+		value = t->chwa;
 	} else if (key == SMC_KEY(CH0I) && size == sizeof(u8)) {
 		value = t->ch0i;
 	} else if (key == SMC_KEY(CH0C) && size == sizeof(u8)) {
@@ -348,6 +351,8 @@ static int charge_test_write(struct apple_smc *smc, smc_key key, const void *buf
 
 	if (key == SMC_KEY(CHLS) && size == sizeof(u16))
 		t->chls = value;
+	else if (key == SMC_KEY(CHWA) && size == sizeof(u8))
+		t->chwa = value;
 	else if (key == SMC_KEY(CH0I) && size == sizeof(u8))
 		t->ch0i = value;
 	else if (key == SMC_KEY(CH0C) && size == sizeof(u8))
@@ -482,6 +487,58 @@ static void macsmc_charge_behaviours_test(struct kunit *test)
 				       BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO_DISCHARGE) |
 				       BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE)));
 	KUNIT_EXPECT_EQ(test, t->nops, 0U);
+}
+
+static void macsmc_charge_threshold_access_test(struct kunit *test)
+{
+	struct macsmc_charge_test *t = test->priv;
+	enum power_supply_property start = POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD;
+	enum power_supply_property end = POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD;
+
+	KUNIT_EXPECT_FALSE(test, macsmc_battery_property_is_writeable(&t->psy, end));
+	t->power.has_chls = true;
+	KUNIT_EXPECT_TRUE(test, macsmc_battery_property_is_writeable(&t->psy, end));
+	KUNIT_EXPECT_FALSE(test, macsmc_battery_property_is_writeable(&t->psy, start));
+	KUNIT_EXPECT_EQ(test, charge_test_set(t, start, 75), -EINVAL);
+
+	t->power.has_chls = false;
+	t->power.has_chwa = true;
+	KUNIT_EXPECT_TRUE(test, macsmc_battery_property_is_writeable(&t->psy, end));
+	KUNIT_EXPECT_FALSE(test, macsmc_battery_property_is_writeable(&t->psy, start));
+	KUNIT_EXPECT_EQ(test, charge_test_set(t, start, 75), -EINVAL);
+	KUNIT_EXPECT_EQ(test, t->nops, 0U);
+}
+
+static void macsmc_charge_chwa_rounding_test(struct kunit *test)
+{
+	static const struct {
+		int requested;
+		int end;
+		int start;
+	} cases[] = {
+		{ 0, 80, 75 },
+		{ 80, 80, 75 },
+		{ 90, 80, 75 },
+		{ 91, 100, 100 },
+		{ 95, 100, 100 },
+		{ 100, 100, 100 },
+	};
+	struct macsmc_charge_test *t = test->priv;
+	enum power_supply_property start = POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD;
+	enum power_supply_property end = POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD;
+	unsigned int i;
+	int value;
+
+	t->power.has_chwa = true;
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		t->nops = 0;
+		KUNIT_ASSERT_EQ(test, charge_test_set(t, end, cases[i].requested), 0);
+		charge_test_expect_op(test, t, 0, SMC_KEY(CHWA), true, cases[i].end == 80);
+		KUNIT_ASSERT_EQ(test, charge_test_get(t, end, &value), 0);
+		KUNIT_EXPECT_EQ_MSG(test, value, cases[i].end, "request %d", cases[i].requested);
+		KUNIT_ASSERT_EQ(test, charge_test_get(t, start, &value), 0);
+		KUNIT_EXPECT_EQ_MSG(test, value, cases[i].start, "request %d", cases[i].requested);
+	}
 }
 
 /* The end threshold keeps the force-discharge bit only while there is a limit. */
@@ -1355,6 +1412,8 @@ static struct kunit_case macsmc_charge_test_cases[] = {
 	KUNIT_CASE(macsmc_charge_inflow_on_fault_test),
 	KUNIT_CASE(macsmc_charge_chie_key_info_test),
 	KUNIT_CASE(macsmc_charge_behaviours_test),
+	KUNIT_CASE(macsmc_charge_threshold_access_test),
+	KUNIT_CASE(macsmc_charge_chwa_rounding_test),
 	KUNIT_CASE(macsmc_charge_end_threshold_test),
 	KUNIT_CASE(macsmc_charge_end_threshold_fault_test),
 	KUNIT_CASE(macsmc_charge_auto_discharge_test),

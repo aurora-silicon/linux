@@ -45,6 +45,8 @@ pub(crate) enum Placement {
     At(u64),
     /// Anywhere in this range, at this alignment, followed by an unmapped guard page.
     In(Range<u64>, u64),
+    /// Highest fitting address in this range, at this alignment, followed by an unmapped guard page.
+    InHigh(Range<u64>, u64),
 }
 
 /// A zero-initialized kernel object mapped into a GPU address space and the kernel.
@@ -84,17 +86,27 @@ impl KernelObject {
 
     /// Maps fresh backing into `vm`.
     fn placed(mut self, vm: &mmu::Vm, placement: Placement, prot: mmu::Prot) -> Result<Self> {
+        let site_for = |range: &Range<u64>| {
+            // The pool window of either split; client-private windows end past it.
+            if range.start >= crate::hw::t8140::dynamic::WIDE_LOWER.start
+                && range.end <= crate::hw::t8140::dynamic::WIDE_LOWER.end
+            {
+                super::capacity::Site::LowerVa
+            } else {
+                super::capacity::Site::UpperVa
+            }
+        };
         let mapping = match placement {
             Placement::At(addr) => self.obj.map_at(vm, addr, prot, false)?,
             Placement::In(range, align) => {
-                // The pool window of either split; client-private windows end past it.
-                let site = if range.start >= crate::hw::t8140::dynamic::WIDE_LOWER.start
-                    && range.end <= crate::hw::t8140::dynamic::WIDE_LOWER.end {
-                    super::capacity::Site::LowerVa
-                } else {
-                    super::capacity::Site::UpperVa
-                };
+                let site = site_for(&range);
                 self.obj.map_into_range(vm, range, align, prot, true).map_err(|error| {
+                    if error == ENOSPC { super::capacity::refused(site) } else { error }
+                })?
+            }
+            Placement::InHigh(range, align) => {
+                let site = site_for(&range);
+                self.map_highest(vm, range, align, prot, mmu::UAT_PGSZ).map_err(|error| {
                     if error == ENOSPC { super::capacity::refused(site) } else { error }
                 })?
             }
@@ -246,6 +258,23 @@ impl KernelObject {
             } else { error })
     }
 
+    /// Maps this backing into a dynamically placed kernel alias at the highest fitting hole.
+    pub(crate) fn alias_in_highest(
+        &self,
+        vm: &mmu::Vm,
+        range: Range<u64>,
+        align: u64,
+        prot: mmu::Prot,
+    ) -> Result<mmu::KernelMapping> {
+        self.map_highest(vm, range, align, prot, 0).map_err(|error| {
+            if error == ENOSPC {
+                super::capacity::refused(super::capacity::Site::AliasVa)
+            } else {
+                error
+            }
+        })
+    }
+
     fn alias_in_lowest(
         &self,
         vm: &mmu::Vm,
@@ -255,6 +284,17 @@ impl KernelObject {
         guard_size: usize,
     ) -> Result<mmu::KernelMapping> {
         vm.map_in_range_lowest(&self.obj.gem, 0..self.size, align, range, prot, guard_size)
+    }
+
+    fn map_highest(
+        &self,
+        vm: &mmu::Vm,
+        range: Range<u64>,
+        align: u64,
+        prot: mmu::Prot,
+        guard_size: usize,
+    ) -> Result<mmu::KernelMapping> {
+        vm.map_in_range_highest(&self.obj.gem, 0..self.size, align, range, prot, guard_size)
     }
 
     /// Maps an exact backing subrange, retaining an explicit unmapped guard.
@@ -268,6 +308,19 @@ impl KernelObject {
         guard_size: usize,
     ) -> Result<mmu::KernelMapping> {
         vm.map_in_range_with_guard_size(&self.obj.gem, source, align, range, prot, guard_size)
+    }
+
+    /// Maps an exact backing subrange at the highest fitting hole, retaining an explicit guard.
+    pub(crate) fn map_range_highest(
+        &self,
+        vm: &mmu::Vm,
+        source: Range<usize>,
+        range: Range<u64>,
+        align: u64,
+        prot: mmu::Prot,
+        guard_size: usize,
+    ) -> Result<mmu::KernelMapping> {
+        vm.map_in_range_highest(&self.obj.gem, source, align, range, prot, guard_size)
     }
 
     /// Initializes a typed view before publishing the object to the firmware.
@@ -507,6 +560,8 @@ impl Allocator<'_> {
 
     /// Allocates a canonical low mapping, which can be aliased at the same
     /// address into an execution context without overlapping client objects.
+    /// Small long-lived lower objects pack from the top of the dynamic range
+    /// downward so they never pin freed pool holes near the low end.
     pub(crate) fn lower(
         &self,
         size: usize,
@@ -516,11 +571,63 @@ impl Allocator<'_> {
     ) -> Result<KernelObject> {
         self.object(
             self.uat.kernel_lower_vm(),
-            Placement::In(self.uat.kernel_lower_dynamic_range(), align),
+            Placement::InHigh(self.uat.kernel_lower_dynamic_range(), align),
             size,
             prot,
             cpu,
         )
+    }
+
+    /// Places compute free-list backing in the lower dynamic range, packing
+    /// top-down below the high-end headroom used by small long-lived objects so
+    /// compute pools neither interleave with render pools (`InsertMode::Low`)
+    /// nor trap small permanent objects beneath them. Falls back to the full
+    /// lower dynamic range when the preferred subrange has no fitting hole.
+    pub(crate) fn lower_pool(
+        &self,
+        size: usize,
+        align: u64,
+        prot: mmu::Prot,
+        cpu: CpuMap,
+    ) -> Result<KernelObject> {
+        let mut object = self.backing(size, cpu)?;
+        let full = self.uat.kernel_lower_dynamic_range();
+        let preferred = lower_compute_pool_range(full.clone());
+        let mapping = if preferred.end > preferred.start {
+            match object.map_highest(
+                self.uat.kernel_lower_vm(),
+                preferred,
+                align,
+                prot,
+                mmu::UAT_PGSZ,
+            ) {
+                Ok(mapping) => Some(mapping),
+                Err(error) if error == ENOSPC => None,
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
+        let mapping = match mapping {
+            Some(mapping) => mapping,
+            None => object
+                .map_highest(
+                    self.uat.kernel_lower_vm(),
+                    full,
+                    align,
+                    prot,
+                    mmu::UAT_PGSZ,
+                )
+                .map_err(|error| {
+                    if error == ENOSPC {
+                        super::capacity::refused(super::capacity::Site::LowerVa)
+                    } else {
+                        error
+                    }
+                })?,
+        };
+        object.mapping = Some(mapping);
+        Ok(object)
     }
 
     /// [`Self::lower`] write-combined backing that is not counted as kernel memory: the
@@ -540,8 +647,10 @@ impl Allocator<'_> {
     }
 
     /// Place fresh backing at one address in the canonical and both alias VMs.
-    /// A client may retain mappings after their canonical reservation is freed.
-    /// Retry only address collisions, keeping the same backing throughout.
+    /// Render pools pack lowest-hole-first from the bottom of the lower dynamic
+    /// range so equal-sized pools reuse each other's holes cleanly. A client
+    /// may retain mappings after their canonical reservation is freed; retry
+    /// only address collisions, keeping the same backing throughout.
     pub(crate) fn lower_with_aliases(
         &self,
         size: usize,
@@ -555,21 +664,22 @@ impl Allocator<'_> {
         }
         let mut object = self.backing(size, cpu)?;
         let mut range = self.uat.kernel_lower_dynamic_range();
-        let mut searching = false;
         loop {
-            // Keep ordinary best-fit placement on the uncontended path. A
-            // collision starts a lowest-address search over the whole arena.
-            let mapping = (if searching {
-                object.alias_in_lowest(
-                    self.uat.kernel_lower_vm(), range.clone(), align, prot, mmu::UAT_PGSZ,
+            let mapping = object
+                .alias_in_lowest(
+                    self.uat.kernel_lower_vm(),
+                    range.clone(),
+                    align,
+                    prot,
+                    mmu::UAT_PGSZ,
                 )
-            } else {
-                object.obj.map_into_range(
-                    self.uat.kernel_lower_vm(), range.clone(), align, prot, true,
-                )
-            }).map_err(|error| if error == ENOSPC {
-                crate::g17::capacity::refused(crate::g17::capacity::Site::LowerVa)
-            } else { error })?;
+                .map_err(|error| {
+                    if error == ENOSPC {
+                        crate::g17::capacity::refused(crate::g17::capacity::Site::LowerVa)
+                    } else {
+                        error
+                    }
+                })?;
             let address = mapping.iova();
             let end = address.checked_add(size as u64).ok_or(EOVERFLOW)?;
             // Partial aliases are destroyed before releasing the canonical
@@ -588,11 +698,7 @@ impl Allocator<'_> {
                 }
                 Err((error, index)) if error == ENOSPC && end < range.end => {
                     drop(mapping);
-                    let start = if searching {
-                        address + mmu::UAT_PGSZ as u64
-                    } else {
-                        range.start
-                    };
+                    let start = address + mmu::UAT_PGSZ as u64;
                     // Jump to an actual hole in the VM that refused the alias,
                     // rather than remapping backing at every intervening page.
                     let candidate = object.alias_in_lowest(
@@ -602,11 +708,178 @@ impl Allocator<'_> {
                     } else { error })?;
                     range.start = candidate.iova();
                     drop(candidate);
-                    searching = true;
                 }
                 Err((error, _)) => return Err(error),
             }
         }
+    }
+}
+
+/// Preferred subrange for compute free-list backing inside the lower dynamic
+/// range: leaves a soft high-end headroom (one eighth of the range, capped at
+/// 256 MiB, page-aligned) for small long-lived lower objects (`InsertMode::High`)
+/// so transient compute pools neither interleave with render pools (`Low`) nor
+/// trap permanent QID objects beneath them.
+pub(crate) fn lower_compute_pool_range(range: Range<u64>) -> Range<u64> {
+    const MAX_SMALL_HEADROOM: u64 = 256 * 1024 * 1024;
+    let len = range.end.saturating_sub(range.start);
+    let headroom = (len / 8).min(MAX_SMALL_HEADROOM) & !(mmu::UAT_PGSZ as u64 - 1);
+    range.start..range.end.saturating_sub(headroom)
+}
+
+#[kernel::macros::kunit_tests(asahi_g17_lower_placement)]
+mod lower_placement_tests {
+    use super::*;
+    use kernel::drm::mm;
+
+    #[test]
+    fn compute_pool_range_leaves_page_aligned_headroom() {
+        let narrow = crate::hw::t8140::dynamic::LOWER;
+        let narrow_pref = lower_compute_pool_range(narrow.clone());
+        assert_eq!(narrow_pref.start, narrow.start);
+        assert!(narrow_pref.end < narrow.end);
+        assert_eq!((narrow.end - narrow_pref.end) % mmu::UAT_PGSZ as u64, 0);
+        assert_eq!(narrow.end - narrow_pref.end, (narrow.end - narrow.start) / 8);
+
+        let wide = crate::hw::t8140::dynamic::WIDE_LOWER;
+        let wide_pref = lower_compute_pool_range(wide.clone());
+        assert_eq!(wide_pref.start, wide.start);
+        assert_eq!(wide.end - wide_pref.end, 256 * 1024 * 1024);
+
+        let tiny = 0x1000_0000u64..0x1004_0000u64;
+        let tiny_pref = lower_compute_pool_range(tiny.clone());
+        assert_eq!(tiny_pref.start, tiny.start);
+        assert!(tiny_pref.end <= tiny.end);
+        assert_eq!((tiny.end - tiny_pref.end) % mmu::UAT_PGSZ as u64, 0);
+    }
+
+    #[test]
+    fn segregated_placement_avoids_fragmentation_under_mixed_churn() {
+        let range = crate::hw::t8140::dynamic::LOWER;
+        let align = mmu::UAT_PGSZ as u64;
+        let render_span = super::super::freelist::RENDER_POOL_SPAN;
+        let compute_span = super::super::freelist::pool_span(60);
+        let small_size = 64 * 1024u64;
+        let compute_pref = lower_compute_pool_range(range.clone());
+
+        let mut mm = mm::Allocator::new(range.start, range.end - range.start, ()).unwrap();
+
+        let place_small = |mm: &mut mm::Allocator<(), ()>| {
+            mm.insert_node_in_range((), small_size, align, 0, range.start, range.end, mm::InsertMode::High)
+        };
+        let place_render = |mm: &mut mm::Allocator<(), ()>| {
+            mm.insert_node_in_range((), render_span, align, 0, range.start, range.end, mm::InsertMode::Low)
+        };
+        let place_compute = |mm: &mut mm::Allocator<(), ()>| {
+            mm.insert_node_in_range(
+                (), compute_span, align, 0,
+                compute_pref.start, compute_pref.end, mm::InsertMode::High,
+            ).or_else(|_| {
+                mm.insert_node_in_range(
+                    (), compute_span, align, 0,
+                    range.start, range.end, mm::InsertMode::High,
+                )
+            })
+        };
+
+        // Long-lived desktop render pools and permanent QID objects.
+        let mut desktop = KVec::with_capacity(14, GFP_KERNEL).unwrap();
+        let mut permanent = KVec::with_capacity(96, GFP_KERNEL).unwrap();
+        for _ in 0..14 {
+            desktop.push(place_render(&mut mm).unwrap(), GFP_KERNEL).unwrap();
+        }
+        for _ in 0..32 {
+            permanent.push(place_small(&mut mm).unwrap(), GFP_KERNEL).unwrap();
+        }
+
+        // Churn interleaved render pools, compute pools, and newly created permanent QID objects.
+        let mut renders = KVec::with_capacity(10, GFP_KERNEL).unwrap();
+        let mut computes = KVec::with_capacity(10, GFP_KERNEL).unwrap();
+        for round in 0..20usize {
+            for _ in 0..10 {
+                let c = place_compute(&mut mm).unwrap();
+                let r = place_render(&mut mm).unwrap();
+                // Render pools stay below compute pools; permanent objects stay above both.
+                assert!(r.start() + render_span <= c.start());
+                computes.push(c, GFP_KERNEL).unwrap();
+                renders.push(r, GFP_KERNEL).unwrap();
+            }
+            // Drop half the transient pools and allocate permanent QID objects during the churn.
+            for _ in 0..5 {
+                let _ = renders.pop();
+                let _ = computes.pop();
+            }
+            if round < 16 {
+                let s = place_small(&mut mm).unwrap();
+                assert!(s.start() >= compute_pref.end);
+                permanent.push(s, GFP_KERNEL).unwrap();
+            }
+            renders.clear();
+            computes.clear();
+        }
+
+        // After churn, the entire remaining range between desktop render pools and small objects
+        // can still hold a full wave of render pools with zero fragmentation refusals.
+        let mut wave = KVec::with_capacity(20, GFP_KERNEL).unwrap();
+        for _ in 0..20 {
+            wave.push(place_render(&mut mm).unwrap(), GFP_KERNEL).unwrap();
+        }
+        drop(wave);
+        drop(permanent);
+        drop(desktop);
+    }
+
+    #[test]
+    fn compute_pool_falls_back_into_headroom_when_preferred_subrange_is_full() {
+        let range = crate::hw::t8140::dynamic::LOWER;
+        let align = mmu::UAT_PGSZ as u64;
+        let compute_pref = lower_compute_pool_range(range.clone());
+        let compute_span = super::super::freelist::pool_span(60);
+
+        let mut mm = mm::Allocator::new(range.start, range.end - range.start, ()).unwrap();
+        // Fill the entire preferred subrange with one block.
+        let blocker = mm.insert_node_in_range(
+            (),
+            compute_pref.end - compute_pref.start,
+            align,
+            0,
+            compute_pref.start,
+            compute_pref.end,
+            mm::InsertMode::Low,
+        ).unwrap();
+
+        // Preferred subrange refuses with ENOSPC, full-range fallback succeeds in the headroom.
+        assert!(mm.insert_node_in_range(
+            (), compute_span, align, 0, compute_pref.start, compute_pref.end, mm::InsertMode::High,
+        ).is_err());
+        let fallback = mm.insert_node_in_range(
+            (), compute_span, align, 0, range.start, range.end, mm::InsertMode::High,
+        ).unwrap();
+        assert!(fallback.start() >= compute_pref.end);
+        drop(fallback);
+        drop(blocker);
+    }
+}
+
+#[kernel::macros::kunit_tests(asahi_g17_exposure)]
+mod exposure_tests {
+    use super::*;
+
+    #[test]
+    fn untracked_and_exposed_objects_wait_for_the_fence() {
+        assert!(!never_exposed(None));
+        let exposure = Exposure::new();
+        exposure.expose();
+        assert!(!never_exposed(Some(&exposure)));
+        assert!(!never_exposed(Some(&Exposure::assumed())));
+    }
+
+    #[test]
+    fn an_unexposed_or_withdrawn_object_is_unmapped_at_once() {
+        assert!(never_exposed(Some(&Exposure::new())));
+        let exposure = Exposure::assumed();
+        exposure.withdraw();
+        assert!(never_exposed(Some(&exposure)));
     }
 }
 
@@ -710,9 +983,29 @@ impl Exposure {
         self.0.store(true, Ordering::Release);
     }
 
+    /// For objects whose addresses reach the firmware on paths that do not call
+    /// [`Self::expose`]: dropped uncached, they wait for the control fence as without an
+    /// exposure, unless their owner [withdraws](Self::withdraw) it first.
+    pub(crate) fn assumed() -> Self {
+        Self(AtomicBool::new(true))
+    }
+
+    /// Only for an owner whose objects failed to install before any of their addresses was
+    /// handed to the firmware: nothing the firmware reads names them, so they are unmapped at
+    /// once when dropped instead of waiting for a control record that may not come.
+    pub(crate) fn withdraw(&self) {
+        self.0.store(false, Ordering::Release);
+    }
+
     fn exposed(&self) -> bool {
         self.0.load(Ordering::Acquire)
     }
+}
+
+/// Whether a returned uncached object may be unmapped at once instead of waiting for the
+/// control fence: its owner tracks its exposure, and nothing the firmware reads names it.
+fn never_exposed(exposure: Option<&Exposure>) -> bool {
+    exposure.is_some_and(|exposure| !exposure.exposed())
 }
 
 struct Retained {
@@ -1143,7 +1436,7 @@ impl Pool {
     /// exposed it (`exposure`, see [`Exposure`]) is named by nothing the firmware reads and is
     /// unmapped at once, so that the list grows only with objects the firmware saw.
     fn defer_object(&self, object: KernelObject, exposure: Option<kernel::sync::Arc<Exposure>>) {
-        let unexposed = exposure.as_deref().is_some_and(|exposure| !exposure.exposed());
+        let unexposed = never_exposed(exposure.as_deref());
         let mut inner = self.inner.lock();
         inner.deferred_reserved = inner.deferred_reserved.saturating_sub(1);
         if inner.stopped || unexposed {

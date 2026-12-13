@@ -12,6 +12,7 @@
 #include "t6031.dtsi"
 #include "t6031-dcp.dtsi"
 #include "t603x-j514-j516.dtsi"
+#include "qspi-nvram.dtsi"
 
 / {
 	compatible = "apple,j514c", "apple,t6031", "apple,arm-platform";
@@ -24,6 +25,8 @@
 
 &mtp_mt {
 	firmware-name = "apple/tpmtfw-j514c.bin";
+	/* Palm classes flicker onto fingers for single reports. */
+	apple,palm-debounce;
 };
 
 &mesa {
@@ -176,3 +179,19 @@
 		};
 	};
 };
+
+/* The ASC window ends at its mailbox (sio_mbox, +0x8000), as on T6030 and T6041. */
+&sio {
+	reg = <0x3 0x91c00000 0 0x8000>,
+	      <0x3 0x91850000 0 0x4000>;
+};
+
+/*
+ * The T6031 video decoder snoops the CPU caches. Set here, not in
+ * t6031.dtsi, because the T6034 boards share that file and are untested.
+ */
+&avd {
+	dma-coherent;
+};
+
+#include "macbook-pro-14-lcd-camera-cutout.dtsi"

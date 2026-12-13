@@ -4,22 +4,39 @@
 #include <stdbool.h>
 #include <errno.h>
 #include <stdio.h>
+#define EPROBE_DEFER 517
 
+struct device_node { int dummy; };
 struct device { void *of_node; };
-static bool board = true, compatible = true;
+static struct device_node display_node;
+static bool compatible = true;
 static int links, votes, link_result, vote_result;
 static int display_calls, display_result;
 static bool display_admitted;
-static bool asahi_g15_board(void) { return board; }
 static bool of_device_is_compatible(void *node, const char *name)
 {
 	(void)node;
 	(void)name;
 	return compatible;
 }
-static int apple_drm_t6030_link_device(struct device *dev)
+static struct device_node *of_find_compatible_node(struct device_node *from,
+						   const char *type,
+						   const char *compat)
+{
+	(void)from;
+	(void)type;
+	(void)compat;
+	return &display_node;
+}
+static void of_node_put(struct device_node *np)
+{
+	assert(np == &display_node);
+}
+static int apple_drm_link_device(struct device *dev,
+				 const struct device_node *np)
 {
 	assert(dev->of_node);
+	assert(np == &display_node);
 	display_calls++;
 	display_admitted = display_result == 0;
 	return display_result;
@@ -45,10 +62,6 @@ int main(void)
 {
 	struct device dev = { .of_node = &dev };
 
-	board = false;
-	assert(asahi_g15_pmp_prepare(&dev) == -ENODEV);
-	assert(asahi_g15_pmp_get(&dev) == -ENODEV);
-	board = true;
 	compatible = false;
 	assert(asahi_g15_pmp_prepare(&dev) == -ENODEV);
 	assert(asahi_g15_pmp_get(&dev) == -ENODEV);
@@ -77,5 +90,5 @@ int main(void)
 	vote_result = 0;
 	assert(asahi_g15_pmp_get(&dev) == 0);
 	assert(display_calls == 4 && links == 2 && votes == 3);
-	puts("production PMP bridge: board rejection, display-before-PMP admission, defer, ACK errors and exact AGX vote: PASS");
+	puts("production PMP bridge: GPU compatible rejection, display-before-PMP admission, defer, ACK errors and exact AGX vote: PASS");
 }

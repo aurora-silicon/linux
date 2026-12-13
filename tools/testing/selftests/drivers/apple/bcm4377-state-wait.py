@@ -29,7 +29,7 @@ struct bcm4377_data {
     struct hci_dev *hdev;
     const struct bcm4377_hw *hw;
     char *bar2;
-    bool needs_reset, own_reset, rom_ready, reset_with_pci_lock;
+    bool needs_reset, own_reset, rom_ready, reset_with_pci_lock, unquiesce_pending;
     unsigned bootstage, rti_status;
     struct work_struct power_lost_work;
     bool power_lost_booting;

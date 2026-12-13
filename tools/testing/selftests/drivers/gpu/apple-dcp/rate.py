@@ -1049,6 +1049,8 @@ static void disable_work_sync(struct work_struct *w) { (void)w; }
 #endif
 /* Nor the desktop 26.6 firmware. */
 #define DCP_FIRMWARE_V_26_6_DESKTOP (DCP_FIRMWARE_H17P + 3)
+/* Nor firmware 13.5, which the catalogue helpers name for the panel's VRR range. */
+#define DCP_FIRMWARE_V_13_5 (DCP_FIRMWARE_H17P + 4)
 /* Nor firmware 27, which the catalogue helpers name for its externals' parse flags. */
 #ifndef DCP_FIRMWARE_V_27_0
 #define DCP_FIRMWARE_V_27_0 (DCP_FIRMWARE_H17P + 5)
@@ -1060,7 +1062,7 @@ static void disable_work_sync(struct work_struct *w) { (void)w; }
 #define DIV_ROUND_UP(n,d) (((n)+(d)-1)/(d))
 static void dcp_update_connector_dimensions(struct apple_dcp *d,struct drm_connector *c)
 { (void)c;assert(d->fw_compat != DCP_FIRMWARE_V_26_6_DESKTOP); }
-'''+firmware_lineage(root)+internal_inline(root,'dcp_fw_is_14_7')+r'''/* Off T6030 machines the direct crossbar output is not clocked separately. */
+'''+firmware_lineage(root)+internal_inline(root,'dcp_fw_is_14_7')+internal_inline(root,'dcp_fw_vrr_live')+r'''/* Off T6030 machines the direct crossbar output is not clocked separately. */
 static int __attribute__((unused)) dcp_direct_crossbar_link(struct apple_dcp *d,bool up) { (void)d;(void)up;return 0; }
 '''
     transport = '\n'.join(block(av,marker) for marker in [
@@ -1437,6 +1439,8 @@ u32 lane_count, link_rate;''')
 #define trace_dptxport_call_set_link_rate(...) ((void)0)
 /* Not a T8132 dcpext: its DRM outputs never follow this link. */
 static bool dcp_is_t8132_ext(const struct apple_dcp *d) { (void)d; return false; }
+/* No T8132 dcpext release is outstanding on these links. */
+static bool dcp_t8132_link_report_late(struct apple_dcp *d, const char *what) { (void)d; (void)what; return false; }
 /* The J700 lane policy keys on the external H17P profile, not the AFK v2 codec. */
 static bool dcp_is_external_h17p(struct apple_dcp *d) { return d->hw.iomfb_method_profile==2; }
 struct device;
@@ -1479,7 +1483,7 @@ static int dcp_tunnel_set_rate(struct apple_dcp *d,void *phy,...) {
     struct work_struct external_stop_work,vblank_wq;
     bool external_physically_absent,main_display,typec_crtc_off,external_cable,external_error,external_power_attempted,external_stopped;
     bool external_hotplug_pending,external_hotplug_connected,typec_poweron_hpd;
-    bool ext_relinking,ext_plug_wait,hdmi_crtc_off;
+    bool ext_relinking,ext_plug_wait,hdmi_crtc_off,desktop_external,ext272_pipe_off;
     u64 external_stop_generation,external_rx_generation,external_crtc_generation;
     unsigned swap_watchdog_retrains;int typec_iomfb_hpd_ready,typec_display_ready;''')
     stubs = r'''

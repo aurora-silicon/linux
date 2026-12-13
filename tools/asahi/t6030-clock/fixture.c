@@ -103,9 +103,18 @@ static struct apple_atcphy *phy_get_drvdata(struct phy *p)
 	return p->data;
 }
 static const char *machine = "apple,t6030";
-static bool of_machine_is_compatible(const char *s)
+static __attribute__((unused)) bool of_machine_is_compatible(const char *s)
 {
 	return !strcmp(s, machine);
+}
+/* Production (dcp-fabric.c): the display crossbar blocks of the "machine" here. */
+static __attribute__((unused)) bool dcp_fabric_t6030_xbar(void)
+{
+	return !strcmp(machine, "apple,t6030");
+}
+static __attribute__((unused)) bool dcp_fabric_t6050_xbar(void)
+{
+	return !strcmp(machine, "apple,t6050");
 }
 static int atcphy_restore_after_pd_off(struct apple_atcphy *p)
 {
@@ -184,6 +193,11 @@ static int phy_configure(struct phy *p, union phy_configure_opts *opts)
  * paths must never be taken.
  */
 static bool dcp_is_t8132_ext(const struct apple_dcp *dcp)
+{
+	return false;
+}
+/* Production: any apple,t8132-dcpext, whatever its firmware. None here either. */
+static bool dcp_t8132_ext_hw(const struct apple_dcp *dcp)
 {
 	return false;
 }

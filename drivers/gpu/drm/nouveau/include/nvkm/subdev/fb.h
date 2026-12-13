@@ -187,5 +187,22 @@ struct nvkm_ram_func {
 	int (*calc)(struct nvkm_ram *, u32 freq);
 	int (*prog)(struct nvkm_ram *);
 	void (*tidy)(struct nvkm_ram *);
+
+	void (*fb_active_get)(struct nvkm_ram *ram);
+	void (*fb_active_put)(struct nvkm_ram *ram);
 };
+
+static inline void
+nvkm_ram_fb_active_get(struct nvkm_ram *ram)
+{
+	if (ram && ram->func && ram->func->fb_active_get)
+		ram->func->fb_active_get(ram);
+}
+
+static inline void
+nvkm_ram_fb_active_put(struct nvkm_ram *ram)
+{
+	if (ram && ram->func && ram->func->fb_active_put)
+		ram->func->fb_active_put(ram);
+}
 #endif

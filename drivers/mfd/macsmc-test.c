@@ -588,6 +588,132 @@ static void macsmc_dark_wake_no_policy_test(struct kunit *test)
 	pm_suspend_clear_flags();
 }
 
+static const struct apple_sleep_smc_policy macsmc_test_policy;
+
+/*
+ * With an SMC sleep policy (T6030): an RTC alarm wake whose record still names the USB-C plug
+ * of the wake before it stays a full wake; the SMC alone waking for the plug is still dark.
+ */
+static void macsmc_dark_wake_policy_test(struct kunit *test)
+{
+	struct macsmc_test_context *ctx = test->priv;
+
+	if (!IS_ENABLED(CONFIG_PM_SLEEP) || !IS_ENABLED(CONFIG_APPLE_SOC_SLEEP))
+		kunit_skip(test, "CONFIG_PM_SLEEP or CONFIG_APPLE_SOC_SLEEP disabled");
+
+	macsmc_test_attach_dev(test, ctx);
+	kunit_activate_static_stub(test, apple_smc_ap_power, macsmc_test_ap_power);
+	kunit_activate_static_stub(test, apple_smc_read, macsmc_test_lid_read);
+	kunit_activate_static_stub(test, apple_sleep_wake_smc_only,
+				   macsmc_test_wake_smc_only);
+	/* The policy path checks its writes (waka, pmVC): they answer 0. */
+	ctx->result = 0;
+	ctx->smc.dark_wake_mask = BIT_ULL(42); /* USB-C_plug */
+	ctx->smc.sleep_policy = &macsmc_test_policy;
+
+	/* The PMU's RTC alarm woke the SoC; MBSW still names USB-C_plug: a full wake. */
+	macsmc_test_smc_woke_alone = false;
+	pm_suspend_clear_flags();
+	ctx->record = BIT_ULL(42);
+	apple_smc_sleep_wake(&ctx->smc, false);
+	KUNIT_EXPECT_FALSE(test, pm_dark_wake());
+	KUNIT_EXPECT_EQ(test, ctx->smc.dark_wakes, 0U);
+
+	/* The SMC alone woke it for USB-C_plug: a dark wake. */
+	macsmc_test_smc_woke_alone = true;
+	pm_suspend_clear_flags();
+	apple_smc_sleep_wake(&ctx->smc, false);
+	KUNIT_EXPECT_TRUE(test, pm_dark_wake());
+	KUNIT_EXPECT_EQ(test, ctx->smc.dark_wakes, 1U);
+
+	macsmc_test_smc_woke_alone = false;
+	ctx->smc.sleep_policy = NULL;
+	ctx->smc.dark_wakes = 0;
+	pm_suspend_clear_flags();
+}
+
+/* The platform already collected MBSW. An RTC wake cannot reuse its dark vote. */
+static void macsmc_stale_rtc_record_test(struct kunit *test)
+{
+	struct macsmc_test_context *ctx = test->priv;
+	struct device *dev = macsmc_test_attach_dev(test, ctx);
+	struct apple_smc *smc = &ctx->smc;
+	unsigned int calls;
+
+	if (!IS_ENABLED(CONFIG_PM_SLEEP) || !IS_ENABLED(CONFIG_APPLE_SOC_SLEEP))
+		kunit_skip(test, "CONFIG_PM_SLEEP or CONFIG_APPLE_SOC_SLEEP disabled");
+
+	kunit_activate_static_stub(test, apple_sleep_wake_smc_only,
+				   macsmc_test_wake_smc_only);
+	smc->saved_enabled = true;
+	smc->sleep_policy = &macsmc_test_policy;
+	smc->dark_wake_mask = BIT_ULL(23);
+	smc->wake_record = BIT_ULL(23);
+	smc->saved_wake = true;
+	smc->woken_done = true;
+	smc->woken_mbsw = true;
+	smc->dark_wakes = 1;
+	smc->radio_dark_wakes = 1;
+	macsmc_test_smc_woke_alone = false;
+	pm_suspend_clear_flags();
+	pm_set_suspend_via_firmware();
+	KUNIT_EXPECT_EQ(test, apple_smc_resume_noirq(dev), 0);
+	KUNIT_EXPECT_FALSE(test, pm_dark_wake());
+	KUNIT_EXPECT_FALSE(test, smc->woken_done);
+	KUNIT_EXPECT_FALSE(test, smc->saved_wake);
+	KUNIT_EXPECT_EQ(test, ctx->last_write_key, __SMC_KEY('p', 'm', 'V', 'C'));
+	calls = ctx->calls;
+
+	/* A second resume without a notice cannot borrow the previous scope. */
+	macsmc_test_smc_woke_alone = true;
+	KUNIT_EXPECT_EQ(test, apple_smc_resume_noirq(dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx->calls, calls);
+	KUNIT_EXPECT_FALSE(test, pm_dark_wake());
+	apple_smc_complete(dev);
+	KUNIT_EXPECT_EQ(test, smc->dark_wakes, 0U);
+	KUNIT_EXPECT_EQ(test, smc->radio_dark_wakes, 0U);
+	macsmc_test_smc_woke_alone = false;
+	pm_suspend_clear_flags();
+}
+
+static void macsmc_dark_reentry_abort_test(struct kunit *test)
+{
+	struct macsmc_test_context *ctx = test->priv;
+	struct apple_smc *smc = &ctx->smc;
+	struct device *dev;
+
+	if (!IS_ENABLED(CONFIG_SUSPEND))
+		kunit_skip(test, "CONFIG_SUSPEND disabled");
+
+	dev = macsmc_test_attach_dev(test, ctx);
+	smc->has_wktp = true;
+	for (unsigned int i = 0; i < 2; i++) {
+		pm_suspend_clear_flags();
+		pm_set_dark_wake();
+		smc->wake_silent = true;
+		smc->dark_wakes = 1;
+		apple_smc_complete(dev);
+		apple_smc_pm_notify(&smc->pm_nb, PM_POST_SUSPEND, NULL);
+		KUNIT_EXPECT_TRUE(test, smc->wktp_dark_pending);
+		KUNIT_EXPECT_EQ(test, ctx->calls, i * 3);
+
+		/* Re-entry warned the SMC, then another consumer vetoed it. */
+		pm_suspend_clear_flags();
+		smc->sleep_policy = &macsmc_test_policy;
+		smc->sleep_warned = true;
+		apple_smc_complete(dev);
+		apple_smc_pm_notify(&smc->pm_nb, PM_POST_SUSPEND, NULL);
+		KUNIT_EXPECT_EQ(test, ctx->calls, i * 3 + 3);
+		KUNIT_EXPECT_EQ(test, ctx->seen[i * 3], SMC_KEY(waka));
+		KUNIT_EXPECT_EQ(test, ctx->last_write_key, SMC_KEY(WKTP));
+		KUNIT_EXPECT_EQ(test, ctx->last_write_byte, (u8)SMC_WAKE_TYPE_FULL);
+		KUNIT_EXPECT_FALSE(test, smc->sleep_warned);
+		KUNIT_EXPECT_FALSE(test, smc->wktp_dark_pending);
+		KUNIT_EXPECT_FALSE(test, smc->wake_silent);
+		KUNIT_EXPECT_EQ(test, smc->dark_wakes, 0U);
+	}
+}
+
 static void macsmc_wktp_dark_wake_post_suspend_test(struct kunit *test)
 {
 	struct macsmc_test_context *ctx = test->priv;
@@ -865,6 +991,9 @@ static struct kunit_case macsmc_parser_cases[] = {
 	KUNIT_CASE(macsmc_wktp_dark_wake_test),
 	KUNIT_CASE(macsmc_wktp_dark_wake_post_suspend_test),
 	KUNIT_CASE(macsmc_dark_wake_no_policy_test),
+	KUNIT_CASE(macsmc_dark_wake_policy_test),
+	KUNIT_CASE(macsmc_stale_rtc_record_test),
+	KUNIT_CASE(macsmc_dark_reentry_abort_test),
 	KUNIT_CASE(macsmc_wktp_quarantined_test),
 	KUNIT_CASE(macsmc_saved_late_notice_test),
 	KUNIT_CASE(macsmc_telemetry_only_test),

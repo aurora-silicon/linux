@@ -284,13 +284,11 @@ const fn binding_wire_generation(incarnation: u64) -> u8 {
     }
 }
 
-/// Upper word of an application TTBAT slot. M4 exposes firmware upper mappings only in
-/// context 0; the existing G15 handoff shares them with user contexts.
-const fn application_ttb1(root: u64, asid: usize, map_kernel_to_user: bool) -> u64 {
-    if map_kernel_to_user {
-        root | TTBR_VALID | (asid as u64) << TTBR_ASID_SHIFT
-    } else {
-        0
+/// Upper word of an application TTBAT slot naming the upper `root`, if there is one.
+const fn application_ttb1(root: Option<PhysicalAddr>, asid: usize) -> u64 {
+    match root {
+        Some(root) => tagged_root(root, asid),
+        None => 0,
     }
 }
 
@@ -453,6 +451,34 @@ impl Drop for MappingMutation {
     }
 }
 
+/// Both GPUVM guards hold the VM reservation. Even a concurrent deferred BO
+/// cleanup must acquire it before destroying an unlinked BO (RESV_PROTECTED).
+trait UnmapBatch {
+    fn inner(&mut self) -> &mut VmInner;
+
+    fn with_deferred_tlbi(&mut self, unmap: impl FnOnce(&mut Self) -> Result) -> Result {
+        // Keep cached mapping proofs unavailable until the final barrier, even
+        // when a later callback fails after earlier GPUVAs have been removed.
+        let _mutation = self.inner().mapping_addition();
+        self.inner().deferred_tlbi = Some(KVec::new());
+        let result = unmap(self);
+        self.inner().flush_deferred_tlbi();
+        result
+    }
+}
+
+impl UnmapBatch for gpuvm::GpuVmInnerGuard<'_, VmInner> {
+    fn inner(&mut self) -> &mut VmInner {
+        self
+    }
+}
+
+impl UnmapBatch for gpuvm::UniqueRefGpuVm<VmInner> {
+    fn inner(&mut self) -> &mut VmInner {
+        self.data()
+    }
+}
+
 /// The most bytes of the client-private window one VM has had mapped at a time.
 static CLIENT_PRIVATE_HIGH_WATER: AtomicU64 = AtomicU64::new(0);
 
@@ -504,8 +530,31 @@ struct VmInner {
     /// Firmware-visible shared L2 window mirrored dynamically on kernel mappings.
     #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
     firmware_window: Option<FirmwareWindow>,
-    /// Accumulated TLB invalidation ranges deferred during a batched VM_BIND.
+    /// Accumulated TLB invalidation ranges deferred while the VM reservation is held.
     deferred_tlbi: Option<KVec<(u64, u64)>>,
+}
+
+/// Maximum number of merged ranges before a user-only flush invalidates whole ASIDs.
+const DEFERRED_TLBI_MAX_RANGES: usize = 64;
+
+/// Sorts `ranges` by address and merges overlapping or touching ones in place.
+fn merge_tlbi_ranges(ranges: &mut KVec<(u64, u64)>) {
+    ranges.sort_unstable_by_key(|&(iova, _)| iova);
+    let mut len = 0;
+    for i in 0..ranges.len() {
+        let (iova, size) = ranges[i];
+        if len > 0 {
+            let (start, merged) = ranges[len - 1];
+            let end = start.saturating_add(merged);
+            if iova <= end {
+                ranges[len - 1].1 = end.max(iova.saturating_add(size)) - start;
+                continue;
+            }
+        }
+        ranges[len] = (iova, size);
+        len += 1;
+    }
+    ranges.truncate(len);
 }
 
 /// GPUVA filled from a kernel sparse tile instead of its GEM's first page.
@@ -614,12 +663,24 @@ struct VmBoData {
 /// The lease is dropped only after all aliases have been unmapped and invalidated.
 struct SgSegments {
     segments: KVVec<(DmaAddress, ResourceSize)>,
+    seek_index: pgtable::SegmentSeekIndex,
     _lease: kernel::drm::gem::shmem::SGLease<gem::AsahiObject>,
 }
 
 impl SgSegments {
     fn iter(&self) -> core::slice::Iter<'_, (DmaAddress, ResourceSize)> {
         self.segments.iter()
+    }
+
+    fn slice_for_offset(&mut self, offset: usize) -> (&[(DmaAddress, ResourceSize)], usize) {
+        let (start, local) =
+            self.seek_index
+                .locate(&self.segments, offset, |&(dma_address, dma_len)| {
+                    usize::try_from(dma_len)
+                        .ok()
+                        .map(|len| (dma_address as PhysicalAddr, len))
+                });
+        (&self.segments[start..], local)
     }
 }
 
@@ -882,8 +943,8 @@ impl gpuvm::DriverGpuVm for VmInner {
         }
         // Bind preparation retained the table's backing before taking the VM reservation.
         // Never acquire the object reservation from inside the GPUVM map callback.
-        let segments = op.vm_bo().data().segments.lock();
-        let sgt = segments.as_ref().ok_or(EFAULT)?;
+        let mut segments = op.vm_bo().data().segments.lock();
+        let sgt = (*segments).as_mut().ok_or(EFAULT)?;
         if left > 0 {
             mod_dev_dbg!(
                 self.dev,
@@ -892,11 +953,13 @@ impl gpuvm::DriverGpuVm for VmInner {
                 left,
                 one_page
             );
+            let (slice, local_offset) = sgt.slice_for_offset(offset);
             if let Err(error) = self.page_table.map_segments(
                 map_addr..(map_addr + left as u64),
-                sgt.iter()
+                slice
+                    .iter()
                     .map(|&(dma_address, dma_len)| (dma_address as PhysicalAddr, dma_len as usize)),
-                offset,
+                local_offset,
                 ctx.prot,
                 one_page,
             ) {
@@ -1097,16 +1160,21 @@ impl VmInner {
     /// shared, so discarded writes cannot be read by another VM). The caller
     /// holds the mapping mutation guard.
     fn map_sparse_tile(&mut self, range: Range<u64>, prot: Prot) -> Result {
-        let kind = usize::from(prot != PROT_GPU_SHARED_RO);
-        let tile = match &self.sparse_tiles[kind] {
-            Some(tile) => tile.clone(),
-            None => {
-                let tile = sparse_tile::SparseTile::new()?;
-                self.sparse_tiles[kind] = Some(tile.clone());
-                tile
-            }
-        };
+        let tile = self.sparse_tile(prot)?;
         self.page_table.map_tiled(range, &tile, prot)
+    }
+
+    /// The sparse tile [`Self::map_sparse_tile`] uses for `prot`, allocated if this VM has none.
+    fn sparse_tile(&mut self, prot: Prot) -> Result<Arc<sparse_tile::SparseTile>> {
+        let kind = usize::from(prot != PROT_GPU_SHARED_RO);
+        if let Some(tile) = &self.sparse_tiles[kind] {
+            return Ok(tile.clone());
+        }
+        let tile = sparse_tile::SparseTile::new()?;
+        // Before any leaf names it, so that a GPU that does not snoop reads the zeroes.
+        tile.clean_poc();
+        self.sparse_tiles[kind] = Some(tile.clone());
+        Ok(tile)
     }
 
     /// Remove hardware leaves for one complete user GPUVA without allocating.
@@ -1203,19 +1271,32 @@ impl VmInner {
         self.tlbi_contexts_naming_root(iova, size as usize);
     }
 
-    /// Flush all TLB invalidation ranges accumulated during a batched VM_BIND.
+    /// Flush all TLB invalidation ranges accumulated under the VM reservation. Above
+    /// [`DEFERRED_TLBI_MAX_RANGES`] merged ranges, none of them in the upper half (whose leaves
+    /// may be global), each ASID is invalidated whole instead, as arm64 does above
+    /// `MAX_DVM_OPS`.
     fn flush_deferred_tlbi(&mut self) {
-        let ranges = match self.deferred_tlbi.take() {
+        let mut ranges = match self.deferred_tlbi.take() {
             Some(r) => r,
             None => return,
         };
         if ranges.is_empty() {
             return;
         }
-        if let Some(asid) = self.slot() {
+        merge_tlbi_ranges(&mut ranges);
+        let whole = ranges.len() > DEFERRED_TLBI_MAX_RANGES
+            && ranges.last().is_some_and(|&(iova, size)| {
+                !mem::may_be_global(iova.saturating_add(size).saturating_sub(1) as usize)
+            });
+        let slot = self.slot();
+        if let Some(asid) = slot {
             mem::sync();
-            for &(iova, size) in ranges.iter() {
-                self.tlbi_range(asid as u8, iova, size as usize);
+            if whole {
+                mem::tlbi_asid(asid as u8);
+            } else {
+                for &(iova, size) in ranges.iter() {
+                    self.tlbi_range(asid as u8, iova, size as usize);
+                }
             }
             mem::sync();
         }
@@ -1234,6 +1315,12 @@ impl VmInner {
             let no_peer = self.uat_inner.firmware.is_no_peer();
             for ctx in 0..UAT_NUM_CTX {
                 if contexts & (1 << ctx) != 0 {
+                    if whole {
+                        if slot != Some(ctx as u32) {
+                            mem::tlbi_asid(ctx as u8);
+                        }
+                        continue;
+                    }
                     for &(iova, size) in ranges.iter() {
                         if no_peer {
                             mem::tlbi_range(ctx as u8, iova as usize, size as usize);
@@ -1421,7 +1508,7 @@ impl VmInner {
     /// Install only into the empty range reserved by `map_node`.
     fn map_node_prepared(&mut self, node: &mm::Node<(), KernelMappingInner>, prot: Prot) -> Result {
         let iova = node.start();
-        let segments = node
+        let mut segments = node
             .bo
             .as_ref()
             .ok_or(EINVAL)?
@@ -1430,7 +1517,7 @@ impl VmInner {
             .segments
             .lock();
 
-        if let Some(segments) = &*segments {
+        if let Some(segments) = &mut *segments {
             if node.mapped_size > 0 {
                 mod_dev_dbg!(
                     self.dev,
@@ -1438,12 +1525,13 @@ impl VmInner {
                     iova,
                     node.mapped_size
                 );
+                let (slice, local_offset) = segments.slice_for_offset(node.offset);
                 self.page_table.map_segments(
                     iova..(iova + node.mapped_size as u64),
-                    segments
-                        .iter()
-                        .map(|&(dma_address, dma_len)| (dma_address as PhysicalAddr, dma_len as usize)),
-                    node.offset,
+                    slice.iter().map(|&(dma_address, dma_len)| {
+                        (dma_address as PhysicalAddr, dma_len as usize)
+                    }),
+                    local_offset,
                     prot,
                     false,
                 )?;
@@ -2049,7 +2137,7 @@ impl KernelMapping {
 
     /// Remap a cached mapping as uncached, then synchronously flush that range of VAs from the
     /// coprocessor cache. This is required to safely unmap cached/private mappings.
-    fn remap_uncached_and_flush(&mut self) {
+    fn remap_uncached_and_flush(&mut self) -> Result {
         let mut owner = self.0.owner.lock_inner();
 
         mod_dev_dbg!(
@@ -2063,125 +2151,122 @@ impl KernelMapping {
         // Do not try to unmap the guard page (-1)
         let prot = self.0.prot.as_uncached();
         let _mutation = owner.mapping_mutation();
-        if owner
-            .page_table
-            .reprot_pages(self.iova_range(), prot)
-            .is_err()
-        {
-            dev_err!(
-                owner.dev.as_ref(),
-                "MMU: remap {:#x}:{:#x} failed\n",
-                self.iova(),
-                self.size()
-            );
-        }
+        let remap = owner.page_table.reprot_pages(self.iova_range(), prot);
         mem::sync();
+        remap?;
 
-        // If we don't have (and have never had) a VM slot, just return
-        let slot = match owner.slot() {
-            None => return,
-            Some(slot) => slot,
-        };
-
-        let flush_slot = if owner.is_kernel {
-            // If this is a kernel mapping, always flush on index 64
-            UAT_NUM_CTX as u32
-        } else {
-            // Otherwise, check if this slot is the active one, otherwise return
-            // Also check that we actually own this slot
-            let ttb = owner.ttb() | TTBR_VALID | u64::from(slot) << TTBR_ASID_SHIFT;
-
-            let uat_inner = self.0.uat_inner.lock();
-            uat_inner.handoff_lock();
-            let cur_slot = uat_inner.handoff().current_slot();
-            let ttb_cur = uat_inner.ttbs()[slot as usize].ttb0.load(Ordering::Relaxed);
-            uat_inner.handoff_unlock();
-            if cur_slot == Some(slot) && ttb_cur == ttb {
-                slot
-            } else {
-                return;
-            }
-        };
-
-        // FIXME: There is a race here, though it'll probably never happen in practice.
-        // In theory, it's possible for the ASC to finish using our slot, whatever command
-        // it was processing to complete, the slot to be lost to another context, and the ASC
-        // to begin using it again with a different page table, thus faulting when it gets a
-        // flush request here. In practice, the chance of this happening is probably vanishingly
-        // small, as all 62 other slots would have to be recycled or in use before that slot can
-        // be reused, and the ASC using user contexts at all is very rare.
-
-        // Still, the locking around UAT/Handoff/TTBs should probably be redesigned to better
-        // model the interactions with the firmware and avoid these races.
-        // Possibly TTB changes should be tied to slot locks:
-
-        // Flush:
-        //  - Can early check handoff here (no need to lock).
-        //      If user slot and it doesn't match the active ASC slot,
-        //      we can elide the flush as the ASC guarantees it flushes
-        //      TLBs/caches when it switches context. We just need a
-        //      barrier to ensure ordering.
-        //  - Lock TTB slot
-        //      - If user ctx:
-        //          - Lock handoff AP-side
-        //              - Lock handoff dekker
-        //                  - Check TTB & handoff cur ctx
-        //      - Perform flush if necessary
-        //          - This implies taking the fwring lock
-        //
-        // TTB change:
-        //  - lock TTB slot
-        //      - lock handoff AP-side
-        //          - lock handoff dekker
-        //              change TTB
-
-        // Lock this flush slot, and write the range to it
-        let flush = self.0.uat_inner.lock_flush(flush_slot);
-        let pages = self.size() >> UAT_PGBIT;
-        flush.begin_flush(self.iova(), self.size() as u64);
-        if pages >= 0x10000 {
-            dev_err!(
-                owner.dev.as_ref(),
-                "MMU: Flush too big ({:#x} pages))\n",
-                pages
-            );
-        }
-
-        let cmd = fw::channels::FwCtlMsg {
-            addr: fw::types::U64(self.iova()),
-            unk_8: 0,
-            slot: flush_slot,
-            page_count: pages as u16,
-            unk_12: 2, // ?
+        // A user VM that has never held a slot cannot have cached ASC accesses.
+        let Some(slot) = owner.slot() else {
+            return Ok(());
         };
 
         let dev = owner.dev.clone();
-        let guard = dev.registration_guard().expect("Device is not registered!");
+        let pages = self.size() >> UAT_PGBIT;
+        dispatch_handoff_flush(
+            dev.registration_guard(),
+            || {
+                let flush_slot = if owner.is_kernel {
+                    // If this is a kernel mapping, always flush on index 64
+                    UAT_NUM_CTX as u32
+                } else {
+                    // Otherwise, check if this slot is the active one, otherwise return
+                    // Also check that we actually own this slot
+                    let ttb = owner.ttb() | TTBR_VALID | u64::from(slot) << TTBR_ASID_SHIFT;
 
-        // Tell the firmware to do a cache flush
-        guard.registration_data_with(|reg_data| {
-            let ret = match reg_data.gpu.manager() {
-                Some(gpu) => gpu.fwctl(cmd),
-                None => Err(ENODEV),
-            };
-            if let Err(e) = ret {
-                dev_err!(
-                    owner.dev.as_ref(),
-                    "MMU: ASC cache flush {:#x}:{:#x} failed (err: {:?})\n",
-                    self.iova(),
-                    self.size(),
-                    e
-                );
-            }
-        });
+                    let uat_inner = self.0.uat_inner.lock();
+                    uat_inner.handoff_lock();
+                    let cur_slot = uat_inner.handoff().current_slot();
+                    let ttb_cur = uat_inner.ttbs()[slot as usize].ttb0.load(Ordering::Relaxed);
+                    uat_inner.handoff_unlock();
+                    if cur_slot == Some(slot) && ttb_cur == ttb {
+                        slot
+                    } else {
+                        // A context switch already flushed this VM's cache.
+                        return Ok(None);
+                    }
+                };
 
-        // Finish the flush
-        flush.end_flush();
+                // FIXME: There is a race here, though it'll probably never happen in practice.
+                // In theory, it's possible for the ASC to finish using our slot, whatever command
+                // it was processing to complete, the slot to be lost to another context, and the
+                // ASC to begin using it again with a different page table, thus faulting when it
+                // gets a flush request here. In practice, the chance of this happening is probably
+                // vanishingly small, as all 62 other slots would have to be recycled or in use
+                // before that slot can be reused, and the ASC using user contexts at all is very
+                // rare.
 
-        // Slot is unlocked here
+                // Still, the locking around UAT/Handoff/TTBs should probably be redesigned to
+                // better model the interactions with the firmware and avoid these races.
+                // Possibly TTB changes should be tied to slot locks:
+
+                // Flush:
+                //  - Can early check handoff here (no need to lock).
+                //      If user slot and it doesn't match the active ASC slot,
+                //      we can elide the flush as the ASC guarantees it flushes
+                //      TLBs/caches when it switches context. We just need a
+                //      barrier to ensure ordering.
+                //  - Lock TTB slot
+                //      - If user ctx:
+                //          - Lock handoff AP-side
+                //              - Lock handoff dekker
+                //                  - Check TTB & handoff cur ctx
+                //      - Perform flush if necessary
+                //          - This implies taking the fwring lock
+                //
+                // TTB change:
+                //  - lock TTB slot
+                //      - lock handoff AP-side
+                //          - lock handoff dekker
+                //              change TTB
+
+                // A truncated range would leave some of the backing cached.
+                let page_count = u16::try_from(pages).map_err(|_| EOVERFLOW)?;
+                let flush = self.0.uat_inner.lock_flush(flush_slot);
+                flush.begin_flush(self.iova(), self.size() as u64)?;
+                Ok(Some((flush_slot, page_count, flush)))
+            },
+            |guard, (flush_slot, page_count, _)| {
+                let cmd = fw::channels::FwCtlMsg {
+                    addr: fw::types::U64(self.iova()),
+                    unk_8: 0,
+                    slot: *flush_slot,
+                    page_count: *page_count,
+                    unk_12: 2, // ?
+                };
+
+                guard.registration_data_with(|data| data.gpu.manager().ok_or(ENODEV)?.fwctl(cmd))
+            },
+            |(_, _, flush)| flush.end_flush(),
+        )
     }
 }
 no_debug!(KernelMapping);
+
+/// Return success only if the mapping can be unmapped. An inactive slot needs no
+/// command, but loss of registration gives no evidence that the ASC has stopped.
+fn dispatch_handoff_flush<G, F, B, C, E>(
+    guard: Option<G>,
+    begin_flush: B,
+    fwctl: C,
+    end_flush: E,
+) -> Result
+where
+    B: FnOnce() -> Result<Option<F>>,
+    C: FnOnce(&G, &F) -> Result,
+    E: FnOnce(F) -> Result,
+{
+    let guard = guard.ok_or(ENODEV)?;
+    let Some(flush) = begin_flush()? else {
+        return Ok(());
+    };
+
+    // Check the slot even after a transport error and keep the registration
+    // guard until the slot lock has been released.
+    let sent = fwctl(&guard, &flush);
+    let completed = end_flush(flush);
+    drop(guard);
+    sent.and(completed)
+}
 
 impl Drop for KernelMapping {
     fn drop(&mut self) {
@@ -2227,7 +2312,18 @@ impl Drop for KernelMapping {
                 self.iova(),
                 self.size()
             );
-            self.remap_uncached_and_flush();
+            if let Err(error) = self.remap_uncached_and_flush() {
+                // Unbind and failed probe can both leave the ASC running without
+                // a DRM registration. Keep the ManuallyDrop node, its VA, VM
+                // and GEM pin together until reboot if invalidation is uncertain.
+                pr_err!(
+                    "MMU: retaining cached handoff mapping {:#x}+{:#x} until reboot ({:?})\n",
+                    self.iova(),
+                    self.size(),
+                    error
+                );
+                return;
+            }
         }
         // T8152 (module 1134): downgrade the PTEs to uncached before the unmap. The firmware
         // cache flush is never armed for this firmware, so no flush request follows.
@@ -2308,8 +2404,8 @@ impl Drop for KernelMapping {
             private.fetch_sub(self.0.mapped_size as u64, Ordering::Relaxed);
         }
         // SAFETY: Every normal path reaches this exactly once, after all GPUVM locks have
-        // been released. Uncertain M4 paths, and a live leaf after unmap, return earlier
-        // and retain the node and its pins.
+        // been released. Uncertain handoff or M4 paths and a live leaf after
+        // unmap return earlier and retain the node and its pins.
         unsafe { ManuallyDrop::drop(&mut self.0) };
     }
 }
@@ -2338,6 +2434,11 @@ struct UatShared {
     /// Kernel root of the secondary firmware instance, if there is one.
     secondary_ttb1: Option<PhysicalAddr>,
     map_kernel_to_user: bool,
+    /// Empty upper root of the application contexts of an adopted M4 handoff, which exposes the
+    /// firmware upper root only in context 0. With no upper root at all, soft faults do not
+    /// drop a shader access to an upper address, and the firmware never finishes recovering
+    /// from a write there.
+    user_upper: Option<UatPageTable>,
     handoff_rgn: UatRegion,
     ttbs_rgn: UatRegion,
     clean_poc: bool,
@@ -2345,6 +2446,14 @@ struct UatShared {
 }
 
 impl UatShared {
+    /// Upper root of the application contexts.
+    fn application_upper(&self) -> Option<PhysicalAddr> {
+        if self.map_kernel_to_user {
+            return Some(self.kernel_ttb1);
+        }
+        self.user_upper.as_ref().map(UatPageTable::ttb)
+    }
+
     /// Context fences with every held context waiting indefinitely.
     fn effective_fences(&self) -> [u64; UAT_NUM_CTX] {
         let mut fences = self.context_fences;
@@ -2439,7 +2548,7 @@ unsafe impl Send for UatShared {}
 #[pin_data]
 struct UatInner {
     firmware: UatFirmware,
-    /// The stopped J713 handoff: bounded full-barrier PPL and upper words zero in users.
+    /// The stopped J713 handoff: bounded full-barrier PPL and no firmware upper root in users.
     m4_adopted: bool,
     /// An uncertain mapping/root is retained; future M4 allocation and publication fail.
     failed: AtomicBool,
@@ -2700,28 +2809,29 @@ unsafe impl Send for HandoffFlush {}
 
 impl HandoffFlush {
     /// Set up a flush operation for the coprocessor
-    fn begin_flush(&self, start: u64, size: u64) {
+    fn begin_flush(&self, start: u64, size: u64) -> Result {
         // SAFETY: Per the type invariant, this is safe
         let flush = unsafe { self.0.as_ref().unwrap() };
 
-        let state = flush.state.load(Ordering::Relaxed);
-        if state != 0 {
-            pr_err!("Handoff: expected flush state 0, got {}\n", state);
+        // A late completion must never acknowledge a different range.
+        if flush.state.load(Ordering::Relaxed) != 0 {
+            return Err(EBUSY);
         }
         flush.addr.store(start, Ordering::Relaxed);
         flush.size.store(size, Ordering::Relaxed);
         flush.state.store(1, Ordering::Relaxed);
+        Ok(())
     }
 
-    /// Complete a flush operation for the coprocessor
-    fn end_flush(&self) {
+    /// Only an acknowledged flush makes the slot reusable.
+    fn end_flush(&self) -> Result {
         // SAFETY: Per the type invariant, this is safe
         let flush = unsafe { self.0.as_ref().unwrap() };
-        let state = flush.state.load(Ordering::Relaxed);
-        if state != 2 {
-            pr_err!("Handoff: expected flush state 2, got {}\n", state);
+        if flush.state.load(Ordering::Relaxed) != 2 {
+            return Err(EIO);
         }
         flush.state.store(0, Ordering::Relaxed);
+        Ok(())
     }
 }
 
@@ -2736,6 +2846,7 @@ fn prefetch_sgt_segments(dev: &device::Device<Bound>, gem: &gem::Object) -> Resu
 
     Ok(SgSegments {
         segments,
+        seek_index: pgtable::SegmentSeekIndex::new(),
         _lease: sgt.into_lease(),
     })
 }
@@ -3245,6 +3356,27 @@ impl Vm {
         )
     }
 
+    /// Highest-address placement, packing from the top of `range` downward.
+    pub(crate) fn map_in_range_highest(
+        &self,
+        gem: &gem::Object,
+        object_range: Range<usize>,
+        alignment: u64,
+        range: Range<u64>,
+        prot: Prot,
+        guard_size: usize,
+    ) -> Result<KernelMapping> {
+        self.map_in_range_with_mode(
+            gem,
+            object_range,
+            alignment,
+            range,
+            prot,
+            guard_size,
+            mm::InsertMode::High,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn map_in_range_with_mode(
         &self,
@@ -3450,6 +3582,100 @@ impl Vm {
         }
         ret?;
         Ok(KernelMapping(ManuallyDrop::new(node)))
+    }
+
+    /// Maps each `(addr, size, gem, prot)` of `maps` as [`Self::map_at`] without a guard does,
+    /// under one residency entry, one device-binding lease and one exec lock. On failure the
+    /// mappings made so far are dropped after the exec lock is released.
+    #[cfg(any(CONFIG_DRM_ASAHI_G15, CONFIG_DRM_ASAHI_G16))]
+    pub(crate) fn map_at_many(
+        &self,
+        maps: &[(u64, usize, &gem::Object, Prot)],
+    ) -> Result<KVec<KernelMapping>> {
+        let _residency = self.enter_residency()?;
+        let mut leases = KVec::with_capacity(maps.len(), GFP_KERNEL)?;
+        let mut bos = KVec::with_capacity(maps.len(), GFP_KERNEL)?;
+        {
+            // End the bound-device lease before entering firmware/GPUVM waits.
+            let binding = self.device_binding.enter()?;
+            let dev = binding.device();
+            for &(_, _, gem, _) in maps {
+                let lease = crate::gem::held_sg_table(gem, dev)?.into_lease();
+                let bo = self.gpuvm.obtain(
+                    gem,
+                    pin_init!(VmBoData {
+                        newest_bind: AtomicU64::new(0),
+                        segments <- new_mutex!(None),
+                    }),
+                )?;
+                // Owned with its deferred cleanup from here: an error drains it after the
+                // binding ends (`bos` outlives this scope) and while the GPUVM is still held.
+                bos.push(MappingBo::new(bo, self.gpuvm.clone()), GFP_KERNEL)?;
+                prepare_sgt_segments(dev, gem, bos[bos.len() - 1].get()?, &lease)?;
+                leases.push(lease, GFP_KERNEL)?;
+            }
+        }
+
+        let mut mappings = KVec::with_capacity(maps.len(), GFP_KERNEL)?;
+        // Declared before the exec lock: every reservation-locking destructor runs after it.
+        let mut bos = bos.into_iter();
+        let mut spare_bo = None;
+        let mut failed_node = None;
+        // SAFETY: no other UniqRefGpuVm exists so `GpuVm::exec_lock()` is safe
+        let mut vm_exec = unsafe {
+            self.gpuvm.exec_lock_vm(None, false).inspect_err(|_| {
+                dev_err!(self.dev, "map_at_many(): Failed to exec_lock gpuvm\n");
+            })?
+        };
+        let inner = vm_exec.unique_gpuvm.data();
+        let mut ret = Ok(());
+        for (&(addr, size, gem, prot), bo) in maps.iter().zip(&mut bos) {
+            let mut vm_bo = Some(bo);
+            let uat_inner = inner.uat_inner.clone();
+            let result = inner.mm.reserve_node(
+                KernelMappingInner {
+                    owner: self.gpuvm.clone(),
+                    uat_inner,
+                    prot,
+                    bo: None,
+                    _gem: None,
+                    offset: 0,
+                    mapped_size: size,
+                    private: None,
+                },
+                addr,
+                size as u64,
+                0,
+            );
+            let mut node = match result {
+                Ok(node) => node,
+                Err(error) => {
+                    spare_bo = vm_bo;
+                    ret = Err(error);
+                    break;
+                }
+            };
+            {
+                let payload = node.as_mut().inner_mut();
+                payload.bo = vm_bo.take();
+                payload._gem = Some(gem::KernelMappingPin::new(gem));
+            }
+            if let Err(error) = inner.map_node(&node, prot) {
+                if inner.uat_inner.m4_adopted && inner.uat_inner.failed.load(Ordering::Acquire) {
+                    core::mem::forget(node);
+                } else {
+                    failed_node = Some(node);
+                }
+                ret = Err(error);
+                break;
+            }
+            // One slot per entry of `maps` is reserved: this cannot fail.
+            let _ = mappings.push_within_capacity(KernelMapping(ManuallyDrop::new(node)));
+        }
+        core::mem::drop(vm_exec);
+        drop((spare_bo, failed_node));
+        ret?;
+        Ok(mappings)
     }
 
     /// Map a range of a GEM object into this Vm using GPUVM.
@@ -3665,8 +3891,11 @@ impl Vm {
         self.unmap_range_commit(dev, iova, size, true)
     }
 
-    fn unmap_prepared_cleanup(&self, unmap: &mut bind::PreparedUserUnmap) -> Result {
-        let mut inner = self.gpuvm.lock_inner();
+    fn unmap_prepared_locked(
+        &self,
+        inner: &mut gpuvm::GpuVmInnerGuard<'_, VmInner>,
+        unmap: &mut bind::PreparedUserUnmap,
+    ) -> Result {
         let mut ctx = StepContext::new(None, Prot::default(), &mut unmap.resources)?;
         // SAFETY: step_unmap/step_remap modify this VM's translations and
         // immediate GPUVA metadata only, using the retained split nodes. They
@@ -3675,8 +3904,6 @@ impl Vm {
         if result.is_ok() {
             self.untrack_shared_range(unmap.iova, unmap.size);
         }
-        drop(inner);
-        self.bo_deferred_cleanup();
         result
     }
 
@@ -3729,7 +3956,9 @@ impl Vm {
 
         if let Some(bo) = vm_exec.unique_gpuvm.find_bo(gem) {
             mod_dev_dbg!(self.dev, "MMU: bo_unmap\n");
-            let result = vm_exec.unique_gpuvm.bo_unmap(&mut ctx, &bo);
+            let result = vm_exec
+                .unique_gpuvm
+                .with_deferred_tlbi(|vm| vm.bo_unmap(&mut ctx, &bo));
             if result.is_ok() {
                 // The close callback or deferred object list retains this GEM,
                 // so clearing its candidate cannot release its final reference.
@@ -3779,7 +4008,9 @@ impl Vm {
         }
 
         mod_dev_dbg!(self.dev, "MMU: deferred bo_unmap\n");
-        let result = vm_exec.unique_gpuvm.bo_unmap(&mut ctx, &bo);
+        let result = vm_exec
+            .unique_gpuvm
+            .with_deferred_tlbi(|vm| vm.bo_unmap(&mut ctx, &bo));
         if result.is_ok() {
             self.untrack_shared_object_before(gem, sequence);
         }
@@ -3796,11 +4027,13 @@ impl Vm {
     /// walking the VM without allocating. This is also the ENOMEM fallback.
     fn drop_mappings_filtered(&self, gem: &gem::Object, sequence: u64) -> Result {
         let mut inner = self.gpuvm.lock_inner();
-        let result = inner.unmap_object_where(
-            gem,
-            |va| va.data().bind_sequence <= sequence,
-            VmInner::unmap_gpuva,
-        );
+        let result = inner.with_deferred_tlbi(|inner| {
+            inner.unmap_object_where(
+                gem,
+                |va| va.data().bind_sequence <= sequence,
+                VmInner::unmap_gpuva,
+            )
+        });
         if result.is_ok() {
             self.untrack_shared_object_before(gem, sequence);
         }
@@ -3813,7 +4046,8 @@ impl Vm {
     /// accepted object cleanup just because an exec or operation list failed.
     fn drop_mappings_low_memory(&self, gem: &gem::Object) -> Result {
         let mut inner = self.gpuvm.lock_inner();
-        let result = inner.unmap_object(gem, VmInner::unmap_gpuva);
+        let result =
+            inner.with_deferred_tlbi(|inner| inner.unmap_object(gem, VmInner::unmap_gpuva));
         if result.is_ok() {
             self.untrack_shared_object(gem);
         }
@@ -4042,7 +4276,8 @@ impl Uat {
 
     /// Creates the same owned-RAM adopted UAT, choosing whether application contexts also
     /// name the firmware upper root. M4 qualifies only context 0 for firmware-upper access;
-    /// its application TTBAT upper words stay zero. G15 preserves its existing shared upper.
+    /// its application contexts name an empty upper root. G15 preserves its existing shared
+    /// upper.
     #[cfg(CONFIG_DRM_ASAHI_G16)]
     pub(crate) fn new_adopted_with_user_upper(
         dev: &driver::AsahiDrmDevice,
@@ -4082,6 +4317,16 @@ impl Uat {
         // address, and the region is at least large enough per the check above.
         let handoff = unsafe { &handoff_rgn.map.ptr().cast::<Handoff>().as_ref().unwrap() };
 
+        // Only the M4 backend gives its contexts the empty root: the M3 runtime, whose regions
+        // may be reserved RAM, has not been tested with one.
+        let user_upper = if map_kernel_to_user || reserved_ram {
+            None
+        } else {
+            let mut root = UatPageTable::new(geometry.ias, geometry.oas)?;
+            root.enable_clean_poc()?;
+            Some(root)
+        };
+
         let inner = Arc::pin_init(
             try_pin_init!(UatInner {
                 firmware: UatFirmware::Handoff,
@@ -4111,6 +4356,7 @@ impl Uat {
                         owned_user_roots: [0; UAT_NUM_CTX],
                         secondary_ttb1: None,
                         map_kernel_to_user,
+                        user_upper,
                         handoff_rgn,
                         ttbs_rgn,
                         clean_poc: true,
@@ -4359,8 +4605,7 @@ impl Uat {
                     previous
                 };
 
-                let ttb1 =
-                    application_ttb1(uat_inner.kernel_ttb1, idx, uat_inner.map_kernel_to_user);
+                let ttb1 = application_ttb1(uat_inner.application_upper(), idx);
 
                 let ttbs = uat_inner.ttbs();
                 if uat_inner.handoff().current_slot() == Some(idx as u32) {
@@ -4415,8 +4660,14 @@ impl Uat {
             return Err(EIO);
         }
         for (index, table) in ttbs.iter().enumerate().skip(UAT_USER_CTX_START) {
-            if table.ttb0.load(Ordering::Acquire) != inner.owned_user_roots[index]
-                || table.ttb1.load(Ordering::Acquire) != 0
+            let lower = inner.owned_user_roots[index];
+            let upper = if lower == 0 {
+                0
+            } else {
+                application_ttb1(inner.application_upper(), index)
+            };
+            if table.ttb0.load(Ordering::Acquire) != lower
+                || table.ttb1.load(Ordering::Acquire) != upper
             {
                 return Err(EIO);
             }
@@ -4982,6 +5233,7 @@ impl Uat {
                         owned_user_roots: [0; UAT_NUM_CTX],
                         secondary_ttb1: None,
                         map_kernel_to_user: false,
+                        user_upper: None,
                         handoff_rgn,
                         ttbs_rgn,
                         clean_poc: shared_quirks.clean_tables,
@@ -5722,5 +5974,179 @@ mod gpuva_charge_tests {
         assert_eq!(GPUVA_UNMAP.user_committed.load(Ordering::Relaxed), 0);
         assert_eq!(GPUVA_UNMAP.user_resident.load(Ordering::Relaxed), 0);
         Ok(())
+    }
+}
+
+#[kernel::macros::kunit_tests(asahi_mmu_flush_teardown)]
+mod flush_teardown_tests {
+    use super::*;
+
+    #[test]
+    fn unregistered_teardown_refuses_unmap_without_arming_slot() {
+        let info = FlushInfo {
+            state: AtomicU64::new(0),
+            addr: AtomicU64::new(0),
+            size: AtomicU64::new(0),
+        };
+        let handoff_flush = HandoffFlush(core::ptr::from_ref(&info));
+        let begin_calls = AtomicU32::new(0);
+        let fwctl_calls = AtomicU32::new(0);
+        let end_calls = AtomicU32::new(0);
+
+        let result = dispatch_handoff_flush::<u32, _, _, _, _>(
+            None,
+            || {
+                begin_calls.fetch_add(1, Ordering::Relaxed);
+                handoff_flush.begin_flush(0x1000_0000, 0x4000)?;
+                Ok(Some((UAT_NUM_CTX as u32, handoff_flush)))
+            },
+            |_, _| {
+                fwctl_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+            |(_, flush)| {
+                end_calls.fetch_add(1, Ordering::Relaxed);
+                flush.end_flush()
+            },
+        );
+
+        assert_eq!(result, Err(ENODEV));
+        assert_eq!(begin_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(fwctl_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(end_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(info.state.load(Ordering::Relaxed), 0);
+        assert_eq!(info.addr.load(Ordering::Relaxed), 0);
+        assert_eq!(info.size.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn registered_flush_runs_begin_fwctl_end_in_order() {
+        let info = FlushInfo {
+            state: AtomicU64::new(0),
+            addr: AtomicU64::new(0),
+            size: AtomicU64::new(0),
+        };
+        let handoff_flush = HandoffFlush(core::ptr::from_ref(&info));
+        let step = AtomicU32::new(0);
+        let events = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
+
+        let result = dispatch_handoff_flush(
+            Some(0x5au32),
+            || {
+                let idx = step.fetch_add(1, Ordering::Relaxed) as usize;
+                events[idx].store(1, Ordering::Relaxed);
+                handoff_flush.begin_flush(0x2000_0000, 0x8000)?;
+                assert_eq!(info.state.load(Ordering::Relaxed), 1);
+                assert_eq!(info.addr.load(Ordering::Relaxed), 0x2000_0000);
+                assert_eq!(info.size.load(Ordering::Relaxed), 0x8000);
+                Ok(Some((UAT_NUM_CTX as u32, handoff_flush)))
+            },
+            |guard, (slot, _)| {
+                let idx = step.fetch_add(1, Ordering::Relaxed) as usize;
+                events[idx].store(2, Ordering::Relaxed);
+                assert_eq!(*guard, 0x5a);
+                assert_eq!(*slot, UAT_NUM_CTX as u32);
+                assert_eq!(info.state.load(Ordering::Relaxed), 1);
+                info.state.store(2, Ordering::Relaxed);
+                Ok(())
+            },
+            |(_, flush)| {
+                let idx = step.fetch_add(1, Ordering::Relaxed) as usize;
+                events[idx].store(3, Ordering::Relaxed);
+                assert_eq!(info.state.load(Ordering::Relaxed), 2);
+                flush.end_flush()?;
+                assert_eq!(info.state.load(Ordering::Relaxed), 0);
+                Ok(())
+            },
+        );
+
+        assert_eq!(result, Ok(()));
+        assert_eq!(step.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            [
+                events[0].load(Ordering::Relaxed),
+                events[1].load(Ordering::Relaxed),
+                events[2].load(Ordering::Relaxed),
+            ],
+            [1, 2, 3]
+        );
+        assert_eq!(info.state.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn registered_inactive_slot_skips_fwctl_and_end_flush() {
+        let begin_calls = AtomicU32::new(0);
+        let fwctl_calls = AtomicU32::new(0);
+        let end_calls = AtomicU32::new(0);
+
+        let result = dispatch_handoff_flush(
+            Some(0x5au32),
+            || -> Result<Option<()>> {
+                begin_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(None)
+            },
+            |_, _| {
+                fwctl_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+            |_| {
+                end_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+        );
+
+        assert_eq!(result, Ok(()));
+        assert_eq!(begin_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(fwctl_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(end_calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn incomplete_flush_refuses_unmap_and_slot_reuse() {
+        let info = FlushInfo {
+            state: AtomicU64::new(0),
+            addr: AtomicU64::new(0),
+            size: AtomicU64::new(0),
+        };
+        let slot = HandoffFlush(core::ptr::from_ref(&info));
+        let result = dispatch_handoff_flush(
+            Some(()),
+            || {
+                slot.begin_flush(0x1000_0000, 0x4000)?;
+                Ok(Some(&slot))
+            },
+            |_, _| Ok(()),
+            HandoffFlush::end_flush,
+        );
+
+        assert_eq!(result, Err(EIO));
+        assert_eq!(slot.begin_flush(0x2000_0000, 0x8000), Err(EBUSY));
+        assert_eq!(info.addr.load(Ordering::Relaxed), 0x1000_0000);
+        assert_eq!(info.size.load(Ordering::Relaxed), 0x4000);
+    }
+
+    #[test]
+    fn transport_error_refuses_unmap_even_with_ack() {
+        let info = FlushInfo {
+            state: AtomicU64::new(0),
+            addr: AtomicU64::new(0),
+            size: AtomicU64::new(0),
+        };
+        let slot = HandoffFlush(core::ptr::from_ref(&info));
+        let result = dispatch_handoff_flush(
+            Some(()),
+            || {
+                slot.begin_flush(0x1000_0000, 0x4000)?;
+                Ok(Some(slot))
+            },
+            |_, _| {
+                info.state.store(2, Ordering::Relaxed);
+                Err(ENODEV)
+            },
+            |slot| slot.end_flush(),
+        );
+
+        assert_eq!(result, Err(ENODEV));
+        assert_eq!(info.state.load(Ordering::Relaxed), 0);
     }
 }

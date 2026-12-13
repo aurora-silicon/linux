@@ -26,7 +26,7 @@ struct centauri {
 	void __iomem *bar;
 	resource_size_t size;
 	u32 stage_offset;
-	struct dentry *debug, *crash_file, *crash_saved_file;
+	struct dentry *debug, *boot_file, *crash_file, *crash_saved_file;
 	/* The crash region and the firmware log as a restart found them, kept for debugfs */
 	void *crash_saved, *log_saved;
 	u32 crash_saved_len, log_saved_len;
@@ -113,6 +113,7 @@ int centauri_start_ipc(struct centauri *c);
 void centauri_save_crash(struct centauri *c);
 bool centauri_beta_running(struct centauri *c);
 bool centauri_stop_dma(struct pci_dev *pdev);
+void centauri_sync_irqs(struct centauri *c);
 bool centauri_stop_ipc(struct centauri *c);
 void centauri_free_ipc(struct centauri *c);
 int centauri_alpha_resources(struct centauri *c, struct cen_alpha_resources *resources);

@@ -55,7 +55,6 @@ use kernel::uaccess::{
 use kernel::{
     dma_fence,
     drm,
-    io::Io,
     uapi,
     xarray, //
 };
@@ -1085,13 +1084,8 @@ impl File {
             file_id,
             id
         );
+        // Already zero: shmem zero-fills every new page.
         let mut dummy_obj = gem::new_kernel_object(device, 0x4000)?;
-        // TODO: aren't new GEM shmem object zero initialized?
-        let obj_size = dummy_obj.size();
-        let vmap = dummy_obj.vmap()?;
-        for off in 0..obj_size {
-            vmap.try_write8(0x0, off)?;
-        }
         let dummy_mapping = dummy_obj.map_at(
             &vm,
             gpu.unknown_page(),
@@ -1240,13 +1234,17 @@ impl File {
 
     /// Whether this GPU takes objects over user memory (DRM_IOCTL_ASAHI_GEM_USERPTR).
     ///
-    /// The bindings of G16 and G17 user VMs are the ones that admit such an object's pages. They
-    /// are GPU-only page-table entries (`mmu::PROT_GPU_SHARED_*`), and the GPU's accesses through
-    /// those are coherent with the CPU caches, as they are for the cacheable CPU mappings of
-    /// ordinary objects (DRM_ASAHI_GEM_WRITEBACK): see `gem::new_user_memory_object()`.
+    /// The bindings of G16, G17 and G18 user VMs are the ones that admit such an object's pages.
+    /// They are GPU-only page-table entries (`mmu::PROT_GPU_SHARED_*`), and the GPU's accesses
+    /// through those are coherent with the CPU caches, as they are for the cacheable CPU mappings
+    /// of ordinary objects (DRM_ASAHI_GEM_WRITEBACK): see `gem::new_user_memory_object()`.
     fn supports_user_memory(reg_data: &driver::AsahiDrmRegistrationData<'_>) -> bool {
         #[cfg(CONFIG_DRM_ASAHI_G16)]
         if reg_data.gpu.as_any().is::<crate::g16::Gpu>() {
+            return true;
+        }
+        #[cfg(CONFIG_DRM_ASAHI_G18)]
+        if reg_data.gpu.as_any().is::<crate::g18::drm::G18DrmGpu>() {
             return true;
         }
         reg_data.gpu.as_any().is::<crate::g17::Gpu>()
@@ -1445,7 +1443,7 @@ impl File {
         }
 
         if reg_data.gpu.as_any().is::<crate::g17::Gpu>() || reg_data.gpu.tracked_submission() {
-            return Self::vm_bind_g17(data, file);
+            return Self::vm_bind_g17(data, file, reg_data.gpu.sparse_tiles());
         }
 
         let vm_id = data.vm_id.try_into()?;
@@ -1467,7 +1465,11 @@ impl File {
     }
 
     /// Validate all operations and retain their objects before changing a tracked VM.
-    fn vm_bind_g17(data: &uapi::drm_asahi_vm_bind, file: &DrmFile) -> Result<u32> {
+    fn vm_bind_g17(
+        data: &uapi::drm_asahi_vm_bind,
+        file: &DrmFile,
+        sparse_tiles: bool,
+    ) -> Result<u32> {
         let count = usize::try_from(data.num_binds)?;
         let stride = usize::try_from(data.stride)?;
         let size = stride.checked_mul(count).ok_or(EOVERFLOW)?;
@@ -1511,29 +1513,12 @@ impl File {
                 unmaps += 1;
                 continue;
             }
+            Self::check_map_flags(op.flags, sparse_tiles)?;
             vm.wait_for_user_map_admission()?;
-            if op.flags
-                & !(uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_READ
-                    | uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_WRITE
-                    | uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_SINGLE_PAGE
-                    | uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_CACHED
-                    | DRM_ASAHI_BIND_SPARSE_TILE)
-                != 0
-            {
-                return Err(EINVAL);
-            }
             let sparse_tile = op.flags & DRM_ASAHI_BIND_SPARSE_TILE != 0;
             let cached = op.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_CACHED != 0;
             let read = op.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_READ != 0;
             let write = op.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_WRITE != 0;
-            // A repeated-page or sparse-tile bind is a fill, not a memory window:
-            // the flag would mark leaves whose backing never holds object data.
-            if cached
-                && (sparse_tile
-                    || op.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_SINGLE_PAGE != 0)
-            {
-                return Err(EINVAL);
-            }
             if cached && !vm.cached_user_binds() {
                 return Err(EOPNOTSUPP);
             }
@@ -1548,6 +1533,14 @@ impl File {
             }
             let single_page = op.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_SINGLE_PAGE != 0;
             let object = gem::Object::lookup_handle(file, op.handle)?;
+            if cached && !gem::allows_cached_user_bind(&object) {
+                cls_pr_debug!(
+                    Errors,
+                    "vm_bind: CACHED rejected for external/userptr handle={:#x}\n",
+                    op.handle
+                );
+                return Err(EINVAL);
+            }
             let accessed = if single_page {
                 mmu::UAT_PGSZ as u64
             } else {
@@ -1569,6 +1562,39 @@ impl File {
         vm.reserve_deferred_user_unmaps(unmaps)?;
         vm.commit_prepared_user_bind_batch(&mut batch)?;
         Ok(0)
+    }
+
+    /// Checks the flag word of a tracked VM_BIND map before any object lookup. SPARSE_TILE is
+    /// accepted only from a GPU that offers it (`sparse_tiles`), and only with SINGLE_PAGE.
+    fn check_map_flags(flags: u32, sparse_tiles: bool) -> Result {
+        if flags
+            & !(uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_READ
+                | uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_WRITE
+                | uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_SINGLE_PAGE
+                | uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_CACHED
+                | DRM_ASAHI_BIND_SPARSE_TILE)
+            != 0
+        {
+            cls_pr_debug!(Errors, "vm_bind: invalid flags {:#x}\n", flags);
+            return Err(EINVAL);
+        }
+        let sparse_tile = flags & DRM_ASAHI_BIND_SPARSE_TILE != 0;
+        let single_page = flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_SINGLE_PAGE != 0;
+        if sparse_tile && (!sparse_tiles || !single_page) {
+            cls_pr_debug!(
+                Errors,
+                "vm_bind: SPARSE_TILE not offered (flags={:#x})\n",
+                flags
+            );
+            return Err(EINVAL);
+        }
+        // A repeated-page or sparse-tile bind is a fill, not a memory window:
+        // the flag would mark leaves whose backing never holds object data.
+        if flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_CACHED != 0 && single_page {
+            cls_pr_debug!(Errors, "vm_bind: CACHED invalid with flags {:#x}\n", flags);
+            return Err(EINVAL);
+        }
+        Ok(())
     }
 
     pub(crate) fn do_gem_bind_unbind(
@@ -1680,6 +1706,15 @@ impl File {
         if cached && !vm.cached_user_binds() {
             cls_pr_debug!(Errors, "gem_bind: CACHED unsupported on this VM\n");
             return Err(EOPNOTSUPP);
+        }
+
+        if cached && !gem::allows_cached_user_bind(&bo) {
+            cls_pr_debug!(
+                Errors,
+                "gem_bind: CACHED rejected for external/userptr handle={:#x}\n",
+                data.handle
+            );
+            return Err(EINVAL);
         }
 
         if kernel_range.overlaps(range) {
@@ -1830,10 +1865,10 @@ impl File {
         let mut index = 0;
         while let Some((idx, entry)) = this.vms().find(index, usize::MAX) {
             let vm: &Vm = entry.borrow();
-            if which(vm) {
-                if let Some(status) = vm.vm.status() {
-                    status.mark_client_closed();
-                }
+            let status = if which(vm) { vm.vm.status().cloned() } else { None };
+            drop(entry);
+            if let Some(status) = status {
+                status.mark_client_closed();
             }
             if idx == usize::MAX {
                 break;
@@ -2154,11 +2189,13 @@ impl File {
     ) -> Result<u32> {
         // grab the queue so the xarray spinlock is dropped first
         let queue = file.inner().queues().remove(data.queue_id as usize);
-        if queue.is_none() {
-            Err(ENOENT)
-        } else {
-            Ok(0)
+        let queue = queue.ok_or(ENOENT)?;
+        // Wake a submitter waiting for room in it: it fails with ENOENT. It waits without the
+        // queue's lock, and the admission is the current queue's, which a rebuild replaces.
+        if let Some(room) = queue.lock().queue.admission() {
+            room.close();
         }
+        Ok(0)
     }
 
     /// IOCTL: submit: Submit GPU work to a command submission queue.
@@ -2233,13 +2270,14 @@ impl File {
         };
         let cumulative_sync = gpu.as_any().is::<crate::g17::Gpu>() || {
             #[cfg(CONFIG_DRM_ASAHI_G16)]
-            {
-                gpu.as_any().is::<crate::g16::Gpu>()
-            }
+            let g16 = gpu.as_any().is::<crate::g16::Gpu>();
             #[cfg(not(CONFIG_DRM_ASAHI_G16))]
-            {
-                false
-            }
+            let g16 = false;
+            #[cfg(CONFIG_DRM_ASAHI_G18)]
+            let g18 = gpu.as_any().is::<crate::g18::drm::G18DrmGpu>();
+            #[cfg(not(CONFIG_DRM_ASAHI_G18))]
+            let g18 = false;
+            g16 || g18
         };
         let syncs = match SyncItem::parse_array(
             file,
@@ -2281,11 +2319,29 @@ impl File {
         };
 
         let objects = file.inner().objects();
-        let mut guard = queue.lock();
-        if let Err(e) = guard.rebuild_if_needed(reg_data, file.inner().usage.clone()) {
-            guard.return_cmdbuf(cmdbuf);
-            return Err(e);
-        }
+        // A full queue takes the submission once it has room. Sleep without its lock, which
+        // nothing that frees the room takes, and check again under it. Nothing is published yet,
+        // so a signal restarts the ioctl with the outputs untouched. The outputs are resolved,
+        // though: a wait that fails otherwise (EIO for a failed VM, ENOENT for a destroyed queue
+        // or a closed client) puts its error in them, as any later failure does. The room is the
+        // live queue's, so the rebuild comes first: it replaces the queue, and its budget with it.
+        let mut guard = loop {
+            let mut guard = queue.lock();
+            if let Err(e) = guard.rebuild_if_needed(reg_data, file.inner().usage.clone()) {
+                guard.return_cmdbuf(cmdbuf);
+                return Err(e);
+            }
+            let Some(room) = guard.queue.admission().filter(|room| room.must_wait()) else {
+                break guard;
+            };
+            drop(guard);
+            if let Err(error) = room.wait() {
+                let mut guard = queue.lock();
+                guard.queue.fail_admission(syncs, data.in_sync_count as usize, error);
+                guard.return_cmdbuf(cmdbuf);
+                return Err(error);
+            }
+        };
         let ret = guard.queue.submit(
             reg_data,
             id,
