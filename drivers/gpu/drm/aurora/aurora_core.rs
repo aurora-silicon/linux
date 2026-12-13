@@ -85,6 +85,40 @@ mod tests {
     }
 
     #[test]
+    fn test_sksm_event_consumer() {
+        #[repr(align(8))]
+        struct Slot(abi::FwEventRecord);
+
+        let words = core::array::from_fn(|i| 0x1234_0000 + i as u32);
+        let mut slot = Slot(abi::FwEventRecord {
+            tag: abi::EVENT_TAG_FAULT.to_le(),
+            words: words.map(u32::to_le),
+        });
+        let mut cons = 255u32;
+        let mut consumer = cons.to_le();
+        // SAFETY: this test owns the aligned, initialized slot and cursor.
+        let event = unsafe { fw::take_event(&slot.0, &mut consumer, &mut cons, false) };
+        assert_eq!(u32::from_le(consumer), 0);
+        assert_eq!(cons, 0);
+        /* Firmware can overwrite the slot before dispatch, including the final word. */
+        slot.0.tag = abi::EVENT_TAG_STAMP.to_le();
+        slot.0.words = [0; 17];
+        assert_eq!(event, (abi::EVENT_TAG_FAULT, words));
+        // SAFETY: the new record is complete and the test still owns both objects.
+        let stamp = unsafe { fw::take_event(&slot.0, &mut consumer, &mut cons, false) };
+        assert_eq!(stamp, (abi::EVENT_TAG_STAMP, [0; 17]));
+        assert_eq!(u32::from_le(consumer), 1);
+        assert_eq!(cons, 1);
+
+        /* Classic advances locally and leaves publication to the end of the batch. */
+        // SAFETY: same initialized test slot and cursor.
+        let classic = unsafe { fw::take_event(&slot.0, &mut consumer, &mut cons, true) };
+        assert_eq!(classic, stamp);
+        assert_eq!(cons, 2);
+        assert_eq!(u32::from_le(consumer), 1);
+    }
+
+    #[test]
     fn test_devctl_release_only_progress() {
         let (mut prod, mut posted) = (1, 1);
         for expected in 2..=16 {

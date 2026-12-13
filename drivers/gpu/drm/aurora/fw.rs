@@ -2691,6 +2691,55 @@ struct SksmTxState {
     devctl_posted: u64,
 }
 
+/// Snapshot a published record and advance the local cursor. Hand the slot back
+/// to SKSM before dispatch (asahi/g17/channel.rs, Events::next). Classic publishes
+/// the whole batch after handling it.
+///
+/// # Safety
+/// The caller has observed the producer and issued a load barrier. It owns the
+/// 8-byte aligned slot at `rec` and the aligned WC consumer word until publication.
+#[inline]
+pub(crate) unsafe fn take_event(
+    rec: *const FwEventRecord,
+    consumer: *mut u32,
+    cons: &mut u32,
+    classic: bool,
+) -> (u32, [u32; 17]) {
+    *cons = cons.wrapping_add(1) & 0xff;
+    if classic {
+        // SAFETY: the caller owns this slot until the batch completes. Keep Classic's
+        // four payload loads for stamps and restarts, and its full dump otherwise.
+        let tag = u32::from_le(unsafe { core::ptr::read_volatile(&raw const (*rec).tag) });
+        let mut words = [0; 17];
+        let count = match tag {
+            abi::EVENT_TAG_STAMP | abi::EVENT_TAG_RESTART => 4,
+            _ => words.len(),
+        };
+        for (i, word) in words[..count].iter_mut().enumerate() {
+            // SAFETY: `i` is within the published record.
+            *word = u32::from_le(unsafe { core::ptr::read_volatile(&raw const (*rec).words[i]) });
+        }
+        return (tag, words);
+    }
+
+    /* As in G17's read_words, fetch pairs of words from the WC mapping. */
+    let mut raw = [0u32; 18];
+    for (i, pair) in raw.chunks_exact_mut(2).enumerate() {
+        // SAFETY: nine aligned loads cover the 0x48-byte record before publication.
+        let value = u64::from_le(unsafe { rec.cast::<u64>().add(i).read_volatile() });
+        pair[0] = value as u32;
+        pair[1] = (value >> 32) as u32;
+    }
+    /* Complete the loads before returning the slot. The WC cursor needs a
+     * barrier after the store, with no cache line to clean. */
+    shim::dsb_ld();
+    // SAFETY: the caller is the sole consumer under event_lock.
+    unsafe { core::ptr::write_volatile(consumer, cons.to_le()) };
+    shim::dsb_sy();
+    let [tag, words @ ..] = raw;
+    (tag, words)
+}
+
 /// Leave one slot empty so the wrapped cursors always distinguish full from empty.
 pub(crate) fn devctl_try_advance(prod: u32, cons: u32, posted: u64) -> Result<(u32, u64)> {
     let next = prod.wrapping_add(1) & 0xff;
@@ -5069,6 +5118,7 @@ impl Firmware {
             return;
         }
 
+        let classic = self.spec.is_classic();
         /* The rings are write-combined on every tier: records are read after the producer, with
          * a load barrier between, as stock reads them (`Events::indices`, g16/event.rs:177-187). */
         // SAFETY: `st` and `ring` are valid device-lifetime 256-slot event rings.
@@ -5078,7 +5128,6 @@ impl Firmware {
             shim::dsb_ld();
             let mut gpu_ts = shim::timer_counter();
             let mut processed = 0u32;
-            let mut published = cons;
             let mut lagging = false;
 
             /* Firmware may append a record while this pass runs without notifying again: once
@@ -5087,16 +5136,16 @@ impl Firmware {
              * cursors again before its event worker goes idle (`Events::next`,
              * `Events::pending`, g17/channel.rs:415-490; g17/runtime/events.rs:699-704). */
             loop {
+                let batch_start = cons;
                 while cons != prod && processed < 256 {
                     let idx = (cons & 0xff) as usize;
-                    let rec = ring.add(idx);
-                    let tag = u32::from_le(core::ptr::read_volatile(&raw const (*rec).tag));
+                    // Both status areas and the 0x48-byte stride are 8-byte aligned.
+                    let (tag, words) =
+                        take_event(ring.add(idx), &raw mut (*st).consumer, &mut cons, classic);
                     if tag == abi::EVENT_TAG_STAMP {
                         /* 128-bit event completion bitmask across words[0..4] */
-                        let mut events = [0u32; 4];
-                        for (w, e) in events.iter_mut().enumerate() {
-                            *e = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[w]));
-                        }
+                        let [w0, w1, w2, w3, ..] = words;
+                        let events = [w0, w1, w2, w3];
                         self.fold_compute_records(&events);
                         for (w, &mask) in events.iter().enumerate() {
                             let mut bits = mask;
@@ -5107,13 +5156,8 @@ impl Firmware {
                                 lagging |= self.retire_qid_hardirq(ev, gpu_ts);
                             }
                         }
-                    } else if !self.spec.is_classic() && tag == abi::EVENT_TAG_TVB_GROW {
-                        let w0 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[0]));
-                        let w1 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[1]));
-                        let w2 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[2]));
-                        let w3 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[3]));
-                        let w4 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[4]));
-                        let w5 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[5]));
+                    } else if !classic && tag == abi::EVENT_TAG_TVB_GROW {
+                        let [w0, w1, w2, w3, w4, w5, ..] = words;
                         let req = TvbGrowReq {
                             vm_slot: w0 as i32,
                             buffer_slot: w1,
@@ -5133,12 +5177,9 @@ impl Firmware {
                         let w = self.sksm_event_work.load(Ordering::Acquire) as usize
                             as *mut shim::WorkCtx;
                         let _ = shim::work_queue(w);
-                    } else if !self.spec.is_classic() && tag == abi::EVENT_TAG_CTX_KILLED {
+                    } else if !classic && tag == abi::EVENT_TAG_CTX_KILLED {
                         /* ContextKill (0x29) acknowledgement from firmware: record cookie(s) for quarantine reclaim. */
-                        let w0 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[0]));
-                        let w1 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[1]));
-                        let w2 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[2]));
-                        let w3 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[3]));
+                        let [w0, w1, w2, w3, ..] = words;
                         let c0 = u64::from(w0) | (u64::from(w1) << 32);
                         let c1 = u64::from(w2) | (u64::from(w3) << 32);
                         {
@@ -5156,17 +5197,10 @@ impl Firmware {
                         let w = self.sksm_event_work.load(Ordering::Acquire) as usize
                             as *mut shim::WorkCtx;
                         let _ = shim::work_queue(w);
-                    } else if !self.spec.is_classic() && tag == abi::EVENT_TAG_FAULT {
-                        let mut words = [0u32; 17];
-                        for (i, w) in words.iter_mut().enumerate() {
-                            *w = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[i]));
-                        }
+                    } else if !classic && tag == abi::EVENT_TAG_FAULT {
                         self.sksm_event7_hardirq(&words, gpu_ts);
                     } else if tag == abi::EVENT_TAG_RESTART {
-                        let w0 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[0]));
-                        let w1 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[1]));
-                        let w2 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[2]));
-                        let w3 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[3]));
+                        let [w0, w1, w2, w3, ..] = words;
                         /* A firmware that powers the GPU off while idle has its registers read
                          * only while the handoff page says it is powered (stock
                          * g16/boot.rs:530-547 `while_powered`, for `fault_scan`). */
@@ -5227,11 +5261,6 @@ impl Firmware {
                          * kinds 1 and 4, logs any other in full and fail-stops
                          * (g16/event.rs:273-292, g16/poll.rs:232-235): no recovery is started for
                          * it. */
-                        let mut words = [0u32; 17];
-                        for (i, w) in words.iter_mut().enumerate() {
-                            *w = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[i]));
-                        }
-                        let classic = self.spec.is_classic();
                         if !self.raw_dev.is_null() && (classic || self.allow_fw_event_log()) {
                             let dev: &kernel::device::Device =
                                 kernel::device::Device::from_raw(self.raw_dev);
@@ -5247,13 +5276,11 @@ impl Firmware {
                             self.fail_stop("unexpected firmware event");
                         }
                     }
-                    cons = cons.wrapping_add(1) & 0xff;
                     processed += 1;
                 }
-                if cons != published {
+                if classic && cons != batch_start {
                     core::ptr::write_volatile(&raw mut (*st).consumer, cons.to_le());
                     shim::dsb_sy();
-                    published = cons;
                 }
                 if processed >= 256 {
                     break;
