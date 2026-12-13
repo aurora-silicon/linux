@@ -10,6 +10,7 @@
 #include <linux/soc/apple/j613-display.h>
 #include <kunit/visibility.h>
 #include <linux/aperture.h>
+#include <linux/capture_privacy.h>
 #include <linux/component.h>
 #include <linux/completion.h>
 #include <linux/dma-fence.h>
@@ -685,6 +686,9 @@ static void apple_crtc_atomic_enable(struct drm_crtc *crtc,
 	/* The mode set of the enable has run: a sink still without one has a bad link. */
 	WRITE_ONCE(dcp->typec_enable_pending, false);
 	dcp_typec_follow_done(locked);
+	/* Lit again: the capture privacy core re-arms what is running. */
+	if (crtc_state->active)
+		dcp_indicator_crtc_lit(dcp, true);
 	return;
 
 failed:
@@ -709,6 +713,7 @@ static void apple_crtc_atomic_disable(struct drm_crtc *crtc,
 	crtc_state = drm_atomic_get_new_crtc_state(commit, crtc);
 
 	if (crtc_state->active_changed && !crtc_state->active) {
+		dcp_indicator_crtc_lit(platform_get_drvdata(apple_crtc->dcp), false);
 		dcp_poweroff(apple_crtc->dcp);
 		if (apple_crtc->fabric_held) {
 			apple_crtc->fabric_held = false;
@@ -1847,7 +1852,8 @@ static bool apple_dcp_owns_capture_indicator(struct apple_dcp *dcp)
 static ssize_t capture_privacy_indicator_show(struct device *kdev,
 					      struct device_attribute *attr, char *buf)
 {
-	return sysfs_emit(buf, "kernel\n");
+	/* capture_privacy.mode=0: the desktop shows its own. */
+	return sysfs_emit(buf, "%s\n", capture_privacy_enforced() ? "kernel" : "none");
 }
 static DEVICE_ATTR_RO(capture_privacy_indicator);
 
@@ -2652,25 +2658,10 @@ static int apple_probe_per_dcp(struct device *dev,
 		zpos++;
 	}
 
-	if (dcp_data->camera_ind.has_surf) {
-		struct drm_plane *ind_plane;
-
-		ind_plane = apple_plane_init(drm, 1U << num, dcp_data->camera_ind.surf,
-					     supports_l10r, supports_xrgb2101010,
-					     dcp_data->hw.iomfb_method_profile ==
-						     DCP_IOMFB_METHODS_H17G,
-					     false,
-					     DRM_PLANE_TYPE_OVERLAY, false,
-					     supports_premultiplied,
-					     dcp_is_ext26(dcp_data),
-					     element_geometry);
-		if (IS_ERR(ind_plane))
-			return PTR_ERR(ind_plane);
-		ret = drm_plane_create_zpos_immutable_property(ind_plane, zpos++);
-		if (ret)
-			return ret;
-		dcp_indicator_attach_plane(dcp_data, ind_plane);
-	}
+	/*
+	 * The indicator is a driver-internal swap surface, not a plane (see
+	 * dcp-indicator.c); it binds once dcp_link() has given the DCP its CRTC.
+	 */
 
 	/*
 	 * Even though we have an overlay plane, we cannot expose it to legacy
@@ -2722,6 +2713,7 @@ static int apple_probe_per_dcp(struct device *dev,
 	    !dcp_fw_compat_is_desktop(dcp)) {
 		dcp_link(dcp, crtc, NULL);
 		*encoder = NULL;
+		dcp_indicator_bind(dcp_data);
 		return 0;
 	}
 
@@ -2733,8 +2725,12 @@ static int apple_probe_per_dcp(struct device *dev,
 	enc->base.possible_crtcs = *crtc_mask;
 	*encoder = &enc->base;
 
-	return apple_connector_create(drm, dcp, crtc, enc, connector_type,
-				      dcp_ext);
+	ret = apple_connector_create(drm, dcp, crtc, enc, connector_type,
+				     dcp_ext);
+	/* Once dcp_link() gave the DCP its CRTC: the provider needs it. */
+	if (!ret)
+		dcp_indicator_bind(dcp_data);
+	return ret;
 }
 
 /*
@@ -2805,9 +2801,9 @@ static bool apple_typec_port_scaling_supported(struct platform_device **dcp,
 
 /*
  * Create a connector per physical Type-C port and attach it to every
- * pipeline that can drive it. The M2 Pro/Max laptops append a second
- * connector per port for a dock's second DP tunnel, preserving primary
- * connector names. T6050 instead exposes one connector per port/pipeline
+ * pipeline that can drive it. Append the second tunnel connector
+ * after the primary connectors, even when the two inputs take turns
+ * using one pipeline. T6050 instead exposes one connector per port/pipeline
  * pair: tunnel allocation chooses which connector is connected, without
  * changing any encoder's advertised CRTC mask after registration. Pairs
  * whose route carries DP tunnels only come last, so adding such a route
@@ -2819,7 +2815,8 @@ static int apple_probe_typec_ports(struct drm_device *drm,
 {
 	unsigned int n, nr_ports = dcp_typec_nr_ports();
 	bool fixed = dcp_typec_fixed_crtcs();
-	unsigned int slots = fixed ? num_dcp : (dcp_typec_dual_stream() ? 2 : 1);
+	bool dual = !fixed && dcp_typec_dual_stream();
+	unsigned int slots = fixed ? num_dcp : 2;
 	/*
 	 * Connectors are created in passes, by connector group; on T6050, in a
 	 * group, the tunnel-only port/pipeline pairs after the others.
@@ -2827,10 +2824,6 @@ static int apple_probe_typec_ports(struct drm_device *drm,
 	unsigned int passes = dcp_typec_nr_passes();
 	int i, ret;
 
-	/* Keep the existing physical-port connector numbers stable. On the
-	 * M2 Pro/Max laptops, append one more connector per port for a second
-	 * USB4 DP tunnel.
-	 */
 	for (n = 0; n < passes * nr_ports * slots; n++) {
 		unsigned int pass = n / (nr_ports * slots);
 		unsigned int idx = n % (nr_ports * slots);
@@ -2841,6 +2834,9 @@ static int apple_probe_typec_ports(struct drm_device *drm,
 		bool secondary = idx >= nr_ports;
 		char port[16];
 		u32 mask = 0;
+
+		if (secondary && !fixed && !dual && !dcp_typec_port_has_alternate(port_idx))
+			continue;
 
 		/* Only a failed T8122 dcpext could drive it: no connector. */
 		if (dcp_typec_port_unusable(port_idx)) {
@@ -3783,12 +3779,8 @@ static void apple_drm_resume_outputs(struct apple_drm_private *apple)
 	/* Have userspace set the mode of a CRTC resumed disabled again. */
 	if (dropped && apple_drm_hold_resume_events(apple, dropped))
 		dropped = 0;
+	/* Each CRTC lit again re-arms the capture indicator (dcp_indicator_crtc_lit()). */
 	drm_mode_config_helper_resume(&apple->drm);
-	drm_for_each_crtc(crtc, &apple->drm) {
-		if (t8132_ext_crtc(crtc))
-			continue;
-		dcp_indicator_display_resumed(platform_get_drvdata(to_apple_crtc(crtc)->dcp));
-	}
 	if (dropped)
 		drm_kms_helper_hotplug_event(&apple->drm);
 }
@@ -4052,3 +4044,22 @@ MODULE_LICENSE("Dual MIT/GPL");
  * dcp_pmu_temperature()), so have the SMC battery registered by then.
  */
 MODULE_SOFTDEP("pre: mux-apple-display-crossbar atc-t6050-dp macsmc-power");
+
+#if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)
+void apple_test_connector_reset(struct drm_connector *connector)
+{
+	apple_connector_reset(connector);
+}
+
+struct drm_connector_state *
+apple_test_connector_duplicate_state(struct drm_connector *connector)
+{
+	return apple_connector_duplicate_state(connector);
+}
+
+void apple_test_connector_destroy_state(struct drm_connector *connector,
+					struct drm_connector_state *state)
+{
+	apple_connector_destroy_state(connector, state);
+}
+#endif

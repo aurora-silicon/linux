@@ -596,6 +596,33 @@ impl VmExecGuard {
     }
 }
 
+/// [`Vm::has_hole`] over one allocator: the gaps between its reservations, guards included.
+/// A range the allocator cannot answer for counts as having a hole.
+fn mm_has_hole<A: mm::AllocInner<T>, T>(
+    alloc: &mm::Allocator<A, T>,
+    size: u64,
+    alignment: u64,
+    range: Range<u64>,
+) -> bool {
+    let mut cursor = range.start;
+    while cursor < range.end {
+        let Ok(next) = alloc.first_overlap(cursor..range.end) else {
+            return true;
+        };
+        let hole_end = next.as_ref().map_or(range.end, |node| node.start);
+        let start = cursor.checked_next_multiple_of(alignment.max(1));
+        if start.and_then(|start| start.checked_add(size)).is_some_and(|end| end <= hole_end) {
+            return true;
+        }
+        match next {
+            // The node overlaps `cursor..`, so its end is past `cursor`.
+            Some(node) => cursor = node.end,
+            None => return false,
+        }
+    }
+    false
+}
+
 /// Take the exec lock of a VM's GPUVM.
 fn lock_vm(
     gpuvm: &gpuvm::GpuVm<VmInner>,
@@ -3277,6 +3304,15 @@ impl Vm {
             Self::covers_range_locked(&mut inner, address, size, access & 1 != 0, access & 2 != 0)
         });
         (covered, epoch)
+    }
+
+    /// Whether `range` has an unreserved hole for `size` bytes at `alignment`, so a caller can
+    /// refuse before it populates backing that placement would refuse. Advisory: a concurrent
+    /// placement can take the hole first, and the insertion still decides.
+    pub(crate) fn has_hole(&self, size: u64, alignment: u64, range: Range<u64>) -> bool {
+        // Every mapping change holds the VM reservation (see `covers_ranges_batch`).
+        let inner = self.gpuvm.lock_inner();
+        mm_has_hole(&inner.mm, size, alignment, range)
     }
 
     /// Returns None while a leaf mutation is in progress or after epoch overflow.
@@ -6148,5 +6184,47 @@ mod flush_teardown_tests {
 
         assert_eq!(result, Err(ENODEV));
         assert_eq!(info.state.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[kernel::macros::kunit_tests(asahi_mmu_has_hole)]
+mod has_hole_tests {
+    use super::*;
+
+    const PG: u64 = UAT_PGSZ as u64;
+
+    /// The probe answers exactly what an insertion into the same allocator would.
+    #[test]
+    fn has_hole_matches_insertion() {
+        let base = 0x1000_0000u64;
+        let mut alloc = mm::Allocator::<(), ()>::new(base, 64 * PG, ()).unwrap();
+        // Reserve pages [3, 5), [10, 11), [16, 40) and [41, 64): holes of 3, 5, 5 and 1 pages.
+        let mut held = KVec::new();
+        for (start, pages) in [(3u64, 2u64), (10, 1), (16, 24), (41, 23)] {
+            let (from, to) = (base + start * PG, base + (start + pages) * PG);
+            let node = alloc
+                .insert_node_in_range((), pages * PG, 0, 0, from, to, mm::InsertMode::Low)
+                .unwrap();
+            held.push(node, GFP_KERNEL).unwrap();
+        }
+        let ranges = [
+            base..base + 64 * PG,
+            base + 11 * PG..base + 64 * PG,
+            base + 6 * PG..base + 9 * PG,
+        ];
+        for range in ranges {
+            for pages in 1..=7u64 {
+                for alignment in [0, PG, 2 * PG, 4 * PG] {
+                    let probed = mm_has_hole(&alloc, pages * PG, alignment, range.clone());
+                    let inserted = alloc.insert_node_in_range(
+                        (), pages * PG, alignment, 0, range.start, range.end, mm::InsertMode::Best,
+                    ).is_ok();
+                    assert_eq!(probed, inserted);
+                }
+            }
+        }
+        drop(held);
+        assert!(mm_has_hole(&alloc, 64 * PG, 0, base..base + 64 * PG));
+        assert!(!mm_has_hole(&alloc, 65 * PG, 0, base..base + 64 * PG));
     }
 }

@@ -8835,7 +8835,16 @@ VISIBLE_IF_KUNIT void dcp_disable_typec_work(struct apple_dcp *dcp, bool release
 		if (release_cable)
 			WRITE_ONCE(dcp->typec_cable_connected, false);
 		dcp->typec_generation++;
-		dcp_firmware_metadata_connection(dcp, dcp->typec_generation, false);
+		/*
+		 * Sink-metadata processors (desktop 26.x / T6050 27.x) only
+		 * receive DisplayAttributes on a new sink. Pausing link work
+		 * across s2idle without releasing the cable keeps a fixed HDMI
+		 * sink attached and the firmware does not resend its metadata
+		 * on wake; real unplugs still advance the sink epoch via
+		 * release_cable or disconnected_hpd_event().
+		 */
+		if (release_cable || !dcp_sink_metadata(dcp))
+			dcp_firmware_metadata_connection(dcp, dcp->typec_generation, false);
 		/* Nothing arms the timeout work past its drain below. */
 		dcp->announce.stopped = true;
 	}
@@ -10756,6 +10765,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	dcp = kzalloc_obj(*dcp);
 	if (!dcp)
 		return -ENOMEM;
+	dcp_indicator_init(dcp);
 	ret = devm_add_action_or_reset(dev, dcp_release_context, dcp);
 	if (ret)
 		return ret;
@@ -11606,6 +11616,7 @@ static int dcp_platform_probe_iboot(struct platform_device *pdev)
 	dcp = kzalloc_obj(*dcp);
 	if (!dcp)
 		return -ENOMEM;
+	dcp_indicator_init(dcp);
 	ret = devm_add_action_or_reset(dev, dcp_release_context, dcp);
 	if (ret)
 		return ret;
@@ -11698,6 +11709,7 @@ unusable:
 	if (!dcp)
 		return -ENOMEM;
 	dcp->dev = dev;
+	dcp_indicator_init(dcp);
 	dcp->ext_failsafe = true;
 	platform_set_drvdata(pdev, dcp);
 	dcp_ext_give_up(dcp, ret, "probe");
@@ -16977,33 +16989,13 @@ static void dcp_hib_release_memdescs(struct apple_dcp *dcp)
 
 	/* Bit 0 is reserved at bind: descriptor IDs start at 1. */
 	for_each_set_bit_from(id, dcp->memdesc_map, DCP_MAX_MAPPINGS) {
-		struct dcp_mem_descriptor *memdesc = &dcp->memdesc[id];
-		size_t size = ALIGN(memdesc->size, SZ_16K);
-
-		if (memdesc->piodma_mapped) {
-			if (!dcp->iommu_dom ||
-			    iommu_unmap(dcp->iommu_dom, memdesc->dva, size) != size) {
-				/* Keep pages the display could still read. */
-				dev_warn(dcp->dev,
-					 "hibernation restore: buffer %u stays mapped for piodma\n",
-					 id);
-				continue;
-			}
-			memdesc->piodma_mapped = false;
+		if (!iomfb_release_mem_desc_slot(dcp, id, false)) {
+			/* Keep pages the display could still read. */
+			dev_warn(dcp->dev,
+				 "hibernation restore: buffer %u stays mapped for piodma\n",
+				 id);
+			continue;
 		}
-		clear_bit(id, dcp->memdesc_map);
-		if (memdesc->buf) {
-			sg_free_table(&memdesc->map);
-			dma_free_coherent(dcp->dev, size, memdesc->buf, memdesc->dva);
-			memdesc->buf = NULL;
-			memset(&memdesc->map, 0, sizeof(memdesc->map));
-		} else if (memdesc->size) {
-			dma_unmap_resource(dcp->dev, memdesc->dva, memdesc->size,
-					   DMA_BIDIRECTIONAL, 0);
-			memdesc->reg = 0;
-		}
-		memdesc->dva = 0;
-		memdesc->size = 0;
 		n++;
 	}
 	dev_dbg(dcp->dev, "hibernation restore: released %u firmware mappings\n", n);
@@ -18003,8 +17995,11 @@ static __maybe_unused int dcp_platform_pm_prepare(struct device *dev)
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
 	int ret = dcp_platform_prepare(dev);
 
-	if (ret >= 0 && dcp && pm_suspend_via_firmware())
-		dcp_hdcp_pm_sleep(dcp, true);
+	if (ret >= 0 && dcp) {
+		dcp_cec_pm_sleep(dcp, true);
+		if (pm_suspend_via_firmware())
+			dcp_hdcp_pm_sleep(dcp, true);
+	}
 	return ret;
 }
 
@@ -18013,8 +18008,10 @@ static __maybe_unused void dcp_platform_pm_complete(struct device *dev)
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
 
 	dcp_platform_complete(dev);
-	if (dcp)
+	if (dcp) {
 		dcp_hdcp_pm_sleep(dcp, false);
+		dcp_cec_pm_sleep(dcp, false);
+	}
 }
 
 static const struct dev_pm_ops dcp_platform_pm_ops = {
@@ -18421,32 +18418,6 @@ static const struct of_device_id of_match[] = {
 	{}
 };
 MODULE_DEVICE_TABLE(of, of_match);
-
-bool apple_dcp_camera_indicator_unsupported(const struct device_node *np)
-{
-	struct device *dev;
-	struct apple_dcp *dcp;
-	bool unsupported = false;
-
-	if (!apple_dcp_camera_indicator_described(np))
-		return false;
-	dev = bus_find_device_by_of_node(&platform_bus_type, np);
-	if (!dev)
-		return true;
-
-	scoped_guard(device, dev) {
-		if (!dev->driver) {
-			unsupported = true;
-		} else if (dev->driver == &apple_platform_driver.driver) {
-			dcp = dev_get_drvdata(dev);
-			unsupported = dcp && dcp_camera_indicator_unsupported(&dcp->hw);
-		}
-	}
-	put_device(dev);
-
-	return unsupported;
-}
-EXPORT_SYMBOL_GPL(apple_dcp_camera_indicator_unsupported);
 
 static struct platform_driver apple_platform_driver = {
 	.driver_managed_dma = true,
