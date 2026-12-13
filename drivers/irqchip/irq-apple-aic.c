@@ -569,7 +569,7 @@ static void aic_v1_restore_globals(struct aic_irq_chip *ic,
 void aic_sleep_mask_all(void)
 {
 	struct aic_irq_chip *ic = aic_irqc;
-	u32 words = ic->max_irq >> 5, off = 0, reg, i;
+	u32 words = BITS_TO_U32(ic->nr_irq), off = 0, reg, i;
 	u32 *saved = ic->sleep_masks;
 	u32 *targets = ic->sleep_targets;
 	int die;
@@ -590,7 +590,7 @@ void aic_sleep_mask_all(void)
 void aic_sleep_restore(void)
 {
 	struct aic_irq_chip *ic = aic_irqc;
-	u32 words = ic->max_irq >> 5, off = 0, i;
+	u32 words = BITS_TO_U32(ic->nr_irq), off = 0, i;
 	u32 *saved = ic->sleep_masks;
 	u32 *targets = ic->sleep_targets;
 	int die;
@@ -1622,7 +1622,7 @@ static int __init aic_of_ic_init(struct device_node *node, struct device_node *p
 
 	irqc->info.die_stride = off - start_off;
 
-	irqc->sleep_masks = kcalloc(irqc->nr_die * (irqc->max_irq >> 5),
+	irqc->sleep_masks = kcalloc(irqc->nr_die * BITS_TO_U32(irqc->nr_irq),
 				    sizeof(*irqc->sleep_masks), GFP_KERNEL);
 	if (WARN_ON(!irqc->sleep_masks))
 		goto err_unmap;

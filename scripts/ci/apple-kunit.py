@@ -25,6 +25,8 @@ MEDIA = 'drivers/media/platform/apple/'
 # configurations sit next to each other, so a shared build dir rebuilds less.
 SUITES = [
     ('ane-boot', 'drivers/accel/ane/boot.kunitconfig', False, ['drivers/accel/ane/', 'include/uapi/drm/ane*'], []),
+    ('capture-privacy', 'drivers/misc/capture_privacy.kunitconfig', False,
+     ['drivers/misc/capture_privacy*', 'include/linux/capture_privacy.h'], []),
     ('clpc', 'drivers/soc/apple/clpc.kunitconfig', False, ['drivers/soc/apple/clpc*', 'drivers/pmdomain/apple/pmc*'], []),
     ('apple-mcc', 'drivers/soc/apple/mcc.kunitconfig', False,
      ['drivers/soc/apple/mcc*', 'include/linux/soc/apple/mcc.h'], []),
