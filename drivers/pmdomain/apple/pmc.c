@@ -470,9 +470,10 @@ static unsigned int apple_pmc_dcs_limited_state(struct apple_pmc *pmc)
  * their level; while a DCS limit is active, the DCS rail carries the capped
  * effective vote (combining other agents' demand, held DCS floors and the
  * caller's request) while @ap_request retains the uncapped request so
- * release can restore it.
+ * release can restore it. Expand @mask to the full field of every touched
+ * rail so partial sub-rail masks cannot drop bits of a held floor.
  */
-static u32 apple_pmc_ap_adjust(struct apple_pmc *pmc, u32 mask, u32 value)
+static u32 apple_pmc_ap_adjust(struct apple_pmc *pmc, u32 *mask, u32 value)
 {
 	unsigned int rail;
 
@@ -480,9 +481,9 @@ static u32 apple_pmc_ap_adjust(struct apple_pmc *pmc, u32 mask, u32 value)
 		u32 m = APPLE_PMC_RAIL_MASK(rail);
 		unsigned int cur, level;
 
-		if (!(mask & m))
+		if (!(*mask & m))
 			continue;
-		cur = (value & m) >> APPLE_PMC_RAIL_SHIFT(rail);
+		cur = apple_pmc_ap_request(pmc, rail);
 		if (rail == pmc->hw->dcs_rail) {
 			if (pmc->dcs_state)
 				level = apple_pmc_dcs_limited_state(pmc);
@@ -491,6 +492,7 @@ static u32 apple_pmc_ap_adjust(struct apple_pmc *pmc, u32 mask, u32 value)
 		} else {
 			level = max(cur, pmc->floor_level[rail]);
 		}
+		*mask |= m;
 		value = (value & ~m) | (level << APPLE_PMC_RAIL_SHIFT(rail));
 	}
 
@@ -528,7 +530,7 @@ int apple_pmc_floor_update(struct device *dev, unsigned int agent, u32 mask,
 		u32 prev = pmc->ap_request;
 
 		pmc->ap_request = (prev & ~mask) | (value & mask);
-		value = apple_pmc_ap_adjust(pmc, mask, value);
+		value = apple_pmc_ap_adjust(pmc, &mask, value);
 		ret = __apple_pmc_floor_update(pmc, agent, mask, value);
 		if (ret)
 			pmc->ap_request = prev;

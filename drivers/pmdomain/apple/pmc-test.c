@@ -830,6 +830,51 @@ static void apple_pmc_test_t8132_clpc_dcs_limit(struct kunit *test)
 }
 
 /*
+ * T8132: partial sub-rail mask writes on the AP agent merge into ap_request
+ * and expand the hardware write mask to the complete affected rail so clearing
+ * a high bit cannot drop a held rail floor.
+ */
+static void apple_pmc_test_t8132_partial_mask(struct kunit *test)
+{
+	struct apple_pmc *pmc = apple_pmc_test_alloc(test);
+	const struct apple_pmc_hw *hw = &apple_pmc_hw_t8132;
+	struct device dev = { .driver = &apple_pmc_driver.driver };
+	struct apple_pmc_domain *soc, *dcs;
+	unsigned int agent = hw->ap_agent;
+
+	INIT_LIST_HEAD(&pmc->domains);
+	pmc->hw = hw;
+	dev_set_drvdata(&dev, pmc);
+	soc = apple_pmc_test_floor(test, pmc, 1, 3);
+	dcs = apple_pmc_test_floor(test, pmc, hw->dcs_rail, 5);
+
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_set(soc, true), 0);
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_set(dcs, true), 0);
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_update(&dev, agent, 0xff, 0x45), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmc_test_ap_floor(pmc) & 0xff, 0x45U);
+
+	/* Clearing bit 0x40 with a single-bit mask must keep the SoC 3 floor. */
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_update(&dev, agent, 0x40, 0x00), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmc_test_ap_floor(pmc) & 0xff, 0x35U);
+
+	/* Setting bits back above the floor merges with the retained request. */
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_update(&dev, agent, 0x10, 0x10), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmc_test_ap_floor(pmc) & 0xff, 0x35U);
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_update(&dev, agent, 0x40, 0x40), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmc_test_ap_floor(pmc) & 0xff, 0x55U);
+
+	/* Sub-rail DCS write under a cooling limit stays capped and keeps ap_request. */
+	pmc->dcs_state = 2;
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_update(&dev, agent, 0x04, 0x00), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmc_test_ap_floor(pmc) & 0xff, 0x53U);
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_set(soc, false), 0);
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_set(dcs, false), 0);
+	pmc->dcs_state = 0;
+	KUNIT_ASSERT_EQ(test, apple_pmc_dcs_vote(pmc), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmc_test_ap_floor(pmc) & 0xff, 0x51U);
+}
+
+/*
  * Leaving a DCS limit when the AP's vote is still pending rolls back the
  * rail enable so dcs_state and hardware stay in sync until a retry clears it.
  */
@@ -1425,6 +1470,7 @@ static struct kunit_case apple_pmc_test_cases[] = {
 	KUNIT_CASE(apple_pmc_test_dcs_limit_release_pending),
 	KUNIT_CASE(apple_pmc_test_t8132_floor_and_clpc),
 	KUNIT_CASE(apple_pmc_test_t8132_clpc_dcs_limit),
+	KUNIT_CASE(apple_pmc_test_t8132_partial_mask),
 	KUNIT_CASE(apple_pmc_test_interface),
 	KUNIT_CASE(apple_pmc_test_interface_stuck),
 	KUNIT_CASE(apple_pmc_test_interface_consumer),
