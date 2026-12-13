@@ -5451,11 +5451,7 @@ impl SksmRenderGraph {
                 fw.alloc_fw_obj_with_lower_wc_nosync(fs_kick_bytes as usize, fs_kick_gva)?;
             let descriptors =
                 fw.alloc_fw_obj_with_lower_wc_nosync(desc_bytes as usize, desc_gva)?;
-            let template = if is_m5 {
-                Some(template::TemplateSlot::new()?)
-            } else {
-                None
-            };
+            let template = Some(template::TemplateSlot::new_for(is_m5)?);
             let queues = fw.alloc_fw_obj_wc_nosync(0x1c000, false)?;
             /* Support (stamp) pages, PB graph and free-list control and state: write-combined,
              * as stock maps them (g17/queue/render/memory.rs:205-210; g17/buffer.rs:931-936;
@@ -11437,18 +11433,33 @@ impl Queue {
                         };
 
                         let (ta_rce, fs_rce) = if let Some(tpl) = sr.template.as_deref_mut() {
-                            // SAFETY: `desc_off + 0x8000 <= descriptors.size`; the slot's
-                            // commands are the host's until the kick below names them.
-                            let (ta_dst, fs_dst) = unsafe {
-                                let ta = sr.descriptors.cpu.add(desc_off);
-                                (
-                                    &mut *ta.cast::<[u8; template::TA_BYTES]>(),
-                                    &mut *ta
-                                        .add(template::FRAGMENT_OFFSET)
-                                        .cast::<[u8; template::FRAGMENT_BYTES]>(),
-                                )
-                            };
-                            template::encode(ta_dst, fs_dst, rslot, &rargs, tpl).0
+                            if is_m5 {
+                                // SAFETY: `desc_off + 0x8000 <= descriptors.size`; the slot's
+                                // commands are the host's until the kick below names them.
+                                let (ta_dst, fs_dst) = unsafe {
+                                    let ta = sr.descriptors.cpu.add(desc_off);
+                                    (
+                                        &mut *ta.cast::<[u8; template::TA_BYTES]>(),
+                                        &mut *ta
+                                            .add(template::FRAGMENT_OFFSET)
+                                            .cast::<[u8; template::FRAGMENT_BYTES]>(),
+                                    )
+                                };
+                                template::encode(ta_dst, fs_dst, rslot, &rargs, tpl).0
+                            } else {
+                                // SAFETY: `desc_off + 0x8000 <= descriptors.size`; the slot's
+                                // commands are the host's until the kick below names them.
+                                let (ta_dst, fs_dst) = unsafe {
+                                    let ta = sr.descriptors.cpu.add(desc_off);
+                                    (
+                                        &mut *ta.cast::<[u8; template::G17P_TA_BYTES]>(),
+                                        &mut *ta
+                                            .add(template::FRAGMENT_OFFSET)
+                                            .cast::<[u8; template::FRAGMENT_BYTES]>(),
+                                    )
+                                };
+                                template::encode_g17p(ta_dst, fs_dst, rslot, &rargs, tpl).0
+                            }
                         } else {
                             // SAFETY: `desc_off + 0x8000 <= descriptors.size`.
                             unsafe {

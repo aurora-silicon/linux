@@ -13506,6 +13506,132 @@ mod tests {
         assert!(cmd::ta_notify_for_depth(8, 16, 17, 0, 32));
         assert!(!cmd::ta_notify_for_depth(9, 16, 17, 0, 32));
         assert!(cmd::ta_notify_for_depth(9, 31, 17, 0, 32));
+
+        /* G17P render descriptor template: Full -> Verified -> Patched byte-for-byte. */
+        let mut tpl = ok!(template::TemplateSlot::new_for(false));
+        let alloc_buf = |len: usize, fill: u8| -> Option<KVec<u8>> {
+            let mut v = KVec::new();
+            v.resize(len, fill, GFP_KERNEL).ok()?;
+            Some(v)
+        };
+        let mut slot0_ta = ok!(alloc_buf(template::G17P_TA_BYTES, 0xa5));
+        let mut slot0_fs = ok!(alloc_buf(template::FRAGMENT_BYTES, 0x5a));
+        let mut slot1_ta = ok!(alloc_buf(template::G17P_TA_BYTES, 0x3c));
+        let mut slot1_fs = ok!(alloc_buf(template::FRAGMENT_BYTES, 0xc3));
+        let mut full_ta = ok!(alloc_buf(template::G17P_TA_BYTES, 0));
+        let mut full_fs = ok!(alloc_buf(template::FRAGMENT_BYTES, 0));
+
+        let mut p1 = pkt;
+        p1.vdm_ctrl_stream_base = 0x2200_0000;
+        p1.isp_scissor_base = 0x2201_0000;
+        p1.isp_dbias_base = 0x2202_0000;
+        p1.isp_oclqry_base = 0x2203_0000;
+        p1.depth_clear_value = 0x3f80_0000;
+        p1.isp_bgobjvals = 0x1234_5678;
+        p1.bg.usc_offset = 0x100;
+        p1.eot.usc_offset = 0x200;
+        p1.partial_bg.usc_offset = 0x300;
+        p1.partial_eot.usc_offset = 0x400;
+        p1.sampler_heap = 0x2300_0000;
+        p1.sampler_count = 7;
+
+        let a0 = cmd::SksmRenderArgs {
+            ordinal: 0,
+            ta_notify: true,
+            ..base
+        };
+        let a1 = cmd::SksmRenderArgs {
+            pkt: &p1,
+            ordinal: 1,
+            ta_notify: false,
+            fragment_busy: true,
+            ta_kick_ts: 0x101,
+            fs_kick_ts: 0x101,
+            pass_seq: 1,
+            stamp_val: 0x101,
+            work_state_word: 0x41,
+            ta_ids: 0x6_0000_0009,
+            fs_ids: 0x6_0000_0008,
+            ta_desc_low_va: 0x71_0008_8000,
+            fs_desc_low_va: 0x71_0008_c000,
+            ..base
+        };
+        let a2 = cmd::SksmRenderArgs {
+            pkt: &p1,
+            ordinal: 2,
+            ta_notify: false,
+            fragment_busy: false,
+            ta_kick_ts: 0x102,
+            fs_kick_ts: 0x102,
+            pass_seq: 2,
+            stamp_val: 0x102,
+            work_state_word: 0x42,
+            ta_ids: 0x7_0000_000b,
+            fs_ids: 0x7_0000_000a,
+            ..base
+        };
+        let (_, path0) = template::encode_g17p(
+            ok!(slot0_ta.as_mut_slice().try_into()),
+            ok!(slot0_fs.as_mut_slice().try_into()),
+            0,
+            &a0,
+            &mut tpl,
+        );
+        assert_eq!(path0, template::Path::Full);
+        let (_, path1) = template::encode_g17p(
+            ok!(slot1_ta.as_mut_slice().try_into()),
+            ok!(slot1_fs.as_mut_slice().try_into()),
+            1,
+            &a1,
+            &mut tpl,
+        );
+        assert_eq!(path1, template::Path::Verified);
+        let (rce2, path2) = template::encode_g17p(
+            ok!(slot0_ta.as_mut_slice().try_into()),
+            ok!(slot0_fs.as_mut_slice().try_into()),
+            0,
+            &a2,
+            &mut tpl,
+        );
+        assert_eq!(path2, template::Path::Patched);
+        let full_rce2 =
+            cmd::encode_sksm_render_g17p(full_ta.as_mut_slice(), full_fs.as_mut_slice(), &a2);
+        assert_eq!(rce2, full_rce2);
+        assert_eq!(slot0_ta.as_slice(), full_ta.as_slice());
+        assert_eq!(slot0_fs.as_slice(), full_fs.as_slice());
+        /* Same slot with ray-query enabled keys separately and verifies cleanly. */
+        let a3 = cmd::SksmRenderArgs {
+            ordinal: 3,
+            ray: [stage, stage],
+            ..a2
+        };
+        let a4 = cmd::SksmRenderArgs {
+            ordinal: 4,
+            ta_notify: true,
+            ..a3
+        };
+        assert_eq!(
+            template::encode_g17p(
+                ok!(slot0_ta.as_mut_slice().try_into()),
+                ok!(slot0_fs.as_mut_slice().try_into()),
+                0,
+                &a3,
+                &mut tpl,
+            )
+            .1,
+            template::Path::Full
+        );
+        assert_eq!(
+            template::encode_g17p(
+                ok!(slot1_ta.as_mut_slice().try_into()),
+                ok!(slot1_fs.as_mut_slice().try_into()),
+                1,
+                &a4,
+                &mut tpl,
+            )
+            .1,
+            template::Path::Verified
+        );
         let value = |v: &[(u32, u64)], r: u32| v.iter().find(|&&(x, _)| x == r).map(|&(_, x)| x);
         for (r, want) in [
             (0x1a099, 0x10_0040_0080),

@@ -18,7 +18,10 @@ use crate::cmd::{self, KickSlots, SksmRenderArgs};
 
 /// Bytes of an M5 tiling command (stock `M5_TA_COMMAND_BYTES`, g17/fw/m5/render.rs:10).
 pub(crate) const TA_BYTES: usize = 0x9a0;
-/// Bytes of an M5 fragment command (stock `M5_3D_COMMAND_BYTES`, render.rs:11).
+/// Bytes of a G17P tiling command (stock `TaDescriptor`, g17/fw/render.rs).
+pub(crate) const G17P_TA_BYTES: usize = 0x9c0;
+const TA_MAX_BYTES: usize = G17P_TA_BYTES;
+/// Bytes of an M5 or G17P fragment command (stock `M5_3D_COMMAND_BYTES`, render.rs:11).
 pub(crate) const FRAGMENT_BYTES: usize = 0x2240;
 /// Where a slot's fragment command starts (stock `FRAGMENT_OFFSET`, render_assembly.rs:8).
 pub(crate) const FRAGMENT_OFFSET: usize = 0x4000;
@@ -85,6 +88,7 @@ struct Key {
     g17d: bool,
     mesh_class: u8,
     mesh_storage: u64,
+    ray: [crate::rt::StageRay; 2],
     surfaces: [u64; 4],
     controls: [u64; 3],
     rsrc_specs: [u64; 4],
@@ -149,8 +153,7 @@ impl Key {
             g17d,
             mesh_class,
             mesh_storage,
-            /* M5 renders run no ray-query stages (stock `render_ray_query: false`). */
-            ray: _,
+            ray,
         } = *a;
         let uapi::drm_aurora_pkt_render {
             ta_prior_render: _,
@@ -215,6 +218,7 @@ impl Key {
             g17d,
             mesh_class,
             mesh_storage,
+            ray,
             surfaces: [depth_base, depth_comp_base, stencil_base, stencil_comp_base],
             controls: [zls_ctrl, ppp_ctrl, ppp_multisamplectl],
             /* A USC stage's offset is per render; its resource specification is not (stock
@@ -305,6 +309,8 @@ struct FragOffsets {
     store_pipeline_2: u16,
     bg_va: u16,
     heapmeta: u16,
+    scissor: u16,
+    dbias: u16,
     depth_clear: u16,
     stencil_clear: u16,
     occlusion: u16,
@@ -380,45 +386,91 @@ impl TaOffsets {
 }
 
 impl FragOffsets {
-    /// Stock `FragOffsets::discover`, render_template.rs:1288-1400.
-    fn discover(fs: &[u8]) -> Option<Self> {
+    /// Stock `FragOffsets::discover`, render_template.rs:1288-1400 (M5 and G17P).
+    fn discover(fs: &[u8], is_m5: bool) -> Option<Self> {
         let [_, store, resume, load] = FRAGMENT_PROGRAMS;
-        let s = find(fs, store, [0x15381, 0x153b9])?;
-        let r = find(fs, resume, [0x15381, 0x153b9, 0x15371, 0x15309])?;
-        let l = find(fs, load, [0x15371, 0x15309, 0x153b9])?;
+        if is_m5 {
+            let s = find(fs, store, [0x15381, 0x153b9])?;
+            let r = find(fs, resume, [0x15381, 0x153b9, 0x15371, 0x15309])?;
+            let l = find(fs, load, [0x15371, 0x15309, 0x153b9])?;
+            let m = find(
+                fs,
+                FRAGMENT_PROGRAMS[0],
+                [
+                    0x15381, 0x153b9, 0x15371, 0x16098, 0x15301, 0x15309, 0x15311, 0x16429,
+                    0x16060, 0x16461, 0x16090, 0x160e0, 0x01499, 0x0a341, 0x1ca28, 0x10211,
+                    0x10420, 0x14080,
+                ],
+            )?;
+            return Some(Self {
+                eot_va: m[0],
+                store_pipeline_2: m[1],
+                bg_va: m[2],
+                heapmeta: m[3],
+                scissor: 0,
+                dbias: 0,
+                depth_clear: m[4],
+                stencil_clear: m[5],
+                occlusion: m[6],
+                tilemap: m[7],
+                layermeta: m[8],
+                aux_fb: [m[9], m[10]],
+                ids: [m[11], m[12], m[13]],
+                pm_scratch: m[14],
+                key: [m[15], m[16]],
+                frag_status: m[17],
+                partial: PartialOffsets {
+                    store_eot_va: s[0],
+                    store_pipeline_2: s[1],
+                    resume_eot_va: r[0],
+                    resume_pipeline_2: r[1],
+                    resume_bg_va: r[2],
+                    resume_stencil: r[3],
+                    load_bg_va: l[0],
+                    load_stencil: l[1],
+                    load_pipeline_2: l[2],
+                },
+            });
+        }
+        let s = find(fs, store, [0x15381])?;
+        let r = find(fs, resume, [0x15381, 0x15371, 0x15309])?;
+        let l = find(fs, load, [0x15371, 0x15309])?;
         let m = find(
             fs,
             FRAGMENT_PROGRAMS[0],
             [
-                0x15381, 0x153b9, 0x15371, 0x16098, 0x15301, 0x15309, 0x15311, 0x16429, 0x16060,
-                0x16461, 0x16090, 0x160e0, 0x01499, 0x0a341, 0x1ca28, 0x10211, 0x10420, 0x14080,
+                0x15381, 0x15371, 0x16098, 0x15109, 0x15101, 0x15301, 0x15309, 0x15311, 0x16429,
+                0x16060, 0x16461, 0x16090, 0x160e0, 0x01499, 0x0a341, 0x1ca28, 0x10211, 0x10420,
+                0x14080,
             ],
         )?;
         Some(Self {
             eot_va: m[0],
-            store_pipeline_2: m[1],
-            bg_va: m[2],
-            heapmeta: m[3],
-            depth_clear: m[4],
-            stencil_clear: m[5],
-            occlusion: m[6],
-            tilemap: m[7],
-            layermeta: m[8],
-            aux_fb: [m[9], m[10]],
-            ids: [m[11], m[12], m[13]],
-            pm_scratch: m[14],
-            key: [m[15], m[16]],
-            frag_status: m[17],
+            store_pipeline_2: 0,
+            bg_va: m[1],
+            heapmeta: m[2],
+            scissor: m[3],
+            dbias: m[4],
+            depth_clear: m[5],
+            stencil_clear: m[6],
+            occlusion: m[7],
+            tilemap: m[8],
+            layermeta: m[9],
+            aux_fb: [m[10], m[11]],
+            ids: [m[12], m[13], m[14]],
+            pm_scratch: m[15],
+            key: [m[16], m[17]],
+            frag_status: m[18],
             partial: PartialOffsets {
                 store_eot_va: s[0],
-                store_pipeline_2: s[1],
+                store_pipeline_2: 0,
                 resume_eot_va: r[0],
-                resume_pipeline_2: r[1],
-                resume_bg_va: r[2],
-                resume_stencil: r[3],
+                resume_pipeline_2: 0,
+                resume_bg_va: r[1],
+                resume_stencil: r[2],
                 load_bg_va: l[0],
                 load_stencil: l[1],
-                load_pipeline_2: l[2],
+                load_pipeline_2: 0,
             },
         })
     }
@@ -565,6 +617,155 @@ fn patch(
     put64(fs, 0x21d9, a.fs_usage_fw_va);
 }
 
+/// Write the per-render fields of `a` into a G17P pair's commands, with stores only (matching
+/// `cmd::encode_sksm_render_g17p` byte for byte).
+fn patch_g17p(
+    ta_off: &TaOffsets,
+    fs_off: &FragOffsets,
+    ta: &mut [u8],
+    fs: &mut [u8; FRAGMENT_BYTES],
+    a: &SksmRenderArgs<'_>,
+) {
+    let v = cmd::G17pRenderDynamic::new(a);
+    let p = a.pkt;
+    let at = usize::from;
+
+    /* The tiling command (0x9c0 B). */
+    put64(ta, 0x04, v.ta_sequence);
+    put64(ta, 0x10, a.kick_record_va);
+    put64(ta, 0x28, a.scene_va);
+    put32(ta, 0x48, v.ta_ordinal_term);
+    put64(
+        ta,
+        TA_PROGRAM + PROGRAM_AREA,
+        a.ta_desc_low_va + TA_PROGRAM as u64,
+    );
+    for o in ta_off.tilemap {
+        put64(ta, at(o), v.tilemap);
+    }
+    for o in ta_off.heapmeta {
+        put64(ta, at(o), v.heapmeta);
+    }
+    for o in ta_off.deflake_stream {
+        put64(ta, at(o), v.deflake_stream);
+    }
+    for o in ta_off.deflake_aux {
+        put64(ta, at(o), v.deflake_aux);
+    }
+    put64(ta, at(ta_off.deflake), v.deflake);
+    put64(ta, at(ta_off.vdm), v.vdm);
+    for o in ta_off.layermeta {
+        put64(ta, at(o), v.ta_layermeta);
+    }
+    for o in ta_off.pm_scratch {
+        put64(ta, at(o), a.pm_scratch);
+    }
+    put64(ta, at(ta_off.pm_metric), a.pm_metric);
+    for o in ta_off.ids {
+        put64(ta, at(o), a.ta_ids);
+    }
+    for o in ta_off.key {
+        put64(ta, at(o), v.key);
+    }
+    put64(ta, at(ta_off.ta_status), a.ta_status_va | 1);
+    put32(ta, 0x7a0, a.stamp_val);
+    put32(ta, 0x7a4, u32::from(a.fragment_busy));
+    put64(ta, 0x7a8, a.fs_kick_ts & 0x00ff_ffff_ffff);
+    put8(ta, 0x7b0, a.pass_seq);
+    put8(ta, 0x7b1, a.pass_seq);
+    put32(ta, 0x7d6, v.deflake_stream as u32);
+    put32(ta, 0x86e, (a.ta_ids >> 32) as u32);
+    put64(ta, 0x87a, p.sampler_heap);
+    put32(ta, 0x882, p.sampler_count);
+    put32(ta, 0x886, v.sampler_max);
+    put32(ta, 0x8b6, a.stamp_val);
+    put32(ta, 0x8c2, u32::from(a.ta_notify));
+    put64(ta, 0x8c6, v.ta_completion);
+    put64(ta, 0x8ce, a.ta_ids & 0xffff_ffff);
+    put32(ta, 0x8d6, a.ordinal as u32);
+    put64(ta, 0x8fe, a.timestamp_va);
+    if a.ordinal == 0 {
+        put8(ta, 0x93e, 0xd0);
+        put8(ta, 0x93f, 0x91);
+    } else {
+        put8(ta, 0x93e, 0);
+        put8(ta, 0x93f, 0);
+    }
+    put64(ta, 0x945, a.ta_status_va);
+
+    /* The fragment command (0x2240 B). */
+    put64(fs, 0x04, v.fs_sequence);
+    put64(fs, 0x20, a.kick_record_va);
+    put64(fs, 0x30, a.scene_va);
+    put64(fs, 0x40, a.tilemap_va);
+    put8(fs, 0x90, a.pass_seq);
+    for base in FRAGMENT_PROGRAMS {
+        put64(fs, base + PROGRAM_AREA, a.fs_desc_low_va + base as u64);
+    }
+    put64(fs, at(fs_off.eot_va), v.eot_va);
+    put64(fs, at(fs_off.bg_va), v.bg_va);
+    put64(fs, at(fs_off.heapmeta), a.heapmeta_va);
+    put64(fs, at(fs_off.scissor), p.isp_scissor_base);
+    put64(fs, at(fs_off.dbias), p.isp_dbias_base);
+    put64(fs, at(fs_off.depth_clear), u64::from(p.depth_clear_value));
+    put64(fs, at(fs_off.stencil_clear), v.stencil_word);
+    put64(fs, at(fs_off.occlusion), p.isp_oclqry_base);
+    put64(fs, at(fs_off.tilemap), a.tilemap_va);
+    put64(fs, at(fs_off.layermeta), a.layermeta_va);
+    for o in fs_off.aux_fb {
+        put64(fs, at(o), a.aux_fb_va);
+    }
+    for o in fs_off.ids {
+        put64(fs, at(o), a.fs_ids);
+    }
+    put64(fs, at(fs_off.pm_scratch), a.pm_scratch);
+    for o in fs_off.key {
+        put64(fs, at(o), v.key);
+    }
+    put64(fs, at(fs_off.frag_status), a.fs_status_va | 1);
+    let po = &fs_off.partial;
+    put64(fs, at(po.store_eot_va), v.peot_va);
+    put64(fs, at(po.resume_eot_va), v.peot_va);
+    put64(fs, at(po.resume_bg_va), v.pbg_va);
+    put64(fs, at(po.resume_stencil), v.stencil_word);
+    put64(fs, at(po.load_bg_va), v.pbg_va);
+    put64(fs, at(po.load_stencil), v.stencil_word);
+    put64(fs, 0x1d20, p.isp_dbias_base);
+    put64(fs, 0x1d30, p.isp_scissor_base);
+    put64(fs, 0x1d40, p.isp_oclqry_base);
+    put64(fs, 0x1e80, v.bg_va);
+    put64(fs, 0x1eb0, v.pbg_va);
+    put64(fs, 0x1f7c, v.eot_va);
+    put64(fs, 0x1f9c, v.peot_va);
+    put32(fs, 0x1fa8, p.depth_clear_value);
+    put32(fs, 0x2108, (a.fs_ids >> 32) as u32);
+    put32(fs, 0x2150, a.stamp_val);
+    put64(fs, 0x2160, v.fs_completion);
+    put64(fs, 0x2168, a.fs_ids & 0xffff_ffff);
+    put32(fs, 0x2170, a.ordinal as u32);
+    put64(fs, 0x2198, a.timestamp_va);
+    put64(fs, 0x21a0, a.timestamp_va + 8);
+    put64(fs, 0x21d7, a.fs_status_va);
+    put64(fs, 0x21df, a.fs_status_fw_va);
+}
+
+fn patch_pair(
+    is_m5: bool,
+    ta_off: &TaOffsets,
+    fs_off: &FragOffsets,
+    ta: &mut [u8],
+    fs: &mut [u8; FRAGMENT_BYTES],
+    a: &SksmRenderArgs<'_>,
+) {
+    if is_m5 {
+        if let Ok(ta_m5) = <&mut [u8; TA_BYTES]>::try_from(&mut ta[..TA_BYTES]) {
+            patch(ta_off, fs_off, ta_m5, fs, a);
+        }
+    } else {
+        patch_g17p(ta_off, fs_off, ta, fs, a);
+    }
+}
+
 /// One cached encoding (stock `TemplateEntry`).
 struct TemplateEntry {
     state: State,
@@ -574,38 +775,55 @@ struct TemplateEntry {
     ta_off: TaOffsets,
     fs_off: FragOffsets,
     slots: (KickSlots, KickSlots),
-    ta: [u8; TA_BYTES],
+    ta: [u8; TA_MAX_BYTES],
     fs: [u8; FRAGMENT_BYTES],
 }
 
 /// A render pair's templates (stock `TemplateSlot`): the cache, which generation each ring slot
 /// holds, and the cached memory full encodes run in.
 pub(crate) struct TemplateSlot {
+    is_m5: bool,
     next_generation: u64,
     use_clock: u64,
     last_hit: usize,
     tags: [u64; TEMPLATE_CACHE_ENTRIES],
     occupied: u128,
     slot_gen: [u64; RING_SLOTS_MAX],
-    work_ta: [u8; TA_BYTES],
+    work_ta: [u8; TA_MAX_BYTES],
     work_fs: [u8; FRAGMENT_BYTES],
-    verify_ta: [u8; TA_BYTES],
+    verify_ta: [u8; TA_MAX_BYTES],
     verify_fs: [u8; FRAGMENT_BYTES],
     entries: [Option<KVBox<TemplateEntry>>; TEMPLATE_CACHE_ENTRIES],
 }
 
 impl TemplateSlot {
-    /// An empty cache, built in place (it is too large for the stack); entries are allocated as
-    /// templates first appear (stock `new_box`).
+    /// An empty M5 cache, built in place (it is too large for the stack).
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn new() -> Result<KVBox<Self>> {
+        Self::new_for(true)
+    }
+
+    /// An empty cache for M5 (`is_m5 = true`) or G17P (`is_m5 = false`), built in place;
+    /// entries are allocated as templates first appear (stock `new_box`).
+    pub(crate) fn new_for(is_m5: bool) -> Result<KVBox<Self>> {
         let t = KVBox::<Self>::new_uninit(GFP_KERNEL)?;
         let p = t.as_ptr().cast_mut();
-        // SAFETY: every field but `entries` is integers or byte arrays, valid zeroed; `entries`
-        // is written whole next.
+        // SAFETY: every field but `entries` is integers, bools or byte arrays, valid zeroed;
+        // `is_m5` and `entries` are written explicitly next.
         unsafe {
             core::ptr::write_bytes(p, 0, 1);
+            core::ptr::addr_of_mut!((*p).is_m5).write(is_m5);
             core::ptr::addr_of_mut!((*p).entries).write([const { None }; TEMPLATE_CACHE_ENTRIES]);
             Ok(t.assume_init())
+        }
+    }
+
+    #[inline]
+    fn ta_len(&self) -> usize {
+        if self.is_m5 {
+            TA_BYTES
+        } else {
+            G17P_TA_BYTES
         }
     }
 
@@ -671,12 +889,14 @@ impl TemplateSlot {
         let Some(v) = self.victim() else {
             return Path::Full;
         };
-        let offsets = TaOffsets::discover(&self.work_ta).zip(FragOffsets::discover(&self.work_fs));
+        let ta_len = self.ta_len();
+        let offsets = TaOffsets::discover(&self.work_ta[..ta_len])
+            .zip(FragOffsets::discover(&self.work_fs, self.is_m5));
         let (Some((ta_off, fs_off)), Some(e)) = (offsets, self.entries[v].as_deref_mut()) else {
             self.clear(v);
             return Path::Unmapped;
         };
-        e.ta.copy_from_slice(&self.work_ta);
+        e.ta[..ta_len].copy_from_slice(&self.work_ta[..ta_len]);
         e.fs.copy_from_slice(&self.work_fs);
         e.key = key;
         e.ta_off = ta_off;
@@ -694,11 +914,15 @@ impl TemplateSlot {
 
     /// Encode `a` in full into the cached work buffers.
     fn encode_full(&mut self, a: &SksmRenderArgs<'_>) -> (KickSlots, KickSlots) {
-        cmd::encode_sksm_render_m5(&mut self.work_ta, &mut self.work_fs, a)
+        if self.is_m5 {
+            cmd::encode_sksm_render_m5(&mut self.work_ta[..TA_BYTES], &mut self.work_fs, a)
+        } else {
+            cmd::encode_sksm_render_g17p(&mut self.work_ta[..G17P_TA_BYTES], &mut self.work_fs, a)
+        }
     }
 }
 
-/// Encode a pair's commands for `a` into ring slot `slot`, whose tiling and fragment commands
+/// Encode an M5 pair's commands for `a` into ring slot `slot`, whose tiling and fragment commands
 /// are `ta` and `fs` (write-combined, never read), through `tpl` (stock `encode`,
 /// render_template.rs:1874-2113).
 pub(crate) fn encode(
@@ -708,12 +932,35 @@ pub(crate) fn encode(
     a: &SksmRenderArgs<'_>,
     tpl: &mut TemplateSlot,
 ) -> ((KickSlots, KickSlots), Path) {
+    encode_slice(&mut ta[..], fs, slot, a, tpl)
+}
+
+/// Encode a G17P pair's commands for `a` into ring slot `slot` through `tpl`.
+pub(crate) fn encode_g17p(
+    ta: &mut [u8; G17P_TA_BYTES],
+    fs: &mut [u8; FRAGMENT_BYTES],
+    slot: usize,
+    a: &SksmRenderArgs<'_>,
+    tpl: &mut TemplateSlot,
+) -> ((KickSlots, KickSlots), Path) {
+    encode_slice(&mut ta[..], fs, slot, a, tpl)
+}
+
+fn encode_slice(
+    ta: &mut [u8],
+    fs: &mut [u8; FRAGMENT_BYTES],
+    slot: usize,
+    a: &SksmRenderArgs<'_>,
+    tpl: &mut TemplateSlot,
+) -> ((KickSlots, KickSlots), Path) {
+    let ta_len = tpl.ta_len();
+    let is_m5 = tpl.is_m5;
     let key = Key::new(a);
     let tag = key.tag();
     let hit = tpl.lookup(tag, &key);
     let Some((i, slot)) = hit.zip((slot < RING_SLOTS_MAX).then_some(slot)) else {
         let out = tpl.encode_full(a);
-        ta.copy_from_slice(&tpl.work_ta);
+        ta[..ta_len].copy_from_slice(&tpl.work_ta[..ta_len]);
         fs.copy_from_slice(&tpl.work_fs);
         if slot >= RING_SLOTS_MAX {
             return (out, Path::Full);
@@ -730,28 +977,44 @@ pub(crate) fn encode(
     match e.state {
         State::Admitted if tpl.slot_gen[slot] == e.generation => {
             /* The slot holds this template: its per-render fields only, in place. */
-            patch(&e.ta_off, &e.fs_off, ta, fs, a);
+            patch_pair(is_m5, &e.ta_off, &e.fs_off, &mut ta[..ta_len], fs, a);
             (e.slots, Path::Patched)
         }
         State::Admitted => {
             /* The slot's first use of this template: patch the cached copy, then copy it in
              * order. */
-            patch(&e.ta_off, &e.fs_off, &mut e.ta, &mut e.fs, a);
-            ta.copy_from_slice(&e.ta);
+            patch_pair(
+                is_m5,
+                &e.ta_off,
+                &e.fs_off,
+                &mut e.ta[..ta_len],
+                &mut e.fs,
+                a,
+            );
+            ta[..ta_len].copy_from_slice(&e.ta[..ta_len]);
             fs.copy_from_slice(&e.fs);
             tpl.slot_gen[slot] = e.generation;
             (e.slots, Path::Patched)
         }
         State::Pending => {
             /* Patch a copy of the template; admit it only if it matches a full encode. */
-            tpl.verify_ta.copy_from_slice(&e.ta);
+            tpl.verify_ta[..ta_len].copy_from_slice(&e.ta[..ta_len]);
             tpl.verify_fs.copy_from_slice(&e.fs);
             let (ta_off, fs_off, generation, seen) = (e.ta_off, e.fs_off, e.generation, e.slots);
-            patch(&ta_off, &fs_off, &mut tpl.verify_ta, &mut tpl.verify_fs, a);
+            patch_pair(
+                is_m5,
+                &ta_off,
+                &fs_off,
+                &mut tpl.verify_ta[..ta_len],
+                &mut tpl.verify_fs,
+                a,
+            );
             let out = tpl.encode_full(a);
-            ta.copy_from_slice(&tpl.work_ta);
+            ta[..ta_len].copy_from_slice(&tpl.work_ta[..ta_len]);
             fs.copy_from_slice(&tpl.work_fs);
-            let same = tpl.verify_ta == tpl.work_ta && tpl.verify_fs == tpl.work_fs && seen == out;
+            let same = tpl.verify_ta[..ta_len] == tpl.work_ta[..ta_len]
+                && tpl.verify_fs == tpl.work_fs
+                && seen == out;
             let (state, slot_gen, path) = if same {
                 (State::Admitted, generation, Path::Verified)
             } else {
@@ -765,7 +1028,7 @@ pub(crate) fn encode(
         }
         State::Rejected | State::Empty => {
             let out = tpl.encode_full(a);
-            ta.copy_from_slice(&tpl.work_ta);
+            ta[..ta_len].copy_from_slice(&tpl.work_ta[..ta_len]);
             fs.copy_from_slice(&tpl.work_fs);
             tpl.slot_gen[slot] = 0;
             (out, Path::Full)

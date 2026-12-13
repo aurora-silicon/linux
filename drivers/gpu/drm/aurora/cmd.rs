@@ -3500,6 +3500,67 @@ pub(crate) fn encode_sksm_render_g17p(
     )
 }
 
+/// The per-render values of a G17P HAL200 render's two commands, which
+/// `encode_sksm_render_g17p` writes and `template` patches in place.
+pub(crate) struct G17pRenderDynamic {
+    pub(crate) ta_sequence: u64,
+    pub(crate) fs_sequence: u64,
+    pub(crate) ta_ordinal_term: u32,
+    pub(crate) tilemap: u64,
+    pub(crate) heapmeta: u64,
+    pub(crate) ta_layermeta: u64,
+    pub(crate) deflake: u64,
+    pub(crate) deflake_aux: u64,
+    pub(crate) deflake_stream: u64,
+    pub(crate) vdm: u64,
+    pub(crate) key: u64,
+    pub(crate) ta_completion: u64,
+    pub(crate) fs_completion: u64,
+    pub(crate) sampler_max: u32,
+    pub(crate) bg_va: u64,
+    pub(crate) eot_va: u64,
+    pub(crate) pbg_va: u64,
+    pub(crate) peot_va: u64,
+    pub(crate) stencil_word: u64,
+}
+
+impl G17pRenderDynamic {
+    pub(crate) fn new(a: &SksmRenderArgs<'_>) -> Self {
+        let p = a.pkt;
+        let d = SksmRenderPassDerived::compute(p, a.usc_exec_base);
+        let deflake = compact_va(a.deflake_va) & 0xffff_ffff;
+        let deflake_20 = compact_va(a.deflake_va + 0x20) & 0xffff_ffff;
+        let deflake_2a0 = compact_va(a.deflake_va + 0x2a0) & 0xffff_ffff;
+        let completion =
+            |kick_ts: u64| (kick_ts & 0x00ff_ffff_ffff) | (u64::from(a.pass_seq) << 40);
+        Self {
+            ta_sequence: a.ordinal.wrapping_mul(2).wrapping_add(1),
+            fs_sequence: a.ordinal.wrapping_mul(2),
+            ta_ordinal_term: (a.ordinal as u32).wrapping_add((a.ordinal / 2) as u32),
+            tilemap: compact_va(a.tilemap_va),
+            heapmeta: compact_va(a.heapmeta_va) | (1u64 << 63),
+            ta_layermeta: compact_va(a.layermeta_va),
+            deflake: deflake | (1u64 << 50),
+            deflake_aux: deflake_20,
+            deflake_stream: deflake_2a0,
+            vdm: compact_va(p.vdm_ctrl_stream_base),
+            key: (u64::from(a.context_id) << 8) | u64::from(a.work_state_word & 0x3f),
+            ta_completion: completion(a.ta_kick_ts),
+            fs_completion: completion(a.fs_kick_ts),
+            sampler_max: if p.sampler_count == 0 {
+                0
+            } else {
+                p.sampler_count.saturating_add(1)
+            },
+            bg_va: d.bg_va,
+            eot_va: d.eot_va,
+            pbg_va: d.pbg_va,
+            peot_va: d.peot_va,
+            stencil_word: u64::from(d.stencil_clear),
+        }
+    }
+}
+
 /// The per-render values of an M5 render's two commands, which `encode_sksm_render_m5` writes and
 /// a template patches (`template`; stock `TemplateSlot::patch`,
 /// g17/fw/m5/render_template.rs:1619-1846).
