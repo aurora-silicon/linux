@@ -75,6 +75,9 @@ static int dcp_peer_training(struct apple_dcp *dcp, enum dcp_peer_link_state fro
 {
 	lockdep_assert_held(&dcp->peer_link_lock);
 	guard(mutex)(&dcp_peer_lock);
+	if (from == DCP_PEER_HPD_LOW &&
+	    dcp->peer_attachment != READ_ONCE(dcp->typec_generation))
+		return -ESTALE;
 	if (dcp->peer_link != from || dcp->peer_reserved || dcp->peer_transition_active ||
 	    dcp->crashed || dcp->peer_unbinding || dcp->peer_quarantined ||
 	    !dptx_service_available(&dcp->dptxport[0]))
@@ -107,6 +110,8 @@ int dcp_peer_hpd_v27(struct apple_dcp *dcp, bool high, unsigned int timeout_ms)
 	if (!dptx_service_available(port) || !READ_ONCE(port->connected))
 		return -ENODEV;
 	if (high) {
+		if (port->release_owed)
+			return -EBUSY;
 		scoped_guard(mutex, &dcp_peer_lock) {
 			if (dcp->peer_link == DCP_PEER_ATTACHED)
 				return 0;
@@ -117,13 +122,16 @@ int dcp_peer_hpd_v27(struct apple_dcp *dcp, bool high, unsigned int timeout_ms)
 	}
 	if (!ret)
 		ret = dptxport_send_hpd(port->service, high, timeout_ms);
+	if (!ret && high)
+		ret = dcp_peer_attached(dcp);
 	if (ret) {
+		/* The old request still owns the port. Reconnect must drain
+		 * its release ticket before starting another generation.
+		 */
 		dcp_peer_retire_link(dcp);
-		return ret;
+		port->release_owed = true;
 	}
-	if (high)
-		return dcp_peer_attached(dcp);
-	return 0;
+	return ret;
 }
 
 static bool dcp_peer_ready(struct apple_dcp *dcp)

@@ -629,6 +629,8 @@ struct apple_dcp_hw_data {
 	bool v27_sleep_transport;
 	/* Firmware-27 dual-pipe logical peer reservation on external processors. */
 	enum dcp_peer_role_v27 v27_peer_role;
+	/* Safe single-engine catalog ceiling when DPTX reports no usable caps. */
+	u32 v27_fallback_clock_khz;
 	/* External processor holds the internal DCP's pipe/power while active. */
 	bool ext_holds_int_pipe;
 	/* Apply firmware-27 Type-C route only after the PHY finishes its mode change. */
@@ -2091,6 +2093,8 @@ bool iomfb_present_brightness_only_h17p(struct apple_dcp *dcp);
 bool iomfb_present_complete_h17p(struct apple_dcp *dcp, bool shown);
 void iomfb_present_failed_h17p(struct apple_dcp *dcp);
 bool iomfb_retire_dropped_present_h17p(struct apple_dcp *dcp, u64 *attachment);
+void iomfb_hold_scanout_h17p(struct apple_dcp *dcp);
+void iomfb_release_dropped_h17p(struct apple_dcp *dcp);
 bool iomfb_retire_stalled_present_h17p(struct apple_dcp *dcp);
 bool iomfb_uses_queue(struct apple_dcp *dcp);
 bool iomfb_present_lost(struct apple_dcp *dcp, bool poweroff);

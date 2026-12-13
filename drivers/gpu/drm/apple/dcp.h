@@ -82,6 +82,7 @@ int dcp_peer_modeset_v27(struct apple_dcp *dcp, u32 timing, u32 color, u32 min_v
 bool dcp_peer_link_busy_v27(struct apple_dcp *dcp);
 bool dcp_peer_present_allowed_v27(struct apple_dcp *dcp);
 void dcp_peer_service_lost_v27(struct apple_dcp *dcp);
+void dcp_peer_retry_hpd_v27(struct apple_dcp *dcp, u64 generation);
 int dcp_peer_hpd_v27(struct apple_dcp *dcp, bool high, unsigned int timeout_ms);
 bool dcp_t6031_output_usable(struct device_node *np);
 void dcp_peer_timeout_v27(struct apple_dcp *dcp);
@@ -94,7 +95,13 @@ int dcp_peer_color_v27(struct apple_dcp *dcp, struct iomfb_set_matrix_req *matri
 int dcp_peer_stop_v27(struct apple_dcp *dcp);
 int dcp_peer_stop_wait_v27(struct apple_dcp *dcp, unsigned int timeout_ms);
 struct apple_dcp *dcp_peer_scanout_v27(struct apple_dcp *dcp);
-void dcp_peer_swap_armed_v27(struct apple_dcp *dcp, u32 id);
+void dcp_peer_swap_begin_v27(struct apple_dcp *dcp, u32 id);
+bool dcp_peer_swap_publish_v27(struct apple_dcp *dcp, u32 id);
+bool dcp_peer_swap_aborted_v27(struct apple_dcp *dcp, u32 id);
+bool dcp_peer_swap_event_v27(struct apple_dcp *dcp, u32 id, enum dcp_peer_event_v27 event,
+			     bool shown, dcp_callback_t report);
+void dcp_peer_start_reply_v27(struct apple_dcp *peer, dcp_callback_t callback,
+			      const void *data, size_t size);
 void dcp_peer_swap_failed_v27(struct apple_dcp *dcp);
 void dcp_peer_record_retired_v27(struct apple_dcp *dcp, u32 swap_id);
 bool dcp_peer_swap_complete_v27(struct apple_dcp *dcp, u32 id, ktime_t now, bool shown,

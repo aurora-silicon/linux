@@ -4516,6 +4516,20 @@ void dcp_retry_placeholder_edid(struct apple_dcp *dcp,
 	schedule_delayed_work(&dcp->placeholder_edid_wq, msecs_to_jiffies(300));
 }
 
+/* Retry a pulse only for the session which requested it. A tunnel that
+ * stays low must wait for HPD high before it asks for a display again.
+ */
+void dcp_peer_retry_hpd_v27(struct apple_dcp *dcp, u64 generation)
+{
+	guard(mutex)(&dcp->hpd_mutex);
+	if (dcp->hw.v27_peer_role != DCP_PEER_PRIMARY || !dcp->typec_work_enabled ||
+	    !dcp->typec_cable_connected || generation != dcp->typec_generation ||
+	    READ_ONCE(dcp->typec_crtc_off) || READ_ONCE(dcp->crashed))
+		return;
+	dcp->typec_reconnect_recovery = true;
+	dcp_queue_typec_reconnect_locked(dcp, DPTX_RECONNECT_DELAY);
+}
+
 static void dcp_placeholder_edid_work(struct work_struct *work)
 {
 	struct apple_dcp *dcp =
@@ -4523,7 +4537,7 @@ static void dcp_placeholder_edid_work(struct work_struct *work)
 			     placeholder_edid_wq);
 	struct apple_epic_service *service;
 	u64 generation;
-	int ret;
+	int ret = 0;
 
 	mutex_lock(&dcp->hpd_mutex);
 	generation = dcp->placeholder_generation;
@@ -4568,6 +4582,8 @@ static void dcp_placeholder_edid_work(struct work_struct *work)
 out_unlock:
 	WRITE_ONCE(dcp->typec_hpd_held, false);
 	mutex_unlock(&dcp->hpd_mutex);
+	if (ret && dcp->hw.v27_peer_role == DCP_PEER_PRIMARY)
+		dcp_peer_retry_hpd_v27(dcp, generation);
 }
 
 #define DCP_LINK_RECOVERY_TRIES		4
@@ -7228,10 +7244,13 @@ static void _dcp_poweron(struct apple_dcp *dcp)
 	case DCP_FIRMWARE_V_27_0:
 		if (READ_ONCE(dcp->peer_quarantined))
 			return;
-		iomfb_poweron_v27(dcp);
 		if (dcp->hw.v27_peer_role == DCP_PEER_PRIMARY) {
-			guard(mutex)(&dcp_peer_lock);
-			dcp->peer_powered_down = false;
+			int ret = dcp_peer_poweron_v27(dcp);
+
+			if (ret)
+				dev_err(dcp->dev, "paired wake refused: %d\n", ret);
+		} else {
+			iomfb_poweron_v27(dcp);
 		}
 		break;
 	default:
@@ -11067,6 +11086,11 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	if (fw_compat == DCP_FIRMWARE_V_27_0 &&
 	    of_device_is_compatible(dev->of_node, "apple,t6031-dcpext")) {
 		dcp->hw.v27_peer_role = dcp_t6031_peer_role(dev->of_node);
+		/* The primary queues commands on the secondary under its own
+		 * IOMFB lock. Replies only take the owner's callback spinlock.
+		 */
+		if (dcp->hw.v27_peer_role == DCP_PEER_SECONDARY)
+			lockdep_set_subclass(&dcp->iomfb.lock, SINGLE_DEPTH_NESTING);
 		if (!dcp->hw.firmware_dma_bits)
 			dcp->hw.firmware_dma_bits = 41;
 		dcp->hw.num_dptx_ports = 2;
@@ -18339,6 +18363,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6030_dcpext = {
 };
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t6031_dcpext = {
+	.v27_fallback_clock_khz = 1196340,
 	.external_processor = true,
 	.num_dptx_ports = 2,
 	.afk_name_fallback = true,

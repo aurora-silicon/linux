@@ -7941,17 +7941,33 @@ void iomfb_present_failed_h17p(struct apple_dcp *dcp)
 	}
 }
 
-bool iomfb_present_complete_h17p(struct apple_dcp *dcp, bool shown)
+/* Transfer the atomic transaction's reference before advancing the queue. */
+void iomfb_hold_scanout_h17p(struct apple_dcp *dcp)
 {
-	struct iomfb_transaction *transaction = dcp->iomfb.active;
+	lockdep_assert_held(&dcp->iomfb.lock);
+	if (dcp->iomfb.next_scanout) {
+		list_add_tail(&dcp->iomfb.next_scanout->link, &dcp->iomfb.dropped);
+		dcp->iomfb.next_scanout = NULL;
+	}
+}
+
+/* A later completed present or a confirmed paired stop retires these. */
+void iomfb_release_dropped_h17p(struct apple_dcp *dcp)
+{
 	struct iomfb_scanout_h17p *dropped, *next;
 
 	lockdep_assert_held(&dcp->iomfb.lock);
-	/* The firmware is past every present before this one. */
 	list_for_each_entry_safe(dropped, next, &dcp->iomfb.dropped, link) {
 		list_del(&dropped->link);
 		iomfb_scanout_release_h17p(dropped);
 	}
+}
+
+bool iomfb_present_complete_h17p(struct apple_dcp *dcp, bool shown)
+{
+	struct iomfb_transaction *transaction = dcp->iomfb.active;
+
+	iomfb_release_dropped_h17p(dcp);
 	if (transaction) {
 		transaction->completed = true;
 		if (transaction->backlight_reserved) {
@@ -8009,7 +8025,13 @@ iomfb_retire_present_locked_h17p(struct apple_dcp *dcp,
 		return IOMFB_RETIRE_NONE;
 	if (check_channels_idle && !iomfb_channels_idle(dcp))
 		return IOMFB_RETIRE_NONE;
-	if (!dcp_present_retire_h17p(state, swap_id))
+	/* A D597 on just one engine can leave the other silent. Its own
+	 * abort ID slot lets stop drain even with a full retired table.
+	 * The scanout still moves to dropped until both engines stop.
+	 */
+	if (dcp_peer_swap_aborted_v27(dcp, swap_id))
+		dcp_present_abort_h17p(state, swap_id);
+	else if (!dcp_present_retire_h17p(state, swap_id))
 		return IOMFB_RETIRE_FULL;
 
 	*retired_swap_id = swap_id;
@@ -8023,11 +8045,7 @@ iomfb_retire_present_locked_h17p(struct apple_dcp *dcp,
 	iomfb_present_failed_h17p(dcp);
 	if (!iomfb_present_brightness_only_h17p(dcp)) {
 		dcp_unarm_retained_framebuffers(dcp, swap_id);
-		if (dcp->iomfb.next_scanout) {
-			list_add_tail(&dcp->iomfb.next_scanout->link,
-				      &dcp->iomfb.dropped);
-			dcp->iomfb.next_scanout = NULL;
-		}
+		iomfb_hold_scanout_h17p(dcp);
 	}
 	iomfb_queue_advance(dcp);
 	return IOMFB_RETIRE_DONE;
@@ -8052,6 +8070,10 @@ bool iomfb_retire_dropped_present_h17p(struct apple_dcp *dcp, u64 *attachment)
 		*attachment = dcp->present_state_h17p.attachment;
 		res = iomfb_retire_present_locked_h17p(dcp, true, false, false,
 						       &swap_id);
+		/* A full table leaves the paired present live for a terminal event. */
+		if (res == IOMFB_RETIRE_FULL && dcp->hw.v27_peer_role == DCP_PEER_PRIMARY &&
+		    READ_ONCE(dcp->peer_frames.active))
+			return false;
 	}
 	if (res == IOMFB_RETIRE_DONE)
 		dcp_peer_record_retired_v27(dcp, swap_id);

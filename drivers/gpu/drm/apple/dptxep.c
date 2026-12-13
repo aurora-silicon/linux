@@ -1251,9 +1251,10 @@ static void dptxport_init_props(struct apple_epic_service *service, s64 unit,
 	if (unit < 0 || unit >= ARRAY_SIZE(dcp->dptxport))
 		return;
 	if (parse(props, size, &ctx) || parse_dptx_caps(&ctx, &caps)) {
-		if (!unit && (dcp->hw.v27_peer_role == DCP_PEER_PRIMARY ||
-			      dcp->hw.v27_peer_role == DCP_PEER_SECONDARY)) {
-			memset(&dcp->dptxport[0].caps, 0, sizeof(caps));
+		if (!unit && dcp->hw.v27_fallback_clock_khz) {
+			WRITE_ONCE(dcp->dptxport[0].caps.total_rate, 0);
+			WRITE_ONCE(dcp->dptxport[0].caps.active_rate, 0);
+			WRITE_ONCE(dcp->dptxport[0].caps.width, 0);
 			dev_warn(dcp->dev, "missing port capabilities, merged timings disabled\n");
 		}
 		return;

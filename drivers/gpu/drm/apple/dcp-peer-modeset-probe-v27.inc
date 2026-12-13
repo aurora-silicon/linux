@@ -121,6 +121,10 @@ static int dcp_peer_probe_quiesce(struct apple_dcp *dcp, struct apple_dcp *peer,
 	 * the single-pipe handler and mark the peer crashed.
 	 */
 	dcp_peer_sync_retired_v27(dcp, peer);
+	if (dcp->hw.v27_peer_role == DCP_PEER_PRIMARY) {
+		guard(mutex)(&dcp->iomfb.lock);
+		iomfb_release_dropped_h17p(dcp);
+	}
 	{
 		guard(mutex)(&dcp_peer_lock);
 		/* Pair with smp_load_acquire() in dcp_peer_stop_v27() so mode_state.valid == false is visible first. */
