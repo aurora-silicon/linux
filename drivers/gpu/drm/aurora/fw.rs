@@ -2522,6 +2522,24 @@ struct SksmTxState {
     devctl_posted: u64,
 }
 
+/// Leave one slot empty so the wrapped cursors always distinguish full from empty.
+pub(crate) fn devctl_try_advance(prod: u32, cons: u32, posted: u64) -> Result<(u32, u64)> {
+    let next = prod.wrapping_add(1) & 0xff;
+    if next == cons & 0xff {
+        return Err(EBUSY);
+    }
+    Ok((next, posted + 1))
+}
+
+pub(crate) fn devctl_witnessed(prod: u32, cons: u32, posted: u64) -> u64 {
+    let pending = u64::from(prod.wrapping_sub(cons) & 0xff);
+    posted.saturating_sub(pending)
+}
+
+pub(crate) fn devctl_fence(posted: u64) -> u64 {
+    posted + 1
+}
+
 struct QidPool {
     bitmap: [u64; 2], /* 128 QIDs: [0..32) and [64..96) render TA/FS pairs, [32..64) compute */
 }
@@ -5734,10 +5752,7 @@ impl Firmware {
             // SAFETY: `ctrl_st` is a valid device-lifetime `FwRingState`.
             let cons =
                 unsafe { u32::from_le(core::ptr::read_volatile(&raw const (*ctrl_st).consumer)) };
-            let next = (prod + 1) & 0xff;
-            if next == cons & 0xff {
-                return Err(EBUSY);
-            }
+            let (next, posted) = devctl_try_advance(prod, cons, tx.devctl_posted)?;
             // SAFETY: `ring` has 256 0x40-byte `FwDevctlRec` slots; `prod < 256`.
             unsafe {
                 let rec = ring.add(prod as usize).cast::<u8>();
@@ -5751,7 +5766,7 @@ impl Firmware {
                 }
                 shim::dsb_sy();
                 tx.devctl_prod = next;
-                tx.devctl_posted += 1;
+                tx.devctl_posted = posted;
                 core::ptr::write_volatile(&raw mut (*ctrl_st).producer, next.to_le());
                 shim::clean_range(ctrl_st.cast::<u8>(), core::mem::size_of::<FwRingState>());
             }
@@ -5809,8 +5824,7 @@ impl Firmware {
         // SAFETY: `ctrl_st` is a valid device-lifetime `FwRingState`.
         let cons =
             unsafe { u32::from_le(core::ptr::read_volatile(&raw const (*ctrl_st).consumer)) };
-        let pending = u64::from(tx.devctl_prod.wrapping_sub(cons) & 0xff);
-        tx.devctl_posted.saturating_sub(pending)
+        devctl_witnessed(tx.devctl_prod, cons, tx.devctl_posted)
     }
 
     /// A QoS ID for a new SKSM context (`SksmQos::acquire_id`).
@@ -5822,7 +5836,7 @@ impl Firmware {
     /// firmware consumed one posted after this, it is done with everything before (stock
     /// `control_fence`, g17/channel.rs:33-42).
     pub(crate) fn control_fence(&self) -> u64 {
-        self.sksm_tx.lock().devctl_posted + 1
+        devctl_fence(self.sksm_tx.lock().devctl_posted)
     }
 
     /// What a new VM's ASID is picked by (`Vm::attach_queue`, `uat::pick_asid`): firmware's
@@ -7366,21 +7380,6 @@ impl Firmware {
         }
         /* An acknowledgement of a channel error of this queue goes first. */
         self.post_channel_error_acks();
-        let rtk = self.rtk_pri.load(Ordering::Acquire) as *mut bindings::apple_rtkit;
-        if rtk.is_null() {
-            return false;
-        }
-        let (ctrl_st, ring) = {
-            let store = self.init_store.lock();
-            match store.as_ref() {
-                Some(owned) => (owned.data.pri_ctrl_state, owned.data.pri_devctl_ring),
-                None => return false,
-            }
-        };
-        if ctrl_st.is_null() || ring.is_null() {
-            return false;
-        }
-
         /* Read firmware-populated scheduler identity bytes at [0x00, 0x01, 0x04, 0x26]
          * and pack them in wire record order [byte(0x26), byte(0x00), byte(0x01), byte(0x04)]. */
         shim::flush_inval_range(sched_cpu, 64);
@@ -7400,59 +7399,19 @@ impl Firmware {
             abi::DEVCTL_G17P_SCHED_RELEASE
         };
 
-        let next = {
-            let mut tx = self.sksm_tx.lock();
-            let prod = tx.devctl_prod & 0xff;
-            // SAFETY: `ring` has 256 0x40-byte `FwDevctlRec` slots.
-            unsafe {
-                let rec = ring.add(prod as usize).cast::<u8>();
-                let slice =
-                    core::slice::from_raw_parts_mut(rec, core::mem::size_of::<FwDevctlRec>());
-                slice.fill(0);
-                put_u32(slice, 0x00, opcode);
-                put_u32(slice, 0x04, 0);
-                slice[0x08..0x0c].copy_from_slice(&id);
-                put_u64(slice, 0x0c, sched_va);
-                shim::clean_range(rec, core::mem::size_of::<FwDevctlRec>());
-
-                /* G17P `SchedulerStateRelease` (0x14) counts toward `POWER_ASSERT_TALLY`;
-                 * M5 `M5SchedulerStateRelease` (0x13) does not. */
-                if !is_m5 {
-                    self.inc_sksm_power_assert_tally();
-                }
-                shim::dsb_sy();
-
-                let n = (prod + 1) & 0xff;
-                tx.devctl_prod = n;
-                core::ptr::write_volatile(&raw mut (*ctrl_st).producer, n.to_le());
-                shim::clean_range(ctrl_st.cast::<u8>(), core::mem::size_of::<FwRingState>());
-                n
-            }
-        };
-
-        // SAFETY: `rtk` is live.
-        if unsafe {
-            bindings::apple_rtkit_send_message(
-                rtk,
-                regs::EP_DOORBELL,
-                CLASSIC_DEVCTL_DB,
-                core::ptr::null_mut(),
-                false,
-            )
-        } != 0
-        {
+        let Ok(next) = self.sksm_devctl_post(!is_m5, |r| {
+            put_u32(r, 0x00, opcode);
+            r[0x08..0x0c].copy_from_slice(&id);
+            put_u64(r, 0x0c, sched_va);
+        }) else {
             return false;
-        }
+        };
 
         for _ in 0..4000 {
             if !self.is_healthy() {
                 return false;
             }
-            shim::flush_inval_range(ctrl_st.cast::<u8>(), core::mem::size_of::<FwRingState>());
-            // SAFETY: `ctrl_st` is a valid device-lifetime `FwRingState`.
-            let cons =
-                unsafe { u32::from_le(core::ptr::read_volatile(&raw const (*ctrl_st).consumer)) };
-            if (cons.wrapping_sub(next) & 0xff) < 128 {
+            if self.sksm_devctl_consumed(next) {
                 return true;
             }
             fsleep(Delta::from_micros(50));
@@ -7467,66 +7426,19 @@ impl Firmware {
         if !self.is_healthy() || fl_gen == 0 {
             return false;
         }
-        let rtk = self.rtk_pri.load(Ordering::Acquire) as *mut bindings::apple_rtkit;
-        if rtk.is_null() {
+        let Ok(next) = self.sksm_devctl_post(false, |r| {
+            put_u32(r, 0x00, abi::DEVCTL_FREELIST_RELEASE);
+            put_u64(r, 0x04, fl_gen);
+            put_u32(r, 0x0c, fl_slot);
+        }) else {
             return false;
-        }
-        let (ctrl_st, ring) = {
-            let store = self.init_store.lock();
-            match store.as_ref() {
-                Some(owned) => (owned.data.pri_ctrl_state, owned.data.pri_devctl_ring),
-                None => return false,
-            }
         };
-        if ctrl_st.is_null() || ring.is_null() {
-            return false;
-        }
-
-        let next = {
-            let mut tx = self.sksm_tx.lock();
-            let prod = tx.devctl_prod & 0xff;
-            // SAFETY: `ring` has 256 0x40-byte `FwDevctlRec` slots.
-            unsafe {
-                let rec = ring.add(prod as usize).cast::<u8>();
-                let slice =
-                    core::slice::from_raw_parts_mut(rec, core::mem::size_of::<FwDevctlRec>());
-                slice.fill(0);
-                put_u32(slice, 0x00, abi::DEVCTL_FREELIST_RELEASE);
-                put_u64(slice, 0x04, fl_gen);
-                put_u32(slice, 0x0c, fl_slot);
-                shim::clean_range(rec, core::mem::size_of::<FwDevctlRec>());
-
-                let n = (prod + 1) & 0xff;
-                tx.devctl_prod = n;
-                core::ptr::write_volatile(&raw mut (*ctrl_st).producer, n.to_le());
-                shim::clean_range(ctrl_st.cast::<u8>(), core::mem::size_of::<FwRingState>());
-                n
-            }
-        };
-
-        // SAFETY: `rtk` is live.
-        if unsafe {
-            bindings::apple_rtkit_send_message(
-                rtk,
-                regs::EP_DOORBELL,
-                CLASSIC_DEVCTL_DB,
-                core::ptr::null_mut(),
-                false,
-            )
-        } != 0
-        {
-            return false;
-        }
 
         for _ in 0..4000 {
             if !self.is_healthy() {
                 return false;
             }
-            shim::flush_inval_range(ctrl_st.cast::<u8>(), core::mem::size_of::<FwRingState>());
-            // SAFETY: `ctrl_st` is a valid device-lifetime `FwRingState`.
-            let cons =
-                unsafe { u32::from_le(core::ptr::read_volatile(&raw const (*ctrl_st).consumer)) };
-            if (cons.wrapping_sub(next) & 0xff) < 128 {
+            if self.sksm_devctl_consumed(next) {
                 return true;
             }
             fsleep(Delta::from_micros(50));

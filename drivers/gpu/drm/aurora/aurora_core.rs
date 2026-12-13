@@ -84,6 +84,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_devctl_release_only_progress() {
+        let (mut prod, mut posted) = (1, 1);
+        for expected in 2..=16 {
+            let fence = fw::devctl_fence(posted);
+            let cons = prod;
+            (prod, posted) = ok!(fw::devctl_try_advance(prod, cons, posted));
+            assert_eq!(posted, expected);
+            assert_eq!(fw::devctl_witnessed(prod, cons, posted), fence - 1);
+            assert_eq!(fw::devctl_witnessed(prod, prod, posted), fence);
+            assert_eq!(fw::devctl_fence(posted), fence + 1);
+        }
+    }
+
+    #[test]
+    fn test_devctl_release_wrap() {
+        let fence = fw::devctl_fence(255);
+        let (prod, posted) = ok!(fw::devctl_try_advance(255, 255, 255));
+        assert_eq!((prod, posted), (0, 256));
+        assert_eq!(fw::devctl_witnessed(prod, 255, posted), 255);
+        assert_eq!(fw::devctl_witnessed(prod, 0, posted), fence);
+    }
+
+    #[test]
+    fn test_devctl_release_full() {
+        assert_eq!(fw::devctl_try_advance(255, 256, 255), Err(EBUSY));
+        assert_eq!(fw::devctl_try_advance(1, 2, 257), Err(EBUSY));
+    }
+
     /// PRIME exports what stock exports (asahi/gem.rs:395, 676-684): a GEM_CREATE object only
     /// when it is not private to its VM. Kernel and user-memory objects are never exportable.
     #[test]
