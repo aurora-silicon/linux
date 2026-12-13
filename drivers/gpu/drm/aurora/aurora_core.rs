@@ -13668,6 +13668,93 @@ mod tests {
         assert!(d2.gpu_bound(now2));
         d2.begin_shutdown();
         assert!(!d2.bound(now2));
+
+        /* Cross-queue firmware wait error and G17P producer-tracking boundaries. */
+        let s1 = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(10, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        ));
+        let s2 = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(11, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        ));
+        let (f1, _) = ok!(s1.push(true));
+        let (f2, _) = ok!(s2.push(true));
+        fence::export_source(
+            &f1,
+            fence::FwSource {
+                qid: 10,
+                ts: 1,
+                render: false,
+                vm: 7,
+                gen: 0,
+            },
+        );
+        fence::export_source(
+            &f2,
+            fence::FwSource {
+                qid: 11,
+                ts: 2,
+                render: false,
+                vm: 7,
+                gen: 0,
+            },
+        );
+        /* 1) Single-hop G17P fast path is representable; two foreign or mixed local+foreign
+         *    defers to host so no producer error can be lost. */
+        assert!(queue::g17p_fw_wait_representable(0, true));
+        assert!(queue::g17p_fw_wait_representable(1, false));
+        assert!(!queue::g17p_fw_wait_representable(2, false));
+        assert!(!queue::g17p_fw_wait_representable(1, true));
+        let mut fw_multi = queue::FwWaits::new();
+        assert!(fw_multi.adopt(&f1, 7));
+        assert_eq!(fw_multi.live_count(), 1);
+        assert!(fw_multi.adopt(&f2, 7));
+        assert_eq!(fw_multi.live_count(), 2);
+        assert!(!queue::g17p_fw_wait_representable(
+            fw_multi.live_count(),
+            false
+        ));
+        /* 2) Single OutFence aggregate unwrapping to 2 live foreign producers with max_waits=1
+         *    moves the original aggregate to host waits in settle_inputs_max (no retry loop). */
+        use kernel::dma_fence::RawDmaFence;
+        let agg_live = ok!(shim::OutFence::new()).arm(&[f1.raw(), f2.raw()], None);
+        let mut agg_inputs = KVec::new();
+        assert!(agg_inputs.push(agg_live.clone(), GFP_KERNEL).is_ok());
+        let mut agg_waits = KVec::new();
+        let mut agg_failed = false;
+        let mut fw_capped = queue::FwWaits::new();
+        ok!(queue::settle_inputs_max(
+            &mut agg_inputs,
+            &mut agg_waits,
+            &mut agg_failed,
+            1,
+            &mut fw_capped,
+            7,
+            0,
+        ));
+        assert!(agg_inputs.is_empty());
+        assert_eq!(agg_waits.len(), 1);
+        assert!(!fw_capped.has_pending());
+        assert!(!agg_failed);
+        /* 3) OutFence armed with explicit error + live child must NOT adopt the live child. */
+        let agg_armed_err = ok!(shim::OutFence::new()).arm(&[f1.raw()], Some(EIO));
+        let mut fw_armed_err = queue::FwWaits::new();
+        assert!(!fw_armed_err.adopt(&agg_armed_err, 7));
+        assert!(!fw_armed_err.has_pending());
+        /* 4) Producer failing between adopt() and settled() must NOT be dropped, and an
+         *    OutFence whose child failed before adopt() while a sibling stays live must
+         *    refuse adoption so host cancellation preserves the error. */
+        let mut fw_err = queue::FwWaits::new();
+        assert!(fw_err.adopt(&f1, 7));
+        assert!(fw_err.adopt(&f2, 7));
+        s2.abort_all(ENODATA);
+        assert!(!fw_err.settled(true, 0, 0));
+        assert!(fw_err.has_pending());
+        let mut fw_agg_err = queue::FwWaits::new();
+        assert!(!fw_agg_err.adopt(&agg_live, 7));
+        assert!(!fw_agg_err.has_pending());
+        s1.abort_all(EIO);
         let value = |v: &[(u32, u64)], r: u32| v.iter().find(|&&(x, _)| x == r).map(|&(_, x)| x);
         for (r, want) in [
             (0x1a099, 0x10_0040_0080),

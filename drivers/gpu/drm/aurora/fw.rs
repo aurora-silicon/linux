@@ -4498,7 +4498,15 @@ impl Firmware {
         }
         if msg == regs::RTKIT_MSG_EVENTS {
             shim::trace_irq(0, is_secondary, ep, msg);
-            self.drain_event_ring_hardirq(is_secondary);
+            if self.spec.is_classic() {
+                self.drain_event_ring_hardirq(is_secondary);
+            } else {
+                /* On dual-ASC SKSM (G17P/M5), service both event rings and any ready SKSM stamps
+                 * on every event IRQ (matching stock asahi/g17/runtime/events.rs), so completions
+                 * that landed before a secondary-ASC wake retire immediately without waiting for
+                 * a later primary mailbox IRQ. */
+                self.drain_events_hardirq();
+            }
             shim::trace_irq(1, is_secondary, ep, msg);
             return true;
         }
@@ -4509,6 +4517,72 @@ impl Firmware {
         self.drain_event_ring_hardirq(false);
         if self.sec_event_state_ptr.load(Ordering::Acquire) != 0 {
             self.drain_event_ring_hardirq(true);
+        }
+        if !self.spec.is_classic() {
+            self.retire_ready_sksm_slots_hardirq();
+        }
+    }
+
+    /// Opportunistically retire any SKSM slot whose hardware stamp already advanced past its
+    /// retired stamp in memory even when the triggering event batch carried no stamp bit for it.
+    fn retire_ready_sksm_slots_hardirq(&self) {
+        let _guard = self.event_lock.lock();
+        let has_ready = {
+            let slots = self.slots.lock();
+            slots.iter().flatten().any(|ent| {
+                if ent.slot.in_flight() == 0 {
+                    return false;
+                }
+                let stamp = ent.user_stamp_cpu as *mut u8;
+                // SAFETY: registered `user_stamp_cpu` is live while under `slots`.
+                let hw_stamp = unsafe { Self::read_user_stamp(stamp) };
+                let delta = (hw_stamp as u32)
+                    .wrapping_sub(ent.slot.retired_lockless() as u32)
+                    & 0x00ff_ffff;
+                delta != 0 && delta < 0x0080_0000
+            })
+        };
+        if !has_ready {
+            return;
+        }
+        self.fold_compute_records(&[0; 4]);
+        let gpu_ts = shim::timer_counter();
+        let now_ns = crate::fence::now_ns();
+        let slots = self.slots.lock();
+        let mut retired = 0u32;
+        let mut lagging = false;
+        for ent in slots.iter().flatten() {
+            if ent.slot.in_flight() == 0 {
+                continue;
+            }
+            let stamp = ent.user_stamp_cpu as *mut u8;
+            // SAFETY: as above, under `slots`.
+            let hw_stamp = unsafe { Self::read_user_stamp(stamp) };
+            let delta = (hw_stamp as u32)
+                .wrapping_sub(ent.slot.retired_lockless() as u32)
+                & 0x00ff_ffff;
+            if delta == 0 || delta >= 0x0080_0000 {
+                continue;
+            }
+            let asid = ent.asid;
+            retired += ent
+                .slot
+                .retire_hardirq_with_feed(hw_stamp, gpu_ts, |start, end| {
+                    self.feed.note(asid, start, end, now_ns);
+                });
+            // SAFETY: as above.
+            let now = unsafe { Self::read_user_stamp(stamp) };
+            lagging |= ent.slot.needs_rescan(now, now_ns);
+        }
+        drop(slots);
+        if lagging && self.is_healthy() {
+            shim::hrtimer_arm(self.stamp_rescan());
+        }
+        if retired != 0 {
+            self.note_m5_busy();
+            self.progress.notify();
+            self.sweep_quarantine_soon();
+            self.maybe_queue_feed_work();
         }
     }
 

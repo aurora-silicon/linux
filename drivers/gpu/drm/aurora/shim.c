@@ -1994,7 +1994,17 @@ int aurora_shim_fence_leaves(struct dma_fence *head, struct dma_fence **out,
 
 	if (WARN_ON_ONCE(capacity > AURORA_FENCE_LEAVES_MAX))
 		capacity = AURORA_FENCE_LEAVES_MAX;
+	/* Never strip an errored aggregate or container fence into a subset of
+	 * live children: force host fallback so the caller observes the error. */
+	if (READ_ONCE(head->error) < 0)
+		return -ECANCELED;
 	dma_fence_unwrap_for_each(f, &iter, head) {
+		if (READ_ONCE(f->error) < 0) {
+			dma_fence_put(iter.chain);
+			while (n)
+				dma_fence_put(out[--n]);
+			return -ECANCELED;
+		}
 		if (dma_fence_is_signaled(f))
 			continue;
 		/* @b is non-zero only for @f itself, a kept fence not resolved. */
@@ -2004,6 +2014,14 @@ int aurora_shim_fence_leaves(struct dma_fence *head, struct dma_fence **out,
 			m = 1;
 		}
 		for (i = 0; i < m; i++) {
+			if (READ_ONCE(sub[i]->error) < 0) {
+				while (i < m)
+					dma_fence_put(sub[i++]);
+				dma_fence_put(iter.chain);
+				while (n)
+					dma_fence_put(out[--n]);
+				return -ECANCELED;
+			}
 			if (dma_fence_is_signaled(sub[i])) {
 				dma_fence_put(sub[i]);
 				continue;
