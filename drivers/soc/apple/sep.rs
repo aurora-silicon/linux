@@ -3010,7 +3010,7 @@ impl SepData {
         timeout_ms: time::Msecs,
     ) -> Option<(crate::scrd::ScrdReply, KVec<u8>)> {
         let _exchange = self.scrd_exchange_lock.lock();
-        if !self.ool_registered(&self.ool_scrd) {
+        if !self.scrd_ensure_ready_locked() {
             return None;
         }
         if self.scrd_zero_buffers().is_err() {
@@ -3072,17 +3072,19 @@ impl SepData {
         Some((reply, response))
     }
 
-    fn scrd_ready(&self) -> bool {
+    fn scrd_ensure_ready_locked(&self) -> bool {
         if self.ool_registered(&self.ool_scrd) {
             return true;
         }
         if !self.endpoint_present(proto::EP_SCRD) {
             return false;
         }
-        if self.register_ool(&self.ool_scrd).is_err() {
-            return false;
-        }
-        true
+        self.register_ool(&self.ool_scrd).is_ok()
+    }
+
+    fn scrd_ready(&self) -> bool {
+        let _exchange = self.scrd_exchange_lock.lock();
+        self.scrd_ensure_ready_locked()
     }
 
     fn scrd_command(&self, cmd: &crate::scrd::ScrdCommand) -> Option<(i32, KVec<u8>)> {

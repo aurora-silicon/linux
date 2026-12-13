@@ -2166,6 +2166,7 @@ F:	rust/kernel/soc/apple/aop.rs
 F:	sound/soc/apple/aop_t8140.rs
 F:	tools/asahi/hibernate-signature-tests.py
 F:	tools/asahi/mt7932*
+F:	tools/aurora-fwabi/mt7932-*
 F:	tools/testing/apple/
 F:	tools/testing/kunit/configs/apple_firmware.config
 F:	tools/testing/kunit/configs/apple_t8140_bootstrap.config
@@ -2904,6 +2905,7 @@ F:	Documentation/admin-guide/media/apple-ave.rst
 F:	Documentation/devicetree/bindings/media/apple,t8140-ave.yaml
 F:	drivers/media/platform/apple/ave/
 F:	tools/asahi/ave*-tests.py
+K:	\b(?:test|validate)_main10\.py\b
 
 ARM/APPLE PRORES VIDEO ENCODER DRIVER
 M:	Ryan Murray <ryan@aurorasilicon.org>

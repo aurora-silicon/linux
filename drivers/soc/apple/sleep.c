@@ -7981,11 +7981,6 @@ static int apple_sleep_enter(suspend_state_t state)
 	}
 	sleep_note(s, 0x40);
 	ret = apple_sleep_cpus_hold(s);
-	/* As on macOS, the display goes off before the GPU. */
-	if (!ret) {
-		sleep_note(s, 0x41);
-		ret = sleep_display_off(s);
-	}
 	if (!ret) {
 		sleep_note(s, 0x42);
 		ret = apple_sleep_coprocs_check(s);
@@ -7993,6 +7988,11 @@ static int apple_sleep_enter(suspend_state_t state)
 	/* Cover the platform's own preparation, after the PM core's early check. */
 	if (!ret && pm_wakeup_pending())
 		ret = -EBUSY;
+	/* As on macOS, the display goes off before the GPU. */
+	if (!ret) {
+		sleep_note(s, 0x41);
+		ret = sleep_display_off(s);
+	}
 	if (!ret) {
 		sleep_note(s, 0x43);
 		ret = apple_sleep_enclave_stop(s);

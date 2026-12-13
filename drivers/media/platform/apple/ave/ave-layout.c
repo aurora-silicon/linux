@@ -1035,6 +1035,7 @@ const struct ave_fw_layout *ave_layout_for_crc(u32 crc)
 		return &ave_layout_9003_78_0;
 	if (crc == AVE_FW_TEXT_CRC_T8103_22G74 || crc == 0x460c7a7c ||
 	    crc == AVE_FW_TEXT_CRC_T6001_6070 || crc == 0x25bfd039 ||
+	    crc == AVE_FW_TEXT_CRC_T6021_6070 ||
 	    crc == AVE_FW_TEXT_CRC_T6022_6070)
 		return &ave_layout_6070_11_1;
 	/*

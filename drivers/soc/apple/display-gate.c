@@ -4255,7 +4255,9 @@ static int __init gate_t8132_pipe(struct of_changeset *cs, struct device_node *d
 	struct device_node *nodes[NR_NODES] = {};
 	struct of_phandle_args args;
 	bool available = of_device_is_available(dcp);
-	int phy, i, j, ret = -ENODEV;
+	int phy = of_property_match_string(dcp, "phy-names", "dp-phy");
+	bool fixed_phy = !typec || phy >= 0;
+	int i, j, ret = -ENODEV;
 
 	if (!gate_t8132_v27_memory(dcp)) {
 		*reason = "no firmware memory";
@@ -4265,12 +4267,11 @@ static int __init gate_t8132_pipe(struct of_changeset *cs, struct device_node *d
 		*reason = "no firmware clocks";
 		return -ENODEV;
 	}
-	if (!typec) {
+	if (fixed_phy) {
 		if (available) {
 			*reason = "fixed-DP processor already enabled";
 			return -ENODEV;
 		}
-		phy = of_property_match_string(dcp, "phy-names", "dp-phy");
 		if (phy < 0 ||
 		    of_parse_phandle_with_args(dcp, "phys", "#phy-cells", phy, &args)) {
 			*reason = "no fixed dp-phy";
@@ -4292,7 +4293,7 @@ static int __init gate_t8132_pipe(struct of_changeset *cs, struct device_node *d
 
 	for (i = 0; i < NR_NODES; i++) {
 		/* Type-C PHYs also serve USB. Only a fixed PHY belongs to this chain. */
-		if (i == PHY && typec)
+		if (i == PHY && !fixed_phy)
 			continue;
 		if (!nodes[i]) {
 			*reason = missing_reasons[i];
@@ -4353,13 +4354,16 @@ static int __init gate_t8132_prepare(struct of_changeset *cs, struct device_node
 		return 0;
 	for_each_compatible_node_scoped(dcp, NULL, "apple,t8132-dcpext") {
 		bool typec = gate_has_typec_routes(dcp);
+		bool fixed_phy = of_property_match_string(dcp, "phy-names", "dp-phy") >= 0;
+		bool enable_typec = typec && typec_driver;
 		struct device_node *dart = NULL;
 		const char *reason = NULL;
 
-		if (!modeset || !apple_t8132_dcpext_v27_2(dcp) || (typec && !typec_driver) ||
+		if (!modeset || !apple_t8132_dcpext_v27_2(dcp) ||
+		    (typec && !fixed_phy && !typec_driver) ||
 		    (legacy && (!typec || !of_device_is_available(dcp))))
 			continue;
-		ret = gate_t8132_pipe(cs, dcp, &dart, typec, &reason);
+		ret = gate_t8132_pipe(cs, dcp, &dart, enable_typec, &reason);
 		if (ret == -ENODEV) {
 			pr_info("apple-t8132-display: incomplete handoff for %pOF (%s)\n",
 				dcp, reason ? reason : "unknown");
