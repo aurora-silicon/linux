@@ -658,17 +658,22 @@ pub(crate) mod t6031 {
         sleep_stop: super::SleepStop::Commit,
         sleep_quiet_stop: false,
         sleep_sram: None,
-        supports_render_scs: false,
+        // Measured on a 40-core M3 Max (J516c, G15C, firmware 26B123): compute and fragment
+        // ray queries with render scratch and BLAS/TLAS builds, no fault or recovery.
+        supports_render_scs: true,
         cross_engine_hold: true,
         render_beside_long_compute: true,
         vm_compute_pipes: super::sizes::MAX_VM_COMPUTE_PIPES,
-        max_tile_buffer: super::sizes::TILE_BUFFER_32K,
-        supports_few_primitives: false,
-        max_mesh_workgroups: 0,
+        max_tile_buffer: super::sizes::TILE_BUFFER_48K,
+        supports_few_primitives: true,
+        // Measured on J516c: mesh draws of 1-8192 workgroups that count themselves in and out
+        // with atomics never had more than 128 running at once, as on G15S and G15G.
+        max_mesh_workgroups: 128,
         // On J516c (26B123), commands of four or more unbarriered dispatches stall from the
         // second submission with a 32 MiB pool; builds with 128 MiB pools ran them.
         compute_seeds: super::sizes::T6031_COMPUTE_SEEDS,
-        telemetry_protocol: crate::g17::telemetry::Protocol::NONE,
+        // Qualified on J516c: busy time, P-state and achieved frequency at the 8 ms cadence.
+        telemetry_protocol: crate::g17::telemetry::Protocol::PSTATE_8MS,
     };
 
     /// Only what identifies the handoff and the image: the rest of a start is not known.
