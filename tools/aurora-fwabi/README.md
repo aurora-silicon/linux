@@ -262,6 +262,16 @@ that must fail.
   images no driver block pins yet (13.x through 27.3 beta, G13 to G18), so a
   new board's sizes are read from it, not measured.
 
+  `nub_identities` pairs the 27.2 boot loader's UUID and TEXT size with the
+  normalized TEXT SHA-256 for G14D (T6022), G15D (T6032) and G15C (T6034
+  shares the T6031 image). The checker verifies primary member coverage
+  and sizes against the segments. To reproduce each digest locally with
+  `tools/asahi/agx-firmware-digest.py --zero`, use the G15C b000
+  `BOOT_FILLED_B000` ranges in `g16/hw.rs`. Keep the first two header
+  ranges fixed and shift the other 43 by the member's `gkts` minus the
+  G15C b000 GKTS offset. CI has no firmware inputs. These identities
+  describe the images only and do not enable GPU startup.
+
 ## Adding a release
 
 `facts-update.py FACTS FRAGMENT` merges the facts an ingest emits for a new
