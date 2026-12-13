@@ -359,13 +359,17 @@ static struct platform_device *of_find_device_by_node(struct device_node *node)
 	pdev->dev.refs++;
 	return pdev;
 }
+
+static void device_lock(struct device *dev)
+{
+	assert(!device_locked);
+	assert(dev == &supplier);
+	device_locked = 3;
+}
+
 static bool device_trylock(struct device *dev)
 {
 	assert(!device_locked);
-	if (dev == &supplier) {
-		device_locked = 3;
-		return true;
-	}
 	assert(dev == &native_report.dev || dev == &passive_report.dev);
 	if (dev == &native_report.dev ? !lockable : !passive_lockable)
 		return false;

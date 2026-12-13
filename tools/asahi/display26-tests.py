@@ -144,6 +144,7 @@ int main(void) {
 #include <stdbool.h>
 #include <stddef.h>
 #include <pthread.h>
+#include <unistd.h>
 #define dev_err(...) ((void)0)
 #define dev_warn(...) ((void)0)
 #define dev_dbg(...) ((void)0)
@@ -157,7 +158,7 @@ int main(void) {
 enum dl_dev_state { DL_DEV_NO_DRIVER, DL_DEV_DRIVER_BOUND, DL_DEV_UNBINDING };
 struct dev_links_info { enum dl_dev_state status; };
 struct device_node { int id; };
-struct device { struct device_node *of_node; bool bound; bool locked; int refs; struct dev_links_info links; };
+struct device { struct device_node *of_node; bool bound; bool locked; int refs; struct dev_links_info links; pthread_mutex_t mtx; };
 struct device_link { int unused; };
 struct mutex { pthread_mutex_t lock; };
 #define DEFINE_MUTEX(n) struct mutex n={PTHREAD_MUTEX_INITIALIZER}
@@ -173,8 +174,8 @@ static void leave(struct mutex_guard *g){pthread_mutex_unlock(&g->m->lock);}
 static struct device_node *phandle; static bool link_fail; static unsigned link_adds;
 static struct device_node *of_parse_phandle(struct device_node*n,const char*k,int index){return phandle;}
 static void of_node_put(struct device_node*n){}
-static bool device_trylock(struct device*d){if(d->locked)return false;d->locked=true;return true;}
-static void device_unlock(struct device*d){assert(d->locked);d->locked=false;}
+static void device_lock(struct device*d){pthread_mutex_lock(&d->mtx);d->locked=true;}
+static void device_unlock(struct device*d){assert(d->locked);d->locked=false;pthread_mutex_unlock(&d->mtx);}
 static bool device_is_bound(struct device*d){assert(d->locked);return d->bound;}
 static struct device *get_device(struct device*d){d->refs++;return d;}
 static void put_device(struct device*d){assert(d->refs>0);d->refs--;}
@@ -206,10 +207,14 @@ int apple_pmp_restore(const void*data){stub_restore_calls++;return 0;}
 void apple_pmp_fail_restore(const void*data,int err){stub_fail_restore_calls++;stub_fail_restore_errno=err;}
 void apple_dart_display_unpowered(struct device*d){assert(!"no resume from disk here");}
 int apple_dart_display_restore(struct device*d){return stub_dart_restore_ret;}
+static void *link_worker(void *arg){return (void *)(long)apple_pmp_link_device(arg);}
 int main(void){
  struct device_node n={1},wrong={2};
- struct device supplier={&n,true,false,0,{DL_DEV_DRIVER_BOUND}},consumer={NULL,false,false,0,{DL_DEV_NO_DRIVER}};
+ struct device supplier={&n,true,false,0,{DL_DEV_DRIVER_BOUND},PTHREAD_MUTEX_INITIALIZER};
+ struct device consumer={NULL,false,false,0,{DL_DEV_NO_DRIVER},PTHREAD_MUTEX_INITIALIZER};
  int data;
+ pthread_t th;
+ void *th_ret;
  assert(apple_pmp_set_device_power(0xf,8,1)==-ENODEV);
  assert(apple_pmp_t602x_agx_vote(true)==-ENODEV);
  assert(apple_pmp_link_device(&consumer)==-EINVAL);
@@ -217,9 +222,17 @@ int main(void){
  assert(apple_pmp_register(&supplier,&data)==0);
  assert(apple_pmp_register(&supplier,&data)==-EBUSY);assert(pm_notifiers==1);
  assert(apple_pmp_t602x_agx_vote(true)==-ENODEV);assert(calls==0);
+ assert(apple_pmp_link_device(&supplier)==-EINVAL && supplier.refs==0 && !supplier.locked);
  supplier.bound=false;assert(apple_pmp_link_device(&consumer)==-EPROBE_DEFER && link_adds==0);supplier.bound=true;
  supplier.links.status=DL_DEV_UNBINDING;assert(apple_pmp_link_device(&consumer)==-EPROBE_DEFER && link_adds==0 && !supplier.locked);supplier.links.status=DL_DEV_DRIVER_BOUND;
- supplier.locked=true;assert(apple_pmp_link_device(&consumer)==-EPROBE_DEFER && link_adds==0 && supplier.locked);supplier.locked=false;
+ /* Contention on the supplier mutex waits and links once released, never stranding the consumer. */
+ device_lock(&supplier);
+ assert(pthread_create(&th, NULL, link_worker, &consumer)==0);
+ usleep(5000);
+ assert(link_adds==0);
+ device_unlock(&supplier);
+ assert(pthread_join(th, &th_ret)==0 && (long)th_ret==0 && link_adds==1 && supplier.refs==0 && !supplier.locked);
+ link_adds=0;
  phandle=&wrong;assert(apple_pmp_link_device(&consumer)==-EPROBE_DEFER);phandle=&n;
  link_fail=true;assert(apple_pmp_link_device(&consumer)==-EINVAL);assert(supplier.refs==0 && !supplier.locked);link_fail=false;
  assert(apple_pmp_link_device(&consumer)==0);assert(supplier.refs==0 && !supplier.locked);

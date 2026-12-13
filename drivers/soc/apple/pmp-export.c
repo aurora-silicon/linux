@@ -162,10 +162,11 @@ int apple_pmp_link_device(struct device *consumer)
 	of_node_put(node);
 	if (!supplier)
 		return -EPROBE_DEFER;
-	if (!device_trylock(supplier)) {
+	if (consumer == supplier) {
 		put_device(supplier);
-		return -EPROBE_DEFER;
+		return -EINVAL;
 	}
+	device_lock(supplier);
 	bound = device_is_bound(supplier) &&
 		READ_ONCE(supplier->links.status) == DL_DEV_DRIVER_BOUND;
 	if (bound) {
