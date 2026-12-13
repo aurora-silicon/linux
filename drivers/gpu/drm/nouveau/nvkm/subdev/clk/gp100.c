@@ -145,6 +145,7 @@ struct gp100_clk_plan {
 	int temp_c;
 	bool need_volt;
 	bool safe_stepdown;
+	bool limited;
 };
 
 struct gp100_slave_clk {
@@ -1885,6 +1886,7 @@ gp100_clk_plan_gpc_locked(struct gp100_clk *clk, u32 req_khz,
 		ceiling_khz = min(ceiling_khz, clk->therm_cap_khz);
 
 	target_khz = min(req_khz, ceiling_khz);
+	plan->limited = target_khz < req_khz;
 	plan->temp_c = temp;
 	plan->need_volt = volt_rw;
 	if (volt_rw)
@@ -2519,6 +2521,9 @@ gp100_clk_enforce_guard(struct nvkm_clk *base)
 			up_khz = min(up_khz, clk->therm_cap_khz);
 		if (gp100_clk_pin_replan_due(clk, up_khz, temp, max_uv)) {
 			int ret = gp100_clk_plan_gpc_locked(clk, up_khz, GP100_PLAN_PSTATE, &plan);
+			u32 plan_khz = plan.khz;
+			u32 plan_uv = plan.need_volt ? plan.max_uv : plan.read_only_uv;
+			bool changed = plan.limited && (plan.temp_c != temp || plan_uv != max_uv);
 
 			/*
 			 * A fault during recovery can replace the raise with a
@@ -2529,7 +2534,13 @@ gp100_clk_enforce_guard(struct nvkm_clk *base)
 				     (plan.safe_stepdown && plan.khz < cur_khz)))
 				ret = gp100_clk_apply_plan_locked(clk, &plan,
 								  GP100_APPLY_MANUAL);
-			if (ret || plan.safe_stepdown)
+
+			/*
+			 * Retry a cap based on different samples, or a lower
+			 * rate substituted during apply. Ordinary PLL rounding
+			 * still needs no retry.
+			 */
+			if (ret || plan.safe_stepdown || changed || plan.khz < plan_khz)
 				clk->pin_up_failed = true;
 		}
 	}

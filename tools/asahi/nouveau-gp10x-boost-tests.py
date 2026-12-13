@@ -64,8 +64,8 @@ def mutate(code, name):
         old = "plan.safe_stepdown && plan.khz < cur_khz"
         new = "false"
     elif name == "cache-pin-stepdown":
-        old = "if (ret || plan.safe_stepdown)"
-        new = "if (ret)"
+        old = "clk->pin_up_failed = true;"
+        new = "clk->pin_up_failed = !plan.safe_stepdown;"
     elif name == "raise-before-fan-check":
         old = "raise_uv && !cooling_fault"
         new = "raise_uv"
@@ -1656,6 +1656,43 @@ static void test_pin_stepdown(void)
 	fake_step_ms = 1000;
 }
 
+static void test_pin_limit_change(void)
+{
+	/* The warmer sample limits planning or replaces the applied rate. */
+	for (int read = 0; read <= 4; read += 2) {
+		struct gp100_clk c = mk();
+		struct nvkm_therm t = { .temp = 54, .hot_read = read ?: 2 };
+		struct nvkm_volt v = { .uv = 850000, .min_uv = 700000 };
+		struct nvkm_bios b = { .ceiling = HWMAX, .threshold_uv = read == 2 ? 1100000 : 900000,
+				       .warm_ceiling = SPPLL0, .hot_ceiling = read ? 1080000 : SPPLL0 };
+		struct nvkm_device dev = { .therm = &t, .volt = &v, .bios = &b };
+
+		c.base.subdev.device = &dev;
+		c.gpc_writable = c.boot_saved = c.reclocked = c.pinned = true;
+		c.cur_src = GP100_SRC_SPPLL0;
+		c.cur_ddiv = 2;
+		c.cur_khz = 810000;
+		/* With no ceiling change only the divider limits the rate. */
+		c.want_khz = read ? SPPLL0 : SPPLL0 - 1;
+		c.boot_uv = 750000;
+		c.boot_gpc_khz = 1215000;
+		fake_step_ms = 0;
+		gp100_clk_enforce_guard(&c.base);
+		assert(c.cur_khz == 1080000 && c.pin_up_failed == !!read);
+
+		/* The next guard sees exactly the original inputs. */
+		t.hot_read = 0;
+		fake_now_ms += GP100_GUARD_POLL_MS - 1;
+		gp100_clk_enforce_guard(&c.base);
+		assert(c.cur_khz == 1080000);
+		fake_now_ms++;
+		gp100_clk_enforce_guard(&c.base);
+		assert(c.cur_khz == (read ? SPPLL0 : 1080000) && !c.pin_up_failed);
+		assert(v.uv == c.boot_uv && v.writes == 1);
+	}
+	fake_step_ms = 1000;
+}
+
 static void test_pin_replan(void)
 {
 	struct gp100_clk c = mk();
@@ -1749,6 +1786,7 @@ int main(void)
 	test_therm_rate_limit();
 	test_manual_repin();
 	test_pin_stepdown();
+	test_pin_limit_change();
 	test_pin_replan();
 	test_closed_loop();
 	puts("PASS: all nouveau GP10x boost/thermal host tests");
