@@ -270,8 +270,8 @@ static void centauri_removing_refuses_recovery_and_boot_test(struct kunit *test)
 	WRITE_ONCE(c->removing, true);
 
 	/* Teardown refuses new recovery starts and never defers or queues work. */
-	KUNIT_EXPECT_FALSE(test, centauri_recover_begin(c, false, 0));
-	KUNIT_EXPECT_FALSE(test, centauri_recover_begin(c, true, 2 * HZ));
+	KUNIT_EXPECT_FALSE(test, centauri_recover_begin(c, false, 0, false));
+	KUNIT_EXPECT_FALSE(test, centauri_recover_begin(c, true, 2 * HZ, false));
 	KUNIT_EXPECT_EQ(test, c->recover_active, 0U);
 	KUNIT_EXPECT_FALSE(test, c->recover_deferred);
 
@@ -281,7 +281,7 @@ static void centauri_removing_refuses_recovery_and_boot_test(struct kunit *test)
 
 	/* Even if system sleep is active, teardown must not defer a restart. */
 	c->pm_sleeping = true;
-	KUNIT_EXPECT_FALSE(test, centauri_recover_begin(c, true, 2 * HZ));
+	KUNIT_EXPECT_FALSE(test, centauri_recover_begin(c, true, 2 * HZ, false));
 	KUNIT_EXPECT_FALSE(test, centauri_queue_recovery(c, 2 * HZ));
 	KUNIT_EXPECT_FALSE(test, c->recover_deferred);
 	c->pm_sleeping = false;
