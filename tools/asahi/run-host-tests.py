@@ -476,7 +476,8 @@ ASAHI_TESTS = {
     'brcmf-disconnect-flowring-tests.py': [(out(), PASS)] + mutations(
         '--mutation', (
             'drop-disconnect-carrier', 'drop-link-down-carrier',
-            'drop-worker-carrier-guard'), out()),
+            'drop-worker-carrier-guard',
+            'drop-disconnect-wedge', 'drop-link-down-wedge'), out()),
     'brcmf-suspend-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('country-gate', 'queue-reasons', 'worker-gate',
                                    'resume-order', 'tx-drain', 'lpas-resume',
