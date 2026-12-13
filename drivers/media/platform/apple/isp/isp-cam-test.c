@@ -228,9 +228,9 @@ static void isp_test_optional_setfile_continues_setup(struct kunit *test)
 
 struct isp_test_nv12_trace {
 	unsigned int count;
-	u32 opcode[64];
-	u32 size[64];
-	u32 word[64][3];
+	u32 opcode[128];
+	u32 size[128];
+	u32 word[128][3];
 };
 
 /* Accept every NV12 setup command and record its opcode and first fields. */
@@ -312,15 +312,67 @@ static void isp_test_temporal_filter_band0(struct kunit *test)
 	test->priv = trace;
 	KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), 0);
 	isp_test_expect_run(test, trace, run, ARRAY_SIZE(run));
-	/* The start record is (1, 0, 0) whatever the DT property says. */
+	/* H17 high-strength TNR uses start record (1, 1, 0) and 0xc120 = 1. */
 	i = isp_test_find(trace, 0xc100);
+	KUNIT_ASSERT_GE(test, i, 0);
 	KUNIT_EXPECT_EQ(test, trace->word[i][0], 1);
-	KUNIT_EXPECT_EQ(test, trace->word[i][1], 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][1], 1);
 	KUNIT_EXPECT_EQ(test, trace->word[i][2], 0);
+	i = isp_test_find(trace, 0xc120);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][0], 1);
+	i = isp_test_find(trace, 0xc11c);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][0], 0);
 	i = isp_test_find(trace, 0xc11d);
+	KUNIT_ASSERT_GE(test, i, 0);
 	KUNIT_EXPECT_EQ(test, trace->word[i][0], 0x7800);
 	KUNIT_EXPECT_EQ(test, trace->word[i][1], 0x6400);
 	KUNIT_EXPECT_LT(test, isp_test_find(trace, 0xc114), 0);
+}
+
+static void isp_test_h17_denoise_knobs(struct kunit *test)
+{
+	static const u32 run[][2] = {
+		{ CISP_CMD_CH_RNF_STRENGTH_SET, 0x14 },
+		{ CISP_CMD_CH_KNOB_MANUAL_CONTROL_ENABLE, 0x10 },
+		{ CISP_CMD_CH_SHARPNESS_SET, 0x14 },
+		{ CISP_CMD_CH_LCE_KNOB_SET, 0x14 },
+		{ CISP_CMD_CH_MBNR_ENABLE, 0x18 },
+		{ CISP_CMD_CH_MBNR_CONFIG, 0x20 },
+		{ CISP_CMD_CH_YCCHISTOGRAM_ENABLE, 0x10 },
+		{ CISP_CMD_CH_KNOB_MANUAL_CONTROL_DISABLE, 0x10 },
+	};
+	struct apple_isp *isp = isp_test_nv12_alloc(test, ISP_IMX958_2224_01);
+	struct isp_test_nv12_trace *trace;
+	int i;
+
+	trace = kunit_kzalloc(test, sizeof(*trace), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, trace);
+	test->priv = trace;
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), 0);
+	isp_test_expect_run(test, trace, run, ARRAY_SIZE(run));
+	i = isp_test_find(trace, CISP_CMD_CH_RNF_STRENGTH_SET);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][0], 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][1], ISP_DEFAULT_SHARPNESS);
+	i = isp_test_find(trace, CISP_CMD_CH_SHARPNESS_SET);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][1], ISP_DEFAULT_SHARPNESS);
+	i = isp_test_find(trace, CISP_CMD_CH_LCE_KNOB_SET);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][0], 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][1], ISP_DEFAULT_SHARPNESS);
+	i = isp_test_find(trace, CISP_CMD_CH_MBNR_ENABLE);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][0], 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][1], ISP_MBNR_MODE_ENABLE);
+	KUNIT_EXPECT_EQ(test, trace->word[i][2], 0);
+	i = isp_test_find(trace, CISP_CMD_CH_MBNR_CONFIG);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][0], 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][1], 0x80808080U);
+	KUNIT_EXPECT_EQ(test, trace->word[i][2], 0x80808080U);
 }
 
 static void isp_test_temporal_filter_off(struct kunit *test)
@@ -1598,7 +1650,7 @@ static void isp_test_mlvnr_config_switch(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.exit_gain, 0);
 	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.enter_fps, 30);
 	KUNIT_EXPECT_EQ(test, cap.sharpness_calls, 1);
-	KUNIT_EXPECT_EQ(test, cap.last_sharpness.strength, ISP_MLVNR_SHARPNESS);
+	KUNIT_EXPECT_EQ(test, cap.last_sharpness.strength, ISP_DEFAULT_SHARPNESS);
 
 	/* Desk View passes its own frame rate to MLVNR rather than main's. */
 	isp->has_desk_view = true;
@@ -1922,6 +1974,7 @@ static struct kunit_case isp_cam_test_cases[] = {
 	KUNIT_CASE(isp_test_preview_stream),
 	KUNIT_CASE(isp_test_preview_command_failures),
 	KUNIT_CASE(isp_test_temporal_filter_band0),
+	KUNIT_CASE(isp_test_h17_denoise_knobs),
 	KUNIT_CASE(isp_test_temporal_filter_off),
 	KUNIT_CASE(isp_test_mlvnr_config_switch),
 	KUNIT_CASE(isp_test_face_detection_gate),

@@ -68,10 +68,16 @@
 #define CISP_CMD_CH_CROP_SCL1_SET			     0x080c
 #define CISP_CMD_CH_SCALER_CROP_SCL1_SET		     0x080d
 #define CISP_CMD_CH_SHARPNESS_SET			     0x0a09
+#define CISP_CMD_CH_KNOB_MANUAL_CONTROL_ENABLE		     0x0a13
+#define CISP_CMD_CH_KNOB_MANUAL_CONTROL_DISABLE		     0x0a14
 #define CISP_CMD_CH_ALS_ENABLE				     0x0a1c
 #define CISP_CMD_CH_ALS_DISABLE				     0x0a1d
 #define CISP_CMD_CH_CNR_START				     0x0a2f
+#define CISP_CMD_CH_YCCHISTOGRAM_ENABLE			     0x0a38
 #define CISP_CMD_CH_MBNR_ENABLE				     0x0a3a
+#define CISP_CMD_CH_MBNR_CONFIG				     0x0a3b
+#define CISP_CMD_CH_RNF_STRENGTH_SET			     0x0a3d
+#define CISP_CMD_CH_LCE_KNOB_SET			     0x0a40
 #define CISP_CMD_CH_TILE_GDC_ENABLE			     0x0a42
 #define CISP_CMD_CH_MAX_GDC_STRENGTH_GET		     0x0a46
 #define CISP_CMD_CH_GDC_STRENGTH_SET			     0x0a47
@@ -547,6 +553,43 @@ struct cmd_ch_mbnr_enable {
 } __packed;
 static_assert(sizeof(struct cmd_ch_mbnr_enable) == 0x18);
 
+/*
+ * Multi-band noise reduction per-band gain/detail weights (0x80 = neutral
+ * 1.0x scaling across all 10 entries) and enable flags for the 5 frequency
+ * bands.
+ */
+struct cmd_ch_mbnr_config {
+	u64 opcode;
+	u32 chan;
+	u32 use_case;
+	u8 band_weights[10];
+	u8 band_enable[5];
+	u8 reserved;
+} __packed;
+static_assert(sizeof(struct cmd_ch_mbnr_config) == 0x20);
+
+struct cmd_ch_knob_manual_control {
+	u64 opcode;
+	u32 chan;
+	u32 arg;
+} __packed;
+static_assert(sizeof(struct cmd_ch_knob_manual_control) == 0x10);
+
+struct cmd_ch_ycchistogram_enable {
+	u64 opcode;
+	u32 chan;
+	u32 enable;
+} __packed;
+static_assert(sizeof(struct cmd_ch_ycchistogram_enable) == 0x10);
+
+struct cmd_ch_knob_strength_set {
+	u64 opcode;
+	u32 chan;
+	u32 use_case;
+	u32 strength;
+} __packed;
+static_assert(sizeof(struct cmd_ch_knob_strength_set) == 0x14);
+
 struct cmd_ch_sif_pixel_format_set {
 	u64 opcode;
 	u32 chan;
@@ -604,6 +647,15 @@ int isp_cmd_ch_face_detection_enable(struct apple_isp *isp, u32 chan);
 int isp_cmd_ch_face_detection_start(struct apple_isp *isp, u32 chan);
 int isp_cmd_ch_mbnr_enable(struct apple_isp *isp, u32 chan, u32 use_case,
 			   u32 mode, u32 enable_chroma);
+int isp_cmd_ch_mbnr_config(struct apple_isp *isp, u32 chan, u32 use_case,
+			   u8 weight);
+int isp_cmd_ch_knob_manual_control(struct apple_isp *isp, u32 chan,
+				   bool enable);
+int isp_cmd_ch_ycchistogram_enable(struct apple_isp *isp, u32 chan, u32 enable);
+int isp_cmd_ch_rnf_strength_set(struct apple_isp *isp, u32 chan, u32 use_case,
+				u32 strength);
+int isp_cmd_ch_lce_knob_set(struct apple_isp *isp, u32 chan, u32 use_case,
+			    u32 strength);
 int isp_cmd_ch_distortion_data_get(struct apple_isp *isp, u32 chan, u8 **out);
 int isp_cmd_ch_sif_pixel_format_set(struct apple_isp *isp, u32 chan);
 int isp_cmd_ch_lpdp_hs_receiver_tuning_set(struct apple_isp *isp, u32 chan, u32 unk1, u32 unk2);
