@@ -1173,6 +1173,25 @@ unsafe impl Send for Vm {}
 // SAFETY: All interior state is synchronized.
 unsafe impl Sync for Vm {}
 
+/// Whether an abandoned VM (released by userspace, no active queues, held by a firmware
+/// quarantine) should have its user mappings rewritten to its scratch page immediately.
+///
+/// On SKSM (G17P / M5), closing a context with in-flight work sends a `ContextKill` to firmware;
+/// evicting user BOs frees memory while the killed context drains. On Classic 27.2 there is no
+/// `ContextKill`: quarantined pipes keep executing their submitted job until it finishes naturally
+/// (or firmware recovery aborts a hang), so rewriting user mappings to the non-executable zeroed
+/// scratch page while the job runs causes GPU page faults and resets. Classic keeps its mappings
+/// until `Firmware::reclaim_quarantined_classic` drops the VM once the pipe drains.
+#[inline]
+pub(crate) const fn should_evict_abandoned_vm(
+    is_classic: bool,
+    user_released: bool,
+    quarantined: bool,
+    active_queues: u32,
+) -> bool {
+    !is_classic && user_released && quarantined && active_queues == 0
+}
+
 impl Vm {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
@@ -1536,14 +1555,18 @@ impl Vm {
     }
 
     /// A VM that userspace has released and no queue uses can still be held by a firmware
-    /// quarantine, possibly for a long time. Its user mappings then go to its scratch page, so
-    /// user BOs are freed now, while `TTB0[asid]` and the internal PTEs stay valid for firmware.
-    /// A VM userspace still holds is never evicted: its mappings are its owner's to change.
+    /// quarantine, possibly for a long time. On SKSM its user mappings then go to its scratch
+    /// page, so user BOs are freed now, while `TTB0[asid]` and the internal PTEs stay valid for
+    /// firmware. Classic keeps user mappings live until the quarantined pipe drains and is
+    /// reclaimed (`should_evict_abandoned_vm`). A VM userspace still holds is never evicted: its
+    /// mappings are its owner's to change.
     fn evict_if_abandoned(&self) {
-        if self.user_released.load(Ordering::Acquire)
-            && self.quarantined.load(Ordering::Acquire)
-            && self.active_queues.load(Ordering::Acquire) == 0
-        {
+        if should_evict_abandoned_vm(
+            self.spec.is_classic(),
+            self.user_released.load(Ordering::Acquire),
+            self.quarantined.load(Ordering::Acquire),
+            self.active_queues.load(Ordering::Acquire),
+        ) {
             self.evict_user_mappings_to_scratch();
         }
     }

@@ -13674,4 +13674,17 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_abandoned_vm_eviction_policy() {
+        /* SKSM evicts once userspace released the VM, it is quarantined, and no queue remains. */
+        assert!(vm::should_evict_abandoned_vm(false, true, true, 0));
+        assert!(!vm::should_evict_abandoned_vm(false, false, true, 0));
+        assert!(!vm::should_evict_abandoned_vm(false, true, false, 0));
+        assert!(!vm::should_evict_abandoned_vm(false, true, true, 1));
+        /* Classic has no ContextKill: quarantined pipes keep running until reclaim drops the VM. */
+        assert!(!vm::should_evict_abandoned_vm(true, true, true, 0));
+        assert!(!vm::should_evict_abandoned_vm(true, false, true, 0));
+        assert!(!vm::should_evict_abandoned_vm(true, true, false, 0));
+    }
 }

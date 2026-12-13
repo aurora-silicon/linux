@@ -1752,6 +1752,19 @@ extern "C" fn classic_recovery_work_cb(ctx: *mut c_void) {
     fw.run_classic_recovery();
 }
 
+/// Classic: reclaims drained quarantined compute/render pipes and drops their pinned VMs once
+/// firmware finishes their last job (`Firmware::sweep_quarantine_soon`).
+extern "C" fn classic_reclaim_work_cb(ctx: *mut c_void) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: `ctx` is `&Firmware` and `shutdown()` disables this work before `Firmware` drops.
+    let fw = unsafe { &*(ctx.cast::<Firmware>()) };
+    if !fw.is_classic_recovering() {
+        fw.reclaim_quarantined_classic();
+    }
+}
+
 /// An event pass a waiter asked for (`Firmware::request_event_pass`).
 extern "C" fn event_pass_work_cb(ctx: *mut c_void) {
     if ctx.is_null() {
@@ -2679,6 +2692,8 @@ pub(crate) struct Firmware {
     fw_event_log_last_tick: AtomicU64,
     reset_gen: AtomicU64,
     classic_recovery_work: AtomicU64,
+    /// Classic: sweeps drained quarantined pipes in task context (`classic_reclaim_work_cb`).
+    classic_reclaim_work: AtomicU64,
     /// The Classic p-state governor (`classic_power_service`): its state, its work, the GLOBALS
     /// object it publishes the selectors in, and the start of its clock.
     #[pin]
@@ -2751,6 +2766,8 @@ pub(crate) struct Firmware {
     quarantined_classic_comp: Mutex<[Option<ClassicCompQuarantine>; CLASSIC_COMP_MAX_PIPES]>,
     #[pin]
     quarantined_classic_render: Mutex<[Option<ClassicRenderQuarantine>; CLASSIC_RENDER_MAX_PAIRS]>,
+    /// Quarantined Classic pipes an event pass sweeps the quarantine for.
+    classic_quarantine_waiting: QuarantineWaiting,
     #[pin]
     classic_engine_track: Mutex<ClassicEngineTrack>,
     /// Classic: what firmware's UMA manager table names for each SCS unit's slot
@@ -2958,6 +2975,7 @@ impl Firmware {
                 fw_event_log_last_tick: AtomicU64::new(0),
                 reset_gen: AtomicU64::new(0),
                 classic_recovery_work: AtomicU64::new(0),
+                classic_reclaim_work: AtomicU64::new(0),
                 progress_watchdog: AtomicU64::new(0),
                 wedged_work: AtomicU64::new(0),
                 wedge_target <- new_mutex!(None),
@@ -3001,6 +3019,7 @@ impl Firmware {
                 }),
                 quarantined_classic_comp <- new_mutex!([const { None }; CLASSIC_COMP_MAX_PIPES]),
                 quarantined_classic_render <- new_mutex!([const { None }; CLASSIC_RENDER_MAX_PAIRS]),
+                classic_quarantine_waiting: QuarantineWaiting::new(),
                 classic_engine_track <- new_mutex!(ClassicEngineTrack::new()),
                 classic_scs_bound <- new_mutex!([const { ScsBinding::NONE }; crate::vm::CLASSIC_SCS_UNITS]),
                 progress,
@@ -3122,6 +3141,15 @@ impl Firmware {
             .store(pw as usize as u64, Ordering::Release);
 
         if spec.is_classic() {
+            let cw = shim::work_alloc(
+                classic_reclaim_work_cb,
+                Arc::as_ptr(&fw).cast::<Firmware>() as *mut c_void,
+            );
+            if cw.is_null() {
+                return Err(ENOMEM);
+            }
+            fw.classic_reclaim_work
+                .store(cw as usize as u64, Ordering::Release);
             let pw = shim::delayed_work_alloc(
                 classic_power_work_cb,
                 Arc::as_ptr(&fw).cast::<Firmware>() as *mut c_void,
@@ -4524,11 +4552,16 @@ impl Firmware {
         self.sweep_quarantine_soon();
     }
 
-    /// Queue the event work to sweep the SKSM quarantine while a graph waits there for
-    /// firmware's progress (`QuarantineWaiting`).
+    /// Queue the event/reclaim work to sweep the SKSM or Classic quarantine while an entry waits
+    /// there for firmware's progress (`QuarantineWaiting`).
     fn sweep_quarantine_soon(&self) {
         if self.sksm_quarantine_waiting.sweep_due() {
             let w = self.sksm_event_work.load(Ordering::Acquire) as usize as *mut shim::WorkCtx;
+            let _ = shim::work_queue(w);
+        }
+        if self.classic_quarantine_waiting.sweep_due() {
+            let w =
+                self.classic_reclaim_work.load(Ordering::Acquire) as usize as *mut shim::WorkCtx;
             let _ = shim::work_queue(w);
         }
     }
@@ -9108,6 +9141,9 @@ impl Firmware {
         if self.stopped() {
             return true;
         }
+        if self.is_classic_recovering() {
+            return false;
+        }
         let cur_rgen = self.reset_generation();
         queues.iter().all(|&(qs, stamp)| {
             let (ring_done, stamp_done) = Self::classic_qstate_state(qs, stamp, last_target);
@@ -9126,11 +9162,14 @@ impl Firmware {
         let mut q = self.quarantined_classic_comp.lock();
         match q.get_mut(pipe.qid as usize) {
             Some(slot @ None) => {
+                self.classic_quarantine_waiting.entered(false);
                 *slot = Some(ClassicCompQuarantine {
                     pipe,
                     vm,
                     _claim: claim,
-                })
+                });
+                drop(q);
+                self.sweep_quarantine_soon();
             }
             _ => {
                 /* Unreachable while QIDs are unique; never free memory firmware may use. */
@@ -9158,11 +9197,14 @@ impl Firmware {
         let mut q = self.quarantined_classic_render.lock();
         match q.get_mut(pipe.pair_id as usize) {
             Some(slot @ None) => {
+                self.classic_quarantine_waiting.entered(false);
                 *slot = Some(ClassicRenderQuarantine {
                     pipe,
                     vm,
                     _claim: Some(claim),
-                })
+                });
+                drop(q);
+                self.sweep_quarantine_soon();
             }
             _ => {
                 /* Unreachable while pair ids are unique; never free memory firmware may use. */
@@ -9196,6 +9238,7 @@ impl Firmware {
                 self.classic_quarantine_idle(&qs, e.pipe.last_target, e.pipe.last_rgen)
             },
             |e| {
+                self.classic_quarantine_waiting.left(false);
                 let ClassicCompQuarantine { pipe, vm, .. } = e;
                 let qid = pipe.qid;
                 self.finish_slot(pipe.event_id);
@@ -9223,6 +9266,7 @@ impl Firmware {
                 self.classic_quarantine_idle(&qs, e.pipe.last_target, e.pipe.last_rgen)
             },
             |e| {
+                self.classic_quarantine_waiting.left(false);
                 let ClassicRenderQuarantine { pipe, vm, .. } = e;
                 self.finish_slot(pipe.fs_event_id);
                 vm.release_quarantined_classic_render(pipe.pair_id);
@@ -10098,6 +10142,8 @@ impl Firmware {
          * an event handler that already loaded a pointer never queues freed work. */
         let work =
             self.classic_recovery_work.swap(0, Ordering::AcqRel) as usize as *mut shim::WorkCtx;
+        let classic_reclaim =
+            self.classic_reclaim_work.swap(0, Ordering::AcqRel) as usize as *mut shim::WorkCtx;
         let event_work =
             self.sksm_event_work.swap(0, Ordering::AcqRel) as usize as *mut shim::WorkCtx;
         let pass_work =
@@ -10106,6 +10152,7 @@ impl Firmware {
          * tears down what it uses (the RTKit handles, the rings); an IRQ that loaded a pointer
          * before the swap can no longer queue it. Only the kfree waits for the end. */
         shim::work_disable(work);
+        shim::work_disable(classic_reclaim);
         shim::work_disable(event_work);
         shim::work_disable(pass_work);
         /* A queue dropped later may arm the shrink again; it then finds `shutdown_done` set.
@@ -10310,6 +10357,7 @@ impl Firmware {
                 [const { None }; CLASSIC_RENDER_MAX_PAIRS],
             );
             drop(rend);
+            self.classic_quarantine_waiting.clear();
         }
         {
             let mut cp = self.classic_comp_pipes.lock();
@@ -10343,6 +10391,7 @@ impl Firmware {
             [const { ScsBinding::NONE }; crate::vm::CLASSIC_SCS_UNITS],
         );
         shim::work_destroy(work);
+        shim::work_destroy(classic_reclaim);
         shim::work_destroy(event_work);
         shim::work_destroy(pass_work);
         shim::work_destroy(ww);
