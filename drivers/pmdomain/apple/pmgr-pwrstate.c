@@ -235,11 +235,17 @@ static int __apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate,
 	 */
 	if ((ps->macos_lower || ps->auto_pm_opt_in) && pstate != APPLE_PMGR_PS_ACTIVE &&
 	    (reg & APPLE_PMGR_AUTO_ENABLE)) {
-		regmap_write(ps->regmap, ps->offset,
-			     reg & ~(APPLE_PMGR_AUTO_ENABLE | APPLE_PMGR_FLAGS | APPLE_PMGR_BUSY));
-		regmap_read_poll_timeout_atomic(ps->regmap, ps->offset, cur,
-						FIELD_GET(APPLE_PMGR_PS_ACTUAL, cur) ==
-						APPLE_PMGR_PS_ACTIVE, 1, timeout);
+		cur = reg;
+		ret = regmap_write(ps->regmap, ps->offset,
+				   reg & ~(APPLE_PMGR_AUTO_ENABLE | APPLE_PMGR_FLAGS |
+					   APPLE_PMGR_BUSY));
+		if (ret)
+			goto report;
+		ret = regmap_read_poll_timeout_atomic(ps->regmap, ps->offset, cur,
+						      FIELD_GET(APPLE_PMGR_PS_ACTUAL, cur) ==
+						      APPLE_PMGR_PS_ACTIVE, 1, timeout);
+		if (ret)
+			goto report;
 	}
 
 	/* Do not replay the hardware-owned BUSY bit in this whole-word write. */
@@ -820,7 +826,7 @@ static int apple_pmgr_reset_assert(struct reset_controller_dev *rcdev, unsigned 
 	struct apple_pmgr_ps *ps = rcdev_to_apple_pmgr_ps(rcdev);
 	unsigned long flags;
 	int ret;
-	u32 reg;
+	u32 reg = 0;
 
 	if (!apple_pmgr_ps_linux_owned(ps))
 		return -EPERM;
@@ -834,8 +840,11 @@ static int apple_pmgr_reset_assert(struct reset_controller_dev *rcdev, unsigned 
 
 	dev_dbg(ps->dev, "PS 0x%x: assert reset\n", ps->offset);
 	/* Quiesce device before asserting reset */
-	regmap_update_bits(ps->regmap, ps->offset, APPLE_PMGR_FLAGS | APPLE_PMGR_DEV_DISABLE,
-			   APPLE_PMGR_DEV_DISABLE);
+	ret = regmap_update_bits(ps->regmap, ps->offset,
+				 APPLE_PMGR_FLAGS | APPLE_PMGR_DEV_DISABLE,
+				 APPLE_PMGR_DEV_DISABLE);
+	if (ret)
+		goto unlock;
 	if (ps->needs_reset_idle_wait) {
 		ret = regmap_read_poll_timeout_atomic(ps->regmap, ps->offset,
 						      reg, !(reg & APPLE_PMGR_BUSY),
@@ -843,22 +852,23 @@ static int apple_pmgr_reset_assert(struct reset_controller_dev *rcdev, unsigned 
 		if (ret) {
 			dev_err(ps->dev, "reset quiesce timed out offset=%#x reg=%#x\n",
 				ps->offset, reg);
-			spin_unlock_irqrestore(&ps->genpd.slock, flags);
-			return ret;
+			goto unlock;
 		}
 	}
-	regmap_update_bits(ps->regmap, ps->offset, APPLE_PMGR_FLAGS | APPLE_PMGR_RESET,
-			   APPLE_PMGR_RESET);
+	ret = regmap_update_bits(ps->regmap, ps->offset, APPLE_PMGR_FLAGS | APPLE_PMGR_RESET,
+				 APPLE_PMGR_RESET);
 
+unlock:
 	spin_unlock_irqrestore(&ps->genpd.slock, flags);
 
-	return 0;
+	return ret;
 }
 
 static int apple_pmgr_reset_deassert(struct reset_controller_dev *rcdev, unsigned long id)
 {
 	struct apple_pmgr_ps *ps = rcdev_to_apple_pmgr_ps(rcdev);
 	unsigned long flags;
+	int ret;
 
 	if (!apple_pmgr_ps_linux_owned(ps))
 		return -EPERM;
@@ -869,17 +879,19 @@ static int apple_pmgr_reset_deassert(struct reset_controller_dev *rcdev, unsigne
 	spin_lock_irqsave(&ps->genpd.slock, flags);
 
 	dev_dbg(ps->dev, "PS 0x%x: deassert reset\n", ps->offset);
-	regmap_update_bits(ps->regmap, ps->offset, APPLE_PMGR_FLAGS | APPLE_PMGR_RESET, 0);
-	regmap_update_bits(ps->regmap, ps->offset, APPLE_PMGR_FLAGS | APPLE_PMGR_DEV_DISABLE, 0);
+	ret = regmap_update_bits(ps->regmap, ps->offset, APPLE_PMGR_FLAGS | APPLE_PMGR_RESET, 0);
+	if (!ret)
+		ret = regmap_update_bits(ps->regmap, ps->offset,
+					 APPLE_PMGR_FLAGS | APPLE_PMGR_DEV_DISABLE, 0);
 
-	if (ps->genpd.status == GENPD_STATE_OFF)
+	if (!ret && ps->genpd.status == GENPD_STATE_OFF)
 		dev_err_ratelimited(ps->dev,
 				    "PS 0x%x: RESET was deasserted while powered down\n",
 				    ps->offset);
 
 	spin_unlock_irqrestore(&ps->genpd.slock, flags);
 
-	return 0;
+	return ret;
 }
 
 static int apple_pmgr_reset_reset(struct reset_controller_dev *rcdev, unsigned long id)
@@ -901,10 +913,13 @@ static int apple_pmgr_reset_status(struct reset_controller_dev *rcdev, unsigned 
 {
 	struct apple_pmgr_ps *ps = rcdev_to_apple_pmgr_ps(rcdev);
 	u32 reg = 0;
+	int ret;
 
 	if (!apple_pmgr_ps_linux_owned(ps))
 		return -EPERM;
-	regmap_read(ps->regmap, ps->offset, &reg);
+	ret = regmap_read(ps->regmap, ps->offset, &reg);
+	if (ret)
+		return ret;
 
 	return !!(reg & APPLE_PMGR_RESET);
 }
@@ -951,10 +966,13 @@ static int apple_pmgr_ps_hold_parents(struct apple_pmgr_ps *ps, bool active,
 	for (i = 0; i < list->num_pds; i++) {
 		ret = pm_runtime_resume_and_get(list->pd_devs[i]);
 		if (ret < 0) {
+			unsigned int failed = i;
+
 			while (i--)
 				pm_runtime_put(list->pd_devs[i]);
 			dev_pm_domain_detach_list(list);
-			return dev_err_probe(ps->dev, ret, "cannot power parent domain %u\n", i);
+			return dev_err_probe(ps->dev, ret,
+					     "cannot power parent domain %u\n", failed);
 		}
 	}
 	*parents = list;
@@ -1058,25 +1076,26 @@ static int apple_pmgr_ps_consumer_policy(struct device_node *np, struct apple_pm
 					 resource_size_t *bridge)
 {
 	static const char *const prop = "apple,retention-workaround";
-	int n = of_property_count_u32_elems(np, prop);
+	bool has_retention = of_property_present(np, prop);
+	int n = has_retention ? of_property_count_u32_elems(np, prop) : 0;
 	struct of_phandle_args link;
 	struct resource res;
 	int ret;
 
 	*bridge = 0;
 	if (!of_property_read_bool(np, "apple,consumer-switched"))
-		return of_property_present(np, prop) ||
+		return has_retention ||
 		       of_property_present(np, "apple,bridge-link") ? -EINVAL : 0;
 	if (!of_property_read_bool(np, "apple,firmware-owned") ||
-	    (n > 0 && (n % 3 || n / 3 > APPLE_PMGR_PS_MAX_RETENTION)))
+	    (has_retention && (n <= 0 || n % 3 || n / 3 > APPLE_PMGR_PS_MAX_RETENTION)))
 		return -EINVAL;
-	for (int i = 0; n > 0 && i < n / 3; i++) {
+	for (int i = 0; i < n / 3; i++) {
 		u32 offset = 0, mask = 0, value = 0;
 
-		of_property_read_u32_index(np, prop, 3 * i, &offset);
-		of_property_read_u32_index(np, prop, 3 * i + 1, &mask);
-		of_property_read_u32_index(np, prop, 3 * i + 2, &value);
-		if (value & ~mask)
+		if (of_property_read_u32_index(np, prop, 3 * i, &offset) ||
+		    of_property_read_u32_index(np, prop, 3 * i + 1, &mask) ||
+		    of_property_read_u32_index(np, prop, 3 * i + 2, &value) ||
+		    (value & ~mask))
 			return -EINVAL;
 		if (ps) {
 			ps->retention[i].offset = offset;
@@ -1085,7 +1104,7 @@ static int apple_pmgr_ps_consumer_policy(struct device_node *np, struct apple_pm
 		}
 	}
 	if (ps)
-		ps->nr_retention = n > 0 ? n / 3 : 0;
+		ps->nr_retention = n / 3;
 	if (!of_property_present(np, "apple,bridge-link"))
 		return 0;
 	if (of_parse_phandle_with_fixed_args(np, "apple,bridge-link", 2, 0, &link))
