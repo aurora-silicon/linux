@@ -10,11 +10,8 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
-#include <linux/of_device.h>
-#include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
-#include <linux/scatterlist.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/soc/apple/pmp-report.h>
@@ -114,9 +111,6 @@ static int dcp_v14_rtkit_start(struct device *dev, struct apple_rtkit *rtk,
 	return ret;
 }
 #define DCP_V14_MAX_PROPERTIES	256
-#define DCP_V14_MAX_BUFFERS	64
-#define DCP_V14_MAX_BUFFER	SZ_16M
-#define DCP_V14_MAX_BUFFER_BYTES SZ_64M
 /* IOMFB layer of the primary plane. */
 #define DCP_V14_LAYER		0
 #define DCP_V14_BLACK		0xff000000
@@ -260,15 +254,6 @@ struct dcp_v14_property {
 	u64 value;
 };
 
-struct dcp_v14_buffer {
-	void *cpu;
-	dma_addr_t iova;
-	phys_addr_t phys;
-	size_t size;
-	bool retired;
-	bool piodma_mapped;
-};
-
 struct apple_dcp_v14 {
 	struct device *dev;
 	/* The internal panel's board; NULL on an external processor. */
@@ -362,11 +347,7 @@ struct apple_dcp_v14 {
 	struct iomfb_properties props;
 	u64 analytics;
 
-	struct dcp_v14_buffer buffers[DCP_V14_MAX_BUFFERS];
-	u32 buffer_count;
-	u64 buffer_bytes;
-	struct platform_device *piodma;
-	struct iommu_domain *piodma_domain;
+	struct iomfb_client_pool pool;
 
 	/* Scanned out until the next swap completes. */
 	struct drm_framebuffer *active_fb;
@@ -626,112 +607,6 @@ static struct dcp_v14_property *dcp_v14_property(struct apple_dcp_v14 *v14, u32 
 	p->service = service;
 	strscpy(p->key, key, sizeof(p->key));
 	return p;
-}
-
-/* The firmware's allocate-buffer callback wants a physically contiguous buffer. */
-static int dcp_v14_alloc(struct apple_dcp_v14 *v14, u64 request, u32 *id)
-{
-	struct dcp_v14_buffer *buf;
-	struct sg_table table;
-	dma_addr_t iova;
-	size_t size;
-	void *cpu;
-	int ret;
-
-	if (!request || request > DCP_V14_MAX_BUFFER)
-		return -EINVAL;
-	size = ALIGN(request, SZ_16K);
-	if (v14->buffer_count == DCP_V14_MAX_BUFFERS ||
-	    v14->buffer_bytes + size > DCP_V14_MAX_BUFFER_BYTES)
-		return -ENOSPC;
-	/*
-	 * Contiguous memory comes from the CMA area first and from the page
-	 * allocator when that is in use: the CMA miss is not a failure.
-	 */
-	cpu = dma_alloc_attrs(v14->dev, size, &iova, GFP_KERNEL | __GFP_NOWARN,
-			      DMA_ATTR_FORCE_CONTIGUOUS);
-	if (!cpu) {
-		dev_err(v14->dev, "no contiguous memory for a %zu byte DCP buffer\n", size);
-		return -ENOMEM;
-	}
-	ret = dma_get_sgtable_attrs(v14->dev, &table, cpu, iova, size,
-				    DMA_ATTR_FORCE_CONTIGUOUS);
-	if (ret)
-		goto free;
-	if (table.orig_nents != 1 || table.sgl->length < size) {
-		sg_free_table(&table);
-		ret = -ERANGE;
-		goto free;
-	}
-	buf = &v14->buffers[v14->buffer_count];
-	buf->phys = sg_phys(table.sgl);
-	sg_free_table(&table);
-	memset(cpu, 0, size);
-	dma_wmb();
-	buf->cpu = cpu;
-	buf->iova = iova;
-	buf->size = size;
-	v14->buffer_bytes += size;
-	/* The firmware takes id 0 as a failure. */
-	*id = ++v14->buffer_count;
-	dev_info(v14->dev, "DCP buffer %u: %zu bytes at %pad\n", *id, size, &iova);
-	return 0;
-free:
-	dma_free_attrs(v14->dev, size, cpu, iova, DMA_ATTR_FORCE_CONTIGUOUS);
-	return ret;
-}
-
-/* Maps a firmware buffer at the same address for the PIODMA stream. */
-static int dcp_v14_map_piodma(struct apple_dcp_v14 *v14, u32 id)
-{
-	struct dcp_v14_buffer *buf = &v14->buffers[id - 1];
-	struct device_node *node;
-	size_t offset;
-	u32 marker;
-	int ret;
-
-	if (buf->retired)
-		return -EINVAL;
-	if (buf->piodma_mapped)
-		return 0;
-	if (!v14->piodma) {
-		/* The display gate adds an external pipe's piodma with its DART. */
-		node = of_get_child_by_name(v14->dev->of_node, "piodma");
-		if (!node || !of_device_is_available(node) ||
-		    (!v14->external && !v14->board) ||
-		    of_property_read_u32(node, v14->external ? "apple,t6030-dispext-handoff" :
-						 v14->board->handoff, &marker) || marker != 1) {
-			of_node_put(node);
-			return -ENODEV;
-		}
-		v14->piodma = of_platform_device_create(node, NULL, v14->dev);
-		if (!v14->piodma) {
-			of_node_put(node);
-			return -ENOMEM;
-		}
-		ret = dma_set_mask_and_coherent(&v14->piodma->dev, DMA_BIT_MASK(42));
-		if (!ret)
-			ret = of_dma_configure(&v14->piodma->dev, node, true);
-		of_node_put(node);
-		/* Never destroy a device attached to a locked DART stream. */
-		if (ret)
-			return ret;
-		v14->piodma_domain = iommu_get_domain_for_dev(&v14->piodma->dev);
-	}
-	if (IS_ERR_OR_NULL(v14->piodma_domain))
-		return -EIO;
-	ret = iommu_map(v14->piodma_domain, buf->iova, buf->phys, buf->size,
-			IOMMU_READ | IOMMU_WRITE, GFP_KERNEL);
-	if (ret)
-		return ret;
-	for (offset = 0; offset < buf->size; offset += SZ_16K)
-		if (iommu_iova_to_phys(v14->piodma_domain, buf->iova + offset) !=
-		    buf->phys + offset)
-			return -EIO;
-	buf->piodma_mapped = true;
-	dev_info(v14->dev, "PIODMA mapped DCP buffer %u: %zu bytes at %pad\n",
-		 id, buf->size, &buf->iova);
-	return 0;
 }
 
 /* Parts of an external display's description, as the firmware publishes it. */
@@ -1087,7 +962,7 @@ static int dcp_v14_callback(void *cookie, u32 tag, const void *input, u32 in_siz
 	const u8 *in = input;
 	u8 *out = output;
 	struct dcp_v14_property *p;
-	u32 count, service, key_offset, id;
+	u32 count, service, key_offset;
 	int ret;
 
 	if (v14->external) {
@@ -1245,51 +1120,28 @@ static int dcp_v14_callback(void *cookie, u32 tag, const void *input, u32 in_siz
 		put_unaligned_le32(1, out + 56);
 		return 0;
 	}
-	if (tag == D(451) && SHAPE(20, 28)) {
-		u32 alignment = get_unaligned_le32(in + 12);
-		u64 size = get_unaligned_le64(in + 4);
-		struct dcp_v14_buffer *buf;
-
-		dev_dbg(v14->dev, "allocation flags %#x size %llu alignment %u\n",
-			get_unaligned_le32(in), size, alignment);
-		if (get_unaligned_le32(in) != 0x703 || !is_power_of_2(alignment) ||
-		    alignment > SZ_16K || in[16] || in[17] || in[18])
-			return -EINVAL;
-		ret = dcp_v14_alloc(v14, size, &id);
-		if (ret)
-			return ret;
-		buf = &v14->buffers[id - 1];
-		if ((buf->phys | buf->iova) & (alignment - 1))
-			return -EINVAL;
-		put_unaligned_le64(buf->phys, out);
-		put_unaligned_le64(buf->iova, out + 8);
-		put_unaligned_le64(buf->size, out + 16);
-		put_unaligned_le32(id, out + 24);
-		return 0;
-	}
+	if (tag == D(451) && SHAPE(20, 28))
+		return iomfb_client_alloc_buffer(v14->dev, &v14->pool, in, out);
 	/* Map a buffer for PIODMA; the AP virtual address is not used. */
 	if (tag == D(201) && SHAPE(12, 20)) {
-		u64 buffer = get_unaligned_le64(in);
+		const char *handoff = v14->external ? "apple,t6030-dispext-handoff" :
+				      (v14->board ? v14->board->handoff : NULL);
+		dma_addr_t iova;
 
-		if (!buffer || buffer > v14->buffer_count || get_unaligned_le32(in + 8) != 1)
+		if (get_unaligned_le32(in + 8) != 1)
 			return -EINVAL;
-		ret = dcp_v14_map_piodma(v14, buffer);
+		ret = iomfb_client_map_piodma(v14->dev, &v14->pool, handoff,
+					      get_unaligned_le64(in), &iova);
 		if (ret)
 			return ret;
 		put_unaligned_le64(0, out);
-		put_unaligned_le64(v14->buffers[buffer - 1].iova, out + 8);
+		put_unaligned_le64(iova, out + 8);
 		put_unaligned_le32(0, out + 16);
 		return 0;
 	}
 	/* Release: the buffer stays allocated and mapped until reboot. */
-	if (tag == D(454) && SHAPE(4, 4)) {
-		id = get_unaligned_le32(in);
-		if (!id || id > v14->buffer_count || v14->buffers[id - 1].retired)
-			return -EINVAL;
-		v14->buffers[id - 1].retired = true;
-		out[0] = 1;
-		return 0;
-	}
+	if (tag == D(454) && SHAPE(4, 4))
+		return iomfb_client_retire_buffer(&v14->pool, in, out);
 	/* Raw property read. */
 	if (tag == D(400) && SHAPE(76, 0xc04))
 		return iomfb_property_read(&v14->props, in, out);
@@ -2421,7 +2273,7 @@ static int dcp_v14_status_show(struct seq_file *m, void *unused)
 	for (i = 0; i < 9; i++)
 		seq_printf(m, "ctm_readback[%u] %#llx\n", i, v14->ctm_readback[i]);
 	seq_printf(m, "buffers %u bytes %llu\nproperties %u raw %u\nanalytics %llu\n",
-		   v14->buffer_count, v14->buffer_bytes, v14->property_count, v14->props.count,
+		   v14->pool.count, v14->pool.bytes, v14->property_count, v14->props.count,
 		   v14->analytics);
 	mutex_unlock(&v14->lock);
 	return 0;

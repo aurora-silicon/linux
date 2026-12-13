@@ -35,7 +35,6 @@
 #include <linux/delay.h>
 #include <linux/debugfs.h>
 #include <linux/device.h>
-#include <linux/dma-mapping.h>
 #include <linux/iommu.h>
 #include <linux/iopoll.h>
 #include <linux/kthread.h>
@@ -43,11 +42,8 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
-#include <linux/of_device.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
-#include <linux/scatterlist.h>
-#include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/soc/apple/dart.h>
 #include <linux/soc/apple/rtkit.h>
@@ -97,9 +93,6 @@
 #define DCP_V26_T8122_PWRGATE_DISP_B	0xcd0
 #define DCP_V26_T8122_PWRGATE_DISP_C	0xcf0
 #define DCP_V26_MAX_PROPERTIES	256
-#define DCP_V26_MAX_BUFFERS	64
-#define DCP_V26_MAX_BUFFER	SZ_16M
-#define DCP_V26_MAX_BUFFER_BYTES SZ_64M
 #define DCP_V26_MAX_PUBLISHED	128
 /* IOMFB layer of the primary plane. */
 #define DCP_V26_LAYER		0
@@ -185,15 +178,6 @@ struct dcp_v26_published {
 	u64 count;
 };
 
-struct dcp_v26_buffer {
-	void *cpu;
-	dma_addr_t iova;
-	phys_addr_t phys;
-	size_t size;
-	bool retired;
-	bool piodma_mapped;
-};
-
 struct apple_dcp_v26 {
 	struct device *dev;
 	const struct dcp_v26_board *board;
@@ -245,11 +229,7 @@ struct apple_dcp_v26 {
 	u32 published_count;
 	u64 publications;
 
-	struct dcp_v26_buffer buffers[DCP_V26_MAX_BUFFERS];
-	u32 buffer_count;
-	u64 buffer_bytes;
-	struct platform_device *piodma;
-	struct iommu_domain *piodma_domain;
+	struct iomfb_client_pool pool;
 
 	/* Scanned out until the next swap completes. */
 	struct drm_framebuffer *active_fb;
@@ -349,102 +329,6 @@ static struct dcp_v26_property *dcp_v26_property(struct apple_dcp_v26 *v26, u32 
 	p->service = service;
 	strscpy(p->key, key, sizeof(p->key));
 	return p;
-}
-
-/* The firmware's allocate-buffer callback wants a physically contiguous buffer. */
-static int dcp_v26_alloc(struct apple_dcp_v26 *v26, u64 request, u32 *id)
-{
-	struct dcp_v26_buffer *buf;
-	struct sg_table table;
-	dma_addr_t iova;
-	size_t size;
-	void *cpu;
-	int ret;
-
-	if (!request || request > DCP_V26_MAX_BUFFER)
-		return -EINVAL;
-	size = ALIGN(request, SZ_16K);
-	if (v26->buffer_count == DCP_V26_MAX_BUFFERS ||
-	    v26->buffer_bytes + size > DCP_V26_MAX_BUFFER_BYTES)
-		return -ENOSPC;
-	cpu = dma_alloc_attrs(v26->dev, size, &iova, GFP_KERNEL, DMA_ATTR_FORCE_CONTIGUOUS);
-	if (!cpu)
-		return -ENOMEM;
-	ret = dma_get_sgtable_attrs(v26->dev, &table, cpu, iova, size,
-				    DMA_ATTR_FORCE_CONTIGUOUS);
-	if (ret)
-		goto free;
-	if (table.orig_nents != 1 || table.sgl->length < size) {
-		sg_free_table(&table);
-		ret = -ERANGE;
-		goto free;
-	}
-	buf = &v26->buffers[v26->buffer_count];
-	buf->phys = sg_phys(table.sgl);
-	sg_free_table(&table);
-	memset(cpu, 0, size);
-	dma_wmb();
-	buf->cpu = cpu;
-	buf->iova = iova;
-	buf->size = size;
-	v26->buffer_bytes += size;
-	/* The firmware takes id 0 as a failure. */
-	*id = ++v26->buffer_count;
-	dev_info(v26->dev, "DCP buffer %u: %zu bytes at %pad\n", *id, size, &iova);
-	return 0;
-free:
-	dma_free_attrs(v26->dev, size, cpu, iova, DMA_ATTR_FORCE_CONTIGUOUS);
-	return ret;
-}
-
-/* Maps a firmware buffer at the same address for the PIODMA stream. */
-static int dcp_v26_map_piodma(struct apple_dcp_v26 *v26, u32 id)
-{
-	struct dcp_v26_buffer *buf = &v26->buffers[id - 1];
-	struct device_node *node;
-	size_t offset;
-	u32 marker;
-	int ret;
-
-	if (buf->retired)
-		return -EINVAL;
-	if (buf->piodma_mapped)
-		return 0;
-	if (!v26->piodma) {
-		node = of_get_child_by_name(v26->dev->of_node, "piodma");
-		if (!node || !of_device_is_available(node) ||
-		    of_property_read_u32(node, v26->board->handoff, &marker) || marker != 1) {
-			of_node_put(node);
-			return -ENODEV;
-		}
-		v26->piodma = of_platform_device_create(node, NULL, v26->dev);
-		if (!v26->piodma) {
-			of_node_put(node);
-			return -ENOMEM;
-		}
-		ret = dma_set_mask_and_coherent(&v26->piodma->dev, DMA_BIT_MASK(42));
-		if (!ret)
-			ret = of_dma_configure(&v26->piodma->dev, node, true);
-		of_node_put(node);
-		/* Never destroy a device attached to a locked DART stream. */
-		if (ret)
-			return ret;
-		v26->piodma_domain = iommu_get_domain_for_dev(&v26->piodma->dev);
-	}
-	if (IS_ERR_OR_NULL(v26->piodma_domain))
-		return -EIO;
-	ret = iommu_map(v26->piodma_domain, buf->iova, buf->phys, buf->size,
-			IOMMU_READ | IOMMU_WRITE, GFP_KERNEL);
-	if (ret)
-		return ret;
-	for (offset = 0; offset < buf->size; offset += SZ_16K)
-		if (iommu_iova_to_phys(v26->piodma_domain, buf->iova + offset) !=
-		    buf->phys + offset)
-			return -EIO;
-	buf->piodma_mapped = true;
-	dev_info(v26->dev, "PIODMA mapped DCP buffer %u: %zu bytes at %pad\n",
-		 id, buf->size, &buf->iova);
-	return 0;
 }
 
 /*
@@ -627,50 +511,26 @@ static int dcp_v26_callback(void *cookie, u32 tag,
 		put_unaligned_le32(1, out + 56); /* Explicitly decline bandwidth service. */
 		return 0;
 	}
-	if (tag == D(451) && SHAPE(20, 28)) {
-		u32 alignment = get_unaligned_le32(in + 12);
-		u64 size = get_unaligned_le64(in + 4);
-		struct dcp_v26_buffer *buf;
-
-		dev_dbg(v26->dev, "allocation flags %#x size %llu alignment %u\n",
-			get_unaligned_le32(in), size, alignment);
-		if (get_unaligned_le32(in) != 0x703 || !is_power_of_2(alignment) ||
-		    alignment > SZ_16K || in[16] || in[17] || in[18])
-			return -EINVAL;
-		ret = dcp_v26_alloc(v26, size, &id);
-		if (ret)
-			return ret;
-		buf = &v26->buffers[id - 1];
-		if ((buf->phys | buf->iova) & (alignment - 1))
-			return -EINVAL;
-		put_unaligned_le64(buf->phys, out);
-		put_unaligned_le64(buf->iova, out + 8);
-		put_unaligned_le64(buf->size, out + 16);
-		put_unaligned_le32(id, out + 24);
-		return 0;
-	}
+	if (tag == D(451) && SHAPE(20, 28))
+		return iomfb_client_alloc_buffer(v26->dev, &v26->pool, in, out);
 	/* Map a buffer for PIODMA; the AP virtual address is not used. */
 	if (tag == D(201) && SHAPE(12, 16)) {
 		u64 buffer = get_unaligned_le64(in);
+		dma_addr_t iova;
 
-		if (!buffer || buffer > v26->buffer_count || get_unaligned_le32(in + 8) != 1)
+		if (get_unaligned_le32(in + 8) != 1)
 			return -EINVAL;
-		ret = dcp_v26_map_piodma(v26, buffer);
+		ret = iomfb_client_map_piodma(v26->dev, &v26->pool,
+					      v26->board->handoff, buffer, &iova);
 		if (ret)
 			return ret;
 		put_unaligned_le32(buffer, out);
-		put_unaligned_le64(v26->buffers[buffer - 1].iova, out + 4);
+		put_unaligned_le64(iova, out + 4);
 		return 0;
 	}
 	/* Release: the buffer stays allocated and mapped until reboot. */
-	if (tag == D(454) && SHAPE(4, 4)) {
-		id = get_unaligned_le32(in);
-		if (!id || id > v26->buffer_count || v26->buffers[id - 1].retired)
-			return -EINVAL;
-		v26->buffers[id - 1].retired = true;
-		out[0] = 1;
-		return 0;
-	}
+	if (tag == D(454) && SHAPE(4, 4))
+		return iomfb_client_retire_buffer(&v26->pool, in, out);
 	if (tag == D(582) && SHAPE(8, 4))
 		return 0; /* Optional default surface is not allocated by this host. */
 	if (tag == D(400) && SHAPE(76, 0xc04))
@@ -1133,7 +993,7 @@ static int dcp_v26_status_show(struct seq_file *m, void *unused)
 		   v26->panel_width, v26->panel_height, v26->fb_width, v26->fb_height,
 		   v26->stride, v26->clock_rate);
 	seq_printf(m, "buffers %u bytes %llu\nproperties %u raw %u\nanalytics %llu\n",
-		   v26->buffer_count, v26->buffer_bytes, v26->property_count, v26->props.count,
+		   v26->pool.count, v26->pool.bytes, v26->property_count, v26->props.count,
 		   v26->analytics);
 	seq_printf(m, "publications %llu\n", v26->publications);
 	for (i = 0; i < v26->published_count; i++)
