@@ -486,21 +486,21 @@ static int apple_pmp_sample(bool cpus_idle)
 	struct apple_pmp_snapshot snapshot;
 	struct apple_pmp_cooling *cooling = &pmp_thermal.cooling;
 	long value = 0;
-	bool was_confirmed, die_idle, dark_fast;
+	bool was_confirmed, die_idle;
 	unsigned int old_level, level, i;
-	int old_reason, channel = -1, ret, guard_ret;
+	int old_reason, channel = -1, raw_ret, ret, guard_ret;
+	u64 dark_ns;
 	const char *reason;
 
 	guard(mutex)(&pmp_thermal.lock);
 	old_level = pmp_thermal.guard_level;
 	old_reason = cooling->reason;
-	ret = apple_pmp_sample_all(&snapshot, &value);
+	raw_ret = apple_pmp_sample_all(&snapshot, &value);
 	die_idle = apple_pmp_die_idle(cpus_idle, pmp_thermal.power_error,
 				      pmp_thermal.rail_mw[2]);
-	dark_fast = apple_pmp_dark_fast(ret, die_idle, pmp_thermal.hold.dark_ns,
-					snapshot.finished_ns);
+	dark_ns = pmp_thermal.hold.dark_ns;
 	ret = apple_pmp_gated_hold_sample(&pmp_thermal.hold,
-					  snapshot.finished_ns, &value, ret,
+					  snapshot.finished_ns, &value, raw_ret,
 					  die_idle);
 	was_confirmed = pmp_thermal.critical.confirmed;
 	apple_pmp_confirmation_sample(&pmp_thermal.critical, value, ret,
@@ -513,14 +513,20 @@ static int apple_pmp_sample(bool cpus_idle)
 	for (i = 0; i < ARRAY_SIZE(pmp_thermal.clusters); i++) {
 		struct thermal_cooling_device *cdev = pmp_thermal.clusters[i].cdev;
 		unsigned long state;
+		int cdev_ret;
 
-		if (cdev && cdev->max_state && !cdev->ops->get_cur_state(cdev, &state))
+		if (!cdev || !cdev->max_state)
+			continue;
+		scoped_guard(cooling_dev, cdev)
+			cdev_ret = cdev->ops->get_cur_state(cdev, &state);
+		if (!cdev_ret)
 			apple_pmp_cooling_observe(cooling, snapshot.finished_ns,
-				DIV_ROUND_UP(state * 8, cdev->max_state));
+						  DIV_ROUND_UP(state * 8, cdev->max_state));
 	}
 	level = apple_pmp_cooling_level(cooling);
 	WRITE_ONCE(pmp_thermal.fast_poll,
-		   apple_pmp_cooling_fast(cooling, value, ret) || dark_fast);
+		   apple_pmp_poll_fast(cooling, value, ret, raw_ret, die_idle,
+				       dark_ns, snapshot.finished_ns));
 	/* Never release startup/fault protection with disabled or unbound cooling. */
 	if (!pmp_thermal.enabled)
 		level = 8;
@@ -641,6 +647,16 @@ static void apple_pmp_poll_reschedule(void)
 	}
 	queue_delayed_work(pmp_thermal.poll_wq, &pmp_thermal.poll_work,
 			   msecs_to_jiffies(APPLE_PMP_SLOW_POLL_MS));
+}
+
+static void apple_pmp_poll_start(void)
+{
+	guard(spinlock_irqsave)(&pmp_thermal.poll_lock);
+	pmp_thermal.poll_armed = true;
+	pmp_thermal.fast_timer_armed = true;
+	hrtimer_start(&pmp_thermal.poll_timer,
+		      ms_to_ktime(APPLE_PMP_POLL_MS),
+		      HRTIMER_MODE_REL);
 }
 
 static void apple_pmp_poll_stop(void)
@@ -1099,13 +1115,7 @@ static int apple_pmp_thermal_setup(void)
 	if (!pmp_thermal.sleep_paused) {
 		queue_delayed_work(system_dfl_wq, &pmp_thermal.power_work,
 				   msecs_to_jiffies(APPLE_PMP_POWER_POLL_MS));
-		scoped_guard(spinlock_irqsave, &pmp_thermal.poll_lock) {
-			pmp_thermal.poll_armed = true;
-			pmp_thermal.fast_timer_armed = true;
-			hrtimer_start(&pmp_thermal.poll_timer,
-				      ms_to_ktime(APPLE_PMP_POLL_MS),
-				      HRTIMER_MODE_REL);
-		}
+		apple_pmp_poll_start();
 	}
 	pr_info("apple-pmp-thermal: T8132 provisional policy: CPU/GPU cooling from 106 C, target 110 C, full protection 115 C, three >=120 C samples for shutdown, 5 ms sampling from 95 C or while cooling (100 ms below), 100 ms governor, %s\n",
 		pmp_thermal.power.unbudgeted ?
@@ -1223,15 +1233,8 @@ static void apple_pmp_thermal_complete(struct device *dev)
 	if (pmp_thermal.power_polling)
 		queue_delayed_work(system_dfl_wq, &pmp_thermal.power_work,
 				   msecs_to_jiffies(APPLE_PMP_POWER_POLL_MS));
-	if (pmp_thermal.polling) {
-		scoped_guard(spinlock_irqsave, &pmp_thermal.poll_lock) {
-			pmp_thermal.poll_armed = true;
-			pmp_thermal.fast_timer_armed = true;
-			hrtimer_start(&pmp_thermal.poll_timer,
-				      ms_to_ktime(APPLE_PMP_POLL_MS),
-				      HRTIMER_MODE_REL);
-		}
-	}
+	if (pmp_thermal.polling)
+		apple_pmp_poll_start();
 }
 
 static const struct dev_pm_ops apple_pmp_thermal_pm_ops = {

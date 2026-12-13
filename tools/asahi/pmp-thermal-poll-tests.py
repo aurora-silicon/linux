@@ -35,6 +35,7 @@ code = '\n'.join([
     extract_fn('static int apple_pmp_sample('),
     extract_fn('static void apple_pmp_poll_ensure_fast('),
     extract_fn('static void apple_pmp_poll_reschedule('),
+    extract_fn('static void apple_pmp_poll_start('),
     extract_fn('static void apple_pmp_poll_stop('),
     extract_fn('static enum hrtimer_restart apple_pmp_poll_timer('),
     prep_fn,
@@ -92,6 +93,7 @@ struct thermal_cooling_device_ops {
 struct thermal_cooling_device {
 	unsigned long max_state;
 	const struct thermal_cooling_device_ops *ops;
+	struct mutex lock;
 };
 struct apple_pmp_cluster { struct thermal_cooling_device *cdev; };
 
@@ -267,6 +269,7 @@ static inline void guard_spin_exit(spinlock_t **s)
 #define guard_spinlock_irqsave(s) spinlock_t *CONCAT(_gs_, __LINE__) __attribute__((cleanup(guard_spin_exit))) = guard_spin_enter(s)
 #define guard(type) guard_##type
 #define scoped_guard_mutex(m) for (struct mutex *_sgm __attribute__((cleanup(guard_mutex_exit))) = guard_mutex_enter(m), *_once = (struct mutex *)1; _once; _once = NULL)
+#define scoped_guard_cooling_dev(c) scoped_guard_mutex(&(c)->lock)
 #define scoped_guard_spinlock_irqsave(s) for (spinlock_t *_sgs __attribute__((cleanup(guard_spin_exit))) = guard_spin_enter(s), *_once = (spinlock_t *)1; _once; _once = NULL)
 #define scoped_guard(type, arg) scoped_guard_##type(arg)
 
@@ -400,11 +403,31 @@ static void dark_sensor_tests(void)
 	assert(hold_ms(true, 0, 1630) == 2000);
 }
 
+static unsigned int cdev_reads;
+
+static int mock_cdev_get_cur_state(struct thermal_cooling_device *cdev, unsigned long *state)
+{
+	assert(cdev->lock.locked == 1);
+	cdev_reads++;
+	*state = 4;
+	return 0;
+}
+
 int main(void)
 {
 	struct device dev = {};
+	struct thermal_cooling_device_ops cdev_ops = { .get_cur_state = mock_cdev_get_cur_state };
+	struct thermal_cooling_device cdev = { .max_state = 8, .ops = &cdev_ops };
 
 	dark_sensor_tests();
+
+	/* 0. Cooling-device observation holds cdev->lock across get_cur_state(). */
+	settle(0, 0);
+	pmp_thermal.clusters[0].cdev = &cdev;
+	cdev_reads = 0;
+	assert(sample(true) == 0);
+	assert(cdev_reads == 1 && !cdev.lock.locked && pmp_thermal.guard_level == 4);
+	pmp_thermal.clusters[0].cdev = NULL;
 
 	/* 1. Hot s2idle: prepare stops fast timer + power_work, complete re-arms both. */
 	reset_live(true);

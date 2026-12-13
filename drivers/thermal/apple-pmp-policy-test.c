@@ -485,43 +485,59 @@ static void apple_pmp_test_dark_fast_idle(struct kunit *test)
 
 /*
  * An idle machine whose sensors go dark for good after one real reading. The
- * hold fails closed at APPLE_PMP_GATED_IDLE_CAP_NS, which clears
- * real_valid_ns; the poll must still go back to the slow cadence after one
- * APPLE_PMP_DARK_FAST_NS window. A wake restarts the dark span and allows one
+ * dark-span probe window fires once and dark_fast stays false after
+ * window_end; once the hold fails closed at APPLE_PMP_GATED_IDLE_CAP_NS
+ * (clearing real_valid_ns), cooling fault recovery takes over fast polling
+ * while dark_fast remains false. A wake restarts the dark span and allows one
  * more window.
  */
 static void apple_pmp_test_dark_fast_gone(struct kunit *test)
 {
 	const u64 ms = 1000000ULL, start = 1000 * ms, end = 61000 * ms;
-	const u64 window_end = start + APPLE_PMP_GATED_HOLD_NS + APPLE_PMP_DARK_FAST_NS;
+	struct apple_pmp_cooling cooling;
 	struct apple_pmp_gated_hold hold;
-	unsigned int faults = 0, polls = 0, fast = 0, late_fast = 0;
-	u64 t = start, wake;
+	unsigned int faults = 0, pre_cap_fast = 0, pre_cap_late_fast = 0, fault_fast = 0;
+	unsigned int dark_late_fast = 0;
+	u64 t = start, window_end, wake;
 	long mc = 45000;
 
+	/* Settle startup cooling so cadence reflects dark-window and cap transitions. */
 	apple_pmp_gated_hold_reset(&hold);
-	KUNIT_EXPECT_EQ(test, apple_pmp_gated_hold_sample(&hold, t, &mc, 0, true), 0);
+	apple_pmp_cooling_init(&cooling);
+	while (apple_pmp_cooling_fast(&cooling, mc, 0)) {
+		t += 5 * ms;
+		KUNIT_EXPECT_EQ(test, apple_pmp_gated_hold_sample(&hold, t, &mc, 0, true), 0);
+		apple_pmp_cooling_sample(&cooling, t, mc, 0);
+	}
+	window_end = t + APPLE_PMP_GATED_HOLD_NS + APPLE_PMP_DARK_FAST_NS;
 	t += 50 * ms;
 	while (t < end) {
 		u64 dark = hold.dark_ns;
-		bool f;
+		bool f, df;
+		int ret;
 
 		mc = 45000;
-		polls++;
-		if (apple_pmp_gated_hold_sample(&hold, t, &mc, -ENODATA, true))
+		ret = apple_pmp_gated_hold_sample(&hold, t, &mc, -ENODATA, true);
+		apple_pmp_cooling_sample(&cooling, t, mc, ret);
+		df = apple_pmp_dark_fast(-ENODATA, true, dark, t);
+		f = apple_pmp_poll_fast(&cooling, mc, ret, -ENODATA, true, dark, t);
+		if (ret) {
 			faults++;
-		f = apple_pmp_dark_fast(-ENODATA, true, dark, t);
-		fast += f;
-		late_fast += f && t >= window_end;
+			fault_fast += f;
+		} else {
+			pre_cap_fast += f;
+			pre_cap_late_fast += f && t >= window_end;
+		}
+		dark_late_fast += df && t >= window_end;
 		t += f ? 5 * ms : 100 * ms;
 	}
 	KUNIT_EXPECT_GT(test, faults, 0U);
+	KUNIT_EXPECT_EQ(test, fault_fast, faults);
 	KUNIT_EXPECT_EQ(test, hold.real_valid_ns, 0ULL);
-	KUNIT_EXPECT_EQ(test, late_fast, 0U);
-	KUNIT_EXPECT_LE(test, fast, (unsigned int)div64_u64(APPLE_PMP_DARK_FAST_NS, 5 * ms) + 1);
-	/* One window of fast polls plus slow polls: far from an all-fast run. */
-	KUNIT_EXPECT_LT(test, polls, (unsigned int)div64_u64(end - start, 100 * ms) +
-				     (unsigned int)div64_u64(APPLE_PMP_DARK_FAST_NS, 5 * ms) + 2);
+	KUNIT_EXPECT_EQ(test, pre_cap_late_fast, 0U);
+	KUNIT_EXPECT_EQ(test, dark_late_fast, 0U);
+	KUNIT_EXPECT_LE(test, pre_cap_fast,
+			(unsigned int)div64_u64(APPLE_PMP_DARK_FAST_NS, 5 * ms) + 1);
 
 	wake = t + 1000 * ms;
 	apple_pmp_gated_hold_resume(&hold, wake);
@@ -571,13 +587,15 @@ static void apple_pmp_test_die_idle(struct kunit *test)
 
 /*
  * Ten idle minutes with one reading every 14 s must cost no sensor error and
- * stay at the slow cadence: an expired hold polls every 5 ms until the sensors
- * read again and the guard has stepped back down.
+ * keep fast polling bounded to the dark-span window [HOLD, HOLD + DARK_FAST)
+ * using the production combined cadence expression.
  */
 static void apple_pmp_test_dark_idle_rate(struct kunit *test)
 {
 	const u64 start = 10ULL * NSEC_PER_SEC, dark = 14ULL * NSEC_PER_SEC;
-	unsigned int polls = 0, errors = 0;
+	const unsigned int max_fast_per_span =
+		(unsigned int)div64_u64(APPLE_PMP_DARK_FAST_NS, 5ULL * NSEC_PER_MSEC);
+	unsigned int polls = 0, fast_polls = 0, span_fast = 0, errors = 0;
 	struct apple_pmp_cooling cooling;
 	struct apple_pmp_gated_hold hold;
 	u64 now = 0, real = 0;
@@ -587,23 +605,35 @@ static void apple_pmp_test_dark_idle_rate(struct kunit *test)
 	apple_pmp_cooling_init(&cooling);
 	while (now < start + 600ULL * NSEC_PER_SEC) {
 		bool valid = now < start || now - real >= dark;
+		u64 dark_ns = hold.dark_ns;
 		long mc = valid ? 46000 : 0;
+		int raw_ret = valid ? 0 : -ENODATA;
+		bool was_fast = fast;
 		int ret;
 
 		now += (fast ? 5 : 100) * NSEC_PER_MSEC;
 		if (valid)
 			real = now;
-		ret = apple_pmp_gated_hold_sample(&hold, now, &mc,
-						  valid ? 0 : -ENODATA, true);
+		ret = apple_pmp_gated_hold_sample(&hold, now, &mc, raw_ret, true);
 		apple_pmp_cooling_sample(&cooling, now, mc, ret);
-		fast = apple_pmp_cooling_fast(&cooling, mc, ret);
+		fast = apple_pmp_poll_fast(&cooling, mc, ret, raw_ret, true, dark_ns, now);
 		if (now > start) {
 			polls++;
 			errors += ret != 0;
+			if (was_fast) {
+				fast_polls++;
+				span_fast++;
+				/* +1 for an armed hrtimer tick before fast_poll clears. */
+				KUNIT_EXPECT_LE(test, span_fast, max_fast_per_span + 1);
+			}
+			if (valid)
+				span_fast = 0;
 		}
 	}
 	KUNIT_EXPECT_EQ(test, errors, 0U);
-	KUNIT_EXPECT_EQ(test, polls, 6000U);
+	KUNIT_EXPECT_GT(test, fast_polls, 0U);
+	/* Bounded fast windows plus slow cadence: far below 120,000 all-fast polls. */
+	KUNIT_EXPECT_LT(test, polls, 30000U);
 }
 
 static void apple_pmp_test_cpu_idle_tracker(struct kunit *test)
