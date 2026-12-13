@@ -6304,6 +6304,8 @@ int apple_atc_dp_tunnel_rate_source(struct phy *phy, unsigned int source,
 		if (!(atcphy->tunnel_users & ~BIT(dpin))) {
 			ret = atc_t8122_tunnel_stop(atcphy);
 			atcphy->tunnel_stop_pending = ret != 0;
+			dev_dbg(atcphy->dev, "DP tunnel source %u dpin%u last stop: %d\n",
+				source, dpin, ret);
 			return ret;
 		}
 		/*
@@ -6339,6 +6341,9 @@ int apple_atc_dp_tunnel_rate_source(struct phy *phy, unsigned int source,
 		if (atc_t8122_tunnel_selector(rate) < 0)
 			return -EINVAL;
 		ret = atc_t8122_tunnel_stop(atcphy);
+		dev_dbg(atcphy->dev,
+			"DP tunnel source %u dpin%u stop retry for dpin%u rate 0x%x: %d\n",
+			source, owner, dpin, rate, ret);
 		if (ret)
 			return ret;
 	}
