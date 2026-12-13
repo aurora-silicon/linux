@@ -184,6 +184,7 @@ int aurora_shim_clpc_get(struct device *dev, struct aurora_clpc_ctx **out);
 bool aurora_shim_clpc_has_gpu(const struct aurora_clpc_ctx *ctx);
 void aurora_shim_clpc_set_effort(struct aurora_clpc_ctx *ctx, void *effort_ptr);
 void aurora_shim_clpc_poke(struct aurora_clpc_ctx *ctx);
+void aurora_shim_pmp_floor_gpu_activity(bool busy);
 void aurora_shim_clpc_put(struct aurora_clpc_ctx *ctx);
 void *aurora_shim_feed_qos_alloc(unsigned int floor_pct);
 bool aurora_shim_feed_qos_apply(void *ctx, bool enabled);
@@ -3076,6 +3077,13 @@ void aurora_shim_clpc_poke(struct aurora_clpc_ctx *ctx)
 bool aurora_shim_module_try_get(void)
 {
 	return try_module_get(THIS_MODULE);
+}
+
+void aurora_shim_pmp_floor_gpu_activity(bool busy)
+{
+#if IS_REACHABLE(CONFIG_APPLE_PMP_REPORT)
+	apple_pmp_floor_gpu_activity(busy);
+#endif
 }
 
 void aurora_shim_clpc_put(struct aurora_clpc_ctx *ctx)

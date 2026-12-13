@@ -1987,3 +1987,13 @@ pub(crate) fn trace_complete(
     // SAFETY: `raw` is either null or a live `dma_fence` reference held by the caller.
     unsafe { aurora_trace_complete(qid, stamp, hw_stamp, gpu_start, gpu_end, raw) };
 }
+
+extern "C" {
+    fn aurora_shim_pmp_floor_gpu_activity(busy: bool);
+}
+
+#[inline]
+pub(crate) fn pmp_floor_gpu_activity(busy: bool) {
+    // SAFETY: stateless edge notification into Apple PMP memory floor driver (no-op if disabled).
+    unsafe { aurora_shim_pmp_floor_gpu_activity(busy) };
+}

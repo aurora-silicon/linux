@@ -3282,6 +3282,8 @@ pub(crate) struct Firmware {
     sgx_210c: AtomicU32,
     sksm_compute_active: AtomicBool,
     m5_gating_held: AtomicBool,
+    /// Edge-tracked GPU busy state reported to `apple_pmp_floor_gpu_activity` (linux#5387).
+    pmp_floor_busy: AtomicBool,
 
     shmem_ready: AtomicI32,
     crashed: AtomicI32,
@@ -3577,6 +3579,7 @@ impl Firmware {
                 ),
                 sksm_compute_active: AtomicBool::new(false),
                 m5_gating_held: AtomicBool::new(false),
+                pmp_floor_busy: AtomicBool::new(false),
                 shmem_ready: AtomicI32::new(0),
                 crashed: AtomicI32::new(0),
                 init_acked: AtomicBool::new(false),
@@ -6243,11 +6246,13 @@ impl Firmware {
             let now = unsafe { Self::read_user_stamp(stamp) };
             ent.slot.needs_rescan(now, now_ns)
         });
-        let drained =
-            self.spec.is_classic() && !slots.iter().flatten().any(|e| e.slot.in_flight() > 0);
+        let drained = !slots.iter().flatten().any(|e| e.slot.in_flight() > 0);
         drop(slots);
         if drained {
-            self.classic_power_drained();
+            self.set_pmp_floor_busy(false);
+            if self.spec.is_classic() {
+                self.classic_power_drained();
+            }
         }
         self.note_m5_busy();
         lagging
@@ -6322,6 +6327,13 @@ impl Firmware {
     /// counts as busy, and from `classic_power_work` while the governor has something to check.
     /// A changed state is written to the three GLOBALS selectors before the publication's
     /// doorbell.
+    /// Report GPU busy/idle transitions to the Apple PMP memory floor on edges only (linux#5387).
+    pub(crate) fn set_pmp_floor_busy(&self, busy: bool) {
+        if self.pmp_floor_busy.swap(busy, Ordering::AcqRel) != busy {
+            shim::pmp_floor_gpu_activity(busy);
+        }
+    }
+
     pub(crate) fn classic_power_service(&self, publishing: bool) {
         let now = self.power_now();
         /* Busy at the top state inside a window whose close is armed: the service would change
@@ -6591,6 +6603,7 @@ impl Firmware {
         if rtk.is_null() || priv_cpu.is_null() {
             return Err(ENODEV);
         }
+        self.set_pmp_floor_busy(true);
         self.classic_power_service(true);
         let mut tx = self.classic_tx.lock();
         let ch = room.take(&mut tx.reserved);
@@ -6829,6 +6842,7 @@ impl Firmware {
         items_end: u16,
         first: bool,
     ) {
+        self.set_pmp_floor_busy(true);
         let mut tx = self.sksm_tx.lock();
         let ch = room.take(&mut tx.work_reserved);
         let prod = tx.work_prod[ch] & 0xff;
@@ -6861,6 +6875,7 @@ impl Firmware {
         ta_end: u16,
         first: bool,
     ) {
+        self.set_pmp_floor_busy(true);
         let mut tx = self.sksm_tx.lock();
         let ch_fs = fs_room.take(&mut tx.work_reserved);
         let ch_ta = ta_room.take(&mut tx.work_reserved);
@@ -6889,6 +6904,7 @@ impl Firmware {
         ta_end: u16,
         first: bool,
     ) {
+        self.set_pmp_floor_busy(true);
         let mut tx = self.sksm_tx.lock();
         let ch = room.take(&mut tx.work_reserved);
         let _ = room.take(&mut tx.work_reserved);
@@ -10877,6 +10893,7 @@ impl Firmware {
     /// whose work it ended that its client sees a lost device (stock `report_failure`,
     /// g17/status.rs:200-240, for each failed flight's VM, g16/recovery.rs:372-386).
     fn fail_all_slots(&self, err: Error, lost: bool) {
+        self.set_pmp_floor_busy(false);
         let mut told = 0u64;
         for i in 0..(MAX_QIDS as usize) {
             let slots = self.slots.lock();
@@ -10984,6 +11001,7 @@ impl Firmware {
         shim::delayed_work_cancel(self.classic_power_work());
         shim::delayed_work_cancel(self.classic_scrub_work());
         self.abort_all_slots(ENODEV);
+        self.set_pmp_floor_busy(false);
         self.release_m5_gating_hold();
 
         let is_classic = self.spec.is_classic();
