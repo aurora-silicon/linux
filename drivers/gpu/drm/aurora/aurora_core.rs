@@ -6226,6 +6226,7 @@ mod tests {
             render: true,
             vm: 3,
             gen: 2,
+            has_host_ts: false,
         };
         fence::export_source(&f, src);
         // SAFETY: `f` holds a reference.
@@ -6234,7 +6235,7 @@ mod tests {
         /* A different channel or pair lacks the first one's parent dependency. Only
          * another kick on the same channel or pair may elide the input wait. */
         let mut waits = queue::FwWaits::new();
-        assert!(waits.adopt(&f, src.vm));
+        assert!(waits.adopt(&f, src.vm, false));
         assert!(waits.untaken());
         for (compute, channel) in [(true, 0), (false, 1), (true, 2), (false, 0), (true, 1)] {
             let mut deps = [(0, 0, 0); 8];
@@ -6267,6 +6268,204 @@ mod tests {
         assert_eq!(leaves[0].as_ref().map(|l| l.raw()), Some(f.raw()));
         assert_eq!(slot.retire_hardirq(s2, 1), 2);
         assert_eq!(shim::fence_leaves(&f, &mut leaves[1..]), Some(0));
+    }
+
+    /// A source exported while its producer slot has pending host-written timestamps
+    /// (`FwSource::has_host_ts`) is adopted in firmware by a non-query-accessing consumer
+    /// (renders or `NO_QUERY_ACCESS` computes), and falls back to a host wait for a
+    /// query-accessing compute consumer.
+    #[test]
+    fn test_fw_wait_host_ts_decoupling() {
+        use kernel::dma_fence::RawDmaFence;
+        use queue::{publication_waits, settle_inputs, FwWaits};
+        const VM: u32 = 9;
+        let slot = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(11, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        ));
+        let (f, _) = ok!(slot.push(true));
+        let src = fence::FwSource {
+            qid: 11,
+            ts: 0x200,
+            render: false,
+            vm: VM,
+            gen: 4,
+            has_host_ts: true,
+        };
+        fence::export_source(&f, src);
+        // SAFETY: `f` holds a reference.
+        assert_eq!(unsafe { fence::fw_source(f.raw()) }, Some(src));
+
+        /* Query-accessing consumer: refuses firmware adoption and keeps the host wait. */
+        let mut qa_waits = FwWaits::new();
+        assert!(!qa_waits.adopt(&f, VM, false));
+        assert!(!qa_waits.untaken());
+        assert!(!qa_waits.has_host_ts());
+
+        /* Non-query-accessing / render consumer: adopts the firmware wait. */
+        let mut nqa_waits = FwWaits::new();
+        assert!(nqa_waits.adopt(&f, VM, true));
+        assert!(nqa_waits.untaken());
+        assert!(nqa_waits.has_host_ts());
+        let mut deps = [(0, 0, 0); 8];
+        assert!(nqa_waits.settled(false, 0, src.gen));
+        assert_eq!(nqa_waits.take(false, 0, &mut deps), 1);
+        assert_eq!(deps[0], (src.qid, src.ts, 1));
+
+        /* Deferred settle_inputs: same split between non-query and query-accessing consumers. */
+        let mut inputs = KVec::new();
+        ok!(inputs.push(f.clone(), GFP_KERNEL));
+        let mut host = KVec::new();
+        let mut failed = false;
+        let mut fw_nqa = FwWaits::new();
+        ok!(settle_inputs(
+            &mut inputs,
+            &mut host,
+            &mut failed,
+            true,
+            true,
+            &mut fw_nqa,
+            VM,
+            src.gen,
+        ));
+        assert!(host.is_empty() && !failed && fw_nqa.untaken() && fw_nqa.has_host_ts());
+
+        let mut fw_qa = FwWaits::new();
+        ok!(settle_inputs(
+            &mut inputs,
+            &mut host,
+            &mut failed,
+            true,
+            false,
+            &mut fw_qa,
+            VM,
+            src.gen,
+        ));
+        assert_eq!((host.len(), inputs.len()), (1, 0));
+        assert!(!fw_qa.untaken() && !fw_qa.has_host_ts());
+
+        /* publication_waits does not stall on a kept sibling when a published leaf has_host_ts
+         * and the consumer accesses queries. */
+        let mut pubs = KVec::new();
+        assert!(!ok!(publication_waits(&f, VM, false, &mut pubs)));
+        assert!(pubs.is_empty());
+
+        slot.abort_all(ECANCELED);
+    }
+
+    /// Transitive `has_host_ts` tracking on a consumer queue (`ForeignTsWriters`), recomputation
+    /// of `FwWaits::has_host_ts()` in `settled()`, and `Deferred` `no_query_access` gating.
+    #[test]
+    fn test_fw_wait_transitive_host_ts_and_settle() {
+        use kernel::dma_fence::RawDmaFence;
+        use queue::{deferred_no_query_access, ForeignTsWriters, FwWaits, FW_WAITS};
+        const VM: u32 = 12;
+
+        /* Producer queue P exports a fence with pending host-written timestamps. */
+        let slot_p = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(31, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        ));
+        let (f_p, s_p) = ok!(slot_p.push(true));
+        let src_p = fence::FwSource {
+            qid: 31,
+            ts: 0x300,
+            render: false,
+            vm: VM,
+            gen: 7,
+            has_host_ts: true,
+        };
+        fence::export_source(&f_p, src_p);
+
+        /* Consumer queue Q adopts P's fence with NO_QUERY_ACCESS and retains it in
+         * `ForeignTsWriters` when taking the firmware wait. */
+        let mut q_waits = FwWaits::new();
+        assert!(q_waits.adopt(&f_p, VM, true));
+        assert!(q_waits.has_host_ts());
+        assert!(q_waits.settled(false, 0, src_p.gen));
+        let mut q_foreign = ForeignTsWriters::new();
+        ok!(q_foreign.reserve_for(FW_WAITS));
+        let mut deps = [(0, 0, 0); 8];
+        assert_eq!(q_waits.take(false, 0, &mut deps), 1);
+        q_foreign.record_from_reserved(&q_waits);
+
+        /* Subsequent query-reading submit on Q sees the pending foreign timestamp writer. */
+        let pending = q_foreign.first_pending();
+        assert!(pending.is_some());
+        assert_eq!(pending.as_ref().map(|f| f.raw()), Some(f_p.raw()));
+        assert!(q_foreign.has_pending());
+
+        /* Queue Q's own exported source carries `has_host_ts = true` while P is pending,
+         * so a 3rd queue R with query access keeps a host wait instead of adopting in FW. */
+        let slot_q = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(32, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        ));
+        let (f_q1, s_q1) = ok!(slot_q.push(false));
+        assert!(!slot_q.host_timestamps_pending());
+        fence::export_source(
+            &f_q1,
+            fence::FwSource {
+                qid: 32,
+                ts: 0x400,
+                render: true,
+                vm: VM,
+                gen: 7,
+                has_host_ts: slot_q.host_timestamps_pending() || q_foreign.has_pending(),
+            },
+        );
+        // SAFETY: `f_q1` holds a reference.
+        assert!(unsafe { fence::fw_source(f_q1.raw()) }.is_some_and(|s| s.has_host_ts));
+        let mut r_waits = FwWaits::new();
+        assert!(!r_waits.adopt(&f_q1, VM, false));
+
+        /* Another FwWaits still holding f_p untaken (to verify settled() recomputes has_host_ts). */
+        let mut untaken_waits = FwWaits::new();
+        assert!(untaken_waits.adopt(&f_p, VM, true));
+        assert!(untaken_waits.has_host_ts());
+
+        /* Once P's fence signals, Q's foreign writer clears, Q's next export has
+         * `has_host_ts = false`, and `FwWaits::settled()` clears `has_host_ts` on both
+         * untaken and already-taken channels. */
+        assert_eq!(slot_p.retire_hardirq(s_p, 1), 1);
+        assert!(q_foreign.first_pending().is_none());
+        assert!(!q_foreign.has_pending());
+        assert!(untaken_waits.settled(true, 0, src_p.gen));
+        assert!(!untaken_waits.has_host_ts());
+        assert!(q_waits.settled(false, 0, src_p.gen));
+        assert!(!q_waits.has_host_ts());
+
+        let (f_q2, s_q2) = ok!(slot_q.push(false));
+        fence::export_source(
+            &f_q2,
+            fence::FwSource {
+                qid: 32,
+                ts: 0x401,
+                render: true,
+                vm: VM,
+                gen: 7,
+                has_host_ts: slot_q.host_timestamps_pending() || q_foreign.has_pending(),
+            },
+        );
+        // SAFETY: `f_q2` holds a reference.
+        assert!(unsafe { fence::fw_source(f_q2.raw()) }.is_some_and(|s| !s.has_host_ts));
+        assert!(r_waits.adopt(&f_q2, VM, false));
+
+        /* Deferred worker `no_query_access` requires both KICK flag and per-compute flags. */
+        let mut render_cmd = ring::DecodedCmd::zeroed();
+        render_cmd.pkt_type = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16;
+        let mut comp_nqa = ring::DecodedCmd::zeroed();
+        comp_nqa.pkt_type = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
+        comp_nqa.compute.compute_flags =
+            uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_NO_QUERY_ACCESS;
+        let mut comp_qa = ring::DecodedCmd::zeroed();
+        comp_qa.pkt_type = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
+        assert!(!deferred_no_query_access(false, &[render_cmd.clone()]));
+        assert!(deferred_no_query_access(true, &[render_cmd.clone(), comp_nqa.clone()]));
+        assert!(!deferred_no_query_access(true, &[render_cmd, comp_nqa, comp_qa]));
+
+        assert_eq!(slot_q.retire_hardirq(s_q2, 1), 2);
+        let _ = s_q1;
     }
 
     /// A compute kick's channel, as stock picks it (`compute_direct`, g17/runtime.rs:4040-4090).
@@ -6919,6 +7118,7 @@ mod tests {
             render: false,
             vm: VM,
             gen: 0,
+            has_host_ts: false,
         };
         fence::export_source(&child, src);
         /* The producer's KICK is kept: its outputs get an output fence not resolved yet. */
@@ -6927,9 +7127,9 @@ mod tests {
         assert!(shim::out_published(&kept, VM + 1).is_none());
         /* No kick to wait for in firmware yet: the consumer waits for its publication. */
         let mut fw = FwWaits::new();
-        assert!(!fw.adopt(&kept, VM));
+        assert!(!fw.adopt(&kept, VM, false));
         let mut waits = KVec::new();
-        assert!(ok!(publication_waits(&kept, VM, &mut waits)));
+        assert!(ok!(publication_waits(&kept, VM, false, &mut waits)));
         let published = ok!(waits.as_slice().first()).clone();
         assert!(!shim::fence_is_signaled(published.raw()));
         /* On the worker before the producer is published: it waits for that, and adopts
@@ -6943,6 +7143,7 @@ mod tests {
             &mut before,
             &mut failed,
             true,
+            false,
             &mut fw,
             VM,
             0
@@ -6960,6 +7161,7 @@ mod tests {
             &mut after,
             &mut failed,
             true,
+            false,
             &mut fw,
             VM,
             0
@@ -6975,6 +7177,7 @@ mod tests {
             &mut host,
             &mut failed,
             false,
+            false,
             &mut fw2,
             VM,
             0
@@ -6984,7 +7187,7 @@ mod tests {
         let dropped = ok!(shim::OutFence::new()).defer();
         shim::out_keep(&dropped, VM, 0x1000, 2);
         let mut waits = KVec::new();
-        assert!(ok!(publication_waits(&dropped, VM, &mut waits)));
+        assert!(ok!(publication_waits(&dropped, VM, false, &mut waits)));
         shim::out_resolve(&dropped, &[], Some(ECANCELED));
         let mut gate = None;
         assert!(next_wait(&mut gate, &mut waits, &mut failed).is_none());
@@ -8340,10 +8543,10 @@ mod tests {
         assert_eq!(shim::fence_leaves(&point, &mut leaves), Some(1));
         assert_eq!(raw(&leaves[0]), Some(ok!(kept.get(11)).raw()));
         let mut fw = FwWaits::new();
-        assert!(!fw.adopt(&point, VM));
+        assert!(!fw.adopt(&point, VM, false));
         assert!(!fw.untaken());
         let mut waits = KVec::new();
-        assert!(ok!(publication_waits(&point, VM, &mut waits)));
+        assert!(ok!(publication_waits(&point, VM, false, &mut waits)));
         assert_eq!(waits.len(), 1);
         let last = ok!(waits.first()).clone();
         /* Out of order: the last is published first, its command exported. The rest come back
@@ -8354,6 +8557,7 @@ mod tests {
             render: false,
             vm: VM,
             gen: 0,
+            has_host_ts: false,
         };
         let mut children: KVec<(Fence, u64)> = KVec::new();
         let (c, s) = ok!(slot.push(true));
@@ -8368,9 +8572,9 @@ mod tests {
             Some(ok!(kept.get(10)).raw()),
         ];
         assert!(want.contains(&raw(&leaves[0])) && want.contains(&raw(&leaves[1])));
-        assert!(!fw.adopt(&point, VM));
+        assert!(!fw.adopt(&point, VM, false));
         let mut waits = KVec::new();
-        assert!(ok!(publication_waits(&point, VM, &mut waits)));
+        assert!(ok!(publication_waits(&point, VM, false, &mut waits)));
         assert_eq!(waits.len(), 1);
         /* In order now: each published, its command on the same channel. A collection still
          * holds every KICK kept, and its kick in firmware once they all are. */
@@ -8385,6 +8589,7 @@ mod tests {
                 &mut before,
                 &mut failed,
                 true,
+                false,
                 &mut fw2,
                 VM,
                 0
@@ -8408,6 +8613,7 @@ mod tests {
             &mut after,
             &mut failed,
             true,
+            false,
             &mut fw,
             VM,
             0
@@ -8438,10 +8644,10 @@ mod tests {
         assert!(want.contains(&raw(&leaves[0])) && want.contains(&raw(&leaves[1])));
         assert_ne!(raw(&leaves[0]), raw(&leaves[1]));
         let mut pubs = KVec::new();
-        assert!(ok!(publication_waits(&point, VM, &mut pubs)));
+        assert!(ok!(publication_waits(&point, VM, false, &mut pubs)));
         assert_eq!(pubs.len(), 2);
         /* Another VM's backlog: one leaf, but no publication to wait for here; nothing taken. */
-        assert!(!ok!(publication_waits(&point, VM + 1, &mut pubs)));
+        assert!(!ok!(publication_waits(&point, VM + 1, false, &mut pubs)));
         assert_eq!(pubs.len(), 2);
         /* Output fences no backlog keeps stay apart: nine overflow a collection. */
         let timeline = ok!(kernel::drm::syncobj::SyncObj::new_kunit());
@@ -8457,7 +8663,7 @@ mod tests {
         assert_eq!(shim::fence_leaves(&point, &mut leaves), None);
         assert!(leaves.iter().all(Option::is_none));
         let mut waits = KVec::new();
-        assert!(!ok!(publication_waits(&point, VM, &mut waits)));
+        assert!(!ok!(publication_waits(&point, VM, false, &mut waits)));
         assert!(waits.is_empty());
         /* A KICK cancelled before its publication fails who waits for it. */
         for o in Iterator::chain(two.iter(), loose.iter()) {
@@ -8625,6 +8831,7 @@ mod tests {
             render: false,
             vm: 1,
             gen: 0,
+            has_host_ts: false,
         };
         let mut have = [None; 3];
         assert_eq!(queue::fw_wait_merge(&mut have, s(4, 10)), Some((0, true)));
@@ -13688,6 +13895,7 @@ mod tests {
                 render: false,
                 vm: 7,
                 gen: 0,
+                has_host_ts: false,
             },
         );
         fence::export_source(
@@ -13698,6 +13906,7 @@ mod tests {
                 render: false,
                 vm: 7,
                 gen: 0,
+                has_host_ts: false,
             },
         );
         /* 1) Single-hop G17P fast path is representable; two foreign or mixed local+foreign
@@ -13707,9 +13916,9 @@ mod tests {
         assert!(!queue::g17p_fw_wait_representable(2, false));
         assert!(!queue::g17p_fw_wait_representable(1, true));
         let mut fw_multi = queue::FwWaits::new();
-        assert!(fw_multi.adopt(&f1, 7));
+        assert!(fw_multi.adopt(&f1, 7, false));
         assert_eq!(fw_multi.live_count(), 1);
-        assert!(fw_multi.adopt(&f2, 7));
+        assert!(fw_multi.adopt(&f2, 7, false));
         assert_eq!(fw_multi.live_count(), 2);
         assert!(!queue::g17p_fw_wait_representable(
             fw_multi.live_count(),
@@ -13730,6 +13939,7 @@ mod tests {
             &mut agg_failed,
             1,
             None,
+            false,
             &mut fw_capped,
             7,
             0,
@@ -13741,7 +13951,7 @@ mod tests {
         /* 3) OutFence armed with explicit error + live child must NOT adopt the live child. */
         let agg_armed_err = ok!(shim::OutFence::new()).arm(&[f1.raw()], Some(EIO));
         let mut fw_armed_err = queue::FwWaits::new();
-        assert!(!fw_armed_err.adopt(&agg_armed_err, 7));
+        assert!(!fw_armed_err.adopt(&agg_armed_err, 7, false));
         assert!(!fw_armed_err.has_pending());
         /* 4) Nested OutputAnchor::scope: OutFence wrapping previous dma_fence_chain + current
          *    stamp unwraps cleanly to one latest leaf, and propagates an earlier chain error. */
@@ -13764,6 +13974,7 @@ mod tests {
                         render: false,
                         vm: 7,
                         gen: 0,
+                        has_host_ts: false,
                     },
                 );
                 let prev = anchor.fence_get();
@@ -13784,7 +13995,7 @@ mod tests {
                 latest_f.as_ref().map(|f| f.raw())
             );
             let mut fw_scope = queue::FwWaits::new();
-            assert!(fw_scope.adopt(&pt6, 7));
+            assert!(fw_scope.adopt(&pt6, 7, false));
             assert_eq!(fw_scope.live_foreign_count(None), 1);
             /* Errored earlier point inside previous chain forces host fallback (-ECANCELED). */
             let s_err = ok!(kernel::sync::Arc::pin_init(
@@ -13798,7 +14009,7 @@ mod tests {
             let scope_err = ok!(shim::OutFence::new()).arm(&[prev_err.raw(), f1.raw()], None);
             s_err.abort_all(ENODATA);
             let mut fw_scope_err = queue::FwWaits::new();
-            assert!(!fw_scope_err.adopt(&scope_err, 7));
+            assert!(!fw_scope_err.adopt(&scope_err, 7, false));
             assert!(!fw_scope_err.has_pending());
             sa.abort_all(EIO);
         }
@@ -13823,6 +14034,7 @@ mod tests {
                     render: false,
                     vm: 7,
                     gen: 3,
+                    has_host_ts: false,
                 },
             );
             let (f_f1, _) = ok!(s1.push(true));
@@ -13834,6 +14046,7 @@ mod tests {
                     render: false,
                     vm: 7,
                     gen: 3,
+                    has_host_ts: false,
                 },
             );
             let (f_f2, _) = ok!(s2.push(true));
@@ -13845,11 +14058,12 @@ mod tests {
                     render: false,
                     vm: 7,
                     gen: 3,
+                    has_host_ts: false,
                 },
             );
             let mut fw_own1 = queue::FwWaits::new();
-            assert!(fw_own1.adopt(&f_own, 7));
-            assert!(fw_own1.adopt(&f_f1, 7));
+            assert!(fw_own1.adopt(&f_own, 7, false));
+            assert!(fw_own1.adopt(&f_f1, 7, false));
             assert!(fw_own1.settled(true, 0, 3));
             assert_eq!(fw_own1.live_foreign_count(Some(20)), 1);
             assert!(queue::g17p_fw_wait_representable(
@@ -13881,6 +14095,7 @@ mod tests {
                 &mut fail_o2,
                 1,
                 Some(20),
+                false,
                 &mut fw_o2,
                 7,
                 3,
@@ -13898,10 +14113,11 @@ mod tests {
                     render: false,
                     vm: 7,
                     gen: 2,
+                    has_host_ts: false,
                 },
             );
             let mut fw_old = queue::FwWaits::new();
-            assert!(fw_old.adopt(&f_old, 7));
+            assert!(fw_old.adopt(&f_old, 7, false));
             assert!(!fw_old.settled(true, 0, 3));
             /* 2-slot StampSlot producer error propagation + same-QID post-adopt error. */
             let s_cons = ok!(kernel::sync::Arc::pin_init(
@@ -13912,7 +14128,7 @@ mod tests {
             s_cons.set_producer(st_cons, &f_f1);
             s_cons.set_producer(st_cons, &f_own);
             let mut fw_own_err = queue::FwWaits::new();
-            assert!(fw_own_err.adopt(&f_own, 7));
+            assert!(fw_own_err.adopt(&f_own, 7, false));
             s_own.abort_all(ENODATA);
             assert!(!fw_own_err.settled(true, 0, 3));
             assert_eq!(s_cons.retire_hardirq(st_cons, 1), 1);
@@ -13923,13 +14139,13 @@ mod tests {
          *    OutFence whose child failed before adopt() while a sibling stays live must
          *    refuse adoption so host cancellation preserves the error. */
         let mut fw_err = queue::FwWaits::new();
-        assert!(fw_err.adopt(&f1, 7));
-        assert!(fw_err.adopt(&f2, 7));
+        assert!(fw_err.adopt(&f1, 7, false));
+        assert!(fw_err.adopt(&f2, 7, false));
         s2.abort_all(ENODATA);
         assert!(!fw_err.settled(true, 0, 0));
         assert!(fw_err.has_pending());
         let mut fw_agg_err = queue::FwWaits::new();
-        assert!(!fw_agg_err.adopt(&agg_live, 7));
+        assert!(!fw_agg_err.adopt(&agg_live, 7, false));
         assert!(!fw_agg_err.has_pending());
         s1.abort_all(EIO);
 

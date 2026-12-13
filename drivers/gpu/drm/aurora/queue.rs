@@ -63,7 +63,7 @@ const KICK_BATCH: usize = 32;
 /// Other queues' kicks a KICK waits for in firmware at most (`FwWaits`), one per firmware QID;
 /// an in-fence beyond them is waited for on the host. Stock bounds a submission's firmware
 /// waits to 8 too (g16 `fw_waits`, g17 `sync_input` inline leaves).
-const FW_WAITS: usize = 8;
+pub(crate) const FW_WAITS: usize = 8;
 
 /// The completion class of an M5 KickEntry dependency, which holds the kick until the kick it
 /// names has completed: the class stock gives a compute kick's explicit waits, and a render's
@@ -136,6 +136,9 @@ pub(crate) struct FwWaits {
     /// Whether it holds any wait: a KICK without one, the common case, leaves every method
     /// below at its first test.
     adopted: bool,
+    /// Whether any adopted wait was exported while its producer slot had pending host-written
+    /// timestamps (`FwSource::has_host_ts`).
+    has_host_ts: bool,
 }
 
 impl FwWaits {
@@ -146,13 +149,20 @@ impl FwWaits {
             taken: [0; 2],
             generation: 0,
             adopted: false,
+            has_host_ts: false,
         }
+    }
+
+    pub(crate) fn has_host_ts(&self) -> bool {
+        self.has_host_ts
     }
 
     /// Wait for `f` in firmware when every fence under it that has not signalled is a kick
     /// another queue of VM `vm` exported (`fence::export_source`) and they fit; otherwise
-    /// change nothing and return false, for a host wait.
-    pub(crate) fn adopt(&mut self, f: &Fence, vm: u32) -> bool {
+    /// change nothing and return false, for a host wait. Sources exported with pending
+    /// host-written timestamps (`FwSource::has_host_ts`) are adopted only when
+    /// `no_query_access` holds for the consumer.
+    pub(crate) fn adopt(&mut self, f: &Fence, vm: u32, no_query_access: bool) -> bool {
         let mut leaves: [Option<Fence>; FW_WAITS] = [const { None }; FW_WAITS];
         let Some(n) = shim::fence_leaves(f, &mut leaves) else {
             return false;
@@ -161,7 +171,7 @@ impl FwWaits {
         for (src, leaf) in srcs.iter_mut().zip(leaves[..n].iter().flatten()) {
             // SAFETY: `leaf` holds a reference.
             match unsafe { fence::fw_source(leaf.raw()) } {
-                Some(s) if s.vm == vm => *src = Some(s),
+                Some(s) if s.vm == vm && (!s.has_host_ts || no_query_access) => *src = Some(s),
                 _ => return false,
             }
         }
@@ -179,6 +189,7 @@ impl FwWaits {
                 self.adopted = true;
             }
         }
+        self.has_host_ts = self.srcs.iter().flatten().any(|s| s.has_host_ts);
         true
     }
 
@@ -196,9 +207,29 @@ impl FwWaits {
             self.taken = [0; 2];
         }
         if self.taken[usize::from(!compute)] & (1 << channel) != 0 {
+            if self.has_host_ts {
+                let mut any_host_ts = false;
+                for (src, f) in self.srcs.iter_mut().zip(self.fences.iter_mut()) {
+                    let (Some(s), Some(fence)) = (*src, f.as_ref()) else {
+                        continue;
+                    };
+                    if shim::fence_is_signaled(fence.raw()) {
+                        if shim::fence_error(fence.raw()) < 0 {
+                            any_host_ts |= s.has_host_ts;
+                        } else {
+                            *src = None;
+                            *f = None;
+                        }
+                    } else {
+                        any_host_ts |= s.has_host_ts;
+                    }
+                }
+                self.has_host_ts = any_host_ts;
+            }
             return true;
         }
         let mut settled = true;
+        let mut any_host_ts = false;
         for (src, f) in self.srcs.iter_mut().zip(self.fences.iter_mut()) {
             let (Some(s), Some(fence)) = (*src, f.as_ref()) else {
                 continue;
@@ -207,6 +238,7 @@ impl FwWaits {
             /* A producer that failed between adopt() and settled() must never be dropped:
              * fall back to host waits so the consumer fails with ECANCELED. */
             if signalled && shim::fence_error(fence.raw()) < 0 {
+                any_host_ts |= s.has_host_ts;
                 settled = false;
                 continue;
             }
@@ -215,10 +247,16 @@ impl FwWaits {
                     *src = None;
                     *f = None;
                 }
-                FwSettle::Firmware => {}
-                FwSettle::Host => settled = false,
+                FwSettle::Firmware => {
+                    any_host_ts |= s.has_host_ts;
+                }
+                FwSettle::Host => {
+                    any_host_ts |= s.has_host_ts;
+                    settled = false;
+                }
             }
         }
+        self.has_host_ts = any_host_ts;
         settled
     }
 
@@ -353,8 +391,98 @@ impl FwWaits {
         self.srcs = [None; FW_WAITS];
         self.taken = [0; 2];
         self.adopted = false;
+        self.has_host_ts = false;
         Ok(())
     }
+}
+
+/// Foreign producer fences adopted in firmware with `FwSource::has_host_ts` on this queue.
+///
+/// Retaining them lets a later query-accessing compute on this queue wait on the host before
+/// reading query memory written by the foreign producer's `write_hardirq()`, and tags this
+/// queue's own exported `FwSource`s with `has_host_ts` while any foreign writer is still
+/// pending so a third queue waiting on this queue stays ordered too.
+pub(crate) struct ForeignTsWriters {
+    fences: KVec<Fence>,
+}
+
+impl ForeignTsWriters {
+    pub(crate) fn new() -> Self {
+        Self {
+            fences: KVec::new(),
+        }
+    }
+
+    fn prune(&mut self) {
+        if !self.fences.is_empty() {
+            self.fences.retain(|f| !shim::fence_is_signaled(f.raw()));
+        }
+    }
+
+    /// Pre-reserve room before commit so recording at kick commit cannot fail.
+    pub(crate) fn reserve_for(&mut self, extra: usize) -> Result {
+        self.prune();
+        self.fences.reserve(extra, GFP_KERNEL)?;
+        Ok(())
+    }
+
+    fn insert_within_capacity(&mut self, f: &Fence) {
+        if shim::fence_is_signaled(f.raw()) {
+            return;
+        }
+        let (ctx, seqno) = shim::fence_context_seqno(f.raw());
+        for existing in self.fences.iter_mut() {
+            let (ectx, eseq) = shim::fence_context_seqno(existing.raw());
+            if ectx == ctx {
+                if (seqno.wrapping_sub(eseq) as i64) > 0 {
+                    *existing = f.clone();
+                }
+                return;
+            }
+        }
+        let _ = self.fences.push_within_capacity(f.clone());
+    }
+
+    /// Record every still-unsignalled `has_host_ts` leaf fence held by `fw_waits` into
+    /// capacity previously reserved via [`Self::reserve_for`].
+    pub(crate) fn record_from_reserved(&mut self, fw_waits: &FwWaits) {
+        if !fw_waits.has_host_ts() {
+            return;
+        }
+        for (src, fence) in fw_waits.srcs.iter().zip(fw_waits.fences.iter()) {
+            if let (Some(s), Some(f)) = (*src, fence.as_ref()) {
+                if s.has_host_ts {
+                    self.insert_within_capacity(f);
+                }
+            }
+        }
+    }
+
+    /// First still-pending foreign timestamp writer fence (pruning signalled ones lazily).
+    pub(crate) fn first_pending(&mut self) -> Option<Fence> {
+        self.prune();
+        self.fences.first().cloned()
+    }
+
+    /// Whether any foreign timestamp writer fence is still pending (pruning signalled ones lazily).
+    pub(crate) fn has_pending(&mut self) -> bool {
+        self.prune();
+        !self.fences.is_empty()
+    }
+}
+
+/// Whether a deferred kick's remaining commands allow adopting `has_host_ts` cross-queue firmware
+/// waits on the backlog worker: requires the originating KICK to have carried
+/// `DRM_AURORA_KICK_NO_QUERY_ACCESS` and every remaining compute command to carry
+/// `DRM_AURORA_COMPUTE_NO_QUERY_ACCESS`.
+pub(crate) fn deferred_no_query_access(kick_no_query_access: bool, cmds: &[DecodedCmd]) -> bool {
+    kick_no_query_access
+        && cmds.iter().all(|c| {
+            u32::from(c.pkt_type) != uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE
+                || (c.compute.compute_flags
+                    & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_NO_QUERY_ACCESS)
+                    != 0
+        })
 }
 
 /// Whether every leaf of `f` that firmware cannot take yet is a kick another queue of VM `vm` keeps
@@ -363,7 +491,12 @@ impl FwWaits {
 /// ready fences, holding nothing, then waits for them in firmware ("the existing scheduler
 /// fence(s) become ready after actual publication, not GPU completion", `ready_fences`,
 /// `publication_waits`, g17/runtime/backend.rs:395-410). False, `out` as it was, for a host wait.
-pub(crate) fn publication_waits(f: &Fence, vm: u32, out: &mut KVec<Fence>) -> Result<bool> {
+pub(crate) fn publication_waits(
+    f: &Fence,
+    vm: u32,
+    no_query_access: bool,
+    out: &mut KVec<Fence>,
+) -> Result<bool> {
     let mut leaves: [Option<Fence>; FW_WAITS] = [const { None }; FW_WAITS];
     let Some(n) = shim::fence_leaves(f, &mut leaves) else {
         return Ok(false);
@@ -371,7 +504,9 @@ pub(crate) fn publication_waits(f: &Fence, vm: u32, out: &mut KVec<Fence>) -> Re
     let mut published: [Option<Fence>; FW_WAITS] = [const { None }; FW_WAITS];
     for (p, leaf) in published.iter_mut().zip(leaves[..n].iter().flatten()) {
         // SAFETY: `leaf` holds a reference.
-        if unsafe { fence::fw_source(leaf.raw()) }.is_some_and(|s| s.vm == vm) {
+        if unsafe { fence::fw_source(leaf.raw()) }
+            .is_some_and(|s| s.vm == vm && (!s.has_host_ts || no_query_access))
+        {
             continue;
         }
         match shim::out_published(leaf, vm) {
@@ -397,11 +532,13 @@ pub(crate) fn publication_waits(f: &Fence, vm: u32, out: &mut KVec<Fence>) -> Re
 /// cannot take, or whose kick a recovery since (`rgen`) may have killed, or a kick with no
 /// command left to carry it, becomes a host wait among `waits`.
 #[cfg(CONFIG_KUNIT)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn settle_inputs(
     inputs: &mut KVec<Fence>,
     waits: &mut KVec<Fence>,
     failed: &mut bool,
     carries: bool,
+    no_query_access: bool,
     fw_waits: &mut FwWaits,
     vm: u32,
     rgen: u64,
@@ -412,6 +549,7 @@ pub(crate) fn settle_inputs(
         failed,
         if carries { FW_WAITS } else { 0 },
         None,
+        no_query_access,
         fw_waits,
         vm,
         rgen,
@@ -430,6 +568,7 @@ pub(crate) fn settle_inputs_max(
     failed: &mut bool,
     max_waits: usize,
     own_qid: Option<u32>,
+    no_query_access: bool,
     fw_waits: &mut FwWaits,
     vm: u32,
     rgen: u64,
@@ -445,14 +584,14 @@ pub(crate) fn settle_inputs_max(
     if max_waits > 0 {
         let before = waits.len();
         for f in inputs.iter() {
-            publication_waits(f, vm, waits)?;
+            publication_waits(f, vm, no_query_access, waits)?;
         }
         if waits.len() > before {
             return Ok(());
         }
         let mut taken = true;
         for f in inputs.iter() {
-            taken &= fw_waits.adopt(f, vm);
+            taken &= fw_waits.adopt(f, vm, no_query_access);
         }
         if taken
             && fw_waits.settled(true, 0, rgen)
@@ -6252,6 +6391,8 @@ struct QueueInner {
     render_live_seq: u64,
     pending_render_ts: bool,
     pending_comp_ts: bool,
+    /// Foreign `has_host_ts` producer fences adopted in firmware on this queue (`ForeignTsWriters`).
+    foreign_ts_writers: ForeignTsWriters,
     /// The KICKs `keep` kept: the last one's place in the backlog (`shim::out_keep`).
     kept_seq: u64,
     last_sksm_reset_gen: u64,
@@ -6693,6 +6834,9 @@ struct Deferred {
     /// An input ended with an error: its commands are cancelled (ECANCELED), as stock cancels a
     /// job whose input failed (g16/queue.rs:33-35).
     failed: bool,
+    /// Whether the originating KICK carried `DRM_AURORA_KICK_NO_QUERY_ACCESS`, so the backlog
+    /// worker's `settle_inputs` matches the ioctl path consistently.
+    no_query_access: bool,
     cmds: KVec<DecodedCmd>,
     /// Its first command not published yet.
     next: usize,
@@ -7636,6 +7780,7 @@ impl Queue {
                     render_live_seq: 0,
                     pending_render_ts: false,
                     pending_comp_ts: false,
+                    foreign_ts_writers: ForeignTsWriters::new(),
                     kept_seq: 0,
                     last_sksm_reset_gen: 0,
                     classic_room_since: None,
@@ -8307,6 +8452,7 @@ impl Queue {
                 ddev,
                 file,
                 args.prod_bytes,
+                args.flags,
                 inputs,
                 signals,
                 &mut outputs,
@@ -8344,6 +8490,7 @@ impl Queue {
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         file: &kernel::drm::File<AuroraFile>,
         prod_bytes: u32,
+        kick_flags: u64,
         in_syncs: &[uapi::drm_aurora_sync],
         out_syncs: &[uapi::drm_aurora_sync],
         outputs: &mut KickOutputs,
@@ -8422,6 +8569,9 @@ impl Queue {
         let mut waits: KVec<Fence> = KVec::new();
         let mut inputs: KVec<Fence> = KVec::new();
         let firmware_cross_waits = self.spec.firmware_cross_waits();
+        let no_query_access =
+            (kick_flags & u64::from(uapi::drm_aurora_kick_flags_DRM_AURORA_KICK_NO_QUERY_ACCESS))
+                != 0;
         /* No in-fence (`heap_wait` fills only behind a full `stack_wait`): nothing to sort. */
         let in_fences = if stack_wait_len == 0 {
             &[][..]
@@ -8433,11 +8583,14 @@ impl Queue {
             if signaled && shim::fence_error(f.raw()) == 0 {
                 continue;
             }
-            if !signaled && firmware_cross_waits && fw_waits.adopt(f, self.vm.id) {
+            if !signaled
+                && firmware_cross_waits
+                && fw_waits.adopt(f, self.vm.id, no_query_access)
+            {
                 continue;
             }
             let sorted = if !signaled && firmware_cross_waits {
-                publication_waits(f, self.vm.id, &mut waits)
+                publication_waits(f, self.vm.id, no_query_access, &mut waits)
             } else {
                 Ok(false)
             };
@@ -8452,6 +8605,7 @@ impl Queue {
         self.kick_core(
             ddev,
             Some((prod_bytes, file)),
+            no_query_access,
             &mut fw_waits,
             waits,
             inputs,
@@ -8562,6 +8716,7 @@ impl Queue {
         &self,
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         submission: Option<(u32, &kernel::drm::File<AuroraFile>)>,
+        kick_no_query_access: bool,
         fw_waits: &mut FwWaits,
         waits: KVec<Fence>,
         inputs: KVec<Fence>,
@@ -8636,12 +8791,15 @@ impl Queue {
                         0
                     };
                     let own_qid = if is_first_compute { g17p_own_qid } else { None };
+                    let no_query_access =
+                        deferred_no_query_access(first.no_query_access, &first.cmds[first.next..]);
                     if settle_inputs_max(
                         &mut first.inputs,
                         &mut first.waits,
                         &mut first.failed,
                         max_waits,
                         own_qid,
+                        no_query_access,
                         fw_waits,
                         self.vm.id,
                         self.fw.reset_generation(),
@@ -8790,7 +8948,17 @@ impl Queue {
                     compute_resources.as_ref(),
                     &mut pkt_buf,
                 )
-                .and_then(|()| self.keep_parts(&mut g, plan, waits, inputs, fw_waits, out));
+                .and_then(|()| {
+                    self.keep_parts(
+                        &mut g,
+                        plan,
+                        waits,
+                        inputs,
+                        fw_waits,
+                        kick_no_query_access,
+                        out,
+                    )
+                });
             g.pkt_buf = pkt_buf;
             drop(g);
             return self.kept_outputs(kept, resumed, outputs, out);
@@ -9450,11 +9618,16 @@ impl Queue {
                                 }
                             }
                         }
+                        if let Some(ff) = g.foreign_ts_writers.first_pending() {
+                            blocked = Some((ci, tmp_cons, Some(ff), KeepReason::TsBarrier));
+                            continue 'cmds;
+                        }
                     }
 
                     /* An in-fence firmware was to wait for whose kick a recovery may have killed,
                      * or whose producer failed before publication, or a G17P command that cannot
-                     * represent every firmware producer fence: fall back to host waits via the
+                     * represent every firmware producer fence, or a host-timestamp-tagged source
+                     * meeting a query-accessing compute command: fall back to host waits via the
                      * backlog worker. */
                     let channel = if is_compute { comp_ch } else { rend_pair };
                     let can_fw_wait = if is_compute {
@@ -9476,11 +9649,15 @@ impl Queue {
                                 fw_waits.live_foreign_count(g17p_own_qid),
                                 local_render_prod,
                             );
+                        let host_ts_blocked = is_compute && query_access && fw_waits.has_host_ts();
                         if (!can_fw_wait && fw_waits.has_pending())
-                            || (can_fw_wait && (!settled || !representable))
+                            || (can_fw_wait && (!settled || !representable || host_ts_blocked))
                         {
                             blocked = Some((ci, tmp_cons, None, KeepReason::FwSettle));
                             continue 'cmds;
+                        }
+                        if can_fw_wait && fw_waits.has_host_ts() {
+                            g.foreign_ts_writers.reserve_for(FW_WAITS)?;
                         }
                     }
 
@@ -10496,12 +10673,13 @@ impl Queue {
                                 .copy_from_slice(&chan_deps[..chan_deps_len]);
                             comp_deps_len += chan_deps_len;
                             let own_qid = (!is_m5).then_some(comp_qid);
-                            comp_deps_len += fw_waits.take_for_qid(
+                            let fw_taken = fw_waits.take_for_qid(
                                 true,
                                 comp_ch,
                                 own_qid,
                                 &mut comp_deps[comp_deps_len..],
                             );
+                            comp_deps_len += fw_taken;
                             let ke_off = ((kick_ts & 0xff) as usize) * 0x200;
                             // SAFETY: `ke_off + 0x200 <= 0x20000`.
                             unsafe {
@@ -10739,19 +10917,24 @@ impl Queue {
                             }
                             g.comp_seq += 1;
                             g.comp_order[comp_ch] = g.comp_seq;
+                            if self.spec.firmware_cross_waits()
+                                && (fw_taken > 0 || fw_waits.own_fence(comp_qid).is_some())
+                                && fw_waits.has_host_ts()
+                            {
+                                g.foreign_ts_writers.record_from_reserved(fw_waits);
+                            }
                             /* Another queue of the VM may wait for this command in firmware on
-                             * G17P HAL200 (any compute without pending host timestamps) and on M5
-                             * once its stream ends with the memory-scoped flush (stock
-                             * `source_eligibility`, g17/sync_input.rs:634-658). A render of its
-                             * own queue waits for it in firmware either way. */
+                             * G17P HAL200 and on M5 once its stream ends with the memory-scoped
+                             * flush (stock `source_eligibility`, g17/sync_input.rs:634-658). Tag
+                             * whether host-written timestamps are pending on this slot or from an
+                             * adopted foreign producer so query-accessing consumers keep the host
+                             * wait while non-query consumers adopt the firmware barrier. A render
+                             * of its own queue waits for it in firmware either way. */
                             let visible = cmd.compute.compute_flags
                             & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_VISIBLE_COMPLETION
                                 != 0;
                             let visible_ok = !self.spec.compute_visible_completion() || visible;
-                            if self.spec.firmware_cross_waits()
-                                && visible_ok
-                                && !comp_slot.host_timestamps_pending()
-                            {
+                            if self.spec.firmware_cross_waits() && visible_ok {
                                 fence::export_source(
                                     &fence,
                                     FwSource {
@@ -10760,6 +10943,8 @@ impl Queue {
                                         render: false,
                                         vm: self.vm.id,
                                         gen: prep_rgen,
+                                        has_host_ts: comp_slot.host_timestamps_pending()
+                                            || g.foreign_ts_writers.has_pending(),
                                     },
                                 );
                             }
@@ -11788,7 +11973,9 @@ impl Queue {
                         }
                         /* Other queues' kicks this KICK waits for in firmware (`FwWaits`); FS
                          * follows TA. */
-                        ta_deps_len += fw_waits.take(false, rend_pair, &mut ta_deps[ta_deps_len..]);
+                        let fw_taken =
+                            fw_waits.take(false, rend_pair, &mut ta_deps[ta_deps_len..]);
+                        ta_deps_len += fw_taken;
                         let mut fs_deps = [(0u32, 0u64, 0u64); 1 + COMPUTE_CHANNELS_MAX];
                         fs_deps[0] = (sr.ta_qid, kick_ts, 1u64);
                         let mut fs_deps_len = 1usize;
@@ -12154,13 +12341,19 @@ impl Queue {
                                     footprint,
                                 });
                         }
+                        if self.spec.firmware_render_cross_waits()
+                            && fw_taken > 0
+                            && fw_waits.has_host_ts()
+                        {
+                            g.foreign_ts_writers.record_from_reserved(fw_waits);
+                        }
                         /* On M5 another queue of the VM may wait for this pass's fragment kick in
                          * firmware, its queues sharing the VM's context (stock
-                         * `firmware_render_sources`), unless host-written timestamps of this
-                         * queue are pending. */
-                        if self.spec.firmware_render_cross_waits()
-                            && !rend_slot.host_timestamps_pending()
-                        {
+                         * `firmware_render_sources`). Tag whether host-written timestamps are
+                         * pending on this slot or from an adopted foreign producer so
+                         * query-accessing consumers keep the host wait while non-query consumers
+                         * adopt the firmware barrier. */
+                        if self.spec.firmware_render_cross_waits() {
                             fence::export_source(
                                 &fence,
                                 FwSource {
@@ -12169,6 +12362,8 @@ impl Queue {
                                     render: true,
                                     vm: self.vm.id,
                                     gen: prep_rgen,
+                                    has_host_ts: rend_slot.host_timestamps_pending()
+                                        || g.foreign_ts_writers.has_pending(),
                                 },
                             );
                         }
@@ -12314,7 +12509,15 @@ impl Queue {
             } else if head.is_none() && res.is_ok() && !plan.is_empty() {
                 /* What the KICK kept, in its lanes; the firmware waits it adopted are taken again
                  * at their publication. */
-                kept = Some(self.keep_parts(&mut g, plan, KVec::new(), KVec::new(), fw_waits, out));
+                kept = Some(self.keep_parts(
+                    &mut g,
+                    plan,
+                    KVec::new(),
+                    KVec::new(),
+                    fw_waits,
+                    kick_no_query_access,
+                    out,
+                ));
             } else if head.is_none() && res.is_ok() && fw_waits.untaken() {
                 db.flush();
                 /* A KICK that published no command: its outputs still come after its
@@ -12323,7 +12526,15 @@ impl Queue {
                 kept = Some(
                     plan.ensure_part((KeepReason::Waits, kick_index))
                         .and_then(|()| {
-                            self.keep_parts(&mut g, plan, KVec::new(), KVec::new(), fw_waits, out)
+                            self.keep_parts(
+                                &mut g,
+                                plan,
+                                KVec::new(),
+                                KVec::new(),
+                                fw_waits,
+                                kick_no_query_access,
+                                out,
+                            )
                         }),
                 );
             }
@@ -12589,6 +12800,7 @@ impl Queue {
     /// the firmware waits the KICK adopted, as inputs), with one output fence for the KICK that
     /// resolves once every part has ended (`KickParts`). The worker is told of a lane that had
     /// nothing kept.
+    #[allow(clippy::too_many_arguments)]
     fn keep_parts(
         &self,
         g: &mut QueueInner,
@@ -12596,6 +12808,7 @@ impl Queue {
         waits: KVec<Fence>,
         mut inputs: KVec<Fence>,
         fw_waits: &mut FwWaits,
+        no_query_access: bool,
         out: &mut OutFenceLease<'_>,
     ) -> Result<Fence> {
         fw_waits.drain_into(&mut inputs)?;
@@ -12725,6 +12938,7 @@ impl Queue {
                 inputs: i,
                 gate: p.gate,
                 failed: false,
+                no_query_access,
                 cmds: p.cmds,
                 next: 0,
                 out: Some(fence.clone()),
@@ -12884,6 +13098,7 @@ impl Queue {
             match self.kick_core(
                 &reg,
                 None,
+                false,
                 &mut FwWaits::new(),
                 KVec::new(),
                 KVec::new(),
@@ -13080,6 +13295,7 @@ impl Queue {
             inputs: KVec::new(),
             gate: None,
             failed: false,
+            no_query_access: false,
             cmds,
             next: 0,
             out: None,
