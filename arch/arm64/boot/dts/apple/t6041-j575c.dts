@@ -1092,12 +1092,12 @@
 	 * speed for both fans from userspace and returns them to firmware
 	 * control when the request is dropped.
 	 */
-	fan-F0Ac {
+	fan-f0ac {
 		apple,fan-mode = "F0md";
 		apple,fan-manual-control;
 	};
 
-	fan-F1Ac {
+	fan-f1ac {
 		apple,fan-mode = "F1md";
 		apple,fan-manual-control;
 	};

@@ -86,6 +86,9 @@ engine = (BACKEND / 'engine.rs').read_text()
 admission = '\n'.join(function(command, name) for name in
                       ['check_intersection', 'check_render_ray', 'check_compute_ray'])
 reserve = function((BACKEND / 'queue.rs').read_text(), 'reserve_render_scs')
+file_rs = (BACKEND.parent / 'file.rs').read_text()
+for owner in ('data', 'self'):
+    assert f'queue.reserve_render_scs({owner}.render_scs_layout)?;' in file_rs
 conversion = '\n'.join(function(engine, name) for name in ['compute_rt', 'stage_rt'])
 # The client address map, which bounds SCS pools (SCS_POOL_WINDOW).
 client = block((BACKEND / 'hw.rs').read_text(), 'pub(crate) mod client {')
@@ -93,7 +96,8 @@ long = block(command, 'impl Command {')
 for text in ('admission', 'conversion', 'long'):
     globals()[text] = globals()[text].replace('super::rt::', 'rt::')
 
-# The feature word: the bits params.rs adds, from the real header, plus the shared
+# Inventory of enum bits, independent of the full per-chip feature tests in
+# tools/asahi/g16-sparse-tiles-tests.py. Include the shared
 # VM_STATUS and VM_STATUS_MIRROR of file.rs.
 params = (BACKEND / 'params.rs').read_text()
 statement = params[params.index('params.features |='):]
@@ -115,17 +119,17 @@ assert sorted(names) == sorted(['DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS', 'DR
                                 'DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS', 'DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS',
                                 'DRM_ASAHI_FEATURE_FEW_PRIMITIVES', 'DRM_ASAHI_FEATURE_RENDER_RAY_QUERY',
                                 'DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD']), names
-print(f'feature word {features:#x} (RENDER_RAY_QUERY | BOUNDED_AS_BUILD added to G16G features)')
+print(f'enum inventory {features:#x} (RENDER_RAY_QUERY | BOUNDED_AS_BUILD added to G16G features)')
 
 hw = (BACKEND / 'hw.rs').read_text()
 render_scs = {}
-for chip in ('t8132', 't8122', 't6030'):
+for chip in ('t8132', 't8122', 't6030', 't6031'):
     module = re.search(r'pub\(crate\) mod ' + chip + r' \{(.*?)\n\}', hw, re.S)
     assert module, chip
     flags = re.findall(r'supports_render_scs: (true|false),', module[1])
     assert len(flags) == 1, (chip, flags)
     render_scs[chip] = flags[0] == 'true'
-assert render_scs == {'t8132': True, 't8122': True, 't6030': True}, render_scs
+assert render_scs == {'t8132': True, 't8122': True, 't6030': True, 't6031': False}, render_scs
 print(f'render SCS admission {render_scs}')
 # Their core slots, where both render stages of Mesa's layout have to fit one SCS pool.
 render_scs_cores = {}
@@ -184,6 +188,49 @@ mod queue_test {
     struct Error;
     impl Error { fn from_errno(code: i32) -> i32 { code } }
     impl Queue { @RESERVE@ }
+
+    #[test]
+    fn t6031_render_scs_capacity() {
+        let masks = [0x3ffu32; 4];
+        let cores = masks.iter().map(|m| m.count_ones()).sum();
+        assert_eq!(cores, 40);
+        let mut q = Queue {
+            cfg: Config { supports_render_scs: false },
+            accepted: [0; 2], active_cores: cores, render_scs: [0; 2],
+        };
+        // Measure the requirement independently of the production window limit.
+        let geometry = rt_scs::PoolGeometry {
+            base_seeds: rt::BASE_SEEDS, seeds_per_row: rt::SEEDS_PER_ROW, max_seeds: u32::MAX,
+        };
+        for ((word, pages), one, both, mib) in [
+            (LAYOUTS[0], 40448, 72704, 288),
+            (LAYOUTS[1], 41984, 75776, 300),
+            (LAYOUTS[2], 48640, 88576, 350),
+        ] {
+            q.cfg.supports_render_scs = false;
+            q.render_scs = [0; 2];
+            assert_eq!(q.reserve_render_scs([0; 2]), Ok(()));
+            for request in [[word, 0], [0, word], [word, word]] {
+                assert_eq!(q.reserve_render_scs(request), Err(-95));
+                assert_eq!(q.render_scs, [0; 2]);
+            }
+            q.cfg.supports_render_scs = true; // Hypothetical queue only.
+            for (request, prior) in [([word, 0], [pages, 0]), ([0, word], [0, pages])] {
+                assert_eq!(q.reserve_render_scs(request), Ok(()));
+                assert_eq!(q.render_scs, prior);
+                assert_eq!(rt::pool_seeds(cores, prior), Ok(one));
+                assert_eq!(q.reserve_render_scs([word, word]), Err(E2BIG));
+                assert_eq!(q.render_scs, prior);
+            }
+            assert_eq!(rt_scs::required_seeds(&geometry, cores, &[pages, pages]), Ok(both));
+            assert_eq!(rt::window_bytes(both), mib << 20);
+            if pages == 989 {
+                assert_eq!(rt::window_bytes(one), 194 << 20);
+            }
+        }
+        assert_eq!(rt_scs::extra_pages(cores, 256), Ok(40 * 265));
+        assert_eq!(rt_scs::extra_pages(cores, 257), Ok(40 * 267));
+    }
 
     #[test]
     fn reserve_scratch() {
@@ -426,6 +473,53 @@ fn render_stage_words_land_in_the_ta_and_fs_register_slots_only() {
                     assert!((fs::REGS..fs::REGS + 84 * 12).contains(&i) || (0x788..0x78c).contains(&i), "FS byte {i:#x}");
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn g15c_table_and_vm_boundaries() {
+    let table = |base, bytes, first, count| rt::IntersectionTables::new(base, bytes, first, count, 0, 0);
+    assert!(table(POOL, 0x4000, 127, 1).is_ok());
+    assert_eq!(table(POOL, 0x4000, 128, 1), Err(EINVAL));
+    for delta in [-1i64, 1] {
+        assert_eq!(table(POOL.wrapping_add_signed(delta), 0x4000, 0, 1), Err(EINVAL));
+        assert_eq!(table(POOL, 0x4000u64.wrapping_add_signed(delta), 0, 1), Err(EINVAL));
+    }
+    for count in [0, 1 << 18] {
+        assert_eq!(table(POOL, 1 << 25, 0, count), Err(EINVAL));
+    }
+    assert!(table(POOL, 1 << 25, 0, (1 << 18) - 1).is_ok());
+    let mut wire = [0u8; 113];
+    wire[..8].copy_from_slice(&LAYOUTS[2].0.to_le_bytes());
+    wire[16..24].copy_from_slice(&POOL.to_le_bytes());
+    wire[24..32].copy_from_slice(&0x4000u64.to_le_bytes());
+    wire[36] = 1;
+    for aux in [0, 7, 8, 32, 33] {
+        wire[8] = aux;
+        assert_eq!(rt::RayQueryStage::parse_pair(&wire[..37]).is_ok(), matches!(aux, 0 | 8 | 32));
+    }
+    wire[8] = 0;
+    assert_eq!(rt::RayQueryStage::parse_pair(&wire[..36]), Err(EINVAL));
+    for index in [12, 112] {
+        wire[index] = 1;
+        assert_eq!(rt::RayQueryStage::parse_pair(&wire), Err(EINVAL));
+        wire[index] = 0;
+    }
+    assert_eq!(rt::RayQueryStage::parse_pair(&wire[..8]), Err(EINVAL));
+    wire[..8].fill(0);
+    assert_eq!(rt::RayQueryStage::parse_pair(&wire), Err(EINVAL));
+    let code = 0x10010020000;
+    let stage = stage(LAYOUTS[2].0);
+    let none = rt::RayQueryStage::NONE;
+    for length in [63, 64] {
+        let vm = mmu::Vm { mapped: vec![(POOL, POOL + 0x4000), (code, code + length)] };
+        let ctx = Context { vm: &vm, usc_base: 0, active_cores: 40, render_scs: [989, 0] };
+        // Admission compares aggregate rounded seeds even when the stages swap.
+        for stages in [[stage, none], [none, stage]] {
+            let result = check_render_ray(&mut SpanBatch, &ctx, &stages);
+            let expected = rt::ScsSeeds { needed: 48640, pool: 48640 };
+            assert_eq!(result, if length == 64 { Ok(expected) } else { Err(ENOENT) });
         }
     }
 }

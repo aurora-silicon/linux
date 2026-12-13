@@ -1104,9 +1104,16 @@ static void pf_tiered_eval_order_and_timers_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&misc->idle_work_prompt));
 
 	misc->gov_primed = true;
+	misc->gov_last_ns = 0;
 	apple_pmgr_misc_complete(misc->dev);
 	KUNIT_EXPECT_FALSE(test, misc->sleeping);
-	KUNIT_EXPECT_TRUE(test, flush_delayed_work(&misc->idle_work));
+	/*
+	 * The resume worker can finish and queue idle_work_prompt before
+	 * the flush starts. Check that it actually sampled the load.
+	 */
+	flush_delayed_work(&misc->idle_work);
+	scoped_guard(mutex, &misc->lock)
+		KUNIT_EXPECT_NE(test, misc->gov_last_ns, 0ULL);
 	cancel_delayed_work_sync(&misc->idle_work);
 	cancel_delayed_work_sync(&misc->idle_work_prompt);
 }

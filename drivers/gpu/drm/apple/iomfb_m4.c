@@ -74,7 +74,6 @@
 #include "dcp-m4-frame.h"
 #include "dcp-m4-peer.h"
 #include "dcp-refresh.h"
-#include "iomfb_plane.h"
 #include "parser.h"
 #include "t8132_ext_drm.h"
 
@@ -4060,12 +4059,14 @@ static int iomfb_m4_send_matrix(struct iomfb_m4 *dcp)
 {
 	struct iomfb_set_matrix_req req = { .location = 9 };
 	struct iomfb_set_matrix_resp resp = {};
+	u64 matrix[9];
 	int ret;
 
 	lockdep_assert_held(&dcp->lock);
 	if (!dcp->ctm_pending && !dcp->adapt_pending)
 		return 0;
-	iomfb_m4_matrix(dcp, req.matrix);
+	iomfb_m4_matrix(dcp, matrix);
+	memcpy(req.matrix, matrix, sizeof(req.matrix));
 	ret = dcp_m4_runtime_call(dcp->runtime, 423, false, &req, sizeof(req),
 				  &resp, sizeof(resp));
 	if (ret)
@@ -7640,7 +7641,6 @@ static int iomfb_m4_ioreport_show(struct seq_file *m, void *unused)
 	struct dcp_m4_ioreport_sample sample;
 	void *buf;
 	size_t size, len = 0;
-	unsigned int i;
 	int ret;
 
 	if (!dcp || !dcp->rtkit)
@@ -7674,19 +7674,7 @@ static int iomfb_m4_ioreport_show(struct seq_file *m, void *unused)
 	if (ret)
 		return ret;
 
-	seq_printf(m, "timestamp=%llu\n", sample.timestamp);
-	seq_printf(m, "channels=%u\n", sample.channels);
-	seq_printf(m, "frame_count=%llu\n", sample.frame_count);
-	seq_printf(m, "bl_frame_count=%llu\n", sample.bl_frame_count);
-	seq_printf(m, "duration_exp=%llu\n", sample.duration_exp);
-	seq_puts(m, "scanout_subframes=");
-	for (i = 0; i < sample.scanout_count; i++)
-		seq_printf(m, "%s%llu", i ? "," : "", sample.scanout_subframes[i]);
-	seq_putc(m, '\n');
-	seq_puts(m, "swap_subframes=");
-	for (i = 0; i < sample.swap_count; i++)
-		seq_printf(m, "%s%llu", i ? "," : "", sample.swap_subframes[i]);
-	seq_putc(m, '\n');
+	iomfb_ioreport_show(m, &sample);
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(iomfb_m4_ioreport);
