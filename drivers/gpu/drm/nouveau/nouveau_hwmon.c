@@ -352,15 +352,16 @@ nouveau_fan_is_visible(const void *data, u32 attr, int channel)
 	struct nouveau_drm *drm = nouveau_drm((struct drm_device *)data);
 	struct nvkm_therm *therm = nvxx_therm(drm);
 
-	if (!therm || !therm->attr_get || nvkm_therm_fan_sense(therm) < 0)
+	if (!therm || !therm->attr_get || attr != hwmon_fan_input)
 		return 0;
 
-	switch (attr) {
-	case hwmon_fan_input:
+	/* A stale sample at registration must not hide the PMU tachometer.
+	 * nouveau_fan_read() checks freshness on each read.
+	 */
+	if (therm->subdev.device->pmu && therm->subdev.device->pmu->fan)
 		return 0444;
-	default:
-		return 0;
-	}
+
+	return nvkm_therm_fan_sense(therm) < 0 ? 0 : 0444;
 }
 
 static int

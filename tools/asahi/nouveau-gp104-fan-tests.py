@@ -23,6 +23,10 @@ MUTATIONS = {
     "drop-feedback-age": ("time_after(jiffies, READ_ONCE(fan->sampled) + HZ)", "false"),
     "date-at-reply": ("WRITE_ONCE(fan->base.sampled, requested);",
                       "WRITE_ONCE(fan->base.sampled, jiffies);"),
+    "hide-stale-tach": (
+        "if (therm->subdev.device->pmu && therm->subdev.device->pmu->fan)\n\t\treturn 0444;",
+        "",
+    ),
     "ignore-duty-loss": ("if (duty >= fan->floor)", "if (true)"),
     "ignore-manual-stall": ("fan->floor > fan->stop_duty || ", ""),
     "delay-spin-check": ("if (percent > fan->stop_duty)", "if (false)"),
@@ -59,6 +63,9 @@ def source(mutation):
         section(THERM.parent / "clk/gp100.c", "static bool\ngp100_clk_therm_fault(",
                 "static int\ngp100_clk_plan_gpc_locked("),
         section(THERM / "gp100.c", "static int\ngp100_therm_fan_sense(", "static void\ngp100_therm_init("),
+        TACH_MOCKS,
+        section(HWMON, "static umode_t\nnouveau_fan_is_visible(", "static int\nnouveau_chip_read("),
+        section(HWMON, "static int\nnouveau_fan_read(", "static int\nnouveau_in_read("),
         section(HWMON, "static int\nnouveau_pwm_read(", "static int\nnouveau_power_read("),
         section(HWMON, "static int\nnouveau_pwm_write(", "static umode_t\nnouveau_is_visible("),
         TESTS,
@@ -257,6 +264,21 @@ static int legacy_get(struct nvkm_therm *t) { return 77; }
 static int legacy_attr(struct nvkm_therm *t, int a) { return 0; }
 static int legacy_set(struct nvkm_therm *t, int a, int v) { return -EINVAL; }
 static bool legacy_degraded(struct nvkm_therm *t) { return false; }
+"""
+
+TACH_MOCKS = r"""
+typedef unsigned short umode_t;
+enum { hwmon_fan_input = 10 };
+static int legacy_rpm;
+
+static int nvkm_therm_fan_sense(struct nvkm_therm *therm)
+{
+	struct nvkm_pmu *owner = therm->subdev.device->pmu;
+
+	if (owner && owner->fan)
+		return gp100_therm_fan_sense(therm);
+	return legacy_rpm;
+}
 """
 
 TESTS = r"""
@@ -563,6 +585,34 @@ static void test_feedback(void)
 	}
 }
 
+static void test_tach_registration(void)
+{
+	struct nvkm_therm therm = { .subdev.device = &device, .attr_get = legacy_attr };
+	struct device hw = { .dev = { DRM_SWITCH_POWER_ON, { .therm = &therm } } };
+	long rpm = -1;
+
+	fixture();
+	legacy_rpm = -ENODEV;
+	assert(!nouveau_fan_is_visible(&hw.dev, hwmon_fan_input, 0));
+	device.pmu = NULL;
+	assert(!nouveau_fan_is_visible(&hw.dev, hwmon_fan_input, 0));
+	legacy_rpm = 0;
+	assert(nouveau_fan_is_visible(&hw.dev, hwmon_fan_input, 0) == 0444);
+	device.pmu = &pmu;
+
+	/* Registration can run after the first reading expires. */
+	assert(!start());
+	jiffies += HZ + 1;
+	assert(nouveau_fan_is_visible(&hw.dev, hwmon_fan_input, 0) == 0444);
+	assert(!nouveau_fan_is_visible(&hw.dev, hwmon_pwm_input, 0));
+	assert(nouveau_fan_read(&hw, hwmon_fan_input, 0, &rpm) == -EIO && rpm == -1);
+	mock.timestamp++;
+	poll_once();
+	assert(!nouveau_fan_read(&hw, hwmon_fan_input, 0, &rpm) && rpm == mock.rpm);
+	gp102_fan_stop(&fan);
+	assert(nouveau_fan_read(&hw, hwmon_fan_input, 0, &rpm) == -EIO);
+}
+
 static void test_hwmon(void)
 {
 	struct nvkm_therm_func func = { .fan_degraded = legacy_degraded };
@@ -688,6 +738,7 @@ int main(void)
 	test_lifecycle();
 	test_feedback();
 	test_delayed_feedback();
+	test_tach_registration();
 	test_hwmon();
 	test_failures();
 	puts("PASS GP104 fan encoder, lifecycle, feedback and fault handling");
