@@ -302,7 +302,8 @@ mod tests {
         assert!(ok!(ultra.m5).g17d_forms);
 
         /* Querying another spec must not depend on the board selected at probe. */
-        let compute = |spec: &chip::ChipSpec| (spec.compute_channels(), spec.firmware_cross_waits());
+        let compute =
+            |spec: &chip::ChipSpec| (spec.compute_channels(), spec.firmware_cross_waits());
         assert_eq!(compute(pro), (3, true));
         assert_eq!(compute(max), (1, true));
         assert_eq!(compute(ultra), (1, false));
@@ -2683,8 +2684,17 @@ mod tests {
         for lim in [&m5, &g17p, &classic] {
             assert!(decode(&good, lim).is_ok());
         }
-        /* The prior_* fields are booleans; any other value is refused, as stock refuses a
-         * barrier it cannot honour (g17/command.rs:443-449). */
+        let older = uapi::drm_aurora_pkt_render {
+            ta_prior_render: 2,
+            frag_prior_render: 3,
+            ..good
+        };
+        assert!(decode(&older, &m5).is_ok());
+        let single = ring::RenderLimits {
+            render_prior: false,
+            ..m5
+        };
+        assert_eq!(decode(&older, &single).err(), Some(EINVAL));
         let prior = uapi::drm_aurora_pkt_render {
             ta_prior_render: 1,
             ta_prior_compute: 1,
@@ -2695,7 +2705,7 @@ mod tests {
         assert!(decode(&prior, &m5).is_ok());
         for bad in [
             uapi::drm_aurora_pkt_render {
-                ta_prior_render: 2,
+                ta_prior_render: 1 << 32,
                 ..good
             },
             uapi::drm_aurora_pkt_render {
@@ -2917,6 +2927,14 @@ mod tests {
         assert_eq!(log.through(2, 0), Through::At(mark(2, 0, 102)));
         assert_eq!(fs_kick_through(last, log.through(2, 0)), Some((44, 102)));
         assert_eq!(fs_kick_through(last, log.through(5, 0)), Some((44, 105)));
+        /* A replay can move r2 past an overlapping r4 on the same pair. */
+        let overlap = Some((44, 104));
+        assert_eq!(log.render_wait(2, 0, last, overlap), overlap);
+        assert_eq!(log.render_wait(2, 0, last, last), last);
+        let mut replay = ok!(RenderLog::new());
+        replay.note(mark(2, 0, 105));
+        replay.note(mark(4, 0, 104));
+        assert_eq!(replay.render_wait(2, 0, last, overlap), last);
         /* No render of pair 1: nothing to wait for there. */
         assert_eq!(log.through(5, 1), Through::Nothing);
         assert_eq!(fs_kick_through(None, log.through(5, 1)), None);
@@ -3885,8 +3903,10 @@ mod tests {
         /* The memory each pooled SKSM graph charges is what idle J714s and J700 pinned per graph
          * after a run (four compute and three render graphs, all clients gone). An M5 render
          * graph no longer holds a pool (64 MiB of blocks, an 8 MiB directory and a 16 KiB block
-         * list, 73,744 KiB): its owners' pools are built to their plans and go with them. */
-        for (is_m5, compute_kib, render_kib) in [(true, 40_976, 18_784), (false, 23_616, 55_456)] {
+         * list, 73,744 KiB): its owners' pools are built to their plans and go with them. Its
+         * TVB is stock's 16 MiB floor (`cmd::M5_TVB_BLOCKS`), 8 MiB more than the 8 MiB TVB of
+         * that measurement (18,784 KiB). */
+        for (is_m5, compute_kib, render_kib) in [(true, 40_976, 26_976), (false, 23_616, 55_456)] {
             for qid in 32..64u32 {
                 assert_eq!(
                     queue::SksmComputeLayout::new(is_m5, qid).pinned_bytes(),
@@ -4147,10 +4167,148 @@ mod tests {
     }
 
     #[test]
+    fn test_m5_tvb_initial_size_and_pb_header() {
+        let rd = |b: &[u8], o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+        let slice = queue::sksm_render_compact_slice(true);
+        /* Every M5 render graph starts with stock's 16 MiB heap floor: 32 blocks of 512 KiB at a
+         * 544 KiB stride (32 KiB guards), inside its own slice; G17P is unchanged. */
+        for pair in 0..fw::SKSM_RENDER_GRAPH_SLOTS as u32 {
+            let lay = queue::SksmRenderLayout::new(true, pair);
+            assert_eq!(lay.tvb_geometry(), (32, 0x80000, 0x88000));
+            assert_eq!(lay.tvb_bytes(), 16 << 20);
+            let (va, len) = lay.range(queue::RendObj::Tvb);
+            let base = queue::SKSM_RENDER_COMPACT_BASE + u64::from(pair) * slice;
+            assert_eq!(va, base + 0x01c0_0000);
+            assert_eq!(len, 31 * 0x88000 + 0x80000);
+            assert!(va + len <= base + slice);
+            /* Nothing else of the graph's slice lies in its TVB. */
+            for &(o, n) in lay.client_ranges().iter() {
+                if n != 0 && (o, n) != (va, len) && o >= base && o < base + slice {
+                    assert!(o + n <= va || o >= va + len);
+                }
+            }
+            assert_eq!(
+                queue::SksmRenderLayout::new(false, pair).tvb_geometry(),
+                (48, 0x20000, 0x28000)
+            );
+        }
+        assert_eq!(cmd::M5_PB_CAPACITY, 231);
+        assert_eq!(cmd::M5_PB_NORMAL_BLOCKS, 77);
+
+        /* The PB graph of a fresh 32-block heap, whatever the memory held before. */
+        let n = cmd::M5_TVB_BLOCKS;
+        let mut blocks = [0u64; 48];
+        for (i, b) in blocks.iter_mut().take(n).enumerate() {
+            *b = 0x10_03c0_0000 + (i as u64) * 0x88000;
+        }
+        let mut pb: KVVec<u8> = ok!(KVVec::with_capacity(0xc000, GFP_KERNEL));
+        ok!(pb.resize(0xc000, 0xee, GFP_KERNEL));
+        cmd::encode_sksm_pb_graph(
+            &mut pb,
+            true,
+            0xffff_fe00_0010_0000,
+            0x10_0200_0000,
+            0x10_0202_0000,
+            0xffff_fe00_0020_0000,
+            &*ok!(blocks.get(..n)),
+            0x10_0204_0000,
+            0x10_0206_0000,
+            3,
+        );
+        let pages = (n * 16) as u32;
+        assert_eq!(rd(&pb, 0x30), 0x4000); /* page list bytes */
+        assert_eq!(rd(&pb, 0x34), pages);
+        assert_eq!(rd(&pb, 0x38), 231); /* capacity */
+        assert_eq!(rd(&pb, 0x3c), n as u32);
+        assert_eq!(rd(&pb, 0x54), pages - 1);
+        assert_eq!(rd(&pb, 0x58), 0x80000);
+        assert_eq!(rd(&pb, 0x7c), 231 * 16); /* maximum */
+        assert_eq!(rd(&pb, 0x80), 77 * 16); /* normal maximum */
+        /* The heap is below the normal maximum, and the page list holds the maximum. */
+        assert!(rd(&pb, 0x34) < rd(&pb, 0x80) && rd(&pb, 0x80) < rd(&pb, 0x7c));
+        assert!(rd(&pb, 0x7c) as usize * 4 <= rd(&pb, 0x30) as usize);
+        /* Inventory: every block committed, firmware's read cursor at 0, reset requested. */
+        assert_eq!(rd(&pb, 0x300), n as u32);
+        assert_eq!(rd(&pb, 0x304), n as u32);
+        assert_eq!(rd(&pb, 0x308), 0);
+        assert_eq!(rd(&pb, 0x360), 1);
+        /* Block table and page list name exactly the heap's blocks; every other slot of the
+         * capacity is zero. */
+        for slot in 0..231usize {
+            let first = if slot < n {
+                ((blocks[slot] - 0x10_0000_0000) / 0x8000) as u32
+            } else {
+                0
+            };
+            assert_eq!(rd(&pb, 0x4000 + slot * 8), first);
+            assert_eq!(rd(&pb, 0x4000 + slot * 8 + 4), 0);
+            for p in 0..16usize {
+                let want = if slot < n { first + p as u32 } else { 0 };
+                assert_eq!(rd(&pb, 0x8000 + (slot * 16 + p) * 4), want);
+            }
+        }
+        /* The bytes past the capacity, to the graph's end, are zero too. */
+        assert!(pb[0x8000 + 231 * 16 * 4..].iter().all(|&b| b == 0));
+        assert!(pb[0x4000 + 231 * 8..0x8000].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn test_m5_idle_growth() {
+        const BASE: usize = cmd::M5_TVB_BLOCKS;
+        const N: u32 = BASE as u32;
+        const SLOTS: u32 = cmd::M5_PB_CAPACITY as u32;
+        assert!(cmd::m5_idle_inventory([N, N, 0, 0]));
+        assert!(cmd::m5_idle_inventory([1, 1, SLOTS + 1 - N, 0]));
+        for invalid in [
+            [N, N - 1, 0, 0],
+            [N, N, 0, 1],
+            [N, N, 1, 0],
+            [N, N, SLOTS, 0],
+            [SLOTS, SLOTS, SLOTS - N, 0],
+        ] {
+            assert!(!cmd::m5_idle_inventory(invalid));
+        }
+        let mut pb: KVVec<u8> = ok!(KVVec::with_capacity(0xc000, GFP_KERNEL));
+        ok!(pb.resize(0xc000, 0, GFP_KERNEL));
+        let (h, list) = pb.split_at_mut(0x8000);
+        let rd = |b: &[u8], o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+        // Reuse the same lists on pool return to catch stale extension addresses.
+        for (extra, read, n, total) in
+            [(Some(0x10_8200_0000), 200, 77usize, 46), (None, 0, BASE, N)]
+        {
+            let (cursor, pages) =
+                cmd::m5_idle_heap(h, 0x10_03c0_0000, extra, 0x88000, read, |i, page| {
+                    abi::put_u32(list, i * 4, page)
+                });
+            assert_eq!((cursor, pages), (total, n as u32 * 16));
+            assert_eq!(
+                [rd(h, 0x34), rd(h, 0x3c), rd(h, 0x40), rd(h, 0x54)],
+                [pages, total, read as u32, pages - 1]
+            );
+            for i in 0..231 {
+                let first = if i < BASE {
+                    0x780 + i * 17
+                } else if i < n {
+                    0x10400 + (i - BASE) * 17
+                } else {
+                    0
+                };
+                assert_eq!(rd(h, 0x4000 + (read + i) % 231 * 8), first as u32);
+                if i < cmd::M5_PB_NORMAL_BLOCKS {
+                    for p in 0..16 {
+                        let expected = if i < n { (first + p) as u32 } else { 0 };
+                        assert_eq!(rd(list, (i * 16 + p) * 4), expected);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn test_pb_page_list_reseed() {
         for is_m5 in [false, true] {
             let total: usize = if is_m5 { 0xc000 } else { 0x48000 };
-            let nblocks = if is_m5 { 16 } else { 48 };
+            let nblocks = if is_m5 { cmd::M5_TVB_BLOCKS } else { 48 };
             let stride: u64 = if is_m5 { 0x88000 } else { 0x28000 };
             let mut blocks = [0u64; 48];
             for (i, b) in blocks.iter_mut().take(nblocks).enumerate() {
@@ -4538,10 +4696,15 @@ mod tests {
 
         /* The hang is the head of its slot when the restart comes; firmware had not written its
          * words, so the restart keeps it, and then retires it without running it. */
+        /* Only a queue with a replay worker holds unexecuted entries
+         * for take_set. Drive that decision synchronously below. */
+        extern "C" fn noop(_: *mut core::ffi::c_void) {}
+        let worker = ok!(shim::Backlog::new(noop, core::ptr::null_mut()));
         let slot = ok!(kernel::sync::Arc::pin_init(
             fence::StampSlot::new_with_base(45, 0, core::ptr::null_mut()),
             GFP_KERNEL,
         ));
+        slot.set_replay_worker(worker.as_raw());
         let unrun: [u64; 2] = [0, 0];
         let (hang, s1) = ok!(slot.push_full(
             &mut ok!(slot.prepare(true)),
@@ -4579,6 +4742,7 @@ mod tests {
         /* A head reached without a restart starts its own account, as before. */
         let new = sksm_head_watch(at(40_000), None, POLL);
         assert!(new.origin == at(40_000) && !new.replayed && new.shared == 0);
+        slot.set_replay_worker(core::ptr::null_mut());
         slot.abort_all(ENODATA);
     }
 
@@ -6751,7 +6915,7 @@ mod tests {
         fence::export_source(&child, src);
         /* The producer's KICK is kept: its outputs get an output fence not resolved yet. */
         let kept = ok!(shim::OutFence::new()).defer();
-        shim::out_keep(&kept, VM);
+        shim::out_keep(&kept, VM, 0x1000, 1);
         assert!(shim::out_published(&kept, VM + 1).is_none());
         /* No kick to wait for in firmware yet: the consumer waits for its publication. */
         let mut fw = FwWaits::new();
@@ -6810,7 +6974,7 @@ mod tests {
         assert_eq!((host.len(), inputs.len()), (1, 0));
         /* A producer cancelled before its publication fails the consumer. */
         let dropped = ok!(shim::OutFence::new()).defer();
-        shim::out_keep(&dropped, VM);
+        shim::out_keep(&dropped, VM, 0x1000, 2);
         let mut waits = KVec::new();
         assert!(ok!(publication_waits(&dropped, VM, &mut waits)));
         shim::out_resolve(&dropped, &[], Some(ECANCELED));
@@ -7906,7 +8070,10 @@ mod tests {
         );
         /* Whole attachments still need ordering on intersecting byte ranges. */
         let whole = ok!(fp(0, true));
-        assert_eq!(render_join(&whole, [(0, 3, &ok!(fp(0xfff, true)))]), Some(0));
+        assert_eq!(
+            render_join(&whole, [(0, 3, &ok!(fp(0xfff, true)))]),
+            Some(0)
+        );
         assert_eq!(render_join(&whole, [(0, 3, &ok!(fp(0x1000, true)))]), None);
         assert_eq!(render_join(&whole, [(0, 3, &near)]), Some(0));
         /* The joined pair takes the render below its depth, else the least loaded other. */
@@ -8128,6 +8295,173 @@ mod tests {
         let (_, s) = ok!(last[1].as_ref());
         assert_eq!(render.retire_hardirq(*s, 1), 12);
         assert_eq!(shim::fence_leaves(&point, &mut leaves), Some(0));
+    }
+
+    /// A timeline another queue signals from its backlog: each KICK it keeps gives the point an
+    /// output fence of a context of its own, not resolved until the KICK is published. More of
+    /// them than a collection holds once overflowed it, and the consumer waited on the host for
+    /// all of that queue's work to complete. The fences one backlog keeps come back as one, the
+    /// last it kept: never a firmware wait (`FwWaits::adopt` refuses it), a wait for its
+    /// publication (`publication_waits`), after which the consumer collects again and finds any
+    /// still kept, as when a backlog publishes out of order. Unkept output fences, and those of
+    /// another backlog, stay apart; another VM's are no publication wait.
+    #[test]
+    fn test_kept_kicks_of_one_backlog_are_one_leaf() {
+        use kernel::dma_fence::{Fence, FenceChain, RawDmaFence};
+        use queue::{publication_waits, settle_inputs, FwWaits};
+        const VM: u32 = 3;
+        const A: u64 = 0x1000;
+        const B: u64 = 0x2000;
+        let raw = |l: &Option<Fence>| l.as_ref().map(|l| l.raw());
+        let slot = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(6, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        ));
+        /* Queue A keeps twelve KICKs in a row, each signalling the next point. */
+        let timeline = ok!(kernel::drm::syncobj::SyncObj::new_kunit());
+        let mut kept: KVec<Fence> = KVec::new();
+        for point in 1..=12u64 {
+            let o = ok!(shim::OutFence::new()).defer();
+            shim::out_keep(&o, VM, A, point);
+            timeline.add_point(ok!(FenceChain::new()), &o, point);
+            ok!(kept.push(o, GFP_KERNEL));
+        }
+        let head = ok!(timeline.fence_get());
+        let point = ok!(ok!(head.chain_find_seqno(12)));
+        let mut leaves = [const { None }; 8];
+        assert_eq!(shim::fence_leaves(&point, &mut leaves), Some(1));
+        assert_eq!(raw(&leaves[0]), Some(ok!(kept.get(11)).raw()));
+        let mut fw = FwWaits::new();
+        assert!(!fw.adopt(&point, VM));
+        assert!(!fw.untaken());
+        let mut waits = KVec::new();
+        assert!(ok!(publication_waits(&point, VM, &mut waits)));
+        assert_eq!(waits.len(), 1);
+        let last = ok!(waits.first()).clone();
+        /* Out of order: the last is published first, its command exported. The rest come back
+         * as the last still kept, beside that command, and are waited for in turn. */
+        let src = |ts| fence::FwSource {
+            qid: 6,
+            ts,
+            render: false,
+            vm: VM,
+            gen: 0,
+        };
+        let mut children: KVec<(Fence, u64)> = KVec::new();
+        let (c, s) = ok!(slot.push(true));
+        fence::export_source(&c, src(0x100 + 12));
+        shim::out_resolve(ok!(kept.get(11)), &[c.raw()], None);
+        ok!(children.push((c, s), GFP_KERNEL));
+        assert!(shim::fence_is_signaled(last.raw()));
+        let mut leaves = [const { None }; 8];
+        assert_eq!(shim::fence_leaves(&point, &mut leaves), Some(2));
+        let want = [
+            Some(ok!(children.first()).0.raw()),
+            Some(ok!(kept.get(10)).raw()),
+        ];
+        assert!(want.contains(&raw(&leaves[0])) && want.contains(&raw(&leaves[1])));
+        assert!(!fw.adopt(&point, VM));
+        let mut waits = KVec::new();
+        assert!(ok!(publication_waits(&point, VM, &mut waits)));
+        assert_eq!(waits.len(), 1);
+        /* In order now: each published, its command on the same channel. A collection still
+         * holds every KICK kept, and its kick in firmware once they all are. */
+        let mut inputs = KVec::new();
+        ok!(inputs.push(point.clone(), GFP_KERNEL));
+        for i in 0..11usize {
+            let mut before = KVec::new();
+            let mut failed = false;
+            let mut fw2 = FwWaits::new();
+            ok!(settle_inputs(
+                &mut inputs,
+                &mut before,
+                &mut failed,
+                true,
+                &mut fw2,
+                VM,
+                0
+            ));
+            assert_eq!((before.len(), inputs.len()), (1, 1));
+            assert!(!fw2.untaken() && !failed);
+            let (c, s) = ok!(slot.push(true));
+            fence::export_source(&c, src(0x100 + i as u64));
+            shim::out_resolve(ok!(kept.get(i)), &[c.raw()], None);
+            ok!(children.push((c, s), GFP_KERNEL));
+            assert!(shim::fence_is_signaled(ok!(before.first()).raw()) == (i == 10));
+        }
+        /* Every KICK published: one leaf, the channel's latest command, taken in firmware. */
+        let mut leaves = [const { None }; 8];
+        assert_eq!(shim::fence_leaves(&point, &mut leaves), Some(1));
+        assert_eq!(raw(&leaves[0]), Some(ok!(children.last()).0.raw()));
+        let mut after = KVec::new();
+        let mut failed = false;
+        ok!(settle_inputs(
+            &mut inputs,
+            &mut after,
+            &mut failed,
+            true,
+            &mut fw,
+            VM,
+            0
+        ));
+        assert!(after.is_empty() && !failed);
+        assert!(fw.untaken());
+        /* Two backlogs, six KICKs each, interleaved: one leaf each. Kept places that do not
+         * follow the points still give the one kept last. */
+        let timeline = ok!(kernel::drm::syncobj::SyncObj::new_kunit());
+        let mut two: KVec<Fence> = KVec::new();
+        for point in 1..=12u64 {
+            let o = ok!(shim::OutFence::new()).defer();
+            let (backlog, seq) = if point % 2 == 0 {
+                (B, point)
+            } else {
+                (A, 13 - point)
+            };
+            shim::out_keep(&o, VM, backlog, seq);
+            timeline.add_point(ok!(FenceChain::new()), &o, point);
+            ok!(two.push(o, GFP_KERNEL));
+        }
+        let head = ok!(timeline.fence_get());
+        let point = ok!(ok!(head.chain_find_seqno(12)));
+        let mut leaves = [const { None }; 8];
+        assert_eq!(shim::fence_leaves(&point, &mut leaves), Some(2));
+        /* B's last is point 12; A's (place 12) is point 1. */
+        let want = [Some(ok!(two.get(11)).raw()), Some(ok!(two.first()).raw())];
+        assert!(want.contains(&raw(&leaves[0])) && want.contains(&raw(&leaves[1])));
+        assert_ne!(raw(&leaves[0]), raw(&leaves[1]));
+        let mut pubs = KVec::new();
+        assert!(ok!(publication_waits(&point, VM, &mut pubs)));
+        assert_eq!(pubs.len(), 2);
+        /* Another VM's backlog: one leaf, but no publication to wait for here; nothing taken. */
+        assert!(!ok!(publication_waits(&point, VM + 1, &mut pubs)));
+        assert_eq!(pubs.len(), 2);
+        /* Output fences no backlog keeps stay apart: nine overflow a collection. */
+        let timeline = ok!(kernel::drm::syncobj::SyncObj::new_kunit());
+        let mut loose: KVec<Fence> = KVec::new();
+        for point in 1..=9u64 {
+            let o = ok!(shim::OutFence::new()).defer();
+            timeline.add_point(ok!(FenceChain::new()), &o, point);
+            ok!(loose.push(o, GFP_KERNEL));
+        }
+        let head = ok!(timeline.fence_get());
+        let point = ok!(ok!(head.chain_find_seqno(9)));
+        let mut leaves = [const { None }; 8];
+        assert_eq!(shim::fence_leaves(&point, &mut leaves), None);
+        assert!(leaves.iter().all(Option::is_none));
+        let mut waits = KVec::new();
+        assert!(!ok!(publication_waits(&point, VM, &mut waits)));
+        assert!(waits.is_empty());
+        /* A KICK cancelled before its publication fails who waits for it. */
+        for o in Iterator::chain(two.iter(), loose.iter()) {
+            shim::out_resolve(o, &[], Some(ECANCELED));
+        }
+        assert!(shim::fence_is_signaled(point.raw()));
+        let mut gate = None;
+        let mut failed = false;
+        assert!(queue::next_wait(&mut gate, &mut pubs, &mut failed).is_none());
+        assert!(failed);
+        drop(children);
+        slot.abort_all(ECANCELED);
     }
 
     #[test]
@@ -9127,6 +9461,80 @@ mod tests {
         assert!(wn_split_before(8, 8, false, false));
         assert!(wn_split_before(1, 8, true, false));
         assert!(wn_split_before(1, 8, false, true));
+    }
+
+    /// A compute command that may access queries waits on the host only for the newest command
+    /// of each channel or pair whose timestamps the host has not written, not for the newest
+    /// command in flight there: that one's fence signals after its timestamps and every earlier
+    /// command's are written. With none pending its queue's flag goes; without a barrier on that
+    /// engine the command goes on.
+    #[test]
+    fn test_ts_barrier_waits_for_the_writer() {
+        use fence::FwTimes;
+        use kernel::dma_fence::{Fence, RawDmaFence};
+        use queue::{ts_barrier, TsBarrier};
+        let slot = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(50, 0, core::ptr::null_mut()),
+            GFP_KERNEL
+        ));
+        let push = |ts: bool| {
+            let mut prep = Value::value(slot.prepare(false))?;
+            let cells = if ts { Some(KVec::new()) } else { None };
+            Value::value(slot.push_full(&mut prep, cells, FwTimes::None))
+        };
+        let same = |a: &Option<Fence>, b: &Fence| a.as_ref().is_some_and(|a| a.raw() == b.raw());
+        let waits_for = |prior: bool, w: &[Option<Fence>], f: &Fence| matches!(ts_barrier(prior, w), TsBarrier::Wait(x) if x.raw() == f.raw());
+        assert!(slot.host_timestamps_writer().is_none());
+        /* A, B writing timestamps, C: the barrier waits for B, not for C. */
+        let (_a, a) = ok!(push(false));
+        let (fb, b) = ok!(push(true));
+        let (fc, _c) = ok!(push(false));
+        let w = slot.host_timestamps_writer();
+        assert!(same(&w, &fb));
+        assert!(same(&slot.latest_pending(), &fc));
+        assert!(waits_for(true, &[w.clone()], &fb));
+        assert!(matches!(ts_barrier(false, &[w]), TsBarrier::Pass));
+        assert_eq!(slot.retire_hardirq(a, 0), 1);
+        assert!(same(&slot.host_timestamps_writer(), &fb));
+        /* B retired, its timestamps written: nothing to wait for, C still in flight. */
+        assert_eq!(slot.retire_hardirq(b, 0), 1);
+        assert!(slot.host_timestamps_writer().is_none());
+        assert!(matches!(ts_barrier(true, &[None]), TsBarrier::Clear));
+        assert!(same(&slot.latest_pending(), &fc));
+        /* Two writers: the newest; once it retired, none. */
+        let (_fd, d) = ok!(push(true));
+        let (fe, e) = ok!(push(true));
+        let (ff, _f) = ok!(push(false));
+        assert!(same(&slot.host_timestamps_writer(), &fe));
+        assert_eq!(slot.retire_hardirq(d, 0), 2);
+        assert!(same(&slot.host_timestamps_writer(), &fe));
+        assert_eq!(slot.retire_hardirq(e, 0), 1);
+        assert!(slot.host_timestamps_writer().is_none());
+        /* Over pairs or channels: the first writer still pending (B and C have retired). */
+        let writers = [None, Some(fb.clone()), Some(ff.clone())];
+        assert!(waits_for(true, &writers, &ff));
+        assert!(matches!(
+            ts_barrier(true, &[None, Some(fb.clone()), Some(fc.clone())]),
+            TsBarrier::Clear
+        ));
+        /* A recovery ends them all without timestamps: nothing pending. */
+        let (_fg, _g) = ok!(push(true));
+        slot.abort_all(EIO);
+        assert!(slot.host_timestamps_writer().is_none());
+        /* A writer taken for a replay: the newest pending command stands in, as before. */
+        let (_fh, _h) = ok!(push(true));
+        let mut parked: KVec<fence::Parked> = KVec::new();
+        ok!(parked.reserve(fence::STAMP_RING_SIZE, GFP_KERNEL));
+        slot.take_set(&mut parked);
+        assert_eq!(parked.len(), 1);
+        assert!(slot.host_timestamps_writer().is_none());
+        let (fi, _i) = ok!(push(false));
+        assert!(same(&slot.host_timestamps_writer(), &fi));
+        slot.abort_all(EIO);
+        for p in parked.iter() {
+            p.fence.set_error(EIO);
+            p.fence.signal();
+        }
     }
 
     /// fdinfo's state frequency, as stock reads it (`g17/telemetry.rs`, `g17/stats.rs`): a 0x1b
@@ -10720,6 +11128,23 @@ mod tests {
     }
 
     #[test]
+    fn test_other_pair_render_prior() {
+        let mut c = ring::DecodedCmd::zeroed();
+        c.rseq = 7;
+        assert_eq!(queue::cross_pair_prior(&c, true), Some(0));
+        c.render.frag_prior_render = 4;
+        assert_eq!(queue::cross_pair_prior(&c, true), Some(3));
+        assert_eq!(queue::cross_pair_prior(&c, false), None);
+        c.render.ta_prior_render = 2;
+        assert_eq!(queue::cross_pair_prior(&c, true), Some(5));
+        c.render.frag_prior_render = 1;
+        assert_eq!(queue::cross_pair_prior(&c, true), None);
+        c.render.frag_prior_render = 0;
+        c.render.ta_prior_render = 7;
+        assert_eq!(queue::cross_pair_prior(&c, true), None);
+    }
+
+    #[test]
     fn test_m5_27_2_g17d_policy_words() {
         /* The G17D core type takes its own 27.2 policy words, every other M5 board the common
          * ones (stock `M5PolicyMap::controller_words_for`). */
@@ -10734,6 +11159,651 @@ mod tests {
         assert_eq!(initdata::m5_27_2_policy_words(&chip::M5_J775D), g17d);
         assert_eq!(initdata::m5_27_2_policy_words(&chip::M5_J714), common);
         assert_eq!(initdata::m5_27_2_policy_words(&chip::M5_J716C), common);
+    }
+
+    /// A fake mailbox for `queue::DoorbellBatch`: the doorbells it sent, in order, each with the
+    /// holds taken when it rang; the doorbells it refused; and the holds still taken.
+    struct FakeMailbox {
+        holds: core::cell::Cell<u32>,
+        hold_ok: core::cell::Cell<bool>,
+        fail: core::cell::Cell<bool>,
+        rang: core::cell::Cell<[Option<(queue::DoorbellKey, u32)>; 8]>,
+        rang_len: core::cell::Cell<usize>,
+        refused: core::cell::Cell<Option<(queue::DoorbellKey, Error)>>,
+        refused_len: core::cell::Cell<usize>,
+        /// Whether a `FakeQueueLock` is held, and whether it was at each doorbell sent.
+        locked: core::cell::Cell<bool>,
+        rang_locked: core::cell::Cell<[bool; 8]>,
+        /// The holds taken at each `FakeQueueLock::lock`, and at its last unlock.
+        holds_at_lock: core::cell::Cell<[u32; 8]>,
+        locks: core::cell::Cell<usize>,
+        holds_at_unlock: core::cell::Cell<Option<u32>>,
+    }
+
+    impl FakeMailbox {
+        fn new() -> Self {
+            Self {
+                holds: core::cell::Cell::new(0),
+                hold_ok: core::cell::Cell::new(true),
+                fail: core::cell::Cell::new(false),
+                rang: core::cell::Cell::new([None; 8]),
+                rang_len: core::cell::Cell::new(0),
+                refused: core::cell::Cell::new(None),
+                refused_len: core::cell::Cell::new(0),
+                locked: core::cell::Cell::new(false),
+                rang_locked: core::cell::Cell::new([false; 8]),
+                holds_at_lock: core::cell::Cell::new([0; 8]),
+                locks: core::cell::Cell::new(0),
+                holds_at_unlock: core::cell::Cell::new(None),
+            }
+        }
+
+        fn rang_locked(&self, i: usize) -> bool {
+            self.rang_locked.get().get(i).copied().unwrap_or(false)
+        }
+
+        fn holds_at_lock(&self, i: usize) -> u32 {
+            self.holds_at_lock.get().get(i).copied().unwrap_or(u32::MAX)
+        }
+
+        fn rang(&self, i: usize) -> Option<(queue::DoorbellKey, u32)> {
+            self.rang.get().get(i).copied().flatten()
+        }
+    }
+
+    /// What a pending fake doorbell holds: one of `FakeMailbox::holds`, given back on drop.
+    struct FakeHold<'a>(&'a core::cell::Cell<u32>);
+
+    impl Drop for FakeHold<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() - 1);
+        }
+    }
+
+    impl<'a> queue::DoorbellPort for &'a FakeMailbox {
+        type Hold = FakeHold<'a>;
+
+        fn hold(&self) -> Option<FakeHold<'a>> {
+            let m: &'a FakeMailbox = *self;
+            if !m.hold_ok.get() {
+                return None;
+            }
+            m.holds.set(m.holds.get() + 1);
+            Some(FakeHold(&m.holds))
+        }
+
+        fn ring(&self, key: queue::DoorbellKey) -> Result {
+            if self.fail.get() {
+                return Err(EIO);
+            }
+            let mut rang = self.rang.get();
+            let n = self.rang_len.get();
+            if let Some(r) = rang.get_mut(n) {
+                *r = Some((key, self.holds.get()));
+            }
+            self.rang.set(rang);
+            let mut locked = self.rang_locked.get();
+            if let Some(l) = locked.get_mut(n) {
+                *l = self.locked.get();
+            }
+            self.rang_locked.set(locked);
+            self.rang_len.set(n + 1);
+            Ok(())
+        }
+
+        fn refused(&self, key: queue::DoorbellKey, error: Error) {
+            self.refused.set(Some((key, error)));
+            self.refused_len.set(self.refused_len.get() + 1);
+        }
+    }
+
+    /// A queue's lock (`QueueInner`) for `FakeMailbox`: notes the holds taken at each lock and
+    /// at its unlock, and whether each doorbell rang under it.
+    struct FakeQueueLock<'a>(&'a FakeMailbox);
+
+    impl<'a> FakeQueueLock<'a> {
+        fn lock(m: &'a FakeMailbox) -> Self {
+            let n = m.locks.get();
+            let mut at = m.holds_at_lock.get();
+            if let Some(a) = at.get_mut(n) {
+                *a = m.holds.get();
+            }
+            m.holds_at_lock.set(at);
+            m.locks.set(n + 1);
+            m.locked.set(true);
+            Self(m)
+        }
+    }
+
+    impl Drop for FakeQueueLock<'_> {
+        fn drop(&mut self) {
+            self.0.holds_at_unlock.set(Some(self.0.holds.get()));
+            self.0.locked.set(false);
+        }
+    }
+
+    fn doorbell(compute: bool, prio: u8) -> queue::DoorbellKey {
+        queue::DoorbellKey {
+            compute,
+            dm: 2,
+            prio,
+        }
+    }
+
+    /// A doorbell is held back only for an M5 command whose target was already busy, with
+    /// another command of its batch decoded after it, of either engine: never the first kick of
+    /// an idle channel or pair, never the batch's last command, never off M5.
+    #[test]
+    fn test_may_defer_doorbell() {
+        use queue::may_defer_doorbell;
+        let mut compute = ring::DecodedCmd::zeroed();
+        compute.pkt_type = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
+        let mut render = ring::DecodedCmd::zeroed();
+        render.pkt_type = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16;
+        for ends_run in [false, true] {
+            assert!(may_defer_doorbell(true, true, Some(&compute), ends_run));
+            assert!(may_defer_doorbell(true, true, Some(&render), ends_run));
+            /* Idle target with a command after it: the first kick rings at once. */
+            assert!(!may_defer_doorbell(true, false, Some(&compute), ends_run));
+            assert!(!may_defer_doorbell(true, false, Some(&render), ends_run));
+            /* Not M5 (G17P, Classic): nothing is ever held back. */
+            assert!(!may_defer_doorbell(false, true, Some(&compute), ends_run));
+            assert!(!may_defer_doorbell(false, true, Some(&render), ends_run));
+            assert!(!may_defer_doorbell(false, true, None, ends_run));
+            assert!(!may_defer_doorbell(false, false, None, ends_run));
+        }
+        compute.has_timestamps = true;
+        assert!(!may_defer_doorbell(true, true, Some(&compute), true));
+        /* Last command of a batch with more of the kick to read: rings before the next. */
+        assert!(!may_defer_doorbell(true, true, None, false));
+        assert!(!may_defer_doorbell(true, false, None, false));
+        /* Last command of the kick: held for the queue's lock to drop, busy target or idle. */
+        assert!(may_defer_doorbell(true, true, None, true));
+        assert!(may_defer_doorbell(true, false, None, true));
+    }
+
+    /// Keys match exactly when their mailbox messages are equal: the engine never enters the
+    /// message (`Firmware::ring_sksm_mailbox_doorbell` sends `0x83 << 48 | dm | prio << 2`), and
+    /// a different `dm` or priority is a different message.
+    #[test]
+    fn test_doorbell_key_same_message() {
+        let wire =
+            |k: queue::DoorbellKey| (0x83u64 << 48) | u64::from(k.dm) | (u64::from(k.prio) << 2);
+        for prio in 0..3u8 {
+            let c = doorbell(true, prio);
+            let r = doorbell(false, prio);
+            assert!(c.same_message(&r));
+            assert!(r.same_message(&c));
+            assert_eq!(wire(c), wire(r));
+            for other in 0..3u8 {
+                let o = doorbell(false, other);
+                assert_eq!(c.same_message(&o), prio == other);
+                assert_eq!(c.same_message(&o), wire(c) == wire(o));
+            }
+            /* G17P's render message (dm 0) is never the M5 one (dm 2). */
+            let g17p = queue::DoorbellKey {
+                compute: false,
+                dm: 0,
+                prio,
+            };
+            assert!(!c.same_message(&g17p));
+            assert_ne!(wire(c), wire(g17p));
+        }
+    }
+
+    /// A busy burst across engines and targets (compute channel 0, render pair 1, render pair 0,
+    /// compute channel 1, all one queue's priority) sends one doorbell, rung by the first
+    /// command onto an idle target, with one hold taken while it rang and none after.
+    #[test]
+    fn test_doorbell_cross_engine_coalesces() {
+        let mb = FakeMailbox::new();
+        let comp = doorbell(true, 1);
+        let rend = doorbell(false, 1);
+        {
+            let mut db = queue::DoorbellBatch::new(&mb);
+            /* Compute channel 0, busy, a render next. */
+            db.publish(comp, true);
+            /* Render pair 1, busy, a render next. */
+            db.publish(rend, true);
+            /* Render pair 0, busy, a compute next. */
+            db.publish(rend, true);
+            assert!(db.is_pending());
+            assert_eq!(mb.rang_len.get(), 0);
+            assert_eq!(mb.holds.get(), 1);
+            /* Compute channel 1, idle: rings now, for all four. */
+            db.publish(comp, false);
+            assert!(!db.is_pending());
+            assert_eq!(mb.rang_len.get(), 1);
+            assert_eq!(mb.rang(0), Some((comp, 1)));
+            assert_eq!(mb.holds.get(), 0);
+        }
+        assert_eq!(mb.rang_len.get(), 1);
+        assert_eq!(mb.refused_len.get(), 0);
+    }
+
+    /// An idle target's command rings at once even with a doorbell held back for another engine:
+    /// the held one is the same message and goes with it; nothing stays held for the idle one.
+    #[test]
+    fn test_doorbell_idle_after_other_engine_rings_at_once() {
+        let mb = FakeMailbox::new();
+        let rend = doorbell(false, 0);
+        let comp = doorbell(true, 0);
+        {
+            let mut db = queue::DoorbellBatch::new(&mb);
+            db.publish(rend, true);
+            assert_eq!(mb.rang_len.get(), 0);
+            db.publish(comp, false);
+            assert!(!db.is_pending());
+            assert_eq!(mb.rang_len.get(), 1);
+            /* The held hold was still taken while the doorbell rang. */
+            assert_eq!(mb.rang(0), Some((comp, 1)));
+            assert_eq!(mb.holds.get(), 0);
+        }
+        assert_eq!(mb.rang_len.get(), 1);
+    }
+
+    #[test]
+    fn test_doorbell_fence_reclaim() {
+        let mb = FakeMailbox::new();
+        let mut db = queue::DoorbellBatch::new(&mb);
+        db.publish(doorbell(true, 1), true);
+        let flags = ok!(db.prepare_fence(Ok));
+        assert!(flags == GFP_NOWAIT);
+        assert_eq!(mb.holds.get(), 1);
+        assert_eq!(mb.rang_len.get(), 0);
+
+        let mut attempts = 0;
+        let flags = ok!(db.prepare_fence(|flags| {
+            attempts += 1;
+            if attempts == 1 {
+                Err(ENOMEM)
+            } else {
+                Ok(flags)
+            }
+        }));
+        assert_eq!(attempts, 2);
+        assert!(flags == GFP_KERNEL);
+        assert_eq!(mb.holds.get(), 0);
+        assert_eq!(mb.rang_len.get(), 1);
+        assert!(!db.is_pending());
+    }
+
+    /// A busy same-engine burst sends one doorbell, at the batch's last command, with the hold
+    /// taken while it rang and none left after; an explicit flush at the batch end does too.
+    #[test]
+    fn test_doorbell_busy_burst_coalesces() {
+        let mb = FakeMailbox::new();
+        let key = doorbell(true, 1);
+        {
+            let mut db = queue::DoorbellBatch::new(&mb);
+            db.publish(key, true);
+            assert!(db.is_pending());
+            assert_eq!(mb.holds.get(), 1);
+            db.publish(key, true);
+            db.publish(key, true);
+            /* Still one hold: each deferral takes the new hold before the old one goes. */
+            assert_eq!(mb.holds.get(), 1);
+            assert_eq!(mb.rang_len.get(), 0);
+            /* The last command of the batch defers nothing: it rings for all of them. */
+            db.publish(key, false);
+            assert!(!db.is_pending());
+            assert_eq!(mb.rang_len.get(), 1);
+            assert_eq!(mb.rang(0), Some((key, 1)));
+            assert_eq!(mb.holds.get(), 0);
+        }
+        assert_eq!(mb.rang_len.get(), 1);
+        assert_eq!(mb.refused_len.get(), 0);
+
+        let mb = FakeMailbox::new();
+        let key = doorbell(false, 2);
+        {
+            let mut db = queue::DoorbellBatch::new(&mb);
+            db.publish(key, true);
+            db.publish(key, true);
+            /* The batch ended (`drained`) with a doorbell held back: one ring, then none. */
+            db.flush();
+            assert_eq!(mb.rang_len.get(), 1);
+            assert_eq!(mb.rang(0), Some((key, 1)));
+            assert_eq!(mb.holds.get(), 0);
+            db.flush();
+        }
+        assert_eq!(mb.rang_len.get(), 1);
+    }
+
+    /// A command onto an idle target (`may_defer_doorbell` false) rings at once and holds
+    /// nothing; so does one whose hold cannot be taken without waiting (a recovery waiting for
+    /// the kick gate to drain).
+    #[test]
+    fn test_doorbell_idle_rings_at_once() {
+        let mb = FakeMailbox::new();
+        let key = doorbell(true, 0);
+        {
+            let mut db = queue::DoorbellBatch::new(&mb);
+            db.publish(key, false);
+            assert!(!db.is_pending());
+            assert_eq!(mb.rang_len.get(), 1);
+            assert_eq!(mb.rang(0), Some((key, 0)));
+            assert_eq!(mb.holds.get(), 0);
+
+            mb.hold_ok.set(false);
+            db.publish(key, true);
+            assert!(!db.is_pending());
+            assert_eq!(mb.rang_len.get(), 2);
+            assert_eq!(mb.holds.get(), 0);
+        }
+        assert_eq!(mb.rang_len.get(), 2);
+    }
+
+    /// A doorbell held back with another message (another priority) rings before the newer one,
+    /// whether the newer one rings or is held back in turn, across engines too.
+    #[test]
+    fn test_doorbell_mismatch_rings_older_first() {
+        /* Another priority, rung at once: the older rings first, in its own hold. */
+        let mb = FakeMailbox::new();
+        let p0 = doorbell(false, 0);
+        let p2 = doorbell(false, 2);
+        {
+            let mut db = queue::DoorbellBatch::new(&mb);
+            db.publish(p0, true);
+            db.publish(p2, false);
+        }
+        assert_eq!(mb.rang_len.get(), 2);
+        assert_eq!(mb.rang(0), Some((p0, 1)));
+        assert_eq!(mb.rang(1), Some((p2, 0)));
+        assert_eq!(mb.holds.get(), 0);
+
+        /* Another priority and engine, held back in turn: the older rings, the newer waits. */
+        let mb = FakeMailbox::new();
+        let c1 = doorbell(true, 1);
+        let r2 = doorbell(false, 2);
+        {
+            let mut db = queue::DoorbellBatch::new(&mb);
+            db.publish(c1, true);
+            db.publish(r2, true);
+            assert!(db.is_pending());
+            assert_eq!(mb.rang_len.get(), 1);
+            /* Both holds taken while the older rang: the newer's was taken first. */
+            assert_eq!(mb.rang(0), Some((c1, 2)));
+            assert_eq!(mb.holds.get(), 1);
+            db.flush();
+        }
+        assert_eq!(mb.rang_len.get(), 2);
+        assert_eq!(mb.rang(1), Some((r2, 1)));
+        assert_eq!(mb.holds.get(), 0);
+
+        /* A priority change back and forth rings every change, in order. */
+        let mb = FakeMailbox::new();
+        let a = doorbell(true, 0);
+        let b = doorbell(false, 1);
+        {
+            let mut db = queue::DoorbellBatch::new(&mb);
+            db.publish(a, true);
+            db.publish(b, true);
+            db.publish(a, true);
+            db.publish(b, false);
+        }
+        assert_eq!(mb.rang_len.get(), 4);
+        assert_eq!(mb.rang(0).map(|r| r.0), Some(a));
+        assert_eq!(mb.rang(1).map(|r| r.0), Some(b));
+        assert_eq!(mb.rang(2).map(|r| r.0), Some(a));
+        assert_eq!(mb.rang(3), Some((b, 0)));
+        assert_eq!(mb.holds.get(), 0);
+    }
+
+    /// Every way out of a batch rings a held-back doorbell exactly once: dropping the batch on
+    /// an early exit or error, and an explicit flush before it (a blocked command, a wait). A
+    /// refused doorbell is reported once, with its key, and leaves nothing held.
+    #[test]
+    fn test_doorbell_exit_flushes_and_reports_refusal() {
+        /* Early exit: dropped with a doorbell pending. */
+        let mb = FakeMailbox::new();
+        let key = doorbell(true, 1);
+        {
+            let mut db = queue::DoorbellBatch::new(&mb);
+            db.publish(key, true);
+            assert_eq!(mb.rang_len.get(), 0);
+            assert_eq!(mb.holds.get(), 1);
+        }
+        assert_eq!(mb.rang_len.get(), 1);
+        assert_eq!(mb.rang(0), Some((key, 1)));
+        assert_eq!(mb.holds.get(), 0);
+
+        /* Blocked: flushed before the exit, nothing more on drop. */
+        let mb = FakeMailbox::new();
+        {
+            let mut db = queue::DoorbellBatch::new(&mb);
+            db.publish(key, true);
+            db.flush();
+            assert_eq!(mb.rang_len.get(), 1);
+            assert!(!db.is_pending());
+        }
+        assert_eq!(mb.rang_len.get(), 1);
+
+        /* A refused flush: reported once, its hold given back, not rung again on drop. */
+        let mb = FakeMailbox::new();
+        {
+            let mut db = queue::DoorbellBatch::new(&mb);
+            db.publish(key, true);
+            mb.fail.set(true);
+            db.flush();
+            assert!(!db.is_pending());
+            assert_eq!(mb.holds.get(), 0);
+            assert_eq!(mb.refused_len.get(), 1);
+            assert_eq!(mb.refused.get(), Some((key, EIO)));
+        }
+        assert_eq!(mb.refused_len.get(), 1);
+        assert_eq!(mb.rang_len.get(), 0);
+
+        /* A refused drop flush is reported too. */
+        let mb = FakeMailbox::new();
+        {
+            let mut db = queue::DoorbellBatch::new(&mb);
+            db.publish(key, true);
+            mb.fail.set(true);
+        }
+        assert_eq!(mb.refused_len.get(), 1);
+        assert_eq!(mb.holds.get(), 0);
+
+        /* The older of a mismatch refused: reported with its key; the newer is not rung. */
+        let mb = FakeMailbox::new();
+        let newer = doorbell(false, 2);
+        {
+            let mut db = queue::DoorbellBatch::new(&mb);
+            db.publish(key, true);
+            mb.fail.set(true);
+            db.publish(newer, false);
+            assert!(!db.is_pending());
+        }
+        assert_eq!(mb.refused_len.get(), 1);
+        assert_eq!(mb.refused.get(), Some((key, EIO)));
+        assert_eq!(mb.holds.get(), 0);
+
+        /* The state machine itself surfaces the error. */
+        let mut state = queue::DeferredDoorbell::<()>::new();
+        assert_eq!(state.publish(key, Some(()), |_| Ok(())), Ok(()));
+        assert_eq!(state.flush(|_| Err(EIO)), Err(EIO));
+        assert!(!state.is_pending());
+        assert_eq!(state.flush(|_| Err(EIO)), Ok(()));
+    }
+
+    /// A kick's last command, onto an idle target, holds its doorbell for the queue's lock: it
+    /// rings once, after the unlock, its kick gate held at the unlock and while it rang, and
+    /// given back after.
+    #[test]
+    fn test_doorbell_last_rings_after_unlock() {
+        let mb = FakeMailbox::new();
+        let key = doorbell(false, 1);
+        {
+            let mut db = queue::DoorbellBatch::new(&mb);
+            let g = FakeQueueLock::lock(&mb);
+            db.publish(key, queue::may_defer_doorbell(true, false, None, true));
+            assert!(db.is_pending());
+            assert_eq!(mb.rang_len.get(), 0);
+            assert_eq!(mb.holds.get(), 1);
+            queue::unlock_then_ring(g, &mut db);
+            assert!(!db.is_pending());
+            assert!(!mb.locked.get());
+            assert_eq!(mb.holds_at_unlock.get(), Some(1));
+            assert_eq!(mb.rang_len.get(), 1);
+            assert_eq!(mb.rang(0), Some((key, 1)));
+            assert!(!mb.rang_locked(0));
+            assert_eq!(mb.holds.get(), 0);
+        }
+        assert_eq!(mb.rang_len.get(), 1);
+        assert_eq!(mb.refused_len.get(), 0);
+    }
+
+    /// A busy burst across engines ending a kick sends its one doorbell after the unlock; a
+    /// command onto an idle target in the middle of it still rings at once, under the lock.
+    #[test]
+    fn test_doorbell_burst_then_last_after_unlock() {
+        use queue::may_defer_doorbell as defer;
+        let mut compute = ring::DecodedCmd::zeroed();
+        compute.pkt_type = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
+        let mut render = ring::DecodedCmd::zeroed();
+        render.pkt_type = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16;
+        let mb = FakeMailbox::new();
+        let comp = doorbell(true, 2);
+        let rend = doorbell(false, 2);
+        {
+            let mut db = queue::DoorbellBatch::new(&mb);
+            let g = FakeQueueLock::lock(&mb);
+            /* Busy compute, a render next; busy render, a compute next. */
+            db.publish(comp, defer(true, true, Some(&render), true));
+            db.publish(rend, defer(true, true, Some(&compute), true));
+            assert_eq!(mb.rang_len.get(), 0);
+            /* Idle compute channel, a render next: rings now, under the lock, for all three. */
+            db.publish(comp, defer(true, false, Some(&render), true));
+            assert_eq!(mb.rang_len.get(), 1);
+            assert!(mb.rang_locked(0));
+            assert_eq!(mb.holds.get(), 0);
+            /* Busy render, a render next; the kick's last render, idle pair. */
+            db.publish(rend, defer(true, true, Some(&render), true));
+            db.publish(rend, defer(true, false, None, true));
+            assert_eq!(mb.rang_len.get(), 1);
+            assert_eq!(mb.holds.get(), 1);
+            queue::unlock_then_ring(g, &mut db);
+            assert_eq!(mb.rang_len.get(), 2);
+            assert_eq!(mb.rang(1), Some((rend, 1)));
+            assert!(!mb.rang_locked(1));
+            assert_eq!(mb.holds.get(), 0);
+        }
+        assert_eq!(mb.rang_len.get(), 2);
+    }
+
+    /// With a recovery waiting for the kick gate to drain, no hold can be taken: the kick's
+    /// last doorbell rings at once, under the lock and inside its command's own gate, and the
+    /// unlock rings nothing more. A recovery that starts once it is held waits for it: its hold
+    /// stays taken across the unlock until it rang.
+    #[test]
+    fn test_doorbell_last_with_recovery() {
+        let mb = FakeMailbox::new();
+        let key = doorbell(true, 0);
+        {
+            let mut db = queue::DoorbellBatch::new(&mb);
+            let g = FakeQueueLock::lock(&mb);
+            mb.hold_ok.set(false);
+            db.publish(key, queue::may_defer_doorbell(true, true, None, true));
+            assert!(!db.is_pending());
+            assert_eq!(mb.rang_len.get(), 1);
+            assert!(mb.rang_locked(0));
+            assert_eq!(mb.rang(0), Some((key, 0)));
+            queue::unlock_then_ring(g, &mut db);
+            assert_eq!(mb.rang_len.get(), 1);
+        }
+        assert_eq!(mb.rang_len.get(), 1);
+        assert_eq!(mb.holds.get(), 0);
+
+        let mb = FakeMailbox::new();
+        {
+            let mut db = queue::DoorbellBatch::new(&mb);
+            let g = FakeQueueLock::lock(&mb);
+            db.publish(key, true);
+            /* A recovery starts now: no new hold, but the held one still counts. */
+            mb.hold_ok.set(false);
+            assert_eq!(mb.holds.get(), 1);
+            queue::unlock_then_ring(g, &mut db);
+            assert_eq!(mb.holds_at_unlock.get(), Some(1));
+            assert_eq!(mb.rang(0), Some((key, 1)));
+            assert!(!mb.rang_locked(0));
+            /* Drained once it rang. */
+            assert_eq!(mb.holds.get(), 0);
+        }
+        assert_eq!(mb.rang_len.get(), 1);
+    }
+
+    /// A doorbell refused after the unlock (the mailbox gone at teardown) is reported once,
+    /// with its key, its hold given back; nothing is rung again on drop.
+    #[test]
+    fn test_doorbell_last_refused_after_unlock() {
+        let mb = FakeMailbox::new();
+        let key = doorbell(false, 0);
+        {
+            let mut db = queue::DoorbellBatch::new(&mb);
+            let g = FakeQueueLock::lock(&mb);
+            db.publish(key, true);
+            mb.fail.set(true);
+            queue::unlock_then_ring(g, &mut db);
+            assert!(!mb.locked.get());
+            assert!(!db.is_pending());
+            assert_eq!(mb.refused_len.get(), 1);
+            assert_eq!(mb.refused.get(), Some((key, EIO)));
+            assert_eq!(mb.holds.get(), 0);
+        }
+        assert_eq!(mb.refused_len.get(), 1);
+        assert_eq!(mb.rang_len.get(), 0);
+    }
+
+    /// A kick that ends in an error or blocked (`res` an error) rings its held doorbell under
+    /// the lock before anything else, as before; the unlock rings nothing more. A kick that
+    /// returns before publishing (`Next::Wait`, `Retry`, `Later`, `Idle`) rings nothing.
+    #[test]
+    fn test_doorbell_error_exit_rings_under_lock() {
+        let mb = FakeMailbox::new();
+        let key = doorbell(true, 1);
+        {
+            let mut db = queue::DoorbellBatch::new(&mb);
+            let g = FakeQueueLock::lock(&mb);
+            db.publish(key, true);
+            /* `res.is_err()`: flushed at once. */
+            db.flush();
+            assert_eq!(mb.rang_len.get(), 1);
+            assert!(mb.rang_locked(0));
+            assert_eq!(mb.holds.get(), 0);
+            queue::unlock_then_ring(g, &mut db);
+        }
+        assert_eq!(mb.rang_len.get(), 1);
+
+        let mb = FakeMailbox::new();
+        {
+            let _db = queue::DoorbellBatch::new(&mb);
+            let _g = FakeQueueLock::lock(&mb);
+        }
+        assert_eq!(mb.rang_len.get(), 0);
+        assert_eq!(mb.holds.get(), 0);
+    }
+
+    /// The backlog worker's kicks, one after another, each ring their last doorbell before the
+    /// next takes the queue's lock: no doorbell's kick gate is ever held while the lock is
+    /// taken, which a submitter waiting in the gate for a recovery could be holding.
+    #[test]
+    fn test_doorbell_never_held_across_relock() {
+        let mb = FakeMailbox::new();
+        let keys = [doorbell(true, 1), doorbell(false, 1), doorbell(false, 1)];
+        for (i, key) in keys.iter().enumerate() {
+            let mut db = queue::DoorbellBatch::new(&mb);
+            let g = FakeQueueLock::lock(&mb);
+            db.publish(*key, queue::may_defer_doorbell(true, i != 0, None, true));
+            assert_eq!(mb.holds.get(), 1);
+            queue::unlock_then_ring(g, &mut db);
+            assert_eq!(mb.rang_len.get(), i + 1);
+            assert!(!mb.rang_locked(i));
+        }
+        assert_eq!(mb.locks.get(), 3);
+        for i in 0..3 {
+            assert_eq!(mb.holds_at_lock(i), 0);
+        }
+        assert_eq!(mb.holds.get(), 0);
     }
 
     /// A ray-query entry with `layout` and Mesa's G17P tables (`hk_queue.c`: 0x4000 bytes at

@@ -129,6 +129,11 @@ enum drm_aurora_cap_flags {
  * DRM_AURORA_FEAT_COMPUTE_MULTI_CHANNEL: independent compute packets on
  * one queue can run on different firmware channels. A compute dependency
  * on earlier dispatches must be explicit, including for end timestamps.
+ *
+ * DRM_AURORA_FEAT_EXACT_RENDER_PRIOR: a render stage can count back to an
+ * earlier render on this queue, as a compute packet does. Tiling still
+ * waits for the previous fragment on its own pair. Only the other pair
+ * may skip newer work, and overlapping attachment writes remain ordered.
  */
 enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_COMPUTE_RESOURCES		= 1ULL << 0,
@@ -145,6 +150,7 @@ enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_COMPUTE_MULTI_CHANNEL		= 1ULL << 12,
 	DRM_AURORA_FEAT_COMPUTE_RENDER_PRIOR		= 1ULL << 13,
 	DRM_AURORA_FEAT_COMPUTE_TI_SPILL_LAUNCH		= 1ULL << 14,
+	DRM_AURORA_FEAT_EXACT_RENDER_PRIOR		= 1ULL << 15,
 };
 
 enum drm_aurora_sched_tier {
@@ -498,7 +504,11 @@ enum drm_aurora_render_flags {
 struct drm_aurora_pkt_render {
 	/*
 	 * 1: wait for the queue's previous render (or compute) before TA (or 3D)
-	 * starts; 0: do not. Any other value is refused with EINVAL.
+	 * starts; 0: do not. With DRM_AURORA_FEAT_EXACT_RENDER_PRIOR,
+	 * ta_prior_render and frag_prior_render also accept a 32-bit count
+	 * back from this packet (2 names the penultimate render). A count
+	 * past the start of the queue keeps the full wait. Other values
+	 * are refused with EINVAL.
 	 */
 	__u64 ta_prior_render;
 	__u64 ta_prior_compute;

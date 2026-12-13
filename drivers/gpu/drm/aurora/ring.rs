@@ -101,6 +101,7 @@ pub(crate) struct RenderLimits {
     /// Render packets take `DRM_AURORA_SUB_ATTACHMENTS` (`DRM_AURORA_FEAT_RENDER_ATTACHMENTS`):
     /// M5 orders overlapping passes and Classic forwards the ranges to firmware.
     pub(crate) attachments: bool,
+    pub(crate) render_prior: bool,
     /// The command set compute packets' `DRM_AURORA_SUB_RAY_QUERY` is checked for
     /// (`DRM_AURORA_FEAT_COMPUTE_RAY_QUERY`); [`rt::Tier::None`] refuses it.
     pub(crate) ray: rt::Tier,
@@ -132,6 +133,7 @@ impl RenderLimits {
             render_flags,
             compute_flags,
             attachments: spec.is_m5_family() || spec.is_classic(),
+            render_prior: spec.render_pairs() > 1,
             ray: rt_tier(spec),
             render_ray: render_ray(spec),
         }
@@ -202,6 +204,7 @@ impl RenderLimits {
         render_flags: RENDER_FLAGS | M5_RENDER_FLAGS,
         compute_flags: M5_COMPUTE_FLAGS,
         attachments: true,
+        render_prior: true,
         ray: rt::Tier::None,
         render_ray: false,
     };
@@ -479,14 +482,14 @@ pub(crate) fn decode_packet(
                 || r.layers > MAX_FB_LAYERS
                 || (r.render_flags & !limits.render_flags) != 0
                 || r.sampler_count > MAX_SAMPLER_COUNT
-                || [
-                    r.ta_prior_render,
-                    r.ta_prior_compute,
-                    r.frag_prior_render,
-                    r.frag_prior_compute,
-                ]
-                .iter()
-                .any(|&p| p > 1)
+                || r.ta_prior_compute > 1
+                || r.frag_prior_compute > 1
+                || r.ta_prior_render.max(r.frag_prior_render)
+                    > if limits.render_prior {
+                        u64::from(u32::MAX)
+                    } else {
+                        1
+                    }
                 || r.pad_sampler != 0
                 || r.bg.pad != 0
                 || r.eot.pad != 0

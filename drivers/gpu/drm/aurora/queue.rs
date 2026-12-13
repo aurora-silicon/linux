@@ -32,9 +32,9 @@ use crate::fence::{
 };
 use crate::file::{AuroraFile, FileQuota, QuotaClaim, QuotaKind};
 use crate::fw::{
-    ClassicClaim, ClassicCompPipe, Firmware, FwObj, MeshAdmission, PooledGraph, RingRoom,
-    SubmitRing, CL_FW_STAMP_OFF, CL_NOTIFIER_OFF, CL_QINFO_OFF, CL_QSTATE_OFF, CL_RING_OFF,
-    CL_R_FS_FW_STAMP_OFF, CL_R_FS_NOTIFIER_OFF, CL_R_FS_QINFO_OFF, CL_R_FS_QSTATE_OFF,
+    ClassicClaim, ClassicCompPipe, Firmware, FwObj, KickGateGuard, MeshAdmission, PooledGraph,
+    RingRoom, SubmitRing, CL_FW_STAMP_OFF, CL_NOTIFIER_OFF, CL_QINFO_OFF, CL_QSTATE_OFF,
+    CL_RING_OFF, CL_R_FS_FW_STAMP_OFF, CL_R_FS_NOTIFIER_OFF, CL_R_FS_QINFO_OFF, CL_R_FS_QSTATE_OFF,
     CL_R_FS_RING_OFF, CL_R_FS_USER_STAMP_OFF, CL_R_TA_FW_STAMP_OFF, CL_R_TA_NOTIFIER_OFF,
     CL_R_TA_QINFO_OFF, CL_R_TA_QSTATE_OFF, CL_R_TA_RING_OFF, CL_R_TA_USER_STAMP_OFF,
     CL_R_THRESHOLD_OFF, CL_R_WORK_SLOT_STRIDE, CL_THRESHOLD_OFF, CL_USER_STAMP_OFF, CL_WORK_SLOTS,
@@ -509,6 +509,23 @@ pub(crate) const fn render_depth(is_m5: bool, pairs: usize) -> usize {
     }
 }
 
+/// The render to wait through on the other pair, by ring sequence. Zero
+/// means no barrier and None means the previous render. Take the union of
+/// the two stages: the smaller nonzero distance names the later producer.
+pub(crate) fn cross_pair_prior(cmd: &DecodedCmd, exact: bool) -> Option<u64> {
+    let r = &cmd.render;
+    let back = match (r.ta_prior_render, r.frag_prior_render) {
+        (0, 0) => return Some(0),
+        (a, 0) | (0, a) => a,
+        (a, b) => a.min(b),
+    };
+    (exact && back > 1 && back < cmd.rseq).then(|| cmd.rseq - back)
+}
+
+fn uncovered(ord: u64, after: u64) -> bool {
+    ord == 0 || ord > after
+}
+
 /// Whether render `cmd` has a barrier on every earlier render of its queue, which covers any
 /// overlap with them (stock `Order::contains` of its prefix, g17/hazard.rs:185).
 fn render_covered(cmd: &ring::DecodedCmd) -> bool {
@@ -605,11 +622,13 @@ impl Footprint {
 
 /// An M5 render in flight, which later renders are ordered against by
 /// their footprints (stock `InFlight`, g17/queue/admission.rs:42-60): its stamp on its pair's
-/// slot, its place among the queue's renders, its fragment kick and its footprint.
+/// slot, its place among the queue's renders, its queue ordinal (`ring::number_cmd`), its fragment
+/// kick and its footprint.
 #[derive(Clone, Copy)]
 struct LiveRender {
     stamp: u64,
     seq: u64,
+    ord: u64,
     fs_kick: (u32, u64),
     footprint: Footprint,
 }
@@ -746,6 +765,252 @@ enum Need {
     Render,
     ComputeSibling(QuotaClaim),
     RenderSibling(QuotaClaim),
+}
+
+/// The mailbox doorbell an M5 command rings once its work is published: the message's
+/// `(dm, prio)` (`Firmware::ring_sksm_mailbox_doorbell`), and the engine whose work it wakes, for
+/// the log of a refused one. The message names no engine, channel or pair: every compute channel
+/// and render pair of a queue rings the same `0x83 << 48 | dm | prio << 2`, so one rung after
+/// several commands' work is published wakes firmware for all of them.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DoorbellKey {
+    pub(crate) compute: bool,
+    pub(crate) dm: u32,
+    pub(crate) prio: u8,
+}
+
+impl DoorbellKey {
+    /// Whether `self` and `other` send the same mailbox message: all that is rung.
+    pub(crate) const fn same_message(&self, other: &DoorbellKey) -> bool {
+        self.dm == other.dm && self.prio == other.prio
+    }
+}
+
+/// One doorbell held back across a KICK batch's run of commands ringing the same message, as
+/// stock's `InlineDoorbell` coalesces a submit's direct publications by message
+/// (g17/runtime.rs). A doorbell only
+/// wakes firmware: each command's work, its host port advance and its submission history are
+/// published, with their barriers, as before; only the mailbox message waits. `H` is held while
+/// one is pending, and dropped only after it rang: the kick gate (`Firmware::kick_gate`), so a
+/// recovery's drain waits until the doorbell went, as for a doorbell rung inside the kick.
+pub(crate) struct DeferredDoorbell<H> {
+    pending: Option<(DoorbellKey, H)>,
+}
+
+impl<H> DeferredDoorbell<H> {
+    pub(crate) const fn new() -> Self {
+        Self { pending: None }
+    }
+
+    pub(crate) fn is_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// A command's doorbell, `key`, once its work is published. With `hold` it is held back
+    /// (the caller defers only onto a busy target, with the next command of the batch already
+    /// decoded); without, it rings now. A pending doorbell with another message rings first, so
+    /// older work is never woken behind newer work; a pending one with the same message
+    /// (`DoorbellKey::same_message`), whatever its engine or target, is the one this rings, or
+    /// keeps holding. Nothing is held once an error returns.
+    pub(crate) fn publish(
+        &mut self,
+        key: DoorbellKey,
+        hold: Option<H>,
+        mut ring: impl FnMut(DoorbellKey) -> Result,
+    ) -> Result {
+        let matched = self
+            .pending
+            .as_ref()
+            .is_some_and(|(k, _)| k.same_message(&key));
+        if !matched {
+            self.flush(&mut ring)?;
+        }
+        match hold {
+            Some(hold) => {
+                /* The new hold is taken before the old one goes: the gate stays held. */
+                self.pending = Some((key, hold));
+                Ok(())
+            }
+            None => {
+                let rung = ring(key);
+                /* A matching pending doorbell is this one: its hold goes after the ring. */
+                drop(self.pending.take());
+                rung
+            }
+        }
+    }
+
+    /// Ring the pending doorbell, if any, then drop its hold: before anything that waits, before
+    /// a command that rings no doorbell of its own, and on every way out of the batch.
+    pub(crate) fn flush(&mut self, mut ring: impl FnMut(DoorbellKey) -> Result) -> Result {
+        let Some((key, hold)) = self.pending.take() else {
+            return Ok(());
+        };
+        let rung = ring(key);
+        drop(hold);
+        rung
+    }
+}
+
+/// Whether command `ci` of a KICK batch may hold back its doorbell (`DeferredDoorbell`), on M5:
+/// - followed in `cmds` by another command, when its target (compute channel or render pair)
+///   was already busy before it was pushed, so firmware is running there and its first kick is
+///   never delayed. Every M5 command, compute or render, rings the same message for its queue
+///   (dm 2, the queue's priority), or flushes the held one first where it rings none or waits:
+///   the next one's doorbell rings for it, whatever its engine;
+/// - the last command of a kick that published all it read (`ends_run`), busy target or idle:
+///   its doorbell rings as soon as the queue's lock is dropped (`unlock_then_ring`), with
+///   nothing that waits, allocates or takes a lock between, so submitters of the queue never
+///   wait behind the mailbox for it.
+pub(crate) fn may_defer_doorbell(
+    m5: bool,
+    target_busy: bool,
+    next: Option<&DecodedCmd>,
+    ends_run: bool,
+) -> bool {
+    m5 && match next {
+        // Resolving the next command's timestamp destinations can block on the VM.
+        Some(cmd) => target_busy && !cmd.has_timestamps,
+        None => ends_run,
+    }
+}
+
+/// Drop the queue's lock `g`, then ring the doorbell a kick's last command held back for this
+/// (`may_defer_doorbell` with `ends_run`), if any. The held doorbell keeps its kick gate until
+/// it rang, so a recovery's drain still waits for it; and nothing between takes a lock or
+/// waits, so it never holds that gate while waiting for a lock a submitter in the gate's wait
+/// (`Firmware::kick_gate`) may hold.
+pub(crate) fn unlock_then_ring<G, P: DoorbellPort>(g: G, db: &mut DoorbellBatch<P>) {
+    drop(g);
+    db.flush();
+}
+
+/// Where a `DoorbellBatch` rings: the firmware mailbox (`Firmware`), or a test's fake.
+pub(crate) trait DoorbellPort {
+    /// What a pending doorbell holds until it rang.
+    type Hold;
+    /// A hold taken without waiting, or `None` when none can be: the doorbell rings at once.
+    fn hold(&self) -> Option<Self::Hold>;
+    /// Send doorbell `key`.
+    fn ring(&self, key: DoorbellKey) -> Result;
+    /// `ring` failed for `key` after its work was published.
+    fn refused(&self, key: DoorbellKey, error: Error);
+}
+
+/// A KICK batch's `DeferredDoorbell` (RAII). Every way out rings a pending doorbell: `flush`
+/// before each wait for firmware, at the end of each batch and on its early exits, and `Drop`
+/// on any other. A refused doorbell goes to `DoorbellPort::refused`, as one rung at once did.
+pub(crate) struct DoorbellBatch<P: DoorbellPort> {
+    port: P,
+    state: DeferredDoorbell<P::Hold>,
+}
+
+impl<P: DoorbellPort> DoorbellBatch<P> {
+    pub(crate) fn new(port: P) -> Self {
+        Self {
+            port,
+            state: DeferredDoorbell::new(),
+        }
+    }
+
+    pub(crate) fn is_pending(&self) -> bool {
+        self.state.is_pending()
+    }
+
+    /// A deferred notification pins the recovery gate. Keep the fast path
+    /// nonblocking and drop the hold before retrying under memory pressure.
+    pub(crate) fn prepare_fence<T>(
+        &mut self,
+        mut allocate: impl FnMut(kernel::alloc::Flags) -> Result<T>,
+    ) -> Result<T> {
+        if self.is_pending() {
+            match allocate(GFP_NOWAIT) {
+                Err(ENOMEM) => self.flush(),
+                result => return result,
+            }
+        }
+        allocate(GFP_KERNEL)
+    }
+
+    /// Ring the pending doorbell now, if any.
+    pub(crate) fn flush(&mut self) {
+        let port = &self.port;
+        let mut rang = None;
+        let rung = self.state.flush(|key| {
+            rang = Some(key);
+            port.ring(key)
+        });
+        if let (Err(error), Some(key)) = (rung, rang) {
+            port.refused(key, error);
+        }
+    }
+
+    /// A command's doorbell `key`, once its work is published: held back when `defer`
+    /// (`may_defer_doorbell`) and a hold can be taken without waiting, else rung now, after any
+    /// pending one for another key.
+    pub(crate) fn publish(&mut self, key: DoorbellKey, defer: bool) {
+        let port = &self.port;
+        let hold = if defer { port.hold() } else { None };
+        let mut rang = key;
+        let rung = self.state.publish(key, hold, |k| {
+            rang = k;
+            port.ring(k)
+        });
+        if let Err(error) = rung {
+            port.refused(rang, error);
+        }
+    }
+}
+
+impl<P: DoorbellPort> Drop for DoorbellBatch<P> {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+/// The M5 mailbox. A pending doorbell holds the kick gate (`Firmware::kick_gate`), taken inside
+/// the command's own gate: no recovery passes its drain between the work's publication and its
+/// doorbell, as when the doorbell rang inside the kick.
+impl<'a> DoorbellPort for &'a Firmware {
+    type Hold = KickGateGuard<'a>;
+
+    fn hold(&self) -> Option<KickGateGuard<'a>> {
+        /* `None` while a recovery waits for the gate to drain: the doorbell rings now. */
+        let fw: &'a Firmware = *self;
+        fw.kick_gate(true).ok().flatten()
+    }
+
+    fn ring(&self, key: DoorbellKey) -> Result {
+        self.ring_sksm_mailbox_doorbell(key.dm, key.prio)
+    }
+
+    fn refused(&self, key: DoorbellKey, error: Error) {
+        let what = if key.compute {
+            "compute doorbell refused"
+        } else {
+            "render doorbell refused"
+        };
+        self.published_or_lost(Err(error), what);
+    }
+}
+
+/// `kick_core`'s doorbells.
+type KickDoorbells<'a> = DoorbellBatch<&'a Firmware>;
+
+impl<'a> DoorbellBatch<&'a Firmware> {
+    /// The kick gate for a command (`Firmware::kick_gate`). A held doorbell keeps a recovery
+    /// from passing its drain, so a gate that could wait for one is never waited for with a
+    /// doorbell pending: tried without waiting first, and waited for only once the doorbell rang.
+    fn kick_gate(&mut self, from_kick: bool) -> Result<Option<KickGateGuard<'a>>> {
+        let fw: &'a Firmware = self.port;
+        if self.is_pending() {
+            if let Some(gate) = fw.kick_gate(true)? {
+                return Ok(Some(gate));
+            }
+            self.flush();
+        }
+        fw.kick_gate(from_kick)
+    }
 }
 
 /// What a command does about something it waits for firmware to consume: its graph's M5 install
@@ -1495,7 +1760,8 @@ pub(crate) const SKSM_RENDER_MAPS: [GraphMap<RendObj>; 12] = [
 ];
 
 /// The render graphs' compact-window slices: 32 of them from here, 64 MiB each on M5, whose
-/// window of 64 renders needs 0x2478000 bytes, and 32 MiB on G17P. Grown target objects take VA
+/// window of 64 renders needs 0x2cf8000 bytes (its TVB ends there), and 32 MiB on G17P.
+/// Grown target objects take VA
 /// from the arena that starts where the last slice ends (`target.rs`).
 pub(crate) const SKSM_RENDER_COMPACT_BASE: u64 = 0x10_0200_0000;
 pub(crate) const fn sksm_render_compact_slice(is_m5: bool) -> u64 {
@@ -1512,6 +1778,13 @@ const _: () = assert!(
 );
 /* One layout slot per render graph (`SksmRenderLayout::new` takes the pair index modulo 32). */
 const _: () = assert!(crate::fw::SKSM_RENDER_GRAPH_SLOTS == 32);
+/* The M5 TVB, from 28 MiB into its slice (`SksmRenderLayout::range`), ends inside the slice, and
+ * its block addresses fit the 48-entry lists `create` and `scrub_retained` build. */
+const _: () = assert!(
+    0x01c0_0000 + (cmd::M5_TVB_BLOCKS as u64 - 1) * 0x88000 + 0x80000 == 0x02cf_8000
+        && 0x02cf_8000 <= sksm_render_compact_slice(true)
+        && cmd::M5_TVB_BLOCKS <= 48
+);
 
 /// A18 Pro: the blocks the tiler heap of a render with mesh shading holds before it runs, the
 /// firmware's normal maximum (stock `Manager::mesh_floor`, `g17/buffer.rs:1024-1031`, the size
@@ -1627,7 +1900,7 @@ impl SksmRenderLayout {
     #[inline]
     pub(crate) fn tvb_geometry(&self) -> (usize, usize, u64) {
         if self.is_m5 {
-            (16, 0x80000, 0x88000)
+            (cmd::M5_TVB_BLOCKS, 0x80000, 0x88000)
         } else {
             (48, 0x20000, 0x28000)
         }
@@ -2834,6 +3107,30 @@ pub(crate) const fn wn_wait_on(holder_signalled: Option<bool>) -> WnWaitOn {
     }
 }
 
+/// What a compute command that may access queries does about one engine's host-timestamp
+/// writers of its queue (`ts_barrier`).
+pub(crate) enum TsBarrier {
+    /// None is pending: the queue's flag for that engine goes.
+    Clear,
+    /// One is pending, but the command has no barrier on that engine: it goes on.
+    Pass,
+    /// It waits on the host for this writer, the first pending one.
+    Wait(Fence),
+}
+
+/// The host-timestamp barrier of a compute command that may access queries, on one engine of
+/// its queue: `writers`, each of the engine's channels' or pairs' newest command whose
+/// timestamps the host has not written; `prior`, the command has a barrier on that engine's
+/// earlier work. Only such a command reads what they write (stock `same_engine_wait_completed`,
+/// `cross_engine_wait_completed`, g17/queue/mod.rs:989-1021).
+pub(crate) fn ts_barrier(prior: bool, writers: &[Option<Fence>]) -> TsBarrier {
+    match first_unsignalled(writers) {
+        None => TsBarrier::Clear,
+        Some(_) if !prior => TsBarrier::Pass,
+        Some(f) => TsBarrier::Wait(f),
+    }
+}
+
 /// What a WorkNode claim left (`claim_sksm_wn`).
 enum WnClaimed<'a> {
     Claimed(WnClaim<'a>),
@@ -2855,6 +3152,7 @@ fn claim_sksm_wn<'a>(
     since: &mut Option<u64>,
     from_kick: bool,
     wait_ms: u32,
+    db: &mut KickDoorbells<'_>,
 ) -> Result<WnClaimed<'a>> {
     loop {
         /* Sampled before the claim: a pass after it wakes the wait below. */
@@ -2882,6 +3180,8 @@ fn claim_sksm_wn<'a>(
         ) {
             return Ok(WnClaimed::Busy(Some(f.clone())));
         }
+        /* No doorbell held back while waiting for firmware. */
+        db.flush();
         match fw.progress_wait(seen, install_slice_ns(waited, limit)) {
             /* A pass ran since the claim: try again now. */
             Ok(None) => continue,
@@ -3952,11 +4252,13 @@ pub(crate) struct SksmRenderGraph {
     tvb_blocks: usize,
     tvb_blk_bytes: usize,
     tvb_stride: u64,
+    /// M5: optional binding-local extension in the VM's own target window.
+    m5_tvb: Option<GrownObj>,
     /// G17P: tiler heap extensions past the bulk's blocks (`grow_tvb`), mapped only in the VM the
     /// graph is bound to; `unbind_vm` frees them. `tvb_grown` counts their blocks.
     tvb_growth: KVec<GrownObj>,
     tvb_grown: usize,
-    /// G17P: when a busy growth was last refused or stopped short; the next waits
+    /// Last failed M5 promotion or G17P busy growth. The next attempt waits
     /// `TVB_GROWTH_RETRY` from then.
     tvb_deferred: Option<Instant<Monotonic>>,
     /// M5: the TA mesh rendering buffer, allocated in the bound VM's window at the graph's first
@@ -4426,6 +4728,9 @@ impl SksmRenderGraph {
         for ext in self.tvb_growth.iter() {
             vm.unmap_internal_ranges(&[(ext.gva, ext.bytes)]);
         }
+        if let Some(ext) = self.m5_tvb.take() {
+            ext.discard(vm);
+        }
         self.tvb_growth.clear();
         self.tvb_grown = 0;
         if let Some(pool) = self.plan_pool.take() {
@@ -4511,6 +4816,96 @@ impl SksmRenderGraph {
         }
         let storage = self.mesh_storage.as_ref().ok_or(ENOMEM)?;
         Ok((storage.gva & 0xffff_ffff_ffff) | (crate::target::MESH_STORAGE_CHUNKS << 48))
+    }
+
+    const M5_PB_PEAK_PAGES: usize = 0x340;
+    const M5_PB_RESET: usize = 0x360;
+
+    fn m5_pb_word(&self, off: usize) -> u32 {
+        // SAFETY: aligned words of the 0xc000-byte M5 PB allocation, kept by this graph.
+        unsafe {
+            u32::from_le(core::ptr::read_volatile(
+                self.pb_graph.cpu.add(off).cast::<u32>(),
+            ))
+        }
+    }
+
+    fn m5_inventory(&self) -> [u32; 4] {
+        [0x300, 0x304, 0x308, Self::M5_PB_RESET].map(|o| self.m5_pb_word(o))
+    }
+
+    /// Queue lock, no stamps pending and both item rings drained, or after
+    /// release acknowledgment. No engine can take a block during this update.
+    fn install_idle_heap(&self, extra: Option<u64>, read: usize) {
+        let base = self.pb_graph.cpu;
+        // SAFETY: the first 0x8000 bytes are private to this drained pair.
+        // The client-visible 0x4000-byte page list follows, 77 * 16 words at most.
+        let header = unsafe { core::slice::from_raw_parts_mut(base, 0x8000) };
+        let (total, pages) = cmd::m5_idle_heap(
+            header,
+            self.tvb_gva,
+            extra,
+            self.tvb_stride,
+            read,
+            |i, p| {
+                // SAFETY: aligned page-list word within the bounds above.
+                unsafe {
+                    core::ptr::write_volatile(base.add(0x8000 + i * 4).cast::<u32>(), p.to_le())
+                }
+            },
+        );
+        self.pb_graph.clean_range(0, 0xc0);
+        self.pb_graph.clean_range(0x4000, cmd::M5_PB_CAPACITY * 8);
+        self.pb_graph.clean_range(
+            0x8000,
+            cmd::M5_PB_NORMAL_BLOCKS * cmd::M5_PB_BLOCK_PAGES * 4,
+        );
+        put_u32(header, 0x300, total);
+        self.pb_graph.clean_range(0x300, 64);
+        put_u32(header, 0x304, total);
+        self.pb_graph.clean_range(0x300, 64);
+        self.fw
+            .sksm_install_pb_desc(self.pb_slot, self.pb_page_list_client, pages);
+    }
+
+    /// One optional extension per binding. Failures leave the initial heap
+    /// usable. No allocation or mapping under the recovery gate.
+    fn promote_idle_heap(
+        &mut self,
+        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
+        vm: &Vm,
+        generation: u64,
+        before: [u32; 4],
+    ) -> Result {
+        const N: usize = cmd::M5_PB_NORMAL_BLOCKS - cmd::M5_TVB_BLOCKS;
+        if !cmd::m5_idle_inventory(before) {
+            return Err(EAGAIN);
+        }
+        let bytes = (N * self.tvb_blk_bytes) as u64;
+        // Leave one eighth of the device budget free for mandatory allocations.
+        if !ddev.registration_data_with(|reg| {
+            let limit = reg.ledger.device_limit();
+            reg.ledger.device_used().saturating_add(bytes) <= limit - limit / 8
+        }) {
+            return Err(ENOMEM);
+        }
+        let ext =
+            GrownObj::new_m5_blocks(ddev, &self.fw, vm, N, self.tvb_blk_bytes, self.tvb_stride)?;
+        let gva = ext.gva;
+        let gate = self.fw.kick_gate(true).ok().flatten();
+        if gate.is_none()
+            || !self.fw.is_healthy()
+            || self.fw.reset_generation() != generation
+            || !self.is_drained()
+            || self.m5_inventory() != before
+        {
+            drop(gate);
+            ext.discard(vm);
+            return Err(EAGAIN);
+        }
+        self.m5_tvb = Some(ext);
+        self.install_idle_heap(Some(gva), before[2] as usize);
+        Ok(())
     }
 
     /// G17P: grow the tiler heap to `required` blocks ahead of a render with mesh shading, as
@@ -5217,6 +5612,7 @@ impl SksmRenderGraph {
                 tvb_blocks,
                 tvb_blk_bytes,
                 tvb_stride,
+                m5_tvb: None,
                 tvb_growth: KVec::new(),
                 tvb_grown: 0,
                 mesh_storage: None,
@@ -5397,6 +5793,12 @@ impl SksmRenderGraph {
     /// Control.reset=1, renew `pb_token` and `fl_gen` so the next VM cleanly rebinds it, forget
     /// the records' item ends and configure it again.
     fn reset_for_pool(&mut self, fw: &Firmware) {
+        if self.is_m5 {
+            if self.m5_tvb.is_some() {
+                self.install_idle_heap(None, 0);
+            }
+            self.tvb_deferred = None;
+        }
         let control_off: usize = if self.is_m5 { 0x300 } else { 0x20000 };
         // SAFETY: `pb_graph` covers `control_off + 0x80`.
         unsafe {
@@ -5723,6 +6125,8 @@ struct QueueInner {
     render_live_seq: u64,
     pending_render_ts: bool,
     pending_comp_ts: bool,
+    /// The KICKs `keep` kept: the last one's place in the backlog (`shim::out_keep`).
+    kept_seq: u64,
     last_sksm_reset_gen: u64,
     /// Classic: when the command now waiting for room on a full submit channel first found it
     /// full (`await_fw`).
@@ -6347,6 +6751,22 @@ impl RenderLog {
             *e = m;
         }
         self.newest = self.newest.max(m.seq);
+    }
+
+    /// Both kicks belong to this pair's fragment QID. A replay can put a
+    /// prefix kick after the overlapping render. Avoid scanning the log
+    /// when the overlap already requires the newest kick.
+    pub(crate) fn render_wait(
+        &self,
+        target: u64,
+        pair: usize,
+        last: Option<(u32, u64)>,
+        overlap: Option<(u32, u64)>,
+    ) -> Option<(u32, u64)> {
+        if overlap.is_some() && overlap == last {
+            return last;
+        }
+        overlap.max(fs_kick_through(last, self.through(target, pair)))
     }
 
     /// What a compute command waiting for render `target` and every render before it waits for on
@@ -7079,6 +7499,7 @@ impl Queue {
                     render_live_seq: 0,
                     pending_render_ts: false,
                     pending_comp_ts: false,
+                    kept_seq: 0,
                     last_sksm_reset_gen: 0,
                     classic_room_since: None,
                     replay_seen: [0; 2],
@@ -7309,6 +7730,7 @@ impl Queue {
         from_kick: bool,
         limit_ns: u64,
         timed_out: impl FnOnce() -> Error,
+        db: &mut KickDoorbells<'_>,
     ) -> (Result<Awaited<T>>, Option<u64>) {
         loop {
             /* Sampled before the check: a pass after it wakes the wait below. */
@@ -7328,6 +7750,9 @@ impl Queue {
                 /* The next try counts from here. */
                 return (Err(timed_out()), Some(now));
             }
+            /* No doorbell held back while waiting for firmware: it may be what firmware needs
+             * to free what `take` waits for. */
+            db.flush();
             match self
                 .fw
                 .progress_wait(seen, install_slice_ns(waited, limit_ns))
@@ -7354,6 +7779,7 @@ impl Queue {
         what: &str,
         qid: u32,
         in_flight: u32,
+        db: &mut KickDoorbells<'_>,
     ) -> (Result<Awaited<()>>, Option<u64>) {
         self.await_fw(
             || Ok(consumed().then_some(())),
@@ -7370,6 +7796,7 @@ impl Queue {
                 );
                 ETIMEDOUT
             },
+            db,
         )
     }
 
@@ -7381,6 +7808,7 @@ impl Queue {
         n: u32,
         since: Option<u64>,
         from_kick: bool,
+        db: &mut KickDoorbells<'_>,
     ) -> (Result<Awaited<RingRoom<'_>>>, Option<u64>) {
         self.await_fw(
             || self.fw.try_reserve_room(ring, n),
@@ -7388,6 +7816,7 @@ impl Queue {
             from_kick,
             RING_ROOM_LIMIT_NS,
             || EAGAIN,
+            db,
         )
     }
 
@@ -7409,6 +7838,7 @@ impl Queue {
         rgen: u64,
         wait_ms: u32,
         from_kick: bool,
+        db: &mut KickDoorbells<'_>,
     ) -> Result<Install> {
         let prio = self.policy.prio;
         let qid = sc.qid;
@@ -7446,6 +7876,8 @@ impl Queue {
                         return Err(ETIMEDOUT);
                     }
                     ConsumeWait::KeepForWorker | ConsumeWait::RetryLater => {
+                        /* No doorbell held back while waiting for firmware. */
+                        db.flush();
                         match self.fw.progress_wait(seen, install_slice_ns(waited, limit)) {
                             /* A pass ran since the check: check again now. */
                             Ok(None) => continue,
@@ -7470,6 +7902,9 @@ impl Queue {
             if !sc.is_m5 || (sc.m5_installed && !sc.needs_reconfig) {
                 return Ok(Install::Ready);
             }
+            /* Room and the kick gate may wait for firmware, and the install rings a doorbell of
+             * its own: a held-back one rings first. */
+            db.flush();
             let mut room = self
                 .fw
                 .reserve_room(SubmitRing::Sksm(usize::from(prio) * 3 + 2), 1)?;
@@ -7539,6 +7974,7 @@ impl Queue {
         rgen: u64,
         wait_ms: u32,
         from_kick: bool,
+        db: &mut KickDoorbells<'_>,
     ) -> Result<Install> {
         let prio = self.policy.prio;
         loop {
@@ -7573,6 +8009,8 @@ impl Queue {
                         return Err(ETIMEDOUT);
                     }
                     ConsumeWait::KeepForWorker | ConsumeWait::RetryLater => {
+                        /* No doorbell held back while waiting for firmware. */
+                        db.flush();
                         match self.fw.progress_wait(seen, install_slice_ns(waited, limit)) {
                             /* A pass ran since the check: check again now. */
                             Ok(None) => continue,
@@ -7596,6 +8034,9 @@ impl Queue {
             if !sr.is_m5 || (sr.m5_installed && !sr.needs_reconfig) {
                 return Ok(Install::Ready);
             }
+            /* Room and the kick gate may wait for firmware, and the install rings a doorbell of
+             * its own: a held-back one rings first. */
+            db.flush();
             let mut room = self
                 .fw
                 .reserve_room(SubmitRing::Sksm(usize::from(prio) * 3 + 2), 2)?;
@@ -7994,6 +8435,12 @@ impl Queue {
         /* Bound on the waits below on this queue's own work (installs, WorkNodes, admission). */
         let wait_ms = self.wait_timeout_ms();
 
+        /* An M5 doorbell held back for the next command of the batch, or for the queue's lock
+         * to drop after the kick's last command (`may_defer_doorbell`): rung before any wait, at
+         * the end of each batch, right after the lock drops (`unlock_then_ring`) and on every
+         * way out. Made before the lock, so an exit that drops both drops the lock first. */
+        let mut db = KickDoorbells::new(&*self.fw);
+
         /* Phase 2: per-queue lock. Every pending packet is taken, `KICK_BATCH` decoded and
          * checked at a time before any of them commits. */
         let mut g = self.inner.lock();
@@ -8295,6 +8742,7 @@ impl Queue {
                         blocked = Some(b);
                         return Err(EAGAIN);
                     }
+                    db.flush();
                     self.plan_blocked(&mut plan, &mut g, &cmds, b, &mut kick_index)?;
                 }
                 /* A KICK's command of a lane that holds kept work is kept behind it, as is one
@@ -8315,6 +8763,7 @@ impl Queue {
                         } else {
                             KeepReason::BehindEngine
                         };
+                        db.flush();
                         plan.keep(lane, cmd, None, (why, kick_index), after)?;
                         g.took(cmd);
                         g.advance_cons(cmd.end_cons);
@@ -8531,6 +8980,7 @@ impl Queue {
                                 blocked = Some((ci, tmp_cons, None, KeepReason::Build));
                                 continue 'cmds;
                             }
+                            db.flush();
                             g.sksm_render = Some(SksmRenderGraph::checkout_or_create(
                                 ddev,
                                 self.fw.clone(),
@@ -8544,12 +8994,14 @@ impl Queue {
                             )?);
                         }
                         if self.spec.render_pairs() > 1 {
-                            let join = if render_covered(cmd) {
-                                None
-                            } else {
-                                Footprint::of(cmd).and_then(|f| self.render_overlap(&g, &f, None))
-                            }
-                            .map(|(pair, _)| pair);
+                            /* The renders in flight its barriers do not cover: past its exact
+                             * prefix, all of them without a barrier (`cross_pair_prior`). */
+                            let footprint = Footprint::of(cmd).filter(|_| g.render_live.is_some());
+                            let prior = cross_pair_prior(cmd, footprint.is_some());
+                            let join = prior
+                                .zip(footprint.as_ref())
+                                .and_then(|(after, f)| self.render_overlap(&g, f, None, after))
+                                .map(|(pair, _, _)| pair);
                             let Some(pair) =
                                 self.pick_render_pair(&mut g, join, ring_prod.is_some())
                             else {
@@ -8570,6 +9022,11 @@ impl Queue {
                         if grows.is_ok() && prepare_on_worker(ready, ring_prod.is_some()) {
                             blocked = Some((ci, tmp_cons, None, KeepReason::Build));
                             continue 'cmds;
+                        }
+                        /* Growing maps memory, and sweeping replaced targets can take
+                         * the VM mutex. Neither may hold the kick gate. */
+                        if matches!(grows, Ok(true)) || sr.targets.has_retired() {
+                            db.flush();
                         }
                         /* A target no objects can ever hold is refused here, from the KICK too. */
                         if let Err(r) =
@@ -8619,6 +9076,9 @@ impl Queue {
                                 blocked = Some((ci, tmp_cons, None, KeepReason::Build));
                                 continue 'cmds;
                             }
+                            if sr.mesh_storage.is_none() {
+                                db.flush();
+                            }
                             mesh_storage = sr.mesh_storage_register(ddev, &self.vm)?;
                         }
                         render_layout = Some(layout);
@@ -8663,6 +9123,8 @@ impl Queue {
                                 match sibling_bind(ring_prod.is_some(), g.sibling_claim.is_some()) {
                                     SiblingBind::ClaimAndKeep => {
                                         if g.sibling_claim.is_none() {
+                                            /* A new quota entry can sleep. */
+                                            db.flush();
                                             g.sibling_claim =
                                                 self.quota.claim(QuotaKind::Queue).ok();
                                         }
@@ -8791,35 +9253,38 @@ impl Queue {
                     let query_access = cmd.compute.compute_flags
                         & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_NO_QUERY_ACCESS
                         == 0;
+                    /* It waits only for the newest render (compute command) on each pair
+                     * (channel) whose timestamps the host has not written: that one's fence
+                     * signals once they and every earlier command's of its slot are written
+                     * (`host_timestamps_writer`). Firmware still orders it behind the newest
+                     * kicks (`prior_render`, `prior_compute` below), as before. */
                     if !self.spec.is_classic() && is_compute && query_access {
                         if g.pending_render_ts {
-                            /* The queue's renders on every pair. */
-                            if !self.render_busy(&g, 0) && !self.render_busy(&g, 1) {
-                                g.pending_render_ts = false;
-                            } else if cmd.compute.prior_render != 0 {
-                                if let Some(rf) = first_unsignalled(&self.render_pending_of(&g)) {
+                            match ts_barrier(
+                                cmd.compute.prior_render != 0,
+                                &self.render_ts_writers_of(&g),
+                            ) {
+                                TsBarrier::Clear => g.pending_render_ts = false,
+                                TsBarrier::Pass => {}
+                                TsBarrier::Wait(rf) => {
                                     /* Kept for the backlog worker, or requeued by it, behind
                                      * the render, with the queue's lock released. */
                                     blocked = Some((ci, tmp_cons, Some(rf), KeepReason::TsBarrier));
                                     continue 'cmds;
                                 }
-                                if !self.render_busy(&g, 0) && !self.render_busy(&g, 1) {
-                                    g.pending_render_ts = false;
-                                }
                             }
                         }
                         if g.pending_comp_ts {
-                            /* The queue's compute on every channel. */
-                            let pending = self.compute_pending_of(&g);
-                            if pending.iter().all(Option::is_none) {
-                                g.pending_comp_ts = false;
-                            } else if cmd.compute.prior_compute != 0 {
-                                if let Some(cf) = first_unsignalled(&pending) {
+                            match ts_barrier(
+                                cmd.compute.prior_compute != 0,
+                                &self.compute_ts_writers_of(&g),
+                            ) {
+                                TsBarrier::Clear => g.pending_comp_ts = false,
+                                TsBarrier::Pass => {}
+                                TsBarrier::Wait(cf) => {
                                     blocked = Some((ci, tmp_cons, Some(cf), KeepReason::TsBarrier));
                                     continue 'cmds;
                                 }
-                                /* Each channel retires in order: its newest has, so all have. */
-                                g.pending_comp_ts = false;
                             }
                         }
                     }
@@ -8882,6 +9347,7 @@ impl Queue {
                             ring_prod.is_some(),
                             RING_ROOM_LIMIT_NS,
                             || EAGAIN,
+                            &mut db,
                         );
                         g.classic_room_since = since;
                         match r? {
@@ -8903,6 +9369,7 @@ impl Queue {
                         }
                         if is_compute {
                             if comp_ch == 0 && g.sksm_compute.is_none() {
+                                db.flush();
                                 g.sksm_compute = Some(SksmComputeGraph::checkout_or_create(
                                     ddev,
                                     &self.fw,
@@ -8927,6 +9394,7 @@ impl Queue {
                                     ring_prod.is_some(),
                                     POOL_DRAIN_LIMIT_NS,
                                     || ETIMEDOUT,
+                                    &mut db,
                                 );
                                 sc.grow_since = since;
                                 if let Awaited::Pending(next_pass) = drained? {
@@ -8934,6 +9402,7 @@ impl Queue {
                                     continue 'cmds;
                                 }
                                 if self.spec.is_m5_family() {
+                                    db.flush();
                                     sc.grow_m5_pool(ddev, &self.vm, &cmd.compute_plan.geometry)?;
                                 } else {
                                     /* No room in the pool window: wait for a pool to go. */
@@ -8944,6 +9413,7 @@ impl Queue {
                                         ring_prod.is_some(),
                                         POOL_VA_LIMIT_NS,
                                         || EBUSY,
+                                        &mut db,
                                     );
                                     sc.pool_va_since = since;
                                     if let Awaited::Pending(next_pass) = grown? {
@@ -8965,6 +9435,7 @@ impl Queue {
                                 prep_rgen,
                                 wait_ms,
                                 ring_prod.is_some(),
+                                &mut db,
                             )? {
                                 Install::Ready => {}
                                 Install::Recovered => continue 'retry,
@@ -8984,6 +9455,7 @@ impl Queue {
                                 "comp_slot_reuse",
                                 comp_qid,
                                 comp_slot.in_flight() as u32,
+                                &mut db,
                             );
                             sc.consume_since = since;
                             if let Awaited::Pending(next_pass) = consumed? {
@@ -9006,6 +9478,7 @@ impl Queue {
                                     &mut sc.wn_since,
                                     ring_prod.is_some(),
                                     wait_ms,
+                                    &mut db,
                                 )? {
                                     WnClaimed::Claimed(c) => wn = Some(c),
                                     WnClaimed::Busy(next) => {
@@ -9021,6 +9494,7 @@ impl Queue {
                                 1,
                                 sc.room_since,
                                 ring_prod.is_some(),
+                                &mut db,
                             );
                             sc.room_since = since;
                             match r? {
@@ -9038,6 +9512,35 @@ impl Queue {
                                 sr.aux_fb_dirty = [true; SKSM_RENDER_SLOTS_MAX];
                             }
                             if sr.is_m5 {
+                                /* Amortize the shared counter read across eight submissions.
+                                 * A missed sample only postpones this optional extension. */
+                                if sr.m5_tvb.is_none()
+                                    && sr.submitted != 0
+                                    && sr.submitted % 8 == 0
+                                    && sr.m5_pb_word(SksmRenderGraph::M5_PB_PEAK_PAGES)
+                                        >= (cmd::M5_TVB_BLOCKS * cmd::M5_PB_BLOCK_PAGES) as u32
+                                    && rend_slot.in_flight() == 0
+                                    && sr.is_drained()
+                                    && !sr.tvb_deferred.is_some_and(|t| {
+                                        Instant::<Monotonic>::now() - t < TVB_GROWTH_RETRY
+                                    })
+                                {
+                                    if prepare_on_worker(false, ring_prod.is_some()) {
+                                        /* Let plan_blocked advance the ring and hand this render
+                                         * to the worker. An early EAGAIN would retry the same
+                                         * packet without ever scheduling the allocation. */
+                                        blocked = Some((ci, tmp_cons, None, KeepReason::Pool));
+                                        continue 'cmds;
+                                    }
+                                    db.flush();
+                                    let before = sr.m5_inventory();
+                                    if sr
+                                        .promote_idle_heap(ddev, &self.vm, prep_rgen, before)
+                                        .is_err()
+                                    {
+                                        sr.tvb_deferred = Some(Instant::<Monotonic>::now());
+                                    }
+                                }
                                 /* The pool this render's plan needs, before its fence exists; a
                                  * used one replaced once firmware drained the pair. */
                                 let need = self.m5_render_need(cmd)?;
@@ -9048,12 +9551,18 @@ impl Queue {
                                         ring_prod.is_some(),
                                         POOL_DRAIN_LIMIT_NS,
                                         || ETIMEDOUT,
+                                        &mut db,
                                     );
                                     sr.grow_since = since;
                                     if let Awaited::Pending(next_pass) = drained? {
                                         blocked = Some((ci, tmp_cons, next_pass, KeepReason::Pool));
                                         continue 'cmds;
                                     }
+                                }
+                                if !sr.plan_pool_holds(&need) {
+                                    /* Making a pool allocates and maps: no doorbell is held
+                                     * back meanwhile. */
+                                    db.flush();
                                 }
                                 sr.ensure_m5_render_pool(ddev, &self.vm, &need)?;
                             } else {
@@ -9066,6 +9575,7 @@ impl Queue {
                                             ring_prod.is_some(),
                                             POOL_DRAIN_LIMIT_NS,
                                             || ETIMEDOUT,
+                                            &mut db,
                                         );
                                         sr.grow_since = since;
                                         if let Awaited::Pending(next_pass) = drained? {
@@ -9085,6 +9595,7 @@ impl Queue {
                                         ring_prod.is_some(),
                                         POOL_VA_LIMIT_NS,
                                         || EBUSY,
+                                        &mut db,
                                     );
                                     sr.pool_va_since = since;
                                     if let Awaited::Pending(next_pass) = made? {
@@ -9099,6 +9610,7 @@ impl Queue {
                                 prep_rgen,
                                 wait_ms,
                                 ring_prod.is_some(),
+                                &mut db,
                             )? {
                                 Install::Ready => {}
                                 Install::Recovered => continue 'retry,
@@ -9115,6 +9627,7 @@ impl Queue {
                                 "rend_slot_reuse",
                                 sr.fs_qid,
                                 rend_slot.in_flight() as u32,
+                                &mut db,
                             );
                             sr.consume_since = since;
                             if let Awaited::Pending(next_pass) = consumed? {
@@ -9130,6 +9643,7 @@ impl Queue {
                                     &mut sr.wn_since,
                                     ring_prod.is_some(),
                                     wait_ms,
+                                    &mut db,
                                 )? {
                                     WnClaimed::Claimed(c) => wn = Some(c),
                                     WnClaimed::Busy(next) => {
@@ -9165,6 +9679,7 @@ impl Queue {
                                 ring_prod.is_some(),
                                 RING_ROOM_LIMIT_NS,
                                 || EAGAIN,
+                                &mut db,
                             );
                             sr.room_since = since;
                             match r? {
@@ -9225,7 +9740,7 @@ impl Queue {
                         let slot = if is_compute { &comp_slot } else { &rend_slot };
                         slot.prepare_replay(f, is_compute, n.saturating_add(1), *w)
                     } else if is_compute {
-                        comp_slot.prepare(true)?
+                        db.prepare_fence(|flags| comp_slot.prepare_with_flags(true, flags))?
                     } else if self.spec.is_classic() {
                         classic_render
                             .as_ref()
@@ -9234,7 +9749,7 @@ impl Queue {
                             .stamp_slot
                             .prepare(false)?
                     } else {
-                        rend_slot.prepare(false)?
+                        db.prepare_fence(|flags| rend_slot.prepare_with_flags(false, flags))?
                     };
                     stamp_prep.barriers = ring::barrier_bits(cmd);
 
@@ -9348,7 +9863,7 @@ impl Queue {
                      * it keeps the command, and the rest of the KICK, for the backlog worker,
                      * which waits for the recovery to end, as stock's engine publishes a queued
                      * job once it has. */
-                    let Some(_kick_guard) = self.fw.kick_gate(ring_prod.is_some())? else {
+                    let Some(_kick_guard) = db.kick_gate(ring_prod.is_some())? else {
                         blocked = Some((ci, tmp_cons, None, KeepReason::FwSettle));
                         continue 'cmds;
                     };
@@ -9974,9 +10489,22 @@ impl Queue {
                                     "M5 compute host port refused",
                                 );
                                 self.fw.note_m5_submission_history(1);
-                                self.fw.published_or_lost(
-                                    self.fw.ring_sksm_mailbox_doorbell(2, prio),
-                                    "compute doorbell refused",
+                                /* Everything above is published. The doorbell waits for the
+                                 * batch's next command, compute or render, while firmware runs
+                                 * this channel's earlier kicks. Otherwise it,
+                                 * and any held back before it, rings now. */
+                                db.publish(
+                                    DoorbellKey {
+                                        compute: true,
+                                        dm: 2,
+                                        prio,
+                                    },
+                                    may_defer_doorbell(
+                                        is_m5 && !stamp_prep.has_stale_timestamps(),
+                                        !parent_retired,
+                                        cmds.get(ci + 1),
+                                        drained,
+                                    ),
                                 );
                             }
                             g.last_comp_kick[comp_ch] = Some((comp_qid, kick_ts));
@@ -10483,6 +11011,9 @@ impl Queue {
                                 FwTimes::G17pRender(p)
                             }
                         });
+                        /* Whether the pair had renders in flight before this one: an M5 doorbell
+                         * is held back only for a busy pair (`may_defer_doorbell`). */
+                        let rend_busy = rend_slot.in_flight() > 0;
                         let (fence, stamp_val) =
                             rend_slot.push_full(&mut stamp_prep, ts_writes, fw_times)?;
                         let rollback = StampRollback::new(&rend_slot, stamp_val);
@@ -10507,12 +11038,14 @@ impl Queue {
                         /* The newest FS kick of the queue's other render pair, while it has
                          * renders in flight. */
                         let other_pair = 1 - rend_pair;
-                        let other_fs_kick = if self.render_busy(&g, other_pair) {
+                        let other_busy = self.render_busy(&g, other_pair);
+                        let mut other_fs_kick = if other_busy {
                             g.last_fs_kick[other_pair]
                         } else {
                             None
                         };
-                        /* Wait for the latest overlapping fragment on each pair. */
+                        /* Only the other pair may skip work. Its newest overlapping
+                         * fragment past the requested prefix still gates tiling. */
                         let footprint = Footprint::of(cmd).filter(|_| g.render_live.is_some());
                         let mut hazards = [None; RENDER_PAIRS_MAX];
                         if let (Some(f), Some(live)) = (footprint.as_ref(), g.render_live.as_ref())
@@ -10526,10 +11059,19 @@ impl Queue {
                                     rend_slot.retired_lockless(),
                                     stamp_val,
                                 );
-                                if other_fs_kick.is_some() {
+                                if other_busy {
                                     hazards[other_pair] = self
-                                        .render_overlap(&g, f, Some(other_pair))
-                                        .map(|(_, fs_kick)| fs_kick);
+                                        .render_overlap(&g, f, Some(other_pair), 0)
+                                        .map(|(_, kick, _)| kick);
+                                }
+                            } else if other_busy {
+                                if let Some(target) = cross_pair_prior(cmd, true) {
+                                    let overlap = self
+                                        .render_overlap(&g, f, Some(other_pair), target)
+                                        .map(|(_, kick, _)| kick);
+                                    other_fs_kick = g.render_log.render_wait(
+                                        target, other_pair, other_fs_kick, overlap,
+                                    );
                                 }
                             }
                         }
@@ -10951,13 +11493,13 @@ impl Queue {
                         let mut ta_deps_len = 0usize;
                         let prior_render = cmd.render.ta_prior_render != 0
                             || (is_m5 && cmd.render.frag_prior_render != 0);
+                        /* Exact render prefixes only narrow the other pair's wait.
+                         * Keep this pair's class-2 TA wait on its newest fragment. */
                         if ordinal > 0 && prior_render {
                             ta_deps[ta_deps_len] = (sr.fs_qid, prev_ts, 2u64);
                             ta_deps_len += 1;
                         }
-                        /* A barrier on earlier renders covers those on the queue's other pair
-                         * too: their newest still in flight (stock `render_prefix`,
-                         * g17/runtime/render/dependencies.rs:9-50), waited for the same way. */
+                        /* The other pair waits through the requested prefix and any later overlap. */
                         if let (true, Some((oqid, ots))) = (prior_render, other_fs_kick) {
                             ta_deps[ta_deps_len] = (oqid, ots, 2u64);
                             ta_deps_len += 1;
@@ -11243,6 +11785,9 @@ impl Queue {
                              * `host_only_render_kicks: false`). */
                             let configure = sr.registered != Some(prio);
                             let host_only_done = if m5_pair_busy && !configure && !g17d {
+                                /* A host-only advance rings no doorbell: one held back for
+                                 * earlier work rings before it, as it did before this kick. */
+                                db.flush();
                                 // SAFETY: `fs_support.cpu` & `ta_support.cpu` + `SKSM_SUPPORT_STAMP_OFF` are valid cells.
                                 let (fs_sp, ta_sp) = unsafe {
                                     (
@@ -11289,9 +11834,22 @@ impl Queue {
                                     false,
                                 );
                                 self.fw.note_m5_submission_history(2);
-                                self.fw.published_or_lost(
-                                    self.fw.ring_sksm_mailbox_doorbell(2, prio),
-                                    "render doorbell refused",
+                                /* Everything above is published. The doorbell waits for the
+                                 * batch's next command, render or compute, while firmware runs
+                                 * both of this pair's stages. Otherwise it, and any held
+                                 * back before it, rings now. */
+                                db.publish(
+                                    DoorbellKey {
+                                        compute: false,
+                                        dm: 2,
+                                        prio,
+                                    },
+                                    may_defer_doorbell(
+                                        is_m5 && !stamp_prep.has_stale_timestamps(),
+                                        rend_busy && m5_pair_busy,
+                                        cmds.get(ci + 1),
+                                        drained,
+                                    ),
                                 );
                             }
                         }
@@ -11324,6 +11882,7 @@ impl Queue {
                                 footprint.map(|footprint| LiveRender {
                                     stamp: stamp_val,
                                     seq,
+                                    ord: cmd.rseq,
                                     fs_kick: (fs_qid_rec, kick_ts),
                                     footprint,
                                 });
@@ -11395,6 +11954,13 @@ impl Queue {
                     }
                 }
             }
+            /* The last command of a batch with more to read holds back no doorbell
+             * (`may_defer_doorbell`); one a command left pending without its own rings here,
+             * before the ring is read again. The kick's last batch keeps its last command's
+             * doorbell for after the queue's lock (`unlock_then_ring`). */
+            if !drained {
+                db.flush();
+            }
 
             /* The batch's last command was kept: as at the top of the loop. */
             if let Some(b) = blocked.take() {
@@ -11402,6 +11968,7 @@ impl Queue {
                     blocked = Some(b);
                     return Err(EAGAIN);
                 }
+                db.flush();
                 self.plan_blocked(&mut plan, &mut g, &cmds, b, &mut kick_index)?;
             }
 
@@ -11418,6 +11985,13 @@ impl Queue {
                 return Ok(());
             }
         })();
+        /* Whatever else ended the batch (blocked, EAGAIN, an error), a doorbell held back rings
+         * now, before anything waits on its work or the backlog worker takes the rest. A kick
+         * that published all it read rings its last doorbell once the lock is dropped below
+         * (`unlock_then_ring`), with nothing that waits or allocates before. */
+        if res.is_err() || !plan.is_empty() {
+            db.flush();
+        }
         /* The KICK's commands are all published: their last WorkNodes go back once they
          * completed. */
         drop(render_wn);
@@ -11473,6 +12047,7 @@ impl Queue {
                  * at their publication. */
                 kept = Some(self.keep_parts(&mut g, plan, KVec::new(), KVec::new(), fw_waits, out));
             } else if head.is_none() && res.is_ok() && fw_waits.untaken() {
+                db.flush();
                 /* A KICK that published no command: its outputs still come after its
                  * in-fences. */
                 let mut plan = KeepPlan::new([true; LANES]);
@@ -11509,7 +12084,7 @@ impl Queue {
                     }
                 }
                 g.part_ended(&h);
-                drop(g);
+                unlock_then_ring(g, &mut db);
                 if last_fence.is_some() {
                     self.fw.arm_progress_watchdog();
                 }
@@ -11525,7 +12100,7 @@ impl Queue {
             && kick_index == 1
             && outputs.len != 0
             && g.wait_burst.note(shim::timer_ns());
-        drop(g);
+        unlock_then_ring(g, &mut db);
         if let Some(kept) = kept {
             return self.kept_outputs(kept, resumed || last_fence.is_some(), outputs, out);
         }
@@ -11834,9 +12409,25 @@ impl Queue {
         let mut seqs = KVec::with_capacity(n, GFP_KERNEL)?;
         let fence = out.fence.take().ok_or(ENOMEM)?.defer();
         /* Another queue's kick of the VM that waits for this one does so in firmware once it is
-         * published (`publication_waits`). */
+         * published (`publication_waits`). The backlog is named by the context of the queue's
+         * fences (`self.failed`'s, of its own stamp slot: never another queue's, never 0). */
         if self.spec.firmware_cross_waits() {
-            shim::out_keep(&fence, self.vm.id);
+            g.kept_seq += 1;
+            shim::out_keep(
+                &fence,
+                self.vm.id,
+                /* Independent lanes can publish out of order. Only combine
+                 * unresolved leaves whose publication follows the same FIFO. */
+                if n == 1 {
+                    let context = shim::fence_context_seqno(self.failed.raw()).0;
+                    context
+                        .checked_mul(2)
+                        .map_or(0, |id| id + plan.parts[0].lane as u64)
+                } else {
+                    0
+                },
+                g.kept_seq,
+            );
         }
         let was_idle: [bool; LANES] =
             core::array::from_fn(|l| g.backlog.get(l).is_none_or(Fifo::is_empty));
@@ -12354,6 +12945,28 @@ impl Queue {
         pending
     }
 
+    /// The newest command of each compute channel of `g`, the primary's first, whose timestamps
+    /// the host has not written (`StampSlot::host_timestamps_writer`).
+    fn compute_ts_writers_of(&self, g: &QueueInner) -> [Option<Fence>; COMPUTE_CHANNELS_MAX] {
+        let mut writers = [const { None }; COMPUTE_CHANNELS_MAX];
+        writers[0] = self.stamp_slot.host_timestamps_writer();
+        for (w, sib) in writers[1..].iter_mut().zip(g.sksm_siblings.iter()) {
+            *w = sib.slot.host_timestamps_writer();
+        }
+        writers
+    }
+
+    /// The newest render of each SKSM render pair of `g`, the queue's own first, whose
+    /// timestamps the host has not written (`StampSlot::host_timestamps_writer`).
+    fn render_ts_writers_of(&self, g: &QueueInner) -> [Option<Fence>; RENDER_PAIRS_MAX] {
+        [
+            self.render_stamp_slot.host_timestamps_writer(),
+            g.render_sibling
+                .as_ref()
+                .and_then(|sib| sib.slot.host_timestamps_writer()),
+        ]
+    }
+
     /// The newest pending render of each render pair of `g`, the queue's own first.
     fn render_pending_of(&self, g: &QueueInner) -> [Option<Fence>; RENDER_PAIRS_MAX] {
         let mut pending = [const { None }; RENDER_PAIRS_MAX];
@@ -12369,14 +12982,16 @@ impl Queue {
         pending
     }
 
-    /// The newest render in flight of `g` that `footprint` overlaps, on `pair` or on either pair
-    /// (`None`), as its pair and fragment kick (`render_join`).
+    /// The newest render in flight of `g` with a queue ordinal past `after` (`cross_pair_prior`)
+    /// that `footprint` overlaps, on `pair` or on either pair (`None`), as its pair, fragment
+    /// kick and ordinal (`render_join`).
     fn render_overlap(
         &self,
         g: &QueueInner,
         footprint: &Footprint,
         pair: Option<usize>,
-    ) -> Option<(usize, (u32, u64))> {
+        after: u64,
+    ) -> Option<(usize, (u32, u64), u64)> {
         let live = g.render_live.as_ref()?;
         let per_pair = live.len() / RENDER_PAIRS_MAX;
         let retired = [
@@ -12388,7 +13003,11 @@ impl Queue {
         let entries = live.iter().enumerate().filter_map(|(i, e)| {
             let p = i / per_pair;
             e.as_ref()
-                .filter(|e| pair.is_none_or(|want| want == p) && e.stamp > retired[p])
+                .filter(|e| {
+                    pair.is_none_or(|want| want == p)
+                        && e.stamp > retired[p]
+                        && uncovered(e.ord, after)
+                })
                 .map(|e| (p, e))
         });
         let join = render_join(
@@ -12398,7 +13017,7 @@ impl Queue {
         entries
             .filter(|(p, e)| *p == join && footprint.overlaps(&e.footprint))
             .max_by_key(|(_, e)| e.seq)
-            .map(|(p, e)| (p, e.fs_kick))
+            .map(|(p, e)| (p, e.fs_kick, e.ord))
     }
 
     /// Whether render pair `pair` of `g` has renders in flight.
