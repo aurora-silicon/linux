@@ -78,20 +78,31 @@ struct gp100_volt {
 	bool sor_uncertain;
 };
 
+/* Masking a failed read turns it into a plausible full-scale count. */
+static int
+gp100_volt_read_therm_pwm(struct nvkm_device *device, u32 reg)
+{
+	u32 value = nvkm_rd32(device, reg);
+
+	if (value == ~0U)
+		return -EIO;
+	return value & GP100_THERM_VID_PWM_MASK;
+}
+
 static int
 gp100_volt_read_therm_uv(struct gp100_volt *volt)
 {
 	struct nvkm_device *device = volt->base.subdev.device;
-	u32 period, duty;
+	int period, duty;
 	s64 uv;
 
-	period = nvkm_rd32(device, GP100_THERM_VID0_PWM_PERIOD) &
-		 GP100_THERM_VID_PWM_MASK;
-	if (!period)
-		return -ENODEV;
+	period = gp100_volt_read_therm_pwm(device, GP100_THERM_VID0_PWM_PERIOD);
+	if (period <= 0)
+		return period ?: -ENODEV;
 
-	duty = nvkm_rd32(device, GP100_THERM_VID0_PWM_DUTY) &
-	       GP100_THERM_VID_PWM_MASK;
+	duty = gp100_volt_read_therm_pwm(device, GP100_THERM_VID0_PWM_DUTY);
+	if (duty < 0)
+		return duty;
 	if (duty > period)
 		return -EINVAL;
 
@@ -592,10 +603,10 @@ gp100_volt_program(struct nvkm_volt *base, u32 uv, u32 gpc_khz)
 		goto out;
 	}
 
-	period = nvkm_rd32(device, GP100_THERM_VID0_PWM_PERIOD) &
-		 GP100_THERM_VID_PWM_MASK;
-	if (!period)
-		period = volt->period;
+	ret = gp100_volt_read_therm_pwm(device, GP100_THERM_VID0_PWM_PERIOD);
+	if (ret < 0)
+		goto out;
+	period = ret ?: volt->period;
 	if (!period) {
 		ret = -ENODEV;
 		goto out;
@@ -607,10 +618,15 @@ gp100_volt_program(struct nvkm_volt *base, u32 uv, u32 gpc_khz)
 
 	nvkm_wr32(device, GP100_THERM_VID0_PWM_DUTY,
 		  GP100_THERM_VID_PWM_TRIGGER | duty);
-	(void)nvkm_rd32(device, GP100_THERM_VID0_PWM_DUTY);
+	ret = gp100_volt_read_therm_pwm(device, GP100_THERM_VID0_PWM_DUTY);
 
-	if (volt->psv.settle_us)
+	if (volt->psv.settle_us) {
 		udelay(min_t(u32, volt->psv.settle_us, 2000));
+		/* The posted write may still show the old duty before settling. */
+		if (ret >= 0 && ret != duty)
+			ret = gp100_volt_read_therm_pwm(device, GP100_THERM_VID0_PWM_DUTY);
+	}
+	ret = ret == duty ? 0 : -EIO;
 
 out:
 	mutex_unlock(&volt->lock);
@@ -677,7 +693,7 @@ gp100_volt_sor_in_use(struct nvkm_device *device, u8 sor_idx)
 	for (g = 0; g < GP100_GPIO_MAX_LINES; g++) {
 		u32 cntl = nvkm_rd32(device, GP100_GPIO_OUTPUT_CNTL(g));
 
-		if ((cntl & GP100_GPIO_OUTPUT_CNTL_SEL_MASK) == sel)
+		if (cntl == ~0U || (cntl & GP100_GPIO_OUTPUT_CNTL_SEL_MASK) == sel)
 			return true;
 	}
 
@@ -692,7 +708,7 @@ gp100_volt_probe_sor_pwm(struct gp100_volt *volt, u32 min_uv, u32 max_uv)
 	struct nvkm_bios *bios = device->bios;
 	struct dcb_gpio_func func;
 	u8 ver, len;
-	u32 xtal_hz, sor_period, duty, boot_gpio, probe_rb, sor_mask;
+	u32 xtal_hz, sor_period, duty, boot_gpio, probe_rb, restore_rb, sor_mask;
 	int sor;
 
 	if (!bios || !device->crystal || !volt->psv.freq_hz)
@@ -737,7 +753,10 @@ gp100_volt_probe_sor_pwm(struct gp100_volt *volt, u32 min_uv, u32 max_uv)
 	probe_rb = nvkm_rd32(device, GP100_GPIO_OUTPUT_CNTL(func.line));
 	nvkm_wr32(device, GP100_GPIO_OUTPUT_CNTL(func.line),
 		  boot_gpio & ~GP100_GPIO_OUTPUT_CNTL_IN);
-	(void)nvkm_rd32(device, GP100_GPIO_OUTPUT_CNTL(func.line));
+	restore_rb = nvkm_rd32(device, GP100_GPIO_OUTPUT_CNTL(func.line));
+	if (probe_rb == ~0U || restore_rb == ~0U ||
+	    ((restore_rb ^ boot_gpio) & GP100_GPIO_OUTPUT_CNTL_OUT))
+		return false;
 	if ((probe_rb & GP100_GPIO_OUTPUT_CNTL_OUT) !=
 	    ((boot_gpio ^ GP100_GPIO_OUTPUT_CNTL_OUT) &
 	     GP100_GPIO_OUTPUT_CNTL_OUT))
@@ -777,17 +796,16 @@ gp100_volt_oneinit(struct nvkm_volt *base)
 {
 	struct gp100_volt *volt = gp100_volt(base);
 	struct nvkm_device *device = base->subdev.device;
-	u32 period, plm, min_uv, max_uv, duty, live_uv;
+	u32 plm, min_uv, max_uv, duty, live_uv;
 	bool bounds_ok;
-	int boot_uv;
+	int period, boot_uv;
 
 	mutex_lock(&volt->lock);
 
-	period = nvkm_rd32(device, GP100_THERM_VID0_PWM_PERIOD) &
-		 GP100_THERM_VID_PWM_MASK;
+	period = gp100_volt_read_therm_pwm(device, GP100_THERM_VID0_PWM_PERIOD);
 	if (!period && volt->psv.freq_hz)
 		period = GP100_VOLT_XTAL4X_HZ / volt->psv.freq_hz;
-	volt->period = period;
+	volt->period = max(period, 0);
 
 	boot_uv = gp100_volt_read_therm_uv(volt);
 	if (boot_uv > 0)
@@ -809,7 +827,11 @@ gp100_volt_oneinit(struct nvkm_volt *base)
 		bounds_ok = false;
 	}
 
+	/* A lost PLM read looks writable. Do not probe a fallback either. */
 	plm = nvkm_rd32(device, GP100_THERM_VID0_PLM);
+	if (period < 0 || boot_uv == -EIO || plm == ~0U)
+		bounds_ok = false;
+
 	volt->mode = GP100_VOLT_MODE_RO;
 	volt->writable = false;
 

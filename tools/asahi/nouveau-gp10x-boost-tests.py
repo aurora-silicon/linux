@@ -177,6 +177,10 @@ static bool reject_div, reject_duty, pending;
 static void nvkm_wr32(struct nvkm_device *dev, u32 reg, u32 value)
 {
 	switch (reg) {
+	case GP100_THERM_VID0_PWM_DUTY:
+		if (!reject_therm)
+			therm_duty = value;
+		return;
 	case GP100_GPIO_OUTPUT_CNTL(0):
 		gpio_ctl = value;
 		return;
@@ -212,6 +216,10 @@ static void nvkm_wr32(struct nvkm_device *dev, u32 reg, u32 value)
 static u32 nvkm_rd32(struct nvkm_device *dev, u32 reg)
 {
 	switch (reg) {
+	case GP100_THERM_VID0_PWM_PERIOD:
+		return therm_period;
+	case GP100_THERM_VID0_PWM_DUTY:
+		return lost_therm ? ~0U : therm_duty;
 	case GP100_GPIO_OUTPUT_CNTL(0):
 		return gpio_fault ? gpio_fault : gpio_ctl;
 	case GP100_GPCPLL_CFG:
@@ -322,7 +330,7 @@ struct gp100_volt {
 	u8 sor_idx, gpio_line;
 	u32 boot_gpio_cntl;
 	bool sor_active, mux_uncertain, sor_uncertain;
-	int native_uv, after_ramp_uv, ramp_error;
+	int after_ramp_uv, ramp_error;
 	bool writable;
 };
 #define gp100_volt(v) ((struct gp100_volt *)(v))
@@ -400,16 +408,21 @@ static int nvkm_volt_get(struct nvkm_volt *v)
 		v->uv = 1000000;
 	return v->reads == v->fail_read ? -EIO : v->uv;
 }
-static int gp100_volt_read_therm_uv(struct gp100_volt *v)
+static u32 therm_period, therm_duty;
+static bool reject_therm, lost_therm;
+
+static void set_native_uv(int uv)
 {
-	return v->native_uv;
+	/* One microvolt per count for the native-to-SOR handback tests. */
+	therm_period = uv > 0 ? 600000 : 0;
+	therm_duty = uv > 0 ? uv - 400000 : 0;
 }
 static int gp100_volt_sor_ramp_locked(struct gp100_volt *v, u32 duty)
 {
 	if (v->ramp_error)
 		return v->ramp_error;
 	v->sor_duty = duty;
-	v->native_uv = v->after_ramp_uv;
+	set_native_uv(v->after_ramp_uv);
 	return 0;
 }
 static u32 fake_rel_uv;
@@ -630,6 +643,36 @@ static void test_pwm_limit(void)
 	assert(!gp100_volt_live_limit(&v, planned, 0, &limit) && !limit);
 }
 
+static void test_native_pwm_reads(void)
+{
+	struct nvkm_device dev = {};
+	struct gp100_volt v = {
+		.base = { .subdev.device = &dev, .min_uv = 700000, .max_uv = 1000000 },
+		.psv = { .base_uv = 400000, .scale_uv = 600000, .rel_vfe_idx = 0xff },
+		.period = 30, .mode = GP100_VOLT_MODE_THERM_PWM, .writable = true,
+	};
+
+	therm_period = ~0U;
+	therm_duty = 18;
+	assert(gp100_volt_get(&v.base) == -EIO);
+	assert(gp100_volt_program(&v.base, 900000, 0) == -EIO);
+	assert(therm_duty == 18);
+	lost_therm = true;
+	assert(gp100_volt_get(&v.base) == -EIO);
+	therm_period = v.period;
+	assert(gp100_volt_get(&v.base) == -EIO);
+	assert(gp100_volt_program(&v.base, 900000, 0) == -EIO);
+	lost_therm = false;
+
+	/* The trigger bit by itself is valid. A rejected duty is not. */
+	assert(gp100_volt_get(&v.base) == 900000);
+	reject_therm = true;
+	assert(gp100_volt_program(&v.base, 800000, 0) == -EIO);
+	reject_therm = false;
+	assert(!gp100_volt_program(&v.base, 800000, 0));
+	assert(gp100_volt_get(&v.base) == 800000);
+}
+
 static void test_voltage_mux(void)
 {
 	struct nvkm_device dev = {};
@@ -637,13 +680,14 @@ static void test_voltage_mux(void)
 		.base = { .subdev.device = &dev, .min_uv = 700000 },
 		.psv = { .base_uv = 400000, .scale_uv = 600000 },
 		.boot_gpio_cntl = GP100_GPIO_OUTPUT_CNTL_OUT_EN | GP100_GPIO_SEL_VID_PWM,
-		.sor_period = 30, .boot_uv = 760000, .native_uv = 760000,
+		.sor_period = 30, .boot_uv = 760000,
 	};
 	u32 sor = GP100_GPIO_OUTPUT_CNTL_OUT_EN | GP100_GPIO_SEL_SOR_PWM(0);
 	u32 faults[] = { ~0U, sor ^ GP100_GPIO_OUTPUT_CNTL_OUT_EN,
 			 sor | GP100_GPIO_OUTPUT_CNTL_INV, sor + 1 };
 
 	/* The GPIO write landed. Never shut off the live PWM on read failure. */
+	set_native_uv(v.boot_uv);
 	pwm_div = pwm_ctl = 0;
 	gpio_fault = ~0U;
 	assert(gp100_volt_set_sor_locked(&v, 900000, 950000) == -EIO);
@@ -665,27 +709,28 @@ static void test_voltage_mux(void)
 	assert(gp100_volt_sor_restore_boot_locked(&v, 950000) == -EIO);
 	assert(gpio_ctl == v.boot_gpio_cntl && v.mux_uncertain);
 	gpio_fault = 0;
-	v.native_uv = 750000;
+	set_native_uv(750000);
 	assert(gp100_volt_get(&v.base) == 750000 && !v.sor_active);
 	assert(!v.mux_uncertain);
 }
 
 static void test_native_pwm_return(void)
 {
+	struct nvkm_device dev = {};
 	struct gp100_volt v = {
-		.base.min_uv = 700000,
+		.base = { .subdev.device = &dev, .min_uv = 700000 },
 		.psv = { .base_uv = 400000, .scale_uv = 600000 },
 		.sor_period = 30, .sor_duty = 27, .boot_uv = 750000,
 	};
 
 	for (int i = -1; i <= 1; i++) {
-		v.native_uv = i ? (int)v.boot_uv + i : -ENODEV;
+		set_native_uv(i ? (int)v.boot_uv + i : -ENODEV);
 		assert(gp100_volt_sor_prepare_boot_locked(&v, 940000) == -ERANGE);
 		assert(v.sor_duty == 27);
 	}
 
 	/* The first SOR step covering 750 mV is 760 mV. */
-	v.native_uv = v.boot_uv;
+	set_native_uv(v.boot_uv);
 	assert(gp100_volt_sor_prepare_boot_locked(&v, 759999) == -ERANGE);
 	assert(v.sor_duty == 27);
 	v.ramp_error = -ETIMEDOUT;
@@ -696,7 +741,8 @@ static void test_native_pwm_return(void)
 	assert(v.sor_duty == 18);
 
 	v.sor_duty = 27;
-	v.native_uv = v.after_ramp_uv = v.boot_uv;
+	set_native_uv(v.boot_uv);
+	v.after_ramp_uv = v.boot_uv;
 	assert(!gp100_volt_sor_prepare_boot_locked(&v, 760000));
 	assert(v.sor_duty == 18);
 }
@@ -2167,6 +2213,7 @@ int main(void)
 	test_guard_live_curve();
 	test_guard_voltage_loss();
 	test_pwm_limit();
+	test_native_pwm_reads();
 	test_voltage_mux();
 	test_native_pwm_return();
 	test_sor_pwm_completion();
@@ -2254,7 +2301,7 @@ def main():
     volt_c = clk_c.parent.parent / "volt/gp100.c"
     sor_defs = [line for line in volt_c.read_text().splitlines()
                 if line.startswith(("#define GP100_PDISP_SOR_PWM_", "#define GP100_SOR_PWM_POLL_US",
-                                    "#define GP100_GPIO_"))]
+                                    "#define GP100_GPIO_", "#define GP100_THERM_VID"))]
     funcs = "\n".join([
         extract_func(clk_c, "gp100_clk_lowest_opp_khz(u32 sppll0_khz)\n"),
         extract_func(clk_c, "gp100_clk_therm_hyst_c("),
@@ -2269,6 +2316,8 @@ def main():
         plans, GUARD_MOCKS, *sor_defs,
         source[source.index("#define GP100_PLL_CFG_ENABLE"):source.index("#define GP100_TRIM_GPC_BCAST_PLM")],
         SOR_MOCKS,
+        extract_func(volt_c, "gp100_volt_read_therm_pwm("),
+        extract_func(volt_c, "gp100_volt_read_therm_uv("),
         extract_func(volt_c, "gp100_volt_read_sor_uv("),
         extract_func(volt_c, "gp100_volt_mux_matches("),
         extract_func(volt_c, "gp100_volt_sync_mux_locked("),
@@ -2286,6 +2335,7 @@ def main():
         extract_func(clk_c.parent.parent / "volt/gp100.c", "gp100_volt_sor_prepare_boot_locked("),
         extract_func(volt_c, "gp100_volt_sor_restore_boot_locked("),
         extract_func(volt_c, "gp100_volt_set_sor_locked("),
+        extract_func(volt_c, "gp100_volt_program("),
         extract_func(clk_c, "gp100_clk_refine_uv("),
         extract_func(clk_c.parent.parent / "bios/vfe.c", "nvbios_vfe_gpc_min_uv("),
         extract_func(clk_c, "gp100_clk_required_uv("),
