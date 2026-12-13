@@ -1667,9 +1667,11 @@ impl Firmware {
     /// immediately when a base or PB allocator slot has been permanently quarantined.
     pub(crate) fn sync_quarantine_hints(&self) {
         if let Some(shared) = &self.engine.shared {
-            shared
-                .base_compute_quarantined
-                .store(self.slots.base_compute_quarantined(), Ordering::Release);
+            shared.base_compute_quarantined.store(
+                self.slots.base_compute_quarantined()
+                    || (self.slots.abandoned_compute_pipes() & !1u32) != 0,
+                Ordering::Release,
+            );
             shared
                 .quarantined_compute_mask
                 .store(self.slots.quarantined_compute_mask(), Ordering::Release);
@@ -1730,7 +1732,11 @@ impl Firmware {
             }
         }
         if receipt.owner_retired() {
-            let releases = (self.slots.stats.pass_releases, self.pools.stats.released);
+            let releases = (
+                self.slots.stats.pass_releases,
+                self.slots.stats.compute_releases,
+                self.pools.stats.released,
+            );
             if let Err(error) = self.slots.retire(&mut f.claims) {
                 self.slots.quarantine(&mut f.claims);
                 self.sync_quarantine_hints();
@@ -1813,8 +1819,13 @@ impl Firmware {
                 core::mem::forget(f);
                 return;
             }
-            if (self.slots.stats.pass_releases, self.pools.stats.released) != releases {
-                // Pass or allocator slots a passed abort left came back.
+            if (
+                self.slots.stats.pass_releases,
+                self.slots.stats.compute_releases,
+                self.pools.stats.released,
+            ) != releases
+            {
+                // Compute units, pass slots or allocator slots a passed abort left came back.
                 self.sync_quarantine_hints();
             }
             if result.is_err() {
@@ -2510,8 +2521,11 @@ impl StatsSnapshot {
         )?;
         writeln!(
             f,
-            "recovery_receipts: affected_full {} aborted {} pass_releases {}",
-            self.affected_full_receipts, self.aborted_receipts, slots.pass_releases
+            "recovery_receipts: affected_full {} aborted {} pass_releases {} compute_releases {}",
+            self.affected_full_receipts,
+            self.aborted_receipts,
+            slots.pass_releases,
+            slots.compute_releases
         )?;
         for (name, owners) in ["compute", "render"].into_iter().zip(self.owners) {
             writeln!(

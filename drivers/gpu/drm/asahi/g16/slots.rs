@@ -926,9 +926,10 @@ pub(crate) struct SlotStats {
     pub(crate) uma_rebuilds: u64,
     pub(crate) uma_reseeds: u64,
     pub(crate) uma_invalidations: u64,
-    /// Render pass slots abandoned by a passed abort and released by a later retirement
-    /// ([`Slots::abandon`]).
+    /// Render pass slots and compute units abandoned by a passed abort and released by a later
+    /// retirement ([`Slots::abandon`]).
     pub(crate) pass_releases: u64,
+    pub(crate) compute_releases: u64,
 }
 
 /// Displacement ledger and VM leases of the compute units (see [`Slots`]).
@@ -1204,6 +1205,11 @@ impl ScrubQueue {
     }
 }
 
+/// Claimable compute units kept idle while compute is in flight, so that a recovery abandoning
+/// every in-flight compute unit still leaves one to claim for the compute that releases them
+/// ([`Lifetime::admits`]).
+const COMPUTE_RESERVE: u32 = 1;
+
 /// Render pass slots kept idle while renders are in flight, so that a recovery abandoning all
 /// of them still leaves one to claim for the render that releases them
 /// ([`Lifetime::admits`]).
@@ -1256,7 +1262,7 @@ impl Slots {
             scrub: Arc::new(ScrubState::new(), GFP_KERNEL)?,
             compute: KBox::init(
                 init!(ComputeOwners {
-                    lifetime: Lifetime::new(true),
+                    lifetime: Lifetime::new(true).reserve(COMPUTE_RESERVE),
                     owner: [const { None }; sizes::COMPUTE_UNITS],
                     pending_retarget: [None; sizes::COMPUTE_UNITS],
                     pending_owner: [const { None }; sizes::COMPUTE_UNITS],
@@ -1357,6 +1363,11 @@ impl Slots {
             .lifetime
             .any_quarantined_within(super::resources::BASE_COMPUTE_UNITS)
     }
+    /// Bitmask of compute pipes (`0..COMPUTE_PIPES`) holding abandoned compute units awaiting
+    /// release by a later clean retirement on the same pipe.
+    pub(crate) fn abandoned_compute_pipes(&self) -> u32 {
+        self.compute.lifetime.abandoned_pipes()
+    }
     /// Bitmask of permanently quarantined render pass slots (`0..RENDER_SLOTS`).
     pub(crate) fn quarantined_render_mask(&self) -> u64 {
         self.render.lifetime.quarantined_mask()
@@ -1371,6 +1382,9 @@ impl Slots {
     }
     /// Whether any compute unit in `mask` can be claimed now.
     pub(crate) fn compute_available_in_mask(&self, mask: u64) -> bool {
+        if !self.compute.lifetime.admits(0) {
+            return false;
+        }
         let mut rem = mask;
         while rem != 0 {
             let k = rem.trailing_zeros() as usize;
@@ -1739,7 +1753,7 @@ impl Slots {
         vm_id: Option<u64>,
         pipe: usize,
     ) -> Result<Option<usize>> {
-        if f.slot_count as usize >= f.slot.len() {
+        if f.slot_count as usize >= f.slot.len() || !self.compute.lifetime.admits(0) {
             return Ok(None);
         }
         // Prefer a warm unit already owned by `vm_id` (`!scrub_full`), then an unowned unit,
@@ -2582,6 +2596,7 @@ impl Slots {
                 }
             }
         }
+        let compute_released = c.take_released();
         let released = p.take_released();
         self.compute.lifetime = c;
         self.render.lifetime = p;
@@ -2612,6 +2627,26 @@ impl Slots {
                 self.render.scrub_full[k] = false;
             }
         }
+        // Abandoned compute units this retirement released on the same pipe: the aborted owners'
+        // leases become the last owners, as their retirement would have made them. They stay due
+        // a full scrub and a full work write (`owner_uma_slot` unset).
+        let mut mask = compute_released;
+        while mask != 0 {
+            let k = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if k < sizes::COMPUTE_UNITS {
+                self.compute.owner[k] = self.compute.pending_owner[k].take();
+                self.compute.arena[k] = self.compute.pending_arena[k].take();
+                self.compute.pending_uma[k] = None;
+                self.compute.pending_uma_slot[k] = sizes::COMPUTE_UMA_SLOTS;
+                self.compute.pending_shared_uma[k] = None;
+                self.compute.owner_uma_slot[k] = sizes::COMPUTE_UMA_SLOTS;
+            }
+        }
+        self.stats.compute_releases = self
+            .stats
+            .compute_releases
+            .saturating_add(compute_released.count_ones().into());
         // Abandoned pass slots this retirement released: the aborted owners' leases become the
         // last owners, as their retirement would have made them. They stay due a full scrub.
         let mut mask = released;
@@ -2638,20 +2673,23 @@ impl Slots {
     pub(crate) fn quarantine(&mut self, f: &mut Claims) {
         self.hold(f, false);
     }
-    /// A passed abort: the firmware will not run the flight again. Its compute units stay
-    /// quarantined; its render pass slots are abandoned until a render published after this
-    /// retires ([`Lifetime::abandon`]), which proves the TA and FS engines moved past them as
-    /// it proves a retired owner displaced. Until then they count as quarantined.
+    /// A passed abort: the firmware will not run the flight again. Its compute units and render
+    /// pass slots are abandoned until a later clean retirement on the same compute pipe (or any
+    /// render pair) displaces them ([`Lifetime::abandon`]). Until then they count as quarantined.
     pub(crate) fn abandon(&mut self, f: &mut Claims) {
         self.hold(f, true);
     }
-    fn hold(&mut self, f: &mut Claims, abandon_passes: bool) {
+    fn hold(&mut self, f: &mut Claims, abandon: bool) {
         // The aborted manager stays quarantined with its slot; no other rebuild trusts a seed.
         if f.uma_rec != NO_UMA_RECORD {
             self.distrust_compute_uma_seeds();
         }
         for &k in &f.slot[..f.slot_count as usize] {
-            self.compute.lifetime.quarantine(k as usize);
+            if abandon {
+                self.compute.lifetime.abandon(k as usize);
+            } else {
+                self.compute.lifetime.quarantine(k as usize);
+            }
             let slot = self.compute.pending_uma_slot[k as usize];
             if slot < sizes::COMPUTE_UMA_SLOTS {
                 self.compute.uma_quarantined |= 1u32 << slot;
@@ -2669,7 +2707,7 @@ impl Slots {
         while mask != 0 {
             let k = mask.trailing_zeros() as usize;
             mask &= mask - 1;
-            if abandon_passes {
+            if abandon {
                 self.render.lifetime.abandon(k);
             } else {
                 self.render.lifetime.quarantine(k);

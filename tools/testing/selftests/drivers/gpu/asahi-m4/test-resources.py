@@ -2094,6 +2094,65 @@ pub mod g16 {
         assert!(s.render_needs_full_work(k));
     }
 
+    #[test]fn abandoned_compute_units_return_after_a_later_compute_retires(){
+        let mut o=Objects::new();let mut s=Slots::new().unwrap();
+        let a=vm(1);let b=vm(2);
+        let factory=g16::object::Factory;
+        let (bind_a, live_a, _) = g16::vm::test_live_token();
+        let (bind_b, live_b, _) = g16::vm::test_live_token();
+        let uma_a=g16::resources::SharedComputeUma::new(&factory,&bind_a,&a.vm,&live_a,0,0,g16::hw::sizes::BASE_COMPUTE_SEEDS).unwrap();
+        let uma_b=g16::resources::SharedComputeUma::new(&factory,&bind_b,&b.vm,&live_b,1,0,g16::hw::sizes::BASE_COMPUTE_SEEDS).unwrap();
+        drop(bind_a);drop(bind_b);
+        let mut units_a=KVec::new();
+        let mut units_b=KVec::new();
+        for k in 0..g16::hw::sizes::COMPUTE_UNITS {
+            units_a.push(g16::slots::ComputeSlot::new(&mut o,&factory,k as u64,&crate::g16::object::test_unit_cmds(k as u64)).unwrap(),0).unwrap();
+            units_b.push(g16::slots::ComputeSlot::new(&mut o,&factory,k as u64,&crate::g16::object::test_unit_cmds(k as u64)).unwrap(),0).unwrap();
+        }
+        let prep_a=g16::resources::ComputeArena{compute:units_a,render:None,hw_slots:None,shared_uma:Some(uma_a)};
+        let prep_b=g16::resources::ComputeArena{compute:units_b,render:None,hw_slots:None,shared_uma:Some(uma_b)};
+        let mut live:Vec<Claims>=Vec::new();
+        let mut flight=0u64;
+        loop {
+            let mut c=Claims::new();
+            let Some(k)=s.claim_compute_for_pipe(&prep_a,&mut c,Some(a.id),0).unwrap() else { break; };
+            c.compute_pipe=0;
+            s.hold_vm(&c,&a).unwrap();
+            s.hold_arenas(&c,&prep_a);
+            s.publish(&mut c).unwrap();
+            flight|=1u64<<k;
+            live.push(c);
+        }
+        // COMPUTE_RESERVE = 1 leaves one fresh unit idle while 63 are published.
+        assert_eq!(s.compute_published(),(g16::hw::sizes::COMPUTE_UNITS-1) as u32);
+        for c in live.iter_mut() {
+            s.abandon(c);
+        }
+        let counts=s.lifetime_counts()[0];
+        assert_eq!((counts.abandoned,counts.fresh,counts.quarantined),((g16::hw::sizes::COMPUTE_UNITS-1) as u32,1,0));
+        assert_eq!(s.quarantined_compute_mask(),flight);
+        assert_eq!(s.abandoned_compute_pipes(),1);
+        assert!(!s.compute_exhausted_within(g16::hw::sizes::COMPUTE_UNITS));
+        // A clean compute on pipe 0 claims the reserved unit and releases all 63 abandoned units.
+        let mut c=Claims::new();
+        let k=s.claim_compute_for_pipe(&prep_b,&mut c,Some(b.id),0).unwrap().expect("reserved unit");
+        assert_eq!(flight & (1u64<<k), 0);
+        c.compute_pipe=0;
+        s.hold_vm(&c,&b).unwrap();
+        s.hold_arenas(&c,&prep_b);
+        s.publish(&mut c).unwrap();
+        assert!(!s.compute_available_in_mask(u64::MAX));
+        s.retire(&mut c).unwrap();
+        assert_eq!(s.stats.compute_releases,(g16::hw::sizes::COMPUTE_UNITS-1) as u64);
+        assert_eq!(s.quarantined_compute_mask(),0);
+        assert_eq!(s.abandoned_compute_pipes(),0);
+        let k_rel=flight.trailing_zeros() as usize;
+        let mut c2=Claims::new();
+        let k2=s.claim_compute_for_pipe(&prep_b,&mut c2,Some(b.id),0).unwrap().expect("released unit");
+        assert!(s.compute_needs_full_work(k2) || k2 != k_rel);
+        s.release(&mut c2);
+    }
+
     #[test]fn offlock_scrub_cleans_displaced_slot_and_skips_sync_scrub_on_same_vm_claim(){
         let mut o=Objects::new();let mut s=Slots::new().unwrap();let arena=arenas(&mut o);
         let render=sync::Arc::new(arena.render,0).unwrap();
@@ -2304,13 +2363,14 @@ pub mod g16 {
         assert_eq!(s.compute_published(),4);
         s.retire(&mut claims).unwrap();
         assert_eq!(s.compute_published(),0);
-        // Unit 3 (the newest retired) holds the displacement slot; 15 units remain free.
+        // Unit 3 (the newest retired) holds the displacement slot; COMPUTE_RESERVE = 1 keeps one
+        // available unit idle while compute is in flight, so a batch claims COMPUTE_UNITS - 2.
         assert_eq!(s.free_compute_in(hw::sizes::COMPUTE_UNITS),(hw::sizes::COMPUTE_UNITS-1) as u32);
-        // Claiming all remaining free units then releasing restores availability cleanly.
+        // Claiming all admitted units then releasing restores availability cleanly.
         let mut batch=Claims::new();
         while s.claim_compute_for(&prep,&mut batch,Some(a.id)).unwrap().is_some() {}
-        assert_eq!(batch.slot_count as usize,hw::sizes::COMPUTE_UNITS-1);
-        assert_eq!(s.free_compute_in(hw::sizes::COMPUTE_UNITS),0);
+        assert_eq!(batch.slot_count as usize,hw::sizes::COMPUTE_UNITS-2);
+        assert_eq!(s.free_compute_in(hw::sizes::COMPUTE_UNITS),1);
         s.release(&mut batch);
         assert_eq!(s.free_compute_in(hw::sizes::COMPUTE_UNITS),(hw::sizes::COMPUTE_UNITS-1) as u32);
     }
