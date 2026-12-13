@@ -2822,6 +2822,7 @@ F:	drivers/dma/apple-piodma.c
 F:	drivers/gpio/gpio-macsmc.c
 F:	drivers/hwmon/apple-aon-ptd-hwmon*.c
 F:	drivers/hwmon/macsmc-hwmon*.c
+F:	drivers/hwmon/macsmc-hwmon-test.dtso
 F:	drivers/pmdomain/apple/
 F:	drivers/pmdomain/apple/.kunitconfig.apple-pmp
 F:	drivers/pmdomain/apple/.kunitconfig.pmgr-pwrstate
@@ -2863,6 +2864,7 @@ F:	tools/asahi/isp-preview-flow-tests.py
 F:	tools/asahi/isp-preview-tests.py
 F:	tools/asahi/isp-privacy-owner-tests.py
 F:	tools/asahi/m3-uapi-*
+F:	tools/asahi/macsmc-session-tests.py
 F:	drivers/soc/apple/clpc.kunitconfig
 F:	tools/asahi/pmp-bootargs-tests.rs
 F:	drivers/spi/spi-apple-test.c
@@ -2888,6 +2890,7 @@ F:	include/linux/mfd/macsmc.h
 F:	include/linux/phy/apple-atc.h
 F:	include/linux/phy/apple-t6040-cio.h
 F:	include/linux/soc/apple/*
+F:	include/trace/events/macsmc_reboot.h
 F:	include/uapi/drm/asahi_drm.h
 F:	include/uapi/linux/apple-sep.h
 F:	net/bluetooth/brcm.c
