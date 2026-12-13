@@ -396,8 +396,6 @@ with no padding between each component. A group of 4 components are stored over
       - Cr\ :sub:`11[9:2]`
 
 
-.. _V4L2-PIX-FMT-NV12MT:
-.. _V4L2-PIX-FMT-NV12MT-16X16:
 .. _V4L2-PIX-FMT-P030:
 
 P030
@@ -426,6 +424,8 @@ DIV_ROUND_UP(width, 3) * 4; drivers may pad it further.
       - x\ Cr\ :sub:`02`\ Cb\ :sub:`02`\ Cr\ :sub:`01`
 
 
+.. _V4L2-PIX-FMT-NV12MT:
+.. _V4L2-PIX-FMT-NV12MT-16X16:
 .. _V4L2-PIX-FMT-NV12-4L4:
 .. _V4L2-PIX-FMT-NV12-16L16:
 .. _V4L2-PIX-FMT-NV12-32L32:
