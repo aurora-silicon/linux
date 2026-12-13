@@ -362,6 +362,15 @@ extern "C" {
         gpu_end: u64,
         fence: *mut bindings::dma_fence,
     );
+    fn aurora_trace_memory_refused(
+        bytes: u64,
+        used: u64,
+        kernel: u64,
+        limit: u64,
+        device: bool,
+        unreclaimable: bool,
+        transfer: bool,
+    );
 }
 
 pub(crate) struct PmGuard(*mut PmCtx);
@@ -2206,4 +2215,28 @@ extern "C" {
 pub(crate) fn pmp_floor_gpu_activity(busy: bool) {
     // SAFETY: stateless edge notification into Apple PMP memory floor driver (no-op if disabled).
     unsafe { aurora_shim_pmp_floor_gpu_activity(busy) };
+}
+
+#[inline]
+pub(crate) fn trace_memory_refused(
+    bytes: u64,
+    used: u64,
+    kernel: u64,
+    limit: u64,
+    device: bool,
+    unreclaimable: bool,
+    transfer: bool,
+) {
+    // SAFETY: static-key tracepoint helper with plain scalar arguments.
+    unsafe {
+        aurora_trace_memory_refused(
+            bytes,
+            used,
+            kernel,
+            limit,
+            device,
+            unreclaimable,
+            transfer,
+        );
+    }
 }
