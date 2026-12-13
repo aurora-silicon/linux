@@ -116,6 +116,14 @@ impl Governor {
     /// The engine published work; it stays busy until [`Governor::idle`].
     pub(crate) fn busy(&mut self, now: u64) {
         if self.busy_since.is_none() {
+            let idle_window = now.wrapping_sub(self.window_ns);
+            if self.busy_ns == 0 && self.demand == FLOOR && idle_window >= WINDOW_NS {
+                /* Close a stale empty idle window on burst entry so the incoming burst is
+                 * measured cleanly over `RAMP_WINDOW_NS` instead of diluted against a long
+                 * prior idle interval (drm/asahi 591257613d43). */
+                self.average = smooth(self.average, 0, idle_window);
+                self.window_ns = now;
+            }
             if let Some(idle_at) = self.idle_since.take() {
                 let gap = now.saturating_sub(idle_at);
                 if gap < BURST_GAP_NS {

@@ -14331,4 +14331,23 @@ mod tests {
         assert!(!vm::should_evict_abandoned_vm(true, false, true, 0));
         assert!(!vm::should_evict_abandoned_vm(true, true, false, 0));
     }
+
+    #[test]
+    fn test_classic_governor_fresh_window_after_long_idle() {
+        let mut g = power::Governor::new(8);
+        let t0 = 1_000_000_000u64;
+        assert_eq!(g.govern(t0, 8, false), power::FLOOR);
+        /* Idle for 200 ms after window close, then 20 x 200 us bursts over 5 ms (RAMP_WINDOW_NS).
+         * Without resetting the stale idle window on burst entry, 5 ms of busy time would dilute
+         * against 200 ms and stay stuck at FLOOR. */
+        let burst_start = t0 + 200_000_000;
+        let mut t = burst_start;
+        for _ in 0..20 {
+            g.busy(t);
+            g.idle(t + 200_000);
+            t += 250_000;
+        }
+        g.busy(t);
+        assert!(g.govern(t, 8, true) > power::FLOOR);
+    }
 }
