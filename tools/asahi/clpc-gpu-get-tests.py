@@ -42,6 +42,7 @@ PREFIX = r'''
 #include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -50,12 +51,37 @@ typedef uint32_t u32;
 
 #define EPROBE_DEFER 517
 #define DL_FLAG_AUTOREMOVE_CONSUMER 1u
+enum dl_dev_state {
+    DL_DEV_NO_DRIVER,
+    DL_DEV_DRIVER_BOUND,
+    DL_DEV_UNBINDING,
+};
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define __init
 #define CPUHP_AP_ONLINE_DYN 1
 #define CONFIG_ACPI_PLATFORM_PROFILE 1
 #define IS_REACHABLE(option) (platform_profile_reachable && (option))
+
+struct list_head {
+    struct list_head *next, *prev;
+};
+#define LIST_HEAD_INIT(name) { &(name), &(name) }
+#define LIST_HEAD(name) struct list_head name = LIST_HEAD_INIT(name)
+static void INIT_LIST_HEAD(struct list_head *list) { list->next = list; list->prev = list; }
+static void list_add_tail(struct list_head *entry, struct list_head *head)
+{
+    entry->next = head;
+    entry->prev = head->prev;
+    head->prev->next = entry;
+    head->prev = entry;
+}
+#define container_of(ptr, type, member) \
+    ((type *)((char *)(ptr) - offsetof(type, member)))
+#define list_for_each_entry(pos, head, member) \
+    for (pos = container_of((head)->next, __typeof__(*pos), member); \
+         &pos->member != (head); \
+         pos = container_of(pos->member.next, __typeof__(*pos), member))
 
 struct mutex { bool held; };
 struct kref { unsigned refcount; };
@@ -68,11 +94,16 @@ struct device_node {
     bool has_low_power_mhz;
     u32 low_power_mhz;
 };
+struct dev_links_info {
+    enum dl_dev_state status;
+};
 struct device {
     struct device_node *of_node;
     void *drvdata;
     bool bound;
+    bool locked;
     int refcnt;
+    struct dev_links_info links;
 };
 struct platform_device {
     struct device dev;
@@ -92,11 +123,14 @@ struct of_device_id {
     char compatible[128];
 };
 struct apple_clpc {
+    struct list_head list;
+    struct device *dev;
     struct apple_clpc_gpu *gpu;
     struct apple_clpc_ane *ane;
 };
 
 static struct mutex apple_clpc_clients_lock;
+static LIST_HEAD(apple_clpc_providers);
 static bool apple_clpc_driver_probed;
 static int apple_clpc_cpuhp_state;
 static int apple_clpc_driver;
@@ -106,7 +140,7 @@ static unsigned cpuhp_removed;
 static bool platform_profile_reachable = true;
 static struct platform_device *found_provider;
 static struct device_node *compat_fallback_node;
-static bool fail_link_add, unpublish_on_link;
+static bool fail_link_add;
 static unsigned links_added;
 static unsigned links_deleted;
 static unsigned last_link_flags;
@@ -116,10 +150,22 @@ static struct device_link stub_link;
 
 static void mutex_lock(struct mutex *m) { assert(!m->held); m->held = true; }
 static void mutex_unlock(struct mutex *m) { assert(m->held); m->held = false; }
-static void *dev_get_drvdata(struct device *d) { return d->drvdata; }
 static unsigned refcount_read(unsigned *r) { return *r; }
 static void kref_get(struct kref *k) { k->refcount++; }
-static bool device_is_bound(struct device *d) { return d->bound; }
+static bool device_trylock(struct device *d)
+{
+    assert(!apple_clpc_clients_lock.held);
+    if (d->locked)
+        return false;
+    d->locked = true;
+    return true;
+}
+static void device_unlock(struct device *d)
+{
+    assert(d->locked && !apple_clpc_clients_lock.held);
+    d->locked = false;
+}
+static bool device_is_bound(struct device *d) { assert(d->locked); return d->bound; }
 static void put_device(struct device *d) { assert(d->refcnt > 0); d->refcnt--; dev_puts++; }
 static void of_node_put(struct device_node *np) { if (np) node_puts++; }
 
@@ -221,11 +267,10 @@ static struct platform_device *of_find_device_by_node(struct device_node *np)
 static struct device_link *device_link_add(struct device *consumer, struct device *supplier,
                                            unsigned flags)
 {
-    assert(!apple_clpc_clients_lock.held);
+    assert(supplier->locked && !apple_clpc_clients_lock.held);
+    assert(supplier->links.status != DL_DEV_UNBINDING);
     if (fail_link_add)
         return NULL;
-    if (unpublish_on_link)
-        supplier->drvdata = NULL;
     links_added++;
     last_link_flags = flags;
     stub_link.consumer = consumer;
@@ -294,6 +339,9 @@ static void reset(void)
 
     gpu_dev.of_node = &gpu_np;
     clpc_pdev.dev.of_node = &clpc_np;
+    clpc_obj.dev = &clpc_pdev.dev;
+    INIT_LIST_HEAD(&apple_clpc_providers);
+    INIT_LIST_HEAD(&clpc_obj.list);
     clpc_np.available = true;
     gpu_np.has_clpc_prop = true;
     gpu_np.clpc_target = &clpc_np;
@@ -307,7 +355,7 @@ static void reset(void)
     stub_cpuhp_ret = 42;
     stub_pdrv_reg_ret = 0;
     cpuhp_removed = 0;
-    fail_link_add = unpublish_on_link = false;
+    fail_link_add = false;
     links_added = links_deleted = last_link_flags = node_puts = dev_puts = 0;
 }
 
@@ -352,8 +400,10 @@ int main(void)
     clpc_np.has_low_power_mhz = true;
     clpc_np.low_power_mhz = 1960;
     clpc_pdev.dev.bound = true;
+    clpc_pdev.dev.links.status = DL_DEV_DRIVER_BOUND;
     clpc_obj.gpu = NULL;
     clpc_pdev.dev.drvdata = &clpc_obj;
+    list_add_tail(&clpc_obj.list, &apple_clpc_providers);
     assert(apple_clpc_gpu_get(&gpu_dev, &out) == 0);
     assert(out == NULL && links_added == 0 && links_deleted == 0 && clpc_pdev.dev.refcnt == 0);
 
@@ -365,7 +415,9 @@ int main(void)
     clpc_np.has_low_power_mhz = true;
     clpc_np.low_power_mhz = 1960;
     clpc_pdev.dev.bound = true;
+    clpc_pdev.dev.links.status = DL_DEV_DRIVER_BOUND;
     clpc_pdev.dev.drvdata = &clpc_obj;
+    list_add_tail(&clpc_obj.list, &apple_clpc_providers);
     assert(apple_clpc_gpu_get(&gpu_dev, &out) == 0);
     assert(out == &gpu_handle && gpu_handle.ref.refcount == 2);
     assert(links_added == 1 && last_link_flags == DL_FLAG_AUTOREMOVE_CONSUMER && links_deleted == 0);
@@ -410,7 +462,9 @@ int main(void)
     reset();
     clpc_np.compats[0] = "apple,t6050-clpc";
     clpc_pdev.dev.bound = true;
+    clpc_pdev.dev.links.status = DL_DEV_DRIVER_BOUND;
     clpc_pdev.dev.drvdata = &clpc_obj;
+    list_add_tail(&clpc_obj.list, &apple_clpc_providers);
     assert(apple_clpc_gpu_get(&gpu_dev, &out) == 0);
     assert(out == &gpu_handle && gpu_handle.ref.refcount == 2);
     assert(links_added == 1 && links_deleted == 0 && clpc_pdev.dev.refcnt == 0);
@@ -436,8 +490,10 @@ int main(void)
     reset();
     clpc_np.compats[0] = "apple,t6050-clpc";
     clpc_pdev.dev.bound = true;
+    clpc_pdev.dev.links.status = DL_DEV_DRIVER_BOUND;
     clpc_obj.gpu = NULL;
     clpc_pdev.dev.drvdata = &clpc_obj;
+    list_add_tail(&clpc_obj.list, &apple_clpc_providers);
     assert(apple_clpc_gpu_get(&gpu_dev, &out) == 0);
     assert(out == NULL && links_added == 1 && last_link_flags == DL_FLAG_AUTOREMOVE_CONSUMER);
     assert(links_deleted == 0 && clpc_pdev.dev.refcnt == 0);
@@ -484,12 +540,14 @@ int main(void)
         clpc_obj.ane = &ane;
         clpc_pdev.dev.drvdata = &clpc_obj;
         clpc_pdev.dev.bound = true;
+        clpc_pdev.dev.links.status = DL_DEV_DRIVER_BOUND;
+        list_add_tail(&clpc_obj.list, &apple_clpc_providers);
         assert(!apple_clpc_gpu_get(&gpu_dev, &out) && out == &gpu_handle);
         assert(apple_clpc_gpu_get(&gpu_dev, &out) == -EPROBE_DEFER && !out);
         assert(!apple_clpc_ane_get(&gpu_dev, &input) && input == &ane);
         assert(!apple_clpc_ane_get(&gpu_dev, &input) && !input);
         assert(ane.ref.refcount == 2 && gpu_handle.ref.refcount == 2);
-        assert(!clpc_pdev.dev.refcnt && node_puts == 4 && dev_puts == 4);
+        assert(!clpc_pdev.dev.refcnt && node_puts == 4 && dev_puts == 2);
         assert(!apple_clpc_clients_lock.held);
     }
 
@@ -500,12 +558,13 @@ int main(void)
     clpc_obj.ane = &ane;
     clpc_pdev.dev.drvdata = &clpc_obj;
     clpc_pdev.dev.bound = true;
+    list_add_tail(&clpc_obj.list, &apple_clpc_providers);
     compat_fallback_node = &clpc_np;
     gpu_np.clpc_target = NULL;
     assert(!apple_clpc_ane_get(&gpu_dev, &input) && !input);
     gpu_np.has_clpc_prop = false;
     assert(!apple_clpc_ane_get(&gpu_dev, &input) && input == &ane);
-    assert(!links_added && !clpc_pdev.dev.refcnt && node_puts == 1 && dev_puts == 1);
+    assert(!links_added && !clpc_pdev.dev.refcnt && node_puts == 1 && dev_puts == 0);
 
     reset();
     clpc_np.compats[0] = "apple,t8140-clpc";
@@ -513,7 +572,17 @@ int main(void)
     assert(apple_clpc_gpu_get(&gpu_dev, &out) == -ENOMEM && !out);
     assert(!clpc_pdev.dev.refcnt && node_puts == 1 && dev_puts == 1);
 
-    /* Losing the provider during link creation must prevent a late claim. */
+    /* A supplier entering DL_DEV_UNBINDING must never create a link or hand out a handle. */
+    reset();
+    clpc_np.compats[0] = "apple,t6050-clpc";
+    clpc_pdev.dev.drvdata = &clpc_obj;
+    clpc_pdev.dev.bound = true;
+    clpc_pdev.dev.links.status = DL_DEV_UNBINDING;
+    list_add_tail(&clpc_obj.list, &apple_clpc_providers);
+    assert(apple_clpc_gpu_get(&gpu_dev, &out) == -EPROBE_DEFER && !out);
+    assert(links_added == 0 && !links_deleted && gpu_handle.ref.refcount == 1);
+    assert(!clpc_pdev.dev.locked && !clpc_pdev.dev.refcnt && node_puts == 1 && dev_puts == 1);
+
     reset();
     clpc_np.compats[0] = "apple,clpc";
     clpc_np.low_power_gpu_cap = true;
@@ -521,10 +590,29 @@ int main(void)
     clpc_np.low_power_mhz = 1960;
     clpc_pdev.dev.drvdata = &clpc_obj;
     clpc_pdev.dev.bound = true;
-    unpublish_on_link = true;
+    clpc_pdev.dev.links.status = DL_DEV_UNBINDING;
+    list_add_tail(&clpc_obj.list, &apple_clpc_providers);
     assert(!apple_clpc_gpu_get(&gpu_dev, &out) && !out);
-    assert(links_added == 1 && !links_deleted && gpu_handle.ref.refcount == 1);
-    assert(!clpc_pdev.dev.refcnt && node_puts == 1 && dev_puts == 1);
+    assert(links_added == 0 && !links_deleted && gpu_handle.ref.refcount == 1);
+    assert(!clpc_pdev.dev.locked && !clpc_pdev.dev.refcnt && node_puts == 1 && dev_puts == 1);
+
+    /* Contended supplier device lock defers PMC-backed and stays optional on standalone/fallback. */
+    reset();
+    clpc_np.compats[0] = "apple,t6050-clpc";
+    clpc_pdev.dev.locked = true;
+    assert(apple_clpc_gpu_get(&gpu_dev, &out) == -EPROBE_DEFER && !out && links_added == 0);
+    assert(clpc_pdev.dev.locked && !clpc_pdev.dev.refcnt);
+
+    reset();
+    clpc_np.compats[0] = "apple,clpc";
+    clpc_np.low_power_gpu_cap = true;
+    clpc_np.has_low_power_mhz = true;
+    clpc_np.low_power_mhz = 1960;
+    clpc_pdev.dev.locked = true;
+    assert(!apple_clpc_gpu_get(&gpu_dev, &out) && !out && links_added == 0);
+    apple_clpc_driver_probed = false;
+    assert(apple_clpc_gpu_get(&gpu_dev, &out) == -EPROBE_DEFER && !out && links_added == 0);
+    assert(clpc_pdev.dev.locked && !clpc_pdev.dev.refcnt);
 
     puts("CLPC GPU and ANE lookup, optional profiles, managed links and removal passed");
     return 0;
@@ -540,10 +628,12 @@ def main():
     source = (ROOT / DRIVER).read_text()
     providers = re.search(r'static const struct of_device_id apple_clpc_pmc_providers.*?\n};',
                           source, re.S)[0]
+    find = extract_fn(source, r'^static struct apple_clpc \*apple_clpc_find_locked\([^;]*?\n\{',
+                      'apple_clpc_find_locked')
     available = extract_fn(source, r'^static bool apple_clpc_gpu_available\([^;]*?\n\{',
                            'apple_clpc_gpu_available')
     ane = extract_fn(source, r'^int apple_clpc_ane_get\([^;]*?\n\{', 'apple_clpc_ane_get')
-    body = '\n\n'.join((providers, available, extract_gpu_get(source), ane,
+    body = '\n\n'.join((providers, find, available, extract_gpu_get(source), ane,
                         extract_driver_init(source)))
     with tempfile.TemporaryDirectory(prefix='clpc-gpu-get-') as tmp:
         out = args.out or Path(tmp)

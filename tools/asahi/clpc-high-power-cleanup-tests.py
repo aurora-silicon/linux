@@ -57,6 +57,14 @@ static void __attribute__((unused)) timer_delete_sync(int *t) { (void)t; }
 #define dev_warn(...) (warnings++)
 enum platform_profile_option { PLATFORM_PROFILE_BALANCED, PLATFORM_PROFILE_LOW_POWER,
                                PLATFORM_PROFILE_PERFORMANCE };
+struct list_head { struct list_head *next, *prev; };
+static bool list_empty(const struct list_head *head) { return head->next == head; }
+static void list_del_init(struct list_head *entry) {
+    entry->prev->next = entry->next;
+    entry->next->prev = entry->prev;
+    entry->next = entry;
+    entry->prev = entry;
+}
 struct mutex { bool held; };
 struct delayed_work { bool pending; };
 struct freq_qos_request { bool active; };
@@ -68,6 +76,7 @@ struct apple_clpc_ane { struct delayed_work *wake; };
 struct cluster { struct freq_qos_request max_qos; unsigned max_khz; };
 struct vote { unsigned state; };
 struct apple_clpc {
+    struct list_head list;
     struct device *dev;
     struct apple_smc *smc;
     struct device_node *smc_np;

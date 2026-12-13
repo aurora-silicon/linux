@@ -270,6 +270,7 @@ struct apple_clpc_idle_timer {
 };
 
 struct apple_clpc {
+	struct list_head list;
 	struct device *dev;
 	struct device *pmc;
 	const struct apple_clpc_hw *hw;
@@ -390,8 +391,9 @@ struct apple_clpc {
 	u64 cpg_keepalive_transitions;
 };
 
-/* Protect publication/removal of provider drvdata, never a submission path. */
+/* Protect publication/removal of CLPC providers, never a submission path. */
 static DEFINE_MUTEX(apple_clpc_clients_lock);
+static LIST_HEAD(apple_clpc_providers);
 static bool apple_clpc_driver_probed;
 
 static void apple_clpc_gpu_free(struct kref *ref)
@@ -549,6 +551,18 @@ static const struct of_device_id apple_clpc_pmc_providers[] = {
 	{}
 };
 
+static struct apple_clpc *apple_clpc_find_locked(const struct device_node *np)
+{
+	struct apple_clpc *clpc;
+
+	lockdep_assert_held(&apple_clpc_clients_lock);
+	list_for_each_entry(clpc, &apple_clpc_providers, list)
+		if (clpc->dev->of_node == np)
+			return clpc;
+
+	return NULL;
+}
+
 /* The provider owns one reference. Only one GPU may publish demand. */
 static bool apple_clpc_gpu_available(struct apple_clpc *clpc)
 {
@@ -606,36 +620,61 @@ int apple_clpc_gpu_get(struct device *dev, struct apple_clpc_gpu **out)
 	provider = of_find_device_by_node(np);
 	if (!provider)
 		return standalone ? 0 : ret;
-	if (fallback && !device_is_bound(&provider->dev))
-		return 0;
-	if (standalone) {
-		if (!device_is_bound(&provider->dev))
+	if (!device_trylock(&provider->dev)) {
+		if (fallback)
+			return 0;
+		if (standalone)
 			return READ_ONCE(apple_clpc_driver_probed) ? 0 : -EPROBE_DEFER;
+		return -EPROBE_DEFER;
+	}
+	/*
+	 * Hold the supplier device lock across state validation, managed-link
+	 * creation and handle acquisition so supplier removal cannot interleave
+	 * or leave behind a DL_STATE_SUPPLIER_UNBIND link.
+	 */
+	if (fallback || standalone) {
+		bool available;
 
-		/* Avoid creating a managed link for an unusable optional cap. */
+		if (!device_is_bound(&provider->dev) ||
+		    READ_ONCE(provider->dev.links.status) != DL_DEV_DRIVER_BOUND) {
+			ret = standalone && !READ_ONCE(apple_clpc_driver_probed) ?
+			      -EPROBE_DEFER : 0;
+			goto out_unlock;
+		}
+		/* Avoid creating a managed link for an absent or unusable optional cap. */
 		scoped_guard(mutex, &apple_clpc_clients_lock) {
-			if (!apple_clpc_gpu_available(dev_get_drvdata(&provider->dev)))
-				return 0;
+			clpc = apple_clpc_find_locked(np);
+			available = clpc && apple_clpc_gpu_available(clpc);
+		}
+		if (!available) {
+			ret = 0;
+			goto out_unlock;
 		}
 		ret = 0;
+	} else if (READ_ONCE(provider->dev.links.status) == DL_DEV_UNBINDING) {
+		goto out_unlock;
 	}
 
-	if (!device_link_add(dev, &provider->dev, DL_FLAG_AUTOREMOVE_CONSUMER))
-		return -ENOMEM;
+	if (!device_link_add(dev, &provider->dev, DL_FLAG_AUTOREMOVE_CONSUMER)) {
+		ret = -ENOMEM;
+		goto out_unlock;
+	}
 
-	/* Recheck under the publication lock after adding the link. */
-	guard(mutex)(&apple_clpc_clients_lock);
-	clpc = dev_get_drvdata(&provider->dev);
-	if (!clpc)
-		return ret;
-	if (!clpc->gpu)
-		return 0;
-	if (!apple_clpc_gpu_available(clpc))
-		return ret;
-
-	kref_get(&clpc->gpu->ref);
-	*out = clpc->gpu;
-	return 0;
+	scoped_guard(mutex, &apple_clpc_clients_lock) {
+		clpc = apple_clpc_find_locked(np);
+		if (clpc) {
+			if (!clpc->gpu) {
+				ret = 0;
+			} else if (apple_clpc_gpu_available(clpc)) {
+				kref_get(&clpc->gpu->ref);
+				*out = clpc->gpu;
+				ret = 0;
+			}
+		}
+	}
+out_unlock:
+	device_unlock(&provider->dev);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_clpc_gpu_get);
 
@@ -725,7 +764,6 @@ EXPORT_SYMBOL_GPL(apple_clpc_ane_put);
 
 int apple_clpc_ane_get(struct device *dev, struct apple_clpc_ane **out)
 {
-	struct platform_device *provider __free(platform_device_put) = NULL;
 	struct device_node *np __free(device_node) = NULL;
 	struct apple_clpc *clpc;
 
@@ -738,18 +776,14 @@ int apple_clpc_ane_get(struct device *dev, struct apple_clpc_ane **out)
 	if (!np || !of_match_node(apple_clpc_pmc_providers, np))
 		return 0;
 
-	provider = of_find_device_by_node(np);
-	if (!provider)
-		return 0;
 	/*
 	 * Optional input: never defer ANE startup for an absent CLPC driver.
 	 * No device link is needed: the independent reference protects late
 	 * publications and puts after the provider has withdrawn its work.
 	 */
 	guard(mutex)(&apple_clpc_clients_lock);
-	clpc = dev_get_drvdata(&provider->dev);
-	if (device_is_bound(&provider->dev) && clpc && clpc->ane &&
-	    refcount_read(&clpc->ane->ref.refcount) == 1) {
+	clpc = apple_clpc_find_locked(np);
+	if (clpc && clpc->ane && refcount_read(&clpc->ane->ref.refcount) == 1) {
 		kref_get(&clpc->ane->ref);
 		*out = clpc->ane;
 	}
@@ -1423,16 +1457,37 @@ static unsigned int apple_clpc_low_power_top_khz(struct cpufreq_policy *policy,
  */
 static struct apple_smc *apple_clpc_smc(struct apple_clpc *clpc)
 {
-	struct platform_device *pdev;
+	struct platform_device *pdev __free(platform_device_put) = NULL;
+	struct apple_smc *smc;
 
-	if (!clpc->smc && clpc->smc_np) {
-		pdev = of_find_device_by_node(clpc->smc_np);
-		if (pdev && device_is_bound(&pdev->dev) &&
-		    device_link_add(clpc->dev, &pdev->dev, DL_FLAG_AUTOREMOVE_CONSUMER))
-			clpc->smc = dev_get_drvdata(&pdev->dev);
-		if (pdev)
-			put_device(&pdev->dev);
+	if (clpc->smc || !clpc->smc_np)
+		return clpc->smc;
+	if (READ_ONCE(clpc->stopped))
+		return NULL;
+
+	pdev = of_find_device_by_node(clpc->smc_np);
+	if (!pdev)
+		return NULL;
+	/*
+	 * Hold both consumer and supplier device locks via trylock across
+	 * validation and managed-link creation so neither device can enter
+	 * DL_DEV_UNBINDING and leave a non-ACTIVE link behind.
+	 */
+	if (!device_trylock(clpc->dev))
+		return NULL;
+	if (device_is_bound(clpc->dev) &&
+	    READ_ONCE(clpc->dev->links.status) == DL_DEV_DRIVER_BOUND &&
+	    device_trylock(&pdev->dev)) {
+		if (device_is_bound(&pdev->dev) &&
+		    READ_ONCE(pdev->dev.links.status) == DL_DEV_DRIVER_BOUND) {
+			smc = dev_get_drvdata(&pdev->dev);
+			if (smc && device_link_add(clpc->dev, &pdev->dev,
+						   DL_FLAG_AUTOREMOVE_CONSUMER))
+				clpc->smc = smc;
+		}
+		device_unlock(&pdev->dev);
 	}
+	device_unlock(clpc->dev);
 	return clpc->smc;
 }
 
@@ -2316,6 +2371,8 @@ static void apple_clpc_stop(void *data)
 	unsigned int i;
 
 	mutex_lock(&apple_clpc_clients_lock);
+	if (clpc->list.next && !list_empty(&clpc->list))
+		list_del_init(&clpc->list);
 	dev_set_drvdata(clpc->dev, NULL);
 	mutex_unlock(&apple_clpc_clients_lock);
 	if (clpc->gpu) {
@@ -2814,6 +2871,7 @@ static int apple_clpc_probe(struct platform_device *pdev)
 	if (!clpc)
 		return -ENOMEM;
 
+	INIT_LIST_HEAD(&clpc->list);
 	clpc->dev = dev;
 	clpc->pmc = dev->parent;
 	soc = apple_clpc_resolve_t6031_hw(soc,
@@ -3099,6 +3157,7 @@ static int apple_clpc_probe(struct platform_device *pdev)
 
 	mutex_lock(&apple_clpc_clients_lock);
 	platform_set_drvdata(pdev, clpc);
+	list_add_tail(&clpc->list, &apple_clpc_providers);
 	mutex_unlock(&apple_clpc_clients_lock);
 	mutex_lock(&clpc->sample_lock);
 	apple_clpc_queue(clpc, true);
