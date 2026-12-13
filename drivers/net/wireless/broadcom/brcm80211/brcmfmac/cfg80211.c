@@ -1327,6 +1327,9 @@ int brcmf_cfg80211_del_iface(struct wiphy *wiphy, struct wireless_dev *wdev)
 	return -EOPNOTSUPP;
 }
 
+static bool brcmf_wedge_join_not_taken(struct brcmf_cfg80211_info *cfg,
+				       struct brcmf_cfg80211_vif *vif);
+
 static s32
 brcmf_cfg80211_change_iface(struct wiphy *wiphy, struct net_device *ndev,
 			 enum nl80211_iftype type,
@@ -1418,6 +1421,11 @@ brcmf_cfg80211_change_iface(struct wiphy *wiphy, struct net_device *ndev,
 			  "Adhoc" : "Infra");
 	}
 	ndev->ieee80211_ptr->iftype = type;
+	/*
+	 * The join the watchdog waits for belongs to the type it was started
+	 * for: a join in the new type must not be reported as that one.
+	 */
+	brcmf_wedge_join_not_taken(cfg, vif);
 
 	brcmf_cfg80211_update_proto_addr_mode(&vif->wdev);
 
@@ -1519,14 +1527,22 @@ static void brcmf_wedge_join_started_now(struct brcmf_cfg80211_info *cfg,
 	spin_unlock_bh(&cfg->wedge_lock);
 }
 
-static void brcmf_wedge_join_not_taken(struct brcmf_cfg80211_info *cfg,
+/*
+ * The join is over without the firmware's answer: nothing waits for it any
+ * more, so the watchdog is not to give it up. Returns whether the watchdog
+ * still had one to give up.
+ */
+static bool brcmf_wedge_join_not_taken(struct brcmf_cfg80211_info *cfg,
 				       struct brcmf_cfg80211_vif *vif)
 {
+	bool pending = false;
+
 	if (!brcmf_wedge_timed_vif(cfg, vif))
-		return;
+		return false;
 	spin_lock_bh(&cfg->wedge_lock);
-	brcmf_wedge_join_aborted(&cfg->wedge);
+	pending = brcmf_wedge_join_aborted(&cfg->wedge);
 	spin_unlock_bh(&cfg->wedge_lock);
+	return pending;
 }
 
 /*
@@ -1924,6 +1940,8 @@ static bool brcmf_link_down(struct brcmf_cfg80211_vif *vif, u16 reason,
 					      locally_generated, GFP_KERNEL);
 	}
 	clear_bit(BRCMF_VIF_STATUS_CONNECTING, &vif->sme_state);
+	/* A join still waiting for its answer has none coming: end it here. */
+	brcmf_wedge_join_not_taken(cfg, vif);
 	clear_bit(BRCMF_VIF_STATUS_EAP_SUCCESS, &vif->sme_state);
 	clear_bit(BRCMF_VIF_STATUS_ASSOC_SUCCESS, &vif->sme_state);
 	clear_bit(BRCMF_SCAN_STATUS_SUPPRESS, &cfg->scan_status);
@@ -3031,6 +3049,8 @@ brcmf_cfg80211_disconnect(struct wiphy *wiphy, struct net_device *ndev,
 
 	clear_bit(BRCMF_VIF_STATUS_CONNECTED, &ifp->vif->sme_state);
 	clear_bit(BRCMF_VIF_STATUS_CONNECTING, &ifp->vif->sme_state);
+	/* Userspace gave the join up: the watchdog must not report it. */
+	brcmf_wedge_join_not_taken(cfg, ifp->vif);
 	clear_bit(BRCMF_VIF_STATUS_EAP_SUCCESS, &ifp->vif->sme_state);
 	clear_bit(BRCMF_VIF_STATUS_ASSOC_SUCCESS, &ifp->vif->sme_state);
 	brcmf_net_setcarrier(ifp, false);
@@ -8475,15 +8495,27 @@ static void brcmf_join_watchdog_worker(struct wiphy *wiphy,
 	bool connected;
 
 	/*
-	 * The watchdog outlives the interfaces it works on: brcmf_detach()
-	 * removes them before it cancels this work, and the timer may have
-	 * fired already.
+	 * brcmf_detach() stops this work before the interfaces go away, and a
+	 * run already under way finishes before that stop returns (the stop
+	 * takes the wiphy mutex this runs under), so the primary interface is
+	 * still there. The check stays for a detach that brings cfg80211 down
+	 * on its own.
 	 */
 	ifp = brcmf_get_ifp(cfg->pub, 0);
 	if (!ifp || !ifp->ndev || !ifp->vif)
 		return;
 	ndev = ifp->ndev;
 	vif = ifp->vif;
+
+	/*
+	 * Only a station join becomes a cfg80211 connect result, and
+	 * __cfg80211_connect_result() warns on any other interface type. The
+	 * CONNECTING below can belong to an ADHOC join when the interface
+	 * changed type after the join that armed this timer.
+	 */
+	if (vif->wdev.iftype != NL80211_IFTYPE_STATION &&
+	    vif->wdev.iftype != NL80211_IFTYPE_P2P_CLIENT)
+		return;
 
 	/*
 	 * brcmf_cancel_pending_join() has taken this join over: it reports it
@@ -10224,6 +10256,7 @@ static s32 __brcmf_cfg80211_down(struct brcmf_if *ifp)
 	clear_bit(BRCMF_VIF_STATUS_READY, &ifp->vif->sme_state);
 	ifp->vif->join_reset = false;
 	brcmf_set_join_canceling(ifp->vif, false);
+	brcmf_wedge_join_not_taken(cfg, ifp->vif);
 
 	return 0;
 }

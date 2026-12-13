@@ -119,10 +119,16 @@ static inline void brcmf_wedge_join_started(struct brcmf_join_wedge *w,
 	w->join_pending = true;
 }
 
-/* The firmware did not take the join after all. */
-static inline void brcmf_wedge_join_aborted(struct brcmf_join_wedge *w)
+/*
+ * The join is over without the firmware's answer: nothing waits for it any
+ * more. Returns whether one was still pending.
+ */
+static inline bool brcmf_wedge_join_aborted(struct brcmf_join_wedge *w)
 {
+	bool pending = w->join_pending;
+
 	w->join_pending = false;
+	return pending;
 }
 
 /*
