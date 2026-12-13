@@ -11350,7 +11350,17 @@ impl Firmware {
         if !self.healthy.load(Ordering::Acquire) {
             self.sleeping.store(true, Ordering::Release);
             self.cancel_sleep_workers();
+            /* Withdraw PMP request BEFORE lowering ps_gfx so PMP never reads counters from a
+             * powered-off domain (drm/asahi g16/sleep.rs:136), and record stopped/saved_ps so
+             * physical wake raises ps_gfx back cleanly. */
+            let _ = shim::sleep_pmp_request(self.raw_dev, false);
+            let saved = shim::sleep_power_auto_off(self.raw_dev).unwrap_or(0);
             let _ = shim::sleep_power_lower(self.raw_dev);
+            {
+                let mut st = self.sleep_state.lock();
+                st.stopped = true;
+                st.saved_ps = saved;
+            }
             self.sleep_holds_pd.store(false, Ordering::Release);
             return Ok(());
         }
@@ -11407,6 +11417,30 @@ impl Firmware {
         Ok(())
     }
 
+    fn invalidate_classic_sleep_bindings(&self) {
+        /* Force fresh InitBM epochs on every Classic render pair and drop cached UMA bindings so
+         * the next submission re-binds against the freshly restarted firmware (g16/sleep.rs:91). */
+        self.reset_gen.fetch_add(1, Ordering::AcqRel);
+        let old_base = core::mem::replace(&mut *self.classic_base_bound.lock(), ScsBinding::NONE);
+        let old_scs = core::mem::replace(
+            &mut *self.classic_scs_bound.lock(),
+            [const { ScsBinding::NONE }; crate::vm::CLASSIC_SCS_UNITS],
+        );
+        let mut old_render_scs: [ScsBinding; CLASSIC_RENDER_MAX_PAIRS] =
+            [const { ScsBinding::NONE }; CLASSIC_RENDER_MAX_PAIRS];
+        {
+            let mut pool = self.classic_render_pipes.lock();
+            for (i, slot) in pool.pipes.iter_mut().enumerate() {
+                if let Some(rp) = slot.as_mut() {
+                    old_render_scs[i] = core::mem::replace(&mut rp.scs_bound, ScsBinding::NONE);
+                }
+            }
+        }
+        drop(old_base);
+        drop(old_scs);
+        drop(old_render_scs);
+    }
+
     fn sleep_restart_firmware(&self) -> Result {
         let pri = self.rtk_pri.load(Ordering::Acquire) as *mut bindings::apple_rtkit;
         let sec = self.rtk_sec.load(Ordering::Acquire) as *mut bindings::apple_rtkit;
@@ -11415,6 +11449,7 @@ impl Firmware {
         }
 
         if self.spec.is_classic() {
+            self.invalidate_classic_sleep_bindings();
             shim::sleep_rtkit_warm_restart(pri)?;
             shim::sleep_rtkit_resume_rx(pri);
             if !self.asc_base.is_null() && self.asc_size >= (regs::ASC_CPU_CONTROL + 4) as u64 {
@@ -11448,8 +11483,18 @@ impl Firmware {
             return Ok(());
         }
 
-        /* SKSM (G17P / M5): restore fabric bridge, warm-restart primary then optional secondary. */
-        self.sksm_preboot_hw_setup();
+        /* SKSM (G17P / M5): match drm/asahi g17/sleep.rs `up()` — postboot gating/M5 prep,
+         * restart Secondary FIRST then Primary via `apple_rtkit_boot()`, then POWER_ON_DONE. */
+        self.sksm_postboot_hw_setup();
+        if !sec.is_null() {
+            shim::sleep_rtkit_warm_restart(sec)?;
+            shim::sleep_rtkit_resume_rx(sec);
+            if !self.mbox_sec.is_null() {
+                shim::mbox_start_cpu(self.mbox_sec)?;
+            }
+            // SAFETY: `sec` is live and warm-restarted.
+            to_result(unsafe { bindings::apple_rtkit_boot(sec) })?;
+        }
         shim::sleep_rtkit_warm_restart(pri)?;
         shim::sleep_rtkit_resume_rx(pri);
         if !self.mbox_pri.is_null() {
@@ -11464,15 +11509,27 @@ impl Firmware {
             shim::dsb_sy();
         }
         // SAFETY: `pri` is live and warm-restarted.
-        to_result(unsafe { bindings::apple_rtkit_wake(pri) })?;
-        if !sec.is_null() {
-            shim::sleep_rtkit_warm_restart(sec)?;
-            shim::sleep_rtkit_resume_rx(sec);
-            if !self.mbox_sec.is_null() {
-                shim::mbox_start_cpu(self.mbox_sec)?;
+        to_result(unsafe { bindings::apple_rtkit_boot(pri) })?;
+        if self.spec.has_flag(CHIP_F_SKSM_AWAIT_ACK) {
+            // SAFETY: `pri` and `sec` are live after warm restart.
+            unsafe {
+                to_result(bindings::apple_rtkit_send_message(
+                    pri,
+                    regs::EP_DOORBELL,
+                    regs::RTKIT_MSG_POWER_ON_DONE,
+                    core::ptr::null_mut(),
+                    false,
+                ))?;
+                if !sec.is_null() {
+                    to_result(bindings::apple_rtkit_send_message(
+                        sec,
+                        regs::EP_DOORBELL,
+                        regs::RTKIT_MSG_POWER_ON_DONE,
+                        core::ptr::null_mut(),
+                        false,
+                    ))?;
+                }
             }
-            // SAFETY: `sec` is live and warm-restarted.
-            to_result(unsafe { bindings::apple_rtkit_wake(sec) })?;
         }
         Ok(())
     }
@@ -11522,12 +11579,15 @@ impl Firmware {
                 let res = if self.healthy.load(Ordering::Acquire) {
                     shim::sleep_power_raise(self.raw_dev, saved_ps).and_then(|()| {
                         /* ps_gfx is held active here (auto-PM still off): re-enable Classic
-                         * AXI2AF / SKSM fabric bridge before re-enabling auto-PM or RTKit. */
+                         * AXI2AF or SKSM fabric bridge BEFORE re-enabling auto-PM, PMP request,
+                         * gating/M5 prep, and RTKit restart (g17/sleep.rs:186-198). */
                         if self.spec.is_classic() {
                             self.classic_enable_axi2af();
+                        } else {
+                            self.sksm_preboot_hw_setup();
                         }
-                        let _ = shim::sleep_pmp_request(self.raw_dev, true);
                         let _ = shim::sleep_power_auto_on(self.raw_dev, saved_ps);
+                        let _ = shim::sleep_pmp_request(self.raw_dev, true);
                         self.sleep_restart_firmware()
                     })
                 } else {

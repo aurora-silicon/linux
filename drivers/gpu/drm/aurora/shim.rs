@@ -2055,6 +2055,7 @@ extern "C" {
     fn aurora_sleep_resume_via_firmware() -> bool;
     fn aurora_g16_fabric_capture(dev: *mut bindings::device);
     fn aurora_sleep_pmp_request(dev: *mut bindings::device, enable: bool) -> c_int;
+    fn aurora_sleep_power_auto_off(dev: *mut bindings::device, saved_out: *mut u32) -> c_int;
     fn aurora_sleep_power_raise(dev: *mut bindings::device, saved: u32) -> c_int;
     fn aurora_sleep_power_auto_on(dev: *mut bindings::device, saved: u32) -> c_int;
     fn aurora_sleep_power_lower(dev: *mut bindings::device) -> c_int;
@@ -2127,6 +2128,13 @@ pub(crate) fn g16_fabric_capture(dev: *mut bindings::device) {
 pub(crate) fn sleep_pmp_request(dev: *mut bindings::device, enable: bool) -> Result {
     // SAFETY: `dev` is bound.
     to_result(unsafe { aurora_sleep_pmp_request(dev, enable) })
+}
+
+pub(crate) fn sleep_power_auto_off(dev: *mut bindings::device) -> Result<u32> {
+    let mut saved = 0u32;
+    // SAFETY: `dev` is bound and `saved` is writable.
+    to_result(unsafe { aurora_sleep_power_auto_off(dev, &mut saved) })?;
+    Ok(saved)
 }
 
 pub(crate) fn sleep_power_raise(dev: *mut bindings::device, saved: u32) -> Result {
