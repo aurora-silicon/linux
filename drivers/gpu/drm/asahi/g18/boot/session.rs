@@ -6,6 +6,7 @@ use super::*;
 mod compute_session;
 #[path = "recovery.rs"]
 mod recovery;
+pub(crate) use recovery::JOB_WATCHDOG_MS;
 use recovery::{Failure, JobEnd, JobFailure, JobPath};
 use core::{ops::Range,sync::atomic::AtomicI32};
 use crate::{g18::uapi::application::{G18ApplicationRender,G18RenderJobSink,G18RenderRetirement},
@@ -154,12 +155,12 @@ impl G18Runtime for ApplicationOwner {
     }
 }
 impl G18DrmRuntime for ApplicationOwner {
-    fn submit_compute(&self,vm:&mmu::Vm,command:&crate::g18::uapi::command::TranslatedComputeCommand)
+    fn submit_compute(&self,vm:&mmu::Vm,command:&crate::g18::uapi::command::TranslatedComputeCommand,timeout_ms:u32)
         ->Result<G18RenderRetirement> {
         self.admit(JobPath::Compute)?;
         let mut stage_ticks=None;
         Self::finish(vm,self.run(|session| {
-            stage_ticks=session.submit_application_compute(vm,command)?;
+            stage_ticks=session.submit_application_compute(vm,command,timeout_ms)?;
             Ok(())
         }))?;
         Ok(G18RenderRetirement {stage_ticks})
