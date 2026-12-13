@@ -107,6 +107,13 @@ def main():
                         'static int apple_pmp_report_entry_suspend_noirq(',
                         'static int apple_pmp_report_entry_resume_noirq(']
     offsets = re.search(r'static const struct apple_pmp_report_offsets apple_pmp_offsets_t6030 = \{.*?\n\};', source, re.S)[0]
+    start_stop = re.search(r'static void apple_pmp_start_stop\([^;]*?\n\{', source)
+    if start_stop:
+        names.insert(names.index('static void apple_pmp_start_drain('),
+                     start_stop[0])
+    if 'static void apple_pmp_put_node(' in source:
+        names.insert(names.index('static int apple_pmp_report_probe('),
+                     'static void apple_pmp_put_node(')
     handoff = ''
     handoff_fn = 'static bool apple_pmp_report_pmp_handed_over('
     if handoff_fn in source:
@@ -135,7 +142,9 @@ def main():
     dram_attrs = ('#pragma GCC diagnostic push\n'
                   '#pragma GCC diagnostic ignored "-Wunused-parameter"\n' +
                   dram_attrs + '#pragma GCC diagnostic pop\n')
-    code = (('#define HAVE_SLEEP_RELEASE 1\n' if sleep else '') + entry_type + '\n' +
+    code = (('#define HAVE_SLEEP_RELEASE 1\n' if sleep else '') +
+            ('#define HAVE_START_BEFORE_RELEASE 1\n' if start_stop else '') +
+            entry_type + '\n' +
             offsets + '\n' + validation +
             '\n' + dram_attrs + '\n' + functions)
     # The actual overlay must still describe a halted supplier and disabled DMA/mailbox.

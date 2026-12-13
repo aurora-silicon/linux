@@ -119,6 +119,10 @@ struct list_head {
 	struct list_head *next, *prev;
 };
 #define INIT_LIST_HEAD(h) ((h)->next = (h), (h)->prev = (h))
+static bool list_empty(const struct list_head *h)
+{
+	return h->next == h;
+}
 static void list_add_tail(struct list_head *n, struct list_head *h)
 {
 	n->prev = h->prev;
@@ -204,8 +208,9 @@ struct apple_pmp_start {
 	const struct apple_pmp_start_ops *ops;
 	const struct apple_pmp_start_timing *timing;
 	struct work_struct work;
-	bool queued, enabled, ready;
+	bool queued, enabling, enabled, ready;
 	struct completion started;
+	struct completion enable_done;
 	int result;
 	bool stopping;
 	unsigned int waiters;
@@ -1154,7 +1159,12 @@ int main(void)
 	setup();
 	assert(apple_pmp_report_probe(&report_dev) == 0);
 	r = report_dev.dev.data;
+#ifdef HAVE_START_BEFORE_RELEASE
+	assert(action_count == 2 && actions[0].p == r->start && actions[1].p == r);
+	actions[0] = actions[1];
+#else
 	assert(action_count == 2 && actions[1].p == r->start);
+#endif
 	action_count--;
 	apple_pmp_start_drain(r->start);
 	assert(g15_vote() == -ENODEV && commands == 0 && !enables);
