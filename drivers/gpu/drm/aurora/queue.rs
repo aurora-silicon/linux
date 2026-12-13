@@ -12568,7 +12568,7 @@ impl Queue {
             if let Some((util_min, duration_ms)) = self.fw.syncobj_wait_hint() {
                 file.set_syncobj_wait_hint(util_min, duration_ms);
             } else if burst && n == 1 {
-                file.set_syncobj_wait_hint(512, 8);
+                file.set_syncobj_wait_hint(shim::pcore_wait_util_min(), 8);
             }
         }
         Ok(Next::Done)

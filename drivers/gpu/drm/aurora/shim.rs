@@ -222,6 +222,7 @@ extern "C" {
     fn aurora_shim_sys_ram_bytes() -> u64;
     fn aurora_shim_timer_freq() -> u64;
     fn aurora_shim_timer_counter() -> u64;
+    fn aurora_shim_pcore_wait_util_min() -> u32;
     fn aurora_shim_of_read_u32_array(
         dev: *mut bindings::device,
         prop: *const c_char,
@@ -1986,4 +1987,12 @@ pub(crate) fn trace_complete(
     });
     // SAFETY: `raw` is either null or a live `dma_fence` reference held by the caller.
     unsafe { aurora_trace_complete(qid, stamp, hw_stamp, gpu_start, gpu_end, raw) };
+}
+
+/// Dynamic uclamp_min hint strictly above all non-P CPU clusters (E-cores, M-cores) and below
+/// top P-core capacity, derived from `arch_scale_cpu_capacity()` (linux#5532, linux#5608).
+#[inline]
+pub(crate) fn pcore_wait_util_min() -> u32 {
+    // SAFETY: reads immutable per-CPU capacity tables via `for_each_possible_cpu`.
+    unsafe { aurora_shim_pcore_wait_util_min() }
 }

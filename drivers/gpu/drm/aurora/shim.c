@@ -6,6 +6,7 @@
  * Copyright (C) Aurora Silicon Contributors
  */
 
+#include <linux/arch_topology.h>
 #include <linux/atomic.h>
 #include <linux/completion.h>
 #include <linux/cpufreq.h>
@@ -37,6 +38,7 @@
 #include <linux/sched.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/signal.h>
+#include <linux/sched/topology.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/soc/apple/clpc.h>
@@ -166,6 +168,7 @@ int aurora_shim_rtkit_boot_with_log(struct apple_rtkit *rtk, u64 log_msg,
 u64 aurora_shim_sys_ram_bytes(void);
 u64 aurora_shim_timer_freq(void);
 u64 aurora_shim_timer_counter(void);
+u32 aurora_shim_pcore_wait_util_min(void);
 int aurora_shim_of_read_u32_array(struct device *dev, const char *prop,
 				  u32 *out, size_t count);
 struct aurora_clpc_ctx;
@@ -3574,4 +3577,31 @@ void *aurora_shim_memcg_active(void)
 #else
 	return NULL;
 #endif
+}
+
+/*
+ * Return a uclamp_min hint strictly above every non-P CPU cluster (E-cores,
+ * M-cores) and below top P-core capacity so EAS util_fits_cpu() wakes active
+ * GPU fence waiters on P-cores without per-chip gates (linux#5532, linux#5608).
+ */
+u32 aurora_shim_pcore_wait_util_min(void)
+{
+	unsigned long max_cap = 0, second_cap = 0;
+	unsigned int cpu;
+
+	for_each_possible_cpu(cpu) {
+		unsigned long cap = arch_scale_cpu_capacity(cpu);
+
+		if (cap > max_cap)
+			max_cap = cap;
+	}
+	for_each_possible_cpu(cpu) {
+		unsigned long cap = arch_scale_cpu_capacity(cpu);
+
+		if (cap < max_cap && cap > second_cap)
+			second_cap = cap;
+	}
+	if (!second_cap || max_cap <= second_cap)
+		return 512;
+	return clamp_t(u32, (second_cap + max_cap) / 2, 512, max_cap - 1);
 }

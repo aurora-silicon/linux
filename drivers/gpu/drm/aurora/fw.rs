@@ -5374,13 +5374,14 @@ impl Firmware {
     }
 
     /// Temporary uclamp capacity hint `(util_min, duration_ms)` for blocking syncobj waits on
-    /// active refill-bound or GPU-bound streams (stock `Feed::wait_hint`, g17/feed.rs:670-682).
+    /// active refill-bound or GPU-bound streams (stock `Feed::wait_hint`, g17/feed.rs:670-682,
+    /// linux#5532 / linux#5608). Derived from CPU capacity topology so waiters land on P-cores.
     pub(crate) fn syncobj_wait_hint(&self) -> Option<(u32, u32)> {
         let now = crate::fence::now_ns();
         if (self.feed.wanted(now) && self.feed_applied.load(Ordering::Relaxed))
             || self.feed.bound(now)
         {
-            Some((512, 20))
+            Some((shim::pcore_wait_util_min(), 20))
         } else {
             None
         }
