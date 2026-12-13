@@ -50,8 +50,8 @@
 #include "av.h"
 #include "parser.h"
 
-#define A(n) DCP_V14_TAG('A', n)
-#define D(n) DCP_V14_TAG('D', n)
+#define A(n) APPLE_DCP_LINK_TAG('A', n)
+#define D(n) APPLE_DCP_LINK_TAG('D', n)
 
 /*
  * The colour matrix setter and its readback. They belong to the 14.7 IOMFB
@@ -898,11 +898,11 @@ bool iomfb_v14_7_external_release(struct apple_dcp *dcp)
  * the mode catalog generation when the transfer started.
  */
 static void dcp_v14_external_published(struct apple_dcp_v14 *v14, const char *key,
+				       const struct iomfb_raw_property *raw,
 				       u64 generation, bool removed)
 {
 	struct apple_dcp *dcp = READ_ONCE(v14->dcp);
 	struct apple_connector *connector;
-	struct iomfb_raw_property *raw = NULL;
 	struct dcp_parse_ctx ctx;
 	unsigned int part = 0;
 	int ret;
@@ -915,8 +915,6 @@ static void dcp_v14_external_published(struct apple_dcp_v14 *v14, const char *ke
 		part = DCP_V14_DESC_ATTRS;
 	else if (strcmp(key, "Transport"))
 		return;
-	if (!removed)
-		raw = iomfb_property_find(&v14->props, 0, key);
 	if (!removed && !raw)
 		return;
 	v14->description_generation++;
@@ -987,7 +985,6 @@ static void dcp_v14_external_published(struct apple_dcp_v14 *v14, const char *ke
 static int dcp_v14_external_callback(struct apple_dcp_v14 *v14, u32 tag, const u8 *in,
 				     u32 in_size, u8 *out, u32 out_size)
 {
-	struct dcp_v14_property *p;
 	int ret;
 
 #define SHAPE(i, o) (in_size == (i) && out_size == (o))
@@ -1026,21 +1023,6 @@ static int dcp_v14_external_callback(struct apple_dcp_v14 *v14, u32 tag, const u
 		out[0] = 1;
 		return 0;
 	}
-	/* Property removal, including the display's description on unplug. */
-	if (tag == D(107) && SHAPE(64, 0)) {
-		if (!memchr(in, 0, 64))
-			return -EINVAL;
-		iomfb_property_remove(&v14->props, in);
-		p = dcp_v14_property(v14, 0, in, false);
-		if (IS_ERR(p))
-			return PTR_ERR(p);
-		if (p) {
-			*p = v14->properties[--v14->property_count];
-			memset(&v14->properties[v14->property_count], 0, sizeof(*p));
-		}
-		dcp_v14_external_published(v14, in, 0, true);
-		return 0;
-	}
 #undef SHAPE
 	return -ENOENT;
 }
@@ -1059,31 +1041,32 @@ static int dcp_v14_write_property(struct apple_dcp_v14 *v14, u32 tag, const u8 *
 {
 	const struct iomfb_property_limits *limits = v14->external ?
 		&dcp_v14_external_limits : &iomfb_panel_limits;
-	const char *key;
+	const struct iomfb_raw_property *prop;
 	int ret;
 
-	ret = iomfb_property_write(&v14->props, limits, tag, in, size, &key);
+	ret = iomfb_property_write(&v14->props, limits, tag, in, size, &prop);
 	if (ret == -ENOENT)
 		return ret;
 
 	if (v14->external || v14->typec) {
-		/* A valid start takes a generation even if allocation fails. */
-		if (tag == D(127) && (!ret || ret == -ENOMEM) && v14->dcp)
+		if (tag == D(127) && !ret && v14->dcp)
 			v14->chunk_generation = dcp_modes_transfer_begin(v14->dcp);
 		if (ret) {
 			/* Refuse the description without failing the link. */
 			dev_warn_ratelimited(v14->dev, "display property refused: %d\n", ret);
 			iomfb_property_discard_chunk(&v14->props);
 		} else if (tag == D(129)) {
-			dcp_v14_external_published(v14, key, v14->chunk_generation, false);
-		} else if (key && v14->dcp) {
-			dcp_v14_external_published(v14, key, dcp_modes_transfer_begin(v14->dcp),
+			dcp_v14_external_published(v14, prop->key, prop,
+						   v14->chunk_generation, false);
+		} else if (prop && v14->dcp) {
+			dcp_v14_external_published(v14, prop->key, prop,
+						   dcp_modes_transfer_begin(v14->dcp),
 						   false);
 		}
 	} else if (ret) {
 		return ret;
 	} else if (tag == D(129)) {
-		dev_dbg(v14->dev, "property %.64s: %u bytes\n", key, v14->props.chunk_size);
+		dev_dbg(v14->dev, "property %s: %u bytes\n", prop->key, prop->size);
 	}
 
 	out[0] = !ret;
@@ -1101,7 +1084,7 @@ static int dcp_v14_callback(void *cookie, u32 tag, const void *input, u32 in_siz
 	u32 count, service, key_offset, id;
 	int ret;
 
-	if (v14->external || (v14->typec && tag == D(107))) {
+	if (v14->external) {
 		ret = dcp_v14_external_callback(v14, tag, in, in_size, out, out_size);
 		if (ret != -ENOENT)
 			return ret;
@@ -1355,7 +1338,7 @@ static int dcp_v14_callback(void *cookie, u32 tag, const void *input, u32 in_siz
 		dev_dbg(v14->dev, "proxy property callback %#x\n", tag);
 		return 0;
 	}
-	/* Property removal. */
+	/* Property removal, including display descriptions on external/Type-C pipes. */
 	if (tag == D(107) && SHAPE(64, 0)) {
 		p = dcp_v14_property(v14, 0, in, false);
 		if (IS_ERR(p))
@@ -1363,6 +1346,10 @@ static int dcp_v14_callback(void *cookie, u32 tag, const void *input, u32 in_siz
 		if (p) {
 			*p = v14->properties[--v14->property_count];
 			memset(&v14->properties[v14->property_count], 0, sizeof(*p));
+		}
+		if (v14->external || v14->typec) {
+			iomfb_property_remove(&v14->props, in);
+			dcp_v14_external_published(v14, in, NULL, 0, true);
 		}
 		return 0;
 	}

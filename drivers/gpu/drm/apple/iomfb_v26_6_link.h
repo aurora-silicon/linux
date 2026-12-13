@@ -22,8 +22,6 @@
 #define DCP_V26_LINK_MAX_EVENTS		32
 #define DCP_V26_LINK_MAX_CALLBACKS	8
 
-#define DCP_V26_TAG APPLE_DCP_LINK_TAG
-
 struct apple_rtkit;
 struct work_struct;
 

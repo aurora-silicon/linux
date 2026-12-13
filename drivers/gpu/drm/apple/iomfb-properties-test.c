@@ -35,26 +35,28 @@ static void property_transfer(struct kunit *test)
 {
 	struct property_test *t = test->priv;
 	struct iomfb_properties *p = &t->props;
-	const char *key;
+	const struct iomfb_raw_property *prop;
 	int ret;
 
 	put_unaligned_le32(4, t->in);
-	ret = iomfb_property_write(p, &iomfb_panel_limits, D(127), t->in, 4, &key);
+	ret = iomfb_property_write(p, &iomfb_panel_limits, D(127), t->in, 4, &prop);
 	KUNIT_ASSERT_EQ(test, ret, 0);
-	KUNIT_EXPECT_NULL(test, key);
+	KUNIT_EXPECT_NULL(test, prop);
 
 	memcpy(t->in, "abc", 3);
 	put_unaligned_le32(3, t->in + 0x1004);
-	ret = iomfb_property_write(p, &iomfb_panel_limits, D(128), t->in, 0x1008, &key);
+	ret = iomfb_property_write(p, &iomfb_panel_limits, D(128), t->in, 0x1008, &prop);
 	KUNIT_ASSERT_EQ(test, ret, 0);
-	KUNIT_EXPECT_NULL(test, key);
+	KUNIT_EXPECT_NULL(test, prop);
 	KUNIT_EXPECT_EQ(test, p->count, 0);
 
 	/* The end message supplies the key. Only now can readers see the value. */
 	strscpy(t->in, "TimingElements");
-	ret = iomfb_property_write(p, &iomfb_panel_limits, D(129), t->in, 64, &key);
+	ret = iomfb_property_write(p, &iomfb_panel_limits, D(129), t->in, 64, &prop);
 	KUNIT_ASSERT_EQ(test, ret, 0);
-	KUNIT_EXPECT_STREQ(test, key, "TimingElements");
+	KUNIT_ASSERT_NOT_NULL(test, prop);
+	KUNIT_EXPECT_STREQ(test, prop->key, "TimingElements");
+	KUNIT_EXPECT_EQ(test, prop->size, 3);
 	KUNIT_EXPECT_NULL(test, p->chunk);
 	KUNIT_EXPECT_EQ(test, p->bytes, 3);
 
@@ -74,23 +76,23 @@ static void property_refused_replacement(struct kunit *test)
 	struct property_test *t = test->priv;
 	struct iomfb_properties *p = &t->props;
 	struct iomfb_raw_property *old;
-	const char *key;
+	const struct iomfb_raw_property *prop;
 	int ret;
 
 	strscpy(t->in, "Transport");
 	strscpy(t->in + 64, "DP", 64);
-	ret = iomfb_property_write(p, &limits, D(567), t->in, 128, &key);
+	ret = iomfb_property_write(p, &limits, D(567), t->in, 128, &prop);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	strscpy(t->in + 64, "HDMI", 64);
-	ret = iomfb_property_write(p, &limits, D(567), t->in, 128, &key);
+	ret = iomfb_property_write(p, &limits, D(567), t->in, 128, &prop);
 	KUNIT_EXPECT_EQ(test, ret, -ENOSPC);
-	KUNIT_EXPECT_NULL(test, key);
+	KUNIT_EXPECT_NULL(test, prop);
 
 	put_unaligned_le32(3, t->in);
-	ret = iomfb_property_write(p, &limits, D(127), t->in, 4, &key);
+	ret = iomfb_property_write(p, &limits, D(127), t->in, 4, &prop);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	put_unaligned_le32(1, t->in + 0x1000);
-	ret = iomfb_property_write(p, &limits, D(128), t->in, 0x1008, &key);
+	ret = iomfb_property_write(p, &limits, D(128), t->in, 0x1008, &prop);
 	KUNIT_EXPECT_EQ(test, ret, -EINVAL);
 	iomfb_property_discard_chunk(p);
 	old = iomfb_property_find(p, 0, "Transport");
@@ -104,26 +106,27 @@ static void property_service_and_removal(struct kunit *test)
 {
 	struct property_test *t = test->priv;
 	struct iomfb_properties *p = &t->props;
-	const char *key;
+	const struct iomfb_raw_property *prop;
 	int ret;
 
 	strscpy(t->in, "ColorElements");
-	ret = iomfb_property_write(p, &iomfb_panel_limits, D(552), t->in, 4164, &key);
+	ret = iomfb_property_write(p, &iomfb_panel_limits, D(552), t->in, 4164, &prop);
 	KUNIT_ASSERT_EQ(test, ret, 0);
-	KUNIT_EXPECT_STREQ(test, key, "ColorElements");
+	KUNIT_ASSERT_NOT_NULL(test, prop);
+	KUNIT_EXPECT_STREQ(test, prop->key, "ColorElements");
 
 	/* A nullable dictionary is acknowledged without replacing the value. */
 	t->in[4160] = 1;
-	ret = iomfb_property_write(p, &iomfb_panel_limits, D(561), t->in, 4164, &key);
+	ret = iomfb_property_write(p, &iomfb_panel_limits, D(561), t->in, 4164, &prop);
 	KUNIT_ASSERT_EQ(test, ret, 0);
-	KUNIT_EXPECT_NULL(test, key);
+	KUNIT_EXPECT_NULL(test, prop);
 
 	memset(t->in, 0, sizeof(t->in));
 	put_unaligned_le32(42, t->in);
 	strscpy(t->in + 4, "ColorElements", 64);
-	ret = iomfb_property_write(p, &iomfb_panel_limits, D(413), t->in, 4168, &key);
+	ret = iomfb_property_write(p, &iomfb_panel_limits, D(413), t->in, 4168, &prop);
 	KUNIT_ASSERT_EQ(test, ret, 0);
-	KUNIT_EXPECT_NULL(test, key);
+	KUNIT_EXPECT_NULL(test, prop);
 	iomfb_property_remove(p, "ColorElements");
 	KUNIT_EXPECT_NULL(test, iomfb_property_find(p, 0, "ColorElements"));
 	KUNIT_EXPECT_NOT_NULL(test, iomfb_property_find(p, 42, "ColorElements"));

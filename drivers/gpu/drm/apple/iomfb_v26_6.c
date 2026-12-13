@@ -78,8 +78,8 @@
 #include "iomfb_v26_6_swap.h"
 #include "parser.h"
 
-#define A(n) DCP_V26_TAG('A', n)
-#define D(n) DCP_V26_TAG('D', n)
+#define A(n) APPLE_DCP_LINK_TAG('A', n)
+#define D(n) APPLE_DCP_LINK_TAG('D', n)
 
 /* Exact image from the same-boot proxy observation. No 14.x ABI alias. */
 #define DCP_V26_J613_FIRMWARE_UUID "C042E95C-B9D8-3F0E-94B3-582A08AA6FDD"
@@ -471,31 +471,6 @@ static void dcp_v26_publish(struct apple_dcp_v26 *v26, const u8 *in)
 	dev_dbg(v26->dev, "published %u: %*ph\n", id, 12, in + 4);
 }
 
-static int dcp_v26_write_property(struct apple_dcp_v26 *v26, u32 tag, const u8 *in,
-				  u32 size, u8 *out)
-{
-	struct iomfb_properties *props = &v26->props;
-	const char *key;
-	int ret;
-
-	/* The 26.6 client reserves the full transfer size even on replacement. */
-	if (tag == D(129) && size == 64 &&
-	    (props->count == ARRAY_SIZE(props->raw) ||
-	     props->bytes + props->chunk_size > iomfb_panel_limits.max_bytes))
-		return -EINVAL;
-
-	ret = iomfb_property_write(props, &iomfb_panel_limits, tag, in, size, &key);
-	if (ret)
-		return ret;
-	if (tag == D(129)) {
-		if (!strcmp(key, "PreferredTimingElements"))
-			v26->wake_plugged = true;
-		dev_info(v26->dev, "J613 property %.64s: %u bytes\n", key, props->chunk_size);
-	}
-	out[0] = 1;
-	return 0;
-}
-
 /* Runs on the thread that owns the RPC stream; the lock is held. */
 static int dcp_v26_callback(void *cookie, u32 tag,
 		    const void *input, u32 in_size, void *output, u32 out_size)
@@ -584,9 +559,29 @@ static int dcp_v26_callback(void *cookie, u32 tag,
 		return 0;
 	}
 	if (out_size == 4) {
-		ret = dcp_v26_write_property(v26, tag, in, in_size, out);
-		if (ret != -ENOENT)
-			return ret;
+		struct iomfb_properties *props = &v26->props;
+		const struct iomfb_raw_property *prop;
+
+		/* The 26.6 client reserves the full transfer size even on replacement. */
+		if (tag == D(129) && in_size == IOMFB_PROP_KEY_LEN &&
+		    (props->count == ARRAY_SIZE(props->raw) ||
+		     props->bytes + props->chunk_size > iomfb_panel_limits.max_bytes))
+			return -EINVAL;
+
+		ret = iomfb_property_write(props, &iomfb_panel_limits, tag,
+					   in, in_size, &prop);
+		if (ret != -ENOENT) {
+			if (ret)
+				return ret;
+			if (tag == D(129)) {
+				if (!strcmp(prop->key, "PreferredTimingElements"))
+					v26->wake_plugged = true;
+				dev_dbg(v26->dev, "property %s: %u bytes\n",
+					prop->key, prop->size);
+			}
+			out[0] = 1;
+			return 0;
+		}
 	}
 	if (tag == D(408) && SHAPE(8, 8)) {
 		count = get_unaligned_le32(in + 4);
