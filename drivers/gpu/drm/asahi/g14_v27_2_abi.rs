@@ -323,11 +323,14 @@ pub(crate) const fn event_kind(kind: u32) -> EventKind {
 /// shared 0xe48-byte 27.2 Globals hold at the same offsets as the M3 and M4 27.2 runtimes write
 /// them (`m3_power_26`, `g16/fw/initdata`), with the 13.5 names: 0x24 relaxed compute kill
 /// timeout (ms), 0x78 command submission enabled, 0x998/0x99c/0x9a0 progress-check intervals
-/// of 3D/TA/compute (firmware polls), 0x9c8 compute context-switch timeout (ms), 0x9cc compute
-/// kill timeout (ms), 0x9b8/0x9bc/0x9c0 the compute back-off words (0x9bc is the G15 layout's
-/// `cdm_backoff_timeout`), 0xe28. Left zero, the firmware's progress recovery (armed in HwDataB)
-/// times out TA and compute work that runs past a poll within a second or two. The TA interval
-/// is the 100 polls the M3 runtime uses for long vertex loops (`m3_config`), not 10.
+/// of 3D/TA/compute (firmware polls), 0x9c8 compute context-switch / soft-preempt watchdog
+/// (~4 ms/tick, raised from 40 to 750 / ~3.0 s matching `g16/fw/initdata`), 0x9cc compute kill
+/// / primary recovery watchdog (~4 ms/tick, raised from 50 to 800 / ~3.2 s so legitimate long
+/// compute dispatches complete while real hangs still trigger firmware recovery well before
+/// the 5 s host fail-stop), 0x9b8/0x9bc/0x9c0 the compute back-off words (0x9bc is the G15
+/// layout's `cdm_backoff_timeout`), 0xe28. Left zero, the firmware's progress recovery (armed in
+/// HwDataB) times out TA and compute work that runs past a poll within a second or two. The TA
+/// interval is the 100 polls the M3 runtime uses for long vertex loops (`m3_config`), not 10.
 pub(crate) const GLOBALS_PROGRESS: [(usize, u32); 11] = [
     (0x24, 3000),
     (0x78, 1),
@@ -337,8 +340,8 @@ pub(crate) const GLOBALS_PROGRESS: [(usize, u32); 11] = [
     (0x9b8, 2),
     (0x9bc, 40),
     (0x9c0, 5),
-    (0x9c8, 40),
-    (0x9cc, 50),
+    (0x9c8, 750),
+    (0x9cc, 800),
     (0xe28, 3),
 ];
 
@@ -2405,6 +2408,13 @@ mod tests {
         for at in [0x998, 0x99c, 0x9a0] {
             assert!(GLOBALS_PROGRESS.iter().any(|&(o, v)| o == at && v != 0));
         }
+        // DM2 compute progress watchdogs (~4 ms/tick) must allow 1.5 s dispatches while
+        // still recovering before the 5 s host command timeout, matching g16/fw/initdata.
+        let soft = GLOBALS_PROGRESS.iter().find(|&&(o, _)| o == 0x9c8).unwrap().1;
+        let kill = GLOBALS_PROGRESS.iter().find(|&&(o, _)| o == 0x9cc).unwrap().1;
+        assert_eq!(soft, 750);
+        assert_eq!(kill, 800);
+        assert!(soft < kill);
     }
 
     /// Size of the 27.2 compute command.
