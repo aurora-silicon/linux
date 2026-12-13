@@ -2456,10 +2456,7 @@ static int apple_connector_attach_underscan(struct drm_connector *connector)
 
 static int apple_connector_attach_scaling_mode(struct drm_connector *connector)
 {
-	static const u32 mask = BIT(DRM_MODE_SCALE_NONE) |
-				BIT(DRM_MODE_SCALE_FULLSCREEN) |
-				BIT(DRM_MODE_SCALE_CENTER) |
-				BIT(DRM_MODE_SCALE_ASPECT);
+	u32 mask = dcp_scaling_mode_mask(connector->connector_type);
 	u8 def = dcp_default_scaling_mode(connector->connector_type);
 	int ret;
 
