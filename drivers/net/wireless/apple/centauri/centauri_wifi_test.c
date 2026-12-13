@@ -2,6 +2,7 @@
 /* Included by centauri_wifi.c to exercise the statistics reply handler. */
 #include <kunit/test.h>
 #include <linux/if_arp.h>
+#include <linux/vmalloc.h>
 
 /* A reply to command 0xb0001 carrying one TLV of @length bytes. */
 static void centauri_stats_reply(struct centauri_wifi *wifi, u8 *packet,
@@ -277,6 +278,99 @@ static void centauri_wowlan_s2idle_msi_gate_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, centauri_alpha_set_irq_wake(f->c, true), -ENODEV);
 	KUNIT_EXPECT_FALSE(test, f->c->wowlan_irq_wake);
 	KUNIT_EXPECT_FALSE(test, centauri_wifi_wowlan_sleeping(f->c));
+	/* With power/wakeup disabled on the control device, WoWLAN is refused. */
+	KUNIT_EXPECT_FALSE(test, wowlan_sleep_supported(f->wifi));
+}
+
+static bool event_list_contains(const u8 *events, size_t count, u8 id)
+{
+	size_t i;
+
+	for (i = 0; i < count; i++)
+		if (events[i] == id)
+			return true;
+	return false;
+}
+
+static void centauri_wowlan_trigger_events_test(struct kunit *test)
+{
+	struct cfg80211_wowlan any = { .any = true };
+	struct cfg80211_wowlan disc = { .disconnect = true };
+	struct cfg80211_wowlan none = {};
+	const u8 *events;
+	size_t count = 0;
+
+	KUNIT_EXPECT_EQ(test, wowlan_select_trigger(NULL), CEN_WOWLAN_NONE);
+	KUNIT_EXPECT_EQ(test, wowlan_select_trigger(&none), CEN_WOWLAN_NONE);
+	KUNIT_EXPECT_EQ(test, wowlan_select_trigger(&disc), CEN_WOWLAN_DISCONNECT);
+	KUNIT_EXPECT_EQ(test, wowlan_select_trigger(&any), CEN_WOWLAN_ANY);
+
+	/* Unassociated sleep omits disconnect and keepalive/service wake events. */
+	events = alpha_host_sleep_events(CEN_WOWLAN_NONE, &count);
+	KUNIT_EXPECT_EQ(test, count, 9U);
+	KUNIT_EXPECT_FALSE(test, event_list_contains(events, count, 3));
+	KUNIT_EXPECT_FALSE(test, event_list_contains(events, count, 4));
+	KUNIT_EXPECT_FALSE(test, event_list_contains(events, count, 79));
+	KUNIT_EXPECT_FALSE(test, event_list_contains(events, count, 83));
+
+	/* Disconnect-only includes connection-loss/disconnect, excludes 33/79/83. */
+	events = alpha_host_sleep_events(CEN_WOWLAN_DISCONNECT, &count);
+	KUNIT_EXPECT_EQ(test, count, 11U);
+	KUNIT_EXPECT_TRUE(test, event_list_contains(events, count, 3));
+	KUNIT_EXPECT_TRUE(test, event_list_contains(events, count, 4));
+	KUNIT_EXPECT_FALSE(test, event_list_contains(events, count, 33));
+	KUNIT_EXPECT_FALSE(test, event_list_contains(events, count, 79));
+	KUNIT_EXPECT_FALSE(test, event_list_contains(events, count, 83));
+
+	/* Any includes disconnect plus scan-quota, keepalive, and service wake. */
+	events = alpha_host_sleep_events(CEN_WOWLAN_ANY, &count);
+	KUNIT_EXPECT_EQ(test, count, 14U);
+	KUNIT_EXPECT_TRUE(test, event_list_contains(events, count, 3));
+	KUNIT_EXPECT_TRUE(test, event_list_contains(events, count, 4));
+	KUNIT_EXPECT_TRUE(test, event_list_contains(events, count, 33));
+	KUNIT_EXPECT_TRUE(test, event_list_contains(events, count, 79));
+	KUNIT_EXPECT_TRUE(test, event_list_contains(events, count, 83));
+}
+
+static void centauri_pm_fixture_vfree(void *data)
+{
+	vfree(data);
+}
+
+static void centauri_wowlan_pending_event_test(struct kunit *test)
+{
+	struct centauri_pm_fixture *f = centauri_pm_fixture_alloc(test);
+	u8 *window, *desc;
+
+	window = vzalloc(TR_BASE + 3 * RING_SPAN);
+	KUNIT_ASSERT_NOT_NULL(test, window);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  centauri_pm_fixture_vfree,
+						  window), 0);
+	f->wifi->a.window = window;
+
+	/* Clean rings and no latched disconnect report nothing pending. */
+	KUNIT_EXPECT_FALSE(test, centauri_wifi_wowlan_event_pending(f->c));
+
+	/* Disconnect latched during host_power() is caught immediately. */
+	f->wifi->disconnect_event = true;
+	KUNIT_EXPECT_TRUE(test, centauri_wifi_wowlan_event_pending(f->c));
+	f->wifi->disconnect_event = false;
+
+	/* Unread completion on ring 3 (event ring) is caught before s2idle. */
+	f->wifi->rx_next[3] = 5;
+	desc = window + TR_BASE + 2 * RING_SPAN + 5 * 16;
+	desc[15] = 4;
+	KUNIT_EXPECT_TRUE(test, centauri_wifi_wowlan_event_pending(f->c));
+	desc[15] = 0;
+	KUNIT_EXPECT_FALSE(test, centauri_wifi_wowlan_event_pending(f->c));
+
+	/* Unread completion on ring 2 (control ring) is also caught. */
+	f->wifi->rx_next[2] = 2;
+	desc = window + TR_BASE + RING_SPAN + 2 * 16;
+	desc[15] = 4;
+	KUNIT_EXPECT_TRUE(test, centauri_wifi_wowlan_event_pending(f->c));
 }
 #endif
 
@@ -698,6 +792,8 @@ static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE(centauri_wowlan_abort_test),
 	KUNIT_CASE(centauri_wowlan_wakeup_decode_test),
 	KUNIT_CASE(centauri_wowlan_s2idle_msi_gate_test),
+	KUNIT_CASE(centauri_wowlan_trigger_events_test),
+	KUNIT_CASE(centauri_wowlan_pending_event_test),
 #endif
 	KUNIT_CASE(centauri_suspend_transport_posted_timeout_test),
 	KUNIT_CASE(centauri_resume_failure_recovery_test),

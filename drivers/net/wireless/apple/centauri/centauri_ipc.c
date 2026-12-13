@@ -446,6 +446,12 @@ static int memswap_handoff(struct centauri *c, unsigned int function, const char
 
 static irqreturn_t function_irq(int irq, void *data)
 {
+	centauri_wifi_kick(data);
+	return IRQ_HANDLED;
+}
+
+static irqreturn_t alpha_irq(int irq, void *data)
+{
 	struct centauri *c = data;
 
 	if (READ_ONCE(c->wowlan_irq_wake)) {
@@ -487,7 +493,9 @@ static int request_vectors(struct centauri *c, unsigned int function)
 	if (count < 0)
 		return count;
 	for (i = 0; i < count; i++) {
-		ret = request_irq(pci_irq_vector(pdev, i), function_irq, 0, "centauri", c);
+		ret = request_irq(pci_irq_vector(pdev, i),
+				  function == 1 ? alpha_irq : function_irq,
+				  0, "centauri", c);
 		if (ret) {
 			while (i--)
 				free_irq(pci_irq_vector(pdev, i), c);
@@ -801,6 +809,15 @@ int centauri_alpha_set_irq_wake(struct centauri *c, bool enable)
 			armed++;
 		}
 		WRITE_ONCE(c->wowlan_irq_wake, true);
+		/* Order wake flag visible to alpha_irq() before rechecking rings. */
+		smp_mb();
+		if (centauri_wifi_wowlan_event_pending(c)) {
+			WRITE_ONCE(c->wowlan_irq_wake, false);
+			for (i = 0; i < ipc->vectors[1]; i++)
+				disable_irq_wake(pci_irq_vector(fn1, i));
+			pm_wakeup_hard_event(&c->pdev->dev);
+			return -EBUSY;
+		}
 	} else if (READ_ONCE(c->wowlan_irq_wake)) {
 		WRITE_ONCE(c->wowlan_irq_wake, false);
 		for (i = 0; i < ipc->vectors[1]; i++)
