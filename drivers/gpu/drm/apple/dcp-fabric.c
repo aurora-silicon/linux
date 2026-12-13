@@ -1469,6 +1469,23 @@ static void dcp_fabric_hdmi_unplugged_locked(struct apple_dcp *dcp)
 	dcp_fabric_hybrid_kick(dcp, 0);
 }
 
+void dcp_fabric_release_fixed_xbar_idle(struct apple_dcp *dcp)
+{
+	if (!dcp)
+		return;
+	guard(mutex)(&dcp_typec_fabric_lock);
+	guard(mutex)(&dcp->ext_idle_lock);
+	if (dcp->ext_idle_state != DCP_EXT_IDLE_OFF ||
+	    !dcp->fixed_route_selected || !dcp->fixed_xbar ||
+	    dcp->active_typec_route)
+		return;
+	/* Selecting this same mux again must enable the link clocks anew. */
+	scoped_guard(mutex, &dcp->tb_lock)
+		dcp->direct_xbar_up = NULL;
+	mux_control_deselect(dcp->fixed_xbar);
+	dcp->fixed_route_selected = false;
+}
+
 void dcp_fabric_hdmi_unplugged(struct apple_dcp *dcp)
 {
 	guard(mutex)(&dcp_typec_fabric_lock);
@@ -6476,6 +6493,8 @@ static void dcp_hdmi_observed(void *ctx, bool high, bool debounced)
 	else
 		dev_info(dcp->dev, "DP2HDMI HPD irq, connected:%d\n", high);
 	dcp_hdmi_hpd_observed(dcp, high, debounced);
+	if (!high && dcp->t6041_ext_idle)
+		dcp_ext_idle_kick(dcp);
 }
 
 /* A failed HDMI connect that a retry may fix; see dcp_fabric_hdmi_retry(). */
@@ -6499,6 +6518,13 @@ static bool dcp_hdmi_connect_fixed(void *ctx)
 		dcp_hdmi_connect_failed(dcp, ret);
 		return false;
 	}
+	if (dcp->t6041_ext_idle) {
+		ret = dcp_ext_idle_wake(dcp);
+		if (ret) {
+			dcp_fabric_pmp_idle(dcp);
+			return false;
+		}
+	}
 	ret = dcp_fixed_output_select(dcp);
 
 	/*
@@ -6511,10 +6537,13 @@ static bool dcp_hdmi_connect_fixed(void *ctx)
 		cancel_delayed_work(&dcp->external_retry_wq);
 	}
 	was_connected = READ_ONCE(dcp->dptxport[0].connected);
-	if (ret)
+	if (ret) {
 		dev_err(dcp->dev, "could not select the HDMI output: %d\n", ret);
-	else
+		if (dcp->t6041_ext_idle)
+			dcp_ext_idle_kick(dcp);
+	} else {
 		ret = dcp_dptx_connect_report(dcp, 0, &released_low);
+	}
 	dcp_hdmi_connect_failed(dcp, ret);
 	if (!ret) {
 		hpd_dropped = xchg(&dcp->hdmi_hpd_dropped, false);
