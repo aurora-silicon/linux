@@ -734,19 +734,123 @@ static void rtk_test_buffer_reply_address(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->n_destroy, 1U);
 	KUNIT_EXPECT_EQ(test, rtk->ioreport_buffer.size, 0U);
 
-	ctx->next_iova = BIT_ULL(44) - 1;
+	ctx->next_iova = BIT_ULL(44) - SZ_4K;
 	apple_rtkit_ioreport_rx(rtk, req);
 	KUNIT_ASSERT_EQ(test, ctx->n_sent, 1U);
 	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_RTKIT_BUFFER_REQUEST_IOVA, ctx->sent[0].msg),
-			BIT_ULL(44) - 1);
+			BIT_ULL(44) - SZ_4K);
 
 	/* A failed repeat must preserve the buffer already visible to firmware. */
 	ctx->send_ret = -ETIMEDOUT;
 	KUNIT_EXPECT_EQ(test, apple_rtkit_common_rx_get_buffer(rtk, &rtk->ioreport_buffer,
 							       APPLE_RTKIT_EP_IOREPORT, req),
 			-ETIMEDOUT);
-	KUNIT_EXPECT_EQ(test, rtk->ioreport_buffer.iova, BIT_ULL(44) - 1);
+	KUNIT_EXPECT_EQ(test, rtk->ioreport_buffer.iova, BIT_ULL(44) - SZ_4K);
 	KUNIT_EXPECT_EQ(test, ctx->n_destroy, 1U);
+}
+
+static void rtk_test_crashlog_signed_iova(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	const u64 iova = 0xffffffae00000000ULL;
+	u64 req = rtk_test_buffer_request(APPLE_RTKIT_BUFFER_REQUEST, SZ_8K, 0);
+
+	/* The GPU allocates the crash log in IOVA_KERN_RTKIT_RANGE. */
+	ctx->ops.flags |= APPLE_RTKIT_SIGNED_IOVA;
+	ctx->next_iova = iova;
+	set_bit(APPLE_RTKIT_EP_CRASHLOG, rtk->endpoints);
+	apple_rtkit_rx_dispatch(rtk, APPLE_RTKIT_EP_CRASHLOG, req, false, 0);
+
+	KUNIT_ASSERT_EQ(test, ctx->n_sent, 1U);
+	rtk_test_expect_sent(test, 0, APPLE_RTKIT_EP_CRASHLOG, req | 0xfae00000000ULL);
+	KUNIT_EXPECT_EQ(test, rtk->crashlog_buffer.iova, iova);
+	KUNIT_EXPECT_EQ(test, rtk->crashlog_buffer.size, SZ_8K);
+	KUNIT_EXPECT_FALSE(test, rtk->crashlog_buffer.is_mapped);
+	KUNIT_EXPECT_FALSE(test, rtk->crashed);
+	KUNIT_EXPECT_EQ(test, ctx->n_crashed, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->n_destroy, 0U);
+}
+
+static void rtk_test_buffer_range(struct kunit *test)
+{
+	static const struct {
+		u64 iova;
+		unsigned int flags;
+	} invalid[] = {
+		{ RTK_TEST_IOVA_BASE + 1, 0 },
+		{ BIT_ULL(44) - SZ_4K, 0 },
+		{ 0xffffffae00000000ULL, 0 },
+		{ 0xffffffae00000001ULL, APPLE_RTKIT_SIGNED_IOVA },
+		{ 0xffefffae00000000ULL, APPLE_RTKIT_SIGNED_IOVA },
+		{ ~GENMASK_ULL(43, 0), APPLE_RTKIT_SIGNED_IOVA },
+		{ BIT_ULL(43) - SZ_4K, APPLE_RTKIT_SIGNED_IOVA },
+		{ BIT_ULL(43), APPLE_RTKIT_SIGNED_IOVA },
+		{ U64_MAX - SZ_4K + 1, APPLE_RTKIT_SIGNED_IOVA },
+	};
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	struct apple_rtkit_shmem *bfr = &rtk->ioreport_buffer;
+	u64 req = rtk_test_buffer_request(APPLE_RTKIT_BUFFER_REQUEST, SZ_8K, 0);
+	unsigned int i;
+	int ret;
+
+	for (i = 0; i < ARRAY_SIZE(invalid); i++) {
+		ctx->ops.flags = invalid[i].flags;
+		ctx->next_iova = invalid[i].iova;
+		ret = apple_rtkit_common_rx_get_buffer(rtk, bfr, APPLE_RTKIT_EP_IOREPORT, req);
+		KUNIT_EXPECT_EQ_MSG(test, ret, -ERANGE, "iova %#llx", invalid[i].iova);
+		KUNIT_EXPECT_EQ(test, bfr->size, 0U);
+		KUNIT_EXPECT_EQ(test, ctx->n_destroy, i + 1);
+		KUNIT_EXPECT_EQ(test, ctx->n_sent, 0U);
+	}
+
+	/* The last two pages fit exactly, including the byte at U64_MAX. */
+	ctx->ops.flags = APPLE_RTKIT_SIGNED_IOVA;
+	ctx->next_iova = U64_MAX - SZ_8K + 1;
+	ret = apple_rtkit_common_rx_get_buffer(rtk, bfr, APPLE_RTKIT_EP_IOREPORT, req);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_ASSERT_EQ(test, ctx->n_sent, 1U);
+	rtk_test_expect_sent(test, 0, APPLE_RTKIT_EP_IOREPORT, req | (BIT_ULL(44) - SZ_8K));
+}
+
+static void rtk_test_buffer_size(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit_shmem bfr = { .iova = RTK_TEST_IOVA_BASE };
+	u8 ep = APPLE_RTKIT_EP_CRASHLOG;
+
+	bfr.size = SZ_1M - SZ_4K;
+	KUNIT_EXPECT_TRUE(test, apple_rtkit_buffer_fits(ctx->rtk, ep, &bfr));
+	bfr.size++;
+	KUNIT_EXPECT_FALSE(test, apple_rtkit_buffer_fits(ctx->rtk, ep, &bfr));
+	bfr.size = SZ_1M;
+	KUNIT_EXPECT_FALSE(test, apple_rtkit_buffer_fits(ctx->rtk, ep, &bfr));
+	/* Shifting the count into its field first would lose this bit. */
+	bfr.size = BIT(BITS_PER_LONG - 1);
+	KUNIT_EXPECT_FALSE(test, apple_rtkit_buffer_fits(ctx->rtk, ep, &bfr));
+
+	ep = APPLE_RTKIT_EP_OSLOG;
+	bfr.size = SZ_1M - 1;
+	KUNIT_EXPECT_TRUE(test, apple_rtkit_buffer_fits(ctx->rtk, ep, &bfr));
+	bfr.size++;
+	KUNIT_EXPECT_FALSE(test, apple_rtkit_buffer_fits(ctx->rtk, ep, &bfr));
+	bfr.iova = BIT_ULL(48) - SZ_4K;
+	bfr.size = SZ_4K + 1;
+	KUNIT_EXPECT_FALSE(test, apple_rtkit_buffer_fits(ctx->rtk, ep, &bfr));
+}
+
+static void rtk_test_oslog_signed_iova(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	u64 req = FIELD_PREP(APPLE_RTKIT_OSLOG_TYPE, APPLE_RTKIT_OSLOG_BUFFER_REQUEST) |
+		  FIELD_PREP(APPLE_RTKIT_OSLOG_SIZE, SZ_8K);
+
+	ctx->ops.flags |= APPLE_RTKIT_SIGNED_IOVA;
+	ctx->next_iova = 0xffffffae00000000ULL;
+	apple_rtkit_oslog_rx(ctx->rtk, req);
+	KUNIT_ASSERT_EQ(test, ctx->n_sent, 1U);
+	rtk_test_expect_sent(test, 0, APPLE_RTKIT_EP_OSLOG, req | 0xffae00000ULL);
 }
 
 static void rtk_test_oslog_address(struct kunit *test)
@@ -1861,6 +1965,10 @@ static struct kunit_case apple_rtkit_test_cases[] = {
 	KUNIT_CASE(rtk_test_buffer_reply),
 	KUNIT_CASE(rtk_test_buffer_request_invalid),
 	KUNIT_CASE(rtk_test_buffer_reply_address),
+	KUNIT_CASE(rtk_test_crashlog_signed_iova),
+	KUNIT_CASE(rtk_test_buffer_range),
+	KUNIT_CASE(rtk_test_buffer_size),
+	KUNIT_CASE(rtk_test_oslog_signed_iova),
 	KUNIT_CASE(rtk_test_oslog_address),
 	KUNIT_CASE(rtk_test_placed_buffers),
 	KUNIT_CASE(rtk_test_oslog_buffer_request),

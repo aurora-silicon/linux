@@ -648,17 +648,41 @@ static void apple_rtkit_free_buffer(struct apple_rtkit *rtk,
 	bfr->private = NULL;
 }
 
-/* OSLog uses 4 KiB page numbers and byte counts, the other endpoints the reverse. */
-static bool apple_rtkit_buffer_fits(u8 ep, const struct apple_rtkit_shmem *bfr)
+static bool apple_rtkit_buffer_fits(const struct apple_rtkit *rtk, u8 ep,
+				    const struct apple_rtkit_shmem *bfr)
 {
-	if (ep == APPLE_RTKIT_EP_OSLOG)
-		return IS_ALIGNED(bfr->iova, SZ_4K) &&
-		       FIELD_FIT(APPLE_RTKIT_OSLOG_IOVA, bfr->iova >> 12) &&
-		       FIELD_FIT(APPLE_RTKIT_OSLOG_SIZE, bfr->size);
+	u64 iova = bfr->iova;
+	u64 mask;
 
-	return IS_ALIGNED(bfr->size, SZ_4K) &&
-	       FIELD_FIT(APPLE_RTKIT_BUFFER_REQUEST_IOVA, bfr->iova) &&
-	       FIELD_FIT(APPLE_RTKIT_BUFFER_REQUEST_SIZE, bfr->size >> 12);
+	if (!bfr->size)
+		return false;
+	if ((!bfr->is_mapped || ep == APPLE_RTKIT_EP_OSLOG) && !IS_ALIGNED(iova, SZ_4K))
+		return false;
+
+	/* OSLog sends a page number and byte count, other endpoints the reverse. */
+	if (ep == APPLE_RTKIT_EP_OSLOG) {
+		if (bfr->size > FIELD_MAX(APPLE_RTKIT_OSLOG_SIZE))
+			return false;
+		mask = (APPLE_RTKIT_OSLOG_IOVA << 12) | (SZ_4K - 1);
+	} else {
+		if (!IS_ALIGNED(bfr->size, SZ_4K) ||
+		    (bfr->size >> 12) > FIELD_MAX(APPLE_RTKIT_BUFFER_REQUEST_SIZE))
+			return false;
+		mask = APPLE_RTKIT_BUFFER_REQUEST_IOVA;
+	}
+
+	/* FIELD_PREP may discard only redundant sign bits of a host VA. */
+	if (!bfr->is_mapped && (rtk->ops->flags & APPLE_RTKIT_SIGNED_IOVA)) {
+		if (sign_extend64(iova, fls64(mask) - 1) != iova)
+			return false;
+		/* A signed range cannot cross into the other VA half. */
+		mask >>= 1;
+	} else if (iova > mask) {
+		return false;
+	}
+
+	/* The last byte must fit too, even when the full VA ends at U64_MAX. */
+	return bfr->size - 1 <= mask - (iova & mask);
 }
 
 /* An inherited or undiscovered endpoint has no startup handshake left to do. */
@@ -771,7 +795,7 @@ static int apple_rtkit_common_rx_get_buffer(struct apple_rtkit *rtk,
 	if (err)
 		goto error;
 	*buffer = request;
-	if (!buffer->is_mapped && !apple_rtkit_buffer_fits(ep, buffer)) {
+	if (!buffer->is_mapped && !apple_rtkit_buffer_fits(rtk, ep, buffer)) {
 		apple_rtkit_free_buffer(rtk, buffer);
 		err = -ERANGE;
 		goto error;
@@ -2601,7 +2625,7 @@ static int apple_rtkit_inherit_buffers(
 		    (!b->shmem.buffer && !b->shmem.iomem) ||
 		    (b->shmem.buffer && b->shmem.iomem))
 			return -EINVAL;
-		if (!apple_rtkit_buffer_fits(b->endpoint, &b->shmem))
+		if (!apple_rtkit_buffer_fits(rtk, b->endpoint, &b->shmem))
 			return -EINVAL;
 		*dst = b->shmem;
 	}
