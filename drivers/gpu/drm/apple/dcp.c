@@ -7066,39 +7066,6 @@ int dcp_wait_ready(struct platform_device *pdev, u64 timeout)
 	return dcp->active ? 0 : -ETIMEDOUT;
 }
 
-static void __maybe_unused dcp_sleep(struct apple_dcp *dcp)
-{
-	switch (dcp->fw_compat) {
-	case DCP_FIRMWARE_V_12_3:
-		iomfb_sleep_v12_3(dcp);
-		break;
-	case DCP_FIRMWARE_V_13_5:
-		iomfb_sleep_v13_3(dcp);
-		break;
-	case DCP_FIRMWARE_V_14_7_TEMPLATE:
-		iomfb_sleep_v14_7_0(dcp);
-		break;
-	case DCP_FIRMWARE_V_26_6_DESKTOP:
-		iomfb_sleep_v26_6_desktop(dcp);
-		break;
-	case DCP_FIRMWARE_V_26_6:
-		iomfb_v26_6_poweroff(dcp);
-		break;
-	case DCP_FIRMWARE_V_14_7:
-		iomfb_v14_7_poweroff(dcp);
-		break;
-	case DCP_FIRMWARE_H17P:
-		iomfb_sleep_h17p(dcp);
-		break;
-	case DCP_FIRMWARE_V_27_0:
-		iomfb_sleep_v27(dcp);
-		break;
-	default:
-		WARN_ONCE(true, "Unexpected firmware version: %u\n", dcp->fw_compat);
-		break;
-	}
-}
-
 #define DCP_BL_FALLBACK_DELAY msecs_to_jiffies(2000)
 
 /*
