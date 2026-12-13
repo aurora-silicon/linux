@@ -171,6 +171,10 @@ pub(crate) struct ChipSpec {
     pub(crate) default_sgx_phys: u64,
     pub(crate) mmio: &'static MmioProfile,
     pub(crate) aon_ptd_records: &'static [[u32; 3]],
+    /// Extra Classic POWER_PERFORMANCE `(offset, value)` policy words beyond the V26B123 defaults.
+    pub(crate) classic_power_policy: &'static [(usize, u32)],
+    /// Optional Classic POWER_PERFORMANCE state-bound u32 offset (written with `opp.count`).
+    pub(crate) classic_state_bound: Option<usize>,
     /// The T6050 board of an M5 HAL300 spec.
     pub(crate) m5: Option<&'static M5Board>,
 }
@@ -858,6 +862,37 @@ const fn w(
     }
 }
 
+static MMIO_G15G_WINS: [MmioWin; 16] = [
+    w(0, 1, true, false, 0x2_d101_4000, 0x04000, 0, 0),
+    w(3, 2, true, false, 0x2_201c_4000, 0x18000, 0x2000000, 0),
+    w(9, 1, true, false, 0x2_d03d_0000, 0x01000, 0, 0),
+    w(10, 1, false, false, 0x2_d03c_0000, 0x02000, 0, 0),
+    w(12, 1, true, false, 0x3_1145_c000, 0x04000, 0, 0),
+    w(14, 1, false, false, 0x2_d028_0000, 0x08000, 0, 0),
+    w(17, 1, true, true, 0x0000_0000, 0x20000, 0, 0),
+    w(31, 1, true, true, 0x00d0_4000, 0x08000, 0, 0x00d0_4000),
+    w(32, 1, true, true, 0x00d0_d000, 0x01000, 0, 0x00d0_d000),
+    w(33, 1, true, true, 0x00d5_0000, 0x08000, 0, 0x00d5_0000),
+    w(34, 1, true, true, 0x00d1_0000, 0x04000, 0, 0x00d1_0000),
+    w(36, 1, true, true, 0x00d4_0000, 0x04000, 0, 0x00d4_0000),
+    w(37, 1, true, true, 0x00d6_0000, 0x08000, 0, 0x00d6_0000),
+    w(40, 1, true, true, 0x00e0_0000, 0x04000, 0, 0x00e0_0000),
+    w(44, 1, true, true, 0x00e0_8000, 0x08000, 0, 0),
+    w(45, 1, true, true, 0x00e1_c000, 0x04000, 0, 0x00e1_c000),
+];
+static MMIO_PROFILE_G15G: MmioProfile = MmioProfile {
+    windows: &MMIO_G15G_WINS,
+    max_slots: 60,
+    force_rw_pte: false,
+    empty_rw_mask: (1u64 << 2)
+        | (7u64 << 5)
+        | (1u64 << 35)
+        | (3u64 << 38)
+        | (3u64 << 42)
+        | (7u64 << 46),
+};
+static G15G_POWER_POLICY: [(usize, u32); 2] = [(0x2f34, 1), (0x6ac8, 1)];
+
 static MMIO_G15X_WINS: [MmioWin; 23] = [
     w(0, 1, true, false, 0x3_5101_4000, 0x04000, 0, 0),
     w(1, 1, false, false, 0x3_502b_c000, 0x04000, 0, 0),
@@ -1123,10 +1158,13 @@ const fn classic_42(
     classic_abi: ClassicWireAbi,
     host_block: HostBlockMode,
     max_tile: u32,
+    max_mesh_workgroups: u32,
     extra_flags: u32,
     vm_compute_pipes: u8,
     default_sgx_phys: u64,
     mmio: &'static MmioProfile,
+    classic_power_policy: &'static [(usize, u32)],
+    classic_state_bound: Option<usize>,
 ) -> ChipSpec {
     assert!(vm_compute_pipes >= 1 && vm_compute_pipes as usize <= CLASSIC_VM_COMPUTE_PIPES);
     ChipSpec {
@@ -1143,7 +1181,7 @@ const fn classic_42(
         first_user_asid: 1,
         last_user_asid: 63,
         max_tile_buffer_bytes: max_tile,
-        max_mesh_workgroups: 1024,
+        max_mesh_workgroups,
         vm_compute_pipes,
         max_power_budget: 0,
         vm_start: VM_START_DEFAULT,
@@ -1156,6 +1194,8 @@ const fn classic_42(
         default_sgx_phys,
         mmio,
         aon_ptd_records: &AON_PTD_EMPTY,
+        classic_power_policy,
+        classic_state_bound,
         m5: None,
     }
 }
@@ -1212,11 +1252,30 @@ const fn sksm_spec(
         default_sgx_phys,
         mmio,
         aon_ptd_records,
+        classic_power_policy: &[],
+        classic_state_bound: None,
         m5,
     }
 }
 
-pub(crate) static CHIPS: [ChipSpec; 6] = [
+pub(crate) static CHIPS: [ChipSpec; 7] = [
+    classic_42(
+        "Apple G15G (M3)",
+        0x8122,
+        15,
+        'G',
+        100,
+        ClassicWireAbi::G15,
+        HostBlockMode::Standard13,
+        32768,
+        128,
+        CHIP_F_IDLE_POWER_OFF,
+        CLASSIC_VM_COMPUTE_PIPES as u8,
+        0x02_9000_0000,
+        &MMIO_PROFILE_G15G,
+        &G15G_POWER_POLICY,
+        Some(0x62b4),
+    ),
     classic_42(
         "Apple G15S (M3 Pro)",
         0x6030,
@@ -1226,10 +1285,13 @@ pub(crate) static CHIPS: [ChipSpec; 6] = [
         ClassicWireAbi::G15,
         HostBlockMode::MultiCluster3,
         49152,
+        1024,
         CHIP_F_CLASSIC_RING_HEADER,
         1,
         0x02_9000_0000,
         &MMIO_PROFILE_G15X,
+        &[],
+        None,
     ),
     classic_42(
         "Apple G16G (M4)",
@@ -1241,10 +1303,13 @@ pub(crate) static CHIPS: [ChipSpec; 6] = [
         HostBlockMode::Standard13,
         /* Stock TILE_BUFFER_48K: macOS 26B123 programs 48 KiB tiles (g16/hw.rs:294). */
         49152,
+        1024,
         CHIP_F_AXI2AF | CHIP_F_PMP_GPU_PREP | CHIP_F_IDLE_POWER_OFF | CHIP_F_HANDOFF_POWERED,
         CLASSIC_VM_COMPUTE_PIPES as u8,
         0x03_0000_0000,
         &MMIO_PROFILE_G16G,
+        &[],
+        None,
     ),
     sksm_spec(
         "Apple G17P (A18 Pro)",

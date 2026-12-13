@@ -406,8 +406,8 @@ mod tests {
     #[test]
     fn test_chip_table_coverage() {
         /* The families of driver.rs `OF_TABLE`; T6050 has three boards. */
-        assert_eq!(chip::CHIPS.len(), 6);
-        for id in [0x6030, 0x8132, 0x8140, 0x6050] {
+        assert_eq!(chip::CHIPS.len(), 7);
+        for id in [0x8122, 0x6030, 0x8132, 0x8140, 0x6050] {
             assert!(chip::lookup_by_id(id).is_some());
         }
         assert!(chip::lookup_by_id(0x8103).is_none());
@@ -2912,9 +2912,15 @@ mod tests {
             assert_eq!(decode(&r, &classic).err(), Some(EINVAL));
             assert!(decode(&r, &m5).is_ok());
         }
-        /* Stock's tile buffers: 64 KiB on M5 only, 48 KiB on G15S, G16G and G17P. */
+        /* Stock's tile buffers: 64 KiB on M5, 32 KiB on G15G (T8122), 48 KiB on G15S/G16G/G17P. */
         for c in crate::chip::CHIPS.iter() {
-            let want = if c.m5.is_some() { 65536 } else { 49152 };
+            let want = if c.m5.is_some() {
+                65536
+            } else if c.gpu_gen == 15 && c.gpu_variant == 'G' as u32 {
+                32768
+            } else {
+                49152
+            };
             assert_eq!(c.max_tile_buffer_bytes, want);
         }
     }
@@ -14540,5 +14546,33 @@ mod tests {
             classic_power_guard_mode(ok!(chip::lookup_by_id(0x8132)).flags),
             ClassicPowerGuard::HandoffByte,
         );
+        assert_eq!(
+            classic_power_guard_mode(ok!(chip::lookup_by_id(0x8122)).flags),
+            ClassicPowerGuard::FenderPstate,
+        );
+    }
+
+    #[test]
+    fn test_t8122_g15g_spec_and_initdata() {
+        let spec = ok!(chip::lookup_by_id(0x8122));
+        assert_eq!(spec.gpu_gen, 15);
+        assert_eq!(spec.gpu_variant, 'G' as u32);
+        assert!(spec.is_classic());
+        assert!(spec.is_classic_g15());
+        assert!(!spec.has_classic_ring_header());
+        assert!(!spec.is_multicluster_host_block());
+        assert!(spec.has_flag(chip::CHIP_F_IDLE_POWER_OFF));
+        assert!(!spec.has_flag(chip::CHIP_F_HANDOFF_POWERED));
+        assert!(!spec.has_flag(chip::CHIP_F_AXI2AF));
+        assert_eq!(spec.max_tile_buffer_bytes, 32768);
+        assert_eq!(spec.max_mesh_workgroups, 128);
+        assert_eq!(spec.vm_compute_pipes, 2);
+        assert_eq!(spec.mmio.windows.len(), 16);
+        assert_eq!(
+            abi::root_version_word(spec, abi::select_profile(spec, core::ptr::null_mut())),
+            abi::ROOT_VER_CLASSIC_G15_27_2,
+        );
+        assert_eq!(spec.classic_power_policy, &[(0x2f34, 1), (0x6ac8, 1)]);
+        assert_eq!(spec.classic_state_bound, Some(0x62b4));
     }
 }

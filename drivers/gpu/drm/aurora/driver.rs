@@ -126,6 +126,7 @@ kernel::of_device_table!(
     OF_TABLE,
     <AuroraPlatformDriver as platform::Driver>::IdInfo,
     [
+        (of::DeviceId::new(c"apple,agx-t8122"), 0x8122u32),
         (of::DeviceId::new(c"apple,agx-t6030"), 0x6030u32),
         (of::DeviceId::new(c"apple,agx-t8132"), 0x8132u32),
         (of::DeviceId::new(c"apple,agx-t8140"), 0x8140u32),
