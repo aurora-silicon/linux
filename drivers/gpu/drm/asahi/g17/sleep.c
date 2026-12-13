@@ -736,6 +736,29 @@ out_unlock:
 	mutex_unlock(&asahi_g16_fabric_lock);
 }
 
+/*
+ * Cold-boot entry point: snapshot AGX fabric tunables while ps_gfx is already
+ * powered on with auto-PM disabled (before firmware enables idle gating, so
+ * platforms whose PMGR cannot raise an auto-gated domain directly in .prepare
+ * still capture their clean boot tunables without touching ps_gfx).
+ */
+void asahi_g16_fabric_capture(struct device *dev)
+{
+	struct device_node *np;
+	void __iomem *ps = NULL;
+	u32 offset;
+
+	np = asahi_g17_ps_node(dev);
+	if (np && !of_property_read_u32(np, "reg", &offset) && np->parent)
+		ps = asahi_g17_map(np->parent, NULL, 0, offset, 4);
+	of_node_put(np);
+	if (!ps)
+		return;
+
+	asahi_g16_fabric_save(dev, ps);
+	iounmap(ps);
+}
+
 static void asahi_g16_fabric_restore(struct device *dev)
 {
 	unsigned int restored;
