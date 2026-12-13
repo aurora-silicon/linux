@@ -744,6 +744,7 @@ static struct kunit_suite macsmc_hwmon_test_suite = {
  */
 #define FAN_TEST_F1350	0x44a8c000	/* 1350.0f */
 #define FAN_TEST_F2500	0x451c4000	/* 2500.0f */
+#define FAN_TEST_F3000	0x453b8000	/* 3000.0f */
 #define FAN_TEST_F5777	0x45b48800	/* 5777.0f */
 #define FAN_TEST_T60	0x42700000	/* 60.0f */
 #define FAN_TEST_T89	0x42b20000	/* 89.0f */
@@ -772,6 +773,8 @@ struct macsmc_fan_test {
 	int refused;
 	int mode_reads;
 	int manual_busy[2];
+	int auto_settle[2];
+	bool auto_settling[2];
 	int target_writes;
 	smc_key fail_key;
 	smc_key fail_read_key;
@@ -820,6 +823,12 @@ static int fan_test_read(struct apple_smc *smc, smc_key key, void *buf, size_t s
 	switch (key & 0xff00ffff) {
 	case __SMC_KEY('F', 0, 'M', 'd'):
 		t->mode_reads++;
+		if (t->auto_settling[i]) {
+			if (t->auto_settle[i] < INT_MAX && --t->auto_settle[i] <= 0) {
+				t->auto_settling[i] = false;
+				t->mode[i] = MACSMC_FAN_MODE_AUTO;
+			}
+		}
 		value = t->mode[i];
 		break;
 	case __SMC_KEY('F', 0, 'M', 'n'):
@@ -856,12 +865,15 @@ static int fan_test_write(struct apple_smc *smc, smc_key key, const void *buf, s
 		t->ftst_writes++;
 		t->ftst = value;
 		for (i = 0; i < ARRAY_SIZE(t->mode); i++) {
-			if (value && t->mode[i] == MACSMC_FAN_MODE_SYSTEM)
+			if (value && t->mode[i] == MACSMC_FAN_MODE_SYSTEM) {
 				t->mode[i] = MACSMC_FAN_MODE_AUTO;
-			else if (!value && !t->relock_stuck)
+			} else if (!value && !t->relock_stuck) {
+				t->auto_settling[i] = false;
 				t->mode[i] = MACSMC_FAN_MODE_SYSTEM;
-			else if (!value)
+			} else if (!value) {
+				t->auto_settling[i] = false;
 				t->mode[i] = t->relock_mode;
+			}
 		}
 		return size;
 	}
@@ -876,6 +888,13 @@ static int fan_test_write(struct apple_smc *smc, smc_key key, const void *buf, s
 			t->manual_busy[i]--;
 			return -EIO;
 		}
+		if (value == MACSMC_FAN_MODE_AUTO &&
+		    t->mode[i] == MACSMC_FAN_MODE_MANUAL &&
+		    t->auto_settle[i] > 0) {
+			t->auto_settling[i] = true;
+			return size;
+		}
+		t->auto_settling[i] = false;
 		t->mode[i] = value;
 		return size;
 	case __SMC_KEY('F', 0, 'T', 'g'):
@@ -2233,10 +2252,82 @@ static void macsmc_fan_test_suspend_dual_sibling(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->target_writes, 2);
 }
 
+/* Firmware may leave manual mode asynchronously after an AUTO write. */
+static void macsmc_fan_test_auto_settle(struct kunit *test)
+{
+	struct macsmc_fan_test *t = test->priv;
+	int reads;
+
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), 0);
+	/* The SMC stubs are task-local; keep system_wq off the watch while sleeping. */
+	cancel_delayed_work_sync(&t->hwmon.fan.watch);
+	t->auto_settle[0] = 3;
+	reads = t->mode_reads;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 0), 0);
+	KUNIT_EXPECT_EQ(test, t->auto_settle[0], 0);
+	KUNIT_EXPECT_GE(test, t->mode_reads, reads + 3);
+	fan_test_released(test, t);
+
+	/* An immediate fresh target succeeds once the prior release settled. */
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 3000), 0);
+	cancel_delayed_work_sync(&t->hwmon.fan.watch);
+	KUNIT_EXPECT_EQ(test, t->mode[0], MACSMC_FAN_MODE_MANUAL);
+	KUNIT_EXPECT_EQ(test, t->target[0], FAN_TEST_F3000);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 0), 0);
+	fan_test_released(test, t);
+
+	/* Releasing one fan while a sibling stays manual still waits for AUTO. */
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), 0);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 1, 2500), 0);
+	cancel_delayed_work_sync(&t->hwmon.fan.watch);
+	t->auto_settle[0] = 3;
+	reads = t->mode_reads;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 0), 0);
+	KUNIT_EXPECT_EQ(test, t->auto_settle[0], 0);
+	KUNIT_EXPECT_EQ(test, t->mode_reads, reads + 3);
+	KUNIT_EXPECT_EQ(test, t->mode[0], MACSMC_FAN_MODE_AUTO);
+	KUNIT_EXPECT_EQ(test, t->mode[1], MACSMC_FAN_MODE_MANUAL);
+	KUNIT_EXPECT_EQ(test, t->ftst, 1);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 3000), 0);
+	cancel_delayed_work_sync(&t->hwmon.fan.watch);
+	KUNIT_EXPECT_EQ(test, t->mode[0], MACSMC_FAN_MODE_MANUAL);
+	KUNIT_EXPECT_EQ(test, t->target[0], FAN_TEST_F3000);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 0), 0);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 1, 0), 0);
+	fan_test_released(test, t);
+}
+
+/* A fan that never leaves manual mode retains ownership for watch retry. */
+static void macsmc_fan_test_auto_settle_timeout(struct kunit *test)
+{
+	struct macsmc_fan_test *t = test->priv;
+	int reads;
+
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), 0);
+	/* Prevent the 2 s watch from firing on system_wq during the 3 s settle wait. */
+	cancel_delayed_work_sync(&t->hwmon.fan.watch);
+	t->auto_settle[0] = INT_MAX;
+	reads = t->mode_reads;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 0), -EBUSY);
+	KUNIT_EXPECT_GT(test, t->mode_reads, reads + 1);
+	KUNIT_EXPECT_TRUE(test, t->fans[0].manual);
+	KUNIT_EXPECT_TRUE(test, t->fans[0].release_pending);
+	KUNIT_EXPECT_EQ(test, t->hwmon.fan.manual, 1);
+	KUNIT_EXPECT_TRUE(test, t->hwmon.fan.unlocked);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&t->hwmon.fan.watch));
+
+	t->auto_settle[0] = 0;
+	fan_test_run_retry(t);
+	fan_test_released(test, t);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&t->hwmon.fan.watch));
+}
+
 static struct kunit_case macsmc_fan_test_cases[] = {
 	KUNIT_CASE(macsmc_fan_test_fault_mask),
 	KUNIT_CASE(macsmc_fan_test_stopped_manual_busy),
 	KUNIT_CASE_SLOW(macsmc_fan_test_manual_busy_timeout),
+	KUNIT_CASE(macsmc_fan_test_auto_settle),
+	KUNIT_CASE_SLOW(macsmc_fan_test_auto_settle_timeout),
 	KUNIT_CASE(macsmc_fan_test_spinning),
 	KUNIT_CASE(macsmc_fan_test_unlock_and_release),
 	KUNIT_CASE(macsmc_fan_test_clamp),
