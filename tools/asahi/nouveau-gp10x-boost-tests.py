@@ -97,8 +97,8 @@ def mutate(code, name):
         old = "if (volt_rw)\n\t\tplan->max_uv = max_uv;"
         new = "if (volt_rw)\n\t\tplan->max_uv = 0;"
     elif name == "round-pwm-twice":
-        old = "return gp100_volt_limit_uv(&volt->base, temp);"
-        new = "return gp100_volt_max_uv_get(&volt->base, temp);"
+        old = "*max_uv = gp100_volt_limit_uv(&volt->base, temp);"
+        new = "*max_uv = gp100_volt_max_uv_get(&volt->base, temp);"
     elif name == "wrong-pwm-divider":
         old = "? volt->sor_period : volt->period"
         new = "? volt->period : volt->sor_period"
@@ -376,6 +376,11 @@ static int nvkm_volt_set_uv(struct nvkm_volt *v, u32 uv, int direction)
 	v->uv = uv;
 	return 0;
 }
+static int gp100_volt_drop_uv(struct nvkm_volt *v, u32 uv, u32 khz)
+{
+	assert(khz);
+	return nvkm_volt_set_uv(v, uv, -1);
+}
 """
 
 HARNESS_TESTS = r"""
@@ -474,20 +479,22 @@ static void test_pwm_limit(void)
 		.mode = GP100_VOLT_MODE_THERM_PWM, .period = 61, .sor_period = 30,
 		.writable = true,
 	};
-	u32 planned, duty;
+	u32 planned, duty, limit;
 
 	fake_rel_uv = 930000;
 	/* 53 counts fit the limit, but the planner reports only whole uV. */
 	planned = gp100_volt_max_uv_get(&v.base, 54);
 	assert(planned == 400000 + 53 * 600000 / 61);
+	assert(!gp100_volt_live_limit(&v, planned, 0, &limit));
 	assert(!gp100_volt_calc_duty(&v.psv, v.period, v.base.min_uv,
-				     gp100_volt_live_max_uv(&v), planned, &duty));
+				     limit, planned, &duty));
 	assert(duty == 53);
 
 	/* A true ceiling at the truncated value must still reject count 53. */
 	fake_rel_uv = planned;
+	assert(!gp100_volt_live_limit(&v, planned, 0, &limit));
 	assert(!gp100_volt_calc_duty(&v.psv, v.period, v.base.min_uv,
-				     gp100_volt_live_max_uv(&v), planned, &duty));
+				     limit, planned, &duty));
 	assert(duty == 52);
 	/* The lower count cannot satisfy the original clock request. */
 	assert(gp100_volt_target_duty(&v, v.period, fake_rel_uv, planned, &duty) == -ERANGE);
@@ -498,14 +505,27 @@ static void test_pwm_limit(void)
 	fake_rel_uv = 960000;
 	planned = gp100_volt_max_uv_get(&v.base, 54);
 	assert(planned == 940000);
+	assert(!gp100_volt_live_limit(&v, planned, 0, &limit));
 	assert(!gp100_volt_calc_duty(&v.psv, v.sor_period, v.base.min_uv,
-				     gp100_volt_live_max_uv(&v), planned, &duty));
+				     limit, planned, &duty));
 	assert(duty == 27);
 	assert(gp100_volt_target_duty(&v, v.sor_period, planned - 1, planned, &duty) == -ERANGE);
 	assert(!gp100_volt_target_duty(&v, v.sor_period, planned, planned, &duty));
 	assert(duty == 27);
+	/* The last temperature read can lower only the frequency limit. */
+	b.low_ceiling = SPPLL0;
+	b.warm_ceiling = SPPLL0 - 1000;
+	assert(gp100_volt_live_limit(&v, planned, SPPLL0, &limit) == -ERANGE);
+	assert(!gp100_volt_live_limit(&v, planned, b.warm_ceiling, &limit));
+	assert(limit == v.base.max_uv);
+	b.fail_uv = planned;
+	assert(gp100_volt_live_limit(&v, planned, SPPLL0, &limit) == -EIO);
+	b.fail_uv = 0;
+	t.reads = 0;
+	t.temp = -EIO;
+	assert(gp100_volt_live_limit(&v, planned, SPPLL0, &limit) == -EIO);
 	fake_rel_uv = 0;
-	assert(!gp100_volt_live_max_uv(&v));
+	assert(!gp100_volt_live_limit(&v, planned, 0, &limit) && !limit);
 }
 
 static void test_pwm_boundary(void)
@@ -1666,7 +1686,7 @@ def main():
         extract_func(clk_c.parent.parent / "volt/gp100.c", "gp100_volt_floor_uv("),
         extract_func(clk_c.parent.parent / "volt/gp100.c", "gp100_volt_limit_uv("),
         extract_func(clk_c.parent.parent / "volt/gp100.c", "gp100_volt_max_uv_get("),
-        extract_func(clk_c.parent.parent / "volt/gp100.c", "gp100_volt_live_max_uv("),
+        extract_func(clk_c.parent.parent / "volt/gp100.c", "gp100_volt_live_limit("),
         extract_func(clk_c.parent.parent / "volt/gp100.c", "gp100_volt_calc_duty("),
         extract_func(clk_c.parent.parent / "volt/base.c", "nvkm_volt_floor_uv("),
         extract_func(clk_c.parent.parent / "volt/gp100.c", "gp100_volt_target_duty("),

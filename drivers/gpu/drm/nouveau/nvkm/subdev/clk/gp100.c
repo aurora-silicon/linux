@@ -2332,32 +2332,29 @@ lower_volt:
 	if (plan->need_volt && plan->req_uv && cur_uv > 0 &&
 	    plan->req_uv < (u32)cur_uv &&
 	    gp100_clk_slaves_synced(clk, clk->cur_khz)) {
-		u32 verified_khz = 0;
-
 		if (!gp100_clk_refresh_temp(clk, plan, cur_uv, true)) {
 			if (plan->max_uv && plan->max_uv < plan->req_uv)
 				goto replan;
 			return 0;
 		}
 
-		if ((plan->req_uv <= clk->boot_uv &&
-		     clk->cur_khz <= clk->boot_gpc_khz) ||
-		    (bios &&
-		     !nvbios_vfe_gpc_max_khz(bios, plan->req_uv, plan->temp_c,
-					     &verified_khz) &&
-		     verified_khz >= clk->cur_khz)) {
-			ret = nvkm_volt_set_uv(device->volt, plan->req_uv, -1);
-			if (ret == -ERANGE)
-				goto replan;
+		if (plan->safe_stepdown && plan->req_uv <= clk->boot_uv &&
+		    clk->cur_khz <= clk->boot_gpc_khz) {
+			(void)nvkm_volt_set_uv(device->volt, plan->req_uv, -1);
+			return 0;
 		}
+
+		ret = gp100_volt_drop_uv(device->volt, plan->req_uv, clk->cur_khz);
+		if (ret == -ERANGE)
+			goto replan;
 	}
 
 	return 0;
 
 replan:
 	/*
-	 * The limit fell below the checked voltage, possibly as late as
-	 * duty conversion. Replan once and only accept a lower clock.
+	 * The live curve or PWM limit no longer covers the plan.
+	 * Replan once and only accept a lower clock.
 	 * Return the applied rate to devfreq through the original plan.
 	 */
 	if (replanned || plan->safe_stepdown)

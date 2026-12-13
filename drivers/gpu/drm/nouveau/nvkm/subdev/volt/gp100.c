@@ -197,24 +197,35 @@ gp100_volt_max_uv_get(struct nvkm_volt *base, int temp_c)
 	return gp100_volt_floor_uv(base, max_uv) ?: max_uv;
 }
 
-static u32
-gp100_volt_live_max_uv(struct gp100_volt *volt)
+static int
+gp100_volt_live_limit(struct gp100_volt *volt, u32 uv, u32 gpc_khz, u32 *max_uv)
 {
 	struct nvkm_device *device = volt->base.subdev.device;
-	int temp = 50;
+	int temp = device->therm ? nvkm_therm_temp_get(device->therm) : -ENODEV;
 
-	if (device->therm) {
-		int t = nvkm_therm_temp_get(device->therm);
+	if (temp < 0 || temp >= 120) {
+		if (gpc_khz)
+			return -EIO;
+		temp = 50;
+	}
 
-		if (t >= 0 && t < 120)
-			temp = t;
+	/* Use the same sample for the frequency and reliability curves. */
+	if (gpc_khz) {
+		u32 ceiling;
+
+		if (!device->bios ||
+		    nvbios_vfe_gpc_max_khz(device->bios, uv, temp, &ceiling))
+			return -EIO;
+		if (ceiling < gpc_khz)
+			return -ERANGE;
 	}
 
 	/*
 	 * The setter converts this limit to a duty count. Passing the
 	 * planner's truncated voltage here can lose a full PWM step.
 	 */
-	return gp100_volt_limit_uv(&volt->base, temp);
+	*max_uv = gp100_volt_limit_uv(&volt->base, temp);
+	return 0;
 }
 
 static int
@@ -440,7 +451,7 @@ gp100_volt_set_sor_locked(struct gp100_volt *volt, u32 uv, u32 max_uv)
 }
 
 static int
-gp100_volt_set(struct nvkm_volt *base, u32 uv)
+gp100_volt_program(struct nvkm_volt *base, u32 uv, u32 gpc_khz)
 {
 	struct gp100_volt *volt = gp100_volt(base);
 	struct nvkm_device *device = base->subdev.device;
@@ -454,7 +465,9 @@ gp100_volt_set(struct nvkm_volt *base, u32 uv)
 		goto out;
 	}
 
-	max_uv = gp100_volt_live_max_uv(volt);
+	ret = gp100_volt_live_limit(volt, uv, gpc_khz, &max_uv);
+	if (ret)
+		goto out;
 	if (!max_uv) {
 		/*
 		 * When the VBIOS reliability equation fails to evaluate,
@@ -501,6 +514,12 @@ gp100_volt_set(struct nvkm_volt *base, u32 uv)
 out:
 	mutex_unlock(&volt->lock);
 	return ret;
+}
+
+static int
+gp100_volt_set(struct nvkm_volt *base, u32 uv)
+{
+	return gp100_volt_program(base, uv, 0);
 }
 
 static int
@@ -662,7 +681,7 @@ gp100_volt_oneinit(struct nvkm_volt *base)
 {
 	struct gp100_volt *volt = gp100_volt(base);
 	struct nvkm_device *device = base->subdev.device;
-	u32 period, plm, min_uv, max_uv, duty;
+	u32 period, plm, min_uv, max_uv, duty, live_uv;
 	bool bounds_ok;
 	int boot_uv;
 
@@ -687,7 +706,7 @@ gp100_volt_oneinit(struct nvkm_volt *base)
 	 * it evaluates cleanly before enabling voltage writes.
 	 */
 	if (bounds_ok && volt->psv.rel_vfe_idx != 0xff &&
-	    !gp100_volt_live_max_uv(volt)) {
+	    (gp100_volt_live_limit(volt, 0, 0, &live_uv) || !live_uv)) {
 		nvkm_warn(&base->subdev,
 			  "VBIOS reliability VFE idx %u failed to evaluate; keeping volt ro\n",
 			  volt->psv.rel_vfe_idx);
@@ -756,6 +775,24 @@ gp100_volt_func = {
 	.max_uv_get = gp100_volt_max_uv_get,
 	.set_id = gp100_volt_set_id,
 };
+
+/* Only a running clock needs a curve check at the point of the drop. */
+int
+gp100_volt_drop_uv(struct nvkm_volt *base, u32 uv, u32 gpc_khz)
+{
+	int prev;
+
+	if (!base || base->func != &gp100_volt_func || !gpc_khz ||
+	    !base->min_uv || uv < base->min_uv || uv > base->max_uv)
+		return -EINVAL;
+
+	prev = gp100_volt_get(base);
+	if (prev <= 0)
+		return prev ?: -EIO;
+	if (uv >= (u32)prev)
+		return 0;
+	return gp100_volt_program(base, uv, gpc_khz);
+}
 
 int
 gp100_volt_new(struct nvkm_device *device, enum nvkm_subdev_type type,
