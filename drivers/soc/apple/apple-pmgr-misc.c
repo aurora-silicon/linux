@@ -1979,7 +1979,9 @@ static bool apple_pmgr_pmp_running(void)
 	pdev = of_find_device_by_node(np);
 	if (!pdev)
 		return false;
+	device_lock(&pdev->dev);
 	bound = device_is_bound(&pdev->dev);
+	device_unlock(&pdev->dev);
 	put_device(&pdev->dev);
 	return bound;
 }
@@ -2423,6 +2425,8 @@ static int apple_pmgr_misc_probe(struct platform_device *pdev)
 		if (ret)
 			return ret;
 		scoped_guard(rwsem_write, &apple_pmgr_inst_sem) {
+			if (apple_pmgr_misc_inst)
+				return -EBUSY;
 			/* Publish only a set-up instance; pairs with the readers' acquire. */
 			smp_store_release(&apple_pmgr_misc_inst, misc);
 			if (!misc->pmp_owned && !READ_ONCE(idle_fabric_pstate_explicit) &&
