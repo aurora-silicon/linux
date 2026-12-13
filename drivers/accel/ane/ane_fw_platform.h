@@ -156,14 +156,22 @@ struct ane_fw_platform {
 	 */
 	const char *pmp_report;
 	/*
-	 * Staged (H17) backend: the power state words in the "pmgr" window
+	 * Staged (H17/H18) backend: the power state words in the "pmgr" window
 	 * (ANE_SYS, which genpd owns, then the CPU and the sub-block, which the
-	 * backend switches), the ANE DART compatible and revision, the DAPF
-	 * record count and the pinned TEXT digest.
+	 * backend switches), the ANE DART compatible, revision and count (0
+	 * means three), whether host-side CE bring-up is absent (H18 firmware
+	 * initializes IPCE itself), the push-telemetry register offset (0 means
+	 * 0x196c000), the DAPF record count and the pinned TEXT digest.
 	 */
 	u32 pmgr_sys, pmgr_cpu, pmgr_subblock;
 	const char *dart_compatible;
 	u16 dart_revision;
+	u8 dart_count;
+	bool no_ce;
+	bool cpu_with_sys;
+	bool postoffice_mbox;
+	u32 cold_status;
+	u32 telemetry_offset;
 	u8 dapf_count;
 	const u8 *text_pin;
 	/* H16: an aux-3 window, which the build's XL tunables go to. */
@@ -191,6 +199,21 @@ struct ane_fw_platform {
 	const struct ane_fw_platform *next_build;
 	const char *build_name;
 };
+
+static inline unsigned int ane_fw_dart_count(const struct ane_fw_platform *soc)
+{
+	return soc->dart_count ?: 3;
+}
+
+static inline u32 ane_fw_cold_status(const struct ane_fw_platform *soc)
+{
+	return soc->cold_status ?: 0x6a;
+}
+
+static inline u32 ane_fw_telemetry_offset(const struct ane_fw_platform *soc)
+{
+	return soc->telemetry_offset ?: 0x196c000;
+}
 
 static inline u32 ane_fw_bridge_op_apply(u32 current_val,
 					 const struct ane_fw_bridge_op *op)
@@ -243,7 +266,7 @@ ane_fw_sleep_path(const struct ane_fw_platform *platform)
 }
 
 extern const struct ane_fw_platform ane_h16_platform, ane_h17_platform, ane_t6050_platform,
-				    ane_t8142_platform;
+				    ane_t8142_platform, ane_t8152_platform;
 extern const struct ane_fw_platform ane_t8122_platform;
 extern const struct ane_fw_platform ane_t6030_platform, ane_t6031_platform;
 extern const struct ane_fw_platform ane_t8112_platform;

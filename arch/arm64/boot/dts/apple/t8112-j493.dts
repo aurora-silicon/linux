@@ -346,7 +346,6 @@
 
 &isp {
 	apple,platform-id = <6>;
-	apple,camera-indicator = <&dcp>;
 };
 
 &pmp_report_isp_sys {

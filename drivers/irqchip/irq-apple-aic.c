@@ -387,6 +387,11 @@ static const struct aic_info aic3_t6041_info __initconst = {
 	.fw_suspend = true,
 };
 
+/*
+ * The M3 family's AICv3: T6030 (M3 Pro), and the same aic,3 in the ADTs of T8122 (M3) and
+ * T6031/T6034 (M3 Max). Its configuration is kept across a firmware-driven suspend or a
+ * hibernation by reading it back before and writing it again after.
+ */
 static const struct aic_info aic3_t6030_info __initconst = {
 	.version = 3,
 	.irq_cfg = AIC3_IRQ_CFG,
@@ -461,8 +466,18 @@ static const struct of_device_id aic_info_match[] = {
 		.data = &aic3_t6030_info,
 	},
 	{
-		.compatible = "apple,t8122-aic3",
+		/* T8152 (M6): the plain AICv3, without the fw_suspend save and restore. */
+		.compatible = "apple,t8152-aic3",
 		.data = &aic3_info,
+	},
+	{
+		/* T6034's AIC is the T6031's. */
+		.compatible = "apple,t6031-aic3",
+		.data = &aic3_t6030_info,
+	},
+	{
+		.compatible = "apple,t8122-aic3",
+		.data = &aic3_t6030_info,
 	},
 	{}
 };
@@ -692,11 +707,10 @@ static int aic_irq_set_type(struct irq_data *d, unsigned int type)
 }
 
 /*
- * The only system sleep state on these SoCs is suspend-to-idle, in which the
- * AIC stays powered and keeps delivering every unmasked interrupt to the CPUs
- * idling in WFI. There is no separate wake logic to configure, so any IRQ may
- * be a wakeup source: let enable_irq_wake() succeed and leave it to the IRQ
- * core to keep wake-armed interrupts enabled across suspend_device_irqs().
+ * During suspend-to-idle the AIC stays powered and any unmasked IRQ can
+ * wake a CPU from WFI. There is no separate wake configuration. Keep
+ * wake-armed IRQs enabled and ask the IRQ core to mask non-wake IRQs in
+ * hardware, since a lazy disable would still allow the first interrupt.
  */
 static struct irq_chip aic_chip = {
 	.name = "AIC",
@@ -705,7 +719,7 @@ static struct irq_chip aic_chip = {
 	.irq_eoi = aic_irq_eoi,
 	.irq_set_affinity = aic_irq_set_affinity,
 	.irq_set_type = aic_irq_set_type,
-	.flags = IRQCHIP_SKIP_SET_WAKE,
+	.flags = IRQCHIP_SKIP_SET_WAKE | IRQCHIP_MASK_ON_SUSPEND,
 };
 
 static struct irq_chip aic2_chip = {
@@ -714,7 +728,7 @@ static struct irq_chip aic2_chip = {
 	.irq_unmask = aic_irq_unmask,
 	.irq_eoi = aic_irq_eoi,
 	.irq_set_type = aic_irq_set_type,
-	.flags = IRQCHIP_SKIP_SET_WAKE,
+	.flags = IRQCHIP_SKIP_SET_WAKE | IRQCHIP_MASK_ON_SUSPEND,
 };
 
 /*
@@ -740,7 +754,7 @@ static struct irq_chip aic2_routed_chip = {
 	.irq_eoi = aic_irq_eoi,
 	.irq_set_affinity = aic2_routed_irq_set_affinity,
 	.irq_set_type = aic_irq_set_type,
-	.flags = IRQCHIP_SKIP_SET_WAKE,
+	.flags = IRQCHIP_SKIP_SET_WAKE | IRQCHIP_MASK_ON_SUSPEND,
 };
 
 /*

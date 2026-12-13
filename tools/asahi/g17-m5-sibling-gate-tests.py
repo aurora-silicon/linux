@@ -323,6 +323,8 @@ impl compute::Queue {
     fn released_at(&self) -> u64 { 0 }
     fn vacancy_pending(&self) -> bool { false }
     fn pool_serves(&self, vm: u32) -> bool { self.pool_vm == vm }
+    // The backing of a closed owner, or of the asking one.
+    fn backing_free_for(&self, _: u64) -> bool { true }
     fn pool_fits(&self, required: ComputeCapacity) -> bool { self.pool_cap >= required.0 }
     fn has_ring(&self) -> bool { true }
     fn context(&self) -> Option<&Arc<Context>> { None }

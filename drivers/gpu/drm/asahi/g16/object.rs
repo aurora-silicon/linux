@@ -54,10 +54,13 @@ pub(crate) enum Class {
     /// teardown, so its owner is never dropped. A kernel GPU task lower alias stays uncached, as
     /// macOS maps its work items for the GPU; host stores to such an object are cleaned to the
     /// point of coherency for it ([`FwObject::write`]). Host readback of any firmware- or
-    /// GPU-written field inside a `FwCoherent` record (such as 26B123 compute `work_ticks`) must
-    /// call [`FwObject::sync_for_cpu`] first to clean+invalidate the CPU lines to PoC; because
-    /// prior host stores were already cleaned to PoC before publication and no host store occurs
-    /// while in flight, clean+invalidate never overwrites firmware/GPU writes.
+    /// GPU-written field inside a `FwCoherent` record (such as the compute `fw_stamp`) must call
+    /// [`FwObject::sync_for_cpu`] first to clean+invalidate the CPU lines to PoC; because prior
+    /// host stores were already cleaned to PoC before publication and no host store occurs while
+    /// in flight, clean+invalidate never overwrites firmware/GPU writes. It does not reach the
+    /// ASC's own cache: a field the firmware stored can stay there, invisible to the host, until
+    /// the ASC evicts the line, so nothing the host must see promptly may live only here (26B123
+    /// compute ticks, #5487).
     FwCoherent,
     /// Firmware device mapping.
     #[allow(dead_code)]
@@ -185,7 +188,8 @@ impl FwObject {
 
     /// Invalidates CPU cache lines covering `len` bytes at `offset` when this object uses a
     /// cacheable host mapping (`Class::FwCoherent`), ensuring subsequent CPU reads observe
-    /// firmware- or GPU-written words (e.g. 26B123 compute `work_ticks`) after publication.
+    /// firmware- or GPU-written words that reached memory (e.g. the compute `fw_stamp`) after
+    /// publication. Words still held in the ASC's cache stay invisible (`Class::FwCoherent`).
     pub(crate) fn sync_for_cpu(&self, offset: usize, len: usize) -> Result {
         let p = self.ptr(offset, len)?;
         if self.cached_cpu {

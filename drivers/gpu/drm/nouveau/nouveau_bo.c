@@ -1207,17 +1207,22 @@ nouveau_bo_move(struct ttm_buffer_object *bo, bool evict,
 			hop->flags = 0;
 			return -EMULTIHOP;
 		}
-		if (nvxx_fb(drm) && nvxx_fb(drm)->ram)
-			gp100_ram_idle_touch(nvxx_fb(drm)->ram);
+		if (nvxx_fb(drm))
+			nvkm_ram_fb_active_get(nvxx_fb(drm)->ram);
 		ret = nouveau_bo_move_m2mf(bo, evict, ctx,
 					   new_reg);
-	} else
+	} else {
+		if (nvxx_fb(drm))
+			nvkm_ram_fb_active_get(nvxx_fb(drm)->ram);
 		ret = -ENODEV;
+	}
 
 	if (ret) {
 		/* Fallback to software copy. */
 		ret = ttm_bo_move_memcpy(bo, ctx, new_reg);
 	}
+	if (nvxx_fb(drm))
+		nvkm_ram_fb_active_put(nvxx_fb(drm)->ram);
 
 out:
 	if (drm->client.device.info.family < NV_DEVICE_INFO_V0_TESLA) {

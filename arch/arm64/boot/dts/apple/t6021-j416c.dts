@@ -81,3 +81,5 @@
 		apple,fan-manual-control;
 	};
 };
+
+#include "macbook-pro-16-lcd-camera-cutout.dtsi"
