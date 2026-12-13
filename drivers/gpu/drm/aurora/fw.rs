@@ -1203,10 +1203,9 @@ pub(crate) fn rt_compute_blocker(
         .map(|(_, f)| f.clone())
 }
 
-/// Classic: what firmware's UMA manager table names for one SCS unit's slot
-/// (`Firmware::classic_scs_bind`).
+/// The current and retiring manager pages for one Classic pool binding.
 pub(crate) struct ScsBinding {
-    /// The manager page the slot's last SCS command published with.
+    /// The manager page the last command published with.
     bound: Option<Arc<crate::vm::ClassicScsFw>>,
     /// The page that one replaced, until the command that replaced it retires.
     replaced: Option<(Arc<crate::vm::ClassicScsFw>, Fence)>,
@@ -2743,7 +2742,7 @@ pub(crate) struct Firmware {
     #[pin]
     classic_boot_graph: Mutex<Option<FwObj>>,
     #[pin]
-    pub(crate) classic_comp_pool: Mutex<Option<KBox<crate::vm::ClassicComputePool>>>,
+    classic_base_bound: Mutex<ScsBinding>,
     #[pin]
     classic_comp_pipes: Mutex<[Option<KBox<ClassicCompPipe>>; CLASSIC_COMP_MAX_PIPES]>,
     #[pin]
@@ -2994,7 +2993,7 @@ impl Firmware {
                 sksm_queue_va: [const { AtomicU64::new(0) }; MAX_QIDS as usize],
                 init_store <- new_mutex!(None),
                 classic_boot_graph <- new_mutex!(None),
-                classic_comp_pool <- new_mutex!(None),
+                classic_base_bound <- new_mutex!(ScsBinding::NONE),
                 classic_comp_pipes <- new_mutex!([const { None }; CLASSIC_COMP_MAX_PIPES]),
                 classic_render_pipes <- new_mutex!(ClassicRenderPipePool {
                     in_use: 0,
@@ -7122,6 +7121,16 @@ impl Firmware {
         let _ = tr.active_comps.push_within_capacity((vm_id, fence));
     }
 
+    /// Keep the base manager through the retirement of its replacement. SCS
+    /// units have separate leases since a VM can alternate between the two.
+    pub(crate) fn classic_base_bind(
+        &self,
+        page: &Arc<crate::vm::ClassicScsFw>,
+        fence: &Fence,
+    ) -> Option<Arc<crate::vm::ClassicScsFw>> {
+        self.classic_base_bound.lock().bind(page, fence)
+    }
+
     /// Classic: SCS unit `k`'s manager page `page` is what firmware's UMA manager table names for
     /// the unit's slot from the command with `fence` on, in the kick gate (`ScsBinding::bind`).
     pub(crate) fn classic_scs_bind(
@@ -10328,7 +10337,7 @@ impl Firmware {
             tr.pub_renders.clear();
             tr.pub_mesh.clear();
         }
-        let _ = self.classic_comp_pool.lock().take();
+        let _ = core::mem::replace(&mut *self.classic_base_bound.lock(), ScsBinding::NONE);
         let _ = core::mem::replace(
             &mut *self.classic_scs_bound.lock(),
             [const { ScsBinding::NONE }; crate::vm::CLASSIC_SCS_UNITS],

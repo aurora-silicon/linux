@@ -12926,6 +12926,26 @@ mod tests {
         );
     }
 
+    /// Two VMs use the same pool addresses. Each starts with a clean manager
+    /// and a submission counter in its own page, even after page reuse.
+    #[test]
+    fn test_classic_base_manager_per_vm() {
+        let mut page = [0xffu8; 0x108];
+        let read = |p: &[u8], off: usize| {
+            u64::from_le_bytes(ok!(ok!(p.get(off..off + 8)).try_into()))
+        };
+        for va in [0xffff_fc20_0040_0000, 0xffff_fc20_0040_4000] {
+            vm::init_classic_base_manager(&mut page, va);
+            assert_eq!(read(&page, 0), va);
+            assert_eq!(read(&page, 0x14), 0x70_0600_0000);
+            assert_eq!(read(&page, 0x30), 0x70_0602_0000);
+            assert_eq!(read(&page, 0x4c), va + 0x100);
+            assert_eq!(read(&page, 0x54), 0);
+            assert_eq!(read(&page, 0x100), 0);
+            page.fill(0xaa);
+        }
+    }
+
     /// A Classic VM's SCS units as stock places them (g16/hw.rs:1336-1398, g16/slots.rs:135-238,
     /// g16/fw/buffer.rs:210-258): unit k's pool and then its freelist in its 256 MiB window from
     /// 0x70_6000_0000, its records at the base unit's offsets from 0x70_b800_0000 + k * 64 MiB,

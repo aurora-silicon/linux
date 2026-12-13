@@ -9763,9 +9763,8 @@ impl Queue {
                             || cmd.compute.compute_flags
                                 & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_AS_BUILD
                                 != 0);
-                    /* An SCS manager page firmware's table no longer names, dropped after the
-                     * kick gate (`Firmware::classic_scs_bind`). */
-                    let mut _scs_freed: Option<Arc<crate::vm::ClassicScsFw>> = None;
+                    /* Drop the displaced UMA page outside the kick gate. */
+                    let mut _manager_freed: Option<Arc<crate::vm::ClassicScsFw>> = None;
 
                     /* Classic cross-VM claim, taken before enter_kick_gate and alive until
                      * classic_note_{compute,render}() runs. Another VM's work keeping it out
@@ -9902,11 +9901,12 @@ impl Queue {
                             /* Bumps the UMA "submitted" counter firmware reads: only once the
                              * fence exists, so a failed push never leaves it one ahead. A KICK
                              * with scratch runs on the VM's SCS-capable units. */
-                            let (pool, scs_unit) = if scs.needed != 0 {
+                            let (pool, unit, manager) = if scs.needed != 0 {
                                 let (refs, _seeds, k, page) = self.vm.commit_classic_scs()?;
-                                (refs, Some((k, page)))
+                                (refs, Some(k), page)
                             } else {
-                                (self.vm.commit_classic_compute_pool(&self.fw)?, None)
+                                let (refs, page) = self.vm.commit_classic_compute_pool()?;
+                                (refs, None, page)
                             };
                             self.stamp_slot.set_ray(stamp_val, long, false);
                             let pipe: &mut ClassicCompPipe =
@@ -10058,9 +10058,10 @@ impl Queue {
                             pipe.registered = true;
                             self.fw
                                 .classic_note_compute(self.vm.id, fence.clone(), classic_rt);
-                            if let Some((k, page)) = scs_unit.as_ref() {
-                                _scs_freed = self.fw.classic_scs_bind(*k, page, &fence);
-                            }
+                            _manager_freed = match unit {
+                                Some(k) => self.fw.classic_scs_bind(k, &manager, &fence),
+                                None => self.fw.classic_base_bind(&manager, &fence),
+                            };
                             g.last_was_compute = true;
                             fence
                         } else {
@@ -10981,7 +10982,7 @@ impl Queue {
                         pipe.slot_fs_head[rslot] = fs_head;
                         pipe.registered = true;
                         if let Some(page) = scs_page.as_ref() {
-                            _scs_freed = pipe.scs_bound.bind(page, &fence);
+                            _manager_freed = pipe.scs_bound.bind(page, &fence);
                         }
                         /* A stop the sweep of which missed this push (see below). */
                         if !self.fw.is_healthy() {
