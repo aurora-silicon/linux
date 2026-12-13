@@ -1657,11 +1657,15 @@ static int
 nvkm_gsp_radix3_sg(struct nvkm_gsp *gsp, struct sg_table *sgt, u64 size,
 		   struct nvkm_gsp_radix3 *rx3)
 {
-	struct sg_dma_page_iter sg_dma_iter;
-	struct scatterlist *sg;
+	const unsigned int entries = GSP_PAGE_SIZE / sizeof(u64);
+	struct scatterlist *sg, *dst;
+	u64 *pte, pages = DIV_ROUND_UP_ULL(size, GSP_PAGE_SIZE);
 	size_t bufsize;
-	u64 *pte;
-	int ret, i, page_idx = 0;
+	unsigned int i, off;
+	int ret;
+
+	if (!pages || pages > entries * entries)
+		return -EINVAL;
 
 	ret = nvkm_gsp_mem_ctor(gsp, GSP_PAGE_SIZE, &rx3->lvl0);
 	if (ret)
@@ -1672,7 +1676,7 @@ nvkm_gsp_radix3_sg(struct nvkm_gsp *gsp, struct sg_table *sgt, u64 size,
 		goto lvl1_fail;
 
 	// Allocate level 2
-	bufsize = ALIGN((size / GSP_PAGE_SIZE) * sizeof(u64), GSP_PAGE_SIZE);
+	bufsize = ALIGN(pages * sizeof(u64), GSP_PAGE_SIZE);
 	ret = nvkm_gsp_sg(gsp->subdev.device, bufsize, &rx3->lvl2);
 	if (ret)
 		goto lvl2_fail;
@@ -1681,30 +1685,30 @@ nvkm_gsp_radix3_sg(struct nvkm_gsp *gsp, struct sg_table *sgt, u64 size,
 	pte = rx3->lvl0.data;
 	*pte = rx3->lvl1.addr;
 
-	// Write the bus address of each page in level 2 to level 1
+	/* A single host page can contain several GSP page tables. */
 	pte = rx3->lvl1.data;
-	for_each_sgtable_dma_page(&rx3->lvl2, &sg_dma_iter, 0)
-		*pte++ = sg_page_iter_dma_address(&sg_dma_iter);
-
-	dma_sync_sgtable_for_cpu(gsp->subdev.device->dev, &rx3->lvl2, DMA_BIDIRECTIONAL);
-
-	// Finally, write the bus address of each page in sgt to level 2
-	for_each_sgtable_sg(&rx3->lvl2, sg, i) {
-		void *sgl_end;
-
-		pte = sg_virt(sg);
-		sgl_end = (void *)pte + sg->length;
-
-		for_each_sgtable_dma_page(sgt, &sg_dma_iter, page_idx) {
-			*pte++ = sg_page_iter_dma_address(&sg_dma_iter);
-			page_idx++;
-
-			// Go to the next scatterlist for level 2 if we've reached the end
-			if ((void *)pte >= sgl_end)
-				break;
+	for_each_sgtable_dma_sg(&rx3->lvl2, sg, i) {
+		for (off = 0; off < sg_dma_len(sg) && bufsize; off += GSP_PAGE_SIZE) {
+			*pte++ = sg_dma_address(sg) + off;
+			bufsize -= GSP_PAGE_SIZE;
 		}
 	}
 
+	dma_sync_sgtable_for_cpu(gsp->subdev.device->dev, &rx3->lvl2, DMA_BIDIRECTIONAL);
+
+	/* Level 2 has one entry per GSP page, across all DMA segments. */
+	dst = rx3->lvl2.sgl;
+	pte = sg_virt(dst);
+	for_each_sgtable_dma_sg(sgt, sg, i) {
+		for (off = 0; off < sg_dma_len(sg) && pages; off += GSP_PAGE_SIZE) {
+			*pte++ = sg_dma_address(sg) + off;
+			pages--;
+			if (pages && pte == (u64 *)sg_virt(dst) + dst->length / sizeof(*pte)) {
+				dst = sg_next(dst);
+				pte = sg_virt(dst);
+			}
+		}
+	}
 	dma_sync_sgtable_for_device(gsp->subdev.device->dev, &rx3->lvl2, DMA_BIDIRECTIONAL);
 
 	if (ret) {
@@ -1740,8 +1744,10 @@ r535_gsp_fini(struct nvkm_gsp *gsp, enum nvkm_suspend_state suspend)
 			return ret;
 
 		ret = nvkm_gsp_radix3_sg(gsp, &gsp->sr.sgt, len, &gsp->sr.radix3);
-		if (ret)
+		if (ret) {
+			nvkm_gsp_sg_free(gsp->subdev.device, &gsp->sr.sgt);
 			return ret;
+		}
 
 		ret = nvkm_gsp_mem_ctor(gsp, sizeof(*sr), &gsp->sr.meta);
 		if (ret)
