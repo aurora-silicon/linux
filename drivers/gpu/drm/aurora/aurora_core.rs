@@ -14447,4 +14447,10 @@ mod tests {
         /* Waiting 128 turns rises to HIGH (1), outranking a freshly arriving MEDIUM (2). */
         assert!(outranked(2, eff(2, 0), [(1, eff(3, 2 * AGE))]));
     }
+
+    #[test]
+    fn test_pcore_wait_util_min_valid() {
+        let u = shim::pcore_wait_util_min();
+        assert!(u >= 512 && u < 1024);
+    }
 }
