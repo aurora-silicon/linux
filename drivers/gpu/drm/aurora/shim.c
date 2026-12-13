@@ -372,13 +372,16 @@ err:
 /*
  * PMGR automatic power management of the device's GPU domain, which lets a firmware that powers
  * the GPU off while idle change the domain's actual state behind the retained vote (stock
- * g16/glue.c asahi_g16_set_auto_pm). A PMGR without it is not an error.
+ * g16/glue.c asahi_g16_set_auto_pm, linux#5724). Return -EOPNOTSUPP verbatim so callers record
+ * auto_pm_enabled only when PMGR actually manages auto-PM for this domain.
  */
 int aurora_shim_set_auto_pm(struct device *dev, bool enable)
 {
-	int ret = apple_pmgr_ps_set_auto_pm(dev, enable);
-
-	return ret == -EOPNOTSUPP ? 0 : ret;
+#if IS_ENABLED(CONFIG_APPLE_PMGR_PWRSTATE)
+	return apple_pmgr_ps_set_auto_pm(dev, enable);
+#else
+	return -EOPNOTSUPP;
+#endif
 }
 
 void aurora_shim_pm_post_fw_ready(struct aurora_pm_ctx *ctx)

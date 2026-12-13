@@ -14331,4 +14331,26 @@ mod tests {
         assert!(!vm::should_evict_abandoned_vm(true, false, true, 0));
         assert!(!vm::should_evict_abandoned_vm(true, true, false, 0));
     }
+
+    #[test]
+    fn test_classic_idle_power_guard_mode() {
+        use fw::{classic_power_guard_mode, ClassicPowerGuard};
+        assert_eq!(classic_power_guard_mode(0), ClassicPowerGuard::AlwaysOn);
+        assert_eq!(
+            classic_power_guard_mode(chip::CHIP_F_IDLE_POWER_OFF),
+            ClassicPowerGuard::FenderPstate,
+        );
+        assert_eq!(
+            classic_power_guard_mode(chip::CHIP_F_IDLE_POWER_OFF | chip::CHIP_F_HANDOFF_POWERED),
+            ClassicPowerGuard::HandoffByte,
+        );
+        assert_eq!(
+            classic_power_guard_mode(ok!(chip::lookup_by_id(0x6030)).flags),
+            ClassicPowerGuard::AlwaysOn,
+        );
+        assert_eq!(
+            classic_power_guard_mode(ok!(chip::lookup_by_id(0x8132)).flags),
+            ClassicPowerGuard::HandoffByte,
+        );
+    }
 }
