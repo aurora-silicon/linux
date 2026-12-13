@@ -200,28 +200,18 @@ struct PmpData {
     display: AtomicPtr<bindings::apple_pmp_display>,
     /// The first failure seen before or after the bridge was published.
     display_error: AtomicI32,
-    /// See [`PmpHwConfig::sram_backup`].
+    /// Immutable per-SoC firmware contract from OF match data.
+    cfg: &'static PmpHwConfig,
+    /// Effective SRAM backup range (DT `apple,sram-keep` override or `cfg.sram_backup`).
     sram_backup: Option<(usize, usize)>,
-    /// See [`PmpHwConfig::sram_backup_data`].
+    /// Effective header-derived SRAM offset flag (false when DT `apple,sram-keep` overrides).
     sram_backup_data: bool,
-    /// See [`PmpHwConfig::self_ack_start`].
-    self_ack_start: bool,
-    /// See [`PmpHwConfig::confirm_ioreg_len`].
-    confirm_ioreg_len: bool,
     /// Whether `apple,pio-ranges` have already been mapped into this device's IOMMU domain.
     pio_mapped: AtomicBool,
-    /// See [`PmpHwConfig::check_bootargs_uuid`], for the hibernation restore's
-    /// boot-argument patching (the boot loader cold-restarts the PMP on a
-    /// resume from disk and nothing else replays the probe-time bring-up).
-    check_bootargs_uuid: bool,
-    /// See [`PmpHwConfig::register_ack_index`].
-    register_ack_index: bool,
-    /// See [`PmpHwConfig::commit_cpu_down`].
-    commit_cpu_down: bool,
 }
 
 impl PmpData {
-    fn new(dev: &platform::Device<Core<'_>>, cfg: &PmpHwConfig) -> Result<Arc<PmpData>> {
+    fn new(dev: &platform::Device<Core<'_>>, cfg: &'static PmpHwConfig) -> Result<Arc<PmpData>> {
         let pmp_req = dev.io_request_by_name(c"pmp").ok_or(EINVAL)?;
         let pmp_mmio = pmp_req.iomap_sized::<PMP_MIN_MMIO_SIZE>()?.into_devres()?;
         let asc_req = dev.io_request_by_name(c"asc").ok_or(EINVAL)?;
@@ -251,14 +241,10 @@ impl PmpData {
                     asc_mmio,
                     display: AtomicPtr::new(core::ptr::null_mut()),
                     display_error: AtomicI32::new(0),
+                    cfg,
                     sram_backup,
                     sram_backup_data,
-                    self_ack_start: cfg.self_ack_start,
-                    confirm_ioreg_len: cfg.confirm_ioreg_len,
                     pio_mapped: AtomicBool::new(false),
-                    check_bootargs_uuid: cfg.check_bootargs_uuid,
-                    register_ack_index: cfg.register_ack_index,
-                    commit_cpu_down: cfg.commit_cpu_down,
                 }
             ),
             GFP_KERNEL,
@@ -330,7 +316,7 @@ impl PmpData {
         *self.power_command.lock() = Command::Idle;
         // Re-patch the SRAM boot args (the cold-restarted firmware re-reads them).
         let patches = self.build_patches()?;
-        self.patch_bootargs_revocable(&patches, self.check_bootargs_uuid)?;
+        self.patch_bootargs_revocable(&patches, self.cfg.check_bootargs_uuid)?;
         // Release the ASC CPU and drive the wake/boot handshake, as probe does.
         {
             let asc = self.asc_mmio.try_access().ok_or(ENODEV)?;
@@ -385,7 +371,7 @@ impl PmpData {
         // Some T8132 PMP images acknowledge IOP power on by themselves once they have reported in,
         // and answer no request for it after that (macOS 27.2; macOS sends it none). Others wait
         // to be asked. Only SoCs with `self_ack_start` wait for a self-acknowledgment first.
-        if self.self_ack_start {
+        if self.cfg.self_ack_start {
             rtk.as_mut().boot_or_wake(PMP_SELF_ACK_MS)?;
         } else {
             rtk.as_mut().wake()?;
@@ -742,7 +728,7 @@ impl PmpData {
         state.ioreg_ids.reserve(1, GFP_KERNEL)?;
         state.ioreg_entries.push(size, GFP_KERNEL)?;
         state.ioreg_ids.push(id, GFP_KERNEL)?;
-        let index = if self.register_ack_index {
+        let index = if self.cfg.register_ack_index {
             state.ioreg_entries.len() as u64
         } else {
             0
@@ -875,7 +861,7 @@ impl PmpData {
         let pmp_mmio = self.pmp_mmio.access(bound_dev)?.as_view();
         let mut copy = self.sram_alloc(&pmp_mmio)?;
         stop.rtk = self.rtkit_handle()?;
-        stop.control = if self.commit_cpu_down {
+        stop.control = if self.cfg.commit_cpu_down {
             self.asc_cpu_control()?
         } else {
             core::ptr::null_mut()
@@ -974,7 +960,7 @@ impl PmpData {
             // Firmware waits for this confirmation before publishing reports.
             // Do not echo the registry index or add a generic ACK bit.
             OPC_UPDATE_IOREG => {
-                let value = if self.confirm_ioreg_len {
+                let value = if self.cfg.confirm_ioreg_len {
                     self.confirm_ioreg_value(msg & SET_IOREG_INDEX_MASK)
                 } else {
                     0
@@ -1306,14 +1292,9 @@ const HW_CFG_DEFAULT: PmpHwConfig = PmpHwConfig {
 /// T8140: the DART translates 42 bits and its DMA window starts at 1 TiB.
 const HW_CFG_T8140: PmpHwConfig = PmpHwConfig {
     dma_mask: Some(DmaMask::new::<42>()),
-    check_bootargs_uuid: false,
-    coreanalytics: Ep7::No,
     sram_backup: Some((0x3c000, 0x5c000)),
     sram_backup_data: false,
-    self_ack_start: false,
-    confirm_ioreg_len: false,
-    register_ack_index: true,
-    commit_cpu_down: true,
+    ..HW_CFG_DEFAULT
 };
 
 /// T6041: the DART window starts at 1 TiB; the boot argument header is
@@ -1328,10 +1309,7 @@ const HW_CFG_T6041: PmpHwConfig = PmpHwConfig {
     // across a real sleep.
     sram_backup: Some((0x61000, 0x7d000)),
     sram_backup_data: true,
-    self_ack_start: false,
-    confirm_ioreg_len: false,
-    register_ack_index: true,
-    commit_cpu_down: true,
+    ..HW_CFG_DEFAULT
 };
 
 /// T8142: the DART window starts at 1 TiB as on T8140. Its registry-v2
@@ -1339,14 +1317,8 @@ const HW_CFG_T6041: PmpHwConfig = PmpHwConfig {
 /// acknowledges the IOP power state.
 const HW_CFG_T8142: PmpHwConfig = PmpHwConfig {
     dma_mask: Some(DmaMask::new::<42>()),
-    check_bootargs_uuid: false,
     coreanalytics: Ep7::Always,
-    sram_backup: None,
-    sram_backup_data: false,
-    self_ack_start: false,
-    confirm_ioreg_len: false,
-    register_ack_index: true,
-    commit_cpu_down: true,
+    ..HW_CFG_DEFAULT
 };
 
 /// T6050: the DART window starts at 1 TiB (ADT dart-pmp0 vm-base) and spans
@@ -1356,14 +1328,9 @@ const HW_CFG_T8142: PmpHwConfig = PmpHwConfig {
 /// `segment-ranges`. This covers the older, one-page smaller segment as well.
 const HW_CFG_T6050: PmpHwConfig = PmpHwConfig {
     dma_mask: Some(DmaMask::new::<42>()),
-    check_bootargs_uuid: false,
-    coreanalytics: Ep7::No,
     sram_backup: Some((0, 0x9b000)),
     sram_backup_data: true,
-    self_ack_start: false,
-    confirm_ioreg_len: false,
-    register_ack_index: true,
-    commit_cpu_down: true,
+    ..HW_CFG_DEFAULT
 };
 
 /// T8152 (M6): the PMP shares `dart-sbr` on stream 6 (42-bit DMA window via
@@ -1375,12 +1342,7 @@ const HW_CFG_T8152: PmpHwConfig = PmpHwConfig {
     dma_mask: Some(DmaMask::new::<42>()),
     check_bootargs_uuid: true,
     coreanalytics: Ep7::Always,
-    sram_backup: None,
-    sram_backup_data: false,
-    self_ack_start: false,
-    confirm_ioreg_len: false,
-    register_ack_index: true,
-    commit_cpu_down: true,
+    ..HW_CFG_DEFAULT
 };
 
 /// T8112 (M2): the sleep engine reloads `__TEXT` from DRAM at the wake, and only `__DATA`
@@ -1417,15 +1379,12 @@ const HW_CFG_T8122: PmpHwConfig = PmpHwConfig {
 /// needs to be kept. When the boot loader supplies `apple,sram-keep`, both offset and size come
 /// from the DT instead of this fallback.
 const HW_CFG_T8132: PmpHwConfig = PmpHwConfig {
-    dma_mask: None,
-    check_bootargs_uuid: false,
     coreanalytics: Ep7::RetainedBoard,
     sram_backup: Some((0x3c000, 0x68000)),
     sram_backup_data: true,
     self_ack_start: true,
     confirm_ioreg_len: true,
-    register_ack_index: true,
-    commit_cpu_down: true,
+    ..HW_CFG_DEFAULT
 };
 
 /// T6030 (J516S, macOS 27.2 image 5D66805B): the DART window starts at 1 TiB (ADT dart-pmp
@@ -1439,14 +1398,13 @@ const HW_CFG_T8132: PmpHwConfig = PmpHwConfig {
 /// mailbox's receive off and goes on: no wait on the CPU status.
 const HW_CFG_T6030: PmpHwConfig = PmpHwConfig {
     dma_mask: Some(DmaMask::new::<42>()),
-    check_bootargs_uuid: false,
-    coreanalytics: Ep7::No,
     sram_backup: Some((0x3a000, 0x66000)),
     sram_backup_data: true,
     self_ack_start: true,
     confirm_ioreg_len: true,
     register_ack_index: false,
     commit_cpu_down: false,
+    ..HW_CFG_DEFAULT
 };
 
 impl Drop for PmpDriver {
@@ -1504,7 +1462,7 @@ impl platform::Driver for PmpDriver {
             return Err(ENODEV);
         }
         let dev: ARef<device::Device> = pdev.as_ref().into();
-        let cfg = info.ok_or(ENODEV)?;
+        let cfg = *info.ok_or(ENODEV)?;
         if let Some(mask) = cfg.dma_mask {
             // SAFETY: No DMA allocations or mappings exist for this device
             // yet.
