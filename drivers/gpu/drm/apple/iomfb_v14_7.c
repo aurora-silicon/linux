@@ -3171,6 +3171,28 @@ static bool dcp_v14_bl_dpms_applies(struct apple_dcp_v14 *v14, struct apple_dcp 
 	return dcp_v14_bl_follow_dpms(true, true, dcp_backlight_level_known(dcp));
 }
 
+static void dcp_v14_bl_dpms(struct apple_dcp_v14 *v14, struct apple_dcp *dcp, bool on)
+{
+	if (dcp_v14_board_nits(v14) && v14->board->panel_power && dcp_backlight_active(dcp)) {
+		struct dcp_backlight_state *state = &dcp->backlight.state;
+
+		/*
+		 * A first request can arrive while the black swap starts.
+		 * Record the power state under the request lock without
+		 * presenting the reporting default on an untouched panel.
+		 */
+		guard(spinlock_irqsave)(&dcp->backlight.lock);
+		if (!state->controlled && !state->level_known) {
+			state->dpms_off = !on;
+			return;
+		}
+	} else if (!dcp_v14_bl_dpms_applies(v14, dcp)) {
+		return;
+	}
+
+	dcp_backlight_dpms(dcp, on);
+}
+
 static void dcp_v14_panel_off_locked(struct apple_dcp_v14 *v14);
 
 static void dcp_v14_blank(struct apple_dcp_v14 *v14, struct apple_dcp *dcp)
@@ -3183,8 +3205,7 @@ static void dcp_v14_blank(struct apple_dcp_v14 *v14, struct apple_dcp *dcp)
 	dcp->edr_restart = true;
 	WRITE_ONCE(dcp->edr_ramping, false);
 	if (!v14->typec && !dcp_v14_panel_dark(v14)) {
-		if (dcp_v14_bl_dpms_applies(v14, dcp))
-			dcp_backlight_dpms(dcp, false);
+		dcp_v14_bl_dpms(v14, dcp, false);
 		shown = dcp_v14_present_locked(v14, NULL, 0, 0, 0, NULL, &retired);
 	}
 	v14->panel_blank = true;
@@ -3730,8 +3751,7 @@ static void dcp_v14_panel_on_locked(struct apple_dcp *dcp)
 
 backlight:
 	/* Queue brightness for the next present only after a successful wake. */
-	if (dcp_v14_bl_dpms_applies(v14, dcp))
-		dcp_backlight_dpms(dcp, true);
+	dcp_v14_bl_dpms(v14, dcp, true);
 }
 
 /*

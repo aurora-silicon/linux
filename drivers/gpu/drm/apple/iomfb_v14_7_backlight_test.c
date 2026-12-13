@@ -488,6 +488,30 @@ static void v14_bl_t6030_swap_levels(struct kunit *test)
 	v14_bl_swap_levels(test, &dcp_v14_board_t6030);
 }
 
+/* The first brightness request may race the start of the black swap. */
+static void v14_bl_j613_first_request(struct kunit *test)
+{
+	struct v14_bl_fixture f = v14_bl_fixture(test, &dcp_v14_board_j613, true);
+	struct dcp_backlight_present present;
+
+	guard(mutex)(&f.v14->lock);
+	dcp_v14_bl_dpms(f.v14, f.dcp, false);
+	KUNIT_EXPECT_FALSE(test, dcp_backlight_pending(f.dcp));
+	dcp_v14_bl_dpms(f.v14, f.dcp, true);
+	KUNIT_EXPECT_FALSE(test, dcp_backlight_pending(f.dcp));
+
+	dcp_v14_bl_dpms(f.v14, f.dcp, false);
+	v14_bl_request(test, f.dcp, 317);
+	KUNIT_ASSERT_EQ(test, dcp_backlight_prepare(f.dcp, true, &present), 0);
+	KUNIT_EXPECT_EQ(test, present.nits, 0U);
+	dcp_backlight_complete(f.dcp, present.sequence, true);
+
+	dcp_v14_bl_dpms(f.v14, f.dcp, true);
+	KUNIT_ASSERT_EQ(test, dcp_backlight_prepare(f.dcp, true, &present), 0);
+	KUNIT_EXPECT_EQ(test, present.nits, 317U);
+	dcp_backlight_complete(f.dcp, present.sequence, true);
+}
+
 static void v14_bl_j615_swap_levels(struct kunit *test)
 {
 	v14_bl_swap_levels(test, &dcp_v14_board_j615);
@@ -789,6 +813,7 @@ static struct kunit_case v14_backlight_cases[] = {
 	KUNIT_CASE(v14_bl_external_untouched),
 	KUNIT_CASE(v14_bl_t6030_swap_levels),
 	KUNIT_CASE(v14_bl_j613_swap_levels),
+	KUNIT_CASE(v14_bl_j613_first_request),
 	KUNIT_CASE(v14_bl_j615_swap_levels),
 	KUNIT_CASE(v14_bl_t6030_gate),
 	KUNIT_CASE(v14_bl_t6030_work),

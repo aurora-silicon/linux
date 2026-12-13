@@ -118,12 +118,10 @@ static int dcp_v14_link_call_guarded(int *link, u32 method, const void *in,
 }
 
 struct drm_framebuffer { int ref; };
-static bool dcp_v14_bl_dpms_applies(struct apple_dcp_v14 *v14, struct apple_dcp *dcp)
+static void dcp_v14_bl_dpms(struct apple_dcp_v14 *v14, struct apple_dcp *dcp, bool on)
 {
-    return v14 == dcp->v14 && v14->started;
-}
-static void dcp_backlight_dpms(struct apple_dcp *dcp, bool on)
-{
+    if (v14 != dcp->v14 || !v14->started)
+        return;
     assert(dcp->v14 && !dcp->v14->typec);
     if (on)
         assert(!dcp->v14->panel_off && dcp->v14->lid != 2);
