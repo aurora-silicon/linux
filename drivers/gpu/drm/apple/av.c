@@ -158,6 +158,8 @@ struct audiosrv_data {
 	 */
 	struct delayed_work open_check_wq;
 	struct device *open_check_dev;
+	/* Protected by plug_lock. A successful classic Open resolves older refusals. */
+	u64 open_commits;
 	int open_refused;
 	/* INIT_WORK has run for the embedded owner works. */
 	bool works_live;
@@ -1289,10 +1291,32 @@ static bool av_audiosrv_published(struct audiosrv_data *asrv,
 	return asrv->srv == service;
 }
 
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
+/*
+ * Firmware 27 can publish audio while the primary display request is
+ * still provisional. Wait for the link handshake, including after wake.
+ * A converter can pulse HPD low for an interrupt, so use the route and
+ * the held port rather than sampling the pin.
+ */
+static bool av_native_sink_present(struct apple_dcp *dcp)
+{
+	if (!dcp_is_v27_external(dcp))
+		return true;
+	/* Pair with the handshake publication in dcp_dptx_connect_raw(). */
+	if (!smp_load_acquire(&dcp->external_link_ready) ||
+	    !READ_ONCE(dcp->dptxport[0].connected))
+		return false;
+
+	return READ_ONCE(dcp->typec_cable_connected) ||
+	       (dcp->hdmi_hpd && !READ_ONCE(dcp->active_typec_route));
+}
+#endif
+
 void av_service_connect(struct apple_dcp *dcp)
 {
 	struct apple_epic_service *service;
 	struct audiosrv_data *asrv = dcp->audiosrv;
+	u64 commits;
 	bool opened;
 	int ret;
 
@@ -1312,8 +1336,10 @@ void av_service_connect(struct apple_dcp *dcp)
 
 	/* open AV audio service */
 	dev_info(dcp->dev, "%s: starting audio service, plugged:%d\n", __func__,  asrv->plugged);
-	scoped_guard(mutex, &asrv->plug_lock)
+	scoped_guard(mutex, &asrv->plug_lock) {
 		opened = asrv->is_open;
+		commits = asrv->open_commits;
+	}
 	if (opened)
 		goto out;
 
@@ -1341,7 +1367,8 @@ void av_service_connect(struct apple_dcp *dcp)
 		}
 		scoped_guard(mutex, &asrv->plug_lock) {
 			if (asrv->audio_dev)
-				dcpaud_connect(asrv->audio_dev, asrv->plugged);
+				dcpaud_connect(asrv->audio_dev,
+					       asrv->plugged && av_native_sink_present(dcp));
 		}
 		goto out;
 	}
@@ -1356,9 +1383,14 @@ void av_service_connect(struct apple_dcp *dcp)
 		 * connect opens it, within AV_AUDIOSRV_REPLACE_MS. Judge the
 		 * refusal then, so a lasting one is still reported.
 		 */
-		WRITE_ONCE(asrv->open_refused, ret);
-		mod_delayed_work(system_wq, &asrv->open_check_wq,
-				 msecs_to_jiffies(AV_AUDIOSRV_REPLACE_MS));
+		/* A concurrent Open may already have succeeded and closed. */
+		scoped_guard(mutex, &asrv->plug_lock) {
+			if (asrv->open_commits == commits) {
+				asrv->open_refused = ret;
+				mod_delayed_work(system_wq, &asrv->open_check_wq,
+						 msecs_to_jiffies(AV_AUDIOSRV_REPLACE_MS));
+			}
+		}
 		goto out;
 	}
 	if (ret) {
@@ -1372,6 +1404,8 @@ void av_service_connect(struct apple_dcp *dcp)
 	 */
 	scoped_guard(mutex, &asrv->plug_lock) {
 		if (av_audiosrv_published(asrv, service)) {
+			asrv->open_commits++;
+			asrv->open_refused = 0;
 			asrv->is_open = true;
 			if (asrv->audio_dev)
 				dcpaud_connect(asrv->audio_dev, asrv->plugged);
@@ -1615,10 +1649,17 @@ static void av_work_open_check(struct work_struct *work)
 {
 	struct audiosrv_data *asrv =
 		container_of(to_delayed_work(work), struct audiosrv_data, open_check_wq);
-	int ret = READ_ONCE(asrv->open_refused);
 	bool opened, gone;
+	int ret;
 
 	scoped_guard(mutex, &asrv->plug_lock) {
+		/* Leave a newer refusal to its own grace period. */
+		if (delayed_work_pending(&asrv->open_check_wq))
+			return;
+		ret = asrv->open_refused;
+		if (!ret)
+			return;
+		asrv->open_refused = 0;
 		opened = asrv->is_open;
 		gone = !READ_ONCE(asrv->srv);
 	}

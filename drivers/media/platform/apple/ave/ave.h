@@ -258,6 +258,9 @@ enum ave_opcode {
  * build strings differ, so the CRC does.
  */
 #define AVE_FW_TEXT_CRC_T8152_26B7124 0x535c446a
+/* H14C 6070.11.1, with the 64-bit DATA link at 0x423c zeroed. */
+#define AVE_FW_TEXT_CRC_T6021_6070 0x0d56db87
+
 /*
  * The M2 Ultra (T6022) build of AppleAVE2FW 6070.11.1, macOS 13.5, with the
  * DATA link cell at TEXT 0x423c zeroed.
@@ -352,6 +355,8 @@ struct ave_variant {
 	 */
 	const struct ave_variant *next_build;
 
+	/* Map the named power-control resource in full instead of a fixed span. */
+	bool map_power_control;
 	size_t extra0_size;
 	/* Register sequence and boot/hello configuration have been qualified. */
 	bool boot_qualified;
@@ -880,7 +885,8 @@ int ave_mctf_cmd_process(struct ave_ctx *ctx, unsigned int slot,
 			 struct vb2_v4l2_buffer *src,
 			 struct vb2_v4l2_buffer *dst, bool same_input);
 int ave_mctf_register(struct ave_dev *ave);
-void ave_mctf_unregister(struct ave_dev *ave);
+void ave_mctf_unregister_vdev(struct ave_dev *ave);
+void ave_mctf_release_m2m(struct ave_dev *ave);
 extern const struct v4l2_ioctl_ops ave_mctf_ioctl_ops;
 bool ave_mctf_input_fits(size_t plane_size, u32 data_offset, size_t bytes);
 size_t ave_mctf_input_bytes(const struct v4l2_pix_format_mplane *f);
