@@ -184,6 +184,7 @@ static const void *pmp_data;
 static struct device *pmp_device;
 /* Set only while the PMP is stopped for a system sleep, which this test never does. */
 static bool pmp_asleep;
+static bool pmp_restore_failed;
 static int pmp_lock, ready_calls, add_calls, add_result;
 static int remove_calls;
 static int poll_calls, device_locked, power_calls, power_result, link_calls;

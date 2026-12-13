@@ -208,6 +208,8 @@ struct PmpData {
     sram_backup_data: bool,
     /// Whether `apple,pio-ranges` have already been mapped into this device's IOMMU domain.
     pio_mapped: AtomicBool,
+    /// Set under `self.rtkit` while `apple_rtkit_reinit()` drains old RX callbacks.
+    rtkit_draining: AtomicBool,
 }
 
 impl PmpData {
@@ -245,6 +247,7 @@ impl PmpData {
                     sram_backup,
                     sram_backup_data,
                     pio_mapped: AtomicBool::new(false),
+                    rtkit_draining: AtomicBool::new(false),
                 }
             ),
             GFP_KERNEL,
@@ -306,6 +309,9 @@ impl PmpData {
                 dev_dbg!(self.dev, "PMP restore: firmware still running, left as is\n");
                 return Ok(());
             }
+            // Reject replies from in-flight old-session RX callbacks once
+            // `apple_rtkit_reinit()` stops the mailbox.
+            self.rtkit_draining.store(true, Ordering::Relaxed);
             rtk.as_raw()
         };
         // Halted firmware: detach the stale session without holding `self.rtkit`,
@@ -314,6 +320,12 @@ impl PmpData {
         // SAFETY: `apple_pmp_restore()` holds `pmp_lock`, preventing `teardown()`
         // from calling `stop_rtkit()` and dropping `RtKit` during this restore.
         to_result(unsafe { bindings::apple_rtkit_reinit(rtk_raw) })?;
+        // `apple_rtkit_reinit()` synchronously flushed the old RX workqueue and
+        // restarted the mailbox for the new session before returning.
+        {
+            let _guard = self.rtkit.lock();
+            self.rtkit_draining.store(false, Ordering::Relaxed);
+        }
         // The runtime handshake on the PMP endpoint fails against the state
         // left from before the hibernation, so clear it first.
         *self.state.lock() = PmpState::new()?;
@@ -769,6 +781,11 @@ impl PmpData {
             )
         };
     }
+    fn fail_restore(&self, error: Error) {
+        self.fail_display(error);
+        // SAFETY: `self.dev.as_raw()` is a live `struct device *` for the lifetime of `PmpData`.
+        unsafe { bindings::apple_pmp_report_mark_crashed(self.dev.as_raw()) };
+    }
     /// The handle, to wait on the firmware with the lock free: its messages take that lock.
     fn rtkit_handle(&self) -> Result<*mut bindings::apple_rtkit> {
         let mut guard = self.rtkit.lock();
@@ -978,6 +995,9 @@ impl PmpData {
             }
         };
         let mut rtk_guard = self.rtkit.lock();
+        if self.rtkit_draining.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         let rtk = rtk_guard.as_mut().as_pin_mut().ok_or(ENODEV)?;
         rtk.send_message(PMP_ENDPOINT, reply)?;
         Ok(())
@@ -1078,9 +1098,13 @@ pub unsafe extern "C" fn apple_pmp_send_power_command(
     }
     let sent = {
         let mut guard = data.rtkit.lock();
-        match guard.as_mut().as_pin_mut() {
-            Some(rtk) => rtk.send_message(PMP_ENDPOINT, message),
-            None => Err(ENODEV),
+        if data.rtkit_draining.load(Ordering::Relaxed) {
+            Err(ENODEV)
+        } else {
+            match guard.as_mut().as_pin_mut() {
+                Some(rtk) => rtk.send_message(PMP_ENDPOINT, message),
+                None => Err(ENODEV),
+            }
         }
     };
     let mut state = data.power_command.lock();
@@ -1190,12 +1214,13 @@ pub unsafe extern "C" fn apple_pmp_wake(data: *const core::ffi::c_void) -> i32 {
 /// the caller must serialize against unregister in `Drop`.
 #[export]
 pub unsafe extern "C" fn apple_pmp_restore(data: *const core::ffi::c_void) -> i32 {
-    // SAFETY: the C bridge holds the retained foreign reference until reboot.
+    // SAFETY: `PmpDriver` retains the `Arc<PmpData>` and `pmp_lock` excludes
+    // `apple_pmp_unregister()` and subsequent destruction.
     let data = unsafe { &*data.cast::<PmpData>() };
     match data.restore() {
         Ok(()) => 0,
         Err(e) => {
-            data.fail_display(e);
+            data.fail_restore(e);
             dev_err!(data.dev, "PMP restore failed: {:?}\n", e);
             e.to_errno()
         }
@@ -1210,14 +1235,15 @@ pub unsafe extern "C" fn apple_pmp_restore(data: *const core::ffi::c_void) -> i3
 /// the caller must serialize against unregister in `Drop`.
 #[export]
 pub unsafe extern "C" fn apple_pmp_fail_restore(data: *const core::ffi::c_void, errno: i32) {
-    // SAFETY: the C bridge holds the retained foreign reference until reboot.
+    // SAFETY: `PmpDriver` retains the `Arc<PmpData>` and `pmp_lock` excludes
+    // `apple_pmp_unregister()` and subsequent destruction.
     let data = unsafe { &*data.cast::<PmpData>() };
     let err = if errno < 0 {
         Error::from_errno(errno)
     } else {
         EIO
     };
-    data.fail_display(err);
+    data.fail_restore(err);
 }
 
 struct NoBuffer;

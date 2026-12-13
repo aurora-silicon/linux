@@ -104,13 +104,12 @@ int main(void) {
               'static inline bool pm_resume_via_firmware(void) { return false; }\n'
               'static inline bool pm_hibernate_restored_cold(void) { return false; }\n'
               '#define PM_HIBERNATION_PREPARE 1\n#define PM_POST_HIBERNATION 2\n#define PM_POST_RESTORE 6\n')
-        # The bridge restarts the PMP after a resume from disk; this harness only counts the notifier.
+        # Exercise the hibernation notifier and DART restore gating.
         write(tmp, 'linux/notifier.h', '#pragma once\n#define NOTIFY_DONE 0\n'
               'struct notifier_block { int (*notifier_call)(struct notifier_block *, unsigned long, void *); int priority; };\n'
               'static int pm_notifiers;\n'
               'static inline int register_pm_notifier(struct notifier_block *nb) { pm_notifiers++; return 0; }\n'
               'static inline int unregister_pm_notifier(struct notifier_block *nb) { pm_notifiers--; return 0; }\n')
-        # The DART lookup of the resume-from-disk restart; never reached here.
         write(tmp, 'linux/platform_device.h', '#pragma once\n#include "mock.h"\nstruct platform_device { struct device dev; };\n')
         write(tmp, 'linux/of_platform.h', '#pragma once\n#include <linux/platform_device.h>\n'
               'static struct platform_device dart_pdev;\n'
@@ -224,13 +223,29 @@ int main(void){
  phandle=&wrong;assert(apple_pmp_link_device(&consumer)==-EPROBE_DEFER);phandle=&n;
  link_fail=true;assert(apple_pmp_link_device(&consumer)==-EINVAL);assert(supplier.refs==0 && !supplier.locked);link_fail=false;
  assert(apple_pmp_link_device(&consumer)==0);assert(supplier.refs==0 && !supplier.locked);
- /* DART restore failure must fail closed and never start PMP firmware. */
+ /* Successful DART restore allows PMP firmware restart. */
+ stub_dart_present=true; stub_dart_restore_ret=0; dart_pdev.dev.refs=1;
+ assert(apple_pmp_pm_notify(&apple_pmp_pm_nb, PM_POST_HIBERNATION, NULL)==NOTIFY_DONE);
+ assert(stub_fail_restore_calls==0 && stub_restore_calls==1 && dart_pdev.dev.refs==0);
+ /* Missing DART fails closed with -ENODEV and latches terminal restore failure. */
+ stub_dart_present=false;
+ assert(apple_pmp_pm_notify(&apple_pmp_pm_nb, PM_POST_HIBERNATION, NULL)==NOTIFY_DONE);
+ assert(stub_fail_restore_calls==1 && stub_fail_restore_errno==-ENODEV && stub_restore_calls==1);
+ assert(apple_pmp_set_device_power(0xf,8,1)==-EIO && calls==0);
+ assert(apple_pmp_t6030_gpu_ready()==-EIO);
+ /* Subsequent restore notifications stay failed closed even if DART reappears. */
+ stub_dart_present=true; stub_dart_restore_ret=0; dart_pdev.dev.refs=1;
+ assert(apple_pmp_pm_notify(&apple_pmp_pm_nb, PM_POST_HIBERNATION, NULL)==NOTIFY_DONE);
+ assert(stub_fail_restore_calls==1 && stub_restore_calls==1 && dart_pdev.dev.refs==1);
+ /* Re-registering resets the latch; DART restore error also fails closed. */
+ apple_pmp_unregister(&data);
+ assert(apple_pmp_register(&supplier,&data)==0);
  stub_dart_present=true; stub_dart_restore_ret=-EIO; dart_pdev.dev.refs=1;
  assert(apple_pmp_pm_notify(&apple_pmp_pm_nb, PM_POST_HIBERNATION, NULL)==NOTIFY_DONE);
- assert(stub_fail_restore_calls==1 && stub_fail_restore_errno==-EIO && stub_restore_calls==0 && dart_pdev.dev.refs==0);
- stub_dart_restore_ret=0; dart_pdev.dev.refs=1;
- assert(apple_pmp_pm_notify(&apple_pmp_pm_nb, PM_POST_HIBERNATION, NULL)==NOTIFY_DONE);
- assert(stub_fail_restore_calls==1 && stub_restore_calls==1 && dart_pdev.dev.refs==0);
+ assert(stub_fail_restore_calls==2 && stub_fail_restore_errno==-EIO && stub_restore_calls==1 && dart_pdev.dev.refs==0);
+ assert(apple_pmp_set_device_power(0xf,8,1)==-EIO && calls==0);
+ apple_pmp_unregister(&data);
+ assert(apple_pmp_register(&supplier,&data)==0);
  stub_dart_present=false;
  assert(apple_pmp_set_device_power(0xd,8,1)==-EINVAL);
  assert(apple_pmp_set_device_power(0xf,16,1)==-EINVAL);
