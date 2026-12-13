@@ -236,6 +236,9 @@ struct Active {
     outer_published: bool,
     generation: u64,
     packet: Arc<Packet>,
+    /// Retains the group's work-state lease until completion stamps cover it
+    /// (including across stampless `stamps_owed` retirement, matching compute).
+    _work: Arc<crate::g17::context::WorkStateLease>,
     ticket: Ticket,
     kicks: [KickTimestamp; 2],
     context_update: bool,
@@ -1637,6 +1640,7 @@ impl Pair {
                 outer_published: false,
                 generation: lease.free_list_generation,
                 packet: packet.clone(),
+                _work: work.clone(),
                 ticket: Ticket {
                     ordinal,
                     windows,
