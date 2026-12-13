@@ -1173,6 +1173,7 @@ struct Runtime {{
     state: Mutex<Option<State>>,
     idle: CondVar,
     retry: DelayedWork,
+    render_recovery_logs: AtomicUsize,
 }}
 
 impl Runtime {{
@@ -1232,6 +1233,7 @@ impl Runtime {{
             }})),
             idle: CondVar::new(),
             retry: DelayedWork,
+            render_recovery_logs: AtomicUsize::new(0),
         }})
     }}
 
@@ -1239,6 +1241,9 @@ impl Runtime {{
     fn fail_doomed(&self, _state: &mut State, _packet: &Arc<Packet>, _err: Error) {{}}
     fn keep<T>(&self, _list: &mut KVec<T>, _flight: T) {{}}
     fn recover(&self, _state: &mut State, _error: Error, _slot: i32) -> Result<bool> {{ Ok(false) }}
+    fn log_render_recovery(&self, _state: &State) {{
+        self.render_recovery_logs.fetch_add(1, Ordering::SeqCst);
+    }}
 
 {rt_body}
 }}
@@ -1716,9 +1721,11 @@ fn test_silent_fragment_timeout_reports_device_loss_once() {{
     assert!(pkt.guard_quarantined.load(Ordering::SeqCst));
     assert!(!rt.healthy());
     assert_eq!(device_loss_reports(), 1);
+    assert_eq!(rt.render_recovery_logs.load(Ordering::SeqCst), 1);
     assert_eq!(rt.submit(Packet::compute(mmu::Vm::new(2), 1)), Err(EIO));
     rt.service();
     assert_eq!(device_loss_reports(), 1);
+    assert_eq!(rt.render_recovery_logs.load(Ordering::SeqCst), 1);
 }}
 
 fn test_multi_command_packet_inflight_prefix_hang_still_poisons_vm() {{
@@ -1740,6 +1747,7 @@ fn test_multi_command_packet_inflight_prefix_hang_still_poisons_vm() {{
     assert!(pkt.guard_quarantined.load(Ordering::SeqCst));
     assert!(vm.vm_status.errors().contains(&ETIMEDOUT));
     assert_eq!(device_loss_reports(), 1);
+    assert_eq!(rt.render_recovery_logs.load(Ordering::SeqCst), 0);
 }}
 
 fn test_withdraw_front_and_nonfront_during_ebusy_wait() {{
