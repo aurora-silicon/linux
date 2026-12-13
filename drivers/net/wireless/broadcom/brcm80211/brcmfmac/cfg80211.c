@@ -8675,9 +8675,15 @@ brcmf_notify_connect_status(struct brcmf_if *ifp,
 				  &ifp->vif->sme_state);
 			set_bit(BRCMF_VIF_STATUS_CONNECTED,
 				&ifp->vif->sme_state);
-		} else
-			brcmf_bss_connect_done(cfg, ndev, e, true);
-		brcmf_net_setcarrier(ifp, true);
+			brcmf_net_setcarrier(ifp, true);
+		} else if (!brcmf_bss_connect_done(cfg, ndev, e, true)) {
+			/*
+			 * The watchdog already gave this join up and reported
+			 * it failed: the link is not up for userspace, so the
+			 * carrier must not claim it is.
+			 */
+			brcmf_net_setcarrier(ifp, true);
+		}
 	} else if (brcmf_is_linkdown(ifp->vif, e)) {
 		brcmf_dbg(CONN, "Linkdown\n");
 		complete(&ifp->vif->link_down);
@@ -8730,8 +8736,8 @@ brcmf_notify_roaming_status(struct brcmf_if *ifp,
 		if (test_bit(BRCMF_VIF_STATUS_CONNECTED,
 			     &ifp->vif->sme_state)) {
 			brcmf_bss_roaming_done(cfg, ifp->ndev, e);
-		} else {
-			brcmf_bss_connect_done(cfg, ifp->ndev, e, true);
+		} else if (!brcmf_bss_connect_done(cfg, ifp->ndev, e, true)) {
+			/* Not when the watchdog already reported it failed. */
 			brcmf_net_setcarrier(ifp, true);
 		}
 	}
