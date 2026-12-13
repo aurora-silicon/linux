@@ -166,7 +166,8 @@ ASAHI_TESTS = {
                                    'drop-pbdma-status-busy-check',
                                    'narrow-pbdma-sem-mask',
                                    'drop-sched-runlist-fetch-guard',
-                                   'skip-bad0-engine-status'), out()),
+                                   'skip-bad0-engine-status',
+                                   'drop-fb-pause-lock'), out()),
     'nouveau-gp104-fan-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-floor', 'drop-feedback-age', 'ignore-cooler-set',
                                    'drop-link-check', 'date-at-reply', 'hide-stale-tach',
@@ -194,7 +195,8 @@ ASAHI_TESTS = {
                                    'drop-detach-notification',
                                    'drop-detach-status',
                                    'ignore-detach-failure',
-                                   'default-nvpmuls-true'), out()),
+                                   'default-nvpmuls-true',
+                                   'drop-pmu-fb-pause-lock'), out()),
     'nouveau-gp10x-nvdec-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-pmu-ls-gate',
                                    'drop-wpr-image-check',

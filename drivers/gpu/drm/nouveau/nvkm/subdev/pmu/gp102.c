@@ -33,6 +33,7 @@
 #include <subdev/bar.h>
 #include <subdev/bios/extdev.h>
 #include <subdev/devinit.h>
+#include <subdev/fb.h>
 #include <subdev/gsp.h>
 #include <subdev/iccsense.h>
 #include <subdev/ltc.h>
@@ -725,6 +726,7 @@ gp102_pmu_rpc_q(struct nvkm_pmu *pmu, u8 q_idx, u8 unit_id, void *rpc,
 	struct gp102_pmu *gp102 = gp102_pmu_of(pmu);
 	struct nvkm_subdev *subdev = &pmu->subdev;
 	struct nvkm_device *device = subdev->device;
+	struct nvkm_ram *ram = device->fb ? device->fb->ram : NULL;
 	struct nvkm_falcon *falcon = &pmu->falcon;
 	const u32 hdr_bytes = sizeof(struct nv_pmu_fbq_cmd_hdr) +
 			      sizeof(struct nv_pmu_rpc_cmd);
@@ -753,6 +755,7 @@ gp102_pmu_rpc_q(struct nvkm_pmu *pmu, u8 q_idx, u8 unit_id, void *rpc,
 		return -EINVAL;
 
 	mutex_lock(&gp102->rpc_mutex);
+	nvkm_ram_fb_pause_lock(ram);
 
 	if (!gp102->rtos_ready || nvkm_rd32(device, 0x000000) == ~0U) {
 		ret = -ENODEV;
@@ -965,6 +968,7 @@ gp102_pmu_rpc_q(struct nvkm_pmu *pmu, u8 q_idx, u8 unit_id, void *rpc,
 out:
 	if (detach)
 		gp102->rtos_ready = false;
+	nvkm_ram_fb_pause_unlock(ram);
 	mutex_unlock(&gp102->rpc_mutex);
 	return ret;
 }
