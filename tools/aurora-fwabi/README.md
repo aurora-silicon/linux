@@ -51,6 +51,9 @@ that must fail.
   `ane_fw_validate.h` (selene for T6020/T6021/T6022, bia for T8112), which
   the T602x staged loader validates and patches. The 27.x images carry none
   of those symbols, so they have no row: the staged loader is 13.5 only.
+- `mt7932-config-gen.py` emits the station configuration file check from
+  the original record counts in `mt7932-config.json`. Its `--check` compares
+  the guard in `mt_stock_config` before the driver adds PHY settings.
 - `isp-fw-gen.py`: `drivers/media/platform/apple/isp/isp-fw-facts.json` (the
   opcode the ISP firmware's own command table gives each command, and the
   size of the set-file-load command the macOS camera driver builds per
