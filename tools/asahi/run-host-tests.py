@@ -1428,6 +1428,8 @@ SUITES = [
     ('fwabi-gpu-regslot-hand-expression', FWABI, ['python3', '-I', '-B', 'gpu-regslot-check-tests.py', '--mutation', 'hand-expression'], KILL),
     ('fwabi-gpu-regslot-fact-offset', FWABI, ['python3', '-I', '-B', 'gpu-regslot-check-tests.py', '--mutation', 'fact-offset'], KILL),
     ('fwabi-gpu-regslot-phys-base', FWABI, ['python3', '-I', '-B', 'gpu-regslot-check-tests.py', '--mutation', 'phys-base'], KILL),
+    ('fwabi-gpu-regslot-phys-g13x-temperature', FWABI, ['python3', '-I', '-B', 'gpu-regslot-check-tests.py', '--mutation', 'phys-g13x-temperature'], KILL),
+    ('fwabi-gpu-regslot-g13x-mcc-count', FWABI, ['python3', '-I', '-B', 'gpu-regslot-check-tests.py', '--mutation', 'g13x-mcc-count'], KILL),
     ('fwabi-gpu-regslot-phys-size', FWABI, ['python3', '-I', '-B', 'gpu-regslot-check-tests.py', '--mutation', 'phys-size'], KILL),
     ('fwabi-gpu-regslot-phys-extra', FWABI, ['python3', '-I', '-B', 'gpu-regslot-check-tests.py', '--mutation', 'phys-extra'], KILL),
     ('fwabi-gpu-regslot-host-move', FWABI, ['python3', '-I', '-B', 'gpu-regslot-check-tests.py', '--mutation', 'host-move'], KILL),
