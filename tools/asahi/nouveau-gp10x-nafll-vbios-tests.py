@@ -97,6 +97,15 @@ MUTATIONS = {
         "\t\t\tif (e->vin_idx_logic >= vin->count)\n"
         "\t\t\t\treturn -EINVAL;\n",
     ),
+    "vin-fuse-allones": ("if (!gpc0_raw || gpc0_raw == ~0U)", "if (!gpc0_raw)"),
+    "vin-delta-allones": ("if (delta_raw == ~0U)", "if (false)"),
+    "vin-sram-width": ("if (id == NVBIOS_VIN_ID_SRAM)", "if (false)"),
+    "vin-slope-frac": ("(((delta_raw >> 10) & 0x1U) << 10) |\n\t\t\t      (delta_raw & 0x3ffU)",
+                       "(((delta_raw >> 10) & 0x1U) << 10)"),
+    "vin-icpt-sign": ("icpt_neg = !!(delta_raw & BIT(22));", "icpt_neg = false;"),
+    "vin-slope-sign": ("slope_neg = !!(delta_raw & BIT(11));", "slope_neg = false;"),
+    "vin-icpt-underflow": ("if (d_icpt_uv > icpt_uv)", "if (false)"),
+    "vin-slope-underflow": ("if (d_slope_uv >= slope_uv)", "if (false)"),
 }
 
 
@@ -683,6 +692,88 @@ int main(void)
 	g_bit_c_present = false;
 	assert(nvbios_vin_parse(&bios, &vin) == -ENOENT);
 	assert(nvbios_nafll_parse(&bios, NULL, &nafll) == -ENOENT);
+
+	/* 7. GP10x BAR0 VIN V10 calibration fuse register map and decoding */
+	{
+		u32 reg = 0xdeadbeefU;
+		struct nvbios_vin_v10_record rec, gp104_recs[6];
+		struct nvbios_vin_table gp104_vin = {};
+		struct nvbios_vin_v10_map gp104_map = {};
+		const u32 gpc0 = 0x01c6e896U;
+		static const struct {
+			u8 id;
+			u32 reg;
+			u32 raw;
+			u32 slope_uv;
+			u32 icpt_uv;
+		} gp104[] = {
+			{ NVBIOS_VIN_ID_GPC0, NVBIOS_VIN_GP10X_CAL_GPC0_REG,
+			  0x01c6e896U, 10146U, 454750U },
+			{ NVBIOS_VIN_ID_GPC1, NVBIOS_VIN_GP10X_CAL_GPC1_REG,
+			  0x0000f04cU, 10220U, 458500U },
+			{ NVBIOS_VIN_ID_GPC2, NVBIOS_VIN_GP10X_CAL_GPC2_REG,
+			  0x00475037U, 10199U, 425500U },
+			{ NVBIOS_VIN_ID_GPC3, NVBIOS_VIN_GP10X_CAL_GPC3_REG,
+			  0x0040306cU, 10251U, 454000U },
+			{ NVBIOS_VIN_ID_SRAM, NVBIOS_VIN_GP10X_CAL_SRAM_REG,
+			  0x004110efU, 10379U, 446250U },
+			{ NVBIOS_VIN_ID_SYS,  NVBIOS_VIN_GP10X_CAL_SHARED_REG,
+			  0x0044e8c7U, 9952U,  435250U },
+		};
+		unsigned int k;
+
+		assert(nvbios_vin_gp10x_reg(NVBIOS_VIN_ID_SYS, NULL) == -EINVAL);
+		assert(nvbios_vin_gp10x_reg(NVBIOS_VIN_ID_UNDEFINED, &reg) == -EINVAL);
+		assert(reg == 0);
+		assert(nvbios_vin_gp10x_reg(0x09, &reg) == -EINVAL);
+		assert(nvbios_vin_gp10x_reg(NVBIOS_VIN_ID_LTC, &reg) == 0 &&
+		       reg == NVBIOS_VIN_GP10X_CAL_SHARED_REG);
+		assert(nvbios_vin_gp10x_reg(NVBIOS_VIN_ID_XBAR, &reg) == 0 &&
+		       reg == NVBIOS_VIN_GP10X_CAL_SHARED_REG);
+		assert(nvbios_vin_gp10x_reg(NVBIOS_VIN_ID_GPC4, &reg) == 0 &&
+		       reg == NVBIOS_VIN_GP10X_CAL_GPC4_REG);
+		assert(nvbios_vin_gp10x_reg(NVBIOS_VIN_ID_GPC5, &reg) == 0 &&
+		       reg == NVBIOS_VIN_GP10X_CAL_GPC5_REG);
+
+		gp104_vin.version = 0x10;
+		gp104_vin.cal_rev = 2;
+		gp104_vin.cal_type = NVBIOS_VIN_CAL_TYPE_V10;
+		gp104_vin.count = 6;
+		for (k = 0; k < 6; k++) {
+			assert(nvbios_vin_gp10x_reg(gp104[k].id, &reg) == 0);
+			assert(reg == gp104[k].reg);
+			assert(nvbios_vin_decode_gp10x_v10(gp104[k].id, 2, gpc0,
+							   gp104[k].raw,
+							   &gp104_recs[k]) == 0);
+			assert(gp104_recs[k].id == gp104[k].id);
+			assert(gp104_recs[k].revision == 2);
+			assert(gp104_recs[k].slope_uv == gp104[k].slope_uv);
+			assert(gp104_recs[k].intercept_uv == gp104[k].icpt_uv);
+			gp104_vin.entries[k].type = NVBIOS_VIN_TYPE_V10;
+			gp104_vin.entries[k].id = gp104[k].id;
+		}
+		assert(nvbios_vin_bind_v10(&gp104_vin, gp104_recs, 6, &gp104_map) == 0);
+		assert(gp104_map.valid == 0x3fU);
+		assert(gp104_map.entries[4].intercept_uv == 446250U);
+		assert(gp104_map.entries[5].slope_uv == 9952U);
+
+		/* Reject NULL, invalid IDs, zero/all-ones link-loss sentinels, and underflow. */
+		assert(nvbios_vin_decode_gp10x_v10(NVBIOS_VIN_ID_GPC0, 2, gpc0, 0, NULL) == -EINVAL);
+		assert(nvbios_vin_decode_gp10x_v10(NVBIOS_VIN_ID_UNDEFINED, 2, gpc0, 0, &rec) == -EINVAL);
+		assert(nvbios_vin_decode_gp10x_v10(NVBIOS_VIN_ID_GPC0, 2, 0, 0, &rec) == -EINVAL);
+		assert(nvbios_vin_decode_gp10x_v10(NVBIOS_VIN_ID_GPC0, 2, ~0U, 0, &rec) == -EINVAL);
+		assert(nvbios_vin_decode_gp10x_v10(NVBIOS_VIN_ID_GPC0, 2, 0x01c6c000U, 0, &rec) == -EINVAL);
+		assert(nvbios_vin_decode_gp10x_v10(NVBIOS_VIN_ID_GPC1, 2, gpc0, ~0U, &rec) == -EINVAL);
+		/* Intercept underflow: gpc0=10 mV, delta=-20 mV */
+		assert(nvbios_vin_decode_gp10x_v10(NVBIOS_VIN_ID_GPC1, 2,
+						   (10U << 16) | (10U << 10),
+						   BIT(22) | (20U << 14), &rec) == -EINVAL);
+		/* Slope underflow: gpc0 slope=1 mV/code, delta=-1 mV/code -> 0 slope */
+		assert(nvbios_vin_decode_gp10x_v10(NVBIOS_VIN_ID_GPC1, 2,
+						   (450U << 16) | (1U << 10),
+						   BIT(11) | BIT(10), &rec) == -EINVAL);
+		assert(!rec.slope_uv && !rec.intercept_uv);
+	}
 
 	printf("gp10x-nafll-vbios-tests: all passed\n");
 	return 0;
