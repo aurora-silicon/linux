@@ -186,15 +186,43 @@ struct apple_pmp_report {
 	bool crashed;
 };
 
+/* A crash or deep-sleep SRAM loss can leave READY and ACK words latched. */
+static bool apple_pmp_report_fw_valid(const struct apple_pmp_report *rep)
+{
+	return !READ_ONCE(rep->crashed) && apple_sleep_pmp_sram_ok();
+}
+
 static bool apple_pmp_report_running(const struct apple_pmp_report *rep)
 {
 	u64 status;
 
-	if (READ_ONCE(rep->crashed) || !apple_sleep_pmp_sram_ok())
+	if (!apple_pmp_report_fw_valid(rep))
 		return false;
 	status = readq(rep->base + rep->offsets->status);
+	if (!apple_pmp_report_fw_valid(rep))
+		return false;
 
 	return rep->offsets->running_any ? status : status & PMP_REPORT_READY;
+}
+
+static bool apple_pmp_report_ready_ack(const struct apple_pmp_report *rep,
+				       u32 id, bool exact_status, bool need_tgt)
+{
+	u64 bit = BIT_ULL(id);
+	u64 status, actual, tgt = bit;
+
+	if (!apple_pmp_report_fw_valid(rep))
+		return false;
+	status = readq(rep->base + rep->offsets->status);
+	if (need_tgt)
+		tgt = readq(rep->base + rep->offsets->tgt_read);
+	actual = readq(rep->base + rep->offsets->actual);
+	if (!apple_pmp_report_fw_valid(rep))
+		return false;
+	if (exact_status ? status != PMP_REPORT_READY : !(status & PMP_REPORT_READY))
+		return false;
+
+	return (tgt & bit) && (actual & bit);
 }
 
 static ssize_t type_show(struct device *dev, struct device_attribute *attr, char *buf)
@@ -414,8 +442,9 @@ int apple_pmp_report_ane_perf(const struct device_node *np,
 		rep->ane_owner = owner;
 	else
 		rep->ane_owner = NULL;
-	*held = rep->ane_owner == owner;
 out:
+	if (rep)
+		*held = rep->ane_owner == owner;
 	mutex_unlock(&apple_pmp_reports_lock);
 	return ret;
 }
@@ -445,6 +474,27 @@ static u32 apple_pmp_report_fast_die_word(const struct apple_pmp_report *rep)
 	return word;
 }
 
+static int apple_pmp_report_read_effort_lane(const struct apple_pmp_report *rep,
+					     unsigned int lane, u8 *effort)
+{
+	const struct apple_pmp_report_offsets *offs = rep->offsets;
+	u32 word;
+
+	if (!offs->fast_die)
+		return -EOPNOTSUPP;
+	if (lane >= offs->fast_die_lanes)
+		return -EINVAL;
+	if (!apple_pmp_report_running(rep))
+		return -EAGAIN;
+
+	word = apple_pmp_report_fast_die_word(rep);
+	if (!apple_pmp_report_fw_valid(rep))
+		return -EAGAIN;
+
+	*effort = word >> (lane * BITS_PER_BYTE);
+	return 0;
+}
+
 /**
  * apple_pmp_report_fast_die_effort() - read the fast die-temperature effort
  *	of a CPU cluster
@@ -466,26 +516,13 @@ static u32 apple_pmp_report_fast_die_word(const struct apple_pmp_report *rep)
 int apple_pmp_report_fast_die_effort(const struct device_node *np,
 				     unsigned int lane, u8 *effort)
 {
-	const struct apple_pmp_report_offsets *offs;
 	const struct apple_pmp_report *rep;
 	int ret = -EPROBE_DEFER;
 
 	rcu_read_lock();
 	rep = apple_pmp_report_find_rcu(np);
-	if (rep) {
-		offs = rep->offsets;
-		if (!offs->fast_die) {
-			ret = -EOPNOTSUPP;
-		} else if (lane >= offs->fast_die_lanes) {
-			ret = -EINVAL;
-		} else if (!apple_pmp_report_running(rep)) {
-			ret = -EAGAIN;
-		} else {
-			*effort = apple_pmp_report_fast_die_word(rep) >>
-				  (lane * BITS_PER_BYTE);
-			ret = 0;
-		}
-	}
+	if (rep)
+		ret = apple_pmp_report_read_effort_lane(rep, lane, effort);
 	rcu_read_unlock();
 
 	return ret;
@@ -530,7 +567,6 @@ static int apple_pmp_report_status_show(struct seq_file *s, void *unused)
 	effort = apple_pmp_report_fast_die_word(rep);
 	if (!apple_pmp_report_effort_valid(rep))
 		return 0;
-
 	for (lane = 0; lane < offs->fast_die_lanes; lane++)
 		seq_printf(s, "lane%u: %u\n", lane,
 			   (effort >> (lane * BITS_PER_BYTE)) & 0xff);
@@ -967,12 +1003,19 @@ int apple_pmp_report_wait_supplier_ready(struct device *supplier, unsigned int t
 		return -EPROBE_DEFER;
 	}
 	rep = device_is_bound(&pdev->dev) ? platform_get_drvdata(pdev) : NULL;
-	if (!rep)
+	if (!rep) {
 		ret = -EPROBE_DEFER;
-	else
+	} else if (!apple_pmp_report_fw_valid(rep)) {
+		ret = -EIO;
+	} else {
 		ret = readq_poll_timeout(rep->base + rep->offsets->status, status,
-					t8132 ? (status & PMP_REPORT_READY) : status == PMP_REPORT_READY,
-					1000, timeout_ms * 1000);
+					 !apple_pmp_report_fw_valid(rep) ||
+					 (t8132 ? (status & PMP_REPORT_READY) :
+						  status == PMP_REPORT_READY),
+					 1000, timeout_ms * 1000);
+		if (!ret && !apple_pmp_report_fw_valid(rep))
+			ret = -EIO;
+	}
 	device_unlock(&pdev->dev);
 	put_device(&pdev->dev);
 	return ret;
@@ -1709,15 +1752,31 @@ static void apple_pmp_start_work(struct work_struct *work)
 
 	deadline = jiffies + msecs_to_jiffies(timing->ready);
 	do {
+		if (!apple_pmp_report_fw_valid(rep)) {
+			status = 0;
+			break;
+		}
 		status = readq(rep->base + rep->offsets->status);
+		if (!apple_pmp_report_fw_valid(rep)) {
+			status = 0;
+			break;
+		}
 		if (status == PMP_REPORT_READY || apple_pmp_start_stopping(st))
 			break;
 		msleep(50);
 	} while (time_before(jiffies, deadline));
-	if (status == PMP_REPORT_READY) {
+	if (status == PMP_REPORT_READY && apple_pmp_report_fw_valid(rep)) {
 		deadline = jiffies + msecs_to_jiffies(timing->ack);
 		do {
+			if (!apple_pmp_report_fw_valid(rep)) {
+				ack = 0;
+				break;
+			}
 			ack = readq(rep->base + rep->offsets->actual);
+			if (!apple_pmp_report_fw_valid(rep)) {
+				ack = 0;
+				break;
+			}
 			if ((ack & st->startup_ack) == st->startup_ack ||
 			    apple_pmp_start_stopping(st))
 				break;
@@ -1726,9 +1785,13 @@ static void apple_pmp_start_work(struct work_struct *work)
 	}
 	if (apple_pmp_start_stopping(st))
 		return;
-	request = readq(rep->base + rep->offsets->tgt_read);
+	request = apple_pmp_report_fw_valid(rep) ? readq(rep->base + rep->offsets->tgt_read) : 0;
 
-	if (status != PMP_REPORT_READY) {
+	if (!apple_pmp_report_fw_valid(rep)) {
+		dev_err(rep->dev, "PMP invalidated during startup: PTD status %#llx request %#llx\n",
+			status, request);
+		ret = -EIO;
+	} else if (status != PMP_REPORT_READY) {
 		dev_err(rep->dev, "PMP started but not ready: PTD status %#llx request %#llx\n",
 			status, request);
 		ret = -ETIMEDOUT;
@@ -1888,7 +1951,6 @@ static int apple_pmp_start_init(struct apple_pmp_report *rep)
 static int apple_pmp_start_wait(struct apple_pmp_start *st, u32 id,
 				unsigned long timeout)
 {
-	u64 status, ack;
 	int ret;
 
 	scoped_guard(mutex, &apple_pmp_start_mutex) {
@@ -1902,17 +1964,13 @@ static int apple_pmp_start_wait(struct apple_pmp_start *st, u32 id,
 		if (st->stopping) {
 			ret = -ENODEV;
 		} else if (!ret) {
-			if (st->result) {
+			if (st->result)
 				ret = st->result;
-			} else if (!(st->ack & BIT_ULL(id))) {
+			else if (!(st->ack & BIT_ULL(id)))
 				ret = -EINVAL;
-			} else if (!apple_sleep_pmp_sram_ok()) {
-				ret = -EIO;
-			} else {
-				status = readq(st->rep->base + st->rep->offsets->status);
-				ack = readq(st->rep->base + st->rep->offsets->actual);
-				ret = status == PMP_REPORT_READY && (ack & BIT_ULL(id)) ? 0 : -EIO;
-			}
+			else
+				ret = apple_pmp_report_ready_ack(st->rep, id, true, false) ?
+				      0 : -EIO;
 		}
 		if (!--st->waiters && st->stopping)
 			complete(&st->waiters_done);
@@ -1930,14 +1988,16 @@ static int apple_pmp_report_defer_ready(const struct apple_pmp_report *rep, u32 
 	struct device_node *pmp = of_parse_phandle(rep->dev->of_node, "apple,pmp", 0);
 	bool no_pmp = pmp && (!of_device_is_available(pmp) ||
 			      !apple_pmp_has_board_values(pmp));
+	u64 tgt, actual;
 
 	of_node_put(pmp);
 	if (no_pmp)
 		return -ENODEV;
 	if (!apple_pmp_report_running(rep) || READ_ONCE(rep->defer))
 		return -EIO;
-	if (!(readq(rep->base + rep->offsets->tgt_read) & BIT_ULL(id)) ||
-	    !(readq(rep->base + rep->offsets->actual) & BIT_ULL(id)))
+	tgt = readq(rep->base + rep->offsets->tgt_read);
+	actual = readq(rep->base + rep->offsets->actual);
+	if (!apple_pmp_report_fw_valid(rep) || !(tgt & BIT_ULL(id)) || !(actual & BIT_ULL(id)))
 		return -EIO;
 	return 0;
 }
@@ -1995,26 +2055,22 @@ int apple_pmp_report_wait_ready(struct device_node *entry, unsigned long timeout
 	if (!st) {
 		/* A bound report that was handed no PMP will never start one. */
 		rcu_read_lock();
-		list_for_each_entry_rcu(rep, &apple_pmp_reports, list) {
-			if (rep->dev->of_node == parent) {
-				bound = true;
-				if (rep->native_pmp) {
-					ret = apple_pmp_report_record(rep->native_pmp, entry, &id, &record);
-					if (!ret && (!record || id != 12))
-						ret = -EINVAL;
-					if (!ret && (!(readq(rep->base + rep->offsets->status) & 1) ||
-						    !(readq(rep->base + rep->offsets->actual) & BIT_ULL(id)) ||
-						    !(readq(rep->base + rep->offsets->tgt_read) & BIT_ULL(id))))
-						ret = -EIO;
-					rcu_read_unlock();
-					goto out;
-				}
-				if (rep->offsets->defer_requests) {
-					ret = apple_pmp_report_defer_ready(rep, id);
-					rcu_read_unlock();
-					goto out;
-				}
-				break;
+		rep = apple_pmp_report_find_rcu(parent);
+		if (rep) {
+			bound = true;
+			if (rep->native_pmp) {
+				ret = apple_pmp_report_record(rep->native_pmp, entry, &id, &record);
+				if (!ret && (!record || id != 12))
+					ret = -EINVAL;
+				if (!ret && !apple_pmp_report_ready_ack(rep, id, false, true))
+					ret = -EIO;
+				rcu_read_unlock();
+				goto out;
+			}
+			if (rep->offsets->defer_requests) {
+				ret = apple_pmp_report_defer_ready(rep, id);
+				rcu_read_unlock();
+				goto out;
 			}
 		}
 		rcu_read_unlock();
@@ -3910,11 +3966,15 @@ static int apple_pmp_report_t6030_gfx(struct device *supplier, const bool *enabl
 		}
 	}
 	if (found) {
-		if (!apple_sleep_pmp_sram_ok() ||
-		    readq(found->base + found->offsets->status) != PMP_REPORT_READY)
+		if (!apple_pmp_report_fw_valid(found) ||
+		    readq(found->base + found->offsets->status) != PMP_REPORT_READY ||
+		    !apple_pmp_report_fw_valid(found)) {
 			ret = -EAGAIN;
-		else
+		} else {
 			ret = enable ? apple_pmp_report_set_state(found, 4, *enable, false) : 0;
+			if (!ret && enable && !apple_pmp_report_fw_valid(found))
+				ret = -EAGAIN;
+		}
 	}
 out:
 	rcu_read_unlock();
@@ -4231,7 +4291,6 @@ EXPORT_SYMBOL_GPL(apple_pmp_report_entry_request);
  */
 int apple_pmp_report_check_t6030_ack(const struct device_node *entry)
 {
-	const struct apple_pmp_report_offsets *offs;
 	struct apple_pmp_report *rep;
 	int ret = -ENODEV;
 	u32 id;
@@ -4242,14 +4301,8 @@ int apple_pmp_report_check_t6030_ack(const struct device_node *entry)
 	rep = apple_pmp_report_of_entry(entry, &id);
 	if (rep && id < 64 &&
 	    (rep->offsets == &apple_pmp_offsets_t6030 ||
-	     rep->offsets == &apple_pmp_offsets_t8122)) {
-		u64 bit = BIT_ULL(id);
-
-		offs = rep->offsets;
-		ret = readq(rep->base + offs->status) == PMP_REPORT_READY &&
-		      (readq(rep->base + offs->tgt_read) & bit) &&
-		      (readq(rep->base + offs->actual) & bit) ? 0 : -EIO;
-	}
+	     rep->offsets == &apple_pmp_offsets_t8122))
+		ret = apple_pmp_report_ready_ack(rep, id, true, true) ? 0 : -EIO;
 	rcu_read_unlock();
 	return ret;
 }
@@ -4345,9 +4398,7 @@ static int apple_pmp_report_entry_sleep(struct apple_pmp_report_entry *ent, bool
 	rcu_read_lock();
 	rep = apple_pmp_report_find_rcu(ent->report_node);
 	if (rep) {
-		if (release && (!apple_sleep_pmp_sram_ok() ||
-				!(readq(rep->base + rep->offsets->status) & PMP_REPORT_READY) ||
-				!(readq(rep->base + rep->offsets->actual) & BIT_ULL(ent->id))))
+		if (release && !apple_pmp_report_ready_ack(rep, ent->id, false, false))
 			ret = -EALREADY;
 		else
 			ret = apple_pmp_report_set_state(rep, ent->id, !release, ent->no_ack);

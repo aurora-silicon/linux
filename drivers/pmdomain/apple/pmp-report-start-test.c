@@ -1095,6 +1095,63 @@ static void pmp_report_mark_crashed_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->regs[0], 0ULL);
 }
 
+static void pmp_report_crash_readers_test(struct kunit *test)
+{
+	struct apple_pmp_report_offsets offs = {
+		.tgt_read = 0x00,
+		.tgt_write = 0x00,
+		.status = 0x08,
+		.actual = 0x10,
+		.fast_die = 0x18,
+		.fast_die_lanes = 2,
+		.fast_die_wide = true,
+	};
+	struct {
+		struct apple_pmp_report rep;
+		struct apple_pmp_start st;
+		u64 regs[4];
+	} *ctx;
+	u8 effort = 0x5a;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+
+	ctx->rep.offsets = &offs;
+	ctx->rep.base = (__force void __iomem *)ctx->regs;
+	ctx->regs[0] = BIT_ULL(12);
+	ctx->regs[1] = PMP_REPORT_READY;
+	ctx->regs[2] = BIT_ULL(12);
+	ctx->regs[3] = 0x0000ab34ULL;
+
+	ctx->st.rep = &ctx->rep;
+	ctx->st.ack = BIT_ULL(12);
+	ctx->st.queued = true;
+	ctx->st.waiters = 1;
+	init_completion(&ctx->st.started);
+	init_completion(&ctx->st.waiters_done);
+	complete_all(&ctx->st.started);
+
+	/* Healthy SRAM + firmware: readiness and effort reads succeed. */
+	KUNIT_EXPECT_TRUE(test, apple_pmp_report_ready_ack(&ctx->rep, 12, true, true));
+	KUNIT_EXPECT_TRUE(test, apple_pmp_report_ready_ack(&ctx->rep, 12, false, true));
+	KUNIT_EXPECT_EQ(test, apple_pmp_start_wait(&ctx->st, 12, HZ), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_read_effort_lane(&ctx->rep, 0, &effort), 0);
+	KUNIT_EXPECT_EQ(test, effort, 0x34);
+
+	/* Crash with stale READY/TGT/ACK/effort latched: all readers reject. */
+	WRITE_ONCE(ctx->rep.crashed, true);
+	KUNIT_EXPECT_FALSE(test, apple_pmp_report_ready_ack(&ctx->rep, 12, true, true));
+	KUNIT_EXPECT_FALSE(test, apple_pmp_report_ready_ack(&ctx->rep, 12, true, false));
+	KUNIT_EXPECT_FALSE(test, apple_pmp_report_ready_ack(&ctx->rep, 12, false, true));
+
+	ctx->st.waiters = 1;
+	KUNIT_EXPECT_EQ(test, apple_pmp_start_wait(&ctx->st, 12, HZ), -EIO);
+
+	effort = 0x5a;
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_read_effort_lane(&ctx->rep, 1, &effort), -EAGAIN);
+	KUNIT_EXPECT_EQ(test, effort, 0x5a);
+}
+
 static void pmp_fast_die_t6031_test(struct kunit *test)
 {
 	const struct apple_pmp_report_offsets *offs = NULL;
@@ -1323,6 +1380,7 @@ static struct kunit_case pmp_fast_die_cases[] = {
 	KUNIT_CASE(pmp_report_mark_crashed_test),
 	KUNIT_CASE(pmp_agx_write_rep_test),
 	KUNIT_CASE(pmp_agx_lifecycle_test),
+	KUNIT_CASE(pmp_report_crash_readers_test),
 	{}
 };
 

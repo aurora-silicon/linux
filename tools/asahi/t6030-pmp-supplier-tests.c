@@ -88,6 +88,7 @@ struct apple_pmp_report {
 	const struct apple_pmp_report_offsets *offsets;
 	struct device *dev;
 	struct apple_pmp_start *start;
+	bool crashed;
 	struct apple_pmp_report *next;
 };
 struct completion {

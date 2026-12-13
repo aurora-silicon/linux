@@ -121,6 +121,7 @@ def main():
         function(validation, "static inline bool apple_pmp_devices_valid("),
         function(validation, "static inline int apple_pmp_record_of_name("),
         block(report, r"static const struct apple_pmp_report_offsets apple_pmp_offsets_t6031 = \{.*?\n\};"),
+        function(report, "static bool apple_pmp_report_fw_valid("),
         function(report, "static bool apple_pmp_report_running("),
         function(report, "static int apple_pmp_report_set_state("),
         "@GFX@",
