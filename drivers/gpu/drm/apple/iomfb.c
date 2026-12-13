@@ -4638,6 +4638,7 @@ static bool dcp_sdr_default_rgb(struct apple_dcp *dcp)
 
 static const struct dcp_display_mode *
 dcp_find_mode(struct apple_dcp *dcp, const struct drm_display_mode *mode);
+static bool dcp_ext_unclocked(struct apple_dcp *dcp);
 
 int dcp_modes_replace(struct apple_dcp *dcp, struct dcp_parse_ctx *ctx,
 		      u64 generation)
@@ -4680,6 +4681,7 @@ int dcp_modes_replace(struct apple_dcp *dcp, struct dcp_parse_ctx *ctx,
 		 */
 		ctx->pq_dsc = READ_ONCE(dcp->iomfb_template_pq) &&
 			      !dcp_has_panel(dcp);
+		ctx->dsc_default = ctx->pq_dsc && !dcp_ext_unclocked(dcp);
 	}
 	/*
 	 * Desktop 26.6 and 13.5 (J314s) publish both range fields as zero for
@@ -6641,7 +6643,7 @@ static void dcp_hdr_metadata_sync(struct apple_dcp *dcp, struct drm_crtc *crtc,
 static bool dcp_ext_unclocked(struct apple_dcp *dcp)
 {
 	return dcp_unclocked_refuses_dsc(!dcp->num_firmware_clocks &&
-					 dcp->hw.external_processor &&
+					 dcp->hw.external_processor && dcp->dev &&
 					 of_device_is_compatible(dcp->dev->of_node,
 								 "apple,t6050-dcpext"),
 					 dcp->fixed_connector_type ==
