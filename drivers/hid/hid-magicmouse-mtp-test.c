@@ -290,7 +290,54 @@ static void test_palm_approach_and_mixed_touch(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, test_bit(3, palms));
 }
 
+static void test_unconfigured_pad(struct kunit *test)
+{
+	const struct mtp_palm_config cfg = {
+		.mode = MTP_PALM_DEFAULT,
+		.touch_states = true,
+	};
+	enum mtp_path_mode paths = MTP_PATH_UNDECIDED;
+	DECLARE_BITMAP(palms, U8_MAX + 1);
+	DECLARE_BITMAP(classed, U8_MAX + 1);
+	struct tp_finger f[2];
+
+	bitmap_zero(palms, U8_MAX + 1);
+	bitmap_zero(classed, U8_MAX + 1);
+	f[0] = make_finger(0, MAGICMOUSE_MTP_STATE_MAKE_TOUCH, 7, 750, 1400, 0);
+	/* A narrow finger can have a large tool and repeated hand class. */
+	f[1] = make_finger(1, MAGICMOUSE_MTP_STATE_TOUCHING, 7, 115, 2475, 20);
+	KUNIT_ASSERT_TRUE(test, magicmouse_mtp_select_paths(&paths, f, 2));
+	KUNIT_EXPECT_EQ(test, paths, MTP_PATH_ID);
+	magicmouse_mtp_update_palms(&cfg, palms, classed, (const u8 *)f, 2);
+	KUNIT_EXPECT_FALSE(test, test_bit(0, palms));
+	KUNIT_EXPECT_FALSE(test, magicmouse_mtp_excludes_click(&cfg, palms, f));
+	magicmouse_mtp_update_palms(&cfg, palms, classed, (const u8 *)f, 2);
+	KUNIT_EXPECT_TRUE(test, magicmouse_mtp_excludes_click(&cfg, palms, f));
+	KUNIT_EXPECT_FALSE(test, test_bit(1, palms));
+
+	/* Reject a duplicate mid-sequence without swapping slots or losing a palm. */
+	f[1] = f[0];
+	KUNIT_EXPECT_FALSE(test, magicmouse_mtp_select_paths(&paths, f, 2));
+	KUNIT_EXPECT_EQ(test, paths, MTP_PATH_ID);
+	f[0] = make_finger(0, MAGICMOUSE_MTP_STATE_TOUCHING, 1, 100, 400, 0);
+	KUNIT_ASSERT_TRUE(test, magicmouse_mtp_select_paths(&paths, f, 1));
+	magicmouse_mtp_update_palms(&cfg, palms, classed, (const u8 *)f, 1);
+	KUNIT_EXPECT_TRUE(test, test_bit(0, palms));
+	KUNIT_ASSERT_TRUE(test, magicmouse_mtp_select_paths(&paths, f, 0));
+	KUNIT_EXPECT_EQ(test, paths, MTP_PATH_UNDECIDED);
+	magicmouse_mtp_update_palms(&cfg, palms, classed, (const u8 *)f, 0);
+	KUNIT_EXPECT_FALSE(test, test_bit(0, palms));
+
+	f[0] = make_finger(2, 0, 0, 180, 400, 40);
+	KUNIT_ASSERT_TRUE(test, magicmouse_mtp_select_paths(&paths, f, 1));
+	KUNIT_EXPECT_EQ(test, paths, MTP_PATH_POSITION);
+	f[0] = make_finger(2, MAGICMOUSE_MTP_STATE_TOUCHING, 1, 180, 400, 40);
+	KUNIT_ASSERT_TRUE(test, magicmouse_mtp_select_paths(&paths, f, 1));
+	KUNIT_EXPECT_EQ(test, paths, MTP_PATH_POSITION);
+}
+
 static struct kunit_case magicmouse_mtp_test_cases[] = {
+	KUNIT_CASE(test_unconfigured_pad),
 	KUNIT_CASE(test_palm_approach_and_mixed_touch),
 	KUNIT_CASE(test_parse_dimensions_j713_and_invalid),
 	KUNIT_CASE(test_validate_report_bounds),
