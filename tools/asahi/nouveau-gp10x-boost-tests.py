@@ -727,6 +727,42 @@ static void test_boot_window(void)
 	}
 }
 
+static void test_retained_voltage(void)
+{
+	for (int late = 0; late <= 1; late++) {
+		for (int covered = 0; covered <= 1; covered++) {
+			struct gp100_clk c = mk();
+			struct nvkm_therm t = { .temp = 53 };
+			struct nvkm_volt v = { .uv = covered ? 900000 : 850000, .min_uv = 700000 };
+			struct nvkm_bios b = { .ceiling = HWMAX, .threshold_uv = 900000,
+					       .low_ceiling = SPPLL0, .warm_ceiling = SPPLL0 - 1000 };
+			struct nvkm_device dev = { .therm = &t, .volt = &v, .bios = &b };
+			struct gp100_clk_plan plan;
+
+			c.base.subdev.device = &dev;
+			c.gpc_writable = c.boot_saved = c.reclocked = c.gpcpll_valid = true;
+			c.gpcpll.vco1.max_freq = HWMAX;
+			c.cur_src = GP100_SRC_GPCPLL;
+			c.boot_gpc_khz = 1215000;
+			c.boot_uv = 750000;
+
+			assert(!gp100_clk_plan_gpc_locked(&c, SPPLL0, GP100_PLAN_LIMIT, &plan));
+			assert(plan.khz == SPPLL0 && plan.req_uv == c.boot_uv);
+			/* Warm before the drop or when retrying a refused duty. */
+			if (late) {
+				t.reads = 0;
+				v.drop_error = -ERANGE;
+				v.drop_count = 1;
+				v.drop_limit = 1000000;
+			}
+			assert(!gp100_clk_apply_plan_locked(&c, &plan, GP100_APPLY_AUTO));
+			assert(c.cur_khz == plan.khz && c.cur_khz == (covered ? SPPLL0 : 1080000));
+			assert(v.uv == (covered ? 900000 : 750000));
+			assert(v.writes == late + !covered);
+		}
+	}
+}
+
 static void test_voltage_limit_change(void)
 {
 	static const struct {
@@ -1649,6 +1685,7 @@ int main(void)
 	test_divider_voltage();
 	test_temperature_change();
 	test_boot_window();
+	test_retained_voltage();
 	test_voltage_limit_change();
 	test_empty_voltage_range();
 	test_same_pll_voltage_limit();

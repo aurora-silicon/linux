@@ -121,6 +121,7 @@ enum gp100_clk_apply_mode {
 
 enum gp100_clk_plan_mode {
 	GP100_PLAN_LIMIT,
+	GP100_PLAN_RETAIN,
 	GP100_PLAN_PSTATE,
 	GP100_PLAN_PARK,
 };
@@ -1831,6 +1832,10 @@ gp100_clk_plan_gpc_locked(struct gp100_clk *clk, u32 req_khz,
 		     ? max(clk->sppll0_khz, clk->gpcpll.vco1.max_freq)
 		     : clk->sppll0_khz;
 
+	/* A refused drop leaves only the current rail available. */
+	if (mode == GP100_PLAN_RETAIN && cur_uv > 0)
+		max_uv = min(max_uv, (u32)cur_uv);
+
 	if (bios && max_uv > 0 && temp >= 0 &&
 	    !nvbios_vfe_gpc_max_khz(bios, max_uv, temp, &ceiling_khz)) {
 		ceiling_khz = min(ceiling_khz, hw_cap_khz);
@@ -2100,8 +2105,10 @@ gp100_clk_refresh_temp(struct gp100_clk *clk, struct gp100_clk_plan *plan,
 
 	if (plan->need_volt)
 		max_uv = nvkm_volt_max_uv(device->volt, temp);
-	if (drop_max_uv)
+	if (drop_max_uv) {
+		plan->temp_c = temp;
 		*drop_max_uv = max_uv;
+	}
 
 	/* Boot uses the saved voltage, not a new operating point. */
 	if (drop_max_uv && plan->src == GP100_SRC_NAFLL)
@@ -2116,7 +2123,6 @@ gp100_clk_refresh_temp(struct gp100_clk *clk, struct gp100_clk_plan *plan,
 		if (gp100_clk_required_uv(device, plan->khz, temp, min_uv, max_uv, &req_uv) ||
 		    req_uv >= (u32)cur_uv)
 			return false;
-		plan->temp_c = temp;
 		plan->req_uv = req_uv;
 		return true;
 	}
@@ -2344,8 +2350,13 @@ lower_volt:
 		u32 drop_max_uv = 0;
 
 		if (!gp100_clk_refresh_temp(clk, plan, cur_uv, &drop_max_uv)) {
-			/* A refused drop leaves the current rail in place. */
-			if (drop_max_uv && (u32)cur_uv > drop_max_uv)
+			u32 ceiling;
+
+			/* The retained rail must still cover the running clock. */
+			if (drop_max_uv &&
+			    ((u32)cur_uv > drop_max_uv ||
+			     nvbios_vfe_gpc_max_khz(bios, cur_uv, plan->temp_c, &ceiling) ||
+			     clk->cur_khz > ceiling))
 				goto replan;
 			return 0;
 		}
@@ -2371,7 +2382,7 @@ replan:
 	 */
 	if (replanned || plan->safe_stepdown)
 		return 0;
-	ret = gp100_clk_plan_gpc_locked(clk, clk->cur_khz, GP100_PLAN_LIMIT, &lower);
+	ret = gp100_clk_plan_gpc_locked(clk, clk->cur_khz, GP100_PLAN_RETAIN, &lower);
 	if (ret || lower.khz >= clk->cur_khz)
 		return 0;
 	*plan = lower;
