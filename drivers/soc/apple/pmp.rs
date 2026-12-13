@@ -293,7 +293,7 @@ impl PmpData {
             asc.as_view().relaxed().read(ASC_CPU_CONTROL).cpu_run() != 0
         };
         dev_dbg!(self.dev, "PMP restore: ASC CPU_RUN={}\n", cpu_running as u32);
-        {
+        let rtk_raw = {
             let mut guard = self.rtkit.lock();
             let rtk = guard.as_mut().as_pin_mut().ok_or(ENODEV)?;
             if rtk.is_crashed() {
@@ -306,10 +306,14 @@ impl PmpData {
                 dev_dbg!(self.dev, "PMP restore: firmware still running, left as is\n");
                 return Ok(());
             }
-            // Halted firmware: detach the stale session so a fresh HELLO/EPMAP
-            // boot is accepted, as the NVMe ANS restore reinits its session.
-            rtk.reinit()?;
-        }
+            rtk.as_raw()
+        };
+        // Halted firmware: detach the stale session without holding `self.rtkit`,
+        // since `apple_rtkit_reinit()` drains in-flight receive callbacks that
+        // acquire `self.rtkit`.
+        // SAFETY: `apple_pmp_restore()` holds `pmp_lock`, preventing `teardown()`
+        // from calling `stop_rtkit()` and dropping `RtKit` during this restore.
+        to_result(unsafe { bindings::apple_rtkit_reinit(rtk_raw) })?;
         // The runtime handshake on the PMP endpoint fails against the state
         // left from before the hibernation, so clear it first.
         *self.state.lock() = PmpState::new()?;
@@ -1191,10 +1195,29 @@ pub unsafe extern "C" fn apple_pmp_restore(data: *const core::ffi::c_void) -> i3
     match data.restore() {
         Ok(()) => 0,
         Err(e) => {
+            data.fail_display(e);
             dev_err!(data.dev, "PMP restore failed: {:?}\n", e);
             e.to_errno()
         }
     }
+}
+
+/// Fail closed when hibernation prerequisites (such as DART restoration) fail
+/// before restarting the PMP firmware.
+///
+/// # Safety
+/// `data` must be the live `PmpData` pointer the bridge was registered with, and
+/// the caller must serialize against unregister in `Drop`.
+#[export]
+pub unsafe extern "C" fn apple_pmp_fail_restore(data: *const core::ffi::c_void, errno: i32) {
+    // SAFETY: the C bridge holds the retained foreign reference until reboot.
+    let data = unsafe { &*data.cast::<PmpData>() };
+    let err = if errno < 0 {
+        Error::from_errno(errno)
+    } else {
+        EIO
+    };
+    data.fail_display(err);
 }
 
 struct NoBuffer;
