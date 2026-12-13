@@ -15,6 +15,7 @@
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/hid.h>
+#include <linux/hidraw.h>
 #include <linux/input/mt.h>
 #include <linux/ktime.h>
 #include <linux/list.h>
@@ -1121,6 +1122,7 @@ static void report_finger_data(struct input_dev *input, int slot,
 #define MAGICMOUSE_TP26_MAGIC0		0x5a
 #define MAGICMOUSE_TP26_MAGIC1		0x01
 #define MAGICMOUSE_TP26_FRAME_DATA	2
+#define MAGICMOUSE_TP26_TIMESTAMP	7
 #define MAGICMOUSE_TP26_HEADER_SIZE	31
 #define MAGICMOUSE_TP26_RECORD_HDR	22
 #define MAGICMOUSE_TP26_STREAM_ID_LEN	16
@@ -1277,6 +1279,14 @@ static int magicmouse_raw_event_tp26(struct hid_device *hdev, u8 *data, int size
 	bool button = msc->tp26_button;
 	int pos, i;
 
+	/*
+	 * We stop HID core processing below because the unnumbered report
+	 * descriptor is larger than the actual frames. Deliver the original
+	 * bytes to hidraw here, independently of contact parsing and evdev.
+	 */
+	if (hdev->claimed & HID_CLAIMED_HIDRAW)
+		hidraw_report_event(hdev, data, size);
+
 	if (dump_tp26_frames) {
 		hid_info(hdev, "tp26 frame %d bytes\n", size);
 		print_hex_dump(KERN_INFO, "tp26: ", DUMP_PREFIX_OFFSET, 32, 1,
@@ -1330,6 +1340,9 @@ static int magicmouse_raw_event_tp26(struct hid_device *hdev, u8 *data, int size
 
 	input_mt_sync_frame(input);
 	magicmouse_haptic_note_motion(msc, haptic_contacts, n_haptic);
+	/* MSC_TIMESTAMP carries the low 32 bits of device microseconds. */
+	input_event(input, EV_MSC, MSC_TIMESTAMP,
+		    get_unaligned_le32(data + MAGICMOUSE_TP26_TIMESTAMP));
 	msc->tp26_button = button;
 	input_report_key(input, BTN_MOUSE,
 			 magicmouse_haptic_click(msc, &force, button));
@@ -1891,6 +1904,7 @@ static int magicmouse_setup_input_mtp(struct input_dev *input,
 	input_set_abs_params(input, ABS_MT_TOOL_TYPE, 0, MT_TOOL_MAX, 0, 0);
 
 	if (msc->mtp_tp26) {
+		input_set_capability(input, EV_MSC, MSC_TIMESTAMP);
 		/* Sizes and positions in 10 um units, orientation in degrees. */
 		input_set_abs_params(input, ABS_MT_TOUCH_MAJOR, 0, MAGICMOUSE_TP26_MAX_SIZE, 0, 0);
 		input_set_abs_params(input, ABS_MT_TOUCH_MINOR, 0, MAGICMOUSE_TP26_MAX_SIZE, 0, 0);
@@ -4193,6 +4207,80 @@ static void test_waveform_cache_after_failed_read(struct kunit *test)
 }
 #endif
 
+static int magicmouse_test_timestamp(struct input_dev *input, unsigned int type,
+				    unsigned int code, int value)
+{
+	u32 *stamp = input_get_drvdata(input);
+
+	if (type == EV_MSC && code == MSC_TIMESTAMP)
+		*stamp = value;
+	return 0;
+}
+
+static void test_tp26_input_streams(struct kunit *test)
+{
+	struct magicmouse_lifecycle_state *st;
+	struct magicmouse_sc *msc;
+	struct hidraw_list *reader;
+	struct hidraw *raw;
+	u8 data[MAGICMOUSE_TP26_HEADER_SIZE + MAGICMOUSE_TP26_RECORD_HDR + 8] = {
+		0x5a, 0x01, MAGICMOUSE_TP26_FRAME_DATA,
+	};
+	u8 *record = data + MAGICMOUSE_TP26_HEADER_SIZE;
+	u32 stamp = 0;
+
+	st = magicmouse_lifecycle_setup(test, BUS_HOST, HOST_VENDOR_ID_APPLE,
+					MTP_TP26_PRODUCT_ID, HID_TYPE_SPI_MOUSE);
+	msc = kunit_kzalloc(test, sizeof(*msc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, msc);
+	msc->hdev = st->hdev;
+	hid_set_drvdata(st->hdev, msc);
+	msc->mtp_tp26 = true;
+	st->input = input_allocate_device();
+	KUNIT_ASSERT_NOT_NULL(test, st->input);
+	msc->input = st->input;
+	KUNIT_ASSERT_EQ(test, magicmouse_setup_input_mtp(st->input, st->hdev), 0);
+	input_set_drvdata(st->input, &stamp);
+	st->input->event = magicmouse_test_timestamp;
+	/* Enable event callbacks on this private, unregistered input device. */
+	st->input->ready = true;
+
+	/* One empty contact stream, crossing the 32-bit microsecond wrap. */
+	record[0] = record[17] = 2;
+	memcpy(record + 1, magicmouse_tp26_contacts_id, MAGICMOUSE_TP26_STREAM_ID_LEN);
+	put_unaligned_le16(8, record + 20);
+	put_unaligned_le64(0xfffffff0ULL, data + MAGICMOUSE_TP26_TIMESTAMP);
+	magicmouse_raw_event_tp26(st->hdev, data, sizeof(data) - 1);
+	KUNIT_EXPECT_EQ(test, stamp, 0U);
+	magicmouse_raw_event_tp26(st->hdev, data, sizeof(data));
+	KUNIT_EXPECT_EQ(test, stamp, 0xfffffff0U);
+
+	/* A private reader can receive the original variable-length frame. */
+	raw = kunit_kzalloc(test, sizeof(*raw), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, raw);
+	reader = kunit_kzalloc(test, sizeof(*reader), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, reader);
+	spin_lock_init(&raw->list_lock);
+	init_waitqueue_head(&raw->wait);
+	INIT_LIST_HEAD(&raw->list);
+	list_add(&reader->node, &raw->list);
+	st->hdev->hidraw = raw;
+	st->hdev->claimed = HID_CLAIMED_HIDRAW;
+
+	put_unaligned_le64(0x100000010ULL, data + MAGICMOUSE_TP26_TIMESTAMP);
+	KUNIT_EXPECT_LT(test, magicmouse_raw_event_tp26(st->hdev, data, sizeof(data)), 0);
+	st->hdev->claimed = 0;
+	st->hdev->hidraw = NULL;
+	KUNIT_EXPECT_EQ(test, stamp, 0x10U);
+	if (IS_ENABLED(CONFIG_HIDRAW)) {
+		KUNIT_EXPECT_EQ(test, reader->head, 1);
+		KUNIT_EXPECT_EQ(test, reader->buffer[0].len, (int)sizeof(data));
+		if (reader->buffer[0].len == sizeof(data))
+			KUNIT_EXPECT_MEMEQ(test, reader->buffer[0].value, data, sizeof(data));
+		kfree(reader->buffer[0].value);
+	}
+}
+
 static struct kunit_case magicmouse_lifecycle_test_cases[] = {
 #if IS_BUILTIN(CONFIG_HID_APPLE_MTP_HAPTIC)
 	KUNIT_CASE(test_waveform_cache_after_failed_read),
@@ -4200,6 +4288,7 @@ static struct kunit_case magicmouse_lifecycle_test_cases[] = {
 	KUNIT_CASE(test_remove_blocks_concurrent_open_work_rearm),
 	KUNIT_CASE(test_probe_rollback_disables_armed_work),
 	KUNIT_CASE(test_probe_spi_reset_report_null_no_deref),
+	KUNIT_CASE(test_tp26_input_streams),
 	{}
 };
 
