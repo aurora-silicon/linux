@@ -1959,6 +1959,7 @@ mod tests {
                 sgx_210c: 0,
                 num_clusters: 2,
                 fragment_busy: false,
+                ta_notify: true,
                 work_state_word: 0x40,
                 ta_ids: 0x5_0000_0007,
                 fs_ids: 0x5_0000_0006,
@@ -2209,6 +2210,7 @@ mod tests {
                 sgx_210c: 0,
                 num_clusters: 2,
                 fragment_busy: n % 2 == 1,
+                ta_notify: true,
                 work_state_word: 0x40 + n as u32,
                 ta_ids: 0x5_0000_0007 + (n << 32),
                 fs_ids: 0x5_0000_0006 + (n << 32),
@@ -13450,6 +13452,7 @@ mod tests {
             sgx_210c: 0,
             num_clusters: 1,
             fragment_busy: false,
+            ta_notify: true,
             work_state_word: 0x40,
             ta_ids: 0x5_0000_0007,
             fs_ids: 0x5_0000_0006,
@@ -13488,6 +13491,21 @@ mod tests {
         );
         assert_eq!(ta_rq.get(1).copied(), Some((0x017d9, 1)));
         assert_eq!(fs_rq.get(1).copied(), Some((0x017d9, 1)));
+        /* Adaptive TA notification policy and G17P TA descriptor +0x8c2 wiring. */
+        assert_eq!(u32::from_le_bytes(ok!(ta[0x8c2..0x8c6].try_into())), 1);
+        let quiet = cmd::SksmRenderArgs {
+            ta_notify: false,
+            ..base
+        };
+        cmd::encode_sksm_render_g17p(&mut ta, &mut fs, &quiet);
+        assert_eq!(u32::from_le_bytes(ok!(ta[0x8c2..0x8c6].try_into())), 0);
+        assert!(cmd::ta_notify_for_depth(0, 0, 1, 0, 32));
+        assert!(cmd::ta_notify_for_depth(5, 0, 1, 0, 32));
+        assert!(!cmd::ta_notify_for_depth(5, 15, 1, 0, 32));
+        assert!(!cmd::ta_notify_for_depth(8, 16, 16, 0, 32));
+        assert!(cmd::ta_notify_for_depth(8, 16, 17, 0, 32));
+        assert!(!cmd::ta_notify_for_depth(9, 16, 17, 0, 32));
+        assert!(cmd::ta_notify_for_depth(9, 31, 17, 0, 32));
         let value = |v: &[(u32, u64)], r: u32| v.iter().find(|&&(x, _)| x == r).map(|&(_, x)| x);
         for (r, want) in [
             (0x1a099, 0x10_0040_0080),

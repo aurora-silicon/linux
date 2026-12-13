@@ -11048,8 +11048,19 @@ impl Queue {
                             }
                         });
                         /* Whether the pair had renders in flight before this one: an M5 doorbell
-                         * is held back only for a busy pair (`may_defer_doorbell`). */
-                        let rend_busy = rend_slot.in_flight() > 0;
+                         * is held back only for a busy pair (`may_defer_doorbell`), and G17P uses
+                         * the pre-push depth for adaptive TA notification (`ta_notify_for_depth`). */
+                        let rend_in_flight = rend_slot.in_flight();
+                        let rend_busy = rend_in_flight > 0;
+                        let batch_renders = cmds
+                            .iter()
+                            .filter(|c| {
+                                c.pkt_type
+                                    == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16
+                            })
+                            .count()
+                            .min(u16::MAX as usize) as u16;
+                        let render_backlog = g.backlog[LANE_RENDER].len();
                         let (fence, stamp_val) =
                             rend_slot.push_full(&mut stamp_prep, ts_writes, fw_times)?;
                         let rollback = StampRollback::new(&rend_slot, stamp_val);
@@ -11396,6 +11407,17 @@ impl Queue {
                             sgx_210c,
                             num_clusters,
                             fragment_busy,
+                            ta_notify: if is_m5 {
+                                true
+                            } else {
+                                cmd::ta_notify_for_depth(
+                                    ordinal,
+                                    rend_in_flight,
+                                    batch_renders,
+                                    render_backlog,
+                                    sksm_render_slots(false),
+                                )
+                            },
                             work_state_word: wn_word,
                             ta_ids,
                             fs_ids,

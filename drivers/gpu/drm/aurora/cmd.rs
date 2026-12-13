@@ -2850,6 +2850,9 @@ pub(crate) struct SksmRenderArgs<'a> {
     pub(crate) sgx_210c: u32,
     pub(crate) num_clusters: u32,
     pub(crate) fragment_busy: bool,
+    /// G17P: whether TA raises a tiling completion notification (`ta + 0x8c2`, stock
+    /// `RenderArgs::ta_notify`, g17/fw/render.rs:1199,1328).
+    pub(crate) ta_notify: bool,
     pub(crate) work_state_word: u32,
     /// The tiling and fragment object-ID words ([`render_object_ids`]).
     pub(crate) ta_ids: u64,
@@ -3025,6 +3028,33 @@ impl SksmRenderPassDerived {
     }
 }
 
+/// Tiling-notification stride inside deep multi-pass G17P batches (stock `TA_NOTIFY_STRIDE`).
+const TA_NOTIFY_STRIDE: u64 = 4;
+
+/// Adaptive G17P tiling-completion notification policy (stock `ta_notify_for_depth`,
+/// g17/queue/render.rs:4414-4433): avoid per-pass TA IRQs on steady queued streams while
+/// preserving first/idle wakeups and deep multi-pass batch notifications.
+pub(crate) const fn ta_notify_for_depth(
+    ordinal: u64,
+    in_flight: usize,
+    batch_renders: u16,
+    backlog: usize,
+    depth: usize,
+) -> bool {
+    if ordinal == 0 || in_flight == 0 {
+        return true;
+    }
+    if batch_renders <= 1 || depth < 2 {
+        return false;
+    }
+    let floor = depth / 2;
+    let deep_batch =
+        (batch_renders as usize) > floor || in_flight.saturating_add(backlog) > depth;
+    deep_batch
+        && in_flight >= floor
+        && (ordinal % TA_NOTIFY_STRIDE == 0 || in_flight.saturating_add(1) >= depth)
+}
+
 /// Wire-exact G17P HAL200 (26A428) TA (0x9c0 B) + Fragment (0x2240 B) render descriptor encoder.
 /// Returns `([ta_ckpts; 4], [fs_ckpts; 4])` for `encode_sksm_render_kick_entry`.
 /// Up to four `(gpu va, flag)` entries an encoder reports for a kick entry.
@@ -3187,7 +3217,7 @@ pub(crate) fn encode_sksm_render_g17p(
     put_u64(ta, 0x8ae, a.ta_aux_stamp_va);
     put_u32(ta, 0x8b6, a.stamp_val);
     put_u32(ta, 0x8ba, a.ta_qid);
-    put_u32(ta, 0x8c2, 1);
+    put_u32(ta, 0x8c2, u32::from(a.ta_notify));
     put_u64(
         ta,
         0x8c6,

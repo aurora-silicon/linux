@@ -141,6 +141,7 @@ impl Key {
             sgx_210c,
             num_clusters,
             fragment_busy: _,
+            ta_notify: _,
             work_state_word: _,
             ta_ids: _,
             fs_ids: _,
