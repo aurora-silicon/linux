@@ -4141,8 +4141,9 @@ impl SksmComputeGraph {
         let obj = GrownObj::new_pool(ddev, &self.fw, vm, bytes as u64)?;
         let gva = obj.gva;
         let pool = SksmPoolLayout::m5_with_blocks(board, false, gva, geometry.blocks);
+        let released = self.submitted > 0;
         let installed = pool.seed_tables(obj.mem()).and_then(|()| {
-            if self.submitted > 0 && !self.ctx.release_freelist(self.fl_gen, self.fl_slot) {
+            if released && !self.ctx.release_freelist(self.fl_gen, self.fl_slot) {
                 return Err(EIO);
             }
             Ok(())
@@ -4150,6 +4151,9 @@ impl SksmComputeGraph {
         if let Err(e) = installed {
             vm.unmap_internal_ranges(&[(obj.gva, obj.bytes)]);
             return Err(e);
+        }
+        if released {
+            advance_freelist_after_release(&mut self.fl_gen, &mut self.needs_reconfig);
         }
         pool.reinstall_m5(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
         self.fw.sync_and_tlbi_fw();
@@ -4193,8 +4197,9 @@ impl SksmComputeGraph {
         let bytes = SksmPoolLayout::g17p_with_blocks(false, 0, blocks).total as u64;
         let obj = GrownObj::new_g17p_pool(ddev, &self.fw, vm, bytes)?;
         let pool = SksmPoolLayout::g17p_with_blocks(false, obj.gva, blocks);
+        let released = self.submitted > 0;
         let installed = pool.seed_tables(obj.mem()).and_then(|()| {
-            if self.submitted > 0 && !self.ctx.release_freelist(self.fl_gen, self.fl_slot) {
+            if released && !self.ctx.release_freelist(self.fl_gen, self.fl_slot) {
                 return Err(EIO);
             }
             Ok(())
@@ -4202,6 +4207,9 @@ impl SksmComputeGraph {
         if let Err(e) = installed {
             vm.unmap_internal_ranges(&[(obj.gva, obj.bytes)]);
             return Err(e);
+        }
+        if released {
+            advance_freelist_after_release(&mut self.fl_gen, &mut self.needs_reconfig);
         }
         pool.reinstall_g17p(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
         self.fw.sync_and_tlbi_fw();
@@ -4825,8 +4833,9 @@ impl SksmRenderGraph {
         let bytes = SksmPoolLayout::g17p_with_blocks(true, 0, blocks).total as u64;
         let obj = GrownObj::new_g17p_pool(ddev, &self.fw, vm, bytes)?;
         let pool = SksmPoolLayout::g17p_with_blocks(true, obj.gva, blocks);
+        let released = self.plan_pool_used;
         let installed = pool.seed_tables(obj.mem()).and_then(|()| {
-            if self.plan_pool_used && !self.ctx.release_freelist(self.fl_gen, self.fl_slot) {
+            if released && !self.ctx.release_freelist(self.fl_gen, self.fl_slot) {
                 return Err(EIO);
             }
             Ok(())
@@ -4834,6 +4843,9 @@ impl SksmRenderGraph {
         if let Err(e) = installed {
             vm.unmap_internal_ranges(&[(obj.gva, obj.bytes)]);
             return Err(e);
+        }
+        if released {
+            advance_freelist_after_release(&mut self.fl_gen, &mut self.needs_reconfig);
         }
         pool.reinstall_g17p(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
         self.fw.sync_and_tlbi_fw();
@@ -4890,11 +4902,12 @@ impl SksmRenderGraph {
         let obj = GrownObj::new_render_pool(ddev, &self.fw, vm, bytes)?;
         let pool =
             SksmPoolLayout::m5_with_blocks(crate::chip::m5_board(), true, obj.gva, geometry.blocks);
+        let released = self.plan_pool_used;
         let installed = if pool.total as u64 != bytes {
             Err(EINVAL)
         } else {
             pool.seed_tables(obj.mem()).and_then(|()| {
-                if self.plan_pool_used && !self.ctx.release_freelist(self.fl_gen, self.fl_slot) {
+                if released && !self.ctx.release_freelist(self.fl_gen, self.fl_slot) {
                     return Err(EIO);
                 }
                 Ok(())
@@ -4903,6 +4916,9 @@ impl SksmRenderGraph {
         if let Err(e) = installed {
             vm.unmap_internal_ranges(&[(obj.gva, obj.bytes)]);
             return Err(e);
+        }
+        if released {
+            advance_freelist_after_release(&mut self.fl_gen, &mut self.needs_reconfig);
         }
         if self.plan_pool.is_some() {
             pool.reinstall_m5(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
@@ -7307,6 +7323,13 @@ pub(crate) fn quarantine_settled(
     } else {
         restarted || drained()
     }
+}
+
+/// Advance a graph's monotonic free-list generation and force QueueConfig / M5 install
+/// re-publication after a `FreeListRelease` tears down firmware's registration (linux#6059).
+pub(crate) fn advance_freelist_after_release(fl_gen: &mut u64, needs_reconfig: &mut bool) {
+    *fl_gen = fl_gen.wrapping_add(1).max(1);
+    *needs_reconfig = true;
 }
 
 /// Where a graph the quarantine lets go goes (`quarantine_exit`).
