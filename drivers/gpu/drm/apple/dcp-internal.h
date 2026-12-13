@@ -59,6 +59,8 @@
 #define DCP_MAX_PLANES 4
 /* Bounds the CRTC power cycles a rebuilt T6020 tunnel may trigger. */
 #define DCP_TUNNEL_POWER_CYCLES 2
+/* A display away this long or longer was replugged, not only its link lost. */
+#define DCP_HOTPLUG_REPLUG_GAP (3 * HZ)
 
 struct apple_dcp;
 struct iomfb_m4;
@@ -1888,8 +1890,9 @@ struct apple_dcp {
 	struct delayed_work link_recovery_wq;
 	/*
 	 * link_recovery_tries and link_recovery_snap are under relink_lock, as
-	 * link_recovery_unplug_at: the end of the last unplug, which gives the
-	 * tries back only if it was a replug (dcp_dptx_connect_oob()).
+	 * link_recovery_unplug_at: when the last unplug began, which gives the
+	 * tries back only if it was a replug (dcp_dptx_connect_oob()). A try
+	 * clears it, so that its connect sees an unplug that came meanwhile.
 	 */
 	unsigned int link_recovery_tries;
 	unsigned int link_recovery_snap;
@@ -1903,9 +1906,15 @@ struct apple_dcp {
 	 */
 	bool typec_modeset_failed;
 	/*
+	 * The link recovery took the link down and could not connect it again
+	 * yet (dcp_link_recovery_connect()): it still owes that connect.
+	 */
+	bool link_recovery_reconnect;
+	/*
 	 * The link recovery disconnected the display: the connect after it is
 	 * not a replug and does not start a new hotplug retrain window
-	 * (dcp_hotplug_retrain_note()).
+	 * (dcp_hotplug_retrain_note()). Set under hpd_mutex, with the session
+	 * the recovery drops (dcp_link_recovery_drop_locked()).
 	 */
 	bool link_recovery_unplug;
 	/*

@@ -3977,7 +3977,6 @@ void dcp_route_failure_notify(struct apple_connector *connector)
  */
 #define DCP_HOTPLUG_RETRAIN_MAX		5
 #define DCP_HOTPLUG_RETRAIN_WINDOW	(30 * HZ)
-#define DCP_HOTPLUG_REPLUG_GAP		(3 * HZ)
 
 static void dcp_hotplug_retrain_reset(struct apple_dcp *dcp, const char *why)
 {
