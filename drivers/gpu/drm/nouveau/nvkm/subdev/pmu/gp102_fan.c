@@ -9,6 +9,7 @@
 #include <core/option.h>
 #include <subdev/bar.h>
 #include <subdev/bios/bit.h>
+#include <subdev/fb.h>
 #include <subdev/gpio.h>
 #include <subdev/therm.h>
 #include <nvfw/pmu.h>
@@ -90,6 +91,7 @@ static int
 gp102_fan_rpc(struct gp102_fan *fan, u32 offset, u8 *group, u16 stride, bool query)
 {
 	struct nvkm_pmu *pmu = fan->pmu;
+	struct nvkm_ram *ram = pmu->subdev.device->fb ? pmu->subdev.device->fb->ram : NULL;
 	struct {
 		struct nv_pmu_rpc_hdr hdr;
 		u8 id, command, pad[2];
@@ -107,10 +109,12 @@ gp102_fan_rpc(struct gp102_fan *fan, u32 offset, u8 *group, u16 stride, bool que
 	if (nvkm_rd32(pmu->subdev.device, 0x000000) == ~0U)
 		return -ENODEV;
 	if (group) {
+		nvkm_ram_fb_pause_lock(ram);
 		nvkm_kmap(fan->mem);
 		nvkm_wobj(fan->mem, offset, group, 16 + stride);
 		nvkm_done(fan->mem);
 		nvkm_bar_flush(pmu->subdev.device->bar);
+		nvkm_ram_fb_pause_unlock(ram);
 	}
 
 	ret = nvkm_pmu_rpc(pmu, NV_PMU_UNIT_FAN, &rpc, 20 + stride);
@@ -123,11 +127,15 @@ gp102_fan_rpc(struct gp102_fan *fan, u32 offset, u8 *group, u16 stride, bool que
 		return -EIO;
 	}
 	if (query) {
-		if (nvkm_rd32(pmu->subdev.device, 0x000000) == ~0U)
+		nvkm_ram_fb_pause_lock(ram);
+		if (nvkm_rd32(pmu->subdev.device, 0x000000) == ~0U) {
+			nvkm_ram_fb_pause_unlock(ram);
 			return -ENODEV;
+		}
 		nvkm_kmap(fan->mem);
 		nvkm_robj(fan->mem, offset + 16, group + 16, stride);
 		nvkm_done(fan->mem);
+		nvkm_ram_fb_pause_unlock(ram);
 	}
 	return 0;
 }

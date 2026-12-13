@@ -37,6 +37,10 @@ MUTATIONS = {
         "} else if (temp >= 0) {\n\t\tfan->spin_waiting = false;\n\t\tWRITE_ONCE(fan->base.spin_stalled, false);",
     ),
     "ignore-feedback-regression": ("timestamp < fan->timestamp", "false"),
+    "drop-fan-fb-pause-lock": (
+        "nvkm_ram_fb_pause_lock(ram);\n\t\tnvkm_kmap(fan->mem);\n\t\tnvkm_wobj(",
+        "nvkm_kmap(fan->mem);\n\t\tnvkm_wobj(",
+    ),
     "ignore-cooler-set": (
         "ret = gp102_fan_rpc(fan, GP102_FAN_COOLER_SET, fan->cooler, 80, false);",
         "gp102_fan_rpc(fan, GP102_FAN_COOLER_SET, fan->cooler, 80, false); ret = 0;",
@@ -162,9 +166,12 @@ struct bit_entry { u16 offset, length; u8 version; };
 struct dcb_gpio_func { u8 line, log[2]; };
 struct nvkm_memory { u8 bytes[0x13000]; bool mapped, dirty; };
 struct nvkm_therm;
+struct nvkm_ram { int dummy; };
+struct nvkm_fb { struct nvkm_ram *ram; };
 struct nvkm_device {
 	struct nvkm_pmu *pmu;
 	struct nvkm_therm *therm;
+	struct nvkm_fb *fb;
 	u16 chipset;
 	u32 crystal;
 	struct nvkm_bios *bios;
@@ -233,9 +240,22 @@ static u32 nvkm_rd32(struct nvkm_device *dev, u32 addr)
 	assert(dev == &device && addr == 0);
 	return mock.lost ? ~0U : 0x134000a1;
 }
+static int fb_pause_depth;
+static void nvkm_ram_fb_pause_lock(struct nvkm_ram *ram)
+{
+	(void)ram;
+	assert(fb_pause_depth == 0);
+	fb_pause_depth++;
+}
+static void nvkm_ram_fb_pause_unlock(struct nvkm_ram *ram)
+{
+	(void)ram;
+	assert(fb_pause_depth == 1);
+	fb_pause_depth--;
+}
 static void nvkm_kmap(struct nvkm_memory *m)
 {
-	assert(!mock.lost && !m->mapped);
+	assert(!mock.lost && !m->mapped && fb_pause_depth == 1);
 	m->mapped = true;
 }
 static void nvkm_done(struct nvkm_memory *m) { assert(m->mapped); m->mapped = false; }
@@ -250,7 +270,11 @@ static void nvkm_robj(struct nvkm_memory *m, u32 off, u8 *dst, u32 size)
 	assert(m->mapped && off + size <= sizeof(m->bytes));
 	memcpy(dst, m->bytes + off, size);
 }
-static void nvkm_bar_flush(struct nvkm_memory *m) { assert(!m->mapped); m->dirty = false; }
+static void nvkm_bar_flush(struct nvkm_memory *m)
+{
+	assert(!m->mapped && fb_pause_depth == 1);
+	m->dirty = false;
+}
 
 #define NV_PMU_UNIT_FAN 0x12
 static int nvkm_pmu_rpc(struct nvkm_pmu *, u8, void *, u16);
@@ -302,7 +326,7 @@ static int nvkm_pmu_rpc(struct nvkm_pmu *owner, u8 unit, void *buf, u16 size)
 	u8 *slot = mem.bytes + GP102_FAN_COOLER_GET + 16;
 
 	assert(owner == &pmu && unit == NV_PMU_UNIT_FAN && hdr->unit_id == unit);
-	assert(fan.lock.held && !mem.mapped && !mem.dirty && hdr->task_id == 0x1b);
+	assert(fan.lock.held && !mem.mapped && !mem.dirty && !fb_pause_depth && hdr->task_id == 0x1b);
 	assert(size >= 20 && size <= 132);
 	for (int i = 18; i < size; ++i)
 		assert(!((u8 *)buf)[i]);

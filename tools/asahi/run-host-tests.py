@@ -175,7 +175,8 @@ ASAHI_TESTS = {
                                    'ignore-manual-stall', 'ignore-spin-stall',
                                    'ignore-pivot-stall', 'clear-stall-on-cool',
                                    'delay-spin-check',
-                                   'ignore-feedback-regression'), out()),
+                                   'ignore-feedback-regression',
+                                   'drop-fan-fb-pause-lock'), out()),
     'nouveau-gp104-probe-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('skip-display-drain', 'skip-early-drain'), out()),
     'nouveau-gp102-acr-tests.py': [(out(), PASS)]
