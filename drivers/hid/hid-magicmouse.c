@@ -1245,12 +1245,18 @@ static void magicmouse_tp26_update_palms(struct magicmouse_sc *msc,
 	bitmap_copy(msc->mtp_palm_classed, candidates, U8_MAX + 1);
 }
 
-static bool magicmouse_mtp_skip_force(struct magicmouse_sc *msc, u8 id)
+static bool magicmouse_mtp_skip_force(struct magicmouse_sc *msc, u8 id,
+				      struct magicmouse_force_sample *sample)
 {
-	bool down = test_bit(BTN_MOUSE, msc->input->key);
+	if (!magicmouse_mtp_excludes_click(msc->mtp_palm_ids, msc->mtp_palm_classed, id))
+		return false;
 
-	return magicmouse_mtp_excludes_click(msc->mtp_palm_ids, msc->mtp_palm_classed,
-					     id, down && msc->mtp_palm.mode != MTP_PALM_TOOL_AREA);
+	/* Explicit tool-area rules already exclude the first report
+	 * even during a drag. Keep their existing release behaviour.
+	 */
+	if (msc->mtp_palm.mode != MTP_PALM_TOOL_AREA && !test_bit(id, msc->mtp_palm_ids))
+		sample->palm_pending = true;
+	return true;
 }
 
 static void magicmouse_tp26_report_contact(struct magicmouse_sc *msc,
@@ -1262,7 +1268,7 @@ static void magicmouse_tp26_report_contact(struct magicmouse_sc *msc,
 	struct input_dev *input = msc->input;
 	int slot, orientation;
 	s32 x, y, major, minor, force;
-	bool palm;
+	bool palm, skip;
 
 	slot = input_mt_get_slot_by_key(input, c->id);
 	if (slot < 0)
@@ -1295,8 +1301,8 @@ static void magicmouse_tp26_report_contact(struct magicmouse_sc *msc,
 			       MAGICMOUSE_TP26_MAX_ORIENTATION));
 	input_report_abs(input, ABS_MT_PRESSURE, force);
 
-	if (!magicmouse_haptic_contact_is_palm(magicmouse_mtp_skip_force(msc, c->id),
-					       major, minor)) {
+	skip = magicmouse_mtp_skip_force(msc, c->id, force_sample);
+	if (!magicmouse_haptic_contact_is_palm(skip, major, minor)) {
 		magicmouse_force_sample_add(force_sample, force);
 		magicmouse_haptic_push_contact(contacts, n_contacts, slot,
 					       x, y, force);
@@ -1505,7 +1511,7 @@ static int magicmouse_raw_event_mtp(struct hid_device *hdev,
 			 * contacts excluded by the DT palm rules or wider than
 			 * libinput's palm touch-size threshold.
 			 */
-			palm = magicmouse_mtp_skip_force(msc, magicmouse_mtp_contact_id(f));
+			palm = magicmouse_mtp_skip_force(msc, magicmouse_mtp_contact_id(f), &force);
 			if (!magicmouse_haptic_contact_is_palm(palm, touch_major,
 							       touch_minor)) {
 				u16 p = magicmouse_mtp_clamp_pressure(le16_to_int(f->pressure));
@@ -4326,6 +4332,7 @@ static void test_tp26_palm_force(struct kunit *test)
 	};
 	struct magicmouse_haptic_contact contacts[MAX_CONTACTS];
 	struct magicmouse_force_sample force = {};
+	struct magicmouse_force_state drag = { .button_down = true };
 	struct magicmouse_lifecycle_state *st;
 	unsigned int n = 0;
 
@@ -4345,12 +4352,16 @@ static void test_tp26_palm_force(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, test_bit(255, msc->mtp_palm_ids));
 	magicmouse_tp26_report_contact(msc, c, contacts, &n, &force);
 	KUNIT_EXPECT_EQ(test, force.active_fingers, 0);
-	__set_bit(BTN_MOUSE, st->input->key);
-	KUNIT_EXPECT_FALSE(test, magicmouse_mtp_skip_force(msc, 255));
-	__clear_bit(BTN_MOUSE, st->input->key);
+	KUNIT_EXPECT_TRUE(test, force.palm_pending);
+	KUNIT_EXPECT_EQ(test, magicmouse_haptic_force_step(&drag, &force, 120, 75, 500, 350),
+			MAGICMOUSE_CLICK_NONE);
+	KUNIT_EXPECT_TRUE(test, drag.button_down);
+	KUNIT_EXPECT_EQ(test, magicmouse_haptic_force_step(&drag, &force, 120, 75, 500, 350),
+			MAGICMOUSE_CLICK_RELEASE);
+	force = (struct magicmouse_force_sample){};
 	c[0].class = 0;
 	magicmouse_tp26_update_palms(msc, c, 2);
-	KUNIT_EXPECT_FALSE(test, magicmouse_mtp_skip_force(msc, 255));
+	KUNIT_EXPECT_FALSE(test, magicmouse_mtp_skip_force(msc, 255, &force));
 
 	/* Once confirmed, ignore the same palm even after a class change.
 	 * The neighbouring finger still contributes its own force.
@@ -4366,9 +4377,10 @@ static void test_tp26_palm_force(struct kunit *test)
 	magicmouse_tp26_report_contact(msc, c + 1, contacts, &n, &force);
 	KUNIT_EXPECT_EQ(test, force.active_fingers, 1);
 	KUNIT_EXPECT_EQ(test, force.max_pressure, 256U);
+	KUNIT_EXPECT_FALSE(test, force.palm_pending);
 	magicmouse_tp26_update_palms(msc, NULL, 0);
 	magicmouse_tp26_update_palms(msc, c, 2);
-	KUNIT_EXPECT_FALSE(test, magicmouse_mtp_skip_force(msc, 255));
+	KUNIT_EXPECT_FALSE(test, magicmouse_mtp_skip_force(msc, 255, &force));
 
 	c[0].class = MAGICMOUSE_TP26_CLASS_PALM;
 	magicmouse_tp26_update_palms(msc, c, 2);

@@ -378,15 +378,12 @@ magicmouse_mtp_record_path(const unsigned long *old_palms, const unsigned long *
 		__set_bit(id, palms);
 }
 
-/* Withhold force immediately: a press cannot be retracted next frame.
- * A single uncertain classification should not drop an existing drag.
- * Preserve the stricter force exclusion of explicit tool-area rules.
- */
+/* Withhold force immediately: a press cannot be retracted next frame. */
 static inline bool
 magicmouse_mtp_excludes_click(const unsigned long *palms, const unsigned long *candidates,
-			      u8 id, bool button_down)
+			      u8 id)
 {
-	return test_bit(id, palms) || (!button_down && test_bit(id, candidates));
+	return test_bit(id, palms) || test_bit(id, candidates);
 }
 
 static inline void

@@ -260,6 +260,7 @@ struct magicmouse_force_sample {
 	u32 max_pressure;
 	u32 second_pressure;
 	u8 active_fingers;
+	bool palm_pending;
 };
 
 struct magicmouse_force_state {
@@ -268,6 +269,7 @@ struct magicmouse_force_state {
 	bool button_down;
 	bool deep_down;
 	bool collective;
+	bool deferred_release;
 };
 
 enum magicmouse_click_event {
@@ -288,6 +290,7 @@ static inline void magicmouse_force_reset(struct magicmouse_force_state *st)
 	st->button_down = false;
 	st->deep_down = false;
 	st->collective = false;
+	st->deferred_release = false;
 }
 
 static inline void
@@ -335,12 +338,15 @@ magicmouse_haptic_force_step(struct magicmouse_force_state *st,
 			     u16 deep_thr, u16 deep_release_thr)
 {
 	u32 max_p, top2;
+	bool deferred;
 	u16 eff_release_thr, eff_deep_release_thr;
 	u32 collective_thr, col_release_thr;
 
 	if (!st || !sample)
 		return MAGICMOUSE_CLICK_NONE;
 
+	deferred = st->deferred_release;
+	st->deferred_release = false;
 	max_p = min_t(u32, sample->max_pressure, U16_MAX);
 	top2 = max_p + min_t(u32, sample->second_pressure, U16_MAX);
 
@@ -397,6 +403,14 @@ magicmouse_haptic_force_step(struct magicmouse_force_state *st,
 
 	if (st->filt_max <= eff_release_thr &&
 	    (!st->collective || st->filt_top2 <= col_release_thr)) {
+		/* A single uncertain report must not end a drag. Never put
+		 * suspect force into the filter: it could start a deep click.
+		 * Bound the delay even when different paths keep arriving.
+		 */
+		if (sample->palm_pending && !deferred) {
+			st->deferred_release = true;
+			return MAGICMOUSE_CLICK_NONE;
+		}
 		st->button_down = false;
 		st->deep_down = false;
 		st->collective = false;
