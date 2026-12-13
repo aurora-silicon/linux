@@ -237,14 +237,27 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t600x;
 /* T6001 AGX request (see the engine below set_state): AGX is soc-device record 9 on the T6001. */
 #define APPLE_PMP_T6001_AGX_ID 9
 static bool agx_vote = true;
-static struct agx_vote apple_pmp_agx_vote_state = {.idle_ms = AGX_VOTE_IDLE_MS_DEFAULT};
-static DEFINE_SPINLOCK(apple_pmp_agx_vote_lock);
-/* Serializes the vote work, the unbind release and the report's removal. */
-static DEFINE_MUTEX(apple_pmp_agx_vote_mutex);
+struct apple_pmp_agx_ctrl {
+	struct agx_vote state;
+	spinlock_t lock;	/* Protects state and work arming. */
+	/* Serializes release/resume lifecycle transitions; never acquired by the worker. */
+	struct mutex lifecycle_mutex;
+	/* Serializes the vote work and release MMIO teardown. */
+	struct mutex vote_mutex;
+	struct delayed_work work;
+};
 static void apple_pmp_agx_vote_fn(struct work_struct *work);
-static DECLARE_DELAYED_WORK(apple_pmp_agx_vote_work, apple_pmp_agx_vote_fn);
-static void apple_pmp_agx_vote_stop(void);
-static void apple_pmp_agx_vote_stop_new(void);
+static struct apple_pmp_agx_ctrl apple_pmp_agx = {
+	.state = { .idle_ms = AGX_VOTE_IDLE_MS_DEFAULT },
+	.lock = __SPIN_LOCK_UNLOCKED(apple_pmp_agx.lock),
+	.lifecycle_mutex = __MUTEX_INITIALIZER(apple_pmp_agx.lifecycle_mutex),
+	.vote_mutex = __MUTEX_INITIALIZER(apple_pmp_agx.vote_mutex),
+	.work = __DELAYED_WORK_INITIALIZER(apple_pmp_agx.work,
+					   apple_pmp_agx_vote_fn, 0),
+};
+
+static void apple_pmp_agx_publish_report(struct apple_pmp_report *rep);
+static void apple_pmp_agx_unpublish_report(struct apple_pmp_report *rep);
 
 /* Bound report regions, protected by RCU until managed teardown drains readers. */
 static LIST_HEAD(apple_pmp_reports);
@@ -512,15 +525,13 @@ static void apple_pmp_report_release(void *data)
 	/* Withdraw child providers while their power callbacks can still use MMIO. */
 	of_platform_depopulate(rep->dev);
 	if (rep->offsets == &apple_pmp_offsets_t600x) {
-		apple_pmp_agx_vote_stop_new();
-		cancel_delayed_work_sync(&apple_pmp_agx_vote_work);
-		guard(mutex)(&apple_pmp_agx_vote_mutex);
-		apple_pmp_agx_vote_stop();
+		apple_pmp_agx_unpublish_report(rep);
+	} else {
+		mutex_lock(&apple_pmp_reports_lock);
+		if (!list_empty(&rep->list))
+			list_del_rcu(&rep->list);
+		mutex_unlock(&apple_pmp_reports_lock);
 	}
-	mutex_lock(&apple_pmp_reports_lock);
-	if (!list_empty(&rep->list))
-		list_del_rcu(&rep->list);
-	mutex_unlock(&apple_pmp_reports_lock);
 	synchronize_rcu();
 	/* The debugfs proxy drains active reads and rejects subsequent accesses. */
 	debugfs_remove(rep->debugfs);
@@ -3109,13 +3120,13 @@ static int apple_pmp_report_probe(struct platform_device *pdev)
 			return ret;
 	}
 
-	mutex_lock(&apple_pmp_reports_lock);
-	list_add_tail_rcu(&rep->list, &apple_pmp_reports);
-	mutex_unlock(&apple_pmp_reports_lock);
-
-	/* A report that comes back (rebind) takes votes again; its removal refused them. */
-	if (rep->offsets == &apple_pmp_offsets_t600x)
-		apple_pmp_agx_activity_resume();
+	if (rep->offsets == &apple_pmp_offsets_t600x) {
+		apple_pmp_agx_publish_report(rep);
+	} else {
+		mutex_lock(&apple_pmp_reports_lock);
+		list_add_tail_rcu(&rep->list, &apple_pmp_reports);
+		mutex_unlock(&apple_pmp_reports_lock);
+	}
 
 	if (rep->offsets->fast_die || rep->start)
 		rep->debugfs = debugfs_create_file(dev_name(dev), 0400,
@@ -3496,25 +3507,42 @@ static agx_ms_t apple_pmp_agx_now_ms(void)
 }
 
 /*
- * Queue the reconcile step. agx_vote=1 on the kernel command line runs the parameter setter from parse_args(), before workqueue_init_early() has
- * created system_dfl_wq; queueing on the NULL workqueue would oops in start_kernel(). Nothing is owed then: begin() and the work function read the
- * parameter themselves, so the first GPU operation kicks.
+ * Queue the reconcile step under ctrl->lock so earliest-deadline comparison
+ * and mod_delayed_work() stay atomic against concurrent kicks.
+ * agx_vote=1 on the kernel command line runs the parameter setter from
+ * parse_args(), before workqueue_init_early() has created system_dfl_wq;
+ * queueing on the NULL workqueue would oops in start_kernel(). Nothing is owed
+ * then: begin() and the work function read the parameter themselves.
  */
-static void apple_pmp_agx_vote_kick(unsigned long delay_ms)
+static void apple_pmp_agx_vote_kick_locked(struct apple_pmp_agx_ctrl *ctrl,
+					   agx_ms_t now, agx_ms_t delay_ms)
 {
 	struct workqueue_struct *wq = READ_ONCE(system_dfl_wq);
+	unsigned long delay;
 
-	if (!wq)
+	lockdep_assert_held(&ctrl->lock);
+	if (!wq || !agx_vote_arm(&ctrl->state, now, delay_ms))
 		return;
-	mod_delayed_work(wq, &apple_pmp_agx_vote_work, msecs_to_jiffies(delay_ms));
+	delay = delay_ms == AGX_VOTE_DELAY_NOW ? 0 : msecs_to_jiffies(delay_ms);
+	mod_delayed_work(wq, &ctrl->work, delay);
 }
 
 static int apple_pmp_agx_vote_param_set(const char *val, const struct kernel_param *kp)
 {
 	int ret = param_set_bool(val, kp);
 
-	if (!ret)
-		apple_pmp_agx_vote_kick(0);	/* switching off clears at once, switching on votes if the GPU is busy */
+	if (!ret) {
+		unsigned long flags;
+		agx_ms_t now;
+
+		spin_lock_irqsave(&apple_pmp_agx.lock, flags);
+		apple_pmp_agx.state.enabled = READ_ONCE(agx_vote);
+		now = apple_pmp_agx_now_ms();
+		/* Switching off clears at once; switching on votes if the GPU is busy. */
+		apple_pmp_agx_vote_kick_locked(&apple_pmp_agx, now,
+					       AGX_VOTE_DELAY_NOW);
+		spin_unlock_irqrestore(&apple_pmp_agx.lock, flags);
+	}
 	return ret;
 }
 
@@ -3526,6 +3554,24 @@ module_param_cb(agx_vote, &apple_pmp_agx_vote_ops, &agx_vote, 0644);
 MODULE_PARM_DESC(agx_vote, "T6000/T6001: set the AGX power request in the PMP report while the GPU has work in flight (default: on)");
 module_param(agx_vote_idle_ms, uint, 0644);
 MODULE_PARM_DESC(agx_vote_idle_ms, "Keep the AGX request this many ms after the last GPU operation ends (default: 250)");
+
+static int apple_pmp_agx_write_rep(struct apple_pmp_report *rep,
+				   bool enable, bool no_ack)
+{
+	int ret;
+
+	if (enable && (READ_ONCE(rep->defer) || !apple_pmp_report_running(rep)))
+		return -EAGAIN;
+	ret = apple_pmp_report_set_state(rep, APPLE_PMP_T6001_AGX_ID,
+					 enable, no_ack);
+	if (!ret && enable &&
+	    (READ_ONCE(rep->defer) || !apple_pmp_report_running(rep))) {
+		apple_pmp_report_set_state(rep, APPLE_PMP_T6001_AGX_ID,
+					   false, true);
+		return -EAGAIN;
+	}
+	return ret;
+}
 
 /* Write the AGX request of the bound T6000/T6001 report: -ENODEV without one, -EAGAIN (nothing written) when the PMP does not run. */
 static int apple_pmp_agx_write(bool enable, bool no_ack)
@@ -3539,111 +3585,155 @@ static int apple_pmp_agx_write(bool enable, bool no_ack)
 	list_for_each_entry_rcu(rep, &apple_pmp_reports, list) {
 		if (rep->offsets != &apple_pmp_offsets_t600x)
 			continue;
-		if (enable && !(readq(rep->base + rep->offsets->status) & PMP_REPORT_READY))
-			ret = -EAGAIN;
-		else
-			ret = apple_pmp_report_set_state(rep, APPLE_PMP_T6001_AGX_ID, enable, no_ack);
+		ret = apple_pmp_agx_write_rep(rep, enable, no_ack);
 		break;
 	}
 	rcu_read_unlock();
 	return ret;
 }
 
-/* Refuse new votes (the stopped flag), without writing anything. */
-static void apple_pmp_agx_vote_stop_new(void)
-{
-	unsigned long flags;
-
-	spin_lock_irqsave(&apple_pmp_agx_vote_lock, flags);
-	agx_vote_refuse(&apple_pmp_agx_vote_state);
-	spin_unlock_irqrestore(&apple_pmp_agx_vote_lock, flags);
-}
-
-/* Clear a request that is still set. Caller holds apple_pmp_agx_vote_mutex. */
-static void apple_pmp_agx_vote_stop(void)
-{
-	unsigned long flags;
-	bool voted;
-
-	spin_lock_irqsave(&apple_pmp_agx_vote_lock, flags);
-	voted = agx_vote_release(&apple_pmp_agx_vote_state);
-	spin_unlock_irqrestore(&apple_pmp_agx_vote_lock, flags);
-	if (voted)
-		apple_pmp_agx_write(false, true);
-}
-
 static void apple_pmp_agx_vote_fn(struct work_struct *work)
 {
-	struct agx_vote *v = &apple_pmp_agx_vote_state;
+	struct apple_pmp_agx_ctrl *ctrl =
+		container_of(to_delayed_work(work), struct apple_pmp_agx_ctrl, work);
+	struct agx_vote *v = &ctrl->state;
 	enum agx_vote_action act;
 	unsigned long flags;
-	agx_ms_t now, next = 0;
+	agx_ms_t now, next;
+	bool set;
 	int ret = 0;
 
-	guard(mutex)(&apple_pmp_agx_vote_mutex);
-	spin_lock_irqsave(&apple_pmp_agx_vote_lock, flags);
+	guard(mutex)(&ctrl->vote_mutex);
+	spin_lock_irqsave(&ctrl->lock, flags);
+	agx_vote_disarm(v);
 	v->enabled = READ_ONCE(agx_vote);
-	v->idle_ms = READ_ONCE(agx_vote_idle_ms);
+	v->idle_ms = agx_vote_idle_hold(READ_ONCE(agx_vote_idle_ms));
 	now = apple_pmp_agx_now_ms();
 	act = agx_vote_decide(v, now);
-	if (act == AGX_VOTE_NONE && v->failures && !v->users && !v->voted &&
-	    agx_vote_retry_reached(v, now))
-		v->failures = 0;	/* the backoff fired with nobody waiting: it is spent */
-	spin_unlock_irqrestore(&apple_pmp_agx_vote_lock, flags);
-
-	if (act != AGX_VOTE_NONE) {
-		const bool set = act == AGX_VOTE_SET;
-
-		ret = apple_pmp_agx_write(set, false);
-		if (ret == -ETIMEDOUT) {
-			pr_err("pmp_report: AGX request %s not acknowledged, clearing\n", set ? "set" : "clear");
-			apple_pmp_agx_write(false, true);
-		}
-		if (!set)
-			ret = 0;	/* a clear is final: the state is "not voted" whatever happened */
-		spin_lock_irqsave(&apple_pmp_agx_vote_lock, flags);
-		agx_vote_applied(v, act, ret, now);
-		next = agx_vote_next(v, apple_pmp_agx_now_ms());
-		spin_unlock_irqrestore(&apple_pmp_agx_vote_lock, flags);
-	} else {
-		spin_lock_irqsave(&apple_pmp_agx_vote_lock, flags);
+	if (act == AGX_VOTE_NONE) {
+		if (v->failures && !v->users && !v->voted &&
+		    agx_vote_retry_reached(v, now))
+			v->failures = 0;	/* spent idle backoff */
 		next = agx_vote_next(v, now);
-		spin_unlock_irqrestore(&apple_pmp_agx_vote_lock, flags);
+		apple_pmp_agx_vote_kick_locked(ctrl, now, next);
+		spin_unlock_irqrestore(&ctrl->lock, flags);
+		return;
 	}
-	if (next)
-		apple_pmp_agx_vote_kick(next);
+	spin_unlock_irqrestore(&ctrl->lock, flags);
+
+	set = act == AGX_VOTE_SET;
+	ret = apple_pmp_agx_write(set, false);
+	if (ret == -ETIMEDOUT) {
+		pr_err("pmp_report: AGX request %s not acknowledged, clearing\n",
+		       set ? "set" : "clear");
+		apple_pmp_agx_write(false, true);
+	}
+	if (!set)
+		ret = 0;	/* a clear is final: the state is "not voted" whatever happened */
+	spin_lock_irqsave(&ctrl->lock, flags);
+	v->enabled = READ_ONCE(agx_vote);
+	v->idle_ms = agx_vote_idle_hold(READ_ONCE(agx_vote_idle_ms));
+	agx_vote_applied(v, act, ret, now);
+	now = apple_pmp_agx_now_ms();
+	next = agx_vote_next(v, now);
+	apple_pmp_agx_vote_kick_locked(ctrl, now, next);
+	spin_unlock_irqrestore(&ctrl->lock, flags);
 }
 
 void apple_pmp_agx_activity_begin(void)
 {
-	struct agx_vote *v = &apple_pmp_agx_vote_state;
+	struct apple_pmp_agx_ctrl *ctrl = &apple_pmp_agx;
 	unsigned long flags;
-	agx_ms_t delay;
+	agx_ms_t now, delay;
 
-	spin_lock_irqsave(&apple_pmp_agx_vote_lock, flags);
-	v->enabled = READ_ONCE(agx_vote);
-	delay = agx_vote_begin(v, apple_pmp_agx_now_ms());
-	spin_unlock_irqrestore(&apple_pmp_agx_vote_lock, flags);
-	if (delay)
-		apple_pmp_agx_vote_kick(delay);
+	spin_lock_irqsave(&ctrl->lock, flags);
+	ctrl->state.enabled = READ_ONCE(agx_vote);
+	now = apple_pmp_agx_now_ms();
+	delay = agx_vote_begin(&ctrl->state, now);
+	apple_pmp_agx_vote_kick_locked(ctrl, now, delay);
+	spin_unlock_irqrestore(&ctrl->lock, flags);
 }
 EXPORT_SYMBOL_GPL(apple_pmp_agx_activity_begin);
 
 void apple_pmp_agx_activity_end(void)
 {
-	struct agx_vote *v = &apple_pmp_agx_vote_state;
+	struct apple_pmp_agx_ctrl *ctrl = &apple_pmp_agx;
 	unsigned long flags;
-	agx_ms_t delay;
+	agx_ms_t now, delay;
 
-	spin_lock_irqsave(&apple_pmp_agx_vote_lock, flags);
-	v->enabled = READ_ONCE(agx_vote);
-	v->idle_ms = READ_ONCE(agx_vote_idle_ms);
-	delay = agx_vote_end(v, apple_pmp_agx_now_ms());
-	spin_unlock_irqrestore(&apple_pmp_agx_vote_lock, flags);
-	if (delay)
-		apple_pmp_agx_vote_kick(delay);
+	spin_lock_irqsave(&ctrl->lock, flags);
+	ctrl->state.enabled = READ_ONCE(agx_vote);
+	ctrl->state.idle_ms = agx_vote_idle_hold(READ_ONCE(agx_vote_idle_ms));
+	now = apple_pmp_agx_now_ms();
+	delay = agx_vote_end(&ctrl->state, now);
+	apple_pmp_agx_vote_kick_locked(ctrl, now, delay);
+	spin_unlock_irqrestore(&ctrl->lock, flags);
 }
 EXPORT_SYMBOL_GPL(apple_pmp_agx_activity_end);
+
+/* Caller holds ctrl->lifecycle_mutex (and never ctrl->vote_mutex). */
+static void apple_pmp_agx_release_locked(struct apple_pmp_agx_ctrl *ctrl,
+					 unsigned int reason)
+{
+	unsigned long flags;
+	bool voted;
+
+	lockdep_assert_held(&ctrl->lifecycle_mutex);
+	/*
+	 * Stop first so no kick can arm new work, then drain any active work,
+	 * then clear what it set.
+	 */
+	spin_lock_irqsave(&ctrl->lock, flags);
+	agx_vote_refuse(&ctrl->state, reason);
+	spin_unlock_irqrestore(&ctrl->lock, flags);
+
+	cancel_delayed_work_sync(&ctrl->work);
+
+	guard(mutex)(&ctrl->vote_mutex);
+	spin_lock_irqsave(&ctrl->lock, flags);
+	agx_vote_disarm(&ctrl->state);
+	voted = agx_vote_release(&ctrl->state, reason);
+	spin_unlock_irqrestore(&ctrl->lock, flags);
+	if (voted)
+		apple_pmp_agx_write(false, true);
+}
+
+static void apple_pmp_agx_resume_locked(struct apple_pmp_agx_ctrl *ctrl,
+					unsigned int reason)
+{
+	unsigned long flags;
+	agx_ms_t now, delay;
+
+	lockdep_assert_held(&ctrl->lifecycle_mutex);
+	spin_lock_irqsave(&ctrl->lock, flags);
+	ctrl->state.enabled = READ_ONCE(agx_vote);
+	ctrl->state.idle_ms = agx_vote_idle_hold(READ_ONCE(agx_vote_idle_ms));
+	now = apple_pmp_agx_now_ms();
+	delay = agx_vote_resume(&ctrl->state, reason, now);
+	apple_pmp_agx_vote_kick_locked(ctrl, now, delay);
+	spin_unlock_irqrestore(&ctrl->lock, flags);
+}
+
+static void apple_pmp_agx_publish_report(struct apple_pmp_report *rep)
+{
+	guard(mutex)(&apple_pmp_agx.lifecycle_mutex);
+	mutex_lock(&apple_pmp_reports_lock);
+	list_add_tail_rcu(&rep->list, &apple_pmp_reports);
+	mutex_unlock(&apple_pmp_reports_lock);
+	/* A report that comes back (rebind) clears only its own stop reason. */
+	apple_pmp_agx_resume_locked(&apple_pmp_agx, AGX_VOTE_STOP_REPORT);
+}
+
+static void apple_pmp_agx_unpublish_report(struct apple_pmp_report *rep)
+{
+	guard(mutex)(&apple_pmp_agx.lifecycle_mutex);
+	if (list_empty(&rep->list))
+		return;
+	apple_pmp_agx_release_locked(&apple_pmp_agx, AGX_VOTE_STOP_REPORT);
+	mutex_lock(&apple_pmp_reports_lock);
+	list_del_rcu(&rep->list);
+	mutex_unlock(&apple_pmp_reports_lock);
+}
 
 /*
  * The GPU driver unbinds: clear the request now instead of waiting out the idle time, so it is never left set past the GPU's
@@ -3651,27 +3741,20 @@ EXPORT_SYMBOL_GPL(apple_pmp_agx_activity_end);
  */
 void apple_pmp_agx_activity_release(void)
 {
-	/* Stop first so that a begin() from now on cannot queue a set, then wait out a work item that already decided, then clear what it set. */
-	apple_pmp_agx_vote_stop_new();
-	cancel_delayed_work_sync(&apple_pmp_agx_vote_work);
-	guard(mutex)(&apple_pmp_agx_vote_mutex);
-	apple_pmp_agx_vote_stop();
+	guard(mutex)(&apple_pmp_agx.lifecycle_mutex);
+	apple_pmp_agx_release_locked(&apple_pmp_agx, AGX_VOTE_STOP_GPU);
 }
 EXPORT_SYMBOL_GPL(apple_pmp_agx_activity_release);
 
-/* The GPU probes again, the report comes back or the system resumes: allow votes, and vote now if operations are already in flight. Process context. */
+/*
+ * The GPU probes again: clear the GPU stop reason and, if no other blocker is
+ * active, re-evaluate in-flight users and any outstanding backoff. Process
+ * context.
+ */
 void apple_pmp_agx_activity_resume(void)
 {
-	struct agx_vote *v = &apple_pmp_agx_vote_state;
-	unsigned long flags;
-	bool kick;
-
-	spin_lock_irqsave(&apple_pmp_agx_vote_lock, flags);
-	v->enabled = READ_ONCE(agx_vote);
-	kick = agx_vote_resume(v);
-	spin_unlock_irqrestore(&apple_pmp_agx_vote_lock, flags);
-	if (kick)
-		apple_pmp_agx_vote_kick(0);
+	guard(mutex)(&apple_pmp_agx.lifecycle_mutex);
+	apple_pmp_agx_resume_locked(&apple_pmp_agx, AGX_VOTE_STOP_GPU);
 }
 EXPORT_SYMBOL_GPL(apple_pmp_agx_activity_resume);
 
@@ -3684,13 +3767,17 @@ static int apple_pmp_agx_pm_notify(struct notifier_block *nb, unsigned long acti
 {
 	switch (action) {
 	case PM_SUSPEND_PREPARE:
-	case PM_HIBERNATION_PREPARE:
-		apple_pmp_agx_activity_release();
+	case PM_HIBERNATION_PREPARE: {
+		guard(mutex)(&apple_pmp_agx.lifecycle_mutex);
+		apple_pmp_agx_release_locked(&apple_pmp_agx, AGX_VOTE_STOP_PM);
 		break;
+	}
 	case PM_POST_SUSPEND:
-	case PM_POST_HIBERNATION:
-		apple_pmp_agx_activity_resume();
+	case PM_POST_HIBERNATION: {
+		guard(mutex)(&apple_pmp_agx.lifecycle_mutex);
+		apple_pmp_agx_resume_locked(&apple_pmp_agx, AGX_VOTE_STOP_PM);
 		break;
+	}
 	}
 	return NOTIFY_DONE;
 }
