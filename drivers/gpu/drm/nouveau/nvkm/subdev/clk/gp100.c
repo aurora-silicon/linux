@@ -2100,6 +2100,9 @@ gp100_clk_refresh_temp(struct gp100_clk *clk, struct gp100_clk_plan *plan,
 
 	if (plan->need_volt)
 		max_uv = nvkm_volt_max_uv(device->volt, temp);
+	if (lowering)
+		plan->max_uv = max_uv;
+
 	/* Boot uses the saved voltage, not a new operating point. */
 	if (lowering && plan->src == GP100_SRC_NAFLL)
 		return plan->req_uv <= max_uv &&
@@ -2132,8 +2135,9 @@ gp100_clk_apply_plan_locked(struct gp100_clk *clk,
 	struct nvkm_subdev *subdev = &clk->base.subdev;
 	struct nvkm_device *device = subdev->device;
 	struct nvkm_bios *bios = device->bios;
+	struct gp100_clk_plan lower;
 	int cur_uv = -ENODEV;
-	bool raise_uv, cooling_fault;
+	bool raise_uv, cooling_fault, replanned = false;
 	int ret;
 
 	if (!clk->gpc_writable || !clk->boot_saved)
@@ -2142,6 +2146,7 @@ gp100_clk_apply_plan_locked(struct gp100_clk *clk,
 	if (mode == GP100_APPLY_AUTO && gp100_clk_is_pinned(&clk->base))
 		return -EBUSY;
 
+apply:
 	if (device->volt)
 		cur_uv = nvkm_volt_get(device->volt);
 
@@ -2329,19 +2334,40 @@ lower_volt:
 	    gp100_clk_slaves_synced(clk, clk->cur_khz)) {
 		u32 verified_khz = 0;
 
-		if (!gp100_clk_refresh_temp(clk, plan, cur_uv, true))
+		if (!gp100_clk_refresh_temp(clk, plan, cur_uv, true)) {
+			if (plan->max_uv && plan->max_uv < plan->req_uv)
+				goto replan;
 			return 0;
+		}
 
 		if ((plan->req_uv <= clk->boot_uv &&
 		     clk->cur_khz <= clk->boot_gpc_khz) ||
 		    (bios &&
 		     !nvbios_vfe_gpc_max_khz(bios, plan->req_uv, plan->temp_c,
 					     &verified_khz) &&
-		     verified_khz >= clk->cur_khz))
-			(void)nvkm_volt_set_uv(device->volt, plan->req_uv, -1);
+		     verified_khz >= clk->cur_khz)) {
+			ret = nvkm_volt_set_uv(device->volt, plan->req_uv, -1);
+			if (ret == -ERANGE)
+				goto replan;
+		}
 	}
 
 	return 0;
+
+replan:
+	/*
+	 * The limit fell below the checked voltage, possibly as late as
+	 * duty conversion. Replan once and only accept a lower clock.
+	 * Return the applied rate to devfreq through the original plan.
+	 */
+	if (replanned || plan->safe_stepdown)
+		return 0;
+	ret = gp100_clk_plan_gpc_locked(clk, clk->cur_khz, GP100_PLAN_LIMIT, &lower);
+	if (ret || lower.khz >= clk->cur_khz)
+		return 0;
+	*plan = lower;
+	replanned = true;
+	goto apply;
 }
 
 void

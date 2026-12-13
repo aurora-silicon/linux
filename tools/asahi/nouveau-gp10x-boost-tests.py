@@ -94,8 +94,8 @@ def mutate(code, name):
         old = "!nvbios_vfe_gpc_max_khz(device->bios, lower, temp, &ceiling) && ceiling >= khz"
         new = "(nvbios_vfe_gpc_max_khz(device->bios, lower, temp, &ceiling) || ceiling >= khz)"
     elif name == "ignore-pwm-limit":
-        old = "plan->max_uv = max_uv;"
-        new = "plan->max_uv = 0;"
+        old = "if (volt_rw)\n\t\tplan->max_uv = max_uv;"
+        new = "if (volt_rw)\n\t\tplan->max_uv = 0;"
     elif name == "round-pwm-twice":
         old = "return gp100_volt_limit_uv(&volt->base, temp);"
         new = "return gp100_volt_max_uv_get(&volt->base, temp);"
@@ -231,6 +231,8 @@ struct nvkm_volt {
 	u32 max_uv;
 	int uv, writes, reads, raise_error, readback, fail_read;
 	u32 min_uv;
+	int drop_error, drop_count;
+	u32 drop_limit;
 	bool recover, read_only;
 	const struct nvkm_volt_func *func;
 	struct nvkm_therm *trip_on_raise;
@@ -326,7 +328,7 @@ static int nvbios_vfe_rel_max_uv(struct nvkm_bios *b, u8 idx, int temp, u32 *uv)
 #define DIV_ROUND_UP_ULL(n, d) (((n) + (d) - 1) / (d))
 #define clamp(v, lo, hi) min(max(v, lo), hi)
 #define nvkm_volt_can_set(v) (!(v)->read_only)
-#define nvkm_volt_max_uv(v, temp) 1000000U
+#define nvkm_volt_max_uv(v, temp) ((temp) >= 54 && (v)->max_uv ? (v)->max_uv : 1000000U)
 #define max(a, b) ((a) > (b) ? (a) : (b))
 static int nvbios_vfe_gpc_max_khz(struct nvkm_bios *b, u32 uv, int temp, u32 *out)
 {
@@ -365,6 +367,12 @@ static int nvkm_volt_set_uv(struct nvkm_volt *v, u32 uv, int direction)
 	if (v->uv <= 0)
 		return -EIO;
 	assert(direction == -1);
+	if (v->drop_count) {
+		v->drop_count--;
+		/* A second refusal leaves no step at the boot floor. */
+		v->max_uv = v->max_uv ? v->min_uv : v->drop_limit;
+		return v->drop_error;
+	}
 	v->uv = uv;
 	return 0;
 }
@@ -481,6 +489,10 @@ static void test_pwm_limit(void)
 	assert(!gp100_volt_calc_duty(&v.psv, v.period, v.base.min_uv,
 				     gp100_volt_live_max_uv(&v), planned, &duty));
 	assert(duty == 52);
+	/* The lower count cannot satisfy the original clock request. */
+	assert(gp100_volt_target_duty(&v, v.period, fake_rel_uv, planned, &duty) == -ERANGE);
+	assert(!gp100_volt_target_duty(&v, v.period, fake_rel_uv + 1, planned, &duty));
+	assert(duty == 53);
 
 	v.mode = GP100_VOLT_MODE_SOR_PWM;
 	fake_rel_uv = 960000;
@@ -488,6 +500,9 @@ static void test_pwm_limit(void)
 	assert(planned == 940000);
 	assert(!gp100_volt_calc_duty(&v.psv, v.sor_period, v.base.min_uv,
 				     gp100_volt_live_max_uv(&v), planned, &duty));
+	assert(duty == 27);
+	assert(gp100_volt_target_duty(&v, v.sor_period, planned - 1, planned, &duty) == -ERANGE);
+	assert(!gp100_volt_target_duty(&v, v.sor_period, planned, planned, &duty));
 	assert(duty == 27);
 	fake_rel_uv = 0;
 	assert(!gp100_volt_live_max_uv(&v));
@@ -689,6 +704,52 @@ static void test_boot_window(void)
 		else
 			assert(plan.safe_stepdown && c.cur_khz == SPPLL0 / 4);
 		assert(!v.writes);
+	}
+}
+
+static void test_voltage_limit_change(void)
+{
+	static const struct {
+		int error, count;
+		u32 limit, expected_khz;
+		int writes, expected_uv;
+	} cases[] = {
+		/* Limit falls on the pre-drop temperature sample. */
+		{ 0, 0, 880000, 1080000, 1, 750000 },
+		/* One or two refusals at duty conversion. */
+		{ -ERANGE, 1, 880000, 1080000, 2, 750000 },
+		{ -ERANGE, 2, 880000, 1080000, 2, 1000000 },
+		/* Transport fault or no lower clock. */
+		{ -EIO, 1, 880000, SPPLL0, 1, 1000000 },
+		{ -ERANGE, 1, 1000000, SPPLL0, 1, 1000000 },
+	};
+
+	for (unsigned int i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		struct gp100_clk c = mk();
+		struct nvkm_therm t = { .temp = 54 };
+		struct nvkm_volt v = { .uv = 1000000, .min_uv = 700000 };
+		struct nvkm_bios b = { .ceiling = HWMAX, .threshold_uv = 900000,
+				       .low_ceiling = 1080000 };
+		struct nvkm_device dev = { .therm = &t, .volt = &v, .bios = &b };
+		u32 actual;
+
+		c.base.subdev.device = &dev;
+		c.gpc_writable = c.boot_saved = c.reclocked = c.gpcpll_valid = true;
+		c.gpcpll.vco1.max_freq = HWMAX;
+		c.cur_src = GP100_SRC_GPCPLL;
+		c.boot_gpc_khz = 1215000;
+		c.boot_uv = 750000;
+
+		v.drop_error = cases[i].error;
+		v.drop_count = cases[i].count;
+		v.drop_limit = cases[i].limit;
+		if (!v.drop_count) {
+			t.temp = 53;
+			v.max_uv = v.drop_limit;
+		}
+		assert(!gp100_clk_set_gpc_khz(&c.base, SPPLL0, &actual));
+		assert(c.cur_khz == actual && actual == cases[i].expected_khz);
+		assert(v.writes == cases[i].writes && v.uv == cases[i].expected_uv);
 	}
 }
 
@@ -1508,6 +1569,7 @@ int main(void)
 	test_divider_voltage();
 	test_temperature_change();
 	test_boot_window();
+	test_voltage_limit_change();
 	test_empty_voltage_range();
 	test_same_pll_voltage_limit();
 	test_guard_live_curve();
@@ -1607,14 +1669,15 @@ def main():
         extract_func(clk_c.parent.parent / "volt/gp100.c", "gp100_volt_live_max_uv("),
         extract_func(clk_c.parent.parent / "volt/gp100.c", "gp100_volt_calc_duty("),
         extract_func(clk_c.parent.parent / "volt/base.c", "nvkm_volt_floor_uv("),
+        extract_func(clk_c.parent.parent / "volt/gp100.c", "gp100_volt_target_duty("),
         extract_func(clk_c, "gp100_clk_refine_uv("),
         extract_func(clk_c.parent.parent / "bios/vfe.c", "nvbios_vfe_gpc_min_uv("),
         extract_func(clk_c, "gp100_clk_required_uv("),
         extract_func(clk_c, "gp100_clk_select_sppll0_khz("),
         extract_func(clk_c, "gp100_clk_plan_safe_stepdown("),
         extract_func(clk_c, "gp100_clk_refresh_temp("),
-        extract_func(clk_c, "gp100_clk_apply_plan_locked("),
         extract_func(clk_c, "gp100_clk_plan_gpc_locked("),
+        extract_func(clk_c, "gp100_clk_apply_plan_locked("),
         extract_func(clk_c, "gp100_clk_enforce_guard("),
         extract_func(clk_c, "gp100_clk_prog("),
         extract_func(clk_c, "gp100_clk_set_gpc_khz("),

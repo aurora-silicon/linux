@@ -262,6 +262,21 @@ gp100_volt_calc_duty(const struct nvbios_volt_psv *psv, u32 period,
 	return 0;
 }
 
+/*
+ * The clock was checked at uv. A new limit or period can put the last
+ * legal count below that voltage. Reject the request before any write
+ * so the clock driver can select a lower rate.
+ */
+static int
+gp100_volt_target_duty(struct gp100_volt *volt, u32 period, u32 max_uv, u32 uv, u32 *duty)
+{
+	u32 min_uv = max(volt->base.min_uv, uv);
+
+	if (gp100_volt_calc_duty(&volt->psv, period, min_uv, max_uv, uv, duty))
+		return -ERANGE;
+	return 0;
+}
+
 static int
 gp100_sor_pwm_write(struct nvkm_device *device, u8 sor_idx, u32 period,
 		    u32 duty, bool xtal_clk)
@@ -373,8 +388,7 @@ gp100_volt_set_sor_locked(struct gp100_volt *volt, u32 uv, u32 max_uv)
 	if (volt->boot_uv && uv <= volt->boot_uv)
 		return gp100_volt_sor_restore_boot_locked(volt);
 
-	ret = gp100_volt_calc_duty(&volt->psv, volt->sor_period,
-				   volt->base.min_uv, max_uv, uv, &target_duty);
+	ret = gp100_volt_target_duty(volt, volt->sor_period, max_uv, uv, &target_duty);
 	if (ret)
 		return ret;
 
@@ -473,8 +487,7 @@ gp100_volt_set(struct nvkm_volt *base, u32 uv)
 		goto out;
 	}
 
-	ret = gp100_volt_calc_duty(&volt->psv, period, base->min_uv,
-				   max_uv, uv, &duty);
+	ret = gp100_volt_target_duty(volt, period, max_uv, uv, &duty);
 	if (ret)
 		goto out;
 
