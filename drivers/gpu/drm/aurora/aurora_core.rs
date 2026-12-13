@@ -14618,5 +14618,8 @@ mod tests {
                 exp_tail,
             );
         }
+
+    fn test_sg_seek_index_equivalence() {
+        assert_eq!(shim::sg_seek_index_selftest(), 0);
     }
 }

@@ -298,15 +298,19 @@ extern "C" {
         readonly: bool,
         mm: *mut bindings::mm_struct,
     );
-    fn aurora_shim_sg_cursor_init(
+    fn aurora_shim_sg_cursor_init_indexed(
         c: *mut SgCursor,
+        cache: *mut SgSeekCache,
         sgt: *mut bindings::sg_table,
         start: usize,
         count: usize,
     ) -> c_int;
+    fn aurora_shim_sg_seek_cache_free(cache: *mut SgSeekCache);
     fn aurora_shim_sg_cursor_fill(c: *mut SgCursor, out: *mut u64, n: usize);
     #[cfg(CONFIG_KUNIT = "y")]
     fn aurora_shim_sg_cursor_selftest() -> c_int;
+    #[cfg(CONFIG_KUNIT = "y")]
+    fn aurora_shim_sg_seek_index_selftest() -> c_int;
     fn aurora_shim_gem_set_ro_mmap(obj: *mut bindings::drm_gem_object);
     fn aurora_shim_vma_allow(
         obj: *mut bindings::drm_gem_object,
@@ -1801,21 +1805,60 @@ pub(crate) struct SgCursor {
     off: u64,
 }
 
-/// A cursor at page `start` of `sgt`, once its DMA entries are known to hold `count` pages from
-/// there (`EINVAL` otherwise). The table must stay mapped while the cursor is used.
-pub(crate) fn sg_cursor(
+/// Lazy O(log n) cumulative segment-end seek cache for a BO's sg_table (shim.c
+/// `struct aurora_sg_seek_cache`, linux#5438).
+#[repr(C)]
+pub(crate) struct SgSeekCache {
     sgt: *mut bindings::sg_table,
-    start: usize,
-    count: usize,
-) -> Result<SgCursor> {
-    let mut c = SgCursor {
-        sg: core::ptr::null_mut(),
-        left: 0,
-        off: 0,
-    };
-    // SAFETY: `sgt` is null or a DMA-mapped sg_table; `c` is writable.
-    to_result(unsafe { aurora_shim_sg_cursor_init(&mut c, sgt, start, count) })?;
-    Ok(c)
+    sgs: *mut *mut bindings::scatterlist,
+    ends: *mut u64,
+    nents: c_uint,
+    indexed: c_uint,
+    prefix_bytes: u64,
+    total_bytes: u64,
+    nonzero_seeks: u8,
+}
+
+// SAFETY: Access is serialized by the owning BO's mutex; raw pointers are only dereferenced
+// against a live `sg_table` lease or freed on `Drop`.
+unsafe impl Send for SgSeekCache {}
+
+impl SgSeekCache {
+    pub(crate) const fn new() -> Self {
+        Self {
+            sgt: core::ptr::null_mut(),
+            sgs: core::ptr::null_mut(),
+            ends: core::ptr::null_mut(),
+            nents: 0,
+            indexed: 0,
+            prefix_bytes: 0,
+            total_bytes: 0,
+            nonzero_seeks: 0,
+        }
+    }
+
+    pub(crate) fn cursor(
+        &mut self,
+        sgt: *mut bindings::sg_table,
+        start: usize,
+        count: usize,
+    ) -> Result<SgCursor> {
+        let mut c = SgCursor {
+            sg: core::ptr::null_mut(),
+            left: 0,
+            off: 0,
+        };
+        // SAFETY: `self` is exclusively locked, `sgt` is valid for this lease, and `c` is writable.
+        to_result(unsafe { aurora_shim_sg_cursor_init_indexed(&mut c, self, sgt, start, count) })?;
+        Ok(c)
+    }
+}
+
+impl Drop for SgSeekCache {
+    fn drop(&mut self) {
+        // SAFETY: `self` is being dropped exclusively; frees any kvcalloc'd seek arrays.
+        unsafe { aurora_shim_sg_seek_cache_free(self) };
+    }
 }
 
 /// KUnit: the SG cursor over a table of three entries (shim.c): 0, or the first failed check.
@@ -1823,6 +1866,13 @@ pub(crate) fn sg_cursor(
 pub(crate) fn sg_cursor_selftest() -> i32 {
     // SAFETY: No arguments; the C side builds and frees its own table.
     unsafe { aurora_shim_sg_cursor_selftest() }
+}
+
+/// KUnit: lazy O(log n) SG seek index equivalence and bounds check (shim.c).
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) fn sg_seek_index_selftest() -> i32 {
+    // SAFETY: No arguments; the C side builds, tests, and frees its own table and cache.
+    unsafe { aurora_shim_sg_seek_index_selftest() }
 }
 
 /// The DMA addresses of the next `out.len()` pages of `c`, which `sg_cursor` counted.
