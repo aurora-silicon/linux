@@ -147,13 +147,13 @@
 /arm-io/dart-acio1/mapper-acio1-rx-11 - -> WAIVED: IOMMU stream, described by iommus or iommu-map; DART hardware is inventoried separately.
 /arm-io/acio-cpu1 0x2a9108000 -> /soc@200000000/mailbox@2a9108000
 /arm-io/acio-cpu1/iop-acio1-nub - -> WAIVED: Firmware endpoint container; hosting coprocessor is inventoried separately.
-/arm-io/apciec2 0x1c70000000 -> MISSING
+/arm-io/apciec2 0x1c70000000 -> /pcie-tunnel-2/pcie@1c70000000
 /arm-io/apciec2/pcic2-bridge - -> WAIVED: PCI root-port topology; PCIe controller hardware is inventoried separately.
-/arm-io/dart-apciec2 0x384000000 -> /soc/iommu@384000000
-/arm-io/dart-apciec2/mapper-apciec2-piodma - -> /soc/iommu@384000000
+/arm-io/dart-apciec2 0x384000000 -> /pcie-tunnel-2/iommu@384000000
+/arm-io/dart-apciec2/mapper-apciec2-piodma - -> /pcie-tunnel-2/iommu@384000000
 /arm-io/apciec2-piodma 0x384068000 -> /soc/dma-controller@384068000
-/arm-io/acio2 0x381f00000 -> MISSING
-/arm-io/dart-acio2 0x381a80000 -> MISSING
+/arm-io/acio2 0x381f00000 -> /soc@200000000/acio@381ac0000/nhi@f00000
+/arm-io/dart-acio2 0x381a80000 -> /soc@200000000/acio@381ac0000/iommu@a80000
 /arm-io/dart-acio2/mapper-acio2-tx-0 - -> WAIVED: IOMMU stream, described by iommus or iommu-map; DART hardware is inventoried separately.
 /arm-io/dart-acio2/mapper-acio2-tx-1 - -> WAIVED: IOMMU stream, described by iommus or iommu-map; DART hardware is inventoried separately.
 /arm-io/dart-acio2/mapper-acio2-tx-2 - -> WAIVED: IOMMU stream, described by iommus or iommu-map; DART hardware is inventoried separately.
@@ -178,7 +178,7 @@
 /arm-io/dart-acio2/mapper-acio2-rx-9 - -> WAIVED: IOMMU stream, described by iommus or iommu-map; DART hardware is inventoried separately.
 /arm-io/dart-acio2/mapper-acio2-rx-10 - -> WAIVED: IOMMU stream, described by iommus or iommu-map; DART hardware is inventoried separately.
 /arm-io/dart-acio2/mapper-acio2-rx-11 - -> WAIVED: IOMMU stream, described by iommus or iommu-map; DART hardware is inventoried separately.
-/arm-io/acio-cpu2 0x381108000 -> MISSING
+/arm-io/acio-cpu2 0x381108000 -> /soc@200000000/mailbox@381108000
 /arm-io/acio-cpu2/iop-acio2-nub - -> WAIVED: Firmware endpoint container; hosting coprocessor is inventoried separately.
 /arm-io/bluetooth - -> MISSING
 /arm-io/centauri - -> MISSING
@@ -1269,7 +1269,7 @@
 /arm-io/nub-spmi-a0 0x28a188000 -> /soc@200000000/spmi@28a188000
 /arm-io/nub-spmi-a0/hpm0 /arm-io/nub-spmi-a0@0xc -> /soc@200000000/spmi@28a188000/usb-pd@c
 /arm-io/nub-spmi-a0/hpm1 /arm-io/nub-spmi-a0@0xa -> /soc@200000000/spmi@28a188000/usb-pd@a
-/arm-io/nub-spmi-a0/hpm2 /arm-io/nub-spmi-a0@0x8 -> MISSING
+/arm-io/nub-spmi-a0/hpm2 /arm-io/nub-spmi-a0@0x8 -> /soc@200000000/spmi@28a188000/usb-pd@8
 /arm-io/aop-spmi0 0x290914000 -> /soc/spmi@290914000
 /arm-io/aop-spmi0/stockholm-spmi /arm-io/aop-spmi0@0x9 -> MISSING
 /arm-io/aop-spmi0/stockholm-spmi/stockholm - -> WAIVED: NFC firmware service of the parent SPMI device, not another addressed bus device.

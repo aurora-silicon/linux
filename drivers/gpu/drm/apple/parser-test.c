@@ -3,6 +3,7 @@
 #include <linux/slab.h>
 #include <linux/platform_device.h>
 #include <drm/drm_kunit_helpers.h>
+#include <drm/drm_managed.h>
 #include <drm/drm_edid.h>
 #include <drm/drm_property.h>
 #include <drm/drm_atomic_state_helper.h>
@@ -2412,17 +2413,19 @@ static void parser_panel_j604_m4_edid(struct kunit *test)
 	const u8 *bytes, *cta;
 	struct device *dev = drm_kunit_helper_alloc_device(test);
 	struct drm_device *drm;
-	struct drm_connector *connector = kunit_kzalloc(test, sizeof(*connector), GFP_KERNEL);
+	struct drm_connector *connector;
 	u8 sum = 0;
 	unsigned int i;
 	int ret;
 
 	KUNIT_ASSERT_NOT_NULL(test, adt);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
-	KUNIT_ASSERT_NOT_NULL(test, connector);
 	drm = __drm_kunit_helper_alloc_drm_device(test, dev, sizeof(*drm), 0,
 						  DRIVER_MODESET | DRIVER_ATOMIC);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, drm);
+	/* Keep the connector alive through its DRM-managed teardown. */
+	connector = drmm_kzalloc(drm, sizeof(*connector), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, connector);
 	ret = drmm_connector_init(drm, connector, &parser_route_connector_funcs,
 				  DRM_MODE_CONNECTOR_eDP, NULL);
 	KUNIT_ASSERT_EQ(test, ret, 0);
@@ -3353,6 +3356,27 @@ static void parser_dsc_default_prefers_higher_refresh(struct kunit *test)
 	kfree(modes);
 }
 
+static void parser_scaling_mode_mask(struct kunit *test)
+{
+	u32 edp_mask = dcp_scaling_mode_mask(DRM_MODE_CONNECTOR_eDP);
+	u32 dp_mask = dcp_scaling_mode_mask(DRM_MODE_CONNECTOR_DisplayPort);
+	u32 hdmi_mask = dcp_scaling_mode_mask(DRM_MODE_CONNECTOR_HDMIA);
+	const u32 scaled = BIT(DRM_MODE_SCALE_FULLSCREEN) |
+			   BIT(DRM_MODE_SCALE_CENTER) |
+			   BIT(DRM_MODE_SCALE_ASPECT);
+
+	/* Internal eDP omits None so compositors keep hardware scaling for HiDPI modes. */
+	KUNIT_EXPECT_EQ(test, edp_mask, scaled);
+	KUNIT_EXPECT_EQ(test, edp_mask & BIT(DRM_MODE_SCALE_NONE), 0U);
+	KUNIT_EXPECT_NE(test, edp_mask & BIT(dcp_default_scaling_mode(DRM_MODE_CONNECTOR_eDP)), 0U);
+
+	/* External DP/HDMI outputs keep None as supported and default. */
+	KUNIT_EXPECT_EQ(test, dp_mask, scaled | BIT(DRM_MODE_SCALE_NONE));
+	KUNIT_EXPECT_EQ(test, hdmi_mask, scaled | BIT(DRM_MODE_SCALE_NONE));
+	KUNIT_EXPECT_NE(test, dp_mask & BIT(dcp_default_scaling_mode(DRM_MODE_CONNECTOR_DisplayPort)), 0U);
+	KUNIT_EXPECT_NE(test, hdmi_mask & BIT(dcp_default_scaling_mode(DRM_MODE_CONNECTOR_HDMIA)), 0U);
+}
+
 static struct kunit_case parser_cases[] = {
 	KUNIT_CASE(parser_internal_v27_only_120hz),
 	KUNIT_CASE(parser_panel_of_dimensions),
@@ -3413,6 +3437,7 @@ static struct kunit_case parser_cases[] = {
 	KUNIT_CASE(parser_unsafe_preferred_usable_wins),
 	KUNIT_CASE(parser_dsc_default_prefers_higher_refresh),
 	KUNIT_CASE(parser_resolve_phys_mode_policy),
+	KUNIT_CASE(parser_scaling_mode_mask),
 	{}
 };
 

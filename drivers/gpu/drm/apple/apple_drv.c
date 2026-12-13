@@ -2456,10 +2456,7 @@ static int apple_connector_attach_underscan(struct drm_connector *connector)
 
 static int apple_connector_attach_scaling_mode(struct drm_connector *connector)
 {
-	static const u32 mask = BIT(DRM_MODE_SCALE_NONE) |
-				BIT(DRM_MODE_SCALE_FULLSCREEN) |
-				BIT(DRM_MODE_SCALE_CENTER) |
-				BIT(DRM_MODE_SCALE_ASPECT);
+	u32 mask = dcp_scaling_mode_mask(connector->connector_type);
 	u8 def = dcp_default_scaling_mode(connector->connector_type);
 	int ret;
 
@@ -4055,3 +4052,22 @@ MODULE_LICENSE("Dual MIT/GPL");
  * dcp_pmu_temperature()), so have the SMC battery registered by then.
  */
 MODULE_SOFTDEP("pre: mux-apple-display-crossbar atc-t6050-dp macsmc-power");
+
+#if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)
+void apple_test_connector_reset(struct drm_connector *connector)
+{
+	apple_connector_reset(connector);
+}
+
+struct drm_connector_state *
+apple_test_connector_duplicate_state(struct drm_connector *connector)
+{
+	return apple_connector_duplicate_state(connector);
+}
+
+void apple_test_connector_destroy_state(struct drm_connector *connector,
+					struct drm_connector_state *state)
+{
+	apple_connector_destroy_state(connector, state);
+}
+#endif

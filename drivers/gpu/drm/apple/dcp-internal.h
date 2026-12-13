@@ -1214,6 +1214,10 @@ struct apple_dcp {
 	 * since (DCP power-off, converter HPD low): see dcp_hdmi_pq_from_sdr().
 	 */
 	bool hdmi_link_settled;
+	/* Fixed HDMI HPD fell (>2 ms) while dptxport[0] stayed connected. */
+	bool hdmi_hpd_dropped;
+	/* Power-cycle the CRTC in dcp_hotplug() to force a fixed HDMI retrain. */
+	bool hdmi_hpd_retrain;
 	bool output_pq;
 	bool output_hdr;
 	bool output_edr;
@@ -2447,6 +2451,25 @@ static inline u8 dcp_default_scaling_mode(int connector_type)
 {
 	return connector_type == DRM_MODE_CONNECTOR_eDP ?
 	       DRM_MODE_SCALE_ASPECT : DRM_MODE_SCALE_NONE;
+}
+
+/*
+ * External outputs have a built-in scaler and must support "None" (default)
+ * per drm_connector_attach_scaling_mode_property(). Internal eDP panels have
+ * no panel scaler and rely on DCP hardware scaling for non-native and
+ * synthesized HiDPI modes, so omitting "None" matches i915 and prevents
+ * compositors like KWin from resetting scaling_mode to None when selecting
+ * kernel-advertised HiDPI modes.
+ */
+static inline u32 dcp_scaling_mode_mask(int connector_type)
+{
+	u32 mask = BIT(DRM_MODE_SCALE_FULLSCREEN) |
+		   BIT(DRM_MODE_SCALE_CENTER) |
+		   BIT(DRM_MODE_SCALE_ASPECT);
+
+	if (connector_type != DRM_MODE_CONNECTOR_eDP)
+		mask |= BIT(DRM_MODE_SCALE_NONE);
+	return mask;
 }
 
 /*

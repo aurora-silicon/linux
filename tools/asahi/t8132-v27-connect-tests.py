@@ -103,8 +103,8 @@ FUNCTIONS = [
     ('dcp', 'dcp_dptx_disconnect_oob'),
     ('dcp', 'dcp_typec_crtc_turned_off'), ('dcp', 'dcp_typec_resume_locked'),
     ('dcp', 'dcp_t8132_port_work'),
-    ('dcp', 'dcp_typec_attach_repeated'), ('dcp', 'dcp_disable_typec_work'),
-    ('dcp', 'dcp_enable_typec_work'),
+    ('dcp', 'dcp_typec_attach_repeated'), ('dcp', 'dcp_sink_metadata'),
+    ('dcp', 'dcp_disable_typec_work'), ('dcp', 'dcp_enable_typec_work'),
     ('afk', 'afk_compact_fragment_enqueue'), ('afk', 'afk_send_compact'),
 ]
 
@@ -405,7 +405,7 @@ struct apple_connector { struct platform_device *dcp; struct work_struct hotplug
 struct apple_dcp {
 	struct device *dev;
 	int fw_compat;
-	struct { u32 num_dptx_ports; u8 dptx_endpoint; } hw;
+	struct { u32 num_dptx_ports; u8 dptx_endpoint; bool sink_metadata_edid; } hw;
 	struct mutex hpd_mutex, tb_lock, dptx_gate_lock;
 	struct task_struct *dptx_gate_task;
 	u64 dptx_gate_cookie;
