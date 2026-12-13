@@ -67,6 +67,11 @@ static void pst_write(struct pst *t, u32 offset, u64 val)
 	WRITE_ONCE(t->regs[offset / sizeof(u64)], val);
 }
 
+static u64 pst_read(const struct pst *t, u32 offset)
+{
+	return READ_ONCE(t->regs[offset / sizeof(u64)]);
+}
+
 static int pst_check(struct apple_pmp_start *st, uuid_t *image)
 {
 	uuid_gen(image);
@@ -1142,6 +1147,82 @@ static void pmp_fast_die_status_test(struct kunit *test)
 	}
 }
 
+static void pmp_agx_write_rep_test(struct kunit *test)
+{
+	struct pst *t = pst_new(test);
+	const u64 bit = BIT_ULL(APPLE_PMP_T6001_AGX_ID);
+
+	t->rep.start = NULL;
+	pst_write(t, pst_offsets.tgt_read, 0);
+	pst_write(t, pst_offsets.status, PMP_REPORT_READY);
+
+	/* Crashed report with stale READY bit must refuse SET without writing hardware. */
+	t->rep.crashed = true;
+	KUNIT_EXPECT_EQ(test, apple_pmp_agx_write_rep(&t->rep, true, false), -EAGAIN);
+	KUNIT_EXPECT_EQ(test, pst_read(t, pst_offsets.tgt_write), 0ULL);
+	KUNIT_EXPECT_EQ(test, t->rep.shadow, 0ULL);
+
+	/* Deferred report must refuse SET instead of returning unacknowledged 0. */
+	t->rep.crashed = false;
+	t->rep.defer = true;
+	KUNIT_EXPECT_EQ(test, apple_pmp_agx_write_rep(&t->rep, true, false), -EAGAIN);
+	KUNIT_EXPECT_EQ(test, pst_read(t, pst_offsets.tgt_write), 0ULL);
+	KUNIT_EXPECT_EQ(test, t->rep.shadow, 0ULL);
+
+	/* Healthy running report accepts SET when ACK matches and clears cleanly. */
+	t->rep.defer = false;
+	pst_write(t, pst_offsets.actual, bit);
+	KUNIT_EXPECT_EQ(test, apple_pmp_agx_write_rep(&t->rep, true, false), 0);
+	KUNIT_EXPECT_EQ(test, pst_read(t, pst_offsets.tgt_write), bit);
+	KUNIT_EXPECT_EQ(test, apple_pmp_agx_write_rep(&t->rep, false, true), 0);
+	KUNIT_EXPECT_EQ(test, pst_read(t, pst_offsets.tgt_write), 0ULL);
+}
+
+static void pmp_agx_noop_work(struct work_struct *work)
+{
+}
+
+static void pmp_agx_lifecycle_test(struct kunit *test)
+{
+	struct apple_pmp_agx_ctrl *ctrl;
+
+	ctrl = kunit_kzalloc(test, sizeof(*ctrl), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctrl);
+	spin_lock_init(&ctrl->lock);
+	mutex_init(&ctrl->lifecycle_mutex);
+	mutex_init(&ctrl->vote_mutex);
+	INIT_DELAYED_WORK(&ctrl->work, pmp_agx_noop_work);
+	ctrl->state.idle_ms = AGX_VOTE_IDLE_MS_DEFAULT;
+	ctrl->state.users = 1;
+	ctrl->state.timer_armed = true;
+
+	guard(mutex)(&ctrl->lifecycle_mutex);
+	apple_pmp_agx_release_locked(ctrl, AGX_VOTE_STOP_GPU);
+	KUNIT_EXPECT_EQ(test, ctrl->state.stop_mask, AGX_VOTE_STOP_GPU);
+	KUNIT_EXPECT_FALSE(test, ctrl->state.timer_armed);
+
+	apple_pmp_agx_release_locked(ctrl, AGX_VOTE_STOP_PM);
+	KUNIT_EXPECT_EQ(test, ctrl->state.stop_mask,
+			AGX_VOTE_STOP_GPU | AGX_VOTE_STOP_PM);
+
+	apple_pmp_agx_resume_locked(ctrl, AGX_VOTE_STOP_PM);
+	KUNIT_EXPECT_EQ(test, ctrl->state.stop_mask, AGX_VOTE_STOP_GPU);
+	KUNIT_EXPECT_TRUE(test, agx_vote_stopped(&ctrl->state));
+	KUNIT_EXPECT_FALSE(test, ctrl->state.timer_armed);
+
+	apple_pmp_agx_resume_locked(ctrl, AGX_VOTE_STOP_GPU);
+	KUNIT_EXPECT_EQ(test, ctrl->state.stop_mask, 0U);
+	KUNIT_EXPECT_FALSE(test, agx_vote_stopped(&ctrl->state));
+	if (READ_ONCE(agx_vote)) {
+		KUNIT_EXPECT_TRUE(test, ctrl->state.timer_armed);
+		KUNIT_EXPECT_TRUE(test, ctrl->state.timer_immediate);
+	}
+
+	/* Drain isolated work before kunit frees ctrl. */
+	apple_pmp_agx_release_locked(ctrl, AGX_VOTE_STOP_GPU);
+	KUNIT_EXPECT_FALSE(test, ctrl->state.timer_armed);
+}
+
 static struct kunit_case pmp_fast_die_cases[] = {
 	KUNIT_CASE(pmp_fast_die_lanes_test),
 	KUNIT_CASE(pmp_fast_die_running_test),
@@ -1153,6 +1234,8 @@ static struct kunit_case pmp_fast_die_cases[] = {
 	KUNIT_CASE(pmp_fast_die_t8142_test),
 	KUNIT_CASE(pmp_fast_die_t8152_test),
 	KUNIT_CASE(pmp_report_mark_crashed_test),
+	KUNIT_CASE(pmp_agx_write_rep_test),
+	KUNIT_CASE(pmp_agx_lifecycle_test),
 	{}
 };
 

@@ -1857,6 +1857,18 @@ static ssize_t capture_privacy_indicator_show(struct device *kdev,
 }
 static DEVICE_ATTR_RO(capture_privacy_indicator);
 
+static ssize_t capture_indicator_show(struct device *kdev,
+				      struct device_attribute *attr, char *buf)
+{
+	struct drm_connector *connector = dev_get_drvdata(kdev);
+	struct apple_dcp *dcp = apple_connector_panel_dcp(connector);
+
+	if (!dcp || !dcp->camera_ind.has_surf)
+		return -ENODEV;
+	return dcp_indicator_sysfs_show(dcp, buf);
+}
+static DEVICE_ATTR_RO(capture_indicator);
+
 static int apple_connector_late_register(struct drm_connector *connector)
 {
 	struct apple_dcp *dcp = apple_connector_panel_dcp(connector);
@@ -1882,9 +1894,20 @@ static int apple_connector_late_register(struct drm_connector *connector)
 		if (ret)
 			goto remove_camera;
 	}
+	if (dcp && dcp->camera_ind.has_surf) {
+		ret = device_create_file(connector->kdev, &dev_attr_capture_indicator);
+		if (ret)
+			goto remove_privacy;
+		dcp_indicator_connector_register(dcp, connector->kdev);
+	}
 	ret = apple_connector_backlight_late_register(to_apple_connector(connector));
 	if (!ret)
 		return 0;
+	if (dcp && dcp->camera_ind.has_surf) {
+		dcp_indicator_connector_unregister(dcp);
+		device_remove_file(connector->kdev, &dev_attr_capture_indicator);
+	}
+remove_privacy:
 	device_remove_file(connector->kdev, &dev_attr_capture_privacy_indicator);
 remove_camera:
 	device_remove_file(connector->kdev, &dev_attr_camera_above_active_area);
@@ -1897,8 +1920,13 @@ remove_notch:
 
 static void apple_connector_early_unregister(struct drm_connector *connector)
 {
+	struct apple_dcp *dcp = apple_connector_panel_dcp(connector);
+
 	apple_connector_backlight_early_unregister(to_apple_connector(connector));
+	if (dcp)
+		dcp_indicator_connector_unregister(dcp);
 	/* Nothing if they were never created. */
+	device_remove_file(connector->kdev, &dev_attr_capture_indicator);
 	device_remove_file(connector->kdev, &dev_attr_capture_privacy_indicator);
 	device_remove_file(connector->kdev, &dev_attr_camera_above_active_area);
 	device_remove_file(connector->kdev, &dev_attr_cutout_geometry);

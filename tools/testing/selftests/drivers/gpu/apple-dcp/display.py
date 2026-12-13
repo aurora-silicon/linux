@@ -246,6 +246,12 @@ struct apple_dcp {
     struct { void *of_node; } *dev;
 };
 /* H17 presents: never reached on the H17G profile under test. */
+static void dcp_indicator_publish(struct apple_dcp *dcp,
+                                  const struct dcp_indicator_frame *frame)
+{
+    (void)dcp;
+    (void)frame;
+}
 #define dev_warn_ratelimited(d, ...) ((void)(d))
 #define dev_err(d, ...) ((void)(d))
 #define dev_info(d, ...) ((void)(d))
@@ -1090,6 +1096,7 @@ typedef uint64_t u64;
 #define VISIBLE_IF_KUNIT
 #define DCP_FIRMWARE_V_13_5 2
 #define DCP_FIRMWARE_V_26_6_DESKTOP 5
+#define DCP_FIRMWARE_V_27_0 6
 #define dev_warn(...) ((void)0)
 #define dev_info(...) ((void)0)
 #define container_of(p,t,m) ((t *)((char *)(p)-offsetof(t,m)))
@@ -1101,7 +1108,7 @@ static unsigned long jiffies;
 struct work_struct {unsigned unused;};
 struct delayed_work {struct work_struct work;};
 struct apple_dcp {
-    int fw_compat;bool vrr_enabled,vrr_failed,typec,panel,main_display;
+    int fw_compat;bool vrr_enabled,vrr_failed,fw27_vrr_live,typec,panel,main_display;
     struct {u32 present_id;bool present_pending,takeover_adopted,mode_live;} *desktop;
     struct {bool valid;} mode_state;
     struct delayed_work swap_watchdog_wq;

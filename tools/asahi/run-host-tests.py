@@ -420,7 +420,7 @@ ASAHI_TESTS = {
     'atc-usb3-tests.py': [(out(), PASS), (out() + ['--mutations'], PASS)],
     'avd-av1-tail-tests.py': [(out(), PASS)]
         + [(out() + ['--case', c], PASS) for c in ('copy', 'seed', 'aligned')]
-        + mutations('--mutation', ('round-up', 'cpu-unaligned', 'seg-cpu-unaligned',
+        + mutations('--mutation', ('round-up', 'cdf-wrong-ref', 'seg-wrong-dma',
                                    'seg-any-size', 'ref-index-upper', 'frame-width-unchecked',
                                    'tile-info-unchecked', 'tile-end-unchecked'), out()),
     'avd-codec-tail-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
@@ -1015,6 +1015,10 @@ ASAHI_TESTS = {
                                    'drop-publish-retry'), out()),
     'g17-highpri-sched-wq-tests.py': [([], PASS)]
         + mutations('--mutation', ('drop-highpri', 'drop-reclaim', 'drop-highpri-flag'), []),
+    'g17-feed-burst-tests.py': [([], PASS)]
+        + mutations('--mutation', ('no-min-run', 'single-context', 'per-ctx-gap',
+                                   'shared-linger', 'short-bound-linger', 'count-subsumed',
+                                   'clip-overlap', 'per-ctx-bound'), []),
     'g17-m5-loader-opps-tests.py': [([], PASS)]
         + mutations('--mutation', ('no-state-check', 'no-slack', 'no-whole-mv', 'no-floor',
                                    'no-floor-check', 'aux-optional', 'placeholder-taken'), []),
@@ -1233,6 +1237,7 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('pcie-dart-offset',), []),
     't6030-wiring-tests.py': [(out(), PASS), (out() + ['--old-classifier', 'tb'], PASS),
                               (out() + ['--old-classifier', 'dcp'], PASS)],
+    't6031-pmp-agx-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
     't6040-calibration-tests.py': [([], PASS)],
     # 403bd959de38 skips GP PCIe save/stop/restore when apcie_sys_gp is auto-clock-gated (ACTUAL 4).
     't6041-sleep-apcie-auto-tests.py': [([], PASS),

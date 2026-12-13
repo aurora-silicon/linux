@@ -14,9 +14,11 @@
  * hardware-composited secure layer some Apple devices have.
  */
 #include <linux/jiffies.h>
+#include <linux/kobject.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/sysfs.h>
 #include <linux/workqueue.h>
 #include <linux/soc/apple/display.h>
 
@@ -47,8 +49,12 @@ static_assert(DCP_IND_STYLE_DOT == CAPTURE_PRIVACY_STYLE_DOT);
 static_assert(DCP_PRIVACY_CAMERA == CAPTURE_PRIVACY_CAMERA);
 static_assert(DCP_PRIVACY_HQ_MIC == CAPTURE_PRIVACY_MIC);
 static_assert(DCP_PRIVACY_RAW_MIC == CAPTURE_PRIVACY_MIC_RAW);
+static_assert(DCP_IND_MASK_CAMERA == CAPTURE_PRIVACY_CAMERA);
+static_assert(DCP_IND_MASK_MIC == (CAPTURE_PRIVACY_MIC | CAPTURE_PRIVACY_MIC_RAW));
 
 static void dcp_indicator_kick(struct work_struct *work);
+static void dcp_indicator_notify(struct work_struct *work);
+static enum dcp_ind_panel dcp_indicator_panel(const struct apple_dcp *dcp);
 
 /* Its funcs mark the kernel's own images; no userspace framebuffer has them. */
 static const struct drm_framebuffer_funcs dcp_indicator_fb_funcs = {
@@ -86,7 +92,9 @@ void dcp_indicator_init(struct apple_dcp *dcp)
 
 	spin_lock_init(&ci->lock);
 	mutex_init(&ci->build);
+	mutex_init(&ci->notify_lock);
 	INIT_WORK(&ci->kick, dcp_indicator_kick);
+	INIT_WORK(&ci->notify, dcp_indicator_notify);
 }
 
 int dcp_indicator_probe(struct apple_dcp *dcp)
@@ -125,6 +133,86 @@ static void dcp_indicator_drop_frames(struct dcp_camera_indicator *ci)
 	dcp_indicator_frame_put(presented);
 }
 
+static void dcp_indicator_publish(struct apple_dcp *dcp,
+				  const struct dcp_indicator_frame *frame)
+{
+	struct dcp_camera_indicator *ci = &dcp->camera_ind;
+	struct dcp_ind_visible vis = {};
+	unsigned long flags;
+	bool changed;
+
+	if (frame)
+		vis = dcp_ind_visible_from_frame(frame->shown.mask, frame->used_dot,
+						 dcp_indicator_panel(dcp),
+						 frame->geometry.scanout_y,
+						 frame->dst.x, frame->dst.y,
+						 frame->dst.w, frame->dst.h);
+	spin_lock_irqsave(&ci->lock, flags);
+	changed = !dcp_ind_visible_equal(ci->visible, vis);
+	if (changed)
+		ci->visible = vis;
+	spin_unlock_irqrestore(&ci->lock, flags);
+	if (changed)
+		schedule_work(&ci->notify);
+}
+
+static void dcp_indicator_notify(struct work_struct *work)
+{
+	struct dcp_camera_indicator *ci = container_of(work, struct dcp_camera_indicator, notify);
+	struct dcp_ind_visible vis;
+	char env_buf[96];
+	char *envp[2] = { env_buf, NULL };
+	unsigned long flags;
+
+	spin_lock_irqsave(&ci->lock, flags);
+	vis = ci->visible;
+	spin_unlock_irqrestore(&ci->lock, flags);
+
+	snprintf(env_buf, sizeof(env_buf), "CAPTURE_INDICATOR=%s %u %u %u %u %s",
+		 dcp_ind_visible_state_name(vis.state),
+		 vis.x, vis.y, vis.width, vis.height,
+		 dcp_ind_visible_style_name(vis.style));
+
+	guard(mutex)(&ci->notify_lock);
+	if (!ci->kdev)
+		return;
+	sysfs_notify(&ci->kdev->kobj, NULL, "capture_indicator");
+	kobject_uevent_env(&ci->kdev->kobj, KOBJ_CHANGE, envp);
+}
+
+void dcp_indicator_connector_register(struct apple_dcp *dcp, struct device *kdev)
+{
+	struct dcp_camera_indicator *ci = &dcp->camera_ind;
+
+	guard(mutex)(&ci->notify_lock);
+	ci->kdev = kdev;
+}
+
+void dcp_indicator_connector_unregister(struct apple_dcp *dcp)
+{
+	struct dcp_camera_indicator *ci = &dcp->camera_ind;
+
+	scoped_guard(mutex, &ci->notify_lock)
+		ci->kdev = NULL;
+	cancel_work_sync(&ci->notify);
+}
+
+ssize_t dcp_indicator_sysfs_show(struct apple_dcp *dcp, char *buf)
+{
+	struct dcp_camera_indicator *ci = &dcp->camera_ind;
+	struct dcp_ind_visible vis;
+	unsigned long flags;
+
+	spin_lock_irqsave(&ci->lock, flags);
+	vis = ci->visible;
+	spin_unlock_irqrestore(&ci->lock, flags);
+
+	return sysfs_emit(buf, "%s %u %u %u %u %s\n",
+			  dcp_ind_visible_state_name(vis.state),
+			  vis.x, vis.y, vis.width, vis.height,
+			  dcp_ind_visible_style_name(vis.style));
+}
+
 /*
  * From the DCP's component unbind, while the DCP and the drm_device are both
  * alive. The provider goes first, so the core asks nothing of a display that
@@ -144,8 +232,10 @@ void dcp_indicator_release(struct apple_dcp *dcp)
 	ci->bound = false;
 	ci->lit = false;
 	ci->want = (struct dcp_ind_presentation){};
+	ci->visible = (struct dcp_ind_visible){};
 	spin_unlock_irqrestore(&ci->lock, flags);
 	cancel_work_sync(&ci->kick);
+	cancel_work_sync(&ci->notify);
 	dcp_indicator_drop_frames(ci);
 }
 
@@ -279,6 +369,7 @@ dcp_indicator_draw(struct apple_dcp *dcp, struct dcp_ind_presentation shown,
 	}
 	frame->src = (struct dcp_rect){ .w = width, .h = height };
 	frame->dst = (struct dcp_rect){ .x = left, .y = top, .w = width, .h = height };
+	frame->used_dot = use_dot;
 	return frame;
 }
 
@@ -463,8 +554,10 @@ void dcp_indicator_swap_complete(struct apple_dcp *dcp, u32 swap_id, bool displa
 	ci->pending = NULL;
 	shown = dcp_indicator_frame_get(ci->presented);
 	spin_unlock_irqrestore(&ci->lock, flags);
-	if (displayed)
+	if (displayed) {
+		dcp_indicator_publish(dcp, shown);
 		dcp_indicator_presented(dcp, shown);
+	}
 	dcp_indicator_frame_put(shown);
 	dcp_indicator_frame_put(old);
 }
@@ -503,14 +596,19 @@ void dcp_indicator_swap_reset(struct apple_dcp *dcp)
 	spin_unlock_irqrestore(&ci->lock, flags);
 	dcp_indicator_frame_put(pending);
 	dcp_indicator_frame_put(presented);
+	dcp_indicator_publish(dcp, NULL);
 }
 
 /* H17: a completed present whose scanout snapshot holds @slot_fb in the indicator slot. */
 void dcp_indicator_swap_done(struct apple_dcp *dcp, struct drm_framebuffer *slot_fb)
 {
+	struct dcp_indicator_frame *frame;
+
 	if (!dcp->camera_ind.has_surf)
 		return;
-	dcp_indicator_presented(dcp, dcp_indicator_frame_of(slot_fb));
+	frame = dcp_indicator_frame_of(slot_fb);
+	dcp_indicator_publish(dcp, frame);
+	dcp_indicator_presented(dcp, frame);
 }
 
 /*
@@ -710,8 +808,10 @@ void dcp_indicator_crtc_lit(struct apple_dcp *dcp, bool lit)
 	spin_unlock_irqrestore(&ci->lock, flags);
 	if (!ci->cp_registered)
 		return;
-	if (lit)
+	if (lit) {
 		capture_privacy_output_ready(&ci->cp);
-	else
+	} else {
+		dcp_indicator_publish(dcp, NULL);
 		capture_privacy_output_lost(&ci->cp);
+	}
 }

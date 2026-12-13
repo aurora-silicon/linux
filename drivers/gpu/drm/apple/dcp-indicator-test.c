@@ -583,6 +583,58 @@ static void privacy_colour_matrix_cannot_hide_the_indicator(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, dcp_privacy_mask_survives(0, zero, &black[0][0], 256, 4));
 }
 
+static void indicator_visible_reports_state_rect_and_style(struct kunit *test)
+{
+	struct dcp_ind_visible off, cam_dot, mic_hq, mic_raw, both_pill, bar, cropped;
+
+	/* Off / empty mask or zero-size rect always collapses to off 0 0 0 0 none. */
+	off = dcp_ind_visible_from_frame(0, true, DCP_IND_PANEL_BASIC, 0, 1198, 26, 12, 12);
+	KUNIT_EXPECT_STREQ(test, dcp_ind_visible_state_name(off.state), "off");
+	KUNIT_EXPECT_STREQ(test, dcp_ind_visible_style_name(off.style), "none");
+	KUNIT_EXPECT_EQ(test, off.x, 0);
+	KUNIT_EXPECT_EQ(test, off.y, 0);
+	KUNIT_EXPECT_EQ(test, off.width, 0);
+	KUNIT_EXPECT_EQ(test, off.height, 0);
+	KUNIT_EXPECT_TRUE(test, dcp_ind_visible_equal(
+		off,
+		dcp_ind_visible_from_frame(DCP_IND_MASK_CAMERA, true, DCP_IND_PANEL_BASIC,
+					   0, 10, 10, 0, 12)));
+
+	/* Dot on basic panel (Neo) reports exact rect and style "dot". */
+	cam_dot = dcp_ind_visible_from_frame(DCP_IND_MASK_CAMERA, true, DCP_IND_PANEL_BASIC,
+					     0, 1198, 26, 12, 12);
+	KUNIT_EXPECT_STREQ(test, dcp_ind_visible_state_name(cam_dot.state), "camera");
+	KUNIT_EXPECT_STREQ(test, dcp_ind_visible_style_name(cam_dot.style), "dot");
+	KUNIT_EXPECT_EQ(test, cam_dot.x, 1198);
+	KUNIT_EXPECT_EQ(test, cam_dot.y, 26);
+	KUNIT_EXPECT_EQ(test, cam_dot.width, 12);
+	KUNIT_EXPECT_EQ(test, cam_dot.height, 12);
+
+	/* HQ mic and raw mic both map to "mic" and compare equal when rect/style match. */
+	mic_hq = dcp_ind_visible_from_frame(DCP_PRIVACY_HQ_MIC, false, DCP_IND_PANEL_NOTCH,
+					    0, 1280, 0, 320, 62);
+	mic_raw = dcp_ind_visible_from_frame(DCP_PRIVACY_RAW_MIC, false, DCP_IND_PANEL_NOTCH,
+					     0, 1280, 0, 320, 62);
+	KUNIT_EXPECT_STREQ(test, dcp_ind_visible_state_name(mic_hq.state), "mic");
+	KUNIT_EXPECT_STREQ(test, dcp_ind_visible_style_name(mic_hq.style), "outline");
+	KUNIT_EXPECT_TRUE(test, dcp_ind_visible_equal(mic_hq, mic_raw));
+
+	/* PROLED pill outline with camera + mic maps to "both" + "outline". */
+	both_pill = dcp_ind_visible_from_frame(DCP_IND_MASK_CAMERA | DCP_PRIVACY_HQ_MIC,
+					       false, DCP_IND_PANEL_PILL, 0, 1446, 9, 132, 78);
+	KUNIT_EXPECT_STREQ(test, dcp_ind_visible_state_name(both_pill.state), "both");
+	KUNIT_EXPECT_STREQ(test, dcp_ind_visible_style_name(both_pill.style), "outline");
+	KUNIT_EXPECT_FALSE(test, dcp_ind_visible_equal(both_pill, cam_dot));
+
+	/* Basic panel outline and cropped-notch outline both report style "bar". */
+	bar = dcp_ind_visible_from_frame(DCP_IND_MASK_CAMERA, false, DCP_IND_PANEL_BASIC,
+					 0, 1044, 0, 320, 3);
+	KUNIT_EXPECT_STREQ(test, dcp_ind_visible_style_name(bar.style), "bar");
+	cropped = dcp_ind_visible_from_frame(DCP_IND_MASK_CAMERA, false, DCP_IND_PANEL_NOTCH,
+					     64, 1280, 0, 320, 3);
+	KUNIT_EXPECT_STREQ(test, dcp_ind_visible_style_name(cropped.style), "bar");
+}
+
 static struct kunit_case indicator_cases[] = {
 	KUNIT_CASE(indicator_shape_per_panel_class),
 	KUNIT_CASE(indicator_image_matches_request),
@@ -609,6 +661,7 @@ static struct kunit_case indicator_cases[] = {
 	KUNIT_CASE(dot_position_hint_is_clamped),
 	KUNIT_CASE(indicator_image_carries_the_hint),
 	KUNIT_CASE(privacy_colour_matrix_cannot_hide_the_indicator),
+	KUNIT_CASE(indicator_visible_reports_state_rect_and_style),
 	{}
 };
 
