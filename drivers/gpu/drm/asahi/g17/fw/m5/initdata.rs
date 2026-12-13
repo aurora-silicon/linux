@@ -2279,12 +2279,38 @@ pub(crate) const M5_STATUS_CONFIG_LINK_WORD: usize = 0x774;
 
 pub(crate) const M5_STATUS_CONFIG_LINK_PTR: usize = 0x778;
 
-/// Fast host power-target words in the M5 status config (inside the unshifted
-/// `0x000..0x1dc` band across all M5 firmware layouts): enable flag, target in mW,
-/// and policy reason word.
+/// Fast host power-target words in the status config of the common-interface builds
+/// (`RootProfile::is_common26()`, inside their unshifted `0x000..0x1dc` band): enable flag,
+/// target in mW, and policy reason word.
 pub(crate) const M5_STATUS_CONFIG_POWER_TARGET_ENABLE: usize = 0x128;
 pub(crate) const M5_STATUS_CONFIG_POWER_TARGET_MW: usize = 0x12c;
 pub(crate) const M5_STATUS_CONFIG_POWER_TARGET_REASON: usize = 0x144;
+
+/// The same three words in the M5 Pro and Max (G17X) status config, 26A428 and 26B123 alike
+/// (`M5_26B123_STATUS_CONFIG_BANDS` leaves `0x000..0x5dc` in place). That object holds 0x28
+/// more bytes from about +0xec, so the block sits at +0x150; its +0x128 and +0x12c are other
+/// words, and the macOS driver for these GPUs never touches +0x144.
+pub(crate) const M5PRO_STATUS_CONFIG_POWER_TARGET_ENABLE: usize = 0x150;
+pub(crate) const M5PRO_STATUS_CONFIG_POWER_TARGET_MW: usize = 0x154;
+pub(crate) const M5PRO_STATUS_CONFIG_POWER_TARGET_REASON: usize = 0x16c;
+
+/// Status-config offsets of the power-target enable, target and reason words of an M5 graph:
+/// the common-interface layout when `common26`, else the M5 Pro/Max one.
+pub(crate) const fn m5_power_target_words(common26: bool) -> [usize; 3] {
+    if common26 {
+        [
+            M5_STATUS_CONFIG_POWER_TARGET_ENABLE,
+            M5_STATUS_CONFIG_POWER_TARGET_MW,
+            M5_STATUS_CONFIG_POWER_TARGET_REASON,
+        ]
+    } else {
+        [
+            M5PRO_STATUS_CONFIG_POWER_TARGET_ENABLE,
+            M5PRO_STATUS_CONFIG_POWER_TARGET_MW,
+            M5PRO_STATUS_CONFIG_POWER_TARGET_REASON,
+        ]
+    }
+}
 
 /// Submission-history period and slot count (two u64), its generation word and its per-slot
 /// bytes in the status config, at 26A428 offsets.

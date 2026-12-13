@@ -1106,6 +1106,12 @@ impl Firmware {
         let Ok(current) = self.init.m5_power_target() else {
             return false;
         };
+        // An unset target (0, as the M5 Pro/Max images ship it) is not one the firmware acts
+        // on: cap through Region C, as when the words are absent, unless a cap we published
+        // is still in force or its restore is owed.
+        if current == 0 && !self.power_target.engaged() {
+            return false;
+        }
         if let Some((target_mw, reason)) = self.power_target.apply(cap_mw, current) {
             if self.init.publish_m5_power_target(target_mw, reason).is_err() {
                 self.power_target.publish_failed();

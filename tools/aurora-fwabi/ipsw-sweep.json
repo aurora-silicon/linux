@@ -1143,6 +1143,14 @@
    "builds": [],
    "file": "drivers/accel/ane/ane_fw_platform.c",
    "kind": "ane-pin",
+   "name": "ane_t6050_text_pin_26c5035",
+   "value": "d166db76147c79da72934851f0d46a32064fbebab99cd135286eca4866a2fbaf",
+   "verdict": "LOADED-NOSHAPE"
+  },
+  {
+   "builds": [],
+   "file": "drivers/accel/ane/ane_fw_platform.c",
+   "kind": "ane-pin",
    "name": "ane_t6050_text_pin_27_0",
    "value": "93ae3a371caa93f2a9268c5bfd94baa99d8dd59cbec999e2d1a220d0ee438b8f",
    "verdict": "LOADED-NOSHAPE"

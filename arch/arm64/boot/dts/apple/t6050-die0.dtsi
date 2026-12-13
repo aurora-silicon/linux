@@ -111,6 +111,7 @@
 		smc_hwmon: hwmon {
 			compatible = "apple,smc-hwmon";
 			apple,discover-temperatures;
+			apple,thermal-pressure-key = "mTPL";
 			/* macsmc_soc_die: the SoC hotspot the SMC computes (TCMb, 47.8 C at idle) */
 			apple,soc-die-keys = "TCMb";
 		};

@@ -3971,7 +3971,8 @@ static bool apple_t6030_msi_slice_valid(u32 base, u32 count, u32 aic_irq,
 	       count == 32 && aic_irq == aic_base + base;
 }
 
-/* One bit per 32-vector slice of T8122's shared MSI window: no two bridges share one. */
+/* Each die has a separate window of 256 vectors in 32-vector slices. */
+#define APPLE_PCIEC_SLICES_PER_DIE (256 / 32)
 static DEFINE_MUTEX(apple_t8122_msi_lock);
 static unsigned long apple_t8122_msi_claimed;
 
@@ -3982,9 +3983,9 @@ static void apple_t8122_msi_release(void *data)
 	mutex_unlock(&apple_t8122_msi_lock);
 }
 
-static int apple_t8122_msi_claim(struct apple_pcie *pcie, u32 base)
+static int apple_t8122_msi_claim(struct apple_pcie *pcie, u32 base, u32 die)
 {
-	unsigned long slice = base / 32;
+	unsigned long slice = die * APPLE_PCIEC_SLICES_PER_DIE + base / 32;
 	bool taken;
 
 	mutex_lock(&apple_t8122_msi_lock);
@@ -4077,15 +4078,25 @@ static int apple_msi_init(struct apple_pcie *pcie)
 	} else if (pcie->hw == &t8122_pciec_hw || pcie->hw == &t6040_pciec_hw) {
 		struct resource ecam;
 		u32 expected_base, aic_base;
-		int irq_idx;
+		int irq_idx, port_die = -1;
 
 		if (of_address_to_resource(to_of_node(fwnode), 0, &ecam))
 			goto invalid_slice;
+		if (args.args_count == 4 && pcie->hw == &t8122_pciec_hw) {
+			struct of_phandle_args port;
+
+			/* The same vector numbers can be used on different dies. */
+			if (of_irq_parse_one(to_of_node(fwnode), 0, &port))
+				goto invalid_slice;
+			if (port.np == args.np && port.args_count == 4 && !port.args[0] &&
+			    port.args[1] < BITS_PER_LONG / APPLE_PCIEC_SLICES_PER_DIE)
+				port_die = port.args[1];
+			of_node_put(port.np);
+		}
 		irq_idx = apple_pciec_msi_irq_index(args.args_count,
 						    args.args[0], args.args[1],
 						    args.args[2], args.args[3],
-						    IRQ_TYPE_EDGE_RISING,
-						    pcie->hw == &t8122_pciec_hw);
+						    IRQ_TYPE_EDGE_RISING, port_die);
 		if (irq_idx < 0)
 			goto invalid_slice;
 		/* These ECAM apertures identify the ADT bridges of each SoC. */
@@ -4139,7 +4150,8 @@ static int apple_msi_init(struct apple_pcie *pcie)
 			if (ret < 0)
 				goto invalid_slice;
 			aic_base = ret;
-			ret = apple_t8122_msi_claim(pcie, expected_base);
+			ret = apple_t8122_msi_claim(pcie, expected_base,
+						    irq_idx == 2 ? port_die : 0);
 			if (ret) {
 				of_node_put(args.np);
 				return ret;	/* -EBUSY, logged by the claim */
@@ -5835,13 +5847,14 @@ static void apple_pcie_neo_sleep_probe(struct platform_device *pdev, struct appl
 	INIT_WORK(&pcie->neo_recover_work, apple_pcie_neo_recover_work);
 	INIT_WORK(&pcie->neo_radio_work, apple_pcie_neo_radio_work);
 	init_completion(&pcie->neo_noirq_done);
-	apple_piodma_bootstrap_set_recover(pcie->piodma_supplier, apple_pcie_neo_recover, pcie);
 	pcie->neo_pm_nb.notifier_call = apple_pcie_neo_pm_notify;
 	ret = register_pm_notifier(&pcie->neo_pm_nb);
 	if (ret) {
+		pcie->neo_pm_nb.notifier_call = NULL;
 		pcie->neo_cold = NULL;
 		return;
 	}
+	apple_piodma_bootstrap_set_recover(pcie->piodma_supplier, apple_pcie_neo_recover, pcie);
 	/* The radio work outlives resume_noirq; nothing that doesn't depend on it waits. */
 	device_enable_async_suspend(dev);
 	dev_dbg(dev, "deep sleep: radios stay powered, link stopped and retrained\n");
@@ -8098,6 +8111,43 @@ out_np:
 }
 EXPORT_SYMBOL_GPL(apple_pcie_tunnel_prepare);
 
+/*
+ * Quiesce sleep-recovery notifiers, bootstrap callbacks, and deferred works
+ * before tearing down the PCI hierarchy or holding ports for shutdown.
+ *
+ * neo_radio_work must be disabled before neo_recover_work because
+ * neo_radio_work queues neo_recover_work on failure while neo_recover_work
+ * flushes neo_radio_work.
+ */
+static void apple_pcie_quiesce_sleep(struct apple_pcie *pcie, bool unregister_pm)
+{
+	int i;
+
+	if (pcie->neo_cold) {
+		apple_piodma_bootstrap_set_recover(pcie->piodma_supplier, NULL, NULL);
+		if (unregister_pm && pcie->neo_pm_nb.notifier_call) {
+			unregister_pm_notifier(&pcie->neo_pm_nb);
+			pcie->neo_pm_nb.notifier_call = NULL;
+		}
+		disable_work_sync(&pcie->neo_radio_work);
+		disable_work_sync(&pcie->neo_recover_work);
+		if (unregister_pm) {
+			for (i = 0; i < ARRAY_SIZE(pcie->neo_fn_state); i++) {
+				kfree(pcie->neo_fn_state[i]);
+				pcie->neo_fn_state[i] = NULL;
+			}
+			pcie->neo_cold = NULL;
+		}
+	}
+
+	if (unregister_pm && pcie->t6050_pm_nb.notifier_call) {
+		unregister_pm_notifier(&pcie->t6050_pm_nb);
+		pcie->t6050_pm_nb.notifier_call = NULL;
+	}
+	if (pcie->t6050_port)
+		disable_work_sync(&pcie->t6050_unpark_work);
+}
+
 static void apple_pcie_remove(struct platform_device *pdev)
 {
 	struct pci_host_bridge *bridge = platform_get_drvdata(pdev);
@@ -8110,6 +8160,7 @@ static void apple_pcie_remove(struct platform_device *pdev)
 	 * surprise-removal path.  In particular, this keeps NVMe teardown from
 	 * issuing MMIO to the dead tunneled aperture and wedging the SoC.
 	 */
+	apple_pcie_quiesce_sleep(pcie, true);
 	WRITE_ONCE(pcie->hib_l1ss_closing, true);
 	cancel_work_sync(&pcie->hib_l1ss_work);
 	if (!pcie->bus_stopped && pcie->hw->tunneled)
@@ -8157,9 +8208,8 @@ static void apple_pcie_shutdown(struct platform_device *pdev)
 	struct pci_dev *rp;
 	u32 value;
 
-	/* A parked port's return after a wake: over, or never started, before the ports are held */
-	if (pcie->t6050_port)
-		cancel_work_sync(&pcie->t6050_unpark_work);
+	/* Deferred sleep-recovery works must stop before ports are held for restart. */
+	apple_pcie_quiesce_sleep(pcie, false);
 	if (!pcie->hw->adopt_link)
 		return;
 	mutex_lock(&pcie->lock);
@@ -11403,3 +11453,7 @@ module_platform_driver(apple_pcie_driver);
 
 MODULE_DESCRIPTION("Apple PCIe host bridge driver");
 MODULE_LICENSE("GPL v2");
+
+#if IS_ENABLED(CONFIG_PCIE_APPLE_KUNIT_TEST)
+#include "pcie-apple-test.c"
+#endif

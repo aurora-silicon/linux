@@ -3330,6 +3330,11 @@ static int apple_pmp_report_set_state(struct apple_pmp_report *rep, u32 id,
 		spin_unlock_irqrestore(&rep->lock, flags);
 		return -EBUSY;
 	}
+	if (!enable && rep->start && !rep->start->ready &&
+	    (rep->start->seed & bit_val)) {
+		spin_unlock_irqrestore(&rep->lock, flags);
+		return -EBUSY;
+	}
 	rep->known |= bit_val;
 	if (enable)
 		rep->shadow |= bit_val;
@@ -3761,13 +3766,22 @@ static struct apple_pmp_report *apple_pmp_report_of_entry(const struct device_no
  * @entry: the report entry's node
  * @enable: make the request, or withdraw it
  *
- * For a driver that switches its device's power itself around a system sleep. The
- * PMP may use a device whose request is set, so that driver withdraws the request
- * before its power goes and makes it again after its power is back. A withdrawn
- * request isn't replayed after the PMP restarts.
+ * For a driver that manages a device's PMP request around system sleep or
+ * runtime idle, including an ``apple,always-on`` entry once any halted PMP
+ * start has completed. The PMP may use a device whose request is set, so the
+ * driver withdraws the request while its device is powered down or idle and
+ * makes it again before use.
  *
- * Return: 0, also with no report bound or the PMP not running, or the error from
- * waiting for its acknowledgment.
+ * Withdrawing a start-seed (``apple,always-on``) entry before a halted PMP
+ * reaches ready fails with -EBUSY so the seed stays intact until startup
+ * finishes. A withdrawn request stays cleared in the report shadow and is not
+ * replayed when the PMP restarts (system resume or cold hibernation restore);
+ * callers that require the request across sleep or hibernation restore must
+ * make it again before suspend or freeze.
+ *
+ * Return: 0, also with no report bound or the PMP not running, -EBUSY if the
+ * entry is reserved or belongs to a pending halted-PMP start seed, or the
+ * error from updating or waiting for acknowledgment.
  */
 int apple_pmp_report_entry_request(const struct device_node *entry, bool enable)
 {

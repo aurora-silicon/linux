@@ -284,13 +284,11 @@ const fn binding_wire_generation(incarnation: u64) -> u8 {
     }
 }
 
-/// Upper word of an application TTBAT slot. M4 exposes firmware upper mappings only in
-/// context 0; the existing G15 handoff shares them with user contexts.
-const fn application_ttb1(root: u64, asid: usize, map_kernel_to_user: bool) -> u64 {
-    if map_kernel_to_user {
-        root | TTBR_VALID | (asid as u64) << TTBR_ASID_SHIFT
-    } else {
-        0
+/// Upper word of an application TTBAT slot naming the upper `root`, if there is one.
+const fn application_ttb1(root: Option<PhysicalAddr>, asid: usize) -> u64 {
+    match root {
+        Some(root) => tagged_root(root, asid),
+        None => 0,
     }
 }
 
@@ -2428,6 +2426,11 @@ struct UatShared {
     /// Kernel root of the secondary firmware instance, if there is one.
     secondary_ttb1: Option<PhysicalAddr>,
     map_kernel_to_user: bool,
+    /// Empty upper root of the application contexts of an adopted M4 handoff, which exposes the
+    /// firmware upper root only in context 0. With no upper root at all, soft faults do not
+    /// drop a shader access to an upper address, and the firmware never finishes recovering
+    /// from a write there.
+    user_upper: Option<UatPageTable>,
     handoff_rgn: UatRegion,
     ttbs_rgn: UatRegion,
     clean_poc: bool,
@@ -2435,6 +2438,14 @@ struct UatShared {
 }
 
 impl UatShared {
+    /// Upper root of the application contexts.
+    fn application_upper(&self) -> Option<PhysicalAddr> {
+        if self.map_kernel_to_user {
+            return Some(self.kernel_ttb1);
+        }
+        self.user_upper.as_ref().map(UatPageTable::ttb)
+    }
+
     /// Context fences with every held context waiting indefinitely.
     fn effective_fences(&self) -> [u64; UAT_NUM_CTX] {
         let mut fences = self.context_fences;
@@ -2529,7 +2540,7 @@ unsafe impl Send for UatShared {}
 #[pin_data]
 struct UatInner {
     firmware: UatFirmware,
-    /// The stopped J713 handoff: bounded full-barrier PPL and upper words zero in users.
+    /// The stopped J713 handoff: bounded full-barrier PPL and no firmware upper root in users.
     m4_adopted: bool,
     /// An uncertain mapping/root is retained; future M4 allocation and publication fail.
     failed: AtomicBool,
@@ -4256,7 +4267,8 @@ impl Uat {
 
     /// Creates the same owned-RAM adopted UAT, choosing whether application contexts also
     /// name the firmware upper root. M4 qualifies only context 0 for firmware-upper access;
-    /// its application TTBAT upper words stay zero. G15 preserves its existing shared upper.
+    /// its application contexts name an empty upper root. G15 preserves its existing shared
+    /// upper.
     #[cfg(CONFIG_DRM_ASAHI_G16)]
     pub(crate) fn new_adopted_with_user_upper(
         dev: &driver::AsahiDrmDevice,
@@ -4296,6 +4308,16 @@ impl Uat {
         // address, and the region is at least large enough per the check above.
         let handoff = unsafe { &handoff_rgn.map.ptr().cast::<Handoff>().as_ref().unwrap() };
 
+        // Only the M4 backend gives its contexts the empty root: the M3 runtime, whose regions
+        // may be reserved RAM, has not been tested with one.
+        let user_upper = if map_kernel_to_user || reserved_ram {
+            None
+        } else {
+            let mut root = UatPageTable::new(geometry.ias, geometry.oas)?;
+            root.enable_clean_poc()?;
+            Some(root)
+        };
+
         let inner = Arc::pin_init(
             try_pin_init!(UatInner {
                 firmware: UatFirmware::Handoff,
@@ -4325,6 +4347,7 @@ impl Uat {
                         owned_user_roots: [0; UAT_NUM_CTX],
                         secondary_ttb1: None,
                         map_kernel_to_user,
+                        user_upper,
                         handoff_rgn,
                         ttbs_rgn,
                         clean_poc: true,
@@ -4573,8 +4596,7 @@ impl Uat {
                     previous
                 };
 
-                let ttb1 =
-                    application_ttb1(uat_inner.kernel_ttb1, idx, uat_inner.map_kernel_to_user);
+                let ttb1 = application_ttb1(uat_inner.application_upper(), idx);
 
                 let ttbs = uat_inner.ttbs();
                 if uat_inner.handoff().current_slot() == Some(idx as u32) {
@@ -4629,8 +4651,14 @@ impl Uat {
             return Err(EIO);
         }
         for (index, table) in ttbs.iter().enumerate().skip(UAT_USER_CTX_START) {
-            if table.ttb0.load(Ordering::Acquire) != inner.owned_user_roots[index]
-                || table.ttb1.load(Ordering::Acquire) != 0
+            let lower = inner.owned_user_roots[index];
+            let upper = if lower == 0 {
+                0
+            } else {
+                application_ttb1(inner.application_upper(), index)
+            };
+            if table.ttb0.load(Ordering::Acquire) != lower
+                || table.ttb1.load(Ordering::Acquire) != upper
             {
                 return Err(EIO);
             }
@@ -5196,6 +5224,7 @@ impl Uat {
                         owned_user_roots: [0; UAT_NUM_CTX],
                         secondary_ttb1: None,
                         map_kernel_to_user: false,
+                        user_upper: None,
                         handoff_rgn,
                         ttbs_rgn,
                         clean_poc: shared_quirks.clean_tables,
