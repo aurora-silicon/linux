@@ -19,7 +19,28 @@ struct nvkm_bios;
 #define NVBIOS_VIN_CAL_TYPE_V10		0x00
 #define NVBIOS_VIN_CAL_TYPE_V20		0x01
 
+#define NVBIOS_VIN_ID_SYS		0x00
+#define NVBIOS_VIN_ID_LTC		0x01
+#define NVBIOS_VIN_ID_XBAR		0x02
+#define NVBIOS_VIN_ID_GPC0		0x03
+#define NVBIOS_VIN_ID_GPC1		0x04
+#define NVBIOS_VIN_ID_GPC2		0x05
+#define NVBIOS_VIN_ID_GPC3		0x06
+#define NVBIOS_VIN_ID_GPC4		0x07
+#define NVBIOS_VIN_ID_GPC5		0x08
+#define NVBIOS_VIN_ID_SRAM		0x0a
 #define NVBIOS_VIN_ID_UNDEFINED		0xff
+
+#define NVBIOS_VIN_GP10X_CAL_REV_REG	0x02164cU
+#define NVBIOS_VIN_GP10X_CAL_REV_MASK	0x00000003U
+#define NVBIOS_VIN_GP10X_CAL_GPC0_REG	0x021650U
+#define NVBIOS_VIN_GP10X_CAL_GPC1_REG	0x021654U
+#define NVBIOS_VIN_GP10X_CAL_GPC2_REG	0x021658U
+#define NVBIOS_VIN_GP10X_CAL_GPC3_REG	0x02165cU
+#define NVBIOS_VIN_GP10X_CAL_GPC4_REG	0x021660U
+#define NVBIOS_VIN_GP10X_CAL_GPC5_REG	0x021664U
+#define NVBIOS_VIN_GP10X_CAL_SHARED_REG	0x021668U
+#define NVBIOS_VIN_GP10X_CAL_SRAM_REG	0x02166cU
 
 #define NVBIOS_NAFLL_VSELECT_LOGIC	0x00
 #define NVBIOS_NAFLL_VSELECT_MIN	0x01
@@ -91,6 +112,9 @@ struct nvbios_vin_v10_map {
 	struct nvbios_vin_v10_record entries[NVBIOS_VIN_MAX_ENTRIES];
 };
 
+int nvbios_vin_gp10x_reg(u8 id, u32 *addr);
+int nvbios_vin_decode_gp10x_v10(u8 id, u8 revision, u32 gpc0_raw, u32 delta_raw,
+				struct nvbios_vin_v10_record *rec);
 int nvbios_vin_bind_v10(const struct nvbios_vin_table *vin,
 			const struct nvbios_vin_v10_record *records, unsigned int count,
 			struct nvbios_vin_v10_map *map);

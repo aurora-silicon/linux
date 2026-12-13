@@ -236,7 +236,11 @@ ASAHI_TESTS = {
                                  'no-shared-mask', 'wrong-domain',
                                  'wrong-lut-index', 'duplicate-id',
                                  'allow-zero-mdiv',
-                                 'skip-disabled-vin-ref'), out()),
+                                 'skip-disabled-vin-ref',
+                                 'vin-fuse-allones', 'vin-delta-allones',
+                                 'vin-sram-width', 'vin-slope-frac',
+                                 'vin-icpt-sign', 'vin-slope-sign',
+                                 'vin-icpt-underflow', 'vin-slope-underflow'), out()),
     'nouveau-falcon-oneinit-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-pmc-enable',
                                    'drop-reset-pmc-check',

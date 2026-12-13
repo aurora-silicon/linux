@@ -169,6 +169,130 @@ nvbios_vin_parse(struct nvkm_bios *bios, struct nvbios_vin_table *vin)
 }
 
 /*
+ * Map a GP10x VIN device ID to its BAR0 calibration fuse register.
+ * GPC0 holds the base slope/intercept; other active IDs hold signed deltas.
+ */
+int
+nvbios_vin_gp10x_reg(u8 id, u32 *addr)
+{
+	if (!addr)
+		return -EINVAL;
+	*addr = 0;
+
+	switch (id) {
+	case NVBIOS_VIN_ID_SYS:
+	case NVBIOS_VIN_ID_LTC:
+	case NVBIOS_VIN_ID_XBAR:
+		*addr = NVBIOS_VIN_GP10X_CAL_SHARED_REG;
+		return 0;
+	case NVBIOS_VIN_ID_GPC0:
+		*addr = NVBIOS_VIN_GP10X_CAL_GPC0_REG;
+		return 0;
+	case NVBIOS_VIN_ID_GPC1:
+		*addr = NVBIOS_VIN_GP10X_CAL_GPC1_REG;
+		return 0;
+	case NVBIOS_VIN_ID_GPC2:
+		*addr = NVBIOS_VIN_GP10X_CAL_GPC2_REG;
+		return 0;
+	case NVBIOS_VIN_ID_GPC3:
+		*addr = NVBIOS_VIN_GP10X_CAL_GPC3_REG;
+		return 0;
+	case NVBIOS_VIN_ID_GPC4:
+		*addr = NVBIOS_VIN_GP10X_CAL_GPC4_REG;
+		return 0;
+	case NVBIOS_VIN_ID_GPC5:
+		*addr = NVBIOS_VIN_GP10X_CAL_GPC5_REG;
+		return 0;
+	case NVBIOS_VIN_ID_SRAM:
+		*addr = NVBIOS_VIN_GP10X_CAL_SRAM_REG;
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+/*
+ * Decode GP10x V10 VIN calibration fuses into microvolts per code and
+ * microvolts. GPC0 carries U12.2 intercept and U4.10 slope; delta fuses
+ * carry a signed 8.2 (or 9.1 for SRAM) intercept delta and signed 1.10
+ * slope delta relative to GPC0.
+ */
+int
+nvbios_vin_decode_gp10x_v10(u8 id, u8 revision, u32 gpc0_raw, u32 delta_raw,
+			    struct nvbios_vin_v10_record *rec)
+{
+	u32 reg, gpc0_icpt_q2, gpc0_slope_q10;
+	u32 icpt_uv, slope_uv;
+
+	if (!rec)
+		return -EINVAL;
+	memset(rec, 0, sizeof(*rec));
+
+	if (nvbios_vin_gp10x_reg(id, &reg))
+		return -EINVAL;
+	if (!gpc0_raw || gpc0_raw == ~0U)
+		return -EINVAL;
+
+	gpc0_icpt_q2 = (((gpc0_raw >> 16) & 0xfffU) << 2) |
+		       ((gpc0_raw >> 14) & 0x3U);
+	gpc0_slope_q10 = (((gpc0_raw >> 10) & 0xfU) << 10) |
+			 (gpc0_raw & 0x3ffU);
+	icpt_uv = (gpc0_icpt_q2 * 1000U) >> 2;
+	slope_uv = (gpc0_slope_q10 * 1000U) >> 10;
+	if (!slope_uv)
+		return -EINVAL;
+
+	if (id != NVBIOS_VIN_ID_GPC0) {
+		u32 d_icpt_uv, d_slope_q10, d_slope_uv;
+		bool icpt_neg, slope_neg;
+
+		if (delta_raw == ~0U)
+			return -EINVAL;
+
+		icpt_neg = !!(delta_raw & BIT(22));
+		slope_neg = !!(delta_raw & BIT(11));
+
+		if (id == NVBIOS_VIN_ID_SRAM) {
+			u32 d_icpt_q1 = (((delta_raw >> 13) & 0x1ffU) << 1) |
+					((delta_raw >> 12) & 0x1U);
+
+			d_icpt_uv = (d_icpt_q1 * 1000U) >> 1;
+		} else {
+			u32 d_icpt_q2 = (((delta_raw >> 14) & 0xffU) << 2) |
+					((delta_raw >> 12) & 0x3U);
+
+			d_icpt_uv = (d_icpt_q2 * 1000U) >> 2;
+		}
+
+		d_slope_q10 = (((delta_raw >> 10) & 0x1U) << 10) |
+			      (delta_raw & 0x3ffU);
+		d_slope_uv = (d_slope_q10 * 1000U) >> 10;
+
+		if (icpt_neg) {
+			if (d_icpt_uv > icpt_uv)
+				return -EINVAL;
+			icpt_uv -= d_icpt_uv;
+		} else {
+			icpt_uv += d_icpt_uv;
+		}
+
+		if (slope_neg) {
+			if (d_slope_uv >= slope_uv)
+				return -EINVAL;
+			slope_uv -= d_slope_uv;
+		} else {
+			slope_uv += d_slope_uv;
+		}
+	}
+
+	rec->id = id;
+	rec->revision = revision;
+	rec->slope_uv = slope_uv;
+	rec->intercept_uv = icpt_uv;
+	return 0;
+}
+
+/*
  * Pair decoded V10 calibration with the active VIN descriptors. The fuse
  * reader supplies device IDs, while FLLs refer to descriptor indices.
  * Require a complete set from the revision described by the VBIOS.
