@@ -221,6 +221,20 @@ static const struct apple_cio_hw apple_cio_t8103_hw = {
 };
 
 /*
+ * T6000/T6001/T6002 (M1 Pro/Max/Ultra): the T8103 router, whose two DP IN
+ * streams share one link rate, see apple_dpin_m1_shared_rate.
+ */
+static const struct apple_cio_hw apple_cio_t6000_hw = {
+	.sleep_removes_domains = true,
+	.restart_on_wake = true,
+	.phy_shared_with_dwc3 = true,
+	.psd_power_cycle = true,
+	.stop_at_reboot = true,
+	.sleep_router_on_stop = true,
+	.dp = &apple_dpin_m1_shared_rate,
+};
+
+/*
  * T8112 (M2) shares the T8103 ACIO register layout and DP IN policy, while
  * deep sleep removes the CIO power domains and shares the ATC PHY with DWC3.
  * Tear down a connected router before tasks freeze (ahead of DWC3's PM
@@ -1127,6 +1141,23 @@ bool apple_dp_tunnel_binding_live(void *data)
 	       apple_dpin_token_access(&c->tokens, binding->generation);
 }
 EXPORT_SYMBOL_GPL(apple_dp_tunnel_binding_live);
+
+/*
+ * The binding's revocation (apple_dpin_release_binding()) takes the same
+ * lock, so it comes before @call, which then does not run, or after it.
+ */
+int apple_dp_tunnel_binding_call(void *data, int (*call)(void *arg), void *arg)
+{
+	const struct apple_dpin_binding *binding = data;
+	struct apple_dpin_ctx *c = binding->ctx;
+
+	guard(mutex)(&c->lock);
+	if (!c->state.alive ||
+	    !apple_dpin_token_access(&c->tokens, binding->generation))
+		return -ESTALE;
+	return call(arg);
+}
+EXPORT_SYMBOL_GPL(apple_dp_tunnel_binding_call);
 
 static bool apple_dpin_provider_get(void *data)
 {
@@ -4450,7 +4481,7 @@ static void apple_cio_link_lost_work(struct work_struct *work)
 	u64 activity = 0;
 	bool notify = false;
 
-	scoped_guard(mutex, &acio->lock) {
+	scoped_cond_guard(mutex_try, goto retry, &acio->lock) {
 		if (acio->removing || !acio->current_cable_info ||
 		    !acio->target_cable_info ||
 		    acio->sleep_phase != APPLE_CIO_SLEEP_OPEN ||
@@ -4500,6 +4531,16 @@ static void apple_cio_link_lost_work(struct work_struct *work)
 	/* CD321x may tear down the NHI: never notify under either driver lock. */
 	if (notify)
 		typec_thunderbolt_switch_notify(acio->tbt_switch);
+	return;
+
+retry:
+	/*
+	 * Port stop can hold lock while PCI removes a tunneled device.
+	 * Do not tie up a freezable worker or delay a newer link event.
+	 * The next check revalidates the cable and port generation.
+	 */
+	queue_delayed_work(system_freezable_wq, &acio->link_lost_work,
+			   msecs_to_jiffies(APPLE_CIO_LINK_LOST_MS));
 }
 
 static void apple_cio_resume_link_work(struct work_struct *work)
@@ -5471,6 +5512,24 @@ static int apple_cio_pcie_notify(struct notifier_block *nb,
 }
 
 /*
+ * Stop and forbid all asynchronous port workers before acquiring @acio->lock
+ * for final teardown. @sleep_dp_undo_work runs apple_cio_sleep_teardown()
+ * outside @acio->lock and queues @sleep_restart_work, so it must drain first.
+ * @pcie_tunnel_work notifies @tbt_switch, which calls back into .set under
+ * @acio->lock, so it must drain before @acio->lock is held across
+ * apple_cio_stop().
+ */
+static void apple_cio_quiesce_works(struct apple_cio *acio)
+{
+	disable_work_sync(&acio->sleep_dp_undo_work);
+	disable_delayed_work_sync(&acio->sleep_restart_work);
+	disable_delayed_work_sync(&acio->resume_link_work);
+	disable_delayed_work_sync(&acio->link_lost_work);
+	/* The worker can notify this switch; stop current and future enqueues. */
+	disable_delayed_work_sync(&acio->pcie_tunnel_work);
+}
+
+/*
  * A reboot or power-off shuts the PCIe-C host and the router's and the
  * tunnel's DARTs down before this device, with the router still running
  * over them. Stop a started router first, as the port driver does for an
@@ -5483,8 +5542,13 @@ static int apple_cio_reboot_notify(struct notifier_block *nb, unsigned long acti
 {
 	struct apple_cio *acio = container_of(nb, struct apple_cio, reboot_notifier);
 
+	scoped_guard(mutex, &acio->lock) {
+		acio->removing = true;
+		acio->link_lost_restart = false;
+		acio->link_lost_recheck = false;
+	}
+	apple_cio_quiesce_works(acio);
 	guard(mutex)(&acio->lock);
-	acio->removing = true;
 	if (acio->current_cable_info)
 		apple_cio_stop(acio, APPLE_CIO_AWAKE_HOLD);
 	return NOTIFY_DONE;
@@ -5822,10 +5886,7 @@ static void apple_cio_shutdown(struct platform_device *pdev)
 		acio->link_lost_restart = false;
 		acio->link_lost_recheck = false;
 	}
-	disable_delayed_work_sync(&acio->sleep_restart_work);
-	disable_delayed_work_sync(&acio->resume_link_work);
-	disable_delayed_work_sync(&acio->link_lost_work);
-	disable_delayed_work_sync(&acio->pcie_tunnel_work);
+	apple_cio_quiesce_works(acio);
 	guard(mutex)(&acio->lock);
 	acio->target_cable_info = 0;
 	apple_cio_stop(acio, APPLE_CIO_AWAKE_HOLD);
@@ -5850,13 +5911,7 @@ static void apple_cio_remove(struct platform_device *pdev)
 		unregister_pm_notifier(&acio->pm_notifier_s2idle);
 	unregister_pm_notifier(&acio->pm_notifier_check);
 	unregister_pm_notifier(&acio->pm_notifier);
-	disable_work_sync(&acio->sleep_dp_undo_work);
-	disable_delayed_work_sync(&acio->sleep_restart_work);
-
-	disable_delayed_work_sync(&acio->resume_link_work);
-	disable_delayed_work_sync(&acio->link_lost_work);
-	/* The worker can notify this switch; stop current and future enqueues. */
-	disable_delayed_work_sync(&acio->pcie_tunnel_work);
+	apple_cio_quiesce_works(acio);
 	/* A set may hold the switch read lock while waiting for acio->lock. */
 	typec_thunderbolt_switch_unregister(acio->tbt_switch);
 	guard(mutex)(&acio->lock);
@@ -5900,6 +5955,10 @@ static const struct of_device_id apple_acio_match[] = {
 	{
 		.compatible = "apple,t6020-usb4-acio",
 		.data = &apple_cio_t6020_hw,
+	},
+	{
+		.compatible = "apple,t6000-usb4-acio",
+		.data = &apple_cio_t6000_hw,
 	},
 	{
 		.compatible = "apple,t8103-usb4-acio",

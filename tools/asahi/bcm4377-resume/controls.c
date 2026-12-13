@@ -460,13 +460,26 @@ int main(int argc,char **argv) {
 		assert(wake_irq_calls == 2 && !b.wake_armed && pci_save_calls == 1);
 		break;
 	case 68:
+		/* A failed PCI save must undo the wake IRQ and HCI suspend. */
+		hw = bcm4377_hw_variants[BCM4388];
+		fixture_wakeup = true;
+		pci_save_error = -ENOMEM;
+		assert(bcm4377_suspend(&dev) == -ENOMEM);
+		assert(!pci.state_saved && !b.wake_armed && !b.setup_retry_blocked);
+		assert(wake_irq_calls == 1 && wake_irq_disarms == 1 && hci_resumes == 1);
+		assert(!b.resume_powered && !quiesces && !unquiesces);
+		pci_save_error = 0;
+		resume_cycle(&dev);
+		assert(wake_irq_calls == 2 && wake_irq_disarms == 2 && hci_resumes == 2);
+		break;
+	case 69:
 		resume_cycle(&dev);
 		reset_error = -EIO;
 		rfkill_on_reset_failure = true;
 		recover(&b);
 		assert(reset_count == 1 && !(h.flags & HCI_UP));
 		break;
-	case 69:
+	case 70:
 		resume_cycle(&dev);
 		/* Suspend invalidates the epoch before waiting for the failed reset. */
 		reset_error = -EIO;

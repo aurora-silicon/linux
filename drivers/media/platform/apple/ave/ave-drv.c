@@ -160,6 +160,31 @@ const struct ave_variant ave_t8112 = {
 };
 
 /*
+ * The M2 Max (T6021) and M2 Ultra (T6022) run distinct builds of
+ * 6070.11.1. Both use boot device ID 20 and device type 17 and require
+ * a 64 KiB DMA buffer for the Config command. The H14C TEXT CRC
+ * identifies the M2 Max build.
+ */
+static const struct ave_variant ave_t6021 = {
+	.regs = &ave_coproc_6070,
+	.fw_text_size = 0xf0000,
+	.fw_data_size = 0x134000,
+	.boot_device_id = 20,
+	.device_type = 17,
+	.lfs_ref_scale = 1,
+	.text_crc = AVE_FW_TEXT_CRC_T6021_6070,
+	.boot_arg_value = 0x10000,
+	.timebase_multiplier = 1,
+	.text_link_cell = 0x423c,
+	.mbox_idle = 0x38,
+	.restore_data_first = true,
+
+	.map_power_control = true,
+	.boot_qualified = true,
+	.config_shared = true,
+};
+
+/*
  * The M2 Ultra (T6022, J475d, macOS 13.5): dual-die M2 with four encoders
  * sharing one 0xf0000 TEXT (CRC c74f7bcc with link cell 0x423c zeroed) and
  * per-encoder 0x134000 DATA. Registers and boot parameters are T8112's with
@@ -394,7 +419,11 @@ const struct ave_variant ave_t8132 = {
 	.next_build = &ave_t8132_25g83,
 };
 
-static const struct ave_variant ave_t8140 = {
+/*
+ * The A18 Pro (T8140) with the 26.6.2 stub: the 9003.78.0 build, device 29,
+ * handshake type 27. Its segment sizes select it ahead of ave_t8140.
+ */
+static const struct ave_variant ave_t8140_25g83 = {
 	.regs = &ave_coproc_v40,
 	.fw_text_size = 0x14c000,
 	.fw_data_size = 0x130000,
@@ -406,6 +435,33 @@ static const struct ave_variant ave_t8140 = {
 	.device_type = 27,
 	.lfs_ref_scale = 2,
 	.boot_qualified = true,
+};
+
+/*
+ * The A18 Pro (T8140) with the macOS 27.2 (26B123) stub: the bootloader
+ * preloads TEXT 0x154000 and DATA 0x130000. As on the other 27.x builds the
+ * boot device and the handshake type are the same number, 26 for this chip.
+ * The coprocessor and its start are the 26.6.2 build's; its commands take
+ * the 26B123 layout (Process 0x6e08 and 0x78c8 bytes). An unknown TEXT CRC is
+ * retried with the word at 0x4224 zeroed, as on the M4.
+ */
+static const struct ave_fw_build ave_t8140_builds[] = {
+	{ "26B123", 0x154000, 0x130000, AVE_FW_TEXT_CRC_T8140_26B123, 0x4224 },
+};
+
+const struct ave_variant ave_t8140 = {
+	.regs = &ave_coproc_v40,
+	.builds = ave_t8140_builds,
+	.build_count = ARRAY_SIZE(ave_t8140_builds),
+	.boot_device_id = 26,
+	.boot_arg_value = AVE_COPROC_BOOT_ARG_VALUE,
+	.timebase_multiplier = 1,
+	.vcbar_mask = U64_MAX,
+	.vcbar_flags = AVE_COPROC_VCBAR_VALID,
+	.device_type = 26,
+	.lfs_ref_scale = 2,
+	.boot_qualified = true,
+	.next_build = &ave_t8140_25g83,
 };
 
 /*
@@ -1095,6 +1151,7 @@ static const struct dev_pm_ops ave_pm_ops = {
 
 static const struct of_device_id ave_of_match[] = {
 	{ .compatible = "apple,t6000-ave", .data = &ave_t6000 },
+	{ .compatible = "apple,t6021-ave", .data = &ave_t6021 },
 	{ .compatible = "apple,t6022-ave", .data = &ave_t6022 },
 	{ .compatible = "apple,t6030-ave", .data = &ave_t6030 },
 	{ .compatible = "apple,t6031-ave", .data = &ave_m3 },

@@ -129,6 +129,8 @@ pub(crate) struct Packet {
     pub(crate) order: Order,
     pub(crate) completion: Arc<Completion>,
     pub(crate) footprint: Option<Arc<super::hazard::Footprint>>,
+    /// A compute command's hold on its owner's spare compute backing.
+    _claim: Option<super::context::ComputeClaim>,
     /// A render command's hold on its context's armed render pool.
     _render_claim: Option<super::freelist::RenderClaim>,
     /// Number of render passes in the submit ioctl that created this packet.
@@ -177,6 +179,7 @@ impl Packet {
         inputs: KVVec<Fence>,
         shared_inputs: Option<super::sync_input::CommandInputs>,
         producers: Option<Producers>,
+        claim: Option<super::context::ComputeClaim>,
         render_claim: Option<super::freelist::RenderClaim>,
         charge: super::queue::budget::Charge,
     ) -> Result<Arc<Self>> {
@@ -194,6 +197,7 @@ impl Packet {
             order,
             completion,
             footprint,
+            _claim: claim,
             _render_claim: render_claim,
             batch_renders,
             inputs,
@@ -426,10 +430,10 @@ fn check_status(fence: &Fence) -> Result {
 /// It performs all completion signalling after releasing the device mutex.
 pub(crate) trait Backend: Send + Sync {
     /// Device detector retained by render completions after queue teardown.
-    fn input_sources(&self, _inputs: &[crate::file::SyncItem])
+    fn input_sources(&self, _inputs: &super::sync_input::CollectedInputs)
         -> Option<Arc<super::sync_input::Sources>> { None }
     /// Firmware input sources for a render consumer (same-execution M5 queues only).
-    fn render_input_sources(&self, _inputs: &[crate::file::SyncItem])
+    fn render_input_sources(&self, _inputs: &super::sync_input::CollectedInputs)
         -> Option<Arc<super::sync_input::Sources>> { None }
 
     fn feed(&self) -> Option<Arc<super::feed::Feed>> {

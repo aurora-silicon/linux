@@ -27,7 +27,10 @@ extern "C" {
  *   minor 1 adds surface mappings (%DRM_ANE_H16_MMAP_OFFSET) and
  *   %DRM_ANE_H16_EXEC_IN_PLACE. Minor 2 adds dma-buf surface export
  *   (%DRM_IOCTL_ANE_H16_EXPORT_DMABUF) and asynchronous fenced execution
- *   (%DRM_IOCTL_ANE_H16_EXEC_SYNC).
+ *   (%DRM_IOCTL_ANE_H16_EXEC_SYNC). Minor 3 adds programs with more than
+ *   four surfaces and more than one output (%DRM_ANE_H16_LOAD_SURFACES)
+ *   and reports the limits of the engine in
+ *   &drm_ane_get_caps.h16_max_surfaces and &drm_ane_get_caps.h16_max_outputs.
  *
  * The DRM_IOCTL_VERSION major and &drm_ane_get_caps.abi_version both give
  * the ABI version. The two versions share the ioctl numbers and the
@@ -94,8 +97,21 @@ extern "C" {
 #define DRM_ANE_H16_RESOURCE_TEXT_PROPERTIES	1005
 #define DRM_ANE_H16_RESOURCE_TEXT		1006
 #define DRM_ANE_H16_RESOURCE_KERNEL		1007
-/* ABI version 3: most surfaces of one program */
+/*
+ * ABI version 3: entries of &drm_ane_h16_load.surface_size, and most
+ * surfaces of a program loaded without %DRM_ANE_H16_LOAD_SURFACES
+ */
 #define DRM_ANE_H16_SURFACES			4
+/* ABI version 3, minor 3: most surfaces that any engine allows */
+#define DRM_ANE_H16_SURFACES_MAX		16
+/* ABI version 3, minor 3: entries of &drm_ane_h16_load.ext_surface_size */
+#define DRM_ANE_H16_SURFACES_EXT \
+	(DRM_ANE_H16_SURFACES_MAX - DRM_ANE_H16_SURFACES)
+/*
+ * ABI version 3, minor 3: &drm_ane_h16_load.flags bit for the engine's own
+ * surface and output limits
+ */
+#define DRM_ANE_H16_LOAD_SURFACES		(1 << 0)
 
 /**
  * struct drm_ane_get_caps - DRM_IOCTL_ANE_GET_CAPS argument
@@ -111,6 +127,16 @@ extern "C" {
  * @exec_io_size: Out. Size of the &drm_ane_exec_io entries that EXEC reads,
  *	or 0 if the driver has no EXEC.
  * @pad: Must be zero.
+ * @h16_max_surfaces: Out, ABI version 3 minor 3. Most surfaces of a program
+ *	that H16_LOAD accepts with %DRM_ANE_H16_LOAD_SURFACES. 0 for ABI
+ *	versions 1 and 2.
+ * @h16_max_outputs: Out, ABI version 3 minor 3. Most outputs of such a
+ *	program. 0 for ABI versions 1 and 2.
+ *
+ * A caller that reads @h16_max_surfaces and @h16_max_outputs zeroes them
+ * first and uses them only when @size covers them. An ABI version 3 driver
+ * that does not fill them in accepts %DRM_IOCTL_ANE_H16_LOAD only without
+ * %DRM_ANE_H16_LOAD_SURFACES.
  */
 struct drm_ane_get_caps {
 	__u32 flags;
@@ -121,6 +147,8 @@ struct drm_ane_get_caps {
 	__u32 bind_size;
 	__u32 exec_io_size;
 	__u32 pad;
+	__u32 h16_max_surfaces;
+	__u32 h16_max_outputs;
 };
 
 /**
@@ -307,13 +335,24 @@ struct drm_ane_h16_section {
  * @hwx_size: In. Size of the HWX file in bytes.
  * @sections_ptr: In. Pointer to struct drm_ane_h16_section[@section_count].
  * @section_count: In. Exactly %DRM_ANE_H16_SECTIONS.
- * @flags: In. No flags are defined: must be zero.
- * @surface_count: Out. Surfaces of the program, inputs and the one output in
- *	the HWX segment order that H16_EXEC uses. A program's __DATA scratch
- *	is kernel-owned and not a surface.
+ * @flags: In. 0 or %DRM_ANE_H16_LOAD_SURFACES.
+ * @surface_count: Out. Surfaces of the program, inputs and outputs in the
+ *	HWX segment order that H16_EXEC uses. A program's __DATA scratch is
+ *	kernel-owned and not a surface.
  * @pad: Must be zero.
- * @surface_size: Out. Bytes of each surface, for @surface_count entries.
- * @surface_direction: Out. 1 for an input, 2 for the output.
+ * @surface_size: Out. Bytes of surfaces 0 to 3, for @surface_count entries.
+ * @surface_direction: Out. 1 for an input, 2 for an output.
+ * @ext_surface_size: Out, minor 3. Bytes of surfaces 4 to 15, as
+ *	@surface_size.
+ * @ext_surface_direction: Out, minor 3. Directions of surfaces 4 to 15, as
+ *	@surface_direction.
+ *
+ * Without %DRM_ANE_H16_LOAD_SURFACES a program has at most
+ * %DRM_ANE_H16_SURFACES surfaces and exactly one output; any other program
+ * fails with -ENOEXEC. With the flag a program has at least one input and
+ * at most the surfaces and outputs that &drm_ane_get_caps reports, and the
+ * caller passes the whole structure. A driver before minor 3 rejects the
+ * flag with -EINVAL. Unused entries of all four arrays are zero.
  *
  * The kernel validates the HWX, places every section in its own private
  * mapping, then loads the program and creates its process. The program
@@ -333,11 +372,13 @@ struct drm_ane_h16_load {
 	__u32 pad;
 	__u64 surface_size[DRM_ANE_H16_SURFACES];
 	__u32 surface_direction[DRM_ANE_H16_SURFACES];
+	__u64 ext_surface_size[DRM_ANE_H16_SURFACES_EXT];
+	__u32 ext_surface_direction[DRM_ANE_H16_SURFACES_EXT];
 };
 
 /**
  * struct drm_ane_h16_buffer - one surface of an H16_EXEC (ABI version 3)
- * @ptr: In. Pointer to the bytes: read for an input, written for the output.
+ * @ptr: In. Pointer to the bytes: read for an input, written for an output.
  * @size: In. Must equal the surface size that H16_LOAD reported.
  */
 struct drm_ane_h16_buffer {
@@ -361,7 +402,7 @@ struct drm_ane_h16_buffer {
 /* H16_EXEC flags */
 /*
  * Run on the surfaces in place: inputs are what the caller wrote through
- * its mappings, the output stays in its surface and is not poisoned
+ * its mappings, the outputs stay in their surfaces and are not poisoned
  * first. @buffers_ptr must be 0; @count is still the surface count.
  */
 #define DRM_ANE_H16_EXEC_IN_PLACE	(1u << 0)
@@ -374,10 +415,10 @@ struct drm_ane_h16_buffer {
  * @flags: In. 0, or %DRM_ANE_H16_EXEC_IN_PLACE.
  *
  * A successful H16_EXEC returns after the firmware reported the end of the
- * request, with the output copied to its buffer (or left in its surface for
- * %DRM_ANE_H16_EXEC_IN_PLACE). Programs, sections and scratch stay in
+ * request, with the outputs copied to their buffers (or left in their surfaces
+ * for %DRM_ANE_H16_EXEC_IN_PLACE). Programs, sections and scratch stay in
  * private kernel mappings. Without the flag inputs are copied in before the
- * request and the output is copied out after it; with it the caller reads
+ * request and the outputs are copied out after it; with it the caller reads
  * and writes the surfaces through its own mappings.
  */
 struct drm_ane_h16_exec {

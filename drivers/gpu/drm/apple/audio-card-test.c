@@ -18,6 +18,7 @@ static void dcpaud_card_unbound_test(struct kunit *test)
 	dcpaud->port_name = "Test";
 	dcpaud->port_id = "Test";
 	mutex_init(&dcpaud->data_lock);
+	mutex_init(&dcpaud->runtime_lock);
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
 	mutex_init(&dcpaud->link_lock);
 	INIT_WORK(&dcpaud->stale_work, dcpaud_stale_work);
@@ -74,6 +75,7 @@ static struct dcp_audio *dcpaud_card_test_setup(struct kunit *test,
 	dcpaud->port_name = "Test";
 	dcpaud->port_id = "Test";
 	mutex_init(&dcpaud->data_lock);
+	mutex_init(&dcpaud->runtime_lock);
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
 	mutex_init(&dcpaud->link_lock);
 	INIT_WORK(&dcpaud->stale_work, dcpaud_stale_work);
@@ -83,6 +85,38 @@ static struct dcp_audio *dcpaud_card_test_setup(struct kunit *test,
 	KUNIT_ASSERT_EQ(test, dcpaud_init_snd_card(dcpaud), 0);
 	*pdev_out = pdev;
 	return dcpaud;
+}
+
+static void dcpaud_disconnect_after_close_test(struct kunit *test)
+{
+	struct platform_device *pdev;
+	struct dcp_audio *dcpaud = dcpaud_card_test_setup(test, &pdev);
+	struct snd_pcm_substream *sub = dcpaud->substream;
+	struct snd_pcm_runtime *runtime;
+
+	runtime = kunit_kzalloc(test, sizeof(*runtime), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, runtime);
+	runtime->status = kunit_kzalloc(test, sizeof(*runtime->status), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, runtime->status);
+	init_waitqueue_head(&runtime->sleep);
+	init_waitqueue_head(&runtime->tsleep);
+	sub->runtime = runtime;
+	KUNIT_EXPECT_EQ(test, dcp_pcm_open(sub), 0);
+
+	dcpaud_connect(pdev, true);
+	__snd_pcm_set_state(runtime, SNDRV_PCM_STATE_SETUP);
+	dcpaud_disconnect(pdev);
+	KUNIT_EXPECT_EQ(test, runtime->state, SNDRV_PCM_STATE_DISCONNECTED);
+
+	/* ALSA leaves runtime attached between .close and detach. */
+	dcpaud_connect(pdev, true);
+	__snd_pcm_set_state(runtime, SNDRV_PCM_STATE_SETUP);
+	KUNIT_EXPECT_EQ(test, dcp_pcm_close(sub), 0);
+	dcpaud_disconnect(pdev);
+	KUNIT_EXPECT_EQ(test, runtime->state, SNDRV_PCM_STATE_SETUP);
+
+	sub->runtime = NULL;
+	dcpaud_comp_unbind(&pdev->dev, NULL, NULL);
 }
 
 static void dcpaud_unbind_cancels_void_work_test(struct kunit *test)
@@ -126,6 +160,7 @@ static void dcpaud_quiesce_standalone_cancels_void_work_before_free_test(struct 
 
 static struct kunit_case dcpaud_card_cases[] = {
 	KUNIT_CASE(dcpaud_card_unbound_test),
+	KUNIT_CASE(dcpaud_disconnect_after_close_test),
 	KUNIT_CASE(dcpaud_unbind_cancels_void_work_test),
 	KUNIT_CASE(dcpaud_quiesce_standalone_cancels_void_work_before_free_test),
 	{}

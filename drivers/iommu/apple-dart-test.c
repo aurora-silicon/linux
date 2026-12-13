@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Included by apple-dart.c to exercise domain and command lifecycles. */
 #include <kunit/device.h>
+#include <kunit/of.h>
 #include <kunit/static_stub.h>
 #include <kunit/test.h>
 #include <linux/unaligned.h>
@@ -2905,7 +2906,55 @@ static void apple_dart_test_v27_cycle_errors(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, dart->display_tlb_stale);
 }
 
+/* Exercise the firmware-reservation callback, including the OF default prot. */
+static void apple_dart_test_ave_text_prot(struct kunit *test)
+{
+	struct iommu_fwspec fwspec = {};
+	struct dev_iommu iommu = { .fwspec = &fwspec };
+	struct device_node *np __free(device_node) = NULL;
+	struct iommu_resv_region *region;
+	struct device *dev;
+	LIST_HEAD(regions);
+	unsigned int count = 0;
+	u32 na, ns;
+
+	/* The fixture describes a 64-bit root bus like the AVE's. */
+	if (of_property_read_u32(of_root, "#address-cells", &na) || na != 2 ||
+	    of_property_read_u32(of_root, "#size-cells", &ns) || ns != 2)
+		kunit_skip(test, "requires a root bus with 64-bit address and size cells");
+
+	KUNIT_ASSERT_EQ(test, of_overlay_apply_kunit(test, apple_dart_ave_text_test), 0);
+	np = of_find_node_by_path("/kunit-ave-bus/encoder");
+	KUNIT_ASSERT_NOT_NULL(test, np);
+	dev = kunit_kzalloc(test, sizeof(*dev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dev);
+	dev->of_node = np;
+	dev->iommu = &iommu;
+	fwspec.iommu_fwnode = of_fwnode_handle(np);
+
+	apple_dart_get_resv_regions(dev, &regions);
+	list_for_each_entry(region, &regions, list) {
+		int prot = IOMMU_READ | IOMMU_CACHE;
+
+		if (region->dva == 0x10000000000ULL) {
+			KUNIT_EXPECT_EQ(test, region->start, 0x120000000ULL);
+			KUNIT_EXPECT_EQ(test, region->length, 0x154000);
+		} else {
+			KUNIT_EXPECT_EQ(test, region->dva, 0x10000154000ULL);
+			KUNIT_EXPECT_EQ(test, region->start, 0x120154000ULL);
+			KUNIT_EXPECT_EQ(test, region->length, 0x134000);
+			prot |= IOMMU_WRITE;
+		}
+		KUNIT_EXPECT_EQ(test, region->type, IOMMU_RESV_TRANSLATED);
+		KUNIT_EXPECT_EQ(test, region->prot, prot);
+		count++;
+	}
+	KUNIT_EXPECT_EQ(test, count, 2);
+	iommu_put_resv_regions(dev, &regions);
+}
+
 static struct kunit_case apple_dart_test_cases[] = {
+	KUNIT_CASE(apple_dart_test_ave_text_prot),
 	KUNIT_CASE(apple_dart_test_cache_coherency),
 	KUNIT_CASE(apple_dart_test_dapf_t8020_used),
 	KUNIT_CASE(apple_dart_test_dapf_t8020_same),

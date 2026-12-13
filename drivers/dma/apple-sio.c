@@ -815,6 +815,12 @@ static bool sio_t6050_board(void)
 static const struct of_device_id sio_of_match[] = {
 	{ .compatible = "apple,t6050-sio", .data = &sio_hw_t6050 },
 	{ .compatible = "apple,t6041-sio", .data = &sio_hw_t6041 },
+	/*
+	 * T6031 (M3 Max): the J516C boot loader passes the T6041 tables (the same
+	 * six, at the same sizes, in the 1 TiB window), and the firmware times out
+	 * on 0x23 when they come in the generic order without the 0x2a scalar.
+	 */
+	{ .compatible = "apple,t6031-sio", .data = &sio_hw_t6041 },
 	{ .compatible = "apple,t8140-sio", .data = &sio_hw_t8140 },
 	/*
 	 * T8142 (M5): the J813/J815 ADT describes the SIO tables as T8140's

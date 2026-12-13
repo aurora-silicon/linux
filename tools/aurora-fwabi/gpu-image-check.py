@@ -50,6 +50,7 @@ G17S = (('g17x', 0, 'a010'), ('g17x', 1, 'a010'))
 G17C = (('g17x', 0, 'a000'), ('g17x', 1, 'a000'))
 G17D = (('g17x', 0, 'a020'), ('g17x', 1, 'a020'))
 G17G_T8142 = (('g17g', 0, 'c000'), ('g17g', 1, 'c010'))
+G17P_B100 = (('g17p', 0, 'b100'), ('g17p', 1, 'b100'))
 BINDINGS = [
     # g16 classic loaded-image layouts (FwLayout).
     ('g16/hw.rs', 'FW_25G83', '25G83', G16G_B),
@@ -107,6 +108,8 @@ BINDINGS = [
     ('hw/t6050.rs', '"26A428 for T6050, primary then secondary"', '26A428', G17D),
     ('hw/t8142.rs', '"26A428 for T8142 G17G, primary then secondary"', '26A428', G17G_T8142),
     ('hw/t8142.rs', '"26B123 for T8142 G17G, primary then secondary"', '26B123', G17G_T8142),
+    ('hw/t8140.rs', '"25G83 for T8140 G17P, primary then secondary"', '25G83', G17P_B100),
+    ('hw/t8140.rs', '"26B123 for T8140 G17P, primary then secondary"', '26B123', G17P_B100),
 ]
 
 # Blocks with a text_size that describe no firmware image (measurements, test fixtures).

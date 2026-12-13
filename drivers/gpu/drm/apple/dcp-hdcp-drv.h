@@ -39,6 +39,8 @@ dcp_hdcp_match_service(struct apple_dcp_afkep *ep, const char *service_name,
 void dcp_hdcp_link_changed(struct apple_dcp *dcp);
 /* The same, and its teardown finished before returning (suspend, DPMS off). */
 void dcp_hdcp_quiesce(struct apple_dcp *dcp);
+/* No session from a deep sleep's PM prepare (@sleep) to its complete. */
+void dcp_hdcp_pm_sleep(struct apple_dcp *dcp, bool sleep);
 
 int dcp_hdcp_attach_connector(struct apple_connector *connector,
 			      struct platform_device **dcps, unsigned int n,
@@ -69,6 +71,7 @@ dcp_hdcp_match_service(struct apple_dcp_afkep *ep, const char *service_name,
 
 static inline void dcp_hdcp_link_changed(struct apple_dcp *dcp) { }
 static inline void dcp_hdcp_quiesce(struct apple_dcp *dcp) { }
+static inline void dcp_hdcp_pm_sleep(struct apple_dcp *dcp, bool sleep) { }
 static inline int dcp_hdcp_attach_connector(struct apple_connector *connector,
 					    struct platform_device **dcps,
 					    unsigned int n, int connector_type)
