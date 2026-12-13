@@ -884,6 +884,30 @@ pub(crate) const fn classic_waiter_live(waits: Option<bool>, since: u64, now: u6
     }
 }
 
+/// Select a fault `(status, addr)` from scanned SGX fault bank entries `(status, addr)`:
+/// returns `(first_status, first_addr, false)` when all latched entries (`status & 1 != 0`) agree
+/// on the faulting ASID (`(status >> 17) & 0x3f`), `(0, 0, true)` when latched banks disagree
+/// (ambiguous blame, linux#5865), and `(0, 0, false)` when no bank is latched.
+pub(crate) fn select_unambiguous_fault(entries: &[(u64, u64)]) -> (u64, u64, bool) {
+    let asid_of = |st: u64| ((st >> 17) & 0x3f) as u32;
+    let mut first: Option<(u64, u64, u32)> = None;
+    for &(st, addr) in entries {
+        if st & 1 == 0 {
+            continue;
+        }
+        let asid = asid_of(st);
+        match first {
+            None => first = Some((st, addr, asid)),
+            Some((_, _, prev)) if prev != asid => return (0, 0, true),
+            Some(_) => {}
+        }
+    }
+    match first {
+        Some((st, addr, _)) => (st, addr, false),
+        None => (0, 0, false),
+    }
+}
+
 /// Whether a claim of `vm_id` at class `prio` gives the free slot to a waiting queue of another
 /// VM at a higher class (smaller `prio`), as stock's G16 engine serves the pending command of the
 /// highest queue priority first (`Engine::pick`, g16/engine.rs:860-883; the handoff pick,
@@ -3327,6 +3351,8 @@ pub(crate) struct Firmware {
     /// Both ASC CPUs are stopped (`shutdown`): firmware runs nothing any more.
     halted: AtomicBool,
     fault_count: AtomicU64,
+    /// Number of SGX fault banks (derived from live cluster count, 1..=8).
+    fault_banks: usize,
     fw_event_log_budget: AtomicU32,
     fw_event_log_last_tick: AtomicU64,
     reset_gen: AtomicU64,
@@ -3620,6 +3646,7 @@ impl Firmware {
                 shutdown_done: AtomicBool::new(false),
                 halted: AtomicBool::new(false),
                 fault_count: AtomicU64::new(0),
+                fault_banks: (topo.num_clusters_total as usize).clamp(1, 8),
                 fw_event_log_budget: AtomicU32::new(16),
                 fw_event_log_last_tick: AtomicU64::new(0),
                 reset_gen: AtomicU64::new(0),
@@ -5189,29 +5216,77 @@ impl Firmware {
                         /* A firmware that powers the GPU off while idle has its registers read
                          * only while the handoff page says it is powered (stock
                          * g16/boot.rs:530-547 `while_powered`, for `fault_scan`). */
-                        let read_fault = || {
-                            (
-                                core::ptr::read_volatile(self.sgx_base.add(0xd8c0).cast::<u64>()),
-                                core::ptr::read_volatile(self.sgx_base.add(0xd8c8).cast::<u64>()),
-                            )
+                        /* Scan all SGX fault banks (plus any separately selected bank >= fault_banks,
+                         * linux#5541) while powered, and require unambiguous ASID agreement across
+                         * every latched entry so conflicting banks fall back to stage/QID blame
+                         * instead of blaming an arbitrary first bank (linux#5865). */
+                        let read_faults = || {
+                            let mut entries = [(0u64, 0u64); 9];
+                            let mut n = 0usize;
+                            let saved =
+                                core::ptr::read_volatile(self.sgx_base.add(0xd800).cast::<u64>());
+                            if saved >= self.fault_banks as u64 {
+                                let st = core::ptr::read_volatile(
+                                    self.sgx_base.add(0xd8c0).cast::<u64>(),
+                                );
+                                if st & 1 != 0 {
+                                    let addr = core::ptr::read_volatile(
+                                        self.sgx_base.add(0xd8c8).cast::<u64>(),
+                                    );
+                                    entries[n] = (st, addr);
+                                    n += 1;
+                                }
+                            }
+                            for bank in 0..self.fault_banks {
+                                core::ptr::write_volatile(
+                                    self.sgx_base.add(0xd800).cast::<u64>(),
+                                    bank as u64,
+                                );
+                                let st = core::ptr::read_volatile(
+                                    self.sgx_base.add(0xd8c0).cast::<u64>(),
+                                );
+                                let addr = if st != 0 {
+                                    core::ptr::read_volatile(
+                                        self.sgx_base.add(0xd8c8).cast::<u64>(),
+                                    )
+                                } else {
+                                    0
+                                };
+                                entries[n] = (st, addr);
+                                n += 1;
+                            }
+                            core::ptr::write_volatile(
+                                self.sgx_base.add(0xd800).cast::<u64>(),
+                                saved,
+                            );
+                            select_unambiguous_fault(&entries[..n])
                         };
-                        let (finfo, faddr) = if self.sgx_base.is_null() || self.sgx_size <= 0xd8d0 {
-                            (0, 0)
-                        } else if self.spec.has_flag(CHIP_F_IDLE_POWER_OFF) {
-                            self.uat
-                                .while_gpu_powered(CLASSIC_HANDOFF_POWERED, read_fault)
-                                .unwrap_or((0, 0))
-                        } else {
-                            read_fault()
-                        };
+                        let (finfo, faddr, fault_conflict) =
+                            if self.sgx_base.is_null() || self.sgx_size <= 0xd8d0 {
+                                (0, 0, false)
+                            } else if self.spec.has_flag(CHIP_F_IDLE_POWER_OFF) {
+                                self.uat
+                                    .while_gpu_powered(CLASSIC_HANDOFF_POWERED, read_faults)
+                                    .unwrap_or((0, 0, false))
+                            } else {
+                                read_faults()
+                            };
                         if !self.raw_dev.is_null() && self.allow_fw_event_log() {
                             let dev: &kernel::device::Device =
                                 kernel::device::Device::from_raw(self.raw_dev);
-                            dev_warn!(
-                                dev,
-                                "fw event tag={} w=[{:#x},{:#x},{:#x},{:#x}] fault_info={:#x} fault_addr={:#x}\n",
-                                tag, w0, w1, w2, w3, finfo, faddr,
-                            );
+                            if fault_conflict {
+                                dev_warn!(
+                                    dev,
+                                    "fw event tag={} w=[{:#x},{:#x},{:#x},{:#x}] conflicting fault bank contexts; ignoring fault ASID\n",
+                                    tag, w0, w1, w2, w3,
+                                );
+                            } else {
+                                dev_warn!(
+                                    dev,
+                                    "fw event tag={} w=[{:#x},{:#x},{:#x},{:#x}] fault_info={:#x} fault_addr={:#x}\n",
+                                    tag, w0, w1, w2, w3, finfo, faddr,
+                                );
+                            }
                         }
                         self.fault_count.fetch_add(1, Ordering::Relaxed);
                         self.classic_last_fault_info.store(finfo, Ordering::Release);
