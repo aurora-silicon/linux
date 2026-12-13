@@ -1083,6 +1083,7 @@ enum fabric_fake_effect {
 };
 
 struct fabric_fake {
+	bool released_low;
 	struct kunit *test;
 	struct fabric_fixture f;
 	struct dcp_fabric_presence presence;
@@ -1183,12 +1184,13 @@ static void fabric_fake_connect(void *ctx)
 	fabric_fake_trace(ctx, FX_CONNECT_FIXED);
 }
 
-static void fabric_fake_select_connect(void *ctx)
+static bool fabric_fake_select_connect(void *ctx)
 {
 	struct fabric_fake *f = ctx;
 
 	if (!dcp_fabric_run_fixed(true, f->borrowed, true, &fabric_fake_fixed_ops, f))
 		fabric_fake_connect(f);
+	return f->released_low;
 }
 
 static const struct dcp_fabric_hdmi_ops fabric_fake_hdmi_ops = {
@@ -1489,6 +1491,24 @@ static const struct dcp_fabric_rebalance_ops fabric_fake_rebalance_ops = {
 	.activate = fabric_fake_activate_one,
 };
 
+static void fabric_released_low_test(struct kunit *test)
+{
+	struct fabric_fake f;
+
+	fabric_fake_init(&f, test, false);
+	f.levels[0] = f.levels[1] = 1;
+	f.released_low = true;
+	KUNIT_EXPECT_EQ(test, dcp_fabric_run_hdmi(&fabric_fake_hdmi_ops, &f, true), 0);
+	KUNIT_ASSERT_EQ(test, f.count, 4U);
+	f.reads = 0;
+	KUNIT_EXPECT_EQ(test, dcp_fabric_run_hdmi(&fabric_fake_hdmi_ops, &f, false), 1);
+	KUNIT_ASSERT_EQ(test, f.count, 8U);
+	f.reads = 0;
+	f.released_low = false;
+	KUNIT_EXPECT_EQ(test, dcp_fabric_run_hdmi(&fabric_fake_hdmi_ops, &f, true), 1);
+	KUNIT_ASSERT_EQ(test, f.count, 12U);
+}
+
 static void fabric_effect_s8_test(struct kunit *test)
 {
 	struct fabric_fake f;
@@ -1497,14 +1517,14 @@ static void fabric_effect_s8_test(struct kunit *test)
 	f.borrowed = true;
 	f.frozen = true;
 	f.levels[0] = 1;
-	dcp_fabric_run_hdmi(&fabric_fake_hdmi_ops, &f);
+	dcp_fabric_run_hdmi(&fabric_fake_hdmi_ops, &f, true);
 	KUNIT_ASSERT_EQ(test, f.count, 1U);
 	KUNIT_EXPECT_EQ(test, f.trace[0], FX_WAITING);
 	/* When the direct route leaves, the same handler restores and connects. */
 	f.borrowed = false;
 	f.reads = 0;
 	f.levels[1] = 1;
-	dcp_fabric_run_hdmi(&fabric_fake_hdmi_ops, &f);
+	dcp_fabric_run_hdmi(&fabric_fake_hdmi_ops, &f, true);
 	KUNIT_ASSERT_EQ(test, f.count, 5U);
 	KUNIT_EXPECT_EQ(test, f.trace[1], FX_WAIT);
 	KUNIT_EXPECT_EQ(test, f.trace[2], FX_RESTORE_PHY);
@@ -1520,7 +1540,7 @@ static void fabric_effect_s32_test(struct kunit *test)
 	f.borrowed = true;
 	f.levels[0] = 1;
 	f.levels[1] = 1;
-	dcp_fabric_run_hdmi(&fabric_fake_hdmi_ops, &f);
+	dcp_fabric_run_hdmi(&fabric_fake_hdmi_ops, &f, true);
 	KUNIT_ASSERT_EQ(test, f.count, 2U);
 	KUNIT_EXPECT_EQ(test, f.trace[0], FX_WAIT);
 	KUNIT_EXPECT_EQ(test, f.trace[1], FX_REBALANCE);
@@ -1530,13 +1550,13 @@ static void fabric_effect_s32_test(struct kunit *test)
 	f.reads = 0;
 	f.wait_ms = 0;
 	f.levels[1] = 0;
-	dcp_fabric_run_hdmi(&fabric_fake_hdmi_ops, &f);
+	dcp_fabric_run_hdmi(&fabric_fake_hdmi_ops, &f, true);
 	KUNIT_ASSERT_EQ(test, f.count, 1U);
 	KUNIT_EXPECT_EQ(test, f.trace[0], FX_WAIT);
 	f.count = 0;
 	f.reads = 0;
 	f.frozen = true;
-	dcp_fabric_run_hdmi(&fabric_fake_hdmi_ops, &f);
+	dcp_fabric_run_hdmi(&fabric_fake_hdmi_ops, &f, true);
 	KUNIT_EXPECT_EQ(test, f.count, 0U);
 }
 
@@ -1961,7 +1981,7 @@ static void fabric_t6030_dual_policy_test(struct kunit *test)
 	f.borrowed = f.f.pipeline[0].owned;
 	f.frozen = true;
 	f.levels[0] = f.levels[1] = 1;
-	dcp_fabric_run_hdmi(&fabric_fake_hdmi_ops, &f);
+	dcp_fabric_run_hdmi(&fabric_fake_hdmi_ops, &f, true);
 	KUNIT_ASSERT_EQ(test, f.count, 4U);
 	KUNIT_EXPECT_EQ(test, f.trace[3], FX_CONNECT_FIXED);
 	/* HDMI owns one processor; the other still takes the first tunnel. */
@@ -3145,6 +3165,7 @@ static struct kunit_case fabric_tests[] = {
 	KUNIT_CASE(fabric_presence_wrap_test),
 	KUNIT_CASE(fabric_masked_edge_test),
 	KUNIT_CASE_PARAM(fabric_wiring_test, fabric_wiring_gen_params),
+	KUNIT_CASE(fabric_released_low_test),
 	KUNIT_CASE(fabric_effect_s8_test),
 	KUNIT_CASE(fabric_effect_s16_test),
 	KUNIT_CASE(fabric_effect_s32_test),
