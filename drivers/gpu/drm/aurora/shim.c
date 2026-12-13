@@ -102,6 +102,7 @@ long aurora_shim_mem_live(void);
 void aurora_shim_fw_free(void *handle);
 void *aurora_shim_work_alloc(void (*fn)(void *), void *ctx);
 bool aurora_shim_work_queue(void *work_ctx);
+void aurora_shim_work_flush(void *work_ctx);
 void aurora_shim_work_disable(void *work_ctx);
 void aurora_shim_work_destroy(void *work_ctx);
 void *aurora_shim_delayed_work_alloc(void (*fn)(void *), void *ctx);
@@ -184,6 +185,7 @@ int aurora_shim_clpc_get(struct device *dev, struct aurora_clpc_ctx **out);
 bool aurora_shim_clpc_has_gpu(const struct aurora_clpc_ctx *ctx);
 void aurora_shim_clpc_set_effort(struct aurora_clpc_ctx *ctx, void *effort_ptr);
 void aurora_shim_clpc_poke(struct aurora_clpc_ctx *ctx);
+void aurora_shim_clpc_release_now(struct aurora_clpc_ctx *ctx);
 void aurora_shim_clpc_put(struct aurora_clpc_ctx *ctx);
 void *aurora_shim_feed_qos_alloc(unsigned int floor_pct);
 bool aurora_shim_feed_qos_apply(void *ctx, bool enabled);
@@ -922,6 +924,14 @@ bool aurora_shim_work_queue(void *work_ctx)
 	if (!item)
 		return false;
 	return schedule_work(&item->work);
+}
+
+void aurora_shim_work_flush(void *work_ctx)
+{
+	struct aurora_work_ctx *item = work_ctx;
+
+	if (item)
+		flush_work(&item->work);
 }
 
 void aurora_shim_work_disable(void *work_ctx)
@@ -3076,6 +3086,20 @@ void aurora_shim_clpc_poke(struct aurora_clpc_ctx *ctx)
 bool aurora_shim_module_try_get(void)
 {
 	return try_module_get(THIS_MODULE);
+}
+
+void aurora_shim_clpc_release_now(struct aurora_clpc_ctx *ctx)
+{
+	if (!ctx || atomic_read(&ctx->dying))
+		return;
+	atomic_set(&ctx->active, 0);
+	cancel_delayed_work_sync(&ctx->idle_work);
+	cancel_work_sync(&ctx->wake_work);
+	aurora_clpc_write_effort(READ_ONCE(ctx->effort_ptr), 0);
+	if (ctx->gpu) {
+		apple_clpc_gpu_clear_busy(ctx->gpu);
+		apple_clpc_gpu_set_active(ctx->gpu, false);
+	}
 }
 
 void aurora_shim_clpc_put(struct aurora_clpc_ctx *ctx)

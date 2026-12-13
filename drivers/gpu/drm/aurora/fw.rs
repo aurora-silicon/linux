@@ -1409,6 +1409,35 @@ pub(crate) const fn kick_gate_step(recovering: bool, from_kick: bool) -> KickGat
     }
 }
 
+/// Decision taken in `Firmware::sleep_complete()` after finishing the commit-stop registration,
+/// matching stock `g17/sleep.rs` `after_commit`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SleepOutcome {
+    /// Sleep was refused before the commit hook stopped firmware; resume normally without restart.
+    Running,
+    /// Commit stopped firmware, but no physical wake occurred; keep firmware stopped until a real sleep.
+    HoldStopped,
+    /// Physical wake after commit stopped firmware; raise power domain, restore fabric, warm-restart RTKit.
+    Restart,
+}
+
+pub(crate) const fn sleep_after_commit(stopped: bool, real_wake: bool) -> SleepOutcome {
+    match (stopped, real_wake) {
+        (false, _) => SleepOutcome::Running,
+        (true, false) => SleepOutcome::HoldStopped,
+        (true, true) => SleepOutcome::Restart,
+    }
+}
+
+struct SleepState {
+    commit: *mut c_void,
+    saved_ps: u32,
+    stopped: bool,
+}
+
+// SAFETY: `commit` is owned exclusively under `Firmware::sleep_state` mutex across PM callbacks.
+unsafe impl Send for SleepState {}
+
 pub(crate) struct KickGateGuard<'a> {
     fw: &'a Firmware,
 }
@@ -3311,6 +3340,13 @@ pub(crate) struct Firmware {
     classic_globals_cpu: AtomicU64,
     power_epoch: Instant<Monotonic>,
     classic_recovery_active: AtomicBool,
+    /// System sleep quiesce flag: closes `kick_gate` during deep-sleep drain/commit/restart.
+    sleeping: AtomicBool,
+    /// True while firmware stays live past `suspend_noirq` (until commit stops it) so `genpd`
+    /// keeps the GPU power domain up across `suspend_noirq`.
+    sleep_holds_pd: AtomicBool,
+    #[pin]
+    sleep_state: Mutex<SleepState>,
     /// Classic: the progress watchdog (`check_progress`), armed while work is in flight.
     progress_watchdog: AtomicU64,
     /// Sends the DRM wedged uevent after a fail-stop, in task context (`report_wedged_work_cb`).
@@ -3604,6 +3640,13 @@ impl Firmware {
                 classic_globals_cpu: AtomicU64::new(0),
                 power_epoch: Instant::now(),
                 classic_recovery_active: AtomicBool::new(false),
+                sleeping: AtomicBool::new(false),
+                sleep_holds_pd: AtomicBool::new(false),
+                sleep_state <- new_mutex!(SleepState {
+                    commit: core::ptr::null_mut(),
+                    saved_ps: 0,
+                    stopped: false,
+                }),
                 kick_in_flight: AtomicU32::new(0),
                 classic_last_fault_info: AtomicU64::new(0),
                 classic_last_fault_addr: AtomicU64::new(0),
@@ -4255,6 +4298,9 @@ impl Firmware {
     fn boot_classic(&self, topo: &Topology, opp: &OppTable, asc: &IoRegion) -> Result {
         let is_g15s = self.spec.is_multicluster_host_block();
         self.classic_enable_axi2af();
+        /* Snapshot boot-programmed AGX fabric tunables once while ps_gfx is actively powered
+         * and auto-PM is still off (linux#6040). */
+        shim::g16_fabric_capture(self.raw_dev);
 
         let rtk = self.init_rtkit_instance(0, false, true)?;
         let owned = self.alloc_and_init_classic(topo, opp)?;
@@ -7690,7 +7736,8 @@ impl Firmware {
     pub(crate) fn kick_gate(&self, from_kick: bool) -> Result<Option<KickGateGuard<'_>>> {
         let mut waited_ms: u32 = 0;
         loop {
-            let recovering = self.classic_recovery_active.load(Ordering::Acquire);
+            let recovering = self.classic_recovery_active.load(Ordering::Acquire)
+                || self.sleeping.load(Ordering::Acquire);
             match kick_gate_step(recovering, from_kick) {
                 KickGateStep::Keep => return Ok(None),
                 KickGateStep::Wait => {
@@ -7710,7 +7757,9 @@ impl Firmware {
                 KickGateStep::Enter => {}
             }
             self.kick_in_flight.fetch_add(1, Ordering::AcqRel);
-            if !self.classic_recovery_active.load(Ordering::Acquire) {
+            if !self.classic_recovery_active.load(Ordering::Acquire)
+                && !self.sleeping.load(Ordering::Acquire)
+            {
                 return Ok(Some(KickGateGuard { fw: self }));
             }
             self.kick_in_flight.fetch_sub(1, Ordering::Release);
@@ -10935,9 +10984,288 @@ impl Firmware {
         shim::dsb_sy();
     }
 
+    /// Whether firmware stays live past `suspend_noirq` (until commit stops it) so `genpd`
+    /// must hold the GPU power domain up across `suspend_noirq`.
+    pub(crate) fn sleep_holds_pd(&self) -> bool {
+        self.sleep_holds_pd.load(Ordering::Acquire)
+    }
+
+    fn all_slots_idle(&self) -> bool {
+        let slots = self.slots.lock();
+        for ent in slots.iter().flatten() {
+            if ent.slot.in_flight() != 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn cancel_sleep_workers(&self) {
+        shim::delayed_work_cancel(self.sksm_shrink_work());
+        shim::delayed_work_cancel(self.sksm_scrub_work());
+        shim::delayed_work_cancel(self.channel_ack_work());
+        shim::delayed_work_cancel(
+            self.progress_watchdog.load(Ordering::Acquire) as usize as *mut shim::DelayedWorkCtx,
+        );
+        shim::hrtimer_cancel(self.stamp_rescan());
+        shim::delayed_work_cancel(self.m5_idle_work());
+        shim::delayed_work_cancel(self.classic_power_work());
+        shim::delayed_work_cancel(self.classic_scrub_work());
+        shim::work_flush(
+            self.sksm_event_work.load(Ordering::Acquire) as usize as *mut shim::WorkCtx,
+        );
+        shim::work_flush(
+            self.event_pass_work.load(Ordering::Acquire) as usize as *mut shim::WorkCtx,
+        );
+        shim::work_flush(self.feed_work.load(Ordering::Acquire) as usize as *mut shim::WorkCtx);
+        let clpc = self.clpc_ctx.load(Ordering::Acquire) as usize as *mut shim::ClpcCtx;
+        shim::clpc_release_now(clpc);
+    }
+
+    /// System sleep `.prepare`: s2idle leaves firmware live (genpd held in `suspend_noirq`);
+    /// deep sleep drains in-flight work, quiesces background workers, and registers the IRQ-off
+    /// `apple-sleep` commit-stop callback.
+    pub(crate) fn sleep_prepare(&self, deep: bool) -> Result {
+        if !deep {
+            self.sleep_holds_pd.store(false, Ordering::Release);
+            return Ok(());
+        }
+        if self.shutdown_done.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        {
+            let st = self.sleep_state.lock();
+            if st.stopped {
+                /* Previous deep sleep refused after commit stopped firmware: just lower ps_gfx. */
+                let _ = shim::sleep_power_lower(self.raw_dev);
+                self.sleep_holds_pd.store(false, Ordering::Release);
+                return Ok(());
+            }
+        }
+        if !self.healthy.load(Ordering::Acquire) {
+            self.sleeping.store(true, Ordering::Release);
+            self.cancel_sleep_workers();
+            let _ = shim::sleep_power_lower(self.raw_dev);
+            self.sleep_holds_pd.store(false, Ordering::Release);
+            return Ok(());
+        }
+
+        /* Close the kick gate so new KICKs defer to backlog while in-flight work drains. */
+        self.sleeping.store(true, Ordering::Release);
+        let mut drained = false;
+        for _ in 0..1500 {
+            if self.kick_in_flight.load(Ordering::Acquire) == 0
+                && !self.classic_recovery_active.load(Ordering::Acquire)
+                && self.all_slots_idle()
+            {
+                drained = true;
+                break;
+            }
+            fsleep(Delta::from_millis(2));
+        }
+        if !drained {
+            self.sleeping.store(false, Ordering::Release);
+            return Err(EBUSY);
+        }
+
+        self.cancel_sleep_workers();
+        self.release_m5_gating_hold();
+
+        let pri = self.rtk_pri.load(Ordering::Acquire) as *mut bindings::apple_rtkit;
+        let sec = self.rtk_sec.load(Ordering::Acquire) as *mut bindings::apple_rtkit;
+        let commit = if self.spec.is_classic() {
+            /* G15S multi-cluster (T6030) uses the quiet commit stop (touches neither ASC page nor
+             * GFX word directly); T8132/T8122 use the full Classic commit stop. */
+            let quiet = self.spec.is_multicluster_host_block();
+            shim::sleep_commit_prepare_classic(self.raw_dev, pri, quiet)
+        } else {
+            let bridge = self.spec.has_flag(CHIP_F_FABRIC_BRIDGE);
+            shim::sleep_commit_prepare_sksm(
+                self.raw_dev,
+                pri,
+                sec,
+                self.mbox_pri,
+                self.mbox_sec,
+                bridge,
+            )
+        };
+        if commit.is_null() {
+            self.sleeping.store(false, Ordering::Release);
+            return Err(EBUSY);
+        }
+
+        {
+            let mut st = self.sleep_state.lock();
+            st.commit = commit;
+        }
+        self.sleep_holds_pd.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    fn sleep_restart_firmware(&self) -> Result {
+        let pri = self.rtk_pri.load(Ordering::Acquire) as *mut bindings::apple_rtkit;
+        let sec = self.rtk_sec.load(Ordering::Acquire) as *mut bindings::apple_rtkit;
+        if pri.is_null() {
+            return Err(ENODEV);
+        }
+
+        if self.spec.is_classic() {
+            shim::sleep_rtkit_warm_restart(pri)?;
+            shim::sleep_rtkit_resume_rx(pri);
+            if !self.asc_base.is_null() && self.asc_size >= (regs::ASC_CPU_CONTROL + 4) as u64 {
+                // SAFETY: `asc_base` is mapped and bounds-checked.
+                unsafe {
+                    let p = self.asc_base.add(regs::ASC_CPU_CONTROL).cast::<u32>();
+                    let v = core::ptr::read_volatile(p);
+                    core::ptr::write_volatile(p, v | regs::ASC_CPU_RUN);
+                }
+                shim::dsb_sy();
+            }
+            // SAFETY: `pri` is live and warm-restarted.
+            to_result(unsafe { bindings::apple_rtkit_boot(pri) })?;
+            if self.spec.has_flag(CHIP_F_IDLE_POWER_OFF) {
+                let devctl = {
+                    let guard = self.init_store.lock();
+                    guard
+                        .as_ref()
+                        .map(|o| (o.data.pri_ctrl_state, o.data.pri_devctl_ring))
+                };
+                if let Some((ctrl_state, devctl_ring)) = devctl {
+                    let _ = self.submit_classic_devctl_rec(
+                        pri,
+                        ctrl_state,
+                        devctl_ring,
+                        abi::DEVCTL_IDLE_POWER_OFF,
+                        1,
+                    );
+                }
+            }
+            return Ok(());
+        }
+
+        /* SKSM (G17P / M5): restore fabric bridge, warm-restart primary then optional secondary. */
+        self.sksm_preboot_hw_setup();
+        shim::sleep_rtkit_warm_restart(pri)?;
+        shim::sleep_rtkit_resume_rx(pri);
+        if !self.mbox_pri.is_null() {
+            shim::mbox_start_cpu(self.mbox_pri)?;
+        } else if !self.asc_base.is_null() && self.asc_size >= (regs::ASC_CPU_CONTROL + 4) as u64 {
+            // SAFETY: `asc_base` is mapped and bounds-checked.
+            unsafe {
+                let p = self.asc_base.add(regs::ASC_CPU_CONTROL).cast::<u32>();
+                let v = core::ptr::read_volatile(p);
+                core::ptr::write_volatile(p, v | regs::ASC_CPU_RUN);
+            }
+            shim::dsb_sy();
+        }
+        // SAFETY: `pri` is live and warm-restarted.
+        to_result(unsafe { bindings::apple_rtkit_wake(pri) })?;
+        if !sec.is_null() {
+            shim::sleep_rtkit_warm_restart(sec)?;
+            shim::sleep_rtkit_resume_rx(sec);
+            if !self.mbox_sec.is_null() {
+                shim::mbox_start_cpu(self.mbox_sec)?;
+            }
+            // SAFETY: `sec` is live and warm-restarted.
+            to_result(unsafe { bindings::apple_rtkit_wake(sec) })?;
+        }
+        Ok(())
+    }
+
+    /// System sleep `.complete`: handles cancelled sleeps, holds stopped firmware on post-commit
+    /// refusal, or raises `ps_gfx` (restoring `#6040` AGX fabric tunables) and warm-restarts RTKit
+    /// after a physical wake.
+    pub(crate) fn sleep_complete(&self) {
+        self.sleep_holds_pd.store(false, Ordering::Release);
+        if !self.sleeping.load(Ordering::Acquire) {
+            return;
+        }
+        let real_wake = shim::sleep_resume_via_firmware();
+        let (stopped, saved_ps) = {
+            let mut st = self.sleep_state.lock();
+            if !st.commit.is_null() {
+                let commit = st.commit;
+                st.commit = core::ptr::null_mut();
+                let (ran, saved) = shim::sleep_commit_finish(commit);
+                if ran {
+                    st.stopped = true;
+                    st.saved_ps = saved;
+                }
+                (st.stopped, st.saved_ps)
+            } else {
+                (st.stopped, st.saved_ps)
+            }
+        };
+
+        match sleep_after_commit(stopped, real_wake) {
+            SleepOutcome::Running => {
+                self.sleeping.store(false, Ordering::Release);
+            }
+            SleepOutcome::HoldStopped => {
+                let _ = shim::sleep_power_raise(self.raw_dev, saved_ps);
+                if !self.raw_dev.is_null() {
+                    // SAFETY: `raw_dev` is live while device is bound.
+                    let dev: &kernel::device::Device =
+                        unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+                    dev_warn!(
+                        dev,
+                        "Aurora GPU: sleep refused after commit; keeping firmware stopped until next real sleep\n"
+                    );
+                }
+            }
+            SleepOutcome::Restart => {
+                let res = if self.healthy.load(Ordering::Acquire) {
+                    shim::sleep_power_raise(self.raw_dev, saved_ps).and_then(|()| {
+                        /* ps_gfx is held active here (auto-PM still off): re-enable Classic
+                         * AXI2AF / SKSM fabric bridge before re-enabling auto-PM or RTKit. */
+                        if self.spec.is_classic() {
+                            self.classic_enable_axi2af();
+                        }
+                        let _ = shim::sleep_pmp_request(self.raw_dev, true);
+                        let _ = shim::sleep_power_auto_on(self.raw_dev, saved_ps);
+                        self.sleep_restart_firmware()
+                    })
+                } else {
+                    shim::sleep_power_raise(self.raw_dev, saved_ps)
+                };
+                {
+                    let mut st = self.sleep_state.lock();
+                    st.stopped = false;
+                }
+                self.sleeping.store(false, Ordering::Release);
+                if let Err(e) = res {
+                    if !self.raw_dev.is_null() {
+                        // SAFETY: `raw_dev` is live while device is bound.
+                        let dev: &kernel::device::Device =
+                            unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+                        dev_err!(dev, "Aurora GPU: firmware did not restart after sleep: {:?}\n", e);
+                    }
+                    self.healthy.store(false, Ordering::Release);
+                    self.crashed.store(1, Ordering::Release);
+                    self.abort_all_slots(EIO);
+                }
+            }
+        }
+    }
+
+    /// Hibernation `.restore_noirq` containment: a fresh boot loaded the image and reset the ASC,
+    /// so mark firmware lost before anything touches the dead coprocessor.
+    pub(crate) fn hib_restore_contain(&self) {
+        self.healthy.store(false, Ordering::Release);
+        self.crashed.store(1, Ordering::Release);
+    }
+
     pub(crate) fn shutdown(&self) {
         if self.shutdown_done.swap(true, Ordering::AcqRel) {
             return;
+        }
+        {
+            let mut st = self.sleep_state.lock();
+            if !st.commit.is_null() {
+                let commit = st.commit;
+                st.commit = core::ptr::null_mut();
+                let _ = shim::sleep_commit_finish(commit);
+            }
         }
         let was_healthy = self.healthy.swap(false, Ordering::AcqRel);
         /* The IRQ stops queueing these now; they are freed once RTKit receive is stopped, so

@@ -14331,4 +14331,15 @@ mod tests {
         assert!(!vm::should_evict_abandoned_vm(true, false, true, 0));
         assert!(!vm::should_evict_abandoned_vm(true, true, false, 0));
     }
+
+    #[test]
+    fn test_sleep_after_commit_and_fabric_snapshot() {
+        use fw::{sleep_after_commit, SleepOutcome};
+
+        assert_eq!(sleep_after_commit(false, false), SleepOutcome::Running);
+        assert_eq!(sleep_after_commit(false, true), SleepOutcome::Running);
+        assert_eq!(sleep_after_commit(true, false), SleepOutcome::HoldStopped);
+        assert_eq!(sleep_after_commit(true, true), SleepOutcome::Restart);
+        assert_eq!(shim::sleep_fabric_selftest(), 0);
+    }
 }
