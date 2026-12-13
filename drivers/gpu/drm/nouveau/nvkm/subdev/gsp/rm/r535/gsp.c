@@ -1686,6 +1686,8 @@ nvkm_gsp_radix3_sg(struct nvkm_gsp *gsp, struct sg_table *sgt, u64 size,
 	for_each_sgtable_dma_page(&rx3->lvl2, &sg_dma_iter, 0)
 		*pte++ = sg_page_iter_dma_address(&sg_dma_iter);
 
+	dma_sync_sgtable_for_cpu(gsp->subdev.device->dev, &rx3->lvl2, DMA_BIDIRECTIONAL);
+
 	// Finally, write the bus address of each page in sgt to level 2
 	for_each_sgtable_sg(&rx3->lvl2, sg, i) {
 		void *sgl_end;
@@ -1702,6 +1704,8 @@ nvkm_gsp_radix3_sg(struct nvkm_gsp *gsp, struct sg_table *sgt, u64 size,
 				break;
 		}
 	}
+
+	dma_sync_sgtable_for_device(gsp->subdev.device->dev, &rx3->lvl2, DMA_BIDIRECTIONAL);
 
 	if (ret) {
 lvl2_fail:
