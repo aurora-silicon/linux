@@ -2196,7 +2196,7 @@ apply:
 	    plan->khz >= clk->cur_khz &&
 	    gp100_clk_slaves_synced(clk, clk->cur_khz) &&
 	    (!plan->need_volt || cur_uv <= 0 || plan->req_uv >= (u32)cur_uv))
-		return 0;
+		goto keep_clock;
 
 	/* Fast no-op path when clock, slaves, and voltage already match target. */
 	if (plan->src == clk->cur_src &&
@@ -2216,7 +2216,7 @@ apply:
 		 */
 		if (plan->max_uv && cur_uv > 0 && (u32)cur_uv > plan->max_uv)
 			goto lower_volt;
-		return 0;
+		goto keep_clock;
 	}
 
 	/*
@@ -2424,6 +2424,17 @@ replan:
 	*plan = lower;
 	replanned = true;
 	goto apply;
+
+keep_clock:
+	/* Neither fast path raises voltage. Check the running rate if Vcore fell. */
+	if (plan->need_volt && cur_uv > 0 && (u32)cur_uv < plan->req_uv) {
+		u32 ceiling;
+
+		if (!bios || nvbios_vfe_gpc_max_khz(bios, cur_uv, plan->temp_c, &ceiling) ||
+		    clk->cur_khz > ceiling)
+			goto park;
+	}
+	return 0;
 
 park:
 	ret = gp100_clk_plan_safe_stepdown(clk, clk->cur_khz, 0, false, plan->temp_c, plan);

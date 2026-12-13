@@ -343,27 +343,50 @@ gp100_volt_sor_ramp_locked(struct gp100_volt *volt, u32 target_duty)
 }
 
 static int
-gp100_volt_sor_restore_boot_locked(struct gp100_volt *volt)
+gp100_volt_sor_prepare_boot_locked(struct gp100_volt *volt, u32 max_uv)
+{
+	u32 boot_duty;
+	int ret;
+
+	/*
+	 * THERM can change while SOR drives the pin. Only the
+	 * saved boot voltage was checked for the return to native PWM.
+	 */
+	if (!volt->boot_uv || gp100_volt_read_therm_uv(volt) != volt->boot_uv)
+		return -ERANGE;
+
+	ret = gp100_volt_target_duty(volt, volt->sor_period, max_uv, volt->boot_uv, &boot_duty);
+	if (ret)
+		return ret;
+
+	if (volt->sor_duty != boot_duty) {
+		ret = gp100_volt_sor_ramp_locked(volt, boot_duty);
+		if (ret)
+			return ret;
+
+		/* The ramp sleeps between duty changes. Check again at the mux. */
+		if (gp100_volt_read_therm_uv(volt) != volt->boot_uv)
+			return -ERANGE;
+	}
+
+	return 0;
+}
+
+static int
+gp100_volt_sor_restore_boot_locked(struct gp100_volt *volt, u32 max_uv)
 {
 	struct nvkm_subdev *subdev = &volt->base.subdev;
 	struct nvkm_device *device = subdev->device;
 	u32 settle_us = clamp_t(u32, volt->psv.settle_us, 1000, 2000);
-	u32 boot_duty, rb;
+	u32 rb;
 	int ret;
 
 	if (!volt->sor_active)
 		return 0;
 
-	/* Ramp cleanly back to boot voltage before handing GPIO back to THERM_VID0. */
-	if (volt->boot_uv &&
-	    !gp100_volt_calc_duty(&volt->psv, volt->sor_period,
-				  volt->base.min_uv, volt->base.max_uv,
-				  volt->boot_uv, &boot_duty)) {
-		ret = gp100_volt_sor_ramp_locked(volt, boot_duty);
-		if (ret)
-			nvkm_warn(subdev, "SOR%u PWM ramp-down failed (%d)\n",
-				  volt->sor_idx, ret);
-	}
+	ret = gp100_volt_sor_prepare_boot_locked(volt, max_uv);
+	if (ret)
+		return ret;
 
 	nvkm_wr32(device, GP100_GPIO_OUTPUT_CNTL(volt->gpio_line),
 		  volt->boot_gpio_cntl);
@@ -397,7 +420,7 @@ gp100_volt_set_sor_locked(struct gp100_volt *volt, u32 uv, u32 max_uv)
 
 	/* Hand cleanly back to native THERM_VID0_PWM when returning to boot idle. */
 	if (volt->boot_uv && uv <= volt->boot_uv)
-		return gp100_volt_sor_restore_boot_locked(volt);
+		return gp100_volt_sor_restore_boot_locked(volt, max_uv);
 
 	ret = gp100_volt_target_duty(volt, volt->sor_period, max_uv, uv, &target_duty);
 	if (ret)
@@ -606,8 +629,9 @@ gp100_volt_probe_sor_pwm(struct gp100_volt *volt, u32 min_uv, u32 max_uv)
 	if (sor_period < 16 || sor_period > 0xffff)
 		return false;
 
-	if (gp100_volt_calc_duty(&volt->psv, sor_period, min_uv, max_uv,
-				 min_uv, &duty))
+	/* Do not borrow a SOR without a representable return point. */
+	if (volt->boot_uv < min_uv ||
+	    gp100_volt_target_duty(volt, sor_period, max_uv, volt->boot_uv, &duty))
 		return false;
 
 	if (!dcb_gpio_match(bios, 0, DCB_GPIO_VID_PWM, 0xff, &ver, &len, &func))
@@ -757,7 +781,7 @@ gp100_volt_fini(struct nvkm_volt *base, bool suspend)
 				  "preserving SOR%u PWM Vcore on fini after clock restore failure\n",
 				  volt->sor_idx);
 		else
-			ret = gp100_volt_sor_restore_boot_locked(volt);
+			ret = gp100_volt_sor_restore_boot_locked(volt, base->max_uv);
 	}
 	mutex_unlock(&volt->lock);
 

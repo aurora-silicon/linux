@@ -246,6 +246,8 @@ struct gp100_volt {
 	struct nvkm_volt base;
 	struct nvbios_volt_psv psv;
 	u32 mode, period, sor_period;
+	u32 boot_uv, sor_duty;
+	int native_uv, after_ramp_uv, ramp_error;
 	bool writable;
 };
 #define gp100_volt(v) ((struct gp100_volt *)(v))
@@ -317,6 +319,18 @@ static int nvkm_volt_get(struct nvkm_volt *v)
 	if (v->reads++ && v->recover)
 		v->uv = 1000000;
 	return v->reads == v->fail_read ? -EIO : v->uv;
+}
+static int gp100_volt_read_therm_uv(struct gp100_volt *v)
+{
+	return v->native_uv;
+}
+static int gp100_volt_sor_ramp_locked(struct gp100_volt *v, u32 duty)
+{
+	if (v->ramp_error)
+		return v->ramp_error;
+	v->sor_duty = duty;
+	v->native_uv = v->after_ramp_uv;
+	return 0;
 }
 static u32 fake_rel_uv;
 static int nvbios_vfe_rel_max_uv(struct nvkm_bios *b, u8 idx, int temp, u32 *uv)
@@ -528,6 +542,37 @@ static void test_pwm_limit(void)
 	assert(gp100_volt_live_limit(&v, planned, SPPLL0, &limit) == -EIO);
 	fake_rel_uv = 0;
 	assert(!gp100_volt_live_limit(&v, planned, 0, &limit) && !limit);
+}
+
+static void test_native_pwm_return(void)
+{
+	struct gp100_volt v = {
+		.base.min_uv = 700000,
+		.psv = { .base_uv = 400000, .scale_uv = 600000 },
+		.sor_period = 30, .sor_duty = 27, .boot_uv = 750000,
+	};
+
+	for (int i = -1; i <= 1; i++) {
+		v.native_uv = i ? (int)v.boot_uv + i : -ENODEV;
+		assert(gp100_volt_sor_prepare_boot_locked(&v, 940000) == -ERANGE);
+		assert(v.sor_duty == 27);
+	}
+
+	/* The first SOR step covering 750 mV is 760 mV. */
+	v.native_uv = v.boot_uv;
+	assert(gp100_volt_sor_prepare_boot_locked(&v, 759999) == -ERANGE);
+	assert(v.sor_duty == 27);
+	v.ramp_error = -ETIMEDOUT;
+	assert(gp100_volt_sor_prepare_boot_locked(&v, 760000) == -ETIMEDOUT);
+	v.ramp_error = 0;
+	v.after_ramp_uv = v.boot_uv - 1;
+	assert(gp100_volt_sor_prepare_boot_locked(&v, 760000) == -ERANGE);
+	assert(v.sor_duty == 18);
+
+	v.sor_duty = 27;
+	v.native_uv = v.after_ramp_uv = v.boot_uv;
+	assert(!gp100_volt_sor_prepare_boot_locked(&v, 760000));
+	assert(v.sor_duty == 18);
 }
 
 static void test_pwm_boundary(void)
@@ -1247,6 +1292,36 @@ static void test_raise_supported(void)
 	assert(c.cur_khz == gp100_clk_lowest_opp_khz(SPPLL0) && v.writes == 2);
 }
 
+static void test_repeat_boot_voltage(enum gp100_clk_apply_mode mode)
+{
+	for (int i = 0; i < 4; i++) {
+		struct gp100_clk c = mk();
+		struct nvkm_therm t = { .temp = 54 };
+		struct nvkm_volt v = { .uv = 750000, .min_uv = 700000 };
+		struct nvkm_bios b = { .threshold_uv = 750000, .ceiling = HWMAX,
+				       .low_ceiling = i == 3 ? SPPLL0 : SPPLL0 - 1 };
+		struct nvkm_device dev = { .therm = &t, .volt = &v, .bios = &b };
+		struct gp100_clk_plan plan;
+
+		c.base.subdev.device = &dev;
+		c.gpc_writable = c.boot_saved = c.reclocked = true;
+		c.cur_src = GP100_SRC_SPPLL0;
+		c.cur_khz = SPPLL0;
+		c.boot_uv = v.uv;
+		assert(!gp100_clk_plan_gpc_locked(&c, SPPLL0, GP100_PLAN_LIMIT, &plan));
+		assert(plan.khz == SPPLL0 && plan.req_uv == c.boot_uv);
+
+		/* Same divider, but the rail can change after planning. */
+		if (i)
+			v.uv--;
+		if (i == 2)
+			b.fail_uv = v.uv;
+		assert(!gp100_clk_apply_plan_locked(&c, &plan, mode));
+		assert(c.cur_khz == (i == 1 || i == 2 ? gp100_clk_lowest_opp_khz(SPPLL0) : SPPLL0));
+		assert(plan.khz == c.cur_khz && !v.writes && v.reads == 2);
+	}
+}
+
 static void test_read_only_voltage(enum gp100_clk_apply_mode mode)
 {
 	const struct {
@@ -1809,6 +1884,7 @@ int main(void)
 	test_guard_live_curve();
 	test_guard_voltage_loss();
 	test_pwm_limit();
+	test_native_pwm_return();
 	test_pwm_boundary();
 	test_writable_voltage_loss(GP100_APPLY_AUTO);
 	test_writable_voltage_loss(GP100_APPLY_GUARD);
@@ -1820,6 +1896,9 @@ int main(void)
 	test_failed_raise_temperature(GP100_APPLY_MANUAL);
 	test_raise_supported();
 	test_fan_during_raise();
+	test_repeat_boot_voltage(GP100_APPLY_AUTO);
+	test_repeat_boot_voltage(GP100_APPLY_MANUAL);
+	test_repeat_boot_voltage(GP100_APPLY_GUARD);
 	test_read_only_voltage(GP100_APPLY_AUTO);
 	test_read_only_voltage(GP100_APPLY_MANUAL);
 	test_read_only_voltage(GP100_APPLY_GUARD);
@@ -1907,6 +1986,7 @@ def main():
         extract_func(clk_c.parent.parent / "volt/gp100.c", "gp100_volt_calc_duty("),
         extract_func(clk_c.parent.parent / "volt/base.c", "nvkm_volt_floor_uv("),
         extract_func(clk_c.parent.parent / "volt/gp100.c", "gp100_volt_target_duty("),
+        extract_func(clk_c.parent.parent / "volt/gp100.c", "gp100_volt_sor_prepare_boot_locked("),
         extract_func(clk_c, "gp100_clk_refine_uv("),
         extract_func(clk_c.parent.parent / "bios/vfe.c", "nvbios_vfe_gpc_min_uv("),
         extract_func(clk_c, "gp100_clk_required_uv("),
