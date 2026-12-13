@@ -13772,10 +13772,17 @@ mod tests {
         assert!(!d.wanted(now));
         assert!(!d.bound(now));
         assert!(!d.take_pending());
-        /* Refill-bound stream (50 us pass, 100 us gap -> idle/busy = 2 >= 1/4) engages floor. */
+        /* Short refill-bound burst (10 passes = 1.5 ms < 8 ms) stays unboosted; continuing past
+         * the 8 ms sustained per-context floor (60 passes = 9 ms) engages the floor. */
         for _ in 0..10 {
             d.note(1, t, t + 1_200, now);
             t += 3_600; /* 150 us period = 50 us pass + 100 us gap */
+            now += 150_000;
+        }
+        assert!(!d.wanted(now));
+        for _ in 0..50 {
+            d.note(1, t, t + 1_200, now);
+            t += 3_600;
             now += 150_000;
         }
         assert!(d.wanted(now));
@@ -14338,5 +14345,69 @@ mod tests {
         assert!(fw::syncobj_wait_util_min(true) > 794);
         assert!(fw::syncobj_wait_util_min(true) < 1024);
         assert_eq!(fw::syncobj_wait_util_min(false), 512);
+    }
+
+    #[test]
+    fn test_feed_detector_sustained_per_context_and_split_linger() {
+        const HZ: u64 = 24_000_000;
+        const US: u64 = HZ / 1_000_000;
+
+        /* Zero counter_hz disables detection cleanly. */
+        let zero = fw::FeedDetector::new(0);
+        for i in 0..20u64 {
+            zero.note(1, 1000 + i * 2000, 1000 + i * 2000 + 1000, 1_000_000 + i * 1_000_000);
+        }
+        assert!(!zero.wanted(1_000_000));
+        assert!(!zero.bound(1_000_000));
+
+        /* Short multi-pass UI redraw (< 8 ms total run) never raises CPU floor. */
+        let short = fw::FeedDetector::new(HZ);
+        let mut t = 100_000u64;
+        let mut now = 1_000_000_000u64;
+        for _ in 0..12 {
+            short.note(1, t, t + 200 * US, now);
+            t += 400 * US; /* 200 us busy + 200 us gap -> 12 * 0.4 ms = 4.8 ms < 8 ms */
+            now += 400_000;
+        }
+        assert!(!short.wanted(now));
+
+        /* Unrelated staggered contexts alternating passes never merge into a refill boost. */
+        let staggered = fw::FeedDetector::new(HZ);
+        let mut t = 100_000u64;
+        let mut now = 1_000_000_000u64;
+        for i in 0..24u32 {
+            staggered.note(i % 4, t, t + 400 * US, now);
+            t += 1000 * US; /* each context sees a 3.6 ms gap (> 2 ms max_refill_ticks) */
+            now += 1_000_000;
+        }
+        assert!(!staggered.wanted(now));
+
+        /* Sustained single-context refill-bound stream (>= 8 ms) boosts for 8 ms (FEED_LINGER_NS). */
+        let sustained = fw::FeedDetector::new(HZ);
+        let mut t = 100_000u64;
+        let mut now = 1_000_000_000u64;
+        for _ in 0..16 {
+            sustained.note(3, t, t + 400 * US, now);
+            t += 1000 * US; /* 400 us busy + 600 us gap -> 16 ms run */
+            now += 1_000_000;
+        }
+        let last_now = now - 1_000_000;
+        assert!(sustained.wanted(last_now));
+        assert!(sustained.wanted(last_now + fw::FeedDetector::FEED_LINGER_NS - 1));
+        assert!(!sustained.wanted(last_now + fw::FeedDetector::FEED_LINGER_NS));
+
+        /* GPU-bound stream keeps 20 ms BOUND_LINGER_NS without boosting CPU floor. */
+        let bound = fw::FeedDetector::new(HZ);
+        let mut t = 100_000u64;
+        let mut now = 1_000_000_000u64;
+        for _ in 0..16 {
+            bound.note(5, t, t + 950 * US, now);
+            t += 1000 * US; /* 950 us busy + 50 us gap */
+            now += 1_000_000;
+        }
+        let last_now = now - 1_000_000;
+        assert!(!bound.wanted(last_now));
+        assert!(bound.bound(last_now + fw::FeedDetector::BOUND_LINGER_NS - 1));
+        assert!(!bound.bound(last_now + fw::FeedDetector::BOUND_LINGER_NS));
     }
 }
