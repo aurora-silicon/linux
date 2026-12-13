@@ -2525,6 +2525,13 @@ gp100_clk_enforce_guard(struct nvkm_clk *base)
 			if (cur_khz > ceiling_khz)
 				need_stepdown = true;
 		}
+
+		/* Feedback can expire while checking a late PWM step. */
+		if (drop_from_uv && !need_stepdown &&
+		    gp100_clk_therm_fault(device->therm, temp, clk->therm_throttle_c)) {
+			force_stepdown = true;
+			need_stepdown = true;
+		}
 	}
 
 	if (need_stepdown) {

@@ -266,7 +266,7 @@ struct nvkm_volt {
 	u32 drop_limit;
 	bool recover, read_only;
 	const struct nvkm_volt_func *func;
-	struct nvkm_therm *trip_on_raise;
+	struct nvkm_therm *trip_on_raise, *stall_on_read;
 };
 struct nvkm_volt_func { u32 (*floor_uv)(struct nvkm_volt *, u32); };
 struct nvbios_volt_psv {
@@ -350,6 +350,8 @@ static int nvkm_therm_temp_get(struct nvkm_therm *t)
 }
 static int nvkm_volt_get(struct nvkm_volt *v)
 {
+	if (v->stall_on_read)
+		v->stall_on_read->zero_rpm = true;
 	if (v->reads++ && v->recover)
 		v->uv = 1000000;
 	return v->reads == v->fail_read ? -EIO : v->uv;
@@ -1006,7 +1008,7 @@ static void test_late_boot_drop(void)
 {
 	enum {
 		PIN, UNPIN, ROUNDED, TIMEOUT_AGAIN, REJECTED, NO_PROGRESS,
-		READ_ONLY, AT_BOOT, HIGH_FLOOR, CASES
+		READ_ONLY, AT_BOOT, HIGH_FLOOR, FAN_LOST, CASES
 	};
 
 	for (int i = 0; i < CASES; i++) {
@@ -1018,9 +1020,10 @@ static void test_late_boot_drop(void)
 		};
 		struct nvkm_bios b = { .ceiling = HWMAX, .threshold_uv = 750000 };
 		struct nvkm_device dev = { .therm = &t, .volt = &v, .bios = &b };
-		u32 rate = i == UNPIN ? 1215000 : 1080000;
+		bool unpin = i == UNPIN || i == FAN_LOST;
+		u32 rate = unpin ? 1215000 : 1080000;
 		bool finish = i == PIN || i == UNPIN || i == ROUNDED;
-		int writes = finish || i == TIMEOUT_AGAIN ? 2 : 1;
+		int writes = finish || i == TIMEOUT_AGAIN || i == FAN_LOST ? 2 : 1;
 
 		c.base.subdev.device = &dev;
 		c.gpc_writable = c.boot_saved = c.reclocked = c.pinned = true;
@@ -1036,7 +1039,7 @@ static void test_late_boot_drop(void)
 		assert(v.writes == 1 && c.cur_khz == rate);
 
 		/* An unpinned boot clock normally bypasses the guard. */
-		if (i == UNPIN)
+		if (unpin)
 			c.pinned = false;
 		if (i != NO_PROGRESS)
 			v.uv = 970000;
@@ -1048,6 +1051,12 @@ static void test_late_boot_drop(void)
 			v.uv = c.boot_uv;
 		if (i == HIGH_FLOOR)
 			v.min_uv = 800000;
+		if (i == FAN_LOST) {
+			/* Fan feedback can expire while the guard reads Vcore. */
+			t.spin_temp = t.temp;
+			v.stall_on_read = &t;
+			rate = gp100_clk_lowest_opp_khz(SPPLL0);
+		}
 
 		gp100_clk_enforce_guard(&c.base);
 		assert(v.writes == writes);
