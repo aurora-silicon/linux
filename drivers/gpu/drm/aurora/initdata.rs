@@ -1992,6 +1992,12 @@ pub(crate) fn populate_classic_bundle(
     put_u32(pwr, 0x0aac, 0x3f80_0000);
     put_u32(pwr, 0x0ad8, 8);
     put_u32(pwr, 0x0ae0, 192_000);
+    for &(off, val) in spec.classic_power_policy {
+        put_u32(pwr, off, val);
+    }
+    if let Some(off) = spec.classic_state_bound {
+        put_u32(pwr, off, opp.count as u32);
+    }
 
     /* 6. Opening Classic NOP (0x19) */
     put_u32(priv_buf, 0x1000, abi::DEVCTL_CLASSIC_NOP);
