@@ -816,7 +816,7 @@ static void bcm4377_handle_event(struct bcm4377_data *bcm4377,
 		dev_warn(&bcm4377->pdev->dev,
 			 "event for disabled transfer ring %d\n",
 			 ring->ring_id);
-		goto out;
+		goto unlock;
 	}
 
 	if (ring->d2h_buffers_only &&
@@ -858,6 +858,7 @@ out:
 
 	bcm4377_ring_doorbell(bcm4377, ring->doorbell, head);
 
+unlock:
 	spin_unlock_irqrestore(&ring->lock, flags);
 }
 
@@ -1282,6 +1283,8 @@ static int bcm4377_create_transfer_ring(struct bcm4377_data *bcm4377,
 
 	ret = bcm4377_enqueue(bcm4377, &bcm4377->control_h2d_ring, &msg,
 			      sizeof(msg), true);
+	if (ret)
+		return ret;
 
 	spin_lock_irqsave(&ring->lock, spinlock_flags);
 
@@ -1315,13 +1318,14 @@ static int bcm4377_create_transfer_ring(struct bcm4377_data *bcm4377,
 	ring->enabled = true;
 	spin_unlock_irqrestore(&ring->lock, spinlock_flags);
 
-	return ret;
+	return 0;
 }
 
 static int bcm4377_destroy_transfer_ring(struct bcm4377_data *bcm4377,
 					 struct bcm4377_transfer_ring *ring)
 {
 	struct bcm4377_destroy_transfer_ring_msg msg;
+	unsigned long flags;
 	int ret;
 
 	memset(&msg, 0, sizeof(msg));
@@ -1334,7 +1338,9 @@ static int bcm4377_destroy_transfer_ring(struct bcm4377_data *bcm4377,
 		dev_warn(&bcm4377->pdev->dev,
 			 "failed to destroy transfer ring %d\n", ring->ring_id);
 
+	spin_lock_irqsave(&ring->lock, flags);
 	ring->enabled = false;
+	spin_unlock_irqrestore(&ring->lock, flags);
 	return ret;
 }
 
@@ -1696,9 +1702,9 @@ destroy_sco_d2h:
 destroy_sco_h2d:
 	bcm4377_destroy_transfer_ring(bcm4377, &bcm4377->sco_h2d_ring);
 destroy_hci_d2h:
-	bcm4377_destroy_transfer_ring(bcm4377, &bcm4377->hci_h2d_ring);
-destroy_hci_h2d:
 	bcm4377_destroy_transfer_ring(bcm4377, &bcm4377->hci_d2h_ring);
+destroy_hci_h2d:
+	bcm4377_destroy_transfer_ring(bcm4377, &bcm4377->hci_h2d_ring);
 destroy_sco_event:
 	bcm4377_destroy_completion_ring(bcm4377, &bcm4377->sco_event_ring);
 destroy_sco_ack:
@@ -3004,6 +3010,25 @@ static void bcm4377_hci_free_dev(void *data)
 	hci_free_dev(data);
 }
 
+/*
+ * Remote wakeup keeps the controller running in D0 and wakes the host with an
+ * in-band PCIe MSI. That works only while the PCIe link stays up in
+ * suspend-to-idle; firmware-driven sleep (S2R) and hibernation power down the
+ * link, so quiesce the controller cleanly instead of failing enable_irq_wake()
+ * with -EOPNOTSUPP and aborting system sleep.
+ */
+static bool bcm4377_may_wakeup(struct device *dev)
+{
+	return device_may_wakeup(dev) && !pm_suspend_via_firmware() &&
+	       pm_suspend_target_state == PM_SUSPEND_TO_IDLE;
+}
+
+/*
+ * The HCI core asks from its PM_SUSPEND_PREPARE notifier, before
+ * pm_suspend_target_state is set, so this can't tell s2idle from deep sleep.
+ * Programming the event filter before a deep sleep is harmless: only
+ * __bcm4377_suspend() arms the wake IRQ, and it checks the target state.
+ */
 static bool bcm4377_hci_wakeup(struct hci_dev *hdev)
 {
 	struct bcm4377_data *bcm4377 = hci_get_drvdata(hdev);
@@ -3339,11 +3364,10 @@ static int bcm4377_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (irq <= 0)
 		return -ENODEV;
 
-	ret = devm_request_irq(&pdev->dev, irq, bcm4377_irq, 0, "bcm4377",
-			       bcm4377);
-	if (ret)
-		return ret;
-
+	/*
+	 * Allocate and bind hdev before arming the IRQ so devres LIFO teardown
+	 * frees the IRQ before hci_free_dev() runs.
+	 */
 	hdev = hci_alloc_dev();
 	if (!hdev)
 		return -ENOMEM;
@@ -3381,6 +3405,11 @@ static int bcm4377_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	pci_set_drvdata(pdev, bcm4377);
 	hci_set_drvdata(hdev, bcm4377);
 	SET_HCIDEV_DEV(hdev, &pdev->dev);
+
+	ret = devm_request_irq(&pdev->dev, irq, bcm4377_irq, 0, "bcm4377",
+			       bcm4377);
+	if (ret)
+		return ret;
 
 	ret = bcm4377_boot(bcm4377);
 	if (ret)
@@ -3499,7 +3528,7 @@ static int __bcm4377_suspend(struct device *dev, bool wake)
 		return ret;
 	}
 
-	if (wake && device_may_wakeup(dev)) {
+	if (wake && bcm4377_may_wakeup(dev)) {
 		ret = enable_irq_wake(pdev->irq);
 		if (ret) {
 			int resume_ret;

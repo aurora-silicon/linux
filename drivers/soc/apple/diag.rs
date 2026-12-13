@@ -342,6 +342,12 @@ pub(crate) fn clear_trusted_refusal() {
     unsafe { sep_diag_clear_trusted_refusal() };
 }
 
+/// Refusals counted since the last reset, for the tests.
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+pub(crate) fn xart_guard_refusals_for_test() -> u32 {
+    REFUSALS.load(Relaxed)
+}
+
 #[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
 pub(crate) fn set_trusted_for_test(word: &Atomic<i32>, state: Trusted) {
     kernel::static_assert!(size_of::<Atomic<i32>>() == size_of::<kernel::bindings::atomic_t>());

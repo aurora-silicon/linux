@@ -813,7 +813,8 @@
 		reg = <0x2 0xcf000000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1282 IRQ_TYPE_LEVEL_HIGH>;
-		power-domains = <&ps_jpg>;
+		power-domains = <&ps_jpg>, <&pmp_report_jpg>;
+		power-domain-names = "core", "perf";
 		iommus = <&dart_jpeg0 0>;
 		status = "okay";
 	};
@@ -823,7 +824,8 @@
 		reg = <0x2 0xcf008000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1287 IRQ_TYPE_LEVEL_HIGH>;
-		power-domains = <&ps_jpg>;
+		power-domains = <&ps_jpg>, <&pmp_report_jpg>;
+		power-domain-names = "core", "perf";
 		iommus = <&dart_jpeg1 0>;
 		status = "okay";
 	};

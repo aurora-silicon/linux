@@ -1013,7 +1013,6 @@ static void cec_adap_classic_ep29_fw_gate_test(struct kunit *test)
 		DCP_FIRMWARE_V_26_6,
 		DCP_FIRMWARE_M4,
 		DCP_FIRMWARE_V_26_6_DESKTOP,
-		DCP_FIRMWARE_IBOOT,
 	};
 	struct dcp_cec_test_ctx *ctx = dcp_cec_test_setup(test);
 	struct dcp_cec *cec = ctx->dcp->cec;
@@ -1035,7 +1034,18 @@ static void cec_adap_classic_ep29_fw_gate_test(struct kunit *test)
 		KUNIT_EXPECT_NULL(test, cec->srv);
 	}
 
-	/* Firmware 27.2 (captured on T6030) is admitted on endpoint 0x29. */
+	/* Firmware 27.2 (T6030) and iBoot (T8152) are admitted on endpoint 0x29. */
+	ctx->dcp->fw_compat = DCP_FIRMWARE_IBOOT;
+	KUNIT_EXPECT_TRUE(test, dcp_cec_has_endpoint(ctx->dcp));
+	dcp_cec_iboot_init(&ctx->srv[0], "dispext0:dcpav-cec-interface-ep",
+			   NULL, 0);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, ctx->open_calls, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, cec->srv, &ctx->srv[0]);
+	dcp_cec_iboot_teardown(&ctx->srv[0]);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_NULL(test, cec->srv);
+
 	ctx->dcp->fw_compat = DCP_FIRMWARE_V_27_0;
 	KUNIT_EXPECT_TRUE(test, dcp_cec_has_endpoint(ctx->dcp));
 
@@ -1045,7 +1055,7 @@ static void cec_adap_classic_ep29_fw_gate_test(struct kunit *test)
 	dcp_cec_service_init(&ctx->srv[0], "dcpav-cec-interface-epic",
 			     "DCPDPCECInterface", 0);
 	flush_work(&cec->lifecycle_work);
-	KUNIT_EXPECT_EQ(test, ctx->open_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->open_calls, 1U);
 	KUNIT_EXPECT_NULL(test, cec->srv);
 	WRITE_ONCE(ctx->dcp->active_typec_route, NULL);
 

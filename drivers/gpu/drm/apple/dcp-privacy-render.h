@@ -166,8 +166,8 @@ dcp_privacy_rgb_mix(unsigned int left, unsigned int right, unsigned int weight)
 static inline unsigned int
 dcp_privacy_colour(unsigned int mask, int along, int length, bool closed)
 {
-	unsigned int colours[3], count = 0, i;
-	int blend = length * DCP_PRIVACY_BLEND_PERCENT / 200;
+	unsigned int colours[3], count = 0, seams, i;
+	int blend;
 
 	if (mask & DCP_PRIVACY_HQ_MIC)
 		colours[count++] = DCP_PRIVACY_RED;
@@ -179,6 +179,10 @@ dcp_privacy_colour(unsigned int mask, int along, int length, bool closed)
 		return 0;
 	if (count == 1)
 		return colours[0];
+
+	/* Share the transition length across the interior joins and the wrap. */
+	seams = closed ? count : count - 1;
+	blend = length * DCP_PRIVACY_BLEND_PERCENT / (200 * seams);
 
 	if (closed && (along < blend || along > length - blend)) {
 		int distance = along < blend ? along : along - length;

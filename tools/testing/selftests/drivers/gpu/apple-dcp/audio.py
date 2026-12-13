@@ -141,7 +141,11 @@ static unsigned errs, armed;
 #define AV_AUDIOSRV_REPLACE_MS 1000
 static int system_wq;
 static unsigned long msecs_to_jiffies(unsigned m) {return m;}
-#define mod_delayed_work(wq, w, j) ((void)(wq), (void)(w), (void)(j), armed++)
+struct work_struct {bool pending;};
+#define to_delayed_work(w) (w)
+#define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
+#define delayed_work_pending(w) ((w)->pending)
+#define mod_delayed_work(wq, w, j) ((void)(wq), (void)(j), (w)->pending = true, armed++)
 struct device {int unused;};
 struct platform_device {int unused;};
 struct lock {int held;};
@@ -162,7 +166,9 @@ struct audiosrv_data {
     u64 gen, v27_boot_gen;
     struct platform_device *audio_dev;
     struct {u32 open, close;} cmds;
-    int open_check_wq, open_refused;
+    struct work_struct open_check_wq;
+    u64 open_commits;
+    int open_refused;
     struct device *open_check_dev;
 };
 struct apple_dcp {struct device *dev; struct apple_dcp_afkep *avep; struct audiosrv_data *audiosrv;};
@@ -205,7 +211,8 @@ static int afk_service_call(struct apple_epic_service *s, int group, u32 cmd, co
     return prefix + block(source, 'static bool av_audiosrv_published(') + '\n' + block(
         source, 'void av_service_connect(') + '\n' + block(
         source, 'static void __av_service_disconnect(') + '\n' + block(
-        source, 'void av_service_disconnect(') + r'''
+        source, 'void av_service_disconnect(') + '\n' + block(
+        source, 'static void av_work_open_check(') + r'''
 int main(void)
 {
     struct device dev = {0};
@@ -286,6 +293,29 @@ int main(void)
     assert(calls == 7 && last_cmd == 4 && asrv.srv == &next && !asrv.is_open && connects == 4);
     assert(!next.pins);
     asrv.srv = &srv;
+
+    /* The successful retry resolved the refusal, even after a Close. */
+    call_ret = -EINVAL;
+    av_service_connect(&dcp);
+    assert(asrv.open_refused == -EINVAL && armed == 2);
+    call_ret = 0;
+    av_service_connect(&dcp);
+    assert(asrv.is_open && asrv.open_commits == 3);
+    av_service_disconnect(&dcp);
+    assert(!asrv.is_open && asrv.open_check_wq.pending);
+    asrv.open_check_wq.pending = false;
+    av_work_open_check(&asrv.open_check_wq);
+    assert(errs == 1 && !asrv.open_refused);
+
+    /* An older callback must leave a rearmed refusal to its own deadline. */
+    call_ret = -EINVAL;
+    av_service_connect(&dcp);
+    assert(asrv.open_check_wq.pending && armed == 3);
+    av_work_open_check(&asrv.open_check_wq);
+    assert(errs == 1 && asrv.open_refused == -EINVAL);
+    asrv.open_check_wq.pending = false;
+    av_work_open_check(&asrv.open_check_wq);
+    assert(errs == 2 && !asrv.open_refused);
     assert(!srv.pins && !asrv.srv_rwsem.held && !asrv.plug_lock.held);
     return 0;
 }

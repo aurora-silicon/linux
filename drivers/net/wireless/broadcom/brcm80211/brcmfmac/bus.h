@@ -90,6 +90,8 @@ struct brcmf_bus_dcmd {
  * @ctl_stall: a control request got no response or could not be queued;
  *	@stalls counts such requests since the last one that completed
  *	(optional).
+ * @set_link_active: notify the bus whether any wireless interface currently
+ *	has carrier (associated / AP active) (optional).
  *
  * This structure provides an abstract interface towards the
  * bus specific driver. For control messages to common driver
@@ -113,6 +115,7 @@ struct brcmf_bus_ops {
 	void (*remove)(struct device *dev);
 	void (*d2h_mb_rx)(struct device *dev, u32 data);
 	void (*ctl_stall)(struct device *dev, u32 stalls);
+	void (*set_link_active)(struct device *dev, bool active);
 };
 
 
@@ -254,6 +257,13 @@ void brcmf_bus_wowl_config(struct brcmf_bus *bus, bool enabled)
 {
 	if (bus->ops->wowl_config)
 		bus->ops->wowl_config(bus->dev, enabled);
+}
+
+static inline
+void brcmf_bus_set_link_active(struct brcmf_bus *bus, bool active)
+{
+	if (bus->ops->set_link_active)
+		bus->ops->set_link_active(bus->dev, active);
 }
 
 static inline size_t brcmf_bus_get_ramsize(struct brcmf_bus *bus)

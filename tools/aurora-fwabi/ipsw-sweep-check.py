@@ -28,6 +28,7 @@ Usage: tools/aurora-fwabi/ipsw-sweep-check.py [--tree DIR] [--sweep FILE] [--str
   --strict  warnings fail too
 """
 import argparse
+import importlib.util
 import json
 import re
 import sys
@@ -189,8 +190,8 @@ def files(tree):
 
 def name_at(t, pos):
     line = t[t.rfind('\n', 0, pos) + 1:t.find('\n', pos)]
-    m = re.search(r'#define\s+(\w+)', line) or re.search(r'(?:const|static|let)\s+(?:mut\s+)?(\w+)', line) \
-        or re.search(r'(\w+)\s*[:=]', line)
+    m = re.search(r'#define\s+(\w+)', line) or re.search(r'\bchar\s+(\w+)\s*\[', line) \
+        or re.search(r'(?:const|static|let)\s+(?:mut\s+)?(\w+)', line) or re.search(r'(\w+)\s*[:=]', line)
     if m:
         return m[1]
     prev = t[max(0, pos - 400):pos]
@@ -258,6 +259,20 @@ def gpu_abi(tree):
     return arrs, words
 
 
+
+def gpu_over(tree):
+    """The deliberate over-allocations gpu-fw-gen.py allows, as {(build, GPU): {table index}}."""
+    spec = importlib.util.spec_from_file_location('gpu_fw_gen', Path(__file__).with_name('gpu-fw-gen.py'))
+    gen = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gen)
+    facts = Path(tree) / 'drivers/gpu/drm/asahi/gpu-fw-facts.json'
+    index = json.loads(facts.read_text())['allocation_index'] if facts.exists() else []
+    over = {}
+    for (b, c, name) in getattr(gen, 'ALLOWANCES', {}):
+        if name in index:
+            over.setdefault((b, c), set()).add(index.index(name))
+    return over
+
 def check(tree, sweep):
     fails, warns = [], []
     # identity: compare per (kind, file, name) group
@@ -293,6 +308,7 @@ def check(tree, sweep):
                 fails.append(f'{t}: tag(s) {" ".join(miss)} are not methods of {b}')
     # GPU allocation tables and version words
     arrs, words = gpu_abi(tree)
+    over = gpu_over(tree)
     comp_sizes = {(b, c): r['sizes'] for b, chips in sweep['gpu_abi'].items() for c, r in chips.items() if r.get('sizes')}
     comp_words = {w for chips in sweep['gpu_abi'].values() for r in chips.values() for w in r.get('version_words', [])}
     for name, v in sorted(list(arrs.items()) + list(words.items())):
@@ -301,7 +317,10 @@ def check(tree, sweep):
     arrs = {k: v for k, v in arrs.items() if v is not None}
     words = {k: v for k, v in words.items() if v is not None}
     for name, v in sorted(arrs.items()):
-        hit = [f'{b}/{c}' for (b, c), s in comp_sizes.items() if s == v]
+        # Equal, or larger only where gpu-fw-gen.py allows an over-allocation.
+        hit = [f'{b}/{c}' for (b, c), s in comp_sizes.items()
+               if len(s) == len(v) and all(x == y or (i in over.get((b, c), ()) and y > x)
+                                           for i, (x, y) in enumerate(zip(s, v)))]
         if not hit:
             (fails if name in sweep['gpu_matched'] else warns).append(
                 f'{name}: equals no allocation table computed for any swept build')

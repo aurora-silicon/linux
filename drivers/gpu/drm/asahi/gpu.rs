@@ -674,6 +674,11 @@ pub(crate) trait Gpu: Send + Sync {
     fn tracked_submission(&self) -> bool {
         false
     }
+    /// Whether VM_BIND accepts DRM_ASAHI_BIND_SPARSE_TILE. A GPU that returns true must also
+    /// report DRM_ASAHI_FEATURE_SPARSE_TILES.
+    fn sparse_tiles(&self) -> bool {
+        false
+    }
     /// Whether SOFT_FAULTS may be advertised when `fault_control` selects soft faults.
     fn soft_faults(&self) -> bool {
         true

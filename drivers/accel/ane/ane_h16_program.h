@@ -285,9 +285,10 @@ struct ane_h16_export {
 #define ANE_H16_MAX_BANKS 8
 
 struct ane_h16_bank {
-	struct ane_fw_surface surfaces[ANE_H16_SURFACES];
-	struct ane_h16_resource resources[ANE_H16_SURFACES];
-	struct ane_h16_export *exports[ANE_H16_SURFACES];
+	struct ane_fw_surface surfaces[ANE_H16_SURFACES_MAX];
+	struct ane_h16_resource resources[ANE_H16_SURFACES_MAX];
+	struct ane_h16_export *exports[ANE_H16_SURFACES_MAX];
+	struct ane_h16_execute_buffer exec_buffers[ANE_H16_SURFACES_MAX + 1];
 };
 
 struct ane_h16_program {
@@ -298,12 +299,12 @@ struct ane_h16_program {
 	struct ane_fw_surface regions[ANE_H16_REGIONS];
 	struct ane_fw_surface aux[ANE_H16_AUX_COUNT];
 	struct ane_h16_load_slot slots[ANE_H16_LOAD_SLOTS];
-	struct ane_h16_resource resources[ANE_H16_SURFACES];
-	struct ane_fw_surface *surfaces[ANE_H16_SURFACES];
+	struct ane_h16_resource resources[ANE_H16_SURFACES_MAX];
+	struct ane_fw_surface *surfaces[ANE_H16_SURFACES_MAX];
 	/* Mapped surfaces, by region; the program holds one reference each. */
 	struct ane_h16_export *exports[ANE_H16_REGIONS];
 	/* Region index in plan.regions[] for each surface 0..resource_count-1. */
-	u8 surface_region[ANE_H16_SURFACES];
+	u8 surface_region[ANE_H16_SURFACES_MAX];
 	/* Extra surface banks (1..bank_count-1); bank 0 lives in regions/resources. */
 	struct ane_h16_bank *extra_banks;
 	unsigned int bank_count;
@@ -311,13 +312,20 @@ struct ane_h16_program {
 	unsigned int bar_count;
 	unsigned int resource_count;
 	/* Per-surface buffer size from the generic section, sent in EXECUTE. */
-	u64 declared[ANE_H16_SURFACES];
+	u64 declared[ANE_H16_SURFACES_MAX];
 	/*
 	 * The __DATA scratch: a kernel-owned EXECUTE input that carries the
 	 * DRAM edges between tasks. Userspace never sees or fills it.
 	 */
 	struct ane_h16_execute_buffer scratch;
 	bool has_scratch;
+	/*
+	 * The EXECUTE buffer list, built once at LOAD before the program is
+	 * published: every surface in HWX order, then the scratch. Requests
+	 * send it as it is; only the key, UUID and queued flag vary.
+	 */
+	struct ane_h16_execute_buffer exec_buffers[ANE_H16_SURFACES_MAX + 1];
+	unsigned int exec_count;
 	struct ane_h16_session *session;
 	/* Session-local identity; firmware program IDs are reused after UNLOAD. */
 	u64 generation;
@@ -367,6 +375,18 @@ ane_h16_program_resources(struct ane_h16_program *p, unsigned int bank)
 	if (!p->extra_banks)
 		return NULL;
 	return p->extra_banks[bank - 1].resources;
+}
+
+static inline const struct ane_h16_execute_buffer *
+ane_h16_program_exec_buffers(const struct ane_h16_program *p, unsigned int bank)
+{
+	if (bank >= ane_h16_program_banks(p))
+		return NULL;
+	if (!bank)
+		return p->exec_buffers;
+	if (!p->extra_banks)
+		return NULL;
+	return p->extra_banks[bank - 1].exec_buffers;
 }
 
 /* The quiet time that ends serving the SHAREDMALLOC ring after UNLOAD. */
@@ -518,6 +538,10 @@ struct ane_h16_session {
 	 * the firmware work of its own, so gating stays off until it is unset.
 	 */
 	bool peer;
+	/* Peer mcache size and spill DSID configured in this firmware epoch. */
+	bool mcache_ready;
+	bool mcache_dsid_set;
+	u32 mcache_size;
 	/* Reports served outside any request with no request waiting for them. */
 	u64 peer_reports;
 	/* Consecutive peer channel IRQs with no channel or mailbox work. */

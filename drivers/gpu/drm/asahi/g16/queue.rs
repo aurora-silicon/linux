@@ -318,6 +318,7 @@ impl Queue {
             quarantined_pb_mask: self.shared.quarantined_pb_mask.load(Ordering::Acquire),
             next_pb_slot: &self.shared.next_pb_slot,
             active_render_vms: &self.shared.active_render_vms,
+            compute_seeds: self.cfg.compute_seeds,
         };
         let resources = self
             .vm
