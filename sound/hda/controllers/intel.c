@@ -799,10 +799,12 @@ static int azx_acquire_irq(struct azx *chip, int do_disconnect)
 		if (ret < 0) {
 			/*
 			 * Hosts without legacy INTx (such as Apple Silicon PCIe)
-			 * must fall back to MSI when a quirk disabled it unless
-			 * the user explicitly passed enable_msi=0.
+			 * must fall back to MSI during initial IRQ acquisition
+			 * when a quirk disabled it unless enable_msi=0 was set.
+			 * Never re-enable MSI in disable_msi_reset_irq()
+			 * (do_disconnect != 0), or timeout recovery can loop.
 			 */
-			if (chip->msi || enable_msi == 0 ||
+			if (do_disconnect || chip->msi || enable_msi == 0 ||
 			    pci_alloc_irq_vectors(chip->pci, 1, 1, PCI_IRQ_MSI) < 0)
 				return ret;
 			dev_info(chip->card->dev,
