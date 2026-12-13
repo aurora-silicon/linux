@@ -1537,6 +1537,13 @@ static int apple_pmc_domain_power_off(struct generic_pm_domain *genpd)
 	return apple_pmc_agent_enable(dom->pmc, dom->agent, false);
 }
 
+static void apple_pmc_domain_destroy(struct apple_pmc_domain *dom)
+{
+	of_node_put(dom->np);
+	kfree(dom->genpd.name);
+	kfree(dom);
+}
+
 static void apple_pmc_domain_free(struct apple_pmc_domain *dom)
 {
 	if (dom->consumer_switched)
@@ -1550,16 +1557,64 @@ static void apple_pmc_domain_free(struct apple_pmc_domain *dom)
 		return;
 	}
 free:
-	of_node_put(dom->np);
-	kfree(dom->genpd.name);
-	kfree(dom);
+	apple_pmc_domain_destroy(dom);
+}
+
+static struct apple_pmc_domain *
+apple_pmc_domain_alloc(struct apple_pmc *pmc, struct device_node *np)
+{
+	struct apple_pmc_domain *dom;
+	const char *label;
+
+	dom = kzalloc_obj(*dom);
+	if (!dom)
+		return ERR_PTR(-ENOMEM);
+
+	dom->pmc = pmc;
+	dom->np = of_node_get(np);
+	if (of_property_read_string(np, "label", &label))
+		label = np->name;
+	dom->genpd.name = kasprintf(GFP_KERNEL, "pmc-%s", label);
+	if (!dom->genpd.name) {
+		apple_pmc_domain_destroy(dom);
+		return ERR_PTR(-ENOMEM);
+	}
+	dom->genpd.power_on = apple_pmc_domain_power_on;
+	dom->genpd.power_off = apple_pmc_domain_power_off;
+
+	return dom;
+}
+
+static int apple_pmc_domain_register(struct apple_pmc *pmc,
+				     struct apple_pmc_domain *dom,
+				     bool is_off, bool add_subdomains)
+{
+	struct device_node *np = dom->np;
+	int ret;
+
+	ret = pm_genpd_init(&dom->genpd, NULL, is_off);
+	if (ret) {
+		dev_err_probe(pmc->dev, ret, "%pOF: genpd init failed\n", np);
+		apple_pmc_domain_destroy(dom);
+		return ret;
+	}
+	list_add_tail(&dom->list, &pmc->domains);
+
+	if (add_subdomains) {
+		ret = of_genpd_add_subdomains(np, &dom->genpd);
+		if (ret)
+			return dev_err_probe(pmc->dev, ret,
+					     "%pOF: failed to join parent domain\n",
+					     np);
+	}
+
+	return 0;
 }
 
 static int apple_pmc_domain_add(struct apple_pmc *pmc, struct device_node *np)
 {
 	struct device *dev = pmc->dev;
 	struct apple_pmc_domain *dom;
-	const char *label;
 	u32 agent;
 	int ret;
 
@@ -1574,45 +1629,19 @@ static int apple_pmc_domain_add(struct apple_pmc *pmc, struct device_node *np)
 				     "%pOF: agent %u is also static\n", np,
 				     agent);
 
-	dom = kzalloc_obj(*dom);
-	if (!dom)
-		return -ENOMEM;
+	dom = apple_pmc_domain_alloc(pmc, np);
+	if (IS_ERR(dom))
+		return PTR_ERR(dom);
 
-	dom->pmc = pmc;
-	dom->np = of_node_get(np);
 	dom->agent = agent;
-	if (of_property_read_string(np, "label", &label))
-		label = np->name;
-	dom->genpd.name = kasprintf(GFP_KERNEL, "pmc-%s", label);
-	if (!dom->genpd.name) {
-		of_node_put(dom->np);
-		kfree(dom);
-		return -ENOMEM;
-	}
-	dom->genpd.power_on = apple_pmc_domain_power_on;
-	dom->genpd.power_off = apple_pmc_domain_power_off;
 
 	/*
 	 * Start from the hardware state, so that an agent enabled by the
 	 * bootloader is not disabled under a device that is still running.
 	 */
-	ret = pm_genpd_init(&dom->genpd, NULL,
-			    !(apple_pmc_enable_read(pmc, 0) & BIT(agent)));
-	if (ret) {
-		of_node_put(dom->np);
-		kfree(dom->genpd.name);
-		kfree(dom);
-		return dev_err_probe(dev, ret, "%pOF: genpd init failed\n", np);
-	}
-	list_add_tail(&dom->list, &pmc->domains);
-
-	ret = of_genpd_add_subdomains(np, &dom->genpd);
-	if (ret)
-		return dev_err_probe(dev, ret,
-				     "%pOF: failed to join parent domain\n",
-				     np);
-
-	return 0;
+	return apple_pmc_domain_register(pmc, dom,
+					 !(apple_pmc_enable_read(pmc, 0) & BIT(agent)),
+					 true);
 }
 
 /*
@@ -1624,51 +1653,24 @@ static int apple_pmc_cluster_add(struct apple_pmc *pmc, struct device_node *np)
 {
 	struct device *dev = pmc->dev;
 	struct apple_pmc_domain *dom;
-	const char *label;
 	u32 bit;
-	int ret;
 
 	if (!pmc->clusters)
 		return dev_err_probe(dev, -EINVAL, "%pOF: no clusters region\n", np);
 	if (of_property_read_u32(np, "apple,cluster-bit", &bit) || bit >= 32)
 		return dev_err_probe(dev, -EINVAL, "%pOF: invalid cluster bit\n", np);
 
-	dom = kzalloc_obj(*dom);
-	if (!dom)
-		return -ENOMEM;
+	dom = apple_pmc_domain_alloc(pmc, np);
+	if (IS_ERR(dom))
+		return PTR_ERR(dom);
 
-	dom->pmc = pmc;
-	dom->np = of_node_get(np);
 	dom->cluster = true;
 	dom->bit = bit;
-	if (of_property_read_string(np, "label", &label))
-		label = np->name;
-	dom->genpd.name = kasprintf(GFP_KERNEL, "pmc-%s", label);
-	if (!dom->genpd.name) {
-		of_node_put(dom->np);
-		kfree(dom);
-		return -ENOMEM;
-	}
-	dom->genpd.power_on = apple_pmc_domain_power_on;
-	dom->genpd.power_off = apple_pmc_domain_power_off;
 
-	ret = pm_genpd_init(&dom->genpd, NULL,
-			    !(readl(pmc->clusters + APPLE_PMC_CLUSTER_STATUS) & BIT(bit)));
-	if (ret) {
-		of_node_put(dom->np);
-		kfree(dom->genpd.name);
-		kfree(dom);
-		return dev_err_probe(dev, ret, "%pOF: genpd init failed\n", np);
-	}
-	list_add_tail(&dom->list, &pmc->domains);
-
-	ret = of_genpd_add_subdomains(np, &dom->genpd);
-	if (ret)
-		return dev_err_probe(dev, ret,
-				     "%pOF: failed to join parent domain\n",
-				     np);
-
-	return 0;
+	return apple_pmc_domain_register(pmc, dom,
+					 !(readl(pmc->clusters + APPLE_PMC_CLUSTER_STATUS) &
+					   BIT(bit)),
+					 true);
 }
 
 /*
@@ -1704,7 +1706,6 @@ static int apple_pmc_interface_add(struct apple_pmc *pmc, struct device_node *np
 	const struct apple_pmc_hw *hw = pmc->hw;
 	struct device *dev = pmc->dev;
 	struct apple_pmc_domain *dom;
-	const char *label;
 	u32 bwr, boost, dvmr = 0;
 	bool has_dvmr = false;
 	int ret;
@@ -1729,25 +1730,15 @@ static int apple_pmc_interface_add(struct apple_pmc *pmc, struct device_node *np
 		}
 	}
 
-	dom = kzalloc_obj(*dom);
-	if (!dom)
-		return -ENOMEM;
+	dom = apple_pmc_domain_alloc(pmc, np);
+	if (IS_ERR(dom))
+		return PTR_ERR(dom);
 
-	dom->pmc = pmc;
-	dom->np = of_node_get(np);
 	dom->interface = true;
 	dom->bwr_bit = bwr;
 	dom->boost_bit = boost;
 	dom->has_dvmr = has_dvmr;
 	dom->dvmr_bit = dvmr;
-	if (of_property_read_string(np, "label", &label))
-		label = np->name;
-	dom->genpd.name = kasprintf(GFP_KERNEL, "pmc-%s", label);
-	if (!dom->genpd.name) {
-		of_node_put(dom->np);
-		kfree(dom);
-		return -ENOMEM;
-	}
 
 	/* Its consumer clears and restores its bits: no genpd domain. */
 	dom->consumer_switched = of_property_read_bool(np, "apple,consumer-switched");
@@ -1765,10 +1756,9 @@ static int apple_pmc_interface_add(struct apple_pmc *pmc, struct device_node *np
 
 	ret = apple_pmc_interface_init(pmc, dom);
 	if (ret) {
-		of_node_put(dom->np);
-		kfree(dom->genpd.name);
-		kfree(dom);
-		return dev_err_probe(dev, ret, "%pOF: genpd init failed\n", np);
+		dev_err_probe(dev, ret, "%pOF: genpd init failed\n", np);
+		apple_pmc_domain_destroy(dom);
+		return ret;
 	}
 	list_add_tail(&dom->list, &pmc->domains);
 	pmc->bwr_bits |= BIT(bwr);
@@ -1791,7 +1781,6 @@ static int apple_pmc_floor_add(struct apple_pmc *pmc, struct device_node *np)
 	const struct apple_pmc_hw *hw = pmc->hw;
 	struct device *dev = pmc->dev;
 	struct apple_pmc_domain *dom;
-	const char *label;
 	u32 rail, level;
 	int ret;
 
@@ -1809,34 +1798,17 @@ static int apple_pmc_floor_add(struct apple_pmc *pmc, struct device_node *np)
 		return dev_err_probe(dev, -EINVAL,
 				     "%pOF: the AP agent is not a static voter\n", np);
 
-	dom = kzalloc_obj(*dom);
-	if (!dom)
-		return -ENOMEM;
+	dom = apple_pmc_domain_alloc(pmc, np);
+	if (IS_ERR(dom))
+		return PTR_ERR(dom);
 
-	dom->pmc = pmc;
-	dom->np = of_node_get(np);
 	dom->floor = true;
 	dom->rail = rail;
 	dom->level = level;
-	if (of_property_read_string(np, "label", &label))
-		label = np->name;
-	dom->genpd.name = kasprintf(GFP_KERNEL, "pmc-%s", label);
-	if (!dom->genpd.name) {
-		of_node_put(dom->np);
-		kfree(dom);
-		return -ENOMEM;
-	}
-	dom->genpd.power_on = apple_pmc_domain_power_on;
-	dom->genpd.power_off = apple_pmc_domain_power_off;
 
-	ret = pm_genpd_init(&dom->genpd, NULL, true);
-	if (ret) {
-		of_node_put(dom->np);
-		kfree(dom->genpd.name);
-		kfree(dom);
-		return dev_err_probe(dev, ret, "%pOF: genpd init failed\n", np);
-	}
-	list_add_tail(&dom->list, &pmc->domains);
+	ret = apple_pmc_domain_register(pmc, dom, true, false);
+	if (ret)
+		return ret;
 	pmc->floor_rails |= BIT(rail);
 
 	return 0;
@@ -2358,8 +2330,13 @@ static struct platform_driver apple_pmc_driver = {
 
 static int __init apple_pmc_init(void)
 {
+	int ret;
+
 	apple_pmc_debugfs_root = debugfs_create_dir("apple-pmc", NULL);
-	return platform_driver_register(&apple_pmc_driver);
+	ret = platform_driver_register(&apple_pmc_driver);
+	if (ret)
+		debugfs_remove_recursive(apple_pmc_debugfs_root);
+	return ret;
 }
 module_init(apple_pmc_init);
 
