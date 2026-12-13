@@ -3422,18 +3422,34 @@ static bool dcp_typec_last_modeset_failed(struct apple_dcp *dcp)
  */
 static void dcp_typec_modeset_done(struct apple_dcp *dcp, int ret)
 {
+	bool failed = false;
+
 	if (!dcp_typec_recovers_modeset(dcp))
 		return;
 	if (ret) {
-		/* Not for a display unplugged meanwhile: the next one's is its own. */
-		if (READ_ONCE(dcp->typec_cable_connected)) {
-			WRITE_ONCE(dcp->typec_modeset_failed, true);
-			dcp_link_recovery_arm(dcp);
+		/* Not for a display unplugged meanwhile: the next one's is its own.
+		 * Checked and set under hpd_mutex, where an unplug clears the
+		 * flag, so that a cable taken during the mode set keeps no
+		 * recovery of the display that went.
+		 */
+		scoped_guard(mutex, &dcp->hpd_mutex) {
+			if (dcp->typec_cable_connected) {
+				WRITE_ONCE(dcp->typec_modeset_failed, true);
+				failed = true;
+			}
 		}
+		if (failed)
+			dcp_link_recovery_arm(dcp);
 	} else if (READ_ONCE(dcp->typec_modeset_failed)) {
+		/*
+		 * The count that drops a pending try goes in before the flag
+		 * clears: a recovery that reads the flag as clear must not
+		 * still find the count matching its own (dcp_link_recovery_done()
+		 * takes both under relink_lock).
+		 */
+		dcp_link_recovery_done(dcp);
 		WRITE_ONCE(dcp->typec_modeset_failed, false);
 		dcp->tunnel_power_cycles = 0;
-		dcp_link_recovery_done(dcp);
 	}
 }
 

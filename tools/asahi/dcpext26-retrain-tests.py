@@ -20,9 +20,13 @@ if '--arm-on-success' in sys.argv:
     assert body.count(old) == 1
     body = body.replace(old, '\tif (true) {\n\t\t/* Not for a display unplugged')
 if '--arm-unplugged' in sys.argv:
-    old = '\t\tif (READ_ONCE(dcp->typec_cable_connected)) {'
+    old = '\t\t\tif (dcp->typec_cable_connected) {'
     assert body.count(old) == 1
-    body = body.replace(old, '\t\tif (true) {')
+    body = body.replace(old, '\t\t\tif (true) {')
+if '--clear-before-done' in sys.argv:
+    old = '\t\tdcp_link_recovery_done(dcp);\n\t\tWRITE_ONCE(dcp->typec_modeset_failed, false);'
+    assert body.count(old) == 1
+    body = body.replace(old, '\t\tWRITE_ONCE(dcp->typec_modeset_failed, false);\n\t\tdcp_link_recovery_done(dcp);')
 if '--count-hdmi-cycle' in sys.argv:
     old = ' &&\n\t\t\t    dcp_retrain_power_cycles(dcp)) {'
     assert body.count(old) == 1
@@ -40,6 +44,8 @@ pre = r'''
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define atomic_inc(v) ((*(v))++)
+struct mutex { int unused; };
+#define scoped_guard(kind, lock) for (int once_ = ((void)(lock), 1); once_; once_ = 0)
 #define DCP_TUNNEL_POWER_CYCLES 2
 enum { DCP_FIRMWARE_V_13_5 = 135, DCP_FIRMWARE_H17P = 170 };
 struct mode { int id; };
@@ -55,6 +61,7 @@ struct apple_dcp { bool native, admitted, external_stopped, main_display, extern
 		   bool typec_modeset_failed, typec_cable_connected;
 		   unsigned int tunnel_power_cycles; struct device *dev;
 		   unsigned int fw_compat, link_recovery_tries; int modesets_done;
+		   struct mutex hpd_mutex;
 		   struct { bool valid; } mode_state; };
 struct drm_mode_set { struct drm_crtc *crtc; };
 static int resets, toggles, releases, transition;
@@ -62,7 +69,14 @@ static bool lost, unlisted, follows, t604x = true, typec = true, retained, t6020
 static int recoveries;
 static bool __attribute__((unused)) dcp_is_usb4_output(struct apple_dcp *d) { return usb4; }
 static void dcp_link_recovery_arm(struct apple_dcp *d) { assert(d->typec_modeset_failed); recoveries++; }
-static void dcp_link_recovery_done(struct apple_dcp *d) { d->link_recovery_tries = 0; d->modesets_done++; }
+static bool done_saw_failed;
+static void dcp_link_recovery_done(struct apple_dcp *d)
+{
+	/* Whether the failed mode set is still the one being ended. */
+	done_saw_failed = d->typec_modeset_failed;
+	d->link_recovery_tries = 0;
+	d->modesets_done++;
+}
 static int power_cycles_logged;
 static struct apple_dcp *current;
 static void acquire(void) {
@@ -187,6 +201,12 @@ int main(void) {
  d.fw_compat=DCP_FIRMWARE_V_13_5; d.typec_cable_connected=false;
  dcp_typec_modeset_done(&d,-ETIMEDOUT);
  assert(recoveries==2 && !d.typec_modeset_failed);
+ /* The count that drops a pending try goes in before the flag clears. */
+ d.typec_cable_connected=true; d.typec_modeset_failed=true;
+ d.link_recovery_tries=2; d.modesets_done=0; done_saw_failed=false;
+ dcp_typec_modeset_done(&d,0);
+ assert(done_saw_failed && !d.typec_modeset_failed && d.modesets_done==1 &&
+        !d.link_recovery_tries);
 }
 '''
 with tempfile.TemporaryDirectory() as t:

@@ -65,6 +65,14 @@ if '--recovery-unguarded-rollback' in sys.argv:
 if '--recovery-unclamped-shift' in sys.argv:
     mutate('dcp.c', 'shift = backoff ? min(tries, DCP_LINK_RECOVERY_TRIES) : 0;',
            'shift = backoff ? tries : 0;')
+if '--recovery-unplug-not-in-drop' in sys.argv:
+    mutate('dcp.c', '\t\t\tif (unplugged) {\n\t\t\t\tWRITE_ONCE(dcp->typec_modeset_failed, false);',
+           '\t\t\tif (0) {\n\t\t\t\tWRITE_ONCE(dcp->typec_modeset_failed, false);')
+if '--recovery-done-without-count' in sys.argv:
+    mutate('dcp.c', '\t\tatomic_inc(&dcp->modesets_done);\n', '')
+if '--recovery-connect-not-desktop' in sys.argv:
+    mutate('dcp.c', '\t\tif (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP) {\n\t\t\tscoped_guard(spinlock_irqsave, &dcp->relink_lock)',
+           '\t\tif (true) {\n\t\t\tscoped_guard(spinlock_irqsave, &dcp->relink_lock)')
 if '--recovery-beside-relink' in sys.argv:
     mutate('dcp.c', 'return dcp->relink.active || dcp->relink.probing;', 'return false;')
 if '--recovery-busy-gives-up' in sys.argv:
@@ -172,6 +180,7 @@ static void log_args(int unused, ...)
 #define cancel_delayed_work_sync(w) ((void)(w))
 #define VISIBLE_IF_KUNIT
 #define KUNIT_STATIC_STUB_REDIRECT(...) ((void)0)
+#define DCP_FIRMWARE_V_13_5 135
 #define DCP_FIRMWARE_V_26_6_DESKTOP 266
 #define DCP_FIRMWARE_V_27_0 270
 #define DCP_TB_STICKY_MS 1
@@ -222,6 +231,7 @@ struct dptx_port {
 	int linkcfg_completion;
 };
 ''' + relink + r'''
+struct dcp_desktop_state { bool ext_pipe_off; };
 struct apple_dcp {
 	struct device *dev;
 	struct platform_device *pdev;
@@ -244,7 +254,7 @@ struct apple_dcp {
 	struct { bool changing; } mode_state;
 	void *avep, *hdmi_hpd, *tb_dpin_ctx, *tb_dpin_set_active;
 	void *dptxep;
-	struct { bool ext_pipe_off; } *desktop;
+	struct dcp_desktop_state *desktop;
 	struct delayed_work typec_relink_wq, typec_dropped_wq, link_recovery_wq, typec_reconnect_wq;
 	struct delayed_work placeholder_edid_wq, external_retry_wq;
 };
@@ -258,6 +268,7 @@ static struct drm_connector_state state;
 static struct platform_device pdev;
 static struct drm_encoder encoder;
 static struct apple_epic_service service;
+static struct dcp_desktop_state desktop;
 static struct apple_connector con, other;
 static struct apple_dcp dcp;
 static int releases, hotplugs, detaches, connects;
@@ -305,7 +316,18 @@ static int drm_atomic_helper_set_config(struct drm_mode_set *s, struct drm_modes
 static void dcp_notify_hotplug(struct apple_connector *c) { (void)c; hotplugs++; }
 
 static bool dcp_is_typec_output(struct apple_dcp *d) { (void)d; return true; }
-static bool dcp_is_retained_external(struct apple_dcp *d) { (void)d; return false; }
+/* Something that runs between the start of a drop and its first update. */
+static void (*during_drop)(void);
+static bool drop_entry(void)
+{
+	void (*cb)(void) = during_drop;
+
+	during_drop = NULL;
+	if (cb)
+		cb();
+	return false;
+}
+static bool dcp_is_retained_external(struct apple_dcp *d) { (void)d; return drop_entry(); }
 static inline void dcp_fabric_pmp_idle(struct apple_dcp *d) { (void)d; }
 static bool dcp_is_t8132_ext(struct apple_dcp *d) { (void)d; return false; }
 static bool dcp_sink_metadata(struct apple_dcp *d) { (void)d; return false; }
@@ -470,6 +492,7 @@ static void reset(void)
 		.dptxport = {{ .service = &service, .enabled = true, .connected = true }},
 		.typec_cable_connected = true, .typec_work_enabled = true,
 		.typec_generation = 7, .external_native = true,
+		.fw_compat = DCP_FIRMWARE_V_26_6_DESKTOP, .desktop = &desktop,
 		.relink = { .generation = 7, .active = true, .enabled = true },
 	};
 	pdev.dcp = &dcp;
@@ -506,6 +529,8 @@ static long recovery_runs(void)
 static void start_modeset(void) { dcp.mode_state.changing = true; }
 /* A mode set that works, between the try the recovery took and its drop. */
 static void modeset_works(void) { dcp_link_recovery_done(&dcp); }
+/* A recovery already running when an unplug's drop starts. */
+static void running_recovery(void) { dcp_link_recovery_work(&dcp.link_recovery_wq.work); }
 /* dcp_disable_typec_work() for a system sleep. */
 static void stop_work(void) { dcp.typec_work_enabled = false; dcp.typec_generation++; }
 static void crash(void) { dcp.crashed = true; }
@@ -537,6 +562,7 @@ int main(void)
 {
 	struct apple_dcp_typec_route route = { .dcp = &dcp };
 	struct apple_dcp_typec_port port = { .hpd = true };
+	int connects_now;
 
 	reset(); unplug();
 	check("an unplug gives the CRTC back and tells userspace", released());
@@ -620,6 +646,30 @@ int main(void)
 	dcp_link_recovery_arm(&dcp);
 	check("and the tries after it are still there to spend",
 	      dcp.link_recovery_wq.work.pending && queued_ms == 2000);
+	/*
+	 * A recovery is already running when the unplug's drop starts (the
+	 * work is claimed for the session the unplug is about to end).
+	 */
+	reset(); failed_modeset(); dropped(); dcp_link_recovery_arm(&dcp);
+	during_drop = running_recovery;
+	dcp_dptx_unplug_oob(&pdev, 0);
+	connects_now = connects;
+	check("an unplug that races a running recovery keeps its mark and its clears",
+	      dcp.link_recovery_unplug_at && !dcp.typec_cable_connected &&
+	      !dcp.typec_modeset_failed && !dcp.link_recovery_reconnect &&
+	      !dcp.link_recovery_unplug);
+	dcp_link_recovery_work(&dcp.link_recovery_wq.work);
+	check("and no recovery connects the display that left", connects == connects_now);
+
+	/*
+	 * A failed mode set that ended on a Mac with no desktop 26.6 path: a
+	 * recovery claimed for it connects nothing.
+	 */
+	reset(); dcp.fw_compat = DCP_FIRMWARE_V_13_5;
+	dcp_link_recovery_arm(&dcp);
+	check("a recovery for a failed mode set that ended connects nothing",
+	      recovery_runs() == 2000 && !connects);
+
 	/* A counter that overspent, as the underflow did: the delay stays in range. */
 	reset(); dcp.typec_cable_connected = false;
 	dcp.link_recovery_reconnect = true; dcp.link_recovery_tries = 0xffffffffU;
