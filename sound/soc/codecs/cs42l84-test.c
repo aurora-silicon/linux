@@ -534,6 +534,7 @@ static int cs42l84_test_case_init(struct kunit *test)
 
 	priv->component.dev = dev;
 	priv->component.card = &priv->soc_card;
+	mutex_init(&priv->component.io_mutex);
 	snd_soc_component_init_regmap(&priv->component, regmap);
 	snd_soc_component_set_drvdata(&priv->component, &priv->cs42l84);
 

@@ -205,6 +205,8 @@ harness = r'''
 #![allow(dead_code, unused_variables)]
 #[path = "__USAGE__"]
 mod usage;
+#[path = "__POLICY__"]
+mod policy;
 pub mod g17 { pub mod status { #[derive(Default, Clone, Debug, PartialEq, Eq)] pub struct VmStatus; } }
 use std::sync::{Arc, atomic::{AtomicU32,AtomicU64,AtomicBool,Ordering}};
 use std::collections::VecDeque;
@@ -370,9 +372,67 @@ mod boundary {
     }
 }
 struct Stage{result:Result,visible:bool}
-// Record the CLPC work boundary without running the power governor or transport.
-#[derive(Default)]struct Power{work:Vec<bool>,publications:usize}
-impl Power{fn report_work(&mut self,in_flight:bool){self.work.push(in_flight);}fn report_publishing(&mut self){self.publications+=1;}}
+// Record the CLPC work boundary and optional production thermal-policy probe.
+struct ThermalProbe {
+    zone_backstop: policy::ZoneBackstop,
+    utilization: policy::Governor,
+    last_sample_ns: Option<u64>,
+    effective: u32,
+    selectors: [u32; 3],
+    wmb_done: bool,
+    service_calls: u32,
+    fail_service: Option<Error>,
+    zone_seq: u64,
+    zone_ns: u64,
+    zone_mc: i64,
+    zone_limits: Option<policy::ZoneLimits>,
+    zone_err: Option<Error>,
+    observed_at_publish: Vec<(u32, [u32; 3], bool)>,
+    events: Vec<&'static str>,
+}
+impl ThermalProbe {
+    fn new() -> Self {
+        Self {
+            zone_backstop: policy::ZoneBackstop::new(),
+            utilization: policy::Governor::new(),
+            last_sample_ns: None,
+            effective: 1,
+            selectors: [100; 3],
+            wmb_done: true,
+            service_calls: 0,
+            fail_service: None,
+            zone_seq: 0,
+            zone_ns: 0,
+            zone_mc: 0,
+            zone_limits: None,
+            zone_err: None,
+            observed_at_publish: vec![],
+            events: vec![],
+        }
+    }
+}
+#[derive(Default)]
+struct Power {
+    work: Vec<bool>,
+    publications: usize,
+    thermal: Option<ThermalProbe>,
+}
+impl Power {
+    fn sample_due(&self, now: u64) -> bool {
+        self.thermal
+            .as_ref()
+            .is_some_and(|t| policy::read_due(t.last_sample_ns, now))
+    }
+    fn report_work(&mut self, in_flight: bool) {
+        self.work.push(in_flight);
+    }
+    fn report_publishing(&mut self) {
+        self.publications += 1;
+        if let Some(t) = self.thermal.as_mut() {
+            t.events.push("report_publishing");
+        }
+    }
+}
 struct Firmware{
     session:Session,objects:Checks,recovery:Recovery,engine:Engine,slots:Slots,pools:Pools,power:Power,
     unavailable:Vec<(usize,Error)>,stages:VecDeque<Stage>,retained:Vec<u32>,attempted:Vec<u32>,fail_stops:u32,
@@ -403,7 +463,48 @@ impl Firmware {
         if self.block_compute_behind&&matches!(command(job,job.progress.sent()),Some(Command::Compute(_))){return false;}
         true
     }
-    fn service_power(&self)->Result{Ok(())}
+    fn service_power(&mut self)->Result{
+        const ASAHI_G16_ZONE_STALE_NS: u64 = 3_000_000_000;
+        let Some(t) = self.power.thermal.as_mut() else {
+            return Ok(());
+        };
+        t.service_calls += 1;
+        if let Some(err) = t.fail_service {
+            t.events.push("service_power:err");
+            return Err(err);
+        }
+        let now = now_ns();
+        let idle = self.engine.flights.is_empty();
+        if policy::read_due(t.last_sample_ns, now) {
+            t.last_sample_ns = Some(now);
+            let stale = t.zone_ns == 0
+                || (now > t.zone_ns && now - t.zone_ns > ASAHI_G16_ZONE_STALE_NS);
+            let sensor_err = t.zone_err.is_some() || stale;
+            let (mc, limits) = if sensor_err {
+                (0, None)
+            } else {
+                (t.zone_mc, t.zone_limits)
+            };
+            t.zone_backstop.sample(now, t.zone_seq, mc, limits, sensor_err);
+        }
+        let ceiling = policy::cooling_ceiling(policy::TOP_DEFAULT, t.zone_backstop.level());
+        let limit = policy::limit(policy::TOP_DEFAULT, ceiling, policy::TOP_DEFAULT);
+        let target = t.utilization.govern(now, limit, !idle);
+        if target != t.effective {
+            t.wmb_done = false;
+            t.selectors = [target * 100; 3];
+            t.wmb_done = true;
+            t.effective = target;
+            t.events.push(if target == 1 {
+                "service_power:S1"
+            } else {
+                "service_power:update"
+            });
+        } else {
+            t.events.push("service_power:noop");
+        }
+        Ok(())
+    }
     __NOTE_GPU_IDLE_IF_ANY__
     fn drain_rings(&mut self)->Result{Ok(())}
     fn check_hangs(&mut self,_done:&mut Completions)->Result{Ok(())}
@@ -418,6 +519,10 @@ impl Firmware {
     // The wire encoder/transport is replaced only at this boundary. The production wrapper,
     // dependency selection and error isolation execute verbatim above and below it.
     fn publish_prefix_into(&mut self,job:&Arc<Job>,_flight:&mut Flight,visible:&mut bool,pending_rings:&mut u8)->Result{
+        if let Some(t) = self.power.thermal.as_mut() {
+            t.observed_at_publish.push((t.effective, t.selectors, t.wmb_done));
+            t.events.push("publish_prefix");
+        }
         self.attempted.push(job.id);
         UMA_IDLE.with(|u|{let mut s=u.get();s.before_post=s.invalidations;u.set(s);});
         let stage=self.stages.pop_front().expect("unexpected hardware publication");
@@ -1641,6 +1746,143 @@ mod queue_behind_scope {
         fw2.publish(&mut done).unwrap();
         assert_eq!(fw2.session.checks.load(Ordering::Relaxed),1);
         assert_eq!(fw2.session.transports.load(Ordering::Relaxed),1);
+    }
+    #[test]fn first_publication_out_of_idle_applies_due_thermal_clamp_before_publish_prefix(){
+        let limits = policy::ZoneLimits {
+            release_mc: 85_000,
+            hot_mc: 100_000,
+            critical_mc: 110_000,
+        };
+        let settled_idle = |jobs: Vec<Arc<super::Job>>, stages: Vec<(Result, bool)>| -> (Firmware, u64) {
+            let mut fw = firmware(jobs, stages);
+            fw.power.thermal = Some(ThermalProbe::new());
+            let mut now = 1_000_000_000u64;
+            let mut seq = 0u64;
+            for _ in 0..policy::ZONE_CONFIRM_READS {
+                now += policy::ZONE_CONFIRM_NS;
+                seq += 1;
+                CLOCK.with(|c| c.set(now));
+                let t = fw.power.thermal.as_mut().unwrap();
+                t.zone_seq = seq;
+                t.zone_ns = now;
+                t.zone_mc = 45_000;
+                t.zone_limits = Some(limits);
+                t.zone_err = None;
+                fw.service_power().unwrap();
+            }
+            for _ in 0..policy::COOLING_MAX {
+                now += policy::ZONE_RELEASE_NS;
+                seq += 1;
+                CLOCK.with(|c| c.set(now));
+                let t = fw.power.thermal.as_mut().unwrap();
+                t.zone_seq = seq;
+                t.zone_ns = now;
+                t.zone_mc = 45_000;
+                t.zone_limits = Some(limits);
+                t.zone_err = None;
+                fw.service_power().unwrap();
+            }
+            let t = fw.power.thermal.as_mut().unwrap();
+            assert_eq!(t.zone_backstop.level(), 0);
+            assert!(!t.zone_backstop.is_unsettled());
+            assert_eq!(t.effective, policy::FLOOR);
+            assert_eq!(t.selectors, [policy::FLOOR * 100; 3]);
+            assert!(t.wmb_done);
+            t.events.clear();
+            t.observed_at_publish.clear();
+            (fw, now)
+        };
+
+        // 1. Critical cached temperature while idle clamps to S1 before publish_prefix_into.
+        let (mut fw_crit, mut now) = settled_idle(vec![job(1, false, 0, Ok(()))], vec![(Ok(()), true)]);
+        now += 100_000_000;
+        CLOCK.with(|c| c.set(now));
+        {
+            let t = fw_crit.power.thermal.as_mut().unwrap();
+            t.zone_seq += 1;
+            t.zone_ns = now;
+            t.zone_mc = 115_000;
+        }
+        let mut done = vec![];
+        assert_eq!(fw_crit.publish_checked(&mut done), Ok(()));
+        {
+            let t = fw_crit.power.thermal.as_ref().unwrap();
+            assert_eq!(t.observed_at_publish, vec![(1, [100, 100, 100], true)]);
+            assert_eq!(t.events, vec!["service_power:S1", "report_publishing", "publish_prefix"]);
+        }
+        assert_eq!(fw_crit.session.rings, vec![Channel::Compute]);
+
+        // 2. Cached sensor error while idle clamps to S1 before publish_prefix_into.
+        let (mut fw_err, mut now) = settled_idle(vec![job(2, false, 0, Ok(()))], vec![(Ok(()), true)]);
+        now += 100_000_000;
+        CLOCK.with(|c| c.set(now));
+        {
+            let t = fw_err.power.thermal.as_mut().unwrap();
+            t.zone_seq += 1;
+            t.zone_ns = now;
+            t.zone_err = Some(EIO);
+        }
+        assert_eq!(fw_err.publish_checked(&mut done), Ok(()));
+        {
+            let t = fw_err.power.thermal.as_ref().unwrap();
+            assert_eq!(t.observed_at_publish, vec![(1, [100, 100, 100], true)]);
+            assert_eq!(t.events, vec!["service_power:S1", "report_publishing", "publish_prefix"]);
+        }
+
+        // 3. Stale cached reading (> 3 s) while idle clamps to S1 before publish_prefix_into.
+        let (mut fw_stale, mut now) = settled_idle(vec![job(3, false, 0, Ok(()))], vec![(Ok(()), true)]);
+        now += 3_000_000_001;
+        CLOCK.with(|c| c.set(now));
+        assert_eq!(fw_stale.publish_checked(&mut done), Ok(()));
+        {
+            let t = fw_stale.power.thermal.as_ref().unwrap();
+            assert_eq!(t.observed_at_publish, vec![(1, [100, 100, 100], true)]);
+            assert_eq!(t.events, vec!["service_power:S1", "report_publishing", "publish_prefix"]);
+        }
+
+        // 4. Delayed publication of pending work (initially blocked on EAGAIN) clamps to S1
+        //    before publish_prefix_into once unblocked out of idle.
+        let (mut fw_delayed, mut now) = settled_idle(vec![job(4, false, 0, Err(EAGAIN))], vec![(Ok(()), true)]);
+        assert_eq!(fw_delayed.publish_checked(&mut done), Ok(()));
+        assert!(fw_delayed.engine.flights.is_empty());
+        assert!(fw_delayed.power.thermal.as_ref().unwrap().observed_at_publish.is_empty());
+        now += 100_000_000;
+        CLOCK.with(|c| c.set(now));
+        {
+            let t = fw_delayed.power.thermal.as_mut().unwrap();
+            t.zone_seq += 1;
+            t.zone_ns = now;
+            t.zone_mc = 115_000;
+            t.events.clear();
+        }
+        fw_delayed.engine.pending[0] = job(4, false, 0, Ok(()));
+        assert_eq!(fw_delayed.publish_checked(&mut done), Ok(()));
+        {
+            let t = fw_delayed.power.thermal.as_ref().unwrap();
+            assert_eq!(t.observed_at_publish, vec![(1, [100, 100, 100], true)]);
+            assert_eq!(t.events, vec!["service_power:S1", "report_publishing", "publish_prefix"]);
+        }
+
+        // 5. Active stream (`!flights.is_empty()`) does not invoke idle pre-publish power check.
+        let (mut fw_busy, mut now) = settled_idle(vec![job(5, false, 0, Ok(()))], vec![(Ok(()), true)]);
+        fw_busy.allow_behind = true;
+        fw_busy.engine.flights.push(super::Flight::new(job(99, false, 0, Ok(()))));
+        let calls_before = fw_busy.power.thermal.as_ref().unwrap().service_calls;
+        now += policy::SAMPLE_NS + 1;
+        CLOCK.with(|c| c.set(now));
+        assert_eq!(fw_busy.publish_checked(&mut done), Ok(()));
+        assert_eq!(fw_busy.power.thermal.as_ref().unwrap().service_calls, calls_before);
+
+        // 6. Selector write failure aborts before PMP busy assertion, publication, or doorbell.
+        let (mut fw_fail, mut now) = settled_idle(vec![job(6, false, 0, Ok(()))], vec![(Ok(()), true)]);
+        now += 100_000_000;
+        CLOCK.with(|c| c.set(now));
+        fw_fail.power.thermal.as_mut().unwrap().fail_service = Some(EIO);
+        assert_eq!(fw_fail.publish_checked(&mut done), Err(EIO));
+        assert_eq!(fw_fail.power.publications, 0);
+        assert!(fw_fail.attempted.is_empty());
+        assert!(fw_fail.session.rings.is_empty());
+        assert!(fw_fail.power.thermal.as_ref().unwrap().observed_at_publish.is_empty());
     }
     #[test]fn multi_queue_concurrent_compute_and_render_on_same_vm(){
         let vm1=Arc::new(Vm{id:1,status:Status(AtomicU32::new(0)),slot:1});
@@ -3496,6 +3738,7 @@ for token, text in {
     _scope = _scope.replace(token, text)
 harness = harness[:_scope_start] + _scope
 harness = harness.replace('__USAGE__', str(production.parent.parent / 'usage.rs'))
+harness = harness.replace('__POLICY__', str(production.parent / 'power/policy.rs'))
 harness = harness.replace('__FLIGHTS_LINE__', flights_line.strip())
 harness = harness.replace('__MAX_QUEUES_LINE__', max_queues_line.strip())
 harness = harness.replace('__HEAVY_LIMITS__', ' '.join(heavy_limits))

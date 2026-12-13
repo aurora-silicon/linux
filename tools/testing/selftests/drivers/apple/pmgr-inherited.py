@@ -189,11 +189,22 @@ static int of_genpd_add_subdomains(struct device_node *np, struct generic_pm_dom
 { (void)np; (void)g; return 0; }
 '''
     fake_set = r'''
-static int apple_pmgr_ps_set(struct generic_pm_domain *g, u32 state, bool auto_enable)
-{ struct apple_pmgr_ps *ps=genpd_to_apple_pmgr_ps(g);
-  (void)state; (void)auto_enable; ps->regmap->writes++; return 0; }
+static int __apple_pmgr_ps_set(struct generic_pm_domain *g, u32 state, bool auto_enable,
+                               bool clear_auto_pm, bool allow_unlatch)
+{
+    struct apple_pmgr_ps *ps = genpd_to_apple_pmgr_ps(g);
+    struct regmap *m = ps->regmap;
+
+    m->writes++;
+    if (state == APPLE_PMGR_PS_ACTIVE)
+        return m->error;
+    if (m->error)
+        assert(state == APPLE_PMGR_PS_PWRGATE && !auto_enable && !clear_auto_pm && !allow_unlatch);
+    return 0;
+}
 '''
-    names = ["apple_pmgr_ps_is_active", "apple_pmgr_ps_check_inherited", "apple_pmgr_ps_power_on",
+    names = ["apple_pmgr_ps_set",
+             "apple_pmgr_ps_is_active", "apple_pmgr_ps_check_inherited", "apple_pmgr_ps_power_on",
              "apple_pmgr_ps_power_off", "apple_pmgr_reset_assert", "apple_pmgr_reset_deassert",
              "apple_pmgr_reset_reset", "apple_pmgr_reset_status", "apple_pmgr_reset_xlate",
              "apple_pmgr_ps_hold_parents", "apple_pmgr_ps_release_parents",
@@ -284,6 +295,12 @@ int main(void)
     assert(!apple_pmgr_ps_power_off(&ps->genpd) && map.writes==6);
     apple_sleep=NULL;
     puts("ok 4 - a domain the sleep provider keeps stays on through firmware sleep only");
+    map.error = -EIO;
+    map.writes = 0;
+    assert(apple_pmgr_ps_power_on(&ps->genpd) == -EIO && map.writes == 2);
+    ps->system_sleep = true;
+    assert(apple_pmgr_ps_power_on(&ps->genpd) == -EIO && map.writes == 3);
+    puts("ok 5 - failed power-on rolls back without unlatching only outside system sleep");
     const char *conflicts[]={"apple,firmware-owned","apple,sleep-retained","apple,always-on","apple,min-state",
         "apple,force-disable","apple,force-reset","apple,externally-clocked","apple,auto-managed",
         "apple,auto-pm"};
@@ -298,13 +315,13 @@ int main(void)
     assert(!apple_pmgr_ps_power_on(&ps->genpd) && !apple_pmgr_ps_power_off(&ps->genpd));
     assert(!map.reads && !map.writes);
     free(driver_data); driver_data=NULL;
-    puts("ok 5 - contradictory policy fails before MMIO; firmware policy remains unchanged");
+    puts("ok 6 - contradictory policy fails before MMIO; firmware policy remains unchanged");
     return 0;
 }
 '''
     kept = function(sleep, "apple_sleep_domain_kept", "")
     program = preamble + definitions + fake_set + kept + "\n".join(function(source,n) for n in names) + tests
-    print("TAP version 13\n1..6", flush=True)
+    print("TAP version 13\n1..7", flush=True)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     with tempfile.TemporaryDirectory(prefix="apple-pmgr-inherited-") as temporary:
         tmp=Path(temporary)
@@ -315,6 +332,9 @@ int main(void)
                                 str(c),"-o",str(tmp/"test")],check=True)
         subprocess.run([str(tmp/"test")],check=True)
         controls = {
+            "rollback-unlatch": program.replace(
+                "APPLE_PMGR_PS_PWRGATE, false, false, false);",
+                "APPLE_PMGR_PS_PWRGATE, false, false, true);", 1),
             "unchecked-active-state": program.replace("return -EBUSY;", "return 0;", 1),
             "reset-without-ownership": program.replace(
                 "ps->firmware_owned || ps->inherited_on", "ps->firmware_owned", 1),
@@ -331,7 +351,7 @@ int main(void)
             result = subprocess.run([str(tmp/"test")],capture_output=True)
             if result.returncode == 0:
                 raise RuntimeError(f"negative control passed: {name}")
-        print("ok 6 - unchecked admission, unowned reset and kept-domain negative controls are rejected")
+        print("ok 7 - admission, reset, kept-domain and rollback negative controls are rejected")
     return 0
 
 
