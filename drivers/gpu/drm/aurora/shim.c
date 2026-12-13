@@ -2107,8 +2107,10 @@ int aurora_shim_fence_leaves(struct dma_fence *head, struct dma_fence **out,
 					continue;
 				}
 				/* Unwrap nested containers (e.g. OutputAnchor::scope
-				 * holding a previous dma_fence_chain) iteratively. */
-				if (!b && aurora_fence_is_container(sub[i])) {
+				 * holding a previous dma_fence_chain) iteratively, but
+				 * never re-push @f itself when aurora_out_expand returns
+				 * an unresolved deferred aurora_out as its own leaf. */
+				if (sub[i] != f && aurora_fence_is_container(sub[i])) {
 					if (sp >= AURORA_FENCE_STACK_MAX) {
 						while (i < m)
 							dma_fence_put(sub[i++]);
