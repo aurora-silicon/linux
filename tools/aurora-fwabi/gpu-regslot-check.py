@@ -40,6 +40,7 @@ BINDINGS = [
     ('hw/t600x.rs', 'REGISTERS_V27_2_T6001', '26B123', 'G13X', 't6001'),
     ('hw/t8112.rs', 'REGISTERS_V27_2', '26B123', 'G14G', 't8112'),
     ('hw/t602x.rs', 'REGISTERS_V27_2_T6020', '26B123', 'G14X', 't6020'),
+    ('hw/t602x.rs', 'REGISTERS_V27_2_T6021', '26B123', 'G14X', 't6021'),
 ]
 
 # The base M1 and M2 describe slot 0 without mapping it. G14X installs it.

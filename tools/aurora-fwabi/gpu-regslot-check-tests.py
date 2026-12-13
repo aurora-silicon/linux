@@ -75,6 +75,10 @@ def g13x_mcc_count(t):
     return t.replace('MCC_COUNT_T6000: usize = 4;', 'MCC_COUNT_T6000: usize = 8;', 1)
 
 
+def phys_temperature(t):
+    return t.replace('reg(1, Physical(0x28e478000),', 'reg(1, Physical(0x28e460000),', 1)
+
+
 def phys_size(t):
     return t.replace('reg(1, Physical(0x23b2e8000), 0x1000,', 'reg(1, Physical(0x23b2e8000), 0x2000,', 1)
 
@@ -181,6 +185,7 @@ def aic_extra(t):
 MUTATIONS = {'hand-size': (T8103, hand_size), 'hand-drop': (T8103, hand_drop),
              'hand-relative': (T602X, hand_relative), 'hand-extra': (T602X, hand_extra),
              'hand-expression': (T8103, hand_expression), 'fact-offset': (FACTS, fact_offset),
+             'phys-temperature': (T602X, phys_temperature),
              'phys-base': (T8112, phys_base), 'phys-g13x-temperature': (T600X, phys_g13x_temperature),
              'g13x-mcc-count': (T600X, g13x_mcc_count),
              'phys-size': (T8103, phys_size), 'phys-extra': (T8112, phys_extra),
@@ -216,7 +221,7 @@ def main():
         errors, bound = [str(e)], 0
     print('\n'.join(errors))
     assert not errors, 'a register table differs from the facts'
-    assert bound == len(chk.BINDINGS) >= 5
+    assert bound == len(chk.BINDINGS) >= 6
     print(f'PASS: {bound} register tables carry their class\'s and chip\'s computed slots')
 
 

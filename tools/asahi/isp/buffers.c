@@ -211,6 +211,7 @@ struct hardware {
 struct apple_isp {
 	void *dcp;
 	bool capture_indicator_asserted;
+	bool face_detection;
 	struct isp_format fmt;
 	struct isp_channel *chan_bh;
 	const struct hardware *hw;
@@ -310,6 +311,16 @@ static void isp_ane_stream_started(struct apple_isp *isp)
 static int isp_cmd_ch_stop(struct apple_isp *isp, int channel)
 {
 	return isp->ipc_error;
+}
+
+static int isp_cmd_ch_face_detection_stop(struct apple_isp *isp, int channel)
+{
+	return 0;
+}
+
+static int isp_cmd_ch_face_detection_disable(struct apple_isp *isp, int channel)
+{
+	return 0;
 }
 
 static int isp_cmd_ch_buffer_return(struct apple_isp *isp, int channel)
