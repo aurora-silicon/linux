@@ -76,8 +76,8 @@ static int dcp_dptx_connect(struct apple_dcp *d, unsigned port)
 }
 static int dcp_dptx_connect_raw(struct apple_dcp *d, unsigned port, void *unused,
                               struct dcp_fabric_session *s, bool cable, bool recovery,
-                              bool cold_converter)
-{ assert(!unused && s->id == 1 && cable && !recovery && !cold_converter);
+                              bool cold_converter, bool *released_low)
+{ assert(!released_low && !unused && s->id == 1 && cable && !recovery && !cold_converter);
   return dcp_dptx_connect(d, port); }
 static int dcp_dptx_connect_tile(struct apple_dcp *d)
 { assert(!d->hpd_mutex); tiles++; return 0; }
@@ -652,8 +652,9 @@ int main(void)
         prefix = prefix.replace(old, block(session, 'struct dcp_fabric_session {') + ';\n'
             'static int dcp_dptx_connect_raw(struct apple_dcp *d, u32 port, bool *waiting,\n'
             ' const struct dcp_fabric_session *session, bool cable, bool recovery,\n'
-            ' bool cold_converter)\n'
-            '{ assert(port == 0); assert(!session && !cable && !recovery && !cold_converter);\n'
+            ' bool cold_converter, bool *released_low)\n'
+            '{ assert(port == 0);\n'
+            ' assert(!session && !cable && !recovery && !cold_converter && !released_low);\n'
             ' *waiting = false; raw_links++;')
         prefix += ('/* Only a Type-C (non-H17P) output queues the session reconnect. */\n'
                    'static void __attribute__((unused)) dcp_queue_typec_reconnect(struct apple_dcp *d, unsigned long delay)\n'
@@ -775,7 +776,7 @@ def bounce(root):
          ' void *phy, *dev, *active_typec_route;\n'
          ' int dptx_die, dptx_phy, dptx_dfp_port, connector_type;\n'
          ' bool external, external_link_ready, crashed, rtkit_adopted, clamshell;\n'
-         ' bool typec_work_enabled, ext_idle_paused;' + ('' if '\n int fw_compat;' in unit else ' int fw_compat;') +
+         ' bool typec_work_enabled, ext_idle_paused, ext272;' + ('' if '\n int fw_compat;' in unit else ' int fw_compat;') +
          ' struct { bool fw_14_7_endpoints; } hw;\n'
          ' struct { bool active; } split;\n'
          ' bool hdmi_hpd;')
@@ -783,7 +784,7 @@ def bounce(root):
     old_raw = old_raw[:old_raw.index('return raw_error; }') + len('return raw_error; }')]
     sessions = bool(SESSION_RAW.search(dcp))
     swap(old_raw, 'static int dcp_dptx_connect_raw(struct apple_dcp *, u32, bool *' +
-         (', const struct dcp_fabric_session *, bool, bool, bool' if sessions else '') + ');')
+         (', const struct dcp_fabric_session *, bool, bool, bool, bool *' if sessions else '') + ');')
     if 'release_timed_out' in raw:
         # The port remembers a release the firmware did not answer.
         swap(' void *service, *atcphy;', ' bool release_timed_out; void *service, *atcphy;')
@@ -831,6 +832,8 @@ static int dptxport_request_display(void *s)
 static int dptxport_set_hpd_timeout(void *s, bool on, int t) { (void)t; return dptxport_set_hpd(s, on); }
 /* The pre-split condition: neither a USB4 output nor a T602X tunnel machine here. */
 static bool dcp_uses_t6020_tunnel_flow(struct apple_dcp *d) { return dcp_is_usb4_output(d) && apple_dp_tunnel_t602x(); }
+/* This H17P fixture has no v27 native audio endpoint. */
+static bool dcp_is_v27_external(const struct apple_dcp *d) { (void)d; return false; }
 /* An H17P display is not a T6030 dcpext (dcp->external). */
 #define smp_store_release(p, v) (*(p) = (v))
 static bool iomfb_v14_7_external_ready(struct apple_dcp *d) { (void)d; assert(!"T6030 external processor in an H17P scenario"); return false; }
@@ -1772,6 +1775,8 @@ static int format_disp_name(char *out, size_t size, const char *format, int inde
 #define DCP_IOMFB_METHODS_H17P_EXTERNAL 2
 #define DCP_V27_VARIANT_H17P 1
 #define DCP_V27_VARIANT_NONE 2
+#define DPTX_ENDPOINT_V2 0x2c
+#define DPAVSERV_ENDPOINT_V2 0x2a
 #define DEFINE_RES_MEM(s,n) { .start=(s), .end=(s)+(n)-1 }
 #define resource_size(r) ((r)->end-(r)->start+1)
 struct resource { u64 start,end; };
@@ -1785,6 +1790,8 @@ static const unsigned dcp_s2r_t8140_ext;
 struct apple_dcp_hw_data {
     const void *s2r_layout;
     unsigned num_dptx_ports; bool adopt_live_session;
+    u8 dptx_endpoint, dpavserv_endpoint;
+    bool dptx_controller;
     int iomfb_method_profile,firmware_compat,v27_variant;
     const struct resource *firmware_clock;
     u32 firmware_display_windows,firmware_scratch,firmware_request;
@@ -1851,6 +1858,9 @@ int main(void)
     assert(apple_dcp_hw_t8140_external.firmware_scratch==0x28000 && apple_dcp_hw_t8140_external.firmware_request==0x70000);
     assert(apple_dcp_hw_t8140_dcpext_v27.external_processor && apple_dcp_hw_t8140_dcpext_v27.num_dptx_ports==1 && apple_dcp_hw_t8140_dcpext_v27.adopt_live_session);
     assert(apple_dcp_hw_t8140_dcpext_v27.firmware_display_windows==4);
+    assert(apple_dcp_hw_t8140_dcpext_v27.dptx_endpoint == DPTX_ENDPOINT_V2);
+    assert(apple_dcp_hw_t8140_dcpext_v27.dpavserv_endpoint == DPAVSERV_ENDPOINT_V2);
+    assert(apple_dcp_hw_t8140_dcpext_v27.dptx_controller);
     assert(apple_dcp_hw_t8140_dcpext_v27.firmware_scratch==0x28000 && apple_dcp_hw_t8140_dcpext_v27.firmware_request==0x70000);
     for(unsigned named=0;named<2;named++) {
         reset(true,named);assert(dcp_get_disp_regs(&d)==0);

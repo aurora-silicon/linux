@@ -1914,6 +1914,9 @@ static void dcp_firmware_27_t8140_external_profile(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, fx->dcp.hw.adopt_live_session);
 	KUNIT_EXPECT_TRUE(test, fx->dcp.hw.fw27_no_clock_ids);
 	KUNIT_EXPECT_TRUE(test, fx->dcp.hw.ext_failsafe);
+	KUNIT_EXPECT_EQ(test, fx->dcp.hw.dptx_endpoint, DPTX_ENDPOINT_V2);
+	KUNIT_EXPECT_EQ(test, fx->dcp.hw.dpavserv_endpoint, DPAVSERV_ENDPOINT_V2);
+	KUNIT_EXPECT_TRUE(test, fx->dcp.hw.dptx_controller);
 	KUNIT_EXPECT_TRUE(test, dcp_s2r_ext_capable(&fx->dcp));
 	KUNIT_EXPECT_PTR_EQ(test, dcp_s2r_layout(&fx->dcp), &dcp_s2r_t8140_ext);
 

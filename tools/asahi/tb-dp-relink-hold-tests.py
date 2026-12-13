@@ -96,7 +96,7 @@ FUNCTIONS = [
     ('tb', 'tb_dp_relink_activation'), ('tb', 'tb_dp_relink_settle'),
     ('tb', 'tb_dp_relink_settle_tunnel'), ('tb', 'tb_dp_host_drop_relink_up'),
     ('tb', 'tb_dp_host_shares_rate'), ('tb', 'tb_tunnel_is_host_dp'), ('tb', 'tb_dp_host_tunnels'),
-    ('tb', 'tb_dp_host_free_pairs'), ('tb', 'tb_dp_relink_wanted'),
+    ('tb', 'tb_dp_host_free_pairs'), ('tb', 'tb_dp_out_cap_hbr3'), ('tb', 'tb_dp_host_shared_hbr3'), ('tb', 'tb_dp_relink_wanted'),
     ('tb', 'tb_dp_tunnel_inactive'), ('tb', 'tb_dp_relink_kept'), ('tb', 'tb_dp_relink_held_on'),
     ('tb', 'tb_dp_host_clear_relink'), ('tb', 'tb_dp_host_cancel_relink_up'),
     ('tb', 'tb_dp_relink_arm'), ('tb', 'tb_dp_relink_enter'), ('tb', 'tb_dp_relink_exit'),
@@ -428,8 +428,20 @@ enum { TB_TUNNEL_ACTIVATED, TB_TUNNEL_DEACTIVATED };
 enum { PORT_LANE, PORT_DPIN, PORT_DPOUT };
 struct device { int unused; };
 struct tb_switch;
-struct tb_port { struct tb_switch *sw; u8 port; int kind; bool enabled; int hopids; struct list_head list; };
-struct tb_switch { struct tb *tb; u64 route; struct { int max_port_number; } config; struct tb_port ports[16]; struct device dev; };
+#define TB_CFG_PORT 1
+#define DP_LOCAL_CAP 0x04
+#define DP_REMOTE_CAP 0x05
+#define DP_COMMON_CAP 0x07
+#define DP_COMMON_CAP_RATE_MASK (0xfU << 8)
+#define DP_COMMON_CAP_RATE_SHIFT 8
+#define DP_COMMON_CAP_RATE_HBR3 0x3
+#define DP_COMMON_CAP_LANES_MASK (0x7U << 12)
+#define DP_COMMON_CAP_LANES_SHIFT 12
+#define DP_COMMON_CAP_2_LANES 0x1
+#define DP_COMMON_CAP_DPRX_DONE BIT(31)
+struct tb_port { struct tb_switch *sw; u8 port; int kind; bool enabled; int hopids; int cap_adap; struct list_head list; };
+struct tb_switch { struct tb *tb; u64 route; unsigned int generation; struct { int max_port_number; } config; struct tb_port ports[16]; struct device dev; };
+static int tb_port_read(struct tb_port *p, void *b, int s, u32 o, u32 l) { return -ENODEV; }
 #define tb_switch_for_each_port(sw, p) \
     for ((p) = &(sw)->ports[1]; (p) <= &(sw)->ports[(sw)->config.max_port_number]; (p)++)
 struct tb_nhi;

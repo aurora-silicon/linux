@@ -38,6 +38,7 @@
 #include "dcp-edr.h"
 #include "dcp-internal.h"
 #include "dcp-lifecycle.h"
+#include "iomfb-properties.h"
 #include "iomfb_internal.h"
 #include "iomfb_plane.h"
 #include "iomfb_v14_7.h"
@@ -49,8 +50,16 @@
 #include "av.h"
 #include "parser.h"
 
-#define A(n) DCP_V14_TAG('A', n)
-#define D(n) DCP_V14_TAG('D', n)
+#define A(n) APPLE_DCP_LINK_TAG('A', n)
+#define D(n) APPLE_DCP_LINK_TAG('D', n)
+
+/*
+ * The colour matrix setter and its readback. They belong to the 14.7 IOMFB
+ * interface, not to one image: the T8122 (J613), T6030 and J516C images all
+ * take the matrix through them.
+ */
+#define DCP_V14_CTM_SET		A(421)
+#define DCP_V14_CTM_GET		A(420)
 
 /* The images whose method and callback layouts this file implements. */
 #define DCP_V14_FIRMWARE_UUID	"DDF38191-93B3-324A-BC8F-643006F5AC82"	/* T6030 */
@@ -106,17 +115,6 @@ static int dcp_v14_rtkit_start(struct device *dev, struct apple_rtkit *rtk,
 	return ret;
 }
 #define DCP_V14_MAX_PROPERTIES	256
-#define DCP_V14_MAX_RAW		32
-/*
- * The size of one raw property and of all of them. An external processor
- * publishes an HDMI 2.1 (FRL) sink's TimingElements as one chunked transfer
- * of more than 1 MiB (1.38 MB for a 4K120 TV), so it keeps up to 8 MiB per
- * property and 24 MiB in all; the panel's properties stay small.
- */
-#define DCP_V14_MAX_RAW_SIZE	SZ_1M
-#define DCP_V14_MAX_RAW_BYTES	SZ_8M
-#define DCP_V14_EXT_MAX_RAW_SIZE	SZ_8M
-#define DCP_V14_EXT_MAX_RAW_BYTES	(24 * SZ_1M)
 #define DCP_V14_MAX_BUFFERS	64
 #define DCP_V14_MAX_BUFFER	SZ_16M
 #define DCP_V14_MAX_BUFFER_BYTES SZ_64M
@@ -151,8 +149,6 @@ static const struct dcp_v14_board dcp_v14_board_j613 = {
 	.panel_height = 1664,
 	.promotion = false,
 	.panel_nits = true,
-	.ctm_set = A(421),
-	.ctm_get = A(420),
 };
 
 /* J615 (MacBook Air 15", M3): the same DCP image, a 2880x1864 60 Hz panel. */
@@ -167,21 +163,19 @@ static const struct dcp_v14_board dcp_v14_board_j615 = {
 	.panel_height = 1864,
 	.promotion = false,
 	.panel_nits = true,
-	.ctm_set = A(421),
-	.ctm_get = A(420),
 };
 
 /*
  * J504 (MacBook Pro 14", M3): the J613 DCP image on the same T8122 DCP (the
  * J504 ADT names it), driving the 14" mini-LED panel of the J514S: 3024x1964
  * with 74 notch rows above the 3024x1890 boot framebuffer, at 60 or 120 Hz.
- * The colour matrix methods are this image's, and so is the panel level
- * block the J613 qualified (brightness in nits, 500 at most here). Its swaps
- * carry timestamps as on the other 14.7 ProMotion panels (T6030, J516C) so
- * 120 Hz presentation does not cap at 60 fps. Every panel timing and the
- * display clock are logged for the first boots. Selected by the T8122 DCP
- * and the panel node the board device tree puts under it
- * (apple,panel-j504), not by the machine.
+ * The panel level block is this image's, the one the J613 qualified
+ * (brightness in nits, 500 at most here). Its swaps carry timestamps as on
+ * the other 14.7 ProMotion panels (T6030, J516C) so 120 Hz presentation
+ * does not cap at 60 fps. Every panel timing and the display clock are
+ * logged for the first boots. Selected by the T8122 DCP and the panel node
+ * the board device tree puts under it (apple,panel-j504), not by the
+ * machine.
  */
 static const struct dcp_v14_board dcp_v14_board_j504 = {
 	.name = "J504",
@@ -196,8 +190,6 @@ static const struct dcp_v14_board dcp_v14_board_j504 = {
 	.log_bringup = true,
 	.swap_timestamps = true,
 	.panel_nits = true,
-	.ctm_set = A(421),
-	.ctm_get = A(420),
 };
 
 /*
@@ -267,13 +259,6 @@ struct dcp_v14_property {
 	u32 service;
 	char key[64];
 	u64 value;
-};
-
-struct dcp_v14_raw {
-	u32 service;
-	char key[64];
-	void *data;
-	u32 size;
 };
 
 struct dcp_v14_buffer {
@@ -375,10 +360,7 @@ struct apple_dcp_v14 {
 
 	struct dcp_v14_property properties[DCP_V14_MAX_PROPERTIES];
 	u32 property_count;
-	struct dcp_v14_raw raw[DCP_V14_MAX_RAW];
-	u32 raw_count, raw_bytes;
-	void *chunk;
-	u32 chunk_size, chunk_offset;
+	struct iomfb_properties props;
 	u64 analytics;
 
 	struct dcp_v14_buffer buffers[DCP_V14_MAX_BUFFERS];
@@ -647,47 +629,6 @@ static struct dcp_v14_property *dcp_v14_property(struct apple_dcp_v14 *v14, u32 
 	return p;
 }
 
-static u32 dcp_v14_raw_limit(const struct apple_dcp_v14 *v14)
-{
-	return v14->external ? DCP_V14_EXT_MAX_RAW_SIZE : DCP_V14_MAX_RAW_SIZE;
-}
-
-static u32 dcp_v14_raw_total(const struct apple_dcp_v14 *v14)
-{
-	return v14->external ? DCP_V14_EXT_MAX_RAW_BYTES : DCP_V14_MAX_RAW_BYTES;
-}
-
-static int dcp_v14_raw_property(struct apple_dcp_v14 *v14, u32 service, const u8 *key,
-				const void *data, u32 size)
-{
-	u32 i, old_size = 0;
-	void *copy;
-
-	if (!memchr(key, 0, 64) || size > dcp_v14_raw_limit(v14))
-		return -EINVAL;
-	for (i = 0; i < v14->raw_count; i++)
-		if (v14->raw[i].service == service && !strcmp(v14->raw[i].key, key))
-			break;
-	if (i == DCP_V14_MAX_RAW)
-		return -ENOSPC;
-	if (i < v14->raw_count)
-		old_size = v14->raw[i].size;
-	if (v14->raw_bytes - old_size + size > dcp_v14_raw_total(v14))
-		return -ENOSPC;
-	copy = kvmemdup(data, size ?: 1, GFP_KERNEL);
-	if (!copy)
-		return -ENOMEM;
-	if (i == v14->raw_count)
-		v14->raw_count++;
-	kvfree(v14->raw[i].data);
-	v14->raw[i].service = service;
-	strscpy(v14->raw[i].key, key, sizeof(v14->raw[i].key));
-	v14->raw[i].data = copy;
-	v14->raw[i].size = size;
-	v14->raw_bytes += size - old_size;
-	return 0;
-}
-
 /* The firmware's allocate-buffer callback wants a physically contiguous buffer. */
 static int dcp_v14_alloc(struct apple_dcp_v14 *v14, u64 request, u32 *id)
 {
@@ -808,22 +749,6 @@ static int dcp_v14_map_piodma(struct apple_dcp_v14 *v14, u32 id)
 #define DCP_V14_EXT_STRIDE	(1920 * 4)
 /* The display clock of every T6030 external pipe, unless the DT names one. */
 #define DCP_V14_EXT_CLOCK	935000000ULL
-
-/* Removes a raw property of service 0. */
-static void dcp_v14_raw_remove(struct apple_dcp_v14 *v14, const char *key)
-{
-	u32 i;
-
-	for (i = 0; i < v14->raw_count; i++) {
-		if (v14->raw[i].service || strcmp(v14->raw[i].key, key))
-			continue;
-		v14->raw_bytes -= v14->raw[i].size;
-		kvfree(v14->raw[i].data);
-		v14->raw[i] = v14->raw[--v14->raw_count];
-		memset(&v14->raw[v14->raw_count], 0, sizeof(v14->raw[0]));
-		return;
-	}
-}
 
 /* A call whose u32 answer is informational only. */
 static int dcp_v14_query(struct apple_dcp_v14 *v14, u32 tag)
@@ -973,14 +898,13 @@ bool iomfb_v14_7_external_release(struct apple_dcp *dcp)
  * the mode catalog generation when the transfer started.
  */
 static void dcp_v14_external_published(struct apple_dcp_v14 *v14, const char *key,
+				       const struct iomfb_raw_property *raw,
 				       u64 generation, bool removed)
 {
 	struct apple_dcp *dcp = READ_ONCE(v14->dcp);
 	struct apple_connector *connector;
-	struct dcp_v14_raw *raw = NULL;
 	struct dcp_parse_ctx ctx;
 	unsigned int part = 0;
-	u32 i;
 	int ret;
 
 	if (!strcmp(key, "TimingElements"))
@@ -991,9 +915,6 @@ static void dcp_v14_external_published(struct apple_dcp_v14 *v14, const char *ke
 		part = DCP_V14_DESC_ATTRS;
 	else if (strcmp(key, "Transport"))
 		return;
-	for (i = 0; i < v14->raw_count && !removed; i++)
-		if (!v14->raw[i].service && !strcmp(v14->raw[i].key, key))
-			raw = &v14->raw[i];
 	if (!removed && !raw)
 		return;
 	v14->description_generation++;
@@ -1020,7 +941,7 @@ static void dcp_v14_external_published(struct apple_dcp_v14 *v14, const char *ke
 	if (raw && raw->size && connector) {
 		struct dcp_chunks chunks = {
 			.length = raw->size,
-			.data = kmemdup(raw->data, raw->size, GFP_KERNEL),
+			.data = kvmemdup(raw->data, raw->size, GFP_KERNEL),
 		};
 
 		if (chunks.data)
@@ -1059,15 +980,11 @@ static void dcp_v14_external_published(struct apple_dcp_v14 *v14, const char *ke
 
 /*
  * Callbacks that an external processor answers differently, or sends only
- * there. -ENOENT leaves @tag to the shared handler. A display's property
- * transfer that is malformed or too large is refused with a false reply:
- * it must not end the session.
+ * there. -ENOENT leaves @tag to the shared handler.
  */
 static int dcp_v14_external_callback(struct apple_dcp_v14 *v14, u32 tag, const u8 *in,
 				     u32 in_size, u8 *out, u32 out_size)
 {
-	struct dcp_v14_property *p;
-	u32 count, offset, service, key_offset;
 	int ret;
 
 #define SHAPE(i, o) (in_size == (i) && out_size == (o))
@@ -1106,99 +1023,61 @@ static int dcp_v14_external_callback(struct apple_dcp_v14 *v14, u32 tag, const u
 		out[0] = 1;
 		return 0;
 	}
-	/* Chunked property transfer: start, chunk, end. */
-	if (tag == D(127) && SHAPE(4, 4)) {
-		count = get_unaligned_le32(in);
-		ret = -EINVAL;
-		/* The announced count includes one byte that is never sent. */
-		if (!v14->chunk && count && count <= dcp_v14_raw_limit(v14) + 1) {
-			v14->chunk_size = count - 1;
-			v14->chunk_offset = 0;
-			v14->chunk = kvzalloc(max_t(u32, 1, v14->chunk_size), GFP_KERNEL);
-			ret = v14->chunk ? 0 : -ENOMEM;
-			if (v14->dcp)
-				v14->chunk_generation = dcp_modes_transfer_begin(v14->dcp);
-		}
-		goto property_reply;
-	}
-	if (tag == D(128) && SHAPE(0x1008, 4)) {
-		offset = get_unaligned_le32(in + 0x1000);
-		count = get_unaligned_le32(in + 0x1004);
-		ret = -EINVAL;
-		if (v14->chunk && offset == v14->chunk_offset && count <= 4096 &&
-		    offset <= v14->chunk_size && count <= v14->chunk_size - offset) {
-			memcpy(v14->chunk + offset, in, count);
-			v14->chunk_offset += count;
-			ret = 0;
-		}
-		goto property_reply;
-	}
-	if (tag == D(129) && SHAPE(64, 4)) {
-		ret = -EINVAL;
-		if (v14->chunk && v14->chunk_offset == v14->chunk_size && memchr(in, 0, 64))
-			ret = dcp_v14_raw_property(v14, 0, in, v14->chunk, v14->chunk_size);
-		kvfree(v14->chunk);
-		v14->chunk = NULL;
-		if (!ret)
-			dcp_v14_external_published(v14, in, v14->chunk_generation, false);
-		goto property_reply;
-	}
-	/* Dictionary properties, kept raw. */
-	if ((tag == D(413) && SHAPE(4168, 4)) ||
-	    ((tag == D(552) || tag == D(561)) && SHAPE(4164, 4)) ||
-	    (tag == D(567) && SHAPE(128, 4))) {
-		key_offset = tag == D(413) ? 4 : 0;
-		service = key_offset ? get_unaligned_le32(in) : 0;
-		if (tag != D(567) && (in[key_offset + 4160] & 1)) {
-			out[0] = 1;
-			return 0;
-		}
-		count = tag == D(567) ? strnlen(in + 64, 64) : 4096;
-		ret = dcp_v14_raw_property(v14, service, in + key_offset, in + key_offset + 64,
-					   count);
-		if (!ret && !service && v14->dcp)
-			dcp_v14_external_published(v14, in + key_offset,
-						   dcp_modes_transfer_begin(v14->dcp), false);
-		goto property_reply;
-	}
-	/* Property removal, including the display's description on unplug. */
-	if (tag == D(107) && SHAPE(64, 0)) {
-		if (!memchr(in, 0, 64))
-			return -EINVAL;
-		dcp_v14_raw_remove(v14, in);
-		p = dcp_v14_property(v14, 0, in, false);
-		if (IS_ERR(p))
-			return PTR_ERR(p);
-		if (p) {
-			*p = v14->properties[--v14->property_count];
-			memset(&v14->properties[v14->property_count], 0, sizeof(*p));
-		}
-		dcp_v14_external_published(v14, in, 0, true);
-		return 0;
-	}
 #undef SHAPE
 	return -ENOENT;
-
-property_reply:
-	if (ret) {
-		dev_warn_ratelimited(v14->dev, "display property refused: %d\n", ret);
-		kvfree(v14->chunk);
-		v14->chunk = NULL;
-	}
-	/* These answer a bool: false refuses the data, not the link. */
-	out[0] = !ret;
-	return 0;
 }
 
 /*
- * The callbacks that describe a display: on the J613 internal pipe they
- * describe the display on its Type-C route while it drives one, and are
- * handled as on an external processor then.
+ * An HDMI 2.1 sink can publish more than 1 MiB of TimingElements at once.
+ * The internal pipe keeps its panel limits even when driving Type-C.
  */
-static bool dcp_v14_description_tag(u32 tag)
+static const struct iomfb_property_limits dcp_v14_external_limits = {
+	.max_size = SZ_8M,
+	.max_bytes = 24 * SZ_1M,
+};
+
+static int dcp_v14_write_property(struct apple_dcp_v14 *v14, u32 tag, const u8 *in,
+				  u32 size, u8 *out)
 {
-	return tag == D(107) || tag == D(127) || tag == D(128) || tag == D(129) ||
-	       tag == D(413) || tag == D(552) || tag == D(561) || tag == D(567);
+	const struct iomfb_property_limits *limits = v14->external ?
+		&dcp_v14_external_limits : &iomfb_panel_limits;
+	const struct iomfb_raw_property *prop;
+	int ret;
+
+	ret = iomfb_property_write(&v14->props, limits, tag, in, size, &prop);
+	if (ret == -ENOENT)
+		return ret;
+
+	if (v14->external || v14->typec) {
+		struct apple_dcp *dcp = READ_ONCE(v14->dcp);
+
+		if (tag == D(127) && !ret && dcp)
+			v14->chunk_generation = dcp_modes_transfer_begin(dcp);
+		if (ret) {
+			bool had_chunk = READ_ONCE(v14->props.chunk);
+
+			/* Refuse the description without failing the link. */
+			dev_warn_ratelimited(v14->dev, "display property refused: %d\n", ret);
+			iomfb_property_discard_chunk(&v14->props);
+			if (had_chunk)
+				wake_up_all(&v14->described_wait);
+		} else if (tag == D(129)) {
+			dcp_v14_external_published(v14, prop->key, prop,
+						   v14->chunk_generation, false);
+			wake_up_all(&v14->described_wait);
+		} else if (prop && dcp) {
+			dcp_v14_external_published(v14, prop->key, prop,
+						   dcp_modes_transfer_begin(dcp),
+						   false);
+		}
+	} else if (ret) {
+		return ret;
+	} else if (tag == D(129)) {
+		dev_dbg(v14->dev, "property %s: %u bytes\n", prop->key, prop->size);
+	}
+
+	out[0] = !ret;
+	return 0;
 }
 
 /* Runs on the thread that owns the RPC stream; the lock is held. */
@@ -1209,10 +1088,10 @@ static int dcp_v14_callback(void *cookie, u32 tag, const void *input, u32 in_siz
 	const u8 *in = input;
 	u8 *out = output;
 	struct dcp_v14_property *p;
-	u32 count, offset, service, key_offset, id;
+	u32 count, service, key_offset, id;
 	int ret;
 
-	if (v14->external || (v14->typec && dcp_v14_description_tag(tag))) {
+	if (v14->external) {
 		ret = dcp_v14_external_callback(v14, tag, in, in_size, out, out_size);
 		if (ret != -ENOENT)
 			return ret;
@@ -1297,41 +1176,10 @@ static int dcp_v14_callback(void *cookie, u32 tag, const void *input, u32 in_siz
 	}
 	if ((tag == D(577) && SHAPE(4, 0)) || (tag == D(300) && SHAPE(16, 0)))
 		return 0;
-	/* Chunked property transfer: start, chunk, end. */
-	if (tag == D(127) && SHAPE(4, 4)) {
-		count = get_unaligned_le32(in);
-		if (v14->chunk || !count || count > dcp_v14_raw_limit(v14) + 1)
-			return -EINVAL;
-		v14->chunk_size = count - 1;
-		v14->chunk_offset = 0;
-		v14->chunk = kvzalloc(max_t(u32, 1, v14->chunk_size), GFP_KERNEL);
-		if (!v14->chunk)
-			return -ENOMEM;
-		out[0] = 1;
-		return 0;
-	}
-	if (tag == D(128) && SHAPE(0x1008, 4)) {
-		offset = get_unaligned_le32(in + 0x1000);
-		count = get_unaligned_le32(in + 0x1004);
-		if (!v14->chunk || offset != v14->chunk_offset || count > 4096 ||
-		    offset > v14->chunk_size || count > v14->chunk_size - offset)
-			return -EINVAL;
-		memcpy(v14->chunk + offset, in, count);
-		v14->chunk_offset += count;
-		out[0] = 1;
-		return 0;
-	}
-	if (tag == D(129) && SHAPE(64, 4)) {
-		if (!v14->chunk || v14->chunk_offset != v14->chunk_size || !memchr(in, 0, 64))
-			return -EINVAL;
-		ret = dcp_v14_raw_property(v14, 0, in, v14->chunk, v14->chunk_size);
-		if (ret)
+	if (out_size == 4) {
+		ret = dcp_v14_write_property(v14, tag, in, in_size, out);
+		if (ret != -ENOENT)
 			return ret;
-		kvfree(v14->chunk);
-		v14->chunk = NULL;
-		dev_dbg(v14->dev, "property %.64s: %u bytes\n", in, v14->chunk_size);
-		out[0] = 1;
-		return 0;
 	}
 	/*
 	 * Display clock frequencies: index 0 is the display clock iBoot set
@@ -1444,24 +1292,8 @@ static int dcp_v14_callback(void *cookie, u32 tag, const void *input, u32 in_siz
 		return 0;
 	}
 	/* Raw property read. */
-	if (tag == D(400) && SHAPE(76, 0xc04)) {
-		count = get_unaligned_le32(in + 68);
-		service = get_unaligned_le32(in);
-		if (count > 0xc00 || (in[72] & 1) || !memchr(in + 4, 0, 64))
-			return -EINVAL;
-		for (offset = 0; offset < v14->raw_count; offset++) {
-			struct dcp_v14_raw *raw = &v14->raw[offset];
-
-			if (raw->service != service || strcmp(raw->key, in + 4))
-				continue;
-			if (raw->size > count)
-				return -ENOSPC;
-			memcpy(out, raw->data, raw->size);
-			put_unaligned_le32(raw->size, out + 0xc00);
-			break;
-		}
-		return 0;
-	}
+	if (tag == D(400) && SHAPE(76, 0xc04))
+		return iomfb_property_read(&v14->props, in, out);
 	/* Unsigned property read. */
 	if (tag == D(401) && SHAPE(80, 12)) {
 		/* The PMU temperature: the battery temperature in 0.1 K. */
@@ -1481,23 +1313,6 @@ static int dcp_v14_callback(void *cookie, u32 tag, const void *input, u32 in_siz
 				get_unaligned_le32(in), in + 4);
 		}
 		return 0;
-	}
-	/* Dictionary properties, kept raw. */
-	if ((tag == D(413) && SHAPE(4168, 4)) ||
-	    ((tag == D(552) || tag == D(561)) && SHAPE(4164, 4)) ||
-	    (tag == D(567) && SHAPE(128, 4))) {
-		key_offset = tag == D(413) ? 4 : 0;
-		service = key_offset ? get_unaligned_le32(in) : 0;
-		if (tag != D(567) && (in[key_offset + 4160] & 1)) {
-			out[0] = 1;
-			return 0;
-		}
-		count = tag == D(567) ? strnlen(in + 64, 64) : 4096;
-		ret = dcp_v14_raw_property(v14, service, in + key_offset, in + key_offset + 64,
-					   count);
-		if (!ret)
-			out[0] = 1;
-		return ret;
 	}
 	/* Number and boolean properties. */
 	if ((tag == D(563) && SHAPE(76, 4)) || (tag == D(565) && SHAPE(72, 4)) ||
@@ -1530,7 +1345,7 @@ static int dcp_v14_callback(void *cookie, u32 tag, const void *input, u32 in_siz
 		dev_dbg(v14->dev, "proxy property callback %#x\n", tag);
 		return 0;
 	}
-	/* Property removal. */
+	/* Property removal, including display descriptions on external/Type-C pipes. */
 	if (tag == D(107) && SHAPE(64, 0)) {
 		p = dcp_v14_property(v14, 0, in, false);
 		if (IS_ERR(p))
@@ -1538,6 +1353,10 @@ static int dcp_v14_callback(void *cookie, u32 tag, const void *input, u32 in_siz
 		if (p) {
 			*p = v14->properties[--v14->property_count];
 			memset(&v14->properties[v14->property_count], 0, sizeof(*p));
+		}
+		if (v14->external || v14->typec) {
+			iomfb_property_remove(&v14->props, in);
+			dcp_v14_external_published(v14, in, NULL, 0, true);
 		}
 		return 0;
 	}
@@ -2658,7 +2477,7 @@ static int dcp_v14_status_show(struct seq_file *m, void *unused)
 	for (i = 0; i < 9; i++)
 		seq_printf(m, "ctm_readback[%u] %#llx\n", i, v14->ctm_readback[i]);
 	seq_printf(m, "buffers %u bytes %llu\nproperties %u raw %u\nanalytics %llu\n",
-		   v14->buffer_count, v14->buffer_bytes, v14->property_count, v14->raw_count,
+		   v14->buffer_count, v14->buffer_bytes, v14->property_count, v14->props.count,
 		   v14->analytics);
 	mutex_unlock(&v14->lock);
 	return 0;
@@ -2672,20 +2491,13 @@ static int dcp_v14_mode(struct apple_dcp *dcp, struct apple_dcp_v14 *v14)
 	struct dcp_parse_ctx ctx;
 	unsigned int count, i;
 	bool split;
-	void *blob = NULL;
-	u32 size = 0;
+	struct iomfb_raw_property *raw;
 	int ret;
 
-	for (i = 0; i < v14->raw_count; i++) {
-		if (!v14->raw[i].service && !strcmp(v14->raw[i].key, "PreferredTimingElements")) {
-			size = v14->raw[i].size;
-			blob = v14->raw[i].data;
-			break;
-		}
-	}
-	if (!blob)
+	raw = iomfb_property_find(&v14->props, 0, "PreferredTimingElements");
+	if (!raw)
 		return -ENODATA;
-	ret = parse(blob, size, &ctx);
+	ret = parse(raw->data, raw->size, &ctx);
 	if (ret)
 		return ret;
 	ctx.dcp = dcp;
@@ -2825,8 +2637,8 @@ fail:
 
 /*
  * Sends the CRTC's colour matrix, then reads it back, under the RPC lock and
- * before the swap that should show it. Only on a board whose firmware image
- * has tested matrix methods; elsewhere the matrix is not sent.
+ * before the swap that should show it. A firmware that refuses either call
+ * turns the matrix off until the next boot (ctm_disabled).
  *
  * Request: location (9) at 0, nine unaligned 64-bit coefficients at 4, a
  * null flag at 76, 3 bytes of padding (80 bytes in, 4 out). Readback: 80 in,
@@ -2842,7 +2654,7 @@ static int dcp_v14_ctm_locked(struct apple_dcp_v14 *v14,
 	__le32 status = 0;
 	int i, ret;
 
-	if (!v14->board || !v14->board->ctm_set || !state || v14->ctm_disabled || v14->typec ||
+	if (!v14->board || !state || v14->ctm_disabled || v14->typec ||
 	    (v14->ctm_valid && !state->color_mgmt_changed &&
 	     !state->mode_changed && !state->active_changed))
 		return 0;
@@ -2856,7 +2668,7 @@ static int dcp_v14_ctm_locked(struct apple_dcp_v14 *v14,
 
 		put_unaligned_le64(signed_q32, request + 4 + 8 * i);
 	}
-	ret = dcp_v14_call(v14, v14->board->ctm_set, request, sizeof(request),
+	ret = dcp_v14_call(v14, DCP_V14_CTM_SET, request, sizeof(request),
 			   &status, sizeof(status), 0);
 	v14->ctm_calls++;
 	v14->ctm_status = le32_to_cpu(status);
@@ -2869,7 +2681,7 @@ static int dcp_v14_ctm_locked(struct apple_dcp_v14 *v14,
 	}
 	/* Read back before the swap, under the same lock. */
 	memset(request + 4, 0, 76);
-	ret = dcp_v14_call(v14, v14->board->ctm_get, request, sizeof(request),
+	ret = dcp_v14_call(v14, DCP_V14_CTM_GET, request, sizeof(request),
 			   readback, sizeof(readback), 0);
 	v14->ctm_get_status = get_unaligned_le32(readback + 72);
 	for (i = 0; i < 9; i++)
@@ -3501,7 +3313,7 @@ static bool dcp_v14_external_described(struct apple_dcp_v14 *v14)
 {
 	return READ_ONCE(v14->failed) ||
 	       ((READ_ONCE(v14->described) & DCP_V14_DESC_ALL) == DCP_V14_DESC_ALL &&
-		!READ_ONCE(v14->chunk));
+		!READ_ONCE(v14->props.chunk));
 }
 
 /*
@@ -3525,7 +3337,7 @@ static int dcp_v14_external_settle(struct apple_dcp *dcp, struct apple_dcp_v14 *
 			break;
 		if (!waited)
 			dev_info(dcp->dev, "display description incomplete (%#x%s); waiting before the mode is set\n",
-				 v14->described, v14->chunk ? ", in transfer" : "");
+				 v14->described, v14->props.chunk ? ", in transfer" : "");
 		waited = true;
 		mutex_unlock(&v14->lock);
 		wait_event_timeout(v14->described_wait, dcp_v14_external_described(v14), left);
@@ -3542,13 +3354,13 @@ static int dcp_v14_external_settle(struct apple_dcp *dcp, struct apple_dcp_v14 *
 	}
 	/* The attributes only size the display: timings and colors suffice. */
 	if ((v14->described & (DCP_V14_DESC_TIMING | DCP_V14_DESC_COLOR)) ==
-	    (DCP_V14_DESC_TIMING | DCP_V14_DESC_COLOR) && !v14->chunk) {
+	    (DCP_V14_DESC_TIMING | DCP_V14_DESC_COLOR) && !v14->props.chunk) {
 		dev_warn(dcp->dev, "display description still incomplete (%#x) after %u ms; setting the mode anyway\n",
 			 v14->described, DCP_V14_DESC_TIMEOUT_MS);
 		return 0;
 	}
 	dev_warn(dcp->dev, "display description incomplete (%#x%s) after %u ms; mode not set\n",
-		 v14->described, v14->chunk ? ", in transfer" : "", DCP_V14_DESC_TIMEOUT_MS);
+		 v14->described, v14->props.chunk ? ", in transfer" : "", DCP_V14_DESC_TIMEOUT_MS);
 	mutex_unlock(&v14->lock);
 	return -EAGAIN;
 }

@@ -1317,14 +1317,16 @@ const HW_CFG_T8142: PmpHwConfig = PmpHwConfig {
 };
 
 /// T6050: the DART window starts at 1 TiB (ADT dart-pmp0 vm-base) and spans
-/// 64 GiB, as on T8142. Its firmware never readies endpoint 7 (-ETIME). The
-/// SRAM it keeps over a sleep comes from the DT (`apple,sram-keep`).
+/// 64 GiB, as on T8142. Its firmware never readies endpoint 7 (-ETIME).
+/// Prefer the boot loader's `apple,sram-keep`. Otherwise read the data offset
+/// from the SRAM header and keep the 0x9b000 bytes reported by the 27.2 ADT
+/// `segment-ranges`. This covers the older, one-page smaller segment as well.
 const HW_CFG_T6050: PmpHwConfig = PmpHwConfig {
     dma_mask: Some(DmaMask::new::<42>()),
     check_bootargs_uuid: false,
     coreanalytics: Ep7::No,
-    sram_backup: None,
-    sram_backup_data: false,
+    sram_backup: Some((0, 0x9b000)),
+    sram_backup_data: true,
     self_ack_start: false,
     confirm_ioreg_len: false,
     register_ack_index: true,

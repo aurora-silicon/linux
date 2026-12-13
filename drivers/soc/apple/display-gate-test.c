@@ -1981,6 +1981,7 @@ static int __init gt_t8132_init(struct kunit *test)
 #define M4_PANEL BIT(0)
 #define M4_EXT0 BIT(1)
 #define M4_EXT1 BIT(2)
+#define M4_HYBRID BIT(3)
 
 static void __init gt_t8132_check_uuid(struct kunit *test, unsigned int handoff,
 				       bool typec_driver, const char *uuid)
@@ -1992,18 +1993,24 @@ static void __init gt_t8132_check_uuid(struct kunit *test, unsigned int handoff,
 	struct device_node *display = gt_node(test, M4_TEST "display");
 	struct device_node *internal = gt_node(test, M4_TEST "panel");
 	struct gate_test *t = test->priv;
-	unsigned int expected = handoff & (typec_driver ? ~0U : ~M4_EXT1);
+	bool laptop = handoff & M4_PANEL;
+	bool hybrid = handoff & M4_HYBRID;
+	unsigned int expected = (handoff & ~M4_HYBRID) & (typec_driver ? ~0U : ~M4_EXT1);
 	unsigned int i, seen = 0;
 	struct of_changeset cs;
 	struct of_phandle_args args;
-	bool laptop = handoff & M4_PANEL;
-	bool hdmi = !laptop && (expected & M4_EXT0);
+	bool hdmi = !laptop && !hybrid && (expected & M4_EXT0);
+	bool hybrid_on = hybrid && (expected & M4_EXT0);
 	char path[80];
 
 	for (i = 0; i < ARRAY_SIZE(pipes); i++) {
+		const char *pipe = pipes[i];
+
 		if (!(handoff & BIT(i)))
 			continue;
-		snprintf(path, sizeof(path), M4_TEST "%s", laptop && i == 1 ? "typec0" : pipes[i]);
+		if (i == 1)
+			pipe = laptop ? "typec0" : (hybrid ? "hybrid" : pipes[i]);
+		snprintf(path, sizeof(path), M4_TEST "%s", pipe);
 		gt_set_dcp_fw(test, path, uuid, gt_v27_2);
 	}
 	if (laptop && (handoff & M4_EXT0)) {
@@ -2026,7 +2033,11 @@ static void __init gt_t8132_check_uuid(struct kunit *test, unsigned int handoff,
 	KUNIT_EXPECT_EQ(test, of_device_is_available(display), !!expected);
 	KUNIT_EXPECT_EQ(test, gt_okay(test, M4_TEST "hdmi"), hdmi);
 	KUNIT_EXPECT_EQ(test, gt_okay(test, M4_TEST "hdmi/piodma"), hdmi);
-	KUNIT_EXPECT_EQ(test, gt_okay(test, M4_TEST "fixed-phy"), hdmi);
+	KUNIT_EXPECT_EQ(test, gt_okay(test, M4_TEST "hybrid"), hybrid_on);
+	KUNIT_EXPECT_EQ(test, gt_okay(test, M4_TEST "hybrid/piodma"), hybrid_on);
+	KUNIT_EXPECT_EQ(test, gt_okay(test, M4_TEST "hybrid/typec-routes/route"),
+			hybrid_on && typec_driver);
+	KUNIT_EXPECT_EQ(test, gt_okay(test, M4_TEST "fixed-phy"), hdmi || hybrid_on);
 	KUNIT_EXPECT_EQ(test, gt_okay(test, M4_TEST "typec/piodma"), !!(expected & M4_EXT1));
 	KUNIT_EXPECT_EQ(test, gt_okay(test, M4_TEST "typec/typec-routes/route"),
 			!!(expected & M4_EXT1));
@@ -2106,6 +2117,16 @@ static void __init gate_t8132_26b131_panel_and_two_usbc(struct kunit *test)
 			    APPLE_T8132_DCP_26B131_UUID);
 }
 
+static void __init gate_t8132_hybrid_and_usbc(struct kunit *test)
+{
+	gt_t8132_check(test, M4_HYBRID | M4_EXT0 | M4_EXT1, true);
+}
+
+static void __init gate_t8132_hybrid_no_typec_driver(struct kunit *test)
+{
+	gt_t8132_check(test, M4_HYBRID | M4_EXT0 | M4_EXT1, false);
+}
+
 static struct kunit_case gate_t8132_cases[] __refdata = {
 	KUNIT_CASE(gate_t8132_usbc_only),
 	KUNIT_CASE(gate_t8132_headless),
@@ -2116,6 +2137,8 @@ static struct kunit_case gate_t8132_cases[] __refdata = {
 	KUNIT_CASE(gate_t8132_panel_only),
 	KUNIT_CASE(gate_t8132_no_typec_driver),
 	KUNIT_CASE(gate_t8132_26b131_panel_and_two_usbc),
+	KUNIT_CASE(gate_t8132_hybrid_and_usbc),
+	KUNIT_CASE(gate_t8132_hybrid_no_typec_driver),
 	{}
 };
 

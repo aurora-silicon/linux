@@ -1214,6 +1214,10 @@ struct apple_dcp {
 	 * since (DCP power-off, converter HPD low): see dcp_hdmi_pq_from_sdr().
 	 */
 	bool hdmi_link_settled;
+	/* Fixed HDMI HPD fell (>2 ms) while dptxport[0] stayed connected. */
+	bool hdmi_hpd_dropped;
+	/* Power-cycle the CRTC in dcp_hotplug() to force a fixed HDMI retrain. */
+	bool hdmi_hpd_retrain;
 	bool output_pq;
 	bool output_hdr;
 	bool output_edr;
@@ -2215,15 +2219,17 @@ static inline void dcp_takeover_adopt_proven(struct apple_dcp *dcp)
 
 /*
  * Firmware interfaces whose swaps carry EDR, i.e. that the driver's EDR path
- * implements (dcp_edr_prepare() / dcp_edr_prepare_v13_5() / dcp_v14_plan_edr()):
- * firmware 13.5, internal 14.7 panels whose swaps carry nits, desktop 26.x,
- * and firmware 27.  This is the interface ABI, not the panel: whether a panel
- * has EDR headroom comes from its ADT (dcp_panel_edr()).
+ * implements (dcp_edr_prepare() / dcp_edr_prepare_v13_5() / dcp_v14_plan_edr() /
+ * dcp_m4_plan_edr()): firmware 13.5, internal 14.7 panels whose swaps carry
+ * nits, M4 (26.6.2), desktop 26.x, and firmware 27.  This is the interface
+ * ABI, not the panel: whether a panel has EDR headroom comes from its ADT
+ * (dcp_panel_edr()).
  */
 static inline bool dcp_fw_swap_has_edr(struct apple_dcp *dcp)
 {
 	return dcp->fw_compat == DCP_FIRMWARE_V_13_5 ||
 	       (dcp->fw_compat == DCP_FIRMWARE_V_14_7 && iomfb_v14_7_panel_nits(dcp)) ||
+	       dcp->fw_compat == DCP_FIRMWARE_M4 ||
 	       dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||
 	       dcp->fw_compat == DCP_FIRMWARE_V_27_0;
 }
@@ -2461,6 +2467,25 @@ static inline u8 dcp_default_scaling_mode(int connector_type)
 {
 	return connector_type == DRM_MODE_CONNECTOR_eDP ?
 	       DRM_MODE_SCALE_ASPECT : DRM_MODE_SCALE_NONE;
+}
+
+/*
+ * External outputs have a built-in scaler and must support "None" (default)
+ * per drm_connector_attach_scaling_mode_property(). Internal eDP panels have
+ * no panel scaler and rely on DCP hardware scaling for non-native and
+ * synthesized HiDPI modes, so omitting "None" matches i915 and prevents
+ * compositors like KWin from resetting scaling_mode to None when selecting
+ * kernel-advertised HiDPI modes.
+ */
+static inline u32 dcp_scaling_mode_mask(int connector_type)
+{
+	u32 mask = BIT(DRM_MODE_SCALE_FULLSCREEN) |
+		   BIT(DRM_MODE_SCALE_CENTER) |
+		   BIT(DRM_MODE_SCALE_ASPECT);
+
+	if (connector_type != DRM_MODE_CONNECTOR_eDP)
+		mask |= BIT(DRM_MODE_SCALE_NONE);
+	return mask;
 }
 
 /*

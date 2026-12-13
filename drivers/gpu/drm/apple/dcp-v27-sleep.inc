@@ -1854,6 +1854,7 @@ static int dcp_v27_sleep_prepare(struct apple_dcp *dcp)
 		dcp_s2r_put_darts(dcp);
 		return -ENODEV;
 	}
+	iomfb_edr_wind_down_v27(dcp);
 	dcp_v27_sleep_unpublish(dcp);
 	ret = dcp_v27_step(s, "settle", dcp_v27_sleep_settle(dcp));
 	if (ret)
@@ -4080,6 +4081,7 @@ static int dcp_v27_early_suspend(struct apple_dcp *dcp)
 	dcp_v27_early_inventory(dcp);
 
 	dcp_drain_for_sleep(dcp);
+	iomfb_edr_wind_down_v27(dcp);
 	dcp_v27_early_close(dcp, e);
 	ret = dcp_v27_early_step(e, "settle", iomfb_queue_settle(dcp, msecs_to_jiffies(500)));
 	if (ret)

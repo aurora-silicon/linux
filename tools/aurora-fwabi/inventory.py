@@ -342,6 +342,22 @@ DRIVER_OWN = {
 IMAGE_AREA = 'GPU loaded-image sizes and segment VAs (per driver block)'
 
 
+def join_rows(root):
+    """One MT7932 image table, including the shared 27.2 image."""
+    join = module('mt7932-join-gen')
+    directory = root / join.DRIVER
+    firmware = (directory / 'firmware.h').read_text()
+    try:
+        join.check(json.loads(join.FACTS.read_text()), (directory / 'protocol.h').read_text(), firmware)
+    except ValueError as error:
+        status, note = 'COMPUTED', str(error)
+    else:
+        status, note = 'GENERATED', 'bound by mt7932-join-gen.py'
+    lines = [i for i, line in enumerate(firmware.splitlines(), 1) if 'mt7932_join_length(' in line]
+    return [{'area': 'MT7932 station request', 'repo': 'linux', 'path': f'{join.DRIVER}/firmware.h',
+             'symbol': 'mt7932_join_length', 'lines': lines, 'input': 'ipsw', 'status': status, 'note': note}]
+
+
 def pmp_rows(root):
     """Report each explicit sleep range under its own driver profile."""
     pmp = module('pmp-window-check')
@@ -356,6 +372,21 @@ def pmp_rows(root):
                      'note': 'bound by pmp-window-check.py' if done else
                      f'{OWNER}: compare the fallback with the PMP data window for each release'})
     return rows
+
+
+def mt7932_config_row(root):
+    cfg = module('mt7932-config-gen')
+    src = (root / cfg.DRIVER).read_text()
+    try:
+        cfg.check(src, json.loads(cfg.FACTS.read_text()))
+    except ValueError as error:
+        status, note = 'COMPUTED', str(error)
+    else:
+        status, note = 'GENERATED', 'bound by mt7932-config-gen.py'
+    lines = [n for n, line in enumerate(src.splitlines(), 1)
+             if 'config-original.bin' in line and 'mt_request_input' in line]
+    return {'area': 'MT7932 configuration', 'repo': 'linux', 'path': cfg.DRIVER,
+            'symbol': 'mt_stock_config', 'lines': lines, 'input': 'ipsw', 'status': status, 'note': note}
 
 
 def image_rows():
@@ -539,8 +570,10 @@ def scan(roots):
                          'status': st, 'input': inp, 'note': note})
     fold_gates(rows)
     if 'linux' in listing:
+        rows.append(mt7932_config_row(roots['linux']))
         rows += image_rows()
         rows += pmp_rows(roots['linux'])
+        rows += join_rows(roots['linux'])
     return rows
 
 

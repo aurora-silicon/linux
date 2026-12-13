@@ -223,7 +223,7 @@ static atomic_t dcp_ordered_dual_stream_routes = ATOMIC_INIT(0);
 static atomic_t dcp_pinned_dual_stream_routes = ATOMIC_INIT(0);
 
 static enum dcp_fabric_presence_state dcp_hdmi_presence(struct apple_dcp *dcp);
-static void dcp_hdmi_update_locked(struct apple_dcp *dcp);
+static void dcp_hdmi_update_locked(struct apple_dcp *dcp, bool from_irq);
 static int dcp_hdmi_read_hpd(void *ctx);
 static bool dcp_hdmi_borrowed(void *ctx);
 
@@ -1605,7 +1605,7 @@ static void dcp_hdmi_recheck_work(struct work_struct *work)
 	if (!changed)
 		return;
 	dcp_hdmi_schedule(dcp);
-	dcp_hdmi_update_locked(dcp);
+	dcp_hdmi_update_locked(dcp, false);
 	/* Catch a level change during this update's firmware/debounce waits. */
 	mod_delayed_work(system_freezable_wq, &dcp->hdmi_recheck_wq, 0);
 }
@@ -6535,8 +6535,11 @@ static void dcp_hdmi_observed(void *ctx, bool high, bool debounced)
 	struct apple_dcp *dcp = ctx;
 
 	/* The converter starts its HDMI link again after HPD comes back. */
-	if (!high)
+	if (!high) {
 		WRITE_ONCE(dcp->hdmi_link_settled, false);
+		if (READ_ONCE(dcp->dptxport[0].connected))
+			WRITE_ONCE(dcp->hdmi_hpd_dropped, true);
+	}
 	if (debounced)
 		dev_info(dcp->dev, "DP2HDMI HPD irq, 500ms debounce: connected:%d\n", high);
 	else
@@ -6552,15 +6555,18 @@ static void dcp_hdmi_connect_failed(struct apple_dcp *dcp, int ret)
 		dcp_external_retry(dcp, "HDMI display link not set up", ret, 1000);
 }
 
-static void dcp_hdmi_connect_fixed(void *ctx)
+static bool dcp_hdmi_connect_fixed(void *ctx)
 {
 	struct apple_dcp *dcp = ctx;
+	struct apple_connector *con;
+	bool released_low = false;
+	bool was_connected, hpd_dropped;
 	int ret;
 
 	ret = dcp_fabric_pmp_assert(dcp, "HDMI connect");
 	if (ret) {
 		dcp_hdmi_connect_failed(dcp, ret);
-		return;
+		return false;
 	}
 	ret = dcp_fixed_output_select(dcp);
 
@@ -6573,11 +6579,30 @@ static void dcp_hdmi_connect_fixed(void *ctx)
 		atomic_set(&dcp->external_retries, 0);
 		cancel_delayed_work(&dcp->external_retry_wq);
 	}
+	was_connected = READ_ONCE(dcp->dptxport[0].connected);
 	if (ret)
 		dev_err(dcp->dev, "could not select the HDMI output: %d\n", ret);
 	else
-		ret = dcp_dptx_connect(dcp, 0);
+		ret = dcp_dptx_connect_report(dcp, 0, &released_low);
 	dcp_hdmi_connect_failed(dcp, ret);
+	if (!ret) {
+		hpd_dropped = xchg(&dcp->hdmi_hpd_dropped, false);
+		con = READ_ONCE(dcp->connector);
+		if (!READ_ONCE(dcp->crashed) && !dcp->external &&
+		    dcp_hdmi_hpd_retrain_needed(was_connected, hpd_dropped,
+						READ_ONCE(dcp->mode_state.valid),
+						READ_ONCE(dcp->mode_state.changing),
+						con && con == dcp->fixed_connector &&
+						READ_ONCE(con->connected),
+						!!READ_ONCE(dcp->active_typec_route))) {
+			dev_info(dcp->dev,
+				 "HDMI: HPD returned after drop while link active, retraining\n");
+			WRITE_ONCE(dcp->hdmi_hpd_retrain, true);
+			dcp_mode_invalidate(&dcp->mode_state);
+			dcp_queue_hotplug(con);
+		}
+	}
+	return released_low && dcp->ext272 && !dcp->external;
 }
 
 /*
@@ -6985,11 +7010,12 @@ static void dcp_hybrid_work(struct work_struct *work)
 	}
 }
 
-static void dcp_hdmi_update_locked(struct apple_dcp *dcp)
+static void dcp_hdmi_update_locked(struct apple_dcp *dcp, bool from_irq)
 {
 	unsigned long flags;
-	u64 generation;
-	int level, ret;
+	u64 generation = 0;
+	int level = 0, last, ret;
+	bool changed, track = false;
 
 	lockdep_assert_held(&dcp_typec_fabric_lock);
 	if (dcp_hdmi_settle_enabled(dcp)) {
@@ -6997,7 +7023,7 @@ static void dcp_hdmi_update_locked(struct apple_dcp *dcp)
 		generation = dcp->hdmi_presence.generation;
 		spin_unlock_irqrestore(&dcp->hdmi_presence_lock, flags);
 		level = dcp_hdmi_hpd_value(dcp);
-		dcp_hdmi_sample(dcp, generation, level);
+		track = dcp_hdmi_sample(dcp, generation, level);
 		if (level != 0) {
 			ret = dcp_fabric_pmp_assert(dcp, "HDMI HPD");
 			if (ret) {
@@ -7021,8 +7047,32 @@ static void dcp_hdmi_update_locked(struct apple_dcp *dcp)
 				return;
 		}
 	}
-	dcp_fabric_run_hdmi(&dcp_hdmi_ops, dcp);
+	last = dcp_fabric_run_hdmi(&dcp_hdmi_ops, dcp, from_irq);
 	dcp_fabric_hdmi_converter_idle(dcp);
+	if (!track || last < 0 || (last > 0) == (level > 0))
+		return;
+	/* A confirmed high already attempted the connect. Do not repeat it. */
+	if (last > 0) {
+		dcp_hdmi_sample(dcp, generation, last);
+		return;
+	}
+	if (!from_irq)
+		return;
+
+	/*
+	 * HPD fell after the presence sample. If it rises again while the
+	 * oneshot IRQ is masked, the post-unmask recheck must compare it
+	 * with the low that stopped this connect. A newer edge wins. Do
+	 * this only on the IRQ pass so a bouncing sink cannot feed back
+	 * through the recheck itself.
+	 */
+	spin_lock_irqsave(&dcp->hdmi_presence_lock, flags);
+	changed = dcp_fabric_presence_recheck(&dcp->hdmi_presence, generation,
+					      false, jiffies,
+					      msecs_to_jiffies(DCP_HDMI_HOLD_MS));
+	spin_unlock_irqrestore(&dcp->hdmi_presence_lock, flags);
+	if (changed)
+		dcp_hdmi_schedule(dcp);
 }
 
 irqreturn_t dcp_dp2hdmi_hpd(int irq, void *data)
@@ -7033,7 +7083,7 @@ irqreturn_t dcp_dp2hdmi_hpd(int irq, void *data)
 		return dcp_desktop_dp2hdmi_hpd(dcp);
 
 	guard(mutex)(&dcp_typec_fabric_lock);
-	dcp_hdmi_update_locked(dcp);
+	dcp_hdmi_update_locked(dcp, true);
 	/* The GPIO edge detector is off throughout an oneshot handler. */
 	if (dcp_hdmi_settle_enabled(dcp))
 		mod_delayed_work(system_freezable_wq, &dcp->hdmi_recheck_wq, 0);

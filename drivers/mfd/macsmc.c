@@ -1220,12 +1220,34 @@ static int apple_smc_notice_idle(struct apple_smc *smc)
  */
 #define SMC_WKTP_SLEEP		2
 #define SMC_WKTP_AWAKE		0
+#define SMC_KEY_PMVC		__SMC_KEY('p', 'm', 'V', 'C')
+#define SMC_PMVC_AWAKE		0U
 
-/* WKTP back to 0 after a full wake, or after a sleep that ended in a refusal. */
+static void apple_smc_sleep_pmvc_restore(struct apple_smc *smc)
+{
+	int ret;
+
+	if (!smc->sleep_pmvc_written)
+		return;
+	if (pm_resume_via_firmware()) {
+		smc->sleep_pmvc_written = false;
+		return;
+	}
+	ret = apple_smc_write_u32(smc, SMC_KEY_PMVC, SMC_PMVC_AWAKE);
+	if (ret) {
+		dev_err(smc->dev, "Failed to restore pmVC = %#x: %d\n",
+			SMC_PMVC_AWAKE, ret);
+		return;
+	}
+	smc->sleep_pmvc_written = false;
+}
+
+/* WKTP and refused-sleep pmVC back to 0 after a full wake or a refused sleep. */
 static void apple_smc_wake_full(struct apple_smc *smc)
 {
 	int ret;
 
+	apple_smc_sleep_pmvc_restore(smc);
 	if (!smc->wake_silent)
 		return;
 	smc->wake_silent = false;
@@ -1260,6 +1282,7 @@ static int apple_smc_sleep_commit(struct apple_smc *smc)
 			dev_err(smc->dev, "Failed to write pmVC = %#x: %d\n", smc->sleep_pmvc, ret);
 			return ret;
 		}
+		smc->sleep_pmvc_written = true;
 	}
 	apple_smc_write_mbse(smc, SMC_KEY(slpa));
 	/* Device interrupts are off here. */
@@ -1588,8 +1611,10 @@ static void apple_smc_sleep_wake(struct apple_smc *smc, bool woken)
 	apple_smc_dark_wake(smc);
 	if (smc->sleep_policy)
 		return;
-	/* A dark wake sleeps again, and its commit writes the key anyway. */
-	if (!pm_dark_wake())
+	/* A dark wake sleeps again (WKTP stays armed), so only clear/restore pmVC state there. */
+	if (pm_dark_wake())
+		apple_smc_sleep_pmvc_restore(smc);
+	else
 		apple_smc_wake_full(smc);
 	/* A dark wake isn't one: with wakeup_count in use, it would abort the sleep after it. */
 	if (smc->wake_record && !pm_dark_wake())
