@@ -897,6 +897,9 @@ static void pmp_fast_die_t8132_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, offs->actual, 400 * 16);
 	KUNIT_EXPECT_EQ(test, offs->dvfs_first, 408);
 	KUNIT_EXPECT_EQ(test, offs->dvfs_first + offs->dvfs_count - 1, 431);
+	KUNIT_EXPECT_TRUE(test, offs->running_any);
+	KUNIT_EXPECT_TRUE(test, offs->defer_requests);
+	KUNIT_EXPECT_FALSE(test, offs->starts_pmp);
 }
 
 static void pmp_fast_die_t8142_test(struct kunit *test)

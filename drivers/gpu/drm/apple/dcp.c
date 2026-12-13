@@ -3397,7 +3397,7 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 		if (ret)
 			goto out_unlock;
 	}
-	if (dcp->external)
+	if (dcp->external || (!port && dcp_is_v27_external(dcp)))
 		smp_store_release(&dcp->external_link_ready, false);
 	/* Its calls go out under the provider's admission from here. */
 	dcp_dptx_gate_arm(dcp, port ? NULL : session);
@@ -3592,6 +3592,13 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 		}
 		smp_store_release(&dcp->external_link_ready, true);
 		mutex_unlock(&dcp->hpd_mutex);
+	} else if (!port && dcp_is_v27_external(dcp)) {
+		/* The second port of a tiled display does not own the audio jack. */
+		guard(mutex)(&dcp->hpd_mutex);
+		if (dcp->dptxport[0].connected && !READ_ONCE(dcp->crashed)) {
+			/* Publish the handshake to av_native_sink_present(). */
+			smp_store_release(&dcp->external_link_ready, true);
+		}
 	}
 
 	if (dcp->avep)
@@ -5125,7 +5132,7 @@ static int dcp_dptx_release_locked(struct apple_dcp *dcp, u32 port)
 	int ret;
 
 	lockdep_assert_held(&dcp->hpd_mutex);
-	if (dcp->external)
+	if (dcp->external || (!port && dcp_is_v27_external(dcp)))
 		smp_store_release(&dcp->external_link_ready, false);
 	if (dptx_service_available(&dcp->dptxport[port]) &&
 	    (dcp->dptxport[port].connected || dcp->dptxport[port].release_owed)) {
@@ -10669,6 +10676,7 @@ err:
  */
 static const struct apple_dcp_hw_data apple_dcp_hw_t8132_dcpext_v27 = {
 	.external_processor = true,
+	.pinned_dual_stream = true,
 	.firmware_dma_bits = 41,
 	.num_dptx_ports = 2,
 	.adopt_live_session = true,
@@ -14436,14 +14444,39 @@ out:
 	return ret;
 }
 
+static bool dcp_s2r_ps_is_off(u32 val)
+{
+	return !(val & (GENMASK(7, 4) | GENMASK(3, 0) | BIT(28)));
+}
+
 /* Power kept: lowered as DPMS off does. A failed flush left the GAPF slice faulting that. */
 static int dcp_s2r_refused_domains_off(struct apple_dcp *dcp)
 {
+	const struct dcp_s2r_layout *l = dcp_s2r_layout(dcp);
 	int ret;
 
 	/* Not over domains an earlier failed start left up: see dcp_s2r_start_stuck(). */
 	if (dcp->s2r_start_stuck)
 		return -EIO;
+	if (l) {
+		void __iomem *ps, *pwrgate, *pmc;
+		bool all_off = false;
+
+		if (!dcp_s2r_map_power(dcp, &ps, &pwrgate, &pmc))
+			all_off = dcp_s2r_ps_is_off(readl(ps + l->disp_cpu)) &&
+				  dcp_s2r_ps_is_off(readl(ps + l->disp_fe)) &&
+				  (!l->disp_sys ||
+				   dcp_s2r_ps_is_off(readl(ps + l->disp_sys)));
+		dcp_s2r_unmap_power(dcp, ps, pwrgate, pmc);
+		if (all_off) {
+			dcp->s2r_domains_up = false;
+			if (dcp->hw.s2r_ext) {
+				dcp->ext_idle_domains_off = true;
+				dcp->ext_idle_power = DCP_EXT_POWER_OFF;
+			}
+			return 0;
+		}
+	}
 	ret = dcp->s2r_dcp_dart ? apple_dart_gapf_ready(dcp->s2r_dcp_dart) : -ENODEV;
 
 	return ret ?: dcp_s2r_domains_off(dcp);

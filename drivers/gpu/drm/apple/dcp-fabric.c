@@ -6443,8 +6443,11 @@ static void dcp_hdmi_observed(void *ctx, bool high, bool debounced)
 	struct apple_dcp *dcp = ctx;
 
 	/* The converter starts its HDMI link again after HPD comes back. */
-	if (!high)
+	if (!high) {
 		WRITE_ONCE(dcp->hdmi_link_settled, false);
+		if (READ_ONCE(dcp->dptxport[0].connected))
+			WRITE_ONCE(dcp->hdmi_hpd_dropped, true);
+	}
 	if (debounced)
 		dev_info(dcp->dev, "DP2HDMI HPD irq, 500ms debounce: connected:%d\n", high);
 	else
@@ -6465,7 +6468,9 @@ static void dcp_hdmi_connect_failed(struct apple_dcp *dcp, int ret)
 static bool dcp_hdmi_connect_fixed(void *ctx)
 {
 	struct apple_dcp *dcp = ctx;
+	struct apple_connector *con;
 	bool released_low = false;
+	bool was_connected, hpd_dropped;
 	int ret;
 
 	ret = dcp_fabric_pmp_assert(dcp, "HDMI connect");
@@ -6491,6 +6496,7 @@ static bool dcp_hdmi_connect_fixed(void *ctx)
 		atomic_set(&dcp->external_retries, 0);
 		cancel_delayed_work(&dcp->external_retry_wq);
 	}
+	was_connected = READ_ONCE(dcp->dptxport[0].connected);
 	if (ret) {
 		dev_err(dcp->dev, "could not select the HDMI output: %d\n", ret);
 		if (dcp->t6041_ext_idle)
@@ -6499,6 +6505,23 @@ static bool dcp_hdmi_connect_fixed(void *ctx)
 		ret = dcp_dptx_connect_report(dcp, 0, &released_low);
 	}
 	dcp_hdmi_connect_failed(dcp, ret);
+	if (!ret) {
+		hpd_dropped = xchg(&dcp->hdmi_hpd_dropped, false);
+		con = READ_ONCE(dcp->connector);
+		if (!READ_ONCE(dcp->crashed) && !dcp->external &&
+		    dcp_hdmi_hpd_retrain_needed(was_connected, hpd_dropped,
+						READ_ONCE(dcp->mode_state.valid),
+						READ_ONCE(dcp->mode_state.changing),
+						con && con == dcp->fixed_connector &&
+						READ_ONCE(con->connected),
+						!!READ_ONCE(dcp->active_typec_route))) {
+			dev_info(dcp->dev,
+				 "HDMI: HPD returned after drop while link active, retraining\n");
+			WRITE_ONCE(dcp->hdmi_hpd_retrain, true);
+			dcp_mode_invalidate(&dcp->mode_state);
+			dcp_queue_hotplug(con);
+		}
+	}
 	return released_low && dcp->ext272 && !dcp->external;
 }
 

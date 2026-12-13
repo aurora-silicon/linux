@@ -1214,6 +1214,10 @@ struct apple_dcp {
 	 * since (DCP power-off, converter HPD low): see dcp_hdmi_pq_from_sdr().
 	 */
 	bool hdmi_link_settled;
+	/* Fixed HDMI HPD fell (>2 ms) while dptxport[0] stayed connected. */
+	bool hdmi_hpd_dropped;
+	/* Power-cycle the CRTC in dcp_hotplug() to force a fixed HDMI retrain. */
+	bool hdmi_hpd_retrain;
 	bool output_pq;
 	bool output_hdr;
 	bool output_edr;

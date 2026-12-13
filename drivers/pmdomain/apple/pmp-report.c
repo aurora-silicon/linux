@@ -585,7 +585,11 @@ static void apple_pmp_report_ready_work(struct work_struct *work)
 	val = readq(rep->base + offs->tgt_read);
 	val = apple_pmp_request_word(val, rep->known, rep->shadow);
 	writeq(val, rep->base + offs->tgt_write);
-	want = rep->shadow;
+	for (unsigned int i = 0; rep->dvfs_shadow && i < offs->dvfs_count; i++)
+		if (rep->dvfs_shadow[i])
+			writeq(rep->dvfs_shadow[i],
+			       rep->base + offs->update + 8 * (offs->dvfs_first + i));
+	want = rep->shadow & ~rep->no_ack;
 	WRITE_ONCE(rep->defer, false);
 	spin_unlock_irqrestore(&rep->lock, flags);
 
@@ -3265,6 +3269,8 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t8132 = {
 	.fast_die = 0x1d10,
 	.fast_die_lanes = 2,
 	.fast_die_wide = true,
+	.running_any = true,
+	.defer_requests = true,
 };
 
 /*
