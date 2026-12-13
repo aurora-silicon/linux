@@ -200,7 +200,7 @@ static s64 ktime_ms_delta(ktime_t a, ktime_t b) { return a - b; }
 struct thrs { int temp; int hysteresis; };
 struct nvkm_therm {
 	bool degraded, zero_rpm;
-	int temp, spin_temp, reads;
+	int temp, spin_temp, reads, hot_read;
 	struct { struct thrs thrs_down_clock, thrs_critical; } bios_sensor;
 };
 static bool nvkm_therm_fan_degraded(struct nvkm_therm *t, int temp)
@@ -224,7 +224,7 @@ struct nvkm_iccsense {
 	int reading;
 };
 static int nvkm_iccsense_read_all(struct nvkm_iccsense *icc) { return icc->reading; }
-struct nvkm_bios { u32 ceiling, threshold_uv, fail_uv, low_ceiling, warm_ceiling; };
+struct nvkm_bios { u32 ceiling, threshold_uv, fail_uv, low_ceiling, warm_ceiling, hot_ceiling; };
 struct nvkm_subdev { struct nvkm_device *device; };
 struct nvkm_volt {
 	struct nvkm_subdev subdev;
@@ -308,7 +308,7 @@ static int nvkm_therm_temp_get(struct nvkm_therm *t)
 	/* Restore cooling between the guard and planner observations. */
 	if (t->reads++) {
 		t->degraded = false;
-		t->temp = 54;
+		t->temp = t->hot_read && t->reads >= t->hot_read ? 55 : 54;
 	}
 	return t->temp;
 }
@@ -334,6 +334,8 @@ static int nvbios_vfe_gpc_max_khz(struct nvkm_bios *b, u32 uv, int temp, u32 *ou
 {
 	u32 low = temp >= 54 && b->warm_ceiling ? b->warm_ceiling : b->low_ceiling;
 
+	if (temp >= 55 && b->hot_ceiling)
+		low = b->hot_ceiling;
 	if (uv == b->fail_uv)
 		return -EIO;
 	*out = uv >= (b->threshold_uv ?: 1000000U) ? b->ceiling : (low ?: 1);
@@ -759,6 +761,40 @@ static void test_retained_voltage(void)
 			assert(c.cur_khz == plan.khz && c.cur_khz == (covered ? SPPLL0 : 1080000));
 			assert(v.uv == (covered ? 900000 : 750000));
 			assert(v.writes == late + !covered);
+		}
+	}
+}
+
+static void test_second_drop_refusal(void)
+{
+	for (int late = 0; late <= 1; late++) {
+		for (int covered = 0; covered <= 1; covered++) {
+			struct gp100_clk c = mk();
+			struct nvkm_therm t = { .temp = 53, .hot_read = 4 + late };
+			struct nvkm_volt v = { .uv = 850000, .min_uv = 700000,
+					       .drop_count = late, .drop_error = -ERANGE,
+					       .drop_limit = 1000000 };
+			struct nvkm_bios b = { .ceiling = HWMAX, .threshold_uv = 900000,
+					       .low_ceiling = SPPLL0, .warm_ceiling = 1080000,
+					       .hot_ceiling = covered ? 1080000 : 1079000 };
+			struct nvkm_device dev = { .therm = &t, .volt = &v, .bios = &b };
+			u32 actual;
+
+			c.base.subdev.device = &dev;
+			c.gpc_writable = c.boot_saved = c.reclocked = c.gpcpll_valid = true;
+			c.gpcpll.vco1.max_freq = HWMAX;
+			c.cur_src = GP100_SRC_GPCPLL;
+			c.boot_gpc_khz = 1215000;
+			c.boot_uv = 750000;
+
+			/* The first rise forces a retry at 1080 MHz. The next
+			 * can invalidate that rate before or inside the setter.
+			 */
+			assert(!gp100_clk_set_gpc_khz(&c.base, SPPLL0, &actual));
+			assert(c.cur_khz == actual);
+			assert(actual == (covered ? 1080000 : gp100_clk_lowest_opp_khz(SPPLL0)));
+			assert(v.writes == (late || covered));
+			assert(v.uv == (covered && !late ? c.boot_uv : 850000));
 		}
 	}
 }
@@ -1686,6 +1722,7 @@ int main(void)
 	test_temperature_change();
 	test_boot_window();
 	test_retained_voltage();
+	test_second_drop_refusal();
 	test_voltage_limit_change();
 	test_empty_voltage_range();
 	test_same_pll_voltage_limit();

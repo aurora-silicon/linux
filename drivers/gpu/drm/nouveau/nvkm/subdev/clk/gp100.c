@@ -2304,6 +2304,7 @@ apply:
 			return ret;
 	}
 
+switch_clock:
 	/* Lower slave clocks before lowering GPC or Vcore. */
 	if (plan->khz < clk->cur_khz)
 		(void)gp100_clk_sync_slaves_locked(clk, plan->khz);
@@ -2380,8 +2381,34 @@ replan:
 	 * Replan once and only accept a lower clock.
 	 * Return the applied rate to devfreq through the original plan.
 	 */
-	if (replanned || plan->safe_stepdown)
+	if (plan->safe_stepdown)
 		return 0;
+	if (replanned) {
+		u32 ceiling;
+		int temp;
+
+		/*
+		 * The curve can fall again during the lower clock switch.
+		 * Keep the running rate only if the retained rail covers it.
+		 * Otherwise park without another voltage write.
+		 */
+		if (gp100_clk_device_lost(&clk->base))
+			return -ENODEV;
+		cur_uv = nvkm_volt_get(device->volt);
+		temp = device->therm ? nvkm_therm_temp_get(device->therm) : -ENODEV;
+		if (cur_uv > 0 && bios &&
+		    !gp100_clk_therm_fault(device->therm, temp, clk->therm_throttle_c) &&
+		    !nvbios_vfe_gpc_max_khz(bios, cur_uv, temp, &ceiling) &&
+		    clk->cur_khz <= ceiling)
+			return 0;
+
+		ret = gp100_clk_plan_safe_stepdown(clk, clk->cur_khz, 0, false, temp, plan);
+		if (ret)
+			return ret;
+		plan->need_volt = false;
+		goto switch_clock;
+	}
+
 	ret = gp100_clk_plan_gpc_locked(clk, clk->cur_khz, GP100_PLAN_RETAIN, &lower);
 	if (ret || lower.khz >= clk->cur_khz)
 		return 0;
