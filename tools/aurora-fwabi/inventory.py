@@ -123,6 +123,8 @@ def generated():
             syms.add((f'drivers/soc/apple/{header}', name))
     for header, name in module('sleep-dt-check').check_m2_geometry(ROOT)[1]:
         syms.add((f'drivers/soc/apple/{header}', name))
+    if not module('sleep-dt-check').check_nco(ROOT):
+        syms.add(('drivers/soc/apple/sleep-t6020.h', 'T6020_NCO_CHANS'))
     for header, name, *_ in module('sleep-adt-check').ADT_WORDS:
         syms.add((f'drivers/soc/apple/{header}', name))
     for check in ('sleep-dt-check', 'sleep-adt-check'):
@@ -130,6 +132,11 @@ def generated():
             syms.add((f'drivers/soc/apple/{header}', name))
     adt = module('sleep-adt-check')
     boards = json.loads((ROOT / adt.DATA).read_text())['boards']
+    if not adt.check_t6040_topology(ROOT, boards):
+        for name in (*adt.CPU_TABLES, 't6040_atc_words', 't6040_atc_common'):
+            syms.add(('drivers/soc/apple/sleep-t6040.h', name))
+    if not adt.check_t6040_wake(ROOT, boards):
+        syms.add(('drivers/soc/apple/sleep-t6040.h', 't6040_wake_mask'))
     if not adt.check_t6020_table(ROOT, boards):
         syms.add((f'drivers/soc/apple/{adt.T6020_TABLES}', 't6020_ps_words'))
     return syms, paths
@@ -274,6 +281,18 @@ RULES = [
     ('Sleep: named PMGR power-state words', 'linux', r'drivers/soc/apple/sleep-t6040\.h$',
      r'^#define (PS_(?!ACTIVE\b|APCIE_(?:GP|PHY_SW)_CLKGATED\b)[A-Z0-9_]+)[ \t]+0x[0-9a-fA-F]+[ \t]*(?:/\*.*\*/)?$',
      'PLANNED', f'{OWNER}: bind the T6040 block and device name in sleep-adt-check.py NAMED', 'ipsw'),
+    ('Sleep: CPU slots and ATC power words', 'linux', r'drivers/soc/apple/sleep-t6040\.h$',
+     r'^\s*static const u(?:8|16) (t6040_(?:cluster_first_bit|cluster_slots|cpu_start_first_bit|atc_words|atc_common)|slots)\[',
+     'COMPUTED', f'{OWNER}: check the CPU start masks and SOC bank of the restore tree', 'ipsw'),
+    ('Sleep: AP wake masks', 'linux', r'drivers/soc/apple/sleep-t6040\.h$',
+     r'^static const u32 (t6040_wake_mask)\[',
+     'COMPUTED', f'{OWNER}: check all mask words against the PMGR AP wake IDs in sleep-adt.json', 'ipsw'),
+    ('Sleep: audio clock capacity', 'linux', r'drivers/soc/apple/sleep-t6020\.h$',
+     r'^#define (T6020_NCO_CHANS)\b',
+     'COMPUTED', f'{OWNER}: check the NCO channel count against the DT resource in sleep-dt-check.py', 'ipsw'),
+    ('Sleep: audio clock layout', 'linux', r'drivers/soc/apple/sleep-t6020\.h$',
+     r'^#define (T6020_NCO_(?:COMPATIBLE|REGSIZE|STRIDE|CTRL|DIV|INC[12]|ACCINIT|CTRL_EN))\b',
+     'CANNOT', 'Linux device match and register layout, checked against the DT and clk-apple-nco.c', 'none'),
     ('Sleep / PMGR restore values', 'linux', r'drivers/soc/apple/sleep-t\d+\w*\.h$',
      r'^(?:static const(?! u32 t\d+\w*_ps\w*_all\[)|#define)()',
      'CANNOT', 'register values captured from a running macOS; not in the restore image', 'live'),
@@ -323,6 +342,22 @@ DRIVER_OWN = {
 IMAGE_AREA = 'GPU loaded-image sizes and segment VAs (per driver block)'
 
 
+def join_rows(root):
+    """One MT7932 image table, including the shared 27.2 image."""
+    join = module('mt7932-join-gen')
+    directory = root / join.DRIVER
+    firmware = (directory / 'firmware.h').read_text()
+    try:
+        join.check(json.loads(join.FACTS.read_text()), (directory / 'protocol.h').read_text(), firmware)
+    except ValueError as error:
+        status, note = 'COMPUTED', str(error)
+    else:
+        status, note = 'GENERATED', 'bound by mt7932-join-gen.py'
+    lines = [i for i, line in enumerate(firmware.splitlines(), 1) if 'mt7932_join_length(' in line]
+    return [{'area': 'MT7932 station request', 'repo': 'linux', 'path': f'{join.DRIVER}/firmware.h',
+             'symbol': 'mt7932_join_length', 'lines': lines, 'input': 'ipsw', 'status': status, 'note': note}]
+
+
 def pmp_rows(root):
     """Report each explicit sleep range under its own driver profile."""
     pmp = module('pmp-window-check')
@@ -337,6 +372,21 @@ def pmp_rows(root):
                      'note': 'bound by pmp-window-check.py' if done else
                      f'{OWNER}: compare the fallback with the PMP data window for each release'})
     return rows
+
+
+def mt7932_config_row(root):
+    cfg = module('mt7932-config-gen')
+    src = (root / cfg.DRIVER).read_text()
+    try:
+        cfg.check(src, json.loads(cfg.FACTS.read_text()))
+    except ValueError as error:
+        status, note = 'COMPUTED', str(error)
+    else:
+        status, note = 'GENERATED', 'bound by mt7932-config-gen.py'
+    lines = [n for n, line in enumerate(src.splitlines(), 1)
+             if 'config-original.bin' in line and 'mt_request_input' in line]
+    return {'area': 'MT7932 configuration', 'repo': 'linux', 'path': cfg.DRIVER,
+            'symbol': 'mt_stock_config', 'lines': lines, 'input': 'ipsw', 'status': status, 'note': note}
 
 
 def image_rows():
@@ -520,8 +570,10 @@ def scan(roots):
                          'status': st, 'input': inp, 'note': note})
     fold_gates(rows)
     if 'linux' in listing:
+        rows.append(mt7932_config_row(roots['linux']))
         rows += image_rows()
         rows += pmp_rows(roots['linux'])
+        rows += join_rows(roots['linux'])
     return rows
 
 

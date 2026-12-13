@@ -3519,7 +3519,10 @@ impl Queue {
                 usage_va: addresses.usage, free_list_slot: u32::from(self.pool.id()),
                 context_id, work_state: work_word,
                 object_ids: m5_object_ids,
-                resource_policy: plan.map_or(0xf5_0040_0020, |p| u64::from(p.pressure) << 32 | 0x0040_0020),
+                resource_policy: plan.map_or(
+                    if board.g17p_regs() { 0x60_0040_0020 } else { 0xf5_0040_0020 },
+                    |p| u64::from(p.pressure) << 32 | 0x0040_0020,
+                ),
                 preempt_state_offset: tuple.preempt_state_offset,
                 // The board's core layout sizes the operand state, as on G17P.
                 operand_region_bytes: self.graph.operand_state.bank_bytes(),
@@ -3530,6 +3533,7 @@ impl Queue {
                     if board.j813_forms() { 0x0104_054b } else { 0x54b }, |p| p.resource_flags),
                 dispatch_control: crate::g17::fw::m5::compute::dispatch_control(board, tuple.dispatch_base),
                 auxiliary_control: tuple.auxiliary_control,
+                g17p_regs: board.g17p_regs(),
             },
             common26_tail: board.graph.is_common26(),
             descriptor_va: descriptor_low,
@@ -3589,7 +3593,8 @@ impl Queue {
                 None => COMPUTE_KICK_EVENT_MASK,
             },
             register_arrays: if self.graph.m5 {
-                crate::g17::fw::m5::compute::bindings(descriptor_low, m5_scratch, matrix_ops)?
+                let g17p_regs = m5_board.is_some_and(|board| board.g17p_regs());
+                crate::g17::fw::m5::compute::bindings(descriptor_low, m5_scratch, matrix_ops, g17p_regs)?
             } else {
                 ComputeDescriptor::register_bindings(descriptor_low, *scratch, self.graph.program)?
             },
