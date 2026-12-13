@@ -31,14 +31,20 @@
 		atcphy2 = &atc2_phy;
 		/* The same fills /arm-io/atc-phy1's (rear USB-C port 2, USB data). */
 		atcphy1 = &atc1_phy;
-		/* And rear port 4's and the front ports' (die 1), while their chains wait for the PHY. */
+		/* Rear port 4 and the two front ports (die 1). */
 		atcphy3 = &atc3_phy;
 		atcphy4 = &atc4_phy;
 		atcphy5 = &atc1_phy_die1;
-		/* Aura's ACIO tunable copy fills rear port 4's router (/arm-io/acio3) through these. */
+		/* Aura matches each router and NHI by the global ADT index. */
 		usb4-3-acio = &acio3;
 		usb4-3-nhi = &acio3_nhi;
 		usb4-3-pcie = &apciec3;
+		usb4-4-acio = &acio4;
+		usb4-4-nhi = &acio4_nhi;
+		usb4-4-pcie = &apciec4;
+		usb4-5-acio = &acio5;
+		usb4-5-nhi = &acio5_nhi;
+		usb4-5-pcie = &apciec5;
 		/* asahi-bless and the boot loader's dt_set_nvram find the partition by this alias */
 		nvram = &nvram;
 	};
@@ -357,6 +363,13 @@
 						remote-endpoint = <&atc4_phy_ep>;
 					};
 				};
+
+				port@3 {
+					reg = <3>;
+					hpm4_tbt: endpoint {
+						remote-endpoint = <&acio4_tbt>;
+					};
+				};
 			};
 		};
 	};
@@ -387,6 +400,13 @@
 					reg = <1>;
 					hpm5_ss: endpoint {
 						remote-endpoint = <&atc5_phy_ep>;
+					};
+				};
+
+				port@3 {
+					reg = <3>;
+					hpm5_tbt: endpoint {
+						remote-endpoint = <&acio5_tbt>;
 					};
 				};
 			};
