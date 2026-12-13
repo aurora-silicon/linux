@@ -924,7 +924,7 @@
 /arm-io/dcpext0/iop-dcpext0-nub - -> WAIVED: Coprocessor firmware endpoint (RTKit nub); hosting coprocessor is inventoried separately.
 /arm-io/dart-dcpext0 0x30530c000 -> /soc/iommu@30530c000
 /arm-io/dart-dcpext0/mapper-dcpext0 - -> /soc/iommu@30530c000
-/arm-io/dp-audio1 - -> MISSING
+/arm-io/dp-audio1 - -> /audio-controller-1
 /arm-io/dispext1 0x448000000 -> /soc/dcp@386c00000
 /arm-io/dart-dispext1 0x449304000 -> /soc/iommu@449304000
 /arm-io/dart-dispext1/mapper-dispext1 - -> /soc/iommu@449304000
